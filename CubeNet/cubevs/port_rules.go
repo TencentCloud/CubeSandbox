@@ -335,12 +335,6 @@ func portRuleRowCount(entries []allowOutPortEntry) int {
 	return n
 }
 
-// isPortRuleMirrorRow reports whether a mirror row is a port-rule row:
-// an exact /56 row without L7 flags.
-func isPortRuleMirrorRow(e allowMirrorEntry) bool {
-	return e.Prefixlen == l7RowPrefixlen && e.Flags&netPolicyFlagL7Required == 0
-}
-
 // ---------------------------------------------------------------------------
 // Persisted form
 // ---------------------------------------------------------------------------
@@ -355,7 +349,7 @@ type PortRule struct {
 // AllowOutPortRule is the JSON form of one static IPv4 address's port rules.
 type AllowOutPortRule struct {
 	IP    string     `json:"ip"`
-	Rules []PortRule `json:"rules"`
+	Ports []PortRule `json:"ports"`
 }
 
 func portRulesToJSON(rules []portRule) []PortRule {
@@ -391,7 +385,7 @@ func allowOutPortEntriesToJSON(entries []allowOutPortEntry) []AllowOutPortRule {
 	for _, e := range entries {
 		out = append(out, AllowOutPortRule{
 			IP:    uint32ToIP(e.ip).String(),
-			Rules: portRulesToJSON(e.rules),
+			Ports: portRulesToJSON(e.rules),
 		})
 	}
 	return out

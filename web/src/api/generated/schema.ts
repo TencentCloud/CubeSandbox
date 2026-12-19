@@ -817,7 +817,7 @@ export interface components {
         /**
          * @description Rule action.
          *
-         *     - `allow=true`: pass the request through; optional credential injection.
+         *     - `allow=true`: allow the request; optional credential injection.
          *     - `allow=false`: reject (HTTP 403); `inject` is ignored if set.
          *     - `audit` defaults to `"metadata"` server-side when omitted.
          */
@@ -828,8 +828,9 @@ export interface components {
             inject?: components["schemas"]["EgressRuleInject"][] | null;
         };
         /**
-         * @description Credential injection. Only honored when `Action.allow=true` and the
-         *     request is HTTPS with matching SNI/Host (downstream enforces).
+         * @description Inject headers only on allowed requests. HTTP sends injected credentials
+         *     in cleartext. HTTPS injection requires TLS interception (MITM) and a Host
+         *     matching the SNI. TLS passthrough never injects headers.
          */
         EgressRuleInject: {
             /** @description Template containing `${SECRET}`; defaults to `"${SECRET}"` when omitted. */
@@ -843,13 +844,14 @@ export interface components {
          *     Multi-field semantics: AND across fields, OR within `method`.
          *     Comparisons on sni/host/scheme are case-insensitive.
          *
-         *     `port` + `scheme` together pin the (port, scheme) tuple CubeEgress intercepts
-         *     via static per-sandbox eBPF port steering. Omitting both selects
-         *     {80/http, 443/https}. When `port` is set,
-         *     `scheme` MUST also be set — all rules and `allow_out` domain targets sharing
-         *     a port on the same sandbox MUST agree on `scheme` (`http` or `https`).
-         *     A `host:port` suffix requires `scheme` and must equal `port` or, if omitted,
-         *     its single default (80 for HTTP, 443 for HTTPS).
+         *     `port` requires `scheme`. Without `port`, steering and allow rules use
+         *     HTTP/80 or HTTPS/443 (both if `scheme` is omitted). A deny without `port`
+         *     also matches other ports already steered for that scheme, or all steered
+         *     ports if `scheme` is omitted. Set `match.port` to limit a deny to one port.
+         *     A `host:port` suffix does not replace `match.port`: it requires `scheme`
+         *     and must equal `match.port` or, if omitted, the scheme default.
+         *     All rules and `allowOut` domains sharing a port in one sandbox must agree
+         *     on its scheme.
          *     An IPv4 `host` (including `/32` or a port suffix) requires explicit
          *     `scheme: http`. The single address `0.0.0.0` is reserved.
          *     `sni` accepts only domains and wildcards, never IP addresses. It is allowed
@@ -867,8 +869,10 @@ export interface components {
          *     against explicit IP grants in `allowOut`, then sandbox `denyOut` (including
          *     built-in private network denies), and otherwise allows the request.
          *     `allow_internet_access=false` acts like `0.0.0.0/0` in `denyOut`.
-         *     HTTPS without valid domain SNI cannot use this fallback. Only CubeVS
-         *     enforces global denies.
+         *
+         *     HTTPS without valid domain SNI is denied by default. It can pass through
+         *     only if no rule covers that HTTPS port and a separate IP grant in `allowOut`
+         *     covers the original destination IP and TCP port. Only CubeVS enforces global denies.
          */
         EgressRuleMatch: {
             host?: string | null;

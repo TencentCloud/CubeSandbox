@@ -28,14 +28,15 @@ from framework.capabilities import (
     ROLLBACK_CLONE,
 )
 from framework.l7_egress import (
+    ALLOWED_DOMAIN,
     DOMAIN_PORT,
     DOMAIN_SCHEME,
     L7_HTTP_TIMEOUT,
     MITM_CA_CN,
     assert_domain_blocked,
+    assert_http_reachable,
     domain_grant,
     domain_url,
-    http_json_command,
     l7_command_timeout,
 )
 from framework.lifecycle import (
@@ -64,33 +65,14 @@ pytestmark = [
 ]
 
 
-ALLOWED_DOMAIN = os.environ.get("SDK_E2E_DNS_ALLOW_DOMAIN", "example.com")
 DNS_ALTERNATE_DOMAIN = os.environ.get("SDK_E2E_DNS_ALLOW_ALTERNATE_DOMAIN", "example.org")
 ALLOWED_GRANT = domain_grant(ALLOWED_DOMAIN)
 ALTERNATE_GRANT = domain_grant(DNS_ALTERNATE_DOMAIN)
 
 
 def _assert_domain_reachable(sdk_sandbox, sdk_e2e_config, host: str) -> None:
-    timeout = max(sdk_e2e_config.network_probe_timeout, L7_HTTP_TIMEOUT)
-    result = sdk_sandbox.run_command(
-        http_json_command(
-            domain_url(host),
-            headers={"User-Agent": "curl/8.0"},
-            timeout=timeout,
-            attempts=3,
-        ),
-        timeout=l7_command_timeout(sdk_e2e_config.command_timeout, request_timeout=timeout),
-    )
-    assert_command_ok(result)
-    first_line = result.stdout.splitlines()[0] if result.stdout else ""
-    assert first_line.startswith("STATUS:"), (
-        f"{domain_url(host)} should succeed; "
-        f"stdout={result.stdout[:300]!r} stderr={result.stderr[:200]!r}"
-    )
-    status = int(first_line.split(":", 1)[1])
-    assert status != 403 and status < 500, (
-        f"{domain_url(host)} returned unexpected status {status}; "
-        f"stdout={result.stdout[:300]!r}"
+    assert_http_reachable(
+        sdk_sandbox, sdk_e2e_config, domain_url(host), headers={"User-Agent": "curl/8.0"}
     )
 
 

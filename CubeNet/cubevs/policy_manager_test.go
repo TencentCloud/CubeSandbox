@@ -16,6 +16,8 @@ import (
 func TestPolicySnapshotPreservesUnknownExtraFields(t *testing.T) {
 	raw := `{
 		"schema_version":1,"ifindex":12,"generation":3,"updated_at_ns":99,
+		"port_rules_generation":3,
+		"allow_out_ports":[{"ip":"192.0.2.2","ports":[{"port":65535,"proto":6}]}],
 		"domain_rules":[{"domain":"keep.example.test"}],
 		"domain_port_rules":[{"domain":"old.example.test","ports":[{"port":18080,"proto":6}]}],
 		"dynamic_learned":{"keep.example.test":{"ips":{"198.51.100.3":{"expires_at_ns":12345}}}},
@@ -29,6 +31,10 @@ func TestPolicySnapshotPreservesUnknownExtraFields(t *testing.T) {
 	}
 	if snap.Ifindex != 12 || snap.Generation != 3 {
 		t.Fatalf("decoded=%+v", snap)
+	}
+	key := lpmKeyV3{Prefixlen: 56, IP: mustParseCIDRForTest(t, "192.0.2.2").IP, Port: htonsPort(65535), Proto: ipprotoTCP}
+	if _, ok := computeEffectiveAllowOut(&snap)[key]; !ok {
+		t.Error("V1 static port grant lost on read")
 	}
 	if len(snap.Extra) != 1 || string(snap.Extra["future_field"]) != `{"x":42}` {
 		t.Fatalf("want only future_field in Extra, got keys %v", slices.Sorted(maps.Keys(snap.Extra)))
@@ -44,10 +50,76 @@ func TestPolicySnapshotPreservesUnknownExtraFields(t *testing.T) {
 	if _, ok := round["future_field"]; !ok {
 		t.Fatalf("round-trip dropped future_field: %s", string(re))
 	}
+	var v1 struct {
+		AllowOutPorts []struct {
+			Ports []PortRule `json:"ports"`
+		} `json:"allow_out_ports"`
+	}
+	if err := json.Unmarshal(re, &v1); err != nil || len(v1.AllowOutPorts) != 1 ||
+		!slices.Equal(v1.AllowOutPorts[0].Ports, []PortRule{{Port: 65535, Proto: ipprotoTCP}}) {
+		t.Errorf("V1 static port field lost on write: %s", re)
+	}
 	for _, key := range []string{"domain_rules", "domain_port_rules", "dynamic_learned", "adopted_dynamic", "dns_mirror"} {
 		if _, ok := round[key]; ok {
 			t.Errorf("round-trip retained retired field %q", key)
 		}
+	}
+}
+
+func TestSnapshotRestoresOnlyCurrentPortRules(t *testing.T) {
+	m := &NetPolicyManager{ifindex: 12, path: t.TempDir() + "/12.json", snap: newEmptySnapshot(12)}
+	m.snap.Generation, m.snap.PortRulesGeneration, m.snap.L7SteerGeneration = 7, 7, 7
+	m.snap.AllowOut = []AllowOutRule{{CIDR: "192.0.2.1/32"}}
+	m.snap.AllowOutPorts = []AllowOutPortRule{{IP: "192.0.2.2", Ports: []PortRule{
+		{Port: 53, Proto: unix.IPPROTO_UDP}, {Port: 53, Proto: unix.IPPROTO_TCP},
+	}}}
+	m.snap.L7SteerPorts = []L7Port{{Port: 8443, Scheme: L7SchemeHTTPS}}
+	want := computeEffectiveAllowOut(m.snap)
+	if err := m.persistLocked(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.load(); err != nil || len(want) != 4 || !maps.Equal(computeEffectiveAllowOut(m.snap), want) {
+		t.Fatalf("static IP, TCP/UDP or steering lost on reload: %+v, %v", m.snap, err)
+	}
+	// An older writer can preserve unknown extension fields across a replacement.
+	m.snap.Generation++
+	if err := m.persistLocked(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.load(); err != nil || len(m.snap.AllowOutPorts) != 0 || len(m.snap.L7SteerPorts) != 0 ||
+		len(computeEffectiveAllowOut(m.snap)) != 1 {
+		t.Fatalf("stale generation restored port grants: %+v, %v", m.snap, err)
+	}
+	for _, raw := range []string{`{`, `{"schema_version":999}`, `{"schema_version":1,"ifindex":13}`} {
+		if err := os.WriteFile(m.path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.load(); err == nil {
+			t.Fatalf("accepted incompatible snapshot: %s", raw)
+		}
+	}
+}
+
+func TestSnapshotPermissionsAndFailedRename(t *testing.T) {
+	dir := t.TempDir() + "/private"
+	m := &NetPolicyManager{path: dir + "/1.json", snap: newEmptySnapshot(1)}
+	if err := m.persistLocked(); err != nil {
+		t.Fatal(err)
+	}
+	for path, mode := range map[string]os.FileMode{dir: 0o700, m.path: 0o600} {
+		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != mode {
+			t.Fatalf("%s: expected mode %o, got %v, %v", path, mode, info, err)
+		}
+	}
+	m.path = dir + "/blocked"
+	if err := os.Mkdir(m.path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.persistLocked(); err == nil {
+		t.Fatal("rename onto directory succeeded")
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 2 {
+		t.Fatalf("temporary snapshot left after failed rename: %v, %v", entries, err)
 	}
 }
 
@@ -63,6 +135,15 @@ func TestApplyAndCleanupTAPDevicePolicyWithBpffs(t *testing.T) {
 		AllowOut:            &allow,
 	}); err != nil {
 		t.Fatalf("AddTAPDevice: %v", err)
+	}
+	saved := &NetPolicyManager{ifindex: ifindex, path: policySnapshotPath(ifindex)}
+	if err := saved.load(); err != nil {
+		t.Fatal(err)
+	}
+	for _, cidr := range append([]string{"0.0.0.0/0"}, alwaysDeniedSandboxCIDRs...) {
+		if !slices.Contains(saved.snap.DenyOut, DenyOutRule{CIDR: cidr}) {
+			t.Errorf("V1 reader would lose deny %s", cidr)
+		}
 	}
 
 	allowInner := mustInner(t, MapNameAllowOutV3, ifindex)
@@ -104,15 +185,32 @@ func TestApplyAndCleanupTAPDevicePolicyWithBpffs(t *testing.T) {
 	if rows, err := readLiveAllowOut(allowInner); err != nil || len(rows) != 1 || meta.PolicyVersion != 1 {
 		t.Fatalf("after update: rows=%+v policyVer=%d err=%v", rows, meta.PolicyVersion, err)
 	}
+	// A restart without a usable snapshot must not erase installed static grants.
+	clearNetPolicyManagersForTest()
+	if err := os.Remove(policySnapshotPath(ifindex)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := GetNetPolicyManager(ifindex); err != nil {
+		t.Fatal(err)
+	}
+	k := lpmKeyV3{Prefixlen: 32, IP: mustParseCIDRForTest(t, "1.2.3.4/32").IP}
+	var v netPolicyValueV3
+	if err := allowInner.Lookup(&k, &v); err != nil {
+		t.Fatalf("static row lost after restart: %v", err)
+	}
 
 	// CleanupTAPDevicePolicy flushes policy maps.
 	if err := CleanupTAPDevicePolicy(ifindex); err != nil {
 		t.Fatalf("CleanupTAPDevicePolicy: %v", err)
 	}
-	k := lpmKeyV3{Prefixlen: 32, IP: mustParseCIDRForTest(t, "1.2.3.4/32").IP}
-	var v netPolicyValueV3
 	if err := allowInner.Lookup(&k, &v); !errors.Is(err, ebpf.ErrKeyNotExist) {
 		t.Fatalf("allow_out_v3 entry survived cleanup: err=%v", err)
+	}
+	if err := applyNetPolicy(ifindex, MVMOptions{AllowOut: &[]string{"new.example"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mustInner(t, MapNameAllowOutV3, ifindex).Lookup(&k, &v); !errors.Is(err, ebpf.ErrKeyNotExist) {
+		t.Fatalf("old grant restored on ifindex reuse: %v", err)
 	}
 }
 
@@ -326,6 +424,87 @@ func TestDenyOutReplacesFullTrie(t *testing.T) {
 				t.Fatalf("cached FD did not flush the published trie: rows=%v err=%v", rows, err)
 			}
 		})
+	}
+}
+
+func TestAllowDiffInstallsSteeringBeforeGrants(t *testing.T) {
+	steer := l7Row(0, netPolicyFlagL7Required|netPolicyFlagL7Sentinel, l7PortEntry{Port: htonsPort(443), Scheme: L7SchemeHTTPS})
+	plain := steer.key
+	plain.IP = 1
+	diff := diffAllowOut(nil, map[lpmKeyV3]netPolicyValueV3{
+		steer.key: steer.val, plain: {KeyPrefixlen: 56}, {Prefixlen: 0}: {},
+	})
+	if len(diff.upsert) != 3 || diff.upsert[0] != steer || diff.upsert[1].key != plain {
+		t.Fatalf("unexpected installation order: %+v", diff.upsert)
+	}
+}
+
+func TestPartialMapWriteRestoresLiveDeny(t *testing.T) {
+	const ifindex = uint32(78)
+	for _, tc := range []struct {
+		name string
+		full bool
+	}{{"incremental", false}, {"replacement", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			pinPolicyMaps(t, ifindex)
+			if err := applyNetPolicy(ifindex, MVMOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			deny := mustInner(t, MapNameDenyOut, ifindex)
+			// A live row not in the previous snapshot must survive rollback.
+			count := 1
+			if tc.full {
+				count = maxNetPolicyEntries - len(alwaysDeniedSandboxEntries)
+			}
+			for i := 1; i <= count; i++ {
+				if err := deny.Put(lpmKey{Prefixlen: 32, IP: uint32(i)}, uint32(netPolicyValueStatic)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, err := readLiveDenyOut(deny)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := mustInner(t, MapNameAllowOutV3, ifindex).Freeze(); err != nil {
+				t.Fatal(err)
+			}
+			err = applyNetPolicy(ifindex, MVMOptions{AllowInternetAccess: boolPtr(false), AllowOut: &[]string{"192.0.2.1"}})
+			if !errors.Is(err, unix.EPERM) {
+				t.Fatalf("expected frozen allow write to fail, got %v", err)
+			}
+			after, err := readLiveDenyOut(mustInner(t, MapNameDenyOut, ifindex))
+			if err != nil || !maps.Equal(before, after) {
+				t.Fatalf("partial policy survived rollback: deny rows %d -> %d, err=%v", len(before), len(after), err)
+			}
+		})
+	}
+}
+
+func TestFailedDenyRemovalRestoresAllowAndInvalidatesSessions(t *testing.T) {
+	const ifindex = uint32(79)
+	pinPolicyMaps(t, ifindex)
+	pinTAPMetadataMaps(t)
+	if err := AddTAPDevice(ifindex, net.ParseIP("10.0.0.79"), "sb-79", 1, MVMOptions{AllowInternetAccess: boolPtr(false)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mustInner(t, MapNameDenyOut, ifindex).Freeze(); err != nil {
+		t.Fatal(err)
+	}
+	// Install a grant, then fail while removing the previous deny-all.
+	if err := UpdateTAPDevicePolicy(ifindex, MVMOptions{AllowOut: &[]string{"192.0.2.1"}}); !errors.Is(err, unix.EPERM) {
+		t.Fatalf("expected frozen deny delete to fail, got %v", err)
+	}
+	if rows, err := readLiveAllowOut(mustInner(t, MapNameAllowOutV3, ifindex)); err != nil || len(rows) != 0 {
+		t.Fatalf("failed update leaked a grant: %+v, %v", rows, err)
+	}
+	meta, err := loadPinnedMap(MapNameIfindexToMVMMetadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer meta.Close()
+	var got mvmMetadata
+	if err := meta.Lookup(ifindex, &got); err != nil || got.PolicyVersion != 1 {
+		t.Fatalf("rollback did not invalidate sessions: version=%d, %v", got.PolicyVersion, err)
 	}
 }
 

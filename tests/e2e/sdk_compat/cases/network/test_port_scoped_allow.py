@@ -21,15 +21,14 @@ from framework.assertions import assert_command_ok
 from framework.capabilities import NETWORK_DNS_ALLOW, NETWORK_PORT_SCOPED
 from framework.cleanup import safe_kill
 from framework.l7_egress import (
+    ALLOWED_DOMAIN,
     BLOCKED_DOMAIN,
     DOMAIN_PORT,
     DOMAIN_SCHEME,
-    L7_HTTP_TIMEOUT,
     assert_domain_blocked,
-    http_json_command,
+    assert_http_reachable,
     is_mitm_ca_issuer,
-    l7_command_timeout,
-    tls_issuer_command,
+    read_tls_issuer,
 )
 from framework.network_probe import (
     ALTERNATE_TCP_TARGET_IP,
@@ -41,7 +40,6 @@ from framework.network_probe import (
     udp_probe_command,
 )
 
-DOMAIN = os.environ.get("SDK_E2E_DNS_ALLOW_DOMAIN", "example.com")
 # The issuer check always needs HTTPS, even when general domain probes use HTTP.
 DOMAIN_HTTPS_PORT = DOMAIN_PORT if DOMAIN_SCHEME == "https" else 443
 DOMAIN_OTHER_TCP_PORT = int(os.environ.get(
@@ -220,66 +218,32 @@ def test_ip_entries_do_not_grant_another_host(
         _assert_icmp(_run(sb, config, icmp), host, reachable=False)
 
 
-def _assert_https_reachable(sdk_sandbox, sdk_e2e_config, host: str, port: int) -> None:
-    timeout = max(sdk_e2e_config.network_probe_timeout, L7_HTTP_TIMEOUT)
-    url = f"https://{host}/" if port == 443 else f"https://{host}:{port}/"
-    result = sdk_sandbox.run_command(
-        http_json_command(url, timeout=timeout, attempts=3),
-        timeout=l7_command_timeout(sdk_e2e_config.command_timeout, request_timeout=timeout),
-    )
-    assert_command_ok(result)
-    first_line = result.stdout.splitlines()[0] if result.stdout else ""
-    assert first_line.startswith("STATUS:"), (
-        f"{url} should succeed; stdout={result.stdout[:300]!r} stderr={result.stderr[:200]!r}"
-    )
-    status = int(first_line.split(":", 1)[1])
-    assert status != 403 and status < 500, (
-        f"{url} returned unexpected status {status}; stdout={result.stdout[:300]!r}"
-    )
-
-
 @pytest.mark.requires_internet
 @pytest.mark.requires_capability(NETWORK_DNS_ALLOW)
 @pytest.mark.sandbox_create_options(
     allow_internet_access=False,
-    network={"allow_out": [f"{DOMAIN}:{DOMAIN_HTTPS_PORT}:https"]},
+    network={"allow_out": [f"{ALLOWED_DOMAIN}:{DOMAIN_HTTPS_PORT}:https"]},
 )
 def test_domain_https_port_entry_opens_only_that_port(sdk_sandbox, sdk_e2e_config):
     """``<domain>:<port>:https`` grants only that port and matching SNI."""
-    timeout = sdk_e2e_config.network_probe_timeout
+    authority = ALLOWED_DOMAIN if DOMAIN_HTTPS_PORT == 443 else f"{ALLOWED_DOMAIN}:{DOMAIN_HTTPS_PORT}"
+    assert_http_reachable(sdk_sandbox, sdk_e2e_config, f"https://{authority}/")
 
-    _assert_https_reachable(sdk_sandbox, sdk_e2e_config, DOMAIN, DOMAIN_HTTPS_PORT)
-
-    # Confirm the leaf cert is NOT issued by CubeEgress MITM CA (passthrough).
-    issuer_res = sdk_sandbox.run_command(
-        tls_issuer_command(DOMAIN, port=DOMAIN_HTTPS_PORT, timeout=L7_HTTP_TIMEOUT),
-        timeout=l7_command_timeout(sdk_e2e_config.command_timeout),
-    )
-    assert_command_ok(issuer_res)
-    line = issuer_res.stdout.strip()
-    assert line.startswith("ISSUER:") and not line.startswith("ISSUER:ERROR:"), (
-        f"expected peer leaf issuer from {DOMAIN}:{DOMAIN_HTTPS_PORT}; "
-        f"stdout={issuer_res.stdout!r} stderr={issuer_res.stderr!r}"
-    )
-    issuer = line[len("ISSUER:") :]
+    issuer = read_tls_issuer(sdk_sandbox, sdk_e2e_config, ALLOWED_DOMAIN, port=DOMAIN_HTTPS_PORT)
     assert not is_mitm_ca_issuer(issuer), (
         f"HTTPS domain grants must pass through the upstream cert; got issuer={issuer!r}"
     )
 
     assert_domain_blocked(sdk_sandbox, sdk_e2e_config, BLOCKED_DOMAIN, DOMAIN_HTTPS_PORT)
 
-    resolved = _run(sdk_sandbox, sdk_e2e_config, _resolve_command(DOMAIN))
+    resolved = _run(sdk_sandbox, sdk_e2e_config, _resolve_command(ALLOWED_DOMAIN))
     assert_command_ok(resolved)
     ip = resolved.stdout.strip()
     assert ip and not ip.startswith("ERROR:"), (
-        f"{DOMAIN} should resolve; stdout={resolved.stdout!r}"
+        f"{ALLOWED_DOMAIN} should resolve; stdout={resolved.stdout!r}"
     )
     assert_tcp_blocked(
-        _run(
-            sdk_sandbox,
-            sdk_e2e_config,
-            tcp_probe_command(host=ip, port=DOMAIN_OTHER_TCP_PORT, timeout=timeout),
-        ),
+        _tcp(sdk_sandbox, sdk_e2e_config, ip, DOMAIN_OTHER_TCP_PORT),
         ip,
         DOMAIN_OTHER_TCP_PORT,
     )

@@ -1019,7 +1019,3 @@ func bumpPolicyVersion(ifindex uint32) error {
 func applyNetPolicy(ifindex uint32, opts MVMOptions) error {
 	return applyPolicyPlan(ifindex, opts, false)
 }
-
-func replaceNetPolicy(ifindex uint32, opts MVMOptions) error {
-	return applyPolicyPlan(ifindex, opts, false)
-}

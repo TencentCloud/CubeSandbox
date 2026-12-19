@@ -72,6 +72,9 @@ type NetworkController struct {
 	locks   *SandboxLocks
 	states  map[string]*managedState
 	tapPool *TapPool
+	// Guarded by mu. A bootstrap snapshot is incomplete between the first
+	// candidate PUT and publication of the committed or restored state.
+	egressPublishing map[string]struct{}
 	// tapFds retains one runtime-owned fd per idle pooled TAP. The fd moves to
 	// the owning managedState at acquireTap and returns here on release, so the
 	// GetTapFile hot path only duplicates and never pays a TUNSETIFF. Guarded
@@ -536,12 +539,15 @@ func (s *NetworkController) EnsureNetwork(ctx context.Context, req *EnsureNetwor
 	stageStart = time.Now()
 
 	state, createErr := s.createState(ctx, req)
+	s.mu.Lock()
+	delete(s.egressPublishing, req.SandboxID)
+	if createErr == nil {
+		s.states[state.SandboxID] = state
+	}
+	s.mu.Unlock()
 	if createErr != nil {
 		return nil, createErr
 	}
-	s.mu.Lock()
-	s.states[state.SandboxID] = state
-	s.mu.Unlock()
 	pre.createState = time.Since(stageStart)
 	return state.ensureResponse(), nil
 }

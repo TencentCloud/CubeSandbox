@@ -39,11 +39,11 @@ The `cubevs/` Go package wraps the BPF lifecycle:
 
 ### 1.4 BPF Maps
 
-The programs share the following pinned BPF maps under `/sys/fs/bpf/`:
+The three programs share state through pinned BPF maps under `/sys/fs/bpf/`. They fall into six functional groups:
 
 | Group | Maps | Purpose |
 |-------|------|---------|
-| Device registry | `mvmip_to_ifindex`, `ifindex_to_mvmmeta` | Sandbox IP, TAP and session policy generation |
+| Device registry | `mvmip_to_ifindex`, `ifindex_to_mvmmeta` | IP-to-device and device-to-metadata lookups for each sandbox |
 | NAT sessions | `egress_sessions`, `ingress_sessions` | Bidirectional 5-tuple session tracking (see §3) |
 | SNAT pool | `snat_iplist` | SNAT IPs and per-IP source-port waterlines |
 | Port mappings | `remote_port_mapping`, `local_port_mapping` | Static NAT rules for services the sandbox exposes (see §7) |
@@ -210,36 +210,28 @@ When a TAP device is registered, the caller provides an `MVMOptions` struct with
 - `AllowOut` / `DenyOut` -- lists of IPv4 CIDRs and (for `AllowOut`) L4 IP port-scoped entries such as `203.0.113.10:993:tcp` or `8.8.8.8:icmp`.
 - Static steering entries derived from domain grants and `network.rules` (§6).
 
-Policies can be updated at runtime by updating the inner LPM tries and `mvm_meta` (and bumping `policy_version`) without detaching or reloading BPF programs.
+Policies can be updated at runtime by modifying the inner LPM tries without detaching or reloading BPF programs.
 
 ---
 
-## 6. Network Policy (Domain-based & Static L7 Port Steering)
+## 6. Network Policy (Domain-based)
 
-CIDR rules alone cannot reliably enforce policies for CDN-backed or cloud-hosted domains whose IPs rotate frequently, and DNS-response IP learning creates brittle races with short TTLs, cached replies, and shared anycast IPs. CubeVS therefore does **not** perform DNS interception or IP learning in eBPF. Instead, domain-based `allow_out` entries and `network.rules` are enforced by **static per-sandbox TCP port steering into CubeEgress**.
+CubeVS steers TCP by port without inspecting DNS replies or learning IP grants. Cached addresses and guest `/etc/hosts` entries follow the same path as DNS results.
 
 ### 6.1 How It Works
 
-Cubelet programs one TCP sentinel per port shared by domains and unrestricted hosts. An IP-specific HTTP rule creates only `(ip, port, TCP)/56`. Steering wins over a sandbox IP grant for the same tuple. A sandbox must use one scheme per steered port. Only `allow_out` domains (including custom ports) require deny-all. Domain rules alone or combined with IP grants neither require nor automatically add it.
+Cubelet programs one TCP sentinel per port for domain grants and rules with a domain or unrestricted host. An IP-specific HTTP rule creates only `(ip, port, TCP)/56`. Each steered port has one scheme per sandbox.
 
 `from_cube` redirects marked traffic to `cube-dev`. TPROXY delivers it to:
 
 - `http` → `0xCE010000` → `:8080`: HTTP Host and request checks.
-- `https` → `0xCE020000` → `:8443`: the stream listener prereads ClientHello SNI. The proxy passes TLS through when a domain grant or sandbox IP policy permits it and forwards connections governed by `rules` to `127.0.0.1:18443` for MITM. OpenResty patch `0003` sends a PROXY header only to the internal listener, preserving the sandbox and original destination. MITM checks `Host == SNI`.
+- `https` → `0xCE020000` → `:8443`: the stream listener reads SNI to select TLS passthrough or inspection by the internal MITM listener (`127.0.0.1:18443`).
 
-CubeEgress compares `rules` with `allow_out_domains`. Exact names and rules pinned to the original destination IP rank first, then the longest wildcard suffix, then catch-all or hostless matches. Ties go to `rules`. Rules stay in order, with no fallback after an explicit denial or no complete match.
+CubeEgress forwards allowed traffic to the original IPv4 address and port without resolving the name again. See [domain grants, rules and IP fallback](../guide/network-policy.md#overlapping-domain-grants-and-rules).
 
-For a valid HTTP Host or HTTPS domain SNI, if neither set applies, CubeEgress checks the original IPv4 address and TCP port: `allow_out_ips` (including operator grants) first, then sandbox `deny_out_ips`, then default allow. Legacy policies missing `deny_out_ips` require an explicit IP grant for this fallback. Without valid SNI, HTTPS passthrough requires both an explicit IP grant and no rule covering that HTTPS port. Steered ports do not support arbitrary TCP. See [egress policy](../guide/network-policy.md).
-
-### 6.2 DNS and updates
+### 6.2 Guest DNS
 
 Guest DNS normally uses NAT under the IP policy. Only domain grants or domain rules (including `*`) trigger automatic TCP and UDP 53 grants for the effective IPv4 resolvers, whether default or custom.
-
-For HTTP, HTTPS MITM and HTTPS passthrough, including independent IP grants, CubeEgress connects to the original destination IPv4 address and port. It neither resolves names nor verifies that they resolve to the destination IP. HTTP Host and passthrough SNI are client claims and do not authenticate the destination. HTTPS MITM still verifies the upstream certificate against the original SNI.
-
-Cubelet reuses CubeVS's effective sandbox deny CIDRs for `deny_out_ips`, including the five built-ins and `0.0.0.0/0` when `allow_internet_access=false`. The field is part of the existing policy revision and digest, both in the live PUT and in the startup dump. `global_deny_out` stays in CubeVS.
-
-Cubelet reconciles the last committed policy after restarts or failed updates. Stream workers proactively recheck HTTPS passthrough, even on idle connections. They close ineligible connections, including those now requiring MITM, before acknowledging the change.
 
 ---
 
@@ -301,7 +293,7 @@ For the user-facing access options and operational steps, see the
 
 Each sandbox gets a dedicated TAP device that serves as its sole network interface on the host side. CubeVS manages the full lifecycle of these devices.
 
-**Registration.** `AddTAPDevice` registers sandbox metadata and initializes per-TAP IP policy and steering maps. Global rules are maintained separately.
+**Registration.** When the sandbox runtime creates a new sandbox, it calls `AddTAPDevice(ifindex, ip, id, version, options)`, which writes the sandbox's metadata into `ifindex_to_mvmmeta` and `mvmip_to_ifindex`, and initializes the per-sandbox policy maps (IP grants, denies and TCP steering) from `options`. Global rules are maintained separately.
 
 **Filter attachment.** Once the TAP device exists at the OS level, `AttachFilter(ifindex)` creates a clsact qdisc on it and attaches the `from_cube` TC filter. From this point on, every packet the sandbox sends is intercepted.
 

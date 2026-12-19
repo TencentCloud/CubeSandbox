@@ -63,7 +63,7 @@ CubeVS evaluates the base policy in this order:
 A sandbox IP grant can authorize a connection **inside** CubeEgress. It cannot bypass a matching steering row.
 
 ::: warning Operator grants also apply to offline sandboxes
-Even with `allow_internet_access=false`, Cubelet merges `common.operator_allow_out` into sandbox policy. It adds resolver TCP/UDP 53 grants only for domain rules. Neither overrides global denial or bypasses L7 inspection.
+Even with `allow_internet_access=false`, Cubelet merges `common.operator_allow_out` into sandbox policy. It adds resolver TCP/UDP 53 grants only for domain grants or domain rules. Neither overrides the [global denylist](#platform-global-egress-policy) or bypasses L7 inspection.
 :::
 
 ## Entry limits
@@ -170,7 +170,7 @@ In strict mode with `allow_internet_access=false`, `0.0.0.0/0` is already instal
 - `match.port`: optional destination port (`1-65535`). Requires `match.scheme` when set.
 - `match.sni`: accepts only DNS names, leading `*.` wildcard domains and standalone `*`, never IP addresses. Do not set `sni` with `scheme=http`. Omitting both scheme and port still steers 80 and 443, but a rule with `sni` can match only HTTPS. Prefer explicit `scheme=https`.
 - `match.host`: accepts domains, leading `*.` wildcard domains and standalone `*`. **A single nonzero IPv4 address (optionally `/32`) requires explicit `scheme=http`**, for example `{"host":"192.0.2.7","scheme":"http"}`. Omitting the scheme would also cover HTTPS, so the API rejects an IP Host in that case.
-- `match.host` may include a port. The suffix must equal `match.port` or, if omitted, the default port of an explicit scheme. For example, `api.example.com:8443` requires `port: 8443` and either `scheme: "https"` or `scheme: "http"`. The proxy matches the bare host name.
+- `match.host` may include a port. The suffix must equal `match.port` or, if omitted, the default port of an explicit scheme. For example, `api.example.com:8443` requires `port: 8443` and either `scheme: "https"` or `scheme: "http"`. A port in the request `Host` must match the original destination port. Host and SNI comparisons ignore the Host port, domain name case and a single trailing dot. The proxy forwards the original `Host` header.
 - `match.method`: list of HTTP methods; methods are ORed.
 - `match.path`: exact by default; one trailing `*` means prefix match, such as `/v1/*`.
 - `action.allow`: `true` allows, `false` rejects.
@@ -198,18 +198,9 @@ CubeEgress keeps ordered `rules`, domain grants (`allow_out_domains`) and the sa
 3. Specificity selects the policy set; **it never sorts or filters the rules within `rules`**. When `rules` governs, the first complete match in configuration order wins. Deny actions have no special priority. For example, append an exact allow rule for `docs.example.com` on the same port after the wildcard deny above. The exact match now ties the domain grant, so `rules` governs and the earlier wildcard still denies POST. If no rule fully matches, deny without falling back to domain or IP grants.
 4. With a valid HTTP Host or a valid DNS name in HTTPS SNI, **only if neither set applies** does CubeEgress check the **original destination IPv4 address and TCP port**. A matching `allow_out_ips` grant (including operator grants) allows the connection. Otherwise a matching `deny_out_ips` CIDR denies it. If neither matches, allow by default. For legacy policies missing `deny_out_ips`, this fallback requires an explicit IP grant.
 
-For example, suppose `allow_out=["api.example.com"]` and a single rule denies `host="api.example.com"` with `path="/admin"` and no `match.port`.
+For example, to deny only `/admin` on an allowed domain, follow the exact-host deny rule with an allow rule for the same host and scheme. Otherwise unmatched paths are also denied. With `scheme=http`, the rule does not affect HTTPS passthrough. Omitting the scheme also selects HTTPS inspection on 443.
 
-Both forms behave identically on HTTP port 80. The exact rule ties the domain grant, so `rules` governs the request. It denies `/admin` explicitly and `/other` because no rule matches. Neither falls back to the domain grant. A portless deny also covers custom ports already steered for the applicable scheme.
-
-The difference is on HTTPS port 443:
-
-- With `match.scheme="http"`, the rule does not apply. HTTPS passes through under the domain grant without path inspection.
-- With `match.scheme` omitted, the rule also applies to HTTPS. The proxy decrypts the request before checking its path. The results for `/admin` and `/other` are the same as for HTTP.
-
-To deny only `/admin`, append an allow rule with the same `host` and scheme scope but no path restriction after the deny rule. A portless allow covers only the default ports.
-
-Without valid SNI, HTTPS cannot use a domain grant. If any entry in `rules` covers this HTTPS port, the proxy cannot rule it out and rejects the connection. This includes both allow and deny rules: the method and path are not yet visible. Passthrough requires both an independent IP grant for the original destination address and port and no rules covering that HTTPS port.
+Without valid SNI, HTTPS passthrough requires an explicit IP grant for the original address and port **and** no rule covering that HTTPS port. Default allow is not enough.
 
 ## Control-plane merge and programming flow
 
@@ -245,7 +236,7 @@ network={
 
 If the template also carries a `CubeNetworkConfig`, CubeMaster merges template configuration with the current request:
 
-- `allowInternetAccess`: CubeMaster uses the value sent as `allow_internet_access` on creation, otherwise it inherits the template value. The Python, Node and Go SDKs send this flag only when false. Passing true through these SDKs does not override a template's false.
+- `allowInternetAccess`: an explicit `allow_internet_access` in the create request overrides the template value. Omitting it inherits the template value. The Python, Node and Go SDKs send this flag only when false, so passing true cannot override a template's false.
 - `allowOut`: request entries are appended to template entries and deduplicated by string.
 - `denyOut`: request entries are appended to template entries and deduplicated by string.
 - `rules`: request rules precede template rules. The first matching rule wins. Names must not be empty or whitespace-only and must be unique across the merged list. Repeating a template rule's `name` does not override it. CubeMaster rejects duplicates at merge time and the request returns `400`.
@@ -254,14 +245,7 @@ The merged `CubeNetworkConfig` is sent to Cubelet embedded network runtime, whic
 
 ### 3. Cubelet policy and map programming
 
-Cubelet sends CubeEgress a versioned policy through the loopback admin API (default `:9091`). HTTP and stream must agree on the policy. Domain grants are **not** appended to `rules`. A bare domain grants `80/http` and `443/https`; a scoped domain grants only its specified pair. Creating or updating a domain or rule policy requires a working CubeEgress.
-
-Cubelet programs static rows per TAP, not DNS-learned addresses:
-
-- `allow_out_v3`: IP/CIDR and L4 grants, on-demand resolver grants, and TCP steering rows. A domain or unrestricted host produces a port sentinel. It takes precedence over IP grants, including `<ip>:<port>:tcp`; CubeEgress still evaluates those grants independently. A single-IP L7 rule instead uses the exact `(IP, port, TCP)/56` key. A caller's TCP grant for that same IP and port conflicts with the rule and is rejected. An IP/CIDR grant without a port or a UDP grant can coexist with it.
-- `deny_out`: IP/CIDR denials, including `0.0.0.0/0` when internet access is disabled.
-
-For proxy policies, Cubelet reuses CubeVS's effective sandbox deny CIDRs as `deny_out_ips`. This field travels with the existing `revision`, contributes to the policy `digest` and appears in both the admin `PUT` and the startup `GET /v1/policies/dump`. The node denylist goes only to CubeVS `global_deny_out`, never into the sandbox policy.
+Creating or updating a domain or rule policy requires a working CubeEgress. Cubelet sends a versioned policy through the loopback admin API (default `:9091`) and programs static [TAP map entries](#entry-limits). It keeps domain grants separate from `rules` and sends the effective sandbox deny CIDRs as `deny_out_ips` for IP fallback. The node denylist stays in CubeVS.
 
 ## Updating the policy of a running sandbox
 
@@ -274,7 +258,7 @@ curl -X PUT "$CUBE_API/sandboxes/$SANDBOX_ID/network" \
 ```
 
 ::: warning Leaving out `allowInternetAccess` can restore internet access
-Omitting this flag removes the sandbox's implicit `0.0.0.0/0` deny-all. Unless another deny matches, even an update meant only to change `allowOut` can restore public and private access. This update does not change global policy. Cubelet adds recorded IPv4 resolver grants only if the replacement contains domain rules.
+Omitting this flag removes the sandbox's implicit `0.0.0.0/0` deny-all. Destinations outside the remaining denylist may become reachable. This update does not change global policy. Cubelet adds recorded IPv4 resolver grants only if the replacement contains domain grants or domain rules.
 
 Include `"allowInternetAccess": false` or an explicit `"denyOut": ["0.0.0.0/0"]` on every replacement to retain deny-all. This is required only if the replacement includes an `allowOut` domain, not for `rules` alone.
 :::
@@ -300,11 +284,9 @@ Closing a proxy connection does not itself delete the CubeVS session. While an L
 
 ### Policy versions and reconciliation
 
-Before persisting or delivering a policy, Cubelet compiles the CubeVS plan and checks final map capacity, proxy rules and the serialized admin request size (1 MiB maximum). A failed preflight leaves the old policy unchanged.
+Cubelet checks map capacity, proxy rules and the admin request size (1 MiB maximum) before changing a policy. For proxy changes, it verifies the policy or deletion in both HTTP and stream before updating the TAP. The replacement is committed only after the TAP update succeeds.
 
-For changes involving CubeEgress, Cubelet checks the current proxy state, then saves the last committed policy at a higher recovery revision before writing to the proxy. It verifies the sandbox identity (`policy_id`), `revision` and content `digest` in **both HTTP and stream**, or confirms deletion on both sides, before updating the TAP. Cubelet commits the replacement only after the TAP update succeeds. The revision is independent of the CubeVS session generation and the node denylist.
-
-If the initial proxy read fails, Cubelet keeps the previous policy and revision. If proxy delivery, TAP programming or the final state write fails, Cubelet attempts to restore the previous policy, deleting the new proxy policy if none existed before. This is not atomic: the data planes may temporarily disagree, and restoring grants cannot reopen closed connections. Pending recovery is retried in the background, not the failed replacement. Resubmit the complete policy if still needed. A client timeout or lost response alone does not establish whether the node committed the update.
+On failure, Cubelet retries recovery of the last committed policy, **not the failed replacement**. The data planes may temporarily disagree, and recovery cannot reopen closed connections. A client timeout alone does not establish whether the update committed. Verify the result and resubmit the complete policy if needed.
 
 ## How `from_cube` decides and forwards
 
@@ -388,12 +370,7 @@ SNAT rewrites the sandbox source address `169.254.68.6` to a routable host SNAT 
 
 ## Static L7 port steering and CubeEgress domain enforcement
 
-CubeVS does **not** perform DNS interception or IP learning in eBPF. Instead, domain policies (`allow_out` domains and `network.rules`) are enforced end-to-end by **static port steering in CubeVS + protocol-aware enforcement in CubeEgress**:
-
-1. **Guest DNS uses ordinary NAT**: for domain policies, Cubelet grants UDP/TCP 53 to the effective IPv4 resolvers. DNS answers do not create IP grants.
-2. **HTTP (`:8080`)**: decide by Host, then evaluate method and path when `rules` governs.
-3. **HTTPS (`:8443`)**: the stream listener prereads ClientHello SNI. When a domain grant or the sandbox IP policy allows the connection, the proxy relays TLS unchanged, preserving upstream certificates and mTLS. When `rules` govern, the stream goes to `127.0.0.1:18443` for MITM via conditional PROXY protocol (OpenResty patch `0003`), preserving client and original destination. Only the MITM path can check `Host == SNI`, inspect paths and inject credentials. No PROXY header goes upstream.
-4. **Upstream connections**: For HTTP, HTTPS MITM and HTTPS passthrough, including independent IP grants, CubeEgress connects to the original destination IPv4 address and port.
+DNS answers no longer create IP grants. CubeVS steers TCP according to the installed policy, whether or not the sandbox queried DNS. [CubeEgress](./security-proxy.md#how-it-intercepts) checks HTTP Host or TLS SNI and forwards allowed traffic to the original IPv4 address and port. Only HTTPS governed by `rules` requires MITM; other allowed HTTPS connections retain end-to-end TLS.
 
 ::: warning What a domain match proves
 CubeEgress does not resolve names or verify that a name resolves to the destination IP. A client can supply an allowed HTTP `Host` or passthrough TLS SNI even when connecting to an unrelated server. A match alone does not authenticate that server. For HTTPS MITM, CubeEgress still verifies the upstream certificate against the original SNI.
@@ -696,20 +673,7 @@ curl -i http://127.0.0.1:9091/admin/v1/ready
 sudo systemctl restart cube-sandbox-compute.target
 ```
 
-### Test steering and upgrades locally
-
-On a disposable Linux Docker host with eBPF/TC and TPROXY support, run the following from the repository root:
-
-```bash
-make -C CubeEgress test-tproxy IMAGE_TAG=local-test
-```
-
-The test uses a privileged container with `--network none`, a private bpffs and veth pairs in place of a microVM. After clearing legacy DNS grants, it keeps the TAP and kernel policy maps in place, stops CubeEgress, requests steering on a ninth port while the proxy is offline, and starts a new proxy process. A local HTTP server serves the Cubelet network controller's policy dump. The test checks that:
-
-- While the dump is pending, `/admin/v1/health` returns 200 and `/admin/v1/ready` returns 503. Already steered HTTP requests receive 403 rather than going direct, even with an independent CIDR grant.
-- **A failed offline update never takes effect automatically.** The ninth port still uses SNAT under the old CIDR grant after proxy restart and reconciliation. Only a successful explicit retry steers that port through CubeEgress to the same destination.
-
-The test also covers MITM and selective connection revocation. Set `CUBE_TEST_STREAMS=4096` to hold more idle HTTPS passthrough connections (default 16, range 1–4096). A separate set of 16 connections verifies that identical tuples are refused before cleanup and reconnect under the new policy afterward. The test does not cover a live cluster upgrade.
+While policies are loading, steered HTTP requests can return 403 instead of going direct, even with a matching IP grant.
 
 ## Platform global egress policy
 
@@ -823,17 +787,15 @@ As in `v0.9.0`, you can create or replace a policy containing `rules` without de
 For example, enable internet access and configure only an HTTPS rule for `sni="api.example.com"` on TCP/443. In `v0.9.0`, a connection to `other.example.com` at an IP not learned for the rule could go direct by default. Now the rule steers TCP/443 for **all destinations**. With SNI `other.example.com`, a public IP outside the denylist still works, but via TLS passthrough. A private address such as `10.0.0.8` needs an explicit IP grant. The steered port does not support arbitrary TCP.
 
 ::: warning One-way migration from DNS learning
-Upgrade Cubelet, CubeVS and CubeEgress together. Use the image built from `CubeEgress/Dockerfile`, which includes OpenResty patches `0003` (per-connection PROXY protocol), `0004` (closing revoked passthrough connections) and `0005` (rejecting startup when transparent listeners are unavailable). Replacing Lua files alone is insufficient.
-
-If `nginx -t` reports a `setsockopt(IP_TRANSPARENT)` failure, check kernel support for transparent proxying and verify that the container starts with `CAP_NET_ADMIN` or `CAP_NET_RAW`. Ordinary listening sockets cannot receive TPROXY traffic.
+Upgrade Cubelet, CubeVS and CubeEgress together. Use the complete image built from `CubeEgress/Dockerfile`; replacing Lua files alone omits required OpenResty patches. **Rollback to DNS learning is unsupported.**
 
 If a policy has no revision or TAP metadata is missing, Cubelet clears old grants before restoring steering. Sandboxes that need the proxy temporarily deny external egress until both HTTP and stream confirm the desired policy. Existing connections may break during this interval. IP-only policies can be restored directly.
 
-Recovery removes legacy `domain:port:tcp`, `domain:port:udp` and `domain:icmp` grants, retaining valid IP grants including `ip:icmp`. Review saved policies and templates before upgrading; raw TCP is not automatically interpreted as HTTP or HTTPS. Choose the actual application scheme or an explicit IP/protocol grant. Rollback to the DNS-learning version is not supported.
+Recovery removes legacy `domain:port:tcp`, `domain:port:udp` and `domain:icmp` grants, retaining valid IP grants including `ip:icmp`. Review saved policies and templates before upgrading; raw TCP is not automatically interpreted as HTTP or HTTPS. Choose the actual application scheme or an explicit IP/protocol grant.
 
 Recovery replays otherwise valid legacy `rules` **without adding deny-all**. Its absence alone for `rules` does not block cloning or snapshot restore. Node migration does not rewrite CubeMaster's saved create spec. Legacy domain L4 grants in that spec can still fail validation. In that case, replace the running sandbox's full policy and verify the saved spec before cloning or taking a snapshot.
 
-Also review `rules` before upgrading. An IP Host requires explicit `scheme=http`, SNI cannot be an IP address, and HTTP rules cannot specify SNI. For HTTPS path checks use a DNS name covered by the server certificate. For TCP access alone, an `allow_out` entry such as `192.0.2.7:443:tcp` grants access without inspecting HTTP content.
+Check [rule syntax](#rules): an IP Host requires explicit `scheme=http`, SNI cannot be an IP address, and HTTP rules cannot specify SNI. Move custom TCP protocols to unsteered ports.
 
 If the remaining policy cannot be compiled (for example, an incompatible Host/SNI combination or conflicting HTTP and HTTPS schemes on one port), Cubelet does not skip individual rules. It installs `deny_out=["0.0.0.0/0"]` for that sandbox, removes its proxy policy and logs `quarantining incompatible policy`. Other sandboxes continue recovery. The original configuration is retained only in `quarantinedPolicy` in the sandbox state and is never delivered. Use the logged sandbox ID to submit a corrected full replacement. Restarting alone does not clear quarantine.
 

@@ -162,9 +162,25 @@ deny-all，仅用 `rules` 完整替换策略则清除两者。只有 `allow_out`
 也不会自动添加 deny-all。
 
 域名和策略更新探测使用 `SDK_E2E_DNS_ALLOW_TCP_PORT`（默认 443）及
-`SDK_E2E_DNS_ALLOW_SCHEME`（80 默认 HTTP，其余默认 HTTPS，可指定 `http` 或
-`https`）。非默认组合使用 `<域名>:<端口>:<协议>` 放行，并按相同的端口和协议探测。
-选择 HTTP 时，HTTPS 证书签发者检查使用 443；空闲 HTTPS 连接测试始终使用 443。
+`SDK_E2E_DNS_ALLOW_SCHEME`（80 默认 `http`，其余默认 `https`）。非标准组合
+使用 `<域名>:<端口>:<协议>` 放行。选择 HTTP 时，证书签发者检查使用 443；
+撤销域名授权的空闲连接测试始终使用 HTTPS 443。
+
+`cases/network/test_node_local_service.py` 在沙箱所在计算节点执行（需要
+`cube-dev` 和 `ip`，可用 `SDK_E2E_NODE_IP` 指定默认路由以外的节点地址）。
+在线更新用例使用临时端口和沙箱内的 Python 3（空闲连接用例还用 `mktemp`
+创建就绪标记文件）。TLS 用例在测试节点上通过 `openssl req -addext` 生成
+仅供探测客户端信任的证书。无需公网 DNS 或外部服务，节点级策略不能覆盖
+待测的沙箱策略。
+
+- 由无关域名的 HTTPS 规则牵引端口。在线添加沙箱 `/32` `deny_out` 后，
+  走 IP 回退的空闲连接必须主动关闭（不再发请求即收到 EOF 或重置），
+  新连接握手也应被拒绝。移除拒绝项后恢复透传。
+- HTTP 和 HTTPS 分别在同一端口核对服务端看到的源地址：直出时是沙箱 IP，
+  仅授权一个域名后变为 `cube-dev` 网段外的代理地址，删除授权并恢复默认
+  放行后重新变为原沙箱 IP。本项和上一项依赖默认放行，节点为私网地址时跳过。
+- 端口仅由域名授权牵引、没有规则覆盖时，即使默认拒绝，显式 IP/TCP 放行
+  仍允许不带 SNI 的 HTTPS 连接经代理透传。
 
 `cases/network/test_l7_egress.py` 在另一域名的规则牵引的 443 端口上固定同一个
 公网 IPv4，验证默认 TLS 透传、添加 `/32` 拒绝后阻断、再添加匹配的 TCP 放行后
@@ -176,15 +192,14 @@ deny-all，仅用 `rules` 完整替换策略则清除两者。只有 `allow_out`
 同一文件还验证域名精确度相同时选择 `rules`，
 即使后续规则的域名更精确，也按原顺序执行第一条完全匹配的规则。
 进入规则后，显式拒绝或路径未命中都不会回退至 `allow_out` 或默认公网放行。
-精确路径与末尾 `*` 前缀规则分开验证，匹配对象是去掉查询串的规范化 URI。
-L7 拒绝要求收到 HTTP 403 或观测到 TLS 握手阶段的拒绝，客户端编码失败、DNS
-解析失败和超时均不算通过。`SDK_E2E_DNS_ALLOW_BLOCKED_DOMAIN`（默认 `example.org`）
-应指向授权范围外的可达站点，因为上游不可用也可能导致 TLS 握手中断。
+精确路径与末尾 `*` 前缀规则匹配去掉查询串的规范化 URI。
+域名拒绝须收到 HTTP 403 或 TLS 握手拒绝；客户端编码错误、DNS 失败和超时均不算。
+`SDK_E2E_DNS_ALLOW_BLOCKED_DOMAIN`（默认 `example.org`）应指向授权范围外的
+可达站点，避免把上游握手失败误判为策略拒绝。
+
 `cases/network/test_l7_custom_port.py` 分别用 IP 和 `echo.example.test` 作为
-Host 请求同一本地 HTTP 服务。通过回显的 Host 和注入标记，验证代理将请求转发至
-原始目的 IP 和端口，无需解析该保留域名。
-自定义 HTTPS 端口测试单独核验证书签发者，瞬时错误
-使用独立的 curl 进程重试，失败时报告各次结果。
+Host 请求同一本地 HTTP 服务，核对回显的 Host 和注入标记。HTTPS 用例单独核对
+MITM 签发者，仅对瞬时错误启动新 curl 进程重试，失败时报告各次结果。
 
 L4 存量连接相关用例使用 `framework/network_probe.py` 里的 guest 侧 holder，它会
 刻意持续向对端发包：被撤销的流是在 guest 下一次发包时才被重判的，光挂着一个

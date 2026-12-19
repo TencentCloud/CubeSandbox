@@ -73,8 +73,8 @@ cubemastercli tpl create-from-image \
   --host      'git.internal:[2001:db8::1]'
 ```
 
-::: tip Guest hosts and egress policy
-If the application uses a `--host` / `hosts` entry, the mapped IP becomes its destination. [Egress policy](../network-policy.md) steers TCP without learning DNS answers. CubeEgress forwards allowed traffic to the original IPv4 address and port without resolving the name itself. For a fixed endpoint on an unsteered port, grant the IP, for example `10.0.0.8:443:tcp`, subject to global policy.
+::: tip `/etc/hosts` and egress policy
+`--host` / `hosts` sets the destination IP, not access permissions. [Domain grants and rules](../network-policy.md#configuration-syntax) still apply on steered ports, even without a DNS query.
 :::
 
 ::: details Advanced: Custom Guest Kernel Parameters (`--kernel-cmdline-append`)

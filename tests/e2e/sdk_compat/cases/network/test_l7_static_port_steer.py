@@ -14,7 +14,7 @@ from framework.capabilities import (
     NETWORK_DYNAMIC_UPDATE,
     NETWORK_L7_CUSTOM_PORT,
     NETWORK_L7_EGRESS,
-    capabilities_for_backend,
+    require_capabilities,
 )
 from framework.cleanup import safe_kill
 from framework.config import SdkE2EConfig
@@ -23,7 +23,7 @@ from framework.l7_egress import (
     is_mitm_ca_issuer,
     l7_command_timeout,
     raw_https_request_command,
-    tls_issuer_command,
+    read_tls_issuer,
 )
 
 LONGER_WILDCARD_HOST = os.environ.get("SDK_E2E_L7_LONGER_WILDCARD_HOST", "docs.cloud.google.com")
@@ -38,13 +38,6 @@ pytestmark = [
 ]
 
 
-def _skip_without_capabilities(backend: str) -> None:
-    caps = capabilities_for_backend(backend)
-    for cap in (NETWORK_L7_EGRESS, NETWORK_L7_CUSTOM_PORT):
-        if cap not in caps:
-            pytest.skip(f"backend {backend!r} does not support {cap}")
-
-
 def _assert_create_rejected(
     sdk_backend: str,
     sdk_e2e_config: SdkE2EConfig,
@@ -53,7 +46,7 @@ def _assert_create_rejected(
     create_options: dict,
     expected_substrings: tuple[str, ...],
 ) -> None:
-    _skip_without_capabilities(sdk_backend)
+    require_capabilities(sdk_backend, NETWORK_L7_EGRESS, NETWORK_L7_CUSTOM_PORT)
     if not sdk_e2e_config.cube_template_id:
         pytest.skip("a CubeSandbox template is required for SDK E2E create")
 
@@ -182,10 +175,7 @@ def test_more_specific_domain_passes_https_without_mitm(
     result = sdk_sandbox.run_command(request, timeout=timeout)
     assert_command_ok(result)
     assert result.stdout.startswith(("STATUS:2", "STATUS:3")), result.stdout[:300]
-    peer = sdk_sandbox.run_command(tls_issuer_command(host), timeout=timeout)
-    assert_command_ok(peer)
-    issuer = peer.stdout.strip()
-    assert issuer.startswith("ISSUER:") and not issuer.startswith("ISSUER:ERROR:"), issuer
+    issuer = read_tls_issuer(sdk_sandbox, sdk_e2e_config, host)
     assert not is_mitm_ca_issuer(issuer), issuer
     without_sni = sdk_sandbox.run_command(
         raw_https_request_command(host, host_header=host), timeout=timeout

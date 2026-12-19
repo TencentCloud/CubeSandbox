@@ -181,9 +181,19 @@ func (s *NetworkController) recoverPolicy(st *managedState) error {
 		st.QuarantinedPolicy = original
 		st.OperatorAllowOut = nil
 		st.CubeNetworkConfig = &CubeNetworkConfig{DenyOut: []string{"0.0.0.0/0"}}
+		// A legacy IP grant can fail current validation (e.g. 0.0.0.0/32)
+		// without ever having installed a proxy policy. Keep the deletion
+		// barrier for existing intents, proxy history and unknown targets.
+		st.EgressDelete = st.EgressDelete || st.PolicyDigest != "" || len(original.Rules) != 0 ||
+			slices.ContainsFunc(original.AllowOut, func(raw string) bool {
+				if reservedSteeringIP(raw) {
+					return false
+				}
+				_, _, _, domain, err := cubevs.ParseAllowOutDomainTarget(raw)
+				return err != nil || domain
+			})
 		st.PolicyRevision++
 		st.PolicyDigest = ""
-		st.EgressDelete = true
 	}
 	return nil
 }
@@ -271,6 +281,7 @@ func (s *NetworkController) replacePolicy(ctx context.Context, state *managedSta
 func (s *NetworkController) publishPolicy(state *managedState, policy persistedState, pending bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	delete(s.egressPublishing, state.SandboxID)
 	state.CubeNetworkConfig = policy.CubeNetworkConfig
 	state.OperatorAllowOut = policy.OperatorAllowOut
 	state.DNSAllowOutCIDRs = policy.DNSAllowOutCIDRs

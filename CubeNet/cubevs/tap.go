@@ -220,7 +220,7 @@ func UpsertTAPDevice(ifindex uint32, ip net.IP, id string, version uint32, opts 
 	if err := UpsertTAPDeviceMetadata(ifindex, ip, id, version); err != nil {
 		return err
 	}
-	return replaceNetPolicy(ifindex, opts)
+	return applyNetPolicy(ifindex, opts)
 }
 
 // DeleteTAPDevice removes all CubeVS state for a TAP device. It is a compatibility

@@ -204,8 +204,12 @@ port-scoped domains) require `allow_internet_access=False` or `0.0.0.0/0` in
 `deny_out`. Allow and deny `rules` can match Host or SNI without this
 restriction and do not add a deny-all entry.
 
-A `match.host` port suffix requires `scheme` and must equal `match.port` or
-its scheme default (HTTP 80, HTTPS 443).
+`match.port` requires `scheme`. Without `port`, steering and allow rules use
+HTTP/80 or HTTPS/443 (both if `scheme` is omitted). A deny without `port`
+also matches other ports already steered for that scheme, or all steered
+ports if `scheme` is omitted. To deny only HTTPS/443, set `scheme="https"`
+and `port=443`. A `match.host` port suffix cannot replace `match.port`: it
+requires `scheme` and must equal `match.port` or, if omitted, the scheme default.
 
 `match.host` is optional. An IPv4 address, including `/32` or a port suffix,
 requires explicit `scheme="http"` (case-insensitive). `match.sni` accepts
@@ -220,24 +224,29 @@ On each port, domain specificity selects **between** `allow_out` and `rules`:
 exact name, then longest matching wildcard suffix, then catch-all. Ties go
 to `rules`. Once `rules` wins, the first full match in list order decides;
 a deny or no full match rejects the request without fallback. An exact `allow_out` name beats
-a broader wildcard deny. When `allow_out` wins, HTTPS passes through by SNI
-without TLS termination or header injection.
+a broader wildcard deny. When `allow_out` wins, HTTPS passes through by SNI.
+
+`action.inject` can send credentials **in cleartext** on allowed HTTP requests.
+On allowed HTTPS requests, injection requires TLS interception (MITM) and
+a Host matching the SNI. TLS passthrough never injects headers.
 
 For a valid HTTP Host or HTTPS domain SNI, if neither `rules` nor a domain
 grant wins, CubeEgress checks the original destination IP and TCP port
 against explicit IP grants in `allow_out`, then sandbox `deny_out` (including
 built-in private network denies), and otherwise allows the request.
 `allow_internet_access=False` acts like `0.0.0.0/0` in `deny_out`.
-HTTPS without valid domain SNI cannot use this fallback. Only CubeVS
-enforces global denies.
+
+HTTPS without valid domain SNI is denied by default. It can pass through
+only if no rule covers that HTTPS port and a separate IP grant in `allow_out`
+covers the original destination IP and TCP port. Only CubeVS enforces global denies.
 
 #### E2B per-host request transforms (compat shape)
 
 For drop-in compatibility with E2B's
 [per-host request transforms](https://e2b.dev/docs/network/internet-access#per-host-request-transforms),
 `network["rules"]` also accepts a host-keyed mapping. Each `transform.headers`
-entry is converted into a CubeEgress L7 rule whose `action.inject` injects
-the same headers on outbound HTTPS requests to that host:
+entry becomes a CubeEgress L7 rule with `action.inject` for that host.
+The same HTTP and HTTPS injection conditions apply:
 
 ```python
 from cubesandbox import Sandbox

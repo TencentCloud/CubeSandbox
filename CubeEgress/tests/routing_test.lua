@@ -172,7 +172,7 @@ eq(routing.decide(p, "https", nil, dst, 9443), "deny") -- portless deny covers 9
 
 -- Names select policy; the original socket or PROXY tuple selects the peer.
 local old_ngx, old_get = ngx, policy.get
-local injected, sandbox
+local cleared, injected, sandbox
 policy.get = function(src)
     sandbox = src
     return p
@@ -188,17 +188,24 @@ _G.ngx = {
     shared = {meta_store = {get = function(_, key)
         if key == "bootstrap_status" then return "ready" end
     end}},
-    req = {clear_header = function() end, set_header = function(_, value) injected = value end},
+    req = {
+        clear_header = function(header) cleared = header end,
+        set_header = function(header, value)
+            eq(cleared, header)
+            injected = value
+        end,
+    },
 }
 local function request(status, rule_id)
     assert(policy.validate_policy(p))
-    injected, sandbox = nil, nil
+    cleared, injected, sandbox = nil, nil, nil
     ngx.ctx = {}
     eq(access.decide(), status)
     local decision = ngx.ctx.cube_decision
     eq(decision.rule_id, rule_id)
     eq(decision.allow, status == nil)
     if status then
+        eq(cleared, nil)
         eq(injected, nil)
     end
     return decision
@@ -221,6 +228,12 @@ eq(injected, nil)
 p.allow_out_domains = {}
 eq(request(nil, "broad").dst_ip, dst)
 eq(injected, "value")
+vars.http_host = ""
+eq(request(403).reason, "missing_host")
+vars.http_host = name .. ":8081"
+vars.scheme = "invalid"
+eq(request(403).reason, "invalid_scheme")
+vars.scheme = "http"
 p.rules = {needs_sni}
 eq(request(nil).dst_ip, dst)
 p.allow_out_domains = {domain(name, 8081, "http")}
@@ -283,6 +296,18 @@ vars.http_host, vars.ssl_server_name = name .. ":8443", name:upper() .. "."
 request(nil, "mitm")
 eq(injected, "value")
 eq(routing.canonical(vars.ssl_server_name), name)
+-- Simulate a failed final check after admission. The original header must
+-- already be gone, and the audit reason must survive without denying the request.
+local same_identity = routing.same_https_identity
+routing.same_https_identity = function(host, sni)
+    return not cleared and same_identity(host, sni)
+end
+local dropped = request(nil, "mitm")
+routing.same_https_identity = same_identity
+eq(cleared, "X-Test")
+eq(injected, nil)
+eq(dropped.inject_dropped, "g4_host_sni_mismatch")
+eq(dropped.security_event, true)
 vars.http_host = name .. "..:8443"
 eq(request(403).reason, "host_sni_mismatch")
 vars.http_host, vars.ssl_server_name = name .. ":8443", name .. ".."
@@ -292,7 +317,7 @@ vars.proxy_protocol_addr = ""
 eq(request(403).reason, "no_remote_addr")
 vars.proxy_protocol_addr = "192.168.1.3"
 vars.ssl_server_name = nil
-request(403)
+eq(request(403).reason, "host_sni_mismatch")
 vars.ssl_server_name = name
 vars.http_host = "other.test:8443"
 eq(request(403).reason, "host_sni_mismatch")

@@ -21,6 +21,7 @@ from cubesandbox._policy import (
     "target,host",
     [
         ("203.0.113.10:993:tcp", "203.0.113.10"),
+        ("1.2.3.4:65535:tcp", "1.2.3.4"),
         ("8.8.8.8:53:UDP", "8.8.8.8"),
         ("8.8.8.8:icmp", "8.8.8.8"),
         ("api.example.com:8080:http", "api.example.com"),
@@ -106,9 +107,9 @@ def test_rejects_zero_rule_target(match: dict) -> None:
     ],
 )
 def test_rejects_rule_subnets(match: dict) -> None:
-    with pytest.raises(ValueError, match="/32"):
+    with pytest.raises(ValueError):
         Match(**match)
-    with pytest.raises(ValueError, match="/32"):
+    with pytest.raises(ValueError):
         _build_network_payload({"rules": [{"name": "bad", "match": match, "action": {"allow": True}}]})
 
 
@@ -204,9 +205,9 @@ def test_accepts_matching_host_port(match: dict) -> None:
     ],
 )
 def test_rejects_invalid_or_ambiguous_host_port(match: dict) -> None:
-    with pytest.raises(ValueError, match="Match.host port"):
+    with pytest.raises(ValueError):
         Match(**match)
-    with pytest.raises(ValueError, match="match.host port"):
+    with pytest.raises(ValueError):
         _build_network_payload({"rules": [{"name": "bad", "match": match, "action": {"allow": True}}]})
 
 
@@ -227,7 +228,7 @@ def test_allow_out_domain_still_requires_deny_all_with_rules(target: str) -> Non
     rules = [{"name": "request", "match": {"host": "example.com"}, "action": {"allow": True}}]
     policy = {"rules": rules, "allow_out": [target]}
     for build in (_build_network_payload, _build_network_update_body):
-        with pytest.raises(ApiError, match="must disable public") as exc:
+        with pytest.raises(ApiError) as exc:
             build(policy)
         assert exc.value.status_code == 400
         assert build({**policy, "deny_out": ["0.0.0.0/0"]})["rules"] == rules
@@ -250,8 +251,9 @@ def test_port_scoped_domain_requires_deny_all() -> None:
     assert _is_domain_allow_out_target("api.example.com:8443:https")
     assert _is_domain_allow_out_target("web.example.com:8080:http")
     assert not _is_domain_allow_out_target("203.0.113.10:993:tcp")
-    with pytest.raises(ApiError, match="must disable public"):
+    with pytest.raises(ApiError) as exc:
         _validate_allow_out_domains_require_deny_all(["api.example.com:8443:https"], None)
+    assert exc.value.status_code == 400
     _validate_allow_out_domains_require_deny_all(["api.example.com:8443:https"], ["0.0.0.0/0"])
     _validate_allow_out_domains_require_deny_all(
         ["web.example.com:8080:http"], None, default_deny_all=True

@@ -182,10 +182,9 @@ one-click 不会在目标机额外创建一层全局 `configs/`，而是直接�
   - `cubelet_conf.default_timeout_insec`: cluster default sandbox idle TTL when the client omits `timeout`; unset or `<= 0` means **no cluster-wide idle timeout** (shipped default `-1`). See [lifecycle — 设计与运维要点](../../docs/zh/guide/lifecycle.md#集群默认空闲超时default_timeout_insec)。
 - `Cubelet/config/` -> `Cubelet/config/`
 - `Cubelet/dynamicconf/` -> `Cubelet/dynamicconf/`
-- `CUBE_L7_MARK_{HTTP,HTTPS,MASK}` → `/etc/cubeegress/l7-marks.conf`：Cubelet 与 TPROXY 共用两个不同且位于掩码内的 mark。HTTP 使用 `8080`；HTTPS 由 `8443` 上的 stream 监听器根据 SNI 选择透传或转至内部 MITM（`127.0.0.1:18443`）。
-- `CUBE_SANDBOX_NETWORK_CIDR` 为 Cubelet、CubeEgress 和 TPROXY 设置同一网段。CubeEgress 使用沙箱连接的原始目的 IP 访问上游，不再自行解析域名。
-- CubeEgress 启动检查和 quickcheck 默认访问 `127.0.0.1:${CUBE_EGRESS_ADMIN_PORT:-9091}` 上的 `GET /admin/v1/ready`。HTTP 和 stream 策略任一未就绪时返回 `503`。`/admin/v1/health` 仅检查存活。请同步升级部署脚本和 CubeEgress 镜像，旧镜像不支持 `/ready`。
-- HTTP 和 stream 通过容器私有 tmpfs 上的 `/var/run/openresty/stream-sync/policy.sock` 同步策略，不再占用 `9092`。若管理端口使用 `9092`，请确保 Prometheus 不在同一地址监听该端口。
+- `CUBE_L7_MARK_{HTTP,HTTPS,MASK}`（环境变量） -> `/etc/cubeegress/l7-marks.conf` —— L7 egress 的 skb->mark 值，由 Cubelet 内置 network runtime 的 eBPF 数据面（负责打标）与 `cube-egress-iptables-init` 的 TPROXY 规则（负责匹配）共用。两侧读取同一文件并各自校验（`HTTP != HTTPS`、取值只能落在 mask 位内）。默认值与覆盖方式见 `env.example`。
+- `CUBE_SANDBOX_NETWORK_CIDR` 为 Cubelet、CubeEgress 和 TPROXY 设置同一网段。
+- 请同步升级 CubeEgress 镜像和脚本：启动检查和 quickcheck 要求 `/admin/v1/ready` 返回就绪（HTTP 和 stream 策略均已就绪），不能只检查 `/admin/v1/health`（存活）。参见[出网策略迁移与回滚限制](../../docs/zh/guide/network-policy.md#升级兼容性)。
 - `CubeAPI/bin/cube-api` -> `/usr/local/services/cubetoolbox/CubeAPI/bin/cube-api`
 - `support/` -> `/usr/local/services/cubetoolbox/support/`
 - `cubeproxy/` -> `/usr/local/services/cubetoolbox/cubeproxy/`

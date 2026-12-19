@@ -39,11 +39,18 @@ export type AuditLevel = "full" | "metadata" | "none";
  * IPv4 hosts (including /32) require explicit ``scheme: "http"``. SNI accepts
  * domains and wildcards with ``scheme: "https"`` or no scheme, never IPs.
  *
- * ``port`` requires ``scheme``. HTTP and HTTPS default to 80 and 443;
- * omitting both fields selects both defaults.
- * A host port suffix must match ``port`` or the single default selected by ``scheme``.
+ * ``port`` requires ``scheme``. Without ``port``, steering and allow rules use
+ * HTTP/80 or HTTPS/443 (both if ``scheme`` is omitted). A deny without ``port``
+ * also matches other ports already steered for that scheme, or all steered
+ * ports if ``scheme`` is omitted. A ``host:port`` suffix does not replace
+ * ``port``: it requires ``scheme`` and must equal ``port`` or, if omitted,
+ * the scheme default.
  * All rules and ``allowOut`` domains sharing a port in one sandbox must
  * agree on the scheme, even when the hosts differ.
+ *
+ * HTTPS without valid domain SNI is denied by default. It can pass through
+ * only if no rule covers that HTTPS port and a separate IP grant in
+ * ``allowOut`` covers the original destination IP and TCP port.
  */
 export interface Match {
   sni?: string;
@@ -55,8 +62,9 @@ export interface Match {
 }
 
 /**
- * Credential injection. Only honored when ``Action.allow`` is true and the
- * request is HTTPS with matching SNI/Host (server enforces).
+ * Inject headers only on allowed requests. HTTP sends injected credentials
+ * in cleartext. HTTPS injection requires TLS interception (MITM) and a Host
+ * matching the SNI. TLS passthrough never injects headers.
  */
 export interface Inject {
   header: string;
@@ -67,7 +75,7 @@ export interface Inject {
 /**
  * Rule action.
  *
- * - ``allow: true`` — pass the request through; optional credential injection.
+ * - ``allow: true`` — allow the request; optional credential injection.
  * - ``allow: false`` — reject (HTTP 403); ``inject`` is ignored if set.
  * - ``audit`` defaults to ``"metadata"`` server-side when omitted.
  */

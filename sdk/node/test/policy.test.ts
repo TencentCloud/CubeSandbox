@@ -36,7 +36,7 @@ describe("serializeRule", () => {
   ])("rejects an invalid or ambiguous host port in %o", (match) => {
     expect(() =>
       serializeRule({ name: "bad", match: match as Rule["match"], action: { allow: true } }),
-    ).toThrow("match.host port");
+    ).toThrow(/match\.host/);
   });
 
   it.each([
@@ -59,7 +59,7 @@ describe("serializeRule", () => {
     { sni: "198.51.100.0/31" },
     { host: "198.51.100.0/24:443", scheme: "https" as const },
   ])("rejects a subnet in %o", (match) => {
-    expect(() => serializeRule({ name: "bad", match, action: { allow: true } })).toThrow("/32");
+    expect(() => serializeRule({ name: "bad", match, action: { allow: true } })).toThrow(/match\.(host|sni)/);
   });
 
   it.each([
@@ -425,6 +425,7 @@ describe("port-scoped allowOut targets", () => {
   it.each([
     "203.0.113.10:993:tcp",
     "8.8.8.8:53:UDP",
+    "1.2.3.4:65535:tcp",
     "8.8.8.8:icmp",
     "10.0.0.56/32:3000:tcp",
     "10.0.0.56/32:icmp",
@@ -435,7 +436,7 @@ describe("port-scoped allowOut targets", () => {
   it.each(["api.example.com:8443:https", "*.example.com:9443:https", "API.Example.com.:8080:HTTP"])(
     "treats domain target %s as a domain that needs deny-all",
     (target) => {
-      expect(() => validateAllowOutDomainsRequireDenyAll([target])).toThrow(/must disable public/);
+      expect(() => validateAllowOutDomainsRequireDenyAll([target])).toThrow(ApiError);
       expect(() => validateAllowOutDomainsRequireDenyAll([target], ["0.0.0.0/0"])).not.toThrow();
       expect(() => validateAllowOutDomainsRequireDenyAll([target], undefined, true)).not.toThrow();
     },

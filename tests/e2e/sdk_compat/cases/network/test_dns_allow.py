@@ -11,17 +11,19 @@ import pytest
 from framework.assertions import assert_command_ok
 from framework.capabilities import NETWORK_DNS_ALLOW
 from framework.l7_egress import (
+    ALLOWED_DOMAIN,
     BLOCKED_DOMAIN,
     DOMAIN_PORT,
     DOMAIN_SCHEME,
+    L7_ATTEMPTS,
     L7_HTTP_TIMEOUT,
     assert_domain_blocked,
     domain_grant,
     domain_url,
     l7_command_timeout,
+    resolve_ipv4_script,
 )
 
-ALLOWED_DOMAIN = os.environ.get("SDK_E2E_DNS_ALLOW_DOMAIN", "example.com")
 ALLOWED_WILDCARD = os.environ.get("SDK_E2E_DNS_ALLOW_WILDCARD", "*.example.com")
 WILDCARD_SUBDOMAIN = os.environ.get(
     "SDK_E2E_DNS_ALLOW_WILDCARD_SUBDOMAIN",
@@ -38,73 +40,33 @@ pytestmark = [
 ]
 
 
-def _resolve_and_l7_probe_command(
-    host: str,
-    timeout: int,
-    *,
-    resolve_attempts: int = 3,
-    request_attempts: int = 1,
-) -> str:
-    """Resolve *host*, print addrs, then send a real HTTP/HTTPS request carrying SNI/Host.
-
-    Under static L7 port steering, configured ports are TPROXY'd to CubeEgress
-    before TLS ClientHello / HTTP parsing, so a bare TCP ``connect_ex`` would
-    succeed against the transparent proxy socket even for blocked domains.
-    Enforcing domain policy requires probing at the TLS/HTTP layer (SNI or Host).
-    """
-    return (
-        "python3 - <<'PY'\n"
-        "import socket, ssl, time, urllib.error, urllib.request\n"
-        f"host = {host!r}\n"
-        f"port = {DOMAIN_PORT!r}\n"
-        f"url = {domain_url(host)!r}\n"
-        f"timeout = {timeout!r}\n"
-        f"resolve_attempts = {resolve_attempts!r}\n"
-        f"request_attempts = {request_attempts!r}\n"
-        "infos = None\n"
-        "last = None\n"
-        "for attempt in range(resolve_attempts):\n"
-        "    try:\n"
-        "        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)\n"
-        "        break\n"
-        "    except Exception as exc:\n"
-        "        last = exc\n"
-        "        if attempt + 1 < resolve_attempts:\n"
-        "            time.sleep(min(2 ** attempt, 5))\n"
-        "if infos is None:\n"
-        "    print(f'RESOLVE:ERROR:{type(last).__name__}:{last}')\n"
-        "    raise SystemExit(0)\n"
-        "addrs = [sockaddr[0] for family, _, _, _, sockaddr in infos if family == socket.AF_INET]\n"
-        "print('RESOLVED:' + ','.join(dict.fromkeys(addrs)))\n"
-        "if not addrs:\n"
-        "    print('PROBE:ERROR:no_ipv4')\n"
-        "    raise SystemExit(0)\n"
-        "ctx = ssl._create_unverified_context()\n"
-        "req_err = None\n"
-        "for attempt in range(request_attempts):\n"
-        "    try:\n"
-        "        req = urllib.request.Request(url, method='GET', headers={'User-Agent': 'curl/8.0'})\n"
-        "        with urllib.request.urlopen(req, context=ctx, timeout=timeout) as resp:\n"
-        "            print(f'PROBE:STATUS:{resp.status}')\n"
-        "        break\n"
-        "    except urllib.error.HTTPError as exc:\n"
-        "        if exc.code in (502, 504) and attempt + 1 < request_attempts:\n"
-        "            exc.close()\n"
-        "            time.sleep(min(2 ** attempt, 5))\n"
-        "            continue\n"
-        "        print(f'PROBE:STATUS:{exc.code}')\n"
-        "        break\n"
-        "    except Exception as exc:\n"
-        "        req_err = exc\n"
-        "        if attempt + 1 < request_attempts:\n"
-        "            time.sleep(min(2 ** attempt, 5))\n"
-        "else:\n"
-        "    print(f'PROBE:ERROR:{type(req_err).__name__}:{req_err}')\n"
-        "PY"
+def _assert_domain_reachable(sandbox, config, host: str) -> None:
+    """Check IPv4 resolution and the L7 verdict; TCP alone only reaches the proxy."""
+    timeout = max(config.network_probe_timeout, L7_HTTP_TIMEOUT)
+    result = sandbox.run_command(
+        f"""python3 - <<'PY'
+import ssl, urllib.error, urllib.request
+{resolve_ipv4_script(host, DOMAIN_PORT)}
+ctx = ssl._create_unverified_context()
+for attempt in range({L7_ATTEMPTS}):
+    try:
+        req = urllib.request.Request({domain_url(host)!r}, headers={{'User-Agent': 'curl/8.0'}})
+        with urllib.request.urlopen(req, context=ctx, timeout={timeout!r}) as resp:
+            print(f'PROBE:STATUS:{{resp.status}}')
+        break
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        if exc.code not in (502, 504) or attempt + 1 == {L7_ATTEMPTS}:
+            print(f'PROBE:STATUS:{{exc.code}}')
+            break
+    except Exception as exc:
+        if attempt + 1 == {L7_ATTEMPTS}:
+            print(f'PROBE:ERROR:{{type(exc).__name__}}:{{exc}}')
+            break
+    time.sleep(min(2 ** attempt, 5))
+PY""",
+        timeout=l7_command_timeout(config.command_timeout, request_timeout=timeout),
     )
-
-
-def _assert_domain_reachable(result, host: str) -> None:
     assert_command_ok(result)
     lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
     resolve_err = next((line for line in lines if line.startswith("RESOLVE:ERROR:")), "")
@@ -138,13 +100,7 @@ def _assert_domain_reachable(result, host: str) -> None:
 )
 def test_domain_allow_out_blocks_other_domains(sdk_sandbox, sdk_e2e_config):
     """Exact domain allow_out permits matching TLS SNI or HTTP Host and blocks other domains."""
-    timeout = max(sdk_e2e_config.network_probe_timeout, L7_HTTP_TIMEOUT)
-    allowed = sdk_sandbox.run_command(
-        _resolve_and_l7_probe_command(ALLOWED_DOMAIN, timeout, request_attempts=3),
-        timeout=l7_command_timeout(sdk_e2e_config.command_timeout, request_timeout=timeout),
-    )
-    _assert_domain_reachable(allowed, ALLOWED_DOMAIN)
-
+    _assert_domain_reachable(sdk_sandbox, sdk_e2e_config, ALLOWED_DOMAIN)
     assert_domain_blocked(sdk_sandbox, sdk_e2e_config, BLOCKED_DOMAIN, DOMAIN_PORT, scheme=DOMAIN_SCHEME)
 
 
@@ -157,13 +113,6 @@ def test_domain_allow_out_blocks_other_domains(sdk_sandbox, sdk_e2e_config):
 )
 def test_wildcard_domain_allow_matches_subdomain_not_apex(sdk_sandbox, sdk_e2e_config):
     """``*.example.com`` matches subdomain; apex and unrelated domains are rejected."""
-    timeout = max(sdk_e2e_config.network_probe_timeout, L7_HTTP_TIMEOUT)
     assert_domain_blocked(sdk_sandbox, sdk_e2e_config, ALLOWED_DOMAIN, DOMAIN_PORT, scheme=DOMAIN_SCHEME)
-
-    subdomain = sdk_sandbox.run_command(
-        _resolve_and_l7_probe_command(WILDCARD_SUBDOMAIN, timeout, request_attempts=3),
-        timeout=l7_command_timeout(sdk_e2e_config.command_timeout, request_timeout=timeout),
-    )
-    _assert_domain_reachable(subdomain, WILDCARD_SUBDOMAIN)
-
+    _assert_domain_reachable(sdk_sandbox, sdk_e2e_config, WILDCARD_SUBDOMAIN)
     assert_domain_blocked(sdk_sandbox, sdk_e2e_config, BLOCKED_DOMAIN, DOMAIN_PORT, scheme=DOMAIN_SCHEME)

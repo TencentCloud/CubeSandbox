@@ -29,6 +29,7 @@ type fakeCubeEgressAdapter struct {
 	status      cubeegress.PolicyStatus
 	partial     bool
 	lastDelete  cubeegress.PolicyVersion
+	httpDeleted bool
 }
 
 func (f *fakeCubeEgressAdapter) Configured() bool {
@@ -72,7 +73,9 @@ func (f *fakeCubeEgressAdapter) DeletePolicy(_ context.Context, _ string, versio
 	}
 	f.deleteCalls++
 	f.lastDelete = version
-	if f.deleteErr == nil {
+	if f.httpDeleted {
+		f.status.PolicyVersion = cubeegress.PolicyVersion{}
+	} else if f.deleteErr == nil {
 		f.status = cubeegress.PolicyStatus{}
 	}
 	return f.deleteErr

@@ -32,48 +32,27 @@ nginx 仍可能切换为隧道。切换后的流量不会再经过 L7 规则检�
 
 ## 拦截链路
 
-全局策略未判定时，CubeVS **先**在 `allow_out_v3` 查找专用牵引哨兵
-`(0.0.0.0, port, TCP)/56`，未命中才查询真实目的地址。
-指定 IP 的 L7 规则只生成定向 `/56` 行。TPROXY 按 mark 将流量送往
-`CUBE_SANDBOX_NETWORK_CIDR` 对应网关上的监听器：
+CubeVS 将[选中的 TCP 连接](./network-policy.md#哪些流量会进入-cubeegress)牵引到两个 TPROXY 监听器之一：
 
-- **HTTP `0xCE010000` → `:8080`**：检查 Host 头并执行选中的策略。
-- **HTTPS `0xCE020000` → `:8443`**：stream 监听器预读 ClientHello SNI，不终止 TLS。
+- **HTTP `:8080`**：检查 Host 头并执行选中的策略。
+- **HTTPS `:8443`**：stream 监听器预读 ClientHello SNI，不终止 TLS。
   由域名授权或沙箱 IP 策略放行时，代理原样透传加密字节，保留上游证书和 mTLS。
   由 `rules` 管辖时转至 `127.0.0.1:18443` 做 MITM。仅此内部链路使用
-  PROXY 协议（OpenResty 补丁 `0003`）传递沙箱地址和原目的地址。切勿对外暴露此监听器。
+  PROXY 协议传递沙箱地址和原目的地址。切勿对外暴露此监听器。
   客户端必须信任 CubeEgress CA。代理在执行 HTTP 规则和注入请求头前校验 `Host == SNI`。
-  代理不会向上游发送 PROXY 头。
 
-对于 HTTP、HTTPS MITM 和 HTTPS 透传（含独立 IP 授权），CubeEgress 均连接沙箱的原目的 IPv4 地址和端口。
-沙箱可以通过 DNS、`/etc/hosts` 或直接指定 IP 选择目的地址。
-
-CubeEgress 不解析域名，也不检查域名是否解析到目的 IP。HTTP `Host` 和
-HTTPS 透传的 SNI 只是客户端声明，不能证明目标归属于该域名。
-HTTPS MITM 仍按原始 SNI 校验上游证书。
+CubeEgress 连接原目的 IPv4 地址和端口，不自行解析域名。HTTP `Host` 和透传 SNI
+不能证明目标归属于该域名。HTTPS MITM 按原始 SNI 校验上游证书。
 
 **自定义 TCP 协议必须使用对目标地址未牵引的端口。** IP 放行不会跳过监听器。
-HTTP 入口等待 HTTP 请求；HTTPS 入口先预读客户端数据，再连接上游。
-如果服务端先发数据，或客户端首包不足以完成预读，连接可能超时，不会自动转为纯 TCP 透传。
-即使部分非 TLS 首包能完成预读，也不代表该端口支持通用 TCP 透传。
+两个监听器都要等客户端先发数据，因此服务端先发数据的协议可能超时，不会自动转为纯 TCP 透传。
 
 ## 域名过滤
 
-CubeEgress 分开保存有序 `rules`、`allow_out_domains`、`allow_out_ips` 和 `deny_out_ips`。
-在适用的 scheme 和端口内，按 Host 或 SNI 比较两组域名匹配：
-精确域名优先，其次是后缀最长的通配域名，最后是 `*` 或不限定主机的规则。
-**同级由 `rules` 管辖**。这只决定使用哪组策略，不改变规则顺序。
-由 `rules` 管辖时，按配置顺序取第一条完整匹配。明确拒绝或无完整匹配时，即使 IP 策略允许也不回退。
-
-指定原目的 IP 的 HTTP 规则也视为精确匹配。对于有效 HTTP Host 或 HTTPS 域名 SNI，
-只有 `rules` 和域名放行项都不适用时，代理才按原目的 IPv4 地址和 TCP 端口判定。
-先查 `allow_out_ips`（含运维放行），命中则允许；再查 `deny_out_ips`，命中则拒绝；均未命中则默认允许。
-旧策略缺少 `deny_out_ips` 时，此处只接受显式 IP 授权。
-
-没有有效 SNI 时，只有具备独立 IP 授权且没有规则覆盖该 HTTPS 端口才可透传，不能默认放行。详见[域名放行与规则重叠](./network-policy.md#域名放行与规则重叠)。
-
-CubeEgress 通过版本对账保持 HTTP 与 stream 策略一致。确认更新前，stream worker 主动复核受影响的透传连接，
-包括空闲连接，关闭不再符合透传条件的连接。已升级的 WebSocket 隧道中的帧不会被重新检查。
+域名放行项和 `rules` 中更具体的匹配优先，同级时由 `rules` 决定。
+此时按配置顺序取第一条完整匹配，明确拒绝或无完整匹配均不回退。
+IP 回退和缺少 SNI 时的处理见[域名放行与规则重叠](./network-policy.md#域名放行与规则重叠)，
+已有透传连接的撤销见[策略更新](./network-policy.md#已经建立的连接会怎样)。
 
 ```python
 from cubesandbox import Sandbox, Rule, Match, Action
@@ -93,21 +72,21 @@ rules = [
     ),
 ]
 
-with Sandbox.create(allow_internet_access=False, network={"rules": rules}) as sb:
+with Sandbox.create(network={"rules": rules}) as sb:
     sb.commands.run("curl -s https://www.example.com")  # → 上游
-    sb.commands.run("curl -s https://example.com")      # 拒绝
+    sb.commands.run("curl -s https://example.com")      # → CubeEgress 返回 403
 ```
 
 匹配字段（全部可选，多个字段 AND 关系）：
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `scheme` | `"http"` / `"https"` | 大小写不敏感。见[自定义 L7 端口](#自定义-l7-端口)。 |
-| `port` | int | 要拦截的目的 TCP 端口，`1`–`65535`。必须与 `scheme` 同时设置。 |
+| `scheme` | `"http"` / `"https"` | 大小写不敏感。与 `port` 的搭配语义见[自定义 L7 端口](#自定义-l7-端口)。 |
+| `port` | int | 要拦截的目的 TCP 端口，`1`–`65535`。必须与 `scheme` 同时设置；见[自定义 L7 端口](#自定义-l7-端口)。 |
 | `sni` | string | TLS ClientHello 的 SNI；以 `*.` 开头时表示"任意子域"——`*.example.com` 同时命中 `www.example.com` 和 `foo.bar.example.com`，但**不**命中 apex |
 | `host` | string | 匹配 HTTP `Host:` 头（自动去除端口）；通配语义与 `sni` 相同 |
 | `method` | 方法列表 | 列表内 OR 关系（`["GET", "POST"]`） |
-| `path` | string | 匹配 `ngx.var.uri`；默认精确匹配，或以单个 `*` 结尾的前缀匹配（如 `/v1/*`） |
+| `path` | string | 匹配 `ngx.var.uri`；默认精确匹配，或以单个 `*` 结尾的前缀匹配（如 `/v1/*` 同时命中 `/v1/chat` 和 `/v1/embeddings`） |
 
 请求要同时满足所有出现的字段；未出现的字段视作通配。
 
@@ -147,29 +126,16 @@ rules = [
     ),
 ]
 
-with Sandbox.create(allow_internet_access=False, network={"rules": rules}) as sb:
+with Sandbox.create(network={"rules": rules}) as sb:
     sb.commands.run("curl -s https://api.internal.example:8443/health")
     sb.commands.run("curl -s http://metrics.internal.example:18080/")
     sb.commands.run("curl -s https://public.example/")  # → 被代理
 ```
 
-SDK 会提前检查部分格式错误。服务端校验以下约束，包括模板合并后的最终策略：
-
-- 规则名不能为空或仅含空白，且在同一策略中必须唯一。`method` 数组不能包含空字符串；
-  `audit` 只能为 `metadata`、`full` 或 `none`；每个注入项的 `header` 和 `secret` 均不能为空。
-- HTTPS 检查 Host 与 SNI 是否一致时忽略大小写和单个 DNS 尾点。转发时保留原始 Host 头。
-- `port` 必须在 `[1, 65535]`；`scheme` 必须是 `http` 或 `https`（大小写不敏感）。
-- `host` 和 `sni` 均可指定域名、`*.` 通配域名或 `*`。仅显式 `scheme=http` 的 `host` 还接受单个非零 IPv4 地址（可带 `/32`），不接受子网 CIDR。
-- `sni` 不接受 IP，也不能与 `scheme=http` 同时指定。省略 scheme 和端口时，带 `sni` 的规则仍牵引 80/443，但只可能匹配 HTTPS。
-- **每沙箱同端口单 scheme 唯一**：单个沙箱内，所有 `allow_out` 域名
-  条目与 `network.rules` 共享同一端口时必须使用同一 `scheme`
-  （`http` / `https`）；冲突策略会返回 `400 Bad Request`。
-- 牵引行与 IP 放行行共享 `allow_out_v3` 的 `8192` 条容量，没有单独的端口数上限。
-- **仅 `allow_out` 域名要求 deny-all**：域名放行项（含自定义端口）必须配合
-  `allow_internet_access=False` 或在 `deny_out` 中加入 `0.0.0.0/0`，
-  即使同时配置了 `network.rules`。单独配置规则或与 IP 放行项组合时，哪怕
-  `host` 或 `sni` 指定了域名，也不要求、更不会自动添加 deny-all。
-  详见[默认放行的适用范围](./network-policy.md#default-allow-scope)。
+同一沙箱内共享 TCP 端口的规则和域名放行项必须使用同一 scheme，即使目的地址不同。
+IP `host` 必须显式指定 `scheme=http`；`sni` 不能是 IP，也不能用于 HTTP。
+仅 `allow_out` 中的域名要求 deny-all，单独配置 `rules` 不要求。
+详见[配置语法](./network-policy.md#配置语法)和[数量上限](./network-policy.md#数量上限)。
 
 省略 `port` 对 allow 和 deny 规则的含义不同。**allow** 规则省略
 `port` 时只匹配对应 scheme 的默认端口。**deny** 规则省略 `port` 时，
@@ -407,9 +373,8 @@ SDK 命令使用 envd 单独初始化的环境，具体生命周期见下文。
 | `init_worker_phase.lua` / `bootstrap.lua` | `init_worker_by_lua`（worker 0）| 启动时从 Cubelet 内置 network runtime 拉取沙箱初始策略 |
 | `access_phase.lua` | `access_by_lua`（`:8080` / `:18443`）| HTTP 策略、MITM 的 `Host == SNI` 校验、注入及按原目的地址转发 |
 | `stream_phase.lua` | `preread_by_lua` / `log_by_lua`（`:8443`）| HTTPS 按 SNI 分流、透传连接跟踪和本地策略同步 |
-| `ipv4.lua` | （模块）| 为策略校验和路由解析 IPv4 地址和 CIDR |
 | `policy.lua` / `port_scheme.lua` | （模块）| 内存策略存储（`http`/`stream` 独立 shared dict）与 `(port, scheme)` 匹配 |
-| `admin.lua` | `:9091` 上的 `content_by_lua`（`CUBE_EGRESS_ADMIN_PORT`） | 沙箱策略 CRUD API |
+| `admin.lua` | `:9091` 上的 `content_by_lua`（默认；`CUBE_EGRESS_ADMIN_PORT`） | 策略 CRUD admin API |
 | `audit.lua` | `log_by_lua` / `ssl_certificate_by_lua` | 落 JSONL 请求审计与 TLS 握手事件日志 |
 | `redactor.lua` | （helper）| 把敏感数据从用户可见路径里抹掉 |
 

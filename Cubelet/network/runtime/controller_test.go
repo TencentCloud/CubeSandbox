@@ -271,6 +271,9 @@ func TestEnsureNetworkPostCreatingFailureCleansSynchronously(t *testing.T) {
 	if controller.store.Exists("sandbox-create-fail", StateFileSuccess) {
 		t.Fatal("success state exists after failed create")
 	}
+	if dump, err := controller.DumpEgressPolicies(context.Background()); err != nil || len(dump) != 0 {
+		t.Fatalf("failed create blocked bootstrap or leaked a candidate: %v, %v", dump, err)
+	}
 	entries := controller.tapPool.Entries()
 	if len(entries) != 1 || entries[0].State != TapPoolReady || entries[0].OwnerSandboxID != "" {
 		t.Fatalf("tap entries after synchronous create rollback = %#v, want one unowned Ready TAP", entries)

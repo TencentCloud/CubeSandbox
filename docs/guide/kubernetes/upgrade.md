@@ -141,12 +141,10 @@ helm test cube -n cube-system --timeout 20m --logs
 
 ### Rolling back a batch
 
-After [static L7 port steering migration](../network-policy.md#upgrade-compatibility), do not roll back to a DNS-learning release, even by reverting image tags.
-
 If you detect an issue during green-batch verification, the blue batch remains completely unaffected:
 
 - **Isolate the affected batch**: `cubeopscli node isolate <worker-01> <worker-02>` so new traffic stays on the untouched blue nodes.
-- **Revert the version**:
+- **Revert only to a compatible version**: After [migration to static L7 port steering](../network-policy.md#upgrade-compatibility), neither Helm rollback nor an image tag change can safely restore a DNS-learning release.
   - If the target historical revision had compute rollouts enabled and included the green nodes, run `helm rollback cube <revision> -n cube-system --wait --timeout 20m` (blue nodes already on that revision are not restarted).
   - If that revision was frozen or excluded the green nodes, use `helm upgrade` to reapply the previous image tags with the green batch explicitly targeted so those nodes are not left frozen.
 - **Canceling an active `pause-resume` rollout**: Reapply the previous settings with a chart and Operator that support `pause-resume` so the Operator restores paused sandboxes and clears its isolation.

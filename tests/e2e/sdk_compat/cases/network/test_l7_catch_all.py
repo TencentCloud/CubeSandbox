@@ -19,17 +19,17 @@ from framework.assertions import assert_command_ok
 from framework.capabilities import (
     NETWORK_DNS_ALLOW,
     NETWORK_L7_EGRESS,
-    capabilities_for_backend,
+    require_capabilities,
 )
 from framework.cleanup import safe_kill
 from framework.config import SdkE2EConfig
 from framework.l7_egress import (
-    L7_HTTP_TIMEOUT,
     assert_domain_blocked,
     assert_http_blocked,
     http_json_command,
     l7_command_timeout,
     raw_https_request_command,
+    resolve_ipv4_script,
 )
 
 HTTP_HOST = os.environ.get("SDK_E2E_L7_ECHO_HOST", "httpbun.com")
@@ -64,71 +64,24 @@ CATCH_ALL_RULES = [
 ]
 
 
-def _skip_without_capability(backend: str) -> None:
-    caps = capabilities_for_backend(backend)
-    for capability in (NETWORK_L7_EGRESS, NETWORK_DNS_ALLOW):
-        if capability not in caps:
-            pytest.skip(f"backend {backend!r} does not support {capability}")
-
-
-def _probe_command(host: str, port: int, timeout: int, *, resolve: bool) -> str:
-    """TCP-probe *host*:*port*. When *resolve* is set, look the name up first.
-
-    DNS lookups are retried. The TCP result is not: OK versus FAIL is the
-    policy verdict.
-    """
-    return (
-        "python3 - <<'PY'\n"
-        "import socket, time\n"
-        f"host = {host!r}\n"
-        f"port = {port!r}\n"
-        f"timeout = {timeout!r}\n"
-        f"resolve = {resolve!r}\n"
-        "target = host\n"
-        "if resolve:\n"
-        "    infos = None\n"
-        "    last = None\n"
-        "    for attempt in range(3):\n"
-        "        try:\n"
-        "            infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)\n"
-        "            break\n"
-        "        except Exception as exc:\n"
-        "            last = exc\n"
-        "            if attempt + 1 < 3:\n"
-        "                time.sleep(min(2 ** attempt, 5))\n"
-        "    if infos is None:\n"
-        "        print(f'RESOLVE:ERROR:{type(last).__name__}:{last}')\n"
-        "        raise SystemExit(0)\n"
-        "    addrs = []\n"
-        "    for family, _, _, _, sockaddr in infos:\n"
-        "        if family == socket.AF_INET:\n"
-        "            addrs.append(sockaddr[0])\n"
-        "    addrs = list(dict.fromkeys(addrs))\n"
-        "    print('RESOLVED:' + ','.join(addrs))\n"
-        "    if not addrs:\n"
-        "        print('PROBE:ERROR:no_ipv4')\n"
-        "        raise SystemExit(0)\n"
-        "    target = addrs[0]\n"
-        "s = socket.socket()\n"
-        "try:\n"
-        "    s.settimeout(timeout)\n"
-        "    rc = s.connect_ex((target, port))\n"
-        "    print('PROBE:OK' if rc == 0 else f'PROBE:FAIL:{rc}')\n"
-        "except Exception as exc:\n"
-        "    print(f'PROBE:ERROR:{type(exc).__name__}:{exc}')\n"
-        "finally:\n"
-        "    s.close()\n"
-        "PY"
+def _assert_blocked(sandbox, config, host: str, port: int) -> None:
+    """Retry the lookup, but probe the non-steered TCP port only once."""
+    result = sandbox.run_command(
+        f"""python3 - <<'PY'
+{resolve_ipv4_script(host, port)}
+with socket.socket() as s:
+    try:
+        s.settimeout({config.network_probe_timeout!r})
+        rc = s.connect_ex((addrs[0], {port}))
+        print('PROBE:OK' if rc == 0 else f'PROBE:FAIL:{{rc}}')
+    except Exception as exc:
+        print(f'PROBE:ERROR:{{type(exc).__name__}}:{{exc}}')
+PY""",
+        timeout=config.command_timeout,
     )
-
-
-def _lines(result) -> list[str]:
     assert_command_ok(result)
-    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
-
-
-def _assert_blocked(result, label: str) -> None:
-    lines = _lines(result)
+    label = f"{host}:{port}"
+    lines = result.stdout.splitlines()
     resolve_err = next((line for line in lines if line.startswith("RESOLVE:ERROR:")), "")
     assert not resolve_err, (
         f"{label} DNS failed inside the sandbox; "
@@ -146,7 +99,7 @@ def _assert_blocked(result, label: str) -> None:
 
 def _http_status(sdk_sandbox, sdk_e2e_config, url: str) -> int:
     result = sdk_sandbox.run_command(
-        http_json_command(url, timeout=L7_HTTP_TIMEOUT),
+        http_json_command(url),
         timeout=l7_command_timeout(sdk_e2e_config.command_timeout),
     )
     assert_command_ok(result)
@@ -184,11 +137,7 @@ def test_catch_all_allows_only_http_and_https(sdk_sandbox, sdk_e2e_config):
     )
 
     # Non-steered L4 port (TCP/22) stays closed by deny-all.
-    other = sdk_sandbox.run_command(
-        _probe_command(EXTRA_HOST, EXTRA_PORT, sdk_e2e_config.network_probe_timeout, resolve=True),
-        timeout=sdk_e2e_config.command_timeout,
-    )
-    _assert_blocked(other, f"{EXTRA_HOST}:{EXTRA_PORT}")
+    _assert_blocked(sdk_sandbox, sdk_e2e_config, EXTRA_HOST, EXTRA_PORT)
 
 
 @pytest.mark.sandbox_create_options(
@@ -214,7 +163,7 @@ def test_rule_before_catch_all_wins(sdk_sandbox, sdk_e2e_config):
 
 def test_catch_all_allows_credential_injection(sdk_backend: str, sdk_e2e_config: SdkE2EConfig):
     """A catch-all rule can carry credential injection."""
-    _skip_without_capability(sdk_backend)
+    require_capabilities(sdk_backend, NETWORK_L7_EGRESS, NETWORK_DNS_ALLOW)
     adapter = None
     try:
         adapter = create_adapter(

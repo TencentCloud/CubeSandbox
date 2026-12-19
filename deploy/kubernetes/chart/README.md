@@ -872,26 +872,15 @@ CubeEgress always runs inside the Cube Node Big Pod:
 - `cube-egress-net` waits for the `cube-dev` interface, applies the upstream `CubeEgress/scripts/cube-egress-iptables-init.sh` rules, periodically reapplies them, and removes them on Pod termination;
 - CubeMaster and CubeAPI both mount the same CA Secret at `/etc/cube/ca` so template CA bake and AgentHub/OpenClaw CA injection use the same trust root.
 
-Set `cubeNode.network.cidr` once for Cubelet and both egress containers
-(`CUBE_SANDBOX_NETWORK_CIDR`). The listeners and TPROXY use its first usable
-address; `cubeEgress.network.tproxyOnIP` is no longer needed. HTTP uses `8080`.
-For HTTPS, the stream listener on `8443` uses SNI to choose between passthrough
-and internal MITM (`127.0.0.1:18443`). Do not expose the internal listener.
-CubeEgress connects to the sandbox connection's original destination IP
-without resolving the hostname again.
+Set `cubeNode.network.cidr` for Cubelet and both egress containers. TPROXY and
+the listeners use its first usable address; remove `cubeEgress.network.tproxyOnIP`.
+Keep the MITM listener (`127.0.0.1:18443`) and policy sync volume private.
 
-Both probes use `cubeEgress.adminPort` unless their ports are explicitly set.
-`GET /admin/v1/health` checks liveness. `GET /admin/v1/ready` returns `503`
-until HTTP and stream have both loaded their policies and the internal sync
-channel is reachable. An empty `bootstrapURL` skips loading for development
-only. Upgrade the CubeEgress image together with the chart: older images lack
-`/admin/v1/ready`. If reusing old values, remove any readiness path set to
-`/admin/v1/health` and any stale probe port overrides.
-
-HTTP mirrors policy changes to stream via the private Unix socket
-`/var/run/openresty/stream-sync/policy.sock` in the container's `emptyDir`.
-No TCP sync port is needed, including on host-network nodes using `9092`
-for Prometheus. Do not share this volume with other containers.
+Upgrade the chart and CubeEgress image together. Older images lack the
+`/admin/v1/ready` probe, which checks both HTTP and stream policy readiness.
+When reusing values, remove stale probe port overrides (default: `cubeEgress.adminPort`)
+and any readiness override pointing to `/admin/v1/health` (liveness only).
+Review [egress migration and rollback limits](../../../docs/guide/network-policy.md#upgrade-compatibility).
 
 Default CA mode is `selfSigned`; the chart creates and reuses a release-scoped Secret named `<release>-egress-ca` with:
 

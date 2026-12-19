@@ -195,6 +195,17 @@ func (s *NetworkController) putEgressPolicy(ctx context.Context, state *managedS
 		// Never PUT on a failed read: the remote revision is unknown.
 		var putErr error
 		if err == nil {
+			// Start only after the proxy answers, never while waiting for
+			// bootstrap. Reconciliation uses the published state itself;
+			// creation and replacement send a private candidate.
+			s.mu.Lock()
+			if s.states[state.SandboxID] != state {
+				if s.egressPublishing == nil {
+					s.egressPublishing = make(map[string]struct{})
+				}
+				s.egressPublishing[state.SandboxID] = struct{}{}
+			}
+			s.mu.Unlock()
 			putErr = s.cubeEgressAdapter.PutPolicy(ctx, state.SandboxIP, cubeegress.SandboxID(state.SandboxID), in)
 			if cubeegress.IsPermanent(putErr) {
 				return putErr
@@ -268,6 +279,12 @@ func (s *NetworkController) deleteEgressPolicy(ctx context.Context, sandboxIP st
 // large bootstrap never holds the controller lock during hashing.
 func (s *NetworkController) DumpEgressPolicies(_ context.Context) (map[string]map[string]any, error) {
 	s.mu.Lock()
+	if len(s.egressPublishing) != 0 {
+		// Bootstrap treats absence as a versioned DELETE. Ask it to retry
+		// instead of fencing a PUT that has not reached s.states yet.
+		s.mu.Unlock()
+		return nil, ErrEgressPublishing
+	}
 	states := make([]persistedState, 0, len(s.states))
 	for _, st := range s.states {
 		if st.EgressDelete {

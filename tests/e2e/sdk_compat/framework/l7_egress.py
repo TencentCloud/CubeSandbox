@@ -14,17 +14,16 @@ L7_HTTP_TIMEOUT = int(os.environ.get("SDK_E2E_L7_HTTP_TIMEOUT", "15"))
 L7_ATTEMPTS = 3
 L7_BLOCKING_PHASES_PER_ATTEMPT = 4
 L7_COMMAND_MARGIN = 5
+ALLOWED_DOMAIN = os.environ.get("SDK_E2E_DNS_ALLOW_DOMAIN", "example.com")
 DOMAIN_PORT = int(os.environ.get("SDK_E2E_DNS_ALLOW_TCP_PORT", "443"))
 DOMAIN_SCHEME = os.environ.get("SDK_E2E_DNS_ALLOW_SCHEME", "http" if DOMAIN_PORT == 80 else "https")
 if DOMAIN_SCHEME not in ("http", "https") or not 1 <= DOMAIN_PORT <= 65535:
-    raise ValueError("SDK_E2E_DNS_ALLOW_SCHEME must be http or https and TCP_PORT must be 1..65535")
-# Use the same reachable site exercised by the default policy-update tests.
-# An unavailable upstream can also close a connection during the handshake.
+    raise ValueError(
+        "SDK_E2E_DNS_ALLOW_SCHEME must be http or https and SDK_E2E_DNS_ALLOW_TCP_PORT must be 1..65535"
+    )
+# An unavailable upstream can also close the connection during the handshake.
 BLOCKED_DOMAIN = os.environ.get("SDK_E2E_DNS_ALLOW_BLOCKED_DOMAIN", "example.org")
-# CubeEgress MITM CA CN. The authoritative value (one-click prepare and the
-# k8s chart, deploy/.../cube-egress-prepare.sh + chart values caCommonName) is
-# "CubeSandbox Egress MITM CA". Override with SDK_E2E_L7_MITM_CA_CN if a
-# deployment customized it. A regex fallback also tolerates spacing variants.
+# Default CN from one-click and the Kubernetes chart.
 MITM_CA_CN = os.environ.get("SDK_E2E_L7_MITM_CA_CN", "CubeSandbox Egress MITM CA")
 
 
@@ -37,6 +36,26 @@ def domain_grant(host: str) -> str:
 
 def domain_url(host: str) -> str:
     return f"{DOMAIN_SCHEME}://{host}:{DOMAIN_PORT}/"
+
+
+def resolve_ipv4_script(host: str, port: int) -> str:
+    """Guest Python prelude: populate addrs or stop before the policy probe."""
+    return f"""import socket, time
+for attempt in range({L7_ATTEMPTS}):
+    try:
+        infos = socket.getaddrinfo({host!r}, {port}, socket.AF_INET, socket.SOCK_STREAM)
+        break
+    except Exception as exc:
+        if attempt + 1 == {L7_ATTEMPTS}:
+            print(f'RESOLVE:ERROR:{{type(exc).__name__}}:{{exc}}')
+            raise SystemExit(0)
+        time.sleep(min(2 ** attempt, 5))
+addrs = list(dict.fromkeys(info[4][0] for info in infos if info[0] == socket.AF_INET))
+print('RESOLVED:' + ','.join(addrs))
+if not addrs:
+    print('PROBE:ERROR:no_ipv4')
+    raise SystemExit(0)
+"""
 
 
 def is_mitm_ca_issuer(issuer: str, expected_cn: str = MITM_CA_CN) -> bool:
@@ -91,24 +110,37 @@ def http_json_command(
         "    except urllib.error.HTTPError as exc:\n"
         "        if exc.code in (502, 504) and attempt + 1 < attempts:\n"
         "            exc.close()\n"
-        "            if backoff_enabled:\n"
-        "                time.sleep(min(2 ** attempt, 5))\n"
-        "            continue\n"
-        "        try:\n"
-        "            body = exc.read().decode('utf-8', errors='replace')\n"
-        "        except Exception as body_exc:\n"
-        "            body = f'<failed to read response body: {body_exc}>'\n"
-        "        print(f'STATUS:{exc.code}')\n"
-        "        print(body)\n"
-        "        break\n"
+        "        else:\n"
+        "            try:\n"
+        "                body = exc.read().decode('utf-8', errors='replace')\n"
+        "            except Exception as body_exc:\n"
+        "                body = f'<failed to read response body: {body_exc}>'\n"
+        "            print(f'STATUS:{exc.code}')\n"
+        "            print(body)\n"
+        "            break\n"
         "    except Exception as exc:\n"
         "        last = exc\n"
-        "        if attempt + 1 < attempts and backoff_enabled:\n"
-        "            time.sleep(min(2 ** attempt, 5))\n"
+        "    if attempt + 1 < attempts and backoff_enabled:\n"
+        "        time.sleep(min(2 ** attempt, 5))\n"
         "else:\n"
         "    print(f'ERROR:{type(last).__name__}:{last}')\n"
         "PY"
     )
+
+
+def assert_http_reachable(sandbox, config, url: str, *, headers: dict[str, str] | None = None) -> None:
+    """A domain grant must reach the origin, not a policy denial or gateway error."""
+    timeout = max(config.network_probe_timeout, L7_HTTP_TIMEOUT)
+    result = sandbox.run_command(
+        http_json_command(url, headers=headers, timeout=timeout),
+        timeout=l7_command_timeout(config.command_timeout, request_timeout=timeout),
+    )
+    assert_command_ok(result)
+    line = result.stdout.partition("\n")[0]
+    detail = f"stdout={result.stdout[:300]!r} stderr={result.stderr[:200]!r}"
+    assert line.startswith("STATUS:"), f"{url} should succeed; {detail}"
+    status = int(line.split(":", 1)[1])
+    assert status != 403 and status < 500, f"{url} returned unexpected status {status}; {detail}"
 
 
 def raw_https_request_command(
@@ -229,6 +261,21 @@ def tls_issuer_command(
         "print('ISSUER:' + out.strip())\n"
         "PY"
     )
+
+
+def read_tls_issuer(sandbox, config, host: str, *, port: int = 443, sni: str | None = None) -> str:
+    """Fail on probe errors before deciding whether a connection was intercepted."""
+    result = sandbox.run_command(
+        tls_issuer_command(host, port=port, sni=sni),
+        timeout=l7_command_timeout(config.command_timeout),
+    )
+    assert_command_ok(result)
+    line = result.stdout.strip()
+    assert line.startswith("ISSUER:") and not line.startswith("ISSUER:ERROR:"), (
+        f"expected ISSUER: from {host}:{port} (SNI={sni or host}, openssl missing or failed?); "
+        f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    )
+    return line[len("ISSUER:") :]
 
 
 def assert_http_blocked(result, label: str) -> None:

@@ -21,11 +21,17 @@ import (
 // IPv4 Host values (including /32) require Scheme "http". SNI accepts
 // domains and wildcards with Scheme "https" or no Scheme, never IPs.
 //
-// Port requires Scheme. HTTP and HTTPS default to 80 and 443 respectively;
-// omitting both fields selects both defaults.
-// A Host port suffix must match Port or the single default selected by Scheme.
+// Port requires Scheme. Without Port, steering and allow rules use HTTP/80
+// or HTTPS/443 (both if Scheme is omitted). A deny without Port also matches
+// other ports already steered for that scheme, or all steered ports if Scheme
+// is omitted. A Host port suffix does not replace Port: it requires Scheme
+// and must equal Port or, if omitted, the scheme default.
 // All rules and AllowOut domains sharing a port in one sandbox must agree
 // on its scheme, even when the hosts differ.
+//
+// HTTPS without valid domain SNI is denied by default. It can pass through
+// only if no rule covers that HTTPS port and a separate IP grant in AllowOut
+// covers the original destination IP and TCP port.
 type Match struct {
 	SNI    string   `json:"sni,omitempty"`
 	Host   string   `json:"host,omitempty"`
@@ -104,8 +110,10 @@ func (m Match) normalized() Match {
 	return m
 }
 
-// Inject injects a credential header on an allowed HTTPS request whose
-// SNI/Host matches (server-enforced). Format defaults to "${SECRET}".
+// Inject adds a credential header to allowed requests. HTTP sends injected
+// credentials in cleartext. HTTPS injection requires TLS interception (MITM)
+// and a Host matching the SNI. TLS passthrough never injects headers.
+// Format defaults to "${SECRET}".
 type Inject struct {
 	Header string `json:"header"`
 	Secret string `json:"secret"`
@@ -128,9 +136,9 @@ func (i Inject) Render() string {
 	return strings.ReplaceAll(format, "${SECRET}", i.Secret)
 }
 
-// Action is a rule action. Allow passes the request through (optionally
-// injecting credentials); !Allow rejects it with HTTP 403. Audit defaults to
-// "metadata" server-side when empty.
+// Action is a rule action. Allow permits optional credential injection;
+// !Allow rejects the request with HTTP 403. Audit defaults to "metadata"
+// server-side when empty.
 type Action struct {
 	Allow  bool     `json:"allow"`
 	Inject []Inject `json:"inject,omitempty"`

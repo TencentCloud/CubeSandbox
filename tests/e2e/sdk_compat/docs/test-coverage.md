@@ -245,10 +245,27 @@ Only bare or port-scoped domains in `allow_out` require deny-all. `rules` alone
 or with IP/CIDR entries do not require or add it.
 
 Domain and policy-update probes use `SDK_E2E_DNS_ALLOW_TCP_PORT` (default 443)
-and `SDK_E2E_DNS_ALLOW_SCHEME` (HTTP on 80, HTTPS otherwise; set `http` or `https`
-to override). Non-default bindings use `<domain>:<port>:<scheme>` grants and
-matching probes. The HTTPS issuer check uses 443 when HTTP is selected; the
-idle HTTPS connection test always uses 443.
+and `SDK_E2E_DNS_ALLOW_SCHEME` (`http` on 80, `https` otherwise). Nonstandard
+pairs use `<domain>:<port>:<scheme>` grants. The issuer check uses 443 for
+HTTP configurations; the idle domain-revocation test always uses HTTPS on 443.
+
+`cases/network/test_node_local_service.py` runs on the sandbox's compute node
+(`cube-dev`, `ip`; override the default-route address with `SDK_E2E_NODE_IP`).
+Its policy-update cases use ephemeral ports and guest Python 3 (`mktemp` for
+the idle connection's readiness signal). TLS cases use `openssl req -addext`
+on the runner to generate a certificate trusted only by the probe. They need
+neither public DNS nor an external origin. Node policy must leave the
+destination to sandbox policy.
+
+- An unrelated HTTPS rule steers the port. Adding a sandbox `/32` `deny_out`
+  must close the idle IP-fallback stream (EOF or reset without another request)
+  and reject a new handshake. Removing the deny restores passthrough.
+- For both HTTP and HTTPS, the origin sees the sandbox IP, then a proxy peer
+  outside the `cube-dev` subnet under a single domain grant, then the original
+  sandbox IP on the same port after restoring default allow. Both this and the
+  idle case skip private node addresses because they require default allow.
+- On a port steered by a domain grant with no covering rule, an explicit
+  IP/TCP grant allows HTTPS without SNI through the proxy, even under deny-all.
 
 `cases/network/test_l7_egress.py` pins one public IPv4 on port 443 steered by
 a rule for another name. It checks TLS passthrough by default, rejection after
@@ -262,17 +279,16 @@ The same file covers an exact domain tie: `rules` wins,
 the first full match in list order applies even if a later rule has a more
 specific domain. Explicit denies and path misses cannot fall back to `allow_out`
 or default public access once rules govern the name.
-Exact and trailing-star prefix rules are tested separately against the normalized
-URI, excluding the query. L7 denial checks require HTTP 403 or a rejection during
-the TLS handshake. Local encoding errors, DNS failures and timeouts do not count.
-Set `SDK_E2E_DNS_ALLOW_BLOCKED_DOMAIN` (default `example.org`) to a reachable
-site outside the grant: an unavailable upstream can also close a TLS handshake.
+Exact and trailing-star prefix rules match the normalized URI without the query.
+Domain denial requires HTTP 403 or a TLS handshake rejection, never a local
+encoding error, DNS failure or timeout. Use a reachable, ungranted
+`SDK_E2E_DNS_ALLOW_BLOCKED_DOMAIN` (default `example.org`) to avoid mistaking
+upstream handshake failures for denial.
+
 `cases/network/test_l7_custom_port.py` sends both an IP literal and
-`echo.example.test` as Host to the same local HTTP server. The echoed Host and
-injected marker verify that the proxy applies the rule at the original IP and
-port without looking up the reserved name.
-The custom HTTPS port test checks the MITM issuer separately and retries transient
-failures with fresh curl processes, reporting each attempt on failure.
+`echo.example.test` as Host to one local HTTP server and checks the echoed Host
+and injected marker. For HTTPS it checks the MITM issuer separately, retries
+transient failures in fresh curl processes and reports each attempt on failure.
 
 Shared TCP / public-access probe helpers live in
 `framework/network_probe.py`.

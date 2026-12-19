@@ -11,15 +11,18 @@ CubeVS eBPF global_deny_out -> real sandbox traffic.
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import re
 import socketserver
+import ssl
 import subprocess
 import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 import yaml
@@ -293,6 +296,145 @@ PY"""
             )
 
 
+@pytest.fixture
+def recovery_origins(node_ip, tmp_path):
+    cert, key = tmp_path / "origin.pem", tmp_path / "origin.key"
+    subprocess.run([
+        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        "-subj", "/CN=*.example.test", "-addext", "subjectAltName=DNS:*.example.test",
+        "-keyout", key, "-out", cert,
+    ], check=True, capture_output=True, timeout=30)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert, key)
+    origin = ThreadingHTTPServer((node_ip, 0), _OkHandler)
+    # Let request threads handle the handshake so shutdown never waits on a client.
+    origin.socket = tls.wrap_socket(origin.socket, server_side=True, do_handshake_on_connect=False)
+    with _serve(origin) as https_port, _local_tcp_listener() as port:
+        yield port, https_port, cert.read_text()
+
+
+@pytest.mark.skipif(
+    not os.environ.get("GLOBAL_EGRESS_RECOVERY_HOOK"),
+    reason="requires an isolated compute node and a policy recovery hook",
+)
+def test_policy_recovery_and_clone(sandboxes, node_ip, recovery_origins) -> None:
+    """A failed replacement must not reach bootstrap, the TAP or subsequent clones."""
+    import httpx
+    from cubesandbox import ApiError
+
+    hook = os.environ["GLOBAL_EGRESS_RECOVERY_HOOK"]
+    state_dir = Path(os.getenv("CUBELET_NETWORK_STATE_DIR", "/dev/shm/cubelet/network-runtime/state"))
+    admin = os.getenv("CUBE_EGRESS_ADMIN_URL", "http://127.0.0.1:9091").rstrip("/")
+    dump = os.getenv("CUBE_EGRESS_BOOTSTRAP_URL", "http://127.0.0.1:9998/v1/policies/dump")
+    hosts = ("before.example.test", "after.example.test")
+    port, https_port, ca = recovery_origins
+    # The extra port switches from an IP grant to an HTTP steering entry.
+    old = [f"{hosts[0]}:{https_port}:https", f"{node_ip}:{port}:tcp"]
+    new = [f"{hosts[1]}:{https_port}:https", f"{hosts[1]}:{port}:http"]
+    parent = sandboxes.create(allow_internet_access=False, network={"allow_out": old}, timeout=600)
+    replacement = {"allow_internet_access": False, "allow_out": new}
+
+    def control(action):
+        subprocess.run([hook, action, parent.sandbox_id], check=True, timeout=120)
+
+    def check_state(sb, grants, offline):
+        info = sb.get_info()
+        assert info["allowInternetAccess"] is False
+        assert sorted(info["network"]["allowOut"]) == sorted(grants)
+        path, = state_dir.glob(f"*/{sb.sandbox_id}.success.json")
+        saved = json.loads(path.read_text())
+        cfg = saved["cubeNetworkConfig"]
+        assert saved["sandboxID"] == sb.sandbox_id and cfg["allowInternetAccess"] is False
+        assert sorted(g for g in cfg["allowOut"] if not g.endswith((":53:tcp", ":53:udp"))) == sorted(grants)
+        ip, rev, digest = saved["sandboxIP"], saved["policyRevision"], saved["policyDigest"]
+        assert rev > 0 and digest
+        published = httpx.get(dump, trust_env=False).raise_for_status().json()["policies"][ip]
+        assert (published["policy_id"], published["revision"], published["digest"]) == (
+            sb.sandbox_id, rev, digest
+        )
+        if not offline:
+            proxy = httpx.get(f"{admin}/admin/v1/policies/{ip}", trust_env=False).raise_for_status().json()
+            for prefix in ("", "stream_"):
+                assert proxy[prefix + "policy_id"] == sb.sandbox_id
+                assert proxy[prefix + "revision"] == rev
+                assert proxy[prefix + "digest"] == digest
+        maps = json.loads(subprocess.check_output([
+            "cubevsmapdump", "-compact", "-map", "allow_out_v3", "-ifindex", str(saved["tapIfIndex"]),
+        ], text=True, timeout=10))["maps"]
+        tap, = maps["allow_out_v3"]
+        steered = {
+            (p["port"], p["scheme"]) for e in tap["entries"]
+            if e["l7_sentinel"] and e["l7_required"] for p in e["ports"]
+        }
+        expected = {(https_port, "https")}
+        if grants == new:
+            expected.add((port, "http"))
+        assert steered == expected
+        return ip, rev, digest
+
+    def check(sb, grants, *, offline=False):
+        version = check_state(sb, grants, offline)
+        # Use the same destination throughout. Verify the real origin's certificate
+        # and body; a resolver error or a timeout is not proof of a policy denial.
+        output = _run_cmd(sb, f"""python3 - <<'PY'
+import http.client, ssl
+ctx = ssl.create_default_context(cadata={ca!r})
+for name in {hosts!r}:
+    for port in {[port] if offline else [port, https_port]!r}:
+        conn = http.client.HTTPConnection({node_ip!r}, port, timeout=4)
+        conn.connect()
+        if port == {https_port}:
+            try:
+                conn.sock = ctx.wrap_socket(conn.sock, server_hostname=name)
+            except (ConnectionResetError, ssl.SSLEOFError):
+                print("denied")
+                continue
+        conn.request("GET", "/", headers={{"Host": f"{{name}}:{{port}}"}})
+        res = conn.getresponse()
+        if res.status == 200:
+            assert res.read() == b"ok"
+        print(res.status)
+        conn.close()
+PY""")
+        if offline:
+            assert output.splitlines() == ["200", "200"]
+        elif grants == new:
+            assert output.splitlines() == ["403", "denied", "200", "200"]
+        else:
+            assert output.splitlines() == ["200", "200", "200", "denied"]
+        return version
+
+    def check_clone(grants, digest):
+        child, = parent.clone(1)
+        sandboxes.created.append(child)
+        assert check(child, grants)[2] == digest
+        return child
+
+    boot = _run_cmd(parent, "cat /proc/sys/kernel/random/boot_id")
+    initial = check(parent, old)
+    try:
+        control("stop-egress")
+        with pytest.raises(ApiError) as exc:
+            parent.update_network(replacement)
+        assert exc.value.status_code == 500
+        assert check(parent, old, offline=True) == initial
+    finally:
+        control("start-egress")
+    assert check(parent, old) == initial
+    control("restart-cubelet")
+    assert check(parent, old) == initial
+    assert _run_cmd(parent, "cat /proc/sys/kernel/random/boot_id") == boot
+    first = check_clone(old, initial[2])
+    parent.update_network(replacement)
+    revised = check(parent, new)
+    assert revised[:2] == (initial[0], initial[1] + 1) and revised[2] != initial[2]
+    check_clone(new, revised[2])
+    parent.update_network(replacement)
+    assert check(parent, new) == revised
+    assert _run_cmd(parent, "cat /proc/sys/kernel/random/boot_id") == boot
+    assert check(first, old)[2] == initial[2]
+
+
 def test_udp_and_tcp_blocked_by_global_deny(apply_policy, sandboxes, node_ip):
     # A connected UDP client rejects replies sourced from a different interface.
     # Reuse the source port so CubeVS sees the same UDP tuple across revisions.
@@ -500,8 +642,10 @@ def test_global_deny_overrides_default_dns(default_dns, apply_policy, sandboxes)
     _resolve(sb, servers, phase="globally denied platform DNS", blocked=True)
     _assert_tcp_blocked(sb, servers[0], 53)
     apply_policy(deny=[])
-    _resolve(sb, servers, phase="platform DNS restored after clearing global deny")
+    destination = _resolve(sb, servers, phase="platform DNS restored after clearing global deny")
     _assert_tcp_ok(sb, servers[0], 53)
+    # This checks connectivity to the steered port, not upstream authorization.
+    _assert_tcp_ok(sb, destination, 443)
 
 
 def test_implicit_dns_grant_preserves_l7_domain_deny(default_dns, apply_policy, sandboxes):

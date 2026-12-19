@@ -107,9 +107,7 @@ CubeEgress（OpenResty + Lua）通过 TPROXY 接收选定的 HTTP 和 HTTPS 连�
 - **凭据注入**——追加 `Authorization` 头，使密钥永不进入沙箱。
 - **访问审计**——可将代理判定记录到每台主机的 JSONL 审计日志。
 
-对于 HTTPS，CubeEgress 在 `:8443` 预读 ClientHello SNI。由 `rules` 管辖的连接转至 `127.0.0.1:18443` 解密检查，客户端必须信任 CubeEgress 根 CA。其他连接若由域名授权或[沙箱 IP 策略](../guide/network-policy.md#default-allow-scope)放行，则透传并保留上游证书。
-
-CubeEgress 将放行的流量转发至沙箱的原目的 IPv4 地址和端口，不自行解析域名。HTTP Host 和透传 SNI 只是客户端声明，不能证明目标归属于该域名。HTTPS MITM 按原始 SNI 校验上游证书。
+对于 HTTPS，[CubeEgress 根据 SNI 分流](../guide/security-proxy.md#拦截链路)。仅在 `rules` 要求解密检查时，客户端才需要信任 CubeEgress 根 CA。透传时保留上游证书。
 
 ### WebUI
 

@@ -102,12 +102,10 @@ domain grant, and switching on L7 interception mid-run. Unlike
 E2B — where `network.rules` is create-only — L7 rules can be changed on a
 running sandbox.
 
-A bare domain steers HTTP/80 and HTTPS/443. CubeEgress checks HTTP Host or
-TLS SNI and forwards to the original destination IP and port. DNS answers
-do not grant IP access. While switching domains, the script sends HTTPS
-requests to both names because TCP alone would only reach the proxy. Removing
-the last grant also removes steering and implicit DNS access, so the script
-checks TCP/443 directly against the previous HTTPS peer's IPv4 address.
+While switching domains, the script sends HTTPS requests to both names:
+a TCP handshake alone only proves that the proxy is reachable. Removing
+the last domain grant also removes steering and implicit DNS access in this
+example, so the script checks TCP/443 against the previous peer's IPv4 address.
 
 ## 3. Policy Summary
 
@@ -203,15 +201,11 @@ that is passed to Cubelet when the VM is created:
 | `network.deny_out` | `DenyOut` (CIDR list) | Drop matching destinations |
 | `update_network(...)` | `UpdateNetworkPolicy` | Converge the live policy maps, then re-evaluate established connections |
 
-Only domains in `allow_out` (including `api.example.com:8443:https`) require
-`allow_internet_access=False` or `0.0.0.0/0` in `deny_out` on creation and
-every replacement, even alongside `rules`. Rules alone do not require deny-all,
-even when `host` or `sni` names a domain.
-
-For example, with internet access enabled and only an HTTPS rule for
-`api.example.com`, CubeVS can still allow unsteered TCP/22 by default.
-The rule steers TCP/443 for all destinations, so CubeEgress rejects
-`other.example.com` on that port without a separate grant.
+Domains in `allow_out` require `allow_internet_access=False` or `0.0.0.0/0`
+in `deny_out` on creation and every replacement. A bare domain steers HTTP/80
+and HTTPS/443 for all destinations. CubeEgress checks Host or SNI; DNS answers
+do not grant IP access. With `rules` alone, unmatched names can still be allowed
+by [sandbox IP policy](../../docs/guide/network-policy.md#overlapping-domain-grants-and-rules).
 
 ## 7. Troubleshooting
 

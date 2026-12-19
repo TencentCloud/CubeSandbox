@@ -73,8 +73,8 @@ cubemastercli tpl create-from-image \
   --host      'git.internal:[2001:db8::1]'
 ```
 
-::: tip 沙箱 hosts 与出网策略
-如果应用使用 `--host` / `hosts` 条目，映射的 IP 就是它的目的地址。[出网策略](../network-policy.md) 按 TCP 牵引，不依赖 DNS 应答学习。CubeEgress 将放行的流量转发至原目的 IPv4 地址和端口，不自行解析域名。若目标为未牵引端口上的固定地址，请在全局策略允许的前提下按 IP 放行，例如 `10.0.0.8:443:tcp`。
+::: tip `/etc/hosts` 与出网策略
+`--host` / `hosts` 只指定目的 IP，不授予访问权限。即使没有 DNS 查询，已牵引端口上的[域名放行项和规则](../network-policy.md#配置语法)仍然生效。
 :::
 
 ::: details 高级选项：自定义 Guest 内核参数（`--kernel-cmdline-append`）

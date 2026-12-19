@@ -21,6 +21,9 @@ var ErrEnsureNetworkCommitted = errors.New("network ensure success is already co
 // surface it as a client-side conflict rather than a server error.
 var ErrNetworkNotActive = errors.New("sandbox network is not active")
 
+// ErrEgressPublishing asks bootstrap to retry rather than apply an incomplete dump.
+var ErrEgressPublishing = errors.New("egress policy publication in progress")
+
 // NetworkRuntime is the in-process network runtime interface used by Cubelet.
 // Implementations must make EnsureNetwork and ReleaseNetwork idempotent for the
 // same sandbox so Cubelet can safely retry after process or RPC failures.

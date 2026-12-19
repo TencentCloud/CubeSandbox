@@ -2,7 +2,7 @@
 
 默认情况下，CubeSandbox 保持原有出网行为：CubeVS 会把沙箱出站包直接送到节点主网卡。这条路径简单，适合单网卡节点，但无法让 Linux 路由表选择其他出口设备，例如第二块网卡、GRE 隧道、VXLAN 设备、VPN 接口或策略路由路径。
 
-可选的 **cube-router** 模式只改变宿主机侧的出网路径，不改变 IP 策略、静态 TCP 牵引、CubeEgress 过滤或端口映射。
+可选的 **cube-router** 模式只改变宿主机侧的出网路径。沙箱网络策略、静态 TCP 端口牵引、CubeEgress L7 代理、端口映射的语义保持不变。
 
 ## 什么时候启用
 
@@ -91,7 +91,7 @@ tcpdump -ni <egress-device> host <destination-ip>
 ## 注意事项
 
 - cube-router 不改变沙箱的 `allow_out`、`deny_out` 或 L7 `rules` 语义。
-- CubeEgress 仍处理 CubeVS 和 TPROXY 选定的 HTTP 与 HTTPS 连接。
+- CubeEgress 仍然处理由 CubeVS 和宿主机 TPROXY 规则选中的 HTTP/HTTPS 流量。
 - 不要为了测试 cube-router 修改宿主机全局默认路由。建议为待验证目标添加更精确的 host route 或策略路由。
 - 如需关闭该功能，设置 `CUBE_SANDBOX_CUBE_ROUTER_ENABLE=0`，然后走正常升级/重装流程，让生成配置和宿主机网络状态重新收敛。
 

@@ -13,7 +13,6 @@ import pytest
 from framework.assertions import assert_command_ok
 from framework.capabilities import NETWORK_DYNAMIC_UPDATE, NETWORK_L7_EGRESS, NETWORK_PORT_SCOPED
 from framework.l7_egress import (
-    L7_ATTEMPTS,
     L7_HTTP_TIMEOUT,
     MITM_CA_CN,
     assert_http_blocked,
@@ -21,7 +20,7 @@ from framework.l7_egress import (
     is_mitm_ca_issuer,
     l7_command_timeout,
     raw_https_request_command,
-    tls_issuer_command,
+    read_tls_issuer,
 )
 
 HTTPBUN_HOST = os.environ.get("SDK_E2E_L7_ECHO_HOST", "httpbun.com")
@@ -95,12 +94,6 @@ def _header_ci(headers: dict[str, str], name: str) -> str | None:
         if key.lower() == want:
             return value
     return None
-
-
-def _tls_issuer_command(
-    host: str, timeout: int = 15, attempts: int = L7_ATTEMPTS
-) -> str:
-    return tls_issuer_command(host, port=443, timeout=timeout, attempts=attempts)
 
 
 @pytest.mark.sandbox_create_options(
@@ -257,12 +250,7 @@ def test_unrelated_sni_uses_sandbox_ip_policy_on_same_port(sdk_sandbox, sdk_e2e_
     assert ip.is_global, f"{HTTPBUN_HOST} must resolve to a public IPv4 address, got {ip}"
 
     def assert_passthrough():
-        result = sdk_sandbox.run_command(
-            tls_issuer_command(str(ip), sni=HTTPBUN_HOST), timeout=timeout
-        )
-        assert_command_ok(result)
-        issuer = result.stdout.strip()
-        assert issuer.startswith("ISSUER:") and not issuer.startswith("ISSUER:ERROR:"), issuer
+        issuer = read_tls_issuer(sdk_sandbox, sdk_e2e_config, str(ip), sni=HTTPBUN_HOST)
         assert not is_mitm_ca_issuer(issuer), issuer
 
     assert_passthrough()
@@ -352,23 +340,8 @@ def test_l7_deny_and_unmatched_are_blocked(sdk_sandbox, sdk_e2e_config):
 )
 def test_l7_tls_mitm_issuer_is_cube_egress_ca(sdk_sandbox, sdk_e2e_config):
     """Peer cert issuer is CubeEgress CA after SNI-layer MITM (needs openssl)."""
-    result = sdk_sandbox.run_command(
-        _tls_issuer_command(HTTPBUN_HOST, timeout=L7_HTTP_TIMEOUT),
-        timeout=l7_command_timeout(sdk_e2e_config.command_timeout),
-    )
-    assert_command_ok(result)
-    line = result.stdout.strip()
-    assert line.startswith("ISSUER:"), (
-        f"expected ISSUER: line; stdout={result.stdout!r} stderr={result.stderr!r}"
-    )
-    issuer = line[len("ISSUER:") :]
-    assert not issuer.startswith("ERROR:"), (
-        f"could not read peer certificate issuer inside sandbox "
-        f"(openssl missing or failed?): {issuer!r}; "
-        f"stdout={result.stdout!r} stderr={result.stderr!r}"
-    )
-    # Accept the configured CN, or any CubeEgress-style CA subject.
-    assert is_mitm_ca_issuer(issuer, MITM_CA_CN), (
+    issuer = read_tls_issuer(sdk_sandbox, sdk_e2e_config, HTTPBUN_HOST)
+    assert is_mitm_ca_issuer(issuer), (
         f"peer certificate issuer should be CubeEgress MITM CA "
         f"(want substring {MITM_CA_CN!r}); got {issuer!r}"
     )

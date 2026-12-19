@@ -2,6 +2,7 @@ package cubevs
 
 import (
 	"net"
+	"slices"
 	"strings"
 	"testing"
 	"unsafe"
@@ -11,6 +12,48 @@ import (
 )
 
 func boolPtr(b bool) *bool { return &b }
+
+func TestPinnedAllowOutLayout(t *testing.T) {
+	// Old pins survive upgrades; checking only Go round trips would miss ABI drift.
+	var key lpmKeyV3
+	var v2 netPolicyValueV2
+	var v3 netPolicyValueV3
+	if unsafe.Sizeof(key) != 12 || unsafe.Offsetof(key.IP) != 4 ||
+		unsafe.Offsetof(key.Port) != 8 || unsafe.Offsetof(key.Proto) != 10 {
+		t.Fatal("allow_out_v3 key no longer matches the pinned LPM trie")
+	}
+	if unsafe.Sizeof(v2) != 16 || unsafe.Offsetof(v2.ExpiresAtNS) != 0 || unsafe.Offsetof(v2.Flags) != 8 ||
+		unsafe.Sizeof(v3) != 16 || unsafe.Offsetof(v3.ExpiresAtNS) != 0 || unsafe.Offsetof(v3.Flags) != 8 ||
+		unsafe.Offsetof(v3.Scheme) != 9 || unsafe.Offsetof(v3.KeyPrefixlen) != 10 ||
+		netPolicyFlagL7Required != 1 || netPolicyFlagL7Sentinel != 4 {
+		t.Fatal("allow_out migration or steering value ABI changed")
+	}
+}
+
+func TestStaticPolicyUsesDistinctKeysAndKeepsDefaultDenies(t *testing.T) {
+	allow := []string{"192.0.2.1", "192.0.2.1/32"}
+	deny := []string{"198.51.100.1/24", "198.51.100.0/24", "127.0.0.1/8"}
+	for _, internet := range []bool{true, false} {
+		plan, err := buildNetPolicyPlan(MVMOptions{AllowInternetAccess: &internet, AllowOut: &allow, DenyOut: &deny})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "198.51.100.0/24"
+		if !internet {
+			want = "0.0.0.0/0"
+		}
+		got := effectiveDenyOutEntriesForReplace(plan)
+		if len(plan.allowOutEntries) != 1 || len(got) != len(alwaysDeniedSandboxCIDRs)+1 {
+			t.Fatalf("unexpected normalized policy: allow=%v deny=%v", plan.allowOutEntries, got)
+		}
+		for _, cidr := range append([]string{want}, alwaysDeniedSandboxCIDRs...) {
+			key := mustParseCIDRForTest(t, cidr)
+			if !slices.ContainsFunc(got, func(e denyOutPolicyEntry) bool { return e.key == key }) {
+				t.Errorf("missing deny %s (internet=%t)", cidr, internet)
+			}
+		}
+	}
+}
 
 func TestValidateTAPDevicePolicyCompilesEffectiveRows(t *testing.T) {
 	var deny []string
@@ -131,6 +174,12 @@ func TestBuildNetPolicyPlanMoreThanEightSteeredPorts(t *testing.T) {
 }
 
 func TestBuildNetPolicyPlanRejectsInvalidSteering(t *testing.T) {
+	blank := []string{"   "}
+	for _, opts := range []MVMOptions{{AllowOut: &blank}, {DenyOut: &blank}} {
+		if _, err := buildNetPolicyPlan(opts); err == nil {
+			t.Fatal("blank IP target accepted")
+		}
+	}
 	for _, target := range []string{"0.0.0.0", "0.0.0.0/32", "0.0.0.0:80:tcp", "0.0.0.0/32:53:udp", "0.0.0.0:icmp", "::ffff:0.0.0.0"} {
 		if _, _, _, _, err := ParseAllowOutDomainTarget(target); err == nil {
 			t.Errorf("ParseAllowOutDomainTarget accepted %q", target)

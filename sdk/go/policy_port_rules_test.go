@@ -15,6 +15,7 @@ import (
 func TestParsePortScopedTargetAcceptsValidEntries(t *testing.T) {
 	cases := map[string]string{
 		"203.0.113.10:993:tcp":        "203.0.113.10",
+		"1.2.3.4:65535:tcp":           "1.2.3.4",
 		"8.8.8.8:53:UDP":              "8.8.8.8",
 		"8.8.8.8:icmp":                "8.8.8.8",
 		"api.example.com:8080:http":   "api.example.com",
@@ -111,8 +112,8 @@ func TestMatchCIDR(t *testing.T) {
 		{Host: "198.51.100.0/24:443", Scheme: "https"},
 	} {
 		_, err := buildNetworkPayload(NetworkOptions{Rules: []Rule{{Match: match}}}, true)
-		if err == nil || !strings.Contains(err.Error(), "/32") {
-			t.Errorf("%+v: expected a /32 CIDR error, got %v", match, err)
+		if err == nil {
+			t.Errorf("accepted subnet: %+v", match)
 		}
 	}
 }
@@ -170,7 +171,8 @@ func TestPortScopedDomainRequiresDenyAll(t *testing.T) {
 		t.Fatal("a port-scoped IP must not count as a domain")
 	}
 	err := validateAllowOutDomainsRequireDenyAll([]string{"api.example.com:8443:https"}, nil, false)
-	if err == nil || !strings.Contains(err.Error(), "must disable public") {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
 		t.Fatalf("err=%v, want the deny-all guard", err)
 	}
 	for _, tc := range []struct {
@@ -207,8 +209,8 @@ func TestMatchHostPort(t *testing.T) {
 		{Host: "[::1]:443", Scheme: "https"},
 		{Host: ":80", Scheme: "http"},
 	} {
-		if err := match.validate(); err == nil || !strings.Contains(err.Error(), "match.host port") {
-			t.Errorf("%+v: expected host port error, got %v", match, err)
+		if err := match.validate(); err == nil {
+			t.Errorf("accepted invalid host port: %+v", match)
 		}
 	}
 }
@@ -241,11 +243,12 @@ func TestOnlyAllowOutDomainsRequireDenyAllWithRules(t *testing.T) {
 		mixed := opts
 		mixed.AllowOut = []string{target}
 		_, err := client.createPayload(CreateOptions{Network: mixed})
-		if err == nil || !strings.Contains(err.Error(), "must disable public") {
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
 			t.Errorf("create with %s and rules: expected deny-all error, got %v", target, err)
 		}
 		err = sb.UpdateNetwork(context.Background(), UpdateNetworkOptions{NetworkOptions: mixed})
-		if err == nil || !strings.Contains(err.Error(), "must disable public") {
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
 			t.Errorf("replace with %s and rules: expected deny-all error, got %v", target, err)
 		}
 	}

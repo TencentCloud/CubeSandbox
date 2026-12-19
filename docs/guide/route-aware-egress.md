@@ -2,7 +2,7 @@
 
 By default, CubeSandbox keeps the original egress behavior: CubeVS sends sandbox outbound packets directly to the node's primary network interface. This is simple and works well for single-NIC nodes, but it does not let the Linux routing table choose another egress device, such as a secondary NIC, GRE tunnel, VXLAN device, VPN interface, or policy-routed path.
 
-The optional **cube-router** mode changes only the host-side egress path. It does not change IP policy, static TCP steering, CubeEgress filtering or port mapping.
+The optional **cube-router** mode changes only the host-side egress path. Sandbox network policy, static TCP port steering, CubeEgress L7 proxying, and port mapping keep their existing semantics.
 
 ## When To Enable It
 
@@ -91,7 +91,7 @@ You should see the packet first on `cube-router` and then on the device selected
 ## Notes
 
 - cube-router does not change sandbox `allow_out`, `deny_out`, or L7 `rules`.
-- CubeEgress still handles HTTP and HTTPS connections selected by CubeVS and TPROXY.
+- CubeEgress still receives HTTP/HTTPS traffic selected by CubeVS and the host TPROXY rules.
 - Do not change the host's global default route just to test cube-router. Add specific host routes or policy routes for the destinations you want to validate.
 - To disable the feature, set `CUBE_SANDBOX_CUBE_ROUTER_ENABLE=0` and run the normal upgrade/reinstall flow so generated config and host networking are reconciled.
 

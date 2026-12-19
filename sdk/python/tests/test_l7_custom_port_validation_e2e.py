@@ -29,8 +29,10 @@ from cubesandbox._exceptions import ApiError
 pytestmark = pytest.mark.e2e
 
 
+@pytest.mark.parametrize("https_host", ["api.example.com", "other.example.com"])
 def test_l7_custom_scheme_conflict_rejected(
     l7_e2e_env: tuple[str, Config],
+    https_host: str,
 ) -> None:
     # One sandbox port can only steer to one scheme, regardless of host.
     template_id, config = l7_e2e_env
@@ -42,7 +44,7 @@ def test_l7_custom_scheme_conflict_rejected(
         ),
         Rule(
             name="custom-8080-https",
-            match=Match(host="other.example.com", port=8080, scheme="https"),
+            match=Match(host=https_host, port=8080, scheme="https"),
             action=Action(allow=True),
         ),
     ]

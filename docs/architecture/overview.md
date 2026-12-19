@@ -107,9 +107,7 @@ CubeEgress (OpenResty + Lua) receives selected HTTP and HTTPS connections via TP
 - **Credential injection** — append `Authorization` headers so secrets never enter the sandbox.
 - **Access auditing** — proxy decisions can be logged to per-host JSONL audit logs.
 
-For HTTPS, CubeEgress reads ClientHello SNI on `:8443`. Connections governed by `rules` go to `127.0.0.1:18443` for inspection and require the client to trust the CubeEgress root CA. A domain grant or the [sandbox IP policy](../guide/network-policy.md#default-allow-scope) can allow other connections to pass through with the upstream certificate intact.
-
-CubeEgress forwards allowed traffic to the sandbox's original destination IPv4 address and port without a DNS lookup. HTTP Host and passthrough SNI are client claims, not proof of the destination's identity. HTTPS MITM verifies the upstream certificate against the original SNI.
+For HTTPS, [CubeEgress uses SNI](../guide/security-proxy.md#how-it-intercepts) to select passthrough or inspection. Only inspection under `rules` requires the client to trust the CubeEgress root CA. Passthrough preserves the upstream certificate.
 
 ### WebUI
 

@@ -432,6 +432,7 @@ mod port_scoped_target_tests {
     fn parses_valid_port_scoped_targets() {
         for (target, host) in [
             ("203.0.113.10:993:tcp", "203.0.113.10"),
+            ("1.2.3.4:65535:tcp", "1.2.3.4"),
             ("8.8.8.8:53:UDP", "8.8.8.8"),
             ("8.8.8.8:icmp", "8.8.8.8"),
             ("api.example.com:8080:http", "api.example.com"),

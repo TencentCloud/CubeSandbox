@@ -63,7 +63,7 @@ CubeVS 的基础策略优先级是：
 沙箱的 IP 授权可在 **CubeEgress 内部**用于放行，但不能绕过匹配的牵引条目。
 
 ::: warning 离线沙箱也可能有运维放行项
-即使 `allow_internet_access=false`，Cubelet 也会合入节点的 `common.operator_allow_out`。仅有域名规则时才自动添加解析器的 TCP/UDP 53 放行项。两者都不能覆盖全局拒绝或跳过 L7 检查。
+即使 `allow_internet_access=false`，Cubelet 也会合入节点的 `common.operator_allow_out`。仅当存在域名放行项或域名规则时，才自动添加解析器的 TCP/UDP 53 放行项。两者都不能覆盖[全局黑名单](#平台全局出网策略)或跳过 L7 检查。
 :::
 
 ## 数量上限
@@ -170,7 +170,7 @@ network={
 - `match.port`：可选目的端口（`1-65535`）。设置时必须同时设置 `match.scheme`。
 - `match.sni`：只接受域名、`*.` 通配域名或 `*`，不接受 IP。`scheme=http` 时不能设置 `sni`。省略 scheme 和端口时仍牵引 80/443，但带 `sni` 的规则只可能匹配 HTTPS；建议显式写 `scheme=https`。
 - `match.host`：支持域名、`*.` 通配域名和 `*`。**只有显式指定 `scheme=http` 时才能使用单个非零 IPv4 地址（可带 `/32`）**，例如 `{"host":"192.0.2.7","scheme":"http"}`。省略 scheme 会同时覆盖 HTTPS，因此不接受 IP Host。
-- `match.host` 可带端口。后缀必须与 `match.port` 一致，未指定 `match.port` 时必须与显式 scheme 的默认端口一致。例如 `api.example.com:8443` 需要同时指定 `scheme: "https"` 或 `"http"` 和 `port: 8443`。代理用不含端口的主机名匹配。
+- `match.host` 可带端口。后缀必须与 `match.port` 一致，未指定 `match.port` 时必须与显式 scheme 的默认端口一致。例如 `api.example.com:8443` 需要同时指定 `scheme: "https"` 或 `"http"` 和 `port: 8443`。请求 `Host` 中的端口须与原目的端口一致。比较 Host 和 SNI 时忽略 Host 端口、域名大小写和单个尾点，转发时保留原始 `Host`。
 - `match.method`：HTTP 方法列表，方法之间是 OR。
 - `match.path`：默认精确匹配；尾部 `*` 表示前缀匹配，例如 `/v1/*`。
 - `action.allow`：`true` 放行，`false` 拒绝。
@@ -198,18 +198,9 @@ CubeEgress 分别保存有序 `rules`、域名放行集 `allow_out_domains` 和�
 3. 具体程度只决定由哪组策略管辖，**不重排或筛掉 `rules` 中的规则**。由 `rules` 管辖时，按配置顺序取第一条完整匹配，拒绝动作没有额外优先级。例如，在上述通配拒绝规则后追加同端口的 `docs.example.com` 精确允许规则，双方同级后由 `rules` 管辖，POST 仍由排在前面的通配规则拒绝。全部规则均未完整匹配时拒绝，不再回退到域名或 IP 放行。
 4. 对于有效的 HTTP Host 或 HTTPS 域名 SNI，**仅当两组策略都不适用时**，CubeEgress 才按**原目的 IPv4 地址和 TCP 端口**判定。先查 `allow_out_ips`（含运维放行），命中则允许；否则查 `deny_out_ips`，命中拒绝网段则拒绝；均未命中则默认允许。若旧策略缺少 `deny_out_ips`，此时只有显式 IP 授权才能放行。
 
-例如，`allow_out=["api.example.com"]`，只有一条拒绝 `host="api.example.com"`、`path="/admin"` 的规则，未指定 `match.port`。
+例如，若只想拒绝已放行域名的 `/admin`，请在精确匹配该域名的拒绝规则后追加相同 `host`、相同 scheme 的允许规则，否则其他未匹配路径也会被拒绝。指定 `scheme=http` 不影响 HTTPS 透传；省略 scheme 则还会对 443 上的 HTTPS 解密检查。
 
-两种写法对 HTTP 80 的结果相同：同名规则与域名放行的具体程度相同，由 `rules` 管辖。`/admin` 命中拒绝规则，`/other` 因没有规则匹配而被拒绝。两者都不会回退到域名放行。未指定端口的拒绝规则还覆盖已被其他条目牵引的同协议自定义端口。
-
-区别在于 HTTPS 443：
-
-- 显式设置 `match.scheme="http"`：该规则不适用，HTTPS 仍按域名透传，不检查路径。
-- 省略 `match.scheme`：该规则也适用于 HTTPS，代理先解密再检查路径。`/admin` 和 `/other` 的结果与 HTTP 相同。
-
-如果只想拒绝 `/admin`，请在拒绝规则后追加相同 `host`、相同 scheme 范围且不限制路径的允许规则。允许规则未指定端口时只覆盖默认端口。
-
-HTTPS 没有有效 SNI 时，不能根据域名放行。如果 `rules` 中有任何规则覆盖该 HTTPS 端口，代理无法排除该规则，因此拒绝连接。允许和拒绝规则都算，此时还看不到方法或路径。只有能排除所有规则，且原目的 IP 和端口有独立 IP 授权时，才允许透传。
+HTTPS 没有有效 SNI 时，只有原目的 IP 和端口有显式 IP 授权，**且没有规则覆盖该 HTTPS 端口**，才允许透传。仅靠默认放行不够。
 
 ## 控制面合并与下发流程
 
@@ -245,7 +236,7 @@ network={
 
 如果模板里也带了 `CubeNetworkConfig`，CubeMaster 会把模板配置和用户请求配置合并：
 
-- `allowInternetAccess`：CubeMaster 使用创建请求传入的 `allow_internet_access`，省略时继承模板值。Python、Node 和 Go SDK 仅在该值为 `false` 时发送此字段，通过这些 SDK 传 `true` 不会覆盖模板的 `false`。
+- `allowInternetAccess`：创建请求显式传入 `allow_internet_access` 时覆盖模板值，省略则继承。Python、Node 和 Go SDK 创建时只发送 `false`，传 `true` 不会覆盖模板的 `false`。
 - `allowOut`：把请求列表追加到模板列表后，并按字符串去重。
 - `denyOut`：把请求列表追加到模板列表后，并按字符串去重。
 - `rules`：请求规则排在模板规则之前，按顺序使用第一条匹配的规则。规则名不能为空或仅含空白，合并后必须唯一。使用相同的 `name` 不会覆盖模板规则；CubeMaster 在合并时拒绝重名策略，请求返回 `400`。
@@ -254,14 +245,7 @@ network={
 
 ### 3. Cubelet 下发策略并写入映射表
 
-Cubelet 通过本机管理接口（默认 `:9091`）向 CubeEgress 发送带版本的策略。HTTP 与 stream 必须使用一致的策略。域名放行项**不会**追加到 `rules`。裸域名对应 `80/http` 和 `443/https`，带端口的域名只授权指定组合。创建或更新含域名或规则的策略要求 CubeEgress 可用。
-
-Cubelet 为每个 TAP 写入静态条目，不根据 DNS 应答学习地址：
-
-- `allow_out_v3`：IP/CIDR 与 L4 放行项、按需 DNS 放行项及 TCP 牵引行。域名或不限定主机的规则生成端口哨兵，优先于包括 `<ip>:<port>:tcp` 在内的 IP 放行项，CubeEgress 仍独立判断这些授权。指定单个 IP 的 L7 规则则使用精确的 `(IP, port, TCP)/56` 键。用户为同一 IP、同一端口配置 TCP 放行会与该规则冲突，请求将被拒绝；不限定端口的 IP/CIDR 放行或 UDP 放行可以与之共存。
-- `deny_out`：IP/CIDR 拒绝项，关闭互联网访问时包含 `0.0.0.0/0`。
-
-下发代理策略时，Cubelet 复用 CubeVS 生效的沙箱拒绝 CIDR 生成 `deny_out_ips`。该字段随现有 `revision` 下发，计入策略 `digest`，管理接口 `PUT` 与启动时的 `GET /v1/policies/dump` 均携带该字段。节点黑名单只同步到 CubeVS 的 `global_deny_out`，不进入沙箱策略。
+创建或更新含域名或规则的策略要求 CubeEgress 可用。Cubelet 通过本机管理接口（默认 `:9091`）下发带版本的策略，并写入静态 [TAP 映射表条目](#数量上限)。域名放行项与 `rules` 分开下发，生效的沙箱拒绝 CIDR 作为 `deny_out_ips` 用于 IP 回退。节点黑名单仅在 CubeVS 生效。
 
 ## 更新运行中沙箱的策略
 
@@ -274,7 +258,7 @@ curl -X PUT "$CUBE_API/sandboxes/$SANDBOX_ID/network" \
 ```
 
 ::: warning 省略 `allowInternetAccess` 可能恢复公网访问
-省略该字段会撤销沙箱隐式的 `0.0.0.0/0` 兜底拒绝。若未命中其他拒绝规则，即使只想修改 `allowOut`，也可能重新开放公网和内网访问。全局策略不受本次替换影响。仅当新策略含域名规则时，Cubelet 才自动放行已记录的 IPv4 解析器的 UDP/TCP 53。
+省略该字段会撤销沙箱隐式的 `0.0.0.0/0` 兜底拒绝，未被其余拒绝项覆盖的目标可能重新可达。全局策略不受本次替换影响。仅当新策略含域名放行项或域名规则时，Cubelet 才自动放行已记录的 IPv4 解析器的 UDP/TCP 53。
 
 每次替换都要带上 `"allowInternetAccess": false` 或显式的 `"denyOut": ["0.0.0.0/0"]` 才能保留 deny-all。只有替换策略的 `allowOut` 含域名时才强制要求此兜底，单独配置 `rules` 不要求。
 :::
@@ -300,11 +284,9 @@ CubeVS 对**每个出站包**都检查 `global_deny_out`，包括已建立的连
 
 ### 策略版本与对账
 
-Cubelet 在持久化或下发前先编译 CubeVS 策略，检查最终 map 容量、代理规则及单次代理请求的大小（上限 1 MiB）。预检失败不变更原策略。
+Cubelet 在变更前检查 map 容量、代理规则和管理请求大小（上限 1 MiB）。涉及代理变更时，先确认 HTTP 和 stream 两侧均已应用或删除策略，再更新 TAP。只有 TAP 更新成功后才提交新策略。
 
-对于涉及 CubeEgress 的更新，Cubelet 先检查代理当前状态，再以更高的恢复版本号保存上一次已提交策略，然后写入代理。只有 **HTTP 与 stream 两侧**的沙箱标识（`policy_id`）、版本号（`revision`）和内容摘要（`digest`）均与目标一致，或两侧均确认删除，才更新 TAP。TAP 更新成功后，Cubelet 才提交新策略。该版本独立于 CubeVS 会话重判版本和节点黑名单。
-
-若首次读取代理状态失败，Cubelet 保留原策略和版本。若代理下发、TAP 更新或最终状态写入失败，Cubelet 尝试恢复原策略；原来没有代理策略时则删除新下发的代理策略。补偿并非原子操作：数据面可能暂时不一致，恢复授权也不能重建已关闭的连接。后台重试未完成的恢复，不会重试失败的替换。如仍需变更，请重新提交完整策略。客户端超时或响应丢失时，不能仅凭超时判断节点是否已提交。
+失败时，Cubelet 重试恢复上一次已提交的策略，**不会重试失败的替换**。数据面可能暂时不一致，恢复授权也不能重建已关闭的连接。客户端超时不能证明更新是否已提交，请核对结果，必要时重新提交完整策略。
 
 ## `from_cube` 如何判断和转发
 
@@ -388,12 +370,7 @@ SNAT 会把沙箱内部源地址 `169.254.68.6` 改写为宿主机可路由的 S
 
 ## 静态 L7 端口牵引与 CubeEgress 域名校验
 
-CubeVS **不再在 eBPF 中执行 DNS 拦截或 IP 学习**。域名策略（`allow_out` 域名与 `network.rules`）完全由 **CubeVS 静态端口牵引 + CubeEgress 协议层强制校验** 端到端实现：
-
-1. **沙箱 DNS 走普通 NAT**：存在域名规则时，Cubelet 为实际使用的 IPv4 解析器放行 UDP/TCP 53。DNS 应答不产生 IP 授权。
-2. **HTTP（`:8080`）**：按 Host 判断；由 `rules` 管辖时再检查方法和路径。
-3. **HTTPS（`:8443`）**：stream 监听器预读 ClientHello SNI。由域名授权或沙箱 IP 策略放行时，代理原样透传 TLS，保留上游证书和 mTLS。由 `rules` 管辖时，通过条件式 PROXY 协议（OpenResty 补丁 `0003`）转至 `127.0.0.1:18443` 做 MITM，保留客户端与原目的地址。只有 MITM 路径才能检查 `Host == SNI`、检查路径并注入凭证。不会向上游发送 PROXY 头。
-4. **上游连接**：对于 HTTP、HTTPS MITM 和 HTTPS 透传（含独立 IP 授权），CubeEgress 均连接沙箱的原目的 IPv4 地址和端口。
+DNS 应答不再产生 IP 授权。无论沙箱是否查询 DNS，CubeVS 都按已安装的策略牵引 TCP 流量。[CubeEgress](./security-proxy.md#拦截链路) 检查 HTTP Host 或 TLS SNI，将放行的流量转发至原目的 IPv4 地址和端口。仅由 `rules` 管辖的 HTTPS 需要 MITM，其他获准的 HTTPS 连接保留端到端 TLS。
 
 ::: warning 域名匹配不等于验证目标归属
 CubeEgress 不解析域名，也不验证域名是否解析到目的 IP。即使连接的是无关服务器，客户端也能声明获准的 HTTP `Host` 或 HTTPS 透传 SNI，匹配成功不能证明服务器属于该域名。HTTPS MITM 仍按原始 SNI 校验上游证书。
@@ -696,20 +673,7 @@ curl -i http://127.0.0.1:9091/admin/v1/ready
 sudo systemctl restart cube-sandbox-compute.target
 ```
 
-### 在本地验证引流与升级
-
-在支持 eBPF/TC 和 TPROXY 的一次性 Linux Docker 测试机上，从仓库根目录执行：
-
-```bash
-make -C CubeEgress test-tproxy IMAGE_TAG=local-test
-```
-
-测试使用 `--network none` 的特权容器和独立的 bpffs，以 veth 对模拟虚拟机网卡。它清理旧 DNS 学习条目，保留 TAP 和内核策略表，停止 CubeEgress，在停机期间申请引流第 9 个端口，再启动新的代理进程。测试通过本地 HTTP 服务返回 Cubelet 网络控制器导出的策略，验证以下行为：
-
-- 策略尚未加载时，`/admin/v1/health` 返回 200，`/admin/v1/ready` 返回 503。已引流的 HTTP 请求返回 403，即使目的地址命中独立 CIDR 放行项也不直连。
-- **离线失败的更新不会自动生效。** 代理重启并完成对账后，第 9 个端口仍按旧 CIDR 授权走 SNAT。只有显式重试成功后，该端口的流量才改由 CubeEgress 转发至原目的地址。
-
-测试还覆盖 MITM 和按策略撤销连接。可设置 `CUBE_TEST_STREAMS=4096` 增加空闲 HTTPS 透传连接数（默认 16，范围 1–4096）。另有 16 条连接专门验证同一四元组在回收前被拒、回收后按新策略重连。测试不覆盖真实集群滚动升级。
+策略加载期间，即使目的 IP 已获放行，已牵引的 HTTP 请求也可能返回 403，不会改走直连。
 
 ## 平台全局出网策略
 
@@ -823,17 +787,15 @@ sudo cp /tmp/cubelet-conf.yaml.bak /usr/local/services/cubetoolbox/Cubelet/dynam
 例如，开启互联网访问，只配置一条 TCP/443 上 `sni="api.example.com"` 的 HTTPS 规则。在 `v0.9.0` 中，若 `other.example.com` 的目的 IP 不在该规则通过 DNS 学到的地址中，连接可能默认直出。新版会牵引**所有目的地址**的 TCP/443。SNI 为 `other.example.com` 时，未被拒绝的公网 IP 仍可访问，但改为经代理透传 TLS；`10.0.0.8` 等私网地址则需要显式 IP 授权。牵引端口不支持任意 TCP 协议。
 
 ::: warning 从 DNS 学习版本升级是单向迁移
-配套升级 Cubelet、CubeVS 和 CubeEgress。使用 `CubeEgress/Dockerfile` 构建的镜像，其中 OpenResty 包含 `0003`（按连接启用 PROXY 协议）、`0004`（关闭失去授权的透传连接）和 `0005`（透明监听不可用时阻止启动）补丁。只替换 Lua 文件不足以完成升级。
-
-如果 `nginx -t` 报 `setsockopt(IP_TRANSPARENT)` 失败，请检查内核是否支持透明代理，以及容器启动进程是否具备 `CAP_NET_ADMIN` 或 `CAP_NET_RAW`。普通监听套接字无法接收 TPROXY 引流的流量。
+配套升级 Cubelet、CubeVS 和 CubeEgress。请使用 `CubeEgress/Dockerfile` 构建的完整镜像，仅替换 Lua 文件会缺少必需的 OpenResty 补丁。**不支持回滚至 DNS 学习版本。**
 
 如果策略尚无版本号，或 TAP 元数据丢失，Cubelet 在恢复引流前会先清理旧授权。依赖代理的沙箱临时拒绝外部出站，直到 HTTP 和 stream 都确认目标策略；期间已有连接可能中断。纯 IP 策略可直接恢复。
 
-恢复时会移除旧的 `域名:端口:tcp`、`域名:端口:udp` 和 `域名:icmp` 放行项，保留合法的 IP 授权（包括 `IP:icmp`）。不会将原始 TCP 自动视为 HTTP 或 HTTPS。升级前请核对策略和模板，按实际应用选择协议，或显式按 IP 和协议放行。不支持回滚至 DNS 学习版本。
+恢复时会移除旧的 `域名:端口:tcp`、`域名:端口:udp` 和 `域名:icmp` 放行项，保留合法的 IP 授权（包括 `IP:icmp`）。不会将原始 TCP 自动视为 HTTP 或 HTTPS。升级前请核对策略和模板，按实际应用选择协议，或显式按 IP 和协议放行。
 
 恢复其他条件合法的旧 `rules` 时，Cubelet **不会自动补上 deny-all**。Clone 或快照恢复不会仅因 `rules` 缺少 deny-all 而失败。节点迁移不会改写 CubeMaster 保存的创建规格。若其中仍有旧域名 L4 授权，校验仍可能失败。此时请在克隆或创建快照前，完整替换运行中沙箱的策略并核对已保存的规格。
 
-升级前还要检查 `rules`：IP Host 必须显式指定 `scheme=http`，SNI 不接受 IP，明文 HTTP 不能指定 SNI。需要检查 HTTPS 路径时请使用证书覆盖的域名。仅需放行 TCP 时可使用 `allow_out` 的 `192.0.2.7:443:tcp` 写法，但它不会检查 HTTP 内容。
+检查[规则语法](#rules)：IP Host 必须显式指定 `scheme=http`，SNI 不接受 IP，明文 HTTP 不能指定 SNI。请将自定义 TCP 协议迁至未牵引的端口。
 
 如果剩余策略仍无法编译，例如违反上述组合限制或同一端口混用 HTTP 和 HTTPS，Cubelet 不会跳过单条规则，而是对该沙箱安装 `deny_out=["0.0.0.0/0"]`，清理其代理策略并记录 `quarantining incompatible policy`。其他沙箱可继续恢复。原配置仅保存在该沙箱状态的 `quarantinedPolicy` 中，不参与下发；请按日志中的沙箱 ID 修正配置并提交完整替换策略。单纯重启不会解除隔离。
 

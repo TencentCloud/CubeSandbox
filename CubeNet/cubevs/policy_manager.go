@@ -319,7 +319,7 @@ func (m *NetPolicyManager) persistLocked() error {
 		return nil
 	}
 	dir := filepath.Dir(m.path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	data, err := json.Marshal(m.snap)
@@ -340,7 +340,11 @@ func (m *NetPolicyManager) persistLocked() error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	return os.Rename(tmpName, m.path)
+	if err := os.Rename(tmpName, m.path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------------------
@@ -381,7 +385,7 @@ func computeEffectiveAllowOut(snap *PolicySnapshot) map[lpmKeyV3]netPolicyValueV
 		if ip == nil || ip.To4() == nil || ip.IsUnspecified() {
 			continue
 		}
-		for _, row := range portRuleRows(ipToUint32(ip), portRulesFromJSON(pr.Rules)) {
+		for _, row := range portRuleRows(ipToUint32(ip), portRulesFromJSON(pr.Ports)) {
 			if prev, exists := desired[row.key]; exists && prev.Flags&netPolicyFlagL7Required != 0 {
 				continue
 			}
@@ -424,6 +428,14 @@ func diffAllowOut(prev, next map[lpmKeyV3]netPolicyValueV3) allowOutDiff {
 			d.upsert = append(d.upsert, allowOutRow{key: k, val: nv})
 		}
 	}
+	// Install inspection before a plain grant can cover the same traffic.
+	sort.Slice(d.upsert, func(i, j int) bool {
+		a, b := d.upsert[i], d.upsert[j]
+		if a.key.Prefixlen != b.key.Prefixlen {
+			return a.key.Prefixlen > b.key.Prefixlen
+		}
+		return a.val.Flags&netPolicyFlagL7Required > b.val.Flags&netPolicyFlagL7Required
+	})
 	return d
 }
 
@@ -614,68 +626,97 @@ func (m *NetPolicyManager) reconcile() error {
 		// No desired state. Leave live policy untouched until Cubelet supplies it.
 		return nil
 	}
-	if err := m.convergeLocked(m.snap); err != nil {
+	if err := m.convergeLocked(m.snap, false); err != nil {
 		return err
 	}
 	return m.persistLocked()
 }
 
-// Always diff the actual inner maps. A mirror cannot represent a learned
-// row's TTL, or see drift and partial writes left by a failed update.
-func (m *NetPolicyManager) convergeLocked(next *PolicySnapshot) error {
+type policyRows struct {
+	allow map[lpmKeyV3]netPolicyValueV3
+	deny  map[lpmKey]struct{}
+}
+
+func (m *NetPolicyManager) convergeLocked(next *PolicySnapshot, bumpVersion bool) error {
+	desired := policyRows{allow: computeEffectiveAllowOut(next), deny: computeEffectiveDenyOut(next)}
+	if err := validateNetPolicyEntryCount("network.allow_out_v3", len(desired.allow), maxNetPolicyEntries); err != nil {
+		return err
+	}
+	if err := validateNetPolicyEntryCount("network.deny_out", len(desired.deny), maxNetPolicyEntries); err != nil {
+		return err
+	}
+	before, err := m.syncRowsLocked(desired)
+	if err == nil && bumpVersion {
+		// Invalidate existing sessions before any snapshot I/O.
+		err = bumpPolicyVersion(m.ifindex)
+	}
+	if err != nil {
+		if before == nil {
+			return err // No writes attempted.
+		}
+		// A full trie may already have been swapped. Reacquire the current
+		// descriptors and use the same diff path once, without recursion.
+		if _, restoreErr := m.syncRowsLocked(*before); restoreErr != nil {
+			err = errors.Join(err, fmt.Errorf("restore policy maps: %w", restoreErr))
+		}
+		if bumpVersion {
+			// Sessions may have been created under a partially written policy.
+			err = errors.Join(err, bumpPolicyVersion(m.ifindex))
+		}
+		return err
+	}
+	next.AllowMirror = allowOutMapToMirror(desired.allow)
+	next.DenyMirror = denyOutMapToMirror(desired.deny)
+	return nil
+}
+
+// Return the pre-write rows, including any drift and legacy TTLs that the
+// persisted mirror cannot represent. A read error never starts a write.
+func (m *NetPolicyManager) syncRowsLocked(desired policyRows) (*policyRows, error) {
 	inners, err := m.acquireInners()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	liveAllow, err := readLiveAllowOut(inners.allowInner)
 	if err != nil {
-		return fmt.Errorf("read allow_out_v3: %w", err)
+		return nil, fmt.Errorf("read allow_out_v3: %w", err)
 	}
 	liveDeny, err := readLiveDenyOut(inners.denyInner)
 	if err != nil {
-		return fmt.Errorf("read deny_out: %w", err)
+		return nil, fmt.Errorf("read deny_out: %w", err)
 	}
-	desiredAllow := computeEffectiveAllowOut(next)
-	desiredDeny := computeEffectiveDenyOut(next)
-	if err := validateNetPolicyEntryCount("network.allow_out_v3", len(desiredAllow), maxNetPolicyEntries); err != nil {
-		return err
-	}
-	if err := validateNetPolicyEntryCount("network.deny_out", len(desiredDeny), maxNetPolicyEntries); err != nil {
-		return err
-	}
-	dDiff := diffDenyOut(liveDeny, desiredDeny)
+	before := &policyRows{allow: liveAllow, deny: liveDeny}
+	dDiff := diffDenyOut(liveDeny, desired.deny)
 	// In-place deny updates need room for the union. Never delete old
 	// denies to make space: publish the complete desired set atomically.
 	if len(liveDeny)+len(dDiff.upsert) > int(inners.denyInner.MaxEntries()) {
 		if err := m.replaceInnerLocked(MapNameDenyOut, newInnerLPMMap, func(next *ebpf.Map) error {
-			for key := range desiredDeny {
+			for key := range desired.deny {
 				if err := next.Put(key, uint32(netPolicyValueStatic)); err != nil {
 					return err
 				}
 			}
 			return nil
 		}); err != nil {
-			return err
+			return nil, err // Failed swap left both original maps intact.
 		}
 		dDiff = denyOutDiff{}
 	}
 	// Close doors first: add denies before changing allows, remove them last.
 	for _, key := range dDiff.upsert {
 		if err := inners.denyInner.Put(key, uint32(netPolicyValueStatic)); err != nil {
-			return fmt.Errorf("deny_out update failed: %w", err)
+			return before, fmt.Errorf("deny_out update failed: %w", err)
 		}
 	}
-	if err := m.applyAllowLocked(inners.allowInner, liveAllow, desiredAllow); err != nil {
-		return err
+	if err := m.applyAllowLocked(inners.allowInner, liveAllow, desired.allow); err != nil {
+		return before, err
 	}
 	for _, key := range dDiff.del {
 		if err := inners.denyInner.Delete(key); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-			return fmt.Errorf("deny_out delete failed: %w", err)
+			return before, fmt.Errorf("deny_out delete failed: %w", err)
 		}
 	}
-	next.AllowMirror = allowOutMapToMirror(desiredAllow)
-	next.DenyMirror = denyOutMapToMirror(desiredDeny)
-	return nil
+	return before, nil
 }
 
 func (m *NetPolicyManager) applyUpdate(plan *netPolicyPlan, bumpVersion bool) error {
@@ -694,22 +735,15 @@ func (m *NetPolicyManager) applyUpdate(plan *netPolicyPlan, bumpVersion bool) er
 		nextSnap.UpdatedAtNs = now
 	}
 	nextSnap.AllowOut = allowOutEntriesToJSON(plan.allowOutEntries)
-	nextSnap.DenyOut = denyOutEntriesToJSON(plan.denyOutEntries)
+	// V1 readers restore deny_out verbatim, without adding built-in CIDRs.
+	nextSnap.DenyOut = denyOutEntriesToJSON(effectiveDenyOutEntriesForReplace(plan))
 	nextSnap.AllowOutPorts = allowOutPortEntriesToJSON(plan.allowOutPortEntries)
 	nextSnap.PortRulesGeneration = nextSnap.Generation
 	nextSnap.L7SteerPorts = l7EntriesToPorts(plan.l7SteerPorts)
 	nextSnap.L7SteerGeneration = nextSnap.Generation
 
-	if err := m.convergeLocked(&nextSnap); err != nil {
+	if err := m.convergeLocked(&nextSnap, bumpVersion); err != nil {
 		return err
-	}
-	// Publish the live decision to existing sessions before any snapshot I/O.
-	// A failed save can trigger a restore, which must invalidate sessions
-	// created under the candidate even if storage is still unavailable.
-	if bumpVersion {
-		if err := bumpPolicyVersion(m.ifindex); err != nil {
-			return err
-		}
 	}
 	m.snap = &nextSnap
 	return m.persistLocked()

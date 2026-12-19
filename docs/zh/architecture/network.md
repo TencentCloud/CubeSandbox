@@ -39,11 +39,11 @@ CubeVS 在报文可能经过的三个网络边界上各挂载一个 BPF 程序�
 
 ### 1.4 BPF Map
 
-三个程序通过 `/sys/fs/bpf/` 下固定的 BPF Map 共享状态：
+三个程序通过固定在 `/sys/fs/bpf/` 下的 BPF Map 共享状态。这些 Map 按功能划分为六组：
 
 | 分组 | Map | 用途 |
 |------|-----|------|
-| 设备注册表 | `mvmip_to_ifindex`、`ifindex_to_mvmmeta` | 沙箱 IP、TAP 和会话策略版本 |
+| 设备注册表 | `mvmip_to_ifindex`、`ifindex_to_mvmmeta` | 沙箱的 IP-到-设备、设备-到-元数据查找 |
 | NAT 会话 | `egress_sessions`、`ingress_sessions` | 双向五元组会话跟踪（见 §3） |
 | SNAT 池 | `snat_iplist` | SNAT IP 及每个 IP 的源端口水位线 |
 | 端口映射 | `remote_port_mapping`、`local_port_mapping` | 沙箱对外暴露服务的静态 NAT 规则（见 §7） |
@@ -210,36 +210,28 @@ CubeVS 使用 LPM（最长前缀匹配）Trie 执行 IP 策略和静态牵引。
 - `AllowOut` / `DenyOut` —— IPv4 CIDR 列表，以及（仅 `AllowOut`）限定端口的 L4 IP 条目（如 `203.0.113.10:993:tcp`、`8.8.8.8:icmp`）。
 - 从域名放行项与 `network.rules` 提取的静态牵引条目（§6）。
 
-策略可在运行时通过更新内层 LPM Trie 与 `mvm_meta`（并递增 `policy_version`）完成热更新，无需卸载或重新加载 BPF 程序。
+策略可在运行时通过修改内层 LPM Trie 进行更新，无需卸载或重新加载 BPF 程序。
 
 ---
 
-## 6. 网络策略（域名策略与静态 L7 端口牵引）
+## 6. 网络策略（基于域名）
 
-对于 IP 频繁轮换的 CDN 或云托管服务，纯 CIDR 规则难以稳定维护；而在 eBPF 中做 DNS 响应学习又容易受短 TTL、本地缓存以及共享 anycast IP 带来的竞态影响。因此 CubeVS **不再在 eBPF 中执行 DNS 拦截与 IP 学习**，而是统一通过 **每沙箱静态 TCP 端口牵引至 CubeEgress** 来执行域名 `allow_out` 与 `network.rules`。
+CubeVS 按 TCP 端口牵引流量，不再检查 DNS 应答或从中学习 IP 放行项。使用缓存地址或沙箱 `/etc/hosts` 时，转发路径与使用 DNS 解析结果时相同。
 
 ### 6.1 工作方式
 
-Cubelet 为域名或不限定主机的规则按 TCP 端口写入共享哨兵。指定 IP 的 HTTP 规则只写 `(ip, port, TCP)/56`。同一元组上，牵引优先于沙箱 IP 放行。每沙箱同一牵引端口只能使用一种 scheme。只有 `allow_out` 中的域名（含自定义端口）要求 deny-all 兜底。域名规则单独使用或与 IP 放行项组合时，既不要求也不自动添加 deny-all。
+对于域名放行项、域名规则或不限定主机的规则，Cubelet 为每个 TCP 端口写入一个共享哨兵。指定 IP 的 HTTP 规则只写 `(ip, port, TCP)/56`。每个沙箱的同一牵引端口只能使用一种 scheme。
 
 `from_cube` 将带 mark 的流量重定向至 `cube-dev`，由 TPROXY 分发：
 
 - `http` → `0xCE010000` → `:8080`：检查 HTTP Host 和请求。
-- `https` → `0xCE020000` → `:8443`：stream 监听器预读 ClientHello SNI。由域名授权或沙箱 IP 策略放行时，代理原样透传 TLS；由 `rules` 管辖时转至 `127.0.0.1:18443` 做 MITM。OpenResty 补丁 `0003` 仅向内部监听器发送 PROXY 头，保留沙箱和原目的地址。MITM 校验 `Host == SNI`。
+- `https` → `0xCE020000` → `:8443`：stream 监听器根据 SNI 选择 TLS 透传或转至内部 MITM 监听器（`127.0.0.1:18443`）解密检查。
 
-CubeEgress 比较 `rules` 和 `allow_out_domains`。精确域名和指定原目的 IP 的规则优先，其次是后缀最长的通配域名，最后是兜底或不限定主机的规则。同级由 `rules` 管辖。不改变规则顺序；明确拒绝或无完整匹配时不回退。
+CubeEgress 将放行的流量转发至原目的 IPv4 地址和端口，不再自行解析域名。详见[域名放行、规则与 IP 回退](../guide/network-policy.md#域名放行与规则重叠)。
 
-对于有效的 HTTP Host 或 HTTPS 域名 SNI，若两组策略都不适用，CubeEgress 按原目的 IPv4 地址和 TCP 端口先查 `allow_out_ips`（含运维放行），再查沙箱 `deny_out_ips`，均未命中则默认允许。若旧策略缺少 `deny_out_ips`，回退时必须显式授权 IP。HTTPS 无有效 SNI 时，必须有显式 IP 授权且无规则覆盖该 HTTPS 端口才能透传。牵引端口不支持任意 TCP 协议。详见[出网策略](../guide/network-policy.md)。
-
-### 6.2 DNS 与更新
+### 6.2 沙箱 DNS
 
 沙箱 DNS 通常按 IP 策略走普通 NAT。仅当存在域名放行项或域名规则（含 `*`）时，才自动放行生效的 IPv4 解析器（默认或自定义）的 TCP 和 UDP 53。
-
-对于 HTTP、HTTPS MITM 和 HTTPS 透传（含独立 IP 授权），CubeEgress 均连接原目的 IPv4 地址和端口。代理不解析域名，也不验证域名是否解析到目的 IP。HTTP Host 和透传 SNI 只是客户端声明，不能证明目标归属于该域名。HTTPS MITM 仍按原始 SNI 校验上游证书。
-
-Cubelet 复用 CubeVS 生效的沙箱拒绝 CIDR 生成 `deny_out_ips`，包含五条内置网段，`allow_internet_access=false` 时还包含 `0.0.0.0/0`。该字段随现有策略版本下发，计入摘要，实时 PUT 和启动 dump 均携带。`global_deny_out` 仍只在 CubeVS 生效。
-
-Cubelet 在重启或更新失败后按上一次已提交的策略对账。stream worker 主动复核 HTTPS 透传，包括空闲连接，在确认更新前关闭不再符合透传条件的连接，包括改为需要 MITM 的连接。
 
 ---
 
@@ -300,7 +292,7 @@ Cubelet 内嵌网络运行时为沙箱 port mapping 分配宿主端口时，**�
 
 每个沙箱获得一个专用的 TAP 设备，作为其在宿主侧的唯一网络接口。CubeVS 管理这些设备的完整生命周期。
 
-**注册。** `AddTAPDevice` 注册沙箱元数据，初始化每个 TAP 的 IP 策略和牵引 Map。全局规则独立维护。
+**注册。** 沙箱运行时创建新沙箱时调用 `AddTAPDevice(ifindex, ip, id, version, options)`，将沙箱元数据写入 `ifindex_to_mvmmeta` 与 `mvmip_to_ifindex`，并根据 `options` 初始化每沙箱的策略 Map（IP 放行、拒绝与 TCP 牵引）。全局规则独立维护。
 
 **过滤器挂载。** TAP 设备在操作系统层面创建后，`AttachFilter(ifindex)` 在其上创建 clsact qdisc 并挂载 `from_cube` TC 过滤器。从此刻起，沙箱发送的每个报文都会被拦截。
 

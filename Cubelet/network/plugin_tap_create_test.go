@@ -38,6 +38,7 @@ type fakeNetworkRuntime struct {
 
 	listTaps         []networkruntime.TapState
 	dumpPolicies     map[string]map[string]any
+	dumpErr          error
 	healthErrs       []error
 	healthCalls      int
 	tapFiles         []*os.File
@@ -127,10 +128,7 @@ func (c *fakeNetworkRuntime) GetTapFile(sandboxID, tapName string) (*os.File, er
 }
 
 func (c *fakeNetworkRuntime) DumpEgressPolicies(context.Context) (map[string]map[string]any, error) {
-	if c.dumpPolicies != nil {
-		return c.dumpPolicies, nil
-	}
-	return map[string]map[string]any{}, nil
+	return c.dumpPolicies, c.dumpErr
 }
 
 func TestTapCreateWithNetworkRuntimeCallsEnsureNetwork(t *testing.T) {
@@ -537,6 +535,12 @@ func TestRegisterHTTPExposesEgressPoliciesDumpWithBootstrapShape(t *testing.T) {
 	}
 	if policy["policy_id"] != "policy-1" {
 		t.Fatalf("policy_id=%v, want policy-1", policy["policy_id"])
+	}
+	fakeClient.dumpErr = networkruntime.ErrEgressPublishing
+	recorder = httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusServiceUnavailable || json.Valid(recorder.Body.Bytes()) {
+		t.Fatalf("expected retry instead of a partial dump: %d %s", recorder.Code, recorder.Body)
 	}
 }
 
