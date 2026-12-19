@@ -410,7 +410,7 @@ func (s *Sandbox) RunCode(ctx context.Context, code string, opts RunCodeOptions)
 	req.Header.Set("Content-Type", "application/json")
 	s.addTrafficTokenHeaders(req)
 
-	resp, err := s.client.dataHTTP.Do(req)
+	resp, idle, err := s.openCodeStream(req, opts.IdleTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -421,7 +421,12 @@ func (s *Sandbox) RunCode(ctx context.Context, code string, opts RunCodeOptions)
 	}
 
 	execution := &Execution{}
-	if err := parseStream(resp.Body, execution, opts); err != nil {
+	if idle != nil {
+		err = parseStreamContext(idle.ctx, resp.Body, execution, opts)
+	} else {
+		err = parseStream(resp.Body, execution, opts)
+	}
+	if err != nil {
 		return nil, err
 	}
 	return execution, nil
