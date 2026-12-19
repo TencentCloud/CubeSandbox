@@ -112,31 +112,81 @@ pytest --run-e2e -m "lifecycle and slow"
 （`network_dynamic_update`，仅 CubeSandbox）：
 
 - 放通创建时被阻断的目标；
-- 传空策略即撤销全部——更新是整体替换而不是增量打补丁；
+- 保留 `allow_internet_access=False` 并省略 `allow_out` 时撤销原放行；
+  替换为空策略则连隐式默认拒绝也会清除；
 - 替换 allow list 时访问权限是「转移」而不是「叠加」；
 - **被撤销的存量连接会被拆掉**——这一条是本功能与创建时策略的分界线：没有数据面
   重判的话，已经打开的通道会一直沿用创建时的判决；
 - **更新后仍放行的存量连接不受影响**——上一条的必要配套，否则一个「任何更新都
   杀光所有 session」的实现也能通过上一条；
 - 域名策略更新后 DNS 仍可用，守住域名规则下由运行时按需注入的解析器
-  TCP/UDP 53 放行条目（仍受全局策略约束），避免调用方未显式书写而被静默丢弃；
+  TCP/UDP 53 放行条目（仍受全局策略约束）。移除最后一个域名后，用预先解析的
+  IPv4 地址验证 L4 撤销，避免将 DNS 失败当作端口被阻断；
+- 撤销一个 HTTPS 域名后，其空闲 TLS 连接关闭且新连接被拒，另一个域名仍复用原连接。
+  `SDK_E2E_DNS_ALLOW_DOMAIN` 和 `SDK_E2E_DNS_ALLOW_ALTERNATE_DOMAIN` 必须不同，
+  且均支持在 443 端口通过 HTTP/1.1 长连接执行 `HEAD /`；
 - **clone 继承的是更新后的策略而不是创建时的策略**，这条同时覆盖 read-your-writes：
   clone 在 update 返回后立刻做快照，spec 写入慢于响应就会失败；
 - **收紧型 update 之后的 clone 不会更宽松** —— 这是 spec 落后时会静默放大权限的方向；
+- clone 继承更新后的精确拒绝规则，覆盖同名域名放行，另一域名仍可达。
+  替换克隆的策略时省略 `rules`，原域名恢复可达；
 - **更新后的策略能扛过 pause/resume**，因为 pause 打包读的是 Cubelet 自己的 store，
   不是 network runtime 的 state file；
 - 反复更新可收敛，守住增量 map diff 不漏删、不重复删。
 
-`cases/network/test_l7_catch_all.py` 覆盖 `"*"` L7 规则
+`cases/network/test_l7_catch_all.py` 覆盖静态端口牵引下的 `"*"` L7 规则
 （`network_l7_egress` + `network_dns_allow`，仅 CubeSandbox）：
 
-- 沙箱里解析出的名字可以访问 80 和 443，HTTPS 响应由 catch-all 放行；
-- 该名字上另一个本来开放的端口仍然不通；
-- 没有做过 DNS 查询的公网 IP 不通；
-- 针对单个名字的规则先于 catch-all 生效；
+- 端口 80 和 443 被静态牵引至 CubeEgress，HTTP/HTTPS 请求由 catch-all 放行；
+- 该名字上另一个本来开放的非牵引端口在 L4 层保持阻断；
+- 在被牵引的 HTTPS 端口上，直连 IP 且未携带 SNI 时被拒绝；
+- 同时命中时，排在 catch-all 前面的规则先执行；
 - 创建带凭证注入的 catch-all 规则会被接受。
 
-存量连接相关用例使用 `framework/network_probe.py` 里的 guest 侧 holder，它会
+`cases/network/test_l7_static_port_steer.py` 覆盖每个沙箱的静态端口牵引和跨规则校验
+（`network_l7_egress` + `network_l7_custom_port`，仅 CubeSandbox）：
+
+- 创建时拒绝同沙箱同端口 scheme 冲突、以单个地址 `0.0.0.0` 为目标的规则，
+  以及未配合 deny-all 兜底的域名放行；
+- 同一域名的九个端口均执行 HTTP 策略；
+- HTTPS 策略重叠时（`network_dynamic_update`），精确域名优先于通配符，
+  长后缀优先于短后缀，通配符优先于兜底。域名放行胜出时必须携带 SNI，
+  TLS 透传且不进行 MITM。
+  `SDK_E2E_L7_LONGER_WILDCARD_HOST` 默认为 `docs.cloud.google.com`，可指定至少
+  四级且访问 `/` 返回 2xx 或 3xx 的 HTTPS 域名。测试先验证精确放行是否可达，
+  再比较由该域名生成的两级通配后缀。
+
+`cases/network/test_template_network_merge.py` 验证创建时继承模板的 IP 放行和
+deny-all，仅用 `rules` 完整替换策略则清除两者。只有 `allow_out` 包含裸域名或
+带端口的域名时才要求 deny-all。单独使用 `rules` 或搭配 IP/CIDR 时既不要求
+也不会自动添加 deny-all。
+
+域名和策略更新探测使用 `SDK_E2E_DNS_ALLOW_TCP_PORT`（默认 443）及
+`SDK_E2E_DNS_ALLOW_SCHEME`（80 默认 HTTP，其余默认 HTTPS，可指定 `http` 或
+`https`）。非默认组合使用 `<域名>:<端口>:<协议>` 放行，并按相同的端口和协议探测。
+选择 HTTP 时，HTTPS 证书签发者检查使用 443；空闲 HTTPS 连接测试始终使用 443。
+
+`cases/network/test_l7_egress.py` 在另一域名的规则牵引的 443 端口上固定同一个
+公网 IPv4，验证默认 TLS 透传、添加 `/32` 拒绝后阻断、再添加匹配的 TCP 放行后
+恢复透传。该规则端口仍拒绝无 SNI 的连接。有效 HTTP Host 或 HTTPS 域名 SNI
+不受规则和域名授权管辖时，CubeEgress 优先匹配沙箱 IP/TCP 放行，其次匹配沙箱
+拒绝（含内置私网拒绝，`allow_internet_access=False` 等价于拒绝 `0.0.0.0/0`），
+其余默认放行。全局拒绝仅由 CubeVS 执行。
+
+同一文件还验证域名精确度相同时选择 `rules`，
+即使后续规则的域名更精确，也按原顺序执行第一条完全匹配的规则。
+进入规则后，显式拒绝或路径未命中都不会回退至 `allow_out` 或默认公网放行。
+精确路径与末尾 `*` 前缀规则分开验证，匹配对象是去掉查询串的规范化 URI。
+L7 拒绝要求收到 HTTP 403 或观测到 TLS 握手阶段的拒绝，客户端编码失败、DNS
+解析失败和超时均不算通过。`SDK_E2E_DNS_ALLOW_BLOCKED_DOMAIN`（默认 `example.org`）
+应指向授权范围外的可达站点，因为上游不可用也可能导致 TLS 握手中断。
+`cases/network/test_l7_custom_port.py` 分别用 IP 和 `echo.example.test` 作为
+Host 请求同一本地 HTTP 服务。通过回显的 Host 和注入标记，验证代理将请求转发至
+原始目的 IP 和端口，无需解析该保留域名。
+自定义 HTTPS 端口测试单独核验证书签发者，瞬时错误
+使用独立的 curl 进程重试，失败时报告各次结果。
+
+L4 存量连接相关用例使用 `framework/network_probe.py` 里的 guest 侧 holder，它会
 刻意持续向对端发包：被撤销的流是在 guest 下一次发包时才被重判的，光挂着一个
 空闲 socket 观察不到任何现象。
 

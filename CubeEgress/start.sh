@@ -71,11 +71,11 @@ configure_listen_ip() {
     [[ -f "${NGINX_CONF}" ]] || fatal "nginx config missing: ${NGINX_CONF}"
     sed -i -E \
         -e "s/listen [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:8080 transparent reuseport;/listen ${listen_ip}:8080 transparent reuseport;/" \
-        -e "s/listen [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:8443 ssl transparent reuseport;/listen ${listen_ip}:8443 ssl transparent reuseport;/" \
+        -e "s/listen [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:8443 transparent reuseport;/listen ${listen_ip}:8443 transparent reuseport;/" \
         "${NGINX_CONF}"
     grep -Fq "listen ${listen_ip}:8080 transparent reuseport;" "${NGINX_CONF}" \
         || fatal "failed to render HTTP listen IP in ${NGINX_CONF}"
-    grep -Fq "listen ${listen_ip}:8443 ssl transparent reuseport;" "${NGINX_CONF}" \
+    grep -Fq "listen ${listen_ip}:8443 transparent reuseport;" "${NGINX_CONF}" \
         || fatal "failed to render HTTPS listen IP in ${NGINX_CONF}"
     log "nginx transparent listen IP: ${listen_ip}"
 }
@@ -84,6 +84,9 @@ configure_admin_port() {
     # Loopback admin API for Cubelet policy push. Default 9091 avoids
     # colliding with CubeProxy plaintext gRPC on :9090 (all-in-one).
     local admin_port="${CUBE_EGRESS_ADMIN_PORT:-9091}"
+    local stream_sync_port="${CUBE_EGRESS_STREAM_SYNC_PORT:-}"
+    local sync_dir=/var/run/openresty/stream-sync
+    local sync_addr="unix:${sync_dir}/policy.sock"
 
     case "${admin_port}" in
         *[!0-9]*|"")
@@ -93,13 +96,39 @@ configure_admin_port() {
     (( 10#${admin_port} >= 1 && 10#${admin_port} <= 65535 )) \
         || fatal "CUBE_EGRESS_ADMIN_PORT out of range: ${admin_port}"
 
+    (( 10#${admin_port} != 18443 )) \
+        || fatal "loopback port 18443 is reserved for HTTPS inspection"
+    if [[ -n "${stream_sync_port}" ]]; then
+        # Legacy opt-in only. Host-network deployments may run Prometheus on 9092.
+        [[ "${stream_sync_port}" =~ ^[0-9]{1,5}$ ]] \
+            || fatal "invalid CUBE_EGRESS_STREAM_SYNC_PORT: ${stream_sync_port}"
+        (( 10#${stream_sync_port} >= 1 && 10#${stream_sync_port} <= 65535 )) \
+            || fatal "CUBE_EGRESS_STREAM_SYNC_PORT out of range: ${stream_sync_port}"
+        (( 10#${stream_sync_port} != 10#${admin_port} )) \
+            || fatal "CUBE_EGRESS_STREAM_SYNC_PORT (${stream_sync_port}) must differ from CUBE_EGRESS_ADMIN_PORT (${admin_port})"
+        (( 10#${stream_sync_port} != 18443 )) \
+            || fatal "loopback port 18443 is reserved for HTTPS inspection"
+        sync_addr="127.0.0.1:${stream_sync_port}"
+    fi
+
+    # nginx makes the socket world-writable. Only workers may traverse its
+    # directory; only the root master may create/remove the socket. A Pod's
+    # emptyDir survives a container crash, so clean up before nginx -t.
+    chmod 0755 /var/run/openresty
+    install -d -o root -g cube-proxy -m 0710 "${sync_dir}"
+    rm -f "${sync_dir}/policy.sock"
+
+    # Match roles, not port numbers: the rendered config survives docker restart.
     [[ -f "${NGINX_CONF}" ]] || fatal "nginx config missing: ${NGINX_CONF}"
     sed -i -E \
-        -e "s/listen 127\\.0\\.0\\.1:[0-9]+;/listen 127.0.0.1:${admin_port};/" \
+        -e "s@listen [^;]+; # egress-admin\$@listen 127.0.0.1:${admin_port}; # egress-admin@" \
+        -e "s@listen [^;]+; # egress-stream-sync\$@listen ${sync_addr}; # egress-stream-sync@" \
         "${NGINX_CONF}"
-    grep -Fq "listen 127.0.0.1:${admin_port};" "${NGINX_CONF}" \
+    grep -Fq "listen 127.0.0.1:${admin_port}; # egress-admin" "${NGINX_CONF}" \
         || fatal "failed to render admin listen port in ${NGINX_CONF}"
-    log "nginx admin listen: 127.0.0.1:${admin_port}"
+    grep -Fq "listen ${sync_addr}; # egress-stream-sync" "${NGINX_CONF}" \
+        || fatal "failed to render stream sync listener in ${NGINX_CONF}"
+    log "nginx admin listen: 127.0.0.1:${admin_port} (stream sync: ${sync_addr})"
 }
 
 # -------- 0. Must run as root --------

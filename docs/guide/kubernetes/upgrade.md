@@ -141,6 +141,8 @@ helm test cube -n cube-system --timeout 20m --logs
 
 ### Rolling back a batch
 
+After [static L7 port steering migration](../network-policy.md#upgrade-compatibility), do not roll back to a DNS-learning release, even by reverting image tags.
+
 If you detect an issue during green-batch verification, the blue batch remains completely unaffected:
 
 - **Isolate the affected batch**: `cubeopscli node isolate <worker-01> <worker-02>` so new traffic stays on the untouched blue nodes.
@@ -298,7 +300,7 @@ On TKE, if a Node is missing or stays `NotReady`, the Operator retains its `VpcI
 
 ### Recovering a stalled Big Pod rollout
 
-Roll back to a healthy revision:
+Roll back to a healthy revision compatible with the [current egress policy format](../network-policy.md#upgrade-compatibility):
 
 ```bash
 helm rollback cube <revision> -n cube-system --wait --timeout 20m

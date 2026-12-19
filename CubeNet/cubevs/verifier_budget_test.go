@@ -2,9 +2,7 @@ package cubevs
 
 // Loads every production object so the verifier runs over it, and guards the
 // instruction budget. `make verify` (veristat) reports the same numbers in more
-// detail; this keeps a cheap regression check in the normal test run, since the
-// DNS pipeline is split across tail calls precisely to stay inside the budget
-// and a refactor that merges programs can blow it silently.
+// detail; this keeps a cheap regression check in the normal test run.
 
 import (
 	"testing"
@@ -13,9 +11,7 @@ import (
 	"github.com/cilium/ebpf/asm"
 )
 
-// verifierInsnBudget leaves generous headroom under the kernel's 1M complexity
-// limit: crossing it means the split between tail-called programs needs
-// revisiting, not that the limit is close.
+// verifierInsnBudget leaves headroom under the kernel's 1M complexity limit.
 const verifierInsnBudget = 800_000
 
 func TestVerifierInstructionBudget(t *testing.T) {
@@ -65,7 +61,7 @@ func TestVerifierInstructionBudget(t *testing.T) {
 
 // Linux 5.4 rejects programs that mix tail calls and BPF subprogram calls.
 // Inspect the compiled objects even when kernel BPF loading is unavailable.
-func TestTailCallProgramsHaveNoBPFSubcalls(t *testing.T) {
+func TestProductionObjectLayout(t *testing.T) {
 	objects := map[string]func() (*ebpf.CollectionSpec, error){
 		"localgw": loadLocalgw,
 		"mvmtap":  loadMvmtap,
@@ -76,6 +72,11 @@ func TestTailCallProgramsHaveNoBPFSubcalls(t *testing.T) {
 			spec, err := load()
 			if err != nil {
 				t.Fatalf("load spec: %v", err)
+			}
+			for _, retired := range legacyDNSPins {
+				if spec.Maps[retired] != nil || spec.Programs[retired] != nil {
+					t.Errorf("unexpected DNS learning object %q", retired)
+				}
 			}
 			for progName, prog := range spec.Programs {
 				hasTailCall, hasSubcall := false, false

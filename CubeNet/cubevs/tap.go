@@ -5,46 +5,29 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"sync"
 
 	"github.com/cilium/ebpf"
 )
 
-// L7Target describes one (host-or-CIDR, port, scheme) tuple carried inside
-// MVMOptions.L7AllowOut. Host is either a domain (with optional wildcard) or
-// an IPv4 / IPv4-CIDR literal. Port == 0 with SchemeNone signals the legacy
-// default port set {80/http, 443/https}; when Port > 0, Scheme must be
-// L7SchemeHTTP or L7SchemeHTTPS.
+// L7Target describes one (host-or-IP, port, scheme) tuple carried inside
+// MVMOptions.L7AllowOut. Host is an IPv4 / IPv4-/32 literal (installed as an
+// exact /56 row in allow_out_v3) or a domain (projected into static
+// TCP steering sentinels in the same map). Port == 0 with SchemeNone signals the default
+// port set {80/http, 443/https}; when Port > 0, Scheme must be L7SchemeHTTP
+// or L7SchemeHTTPS.
 type L7Target struct {
 	Host   string
-	Port   uint16 // 0 = unspecified (default port set)
+	Port   uint16 // 0 = unspecified (default port set {80/http, 443/https})
 	Scheme uint8  // one of L7SchemeNone / L7SchemeHTTP / L7SchemeHTTPS
-}
-
-// DNSCatchAllPort is one explicit (port, scheme) tuple on a catch-all rule.
-// Port is host byte order. Scheme is L7SchemeHTTP or L7SchemeHTTPS.
-type DNSCatchAllPort struct {
-	Port   uint16
-	Scheme uint8
-}
-
-// DNSCatchAll is the userspace description of one dns_allow_v2 rule that
-// matches every queried name. It is not stored in mvm_meta.
-//
-// An empty Ports slice means port_count 0: the datapath expands it to
-// {80/http, 443/https}. That form is used only when every catch-all rule
-// omitted both port and scheme. A non-empty Ports slice is the explicit set,
-// the same encoding as a per-host L7 rule. A scheme without a port is stored
-// as that scheme's default port (http → 80, https → 443).
-type DNSCatchAll struct {
-	Ports []DNSCatchAllPort
 }
 
 type MVMOptions struct {
 	AllowInternetAccess *bool
-	AllowOut            *[]string   // CIDR, IP, or domain
-	L7AllowOut          *[]L7Target // Host + optional (port, scheme) for L7 policy handling
+	AllowOut            *[]string   // IPv4, CIDR, IP port-scoped ("<ip>:<port>:tcp|udp", "<ip>:icmp"), or domain ("<domain>", "<domain>:<port>:http|https")
+	L7AllowOut          *[]L7Target // Static IP L7 targets or domain L7 targets
+	L7SteerPorts        *[]L7Port   // Explicit per-sandbox static TCP port -> L7 scheme steering table
 	DenyOut             *[]string   // CIDR or IP
-	DNSCatchAll         *DNSCatchAll
 }
 
 type tapMetadataMapOps interface {
@@ -85,10 +68,6 @@ func AddTAPDevice(ifindex uint32, ip net.IP, id string, version uint32, opts MVM
 	if err := UpsertTAPDeviceMetadata(ifindex, ip, id, version); err != nil {
 		return err
 	}
-	if err := setDNSTrackRateLimit(ifindex); err != nil {
-		_ = DeleteTAPDevice(ifindex, ip)
-		return err
-	}
 	if err := applyNetPolicy(ifindex, opts); err != nil {
 		_ = DeleteTAPDevice(ifindex, ip)
 		return err
@@ -96,48 +75,10 @@ func AddTAPDevice(ifindex uint32, ip net.IP, id string, version uint32, opts MVM
 	return nil
 }
 
-// setDNSTrackRateLimit installs the sandbox's zeroed DNS query-tracking
-// counter. It is installed before any policy so the ceiling is in place for the
-// sandbox's very first query — a missing entry means "unlimited" on the BPF
-// side, which is the right default for an unregistered ifindex but not for a
-// live one.
-func setDNSTrackRateLimit(ifindex uint32) error {
-	m, err := loadPinnedMap(MapNameDNSTrackRL)
-	if err != nil {
-		return err
-	}
-	defer m.Close()
-
-	// All-zero: the first BPF access sees window_end_ns == 0 and opens a fresh
-	// window. The Lock field's contents belong to the kernel.
-	state := dnsTrackRLState{}
-	if err := m.Update(&ifindex, &state, ebpf.UpdateAny); err != nil {
-		return fmt.Errorf("map.Update failed: %w, name: %s", err, MapNameDNSTrackRL)
-	}
-	return nil
-}
-
-// deleteDNSTrackRateLimit drops the sandbox's counter on teardown. A destroyed
-// TAP's ifindex is not reused, so leaving the entry would leak a slot in
-// dns_track_rl until the map hits its max and AddTAPDevice fails. A missing
-// key is already gone.
-func deleteDNSTrackRateLimit(ifindex uint32) error {
-	m, err := loadPinnedMap(MapNameDNSTrackRL)
-	if err != nil {
-		return err
-	}
-	defer m.Close()
-
-	if err := m.Delete(&ifindex); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-		return fmt.Errorf("map.Delete failed: %w, name: %s", err, MapNameDNSTrackRL)
-	}
-	return nil
-}
-
 // UpsertTAPDeviceMetadata registers or refreshes TAP metadata without touching
 // per-sandbox policy maps. It resets traffic metrics before publishing metadata.
-// Recovery paths use this to repair metadata while preserving allow_out_v3,
-// deny_out and dns_allow_v2 contents.
+// Recovery paths use this to repair metadata while preserving allow_out_v3
+// and deny_out.
 func UpsertTAPDeviceMetadata(ifindex uint32, ip net.IP, id string, version uint32) error {
 	if len(id) > maxIDLength {
 		return ErrTooLong
@@ -148,13 +89,6 @@ func UpsertTAPDeviceMetadata(ifindex uint32, ip net.IP, id string, version uint3
 	}
 
 	mvmIP := ipToUint32(ip)
-	// A fresh TAP starts at generation 0, which is also what metadata and
-	// sessions written before this field existed carry. Matching them keeps an
-	// upgrade from re-checking anything: those flows were admitted under the
-	// policy the sandbox still has, so the only thing a forced re-check could
-	// find is a DNS-learned allow entry that has since aged out -- and it would
-	// drop the flow for it. The first real update bumps the generation and makes
-	// them stale, which is when a re-check is actually owed.
 	mvmID := mvmMetadata{
 		IP:            mvmIP,
 		UUID:          stringToByteArray(id),
@@ -162,7 +96,7 @@ func UpsertTAPDeviceMetadata(ifindex uint32, ip net.IP, id string, version uint3
 		PolicyVersion: 0,
 	}
 
-	// ifindex <-> MVM metadata (IP, ID and tunnels)
+	// ifindex <-> MVM metadata
 	m, err := loadPinnedMap(MapNameIfindexToMVMMetadata)
 	if err != nil {
 		return err
@@ -173,7 +107,9 @@ func UpsertTAPDeviceMetadata(ifindex uint32, ip net.IP, id string, version uint3
 	oldMVMIP := uint32(0)
 	if err := m.Lookup(&ifindex, &oldMVMID); err == nil {
 		oldMVMIP = oldMVMID.IP
+		// Keep the old ABI's opaque bytes across a metadata-only refresh.
 		mvmID.DNSPolicyFlags = oldMVMID.DNSPolicyFlags
+		mvmID.Reserved0 = oldMVMID.Reserved0
 		mvmID.Reserved = oldMVMID.Reserved
 		// Carry the policy generation across metadata rewrites (recovery bumps
 		// Version on every restart). Resetting it would make every live session
@@ -218,13 +154,7 @@ func UpsertTAPDeviceMetadata(ifindex uint32, ip net.IP, id string, version uint3
 
 // BumpMvmVersion increments the sandbox's rollback generation
 // (ifindex_to_mvmmeta[ifindex].version) via a read-modify-write of the map
-// value, preserving IP/UUID/DNSPolicyFlags/Reserved. A sandbox rollback calls
-// this after the guest has been restored and resumed; the dataplane then treats
-// a session whose stamped gen differs from the current version as stale and
-// resets it. This is a map RMW (not the process-local registration counter) so
-// it stays monotonic per ifindex even across a Cubelet restart that reset that
-// counter — otherwise a bump could write a value equal to the registration
-// version and make the rollback invisible.
+// value, preserving IP/UUID/PolicyVersion/Reserved.
 func BumpMvmVersion(ifindex uint32) error {
 	m, err := loadPinnedMap(MapNameIfindexToMVMMetadata)
 	if err != nil {
@@ -258,18 +188,31 @@ type mvmVersionMapOps interface {
 	Update(key, value any, flags ebpf.MapUpdateFlags) error
 }
 
-// bumpMvmVersion does the read-modify-write on the metadata map value. It
-// preserves the sandbox identity and policy, and resets the idle window.
+// Rollback and background policy replay take different controller locks,
+// but replace the same metadata value. Serialize only the map RMW.
+var generationMu sync.Mutex
+
 func bumpMvmVersion(m mvmVersionMapOps, ifindex uint32) error {
+	return updateGeneration(m, ifindex, func(meta *mvmMetadata) {
+		meta.Version++
+		if now, err := monotonicNowNS(); err == nil {
+			meta.LastActiveNS = now
+		}
+	})
+}
+
+func updateGeneration(m mvmVersionMapOps, ifindex uint32, bump func(*mvmMetadata)) error {
+	generationMu.Lock()
+	defer generationMu.Unlock()
 	var meta mvmMetadata
 	if err := m.Lookup(&ifindex, &meta); err != nil {
 		return fmt.Errorf("map.Lookup failed: %w, name: %s", err, MapNameIfindexToMVMMetadata)
 	}
-	meta.Version++
-	if now, err := monotonicNowNS(); err == nil {
-		meta.LastActiveNS = now
+	bump(&meta)
+	if err := m.Update(&ifindex, &meta, ebpf.UpdateAny); err != nil {
+		return fmt.Errorf("map.Update failed: %w, name: %s", err, MapNameIfindexToMVMMetadata)
 	}
-	return m.Update(&ifindex, &meta, ebpf.UpdateAny)
+	return nil
 }
 
 // UpsertTAPDevice registers a TAP device and replaces its desired policy state.
@@ -286,9 +229,6 @@ func UpsertTAPDevice(ifindex uint32, ip net.IP, id string, version uint32, opts 
 // explicitly so policy cleanup and metadata cleanup remain separate steps.
 func DeleteTAPDevice(ifindex uint32, ip net.IP) error {
 	if err := CleanupTAPDevicePolicy(ifindex); err != nil {
-		return err
-	}
-	if err := deleteDNSTrackRateLimit(ifindex); err != nil {
 		return err
 	}
 	return DeleteTAPDeviceMetadata(ifindex, ip)

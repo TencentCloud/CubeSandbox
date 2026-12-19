@@ -121,11 +121,8 @@ struct {
  * Inner keys use lpm_key_v3 so a single longest-prefix lookup resolves
  * exact (ip, port, proto) (prefixlen 56), legacy exact (ip, port) (prefixlen 48),
  * ip-only / any-port (prefixlen 32), or ip/mask subnet (prefixlen < 32)
- * rules. Inner values use
- * net_policy_value_v3, which marks the L7 scheme directly (the port is
- * now part of the key, so no per-packet (port, scheme) array scan).
- * A zero expires_at_ns means a static entry; a non-zero expires_at_ns
- * means a temporary DNS-learned entry.
+ * rules. TCP first probes (0.0.0.0, port, TCP)/56 for a flagged, static
+ * L7 sentinel, then uses the actual destination for ordinary rules.
  */
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH_OF_MAPS);
@@ -176,71 +173,6 @@ struct {
 	});
 } deny_out SEC(".maps");
 
-/* DNS policy rules (hash of maps)
- *
- * key:   ifindex of the TAP device
- * value: fd of inner LPM trie map for this sandbox's DNS policy rules
- *
- * Inner keys are reversed lower-case domain name prefixes. DNS policy mode is
- * stored in ifindex_to_mvmmeta, while dns_allow_v2 stores only domain rules.
- * Exact rule "qq.com" is encoded as "moc.qq\0" with the trailing NUL included
- * in prefixlen. Wildcard rule "*.qq.com" is encoded as "moc.qq." without NUL,
- * so only subdomains such as "a.qq.com" can match it.
- */
-struct {
-	__uint(type, BPF_MAP_TYPE_HASH_OF_MAPS);
-	__uint(max_entries, MAX_ENTRIES);
-	__type(key, __u32);
-	__uint(pinning, LIBBPF_PIN_BY_NAME);
-	__array(values, struct {
-		__uint(type, BPF_MAP_TYPE_LPM_TRIE);
-		__uint(max_entries, MAX_DOMAIN_RULE_ENTRIES);
-		__type(key, struct dns_allow_key);
-		__type(value, struct dns_allow_value);
-		__uint(map_flags, BPF_F_NO_PREALLOC);
-	});
-} dns_allow_v2 SEC(".maps");
-
-/* Pending DNS queries waiting for responses.
- *
- * key:   sandbox ifindex + DNS server IP + sandbox UDP source port + DNS id
- *        + raw DNS QNAME hash
- * value: L7 flags inherited from dns_allow_v2 and pending expiration time
- */
-struct {
-	__uint(type, BPF_MAP_TYPE_LRU_HASH);
-	__uint(max_entries, MAX_DNS_QUERY_TRACK_ENTRIES);
-	__type(key, struct dns_query_track_key);
-	__type(value, struct dns_query_track_value);
-	__uint(pinning, LIBBPF_PIN_BY_NAME);
-} dns_query_track SEC(".maps");
-
-/* Per-CPU scratch space for DNS query parsing.
- *
- * Store parsed QNAMEs directly as LPM keys so they stay out of caller stack.
- */
-struct {
-	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, 1);
-	__type(key, __u32);
-	__type(value, struct dns_allow_key);
-} dns_query_scratch SEC(".maps");
-
-/* Tail-call state for chunked DNS query parsing. */
-struct {
-	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, 1);
-	__type(key, __u32);
-	__type(value, struct dns_query_state);
-} dns_query_state SEC(".maps");
-
-struct {
-	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, 1);
-	__type(key, __u32);
-	__type(value, struct dns_response_state);
-} dns_response_state SEC(".maps");
-
 /* Per-sandbox traffic counters keyed by sandbox IP. */
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
@@ -250,51 +182,5 @@ struct {
 	__type(value, struct sandbox_metrics);
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } sandbox_metrics SEC(".maps");
-
-/* Tail-call jump table for the DNS parser pipeline. */
-struct {
-	__uint(type, BPF_MAP_TYPE_PROG_ARRAY);
-	/* Reserve extra slots for future DNS parser pipeline stages. */
-	__uint(max_entries, 16);
-	__type(key, __u32);
-	__type(value, __u32);
-	__uint(pinning, LIBBPF_PIN_BY_NAME);
-} dns_tail_calls SEC(".maps");
-
-/* Per-sandbox rate limit on DNS query tracking.
- *
- * key:   TAP ifindex
- * value: fixed-window counter guarded by a spin lock
- *
- * A tracked query is what authorizes a response to be uploaded to user space,
- * where learning costs a full desired-state recomputation per response. This
- * caps how fast a sandbox can drive that path. A missing entry means "no
- * limit", so a sandbox whose entry has not been installed yet still learns.
- */
-struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, MAX_ENTRIES);
-	__type(key, __u32);
-	__type(value, struct dns_track_rl_state);
-	__uint(pinning, LIBBPF_PIN_BY_NAME);
-} dns_track_rl SEC(".maps");
-
-/* DNS responses handed to user space for learning.
- *
- * Each record is a struct dns_event_prefix followed by the post-NAT Ethernet
- * frame verbatim. max_entries is left at 0; both libbpf and cilium/ebpf fix it
- * up to the number of possible CPUs at load time.
- *
- * The pin is removed on every Init (see miscs.go): a perf event array's slots
- * hold references to the ring buffers of whichever process installed them, so
- * reusing a stale pin would send output to rings nobody reads.
- */
-struct {
-	__uint(type, BPF_MAP_TYPE_PERF_EVENT_ARRAY);
-	__uint(max_entries, 0);
-	__type(key, __u32);
-	__type(value, __u32);
-	__uint(pinning, LIBBPF_PIN_BY_NAME);
-} dns_events SEC(".maps");
 
 #endif /* __MAP_H */

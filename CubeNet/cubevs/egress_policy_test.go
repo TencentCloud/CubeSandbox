@@ -547,47 +547,6 @@ func TestClassifyEgressFlowL7VerdictByRowForm(t *testing.T) {
 	}
 }
 
-func TestClassifyEgressFlowExpiredAllow(t *testing.T) {
-	env := loadEgressPolicyTestEnv(t)
-	tests := []struct {
-		name      string
-		prefixlen uint32
-	}{
-		{name: "expired exact L7 then deny", prefixlen: 48},
-		{name: "expired fallback IP then deny", prefixlen: 32},
-	}
-
-	for i, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ifindex := uint32(200 + i)
-			allowInner, denyInner := env.attachInnerMaps(t, ifindex)
-			daddr := mustParseCIDRForTest(t, "192.0.2.10").IP
-			dport := htonsPort(443)
-			allowKey := lpmKeyV3{Prefixlen: tt.prefixlen, IP: daddr}
-			allowValue := netPolicyValueV3{ExpiresAtNS: 1}
-			if tt.prefixlen == 48 {
-				allowKey.Port = dport
-				allowValue.Flags = uint8(netPolicyFlagL7Required)
-				allowValue.Scheme = L7SchemeHTTPS
-			}
-			if err := allowInner.Put(&allowKey, &allowValue); err != nil {
-				t.Fatalf("insert expired /%d allow rule: %v", tt.prefixlen, err)
-			}
-
-			denyAll := mustParseCIDRForTest(t, "0.0.0.0/0")
-			denyValue := uint32(1)
-			if err := denyInner.Put(&denyAll, &denyValue); err != nil {
-				t.Fatalf("insert deny-all rule: %v", err)
-			}
-
-			got := runEgressPolicyCase(t, env.program, ifindex, daddr, dport)
-			if got != flowVerdictReject {
-				t.Fatalf("verdict=%d, want FLOW_REJECT", got)
-			}
-		})
-	}
-}
-
 const sessionRecheckCaseLen = 28
 
 // sessionRecheckCase mirrors struct session_recheck_case in
@@ -838,6 +797,112 @@ func TestSessionPolicyRevoked(t *testing.T) {
 			}
 			if got.sessPolicyVersion != tt.wantVersion {
 				t.Errorf("session policy_version=%d, want %d", got.sessPolicyVersion, tt.wantVersion)
+			}
+		})
+	}
+}
+
+func TestClassifyEgressFlowStaticL7SteerPorts(t *testing.T) {
+	env := loadEgressPolicyTestEnv(t)
+	ifindex := uint32(707)
+	allowInner, denyInner := env.attachInnerMaps(t, ifindex)
+
+	// deny-all 0.0.0.0/0
+	denyAll := mustParseCIDRForTest(t, "0.0.0.0/0")
+	staticVal := uint32(netPolicyValueStatic)
+	if err := denyInner.Update(&denyAll, &staticVal, ebpf.UpdateAny); err != nil {
+		t.Fatalf("install deny_out 0.0.0.0/0: %v", err)
+	}
+
+	// Steering must take precedence over both /32 and exact /56 IP allows.
+	explicitIP := mustParseCIDRForTest(t, "198.51.100.10/32")
+	explicitKey := lpmKeyV3{Prefixlen: 32, IP: explicitIP.IP}
+	explicitVal := netPolicyValueV3{KeyPrefixlen: 32}
+	if err := allowInner.Update(&explicitKey, &explicitVal, ebpf.UpdateAny); err != nil {
+		t.Fatalf("install allow_out_v3 explicit IP: %v", err)
+	}
+
+	exact := lpmKeyV3{Prefixlen: 56, IP: explicitIP.IP, Port: htonsPort(9443), Proto: ipprotoTCP}
+	if err := allowInner.Put(exact, netPolicyValueV3{KeyPrefixlen: 56}); err != nil {
+		t.Fatal(err)
+	}
+	snap := PolicySnapshot{L7SteerPorts: []L7Port{
+		{Port: 80, Scheme: L7SchemeHTTP}, {Port: 443, Scheme: L7SchemeHTTPS}, {Port: 9443, Scheme: L7SchemeHTTPS},
+	}}
+	for k, v := range computeEffectiveAllowOut(&snap) {
+		if err := allowInner.Put(k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	anyPublicIP := mustParseCIDRForTest(t, "93.184.216.34/32").IP
+	tests := []struct {
+		name  string
+		daddr uint32
+		dport uint16
+		proto uint8
+		want  uint8
+	}{
+		{"TCP 80 -> FLOW_HTTP", anyPublicIP, htonsPort(80), ipprotoTCP, flowVerdictHTTP},
+		{"TCP 443 -> FLOW_HTTPS", anyPublicIP, htonsPort(443), ipprotoTCP, flowVerdictHTTPS},
+		{"TCP 9443 -> FLOW_HTTPS", anyPublicIP, htonsPort(9443), ipprotoTCP, flowVerdictHTTPS},
+		{"TCP 22 unsteered -> FLOW_REJECT", anyPublicIP, htonsPort(22), ipprotoTCP, flowVerdictReject},
+		{"UDP 443 never steered -> FLOW_REJECT", anyPublicIP, htonsPort(443), ipprotoUDP, flowVerdictReject},
+		{"ICMP never steered -> FLOW_REJECT", anyPublicIP, 0, ipprotoICMP, flowVerdictReject},
+		{"HTTPS steering beats IP allow", explicitIP.IP, htonsPort(443), ipprotoTCP, flowVerdictHTTPS},
+		{"HTTPS steering beats exact TCP allow", explicitIP.IP, htonsPort(9443), ipprotoTCP, flowVerdictHTTPS},
+		{"UDP uses real IP allow", explicitIP.IP, htonsPort(443), ipprotoUDP, flowVerdictSNAT},
+		{"TCP 22 uses real IP allow", explicitIP.IP, htonsPort(22), ipprotoTCP, flowVerdictSNAT},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := runEgressPolicyCaseProto(t, env.program, ifindex, tt.daddr, tt.dport, tt.proto)
+			if got != tt.want {
+				t.Fatalf("verdict=%d, want %d", got, tt.want)
+			}
+		})
+	}
+	if got := runSessionRecheckCase(t, env.recheckProgram, sessionRecheckCase{
+		ifindex: ifindex, daddr: explicitIP.IP, dport: htonsPort(9443), protocol: ipprotoTCP,
+		sessPolicyVersion: 2, metaPolicyVersion: 3, packetClass: packetClassSNAT,
+	}); !got.revoked {
+		t.Fatal("old direct session should be revoked after HTTPS steering is installed")
+	}
+}
+
+func TestClassifyEgressFlowSentinelProbeAndLegacyExpiry(t *testing.T) {
+	env := loadEgressPolicyTestEnv(t)
+	daddr := mustParseCIDRForTest(t, "192.0.2.20").IP
+	port := htonsPort(443)
+	const flags = netPolicyFlagL7Required | netPolicyFlagL7Sentinel
+	for i, tc := range []struct {
+		name string
+		key  lpmKeyV3
+		val  netPolicyValueV3
+		want uint8
+	}{
+		{"ordinary /0 is a real allow", lpmKeyV3{}, netPolicyValueV3{}, flowVerdictSNAT},
+		{"marked /0 never steers", lpmKeyV3{}, netPolicyValueV3{Flags: flags, Scheme: L7SchemeHTTP}, flowVerdictReject},
+		{"zero subnet never steers", lpmKeyV3{Prefixlen: 8}, netPolicyValueV3{KeyPrefixlen: 8, Flags: flags, Scheme: L7SchemeHTTPS}, flowVerdictReject},
+		{"zero /48 never steers", lpmKeyV3{Prefixlen: 48, Port: port}, netPolicyValueV3{KeyPrefixlen: 48, Flags: flags, Scheme: L7SchemeHTTP}, flowVerdictReject},
+		{"missing marker", lpmKeyV3{Prefixlen: 56, Port: port, Proto: ipprotoTCP}, netPolicyValueV3{KeyPrefixlen: 56, Flags: netPolicyFlagL7Required, Scheme: L7SchemeHTTPS}, flowVerdictReject},
+		{"missing L7 required", lpmKeyV3{Prefixlen: 56, Port: port, Proto: ipprotoTCP}, netPolicyValueV3{KeyPrefixlen: 56, Flags: netPolicyFlagL7Sentinel, Scheme: L7SchemeHTTPS}, flowVerdictReject},
+		{"non-static sentinel", lpmKeyV3{Prefixlen: 56, Port: port, Proto: ipprotoTCP}, netPolicyValueV3{KeyPrefixlen: 56, Flags: flags, Scheme: L7SchemeHTTPS, ExpiresAtNS: ^uint64(0)}, flowVerdictReject},
+		{"expired learned allow", lpmKeyV3{Prefixlen: 32, IP: daddr}, netPolicyValueV3{KeyPrefixlen: 32, ExpiresAtNS: 1}, flowVerdictReject},
+		{"expired learned L7", lpmKeyV3{Prefixlen: 48, IP: daddr, Port: port}, netPolicyValueV3{KeyPrefixlen: 48, Flags: netPolicyFlagL7Required, Scheme: L7SchemeHTTPS, ExpiresAtNS: 1}, flowVerdictReject},
+		{"live learned L7", lpmKeyV3{Prefixlen: 48, IP: daddr, Port: port}, netPolicyValueV3{KeyPrefixlen: 48, Flags: netPolicyFlagL7Required, Scheme: L7SchemeHTTPS, ExpiresAtNS: ^uint64(0)}, flowVerdictHTTPS},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ifindex := uint32(801 + i)
+			allow, deny := env.attachInnerMaps(t, ifindex)
+			if err := deny.Put(lpmKey{}, uint32(1)); err != nil {
+				t.Fatal(err)
+			}
+			if err := allow.Put(tc.key, tc.val); err != nil {
+				t.Fatal(err)
+			}
+			if got := runEgressPolicyCase(t, env.program, ifindex, daddr, port); got != tc.want {
+				t.Fatalf("got verdict %d, want %d", got, tc.want)
 			}
 		})
 	}

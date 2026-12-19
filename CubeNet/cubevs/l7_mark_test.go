@@ -90,7 +90,7 @@ func TestL7MarkStampedMatchesConfiguredValue(t *testing.T) {
 
 // TestResolveL7Marks covers the defaults-and-validation helper used by
 // rewriteConstants: zero fields get shipped defaults, overrides are honored,
-// and invalid combinations (http==https, bits outside the mask) are rejected.
+// and invalid combinations (duplicate marks, bits outside the mask) are rejected.
 func TestResolveL7Marks(t *testing.T) {
 	h, s, m, err := resolveL7Marks(Params{})
 	if err != nil {

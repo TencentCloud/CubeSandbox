@@ -12,17 +12,31 @@ than grandfathered.
 
 from __future__ import annotations
 
+import ipaddress
 import os
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-
 from framework.assertions import assert_command_ok
 from framework.capabilities import (
     NETWORK_ALLOW_DENY,
     NETWORK_DNS_ALLOW,
     NETWORK_DYNAMIC_UPDATE,
+    NETWORK_L7_EGRESS,
     PAUSE_RESUME,
     ROLLBACK_CLONE,
+)
+from framework.l7_egress import (
+    DOMAIN_PORT,
+    DOMAIN_SCHEME,
+    L7_HTTP_TIMEOUT,
+    MITM_CA_CN,
+    assert_domain_blocked,
+    domain_grant,
+    domain_url,
+    http_json_command,
+    l7_command_timeout,
 )
 from framework.lifecycle import (
     wait_until_data_plane_ready,
@@ -50,8 +64,34 @@ pytestmark = [
 ]
 
 
-DNS_LEARN_DOMAIN = os.environ.get("SDK_E2E_DNS_ALLOW_DOMAIN", "example.com")
-DNS_LEARN_PORT = int(os.environ.get("SDK_E2E_DNS_ALLOW_TCP_PORT", "443"))
+ALLOWED_DOMAIN = os.environ.get("SDK_E2E_DNS_ALLOW_DOMAIN", "example.com")
+DNS_ALTERNATE_DOMAIN = os.environ.get("SDK_E2E_DNS_ALLOW_ALTERNATE_DOMAIN", "example.org")
+ALLOWED_GRANT = domain_grant(ALLOWED_DOMAIN)
+ALTERNATE_GRANT = domain_grant(DNS_ALTERNATE_DOMAIN)
+
+
+def _assert_domain_reachable(sdk_sandbox, sdk_e2e_config, host: str) -> None:
+    timeout = max(sdk_e2e_config.network_probe_timeout, L7_HTTP_TIMEOUT)
+    result = sdk_sandbox.run_command(
+        http_json_command(
+            domain_url(host),
+            headers={"User-Agent": "curl/8.0"},
+            timeout=timeout,
+            attempts=3,
+        ),
+        timeout=l7_command_timeout(sdk_e2e_config.command_timeout, request_timeout=timeout),
+    )
+    assert_command_ok(result)
+    first_line = result.stdout.splitlines()[0] if result.stdout else ""
+    assert first_line.startswith("STATUS:"), (
+        f"{domain_url(host)} should succeed; "
+        f"stdout={result.stdout[:300]!r} stderr={result.stderr[:200]!r}"
+    )
+    status = int(first_line.split(":", 1)[1])
+    assert status != 403 and status < 500, (
+        f"{domain_url(host)} returned unexpected status {status}; "
+        f"stdout={result.stdout[:300]!r}"
+    )
 
 
 def probe(sdk_sandbox, sdk_e2e_config, target: str, port: int | None = None):
@@ -62,47 +102,6 @@ def probe(sdk_sandbox, sdk_e2e_config, target: str, port: int | None = None):
         tcp_probe_command(target, **kwargs),
         timeout=sdk_e2e_config.command_timeout,
     )
-
-
-def resolve_first_ipv4(sdk_sandbox, sdk_e2e_config, host: str) -> str:
-    """Resolve *host* inside the guest and return its first IPv4 address.
-
-    Skips rather than fails when resolution does not settle: an unreachable
-    resolver is an environment problem, and the case that follows can say
-    nothing about policy without a concrete address to aim at.
-    """
-    result = sdk_sandbox.run_command(
-        "python3 - <<'PY'\n"
-        "import socket, time\n"
-        f"host = {host!r}\n"
-        "for attempt in range(3):\n"
-        "    try:\n"
-        "        infos = socket.getaddrinfo(host, None, family=socket.AF_INET)\n"
-        "        print('RESOLVED:' + infos[0][4][0])\n"
-        "        break\n"
-        "    except Exception as exc:\n"
-        "        if attempt == 2:\n"
-        "            print(f'RESOLVE:ERROR:{type(exc).__name__}:{exc}')\n"
-        "        else:\n"
-        "            time.sleep(min(2 ** attempt, 5))\n"
-        "PY",
-        timeout=sdk_e2e_config.command_timeout,
-    )
-    assert_command_ok(result)
-    line = next(
-        (
-            ln.strip()
-            for ln in result.stdout.splitlines()
-            if ln.strip().startswith("RESOLVED:")
-        ),
-        "",
-    )
-    if not line:
-        pytest.skip(
-            f"could not resolve {host} inside the sandbox, so there is no learned "
-            f"address to revoke; stdout={result.stdout!r}"
-        )
-    return line.split(":", 1)[1]
 
 
 @pytest.mark.requires_capability(NETWORK_ALLOW_DENY)
@@ -127,10 +126,14 @@ def test_update_revokes_destination_for_new_connections(sdk_sandbox, sdk_e2e_con
     """Dropping a target from the allow list blocks subsequent connections."""
     assert_tcp_reachable(probe(sdk_sandbox, sdk_e2e_config, TCP_TARGET_IP), TCP_TARGET_IP)
 
-    # Empty policy: the update replaces rather than patches, so this revokes all.
+    # Keep deny-all but omit allow_out to revoke the grant.
     sdk_sandbox.update_network(network={"allow_internet_access": False})
 
     assert_tcp_blocked(probe(sdk_sandbox, sdk_e2e_config, TCP_TARGET_IP), TCP_TARGET_IP)
+
+    # A truly empty replacement also clears the implicit deny-all.
+    sdk_sandbox.update_network(network={})
+    assert_tcp_reachable(probe(sdk_sandbox, sdk_e2e_config, TCP_TARGET_IP), TCP_TARGET_IP)
 
 
 @pytest.mark.requires_capability(NETWORK_ALLOW_DENY)
@@ -247,9 +250,9 @@ def test_update_keeps_dns_working_for_domain_policy(sdk_sandbox, sdk_e2e_config)
         timeout=sdk_e2e_config.command_timeout,
     )
     assert_command_ok(result)
-    assert "RESOLVED" in result.stdout, (
-        "DNS resolution broke after updating a domain-based policy; the resolver "
-        f"allowance was likely dropped. stdout={result.stdout!r}"
+    assert result.stdout.strip() == "RESOLVED", (
+        "DNS resolution failed after the domain policy update; check the guest "
+        f"resolver and its TCP/UDP 53 grants. stdout={result.stdout!r}"
     )
 
 
@@ -258,81 +261,140 @@ def test_update_keeps_dns_working_for_domain_policy(sdk_sandbox, sdk_e2e_config)
 @pytest.mark.sandbox_create_options(
     allow_internet_access=False,
     network={
-        "allow_out": [DNS_LEARN_DOMAIN],
+        "allow_out": [ALLOWED_GRANT],
         "deny_out": ["0.0.0.0/0"],
     },
 )
-def test_update_revokes_addresses_a_domain_rule_taught(sdk_sandbox, sdk_e2e_config):
-    """Dropping a domain rule must retire the addresses DNS learned under it.
+def test_update_revokes_removed_domain_grants(sdk_sandbox, sdk_e2e_config):
+    """Updating domain allow_out immediately revokes dropped domains in CubeEgress and CubeVS.
 
-    The probe deliberately aims at the resolved IP rather than the domain. A
-    domain rule installs allow entries for whatever its A records resolve to,
-    and those entries carry the record's TTL — floored at 300s. So re-resolving
-    would prove nothing: the domain is gone from the allow list either way. Only
-    a direct connect to the address it taught can tell "revoked now" from
-    "revoked in five minutes", which is what this behaviour is about.
+    First swaps the allowed domain to a different domain (keeping the port
+    steered to CubeEgress so the revocation is proven at CubeEgress's live
+    policy store), then clears all domains and confirms port steering is
+    removed as well.
     """
-    learned_ip = resolve_first_ipv4(sdk_sandbox, sdk_e2e_config, DNS_LEARN_DOMAIN)
+    _assert_domain_reachable(sdk_sandbox, sdk_e2e_config, ALLOWED_DOMAIN)
 
-    assert_tcp_reachable(
-        probe(sdk_sandbox, sdk_e2e_config, learned_ip, DNS_LEARN_PORT),
-        learned_ip,
-        DNS_LEARN_PORT,
-    )
-
-    # Replace the policy with one that no longer names the domain.
-    sdk_sandbox.update_network(
-        network={"deny_out": ["0.0.0.0/0"], "allow_internet_access": False}
-    )
-
-    assert_tcp_blocked(
-        probe(sdk_sandbox, sdk_e2e_config, learned_ip, DNS_LEARN_PORT),
-        learned_ip,
-        DNS_LEARN_PORT,
-    )
-
-
-@pytest.mark.requires_capability(NETWORK_ALLOW_DENY)
-@pytest.mark.requires_capability(NETWORK_DNS_ALLOW)
-@pytest.mark.sandbox_create_options(
-    allow_internet_access=False,
-    network={
-        "allow_out": [DNS_LEARN_DOMAIN],
-        "deny_out": ["0.0.0.0/0"],
-    },
-)
-def test_update_keeps_addresses_a_surviving_domain_rule_taught(
-    sdk_sandbox,
-    sdk_e2e_config,
-):
-    """The other half: an update that keeps the domain must keep its addresses.
-
-    Without this, a revocation that simply dropped every learned address on any
-    update would pass the case above — and every domain-based sandbox would lose
-    connectivity for a full TTL after an unrelated policy change.
-    """
-    learned_ip = resolve_first_ipv4(sdk_sandbox, sdk_e2e_config, DNS_LEARN_DOMAIN)
-
-    assert_tcp_reachable(
-        probe(sdk_sandbox, sdk_e2e_config, learned_ip, DNS_LEARN_PORT),
-        learned_ip,
-        DNS_LEARN_PORT,
-    )
-
-    # Still names the domain; only widens the policy with an unrelated target.
+    # Swap to a different domain so the port remains steered while the old
+    # domain is dropped from CubeEgress's policy store.
     sdk_sandbox.update_network(
         network={
-            "allow_out": [DNS_LEARN_DOMAIN, ALTERNATE_TCP_TARGET_IP],
+            "allow_out": [ALTERNATE_GRANT],
             "deny_out": ["0.0.0.0/0"],
             "allow_internet_access": False,
         }
     )
 
-    assert_tcp_reachable(
-        probe(sdk_sandbox, sdk_e2e_config, learned_ip, DNS_LEARN_PORT),
-        learned_ip,
-        DNS_LEARN_PORT,
+    assert_domain_blocked(sdk_sandbox, sdk_e2e_config, ALLOWED_DOMAIN, DOMAIN_PORT, scheme=DOMAIN_SCHEME)
+    _assert_domain_reachable(sdk_sandbox, sdk_e2e_config, DNS_ALTERNATE_DOMAIN)
+
+    # Resolve before removing the final domain: the replacement also revokes
+    # implicit DNS. A name lookup failure cannot prove steering was removed.
+    resolved = sdk_sandbox.run_command(
+        f"python3 - <<'PY'\nimport socket\nprint(socket.gethostbyname({DNS_ALTERNATE_DOMAIN!r}))\nPY",
+        timeout=sdk_e2e_config.command_timeout,
     )
+    assert_command_ok(resolved)
+    destination = str(ipaddress.IPv4Address(resolved.stdout.strip()))
+    sdk_sandbox.update_network(
+        network={"deny_out": ["0.0.0.0/0"], "allow_internet_access": False}
+    )
+
+    assert_tcp_blocked(
+        probe(sdk_sandbox, sdk_e2e_config, destination, DOMAIN_PORT),
+        destination,
+        DOMAIN_PORT,
+    )
+
+
+@pytest.mark.requires_capability(NETWORK_ALLOW_DENY)
+@pytest.mark.requires_capability(NETWORK_DNS_ALLOW)
+@pytest.mark.sandbox_create_options(
+    allow_internet_access=False,
+    network={"allow_out": [ALLOWED_DOMAIN, DNS_ALTERNATE_DOMAIN]},
+)
+def test_update_revokes_only_removed_https_connection(sdk_sandbox, sdk_e2e_config):
+    """Revoke one idle passthrough connection while reusing the other on TCP/443."""
+    assert ALLOWED_DOMAIN != DNS_ALTERNATE_DOMAIN
+    ready = "/tmp/sdk-e2e-https-ready"
+    holder = f"""python3 - <<'PY'
+import http.client, ssl
+from pathlib import Path
+
+def check(conn):
+    original = conn.sock
+    conn.request("HEAD", "/")
+    response = conn.getresponse()
+    response.read()
+    assert 200 <= response.status < 400, (conn.host, response.status)
+    assert original is not None and conn.sock is original, (conn.host, "not persistent")
+
+def connect(host):
+    conn = http.client.HTTPSConnection(host, timeout={L7_HTTP_TIMEOUT}, context=ssl.create_default_context())
+    conn.connect()
+    assert {MITM_CA_CN!r} not in str(conn.sock.getpeercert()["issuer"]), "unexpected MITM"
+    check(conn)
+    return conn
+
+revoked = connect({ALLOWED_DOMAIN!r})
+retained = connect({DNS_ALTERNATE_DOMAIN!r})
+Path({ready!r}).touch()
+# Do not send another request on the revoked stream to trigger a lazy close.
+revoked.sock.settimeout(5)
+try:
+    assert revoked.sock.recv(1) == b"", "unexpected data on idle connection"
+except ConnectionResetError:
+    pass
+check(retained)
+print("REVOKED_AND_REUSED")
+PY"""
+    timeout = l7_command_timeout(sdk_e2e_config.command_timeout, attempts=2)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        held = executor.submit(sdk_sandbox.run_command, holder, timeout=timeout)
+        updated = False
+        deadline = time.monotonic() + timeout
+        while not held.done() and time.monotonic() < deadline:
+            state = sdk_sandbox.run_command(f"test -f {ready} && echo READY || echo WAIT")
+            assert_command_ok(state)
+            if state.stdout.strip() == "READY" and not held.done():
+                sdk_sandbox.update_network(
+                    network={"allow_internet_access": False, "allow_out": [DNS_ALTERNATE_DOMAIN]}
+                )
+                updated = True
+                break
+            time.sleep(0.2)
+        result = held.result()
+    assert_command_ok(result)
+    assert updated and result.stdout.strip() == "REVOKED_AND_REUSED", result.stdout
+    assert_domain_blocked(sdk_sandbox, sdk_e2e_config, ALLOWED_DOMAIN, 443)
+
+
+@pytest.mark.requires_capability(NETWORK_ALLOW_DENY)
+@pytest.mark.requires_capability(NETWORK_DNS_ALLOW)
+@pytest.mark.sandbox_create_options(
+    allow_internet_access=False,
+    network={
+        "allow_out": [ALLOWED_GRANT],
+        "deny_out": ["0.0.0.0/0"],
+    },
+)
+def test_update_preserves_unchanged_domain_grant(
+    sdk_sandbox,
+    sdk_e2e_config,
+):
+    """An update that keeps a domain grant preserves access to that domain."""
+    _assert_domain_reachable(sdk_sandbox, sdk_e2e_config, ALLOWED_DOMAIN)
+
+    # Still names the domain; only widens the policy with an unrelated IP target.
+    sdk_sandbox.update_network(
+        network={
+            "allow_out": [ALLOWED_GRANT, ALTERNATE_TCP_TARGET_IP],
+            "deny_out": ["0.0.0.0/0"],
+            "allow_internet_access": False,
+        }
+    )
+
+    _assert_domain_reachable(sdk_sandbox, sdk_e2e_config, ALLOWED_DOMAIN)
 
 
 @pytest.mark.requires_capability(NETWORK_ALLOW_DENY)
@@ -394,6 +456,36 @@ def test_clone_after_tightening_update_is_not_more_permissive(sdk_sandbox, sdk_e
     finally:
         for clone in clones:
             clone.kill()
+
+
+@pytest.mark.requires_capability(NETWORK_DNS_ALLOW)
+@pytest.mark.requires_capability(NETWORK_L7_EGRESS)
+@pytest.mark.requires_capability(ROLLBACK_CLONE)
+@pytest.mark.sandbox_create_options(
+    allow_internet_access=False,
+    network={"allow_out": [ALLOWED_GRANT, ALTERNATE_GRANT]},
+)
+def test_clone_inherits_domain_rule_and_clears_it_on_replacement(sdk_sandbox, sdk_e2e_config):
+    """An exact deny beats the identical grant until the rule is removed."""
+    policy = {"allow_internet_access": False, "allow_out": [ALLOWED_GRANT, ALTERNATE_GRANT]}
+    rule = {
+        "name": "deny_exact",
+        "match": {"host": ALLOWED_DOMAIN, "port": DOMAIN_PORT, "scheme": DOMAIN_SCHEME},
+        "action": {"allow": False},
+    }
+    sdk_sandbox.update_network(network={**policy, "rules": [rule]})
+    clone, = sdk_sandbox.clone(1)
+    try:
+        info = clone.info().raw
+        assert info["allowInternetAccess"] is False
+        assert info["network"]["rulesPresent"] is True
+        assert set(info["network"]["allowOut"]) == set(policy["allow_out"])
+        _assert_domain_reachable(clone, sdk_e2e_config, DNS_ALTERNATE_DOMAIN)
+        assert_domain_blocked(clone, sdk_e2e_config, ALLOWED_DOMAIN, DOMAIN_PORT, scheme=DOMAIN_SCHEME)
+        clone.update_network(network=policy)
+        _assert_domain_reachable(clone, sdk_e2e_config, ALLOWED_DOMAIN)
+    finally:
+        clone.kill()
 
 
 @pytest.mark.requires_capability(PAUSE_RESUME)

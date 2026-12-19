@@ -36,13 +36,12 @@ type MVMIPToIfindexDump struct {
 }
 
 type MVMMetadataDump struct {
-	Ifindex        uint32 `json:"ifindex"`
-	Version        uint32 `json:"version"`
-	IP             string `json:"ip"`
-	ID             string `json:"id"`
-	DNSPolicyFlags uint8  `json:"dns_policy_flags"`
-	DNSLearning    bool   `json:"dns_learning_enabled"`
-	LastActiveNS   uint64 `json:"last_active_ns"`
+	Ifindex       uint32 `json:"ifindex"`
+	Version       uint32 `json:"version"`
+	IP            string `json:"ip"`
+	ID            string `json:"id"`
+	PolicyVersion uint32 `json:"policy_version"`
+	LastActiveNS  uint64 `json:"last_active_ns"`
 }
 
 type RemotePortMappingDump struct {
@@ -114,20 +113,18 @@ type PolicyMapDump struct {
 }
 
 type PolicyEntryDump struct {
-	CIDR        string `json:"cidr"`
-	ExpiresAtNS uint64 `json:"expires_at_ns,omitempty"`
-	ExpiresInNS int64  `json:"expires_in_ns,omitempty"`
-	ExpiresIn   string `json:"expires_in,omitempty"`
-	Expired     bool   `json:"expired"`
-	L7Required  bool   `json:"l7_required"`
-	L3Allowed   bool   `json:"l3_allowed"`
-	Flags       uint8  `json:"flags"`
-	Static      bool   `json:"static"`
-	// L7 port tuples inherited from a matched dns_allow_value at DNS-learn
-	// time (or attached directly to an L7 IP/CIDR rule). Empty when the
-	// datapath falls back to the default {80/http, 443/https} port set.
-	PortCount uint8             `json:"port_count"`
-	Ports     []L7PortEntryDump `json:"ports,omitempty"`
+	CIDR        string            `json:"cidr"`
+	ExpiresAtNS uint64            `json:"expires_at_ns,omitempty"`
+	ExpiresInNS int64             `json:"expires_in_ns,omitempty"`
+	ExpiresIn   string            `json:"expires_in,omitempty"`
+	Expired     bool              `json:"expired"`
+	L7Required  bool              `json:"l7_required"`
+	L7Sentinel  bool              `json:"l7_sentinel"`
+	L3Allowed   bool              `json:"l3_allowed"`
+	Flags       uint8             `json:"flags"`
+	Static      bool              `json:"static"`
+	PortCount   uint8             `json:"port_count"`
+	Ports       []L7PortEntryDump `json:"ports,omitempty"`
 }
 
 type DenyPolicyMapDump struct {
@@ -140,56 +137,12 @@ type DenyPolicyEntryDump struct {
 	Value uint32 `json:"value"`
 }
 
-type DNSAllowMapDump struct {
-	Ifindex         uint32             `json:"ifindex"`
-	Enabled         bool               `json:"enabled"`
-	LearningEnabled bool               `json:"learning_enabled"`
-	Flags           uint8              `json:"flags"`
-	Rules           []DNSAllowRuleDump `json:"rules"`
-}
-
-type DNSAllowRuleDump struct {
-	Domain     string `json:"domain"`
-	Wildcard   bool   `json:"wildcard"`
-	L7Required bool   `json:"l7_required"`
-	L3Allowed  bool   `json:"l3_allowed"`
-	// PortRule marks a tracking-only entry for a domain that has only
-	// port-scoped allow_out entries; it grants nothing by itself.
-	PortRule  bool   `json:"port_rule"`
-	Flags     uint8  `json:"flags"`
-	NameLen   uint32 `json:"name_len"`
-	Prefixlen uint32 `json:"prefixlen"`
-	// L7 port tuples the userspace built from rules sharing this host.
-	// Empty when the datapath falls back to the default {80/http, 443/https}.
-	PortCount uint8             `json:"port_count"`
-	Ports     []L7PortEntryDump `json:"ports,omitempty"`
-}
-
-type DNSQueryTrackDump struct {
-	Ifindex     uint32 `json:"ifindex"`
-	ServerIP    string `json:"server_ip"`
-	SourcePort  uint16 `json:"source_port"`
-	DNSID       uint16 `json:"dns_id"`
-	QnameHash   string `json:"qname_hash"`
-	ExpiresAtNS uint64 `json:"expires_at_ns"`
-	ExpiresInNS int64  `json:"expires_in_ns"`
-	ExpiresIn   string `json:"expires_in"`
-	Expired     bool   `json:"expired"`
-	// Flags records what the query matched in dns_allow_v2. It is diagnostic
-	// only: the response path just needs to know the query was tracked, and
-	// the user-space learner reads the matched rule's ports from its own
-	// domain index rather than from the pending query.
-	L7Required bool  `json:"l7_required"`
-	L3Allowed  bool  `json:"l3_allowed"`
-	Flags      uint8 `json:"flags"`
-}
-
 // L7PortEntryDump is the JSON-friendly view of one (port, scheme) tuple.
 // Port is emitted in host byte order (matches the port number users write in
 // their policy YAML) even though it is stored in NBO on the datapath.
 type L7PortEntryDump struct {
 	Port   uint16 `json:"port"`
-	Scheme string `json:"scheme"` // "http" | "https" | ""(未知)
+	Scheme string `json:"scheme"` // "http" | "https" | ""(unknown)
 }
 
 const mapNameSNATIPList = mapSNATIPList
@@ -205,8 +158,6 @@ var businessMapDumpOrder = []string{
 	MapNameGlobalDenyOut,
 	MapNameAllowOutV3,
 	MapNameDenyOut,
-	MapNameDNSAllowV2,
-	MapNameDNSQueryTrack,
 }
 
 type businessMapDumper func(DumpOptions, uint64) (any, error)
@@ -222,8 +173,6 @@ var businessMapDumpers = map[string]businessMapDumper{
 	MapNameGlobalDenyOut:        dumpGlobalDenyOut,
 	MapNameAllowOutV3:           dumpAllowOutV3,
 	MapNameDenyOut:              dumpDenyOut,
-	MapNameDNSAllowV2:           dumpDNSAllow,
-	MapNameDNSQueryTrack:        dumpDNSQueryTrack,
 }
 
 // BusinessMapNames returns the supported business map names in dump order.
@@ -325,13 +274,12 @@ func dumpIfindexToMVMMetadata(opts DumpOptions, _ uint64) (any, error) {
 			continue
 		}
 		entries = append(entries, MVMMetadataDump{
-			Ifindex:        ifindex,
-			Version:        meta.Version,
-			IP:             uint32ToIP(meta.IP).String(),
-			ID:             bytesToString(meta.UUID[:]),
-			DNSPolicyFlags: meta.DNSPolicyFlags,
-			DNSLearning:    dnsPolicyLearningEnabled(meta.DNSPolicyFlags),
-			LastActiveNS:   meta.LastActiveNS,
+			Ifindex:       ifindex,
+			Version:       meta.Version,
+			IP:            uint32ToIP(meta.IP).String(),
+			ID:            bytesToString(meta.UUID[:]),
+			PolicyVersion: meta.PolicyVersion,
+			LastActiveNS:  meta.LastActiveNS,
 		})
 	}
 	return entries, wrapIterErr(iter.Err(), MapNameIfindexToMVMMetadata)
@@ -538,8 +486,9 @@ func dumpPolicyInnerMap(innerMapID uint32, now uint64) ([]PolicyEntryDump, error
 
 		entry := PolicyEntryDump{
 			CIDR:       dumpLPMCIDRV3(key),
-			Expired:    netPolicyValueV3Expired(value, now),
+			Expired:    value.ExpiresAtNS != 0 && value.ExpiresAtNS <= now,
 			L7Required: value.Flags&uint8(netPolicyFlagL7Required) != 0,
+			L7Sentinel: isL7Sentinel(key, value),
 			L3Allowed:  value.Flags&uint8(netPolicyFlagL3Allowed) != 0,
 			Flags:      value.Flags,
 			Static:     value.ExpiresAtNS == 0,
@@ -634,109 +583,6 @@ func dumpDenyInnerMap(innerMapID uint32) ([]DenyPolicyEntryDump, error) {
 		})
 	}
 	return entries, wrapIterErr(iter.Err(), "deny_out inner")
-}
-
-func dumpDNSAllow(opts DumpOptions, _ uint64) (any, error) {
-	outer, err := loadPinnedMap(MapNameDNSAllowV2)
-	if err != nil {
-		return nil, err
-	}
-	defer outer.Close()
-
-	metadata, err := dumpLoadMVMMetadataIndex()
-	if err != nil {
-		return nil, err
-	}
-
-	entries := make([]DNSAllowMapDump, 0)
-	err = dumpSelectedInnerMapIDs(opts, outer, MapNameDNSAllowV2, func(ifindex uint32, innerMapID uint32) error {
-		innerDump, err := dumpDNSAllowInnerMap(innerMapID)
-		if err != nil {
-			return fmt.Errorf("dump %s inner map failed: %w, ifindex: %d", MapNameDNSAllowV2, err, ifindex)
-		}
-		innerDump.Ifindex = ifindex
-		if meta, ok := metadata[ifindex]; ok {
-			applyDNSPolicyModeDump(&innerDump, meta.DNSPolicyFlags)
-		}
-		entries = append(entries, innerDump)
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return entries, nil
-}
-
-func dumpDNSAllowInnerMap(innerMapID uint32) (DNSAllowMapDump, error) {
-	inner, err := ebpf.NewMapFromID(ebpf.MapID(innerMapID))
-	if err != nil {
-		return DNSAllowMapDump{}, fmt.Errorf("ebpf.NewMapFromID failed: %w, id: %d", err, innerMapID)
-	}
-	defer inner.Close()
-
-	result := DNSAllowMapDump{Rules: make([]DNSAllowRuleDump, 0)}
-	seen := make(map[dnsAllowKey]struct{})
-	var key dnsAllowKey
-	var value dnsAllowValue
-	iter := inner.Iterate()
-	for iter.Next(&key, &value) {
-		if _, ok := seen[key]; ok {
-			return DNSAllowMapDump{}, fmt.Errorf("dns_allow inner map iteration returned duplicate key, prefixlen: %d", key.Prefixlen) //nolint:err113
-		}
-		seen[key] = struct{}{}
-		if len(seen) > maxDNSAllowEntries {
-			return DNSAllowMapDump{}, fmt.Errorf("dns_allow inner map iteration exceeded max entries: %d", maxDNSAllowEntries) //nolint:err113
-		}
-
-		if key.Prefixlen == 0 && value.NameLen == 0 {
-			continue
-		}
-		rule, err := dumpDNSAllowRule(key, value)
-		if err != nil {
-			return DNSAllowMapDump{}, err
-		}
-		result.Rules = append(result.Rules, rule)
-	}
-	return result, wrapIterErr(iter.Err(), "dns_allow inner")
-}
-
-func applyDNSPolicyModeDump(result *DNSAllowMapDump, flags uint8) {
-	result.Enabled = flags != 0
-	result.LearningEnabled = dnsPolicyLearningEnabled(flags)
-	result.Flags = flags
-}
-
-func dumpDNSQueryTrack(opts DumpOptions, now uint64) (any, error) {
-	m, err := loadPinnedMap(MapNameDNSQueryTrack)
-	if err != nil {
-		return nil, err
-	}
-	defer m.Close()
-
-	entries := make([]DNSQueryTrackDump, 0)
-	var key dnsQueryTrackKey
-	var value dnsQueryTrackValue
-	iter := m.Iterate()
-	for iter.Next(&key, &value) {
-		if !ifindexMatches(opts, key.Ifindex) {
-			continue
-		}
-		entries = append(entries, DNSQueryTrackDump{
-			Ifindex:     key.Ifindex,
-			ServerIP:    uint32ToIP(key.ServerIP).String(),
-			SourcePort:  ntohs(key.SourcePort),
-			DNSID:       ntohs(key.DNSID),
-			QnameHash:   fmt.Sprintf("0x%016x", key.QnameHash),
-			ExpiresAtNS: value.ExpiresAtNS,
-			ExpiresInNS: remainingNS(value.ExpiresAtNS, now),
-			ExpiresIn:   remainingDuration(value.ExpiresAtNS, now),
-			Expired:     value.ExpiresAtNS <= now,
-			L7Required:  value.Flags&uint8(netPolicyFlagL7Required) != 0,
-			L3Allowed:   value.Flags&uint8(netPolicyFlagL3Allowed) != 0,
-			Flags:       value.Flags,
-		})
-	}
-	return entries, wrapIterErr(iter.Err(), MapNameDNSQueryTrack)
 }
 
 func dumpSelectedInnerMapIDs(opts DumpOptions, outer *ebpf.Map, mapName string, visit func(uint32, uint32) error) error {
@@ -875,66 +721,8 @@ func dumpLPMCIDR(key lpmKey) string {
 	return fmt.Sprintf("%s/%d", uint32ToIP(key.IP).String(), key.Prefixlen)
 }
 
-func dumpDNSAllowRule(key dnsAllowKey, value dnsAllowValue) (DNSAllowRuleDump, error) {
-	nameLen := int(value.NameLen)
-	if nameLen <= 0 || nameLen > len(key.Name) {
-		return DNSAllowRuleDump{}, fmt.Errorf("invalid dns_allow name length: %d", value.NameLen) //nolint:err113
-	}
-
-	terminator := key.Name[nameLen-1]
-	wildcard := terminator == '.'
-	if terminator != 0 && terminator != '.' {
-		return DNSAllowRuleDump{}, fmt.Errorf("invalid dns_allow rule terminator: %d", terminator) //nolint:err113
-	}
-
-	reversedName := key.Name[:nameLen-1]
-	name := make([]byte, len(reversedName))
-	for i := range reversedName {
-		name[i] = reversedName[len(reversedName)-1-i]
-	}
-	domain := string(name)
-	if wildcard {
-		domain = "*." + domain
-	}
-
-	return DNSAllowRuleDump{
-		Domain:     domain,
-		Wildcard:   wildcard,
-		L7Required: value.Flags&uint8(netPolicyFlagL7Required) != 0,
-		L3Allowed:  value.Flags&uint8(netPolicyFlagL3Allowed) != 0,
-		PortRule:   value.Flags&uint8(netPolicyFlagPortRule) != 0,
-		Flags:      value.Flags,
-		NameLen:    value.NameLen,
-		Prefixlen:  key.Prefixlen,
-		PortCount:  value.PortCount,
-		Ports:      l7PortEntriesToDump(value.Ports[:], value.PortCount),
-	}, nil
-}
-
 func ifindexMatches(opts DumpOptions, ifindex uint32) bool {
 	return !opts.FilterIfindex || opts.Ifindex == ifindex
-}
-
-// l7PortEntriesToDump converts the fixed-size ports array embedded in the
-// datapath value into a JSON-friendly slice sized to port_count. Ports are
-// stored in network byte order on the datapath (matching tcphdr->dest) but
-// emitted in host byte order here so the JSON is directly comparable to the
-// port numbers users write in their rules.
-func l7PortEntriesToDump(ports []l7PortEntry, count uint8) []L7PortEntryDump {
-	if count == 0 {
-		return nil
-	}
-	if int(count) > len(ports) {
-		count = uint8(len(ports))
-	}
-	out := make([]L7PortEntryDump, 0, count)
-	for i := uint8(0); i < count; i++ {
-		out = append(out, L7PortEntryDump{
-			Port:   ntohs(ports[i].Port),
-			Scheme: l7SchemeToString(ports[i].Scheme),
-		})
-	}
-	return out
 }
 
 func packetClassToString(class uint8) string {

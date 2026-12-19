@@ -122,7 +122,8 @@ These scenarios require Code Interpreter support and validate normalized `CodeRe
 running sandbox (`network_dynamic_update`, CubeSandbox only):
 
 - granting a destination that was blocked at create time;
-- revoking every destination, since the update replaces rather than patches;
+- omitting `allow_out` while retaining `allow_internet_access=False` revokes
+  the grant; an empty replacement also clears the implicit deny-all;
 - swapping the allow list so access moves instead of accumulating;
 - **tearing down an established connection whose policy was revoked** — the case
   that distinguishes this feature from create-time policy, because without
@@ -132,18 +133,26 @@ running sandbox (`network_dynamic_update`, CubeSandbox only):
   update would otherwise pass the case above;
 - keeping DNS working after a domain-policy update, guarding the runtime's
   on-demand resolver TCP/UDP 53 allowance (for domain rules, subject to global
-  policy) that the caller never authors and could silently lose;
+  policy). After the last domain is removed, probe the previously resolved IPv4
+  address to check L4 revocation independently of DNS;
+- withdrawing one HTTPS domain while keeping another: the revoked idle TLS
+  connection closes, a new connection is denied, and the other socket is reused.
+  `SDK_E2E_DNS_ALLOW_DOMAIN` and `SDK_E2E_DNS_ALLOW_ALTERNATE_DOMAIN` must be
+  distinct and support `HEAD /` with HTTP/1.1 keep-alive on port 443;
 - **a clone inheriting the updated policy rather than the create-time one**, which
   also covers read-your-writes: clone snapshots immediately after the update
   returns, so it fails if the spec write lagged the response;
 - **a clone of a narrowed policy not being more permissive** — the direction where
   a stale spec would silently widen access for every descendant;
+- a clone inheriting an exact deny rule over the same domain grant while a
+  second domain stays reachable. Replacing the clone's policy without `rules`
+  restores the first grant;
 - **the updated policy surviving pause/resume**, since pause packages the sandbox
   from Cubelet's own store rather than from the network runtime state file;
 - converging under repeated updates, guarding the incremental map diff against
   leaked or double-freed entries.
 
-The established-connection cases use the guest-side holder in
+The L4 established-connection cases use the guest-side holder in
 `framework/network_probe.py`, which keeps poking the peer on purpose: a revoked
 flow is re-evaluated when the guest next sends, so nothing would be observed on
 an idle socket.
@@ -206,15 +215,64 @@ policies after an SDK pause + connect resume:
 - restricted public access still requires a traffic access token after resume
   (CubeProxy HostIP rewrite path).
 
-`cases/network/test_l7_catch_all.py` covers a `"*"` L7 rule
-(`network_l7_egress` + `network_dns_allow`, CubeSandbox only):
+`cases/network/test_l7_catch_all.py` covers a `"*"` L7 rule under static port
+steering (`network_l7_egress` + `network_dns_allow`, CubeSandbox only):
 
-- a name resolved inside the sandbox can use ports 80 and 443, and the HTTPS
-  response is allowed by the catch-all;
-- another open port on that name stays closed;
-- a public IP that was never looked up stays closed;
-- a rule for one name is applied before the catch-all;
+- ports 80 and 443 are statically steered to CubeEgress and allowed by the
+  catch-all for HTTP/HTTPS hosts;
+- another open port on that name stays closed at L4;
+- direct HTTPS without SNI is rejected on the steered port;
+- a rule listed before the catch-all wins when both match;
 - creating a catch-all rule that injects credentials is accepted.
+
+`cases/network/test_l7_static_port_steer.py` covers static per-sandbox port
+steering and cross-rule validation invariants
+(`network_l7_egress` + `network_l7_custom_port`, CubeSandbox only):
+
+- create-time rejection of conflicting schemes on the same sandbox port,
+  exact `0.0.0.0` rule targets and domain grants without deny-all;
+- HTTP policy enforcement on all nine ports for a single domain;
+- overlapping HTTPS policies (`network_dynamic_update`): exact domain beats
+  wildcard, longer wildcard suffix beats shorter, and wildcard beats catch-all.
+  Winning domain grants use SNI passthrough without MITM and require SNI.
+  `SDK_E2E_L7_LONGER_WILDCARD_HOST` defaults to `docs.cloud.google.com`.
+  Choose an HTTPS host with at least four labels returning 2xx or 3xx for `/`.
+  The test checks an exact grant before comparing the two wildcard suffixes.
+
+`cases/network/test_template_network_merge.py` checks that creation inherits the
+template's IP grant and deny-all, while a rules-only replacement clears both.
+Only bare or port-scoped domains in `allow_out` require deny-all. `rules` alone
+or with IP/CIDR entries do not require or add it.
+
+Domain and policy-update probes use `SDK_E2E_DNS_ALLOW_TCP_PORT` (default 443)
+and `SDK_E2E_DNS_ALLOW_SCHEME` (HTTP on 80, HTTPS otherwise; set `http` or `https`
+to override). Non-default bindings use `<domain>:<port>:<scheme>` grants and
+matching probes. The HTTPS issuer check uses 443 when HTTP is selected; the
+idle HTTPS connection test always uses 443.
+
+`cases/network/test_l7_egress.py` pins one public IPv4 on port 443 steered by
+a rule for another name. It checks TLS passthrough by default, rejection after
+a `/32` deny, then passthrough with a matching TCP grant. Missing SNI is still
+rejected on this rules port. For a valid HTTP Host or HTTPS domain SNI outside
+both rules and domain grants, CubeEgress checks sandbox IP/TCP grants first,
+then sandbox denies (including built-in private ranges and `allow_internet_access=False`
+as `0.0.0.0/0`), then allows by default. Only CubeVS enforces global denies.
+
+The same file covers an exact domain tie: `rules` wins,
+the first full match in list order applies even if a later rule has a more
+specific domain. Explicit denies and path misses cannot fall back to `allow_out`
+or default public access once rules govern the name.
+Exact and trailing-star prefix rules are tested separately against the normalized
+URI, excluding the query. L7 denial checks require HTTP 403 or a rejection during
+the TLS handshake. Local encoding errors, DNS failures and timeouts do not count.
+Set `SDK_E2E_DNS_ALLOW_BLOCKED_DOMAIN` (default `example.org`) to a reachable
+site outside the grant: an unavailable upstream can also close a TLS handshake.
+`cases/network/test_l7_custom_port.py` sends both an IP literal and
+`echo.example.test` as Host to the same local HTTP server. The echoed Host and
+injected marker verify that the proxy applies the rule at the original IP and
+port without looking up the reserved name.
+The custom HTTPS port test checks the MITM issuer separately and retries transient
+failures with fresh curl processes, reporting each attempt on failure.
 
 Shared TCP / public-access probe helpers live in
 `framework/network_probe.py`.

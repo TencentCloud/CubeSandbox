@@ -135,14 +135,14 @@ http_rule="$(printf 'from all fwmark %s/%s lookup %s' "${CUBE_L7_MARK_HTTP}" "${
 https_rule="$(printf 'from all fwmark %s/%s lookup %s' "${CUBE_L7_MARK_HTTPS}" "${CUBE_L7_MARK_MASK}" "${ROUTE_TABLE}" | tr '[:upper:]' '[:lower:]')"
 
 # Both rules present: reapply must not add anything.
-printf '%s\n%s\n' "${http_rule}" "${https_rule}" > "${RULES_STATE}"
+printf '%s\n' "${http_rule}" "${https_rule}" > "${RULES_STATE}"
 for _ in 1 2 3; do install_routing; done
 [[ "$(grep -c '^rule add' "${CALLS}" || true)" -eq 0 ]]
 [[ "$(grep -cxF "${http_rule}" "${RULES_STATE}")" -eq 1 ]]
 [[ "$(grep -cxF "${https_rule}" "${RULES_STATE}")" -eq 1 ]]
 
 # Duplicates left behind by earlier versions collapse to one rule per mark.
-printf '%s\n%s\n%s\n%s\n' "${http_rule}" "${http_rule}" "${http_rule}" "${https_rule}" > "${RULES_STATE}"
+printf '%s\n' "${http_rule}" "${http_rule}" "${http_rule}" "${https_rule}" > "${RULES_STATE}"
 : > "${CALLS}"
 install_routing
 [[ "$(grep -c '^rule add' "${CALLS}" || true)" -eq 0 ]]
@@ -150,7 +150,7 @@ install_routing
 [[ "$(grep -cxF "${https_rule}" "${RULES_STATE}")" -eq 1 ]]
 
 # remove_routing deletes every copy despite the long listing.
-printf '%s\n%s\n%s\n' "${http_rule}" "${http_rule}" "${https_rule}" > "${RULES_STATE}"
+printf '%s\n' "${http_rule}" "${http_rule}" "${https_rule}" > "${RULES_STATE}"
 remove_routing
 [[ ! -s "${RULES_STATE}" ]]
 
@@ -172,7 +172,7 @@ fi
 ip() {
     printf '%s\n' "$*" >> "${CALLS}"
     case "$1 $2" in
-        "rule show") printf '%s\n%s\n' "${http_rule}" "${https_rule}" ;;
+        "rule show") printf '%s\n' "${http_rule}" "${https_rule}" ;;
         "route show") echo "Error: ipv4: FIB table does not exist." >&2; return 2 ;;
     esac
     return 0
@@ -262,9 +262,9 @@ iptables() {
     return 0
 }
 
-# Success path: both steering rules are verified in the scratch chain BEFORE it
-# is renamed into the live chain, and PREROUTING only jumps at the live chain
-# after the swap.
+# Success path: both steering rules are verified in the scratch chain
+# BEFORE it is renamed into the live chain, and PREROUTING only jumps at the
+# live chain after the swap.
 install_chain
 http_v="$(grep -n -- "-t mangle -C ${CHAIN}.new .*${CUBE_L7_MARK_HTTP}" "${CALLS}" | head -1 | cut -d: -f1)"
 https_v="$(grep -n -- "-t mangle -C ${CHAIN}.new .*${CUBE_L7_MARK_HTTPS}" "${CALLS}" | head -1 | cut -d: -f1)"
@@ -272,7 +272,8 @@ swap="$(grep -n -- "-t mangle -E ${CHAIN}.new ${CHAIN}" "${CALLS}" | head -1 | c
 jump="$(grep -n -- "-t mangle -A PREROUTING -j ${CHAIN}" "${CALLS}" | head -1 | cut -d: -f1)"
 [[ -n "${http_v}" && -n "${https_v}" && -n "${swap}" && -n "${jump}" ]]
 [[ "${http_v}" -lt "${swap}" && "${https_v}" -lt "${swap}" && "${swap}" -lt "${jump}" ]]
-# Post-swap, the live chain holds both steering rules.
+# Post-swap, the live chain holds exactly two steering rules.
+[[ "$(grep -cF -- '-j TPROXY ' "${IPT_STATE}")" -eq 2 ]]
 grep -qF "${CHAIN}|-i ${INGRESS_IFACE} -p tcp -m mark --mark ${CUBE_L7_MARK_HTTP}/${CUBE_L7_MARK_MASK} -j TPROXY --on-ip ${TPROXY_ON_IP} --on-port ${TPROXY_PORT_HTTP}" "${IPT_STATE}"
 grep -qF "${CHAIN}|-i ${INGRESS_IFACE} -p tcp -m mark --mark ${CUBE_L7_MARK_HTTPS}/${CUBE_L7_MARK_MASK} -j TPROXY --on-ip ${TPROXY_ON_IP} --on-port ${TPROXY_PORT_HTTPS}" "${IPT_STATE}"
 

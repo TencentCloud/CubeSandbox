@@ -13,19 +13,17 @@ import (
 )
 
 const (
-	typeNameU32           = "__u32"
-	typeNameLPMKey        = "lpm_key_v3"
-	typeNamePolicyValue   = "net_policy_value_v3"
-	typeNameDNSAllowKey   = "dns_allow_key"
-	typeNameDNSAllowValue = "dns_allow_value"
+	typeNameU32         = "__u32"
+	typeNameLPMKey      = "lpm_key"
+	typeNameLPMKeyV3    = "lpm_key_v3"
+	typeNamePolicyValue = "net_policy_value_v3"
 )
 
 var (
-	btfTypeU32           btf.Type
-	btfTypeLPMKey        btf.Type
-	btfTypePolicyValue   btf.Type
-	btfTypeDNSAllowKey   btf.Type
-	btfTypeDNSAllowValue btf.Type
+	btfTypeU32         btf.Type
+	btfTypeLPMKey      btf.Type
+	btfTypeLPMKeyV3    btf.Type
+	btfTypePolicyValue btf.Type
 )
 
 func init() {
@@ -40,10 +38,27 @@ const (
 	defaultL7MarkMask  = 0xFFFF0000
 )
 
+// legacyDNSPins are bpffs pins from the retired DNS-learning datapath.
+// Init unlinks them best-effort so upgrades leave no orphaned kernel maps or
+// tail-call programs behind.
+var legacyDNSPins = []string{
+	"dns_allow",
+	"dns_allow_v2",
+	"dns_query_track",
+	"dns_track_rl",
+	"dns_events",
+	"dns_tail_calls",
+	"dns_parse_chunk",
+	"dns_rev_chunk",
+	"dns_finish",
+	"dns_handle_response_prog",
+	"dns_response_finish_prog",
+}
+
 // resolveL7Marks returns the effective L7 mark values shared by the dataplane
 // and iptables, applying shipped defaults for any field left at zero and
-// validating the result: http must differ from https, and both may only set
-// bits inside the mask.
+// validating the result: http and https must be distinct and set
+// bits only within mask.
 func resolveL7Marks(p Params) (http, https, mask uint32, err error) {
 	http, https, mask = p.L7MarkHTTP, p.L7MarkHTTPS, p.L7MarkMask
 	if http == 0 {
@@ -56,10 +71,10 @@ func resolveL7Marks(p Params) (http, https, mask uint32, err error) {
 		mask = defaultL7MarkMask
 	}
 	if http == https {
-		return 0, 0, 0, fmt.Errorf("l7 mark http %#x must differ from https %#x", http, https) //nolint:err113
+		return 0, 0, 0, fmt.Errorf("l7 marks http %#x and https %#x must be distinct", http, https) //nolint:err113
 	}
 	if http&^mask != 0 || https&^mask != 0 {
-		return 0, 0, 0, fmt.Errorf("l7 marks http %#x https %#x must set bits only within mask %#x", http, https, mask) //nolint:err113
+		return 0, 0, 0, fmt.Errorf("l7 marks http %#x and https %#x must set bits only within mask %#x", http, https, mask) //nolint:err113
 	}
 	return http, https, mask, nil
 }
@@ -127,83 +142,8 @@ func pinProgs(obj *ebpf.Collection) error {
 	return nil
 }
 
-type dnsTailCallBinding struct {
-	slot        uint32
-	programName string
-}
-
-func dnsTailCallBindings() []dnsTailCallBinding {
-	return []dnsTailCallBinding{
-		{dnsTailCallParse, programNameDNSParseChunk},
-		{dnsTailCallReverse, programNameDNSRevChunk},
-		{dnsTailCallFinish, programNameDNSFinish},
-		{dnsTailCallResponse, programNameDNSHandleResponse},
-		{dnsTailCallResponseFinish, programNameDNSResponseFinish},
-	}
-}
-
-// populateDNSTailCalls binds DNS tail-call slots to their BPF programs.
-//
-// map.h is shared by multiple BPF objects, so the dns_tail_calls jump table
-// shows up in every spec. Each object only owns a subset of the tail-called
-// programs (mvmtap owns the query pipeline, nodenic owns the response
-// handler), so we register only the bindings the current spec can satisfy.
-// The remaining slots get populated at runtime via refreshDNSTailCalls once
-// the other objects have been loaded and pinned.
-func populateDNSTailCalls(spec *ebpf.CollectionSpec) error {
-	jumpTable, ok := spec.Maps[mapNameDNSTailCalls]
-	if !ok {
-		return nil
-	}
-
-	// Rebuild static contents so the object loads with a deterministic jump table.
-	jumpTable.Contents = jumpTable.Contents[:0]
-	for _, binding := range dnsTailCallBindings() {
-		if _, ok := spec.Programs[binding.programName]; !ok {
-			continue
-		}
-		jumpTable.Contents = append(jumpTable.Contents, ebpf.MapKV{
-			Key:   binding.slot,
-			Value: binding.programName,
-		})
-	}
-	return nil
-}
-
 func isPinnedObjectNotExist(err error) bool {
 	return err != nil && (errors.Is(err, os.ErrNotExist) || os.IsNotExist(err) || strings.Contains(err.Error(), "no such file or directory"))
-}
-
-func refreshDNSTailCalls() error {
-	jumpTable, err := loadPinnedMap(mapNameDNSTailCalls)
-	if err != nil {
-		if errors.Is(err, ebpf.ErrKeyNotExist) || isPinnedObjectNotExist(err) {
-			return nil
-		}
-		return err
-	}
-	defer jumpTable.Close()
-
-	for _, binding := range dnsTailCallBindings() {
-		prog, err := ebpf.LoadPinnedProgram(pinPath(binding.programName), nil)
-		if err != nil {
-			// Programs are pinned by different objects (mvmtap owns the
-			// query pipeline, nodenic owns the response handler), so a
-			// missing pin just means the owning object hasn't been
-			// loaded yet. A later refresh will fill the slot in.
-			if isPinnedObjectNotExist(err) {
-				continue
-			}
-			return fmt.Errorf("ebpf.LoadPinnedProgram failed: %w, name: %s", err, binding.programName)
-		}
-
-		if err := jumpTable.Update(&binding.slot, prog, ebpf.UpdateAny); err != nil {
-			prog.Close()
-			return fmt.Errorf("map.Update failed: %w, name: %s, slot: %d, program: %s", err, mapNameDNSTailCalls, binding.slot, binding.programName)
-		}
-		prog.Close()
-	}
-	return nil
 }
 
 func loadObject(params Params, loader func() (*ebpf.CollectionSpec, error), name string) error {
@@ -227,20 +167,12 @@ func loadObject(params Params, loader func() (*ebpf.CollectionSpec, error), name
 		if iter.Type.TypeName() == typeNameLPMKey {
 			btfTypeLPMKey = iter.Type
 		}
+		if iter.Type.TypeName() == typeNameLPMKeyV3 {
+			btfTypeLPMKeyV3 = iter.Type
+		}
 		if iter.Type.TypeName() == typeNamePolicyValue {
 			btfTypePolicyValue = iter.Type
 		}
-		if iter.Type.TypeName() == typeNameDNSAllowKey {
-			btfTypeDNSAllowKey = iter.Type
-		}
-		if iter.Type.TypeName() == typeNameDNSAllowValue {
-			btfTypeDNSAllowValue = iter.Type
-		}
-	}
-
-	err = populateDNSTailCalls(spec)
-	if err != nil {
-		return fmt.Errorf("%s populateDNSTailCalls failed: %w", name, err)
 	}
 
 	err = rewriteConstants(spec.Variables, params)
@@ -276,38 +208,18 @@ func attachTCFilter(progName string, ifindex uint32, direction TCDirection) erro
 	return nil
 }
 
-// persistentPolicyGenerationExists reports whether a complete current-generation
-// policy map set (both allow_out_v3 and dns_allow_v2) is pinned on bpffs.
-//
-// A half-pinned set (exactly one of the two) means a previous boot died between
-// pinning the two maps. That orphan is an empty, not-yet-migrated map, so we
-// remove it and report "no generation": Init then rebuilds a consistent pair
-// and re-migrates from the legacy pins (which are still present in this
-// scenario). Returning an error here instead would permanently brick startup —
-// Init's recovery defer is only registered on the generationExists==false path,
-// which an early error return skips, so the orphan would survive every restart.
+// persistentPolicyGenerationExists reports whether the current-generation
+// policy map (allow_out_v3) is already pinned on bpffs.
 func persistentPolicyGenerationExists() (bool, error) {
-	allowExists, err := pinnedMapExists(MapNameAllowOutV3)
-	if err != nil {
-		return false, err
-	}
-	dnsExists, err := pinnedMapExists(MapNameDNSAllowV2)
-	if err != nil {
-		return false, err
-	}
-	if allowExists == dnsExists {
-		return allowExists, nil
-	}
+	return pinnedMapExists(MapNameAllowOutV3)
+}
 
-	log.Printf("cubevs: incomplete policy map generation (%s exists=%t, %s exists=%t); removing orphaned pin and rebuilding",
-		MapNameAllowOutV3, allowExists, MapNameDNSAllowV2, dnsExists)
-	if allowExists {
-		_ = os.Remove(pinPath(MapNameAllowOutV3)) // NOCC:Path Traversal()
+func cleanupLegacyDNSPins() {
+	for _, name := range legacyDNSPins {
+		if err := os.Remove(pinPath(name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("cubevs: best-effort unlink of legacy DNS pin %s failed: %v", name, err)
+		}
 	}
-	if dnsExists {
-		_ = os.Remove(pinPath(MapNameDNSAllowV2)) // NOCC:Path Traversal()
-	}
-	return false, nil
 }
 
 // Init should be called once before invoking any other CubeVS APIs.
@@ -320,7 +232,6 @@ func Init(params Params) (retErr error) {
 		defer func() {
 			if retErr != nil {
 				_ = os.Remove(pinPath(MapNameAllowOutV3)) // NOCC:Path Traversal()
-				_ = os.Remove(pinPath(MapNameDNSAllowV2)) // NOCC:Path Traversal()
 			}
 		}()
 	}
@@ -334,27 +245,22 @@ func Init(params Params) (retErr error) {
 	if err != nil {
 		return err
 	}
-	if err := refreshDNSTailCalls(); err != nil {
-		return err
-	}
 
 	err = loadObject(params, loadNodenic, "loadNodenic")
 	if err != nil {
 		return err
 	}
-	// Re-run refresh now that nodenic's response handler is pinned, so the
-	// DNS_TAIL_CALL_RESPONSE slot owned by nodenic gets wired up at runtime.
-	if err := refreshDNSTailCalls(); err != nil {
-		return err
-	}
 
 	if !generationExists {
 		if err := migratePersistentPolicyMaps(); err != nil {
-			// The deferred cleanup above removes the new pins on error;
+			// The deferred cleanup above removes the new pin on error;
 			// the legacy source pins are intentionally left for retry.
 			return err
 		}
 	}
+
+	// Best-effort cleanup of retired DNS-learning bpffs pins from older releases.
+	cleanupLegacyDNSPins()
 
 	// attach TC filter to cube-dev
 	err = attachTCFilter(programNameFromEnvoy, params.Cubegw0Ifindex, TCEgress)

@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -33,6 +35,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
 	"gorm.io/gorm"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 )
@@ -107,37 +110,71 @@ func checkParam(req *types.CreateCubeSandboxReq) error {
 	return validateCubeNetworkConfig(req.CubeNetworkConfig)
 }
 
-// validateCubeNetworkConfig runs the server-side egress policy checks shared by
-// sandbox creation and in-place network updates, so the update path cannot
-// accept a policy that creation would have rejected.
 func validateCubeNetworkConfig(cfg *types.CubeNetworkConfig) error {
+	if err := ValidateCubeNetworkConfig(cfg); err != nil {
+		return ret.Err(errorcode.ErrorCode_MasterParamsError, err.Error())
+	}
+	return nil
+}
+
+// ValidateCubeNetworkConfig checks the effective policy for templates, sandbox
+// creation (after merging template and request), and in-place updates.
+func ValidateCubeNetworkConfig(cfg *types.CubeNetworkConfig) error {
 	if cfg == nil {
 		return nil
 	}
 	if cfg.MaskRequestHost != nil {
 		if err := validateMaskRequestHost(*cfg.MaskRequestHost); err != nil {
-			return ret.Err(errorcode.ErrorCode_MasterParamsError, err.Error())
+			return err
 		}
 	}
+	names := make(map[string]int, len(cfg.Rules))
 	for i, rule := range cfg.Rules {
-		if rule == nil {
-			continue
+		if rule == nil || strings.TrimSpace(rule.Name) == "" {
+			return fmt.Errorf("network.rules[%d].name is required", i)
 		}
-		if err := validateEgressRuleMatch(rule.Match, i); err != nil {
-			return ret.Err(errorcode.ErrorCode_MasterParamsError, err.Error())
+		if first, exists := names[rule.Name]; exists {
+			return fmt.Errorf("network.rules[%d].name duplicates network.rules[%d].name", i, first)
+		}
+		names[rule.Name] = i
+		if err := validateEgressRule(rule, i); err != nil {
+			return err
+		}
+	}
+	return validateAllowOutAndRules(cfg)
+}
+
+func validateEgressRule(rule *types.EgressRule, index int) error {
+	if err := validateEgressRuleMatch(rule.Match, index); err != nil {
+		return err
+	}
+	action := rule.Action
+	if action == nil {
+		return nil
+	}
+	if action.Audit != nil {
+		switch *action.Audit {
+		case "metadata", "full", "none":
+		default:
+			return fmt.Errorf("network.rules[%d].action.audit must be metadata, full or none", index)
+		}
+	}
+	for j, inj := range action.Inject {
+		if inj == nil || inj.Header == "" || inj.Secret == "" {
+			return fmt.Errorf("network.rules[%d].action.inject[%d] requires non-empty header and secret", index, j)
 		}
 	}
 	return nil
 }
 
-// validateEgressRuleMatch enforces the port/scheme contract on one egress
-// rule match, mirroring the SDK client-side check and the CubeEgress Lua
-// validation: a set Port must be in [1, 65535] and must be paired with
-// Scheme, and a set Scheme must be http or https (case-insensitive —
-// downstream normalizes to lowercase).
+// An omitted scheme includes HTTPS, so an IP Host requires explicit HTTP.
+// SNI is a TLS name and can only match when HTTPS is possible.
 func validateEgressRuleMatch(match *types.EgressRuleMatch, index int) error {
 	if match == nil {
 		return nil
+	}
+	if singleHost(match.Host) == "0.0.0.0" {
+		return fmt.Errorf("network.rules[%d].match.host must not target 0.0.0.0", index)
 	}
 	if match.Port != nil {
 		if *match.Port < 1 || *match.Port > 65535 {
@@ -147,10 +184,237 @@ func validateEgressRuleMatch(match *types.EgressRuleMatch, index int) error {
 			return fmt.Errorf("network.rules[%d].match.port requires match.scheme to be set", index)
 		}
 	}
+	var scheme string
 	if match.Scheme != nil {
-		scheme := strings.ToLower(strings.TrimSpace(*match.Scheme))
+		scheme = strings.ToLower(strings.TrimSpace(*match.Scheme))
 		if scheme != "http" && scheme != "https" {
 			return fmt.Errorf("network.rules[%d].match.scheme must be 'http' or 'https', got %q", index, *match.Scheme)
+		}
+	}
+	if match.Host != nil {
+		if !validMatchHostPort(*match.Host, scheme, match.Port) {
+			return fmt.Errorf("network.rules[%d].match.host port requires match.scheme and must equal match.port or its scheme default", index)
+		}
+		host, _, _ := strings.Cut(*match.Host, ":")
+		if ip, err := netip.ParseAddr(strings.TrimSuffix(host, "/32")); err == nil && ip.Is4() {
+			if scheme != "http" {
+				return fmt.Errorf("network.rules[%d].match.host with an IP address requires match.scheme 'http'", index)
+			}
+		} else if !validRuleDomain(host) {
+			return fmt.Errorf("network.rules[%d].match.host must be a domain, wildcard or single IPv4 address", index)
+		}
+	}
+	if match.SNI != nil {
+		if scheme == "http" {
+			return fmt.Errorf("network.rules[%d].match.sni is not supported with match.scheme 'http'", index)
+		}
+		if !validRuleDomain(*match.SNI) {
+			return fmt.Errorf("network.rules[%d].match.sni must be a domain or wildcard", index)
+		}
+	}
+	for j, method := range match.Method {
+		if method == "" {
+			return fmt.Errorf("network.rules[%d].match.method[%d] must not be empty", index, j)
+		}
+	}
+	return nil
+}
+
+func validRuleDomain(value string) bool {
+	return value == "*" || validEgressDomain(value)
+}
+
+func validEgressDomain(value string) bool {
+	domain := strings.TrimSuffix(value, ".")
+	if len(domain) > 253 {
+		return false
+	}
+	domain = strings.TrimPrefix(domain, "*.")
+	if strings.Trim(domain, "0123456789.") == "" {
+		return false
+	}
+	for _, label := range strings.Split(strings.ToLower(domain), ".") {
+		if len(validation.IsDNS1123Label(label)) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// Compare the suffix before singleHost removes it for steering. A rule with
+// neither scheme nor port selects both 80 and 443, not a single authority.
+func validMatchHostPort(raw, scheme string, port *int) bool {
+	name, suffix, found := strings.Cut(raw, ":")
+	if !found {
+		return true
+	}
+	if name == "" {
+		return false
+	}
+	if port != nil {
+		return suffix == strconv.Itoa(*port)
+	}
+	return scheme == "http" && suffix == "80" || scheme == "https" && suffix == "443"
+}
+
+// A single zero address is reserved for wildcard steering. Network prefixes
+// such as 0.0.0.0/0 and 0.0.0.0/8 are ordinary CIDRs, not this sentinel.
+func singleHost(raw *string) string {
+	if raw == nil {
+		return ""
+	}
+	host := strings.TrimSpace(*raw)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	} else if net.ParseIP(host) == nil {
+		host, _, _ = strings.Cut(host, ":")
+	}
+	return strings.TrimSuffix(strings.TrimSuffix(host, "/32"), ".")
+}
+
+func isPortScopedTarget(target string) bool {
+	addr, _, _ := strings.Cut(target, "/")
+	return strings.Contains(target, ":") && !(strings.Contains(addr, ":") && net.ParseIP(addr) != nil)
+}
+
+func validateAllowOutAndRules(cfg *types.CubeNetworkConfig) error {
+	denyAll := cfg.AllowInternetAccess != nil && !*cfg.AllowInternetAccess
+	for _, raw := range cfg.DenyOut {
+		target := strings.TrimSpace(raw)
+		if isPortScopedTarget(target) {
+			return fmt.Errorf("invalid deny_out target %q: deny_out does not support port-scoped targets", target)
+		}
+		denyAll = denyAll || target == "0.0.0.0/0"
+	}
+	portSchemes := make(map[int]string)
+	type tcpGrant struct {
+		host string
+		port int
+	}
+	tcpGrants := make(map[tcpGrant]string)
+	addPortScheme := func(port int, scheme, source string) error {
+		if existing, ok := portSchemes[port]; ok {
+			if existing != scheme {
+				return fmt.Errorf("%s: conflicting L7 schemes on port %d (%q vs %q)", source, port, existing, scheme)
+			}
+			return nil
+		}
+		portSchemes[port] = scheme
+		return nil
+	}
+
+	for _, raw := range cfg.AllowOut {
+		target := strings.TrimSpace(raw)
+		if singleHost(&target) == "0.0.0.0" {
+			return fmt.Errorf("invalid allow_out target %q: 0.0.0.0 is reserved", target)
+		}
+		if isPortScopedTarget(target) {
+			parts := strings.Split(target, ":")
+			host := parts[0]
+			if h, pfx, hasSlash := strings.Cut(host, "/"); hasSlash {
+				if pfx != "32" || net.ParseIP(h) == nil || net.ParseIP(h).To4() == nil {
+					return fmt.Errorf("invalid allow_out target %q: port-scoped target must be a single IPv4 address or domain", target)
+				}
+				host = h
+			}
+			if ip := net.ParseIP(host); ip != nil && ip.To4() != nil {
+				switch len(parts) {
+				case 2:
+					if !strings.EqualFold(parts[1], "icmp") {
+						return fmt.Errorf("invalid allow_out target %q: want <ip>:<port>:tcp|udp or <ip>:icmp", target)
+					}
+				case 3:
+					p, err := strconv.Atoi(parts[1])
+					proto := strings.ToLower(parts[2])
+					if err != nil || p < 1 || p > 65535 || strconv.Itoa(p) != parts[1] || (proto != "tcp" && proto != "udp") {
+						return fmt.Errorf("invalid allow_out target %q: IP port-scoped protocol must be tcp or udp with port 1-65535", target)
+					}
+					if proto == "tcp" {
+						tcpGrants[tcpGrant{host, p}] = target
+					}
+				default:
+					return fmt.Errorf("invalid allow_out target %q", target)
+				}
+				continue
+			}
+			// Domain port-scoped target: must be `<domain>:<port>:http|https`.
+			if len(parts) != 3 || host == "" {
+				return fmt.Errorf("invalid allow_out target %q: domain port-scoped targets must be <domain>:<port>:http|https", target)
+			}
+			if !validEgressDomain(host) {
+				return fmt.Errorf("invalid allow_out domain %q", host)
+			}
+			p, err := strconv.Atoi(parts[1])
+			scheme := strings.ToLower(parts[2])
+			if err != nil || p < 1 || p > 65535 || strconv.Itoa(p) != parts[1] {
+				return fmt.Errorf("invalid allow_out target %q: port must be in 1-65535", target)
+			}
+			if scheme != "http" && scheme != "https" {
+				return fmt.Errorf("invalid allow_out target %q: domain port-scoped protocol must be http or https", target)
+			}
+			if err := addPortScheme(p, scheme, fmt.Sprintf("allow_out %q", target)); err != nil {
+				return err
+			}
+			continue
+		}
+		// Plain target: IP/CIDR vs bare domain.
+		if strings.Contains(target, "/") || net.ParseIP(target) != nil {
+			continue
+		}
+		if !validEgressDomain(target) {
+			return fmt.Errorf("invalid allow_out domain %q", target)
+		}
+		if err := addPortScheme(80, "http", fmt.Sprintf("allow_out %q", target)); err != nil {
+			return err
+		}
+		if err := addPortScheme(443, "https", fmt.Sprintf("allow_out %q", target)); err != nil {
+			return err
+		}
+	}
+
+	// Only allow_out domains require deny-all. Rule ports also steer traffic,
+	// but unrelated hosts on those ports use the sandbox IP policy.
+	if len(portSchemes) != 0 && !denyAll {
+		return fmt.Errorf("when specifying allowed domains in allow_out, you must disable public outbound traffic or include '0.0.0.0/0' in deny_out to block all other traffic")
+	}
+
+	// Overlapping domains are resolved by CubeEgress, without sorting rules.
+	// Only the scheme must be unambiguous for each steered port.
+	for i, rule := range cfg.Rules {
+		if rule == nil {
+			continue
+		}
+		var scheme string
+		if rule.Match != nil && rule.Match.Scheme != nil {
+			scheme = strings.ToLower(strings.TrimSpace(*rule.Match.Scheme))
+		}
+		source := fmt.Sprintf("network.rules[%d]", i)
+		var host string
+		if rule.Match != nil {
+			host = singleHost(rule.Match.Host)
+		}
+		addRulePort := func(port int, scheme string) error {
+			// Only Host can name an IP that overlaps a TCP passthrough grant.
+			if target, ok := tcpGrants[tcpGrant{host, port}]; ok {
+				return fmt.Errorf("allow_out entry %q conflicts with %s: TCP passthrough and L7 steering share the same IP and port", target, source)
+			}
+			return addPortScheme(port, scheme, source)
+		}
+		if rule.Match != nil && rule.Match.Port != nil {
+			if err := addRulePort(*rule.Match.Port, scheme); err != nil {
+				return err
+			}
+			continue
+		}
+		if scheme == "" || scheme == "http" {
+			if err := addRulePort(80, "http"); err != nil {
+				return err
+			}
+		}
+		if scheme == "" || scheme == "https" {
+			if err := addRulePort(443, "https"); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

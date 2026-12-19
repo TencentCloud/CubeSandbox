@@ -32,7 +32,6 @@ LOCAL_BIN="${LOCAL_BIN:-0}"
 LOCAL_BIN_DIR="${LOCAL_BIN_DIR:-${WORKTREE_ROOT}/_output/bin}"
 BUILD_ROOT="${BUILD_ROOT:-/tmp/cube-kubernetes-images-${VERSION}}"
 CUBE_NODE_BASE_IMAGE="${CUBE_NODE_BASE_IMAGE:-}"
-CUBE_EGRESS_OPENRESTY_BASE_IMAGE="${CUBE_EGRESS_OPENRESTY_BASE_IMAGE:-cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/openresty-tproxy}"
 # CubeProxy / webui OpenResty bases. Private TCR defaults need auth; override to
 # a reachable image (same knobs CI passes as OPENRESTY_BASE_IMAGE).
 CUBE_PROXY_BASE_IMAGE="${CUBE_PROXY_BASE_IMAGE:-openresty/openresty:1.21.4.1-6-alpine-fat}"
@@ -250,7 +249,7 @@ Options:
 Environment:
   VERSION / IMAGE_TAG / REGISTRY / SOURCE_REF / PUSH / NO_CACHE / BUILD_ROOT
   LOCAL_BIN / LOCAL_BIN_DIR / PACKAGE_DIR_OVERRIDE / MIRROR
-  CUBE_PROXY_BASE_IMAGE / OPENRESTY_BASE_IMAGE / CUBE_EGRESS_OPENRESTY_BASE_IMAGE
+  CUBE_PROXY_BASE_IMAGE / OPENRESTY_BASE_IMAGE
   CUBE_BUILDER_IMAGE
   CUBE_KERNEL_VMLINUX / CUBE_KERNEL_PVM_VMLINUX
   CUBE_GUEST_IMAGE_DIR / CUBE_GUEST_IMAGE_TAR
@@ -923,21 +922,6 @@ build_cube_ops_agent_image() {
   record_built cube-ops-agent
 }
 
-build_cube_egress_openresty_base_image() {
-  local image="cube-egress/openresty:1.29.2.5-tproxy"
-  local docker_args=(
-    -f "${REPO_ROOT}/CubeEgress/openresty/Dockerfile"
-    -t "${image}"
-    -t "${CUBE_EGRESS_OPENRESTY_BASE_IMAGE}"
-  )
-  if [[ "${NO_CACHE}" == "1" ]]; then
-    docker_args=(--no-cache --pull "${docker_args[@]}")
-  fi
-  log "building ${image} from ${REPO_ROOT}/CubeEgress/openresty/Dockerfile"
-  log "tagging ${image} as ${CUBE_EGRESS_OPENRESTY_BASE_IMAGE} for CubeEgress/Dockerfile"
-  docker build "${docker_args[@]}" "${REPO_ROOT}/CubeEgress/openresty"
-}
-
 build_cube_egress_image() {
   local image="${REGISTRY}/cube-egress:${IMAGE_TAG}"
   local docker_args=(
@@ -948,10 +932,7 @@ build_cube_egress_image() {
     --build-arg "CUBE_BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   )
   if [[ "${NO_CACHE}" == "1" ]]; then
-    # Do not add --pull here: CubeEgress/Dockerfile uses a fixed FROM name.
-    # build_cube_egress_openresty_base_image tags the locally built base with
-    # that exact name so the egress image remains reproducible.
-    docker_args=(--no-cache "${docker_args[@]}")
+    docker_args=(--no-cache --pull "${docker_args[@]}")
   fi
   log "building ${image} from ${REPO_ROOT}/CubeEgress/Dockerfile"
   docker build "${docker_args[@]}" "${REPO_ROOT}/CubeEgress"
@@ -1332,7 +1313,6 @@ run_selected_builds() {
 
   if should_build cube-egress; then
     ensure_source_tree
-    build_cube_egress_openresty_base_image
     build_cube_egress_image
   fi
 

@@ -22,10 +22,11 @@ Topology notes
   points the sandbox egress at ``SDK_E2E_L7_TARGET_HOST`` (a host IP reachable
   from sandboxes, e.g. the bridge the sandbox pod attaches to). Set that env var
   or the test is skipped — there is no portable default for "an IP the sandbox
-  can reach that is not the node IP".
+  can reach that is not the node IP". Exercise both an IP literal and a
+  reserved ``.test`` Host on the same IP. Only the guest selects the address.
 * Plaintext HTTP legs are used on purpose: they need no TLS interception CA, so
   they pass in any cluster that runs CubeEgress. The public :80 leg is resolved
-  by the test host and pinned with curl ``--resolve`` so guest DNS learning is
+  by the test host and pinned with curl ``--resolve`` so guest DNS resolution is
   tested independently in ``test_dns_allow.py``.
 * HTTPS custom-port legs require the sandbox image to trust the interception CA
   and are also covered by
@@ -54,6 +55,7 @@ from framework.assertions import assert_command_ok
 from framework.capabilities import NETWORK_L7_CUSTOM_PORT, capabilities_for_backend
 from framework.cleanup import safe_kill
 from framework.config import SdkE2EConfig
+from framework.l7_egress import L7_ATTEMPTS, l7_command_timeout, tls_issuer_command
 
 # Host the sandbox can reach for the custom-port egress leg. Required; the test
 # skips when unset (no safe portable default — see module docstring).
@@ -186,8 +188,8 @@ def _l7_rules_custom_http(target_host: str, port: int) -> list[dict]:
     ]
 
 
-def _l7_rules_scheme_only_default(target_ips: tuple[str, ...]) -> list[dict]:
-    rules = [
+def _l7_rules_scheme_only_default() -> list[dict]:
+    return [
         {
             "name": "e2e-default-http",
             "match": {"host": L7_DEFAULT_HOST, "scheme": "http"},
@@ -197,17 +199,6 @@ def _l7_rules_scheme_only_default(target_ips: tuple[str, ...]) -> list[dict]:
             },
         }
     ]
-    # IP rules permit transport; only the Host-matched rule above may inject.
-    rules.extend(
-        {
-            "name": f"e2e-default-http-transport-{index}",
-            "match": {"host": target_ip, "scheme": "http"},
-            "action": {"allow": True},
-        }
-        for index, target_ip in enumerate(target_ips)
-        if target_ip != L7_DEFAULT_HOST
-    )
-    return rules
 
 
 def _resolve_default_host_ipv4(attempts: int = 3) -> tuple[str, ...]:
@@ -269,9 +260,7 @@ def test_scheme_only_probe_uses_all_resolved_public_ipv4(
     target_ips = _resolve_default_host_ipv4()
 
     assert target_ips == ("93.184.216.35", "93.184.216.34")
-    assert [
-        rule["match"]["host"] for rule in _l7_rules_scheme_only_default(target_ips)
-    ] == [L7_DEFAULT_HOST, *target_ips]
+    assert [rule["match"]["host"] for rule in _l7_rules_scheme_only_default()] == [L7_DEFAULT_HOST]
     command = _scheme_only_curl_command(target_ips)
     assert f"{L7_DEFAULT_HOST}:80:{','.join(target_ips)}" in command
     assert "curl -4" in command
@@ -328,15 +317,18 @@ def _l7_rules_custom_https(host: str, port: int) -> list[dict]:
 
 
 @pytest.mark.requires_capability(NETWORK_L7_CUSTOM_PORT)
+@pytest.mark.parametrize("domain", [None, "echo.example.test"], ids=["ip", "original-destination"])
 def test_l7_custom_port_injects_marker_on_custom_http_port(
     sdk_backend: str,
     sdk_e2e_config: SdkE2EConfig,
     l7_echo_server: tuple[str, int],
+    domain: str | None,
 ):
     """A (host, port, scheme=http) rule intercepts a non-standard egress port
     and injects the rule's credential header; the echo reflects it back."""
     _skip_without_capability(sdk_backend)
     target_host, http_port = l7_echo_server
+    host = domain or target_host
 
     adapter = None
     try:
@@ -350,17 +342,22 @@ def test_l7_custom_port_injects_marker_on_custom_http_port(
             },
             create_options={
                 "allow_internet_access": False,
-                "network": {"rules": _l7_rules_custom_http(target_host, http_port)},
+                "network": {"rules": _l7_rules_custom_http(host, http_port)},
             },
         )
 
+        # The reserved name has no public DNS record. The proxy must match
+        # Host but forward to the guest's original socket destination.
         url = f"http://{target_host}:{http_port}/headers"
+        authority = f"{host}:{http_port}"
         result = adapter.run_command(
-            f"curl -sS --max-time 20 '{url}'",
+            shlex.join(["curl", "-fsS", "--max-time", "20", "-H", f"Host: {authority}", "--", url]),
             timeout=sdk_e2e_config.command_timeout,
         )
         assert_command_ok(result)
-        assert L7_MARKER_SECRET in result.stdout, (
+        headers = {k.lower(): v for k, v in json.loads(result.stdout)["headers"].items()}
+        assert headers["host"] == authority
+        assert headers.get(L7_MARKER_HEADER.lower()) == L7_MARKER_SECRET, (
             f"custom-port L7 rule should inject {L7_MARKER_HEADER!r} at {url}; "
             f"response={result.stdout[:400]!r} stderr={result.stderr[:200]!r}"
         )
@@ -392,7 +389,7 @@ def test_l7_custom_port_scheme_only_intercepts_default_http_set(
             },
             create_options={
                 "allow_internet_access": False,
-                "network": {"rules": _l7_rules_scheme_only_default(target_ips)},
+                "network": {"rules": _l7_rules_scheme_only_default()},
             },
         )
 
@@ -475,6 +472,7 @@ def test_l7_custom_port_rejects_subnet_host(
                     "test_case": "l7_custom_port_subnet_host",
                 },
                 create_options={
+                    "allow_internet_access": False,
                     "network": {
                         "rules": [
                             {
@@ -486,7 +484,7 @@ def test_l7_custom_port_rejects_subnet_host(
                                 "action": {"allow": True},
                             }
                         ]
-                    }
+                    },
                 },
             )
         message = str(exc_info.value).lower()
@@ -499,32 +497,27 @@ def test_l7_custom_port_rejects_subnet_host(
             safe_kill(adapter, sdk_e2e_config)
 
 
-def _fetch_leaf_issuer(adapter, sdk_e2e_config, attempts: int = 3) -> str:
-    """Return the issuer of the TLS leaf cert the sandbox is presented with.
-
-    Uses ``openssl s_client`` (no verification, so the handshake completes even
-    for the interception CA) and extracts the leaf issuer via ``openssl x509``.
-    An intercepted connection shows the cluster interception CA; a plain-SNAT
-    passthrough shows the upstream's real public CA.
-
-    Retries when the handshake fails to produce a cert (transient connect/timeout
-    against the public endpoint), so a slow upstream does not flake the leg.
-    """
+def _assert_custom_https_response(adapter, config, url: str) -> None:
+    """Retry transient failures in fresh curl processes, never rewinding /dev/null."""
     cmd = (
-        f"openssl s_client -connect {L7_CUSTOM_HTTPS_HOST}:{L7_CUSTOM_HTTPS_PORT} "
-        f"-servername {L7_CUSTOM_HTTPS_HOST} </dev/null 2>/dev/null "
-        f"| openssl x509 -noout -issuer"
+        "curl -sS --connect-timeout 5 --max-time 8 -o /dev/null "
+        f"-w '%{{http_code}} %{{size_download}}' -- {shlex.quote(url)}"
     )
-    out = ""
-    for attempt in range(attempts):
-        result = adapter.run_command(cmd, timeout=sdk_e2e_config.command_timeout)
-        assert_command_ok(result)
-        out = result.stdout.strip()
-        if out:
-            return out
-        if attempt + 1 < attempts:
-            time.sleep(min(2 ** attempt, 5))
-    return out
+    history = []
+    for attempt in range(L7_ATTEMPTS):
+        result = adapter.run_command(cmd, timeout=max(config.command_timeout, 10))
+        status, _, size = result.stdout.strip().partition(" ")
+        history.append(
+            f"attempt={attempt + 1} curl={result.exit_code} HTTP={status} "
+            f"bytes={size} stderr={result.stderr[:200]!r}"
+        )
+        if result.exit_code == 0 and status == "200" and size.isdecimal() and int(size) > 0:
+            return
+        if status not in ("000", "502", "504") or result.exit_code not in (0, 6, 7, 28, 35, 52, 56):
+            break
+        if attempt + 1 < L7_ATTEMPTS:
+            time.sleep(2**attempt)
+    pytest.fail(f"expected HTTP 200 with a body from {url}: " + "; ".join(history))
 
 
 @pytest.mark.requires_capability(NETWORK_L7_CUSTOM_PORT)
@@ -581,35 +574,21 @@ def test_l7_custom_port_https_intercepts_custom_port(
             },
         )
 
-        result = adapter.run_command(
-            f"curl -sS --connect-timeout 5 --max-time 8 --retry 2 "
-            f"--retry-delay 1 --retry-all-errors "
-            f"-o /dev/null -w 'code=%{{http_code}} len=%{{size_download}}' "
-            f"{shlex.quote(L7_CUSTOM_HTTPS_URL)}",
-            timeout=sdk_e2e_config.command_timeout,
+        # Distinguish interception from an upstream HTTP failure.
+        peer = adapter.run_command(
+            tls_issuer_command(L7_CUSTOM_HTTPS_HOST, port=L7_CUSTOM_HTTPS_PORT),
+            timeout=l7_command_timeout(sdk_e2e_config.command_timeout),
         )
-        assert_command_ok(result)
-        out = result.stdout.strip()
-        assert "code=200" in out, (
-            f"custom-port HTTPS L7 rule should proxy {L7_CUSTOM_HTTPS_URL} to "
-            f"HTTP 200; curl output={out!r} stderr={result.stderr[:200]!r}"
-        )
-        assert "len=0" not in out, (
-            f"custom-port HTTPS L7 rule proxied {L7_CUSTOM_HTTPS_URL} but the "
-            f"upstream returned an empty body; curl output={out!r}"
-        )
-
-        # The 200/body check above only proves reachability. Assert the TLS
-        # leaf was issued by the interception CA to prove the connection was
-        # actually MITM-intercepted (not plain-SNAT passthrough, which would
-        # present the upstream's real public CA).
-        issuer = _fetch_leaf_issuer(adapter, sdk_e2e_config)
+        assert_command_ok(peer)
+        issuer = peer.stdout.strip()
+        assert issuer.startswith("ISSUER:") and not issuer.startswith("ISSUER:ERROR:"), issuer
         assert L7_INTERCEPTION_ISSUER in issuer, (
             f"expected interception CA {L7_INTERCEPTION_ISSUER!r} as the TLS "
             f"leaf issuer (proves MITM interception); got issuer={issuer!r}. "
             f"A public CA here means the custom-port HTTPS flow bypassed "
             f"CubeEgress (plain SNAT passthrough)."
         )
+        _assert_custom_https_response(adapter, sdk_e2e_config, L7_CUSTOM_HTTPS_URL)
     finally:
         if adapter is not None:
             safe_kill(adapter, sdk_e2e_config)

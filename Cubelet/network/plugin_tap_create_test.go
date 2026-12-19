@@ -669,7 +669,7 @@ func TestNetworkRuntimeConfigFromPluginConfigAllowsCubeEgressDisable(t *testing.
 func TestTapCreateDNSAllowOutUsesEffectiveServers(t *testing.T) {
 	block, allow := false, true
 	host, wildcard, sni, catchAll := "api.example.com", "*.example.org", "*.example.com", "*"
-	domain := &cubebox.CubeNetworkConfig{AllowInternetAccess: &block, AllowOut: []string{"api.example.com:443:tcp"}}
+	domain := &cubebox.CubeNetworkConfig{AllowInternetAccess: &block, AllowOut: []string{"api.example.com:443:https"}}
 	deny := &cubebox.CubeNetworkConfig{AllowInternetAccess: &allow, DenyOut: []string{"0.0.0.0/0"}}
 	l7 := &cubebox.CubeNetworkConfig{
 		AllowInternetAccess: &block,
@@ -686,6 +686,13 @@ func TestTapCreateDNSAllowOutUsesEffectiveServers(t *testing.T) {
 			{Match: &cubebox.EgressRuleMatch{Host: &catchAll}},
 		},
 	}
+	authority, https := "*:443", "https"
+	l7Authority := &cubebox.CubeNetworkConfig{
+		AllowInternetAccess: &block,
+		Rules: []*cubebox.EgressRule{
+			{Match: &cubebox.EgressRuleMatch{Host: &authority, Scheme: &https}},
+		},
+	}
 	explicit := &cubebox.DNSConfig{Servers: []string{" 119.29.29.29 ", "119.29.29.29", "2001:db8::1"}}
 	wantDefault := []string{"119.29.29.29"}
 	for _, tt := range []struct {
@@ -700,6 +707,7 @@ func TestTapCreateDNSAllowOutUsesEffectiveServers(t *testing.T) {
 		{"domain with defaults appends DNS", domain, nil, wantDefault, true},
 		{"L7 with defaults appends DNS", l7, nil, wantDefault, true},
 		{"L7 catch-all with defaults appends DNS", l7CatchAll, nil, wantDefault, true},
+		{"L7 catch-all with Host port appends DNS", l7Authority, nil, wantDefault, true},
 		{"search only falls back to platform default", domain, &cubebox.DNSConfig{Searches: []string{"example.com"}}, wantDefault, true},
 		{"options and blank server falls back to platform default", l7, &cubebox.DNSConfig{Servers: []string{" "}, Options: []string{"ndots:2"}}, wantDefault, true},
 		{"IPv6 only explicit skips IPv4 allow_out", domain, &cubebox.DNSConfig{Servers: []string{"2001:db8::1"}}, nil, true},

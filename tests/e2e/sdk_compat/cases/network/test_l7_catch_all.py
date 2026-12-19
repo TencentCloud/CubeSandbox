@@ -1,14 +1,12 @@
 # Copyright (c) 2026 Tencent Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Catch-all L7 rules: every DNS name the sandbox resolves.
+"""Catch-all L7 rules under static port steering.
 
-``host="*"`` / ``sni="*"`` sends that traffic through CubeEgress. Ports follow
-the same rules as any other L7 match: an omitted port uses the scheme default
-(80 for http, 443 for https), and omitting both opens 80 and 443. The rules
-below omit ports, so only those two are open. An address that was never looked
-up in DNS stays closed. A more specific rule still wins. Credential injection
-on ``"*"`` is accepted.
+``host="*"`` / ``sni="*"`` steers the configured scheme ports to CubeEgress
+(80 for http, 443 for https by default) and allows HTTP/HTTPS requests on those
+ports while keeping every non-steered port closed at L4. An earlier matching
+rule wins over the catch-all, and credential injection on ``"*"`` is accepted.
 """
 
 from __future__ import annotations
@@ -27,8 +25,11 @@ from framework.cleanup import safe_kill
 from framework.config import SdkE2EConfig
 from framework.l7_egress import (
     L7_HTTP_TIMEOUT,
+    assert_domain_blocked,
+    assert_http_blocked,
     http_json_command,
     l7_command_timeout,
+    raw_https_request_command,
 )
 
 HTTP_HOST = os.environ.get("SDK_E2E_L7_ECHO_HOST", "httpbun.com")
@@ -37,8 +38,6 @@ OTHER_HOST = os.environ.get("SDK_E2E_CATCH_ALL_OTHER_HOST", "example.com")
 # and not a host that simply has nothing listening.
 EXTRA_HOST = os.environ.get("SDK_E2E_CATCH_ALL_EXTRA_HOST", "github.com")
 EXTRA_PORT = int(os.environ.get("SDK_E2E_CATCH_ALL_EXTRA_PORT", "22"))
-# Public address that answers on 443. Probed before any DNS lookup so a
-# learned allow cannot make the connect succeed.
 DIRECT_IP = os.environ.get("SDK_E2E_CATCH_ALL_DIRECT_IP", "1.1.1.1")
 
 pytestmark = [
@@ -128,19 +127,6 @@ def _lines(result) -> list[str]:
     return [line.strip() for line in result.stdout.splitlines() if line.strip()]
 
 
-def _assert_reachable(result, label: str) -> None:
-    lines = _lines(result)
-    resolve_err = next((line for line in lines if line.startswith("RESOLVE:ERROR:")), "")
-    assert not resolve_err, (
-        f"{label} DNS failed inside the sandbox; "
-        f"stdout={result.stdout!r} stderr={result.stderr!r}"
-    )
-    probe = next((line for line in lines if line.startswith("PROBE:")), "")
-    assert probe == "PROBE:OK", (
-        f"{label} should be reachable; stdout={result.stdout!r} stderr={result.stderr!r}"
-    )
-
-
 def _assert_blocked(result, label: str) -> None:
     lines = _lines(result)
     resolve_err = next((line for line in lines if line.startswith("RESOLVE:ERROR:")), "")
@@ -180,26 +166,24 @@ def _http_status(sdk_sandbox, sdk_e2e_config, url: str) -> int:
     network={"rules": CATCH_ALL_RULES},
 )
 def test_catch_all_allows_only_http_and_https(sdk_sandbox, sdk_e2e_config):
-    """Learned names open 80 and 443. Other ports and a raw IP stay closed."""
+    """Catch-all L7 rules steer and allow HTTP (80) and HTTPS (443); other ports stay closed."""
+    # TCP/443 is steered even for an IP literal. The SNI wildcard cannot
+    # authorize a TLS client that sends no SNI.
     direct = sdk_sandbox.run_command(
-        _probe_command(DIRECT_IP, 443, sdk_e2e_config.network_probe_timeout, resolve=False),
-        timeout=sdk_e2e_config.command_timeout,
+        raw_https_request_command(DIRECT_IP, host_header=DIRECT_IP),
+        timeout=l7_command_timeout(sdk_e2e_config.command_timeout, attempts=1),
     )
-    _assert_blocked(direct, f"{DIRECT_IP}:443 without DNS")
+    assert_http_blocked(direct, f"{DIRECT_IP}:443 without SNI")
 
+    assert _http_status(sdk_sandbox, sdk_e2e_config, f"http://{HTTP_HOST}/get") == 200
     assert _http_status(sdk_sandbox, sdk_e2e_config, f"https://{HTTP_HOST}/get") == 200
-    http_port = sdk_sandbox.run_command(
-        _probe_command(HTTP_HOST, 80, sdk_e2e_config.network_probe_timeout, resolve=True),
-        timeout=sdk_e2e_config.command_timeout,
-    )
-    _assert_reachable(http_port, f"{HTTP_HOST}:80")
 
-    https = sdk_sandbox.run_command(
-        _probe_command(EXTRA_HOST, 443, sdk_e2e_config.network_probe_timeout, resolve=True),
-        timeout=sdk_e2e_config.command_timeout,
+    extra_status = _http_status(sdk_sandbox, sdk_e2e_config, f"https://{EXTRA_HOST}/")
+    assert extra_status != 403 and extra_status < 500, (
+        f"https://{EXTRA_HOST}/ should succeed under catch-all; status={extra_status}"
     )
-    _assert_reachable(https, f"{EXTRA_HOST}:443")
 
+    # Non-steered L4 port (TCP/22) stays closed by deny-all.
     other = sdk_sandbox.run_command(
         _probe_command(EXTRA_HOST, EXTRA_PORT, sdk_e2e_config.network_probe_timeout, resolve=True),
         timeout=sdk_e2e_config.command_timeout,
@@ -220,10 +204,9 @@ def test_catch_all_allows_only_http_and_https(sdk_sandbox, sdk_e2e_config):
         ],
     },
 )
-def test_catch_all_specific_rule_wins(sdk_sandbox, sdk_e2e_config):
-    """A rule for one name is decided before the catch-all."""
-    denied = _http_status(sdk_sandbox, sdk_e2e_config, f"https://{HTTP_HOST}/get")
-    assert denied == 403, f"{HTTP_HOST} should hit the specific deny rule; status={denied}"
+def test_rule_before_catch_all_wins(sdk_sandbox, sdk_e2e_config):
+    """A specific deny rule before catch-all rejects the destination (TLS precheck or 403)."""
+    assert_domain_blocked(sdk_sandbox, sdk_e2e_config, HTTP_HOST, 443, path="/get")
 
     allowed = _http_status(sdk_sandbox, sdk_e2e_config, f"https://{OTHER_HOST}/")
     assert allowed == 200, f"{OTHER_HOST} should hit the catch-all allow; status={allowed}"

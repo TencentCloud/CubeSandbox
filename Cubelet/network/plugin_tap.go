@@ -254,7 +254,7 @@ func (l *local) Create(ctx context.Context, opts *workflow.CreateContext) (err e
 	// policy: this create had no domain target, but a later update may add one,
 	// and by then the resolver list is not recoverable from anywhere else.
 	ensureReq := l.buildEnsureNetworkRequestFromIntent(opts.SandboxID, request.GetRequestID(), request.ExposedPorts, req, cubeNetworkConfig,
-		dnsServersToAllowOutCIDRs(ctx, resolvedDNSServers))
+		dnsAllowOutCIDRs)
 	log.G(ctx).Infof("tap create ensure request: sandbox_id=%s interfaces=%d routes=%d arps=%d port_mappings=%d resolved_dns_servers=%v dns_allow_out_cidrs=%v cube_network_config=%s persist_metadata=%s",
 		ensureReq.SandboxID, len(ensureReq.Interfaces), len(ensureReq.Routes), len(ensureReq.ARPNeighbors),
 		len(ensureReq.PortMappings), resolvedDNSServers, dnsAllowOutCIDRs, formatNetworkRuntimeCubeNetworkConfig(ensureReq.CubeNetworkConfig), utils.InterfaceToString(ensureReq.PersistMetadata))
@@ -305,7 +305,8 @@ func buildRuntimePolicy(ctx context.Context, request *cubebox.RunCubeSandboxRequ
 	if err != nil {
 		return nil, nil, nil, nil, ret.Errorf(errorcode.ErrorCode_InvalidParamFormat, "resolve effective dns servers failed: %v", err)
 	}
-	policy, dnsAllowOutCIDRs := mergeDNSAllowOutCIDRs(ctx, beforeDNS, dns.Servers)
+	dnsAllowOutCIDRs := dnsServersToAllowOutCIDRs(ctx, dns.Servers)
+	policy := networkruntime.WithDNSResolverAllowOut(beforeDNS, dnsAllowOutCIDRs)
 	return beforeDNS, policy, dns.Servers, dnsAllowOutCIDRs, nil
 }
 

@@ -9,7 +9,7 @@ Cube Sandbox 是一套**面向 AI Agent 场景专门构建的基础设施**，�
 | **Agent 优先** | 不局限于经典的"LLM 调用工具 → 沙箱执行 → 返回结果"闭环；生命周期语义、SDK 形态、自动暂停/恢复以及极速克隆/回滚等特性，同样支持在沙箱内直接托管长时运行的 Agent 与有状态服务（如常驻开发环境、Web 服务、数据库等）。 |
 | **硬件隔离** | 每个沙箱在 KVM MicroVM 中运行独立的 Linux 内核，不存在共享内核的逃逸面。 |
 | **毫秒级启动** | 预快照模板 + RustVMM 恢复路径，实现 100ms 以内的冷启动。 |
-| **零信任出网** | 所有出站流量都经过 CubeEgress（L7 MITM 代理），域名必须显式放行。 |
+| **出网策略** | CubeVS 执行 IP 策略，并将选定的 TCP 流量牵引到 CubeEgress 做域名过滤及按需 HTTPS 检查。 |
 | **无状态控制面** | CubeAPI 与 CubeMaster 不保存本地状态，所有协调通过 Redis 完成，可轻松横向扩容。 |
 | **高效存储** | CubeCoW 借助内核 `FICLONE` ioctl 实现 O(1) 快照与克隆，零数据拷贝。 |
 
@@ -101,13 +101,15 @@ CubeProxy 按已发布的路由转发流量。已鉴权的请求没有可拨路�
 
 ### CubeEgress（出网安全代理）
 
-部署在每台主机上的透明 **L7 出网代理**（OpenResty + Lua），通过 TPROXY 拦截每一个出站 HTTP/HTTPS 请求：
+CubeEgress（OpenResty + Lua）通过 TPROXY 接收选定的 HTTP 和 HTTPS 连接：
 
 - **域名过滤**——按 SNI、host、method、scheme 或 path 放行/拒绝。
 - **凭据注入**——追加 `Authorization` 头，使密钥永不进入沙箱。
-- **访问审计**——每次决策都记录到按主机划分的 JSONL 审计日志。
+- **访问审计**——可将代理判定记录到每台主机的 JSONL 审计日志。
 
-沙箱信任由 CubeEgress 签发的根 CA（已预置于模板中），从而实现透明 TLS 检查。
+对于 HTTPS，CubeEgress 在 `:8443` 预读 ClientHello SNI。由 `rules` 管辖的连接转至 `127.0.0.1:18443` 解密检查，客户端必须信任 CubeEgress 根 CA。其他连接若由域名授权或[沙箱 IP 策略](../guide/network-policy.md#default-allow-scope)放行，则透传并保留上游证书。
+
+CubeEgress 将放行的流量转发至沙箱的原目的 IPv4 地址和端口，不自行解析域名。HTTP Host 和透传 SNI 只是客户端声明，不能证明目标归属于该域名。HTTPS MITM 按原始 SNI 校验上游证书。
 
 ### WebUI
 

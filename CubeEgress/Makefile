@@ -33,13 +33,37 @@ test-lua:
 		test -n "$$LUA_BIN" || { echo "error: lua or luajit not installed"; exit 1; }; \
 		$$LUA_BIN tests/port_scheme_test.lua && \
 		$$LUA_BIN tests/port_scheme_extra_test.lua && \
+		$$LUA_BIN tests/routing_test.lua && \
+		$$LUA_BIN tests/bootstrap_test.lua && \
+		$$LUA_BIN tests/passthrough_test.lua && \
 		$$LUA_BIN tests/metrics_test.lua
 
+.PHONY: test-transparent-listen
+test-transparent-listen: build
+	$(Q)docker run --rm --network none --cap-drop NET_ADMIN --cap-drop NET_RAW \
+		--entrypoint bash -v "$(CURDIR)/tests:/tests:ro" \
+		$(IMAGE_LOCAL):$(IMAGE_TAG)-$(ARCH) /tests/transparent_listen_test.sh
+
 .PHONY: test-websocket
-test-websocket: build
+test-websocket: test-transparent-listen
 	$(Q)docker run --rm --entrypoint bash \
 		-v "$(CURDIR):/workspace:ro" -w /workspace \
 		$(IMAGE_LOCAL):$(IMAGE_TAG)-$(ARCH) tests/websocket_test.sh
+
+# Linux only: load the actual TC programs and install TPROXY rules in a
+# disposable network namespace. Never mount host bpffs or use host networking.
+.PHONY: test-tproxy
+test-tproxy: test-transparent-listen
+	$(Q)$(MAKE) -C .. builder-run BUILDER_CMD='cd /workspace/CubeNet/cubevs && make gen && cd /workspace/Cubelet && go test -c -tags tproxy -o /workspace/_output/tproxy-runtime.test ./network/runtime'
+	$(Q)docker build $(QUIET) --network host -f tests/Dockerfile.tproxy \
+		--build-arg EGRESS_IMAGE=$(IMAGE_LOCAL):$(IMAGE_TAG)-$(ARCH) \
+		-t $(IMAGE_LOCAL):tproxy-$(IMAGE_TAG)-$(ARCH) tests
+	$(Q)docker run --rm --privileged --network none -e CUBE_TEST_STREAMS \
+		-v "$(CURDIR)/../_output/tproxy-runtime.test:/test/runtime.test:ro" \
+		-v "$(CURDIR)/tests/tproxy.sh:/test/tproxy.sh:ro" \
+		-v "$(CURDIR)/tests/tproxy_fixture.py:/test/tproxy_fixture.py:ro" \
+		-v "$(CURDIR)/scripts/cube-egress-iptables-init.sh:/test/cube-egress-iptables-init.sh:ro" \
+		$(IMAGE_LOCAL):tproxy-$(IMAGE_TAG)-$(ARCH)
 
 .PHONY: build
 build:

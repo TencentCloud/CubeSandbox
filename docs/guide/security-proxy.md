@@ -20,25 +20,23 @@ explicit custom resolvers) to sandbox `allow_out_v3` on TCP/UDP 53; ensure
 `global_deny_out` does not cover the node's required DNS resolvers when
 `common.global_egress_policy.deny_enabled` is `true`.
 
-The proxy gives you three primary controls, all driven by the same
-rule list attached at sandbox-creation time:
+Use `allow_out` for domain passthrough and `rules` for these controls:
 
 - **Domain filtering** — allow/deny outbound requests by SNI, host,
   HTTP method, scheme, or exact path.
 - **Credential injection** — append static headers (typically
   `Authorization: Bearer …`) so the workload never sees the raw
   secret.
-- **Access auditing** — record proxy decisions and TLS handshake
-  failures in a per-host JSONL audit log.
+- **Access auditing** — record HTTP and inspected HTTPS decisions and
+  MITM certificate signing failures in a per-host JSONL audit log.
 
 Upstream `proxy_read_timeout` / `proxy_send_timeout` are 2h (same
 order as CubeProxy). `proxy_connect_timeout` stays 10s.
 
-Outbound WebSocket connections (`ws://` and `wss://`) use the HTTP and
-HTTPS listeners. The proxy applies L7 rules to the opening HTTP handshake,
-then forwards WebSocket frames after a successful upgrade. Upgrade headers
-for other protocols are not forwarded. The two-hour timeouts limit gaps
-between I/O operations, not the total connection lifetime.
+For inspected `ws://` and `wss://` connections the proxy applies L7 rules
+to the opening HTTP handshake, then relays WebSocket frames after upgrade.
+With HTTPS passthrough, even the opening WSS handshake's HTTP headers stay encrypted.
+The two-hour timeouts limit gaps between I/O operations, not total lifetime.
 
 Filtering other upgrade headers relies on upstreams honoring HTTP upgrade
 negotiation. If a client sends an `Upgrade` header and an upstream returns
@@ -47,50 +45,63 @@ a tunnel. L7 rules do not inspect traffic after that switch.
 
 ## How it intercepts
 
-CubeEgress runs as a host-network container and binds two TPROXY
-listeners on the sandbox-facing IP — an HTTP listener on 8080 and
-an HTTPS listener on 8443. Which traffic reaches each listener is
-decided per-rule by the port/scheme mapping (see
-[Custom L7 ports](#custom-l7-ports)), not by a fixed destination
-port:
+After global policy, CubeVS probes `allow_out_v3` for a dedicated
+`(0.0.0.0, port, TCP)/56` steering sentinel **before** looking up the actual
+destination. An IP-specific L7 rule creates only a targeted `/56` row.
+The mark selects a TPROXY listener on the gateway derived from
+`CUBE_SANDBOX_NETWORK_CIDR`:
 
-```
-sandbox ──→ cube-dev (host iface)
-              │
-              ├─ eBPF (mvmtap) resolves the outbound (host, port) to
-              │     a scheme via allow_out_v3 and stamps an skb->mark
-              │     (HTTP or HTTPS) on the SYN
-              │
-              ├─ iptables mangle/PREROUTING -m mark -j TPROXY
-              │     HTTP mark  → 192.168.0.1:8080  (HTTP listener)
-              │     HTTPS mark → 192.168.0.1:8443  (HTTPS listener)
-              │
-              ▼
-       CubeEgress (OpenResty + lua)
-              │
-              ├─ ssl_certificate_by_lua → mint a leaf cert for the
-              │                            requested SNI, signed by
-              │                            the CubeEgress root CA
-              │                            (baked into the template
-              │                            at build time)
-              │
-              ├─ access_by_lua → match L7 rules; allow / deny / inject
-              │
-              └─ proxy_pass → original destination IP (preserved via
-                              IP_TRANSPARENT)
-```
+- **HTTP `0xCE010000` → `:8080`**: inspect the Host header and apply the selected policy.
+- **HTTPS `0xCE020000` → `:8443`**: the stream listener prereads ClientHello
+  SNI without terminating TLS. When a domain grant or sandbox IP policy allows access,
+  the proxy relays encrypted bytes unchanged, preserving the upstream certificate
+  and mTLS. When `rules` govern, the stream goes to `127.0.0.1:18443` for MITM. Only
+  this internal hop uses PROXY protocol (OpenResty patch `0003`) to preserve
+  the sandbox address and original destination. Never expose this listener.
+  The client must trust the CubeEgress CA. The proxy checks `Host == SNI`
+  before applying HTTP rules or injecting headers.
+  The proxy never sends a PROXY header to the upstream.
 
-Because the leaf cert's chain validates against the CubeEgress root
-CA already trusted by the sandbox's system store, the workload's
-TLS client doesn't notice the MITM and the proxy can read and
-rewrite request/response data legitimately.
+For HTTP, HTTPS MITM and HTTPS passthrough, including independent IP grants,
+CubeEgress connects to the original destination IPv4 address and port. The sandbox
+can choose the address using DNS, `/etc/hosts` or a literal IP.
+
+CubeEgress does not resolve names or check whether a name resolves to the
+destination IP. HTTP `Host` and passthrough SNI are client claims, not
+proof that the destination serves that domain. For HTTPS MITM, CubeEgress
+still verifies the upstream certificate against the original SNI.
+
+**Custom TCP protocols must use a port that is not steered for the destination address.**
+An IP grant does not bypass the listener. HTTP waits for an HTTP request.
+HTTPS prereads client data before connecting upstream. If the server speaks
+first or the client sends too little data, the connection may time out.
+There is no fallback to raw TCP on timeout. Some non-TLS data may complete
+the preread, but the listener does not support general-purpose TCP passthrough.
 
 ## Domain filtering
 
-Each rule has a `match` object listing the conditions it applies to,
-and an `action` saying what to do when the conditions all match.
-First-match-wins; anything that matches no rule is denied by
-default.
+CubeEgress keeps ordered `rules`, `allow_out_domains`, `allow_out_ips` and `deny_out_ips`
+separate. For the applicable scheme and port, compare Host or SNI against
+both domain sets: exact name, then longest matching wildcard suffix, then
+`*` or a hostless rule. **Ties go to `rules`.** This selects the set, not
+the rule order. When `rules` wins, the first complete match decides.
+An explicit denial or no complete match is final, even if IP policy would allow access.
+
+An HTTP rule pinned to the original destination IP also ranks as an exact match.
+With a valid HTTP Host or HTTPS domain SNI, if neither `rules` nor a domain
+grant applies, the proxy checks the original IPv4 address and TCP port.
+It allows matches in `allow_out_ips` (including operator grants), then denies
+matches in `deny_out_ips`, otherwise allowing access by default. Legacy policies
+without `deny_out_ips` require an explicit IP grant for this fallback.
+
+Without valid SNI, HTTPS passthrough requires an independent IP grant
+and no rule covering this HTTPS port. Default allow never suffices. See
+[overlapping grants and rules](./network-policy.md#overlapping-domain-grants-and-rules).
+
+CubeEgress reconciles versioned policy across HTTP and stream. Before
+acknowledging a change, stream workers recheck affected passthrough
+connections, even idle ones, and close those no longer eligible for
+passthrough. This does not recheck frames in upgraded WebSocket tunnels.
 
 ```python
 from cubesandbox import Sandbox, Rule, Match, Action
@@ -110,21 +121,21 @@ rules = [
     ),
 ]
 
-with Sandbox.create(network={"rules": rules}) as sb:
+with Sandbox.create(allow_internet_access=False, network={"rules": rules}) as sb:
     sb.commands.run("curl -s https://www.example.com")  # → upstream
-    sb.commands.run("curl -s https://example.com")      # → 403 from CubeEgress
+    sb.commands.run("curl -s https://example.com")      # denied
 ```
 
 Match fields (all optional, AND'd together):
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| `scheme` | `"http"` / `"https"` | Case-insensitive. See [Custom L7 ports](#custom-l7-ports) for how `scheme` interacts with `port`. |
-| `port` | int | Destination TCP port to intercept, `1`–`65535`. Must be paired with `scheme`; see [Custom L7 ports](#custom-l7-ports). |
+| `scheme` | `"http"` / `"https"` | Case-insensitive. See [Custom L7 ports](#custom-l7-ports). |
+| `port` | int | Destination TCP port to intercept, `1`–`65535`. Must be paired with `scheme`. |
 | `sni` | string | TLS ClientHello SNI; supports leading `*.` for "any subdomain" — `*.example.com` matches `www.example.com` and `foo.bar.example.com`, but not the apex |
-| `host` | string | Match against the HTTP `Host:` header (port stripped); same semantics as `sni` — exact match, or leading `*.` for "any subdomain" (case-insensitive) |
+| `host` | string | Match against the HTTP `Host:` header (port stripped); same wildcard semantics as `sni` |
 | `method` | list of methods | OR within the list (`["GET", "POST"]`) |
-| `path` | string | Match against `ngx.var.uri`; exact match by default, or a single trailing `*` for prefix match (e.g. `/v1/*` matches `/v1/chat` and `/v1/embeddings`) |
+| `path` | string | Match against `ngx.var.uri`; exact match by default, or a single trailing `*` for prefix match (e.g. `/v1/*`) |
 
 A request must match every present field; absent fields are
 wildcarded.
@@ -139,7 +150,7 @@ TCP port gets steered through the proxy:
 | --- | --- | --- |
 | omitted | omitted | `{80/http, 443/https}` — the default set (backward compatible) |
 | omitted | `"http"` / `"https"` | only that scheme on its default port (`http` → 80, `https` → 443) |
-| set | set | exactly that `(host, port, scheme)` tuple — e.g. an API on `tcp/8443` |
+| set | `"http"` / `"https"` | only that `(port, scheme)` — e.g. an HTTPS API on `tcp/8443` |
 | set | omitted | invalid — `port` requires `scheme` |
 
 ```python
@@ -166,58 +177,58 @@ rules = [
     ),
 ]
 
-with Sandbox.create(network={"rules": rules}) as sb:
+with Sandbox.create(allow_internet_access=False, network={"rules": rules}) as sb:
     sb.commands.run("curl -s https://api.internal.example:8443/health")
     sb.commands.run("curl -s http://metrics.internal.example:18080/")
     sb.commands.run("curl -s https://public.example/")  # → proxied
 ```
 
-Constraints (enforced by the SDK client and re-checked server-side):
+SDKs catch some format errors locally. The server enforces the following
+constraints, including on the final policy after template merging:
 
-- `port` must be in `[1, 65535]`; `scheme` must be `http` or
-  `https` (case-insensitive).
-- An L7 host must be a domain name or a single IP — subnet CIDRs
-  are rejected (a subnet can't appear in an HTTP `Host:` header or
-  TLS SNI).
-- Every rule sharing the same `(host, port)` must agree on
-  `scheme`; a conflicting policy is rejected outright.
-- At most 8 distinct `(port, scheme)` tuples per host.
-
-Traffic to a port no rule covers still falls back to the L3/L4
-`allow_out` / `deny_out` policy and never reaches CubeEgress.
+- Rule names must be unique and cannot be empty or whitespace-only. `method`
+  entries cannot be empty strings. `audit` must be `metadata`, `full` or `none`.
+  Each injection requires a non-empty `header` and `secret`.
+- HTTPS compares Host and SNI ignoring case and a single trailing DNS dot.
+  The proxy forwards the original Host header unchanged.
+- `port` must be in `[1, 65535]`; `scheme` must be `http` or `https` (case-insensitive).
+- `host` and `sni` accept DNS names, leading `*.` wildcard domains and `*`.
+  Only `host` with explicit `scheme=http` also accepts a single nonzero IPv4
+  address (optionally `/32`), never a subnet CIDR.
+- `sni` cannot be an IP address or be combined with `scheme=http`. Omitting
+  both scheme and port still steers 80 and 443, but a rule with `sni` can
+  match only HTTPS.
+- **Per-sandbox single scheme per port**: across all `allow_out`
+  domain targets and `network.rules` on the same sandbox, every entry
+  sharing a port must agree on `scheme` (`http` or `https`);
+  conflicting policies are rejected with `400 Bad Request`.
+- Steering rows and IP grants share the `8192`-row `allow_out_v3` budget. There is no separate port limit.
+- **Deny-all for `allow_out` domains only**: a domain grant, including a
+  custom port, requires `allow_internet_access=False` or `0.0.0.0/0` in
+  `deny_out`, even alongside `network.rules`. Rules alone or combined with IP
+  grants neither require nor automatically add deny-all, even with a domain in
+  `host` or `sni`. See [scope of default allow](./network-policy.md#default-allow-scope).
 
 An omitted `port` means different things for allow and deny rules.
-An **allow** rule without `port` narrows to the default set
-`{80/http, 443/https}` — fail-closed, so a custom-port flow is only
-proxied when a rule names that port. A **deny** rule without `port`
-is port-agnostic within the host — it matches every intercepted flow
-to the host regardless of port. This keeps a broad host deny from
-being bypassed by a narrower custom-port allow: with
+An **allow** rule without `port` matches only the default port(s)
+for its scheme. A **deny** rule without `port` can match other ports
+already steered for that host by a rule or domain grant, subject to any
+explicit `scheme`. It does not steer those additional ports itself.
+For example, with
 `deny host="*.example.com"` and `allow host="api.example.com",
 port=8443, scheme="https"`, the deny still matches
 `api.example.com:8443`, so the outcome is decided by rule order
 (first match wins). List the more specific allow rule first to grant
 the exception.
 
-The same domain may appear in both the L3/L4 `allow_out` list and an
-L7 `rule`. In that case the two coexist: the domain's learned IPs get
-a plain `/32` any-port allow entry (so non-rule ports keep ordinary
-L3/L4 SNAT access) **and** an L7 `(ip, port)` entry per rule port (so
-those ports are steered through CubeEgress). The more specific
-`(ip, port)` match wins for the rule's ports; the `/32` covers the
-rest. Put another way, adding an L7 rule for a domain already in
-`allow_out` does **not** remove its plain L3 access — it only adds L7
-interception on the rule's ports.
-
 ::: tip Single-level vs multi-level subdomain
 `*.example.com` matches **all** subdomains regardless of label
-depth. To allow only single-level subdomains (e.g. `www`,
-`api`) you have to add explicit `host="…"` deny rules for the
-nested cases you don't want.
+depth. To allow only `www.example.com` and `api.example.com`, list
+those names explicitly instead of using `*.example.com`.
 :::
 
-A deny action returns HTTP 403 from CubeEgress without contacting the
-upstream. The sandbox may already have resolved the destination via DNS.
+An HTTP-phase denial returns 403. A stream denial closes the connection
+before an HTTP response is possible.
 
 ## Credential injection
 
@@ -268,36 +279,28 @@ sandbox's environment, filesystem, or process space.
 
 ### Security notes
 
-HTTP credential injection is risky. Use it only on a controlled
-private network. Unless you have no other option, use HTTPS.
-
-Plain HTTP cannot authenticate the peer. After a `Host` match, the
-injected credential is forwarded to whatever destination IP the
-name resolved to.
-
-A typical scenario: the sandbox is created with
-`allow_internet_access=true`, and `example.com` has a
-credential-inject rule. An attacker who controls the DNS used to
-resolve that name can point `example.com` at an IP they own. The
-next matching HTTP request then carries the injected credential to
-the attacker's server. This is not a CubeSandbox defect — plaintext
-HTTP has no way to verify the peer.
+Plain HTTP cannot authenticate the peer. The sandbox chooses the destination
+IP independently of `Host`. Even if `Host` exactly matches a trusted domain,
+CubeEgress sends the injected credential to the original destination IP
+without checking that the domain resolves to it. HTTPS passthrough does
+not inject headers.
 
 ::: warning Prefer HTTPS
-Write inject rules with `scheme="https"`. Only use `scheme="http"`
-when the upstream lives on a network you fully control. Omitting
-`scheme` matches both HTTP and HTTPS, so the HTTP side injects the
-credential as well.
+Specify `scheme="https"` and an exact trusted hostname so the proxy verifies
+the upstream certificate. Omitting `scheme` can also inject credentials
+into plain HTTP requests. Only consider HTTP injection if independent network
+controls restrict reachable destinations to trusted services.
 :::
 
 ## Access auditing
 
-Each proxied request uses one of three audit levels, controlled
-per rule via `action.audit`:
+Request auditing covers plain HTTP and HTTPS inspected via MITM. HTTPS
+passthrough and stream-level denials do not produce `http_request` records.
+For stream denials, check the nginx error log. Rules accept three `action.audit` values:
 
 | Level | What gets logged |
 | --- | --- |
-| `none` | Nothing |
+| `none` | Accepted, but currently does not suppress request metadata |
 | `metadata` (default) | request ID, sandbox ID/IP, destination IP/port, HTTP method/host/path/status and sizes, TLS SNI/version/cipher, matched rule/decision, duration in microseconds, redacted request headers |
 | `full` | Reserved — same as `metadata` today; full request/response body capture is planned |
 
@@ -307,7 +310,7 @@ and `sandbox.src_ip` still use the sandbox IP. Existing policies take the new
 ID on their next push or CubeEgress bootstrap after Cubelet is upgraded.
 
 Logs are JSONL on the host at `/data/log/cube-egress/access.jsonl`,
-one line per request:
+one line per event:
 
 ```json
 {
@@ -353,14 +356,10 @@ upstream failures.
 
 Two extra event types land in the same file with their own shape:
 
-- **`security_event`** — for default-deny rejections, malformed
-  rule short-circuits, host/SNI mismatches, and inject-fired
-  events. Carries the rule name plus a `reason` field describing
-  which guard fired.
-- **`tls_handshake`** — emitted when the handshake itself fails
-  (cert signing failed, client closed the connection mid-handshake,
-  etc.) before any HTTP message exists. Lets you distinguish "TLS
-  never completed" from "request was rejected post-decrypt".
+- **`security_event`** — records a `reason` for events such as Host/SNI
+  mismatches, failed header injection or upstream connection failures.
+- **`tls_handshake`** — emitted when MITM certificate signing fails.
+  Other handshake failures, including client disconnects, are not covered.
 
 ::: warning Secrets are redacted
 Inject `secret` values are scrubbed from any log path before
@@ -459,16 +458,13 @@ about:
 - **Internal `cube-dev` traffic** — sandbox-to-sandbox traffic and
   traffic to in-cluster services (Cube API, etc.) doesn't enter the
   TPROXY chain, so rules don't apply.
-- **TCP/UDP not covered by an L7 rule** — the TPROXY chain only
-  redirects traffic an L7 rule marked: the default `{80/http,
-  443/https}` set plus any custom `(port, scheme)` a rule declares.
-  Direct TCP to ports no rule covers still goes out subject to the
-  L3/L4 `allow_out` / `deny_out` policy on the CubeNet data plane,
-  but is invisible to CubeEgress.
-- **Sandboxes built from templates without the CA bake** — if the
-  template was created with `--with-cube-ca=false`, the sandbox's
-  TLS clients don't trust CubeEgress's leaf certs and HTTPS calls
-  fail with self-signed-cert errors before any rule is consulted.
+- **Unsteered traffic** — UDP, ICMP and TCP with no steering match
+  are subject to direct CubeVS policy. A domain grant alone does not
+  open UDP/443 for QUIC.
+
+Passthrough still goes through CubeEgress, but does not require the
+CubeEgress CA. Omitting the CA bake does not bypass MITM; clients that
+do not trust the proxy CA will fail the inspected TLS handshake.
 
 For host-level deployment of the proxy itself (systemd units, CA
 bootstrap, the iptables one-shot service), see the
@@ -487,17 +483,18 @@ OpenResty server and you can drop in your own lua to extend it.
 
 ### Where the lua lives
 
-The data plane is split into one file per phase under
-`CubeEgress/lua/`:
+The data plane is split into modular files under `CubeEgress/lua/`:
 
 | File | Phase | What it does |
 | --- | --- | --- |
 | `cert_signer.lua` | `ssl_certificate_by_lua` | Mints leaf certs for the SNI seen on the wire |
-| `bootstrap.lua` | `init_worker_by_lua` (worker 0 only) | Pulls initial policies from Cubelet embedded network runtime |
-| `access_phase.lua` | `access_by_lua` | Runs match → action → inject for every request |
-| `policy.lua` | (module) | In-memory policy store, fed by `admin.lua` and `bootstrap.lua` |
-| `admin.lua` | `content_by_lua` on `:9091` (default; `CUBE_EGRESS_ADMIN_PORT`) | CRUD admin API for policies |
-| `audit.lua` | `log_by_lua` | Writes the JSONL audit line per request |
+| `init_worker_phase.lua` / `bootstrap.lua` | `init_worker_by_lua` (worker 0) | Pulls initial sandbox policies from Cubelet embedded network runtime |
+| `access_phase.lua` | `access_by_lua` (`:8080` / `:18443`) | HTTP policy, `Host == SNI` for MITM, injection and original-destination forwarding |
+| `stream_phase.lua` | `preread_by_lua` / `log_by_lua` (`:8443`) | HTTPS dispatch by SNI, passthrough tracking and local policy sync |
+| `ipv4.lua` | (module) | Parses IPv4 addresses and CIDRs for policy validation and routing |
+| `policy.lua` / `port_scheme.lua` | (modules) | In-memory policy store (subsystem-isolated `http`/`stream` shared dicts) and `(port, scheme)` matcher |
+| `admin.lua` | `content_by_lua` on `:9091` (`CUBE_EGRESS_ADMIN_PORT`) | Sandbox policy CRUD API |
+| `audit.lua` | `log_by_lua` / `ssl_certificate_by_lua` | Writes the JSONL audit line per request and TLS handshake event |
 | `redactor.lua` | (helper) | Scrubs secrets from anything user-visible |
 
 `nginx.conf` reaches each of these via `require("…")` from the
@@ -569,7 +566,7 @@ function _M.inspect()
         for _, pat in ipairs(FORBIDDEN_PATTERNS) do
             if string.find(string.lower(content), pat, 1, true) then
                 ngx.log(ngx.WARN, "prompt filter rejected: pattern=", pat,
-                                  " sandbox=", ngx.var.remote_addr)
+                                  " sandbox=", ngx.var.cube_client)
                 -- Reuse the audit module so this rejection lands in
                 -- access.jsonl alongside ordinary deny events.
                 local audit = require("audit")
@@ -593,7 +590,7 @@ it fires only after the rule said "allow":
 
 ```nginx
 server {
-    listen 192.168.0.1:8443 ssl transparent reuseport;
+    listen 127.0.0.1:18443 ssl proxy_protocol;
     # ...
 
     location / {
@@ -638,7 +635,7 @@ following are available because the upstream phases already ran:
 | `ngx.ctx.cube_decision` | the decision struct from access_phase: `rule_name`, `allow`, `audit_level`, `inject_count` | branching on the matched rule |
 | `ngx.var.ssl_server_name` | the original SNI captured at handshake | identity-locked routing |
 | `ngx.var.cube_audit_host` | match host (SNI > Host header > dst IP) | endpoint lookups |
-| `ngx.var.remote_addr` | sandbox IP — the policy_store key | per-sandbox state |
+| `ngx.var.cube_client` | Sandbox IP from the transparent socket or internal PROXY header | Per-sandbox state |
 | `lua_shared_dict policy_store` | the live policy table | reading rules at runtime, e.g. extra match fields you encode in the rule body |
 | `lua_shared_dict cert_cache` | leaf cert cache | TLS introspection |
 | `audit.write_security_event(reason, decision)` | emits a `security_event` JSONL line | making rejections show up in audit |

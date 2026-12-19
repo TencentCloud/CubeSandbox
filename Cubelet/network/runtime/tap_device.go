@@ -406,7 +406,7 @@ func getTapByName(name string, sandboxCIDR *net.IPNet) (*tapDevice, error) {
 // /dev/net/tun because persistent TAPs may survive netlink deletion alone.
 // After the netdev is confirmed gone it best-effort deletes HashOfMaps outer
 // policy keys so destroyed ifindexes cannot accumulate stale allow_out_v3 /
-// deny_out / dns_allow_v2 inners. Policy cleanup never changes the destroy result:
+// deny_out inners. Policy cleanup never changes the destroy result:
 // a missing BPF map must not leave pool/cleanup stuck on a dead netdev.
 func destroyTap(ifIdx int) error {
 	link, err := netlinkLinkByIndex(ifIdx)

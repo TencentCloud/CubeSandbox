@@ -102,7 +102,9 @@ func (l *local) handleDumpEgressPolicies(w http.ResponseWriter, r *http.Request)
 	}
 	resp := struct {
 		Policies map[string]map[string]any `json:"policies"`
-	}{Policies: policies}
+	}{
+		Policies: policies,
+	}
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(resp); err != nil {
 		log.G(r.Context()).Warnf("encode egress policies dump failed: %v", err)

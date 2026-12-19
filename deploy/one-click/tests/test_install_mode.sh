@@ -634,6 +634,7 @@ test_install_sh_wires_upgrade_flow() {
   assert_contains "${f}" 'upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_EGRESS_NET_WAIT_TIMEOUT"'
   assert_contains "${f}" 'upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_EGRESS_NET_POLL_INTERVAL"'
   assert_contains "${f}" 'upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_EGRESS_NET_INIT_RETRIES"'
+  assert_contains "${f}" 'upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_NETWORK_CIDR" "${CUBE_SANDBOX_NETWORK_CIDR}"'
   # env.example baseline is installed for future three-way merges
   assert_contains "${f}" 'cp -f "${SCRIPT_DIR}/env.example" "${INSTALL_PREFIX}/env.example"'
   # upgrade writes the merged env as the runtime env
@@ -654,6 +655,53 @@ test_install_sh_wires_upgrade_flow() {
   assert_contains "${f}" "apply_one_click_toggles"
   assert_contains "${f}" "ONE_CLICK_TOGGLE_KEYS"
 }
+
+test_egress_settings() (
+  local dir="${TMP_DIR}/egress"
+  mkdir -p "${dir}"
+  # Isolate the installer's mark writer from the host and exercise its checks.
+  unset CUBE_L7_MARK_HTTP CUBE_L7_MARK_HTTPS CUBE_L7_MARK_MASK
+  source <(sed -n '/^write_l7_marks_conf() {/,/^}/p' "${ONE_CLICK_DIR}/install.sh" |
+    sed "s|/etc/cubeegress|${dir}|g")
+  write_l7_marks_conf
+  assert_contains "${dir}/l7-marks.conf" "CUBE_L7_MARK_HTTP=0xCE010000"
+  assert_contains "${dir}/l7-marks.conf" "CUBE_L7_MARK_HTTPS=0xCE020000"
+  assert_contains "${dir}/l7-marks.conf" "CUBE_L7_MARK_MASK=0xFFFF0000"
+  [[ "$(grep -c '^CUBE_L7_MARK_' "${dir}/l7-marks.conf")" -eq 3 ]] || fail "unexpected L7 mark settings"
+  CUBE_L7_MARK_HTTPS=0xCF020000 write_l7_marks_conf
+  assert_contains "${dir}/l7-marks.conf" "CUBE_L7_MARK_HTTPS=0xCF020000"
+  for bad in 0xce010000 0xCE020001 invalid; do
+    if ( CUBE_L7_MARK_HTTPS="${bad}" write_l7_marks_conf ) 2>/dev/null; then
+      fail "accepted invalid HTTPS mark: ${bad}"
+    fi
+  done
+
+  cp "${ONE_CLICK_DIR}/scripts/systemd/cube-egress-start.sh" "${dir}/start.sh"
+  cat > "${dir}/common.sh" <<'EOF'
+require_root() { :; }
+require_cmd() { :; }
+ensure_dir() { :; }
+ensure_file() { :; }
+docker_image_exists() { return 0; }
+docker_rm_if_exists() { :; }
+log() { :; }
+EOF
+  cat > "${dir}/docker" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+  create) printf '%s\n' "$@" > "${ARGS}" ;;
+  start) exit 0 ;;
+  *) exit 1 ;;
+esac
+EOF
+  chmod +x "${dir}/docker"
+  export PATH="${dir}:${PATH}" ARGS="${dir}/args"
+  unset CUBE_SANDBOX_NETWORK_CIDR
+  bash "${dir}/start.sh"
+  grep -Fxq 'CUBE_SANDBOX_NETWORK_CIDR=192.168.0.0/18' "${ARGS}" || fail "default egress CIDR"
+  CUBE_SANDBOX_NETWORK_CIDR=10.100.0.0/18 bash "${dir}/start.sh"
+  grep -Fxq 'CUBE_SANDBOX_NETWORK_CIDR=10.100.0.0/18' "${ARGS}" || fail "custom egress CIDR"
+)
 
 test_explicit_install_mode
 test_explicit_upgrade_requires_existing
@@ -677,5 +725,6 @@ test_redis_cli_help_supports_flag
 test_run_with_timeout_if_available
 test_memory_probe_wiring
 test_install_sh_wires_upgrade_flow
+test_egress_settings
 
 echo "install mode tests OK"

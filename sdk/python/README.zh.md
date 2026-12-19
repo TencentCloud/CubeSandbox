@@ -137,9 +137,12 @@ sb = Sandbox.create(
 
 ### 网络策略
 
-`network=` 内部可以组合两个层次：
+`network=` 支持组合以下选项：
 
-- **L3/L4** — `allow_out` / `deny_out`，CIDR 或主机名列表。
+- **IP** — `allow_out` / `deny_out` 支持 IPv4 地址及 CIDR。
+  `allow_out` 还支持 `<ip>:<port>:tcp|udp` 和 `<ip>:icmp`。
+- **域名** — `allow_out` 支持域名及 `*.` 通配符，默认放行 HTTP/80 和
+  HTTPS/443；也可以用 `<domain>:<port>:http|https` 指定单个端口。
 - **L7** — `rules`，主机/路径/SNI 匹配、审计和凭证注入。使用类型化
   `Rule` / `Match` / `Action` / `Inject` 数据类。
 
@@ -169,13 +172,39 @@ rules = [
 ]
 
 with Sandbox.create(
-    network={"allow_out": ["172.67.0.0/16"], "rules": rules},
+    allow_internet_access=False,
+    network={"allow_out": ["*.deepseek.com:443:https"], "rules": rules},
 ) as sb:
     sb.run_code("import requests; requests.post('https://api.deepseek.com/v1/chat')")
 ```
 
-规则按列表顺序**先匹配先生效**。凭证注入仅在 SNI 和 Host 均匹配的 HTTPS
-请求上执行（服务端强制）。
+创建沙箱或用 `update_network` 替换策略时，只有 `allow_out` 中的域名（含限定端口的域名）
+要求设置 `allow_internet_access=False` 或在 `deny_out` 中包含 `0.0.0.0/0`。
+按 Host 或 SNI 匹配域名的允许或拒绝规则均不受此限制，也不会自动添加 `0.0.0.0/0`。
+
+`match.host` 带端口后缀时必须指定
+`scheme`，后缀须等于 `match.port`，未指定端口时须等于协议默认端口（HTTP 80、HTTPS 443）。
+
+`match.host` 可省略。使用 IPv4 地址（包括带 `/32` 或端口后缀的形式）时，
+必须显式指定 `scheme="http"`（不区分大小写）。`match.sni` 只接受域名或通配符，
+不接受 IP 地址或 CIDR；可指定 `scheme="https"` 或省略协议。显式指定 HTTP 时
+不能设置 `sni`。这些限制不适用于 `allow_out`。
+
+同一沙箱内所有主机在同一牵引端口上必须使用相同的协议。
+`allow_out` 和规则均不能以单个地址 `0.0.0.0`（含 `/32` 及限定端口或协议的形式）为目标。
+
+域名匹配的精确度仅用于在 `allow_out` 和 `rules` 之间选择：精确域名优先，
+其次是后缀最长的通配符，最后是兜底匹配。精确度相同时选择 `rules`。
+选中 `rules` 后，按原顺序执行第一条完全匹配的规则；规则拒绝或没有完全匹配时，
+直接拒绝请求，不再回退。
+`allow_out` 中的精确域名优先于更宽泛的通配符拒绝规则。命中 `allow_out` 的
+HTTPS 请求按 SNI 透传，不终止 TLS，也不注入请求头。
+
+对于具有有效 HTTP Host 或 HTTPS 域名 SNI 的请求，如果未选中 `rules`，也未命中域名授权，
+CubeEgress 会按原目的 IP 和 TCP 端口先检查 `allow_out` 中的显式 IP 授权，
+再检查沙箱的 `deny_out`（含内置私网拒绝规则），均未命中时默认允许。
+`allow_internet_access=False` 等价于在 `deny_out` 中设置 `0.0.0.0/0`。
+没有有效域名 SNI 的 HTTPS 请求不能走此回退路径。全局拒绝规则仅由 CubeVS 执行。
 
 #### E2B 每主机请求转换（兼容格式）
 
@@ -190,8 +219,6 @@ from cubesandbox import Sandbox
 
 with Sandbox.create(
     network={
-        # 主机仍须通过 allow_out 引用 —— 仅注册规则不会授予出站权限。
-        "allow_out": ["api.example.com"],
         "deny_out": ["0.0.0.0/0"],
         "rules": {
             "api.example.com": [

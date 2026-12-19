@@ -6,11 +6,13 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"testing"
 
 	"github.com/tencentcloud/CubeSandbox/CubeNet/cubevs"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/network/runtime/cubeegress"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/network/runtime/systemnet"
 )
 
@@ -114,8 +116,11 @@ func TestRestoreRecoveredCubeVSMetadataEnsuresMetricsWhenIdentityMatches(t *test
 				},
 			}
 
-			if err := controller.restoreRecoveredCubeVSMetadata(managed); err != nil {
-				t.Fatalf("restoreRecoveredCubeVSMetadata() error = %v", err)
+			if err := controller.restoreRecoveredCubeVS(managed, false); err != nil {
+				t.Fatalf("restoreRecoveredCubeVS() error = %v", err)
+			}
+			if len(adapter.updatedPolicies) != 0 {
+				t.Fatal("versioned TAP should retain its policy during bootstrap")
 			}
 			if len(adapter.ensuredMetricsIPs) != 1 || adapter.ensuredMetricsIPs[0] != state.SandboxIP {
 				t.Fatalf("ensuredMetricsIPs = %#v, want [%s]", adapter.ensuredMetricsIPs, state.SandboxIP)
@@ -184,7 +189,11 @@ func TestStartupNoStateCleanupWaitsForEgress(t *testing.T) {
 	orphan := &tapDevice{Name: tapName("10.30.0.9"), Index: 9, IP: net.ParseIP("10.30.0.9").To4()}
 	base := controller.tapAdapter.(*fakeTapDeviceAdapter)
 	base.listResult = map[string]*tapDevice{orphan.IP.String(): orphan}
-	egress := &fakeCubeEgressAdapter{configured: true, deleteErr: errors.New("egress not started")}
+	egress := &fakeCubeEgressAdapter{
+		configured: true,
+		status:     cubeegress.PolicyStatus{StreamPolicyID: "prior-owner", StreamRevision: 12},
+		deleteErr:  &cubeegress.PermanentError{Status: 409},
+	}
 	controller.cubeEgressAdapter = egress
 	if err := controller.recover(); err != nil {
 		t.Fatal(err)
@@ -192,7 +201,7 @@ func TestStartupNoStateCleanupWaitsForEgress(t *testing.T) {
 	if !base.quarantined[orphan.Index] {
 		t.Fatal("orphan TAP was left up while egress starts")
 	}
-	if base.restoreCount != 0 || egress.deleteCalls != 0 {
+	if base.restoreCount != 0 || egress.getCalls != 0 || egress.deleteCalls != 0 {
 		t.Fatal("startup performed synchronous no-state TAP cleanup")
 	}
 	assertCleaning := func() {
@@ -211,11 +220,15 @@ func TestStartupNoStateCleanupWaitsForEgress(t *testing.T) {
 		t.Fatal("maintenance removed quarantine deny while egress is unavailable")
 	}
 
-	if egress.deleteCalls != 1 || egress.verifyCalls != 0 {
-		t.Fatal("failed egress cleanup must not publish Ready")
+	if egress.deleteCalls != 1 || egress.verifyCalls != 0 || egress.lastDelete != (cubeegress.PolicyVersion{PolicyID: "prior-owner", Revision: 12}) {
+		t.Fatalf("expected a conditional delete of the remaining stream policy, got %+v", egress.lastDelete)
 	}
+	egress.status.StreamRevision = 13
 	egress.deleteErr = nil
 	controller.handleCleaningEntries()
+	if egress.getCalls != 2 || egress.lastDelete.Revision != 13 {
+		t.Fatalf("maintenance did not refresh the version after conflict: %+v", egress.lastDelete)
+	}
 	state, owner, ok := controller.tapPool.StateByName(orphan.Name)
 	if !ok || state != TapPoolReady || owner != "" || egress.verifyCalls != 1 {
 		t.Fatalf("cleanup did not converge: state=%s owner=%s verifyCalls=%d", state, owner, egress.verifyCalls)
@@ -813,11 +826,12 @@ func TestStartupRecoverStateOnlyInterruptedMigrationTreatsEgressAsUnknown(t *tes
 	state := recoverState("legacy-state-only", "10.30.0.34", 34, nil)
 	state.CubeNetworkConfig = nil
 	writeStateAs(t, controller.store, state, StateFileCreating)
+	egress := controller.cubeEgressAdapter.(*fakeCubeEgressAdapter)
+	egress.status.PolicyID = state.SandboxID
 
 	if err := controller.recover(); err != nil {
 		t.Fatal(err)
 	}
-	egress := controller.cubeEgressAdapter.(*fakeCubeEgressAdapter)
 	if egress.deleteCalls != 1 || egress.verifyCalls != 1 {
 		t.Fatalf("state-only migration must delete unknown legacy egress: delete=%d verify=%d", egress.deleteCalls, egress.verifyCalls)
 	}
@@ -830,9 +844,27 @@ func TestStartupRecoverStateOnlyInterruptedMigrationTreatsEgressAsUnknown(t *tes
 }
 
 func TestLegacyMigrationPostSuccessFailureDoesNotCleanCommittedTap(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		policy string
+	}{
+		{"unchanged", `{"allowInternetAccess": true}`},
+		{"retired domain and static IP", `{"allowOut":["old.example:80:tcp","192.0.2.1:53:udp"]}`},
+		{"only retired domain", `{"allowOut":["old.example:icmp"]}`},
+		{"quarantined rule", `{"rules":[{"name":"old","match":{"host":"192.0.2.1","scheme":"https"}}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkLegacyMigrationPostSuccessRestart(t, tc.policy)
+		})
+	}
+}
+
+func checkLegacyMigrationPostSuccessRestart(t *testing.T, policy string) {
+	t.Helper()
 	controller := newRecoverTestController(t)
 	legacyPath := filepath.Join(controller.legacyStateDir, "legacy-committed.json")
-	if err := os.WriteFile(legacyPath, []byte(legacyStateJSON("legacy-committed", "10.30.0.39", 39)), 0o600); err != nil {
+	legacy := legacyStateJSONWithPolicy("legacy-committed", "10.30.0.39", 39, policy)
+	if err := os.WriteFile(legacyPath, []byte(legacy), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	state := recoverState("legacy-committed", "10.30.0.39", 39, []PortMapping{{
@@ -863,6 +895,34 @@ func TestLegacyMigrationPostSuccessFailureDoesNotCleanCommittedTap(t *testing.T)
 	adapter := controller.cubevsAdapter.(*fakeCubeVSAdapter)
 	if len(adapter.cleanupPolicyCalls) != 0 || len(adapter.deletedTAPDevices) != 0 {
 		t.Fatalf("committed TAP was cleaned after publication failure: policy=%#v metadata=%#v", adapter.cleanupPolicyCalls, adapter.deletedTAPDevices)
+	}
+
+	committed, err := controller.store.Load(state.SandboxID, StateFileSuccess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed, err := readLegacyState(legacyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed.CubeNetworkConfig.DenyOut = []string{"192.0.2.0/24"}
+	if sameMigratedPolicy(committed, changed.CubeNetworkConfig) {
+		t.Fatal("migration masked unrelated changes to the legacy policy")
+	}
+	restarted := newRecoverTestController(t)
+	restarted.store, restarted.legacyStateDir = controller.store, controller.legacyStateDir
+	restarted.tapAdapter.(*fakeTapDeviceAdapter).listResult[state.SandboxIP] = recoverTap(state)
+	if err := restarted.recover(); err != nil {
+		t.Fatalf("restart after migration commit: %v", err)
+	}
+	active := restarted.states[state.SandboxID]
+	if active == nil || active.PolicyRevision != committed.PolicyRevision ||
+		!reflect.DeepEqual(active.CubeNetworkConfig, committed.CubeNetworkConfig) ||
+		!reflect.DeepEqual(active.QuarantinedPolicy, committed.QuarantinedPolicy) {
+		t.Fatalf("restart did not preserve the committed policy: %+v", active)
+	}
+	if _, err := os.Stat(legacyPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("superseded legacy file not retired: %v", err)
 	}
 }
 
@@ -905,6 +965,10 @@ func TestLegacyStateScannerSkipsCorruptFileAndKeepsItForInspection(t *testing.T)
 }
 
 func legacyStateJSON(sandboxID, ip string, ifindex int) string {
+	return legacyStateJSONWithPolicy(sandboxID, ip, ifindex, `{"allowInternetAccess": true}`)
+}
+
+func legacyStateJSONWithPolicy(sandboxID, ip string, ifindex int, policy string) string {
 	return `{
 		"sandboxID": "` + sandboxID + `",
 		"networkHandle": "` + sandboxID + `",
@@ -912,7 +976,7 @@ func legacyStateJSON(sandboxID, ip string, ifindex int) string {
 		"tapIfIndex": ` + strconv.Itoa(ifindex) + `,
 		"sandboxIP": "` + ip + `",
 		"portMappings": [{"protocol":"tcp","hostIP":"127.0.0.1","hostPort":20080,"containerPort":80}],
-		"cubevsContext": {"allowInternetAccess": true},
+		"cubevsContext": ` + policy + `,
 		"persistMetadata": {"host_tap_name":"` + tapName(ip) + `"}
 	}`
 }

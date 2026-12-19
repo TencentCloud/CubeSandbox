@@ -76,7 +76,7 @@ Target 通过 `Wants=` 列出自己要拉起的 service；service 通过 `PartOf
 | `cube-sandbox-dns.service` | oneshot（无常驻进程） | — | control | coredns（`BindsTo`）|
 | `cube-sandbox-webui.service` | Docker 容器 | `12088` | control | docker, cube-api |
 | `cube-sandbox-cube-egress-net.service` | oneshot（无常驻进程） | —（TPROXY + ip rule） | control / compute | cubelet |
-| `cube-sandbox-cube-egress.service` | Docker 容器（host network） | `8080` HTTP / `8443` HTTPS / `9091` 管理口（loopback） | control / compute | docker, cubelet, cube-egress-net |
+| `cube-sandbox-cube-egress.service` | Docker 容器（host network） | `8080` HTTP / `8443` HTTPS 按 SNI 分流；仅本机：`18443` MITM / `9091` 管理；stream 通过 Unix 域套接字同步 | control / compute | docker, cubelet, cube-egress-net |
 | `cube-sandbox-jfs.service` | Docker 容器（FUSE 挂载） | —（FUSE 挂载，无 TCP） | control / compute（可选，`ONE_CLICK_ENABLE_JFS`） | docker |
 
 ### 启动依赖关系（控制节点）

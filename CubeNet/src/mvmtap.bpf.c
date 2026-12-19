@@ -17,7 +17,6 @@
 #include "tcp.h"
 #include "tcp_reset.h"
 #include "udp.h"
-#include "dns_query.h"
 
 /*
  * Handle ARP request and send ARP reply
@@ -539,11 +538,6 @@ do_nat:
  * value (rather than writing through a pointer arg) avoids "invalid read
  * from stack" errors on older BPF verifiers that don't propagate subprog
  * pointer-arg writes back to the caller's stack slot.
- *
- * Inlining this body matters for from_cube(), which already contains a
- * bpf_tail_call() (via the inlined dns_handle_query). Older kernels reject
- * "tail_calls in programs with bpf-to-bpf calls", so from_cube() must have
- * no subprog calls.
  */
 static __always_inline __u32 do_udp_nat_inline(struct __sk_buff *skb,
 					       struct mvm_meta *mvm_meta)
@@ -676,25 +670,9 @@ do_nat:
 	return egress_ifindex ? egress_ifindex : sess->node_ifindex;
 }
 
-/* Non-inline wrapper used by dns_finish.
- *
- * dns_finish reaches the UDP NAT path with a verifier state that already
- * carries the dns_hash_qname loop complexity. Inlining the NAT body there
- * causes the verifier to blow past its 1M-insn complexity limit on 5.4
- * kernels. Keeping a real subprog isolates the verification cost.
- *
- * __noinline + noinline attribute force the compiler to keep this as a
- * real bpf-to-bpf call even with only one caller.
- */
-static __noinline __attribute__((noinline)) __u32 do_udp_nat(struct __sk_buff *skb,
-							     struct mvm_meta *mvm_meta)
-{
-	return do_udp_nat_inline(skb, mvm_meta);
-}
-
 /* Node-local delivery returns cubegw0_ifindex. That packet is injected into
  * cube-dev ingress. egress_redirect_flags is 0 in direct mode, so it cannot
- * be used here. Must stay __always_inline: from_cube() has a tail call.
+ * be used here.
  */
 static __always_inline int redirect_egress(__u32 ifindex)
 {
@@ -705,29 +683,10 @@ static __always_inline int redirect_egress(__u32 ifindex)
 	return bpf_redirect(ifindex, flags);
 }
 
-/* Inline version: redirects on UDP NAT success. Used by from_cube(), which
- * cannot make bpf-to-bpf calls (see do_udp_nat_inline()'s comment).
- */
 static __always_inline int finish_udp_nat_inline(struct __sk_buff *skb,
 						 struct mvm_meta *mvm_meta)
 {
 	__u32 dst_ifindex = do_udp_nat_inline(skb, mvm_meta);
-
-	if (dst_ifindex) {
-		update_metrics(mvm_meta->ip, skb->len, SANDBOX_METRIC_EGRESS,
-			      SANDBOX_METRIC_FORWARDED);
-		return redirect_egress(dst_ifindex);
-	}
-
-	update_metrics(mvm_meta->ip, skb->len, SANDBOX_METRIC_EGRESS,
-		      SANDBOX_METRIC_DROP);
-	return TC_ACT_SHOT;
-}
-
-/* Subprog-based version used by dns_finish. */
-static __always_inline int finish_udp_nat(struct __sk_buff *skb, struct mvm_meta *mvm_meta)
-{
-	__u32 dst_ifindex = do_udp_nat(skb, mvm_meta);
 
 	if (dst_ifindex) {
 		update_metrics(mvm_meta->ip, skb->len, SANDBOX_METRIC_EGRESS,
@@ -831,8 +790,10 @@ do_create:
 		snat_ip = &l7_endpoint;
 		snat_port = key.src_port;
 		packet_class = L7PROXY_PACKET;
-		l7_scheme = (verdict == FLOW_HTTP) ? L7_SCHEME_HTTP :
-						     L7_SCHEME_HTTPS;
+		if (verdict == FLOW_HTTP)
+			l7_scheme = L7_SCHEME_HTTP;
+		else
+			l7_scheme = L7_SCHEME_HTTPS;
 		break;
 	case FLOW_REJECT:
 		/* Denied by egress policy: signal the caller so it can emit an
@@ -1008,122 +969,6 @@ do_nat:
 	return TCP_NAT_PACK(egress_ifindex ? egress_ifindex : sess->node_ifindex, TCP_NAT_OK);
 }
 
-static __always_inline bool dns_policy_enabled(const struct mvm_meta *mvm_meta)
-{
-	return mvm_meta && mvm_meta->dns_policy_flags;
-}
-
-/* Parse one DNS QNAME chunk and dispatch to reverse or finish stage. */
-SEC("tc")
-int dns_parse_chunk(struct __sk_buff *skb)
-{
-	struct dns_query_state *state;
-	__u32 key = 0;
-
-	state = bpf_map_lookup_elem(&dns_query_state, &key);
-	if (!state)
-		return TC_ACT_SHOT;
-
-	dns_parse_query_name_chunk(skb, state);
-	if (state->failed)
-		goto finish;
-	if (state->done) {
-		if (state->label_remaining != 0 || state->dotted_len == 0 ||
-		    state->dotted_len >= DNS_MAX_NAME_LEN)
-			state->failed = true;
-		goto reverse;
-	}
-
-	bpf_tail_call(skb, &dns_tail_calls, DNS_TAIL_CALL_PARSE);
-	state->failed = true;
-	goto finish;
-
-reverse:
-	bpf_tail_call(skb, &dns_tail_calls, DNS_TAIL_CALL_REVERSE);
-	state->failed = true;
-
-finish:
-	bpf_tail_call(skb, &dns_tail_calls, DNS_TAIL_CALL_FINISH);
-	return TC_ACT_SHOT;
-}
-
-/* Reverse one DNS QNAME chunk into the trie lookup key. */
-SEC("tc")
-int dns_rev_chunk(struct __sk_buff *skb)
-{
-	struct dns_allow_key *question;
-	struct dns_query_state *state;
-	__u32 key = 0;
-
-	state = bpf_map_lookup_elem(&dns_query_state, &key);
-	question = bpf_map_lookup_elem(&dns_query_scratch, &key);
-	if (!state || !question)
-		return TC_ACT_SHOT;
-
-	if (state->failed || dns_reverse_query_name_chunk(state, question))
-		goto finish;
-
-	bpf_tail_call(skb, &dns_tail_calls, DNS_TAIL_CALL_REVERSE);
-	state->failed = true;
-
-finish:
-	bpf_tail_call(skb, &dns_tail_calls, DNS_TAIL_CALL_FINISH);
-	return TC_ACT_SHOT;
-}
-
-/* Finish DNS query filtering and continue UDP NAT for allowed queries. */
-SEC("tc")
-int dns_finish(struct __sk_buff *skb)
-{
-	struct dns_allow_value *matched;
-	struct dns_allow_key *question;
-	struct dns_query_state *state;
-	struct mvm_meta *mvm_meta;
-	struct dns_question_footer question_footer;
-	__u64 qname_hash = 0;
-	__u32 key = 0;
-	__u32 ifindex;
-	__u32 question_cursor;
-	void *inner_map;
-
-	state = bpf_map_lookup_elem(&dns_query_state, &key);
-	question = bpf_map_lookup_elem(&dns_query_scratch, &key);
-	if (!state || !question)
-		return TC_ACT_SHOT;
-	ifindex = state->ifindex;
-
-	mvm_meta = bpf_map_lookup_elem(&ifindex_to_mvmmeta, &ifindex);
-	if (!mvm_meta)
-		return TC_ACT_SHOT;
-	if (!dns_policy_enabled(mvm_meta))
-		return finish_udp_nat(skb, mvm_meta);
-
-	inner_map = bpf_map_lookup_elem(&dns_allow_v2, &ifindex);
-	if (!inner_map)
-		return finish_udp_nat(skb, mvm_meta);
-
-	question_cursor = state->dns_off + DNS_HDR_LEN;
-	if (state->failed)
-		return finish_udp_nat(skb, mvm_meta);
-	if (!dns_hash_qname(skb, &question_cursor, &question_footer,
-					&qname_hash))
-		return finish_udp_nat(skb, mvm_meta);
-
-	matched = dns_allow_match_value(inner_map, question);
-	if (!matched)
-		return finish_udp_nat(skb, mvm_meta);
-
-	/* Matched but not tracked: drop. Delivering the query would let the
-	 * guest cache the answer, and the response would never be learned.
-	 */
-	if (!dns_track_allowed_query(skb, state, matched, qname_hash)) {
-		update_metrics(mvm_meta->ip, skb->len, SANDBOX_METRIC_EGRESS,
-			      SANDBOX_METRIC_DROP);
-		return TC_ACT_SHOT;
-	}
-	return finish_udp_nat(skb, mvm_meta);
-}
-
 /* This filter will be attached to the ingress path of Sandbox TAP devices.
  * It performs a SNAT/VXLAN-ENCAP and redirects the packets to target devices.
  */
@@ -1140,9 +985,7 @@ int from_cube(struct __sk_buff *skb)
 	struct ethhdr *l2;
 	struct iphdr *l3;
 	struct tcphdr *l4;
-	struct udphdr *udp;
 	__u16 *host_port;
-	__u32 dns_off;
 	__u8 proto;
 	long err;
 	int ret;
@@ -1377,28 +1220,8 @@ int from_cube(struct __sk_buff *skb)
 	if (daddr != nodenic_ip)
 		prepare_egress_l2(skb, l2, daddr);
 
-	if (proto == IPPROTO_UDP) {
-		if (!__pull_headers_udp(skb, &l2, &l3, &udp)) {
-			update_metrics(mvm_meta->ip, skb->len, SANDBOX_METRIC_EGRESS,
-				      SANDBOX_METRIC_DROP);
-			return TC_ACT_SHOT;
-		}
-
-		if (udp->dest == DNS_PORT && dns_policy_enabled(mvm_meta) &&
-		    dns_payload_offset(l3, udp, &dns_off) &&
-		    !global_egress_denied(daddr)) {
-			ret = dns_handle_query(skb, dns_off, ifindex);
-			if (ret != CUBE_DNS_PASS) {
-				if (ret == TC_ACT_SHOT)
-					update_metrics(mvm_meta->ip, skb->len,
-						      SANDBOX_METRIC_EGRESS,
-						      SANDBOX_METRIC_DROP);
-				return ret;
-			}
-		}
-
+	if (proto == IPPROTO_UDP)
 		return finish_udp_nat_inline(skb, mvm_meta);
-	}
 
 	if (proto == IPPROTO_ICMP) {
 		dst_ifindex = do_icmp_nat(skb, mvm_meta);

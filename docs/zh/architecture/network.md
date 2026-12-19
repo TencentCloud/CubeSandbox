@@ -1,6 +1,6 @@
 # CubeVS 网络模型
 
-Cube-Sandbox 为每个沙箱提供独立的虚拟网络，使其拥有私有的外部连接能力，同时完全在内核态执行每沙箱的安全策略。实现这一切的子系统称为 **CubeVS** —— 一个专为沙箱场景设计的网络虚拟化层，由三个 eBPF 程序、一组共享的 BPF Map 和一个 Go 控制面库组成。
+CubeVS 为每个沙箱提供独立的虚拟网络。三个 eBPF 程序、一组共享 BPF Map 与 Go 控制面共同执行 IP 策略，并将选定的 TCP 连接交给 CubeEgress 做应用层判定。
 
 本文档介绍 CubeVS 的整体架构、流量路径、NAT 模型、策略引擎以及设备生命周期管理。
 
@@ -13,7 +13,7 @@ Cube-Sandbox 为每个沙箱提供独立的虚拟网络，使其拥有私有的�
 传统的容器网络方案（Linux Bridge、OVS、基于 iptables 的 NAT）在每个报文上都会引入额外开销，并且开销会随主机上租户数量的增长而加剧。CubeVS 用三个精简的 eBPF 程序取代了这一整套网络栈，它们被挂载在内核数据路径的关键位置上，协同工作：
 
 - **无共享网桥与软件交换机** —— 每个沙箱通过专属 TAP 设备直接接入内核数据路径，避免了基于网桥的方案所引入的广播域与每跳开销。
-- **内核态策略执行** —— 网络策略在 eBPF 中完成评估，报文无需到达用户态，CPU 开销极低。
+- **内核态策略执行** —— eBPF 执行 IP 策略并选择牵引路径，仅被牵引的连接需要用户态代理处理。
 - **可扩展的 NAT** —— SNAT 端口分配使用带自旋锁保护的资源池和防碰撞插入机制，避免了大规模部署中 iptables 规则膨胀的问题。
 
 ### 1.2 三个 BPF 程序
@@ -22,7 +22,7 @@ CubeVS 在报文可能经过的三个网络边界上各挂载一个 BPF 程序�
 
 | 程序 | 源文件 | 挂载点 | 方向 | 职责 |
 |------|--------|--------|------|------|
-| `from_cube` | `mvmtap.bpf.c` | 各 TAP 设备的 TC ingress | 沙箱 --> 宿主机 | 策略检查、DNS 拦截、SNAT、会话创建、ARP 代理 |
+| `from_cube` | `mvmtap.bpf.c` | 各 TAP 设备的 TC ingress | 沙箱 --> 宿主机 | 策略检查、静态 L7 端口牵引、SNAT、会话创建、ARP 代理 |
 | `from_world` | `nodenic.bpf.c` | 宿主机网卡的 TC ingress | 外部 --> 宿主机 | 反向 NAT、端口映射代理 |
 | `from_envoy` | `localgw.bpf.c` | cube-dev 的 TC egress | 宿主机 --> 沙箱 | 处理宿主机侧发往沙箱的流量：透明代理（CubeEgress）回包与宿主机就绪/存活探测 |
 
@@ -31,27 +31,26 @@ CubeVS 在报文可能经过的三个网络边界上各挂载一个 BPF 程序�
 `cubevs/` Go 包封装了 BPF 的生命周期管理：
 
 - **`Init()`** 加载并固定三个 BPF 目标文件，向 BPF 字节码注入宿主机相关的常量（IP、MAC、接口索引），并挂载共享 TC 过滤器。
-- **`AddTAPDevice()` / `DelTAPDevice()`** 注册和注销沙箱 TAP 设备，包括其元数据以及网络策略（CIDR 与域名规则）。
+- **`AddTAPDevice()` / `DelTAPDevice()`** 注册和注销沙箱 TAP 设备，包括其元数据、CIDR 策略及静态 L7 牵引条目。
 - **`AttachFilter()`** 在 TAP 设备上创建 clsact qdisc，并挂载 `from_cube` TC 过滤器。
 - **`SetSNATIPs()`** 填充 SNAT IP 池。
 - **端口映射 API**（`AddPortMapping`、`DelPortMapping` 等）在运行时更新端口映射表。
-- **回收器** 以后台 goroutine 方式运行：一个清理过期的 NAT 会话，另一个清理过期的 DNS 学习策略条目。
+- **会话回收器** 以后台 goroutine 方式运行，定期清理过期的 NAT 会话。
 
 ### 1.4 BPF Map
 
-三个程序通过固定在 `/sys/fs/bpf/` 下的 BPF Map 共享状态。这些 Map 按功能划分为六组：
+三个程序通过 `/sys/fs/bpf/` 下固定的 BPF Map 共享状态：
 
 | 分组 | Map | 用途 |
 |------|-----|------|
-| 设备注册表 | `mvmip_to_ifindex`、`ifindex_to_mvmmeta` | 沙箱的 IP-到-设备、设备-到-元数据查找 |
+| 设备注册表 | `mvmip_to_ifindex`、`ifindex_to_mvmmeta` | 沙箱 IP、TAP 和会话策略版本 |
 | NAT 会话 | `egress_sessions`、`ingress_sessions` | 双向五元组会话跟踪（见 §3） |
 | SNAT 池 | `snat_iplist` | SNAT IP 及每个 IP 的源端口水位线 |
 | 端口映射 | `remote_port_mapping`、`local_port_mapping` | 沙箱对外暴露服务的静态 NAT 规则（见 §7） |
 | 全局策略 | `global_deny_out` | 计算节点本地全局黑名单，先于沙箱规则检查（见 §5） |
-| L3/L4 策略 | `allow_out_v3`、`deny_out` | 每沙箱的 CIDR 允许/拒绝列表（见 §5） |
-| L7 / 域名策略 | `dns_allow_v2`、`dns_query_track` | 每沙箱的域名规则与 DNS 查询待响应状态（见 §6） |
+| 沙箱策略 | `allow_out_v3`、`deny_out` | 静态 IP 和协议放行、TCP 牵引以及 CIDR 拒绝（§5–6） |
 
-`allow_out_v3` 中的条目可携带可选的过期时间，使 DNS 学习出来的规则与静态规则共存于同一个 Map。
+每沙箱的放行行和牵引行共享 `allow_out_v3` 的 **8192 条容量**。`mvm_meta` 不保存端口表，牵引端口数没有单独上限。
 
 所有 Map 通过文件系统固定，使得在不同时间加载的程序（例如 `Init()` 之后才加载的每 TAP 过滤器）能够共享状态。
 
@@ -67,7 +66,9 @@ CubeVS 在报文可能经过的三个网络边界上各挂载一个 BPF 程序�
 graph LR
     A["沙箱<br/>169.254.68.6:src_port"] -->|原始报文| B["TAP 设备"]
     B -->|TC ingress| C["from_cube<br/>(mvmtap.bpf.c)"]
-    C -->|SNAT + 策略 + 会话| D["宿主机网卡"]
+    C -->|直接 SNAT| D["宿主机网卡"]
+    C -->|TCP 牵引| P["cube-dev / TPROXY / CubeEgress"]
+    P -->|连接原目的 IPv4 和端口| E
     D --> E["外部网络"]
 ```
 
@@ -77,9 +78,8 @@ graph LR
 2. 报文进入 TAP 设备，命中 `from_cube` TC ingress 过滤器。
 3. `from_cube` 检查目标。若为沙箱网关（`169.254.68.5`），过滤器将报文重定向到 `cube-dev`，交给宿主机协议栈处理。
 4. 对于其他目标，`from_cube` 依次执行：
-   - **评估网络策略**（见 §5）。被策略标记为需要经 L7 透明代理（CubeEgress）检查的流量会被重定向到 `cube-dev`，不再走直接 NAT 路径；宿主机侧代理再从那里接手。
-   - **拦截 DNS 查询**，供域名策略（见 §6）在响应回来时学习解析出的 IP。
-   - **创建或更新 NAT 会话**，写入 `egress_sessions` 与 `ingress_sessions`。
+   - **评估网络策略**：先查全局 Map，再查 `allow_out_v3` 与 `deny_out`（§5–6）。牵引的 TCP 报文交给 `cube-dev` 和 TPROXY，不走直接 NAT。
+   - **对于直连流量**，在 `egress_sessions` 和 `ingress_sessions` 创建或更新 NAT 会话。
    - **执行 SNAT**：将沙箱源 IP 和端口替换为 SNAT 池中的 IP 及动态分配的端口，同时更新 L3 和 L4 校验和。
    - **重定向**改写后的报文到宿主机网卡。
 
@@ -180,14 +180,14 @@ DNAT 发生在三种场景中：
 
 ## 5. 网络策略（基于 CIDR）
 
-CubeVS 完全在内核态执行每沙箱的出站网络策略，使用 LPM（最长前缀匹配）Trie 实现基于 CIDR 的规则。
+CubeVS 使用 LPM（最长前缀匹配）Trie 执行 IP 策略和静态牵引。
 
 ### 5.1 架构
 
 每个沙箱可以为其 TAP 设备关联两个 LPM Trie：
 
-- **`allow_out_v3`** —— 以 `(目的 IP, 目的端口, 协议)` 为键、按最长前缀匹配的允许列表。一行要么是 IP/CIDR（`/32` 或更短，任意端口和协议），要么是 `(ip, port, proto)/56` 精确行：L7 规则的端口（TCP，带 `L7_REQUIRED`），或限定端口的 `allow_out` 条目，例如 `203.0.113.10:993:tcp`。旧版本把 L7 行写成 `(ip, port)/48`，数据面在沙箱策略下一次收敛前仍按旧语义处理这些行。若目标匹配，报文将被放行，不再检查拒绝列表。条目可携带过期时间，DNS 学习出来的规则（§6）正是通过这种方式与静态规则共存于同一个 Map。
-- **`deny_out`** —— 目标 CIDR 的拒绝列表。若目标匹配（且未在允许列表中），报文将被丢弃。
+- **`allow_out_v3`** 存放 IP/CIDR 放行项（`/32` 或更短）、`203.0.113.10:993:tcp` 等精确 L4 放行项和 TCP 牵引项。完整 `/56` 键由 32 位地址、16 位端口和 8 位协议组成。值区分直连放行与牵引。
+- **`deny_out`** 拒绝未命中放行或牵引的目的 CIDR。
 
 两者均实现为以 TAP ifindex 为 Key 的 Hash-of-Maps，因此一个沙箱的策略更新不会触及其他沙箱的 Map。
 
@@ -196,8 +196,9 @@ CubeVS 完全在内核态执行每沙箱的出站网络策略，使用 LPM（最
 处理内部网关流量和映射端口回包后，CubeVS 对每个出站报文依次检查：
 
 1. `global_deny_out`：节点启用 `common.global_egress_policy.deny_enabled: true` 时在沙箱规则（含 `operator_allow_out`、沙箱 `allow_out` 和 L7）之前拒绝匹配流量，默认 `false`。
-2. 沙箱 `allow_out_v3`：按匹配条目标记放行或重定向至 CubeEgress。
-3. 沙箱 `deny_out`：命中则拒绝，否则默认放行。
+2. TCP **先**在 `allow_out_v3` 查 `(0.0.0.0, port, TCP)/56`。只有专用牵引哨兵才重定向整个端口。忽略本次探测返回的普通最长前缀匹配（包括 `/0`）。
+3. 未命中时（或非 TCP）查真实 `(IP, 端口, 协议)`。定向 TCP `/56` 只重定向指定目标，普通放行项允许 SNAT。
+4. 沙箱 `deny_out`：命中则拒绝（TCP RST / 非 TCP 丢弃），否则直接 SNAT 放行。
 
 `global_deny_out` 变更对存量连接的下一个出站包生效。若改为拒绝或在直接 NAT 和 L7 之间切换，旧会话即作废。私网段并非无条件拒绝，详见[平台全局出网策略](../guide/network-policy.md#平台全局出网策略)。
 
@@ -206,32 +207,39 @@ CubeVS 完全在内核态执行每沙箱的出站网络策略，使用 LPM（最
 注册 TAP 设备时，调用方提供 `MVMOptions` 结构体，其中包含：
 
 - `AllowInternetAccess` —— 若为 `false`，安装 `0.0.0.0/0` 全面拒绝规则。
-- `AllowOut` / `DenyOut` —— CIDR 列表（对于 `AllowOut`，也可以是域名 —— 见 §6 —— 以及限定端口的条目，例如 `host:993:tcp`、`host:icmp`）。
+- `AllowOut` / `DenyOut` —— IPv4 CIDR 列表，以及（仅 `AllowOut`）限定端口的 L4 IP 条目（如 `203.0.113.10:993:tcp`、`8.8.8.8:icmp`）。
+- 从域名放行项与 `network.rules` 提取的静态牵引条目（§6）。
 
-策略可在运行时通过修改内层 LPM Trie 进行更新，无需卸载或重新加载 BPF 程序。
+策略可在运行时通过更新内层 LPM Trie 与 `mvm_meta`（并递增 `policy_version`）完成热更新，无需卸载或重新加载 BPF 程序。
 
 ---
 
-## 6. 网络策略（基于域名）
+## 6. 网络策略（域名策略与静态 L7 端口牵引）
 
-当服务的 IP 是动态的（CDN、云 API），单纯的 CIDR 规则就不够用了。为此 CubeVS 还支持 **基于域名** 的允许规则，规则条目从沙箱自身的 DNS 流量中学习得来。
+对于 IP 频繁轮换的 CDN 或云托管服务，纯 CIDR 规则难以稳定维护；而在 eBPF 中做 DNS 响应学习又容易受短 TTL、本地缓存以及共享 anycast IP 带来的竞态影响。因此 CubeVS **不再在 eBPF 中执行 DNS 拦截与 IP 学习**，而是统一通过 **每沙箱静态 TCP 端口牵引至 CubeEgress** 来执行域名 `allow_out` 与 `network.rules`。
 
 ### 6.1 工作方式
 
-域名规则按沙箱存放在 `dns_allow_v2` 中，这是一个以反转小写域名为 Key 的 LPM Trie。支持两种形式：
+Cubelet 为域名或不限定主机的规则按 TCP 端口写入共享哨兵。指定 IP 的 HTTP 规则只写 `(ip, port, TCP)/56`。同一元组上，牵引优先于沙箱 IP 放行。每沙箱同一牵引端口只能使用一种 scheme。只有 `allow_out` 中的域名（含自定义端口）要求 deny-all 兜底。域名规则单独使用或与 IP 放行项组合时，既不要求也不自动添加 deny-all。
 
-- 精确匹配，例如 `qq.com` —— 只匹配 `qq.com` 本身。
-- 通配前缀，例如 `*.qq.com` —— 匹配 `a.qq.com` 等子域名，但不匹配顶级域名本身。
+`from_cube` 将带 mark 的流量重定向至 `cube-dev`，由 TPROXY 分发：
 
-沙箱发出 DNS 查询时，`from_cube` 从中提取查询名并到 `dns_allow_v2` 中查找。若域名被允许，就将该次查询的 id 与源端口记入 `dns_query_track`。响应回来时，`from_world` 在 `dns_query_track` 中匹配。可以学习的正向 A 应答不会转发给沙箱：内核把帧交给 Cubelet，由它把每个解析出的 IP 写入该沙箱的 `allow_out_v3`（过期时间取自 DNS TTL），再把帧注入 TAP。DNS 回收器按与 NAT 会话回收器一致的方式清理过期条目。
+- `http` → `0xCE010000` → `:8080`：检查 HTTP Host 和请求。
+- `https` → `0xCE020000` → `:8443`：stream 监听器预读 ClientHello SNI。由域名授权或沙箱 IP 策略放行时，代理原样透传 TLS；由 `rules` 管辖时转至 `127.0.0.1:18443` 做 MITM。OpenResty 补丁 `0003` 仅向内部监听器发送 PROXY 头，保留沙箱和原目的地址。MITM 校验 `Host == SNI`。
 
-Cubelet 在这条投递路径上。它停机期间，命中域名规则的 DNS 会被阻断。没有命中规则的名字，以及否定应答和截断应答，仍由数据面转发。已经学到的地址留在内核 map 里，直到 TTL 到期。
+CubeEgress 比较 `rules` 和 `allow_out_domains`。精确域名和指定原目的 IP 的规则优先，其次是后缀最长的通配域名，最后是兜底或不限定主机的规则。同级由 `rules` 管辖。不改变规则顺序；明确拒绝或无完整匹配时不回退。
 
-因为 DNS 学习出来的规则落在与静态 CIDR 相同的 `allow_out_v3` 里，§5 中的快路径无需为它们做任何特殊处理。
+对于有效的 HTTP Host 或 HTTPS 域名 SNI，若两组策略都不适用，CubeEgress 按原目的 IPv4 地址和 TCP 端口先查 `allow_out_ips`（含运维放行），再查沙箱 `deny_out_ips`，均未命中则默认允许。若旧策略缺少 `deny_out_ips`，回退时必须显式授权 IP。HTTPS 无有效 SNI 时，必须有显式 IP 授权且无规则覆盖该 HTTPS 端口才能透传。牵引端口不支持任意 TCP 协议。详见[出网策略](../guide/network-policy.md)。
 
-### 6.2 未启用时零开销
+### 6.2 DNS 与更新
 
-DNS 拦截是逐沙箱按需启用的。`from_cube` 与 `from_world` 都用沙箱元数据里的一个标志（`dns_policy_flags`）作为总闸门 —— 只有当调用方为该沙箱配置了域名规则时，这个标志才会被置位。若未配置，DNS 报文走普通 UDP NAT 路径，不做任何额外解析，不写 `dns_query_track`，也不查询 `dns_allow_v2`。只使用 CIDR 策略的沙箱不会为域名策略的机制付出任何代价。
+沙箱 DNS 通常按 IP 策略走普通 NAT。仅当存在域名放行项或域名规则（含 `*`）时，才自动放行生效的 IPv4 解析器（默认或自定义）的 TCP 和 UDP 53。
+
+对于 HTTP、HTTPS MITM 和 HTTPS 透传（含独立 IP 授权），CubeEgress 均连接原目的 IPv4 地址和端口。代理不解析域名，也不验证域名是否解析到目的 IP。HTTP Host 和透传 SNI 只是客户端声明，不能证明目标归属于该域名。HTTPS MITM 仍按原始 SNI 校验上游证书。
+
+Cubelet 复用 CubeVS 生效的沙箱拒绝 CIDR 生成 `deny_out_ips`，包含五条内置网段，`allow_internet_access=false` 时还包含 `0.0.0.0/0`。该字段随现有策略版本下发，计入摘要，实时 PUT 和启动 dump 均携带。`global_deny_out` 仍只在 CubeVS 生效。
+
+Cubelet 在重启或更新失败后按上一次已提交的策略对账。stream worker 主动复核 HTTPS 透传，包括空闲连接，在确认更新前关闭不再符合透传条件的连接，包括改为需要 MITM 的连接。
 
 ---
 
@@ -280,7 +288,7 @@ Cubelet 内嵌网络运行时为沙箱 port mapping 分配宿主端口时，**�
 使用 hairpin 的注意点：
 
 - **出网策略照常生效**。若已启用的 `global_deny_out` 覆盖节点 IP，无论沙箱 `allow_out` 或 `operator_allow_out` 如何配置，hairpin 访问都会被拦截；如需 hairpin 访问，需将节点 IP 从 `deny_out` 中排除。未命中全局黑名单时，按发起方沙箱策略处理。系统不会自动添加节点本地地址。
-- **不支持对母机 IP 配置 L7 域名规则**：hairpin 报文若被判定为 L7 代理流量会被直接 RST（L7 代理解析的是外部服务，从宿主协议栈无法触达 hostPort）。
+- **不支持对母机 IP 配置 L7 域名规则**：hairpin 报文若被判定为 L7 代理流量会被直接 RST，因为从宿主协议栈无法触达 hostPort。
 - SNAT 临时端口段（`30000` 起）与 hostPort 段（`20000`--`29999`）不重叠，回包在主网卡 ingress 上不会误命中 `remote_port_mapping`。
 - 每条 hairpin 连接会建立一对常规 SNAT 会话（egress + ingress），由现有会话回收器按超时清理；沙箱回滚的 generation 语义与普通出口连接一致。
 
@@ -292,7 +300,7 @@ Cubelet 内嵌网络运行时为沙箱 port mapping 分配宿主端口时，**�
 
 每个沙箱获得一个专用的 TAP 设备，作为其在宿主侧的唯一网络接口。CubeVS 管理这些设备的完整生命周期。
 
-**注册。** 沙箱运行时创建新沙箱时调用 `AddTAPDevice(ifindex, ip, id, version, options)`，将沙箱元数据写入 `ifindex_to_mvmmeta` 与 `mvmip_to_ifindex`，并根据 `options` 初始化每沙箱的策略 Map（CIDR 与域名规则）。全局规则独立维护。
+**注册。** `AddTAPDevice` 注册沙箱元数据，初始化每个 TAP 的 IP 策略和牵引 Map。全局规则独立维护。
 
 **过滤器挂载。** TAP 设备在操作系统层面创建后，`AttachFilter(ifindex)` 在其上创建 clsact qdisc 并挂载 `from_cube` TC 过滤器。从此刻起，沙箱发送的每个报文都会被拦截。
 
@@ -354,5 +362,5 @@ graph TB
 
 整个设计建立在两点之上：
 
-- **数据面判定住在内核里。** 策略评估、NAT、会话跟踪与 ARP 应答都在 eBPF 中完成。受控域名的 DNS 是例外：内核跟踪查询并丢弃可学习的应答，由 Cubelet 写入 allow 条目并注入帧。Cubelet 停机期间，这些域名的 DNS 会被阻断。除此之外，Go 控制面只负责生命周期与定期清理。
+- **内核选择转发路径。** eBPF 执行 IP 策略和 TCP 牵引，处理 NAT、会话与 ARP。CubeEgress 执行域名和应用层策略，不从沙箱 DNS 学习地址。
 - **每个沙箱端到端隔离。** 各自的 TAP 设备、各自的策略 Map、各自的会话 —— 同一宿主机上的两个沙箱之间没有共享的网桥或交换机。

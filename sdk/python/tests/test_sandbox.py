@@ -839,9 +839,7 @@ class TestE2BPerHostTransforms:
         assert rules[1]["action"]["inject"] == [{"header": "X-B", "secret": "2"}]
 
     def test_alongside_allow_out_and_deny_out(self):
-        # Mirrors the canonical E2B usage: the host must still be referenced
-        # via allow_out for traffic to flow at all — registering a rule alone
-        # does not grant egress.
+        # Equal domain specificity selects rules, so the transform still applies.
         body = self._payload({
             "allow_out": ["api.example.com"],
             "deny_out": ["0.0.0.0/0"],

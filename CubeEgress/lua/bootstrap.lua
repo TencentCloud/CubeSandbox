@@ -9,16 +9,16 @@
 --   3. Parse JSON body { "policies": {...} }.  A top-level "secrets"
 --      key (legacy) triggers a WARN and is dropped — values must be
 --      embedded in the per-rule inject[].secret field instead.
---   4. Bulk-load policies. Mark bootstrap_status=ready.
---   5. On any failure, ngx.log(EMERG) and ngx.exit / os.exit(1):
---      cube-egress MUST NOT serve data-plane traffic without policies.
+--   4. Bulk-load policies, isolating invalid rules as deny-only. Mark ready.
+--   5. Keep the data plane closed on failure and retry with bounded backoff.
 --
 -- The HTTP fetch itself happens in init_worker context, where ngx.timer
 -- and cosockets are available. We use lua-resty-http (installed in
 -- Dockerfile via luarocks).
 
-local cjson  = require "cjson.safe"
-local policy = require "policy"
+local cjson             = require "cjson.safe"
+local policy            = require "policy"
+local sync              = require "policy_sync"
 
 local _M = {}
 
@@ -26,9 +26,20 @@ local DEFAULT_TIMEOUT_MS = 10 * 1000
 local MAX_RETRIES        = 3
 local BACKOFF_BASE_MS    = 500
 
+local function get_meta_store()
+    if not (ngx and ngx.shared) then return nil end
+    if ngx.config and ngx.config.subsystem == "stream" then
+        return ngx.shared.stream_meta_store
+    end
+    return ngx.shared.meta_store
+end
+
 local function set_status(s)
-    local meta = ngx.shared.meta_store
-    if meta then meta:set("bootstrap_status", s) end
+    local meta = get_meta_store()
+    if not meta then return false end
+    local ok, err = meta:set("bootstrap_status", s)
+    if not ok then ngx.log(ngx.ERR, "[bootstrap] failed to set status: ", err) end
+    return ok
 end
 
 -- Worker 0 only — call from init_worker_by_lua.
@@ -49,12 +60,18 @@ function _M.run()
     -- ngx.timer.at lets the fetch run after init_worker returns; resty.http
     -- can't open cosockets directly inside init_worker.
     local ok, err = ngx.timer.at(0, function(premature)
-        if premature then return end
-        _M._fetch_and_load(url)
+        while not premature and not ngx.worker.exiting() do
+            local success, loaded = pcall(_M._fetch_and_load, url)
+            if success and loaded then return end
+            set_status("failed")
+            ngx.log(ngx.ERR, "[bootstrap] recovery failed; retrying in 5s",
+                    success and "" or ": " .. tostring(loaded))
+            ngx.sleep(5)
+        end
     end)
     if not ok then
         ngx.log(ngx.EMERG, "[bootstrap] timer.at failed: ", err)
-        os.exit(1)
+        set_status("failed")
     end
 end
 
@@ -64,7 +81,7 @@ function _M._fetch_and_load(url)
     local http_ok, http = pcall(require, "resty.http")
     if not http_ok then
         ngx.log(ngx.EMERG, "[bootstrap] lua-resty-http not installed: ", http)
-        os.exit(1)
+        return false
     end
 
     local last_err
@@ -81,8 +98,7 @@ function _M._fetch_and_load(url)
             if not res then
                 last_err = "request_uri: " .. tostring(rerr)
             elseif res.status ~= 200 then
-                last_err = "status " .. tostring(res.status) ..
-                           ": " .. (res.body or ""):sub(1, 256)
+                last_err = "status " .. tostring(res.status)
             else
                 local obj, derr = cjson.decode(res.body or "")
                 if not obj then
@@ -98,38 +114,67 @@ function _M._fetch_and_load(url)
         end
     end
 
-    ngx.log(ngx.EMERG, "[bootstrap] giving up after ", MAX_RETRIES,
+    ngx.log(ngx.ERR, "[bootstrap] failed after ", MAX_RETRIES,
                        " attempts; last error: ", last_err)
-    set_status("failed")
-    os.exit(1)
+    return false
 end
 
--- Apply parsed dump to stores; on any structural error, fail closed.
+-- Only a sandbox's policy validation failure is local. Invalid dump shape,
+-- conflicting revisions and store failures block ready.
 function _M._apply(obj)
-    if type(obj) ~= "table" then
-        ngx.log(ngx.EMERG, "[bootstrap] dump must be object")
-        set_status("failed")
-        os.exit(1)
+    if type(obj) ~= "table" or type(obj.policies) ~= "table" then
+        ngx.log(ngx.ERR, "[bootstrap] dump must contain policies")
+        return false
     end
 
-    local n_pol, p_errs = policy.bulk_load(obj.policies or {})
-
-    -- A non-empty errs list with zero successful loads in a populated
-    -- dump means the schema is broken systemically — fail closed.
-    -- Mixed partial success is allowed: surface warnings but keep going.
-    if #p_errs > 0 then
-        ngx.log(ngx.WARN, "[bootstrap] policy load warnings (", #p_errs, "):")
-        for _, e in ipairs(p_errs) do ngx.log(ngx.WARN, "  ", e) end
+    -- A previous failed attempt may have loaded a sandbox since removed
+    -- from Cubelet. Never make that partial snapshot visible on retry.
+    local ips, index_err = policy.list_ips()
+    if not ips then
+        ngx.log(ngx.ERR, "[bootstrap] failed to read policy index: ", index_err)
+        return false
+    end
+    for _, ip in ipairs(ips) do
+        if obj.policies[ip] == nil then
+            local old, err = policy.get(ip)
+            if err then
+                ngx.log(ngx.ERR, "[bootstrap] failed to read policy for ", ip, ": ", err)
+                return false
+            end
+            local ok, why = sync.apply("delete", ip, old or {})
+            if not ok then
+                ngx.log(ngx.ERR, "[bootstrap] failed to delete policy for ", ip, ": ", why)
+                return false
+            end
+        end
+    end
+    local n_pol, rejected = 0, 0
+    for ip, p in pairs(obj.policies) do
+        -- Validate even on an idempotent revision replay. Never infer a
+        -- validation failure from a storage error or a sync status code.
+        local valid, reason = policy.validate_policy(p)
+        if not valid then
+            ngx.log(ngx.ERR, "[bootstrap] rejecting invalid policy for ", ip, ": ", reason)
+            rejected = rejected + 1
+        end
+        local ok, err = sync.apply("put", ip, type(p) == "table" and p or {}, not valid)
+        if not ok then
+            ngx.log(ngx.ERR, "[bootstrap] failed to load policy for ", ip, ": ", err)
+            return false
+        end
+        if valid then n_pol = n_pol + 1 end
     end
 
-    if obj.policies and next(obj.policies) and n_pol == 0 then
-        ngx.log(ngx.EMERG, "[bootstrap] dump had policies but none loaded; fail-closed")
-        set_status("failed")
-        os.exit(1)
+    if ngx.config.subsystem == "stream" then
+        local ok, err = require("passthrough").notify()
+        if not ok then
+            ngx.log(ngx.ERR, "[bootstrap] ", err)
+            return false
+        end
     end
-
-    set_status("ready")
-    ngx.log(ngx.NOTICE, "[bootstrap] loaded ", n_pol, " policies")
+    if not set_status("ready") then return false end
+    ngx.log(ngx.NOTICE, "[bootstrap] loaded ", n_pol, " policies; rejected ", rejected)
+    return true
 end
 
 return _M

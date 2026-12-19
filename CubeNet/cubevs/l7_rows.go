@@ -7,15 +7,8 @@ import (
 // L7 allow rows are keyed (ip, port, IPPROTO_TCP)/56: CubeEgress is a TCP
 // transparent proxy, so an L7 rule authorizes TCP only.
 //
-// Rows written by older releases are (ip, port)/48. They are not kept: the
-// first converge of a sandbox after an upgrade (on its next policy write, DNS
-// learn or reaper visit, typically within one reaper tick of a Cubelet
-// restart) diffs them away and writes the /56 rows instead. A TAP still
-// running the previous program looks up at /48 and cannot match /56 rows, so
-// its L7 traffic is interrupted until Cubelet re-attaches it with the new
-// program; that is accepted. Until a sandbox is converged the new program
-// still honours its /48 rows (TCP to L7, UDP/ICMP to SNAT, see
-// classify_egress_flow), and mirror adoption still recognises them.
+// Cubelet's first policy update replaces old /48 and DNS-learned rows
+// with static IP-specific rows and zero-IP steering sentinels.
 const l7RowPrefixlen = 56
 
 // legacyL7RowPrefixlen is the (ip, port)/48 L7 row older releases wrote.
@@ -29,41 +22,36 @@ func l7Row(ip uint32, flags uint8, p l7PortEntry) allowOutRow {
 	}
 }
 
-// isL7AllowRow reports whether a mirror row is an L7 port row in either form.
-func isL7AllowRow(e allowMirrorEntry) bool {
-	if e.Port == 0 {
-		return false
-	}
-	switch e.Prefixlen {
-	case l7RowPrefixlen:
-		return e.Proto == unix.IPPROTO_TCP && e.Flags&netPolicyFlagL7Required != 0
-	case legacyL7RowPrefixlen:
-		return true
-	}
-	return false
+func isL7Sentinel(key lpmKeyV3, val netPolicyValueV3) bool {
+	const flags = netPolicyFlagL7Required | netPolicyFlagL7Sentinel
+	return key.IP == 0 && key.Port != 0 && key.Proto == unix.IPPROTO_TCP &&
+		key.Prefixlen == l7RowPrefixlen && val.KeyPrefixlen == l7RowPrefixlen &&
+		val.Flags&flags == flags && val.ExpiresAtNS == 0
 }
 
-// splitL7Replacements pulls out of a.upsert the /56 L7 rows whose legacy
-// (ip, port)/48 row a.del removes. applyDiffs tries to write those before its
-// deletions, so on a TAP already running the current program the TCP flow to
-// that (ip, port) never loses its match; everything else keeps the
-// close-doors-first order.
+// Install new sentinels and IP-specific L7 rows before removing the legacy
+// /48 or whole-port sentinel they replace, when the trie has room.
 func splitL7Replacements(a allowOutDiff) (replacements, rest []allowOutRow) {
-	deleted := make(map[lpmKeyV3]struct{}, len(a.del))
+	if len(a.del) == 0 {
+		return nil, a.upsert
+	}
+	deleted := make(map[lpmKeyV3]struct{})
+	deletedPorts := make(map[uint16]struct{})
 	for _, k := range a.del {
 		if k.Prefixlen == legacyL7RowPrefixlen && k.Port != 0 {
 			deleted[k] = struct{}{}
+		} else if k.IP == 0 && k.Port != 0 && k.Prefixlen == l7RowPrefixlen && k.Proto == unix.IPPROTO_TCP {
+			deletedPorts[k.Port] = struct{}{}
 		}
-	}
-	if len(deleted) == 0 {
-		return nil, a.upsert
 	}
 	rest = make([]allowOutRow, 0, len(a.upsert))
 	for _, r := range a.upsert {
 		twin := lpmKeyV3{Prefixlen: legacyL7RowPrefixlen, IP: r.key.IP, Port: r.key.Port}
-		_, replaces := deleted[twin]
-		if replaces && r.key.Prefixlen == l7RowPrefixlen && r.key.Proto == unix.IPPROTO_TCP &&
-			r.val.Flags&netPolicyFlagL7Required != 0 {
+		_, replacesLegacy := deleted[twin]
+		_, replacesSentinel := deletedPorts[r.key.Port]
+		ipL7 := r.key.IP != 0 && r.key.Prefixlen == l7RowPrefixlen &&
+			r.key.Proto == unix.IPPROTO_TCP && r.val.Flags&netPolicyFlagL7Required != 0
+		if isL7Sentinel(r.key, r.val) || (ipL7 && (replacesLegacy || replacesSentinel)) {
 			replacements = append(replacements, r)
 			continue
 		}

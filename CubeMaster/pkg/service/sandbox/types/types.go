@@ -197,13 +197,13 @@ type EgressRule struct {
 // EgressRuleMatch holds the per-request match conditions for an EgressRule.
 // All fields are optional; an empty match matches any request.
 //
-// Port + Scheme together select which TCP port CubeEgress intercepts:
-//   - both nil: legacy behavior — CubeEgress captures the default {80/http,
-//     443/https} pair.
-//   - both set: CubeEgress captures the specific (host, port) tuple, routing
-//     via skb->mark to the HTTP (scheme="http") or HTTPS (scheme="https")
-//     TPROXY listener. Every rule sharing the same (host, port) MUST agree on
-//     scheme; the server rejects the whole policy if it detects a mismatch.
+// Scheme selects HTTP or HTTPS (case-insensitive), defaulting to both.
+// Port requires Scheme and defaults to 80 for HTTP or 443 for HTTPS.
+// Every rule sharing a port must agree on its scheme.
+//
+// Host accepts domains and wildcards, or a single IPv4 address (optionally
+// /32) with explicit HTTP. A Host port suffix must match the selected port.
+// SNI accepts only domains and wildcards, with HTTPS or an omitted scheme.
 type EgressRuleMatch struct {
 	SNI    *string  `json:"sni,omitempty"`
 	Host   *string  `json:"host,omitempty"`

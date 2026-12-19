@@ -9,7 +9,7 @@ Cube Sandbox is a **purpose-built AI Agent infrastructure** that boots hardware-
 | **Agent-first** | Beyond the classic "LLM calls tool → sandbox executes → returns" loop, the lifecycle semantics, SDK shape, auto-pause/resume, and lightning-fast clone/rollback are designed to host long-running agents and stateful services (e.g. a persistent dev environment, a web service, or a database) directly inside sandboxes. |
 | **Hardware Isolation** | Each sandbox runs its own Linux kernel inside a KVM MicroVM. No shared-kernel escape surface. |
 | **Millisecond-class Boot** | Pre-snapshotted templates plus a RustVMM restore path yield sub-100ms cold starts. |
-| **Zero-Trust Egress** | All outbound traffic traverses CubeEgress (an L7 MITM proxy) — domains must be explicitly allowed. |
+| **Egress policy** | CubeVS enforces IP policy and steers selected TCP traffic to CubeEgress for domain filtering and optional HTTPS inspection. |
 | **Stateless Control Plane** | CubeAPI and CubeMaster hold no local state; all coordination goes through Redis, so horizontal scale-out is trivial. |
 | **Efficient Storage** | CubeCoW leverages the kernel `FICLONE` ioctl for O(1) snapshots and clones with zero data copying. |
 
@@ -101,13 +101,15 @@ A **Rust** library providing thin-provisioned volume management with O(1) snapsh
 
 ### CubeEgress (Egress Proxy)
 
-Per-host transparent **L7 egress proxy** (OpenResty + Lua) that intercepts every outbound HTTP/HTTPS request via TPROXY:
+CubeEgress (OpenResty + Lua) receives selected HTTP and HTTPS connections via TPROXY:
 
 - **Domain filtering** — allow/deny by SNI, host, method, scheme, or path.
 - **Credential injection** — append `Authorization` headers so secrets never enter the sandbox.
-- **Access auditing** — every decision logged to per-host JSONL audit logs.
+- **Access auditing** — proxy decisions can be logged to per-host JSONL audit logs.
 
-The sandbox trusts a CubeEgress-issued root CA (baked into the template), enabling transparent TLS inspection.
+For HTTPS, CubeEgress reads ClientHello SNI on `:8443`. Connections governed by `rules` go to `127.0.0.1:18443` for inspection and require the client to trust the CubeEgress root CA. A domain grant or the [sandbox IP policy](../guide/network-policy.md#default-allow-scope) can allow other connections to pass through with the upstream certificate intact.
+
+CubeEgress forwards allowed traffic to the sandbox's original destination IPv4 address and port without a DNS lookup. HTTP Host and passthrough SNI are client claims, not proof of the destination's identity. HTTPS MITM verifies the upstream certificate against the original SNI.
 
 ### WebUI
 

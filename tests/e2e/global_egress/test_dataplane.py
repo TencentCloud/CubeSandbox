@@ -84,10 +84,13 @@ class _OkHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_GET(self) -> None:
+        marker = self.headers.get("X-Cube-GE-Probe", "")
+        body = f"ok:{marker}" if marker else "ok"
+        data = body.encode("utf-8")
         self.send_response(200)
-        self.send_header("Content-Length", "2")
+        self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(b"ok")
+        self.wfile.write(data)
 
     def log_message(self, *_args: object) -> None:
         pass
@@ -139,7 +142,7 @@ def test_global_deny_overrides_sandbox_allow_and_respects_deny_enabled(
     apply_policy(deny=deny, deny_enabled=True)
 
     with _local_tcp_listener() as port_a, _local_tcp_listener() as port_b:
-        # Static L4 IP entries no longer have the eight-port domain/L7 cap.
+        # Exercise both live ports after eight other static grants.
         ports = [*range(8001, 8009), port_a, port_b]
         sb_allow = sandboxes.create(
             allow_internet_access=False,
@@ -250,6 +253,12 @@ def test_operator_grants_on_restart_update_and_l7(
             restart()
             # Recovery retains the old CIDR. Only a policy install uses the new list.
             _assert_tcp_ok(existing, node_ip, other)
+            # Operator grants are node-local, not caller policy carried by a snapshot.
+            assert not (existing.get_info().get("network") or {}).get("allowOut")
+            clone, = existing.clone(1)
+            sandboxes.created.append(clone)
+            _assert_tcp_ok(clone, node_ip, port)
+            _assert_tcp_blocked(clone, node_ip, other)
             fresh = sandboxes.create(allow_internet_access=False)
             _assert_tcp_ok(fresh, node_ip, port)
             _assert_tcp_blocked(fresh, node_ip, other)
@@ -445,7 +454,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
 PY""")
 
 
-def test_offline_default_dns_gated_by_domain_rules_and_learning(
+def test_offline_default_dns_gated_by_domain_rules(
     default_dns, apply_policy, sandboxes
 ) -> None:
     apply_policy()
@@ -454,14 +463,29 @@ def test_offline_default_dns_gated_by_domain_rules_and_learning(
     assert servers == default_dns, "offline sandbox and DNS baseline use different resolvers"
     # Pure offline sandbox without domain rules does not open UDP/TCP 53.
     _resolve(sb, servers, phase="pure offline sandbox blocks DNS without domain rules", blocked=True)
+    _assert_tcp_blocked(sb, servers[0], 53)
     # Adding a domain rule folds the recorded resolver into allow_out_v3.
-    sb.update_network({"allow_internet_access": False, "allow_out": ["dns.google"]})
-    learned = _resolve(sb, servers, phase="sandbox default DNS enabled when domain rule added")
-    _assert_tcp_ok(sb, learned, 443)
-    # Removing domain rules revokes both the learned IP and implicit DNS access.
+    https_host = "example.com"
+    sb.update_network({"allow_internet_access": False, "allow_out": [https_host]})
+    _resolve(sb, servers, phase="domain rule enables DNS")
+    assert _udp_dns(sb, servers[0]) == "resolved"
+    _assert_tcp_ok(sb, servers[0], 53)
+    # A TCP connection alone only proves the proxy is listening. Send
+    # SNI and check that the domain grant reaches the upstream service.
+    # Use the guest's actual HTTPS peer for the revocation check, not the DNS probe target.
+    peer_ip, status = _run_cmd(sb, f"""python3 - <<'PY'
+import http.client
+conn = http.client.HTTPSConnection({https_host!r}, timeout=8)
+conn.request("GET", "/")
+peer_ip = conn.sock.getpeername()[0]
+print(peer_ip, conn.getresponse().status)
+conn.close()
+PY""").split()
+    assert 200 <= int(status) < 400, f"{https_host} returned {status!r}"
     sb.update_network({"allow_internet_access": False})
     _resolve(sb, servers, phase="domain rule removed, DNS revoked again", blocked=True)
-    _assert_tcp_blocked(sb, learned, 443)
+    _assert_tcp_blocked(sb, servers[0], 53)
+    _assert_tcp_blocked(sb, str(ipaddress.IPv4Address(peer_ip)), 443)
 
 
 def test_global_deny_overrides_default_dns(default_dns, apply_policy, sandboxes):
@@ -470,21 +494,44 @@ def test_global_deny_overrides_default_dns(default_dns, apply_policy, sandboxes)
     servers = _resolvers(sb)
     assert servers == default_dns
     _resolve(sb, servers, phase="platform DNS reachable before applying global deny")
+    _assert_tcp_ok(sb, servers[0], 53)
     deny_dns = [f"{ip}/32" for ip in servers]
     apply_policy(deny=deny_dns)
     _resolve(sb, servers, phase="globally denied platform DNS", blocked=True)
+    _assert_tcp_blocked(sb, servers[0], 53)
     apply_policy(deny=[])
-    learned = _resolve(sb, servers, phase="platform DNS restored after clearing global deny")
-    _assert_tcp_ok(sb, learned, 443)
+    _resolve(sb, servers, phase="platform DNS restored after clearing global deny")
+    _assert_tcp_ok(sb, servers[0], 53)
+
+
+def test_implicit_dns_grant_preserves_l7_domain_deny(default_dns, apply_policy, sandboxes):
+    from cubesandbox import Action, Match, Rule
+
+    apply_policy()
+    rule = Rule(
+        name="deny_dns_google", match=Match(host="dns.google", scheme="http", port=80),
+        action=Action(allow=False),
+    )
+    sb = sandboxes.create(allow_internet_access=False, network={"rules": [rule]})
+    servers = _resolvers(sb)
+    assert servers == default_dns
+    _resolve(sb, servers, phase="implicit DNS grant for L7 domain")
+    result = _run_cmd(sb, _http_probe("http://dns.google/"))
+    assert result.startswith("STATUS:403:"), result
 
 
 @pytest.fixture
-def custom_dns(sandboxes):
+def custom_dns_template():
     template = os.environ.get("CUBE_CUSTOM_DNS_TEMPLATE_ID", "").strip()
     if not template:
         pytest.skip("set CUBE_CUSTOM_DNS_TEMPLATE_ID to a template with explicit DNS")
+    return template
+
+
+@pytest.fixture
+def custom_dns(sandboxes, custom_dns_template):
     sb = sandboxes.create(
-        template_id=template,
+        template_id=custom_dns_template,
         allow_internet_access=False,
         network={"allow_out": ["dns.google"]},
     )
@@ -530,11 +577,21 @@ def test_global_deny_overrides_custom_dns(apply_policy, custom_dns) -> None:
     _assert_tcp_blocked(sb, resolver, 53)
 
 
-def test_eight_static_ports_coexist_with_explicit_dns(apply_policy, custom_dns) -> None:
-    sb, resolver = custom_dns
+def test_eight_static_ports_coexist_with_explicit_dns(
+    apply_policy, sandboxes, custom_dns_template
+) -> None:
     apply_policy()
+    # The custom resolver must be recorded even when the initial IP-only
+    # policy does not need it. Adding a scoped domain must activate it.
+    sb = sandboxes.create(
+        template_id=custom_dns_template, allow_internet_access=False,
+        network={"allow_out": ["203.0.113.10"]},
+    )
+    resolver = _resolvers(sb)[0]
+    assert _udp_dns(sb, resolver) == "timeout"
+    _assert_tcp_blocked(sb, resolver, 53)
     targets = [f"{resolver}:{port}:tcp" for port in range(8001, 8009)]
-    sb.update_network({"allow_internet_access": False, "allow_out": ["dns.google", *targets]})
+    sb.update_network({"allow_internet_access": False, "allow_out": ["dns.google:443:https", *targets]})
     assert _udp_dns(sb, resolver) == "resolved"
     _assert_tcp_ok(sb, resolver, 53)
 
@@ -548,9 +605,68 @@ def test_custom_dns_does_not_grant_other_ports(apply_policy, custom_dns):
     assert 0 < port <= 65535 and port != 53
     sb, resolver = custom_dns
     apply_policy()
+    # A TCP connect to a steered port only reaches the proxy listener.
+    domain = "dns.google:80:http" if port == 443 else "dns.google:443:https"
     # Positive control: verify the port is actually listening when explicitly allowed.
-    sb.update_network({"allow_internet_access": False, "allow_out": ["dns.google", f"{resolver}:{port}:tcp"]})
+    sb.update_network({"allow_internet_access": False, "allow_out": [domain, f"{resolver}:{port}:tcp"]})
     _assert_tcp_ok(sb, resolver, port)
-    sb.update_network({"allow_internet_access": False, "allow_out": ["dns.google"]})
+    sb.update_network({"allow_internet_access": False, "allow_out": [domain]})
     _assert_tcp_blocked(sb, resolver, port)
     _assert_tcp_ok(sb, resolver, 53)
+
+
+def _http_probe(url: str, timeout: int = 8) -> str:
+    return (
+        "python3 - <<'PY'\n"
+        "import urllib.error, urllib.request\n"
+        f"url = {url!r}\n"
+        f"timeout = {timeout!r}\n"
+        "try:\n"
+        "    with urllib.request.urlopen(url, timeout=timeout) as resp:\n"
+        "        body = resp.read().decode('utf-8', errors='replace')\n"
+        "        print(f'STATUS:{resp.status}:{body}')\n"
+        "except urllib.error.HTTPError as exc:\n"
+        "    print(f'STATUS:{exc.code}:')\n"
+        "except Exception as exc:\n"
+        "    print(f'ERROR:{type(exc).__name__}:{exc}')\n"
+        "PY"
+    )
+
+
+def test_steered_http_injects_until_global_deny(
+    apply_policy, sandboxes, node_ip, e2e_config
+) -> None:
+    apply_policy()
+    marker = "cube-ge-l7-marker"
+    with _local_tcp_listener() as http_port:
+        sb = sandboxes.create(
+            allow_internet_access=False,
+            network={
+                "rules": [
+                    {
+                        "name": "allow_node_http_l7",
+                        "match": {"scheme": "http", "host": node_ip, "port": http_port},
+                        "action": {
+                            "allow": True,
+                            "inject": [{"header": "X-Cube-GE-Probe", "secret": marker}],
+                        },
+                    }
+                ]
+            },
+        )
+        url = f"http://{node_ip}:{http_port}/"
+        injected = _run_cmd(sb, _http_probe(url, e2e_config.probe_timeout))
+        assert injected == f"STATUS:200:ok:{marker}", (
+            f"expected CubeEgress to inject on {url}, got {injected!r}"
+        )
+
+        deny = [f"{node_ip}/32"]
+        apply_policy(deny=deny, deny_enabled=True)
+        blocked = _run_cmd(sb, _http_probe(url, e2e_config.probe_timeout))
+        assert blocked.startswith(("ERROR:", "STATUS:403:")), (
+            f"expected {url} blocked while deny_enabled, got {blocked!r}"
+        )
+
+        apply_policy(deny=[])
+        restored = _run_cmd(sb, _http_probe(url, e2e_config.probe_timeout))
+        assert restored == f"STATUS:200:ok:{marker}"

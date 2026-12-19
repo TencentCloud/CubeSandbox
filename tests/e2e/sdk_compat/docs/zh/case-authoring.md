@@ -311,8 +311,8 @@ finally:
 | Capability | 覆盖 |
 | --- | --- |
 | `network_allow_deny` / `network_public_access` | IP allow/deny、`allow_internet_access`、restrict public traffic |
-| `network_dns_allow` | 域名 `allow_out` + DNS 学习、`*.` 通配 |
-| `network_always_denied` | 默认拒绝 link-local / 私网 CIDR |
+| `network_dns_allow` | 域名 `allow_out`（静态端口牵引至 CubeEgress）、`*.` 通配 |
+| `network_always_denied` | 已启用的全局拒绝优先于沙箱放行。将 `SDK_E2E_ALWAYS_DENIED_LINK_LOCAL_IP` 或 `SDK_E2E_ALWAYS_DENIED_PRIVATE_IP` 指向命中节点黑名单、关闭黑名单时可达的监听服务（`SDK_E2E_ALWAYS_DENIED_PORT` 默认 80）。未指定目标则跳过。 |
 | `network_l7_egress` | CubeEgress inject / first-match / deny / TLS MITM / SNI·host |
 | `network_mask_request_host` | `mask_request_host` 改写 |
 | `network_template_merge` | 模板网络配置与 create-time network 合并 |
@@ -321,7 +321,9 @@ L7 echo 使用公共服务 **httpbun.com**（可用 `SDK_E2E_L7_ECHO_HOST` 覆�
 用例需标 `requires_internet`。`rules` 用 wire 形态 dict 放进
 `sandbox_create_options`；inject secret 只用测试占位值。
 
-域名 / L7 用例依赖 guest 内可用的 DNS。若镜像默认 nameserver 在实验环境
+CubeEgress 用 Host/SNI 匹配策略，HTTP、TLS 透传和 HTTPS MITM 均连接 guest
+选定的原始目的 IP 和端口，不再解析域名。测试本地 HTTP 服务时，可直连其 IP
+并显式设置 `Host`。在 guest 内解析域名的用例仍需可用的 DNS。若镜像默认 nameserver 在实验环境
 不可达，请用 `dns=[...]` 重建模板，或对模块内建模板设置
 `SDK_E2E_GUEST_DNS`（如 `test_template_network_merge.py`）。
 

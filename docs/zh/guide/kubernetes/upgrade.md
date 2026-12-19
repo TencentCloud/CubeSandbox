@@ -141,6 +141,8 @@ helm test cube -n cube-system --timeout 20m --logs
 
 ### 回滚当前批次
 
+完成[静态 L7 端口引流迁移](../network-policy.md#升级兼容性)后，不支持回滚到 DNS 学习版本，也不能通过改回旧镜像标签回退。
+
 在第一批（绿组）验证阶段若发现新版本异常，蓝组全程未受影响，可立即回滚：
 
 - **先隔离异常批次**：`cubeopscli node isolate <worker-01> <worker-02>`，让新流量继续由未升级的蓝组承接。
@@ -298,7 +300,7 @@ TKE 节点消失或长期 `NotReady` 时，Operator 会保留 `VpcIPClaim` 和�
 
 ### 恢复卡住的 Big Pod 滚动
 
-使用以下命令回退到健康 revision：
+使用以下命令回退到兼容[当前出网策略格式](../network-policy.md#升级兼容性)的健康 revision：
 
 ```bash
 helm rollback cube <revision> -n cube-system --wait --timeout 20m

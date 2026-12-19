@@ -110,8 +110,8 @@ Capabilities (Cube-only unless noted):
 | Capability | Coverage |
 | --- | --- |
 | `network_allow_deny` / `network_public_access` | IP allow/deny, `allow_internet_access`, restrict public traffic (also on E2B where applicable) |
-| `network_dns_allow` | Domain `allow_out` + DNS learning, `*.` wildcards |
-| `network_always_denied` | Built-in deny of link-local / private CIDRs |
+| `network_dns_allow` | Domain `allow_out` (static port steering via CubeEgress), `*.` wildcards |
+| `network_always_denied` | Configured global deny overrides sandbox grants. Set `SDK_E2E_ALWAYS_DENIED_LINK_LOCAL_IP` or `SDK_E2E_ALWAYS_DENIED_PRIVATE_IP` to an otherwise reachable listener covered by the enabled node denylist (`SDK_E2E_ALWAYS_DENIED_PORT`, default 80). Skipped without a target. |
 | `network_l7_egress` | CubeEgress inject / first-match / deny / TLS MITM / SNI·host |
 | `network_mask_request_host` | `mask_request_host` rewrite |
 | `network_template_merge` | Template `allow_out`/`deny_out` merged with create-time network |
@@ -123,7 +123,10 @@ Pass L7 `rules` as wire-shaped dicts in `sandbox_create_options` (no SDK
 import in shared cases). Inject secrets must be test-only placeholders —
 never commit real credentials.
 
-Domain / L7 cases need a working guest nameserver. If the template image
+CubeEgress checks Host/SNI but connects to the guest's original destination
+IP and port for HTTP, TLS passthrough and HTTPS MITM. It does not resolve the
+name again. To test a local HTTP origin, connect to its IP and set `Host`
+explicitly. Cases that look up names in the guest need working DNS. If the template image
 default resolver is unreachable in your lab, rebuild the template with
 `dns=[...]` or set `SDK_E2E_GUEST_DNS` for module-provisioned templates
 (for example `test_template_network_merge.py`).

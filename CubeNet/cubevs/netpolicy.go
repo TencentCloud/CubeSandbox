@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
+	"sort"
 	"strings"
 	"unsafe"
 
@@ -25,12 +27,8 @@ var alwaysDeniedSandboxCIDRs = []string{
 var alwaysDeniedSandboxEntries = mustBuildDenyOutPolicyEntries(alwaysDeniedSandboxCIDRs)
 
 type allowOutPolicyEntry struct {
-	key   lpmKey
-	flags uint8
-	// ports holds the (port, scheme) tuples this entry expands into, one exact
-	// (ip, port, TCP)/56 row each — see expandAllowOutEntry. Empty means the default
-	// {80/http, 443/https} set. The port lives in the LPM key, not in the
-	// value: net_policy_value_v3 carries only flags, scheme and expiry.
+	key    lpmKey
+	flags  uint8
 	ports  []l7PortEntry
 	source string
 }
@@ -41,14 +39,10 @@ type denyOutPolicyEntry struct {
 }
 
 type netPolicyPlan struct {
-	allowOutEntries []allowOutPolicyEntry
-	dnsAllowRules   []dnsAllowRule
-	denyOutEntries  []denyOutPolicyEntry
-	dnsPolicyFlags  uint8
-	// Port-scoped allow_out entries, kept apart from the plain/L7 inputs
-	// (see port_rules.go).
+	allowOutEntries     []allowOutPolicyEntry
 	allowOutPortEntries []allowOutPortEntry
-	dnsPortRules        []dnsPortRule
+	denyOutEntries      []denyOutPolicyEntry
+	l7SteerPorts        []l7PortEntry
 }
 
 // newInnerLPMMap creates a new LPM trie map with uint32 values for deny_out.
@@ -79,13 +73,14 @@ func newInnerAllowOutMap() (*ebpf.Map, error) {
 		ValueSize:  uint32(unsafe.Sizeof(netPolicyValueV3{})),
 		MaxEntries: maxNetPolicyEntries,
 		Flags:      unix.BPF_F_NO_PREALLOC,
-		Key:        btfTypeLPMKey,
+		Key:        btfTypeLPMKeyV3,
 		Value:      btfTypePolicyValue,
 	})
 }
 
 func ensureAllowOutV3InnerMap(outerMap *ebpf.Map, ifindex uint32) error {
-	return ensureInnerMapWithFactory(outerMap, ifindex, MapNameAllowOutV3, newInnerAllowOutMap)
+	_, err := acquireInnerMap(outerMap, ifindex, MapNameAllowOutV3, newInnerAllowOutMap)
+	return err
 }
 
 func ensureDenyOutInnerMap(outerMap *ebpf.Map, ifindex uint32) error {
@@ -93,16 +88,9 @@ func ensureDenyOutInnerMap(outerMap *ebpf.Map, ifindex uint32) error {
 	return err
 }
 
-func ensureInnerMapWithFactory(outerMap *ebpf.Map, ifindex uint32, mapName string,
-	newInner func() (*ebpf.Map, error),
-) error {
-	_, err := acquireInnerMap(outerMap, ifindex, mapName, newInner)
-	return err
-}
-
 // initNetPolicy creates inner LPM trie maps for the given ifindex
-// in allow_out_v3, deny_out and dns_allow_v2 hash-of-maps, if not already present.
-// This should be called during AttachFilter.
+// in allow_out_v3 and deny_out hash-of-maps, if not already present.
+// Called during AttachFilter.
 func initNetPolicy(ifindex uint32) error {
 	allowOut, err := loadPinnedMap(MapNameAllowOutV3)
 	if err != nil {
@@ -110,8 +98,7 @@ func initNetPolicy(ifindex uint32) error {
 	}
 	defer allowOut.Close()
 
-	err = ensureAllowOutV3InnerMap(allowOut, ifindex)
-	if err != nil {
+	if err := ensureAllowOutV3InnerMap(allowOut, ifindex); err != nil {
 		return err
 	}
 
@@ -121,16 +108,9 @@ func initNetPolicy(ifindex uint32) error {
 	}
 	defer denyOut.Close()
 
-	err = ensureDenyOutInnerMap(denyOut, ifindex)
-	if err != nil {
-		return err
-	}
-
-	return initDNSAllow(ifindex)
+	return ensureDenyOutInnerMap(denyOut, ifindex)
 }
 
-// flushInnerMap removes all entries from the inner LPM trie map
-// associated with the given ifindex in the outer hash-of-maps.
 func flushInnerMap(outerMap *ebpf.Map, ifindex uint32) error {
 	return flushInnerMapWithValue[lpmKey, uint32](outerMap, ifindex, MapNameDenyOut)
 }
@@ -151,9 +131,6 @@ func flushInnerMapWithValue[K any, V any](outerMap *ebpf.Map, ifindex uint32, ma
 }
 
 func flushInnerEntries[K any, V any](inner *ebpf.Map) error {
-	// cilium/ebpf iterators (especially LPM trie) can skip remaining
-	// entries if a key is deleted during Iterate. Collect first, then
-	// delete: Next overwrites the same key buffer, so append copies K.
 	var (
 		key   K
 		value V
@@ -179,9 +156,6 @@ func lookupInnerMap(outerMap *ebpf.Map, ifindex uint32, mapName string) (*ebpf.M
 	return acquireInnerMap(outerMap, ifindex, mapName, nil)
 }
 
-// cleanupNetPolicy flushes all entries in the inner LPM trie maps
-// for the given ifindex in both allow_out_v3 and deny_out.
-// This should be called during DeleteTAPDevice.
 func cleanupNetPolicy(ifindex uint32) error {
 	allowOut, err := loadPinnedMap(MapNameAllowOutV3)
 	if err != nil {
@@ -189,8 +163,7 @@ func cleanupNetPolicy(ifindex uint32) error {
 	}
 	defer allowOut.Close()
 
-	err = flushAllowOutInnerMap(allowOut, ifindex)
-	if err != nil {
+	if err := flushAllowOutInnerMap(allowOut, ifindex); err != nil {
 		return fmt.Errorf("flush %s failed: %w", MapNameAllowOutV3, err)
 	}
 
@@ -204,48 +177,23 @@ func cleanupNetPolicy(ifindex uint32) error {
 }
 
 // CleanupTAPDevicePolicy removes sandbox-specific CubeVS policy residue for one
-// TAP ifindex. It does not install reusable-pool defaults and does not touch TAP
-// metadata; callers compose those steps explicitly.
-//
-// Ready-pool reuse must keep the HashOfMaps outer keys (and reinstall default
-// deny afterwards). Outer keys are deleted only when the TAP netdev itself is
-// destroyed — see DeleteTAPDevicePolicyMaps and GCStaleNetPolicyMaps.
-//
-// The manager is tombstoned first and the barrier is held across the flushes.
-// A late DNS event then becomes a no-op instead of re-learning rows into a TAP
-// that is going away, and no replacement manager can be created (and adopt the
-// half-flushed maps as its mirror) until cleanup finishes.
+// TAP ifindex (flushes allow_out_v3 including sentinels, and deny_out).
+// Ready-pool reuse keeps the outer map keys and reinstalls
+// default deny afterwards via InstallTAPDefaultDenyPolicy.
 func CleanupTAPDevicePolicy(ifindex uint32) error {
 	finish := beginRemoveNetPolicyManager(ifindex)
 	defer finish()
 
-	if err := cleanupNetPolicy(ifindex); err != nil {
-		return err
-	}
-	if err := cleanupDNSAllow(ifindex); err != nil {
-		return err
-	}
-	return cleanupDNSPolicyFlags(ifindex)
+	return cleanupNetPolicy(ifindex)
 }
 
 var netPolicyOuterMaps = []string{
 	MapNameAllowOutV3,
 	MapNameDenyOut,
-	MapNameDNSAllowV2,
 }
 
 // DeleteTAPDevicePolicyMaps removes HashOfMaps outer entries for a destroyed TAP.
 // Call this only after the host netdev is gone; Ready-pool cleanup must not use it.
-//
-// The removal barrier is held across the outer deletes. policyInnerCache has no
-// per-key lock, so without the barrier a concurrent learn could re-cache an
-// inner FD in the window between deleteCachedInnerAndOuter's cache eviction and
-// its outer delete. That stale FD would survive the teardown and a later
-// ifindex reuse would write policy into a map the datapath no longer consults.
-//
-// dns_track_rl is keyed by ifindex and is no longer wiped at Init. A destroyed
-// TAP's ifindex is not reused, so its rate-limit entry has to go here or the
-// map fills with dead keys and a later AddTAPDevice fails with E2BIG.
 func DeleteTAPDevicePolicyMaps(ifindex uint32) error {
 	finish := beginRemoveNetPolicyManager(ifindex)
 	defer finish()
@@ -254,8 +202,6 @@ func DeleteTAPDevicePolicyMaps(ifindex uint32) error {
 	for _, name := range netPolicyOuterMaps {
 		outer, err := loadPinnedMap(name)
 		if err != nil {
-			// Drop any cached FD even when the pinned outer is unavailable so a
-			// later reuse of this ifindex cannot see a stale userspace entry.
 			releaseCachedInner(name, ifindex)
 			errs = append(errs, err)
 			continue
@@ -265,22 +211,11 @@ func DeleteTAPDevicePolicyMaps(ifindex uint32) error {
 		}
 		_ = outer.Close()
 	}
-	if err := deleteDNSTrackRateLimit(ifindex); err != nil {
-		errs = append(errs, err)
-	}
 	return errors.Join(errs...)
 }
 
 // GCStaleNetPolicyMaps deletes HashOfMaps outer keys whose ifindex is not in
-// keep. keep must include every live pool TAP (Ready, Cleaning, and Active), not
-// only Active sandboxes — Ready TAPs still need deny_out defaults.
-//
-// stillPresent is optional. When set, each candidate is re-checked immediately
-// before delete; if it returns true the key is kept.
-//
-// onConflict is optional. After a successful delete, stillPresent is checked
-// again; if the ifindex is now live, onConflict is invoked so the caller can
-// restore default-deny (create raced between the pre-delete check and Delete).
+// keep.
 func GCStaleNetPolicyMaps(keep map[uint32]struct{}, stillPresent func(uint32) bool, onConflict func(uint32)) (int, error) {
 	if keep == nil {
 		keep = map[uint32]struct{}{}
@@ -326,7 +261,6 @@ func gcStaleOuterKeys(mapName string, keep map[uint32]struct{}, stillPresent fun
 			continue
 		}
 		deleted++
-		// Create may have raced in after the pre-delete stillPresent check.
 		if stillPresent != nil && stillPresent(ifindex) {
 			conflicted[ifindex] = struct{}{}
 		}
@@ -346,7 +280,7 @@ var nextOuterKey = func(outer *ebpf.Map, key, nextKeyOut any) error {
 // measured a lookup of a map-in-map from user space waits for an RCU grace
 // period in bpf_map_copy_value before it returns the id of the inner map.
 // There is one outer key per pool TAP, so that wait is paid for every TAP in
-// each of the three policy maps, before Cubelet opens its network listener.
+// each policy map before Cubelet opens its network listener.
 // The values are not needed here: a stale key is removed by
 // deleteCachedInnerAndOuter, which deletes the outer entry without reading it.
 //
@@ -396,44 +330,16 @@ func staleOuterKeys(outer *ebpf.Map, mapName string, keep map[uint32]struct{}) (
 // deleteStaleOuterKey drops one GC'd ifindex's outer key, its cached inner FD
 // and its policy snapshot, under the removal barrier.
 //
-// GC is designed to race with sandbox creation (see the onConflict callback),
-// so the barrier matters twice here: it keeps the snapshot removal from
-// erasing an index a racing create just installed, and it keeps a concurrent
-// learn out of the cache-eviction window described on
-// DeleteTAPDevicePolicyMaps.
+// GC can race with sandbox creation (see onConflict). The barrier prevents
+// snapshot removal from erasing an index a racing create just installed.
 func deleteStaleOuterKey(outer *ebpf.Map, mapName string, ifindex uint32) error {
 	finish := beginRemoveNetPolicyManager(ifindex)
 	defer finish()
 	return deleteCachedInnerAndOuter(outer, mapName, ifindex)
 }
 
-func cleanupDNSPolicyFlags(ifindex uint32) error {
-	m, err := loadPinnedMap(MapNameIfindexToMVMMetadata)
-	if err != nil {
-		return err
-	}
-	defer m.Close()
-
-	var meta mvmMetadata
-	if err := m.Lookup(&ifindex, &meta); err != nil {
-		if errors.Is(err, ebpf.ErrKeyNotExist) {
-			return nil
-		}
-		return fmt.Errorf("map.Lookup failed: %w, name: %s", err, MapNameIfindexToMVMMetadata)
-	}
-	if meta.DNSPolicyFlags == 0 {
-		return nil
-	}
-	meta.DNSPolicyFlags = 0
-	if err := m.Update(&ifindex, &meta, ebpf.UpdateAny); err != nil {
-		return fmt.Errorf("map.Update failed: %w, name: %s", err, MapNameIfindexToMVMMetadata)
-	}
-	return nil
-}
-
 // InstallTAPDefaultDenyPolicy installs the invariant default deny entries
-// without clearing policy maps. Cleanup paths call this only after
-// CleanupTAPDevicePolicy has already removed per-sandbox policy residue.
+// without clearing policy maps.
 func InstallTAPDefaultDenyPolicy(ifindex uint32) error {
 	denyOut, err := loadPinnedMap(MapNameDenyOut)
 	if err != nil {
@@ -451,20 +357,25 @@ func InstallTAPDefaultDenyPolicy(ifindex uint32) error {
 	return nil
 }
 
-// parseCIDR parses a CIDR string (e.g. "10.0.0.0/8") or a plain IP
-// (e.g. "10.1.2.3") into an lpmKey.
 func parseCIDR(s string) (lpmKey, error) {
-	_, ipNet, err := net.ParseCIDR(s)
-	if err != nil {
-		// Try as a plain IP address (treated as /32).
-		ip := net.ParseIP(s)
-		if ip == nil {
-			return lpmKey{}, fmt.Errorf("invalid CIDR or IP: %s", s) //nolint:err113
-		}
-		return lpmKey{Prefixlen: 32, IP: ipToUint32(ip)}, nil
+	if !strings.Contains(s, "/") {
+		s += "/32"
 	}
-	ones, _ := ipNet.Mask.Size()
-	return lpmKey{Prefixlen: uint32(ones), IP: ipToUint32(ipNet.IP)}, nil
+	p, err := netip.ParsePrefix(s)
+	if err != nil || !p.Addr().Is4() {
+		return lpmKey{}, fmt.Errorf("invalid IPv4 CIDR or IP: %s", s) //nolint:err113
+	}
+	return lpmKey{Prefixlen: uint32(p.Bits()), IP: ipToUint32(p.Masked().Addr().AsSlice())}, nil
+}
+
+// Only allow_out_v3 shares its key space with L7 steering. The independent
+// deny_out map accepts every IPv4 prefix, including the exact zero address.
+func parseAllowCIDR(s string) (lpmKey, error) {
+	key, err := parseCIDR(s)
+	if key.Prefixlen == 32 && key.IP == 0 {
+		return lpmKey{}, fmt.Errorf("0.0.0.0 is reserved for L7 steering: %s", s) //nolint:err113
+	}
+	return key, err
 }
 
 func mustBuildDenyOutPolicyEntries(cidrs []string) []denyOutPolicyEntry {
@@ -480,7 +391,7 @@ func buildAllowOutPolicyEntries(allowOutCIDRs []string) ([]allowOutPolicyEntry, 
 	indexByKey := make(map[lpmKey]int, len(allowOutCIDRs))
 
 	for _, cidr := range allowOutCIDRs {
-		key, err := parseCIDR(cidr)
+		key, err := parseAllowCIDR(cidr)
 		if err != nil {
 			return nil, err
 		}
@@ -496,23 +407,18 @@ func buildAllowOutPolicyEntries(allowOutCIDRs []string) ([]allowOutPolicyEntry, 
 	return entries, nil
 }
 
-// ntohsPort converts a network-order uint16 back to a host-order integer for
-// use in error messages. eBPF stores ports in NBO to avoid conversions on hot
-// paths; users see host order in their config.
 func ntohsPort(p uint16) uint16 {
 	return (p>>8)&0xff | (p<<8)&0xff00
 }
 
-// htonsPort converts host-order integer to network byte order for storage
-// alongside the eBPF datapath's tcphdr->dest comparisons.
 func htonsPort(p uint16) uint16 {
 	return (p>>8)&0xff | (p<<8)&0xff00
 }
 
-// expandDefaultPortSet returns the (port, scheme) tuples applied when a user
-// rule omits both port and scheme: the classic {80/http, 443/https}. Kept as a
-// helper so the static and the DNS-learned expansions agree on it — both reach
-// it through expandAllowOutEntry.
+func isValidL7Scheme(scheme uint8) bool {
+	return scheme == L7SchemeHTTP || scheme == L7SchemeHTTPS
+}
+
 func expandDefaultPortSet() []l7PortEntry {
 	return []l7PortEntry{
 		{Port: htonsPort(80), Scheme: L7SchemeHTTP},
@@ -520,10 +426,6 @@ func expandDefaultPortSet() []l7PortEntry {
 	}
 }
 
-// l7TargetKind separates L7Target hosts into the two datapath maps: CIDR
-// literals go to allow_out_v3 as static entries; domain names go to dns_allow_v2
-// so their (port, scheme) set follows learned IPs into allow_out_v3 at
-// response time.
 type l7TargetKind int
 
 const (
@@ -533,11 +435,7 @@ const (
 
 func classifyL7Target(host string) (l7TargetKind, error) {
 	if isIPv4Target(host) {
-		// An L7 host must be a single host, not a subnet CIDR: the datapath
-		// matches exact (ip, port, proto)/56 keys and cannot express a subnet+port
-		// rule, so reject network blocks here instead of silently narrowing
-		// them to the network address downstream.
-		key, err := parseCIDR(host)
+		key, err := parseAllowCIDR(host)
 		if err != nil {
 			return 0, err
 		}
@@ -558,69 +456,53 @@ func classifyL7Target(host string) (l7TargetKind, error) {
 	return l7KindDomain, nil
 }
 
-// l7GroupKey returns a canonical grouping key for an L7 target host. Raw
-// variants that resolve to the same datapath key — DNS names differing only by
-// case or a trailing dot, CIDRs differing only by notation (e.g. "1.2.3.4" vs
-// "1.2.3.4/32") — map to one key so buildL7Plan aggregates their port sets and
-// detects (host, port) scheme conflicts, instead of letting them collide
-// later in a last-write-wins same-key merge that silently drops ports and
-// bypasses conflict detection.
 func l7GroupKey(host string) (string, error) {
 	kind, err := classifyL7Target(host)
 	if err != nil {
 		return "", err
 	}
 	if kind == l7KindCIDR {
-		key, err := parseCIDR(host)
+		key, err := parseAllowCIDR(host)
 		if err != nil {
 			return "", err
 		}
 		return fmt.Sprintf("cidr:%d:%08x", key.Prefixlen, key.IP), nil
 	}
-	// Match makeDNSAllowRule's case / trailing-dot normalisation.
-	return "dns:" + strings.ToLower(strings.TrimSuffix(host, ".")), nil
+	return "dns:" + normalizeDomainName(host), nil
 }
 
-// buildL7Plan merges rule targets by host, enforces (host, port) scheme
-// consistency, and produces:
-//   - allow_out_v3 static entries for IP/CIDR hosts (with port_count / ports
-//     inherited from the merged tuple set),
-//   - dns_allow_v2 rules for domain hosts (with the same port set).
-//
-// A target with Port == 0 && Scheme == L7SchemeNone means "unspecified": it
-// expands to {80/http, 443/https} for merging purposes. Empty port_count is
-// only preserved when *every* rule for that host is unspecified — the moment a
-// user attaches an explicit (port, scheme) the port set becomes explicit and
-// the datapath skips the default-set fallback.
-func buildL7Plan(targets []L7Target) (l7CIDRs []allowOutPolicyEntry,
-	l7DNS []dnsAllowRule, err error) {
-
-	// Group by canonical host key (see l7GroupKey), not the raw host string,
-	// so that raw variants resolving to the same datapath key aggregate into
-	// one host. Track scheme per port to detect conflicts early.
+// buildL7Plan validates and splits L7Target entries into:
+//   - static IPv4 /32 allow_out_v3 entries (`l7CIDRs`)
+//   - static port steering tuples (`domainPorts`, host-order L7Port) projected
+//     from any domain-based L7Target entries.
+func buildL7Plan(targets []L7Target) (l7CIDRs []allowOutPolicyEntry, domainPorts []L7Port, err error) {
 	type hostState struct {
-		raw         string           // first-seen raw host, used for output + errors
-		portScheme  map[uint16]uint8 // key: NBO port, value: scheme
-		portOrder   []uint16         // first appearance order for deterministic overflow
+		raw         string
+		kind        l7TargetKind
+		portScheme  map[uint16]uint8 // NBO port -> scheme
+		portOrder   []uint16
 		anyExplicit bool
 	}
 	byHost := make(map[string]*hostState, len(targets))
 	hostOrder := make([]string, 0, len(targets))
 
 	for _, tgt := range targets {
-		host := tgt.Host
+		host := strings.TrimSpace(tgt.Host)
+		kind, cerr := classifyL7Target(host)
+		if cerr != nil {
+			return nil, nil, cerr
+		}
 		gkey, gerr := l7GroupKey(host)
 		if gerr != nil {
 			return nil, nil, gerr
 		}
 		st, ok := byHost[gkey]
 		if !ok {
-			st = &hostState{raw: host, portScheme: make(map[uint16]uint8)}
+			st = &hostState{raw: host, kind: kind, portScheme: make(map[uint16]uint8)}
 			byHost[gkey] = st
 			hostOrder = append(hostOrder, gkey)
 		}
 		if tgt.Port == 0 && tgt.Scheme == L7SchemeNone {
-			// Unspecified rule — expand to default set for conflict checking.
 			for _, def := range expandDefaultPortSet() {
 				if existing, ok := st.portScheme[def.Port]; ok {
 					if existing != def.Scheme {
@@ -635,7 +517,7 @@ func buildL7Plan(targets []L7Target) (l7CIDRs []allowOutPolicyEntry,
 			}
 			continue
 		}
-		if tgt.Port == 0 || (tgt.Scheme != L7SchemeHTTP && tgt.Scheme != L7SchemeHTTPS) {
+		if tgt.Port == 0 || !isValidL7Scheme(tgt.Scheme) {
 			return nil, nil, fmt.Errorf(
 				"invalid l7 target %s: port and scheme must both be set (port=%d scheme=%d)", //nolint:err113
 				host, tgt.Port, tgt.Scheme)
@@ -654,40 +536,19 @@ func buildL7Plan(targets []L7Target) (l7CIDRs []allowOutPolicyEntry,
 		st.anyExplicit = true
 	}
 
-	// Materialise per-host port entries. Order host iteration to keep output
-	// deterministic (test assertions compare slices directly). hostOrder holds
-	// canonical group keys; the first-seen raw host drives classification and
-	// key construction (it resolves to the same datapath key as the group).
 	for _, gkey := range hostOrder {
 		st := byHost[gkey]
 		host := st.raw
 		var ports []l7PortEntry
 		if st.anyExplicit || len(st.portScheme) != len(expandDefaultPortSet()) {
-			// Emit the full port list when an explicit (port, scheme) rule is
-			// attached. The second disjunct is defensive: it is unreachable
-			// today (a pure-default host always has exactly the default set's
-			// two tuples) but guards against expandDefaultPortSet() changing
-			// cardinality, which would otherwise silently drop a tuple here.
 			ports = make([]l7PortEntry, 0, len(st.portOrder))
 			for _, p := range st.portOrder {
 				ports = append(ports, l7PortEntry{Port: p, Scheme: st.portScheme[p]})
 			}
-			if len(ports) > maxL7PortsPerHost {
-				return nil, nil, fmt.Errorf(
-					"l7 rule exceeds %d port tuples for %s", //nolint:err113
-					maxL7PortsPerHost, host)
-			}
 		}
-		// ports == nil for pure-default hosts: signal "use default set", which
-		// expandAllowOutEntry resolves to {80/http, 443/https}.
-
-		kind, cerr := classifyL7Target(host)
-		if cerr != nil {
-			return nil, nil, cerr
-		}
-		switch kind {
+		switch st.kind {
 		case l7KindCIDR:
-			key, perr := parseCIDR(host)
+			key, perr := parseAllowCIDR(host)
 			if perr != nil {
 				return nil, nil, perr
 			}
@@ -698,32 +559,63 @@ func buildL7Plan(targets []L7Target) (l7CIDRs []allowOutPolicyEntry,
 				source: host,
 			})
 		case l7KindDomain:
-			key, value, merr := makeDNSAllowRule(host, uint8(netPolicyFlagL7Required))
-			if merr != nil {
-				return nil, nil, merr
+			effective := ports
+			if len(effective) == 0 {
+				effective = expandDefaultPortSet()
 			}
-			applyPortsToDNSAllowValue(&value, ports)
-			l7DNS = append(l7DNS, dnsAllowRule{
-				key:    key,
-				value:  value,
-				domain: host,
-			})
+			for _, p := range effective {
+				domainPorts = append(domainPorts, L7Port{Port: ntohsPort(p.Port), Scheme: p.Scheme})
+			}
 		}
 	}
-	return l7CIDRs, l7DNS, nil
+	return l7CIDRs, domainPorts, nil
 }
 
-// applyPortsToDNSAllowValue copies ports into the DNS allow value. len(ports)==0
-// leaves PortCount=0 so the datapath falls back to {80,443} at match time.
-func applyPortsToDNSAllowValue(v *dnsAllowValue, ports []l7PortEntry) {
-	if len(ports) == 0 {
-		v.PortCount = 0
-		return
+// buildL7SteerPorts merges explicit and domain steering. IP-specific rules
+// share the sandbox's scheme constraint but never create wildcard rows.
+func buildL7SteerPorts(ipRules []allowOutPolicyEntry, sources ...[]L7Port) ([]l7PortEntry, error) {
+	byPort := make(map[uint16]uint8)
+	add := func(port uint16, scheme uint8) error {
+		if port == 0 || !isValidL7Scheme(scheme) {
+			return fmt.Errorf("invalid l7 steer port: port=%d scheme=%d", port, scheme) //nolint:err113
+		}
+		if existing, ok := byPort[port]; ok && existing != scheme {
+			return fmt.Errorf("conflicting L7 schemes on port %d: %s vs %s", port, l7SchemeToString(existing), l7SchemeToString(scheme)) //nolint:err113
+		}
+		byPort[port] = scheme
+		return nil
 	}
-	v.PortCount = uint8(len(ports))
-	for i, p := range ports {
-		v.Ports[i] = p
+	for _, src := range sources {
+		for _, p := range src {
+			if err := add(p.Port, p.Scheme); err != nil {
+				return nil, err
+			}
+		}
 	}
+	hostPorts := make([]uint16, 0, len(byPort))
+	for port := range byPort {
+		hostPorts = append(hostPorts, port)
+	}
+	for _, rule := range ipRules {
+		ports := rule.ports
+		if len(ports) == 0 {
+			ports = expandDefaultPortSet()
+		}
+		for _, p := range ports {
+			if err := add(ntohsPort(p.Port), p.Scheme); err != nil {
+				return nil, err
+			}
+		}
+	}
+	sort.Slice(hostPorts, func(i, j int) bool { return hostPorts[i] < hostPorts[j] })
+	out := make([]l7PortEntry, 0, len(hostPorts))
+	for _, port := range hostPorts {
+		out = append(out, l7PortEntry{
+			Port:   htonsPort(port),
+			Scheme: byPort[port],
+		})
+	}
+	return out, nil
 }
 
 func buildDenyOutPolicyEntries(cidrs []string) ([]denyOutPolicyEntry, error) {
@@ -746,16 +638,38 @@ func buildDenyOutPolicyEntries(cidrs []string) ([]denyOutPolicyEntry, error) {
 	return entries, nil
 }
 
+func sandboxDenyOutEntries(allowInternetAccess *bool, denyOut []string) ([]denyOutPolicyEntry, error) {
+	if allowInternetAccess != nil && !*allowInternetAccess {
+		denyOut = []string{"0.0.0.0/0"}
+	}
+	return buildDenyOutPolicyEntries(denyOut)
+}
+
+// EffectiveSandboxDenyOut renders the same IPv4 prefixes used by the TAP for
+// CubeEgress IP fallback. Global denies are enforced before steering.
+func EffectiveSandboxDenyOut(allowInternetAccess *bool, denyOut []string) ([]string, error) {
+	entries, err := sandboxDenyOutEntries(allowInternetAccess, denyOut)
+	if err != nil {
+		return nil, err
+	}
+	entries = appendDenyOutPolicyEntries(entries, alwaysDeniedSandboxEntries)
+	cidrs := make([]string, len(entries))
+	for i, entry := range entries {
+		cidrs[i] = dumpLPMCIDR(entry.key)
+	}
+	return cidrs, nil
+}
+
 func buildNetPolicyPlan(opts MVMOptions) (*netPolicyPlan, error) {
 	var allowOut []string
 	if opts.AllowOut != nil {
 		allowOut = *opts.AllowOut
 	}
-	allowOutCIDRs, dnsAllowDomains, portTargets, err := splitAllowOutTargets(allowOut)
+	allowOutCIDRs, domainTargets, portTargets, err := splitAllowOutTargets(allowOut)
 	if err != nil {
 		return nil, err
 	}
-	portEntries, dnsPortRules, err := buildPortRulePlan(portTargets)
+	portEntries, err := buildPortRulePlan(portTargets)
 	if err != nil {
 		return nil, err
 	}
@@ -764,7 +678,7 @@ func buildNetPolicyPlan(opts MVMOptions) (*netPolicyPlan, error) {
 	if opts.L7AllowOut != nil {
 		l7Targets = *opts.L7AllowOut
 	}
-	l7CIDRs, l7DNSRules, err := buildL7Plan(l7Targets)
+	l7CIDRs, l7DomainPorts, err := buildL7Plan(l7Targets)
 	if err != nil {
 		return nil, err
 	}
@@ -773,67 +687,50 @@ func buildNetPolicyPlan(opts MVMOptions) (*netPolicyPlan, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Merge non-L7 allow_out CIDRs with L7 CIDRs. If the same key appears in
-	// both, keep the L7 entry (its flags + ports are strictly a superset).
 	allowOutEntries := mergeAllowOutWithL7(baseAllowOutEntries, l7CIDRs)
 
-	// Domain rules: non-L7 domains get flags=0 and no port set; L7 domain
-	// rules already carry flags + ports from buildL7Plan. Merge by key.
-	dnsAllowRules, err := buildDNSAllowRules(dnsAllowDomains)
-	if err != nil {
-		return nil, err
-	}
-	dnsAllowRules = mergeDNSAllowRules(dnsAllowRules, l7DNSRules)
-	// Mark each L7 domain rule that is also covered by a plain (non-L7)
-	// allow_out domain — an exact same-host entry or a leading-"*." wildcard —
-	// so the datapath keeps the plain /32 L3 access alongside the L7 /56
-	// interception for that host.
-	markL3AllowedByPlainCover(dnsAllowRules, dnsAllowDomains)
-	if opts.DNSCatchAll != nil {
-		// Append after the plain-cover mark so "*" does not inherit L3_ALLOWED.
-		catchAll, err := makeCatchAllDNSAllowRule(opts.DNSCatchAll.Ports)
-		if err != nil {
-			return nil, err
-		}
-		dnsAllowRules = append(dnsAllowRules, catchAll)
-	}
-	if err := checkPortRuleL7Conflicts(portEntries, dnsPortRules, allowOutEntries, dnsAllowRules); err != nil {
+	if err := checkPortRuleL7Conflicts(portEntries, allowOutEntries); err != nil {
 		return nil, err
 	}
 
-	var denyOutEntries []denyOutPolicyEntry
-	if opts.AllowInternetAccess != nil && !*opts.AllowInternetAccess {
-		denyOutEntries, err = buildDenyOutPolicyEntries([]string{"0.0.0.0/0"})
-	} else {
-		if opts.DenyOut != nil {
-			denyOutEntries, err = buildDenyOutPolicyEntries(*opts.DenyOut)
-			if err != nil {
-				return nil, err
-			}
+	// Collect per-sandbox static L7 steering ports from:
+	//   1) opts.L7SteerPorts (explicit steering table from Cubelet)
+	//   2) domain targets in opts.AllowOut (bare -> {80/http, 443/https}, scoped -> (port, scheme))
+	//   3) domain targets in opts.L7AllowOut
+	var allowDomainPorts []L7Port
+	for _, dt := range domainTargets {
+		if dt.port == 0 {
+			allowDomainPorts = append(allowDomainPorts,
+				L7Port{Port: 80, Scheme: L7SchemeHTTP},
+				L7Port{Port: 443, Scheme: L7SchemeHTTPS},
+			)
+		} else {
+			allowDomainPorts = append(allowDomainPorts, L7Port{Port: dt.port, Scheme: dt.scheme})
 		}
 	}
+	var explicitSteer []L7Port
+	if opts.L7SteerPorts != nil {
+		explicitSteer = *opts.L7SteerPorts
+	}
+	l7SteerPorts, err := buildL7SteerPorts(l7CIDRs, explicitSteer, allowDomainPorts, l7DomainPorts)
 	if err != nil {
 		return nil, err
 	}
 
-	l7Names := l7DNSDomainNames(l7DNSRules)
-	if opts.DNSCatchAll != nil {
-		// The catch-all entry is not a makeDNSAllowRule domain. Counting it
-		// here turns on the existing learning flag without a new mvm_meta field.
-		l7Names = append(l7Names, "*")
+	var denyOut []string
+	if opts.DenyOut != nil {
+		denyOut = *opts.DenyOut
 	}
-	// Port-ruled domains are learned too; only whether any name is learned
-	// matters to the flag.
-	for _, r := range dnsPortRules {
-		l7Names = append(l7Names, r.domain)
+	denyOutEntries, err := sandboxDenyOutEntries(opts.AllowInternetAccess, denyOut)
+	if err != nil {
+		return nil, err
 	}
+
 	plan := &netPolicyPlan{
 		allowOutEntries:     allowOutEntries,
-		dnsAllowRules:       dnsAllowRules,
-		denyOutEntries:      denyOutEntries,
-		dnsPolicyFlags:      dnsPolicyFlagsForDomains(dnsAllowDomains, l7Names),
 		allowOutPortEntries: portEntries,
-		dnsPortRules:        dnsPortRules,
+		denyOutEntries:      denyOutEntries,
+		l7SteerPorts:        l7SteerPorts,
 	}
 	if err := validateNetPolicyPlan(plan); err != nil {
 		return nil, err
@@ -841,24 +738,6 @@ func buildNetPolicyPlan(opts MVMOptions) (*netPolicyPlan, error) {
 	return plan, nil
 }
 
-// l7DNSDomainNames pulls the raw domain string out of each L7 dns rule so
-// dnsPolicyFlagsForDomains can decide whether to enable DNS learning. Only the
-// count matters — the caller only tests len>0.
-func l7DNSDomainNames(rules []dnsAllowRule) []string {
-	out := make([]string, 0, len(rules))
-	for _, r := range rules {
-		out = append(out, r.domain)
-	}
-	return out
-}
-
-// mergeAllowOutWithL7 combines the non-L7 base entries with the L7 entries.
-// When the same LPM key appears in both, the L7 version's flags and port set
-// win, and the merged entry is also marked netPolicyFlagL3Allowed so
-// expandAllowOutEntry emits the plain /32 any-port row alongside the L7 /56
-// rows — otherwise an L7 rule would silently narrow a same-host plain
-// allow_out to only the rule's ports. (Domain hosts get the same treatment in
-// mergeDNSAllowRules.)
 func mergeAllowOutWithL7(base, l7 []allowOutPolicyEntry) []allowOutPolicyEntry {
 	if len(l7) == 0 {
 		return base
@@ -879,63 +758,6 @@ func mergeAllowOutWithL7(base, l7 []allowOutPolicyEntry) []allowOutPolicyEntry {
 		out = append(out, e)
 	}
 	return out
-}
-
-// mergeDNSAllowRules combines the non-L7 domain rules with the L7 domain rules.
-// Same-key entries merge flags (OR) and adopt the L7 rule's port set. The
-// netPolicyFlagL3Allowed marker (plain-L3 + L7 coexistence) is applied
-// separately by markL3AllowedByPlainCover, which handles both the exact
-// same-host case and a leading-"*." wildcard allow_out covering the L7 host.
-func mergeDNSAllowRules(base, l7 []dnsAllowRule) []dnsAllowRule {
-	if len(l7) == 0 {
-		return base
-	}
-	byKey := make(map[dnsAllowKey]int, len(base)+len(l7))
-	out := make([]dnsAllowRule, 0, len(base)+len(l7))
-	for _, r := range base {
-		byKey[r.key] = len(out)
-		out = append(out, r)
-	}
-	for _, r := range l7 {
-		if idx, ok := byKey[r.key]; ok {
-			out[idx].value.Flags |= r.value.Flags
-			out[idx].value.PortCount = r.value.PortCount
-			out[idx].value.Ports = r.value.Ports
-			continue
-		}
-		byKey[r.key] = len(out)
-		out = append(out, r)
-	}
-	return out
-}
-
-// markL3AllowedByPlainCover sets netPolicyFlagL3Allowed on each L7 dns_allow
-// rule whose host is also covered by a plain (non-L7) allow_out domain. This
-// is what lets a host keep its plain /32 L3 access (SNAT on non-rule ports)
-// alongside the L7 /56 interception on the rule's ports — both when the host
-// appears verbatim in allow_out and when a leading-"*." wildcard covers it
-// (the exact rule otherwise shadows the wildcard in the DNS LPM match, which
-// would silently deny the host's non-rule ports under deny-all).
-//
-// Cover detection runs through the same domainRuleSet the DNS learner uses, so
-// "exact vs *.base, case-insensitive, trailing dot ignored, apex excluded" has
-// exactly one implementation in the package.
-func markL3AllowedByPlainCover(rules []dnsAllowRule, plainDomains []string) {
-	var cover *domainRuleSet
-	for i := range rules {
-		if rules[i].value.Flags&uint8(netPolicyFlagL7Required) == 0 {
-			continue
-		}
-		if rules[i].value.Flags&uint8(netPolicyFlagL3Allowed) != 0 {
-			continue
-		}
-		if cover == nil {
-			cover = buildPlainDomainRuleSet(plainDomains)
-		}
-		if cover.lookup(rules[i].domain) != nil {
-			rules[i].value.Flags |= uint8(netPolicyFlagL3Allowed)
-		}
-	}
 }
 
 func appendDenyOutPolicyEntries(dst, src []denyOutPolicyEntry) []denyOutPolicyEntry {
@@ -965,13 +787,6 @@ func effectiveDenyOutEntriesForReplace(plan *netPolicyPlan) []denyOutPolicyEntry
 	return appendDenyOutPolicyEntries(entries, alwaysDeniedSandboxEntries)
 }
 
-// expandedAllowOutEntryCount returns the number of allow_out_v3 inner-map
-// entries a plan occupies: one per plain (non-L7) allow, and
-// len(ports) per L7 rule — or the default {80, 443} set when the L7 rule has
-// no explicit ports. The inner LPM trie is bounded by maxNetPolicyEntries, so
-// budget validation must use this expanded count, not len(allowOutEntries)
-// (which counts one per host and undercounts multi-port L7 rules, letting
-// population overflow mid-write with E2BIG and leave a half-populated map).
 func expandedAllowOutEntryCount(entries []allowOutPolicyEntry) int {
 	defaultPorts := len(expandDefaultPortSet())
 	total := 0
@@ -982,7 +797,6 @@ func expandedAllowOutEntryCount(entries []allowOutPolicyEntry) int {
 				n = defaultPorts
 			}
 			if e.flags&netPolicyFlagL3Allowed != 0 {
-				// The host also gets a plain /32 any-port entry (coexistence).
 				n++
 			}
 			total += n
@@ -994,81 +808,11 @@ func expandedAllowOutEntryCount(entries []allowOutPolicyEntry) int {
 }
 
 func validateNetPolicyPlan(plan *netPolicyPlan) error {
-	allowRows := expandedAllowOutEntryCount(plan.allowOutEntries) + portRuleRowCount(plan.allowOutPortEntries)
+	allowRows := expandedAllowOutEntryCount(plan.allowOutEntries) + portRuleRowCount(plan.allowOutPortEntries) + len(plan.l7SteerPorts)
 	if err := validateNetPolicyEntryCount("network.allow_out_v3", allowRows, maxNetPolicyEntries); err != nil {
 		return err
 	}
-	if err := validateNetPolicyEntryCount("network.dns_allow", dnsAllowEntryCount(plan), maxDNSAllowDomains); err != nil {
-		return err
-	}
 	return validateNetPolicyEntryCount("network.deny_out", len(effectiveDenyOutEntriesForReplace(plan)), maxNetPolicyEntries)
-}
-
-// dnsAllowEntryCount is the number of dns_allow_v2 entries a plan occupies:
-// its plain/L7 domain rules plus one tracking entry per port-ruled domain
-// that has no plain/L7 rule of its own.
-func dnsAllowEntryCount(plan *netPolicyPlan) int {
-	n := len(plan.dnsAllowRules)
-	seen := make(map[string]struct{}, n)
-	for _, r := range plan.dnsAllowRules {
-		seen[normalizeQName(r.domain)] = struct{}{}
-	}
-	for _, r := range plan.dnsPortRules {
-		if _, ok := seen[r.domain]; !ok {
-			n++
-		}
-	}
-	return n
-}
-
-func validateNetPolicyEntryCounts(allowOutCIDRs, l7AllowOutCIDRs, dnsAllowDomains, l7DNSAllowDomains, denyOut []string) error {
-	if count, err := countUniqueLPMEntries(allowOutCIDRs, l7AllowOutCIDRs); err != nil {
-		return err
-	} else if err := validateNetPolicyEntryCount("network.allow_out_v3", count, maxNetPolicyEntries); err != nil {
-		return err
-	}
-
-	if count, err := countUniqueDNSAllowEntries(dnsAllowDomains, l7DNSAllowDomains); err != nil {
-		return err
-	} else if err := validateNetPolicyEntryCount("network.dns_allow", count, maxDNSAllowDomains); err != nil {
-		return err
-	}
-
-	if count, err := countUniqueLPMEntries(denyOut); err != nil {
-		return err
-	} else if err := validateNetPolicyEntryCount("network.deny_out", count, maxNetPolicyEntries); err != nil {
-		return err
-	}
-
-	return nil
-}
-
-func countUniqueLPMEntries(groups ...[]string) (int, error) {
-	seen := make(map[lpmKey]struct{})
-	for _, group := range groups {
-		for _, cidr := range group {
-			key, err := parseCIDR(cidr)
-			if err != nil {
-				return 0, err
-			}
-			seen[key] = struct{}{}
-		}
-	}
-	return len(seen), nil
-}
-
-func countUniqueDNSAllowEntries(groups ...[]string) (int, error) {
-	seen := make(map[dnsAllowKey]struct{})
-	for _, group := range groups {
-		for _, domain := range group {
-			key, _, err := makeDNSAllowRule(domain, 0)
-			if err != nil {
-				return 0, err
-			}
-			seen[key] = struct{}{}
-		}
-	}
-	return len(seen), nil
 }
 
 func validateNetPolicyEntryCount(field string, count int, maxEntries int) error {
@@ -1078,44 +822,13 @@ func validateNetPolicyEntryCount(field string, count int, maxEntries int) error 
 	return fmt.Errorf("%s exceeds maximum entries: got %d, max %d", field, count, maxEntries) //nolint:err113
 }
 
-func dnsPolicyFlagsForDomains(allowDomains, l7Domains []string) uint8 {
-	if len(allowDomains)+len(l7Domains) == 0 {
-		return 0
-	}
-	return dnsPolicyFlagLearningEnabled
-}
-
-func dnsPolicyLearningEnabled(flags uint8) bool {
-	return flags&uint8(dnsPolicyFlagLearningEnabled) != 0
-}
-
-func setDNSPolicyFlags(ifindex uint32, flags uint8) error {
-	m, err := loadPinnedMap(MapNameIfindexToMVMMetadata)
-	if err != nil {
-		return err
-	}
-	defer m.Close()
-
-	var meta mvmMetadata
-	if err := m.Lookup(&ifindex, &meta); err != nil {
-		return fmt.Errorf("map.Lookup failed: %w, name: %s", err, MapNameIfindexToMVMMetadata)
-	}
-	if meta.DNSPolicyFlags == flags {
-		return nil
-	}
-	meta.DNSPolicyFlags = flags
-	if err := m.Update(&ifindex, &meta, ebpf.UpdateAny); err != nil {
-		return fmt.Errorf("map.Update failed: %w, name: %s", err, MapNameIfindexToMVMMetadata)
-	}
-	return nil
-}
-
-// splitAllowOutTargets separates user-facing allow_out targets into IPv4/CIDR
-// entries for allow_out_v3, DNS names for dns_allow_v2, and port-scoped
-// entries ("<host>:<port>:tcp|udp", "<host>:icmp", see port_rules.go).
-func splitAllowOutTargets(targets []string) ([]string, []string, []portTarget, error) {
+// splitAllowOutTargets separates user-facing allow_out targets into:
+//   - IPv4/CIDR entries for allow_out_v3
+//   - Domain entries (bare or "<domain>:<port>:http|https") for L7 port steering
+//   - IP port-scoped entries ("<ip>:<port>:tcp|udp", "<ip>:icmp") for allow_out_v3
+func splitAllowOutTargets(targets []string) ([]string, []domainPortTarget, []portTarget, error) {
 	cidrs := make([]string, 0, len(targets))
-	domains := make([]string, 0, len(targets))
+	var domains []domainPortTarget
 	var ports []portTarget
 	for _, rawTarget := range targets {
 		target := strings.TrimSpace(rawTarget)
@@ -1123,11 +836,15 @@ func splitAllowOutTargets(targets []string) ([]string, []string, []portTarget, e
 			return nil, nil, nil, fmt.Errorf("invalid allow_out target: empty") //nolint:err113
 		}
 		if isPortScopedTarget(target) {
-			pt, err := parsePortScopedTarget(target)
+			pt, dt, err := parseScopedAllowOutTarget(target)
 			if err != nil {
 				return nil, nil, nil, err
 			}
-			ports = append(ports, pt)
+			if dt != nil {
+				domains = append(domains, *dt)
+			} else if pt != nil {
+				ports = append(ports, *pt)
+			}
 			continue
 		}
 		if isIPv4Target(target) {
@@ -1143,7 +860,10 @@ func splitAllowOutTargets(targets []string) ([]string, []string, []portTarget, e
 		if !IsAllowOutDomainTarget(target) {
 			return nil, nil, nil, fmt.Errorf("invalid allow_out domain target: %s", target) //nolint:err113
 		}
-		domains = append(domains, target)
+		domains = append(domains, domainPortTarget{
+			raw:    target,
+			domain: normalizeDomainName(target),
+		})
 	}
 	return cidrs, domains, ports, nil
 }
@@ -1175,30 +895,10 @@ func isDottedDecimalLikeTarget(target string) bool {
 	return true
 }
 
-// IsAllowOutDomainTarget reports whether an allow_out target is installed as a
-// dns_allow_v2 domain rule rather than an allow_out_v3 CIDR.
-//
-// IP and CIDR literals take precedence, exactly as splitAllowOutTargets decides
-// it: isDNSAllowTarget() alone accepts an all-numeric name like "10.0.0.1"
-// because digits are valid DNS label characters, so asking it directly reports a
-// bare IPv4 literal as a domain. Callers outside this package need the install
-// decision, not the name-shape check, so this is the one they get.
-//
-// A port-scoped entry ("<domain>:<port>:tcp", "<domain>:icmp") is a domain
-// target too: it needs DNS learning to resolve its addresses.
+// IsAllowOutDomainTarget includes scoped L7 grants but excludes IPv4 literals.
 func IsAllowOutDomainTarget(target string) bool {
-	target = strings.TrimSpace(target)
-	if isPortScopedTarget(target) {
-		pt, err := parsePortScopedTarget(target)
-		return err == nil && pt.domain != ""
-	}
-	if target == "" || isIPv4Target(target) || strings.Contains(target, "/") {
-		return false
-	}
-	if net.ParseIP(target) != nil || isDottedDecimalLikeTarget(target) {
-		return false
-	}
-	return isDNSAllowTarget(target)
+	_, _, _, domain, err := ParseAllowOutDomainTarget(target)
+	return err == nil && domain
 }
 
 func isDNSAllowTarget(target string) bool {
@@ -1243,29 +943,11 @@ func populateDenyOutInner(inner *ebpf.Map, entries []denyOutPolicyEntry) error {
 	return nil
 }
 
-// allowOutRow is one inner-map row a plan entry occupies.
-//
-// There is deliberately no "merge with whatever is installed" marker here any
-// more. That existed because the BPF learner was a second, invisible writer of
-// the same keys, so the static path had to look the live map up before writing.
-// NetPolicyManager now computes the desired value from both sources
-// (computeEffective) and writes it outright.
 type allowOutRow struct {
 	key lpmKeyV3
 	val netPolicyValueV3
 }
 
-// expandAllowOutEntry materialises the rows one entry occupies: an L7 entry
-// becomes one exact (ip, port, TCP)/56 row per (port, scheme) tuple (see
-// l7_rows.go) — an empty port set means the default {80/http, 443/https} —
-// plus, when the host is also in plain allow_out (netPolicyFlagL3Allowed), the
-// any-port row that keeps L3 access on every other port and protocol. A plain
-// entry is a single any-port row.
-//
-// Shared by the static and the DNS-learned paths (see learnedAllowOutRows), so
-// a learned row and a static row for the same host can never expand to
-// different key sets. This is the same shape the retired BPF helper
-// dns_learn_response_ip produced.
 func expandAllowOutEntry(entry allowOutPolicyEntry) []allowOutRow {
 	plainRow := func(flags uint8) allowOutRow {
 		return allowOutRow{
@@ -1286,72 +968,42 @@ func expandAllowOutEntry(entry allowOutPolicyEntry) []allowOutRow {
 		rows = append(rows, l7Row(entry.key.IP, entry.flags, p))
 	}
 	if entry.flags&netPolicyFlagL3Allowed != 0 {
-		// The L7 rows win for the rule's TCP ports (longest prefix); this one
-		// covers every other port and protocol via plain SNAT. Strip the
-		// marker bits so it reads as a plain allow.
 		rows = append(rows, plainRow(entry.flags&^(netPolicyFlagL7Required|netPolicyFlagL3Allowed)))
 	}
 	return rows
 }
 
-// netPolicyValueV3Expired reports whether a v3 allow entry is a dynamic
-// entry whose DNS-learned TTL has expired. Static entries have ExpiresAtNS
-// set to 0.
-func netPolicyValueV3Expired(value netPolicyValueV3, now uint64) bool {
-	return value.ExpiresAtNS != 0 && value.ExpiresAtNS <= now
+// ValidateTAPDevicePolicy compiles the complete policy, including expanded map
+// entry limits, without accessing BPF maps or changing policy state.
+func ValidateTAPDevicePolicy(opts MVMOptions) error {
+	_, err := buildNetPolicyPlan(opts)
+	return err
 }
 
 // UpdateTAPDevicePolicy converges an already-registered TAP's egress policy on
 // opts, then bumps the sandbox's policy generation so the datapath re-evaluates
 // established flows.
-//
-// Create, recovery and update are the same operation — "install this plan" —
-// and all three route through NetPolicyManager.applyUpdate, which diffs the
-// desired state against its mirrors and issues only the required per-row
-// writes. Neither a flush-and-refill nor an inner-map swap is needed: the
-// former would blank the policy for as long as the refill takes, and the
-// latter would defeat the HashOfMaps inner cache and pay a synchronize_rcu().
-//
-// The generation bump is last, and it belongs here rather than inside the
-// manager. A failure before it leaves established flows on their cached
-// verdict instead of judging them against a half-applied map, and because a
-// revoked flow is deleted outright, a premature bump could retire flows the
-// finished policy would have allowed. Keeping it out of the manager also means
-// the DNS-learning path structurally cannot reach it: a bump at DNS rates
-// would force every flow on the node to re-evaluate continuously.
-//
-// Nothing is rolled back on failure. The diff is idempotent, so replaying the
-// same request converges; and the caller's durable state is only written after
-// this returns, so a restart re-applies the previous policy in full.
 func UpdateTAPDevicePolicy(ifindex uint32, opts MVMOptions) error {
-	if err := applyPolicyPlan(ifindex, opts); err != nil {
-		return err
-	}
-	return bumpPolicyVersion(ifindex)
+	return applyPolicyPlan(ifindex, opts, true)
 }
 
-// applyPolicyPlan validates opts and installs the resulting plan through the
-// per-sandbox manager. Shared by every control-plane path; a rejected plan
-// must leave both the L3 maps and the caller's L7 push untouched, so the plan
-// is built before anything is written.
-func applyPolicyPlan(ifindex uint32, opts MVMOptions) error {
+func applyPolicyPlan(ifindex uint32, opts MVMOptions, bumpVersion bool) error {
 	plan, err := buildNetPolicyPlan(opts)
 	if err != nil {
 		return err
 	}
-	mgr, err := GetNetPolicyManager(ifindex)
+	// Cubelet's complete plan supersedes any old snapshot. Do not replay
+	// pre-upgrade policy (which lacked steering) before installing it.
+	mgr, err := getNetPolicyManager(ifindex, false)
 	if err != nil {
 		return err
 	}
-	if err := mgr.applyUpdate(plan); err != nil {
+	if err := mgr.applyUpdate(plan, bumpVersion); err != nil {
 		return fmt.Errorf("apply net policy failed: %w", err)
 	}
-	return setDNSPolicyFlags(ifindex, plan.dnsPolicyFlags)
+	return nil
 }
 
-// bumpPolicyVersion advances the sandbox's policy generation. Every established
-// flow compares its cached copy against this value on the next packet, so this
-// is what makes an update reach traffic that already exists.
 func bumpPolicyVersion(ifindex uint32) error {
 	m, err := loadPinnedMap(MapNameIfindexToMVMMetadata)
 	if err != nil {
@@ -1359,43 +1011,15 @@ func bumpPolicyVersion(ifindex uint32) error {
 	}
 	defer m.Close()
 
-	var meta mvmMetadata
-	if err := m.Lookup(&ifindex, &meta); err != nil {
-		return fmt.Errorf("map.Lookup failed: %w, name: %s", err, MapNameIfindexToMVMMetadata)
-	}
-	meta.PolicyVersion++
-	if err := m.Update(&ifindex, &meta, ebpf.UpdateAny); err != nil {
-		return fmt.Errorf("map.Update failed: %w, name: %s", err, MapNameIfindexToMVMMetadata)
-	}
-	return nil
+	return updateGeneration(m, ifindex, func(meta *mvmMetadata) {
+		meta.PolicyVersion++
+	})
 }
 
-// applyNetPolicy configures egress network policy for the given ifindex
-// based on MVMOptions.
-//
-// Rules:
-//   - AllowOut IP/CIDR targets are inserted into allow_out_v3 inner map.
-//   - L7AllowOut IP/CIDR targets are inserted into allow_out_v3 with the L7 flag.
-//   - AllowOut domain targets are inserted into dns_allow_v2 inner map.
-//   - L7AllowOut domain targets are inserted into dns_allow_v2 with the L7 flag.
-//   - Default private/link-local DenyOut ranges are always part of the
-//     effective deny set, so a plan that names none still keeps them.
-//   - AllowInternetAccess=false: DenyOut is set to "0.0.0.0/0" (deny all).
-//
-// This is the sandbox-create path. It differs from UpdateTAPDevicePolicy only
-// in that it does not bump the policy generation: there are no established
-// flows to re-judge yet.
 func applyNetPolicy(ifindex uint32, opts MVMOptions) error {
-	return applyPolicyPlan(ifindex, opts)
+	return applyPolicyPlan(ifindex, opts, false)
 }
 
-// replaceNetPolicy replaces all configured egress policy for an ifindex. Used
-// by TAP upsert/recovery paths so policy entries the control plane dropped do
-// not survive a Cubelet restart.
-//
-// Identical to applyNetPolicy now that the manager owns the desired state: the
-// diff removes whatever the new plan no longer names, which is what the old
-// flush-then-refill was for — without its window of blanked policy.
 func replaceNetPolicy(ifindex uint32, opts MVMOptions) error {
-	return applyPolicyPlan(ifindex, opts)
+	return applyPolicyPlan(ifindex, opts, false)
 }

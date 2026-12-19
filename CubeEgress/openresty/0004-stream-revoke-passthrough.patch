@@ -1,0 +1,41 @@
+Subject: [PATCH] stream-lua: post a close event for a revoked proxy session
+
+Only retain a worker-local connection slot and its generation in Lua. Never
+retain request pointers or descriptors in a timer. Posting rather than
+calling finalize directly lets the proxy release upstream and run log phase
+on its own stack, including when both sides of the tunnel are idle.
+
+--- a/bundle/ngx_stream_lua-0.0.19rc3/src/ngx_stream_lua_request.c
++++ b/bundle/ngx_stream_lua-0.0.19rc3/src/ngx_stream_lua_request.c
+@@ -16,2 +16,31 @@
++int
++ngx_stream_lua_ffi_cube_slot(ngx_stream_lua_request_t *r)
++{
++    return (int) (r->connection - ngx_cycle->connections);
++}
++
++
++int
++ngx_stream_lua_ffi_cube_revoke(unsigned int slot, unsigned long number)
++{
++    ngx_connection_t  *c;
++
++    if (slot >= ngx_cycle->connection_n) {
++        return NGX_ERROR;
++    }
++
++    c = &ngx_cycle->connections[slot];
++    if (c->fd == (ngx_socket_t) -1 || c->number != number
++        || c->destroyed || c->read->closed)
++    {
++        return NGX_DECLINED;
++    }
++
++    c->close = 1;
++    ngx_post_event(c->read, &ngx_posted_events);
++    return NGX_OK;
++}
++
++
+ static ngx_int_t ngx_stream_lua_set_write_handler(ngx_stream_lua_request_t *r);
+ static void ngx_stream_lua_writer(ngx_stream_lua_request_t *r);

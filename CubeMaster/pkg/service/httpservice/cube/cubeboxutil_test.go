@@ -138,6 +138,85 @@ func TestMergeEgressRulesSkipsNilEntries(t *testing.T) {
 	}
 }
 
+func TestApplyTemplateNetworkRulesPreserveIPPolicy(t *testing.T) {
+	off, on := false, true
+	for _, tt := range []struct {
+		name       string
+		template   *types.CubeNetworkConfig
+		override   *bool
+		wantAccess *bool
+	}{
+		{"no template policy", nil, nil, nil},
+		{"open template", &types.CubeNetworkConfig{AllowInternetAccess: &on}, nil, &on},
+		{"inherit disabled access", &types.CubeNetworkConfig{AllowInternetAccess: &off}, nil, &off},
+		{"override disabled access", &types.CubeNetworkConfig{AllowInternetAccess: &off}, &on, &on},
+		{"inherit deny CIDR", &types.CubeNetworkConfig{DenyOut: []string{"0.0.0.0/0"}}, &on, &on},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			template := &types.CreateCubeSandboxReq{CubeNetworkConfig: tt.template}
+			request := &types.CreateCubeSandboxReq{CubeNetworkConfig: &types.CubeNetworkConfig{
+				AllowInternetAccess: tt.override,
+				Rules:               []*types.EgressRule{{Name: "request"}},
+			}}
+			if err := applyTemplateNetwork(template, request); err != nil {
+				t.Fatal(err)
+			}
+			var wantDeny []string
+			if tt.template != nil {
+				wantDeny = tt.template.DenyOut
+			}
+			got := request.CubeNetworkConfig
+			if !reflect.DeepEqual(got.AllowInternetAccess, tt.wantAccess) || !reflect.DeepEqual(got.DenyOut, wantDeny) {
+				t.Fatalf("unexpected effective IP policy: %+v", got)
+			}
+		})
+	}
+}
+
+func TestApplyTemplateNetworkValidatesEffectivePolicy(t *testing.T) {
+	off, on, port := false, true, 8443
+	template := &types.CreateCubeSandboxReq{CubeNetworkConfig: &types.CubeNetworkConfig{
+		AllowInternetAccess: &off,
+		AllowOut:            []string{"*.example.com:8443:https"},
+		Rules:               []*types.EgressRule{{Name: "template"}},
+	}}
+	request := &types.CreateCubeSandboxReq{CubeNetworkConfig: &types.CubeNetworkConfig{
+		Rules: []*types.EgressRule{{Name: "request", Match: &types.EgressRuleMatch{
+			Host: strPtr("api.example.com"), Scheme: strPtr("http"), Port: &port,
+		}}},
+	}}
+	if err := applyTemplateNetwork(template, request); err == nil || !strings.Contains(err.Error(), "conflicting L7 schemes") {
+		t.Fatalf("expected inherited port conflict, got %v", err)
+	}
+	request.CubeNetworkConfig.Rules[0].Match.Scheme = strPtr("https")
+	template.CubeNetworkConfig.Rules[0].Match = &types.EgressRuleMatch{
+		Host: strPtr("198.51.100.1/32:443"), Scheme: strPtr("https"),
+	}
+	if err := applyTemplateNetwork(template, request); err == nil || !strings.Contains(err.Error(), "match.host") {
+		t.Fatalf("expected inherited HTTPS IP host to be rejected, got %v", err)
+	}
+	template.CubeNetworkConfig.Rules[0].Match = &types.EgressRuleMatch{SNI: strPtr("*.example.com")}
+	request.CubeNetworkConfig.AllowInternetAccess = &on
+	if err := applyTemplateNetwork(template, request); err == nil || !strings.Contains(err.Error(), "deny_out") {
+		t.Fatalf("expected loss of deny-all to be rejected, got %v", err)
+	}
+	request.CubeNetworkConfig.AllowInternetAccess = nil
+	request.CubeNetworkConfig.Rules[0].Name = "template"
+	if err := applyTemplateNetwork(template, request); err == nil || !strings.Contains(err.Error(), "name duplicates") {
+		t.Fatalf("expected duplicate name after merge, got %v", err)
+	}
+	if len(request.CubeNetworkConfig.Rules) != 1 {
+		t.Fatal("invalid merge changed the request")
+	}
+	request.CubeNetworkConfig.Rules[0].Name = "request"
+	if err := applyTemplateNetwork(template, request); err != nil {
+		t.Fatalf("same-scheme overlap with inherited deny-all: %v", err)
+	}
+	if rules := request.CubeNetworkConfig.Rules; len(rules) != 2 || rules[0].Name != "request" || rules[1].Name != "template" {
+		t.Fatalf("unexpected rule order: %+v", rules)
+	}
+}
+
 func TestMergeCubeNetworkConfigsMergesRulesWithoutAliasingTemplate(t *testing.T) {
 	templateAllow := false
 	requestAllow := true

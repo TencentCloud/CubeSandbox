@@ -191,7 +191,10 @@ One-click does not create an extra global `configs/` layer on the target machine
   - `cubelet_conf.default_timeout_insec`: cluster default sandbox idle TTL when the client omits `timeout`; unset or `<= 0` means **no cluster-wide idle timeout** (shipped default `-1`). See [lifecycle — Operational Notes](../../docs/guide/lifecycle.md#cluster-default-idle-timeout-default_timeout_insec).
 - `Cubelet/config/` → `Cubelet/config/`
 - `Cubelet/dynamicconf/` → `Cubelet/dynamicconf/`
-- `CUBE_L7_MARK_{HTTP,HTTPS,MASK}` (env) → `/etc/cubeegress/l7-marks.conf` — the L7 egress skb->mark values shared by Cubelet's embedded network runtime eBPF dataplane (which stamps `skb->mark`) and the `cube-egress-iptables-init` TPROXY rules (which match it). Both read the same file, and both validate the values (`HTTP != HTTPS`, bits confined to the mask). See `env.example` for the shipped defaults and how to override them.
+- `CUBE_L7_MARK_{HTTP,HTTPS,MASK}` → `/etc/cubeegress/l7-marks.conf` — Cubelet and TPROXY share two distinct marks within the mask. HTTP uses `8080`. For HTTPS, the stream listener on `8443` uses SNI to choose between passthrough and internal MITM (`127.0.0.1:18443`).
+- `CUBE_SANDBOX_NETWORK_CIDR` sets the network for Cubelet, CubeEgress and TPROXY. CubeEgress connects to the sandbox connection's original destination IP without resolving the hostname again.
+- CubeEgress startup and quickcheck use `GET /admin/v1/ready` on `127.0.0.1:${CUBE_EGRESS_ADMIN_PORT:-9091}`. It returns `503` until both HTTP and stream policies are ready. `/admin/v1/health` checks liveness only. Upgrade the CubeEgress image with the scripts; older images lack `/ready`.
+- HTTP and stream synchronize via `/var/run/openresty/stream-sync/policy.sock` on the container's private tmpfs. Sync no longer binds `9092`. If you use `9092` for the admin API, ensure Prometheus is not listening on the same address.
 - `CubeAPI/bin/cube-api` → `/usr/local/services/cubetoolbox/CubeAPI/bin/cube-api`
 - `support/` → `/usr/local/services/cubetoolbox/support/`
 - `cubeproxy/` → `/usr/local/services/cubetoolbox/cubeproxy/`

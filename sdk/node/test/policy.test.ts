@@ -15,6 +15,88 @@ import {
 } from "../src/policy.js";
 
 describe("serializeRule", () => {
+  it.each([
+    { host: "example.com:80", scheme: " HTTP " },
+    { host: "*.example.com:443", scheme: "https" },
+    { host: "198.51.100.1:8080", scheme: " Http ", port: 8080 },
+  ])("accepts a matching host port in %o", (match) => {
+    const wire = serializeRule({ name: "ok", match: match as Rule["match"], action: { allow: true } });
+    expect(wire.match).toMatchObject({ host: match.host, scheme: match.scheme.trim().toLowerCase() });
+  });
+
+  it.each([
+    { host: "example.com:80" },
+    { host: "example.com:80", scheme: "https" },
+    { host: "example.com:443", scheme: "https", port: 8443 },
+    { host: "example.com:080", scheme: "http" },
+    { host: "example.com:http", scheme: "http" },
+    { host: "example.com:", scheme: "http" },
+    { host: "[::1]:443", scheme: "https" },
+    { host: ":80", scheme: "http" },
+  ])("rejects an invalid or ambiguous host port in %o", (match) => {
+    expect(() =>
+      serializeRule({ name: "bad", match: match as Rule["match"], action: { allow: true } }),
+    ).toThrow("match.host port");
+  });
+
+  it.each([
+    { host: "0.0.0.0" },
+    { host: "0.0.0.0/32" },
+    { host: "0.0.0.0:80" },
+    { host: "[0.0.0.0]:80" },
+    { sni: "0.0.0.0" },
+    { sni: "0.0.0.0." },
+  ])("rejects the unspecified address in %o", (match) => {
+    expect(() => serializeRule({ name: "bad", match, action: { allow: false } })).toThrow(
+      "0.0.0.0",
+    );
+  });
+
+  it.each([
+    { host: "0.0.0.0/0" },
+    { sni: "0.0.0.0/0" },
+    { host: "198.51.100.0/24" },
+    { sni: "198.51.100.0/31" },
+    { host: "198.51.100.0/24:443", scheme: "https" as const },
+  ])("rejects a subnet in %o", (match) => {
+    expect(() => serializeRule({ name: "bad", match, action: { allow: true } })).toThrow("/32");
+  });
+
+  it.each([
+    { host: "198.51.100.1" },
+    { host: "198.51.100.1/32" },
+    { host: "198.51.100.1", scheme: "HTTPS" },
+    { host: "198.51.100.1:8443", scheme: "https", port: 8443 },
+    { host: "198.51.100.1/32:443", scheme: "https" },
+    { sni: "198.51.100.1" },
+    { sni: "198.51.100.1/32", scheme: "https" },
+    { sni: "2001:db8::1" },
+    { sni: "" },
+    { sni: "", scheme: "http" },
+    { sni: "", scheme: "https" },
+    { sni: "  " },
+    { sni: "example.com", scheme: " HTTP " },
+    { sni: "*", scheme: "http" },
+  ])("rejects an invalid host or SNI for the scheme in %o", (match) => {
+    expect(() =>
+      serializeRule({ name: "bad", match: match as Rule["match"], action: { allow: true } }),
+    ).toThrow(/match\.(host|sni)/);
+  });
+
+  it.each([
+    {},
+    { scheme: "https" as const },
+    { host: "198.51.100.1", scheme: "http" as const },
+    { host: "198.51.100.1/32", scheme: "http" as const },
+    { host: "198.51.100.1/32:80", scheme: "http" as const },
+    { host: "*" },
+    { sni: "example.com" },
+    { sni: "*.example.com" },
+    { sni: "*" },
+  ])("preserves a valid rule match in %o", (match) => {
+    expect(serializeRule({ name: "ok", match, action: { allow: true } }).match).toEqual(match);
+  });
+
   it("drops undefined match fields and always includes allow", () => {
     const wire = serializeRule({
       name: "r1",
@@ -294,6 +376,15 @@ describe("normalizeRulesArg", () => {
 });
 
 describe("validateAllowOutDomainsRequireDenyAll", () => {
+  it("does not reject wider networks or zero denyOut entries", () => {
+    expect(() =>
+      validateAllowOutDomainsRequireDenyAll(
+        ["0.0.0.0/0", "0.0.0.0/31", "198.51.100.0/24"],
+        ["0.0.0.0", "0.0.0.0/32", "203.0.113.0/24"],
+      ),
+    ).not.toThrow();
+  });
+
   it("throws ApiError(400) when a domain is allowed without deny-all", () => {
     let thrown: unknown;
     try {
@@ -341,7 +432,7 @@ describe("port-scoped allowOut targets", () => {
     expect(() => validateAllowOutDomainsRequireDenyAll([target])).not.toThrow();
   });
 
-  it.each(["imap.qq.com:993:tcp", "*.qq.com:465:tcp", "IMAP.QQ.com.:icmp"])(
+  it.each(["api.example.com:8443:https", "*.example.com:9443:https", "API.Example.com.:8080:HTTP"])(
     "treats domain target %s as a domain that needs deny-all",
     (target) => {
       expect(() => validateAllowOutDomainsRequireDenyAll([target])).toThrow(/must disable public/);
@@ -351,6 +442,11 @@ describe("port-scoped allowOut targets", () => {
   );
 
   it.each([
+    "0.0.0.0",
+    " 0.0.0.0/32 ",
+    "0.0.0.0:443:tcp",
+    "0.0.0.0/32:53:udp",
+    "0.0.0.0:icmp",
     "1.2.3.4:993",
     "1.2.3.4:tcp",
     "1.2.3.4:0:tcp",
@@ -362,6 +458,7 @@ describe("port-scoped allowOut targets", () => {
     "1.2.3.4:993:icmp",
     "1.2.3.4:icmp:8",
     "1.2.3.4:993:sctp",
+    "1.2.3.4:443:https",
     "1.2.3.4:993:tcp:x",
     "10.0.0.0/24:993:tcp",
     "1.2.3.4/31:993:tcp",
@@ -372,8 +469,11 @@ describe("port-scoped allowOut targets", () => {
     "1.2.3.4/032:icmp",
     ":993:tcp",
     "999.1.1.1:53:udp",
-    "a b.com:53:udp",
-    "api.*.example.com:53:udp",
+    "a b.com:8443:https",
+    "api.*.example.com:8443:https",
+    "imap.qq.com:993:tcp",
+    "dns.example.com:53:udp",
+    "example.com:icmp",
   ])("rejects %s with ApiError(400)", (target) => {
     let thrown: unknown;
     try {

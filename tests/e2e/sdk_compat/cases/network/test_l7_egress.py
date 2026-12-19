@@ -5,18 +5,23 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
-import re
 
 import pytest
 from framework.assertions import assert_command_ok
-from framework.capabilities import NETWORK_L7_EGRESS
+from framework.capabilities import NETWORK_DYNAMIC_UPDATE, NETWORK_L7_EGRESS, NETWORK_PORT_SCOPED
 from framework.l7_egress import (
     L7_ATTEMPTS,
     L7_HTTP_TIMEOUT,
+    MITM_CA_CN,
+    assert_http_blocked,
     http_json_command,
+    is_mitm_ca_issuer,
     l7_command_timeout,
+    raw_https_request_command,
+    tls_issuer_command,
 )
 
 HTTPBUN_HOST = os.environ.get("SDK_E2E_L7_ECHO_HOST", "httpbun.com")
@@ -25,12 +30,6 @@ INJECT_HEADER = os.environ.get("SDK_E2E_L7_INJECT_HEADER", "X-Cube-E2E-Inject")
 INJECT_SECRET = os.environ.get(
     "SDK_E2E_L7_INJECT_SECRET", "e2e-inject-secret-not-a-real-key"
 )
-# CubeEgress MITM CA CN. The authoritative value (one-click prepare and the
-# k8s chart, deploy/.../cube-egress-prepare.sh + chart values caCommonName) is
-# "CubeSandbox Egress MITM CA". Override with SDK_E2E_L7_MITM_CA_CN if a
-# deployment customized it. A regex fallback in the test also tolerates
-# "Cube Sandbox Egress"-style spacing variants.
-MITM_CA_CN = os.environ.get("SDK_E2E_L7_MITM_CA_CN", "CubeSandbox Egress MITM CA")
 pytestmark = [
     pytest.mark.e2e,
     pytest.mark.sdk_compat,
@@ -101,49 +100,7 @@ def _header_ci(headers: dict[str, str], name: str) -> str | None:
 def _tls_issuer_command(
     host: str, timeout: int = 15, attempts: int = L7_ATTEMPTS
 ) -> str:
-    return (
-        "python3 - <<'PY'\n"
-        "import shutil, socket, ssl, subprocess, tempfile, time\n"
-        f"host = {host!r}\n"
-        f"timeout = {timeout!r}\n"
-        f"attempts = {attempts!r}\n"
-        "if shutil.which('openssl') is None:\n"
-        "    print('ISSUER:ERROR:openssl_not_found')\n"
-        "    raise SystemExit(0)\n"
-        "ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)\n"
-        "ctx.check_hostname = False\n"
-        "ctx.verify_mode = ssl.CERT_NONE\n"
-        "der = None\n"
-        "last = None\n"
-        # Retry transient connect/handshake failures (timeout / temp DNS) with
-        # backoff; the public echo endpoint can be slow or rate-limit.
-        "for attempt in range(attempts):\n"
-        "    try:\n"
-        "        with socket.create_connection((host, 443), timeout=timeout) as sock:\n"
-        "            with ctx.wrap_socket(sock, server_hostname=host) as ssock:\n"
-        "                der = ssock.getpeercert(binary_form=True)\n"
-        "        break\n"
-        "    except Exception as exc:\n"
-        "        last = exc\n"
-        "        if attempt + 1 < attempts:\n"
-        "            time.sleep(min(2 ** attempt, 5))\n"
-        "if not der:\n"
-        "    print(f'ISSUER:ERROR:connect_failed:{type(last).__name__}:{last}')\n"
-        "    raise SystemExit(0)\n"
-        "try:\n"
-        "    with tempfile.NamedTemporaryFile() as tmp:\n"
-        "        tmp.write(der)\n"
-        "        tmp.flush()\n"
-        "        out = subprocess.check_output(\n"
-        "            ['openssl', 'x509', '-inform', 'DER', '-in', tmp.name, '-noout', '-issuer'],\n"
-        "            text=True,\n"
-        "        )\n"
-        "except Exception as exc:\n"
-        "    print(f'ISSUER:ERROR:openssl_failed:{type(exc).__name__}:{exc}')\n"
-        "    raise SystemExit(0)\n"
-        "print('ISSUER:' + out.strip())\n"
-        "PY"
-    )
+    return tls_issuer_command(host, port=443, timeout=timeout, attempts=attempts)
 
 
 @pytest.mark.sandbox_create_options(
@@ -261,6 +218,67 @@ def test_l7_first_match_wins(sdk_sandbox, sdk_e2e_config):
 @pytest.mark.sandbox_create_options(
     allow_internet_access=False,
     network={
+        "allow_out": [HTTPBUN_HOST],
+        "rules": [
+            _https_rule("deny_get_first", host="*", allow=False, path="/get"),
+            _https_rule("allow_get_later", host=HTTPBUN_HOST, allow=True, path="/get"),
+            _https_rule("allow_headers", host=HTTPBUN_HOST, allow=True, path="/headers"),
+        ],
+    },
+)
+def test_domain_tie_selects_ordered_rules_without_fallback(sdk_sandbox, sdk_e2e_config):
+    """An exact tie selects the entire rules list, before matching HTTP paths."""
+    timeout = l7_command_timeout(sdk_e2e_config.command_timeout)
+    for path, expected in [("/headers", 200), ("/get", 403), ("/anything", 403)]:
+        # /get still hits the earlier catch-all. /anything misses every rule
+        # and must not fall back to the matching domain grant.
+        result = sdk_sandbox.run_command(
+            http_json_command(f"https://{HTTPBUN_HOST}{path}"), timeout=timeout
+        )
+        status, body = _parse_status_and_body(result)
+        assert status == expected, f"{path}: got {status}, body={body[:200]!r}"
+
+
+@pytest.mark.requires_capability(NETWORK_DYNAMIC_UPDATE)
+@pytest.mark.requires_capability(NETWORK_PORT_SCOPED)
+def test_unrelated_sni_uses_sandbox_ip_policy_on_same_port(sdk_sandbox, sdk_e2e_config):
+    """On steered :443, an unrelated SNI follows default allow, IP deny, then TCP allow."""
+    timeout = l7_command_timeout(sdk_e2e_config.command_timeout)
+    # A full replacement removes any template-level default deny or IP grants.
+    rules = [_https_rule("deny_other", host=OTHER_HOST, allow=False)]
+    sdk_sandbox.update_network(network={"rules": rules})
+    # Pin the original destination across replacements, even for multi-address hosts.
+    resolved = sdk_sandbox.run_command(
+        f"python3 - <<'PY'\nimport socket\nprint(socket.gethostbyname({HTTPBUN_HOST!r}))\nPY",
+        timeout=sdk_e2e_config.command_timeout,
+    )
+    assert_command_ok(resolved)
+    ip = ipaddress.IPv4Address(resolved.stdout.strip())
+    assert ip.is_global, f"{HTTPBUN_HOST} must resolve to a public IPv4 address, got {ip}"
+
+    def assert_passthrough():
+        result = sdk_sandbox.run_command(
+            tls_issuer_command(str(ip), sni=HTTPBUN_HOST), timeout=timeout
+        )
+        assert_command_ok(result)
+        issuer = result.stdout.strip()
+        assert issuer.startswith("ISSUER:") and not issuer.startswith("ISSUER:ERROR:"), issuer
+        assert not is_mitm_ca_issuer(issuer), issuer
+
+    assert_passthrough()
+    policy = {"rules": rules, "deny_out": [f"{ip}/32"]}
+    sdk_sandbox.update_network(network=policy)
+    request = raw_https_request_command(str(ip), sni=HTTPBUN_HOST, host_header=HTTPBUN_HOST)
+    assert_http_blocked(sdk_sandbox.run_command(request, timeout=timeout), f"{ip}/32 denied")
+
+    sdk_sandbox.update_network(network={**policy, "allow_out": [f"{ip}:443:tcp"]})
+    assert_passthrough()
+    without_sni = raw_https_request_command(str(ip), host_header=HTTPBUN_HOST)
+    assert_http_blocked(sdk_sandbox.run_command(without_sni, timeout=timeout), "missing SNI")
+
+
+@pytest.mark.sandbox_create_options(
+    network={
         "rules": [
             _https_rule(
                 "allow_headers_only",
@@ -280,7 +298,7 @@ def test_l7_first_match_wins(sdk_sandbox, sdk_e2e_config):
     },
 )
 def test_l7_deny_and_unmatched_are_blocked(sdk_sandbox, sdk_e2e_config):
-    """Explicit deny and no-rule-match both return HTTP 403."""
+    """Explicit deny and path misses still return HTTP 403 with public egress open."""
     ok = sdk_sandbox.run_command(
         http_json_command(
             f"https://{HTTPBUN_HOST}/headers",
@@ -350,10 +368,7 @@ def test_l7_tls_mitm_issuer_is_cube_egress_ca(sdk_sandbox, sdk_e2e_config):
         f"stdout={result.stdout!r} stderr={result.stderr!r}"
     )
     # Accept the configured CN, or any CubeEgress-style CA subject.
-    mitm_ok = MITM_CA_CN in issuer or bool(
-        re.search(r"Cube\s*Sandbox\s+Egress", issuer, re.IGNORECASE)
-    )
-    assert mitm_ok, (
+    assert is_mitm_ca_issuer(issuer, MITM_CA_CN), (
         f"peer certificate issuer should be CubeEgress MITM CA "
         f"(want substring {MITM_CA_CN!r}); got {issuer!r}"
     )
@@ -380,7 +395,7 @@ def test_l7_tls_mitm_issuer_is_cube_egress_ca(sdk_sandbox, sdk_e2e_config):
     },
 )
 def test_l7_sni_host_match_allow_and_deny(sdk_sandbox, sdk_e2e_config):
-    """match.sni/host allow one destination and deny another."""
+    """match.sni/host allow one destination and reject another at TLS precheck or 403."""
     allowed = sdk_sandbox.run_command(
         http_json_command(
             f"https://{HTTPBUN_HOST}/headers",
@@ -394,13 +409,156 @@ def test_l7_sni_host_match_allow_and_deny(sdk_sandbox, sdk_e2e_config):
     )
 
     denied = sdk_sandbox.run_command(
-        http_json_command(
-            f"https://{OTHER_HOST}/",
+        raw_https_request_command(OTHER_HOST, sni=OTHER_HOST, host_header=OTHER_HOST),
+        timeout=l7_command_timeout(sdk_e2e_config.command_timeout, attempts=1),
+    )
+    assert_http_blocked(denied, f"https://{OTHER_HOST}/")
+
+
+@pytest.mark.sandbox_create_options(
+    allow_internet_access=False,
+    network={
+        "rules": [
+            _https_rule("allow_httpbun", host=HTTPBUN_HOST, allow=True),
+            _https_rule("allow_other", host=OTHER_HOST, allow=True),
+        ],
+    },
+)
+def test_l7_https_host_sni_mismatch_returns_403(sdk_sandbox, sdk_e2e_config):
+    """HTTPS Host != SNI must be hard-denied (403) even when both domains are allowed."""
+    matched = sdk_sandbox.run_command(
+        raw_https_request_command(
+            HTTPBUN_HOST,
+            443,
+            sni=HTTPBUN_HOST,
+            host_header=HTTPBUN_HOST,
+            raw_target="/headers",
             timeout=L7_HTTP_TIMEOUT,
         ),
-        timeout=l7_command_timeout(sdk_e2e_config.command_timeout),
+        timeout=l7_command_timeout(sdk_e2e_config.command_timeout, attempts=1),
     )
-    status, body = _parse_status_and_body(denied)
+    status, body = _parse_status_and_body(matched)
+    assert status == 200, (
+        f"matching SNI/Host should succeed; status={status} body={body[:200]!r}"
+    )
+
+    mismatched = sdk_sandbox.run_command(
+        raw_https_request_command(
+            HTTPBUN_HOST,
+            443,
+            sni=HTTPBUN_HOST,
+            host_header=OTHER_HOST,
+            raw_target="/headers",
+            timeout=L7_HTTP_TIMEOUT,
+        ),
+        timeout=l7_command_timeout(sdk_e2e_config.command_timeout, attempts=1),
+    )
+    status, body = _parse_status_and_body(mismatched)
     assert status == 403, (
-        f"{OTHER_HOST} should match deny rule; status={status} body={body[:200]!r}"
+        f"HTTPS Host != SNI must return 403; status={status} body={body[:200]!r}"
     )
+
+
+@pytest.mark.sandbox_create_options(
+    allow_internet_access=False,
+    network={
+        "rules": [
+            _https_rule("deny_other_host", host=OTHER_HOST, allow=False),
+            _https_rule(
+                "allow_httpbun_headers_only",
+                host=HTTPBUN_HOST,
+                allow=True,
+                path="/headers",
+                method=["GET"],
+            ),
+        ],
+    },
+)
+def test_l7_trailing_dot_and_exact_path(sdk_sandbox, sdk_e2e_config):
+    """Match the normalized path exactly, independently of the query string."""
+    # Baseline allowed request succeeds (including benign query string).
+    ok = sdk_sandbox.run_command(
+        raw_https_request_command(
+            HTTPBUN_HOST,
+            443,
+            sni=HTTPBUN_HOST,
+            host_header=HTTPBUN_HOST,
+            raw_target="/headers?ok=1",
+            timeout=L7_HTTP_TIMEOUT,
+        ),
+        timeout=l7_command_timeout(sdk_e2e_config.command_timeout, attempts=1),
+    )
+    status, body = _parse_status_and_body(ok)
+    assert status == 200, (
+        f"clean /headers?ok=1 should succeed; status={status} body={body[:200]!r}"
+    )
+
+    # Trailing-dot FQDN against denied domain must still be blocked.
+    denied_dot = sdk_sandbox.run_command(
+        raw_https_request_command(
+            OTHER_HOST,
+            443,
+            sni=f"{OTHER_HOST}.",
+            host_header=f"{OTHER_HOST}.",
+            raw_target="/",
+            timeout=L7_HTTP_TIMEOUT,
+        ),
+        timeout=l7_command_timeout(sdk_e2e_config.command_timeout, attempts=1),
+    )
+    assert_http_blocked(denied_dot, f"trailing-dot {OTHER_HOST}.")
+
+    # Use valid SNI: Python's IDNA encoder rejects a double dot before TLS.
+    # The HTTP Host rejection must come from the proxy.
+    double_dot = sdk_sandbox.run_command(
+        raw_https_request_command(
+            HTTPBUN_HOST,
+            443,
+            sni=HTTPBUN_HOST,
+            host_header=f"{HTTPBUN_HOST}..",
+            raw_target="/headers",
+            timeout=L7_HTTP_TIMEOUT,
+        ),
+        timeout=l7_command_timeout(sdk_e2e_config.command_timeout, attempts=1),
+    )
+    status, body = _parse_status_and_body(double_dot)
+    assert status in (400, 403), f"invalid Host: status={status} body={body[:200]!r}"
+
+    # These normalized paths differ from /headers. Repeated slashes alone
+    # are not a separate denial condition under ngx.var.uri matching.
+    for target in (
+        "/headers/../anything",
+        "/headers%2f..%2fanything",
+        "/headers;bypass",
+        "//anything",
+    ):
+        res = sdk_sandbox.run_command(
+            raw_https_request_command(
+                HTTPBUN_HOST,
+                443,
+                sni=HTTPBUN_HOST,
+                host_header=HTTPBUN_HOST,
+                raw_target=target,
+                timeout=L7_HTTP_TIMEOUT,
+            ),
+            timeout=l7_command_timeout(sdk_e2e_config.command_timeout, attempts=1),
+        )
+        status, body = _parse_status_and_body(res)
+        assert status == 403, (
+            f"{target!r} must not match the exact /headers rule; "
+            f"status={status} body={body[:200]!r}"
+        )
+
+
+@pytest.mark.sandbox_create_options(
+    allow_internet_access=False,
+    network={"rules": [_https_rule("prefix", host=HTTPBUN_HOST, allow=True, path="/head*")]},
+)
+def test_l7_path_prefix_matches_only_matching_paths(sdk_sandbox, sdk_e2e_config):
+    """A trailing star is a string prefix, not a path segment boundary."""
+    for path, expected in [("/headers", 200), ("/get", 403)]:
+        result = sdk_sandbox.run_command(
+            http_json_command(f"https://{HTTPBUN_HOST}{path}"),
+            timeout=l7_command_timeout(sdk_e2e_config.command_timeout),
+        )
+        status, body = _parse_status_and_body(result)
+        assert status == expected, f"{path}: got {status}, body={body[:200]!r}"

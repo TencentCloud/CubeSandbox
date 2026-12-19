@@ -11,6 +11,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/tencentcloud/CubeSandbox/Cubelet/network/runtime/cubeegress"
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 )
 
@@ -255,7 +256,12 @@ func (s *NetworkController) cleanupTapForReuse(ctx context.Context, state *manag
 	if err := s.cleanupCubeVSTapMetadata(state.TapIfIndex, net.ParseIP(state.SandboxIP).To4()); err != nil {
 		return err
 	}
-	if err := s.cleanupEgressForReuse(ctx, &state.persistedState, state.legacyStatePath != "" || stateKind == ""); err != nil {
+	egressState := &state.persistedState
+	if stateKind == "" && state.legacyStatePath == "" {
+		// A pool reservation identifies the cleaner, not the former policy owner.
+		egressState = &persistedState{SandboxIP: state.SandboxIP}
+	}
+	if err := s.cleanupEgressForReuse(ctx, egressState, state.legacyStatePath != ""); err != nil {
 		return err
 	}
 	s.recordCleanStep("runtime_cleaned")
@@ -320,17 +326,77 @@ func (s *NetworkController) cleanupTapForReuse(ctx context.Context, state *manag
 // and legacy/no-state records as cleanup barriers. Otherwise an IP could be
 // returned to the allocator while CubeEgress still holds the previous
 // sandbox's secrets or policy.
-func (s *NetworkController) cleanupEgressForReuse(ctx context.Context, state *persistedState, unknownPolicyState bool) error {
+func (s *NetworkController) cleanupEgressForReuse(ctx context.Context, state *persistedState, legacy bool) error {
 	if state == nil {
 		return nil
 	}
 	if s.cubeEgressAdapter == nil || !s.cubeEgressAdapter.Configured() {
 		return nil
 	}
-	if !unknownPolicyState && toEgressInput(state.CubeNetworkConfig) == nil {
+	if state.SandboxID != "" && !legacy && !state.EgressDelete {
+		// An unparseable legacy config is not proof that the proxy is empty.
+		if in, err := toEgressInput(state.CubeNetworkConfig); err == nil && in == nil {
+			return nil
+		}
+	}
+	if state.PolicyRevision != 0 {
+		// A durable revision must never be advanced to delete a newer lifecycle.
+		return s.deleteEgressForState(ctx, state)
+	}
+
+	// The caller holds the Cleaning TAP or a verified state-only reservation.
+	// A GET checks both replicas, so 404 already confirms absence. Never
+	// reuse a discovered revision across retries after a partial delete.
+	ip := state.SandboxIP
+	status, err := s.cubeEgressAdapter.GetPolicy(ctx, ip)
+	if cubeegress.IsNotFound(err) {
 		return nil
 	}
-	return s.deleteEgressForState(ctx, state.SandboxID, state.SandboxIP)
+	if err != nil {
+		return fmt.Errorf("read residual CubeEgress policy for %s: %w", ip, err)
+	}
+	version, err := residualPolicyVersion(status, state.SandboxID)
+	if err != nil {
+		return fmt.Errorf("cannot clean CubeEgress policy for %s: %w", ip, err)
+	}
+	if err := s.checkEgressCleanupOwner(ip, version.PolicyID); err != nil {
+		return err
+	}
+	return s.deleteEgressPolicy(ctx, ip, version)
+}
+
+// One replica may already be absent. For a common owner, DELETE fences
+// revisions up to and including the supplied revision on both replicas.
+func residualPolicyVersion(status cubeegress.PolicyStatus, expectedOwner string) (cubeegress.PolicyVersion, error) {
+	var version cubeegress.PolicyVersion
+	for _, replica := range status.Replicas() {
+		if replica == (cubeegress.PolicyVersion{}) {
+			continue
+		}
+		if replica.PolicyID == "" || replica.Revision > maxPolicyRevision {
+			return version, fmt.Errorf("invalid replica owner or revision")
+		}
+		if version.PolicyID != "" && version.PolicyID != replica.PolicyID {
+			return version, fmt.Errorf("conflicting HTTP and stream owners %q and %q", version.PolicyID, replica.PolicyID)
+		}
+		version.PolicyID = replica.PolicyID
+		version.Revision = max(version.Revision, replica.Revision)
+	}
+	if version.PolicyID == "" || (expectedOwner != "" && version.PolicyID != expectedOwner) {
+		return version, fmt.Errorf("unexpected policy owner %q, expected %q", version.PolicyID, expectedOwner)
+	}
+	return version, nil
+}
+
+func (s *NetworkController) checkEgressCleanupOwner(ip, owner string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, active := range s.states {
+		if id == owner || active.SandboxIP == ip {
+			return fmt.Errorf("refusing CubeEgress cleanup for %s owner %q: active sandbox %q", ip, owner, id)
+		}
+	}
+	return nil
 }
 
 // startMaintenanceLoop periodically retries each durable cleanup exactly once.
@@ -506,6 +572,9 @@ func copyCleanupRecordIntoManagedState(state *managedState, record *StateRecord)
 	state.Routes = append([]Route(nil), record.State.Routes...)
 	state.ARPNeighbors = append([]ARPNeighbor(nil), record.State.ARPNeighbors...)
 	state.CubeNetworkConfig = cloneCubeNetworkConfig(record.State.CubeNetworkConfig)
+	state.PolicyRevision = record.State.PolicyRevision
+	state.PolicyDigest = record.State.PolicyDigest
+	state.EgressDelete = record.State.EgressDelete
 	state.PersistMetadata = cloneStringMap(record.State.PersistMetadata)
 	state.legacyStatePath = ""
 	state.legacyStateFingerprint = ""

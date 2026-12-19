@@ -45,12 +45,12 @@ all: build
 build:
 	$(call msg,BUILD IMAGE $(IMAGE_LOCAL):$(IMAGE_TAG)-$(ARCH))
 	$(Q)docker build --rm $(QUIET) --network host			\
-		--platform linux/$(ARCH)				\
+		--target runtime --platform linux/$(ARCH)				\
 		--build-arg OPENRESTY_VERSION=$(OPENRESTY_VERSION)	\
 		--build-arg NGINX_VERSION=$(NGINX_VERSION)		\
 		$(BUILD_ARGS)						\
 		-t $(IMAGE_LOCAL):$(IMAGE_TAG)-$(ARCH)			\
-		.
+		..
 
 # Push the architecture-specific image to all registries.
 # Run `make push` on an amd64 host, then again on an arm64 host.

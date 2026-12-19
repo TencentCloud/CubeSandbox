@@ -49,7 +49,9 @@ PY
 
 render "$TMP_DIR/base.yaml"
 render "$TMP_DIR/pause.yaml" --set nodeRollout.upgradeStrategy.pauseResume.pauseConcurrency=12
-render "$TMP_DIR/host.yaml" --set cubeNode.hostNetwork=true --set global.platform=tke
+render "$TMP_DIR/host.yaml" --set cubeNode.hostNetwork=true --set global.platform=tke \
+  --set-string cubeNode.network.cidr=10.100.0.0/18 \
+  --set cubeEgress.adminPort=9092
 render "$TMP_DIR/tke.yaml" --set global.platform=tke
 render "$TMP_DIR/podnet.yaml" \
   --set cubeNode.hostNetwork=false \
@@ -59,6 +61,39 @@ extract_big_pod "$TMP_DIR/pause.yaml" "$TMP_DIR/pause-node.yaml"
 extract_big_pod "$TMP_DIR/host.yaml" "$TMP_DIR/host-node.yaml"
 extract_big_pod "$TMP_DIR/tke.yaml" "$TMP_DIR/tke-node.yaml"
 extract_big_pod "$TMP_DIR/podnet.yaml" "$TMP_DIR/podnet-node.yaml"
+
+# Neither egress sidecar can rely on the image's hard-coded default CIDR.
+python3 - "$TMP_DIR/base-node.yaml" "$TMP_DIR/host-node.yaml" <<'PY_EGRESS'
+import pathlib
+import re
+import sys
+
+for path, cidr, admin in (
+    (sys.argv[1], "172.16.0.0/18", "9091"),
+    (sys.argv[2], "10.100.0.0/18", "9092"),
+):
+    pod = pathlib.Path(path).read_text()
+    for name in ("cube-egress", "cube-egress-net"):
+        block = pod.split(f"        - name: {name}\n", 1)[1]
+        block = re.split(r"\n        - name: |\n      volumes:", block, maxsplit=1)[0]
+        env = re.findall(r'- name: CUBE_SANDBOX_NETWORK_CIDR\n\s+value: "([^"]*)"', block)
+        if env != [cidr]:
+            raise SystemExit(f"{name}: expected CIDR {cidr}, got {env}")
+        if name == "cube-egress":
+            ports = re.findall(r'containerPort: (\d+)', block)
+            if sorted(ports) != sorted([admin, "8080", "8443"]):
+                raise SystemExit(f"unexpected proxy ports: {ports}")
+            if "CUBE_EGRESS_STREAM_SYNC_PORT" in block:
+                raise SystemExit("stream sync must use the private Unix socket by default")
+            for probe, endpoint in (("readiness", "ready"), ("liveness", "health")):
+                section = block.split(f"{probe}Probe:", 1)[1].split("initialDelaySeconds:", 1)[0]
+                if f"http://127.0.0.1:{admin}/admin/v1/{endpoint}" not in section:
+                    raise SystemExit(f"unexpected {probe} probe: {section}")
+        else:
+            marks = set(re.findall(r'[a-z]+_mark=0x[0-9a-f]+', block.replace(r"\n", "\n")))
+            if marks != {"http_mark=0xce010000", "https_mark=0xce020000"}:
+                raise SystemExit(f"unexpected egress network probe marks: {marks}")
+PY_EGRESS
 
 grep -qx '      hostNetwork: false' "$TMP_DIR/base-node.yaml" \
   || fail "cube-node must use Pod networking"

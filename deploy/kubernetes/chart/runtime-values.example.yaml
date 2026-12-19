@@ -123,13 +123,10 @@ redis:
 #         hostPath: /data/cubestor-redis
 
 # Optional: cubevs/sandbox CIDR (Chart default is 172.16.0.0/18).
-# Override when it collides with your VPC; keep tproxyOnIP as the CIDR gateway.
+# Override when it collides with your VPC. CubeEgress uses the same CIDR.
 # cubeNode:
 #   network:
 #     cidr: "172.16.0.0/18"
-# cubeEgress:
-#   network:
-#     tproxyOnIP: "172.16.0.1"
 
 # Optional: Cubelet data disk (/data/cubelet must be XFS with reflink).
 # Default: create a loopback XFS image on first bootstrap (25G).
