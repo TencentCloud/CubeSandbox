@@ -181,6 +181,10 @@ Run as root:
 curl -sL https://github.com/tencentcloud/CubeSandbox/raw/master/deploy/one-click/online-install.sh | CUBE_PVM_ENABLE=1 bash
 ```
 
+::: tip ARM64 (aarch64) hosts
+The installer detects the host architecture and downloads the matching bundle (`amd64` on x86_64, `arm64` on aarch64). On ARM64 hosts run the same command **without** `CUBE_PVM_ENABLE` **and without** `MIRROR=cn` (the mirror's `latest.json` does not carry an `arm64` bundle yet, so the installer refuses that entry): PVM is x86_64-only, and ARM64 hosts need bare metal with native KVM (`/dev/kvm`) instead — see [bare-metal deployment](./bare-metal-deploy.md#arm64-aarch64-hosts).
+:::
+
 ::: tip Skipping Pre-download Preflight Checks
 The online installer script performs lightweight pre-download checks for OS, memory, KVM, and `/data/cubelet` filesystem (requires XFS) to save your time.
 If you need to bypass these early checks (e.g. in custom test environments), set the `ONE_CLICK_SKIP_PRECHECK=1` environment variable or pass the `--skip-precheck` argument:
