@@ -132,6 +132,12 @@ func completeReplicaJobTransition(ctx context.Context, id string, replicas []Rep
 		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer cancel()
 	}
+	update := replicaJobValues(ctx, id, replicas, step, status, values)
+	return transitionTemplateImageJob(ctx, id, status, update)
+}
+
+// Late coverage updates preserve the same diagnostic tails as the first READY write.
+func replicaJobValues(ctx context.Context, id string, replicas []ReplicaStatus, step, status string, values map[string]any) map[string]any {
 	report := buildReport{Step: step}
 	if values["phase"] == JobPhaseCreatingTemplate {
 		report.LastCompleted = "distribute"
@@ -157,7 +163,7 @@ func completeReplicaJobTransition(ctx context.Context, id string, replicas []Rep
 	if merged, ok := withBuildDiagnostics(ctx, id, status, report, values); ok {
 		update["result_json"] = merged
 	}
-	return transitionTemplateImageJob(ctx, id, status, update)
+	return update
 }
 
 const maxLogNodes = 16
@@ -210,6 +216,10 @@ func withBuildDiagnostics(ctx context.Context, id, status string, r buildReport,
 // concurrent terminal writer is never overwritten. It returns false when the
 // row was already terminal (nothing was written).
 func completeSnapshotJobTransition(ctx context.Context, id, status string, replicas []ReplicaStatus, values map[string]any) (bool, error) {
+	return completeReplicaJobTransition(ctx, id, replicas, snapshotJobStep(replicas), status, values)
+}
+
+func snapshotJobStep(replicas []ReplicaStatus) string {
 	step := "FinalizeTemplate"
 	for i := range replicas {
 		if replicas[i].buildTail != nil {
@@ -220,7 +230,7 @@ func completeSnapshotJobTransition(ctx context.Context, id, status string, repli
 			step = "PrepareSnapshot"
 		}
 	}
-	return completeReplicaJobTransition(ctx, id, replicas, step, status, values)
+	return step
 }
 
 func reportForJob(job *models.TemplateImageJob) buildReport {

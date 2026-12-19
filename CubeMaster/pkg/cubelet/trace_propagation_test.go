@@ -23,8 +23,10 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 )
 
@@ -106,7 +108,8 @@ func TestCommitSandboxPropagatesTraceToCubelet(t *testing.T) {
 
 type captureImagesServer struct {
 	imagesv1.UnimplementedImagesServer
-	jobID chan string
+	jobID         chan string
+	waitForCancel bool
 }
 
 func (s *captureImagesServer) CreateImage(ctx context.Context, _ *imagesv1.CreateImageRequest) (*imagesv1.CreateImageRequestResponse, error) {
@@ -117,13 +120,18 @@ func (s *captureImagesServer) CreateImage(ctx context.Context, _ *imagesv1.Creat
 		}
 	}
 	s.jobID <- id
+	if s.waitForCancel {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	return &imagesv1.CreateImageRequestResponse{Ret: &errorcodev1.Ret{RetCode: errorcodev1.ErrorCode_Success}}, nil
 }
 
-func TestCreateImagePropagatesBuildJobIDMetadata(t *testing.T) {
+func startImageCapture(t *testing.T, waitForCancel bool) *captureImagesServer {
+	t.Helper()
 	lis := bufconn.Listen(1 << 20)
 	srv := grpc.NewServer()
-	server := &captureImagesServer{jobID: make(chan string, 1)}
+	server := &captureImagesServer{jobID: make(chan string, 1), waitForCancel: waitForCancel}
 	imagesv1.RegisterImagesServer(srv, server)
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
@@ -145,6 +153,39 @@ func TestCreateImagePropagatesBuildJobIDMetadata(t *testing.T) {
 		return fakeConn{cc: cc}, nil
 	})
 
+	return server
+}
+
+func TestCreateImageWithContextCancelsInFlightRPC(t *testing.T) {
+	server := startImageCapture(t, true)
+	ctx, cancel := context.WithCancel(WithBuildJobID(context.Background(), "job-stop"))
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := CreateImageWithContext(ctx, "cubelet.invalid:5000", &imagesv1.CreateImageRequest{})
+		done <- err
+	}()
+	select {
+	case got := <-server.jobID:
+		if got != "job-stop" {
+			t.Errorf("got job id %q, want job-stop", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("pull did not start")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if status.Code(err) != codes.Canceled {
+			t.Fatalf("pull error = %v, want cancellation", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("canceled build kept waiting for the independent pull deadline")
+	}
+}
+
+func TestCreateImagePropagatesBuildJobIDMetadata(t *testing.T) {
+	server := startImageCapture(t, false)
 	ctx := WithBuildJobID(context.Background(), "job-dist-99")
 	if _, err := CreateImage(ctx, "cubelet.invalid:5000", &imagesv1.CreateImageRequest{}); err != nil {
 		t.Fatalf("CreateImage: %v", err)

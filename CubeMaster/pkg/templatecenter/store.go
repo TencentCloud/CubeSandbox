@@ -870,6 +870,8 @@ func healthyTemplateNodes(instanceType string) []*node.Node {
 	return out
 }
 
+const snapshotWorkers = 4
+
 func createTemplateReplicasOnNodes(ctx context.Context, templateID string, req *sandboxtypes.CreateCubeSandboxReq, targets []*node.Node, opts replicaRunOptions) ([]ReplicaStatus, error) {
 	ctx, endReplicate := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateReplicate,
 		telemetry.Str(telemetry.AttrTemplateID, templateID),
@@ -898,7 +900,7 @@ func createTemplateReplicasOnNodes(ctx context.Context, templateID string, req *
 	var persistErr error
 	// Node failures affect span status; only persistence failures abort finalization.
 	var spanErr error
-	sem := make(chan struct{}, 4)
+	sem := make(chan struct{}, snapshotWorkers)
 	var wg sync.WaitGroup
 	defer func() { endReplicate(spanErr) }()
 
@@ -964,7 +966,12 @@ func createTemplateReplicasOnNodes(ctx context.Context, templateID string, req *
 		}
 	}
 	wg.Wait()
-	spanErr = persistErr
+	spanErr = finishReplicaFanout(ctx, templateID, replicas, envdVersions, persistErr)
+	return replicas, persistErr
+}
+
+func finishReplicaFanout(ctx context.Context, templateID string, replicas []ReplicaStatus, envdVersions []nodeEnvdVersion, persistErr error) error {
+	spanErr := persistErr
 	if spanErr == nil {
 		for _, replica := range replicas {
 			if replica.Status != ReplicaStatusReady {
@@ -980,7 +987,7 @@ func createTemplateReplicasOnNodes(ctx context.Context, templateID string, req *
 			log.G(ctx).Warnf("persist template envd version fail, template=%s err=%v", templateID, err)
 		}
 	}
-	return replicas, persistErr
+	return spanErr
 }
 
 type nodeEnvdVersion struct {
@@ -1312,18 +1319,15 @@ func ensureTemplateDefinitionWithOptions(ctx context.Context, templateID string,
 // TemplateInfo.DisplayName and the warning is empty; on a non-duplicate claim
 // failure the warning is set and DisplayName stays empty.
 func finalizeTemplateReplicas(ctx context.Context, templateID, jobID, instanceType, version string, replicas []ReplicaStatus) (*TemplateInfo, string, error) {
-	setTemplateLocalityCache(templateID, replicas)
-	registerReadyTemplateReplicas(templateID, replicas)
-	// Replica/status changes alter both the per-template info (replica counts,
-	// status) and the aggregate list, so drop the query caches alongside the
-	// locality cache refresh above.
-	invalidateTemplateCaches(templateID)
-
 	status, lastError := summarizeStatus(replicas)
 	displayName, claimWarning, err := publishTemplateStatusWithAlias(ctx, templateID, jobID, status, lastError)
 	if err != nil {
 		return nil, "", err
 	}
+	// Alias publication invalidates both locality caches. Register only
+	// after commit so the first request sees the confirmed serving set.
+	setTemplateLocalityCache(templateID, replicas)
+	registerReadyTemplateReplicas(templateID, replicas)
 	info := &TemplateInfo{
 		TemplateID:   templateID,
 		InstanceType: instanceType,
@@ -1638,6 +1642,14 @@ func claimTemplateAliasTx(tx *gorm.DB, templateID, alias string) error {
 }
 
 func publishTemplateStatusWithAlias(ctx context.Context, templateID, jobID, status, lastError string) (displayName, claimWarning string, err error) {
+	return publishTemplateStatus(ctx, templateID, jobID, status, lastError, nil)
+}
+
+// commitPublication runs inside the same transaction as the definition and
+// alias changes, including when an alias claim must fall back to no alias.
+type commitPublication func(tx *gorm.DB, displayName, warning string) error
+
+func publishTemplateStatus(ctx context.Context, templateID, jobID, status, lastError string, commit commitPublication) (displayName, claimWarning string, err error) {
 	if !isReady() {
 		return "", "", ErrTemplateStoreNotInitialized
 	}
@@ -1693,13 +1705,23 @@ func publishTemplateStatusWithAlias(ctx context.Context, templateID, jobID, stat
 					displacedHolderDeleting = claimResult.DisplacedHolderDeleting
 					claimWarning = claimResult.Warning
 				}
-				return tx.Table(constants.TemplateDefinitionTableName).
+				if err := tx.Table(constants.TemplateDefinitionTableName).
 					Where("template_id = ?", templateID).
 					Updates(map[string]any{
 						"status":     status,
 						"last_error": lastError,
 						"updated_at": time.Now(),
-					}).Error
+					}).Error; err != nil {
+					return err
+				}
+				if commit != nil {
+					name := ""
+					if claimed {
+						name = alias
+					}
+					return commit(tx, name, claimWarning)
+				}
+				return nil
 			})
 		})
 	}
@@ -1734,17 +1756,17 @@ func publishTemplateStatusWithAlias(ctx context.Context, templateID, jobID, stat
 	if claimErr == nil {
 		return "", "", err
 	}
-	if statusErr := publishTemplateStatusWithoutAlias(ctx, templateID, expectedStatus, status, lastError); statusErr != nil {
+	if !isDuplicateAliasError(claimErr) {
+		claimWarning = fmt.Sprintf("template is ready but alias %q could not be claimed: %v", alias, claimErr)
+	}
+	if statusErr := publishTemplateStatusWithoutAlias(ctx, templateID, expectedStatus, status, lastError, claimWarning, commit); statusErr != nil {
 		return "", "", statusErr
 	}
 	invalidateTemplateAliasMutationCaches(templateID, "")
-	if isDuplicateAliasError(claimErr) {
-		return "", "", nil
-	}
-	return "", fmt.Sprintf("template is ready but alias %q could not be claimed: %v", alias, claimErr), nil
+	return "", claimWarning, nil
 }
 
-func publishTemplateStatusWithoutAlias(ctx context.Context, templateID, expectedStatus, status, lastError string) error {
+func publishTemplateStatusWithoutAlias(ctx context.Context, templateID, expectedStatus, status, lastError, warning string, commit commitPublication) error {
 	return retryTransientLockError(ctx, func() error {
 		return store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			target, err := lockTemplateDefinitionTx(tx, templateID)
@@ -1775,6 +1797,9 @@ func publishTemplateStatusWithoutAlias(ctx context.Context, templateID, expected
 			}
 			if published == 0 {
 				return ErrTemplateNotFound
+			}
+			if commit != nil {
+				return commit(tx, "", warning)
 			}
 			return nil
 		})
@@ -2537,6 +2562,9 @@ func replicaStatusUpdateFields(instanceType string, replica ReplicaStatus) map[s
 func UpsertReplica(ctx context.Context, templateID, instanceType string, replica ReplicaStatus) error {
 	if !isReady() {
 		return ErrTemplateStoreNotInitialized
+	}
+	if o, ok := ctx.Value(replicaOwnerKey{}).(*replicaOwner); ok {
+		return o.persist(ctx, templateID, instanceType, replica)
 	}
 	return upsertReplicaTx(store.db.WithContext(ctx), templateID, instanceType, replica)
 }
