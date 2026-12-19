@@ -193,3 +193,52 @@ CPU_SYSFS_DIR="${tmp_root}/does-not-exist"
 run_print_test_env
 assert_report_line '| CPU Config | 8 logical CPUs (1 socket, 4 cores/socket, 2 threads/core); On-line CPU(s) list: 0-7 |' "$report"
 printf 'PASS: missing sysfs lscpu fallback report\n'
+
+assert_sections() {
+	local expected="$1" actual
+	shift
+	actual="$(parse_sections "$@")"
+	if [ "$actual" != "$expected" ]; then
+		printf 'FAIL: parse_sections %s\nexpected: %s\nactual:   %s\n' "$*" "$expected" "$actual" >&2
+		return 1
+	fi
+}
+assert_sections "5.1 5.2 5.3 5.4 5.5 5.6 5.7 5.8 5.9 5.10 5.11" 5
+assert_sections "4.6 5.1 5.10" 5.10,4.6 5.1
+printf 'PASS: chapter 5 section selection\n'
+
+# section_lifecycle hands the collector's markdown to the report and keeps the
+# raw samples next to it; a collector that leaves no markdown fails the section.
+prepare_snapshot_bench() { return 0; }
+env_reset() { return 0; }
+python() { python3 "$@"; }
+# shellcheck disable=SC2034 # Read by section_lifecycle from the sourced script.
+WORK_DIR="${tmp_root}/work"
+# shellcheck disable=SC2034 # Read by section_lifecycle from the sourced script.
+REPO_ROOT="${tmp_root}/repo"
+mkdir -p "$WORK_DIR" "${REPO_ROOT}/tests/perf"
+cat >"${REPO_ROOT}/tests/perf/cubebench_lifecycle.py" <<'EOF'
+import sys
+args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+if args["--section"] == "5.9":
+    sys.exit(1)
+open(args["--md"], "w").write("**fake %s table**\n" % args["--section"])
+open(args["--json"], "w").write("{}")
+EOF
+: >"$report"
+section_lifecycle 5.4 >/dev/null
+assert_report_line '**fake 5.4 table**' "$report"
+[ -s "${report%.md}.5.4.json" ] || { printf 'FAIL: raw samples not written\n' >&2; exit 1; }
+SECTION_FAIL_REASON=""
+if section_lifecycle 5.9 >/dev/null; then
+	printf 'FAIL: section_lifecycle accepted a collector without a report\n' >&2
+	exit 1
+fi
+case "$SECTION_FAIL_REASON" in
+*"without a report"*) ;;
+*) printf 'FAIL: unexpected reason: %s\n' "$SECTION_FAIL_REASON" >&2; exit 1 ;;
+esac
+printf 'PASS: lifecycle section report wiring\n'
+
+(cd "$SCRIPT_DIR" && python3 -m unittest -q test_cubebench_lifecycle)
+printf 'PASS: lifecycle collector unit tests\n'
