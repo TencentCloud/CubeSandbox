@@ -10581,13 +10581,32 @@ fn test_control_set_local_flags_attach_reclaim_and_cli_validation() {
         ),
     )
     .unwrap();
-    let mut daemon = Command::new(srv_bin())
+    struct DaemonCleanup {
+        child: Option<std::process::Child>,
+        ctl_path: PathBuf,
+    }
+    impl Drop for DaemonCleanup {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                unsafe {
+                    libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+                }
+                let _ = child.wait();
+            }
+            let _ = fs::remove_file(&self.ctl_path);
+        }
+    }
+    let daemon = Command::new(srv_bin())
         .args(["--multi-instance", "--config", nvme_conf.to_str().unwrap()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn nvme cubestord without control-socket");
+    let mut daemon_guard = DaemonCleanup {
+        child: Some(daemon),
+        ctl_path: expected_ctl.clone(),
+    };
     for _ in 0..100 {
         if expected_ctl.exists() {
             break;
@@ -10600,10 +10619,12 @@ fn test_control_set_local_flags_attach_reclaim_and_cli_validation() {
     } else {
         None
     };
-    unsafe {
-        libc::kill(daemon.id() as libc::pid_t, libc::SIGTERM);
+    if let Some(mut child) = daemon_guard.child.take() {
+        unsafe {
+            libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+        }
+        let _ = child.wait();
     }
-    let _ = daemon.wait();
     assert!(
         ctl_appeared,
         "expected mandatory default control socket {}",

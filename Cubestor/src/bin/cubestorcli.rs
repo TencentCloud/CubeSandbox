@@ -401,6 +401,20 @@ fn default_socket() -> Option<&'static str> {
     }
 }
 
+fn default_frontend_listen() -> Option<&'static str> {
+    let cfg = tool_config()?;
+    let listen = match &cfg.frontend {
+        ConfiguredFrontend::Nbd => cfg.socket.as_str(),
+        ConfiguredFrontend::Nvme { listen } => listen.as_str(),
+        ConfiguredFrontend::Ublk { listen } => listen.as_str(),
+    };
+    if listen.is_empty() || listen == "-" {
+        None
+    } else {
+        Some(listen)
+    }
+}
+
 fn default_control() -> Option<&'static str> {
     let control = tool_config()?.control.as_str();
     if control.is_empty() || control == "-" {
@@ -8275,20 +8289,26 @@ fn cmd_prepare(args: &[String], overlay: bool) {
     }
 }
 
-fn prepare_configured_attach(name: &str) {
-    if let Some(local) = default_local() {
-        let remap = default_local_block_remap();
-        let cache = LocalCacheOptions::default();
-        match resolve_shared(None) {
-            Some(SharedEnd::Directory(shared)) => {
-                materialize_local(local, &shared, name, remap, cache, 0)
-            }
-            Some(SharedEnd::Store(store, label)) => {
-                prepare_store_export(local, store.as_ref(), &label, name, remap, cache, 0);
-            }
-            None => {}
+fn prepare_attach_for_listen(listen: &str, name: &str) -> Option<PathBuf> {
+    if name.is_empty() {
+        return None;
+    }
+    let cache = LocalCacheOptions::default();
+    if let Some((local_dir, shared_dir)) = daemon_volume_dirs(listen) {
+        let remap = daemon_local_block_remap(listen);
+        materialize_local(&local_dir, &shared_dir, name, remap, cache, 0);
+        return Some(Path::new(&local_dir).join(name));
+    }
+    if default_frontend_listen().is_none_or(|s| s == listen) {
+        if let (Some(local_dir), Some(SharedEnd::Store(store, label))) =
+            (default_local(), resolve_shared(None))
+        {
+            let remap = default_local_block_remap();
+            prepare_store_export(local_dir, store.as_ref(), &label, name, remap, cache, 0);
+            return Some(Path::new(local_dir).join(name));
         }
     }
+    None
 }
 
 fn resolve_attach_volume_dirs<F>(
@@ -8349,13 +8369,18 @@ fn find_server_local_block_remap(socket: &str) -> bool {
 
 fn daemon_volume_dirs(socket: &str) -> Option<(String, String)> {
     let cfg_dirs = default_local().zip(default_shared());
-    resolve_attach_volume_dirs(socket, default_socket(), cfg_dirs, find_server_volume_dirs)
+    resolve_attach_volume_dirs(
+        socket,
+        default_frontend_listen(),
+        cfg_dirs,
+        find_server_volume_dirs,
+    )
 }
 
 fn daemon_local_block_remap(socket: &str) -> bool {
     if default_local().is_some()
         && default_shared().is_some()
-        && (default_socket().is_none() || default_socket() == Some(socket))
+        && default_frontend_listen().is_none_or(|s| s == socket)
     {
         return default_local_block_remap();
     }
@@ -8570,7 +8595,7 @@ fn parse_nvme_ctrl_loss_tmo(raw: &str) -> i32 {
     }
 }
 
-fn nvme_fabrics_connect(opts: &NvmeConnectOpts<'_>) -> Option<u32> {
+fn try_nvme_fabrics_connect(opts: &NvmeConnectOpts<'_>) -> Result<Option<u32>, CliFailure> {
     let payload = format_nvme_fabrics_connect(opts);
     let fd = match open_path(
         Path::new(NVME_FABRICS_DEV),
@@ -8579,11 +8604,18 @@ fn nvme_fabrics_connect(opts: &NvmeConnectOpts<'_>) -> Option<u32> {
     ) {
         Ok(fd) => fd,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            die_errno(libc::ENOENT, format!(
-                "open {NVME_FABRICS_DEV}: not found (is the nvme_tcp / nvme_fabrics kernel module loaded?)"
+            return Err((
+                None,
+                libc::ENOENT,
+                format!(
+                    "open {NVME_FABRICS_DEV}: not found (is the nvme_tcp / nvme_fabrics kernel module loaded?)"
+                ),
             ));
         }
-        Err(err) => die_io(format!("open {NVME_FABRICS_DEV}"), err),
+        Err(err) => {
+            let (errno, msg) = format_io_error(format!("open {NVME_FABRICS_DEV}"), &err);
+            return Err((None, errno, msg));
+        }
     };
     let bytes = payload.as_bytes();
     loop {
@@ -8600,17 +8632,19 @@ fn nvme_fabrics_connect(opts: &NvmeConnectOpts<'_>) -> Option<u32> {
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            die_io(format!("nvme connect {}", opts.nqn), err);
+            let (errno, msg) = format_io_error(format!("nvme connect {}", opts.nqn), &err);
+            return Err((None, errno, msg));
         }
         if rc as usize != bytes.len() {
-            die_errno(
+            return Err((
+                None,
                 libc::EIO,
                 format!(
                     "nvme connect {}: short write to {NVME_FABRICS_DEV} ({rc}/{})",
                     opts.nqn,
                     bytes.len()
                 ),
-            );
+            ));
         }
         break;
     }
@@ -8629,12 +8663,12 @@ fn nvme_fabrics_connect(opts: &NvmeConnectOpts<'_>) -> Option<u32> {
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            return None;
+            return Ok(None);
         }
         break rc as usize;
     };
     let text = String::from_utf8_lossy(&reply[..n]);
-    parse_nvme_fabrics_instance(&text)
+    Ok(parse_nvme_fabrics_instance(&text))
 }
 
 fn nvme_delete_controller(controller: &str) {
@@ -8870,17 +8904,38 @@ fn find_server_control_socket(listen: &str) -> Option<String> {
     cfg.common.control_socket.map(|addr| addr.to_string_lossy())
 }
 
-fn resolve_attach_control(explicit: Option<&str>, listen: &str) -> Option<String> {
+fn resolve_attach_control_with<F>(
+    explicit: Option<&str>,
+    listen: &str,
+    cfg_listen: Option<&str>,
+    cfg_control: Option<&str>,
+    discover_server_control: F,
+) -> Option<String>
+where
+    F: FnOnce(&str) -> Option<String>,
+{
     if let Some(ep) = explicit.filter(|s| !s.is_empty()) {
         return Some(ep.to_string());
     }
-    if let Some(ctl) = default_control() {
-        return Some(ctl.to_string());
+    if let Some(ctl) = cfg_control.filter(|s| !s.is_empty()) {
+        if cfg_listen.is_none_or(|configured| configured == listen) {
+            return Some(ctl.to_string());
+        }
     }
-    if let Some(ctl) = find_server_control_socket(listen) {
+    if let Some(ctl) = discover_server_control(listen).filter(|s| !s.is_empty()) {
         return Some(ctl);
     }
     cubestor::control::default_control_for_endpoint(listen).map(|addr| addr.to_string_lossy())
+}
+
+fn resolve_attach_control(explicit: Option<&str>, listen: &str) -> Option<String> {
+    resolve_attach_control_with(
+        explicit,
+        listen,
+        default_frontend_listen(),
+        default_control(),
+        find_server_control_socket,
+    )
 }
 
 fn validate_attach_reclaimable(
@@ -8945,7 +9000,6 @@ fn cmd_nvme_attach(args: &[String]) {
     };
     let listen = nvme_listen_addr(listen);
     let reclaim_control = validate_attach_reclaimable(readonly, reclaimable, control_arg, &listen);
-    prepare_configured_attach(name);
     let nqn = cubestor::frontend::nvme::nqn_for_export(name)
         .unwrap_or_else(|| die(format!("export name '{name}' cannot be an nvme nqn")));
     let endpoint = cubestor::control::parse_endpoint(&listen).unwrap_or_else(|err| die(err));
@@ -8968,7 +9022,19 @@ fn cmd_nvme_attach(args: &[String]) {
         keep_alive_tmo: keep_alive_tmo.map(|v| parse_nvme_u32_opt("--keep-alive-tmo", v, 0)),
         nr_io_queues: io_queues.map(|v| parse_nvme_u32_opt("--io-queues", v, 1)),
     };
-    let instance = nvme_fabrics_connect(&opts);
+    let mut attempt = 0u8;
+    let instance = loop {
+        let local_path = prepare_attach_for_listen(&listen, name);
+        match try_nvme_fabrics_connect(&opts) {
+            Ok(instance) => break instance,
+            Err(_) if attempt < 2 && local_path.as_ref().is_some_and(|p| !p.exists()) => {
+                attempt += 1;
+                continue;
+            }
+            Err((Some(code), errno, msg)) => die_coded(code, errno, msg),
+            Err((None, errno, msg)) => die_errno(errno, msg),
+        }
+    };
     let ns = wait_nvme_namespace(&nqn, &listen, instance);
     if let Some(ref ctl) = reclaim_control {
         if let Err((code, errno, msg)) = try_set_attached_reclaimable(ctl, name) {
@@ -8985,14 +9051,17 @@ fn cmd_nvme_attach(args: &[String]) {
     let daemon_pid = find_registered_server(&listen)
         .map(|(pid, _)| pid as u32)
         .unwrap_or(0);
-    let control = default_control().unwrap_or("");
+    let control = reclaim_control
+        .clone()
+        .or_else(|| resolve_attach_control(control_arg, &listen))
+        .unwrap_or_default();
     let _ = cubestor::bindings::record_device(
         Path::new(cubestor::bindings::BINDINGS_DIR),
         Path::new(&ns.device),
         "nvme",
         name,
         &listen,
-        control,
+        &control,
         daemon_pid,
     );
     println!("name {name}");
@@ -9153,14 +9222,13 @@ fn cmd_ublk_attach(args: &[String]) {
         io_queues: io_queues.map(|v| parse_ublk_u16_opt("--io-queues", v, 1, 1024)),
         queue_depth: queue_depth.map(|v| parse_ublk_u16_opt("--queue-depth", v, 1, 1024)),
     };
-    let can_rematerialize = default_local().is_some();
     let mut attempt = 0u8;
     let reply = loop {
-        prepare_configured_attach(name);
+        let local_path = prepare_attach_for_listen(&listen, name);
         match cubestor::frontend::ublk::rpc_attach(&listen, &req) {
             Ok(reply) => break reply,
             Err(err)
-                if can_rematerialize
+                if local_path.is_some()
                     && attempt < 2
                     && (err.contains("No such file or directory") || err.contains("removed")) =>
             {
@@ -9634,32 +9702,9 @@ fn cmd_attach(args: &[String]) {
     }
     let reclaim_control = validate_attach_reclaimable(readonly, reclaimable, control_arg, listen);
 
-    let materialize = || -> bool {
-        if export.is_empty() {
-            return false;
-        }
-        let cache = LocalCacheOptions::default();
-        if let Some((local_dir, shared_dir)) = daemon_volume_dirs(listen) {
-            let remap = daemon_local_block_remap(listen);
-            materialize_local(&local_dir, &shared_dir, export, remap, cache, 0);
-            true
-        } else if default_socket().is_none_or(|s| s == listen) {
-            if let (Some(local_dir), Some(SharedEnd::Store(store, label))) =
-                (default_local(), resolve_shared(None))
-            {
-                let remap = default_local_block_remap();
-                prepare_store_export(local_dir, store.as_ref(), &label, export, remap, cache, 0);
-                return true;
-            }
-            false
-        } else {
-            false
-        }
-    };
-
     let mut attempt = 0u8;
     let (sock, size, eflags, mut blocksize) = loop {
-        let materialized = materialize();
+        let materialized = prepare_attach_for_listen(listen, export).is_some();
         let mut sock = connect_endpoint(listen);
         match try_nbd_handshake_go(&mut sock, export) {
             Ok((size, eflags, blocksize)) => break (sock, size, eflags, blocksize),
@@ -9720,14 +9765,17 @@ fn cmd_attach(args: &[String]) {
     }
     let binding = attach_binding(listen, export);
     write_binding(&nbd_name, &binding);
-    let control = default_control().unwrap_or("");
+    let control = reclaim_control
+        .clone()
+        .or_else(|| resolve_attach_control(control_arg, listen))
+        .unwrap_or_default();
     let _ = cubestor::bindings::record_device(
         Path::new(cubestor::bindings::BINDINGS_DIR),
         Path::new(&path),
         "nbd",
         export,
         listen,
-        control,
+        &control,
         binding.pid,
     );
     if readonly {
@@ -11846,7 +11894,17 @@ fn cmd_stats(args: &[String]) {
 
 fn validate_control_response(unix: &str, text: &str) -> Result<(), (i32, String)> {
     if let Some(rest) = text.strip_prefix("error ") {
-        return Err((libc::EIO, rest.trim().to_string()));
+        let rest = rest.trim();
+        if let Some(after) = rest.strip_prefix("errno=") {
+            if let Some((code_str, msg)) = after.split_once(' ') {
+                if let Ok(errno) = code_str.parse::<i32>() {
+                    if errno > 0 {
+                        return Err((errno, msg.trim().to_string()));
+                    }
+                }
+            }
+        }
+        return Err((libc::EIO, rest.to_string()));
     }
     if !text.starts_with("ok\n") {
         return Err((
@@ -13255,6 +13313,14 @@ end
             libc::EIO
         );
         assert_eq!(
+            validate_control_response(
+                "/run/test.sock",
+                &format!("error errno={} vol: unpublished writes\n", libc::EINVAL),
+            )
+            .unwrap_err(),
+            (libc::EINVAL, "vol: unpublished writes".to_string())
+        );
+        assert_eq!(
             validate_control_response("/run/test.sock", "garbage\n")
                 .unwrap_err()
                 .0,
@@ -13283,6 +13349,42 @@ end
         assert_eq!(
             resolve_attach_control(Some("/tmp/custom.ctl"), "127.0.0.1:4420").as_deref(),
             Some("/tmp/custom.ctl")
+        );
+        // Matching --config listen uses the configured control socket directly.
+        assert_eq!(
+            resolve_attach_control_with(
+                None,
+                "127.0.0.1:4420",
+                Some("127.0.0.1:4420"),
+                Some("/run/cfg.ctl"),
+                |_| Some("/run/proc.ctl".to_string()),
+            )
+            .as_deref(),
+            Some("/run/cfg.ctl")
+        );
+        // Overriding --listen to a different multi-instance daemon must NOT reuse
+        // the unrelated config control socket.
+        assert_eq!(
+            resolve_attach_control_with(
+                None,
+                "127.0.0.1:19999",
+                Some("127.0.0.1:4420"),
+                Some("/run/cfg.ctl"),
+                |_| Some("/run/other.ctl".to_string()),
+            )
+            .as_deref(),
+            Some("/run/other.ctl")
+        );
+        assert_eq!(
+            resolve_attach_control_with(
+                None,
+                "127.0.0.1:19999",
+                Some("127.0.0.1:4420"),
+                Some("/run/cfg.ctl"),
+                |_| None,
+            )
+            .as_deref(),
+            Some("/run/cubestor/control/127.0.0.1-19999.ctl")
         );
     }
 

@@ -396,7 +396,10 @@ fn handle_set_local_flags(rest: &str, backend: Option<&dyn Backend>) -> String {
     };
     match backend.set_local_flags(export_name, mask) {
         Ok(()) => "ok\nupdated 1\nend\n".to_string(),
-        Err(err) => format!("error {}\n", err.message),
+        Err(err) => {
+            let msg = err.message.replace(['\r', '\n'], " ");
+            format!("error errno={} {msg}\n", err.errno)
+        }
     }
 }
 
@@ -610,6 +613,12 @@ mod tests {
                 Err(crate::core::Error::new(libc::ENOENT, "unused"))
             }
             fn set_local_flags(&self, export_name: &str, flags: u64) -> crate::core::Result<()> {
+                if export_name == "missing" {
+                    return Err(crate::core::Error::new(
+                        libc::ENOENT,
+                        "missing: export is not attached",
+                    ));
+                }
                 self.calls
                     .lock()
                     .unwrap()
@@ -641,6 +650,13 @@ mod tests {
         assert_eq!(
             send("SET_LOCAL_FLAGS vol readonly reclaimable\n"),
             "ok\nupdated 1\nend\n"
+        );
+        assert_eq!(
+            send("SET_LOCAL_FLAGS missing readonly\n"),
+            format!(
+                "error errno={} missing: export is not attached\n",
+                libc::ENOENT
+            )
         );
         assert!(send("SET_LOCAL_FLAGS\n").starts_with("error "));
         assert!(send("SET_LOCAL_FLAGS vol\n").starts_with("error "));
