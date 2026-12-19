@@ -21,7 +21,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::server::compute_params;
+use super::server::{compute_params, open_backend_session};
+use super::uapi::{
+    UBLK_ATTR_FUA, UBLK_ATTR_READ_ONLY, UBLK_ATTR_VOLATILE_CACHE, UBLK_PARAM_TYPE_DISCARD,
+};
 use super::worker::select_least_loaded_workers;
 use super::{
     force_detach_kernel_device, is_ublk_disk, list_bindings, parse_ublk_dev_id, read_binding,
@@ -30,7 +33,12 @@ use super::{
     UblkServer,
 };
 use crate::backend::local::{self, LocalBackend};
-use crate::core::Backend;
+use crate::backend::overlay::{
+    header_load, header_store, local_header_store, OverlayBackend, CUBESTOR_G_F_FULL,
+    CUBESTOR_HEADER_SIZE, CUBESTOR_L_F_DELTA, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE,
+    CUBESTOR_SYNC_UNSYNCED,
+};
+use crate::core::{Backend, Error, Extent, IoFlags, Result as CoreResult, Session, SessionInfo};
 use crate::ratelimit::RwLimit;
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -120,6 +128,275 @@ fn compute_params_clamps_large_physical_block_size() {
     assert_eq!(1u32 << p.basic.physical_bs_shift, 512 * 1024);
     assert_eq!(p.discard.discard_granularity, 512 * 1024);
     assert_eq!(p.discard.max_write_zeroes_sectors, 1024);
+
+    // Read-only devices must not advertise write-cache, FUA, or discard/write-zeroes.
+    let ro = compute_params(
+        64 * 1024 * 1024,
+        512,
+        4096,
+        512 * 1024,
+        true,
+        true,
+        true,
+        true,
+    )
+    .unwrap();
+    assert_ne!(ro.basic.attrs & UBLK_ATTR_READ_ONLY, 0);
+    assert_eq!(ro.basic.attrs & UBLK_ATTR_VOLATILE_CACHE, 0);
+    assert_eq!(ro.basic.attrs & UBLK_ATTR_FUA, 0);
+    assert_eq!(ro.types & UBLK_PARAM_TYPE_DISCARD, 0);
+}
+
+#[test]
+fn open_backend_session_keeps_overlay_copy_up_for_readonly_attach_and_recovery() {
+    let root = temp_dir("ro-copy-up");
+    let local_dir = root.join("local");
+    let shared_dir = root.join("shared");
+    fs::create_dir_all(&local_dir).unwrap();
+    fs::create_dir_all(&shared_dir).unwrap();
+
+    // Populate shared baseline with three distinct 4 KiB pages.
+    local::create(&shared_dir, "vol", 64 * 1024, 0, 4096).unwrap();
+    {
+        let sh = LocalBackend::open(&shared_dir, false).unwrap();
+        let s = sh.open("vol", false).unwrap();
+        s.pwrite(&[0x11u8; 4096], 0, IoFlags(0)).unwrap();
+        s.pwrite(&[0x22u8; 4096], 4096, IoFlags(0)).unwrap();
+        s.pwrite(&[0x33u8; 4096], 8192, IoFlags(0)).unwrap();
+        s.flush().unwrap();
+    }
+    // Create thin local overlay image (FULL cleared, no pages cached yet).
+    local::create(&local_dir, "vol", 64 * 1024, 0, 4096).unwrap();
+    {
+        let mut sh_hdr = [0u8; CUBESTOR_HEADER_SIZE];
+        OpenOptions::new()
+            .read(true)
+            .open(shared_dir.join("vol"))
+            .unwrap()
+            .read_exact(&mut sh_hdr)
+            .unwrap();
+        let sh_info = header_load(&sh_hdr).unwrap();
+
+        let mut lf = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(local_dir.join("vol"))
+            .unwrap();
+        let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+        lf.read_exact(&mut raw).unwrap();
+        let mut info = header_load(&raw).unwrap();
+        info.uuid = sh_info.uuid;
+        info.global_flags &= !CUBESTOR_G_F_FULL;
+        info.local_flags |= CUBESTOR_L_F_DELTA;
+        info.sync_state = CUBESTOR_SYNC_UNSYNCED;
+        header_store(&mut raw, &info);
+        lf.seek(SeekFrom::Start(0)).unwrap();
+        lf.write_all(&raw).unwrap();
+        let mut lraw = [0u8; CUBESTOR_HEADER_SIZE];
+        local_header_store(&mut lraw, &info);
+        lf.seek(SeekFrom::Start(info.local_header_begin)).unwrap();
+        lf.write_all(&lraw).unwrap();
+        lf.sync_all().unwrap();
+    }
+
+    let read_local_page = |offset: u64| -> Vec<u8> {
+        let lb = LocalBackend::open(&local_dir, true).unwrap();
+        let s = lb.open("vol", true).unwrap();
+        let mut buf = vec![0u8; 4096];
+        s.pread(&mut buf, offset, IoFlags(0)).unwrap();
+        buf
+    };
+
+    // 1) Initial `attach --readonly` (daemon writable, device readonly):
+    //    must keep overlay `shared-cache` copy-up active while marking the device read-only.
+    {
+        let overlay =
+            OverlayBackend::open_with_fallback(&local_dir, &shared_dir, false, 0, 0, true).unwrap();
+        let (session, effective_ro) = open_backend_session(&overlay, "vol", false, true).unwrap();
+        assert!(effective_ro);
+        let mut buf = vec![0u8; 4096];
+        session.pread(&mut buf, 0, IoFlags(0)).unwrap();
+        assert_eq!(buf, vec![0x11u8; 4096]);
+        // Simulate `attach --readonly --reclaimable` marking local header flags while attached.
+        overlay
+            .set_local_flags("vol", CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE)
+            .unwrap();
+        session.flush().unwrap();
+    }
+    assert_eq!(
+        read_local_page(0),
+        vec![0x11u8; 4096],
+        "read-only attach must copy-up shared page 0 into local"
+    );
+    assert_eq!(read_local_page(4096), vec![0u8; 4096]);
+
+    // 2) `USER_RECOVERY` after daemon restart (`binding.readonly = true`, local has READONLY):
+    //    must still open backend writable so `shared-cache` copy-up keeps working.
+    {
+        let overlay =
+            OverlayBackend::open_with_fallback(&local_dir, &shared_dir, false, 0, 0, true).unwrap();
+        let (session, effective_ro) = open_backend_session(&overlay, "vol", false, true).unwrap();
+        assert!(effective_ro);
+        assert_eq!(
+            session
+                .pwrite(&[0x99u8; 4096], 0, IoFlags(0))
+                .unwrap_err()
+                .errno,
+            libc::EROFS
+        );
+        let mut buf = vec![0u8; 4096];
+        session.pread(&mut buf, 4096, IoFlags(0)).unwrap();
+        assert_eq!(buf, vec![0x22u8; 4096]);
+        session.flush().unwrap();
+    }
+    assert_eq!(
+        read_local_page(4096),
+        vec![0x22u8; 4096],
+        "USER_RECOVERY of read-only binding must keep copy-up active for page 1"
+    );
+    assert_eq!(read_local_page(8192), vec![0u8; 4096]);
+
+    // 3) Daemon-level `--readonly` (`daemon_readonly = true`): must NOT copy-up.
+    {
+        let overlay =
+            OverlayBackend::open_with_fallback(&local_dir, &shared_dir, false, 0, 0, true).unwrap();
+        let (session, effective_ro) = open_backend_session(&overlay, "vol", true, true).unwrap();
+        assert!(effective_ro);
+        let mut buf = vec![0u8; 4096];
+        session.pread(&mut buf, 8192, IoFlags(0)).unwrap();
+        assert_eq!(buf, vec![0x33u8; 4096]);
+    }
+    assert_eq!(
+        read_local_page(8192),
+        vec![0u8; 4096],
+        "daemon-level readonly must not copy-up page 2"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn open_backend_session_falls_back_to_readonly_only_on_eacces_or_erofs() {
+    use std::sync::Mutex;
+
+    struct DummySession {
+        writable: bool,
+        stats: Arc<crate::stats::VolumeStats>,
+    }
+    impl Session for DummySession {
+        fn volume_stats(&self) -> &crate::stats::VolumeStats {
+            &self.stats
+        }
+        fn info(&self) -> SessionInfo {
+            SessionInfo {
+                virtual_size: 4096,
+                min_block: 512,
+                preferred_block: 4096,
+                max_block: 4096,
+                writable: self.writable,
+                can_flush: self.writable,
+                can_fua: self.writable,
+                can_zero: self.writable,
+                can_fast_zero: self.writable,
+                can_extents: false,
+                can_multi_conn: true,
+            }
+        }
+        fn pread(&self, _buf: &mut [u8], _offset: u64, _flags: IoFlags) -> CoreResult<()> {
+            Ok(())
+        }
+        fn pwrite(&self, _buf: &[u8], _offset: u64, _flags: IoFlags) -> CoreResult<()> {
+            Ok(())
+        }
+        fn flush(&self) -> CoreResult<()> {
+            Ok(())
+        }
+        fn flush_cache(&self) -> CoreResult<()> {
+            Ok(())
+        }
+        fn write_zeroes(&self, _offset: u64, _len: u32, _flags: IoFlags) -> CoreResult<()> {
+            Ok(())
+        }
+        fn extents(
+            &self,
+            _offset: u64,
+            _len: u32,
+            _flags: IoFlags,
+            _out: &mut Vec<Extent>,
+        ) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+
+    struct StubBackend {
+        rw_err: Option<i32>,
+        calls: Mutex<Vec<bool>>,
+    }
+    impl Backend for StubBackend {
+        fn name(&self) -> &'static str {
+            "stub"
+        }
+        fn list_exports(&self) -> CoreResult<Vec<String>> {
+            Ok(vec!["vol".to_string()])
+        }
+        fn open(&self, _export: &str, readonly: bool) -> CoreResult<Arc<dyn Session>> {
+            self.calls.lock().unwrap().push(readonly);
+            if !readonly {
+                if let Some(errno) = self.rw_err {
+                    return Err(Error::new(errno, "forced rw open error"));
+                }
+            }
+            Ok(Arc::new(DummySession {
+                writable: !readonly,
+                stats: crate::stats::volume_stats("stub-vol"),
+            }))
+        }
+        fn shutdown(&self) {}
+    }
+
+    for errno in [libc::EACCES, libc::EROFS] {
+        let stub = StubBackend {
+            rw_err: Some(errno),
+            calls: Mutex::new(Vec::new()),
+        };
+        let (session, effective_ro) = open_backend_session(&stub, "vol", false, true).unwrap();
+        assert!(effective_ro);
+        assert!(!session.info().writable);
+        assert_eq!(*stub.calls.lock().unwrap(), vec![false, true]);
+
+        // Read-write device attach must NOT silently downgrade on EACCES/EROFS.
+        let stub_rw = StubBackend {
+            rw_err: Some(errno),
+            calls: Mutex::new(Vec::new()),
+        };
+        let err = open_backend_session(&stub_rw, "vol", false, false)
+            .err()
+            .expect("rw attach must fail");
+        assert_eq!(err.errno, errno);
+        assert_eq!(*stub_rw.calls.lock().unwrap(), vec![false]);
+    }
+
+    // Transient EBUSY must propagate without falling back so USER_RECOVERY retries writable open.
+    let stub_busy = StubBackend {
+        rw_err: Some(libc::EBUSY),
+        calls: Mutex::new(Vec::new()),
+    };
+    let err = open_backend_session(&stub_busy, "vol", false, true)
+        .err()
+        .expect("EBUSY must propagate");
+    assert_eq!(err.errno, libc::EBUSY);
+    assert_eq!(*stub_busy.calls.lock().unwrap(), vec![false]);
+
+    // Daemon-level readonly opens readonly directly without attempting writable open.
+    let stub_ro_daemon = StubBackend {
+        rw_err: Some(libc::EACCES),
+        calls: Mutex::new(Vec::new()),
+    };
+    let (session, effective_ro) =
+        open_backend_session(&stub_ro_daemon, "vol", true, false).unwrap();
+    assert!(effective_ro);
+    assert!(!session.info().writable);
+    assert_eq!(*stub_ro_daemon.calls.lock().unwrap(), vec![true]);
 }
 
 #[test]
