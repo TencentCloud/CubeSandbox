@@ -1,21 +1,88 @@
 # Cross-node migration overview
 
-**Cross-node migration** here means restoring a Pause package or starting from a Snapshot on another node with Resume / FromSnap. It is not live migration of a running VM.
+Cross-node migration restores a sandbox’s saved state on another node so the task can continue where it left off.
 
-The default `xfs` backend keeps rootfs, memory, and metadata on the origin. Cross-node migration uses a shared backend mounted by every eligible node:
+## Why migrate across nodes?
 
-- **Cubestor (`cubestor`, Preview)**: keeps runtime I/O on a node-local XFS working volume and uploads only dirty blocks to a shared JuiceFS baseline, keeping the hot path local while templates, snapshots, and pause packages remain visible to every node. See [Cubestor service configuration](./cubestor.md).
-- **JuiceFS (`jfs`, Preview)**: stores files on one JuiceFS mounted by every eligible node. See [JuiceFS service configuration](./juicefs.md).
+1. **Keep your progress.** If the source node goes offline, an agent can resume from an uploaded snapshot or pause package without repeating setup or computation.
+2. **Reduce maintenance disruptions.** Move sandboxes before upgrading, restarting, or retiring a host without waiting for long-running tasks to finish.
+3. **Reduce resource contention.** When several agents compile code at once, move some tasks to idle nodes to free up CPU and memory.
 
-See also [Snapshot, Rollback & Clone](../snapshot-rollback-clone.md).
+## Active migration
+
+Use active migration when you want to move a task to another node. For example, if a host is scheduled for retirement but still accepts workloads, you can use the SDK to select other nodes before the host goes offline.
+
+> During a [Kubernetes rolling upgrade](../kubernetes/upgrade.md#key-behaviors-and-operational-notes), the Operator isolates the node and pauses running sandboxes by default. Once the new Pod is ready, it resumes those sandboxes. If the source node cannot accept workloads and the pause data has finished uploading, sandboxes can resume on other compatible nodes. Before permanently retiring a node, you still need to move or remove its sandboxes.
+
+Choose an approach based on whether you need to keep the sandbox ID.
+
+- **Keep the original sandbox ID.** Call `pause`, [wait for the upload to finish](#shared-data-readiness-check), then call `connect` to resume the sandbox on another node.
+- **Create a new sandbox.** Take a full snapshot, wait for the upload to finish, then call `create` with the snapshot ID.
+
+The examples below move a workload from `node-a` to `node-b`. You can also supply multiple node IDs or host IP addresses. **Exclude the source node from the list** to ensure the workload moves. Otherwise, Cube prefers the source node when available.
+
+::: code-group
+
+```python [Python]
+from cubesandbox import Sandbox
+
+# Resume the original sandbox
+resumed = Sandbox.connect(sandbox_id, distribution_scope=["node-b"])
+
+# Or create a new sandbox from a snapshot
+created = Sandbox.create(template=snapshot_id, distribution_scope=["node-b"])
+```
+
+```go [Go]
+client := cubesandbox.NewClient(cubesandbox.Config{})
+
+// Resume the original sandbox
+resumed, err := client.Connect(ctx, sandboxID, cubesandbox.ConnectOptions{
+    DistributionScope: []string{"node-b"},
+})
+
+// Or create a new sandbox from a snapshot
+created, err := client.Create(ctx, cubesandbox.CreateOptions{
+    TemplateID: snapshotID,
+    Extra:      map[string]any{"distributionScope": []string{"node-b"}},
+})
+```
+
+```ts [Node.js]
+import { Sandbox } from "@cubesandbox/sdk";
+
+// Resume the original sandbox
+const resumed = await Sandbox.connect(sandboxId, { distributionScope: ["node-b"] });
+
+// Or create a new sandbox from a snapshot
+const created = await Sandbox.create({
+  template: snapshotId,
+  extra: { distributionScope: ["node-b"] },
+});
+```
+
+:::
+
+## Passive migration
+
+Sandboxes created from templates that use a shared backend (`cubestor` or `jfs`) support passive migration by default. During restore, Cube automatically selects another eligible node if the source node lacks resources or cannot accept workloads for another reason.
 
 ## Requirements
 
-Cross-node Resume / FromSnap requires all conditions below.
+Both active and passive migration require the following conditions.
 
-### Use a shared backend
+1. **Shared storage.** The template or snapshot uses `cubestor` or `jfs`, and the target node can access the saved data.
+2. **Completed upload.** The [remote status](#shared-data-readiness-check) of the snapshot or pause package must be `ready`. Local availability alone is insufficient.
+3. **An eligible target node.** The node must accept workloads and have enough resources. Restoring memory also requires CPU, kernel, and KVM compatibility checks.
+4. **Accessible mounts.** The sandbox must be able to run without local directories on the source node. For Plugin Volumes, the target node needs the appropriate driver and access to the storage backend.
 
-Pass `--backend cubestor|jfs` when building the template. Templates, sandboxes, pause packages, and snapshots inherit that choice; a derived chain cannot change backend. Omitting the flag selects `xfs`.
+For active migration, Cube only considers nodes in the specified list. The request fails if none qualify.
+
+### Create a template with a shared backend
+
+The default `xfs` backend stores data locally and cannot support cross-node restores. Mount the same shared storage on all participating nodes before creating the template. Choose [Cubestor](./cubestor.md) (`--backend cubestor`) or [JuiceFS](./juicefs.md) (`--backend jfs`).
+
+This example uses JuiceFS.
 
 ```bash
 cubemastercli tpl create-from-image \
@@ -34,33 +101,16 @@ cubemastercli tpl convert --template-id <template-id-or-alias> --backend cubesto
 cubemastercli snapshot convert --snapshot-id <snapshot-id-or-name> --backend cubestor
 ```
 
-### The origin cannot schedule
+### Check external mounts
 
-The scheduler always prefers the origin:
+- **host-mount** binds a local directory on the source node and prevents cross-node restore. Filesystem-only (fs-only) snapshots omit mounts, so specify them again when creating a sandbox from one.
+- **Plugin Volumes** support cross-node restore. Verify that the target node has the required driver and can reach the storage backend. Cube does not check volume availability automatically. See [Using volumes](../volume.md#_4-7-snapshots-rollback-clone-cross-node-restore).
 
-1. Restore on the origin while it is healthy and schedulable.
-2. When the origin is offline or [isolated](../node-operations.md), check shared-data readiness and host compatibility.
-3. Select a compatible node only when all gates pass; otherwise return an error.
+### Check node compatibility
 
-External storage adds placement constraints:
+By default, resuming a paused sandbox or restoring a full snapshot requires matching CPU features and host kernel versions on both nodes. Filesystem-only snapshots skip these checks because they do not restore memory.
 
-- A **host mount** has no cluster-wide identity and pins the sandbox to its origin. A sandbox created from a filesystem-only snapshot records no mounts, so re-declare them on the create request and it is scheduled like any other new sandbox.
-- A **Plugin Volume** can move with the sandbox only when every eligible node has its driver and backend access. A missing Volume or driver, or a failed `Attach`, aborts restore.
-- FromSnap may attach the same read-write Volume while the source still runs. Stop the source or use read-only access unless the backend safely supports that sharing pattern.
-
-### Shared data is ready
-
-Master evaluates persisted database state:
-
-> Cross-node placement is allowed when the template uses a shared backend (`cubestor` or `jfs`) and `remote_status == ready`.
-
-The state machine is `pending → inprogress → ready / failed`. `ready` means rootfs, memory, and metadata are complete on the shared backend. Data that is not ready remains usable on the origin but cannot migrate. `xfs` leaves the status empty and therefore restores only on the origin.
-
-### CPU and kernel compatibility
-
-Restoring memory state requires the origin and the target node to be CPU- and kernel-compatible.
-
-To see the cluster's compatibility classes directly, run `cubeopscli node groups`: it groups every node by the two equality gates (`cpuid_hash` + `host_kernel_release`) and shows how many node types the cluster mixes and which nodes belong to each class.
+Run `cubeopscli node groups` to find nodes with matching CPU features and host kernel versions.
 
 ```bash
 $ cubeopscli node groups
@@ -71,21 +121,17 @@ type-2   AMD            AMD EPYC 7B13 ...     2      node-4,node-5
 
 Per-node `HostFacts` are also available with `cubeopscli node list --json`.
 
-| Field | Meaning | Current gate |
+| Field | Meaning | Requirement |
 |---|---|---|
-| `cpuid_hash` | CPU identity and feature hash | Equality |
-| `host_kernel_release` | `uname -r` | Equality |
-| `kvm_module_taint` | Forced, out-of-tree, or unsigned KVM module marker | Reject non-empty target |
+| `cpuid_hash` | CPU identity and feature hash | Must match |
+| `host_kernel_release` | `uname -r` | Must match |
+| `kvm_module_taint` | Forced, out-of-tree, or unsigned KVM module marker | Must be empty on the target |
 
-By default, both equality gates apply. Machines that share a CPU and differ only by a host-kernel patch level can be exempted from the kernel gate by binding them to a [machine type](../node-operations.md#machine-types).
+If the CPUs match and only the host kernel patch versions differ, you can waive the kernel version check by assigning a [machine type](../node-operations.md#machine-types).
 
 ## Shared data readiness check
 
-Creating a snapshot or pausing a sandbox runs in two stages:
-
-- The artifact is already ready on the origin when the API returns, so you can **immediately restore or start from it on the origin node**.
-- Remote upload continues asynchronously in the background; while uploading, **starting from the snapshot or resuming on a non-origin node fails immediately**.
-- Once the upload finishes (`remote_status == ready`), every compatible node can restore or start from it.
+After a snapshot or pause succeeds, the data is immediately available on the source node. Cube uploads it to shared storage in the background. **Cross-node restores fail during upload.** Wait until the snapshot’s `remoteStatus` or the paused sandbox’s `pauseRemoteStatus` is `ready` before restoring on another node.
 
 ::: code-group
 
