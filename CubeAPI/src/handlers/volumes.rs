@@ -594,6 +594,60 @@ mod tests {
         );
     }
 
+    /// A volume ID outside the allowed alphabet is a client mistake and must
+    /// be reported as 400, not 500.
+    ///
+    /// `validate_volume_id` rejects these on the client side before any HTTP
+    /// call is made, returning `CubeMasterError::InvalidPathParameter`. That is
+    /// a standalone variant, not an `Api { ret_code }`, so the ret_code guards
+    /// in `cm_err_to_app` never match it: without an explicit arm it fell
+    /// through to `Internal` and answered 500. A 500 invites the client to
+    /// retry a request that can never succeed and charges the server's
+    /// success-rate SLI for the client's mistake. `sandboxes.rs` and
+    /// `templates.rs` already map this variant to 400.
+    #[tokio::test]
+    async fn invalid_volume_id_is_a_bad_request_not_a_server_error() {
+        let (server, requests) = volume_server().await;
+
+        // Both cases are rejected by validate_volume_id, one on the alphabet
+        // and one on the length bound, and neither is percent-encoded so the
+        // canonical-path check passes them through to the ID validation.
+        let too_long = "v".repeat(129);
+        for volume_id in ["vol.1", too_long.as_str()] {
+            for (label, response) in [
+                ("GET", server.get(&format!("/volumes/{volume_id}")).await),
+                ("DELETE", server.delete(&format!("/volumes/{volume_id}")).await),
+                (
+                    "POST content-url",
+                    server
+                        .post(&format!("/volumes/{volume_id}/content-url"))
+                        .json(&json!({"op": "read", "path": "/a.txt"}))
+                        .await,
+                ),
+            ] {
+                // The status alone does not prove the client gets the standard
+                // error shape rather than some other 400 path.
+                assert_eq!(
+                    response.status_code(),
+                    StatusCode::BAD_REQUEST,
+                    "{label} /volumes/{volume_id}"
+                );
+                let error: ApiError = response.json();
+                assert_eq!(error.code, 400, "{label} /volumes/{volume_id}");
+                assert!(
+                    error.message.contains("invalid path parameter"),
+                    "{label} /volumes/{volume_id} -> {}",
+                    error.message
+                );
+            }
+        }
+
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "an invalid volume ID must be rejected before it reaches CubeMaster"
+        );
+    }
+
     // Exercise the public route, service, HTTP client and serialized Master
     // request together, without provisioning any external storage.
     async fn volume_server() -> (TestServer, Requests) {
