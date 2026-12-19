@@ -31,6 +31,13 @@ jwt_secret: ""                  # JWT_SECRET; leave empty to auto-generate on fi
 # mysql_user: "REPLACE_ME"         # CUBE_SANDBOX_MYSQL_USER
 # mysql_password: "REPLACE_ME"     # CUBE_SANDBOX_MYSQL_PASSWORD
 # mysql_db: "REPLACE_ME"           # CUBE_SANDBOX_MYSQL_DB
+
+# --- Database pool limits (optional; defaults shown) ---
+# The finite max lifetime recycles idle connections before the server's
+# wait_timeout drops them (which logs "closing bad idle connection" errors).
+# mysql_max_idle_conns: 10                  # CUBE_SANDBOX_MYSQL_MAX_IDLE_CONNS
+# mysql_max_open_conns: 100                 # CUBE_SANDBOX_MYSQL_MAX_OPEN_CONNS
+# mysql_max_conn_life_time_seconds: 300     # CUBE_SANDBOX_MYSQL_MAX_CONN_LIFE_TIME_SECONDS
 #
 # Either (a) or (b) may be set in this YAML or via env (DATABASE_URL /
 # CUBE_SANDBOX_MYSQL_*); env wins. If neither form is set, CubeOps fails

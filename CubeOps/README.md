@@ -128,6 +128,9 @@ defaults.
 | `JWT_ACCESS_TTL` | `15m` | Access token TTL |
 | `JWT_REFRESH_TTL` | `168h` | Refresh token TTL (7 days) |
 | `DATABASE_URL` | *(optional)* | Full connection URL (`mysql://` or `postgres://`). The password inside the URL must be percent-encoded (`p#a?b/c` → `p%23a%3Fb%2Fc`); prefer the `CUBE_SANDBOX_MYSQL_{HOST,PORT,USER,PASSWORD,DB}` fields when it contains URL-reserved characters (the URL wins when both are set). One of the two forms is required. For postgres, `?sslmode=…` is honored; other query parameters are rejected. |
+| `CUBE_SANDBOX_MYSQL_MAX_IDLE_CONNS` | `10` | Max idle database connections. Also settable as `mysql_max_idle_conns` in the YAML file. |
+| `CUBE_SANDBOX_MYSQL_MAX_OPEN_CONNS` | `100` | Max open database connections. Also settable as `mysql_max_open_conns` in the YAML file. |
+| `CUBE_SANDBOX_MYSQL_MAX_CONN_LIFE_TIME_SECONDS` | `300` | Max lifetime of a database connection; idle connections are recycled before the server's `wait_timeout` drops them (which otherwise logs `closing bad idle connection` errors). Set a large value (for example `86400`) for effectively long-lived connections. Also settable as `mysql_max_conn_life_time_seconds` in the YAML file. |
 | `CUBE_MASTER_ADDR` | `http://127.0.0.1:8089` | CubeMaster base URL |
 | `CUBE_API_SANDBOX_DOMAIN` | `cube.app` | Sandbox domain (used by SDK handler for sandbox URL construction) |
 | `REDIS_URL` | *(optional)* | Complete Redis connection URL, including the database path when needed (for example, `/7`). When set, it overrides all Sentinel and split Redis settings. |

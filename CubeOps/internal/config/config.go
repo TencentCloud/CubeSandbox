@@ -56,6 +56,14 @@ type Config struct {
 	MySQLPassword string `yaml:"mysql_password"`
 	MySQLDB       string `yaml:"mysql_db"`
 
+	// Pool limits for the database handle. Zero selects the built-in
+	// defaults (10 idle / 100 open / 300 s max lifetime); negative values
+	// fail fast in DaoConfig. The finite max lifetime recycles idle
+	// connections before the server's wait_timeout drops them (#2824).
+	MySQLMaxIdleConns           int `yaml:"mysql_max_idle_conns"`
+	MySQLMaxOpenConns           int `yaml:"mysql_max_open_conns"`
+	MySQLMaxConnLifeTimeSeconds int `yaml:"mysql_max_conn_life_time_seconds"`
+
 	// JWT
 	AccessTTL  time.Duration `yaml:"access_ttl"`
 	RefreshTTL time.Duration `yaml:"refresh_ttl"`
@@ -325,8 +333,8 @@ func (c *Config) daoConfigFromFields() (dao.Config, error) {
 	if port < 1 || port > 65535 {
 		return dao.Config{}, fmt.Errorf("mysql_port %d is out of range (1-65535)", port)
 	}
-	return newDAOConfig("mysql", user, c.MySQLPassword,
-		net.JoinHostPort(host, strconv.Itoa(port)), dbname, nil), nil
+	return c.newDAOConfig("mysql", user, c.MySQLPassword,
+		net.JoinHostPort(host, strconv.Itoa(port)), dbname, nil)
 }
 
 // hostHasNumericPort reports whether s is host:port or [host]:port with a
@@ -419,8 +427,8 @@ func (c *Config) daoConfigFromURL() (dao.Config, error) {
 		return dao.Config{}, fmt.Errorf("database_url %s has an unsupported fragment", redacted)
 	}
 
-	return newDAOConfig(driver, user, pass,
-		net.JoinHostPort(host, strconv.Itoa(port)), dbname, extra), nil
+	return c.newDAOConfig(driver, user, pass,
+		net.JoinHostPort(host, strconv.Itoa(port)), dbname, extra)
 }
 
 // sortedKeys lists a query map's keys; values may carry secrets, keys do not.
@@ -433,18 +441,39 @@ func sortedKeys(v url.Values) []string {
 	return keys
 }
 
-// newDAOConfig builds a dao.Config with the shared pool limits applied.
-func newDAOConfig(driver, user, pwd, addr, dbname string, extra map[string]string) dao.Config {
-	return dao.Config{
-		Driver:       driver,
-		User:         user,
-		Pwd:          pwd,
-		Addr:         addr,
-		DBName:       dbname,
-		Extra:        extra,
-		MaxIdleConns: 10,
-		MaxOpenConns: 100,
+// newDAOConfig builds a dao.Config with the pool limits applied. Zero
+// values select the built-in defaults (10 idle / 100 open / 300 s max
+// lifetime); the finite max lifetime recycles idle connections before the
+// server's wait_timeout drops them and logs "closing bad idle connection"
+// (#2824). Negative values fail fast instead of silently changing
+// database/sql semantics (a negative MaxOpenConns means "unlimited").
+func (c *Config) newDAOConfig(driver, user, pwd, addr, dbname string, extra map[string]string) (dao.Config, error) {
+	if c.MySQLMaxIdleConns < 0 || c.MySQLMaxOpenConns < 0 || c.MySQLMaxConnLifeTimeSeconds < 0 {
+		return dao.Config{}, fmt.Errorf(
+			"mysql pool limits must not be negative (mysql_max_idle_conns=%d mysql_max_open_conns=%d mysql_max_conn_life_time_seconds=%d; set 0 to use the defaults 10/100/300)",
+			c.MySQLMaxIdleConns, c.MySQLMaxOpenConns, c.MySQLMaxConnLifeTimeSeconds)
 	}
+	maxIdle, maxOpen, maxLife := c.MySQLMaxIdleConns, c.MySQLMaxOpenConns, c.MySQLMaxConnLifeTimeSeconds
+	if maxIdle == 0 {
+		maxIdle = 10
+	}
+	if maxOpen == 0 {
+		maxOpen = 100
+	}
+	if maxLife == 0 {
+		maxLife = 300
+	}
+	return dao.Config{
+		Driver:                 driver,
+		User:                   user,
+		Pwd:                    pwd,
+		Addr:                   addr,
+		DBName:                 dbname,
+		Extra:                  extra,
+		MaxIdleConns:           maxIdle,
+		MaxOpenConns:           maxOpen,
+		MaxConnLifeTimeSeconds: maxLife,
+	}, nil
 }
 
 // MySQLPortOrDefault returns the configured MySQL port or 3306.
@@ -531,6 +560,21 @@ func overrideFromEnv(cfg *Config) error {
 	}
 	if v := os.Getenv("CUBE_SANDBOX_MYSQL_DB"); v != "" {
 		cfg.MySQLDB = v
+	}
+	if v := os.Getenv("CUBE_SANDBOX_MYSQL_MAX_IDLE_CONNS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.MySQLMaxIdleConns = n
+		}
+	}
+	if v := os.Getenv("CUBE_SANDBOX_MYSQL_MAX_OPEN_CONNS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.MySQLMaxOpenConns = n
+		}
+	}
+	if v := os.Getenv("CUBE_SANDBOX_MYSQL_MAX_CONN_LIFE_TIME_SECONDS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.MySQLMaxConnLifeTimeSeconds = n
+		}
 	}
 	if v := os.Getenv("CUBE_MASTER_ADDR"); v != "" {
 		cfg.CubeMasterAddr = v

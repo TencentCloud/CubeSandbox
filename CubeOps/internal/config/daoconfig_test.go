@@ -421,18 +421,80 @@ func TestDaoConfig_URLPasswordIsDecoded(t *testing.T) {
 	}
 }
 
-// TestDaoConfig_PoolLimits asserts the URL and field paths both set pool limits.
+// TestDaoConfig_PoolLimits asserts the URL and field paths both set pool
+// limits, including the 300 s default max lifetime (#2824: without it idle
+// connections outlive the server's wait_timeout and log errors).
 func TestDaoConfig_PoolLimits(t *testing.T) {
 	urlCfg := &Config{DatabaseURL: "mysql://u:p@h:3306/db"}
 	dc := mustDaoConfig(t, urlCfg)
 	if dc.MaxIdleConns != 10 || dc.MaxOpenConns != 100 {
 		t.Errorf("URL path pool limits = idle %d open %d, want 10/100", dc.MaxIdleConns, dc.MaxOpenConns)
 	}
+	if dc.MaxConnLifeTimeSeconds != 300 {
+		t.Errorf("URL path max conn lifetime = %d, want 300", dc.MaxConnLifeTimeSeconds)
+	}
 
 	fieldCfg := &Config{MySQLHost: "h", MySQLUser: "u", MySQLPassword: "p", MySQLDB: "db"}
 	dc = mustDaoConfig(t, fieldCfg)
 	if dc.MaxIdleConns != 10 || dc.MaxOpenConns != 100 {
 		t.Errorf("field path pool limits = idle %d open %d, want 10/100", dc.MaxIdleConns, dc.MaxOpenConns)
+	}
+	if dc.MaxConnLifeTimeSeconds != 300 {
+		t.Errorf("field path max conn lifetime = %d, want 300", dc.MaxConnLifeTimeSeconds)
+	}
+}
+
+// TestDaoConfig_CustomPoolLimits asserts explicit pool settings flow through
+// both the URL and field paths unchanged.
+func TestDaoConfig_CustomPoolLimits(t *testing.T) {
+	custom := func(c *Config) {
+		c.MySQLMaxIdleConns = 5
+		c.MySQLMaxOpenConns = 50
+		c.MySQLMaxConnLifeTimeSeconds = 60
+	}
+
+	urlCfg := &Config{DatabaseURL: "mysql://u:p@h:3306/db"}
+	custom(urlCfg)
+	dc := mustDaoConfig(t, urlCfg)
+	if dc.MaxIdleConns != 5 || dc.MaxOpenConns != 50 || dc.MaxConnLifeTimeSeconds != 60 {
+		t.Errorf("URL path pool limits = idle %d open %d lifetime %d, want 5/50/60",
+			dc.MaxIdleConns, dc.MaxOpenConns, dc.MaxConnLifeTimeSeconds)
+	}
+
+	fieldCfg := &Config{MySQLHost: "h", MySQLUser: "u", MySQLPassword: "p", MySQLDB: "db"}
+	custom(fieldCfg)
+	dc = mustDaoConfig(t, fieldCfg)
+	if dc.MaxIdleConns != 5 || dc.MaxOpenConns != 50 || dc.MaxConnLifeTimeSeconds != 60 {
+		t.Errorf("field path pool limits = idle %d open %d lifetime %d, want 5/50/60",
+			dc.MaxIdleConns, dc.MaxOpenConns, dc.MaxConnLifeTimeSeconds)
+	}
+}
+
+// TestDaoConfig_NegativePoolLimits_FailsFast asserts a negative pool limit is
+// rejected instead of silently changing database/sql semantics (for example,
+// database/sql treats a negative max_open_conns as unlimited).
+func TestDaoConfig_NegativePoolLimits_FailsFast(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  *Config
+	}{
+		{"negative max_idle_conns", &Config{DatabaseURL: "mysql://u:p@h:3306/db", MySQLMaxIdleConns: -1}},
+		{"negative max_open_conns", &Config{DatabaseURL: "mysql://u:p@h:3306/db", MySQLMaxOpenConns: -1}},
+		{"negative max_conn_life_time_seconds", &Config{DatabaseURL: "mysql://u:p@h:3306/db", MySQLMaxConnLifeTimeSeconds: -1}},
+		{"negative field path", &Config{MySQLHost: "h", MySQLUser: "u", MySQLPassword: "p", MySQLDB: "db", MySQLMaxConnLifeTimeSeconds: -1}},
+	}
+	for _, tc := range cases {
+		dc, err := tc.cfg.DaoConfig()
+		if err == nil {
+			t.Errorf("%s: DaoConfig = nil err, want error", tc.name)
+			continue
+		}
+		if dc.Driver != "" {
+			t.Errorf("%s: DaoConfig returned a populated config alongside the error", tc.name)
+		}
+		if !strings.Contains(err.Error(), "must not be negative") {
+			t.Errorf("%s: error %v does not mention the pool-limit rule", tc.name, err)
+		}
 	}
 }
 
@@ -565,5 +627,93 @@ mysql_db: "cubedb"
 	}
 	if dc.User != "cubeuser" || dc.DBName != "cubedb" {
 		t.Errorf("User/DBName corrupted: %q/%q", dc.User, dc.DBName)
+	}
+}
+
+// TestLoad_MysqlPoolLimitsFromEnv produces a dao.Config from the
+// CUBE_SANDBOX_MYSQL_MAX_* pool env vars on top of the split MySQL fields.
+func TestLoad_MysqlPoolLimitsFromEnv(t *testing.T) {
+	// Clear any ambient DB env vars so the split-field path is actually tested.
+	for _, k := range []string{
+		"DATABASE_URL",
+		"CUBE_SANDBOX_MYSQL_HOST", "CUBE_SANDBOX_MYSQL_PORT",
+		"CUBE_SANDBOX_MYSQL_USER", "CUBE_SANDBOX_MYSQL_PASSWORD", "CUBE_SANDBOX_MYSQL_DB",
+		"CUBE_SANDBOX_MYSQL_MAX_IDLE_CONNS", "CUBE_SANDBOX_MYSQL_MAX_OPEN_CONNS",
+		"CUBE_SANDBOX_MYSQL_MAX_CONN_LIFE_TIME_SECONDS",
+	} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("CUBE_OPS_CONFIG", "/nonexistent/path/config.yaml")
+	t.Setenv("CUBE_SANDBOX_MYSQL_HOST", "external-mysql-host")
+	t.Setenv("CUBE_SANDBOX_MYSQL_USER", "cubeuser")
+	t.Setenv("CUBE_SANDBOX_MYSQL_DB", "cubedb")
+	t.Setenv("CUBE_SANDBOX_MYSQL_MAX_IDLE_CONNS", "5")
+	t.Setenv("CUBE_SANDBOX_MYSQL_MAX_OPEN_CONNS", "50")
+	t.Setenv("CUBE_SANDBOX_MYSQL_MAX_CONN_LIFE_TIME_SECONDS", "60")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	dc := mustDaoConfig(t, cfg)
+
+	if dc.MaxIdleConns != 5 || dc.MaxOpenConns != 50 || dc.MaxConnLifeTimeSeconds != 60 {
+		t.Errorf("pool limits = idle %d open %d lifetime %d, want 5/50/60",
+			dc.MaxIdleConns, dc.MaxOpenConns, dc.MaxConnLifeTimeSeconds)
+	}
+}
+
+// TestLoad_MysqlPoolLimitsFromYAML produces a dao.Config from the
+// mysql_max_* YAML keys; unset pool keys must fall back to the defaults.
+func TestLoad_MysqlPoolLimitsFromYAML(t *testing.T) {
+	dir := t.TempDir()
+	yamlPath := dir + "/config.yaml"
+	yamlContent := []byte(`mysql_host: "external-mysql-host"
+mysql_user: "cubeuser"
+mysql_db: "cubedb"
+mysql_max_idle_conns: 5
+mysql_max_open_conns: 50
+mysql_max_conn_life_time_seconds: 60
+`)
+	if err := os.WriteFile(yamlPath, yamlContent, 0o644); err != nil {
+		t.Fatalf("write yaml: %v", err)
+	}
+	t.Setenv("CUBE_OPS_CONFIG", yamlPath)
+	// Clear any ambient env vars that would override the YAML fields.
+	for _, k := range []string{"DATABASE_URL", "CUBE_SANDBOX_MYSQL_HOST", "CUBE_SANDBOX_MYSQL_PORT", "CUBE_SANDBOX_MYSQL_USER", "CUBE_SANDBOX_MYSQL_PASSWORD", "CUBE_SANDBOX_MYSQL_DB", "CUBE_SANDBOX_MYSQL_MAX_IDLE_CONNS", "CUBE_SANDBOX_MYSQL_MAX_OPEN_CONNS", "CUBE_SANDBOX_MYSQL_MAX_CONN_LIFE_TIME_SECONDS"} {
+		t.Setenv(k, "")
+	}
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	dc := mustDaoConfig(t, cfg)
+
+	if dc.MaxIdleConns != 5 || dc.MaxOpenConns != 50 || dc.MaxConnLifeTimeSeconds != 60 {
+		t.Errorf("pool limits = idle %d open %d lifetime %d, want 5/50/60",
+			dc.MaxIdleConns, dc.MaxOpenConns, dc.MaxConnLifeTimeSeconds)
+	}
+}
+
+// TestLoad_MysqlPoolLimitsNegativeEnv_FailsFast asserts a negative pool env
+// var fails at DaoConfig instead of silently changing pool semantics.
+func TestLoad_MysqlPoolLimitsNegativeEnv_FailsFast(t *testing.T) {
+	for _, k := range []string{
+		"DATABASE_URL", "CUBE_SANDBOX_MYSQL_MAX_IDLE_CONNS",
+		"CUBE_SANDBOX_MYSQL_MAX_OPEN_CONNS", "CUBE_SANDBOX_MYSQL_MAX_CONN_LIFE_TIME_SECONDS",
+	} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("CUBE_OPS_CONFIG", "/nonexistent/path/config.yaml")
+	t.Setenv("DATABASE_URL", "mysql://u:p@h:3306/db")
+	t.Setenv("CUBE_SANDBOX_MYSQL_MAX_CONN_LIFE_TIME_SECONDS", "-1")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if _, err := cfg.DaoConfig(); err == nil {
+		t.Errorf("DaoConfig = nil err, want negative pool limit error")
 	}
 }
