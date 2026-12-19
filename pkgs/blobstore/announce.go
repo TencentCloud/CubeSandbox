@@ -43,10 +43,10 @@ func AnnounceBackend(root, driver string) error {
 	existing, err := os.ReadFile(path)
 	if err == nil {
 		got := strings.ToLower(strings.TrimSpace(string(existing)))
-		if got == "" || got == driver {
+		if got == driver {
 			return nil
 		}
-		if got != "s3" || driver != "fs" {
+		if got != "" && (got != "s3" || driver != "fs") {
 			return fmt.Errorf("blobstore: artifact store backend mismatch: volume has %q, this process selected %q", got, driver)
 		}
 	} else if !os.IsNotExist(err) {
