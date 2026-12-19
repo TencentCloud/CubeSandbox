@@ -16,6 +16,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 )
 
 func machineType(n *node.Node) string {
@@ -157,6 +158,24 @@ func hasLegacyVariants(rows []models.TemplateReplica) bool {
 	return false
 }
 
+// readyVariantInfos lists the READY variants that exist but did not match the
+// target, so the returned diagnostics can name both sides of the mismatch.
+func readyVariantInfos(rows []models.TemplateReplica) []sandbox.ReadyVariant {
+	infos := make([]sandbox.ReadyVariant, 0, len(rows))
+	for i := range rows {
+		variantID := strings.TrimSpace(rows[i].TemplateVariantID)
+		if variantID == "" {
+			continue
+		}
+		rv := sandbox.ReadyVariant{VariantID: variantID}
+		if facts := parseFrozenHostFacts(rows[i].OriginHostFactsJSON); facts != nil {
+			rv.KernelRelease = strings.TrimSpace(facts.HostKernelRelease)
+		}
+		infos = append(infos, rv)
+	}
+	return infos
+}
+
 // A nil target is reserved for rootfs-only cold boots, which restore no memory.
 func resolveReadyJFSTemplateVariant(ctx context.Context, templateID string, target *node.Node) (string, error) {
 	var rows []models.TemplateReplica
@@ -179,7 +198,12 @@ func resolveReadyJFSTemplateVariant(ctx context.Context, templateID string, targ
 	var fallback string
 	group, ok := sharedRestoreGroup(target)
 	if !ok {
-		return "", ErrTemplateHasNoReadyReplica
+		return "", &sandbox.NoCompatibleVariantError{
+			TemplateID:      strings.TrimSpace(templateID),
+			NodeID:          target.ID(),
+			FactsIncomplete: true,
+			ReadyVariants:   readyVariantInfos(rows),
+		}
 	}
 	keys := targetRestoreKeys(templateID, target, group, hasLegacyVariants(rows))
 	for i := range rows {
@@ -198,7 +222,14 @@ func resolveReadyJFSTemplateVariant(ctx context.Context, templateID string, targ
 	if fallback != "" {
 		return fallback, nil
 	}
-	return "", ErrTemplateHasNoReadyReplica
+	requested, _ := jfsNodeVariantID(templateID, target)
+	return "", &sandbox.NoCompatibleVariantError{
+		TemplateID:       strings.TrimSpace(templateID),
+		NodeID:           target.ID(),
+		TargetKernel:     strings.TrimSpace(target.HostFacts.HostKernelRelease),
+		RequestedVariant: requested,
+		ReadyVariants:    readyVariantInfos(rows),
+	}
 }
 
 func variantDisambiguator(disambigKey string) string {

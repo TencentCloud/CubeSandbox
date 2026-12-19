@@ -135,6 +135,15 @@ type createSandboxContext struct {
 
 	reschedule bool
 
+	// Scheduling diagnostics for shared-remote template variant binding.
+	// eliminateSelectedHost counts why candidate nodes left the pool, so a
+	// terminal scheduling failure can name the concrete variant mismatch
+	// (e.g. after a host kernel upgrade) instead of a bare "no more
+	// resource". Only touched from the create worker goroutine.
+	bindFailures  int
+	badNodeAdds   int
+	lastBindError error
+
 	// Per-step costs of the post-create write phase, measured
 	// independently so dealMetric can emit cubemaster-post-redis /
 	// cubemaster-post-spec traces. They stay zero on retry / failure
@@ -337,7 +346,7 @@ func (c *createSandboxContext) handleCubelet() {
 
 		if er := c.schedule(); er != nil {
 			err, _ := ret.FromError(er)
-			c.setMasterRsp(int(err.Code()), err.Message())
+			c.setMasterRsp(int(err.Code()), c.schedulingFailureMessage(err))
 			return
 		}
 		if c.selectHost.HostIP() == "" {
@@ -352,7 +361,7 @@ func (c *createSandboxContext) handleCubelet() {
 				c.setMasterRsp(int(status.Code()), status.Message())
 				return
 			}
-			c.selctx.AddLastBadNode(c.selectHost)
+			c.eliminateSelectedHost(nil)
 			c.reschedule = true
 			status, _ := ret.FromError(err)
 			scheduler.RecordReschedule(scheduler.ProfileNameOf(c.selctx), status.Code())
@@ -366,7 +375,7 @@ func (c *createSandboxContext) handleCubelet() {
 				c.setMasterRsp(int(status.Code()), status.Message())
 				return
 			}
-			c.selctx.AddLastBadNode(c.selectHost)
+			c.eliminateSelectedHost(err)
 			c.reschedule = true
 			log.G(c.ctx).Warnf("selected host cannot resolve JFS template variant, reschedule host=%s err=%v",
 				c.selectHost.ID(), err)
@@ -386,7 +395,7 @@ func (c *createSandboxContext) handleCubelet() {
 
 			if c.cubeletRsp != nil && c.cubeletRsp.GetRet() != nil &&
 				errorcode.IsCircutBreakCode(errorcode.MasterCode(c.cubeletRsp.GetRet().GetRetCode())) {
-				c.selctx.AddLastBadNode(c.selectHost)
+				c.eliminateSelectedHost(nil)
 			}
 			continue
 		}
@@ -429,6 +438,11 @@ func (c *createSandboxContext) bindJFSTemplateVariant() error {
 		resolved, err = jfsTemplateVariantResolver(c.ctx, logicalID, nil)
 	}
 	if err != nil || strings.TrimSpace(resolved) == "" {
+		if _, isNoCompat := noCompatibleVariantAs(err); isNoCompat {
+			// The typed error already names the node, its current kernel,
+			// the requested variant, and the variants on record.
+			return ret.Errorf(errorcode.ErrorCode_SelectNodesFailed, "%v", err)
+		}
 		return ret.Errorf(errorcode.ErrorCode_SelectNodesFailed,
 			"JFS template %s has no ready variant for node %s: %v", logicalID, c.selectHost.ID(), err)
 	}
@@ -783,7 +797,7 @@ func (c *createSandboxContext) errorCodeRetry() (retry bool) {
 		c.loopRetry = false
 		c.reschedule = !c.directHost
 		if c.reschedule && c.retryTimes < l.CreateRetryConf.MaxRetry() {
-			c.selctx.AddLastBadNode(c.selectHost)
+			c.eliminateSelectedHost(nil)
 			return true
 		}
 		c.setMasterRsp(int(errorcode.ErrorCode_SelectNodesNoRes), c.cubeletRsp.GetRet().GetRetMsg())
@@ -812,6 +826,35 @@ func (c *createSandboxContext) errorCodeRetry() (retry bool) {
 		}
 	}
 	return false
+}
+
+// eliminateSelectedHost excludes the selected host from further scheduling
+// rounds and records why it left the pool. bindErr is non-nil only when the
+// host was dropped because its template variant binding failed, which lets
+// schedulingFailureMessage report the concrete mismatch at the end.
+func (c *createSandboxContext) eliminateSelectedHost(bindErr error) {
+	c.badNodeAdds++
+	if bindErr != nil {
+		c.bindFailures++
+		c.lastBindError = bindErr
+	}
+	if c.selctx != nil {
+		c.selctx.AddLastBadNode(c.selectHost)
+	}
+}
+
+// schedulingFailureMessage keeps the scheduling-failure code unchanged but,
+// when every eliminated candidate was rejected by template variant binding,
+// replaces the bare "no more resource" message with the concrete variant
+// mismatch so operators see the root cause without digging through
+// CubeMaster logs.
+func (c *createSandboxContext) schedulingFailureMessage(status *ret.Status) string {
+	msg := status.Message()
+	if status.Code() == errorcode.ErrorCode_SelectNodesNoRes &&
+		c.bindFailures > 0 && c.bindFailures == c.badNodeAdds && c.lastBindError != nil {
+		msg = "no more resource: " + c.lastBindError.Error()
+	}
+	return msg
 }
 
 func (c *createSandboxContext) schedule() (err error) {
