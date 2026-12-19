@@ -265,7 +265,7 @@ pub struct DeleteTemplateQuery {
     responses(
         (status = 204, description = "Template or snapshot deleted; data on nodes unreachable past the 15-minute grace period is cleaned in the background once they return"),
         (status = 404, description = "Template or snapshot not found", body = ApiError),
-        (status = 409, description = "Name matches both a template alias and a snapshot, or several snapshots", body = ApiError),
+        (status = 409, description = "A snapshot operation is in progress or the name matches multiple snapshots or both a snapshot and a template alias", body = ApiError),
         (status = 500, description = "Unexpected backend error", body = ApiError)
     )
 )]
