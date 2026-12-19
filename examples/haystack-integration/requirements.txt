@@ -1,0 +1,7 @@
+# Haystack 2.x/3.x Agent + Tool API (haystack.components.agents.Agent,
+# haystack.tools.Tool). Verified against haystack-ai 3.6.0.
+haystack-ai>=2.16,<4
+# Official CubeSandbox Python SDK (from cubesandbox import Sandbox).
+# >=0.6.0 for the envd-process commands/files API this demo relies on.
+cubesandbox>=0.6.0
+python-dotenv
