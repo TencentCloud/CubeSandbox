@@ -21,6 +21,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/hostcompat"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
@@ -498,6 +499,53 @@ func TestSharedVariantBuildAndRedo(t *testing.T) {
 	require.Equal(t, ids[a], locs[0].TemplateVariantID)
 	require.Equal(t, b.ID(), locs[0].NodeID)
 	require.NotEqual(t, ids[a], planPhysicalVariants("tpl", []*node.Node{c}, rows)[c])
+}
+
+// The kernel-upgrade scenario from the strict hf1 contract: the only READY
+// variant was built on the pre-upgrade kernel, the node rebooted into a newer
+// one, and no machine type is bound on either side, so no variant matches.
+// The failure must name both sides of the mismatch instead of a bare
+// "no ready replica" sentinel.
+func TestSharedVariantNoCompatibleVariantDiagnostics(t *testing.T) {
+	t.Cleanup(localcache.ResetNodeCacheForTest())
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { sqlDB.Close() })
+	require.NoError(t, db.AutoMigrate(&models.TemplateReplica{}))
+	old := store.db
+	store.db = db
+	t.Cleanup(func() { store.db = old })
+	builder := sharedNode("a", "6.6.1", "")
+	idOld, _ := jfsNodeVariantID("tpl", builder)
+	r := replicaStatusToModel("tpl", "cubebox", ReplicaStatus{NodeID: builder.ID(), TemplateVariantID: idOld, OriginHostFactsJSON: nodemeta.RestoreMatchFactsJSON(builder.HostFacts), Status: ReplicaStatusReady})
+	require.NoError(t, db.Create(r).Error)
+
+	upgraded := sharedNode("a", "6.6.2", "")
+	idNew, _ := jfsNodeVariantID("tpl", upgraded)
+	_, err = resolveReadyJFSTemplateVariant(context.Background(), "tpl", upgraded)
+	require.ErrorIs(t, err, ErrTemplateHasNoReadyReplica)
+	var noCompat *sandbox.NoCompatibleVariantError
+	require.ErrorAs(t, err, &noCompat)
+	require.Equal(t, "tpl", noCompat.TemplateID)
+	require.Equal(t, upgraded.ID(), noCompat.NodeID)
+	require.Equal(t, "6.6.2", noCompat.TargetKernel)
+	require.Equal(t, idNew, noCompat.RequestedVariant)
+	require.Len(t, noCompat.ReadyVariants, 1)
+	require.Equal(t, idOld, noCompat.ReadyVariants[0].VariantID)
+	require.Equal(t, "6.6.1", noCompat.ReadyVariants[0].KernelRelease)
+	require.Contains(t, noCompat.Error(), "template redo")
+
+	// A node without usable host facts reports the incomplete-facts shape.
+	blind := sharedNode("b", "", "")
+	blind.HostFacts.CPUIDHash = ""
+	_, err = resolveReadyJFSTemplateVariant(context.Background(), "tpl", blind)
+	require.ErrorIs(t, err, ErrTemplateHasNoReadyReplica)
+	require.ErrorAs(t, err, &noCompat)
+	require.True(t, noCompat.FactsIncomplete)
+	require.Len(t, noCompat.ReadyVariants, 1)
 }
 
 func TestSharedVariantLegacyLiveBuilderKeepsBindingBoundary(t *testing.T) {

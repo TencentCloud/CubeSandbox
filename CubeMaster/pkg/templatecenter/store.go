@@ -128,10 +128,13 @@ var (
 type ReplicaStatus struct {
 	buildTail *buildTail // transient until the terminal job update
 
-	NodeID              string `json:"node_id"`
-	NodeIP              string `json:"node_ip"`
-	OriginHostFactsJSON string `json:"-"`
-	OriginMachineType   string `json:"-"`
+	NodeID string `json:"node_id"`
+	NodeIP string `json:"node_ip"`
+	// Frozen origin host facts of the node that built this variant. Exposed
+	// so template diagnostics can show which cpuid_hash/kernel a variant is
+	// bound to, e.g. to spot a replica that predates a host kernel upgrade.
+	OriginHostFactsJSON string `json:"origin_host_facts_json,omitempty"`
+	OriginMachineType   string `json:"origin_machine_type,omitempty"`
 	TemplateVariantID   string `json:"template_variant_id,omitempty"`
 	InstanceType        string `json:"instance_type,omitempty"`
 	Spec                string `json:"spec,omitempty"`
