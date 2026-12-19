@@ -693,10 +693,10 @@ pub(super) fn compute_params(
     if readonly {
         attrs |= UBLK_ATTR_READ_ONLY;
     }
-    if can_flush {
+    if can_flush && !readonly {
         attrs |= UBLK_ATTR_VOLATILE_CACHE;
     }
-    if can_fua {
+    if can_fua && !readonly {
         attrs |= UBLK_ATTR_FUA;
     }
     let max_sectors = (effective_max_io / 512).max(logical_bs / 512);
@@ -727,6 +727,37 @@ pub(super) fn compute_params(
         discard,
         ..Default::default()
     })
+}
+
+/// Open a backend session for a ublk device while separating daemon-level
+/// read-only from device-level read-only.
+///
+/// Overlay `shared-cache` copy-up requires a writable backend session even
+/// when the ublk device is read-only (`force_readonly`, `binding.readonly`,
+/// or `CUBESTOR_L_F_READONLY`); device-level write protection is enforced via
+/// `UBLK_ATTR_READ_ONLY` and `worker.rs`. When the daemon is writable but the
+/// device is requested read-only, fall back to `readonly = true` on `EACCES`
+/// / `EROFS` / `EPERM` so read-only or immutable backing files (e.g. `0444`
+/// or `chattr +i`) still attach and recover cleanly.
+pub(super) fn open_backend_session(
+    backend: &dyn Backend,
+    export: &str,
+    daemon_readonly: bool,
+    device_readonly: bool,
+) -> crate::core::Result<(Arc<dyn crate::core::Session>, bool)> {
+    let session = match backend.open(export, daemon_readonly) {
+        Ok(session) => session,
+        Err(err)
+            if !daemon_readonly
+                && device_readonly
+                && matches!(err.errno, libc::EACCES | libc::EROFS | libc::EPERM) =>
+        {
+            backend.open(export, true)?
+        }
+        Err(err) => return Err(err),
+    };
+    let effective_ro = daemon_readonly || device_readonly || !session.info().writable;
+    Ok((session, effective_ro))
 }
 
 fn attach_device(
@@ -760,13 +791,14 @@ fn attach_device(
         active: true,
     };
 
-    let readonly = shared.readonly || force_readonly;
-    let session = shared
-        .backend
-        .open(export, readonly)
-        .map_err(|err| err.message)?;
+    let (session, effective_ro) = open_backend_session(
+        shared.backend.as_ref(),
+        export,
+        shared.readonly,
+        force_readonly,
+    )
+    .map_err(|err| err.message)?;
     let info = session.info();
-    let effective_ro = readonly || !info.writable;
 
     let max_queues = shared
         .online_cpus
@@ -1225,11 +1257,15 @@ fn recover_one(
         ));
     }
 
-    let readonly = shared.readonly || binding.readonly;
     let open_deadline = Instant::now() + RECOVERY_OPEN_WAIT;
-    let session = loop {
-        match shared.backend.open(&binding.export, readonly) {
-            Ok(s) => break s,
+    let (session, effective_ro) = loop {
+        match open_backend_session(
+            shared.backend.as_ref(),
+            &binding.export,
+            shared.readonly,
+            binding.readonly,
+        ) {
+            Ok(opened) => break opened,
             Err(err)
                 if matches!(err.errno, libc::EBUSY | libc::EAGAIN)
                     && Instant::now() < open_deadline =>
@@ -1241,7 +1277,6 @@ fn recover_one(
     };
 
     let info = session.info();
-    let effective_ro = readonly || !info.writable;
 
     // Linux 6.6 `ublk_quiesce_dev` transitions `state = QUIESCED` before
     // `ublk_ch_release` finishes clearing `UB_STATE_OPEN` from async `io_uring`

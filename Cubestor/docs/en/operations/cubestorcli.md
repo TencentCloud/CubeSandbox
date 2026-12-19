@@ -320,7 +320,7 @@ NBD options:
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--listen` | configured NBD address | Daemon TCP address |
-| `--control` | configured `control-socket` or `/run/cubestor/control/<ip>-<port>.ctl` | Daemon control socket (used by `--reclaimable`) |
+| `--control` | configured `control-socket` or `<control-dir>/<ip>-<port>.ctl` (`/run/cubestor/control` for root, `$XDG_RUNTIME_DIR`/`$TMPDIR` for non-root) | Daemon Unix control socket (used by `--reclaimable`) |
 | `--device` | kernel-chosen free `/dev/nbdN` | Explicit NBD device |
 | `--timeout` | kernel default | Kernel timeout in seconds |
 | `--blocksize` | volume block size | Kernel logical block size |
@@ -332,7 +332,7 @@ NVMe options:
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--listen` | configured NVMe address | Discovery / I/O TCP address |
-| `--control` | configured `control-socket` or `/run/cubestor/control/<ip>-<port>.ctl` | Daemon control socket (used by `--reclaimable`) |
+| `--control` | configured `control-socket` or `<control-dir>/<ip>-<port>.ctl` (`/run/cubestor/control` for root, `$XDG_RUNTIME_DIR`/`$TMPDIR` for non-root) | Daemon Unix control socket (used by `--reclaimable`) |
 | `--readonly` | writable | Set block device read-only (`BLKROSET`) after connect |
 | `--reclaimable` | false | Mark the attached overlay volume `READONLY \| RECLAIMABLE` via the daemon control socket while the daemon holds the file lock (requires `--readonly`) |
 | `--reconnect-delay` | kernel default | `reconnect_delay` (seconds) |
@@ -347,7 +347,7 @@ ublk options:
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--listen` | configured ublk address (`127.0.0.1:10810`) | Daemon ublk loopback TCP control address |
-| `--control` | configured `control-socket` or `/run/cubestor/control/<ip>-<port>.ctl` | Daemon control socket (used by `--reclaimable`) |
+| `--control` | configured `control-socket` or `<control-dir>/<ip>-<port>.ctl` (`/run/cubestor/control` for root, `$XDG_RUNTIME_DIR`/`$TMPDIR` for non-root) | Daemon Unix control socket (used by `--reclaimable`) |
 | `--device` | kernel-chosen free `/dev/ublkbN` | Explicit `/dev/ublkbN` device |
 | `--readonly` | writable | Attach read-only |
 | `--reclaimable` | false | Mark the attached overlay volume `READONLY \| RECLAIMABLE` via the daemon control socket while the daemon holds the file lock (requires `--readonly`) |

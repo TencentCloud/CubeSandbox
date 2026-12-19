@@ -232,6 +232,7 @@ where
     let wake_write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = Arc::clone(&stop);
+    let allow_mutate = unix_path.is_some();
     let thread = thread::Builder::new()
         .name("cubestord-control".to_string())
         .spawn(move || {
@@ -241,6 +242,7 @@ where
                 stop_thread,
                 clients_thread,
                 backend,
+                allow_mutate,
                 accept,
             )
         })
@@ -267,6 +269,7 @@ fn accept_loop<S, F>(
     stop: Arc<AtomicBool>,
     clients: Arc<AtomicUsize>,
     backend: Option<Arc<dyn Backend>>,
+    allow_mutate: bool,
     mut accept: F,
 ) where
     S: Read + Write + AsRawFd + Send + 'static,
@@ -304,7 +307,9 @@ fn accept_loop<S, F>(
         }
         loop {
             match accept() {
-                Ok(stream) => spawn_client(stream, Arc::clone(&clients), backend.clone()),
+                Ok(stream) => {
+                    spawn_client(stream, Arc::clone(&clients), backend.clone(), allow_mutate)
+                }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
@@ -338,8 +343,12 @@ fn set_io_timeout(fd: RawFd) {
     }
 }
 
-fn spawn_client<S>(stream: S, clients: Arc<AtomicUsize>, backend: Option<Arc<dyn Backend>>)
-where
+fn spawn_client<S>(
+    stream: S,
+    clients: Arc<AtomicUsize>,
+    backend: Option<Arc<dyn Backend>>,
+    allow_mutate: bool,
+) where
     S: Read + Write + AsRawFd + Send + 'static,
 {
     let mut current = clients.load(Ordering::Relaxed);
@@ -361,7 +370,7 @@ where
     let _ = thread::Builder::new()
         .name("cubestord-control-io".to_string())
         .spawn(move || {
-            serve(stream, backend.as_deref());
+            serve(stream, backend.as_deref(), allow_mutate);
             drop(permit);
         });
 }
@@ -403,7 +412,11 @@ fn handle_set_local_flags(rest: &str, backend: Option<&dyn Backend>) -> String {
     }
 }
 
-fn serve<S: Read + Write + AsRawFd>(mut stream: S, backend: Option<&dyn Backend>) {
+fn serve<S: Read + Write + AsRawFd>(
+    mut stream: S,
+    backend: Option<&dyn Backend>,
+    allow_mutate: bool,
+) {
     set_io_timeout(stream.as_raw_fd());
     let mut buf = [0u8; 1024];
     let mut n = 0usize;
@@ -454,10 +467,17 @@ fn serve<S: Read + Write + AsRawFd>(mut stream: S, backend: Option<&dyn Backend>
                 None => format!("error invalid perf argument '{other}'\n"),
             },
         }
-    } else if let Some(rest) = line.strip_prefix("SET_LOCAL_FLAGS ") {
-        handle_set_local_flags(rest, backend)
-    } else if line == "SET_LOCAL_FLAGS" {
-        "error SET_LOCAL_FLAGS requires export name and flags\n".to_string()
+    } else if line == "SET_LOCAL_FLAGS" || line.starts_with("SET_LOCAL_FLAGS ") {
+        if !allow_mutate {
+            format!(
+                "error errno={} SET_LOCAL_FLAGS requires a Unix control socket\n",
+                libc::EACCES
+            )
+        } else if let Some(rest) = line.strip_prefix("SET_LOCAL_FLAGS ") {
+            handle_set_local_flags(rest, backend)
+        } else {
+            "error SET_LOCAL_FLAGS requires export name and flags\n".to_string()
+        }
     } else {
         "error unknown command\n".to_string()
     };
@@ -465,6 +485,115 @@ fn serve<S: Read + Write + AsRawFd>(mut stream: S, backend: Option<&dyn Backend>
 }
 
 pub const DEFAULT_CONTROL_DIR: &str = "/run/cubestor/control";
+
+fn default_control_dir_for(
+    euid: u32,
+    xdg_runtime_dir: Option<&std::ffi::OsStr>,
+    temp_dir: &Path,
+) -> PathBuf {
+    if euid == 0 {
+        return PathBuf::from(DEFAULT_CONTROL_DIR);
+    }
+    if let Some(dir) = xdg_runtime_dir
+        .filter(|v| !v.is_empty())
+        .map(Path::new)
+        .filter(|p| p.is_absolute())
+    {
+        return dir.join("cubestor").join("control");
+    }
+    let tmp = if temp_dir.is_absolute() {
+        temp_dir
+    } else {
+        Path::new("/tmp")
+    };
+    tmp.join(format!("cubestor-control-{euid}"))
+}
+
+/// Default directory for auto-derived control sockets.
+///
+/// Root uses `/run/cubestor/control`; non-root processes fall back to
+/// `$XDG_RUNTIME_DIR/cubestor/control` or `$TMPDIR/cubestor-control-<uid>` so
+/// the mandatory control socket remains writable without root privileges.
+pub fn default_control_dir() -> PathBuf {
+    // SAFETY: `geteuid` has no preconditions and is always safe.
+    let euid = unsafe { libc::geteuid() };
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR");
+    default_control_dir_for(euid, xdg.as_deref(), &std::env::temp_dir())
+}
+
+/// Create and validate the auto-derived control socket directory.
+///
+/// Rejects relative paths, symlinks, and non-directories. When running
+/// non-root (`euid != 0`), enforces ownership by the current effective UID and
+/// mode `0700` (no group/other bits), returning an error instead of binding
+/// inside an untrusted directory (e.g. a pre-created path in shared `/tmp`).
+pub fn ensure_default_control_dir(dir: &Path) -> Result<(), String> {
+    // SAFETY: `geteuid` has no preconditions and is always safe.
+    let euid = unsafe { libc::geteuid() };
+    ensure_default_control_dir_for(dir, euid)
+}
+
+fn ensure_default_control_dir_for(dir: &Path, euid: u32) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+
+    if !dir.is_absolute() {
+        return Err(format!(
+            "control socket dir {} must be an absolute path",
+            dir.display()
+        ));
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if !meta.file_type().is_dir() {
+                return Err(format!(
+                    "control socket dir {} is not a directory (refusing symlinks)",
+                    dir.display()
+                ));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir)
+                .map_err(|e| format!("create control socket dir {}: {e}", dir.display()))?;
+        }
+        Err(err) => {
+            return Err(format!("stat control socket dir {}: {err}", dir.display()));
+        }
+    }
+
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|e| format!("stat control socket dir {}: {e}", dir.display()))?;
+    if !meta.file_type().is_dir() {
+        return Err(format!(
+            "control socket dir {} is not a directory (refusing symlinks)",
+            dir.display()
+        ));
+    }
+    if euid != 0 {
+        if meta.uid() != euid {
+            return Err(format!(
+                "control socket dir {} is owned by uid {}, expected {euid}",
+                dir.display(),
+                meta.uid()
+            ));
+        }
+        if (meta.mode() & 0o077) != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("chmod 0700 control socket dir {}: {e}", dir.display()))?;
+        }
+        let verified = fs::symlink_metadata(dir)
+            .map_err(|e| format!("stat control socket dir {}: {e}", dir.display()))?;
+        if !verified.file_type().is_dir()
+            || verified.uid() != euid
+            || (verified.mode() & 0o077) != 0
+        {
+            return Err(format!(
+                "control socket dir {} failed ownership/permission verification",
+                dir.display()
+            ));
+        }
+    }
+    Ok(())
+}
 
 pub fn control_path_beside(listen: &Path) -> PathBuf {
     let mut os = listen.as_os_str().to_os_string();
@@ -476,14 +605,14 @@ pub fn control_path_beside(listen: &Path) -> PathBuf {
 /// when `[common] control-socket` is not explicitly configured.
 ///
 /// Unix listen paths get `<listen>.ctl`; loopback TCP listeners (NBD, NVMe,
-/// ublk) get `/run/cubestor/control/<ip>-<port>.ctl` so every protocol has a
+/// ublk) get `<default_control_dir>/<ip>-<port>.ctl` so every protocol has a
 /// control socket by default without colliding across multi-instance ports.
 pub fn default_control_for_endpoint(endpoint: &str) -> Option<ListenAddr> {
     match parse_endpoint(endpoint).ok()? {
         ListenAddr::Unix(path) => Some(ListenAddr::Unix(control_path_beside(&path))),
         ListenAddr::Tcp(addr) => {
             let ip = addr.ip().to_string().replace(':', "_");
-            let path = PathBuf::from(DEFAULT_CONTROL_DIR).join(format!("{ip}-{}.ctl", addr.port()));
+            let path = default_control_dir().join(format!("{ip}-{}.ctl", addr.port()));
             Some(ListenAddr::Unix(path))
         }
     }
@@ -631,16 +760,17 @@ mod tests {
         let backend = Arc::new(MockBackend {
             calls: Mutex::new(Vec::new()),
         });
-        let server = ControlServer::start_with_backend(
-            parse_endpoint("127.0.0.1:0").unwrap(),
+        let unix_dir =
+            std::env::temp_dir().join(format!("cubestor-ctl-set-flags-{}", std::process::id()));
+        fs::create_dir_all(&unix_dir).unwrap();
+        let unix_sock = unix_dir.join("daemon.ctl");
+        let unix_server = ControlServer::start_with_backend(
+            ListenAddr::Unix(unix_sock.clone()),
             Some(Arc::clone(&backend) as Arc<dyn Backend>),
         )
         .unwrap();
-        let ListenAddr::Tcp(addr) = *server.bound() else {
-            panic!("bound address is not tcp");
-        };
-        let send = |cmd: &str| {
-            let mut stream = TcpStream::connect(addr).unwrap();
+        let send_unix = |cmd: &str| {
+            let mut stream = UnixStream::connect(&unix_sock).unwrap();
             stream.write_all(cmd.as_bytes()).unwrap();
             let mut body = String::new();
             stream.read_to_string(&mut body).unwrap();
@@ -648,19 +778,45 @@ mod tests {
         };
 
         assert_eq!(
-            send("SET_LOCAL_FLAGS vol readonly reclaimable\n"),
+            send_unix("SET_LOCAL_FLAGS vol readonly reclaimable\n"),
             "ok\nupdated 1\nend\n"
         );
         assert_eq!(
-            send("SET_LOCAL_FLAGS missing readonly\n"),
+            send_unix("SET_LOCAL_FLAGS missing readonly\n"),
             format!(
                 "error errno={} missing: export is not attached\n",
                 libc::ENOENT
             )
         );
-        assert!(send("SET_LOCAL_FLAGS\n").starts_with("error "));
-        assert!(send("SET_LOCAL_FLAGS vol\n").starts_with("error "));
-        assert!(send("SET_LOCAL_FLAGS vol bogus\n").starts_with("error "));
+        assert!(send_unix("SET_LOCAL_FLAGS\n").starts_with("error "));
+        assert!(send_unix("SET_LOCAL_FLAGS vol\n").starts_with("error "));
+        assert!(send_unix("SET_LOCAL_FLAGS vol bogus\n").starts_with("error "));
+
+        // Loopback TCP control sockets are unauthenticated and must reject mutating commands.
+        let tcp_server = ControlServer::start_with_backend(
+            parse_endpoint("127.0.0.1:0").unwrap(),
+            Some(Arc::clone(&backend) as Arc<dyn Backend>),
+        )
+        .unwrap();
+        let ListenAddr::Tcp(addr) = *tcp_server.bound() else {
+            panic!("bound address is not tcp");
+        };
+        let send_tcp = |cmd: &str| {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream.write_all(cmd.as_bytes()).unwrap();
+            let mut body = String::new();
+            stream.read_to_string(&mut body).unwrap();
+            body
+        };
+        let tcp_reply = send_tcp("SET_LOCAL_FLAGS vol readonly reclaimable\n");
+        assert_eq!(
+            tcp_reply,
+            format!(
+                "error errno={} SET_LOCAL_FLAGS requires a Unix control socket\n",
+                libc::EACCES
+            )
+        );
+        assert!(send_tcp("STATS\n").starts_with("ok\n"));
 
         let calls = backend.calls.lock().unwrap();
         assert_eq!(
@@ -670,34 +826,37 @@ mod tests {
                 CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE
             )]
         );
-        drop(server);
+        drop(tcp_server);
+        drop(unix_server);
+        let _ = fs::remove_dir_all(&unix_dir);
     }
 
     #[test]
     fn default_control_for_endpoint_derives_distinct_paths_for_all_frontends() {
+        let base = default_control_dir();
         assert_eq!(
             default_control_for_endpoint("127.0.0.1:10809")
                 .unwrap()
                 .to_string_lossy(),
-            "/run/cubestor/control/127.0.0.1-10809.ctl"
+            base.join("127.0.0.1-10809.ctl").to_string_lossy()
         );
         assert_eq!(
             default_control_for_endpoint("127.0.0.1:4420")
                 .unwrap()
                 .to_string_lossy(),
-            "/run/cubestor/control/127.0.0.1-4420.ctl"
+            base.join("127.0.0.1-4420.ctl").to_string_lossy()
         );
         assert_eq!(
             default_control_for_endpoint("127.0.0.1:10810")
                 .unwrap()
                 .to_string_lossy(),
-            "/run/cubestor/control/127.0.0.1-10810.ctl"
+            base.join("127.0.0.1-10810.ctl").to_string_lossy()
         );
         assert_eq!(
             default_control_for_endpoint("[::1]:4420")
                 .unwrap()
                 .to_string_lossy(),
-            "/run/cubestor/control/__1-4420.ctl"
+            base.join("__1-4420.ctl").to_string_lossy()
         );
         assert_eq!(
             default_control_for_endpoint("/run/cubestord.sock")
@@ -705,5 +864,83 @@ mod tests {
                 .to_string_lossy(),
             "/run/cubestord.sock.ctl"
         );
+
+        // Verify root vs non-root runtime directory selection.
+        assert_eq!(
+            default_control_dir_for(
+                0,
+                Some(std::ffi::OsStr::new("/run/user/0")),
+                Path::new("/tmp")
+            ),
+            PathBuf::from(DEFAULT_CONTROL_DIR)
+        );
+        assert_eq!(
+            default_control_dir_for(
+                1000,
+                Some(std::ffi::OsStr::new("/run/user/1000")),
+                Path::new("/tmp")
+            ),
+            PathBuf::from("/run/user/1000/cubestor/control")
+        );
+        assert_eq!(
+            default_control_dir_for(1000, Some(std::ffi::OsStr::new("")), Path::new("/tmp")),
+            PathBuf::from("/tmp/cubestor-control-1000")
+        );
+        assert_eq!(
+            default_control_dir_for(1000, None, Path::new("/tmp")),
+            PathBuf::from("/tmp/cubestor-control-1000")
+        );
+        // Relative XDG_RUNTIME_DIR / TMPDIR must be ignored.
+        assert_eq!(
+            default_control_dir_for(
+                1000,
+                Some(std::ffi::OsStr::new("relative/run")),
+                Path::new("relative/tmp")
+            ),
+            PathBuf::from("/tmp/cubestor-control-1000")
+        );
+    }
+
+    #[test]
+    fn ensure_default_control_dir_validates_symlinks_ownership_and_mode() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root =
+            std::env::temp_dir().join(format!("cubestor-ctl-dir-guard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // Relative paths are rejected.
+        assert!(ensure_default_control_dir_for(Path::new("relative/ctl"), 1000).is_err());
+
+        // Symlinks pointing to a valid directory are rejected.
+        let target = root.join("real-target");
+        fs::create_dir_all(&target).unwrap();
+        let link = root.join("symlink-dir");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = ensure_default_control_dir_for(&link, 0).unwrap_err();
+        assert!(err.contains("refusing symlinks"), "{err}");
+
+        // Non-root check rejects mismatched owner uid.
+        let owned = root.join("owned-dir");
+        fs::create_dir_all(&owned).unwrap();
+        fs::set_permissions(&owned, fs::Permissions::from_mode(0o755)).unwrap();
+        let actual_uid = fs::symlink_metadata(&owned).unwrap().uid();
+        let other_uid = if actual_uid == 12345 { 12346 } else { 12345 };
+        let err = ensure_default_control_dir_for(&owned, other_uid).unwrap_err();
+        assert!(err.contains("owned by uid"), "{err}");
+
+        // Non-root check tightens loose permissions to 0700 when owned by euid.
+        if actual_uid != 0 {
+            ensure_default_control_dir_for(&owned, actual_uid).unwrap();
+            assert_eq!(fs::symlink_metadata(&owned).unwrap().mode() & 0o777, 0o700);
+        } else {
+            // When running tests as root, verify creating a new directory succeeds.
+            let created = root.join("root-created");
+            ensure_default_control_dir_for(&created, 0).unwrap();
+            assert!(fs::symlink_metadata(&created).unwrap().file_type().is_dir());
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

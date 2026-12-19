@@ -8959,6 +8959,15 @@ fn validate_attach_reclaimable(
             "attach --reclaimable requires a daemon control socket (configure [common] control-socket or pass --control)",
         )
     });
+    if matches!(
+        cubestor::control::parse_endpoint(&ep),
+        Ok(cubestor::control::ListenAddr::Tcp(_))
+    ) {
+        die_errno(
+            libc::EACCES,
+            "attach --reclaimable requires a Unix control socket (loopback TCP control sockets do not allow SET_LOCAL_FLAGS)",
+        );
+    }
     Some(ep)
 }
 
@@ -11236,7 +11245,7 @@ Connect a volume through the frontend selected by --config or --frontend.
 NBD:
   --name NAME           Export name.
   --listen ADDR:PORT    Daemon TCP address. Default is the NBD listen address in --config.
-  --control ENDPOINT    Daemon control socket for --reclaimable. Defaults to config or /run/cubestor/control/<ip>-<port>.ctl.
+  --control ENDPOINT    Daemon Unix control socket for --reclaimable. Defaults to config or <control-dir>/<ip>-<port>.ctl.
   --device PATH         /dev/nbdN. Omitted picks a free device.
   --timeout SEC         Kernel timeout.
   --blocksize BYTES     Kernel logical block size.
@@ -11246,7 +11255,7 @@ NBD:
 NVMe:
   --name NAME           Namespace name.
   --listen ADDR:PORT    Discovery address. Default comes from the config.
-  --control ENDPOINT    Daemon control socket for --reclaimable. Defaults to config or /run/cubestor/control/<ip>-<port>.ctl.
+  --control ENDPOINT    Daemon Unix control socket for --reclaimable. Defaults to config or <control-dir>/<ip>-<port>.ctl.
   --readonly            Connect read-only.
   --reclaimable         Mark the attached overlay volume READONLY | RECLAIMABLE via the daemon control socket (requires --readonly).
   --reconnect-delay SEC
@@ -11257,7 +11266,7 @@ NVMe:
 ublk:
   --name NAME           Export name.
   --listen ADDR:PORT    Daemon ublk control address (default 127.0.0.1:10810).
-  --control ENDPOINT    Daemon control socket for --reclaimable. Defaults to config or /run/cubestor/control/<ip>-<port>.ctl.
+  --control ENDPOINT    Daemon Unix control socket for --reclaimable. Defaults to config or <control-dir>/<ip>-<port>.ctl.
   --device PATH         /dev/ublkbN. Omitted lets the kernel pick a free device id.
   --readonly            Attach read-only.
   --reclaimable         Mark the attached overlay volume READONLY | RECLAIMABLE via the daemon control socket (requires --readonly).
@@ -13396,21 +13405,22 @@ end
 
     #[test]
     fn control_endpoint_defaults_for_all_frontend_protocols() {
+        let base = cubestor::control::default_control_dir();
         assert_eq!(
             control_config_endpoint(&None, "127.0.0.1:10809"),
-            "/run/cubestor/control/127.0.0.1-10809.ctl"
+            base.join("127.0.0.1-10809.ctl").to_string_lossy()
         );
         assert_eq!(
             control_config_endpoint(&None, "127.0.0.1:4420"),
-            "/run/cubestor/control/127.0.0.1-4420.ctl"
+            base.join("127.0.0.1-4420.ctl").to_string_lossy()
         );
         assert_eq!(
             control_config_endpoint(&None, "127.0.0.1:10810"),
-            "/run/cubestor/control/127.0.0.1-10810.ctl"
+            base.join("127.0.0.1-10810.ctl").to_string_lossy()
         );
         assert_eq!(
             resolve_attach_control(None, "127.0.0.1:4420").as_deref(),
-            Some("/run/cubestor/control/127.0.0.1-4420.ctl")
+            Some(base.join("127.0.0.1-4420.ctl").to_string_lossy().as_ref())
         );
         assert_eq!(
             resolve_attach_control(Some("/tmp/custom.ctl"), "127.0.0.1:4420").as_deref(),
@@ -13450,7 +13460,7 @@ end
                 |_| None,
             )
             .as_deref(),
-            Some("/run/cubestor/control/127.0.0.1-19999.ctl")
+            Some(base.join("127.0.0.1-19999.ctl").to_string_lossy().as_ref())
         );
     }
 

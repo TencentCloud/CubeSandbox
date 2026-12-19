@@ -10384,9 +10384,8 @@ fn test_local_block_remap_concurrent_clients_follow_chain_and_resize() {
 fn test_control_set_local_flags_attach_reclaim_and_cli_validation() {
     use cubestor::backend::overlay::format::{CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE};
     use cubestor::backend::overlay::reclaim::{run_reclaim, ReclaimRequest, ReclaimRole};
-    use cubestor::control::{parse_endpoint, ControlServer, ListenAddr};
+    use cubestor::control::{ControlServer, ListenAddr};
     use std::io::{Read as _, Write as _};
-    use std::net::TcpStream;
     use std::sync::atomic::AtomicBool;
 
     let env = TestEnv::new("attach-reclaimable-ctl");
@@ -10442,18 +10441,16 @@ fn test_control_set_local_flags_attach_reclaim_and_cli_validation() {
     assert_eq!(report.deleted, 0, "unexpected pre-attach reclaim: {logs:?}");
     assert!(env.local.join("img").exists());
 
-    // 2) Start daemon + control socket, attach via NBD, then set READONLY | RECLAIMABLE over control socket.
+    // 2) Start daemon + Unix control socket (0600), attach via NBD, then set READONLY | RECLAIMABLE over control socket.
     let backend = Arc::new(
         OverlayBackend::open(&env.local, &env.shared, false).expect("open overlay backend"),
     );
+    let ctl_path = env.root.join("cubestord.ctl");
     let ctl = ControlServer::start_with_backend(
-        parse_endpoint("127.0.0.1:0").unwrap(),
+        ListenAddr::Unix(ctl_path.clone()),
         Some(Arc::clone(&backend) as Arc<dyn cubestor::core::Backend>),
     )
     .expect("start control server");
-    let ListenAddr::Tcp(ctl_addr) = *ctl.bound() else {
-        panic!("expected tcp control socket");
-    };
     let srv = NbdServer::start(
         NbdConfig {
             listen: env.listen().parse().unwrap(),
@@ -10469,7 +10466,7 @@ fn test_control_set_local_flags_attach_reclaim_and_cli_validation() {
         let mut client = NbdTestClient::connect(&env.listen(), "img", false);
         assert_eq!(client.pread(0, 4096).unwrap(), vec![0x42u8; 4096]);
 
-        let mut stream = TcpStream::connect(ctl_addr).unwrap();
+        let mut stream = std::os::unix::net::UnixStream::connect(&ctl_path).unwrap();
         stream
             .write_all(b"SET_LOCAL_FLAGS img readonly reclaimable\n")
             .unwrap();
@@ -10535,6 +10532,22 @@ fn test_control_set_local_flags_attach_reclaim_and_cli_validation() {
     ]);
     assert_ne!(rc, 0);
     assert!(err.contains("--reclaimable requires --readonly"), "{err}");
+
+    let (rc, _, err) = run_cli(&[
+        "--frontend",
+        "nbd",
+        "attach",
+        "--listen",
+        "127.0.0.1:10809",
+        "--control",
+        "127.0.0.1:9100",
+        "--name",
+        "img",
+        "--readonly",
+        "--reclaimable",
+    ]);
+    assert_eq!(rc, libc::EACCES);
+    assert!(err.contains("requires a Unix control socket"), "{err}");
 
     let local_conf = env.root.join("local.conf");
     fs::write(

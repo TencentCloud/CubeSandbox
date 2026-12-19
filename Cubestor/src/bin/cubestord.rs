@@ -539,12 +539,9 @@ fn run() -> Result<i32, String> {
     if common.control_socket.is_none() {
         if let ListenAddr::Unix(ref path) = control_addr {
             if let Some(parent) = path.parent() {
-                if let Err(err) = fs::create_dir_all(parent) {
+                if let Err(err) = control::ensure_default_control_dir(parent) {
                     server.shutdown();
-                    return fail_startup(
-                        &mut notify,
-                        format!("create control socket dir {}: {err}", parent.display()),
-                    );
+                    return fail_startup(&mut notify, err);
                 }
             }
         }

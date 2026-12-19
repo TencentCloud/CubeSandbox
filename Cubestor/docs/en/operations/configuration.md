@@ -25,7 +25,7 @@ Keys are case-insensitive and `_` and `-` are equivalent. Boolean values accept 
 | `metrics-listen` | `127.0.0.1:19092` | HTTP `/metrics` listen address (`off` or empty disables; env `CUBESTOR_METRICS_LISTEN`) |
 | `multi-instance` | `false` | Allow more than one daemon instance |
 | `verify-policy` | `off` | Mismatch policy for `DATA_VERIFY` reads: `off`, `warn`, `error`, `abort`, or `fence` |
-| `control-socket` | `/run/cubestor/control/<ip>-<port>.ctl` | Local control socket for `stats`, `perf`, and online policy flags (CLI flag: `--control`). Always enabled for all frontends; set explicitly to override the path or bind loopback `ADDR:PORT`. |
+| `control-socket` | `/run/cubestor/control/<ip>-<port>.ctl` | Local control socket for `stats`, `perf`, and online policy flags (CLI flag: `--control`). Always enabled for all frontends (non-root falls back to `$XDG_RUNTIME_DIR/cubestor/control` or `$TMPDIR/cubestor-control-<uid>`). Set explicitly to override the path or bind loopback `ADDR:PORT` (mutating commands like `SET_LOCAL_FLAGS` / `attach --reclaimable` require a Unix socket). |
 
 ## `[frontend]`
 
