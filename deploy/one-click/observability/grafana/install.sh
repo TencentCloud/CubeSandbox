@@ -637,8 +637,6 @@ EOF
     url: $(yaml_dquote "$(tempo_url)")
     editable: true
     jsonData:
-      serviceMap:
-        datasourceUid: prometheus
       nodeGraph:
         enabled: true
       tracesToMetrics:
@@ -648,6 +646,8 @@ EOF
         tags:
           - key: service.name
             value: service_name
+          - key: cubesandbox.cluster.id
+            value: cluster
         queries:
           - name: Span rate (req/s)
             query: 'sum(rate(traces_span_metrics_calls_total{\$\$__tags}[5m]))'
@@ -912,7 +912,7 @@ EOF
     cat > "${datasource_payload}" <<EOF
 {"name":"Tempo","type":"tempo","uid":"tempo","access":"proxy",
  "url":"$(json_escape "$(tempo_url)")",
- "jsonData":{"serviceMap":{"datasourceUid":"prometheus"},"nodeGraph":{"enabled":true},"tracesToMetrics":{"datasourceUid":"prometheus","spanStartTimeShift":"-5m","spanEndTimeShift":"5m","tags":[{"key":"service.name","value":"service_name"}],"queries":[{"name":"Span rate (req/s)","query":"sum(rate(traces_span_metrics_calls_total{\$__tags}[5m]))"},{"name":"Span error rate (err/s)","query":"sum(rate(traces_span_metrics_calls_total{\$__tags,status_code=\"STATUS_CODE_ERROR\"}[5m]))"}]}${tempo_logs_json}$(json_http_header_names "${traces_auth}" "${traces_tenant}")},
+ "jsonData":{"nodeGraph":{"enabled":true},"tracesToMetrics":{"datasourceUid":"prometheus","spanStartTimeShift":"-5m","spanEndTimeShift":"5m","tags":[{"key":"service.name","value":"service_name"},{"key":"cubesandbox.cluster.id","value":"cluster"}],"queries":[{"name":"Span rate (req/s)","query":"sum(rate(traces_span_metrics_calls_total{\$__tags}[5m]))"},{"name":"Span error rate (err/s)","query":"sum(rate(traces_span_metrics_calls_total{\$__tags,status_code=\"STATUS_CODE_ERROR\"}[5m]))"}]}${tempo_logs_json}$(json_http_header_names "${traces_auth}" "${traces_tenant}")},
  "secureJsonData":{$(json_http_header_values "${traces_auth}" "${traces_tenant}")}}
 EOF
     upsert_datasource_api "${target_url}" "tempo" "${datasource_payload}" "${auth_args[@]}"

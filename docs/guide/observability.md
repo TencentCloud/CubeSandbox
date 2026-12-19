@@ -320,6 +320,7 @@ kubectl get secret -n cube-system \
 | `observability.alerts.extraRules` | `[]` | Additional Prometheus rule groups appended to bundled Prometheus and `PrometheusRule` |
 | `observability.traces.enabled` | `false` | Export component traces through the Collectors (rolls CubeAPI, CubeMaster, CubeTemplateCenter, CubeProxy, and cube-node Pods once) |
 | `observability.traces.guest.enabled` | `false` | Also pull `cube-agent` spans from newly started sandboxes; requires `observability.traces.enabled=true` |
+| `observability.traces.proxy.enabled` | `true` | Automatically wire CubeProxy data-plane tracing (`:4318/v1/traces`) when `observability.traces.enabled=true`; set to `false` to opt CubeProxy out independently |
 | `observability.traces.sampleRatio` | `""` | Optional root sample ratio in `[0, 1]` (e.g. `"0.1"`); empty keeps full sampling (`parentbased_always_on`) |
 | `observability.traces.otlpEndpoint` | `""` | External OTLP/gRPC trace receiver; leave empty for in-cluster Tempo (setting it skips bundled Tempo) |
 | `observability.{metrics,logs,traces}.auth.existingSecret` | `""` | Secret holding external backend `Authorization` and `X-Scope-OrgID` tenant headers |
@@ -615,6 +616,7 @@ one-click users can uncomment settings in the `Observability` section of `deploy
 | | `CUBE_ALERTMANAGER_URL` | empty | Optional external Alertmanager URL (`http://` or `https://`); skips bundled Alertmanager when set |
 | **Traces** | `CUBE_TRACES_ENABLED` | `0` | Export component traces through the local Collector (`1`/`0`); toggling restarts CubeAPI, CubeMaster, CubeTemplateCenter, CubeProxy, and Cubelet once |
 | | `CUBE_TRACES_GUEST_ENABLED` | `0` | Also pull `cube-agent` spans from newly started sandboxes; requires `CUBE_TRACES_ENABLED=1` |
+| | `CUBE_TRACES_PROXY_ENABLED` | `1` | Automatically wire CubeProxy data-plane tracing (`:4318/v1/traces`) when `CUBE_TRACES_ENABLED=1`; set to `0` to opt CubeProxy out independently |
 | | `CUBE_TRACES_OTLP_ENDPOINT` | empty | External OTLP/gRPC receiver; leave empty to use bundled Tempo (setting an address skips deploying bundled Tempo) |
 | | `CUBE_TRACES_AUTHORIZATION` / `CUBE_TRACES_TOKEN` | empty | Optional `Authorization` header (full value or Bearer token, choose one) for external trace receivers and `CUBE_GRAFANA_TEMPO_URL` |
 | | `CUBE_TRACES_TENANT_ID` | empty | Optional `X-Scope-OrgID` tenant header for external trace receivers and `CUBE_GRAFANA_TEMPO_URL` |

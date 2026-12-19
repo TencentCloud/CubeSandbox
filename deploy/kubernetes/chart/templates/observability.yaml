@@ -1498,8 +1498,6 @@ data:
         isDefault: false
         editable: true
         jsonData:
-          serviceMap:
-            datasourceUid: cubesandbox-prometheus
           nodeGraph:
             enabled: true
           tracesToMetrics:
@@ -1509,6 +1507,8 @@ data:
             tags:
               - key: service.name
                 value: service_name
+              - key: cubesandbox.cluster.id
+                value: cluster
             queries:
               - name: Span rate (req/s)
                 query: 'sum(rate(traces_span_metrics_calls_total{$$__tags}[5m]))'

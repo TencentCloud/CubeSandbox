@@ -252,10 +252,16 @@ spec:
               value: {{ .Values.cubeProxy.metrics.listen | quote }}
             {{- end }}
             # Sandbox data-plane tracing: explicit cubeProxy.tracing.endpoint wins;
-            # otherwise follows observability.enabled + observability.traces.enabled.
+            # otherwise follows observability.enabled + observability.traces.enabled
+            # unless observability.traces.proxy.enabled is set to false.
             {{- $proxyExplicitOtel := .Values.cubeProxy.tracing.endpoint | default "" | trim }}
+            {{- $proxyTraceOptIn := true }}
+            {{- $tracesProxyCfg := (.Values.observability.traces | default dict).proxy | default dict }}
+            {{- if hasKey $tracesProxyCfg "enabled" }}
+            {{- $proxyTraceOptIn = $tracesProxyCfg.enabled }}
+            {{- end }}
             {{- $proxyAutoOtel := "" }}
-            {{- if and (eq $proxyExplicitOtel "") .Values.observability.enabled .Values.observability.traces.enabled }}
+            {{- if and (eq $proxyExplicitOtel "") .Values.observability.enabled .Values.observability.traces.enabled $proxyTraceOptIn }}
             {{- $proxyAutoOtel = printf "http://%s.%s.svc.%s:4318/v1/traces" (printf "%s-component-otelcol" (include "cube.fullname" .) | trunc 63 | trimSuffix "-") .Release.Namespace (include "cube.clusterDomain" .) }}
             {{- end }}
             {{- $proxyOtelEndpoint := $proxyExplicitOtel | default $proxyAutoOtel }}

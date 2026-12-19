@@ -596,7 +596,7 @@ one_click_toggle_explicit() {
 # Map CUBE_TRACES_ENABLED / CUBE_TRACES_GUEST_ENABLED onto the variables the
 # components read: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT and CUBE_GUEST_TRACE.
 resolve_one_click_trace_env() {
-  local enabled=0 guest=0
+  local enabled=0 guest=0 proxy=1
   local explicit_endpoint=0 explicit_proxy=0 explicit_guest=0
   case "${CUBE_TRACES_ENABLED:-0}" in
     1|true) enabled=1 ;;
@@ -607,6 +607,11 @@ resolve_one_click_trace_env() {
     1|true) guest=1 ;;
     0|false) ;;
     *) die "CUBE_TRACES_GUEST_ENABLED must be 0 or 1 (got: '${CUBE_TRACES_GUEST_ENABLED}')" ;;
+  esac
+  case "${CUBE_TRACES_PROXY_ENABLED:-1}" in
+    1|true|"") proxy=1 ;;
+    0|false) proxy=0 ;;
+    *) die "CUBE_TRACES_PROXY_ENABLED must be 0 or 1 (got: '${CUBE_TRACES_PROXY_ENABLED}')" ;;
   esac
   if [[ "${enabled}" == "1" && "${ONE_CLICK_ENABLE_OBSERVABILITY:-0}" != "1" ]]; then
     if one_click_observability_intent_declared CUBE_TRACES_ENABLED; then
@@ -666,7 +671,7 @@ resolve_one_click_trace_env() {
       OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="${ONE_CLICK_TRACES_COLLECTOR_ENDPOINT}"
       CUBE_TRACES_MANAGED_ENDPOINT=1
     fi
-    if [[ -z "${CUBE_PROXY_OTEL_ENDPOINT:-}" ]]; then
+    if [[ "${proxy}" == "1" && -z "${CUBE_PROXY_OTEL_ENDPOINT:-}" ]]; then
       CUBE_PROXY_OTEL_ENDPOINT="${ONE_CLICK_TRACES_PROXY_COLLECTOR_ENDPOINT}"
       CUBE_TRACES_MANAGED_PROXY_ENDPOINT=1
     fi
@@ -714,6 +719,7 @@ ONE_CLICK_OBSERVABILITY_INTENT_KEYS=(
   CUBE_ALERT_WEBHOOK_URL
   CUBE_TRACES_ENABLED
   CUBE_TRACES_GUEST_ENABLED
+  CUBE_TRACES_PROXY_ENABLED
   CUBE_TRACES_OTLP_ENDPOINT
   CUBE_TRACES_AUTHORIZATION
   CUBE_TRACES_TOKEN

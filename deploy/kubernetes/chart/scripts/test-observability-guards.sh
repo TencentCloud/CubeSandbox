@@ -610,7 +610,38 @@ grep -Fq 'url: "$${__value.raw}"' "$TMP_DIR/traces-logs-corr.yaml"
 grep -Fq 'tracesToLogsV2:' "$TMP_DIR/traces-logs-corr.yaml"
 grep -Fq 'query: '\''{cubesandbox_cluster_id=~".+"} |= "$${__trace.traceId}"'\''' "$TMP_DIR/traces-logs-corr.yaml"
 grep -Fq 'tracesToMetrics:' "$TMP_DIR/traces-logs-corr.yaml"
+grep -Fq 'key: cubesandbox.cluster.id' "$TMP_DIR/traces-logs-corr.yaml"
+grep -Fq 'value: cluster' "$TMP_DIR/traces-logs-corr.yaml"
 grep -Fq 'traces_span_metrics_calls_total{$$__tags}' "$TMP_DIR/traces-logs-corr.yaml"
+grep -Fq 'nodeGraph:' "$TMP_DIR/traces-logs-corr.yaml"
+if grep -Fq 'serviceMap:' "$TMP_DIR/traces-logs-corr.yaml"; then
+  echo "Tempo datasource must not enable serviceMap without service-graph metrics generation" >&2
+  exit 1
+fi
+
+# Independent CubeProxy tracing opt-out (observability.traces.proxy.enabled=false).
+helm template obs "$CHART_DIR" -n cube-system \
+  --set-string mysql.password=render-only \
+  --set-string mysql.rootPassword=render-only \
+  --set-string redis.password=render-only \
+  --set observability.enabled=true \
+  --set observability.traces.enabled=true \
+  --set observability.traces.proxy.enabled=false \
+  -s templates/proxy.yaml > "$TMP_DIR/traces-proxy-optout.yaml"
+if grep -Fq 'CUBE_PROXY_OTEL_ENDPOINT' "$TMP_DIR/traces-proxy-optout.yaml"; then
+  echo "observability.traces.proxy.enabled=false must skip CubeProxy auto-wiring" >&2
+  exit 1
+fi
+helm template obs "$CHART_DIR" -n cube-system \
+  --set-string mysql.password=render-only \
+  --set-string mysql.rootPassword=render-only \
+  --set-string redis.password=render-only \
+  --set observability.enabled=true \
+  --set observability.traces.enabled=true \
+  --set observability.traces.proxy.enabled=false \
+  --set cubeProxy.tracing.endpoint=http://custom-otel:4318/v1/traces \
+  -s templates/proxy.yaml > "$TMP_DIR/traces-proxy-explicit.yaml"
+grep -Fq 'value: "http://custom-otel:4318/v1/traces"' "$TMP_DIR/traces-proxy-explicit.yaml"
 
 render \
   --set observability.logs.enabled=false \

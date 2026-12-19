@@ -278,6 +278,7 @@ Common Environment Variables:
   CUBE_ALERTMANAGER_CONFIG_FILE     Optional custom alertmanager.yml file path for bundled Alertmanager
   CUBE_TRACES_ENABLED               Collect component traces (0/1, default 0); bundles Tempo when no endpoint is set
   CUBE_TRACES_GUEST_ENABLED         Also pull cube-agent spans inside sandboxes (0/1, default 0)
+  CUBE_TRACES_PROXY_ENABLED         Auto-wire CubeProxy data-plane tracing when traces are on (1/0, default 1)
   CUBE_TRACES_OTLP_ENDPOINT         External OTLP/gRPC trace receiver (default bundled Tempo: http://<tempo-ip>:4417)
   GRAFANA_URL                       Existing Grafana URL for 'dashboards' command (default: http://127.0.0.1:3001)
 EOF
