@@ -18,8 +18,9 @@ metrics = true
 # multi-instance = false
 log-file = /var/log/cubestord.log
 stats-file = /run/cubestord.stats
-# Stats listener, independent of the data plane. Path or ADDR:PORT.
-# Set it explicitly; it is not derived from the frontend listen address.
+# Local control socket (stats, perf, online local-flags). Always enabled for
+# all frontends, defaulting to /run/cubestor/control/<ip>-<port>.ctl.
+# Set explicitly to override with a custom Unix path or loopback ADDR:PORT.
 # control-socket = /run/cubestord.ctl
 # control-socket = 127.0.0.1:9100
 

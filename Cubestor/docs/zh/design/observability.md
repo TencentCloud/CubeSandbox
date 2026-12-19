@@ -16,7 +16,7 @@
 
 ## 统计通道
 
-`control-socket` 或 `--control` 是一条独立监听，可以是路径，也可以是本机回环的 `地址:端口`。不配置就没有这条通道。它不从数据面的 `--listen` 推导，也不是 NBD、NVMe 或 ublk 协议。读写走数据监听，统计走这条通道，避免把管理查询和块请求混在同一个协议里。
+控制通道（`control-socket` 或 `--control`，所有前端默认开启于 `/run/cubestor/control/<ip>-<port>.ctl`）是一条独立的本机 Unix 套接字或回环 `地址:端口` 监听，不属于 NBD、NVMe 或 ublk 数据面协议。读写走数据监听，统计与在线控制命令走这条通道，避免把管理查询和块请求混在同一个协议里。
 
 `cubestorcli stats` 连上之后，按前端、后端和 NBD 输出对齐的表。一次运行打累计值。`--interval` 先打累计，再按间隔打速率。`--export` 只留一个卷。`--source` 取 `all`（默认）/ `frontend` / `backend` / `nbd`。
 
