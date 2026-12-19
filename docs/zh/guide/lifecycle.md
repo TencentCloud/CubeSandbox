@@ -134,6 +134,7 @@ sandbox.run_code("print('back!')")
 - **阻塞暂停的情况**：若沙箱内仍有未关闭的 `cubecli exec` 或交互式会话，暂停会被拒绝，但沙箱保持 `running`（不会变异常）；会话结束后可再次暂停（自动暂停也会自动重试）。
 - **`connect(timeout=...)` 续期规则**：既可恢复 `paused` 沙箱，也可连接 `running` 沙箱。对已运行的沙箱传入正数 `N` 时，会按 `max(当前剩余超时, N)` 从当前时刻重新续期（**只延长不缩短**；如需主动缩短请调用 `set_timeout()`）。传 `None` 保持不变，传 `-1` 设为永不超时，传 `0` 或 `< -1` 返回 `400`。
 - **并发冲突处理**：若另一项暂停/恢复/删除操作仍在进行，连接会返回 `HTTP 503` + `Retry-After: 2`；如果并发请求已完成恢复，`connect()` 直接返回连接信息，而已弃用的 `POST /sandboxes/<id>/resume` 会返回 `409`。
+- **耗时较长的恢复**：恢复可能超过一次请求的时长，例如目标节点需要先下载 rootfs。CubeAPI 从收到请求起约 110 秒后不再等待：`connect` 返回 `HTTP 503` + `Retry-After: 2`；已弃用的 `POST /sandboxes/<id>/resume` 返回 `HTTP 202`，body 为 `{"sandboxID", "state": "resuming", "message"}`，同样带 `Retry-After: 2`。已经开始的恢复会在服务端继续进行，上限是 CubeMaster 的 `create_timeout_insec`（默认 600 秒）。再次调用 `connect` 或 `resume` 即可：仍在进行的恢复会被等待，不会重复发起。对 `resume` 来说，返回 `201`，或者返回 `409` 且 `GET /sandboxes/<id>` 显示沙箱为 `running`，都表示恢复成功。`202` 并不保证恢复正在进行：恢复可能还没开始，例如正在等同一沙箱上的暂停结束。所以之后沙箱仍是 `paused`，不一定代表恢复失败，再调用一次 `resume` 或 `connect` 即可。CubeSandbox 的 Go、Python、Node SDK 会自动重试 `connect` 和 `resume`，最长约 12 分钟。
 
 > 跨计算节点恢复（使用 Cubestor / JuiceFS 共享后端）详见[跨机迁移](./cross-node-snapshot/requirements.md)。
 

@@ -644,6 +644,27 @@ func VolumeIDs(spec *sandboxtypes.CreateCubeSandboxReq) []string {
 	return out
 }
 
+// RootfsArtifactID returns the Master-managed rootfs artifact a create request
+// runs on: the top-level artifact annotation, else the first non-empty
+// container image annotation. Empty means the request names no artifact.
+func RootfsArtifactID(spec *sandboxtypes.CreateCubeSandboxReq) string {
+	if spec == nil {
+		return ""
+	}
+	if id := strings.TrimSpace(spec.Annotations[constants.CubeAnnotationRootfsArtifactID]); id != "" {
+		return id
+	}
+	for _, container := range spec.Containers {
+		if container == nil || container.Image == nil {
+			continue
+		}
+		if id := strings.TrimSpace(container.Image.Annotations[constants.CubeAnnotationRootfsArtifactID]); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
 // UnreferencedVolumeIDs returns candidates no remaining spec on hostID references;
 // ignoredSandboxIDs skip sandboxes, ignoredVolumes skip specific volumes.
 func UnreferencedVolumeIDs(ctx context.Context, hostID string, candidates, ignoredSandboxIDs []string, ignoredVolumes map[string]map[string]struct{}) ([]string, error) {

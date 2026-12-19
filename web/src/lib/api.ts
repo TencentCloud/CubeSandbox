@@ -91,6 +91,7 @@ async function refreshAccessToken(): Promise<string | null> {
 interface ApiResponse<T = unknown> {
   data: T;
   headers: Headers;
+  status: number;
 }
 
 async function request<T = unknown>(path: string, init: ApiInit = {}): Promise<ApiResponse<T>> {
@@ -136,7 +137,7 @@ async function request<T = unknown>(path: string, init: ApiInit = {}): Promise<A
       `${resp.status} ${resp.statusText}`;
     throw new ApiError(resp.status, String(msg), body);
   }
-  return { data: body as T, headers: resp.headers };
+  return { data: body as T, headers: resp.headers, status: resp.status };
 }
 
 export async function api<T = unknown>(path: string, init: ApiInit = {}): Promise<T> {
@@ -144,13 +145,13 @@ export async function api<T = unknown>(path: string, init: ApiInit = {}): Promis
   return data;
 }
 
-/// Like `api`, but also surfaces the response headers so callers can read
-/// continuation cursors such as `x-next-token` that ride in headers rather
-/// than in the body.
+/// Like `api`, but also surfaces the response headers and status so callers
+/// can read continuation cursors such as `x-next-token` that ride in headers
+/// rather than in the body, or tell a 202 from a 201.
 export async function apiWithHeaders<T = unknown>(
   path: string,
   init: ApiInit = {},
-): Promise<{ data: T; headers: Headers }> {
+): Promise<{ data: T; headers: Headers; status: number }> {
   return request<T>(path, init);
 }
 
