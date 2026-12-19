@@ -7,6 +7,8 @@ import (
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -14,7 +16,7 @@ import (
 )
 
 func TestRunWarmupCompletesBeforeBenchmark(t *testing.T) {
-	requestBody, err := buildCreateRequestBody("tpl-warmup", "", networkPolicyNone)
+	requestBody, err := (&Config{NetworkPolicy: networkPolicyNone}).buildCreateRequestBody("tpl-warmup", nil)
 	if err != nil {
 		t.Fatalf("buildCreateRequestBody returned error: %v", err)
 	}
@@ -60,7 +62,7 @@ func TestBenchOneSendsHostMountMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatalf("prepareHostMount returned error: %v", err)
 	}
-	requestBody, err := buildCreateRequestBody("tpl-test", hostMountValue, networkPolicyNone)
+	requestBody, err := (&Config{hostMountValue: hostMountValue, NetworkPolicy: networkPolicyNone}).buildCreateRequestBody("tpl-test", nil)
 	if err != nil {
 		t.Fatalf("buildCreateRequestBody returned error: %v", err)
 	}
@@ -113,6 +115,9 @@ func TestBenchOneSendsHostMountMetadata(t *testing.T) {
 	if result.Err != "" {
 		t.Fatalf("benchOne returned error: %s", result.Err)
 	}
+	if result.SandboxID != "sb-test-001" {
+		t.Fatalf("SandboxID=%q", result.SandboxID)
+	}
 	select {
 	case err := <-handlerErrCh:
 		t.Fatal(err)
@@ -130,7 +135,7 @@ func TestBenchOneSendsHostMountMetadata(t *testing.T) {
 }
 
 func TestBenchOneDeletePath(t *testing.T) {
-	requestBody, err := buildCreateRequestBody("tpl-delete", "", networkPolicyNone)
+	requestBody, err := (&Config{NetworkPolicy: networkPolicyNone}).buildCreateRequestBody("tpl-delete", nil)
 	if err != nil {
 		t.Fatalf("buildCreateRequestBody returned error: %v", err)
 	}
@@ -375,5 +380,217 @@ func TestBenchOneLegacyLeavesScheduledFieldsZero(t *testing.T) {
 	}
 	if r.TemplateID != "" || r.ScheduledArrivalMs != 0 || r.ActualStartMs != 0 || r.SchedDelayMs != 0 || r.LifetimeMs != 0 {
 		t.Fatalf("legacy result has scheduled fields set: %+v", r)
+	}
+}
+
+func TestBenchOneKeepsOwnershipWhenDeleteFails(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "owned-ids.txt")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			fmt.Fprint(w, `{"sandboxID":"sb-owned"}`)
+			return
+		}
+		journal, err := os.ReadFile(path)
+		if err != nil || string(journal) != "sb-owned\n" {
+			t.Errorf("journal before DELETE=%q, err=%v", journal, err)
+		}
+		http.Error(w, "delete failed", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	result := benchOne(server.Client(), &Config{
+		APIURL: server.URL, Mode: "create-delete", OwnedIDsFile: path,
+	}, 1)
+	if result.SandboxID != "sb-owned" || result.Err == "" {
+		t.Fatalf("result=%+v, want ownership retained alongside delete error", result)
+	}
+}
+
+func TestBenchOneCleansUpAfterJournalError(t *testing.T) {
+	for _, tc := range []struct {
+		mode         string
+		deleteStatus int
+	}{
+		{"create-only", http.StatusNoContent},
+		{"create-delete", http.StatusNoContent},
+		{"create-only", http.StatusInternalServerError},
+	} {
+		t.Run(fmt.Sprintf("%s/%d", tc.mode, tc.deleteStatus), func(t *testing.T) {
+			const id = "sb-training_1"
+			journal := filepath.Join(t.TempDir(), "owned-ids.txt")
+			var calls []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls = append(calls, r.Method+" "+r.URL.RequestURI())
+				if r.Method == http.MethodPost {
+					fmt.Fprintf(w, `{"sandboxID":%q}`, id)
+					return
+				}
+				if r.Header.Get("Authorization") != "Bearer training" {
+					t.Error("cleanup missing authorization")
+				}
+				w.WriteHeader(tc.deleteStatus)
+			}))
+			cfg := &Config{
+				APIURL: server.URL, Mode: tc.mode, OwnedIDsFile: journal,
+				requestHeaders: map[string]string{"Authorization": "Bearer training"},
+			}
+			result := benchOne(server.Client(), cfg, 1)
+			server.Close()
+			want := "POST /sandboxes,DELETE /sandboxes/" + id
+			if got := strings.Join(calls, ","); got != want {
+				t.Fatalf("requests = %q, want %q", got, want)
+			}
+			if result.SandboxID != id || !strings.Contains(result.Err, "ownership journal") || !strings.Contains(result.Err, id) {
+				t.Fatalf("lost journal error or sandbox ID: %+v", result)
+			}
+			if got := strings.Contains(result.Err, "cleanup failed: delete HTTP 500"); got != (tc.deleteStatus == http.StatusInternalServerError) {
+				t.Fatalf("unexpected cleanup status: %q", result.Err)
+			}
+			if _, err := os.Stat(journal); !os.IsNotExist(err) {
+				t.Fatalf("missing journal was recreated: %v", err)
+			}
+		})
+	}
+}
+
+func TestTrainingJournalRefusesAppendAfterTornRecord(t *testing.T) {
+	t.Setenv("CUBE_TRAINING_OWNED_JOURNAL", "guarded-v1")
+	file := filepath.Join(t.TempDir(), "owners")
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := journalOwnedID(file, "first"); err != nil {
+		t.Fatal(err)
+	}
+	// This is the exact file state left by a short regular-file append.
+	f, err := os.OpenFile(file, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("tor"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var deleted []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			fmt.Fprint(w, `{"sandboxID":"next"}`)
+			return
+		}
+		deleted = append(deleted, r.URL.Path)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	result := benchOne(server.Client(), &Config{APIURL: server.URL, Mode: "create-only", OwnedIDsFile: file}, 2)
+	server.Close()
+	if !strings.Contains(result.Err, "incomplete previous ownership record") || len(deleted) != 1 || deleted[0] != "/sandboxes/next" {
+		t.Fatalf("unexpected recovery: %+v, deletes=%v", result, deleted)
+	}
+	data, err := os.ReadFile(file)
+	if err != nil || string(data) != "# cube-bench guarded-v1\nfirst\ntor" {
+		t.Fatalf("journal=%q err=%v", data, err)
+	}
+}
+
+func TestBenchOneRejectsUnsafeOwnedID(t *testing.T) {
+	for _, id := range []string{"", "sb-one\nsb-two", " sb-one", "../another", "sb/another", "sb?x", "sb%2Fanother", "-option"} {
+		t.Run(id, func(t *testing.T) {
+			journal := filepath.Join(t.TempDir(), "owned-ids.txt")
+			if err := os.WriteFile(journal, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost {
+					t.Errorf("unexpected %s %s for invalid ID %q", r.Method, r.URL, id)
+				}
+				fmt.Fprintf(w, `{"sandboxID":%q}`, id)
+			}))
+			defer server.Close()
+			result := benchOne(server.Client(), &Config{Mode: "create-delete", APIURL: server.URL, OwnedIDsFile: journal}, 1)
+			if !strings.Contains(result.Err, "invalid created sandbox ID") {
+				t.Fatalf("result = %+v", result)
+			}
+			if data, err := os.ReadFile(journal); err != nil || len(data) != 0 {
+				t.Fatalf("journal = %q, err = %v", data, err)
+			}
+		})
+	}
+}
+
+// Record when the transport returns the headers and when body consumption begins.
+// A blocking body or journal write must not extend the training selection window.
+type trainingResponse struct {
+	body                    *strings.Reader
+	returnedNS, firstReadNS int64
+}
+
+func (r *trainingResponse) RoundTrip(req *http.Request) (*http.Response, error) {
+	r.returnedNS = trainingMonotonicNS()
+	return &http.Response{StatusCode: http.StatusCreated, Body: r}, nil
+}
+
+func (r *trainingResponse) Read(p []byte) (int, error) {
+	if r.firstReadNS == 0 {
+		r.firstReadNS = trainingMonotonicNS()
+	}
+	return r.body.Read(p)
+}
+
+func (r *trainingResponse) Close() error { return nil }
+
+func TestCreateReturnClockOnlyWithTrainingJournal(t *testing.T) {
+	for _, training := range []bool{false, true} {
+		t.Run(fmt.Sprintf("training-%t", training), func(t *testing.T) {
+			dir := t.TempDir()
+			cfg := Config{APIURL: "http://fixture.invalid", Mode: "create-only", Output: filepath.Join(dir, "report.json")}
+			if training {
+				cfg.OwnedIDsFile = filepath.Join(dir, "owners")
+				if err := os.WriteFile(cfg.OwnedIDsFile, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			transport := &trainingResponse{body: strings.NewReader(`{"sandboxID":"vm-fixture"}`)}
+			res := benchOne(&http.Client{Transport: transport}, &cfg, 1)
+			if res.Err != "" || res.SandboxID != "vm-fixture" {
+				t.Fatalf("create result: %+v", res)
+			}
+			enabled := training && trainingWindowProtocol != ""
+			if enabled {
+				if res.CreateReturnMonoNS <= 0 || res.CreateReturnMonoNS < transport.returnedNS || res.CreateReturnMonoNS > transport.firstReadNS {
+					t.Fatalf("return marker %d outside header/body boundary [%d,%d]", res.CreateReturnMonoNS, transport.returnedNS, transport.firstReadNS)
+				}
+			} else if res.CreateReturnMonoNS != 0 {
+				t.Fatal("unexpected training clock")
+			}
+			if training {
+				data, err := os.ReadFile(cfg.OwnedIDsFile)
+				if err != nil || string(data) != "vm-fixture\n" {
+					t.Fatalf("ownership journal: %q, %v", data, err)
+				}
+			}
+			exportJSON([]IterResult{res}, &cfg)
+			data, err := os.ReadFile(cfg.Output)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var report struct {
+				Config map[string]json.RawMessage
+				Raw    []map[string]json.RawMessage
+			}
+			if err = json.Unmarshal(data, &report); err != nil {
+				t.Fatal(err)
+			}
+			protocol, hasProtocol := report.Config["selection_window"]
+			stamp, hasStamp := report.Raw[0]["create_return_mono_ns"]
+			if hasProtocol != enabled || hasStamp != enabled {
+				t.Fatalf("unexpected protocol %s or timestamp %s", protocol, stamp)
+			}
+			if enabled && (string(protocol) != `"create-return-monotonic-v1"` || string(stamp) != fmt.Sprint(res.CreateReturnMonoNS)) {
+				t.Fatalf("unexpected JSON for training clock: %s %s", protocol, stamp)
+			}
+		})
 	}
 }

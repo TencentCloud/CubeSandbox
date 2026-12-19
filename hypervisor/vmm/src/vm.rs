@@ -174,6 +174,9 @@ pub enum Error {
     #[error("VM is not created")]
     VmNotCreated,
 
+    #[error("Failed to sample training pagemap: {0}")]
+    TrainingPagemap(#[source] anyhow::Error),
+
     #[error("VM is already created")]
     VmAlreadyCreated,
 
@@ -1422,6 +1425,15 @@ impl Vm {
         event_notify!(NotifyEvent::VmShutdown);
 
         Ok(())
+    }
+
+    pub(crate) fn sample_training_pagemap(
+        &self,
+    ) -> anyhow::Result<crate::api::TrainingPagemapSample> {
+        self.memory_manager
+            .lock()
+            .unwrap()
+            .sample_training_pagemap()
     }
 
     pub fn sys_started(&self) -> bool {

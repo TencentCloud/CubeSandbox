@@ -3,19 +3,24 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
 	"net/http"
+	"os"
+	"regexp"
 	"sync"
 	"time"
 )
 
 type IterResult struct {
-	Seq      int
-	CreateMs float64
-	DeleteMs float64
-	Err      string
+	Seq                int
+	SandboxID          string
+	CreateMs           float64
+	CreateReturnMonoNS int64 // Linux training clock, sampled at the CreateMs boundary.
+	DeleteMs           float64
+	Err                string
 
 	// Scheduled-workload diagnostics. All zero in legacy mode.
 	TemplateID         string
@@ -42,6 +47,10 @@ func doBenchCycle(client *http.Client, cfg *Config, body []byte, seq int, delete
 
 	// CREATE
 	t0 := time.Now()
+	var startMonoNS int64
+	if cfg.OwnedIDsFile != "" {
+		startMonoNS = trainingMonotonicNS()
+	}
 	req, err := http.NewRequest("POST", apiURL+"/sandboxes", bytes.NewReader(body))
 	if err != nil {
 		r.Err = fmt.Sprintf("create request build: %v", err)
@@ -53,7 +62,16 @@ func doBenchCycle(client *http.Client, cfg *Config, body []byte, seq int, delete
 	}
 
 	resp, err := client.Do(req)
-	r.CreateMs = float64(time.Since(t0).Microseconds()) / 1000.0
+	if startMonoNS > 0 {
+		// Use one end observation for both the latency and the training cutoff.
+		if end := trainingMonotonicNS(); end >= startMonoNS {
+			r.CreateReturnMonoNS = end
+			r.CreateMs = float64((end-startMonoNS)/1000) / 1000.0
+		}
+	}
+	if r.CreateReturnMonoNS == 0 {
+		r.CreateMs = float64(time.Since(t0).Microseconds()) / 1000.0
+	}
 	if err != nil {
 		r.Err = fmt.Sprintf("create: %v", err)
 		return r
@@ -75,35 +93,55 @@ func doBenchCycle(client *http.Client, cfg *Config, body []byte, seq int, delete
 		r.Err = fmt.Sprintf("create json decode: %v", err)
 		return r
 	}
-
-	// DELETE
-	if cfg.Mode == "create-delete" && cr.SandboxID != "" {
-		if deleteDelay > 0 {
-			time.Sleep(deleteDelay)
-		}
-		t0 = time.Now()
-		dreq, err := http.NewRequest("DELETE", apiURL+"/sandboxes/"+cr.SandboxID, nil)
-		if err != nil {
-			r.Err = fmt.Sprintf("delete request build: %v", err)
+	r.SandboxID = cr.SandboxID
+	if cfg.OwnedIDsFile != "" {
+		// Use the same ID grammar as the training worker's journal reader.
+		if !ownedSandboxID.MatchString(cr.SandboxID) {
+			r.Err = fmt.Sprintf("ownership journal: invalid created sandbox ID %q", cr.SandboxID)
 			return r
 		}
-		for k, v := range cfg.requestHeaders {
-			dreq.Header.Set(k, v)
-		}
-		dresp, err := client.Do(dreq)
-		r.DeleteMs = float64(time.Since(t0).Microseconds()) / 1000.0
-		if err != nil {
-			r.Err = fmt.Sprintf("delete: %v", err)
-			return r
-		}
-		defer dresp.Body.Close()
-		if dresp.StatusCode != 200 && dresp.StatusCode != 204 {
-			r.Err = fmt.Sprintf("delete HTTP %d", dresp.StatusCode)
+		if err := journalOwnedID(cfg.OwnedIDsFile, cr.SandboxID); err != nil {
+			r.Err = fmt.Sprintf("ownership journal for %q: %v", cr.SandboxID, err)
+			// The worker cannot recover this create from the journal.
+			// Release it now, including in create-only mode.
+			if r.DeleteMs, err = deleteSandbox(client, cfg, cr.SandboxID); err != nil {
+				r.Err += "; cleanup failed: " + err.Error()
+			}
 			return r
 		}
 	}
 
+	if cfg.Mode == "create-delete" && cr.SandboxID != "" {
+		if deleteDelay > 0 {
+			time.Sleep(deleteDelay)
+		}
+		if r.DeleteMs, err = deleteSandbox(client, cfg, cr.SandboxID); err != nil {
+			r.Err = err.Error()
+		}
+	}
+
 	return r
+}
+
+func deleteSandbox(client *http.Client, cfg *Config, id string) (float64, error) {
+	start := time.Now()
+	req, err := http.NewRequest(http.MethodDelete, cfg.APIURL+"/sandboxes/"+id, nil)
+	if err != nil {
+		return 0, fmt.Errorf("delete request build: %w", err)
+	}
+	for k, v := range cfg.requestHeaders {
+		req.Header.Set(k, v)
+	}
+	resp, err := client.Do(req)
+	ms := float64(time.Since(start).Microseconds()) / 1000.0
+	if err != nil {
+		return ms, fmt.Errorf("delete: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+		return ms, fmt.Errorf("delete HTTP %d", resp.StatusCode)
+	}
+	return ms, nil
 }
 
 // benchOneScheduled runs one pre-generated request: per-request template,
@@ -115,11 +153,49 @@ func benchOneScheduled(client *http.Client, cfg *Config, sr ScheduledRequest) It
 		t := int64(sr.Lifetime.Seconds()) + 60
 		timeoutS = &t
 	}
-	body, err := buildCreateRequestBodyWithTimeout(sr.TemplateID, cfg.hostMountValue, cfg.NetworkPolicy, timeoutS)
+	body, err := cfg.buildCreateRequestBody(sr.TemplateID, timeoutS)
 	if err != nil {
 		return IterResult{Seq: sr.Seq, Err: fmt.Sprintf("create request body build: %v", err)}
 	}
 	return doBenchCycle(client, cfg, body, sr.Seq, sr.Lifetime)
+}
+
+var ownedSandboxID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
+
+// Different benchmark workers open the same journal independently. Serialize
+// checking its previous record with the append, including on short writes.
+var ownedJournalMu sync.Mutex
+
+func journalOwnedID(path, id string) (err error) {
+	ownedJournalMu.Lock()
+	defer ownedJournalMu.Unlock()
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0600)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, file.Close()) }()
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	record := id + "\n"
+	if info.Size() == 0 {
+		if os.Getenv("CUBE_TRAINING_OWNED_JOURNAL") == "guarded-v1" {
+			record = "# cube-bench guarded-v1\n" + record
+		}
+	} else {
+		var last [1]byte
+		if _, err := file.ReadAt(last[:], info.Size()-1); err != nil {
+			return err
+		}
+		if last[0] != '\n' {
+			return errors.New("incomplete previous ownership record")
+		}
+	}
+	if _, err := file.WriteString(record); err != nil {
+		return err
+	}
+	return file.Sync()
 }
 
 func benchOneDry(cfg *Config, seq int) IterResult {

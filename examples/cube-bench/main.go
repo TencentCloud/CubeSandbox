@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"math/rand"
+	"net"
 	"os"
 	"runtime"
 	"runtime/debug"
@@ -33,6 +34,8 @@ type Config struct {
 	Warmup         int
 	Mode           string
 	Output         string
+	OwnedIDsFile   string // optional training-only ownership journal
+	TrainingNodeIP string
 	APIURL         string
 	APIKey         string
 	ThemeName      string
@@ -67,6 +70,7 @@ type Config struct {
 }
 
 type createRequest struct {
+	DistributionScope   []string              `json:"distributionScope,omitempty"`
 	TemplateID          string                `json:"templateID"`
 	Timeout             *int64                `json:"timeout,omitempty"`
 	AllowInternetAccess *bool                 `json:"allow_internet_access,omitempty"`
@@ -94,16 +98,18 @@ func prepareHostMount(rawJSON string) (string, error) {
 	return compact.String(), nil
 }
 
-func buildCreateRequestBody(template string, hostMount string, networkPolicy string) ([]byte, error) {
-	return buildCreateRequestBodyWithTimeout(template, hostMount, networkPolicy, nil)
-}
-
-func buildCreateRequestBodyWithTimeout(template string, hostMount string, networkPolicy string, timeoutS *int64) ([]byte, error) {
+func (cfg *Config) buildCreateRequestBody(template string, timeoutS *int64) ([]byte, error) {
 	reqBody := createRequest{TemplateID: template, Timeout: timeoutS}
-	if hostMount != "" {
-		reqBody.Metadata = map[string]string{"host-mount": hostMount}
+	if cfg.TrainingNodeIP != "" {
+		if cfg.OwnedIDsFile == "" || net.ParseIP(cfg.TrainingNodeIP) == nil {
+			return nil, fmt.Errorf("--training-node-ip requires an IP address and --owned-ids-file")
+		}
+		reqBody.DistributionScope = []string{cfg.TrainingNodeIP}
 	}
-	switch networkPolicy {
+	if cfg.hostMountValue != "" {
+		reqBody.Metadata = map[string]string{"host-mount": cfg.hostMountValue}
+	}
+	switch cfg.NetworkPolicy {
 	case "", networkPolicyNone:
 		// empty-network baseline (historical cube-bench behavior)
 	case networkPolicyRules:
@@ -112,7 +118,7 @@ func buildCreateRequestBodyWithTimeout(template string, hostMount string, networ
 		reqBody.AllowInternetAccess = &denyAll
 		reqBody.Network = &net
 	default:
-		return nil, fmt.Errorf("unsupported network policy %q", networkPolicy)
+		return nil, fmt.Errorf("unsupported network policy %q", cfg.NetworkPolicy)
 	}
 	return json.Marshal(reqBody)
 }
@@ -132,6 +138,8 @@ func parseConfig() *Config {
 	flag.StringVar(&cfg.Mode, "mode", "create-delete", "Benchmark mode: create-delete | create-only")
 	flag.StringVar(&cfg.Output, "o", "", "Export JSON report to file")
 	flag.StringVar(&cfg.Output, "output", "", "Export JSON report to file")
+	flag.StringVar(&cfg.TrainingNodeIP, "training-node-ip", "", "Training only: confine sample creates to the selected worker IP")
+	flag.StringVar(&cfg.OwnedIDsFile, "owned-ids-file", "", "Training only: durably record created sandbox IDs in a new file")
 	flag.StringVar(&cfg.HostMount, "host-mount", "", "Host mount list as a JSON array")
 	flag.StringVar(&cfg.NetworkPolicy, "network-policy", networkPolicyNone, "Network policy on create: none (no rules) | rules")
 	flag.StringVar(&cfg.NetworkPolicy, "np", networkPolicyNone, "Short for --network-policy")
@@ -270,7 +278,7 @@ func parseConfig() *Config {
 	if bodyTemplate == "" && len(cfg.Templates) > 0 {
 		bodyTemplate = cfg.Templates[0].TemplateID
 	}
-	requestBody, err := buildCreateRequestBody(bodyTemplate, cfg.hostMountValue, cfg.NetworkPolicy)
+	requestBody, err := cfg.buildCreateRequestBody(bodyTemplate, nil)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR: create request body build failed: %v\n", err)
 		os.Exit(1)
@@ -434,6 +442,12 @@ func exportJSON(results []IterResult, cfg *Config) {
 			entry["sched_delay_ms"] = r.SchedDelayMs
 			entry["lifetime_ms"] = r.LifetimeMs
 		}
+		if r.CreateReturnMonoNS > 0 {
+			entry["create_return_mono_ns"] = r.CreateReturnMonoNS
+		}
+		if r.SandboxID != "" {
+			entry["sandbox_id"] = r.SandboxID
+		}
 		if r.Err != "" {
 			entry["error"] = r.Err
 		}
@@ -461,6 +475,9 @@ func exportJSON(results []IterResult, cfg *Config) {
 		"network_allow_out":    cfg.networkFP.AllowOut,
 		"network_rules":        cfg.networkFP.Rules,
 		"network_inject_rules": cfg.networkFP.InjectRules,
+	}
+	if cfg.OwnedIDsFile != "" && trainingWindowProtocol != "" {
+		configBlock["selection_window"] = trainingWindowProtocol
 	}
 	// Code version of the bench binary; omitted when the binary carries no
 	// VCS info. `cube-bench compare` surfaces it via configHighlightKeys.
@@ -608,6 +625,21 @@ func main() {
 		}
 		if cfg.APIKey == "" {
 			fmt.Fprintln(os.Stderr, T.Error.Render("ERROR:")+" API key not set. Use --api-key or set E2B_API_KEY.")
+			os.Exit(1)
+		}
+	}
+	if cfg.OwnedIDsFile != "" {
+		if cfg.DryRun {
+			fmt.Fprintln(os.Stderr, "ERROR: --owned-ids-file requires real sandbox creation")
+			os.Exit(1)
+		}
+		file, err := os.OpenFile(cfg.OwnedIDsFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: ownership journal: %v\n", err)
+			os.Exit(1)
+		}
+		if err := file.Close(); err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: ownership journal: %v\n", err)
 			os.Exit(1)
 		}
 	}
