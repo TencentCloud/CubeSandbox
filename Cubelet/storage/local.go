@@ -1110,9 +1110,13 @@ func (l *local) prefetchRestoreMemoryVolURL(ctx context.Context, opts *workflow.
 	var devPath string
 	// A runtime snapshot may still be publishing. Hybrid seals its completed
 	// memory before sharing it, allowing background upload during restore reads.
+	// Other read-only restores (such as published templates) use the read-only
+	// resolver so a newly materialized local cache gets READONLY | RECLAIMABLE.
 	if resolver, ok := store.(snapshotMemoryResolver); ok &&
 		strings.TrimSpace(annotations[constants.MasterAnnotationRuntimeSnapshotID]) != "" {
 		devPath, err = resolver.ResolveSnapshotMemory(ctx, volumeName, normalizedKind)
+	} else if roResolver, ok := store.(readOnlyVolumeResolver); ok {
+		devPath, err = roResolver.ResolveReadOnlyDevPath(ctx, volumeName, normalizedKind)
 	} else {
 		devPath, err = store.ResolveDevPath(ctx, volumeName, normalizedKind)
 	}
@@ -1126,6 +1130,13 @@ func (l *local) prefetchRestoreMemoryVolURL(ctx context.Context, opts *workflow.
 // memory is mapped by a restore. Capture paths must continue using ResolveDevPath.
 type snapshotMemoryResolver interface {
 	ResolveSnapshotMemory(context.Context, string, string) (string, error)
+}
+
+// readOnlyVolumeResolver attaches a committed read-only volume, materializing
+// a missing local overlay with read-only and reclaimable policy flags when
+// supported by the backend. Capture/writable paths must use ResolveDevPath.
+type readOnlyVolumeResolver interface {
+	ResolveReadOnlyDevPath(context.Context, string, string) (string, error)
 }
 
 // releaseImportedMemoryVol deletes the memory disk this sandbox cloned or

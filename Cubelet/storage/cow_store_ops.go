@@ -381,7 +381,8 @@ func PublishTemplateMemoryFor(ctx context.Context, backend, name string) error {
 	return publisher.PublishTemplateMemory(ctx, name)
 }
 
-// ResolveObjectPath resolves a CoW object to a device/file path on the default Store.
+// ResolveObjectPath resolves a committed CoW snapshot object to a read-only
+// device/file path on the default Store.
 func ResolveObjectPath(ctx context.Context, name, kind string) (string, error) {
 	return ResolveObjectPathFor(ctx, cow.BackendXFS, name, kind)
 }
@@ -395,6 +396,9 @@ func ResolveObjectPathFor(ctx context.Context, backend, name, kind string) (stri
 	normalizedKind, err := normalizeCowKind(kind)
 	if err != nil {
 		return "", err
+	}
+	if roResolver, ok := store.(readOnlyVolumeResolver); ok {
+		return roResolver.ResolveReadOnlyDevPath(ctx, name, normalizedKind)
 	}
 	return store.ResolveDevPath(ctx, name, normalizedKind)
 }
