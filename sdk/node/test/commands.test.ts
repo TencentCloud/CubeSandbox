@@ -7,7 +7,7 @@ import type { AddressInfo } from "node:net";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 
 import { Config } from "../src/config.js";
-import { NEVER_TIMEOUT, Sandbox } from "../src/index.js";
+import { ApiError, CommandHandle, CubeSandboxError, NEVER_TIMEOUT, Sandbox } from "../src/index.js";
 
 const SANDBOX_ID = "sb-test-001";
 const DOMAIN = "cube.app";
@@ -279,6 +279,307 @@ describe("Commands.run", () => {
       ),
     });
     await expect(sb.commands.run("boom")).rejects.toThrow(/boom/);
+    sb.close();
+  });
+
+  it("streams foreground stdout/stderr callbacks and forwards stdin", async () => {
+    const sb = await createSandbox();
+    const outs: string[] = [];
+    const errs: string[] = [];
+    handler = (req) => {
+      const payload = decodeConnectPayload(req.body);
+      expect(payload.stdin).toBe(true);
+      return {
+        status: 200,
+        buffer: Buffer.concat([
+          connectFrame(0, '{"event":{"start":{"pid":11}}}'),
+          connectFrame(
+            0,
+            JSON.stringify({ event: { data: { stdout: Buffer.from("out\n").toString("base64") } } }),
+          ),
+          connectFrame(
+            0,
+            JSON.stringify({ event: { data: { stderr: Buffer.from("err\n").toString("base64") } } }),
+          ),
+          connectFrame(0, '{"event":{"end":{"exitCode":0,"exited":true}}}'),
+          connectFrame(0x02, "{}"),
+        ]),
+      };
+    };
+
+    const result = await sb.commands.run("echo out", {
+      stdin: true,
+      onStdout: (c) => outs.push(c),
+      onStderr: (c) => errs.push(c),
+    });
+    expect(result).toEqual({ stdout: "out\n", stderr: "err\n", exitCode: 0 });
+    expect(outs).toEqual(["out\n"]);
+    expect(errs).toEqual(["err\n"]);
+    sb.close();
+  });
+});
+
+describe("Commands background & process control", () => {
+  it("runs a background command, streams chunks, and collects CommandResult on wait", async () => {
+    const sb = await createSandbox();
+    const handleOut: string[] = [];
+    const waitOut: string[] = [];
+    const stderrOut: string[] = [];
+
+    handler = (req) => {
+      expect(req.pathname).toBe("/process.Process/Start");
+      expect(req.headers["connect-timeout-ms"]).toBeUndefined();
+      const payload = decodeConnectPayload(req.body) as {
+        stdin: boolean;
+        process: { cmd: string; args: string[]; envs: Record<string, string>; cwd?: string };
+      };
+      expect(payload.stdin).toBe(true);
+      expect(payload.process.cwd).toBe("/work");
+      expect(payload.process.envs).toEqual({ FOO: "bar" });
+      return {
+        status: 200,
+        buffer: Buffer.concat([
+          connectFrame(0, '{"event":{"start":{"pid":4242}}}'),
+          connectFrame(
+            0,
+            JSON.stringify({ event: { data: { stdout: Buffer.from("hello ").toString("base64") } } }),
+          ),
+          connectFrame(
+            0,
+            JSON.stringify({ event: { data: { stderr: Buffer.from("warn\n").toString("base64") } } }),
+          ),
+          connectFrame(
+            0,
+            JSON.stringify({ event: { data: { stdout: Buffer.from("world\n").toString("base64") } } }),
+          ),
+          connectFrame(0, '{"event":{"end":{"exitCode":0,"exited":true}}}'),
+          connectFrame(0x02, "{}"),
+        ]),
+      };
+    };
+
+    const handle = await sb.commands.run("echo hello world", {
+      background: true,
+      stdin: true,
+      cwd: "/work",
+      envs: { FOO: "bar" },
+      onStdout: (c) => handleOut.push(c),
+      onStderr: (c) => stderrOut.push(c),
+    });
+    expect(handle).toBeInstanceOf(CommandHandle);
+    expect(handle.pid).toBe(4242);
+    expect(handle.exitCode).toBeNull();
+
+    const result = await handle.wait({ onStdout: (c) => waitOut.push(c) });
+    expect(result).toEqual({ stdout: "hello world\n", stderr: "warn\n", exitCode: 0 });
+    expect(handle.exitCode).toBe(0);
+    expect(handleOut).toEqual(["hello ", "world\n"]);
+    expect(waitOut).toEqual(["hello ", "world\n"]);
+    expect(stderrOut).toEqual(["warn\n"]);
+    expect(await handle.wait()).toEqual(result);
+    sb.close();
+  });
+
+  it("returns non-zero exit code on wait() without throwing", async () => {
+    const sb = await createSandbox();
+    handler = () => ({
+      status: 200,
+      buffer: Buffer.concat([
+        connectFrame(0, '{"event":{"start":{"pid":77}}}'),
+        connectFrame(
+          0,
+          JSON.stringify({ event: { data: { stderr: Buffer.from("boom\n").toString("base64") } } }),
+        ),
+        connectFrame(0, '{"event":{"end":{"exitCode":2,"exited":true,"error":"exit status 2"}}}'),
+        connectFrame(0x02, "{}"),
+      ]),
+    });
+
+    const handle = await sb.commands.run("exit 2", { background: true });
+    const result = await handle.wait();
+    expect(result).toEqual({ stdout: "", stderr: "boom\n", exitCode: 2 });
+    expect(handle.error).toBe("exit status 2");
+    sb.close();
+  });
+
+  it("supports async iteration with split multi-byte UTF-8 chunks", async () => {
+    const sb = await createSandbox();
+    const raw = Buffer.from("中文", "utf-8");
+    handler = () => ({
+      status: 200,
+      buffer: Buffer.concat([
+        connectFrame(0, '{"event":{"start":{"pid":101}}}'),
+        connectFrame(
+          0,
+          JSON.stringify({ event: { data: { stdout: raw.subarray(0, 2).toString("base64") } } }),
+        ),
+        connectFrame(
+          0,
+          JSON.stringify({ event: { data: { stdout: raw.subarray(2).toString("base64") } } }),
+        ),
+        connectFrame(0, '{"event":{"end":{"exitCode":0,"exited":true}}}'),
+        connectFrame(0x02, "{}"),
+      ]),
+    });
+
+    const handle = await sb.commands.run("echo 中文", { background: true });
+    let combined = "";
+    for await (const chunk of handle) {
+      combined += chunk.stdout ?? "";
+    }
+    expect(combined).toBe("中文");
+    expect(handle.exitCode).toBe(0);
+    sb.close();
+  });
+
+  it("supports list, connect, sendStdin, closeStdin, and kill", async () => {
+    const sb = await createSandbox();
+    handler = (req) => {
+      if (req.pathname === "/process.Process/List") {
+        expect(req.headers["content-type"]).toBe("application/json");
+        return {
+          status: 200,
+          json: {
+            processes: [
+              {
+                pid: 500,
+                tag: "web",
+                config: {
+                  cmd: "/bin/bash",
+                  args: ["-l", "-c", "python -m http.server"],
+                  envs: { PORT: "8000" },
+                  cwd: "/app",
+                },
+              },
+            ],
+          },
+        };
+      }
+      if (req.pathname === "/process.Process/Connect") {
+        expect(decodeConnectPayload(req.body)).toEqual({ process: { pid: 500 } });
+        expect(req.headers["connect-timeout-ms"]).toBeUndefined();
+        return {
+          status: 200,
+          buffer: Buffer.concat([
+            connectFrame(0, '{"event":{"start":{"pid":500}}}'),
+            connectFrame(
+              0,
+              JSON.stringify({ event: { data: { stdout: Buffer.from("serving\n").toString("base64") } } }),
+            ),
+            connectFrame(0, '{"event":{"end":{"exitCode":0,"exited":true}}}'),
+            connectFrame(0x02, "{}"),
+          ]),
+        };
+      }
+      if (req.pathname === "/process.Process/SendInput") {
+        expect(JSON.parse(req.body.toString("utf-8"))).toEqual({
+          process: { pid: 500 },
+          input: { stdin: Buffer.from("hello\n").toString("base64") },
+        });
+        return { status: 200, json: {} };
+      }
+      if (req.pathname === "/process.Process/CloseStdin") {
+        expect(JSON.parse(req.body.toString("utf-8"))).toEqual({ process: { pid: 500 } });
+        return { status: 200, json: {} };
+      }
+      if (req.pathname === "/process.Process/SendSignal") {
+        expect(JSON.parse(req.body.toString("utf-8"))).toEqual({
+          process: { pid: 500 },
+          signal: "SIGNAL_SIGKILL",
+        });
+        return { status: 200, json: {} };
+      }
+      throw new Error(`unexpected path: ${req.pathname}`);
+    };
+
+    const procs = await sb.commands.list();
+    expect(procs).toEqual([
+      {
+        pid: 500,
+        cmd: "/bin/bash",
+        args: ["-l", "-c", "python -m http.server"],
+        envs: { PORT: "8000" },
+        cwd: "/app",
+        tag: "web",
+      },
+    ]);
+
+    const handle = await sb.commands.connect(500);
+    expect(handle.pid).toBe(500);
+    await handle.sendStdin("hello\n");
+    await handle.closeStdin();
+    expect(await handle.kill()).toBe(true);
+    const result = await handle.wait();
+    expect(result).toEqual({ stdout: "serving\n", stderr: "", exitCode: 0 });
+    sb.close();
+  });
+
+  it("returns false from kill() when process is not found and throws ApiError on 500", async () => {
+    const sb = await createSandbox();
+    handler = () => ({
+      status: 404,
+      json: { code: "not_found", message: "process 999 not found" },
+    });
+    expect(await sb.commands.kill(999)).toBe(false);
+
+    handler = () => ({ status: 500, json: { message: "boom" } });
+    await expect(sb.commands.kill(999)).rejects.toThrow(ApiError);
+    sb.close();
+  });
+
+  it("throws CubeSandboxError if background stream closes before start event", async () => {
+    const sb = await createSandbox();
+    handler = () => ({
+      status: 200,
+      buffer: connectFrame(0x02, "{}"),
+    });
+    await expect(sb.commands.run("echo hi", { background: true })).rejects.toThrow(
+      CubeSandboxError,
+    );
+    sb.close();
+  });
+
+  it("does not treat a misrouted 404 HTML page as not_found in kill()", async () => {
+    const sb = await createSandbox();
+    handler = () => ({
+      status: 404,
+      headers: { "content-type": "text/html; charset=utf-8" },
+      buffer: Buffer.from("<!DOCTYPE html><html><body>404 Not Found</body></html>", "utf-8"),
+    });
+    await expect(sb.commands.kill(999)).rejects.toThrow(/CUBE_PROXY_NODE_IP/);
+    sb.close();
+  });
+
+  it("rejects a misrouted 200 HTML page in list()", async () => {
+    const sb = await createSandbox();
+    handler = () => ({
+      status: 200,
+      headers: { "content-type": "text/html; charset=utf-8" },
+      buffer: Buffer.from("<!DOCTYPE html><html><body>Cube Web UI</body></html>", "utf-8"),
+    });
+    await expect(sb.commands.list()).rejects.toThrow(/received HTML instead of a Connect response/);
+    sb.close();
+  });
+
+  it("skips leading keepalive frames before start event", async () => {
+    const sb = await createSandbox();
+    handler = () => ({
+      status: 200,
+      buffer: Buffer.concat([
+        connectFrame(0, '{"event":{"keepalive":{}}}'),
+        connectFrame(0, '{"event":{"start":{"pid":321}}}'),
+        connectFrame(
+          0,
+          JSON.stringify({ event: { data: { stdout: Buffer.from("ok\n").toString("base64") } } }),
+        ),
+        connectFrame(0, '{"event":{"end":{"exitCode":0,"exited":true}}}'),
+        connectFrame(0x02, "{}"),
+      ]),
+    });
+    const handle = await sb.commands.run("echo ok", { background: true });
+    expect(handle.pid).toBe(321);
+    const result = await handle.wait();
+    expect(result).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
     sb.close();
   });
 });

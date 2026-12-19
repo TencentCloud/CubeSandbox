@@ -74,6 +74,18 @@ from cubesandbox import Sandbox
 with Sandbox.create() as sb:
     result = sb.commands.run("echo hello cube")
     print(result.stdout)  # "hello cube\n"
+
+    # 后台命令与进程控制
+    server = sb.commands.run("python3 -m http.server 8000", background=True)
+    procs = sb.commands.list()
+    reattached = sb.commands.connect(server.pid)
+    sb.commands.kill(server.pid)
+
+    # 交互式 stdin 与 EOF
+    proc = sb.commands.run("cat", background=True, stdin=True)
+    proc.send_stdin("hello\n")
+    proc.close_stdin()
+    res = proc.wait(on_stdout=print)
 ```
 
 当省略 `user` 参数时，SDK 默认以 `root` 身份发送请求，以兼容拒绝无显式用户

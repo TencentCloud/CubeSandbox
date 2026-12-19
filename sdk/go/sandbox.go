@@ -428,7 +428,7 @@ func (s *Sandbox) RunCode(ctx context.Context, code string, opts RunCodeOptions)
 }
 
 func (s *Sandbox) Commands() *Commands {
-	return &Commands{starter: s}
+	return &Commands{starter: s, sandbox: s}
 }
 
 func (s *Sandbox) Files() *Files {
