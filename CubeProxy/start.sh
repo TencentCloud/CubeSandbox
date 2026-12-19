@@ -374,14 +374,116 @@ validate_master_wake_env() {
   }
 }
 
+# CUBE_PROXY_WORKER_AFFINITY defaults to auto (use the original config).
+# off inherits the container CPU set. group partitions it at startup and
+# resolves worker_processes auto to the number of allowed logical CPUs.
+# Restart after changing the CPU set or the source config in either opt-in mode.
+# The shipped config may be a read-only mount. Keep the runtime copy beside
+# it so relative includes (notably mime.types) resolve exactly as before.
+# The CPU list of the container, as seen by this process.
+container_cpu_list() {
+  awk '$1 == "Cpus_allowed_list:" {print $2}' /proc/self/status
+}
+
+render_worker_affinity() {
+  local conf="$1" mode="$2" allowed="" tmp
+  case "$mode" in
+    off) ;;
+    group)
+      allowed="$(container_cpu_list)" || {
+        die "cannot read Cpus_allowed_list from /proc/self/status"
+        return 1
+      }
+      [[ -n "$allowed" ]] || { die "Cpus_allowed_list is empty in /proc/self/status"; return 1; }
+      ;;
+    *) die 'CUBE_PROXY_WORKER_AFFINITY must be auto, off or group'; return 1 ;;
+  esac
+  [[ ! -d "$conf.runtime" ]] || { die "$conf.runtime is a directory"; return 1; }
+  tmp="$(mktemp "$conf.XXXXXX")" || {
+    die "cannot configure worker affinity: the directory of $conf must be writable"
+    return 1
+  }
+  if ! build_worker_config "$mode" "$allowed" < "$conf" > "$tmp"; then
+    rm -f "$tmp"
+    die "cannot configure worker affinity in $conf (expected the stock worker directives, an ascending list of CPU IDs 0-127 and at most 1024 workers)"
+    return 1
+  fi
+  if ! mv -f "$tmp" "$conf.runtime"; then
+    rm -f "$tmp"
+    die "cannot configure worker affinity: the directory of $conf must be writable"
+    return 1
+  fi
+}
+
+build_worker_config() {
+  local mode="$1" allowed="$2"
+  awk -v mode="$mode" -v allowed="$allowed" '
+    BEGIN {
+      if (mode == "group") {
+        # Linux lists the allowed logical CPUs in ascending order, with gaps.
+        if (allowed !~ /^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$/) exit 1
+        ranges = split(allowed, part, ",")
+        for (i = 1; i <= ranges; i++) {
+          k = split(part[i], ends, "-")
+          lo = ends[1] + 0
+          hi = ends[k] + 0
+          # The shipped OpenResty image runs on musl, whose CPU set holds
+          # 128 bits: nginx refuses any mask with a bit for CPU 128 or above.
+          if (lo > hi || hi >= 128 || (n && lo <= cpu[n-1])) exit 1
+          for (j = lo; j <= hi; j++) cpu[n++] = j
+        }
+      }
+    }
+    $1 == "worker_processes" && mode == "group" {
+      if (++counts != 1 || $0 !~ /^[[:space:]]*worker_processes[[:space:]]+(auto|[1-9][0-9]*);[[:space:]]*(#.*)?$/) exit 1
+      workers = ($2 ~ /^auto;/ ? n : $2 + 0)
+      if (workers < 1 || workers > 1024) exit 1
+      print "worker_processes " workers ";"
+      next
+    }
+    $1 == "worker_cpu_affinity" {
+      if (++directives != 1 || $0 !~ /^[[:space:]]*worker_cpu_affinity[[:space:]]+auto;[[:space:]]*(#.*)?$/) exit 1
+      if (mode == "off") next
+      if (!workers) exit 1
+      # Aim for four CPUs per group. Balance the remainder and use every
+      # allowed CPU even when there are fewer workers than groups.
+      groups = int((n + 3) / 4)
+      if (groups > workers) groups = workers
+      for (i = 0; i < n; i++) group[cpu[i]] = int(i * groups / n)
+      for (g = 0; g < groups; g++) {
+        for (i = cpu[n-1]; i >= 0; i--)
+          mask[g] = mask[g] ((i in group && group[i] == g) ? "1" : "0")
+      }
+      print "worker_cpu_affinity"
+      for (i = 0; i < workers; i++) print "    " mask[int(i * groups / workers)]
+      print ";"
+      next
+    }
+    { print }
+    END { if (directives != 1) exit 1 }
+  '
+}
+
+# prepare_nginx_args sets NGINX_ARGS for the main configuration file: nothing
+# by default, or -c with the rendered copy when a policy is selected.
+prepare_nginx_args() {
+  local conf="$1" mode="${CUBE_PROXY_WORKER_AFFINITY:-auto}"
+  NGINX_ARGS=()
+  [[ "$mode" != auto ]] || return 0
+  render_worker_affinity "$conf" "$mode" || return 1
+  NGINX_ARGS=(-c "$conf.runtime")
+}
+
 main() {
   validate_master_wake_env || exit 1
   prepare_resolver_include || exit 1
   render_metrics_include || exit 1
   render_log_includes || exit 1
 
+  prepare_nginx_args /usr/local/openresty/nginx/conf/nginx.conf || exit 1
+
   /usr/sbin/crond
-  exec /usr/local/openresty/nginx/sbin/nginx
+  exec /usr/local/openresty/nginx/sbin/nginx ${NGINX_ARGS[@]+"${NGINX_ARGS[@]}"}
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
