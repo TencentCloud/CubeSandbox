@@ -267,7 +267,10 @@ const sb = await Sandbox.create({
   A revoked name cannot be rebound to an old placeholder.
 - Fork copies the source's active bindings with their placeholders. Rotating
   a credential in the child does not change the source. Ordinary creation
-  from a template or snapshot does not inherit these bindings.
+  from a template or snapshot does not inherit these bindings. For new
+  processes, a memory restore overrides a revoked placeholder with an empty
+  value in envd. A filesystem-only restore omits it. Neither operation can
+  change environment values already cached by a running process.
 - No placeholder means no injection. For an allowed but unauthorized host or
   location the placeholder stays literal. Omitting the location (including
   string shorthand) enables both headers and bodies. Explicit options enable

@@ -240,13 +240,20 @@ func networkFixture() *types.UpdateNetworkRequest {
 	return &types.UpdateNetworkRequest{SandboxID: "sb-destroy", InstanceType: "cubebox", CubeNetworkConfig: &types.CubeNetworkConfig{AllowInternetAccess: &no, AllowOut: []string{"8.8.8.8", "10.1.2.3/8", "*.Example.COM"}, DenyOut: []string{"1.2.3.4"}}}
 }
 
+// Install the process-wide patches once per isolated test. Reset only the
+// state they capture between cases, so no case can call a previous fixture.
+func (f *destroyFixture) resetNetworkCase() {
+	*f = destroyFixture{patches: f.patches, spec: lifecycleSpec(), node: true}
+}
+
 func TestCredentialRevocationAfterStorageFailure(t *testing.T) {
 	if webhooktest.Isolated(t) {
 		return
 	}
+	f := setupDestroyFixture(t)
 	for _, keepB := range []bool{true, false} {
 		t.Run(map[bool]string{true: "partial", false: "all"}[keepB], func(t *testing.T) {
-			f := setupDestroyFixture(t)
+			f.resetNetworkCase()
 			p := lifecycleBuffer(t)
 			f.spec.CubeNetworkConfig = &types.CubeNetworkConfig{Credentials: []*cubebox.AgentCredential{
 				{Name: "A", Placeholder: "first", Secret: "old-A"},
@@ -306,9 +313,10 @@ func TestCredentialRevocationBeforeAcknowledgement(t *testing.T) {
 	if webhooktest.Isolated(t) {
 		return
 	}
+	f := setupDestroyFixture(t)
 	for _, fault := range []string{"read", "write", "rpc"} {
 		t.Run(fault, func(t *testing.T) {
-			f := setupDestroyFixture(t)
+			f.resetNetworkCase()
 			p := lifecycleBuffer(t)
 			f.spec.CubeNetworkConfig = &types.CubeNetworkConfig{
 				AllowOut:    []string{"old.example"},
@@ -365,9 +373,10 @@ func TestNetworkBoundary(t *testing.T) {
 	if webhooktest.Isolated(t) {
 		return
 	}
+	f := setupDestroyFixture(t)
 	for _, scenario := range []string{"success", "spec-write-fail", "spec-missing", "rpc-fail", "nil", "oversize", "same", "l7-empty", "mixed", "l7-only", "port-scoped"} {
 		t.Run(scenario, func(t *testing.T) {
-			f := setupDestroyFixture(t)
+			f.resetNetworkCase()
 			p := lifecycleBuffer(t)
 			req := networkFixture()
 			switch scenario {

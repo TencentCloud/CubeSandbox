@@ -178,7 +178,10 @@ func TestCredentialForkAndSnapshotIsolation(t *testing.T) {
 	require.NoError(t, err)
 	deal, run := forkDealCubeboxCreateReqWithTemplateFn, forkCreateSandboxRunFn
 	t.Cleanup(func() { forkDealCubeboxCreateReqWithTemplateFn, forkCreateSandboxRunFn = deal, run })
-	forkDealCubeboxCreateReqWithTemplateFn = func(_ context.Context, req *types.CreateCubeSandboxReq) error { return mergeTemplateNetwork(snap, req) }
+	forkDealCubeboxCreateReqWithTemplateFn = func(_ context.Context, req *types.CreateCubeSandboxReq) error {
+		applySnapshotTemplateAnnotationsAndLabels(snap, req)
+		return mergeTemplateNetwork(snap, req)
+	}
 	forkCreateSandboxRunFn = func(_ context.Context, req *types.CreateCubeSandboxReq) *types.CreateCubeSandboxRes {
 		child = req
 		return &types.CreateCubeSandboxRes{SandboxID: knownSandboxTestID, Ret: &types.Ret{RetCode: 200}}
@@ -234,6 +237,104 @@ func TestCredentialForkAndSnapshotIsolation(t *testing.T) {
 	revoked, err := inheritedForkInputs(ctx, "src", "snap-1")
 	require.NoError(t, err)
 	require.Empty(t, revoked.credentials)
+	require.NotContains(t, revoked.envVars, "KEY")
+}
+
+func TestForkDoesNotReplayRevokedPlaceholders(t *testing.T) {
+	ctx := context.Background()
+	snap, source := credentialSource(), credentialSource()
+	ph := snap.CreateTimeEnvVars["KEY"]
+	snap.CreateTimeEnvVars["NOTE"] = "cube_ph_not_a_credential"
+	snap.Annotations = map[string]string{constants.CubeAnnotationCreateTimeEnvVars: "stale"}
+	source.CubeNetworkConfig.Credentials = nil
+
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(templatecenter.GetTemplateRequest, func(context.Context, string) (*types.CreateCubeSandboxReq, error) { return snap, nil })
+	patches.ApplyFunc(sandboxspec.Get, func(context.Context, string) (*types.CreateCubeSandboxReq, error) { return source, nil })
+	patches.ApplyFunc(templatecenter.RegisterSnapshotRuntimeRefForCreatedSandbox, func(context.Context, string, string, string, string) error { return nil })
+	patches.ApplyGlobalVar(&forkDealCubeboxCreateReqWithTemplateFn, func(_ context.Context, req *types.CreateCubeSandboxReq) error {
+		applySnapshotTemplateAnnotationsAndLabels(snap, req)
+		return mergeTemplateNetwork(snap, req)
+	})
+	var child *types.CreateCubeSandboxReq
+	patches.ApplyGlobalVar(&forkCreateSandboxRunFn, func(_ context.Context, req *types.CreateCubeSandboxReq) *types.CreateCubeSandboxRes {
+		child = req
+		return &types.CreateCubeSandboxRes{SandboxID: knownSandboxTestID, Ret: &types.Ret{RetCode: 200}}
+	})
+	derive := func(mode snapshotmode.Mode) {
+		t.Helper()
+		inputs, err := inheritedForkInputs(ctx, "src", "snap-1")
+		require.NoError(t, err)
+		child = nil
+		_, failure := singleForkDerive(ctx, "test", "snap-1", nil, inputs, "", mode)
+		require.Nil(t, failure)
+		require.NotNil(t, child)
+		require.Equal(t, "demo", child.CreateTimeEnvVars["KEEP"])
+		require.Equal(t, "cube_ph_not_a_credential", child.CreateTimeEnvVars["NOTE"])
+		require.NotContains(t, child.Annotations, constants.CubeAnnotationCreateTimeEnvVars)
+		require.Equal(t, ph, snap.CreateTimeEnvVars["KEY"])
+		// Verify the serialized /init input, not just the pre-merge fork inputs.
+		child.Containers = []*types.Container{{
+			Name: "main", Resources: &types.Resource{Cpu: "1", Mem: "1Gi"},
+			Image: &types.ImageSpec{Image: "busybox:latest"},
+		}}
+		nodeReq, err := sandbox.ConstructCubeletReq(ctx, child)
+		require.NoError(t, err)
+		var env map[string]string
+		require.NoError(t, json.Unmarshal([]byte(nodeReq.Annotations[constants.CubeAnnotationCreateTimeEnvVars]), &env))
+		require.Equal(t, child.CreateTimeEnvVars, env)
+		require.Len(t, nodeReq.GetCubeNetworkConfig().GetCredentials(), len(inputs.credentials))
+		if mode.HasMemory() {
+			// envd merges /init over restored state. Omission keeps the old value.
+			require.Contains(t, child.CreateTimeEnvVars, "KEY")
+			require.Empty(t, child.CreateTimeEnvVars["KEY"])
+		} else {
+			require.NotContains(t, child.CreateTimeEnvVars, "KEY")
+		}
+	}
+	derive(snapshotmode.Full)
+	require.Empty(t, child.CubeNetworkConfig.Credentials)
+	derive(snapshotmode.FsOnly)
+	require.Empty(t, child.CubeNetworkConfig.Credentials)
+
+	// A snapshot taken after removal may have no record of the old binding.
+	revoked := snap.CubeNetworkConfig.Credentials[0]
+	snap.CubeNetworkConfig.Credentials = nil
+	snap.CredentialRevocationPending = true
+	_, err := inheritedForkInputs(ctx, "src", "snap-1")
+	require.Error(t, err)
+	snap.CredentialRevocationPending = false
+	derive(snapshotmode.Full)
+	require.Empty(t, child.CubeNetworkConfig.Credentials)
+
+	// Partial revocation keeps the other binding and its live, rotated value.
+	active := &api.AgentCredential{Name: "OTHER", Placeholder: "cube_ph_" + strings.Repeat("b", 64), Secret: "old"}
+	snap.CubeNetworkConfig.Credentials = []*api.AgentCredential{revoked, active}
+	snap.CreateTimeEnvVars["OTHER"] = active.Placeholder
+	source.CubeNetworkConfig.Credentials = api.CloneCredentials([]*api.AgentCredential{active})
+	source.CubeNetworkConfig.Credentials[0].Secret = "rotated"
+	derive(snapshotmode.Full)
+	require.Len(t, child.CubeNetworkConfig.Credentials, 1)
+	require.Equal(t, "rotated", child.CubeNetworkConfig.Credentials[0].Secret)
+	require.Equal(t, active.Placeholder, child.CreateTimeEnvVars["OTHER"])
+	require.Equal(t, "old", active.Secret)
+
+	ordinary := &types.CreateCubeSandboxReq{CreateTimeEnvVars: map[string]string{"KEY": "ordinary"}}
+	applySnapshotTemplateAnnotationsAndLabels(snap, ordinary)
+	require.NoError(t, mergeTemplateNetwork(snap, ordinary))
+	require.Empty(t, ordinary.CubeNetworkConfig.Credentials)
+	require.Equal(t, "ordinary", ordinary.CreateTimeEnvVars["KEY"])
+	require.Empty(t, ordinary.CreateTimeEnvVars["OTHER"])
+
+	// A same-named ordinary value must not be cleared on name alone.
+	snap.CreateTimeEnvVars["KEY"] = "ordinary"
+	inputs, err := inheritedForkInputs(ctx, "src", "snap-1")
+	require.NoError(t, err)
+	require.Equal(t, "ordinary", inputs.envVars["KEY"])
+	snap.CreateTimeEnvVars["OTHER"] = "mismatch"
+	_, err = inheritedForkInputs(ctx, "src", "snap-1")
+	require.Error(t, err)
 }
 
 func TestRejectMixedCredentialsAfterMerge(t *testing.T) {

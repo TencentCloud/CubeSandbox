@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"strings"
 	"sync"
@@ -167,8 +166,8 @@ func singleForkDerive(
 }
 
 // buildForkCreateReq builds a from-snapshot create request via
-// constructCreateReq, replaying source env vars since the template merge
-// path does not carry CreateTimeEnvVars.
+// constructCreateReq, replaying only the environment validated against
+// the live source. The template merge must not reintroduce revoked values.
 func buildForkCreateReq(
 	requestID string,
 	snapshotID string,
@@ -391,7 +390,10 @@ func inheritedForkInputs(ctx context.Context, sandboxID, snapshotID string) (for
 	if tpl == nil {
 		return forkInputs{}, nil
 	}
-	inputs := forkInputs{envVars: maps.Clone(tpl.CreateTimeEnvVars)}
+	if tpl.CredentialRevocationPending {
+		return forkInputs{}, errors.New("source credential state unavailable for fork")
+	}
+	inputs := forkInputs{envVars: snapshotEnvironment(tpl, false)}
 	if tpl.CubeNetworkConfig == nil || len(tpl.CubeNetworkConfig.Credentials) == 0 {
 		return inputs, nil
 	}
@@ -401,9 +403,10 @@ func inheritedForkInputs(ctx context.Context, sandboxID, snapshotID string) (for
 	}
 	if source.CubeNetworkConfig != nil {
 		for _, c := range source.CubeNetworkConfig.Credentials {
-			if c.GetPlaceholder() == "" || inputs.envVars[c.Name] != c.Placeholder {
+			if c.GetPlaceholder() == "" || tpl.CreateTimeEnvVars[c.Name] != c.Placeholder {
 				return forkInputs{}, errors.New("fork credential does not match snapshot environment")
 			}
+			inputs.envVars[c.Name] = c.Placeholder
 			inputs.credentials = append(inputs.credentials, c)
 		}
 	}
