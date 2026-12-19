@@ -93,7 +93,7 @@ After open, the block map is demand-loaded by page. With a 4 KiB block size, one
 - **Control plane**: `cubestorcli` create / import / clone / sync / check / delete / resize. Headers are complete before a volume is served. If the daemon finds a missing file at open, it fails; it does not create one. Same-host local+shared vs shared-only remote flows: [control plane](control-plane.md).
 - **Data plane**: reads and writes on an open volume. Data hits disk first; the map updates next; flush then persists bitmaps and maps in a fixed order. See [data plane](data-plane.md).
 
-The stats channel is separate and only answers `cubestorcli stats`. Without `control-socket` / `--control` there is no stats listener, and it is never derived from the data listen address.
+The control channel is separate from the data-plane listeners and answers `cubestorcli stats`, `perf`, and online policy flag commands. Every frontend opens it automatically at `/run/cubestor/control/<ip>-<port>.ctl` unless overridden via `control-socket` / `--control`.
 
 ## Startup and shutdown
 

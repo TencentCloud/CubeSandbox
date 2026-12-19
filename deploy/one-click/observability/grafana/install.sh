@@ -7,6 +7,7 @@
 #   - cubesandbox-cluster.json / cubesandbox-node.json / cubesandbox-sandbox.json
 #   - cubesandbox-components.json / cubesandbox-network.json
 #   - cubesandbox-logs.json (selected log backend)
+#   - cubesandbox-traces.json and a Tempo datasource (when traces are on)
 # Also supports importing datasources & dashboards into an existing Grafana
 # instance via HTTP API (`./install.sh dashboards`).
 set -euo pipefail
@@ -130,6 +131,14 @@ logs_authorization() {
   fi
 }
 
+traces_authorization() {
+  if [[ -n "${CUBE_TRACES_AUTHORIZATION:-}" ]]; then
+    printf '%s' "${CUBE_TRACES_AUTHORIZATION}"
+  elif [[ -n "${CUBE_TRACES_TOKEN:-}" ]]; then
+    printf 'Bearer %s' "${CUBE_TRACES_TOKEN}"
+  fi
+}
+
 listen_address() {
   printf '%s' "${CUBE_GRAFANA_LISTEN_ADDRESS:-${CUBE_GRAFANA_LISTEN_ADDR:-0.0.0.0:3001}}"
 }
@@ -226,6 +235,28 @@ loki_url() {
   value="${value%/}"
   value="${value%/otlp}"
   printf '%s' "${value}"
+}
+
+traces_enabled() {
+  obs_traces_enabled
+}
+
+# Defaults to bundled Tempo when traces are on and no external OTLP endpoint is
+# set; empty when traces are off or an external receiver is used without
+# CUBE_GRAFANA_TEMPO_URL.
+tempo_url() {
+  traces_enabled || return 0
+  if [[ -n "${CUBE_GRAFANA_TEMPO_URL:-}" ]]; then
+    printf '%s' "${CUBE_GRAFANA_TEMPO_URL}"
+    return
+  fi
+  if obs_bundled_tempo; then
+    printf 'http://127.0.0.1:3200'
+  fi
+}
+
+traces_dashboard_enabled() {
+  traces_enabled && [[ -n "$(tempo_url)" ]]
 }
 
 logs_dashboard_file() {
@@ -364,8 +395,17 @@ require_config() {
       die "set either generic logs authorization or Elasticsearch-specific credentials, not both"
     fi
   fi
+  if [[ -n "$(tempo_url)" ]]; then
+    require_http_url "Tempo datasource URL" "$(tempo_url)"
+    if [[ -n "${CUBE_TRACES_AUTHORIZATION:-}" && -n "${CUBE_TRACES_TOKEN:-}" ]]; then
+      die "set only one of CUBE_TRACES_AUTHORIZATION and CUBE_TRACES_TOKEN"
+    fi
+    require_single_line "CUBE_TRACES_AUTHORIZATION" "${CUBE_TRACES_AUTHORIZATION:-}"
+    require_single_line "CUBE_TRACES_TOKEN" "${CUBE_TRACES_TOKEN:-}"
+    require_single_line "CUBE_TRACES_TENANT_ID" "${CUBE_TRACES_TENANT_ID:-}"
+  fi
   local dashboard
-  for dashboard in cubesandbox-cluster cubesandbox-node cubesandbox-sandbox cubesandbox-components cubesandbox-network; do
+  for dashboard in cubesandbox-cluster cubesandbox-node cubesandbox-sandbox cubesandbox-components cubesandbox-network cubesandbox-traces; do
     [[ -f "${DASHBOARD_DIR}/${dashboard}.json" ]] || die "missing ${DASHBOARD_DIR}/${dashboard}.json"
   done
   if logs_enabled; then
@@ -507,6 +547,20 @@ EOF
     append_http_header_values_yaml "${datasource_file}" "${metrics_auth}" "${metrics_tenant}"
   fi
 
+  local am_url="${CUBE_GRAFANA_ALERTMANAGER_URL:-${CUBE_ALERTMANAGER_URL:-}}"
+  if [[ -n "${am_url}" ]]; then
+    cat >> "${datasource_file}" <<EOF
+  - name: Alertmanager
+    type: alertmanager
+    uid: alertmanager
+    access: proxy
+    url: $(yaml_dquote "${am_url}")
+    editable: true
+    jsonData:
+      implementation: prometheus
+EOF
+  fi
+
   if logs_enabled; then
   if [[ "${backend}" == "loki" ]]; then
     cat >> "${datasource_file}" <<EOF
@@ -517,8 +571,18 @@ EOF
     url: $(yaml_dquote "${loki_query_url}")
     editable: true
     jsonData:
-      derivedFields: []
 EOF
+    if [[ -n "$(tempo_url)" ]]; then
+      cat >> "${datasource_file}" <<'EOF'
+      derivedFields:
+        - datasourceUid: tempo
+          matcherRegex: 'trace_id["=:\s]+([0-9a-fA-F]{32})'
+          name: TraceID
+          url: "$${__value.raw}"
+EOF
+    else
+      printf '      derivedFields: []\n' >> "${datasource_file}"
+    fi
     append_http_header_names_yaml "${datasource_file}" "${logs_auth}" "${logs_tenant}"
     if [[ -n "${logs_auth}" || -n "${logs_tenant}" ]]; then
       printf '    secureJsonData:\n' >> "${datasource_file}"
@@ -561,6 +625,53 @@ EOF
     fi
   fi
   fi
+  if [[ -n "$(tempo_url)" ]]; then
+    local traces_auth traces_tenant
+    traces_auth="$(traces_authorization)"
+    traces_tenant="${CUBE_TRACES_TENANT_ID:-}"
+    cat >> "${datasource_file}" <<EOF
+  - name: Tempo
+    type: tempo
+    uid: tempo
+    access: proxy
+    url: $(yaml_dquote "$(tempo_url)")
+    editable: true
+    jsonData:
+      nodeGraph:
+        enabled: true
+      tracesToMetrics:
+        datasourceUid: prometheus
+        spanStartTimeShift: "-5m"
+        spanEndTimeShift: "5m"
+        tags:
+          - key: service.name
+            value: service_name
+          - key: cubesandbox.cluster.id
+            value: cluster
+        queries:
+          - name: Span rate (req/s)
+            query: 'sum(rate(traces_span_metrics_calls_total{\$\$__tags}[5m]))'
+          - name: Span error rate (err/s)
+            query: 'sum(rate(traces_span_metrics_calls_total{\$\$__tags,status_code="STATUS_CODE_ERROR"}[5m]))'
+EOF
+    if logs_enabled && [[ "${backend}" == "loki" ]]; then
+      cat >> "${datasource_file}" <<'EOF'
+      tracesToLogsV2:
+        datasourceUid: loki
+        spanStartTimeShift: "-5m"
+        spanEndTimeShift: "5m"
+        filterByTraceID: false
+        filterBySpanID: false
+        customQuery: true
+        query: '{cubesandbox_cluster_id=~".+"} |= "$${__trace.traceId}"'
+EOF
+    fi
+    append_http_header_names_yaml "${datasource_file}" "${traces_auth}" "${traces_tenant}"
+    if [[ -n "${traces_auth}" || -n "${traces_tenant}" ]]; then
+      printf '    secureJsonData:\n' >> "${datasource_file}"
+      append_http_header_values_yaml "${datasource_file}" "${traces_auth}" "${traces_tenant}"
+    fi
+  fi
   chmod 0600 "${datasource_file}"
 
   cat > "${PROVISIONING_DIR}/dashboards/cubesandbox.yaml" <<EOF
@@ -588,6 +699,11 @@ EOF
     cp -f "$(logs_dashboard_file)" "${PROVISIONED_DASHBOARDS_DIR}/cubesandbox-logs.json"
   else
     rm -f "${PROVISIONED_DASHBOARDS_DIR}/cubesandbox-logs.json"
+  fi
+  if traces_dashboard_enabled; then
+    cp -f "${DASHBOARD_DIR}/cubesandbox-traces.json" "${PROVISIONED_DASHBOARDS_DIR}/cubesandbox-traces.json"
+  else
+    rm -f "${PROVISIONED_DASHBOARDS_DIR}/cubesandbox-traces.json"
   fi
 }
 
@@ -656,6 +772,9 @@ install_service() {
   log "Network metrics:   $(health_url)/d/cubesandbox-network"
   if logs_enabled; then
     log "Logs dashboard:    $(health_url)/d/cubesandbox-logs/cubesandbox-logs"
+  fi
+  if traces_dashboard_enabled; then
+    log "Traces dashboard:  $(health_url)/d/cubesandbox-traces"
   fi
 }
 
@@ -747,12 +866,15 @@ EOF
 
   if logs_enabled; then
   if [[ "$(logs_backend)" == "loki" ]]; then
-    local loki_query_url
+    local loki_query_url loki_derived_fields='[]'
     loki_query_url="$(loki_url)"
+    if [[ -n "$(tempo_url)" ]]; then
+      loki_derived_fields='[{"datasourceUid":"tempo","matcherRegex":"trace_id[\"=:\\s]+([0-9a-fA-F]{32})","name":"TraceID","url":"${__value.raw}"}]'
+    fi
     cat > "${datasource_payload}" <<EOF
 {"name":"Loki","type":"loki","uid":"loki","access":"proxy",
  "url":"$(json_escape "${loki_query_url}")",
- "jsonData":{"derivedFields":[]$(json_http_header_names "${logs_auth}" "${logs_tenant}")},
+ "jsonData":{"derivedFields":${loki_derived_fields}$(json_http_header_names "${logs_auth}" "${logs_tenant}")},
  "secureJsonData":{$(json_http_header_values "${logs_auth}" "${logs_tenant}")}}
 EOF
     upsert_datasource_api "${target_url}" "loki" "${datasource_payload}" "${auth_args[@]}"
@@ -780,6 +902,21 @@ EOF
     upsert_datasource_api "${target_url}" "elasticsearch" "${datasource_payload}" "${auth_args[@]}"
   fi
   fi
+  if [[ -n "$(tempo_url)" ]]; then
+    local traces_auth traces_tenant tempo_logs_json=""
+    traces_auth="$(traces_authorization)"
+    traces_tenant="${CUBE_TRACES_TENANT_ID:-}"
+    if logs_enabled && [[ "$(logs_backend)" == "loki" ]]; then
+      tempo_logs_json=',"tracesToLogsV2":{"datasourceUid":"loki","spanStartTimeShift":"-5m","spanEndTimeShift":"5m","filterByTraceID":false,"filterBySpanID":false,"customQuery":true,"query":"{cubesandbox_cluster_id=~\".+\"} |= \"${__trace.traceId}\""}'
+    fi
+    cat > "${datasource_payload}" <<EOF
+{"name":"Tempo","type":"tempo","uid":"tempo","access":"proxy",
+ "url":"$(json_escape "$(tempo_url)")",
+ "jsonData":{"nodeGraph":{"enabled":true},"tracesToMetrics":{"datasourceUid":"prometheus","spanStartTimeShift":"-5m","spanEndTimeShift":"5m","tags":[{"key":"service.name","value":"service_name"},{"key":"cubesandbox.cluster.id","value":"cluster"}],"queries":[{"name":"Span rate (req/s)","query":"sum(rate(traces_span_metrics_calls_total{\$__tags}[5m]))"},{"name":"Span error rate (err/s)","query":"sum(rate(traces_span_metrics_calls_total{\$__tags,status_code=\"STATUS_CODE_ERROR\"}[5m]))"}]}${tempo_logs_json}$(json_http_header_names "${traces_auth}" "${traces_tenant}")},
+ "secureJsonData":{$(json_http_header_values "${traces_auth}" "${traces_tenant}")}}
+EOF
+    upsert_datasource_api "${target_url}" "tempo" "${datasource_payload}" "${auth_args[@]}"
+  fi
 
   local -a dash_files=(
     "${DASHBOARD_DIR}/cubesandbox-cluster.json"
@@ -790,6 +927,9 @@ EOF
   )
   if logs_enabled; then
     dash_files+=("$(logs_dashboard_file)")
+  fi
+  if traces_dashboard_enabled; then
+    dash_files+=("${DASHBOARD_DIR}/cubesandbox-traces.json")
   fi
   local dash_file payload
   for dash_file in "${dash_files[@]}"; do
@@ -811,6 +951,9 @@ EOF
   log "Network metrics:   ${target_url}/d/cubesandbox-network"
   if logs_enabled; then
     log "Logs dashboard:    ${target_url}/d/cubesandbox-logs/cubesandbox-logs"
+  fi
+  if traces_dashboard_enabled; then
+    log "Traces dashboard:  ${target_url}/d/cubesandbox-traces"
   fi
   rm -f "${datasource_payload}"
 }

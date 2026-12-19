@@ -34,6 +34,10 @@ var rollbackPendingGauge = promauto.NewGauge(prometheus.GaugeOpts{
 	Name: "cubelet_resume_rollback_pending", Help: "Same-ID resume tasks whose cleanup is still unfinished.",
 })
 
+var rollbackQuarantinedGauge = promauto.NewGauge(prometheus.GaugeOpts{
+	Name: "cubelet_resume_rollback_quarantined", Help: "Invalid resume intents requiring operator recovery and a Cubelet restart.",
+})
+
 type resumeRollbackStoreProvider interface {
 	RollbackStore() rollback.Store
 }
@@ -43,7 +47,7 @@ func newResumeRollbackCoordinator(ctx context.Context, s *service) (*rollback.Co
 	if !ok {
 		return nil, fmt.Errorf("cubebox manager does not provide a resume rollback store")
 	}
-	return rollback.New(provider.RollbackStore(), rollback.Options{
+	c, err := rollback.New(provider.RollbackStore(), rollback.Options{
 		Context: ctx, Timeout: s.config.destroyDeadline, Execute: s.executeResumeRollback,
 		OnPending: func(count int) { rollbackPendingGauge.Set(float64(count)) },
 		OnFailure: func(r rollback.Record, err error) {
@@ -54,6 +58,11 @@ func newResumeRollbackCoordinator(ctx context.Context, s *service) (*rollback.Co
 			}
 		},
 	})
+	if err != nil {
+		return nil, err
+	}
+	rollbackQuarantinedGauge.Set(float64(c.QuarantinedCount()))
+	return c, nil
 }
 
 func (s *service) resumeRollbackPending(id string) bool {
@@ -71,7 +80,8 @@ func (s *service) resumeCleanupListError(id string) error {
 		return nil
 	}
 	// Keep this probe independent of task locks and stalled store writes.
-	r := &errorcode.Ret{RetCode: errorcode.ErrorCode_ResumeRollbackPending, RetMsg: resumeRollbackPendingMessage}
+	r := &errorcode.Ret{}
+	s.setResumeRollbackPending(r, id)
 	st := status.New(codes.Unavailable, r.RetMsg)
 	withDetails, err := st.WithDetails(r)
 	if err != nil {
@@ -92,6 +102,10 @@ func (s *service) setResumeRollbackPending(ret *errorcode.Ret, id string) {
 	ret.RetCode = errorcode.ErrorCode_ResumeRollbackPending
 	ret.RetMsg = resumeRollbackPendingMessage
 	if s.rollbacks == nil {
+		return
+	}
+	if s.rollbacks.Quarantined(id) {
+		ret.RetMsg = "quarantine: invalid resume intent; operator recovery required; restart Cubelet after repair"
 		return
 	}
 	if task := s.rollbacks.Task(id); task != nil {
@@ -192,7 +206,11 @@ func (s *service) finishResumeCreate(ctx context.Context, create *workflow.Creat
 			return commitFailure(err)
 		}
 	}
-	if err := s.rollbacks.Complete(task); err != nil {
+	if createErr != nil && create.RollbackCompleted {
+		if err := s.rollbacks.CompleteCleanup(task); err != nil {
+			return commitFailure(err)
+		}
+	} else if err := s.rollbacks.Complete(task); err != nil {
 		return commitFailure(err)
 	}
 	if persistFailed {

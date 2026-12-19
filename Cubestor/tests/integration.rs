@@ -4463,6 +4463,203 @@ fn test_stats_reads_live_counters() {
 }
 
 #[test]
+fn test_stats_perf_worker_stage_breakdown_and_runtime_toggle() {
+    let env = TestEnv::new("stats-perf");
+    let local_s = env.local.to_str().unwrap();
+    let shared_s = env.shared.to_str().unwrap();
+    let (rc, _, err) = run_cli(&[
+        "create",
+        "--size",
+        "16384",
+        "--dir",
+        shared_s,
+        "--local-dir",
+        local_s,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    // Populate a page in shared and recreate a fresh local overlay so a read
+    // triggers both `shared` read and `copyup` (with shared-cache = all).
+    let raw = env.root.join("seed.raw");
+    let mut seed = vec![0u8; 16384];
+    seed[0..4096].fill(0xA5);
+    fs::write(&raw, &seed).unwrap();
+    let (rc, _, err) = run_cli(&[
+        "import",
+        "--file",
+        raw.to_str().unwrap(),
+        "--name",
+        "cold",
+        "--local-dir",
+        local_s,
+        "--shared-dir",
+        shared_s,
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    fs::remove_file(env.local.join("cold")).unwrap();
+    let (rc, _, err) = run_cli(&[
+        "prepare",
+        "--local-dir",
+        local_s,
+        "--shared-dir",
+        shared_s,
+        "--name",
+        "cold",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    let conf = env.root.join("cubestord.conf");
+    let ctl = env.root.join("cubestord.ctl");
+    fs::write(
+        &conf,
+        format!(
+            "[common]\nmetrics = true\nthreads = 2\ncontrol-socket = {}\n\n\
+             [frontend]\ntype = nbd\nlisten = {}\n\n\
+             [backend]\ntype = overlay\nlocal-dir = {}\nshared-dir = {}\nshared-cache = all\n",
+            ctl.display(),
+            env.listen(),
+            env.local.display(),
+            env.shared.display()
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(srv_bin())
+        .args(["--multi-instance", "--config", conf.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn cubestord");
+    for _ in 0..100 {
+        if ctl.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ctl.exists(), "control socket did not appear");
+    let ctl_s = ctl.to_str().unwrap();
+
+    // Perf is off by default; --perf still prints legend, workers, and OFF note.
+    let (rc, out, err) = run_cli(&["stats", "--unix", ctl_s, "--perf"]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(out.contains("Perf latency (us): p50/p90/p99"), "{out}");
+    assert!(out.contains("perf collection is OFF"), "{out}");
+    assert!(out.contains("nbd-w0"), "{out}");
+    assert!(out.contains("nbd-w1"), "{out}");
+    assert!(out.contains("ALL"), "{out}");
+
+    // Enable perf dynamically at runtime.
+    let (rc, out, err) = run_cli(&["stats", "--unix", ctl_s, "--perf-on"]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(out.contains("perf enabled"), "{out}");
+
+    // Run write + flush on `vol`, and cold shared read (triggers shared + copyup) on `cold`.
+    {
+        let mut c = NbdTestClient::connect(&env.listen(), "vol", true);
+        assert_eq!(c.pwrite(0, &[0x5Au8; 4096], 0), 0);
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        let data = c.pread(0, 4096).unwrap();
+        assert_eq!(data, vec![0x5Au8; 4096]);
+        c.disconnect();
+    }
+    {
+        let mut c = NbdTestClient::connect(&env.listen(), "cold", true);
+        let data = c.pread(0, 4096).unwrap();
+        assert_eq!(data, vec![0xA5u8; 4096]);
+        c.disconnect();
+    }
+
+    let (rc, out, err) = run_cli(&["stats", "--unix", ctl_s, "--perf"]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(!out.contains("perf collection is OFF"), "{out}");
+    // Parse the ALL row: WORKER ops proto lock meta local shared copyup flush total
+    let all_line = out
+        .lines()
+        .find(|l| l.starts_with("ALL "))
+        .unwrap_or_else(|| panic!("missing ALL row:\n{out}"));
+    let cols: Vec<&str> = all_line.split_whitespace().collect();
+    assert_eq!(
+        cols.len(),
+        10,
+        "expected 10 cols in ALL row: {all_line}\n{out}"
+    );
+    let ops: u64 = cols[1].parse().expect("ops integer");
+    assert!(ops >= 4, "expected >=4 ops in ALL row: {all_line}\n{out}");
+    for (idx, name) in [
+        (2, "proto"),
+        (3, "lock"),
+        (4, "meta"),
+        (5, "local"),
+        (6, "shared"),
+        (7, "copyup"),
+        (8, "flush"),
+        (9, "total"),
+    ] {
+        assert!(
+            cols[idx].contains('/'),
+            "expected p50/p90/p99 for stage {name}, got '{}' in:\n{out}",
+            cols[idx]
+        );
+    }
+
+    // Op filter works (`--op flush` should have flush and total, not copyup).
+    let (rc, out_flush, err) = run_cli(&["stats", "--unix", ctl_s, "--perf", "--op", "flush"]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(
+        out_flush.contains("perf  op=flush  cumulative"),
+        "{out_flush}"
+    );
+    let flush_all = out_flush
+        .lines()
+        .find(|l| l.starts_with("ALL "))
+        .unwrap_or_else(|| panic!("missing ALL row:\n{out_flush}"));
+    let fcols: Vec<&str> = flush_all.split_whitespace().collect();
+    assert_eq!(fcols[7], "-", "flush should not hit copyup:\n{out_flush}");
+    assert!(fcols[8].contains('/'), "flush stage missing:\n{out_flush}");
+
+    // Interval mode produces cumulative then interval iops table.
+    let (rc, out_int, err) = run_cli(&[
+        "stats",
+        "--unix",
+        ctl_s,
+        "--perf",
+        "--interval",
+        "0.05",
+        "--count",
+        "2",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(out_int.contains("cumulative"), "{out_int}");
+    assert!(out_int.contains("interval "), "{out_int}");
+    assert!(out_int.contains("iops"), "{out_int}");
+
+    // Reset + disable at runtime.
+    let (rc, _, err) = run_cli(&["stats", "--unix", ctl_s, "--perf-reset"]);
+    assert_eq!(rc, 0, "{err}");
+    let (rc, out_after_reset, err) = run_cli(&["stats", "--unix", ctl_s, "--perf"]);
+    assert_eq!(rc, 0, "{err}");
+    let reset_all = out_after_reset
+        .lines()
+        .find(|l| l.starts_with("ALL "))
+        .unwrap();
+    assert_eq!(
+        reset_all.split_whitespace().nth(1),
+        Some("0"),
+        "{out_after_reset}"
+    );
+    let (rc, _, err) = run_cli(&["stats", "--unix", ctl_s, "--perf-off"]);
+    assert_eq!(rc, 0, "{err}");
+    let (rc, out_off, err) = run_cli(&["stats", "--unix", ctl_s, "--perf"]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(out_off.contains("perf collection is OFF"), "{out_off}");
+
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    let _ = child.wait();
+}
+
+#[test]
 fn test_mark_shared_turns_local_blocks_into_clean_cache_copies() {
     let env = TestEnv::new("mark-shared");
     let local = env.local.to_str().unwrap();
@@ -10181,4 +10378,263 @@ fn test_local_block_remap_concurrent_clients_follow_chain_and_resize() {
         client.disconnect();
         srv.shutdown();
     }
+}
+
+#[test]
+fn test_control_set_local_flags_attach_reclaim_and_cli_validation() {
+    use cubestor::backend::overlay::format::{CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE};
+    use cubestor::backend::overlay::reclaim::{run_reclaim, ReclaimRequest, ReclaimRole};
+    use cubestor::control::{parse_endpoint, ControlServer, ListenAddr};
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpStream;
+    use std::sync::atomic::AtomicBool;
+
+    let env = TestEnv::new("attach-reclaimable-ctl");
+    let local = env.local.to_str().unwrap();
+    let shared = env.shared.to_str().unwrap();
+
+    // 1) Create a FULL shared baseline, then run plain `prepare` WITHOUT --reclaimable.
+    let raw = env.root.join("src.raw");
+    fs::write(&raw, vec![0x42u8; 16 * 4096]).unwrap();
+    let (rc, _, err) = run_cli(&[
+        "import",
+        "--shared-dir",
+        shared,
+        "--name",
+        "img",
+        "--file",
+        raw.to_str().unwrap(),
+    ]);
+    assert_eq!(rc, 0, "import shared: {err}");
+    let (rc, _, err) = run_cli(&[
+        "prepare",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "img",
+    ]);
+    assert_eq!(rc, 0, "prepare plain: {err}");
+
+    let run_l2_reclaim = || {
+        let stop = AtomicBool::new(false);
+        let never_mapped = |_: &str| false;
+        let req = ReclaimRequest {
+            local_dir: &env.local,
+            shared_dir: &env.shared,
+            shared_store: None,
+            level: 2,
+            dry_run: false,
+            low_bytes: u64::MAX - 1,
+            high_bytes: u64::MAX,
+            role: ReclaimRole::Daemon,
+            stop: &stop,
+            mapped: &never_mapped,
+        };
+        let mut logs = Vec::new();
+        let report = run_reclaim(&req, &mut |line| logs.push(line)).unwrap();
+        (report, logs)
+    };
+
+    // Before attach, the prepared volume has no RECLAIMABLE flag so L2 reclaim must NOT touch it.
+    let (report, logs) = run_l2_reclaim();
+    assert_eq!(report.deleted, 0, "unexpected pre-attach reclaim: {logs:?}");
+    assert!(env.local.join("img").exists());
+
+    // 2) Start daemon + control socket, attach via NBD, then set READONLY | RECLAIMABLE over control socket.
+    let backend = Arc::new(
+        OverlayBackend::open(&env.local, &env.shared, false).expect("open overlay backend"),
+    );
+    let ctl = ControlServer::start_with_backend(
+        parse_endpoint("127.0.0.1:0").unwrap(),
+        Some(Arc::clone(&backend) as Arc<dyn cubestor::core::Backend>),
+    )
+    .expect("start control server");
+    let ListenAddr::Tcp(ctl_addr) = *ctl.bound() else {
+        panic!("expected tcp control socket");
+    };
+    let srv = NbdServer::start(
+        NbdConfig {
+            listen: env.listen().parse().unwrap(),
+            readonly: false,
+            threads: Some(2),
+            conn_batch: 8,
+        },
+        backend,
+    )
+    .expect("start nbd server");
+
+    {
+        let mut client = NbdTestClient::connect(&env.listen(), "img", false);
+        assert_eq!(client.pread(0, 4096).unwrap(), vec![0x42u8; 4096]);
+
+        let mut stream = TcpStream::connect(ctl_addr).unwrap();
+        stream
+            .write_all(b"SET_LOCAL_FLAGS img readonly reclaimable\n")
+            .unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        assert_eq!(reply, "ok\nupdated 1\nend\n");
+
+        // On-disk local header immediately carries READONLY | RECLAIMABLE.
+        let hdr = image_header(&env.local.join("img"));
+        assert_eq!(
+            hdr.local_flags & (CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE),
+            CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE
+        );
+
+        // While attached (flocked by daemon), L2 reclaim must skip it as in-use.
+        let (report, logs) = run_l2_reclaim();
+        assert_eq!(report.deleted, 0, "reclaimed while attached: {logs:?}");
+        assert!(
+            logs.iter().any(|l| l.contains("reason=in-use")),
+            "expected in-use skip: {logs:?}"
+        );
+        assert!(env.local.join("img").exists());
+
+        // Subsequent guest writes on the live session must be rejected with EROFS.
+        let write_err = client.pwrite(0, &[0x99u8; 4096], 0);
+        assert_ne!(
+            write_err, 0,
+            "write after SET_LOCAL_FLAGS readonly must fail"
+        );
+
+        client.disconnect();
+    }
+
+    // Wait briefly for server disconnect to drop the session and release flock.
+    let mut reclaimed = false;
+    for _ in 0..40 {
+        let (report, _) = run_l2_reclaim();
+        if report.deleted == 1 {
+            reclaimed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        reclaimed,
+        "detached READONLY|RECLAIMABLE volume must be reclaimed"
+    );
+    assert!(!env.local.join("img").exists());
+
+    srv.shutdown();
+    ctl.shutdown();
+
+    // 3) CLI option validation for `attach --reclaimable`.
+    let (rc, _, err) = run_cli(&[
+        "--frontend",
+        "nbd",
+        "attach",
+        "--listen",
+        "127.0.0.1:10809",
+        "--name",
+        "img",
+        "--reclaimable",
+    ]);
+    assert_ne!(rc, 0);
+    assert!(err.contains("--reclaimable requires --readonly"), "{err}");
+
+    let local_conf = env.root.join("local.conf");
+    fs::write(
+        &local_conf,
+        format!(
+            "[frontend]\ntype = nvme\nlisten = 127.0.0.1:4420\n\n[backend]\ntype = local\ndir = {local}\n"
+        ),
+    )
+    .unwrap();
+    let (rc, _, err) = run_cli(&[
+        "--config",
+        local_conf.to_str().unwrap(),
+        "attach",
+        "--name",
+        "img",
+        "--readonly",
+        "--reclaimable",
+    ]);
+    assert_ne!(rc, 0);
+    assert!(
+        err.contains("reclaimable is only supported by the overlay backend"),
+        "{err}"
+    );
+
+    // 4) Mandatory control socket without `[common] control-socket` in config:
+    // cubestord must open /run/cubestor/control/<ip>-<port>.ctl automatically
+    // (tested here on NVMe) and cubestorcli must discover it via --config alone.
+    let nvme_listen = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().to_string()
+    };
+    let expected_ctl = match cubestor::control::default_control_for_endpoint(&nvme_listen).unwrap()
+    {
+        cubestor::control::ListenAddr::Unix(p) => p,
+        other => panic!("expected unix default control path, got {other:?}"),
+    };
+    let nvme_conf = env.root.join("nvme-default-ctl.conf");
+    fs::write(
+        &nvme_conf,
+        format!(
+            "[common]\nthreads = 2\n\n\
+             [frontend]\ntype = nvme\nlisten = {nvme_listen}\nio-queues = 2\n\n\
+             [backend]\ntype = overlay\nlocal-dir = {local}\nshared-dir = {shared}\n"
+        ),
+    )
+    .unwrap();
+    struct DaemonCleanup {
+        child: Option<std::process::Child>,
+        ctl_path: PathBuf,
+    }
+    impl Drop for DaemonCleanup {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                unsafe {
+                    libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+                }
+                let _ = child.wait();
+            }
+            let _ = fs::remove_file(&self.ctl_path);
+        }
+    }
+    let daemon = Command::new(srv_bin())
+        .args(["--multi-instance", "--config", nvme_conf.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn nvme cubestord without control-socket");
+    let mut daemon_guard = DaemonCleanup {
+        child: Some(daemon),
+        ctl_path: expected_ctl.clone(),
+    };
+    for _ in 0..100 {
+        if expected_ctl.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let ctl_appeared = expected_ctl.exists();
+    let stats_res = if ctl_appeared {
+        Some(run_cli(&["--config", nvme_conf.to_str().unwrap(), "stats"]))
+    } else {
+        None
+    };
+    if let Some(mut child) = daemon_guard.child.take() {
+        unsafe {
+            libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+        }
+        let _ = child.wait();
+    }
+    assert!(
+        ctl_appeared,
+        "expected mandatory default control socket {}",
+        expected_ctl.display()
+    );
+    let (rc, out, err) = stats_res.unwrap();
+    assert_eq!(rc, 0, "stats via default control socket failed: {err}");
+    assert!(out.contains("frontend_reads") || !out.is_empty(), "{out}");
+    assert!(
+        !expected_ctl.exists(),
+        "default control socket should be removed on graceful shutdown"
+    );
 }

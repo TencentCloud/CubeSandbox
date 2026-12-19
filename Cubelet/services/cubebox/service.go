@@ -523,6 +523,9 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 		Qualifier:    getUserAgent(ctx),
 	}
 	ctx = CubeLog.WithRequestTrace(ctx, rt)
+	if jobID := incomingBuildJobID(ctx); jobID != "" {
+		ctx = log.WithLogger(ctx, log.G(ctx).WithField("job_id", jobID))
+	}
 	if log.IsDebug() {
 		log.G(ctx).Debugf("RunCubeSandboxRequest:%s", safePrintDebug(req))
 	} else {

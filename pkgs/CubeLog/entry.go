@@ -269,8 +269,20 @@ func makeLogFieldsFromTrace(rt *RequestTrace) Fields {
 }
 
 func (entry *Entry) writef(ctx context.Context, level LogLevel, format string, v []interface{}) {
+	entry.writefWithFilter(ctx, level, format, v, true)
+}
+
+// writefWithoutLevelFilter emits operational stat records at their declared
+// level without applying the minimum log-level filter. Trace records are
+// ordinary request metrics even when the service log level is set to WARN or
+// ERROR, but must not be labelled ERROR because that pollutes error dashboards.
+func (entry *Entry) writefWithoutLevelFilter(ctx context.Context, level LogLevel, format string, v []interface{}) {
+	entry.writefWithFilter(ctx, level, format, v, false)
+}
+
+func (entry *Entry) writefWithFilter(ctx context.Context, level LogLevel, format string, v []interface{}, filterByLevel bool) {
 	_, ok := entry.data["RegionInvokeLog"]
-	if !ok && level < logLevel {
+	if filterByLevel && !ok && level < logLevel {
 		return
 	}
 

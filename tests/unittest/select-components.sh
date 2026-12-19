@@ -37,7 +37,6 @@ add_all_components() {
 	add_component "blobstore"
 	add_component "redisx"
 	add_component "kernelcmdline"
-	add_component "globalegress"
 	add_component "cubelet"
 	add_component "cubevs"
 	add_component "agent"
@@ -45,6 +44,7 @@ add_all_components() {
 	add_component "volume-s3"
 	add_component "volume-nfs"
 	add_component "volume-cos-rpc"
+	add_component "volume-juicefs"
 	add_component "proto"
 	add_component "cubebench"
 	add_component "cubeegress"
@@ -63,7 +63,7 @@ add_shared_module_consumers() {
 # Mirrors requires_builder in tests/unittest/unit-test-matrix.jq.
 component_needs_builder() {
 	case "$1" in
-	CubeProxy | cubelog | cubedb | blobstore | redisx | kernelcmdline | globalegress | proto | cubebench | cubeegress | sandboxrestart | snapshotmode | telemetry)
+	CubeProxy | cubelog | cubedb | blobstore | redisx | kernelcmdline | proto | cubebench | cubeegress | sandboxrestart | snapshotmode | telemetry)
 		return 1
 		;;
 	*)
@@ -184,6 +184,7 @@ while IFS= read -r file || [[ -n "${file}" ]]; do
 		add_component "CubeTemplateCenter"
 		add_component "cubelet"
 		add_component "volume-cos-rpc"
+		add_component "volume-juicefs"
 		;;
 	pkgs/sandboxrestart/*)
 		add_component "sandboxrestart"
@@ -204,13 +205,6 @@ while IFS= read -r file || [[ -n "${file}" ]]; do
 		add_component "CubeMaster"
 		add_component "CubeTemplateCenter"
 		add_component "cubelet"
-		;;
-	pkgs/globalegress/*)
-		add_component "globalegress"
-		add_component "CubeOps"
-		add_component "OpsAgent"
-		add_component "cubelet"
-		add_component "cubevs"
 		;;
 	cubecow/*)
 		add_component "cubecow"
@@ -237,6 +231,9 @@ while IFS= read -r file || [[ -n "${file}" ]]; do
 		;;
 	examples/volume/cos/rpc/*)
 		add_component "volume-cos-rpc"
+		;;
+	examples/volume/juicefs/controller/*)
+		add_component "volume-juicefs"
 		;;
 	CubeEgress/*)
 		add_component "cubeegress"

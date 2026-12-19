@@ -8,6 +8,9 @@ pidfile = /run/cubestord.pid
 log-level = info
 # Count iops, throughput, latency, and error counters. Enabled by default.
 metrics = true
+# Per-worker I/O stage latency profiling (p50/p90/p99 histograms). Off by default;
+# can also be toggled at runtime via `cubestorcli stats --perf-on|--perf-off`.
+# perf = false
 # Prometheus /metrics HTTP listener (default 127.0.0.1:19092; set to "off" to disable).
 # metrics-listen = 127.0.0.1:19092
 # A second cubestord refuses to start while one without this option is running.
@@ -15,8 +18,9 @@ metrics = true
 # multi-instance = false
 log-file = /var/log/cubestord.log
 stats-file = /run/cubestord.stats
-# Stats listener, independent of the data plane. Path or ADDR:PORT.
-# Set it explicitly; it is not derived from the frontend listen address.
+# Local control socket (stats, perf, online local-flags). Always enabled for
+# all frontends, defaulting to /run/cubestor/control/<ip>-<port>.ctl.
+# Set explicitly to override with a custom Unix path or loopback ADDR:PORT.
 # control-socket = /run/cubestord.ctl
 # control-socket = 127.0.0.1:9100
 

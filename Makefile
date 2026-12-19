@@ -179,7 +179,6 @@ help:
 	@printf "  sandboxrestart-test Run pkgs/sandboxrestart unit tests on the host\n"
 	@printf "  snapshotmode-test Run pkgs/snapshotmode unit tests on the host\n"
 	@printf "  kernelcmdline-test Run pkgs/kernelcmdline unit tests on the host\n"
-	@printf "  globalegress-test Run pkgs/globalegress unit tests on the host\n"
 	@printf "  redisx-test   Run Redis Cluster unit tests on the host\n"
 	@printf "  proto-test    Run pkgs/proto unit tests on the host\n"
 	@printf "  cubebench-test Run CubeBench tests\n"
@@ -378,6 +377,13 @@ cube-volume-nfs: builder-image
 	@mkdir -p "$(OUTPUT_DIR)"
 	$(MAKE) builder-run BUILDER_CMD="mkdir -p /workspace/_output/bin && cd /workspace/examples/volume/nfs && CGO_ENABLED=0 GOOS=linux GOARCH=$$(go env GOARCH) go build -trimpath -ldflags '-s -w' -o /workspace/_output/bin/cube-volume-nfs ./cmd/cube-volume-nfs"
 
+# JuiceFS volume controller (RPC plugin): a standalone Go module serving the
+# JuiceFS VolumeControllerService over gRPC.
+.PHONY: cube-volume-juicefs-controller
+cube-volume-juicefs-controller: builder-image
+	@mkdir -p "$(OUTPUT_DIR)"
+	$(MAKE) builder-run BUILDER_CMD="mkdir -p /workspace/_output/bin && cd /workspace/examples/volume/juicefs/controller && go mod download && CGO_ENABLED=0 GOOS=linux GOARCH=$$(go env GOARCH) go build -trimpath -ldflags '-s -w' -o /workspace/_output/bin/cube-volume-juicefs-controller ./cmd/cube-volume-juicefs-controller"
+
 .PHONY: agent
 agent: builder-image
 	@mkdir -p "$(OUTPUT_DIR)"
@@ -452,6 +458,10 @@ cube-volume-nfs-test: builder-image
 .PHONY: cube-volume-cos-rpc-test
 cube-volume-cos-rpc-test: builder-image
 	$(MAKE) builder-run BUILDER_CMD='cd /workspace/examples/volume/cos/rpc && go mod download && go vet ./... && go test ./...'
+
+.PHONY: cube-volume-juicefs-controller-test
+cube-volume-juicefs-controller-test: builder-image
+	$(MAKE) builder-run BUILDER_CMD='cd /workspace/examples/volume/juicefs/controller && go mod download && go vet ./... && go test ./...'
 
 .PHONY: cubemaster-test
 cubemaster-test: builder-image
@@ -548,11 +558,6 @@ telemetry-test:
 .PHONY: kernelcmdline-test
 kernelcmdline-test:
 	cd pkgs/kernelcmdline && go test ./...
-
-# pkgs/globalegress is stdlib-only shared global egress policy.
-.PHONY: globalegress-test
-globalegress-test:
-	cd pkgs/globalegress && go test ./...
 
 .PHONY: redisx-test
 redisx-test:
@@ -696,8 +701,6 @@ ifeq ($(IN_CUBE_SANDBOX_BUILDER),1)
 	@$(MAKE) -C pkgs/sandboxrestart fmt
 	@printf '  %-8s %s\n' "FMT" "kernelcmdline"
 	@$(MAKE) -C pkgs/kernelcmdline fmt
-	@printf '  %-8s %s\n' "FMT" "globalegress"
-	@$(MAKE) -C pkgs/globalegress fmt
 	@printf '  %-8s %s\n' "FMT" "CubeMaster"
 	@$(MAKE) -C CubeMaster fmt
 	@printf '  %-8s %s\n' "FMT" "CubeTemplateCenter"

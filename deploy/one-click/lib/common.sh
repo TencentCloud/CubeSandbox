@@ -448,7 +448,7 @@ load_env_file() {
 # process environment counts as explicit operator intent and is re-applied
 # after the merge (snapshot_one_click_toggles / apply_one_click_toggles).
 #
-# MinIO, the logs backend, observability, global egress and Cubestor retain the merge's
+# MinIO, the logs backend, observability, and Cubestor retain the merge's
 # template-default safeguard. Their defaults copied from env.example are not
 # intent; use the process environment to explicitly switch back to them.
 ONE_CLICK_TOGGLE_KEYS=(
@@ -463,13 +463,12 @@ ONE_CLICK_TOGGLE_KEYS=(
   OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
   OTEL_TRACES_SAMPLER
   OTEL_TRACES_SAMPLER_ARG
+  CUBE_GUEST_TRACE
   CUBE_API_ALLOW_GET_HOST_PORT
   CUBE_PROXY_OTEL_ENDPOINT
   CUBE_PROXY_OTEL_SERVICE_NAME
   CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS
   CUBE_PROXY_OTEL_TIMEOUT_MS
-  CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED
-  CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT
   "${ONE_CLICK_S3_ADDRESSING_KEYS[@]}"
 )
 
@@ -480,7 +479,7 @@ ONE_CLICK_TOGGLE_KEYS=(
 #   ONE_CLICK_TOGGLE_ENV_SNAPSHOT     key -> value from the process environment
 #   ONE_CLICK_TOGGLE_DOTENV_SNAPSHOT  key -> value from the bundle .env
 # Most toggles accept presence as intent, including their default value.
-# For keys protected from copied template defaults, see the case below.
+# MinIO, the logs backend, observability, and Cubestor only accept non-default dotenv values as intent.
 snapshot_one_click_toggles() {
   local env_file="$1"
   local key value default_value
@@ -509,7 +508,7 @@ snapshot_one_click_toggles() {
     if [[ -f "${env_file}" ]] && grep -q "^${key}=" "${env_file}"; then
       value="$(read_env_key "${env_file}" "${key}")"
       case "${key}" in
-        CUBE_SANDBOX_MINIO_ENABLED|CUBE_LOGS_BACKEND|ONE_CLICK_ENABLE_OBSERVABILITY|ONE_CLICK_ENABLE_CUBESTOR|CUBE_OPS_GLOBAL_EGRESS_*)
+        CUBE_SANDBOX_MINIO_ENABLED|CUBE_LOGS_BACKEND|ONE_CLICK_ENABLE_OBSERVABILITY|ONE_CLICK_ENABLE_CUBESTOR)
           default_value="$(read_env_key "${template}" "${key}")"
           [[ "${value}" == "${default_value}" ]] && continue
           ;;
@@ -575,6 +574,115 @@ resolve_one_click_logs_backend_selection() {
   esac
 }
 
+# Component trace export addresses when tracing is on. Ownership is tracked via
+# CUBE_TRACES_MANAGED_* so operator-owned endpoints (including loopback) and
+# CUBE_GUEST_TRACE are never overwritten or erased on install/upgrade.
+ONE_CLICK_TRACES_COLLECTOR_ENDPOINT="http://127.0.0.1:4317"
+ONE_CLICK_TRACES_PROXY_COLLECTOR_ENDPOINT="http://127.0.0.1:4318/v1/traces"
+
+one_click_toggle_explicit() {
+  local key="$1"
+  if [[ "$(declare -p ONE_CLICK_TOGGLE_DOTENV_SNAPSHOT 2>/dev/null || true)" == "declare -A"* ]] &&
+     [[ -n "${ONE_CLICK_TOGGLE_DOTENV_SNAPSHOT[${key}]+x}" ]]; then
+    return 0
+  fi
+  if [[ "$(declare -p ONE_CLICK_TOGGLE_ENV_SNAPSHOT 2>/dev/null || true)" == "declare -A"* ]] &&
+     [[ -n "${ONE_CLICK_TOGGLE_ENV_SNAPSHOT[${key}]+x}" ]]; then
+    return 0
+  fi
+  return 1
+}
+
+# Map CUBE_TRACES_ENABLED / CUBE_TRACES_GUEST_ENABLED onto the variables the
+# components read: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT and CUBE_GUEST_TRACE.
+resolve_one_click_trace_env() {
+  local enabled=0 guest=0 proxy=1
+  local explicit_endpoint=0 explicit_proxy=0 explicit_guest=0
+  case "${CUBE_TRACES_ENABLED:-0}" in
+    1|true) enabled=1 ;;
+    0|false) ;;
+    *) die "CUBE_TRACES_ENABLED must be 0 or 1 (got: '${CUBE_TRACES_ENABLED}')" ;;
+  esac
+  case "${CUBE_TRACES_GUEST_ENABLED:-0}" in
+    1|true) guest=1 ;;
+    0|false) ;;
+    *) die "CUBE_TRACES_GUEST_ENABLED must be 0 or 1 (got: '${CUBE_TRACES_GUEST_ENABLED}')" ;;
+  esac
+  case "${CUBE_TRACES_PROXY_ENABLED:-1}" in
+    1|true|"") proxy=1 ;;
+    0|false) proxy=0 ;;
+    *) die "CUBE_TRACES_PROXY_ENABLED must be 0 or 1 (got: '${CUBE_TRACES_PROXY_ENABLED}')" ;;
+  esac
+  if [[ "${enabled}" == "1" && "${ONE_CLICK_ENABLE_OBSERVABILITY:-0}" != "1" ]]; then
+    if one_click_observability_intent_declared CUBE_TRACES_ENABLED; then
+      die "CUBE_TRACES_ENABLED=1 requires ONE_CLICK_ENABLE_OBSERVABILITY=1"
+    fi
+    warn "ONE_CLICK_ENABLE_OBSERVABILITY=0 disables previously persisted CUBE_TRACES_ENABLED=1"
+    enabled=0
+    guest=0
+    CUBE_TRACES_ENABLED=0
+    CUBE_TRACES_GUEST_ENABLED=0
+  fi
+  if [[ "${guest}" == "1" && "${enabled}" != "1" ]]; then
+    if one_click_observability_intent_declared CUBE_TRACES_GUEST_ENABLED; then
+      die "CUBE_TRACES_GUEST_ENABLED=1 requires CUBE_TRACES_ENABLED=1"
+    fi
+    warn "CUBE_TRACES_ENABLED=0 disables previously persisted CUBE_TRACES_GUEST_ENABLED=1"
+    guest=0
+    CUBE_TRACES_GUEST_ENABLED=0
+  fi
+  if [[ "${ONE_CLICK_OBSERVABILITY_ROLE:-auto}" == "backend" ]]; then
+    enabled=0
+    guest=0
+  fi
+
+  if one_click_toggle_explicit OTEL_EXPORTER_OTLP_TRACES_ENDPOINT; then
+    explicit_endpoint=1
+    CUBE_TRACES_MANAGED_ENDPOINT=""
+  fi
+  if one_click_toggle_explicit CUBE_PROXY_OTEL_ENDPOINT; then
+    explicit_proxy=1
+    CUBE_TRACES_MANAGED_PROXY_ENDPOINT=""
+  fi
+  if one_click_toggle_explicit CUBE_GUEST_TRACE; then
+    explicit_guest=1
+    CUBE_TRACES_MANAGED_GUEST=""
+  fi
+
+  if [[ "${CUBE_TRACES_MANAGED_ENDPOINT:-0}" == "1" && "${explicit_endpoint}" != "1" ]]; then
+    if [[ "${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}" == "${ONE_CLICK_TRACES_COLLECTOR_ENDPOINT}" ]]; then
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=""
+    fi
+    CUBE_TRACES_MANAGED_ENDPOINT=""
+  fi
+  if [[ "${CUBE_TRACES_MANAGED_PROXY_ENDPOINT:-0}" == "1" && "${explicit_proxy}" != "1" ]]; then
+    if [[ "${CUBE_PROXY_OTEL_ENDPOINT:-}" == "${ONE_CLICK_TRACES_PROXY_COLLECTOR_ENDPOINT}" ]]; then
+      CUBE_PROXY_OTEL_ENDPOINT=""
+    fi
+    CUBE_TRACES_MANAGED_PROXY_ENDPOINT=""
+  fi
+  if [[ "${CUBE_TRACES_MANAGED_GUEST:-0}" == "1" && "${explicit_guest}" != "1" ]]; then
+    CUBE_GUEST_TRACE=""
+    CUBE_TRACES_MANAGED_GUEST=""
+  fi
+
+  if [[ "${enabled}" == "1" ]]; then
+    if [[ -z "${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}${OTEL_EXPORTER_OTLP_ENDPOINT:-}" ]]; then
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="${ONE_CLICK_TRACES_COLLECTOR_ENDPOINT}"
+      CUBE_TRACES_MANAGED_ENDPOINT=1
+    fi
+    if [[ "${proxy}" == "1" && -z "${CUBE_PROXY_OTEL_ENDPOINT:-}" ]]; then
+      CUBE_PROXY_OTEL_ENDPOINT="${ONE_CLICK_TRACES_PROXY_COLLECTOR_ENDPOINT}"
+      CUBE_TRACES_MANAGED_PROXY_ENDPOINT=1
+    fi
+    if [[ "${guest}" == "1" && -z "${CUBE_GUEST_TRACE:-}" ]]; then
+      CUBE_GUEST_TRACE=1
+      CUBE_TRACES_MANAGED_GUEST=1
+    fi
+  fi
+  return 0
+}
+
 # Observability settings may be commented out in env.example and therefore look
 # like custom runtime keys to the three-way upgrade merge. Snapshot values named
 # by this run so endpoint/password rotation and explicit KEY= clearing win over
@@ -603,6 +711,23 @@ ONE_CLICK_OBSERVABILITY_INTENT_KEYS=(
   CUBE_LOGS_FILE_START_AT
   CUBE_LOGS_COMPONENTS_ENABLED
   CUBE_METRICS_COMPONENTS_ENABLED
+  CUBE_ALERTS_ENABLED
+  CUBE_ALERTMANAGER_ENABLED
+  CUBE_ALERTMANAGER_URL
+  CUBE_ALERTMANAGER_LISTEN_ADDRESS
+  CUBE_ALERTMANAGER_CONFIG_FILE
+  CUBE_ALERT_WEBHOOK_URL
+  CUBE_TRACES_ENABLED
+  CUBE_TRACES_GUEST_ENABLED
+  CUBE_TRACES_PROXY_ENABLED
+  CUBE_TRACES_OTLP_ENDPOINT
+  CUBE_TRACES_AUTHORIZATION
+  CUBE_TRACES_TOKEN
+  CUBE_TRACES_TENANT_ID
+  CUBE_TEMPO_OTLP_LISTEN_ADDRESS
+  CUBE_TEMPO_RETENTION_PERIOD
+  CUBE_TEMPO_DATA_DIR
+  CUBE_GRAFANA_TEMPO_URL
   CUBE_PROMETHEUS_LISTEN_ADDRESS
   CUBE_PROMETHEUS_RETENTION_TIME
   CUBE_PROMETHEUS_RETENTION_SIZE
@@ -705,34 +830,17 @@ apply_one_click_ops_ratio_intent() {
   return 0
 }
 
-# Capture after loading .env but before merging the old runtime. An absent
-# option inherits the installed YAML; an explicit empty value must fail.
-snapshot_one_click_dns_intent() {
-  ONE_CLICK_DNS_ARGS=()
-  if [[ -v CUBE_SANDBOX_DNS_SERVERS ]]; then
-    ONE_CLICK_DNS_ARGS=("--servers=${CUBE_SANDBOX_DNS_SERVERS}")
+# Stage Cubelet/dynamicconf/conf.yaml. Upgrades preserve node-local network
+# settings (global_egress_policy, default_dns_servers, operator_allow_out);
+# installs reset to the packaged defaults.
+configure_cubelet_network() {
+  local mode="$1" prefix="$2" package="$3" config="Cubelet/dynamicconf/conf.yaml"
+  local args=("--staged=${package}/${config}")
+  if [[ "${mode}" == "upgrade" && -f "${prefix}/${config}" ]]; then
+    args+=("--installed=${prefix}/${config}")
   fi
-}
-
-configure_sandbox_dns() {
-  local legacy="$1" package="$2" config="Cubelet/dynamicconf/conf.yaml"
-  "${package}/CubeOps/bin/cubeopscli" cluster global-egress configure-dns \
-    --defaults "${package}/${config}" --legacy "${legacy:+${legacy}/${config}}" \
-    "${ONE_CLICK_DNS_ARGS[@]}"
-}
-
-# Use the bundled offline YAML reader before replacing the old Cubelet config.
-# A compute-only host has no CubeOps and must never publish node-local rules.
-one_click_initial_allow_out() {
-  local role="$1" legacy="$2" package="$3"
-  local config="Cubelet/dynamicconf/conf.yaml"
-  if [[ "${role}" == compute ]]; then
-    warn "Add this node's legacy CIDRs and DNS to global allow_out manually on the control node."
-    return 0
-  fi
-  "${package}/CubeOps/bin/cubeopscli" cluster global-egress initial-allow-out \
-    --defaults "${package}/${config}" --legacy "${legacy:+${legacy}/${config}}" \
-    --allow "${CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT:-}"
+  chmod +x "${package}/Cubelet/bin/cubecli" 2>/dev/null || true
+  "${package}/Cubelet/bin/cubecli" network stage-config "${args[@]}"
 }
 
 # Database engine keys (and CUBE_EXTERNAL_REDIS_DB) are commented out of
@@ -2766,9 +2874,11 @@ backup_before_upgrade() {
     "CubeMaster/conf.yaml" \
     "CubeMaster/plugin/volume-cos.conf" \
     "CubeMaster/plugin/volume-s3.conf" \
+    "CubeMaster/plugin/volume-juicefs.conf" \
     "Cubelet/config/config.toml" \
     "Cubelet/plugin/volume-cos.conf" \
     "Cubelet/plugin/volume-s3.conf" \
+    "Cubelet/plugin/volume-juicefs.conf" \
     "cube-shim/conf/config-cube.toml" \
     "network-agent/network-agent.yaml" \
     "cubeproxy/global.conf" \
@@ -2812,7 +2922,9 @@ restore_volume_plugin_config_from_upgrade_backup() {
 
   for rel in \
     "CubeMaster/plugin/volume-cos.conf" \
-    "Cubelet/plugin/volume-cos.conf"
+    "Cubelet/plugin/volume-cos.conf" \
+    "CubeMaster/plugin/volume-juicefs.conf" \
+    "Cubelet/plugin/volume-juicefs.conf"
   do
     src="${backup_dir}/${rel}"
     dst="${install_prefix}/${rel}"
@@ -3013,13 +3125,16 @@ install_s3_volume_host_deps() {
   fi
 }
 
-# prepare_volume_plugin_install: restore/seed config and ensure plugin binaries
-# are executable under CubeMaster/Cubelet plugin directories.
+# prepare_volume_plugin_install: restore operator-edited plugin config, install
+# the bundled JuiceFS client, and ensure plugin executables are runnable.
+# pkg_root is the freshly extracted package: compute nodes do not copy support/
+# into the install prefix, so the bundled client must be read from there.
 prepare_volume_plugin_install() {
   local install_prefix="$1"
   local install_mode="$2"
   local backup_dir="$3"
   local deploy_role="$4"
+  local pkg_root="$5"
   local plugin_bin
 
   restore_volume_plugin_config_from_upgrade_backup \
@@ -3027,21 +3142,53 @@ prepare_volume_plugin_install() {
   seed_volume_plugin_config "${install_prefix}" "${deploy_role}"
   write_volume_s3_conf "${install_prefix}" "${deploy_role}"
 
+  install_juicefs_volume_client "${pkg_root}"
+
   for plugin_bin in \
     "${install_prefix}/CubeMaster/plugin/cube-volume-cos" \
     "${install_prefix}/Cubelet/plugin/cube-volume-cos" \
     "${install_prefix}/CubeMaster/plugin/cube-volume-s3" \
     "${install_prefix}/Cubelet/plugin/cube-volume-s3" \
+    "${install_prefix}/CubeMaster/plugin/cube-volume-juicefs" \
+    "${install_prefix}/Cubelet/plugin/cube-volume-juicefs" \
     "${install_prefix}/CubeMaster/plugin/install-deps.sh" \
     "${install_prefix}/Cubelet/plugin/install-deps.sh" \
     "${install_prefix}/CubeMaster/plugin/install-s3-deps.sh" \
-    "${install_prefix}/Cubelet/plugin/install-s3-deps.sh"
+    "${install_prefix}/Cubelet/plugin/install-s3-deps.sh" \
+    "${install_prefix}/CubeMaster/plugin/install-juicefs-deps.sh" \
+    "${install_prefix}/Cubelet/plugin/install-juicefs-deps.sh"
   do
     [[ -f "${plugin_bin}" ]] || continue
     chmod +x "${plugin_bin}"
   done
 
+  local conf
+  for conf in "CubeMaster/plugin/volume-juicefs.conf" "Cubelet/plugin/volume-juicefs.conf"; do
+    [[ "${deploy_role}" == "compute" && "${conf}" == CubeMaster/* ]] && continue
+    [[ -d "${install_prefix}/$(dirname "${conf}")" ]] || continue
+    [[ -f "${install_prefix}/${conf}" ]] && continue
+    log "juicefs volume plugin is bundled but not configured: edit ${install_prefix}/${conf} to enable it"
+  done
+
   install_s3_volume_host_deps "${install_prefix}" "${deploy_role}"
+}
+
+# install_juicefs_volume_client <pkg_root>: install the packaged JuiceFS client
+# at /usr/local/bin/juicefs. The plugin script resolves it from PATH; the
+# explicit path in the self-check keeps `sudo`'s secure_path out of the picture.
+install_juicefs_volume_client() {
+  local pkg_root="${1:-}"
+  local src dest
+  src="${pkg_root}/support/bin/juicefs"
+  # CUBE_JUICEFS_INSTALL_BIN is a test/repair seam; the default is the path the
+  # plugin resolves from PATH and the systemd units have on PATH.
+  dest="${CUBE_JUICEFS_INSTALL_BIN:-/usr/local/bin/juicefs}"
+
+  [[ -f "${src}" ]] || die "bundled juicefs client not found at ${src}; package is incomplete"
+  install -m 0755 "${src}" "${dest}"
+  "${dest}" version >/dev/null 2>&1 \
+    || die "installed ${dest} cannot run (version check failed)"
+  log "installed juicefs client $( "${dest}" version 2>/dev/null | head -n1 )"
 }
 
 detect_pkg_manager() {

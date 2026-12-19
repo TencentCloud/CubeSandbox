@@ -31,7 +31,7 @@ You must have a working control node deployed via the [Self-Build Deployment Gui
 ```
 
 - The **control node** runs the full stack: orchestration (CubeMaster), node management (CubeOps), API gateway (cube-api), proxy (CubeProxy + CoreDNS), databases (MySQL + Redis), the bundled MinIO S3 volume store, and also acts as a compute node itself.
-- On each **compute node**, `Cubelet` registers with `CubeOps` and receives scheduling requests from `CubeMaster`. `OpsAgent` pulls the [platform global egress policy](./network-policy.md#platform-global-egress-policy) from `CubeOps`, and Cubelet's embedded network runtime applies it. `CubeEgress` handles traffic that requires an L7 proxy.
+- On each **compute node**, `Cubelet` registers with `CubeOps` and receives scheduling requests from `CubeMaster`. It hot-reloads the [global egress denylist](./network-policy.md#platform-global-egress-policy) (`common.global_egress_policy`) from the local `Cubelet/dynamicconf/conf.yaml` and reads `common.operator_allow_out` only at startup. `CubeEgress` handles traffic that requires an L7 proxy.
 
 ## Prerequisites
 
@@ -42,7 +42,7 @@ Each compute node must meet the same hardware and software requirements as the c
 - **x86_64** or **aarch64** (ARM64) architecture with **KVM enabled** (`ls /dev/kvm`)
 - **Docker** installed and running
 - **Time synchronization** enabled on every cluster node, including the control node and all compute nodes, using `chrony`, `ntpd`, `systemd-timesyncd`, PTP, or another suitable time synchronization solution
-- **Network connectivity** to the control node (specifically to `CubeOps` on port `3010` for node registration and policy polling, and to the S3 endpoint — port `9000` with the bundled MinIO)
+- **Network connectivity** to the control node (specifically to `CubeOps` on port `3010` for node registration and status reporting, and to the S3 endpoint — port `9000` with the bundled MinIO)
 
 For the control node prerequisites, see [Self-Build Deployment — Prerequisites](./self-build-deploy.md#prerequisites).
 
@@ -122,7 +122,7 @@ ONE_CLICK_CONTROL_PLANE_CUBEOPS_ADDR=<control-plane-ip>:3010
 
 `ONE_CLICK_CONTROL_PLANE_CUBEOPS_ADDR` takes precedence over `ONE_CLICK_CONTROL_PLANE_IP` when both are set.
 
-**Check sandbox DNS before installation.** To specify this node's default resolvers, set `CUBE_SANDBOX_DNS_SERVERS` in `.env`. The compute-node installer does not add local DNS settings to the global allowlist. On the control node, run `cubeopscli cluster global-egress get` and check for both `<ip>:53:udp` and `<ip>:53:tcp` for every platform IPv4 resolver used across the cluster. If any are missing, follow [changing platform DNS](./network-policy.md#changing-platform-dns). Keep all other required grants: `set --allow` replaces the entire allowlist.
+**Check sandbox DNS before enabling global denies.** When a sandbox policy includes domain or L7 domain rules, Cubelet automatically appends `<ip>:53:udp` and `<ip>:53:tcp` for each effective IPv4 resolver into sandbox `allow_out_v3`. To customize this node's default resolvers, edit `common.default_dns_servers` in `Cubelet/dynamicconf/conf.yaml` and restart Cubelet. If you enable `common.global_egress_policy.deny_enabled: true`, make sure `common.global_egress_policy.deny_out` does not cover your DNS servers.
 
 ## Step 3: Install
 
@@ -153,14 +153,13 @@ In compute-node mode, `quickcheck.sh` verifies:
 
 ### Verify from the Control Node
 
-On the control node, check node readiness and global policy synchronization separately:
+On the control node, check node readiness:
 
 ```bash
 cubeopscli node list --json
-cubeopscli cluster global-egress get
 ```
 
-Confirm that every expected node appears with both `ReportedReady` and `Healthy` set to `true` and shows `synced` at the current policy revision. A cached older policy can satisfy readiness, and `synced` does not verify DNS settings. Check `/etc/resolv.conf` and resolve an application domain inside a sandbox on the new node.
+Confirm that every expected node appears with both `ReportedReady` and `Healthy` set to `true`. On each new compute node, review `common.global_egress_policy` in `Cubelet/dynamicconf/conf.yaml`, then check `/etc/resolv.conf` and resolve an application domain inside a sandbox on the new node.
 
 ## Configure CubeMaster Scheduler Scoring
 
@@ -350,7 +349,6 @@ Compute nodes use the same `.env` file format. The following variables are speci
 | `ONE_CLICK_CONTROL_PLANE_IP` | empty | Control-plane host IP; expanded to `<ip>:3010` by default |
 | `ONE_CLICK_CONTROL_PLANE_CUBEOPS_ADDR` | empty | Explicit CubeOps address; takes precedence over `ONE_CLICK_CONTROL_PLANE_IP` |
 | `CUBE_SANDBOX_NODE_IP` | `10.0.0.10` | **Required.** This node's primary network interface IP |
-| `CUBE_SANDBOX_DNS_SERVERS` | Package defaults on install; existing settings on upgrade | Comma-separated default sandbox DNS IPs. Omit to use the default; do not leave empty. Check the global allowlist on the control node. |
 | `CUBE_SANDBOX_NETWORK_CIDR` | `192.168.0.0/18` (from `config.toml`) | cubevs local network CIDR. Should match the control-plane value. IPv4 CIDR format (e.g., `10.100.0.0/18`), mask range /16–/24. Auto-detected for host network conflicts at install time. |
 | `CUBE_SANDBOX_NETWORK_CIDR_SKIP_CONFLICT_CHECK` | `0` | Set to `1` to skip CIDR conflict detection (not recommended). |
 | `ONE_CLICK_RUN_QUICKCHECK` | `1` | Run health check after installation |

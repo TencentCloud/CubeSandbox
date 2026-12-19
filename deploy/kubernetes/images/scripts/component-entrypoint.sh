@@ -14,6 +14,7 @@ set -euo pipefail
 
 IMAGE_ROOT="${IMAGE_ROOT:-/opt/cube-image}"
 TOOLBOX_ROOT="${TOOLBOX_ROOT:-/usr/local/services/cubetoolbox}"
+CUBELET_DYNAMICCONF="${CUBELET_DYNAMICCONF:-${TOOLBOX_ROOT}/Cubelet/dynamicconf/conf.yaml}"
 COMPONENT_VERSIONS_ROOT="${COMPONENT_VERSIONS_ROOT:-/data/cubelet/root/component_versions}"
 CUBE_COMPONENT="${CUBE_COMPONENT:-}"
 CUBE_ROLE="${CUBE_ROLE:-install}"
@@ -323,6 +324,17 @@ atomic_replace_dir() {
     return 0
   fi
 
+  # Merge the node policy before either promotion path replaces conf.yaml.
+  if [[ "${dst}" == "${TOOLBOX_ROOT}/Cubelet" && -f "${dst}/dynamicconf/conf.yaml" ]]; then
+    chmod +x "${new}/bin/cubecli" 2>/dev/null || true
+    if ! "${new}/bin/cubecli" network stage-config \
+      --staged="${new}/dynamicconf/conf.yaml" --installed="${dst}/dynamicconf/conf.yaml" \
+      >/dev/null; then
+      rm -rf "${new}"
+      fail "cannot preserve Cubelet policy from ${dst}/dynamicconf/conf.yaml"
+    fi
+  fi
+
   mapfile -t _CUBE_PRESERVE_MOUNTS < <(list_mounts_under "${dst}")
   if ((${#_CUBE_PRESERVE_MOUNTS[@]} > 0)); then
     canon="$(readlink -f "${dst}" 2>/dev/null || printf '%s' "${dst}")"
@@ -345,6 +357,7 @@ atomic_replace_dir() {
     rm -rf "${new}"
     fail "failed to promote staged tree into ${dst}"
   fi
+  rm -rf "${new}"
   fail "cannot replace ${dst} (rename-aside failed)"
 }
 
@@ -1062,38 +1075,100 @@ select_guest_kernel() {
 patch_common_yaml_list() {
   local key="$1"
   local raw_values="$2"
-  local conf="${TOOLBOX_ROOT}/Cubelet/dynamicconf/conf.yaml"
-  [[ -f "${conf}" ]] || return 0
   [[ -n "${raw_values//[[:space:],;]/}" ]] || return 0
   local tmp_file
-  tmp_file="$(mktemp)"
-  awk -v key="${key}" -v raw_values="${raw_values}" '
+  tmp_file="$(mktemp "${CUBELET_DYNAMICCONF}.XXXXXX")"
+  if ! awk -v key="${key}" -v raw_values="${raw_values}" '
     BEGIN {
-      gsub(/[,;]/, " ", raw_values)
-      count = split(raw_values, raw, /[[:space:]]+/)
-      for (i = 1; i <= count; i++) {
-        if (raw[i] != "") values[++value_count] = raw[i]
+      trimmed = raw_values
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", trimmed)
+      if (trimmed == "[]") {
+        explicit_empty = 1
+      } else {
+        gsub(/[,;]/, " ", trimmed)
+        count = split(trimmed, raw, /[[:space:]]+/)
+        for (i = 1; i <= count; i++) {
+          if (raw[i] != "") values[++value_count] = raw[i]
+        }
       }
     }
-    function emit(indent,    i) {
+    function emit(indent,    i, item) {
+      if (explicit_empty || value_count == 0) {
+        print indent key ": []"
+        emitted = 1
+        return
+      }
       print indent key ":"
-      for (i = 1; i <= value_count; i++) print indent "  - " values[i]
+      for (i = 1; i <= value_count; i++) {
+        item = values[i]
+        gsub(/"/, "\\\"", item)
+        print indent "  - \"" item "\""
+      }
+      emitted = 1
     }
-    {
-      if ($0 ~ ("^[[:space:]]*" key ":")) {
-        match($0, /^[[:space:]]*/)
-        emit(substr($0, 1, RLENGTH))
-        in_block = 1
+    function flush_pending(    i) {
+      for (i = 1; i <= pending_count; i++) {
+        print pending[i]
+      }
+      pending_count = 0
+    }
+    skipping {
+      if ($0 ~ /^[[:space:]]*(#.*)?$/) {
+        pending[++pending_count] = $0
         next
       }
-      if (in_block) {
-        if ($0 ~ /^[[:space:]]+- /) next
-        in_block = 0
+      line_indent = match($0, /[^[:space:]]/) - 1
+      if (line_indent > key_indent || (line_indent == key_indent && $0 ~ /^[[:space:]]*(-([[:space:]]|$)|\])/)) {
+        pending_count = 0
+        next
       }
-      print
+      skipping = 0
+      flush_pending()
     }
-  ' "${conf}" > "${tmp_file}"
-  mv -f "${tmp_file}" "${conf}"
+    /^common:[[:space:]]*((\{\}|null|~)[[:space:]]*)?(#.*)?$/ {
+      in_common = 1
+      common_indent = ""
+      if ($0 ~ /^common:[[:space:]]*(\{\}|null|~)/) {
+        print "common:"
+      } else {
+        print
+      }
+      next
+    }
+    in_common && /^[^[:space:]#][^:]*:/ {
+      if (!emitted) emit(common_indent != "" ? common_indent : "  ")
+      in_common = 0
+    }
+    in_common && $0 !~ /^[[:space:]]*(#.*)?$/ {
+      line_indent = match($0, /[^[:space:]]/) - 1
+      if (common_indent == "" && line_indent > 0) {
+        common_indent = substr($0, 1, line_indent)
+      }
+      if (common_indent != "" && substr($0, 1, line_indent) == common_indent && $0 ~ "^[[:space:]]*" key ":[[:space:]]*.*$") {
+        emit(common_indent)
+        key_indent = line_indent
+        skipping = 1
+        pending_count = 0
+        next
+      }
+    }
+    { print }
+    END {
+      if (skipping) {
+        skipping = 0
+        flush_pending()
+      }
+      if (in_common && !emitted) emit(common_indent != "" ? common_indent : "  ")
+    }
+  ' "${CUBELET_DYNAMICCONF}" > "${tmp_file}"; then
+    rm -f "${tmp_file}"
+    return 1
+  fi
+  chmod --reference="${CUBELET_DYNAMICCONF}" "${tmp_file}" 2>/dev/null || chmod 0644 "${tmp_file}"
+  if ! mv -f "${tmp_file}" "${CUBELET_DYNAMICCONF}" 2>/dev/null; then
+    cat "${tmp_file}" > "${CUBELET_DYNAMICCONF}"
+    rm -f "${tmp_file}"
+  fi
 }
 
 configure_sandbox_dns() {
@@ -1112,7 +1187,7 @@ configure_sandbox_dns() {
       ' /etc/resolv.conf || true
     )"
     if [[ -z "${CUBE_SANDBOX_DNS_SERVERS}" ]]; then
-      log "WARNING: no usable node DNS found; verify guest DNS and add DNS allow_out entries manually"
+      log "WARNING: no usable node DNS found; verify guest DNS configuration manually"
     else
       log "sandbox DNS follow-node nameservers: ${CUBE_SANDBOX_DNS_SERVERS}"
     fi
@@ -1147,6 +1222,13 @@ configure_sandbox_dns() {
         ' /etc/resolv.conf || true
       )"
       log "sandbox DNS follow-node options: ${CUBE_SANDBOX_DNS_OPTIONS:-<empty>}"
+    fi
+  fi
+  if [[ -v CUBE_SANDBOX_OPERATOR_ALLOW_OUT ]]; then
+    if [[ -z "${CUBE_SANDBOX_OPERATOR_ALLOW_OUT//[[:space:],;]/}" ]]; then
+      patch_common_yaml_list operator_allow_out "[]"
+    else
+      patch_common_yaml_list operator_allow_out "${CUBE_SANDBOX_OPERATOR_ALLOW_OUT}"
     fi
   fi
   patch_common_yaml_list default_dns_servers "${CUBE_SANDBOX_DNS_SERVERS:-}"
@@ -1221,7 +1303,7 @@ supervise_cubelet() {
 run_cubelet() {
   local bin="${TOOLBOX_ROOT}/Cubelet/bin/cubelet"
   local cfg="${TOOLBOX_ROOT}/Cubelet/config/config.toml"
-  local dyn="${CUBELET_DYNAMICCONF:-${TOOLBOX_ROOT}/Cubelet/dynamicconf/conf.yaml}"
+  local dyn="${CUBELET_DYNAMICCONF}"
 
   # Self-stage (no separate cubelet-install container). CubeVS tools are bundled
   # with the cubelet image so cube-node-installer does not need an extra

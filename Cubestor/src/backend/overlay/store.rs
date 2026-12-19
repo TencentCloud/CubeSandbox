@@ -747,6 +747,7 @@ impl LocalDataIo {
     fn write(&self, fd: RawFd, data_begin: u64, blk: u32, buf: &[u8]) -> io::Result<()> {
         debug_assert!(blk >= 1);
         debug_assert!(buf.len().is_multiple_of(self.block_size as usize));
+        let _local = crate::perf::enter_stage(crate::perf::Stage::Local);
         let off = data_begin + u64::from(blk - 1) * u64::from(self.block_size);
         if self.policy == LocalCachePolicy::WriteAround {
             return pwrite_full_direct(fd, buf, off);
@@ -765,6 +766,7 @@ impl LocalDataIo {
         zeros: &mut Vec<u8>,
     ) -> io::Result<()> {
         if self.policy == LocalCachePolicy::WriteAround {
+            let _local = crate::perf::enter_stage(crate::perf::Stage::Local);
             return pwrite_zero_blocks_direct(fd, data_begin, blk, count, self.block_size);
         }
         let bytes = count as usize * self.block_size as usize;
@@ -3792,6 +3794,7 @@ fn lock_page_range<'a, G>(
     if count == 0 || n == 0 {
         return PageGuards::None;
     }
+    let _lock = crate::perf::enter_exclusive_stage(crate::perf::Stage::Lock);
     let first = (start_page % n as u64) as usize;
     if count == 1 {
         return PageGuards::One(acquire(&locks[first]));
@@ -4252,15 +4255,7 @@ impl CubestorState {
             libc::O_RDONLY
         }) | libc::O_CLOEXEC
             | libc::O_NOCTTY;
-        let local_fd = openat_fd(ldfd, name, flags, 0)
-            .map_err(|e| Error::from_io(&format!("open {name}"), e))?;
-        let lst = fstat_fd(local_fd.as_raw_fd())
-            .map_err(|e| Error::from_io(&format!("fstat {name}"), e))?;
-        if (lst.st_mode & libc::S_IFMT) != libc::S_IFREG {
-            return Err(Error::einval(format!("{name} is not a regular file")));
-        }
-        lock_file_ex(local_fd.as_raw_fd())
-            .map_err(|e| Error::from_io(&format!("flock {name}"), e))?;
+        let (local_fd, lst) = open_and_lock_local(ldfd, name, flags)?;
 
         let linfo = read_header(local_fd.as_raw_fd())?;
         if !linfo.local_header_present {
@@ -4410,9 +4405,8 @@ impl CubestorState {
             libc::O_RDONLY
         }) | libc::O_CLOEXEC
             | libc::O_NOCTTY;
-        let local_fd = openat_fd(ldfd, name, flags, 0)
-            .map_err(|e| Error::from_io(&format!("open local {name}"), e))?;
-        self.finish_open(name, writable, local_fd)
+        let (local_fd, lst) = open_and_lock_local(ldfd, name, flags)?;
+        self.finish_open(name, writable, local_fd, lst)
     }
 
     fn finish_open(
@@ -4420,17 +4414,10 @@ impl CubestorState {
         name: &str,
         writable: bool,
         local_fd: OwnedFd,
+        lst: libc::stat,
     ) -> Result<Arc<ImageEntry>> {
         let ldfd = self.local_dirfd.as_raw_fd();
         let store = self.shared_store.as_ref().expect("overlay shared store");
-
-        let lst = fstat_fd(local_fd.as_raw_fd())
-            .map_err(|e| Error::from_io(&format!("fstat local {name}"), e))?;
-        if (lst.st_mode & libc::S_IFMT) != libc::S_IFREG {
-            return Err(Error::einval(format!("local {name} is not a regular file")));
-        }
-        lock_file_ex(local_fd.as_raw_fd())
-            .map_err(|e| Error::from_io(&format!("flock {name}"), e))?;
 
         let initial_shared_writable = writable && self.fallback_low_bytes != 0;
         let shared = store.open_volume(name, initial_shared_writable)?;
@@ -4442,7 +4429,7 @@ impl CubestorState {
             .file_id()
             .map_err(|e| Error::from_io(&format!("fstat shared {name}"), e))?
         {
-            if lst.st_dev as u64 == dev && lst.st_ino as u64 == ino {
+            if lst.st_dev == dev && lst.st_ino == ino {
                 return Err(Error::einval(format!(
                     "{name}: local and shared files are the same inode"
                 )));
@@ -4720,6 +4707,134 @@ impl CubestorState {
         }
     }
 
+    pub fn set_local_flags(&self, name: &str, mask: u64) -> Result<()> {
+        const ALLOWED: u64 = CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE;
+        if !valid_export_name(name) {
+            return Err(Error::einval("invalid export name"));
+        }
+        if mask == 0 || (mask & !ALLOWED) != 0 {
+            return Err(Error::einval("invalid local policy flags"));
+        }
+        if self.shared_store.is_none() && (mask & CUBESTOR_L_F_RECLAIMABLE) != 0 {
+            return Err(Error::enotsup(
+                "reclaimable is only supported by the overlay backend",
+            ));
+        }
+
+        let entry = {
+            let cache = lock_unpoison(&self.cache);
+            cache
+                .images
+                .iter()
+                .find(|c| c.entry.name == name)
+                .map(|c| Arc::clone(&c.entry))
+        }
+        .ok_or_else(|| Error::new(libc::ENOENT, format!("{name}: export is not attached")))?;
+
+        let mut img = write_unpoison(&entry.inner);
+        let want_ro = img.readonly || (mask & CUBESTOR_L_F_READONLY) != 0;
+        let want_reclaim = img.reclaimable || (mask & CUBESTOR_L_F_RECLAIMABLE) != 0;
+        if want_reclaim && !want_ro {
+            return Err(Error::einval(format!(
+                "{name}: --reclaimable requires READONLY"
+            )));
+        }
+        if want_ro == img.readonly && want_reclaim == img.reclaimable {
+            return Ok(());
+        }
+        if want_reclaim && !img.reclaimable {
+            if img.shared_fallback {
+                return Err(Error::einval(format!(
+                    "{name}: cannot set RECLAIMABLE while shared fallback is active"
+                )));
+            }
+            if img.live_sync_state() != CUBESTOR_SYNC_SYNCED {
+                if !img.delta {
+                    return Err(Error::einval(format!(
+                        "{name}: cannot set RECLAIMABLE on an unsynced non-delta volume"
+                    )));
+                }
+                let stamped = img.stamped_dev_write_sec.load(Ordering::Acquire);
+                let dev_write_time = if stamped != 0 {
+                    stamped
+                } else {
+                    let mut raw = [0u8; 8];
+                    let off = img.local_header_begin + CUBESTOR_LOCAL_OFF_DEV_WRITE_TIME as u64;
+                    pread_full(img.local_fd.as_raw_fd(), &mut raw, off)
+                        .map_err(|e| Error::from_io(&format!("read metadata {}", img.name), e))?;
+                    u64::from_le_bytes(raw)
+                };
+                if dev_write_time != 0 {
+                    return Err(Error::einval(format!(
+                        "{name}: cannot set RECLAIMABLE on a volume with unpublished writes"
+                    )));
+                }
+            }
+        }
+
+        let now = unix_time();
+        if img.writable {
+            let prev_ro = img.readonly;
+            let prev_reclaim = img.reclaimable;
+            img.readonly = want_ro;
+            img.reclaimable = want_reclaim;
+            if let Err(err) = img.mirror_local_flags().and_then(|()| {
+                img.stamp_local_time_at(CUBESTOR_LOCAL_OFF_META_WRITE_TIME, now);
+                fdatasync_fd(img.local_fd.as_raw_fd())
+                    .map_err(|e| Error::from_io(&format!("fdatasync {}", img.name), e))
+            }) {
+                img.readonly = prev_ro;
+                img.reclaimable = prev_reclaim;
+                return Err(err);
+            }
+        } else {
+            let cur_st = fstat_fd(img.local_fd.as_raw_fd())
+                .map_err(|e| Error::from_io(&format!("fstat local {}", img.name), e))?;
+            let wfd = openat_fd(
+                self.local_dirfd.as_raw_fd(),
+                name,
+                libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NOCTTY,
+                0,
+            )
+            .map_err(|e| Error::from_io(&format!("open local {}", img.name), e))?;
+            let wst = fstat_fd(wfd.as_raw_fd())
+                .map_err(|e| Error::from_io(&format!("fstat local {}", img.name), e))?;
+            if cur_st.st_nlink == 0
+                || wst.st_nlink == 0
+                || wst.st_dev != cur_st.st_dev
+                || wst.st_ino != cur_st.st_ino
+            {
+                return Err(Error::eio(format!(
+                    "{}: local file changed while updating local flags",
+                    img.name
+                )));
+            }
+            let flags_off = img.local_header_begin + CUBESTOR_LOCAL_OFF_FLAGS as u64;
+            let mut raw = [0u8; 8];
+            pread_full(wfd.as_raw_fd(), &mut raw, flags_off)
+                .map_err(|e| Error::from_io(&format!("read local flags {}", img.name), e))?;
+            let mut flags = u64::from_le_bytes(raw);
+            if want_ro {
+                flags |= CUBESTOR_L_F_READONLY;
+            }
+            if want_reclaim {
+                flags |= CUBESTOR_L_F_RECLAIMABLE;
+            }
+            pwrite_full(wfd.as_raw_fd(), &flags.to_le_bytes(), flags_off)
+                .map_err(|e| Error::from_io(&format!("write local flags {}", img.name), e))?;
+            if now != 0 {
+                let ts_off = img.local_header_begin + CUBESTOR_LOCAL_OFF_META_WRITE_TIME as u64;
+                pwrite_full(wfd.as_raw_fd(), &now.to_le_bytes(), ts_off)
+                    .map_err(|e| Error::from_io(&format!("write metadata {}", img.name), e))?;
+            }
+            fdatasync_fd(wfd.as_raw_fd())
+                .map_err(|e| Error::from_io(&format!("fdatasync {}", img.name), e))?;
+            img.readonly = want_ro;
+            img.reclaimable = want_reclaim;
+        }
+        Ok(())
+    }
+
     pub fn image_release(&self, entry: &Arc<ImageEntry>) {
         let mut removed = false;
         {
@@ -4784,6 +4899,70 @@ impl CubestorState {
             }
         });
     }
+}
+
+/// Open `local_dirfd/name`, acquire its exclusive `flock`, and verify that the
+/// locked descriptor is still the live regular file at `local_dirfd/name`.
+/// Prevents attaching an unlinked ghost inode if concurrent reclaim unlinked
+/// `name` between `openat` and `flock`.
+fn open_and_lock_local(
+    local_dirfd: RawFd,
+    name: &str,
+    open_flags: libc::c_int,
+) -> Result<(OwnedFd, libc::stat)> {
+    let cname = std::ffi::CString::new(name)
+        .map_err(|_| Error::einval(format!("invalid export name '{name}'")))?;
+    let open_flags = open_flags | libc::O_NOFOLLOW;
+    for _ in 0..3 {
+        let local_fd = openat_fd(local_dirfd, name, open_flags, 0).map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                Error::einval(format!("local {name} is not a regular file"))
+            } else {
+                Error::from_io(&format!("open local {name}"), e)
+            }
+        })?;
+        let pre = fstat_fd(local_fd.as_raw_fd())
+            .map_err(|e| Error::from_io(&format!("fstat local {name}"), e))?;
+        if (pre.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(Error::einval(format!("local {name} is not a regular file")));
+        }
+        lock_file_ex(local_fd.as_raw_fd())
+            .map_err(|e| Error::from_io(&format!("flock {name}"), e))?;
+
+        let opened = fstat_fd(local_fd.as_raw_fd())
+            .map_err(|e| Error::from_io(&format!("fstat local {name}"), e))?;
+        // SAFETY: `libc::stat` is a plain C struct initialized by `fstatat` below.
+        let mut dir_stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `local_dirfd` is a valid directory fd and `cname` is NUL-terminated.
+        let rc = unsafe {
+            libc::fstatat(
+                local_dirfd,
+                cname.as_ptr(),
+                &mut dir_stat,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                return Err(Error::from_io(&format!("open local {name}"), err));
+            }
+            return Err(Error::from_io(&format!("fstatat local {name}"), err));
+        }
+        if opened.st_nlink > 0
+            && (opened.st_mode & libc::S_IFMT) == libc::S_IFREG
+            && (dir_stat.st_mode & libc::S_IFMT) == libc::S_IFREG
+            && dir_stat.st_nlink > 0
+            && opened.st_dev == dir_stat.st_dev
+            && opened.st_ino == dir_stat.st_ino
+        {
+            return Ok((local_fd, opened));
+        }
+    }
+    Err(Error::new(
+        libc::ENOENT,
+        format!("local {name} was removed or replaced while opening"),
+    ))
 }
 
 /// Open a dedicated `O_WRONLY | O_DIRECT` descriptor for `LocalCachePolicy::WriteAround`
@@ -4943,6 +5122,7 @@ impl ExportSession {
         if ranges.is_empty() {
             return;
         }
+        let _local = crate::perf::enter_stage(crate::perf::Stage::Local);
         let (succeeded, failed) = self.apply_prealloc_ranges(fd, ranges);
         if failed.is_empty() && self.img.prealloc_epoch.load(Ordering::Acquire) == planned_epoch {
             return;
@@ -5021,6 +5201,7 @@ impl ExportSession {
         let mut shared_pages: Vec<u64> = Vec::new();
         let mut aligned_at: Option<(usize, u64)> = None;
         let (blk, chunk_blocks, cache) = {
+            let _meta = crate::perf::enter_stage(crate::perf::Stage::Meta);
             // Under `writearound`, hold shared page-stripe read locks across
             // buffered `pread` so a concurrent `O_DIRECT` write to the same
             // page cannot race with page-cache population and leave stale data.
@@ -5101,7 +5282,8 @@ impl ExportSession {
             }
             (blk, chunk_blocks, cache)
         };
-        if cache {
+        if cache && (!edge_pages.is_empty() || !shared_pages.is_empty()) {
+            let _copyup = crate::perf::enter_exclusive_stage(crate::perf::Stage::Copyup);
             for (page, bytes) in &edge_pages {
                 self.cache_shared_pages(&[*page], bytes, 0, *page, blk, chunk_blocks)?;
             }
@@ -5453,6 +5635,7 @@ impl ExportSession {
     }
 
     fn pwrite_inner(&self, buf: &[u8], mut offset: u64) -> Result<()> {
+        let _meta = crate::perf::enter_stage(crate::perf::Stage::Meta);
         let (blk, chunk_blocks) = {
             let img = read_unpoison(&self.img.inner);
             if !self.writable {
@@ -5906,6 +6089,7 @@ impl ExportSession {
     }
 
     fn flush_inner(&self) -> Result<()> {
+        let _flush = crate::perf::enter_exclusive_stage(crate::perf::Stage::Flush);
         loop {
             let mut gate = lock_unpoison(&self.img.flush_gate);
             if gate.running {
@@ -5998,6 +6182,7 @@ impl ExportSession {
         fast_zero: bool,
         no_hole: bool,
     ) -> Result<()> {
+        let _meta = crate::perf::enter_stage(crate::perf::Stage::Meta);
         let (block_size, chunk_blocks) = {
             let img = read_unpoison(&self.img.inner);
             if !self.writable {
@@ -6393,6 +6578,7 @@ impl Session for ExportSession {
 
     fn extents(&self, offset: u64, len: u32, flags: IoFlags, out: &mut Vec<Extent>) -> Result<()> {
         self.measured(observe::BackendOp::Extents, offset, len as u64, || {
+            let _meta = crate::perf::enter_stage(crate::perf::Stage::Meta);
             let img = read_unpoison(&self.img.inner);
             img.check_range(offset, len)?;
             out.clear();
@@ -10270,6 +10456,257 @@ mod tests {
                 ro.pread(&mut verify, p * 4096).unwrap();
                 assert!(verify.iter().all(|&b| b == 40 + (p - 16) as u8 * 16));
             }
+        }
+    }
+
+    #[test]
+    fn open_and_lock_local_rejects_unlinked_ghost_inode() {
+        let dir = TempDir::new("ghost-inode-open");
+        let path = dir.path().join("vol");
+        fs::write(&path, b"placeholder").unwrap();
+
+        let dir_fd = crate::io_util::open_path(
+            dir.path(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let holder = crate::io_util::open_path(&path, libc::O_RDONLY | libc::O_CLOEXEC, 0).unwrap();
+        crate::io_util::lock_file_ex(holder.as_raw_fd()).unwrap();
+
+        let dir_raw = dir_fd.as_raw_fd();
+        let opener = std::thread::spawn(move || {
+            open_and_lock_local(dir_raw, "vol", libc::O_RDWR | libc::O_CLOEXEC)
+        });
+        // Give the opener thread time to complete openat() and block in flock().
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        // Simulate reclaim unlinking the file while holding LOCK_EX, then releasing the lock.
+        fs::remove_file(&path).unwrap();
+        drop(holder);
+
+        let err = opener.join().unwrap().unwrap_err();
+        assert_eq!(err.errno, libc::ENOENT, "unexpected error: {err:?}");
+
+        // Symlinks must be rejected immediately with EINVAL (via O_NOFOLLOW).
+        let target = dir.path().join("target");
+        fs::write(&target, b"real").unwrap();
+        let link = dir.path().join("symlink_vol");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let sym_err = open_and_lock_local(
+            dir_fd.as_raw_fd(),
+            "symlink_vol",
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+        .unwrap_err();
+        assert_eq!(sym_err.errno, libc::EINVAL, "unexpected error: {sym_err:?}");
+    }
+
+    fn mark_prepared_delta_pair(local_dir: &Path, shared_dir: &Path, name: &str) {
+        let sf = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(shared_dir.join(name))
+            .unwrap();
+        let mut sinfo = read_header(sf.as_raw_fd()).unwrap();
+        sinfo.global_flags |= CUBESTOR_G_F_FULL;
+        let mut sh = [0u8; CUBESTOR_HEADER_SIZE];
+        header_store(&mut sh, &sinfo);
+        pwrite_full(sf.as_raw_fd(), &sh, 0).unwrap();
+
+        let lf = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(local_dir.join(name))
+            .unwrap();
+        let mut linfo = read_header(lf.as_raw_fd()).unwrap();
+        linfo.local_flags |= CUBESTOR_L_F_DELTA;
+        let mut lh = [0u8; CUBESTOR_HEADER_SIZE];
+        local_header_store(&mut lh, &linfo);
+        pwrite_full(lf.as_raw_fd(), &lh, linfo.local_header_begin).unwrap();
+    }
+
+    #[test]
+    fn set_local_flags_marks_attached_overlay_readonly_reclaimable_on_rw_and_ro_sessions() {
+        let dir = TempDir::new("set-local-flags-live");
+        let (local, shared) = make_overlay_pair_for_test(dir.path(), "vol", 4 << 20, 4096);
+        mark_prepared_delta_pair(&local, &shared, "vol");
+        let local_fd = crate::io_util::open_path(
+            &local,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let shared_store =
+            Arc::new(crate::backend::overlay::shared::DirectoryShared::open(&shared).unwrap());
+        let state = Arc::new(
+            CubestorState::new(
+                local.to_string_lossy().into_owned(),
+                shared.to_string_lossy().into_owned(),
+                false,
+                local_fd,
+                shared_store,
+                false,
+                0,
+                0,
+                false,
+                0,
+            )
+            .unwrap(),
+        );
+
+        // Unattached export must fail with ENOENT.
+        let err = state
+            .set_local_flags("vol", CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE)
+            .unwrap_err();
+        assert_eq!(err.errno, libc::ENOENT);
+
+        // 1) Read-only session (e.g. ublk attach --readonly --reclaimable): local_fd is O_RDONLY.
+        {
+            let ro = state.open_session("vol", true).unwrap();
+            // RECLAIMABLE without READONLY must fail with EINVAL.
+            let err = state
+                .set_local_flags("vol", CUBESTOR_L_F_RECLAIMABLE)
+                .unwrap_err();
+            assert_eq!(err.errno, libc::EINVAL);
+
+            state
+                .set_local_flags("vol", CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE)
+                .unwrap();
+            // Idempotent repeat succeeds.
+            state
+                .set_local_flags("vol", CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE)
+                .unwrap();
+            drop(ro);
+        }
+        let f = OpenOptions::new()
+            .read(true)
+            .open(local.join("vol"))
+            .unwrap();
+        let hdr = read_header(f.as_raw_fd()).unwrap();
+        assert_eq!(
+            hdr.local_flags & (CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE),
+            CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE
+        );
+
+        // 2) Writable session (e.g. NBD/NVMe attach --readonly --reclaimable) on a clean volume:
+        //    marks local header and immediately closes device writes with EROFS.
+        let (local2, shared2) = make_overlay_pair_for_test(dir.path(), "vol2", 4 << 20, 4096);
+        mark_prepared_delta_pair(&local2, &shared2, "vol2");
+        let local2_fd = crate::io_util::open_path(
+            &local2,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let shared2_store =
+            Arc::new(crate::backend::overlay::shared::DirectoryShared::open(&shared2).unwrap());
+        let state2 = Arc::new(
+            CubestorState::new(
+                local2.to_string_lossy().into_owned(),
+                shared2.to_string_lossy().into_owned(),
+                false,
+                local2_fd,
+                shared2_store,
+                false,
+                0,
+                0,
+                false,
+                0,
+            )
+            .unwrap(),
+        );
+        {
+            let rw = state2.open_session("vol2", false).unwrap();
+            state2
+                .set_local_flags("vol2", CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE)
+                .unwrap();
+            let err = rw.pwrite(&[0x55; 4096], 0).unwrap_err();
+            assert_eq!(err.errno, libc::EROFS);
+            drop(rw);
+        }
+        let f2 = OpenOptions::new()
+            .read(true)
+            .open(local2.join("vol2"))
+            .unwrap();
+        let hdr2 = read_header(f2.as_raw_fd()).unwrap();
+        assert_eq!(
+            hdr2.local_flags & (CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE),
+            CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE
+        );
+
+        // 3) Volume with unpublished device writes must reject RECLAIMABLE.
+        let (local3, shared3) = make_overlay_pair_for_test(dir.path(), "dirty", 4 << 20, 4096);
+        mark_prepared_delta_pair(&local3, &shared3, "dirty");
+        let local3_fd = crate::io_util::open_path(
+            &local3,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let shared3_store =
+            Arc::new(crate::backend::overlay::shared::DirectoryShared::open(&shared3).unwrap());
+        let state3 = Arc::new(
+            CubestorState::new(
+                local3.to_string_lossy().into_owned(),
+                shared3.to_string_lossy().into_owned(),
+                false,
+                local3_fd,
+                shared3_store,
+                false,
+                0,
+                0,
+                false,
+                0,
+            )
+            .unwrap(),
+        );
+        {
+            let rw = state3.open_session("dirty", false).unwrap();
+            rw.pwrite(&[0xaa; 4096], 0).unwrap();
+            let err = state3
+                .set_local_flags("dirty", CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE)
+                .unwrap_err();
+            assert_eq!(err.errno, libc::EINVAL);
+            drop(rw);
+        }
+
+        // 4) Unsynced non-delta volume (e.g. cloned from an unsynced parent with dev_write_time == 0)
+        //    must reject RECLAIMABLE even though no new device write happened after open, while
+        //    READONLY alone still succeeds.
+        let (local4, shared4) = make_overlay_pair_for_test(dir.path(), "cloned", 4 << 20, 4096);
+        let local4_fd = crate::io_util::open_path(
+            &local4,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let shared4_store =
+            Arc::new(crate::backend::overlay::shared::DirectoryShared::open(&shared4).unwrap());
+        let state4 = Arc::new(
+            CubestorState::new(
+                local4.to_string_lossy().into_owned(),
+                shared4.to_string_lossy().into_owned(),
+                false,
+                local4_fd,
+                shared4_store,
+                false,
+                0,
+                0,
+                false,
+                0,
+            )
+            .unwrap(),
+        );
+        {
+            let rw = state4.open_session("cloned", false).unwrap();
+            let err = state4
+                .set_local_flags("cloned", CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE)
+                .unwrap_err();
+            assert_eq!(err.errno, libc::EINVAL);
+            state4
+                .set_local_flags("cloned", CUBESTOR_L_F_READONLY)
+                .unwrap();
+            drop(rw);
         }
     }
 }

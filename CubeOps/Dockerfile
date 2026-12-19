@@ -19,7 +19,6 @@ COPY pkgs/cubedb /build/pkgs/cubedb
 COPY pkgs/CubeLog /build/pkgs/CubeLog
 COPY pkgs/blobstore /build/pkgs/blobstore
 COPY pkgs/redisx /build/pkgs/redisx
-COPY pkgs/globalegress /build/pkgs/globalegress
 RUN go mod download
 
 COPY CubeOps/ .

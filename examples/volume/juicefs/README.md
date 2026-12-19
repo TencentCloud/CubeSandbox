@@ -38,15 +38,16 @@ JuiceFS file system (data: object storage, metadata: META_URL)
 
 | Phase | Trigger | Where | Action |
 |---|---|---|---|
-| **create** | `Volume.create()` | CubeMaster | `mkdir volumes/<id>` through the control-plane mount |
+| **create** | `Volume.create()` | Control plane | Create `volumes/<id>` |
 | **attach** | sandbox create | Cubelet | first sandbox on the node: `juicefs mount --subdir volumes/<id>` at `<volume-base-dir>/juicefs-<id>`; later sandboxes reuse it |
 | **detach** | sandbox destroy | Cubelet | last sandbox on the node: `juicefs umount --flush` |
-| **destroy** | `Volume.destroy()` | CubeMaster | `juicefs rmr volumes/<id>` (goes to the JuiceFS trash if enabled) |
+| **destroy** | `Volume.destroy()` | Control plane | Remove `volumes/<id>` (goes to the JuiceFS trash if enabled) |
 
 - **Isolation:** each volume is mounted with `--subdir`, so a sandbox never sees the file system root.
-- **Control-plane mount:** create / destroy keep one mount of the root at `/run/cube-volume-juicefs/admin`
-  on the CubeMaster node. It also runs JuiceFS background jobs (trash cleanup, compaction);
-  per-volume mounts use `--no-bgjob`.
+- **Control plane:** one-click / manual installs keep a root mount at `/run/cube-volume-juicefs/admin`
+  on CubeMaster for create / destroy and background jobs (trash cleanup, compaction); per-volume
+  mounts use `--no-bgjob`. Helm handles create / destroy in a separate unprivileged controller Pod
+  with no FUSE mount on CubeMaster.
 - **Credentials:** object storage credentials are stored in the metadata by `juicefs format`, not in this
   plugin. Format without `--access-key` / `--secret-key` to use the node's cloud identity (e.g. an EC2
   instance role). The plugin config holds only the metadata engine address and password.
@@ -72,20 +73,52 @@ juicefs format 'postgres://juicefs@10.0.0.5:5432/juicefs?sslmode=disable' cube-v
 replicated service with backups: if it is unavailable, every volume is. See the
 [JuiceFS docs](https://juicefs.com/docs/community/databases_for_metadata) for engine choice.
 
-## 2. Install dependencies and the plugin
+## 2. Configure and install
 
-On **every CubeMaster and Cubelet node**:
+Choose the section matching your deployment method. One-click and Helm already bundle the plugin — you only need to configure your metadata engine.
+
+### Kubernetes (Helm)
+
+Create a Secret with the metadata engine password (`meta-password`), then enable `volumeJuicefs`:
 
 ```bash
-sudo ./install-deps.sh --all          # juicefs (pinned + checksum verified), fuse, jq
-# JUICEFS_VERSION=1.4.2 sudo -E ./install-deps.sh --all   # to move off the pinned release
+kubectl -n cube-system create secret generic cube-volume-juicefs-meta \
+  --from-literal=meta-password='<metadata-engine-password>'
 
-# This installs on the host, which is what the one-click / systemd deployment runs.
-# In the containerized installs (docker, Helm) CubeMaster and Cubelet exec the plugin
-# inside their containers, so `juicefs` and this script have to be in those images —
-# and, unlike the COS and S3 plugins, the CubeMaster container also needs /dev/fuse and
-# mount capability, because create/destroy go through a real mount rather than an
-# object-storage API call.
+helm upgrade cube ./deploy/kubernetes/chart -n cube-system ... \
+  --set volumeJuicefs.enabled=true \
+  --set volumeJuicefs.metaURL='redis://metadata:6379/0' \
+  --set volumeJuicefs.metaPasswordSecretName=cube-volume-juicefs-meta
+```
+
+Do not embed the password in `metaURL`. For cache size, mount options, and other settings, see the [Helm chart README](../../../deploy/kubernetes/chart/README.md#juicefs-volume-plugin).
+
+### One-click
+
+Set `META_URL` and `META_PASSWORD` in `volume-juicefs.conf`; no `.env` change is needed. On an all-in-one deployment, configure both locations below. On a split deployment, configure the matching location on each node:
+
+```bash
+# Compute node
+sudo install -m 600 /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf.example \
+  /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf
+sudo vi /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf
+
+# Control node
+sudo install -m 600 /usr/local/services/cubetoolbox/CubeMaster/plugin/volume-juicefs.conf.example \
+  /usr/local/services/cubetoolbox/CubeMaster/plugin/volume-juicefs.conf
+sudo vi /usr/local/services/cubetoolbox/CubeMaster/plugin/volume-juicefs.conf
+```
+
+- Both control and compute hosts require `/dev/fuse`.
+- Upgrades preserve `volume-juicefs.conf`. If you installed the plugin manually before, copy its existing `volume-juicefs.conf` to the matching path above (both on an all-in-one host).
+
+### Manual install
+
+If you are not using one-click or Helm, install on **every CubeMaster and Cubelet node** (requires `/dev/fuse`):
+
+```bash
+sudo ./install-deps.sh --all          # juicefs, fuse, jq
+# JUICEFS_VERSION=... sudo -E ./install-deps.sh --all   # optional: override version
 
 DIR=/usr/local/lib/cube-volume-plugins/juicefs
 sudo install -d -m 0755 "$DIR"
@@ -94,8 +127,9 @@ sudo install -m 0600 volume-juicefs.conf.example "$DIR/volume-juicefs.conf"
 sudo vi "$DIR/volume-juicefs.conf"    # META_URL, META_PASSWORD, cache
 ```
 
-The directory above is outside `/usr/local/services/cubetoolbox` on purpose: an upgrade can replace that
-tree and drop third-party plugins ([#1569](https://github.com/TencentCloud/CubeSandbox/issues/1569)). Any absolute path works.
+Keeping manual plugins outside `/usr/local/services/cubetoolbox` prevents upgrades from overwriting them ([#1569](https://github.com/TencentCloud/CubeSandbox/issues/1569)). Any absolute path works.
+
+### Config file fields (`volume-juicefs.conf`)
 
 | Field | Description | Required |
 |---|---|---|
@@ -105,7 +139,9 @@ tree and drop third-party plugins ([#1569](https://github.com/TencentCloud/CubeS
 | `CACHE_SIZE` | Cache size in MiB; default `102400` | no |
 | `MOUNT_OPTS` | Extra `juicefs mount` flags for every mount | no |
 
-## 3. Register the driver
+## 3. Register the driver (manual install only)
+
+Skip this section for one-click and Helm deployments.
 
 **CubeMaster** — `CubeMaster/conf.yaml`:
 
@@ -130,6 +166,7 @@ Restart CubeMaster and Cubelet.
 ## 4. Verify
 
 ```bash
+# one-click: P=/usr/local/services/cubetoolbox/Cubelet/plugin/cube-volume-juicefs
 P=/usr/local/lib/cube-volume-plugins/juicefs/cube-volume-juicefs
 sudo $P --op create  --volume-id smoke --name smoke     # {"token":"","private_data":"volumes/smoke/","error":""}
 sudo $P --op attach  --sandbox-id t --namespace default --volume-id smoke --ref-count 0 \
@@ -171,7 +208,7 @@ Volume.destroy(vol.volume_id)
 
 | Symptom | Check |
 |---|---|
-| `juicefs admin mount failed` on create | `META_URL` / `META_PASSWORD`; reach the metadata engine from CubeMaster; `/run/cube-volume-juicefs/admin` and `/var/log/cube-volume-juicefs/admin.log` |
-| `juicefs mount failed for volume` on attach | `/dev/fuse`; `/var/log/cube-volume-juicefs/<volume-id>.log`; the node's access to the bucket (instance role or keys given to `juicefs format`) |
+| Create / destroy fails | Check `META_URL`, `META_PASSWORD`, and metadata engine connectivity. Logs: `/var/log/cube-volume-juicefs/admin.log` (one-click/manual) or `kubectl -n cube-system logs deploy/cube-volume-juicefs-controller` (Helm) |
+| Attach fails (`juicefs mount failed`) | Check `/dev/fuse`, bucket access on the node, and mount logs: `/var/log/cube-volume-juicefs/<volume-id>.log` (one-click/manual) or `/data/log/Cubelet/volume-juicefs/<volume-id>.log` (Helm) |
 | `unknown driver: juicefs` | driver registered with the same name on both CubeMaster and Cubelet; plugin path still exists after an upgrade |
 | Writes slow | see [Performance notes](#performance-notes) |

@@ -141,22 +141,9 @@ struct {
 	});
 } allow_out_v3 SEC(".maps");
 
-/* Platform-wide direct egress allowlist. A match overrides global_deny_out
- * and sandbox policy, including L7. Supports IPv4 CIDRs (/0-/32) and
- * exact (ip, port, proto)/56 rows.
- */
-struct {
-	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
-	__uint(max_entries, MAX_GLOBAL_POLICY_ENTRIES);
-	__type(key, struct lpm_key_v3);
-	__type(value, __u32);
-	__uint(map_flags, BPF_F_NO_PREALLOC);
-	__uint(pinning, LIBBPF_PIN_BY_NAME);
-} global_allow_out SEC(".maps");
-
 /* Platform-wide global egress denylist (evaluated per-packet before
- * sandbox-level allow_out_v3). Any destination not exempted by
- * global_allow_out that matches an IPv4 CIDR here is rejected immediately.
+ * sandbox-level allow_out_v3). Any destination matching an IPv4 CIDR here
+ * is rejected immediately regardless of sandbox policy.
  */
 struct {
 	__uint(type, BPF_MAP_TYPE_LPM_TRIE);

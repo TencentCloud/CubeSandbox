@@ -233,22 +233,40 @@ func WriteSnapshotCatalogFor(backend string, entry *SnapshotCatalogEntry) error 
 	if entry.MetaDir == "" {
 		entry.MetaDir = filepath.Join(entry.SnapshotPath, SnapshotMetadataDir)
 	}
-	if isCubestorBackend(backend) && isStrictSubpathOf(entry.SnapshotPath, CubestorLocalStorageRoot()) {
-		entry.CubestorMetadataVersion = 1
-	}
-	catalogDir := entry.MetaDir
-	if entry.CreatedAt == "" {
-		entry.CreatedAt = time.Now().UTC().Format(time.RFC3339)
-	}
 	if strings.TrimSpace(entry.Backend) == "" {
 		entry.Backend = catalogBackendKey(backend)
 	} else if normalized, err := cow.NormalizeBackend(entry.Backend); err == nil {
 		entry.Backend = normalized
 	}
-	if err := os.MkdirAll(catalogDir, 0o755); err != nil {
+	if err := persistSnapshotCatalogFile(backend, entry, entry.MetaDir, entry.SnapshotPath); err != nil {
+		return err
+	}
+
+	cacheSnapshotCatalog(backend, entry)
+	return nil
+}
+
+func cacheSnapshotCatalog(backend string, entry *SnapshotCatalogEntry) {
+	snapshotCatalogMu.Lock()
+	catalogNSLocked(backend).index[entry.SnapshotID] = cloneCatalogEntry(entry)
+	snapshotCatalogMu.Unlock()
+}
+
+// persistSnapshotCatalogFile atomically writes catalog.json into metaDir
+// without mutating the in-memory index. When syncRoot is non-empty and the
+// entry is a v1 Cubestor local package, the metadata tree under syncRoot is
+// synced before returning.
+func persistSnapshotCatalogFile(backend string, entry *SnapshotCatalogEntry, metaDir, syncRoot string) error {
+	if isCubestorBackend(backend) && isStrictSubpathOf(entry.SnapshotPath, CubestorLocalStorageRoot()) {
+		entry.CubestorMetadataVersion = 1
+	}
+	if entry.CreatedAt == "" {
+		entry.CreatedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
 		return fmt.Errorf("ensure snapshot dir: %w", err)
 	}
-	path := filepath.Join(catalogDir, snapshotCatalogFileName)
+	path := filepath.Join(metaDir, snapshotCatalogFileName)
 	tmp := path + ".tmp"
 	body, err := json.MarshalIndent(entry, "", "  ")
 	if err != nil {
@@ -266,15 +284,11 @@ func WriteSnapshotCatalogFor(backend string, entry *SnapshotCatalogEntry) error 
 		_ = os.Remove(tmp)
 		return err
 	}
-	if entry.CubestorMetadataVersion > 0 {
-		if err := syncCubestorMetadataTree(entry.SnapshotPath); err != nil {
+	if entry.CubestorMetadataVersion > 0 && syncRoot != "" {
+		if err := syncCubestorMetadataTree(syncRoot); err != nil {
 			return err
 		}
 	}
-
-	snapshotCatalogMu.Lock()
-	catalogNSLocked(backend).index[entry.SnapshotID] = cloneCatalogEntry(entry)
-	snapshotCatalogMu.Unlock()
 	return nil
 }
 
@@ -334,9 +348,7 @@ func GetLocalSnapshotFor(ctx context.Context, backend, snapshotID string) (*Snap
 	if err != nil {
 		return nil, err
 	}
-	snapshotCatalogMu.Lock()
-	catalogNSLocked(key).index[snapshotID] = cloneCatalogEntry(entry)
-	snapshotCatalogMu.Unlock()
+	cacheSnapshotCatalog(key, entry)
 	return entry, nil
 }
 

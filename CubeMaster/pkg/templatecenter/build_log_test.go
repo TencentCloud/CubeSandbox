@@ -69,7 +69,9 @@ func TestBuildLogSnapshotTimeout(t *testing.T) {
 	require.Equal(t, ReplicaPhaseFailed, replica.Phase)
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	require.NoError(t, completeSnapshotJob(canceled, "job", []ReplicaStatus{replica}, map[string]any{"status": JobStatusFailed, "phase": JobPhaseCreatingTemplate, "error_message": "deadline exceeded"}))
+	transitioned, err := completeSnapshotJobTransition(canceled, "job", JobStatusFailed, []ReplicaStatus{replica}, map[string]any{"phase": JobPhaseCreatingTemplate, "error_message": "deadline exceeded"})
+	require.NoError(t, err)
+	require.True(t, transitioned)
 	record, err := getTemplateImageJobRecordByID(ctx, "job")
 	require.NoError(t, err)
 	require.Contains(t, record.ResultJSON, "9876543210987654321")
@@ -96,7 +98,9 @@ func TestBuildLogCursorAcrossReplicas(t *testing.T) {
 	for i := range 3 {
 		rows = append(rows, ReplicaStatus{buildTail: &buildTail{NodeID: fmt.Sprintf("n%d", i), Availability: "available", Stdout: []string{"launch"}, Stderr: []string{"module not found", "exit"}}})
 	}
-	require.NoError(t, completeSnapshotJob(ctx, "job", rows, map[string]any{"status": JobStatusFailed, "phase": JobPhaseSnapshotting, "result_json": `{"unrelated":"preserved"}`}))
+	transitioned, err := completeSnapshotJobTransition(ctx, "job", JobStatusFailed, rows, map[string]any{"phase": JobPhaseSnapshotting, "result_json": `{"unrelated":"preserved"}`})
+	require.NoError(t, err)
+	require.True(t, transitioned)
 	q := BuildLogQuery{TemplateID: "tpl", Limit: 2, Since: first.NextCursor}
 	var all []BuildEvent
 	for {
@@ -174,10 +178,11 @@ func TestBuildLogNonRPCFailure(t *testing.T) {
 		t.Run(phase, func(t *testing.T) {
 			buildLogFixture(t)
 			ctx := context.Background()
-			err := completeSnapshotJob(ctx, "job", []ReplicaStatus{{Status: ReplicaStatusReady}}, map[string]any{
-				"status": JobStatusFailed, "phase": phase, "error_message": "replica summary update failed",
+			transitioned, err := completeSnapshotJobTransition(ctx, "job", JobStatusFailed, []ReplicaStatus{{Status: ReplicaStatusReady}}, map[string]any{
+				"phase": phase, "error_message": "replica summary update failed",
 			})
 			require.NoError(t, err)
+			require.True(t, transitioned)
 			job, err := GetTemplateImageJobInfo(ctx, "job")
 			require.NoError(t, err)
 			require.NotNil(t, job.Diagnostics)
@@ -192,10 +197,11 @@ func TestBuildLogControlPlaneErrorWithFailedReplica(t *testing.T) {
 	ctx := context.Background()
 	const cause = "bad interpreter ^M"
 	rows := []ReplicaStatus{{buildTail: &buildTail{Availability: "available", Stderr: []string{cause}}}}
-	err := completeReplicaJob(ctx, "job", rows, "PersistReplica", map[string]any{
-		"status": JobStatusFailed, "phase": JobPhaseCreatingTemplate, "error_message": "upsert failed",
+	transitioned, err := completeReplicaJobTransition(ctx, "job", rows, "PersistReplica", JobStatusFailed, map[string]any{
+		"phase": JobPhaseCreatingTemplate, "error_message": "upsert failed",
 	})
 	require.NoError(t, err)
+	require.True(t, transitioned)
 	job, err := GetTemplateImageJobInfo(ctx, "job")
 	require.NoError(t, err)
 	require.Equal(t, "PersistReplica", job.Diagnostics.FailingStep)
@@ -316,9 +322,11 @@ func TestBuildLogPartiallyReady(t *testing.T) {
 			NodeID: "node-b", Availability: "available", Stderr: []string{"/app/start.sh: bad interpreter"},
 		}},
 	}
-	require.NoError(t, completeSnapshotJob(ctx, "job", rows, map[string]any{
-		"status": JobStatusReady, "phase": JobPhaseReady, "template_status": StatusPartiallyReady,
-	}))
+	transitioned, err := completeSnapshotJobTransition(ctx, "job", JobStatusReady, rows, map[string]any{
+		"phase": JobPhaseReady, "template_status": StatusPartiallyReady,
+	})
+	require.NoError(t, err)
+	require.True(t, transitioned)
 	job, err := GetTemplateImageJobInfo(ctx, "job")
 	require.NoError(t, err)
 	require.Equal(t, JobStatusReady, job.Status)

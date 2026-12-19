@@ -63,7 +63,7 @@ func parseNetworkPolicy(raw string) (string, error) {
 
 func rulesAllowOut() []string {
 	// 12 CIDRs + 12 domains (incl. 2 wildcards) — medium allowlist for create-path
-	// CubeVS allow_out_v2 / dns_allow map updates. Hosts are stable fakes; the
+	// CubeVS allow_out_v3 / dns_allow_v2 map updates. Hosts are stable fakes; the
 	// bench does not require them to resolve or be reachable.
 	return []string{
 		"1.1.1.1/32",

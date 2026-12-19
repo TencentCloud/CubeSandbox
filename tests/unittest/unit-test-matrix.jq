@@ -18,7 +18,6 @@ split("\n")[:-1]
       elif . == "blobstore" then "Blobstore"
       elif . == "redisx" then "Redis Cluster"
       elif . == "kernelcmdline" then "Kernel Cmdline"
-      elif . == "globalegress" then "Global Egress"
       elif . == "cubelet" then "Cubelet"
       elif . == "cubevs" then "CubeVS"
       elif . == "sandboxrestart" then "Sandbox Restart"
@@ -29,6 +28,7 @@ split("\n")[:-1]
       elif . == "volume-s3" then "S3 Volume Plugin"
       elif . == "volume-nfs" then "NFS Volume Plugin"
       elif . == "volume-cos-rpc" then "COS RPC Volume Plugin"
+      elif . == "volume-juicefs" then "JuiceFS Volume Controller"
       elif . == "proto" then "Proto"
       elif . == "cubebench" then "CubeBench"
       elif . == "cubeegress" then "CubeEgress"
@@ -49,7 +49,6 @@ split("\n")[:-1]
       elif . == "blobstore" then "blobstore-test"
       elif . == "redisx" then "redisx-test"
       elif . == "kernelcmdline" then "kernelcmdline-test"
-      elif . == "globalegress" then "globalegress-test"
       elif . == "cubelet" then "cubelet-test"
       elif . == "cubevs" then "cubevs-test"
       elif . == "sandboxrestart" then "sandboxrestart-test"
@@ -60,13 +59,14 @@ split("\n")[:-1]
       elif . == "volume-s3" then "cube-volume-s3-test"
       elif . == "volume-nfs" then "cube-volume-nfs-test"
       elif . == "volume-cos-rpc" then "cube-volume-cos-rpc-test"
+      elif . == "volume-juicefs" then "cube-volume-juicefs-controller-test"
       elif . == "proto" then "proto-test"
       elif . == "cubebench" then "cubebench-test"
       elif . == "cubeegress" then "cubeegress-test"
       else error("unsupported component: " + .)
       end
     ),
-    requires_builder: (. != "CubeProxy" and . != "cubelog" and . != "cubedb" and . != "blobstore" and . != "redisx" and . != "kernelcmdline" and . != "globalegress" and . != "proto" and . != "cubebench" and . != "cubeegress" and . != "sandboxrestart" and . != "snapshotmode" and . != "telemetry"),
+    requires_builder: (. != "CubeProxy" and . != "cubelog" and . != "cubedb" and . != "blobstore" and . != "redisx" and . != "kernelcmdline" and . != "proto" and . != "cubebench" and . != "cubeegress" and . != "sandboxrestart" and . != "snapshotmode" and . != "telemetry"),
     run_mode: "root_make"
   })
 | [

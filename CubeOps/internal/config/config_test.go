@@ -377,6 +377,33 @@ func TestLoad_StoreBackendEmptyIsS3(t *testing.T) {
 	}
 }
 
+func TestOverrideFromEnvLogConsole(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     string
+		initial bool
+		want    bool
+	}{
+		{name: "true from false", env: "true", initial: false, want: true},
+		{name: "one from false", env: "1", initial: false, want: true},
+		{name: "on from false", env: "on", initial: false, want: true},
+		{name: "false overrides true", env: "false", initial: true, want: false},
+		{name: "off overrides true", env: "off", initial: true, want: false},
+		{name: "invalid keeps true", env: "enabled", initial: true, want: true},
+		{name: "empty keeps true", env: "", initial: true, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("CUBE_OPS_LOG_CONSOLE", tt.env)
+			cfg := &Config{LogConsole: tt.initial}
+			overrideFromEnv(cfg)
+			if cfg.LogConsole != tt.want {
+				t.Fatalf("LogConsole = %v, want %v", cfg.LogConsole, tt.want)
+			}
+		})
+	}
+}
+
 func TestLoad_StoreFSSharedFromEnv(t *testing.T) {
 	dir := t.TempDir()
 	yamlPath := filepath.Join(dir, "config.yaml")
@@ -472,47 +499,5 @@ default_paused_release_ratio: 1.5
 	t.Setenv("CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO", "")
 	if _, err := Load(); err == nil {
 		t.Fatal("out-of-range YAML default_paused_release_ratio must fail Load")
-	}
-}
-
-func TestGlobalEgressEnvOverride(t *testing.T) {
-	dir := t.TempDir()
-	yamlPath := filepath.Join(dir, "config.yaml")
-	if err := os.WriteFile(yamlPath, []byte(`database_url: "mysql://root:pass@127.0.0.1:3306/testdb"
-`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("CUBE_OPS_CONFIG", yamlPath)
-	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED", "")
-	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT", "")
-	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT", "")
-	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_FOLLOW_DNS", "")
-
-	cfg, err := Load()
-	if err != nil {
-		t.Fatalf("Load default: %v", err)
-	}
-	if cfg.GlobalEgress != (GlobalEgressConfig{}) {
-		t.Fatalf("unexpected defaults: %+v", cfg.GlobalEgress)
-	}
-
-	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED", "true")
-	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT", "[]")
-	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT", "10.0.0.0/24,10.0.0.1:53:udp")
-	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_FOLLOW_DNS", "true")
-	cfg, err = Load()
-	if err != nil {
-		t.Fatalf("Load override: %v", err)
-	}
-	want := GlobalEgressConfig{
-		DenyOutEnabled: true, InitialDenyOut: "[]",
-		InitialAllowOut: "10.0.0.0/24,10.0.0.1:53:udp", InitialAllowFollowDNS: true,
-	}
-	if cfg.GlobalEgress != want {
-		t.Fatalf("unexpected overrides: %+v", cfg.GlobalEgress)
-	}
-	t.Setenv("CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_FOLLOW_DNS", "sometimes")
-	if _, err := Load(); err == nil {
-		t.Fatal("invalid boolean accepted")
 	}
 }

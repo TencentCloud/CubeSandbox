@@ -120,7 +120,7 @@ func TestCubestorUploadStatusConcurrentProbes(t *testing.T) {
 						return nil, ctx.Err()
 					case <-release:
 						if scenario == "forget" {
-							return nil, errors.New("info: rootfs not found")
+							return cubestorTestJSONError(cubestorErrVolumeNotFound, "info", "info: rootfs not found"), errors.New("exit status 1")
 						}
 						return nil, probeErr
 					}
@@ -188,7 +188,7 @@ func TestCubestorUploadStatusExplicitPublishWins(t *testing.T) {
 				return nil, errors.New("explicit sync failed")
 			}
 			<-release
-			return nil, errors.New("info: rootfs not found")
+			return cubestorTestJSONError(cubestorErrVolumeNotFound, "info", "info: rootfs not found"), errors.New("exit status 1")
 		}
 		pub := store.getPublisher()
 		probe := make(chan error, 1)

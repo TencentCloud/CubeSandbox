@@ -126,6 +126,7 @@ type snapshotResource struct {
 	OriginSandboxID           string                         `json:"origin_sandbox_id,omitempty"`
 	OriginNodeID              string                         `json:"origin_node_id,omitempty"`
 	OriginNodeIP              string                         `json:"origin_node_ip,omitempty"`
+	OriginMachineType         string                         `json:"origin_machine_type,omitempty"`
 	StorageBackend            string                         `json:"storage_backend,omitempty"`
 	Backend                   string                         `json:"backend,omitempty"`
 	Mode                      string                         `json:"mode,omitempty"`
@@ -890,6 +891,7 @@ func snapshotResourceFromInfo(info *templatecenter.SnapshotInfo) *snapshotResour
 		OriginSandboxID:           info.OriginSandboxID,
 		OriginNodeID:              info.OriginNodeID,
 		OriginNodeIP:              info.OriginNodeIP,
+		OriginMachineType:         info.OriginMachineType,
 		StorageBackend:            firstNonEmptyTrimmed(info.Backend, info.StorageBackend),
 		Backend:                   firstNonEmptyTrimmed(info.Backend, info.StorageBackend),
 		Mode:                      info.Mode,

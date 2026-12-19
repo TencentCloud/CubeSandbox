@@ -14,7 +14,7 @@ import (
 // instead of looking up the outer map on every call.
 //
 // FD budget: each live TAP may pin up to one FD per net-policy outer
-// (allow_out_v2, deny_out, dns_allow) — about 3 × active-TAP-count on Cubelet,
+// (allow_out_v3, deny_out, dns_allow_v2) — about 3 × active-TAP-count on Cubelet,
 // plus any Active ifindexes warmed by the DNS reaper. Entries are released only
 // on TAP destroy / startup stale-outer GC; there is no size-bounded eviction.
 // There is also no BPF-reload generation counter today (no reload path); if

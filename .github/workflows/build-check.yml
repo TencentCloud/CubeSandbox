@@ -18,12 +18,12 @@ on:
       - 'deploy/kubernetes/images/build-cube-images.sh'
       - 'deploy/kubernetes/images/scripts/test-source-modules.sh'
       - 'pkgs/kernelcmdline/**'
-      - 'pkgs/globalegress/**'
       - 'Cubelet/**'
       - 'CubeShim/**'
       - 'agent/**'
       - 'examples/volume/s3/**'
       - 'examples/volume/nfs/**'
+      - 'examples/volume/juicefs/**'
       - 'docker/Dockerfile.builder'
       - '.github/workflows/build-builder-image.yml'
       - '.github/workflows/build-check.yml'
@@ -44,12 +44,12 @@ on:
       - 'deploy/kubernetes/images/build-cube-images.sh'
       - 'deploy/kubernetes/images/scripts/test-source-modules.sh'
       - 'pkgs/kernelcmdline/**'
-      - 'pkgs/globalegress/**'
       - 'Cubelet/**'
       - 'CubeShim/**'
       - 'agent/**'
       - 'examples/volume/s3/**'
       - 'examples/volume/nfs/**'
+      - 'examples/volume/juicefs/**'
       - 'docker/Dockerfile.builder'
       - '.github/workflows/build-builder-image.yml'
       - '.github/workflows/build-check.yml'
@@ -81,7 +81,7 @@ jobs:
         # make target + expected binaries. Architecture coverage catches
         # arch-specific regressions (e.g. cfg(target_arch) code in the shim /
         # hypervisor) that an amd64-only build would miss.
-        component: [CubeAPI, CubeOps, CubeMaster, CubeTemplateCenter, Cubelet, agent, CubeShim, volume-s3, volume-nfs, OpsAgent]
+        component: [CubeAPI, CubeOps, CubeMaster, CubeTemplateCenter, Cubelet, agent, CubeShim, volume-s3, volume-nfs, volume-juicefs, OpsAgent]
         arch: [amd64, arm64]
         include:
           - arch: amd64
@@ -130,6 +130,11 @@ jobs:
             make_target: cube-volume-nfs
             expected_bins: |
               _output/bin/cube-volume-nfs
+          # JuiceFS volume controller (RPC plugin): standalone Go module.
+          - component: volume-juicefs
+            make_target: cube-volume-juicefs-controller
+            expected_bins: |
+              _output/bin/cube-volume-juicefs-controller
           # ops-agent: standalone Go module (own go.mod, replace => ../pkgs/CubeLog).
           - component: OpsAgent
             make_target: ops-agent
@@ -266,7 +271,7 @@ jobs:
         if: matrix.arch == 'amd64'
         run: bash deploy/kubernetes/images/scripts/test-source-modules.sh
 
-      # Six images build on one runner and the docker-container driver keeps
+      # Seven images build on one runner and the docker-container driver keeps
       # every layer in /var/lib/docker, which overruns the default disk.
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -327,5 +332,13 @@ jobs:
         with:
           context: .
           file: CubeOps/Dockerfile
+          push: false
+          load: false
+
+      - name: Build cube-volume-juicefs-controller image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: examples/volume/juicefs/controller/Dockerfile
           push: false
           load: false

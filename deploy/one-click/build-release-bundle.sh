@@ -189,6 +189,46 @@ build_or_copy_rust_binary() {
   build_rust_binary "${workdir}" "${mode}" "${name}" "${output}"
 }
 
+# fetch_juicefs_bin <version> <arch>: return the path to the pinned JuiceFS
+# client binary, downloading and checksum-verifying it once per work tree.
+# ONE_CLICK_JUICEFS_BIN short-circuits the download for air-gapped or mirrored
+# builds; ONE_CLICK_JUICEFS_BASE_URL points at an internal release mirror.
+fetch_juicefs_bin() {
+  local version="$1"
+  local arch="$2"
+  local cache="${WORK_ROOT}/assets"
+  local out="${cache}/juicefs-${version}-linux-${arch}"
+
+  if [[ -n "${ONE_CLICK_JUICEFS_BIN:-}" ]]; then
+    ensure_file "${ONE_CLICK_JUICEFS_BIN}"
+    printf '%s\n' "${ONE_CLICK_JUICEFS_BIN}"
+    return 0
+  fi
+  if [[ -x "${out}" ]]; then
+    printf '%s\n' "${out}"
+    return 0
+  fi
+
+  require_cmd curl
+  local base="${ONE_CLICK_JUICEFS_BASE_URL:-https://github.com/juicedata/juicefs/releases/download/v${version}}"
+  local tarball="juicefs-${version}-linux-${arch}.tar.gz"
+  local tmp
+  tmp="$(mktemp -d)"
+  mkdir -p "${cache}"
+
+  log "downloading JuiceFS ${version} (${arch})"
+  curl -fsSL --retry 5 --retry-delay 3 --retry-max-time 300 --connect-timeout 20 \
+    -o "${tmp}/${tarball}" "${base}/${tarball}" >&2
+  curl -fsSL --retry 5 --retry-delay 3 --retry-max-time 120 --connect-timeout 20 \
+    -o "${tmp}/checksums.txt" "${base}/checksums.txt" >&2
+  (cd "${tmp}" && grep " ${tarball}\$" checksums.txt | sha256sum -c - >&2) \
+    || { rm -rf "${tmp}"; die "checksum verification failed for ${tarball}"; }
+  tar -xzf "${tmp}/${tarball}" -C "${tmp}" juicefs >&2
+  install -m 0755 "${tmp}/juicefs" "${out}"
+  rm -rf "${tmp}"
+  printf '%s\n' "${out}"
+}
+
 # ---------------------------------------------------------------------------
 # generate_release_manifest
 #
@@ -515,6 +555,8 @@ EOF
       -e 's|^\(\s*listen \)127\.0\.0\.1:8082;|\1__CUBE_PROXY_ADMIN_LISTEN__:__CUBE_PROXY_ADMIN_PORT__;|' \
       -e 's|/usr/local/openresty/nginx/certs/cube\.app+3\.pem|/usr/local/openresty/nginx/certs/__CUBE_PROXY_SSL_CERT__|' \
       -e 's|/usr/local/openresty/nginx/certs/cube\.app+3-key\.pem|/usr/local/openresty/nginx/certs/__CUBE_PROXY_SSL_KEY__|' \
+      -e 's|^include /usr/local/openresty/nginx/conf/includes/log_main\.inc;|error_log /data/log/cube-proxy/error.log notice;|' \
+      -e 's|^\(\s*\)include /usr/local/openresty/nginx/conf/includes/log_http\.inc;|\1access_log /data/log/cube-proxy/access.log access;|' \
       "${src}"
   } > "${dst}"
 
@@ -523,6 +565,9 @@ EOF
       die "generated nginx.conf.template is missing placeholder ${token}; upstream CubeProxy/nginx.conf may have changed"
     fi
   done
+  if grep -q -E 'log_(main|http)\.inc' "${dst}"; then
+    die "generated nginx.conf.template still references runtime log includes; upstream CubeProxy/nginx.conf may have changed"
+  fi
 }
 
 # WebUI (npm) build state. The npm build only reads WEB_SOURCE_DIR and writes
@@ -711,6 +756,14 @@ build_or_copy_go_binary \
   "templatecenter" "${TEMPLATECENTER_BIN_OVERRIDE}" \
   "${ROOT_DIR}/CubeTemplateCenter" "${CUBEMASTER_BUILD_MODE}" \
   "${CORE_BIN_DIR}/templatecenter" ./cmd/templatecenter "${CUBEMASTER_VERSION_PKG}"
+# Cubelet and cubevsmapdump embed gitignored bpf2go artifacts from CubeNet/cubevs.
+# Regenerate them whenever either binary is compiled locally (not overridden by
+# build-release-bundle-builder.sh) so stale *_bpfel.{go,o} cannot ship.
+if [[ -z "${CUBELET_BIN_OVERRIDE}" || -z "${CUBEVSMAPDUMP_BIN_OVERRIDE}" ]]; then
+  require_cmd make
+  log "generating CubeNet/cubevs bpf2go outputs"
+  make -C "${ROOT_DIR}/CubeNet/cubevs" gen >&2
+fi
 build_or_copy_go_binary \
   "cubelet" "${CUBELET_BIN_OVERRIDE}" \
   "${ROOT_DIR}/Cubelet" "${CUBELET_BUILD_MODE}" \
@@ -885,6 +938,45 @@ copy_file "${VOLUME_S3_INSTALL_DEPS}" "${PACKAGE_ROOT}/CubeMaster/plugin/install
 copy_file "${VOLUME_S3_INSTALL_DEPS}" "${PACKAGE_ROOT}/Cubelet/plugin/install-s3-deps.sh"
 chmod +x "${PACKAGE_ROOT}/CubeMaster/plugin/install-s3-deps.sh" "${PACKAGE_ROOT}/Cubelet/plugin/install-s3-deps.sh"
 
+# The JuiceFS plugin is a shell script plus the upstream client binary. Keep a
+# single copy of the binary under support/bin (installed to /usr/local/bin by
+# install.sh); the plugin dirs only carry the script, the example and the deps
+# helper. The binary copy must happen after CUBE_SUPPORT_TEMPLATE_DIR is laid
+# down below, because copy_dir_contents wipes the destination.
+VOLUME_JUICEFS_SRC_DIR="${ROOT_DIR}/examples/volume/juicefs"
+VOLUME_JUICEFS_VERSION="1.4.2"
+VOLUME_JUICEFS_ARCH="$(uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')"
+case "${VOLUME_JUICEFS_ARCH}" in
+  amd64|arm64) ;;
+  *) die "unsupported architecture for the JuiceFS client: ${VOLUME_JUICEFS_ARCH}" ;;
+esac
+ensure_file "${VOLUME_JUICEFS_SRC_DIR}/cube-volume-juicefs.sh"
+ensure_file "${VOLUME_JUICEFS_SRC_DIR}/volume-juicefs.conf.example"
+ensure_file "${VOLUME_JUICEFS_SRC_DIR}/install-deps.sh"
+ensure_file "${VOLUME_JUICEFS_SRC_DIR}/LICENSE.juicefs"
+for tree in CubeMaster Cubelet; do
+  case "${tree}" in
+    CubeMaster)
+      plugin_dir="${PACKAGE_ROOT}/CubeMaster/plugin"
+      ;;
+    Cubelet)
+      plugin_dir="${PACKAGE_ROOT}/Cubelet/plugin"
+      ;;
+    *) die "unexpected JuiceFS plugin tree: ${tree}" ;;
+  esac
+  copy_file "${VOLUME_JUICEFS_SRC_DIR}/cube-volume-juicefs.sh" \
+    "${plugin_dir}/cube-volume-juicefs"
+  copy_file "${VOLUME_JUICEFS_SRC_DIR}/volume-juicefs.conf.example" \
+    "${plugin_dir}/volume-juicefs.conf.example"
+  copy_file "${VOLUME_JUICEFS_SRC_DIR}/install-deps.sh" \
+    "${plugin_dir}/install-juicefs-deps.sh"
+  copy_file "${VOLUME_JUICEFS_SRC_DIR}/LICENSE.juicefs" \
+    "${plugin_dir}/LICENSE.juicefs"
+  chmod 0755 "${plugin_dir}/cube-volume-juicefs" \
+             "${plugin_dir}/install-juicefs-deps.sh"
+  chmod 0644 "${plugin_dir}/LICENSE.juicefs"
+done
+
 copy_dir_contents "${CUBE_PROXY_TEMPLATE_DIR}" "${PACKAGE_ROOT}/cubeproxy"
 copy_dir_contents "${CUBE_COREDNS_TEMPLATE_DIR}" "${PACKAGE_ROOT}/coredns"
 copy_dir_contents "${CUBE_WEBUI_TEMPLATE_DIR}" "${PACKAGE_ROOT}/webui"
@@ -898,6 +990,12 @@ generate_cube_proxy_nginx_template \
 build_web_dist "${PACKAGE_ROOT}/webui/dist"
 copy_dir_contents "${CUBE_SUPPORT_TEMPLATE_DIR}" "${PACKAGE_ROOT}/support"
 copy_file "${MKCERT_BIN_ASSET}" "${PACKAGE_ROOT}/support/bin/mkcert"
+# One JuiceFS client for both roles; install.sh copies it to /usr/local/bin.
+VOLUME_JUICEFS_BIN_SRC="$(fetch_juicefs_bin "${VOLUME_JUICEFS_VERSION}" "${VOLUME_JUICEFS_ARCH}")"
+copy_file "${VOLUME_JUICEFS_BIN_SRC}" "${PACKAGE_ROOT}/support/bin/juicefs"
+copy_file "${VOLUME_JUICEFS_SRC_DIR}/LICENSE.juicefs" "${PACKAGE_ROOT}/support/bin/LICENSE.juicefs"
+chmod 0755 "${PACKAGE_ROOT}/support/bin/juicefs"
+chmod 0644 "${PACKAGE_ROOT}/support/bin/LICENSE.juicefs"
 
 copy_dir_contents "${RUNTIME_LAYOUT_DIR}/cube-shim" "${PACKAGE_ROOT}/cube-shim"
 copy_dir_contents "${RUNTIME_LAYOUT_DIR}/cube-kernel-scf" "${PACKAGE_ROOT}/cube-kernel-scf"
@@ -946,8 +1044,10 @@ for _mf in \
   install.sh \
   otelcol/install.sh \
   prometheus/install.sh \
+  alertmanager/install.sh \
   loki/install.sh \
   elasticsearch/install.sh \
+  tempo/install.sh \
   grafana/install.sh; do
   ensure_file "${PACKAGE_ROOT}/observability/${_mf}"
 done
@@ -958,12 +1058,18 @@ for _asset in \
   grafana/dashboards/cubesandbox-sandbox.json \
   grafana/dashboards/cubesandbox-components.json \
   grafana/dashboards/cubesandbox-network.json \
+  grafana/dashboards/cubesandbox-traces.json \
   grafana/dashboards/cubesandbox-logs.json \
-  grafana/dashboards/cubesandbox-logs-elasticsearch.json; do
+  grafana/dashboards/cubesandbox-logs-elasticsearch.json \
+  prometheus/alerts.yml; do
   ensure_file "${PACKAGE_ROOT}/CubeObservability/${_asset}"
 done
 
 find "${PACKAGE_ROOT}" -type f -path "*/bin/*" -exec chmod +x {} \;
+# The bin/* sweep above marks the bundled license executable; put it back.
+if [[ -f "${PACKAGE_ROOT}/support/bin/LICENSE.juicefs" ]]; then
+  chmod 0644 "${PACKAGE_ROOT}/support/bin/LICENSE.juicefs"
+fi
 find "${PACKAGE_ROOT}/scripts/one-click" -type f -name "*.sh" -exec chmod +x {} \;
 find "${PACKAGE_ROOT}/scripts/systemd" -type f -name "*.sh" -exec chmod +x {} \;
 find "${PACKAGE_ROOT}/scripts/cube-jfs" -type f -name "*.sh" -exec chmod +x {} \;
@@ -1002,8 +1108,10 @@ for _mf in \
   install.sh \
   otelcol/install.sh \
   prometheus/install.sh \
+  alertmanager/install.sh \
   loki/install.sh \
   elasticsearch/install.sh \
+  tempo/install.sh \
   grafana/install.sh; do
   ensure_file "${DIST_ROOT}/observability/${_mf}"
 done
@@ -1014,8 +1122,10 @@ for _asset in \
   grafana/dashboards/cubesandbox-sandbox.json \
   grafana/dashboards/cubesandbox-components.json \
   grafana/dashboards/cubesandbox-network.json \
+  grafana/dashboards/cubesandbox-traces.json \
   grafana/dashboards/cubesandbox-logs.json \
-  grafana/dashboards/cubesandbox-logs-elasticsearch.json; do
+  grafana/dashboards/cubesandbox-logs-elasticsearch.json \
+  prometheus/alerts.yml; do
   ensure_file "${DIST_ROOT}/CubeObservability/${_asset}"
 done
 find "${DIST_ROOT}/observability" -type f -name "*.sh" -exec chmod +x {} \;

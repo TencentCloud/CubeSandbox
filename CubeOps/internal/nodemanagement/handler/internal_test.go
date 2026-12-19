@@ -23,15 +23,7 @@ import (
 func TestInternal_ListNodes(t *testing.T) {
 	svc := &fakeNodeService{
 		listNodes: func(_ context.Context) ([]*model.NodeSnapshot, error) {
-			return []*model.NodeSnapshot{{
-				NodeID: "n-1",
-				HostIP: "10.0.0.1",
-				GlobalEgress: &model.GlobalEgressReport{
-					AppliedRevision: 7,
-					DenyCount:       14,
-					AllowCount:      2,
-				},
-			}}, nil
+			return []*model.NodeSnapshot{{NodeID: "n-1", HostIP: "10.0.0.1"}}, nil
 		},
 	}
 	r := gin.New()
@@ -48,12 +40,8 @@ func TestInternal_ListNodes(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if len(resp) != 1 || resp[0].ID() != "n-1" || resp[0].HostIP() != "10.0.0.1" {
+	if len(resp) != 1 || resp[0].ID() != "n-1" {
 		t.Errorf("resp = %+v", resp)
-	}
-	if resp[0].GlobalEgress == nil || resp[0].GlobalEgress.AppliedRevision != 7 ||
-		resp[0].GlobalEgress.DenyCount != 14 || resp[0].GlobalEgress.AllowCount != 2 {
-		t.Errorf("GlobalEgress = %+v, want rev=7 deny=14 allow=2", resp[0].GlobalEgress)
 	}
 }
 

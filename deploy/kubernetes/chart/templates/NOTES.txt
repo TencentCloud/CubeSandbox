@@ -74,7 +74,6 @@ Cube Node StatefulSets (one per compute node):
 {{- end }}
 {{- if eq (include "cube.followNodeDns" .) "true" }}
   Sandbox guest DNS: follow node / cluster DNS (nameservers + search + options)
-  Verify CubeOps and guest resolvers match; add missing DNS allow_out entries manually.
 {{- else if .Values.cubeNode.dns.sandbox.nameservers }}
   Sandbox guest DNS: explicit nameservers (follow-node search/options not applied)
 {{- end }}
@@ -118,6 +117,15 @@ Status:
 WARNING (host change; helm rollback does NOT undo kernel/GRUB):
   With bootstrap.pvmHostKernel.enabled=true, this release may install a host kernel
   and reboot nodes labeled allow-pvm-bootstrap (via cube-node-pvm).
+{{- end }}
+{{- $obsNotes := .Values.observability | default dict -}}
+{{- $obsTracesNotes := $obsNotes.traces | default dict -}}
+{{- if and (not ($obsNotes.enabled | default false)) (or ($obsTracesNotes.enabled | default false) (($obsTracesNotes.guest | default dict).enabled | default false)) }}
+
+WARNING (observability.traces.* ignored while observability.enabled=false):
+  observability.traces.enabled / observability.traces.guest.enabled has no effect
+  because the parent switch observability.enabled is false. Set
+  observability.enabled=true to deploy the Collectors and enable tracing.
 {{- end }}
 {{- /* Artifact-store HA warning: multi-replica master/TC without S3 and without
 a shared RWX volume runs on a node-local artifact store. Allowed (the runtime

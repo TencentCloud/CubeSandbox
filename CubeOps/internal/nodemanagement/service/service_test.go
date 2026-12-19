@@ -930,45 +930,6 @@ func TestToSchedulerNode_HostFacts(t *testing.T) {
 	}
 }
 
-func TestToSchedulerNode_GlobalEgress(t *testing.T) {
-	snap := &model.NodeSnapshot{
-		NodeID: "node-1",
-		HostIP: "10.0.0.1",
-		GlobalEgress: &model.GlobalEgressReport{
-			AppliedRevision: 4,
-			DenyCount:       16,
-			AllowCount:      3,
-		},
-	}
-	n := service.ToSchedulerNode(snap)
-	if n == nil || n.GlobalEgress == nil {
-		t.Fatalf("expected GlobalEgress on SchedulerNode, got %+v", n)
-	}
-	if n.GlobalEgress.AppliedRevision != 4 || n.GlobalEgress.DenyCount != 16 || n.GlobalEgress.AllowCount != 3 {
-		t.Fatalf("unexpected GlobalEgress: %+v", n.GlobalEgress)
-	}
-	// Mutating the snapshot afterwards must not alias the SchedulerNode copy.
-	snap.GlobalEgress.AppliedRevision = 99
-	if n.GlobalEgress.AppliedRevision != 4 {
-		t.Fatalf("expected deep copy of GlobalEgress, got rev=%d", n.GlobalEgress.AppliedRevision)
-	}
-
-	// Score view stays minimal and omits GlobalEgress.
-	if sv := service.SchedulerNodeScoreView(snap); sv.GlobalEgress != nil {
-		t.Fatalf("expected nil GlobalEgress on score view, got %+v", sv.GlobalEgress)
-	}
-
-	// Zero report is normalized to nil.
-	zeroNode := service.ToSchedulerNode(&model.NodeSnapshot{
-		NodeID:       "node-2",
-		HostIP:       "10.0.0.2",
-		GlobalEgress: &model.GlobalEgressReport{},
-	})
-	if zeroNode.GlobalEgress != nil {
-		t.Fatalf("expected nil GlobalEgress for zero report, got %+v", zeroNode.GlobalEgress)
-	}
-}
-
 func TestHostFacts_IsZero(t *testing.T) {
 	if !(*model.HostFacts)(nil).IsZero() {
 		t.Error("nil should be zero")

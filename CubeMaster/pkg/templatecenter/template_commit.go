@@ -340,7 +340,7 @@ func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		})
 		return
 	}
-	commitCtx, commitCancel := context.WithTimeout(snapshotCtx, commitSandboxRPCTimeout)
+	commitCtx, commitCancel := context.WithTimeout(cubelet.WithBuildJobID(snapshotCtx, jobID), commitSandboxRPCTimeout)
 	defer commitCancel()
 	commitInFlight = true
 	commitRsp, err := cubelet.CommitSandbox(buildContext(commitCtx, jobID), cubelet.GetCubeletAddr(nodeIP), &cubeboxv1.CommitSandboxRequest{

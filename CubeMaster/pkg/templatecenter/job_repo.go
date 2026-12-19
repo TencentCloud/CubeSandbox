@@ -25,6 +25,19 @@ func getTemplateImageJobRecordByID(ctx context.Context, jobID string) (*models.T
 	return record, nil
 }
 
+// getTemplateImageJobWebhookRecordByID loads only the columns needed to
+// reconstruct webhook build events, skipping large JSON columns such as
+// request_json, result_json, and redo_scope_json.
+func getTemplateImageJobWebhookRecordByID(ctx context.Context, jobID string) (*models.TemplateImageJob, error) {
+	record := &models.TemplateImageJob{}
+	if err := store.db.WithContext(ctx).Table(constants.TemplateImageJobTableName).
+		Select("job_id, template_id, source_image_ref, instance_type, operation, status, ready_node_count, error_message").
+		Where("job_id = ?", jobID).First(record).Error; err != nil {
+		return nil, err
+	}
+	return record, nil
+}
+
 // GetTemplateImageJobRecordByID exports getTemplateImageJobRecordByID for the
 // HTTP handler layer, which needs the persisted request_json to forward redo
 // jobs to CubeTemplateCenter.
@@ -272,6 +285,49 @@ func updateTemplateImageJobTx(tx *gorm.DB, jobID string, values map[string]any) 
 	return nil
 }
 
+// claimBuildStartedAnnouncement marks the job as having announced
+// template.lifecycle.build.started and reports whether this call is the one that
+// did it. The conditional update is what makes the announcement durable and
+// single-shot: a resumed or replayed build cannot announce the same start twice.
+//
+// The claim is also gated on the job not having ended: once a force delete has
+// marked the job FAILED (and closed its pair with build.failed), a late
+// forwarding goroutine must not flip the flag and announce an orphaned start.
+func claimBuildStartedAnnouncement(ctx context.Context, jobID string) (bool, error) {
+	result := store.db.WithContext(ctx).Table(constants.TemplateImageJobTableName).
+		Where("job_id = ? AND announced_started = ?", jobID, false).
+		Where("status NOT IN ?", []string{JobStatusReady, JobStatusFailed}).
+		Updates(map[string]any{"announced_started": true, "updated_at": time.Now()})
+	if result.Error != nil {
+		return false, result.Error
+	}
+	return result.RowsAffected > 0, nil
+}
+
+// transitionTemplateImageJob applies a conditional update that moves a
+// non-terminal job to a terminal status (READY or FAILED), with the terminal
+// guard in the UPDATE's WHERE so a concurrent terminal writer cannot be
+// overwritten. It reports whether this call performed the transition; a job
+// that already ended (or does not exist) is not an error for the caller.
+//
+// values is copied: the caller's map is never mutated.
+func transitionTemplateImageJob(ctx context.Context, jobID, status string, values map[string]any) (bool, error) {
+	update := make(map[string]any, len(values)+2)
+	for k, v := range values {
+		update[k] = v
+	}
+	update["status"] = status
+	update["updated_at"] = time.Now()
+	result := store.db.WithContext(ctx).Table(constants.TemplateImageJobTableName).
+		Where("job_id = ?", jobID).
+		Where("status NOT IN ?", []string{JobStatusReady, JobStatusFailed}).
+		Updates(update)
+	if result.Error != nil {
+		return false, result.Error
+	}
+	return result.RowsAffected > 0, nil
+}
+
 // UpdateTemplateImageJob exports updateTemplateImageJob for the internal
 // status-callback handler used by the remote build mode (CubeTemplateCenter
 // reports job progress back to CubeMaster).
@@ -376,4 +432,13 @@ func updateRootfsArtifact(ctx context.Context, artifactID string, values map[str
 		return gorm.ErrRecordNotFound
 	}
 	return nil
+}
+
+// SetStoreDBForTest swaps the store's database handle and returns the previous
+// one, so tests outside this package (the HTTP handlers' webhook producer
+// tests) can drive real job rows without exporting the store type.
+func SetStoreDBForTest(dbHandle *gorm.DB) *gorm.DB {
+	previous := store.db
+	store.db = dbHandle
+	return previous
 }

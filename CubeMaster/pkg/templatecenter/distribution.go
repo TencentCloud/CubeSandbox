@@ -21,7 +21,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/hostcompat"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	imagev1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
@@ -177,20 +177,7 @@ func cleanupTemplateReplicasOnNodes(ctx context.Context, templateID string, repl
 	// locator across healthy nodes before rebuilding.
 	if constants.IsSharedRemoteBackend(backend) {
 		locators := jfsRedoCleanupLocators(templateID, replicas, targets)
-		if len(locators) == 0 {
-			return nil
-		}
-		if constants.IsCubestorBackend(backend) {
-			instanceType := cubeboxv1.InstanceType_cubebox.String()
-			for _, replica := range replicas {
-				if it := strings.TrimSpace(replica.InstanceType); it != "" {
-					instanceType = it
-					break
-				}
-			}
-			locators = appendCubestorHealthyCleanupLocators(locators, instanceType)
-		}
-		return cleanupTemplateReplicasWithLocators(ctx, templateID, locators, backend)
+		return cleanupSharedRedoLocators(ctx, templateID, replicas, locators, backend)
 	}
 	allowed := make(map[string]struct{}, len(targets)*2)
 	for _, target := range targets {
@@ -220,39 +207,116 @@ func cleanupTemplateReplicasOnNodes(ctx context.Context, templateID string, repl
 	return cleanupTemplateReplicasWithLocators(ctx, templateID, locators, backend)
 }
 
+func cleanupSharedRedoLocators(ctx context.Context, templateID string, replicas []models.TemplateReplica, locators []templateCleanupLocator, backend string) error {
+	if len(locators) == 0 {
+		return nil
+	}
+	if constants.IsCubestorBackend(backend) {
+		instanceType := cubeboxv1.InstanceType_cubebox.String()
+		for _, replica := range replicas {
+			if it := strings.TrimSpace(replica.InstanceType); it != "" {
+				instanceType = it
+				break
+			}
+		}
+		locators = appendCubestorHealthyCleanupLocators(locators, instanceType)
+	}
+	return cleanupTemplateReplicasWithLocators(ctx, templateID, locators, backend)
+}
+
 func jfsRedoCleanupLocators(templateID string, replicas []models.TemplateReplica, targets []*node.Node) []templateCleanupLocator {
-	existing := make(map[string]struct{}, len(replicas))
-	for _, replica := range replicas {
-		if variantID := strings.TrimSpace(replica.TemplateVariantID); variantID != "" {
-			existing[variantID] = struct{}{}
+	locators, _ := planSharedRedoCleanup(templateID, replicas, targets)
+	return locators
+}
+
+// groupHasLiveNode reports whether any registered node in the cluster (including
+// temporarily NotReady or cordoned nodes) still belongs to key, distinguishing
+// a truly orphaned failed group from a group excluded by redo scope or a transient
+// heartbeat blip.
+func groupHasLiveNode(templateID string, key restoreKey, instanceType string, legacy bool) bool {
+	instanceType = strings.TrimSpace(instanceType)
+	if instanceType == "" {
+		instanceType = cubeboxv1.InstanceType_cubebox.String()
+	}
+	matchesNode := func(n *node.Node) bool {
+		if n == nil {
+			return false
+		}
+		if it := strings.TrimSpace(n.InstanceType); it != "" && it != instanceType {
+			return false
+		}
+		group, ok := sharedBuildGroup(n)
+		if !ok {
+			return false
+		}
+		for _, k := range targetRestoreKeys(templateID, n, group, legacy) {
+			if k == key {
+				return true
+			}
+		}
+		return false
+	}
+	for _, n := range healthyTemplateNodes(instanceType) {
+		if matchesNode(n) {
+			return true
 		}
 	}
-	locators := make([]templateCleanupLocator, 0, len(targets))
-	seen := make(map[string]struct{}, len(targets))
-	for _, target := range targets {
-		if target == nil || target.HostFacts == nil {
+	for _, n := range localcache.GetNodes(-1) {
+		if matchesNode(n) {
+			return true
+		}
+	}
+	return false
+}
+
+// A legacy exact-ID fallback with an unknown builder can be consumed across
+// label boundaries. In that case a group-only in-use check is insufficient.
+func planSharedRedoCleanup(templateID string, replicas []models.TemplateReplica, targets []*node.Node) (locators []templateCleanupLocator, clusterWide bool) {
+	legacy := hasLegacyVariants(replicas)
+	index := indexRestoreTargets(templateID, targets, legacy)
+	targetByNode := make(map[string]*node.Node, len(targets)*2)
+	for _, n := range targets {
+		if n == nil {
 			continue
 		}
-		variantID, _, ok := hostcompat.TemplateVariantID(
-			templateID, target.HostFacts.CPUIDHash, target.HostFacts.HostKernelRelease,
-		)
-		if !ok {
+		if n.ID() != "" {
+			targetByNode[n.ID()] = n
+		}
+		if n.HostIP() != "" {
+			targetByNode[n.HostIP()] = n
+		}
+	}
+	seen := make(map[string]bool)
+	for i := range replicas {
+		r := &replicas[i]
+		if r.TemplateVariantID == "" || seen[r.TemplateVariantID] {
 			continue
 		}
-		if _, ok := existing[variantID]; !ok {
+		var target *node.Node
+		key, _, valid := replicaRestoreKey(templateID, r)
+		if valid && len(index[key]) > 0 {
+			clusterWide = clusterWide || key.unknownBuilder
+			target = index[key][0]
+		} else if replicaNeedsRedo(*r) && (!valid || !groupHasLiveNode(templateID, key, r.InstanceType, legacy)) {
+			// An orphaned failed/cleanup-required row living on one of the
+			// redo targets is about to be overwritten by UpsertReplica;
+			// clean up its physical variant before its locator disappears.
+			if r.NodeID != "" {
+				target = targetByNode[r.NodeID]
+			}
+			if target == nil && r.NodeIP != "" {
+				target = targetByNode[r.NodeIP]
+			}
+		}
+		if target == nil {
 			continue
 		}
-		if _, ok := seen[variantID]; ok {
-			continue
-		}
-		seen[variantID] = struct{}{}
+		seen[r.TemplateVariantID] = true
 		locators = append(locators, templateCleanupLocator{
-			NodeID:            target.ID(),
-			NodeIP:            target.HostIP(),
-			TemplateVariantID: variantID,
+			NodeID: target.ID(), NodeIP: target.HostIP(), TemplateVariantID: r.TemplateVariantID,
 		})
 	}
-	return locators
+	return locators, clusterWide
 }
 
 func distributeRootfsArtifact(ctx context.Context, req *types.CreateTemplateFromImageReq, generatedReq *types.CreateCubeSandboxReq, artifact *models.RootfsArtifact, templateID, jobID string) (readyTargets []*node.Node, expected, ready, failed int32, err error) {
@@ -446,6 +510,7 @@ func distributeRootfsArtifactToNodesCore(ctx context.Context, req *types.CreateT
 			if write != replicaWriteNone {
 				replica = buildReplicaForDistribution(target, generatedReq, artifact.ArtifactID, jobID)
 			}
+			rpcCtx = cubelet.WithBuildJobID(rpcCtx, jobID)
 			rsp, err := cubelet.CreateImage(rpcCtx, cubelet.GetCubeletAddr(target.HostIP()), &imagev1.CreateImageRequest{
 				RequestID: uuid.New().String(),
 				Spec:      spec,

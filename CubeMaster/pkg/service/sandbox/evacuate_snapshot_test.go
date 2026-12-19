@@ -302,11 +302,11 @@ func TestBindJFSTemplateVariantFallsBackForRootfsOnly(t *testing.T) {
 	origResolver := jfsTemplateVariantResolver
 	t.Cleanup(func() { jfsTemplateVariantResolver = origResolver })
 
-	jfsTemplateVariantResolver = func(_ context.Context, templateID, variantID string) (string, error) {
-		if variantID == "" {
+	jfsTemplateVariantResolver = func(_ context.Context, templateID string, target *node.Node) (string, error) {
+		if target == nil {
 			return templateID + "-hf1-anyready", nil
 		}
-		return "", errors.New("no exact variant")
+		return "", ErrTemplateHasNoReadyReplica
 	}
 
 	target := &node.Node{
@@ -343,4 +343,12 @@ func TestBindJFSTemplateVariantFallsBackForRootfsOnly(t *testing.T) {
 		},
 	}
 	require.Error(t, warmCtx.bindJFSTemplateVariant())
+
+	// Even a cold boot must surface a lookup failure instead of retrying it
+	// as if no compatible package existed.
+	jfsTemplateVariantResolver = func(_ context.Context, _ string, target *node.Node) (string, error) {
+		require.NotNil(t, target)
+		return "", errors.New("replica lookup failed")
+	}
+	require.ErrorContains(t, coldCtx.bindJFSTemplateVariant(), "replica lookup failed")
 }

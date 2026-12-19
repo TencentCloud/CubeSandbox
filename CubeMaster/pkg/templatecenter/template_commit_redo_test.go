@@ -355,9 +355,14 @@ func TestRunRedoCommitTemplateJobCubestorConvergesReady(t *testing.T) {
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
 
-	patches.ApplyFunc(updateTemplateImageJob, func(_ context.Context, _ string, fields map[string]any) error {
-		writes.record(fields)
-		return nil
+	patches.ApplyFunc(transitionTemplateImageJob, func(_ context.Context, _ string, status string, fields map[string]any) (bool, error) {
+		f := make(map[string]any, len(fields)+1)
+		for k, v := range fields {
+			f[k] = v
+		}
+		f["status"] = status
+		writes.record(f)
+		return true, nil
 	})
 	_, storedReq := newCommitFixtureRequests()
 	storedReq.Backend = constants.SnapshotBackendCubestor
@@ -439,9 +444,14 @@ func TestRunRedoCommitTemplateJobCubestorPartialRedoDoesNotFalselyConvergeReady(
 	defer patches.Reset()
 
 	patches.ApplyFunc(isReady, func() bool { return true })
-	patches.ApplyFunc(updateTemplateImageJob, func(_ context.Context, _ string, fields map[string]any) error {
-		writes.record(fields)
-		return nil
+	patches.ApplyFunc(transitionTemplateImageJob, func(_ context.Context, _ string, status string, fields map[string]any) (bool, error) {
+		f := make(map[string]any, len(fields)+1)
+		for k, v := range fields {
+			f[k] = v
+		}
+		f["status"] = status
+		writes.record(f)
+		return true, nil
 	})
 	_, storedReq := newCommitFixtureRequests()
 	storedReq.Backend = constants.SnapshotBackendCubestor
@@ -697,9 +707,14 @@ func TestRunRedoCommitTemplateJobOutOfScopeNodeFailureKeepsTemplateReadyAndRepor
 	defer patches.Reset()
 
 	patches.ApplyFunc(isReady, func() bool { return true })
-	patches.ApplyFunc(updateTemplateImageJob, func(_ context.Context, _ string, fields map[string]any) error {
-		writes.record(fields)
-		return nil
+	patches.ApplyFunc(transitionTemplateImageJob, func(_ context.Context, _ string, status string, fields map[string]any) (bool, error) {
+		f := make(map[string]any, len(fields)+1)
+		for k, v := range fields {
+			f[k] = v
+		}
+		f["status"] = status
+		writes.record(f)
+		return true, nil
 	})
 	patches.ApplyFunc(GetTemplateRequest, func(context.Context, string) (*sandboxtypes.CreateCubeSandboxReq, error) {
 		return storedReq, nil
@@ -776,9 +791,14 @@ func TestRunRedoCommitTemplateJobRecoversPanic(t *testing.T) {
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
 
-	patches.ApplyFunc(updateTemplateImageJob, func(_ context.Context, _ string, fields map[string]any) error {
-		writes.record(fields)
-		return nil
+	patches.ApplyFunc(transitionTemplateImageJob, func(_ context.Context, _ string, status string, fields map[string]any) (bool, error) {
+		f := make(map[string]any, len(fields)+1)
+		for k, v := range fields {
+			f[k] = v
+		}
+		f["status"] = status
+		writes.record(f)
+		return true, nil
 	})
 	patches.ApplyFunc(GetTemplateRequest, func(context.Context, string) (*sandboxtypes.CreateCubeSandboxReq, error) {
 		panic("boom in commit redo")
@@ -806,9 +826,17 @@ func TestRunRedoTemplateImageJobFailsOnDefinitionDBError(t *testing.T) {
 	patches.ApplyFunc(GetDefinition, func(context.Context, string) (*models.TemplateDefinition, error) {
 		return nil, errors.New("mysql connection reset")
 	})
-	patches.ApplyFunc(updateTemplateImageJob, func(_ context.Context, _ string, fields map[string]any) error {
-		writes.record(fields)
-		return nil
+	// The terminal FAILED write is the conditional helper (transitionTemplateImageJob),
+	// not updateTemplateImageJob; record it so the assertion sees the failure it
+	// actually persisted.
+	patches.ApplyFunc(transitionTemplateImageJob, func(_ context.Context, _ string, status string, fields map[string]any) (bool, error) {
+		f := make(map[string]any, len(fields)+1)
+		for k, v := range fields {
+			f[k] = v
+		}
+		f["status"] = status
+		writes.record(f)
+		return true, nil
 	})
 	patches.ApplyFunc(getTemplateImageJobRecordByID, func(context.Context, string) (*models.TemplateImageJob, error) {
 		imageJobLookupCalled = true

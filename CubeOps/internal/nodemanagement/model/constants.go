@@ -51,9 +51,4 @@ const (
 	OpRecover          = "recover"
 	OpEvacuate         = "evacuate"
 	OpDestroySandboxes = "destroy-sandboxes"
-	OpSetGlobalEgress  = "set-global-egress"
 )
-
-// ClusterGlobalEgressAuditNodeID is the synthetic node_id used to record
-// cluster-wide global egress policy changes in t_cube_node_operation.
-const ClusterGlobalEgressAuditNodeID = "*cluster-global-egress*"

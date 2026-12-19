@@ -623,6 +623,9 @@ CUBE_S3_S3FS_EXTRA_OPTS=                    # Set -ouse_path_request_style for M
 # # CUBE_LOGS_AUTHORIZATION='Bearer <logs-token>'
 # # CUBE_LOGS_TENANT_ID=cube-hybrid-prod
 # # For Elasticsearch auth, use CUBE_LOGS_ES_API_KEY or CUBE_LOGS_ES_USER + CUBE_LOGS_ES_PASSWORD
+# # Optional tracing (in hybrid mode, CUBE_TRACES_ENABLED=1 requires an explicit CUBE_TRACES_OTLP_ENDPOINT):
+# # CUBE_TRACES_ENABLED=1
+# # CUBE_TRACES_OTLP_ENDPOINT=http://<TEMPO_GRPC_ADDR>
 ```
 
 ::: warning Three common configuration pitfalls
@@ -884,7 +887,7 @@ When deploying in an air-gapped environment (no public internet access) or when 
 | --- | --- | --- |
 | **Cube-owned control-plane images** (keeping `/cube-sandbox/<image>` path) | `global.imageRegistry` | **Host (and optional port) only**, e.g. `registry.internal.example.com` (no path or trailing `/`). Automatically rewrites the official registry host for `cube-master`, `cube-templatecenter`, `cube-api`, `cube-ops`, `cube-proxy`, `cube-webui`, and `cubemastercli` |
 | **Cube-owned control-plane images** (custom project path) | `images.<component>.repository` (and `tag`) | If your private registry does not use `/cube-sandbox/`, override each component explicitly: `images.master`, `images.templateCenter`, `images.api`, `images.ops`, `images.proxy`, `images.webui`, `images.cubemastercli` |
-| **Non-Cube helper images** (**not** rewritten by `global.imageRegistry`; must override explicitly) | `images.kubectl.repository`<br/>`helmTest.image.repository`<br/>`helmTest.dnsImage.repository` | `images.kubectl` is used by the CoreDNS patch Job when `cubeProxy.configureClusterDNS: true`; `helmTest.*` are used by `helm test`. If you use the chart's built-in StatefulSets in a test setup instead of external DB/Redis, also override `mysql.image.repository` and `redis.image.repository`. Whenever `observability.enabled: true` is set (regardless of whether the built-in backend is enabled), you must override `observability.otelCollector.image`; when `observability.backend.enabled: true`, also override `observability.backend.{prometheus,loki,elasticsearch,grafana}.image` |
+| **Non-Cube helper images** (**not** rewritten by `global.imageRegistry`; must override explicitly) | `images.kubectl.repository`<br/>`helmTest.image.repository`<br/>`helmTest.dnsImage.repository` | `images.kubectl` is used by the CoreDNS patch Job when `cubeProxy.configureClusterDNS: true`; `helmTest.*` are used by `helm test`. If you use the chart's built-in StatefulSets in a test setup instead of external DB/Redis, also override `mysql.image.repository` and `redis.image.repository`. Whenever `observability.enabled: true` is set (regardless of whether the built-in backend is enabled), you must override `observability.otelCollector.image`; when `observability.backend.enabled: true`, also override `observability.backend.{prometheus,loki,elasticsearch,tempo,grafana}.image` |
 | **Registry pull credentials** | `imagePullSecrets` | Top-level key (not under `global`). References the `docker-registry` Secret created in `cube-system`, e.g. `imagePullSecrets: [{ name: regcred }]` |
 | **Private / self-signed CA** (optional) | `trustedCACerts.enabled`<br/>`trustedCACerts.certs` or `existingConfigMap` | Enable when `cube-templatecenter` pulls OCI images from a private registry backed by an internal or self-signed CA |
 
@@ -935,9 +938,11 @@ helmTest:
 #     image: "registry.internal.example.com/cube-sandbox/opentelemetry-collector-contrib:0.162.0"
 #   backend:
 #     prometheus:
-#       image: "registry.internal.example.com/cube-sandbox/prometheus:v3.2.1"
+#       image: "registry.internal.example.com/cube-sandbox/prometheus:v3.13.4"
 #     loki:
 #       image: "registry.internal.example.com/cube-sandbox/loki:3.7.9"
+#     tempo:
+#       image: "registry.internal.example.com/cube-sandbox/tempo:2.10.10"
 #     grafana:
 #       image: "registry.internal.example.com/cube-sandbox/grafana-oss:10.4.18"
 
@@ -1058,7 +1063,7 @@ Although `install-compute.sh --mode=upgrade` preserves your configuration, it st
 
 ### 7.1 Common Preparation (Required for All Options)
 
-Complete these five checks before upgrading:
+Complete these six checks before upgrading:
 
 1. **Read the release notes**: Verify whether the target version allows the new control plane to coexist with old compute nodes, and whether any database migration requires draining old control-plane instances first (for example, PostgreSQL `ADD COLUMN` migrations when upgrading from `<= v0.8.0`; see the [Kubernetes Upgrade Guide](./kubernetes/upgrade.md)).
 2. **Back up the database and current config**:
@@ -1074,6 +1079,8 @@ Complete these five checks before upgrading:
    - Import the new `one-click` tarball in the WebUI Component Warehouse so old and new versions of `cube-shim`, `cube-image`, `cube-agent`, and `cube-kernel-scf` coexist without breaking existing templates or snapshots.
 5. **Plan host kernel changes (only if upgrading the host kernel)**:
    - If you also upgrade the host kernel (including PVM host kernels), bind nodes with the same CPU to a shared machine type via `cubeopscli machine-type` beforehand so minor kernel version differences do not block cross-node snapshot restore.
+6. **Review node-local `global_egress_policy` and `operator_allow_out` when upgrading from `v0.9.0` or earlier**:
+   - The compute-node `--mode=upgrade` script backs up the old `Cubelet/dynamicconf/conf.yaml` and automatically preserves `common.global_egress_policy` (default `deny_enabled: false`), `common.default_dns_servers`, and `common.operator_allow_out` (`--mode=install` resets `conf.yaml` to packaged defaults). Before enabling per-node `global_deny_out`, confirm that `deny_out` does not cover required DNS servers or `operator_allow_out` targets; see [Upgrading from v0.9.0 and earlier](./network-policy.md#upgrade-from-v0-9-0).
 
 <a id="option-a-in-cluster-blue-green"></a>
 
@@ -1339,4 +1346,4 @@ kubectl delete namespace cube-system
 - [HTTPS & Domain Resolution](./https-and-domain.md) — production TLS certificates and wildcard DNS setup
 - [Authentication](./authentication.md) — protect CubeAPI with `AUTH_CALLBACK_URL`
 - [Sandbox Observability Deployment](./observability.md) — metric semantics, PromQL/LogQL queries, and retention tuning
-- [Distributed Tracing](./tracing.md) — enable `OTEL_EXPORTER_OTLP_ENDPOINT` end-to-end request tracing
+- [Distributed Tracing](./tracing.md) — enable end-to-end request tracing and view stage durations in Grafana

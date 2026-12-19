@@ -142,7 +142,7 @@ fn print_usage() {
          \x20 cubestord --frontend nvme --listen ADDR:PORT --backend local --dir DIR\n\
          \x20 cubestord --frontend nbd --listen ADDR:PORT --backend local --dir DIR\n\
          \x20 cubestord --frontend ublk --listen ADDR:PORT --backend local --dir DIR\n\n\
-         Common: --threads N --conn-batch N --metrics --metrics-listen ADDR:PORT|off --multi-instance --debug --readonly --pidfile FILE --daemon --run CMD\n\
+         Common: --threads N --conn-batch N --metrics --perf --metrics-listen ADDR:PORT|off --multi-instance --debug --readonly --pidfile FILE --daemon --run CMD\n\
          \x20        --log-level error|warn|info|debug --log-file FILE --stats-file FILE\n\
          \x20        --control PATH|ADDR:PORT --verify-policy off|warn|error|abort|fence\n\
          Frontend nvme: --listen ADDR:PORT (default 127.0.0.1:4420) [--io-queues N]\n\
@@ -449,7 +449,7 @@ fn run() -> Result<i32, String> {
         return Ok(if args.len() <= 1 { 1 } else { 0 });
     }
     if args.iter().any(|a| a == "-V" || a == "--version") {
-        println!("cubestord {}", env!("CARGO_PKG_VERSION"));
+        println!("cubestord {}", env!("CUBE_VERSION_FULL"));
         return Ok(0);
     }
 
@@ -468,6 +468,9 @@ fn run() -> Result<i32, String> {
     }
     if cfg.common.collect_metrics(runtime.debug) {
         observe::set_metrics_enabled(true);
+    }
+    if cfg.common.perf {
+        cubestor::perf::set_enabled(true);
     }
     let mut notify = if runtime.daemonize && runtime.run_cmd.is_none() {
         Some(daemonize()?)
@@ -494,10 +497,11 @@ fn run() -> Result<i32, String> {
         None
     };
     observe::info(format_args!(
-        "cubestord starting threads {:?} conn-batch {} metrics {} debug {} readonly {}",
+        "cubestord starting threads {:?} conn-batch {} metrics {} perf {} debug {} readonly {}",
         common.threads,
         common.conn_batch,
         common.collect_metrics(runtime.debug),
+        common.perf,
         runtime.debug,
         common.readonly
     ));
@@ -513,28 +517,50 @@ fn run() -> Result<i32, String> {
         Ok(server) => server,
         Err(err) => return fail_startup(&mut notify, err.message),
     };
-    let control_addr = common.control_socket.clone().or_else(|| {
+    let control_addr = match common.control_socket.clone().or_else(|| {
         server
             .listen_path()
             .map(|path| ListenAddr::Unix(control_path_beside(&path)))
-    });
-    let control = match control_addr {
-        Some(addr) => match control::ControlServer::start(addr) {
-            Ok(control) => Some(control),
-            Err(err) => {
-                server.shutdown();
-                return fail_startup(&mut notify, err);
-            }
-        },
-        None => None,
+            .or_else(|| {
+                server
+                    .bound_endpoint()
+                    .and_then(|ep| control::default_control_for_endpoint(&ep))
+            })
+    }) {
+        Some(addr) => addr,
+        None => {
+            server.shutdown();
+            return fail_startup(
+                &mut notify,
+                "failed to resolve daemon control socket".to_string(),
+            );
+        }
     };
-    let control_bound = control
-        .as_ref()
-        .map(|c| c.bound().to_string_lossy())
-        .unwrap_or_default();
-    if !control_bound.is_empty() {
-        server.set_control_endpoint(&control_bound);
+    if common.control_socket.is_none() {
+        if let ListenAddr::Unix(ref path) = control_addr {
+            if let Some(parent) = path.parent() {
+                if let Err(err) = fs::create_dir_all(parent) {
+                    server.shutdown();
+                    return fail_startup(
+                        &mut notify,
+                        format!("create control socket dir {}: {err}", parent.display()),
+                    );
+                }
+            }
+        }
     }
+    let control = match control::ControlServer::start_with_backend(
+        control_addr,
+        Some(std::sync::Arc::clone(&backend)),
+    ) {
+        Ok(control) => control,
+        Err(err) => {
+            server.shutdown();
+            return fail_startup(&mut notify, err);
+        }
+    };
+    let control_bound = control.bound().to_string_lossy();
+    server.set_control_endpoint(&control_bound);
     let metrics_server = if common.collect_metrics(runtime.debug) {
         if let Some(addr) = common.metrics_listen {
             if common.multi_instance && !common.metrics_listen_explicit {

@@ -624,6 +624,9 @@ CUBE_S3_S3FS_EXTRA_OPTS=                    # MinIO 或 path-style S3 请填 -ou
 # # CUBE_LOGS_AUTHORIZATION='Bearer <logs-token>'
 # # CUBE_LOGS_TENANT_ID=cube-hybrid-prod
 # # 外部 Elasticsearch 鉴权使用 CUBE_LOGS_ES_API_KEY 或成对的 CUBE_LOGS_ES_USER / CUBE_LOGS_ES_PASSWORD
+# # 可选：开启链路追踪（混合模式下启用 CUBE_TRACES_ENABLED=1 时必须显式填写 CUBE_TRACES_OTLP_ENDPOINT）：
+# # CUBE_TRACES_ENABLED=1
+# # CUBE_TRACES_OTLP_ENDPOINT=http://<TEMPO_GRPC_ADDR>
 ```
 
 ::: warning 三个常见配置陷阱
@@ -885,7 +888,7 @@ kubectl -n cube-system port-forward svc/cube-grafana 3001:3001
 | --- | --- | --- |
 | **Cube 自研控制面镜像**（保留 `/cube-sandbox/<镜像名>` 路径） | `global.imageRegistry` | **仅填写仓库主机名（含可选端口）**，如 `registry.internal.example.com`（不要加路径或末尾 `/`）。Chart 会自动把 `cube-master`、`cube-templatecenter`、`cube-api`、`cube-ops`、`cube-proxy`、`cube-webui`、`cubemastercli` 的官方域名替换为该主机 |
 | **Cube 自研控制面镜像**（自定义项目路径） | `images.<组件>.repository`（及 `tag`） | 若私有仓库路径不是 `/cube-sandbox/`，需逐项覆盖：`images.master`、`images.templateCenter`、`images.api`、`images.ops`、`images.proxy`、`images.webui`、`images.cubemastercli` |
-| **非自研辅助镜像**（**不受 `global.imageRegistry` 改写**，须单独指定） | `images.kubectl.repository`<br/>`helmTest.image.repository`<br/>`helmTest.dnsImage.repository` | `images.kubectl` 用于 `cubeProxy.configureClusterDNS: true` 时的 CoreDNS 配置 Job；`helmTest.*` 用于 `helm test` 验收。若测试环境启用内置数据库 / Redis StatefulSet，还需改写 `mysql.image.repository`、`redis.image.repository`；只要开启 `observability.enabled: true`（无论是否启用内置后端）就必须改写 `observability.otelCollector.image`，仅在 `observability.backend.enabled: true` 时还需额外改写 `observability.backend.{prometheus,loki,elasticsearch,grafana}.image` |
+| **非自研辅助镜像**（**不受 `global.imageRegistry` 改写**，须单独指定） | `images.kubectl.repository`<br/>`helmTest.image.repository`<br/>`helmTest.dnsImage.repository` | `images.kubectl` 用于 `cubeProxy.configureClusterDNS: true` 时的 CoreDNS 配置 Job；`helmTest.*` 用于 `helm test` 验收。若测试环境启用内置数据库 / Redis StatefulSet，还需改写 `mysql.image.repository`、`redis.image.repository`；只要开启 `observability.enabled: true`（无论是否启用内置后端）就必须改写 `observability.otelCollector.image`，仅在 `observability.backend.enabled: true` 时还需额外改写 `observability.backend.{prometheus,loki,elasticsearch,tempo,grafana}.image` |
 | **私有仓库拉取凭据** | `imagePullSecrets` | 顶层字段（非 `global` 下），引用已创建的 `docker-registry` Secret，如 `imagePullSecrets: [{ name: regcred }]` |
 | **私有仓库自签 / 内部 CA**（可选） | `trustedCACerts.enabled`<br/>`trustedCACerts.certs` 或 `existingConfigMap` | 当 `cube-templatecenter` 从自签证书的私有仓库拉取业务 OCI 镜像构建模板时启用 |
 
@@ -936,9 +939,11 @@ helmTest:
 #     image: "registry.internal.example.com/cube-sandbox/opentelemetry-collector-contrib:0.162.0"
 #   backend:
 #     prometheus:
-#       image: "registry.internal.example.com/cube-sandbox/prometheus:v3.2.1"
+#       image: "registry.internal.example.com/cube-sandbox/prometheus:v3.13.4"
 #     loki:
 #       image: "registry.internal.example.com/cube-sandbox/loki:3.7.9"
+#     tempo:
+#       image: "registry.internal.example.com/cube-sandbox/tempo:2.10.10"
 #     grafana:
 #       image: "registry.internal.example.com/cube-sandbox/grafana-oss:10.4.18"
 
@@ -1059,7 +1064,7 @@ kubectl exec -n cube-system deploy/cube-cubemastercli -- \
 
 ### 7.1 升级前通用准备（所有方案必做）
 
-动手之前，先确认以下 5 件事已完成：
+动手之前，先确认以下 6 件事已完成：
 
 1. **查看 Release Notes**：确认目标版本是否支持「新版控制面 + 旧版计算节点」混跑，以及是否包含需要停写迁移的数据库变更（例如 PostgreSQL 从 `<= v0.8.0` 升级且涉及 `ADD COLUMN`，见 [Kubernetes 升级指南](./kubernetes/upgrade.md)）。
 2. **备份数据库与当前配置**：
@@ -1075,6 +1080,8 @@ kubectl exec -n cube-system deploy/cube-cubemastercli -- \
    - 在 WebUI「组件仓库」导入新版 `one-click` 安装包，使新旧版本的 `cube-shim`、`cube-image`、`cube-agent`、`cube-kernel-scf` 能够共存，避免升级后老模板与老快照失效。
 5. **规划宿主机内核变更（仅涉及升级宿主机内核时需要）**：
    - 如果本次同步升级物理机/虚拟机内核（包括 PVM 宿主内核），先通过 `cubeopscli machine-type` 将同 CPU 的计算节点绑定到同一机型，防止跨机恢复因内核小版本不同被拦截。
+6. **从 `v0.9.0` 及之前版本升级时核对节点本地 `global_egress_policy` 与 `operator_allow_out`**：
+   - 计算节点升级脚本（`--mode=upgrade`）会在覆盖前备份旧 `Cubelet/dynamicconf/conf.yaml`，并自动保留 `common.global_egress_policy`（默认 `deny_enabled: false`）、`common.default_dns_servers` 和 `common.operator_allow_out`（`--mode=install` 会重置为安装包默认值）。开启节点级 `global_deny_out` 前，请先核对 `deny_out` 未覆盖本机必需访问的 DNS 服务器及 `operator_allow_out` 目标，详见[从 v0.9.0 及之前版本升级](./network-policy.md#upgrade-from-v0-9-0)。
 
 <a id="option-a-in-cluster-blue-green"></a>
 
@@ -1339,4 +1346,4 @@ kubectl delete namespace cube-system
 - [HTTPS 证书与域名解析](./https-and-domain.md) — 生产环境 TLS 与泛域名配置
 - [API 鉴权](./authentication.md) — 配置 `AUTH_CALLBACK_URL` 保护 CubeAPI
 - [沙箱可观测性部署](./observability.md) — 指标口径、PromQL / LogQL 查询模板与数据保留调优
-- [分布式链路追踪](./tracing.md) — 开启 `OTEL_EXPORTER_OTLP_ENDPOINT` 全链路追踪
+- [分布式链路追踪](./tracing.md) — 开启全链路追踪并在 Grafana 查看各阶段耗时

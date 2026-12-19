@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -352,6 +353,16 @@ func (s *GuestWorkloadSampler) Latest(workload WorkloadRef, now time.Time) (Gues
 		latest.Availability = GuestWorkloadStale
 	}
 	return cloneGuestWorkloadLatest(latest), true
+}
+
+func (s *GuestWorkloadSampler) appendSandboxIDs(ids []string) []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ids = slices.Grow(ids, len(s.latest))
+	for _, latest := range s.latest {
+		ids = append(ids, latest.Workload.SandboxID)
+	}
+	return ids
 }
 
 func (s *GuestWorkloadSampler) ListLatest(now time.Time) []GuestWorkloadLatest {

@@ -365,15 +365,11 @@ Build-performance knobs (all optional):
 | `CUBE_SANDBOX_NODE_IP` | auto-detected from `eth0` | Node's primary network interface IP. Auto-detected if unset; set explicitly if your interface differs. |
 | `CUBE_SANDBOX_NETWORK_CIDR` | `192.168.0.0/18` | cubevs local network CIDR for sandbox IP allocation. IPv4 CIDR format (e.g., `10.100.0.0/18`), mask range /16–/24. Conflicts with host interfaces, routes, or resolver nameservers abort installation during preflight. Uses the fixed default when unset. |
 | `CUBE_SANDBOX_NETWORK_CIDR_SKIP_CONFLICT_CHECK` | `0` | Set to `1` to skip CIDR conflict detection for the default or custom sandbox CIDR (not recommended). |
-| `CUBE_SANDBOX_DNS_SERVERS` | Package defaults on install; existing settings on upgrade | Default sandbox DNS on this node. Separate IPs with commas, for example `10.0.0.53,10.0.0.54`. Omit the variable to use the default; do not set it to an empty string. |
-| `CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED` | `false` | Enable the global denylist without affecting the allowlist. Review the policy and verify node convergence before enabling it. |
-| `CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT` | empty | Empty uses 14 built-in IPv4 ranges. Use `[]` for none or a comma-separated list of IPv4 CIDRs to replace the defaults. |
-| `CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT` | empty | Comma-separated extra grants, for example `10.0.0.123:123:udp,10.0.0.80:443:tcp`. Empty adds no extra grants but still includes platform IPv4 DNS (TCP/UDP 53) and migrated operator CIDRs. |
 | `ONE_CLICK_RUN_QUICKCHECK` | `1` | Run health check after installation |
 | `ONE_CLICK_RUNTIME_DIR` | `/var/run/cube-sandbox-one-click` | PID and runtime files directory |
 | `ONE_CLICK_LOG_DIR` | `/var/log/cube-sandbox-one-click` | Process stdout/stderr log directory |
 
-The control node uses the three `CUBE_OPS_GLOBAL_EGRESS_*` settings only to [initialize the global policy](./network-policy.md#first-bootstrap-and-upgrades). They do not overwrite a stored policy. DNS settings from separate compute nodes are not collected automatically. Update an existing policy through the CLI or API and allow both old and new resolvers before [changing platform DNS](./network-policy.md#changing-platform-dns).
+Manage the denylist only in each node's `Cubelet/dynamicconf/conf.yaml`. Upgrades (`--mode=upgrade`) preserve `common.global_egress_policy`, `common.default_dns_servers`, and `common.operator_allow_out` (`--mode=install` resets `conf.yaml` to packaged defaults). A missing block defaults to enforcement off with 14 prefilled IPv4 CIDRs (see [platform global egress policy](./network-policy.md#platform-global-egress-policy)). Cubelet hot-reloads `common.global_egress_policy` and reads changes to `common.operator_allow_out` on restart. Existing sandboxes retain their grants until their network policy is updated or reinstalled.
 
 ### Database and Cache
 
