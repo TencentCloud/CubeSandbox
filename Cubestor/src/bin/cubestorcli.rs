@@ -8958,6 +8958,15 @@ fn validate_attach_reclaimable(
             "attach --reclaimable requires a daemon control socket (configure [common] control-socket or pass --control)",
         )
     });
+    if matches!(
+        cubestor::control::parse_endpoint(&ep),
+        Ok(cubestor::control::ListenAddr::Tcp(_))
+    ) {
+        die_errno(
+            libc::EACCES,
+            "attach --reclaimable requires a Unix control socket (loopback TCP control sockets do not allow SET_LOCAL_FLAGS)",
+        );
+    }
     Some(ep)
 }
 
@@ -13330,21 +13339,22 @@ end
 
     #[test]
     fn control_endpoint_defaults_for_all_frontend_protocols() {
+        let base = cubestor::control::default_control_dir();
         assert_eq!(
             control_config_endpoint(&None, "127.0.0.1:10809"),
-            "/run/cubestor/control/127.0.0.1-10809.ctl"
+            base.join("127.0.0.1-10809.ctl").to_string_lossy()
         );
         assert_eq!(
             control_config_endpoint(&None, "127.0.0.1:4420"),
-            "/run/cubestor/control/127.0.0.1-4420.ctl"
+            base.join("127.0.0.1-4420.ctl").to_string_lossy()
         );
         assert_eq!(
             control_config_endpoint(&None, "127.0.0.1:10810"),
-            "/run/cubestor/control/127.0.0.1-10810.ctl"
+            base.join("127.0.0.1-10810.ctl").to_string_lossy()
         );
         assert_eq!(
             resolve_attach_control(None, "127.0.0.1:4420").as_deref(),
-            Some("/run/cubestor/control/127.0.0.1-4420.ctl")
+            Some(base.join("127.0.0.1-4420.ctl").to_string_lossy().as_ref())
         );
         assert_eq!(
             resolve_attach_control(Some("/tmp/custom.ctl"), "127.0.0.1:4420").as_deref(),

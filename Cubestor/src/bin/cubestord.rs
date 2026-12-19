@@ -546,6 +546,11 @@ fn run() -> Result<i32, String> {
                         format!("create control socket dir {}: {err}", parent.display()),
                     );
                 }
+                // SAFETY: `geteuid` has no preconditions and is always safe.
+                if unsafe { libc::geteuid() } != 0 {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                }
             }
         }
     }
