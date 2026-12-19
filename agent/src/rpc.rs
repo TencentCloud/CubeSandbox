@@ -1029,7 +1029,7 @@ impl protocols::agent_ttrpc::AgentService for AgentService {
                 )
             })?;
 
-        p.close_stdin().await;
+        p.close_stdin(req.drain_passfd_stdin).await;
 
         Ok(Empty::new())
     }
