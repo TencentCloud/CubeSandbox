@@ -152,8 +152,12 @@ type CreateCubeSandboxRes struct {
 	HostIP           string `json:"host_ip,omitempty"`
 	// TrafficAccessToken is populated only when the request set
 	// CubeNetworkConfig.AllowPublicTraffic = false. Empty otherwise.
-	TrafficAccessToken string            `json:"traffic_access_token,omitempty"`
-	ExtInfo            map[string]string `json:"ext_info,omitempty"`
+	TrafficAccessToken string `json:"traffic_access_token,omitempty"`
+	// EnvdAccessToken mirrors TrafficAccessToken's lifecycle: populated only
+	// for private sandboxes whose envd enforces its own access token, so
+	// API callers can authenticate envd requests directly. Empty otherwise.
+	EnvdAccessToken string            `json:"envd_access_token,omitempty"`
+	ExtInfo         map[string]string `json:"ext_info,omitempty"`
 }
 
 type Resource struct {

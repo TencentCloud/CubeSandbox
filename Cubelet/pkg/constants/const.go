@@ -261,6 +261,7 @@ const (
 	MasterAnnotationInjectEnvd                = "cube.master.inject_envd"
 	MasterAnnotationComponentEnvdVersion      = "cube.master.components.envd.version"
 	MasterAnnotationCreateTimeEnvVars         = "cube.master.internal.create_time_env_vars"
+	MasterAnnotationEnvdAccessToken           = "cube.master.internal.envd_access_token"
 	MasterAnnotationInstanceType              = "cube.master.instance.type"
 	// MasterAnnotationCgroupMode is the guest cgroup hierarchy selector for
 	// the template and every sandbox created from it: empty = default unified

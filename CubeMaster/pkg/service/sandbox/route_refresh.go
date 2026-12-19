@@ -199,6 +199,7 @@ func planRestartedProxyRoute(ctx context.Context, sandboxID, hostID, sandboxIP s
 		ContainerToHostPorts: desiredPorts,
 		AllowPublicTraffic:   allowPublic,
 		TrafficAccessToken:   raw["TrafficAccessToken"],
+		EnvdAccessToken:      raw["EnvdAccessToken"],
 		MaskRequestHost:      raw["MaskRequestHost"],
 	}, nil
 }

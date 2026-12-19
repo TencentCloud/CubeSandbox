@@ -15,22 +15,43 @@ import (
 )
 
 func TestWakeRequiresExplicitAccessProof(t *testing.T) {
+	envdRoute := map[string]string{
+		"AllowPublicTraffic": "false",
+		"TrafficAccessToken": "traffic-tok",
+		"EnvdAccessToken":    "envd-tok",
+	}
+	legacyPrivate := map[string]string{
+		"AllowPublicTraffic": "false",
+		"TrafficAccessToken": "traffic-tok",
+	}
 	for _, tc := range []struct {
-		route map[string]string
-		token string
-		want  bool
+		name                string
+		route               map[string]string
+		port, traffic, envd string
+		want                bool
 	}{
-		{nil, "", false},
-		{map[string]string{"AllowPublicTraffic": "false"}, "", false},
-		{map[string]string{"TrafficAccessToken": "t"}, "t", false},
-		{map[string]string{"AllowPublicTraffic": "false", "TrafficAccessToken": "t"}, "other", false},
-		{map[string]string{"AllowPublicTraffic": "false", "TrafficAccessToken": "t"}, "t", true},
-		{map[string]string{"AllowPublicTraffic": "true"}, "", true},
-		{map[string]string{"HostID": "node-1"}, "", true},
+		{name: "empty route", port: "49983"},
+		{name: "private route without tokens", route: map[string]string{"AllowPublicTraffic": "false"}, port: "49983"},
+		{name: "unmarked legacy route requires empty traffic token", route: map[string]string{"TrafficAccessToken": "t"}, port: "8080", traffic: "t"},
+		{name: "private wrong traffic token", route: legacyPrivate, port: "8080", traffic: "other"},
+		{name: "private traffic token on app port", route: legacyPrivate, port: "8080", traffic: "traffic-tok", want: true},
+		{name: "legacy private envd port rejects envd token only", route: legacyPrivate, port: "49983", envd: "envd-tok"},
+		{name: "legacy private envd port accepts traffic token", route: legacyPrivate, port: "49983", traffic: "traffic-tok", want: true},
+		{name: "envd token wakes envd port", route: envdRoute, port: "49983", envd: "envd-tok", want: true},
+		{name: "envd port does not accept traffic token only", route: envdRoute, port: "49983", traffic: "traffic-tok"},
+		{name: "missing envd token rejected on envd port", route: envdRoute, port: "49983"},
+		{name: "wrong envd token rejected on envd port", route: envdRoute, port: "49983", envd: "other"},
+		{name: "envd token does not authorize app port", route: envdRoute, port: "8080", envd: "envd-tok"},
+		{name: "app port still accepts traffic token", route: envdRoute, port: "8080", traffic: "traffic-tok", want: true},
+		{name: "public route needs no token", route: map[string]string{"AllowPublicTraffic": "true"}, port: "49983", want: true},
+		{name: "legacy public route needs no token", route: map[string]string{"HostID": "node-1"}, port: "49983", want: true},
 	} {
-		if canWakeWithToken(tc.route, tc.token) != tc.want {
-			t.Fatal("unexpected access decision")
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			if got := canWakeWithToken(tc.route, tc.port, tc.traffic, tc.envd); got != tc.want {
+				t.Fatalf("canWakeWithToken(%v, %q, %q, %q)=%v, want %v",
+					tc.route, tc.port, tc.traffic, tc.envd, got, tc.want)
+			}
+		})
 	}
 }
 

@@ -5,6 +5,8 @@ package cubebox
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -252,7 +254,7 @@ func TestInjectedEnvdInitializesBeforeVersionCollection(t *testing.T) {
 	req := &pb.RunCubeSandboxRequest{Annotations: map[string]string{runtimeCAEnvKey: testCAEnv, constants.MasterAnnotationInjectEnvd: "true"}}
 	hash, err := l.initTemplateEnvd(context.Background(), req, &cubeboxstore.CubeBox{IP: "127.0.0.1"})
 	require.NoError(t, err)
-	require.Equal(t, envdEnvironmentHash(testCAEnv), hash)
+	require.Equal(t, envdEnvironmentHash(testCAEnv, ""), hash)
 	require.EqualValues(t, 1, calls.Load())
 	delete(req.Annotations, constants.MasterAnnotationInjectEnvd)
 	hash, err = l.initTemplateEnvd(context.Background(), req, nil)
@@ -328,7 +330,7 @@ func TestRuntimeSnapshotEnvdRestoreLifecycle(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			hash := runtimeSnapshotEnvdInitHash(sb, tc.memory)
 			if tc.memory {
-				require.Equal(t, envdEnvironmentHash(testCAEnv), hash)
+				require.Equal(t, envdEnvironmentHash(testCAEnv, ""), hash)
 			} else {
 				require.Empty(t, hash)
 			}
@@ -387,6 +389,129 @@ func TestTemplateEnvdVersionRequiresInitializationEvidence(t *testing.T) {
 			}
 			require.Equal(t, tc.want, templateEnvdVersion(req, "0.5.7", tc.hash))
 			require.Empty(t, templateEnvdVersion(req, "", tc.hash), "never invent a version")
+		})
+	}
+}
+
+func TestEnvdEnvironmentHashPreservesLegacyTokenlessFormat(t *testing.T) {
+	env := map[string]string{"SSL_CERT_FILE": "/bundle", "NODE_EXTRA_CA_CERTS": "/bundle"}
+	raw, err := json.Marshal(env)
+	require.NoError(t, err)
+	sum := sha256.Sum256(raw)
+	legacy := hex.EncodeToString(sum[:])
+	require.Equal(t, legacy, envdEnvironmentHash(testCAEnv, ""),
+		"tokenless hash must keep the pre-token env-only format")
+	require.Empty(t, envdEnvironmentHash("", ""))
+	require.Empty(t, envdEnvironmentHash("{}", ""))
+	tokenA := envdEnvironmentHash(testCAEnv, "token-a")
+	tokenB := envdEnvironmentHash(testCAEnv, "token-b")
+	require.NotEmpty(t, tokenA)
+	require.NotEqual(t, legacy, tokenA, "token must change the init proof")
+	require.NotEqual(t, tokenA, tokenB, "token rotation must change the init proof")
+	require.NotEmpty(t, envdEnvironmentHash("", "token-a"))
+	require.NotEqual(t, envdEnvironmentHash("", "token-a"), envdEnvironmentHash("", "token-b"))
+}
+
+type envdInitBody struct {
+	EnvVars     map[string]string `json:"envVars"`
+	AccessToken string            `json:"accessToken"`
+}
+
+func newCapturingEnvdInitServer(t *testing.T) (*local, func() []envdInitBody) {
+	t.Helper()
+	var mu sync.Mutex
+	var bodies []envdInitBody
+	l := envdTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		var body envdInitBody
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode init body: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		bodies = append(bodies, body)
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	})
+	read := func() []envdInitBody {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]envdInitBody(nil), bodies...)
+	}
+	return l, read
+}
+
+func TestEnvdInitRequestCarriesAccessToken(t *testing.T) {
+	l, readBodies := newCapturingEnvdInitServer(t)
+	req := &pb.RunCubeSandboxRequest{InstanceType: "cubebox", Annotations: map[string]string{
+		constants.MasterAnnotationCreateTimeEnvVars:    testCAEnv,
+		constants.MasterAnnotationEnvdAccessToken:      "envd-token",
+		constants.MasterAnnotationComponentEnvdVersion: "0.5.11",
+	}}
+	flow := &workflow.CreateContext{ReqInfo: req, IsRestart: true}
+	require.NoError(t, l.initEnvdForCreate(context.Background(), flow, req, &cubeboxstore.CubeBox{IP: "127.0.0.1"}))
+	got := readBodies()
+	require.Len(t, got, 1)
+	require.Equal(t, "envd-token", got[0].AccessToken)
+	require.Equal(t, "/bundle", got[0].EnvVars["SSL_CERT_FILE"])
+}
+
+func TestInitTemplateEnvdCaptureCarriesAccessToken(t *testing.T) {
+	l, readBodies := newCapturingEnvdInitServer(t)
+	req := &pb.RunCubeSandboxRequest{Annotations: map[string]string{
+		runtimeCAEnvKey:                           testCAEnv,
+		constants.MasterAnnotationInjectEnvd:      "true",
+		constants.MasterAnnotationEnvdAccessToken: "capture-token",
+	}}
+	hash, err := l.initTemplateEnvd(context.Background(), req, &cubeboxstore.CubeBox{IP: "127.0.0.1"})
+	require.NoError(t, err)
+	require.Equal(t, envdEnvironmentHash(testCAEnv, "capture-token"), hash)
+	got := readBodies()
+	require.Len(t, got, 1)
+	require.Equal(t, "capture-token", got[0].AccessToken)
+}
+
+func TestEnvdTokenMismatchForcesReinitOnSnapshotRestore(t *testing.T) {
+	storage.SetSnapshotCatalogRootsFor("xfs", t.TempDir())
+	t.Cleanup(func() { storage.SetSnapshotCatalogRootsFor("xfs") })
+	l, readBodies := newCapturingEnvdInitServer(t)
+	sb := &cubeboxstore.CubeBox{IP: "127.0.0.1"}
+	entry := &storage.SnapshotCatalogEntry{
+		SnapshotID:   "snap-envd-token",
+		SnapshotPath: t.TempDir(),
+		Kind:         storage.CatalogKindRuntimeSnapshot,
+	}
+	for _, tc := range []struct {
+		name         string
+		storedToken  string
+		restoreToken string
+		wantCalls    int
+	}{
+		{name: "same token reuses frozen memory", storedToken: "old-token", restoreToken: "old-token", wantCalls: 0},
+		{name: "rotated token forces init", storedToken: "old-token", restoreToken: "new-token", wantCalls: 1},
+		{name: "legacy tokenless snapshot still matches", storedToken: "", restoreToken: "", wantCalls: 0},
+		{name: "token added to legacy snapshot forces init", storedToken: "", restoreToken: "new-token", wantCalls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry.EnvdInitHash = envdEnvironmentHash(testCAEnv, tc.storedToken)
+			require.NoError(t, storage.WriteSnapshotCatalogFor("xfs", entry))
+			req := &pb.RunCubeSandboxRequest{InstanceType: "cubebox", Annotations: map[string]string{
+				constants.MasterAnnotationAppSnapshotTemplateID: entry.SnapshotID,
+				constants.MasterAnnotationStorageBackend:        "xfs",
+				constants.MasterAnnotationCreateTimeEnvVars:     testCAEnv,
+				constants.MasterAnnotationComponentEnvdVersion:  "0.5.11",
+			}}
+			if tc.restoreToken != "" {
+				req.Annotations[constants.MasterAnnotationEnvdAccessToken] = tc.restoreToken
+			}
+			before := len(readBodies())
+			flow := &workflow.CreateContext{ReqInfo: req}
+			require.NoError(t, l.initEnvdForCreate(context.Background(), flow, req, sb))
+			after := readBodies()
+			require.Equal(t, tc.wantCalls, len(after)-before)
+			if tc.wantCalls == 1 {
+				require.Equal(t, tc.restoreToken, after[len(after)-1].AccessToken)
+			}
 		})
 	}
 }

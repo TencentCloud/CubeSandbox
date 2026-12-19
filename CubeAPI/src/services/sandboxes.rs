@@ -95,6 +95,12 @@ pub struct SandboxService {
     allow_get_host_port: bool,
 }
 
+/// Credentials echoed from CubeMaster for one sandbox. Empty strings
+/// mean "not provisioned" and normalize to None on the wire.
+struct SandboxTokens {
+    traffic: Option<String>,
+    envd: Option<String>,
+}
 impl SandboxService {
     pub fn new(
         cubemaster: CubeMasterClient,
@@ -613,7 +619,10 @@ impl SandboxService {
             resp.sandbox_id,
             resp.request_id,
             envd_version,
-            resp.traffic_access_token,
+            SandboxTokens {
+                traffic: resp.traffic_access_token,
+                envd: resp.envd_access_token,
+            },
             alias,
         ))
     }
@@ -701,15 +710,20 @@ impl SandboxService {
         let envd_version = envd_version_from_annotations(&d.annotations);
         let alias = template_alias_from_annotations(&d.annotations);
         // resume/connect paths reload the sandbox via fetch_sandbox_detail,
-        // which does not surface the traffic_access_token. The token only
-        // matters at create time (so the caller can persist it); afterward
-        // CubeProxy reads it directly from Redis. None here is correct.
+        // which does not surface the traffic_access_token or the envd access
+        // token. The tokens only matter at create time (so the caller can
+        // persist them); afterward CubeProxy reads the route directly from
+        // Redis and envd holds its provisioned credential in guest memory.
+        // None here mirrors the existing traffic-token contract.
         Ok(self.sandbox_response(
             d.template_id,
             sandbox_id.to_string(),
             d.host_id,
             envd_version,
-            None,
+            SandboxTokens {
+                traffic: None,
+                envd: None,
+            },
             alias,
         ))
     }
@@ -797,7 +811,10 @@ impl SandboxService {
             sandbox_id.to_string(),
             d.host_id,
             envd_version,
-            None,
+            SandboxTokens {
+                traffic: None,
+                envd: None,
+            },
             alias,
         ))
     }
@@ -861,7 +878,10 @@ impl SandboxService {
                         fb.sandbox_id,
                         fb.host_id,
                         envd_version.clone(),
-                        fb.traffic_access_token,
+                        SandboxTokens {
+                            traffic: fb.traffic_access_token,
+                            envd: fb.envd_access_token,
+                        },
                         alias.clone(),
                     )),
                     error: None,
@@ -1112,7 +1132,7 @@ impl SandboxService {
         sandbox_id: String,
         client_id: String,
         envd_version: String,
-        traffic_access_token: Option<String>,
+        tokens: SandboxTokens,
         alias: Option<String>,
     ) -> Sandbox {
         Sandbox {
@@ -1121,10 +1141,14 @@ impl SandboxService {
             alias,
             client_id,
             envd_version,
-            envd_access_token: None,
+            // Official E2B SDKs send this as X-Access-Token on envd requests;
+            // CubeProxy exempts envd from the traffic-token gate exactly when
+            // the sandbox route carries this credential. Empty string from
+            // CubeMaster is normalized to None so the field is omitted.
+            envd_access_token: tokens.envd.filter(|s| !s.is_empty()),
             // Empty string from CubeMaster (publicly reachable sandbox) is
             // normalized to None so the JSON field is omitted on the wire.
-            traffic_access_token: traffic_access_token.filter(|s| !s.is_empty()),
+            traffic_access_token: tokens.traffic.filter(|s| !s.is_empty()),
             domain: Some(self.sandbox_domain.clone()),
         }
     }
@@ -4204,6 +4228,68 @@ mod tests {
         let err = second.error.as_ref().expect("second fork should error");
         assert_eq!(err.code, 130409);
         assert_eq!(err.message, "derivation rejected");
+    }
+
+    // envd_access_token flows from CubeMaster onto the create and fork wire
+    // responses as envdAccessToken — the credential official E2B SDKs send as
+    // X-Access-Token on envd requests. Empty strings normalize to None so the
+    // field is omitted for public sandboxes.
+    #[tokio::test]
+    async fn envd_access_token_surfaces_on_create_and_fork() {
+        async fn create_handler() -> Json<Value> {
+            Json(serde_json::json!({
+                "requestID": "req-create",
+                "ret": { "ret_code": 0, "ret_msg": "ok" },
+                "sandbox_id": "sb-envd",
+                "host_id": "host-1",
+                "traffic_access_token": "traffic-tok",
+                "envd_access_token": "envd-tok",
+                "ext_info": {}
+            }))
+        }
+        let service = spawn_fake_cubemaster(
+            Router::new().route("/cube/sandbox", post(|| async { create_handler().await })),
+        )
+        .await;
+        let sb = service
+            .create_sandbox(probe_sandbox())
+            .await
+            .expect("create should succeed");
+        assert_eq!(sb.envd_access_token.as_deref(), Some("envd-tok"));
+        assert_eq!(sb.traffic_access_token.as_deref(), Some("traffic-tok"));
+        let body = serde_json::to_value(&sb).expect("serialize sandbox response");
+        assert_eq!(
+            body.get("envdAccessToken").and_then(|v| v.as_str()),
+            Some("envd-tok")
+        );
+    }
+
+    #[tokio::test]
+    async fn envd_access_token_omitted_when_master_returns_empty() {
+        async fn create_handler() -> Json<Value> {
+            Json(serde_json::json!({
+                "requestID": "req-create",
+                "ret": { "ret_code": 0, "ret_msg": "ok" },
+                "sandbox_id": "sb-public",
+                "host_id": "host-1",
+                "traffic_access_token": "",
+                "envd_access_token": "",
+                "ext_info": {}
+            }))
+        }
+        let service = spawn_fake_cubemaster(
+            Router::new().route("/cube/sandbox", post(|| async { create_handler().await })),
+        )
+        .await;
+        let sb = service
+            .create_sandbox(probe_sandbox())
+            .await
+            .expect("create should succeed");
+        assert_eq!(sb.envd_access_token, None);
+        assert_eq!(sb.traffic_access_token, None);
+        let body = serde_json::to_value(&sb).expect("serialize sandbox response");
+        assert!(body.get("envdAccessToken").is_none());
+        assert!(body.get("trafficAccessToken").is_none());
     }
 
     // A short/long result array is a protocol violation from CubeMaster and

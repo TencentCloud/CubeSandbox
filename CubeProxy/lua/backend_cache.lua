@@ -17,6 +17,7 @@ local ROUTE_CACHE_SUFFIXES = {
     "CreatedAt",
     "AllowPublicTraffic",
     "TrafficAccessToken",
+    "EnvdAccessToken",
     "MaskRequestHost",
 }
 

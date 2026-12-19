@@ -56,7 +56,7 @@ func TestEnvdConcurrentLifecycleStress(t *testing.T) {
 					constants.MasterAnnotationPauseSnapshotID:      "snap-stress",
 					constants.MasterAnnotationComponentEnvdVersion: "0.5.11",
 				}}
-				flow := &workflow.CreateContext{ReqInfo: req, IsRestart: i%2 == 0, PauseEnvdInitHash: envdEnvironmentHash(string(raw))}
+				flow := &workflow.CreateContext{ReqInfo: req, IsRestart: i%2 == 0, PauseEnvdInitHash: envdEnvironmentHash(string(raw), "")}
 				if l.initEnvdForCreate(context.Background(), flow, req, &cubeboxstore.CubeBox{IP: "127.0.0.1"}) != nil {
 					failed.Add(1)
 				}

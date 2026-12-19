@@ -6,6 +6,22 @@ local trace = require "trace"
 
 trace.start("host")
 
+-- envd's token-exempt bootstrap route is /init; normalize the decoded URI
+-- into path segments so trailing slashes, duplicate slashes and dot
+-- segments cannot spell around the exact reserved path.
+local function is_envd_internal_path(path)
+    local parts = {}
+    for seg in tostring(path or ""):gmatch("[^/]+") do
+        if seg == "." then
+        elseif seg == ".." then
+            if #parts > 0 then table.remove(parts) end
+        else
+            parts[#parts + 1] = seg
+        end
+    end
+    return #parts == 1 and parts[1] == "init"
+end
+
 -- Parse Host: <container_port>-<sandbox_id>.<domain> e.g. 49983-7c8fbcd45ffe450fb8f7fb223ad45507.cube.app
 -- Returns container_port, ins_id (sandbox / instance id), or nil, nil on failure.
 local function parse_port_and_instance_from_host(host)
@@ -56,6 +72,20 @@ metrics.start_current_request()
 -- can still attach cube.sandbox_id to the finished span.
 ngx.var.ins_id = ins_id
 trace.set_sandbox_id(ins_id)
+
+-- envd control routes are reserved for the host-side runtime, which reaches
+-- envd directly at the sandbox IP. /init is envd's bootstrap endpoint, exempt
+-- from envd's own access-token check, so serving it through the proxy would
+-- let any caller re-initialize the guest. Refuse before backend resolution;
+-- E2B answers these with 404 so the reply leaks nothing about whether the
+-- sandbox exists. The segment normalization covers /init/, //init and
+-- dot-segment spellings; keep this helper in sync if envd adds reserved routes.
+if tonumber(container_port) == request_host.ENVD_PORT and is_envd_internal_path(ngx.var.uri) then
+    ngx.log(ngx.WARN, "LEVEL_WARN||",
+        string.format("request %s refused internal envd route: sandbox %s path %s",
+            tostring(ngx.var.http_x_cube_request_id), ins_id, ngx.var.uri))
+    utils:respond_not_found()
+end
 
 local host_ip, host_port, mask_request_host = sb.resolve_backend(ins_id, container_port)
 ngx.var.backend_ip = host_ip

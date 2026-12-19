@@ -1190,6 +1190,7 @@ func refreshProxyMapAfterResume(ctx context.Context, sandboxID, hostID, hostIP s
 	if access, wake := ctx.Value(wakeAccessKey{}).(map[string]string); wake {
 		proxy.AllowPublicTraffic = access["AllowPublicTraffic"] != "false"
 		proxy.TrafficAccessToken = access["TrafficAccessToken"]
+		proxy.EnvdAccessToken = access["EnvdAccessToken"]
 		proxy.MaskRequestHost = access["MaskRequestHost"]
 		if access["CreatedAt"] != "" {
 			proxy.CreatedAt = access["CreatedAt"]
@@ -1200,6 +1201,7 @@ func refreshProxyMapAfterResume(ctx context.Context, sandboxID, hostID, hostIP s
 	} else if prev, ok := getSandboxProxyMapFn(ctx, sandboxID); ok && prev != nil {
 		proxy.AllowPublicTraffic = prev.AllowPublicTraffic
 		proxy.TrafficAccessToken = prev.TrafficAccessToken
+		proxy.EnvdAccessToken = prev.EnvdAccessToken
 		proxy.MaskRequestHost = prev.MaskRequestHost
 		if strings.TrimSpace(prev.CreatedAt) != "" {
 			proxy.CreatedAt = prev.CreatedAt
