@@ -571,7 +571,7 @@ func (s *HybridStore) ImportVolume(ctx context.Context, srcPath, name, volumeTyp
 		importArgs = append(importArgs, "--dir", s.sharedDir, "--local-dir", s.localDir)
 	}
 	if _, err := s.command(ctx, importArgs...); err != nil {
-		if strings.Contains(err.Error(), "already exists") {
+		if isCubestorErrorCode(err, cubestorErrVolumeAlreadyExists) {
 			return fmt.Errorf("%w: name=%s kind=%s", ErrCowObjectAlreadyExists, name, cowKindVolume)
 		}
 		return err

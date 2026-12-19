@@ -147,7 +147,8 @@ func isCubestorHeaderInProgressError(err error) bool {
 }
 
 func isCubestorImportConflictError(err error) bool {
-	return isCubestorErrorCode(err, cubestorErrVolumeAlreadyExists, cubestorErrVolumeBusy)
+	return errors.Is(err, ErrCowObjectAlreadyExists) ||
+		isCubestorErrorCode(err, cubestorErrVolumeAlreadyExists, cubestorErrVolumeBusy)
 }
 
 // waitSharedVolumeFull polls infoOverlay while a concurrent peer import is
