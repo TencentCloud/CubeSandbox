@@ -1059,3 +1059,229 @@ fn ublk_recovery_fewer_threads_and_stale_sysfs_ino_guard() {
     cleanup.active = false;
     server4.shutdown();
 }
+
+#[test]
+fn ublk_kernel_readonly_overlay_copy_up_and_user_recovery() {
+    if !can_run_kernel_ublk() {
+        eprintln!(
+            "skipping kernel ublk overlay copy-up test (requires root and /dev/ublk-control)"
+        );
+        return;
+    }
+
+    let root = temp_dir("ro-overlay-e2e");
+    let local_dir = root.join("local");
+    let shared_dir = root.join("shared");
+    let bind_dir = root.join("bindings");
+    let unified_dir = root.join("unified");
+    fs::create_dir_all(&local_dir).unwrap();
+    fs::create_dir_all(&shared_dir).unwrap();
+    fs::create_dir_all(&bind_dir).unwrap();
+    fs::create_dir_all(&unified_dir).unwrap();
+
+    // 4 MiB volume; use offset 0 before recovery and offset 2 MiB after recovery
+    // so kernel block readahead on offset 0 cannot prefetch the second page.
+    const VOL_SIZE: u64 = 4 * 1024 * 1024;
+    const OFF_BEFORE: u64 = 0;
+    const OFF_AFTER: u64 = 2 * 1024 * 1024;
+
+    local::create(&shared_dir, "ro_overlay", VOL_SIZE, 0, 4096).unwrap();
+    {
+        let sh = LocalBackend::open(&shared_dir, false).unwrap();
+        let s = sh.open("ro_overlay", false).unwrap();
+        s.pwrite(&[0x11u8; 4096], OFF_BEFORE, IoFlags(0)).unwrap();
+        s.pwrite(&[0x22u8; 4096], OFF_AFTER, IoFlags(0)).unwrap();
+        s.flush().unwrap();
+    }
+    local::create(&local_dir, "ro_overlay", VOL_SIZE, 0, 4096).unwrap();
+    {
+        let mut sh_hdr = [0u8; CUBESTOR_HEADER_SIZE];
+        OpenOptions::new()
+            .read(true)
+            .open(shared_dir.join("ro_overlay"))
+            .unwrap()
+            .read_exact(&mut sh_hdr)
+            .unwrap();
+        let sh_info = header_load(&sh_hdr).unwrap();
+
+        let mut lf = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(local_dir.join("ro_overlay"))
+            .unwrap();
+        let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+        lf.read_exact(&mut raw).unwrap();
+        let mut info = header_load(&raw).unwrap();
+        info.uuid = sh_info.uuid;
+        info.global_flags &= !CUBESTOR_G_F_FULL;
+        info.local_flags |= CUBESTOR_L_F_DELTA;
+        info.sync_state = CUBESTOR_SYNC_UNSYNCED;
+        header_store(&mut raw, &info);
+        lf.seek(SeekFrom::Start(0)).unwrap();
+        lf.write_all(&raw).unwrap();
+        let mut lraw = [0u8; CUBESTOR_HEADER_SIZE];
+        local_header_store(&mut lraw, &info);
+        lf.seek(SeekFrom::Start(info.local_header_begin)).unwrap();
+        lf.write_all(&lraw).unwrap();
+        lf.sync_all().unwrap();
+    }
+
+    let read_local_page = |offset: u64| -> Vec<u8> {
+        let lb = LocalBackend::open(&local_dir, true).unwrap();
+        let s = lb.open("ro_overlay", true).unwrap();
+        let mut buf = vec![0u8; 4096];
+        s.pread(&mut buf, offset, IoFlags(0)).unwrap();
+        buf
+    };
+
+    let listen = free_loopback_addr();
+    let listen_str = listen.to_string();
+
+    struct Cleanup {
+        dev_id: Option<u32>,
+        bind_dir: PathBuf,
+        root: PathBuf,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Some(id) = self.dev_id {
+                let _ = force_detach_kernel_device(id);
+                remove_binding(&self.bind_dir, id);
+            }
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+    let mut cleanup = Cleanup {
+        dev_id: None,
+        bind_dir: bind_dir.clone(),
+        root: root.clone(),
+    };
+
+    // 1) Start ublk server with overlay `shared-cache = all`, attach read-only,
+    //    verify write rejection + READONLY|RECLAIMABLE tagging + copy-up of OFF_BEFORE.
+    let overlay1 = Arc::new(
+        OverlayBackend::open_with_fallback(&local_dir, &shared_dir, false, 0, 0, true).unwrap(),
+    );
+    let server1 = UblkServer::start(
+        UblkConfig {
+            listen,
+            threads: Some(4),
+            readonly: false,
+            io_queues: 2,
+            queue_depth: 16,
+            bind_dir: bind_dir.clone(),
+            bindings_dir: unified_dir.clone(),
+            control_endpoint: String::new(),
+        },
+        Arc::clone(&overlay1) as Arc<dyn Backend>,
+    )
+    .unwrap();
+
+    let attached = rpc_attach(
+        &listen_str,
+        &AttachRequest {
+            export: "ro_overlay",
+            dev_id: None,
+            readonly: true,
+            io_queues: Some(2),
+            queue_depth: Some(16),
+        },
+    )
+    .unwrap();
+    cleanup.dev_id = Some(attached.dev_id);
+    assert!(attached.readonly);
+    let ro_sysfs = fs::read_to_string(format!("/sys/block/ublkb{}/ro", attached.dev_id)).unwrap();
+    assert_eq!(ro_sysfs.trim(), "1");
+
+    // Kernel must reject writes on the read-only ublk device.
+    assert!(OpenOptions::new()
+        .write(true)
+        .open(&attached.device)
+        .and_then(|mut f| f.write_all(&[0x99u8; 4096]))
+        .is_err());
+
+    // Mark READONLY | RECLAIMABLE while attached, matching `attach --readonly --reclaimable`.
+    overlay1
+        .set_local_flags(
+            "ro_overlay",
+            CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE,
+        )
+        .unwrap();
+
+    // Read OFF_BEFORE through /dev/ublkbN.
+    {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .open(&attached.device)
+            .unwrap();
+        let mut buf = vec![0u8; 4096];
+        f.seek(SeekFrom::Start(OFF_BEFORE)).unwrap();
+        f.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, vec![0x11u8; 4096]);
+    }
+
+    // Quiesce via daemon shutdown and verify OFF_BEFORE copied up while OFF_AFTER did not.
+    server1.shutdown();
+    drop(overlay1);
+    assert_eq!(
+        read_local_page(OFF_BEFORE),
+        vec![0x11u8; 4096],
+        "initial kernel ublk --readonly attach must copy-up OFF_BEFORE into local"
+    );
+    assert_eq!(
+        read_local_page(OFF_AFTER),
+        vec![0u8; 4096],
+        "OFF_AFTER must not be cached before USER_RECOVERY"
+    );
+
+    // 2) Restart ublk server to trigger real kernel USER_RECOVERY on the read-only binding,
+    //    then read OFF_AFTER through the recovered /dev/ublkbN and verify copy-up still works.
+    let overlay2 = Arc::new(
+        OverlayBackend::open_with_fallback(&local_dir, &shared_dir, false, 0, 0, true).unwrap(),
+    );
+    let server2 = UblkServer::start(
+        UblkConfig {
+            listen,
+            threads: Some(4),
+            readonly: false,
+            io_queues: 2,
+            queue_depth: 16,
+            bind_dir: bind_dir.clone(),
+            bindings_dir: unified_dir.clone(),
+            control_endpoint: String::new(),
+        },
+        Arc::clone(&overlay2) as Arc<dyn Backend>,
+    )
+    .unwrap();
+    assert_eq!(
+        rpc_lookup(&listen_str, "ro_overlay").unwrap(),
+        Some(attached.dev_id)
+    );
+    assert!(OpenOptions::new()
+        .write(true)
+        .open(&attached.device)
+        .and_then(|mut f| f.write_all(&[0x99u8; 4096]))
+        .is_err());
+
+    {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .open(&attached.device)
+            .unwrap();
+        let mut buf = vec![0u8; 4096];
+        f.seek(SeekFrom::Start(OFF_AFTER)).unwrap();
+        f.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, vec![0x22u8; 4096]);
+    }
+
+    rpc_detach_dev(&listen_str, attached.dev_id).unwrap();
+    cleanup.dev_id = None;
+    server2.shutdown();
+    drop(overlay2);
+
+    assert_eq!(
+        read_local_page(OFF_AFTER),
+        vec![0x22u8; 4096],
+        "recovered kernel ublk read-only device must still copy-up OFF_AFTER into local"
+    );
+}
