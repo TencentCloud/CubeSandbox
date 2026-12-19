@@ -55,3 +55,4 @@ lang: zh-CN
 | [Ubuntu 桌面沙箱指南](./ubuntu-desktop.md) | jinlong | 2026-09-15 | integration, ubuntu-desktop, novnc, gui-automation |
 | [OpenCode 集成指南（插件钩子方案）](./opencode-plugin.md) | Tantanovo | 2026-07-31 | integration, opencode, coding-agent, plugin |
 | [Google ADK 集成指南](./google-adk.md) | ztt0216 | 2026-08-25 | integration, google-adk, agent |
+| [Haystack 集成指南](./haystack.md) | lybisme123 | 2026-12-19 | integration, haystack, agent |
