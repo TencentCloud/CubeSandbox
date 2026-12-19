@@ -108,7 +108,7 @@ func TestNetworkRuntimeCreateReleaseCleanReuseIntegration(t *testing.T) {
 		PortMappings: []PortMapping{{
 			ContainerPort: 8080,
 		}},
-		CubeNetworkConfig: &CubeNetworkConfig{Rules: []*EgressRule{{
+		CubeNetworkConfig: &CubeNetworkConfig{DenyOut: []string{"0.0.0.0/0"}, Rules: []*EgressRule{{
 			Name:   "allow-api",
 			Action: &EgressRuleAction{Allow: true},
 		}}},

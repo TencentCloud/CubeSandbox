@@ -290,7 +290,7 @@ Webhook 采用与 E2B `v2` 兼容的 JSON 结构（不承诺所有字段与托�
 - **`event_data.network_egress`**（仅网络类 `updated` 出现）：
   - 仅反映本次请求传入的 IPv4 CIDR、域名和端口级放行规则，不包含 IPv6、L7 代理规则或节点自动注入的 DNS。
   - 列表为空时值为 `null` 而非 `[]`；当 `allow_internet_access=false` 时，`denied_cidrs` 会被写为 `["0.0.0.0/0"]`。
-  - `allowed_ports` 为 CubeSandbox 对 `v2` 的扩展字段（格式为 `<host>:<port>:tcp|udp` 或 `<host>:icmp`），无端口级规则时省略；若你的接收端开启了“拒绝未知 JSON 字段”，启用端口策略前需放开该字段。
+  - `allowed_ports` 为 CubeSandbox 对 `v2` 的扩展字段（规范化格式为 `<ip>:<port>:tcp|udp`、`<ip>:icmp` 或 `<domain>:<port>:http|https`），无此类条目时省略；若你的接收端开启了“拒绝未知 JSON 字段”，启用端口策略前需放开该字段。
 - **模板、快照与存储卷的 `event_data`**（Cube 扩展）：
   - `instance_type` 与 `build_mode` 取自 job 行，因此同一次构建的 `started`、`completed`、`failed` 三者一致。
   - `error_message` 仅出现在 `build.failed` 上，值为落库到 job 行的错误；行上无错误时省略。`snapshot.deleted` 不会携带它——该事件只在提交成功的边界触发。

@@ -1207,8 +1207,7 @@ cubeEgress:
       placeholderKey: ""
   network:
     ingressInterface: cube-dev
-    # Must match cube-dev gateway (first usable IP of cubeNode.network.cidr).
-    tproxyOnIP: 172.16.0.1
+    # Both the listeners and TPROXY derive the gateway from cubeNode.network.cidr.
     initialWaitSeconds: 300
     reapplyIntervalSeconds: 30
     probes:
@@ -1225,16 +1224,17 @@ cubeEgress:
   probes:
     readiness:
       enabled: true
-      path: /admin/v1/health
-      # Defaults to cubeEgress.adminPort when unset in the template.
-      port: 9091
+      path: /admin/v1/ready
+      # Both probes use cubeEgress.adminPort unless explicitly overridden.
+      port: null
+      timeoutSeconds: 5
       initialDelaySeconds: 5
       periodSeconds: 10
       failureThreshold: 12
     liveness:
       enabled: true
       path: /admin/v1/health
-      port: 9091
+      port: null
       initialDelaySeconds: 30
       periodSeconds: 20
       failureThreshold: 6

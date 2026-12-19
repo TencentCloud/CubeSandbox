@@ -255,8 +255,8 @@ type ingressSessionValue struct {
 	Reserved [3]uint16
 }
 
-// StartSessionReaper starts a goroutine that will periodically
-// check for sessions and DNS-learned policies that have expired and remove them.
+// StartSessionReaper starts a goroutine that periodically checks for
+// NAT sessions that have expired and removes them.
 func StartSessionReaper() <-chan Event {
 	once.Do(func() {
 		go doReap()
@@ -270,7 +270,6 @@ func doReap() {
 
 	for range ticker.C {
 		reapSessions()
-		reapDNSState()
 	}
 }
 

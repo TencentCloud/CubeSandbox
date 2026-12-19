@@ -320,7 +320,7 @@ Webhooks use an E2B-compatible `v2` JSON envelope (without claiming complete par
 - **`event_data.network_egress`** (network `updated` only):
   - Projects only the requested IPv4 CIDRs, domains, and port-scoped allow rules — does not include IPv6, L7 proxy rules, or node-injected DNS entries.
   - Empty lists are serialized as `null` rather than `[]`. When `allow_internet_access=false`, `denied_cidrs` becomes `["0.0.0.0/0"]`.
-  - `allowed_ports` is a CubeSandbox extension to `v2` (normalized as `<host>:<port>:tcp|udp` or `<host>:icmp`) and is omitted when the request has no port-scoped entries. Strict decoders that reject unknown JSON keys should be updated before using port-scoped policies.
+  - `allowed_ports` is a CubeSandbox extension to `v2` (normalized as `<ip>:<port>:tcp|udp`, `<ip>:icmp` or `<domain>:<port>:http|https`) and is omitted when none are present. Strict decoders that reject unknown JSON keys should be updated before using port-scoped policies.
 - **Template, snapshot and volume `event_data`** (Cube extensions):
   - `instance_type` and `build_mode` come from the job row, so the `started`, `completed` and `failed` events of one build agree. Both are omitted when empty.
   - `error_message` appears only on `build.failed`, carrying the error persisted on the job row; it is absent when the row carried none. `snapshot.deleted` never carries one — it only fires on the committed boundary.

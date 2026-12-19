@@ -18,7 +18,7 @@ function _M.normalize_scheme(value)
     return scheme
 end
 
-local function normalize_port(value)
+function _M.normalize_port(value)
     if value == nil then return nil end
     if type(value) ~= "number" or value ~= math.floor(value) then
         return nil, "port must be an integer"
@@ -31,11 +31,12 @@ end
 
 -- expand returns the effective destination tuples for a rule:
 --   nil/nil      -> 80/http + 443/https
---   nil/scheme   -> the scheme's conventional port
+--   nil/http     -> 80/http
+--   nil/https    -> 443/https
 --   port/scheme  -> the exact tuple
 --   port/nil     -> invalid
 function _M.expand(port_value, scheme_value)
-    local port, perr = normalize_port(port_value)
+    local port, perr = _M.normalize_port(port_value)
     if perr then return nil, perr end
     local scheme, serr = _M.normalize_scheme(scheme_value)
     if serr then return nil, serr end
@@ -83,7 +84,7 @@ end
 -- host="*.example.com") because the deny never matched port 8443. An
 -- explicitly-set port+scheme still matches exactly that tuple.
 function _M.matches_deny(port_value, scheme_value, dst_port, request_scheme)
-    local port, perr = normalize_port(port_value)
+    local port, perr = _M.normalize_port(port_value)
     if perr then return false end
     local scheme, serr = _M.normalize_scheme(scheme_value)
     if serr then return false end
@@ -99,6 +100,12 @@ function _M.matches_deny(port_value, scheme_value, dst_port, request_scheme)
     -- regardless of which port carried it.
     local req_scheme = _M.normalize_scheme(request_scheme)
     return req_scheme ~= nil and req_scheme == scheme
+end
+
+-- Policy-set selection and full rule evaluation must agree on the tuple.
+function _M.matches_rule(match, is_allow, dst_port, request_scheme)
+    local matches = is_allow and _M.matches or _M.matches_deny
+    return matches(match.port, match.scheme, dst_port, request_scheme)
 end
 
 return _M

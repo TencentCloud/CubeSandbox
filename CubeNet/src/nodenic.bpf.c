@@ -16,8 +16,6 @@
 #include "tcp.h"
 #include "tcp_reset.h"
 #include "udp.h"
-#include "dns_query.h"
-#include "dns_response.h"
 
 /* create_port_mapping_session installs an egress_sessions entry for a
  * port_mapping connection. Called on the inbound path for a client SYN opening
@@ -50,11 +48,6 @@ static __always_inline void create_port_mapping_session(__be32 vm_ip, __u32 gen,
 	bpf_map_update_elem(&egress_sessions, &pkey, &sess, BPF_ANY);
 }
 
-/* from_world can tail-call the DNS response pipeline. Linux 5.4 rejects
- * any program mixing tail calls and BPF subcalls, even on separate protocol
- * branches. Force every NAT helper inline instead of relying on clang's
- * version-dependent inlining decisions.
- */
 static __always_inline int tcp_nat_proxy(struct __sk_buff *skb, struct ethhdr *l2, struct iphdr *l3,
 					 struct tcphdr *l4, struct mvm_port *mvm_port)
 {
@@ -302,14 +295,6 @@ static __always_inline int tcp_nat_session(struct __sk_buff *skb, struct ethhdr 
  * mvm_inner_ip, dport to the guest's port, the MAC pair to cubegw0 -> mvm, with
  * the L3/L4 checksums fixed incrementally. Returns false if a helper failed, in
  * which case the caller must not deliver the packet.
- *
- * Delivery is the caller's decision, not ours. The plain UDP path redirects to
- * the TAP; the DNS response path uploads the finished frame to user space
- * instead, so that a reply which teaches a new address is only handed to the
- * sandbox once the rule permitting it exists.
- *
- * Marked __always_inline because both callers live in different SEC programs.
- * The non-inline variant would create deep verifier paths in two at once.
  */
 static __always_inline bool udp_nat_rewrite(struct __sk_buff *skb,
 					    struct ethhdr *l2,
@@ -389,12 +374,9 @@ static __always_inline bool udp_nat_rewrite(struct __sk_buff *skb,
 
 static __always_inline int udp_nat_session(struct __sk_buff *skb, struct ethhdr *l2, struct iphdr *l3, struct udphdr *l4)
 {
-	struct dns_response_state *rstate;
 	struct session_key key = {};
 	struct nat_session *sess;
-	__u32 scratch_key = 0;
 	__u32 vm_ifindex;
-	__u32 dns_off;
 	__u64 now;
 
 	key.src_ip = l3->saddr;
@@ -406,39 +388,6 @@ static __always_inline int udp_nat_session(struct __sk_buff *skb, struct ethhdr 
 	sess = lookup_session(&key);
 	if (!sess)
 		return TC_ACT_OK;
-
-	/* DNS replies are handed to a tail-called program that recognises a
-	 * tracked query, finishes UDP NAT itself, and then either redirects the
-	 * frame or uploads it to user space for learning. The QNAME hash walks up
-	 * to DNS_MAX_NAME_LEN bytes and inlining it here pushes the from_world
-	 * verifier graph past the 1M insn budget.
-	 *
-	 * bpf_tail_call invalidates packet pointers, so we MUST NOT touch
-	 * l2/l3/l4 after attempting the tail call. If the tail call succeeds
-	 * we never return; if it fails (slot unpopulated) we drop the packet
-	 * — the sandbox will retry. Doing reverse NAT here would require
-	 * re-pulling and re-looking up after the tail call, which the
-	 * verifier on kernel 5.4 cannot prove safe within the 1M insn budget.
-	 */
-	if (l4->source == DNS_PORT && dns_payload_offset(l3, l4, &dns_off)) {
-		rstate = bpf_map_lookup_elem(&dns_response_state, &scratch_key);
-		if (rstate) {
-			rstate->dns_off = dns_off;
-			rstate->ifindex = sess->vm_ifindex;
-			rstate->server_ip = l3->saddr;
-			rstate->source_port = sess->vm_port;
-			rstate->upload = 0;
-			bpf_tail_call(skb, &dns_tail_calls, DNS_TAIL_CALL_RESPONSE);
-			/* Tail call failed (slot unpopulated): drop the packet.
-			 * Packet pointers are considered invalidated by the
-			 * verifier after bpf_tail_call, so we cannot continue
-			 * the reverse-NAT path here.
-			 */
-			update_metrics(sess->vm_ip, skb->len, SANDBOX_METRIC_INGRESS,
-				      SANDBOX_METRIC_DROP);
-			return TC_ACT_OK;
-		}
-	}
 
 	/* update session */
 	now = bpf_ktime_get_ns();
@@ -616,109 +565,6 @@ int from_world(struct __sk_buff *skb)
 		return do_icmp_nat(skb);
 
 	return TC_ACT_OK;
-}
-
-/* Tail-called from udp_nat_session when an ingress UDP packet is a DNS reply.
- *
- * Owns just the QNAME hash and the dns_query_track lookup, and records the
- * verdict in dns_response_state for the finish program. All DNS helpers it
- * calls are __always_inline so this program contains no bpf-to-bpf calls,
- * which is a hard requirement on kernel 5.4: programs that mix bpf-to-bpf
- * calls with tail calls are rejected.
- *
- * The split remains even though the answer-RR walk is gone, because the QNAME
- * hash still walks up to DNS_MAX_NAME_LEN bytes and from_world already carries
- * the TCP and ICMP paths; folding it back in has not been shown to fit the 1M
- * instruction budget. Merging the two programs is a veristat exercise, not an
- * assumption.
- */
-SEC("tc")
-int dns_handle_response_prog(struct __sk_buff *skb)
-{
-	struct dns_response_state *rstate;
-	__u32 scratch_key = 0;
-
-	rstate = bpf_map_lookup_elem(&dns_response_state, &scratch_key);
-	if (!rstate)
-		return TC_ACT_OK;
-
-	rstate->upload = dns_response_parse_and_track(skb, rstate->dns_off, rstate->ifindex,
-						   rstate->server_ip, rstate->source_port);
-
-	bpf_tail_call(skb, &dns_tail_calls, DNS_TAIL_CALL_RESPONSE_FINISH);
-	/* Tail call failed (slot unpopulated): drop, the sandbox will retry. */
-	return TC_ACT_OK;
-}
-
-/* Tail-called from dns_handle_response_prog to finish ingress UDP NAT, and to
- * hand the finished frame to user space when the reply is one we learn from.
- *
- * Pointers and map element references from the previous tail call did not
- * survive, so we re-pull headers and re-look-up the session here.
- *
- * The reverse NAT runs *before* the upload so the frame user space receives is
- * byte-for-byte what bpf_redirect() would have delivered to the sandbox: the
- * destination is already mvm_inner_ip, the port is the guest's, and the MACs
- * are cubegw0 -> mvm. User space can therefore inject it verbatim onto the TAP
- * without touching the packet or recomputing a checksum. TC_ACT_SHOT then
- * keeps the sandbox from seeing the reply until the allow_out_v3 write is done.
- */
-SEC("tc")
-int dns_response_finish_prog(struct __sk_buff *skb)
-{
-	struct dns_response_state *rstate;
-	struct session_key key = {};
-	struct nat_session *sess;
-	struct ethhdr *l2;
-	struct iphdr *l3;
-	struct udphdr *l4;
-	__u32 scratch_key = 0;
-	__u32 vm_ifindex;
-	__u16 upload = 0;
-	__u64 now;
-
-	rstate = bpf_map_lookup_elem(&dns_response_state, &scratch_key);
-	if (rstate)
-		upload = rstate->upload;
-
-	if (!__pull_headers_udp(skb, &l2, &l3, &l4))
-		return TC_ACT_OK;
-
-	key.src_ip = l3->saddr;
-	key.dst_ip = l3->daddr;
-	key.src_port = l4->source;
-	key.dst_port = l4->dest;
-	key.version = 0;
-	key.protocol = IPPROTO_UDP;
-	sess = lookup_session(&key);
-	if (!sess)
-		return TC_ACT_OK;
-
-	now = bpf_ktime_get_ns();
-	update_udp_session(IP_CT_DIR_REPLY, sess, now);
-
-	/* Copy before the rewrite: the store/csum helpers invalidate packet
-	 * pointers, and we still need the target after them.
-	 */
-	vm_ifindex = sess->vm_ifindex;
-	if (!udp_nat_rewrite(skb, l2, l3, l4, sess))
-		return TC_ACT_OK;
-
-	if (upload == DNS_RESP_UPLOAD) {
-		/* SHOT withholds the original. Forward or drop is counted from
-		 * the perf output inside the upload.
-		 */
-		dns_forward_response_to_user(skb, vm_ifindex, sess->vm_ip);
-		return TC_ACT_SHOT;
-	}
-	if (upload == DNS_RESP_DROP) {
-		update_metrics(sess->vm_ip, skb->len, SANDBOX_METRIC_INGRESS,
-			      SANDBOX_METRIC_DROP);
-		return TC_ACT_SHOT;
-	}
-	update_metrics(sess->vm_ip, skb->len, SANDBOX_METRIC_INGRESS,
-		      SANDBOX_METRIC_FORWARDED);
-	return bpf_redirect(vm_ifindex, 0);
 }
 
 char __license[] SEC("license") = "Dual BSD/GPL";

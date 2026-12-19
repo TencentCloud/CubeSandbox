@@ -249,6 +249,8 @@
             {{- include "cube.timezoneEnv" . | nindent 12 }}
             - name: CUBE_EGRESS_BOOTSTRAP_URL
               value: {{ .Values.cubeEgress.bootstrapURL | quote }}
+            - name: CUBE_SANDBOX_NETWORK_CIDR
+              value: {{ .Values.cubeNode.network.cidr | quote }}
             - name: CUBE_EGRESS_DEBUG_DUMP
               value: {{ ternary "1" "0" .Values.cubeEgress.debugDump | quote }}
             - name: CUBE_EGRESS_ADMIN_PORT
@@ -266,7 +268,8 @@
               command:
                 - /bin/bash
                 - -ec
-                - {{ printf "curl -fsS http://127.0.0.1:%v%s >/dev/null" .Values.cubeEgress.probes.readiness.port .Values.cubeEgress.probes.readiness.path | quote }}
+                - {{ printf "curl -fsS http://127.0.0.1:%v%s >/dev/null" (default .Values.cubeEgress.adminPort .Values.cubeEgress.probes.readiness.port) .Values.cubeEgress.probes.readiness.path | quote }}
+            timeoutSeconds: {{ .Values.cubeEgress.probes.readiness.timeoutSeconds }}
             initialDelaySeconds: {{ .Values.cubeEgress.probes.readiness.initialDelaySeconds }}
             periodSeconds: {{ .Values.cubeEgress.probes.readiness.periodSeconds }}
             failureThreshold: {{ .Values.cubeEgress.probes.readiness.failureThreshold }}
@@ -277,7 +280,7 @@
               command:
                 - /bin/bash
                 - -ec
-                - {{ printf "curl -fsS http://127.0.0.1:%v%s >/dev/null" .Values.cubeEgress.probes.liveness.port .Values.cubeEgress.probes.liveness.path | quote }}
+                - {{ printf "curl -fsS http://127.0.0.1:%v%s >/dev/null" (default .Values.cubeEgress.adminPort .Values.cubeEgress.probes.liveness.port) .Values.cubeEgress.probes.liveness.path | quote }}
             initialDelaySeconds: {{ .Values.cubeEgress.probes.liveness.initialDelaySeconds }}
             periodSeconds: {{ .Values.cubeEgress.probes.liveness.periodSeconds }}
             failureThreshold: {{ .Values.cubeEgress.probes.liveness.failureThreshold }}
@@ -312,8 +315,8 @@
             {{- include "cube.timezoneEnv" . | nindent 12 }}
             - name: CUBE_INGRESS_IFACE
               value: {{ .Values.cubeEgress.network.ingressInterface | quote }}
-            - name: CUBE_TPROXY_ON_IP
-              value: {{ .Values.cubeEgress.network.tproxyOnIP | quote }}
+            - name: CUBE_SANDBOX_NETWORK_CIDR
+              value: {{ .Values.cubeNode.network.cidr | quote }}
             - name: CUBE_EGRESS_NET_INITIAL_WAIT_SECONDS
               value: {{ .Values.cubeEgress.network.initialWaitSeconds | quote }}
             - name: CUBE_EGRESS_NET_SKIP_TEARDOWN

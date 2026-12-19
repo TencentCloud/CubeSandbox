@@ -40,7 +40,15 @@ def test_node_network_failure_suppresses_updated(request, sdk_backend, webhook_m
     label = subprocess.check_output(["docker", "inspect", "--format", '{{index .Config.Labels "purpose"}}', container], text=True)
     assert label.strip() == resource_label()
     before = {event["id"] for _, event in master.observed(sandbox)}
-    network = {"allow_out": ["203.0.113.0/24"], "deny_out": [], "rules": [{"name": "master-deny", "match": {"scheme": "https", "sni": "example.org", "host": "example.org"}, "action": {"allow": False}}]}
+    network = {
+        "allow_internet_access": False,
+        "allow_out": ["203.0.113.0/24"],
+        "rules": [{
+            "name": "master-deny",
+            "match": {"scheme": "https", "sni": "example.org", "host": "example.org"},
+            "action": {"allow": False},
+        }],
+    }
     subprocess.run(["docker", "stop", container], check=True, capture_output=True)
     try:
         with pytest.raises(ApiError) as failure:

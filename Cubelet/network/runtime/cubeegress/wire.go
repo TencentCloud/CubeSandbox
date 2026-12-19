@@ -31,6 +31,7 @@
 package cubeegress
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 )
@@ -39,7 +40,45 @@ import (
 // egress rules. It mirrors runtime.CubeNetworkConfig at this adapter boundary
 // while keeping the transport package independent from the controller model.
 type PolicyInput struct {
-	Rules []RuleInput
+	Revision        uint64
+	Rules           []RuleInput
+	AllowOutDomains []DomainGrant
+	AllowOutIPs     []IPGrant
+	DenyOutIPs      []string
+}
+
+type DomainGrant struct {
+	Domain string `json:"domain"`
+	Port   uint16 `json:"port"`
+	Scheme string `json:"scheme"`
+}
+
+type IPGrant struct {
+	CIDR  string `json:"cidr"`
+	Port  uint16 `json:"port"`
+	Proto string `json:"proto"`
+}
+
+// PolicyVersion is also the top-level subset of the admin GET response.
+type PolicyVersion struct {
+	PolicyID string `json:"policy_id"`
+	Revision uint64 `json:"revision"`
+	Digest   string `json:"digest"`
+}
+
+type PolicyStatus struct {
+	PolicyVersion
+	StreamPolicyID string `json:"stream_policy_id"`
+	StreamRevision uint64 `json:"stream_revision"`
+	StreamDigest   string `json:"stream_digest"`
+}
+
+// Replicas returns the HTTP and stream versions from one admin GET.
+func (s PolicyStatus) Replicas() [2]PolicyVersion {
+	return [2]PolicyVersion{
+		s.PolicyVersion,
+		{PolicyID: s.StreamPolicyID, Revision: s.StreamRevision, Digest: s.StreamDigest},
+	}
 }
 
 // RuleInput mirrors runtime.EgressRule. Pointer fields stay pointers
@@ -79,10 +118,7 @@ type InjectInput struct {
 // RenderEgressPolicy converts a PolicyInput into the JSON body
 // CubeEgress's PUT /admin/v1/policies/<sandbox_ip> expects.
 //
-// Returns nil, nil when there is nothing to push (input is nil, or has
-// no rules). Callers should use that as the signal to skip the HTTP
-// call — CubeEgress treats an empty-rules policy as a validation error
-// (lua/policy.lua: "policy.rules must have at least one rule").
+// A nil input means no proxy policy. A domain-only policy has rules: [].
 //
 // policy_id is set to sandboxID so CubeEgress's audit log carries a
 // stable handle that traces back to the sandbox without an extra
@@ -104,7 +140,7 @@ type InjectInput struct {
 // prefix matching today must PUT the policy directly through the
 // admin API; they cannot reach it via the sandbox-create path.
 func RenderEgressPolicy(sandboxID string, in *PolicyInput) ([]byte, error) {
-	body := buildPolicyBody(sandboxID, in)
+	body := BuildPolicyBody(sandboxID, in)
 	if body == nil {
 		return nil, nil
 	}
@@ -120,26 +156,43 @@ func RenderEgressPolicy(sandboxID string, in *PolicyInput) ([]byte, error) {
 // so we expose the intermediate value too. Returns nil when nothing
 // would be pushed (matches RenderEgressPolicy semantics).
 func BuildPolicyBody(sandboxID string, in *PolicyInput) map[string]any {
-	return buildPolicyBody(sandboxID, in)
-}
-
-// buildPolicyBody constructs the shared structured policy body for both the PUT
-// path and the bootstrap dump path.
-func buildPolicyBody(sandboxID string, in *PolicyInput) map[string]any {
-	if in == nil || len(in.Rules) == 0 {
+	if in == nil {
 		return nil
 	}
+	body := in.content()
+	body["digest"] = contentDigest(body)
+	body["policy_id"] = sandboxID
+	body["revision"] = max(in.Revision, 1)
+	return body
+}
+
+func (in *PolicyInput) Version(sandboxID string) PolicyVersion {
+	version := PolicyVersion{PolicyID: sandboxID}
+	if in != nil {
+		version.Revision = max(in.Revision, 1)
+		version.Digest = contentDigest(in.content())
+	}
+	return version
+}
+
+func (in *PolicyInput) content() map[string]any {
 	rules := make([]map[string]any, 0, len(in.Rules))
 	for i := range in.Rules {
 		rules = append(rules, renderRule(&in.Rules[i]))
 	}
-	if len(rules) == 0 {
-		return nil
-	}
 	return map[string]any{
-		"policy_id": sandboxID,
-		"rules":     rules,
+		"rules":             rules,
+		"allow_out_domains": append([]DomainGrant{}, in.AllowOutDomains...),
+		"allow_out_ips":     append([]IPGrant{}, in.AllowOutIPs...),
+		"deny_out_ips":      append([]string{}, in.DenyOutIPs...),
 	}
+}
+
+func contentDigest(body map[string]any) string {
+	// Only JSON primitives and slices of them are present here. Hash the
+	// deterministic content, not the sandbox identity or delivery revision.
+	content, _ := json.Marshal(body)
+	return fmt.Sprintf("%x", sha256.Sum256(content))
 }
 
 // renderRule renders one rule in CubeEgress's snake_case wire shape.

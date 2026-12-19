@@ -73,10 +73,8 @@ cubemastercli tpl create-from-image \
   --host      'git.internal:[2001:db8::1]'
 ```
 
-::: warning `/etc/hosts` 里的名字不能当作域名放进 `allow_out`
-`--host` / `hosts` 写进 `/etc/hosts` 的名字在沙箱内就解析完了，不会发出 DNS 查询。CubeVS 对域名 `allow_out`、限定端口的域名，以及 L7 `rules` 的 `host` / `sni`，只从出站 DNS A 应答里学习地址。把这些名字写进 `allow_out` 不会放行对应流量。
-
-要放行就写地址本身：IPv4、CIDR，或限定端口的 IP，例如 `10.0.0.8:443:tcp`。`allow_internet_access` 保持开启时，内置内部网段（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`，以及[网络策略](../network-policy.md#配置语法)里列出的其余网段）仍然拒绝，除非在 `allow_out` 里按 IP 写明。
+::: tip `/etc/hosts` 与出网策略
+`--host` / `hosts` 只指定目的 IP，不授予访问权限。即使没有 DNS 查询，已牵引端口上的[域名放行项和规则](../network-policy.md#配置语法)仍然生效。
 :::
 
 ::: details 高级选项：自定义 Guest 内核参数（`--kernel-cmdline-append`）

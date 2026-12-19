@@ -94,14 +94,11 @@ minio:
 
 # cubevs/sandbox CIDR must not overlap the cluster Service CIDR. TKE defaults
 # the Service CIDR to 172.16.0.0/16; keep 192.168.0.0/18 (the packaged Cubelet
-# fallback) unless your VPC/LAN uses 192.168.x. tproxyOnIP is the cube-dev
-# gateway = first usable IP of cubeNode.network.cidr — keep the two in sync.
+# fallback) unless your VPC/LAN uses 192.168.x. CubeEgress derives the
+# cube-dev gateway from the same CIDR.
 cubeNode:
   network:
     cidr: "192.168.0.0/18"
-cubeEgress:
-  network:
-    tproxyOnIP: "192.168.0.1"
 
 cubeProxy:
   service:

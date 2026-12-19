@@ -287,6 +287,9 @@ func TestGlobalEgressPolicyFileHotReloadFailClosed(t *testing.T) {
 func TestOperatorAllowlistValidation(t *testing.T) {
 	for _, s := range []string{
 		"invalid",
+		"0.0.0.0/32",
+		"0.0.0.0:443:tcp",
+		"0.0.0.0/32:icmp",
 		"api.example.com",
 		"10.0.0.1",
 		"::1/128",

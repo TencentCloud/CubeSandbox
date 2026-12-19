@@ -2,10 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026 Tencent. All rights reserved.
 #
-# Confirm CubeEgress's nginx is actually serving on the expected
-# listeners. Bare TCP probe is enough; we're not exercising the MITM
-# path here (that requires sandbox traffic), just the bind/listen
-# health.
+# Wait for HTTP and stream policy bootstrap, not just a live nginx process.
 
 set -euo pipefail
 
@@ -22,10 +19,9 @@ ADMIN_PORT="${CUBE_EGRESS_ADMIN_PORT:-9091}"
 wait_for_tcp_port "${ADMIN_PORT}" 30 2 \
   || die "cube-egress admin listener (:${ADMIN_PORT}) not bound"
 
-# /admin/v1/health returns a JSON body; we don't parse it, just
-# confirm the endpoint is alive.
-ADMIN_HEALTH_URL="${CUBE_EGRESS_ADMIN_HEALTH_URL:-http://127.0.0.1:${ADMIN_PORT}/admin/v1/health}"
-wait_for_http "${ADMIN_HEALTH_URL}" 30 2 \
-  || die "cube-egress admin health (${ADMIN_HEALTH_URL}) not responsive"
+# Retain the existing URL override for operators with custom checks.
+ADMIN_READY_URL="${CUBE_EGRESS_ADMIN_HEALTH_URL:-http://127.0.0.1:${ADMIN_PORT}/admin/v1/ready}"
+wait_for_http "${ADMIN_READY_URL}" 30 2 "--max-time 5" \
+  || die "cube-egress not ready (${ADMIN_READY_URL})"
 
-log "cube-egress healthy: admin=${ADMIN_HEALTH_URL}"
+log "cube-egress ready: admin=${ADMIN_READY_URL}"

@@ -6,6 +6,7 @@ package cubesandbox
 import (
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 )
 
@@ -17,15 +18,20 @@ import (
 // Match holds rule match conditions. All fields are optional; an empty Match
 // matches any request. Fields are AND-ed; Method values are OR-ed;
 // sni/host/scheme are compared case-insensitively server-side.
+// IPv4 Host values (including /32) require Scheme "http". SNI accepts
+// domains and wildcards with Scheme "https" or no Scheme, never IPs.
 //
-// Port + Scheme together drive which TCP port CubeEgress intercepts on the
-// sandbox side. Both must be set together or both omitted:
-//   - Both omitted → default set {80/http, 443/https} (backward compatible).
-//   - Both set → CubeEgress intercepts only that (host, port, scheme) tuple.
+// Port requires Scheme. Without Port, steering and allow rules use HTTP/80
+// or HTTPS/443 (both if Scheme is omitted). A deny without Port also matches
+// other ports already steered for that scheme, or all steered ports if Scheme
+// is omitted. A Host port suffix does not replace Port: it requires Scheme
+// and must equal Port or, if omitted, the scheme default.
+// All rules and AllowOut domains sharing a port in one sandbox must agree
+// on its scheme, even when the hosts differ.
 //
-// Every rule sharing the same (host, port) MUST agree on Scheme — a port can
-// only route to one nginx listener. The server rejects the whole policy on
-// mismatch.
+// HTTPS without valid domain SNI is denied by default. It can pass through
+// only if no rule covers that HTTPS port and a separate IP grant in AllowOut
+// covers the original destination IP and TCP port.
 type Match struct {
 	SNI    string   `json:"sni,omitempty"`
 	Host   string   `json:"host,omitempty"`
@@ -35,14 +41,21 @@ type Match struct {
 	Port   int      `json:"port,omitempty"`
 }
 
-// validate checks the port/scheme pair, mirroring the Python and TypeScript
-// SDKs and the CubeAPI/CubeMaster server-side contract: a set Port must be in
-// [1, 65535] and must be paired with Scheme, and a set Scheme must be http or
-// https (case-insensitive). Client-side validation catches typos before the
-// network round-trip; the server rejects the same shapes.
+// validate checks rule targets and their port/scheme before the network round-trip.
 func (m Match) validate() error {
+	host, sni := targetHost(m.Host), targetHost(m.SNI)
+	if host == "0.0.0.0" || sni == "0.0.0.0" {
+		return fmt.Errorf("match.host and match.sni cannot target 0.0.0.0")
+	}
+	if !validMatchCIDR(m.Host) {
+		return fmt.Errorf("match.host only supports single IPv4 /32 CIDRs, not subnets")
+	}
+	if strings.ContainsAny(m.SNI, ":/") || net.ParseIP(sni) != nil {
+		return fmt.Errorf("match.sni must be a domain or wildcard, not an IP address or CIDR (including /32)")
+	}
+	var scheme string
 	if m.Scheme != "" {
-		scheme := strings.ToLower(strings.TrimSpace(m.Scheme))
+		scheme = strings.ToLower(strings.TrimSpace(m.Scheme))
 		if scheme != "http" && scheme != "https" {
 			return fmt.Errorf("match.scheme must be 'http' or 'https', got %q", m.Scheme)
 		}
@@ -55,7 +68,39 @@ func (m Match) validate() error {
 			return fmt.Errorf("match.port requires match.scheme to be set")
 		}
 	}
+	if !validMatchHostPort(m.Host, scheme, m.Port) {
+		return fmt.Errorf("match.host port requires match.scheme and must equal match.port or its scheme default")
+	}
+	if scheme != "http" && net.ParseIP(host) != nil {
+		return fmt.Errorf("IPv4 match.host requires explicit match.scheme 'http'")
+	}
+	if scheme == "http" && m.SNI != "" {
+		return fmt.Errorf("match.sni cannot be used with match.scheme 'http'")
+	}
 	return nil
+}
+
+func validMatchCIDR(raw string) bool {
+	addr, suffix, found := strings.Cut(strings.TrimSpace(raw), "/")
+	if !found {
+		return true
+	}
+	prefix, _, _ := strings.Cut(suffix, ":")
+	return prefix == "32" && !strings.Contains(addr, ":") && net.ParseIP(addr) != nil
+}
+
+func validMatchHostPort(raw, scheme string, port int) bool {
+	name, suffix, found := strings.Cut(raw, ":")
+	if !found {
+		return true
+	}
+	if name == "" {
+		return false
+	}
+	if port != 0 {
+		return suffix == strconv.Itoa(port)
+	}
+	return scheme == "http" && suffix == "80" || scheme == "https" && suffix == "443"
 }
 
 // normalized returns a copy with Scheme canonicalized (stripped, lowercased)
@@ -65,8 +110,10 @@ func (m Match) normalized() Match {
 	return m
 }
 
-// Inject injects a credential header on an allowed HTTPS request whose
-// SNI/Host matches (server-enforced). Format defaults to "${SECRET}".
+// Inject adds a credential header to allowed requests. HTTP sends injected
+// credentials in cleartext. HTTPS injection requires TLS interception (MITM)
+// and a Host matching the SNI. TLS passthrough never injects headers.
+// Format defaults to "${SECRET}".
 type Inject struct {
 	Header string `json:"header"`
 	Secret string `json:"secret"`
@@ -89,9 +136,9 @@ func (i Inject) Render() string {
 	return strings.ReplaceAll(format, "${SECRET}", i.Secret)
 }
 
-// Action is a rule action. Allow passes the request through (optionally
-// injecting credentials); !Allow rejects it with HTTP 403. Audit defaults to
-// "metadata" server-side when empty.
+// Action is a rule action. Allow permits optional credential injection;
+// !Allow rejects the request with HTTP 403. Audit defaults to "metadata"
+// server-side when empty.
 type Action struct {
 	Allow  bool     `json:"allow"`
 	Inject []Inject `json:"inject,omitempty"`
@@ -156,14 +203,23 @@ func buildNetworkPayload(opts NetworkOptions, internetAccessDisabled bool) (map[
 	return network, nil
 }
 
-// validateAllowOutDomainsRequireDenyAll mirrors the current server contract.
-// Port-scoped allowOut entries ("<host>:<port>:tcp", "<host>:<port>:udp",
-// "<host>:icmp") must be well formed and denyOut takes none. Allowing specific
-// domains (port-scoped ones included) is meaningful only when all other egress
-// is denied, either by allowInternetAccess=false (defaultDenyAll) or by listing
-// 0.0.0.0/0 in denyOut. Mirrors the Python and Node SDKs.
+// targetHost strips port/protocol suffixes and /32 for single-address checks.
+func targetHost(target string) string {
+	host, _, _ := strings.Cut(target, ":")
+	host = strings.TrimSpace(host)
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	return strings.TrimRight(strings.TrimSuffix(host, "/32"), ".")
+}
+
+// validateAllowOutDomainsRequireDenyAll checks scoped targets and requires
+// allowInternetAccess=false or 0.0.0.0/0 in denyOut for domain grants.
 func validateAllowOutDomainsRequireDenyAll(allowOut, denyOut []string, defaultDenyAll bool) error {
 	for _, target := range allowOut {
+		if targetHost(target) == "0.0.0.0" {
+			return badRequestError(fmt.Sprintf("invalid allow_out target '%s': cannot target 0.0.0.0", target))
+		}
 		if t := strings.TrimSpace(target); isPortScopedTarget(t) {
 			if _, err := parsePortScopedTarget(t); err != nil {
 				return err
@@ -205,31 +261,15 @@ func isPortScopedTarget(target string) bool {
 	return strings.Contains(target, ":") && !isIPv6
 }
 
-// parsePortScopedTarget parses "<host>:<port>:tcp|udp" or "<host>:icmp" and
-// returns the host. Mirrors the server: a port requires tcp or udp, icmp takes
-// no port, and the host is a single IPv4 address (optionally "<ip>/32") or a
-// domain, not a CIDR.
+// parsePortScopedTarget parses "<ip>:<port>:tcp|udp", "<ip>:icmp", or
+// "<domain>:<port>:http|https" and returns the host.
 func parsePortScopedTarget(target string) (string, error) {
 	bad := func(reason string) error {
 		return badRequestError(fmt.Sprintf("invalid allow_out target '%s': %s", target, reason))
 	}
-	const wantSyntax = "want <host>:<port>:tcp, <host>:<port>:udp or <host>:icmp"
+	const wantSyntax = "want <ip>:<port>:tcp|udp, <ip>:icmp, or <domain>:<port>:http|https"
 	parts := strings.Split(target, ":")
-	switch len(parts) {
-	case 2:
-		if !strings.EqualFold(parts[1], "icmp") {
-			return "", bad(wantSyntax)
-		}
-	case 3:
-		switch proto := strings.ToLower(parts[2]); {
-		case proto == "icmp":
-			return "", bad("icmp takes no port, use <host>:icmp")
-		case proto != "tcp" && proto != "udp":
-			return "", bad("protocol must be tcp or udp")
-		case !isCanonicalPort(parts[1]):
-			return "", bad("port must be a decimal number in 1-65535")
-		}
-	default:
+	if len(parts) != 2 && len(parts) != 3 {
 		return "", bad(wantSyntax)
 	}
 
@@ -241,6 +281,7 @@ func parsePortScopedTarget(target string) (string, error) {
 		}
 		host = addr
 	}
+	isIP := false
 	switch {
 	case host == "":
 		return "", bad("empty host")
@@ -248,11 +289,42 @@ func parsePortScopedTarget(target string) (string, error) {
 		if net.ParseIP(host).To4() == nil {
 			return "", badRequestError("unsupported allow_out IP target: " + target)
 		}
-		return host, nil
+		isIP = true
 	case isDottedDecimalLike(host):
 		return "", badRequestError("unsupported allow_out IP target: " + target)
 	case !isDomainAllowOutTarget(host):
 		return "", badRequestError("invalid allow_out domain target: " + target)
+	}
+
+	if isIP {
+		switch len(parts) {
+		case 2:
+			if !strings.EqualFold(parts[1], "icmp") {
+				return "", bad("want <ip>:<port>:tcp, <ip>:<port>:udp or <ip>:icmp")
+			}
+			return host, nil
+		case 3:
+			switch proto := strings.ToLower(parts[2]); {
+			case proto == "icmp":
+				return "", bad("icmp takes no port, use <ip>:icmp")
+			case proto != "tcp" && proto != "udp":
+				return "", bad("IP port-scoped protocol must be tcp or udp")
+			case !isCanonicalPort(parts[1]):
+				return "", bad("port must be a decimal number in 1-65535")
+			}
+			return host, nil
+		}
+	}
+
+	if len(parts) != 3 {
+		return "", bad("domain port-scoped targets must be <domain>:<port>:http|https")
+	}
+	proto := strings.ToLower(parts[2])
+	if proto != "http" && proto != "https" {
+		return "", bad("domain port-scoped protocol must be http or https")
+	}
+	if !isCanonicalPort(parts[1]) {
+		return "", bad("port must be a decimal number in 1-65535")
 	}
 	return host, nil
 }

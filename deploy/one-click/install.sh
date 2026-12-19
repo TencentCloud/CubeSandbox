@@ -542,14 +542,18 @@ write_l7_marks_conf() {
   local https="${CUBE_L7_MARK_HTTPS:-0xCE020000}"
   local mask="${CUBE_L7_MARK_MASK:-0xFFFF0000}"
 
-  # Validate before persisting: http must differ from https, and both may only
-  # set bits inside the mask. Compare arithmetically (not as strings) so the
+  local value
+  for value in "${http}" "${https}" "${mask}"; do
+    [[ "${value}" =~ ^(0[xX][0-9a-fA-F]{1,8}|[1-9][0-9]{0,9})$ ]] && \
+      (( value > 0 && value <= 0xffffffff )) || die "invalid CUBE_L7_MARK_* value: ${value}"
+  done
+  # Compare arithmetically (not as strings) so the
   # same value in different notations — 0xCE010000 vs 0xce010000 vs decimal —
   # is still rejected, matching cubevs.resolveL7Marks.
   if (( http == https )); then
-    die "CUBE_L7_MARK_HTTP (${http}) must differ from CUBE_L7_MARK_HTTPS"
+    die "CUBE_L7_MARK_HTTP and CUBE_L7_MARK_HTTPS must be distinct"
   fi
-  if (( (http & ~mask) != 0 || (https & ~mask) != 0 )); then
+  if (( ((http | https) & ~mask) != 0 )); then
     die "CUBE_L7_MARK_* values must set bits only within CUBE_L7_MARK_MASK (${mask})"
   fi
 

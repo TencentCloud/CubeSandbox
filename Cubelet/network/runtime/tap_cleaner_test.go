@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/tencentcloud/CubeSandbox/CubeNet/cubevs"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/network/runtime/cubeegress"
 )
 
 func TestCleanupTapForReuseDeletesStateBeforeMarkReady(t *testing.T) {
@@ -278,7 +279,7 @@ func newCleanerTestState(t *testing.T, recorder *createOrderRecorder) (*NetworkC
 		PortMappings: []PortMapping{{
 			ContainerPort: 8080,
 		}},
-		CubeNetworkConfig: &CubeNetworkConfig{Rules: []*EgressRule{{
+		CubeNetworkConfig: &CubeNetworkConfig{DenyOut: []string{"0.0.0.0/0"}, Rules: []*EgressRule{{
 			Name:   "l7",
 			Action: &EgressRuleAction{Allow: true},
 		}}},
@@ -314,6 +315,7 @@ func newStateOnlyCleanerTestRecord(t *testing.T, recorder *createOrderRecorder) 
 		t.Fatal(err)
 	}
 	state := testPersistedState("sandbox-state-only")
+	controller.cubeEgressAdapter.(*fakeCubeEgressAdapter).status.PolicyVersion = cubeegress.PolicyVersion{PolicyID: state.SandboxID, Revision: 8}
 	state.TapName = tapName(ip.String())
 	state.TapIfIndex = 55
 	state.SandboxIP = ip.String()
@@ -340,7 +342,8 @@ func newStateOnlyCleanerTestRecord(t *testing.T, recorder *createOrderRecorder) 
 	return controller, record
 }
 
-func TestMaintenanceRetriesNoStateCleaningEntrySynchronously(t *testing.T) {
+func newOrphanCleaner(t *testing.T) (*NetworkController, *TapPoolEntry, *fakeCubeEgressAdapter) {
+	t.Helper()
 	controller := newCreateTestController(t, nil)
 	entry, err := NewTapPoolEntry(tapName("10.30.0.9"), 9, net.ParseIP("10.30.0.9"), "nostate-z10-30-0-9", TapPoolCleaning)
 	if err != nil {
@@ -349,15 +352,85 @@ func TestMaintenanceRetriesNoStateCleaningEntrySynchronously(t *testing.T) {
 	if err := controller.tapPool.Add(entry); err != nil {
 		t.Fatal(err)
 	}
+	return controller, entry, controller.cubeEgressAdapter.(*fakeCubeEgressAdapter)
+}
 
+func TestMaintenanceRetriesNoStateCleaningEntrySynchronously(t *testing.T) {
+	controller, entry, proxy := newOrphanCleaner(t)
 	controller.handleCleaningEntries()
 
+	if proxy.getCalls != 1 || proxy.deleteCalls != 0 {
+		t.Fatal("a dual-replica 404 should confirm absence without a DELETE")
+	}
 	poolState, owner, ok := controller.tapPool.StateByName(entry.TapName)
 	if !ok || poolState != TapPoolReady || owner != "" {
 		t.Fatalf("tap state=%s owner=%s ok=%v, want Ready without owner", poolState, owner, ok)
 	}
 	if got := controller.tapAdapter.(*createTestTapDeviceAdapter).restoreCount; got != 1 {
 		t.Fatalf("Restore calls = %d, want 1 for no-state cleanup", got)
+	}
+}
+
+func TestOrphanCleanupUsesObservedReplicas(t *testing.T) {
+	http := cubeegress.PolicyVersion{PolicyID: "old", Revision: 7}
+	for _, tc := range []struct {
+		name      string
+		status    cubeegress.PolicyStatus
+		wantRev   uint64
+		activeID  string
+		activeIP  string
+		getErr    error
+		verifyErr error
+	}{
+		{name: "HTTP only", status: cubeegress.PolicyStatus{PolicyVersion: http}, wantRev: 7},
+		{name: "stream newer", status: cubeegress.PolicyStatus{PolicyVersion: http, StreamPolicyID: "old", StreamRevision: 8}, wantRev: 8},
+		{name: "HTTP newer", status: cubeegress.PolicyStatus{PolicyVersion: http, StreamPolicyID: "old", StreamRevision: 6}, wantRev: 7},
+		{name: "conflicting owners", status: cubeegress.PolicyStatus{PolicyVersion: http, StreamPolicyID: "other", StreamRevision: 8}},
+		{name: "missing owner", status: cubeegress.PolicyStatus{StreamRevision: 7}},
+		{name: "invalid revision", status: cubeegress.PolicyStatus{StreamPolicyID: "old", StreamRevision: maxPolicyRevision + 1}},
+		{name: "active owner", status: cubeegress.PolicyStatus{PolicyVersion: http}, activeID: "old", activeIP: "10.30.0.8"},
+		{name: "active IP", status: cubeegress.PolicyStatus{PolicyVersion: http}, activeID: "other", activeIP: "10.30.0.9"},
+		{name: "unavailable", getErr: errors.New("not ready")},
+		{name: "verification failed", status: cubeegress.PolicyStatus{PolicyVersion: http}, wantRev: 7, verifyErr: errors.New("stream not empty")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			controller, entry, proxy := newOrphanCleaner(t)
+			proxy.status, proxy.getErr, proxy.verifyErr = tc.status, tc.getErr, tc.verifyErr
+			if tc.activeID != "" {
+				controller.states[tc.activeID] = &managedState{persistedState: persistedState{SandboxID: tc.activeID, SandboxIP: tc.activeIP}}
+			}
+			controller.handleCleaningEntries()
+			if tc.wantRev == 0 {
+				if proxy.deleteCalls != 0 || proxy.verifyCalls != 0 {
+					t.Fatalf("unexpected DELETE: %+v", proxy.lastDelete)
+				}
+			} else if proxy.deleteCalls != 1 || proxy.verifyCalls != 1 || proxy.lastDelete != (cubeegress.PolicyVersion{PolicyID: "old", Revision: tc.wantRev}) {
+				t.Fatalf("incorrect conditional cleanup: %+v", proxy)
+			}
+			state, owner, ok := controller.tapPool.StateByName(entry.TapName)
+			if tc.wantRev != 0 && tc.verifyErr == nil {
+				if !ok || state != TapPoolReady || owner != "" {
+					t.Fatalf("cleanup did not complete: state=%s owner=%q", state, owner)
+				}
+			} else if !ok || state != TapPoolCleaning || owner == "" || controller.tapAdapter.(*createTestTapDeviceAdapter).restoreCount != 0 {
+				t.Fatalf("unsafe orphan reuse: state=%s owner=%q", state, owner)
+			}
+		})
+	}
+}
+
+func TestCleanupPreservesDurableOwnerAndRevision(t *testing.T) {
+	controller, record := newStateOnlyCleanerTestRecord(t, nil)
+	proxy := controller.cubeEgressAdapter.(*fakeCubeEgressAdapter)
+	proxy.status.PolicyID = "different-owner"
+	if err := controller.cleanupStateOnlyResidue(context.Background(), record); err == nil || proxy.deleteCalls != 0 {
+		t.Fatal("a legacy record must not delete another owner's policy")
+	}
+	proxy.status.PolicyID = record.State.SandboxID
+	record.State.PolicyRevision = 5
+	proxy.deleteErr = &cubeegress.PermanentError{Status: 409}
+	if err := controller.cleanupEgressForReuse(context.Background(), record.State, false); err == nil || proxy.lastDelete.Revision != 5 || proxy.getCalls != 1 {
+		t.Fatal("a persisted revision must not be advanced to the remote revision")
 	}
 }
 

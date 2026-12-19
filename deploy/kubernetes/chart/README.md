@@ -872,6 +872,16 @@ CubeEgress always runs inside the Cube Node Big Pod:
 - `cube-egress-net` waits for the `cube-dev` interface, applies the upstream `CubeEgress/scripts/cube-egress-iptables-init.sh` rules, periodically reapplies them, and removes them on Pod termination;
 - CubeMaster and CubeAPI both mount the same CA Secret at `/etc/cube/ca` so template CA bake and AgentHub/OpenClaw CA injection use the same trust root.
 
+Set `cubeNode.network.cidr` for Cubelet and both egress containers. TPROXY and
+the listeners use its first usable address; remove `cubeEgress.network.tproxyOnIP`.
+Keep the MITM listener (`127.0.0.1:18443`) and policy sync volume private.
+
+Upgrade the chart and CubeEgress image together. Older images lack the
+`/admin/v1/ready` probe, which checks both HTTP and stream policy readiness.
+When reusing values, remove stale probe port overrides (default: `cubeEgress.adminPort`)
+and any readiness override pointing to `/admin/v1/health` (liveness only).
+Review [egress migration and rollback limits](../../../docs/guide/network-policy.md#upgrade-compatibility).
+
 Default CA mode is `selfSigned`; the chart creates and reuses a release-scoped Secret named `<release>-egress-ca` with:
 
 ```text

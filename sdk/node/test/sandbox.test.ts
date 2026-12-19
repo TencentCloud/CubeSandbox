@@ -320,6 +320,58 @@ describe("Sandbox.create", () => {
     sb.close();
   });
 
+  it("rejects IP hosts in scheme-less per-host transforms before create or update", async () => {
+    const rules = { "198.51.100.1": [{ transform: { headers: { "X-Test": "value" } } }] };
+    await expect(Sandbox.create({ network: { rules }, config: makeConfig() })).rejects.toThrow(
+      "match.host",
+    );
+    expect(requests).toHaveLength(0);
+    setHandler(() => ({ status: 201, json: SANDBOX_DATA }));
+    const sb = await Sandbox.create({ config: makeConfig() });
+    await expect(sb.updateNetwork({ rules, allowInternetAccess: false })).rejects.toThrow("match.host");
+    expect(requests).toHaveLength(1);
+    sb.close();
+  });
+
+  it("accepts rules without deny-all on create and replacement", async () => {
+    setHandler(() => ({ status: 201, json: SANDBOX_DATA }));
+    const rules = [
+      { name: "allow-host", match: { host: "example.com" }, action: { allow: true } },
+      { name: "deny-sni", match: { sni: "blocked.example.com" }, action: { allow: false } },
+    ];
+    const sb = await Sandbox.create({ network: { rules }, config: makeConfig() });
+    const body = JSON.parse(requests[0].body.toString());
+    expect(body.network).toEqual({ rules });
+    expect(body.allow_internet_access).toBeUndefined();
+    setHandler(() => ({ status: 204 }));
+    await sb.updateNetwork({ rules });
+    expect(JSON.parse(requests[1].body.toString())).toEqual({ rules });
+    await sb.updateNetwork({ rules, allowInternetAccess: true });
+    expect(JSON.parse(requests[2].body.toString())).toEqual({ rules, allowInternetAccess: true });
+    sb.close();
+  });
+
+  it.each(["api.example.com", "api.example.com:8443:https"])(
+    "requires deny-all for allowOut target %s even with rules",
+    async (target) => {
+      const rules = [{ name: "request", match: { host: "example.com" }, action: { allow: true } }];
+      const network = { rules, allowOut: [target] };
+      await expect(Sandbox.create({ network, config: makeConfig() })).rejects.toThrow(
+        "must disable public",
+      );
+      setHandler(() => ({ status: 201, json: SANDBOX_DATA }));
+      const sb = await Sandbox.create({
+        network: { ...network, denyOut: ["0.0.0.0/0"] },
+        config: makeConfig(),
+      });
+      await expect(sb.updateNetwork(network)).rejects.toThrow("must disable public");
+      expect(requests).toHaveLength(1);
+      setHandler(() => ({ status: 204 }));
+      await sb.updateNetwork({ ...network, allowInternetAccess: false });
+      sb.close();
+    },
+  );
+
   it("maps lifecycle to camelCase wire keys", async () => {
     setHandler(() => ({ status: 201, json: SANDBOX_DATA }));
     const sb1 = await Sandbox.create({

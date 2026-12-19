@@ -183,6 +183,8 @@ one-click 不会在目标机额外创建一层全局 `configs/`，而是直接�
 - `Cubelet/config/` -> `Cubelet/config/`
 - `Cubelet/dynamicconf/` -> `Cubelet/dynamicconf/`
 - `CUBE_L7_MARK_{HTTP,HTTPS,MASK}`（环境变量） -> `/etc/cubeegress/l7-marks.conf` —— L7 egress 的 skb->mark 值，由 Cubelet 内置 network runtime 的 eBPF 数据面（负责打标）与 `cube-egress-iptables-init` 的 TPROXY 规则（负责匹配）共用。两侧读取同一文件并各自校验（`HTTP != HTTPS`、取值只能落在 mask 位内）。默认值与覆盖方式见 `env.example`。
+- `CUBE_SANDBOX_NETWORK_CIDR` 为 Cubelet、CubeEgress 和 TPROXY 设置同一网段。
+- 请同步升级 CubeEgress 镜像和脚本：启动检查和 quickcheck 要求 `/admin/v1/ready` 返回就绪（HTTP 和 stream 策略均已就绪），不能只检查 `/admin/v1/health`（存活）。参见[出网策略迁移与回滚限制](../../docs/zh/guide/network-policy.md#升级兼容性)。
 - `CubeAPI/bin/cube-api` -> `/usr/local/services/cubetoolbox/CubeAPI/bin/cube-api`
 - `support/` -> `/usr/local/services/cubetoolbox/support/`
 - `cubeproxy/` -> `/usr/local/services/cubetoolbox/cubeproxy/`

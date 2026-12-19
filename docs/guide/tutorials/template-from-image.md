@@ -73,10 +73,8 @@ cubemastercli tpl create-from-image \
   --host      'git.internal:[2001:db8::1]'
 ```
 
-::: warning `/etc/hosts` names are not domain `allow_out` entries
-Names from `--host` / `hosts` resolve inside the sandbox and never leave as DNS queries. CubeVS learns domain `allow_out` entries, port-scoped domain entries, and L7 `rules` `host` / `sni` targets only from outbound DNS A answers, so listing one of these names in `allow_out` does not allow traffic to it.
-
-Allow the address itself: an IPv4 address, a CIDR, or a port-scoped IP such as `10.0.0.8:443:tcp`. While `allow_internet_access` stays on, the built-in internal CIDRs (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, and the others listed under [network policy](../network-policy.md#configuration-syntax)) stay denied until that IP is named in `allow_out`.
+::: tip `/etc/hosts` and egress policy
+`--host` / `hosts` sets the destination IP, not access permissions. [Domain grants and rules](../network-policy.md#configuration-syntax) still apply on steered ports, even without a DNS query.
 :::
 
 ::: details Advanced: Custom Guest Kernel Parameters (`--kernel-cmdline-append`)

@@ -32,8 +32,17 @@ type persistedState struct {
 	ARPNeighbors      []ARPNeighbor      `json:"arpNeighbors"`
 	PortMappings      []PortMapping      `json:"portMappings"`
 	CubeNetworkConfig *CubeNetworkConfig `json:"-"`
-	// DNSAllowOutCIDRs records the sandbox's effective IPv4 resolver /32s so
-	// live policy updates keep UDP/TCP 53 access to those resolvers.
+	// Retain the original intent for diagnosis, never for proxy or TAP replay.
+	// A valid full replacement clears this backup.
+	QuarantinedPolicy *CubeNetworkConfig `json:"-"`
+	PolicyRevision    uint64             `json:"policyRevision,omitempty"`
+	PolicyDigest      string             `json:"policyDigest,omitempty"`
+	// EgressDelete survives an interrupted transition from L7 to L3-only.
+	EgressDelete bool `json:"egressDelete,omitempty"`
+	// Snapshot the grants installed with this revision separately from
+	// caller policy. Recovery and failed updates must replay the same grants.
+	OperatorAllowOut []string `json:"operatorAllowOut,omitempty"`
+	// DNSAllowOutCIDRs records the effective IPv4 resolvers for policy updates.
 	DNSAllowOutCIDRs []string          `json:"dnsAllowOutCIDRs,omitempty"`
 	PersistMetadata  map[string]string `json:"persistMetadata"`
 }
@@ -52,7 +61,12 @@ type persistedStateOnDisk struct {
 	ARPNeighbors        []ARPNeighbor      `json:"arpNeighbors"`
 	PortMappings        []PortMapping      `json:"portMappings"`
 	CubeNetworkConfig   *CubeNetworkConfig `json:"cubeNetworkConfig,omitempty"`
+	QuarantinedPolicy   *CubeNetworkConfig `json:"quarantinedPolicy,omitempty"`
 	LegacyCubeVSContext *CubeNetworkConfig `json:"cubevsContext,omitempty"`
+	PolicyRevision      uint64             `json:"policyRevision,omitempty"`
+	PolicyDigest        string             `json:"policyDigest,omitempty"`
+	EgressDelete        bool               `json:"egressDelete,omitempty"`
+	OperatorAllowOut    []string           `json:"operatorAllowOut,omitempty"`
 	DNSAllowOutCIDRs    []string           `json:"dnsAllowOutCIDRs,omitempty"`
 	PersistMetadata     map[string]string  `json:"persistMetadata"`
 }
@@ -72,7 +86,12 @@ func (s *persistedState) MarshalJSON() ([]byte, error) {
 		ARPNeighbors:        s.ARPNeighbors,
 		PortMappings:        s.PortMappings,
 		CubeNetworkConfig:   s.CubeNetworkConfig,
+		QuarantinedPolicy:   s.QuarantinedPolicy,
 		LegacyCubeVSContext: s.CubeNetworkConfig,
+		PolicyRevision:      s.PolicyRevision,
+		PolicyDigest:        s.PolicyDigest,
+		EgressDelete:        s.EgressDelete,
+		OperatorAllowOut:    s.OperatorAllowOut,
 		DNSAllowOutCIDRs:    s.DNSAllowOutCIDRs,
 		PersistMetadata:     s.PersistMetadata,
 	}
@@ -95,11 +114,16 @@ func (s *persistedState) UnmarshalJSON(data []byte) error {
 	s.Routes = disk.Routes
 	s.ARPNeighbors = disk.ARPNeighbors
 	s.PortMappings = disk.PortMappings
+	s.PolicyRevision = disk.PolicyRevision
+	s.PolicyDigest = disk.PolicyDigest
+	s.EgressDelete = disk.EgressDelete
+	s.QuarantinedPolicy = disk.QuarantinedPolicy
 	if disk.CubeNetworkConfig != nil {
 		s.CubeNetworkConfig = disk.CubeNetworkConfig
 	} else {
 		s.CubeNetworkConfig = disk.LegacyCubeVSContext
 	}
+	s.OperatorAllowOut = disk.OperatorAllowOut
 	s.DNSAllowOutCIDRs = disk.DNSAllowOutCIDRs
 	s.PersistMetadata = disk.PersistMetadata
 	return nil

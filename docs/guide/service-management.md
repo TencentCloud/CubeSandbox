@@ -76,7 +76,7 @@ The target lists its child services via `Wants=`; each service declares membersh
 | `cube-sandbox-dns.service` | oneshot (no daemon) | — | control | coredns (`BindsTo`) |
 | `cube-sandbox-webui.service` | Docker container | `12088` | control | docker, cube-api |
 | `cube-sandbox-cube-egress-net.service` | oneshot (no daemon) | — (TPROXY + ip rule) | control / compute | cubelet |
-| `cube-sandbox-cube-egress.service` | Docker container (host network) | `8080` HTTP / `8443` HTTPS / `9091` admin (loopback) | control / compute | docker, cubelet, cube-egress-net |
+| `cube-sandbox-cube-egress.service` | Docker container (host network) | `8080` HTTP / `8443` HTTPS / `18443` MITM and `9091` admin (loopback only) | control / compute | docker, cubelet, cube-egress-net |
 | `cube-sandbox-jfs.service` | Docker container (FUSE mount) | — (FUSE mount, no TCP) | control / compute (optional, `ONE_CLICK_ENABLE_JFS`) | docker |
 
 ### Startup dependency map (control node)

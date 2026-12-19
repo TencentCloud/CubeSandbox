@@ -28,7 +28,7 @@ Alva 是一个金融分析服务，用大模型驱动的 Agent 完成分析工�
 - **共存式 PoC**：控制面落 main 节点、计算面只允许进新池，独立 label + taint 防误调度；全部 Terraform 变更经 PR + Atlantis 落地；镜像同步内部 Artifact Registry；API/Proxy 走源 CIDR 限制的 Internal LoadBalancer，无公网入口、无长期 JSON key。
 - **ADC 凭据修复**（[PR #1544](https://github.com/TencentCloud/CubeSandbox/pull/1544)，已合入上游）：仅当 registry 为 \*.pkg.dev 且无显式凭据时使用 ADC，显式凭据优先，ADC token 走可刷新 token source，失败时区分"权限不足/ADC 不可用/匿名拉取"三种日志。
 - **快照前存活判定**（[PR #1541](https://github.com/TencentCloud/CubeSandbox/pull/1541)）：不用绑定创建 RPC context 的 ExitCh/Task.Wait（会产生反向误报），改为 CubeShim 注册 init-task watcher + Cubelet 用独立短超时 context 调 Task.Status，快照前两次 Running 检查加稳定窗口。
-- **guest DNS 修复**（[PR #1741](https://github.com/TencentCloud/CubeSandbox/pull/1741)）：当有效 guest resolver 是私有/链路本地/环回 IPv4 时，Cubelet 自动放行该 resolver 的 /32，即使策略是 IP-only；复用 CubeVS 现有 UDP NAT/DNS learning 数据面，不改 CubeVS。
+- **guest DNS 修复**（[PR #1741](https://github.com/TencentCloud/CubeSandbox/pull/1741)）：当时 Cubelet 为私有、链路本地或环回地址的沙箱解析器添加了 `/32` 放行项。[当前策略](../network-policy.md#配置语法)不再为纯 IP 策略的沙箱自动放行 DNS。
 
 ## 效果与收益
 

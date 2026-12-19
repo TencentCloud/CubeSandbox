@@ -20,6 +20,8 @@ local cjson = require "cjson.safe"
 -- signing), so the runtime cost of pulling it in here is amortized.
 local digest_lib = require "resty.openssl.digest"
 local port_scheme = require "port_scheme"
+local routing = require "routing"
+local ipv4 = require "ipv4"
 
 local _M = {}
 
@@ -28,127 +30,135 @@ local INDEX_KEY = "__index__"
 local INDEX_LOCK_KEY = "__index_lock__"
 local INDEX_LOCK_TIMEOUT_MS = 1000
 
-local MAX_L7_PORTS_PER_HOST = 8
-
 -- ---------- validation ----------
 
--- IPv4 dotted-quad. No IPv6 for now.
-local IPV4_PATTERN = "^([0-9]+)%.([0-9]+)%.([0-9]+)%.([0-9]+)$"
+local is_valid_sandbox_ip = ipv4.is_literal
 
-local function is_valid_sandbox_ip(s)
-    if type(s) ~= "string" then return false end
-    local a, b, c, d = string.match(s, IPV4_PATTERN)
-    if not a then return false end
-    for _, octet in ipairs({a, b, c, d}) do
-        local n = tonumber(octet)
-        if not n or n < 0 or n > 255 then return false end
-        -- Disallow leading zeros to avoid "010" looking like 8 vs 10.
-        if #octet > 1 and string.sub(octet, 1, 1) == "0" then return false end
+-- cjson normally decodes both [] and {} to an empty Lua table. Reject
+-- non-array keys and holes rather than letting ipairs silently skip entries.
+local function is_array(value)
+    if type(value) ~= "table" then return false end
+    local n, last = 0, 0
+    for key in pairs(value) do
+        if type(key) ~= "number" or key < 1 or key ~= math.floor(key) then return false end
+        n = n + 1
+        last = math.max(last, key)
     end
-    return true
+    return n == last
 end
 
--- Strict IPv4 (+optional /prefix) parse, mirroring Go's netip acceptance:
--- no leading zeros, octets <= 255, prefix <= 32. Returns the canonical
--- dotted-quad and prefix (default 32), or nil.
-local function parse_ipv4_cidr(s)
-    local a, b, c, d, prefix = string.match(s, "^([0-9]+)%.([0-9]+)%.([0-9]+)%.([0-9]+)/([0-9]+)$")
-    if not a then
-        a, b, c, d = string.match(s, IPV4_PATTERN)
-    end
-    if not a then return nil end
-    local octets = {}
-    for _, octet in ipairs({a, b, c, d}) do
-        if #octet > 1 and string.sub(octet, 1, 1) == "0" then return nil end
-        local n = tonumber(octet)
-        if not n or n > 255 then return nil end
-        octets[#octets + 1] = tostring(n)
-    end
-    if prefix then
-        prefix = tonumber(prefix)
-        if not prefix or prefix > 32 then return nil end
-    else
-        prefix = 32
-    end
-    return table.concat(octets, "."), prefix
-end
-
--- Canonicalize a rule host/sni for conflict-detection aggregation.
--- Returns the canonical identity, or (nil, reason) when the value must be
--- rejected outright. Kept in lock-step with Go's l7GroupKey/classifyL7Target:
---   - DNS names: lowercase + strip one trailing dot (no whitespace trim on
---     either side — padded values are rejected, not repaired).
---   - "1.2.3.4" and "1.2.3.4/32" map to the same identity (Go groups both
---     via parseCIDR), so a per-(host,port) scheme conflict between the two
---     spellings is detected instead of bypassed.
---   - Subnet CIDRs (prefixlen < 32) are rejected, as Go's classifyL7Target
---     does: an L7 rule pins exactly one (host, port) listener tuple, and a
---     subnet can never appear in an HTTP Host header or TLS SNI anyway.
-local function normalize_identity(value)
+local function validate_host(value, scheme)
     if type(value) ~= "string" or value == "" then return nil, "empty" end
-    -- Reject whitespace-padded values: request-time matching compares the
-    -- raw host/sni, so a padded identity would validate yet never match —
-    -- fail fast instead of accepting a dead rule.
     if string.find(value, "^%s") or string.find(value, "%s$") then
         return nil, "leading or trailing whitespace"
     end
-    local identity = string.gsub(string.lower(value), "%.$", "")
-    if identity == "" then return nil, "empty" end
-
-    if string.find(identity, "/", 1, true) then
-        -- CIDR notation: only a /32 IPv4 literal is meaningful here.
-        local ip, prefix = parse_ipv4_cidr(identity)
-        if not ip then return nil, "invalid CIDR notation" end
-        if prefix < 32 then return nil, "subnet CIDR is not a valid L7 host" end
-        return ip
-    end
-    -- Dotted-quad-shaped values (digits and dots only) must be valid IPv4;
-    -- canonicalize so bare and /32 spellings aggregate identically.
-    if string.match(identity, "^[0-9.]+$") then
-        local ip = parse_ipv4_cidr(identity)
-        if not ip then return nil, "invalid IPv4 address" end
-        return ip
-    end
-    return identity
+    if routing.valid_domain(value, true) then return true end
+    local cidr = ipv4.parse_cidr(value)
+    if not cidr then return nil, "invalid domain or IPv4 address" end
+    if cidr.prefix < 32 then return nil, "subnet CIDR is not a valid L7 host" end
+    if cidr.net == 0 then return nil, "0.0.0.0 is reserved for L7 steering" end
+    if scheme ~= "http" then return nil, "IPv4 host requires explicit scheme=http" end
+    return true
 end
 
-local function validate_match_tuples(match, rule_index, identities)
+-- Steering has only one listener per (sandbox, port), across both sets.
+local function register_port(ports, port, scheme, source)
+    local existing = ports[port]
+    if existing and existing ~= scheme then
+        return false, string.format("%s conflicts on port %d: %s vs %s",
+            source, port, existing, scheme)
+    end
+    ports[port] = scheme
+    return true
+end
+
+local function validate_match_tuples(match, rule_index, sandbox_ports)
     local tuples, err = port_scheme.expand(match.port, match.scheme)
     if not tuples then
         return false, string.format("rules[%d].match.%s", rule_index, err)
     end
 
-    -- When both identities are present, Host is the policy aggregation key;
-    -- otherwise SNI is used. Request-time matching still evaluates both fields.
-    local raw_identity = match.host
-    if raw_identity == nil then raw_identity = match.sni end
-    if raw_identity == nil then return true end
-    local identity, identity_err = normalize_identity(raw_identity)
-    if not identity then
-        return false, string.format("rules[%d].match host/sni %q is invalid: %s",
-            rule_index, raw_identity, identity_err or "empty")
+    -- Only an explicit scheme selects one protocol. An omitted scheme
+    -- steers both default ports, but an SNI condition only matches HTTPS.
+    local scheme = #tuples == 1 and tuples[1].scheme or nil
+    if match.host ~= nil then
+        local host = routing.rule_host(match, tuples)
+        if host == nil then
+            return false, string.format(
+                "rules[%d].match.host port must equal match.port or a unique scheme default", rule_index)
+        end
+        local valid, host_err = validate_host(host, scheme)
+        if not valid then
+            return false, string.format("rules[%d].match.host %q is invalid: %s",
+                rule_index, tostring(match.host), host_err)
+        end
+    end
+    if match.sni ~= nil then
+        if scheme == "http" then
+            return false, string.format("rules[%d].match.sni is not valid for HTTP", rule_index)
+        end
+        if not routing.valid_domain(match.sni, true) then
+            return false, string.format("rules[%d].match.sni must be a DNS name or wildcard", rule_index)
+        end
     end
 
-    local state = identities[identity]
-    if not state then
-        state = {count = 0, ports = {}}
-        identities[identity] = state
-    end
-    for _, tuple in ipairs(tuples) do
-        local existing = state.ports[tuple.port]
-        if existing ~= nil and existing ~= tuple.scheme then
-            return false, string.format(
-                "rules[%d].match conflicts for host %q port %d: %s vs %s",
-                rule_index, identity, tuple.port, existing, tuple.scheme)
+    if match.method ~= nil then
+        if not is_array(match.method) then
+            return false, string.format("rules[%d].match.method must be an array", rule_index)
         end
-        if existing == nil then
-            state.ports[tuple.port] = tuple.scheme
-            state.count = state.count + 1
-            if state.count > MAX_L7_PORTS_PER_HOST then
-                return false, string.format(
-                    "rules[%d].match exceeds %d L7 port tuples for host %q",
-                    rule_index, MAX_L7_PORTS_PER_HOST, identity)
+        for j, method in ipairs(match.method) do
+            if type(method) ~= "string" or method == "" then
+                return false, string.format("rules[%d].match.method[%d] must be a non-empty string", rule_index, j)
             end
+        end
+    end
+
+    for _, tuple in ipairs(tuples) do
+        local ok, conflict = register_port(sandbox_ports, tuple.port, tuple.scheme,
+            "rules[" .. rule_index .. "].match")
+        if not ok then return false, conflict end
+    end
+    return true
+end
+
+local function validate_grants(p, ports)
+    for _, field in ipairs({"allow_out_domains", "allow_out_ips", "deny_out_ips"}) do
+        if p[field] ~= nil and not is_array(p[field]) then
+            return false, "policy." .. field .. " must be an array"
+        end
+    end
+    for i, entry in ipairs(p.allow_out_domains or {}) do
+        local source = "allow_out_domains[" .. i .. "]"
+        if type(entry) ~= "table" or not routing.valid_domain(entry.domain, true) then
+            return false, source .. ".domain must be a DNS name or wildcard"
+        end
+        if not port_scheme.normalize_port(entry.port) then
+            return false, source .. ".port must be an integer in [1, 65535]"
+        end
+        local scheme = port_scheme.normalize_scheme(entry.scheme)
+        if not scheme then return false, source .. ".scheme must be http or https" end
+        local ok, err = register_port(ports, entry.port, scheme, source)
+        if not ok then return false, err end
+    end
+    for i, entry in ipairs(p.allow_out_ips or {}) do
+        local source = "allow_out_ips[" .. i .. "]"
+        local cidr = type(entry) == "table" and ipv4.parse_cidr(entry.cidr)
+        if not cidr then
+            return false, source .. ".cidr must be an IPv4 address or CIDR"
+        end
+        if cidr.prefix == 32 and cidr.net == 0 then
+            return false, source .. ".cidr cannot be the reserved L7 steering address"
+        end
+        if entry.port ~= 0 and not port_scheme.normalize_port(entry.port) then
+            return false, source .. ".port must be an integer in [0, 65535]"
+        end
+        if entry.proto ~= "any" and entry.proto ~= "tcp" then
+            return false, source .. ".proto must be any or tcp"
+        end
+    end
+    for i, cidr in ipairs(p.deny_out_ips or {}) do
+        if not ipv4.parse_cidr(cidr) then
+            return false, "deny_out_ips[" .. i .. "] must be an IPv4 address or CIDR"
         end
     end
     return true
@@ -161,18 +171,12 @@ local function validate_policy(p)
     if type(p.policy_id) ~= "string" or p.policy_id == "" then
         return false, "policy.policy_id required (non-empty string)"
     end
-    if type(p.rules) ~= "table" then
+    if not is_array(p.rules) then
         return false, "policy.rules required (array)"
     end
-    -- Lua arrays are tables with integer keys 1..N. cjson decodes JSON
-    -- arrays as such. We reject objects-shaped-as-rules early.
-    local n = #p.rules
-    if n == 0 then
-        return false, "policy.rules must have at least one rule"
-    end
     local seen_ids = {}
-    local identities = {}
-    for i = 1, n do
+    local sandbox_ports = {}
+    for i = 1, #p.rules do
         local r = p.rules[i]
         if type(r) ~= "table" then
             return false, "rules[" .. i .. "] must be an object"
@@ -187,17 +191,17 @@ local function validate_policy(p)
         if type(r.match) ~= "table" then
             return false, "rules[" .. i .. "].match required (object; empty {} allowed)"
         end
-        local match_ok, match_err = validate_match_tuples(r.match, i, identities)
-        if not match_ok then return false, match_err end
         if type(r.action) ~= "table" then
             return false, "rules[" .. i .. "].action required (object)"
         end
+        local match_ok, match_err = validate_match_tuples(r.match, i, sandbox_ports)
+        if not match_ok then return false, match_err end
         if type(r.action.allow) ~= "boolean" then
             return false, "rules[" .. i .. "].action.allow required (boolean)"
         end
         -- inject is optional; if present must be array of {header, secret, format}.
         if r.action.inject ~= nil then
-            if type(r.action.inject) ~= "table" then
+            if not is_array(r.action.inject) then
                 return false, "rules[" .. i .. "].action.inject must be array"
             end
             for j, inj in ipairs(r.action.inject) do
@@ -219,7 +223,7 @@ local function validate_policy(p)
             return false, string.format("rules[%d].action.audit must be full|metadata|none", i)
         end
     end
-    return true, nil
+    return validate_grants(p, sandbox_ports)
 end
 
 _M.is_valid_sandbox_ip = is_valid_sandbox_ip
@@ -270,10 +274,18 @@ _M._compute_fingerprint = compute_fingerprint  -- exported for tests
 
 -- ---------- index helpers ----------
 
+local function store_name()
+    if ngx and ngx.config and ngx.config.subsystem == "stream" then
+        return "stream_" .. STORE
+    end
+    return STORE
+end
+
 local function shared()
-    local d = ngx.shared[STORE]
+    local name = store_name()
+    local d = ngx.shared[name]
     if not d then
-        error("lua_shared_dict '" .. STORE .. "' not declared in nginx.conf")
+        error("lua_shared_dict '" .. name .. "' not declared in nginx.conf")
     end
     return d
 end
@@ -283,14 +295,14 @@ local function read_index()
     local raw = d:get(INDEX_KEY)
     if not raw then return {} end
     local arr = cjson.decode(raw)
-    if type(arr) ~= "table" then return {} end
+    if not is_array(arr) then return nil, "corrupt policy index" end
     return arr
 end
 
 -- Atomic-ish index update. Single-writer assumption (see file header).
 local function with_index_lock(fn)
     local d = shared()
-    local got, err = d:add(INDEX_LOCK_KEY, 1, INDEX_LOCK_TIMEOUT_MS / 1000)
+    local got, err = d:safe_add(INDEX_LOCK_KEY, 1, INDEX_LOCK_TIMEOUT_MS / 1000)
     if not got then
         return nil, "index lock contended: " .. (err or "unknown")
     end
@@ -300,37 +312,39 @@ local function with_index_lock(fn)
     return ret_or_err, nil
 end
 
+local function write_index(arr)
+    local encoded = assert(cjson.encode(arr))
+    local ok, err = shared():safe_set(INDEX_KEY, encoded)
+    if not ok then error("index set: " .. tostring(err)) end
+    return true
+end
+
 local function index_add(sandbox_ip)
     return with_index_lock(function()
-        local d = shared()
-        local arr = read_index()
+        local arr = assert(read_index())
         for _, ip in ipairs(arr) do
             if ip == sandbox_ip then return true end
         end
         table.insert(arr, sandbox_ip)
-        local ok, err = d:set(INDEX_KEY, cjson.encode(arr))
-        if not ok then error("index set: " .. tostring(err)) end
-        return true
+        return write_index(arr)
     end)
 end
 
 local function index_remove(sandbox_ip)
     return with_index_lock(function()
-        local d = shared()
-        local arr = read_index()
+        local arr = assert(read_index())
         local out = {}
         for _, ip in ipairs(arr) do
             if ip ~= sandbox_ip then table.insert(out, ip) end
         end
-        local ok, err = d:set(INDEX_KEY, cjson.encode(out))
-        if not ok then error("index set: " .. tostring(err)) end
-        return true
+        if #out == #arr then return true end
+        return write_index(out)
     end)
 end
 
 -- ---------- public CRUD ----------
 
--- list_ips() -> table of sandbox_ip strings (no values)
+-- list_ips() -> table of sandbox_ip strings (no values), or nil and an error
 function _M.list_ips()
     return read_index()
 end
@@ -376,13 +390,16 @@ function _M.put(sandbox_ip, policy)
     end
     local encoded = cjson.encode(policy)
     if not encoded then return nil, "policy encode failed" end
-    local set_ok, set_err = shared():set(sandbox_ip, encoded)
-    if not set_ok then return nil, "shared_dict set: " .. tostring(set_err) end
+    -- Index first: if a write fails, bootstrap can prune a dangling index
+    -- entry, but it cannot discover an unindexed authorization on retry.
     local _, idx_err = index_add(sandbox_ip)
     if idx_err then
-        -- Best-effort: data is in store but index is stale. Surface it.
         ngx.log(ngx.ERR, "policy index_add failed for ", sandbox_ip, ": ", idx_err)
+        return nil, idx_err, 503
     end
+    -- Memory pressure must not evict another sandbox's policy or revision fence.
+    local set_ok, set_err = shared():safe_set(sandbox_ip, encoded)
+    if not set_ok then return nil, "shared_dict set: " .. tostring(set_err), 503 end
     return true, nil
 end
 
@@ -395,6 +412,7 @@ function _M.delete(sandbox_ip)
     local _, idx_err = index_remove(sandbox_ip)
     if idx_err then
         ngx.log(ngx.ERR, "policy index_remove failed for ", sandbox_ip, ": ", idx_err)
+        return nil, idx_err, 503
     end
     return true, nil
 end
@@ -425,7 +443,7 @@ end
 -- Used by GET /admin/v1/policies and /admin/v1/dump.
 function _M.dump_all()
     local out = {}
-    for _, ip in ipairs(read_index()) do
+    for _, ip in ipairs(assert(read_index())) do
         local p, err = _M.get(ip)
         if p then
             out[ip] = p
@@ -438,27 +456,7 @@ end
 
 -- count() -> integer (number of policies in index)
 function _M.count()
-    return #read_index()
-end
-
--- bulk_load(policies_map) -> (n_loaded, errors_table)
--- Used by bootstrap on startup. Best-effort: bad entries are skipped
--- with warnings; good entries are loaded.
-function _M.bulk_load(policies_map)
-    if type(policies_map) ~= "table" then
-        return 0, { "policies must be an object" }
-    end
-    local n = 0
-    local errs = {}
-    for ip, p in pairs(policies_map) do
-        local ok, err = _M.put(ip, p)
-        if ok then
-            n = n + 1
-        else
-            table.insert(errs, ip .. ": " .. (err or "?"))
-        end
-    end
-    return n, errs
+    return #assert(read_index())
 end
 
 return _M

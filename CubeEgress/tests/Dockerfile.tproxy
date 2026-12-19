@@ -1,0 +1,9 @@
+ARG EGRESS_IMAGE
+FROM ${EGRESS_IMAGE}
+
+# Test-only dependencies. The running fixture has no external network.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    iproute2 iptables python3 && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /test
+ENTRYPOINT ["bash", "/test/tproxy.sh"]

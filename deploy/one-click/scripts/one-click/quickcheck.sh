@@ -311,7 +311,7 @@ quickcheck_main() {
   local MASTER_ADDR
   MASTER_ADDR="$(resolve_control_plane_cubemaster_addr)"
   local CUBELET_EGRESS_DUMP_URL="${CUBELET_EGRESS_DUMP_URL:-http://127.0.0.1:9998/v1/policies/dump}"
-  local CUBE_EGRESS_ADMIN_HEALTH_URL="${CUBE_EGRESS_ADMIN_HEALTH_URL:-http://127.0.0.1:${CUBE_EGRESS_ADMIN_PORT:-9091}/admin/v1/health}"
+  local CUBE_EGRESS_ADMIN_HEALTH_URL="${CUBE_EGRESS_ADMIN_HEALTH_URL:-http://127.0.0.1:${CUBE_EGRESS_ADMIN_PORT:-9091}/admin/v1/ready}"
   local CUBE_API_HEALTH_ADDR="${CUBE_API_HEALTH_ADDR:-127.0.0.1:3000}"
   local CUBE_OPS_HEALTH_ADDR="${CUBE_OPS_HEALTH_ADDR:-127.0.0.1:3010}"
   local ROLE
@@ -356,7 +356,7 @@ quickcheck_main() {
   echo "[quickcheck] role=${ROLE}"
   echo "[quickcheck] cubemaster=${MASTER_ADDR}"
   echo "[quickcheck] cubelet-egress-dump=${CUBELET_EGRESS_DUMP_URL}"
-  echo "[quickcheck] cube-egress-health=${CUBE_EGRESS_ADMIN_HEALTH_URL}"
+  echo "[quickcheck] cube-egress-readiness=${CUBE_EGRESS_ADMIN_HEALTH_URL}"
   if [[ "${ROLE}" == "compute" ]]; then
     echo "[quickcheck] cubeops=${OPS_ADDR}"
   fi

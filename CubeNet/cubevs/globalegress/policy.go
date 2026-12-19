@@ -92,6 +92,14 @@ func ValidateDenyTarget(raw string) (string, error) {
 // ParseAllowTarget validates an IPv4 CIDR or a port-scoped IPv4 target
 // ("<ipv4>[/32]:<port>:tcp|udp" or "<ipv4>[/32]:icmp").
 func ParseAllowTarget(raw string) (ParsedAllowTarget, error) {
+	target, err := parseAllowTarget(raw)
+	if target.PrefixLen == 32 && target.IP == [4]byte{} {
+		return ParsedAllowTarget{}, fmt.Errorf("%w: 0.0.0.0 is reserved for L7 steering", ErrValidation)
+	}
+	return target, err
+}
+
+func parseAllowTarget(raw string) (ParsedAllowTarget, error) {
 	t := strings.TrimSpace(raw)
 	if t == "" {
 		return ParsedAllowTarget{}, fmt.Errorf("%w: empty target", ErrValidation)

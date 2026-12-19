@@ -1,0 +1,57 @@
+From: CubeSandbox <cubesandbox@tencent.com>
+Subject: [PATCH] nginx stream: support TPROXY listeners via `transparent` listen option
+
+Extends the `transparent` listen keyword (introduced for HTTP listeners in
+0001-nginx-support-TPROXY-listeners-via-transparent-liste.patch) to the
+`stream` module so a stream server can accept TPROXY-redirected TLS flows
+and observe the original destination address/port via `$server_addr` /
+`$server_port`.
+
+---
+ bundle/nginx-1.29.2/src/stream/ngx_stream.c             | 1 +
+ bundle/nginx-1.29.2/src/stream/ngx_stream.h             | 1 +
+ bundle/nginx-1.29.2/src/stream/ngx_stream_core_module.c | 7 +++++++
+ 3 files changed, 9 insertions(+)
+
+diff --git a/bundle/nginx-1.29.2/src/stream/ngx_stream.c b/bundle/nginx-1.29.2/src/stream/ngx_stream.c
+index 1111111..2222222 100644
+--- a/bundle/nginx-1.29.2/src/stream/ngx_stream.c
++++ b/bundle/nginx-1.29.2/src/stream/ngx_stream.c
+@@ -1045,6 +1045,7 @@ ngx_stream_add_listening(ngx_conf_t *cf, ngx_stream_conf_addr_t *addr)
+     ls->reuseport = addr->opt.reuseport;
+ #endif
+ 
++    ls->transparent = addr->opt.transparent;
+     ls->wildcard = addr->opt.wildcard;
+ 
+     return ls;
+diff --git a/bundle/nginx-1.29.2/src/stream/ngx_stream.h b/bundle/nginx-1.29.2/src/stream/ngx_stream.h
+index 1111111..2222222 100644
+--- a/bundle/nginx-1.29.2/src/stream/ngx_stream.h
++++ b/bundle/nginx-1.29.2/src/stream/ngx_stream.h
+@@ -55,6 +55,7 @@ typedef struct {
+ #endif
+     unsigned                       deferred_accept:1;
+     unsigned                       reuseport:1;
++    unsigned                       transparent:1;
+     unsigned                       so_keepalive:2;
+     unsigned                       proxy_protocol:1;
+ 
+diff --git a/bundle/nginx-1.29.2/src/stream/ngx_stream_core_module.c b/bundle/nginx-1.29.2/src/stream/ngx_stream_core_module.c
+index 1111111..2222222 100644
+--- a/bundle/nginx-1.29.2/src/stream/ngx_stream_core_module.c
++++ b/bundle/nginx-1.29.2/src/stream/ngx_stream_core_module.c
+@@ -1113,6 +1113,13 @@ ngx_stream_core_listen(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
+ #endif
+         }
+ 
++        if (ngx_strcmp(value[i].data, "transparent") == 0) {
++            lsopt.transparent = 1;
++            lsopt.set = 1;
++            lsopt.bind = 1;
++            continue;
++        }
++
+         if (ngx_strncmp(value[i].data, "so_keepalive=", 13) == 0) {
+ 
+             if (ngx_strcmp(&value[i].data[13], "on") == 0) {

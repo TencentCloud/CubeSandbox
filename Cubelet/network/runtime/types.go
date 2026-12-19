@@ -141,9 +141,9 @@ type EgressRule struct {
 // Port and Scheme together control which TCP port CubeEgress intercepts on the
 // sandbox side. When both are omitted the rule applies to the default set
 // {80/http, 443/https}. When Port is set, Scheme MUST also be set to "http" or
-// "https" — every rule for the same (host, port) tuple must agree on the
-// scheme, because iptables can only steer a single tuple to one TPROXY
-// listener.
+// "https". All grants and rules on a given port must agree on its scheme
+// across the sandbox. An IP Host requires explicit "http". SNI accepts
+// domains and wildcards only and cannot be used with explicit "http".
 type EgressRuleMatch struct {
 	SNI    *string  `json:"sni,omitempty"`
 	Host   *string  `json:"host,omitempty"`

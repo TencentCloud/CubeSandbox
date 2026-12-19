@@ -150,34 +150,6 @@ func TestTAPMetadataLifecycleContinuesWithoutMetricsMap(t *testing.T) {
 	}
 }
 
-func TestDeleteTAPDevicePolicyMapsDropsDNSTrackRateLimit(t *testing.T) {
-	const ifindex = uint32(77)
-	pinPolicyMaps(t, ifindex)
-	pinTAPMetadataMapsWithoutMetrics(t)
-	if err := setDNSTrackRateLimit(ifindex); err != nil {
-		t.Fatalf("install rate limit: %v", err)
-	}
-
-	if err := DeleteTAPDevicePolicyMaps(ifindex); err != nil {
-		t.Fatalf("DeleteTAPDevicePolicyMaps: %v", err)
-	}
-	m, err := loadPinnedMap(MapNameDNSTrackRL)
-	if err != nil {
-		t.Fatalf("load %s: %v", MapNameDNSTrackRL, err)
-	}
-	defer m.Close()
-	var state dnsTrackRLState
-	key := ifindex
-	err = m.Lookup(&key, &state)
-	if !errors.Is(err, ebpf.ErrKeyNotExist) {
-		t.Fatalf("rate-limit entry after destroy: %v, want ErrKeyNotExist", err)
-	}
-
-	if err := DeleteTAPDevicePolicyMaps(ifindex); err != nil {
-		t.Fatalf("second DeleteTAPDevicePolicyMaps: %v", err)
-	}
-}
-
 func TestDeleteTAPDeviceMetadataMetricsLifecycle(t *testing.T) {
 	t.Run("removes metrics for matching owner", func(t *testing.T) {
 		mountBpffs(t)
@@ -351,9 +323,9 @@ func (m *fakeMvmMetadataMap) Update(key, value any, _ ebpf.MapUpdateFlags) error
 func TestBumpMvmVersionIncrementsAndPreservesFields(t *testing.T) {
 	const ifindex = uint32(42)
 	orig := mvmMetadata{
-		Version:        5,
-		IP:             0x0a000002,
-		DNSPolicyFlags: 3,
+		Version:       5,
+		IP:            0x0a000002,
+		PolicyVersion: 9,
 	}
 	orig.UUID[0] = 'a'
 	orig.Reserved[0] = 0x7f
@@ -366,9 +338,9 @@ func TestBumpMvmVersionIncrementsAndPreservesFields(t *testing.T) {
 	if got.Version != 6 {
 		t.Fatalf("version = %d, want 6 (map RMW +1, immune to a reset counter)", got.Version)
 	}
-	if got.IP != orig.IP || got.DNSPolicyFlags != orig.DNSPolicyFlags ||
+	if got.IP != orig.IP || got.PolicyVersion != orig.PolicyVersion ||
 		got.UUID != orig.UUID || got.Reserved != orig.Reserved {
-		t.Fatal("bump must preserve IP/UUID/DNSPolicyFlags/Reserved")
+		t.Fatal("bump must preserve IP/UUID/PolicyVersion/Reserved")
 	}
 }
 
@@ -376,5 +348,31 @@ func TestBumpMvmVersionMissingEntry(t *testing.T) {
 	m := &fakeMvmMetadataMap{entries: map[uint32]mvmMetadata{}}
 	if err := bumpMvmVersion(m, 99); !errors.Is(err, ebpf.ErrKeyNotExist) {
 		t.Fatalf("err = %v, want ErrKeyNotExist", err)
+	}
+}
+
+func TestRollbackAndPolicyReplayPreserveBothGenerations(t *testing.T) {
+	const ifindex, count = 42, 100
+	m := &fakeMvmMetadataMap{entries: map[uint32]mvmMetadata{ifindex: {}}}
+	done := make(chan error, 1)
+	go func() {
+		for i := 0; i < count; i++ {
+			if err := bumpMvmVersion(m, ifindex); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	for i := 0; i < count; i++ {
+		if err := updateGeneration(m, ifindex, func(meta *mvmMetadata) { meta.PolicyVersion++ }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got := m.entries[ifindex]; got.Version != count || got.PolicyVersion != count {
+		t.Fatalf("lost generation: rollback=%d policy=%d", got.Version, got.PolicyVersion)
 	}
 }

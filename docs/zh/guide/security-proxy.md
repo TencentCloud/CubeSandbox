@@ -12,20 +12,19 @@ CubeVS 会在沙箱策略（含 `operator_allow_out`、沙箱 `allow_out` 和 Cu
 
 下文示例假设目标未被 `global_deny_out` 拦截，且沙箱能访问 DNS 服务器。当沙箱策略包含域名或 L7 域名规则时，Cubelet 会将沙箱实际生效的 IPv4 DNS（平台默认或显式自定义）追加到沙箱级 `allow_out_v3` 的 TCP/UDP 53；节点启用全局黑名单时，请确保 `global_deny_out` 不覆盖节点必需访问的 DNS 服务器。
 
-代理提供三类核心能力，全部由"创建沙箱时携带的同一份规则列表"驱动：
+域名透传可用 `allow_out`，需要以下控制时使用 `rules`：
 
 - **域名过滤** —— 按 SNI / Host / 方法 / scheme / 路径放行或拒绝
 - **凭证注入** —— 自动追加固定 header（典型场景是
   `Authorization: Bearer …`），密钥不进沙箱
-- **访问审计** —— 将代理决策和 TLS 握手失败事件记录到主机本地的 JSONL 审计日志
+- **访问审计** —— 将明文 HTTP 和经 MITM 检查的 HTTPS 请求决策、MITM 证书签发失败事件记录到主机本地的 JSONL 审计日志
 
 上游 `proxy_read_timeout` / `proxy_send_timeout` 为 2h（与 CubeProxy
 同量级）。`proxy_connect_timeout` 仍是 10s。
 
-出方向 WebSocket 连接（`ws://` 和 `wss://`）使用 HTTP 和 HTTPS
-listener。代理对初始 HTTP 握手应用 L7 规则，升级成功后转发 WebSocket
-帧。其他协议的 `Upgrade` 请求头不会转发。两小时超时限制的是相邻读写
-操作之间的空闲时间，而不是连接总时长。
+对于需要检查的 `ws://` 和 `wss://`，代理只对初始 HTTP 握手应用 L7 规则，
+升级成功后转发 WebSocket 帧。HTTPS 透传时，WSS 初始握手的 HTTP 请求头也保持加密。
+两小时超时限制的是相邻读写操作之间的空闲时间，而非总连接时长。
 
 过滤其他升级请求头依赖上游遵守 HTTP 升级协商规则。如果客户端发送了
 `Upgrade` 请求头，而上游未经协商就返回 `101 Switching Protocols`，
@@ -33,44 +32,27 @@ nginx 仍可能切换为隧道。切换后的流量不会再经过 L7 规则检�
 
 ## 拦截链路
 
-CubeEgress 是一个 host-network 容器，在面向沙箱的 IP 上 bind 两个
-TPROXY listener —— 8080 上的 HTTP listener 和 8443 上的 HTTPS
-listener。哪些流量进哪个 listener，由每条规则声明的 port/scheme
-映射决定（见[自定义 L7 端口](#自定义-l7-端口)），而不再绑定固定的
-目的端口：
+CubeVS 将[选中的 TCP 连接](./network-policy.md#哪些流量会进入-cubeegress)牵引到两个 TPROXY 监听器之一：
 
-```
-sandbox ──→ cube-dev (主机网卡)
-              │
-              ├─ eBPF (mvmtap) 按 allow_out_v3 里的 (host, port)→scheme
-              │     映射,在出方向 SYN 上打 skb->mark (HTTP 或 HTTPS)
-              │
-              ├─ iptables mangle/PREROUTING -m mark -j TPROXY
-              │     HTTP mark  → 192.168.0.1:8080  (HTTP)
-              │     HTTPS mark → 192.168.0.1:8443  (HTTPS)
-              │
-              ▼
-        CubeEgress (OpenResty + lua)
-              │
-              ├─ ssl_certificate_by_lua → 按客户端 SNI 现场签发
-              │                            一张 leaf 证书,签名链根
-              │                            是 CubeEgress 的 root CA
-              │                            (在模板构建时已被烘进
-              │                            沙箱 rootfs 的系统 CA)
-              │
-              ├─ access_by_lua → 匹配 L7 规则,放行 / 拒绝 / 注入
-              │
-              └─ proxy_pass → 原始目的 IP (依赖 IP_TRANSPARENT 保留)
-```
+- **HTTP `:8080`**：检查 Host 头并执行选中的策略。
+- **HTTPS `:8443`**：stream 监听器预读 ClientHello SNI，不终止 TLS。
+  由域名授权或沙箱 IP 策略放行时，代理原样透传加密字节，保留上游证书和 mTLS。
+  由 `rules` 管辖时转至 `127.0.0.1:18443` 做 MITM。仅此内部链路使用
+  PROXY 协议传递沙箱地址和原目的地址。切勿对外暴露此监听器。
+  客户端必须信任 CubeEgress CA。代理在执行 HTTP 规则和注入请求头前校验 `Host == SNI`。
 
-由于 leaf 证书的链路能被沙箱系统 CA 信任，工作负载的 TLS 客户端
-看不到这次 MITM，代理也就能合法读写请求/响应。
+CubeEgress 连接原目的 IPv4 地址和端口，不自行解析域名。HTTP `Host` 和透传 SNI
+不能证明目标归属于该域名。HTTPS MITM 按原始 SNI 校验上游证书。
+
+**自定义 TCP 协议必须使用对目标地址未牵引的端口。** IP 放行不会跳过监听器。
+两个监听器都要等客户端先发数据，因此服务端先发数据的协议可能超时，不会自动转为纯 TCP 透传。
 
 ## 域名过滤
 
-每条规则有一个 `match`（描述命中条件）和一个 `action`（描述命中后
-做什么）。**先到先得**：第一条命中的规则决定结果；任何规则都不
-命中的请求被默认拒绝。
+域名放行项和 `rules` 中更具体的匹配优先，同级时由 `rules` 决定。
+此时按配置顺序取第一条完整匹配，明确拒绝或无完整匹配均不回退。
+IP 回退和缺少 SNI 时的处理见[域名放行与规则重叠](./network-policy.md#域名放行与规则重叠)，
+已有透传连接的撤销见[策略更新](./network-policy.md#已经建立的连接会怎样)。
 
 ```python
 from cubesandbox import Sandbox, Rule, Match, Action
@@ -102,7 +84,7 @@ with Sandbox.create(network={"rules": rules}) as sb:
 | `scheme` | `"http"` / `"https"` | 大小写不敏感。与 `port` 的搭配语义见[自定义 L7 端口](#自定义-l7-端口)。 |
 | `port` | int | 要拦截的目的 TCP 端口，`1`–`65535`。必须与 `scheme` 同时设置；见[自定义 L7 端口](#自定义-l7-端口)。 |
 | `sni` | string | TLS ClientHello 的 SNI；以 `*.` 开头时表示"任意子域"——`*.example.com` 同时命中 `www.example.com` 和 `foo.bar.example.com`，但**不**命中 apex |
-| `host` | string | 匹配 HTTP `Host:` 头（自动去除端口部分）；语义与 `sni` 相同 —— 支持精确匹配，或以 `*.` 开头的子域通配（大小写不敏感）|
+| `host` | string | 匹配 HTTP `Host:` 头（自动去除端口）；通配语义与 `sni` 相同 |
 | `method` | 方法列表 | 列表内 OR 关系（`["GET", "POST"]`） |
 | `path` | string | 匹配 `ngx.var.uri`；默认精确匹配，或以单个 `*` 结尾的前缀匹配（如 `/v1/*` 同时命中 `/v1/chat` 和 `/v1/embeddings`） |
 
@@ -117,7 +99,7 @@ with Sandbox.create(network={"rules": rules}) as sb:
 | --- | --- | --- |
 | 省略 | 省略 | `{80/http, 443/https}` —— 默认集合（向后兼容） |
 | 省略 | `"http"` / `"https"` | 仅该 scheme 的默认端口（`http` → 80，`https` → 443） |
-| 设置 | 设置 | 精确的 `(host, port, scheme)` 组合 —— 例如 `tcp/8443` 上的 API |
+| 设置 | `"http"` / `"https"` | 仅拦截指定的 `(port, scheme)`，例如 `tcp/8443` 上的 HTTPS API |
 | 设置 | 省略 | 非法 —— `port` 必须搭配 `scheme` |
 
 ```python
@@ -150,47 +132,27 @@ with Sandbox.create(network={"rules": rules}) as sb:
     sb.commands.run("curl -s https://public.example/")  # → 被代理
 ```
 
-约束（SDK 客户端先校验，服务端再校验一次）：
-
-- `port` 必须在 `[1, 65535]`；`scheme` 必须是 `http` 或
-  `https`（大小写不敏感）。
-- L7 规则的 host 必须是域名或单个 IP —— 不支持子网 CIDR（子网
-  无法出现在 HTTP `Host:` 头或 TLS SNI 里）。
-- 共享同一个 `(host, port)` 的所有规则必须对 `scheme` 达成一致；
-  冲突的 policy 会被整体拒绝。
-- 每个 host 最多 8 个不同的 `(port, scheme)` 组合。
-
-任何规则都没有覆盖的端口，仍回落到 L3/L4 的 `allow_out` /
-`deny_out` 策略，不会进入 CubeEgress。
+同一沙箱内共享 TCP 端口的规则和域名放行项必须使用同一 scheme，即使目的地址不同。
+IP `host` 必须显式指定 `scheme=http`；`sni` 不能是 IP，也不能用于 HTTP。
+仅 `allow_out` 中的域名要求 deny-all，单独配置 `rules` 不要求。
+详见[配置语法](./network-policy.md#配置语法)和[数量上限](./network-policy.md#数量上限)。
 
 省略 `port` 对 allow 和 deny 规则的含义不同。**allow** 规则省略
-`port` 时会收窄到默认集合 `{80/http, 443/https}` —— 这是
-fail-closed 的选择，即自定义端口的流量只有被规则显式点名才会进
-代理。**deny** 规则省略 `port` 时则在该 host 内与端口无关 ——
-无论哪个端口进来的被拦截流量都会命中。这样可防止"较宽的 host
-deny 被较窄的自定义端口 allow 绕过"：例如 `deny
+`port` 时只匹配对应 scheme 的默认端口。**deny** 规则省略 `port` 时，
+还可匹配该主机上由其他规则或域名放行项牵引的端口，仍受显式 `scheme`
+限制，本身不会额外牵引这些端口。例如 `deny
 host="*.example.com"` 与 `allow host="api.example.com", port=8443,
 scheme="https"` 同时存在时，deny 仍会命中
 `api.example.com:8443`，最终结果由规则顺序（先命中先生效）决定。
 若想放行这个例外，把更具体的 allow 规则放在前面。
 
-同一个域名可以同时出现在 L3/L4 的 `allow_out` 列表和某条 L7
-`rule` 里，此时两者**并存**：该域名学到的 IP 会同时得到一条纯
-`/32` 任意端口放行条目（让非 rule 端口保留普通的 L3/L4 SNAT 访
-问）**和**每个 rule 端口一条 L7 `(ip, port)` 条目（让这些端口被
-送进 CubeEgress 代理）。更精确的 `(ip, port)` 匹配对 rule 端口生
-效，`/32` 兜底其余端口。换句话说，给一个已在 `allow_out` 里的域
-名再加 L7 rule，**不会**移除它原有的纯 L3 放行 —— 只是在 rule 的
-端口上叠加了 L7 拦截。
-
 ::: tip 单层 vs 多层子域
 `*.example.com` 不区分子域层数，**所有**结尾命中的子域都算。
-若想只放行单层子域（如 `www`、`api`），需要为不希望放过的嵌套
-子域**单独**追加 `host="…"` 的 deny 规则。
+若只想放行 `www.example.com` 和 `api.example.com`，请直接列出
+这两个域名，不要使用 `*.example.com`。
 :::
 
-deny 命中时 CubeEgress 直接返回 HTTP 403，不连接上游。沙箱可能已经
-通过 DNS 解析了目标域名。
+在 HTTP 阶段拒绝会返回 403；在 stream 阶段拒绝则直接断开连接，不会返回 HTTP 响应。
 
 ## 凭证注入
 
@@ -237,31 +199,23 @@ inject 路径的核心价值在于"密钥留在运维侧"：它存在于规则�
 
 ### 安全提醒
 
-HTTP 凭证注入是有风险的，应该只在受控的内网环境使用。除非必要，
-都应该使用 HTTPS。
-
-明文 HTTP 无法验证对端身份。规则按 `Host` 匹配成功后，凭证会随
-请求发往当时解析出的目的 IP。
-
-典型场景：沙箱创建时 `allow_internet_access=true`，并为
-`example.com` 配置了凭证注入。攻击者如果能控制解析该域名的 DNS
-服务器，就可以把 `example.com` 解析到自己的 IP，从而把注入的凭证
-发往被控制的服务器。这不是 CubeSandbox 本身的问题，而是明文 HTTP
-无法认证对端。
+明文 HTTP 无法验证对端身份。沙箱可以独立选择目的 IP 和 `Host`。
+即使 `Host` 精确匹配可信域名，CubeEgress 也会把注入的凭证发往沙箱选择的原始目的 IP，
+不检查该地址是否属于这个域名。HTTPS 透传不注入请求头。
 
 ::: warning 优先使用 HTTPS
-为 inject 规则显式指定 `scheme="https"`。只有上游服务位于你完全
-掌控的内网时，才使用 `scheme="http"`。省略 `scheme` 会同时匹配
-HTTP 和 HTTPS，HTTP 一侧同样会注入凭证。
+为注入规则显式指定 `scheme="https"` 和可信的精确域名，让代理校验上游证书。
+省略 `scheme` 时规则也可能向明文 HTTP 请求注入凭证。只有通过独立网络控制
+将实际可达的目的地址限制在可信服务范围内时，才考虑使用明文 HTTP 注入。
 :::
 
 ## 访问审计
 
-经过代理的请求按规则上的 `action.audit` 字段使用以下三种审计级别之一：
+逐请求审计只覆盖明文 HTTP 和经 MITM 检查的 HTTPS。HTTPS 透传和 stream 阶段的拒绝不会产生 `http_request` 记录。排查 stream 拒绝时请查看 nginx 错误日志。规则的 `action.audit` 接受以下三个值：
 
 | 级别 | 落盘内容 |
 | --- | --- |
-| `none` | 不记录 |
+| `none` | 接受该值，但当前仍记录请求元数据 |
 | `metadata`（默认） | 请求 ID、沙箱 ID/IP、目的 IP/端口、HTTP 方法/主机/路径/状态及收发字节、TLS SNI/版本/加密套件、命中规则及决策、耗时（微秒）、脱敏请求头 |
 | `full` | 预留 —— 当前等同 `metadata`，未来用于完整请求/响应 body 抓取 |
 
@@ -270,7 +224,7 @@ HTTP 和 HTTPS，HTTP 一侧同样会注入凭证。
 仍使用沙箱 IP。升级 Cubelet 后，已有策略会在下次推送或 CubeEgress
 启动引导时使用新的 ID。
 
-日志在主机 `/data/log/cube-egress/access.jsonl`，每行一条 JSON：
+日志在主机 `/data/log/cube-egress/access.jsonl`，每行一条事件：
 
 ```json
 {
@@ -315,12 +269,8 @@ HTTP 和 HTTPS，HTTP 一侧同样会注入凭证。
 
 同一日志文件还落两类事件，schema 略有不同：
 
-- **`security_event`** —— default-deny 拒绝、规则畸形短路、
-  host/SNI 不一致、inject 触发等。会带规则名 + `reason` 字段
-  描述哪个守卫触发了。
-- **`tls_handshake`** —— TLS 握手本身失败时（leaf 签发失败、
-  客户端中途断开等）发出，此时还没有 HTTP 报文。用于把"TLS 没握上"
-  和"请求被解密后被拒"区分开。
+- **`security_event`** —— 用 `reason` 记录 Host/SNI 不一致、请求头注入失败或上游连接失败等事件的原因。
+- **`tls_handshake`** —— 仅在 MITM 证书签发失败时发出，不覆盖客户端中途断开等其他握手失败。
 
 ::: warning 密钥被脱敏
 inject 的 `secret` 值在写入任何日志路径前都会被剥除。审计日志
@@ -394,14 +344,11 @@ SDK 命令使用 envd 单独初始化的环境，具体生命周期见下文。
 
 - **`cube-dev` 内部流量** —— 沙箱到沙箱、沙箱到集群内服务（Cube
   API 等）不进 TPROXY 链路，不受规则约束。
-- **没有被 L7 规则覆盖的 TCP/UDP** —— TPROXY 链路只重定向被 L7
-  规则标记的流量：默认的 `{80/http, 443/https}` 集合，加上规则
-  声明的任意自定义 `(port, scheme)`。直连任何规则都没覆盖的端口
-  的 TCP，仍受 CubeNet 数据面的 L3/L4 `allow_out` / `deny_out`
-  策略约束，但 CubeEgress 看不到。
-- **没烘 CA 的模板** —— 如果模板用 `--with-cube-ca=false` 创建，
-  沙箱里的 TLS 客户端**不**信任 CubeEgress 签的 leaf 证书，
-  HTTPS 在规则评估之前就会因 self-signed cert 报错。
+- **未牵引流量** —— UDP、ICMP 和未命中牵引的 TCP 遵循 CubeVS 直连策略。
+  仅放行域名不会开放 QUIC 所用的 UDP/443。
+
+透传仍经过 CubeEgress，但不需要信任其 CA。关闭模板 CA 预置不会跳过 MITM；
+客户端若不信任代理 CA，需要检查的 TLS 握手就会失败。
 
 代理本身的部署（systemd 单元、CA 引导、iptables oneshot 服务）见
 [`deploy/one-click`](https://github.com/tencentcloud/CubeSandbox/tree/master/deploy/one-click)
@@ -418,16 +365,17 @@ SDK 命令使用 envd 单独初始化的环境，具体生命周期见下文。
 
 ### lua 文件布局
 
-数据面按 nginx phase 拆成 `CubeEgress/lua/` 下的多个文件：
+数据面按职责拆成 `CubeEgress/lua/` 下的多个模块：
 
 | 文件 | Phase | 作用 |
 | --- | --- | --- |
 | `cert_signer.lua` | `ssl_certificate_by_lua` | 按 SNI 现场签发 leaf 证书 |
-| `bootstrap.lua` | `init_worker_by_lua`（仅 worker 0）| 启动时从 Cubelet 内置 network runtime 拉初始策略 |
-| `access_phase.lua` | `access_by_lua` | 每个请求做 match → action → inject 决策 |
-| `policy.lua` | （模块）| 内存中的策略表，由 `admin.lua` 和 `bootstrap.lua` 写入 |
+| `init_worker_phase.lua` / `bootstrap.lua` | `init_worker_by_lua`（worker 0）| 启动时从 Cubelet 内置 network runtime 拉取沙箱初始策略 |
+| `access_phase.lua` | `access_by_lua`（`:8080` / `:18443`）| HTTP 策略、MITM 的 `Host == SNI` 校验、注入及按原目的地址转发 |
+| `stream_phase.lua` | `preread_by_lua` / `log_by_lua`（`:8443`）| HTTPS 按 SNI 分流、透传连接跟踪和本地策略同步 |
+| `policy.lua` / `port_scheme.lua` | （模块）| 内存策略存储（`http`/`stream` 独立 shared dict）与 `(port, scheme)` 匹配 |
 | `admin.lua` | `:9091` 上的 `content_by_lua`（默认；`CUBE_EGRESS_ADMIN_PORT`） | 策略 CRUD admin API |
-| `audit.lua` | `log_by_lua` | 落 JSONL 审计日志 |
+| `audit.lua` | `log_by_lua` / `ssl_certificate_by_lua` | 落 JSONL 请求审计与 TLS 握手事件日志 |
 | `redactor.lua` | （helper）| 把敏感数据从用户可见路径里抹掉 |
 
 `nginx.conf` 在每个 phase block 里通过 `require("…")` 调它们；
@@ -493,7 +441,7 @@ function _M.inspect()
         for _, pat in ipairs(FORBIDDEN_PATTERNS) do
             if string.find(string.lower(content), pat, 1, true) then
                 ngx.log(ngx.WARN, "prompt filter rejected: pattern=", pat,
-                                  " sandbox=", ngx.var.remote_addr)
+                                  " sandbox=", ngx.var.cube_client)
                 -- 复用 audit 模块,让这次拒绝跟普通 deny 一样落到
                 -- access.jsonl
                 local audit = require("audit")
@@ -516,7 +464,7 @@ HTTPS server 块已经有
 
 ```nginx
 server {
-    listen 192.168.0.1:8443 ssl transparent reuseport;
+    listen 127.0.0.1:18443 ssl proxy_protocol;
     # ...
 
     location / {
@@ -561,7 +509,7 @@ sudo docker exec cube-egress nginx -s reload
 | `ngx.ctx.cube_decision` | access_phase 留下的决策结构：`rule_name`、`allow`、`audit_level`、`inject_count` | 按命中规则分支 |
 | `ngx.var.ssl_server_name` | 握手时记下的原始 SNI | 身份锁定路由 |
 | `ngx.var.cube_audit_host` | 匹配 host（SNI > Host header > dst IP）| 端点查找 |
-| `ngx.var.remote_addr` | 沙箱 IP —— policy_store 的主键 | 按沙箱维度做状态 |
+| `ngx.var.cube_client` | 来自透明套接字或内部 PROXY 头的沙箱 IP | 沙箱维度的状态 |
 | `lua_shared_dict policy_store` | 当前生效的 policy 表 | 运行时读规则，例如把扩展字段塞进 rule body 里读出来 |
 | `lua_shared_dict cert_cache` | leaf 证书缓存 | TLS 元信息 |
 | `audit.write_security_event(reason, decision)` | 写一行 `security_event` JSONL | 让你的拒绝出现在审计里 |

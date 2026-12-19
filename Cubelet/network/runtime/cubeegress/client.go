@@ -7,6 +7,7 @@ package cubeegress
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -56,7 +57,7 @@ func IsNotFound(err error) bool {
 
 // Client speaks the subset of CubeEgress's /admin/v1 we need:
 // PUT /policies/<ip> (full replace), DELETE /policies/<ip>, and
-// GET /policies/<ip> for delete verification.
+// GET /policies/<ip> for checking both proxy subsystems and verifying deletes.
 //
 // Loopback only: by convention adminURL is http://127.0.0.1:9091, so
 // this connects over a localhost TCP socket. No keepalive pool is
@@ -104,11 +105,6 @@ type SandboxID string
 // failures / 5xx (the maintenance loop retries those).
 //
 // policy_id uses sandboxID because sandbox IPs can be reused.
-//
-// When in has no rules, PutPolicy returns nil without making a call —
-// CubeEgress would reject an empty rules array and there's nothing
-// useful to install. The caller should treat the absence of rules as
-// "no L7 policy for this sandbox", not as a failure.
 func (c *Client) PutPolicy(ctx context.Context, sandboxIP string, sandboxID SandboxID, in *PolicyInput) error {
 	if !c.Configured() {
 		return ErrNotConfigured
@@ -121,26 +117,44 @@ func (c *Client) PutPolicy(ctx context.Context, sandboxIP string, sandboxID Sand
 		return err
 	}
 	if body == nil {
-		// No rules to push. Symmetric with the dump endpoint, which
-		// also skips entries that have no rules — keeps the two paths
-		// telling the same story.
 		return nil
 	}
 	return c.do(ctx, http.MethodPut, "/admin/v1/policies/"+sandboxIP, body)
+}
+
+func (c *Client) GetPolicy(ctx context.Context, sandboxIP string) (PolicyStatus, error) {
+	var status PolicyStatus
+	if !c.Configured() {
+		return status, ErrNotConfigured
+	}
+	if err := validateSandboxIP(sandboxIP); err != nil {
+		return status, err
+	}
+	err := c.request(ctx, http.MethodGet, "/admin/v1/policies/"+sandboxIP, nil, &status)
+	return status, err
 }
 
 // DeletePolicy removes the policy for sandboxIP from CubeEgress.
 // CubeEgress's DELETE is idempotent (lua/policy.lua), so a 200 with a
 // nonexistent IP is normal — happens whenever a sandbox without rules
 // is released.
-func (c *Client) DeletePolicy(ctx context.Context, sandboxIP string) error {
+func (c *Client) DeletePolicy(ctx context.Context, sandboxIP string, version PolicyVersion) error {
 	if !c.Configured() {
 		return ErrNotConfigured
 	}
 	if err := validateSandboxIP(sandboxIP); err != nil {
 		return err
 	}
-	return c.do(ctx, http.MethodDelete, "/admin/v1/policies/"+sandboxIP, nil)
+	path := "/admin/v1/policies/" + sandboxIP
+	if version.PolicyID != "" {
+		// An unversioned legacy policy still has an owner. Keep that guard
+		// even when there is no numeric revision to send.
+		path += "?policy_id=" + url.QueryEscape(version.PolicyID)
+		if version.Revision != 0 {
+			path += fmt.Sprintf("&revision=%d", version.Revision)
+		}
+	}
+	return c.do(ctx, http.MethodDelete, path, nil)
 }
 
 // VerifyPolicyAbsent confirms that CubeEgress no longer has policy for
@@ -167,6 +181,10 @@ func (c *Client) VerifyPolicyAbsent(ctx context.Context, sandboxIP string) error
 // policy: 2xx success, 4xx permanent caller/configuration error, 5xx/transport
 // transient error.
 func (c *Client) do(ctx context.Context, method, path string, body []byte) error {
+	return c.request(ctx, method, path, body, nil)
+}
+
+func (c *Client) request(ctx context.Context, method, path string, body []byte, status *PolicyStatus) error {
 	if c.timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, c.timeout)
@@ -189,6 +207,11 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte) error
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if status != nil {
+			if err := json.NewDecoder(resp.Body).Decode(status); err != nil {
+				return fmt.Errorf("cubeegress: decode policy status: %w", err)
+			}
+		}
 		// Drain so the HTTP/1.1 connection can be reused.
 		_, _ = io.Copy(io.Discard, resp.Body)
 		return nil

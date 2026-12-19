@@ -4,35 +4,15 @@
 --   1. Build the request context from ngx.var (sandbox_ip, sni, host,
 --      method, path, dst_ip, scheme).
 --   2. Look up the policy for the sandbox source IP.
---   3. Walk policy.rules in order, first-match-wins.
---   4. On allow: enforce gates G1 (scheme is http or https) and
---      G4 (HTTPS: Host == SNI; HTTP: Host present), then for each
---      inject{header, secret, format} run
---      ngx.req.set_header. The secret value is embedded inline in the
---      policy entry — no external lookup —
---      so the only inject-failure shape left is "policy malformed at
---      decision time" (e.g. inj.secret is nil because a stale entry
---      was somehow loaded). That case drops just that one inject and
---      flags security_event.
+--   3. Select the governing policy set. For rules, walk in configuration
+--      order, first-match-wins. HTTPS MITM requests must stay in rules.
+--   4. For an allowed rule, recheck request identity before injecting
+--      headers. HTTPS passthrough never enters this HTTP handler.
 --   5. Stash the decision in ngx.ctx.cube_decision for audit.
 --   6. On deny, return 403 here without touching upstream.
 --
--- Gate ownership in this module:
---   G1 scheme valid     — checked here (ctx.scheme is "http" or "https")
---   G2 TLS handshake OK — implicit (request reached HTTP layer)
---   G3 SNI matches rule — by rule_matches() above (HTTPS only; HTTP has no SNI)
---   G4 Host == SNI      — checked here, before any inject
---                         (HTTPS: Host==SNI; HTTP: Host present)
---   G5 dst IP authentic — implicit via G6 (proxy_ssl_verify)
---   G6 upstream cert    — Pδ; nginx proxy_ssl_verify on (already in
---                         http {}-level config)
---   G7 method/path      — by rule_matches()
---   G8 policy authorise — implicit (we are inside the matched rule)
---
--- "any G1-G8 failure → drop inject; the request continues
--- based on action.allow". That is what we do: a G4 mismatch on an
--- otherwise allowed rule means we proxy the traffic upstream WITHOUT
--- the secret, and tag the decision as a security_event.
+-- HTTP requires Host. Inspected HTTPS also requires Host == SNI, with
+-- upstream certificate verification performed by nginx.
 --
 -- Match-field semantics (all optional; missing field → matches anything):
 --   sni             string (exact or leading "*." wildcard, case-insensitive)
@@ -67,54 +47,15 @@
 -- worker reaches "ready" before serving traffic. Dev/standalone
 -- deployments use "skipped" + admin API for policy installation.
 
-local policy = require "policy"
-local port_scheme = require "port_scheme"
-local metrics = require "metrics"
+local policy            = require "policy"
+local port_scheme       = require "port_scheme"
+local routing           = require "routing"
+local metrics           = require "metrics"
+local ipv4              = require "ipv4"
 
 local _M = {}
 
 -- ---------- helpers ----------
-
-local function lower(s)
-    if type(s) ~= "string" then return nil end
-    return string.lower(s)
-end
-
--- Strip an optional ":port" off an HTTP Host header for comparison.
-local function host_without_port(h)
-    if type(h) ~= "string" then return nil end
-    -- IPv6 hosts are bracketed; we don't support v6 anyway, but be
-    -- defensive: don't accidentally split inside brackets.
-    if string.sub(h, 1, 1) == "[" then return h end
-    local i = string.find(h, ":", 1, true)
-    if i then return string.sub(h, 1, i - 1) end
-    return h
-end
-
-local function suffix_match(s, suffix)
-    if not s or not suffix then return false end
-    local sl, fl = #s, #suffix
-    if fl > sl then return false end
-    return string.sub(s, sl - fl + 1) == suffix
-end
-
-local function domain_match(pattern, value)
-    pattern = lower(pattern)
-    value = lower(value)
-    if not pattern or not value or value == "" then return false end
-    -- Standalone "*" matches any non-empty identity, including IP literals.
-    -- One trailing dot is ignored so "*." is the same token. This is not the
-    -- leading "*." wildcard, which still excludes the apex.
-    local star = pattern
-    if string.sub(star, -1) == "." then star = string.sub(star, 1, -2) end
-    if star == "*" then return true end
-    -- Match cubevs DNS allow semantics: only leading "*." is a wildcard,
-    -- and it matches subdomains only, not the apex domain.
-    if string.sub(pattern, 1, 2) == "*." and #pattern > 2 then
-        return suffix_match(value, string.sub(pattern, 2))
-    end
-    return pattern == value
-end
 
 local function path_match(pattern, value)
     if type(pattern) ~= "string" or type(value) ~= "string" then return false end
@@ -139,10 +80,10 @@ local function rule_matches(m, ctx, is_allow)
     if type(m) ~= "table" then return false end
 
     if m.sni ~= nil then
-        if not domain_match(m.sni, ctx.sni) then return false end
+        if ctx.scheme == "http" or not routing.domain_match(m.sni, ctx.sni) then return false end
     end
     if m.host ~= nil then
-        if not domain_match(m.host, ctx.host) then return false end
+        if not routing.domain_match(routing.rule_host(m), ctx.host) then return false end
     end
     if m.method ~= nil then
         if type(m.method) ~= "table" then return false end
@@ -155,18 +96,7 @@ local function rule_matches(m, ctx, is_allow)
     if m.path ~= nil then
         if not path_match(m.path, ctx.path) then return false end
     end
-    -- Port and scheme form one semantic constraint whose meaning depends on
-    -- whether this rule allows or denies (see port_scheme.matches_deny).
-    local port_scheme_ok
-    if is_allow then
-        port_scheme_ok = port_scheme.matches(m.port, m.scheme, ctx.dst_port, ctx.scheme)
-    else
-        port_scheme_ok = port_scheme.matches_deny(m.port, m.scheme, ctx.dst_port, ctx.scheme)
-    end
-    if not port_scheme_ok then
-        return false
-    end
-    return true
+    return port_scheme.matches_rule(m, is_allow, ctx.dst_port, ctx.scheme)
 end
 
 -- ---------- injection ----------
@@ -197,47 +127,19 @@ local function render_inject(format, secret_value)
     return rendered
 end
 
--- Run G1-G4 gates that protect the inject path. Returns
---   true                      → all gates passed; safe to inject
---   false, "reason"           → drop ALL injects for this request
---   false, "reason", true     → drop ALL injects AND mark security_event
-local function inject_gates(ctx)
-    -- G1: scheme must be either "http" or "https". We now allow inject
-    -- on plain HTTP as well as HTTPS — operators may legitimately need
-    -- to inject credentials into plaintext traffic on trusted networks
-    -- (e.g. intra-cluster 80). Any other scheme value means something
-    -- unexpected (ngx.var.scheme is http for the :8080 server block and
-    -- https for :8443, so this branch is only hit on misconfig); drop
-    -- inject, but do not flag security_event.
-    if ctx.scheme ~= "http" and ctx.scheme ~= "https" then
-        return false, "g1_unsupported_scheme", false
+-- Admission and the final injection check share one predicate. Keep the
+-- existing request denial and injection audit reason codes distinct.
+local function identity_error(ctx)
+    if not ctx.host or ctx.host == "" then
+        return "missing_host", ctx.scheme == "https" and "g4_missing_sni_or_host" or "g4_missing_host"
     end
-    -- G4: HTTP Host must equal the SNI (HTTPS) or be present (HTTP).
-    --
-    --   HTTPS: SNI is what we used to pick the rule and what
-    --   proxy_ssl_name will send to the upstream. A mismatch means the
-    --   sandbox is trying to convince us "talk to host A's cert/SNI but
-    --   route the request as if Host=B" — exactly the request-smuggling
-    --   shape we want to block.
-    --
-    --   HTTP: there is no SNI, so the Host header is the only routing
-    --   identity. rule_matches() has already validated Host against the
-    --   rule's match constraint, so we only need to assert Host is
-    --   present — an empty Host on an otherwise-matched inject rule is
-    --   a misconfig / smuggling attempt and drops the inject.
     if ctx.scheme == "https" then
-        if not ctx.sni or not ctx.host then
-            return false, "g4_missing_sni_or_host", true
+        if not routing.same_https_identity(ctx.host, ctx.sni) then
+            return "host_sni_mismatch", ctx.sni and "g4_host_sni_mismatch" or "g4_missing_sni_or_host"
         end
-        if string.lower(ctx.sni) ~= string.lower(ctx.host) then
-            return false, "g4_host_sni_mismatch", true
-        end
-    else  -- ctx.scheme == "http"
-        if not ctx.host or ctx.host == "" then
-            return false, "g4_missing_host", true
-        end
+    elseif ctx.scheme ~= "http" then
+        return "invalid_scheme", "g1_unsupported_scheme"
     end
-    return true
 end
 
 local function apply_injects(decision, inject_list)
@@ -306,21 +208,26 @@ end
 -- ---------- decision core ----------
 
 local function build_ctx()
-    local dst_ip = ngx.var.server_addr
+    -- Direct TPROXY sockets expose the original destination via getsockname.
+    -- Only the internal TLS terminator receives trusted PROXY metadata. Never
+    -- mix an incomplete PROXY tuple with the loopback listener's own address.
+    local sandbox_ip, dst_ip, dst_port
+    if ngx.var.scheme == "https" then
+        sandbox_ip = ngx.var.proxy_protocol_addr
+        dst_ip = ngx.var.proxy_protocol_server_addr
+        dst_port = ngx.var.proxy_protocol_server_port
+    else
+        sandbox_ip, dst_ip, dst_port = ngx.var.remote_addr, ngx.var.server_addr, ngx.var.server_port
+    end
+    dst_port = tonumber(dst_port)
     return {
-        sandbox_ip   = ngx.var.remote_addr,
-        sni          = ngx.var.ssl_server_name,    -- nil for :8080 plain HTTP
-        host         = host_without_port(ngx.var.http_host),
+        sandbox_ip   = sandbox_ip,
+        sni          = ngx.var.ssl_server_name,
+        host         = routing.authority_host(ngx.var.http_host, dst_port),
         method       = ngx.var.request_method,
         path         = ngx.var.uri,
         dst_ip       = dst_ip,
-        -- dst_port is the original sandbox-side destination port preserved
-        -- by TPROXY. In an IP_TRANSPARENT listener, nginx's $server_port is
-        -- read via getsockname() on the tproxy socket, which reports the
-        -- ORIGINAL dst — not the 8080/8443 listener port we bind to. Used
-        -- by rule_matches() to enforce match.port constraints on rules that
-        -- pin to a custom port (e.g. tcp/8443 for an internal API).
-        dst_port     = tonumber(ngx.var.server_port),
+        dst_port     = dst_port,
         scheme       = ngx.var.scheme,
     }
 end
@@ -354,22 +261,16 @@ local function deny(reason, decision)
 end
 
 local function allow(decision)
+    if decision.rule_id then
+        local host = routing.canonical(decision.host)
+        if ipv4.is_literal(host) and host ~= decision.dst_ip then
+            decision.security_event = true
+            return deny("ip_host_dst_mismatch", decision)
+        end
+    end
     decision.allow = true
-    -- If the matched rule wants credential injection, run G1/G4
-    -- gates and then apply each inject directive. Failed gates drop
-    -- ALL injects but the request still proceeds ("any G
-    -- failure → drop inject; request continues based on action.allow").
-    -- Failed gates flag security_event when the failure reason is
-    -- sandbox-controlled (G4 mismatch, missing SNI/Host on https,
-    -- missing Host on http).
-    --
-    -- Important: when the rule says "we plan to inject header X", we
-    -- ALWAYS clear that header from the sandbox-provided request first,
-    -- whether or not the gates pass. Otherwise a sandbox can race the
-    -- gate by sending its own forged Authorization header and have it
-    -- forwarded upstream when our gate fails. Clearing first means
-    --   gate pass → ngx.req.set_header writes the real value
-    --   gate fail → header is empty (sandbox's forgery is gone)
+
+    -- Clear caller-supplied values even if the final check skips injection.
     local injects = decision.inject
     if type(injects) == "table" and #injects > 0 then
         for _, inj in ipairs(injects) do
@@ -381,14 +282,10 @@ local function allow(decision)
                 pcall(ngx.req.clear_header, inj.header)
             end
         end
-        local ok, reason, sec = inject_gates({
-            scheme = decision.scheme,
-            sni    = decision.sni,
-            host   = decision.host,
-        })
-        if not ok then
+        local failure, reason = identity_error(decision)
+        if failure then
             decision.inject_dropped = reason
-            if sec then decision.security_event = true end
+            if failure ~= "invalid_scheme" then decision.security_event = true end
             ngx.log(ngx.NOTICE, "[inject] gates failed reason=", reason,
                                  " sandbox=", tostring(decision.sandbox_ip),
                                  " sni=", tostring(decision.sni),
@@ -398,15 +295,7 @@ local function allow(decision)
         end
     end
     ngx.ctx.cube_decision = decision
-    -- If the gates / inject path flagged security_event on the
-    -- ALLOW path (G4 mismatch, missing SNI/Host, missing secret_ref),
-    -- emit the dedicated security_event line now. The http_request
-    -- line will follow at log_by_lua time and will carry the security
-    -- block too — both are required.
-    --
-    -- We do NOT exit the request here; gate failure drops the inject
-    -- but the request is still allowed ("any G failure →
-    -- drop inject; request continues based on action.allow").
+    -- Audit injection failures separately without changing the allow decision.
     if decision.security_event then
         local ok_a, audit = pcall(require, "audit")
         if ok_a and audit and audit.write_security_event then
@@ -477,7 +366,7 @@ function _M.decide()
         return ngx.exit(403)
     end
 
-    if not ctx.sandbox_ip then
+    if not ctx.sandbox_ip or ctx.sandbox_ip == "" then
         decision.security_event = true
         return deny("no_remote_addr", decision)
     end
@@ -495,6 +384,23 @@ function _M.decide()
     end
 
     decision.policy_id = p.policy_id
+
+    local reason = identity_error(ctx)
+    if reason then
+        decision.security_event = reason ~= "invalid_scheme"
+        return deny(reason, decision)
+    end
+
+    local route = routing.decide(p, ctx.scheme, ctx.host, ctx.dst_ip, ctx.dst_port)
+    if ctx.scheme == "http" and (route == "domain" or route == "ip") then
+        return allow(decision)
+    end
+    -- A stream-selected MITM connection must never become passthrough,
+    -- including after a policy replacement or on a keepalive request.
+    if route ~= "rules" then
+        decision.security_event = true
+        return deny("no_rule_match", decision)
+    end
 
     for _, r in ipairs(p.rules or {}) do
         if rule_matches(r.match, ctx, r.action ~= nil and r.action.allow == true) then

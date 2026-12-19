@@ -21,6 +21,9 @@ var ErrEnsureNetworkCommitted = errors.New("network ensure success is already co
 // surface it as a client-side conflict rather than a server error.
 var ErrNetworkNotActive = errors.New("sandbox network is not active")
 
+// ErrEgressPublishing asks bootstrap to retry rather than apply an incomplete dump.
+var ErrEgressPublishing = errors.New("egress policy publication in progress")
+
 // NetworkRuntime is the in-process network runtime interface used by Cubelet.
 // Implementations must make EnsureNetwork and ReleaseNetwork idempotent for the
 // same sandbox so Cubelet can safely retry after process or RPC failures.
@@ -45,11 +48,11 @@ type NetworkRuntime interface {
 	// DumpEgressPolicies returns every active sandbox's L7 egress
 	// policy in the JSON shape CubeEgress's bootstrap.lua expects.
 	// Used by GET /v1/policies/dump (CUBE_EGRESS_BOOTSTRAP_URL points
-	// at this endpoint). Sandboxes without rules are omitted, so an
-	// empty map is the correct response when no L7 policy is in play.
+	// at this endpoint). Sandboxes without rules or domain grants are
+	// omitted, so an empty map means no L7 policy is in play.
 	//
 	// Returns marshal-ready map: keys are sandbox IPs, values are the
-	// `{policy_id, rules: [...]}` body that PUT /admin/v1/policies/<ip>
+	// versioned rules and grants that PUT /admin/v1/policies/<ip>
 	// would carry — guaranteeing the per-sandbox push and the bulk
 	// dump never disagree about how a rule is encoded.
 	DumpEgressPolicies(ctx context.Context) (map[string]map[string]any, error)

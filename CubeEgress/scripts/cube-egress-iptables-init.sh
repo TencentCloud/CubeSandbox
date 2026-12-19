@@ -1,17 +1,12 @@
 #!/usr/bin/env bash
 #
 # CubeSandbox transparent proxy — host-side network setup.
-# Phase 1: full MITM via OpenResty + TPROXY.
 #
-# Selection model: traffic is matched by ingress interface and by an
-# skb->mark stamped from the sandbox tap's eBPF datapath. The mvmtap
-# program reads allow_out_v3 to find the (host, port) → scheme mapping
-# for the outgoing SYN, then writes CUBE_L7_MARK_HTTP (0xCE010000) or
-# CUBE_L7_MARK_HTTPS (0xCE020000) so this chain can steer the packet at
-# 8080 (nginx HTTP listener) or 8443 (nginx HTTPS listener) regardless
-# of the original destination port. This lets users configure L7
-# capture on arbitrary ports (e.g. an API on tcp/3000) without teaching
-# iptables about their port map.
+# For a TCP SYN, mvmtap checks the sandbox's (0.0.0.0, port, TCP) marker
+# in allow_out_v3 before looking up the real destination. The scheme mark
+# selects HTTP (8080) or HTTPS (8443) here, independently of
+# the original port. CubeEgress decides whether HTTPS requires inspection
+# or can pass through after reading the ClientHello.
 #
 # The cube-owned mark uses the CUBE_L7_MARK_MASK (0xFFFF0000) high-16
 # range so the low 16 bits remain free for host-level marks users may
@@ -72,9 +67,9 @@ TPROXY_ON_IP="$(sandbox_gateway_ip_from_cidr "${SANDBOX_NETWORK_CIDR}")"  # cube
 TPROXY_PORT_HTTP=8080
 TPROXY_PORT_HTTPS=8443
 # skb->mark values written by the mvmtap L7 proxy path (the cube_l7_mark_http /
-# cube_l7_mark_https / cube_l7_mark_mask globals in CubeNet/src/cubevs.h). Only
-# the high 16 bits are cube-owned; the mask lets users co-exist with other
-# host-level fwmark schemes on the low 16 bits.
+# cube_l7_mark_https / cube_l7_mark_mask globals in
+# CubeNet/src/cubevs.h). Only the high 16 bits are cube-owned; the mask lets
+# users co-exist with other host-level fwmark schemes on the low 16 bits.
 #
 # Defaults match the shipped values; a deployment may override them via
 # /etc/cubeegress/l7-marks.conf so these rules and the dataplane (which reads
@@ -86,18 +81,17 @@ if [ -f /etc/cubeegress/l7-marks.conf ]; then
     # shellcheck disable=SC1091
     . /etc/cubeegress/l7-marks.conf
 fi
-# Validate the (possibly overridden) marks: http must differ from https, and
-# both may only set bits inside the mask. Compare arithmetically (not as
-# strings) so the same value in different notations — 0xCE010000 vs
-# 0xce010000 vs 3456172032 — is still rejected, matching the uint32
-# comparison in cubevs.resolveL7Marks.
+# Validate the (possibly overridden) marks: HTTP and HTTPS must be
+# distinct, and both may only set bits inside the mask. Compare
+# arithmetically (not as strings) so the same value in different notations —
+# 0xCE010000 vs 0xce010000 vs 3456172032 — is still rejected, matching the
+# uint32 comparison in cubevs.resolveL7Marks.
 validate_l7_marks() {
     if (( CUBE_L7_MARK_HTTP == CUBE_L7_MARK_HTTPS )); then
-        echo "cube-egress-iptables-init: CUBE_L7_MARK_HTTP (${CUBE_L7_MARK_HTTP}) must differ from CUBE_L7_MARK_HTTPS" >&2
+        echo "cube-egress-iptables-init: CUBE_L7_MARK_HTTP (${CUBE_L7_MARK_HTTP}) and CUBE_L7_MARK_HTTPS (${CUBE_L7_MARK_HTTPS}) must be distinct" >&2
         exit 1
     fi
-    if [ $(( CUBE_L7_MARK_HTTP & ~CUBE_L7_MARK_MASK )) -ne 0 ] || \
-       [ $(( CUBE_L7_MARK_HTTPS & ~CUBE_L7_MARK_MASK )) -ne 0 ]; then
+    if (( ((CUBE_L7_MARK_HTTP | CUBE_L7_MARK_HTTPS) & ~CUBE_L7_MARK_MASK) != 0 )); then
         echo "cube-egress-iptables-init: L7 marks must set bits only within CUBE_L7_MARK_MASK (${CUBE_L7_MARK_MASK})" >&2
         exit 1
     fi
@@ -142,7 +136,7 @@ install_chain() {
         -m mark --mark "${CUBE_L7_MARK_HTTP}/${CUBE_L7_MARK_MASK}" \
         -j TPROXY --on-ip "${TPROXY_ON_IP}" --on-port "${TPROXY_PORT_HTTP}"
 
-    # HTTPS: mvmtap stamps CUBE_L7_MARK_HTTPS → steer to nginx HTTPS listener.
+    # HTTPS: send to stream preread, not directly to the inspection listener.
     iptables -t mangle -A "${scratch}" \
         -i "${INGRESS_IFACE}" -p tcp \
         -m mark --mark "${CUBE_L7_MARK_HTTPS}/${CUBE_L7_MARK_MASK}" \
@@ -150,8 +144,8 @@ install_chain() {
 
     iptables -t mangle -A "${scratch}" -j RETURN
 
-    # Post-condition: both steering rules must exist before the swap, else a
-    # silently dropped rule would fail open for that scheme.
+    # Post-condition: both steering rules must exist before the swap, else
+    # a silently dropped rule would fail open for that scheme.
     iptables -t mangle -C "${scratch}" \
         -i "${INGRESS_IFACE}" -p tcp \
         -m mark --mark "${CUBE_L7_MARK_HTTP}/${CUBE_L7_MARK_MASK}" \
@@ -190,7 +184,7 @@ count_fwmark_rules() {
 }
 
 install_routing() {
-    # Two ip rules: cube-owned mark bits → table 100. Match on fwmark so the
+    # One ip rule per scheme: cube-owned mark bits → table 100. Match on fwmark so the
     # rule set stays independent of the original destination port; user rules
     # may attach L7 handling to arbitrary ports (e.g. tcp/3000) and mvmtap
     # writes the same mark for all of them.

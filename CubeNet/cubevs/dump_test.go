@@ -51,15 +51,15 @@ func TestBusinessMapNamesReturnsCopy(t *testing.T) {
 
 func TestNormalizeBusinessMapNames(t *testing.T) {
 	got, err := normalizeBusinessMapNames([]string{
-		MapNameDNSAllowV2,
-		MapNameDNSAllowV2,
+		MapNameDenyOut,
+		MapNameDenyOut,
 		MapNameAllowOutV3,
 	})
 	if err != nil {
 		t.Fatalf("normalizeBusinessMapNames returned error: %v", err)
 	}
 
-	want := []string{MapNameDNSAllowV2, MapNameAllowOutV3}
+	want := []string{MapNameDenyOut, MapNameAllowOutV3}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("normalizeBusinessMapNames()=%v, want %v", got, want)
 	}
@@ -72,81 +72,6 @@ func TestNormalizeBusinessMapNamesAll(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, BusinessMapNames()) {
 		t.Fatalf("normalizeBusinessMapNames(all)=%v, want all business maps", got)
-	}
-}
-
-func TestDumpDNSAllowRuleExact(t *testing.T) {
-	key, value, err := makeDNSAllowRule("api.example.com", uint8(netPolicyFlagL7Required))
-	if err != nil {
-		t.Fatalf("makeDNSAllowRule returned error: %v", err)
-	}
-
-	rule, err := dumpDNSAllowRule(key, value)
-	if err != nil {
-		t.Fatalf("dumpDNSAllowRule returned error: %v", err)
-	}
-	if rule.Domain != "api.example.com" {
-		t.Fatalf("Domain=%q, want api.example.com", rule.Domain)
-	}
-	if rule.Wildcard {
-		t.Fatal("Wildcard=true, want false")
-	}
-	if !rule.L7Required {
-		t.Fatal("L7Required=false, want true")
-	}
-}
-
-func TestDumpDNSAllowRuleWildcard(t *testing.T) {
-	key, value, err := makeDNSAllowRule("*.example.com", 0)
-	if err != nil {
-		t.Fatalf("makeDNSAllowRule returned error: %v", err)
-	}
-
-	rule, err := dumpDNSAllowRule(key, value)
-	if err != nil {
-		t.Fatalf("dumpDNSAllowRule returned error: %v", err)
-	}
-	if rule.Domain != "*.example.com" {
-		t.Fatalf("Domain=%q, want *.example.com", rule.Domain)
-	}
-	if !rule.Wildcard {
-		t.Fatal("Wildcard=false, want true")
-	}
-}
-
-func TestApplyDNSPolicyModeDump(t *testing.T) {
-	tests := []struct {
-		name         string
-		flags        uint8
-		wantEnabled  bool
-		wantLearning bool
-	}{
-		{
-			name: "disabled",
-		},
-		{
-			name:         "track only",
-			flags:        dnsPolicyFlagLearningEnabled,
-			wantEnabled:  true,
-			wantLearning: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var result DNSAllowMapDump
-			applyDNSPolicyModeDump(&result, tt.flags)
-
-			if result.Enabled != tt.wantEnabled {
-				t.Fatalf("Enabled=%v, want %v", result.Enabled, tt.wantEnabled)
-			}
-			if result.LearningEnabled != tt.wantLearning {
-				t.Fatalf("LearningEnabled=%v, want %v", result.LearningEnabled, tt.wantLearning)
-			}
-			if result.Flags != tt.flags {
-				t.Fatalf("Flags=%d, want %d", result.Flags, tt.flags)
-			}
-		})
 	}
 }
 
@@ -172,29 +97,39 @@ func TestDumpSessionKey(t *testing.T) {
 	}
 }
 
-// TestL7PortEntriesToDumpRendersHostByteOrder guards the NBO→host port
-// conversion: ports are stored in network byte order on the datapath, and a
-// regression that drops the ntohs() would render the raw wire value (e.g.
-// 0xEB20) instead of the user-facing host-order port (8443).
-func TestL7PortEntriesToDumpRendersHostByteOrder(t *testing.T) {
-	ports := []l7PortEntry{
-		{Port: htonsPort(8443), Scheme: L7SchemeHTTPS},
-		{Port: htonsPort(8080), Scheme: L7SchemeHTTP},
+func TestDumpL7SentinelAndIPRules(t *testing.T) {
+	const ifindex = 432
+	pinPolicyMaps(t, ifindex)
+	allow := []string{"0.0.0.0/0", "api.example.com:9080:http"}
+	l7 := []L7Target{{Host: "192.0.2.55", Port: 8443, Scheme: L7SchemeHTTPS}}
+	if err := applyNetPolicy(ifindex, MVMOptions{AllowOut: &allow, L7AllowOut: &l7}); err != nil {
+		t.Fatal(err)
 	}
-
-	got := l7PortEntriesToDump(ports, 2)
-	if len(got) != 2 {
-		t.Fatalf("len(got)=%d, want 2", len(got))
+	info, err := mustInner(t, MapNameAllowOutV3, ifindex).Info()
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got[0].Port != 8443 || got[0].Scheme != "https" {
-		t.Fatalf("entry[0]=%+v, want port 8443 scheme https", got[0])
+	id, _ := info.ID()
+	entries, err := dumpPolicyInnerMap(uint32(id), 1)
+	if err != nil || len(entries) != 3 {
+		t.Fatalf("entries=%+v err=%v", entries, err)
 	}
-	if got[1].Port != 8080 || got[1].Scheme != "http" {
-		t.Fatalf("entry[1]=%+v, want port 8080 scheme http", got[1])
-	}
-
-	// count == 0 renders nothing (default-set fallback is implicit).
-	if got := l7PortEntriesToDump(ports, 0); got != nil {
-		t.Fatalf("count=0 rendered %v, want nil", got)
+	for _, e := range entries {
+		switch e.CIDR {
+		case "0.0.0.0/56:9080:tcp":
+			if !e.L7Sentinel || !e.L7Required || !e.Static || len(e.Ports) != 1 || e.Ports[0] != (L7PortEntryDump{Port: 9080, Scheme: "http"}) {
+				t.Errorf("invalid sentinel dump: %+v", e)
+			}
+		case "192.0.2.55/56:8443:tcp":
+			if e.L7Sentinel || !e.L7Required || len(e.Ports) != 1 || e.Ports[0] != (L7PortEntryDump{Port: 8443, Scheme: "https"}) {
+				t.Errorf("invalid IP-specific dump: %+v", e)
+			}
+		case "0.0.0.0/0":
+			if e.L7Sentinel || e.L7Required {
+				t.Errorf("invalid /0 dump: %+v", e)
+			}
+		default:
+			t.Errorf("unexpected entry: %+v", e)
+		}
 	}
 }

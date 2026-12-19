@@ -15,6 +15,7 @@ func TestValidateTargets(t *testing.T) {
 		"10.0.0.1/8":       "10.0.0.0/8",
 		" 192.168.1.5/32 ": "192.168.1.5/32",
 		"0.0.0.0/0":        "0.0.0.0/0",
+		"0.0.0.0/32":       "0.0.0.0/32",
 	}
 	for raw, want := range goodDeny {
 		got, err := ValidateDenyTarget(raw)
@@ -87,6 +88,17 @@ func TestPolicyDenyListLimit(t *testing.T) {
 	}
 	if _, err := NormalizeSpec(Spec{DenyOut: rules}); !errors.Is(err, ErrValidation) {
 		t.Fatalf("expected oversized list to fail, got %v", err)
+	}
+}
+
+func TestNormalizeOperatorAllowOutReservesSteeringIP(t *testing.T) {
+	for _, target := range []string{"0.0.0.0/32", "0.0.0.0:443:tcp", "0.0.0.0/32:53:udp", "0.0.0.0:icmp"} {
+		if _, err := NormalizeOperatorAllowOut([]string{target}); !errors.Is(err, ErrValidation) {
+			t.Errorf("operator grant %q: expected validation error, got %v", target, err)
+		}
+	}
+	if _, err := NormalizeOperatorAllowOut([]string{"0.0.0.0/0", "0.0.0.0/8"}); err != nil {
+		t.Fatal(err)
 	}
 }
 

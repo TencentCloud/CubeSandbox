@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 
 import pytest
@@ -179,28 +180,26 @@ def test_restricted_public_access_requires_traffic_token(
         assert_public_response(response)
 
 
-# Representative addresses from CubeVS built-in deny CIDRs when public egress
-# is enabled (link-local + RFC1918; see docs/guide/network-policy.md).
-ALWAYS_DENIED_TARGETS = (
-    os.environ.get("SDK_E2E_ALWAYS_DENIED_LINK_LOCAL_IP", "169.254.1.1"),
-    os.environ.get("SDK_E2E_ALWAYS_DENIED_PRIVATE_IP", "10.255.255.1"),
+# Global deny is deployment-specific and disabled by default. Only use
+# explicitly configured, otherwise reachable test listeners on a denied CIDR.
+ALWAYS_DENIED_TARGETS = tuple(
+    str(ipaddress.IPv4Address(value))
+    for key in ("SDK_E2E_ALWAYS_DENIED_LINK_LOCAL_IP", "SDK_E2E_ALWAYS_DENIED_PRIVATE_IP")
+    if (value := os.environ.get(key, "").strip())
 )
 ALWAYS_DENIED_PORT = int(os.environ.get("SDK_E2E_ALWAYS_DENIED_PORT", "80"))
 
 
+@pytest.mark.skipif(not ALWAYS_DENIED_TARGETS, reason="requires a known globally denied listener")
 @pytest.mark.requires_capability(NETWORK_ALWAYS_DENIED)
-@pytest.mark.sandbox_create_options(allow_internet_access=True)
-def test_always_denied_blocks_link_local_and_private_by_default(
+@pytest.mark.sandbox_create_options(
+    allow_internet_access=True, network={"allow_out": list(ALWAYS_DENIED_TARGETS)}
+)
+def test_configured_global_deny_overrides_sandbox_allow(
     sdk_sandbox,
     sdk_e2e_config,
 ):
-    """Smoke: with public egress on, representative private/link-local targets fail.
-
-    This is not a strong proof that CubeVS always-deny is installed: generic
-    addresses like 169.254.1.1 / 10.255.255.1 are usually unreachable even
-    without policy. A discriminating check needs a lab-routable private IP
-    that would succeed if always-deny were absent (not wired here).
-    """
+    """An enabled node denylist overrides public egress and explicit grants."""
     public_ok = sdk_sandbox.run_command(
         tcp_probe_command(
             TCP_TARGET_IP,

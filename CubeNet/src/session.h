@@ -186,38 +186,18 @@ static __always_inline bool global_egress_denied(__u32 daddr)
 	return bpf_map_lookup_elem(&global_deny_out, &deny_key) != NULL;
 }
 
-/**
- * classify_egress_flow - sandbox policy decision on a global miss
- * @ifindex:  TAP ifindex of the originating MVM (policy key)
- * @daddr:    destination IP address in network byte order
- * @dport:    destination port in network byte order (0 for port-agnostic)
- * @protocol: IPPROTO_* of the candidate flow
- *
- * Priority: allow_out_v3 > deny_out > default allow.
- *
- *   1. Look up (daddr, dport, protocol)/56 in allow_out_v3. LPM
- *      automatically falls back to a matching (daddr, dport)/48, /32 or
- *      subnet entry. A non-expired L7_REQUIRED entry written as an exact
- *      (ip, port, proto)/56 row returns FLOW_HTTP / FLOW_HTTPS whatever the
- *      protocol: the row's key already names the protocol it authorizes
- *      (userspace writes L7 rows with proto TCP, so UDP and ICMP never hit
- *      them and fall back to the plain /32 or subnet row, if any). A legacy
- *      (ip, port)/48 L7 row kept from an older release matches every
- *      protocol, so only its TCP goes to L7; UDP and ICMP keep the old
- *      FLOW_SNAT verdict. Any other non-expired allow entry returns
- *      FLOW_SNAT.
- *   2. Else if deny_out matches a /32 (or wider) entry, the flow is
- *      rejected (FLOW_REJECT).
- *   3. Otherwise the flow is allowed via SNAT (default allow).
- *
- * Traffic to mvm_gateway_ip is internal (destined for cube-dev) and always
- * allowed regardless of policy.
- *
- * The exact (/56) lookup is performed FIRST, before the deny check. This is
- * the key fix for DNS-learned L7 entries: those are stored as (ip, port, TCP)/56
- * in allow_out_v3, but the old session_policy_allowed() used a hardcoded
- * /32 key and could never match them, so an already-authorized L7 flow fell
- * through to deny_out (e.g. 0.0.0.0/0) and was silently dropped.
+static __always_inline __u8 l7_scheme_to_verdict(__u8 scheme)
+{
+	if (scheme == L7_SCHEME_HTTP)
+		return FLOW_HTTP;
+	if (scheme == L7_SCHEME_HTTPS)
+		return FLOW_HTTPS;
+	/* Unknown scheme: fail closed rather than silently downgrading to SNAT. */
+	return FLOW_REJECT;
+}
+
+/* Sandbox policy on a global miss: TCP steering > destination allow >
+ * destination deny > default allow. Both address and port are network order.
  */
 static __always_inline __u8 classify_egress_flow(__u32 ifindex, __u32 daddr,
 						 __u16 dport, __u8 protocol)
@@ -225,54 +205,46 @@ static __always_inline __u8 classify_egress_flow(__u32 ifindex, __u32 daddr,
 	struct lpm_key_v3 key = {};
 	struct net_policy_value_v3 *value;
 	void *inner_map;
-	__u64 now = bpf_ktime_get_ns();
 
 	/* internal traffic destined for the MVM gateway is always allowed */
 	if (daddr == mvm_gateway_ip)
 		return FLOW_SNAT;
 
-	/* 1) Allow: the /56 lookup resolves an exact (ip, port, proto) rule or
-	 * falls back to an (ip, port)/48 L7 rule or a plain /32/subnet rule in
-	 * the same LPM trie.
-	 */
 	inner_map = bpf_map_lookup_elem(&allow_out_v3, &ifindex);
 	if (inner_map) {
 		key.prefixlen = 56;
-		key.ip = daddr;
 		key.port = dport;
 		key.proto = protocol;
+		/* The zero-IP probe can also hit /0, a subnet or an old /48.
+		 * Only an explicitly marked exact row steers the entire port.
+		 */
+		if (protocol == IPPROTO_TCP && dport != 0) {
+			value = bpf_map_lookup_elem(inner_map, &key);
+			if (value && value->key_prefixlen == 56 &&
+			    (value->flags & NET_POLICY_FLAG_L7_SENTINEL) &&
+			    (value->flags & NET_POLICY_FLAG_L7_REQUIRED) &&
+			    value->expires_at_ns == 0)
+				return l7_scheme_to_verdict(value->scheme);
+		}
+
+		/* Older pins can still contain expiring DNS-learned rows and
+		 * protocol-agnostic /48 rows (L7 only for TCP, else SNAT).
+		 */
+		key.ip = daddr;
 		value = bpf_map_lookup_elem(inner_map, &key);
-		if (value && (value->expires_at_ns == 0 ||
-			      value->expires_at_ns > now)) {
-			/* key_prefixlen == 56: an exact (ip, port, proto) L7 row,
-			 * hit only by the protocol it names. Shorter: a legacy
-			 * (ip, port)/48 L7 row, whose L7 intercept is TCP-only.
-			 */
+		if (value && !(value->flags & NET_POLICY_FLAG_L7_SENTINEL) &&
+		    (!value->expires_at_ns || value->expires_at_ns > bpf_ktime_get_ns())) {
 			if ((value->flags & NET_POLICY_FLAG_L7_REQUIRED) &&
 			    (value->key_prefixlen == 56 ||
-			     protocol == IPPROTO_TCP)) {
-				if (value->scheme == L7_SCHEME_HTTP)
-					return FLOW_HTTP;
-				if (value->scheme == L7_SCHEME_HTTPS)
-					return FLOW_HTTPS;
-				/* L7 required but scheme unknown: fail closed rather
-				 * than silently downgrading to plain SNAT, which would
-				 * bypass the TPROXY intercept the rule asked for. A
-				 * well-formed entry always carries a scheme (userspace
-				 * populate and DNS-learn both set it), so reaching this
-				 * branch means a corrupt or half-written map value.
-				 */
-				return FLOW_REJECT;
-			}
+			     protocol == IPPROTO_TCP))
+				return l7_scheme_to_verdict(value->scheme);
 			return FLOW_SNAT;
 		}
 	}
 
-	/* 2) Deny: /32 (or wider) lookup in deny_out. deny_out inner maps are
+	/* Deny: /32 (or wider) lookup in deny_out. deny_out inner maps are
 	 * keyed by the 8-byte struct lpm_key (see map.h), so use a dedicated key
-	 * rather than reusing the 12-byte lpm_key_v3 above — passing a v3 key to
-	 * an 8-byte-key map only works because the kernel reads map->key_size
-	 * bytes, which is an accident of struct layout, not a contract.
+	 * rather than reusing the 12-byte lpm_key_v3 above.
 	 */
 	inner_map = bpf_map_lookup_elem(&deny_out, &ifindex);
 	if (inner_map) {
@@ -281,7 +253,7 @@ static __always_inline __u8 classify_egress_flow(__u32 ifindex, __u32 daddr,
 			return FLOW_REJECT;
 	}
 
-	/* 3) Default: allow via SNAT */
+	/* Default: allow via SNAT */
 	return FLOW_SNAT;
 }
 
@@ -298,11 +270,7 @@ static __always_inline __u8 session_verdict(const struct nat_session *sess)
 {
 	if (sess->packet_class != L7PROXY_PACKET)
 		return FLOW_SNAT;
-	if (sess->l7_scheme == L7_SCHEME_HTTP)
-		return FLOW_HTTP;
-	if (sess->l7_scheme == L7_SCHEME_HTTPS)
-		return FLOW_HTTPS;
-	return FLOW_REJECT;
+	return l7_scheme_to_verdict(sess->l7_scheme);
 }
 
 /**

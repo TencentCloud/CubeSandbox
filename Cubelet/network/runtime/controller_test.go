@@ -113,7 +113,7 @@ func TestEnsureNetworkCommitsInDocumentedOrder(t *testing.T) {
 		PortMappings: []PortMapping{{
 			ContainerPort: 8080,
 		}},
-		CubeNetworkConfig: &CubeNetworkConfig{Rules: []*EgressRule{{
+		CubeNetworkConfig: &CubeNetworkConfig{DenyOut: []string{"0.0.0.0/0"}, Rules: []*EgressRule{{
 			Name:   "l7",
 			Action: &EgressRuleAction{Allow: true},
 		}}},
@@ -257,7 +257,7 @@ func TestEnsureNetworkPostCreatingFailureCleansSynchronously(t *testing.T) {
 		PortMappings: []PortMapping{{
 			ContainerPort: 8080,
 		}},
-		CubeNetworkConfig: &CubeNetworkConfig{Rules: []*EgressRule{{
+		CubeNetworkConfig: &CubeNetworkConfig{DenyOut: []string{"0.0.0.0/0"}, Rules: []*EgressRule{{
 			Name:   "l7",
 			Action: &EgressRuleAction{Allow: true},
 		}}},
@@ -270,6 +270,9 @@ func TestEnsureNetworkPostCreatingFailureCleansSynchronously(t *testing.T) {
 	}
 	if controller.store.Exists("sandbox-create-fail", StateFileSuccess) {
 		t.Fatal("success state exists after failed create")
+	}
+	if dump, err := controller.DumpEgressPolicies(context.Background()); err != nil || len(dump) != 0 {
+		t.Fatalf("failed create blocked bootstrap or leaked a candidate: %v, %v", dump, err)
 	}
 	entries := controller.tapPool.Entries()
 	if len(entries) != 1 || entries[0].State != TapPoolReady || entries[0].OwnerSandboxID != "" {
@@ -288,7 +291,7 @@ func TestReleaseNetworkRetriesPendingCreatingLifecycleWhenActiveMapIsMissing(t *
 
 	_, err := controller.EnsureNetwork(context.Background(), &EnsureNetworkRequest{
 		SandboxID: "sandbox-create-pending",
-		CubeNetworkConfig: &CubeNetworkConfig{Rules: []*EgressRule{{
+		CubeNetworkConfig: &CubeNetworkConfig{DenyOut: []string{"0.0.0.0/0"}, Rules: []*EgressRule{{
 			Name:   "l7",
 			Action: &EgressRuleAction{Allow: true},
 		}}},
@@ -938,13 +941,18 @@ func TestUpdateNetworkPolicyKeepsDNSAfterRestart(t *testing.T) {
 	if err := c.recover(); err != nil {
 		t.Fatal(err)
 	}
+	vs := c.cubevsAdapter.(*fakeCubeVSAdapter)
+	if len(vs.updatedPolicies) != 1 || vs.updatedPolicies[0].opts.AllowOut == nil ||
+		!slices.Equal(*vs.updatedPolicies[0].opts.AllowOut, ports) {
+		t.Fatal("missing TAP metadata must restore explicit resolver grants on startup")
+	}
 
 	for i, tc := range []struct {
 		cfg      *CubeNetworkConfig
 		wantDNS  bool
 		wantList []string
 	}{
-		{&CubeNetworkConfig{AllowOut: []string{"api.example.com"}}, true, append([]string{"api.example.com"}, ports...)},
+		{&CubeNetworkConfig{AllowOut: []string{"api.example.com"}, DenyOut: []string{"0.0.0.0/0"}}, true, append([]string{"api.example.com"}, ports...)},
 		{&CubeNetworkConfig{AllowOut: []string{"203.0.113.10"}}, false, []string{"203.0.113.10"}},
 		{&CubeNetworkConfig{}, false, nil},
 		{nil, false, nil},
@@ -952,13 +960,17 @@ func TestUpdateNetworkPolicyKeepsDNSAfterRestart(t *testing.T) {
 		if err := c.UpdateNetworkPolicy(context.Background(), &UpdateNetworkPolicyRequest{SandboxID: id, CubeNetworkConfig: tc.cfg}); err != nil {
 			t.Fatal(err)
 		}
-		allow := c.cubevsAdapter.(*fakeCubeVSAdapter).updatedPolicies[i].opts.AllowOut
+		wantCubeVS := tc.wantList
+		if tc.wantDNS {
+			wantCubeVS = ports
+		}
+		allow := vs.updatedPolicies[i+1].opts.AllowOut
 		var gotAllow []string
 		if allow != nil {
 			gotAllow = *allow
 		}
-		if !slices.Equal(gotAllow, tc.wantList) {
-			t.Fatalf("update %d: CubeVS allow_out=%v, want %v", i, gotAllow, tc.wantList)
+		if !slices.Equal(gotAllow, wantCubeVS) {
+			t.Fatalf("update %d: CubeVS allow_out=%v, want %v", i, gotAllow, wantCubeVS)
 		}
 		saved, err := c.store.Load(id, StateFileSuccess)
 		if err != nil {
@@ -984,12 +996,12 @@ func TestUpdateNetworkPolicyFallsBackToRequestDNSAllowOutCIDRs(t *testing.T) {
 	fallback := []string{"10.96.0.10/32"}
 	if err := c.UpdateNetworkPolicy(context.Background(), &UpdateNetworkPolicyRequest{
 		SandboxID:         "sb-no-recorded-dns",
-		CubeNetworkConfig: &CubeNetworkConfig{AllowOut: []string{"new.example.com"}},
+		CubeNetworkConfig: &CubeNetworkConfig{AllowOut: []string{"new.example.com"}, DenyOut: []string{"0.0.0.0/0"}},
 		DNSAllowOutCIDRs:  fallback,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	wantAllow := []string{"new.example.com", "10.96.0.10:53:udp", "10.96.0.10:53:tcp"}
+	wantAllow := []string{"10.96.0.10:53:udp", "10.96.0.10:53:tcp"}
 	allow := c.cubevsAdapter.(*fakeCubeVSAdapter).updatedPolicies[0].opts.AllowOut
 	if allow == nil || !slices.Equal(*allow, wantAllow) {
 		t.Fatalf("fallback allow_out=%v, want %v", allow, wantAllow)
@@ -1032,16 +1044,21 @@ func TestUpdateNetworkPolicyPreservesPersistedDNSAllowOutCIDRs(t *testing.T) {
 	if got == nil || got.CubeNetworkConfig == nil || !slices.Equal(got.CubeNetworkConfig.AllowOut, old) || !slices.Equal(got.DNSAllowOutCIDRs, wantResolvers) {
 		t.Fatalf("legacy policy or resolvers unexpected on recovery: %+v", got)
 	}
-	cfg := &CubeNetworkConfig{AllowOut: []string{"new.example.com"}}
+	vs := c.cubevsAdapter.(*fakeCubeVSAdapter)
+	assertBootstrapDeny(t, vs)
+	cfg := &CubeNetworkConfig{AllowOut: []string{"new.example.com"}, DenyOut: []string{"0.0.0.0/0"}}
 	if err := c.UpdateNetworkPolicy(context.Background(), &UpdateNetworkPolicyRequest{SandboxID: state.SandboxID, CubeNetworkConfig: cfg}); err != nil {
 		t.Fatal(err)
 	}
 	wantAllow := []string{
-		"new.example.com",
 		"10.0.0.1:53:udp", "10.0.0.1:53:tcp",
 		"10.0.0.2:53:udp", "10.0.0.2:53:tcp",
 	}
-	allow := c.cubevsAdapter.(*fakeCubeVSAdapter).updatedPolicies[0].opts.AllowOut
+	steered := vs.updatedPolicies[1].opts.L7SteerPorts
+	if steered == nil || len(*steered) != 2 || (*steered)[0].Port != 80 || (*steered)[1].Port != 443 {
+		t.Fatalf("legacy replacement L7 ports=%v, want 80 and 443", steered)
+	}
+	allow := vs.updatedPolicies[1].opts.AllowOut
 	if allow == nil || !slices.Equal(*allow, wantAllow) {
 		t.Fatalf("legacy replacement allow_out=%v, want %v", allow, wantAllow)
 	}
@@ -1054,9 +1071,7 @@ func TestUpdateNetworkPolicyPreservesPersistedDNSAllowOutCIDRs(t *testing.T) {
 	}
 }
 
-// TestUpdateNetworkPolicyEmptyRulesDeletesEgressPolicy pins the empty-rule-set
-// fix: PutPolicy short-circuits on no rules, so clearing every L7 rule has to
-// go through DeletePolicy or the old rules keep intercepting.
+// Removing the last rule with no domain grants retires the proxy policy.
 func TestUpdateNetworkPolicyEmptyRulesDeletesEgressPolicy(t *testing.T) {
 	c := newCreateTestController(t, nil)
 	registerActiveSandbox(t, c, "sb-clear", &CubeNetworkConfig{
@@ -1079,10 +1094,7 @@ func TestUpdateNetworkPolicyEmptyRulesDeletesEgressPolicy(t *testing.T) {
 	}
 }
 
-// TestUpdateNetworkPolicyL7UntouchedSkipsCubeEgress pins that an L3-only update
-// never talks to CubeEgress. Otherwise a sandbox that has no L7 rules — and so
-// nothing installed on the proxy — would still fail its policy updates whenever
-// CubeEgress happens to be down.
+// An IP-only update with no previous proxy policy works with CubeEgress down.
 func TestUpdateNetworkPolicyL7UntouchedSkipsCubeEgress(t *testing.T) {
 	c := newCreateTestController(t, nil)
 	registerActiveSandbox(t, c, "sb-l3only", &CubeNetworkConfig{AllowOut: []string{"1.1.1.1/32"}}, nil)
@@ -1112,10 +1124,7 @@ func TestUpdateNetworkPolicyUnknownSandbox(t *testing.T) {
 	}
 }
 
-// TestUpdateNetworkPolicyKeepsOldPolicyOnCubeVSFailure pins the no-rollback
-// contract's persistence boundary: a failed update must not advance the durable
-// state file while the caller is told the request failed. Ordinary restarts keep
-// the live maps intact; replaying the update request converges.
+// A failed TAP update must leave the previous grants in the success file.
 func TestUpdateNetworkPolicyKeepsOldPolicyOnCubeVSFailure(t *testing.T) {
 	c := newCreateTestController(t, nil)
 	registerActiveSandbox(t, c, "sb-fail", &CubeNetworkConfig{AllowOut: []string{"1.1.1.1/32"}}, nil)

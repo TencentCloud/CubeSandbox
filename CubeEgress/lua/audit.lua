@@ -137,7 +137,7 @@ local function build_record(event)
     local d = ngx.ctx.cube_decision or {}
 
     local req_time    = tonumber(ngx.var.request_time)    or 0
-    local server_port = tonumber(ngx.var.server_port)     or 0
+    local server_port = tonumber(ngx.var.cube_port or ngx.var.server_port) or 0
     local req_len     = tonumber(ngx.var.request_length)  or 0
     local bytes_sent  = tonumber(ngx.var.bytes_sent)      or 0
     local status      = tonumber(ngx.var.status)          or 0
@@ -158,11 +158,11 @@ local function build_record(event)
         request_id = build_request_id(),
         event      = event or "http_request",
         sandbox = {
-            src_ip    = ngx.var.remote_addr,
+            src_ip    = ngx.var.cube_client or ngx.var.remote_addr,
             policy_id = d.policy_id,
         },
         conn = {
-            original_dst_ip   = ngx.var.server_addr,
+            original_dst_ip   = ngx.var.cube_dst or ngx.var.server_addr,
             original_dst_port = server_port,
         },
         tls = {
@@ -287,12 +287,12 @@ function _M.write_security_event(reason, decision)
         request_id = build_request_id(),
         event      = "security_event",
         sandbox = {
-            src_ip    = ngx.var.remote_addr,
+            src_ip    = ngx.var.cube_client or ngx.var.remote_addr,
             policy_id = d.policy_id,
         },
         conn = {
-            original_dst_ip   = ngx.var.server_addr,
-            original_dst_port = tonumber(ngx.var.server_port) or 0,
+            original_dst_ip   = ngx.var.cube_dst or ngx.var.server_addr,
+            original_dst_port = tonumber(ngx.var.cube_port or ngx.var.server_port) or 0,
         },
         tls = {
             sni     = ngx.var.ssl_server_name,
@@ -339,14 +339,8 @@ end
 -- so log_by_lua never runs and write_one() / write_security_event()
 -- can't fire. We emit a dedicated "tls_handshake" event here.
 --
--- ngx.var.* surface in ssl_certificate_by_lua is mostly unpopulated
--- (no request yet). The caller passes sni + dst_ip + reason explicitly.
--- ts uses ngx.now() because ngx.var.time_iso8601 is not available
--- in this context.
---
--- Note: this is the only audit path that does NOT have a request_id
--- (none has been generated yet). We emit "tls-<connection>" so the
--- line is still groupable.
+-- No HTTP request exists yet. ngx.var is disabled in this context;
+-- never attribute a failure to the loopback listener.
 local function iso8601_from_ngx_now()
     -- ngx.now() returns Unix time in seconds with msec precision.
     local t = ngx.now()
@@ -359,17 +353,8 @@ end
 function _M.write_tls_handshake_event(sni, dst_ip, reason)
     local rec = {
         ts         = iso8601_from_ngx_now(),
-        request_id = "tls-" .. tostring(ngx.var.connection or "0"),
         event      = "tls_handshake",
-        sandbox = {
-            src_ip = ngx.var.remote_addr,
-        },
-        conn = {
-            original_dst_ip = dst_ip,
-            -- server_port is available on the listening socket even
-            -- in ssl phase (it's the listener port we accepted on).
-            original_dst_port = tonumber(ngx.var.server_port) or 0,
-        },
+        conn = dst_ip and { original_dst_ip = dst_ip } or nil,
         tls = {
             sni = sni,
         },
