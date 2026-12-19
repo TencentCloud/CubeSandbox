@@ -281,7 +281,15 @@ func resolveCowObject(ctx context.Context, manager cowVolumeManager, name, kind 
 	if strings.TrimSpace(name) == "" {
 		return nil, fmt.Errorf("cubecow object name is required")
 	}
-	devPath, err := manager.ResolveDevPath(ctx, name, kind)
+	var (
+		devPath string
+		err     error
+	)
+	if roResolver, ok := manager.(readOnlyVolumeResolver); ok {
+		devPath, err = roResolver.ResolveReadOnlyDevPath(ctx, name, kind)
+	} else {
+		devPath, err = manager.ResolveDevPath(ctx, name, kind)
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -365,6 +365,34 @@ func TestAttachSharedImageVolumeRejectsUnalignedSize(t *testing.T) {
 	}
 }
 
+func TestAttachSharedImageVolumeLocalPolicyFlags(t *testing.T) {
+	for _, existing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("existing=%t", existing), func(t *testing.T) {
+			store, calls := newFakeCubestorStore(t)
+			const name = "img-rfs-ro"
+			cubestorTestImages(t, name, cubestorPmemAlignBytes, store.sharedDir)
+			want := "attach --readonly --reclaimable --name " + name
+			if existing {
+				cubestorTestImages(t, name, cubestorPmemAlignBytes, store.localDir)
+				want = "attach --name " + name
+			}
+			origRun := store.run
+			store.run = func(ctx context.Context, path string, args ...string) ([]byte, error) {
+				out, err := origRun(ctx, path, args...)
+				if err == nil && cubestorTestArgs(args)[0] == "attach" {
+					cubestorTestImages(t, name, cubestorPmemAlignBytes, store.sharedDir, store.localDir)
+				}
+				return out, err
+			}
+			dev, size, err := store.AttachSharedImageVolume(context.Background(), name)
+			if err != nil || dev != "/dev/nbd7" || size != cubestorPmemAlignBytes {
+				t.Fatalf("attach returned dev=%q size=%d err=%v", dev, size, err)
+			}
+			assertCubestorSingleAttach(t, *calls, want)
+		})
+	}
+}
+
 func TestImportCommandUsesSyncTimeout(t *testing.T) {
 	s := &HybridStore{timeout: 10, syncTimeout: 99}
 	if got := s.commandTimeout([]string{"import", "--name", "img-1"}); got != 99 {
