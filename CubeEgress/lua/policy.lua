@@ -171,6 +171,9 @@ local function validate_policy(p)
         return false, "policy.rules must have at least one rule"
     end
     local seen_ids = {}
+    if p.credentials ~= nil and not require('agent_credentials').valid(p.credentials) then
+        return false, 'invalid credential bindings'
+    end
     local identities = {}
     for i = 1, n do
         local r = p.rules[i]
@@ -199,6 +202,9 @@ local function validate_policy(p)
         if r.action.inject ~= nil then
             if type(r.action.inject) ~= "table" then
                 return false, "rules[" .. i .. "].action.inject must be array"
+            end
+            if p.credentials and #p.credentials > 0 and #r.action.inject > 0 then
+                return false, 'credentials cannot be combined with static injection'
             end
             for j, inj in ipairs(r.action.inject) do
                 if type(inj) ~= "table" then

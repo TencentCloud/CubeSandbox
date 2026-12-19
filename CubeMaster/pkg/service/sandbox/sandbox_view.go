@@ -272,6 +272,7 @@ func echoNetworkConfig(cfg *types.CubeNetworkConfig) *types.CubeNetworkConfig {
 		out.RulesPresent = &present
 	}
 	out.Rules = nil
+	out.Credentials = nil
 	return &out
 }
 

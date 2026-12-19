@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"strings"
 	"sync"
@@ -26,6 +25,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
+	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
 )
 
@@ -65,15 +65,22 @@ type forkSandboxResponse struct {
 	Results []*forkSandboxResult `json:"results"`
 }
 
+// Only the server-side fork flow can supply these bindings. Each child
+// receives its own copy before merging the ordinary snapshot policy.
+type forkInputs struct {
+	envVars     map[string]string
+	credentials []*cubebox.AgentCredential
+}
+
 // forkSandboxFromSnapshot derives `count` sandboxes from one snapshot with
-// bounded concurrency. `envVars` is inherited from the source, read-only across goroutines.
+// bounded concurrency. Inputs are read-only across goroutines.
 func forkSandboxFromSnapshot(
 	ctx context.Context,
 	requestID string,
 	snapshotID string,
 	count int,
 	timeout *int,
-	envVars map[string]string,
+	inputs forkInputs,
 	alias string,
 	mode snapshotmode.Mode,
 ) []*forkSandboxResult {
@@ -101,7 +108,7 @@ func forkSandboxFromSnapshot(
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			subCtx := withTemplateResolveResult(ctx, &templateResolveResult{})
-			sb, ret := singleForkDerive(subCtx, fmt.Sprintf("%s-%d", requestID, idx), snapshotID, timeout, envVars, alias, mode)
+			sb, ret := singleForkDerive(subCtx, fmt.Sprintf("%s-%d", requestID, idx), snapshotID, timeout, inputs, alias, mode)
 			results[idx] = &forkSandboxResult{Sandbox: sb, Ret: ret}
 		}(i)
 	}
@@ -116,15 +123,18 @@ func singleForkDerive(
 	requestID string,
 	snapshotID string,
 	timeout *int,
-	envVars map[string]string,
+	inputs forkInputs,
 	alias string,
 	mode snapshotmode.Mode,
 ) (*types.CreateCubeSandboxRes, *types.Ret) {
-	req, err := buildForkCreateReq(requestID, snapshotID, timeout, envVars, alias, mode)
+	req, err := buildForkCreateReq(requestID, snapshotID, timeout, inputs.envVars, alias, mode)
 	if err != nil {
 		return nil, forkRet(errorcode.ErrorCode_MasterParamsError, err.Error())
 	}
 
+	if len(inputs.credentials) > 0 {
+		req.CubeNetworkConfig = &types.CubeNetworkConfig{Credentials: cubebox.CloneCredentials(inputs.credentials)}
+	}
 	if err := forkDealCubeboxCreateReqWithTemplateFn(subCtx, req); err != nil {
 		return nil, forkRet(errorcode.ErrorCode(snapshotErrorCode(err)), err.Error())
 	}
@@ -156,8 +166,8 @@ func singleForkDerive(
 }
 
 // buildForkCreateReq builds a from-snapshot create request via
-// constructCreateReq, replaying source env vars since the template merge
-// path does not carry CreateTimeEnvVars.
+// constructCreateReq, replaying only the environment validated against
+// the live source. The template merge must not reintroduce revoked values.
 func buildForkCreateReq(
 	requestID string,
 	snapshotID string,
@@ -335,9 +345,10 @@ func forkSandboxFromSource(
 		return errors.New("snapshot create returned empty snapshot id")
 	}
 
-	// Replay source env vars from the snapshot spec (template merge omits them).
-	envVars := inheritedForkEnvVars(ctx, snapshotID)
-	resp.Results = forkSandboxFromSnapshot(ctx, requestID, snapshotID, count, timeout, envVars, alias, mode)
+	inputs, inputErr := inheritedForkInputs(ctx, sandboxID, snapshotID)
+	if inputErr == nil {
+		resp.Results = forkSandboxFromSnapshot(ctx, requestID, snapshotID, count, timeout, inputs, alias, mode)
+	}
 
 	// Reclaim off the response path: a synchronous delete could push the
 	// response past its write deadline.
@@ -355,7 +366,7 @@ func forkSandboxFromSource(
 			CubeLog.WithContext(reclaimCtx).Warnf("delete temp fork snapshot %s failed: %v", snapshotID, err)
 		}
 	}()
-	return nil
+	return inputErr
 }
 
 // resolveSourceSandboxAlias returns the source sandbox's template alias from
@@ -368,16 +379,36 @@ func resolveSourceSandboxAlias(ctx context.Context, sandboxID string) string {
 	return strings.TrimSpace(spec.Annotations[constants.CubeAnnotationAppSnapshotTemplateAlias])
 }
 
-// inheritedForkEnvVars returns the source sandbox env vars stored in the
-// snapshot spec; nil on read failure so a fork never fails on a spec lookup.
-func inheritedForkEnvVars(ctx context.Context, snapshotID string) map[string]string {
+// Pair the snapshot environment with the live source's bindings. A snapshot
+// may predate rotation/revocation, or be reconstructed from a base template.
+// Never trust a saved template to grant credentials to a new sandbox.
+func inheritedForkInputs(ctx context.Context, sandboxID, snapshotID string) (forkInputs, error) {
 	tpl, err := templatecenter.GetTemplateRequest(ctx, snapshotID)
 	if err != nil {
-		CubeLog.WithContext(ctx).Warnf("read fork snapshot spec %s env vars failed: %v", snapshotID, err)
-		return nil
+		return forkInputs{}, fmt.Errorf("read fork snapshot spec: %w", err)
 	}
-	if tpl == nil || len(tpl.CreateTimeEnvVars) == 0 {
-		return nil
+	if tpl == nil {
+		return forkInputs{}, nil
 	}
-	return maps.Clone(tpl.CreateTimeEnvVars)
+	if tpl.CredentialRevocationPending {
+		return forkInputs{}, errors.New("source credential state unavailable for fork")
+	}
+	inputs := forkInputs{envVars: snapshotEnvironment(tpl, false)}
+	if tpl.CubeNetworkConfig == nil || len(tpl.CubeNetworkConfig.Credentials) == 0 {
+		return inputs, nil
+	}
+	source, err := sandboxspec.Get(ctx, sandboxID)
+	if err != nil || source == nil || source.CredentialRevocationPending {
+		return forkInputs{}, errors.New("source credential state unavailable for fork")
+	}
+	if source.CubeNetworkConfig != nil {
+		for _, c := range source.CubeNetworkConfig.Credentials {
+			if c.GetPlaceholder() == "" || tpl.CreateTimeEnvVars[c.Name] != c.Placeholder {
+				return forkInputs{}, errors.New("fork credential does not match snapshot environment")
+			}
+			inputs.envVars[c.Name] = c.Placeholder
+			inputs.credentials = append(inputs.credentials, c)
+		}
+	}
+	return inputs, nil
 }

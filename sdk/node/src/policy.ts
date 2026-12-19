@@ -87,8 +87,10 @@ export interface Rule {
 }
 
 /** E2B per-host request transform entry. */
+export type Credential = { value: string; injectionLocation?: { header?: boolean; body?: boolean } };
+export type Credentials = Record<string, Credential & { allowedHosts: string[] }>;
 export interface E2BTransformEntry {
-  transform: { headers: Record<string, string> };
+  transform: { headers: Record<string, string> } | { credentials: Record<string, string | Credential> };
 }
 
 /** E2B per-host request transforms (host -> list of transform entries). */
@@ -268,6 +270,9 @@ export function convertE2BPerHostRules(rules: E2BPerHostRules): Rule[] {
             `${JSON.stringify(unknown)}; only 'transform' is supported`,
         );
       }
+      if (transform && typeof transform === "object" && "credentials" in transform) {
+        throw new Error("Credential transforms must be bound using Sandbox.create or updateNetwork");
+      }
       const injects = convertE2BTransformToInject(transform);
       const suffix = entries.length === 1 ? "" : `-${index}`;
       converted.push({
@@ -278,6 +283,42 @@ export function convertE2BPerHostRules(rules: E2BPerHostRules): Rule[] {
     });
   }
   return converted;
+}
+
+export function credentialPolicy(net: { rules?: NetworkRules; credentials?: Credentials }) {
+  const names = new Set<string>();
+  const credentials: Record<string, unknown>[] = [];
+  function bind(name: string, spec: Credential | string, hosts: string[]) {
+    if (!name || names.has(name) || !Array.isArray(hosts) || !hosts.length) {
+      throw new Error("Credentials require unique names and allowed hosts");
+    }
+    const c = typeof spec === "string" ? { value: spec } : spec;
+    if (!c || typeof c.value !== "string" || Object.keys(c).some(k => !["value", "injectionLocation", "allowedHosts"].includes(k))) {
+      throw new Error("Invalid credential specification");
+    }
+    names.add(name);
+    credentials.push({ name, secret: c.value, allowed_hosts: hosts, injection_location: c.injectionLocation });
+  }
+  for (const [name, spec] of Object.entries(net.credentials ?? {})) bind(name, spec, spec.allowedHosts);
+  let rules = net.rules;
+  if (rules && isE2BPerHostRules(rules)) {
+    rules = Object.entries(rules).flatMap(([host, entries]): Rule[] => {
+      const t = entries?.[0]?.transform;
+      if (t && typeof t === "object" && "credentials" in t) {
+        if (!host || !Array.isArray(entries) || entries.length !== 1 || Object.keys(entries[0]).length !== 1 ||
+            Object.keys(t).length !== 1 || !t.credentials || typeof t.credentials !== "object" || Array.isArray(t.credentials) || !Object.keys(t.credentials).length) {
+          throw new Error("Invalid credential transform");
+        }
+        for (const [name, spec] of Object.entries(t.credentials)) {
+          if (typeof spec !== "string" && "allowedHosts" in spec) throw new Error("The rule already specifies the host");
+          bind(name, spec, [host]);
+        }
+        return [{ name: `e2b-transform-${host}`, match: { host, scheme: "https", port: 443 }, action: { allow: true } }];
+      }
+      return convertE2BPerHostRules({ [host]: entries });
+    });
+  }
+  return { rules, credentials };
 }
 
 /**
