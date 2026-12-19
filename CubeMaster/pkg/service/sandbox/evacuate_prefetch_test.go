@@ -16,6 +16,8 @@ import (
 	"gorm.io/gorm/logger"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/snapshotsource"
@@ -107,4 +109,58 @@ func TestEvacuateNodeDryRunCountsPlanned(t *testing.T) {
 	require.Equal(t, 0, result.Skipped)
 	require.Equal(t, 0, result.Succeeded)
 	require.Equal(t, EvacuatePlanned, result.Items[0].State)
+}
+
+func TestEvacuateNodeUsesAuthoritativeSourceNodeForCordonCheck(t *testing.T) {
+	newEvacuationSpecStore(t)
+	restoreCache := localcache.ResetNodeCacheForTest()
+	t.Cleanup(restoreCache)
+
+	// localcache still thinks node-a is schedulable.
+	localcache.SetNodeForTest(&node.Node{InsID: "node-a", IP: "10.0.0.1", Healthy: false})
+
+	origHealthy := healthyNodeList
+	origList := listEvacuationSnapshotsFn
+	origGet := getEvacuationSnapshotsFn
+	t.Cleanup(func() {
+		healthyNodeList = origHealthy
+		listEvacuationSnapshotsFn = origList
+		getEvacuationSnapshotsFn = origGet
+	})
+	healthyNodeList = func() node.NodeList {
+		return node.NodeList{{InsID: "node-b", IP: "10.0.0.2", Healthy: true}}
+	}
+	listEvacuationSnapshotsFn = func(context.Context, []string) (map[string][]snapshotsource.Snapshot, error) {
+		return map[string][]snapshotsource.Snapshot{}, nil
+	}
+	getEvacuationSnapshotsFn = func(context.Context, []string) (map[string]*snapshotsource.Snapshot, error) {
+		return map[string]*snapshotsource.Snapshot{}, nil
+	}
+
+	// Without SourceNode, stale localcache rejects evacuation.
+	_, err := EvacuateNode(context.Background(), EvacuateOptions{
+		SourceNodeID: "node-a",
+		SandboxIDs:   []string{"missing-sb"},
+	})
+	require.ErrorContains(t, err, "still schedulable")
+
+	// With an authoritative cordoned SourceNode, evacuation passes the cordon check.
+	src := &node.Node{InsID: "node-a", IP: "10.0.0.1"}
+	src.SetSchedulingDisabled(true)
+	res, err := EvacuateNode(context.Background(), EvacuateOptions{
+		SourceNodeID: "node-a",
+		SourceNode:   src,
+		SandboxIDs:   []string{"missing-sb"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, res.Skipped)
+
+	// With an authoritative uncordoned SourceNode, evacuation is still rejected.
+	uncordoned := &node.Node{InsID: "node-a", IP: "10.0.0.1"}
+	_, err = EvacuateNode(context.Background(), EvacuateOptions{
+		SourceNodeID: "node-a",
+		SourceNode:   uncordoned,
+		SandboxIDs:   []string{"missing-sb"},
+	})
+	require.ErrorContains(t, err, "still schedulable")
 }
