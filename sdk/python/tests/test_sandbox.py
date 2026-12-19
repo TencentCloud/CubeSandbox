@@ -336,6 +336,31 @@ class TestCreate:
         body = m.call_args.kwargs["json"]
         assert body["lifecycle"] == {"autoResume": True}
 
+    @pytest.mark.parametrize(
+        "lifecycle",
+        [
+            {"onTimeout": "pause"},  # camelCase wire name, not the SDK key
+            {"autoResume": True},
+            {"on_timeout": "pause", "auto_resum": True},  # typo
+        ],
+    )
+    def test_create_lifecycle_unknown_key_raises(self, lifecycle):
+        # Unknown keys must not be silently dropped: a camelCase or
+        # misspelled key would otherwise create the sandbox with the
+        # server-side default lifecycle instead of the requested one.
+        with pytest.raises(ValueError, match="lifecycle has unsupported keys"):
+            Sandbox.create(lifecycle=lifecycle, config=make_config())
+
+    @pytest.mark.parametrize("auto_resume", ["false", "true", 1, 0, None])
+    def test_create_lifecycle_auto_resume_must_be_bool(self, auto_resume):
+        # bool("false") is True, so coercing would silently enable
+        # auto-resume for callers passing a stringified flag.
+        with pytest.raises(ValueError, match="auto_resume must be a bool"):
+            Sandbox.create(
+                lifecycle={"on_timeout": "pause", "auto_resume": auto_resume},
+                config=make_config(),
+            )
+
 
 # ── MCP gateway (E2B-compatible ``mcp`` option) ───────────────────────────────
 
