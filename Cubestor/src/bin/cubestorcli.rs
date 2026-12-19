@@ -11244,7 +11244,7 @@ Connect a volume through the frontend selected by --config or --frontend.
 NBD:
   --name NAME           Export name.
   --listen ADDR:PORT    Daemon TCP address. Default is the NBD listen address in --config.
-  --control ENDPOINT    Daemon control socket for --reclaimable. Defaults to config or /run/cubestor/control/<ip>-<port>.ctl.
+  --control ENDPOINT    Daemon Unix control socket for --reclaimable. Defaults to config or <control-dir>/<ip>-<port>.ctl.
   --device PATH         /dev/nbdN. Omitted picks a free device.
   --timeout SEC         Kernel timeout.
   --blocksize BYTES     Kernel logical block size.
@@ -11254,7 +11254,7 @@ NBD:
 NVMe:
   --name NAME           Namespace name.
   --listen ADDR:PORT    Discovery address. Default comes from the config.
-  --control ENDPOINT    Daemon control socket for --reclaimable. Defaults to config or /run/cubestor/control/<ip>-<port>.ctl.
+  --control ENDPOINT    Daemon Unix control socket for --reclaimable. Defaults to config or <control-dir>/<ip>-<port>.ctl.
   --readonly            Connect read-only.
   --reclaimable         Mark the attached overlay volume READONLY | RECLAIMABLE via the daemon control socket (requires --readonly).
   --reconnect-delay SEC
@@ -11265,7 +11265,7 @@ NVMe:
 ublk:
   --name NAME           Export name.
   --listen ADDR:PORT    Daemon ublk control address (default 127.0.0.1:10810).
-  --control ENDPOINT    Daemon control socket for --reclaimable. Defaults to config or /run/cubestor/control/<ip>-<port>.ctl.
+  --control ENDPOINT    Daemon Unix control socket for --reclaimable. Defaults to config or <control-dir>/<ip>-<port>.ctl.
   --device PATH         /dev/ublkbN. Omitted lets the kernel pick a free device id.
   --readonly            Attach read-only.
   --reclaimable         Mark the attached overlay volume READONLY | RECLAIMABLE via the daemon control socket (requires --readonly).
@@ -13394,7 +13394,7 @@ end
                 |_| None,
             )
             .as_deref(),
-            Some("/run/cubestor/control/127.0.0.1-19999.ctl")
+            Some(base.join("127.0.0.1-19999.ctl").to_string_lossy().as_ref())
         );
     }
 

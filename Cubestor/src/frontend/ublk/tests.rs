@@ -354,7 +354,7 @@ fn open_backend_session_falls_back_to_readonly_only_on_eacces_or_erofs() {
         fn shutdown(&self) {}
     }
 
-    for errno in [libc::EACCES, libc::EROFS] {
+    for errno in [libc::EACCES, libc::EROFS, libc::EPERM] {
         let stub = StubBackend {
             rw_err: Some(errno),
             calls: Mutex::new(Vec::new()),

@@ -14,7 +14,7 @@ The output includes frontend and backend request counts, bytes, errors, latency 
 
 ## Stats channel
 
-The control socket (`control-socket` / `--control`, defaulting to `/run/cubestor/control/<ip>-<port>.ctl` for every frontend) creates a separate local Unix or loopback TCP listener that is not part of the NBD, NVMe, or ublk data protocols. `cubestorcli stats` reads cumulative tables and can calculate rates with `--interval`, filter by export, and select `all`, `frontend`, `backend`, or `nbd`.
+The control socket (`control-socket` / `--control`, defaulting to `/run/cubestor/control/<ip>-<port>.ctl` for root or `$XDG_RUNTIME_DIR`/`$TMPDIR` for non-root on every frontend) creates a separate local Unix or loopback TCP listener that is not part of the NBD, NVMe, or ublk data protocols. `cubestorcli stats` reads cumulative tables and can calculate rates with `--interval`, filter by export, and select `all`, `frontend`, `backend`, or `nbd`.
 
 With `--perf`, `cubestorcli stats` displays a **per-worker × I/O stage** latency breakdown (`p50/p90/p99` in microseconds per column, prefixed with a stage legend and followed by an exact cross-worker `ALL` summary row). Each worker maintains its own single-writer log-linear histograms with zero cross-thread lock contention. Stage profiling is disabled by default (`[common] perf = false`) and can be enabled at startup (`--perf`) or toggled live over the control socket (`cubestorcli stats --perf-on` / `--perf-off` / `--perf-reset`), with `--op all|read|write|flush|other`, `--interval` window percentiles, and `--all-stages`.
 

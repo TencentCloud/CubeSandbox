@@ -737,8 +737,8 @@ pub(super) fn compute_params(
 /// or `CUBESTOR_L_F_READONLY`); device-level write protection is enforced via
 /// `UBLK_ATTR_READ_ONLY` and `worker.rs`. When the daemon is writable but the
 /// device is requested read-only, fall back to `readonly = true` on `EACCES`
-/// / `EROFS` so read-only backing files (e.g. `0444`) still attach and
-/// recover cleanly.
+/// / `EROFS` / `EPERM` so read-only or immutable backing files (e.g. `0444`
+/// or `chattr +i`) still attach and recover cleanly.
 pub(super) fn open_backend_session(
     backend: &dyn Backend,
     export: &str,
@@ -750,7 +750,7 @@ pub(super) fn open_backend_session(
         Err(err)
             if !daemon_readonly
                 && device_readonly
-                && matches!(err.errno, libc::EACCES | libc::EROFS) =>
+                && matches!(err.errno, libc::EACCES | libc::EROFS | libc::EPERM) =>
         {
             backend.open(export, true)?
         }

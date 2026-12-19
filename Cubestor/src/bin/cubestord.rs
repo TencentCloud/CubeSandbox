@@ -539,17 +539,9 @@ fn run() -> Result<i32, String> {
     if common.control_socket.is_none() {
         if let ListenAddr::Unix(ref path) = control_addr {
             if let Some(parent) = path.parent() {
-                if let Err(err) = fs::create_dir_all(parent) {
+                if let Err(err) = control::ensure_default_control_dir(parent) {
                     server.shutdown();
-                    return fail_startup(
-                        &mut notify,
-                        format!("create control socket dir {}: {err}", parent.display()),
-                    );
-                }
-                // SAFETY: `geteuid` has no preconditions and is always safe.
-                if unsafe { libc::geteuid() } != 0 {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                    return fail_startup(&mut notify, err);
                 }
             }
         }
