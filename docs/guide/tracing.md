@@ -41,6 +41,16 @@ A few boundaries are worth knowing:
 - Propagation uses W3C Trace Context. Requests from SDKs that do not propagate context are still traced server-side — you get the full server trace, just without the client's own spans.
 - Clone and other SDK-composed workflows are not merged into a single trace. When guest tracing is enabled, supported `cube-agent` RPCs appear under their parent `cube-shim` spans.
 
+### Idle timeout
+
+Cubelet starts a new `cubelet.idle.report` trace when it reports an idle candidate. Routine timer checks and policy refreshes do not start traces. Each retry is a separate attempt. With tracing enabled on both services, CubeMaster continues the trace over HTTP under `POST /internal/v1/idle/candidates` and records `cubemaster.idle.evaluate`. Search Tempo by sandbox ID:
+
+```traceql
+{ name = "cubemaster.idle.evaluate" && span.cube.sandbox_id = "YOUR_SANDBOX_ID" }
+```
+
+Key evaluation attributes: `cube.sandbox_id`, `cube.node_id`, `cube.action`, `cube.idle.outcome` (`completed`/`policy_changed`/`binding_missing`/`failed`/`deferred`), `cube.idle.defer_reason`, and `http.response.status_code`. A stale policy (`policy_changed`) or missing binding (`binding_missing`) skips execution. For `deferred`, inspect `cube.idle.defer_reason`. Both deferral and action failure return HTTP 503. Only attempted actions produce `cubemaster.idle.kill` or `cubemaster.idle.pause`, with `completed` or `failed` on the evaluation span.
+
 ## Enabling tracing
 
 Tracing is **off by default**. Turn it on alongside the observability stack — no separate trace receiver is needed unless you want to forward to your own backend.

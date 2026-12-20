@@ -25,6 +25,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/rediskey"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/wrapredis"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubeproxy"
@@ -35,6 +36,9 @@ import (
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	nodecode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -147,19 +151,47 @@ func TestIdleCandidatePauseBranchAndExitedDefer(t *testing.T) {
 	})
 	patches.ApplyFunc(cubeproxy.PurgeRouteCache, func(context.Context, string, string) error { return nil })
 
+	rec := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
+	prev := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	defer otel.SetTracerProvider(prev)
+	defer provider.Shutdown(context.Background())
+	ctx, root := telemetry.Start(context.Background(), "test.idle")
+	defer root.End()
+
 	// Exited sandbox with on_timeout=pause is deferred without calling pause.
-	code, _ := sandbox.ProcessIdleCandidate(context.Background(), sandbox.IdleCandidate{
+	code, _ := sandbox.ProcessIdleCandidate(ctx, sandbox.IdleCandidate{
 		SandboxID: "sb-pause", NodeID: "n", PolicyID: "policy", Exited: true,
 	})
 	require.Equal(t, http.StatusServiceUnavailable, code)
 	require.Zero(t, pauseCalls)
 
 	// Running sandbox with on_timeout=pause dispatches pause and completes.
-	code, _ = sandbox.ProcessIdleCandidate(context.Background(), sandbox.IdleCandidate{
+	code, _ = sandbox.ProcessIdleCandidate(ctx, sandbox.IdleCandidate{
 		SandboxID: "sb-pause", NodeID: "n", PolicyID: "policy",
 	})
 	require.Equal(t, http.StatusOK, code)
 	require.Equal(t, 1, pauseCalls)
+
+	var pauseID string
+	var stages []sdktrace.ReadOnlySpan
+	for _, span := range rec.Ended() {
+		switch span.Name() {
+		case telemetry.SpanIdlePause:
+			require.Empty(t, pauseID, "only the running sandbox should attempt pause")
+			pauseID = span.SpanContext().SpanID().String()
+		case telemetry.SpanSandboxPausePrepare, telemetry.SpanSandboxPauseRuntime, telemetry.SpanSandboxPauseFinalize:
+			stages = append(stages, span)
+		}
+	}
+	require.NotEmpty(t, pauseID)
+	var names []string
+	for _, stage := range stages {
+		require.Equal(t, pauseID, stage.Parent().SpanID().String())
+		names = append(names, stage.Name())
+	}
+	require.Equal(t, []string{telemetry.SpanSandboxPausePrepare, telemetry.SpanSandboxPauseRuntime, telemetry.SpanSandboxPauseFinalize}, names)
 }
 
 func TestIdleNodeRoutesRejectMissingNodeID(t *testing.T) {

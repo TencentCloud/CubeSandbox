@@ -6,6 +6,7 @@ package sandbox
 
 import (
 	"context"
+	"net/http"
 	"strings"
 	"sync"
 
@@ -199,4 +200,59 @@ func enterResumeFinalizeStage(ctx context.Context, sandboxID, snapID, targetIP, 
 		return ctx
 	}
 	return s.enter(ctx, s.finalize, resumeStageAttrs(sandboxID, snapID, targetIP, backend, crossNode)...)
+}
+
+type idleEvaluation struct {
+	sandboxID string
+	span      telemetry.Span
+	attempted bool
+	reason    string
+}
+
+func startIdleEvaluation(ctx context.Context, c IdleCandidate) (context.Context, *idleEvaluation) {
+	ctx, span := telemetry.StartSpanIfTraced(ctx, telemetry.SpanIdleEvaluate,
+		telemetry.Str(telemetry.AttrSandboxID, c.SandboxID), telemetry.Str(telemetry.AttrNodeID, c.NodeID))
+	return ctx, &idleEvaluation{span: span, sandboxID: c.SandboxID}
+}
+
+// deferred records a normal wait-and-retry decision; it must not mark the span as an error.
+func (e *idleEvaluation) deferred(reason string) { e.reason = reason }
+
+func (e *idleEvaluation) finish(code *int) {
+	outcome := "deferred"
+	switch *code {
+	case http.StatusOK:
+		outcome = "completed"
+	case http.StatusConflict:
+		outcome = "policy_changed"
+	case http.StatusNotFound:
+		outcome = "binding_missing"
+	default:
+		if e.attempted {
+			outcome = "failed"
+			e.span.SetError("idle action failed")
+		}
+	}
+	e.span.SetAttrs(telemetry.Str("cube.idle.outcome", outcome))
+	if outcome == "deferred" && e.reason != "" {
+		e.span.SetAttrs(telemetry.Str("cube.idle.defer_reason", e.reason))
+	}
+	e.span.End(nil)
+}
+
+// Called only after acquiring the lock and revalidating the current policy.
+func (e *idleEvaluation) action(ctx context.Context, action string, code *int) (context.Context, func()) {
+	e.attempted = true
+	e.span.SetAttrs(telemetry.Str(telemetry.AttrAction, action))
+	name := telemetry.SpanIdleKill
+	if action == "pause" {
+		name = telemetry.SpanIdlePause
+	}
+	ctx, span := telemetry.StartSpanIfTraced(ctx, name, telemetry.Str(telemetry.AttrSandboxID, e.sandboxID))
+	return ctx, func() {
+		if *code != http.StatusOK {
+			span.SetError("idle action failed")
+		}
+		span.End(nil)
+	}
 }

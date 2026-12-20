@@ -458,3 +458,20 @@ func TestStageAndRecordRetCodeHelpers(t *testing.T) {
 		t.Errorf("cubelet child status = %v, want Unset", byName[SpanCreateCubelet].Status().Code)
 	}
 }
+
+func TestGinMiddlewareTracesIdleCandidatesOnly(t *testing.T) {
+	exp, flush := setupTest(t)
+	r := gin.New()
+	r.Use(GinMiddleware())
+	for _, path := range []string{"/internal/v1/idle/candidates", "/internal/v1/idle/policies"} {
+		r.POST(path, func(c *gin.Context) { c.Status(http.StatusConflict) })
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		req.Header.Set("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+		r.ServeHTTP(httptest.NewRecorder(), req)
+	}
+	flush()
+	spans := exp.snapshot()
+	if len(spans) != 1 || spans[0].Name() != "POST /internal/v1/idle/candidates" || spans[0].Parent().SpanID().String() != "00f067aa0ba902b7" {
+		t.Fatalf("unexpected idle spans: %v", spans)
+	}
+}

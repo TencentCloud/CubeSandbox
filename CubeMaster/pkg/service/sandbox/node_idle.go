@@ -68,17 +68,19 @@ type IdleCandidate struct {
 // per-sandbox lock, then dispatches a regular pause or delete to Cubelet.
 // Returns 404 when the sandbox is no longer owned by the reporting node, or
 // 409 with the latest IdlePolicy when the node's cached policy_id is stale.
-func ProcessIdleCandidate(ctx context.Context, c IdleCandidate) (int, *IdlePolicy) {
+func ProcessIdleCandidate(ctx context.Context, c IdleCandidate) (code int, current *IdlePolicy) {
+	ctx, evaluation := startIdleEvaluation(ctx, c)
+	defer evaluation.finish(&code)
 	wait, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
-	code := http.StatusServiceUnavailable
-	var current *IdlePolicy
+	code = http.StatusServiceUnavailable
 	requestID := uuid.NewString()
 	err := sandboxlock.WithLock(wait, c.SandboxID, sandboxlock.Options{Value: "idle", TTL: sandboxlock.PauseTTL}, func(held context.Context) error {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(held), 140*time.Second)
 		defer cancel()
 		route, routeErr := localcache.ReadPublishedRoute(c.SandboxID)
 		if routeErr != nil {
+			evaluation.deferred("route_read")
 			log.G(ctx).Warnf("idle candidate deferred: read route sandbox=%s node=%s: %v", c.SandboxID, c.NodeID, routeErr)
 			return nil
 		}
@@ -88,6 +90,7 @@ func ProcessIdleCandidate(ctx context.Context, c IdleCandidate) (int, *IdlePolic
 		}
 		rows, polErr := lookupPolicies(ctx, []string{c.SandboxID})
 		if polErr != nil {
+			evaluation.deferred("policy_read")
 			log.G(ctx).Warnf("idle candidate deferred: lookup policy sandbox=%s node=%s: %v", c.SandboxID, c.NodeID, polErr)
 			return nil
 		}
@@ -104,29 +107,41 @@ func ProcessIdleCandidate(ctx context.Context, c IdleCandidate) (int, *IdlePolic
 		}
 		if rec, err := pausesnap.GetBySandbox(ctx, c.SandboxID); !errors.Is(err, pausesnap.ErrNotFound) {
 			if err != nil {
+				evaluation.deferred("pause_binding_read")
 				log.G(ctx).Warnf("idle candidate deferred: read pause binding sandbox=%s node=%s: %v", c.SandboxID, c.NodeID, err)
 			} else {
+				evaluation.deferred("pause_binding_active")
 				log.G(ctx).Infof("idle candidate deferred: active pause binding sandbox=%s node=%s status=%s", c.SandboxID, c.NodeID, rec.Status)
 			}
 			return nil
 		}
 		ip, err := localcache.PublishedNodeIP(c.NodeID)
 		if err != nil || net.ParseIP(ip) == nil {
+			evaluation.deferred("node_endpoint")
 			log.G(ctx).Warnf("idle candidate deferred: node endpoint unavailable sandbox=%s node=%s ip=%q err=%v", c.SandboxID, c.NodeID, ip, err)
 			return nil
 		}
 		switch p.OnTimeout {
 		case "pause":
 			if c.Exited {
+				evaluation.deferred("sandbox_exited")
 				log.G(ctx).Infof("idle candidate pause deferred sandbox=%s node=%s: sandbox is exited", c.SandboxID, c.NodeID)
 				return nil
 			}
-			rsp := pauseSandbox(ctx, &types.UpdateRequest{RequestID: requestID, SandboxID: c.SandboxID, Action: "pause", InstanceType: p.InstanceType}, c.NodeID, ip)
+			ctx, finish := evaluation.action(ctx, "pause", &code)
+			defer finish()
+			req := &types.UpdateRequest{RequestID: requestID, SandboxID: c.SandboxID, Action: "pause", InstanceType: p.InstanceType}
+			stages, ctx := startUpdateTrace(ctx, req)
+			var rsp *types.Res
+			defer stages.finish(&rsp)
+			rsp = pauseSandbox(ctx, req, c.NodeID, ip)
 			if rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
 				log.G(ctx).Infof("idle candidate pause deferred sandbox=%s node=%s code=%d msg=%s", c.SandboxID, c.NodeID, rsp.Ret.RetCode, rsp.Ret.RetMsg)
 				return nil
 			}
 		case "kill":
+			ctx, finish := evaluation.action(ctx, "kill", &code)
+			defer finish()
 			req := &cubebox.DestroyCubeSandboxRequest{RequestID: requestID, SandboxID: c.SandboxID, Annotations: map[string]string{constants.CubeAnnotationsKillReason: "timeout", constants.CubeAnnotationsInsType: p.InstanceType}}
 			stampDestroyStorageBackend(ctx, c.SandboxID, req)
 			if err := destroyRunningLocked(ctx, cubelet.GetCubeletAddr(ip), req); err != nil {
@@ -140,6 +155,7 @@ func ProcessIdleCandidate(ctx context.Context, c IdleCandidate) (int, *IdlePolic
 				lifecyclePublisher.PublishContext(ctx, webhook.TypeKilled, c.SandboxID, "", webhook.LifecycleFields{KillReason: "timeout"})
 			}
 		default:
+			evaluation.deferred("unsupported_action")
 			log.G(ctx).Warnf("idle candidate deferred: unsupported on_timeout=%q sandbox=%s node=%s", p.OnTimeout, c.SandboxID, c.NodeID)
 			return nil
 		}
@@ -147,6 +163,9 @@ func ProcessIdleCandidate(ctx context.Context, c IdleCandidate) (int, *IdlePolic
 		return nil
 	})
 	if err != nil {
+		if !evaluation.attempted {
+			evaluation.deferred("lock_unavailable")
+		}
 		log.G(ctx).Warnf("idle candidate unavailable sandbox=%s node=%s: %v", c.SandboxID, c.NodeID, err)
 		return http.StatusServiceUnavailable, nil
 	}

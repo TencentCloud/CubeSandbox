@@ -41,6 +41,16 @@ containerd 插桩还会记录 Task、RPC 和传输等 span，归属到对应调�
 - 上下文传播采用 W3C Trace Context。未透传上下文的 SDK 发来的请求仍会在服务端生成完整 trace，只是缺少客户端自身的 span。
 - 克隆等由 SDK 组合的多次调用不会合并成同一条 trace。开启 Guest 追踪后，支持的 `cube-agent` RPC 会作为子 span 挂在对应 `cube-shim` span 下。
 
+### 空闲超时
+
+Cubelet 上报空闲候选时以 `cubelet.idle.report` 开启新链路，每次重试独立起链。常规定时检查和策略刷新不产生链路。两个服务均启用追踪时，CubeMaster 通过 HTTP 延续链路并在 `POST /internal/v1/idle/candidates` Server Span 下记录 `cubemaster.idle.evaluate`。在 Tempo 中按沙箱 ID 查询：
+
+```traceql
+{ name = "cubemaster.idle.evaluate" && span.cube.sandbox_id = "YOUR_SANDBOX_ID" }
+```
+
+评估 Span 的关键属性包括：`cube.sandbox_id`、`cube.node_id`、`cube.action`、`cube.idle.outcome`（`completed`/`policy_changed`/`binding_missing`/`failed`/`deferred`）、`cube.idle.defer_reason` 和 `http.response.status_code`。策略已变更（`policy_changed`）或绑定缺失（`binding_missing`）时会跳过执行。暂缓处理（`deferred`）时可查看 `cube.idle.defer_reason`。暂缓处理和执行失败都会返回 HTTP 503。只有尝试执行时才会产生 `cubemaster.idle.kill` 或 `cubemaster.idle.pause`，评估结果为 `completed` 或 `failed`。
+
 ## 启用追踪
 
 链路追踪**默认关闭**。随可观测栈一并开启即可，无需额外自备接收端（如需推送到自有追踪平台，见下文「接入外部追踪后端」）。

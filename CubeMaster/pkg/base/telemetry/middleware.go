@@ -15,6 +15,7 @@ import (
 )
 
 var tracedRoutes = map[string]bool{
+	"POST /internal/v1/idle/candidates":       true,
 	"DELETE /cube/sandbox":                    true,
 	"DELETE /cube/sandbox/:sandbox_id":        true,
 	"POST /cube/sandbox":                      true,
