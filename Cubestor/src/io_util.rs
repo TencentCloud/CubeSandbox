@@ -418,18 +418,23 @@ pub fn pwrite_zero_blocks_direct(
 /// Start asynchronous writeback of dirty pages in `[offset, offset + len)`
 /// without waiting for completion and without evicting the pages from cache.
 pub fn sync_file_range_write(fd: RawFd, offset: u64, len: u64) -> io::Result<()> {
+    sync_file_range_flags(fd, offset, len, libc::SYNC_FILE_RANGE_WRITE)
+}
+
+/// Wait for any in-flight writeback on `[offset, offset + len)` to finish
+/// without initiating new writeback or waiting on later writes.
+pub fn sync_file_range_wait_before(fd: RawFd, offset: u64, len: u64) -> io::Result<()> {
+    sync_file_range_flags(fd, offset, len, libc::SYNC_FILE_RANGE_WAIT_BEFORE)
+}
+
+fn sync_file_range_flags(fd: RawFd, offset: u64, len: u64, flags: u32) -> io::Result<()> {
     if len == 0 {
         return Ok(());
     }
     loop {
         // SAFETY: Kernel validates `fd`, `offset`, `len`, and flags.
         let rc = unsafe {
-            libc::sync_file_range(
-                fd,
-                offset as libc::off64_t,
-                len as libc::off64_t,
-                libc::SYNC_FILE_RANGE_WRITE,
-            )
+            libc::sync_file_range(fd, offset as libc::off64_t, len as libc::off64_t, flags)
         };
         if rc == 0 {
             return Ok(());
@@ -1402,10 +1407,12 @@ mod tests {
         let total = 600 * 1024usize; // > DIRECT_BOUNCE_MAX (512 KiB) to test multi-chunk loop
         file.set_len(total as u64).expect("set_len");
 
-        // Test sync_file_range_write + fadvise_random on regular file.
+        // Test sync_file_range_write + sync_file_range_wait_before + fadvise_random on regular file.
         super::fadvise_random(fd).expect("fadvise_random");
         super::sync_file_range_write(fd, 0, 0).expect("empty sync_file_range");
+        super::sync_file_range_wait_before(fd, 0, 0).expect("empty sync_file_range wait");
         let _ = super::sync_file_range_write(fd, 0, 4096);
+        let _ = super::sync_file_range_wait_before(fd, 0, 4096);
 
         // Open O_DIRECT write fd when the temp filesystem supports it; otherwise
         // still exercise pwrite_full_direct/pwrite_zero_blocks_direct on `fd`.

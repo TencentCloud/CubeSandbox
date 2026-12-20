@@ -4,7 +4,7 @@
 //! Best-effort local data writeback. One worker owns each shard; it never
 //! acquires an image or page lock. Only flush/FUA provides durability.
 
-use crate::io_util::{lock_unpoison, sync_file_range_write};
+use crate::io_util::{lock_unpoison, sync_file_range_wait_before, sync_file_range_write};
 use crate::observe;
 use std::collections::{BTreeSet, HashMap};
 use std::io;
@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 
 const PAGE: u64 = 4096;
 const REGION: u64 = 8 << 20;
+/// Coalesce clean gaps up to 16 KiB within a region to reduce syscalls without
+/// scanning across large untouched ranges.
+const MERGE_GAP_PAGES: u64 = 4;
 const DEFAULT_MAX_AGE_MS: u64 = 1000;
 const MIN_MAX_AGE_MS: u64 = 1;
 const MAX_MAX_AGE_MS: u64 = 3_600_000;
@@ -136,7 +139,7 @@ impl Pool {
         submit: impl FnMut(RawFd, u64, u64) -> io::Result<()> + Send + 'static,
     ) -> Self {
         let config = WriteBehindConfig::new(1, PAGE).unwrap();
-        let worker = Worker::start(0, config, submit).unwrap();
+        let worker = Worker::start(0, config, submit, |_, _, _| Ok(())).unwrap();
         Self {
             config,
             slots: vec![Some(worker)],
@@ -153,7 +156,12 @@ impl Pool {
         let index = id as usize % self.slots.len();
         let slot = &mut self.slots[index];
         if slot.is_none() {
-            *slot = Some(Worker::start(index, self.config, sync_file_range_write)?);
+            *slot = Some(Worker::start(
+                index,
+                self.config,
+                sync_file_range_write,
+                sync_file_range_wait_before,
+            )?);
         }
         Ok(slot
             .as_ref()
@@ -195,6 +203,65 @@ impl Region {
             }
         }
         self.bytes - before
+    }
+
+    /// Collect touched page runs clamped to `[self.first, self.end)`, coalescing
+    /// tiny clean gaps (`<= MERGE_GAP_PAGES`) while never bridging large holes.
+    fn runs(&self, base: u64) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        let mut cur_start: Option<u64> = None;
+        let mut cur_end: u64 = 0;
+
+        let mut extend = |out: &mut Vec<(u64, u64)>, run_start: u64, run_end: u64| match cur_start {
+            None => {
+                cur_start = Some(run_start);
+                cur_end = run_end;
+            }
+            Some(_) if run_start <= cur_end + MERGE_GAP_PAGES => {
+                cur_end = cur_end.max(run_end);
+            }
+            Some(start) => {
+                self.push_clamped_run(out, base, start, cur_end);
+                cur_start = Some(run_start);
+                cur_end = run_end;
+            }
+        };
+
+        for (word_idx, &word) in self.touched.iter().enumerate() {
+            if word == 0 {
+                continue;
+            }
+            let word_base = (word_idx as u64) * 64;
+            if word == u64::MAX {
+                extend(&mut out, word_base, word_base + 64);
+                continue;
+            }
+            let mut bits = word;
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as u64;
+                let page = word_base + tz;
+                bits &= bits - 1;
+                extend(&mut out, page, page + 1);
+            }
+        }
+        if let Some(start) = cur_start {
+            self.push_clamped_run(&mut out, base, start, cur_end);
+        }
+        out
+    }
+
+    fn push_clamped_run(
+        &self,
+        out: &mut Vec<(u64, u64)>,
+        base: u64,
+        start_page: u64,
+        end_page: u64,
+    ) {
+        let start = (start_page * PAGE).max(self.first);
+        let end = (end_page * PAGE).min(self.end);
+        if end > start {
+            out.push((base + start, end - start));
+        }
     }
 }
 
@@ -328,15 +395,41 @@ impl Queue {
         }))
     }
 
-    fn run(&self, mut submit: impl FnMut(RawFd, u64, u64) -> io::Result<()>) {
+    #[cfg(test)]
+    fn run(&self, submit: impl FnMut(RawFd, u64, u64) -> io::Result<()>) {
+        self.run_with_wait(submit, |_, _, _| Ok(()));
+    }
+
+    fn run_with_wait(
+        &self,
+        mut submit: impl FnMut(RawFd, u64, u64) -> io::Result<()>,
+        mut wait_before: impl FnMut(RawFd, u64, u64) -> io::Result<()>,
+    ) {
+        // Double-buffered pacing: keep at most one previous batch in flight per
+        // shard during back-to-back submissions so rapid SYNC_FILE_RANGE_WRITE
+        // calls cannot flood the kernel block queue. Released before idling so
+        // an idle worker never pins a closed volume's file descriptor.
+        let mut prev_inflight: Option<(Arc<OwnedFd>, Vec<(u64, u64)>)> = None;
         let mut state = lock_unpoison(&self.state);
         while !state.stop {
             let Some(&(due, id, base)) = state.deadlines.first() else {
+                if let Some(prev) = prev_inflight.take() {
+                    drop(state);
+                    drop(prev);
+                    state = lock_unpoison(&self.state);
+                    continue;
+                }
                 state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
                 continue;
             };
             let now = Instant::now();
             if state.queued < state.config.queue_limit() && due > now {
+                if let Some(prev) = prev_inflight.take() {
+                    drop(state);
+                    drop(prev);
+                    state = lock_unpoison(&self.state);
+                    continue;
+                }
                 state = self
                     .ready
                     .wait_timeout(state, due - now)
@@ -352,14 +445,30 @@ impl Queue {
             // Concurrent writes to this region create a new independent batch.
             let fd = Arc::clone(&volume.fd);
             drop(state);
+
+            if let Some((prev_fd, prev_runs)) = prev_inflight.take() {
+                for (off, len) in prev_runs {
+                    let _ = wait_before(prev_fd.as_raw_fd(), off, len);
+                }
+                drop(prev_fd);
+            }
+
             // Linux rounds the byte range to host pages. PAGE is our
             // accounting unit, not necessarily the host page size.
-            let result = submit(
-                fd.as_raw_fd(),
-                base + region.first,
-                region.end - region.first,
-            );
-            drop(fd);
+            let runs = region.runs(base);
+            let mut result = Ok(());
+            for &(off, len) in &runs {
+                if let Err(err) = submit(fd.as_raw_fd(), off, len) {
+                    result = Err(err);
+                    break;
+                }
+            }
+            if result.is_ok() && !runs.is_empty() {
+                prev_inflight = Some((fd, runs));
+            } else {
+                drop(fd);
+            }
+
             state = lock_unpoison(&self.state);
             state.queued -= region.bytes;
             if let Err(err) = result {
@@ -388,6 +497,8 @@ impl Queue {
                 }
             }
         }
+        drop(state);
+        drop(prev_inflight);
     }
 }
 
@@ -401,12 +512,13 @@ impl Worker {
         index: usize,
         config: WriteBehindConfig,
         submit: impl FnMut(RawFd, u64, u64) -> io::Result<()> + Send + 'static,
+        wait_before: impl FnMut(RawFd, u64, u64) -> io::Result<()> + Send + 'static,
     ) -> io::Result<Self> {
         let queue = Arc::new(Queue::new(config));
         let run = Arc::clone(&queue);
         let handle = thread::Builder::new()
             .name(format!("cubestor-wb-{index}"))
-            .spawn(move || run.run(submit))?;
+            .spawn(move || run.run_with_wait(submit, wait_before))?;
         Ok(Self {
             queue,
             handle: Some(handle),
@@ -779,5 +891,114 @@ mod tests {
         );
         drop(tracker);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn region_runs_split_large_holes_coalesce_small_gaps_and_clamp_subpage() {
+        let now = Instant::now();
+        let max_age = Duration::from_millis(100);
+
+        // 1. Sub-page single write preserves exact byte bounds.
+        let mut r = Region::new(now, max_age);
+        r.mark(512, 1024);
+        assert_eq!(r.runs(0), vec![(512, 512)]);
+
+        // 2. Small gap (<= MERGE_GAP_PAGES = 4 pages) coalesces; larger gap splits.
+        let mut r = Region::new(now, max_age);
+        r.mark(0, PAGE); // page 0
+        r.mark(5 * PAGE, 6 * PAGE); // page 5 (gap = 4 pages -> coalesced)
+        r.mark(11 * PAGE, 12 * PAGE); // page 11 (gap = 5 pages -> split)
+        r.mark(1000 * PAGE, 1000 * PAGE + 512); // far tail sub-page
+        assert_eq!(
+            r.runs(128 * 1024),
+            vec![
+                (128 * 1024, 6 * PAGE),
+                (128 * 1024 + 11 * PAGE, PAGE),
+                (128 * 1024 + 1000 * PAGE, 512),
+            ]
+        );
+
+        // 3. Full contiguous region collapses to one 8 MiB run via u64::MAX fast path.
+        let mut full = Region::new(now, max_age);
+        full.mark(0, REGION);
+        assert_eq!(full.runs(REGION), vec![(REGION, REGION)]);
+    }
+
+    #[test]
+    fn pipelined_wait_before_bounds_inflight_batches_and_releases_fd_when_idle() {
+        let config = WriteBehindConfig::with_limits(1, 4 * PAGE, 1000, 16 << 20).unwrap();
+        let queue = Arc::new(Queue::new(config));
+        let fd = file();
+        let weak = Arc::downgrade(&fd);
+        let tracker = queue.register(1, "pipe", &fd, 0);
+        drop(fd);
+
+        let events = Arc::new(Mutex::new(Vec::<(&'static str, u64, u64)>::new()));
+        let ev_sub = Arc::clone(&events);
+        let ev_wait = Arc::clone(&events);
+        let (done_tx, done_rx) = mpsc::channel();
+        let run = Arc::clone(&queue);
+        let handle = thread::spawn(move || {
+            let mut submitted = 0usize;
+            run.run_with_wait(
+                move |_, off, len| {
+                    lock_unpoison(&ev_sub).push(("write", off, len));
+                    submitted += 1;
+                    if submitted == 3 {
+                        done_tx.send(()).unwrap();
+                    }
+                    Ok(())
+                },
+                move |_, off, len| {
+                    lock_unpoison(&ev_wait).push(("wait", off, len));
+                    Ok(())
+                },
+            );
+        });
+
+        // Submit 3 back-to-back threshold-sized regions (each with two disjoint runs).
+        // Batch 2 must wait for batch 1's runs before starting, and batch 3 must wait
+        // for batch 2's runs before starting.
+        for r in 0..3u64 {
+            let base = r * REGION;
+            tracker.record(0, base, 2 * PAGE);
+            tracker.record(0, base + 20 * PAGE, 2 * PAGE);
+        }
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Dropping the volume while the worker goes idle must release prev_inflight's
+        // fd without waiting for shutdown.
+        drop(tracker);
+        for _ in 0..100 {
+            if weak.upgrade().is_none() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            weak.upgrade().is_none(),
+            "idle worker must not retain prev_inflight fd after volume close"
+        );
+
+        lock_unpoison(&queue.state).stop = true;
+        queue.ready.notify_one();
+        handle.join().unwrap();
+
+        let got = lock_unpoison(&events).clone();
+        assert_eq!(
+            got,
+            vec![
+                ("write", 0, 2 * PAGE),
+                ("write", 20 * PAGE, 2 * PAGE),
+                ("wait", 0, 2 * PAGE),
+                ("wait", 20 * PAGE, 2 * PAGE),
+                ("write", REGION, 2 * PAGE),
+                ("write", REGION + 20 * PAGE, 2 * PAGE),
+                ("wait", REGION, 2 * PAGE),
+                ("wait", REGION + 20 * PAGE, 2 * PAGE),
+                ("write", 2 * REGION, 2 * PAGE),
+                ("write", 2 * REGION + 20 * PAGE, 2 * PAGE),
+            ]
+        );
     }
 }
