@@ -48,7 +48,7 @@ Zero disables a limit.
 Notes on `max-io-size`:
 - **Applies on new attachments**: Changing `max-io-size` and restarting `cubestord` only affects newly attached devices. Existing ublk devices recovered via `USER_RECOVERY` retain their original `max_io_buf_bytes`, and existing NVMe/NBD connections keep their previously negotiated limits until re-attached.
 - **NBD kernel sync**: For NBD, `cubestorcli attach` reads the advertised `NBD_INFO_BLOCK_SIZE` maximum and writes `/sys/block/nbdN/queue/max_sectors_kb` automatically. Older CLI binaries or third-party `nbd-client` tools do not update `max_sectors_kb` (Linux defaults to 128 KiB), so values `< 128K` may trigger `EINVAL` and values `> 128K` will not take effect unless attached with a matching `cubestorcli`.
-- **Interaction with `shared-cache-max-io`**: On overlay, `[backend] shared-cache-max-io` defaults to `256K`. Raising `max-io-size` to `512K` or `1M` allows larger reads to stream directly from the shared layer without copying into the local cache unless `shared-cache-max-io` is raised (or set to `0`) as well.
+- **Interaction with `shared-cache-max-io`**: On overlay, `[backend] shared-cache-max-io` defaults to `0` (unlimited), so larger reads under `max-io-size = 512K` or `1M` still trigger `shared -> local` cache fill by default. Set a positive `shared-cache-max-io` (for example `256K`) if you want large sequential reads to bypass local caching and stream directly from the shared layer.
 
 ## `[backend]`
 
@@ -63,7 +63,7 @@ Notes on `max-io-size`:
 | `shared-plugin-grpc` | unset | gRPC shared-store endpoint |
 | `follow` | `true` | Read unchanged pages from a local parent |
 | `shared-cache` | `all` | Cache shared reads locally; `off` disables it |
-| `shared-cache-max-io` | `256K` | Maximum read length eligible for cache fill; 0 means unlimited |
+| `shared-cache-max-io` | `0` | Maximum read length eligible for cache fill; 0 means unlimited |
 | `local-prealloc-window` | `8M` | Sliding `fallocate(FALLOC_FL_KEEP_SIZE)` window for sequential local allocations plus lazy 512 KiB banded metadata materialization; 0 (or values `< 2 * block_size`) disables both |
 | `local-cache-policy` | `writeback` | Local data writes: `writeback` (kernel writeback), `writebehind` (background writeback hints), or `writearound` (`O_DIRECT` writes). Reads and metadata stay buffered |
 | `local-cache-writebehind-threads-max` | `4` | Daemon-wide worker limit, 1–64. One worker per shard starts on demand |

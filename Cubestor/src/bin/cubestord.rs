@@ -152,7 +152,7 @@ fn print_usage() {
          \x20        --shared-dir DIR | --shared-plugin-so FILE [--shared-plugin-so-config CONFIG] | --shared-plugin-grpc ENDPOINT\n\
          \x20        [--shared-fallback-low MB] [--shared-fallback-high MB]\n\
          \x20        [--shared-cache off|all]  (default all)\n\
-         \x20        [--shared-cache-max-io SIZE]  (default 256K, 0 = unlimited)\n\
+         \x20        [--shared-cache-max-io SIZE]  (default 0 = unlimited)\n\
          \x20        [--shared-meta-cache SIZE]    (default 256M, 0 = disabled)\n\
          \x20        [--local-prealloc-window SIZE] (default 8M, 0 = disabled)\n\
          \x20        [--local-block-remap[=BOOL]]   (default true)\n\

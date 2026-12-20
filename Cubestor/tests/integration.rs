@@ -7385,7 +7385,7 @@ fn test_shared_cache_off_and_all() {
     let srv = env.start_server(false, false);
     {
         let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
-        for page in 0..4u64 {
+        for page in 0..5u64 {
             assert_eq!(c.pwrite(page * 4096, &[0x40 + page as u8; 4096], 0), 0);
         }
         assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
@@ -7415,10 +7415,27 @@ fn test_shared_cache_off_and_all() {
     ]);
     assert_eq!(rc, 0, "{err}");
 
-    let serve = |cache_shared: bool| {
-        let backend =
-            OverlayBackend::open_with_fallback(&env.local, &env.shared, false, 0, 0, cache_shared)
-                .expect("open overlay");
+    let serve = |cache_shared: bool, max_io: Option<u64>| {
+        let backend = match max_io {
+            Some(limit) => OverlayBackend::open_with_fallback_and_cache_limit(
+                &env.local,
+                &env.shared,
+                false,
+                0,
+                0,
+                cache_shared,
+                limit,
+            ),
+            None => OverlayBackend::open_with_fallback(
+                &env.local,
+                &env.shared,
+                false,
+                0,
+                0,
+                cache_shared,
+            ),
+        }
+        .expect("open overlay");
         NbdServer::start(
             NbdConfig {
                 listen: env.listen().parse().unwrap(),
@@ -7437,7 +7454,7 @@ fn test_shared_cache_off_and_all() {
         map_entry(&raw, &info, page)
     };
 
-    let srv = serve(false);
+    let srv = serve(false, None);
     {
         let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
         assert_eq!(c.pread(0, 4096).unwrap(), vec![0x40u8; 4096]);
@@ -7446,7 +7463,20 @@ fn test_shared_cache_off_and_all() {
     srv.shutdown();
     assert_eq!(map(0), CUBESTOR_ABSENT);
 
-    let srv = serve(true);
+    // Explicit 256 KiB cap skips copy-up for a 512 KiB read.
+    let srv = serve(true, Some(256 * 1024));
+    {
+        let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
+        let large = c.pread(4 * 4096, 512 * 1024).unwrap();
+        assert_eq!(&large[..4096], &[0x44u8; 4096]);
+        assert!(large[4096..].iter().all(|byte| *byte == 0));
+        c.disconnect();
+    }
+    srv.shutdown();
+    assert_eq!(map(4), CUBESTOR_ABSENT);
+
+    // Default shared-cache-max-io = 0 (unlimited) caches small and large reads alike.
+    let srv = serve(true, None);
     {
         let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
         assert_eq!(c.pread(7 * 4096, 4096).unwrap(), vec![0u8; 4096]);
@@ -7456,7 +7486,8 @@ fn test_shared_cache_off_and_all() {
         assert_eq!(c.pread(4096, 8192).unwrap(), two_pages);
         let large = c.pread(3 * 4096, 512 * 1024).unwrap();
         assert_eq!(&large[..4096], &[0x43u8; 4096]);
-        assert!(large[4096..].iter().all(|byte| *byte == 0));
+        assert_eq!(&large[4096..8192], &[0x44u8; 4096]);
+        assert!(large[8192..].iter().all(|byte| *byte == 0));
         c.disconnect();
     }
     assert_eq!(map(7), CUBESTOR_ABSENT);
@@ -7464,7 +7495,10 @@ fn test_shared_cache_off_and_all() {
     assert_eq!(image_page(&env.local.join("vol"), 0), vec![0x40u8; 4096]);
     assert_eq!(map(1) & CUBESTOR_FROM_SHARED, CUBESTOR_FROM_SHARED);
     assert_eq!(map(2) & CUBESTOR_FROM_SHARED, CUBESTOR_FROM_SHARED);
-    assert_eq!(map(3), CUBESTOR_ABSENT);
+    assert_eq!(map(3) & CUBESTOR_FROM_SHARED, CUBESTOR_FROM_SHARED);
+    assert_eq!(image_page(&env.local.join("vol"), 3), vec![0x43u8; 4096]);
+    assert_eq!(map(4) & CUBESTOR_FROM_SHARED, CUBESTOR_FROM_SHARED);
+    assert_eq!(image_page(&env.local.join("vol"), 4), vec![0x44u8; 4096]);
     srv.shutdown();
 }
 

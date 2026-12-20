@@ -68,7 +68,7 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 关于 `max-io-size` 的使用说明：
 - **仅对新挂载生效**：修改 `max-io-size` 并重启 `cubestord` 后，仅影响新 attach 的设备；ublk 经 `USER_RECOVERY` 恢复的存量设备仍保留创建时的 `max_io_buf_bytes`，存量 NVMe/NBD 连接也需重新挂载才会重新协商。
 - **NBD 内核队列同步**：使用 NBD 时，`cubestorcli attach` 会自动读取服务端通过 `NBD_INFO_BLOCK_SIZE` 通告的最大块大小并写入 `/sys/block/nbdN/queue/max_sectors_kb`。若使用旧版 CLI 或第三方 `nbd-client` 挂载，Linux 内核会停在默认 128 KiB（配置 `< 128K` 时可能触发 `EINVAL`，配置 `> 128K` 时不会放大）。
-- **与 `shared-cache-max-io` 的联动**：overlay 后端的 `[backend] shared-cache-max-io` 默认为 `256K`；将 `max-io-size` 调大到 `512K` 或 `1M` 后，大于 `256K` 的顺序大读默认直接透读共享层而不触发 `shared → local` 缓存填充，如需缓存请同步调大 `shared-cache-max-io`（或设为 `0`）。
+- **与 `shared-cache-max-io` 的联动**：overlay 后端的 `[backend] shared-cache-max-io` 默认为 `0`（不限长度），将 `max-io-size` 调大到 `512K` 或 `1M` 后，大读默认同样会触发 `shared → local` 缓存填充；如果希望大于某阈值的顺序大读直接透读共享层而不写本地盘，可显式配置 `shared-cache-max-io`（如 `256K`）。
 
 ## `[backend]`
 
@@ -85,7 +85,7 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | `shared-plugin-grpc` | 与 `shared-dir`、`shared-plugin-so` 三选一 | gRPC 转发进程地址，`HOST:PORT` 或 URL |
 | `follow` | true | 未改写的页是否读本地父卷 |
 | `shared-cache` | `all` | `all` 把读到的共享数据写入本地层，并标成来自共享。`off` 不缓存 |
-| `shared-cache-max-io` | `256K` | 只有不超过这个长度的读才缓存到本地。0 表示不限长度 |
+| `shared-cache-max-io` | `0` | 只有不超过这个长度的读才缓存到本地。0 表示不限长度 |
 | `local-prealloc-window` | `8M` | 本地顺序新分配块的 `fallocate(FALLOC_FL_KEEP_SIZE)` 滑动预分配窗口，同时启用元数据区 512 KiB 按段惰性写实；0（或小于 `2 * block_size` 的值）表示全部关闭，卷关闭时自动回收数据区末尾未用块 |
 | `local-cache-policy` | `writeback` | 本地数据区写入策略：`writeback`（内核回写）、`writebehind`（后台请求回写）、`writearound`（`O_DIRECT` 写）。所有模式下数据读和元数据均保持 buffered |
 | `local-cache-writebehind-threads-max` | `4` | 整个守护进程的回写线程上限，范围 1–64。每个分片按需启动一个线程 |

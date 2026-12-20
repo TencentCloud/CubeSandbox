@@ -32,8 +32,9 @@ io-queues = 4
 # Optional maximum single I/O transfer size shared across all frontends
 # (power of two in 64K..=1M, e.g. 64K, 128K, 256K, 512K, 1M). When omitted, each
 # frontend keeps its protocol default (NVMe 128K, ublk 512K, NBD 64M).
-# Applies to newly attached devices; on overlay, reads larger than
-# [backend] shared-cache-max-io (default 256K) bypass shared->local copy-up.
+# Applies to newly attached devices; on overlay, [backend] shared-cache-max-io
+# defaults to 0 (unlimited). Set a positive cap (e.g. 256K) if you want large
+# reads to bypass shared->local copy-up.
 # max-io-size = 256K
 
 # NBD instead of NVMe:

@@ -1697,6 +1697,7 @@ mod tests {
                 ..
             } => {
                 assert!(cache_shared);
+                assert_eq!(cache_shared_max_io_bytes, 0);
                 assert_eq!(cache_shared_max_io_bytes, DEFAULT_SHARED_CACHE_MAX_IO_BYTES);
                 assert_eq!(shared_meta_cache_bytes, DEFAULT_SHARED_META_CACHE_BYTES);
             }

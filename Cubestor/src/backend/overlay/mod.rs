@@ -34,8 +34,8 @@ pub use store::{
 pub use writebehind::WriteBehindConfig;
 
 /// Maximum read request size copied from shared into local by default.
-/// A value of zero disables the size limit.
-pub const DEFAULT_SHARED_CACHE_MAX_IO_BYTES: u64 = 256 * 1024;
+/// Zero (the default) disables the size limit so reads of any size are eligible.
+pub const DEFAULT_SHARED_CACHE_MAX_IO_BYTES: u64 = 0;
 
 use crate::core::{Backend, Error, Result};
 use crate::io_util::open_path;
