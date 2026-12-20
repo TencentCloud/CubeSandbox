@@ -20,6 +20,13 @@ def reading(concurrency, p95_ms, errors=0):
 
 
 class SearchTest(unittest.TestCase):
+    def test_search_interrupt_exits_cleanly(self):
+        with patch("cubebench_slo_search.run", side_effect=KeyboardInterrupt), \
+                patch("sys.stderr") as stderr, self.assertRaises(SystemExit) as caught:
+            run_search(["3.2"])
+        self.assertEqual(caught.exception.code, 130)
+        stderr.write.assert_called_with("search interrupted\n")
+
     def test_coarse_refine_and_confirmation(self):
         rows = []
         phases = set()

@@ -473,6 +473,8 @@ def run_search(argv):
     args = parser.parse_intermixed_args(argv)
     try:
         run(args)
+    except KeyboardInterrupt:
+        parser.exit(130, "search interrupted\n")
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, OverflowError, EOFError) as exc:
         parser.exit(1, f"search failed: {exc}\n")
 
