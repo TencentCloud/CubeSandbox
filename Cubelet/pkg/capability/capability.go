@@ -48,6 +48,8 @@ const (
 	CapRootfsResize = "rootfs.resize"
 	// CapDiskCacheWriteBehind permits optional writeback hints for RAW roots.
 	CapDiskCacheWriteBehind = "disk.cache.writebehind"
+	// CapDiskCacheDirect permits optional direct I/O on a writable block device.
+	CapDiskCacheDirect = "disk.cache.direct"
 )
 
 // ── guest-agent capabilities (`guest.*`) ────────────────────────────────────

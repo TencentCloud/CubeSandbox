@@ -216,6 +216,8 @@ func (c *Config) validateWritableLayerCache() error {
 		switch backend {
 		case cow.BackendXFS:
 			allowed = disk.CacheWriteBehind
+		case cow.BackendCubestor:
+			allowed = disk.CacheDirect
 		default:
 			return fmt.Errorf("vmm_writable_layer_cache: unsupported backend %q", backend)
 		}
@@ -244,6 +246,9 @@ func WritableLayerCacheFor(backend string) disk.VMMCacheMode {
 	// Same routing as the CoW store, including the default XFS backend.
 	backend, err := cow.NormalizeBackend(backend)
 	if err != nil {
+		return disk.CacheBuffered
+	}
+	if backend == cow.BackendCubestor && !cfg.Cow.Cubestor.Enable {
 		return disk.CacheBuffered
 	}
 	return cfg.VMMWritableLayerCache[backend]

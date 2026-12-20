@@ -24,6 +24,7 @@ func TestWritableLayerCache(t *testing.T) {
 	require.Equal(t, disk.CacheBuffered, WritableLayerCacheFor("xfs"))
 	require.NoError(t, toml.Unmarshal([]byte(`[vmm_writable_layer_cache]
  xfs=" WriteBehind "
+ cubestor="direct"
 `), cfg))
 	require.NoError(t, cfg.validateWritableLayerCache())
 	cfg.StorageBackend = "ext4"
@@ -34,13 +35,15 @@ func TestWritableLayerCache(t *testing.T) {
 	require.Equal(t, disk.CacheWriteBehind, WritableLayerCacheFor("xfs"))
 	require.Equal(t, disk.CacheBuffered, WritableLayerCacheFor("jfs"))
 	require.Equal(t, disk.CacheBuffered, WritableLayerCacheFor("cubestor"))
+	cfg.Cow.Cubestor.Enable = true
+	require.Equal(t, disk.CacheDirect, WritableLayerCacheFor("cubestor"))
 	cfg.VMMWritableLayerCache["xfs"] = "buffered"
 	require.NoError(t, cfg.validateWritableLayerCache())
 	require.Equal(t, disk.CacheBuffered, WritableLayerCacheFor("xfs"))
 }
 
 func TestWritableLayerCacheRejectsInvalidOptions(t *testing.T) {
-	for _, entry := range []string{`xfs=" "`, `cubestor="direct"`, `xfs="direct"`, `xfs="batched"`, `xfs="bad"`, `jfs="writebehind"`, `cubestor="writebehind"`, `unknown="buffered"`} {
+	for _, entry := range []string{`xfs=" "`, `xfs="direct"`, `xfs="batched"`, `xfs="bad"`, `jfs="writebehind"`, `cubestor="writebehind"`, `unknown="buffered"`} {
 		var cfg Config
 		require.NoError(t, toml.Unmarshal([]byte("[vmm_writable_layer_cache]\n"+entry), &cfg))
 		require.ErrorContains(t, cfg.validateWritableLayerCache(), "vmm_writable_layer_cache")

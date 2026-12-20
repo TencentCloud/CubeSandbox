@@ -11,6 +11,7 @@ type VMMCacheMode string
 const (
 	CacheBuffered    VMMCacheMode = ""
 	CacheWriteBehind VMMCacheMode = "writebehind"
+	CacheDirect      VMMCacheMode = "direct"
 )
 
 type CubeDiskConfig struct {

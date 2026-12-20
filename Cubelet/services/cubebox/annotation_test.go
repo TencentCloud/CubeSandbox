@@ -133,7 +133,7 @@ func cacheSandbox(t *testing.T, opts *workflow.CreateContext, caps map[string]ui
 }
 
 func TestStorageMediumWritableLayerCache(t *testing.T) {
-	modes := map[string]disk.VMMCacheMode{cow.BackendXFS: disk.CacheWriteBehind}
+	modes := map[string]disk.VMMCacheMode{cow.BackendXFS: disk.CacheWriteBehind, cow.BackendCubestor: disk.CacheDirect}
 	for _, tc := range []struct {
 		backend, scenario string
 		want              disk.VMMCacheMode
@@ -150,16 +150,20 @@ func TestStorageMediumWritableLayerCache(t *testing.T) {
 		{"xfs", "alias-path", disk.CacheBuffered},
 		{"jfs", "enabled", disk.CacheBuffered},
 		{"unknown", "enabled", disk.CacheBuffered},
+		{"cubestor", "enabled", disk.CacheDirect},
+		{"cubestor", "xfs-only", disk.CacheBuffered},
 	} {
 		opts := writableLayerOpts(t, tc.scenario == "read-only", "xfs")
 		c := opts.ReqInfo.Containers[0]
 		info := opts.StorageInfo.(*storage.StorageInfo)
 		info.Backend = tc.backend
 		v := info.Volumes["cube_rootfs_rw"]
-		caps := map[string]uint32{capability.CapDiskCacheWriteBehind: capability.LevelInitial}
+		caps := map[string]uint32{capability.CapDiskCacheWriteBehind: capability.LevelInitial, capability.CapDiskCacheDirect: capability.LevelInitial}
 		switch tc.scenario {
 		case "old-shim":
 			caps = nil
+		case "xfs-only":
+			delete(caps, capability.CapDiskCacheDirect)
 		case "readonly-rootfs":
 			c.SecurityContext = &cubebox.ContainerSecurityContext{ReadonlyRootfs: true}
 		case "legacy-pool":

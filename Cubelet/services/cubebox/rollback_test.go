@@ -88,7 +88,7 @@ func TestRollbackDisksCacheChecksExplicitVolumeName(t *testing.T) {
 
 func TestRollbackDisksUseDestinationCache(t *testing.T) {
 	spec := &CubeboxSnapshotSpec{Disk: json.RawMessage(`[{"path":"/old","volume_source":"root","vmm_cache_mode":"writebehind"},{"path":"/data","volume_source":"data","vmm_cache_mode":"writebehind"}]`)}
-	for _, mode := range []disk.VMMCacheMode{disk.CacheBuffered, disk.CacheWriteBehind} {
+	for _, mode := range []disk.VMMCacheMode{disk.CacheBuffered, disk.CacheWriteBehind, disk.CacheDirect} {
 		disks, err := rollbackDisksFromSnapshotSpec(context.Background(), spec, "root", "/old", "/new", mode)
 		require.NoError(t, err)
 		require.Len(t, disks, 2)

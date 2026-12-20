@@ -159,6 +159,9 @@ func rootCacheMode(ctx context.Context, cb *cubeboxstore.CubeBox, ctrs map[strin
 	}
 	caps := resolveShimCapabilitiesFor(ctx, cb)
 	required := capability.CapDiskCacheWriteBehind
+	if mode == disk.CacheDirect {
+		required = capability.CapDiskCacheDirect
+	}
 	if !caps.Capabilities.Has(required, capability.LevelInitial) {
 		log.G(ctx).Warnf("volume=%s configured=%s requested=buffered reason=shim_capability_missing shim=%q", name, mode, caps.Version)
 		return disk.CacheBuffered
