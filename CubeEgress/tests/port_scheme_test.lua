@@ -255,8 +255,10 @@ do
     end
     f:close()
     assert_true(seen["policy_store"], "http policy_store missing in nginx.conf")
+    assert_true(seen["policy_guard"], "http policy_guard missing in nginx.conf")
     assert_true(seen["meta_store"], "http meta_store missing in nginx.conf")
     assert_true(seen["stream_policy_store"], "stream_policy_store missing in nginx.conf")
+    assert_true(seen["stream_policy_guard"], "stream_policy_guard missing in nginx.conf")
     assert_true(seen["stream_meta_store"], "stream_meta_store missing in nginx.conf")
 end
 

@@ -9,6 +9,7 @@ import (
 )
 
 func TestParseAllowOutDomainTarget(t *testing.T) {
+	maxDomain := strings.Repeat(strings.Repeat("a", 62)+".", 3) + strings.Repeat("b", 62)
 	tests := []struct {
 		raw        string
 		wantDomain string
@@ -28,6 +29,15 @@ func TestParseAllowOutDomainTarget(t *testing.T) {
 		{raw: "example.com", wantDomain: "example.com", wantPort: 0, wantScheme: L7SchemeNone, wantIsDom: true},
 		{raw: "*.example.com", wantDomain: "*.example.com", wantPort: 0, wantScheme: L7SchemeNone, wantIsDom: true},
 		{raw: "API.Example.COM.", wantDomain: "api.example.com", wantPort: 0, wantScheme: L7SchemeNone, wantIsDom: true},
+		{raw: "123.Example.", wantDomain: "123.example", wantIsDom: true},
+		{raw: "*." + maxDomain + ".", wantDomain: "*." + maxDomain, wantIsDom: true},
+		{raw: "*." + maxDomain + "x", wantErr: true},
+		{raw: "*", wantErr: true},
+		{raw: "12345", wantErr: true},
+		{raw: "1.2.3:443:https", wantErr: true},
+		{raw: "*.1.2.3.4", wantErr: true},
+		{raw: "example.com..:80:http", wantErr: true},
+		{raw: "\u212a.example", wantErr: true},
 
 		// Port-scoped domains -> http | https
 		{raw: "api.example.com:8080:http", wantDomain: "api.example.com", wantPort: 8080, wantScheme: L7SchemeHTTP, wantIsDom: true},

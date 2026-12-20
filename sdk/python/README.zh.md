@@ -393,6 +393,7 @@ with Sandbox.create(config=cfg) as sb:
 | `sb.resume(timeout)` | `POST /sandboxes/:id/resume` — 恢复（已弃用，请用 `connect`） |
 | `sb.kill()` | `DELETE /sandboxes/:id` — 销毁沙箱 |
 | `sb.set_timeout(timeout)` | `POST /sandboxes/:id/timeout` — 设置沙箱空闲超时 |
+| `sb.update_network(network=None)` | `PUT /sandboxes/:id/network` — 整体替换出站策略（含 `allow_internet_access`） |
 | `sb.get_host(port)` | 返回虚拟主机名 `{port}-{id}.{domain}` |
 
 ### `sb.files` — 文件系统

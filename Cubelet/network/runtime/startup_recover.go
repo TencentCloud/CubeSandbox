@@ -1008,6 +1008,7 @@ func clonePersistedState(in *persistedState) *persistedState {
 	out.CubeNetworkConfig = cloneCubeNetworkConfig(in.CubeNetworkConfig)
 	out.QuarantinedPolicy = cloneCubeNetworkConfig(in.QuarantinedPolicy)
 	out.OperatorAllowOut = slices.Clone(in.OperatorAllowOut)
+	out.DNSAllowOutCIDRs = slices.Clone(in.DNSAllowOutCIDRs)
 	out.PersistMetadata = cloneStringMap(in.PersistMetadata)
 	return &out
 }

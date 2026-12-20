@@ -143,13 +143,8 @@ local function identity_error(ctx)
 end
 
 local function apply_injects(decision, inject_list)
-    -- With inline secrets there is no longer an
-    -- out-of-band lookup that can miss. The only inject-time failures
-    -- are (a) malformed inject directive (missing header / missing
-    -- inline secret on a stored policy that escaped validation
-    -- somehow), or (b) ngx.req.set_header throwing. Both are operator
-    -- misconfig: drop that one inject + flag security_event but DO
-    -- NOT block the request.
+    -- A malformed directive or a failed ngx.req.set_header skips that
+    -- injection and flags a security_event without blocking the request.
     --
     -- Audit invariant: every applied/skipped record carries a
     -- `secret_ref` field whose value is the synthetic fingerprint
@@ -238,9 +233,7 @@ local function deny(reason, decision)
     -- Stash for log_by_lua / audit.
     ngx.ctx.cube_decision = decision
     metrics.inc_policy_denied(reason)
-    -- Phase β minimal log line; kept even after Pε wires structured
-    -- audit because deny is a low-volume event and a single-line ERR
-    -- log is convenient for operators tailing /dev/stderr.
+    -- Log a concise denial on stderr alongside the structured audit.
     ngx.log(ngx.NOTICE, "[access] DENY sandbox=", tostring(decision.sandbox_ip),
                        " policy=", tostring(decision.policy_id),
                        " rule=", tostring(decision.rule_id),
@@ -303,9 +296,7 @@ local function allow(decision)
             -- drives the fallback chain (inject_dropped → decision.reason
             -- → injected_skipped[1].reason → "unspecified"). This keeps
             -- the dedicated line's reason field in sync with what the
-            -- merged http_request line will compute at log_by_lua, and
-            -- preserves the missing-secret case's "secret_not_found"
-            -- instead of collapsing to a generic placeholder.
+            -- merged http_request line will compute at log_by_lua.
             pcall(audit.write_security_event, nil, decision)
         end
     end
@@ -406,7 +397,7 @@ function _M.decide()
         if rule_matches(r.match, ctx, r.action ~= nil and r.action.allow == true) then
             decision.rule_id     = r.id
             decision.audit_level = (r.action and r.action.audit) or "metadata"
-            decision.inject      = r.action and r.action.inject  -- consumed in Pγ
+            decision.inject      = r.action and r.action.inject
             if r.action and r.action.allow == true then
                 return allow(decision)
             else

@@ -105,7 +105,7 @@ Wildcard domains match subdomains only, not the apex domain:
 | `*.example.com` | `api.example.com`, `a.b.example.com` | `example.com` |
 | `example.com` | `example.com` | `api.example.com` |
 
-Domains are lowercased and trailing dots are removed. Only valid DNS names are accepted. Dotted-decimal strings that are not valid IPv4 addresses, such as `999.999.999.999`, are rejected or ignored depending on where they appear.
+Domain names in `allow_out`, `match.host` and `match.sni` must use ASCII DNS labels. Names are case-insensitive and limited to 253 characters, counting a leading `*.` but excluding one optional trailing dot. A name consisting only of digits and dots after removing `*.` (for example, `999.999.999.999`) is not a domain. Valid IPv4 addresses are handled separately as IP targets.
 
 Only domain entries in `allow_out` require a deny-all fallback. This includes custom ports such as `api.example.com:8443:https`, even when the policy also contains `rules`. Do one of the following:
 
@@ -619,7 +619,7 @@ Unless specified, assume no global match or other grants. Domain examples assume
 
 | Config | Target | Result |
 | --- | --- | --- |
-| Node `operator_allow_out=["10.20.0.5:443:tcp"]`, sandbox `deny_out=["0.0.0.0/0"]` and an L7 rule for `10.20.0.5:443` | TCP `10.20.0.5:443` | Routed through CubeEgress (L7 retains precedence over `operator_allow_out` in `allow_out_v3`). |
+| Node `operator_allow_out=["10.20.0.5:8080:tcp"]`, sandbox L7 rule with `match={"host":"10.20.0.5","scheme":"http","port":8080}` | HTTP `10.20.0.5:8080` | CubeEgress enforces the L7 rule before the operator grant. |
 | Node `deny_enabled=true`, global `deny_out=["10.0.0.0/8"]`, node `operator_allow_out=["10.20.0.5:443:tcp"]` or sandbox `allow_out=["10.20.0.5"]` | `10.20.0.5` | Rejected (`global_deny_out` always takes precedence over `allow_out_v3`). |
 | `allow_internet_access=False`, no domain rules | Default or custom IPv4 resolver UDP/TCP 53 | No implicit grant. |
 | `allow_internet_access=True`, no `allow_out`/`deny_out`/`rules` | Normal public IP | Allowed by default, NATed directly. |

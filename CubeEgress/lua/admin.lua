@@ -11,7 +11,6 @@
 --   PUT    /policies/{sandbox_ip}     — full replace; secrets inline in inject
 --   PATCH  /policies/{sandbox_ip}     — upsert one rule by id; secrets inline
 --   DELETE /policies/{sandbox_ip}
---   ANY    /secrets...                — 410 Gone (DEVIATION 15: removed)
 --   GET    /health                    — liveness + counts + bootstrap status
 --   GET    /ready                     — HTTP and stream policy readiness
 --   GET    /dump                      — full state (REDACTED policies)

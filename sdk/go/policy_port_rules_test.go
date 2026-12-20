@@ -36,8 +36,14 @@ func TestParsePortScopedTargetAcceptsValidEntries(t *testing.T) {
 	}
 }
 
-func TestValidateRejectsInvalidPortScopedEntries(t *testing.T) {
+func TestValidateRejectsInvalidAllowOutEntries(t *testing.T) {
 	for _, target := range []string{
+		"12345",
+		"1.2.3:443:https",
+		"*.1.2.3.4",
+		"example.org..",
+		"example.org..:80:http",
+		"*",
 		"1.2.3.4:993",
 		"1.2.3.4:tcp",
 		"1.2.3.4:0:tcp",
@@ -128,6 +134,10 @@ func TestMatchHostAndSNIScheme(t *testing.T) {
 		{SNI: "198.51.100.1"},
 		{SNI: "198.51.100.1/32", Scheme: "https"},
 		{SNI: "2001:db8::1"},
+		{SNI: "   "},
+		{SNI: "*.1.2.3.4"},
+		{Host: "1.2.3", Scheme: "http"},
+		{Host: "example.org..:443", Scheme: "https"},
 		{SNI: "example.com", Scheme: " HTTP "},
 		{SNI: "*", Scheme: "http"},
 	} {
@@ -144,6 +154,7 @@ func TestMatchHostAndSNIScheme(t *testing.T) {
 		{Host: "*"},
 		{SNI: "example.com"},
 		{SNI: "*.example.com"},
+		{SNI: "*.123.Example."},
 		{SNI: "*"},
 	} {
 		if err := match.validate(); err != nil {
@@ -161,19 +172,12 @@ func TestIPv6IsNotPortScoped(t *testing.T) {
 }
 
 func TestPortScopedDomainRequiresDenyAll(t *testing.T) {
-	if !isDomainAllowOutTarget("api.example.com:8443:https") {
-		t.Fatal("a port-scoped domain must count as a domain")
-	}
-	if !isDomainAllowOutTarget("web.example.com:8080:http") {
-		t.Fatal("an HTTP port-scoped domain must count as a domain")
-	}
-	if isDomainAllowOutTarget("203.0.113.10:993:tcp") {
-		t.Fatal("a port-scoped IP must not count as a domain")
-	}
-	err := validateAllowOutDomainsRequireDenyAll([]string{"api.example.com:8443:https"}, nil, false)
-	var apiErr *APIError
-	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
-		t.Fatalf("err=%v, want the deny-all guard", err)
+	for _, target := range []string{"api.example.com:8443:https", "web.example.com:8080:http"} {
+		err := validateAllowOutDomainsRequireDenyAll([]string{"203.0.113.10:993:tcp", target}, nil, false)
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest || apiErr.Message != allowOutDomainRequiresDenyAll {
+			t.Fatalf("%s: err=%v, want the deny-all guard", target, err)
+		}
 	}
 	for _, tc := range []struct {
 		allowOut, denyOut []string

@@ -424,6 +424,7 @@ with Sandbox.create(config=cfg) as sb:
 | `sb.pause(*, wait, timeout, interval)` | `POST /sandboxes/:id/pause` — pause sandbox |
 | `sb.resume(timeout)` | `POST /sandboxes/:id/resume` — resume (deprecated, use `connect`) |
 | `sb.set_timeout(timeout)` | `POST /sandboxes/:id/timeout` — set sandbox idle timeout |
+| `sb.update_network(network=None)` | `PUT /sandboxes/:id/network` — replace the entire egress policy, including `allow_internet_access` |
 | `sb.kill()` | `DELETE /sandboxes/:id` — destroy sandbox |
 | `sb.get_host(port)` | Return virtual hostname `{port}-{id}.{domain}` |
 

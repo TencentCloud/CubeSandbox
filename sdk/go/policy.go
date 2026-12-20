@@ -43,14 +43,10 @@ type Match struct {
 
 // validate checks rule targets and their port/scheme before the network round-trip.
 func (m Match) validate() error {
-	host, sni := targetHost(m.Host), targetHost(m.SNI)
-	if host == "0.0.0.0" || sni == "0.0.0.0" {
+	if targetHost(m.Host) == "0.0.0.0" || targetHost(m.SNI) == "0.0.0.0" {
 		return fmt.Errorf("match.host and match.sni cannot target 0.0.0.0")
 	}
-	if !validMatchCIDR(m.Host) {
-		return fmt.Errorf("match.host only supports single IPv4 /32 CIDRs, not subnets")
-	}
-	if strings.ContainsAny(m.SNI, ":/") || net.ParseIP(sni) != nil {
+	if m.SNI != "" && m.SNI != "*" && !validEgressDomain(m.SNI) {
 		return fmt.Errorf("match.sni must be a domain or wildcard, not an IP address or CIDR (including /32)")
 	}
 	var scheme string
@@ -71,22 +67,18 @@ func (m Match) validate() error {
 	if !validMatchHostPort(m.Host, scheme, m.Port) {
 		return fmt.Errorf("match.host port requires match.scheme and must equal match.port or its scheme default")
 	}
-	if scheme != "http" && net.ParseIP(host) != nil {
-		return fmt.Errorf("IPv4 match.host requires explicit match.scheme 'http'")
+	host, _, _ := strings.Cut(m.Host, ":")
+	if net.ParseIP(strings.TrimSuffix(host, "/32")) != nil {
+		if scheme != "http" {
+			return fmt.Errorf("IPv4 match.host requires explicit match.scheme 'http'")
+		}
+	} else if m.Host != "" && host != "*" && !validEgressDomain(host) {
+		return fmt.Errorf("match.host must be a domain, wildcard or single IPv4 address (optionally /32)")
 	}
 	if scheme == "http" && m.SNI != "" {
 		return fmt.Errorf("match.sni cannot be used with match.scheme 'http'")
 	}
 	return nil
-}
-
-func validMatchCIDR(raw string) bool {
-	addr, suffix, found := strings.Cut(strings.TrimSpace(raw), "/")
-	if !found {
-		return true
-	}
-	prefix, _, _ := strings.Cut(suffix, ":")
-	return prefix == "32" && !strings.Contains(addr, ":") && net.ParseIP(addr) != nil
 }
 
 func validMatchHostPort(raw, scheme string, port int) bool {
@@ -213,29 +205,31 @@ func targetHost(target string) string {
 	return strings.TrimRight(strings.TrimSuffix(host, "/32"), ".")
 }
 
-// validateAllowOutDomainsRequireDenyAll checks scoped targets and requires
+// validateAllowOutDomainsRequireDenyAll checks targets and requires
 // allowInternetAccess=false or 0.0.0.0/0 in denyOut for domain grants.
 func validateAllowOutDomainsRequireDenyAll(allowOut, denyOut []string, defaultDenyAll bool) error {
+	hasDomain := false
 	for _, target := range allowOut {
 		if targetHost(target) == "0.0.0.0" {
 			return badRequestError(fmt.Sprintf("invalid allow_out target '%s': cannot target 0.0.0.0", target))
 		}
-		if t := strings.TrimSpace(target); isPortScopedTarget(t) {
-			if _, err := parsePortScopedTarget(t); err != nil {
+		t := strings.TrimSpace(target)
+		if isPortScopedTarget(t) {
+			host, err := parsePortScopedTarget(t)
+			if err != nil {
 				return err
 			}
+			hasDomain = hasDomain || net.ParseIP(host) == nil
+		} else if !strings.Contains(t, "/") && net.ParseIP(t) == nil {
+			if !validEgressDomain(t) {
+				return badRequestError("invalid allow_out domain target: " + target)
+			}
+			hasDomain = true
 		}
 	}
 	for _, target := range denyOut {
 		if t := strings.TrimSpace(target); isPortScopedTarget(t) {
 			return badRequestError(fmt.Sprintf("invalid deny_out target '%s': deny_out does not support port-scoped targets", t))
-		}
-	}
-	hasDomain := false
-	for _, target := range allowOut {
-		if isDomainAllowOutTarget(target) {
-			hasDomain = true
-			break
 		}
 	}
 	if !hasDomain || defaultDenyAll {
@@ -290,9 +284,7 @@ func parsePortScopedTarget(target string) (string, error) {
 			return "", badRequestError("unsupported allow_out IP target: " + target)
 		}
 		isIP = true
-	case isDottedDecimalLike(host):
-		return "", badRequestError("unsupported allow_out IP target: " + target)
-	case !isDomainAllowOutTarget(host):
+	case !validEgressDomain(host):
 		return "", badRequestError("invalid allow_out domain target: " + target)
 	}
 
@@ -344,53 +336,13 @@ func isCanonicalPort(s string) bool {
 	return n <= 65535
 }
 
-// isDomainAllowOutTarget reports whether target is a DNS name (vs. an IP or
-// CIDR), port-scoped ones included. "*." wildcards are accepted; bare IPs and
-// dotted-decimal-like values are not domains.
-func isDomainAllowOutTarget(target string) bool {
-	target = strings.TrimSpace(target)
-	if isPortScopedTarget(target) {
-		host, err := parsePortScopedTarget(target)
-		return err == nil && net.ParseIP(host) == nil
-	}
-	if target == "" || strings.Contains(target, "/") {
+func validEgressDomain(target string) bool {
+	domain := strings.TrimSuffix(target, ".")
+	if len(domain) > 253 {
 		return false
 	}
-	if net.ParseIP(target) != nil {
-		return false
-	}
-	domain := strings.ToLower(strings.TrimRight(target, "."))
-	if isDottedDecimalLike(domain) {
-		return false
-	}
-	if strings.HasPrefix(domain, "*.") {
-		domain = domain[2:]
-	} else if strings.Contains(domain, "*") {
-		return false
-	}
-	return isValidDNSDomainName(domain)
-}
-
-func isDottedDecimalLike(target string) bool {
-	parts := strings.Split(strings.TrimRight(target, "."), ".")
-	if len(parts) != 4 {
-		return false
-	}
-	for _, part := range parts {
-		if part == "" {
-			return false
-		}
-		for _, ch := range part {
-			if ch < '0' || ch > '9' {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func isValidDNSDomainName(domain string) bool {
-	if domain == "" || len(domain) >= 255 {
+	domain = strings.TrimPrefix(domain, "*.")
+	if strings.Trim(domain, "0123456789.") == "" {
 		return false
 	}
 	for _, label := range strings.Split(domain, ".") {
@@ -398,7 +350,7 @@ func isValidDNSDomainName(domain string) bool {
 			return false
 		}
 		for _, ch := range label {
-			if !(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '-') {
+			if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '-') {
 				return false
 			}
 		}

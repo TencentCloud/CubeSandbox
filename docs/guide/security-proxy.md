@@ -434,20 +434,28 @@ OpenResty server and you can drop in your own lua to extend it.
 
 ### Where the lua lives
 
-The data plane is split into modular files under `CubeEgress/lua/`:
+The proxy modules live under `CubeEgress/lua/`:
 
 | File | Phase | What it does |
 | --- | --- | --- |
 | `cert_signer.lua` | `ssl_certificate_by_lua` | Mints leaf certs for the SNI seen on the wire |
 | `init_worker_phase.lua` / `bootstrap.lua` | `init_worker_by_lua` (worker 0) | Pulls initial sandbox policies from Cubelet embedded network runtime |
 | `access_phase.lua` | `access_by_lua` (`:8080` / `:18443`) | HTTP policy, `Host == SNI` for MITM, injection and original-destination forwarding |
-| `stream_phase.lua` | `preread_by_lua` / `log_by_lua` (`:8443`) | HTTPS dispatch by SNI, passthrough tracking and local policy sync |
+| `stream_phase.lua` / `passthrough.lua` | `preread_by_lua` / `log_by_lua` (`:8443`) | Route HTTPS by SNI, track passthrough connections and revoke them on policy changes |
+| `routing.lua` / `ipv4.lua` | (modules) | Select rules, domain grants or IP fallback; parse IPv4 addresses and CIDRs |
 | `policy.lua` / `port_scheme.lua` | (modules) | In-memory policy store (subsystem-isolated `http`/`stream` shared dicts) and `(port, scheme)` matcher |
-| `admin.lua` | `content_by_lua` on `:9091` (default; `CUBE_EGRESS_ADMIN_PORT`) | CRUD admin API for policies |
+| `policy_sync.lua` | (module) | Apply revision-checked policy updates in both HTTP and stream |
+| `admin.lua` | `content_by_lua` on `:9091` (default; `CUBE_EGRESS_ADMIN_PORT`) | Policy CRUD, local sync with `stream_phase.lua`, liveness and readiness |
 | `audit.lua` | `log_by_lua` / `ssl_certificate_by_lua` | Writes the JSONL audit line per request and TLS handshake event |
-| `redactor.lua` | (helper) | Scrubs secrets from anything user-visible |
+| `redactor.lua` | (helper) | Redacts sensitive headers and JSON fields |
+| `metrics.lua` | (module) | Tracks request, denial and TLS signing metrics for `/metrics` |
+| `debug_dump.lua` | `access_by_lua` / `header_filter_by_lua` | Optional unredacted request and response header dumps (off by default) |
 
-`nginx.conf` reaches each of these via `require("…")` from the
+Use `GET /admin/v1/health` for liveness. `GET /admin/v1/ready` returns 200
+only when both HTTP and stream report `ready` or `skipped` (bootstrap URL unset).
+Otherwise it returns 503, including when stream cannot be reached.
+
+`nginx.conf` loads the entry points via `require("…")` from the
 phase block; e.g. the `access_by_lua_block` for both the HTTP and
 HTTPS server blocks calls `require("access_phase").decide()`.
 
@@ -476,8 +484,8 @@ local _M = {}
 
 -- Cheap heuristic; replace with whatever your security team needs.
 -- A real deployment would call out to a classifier service via
--- lua-resty-http (already shipped in the openresty-tproxy base
--- image), or load a regex set from policy.
+-- lua-resty-http (installed via LuaRocks in the cube-egress stage
+-- of CubeEgress/Dockerfile), or load a regex set from policy.
 local FORBIDDEN_PATTERNS = {
     "ignore previous instructions",
     "system prompt",
@@ -582,14 +590,14 @@ following are available because the upstream phases already ran:
 
 | Source | Access | Useful for |
 | --- | --- | --- |
-| `ngx.ctx.cube_decision` | the decision struct from access_phase: `rule_name`, `allow`, `audit_level`, `inject_count` | branching on the matched rule |
+| `ngx.ctx.cube_decision` | `rule_id` (if a rule matched), `allow`, `audit_level`; `injected_headers` and `injected_skipped` are arrays set only when injection is attempted | branching on the matched rule or checking injection results |
 | `ngx.var.ssl_server_name` | the original SNI captured at handshake | identity-locked routing |
 | `ngx.var.cube_audit_host` | match host (SNI > Host header > dst IP) | endpoint lookups |
 | `ngx.var.cube_client` | Sandbox IP from the transparent socket or internal PROXY header | Per-sandbox state |
 | `lua_shared_dict policy_store` | the live policy table | reading rules at runtime, e.g. extra match fields you encode in the rule body |
 | `lua_shared_dict cert_cache` | leaf cert cache | TLS introspection |
 | `audit.write_security_event(reason, decision)` | emits a `security_event` JSONL line | making rejections show up in audit |
-| `redactor.scrub(s)` | scrub secrets out of a string | logging anything user-visible |
+| `redactor.redact_headers(headers)` / `redactor.redact_json(body, max_bytes)` | redact sensitive headers or JSON fields | logging request data |
 
 ### Suggested patterns
 

@@ -560,6 +560,7 @@ Direct volume content reads use `POST /volumes/:id/content-url` and send presign
 | `sb.pause(options?)` | `POST /sandboxes/:id/pause` — pause sandbox |
 | `sb.resume(timeout?)` | `POST /sandboxes/:id/resume` — resume (deprecated, use `connect`) |
 | `sb.setTimeout(timeout)` | `POST /sandboxes/:id/timeout` — set sandbox idle timeout |
+| `sb.updateNetwork(network?)` | `PUT /sandboxes/:id/network` — replace the entire egress policy, including `allowInternetAccess` |
 | `sb.kill()` | `DELETE /sandboxes/:id` — destroy sandbox |
 | `sb.createSnapshot(name?)` | `POST /sandboxes/:id/snapshots` — create a snapshot |
 | `sb.rollback(snapshotId)` | `POST /sandboxes/:id/rollback` — roll back to a snapshot |

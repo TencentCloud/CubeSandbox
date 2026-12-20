@@ -105,7 +105,7 @@ network.deny_out exceeds maximum entries: got 8193, max 8192
 | `*.example.com` | `api.example.com`、`a.b.example.com` | `example.com` |
 | `example.com` | `example.com` | `api.example.com` |
 
-域名会被转换成小写并去掉尾部的 `.`。只支持合法 DNS 域名；类似 `999.999.999.999` 这种 dotted-decimal 但不是合法 IPv4 的值会被拒绝或忽略。
+`allow_out`、`match.host` 和 `match.sni` 中的域名必须使用 ASCII DNS 标签，不区分大小写，最长 253 个字符（计入前缀 `*.`，不计末尾可选的单个 `.`）。去掉 `*.` 后仅由数字和点组成的值（如 `999.999.999.999`）不能用作域名。合法 IPv4 地址按 IP 目标单独处理。
 
 只有 `allow_out` 中的域名放行项要求 deny-all 兜底，包括 `api.example.com:8443:https` 这样的自定义端口写法。即使同时配置了 `rules`，也必须二选一：
 
@@ -619,7 +619,7 @@ with Sandbox.create(
 
 | 配置 | 目标 | 结果 |
 | --- | --- | --- |
-| 节点 `operator_allow_out=["10.20.0.5:443:tcp"]`，沙箱对同一目标有 L7 规则 | TCP `10.20.0.5:443` | 仍由 CubeEgress 执行 L7 规则。 |
+| 节点 `operator_allow_out=["10.20.0.5:8080:tcp"]`，沙箱 L7 规则指定 `match={"host":"10.20.0.5","scheme":"http","port":8080}` | HTTP `10.20.0.5:8080` | CubeEgress 执行 L7 规则，优先于运维放行。 |
 | 启用全局黑名单 `deny_out=["10.0.0.0/8"]`，运维或沙箱放行 `10.20.0.5` | `10.20.0.5` | 拒绝，节点黑名单优先。 |
 | `allow_internet_access=False`，无域名规则 | 默认或自定义 IPv4 解析器 UDP/TCP 53 | 不自动放行。 |
 | `allow_internet_access=True`，无 `allow_out`/`deny_out`/`rules` | 普通公网 IP | 默认允许，走 NAT。 |

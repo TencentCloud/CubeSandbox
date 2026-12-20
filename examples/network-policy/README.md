@@ -191,10 +191,11 @@ denylist network ok
 
 ## 6. How It Works
 
-Cube Sandbox translates the `network` parameter into a `CubeVSContext` struct
-that is passed to Cubelet when the VM is created:
+Cubelet's embedded network runtime receives the sandbox egress policy as
+`CubeNetworkConfig`. It programs CubeVS for IP filtering and traffic steering
+and sends domain grants and L7 rules to CubeEgress.
 
-| SDK parameter | Cubelet field | Enforcement |
+| SDK parameter or method | Cubelet field or method | Enforcement |
 |---------------|---------------|-------------|
 | `allow_internet_access=False` | `AllowInternetAccess=false` | Deny direct egress unless separately granted |
 | `network.allow_out` | `AllowOut` | Grant IP/CIDR access or steer domain traffic to CubeEgress |

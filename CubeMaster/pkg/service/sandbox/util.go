@@ -226,7 +226,8 @@ func validRuleDomain(value string) bool {
 
 func validEgressDomain(value string) bool {
 	domain := strings.TrimSuffix(value, ".")
-	if len(domain) > 253 {
+	// Reject non-ASCII before case folding can turn it into a valid label.
+	if len(domain) > 253 || strings.IndexFunc(domain, func(r rune) bool { return r > 127 }) >= 0 {
 		return false
 	}
 	domain = strings.TrimPrefix(domain, "*.")

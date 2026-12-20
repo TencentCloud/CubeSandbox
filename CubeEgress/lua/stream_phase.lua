@@ -3,9 +3,8 @@
 -- Select passthrough or the internal HTTP inspector before terminating TLS.
 --
 -- Also hosts the internal sync listener (Unix socket by default) so mutations
--- sent to the HTTP admin API (:9091) are mirrored into stream's own
--- `lua_shared_dict policy_store` (OpenResty keeps http and stream shared dicts
--- in separate memory namespaces).
+-- sent to the HTTP admin API (:9091) are mirrored using stream's own
+-- stream_policy_store and stream_policy_guard zones.
 
 local cjson             = require "cjson.safe"
 local policy            = require "policy"

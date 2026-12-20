@@ -182,7 +182,7 @@ help:
 	@printf "  redisx-test   Run Redis Cluster unit tests on the host\n"
 	@printf "  proto-test    Run pkgs/proto unit tests on the host\n"
 	@printf "  cubebench-test Run CubeBench tests\n"
-	@printf "  cubeegress-test Run CubeEgress iptables-init tests\n"
+	@printf "  cubeegress-test Run CubeEgress iptables-init and Lua tests\n"
 	@printf "  agent-test    Run cube-agent unit tests in Docker\n"
 	@printf "  hypervisor-test Run hypervisor --lib --bins unit tests in Docker\n"
 	@printf "  guest-kernel  Build guest kernel vmlinux/Image (KERNEL_SRC=...; native or cross x86_64<->aarch64)\n"
@@ -582,7 +582,7 @@ cubeegress-test:
 	$(MAKE) -C CubeEgress test-lua
 
 # cubevs-test runs the CubeNet/cubevs module's own unit tests (dataplane policy,
-# DNS learning, migration, dump, classify), which the cubelet targets never
+# port steering, migration, dump, classify), which the cubelet targets never
 # compile. It regenerates the BPF objects first (make gen) since the test files
 # embed them, then runs the full module test set. The eBPF-loading tests need a
 # privileged root container (CAP_BPF/CAP_SYS_ADMIN for bpf() and the bpffs

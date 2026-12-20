@@ -143,13 +143,11 @@ type netPolicyValueV3 struct {
 const (
 	// max length of MVM ID.
 	maxIDLength = 64
-	// Maximum domain length (RFC 1035 wire form). Kept for domain name validation.
-	maxDNSNameLen = 256
 	// Network policy flags. Must match src/cubevs.h.
 	netPolicyFlagL7Required = 1 << 0
 	// netPolicyFlagL3Allowed marks an IP host present in both plain allow_out
 	// and an L7 rule, so expandAllowOutEntry emits the plain /32 any-port entry
-	// alongside the L7 /56 entries. Must match src/cubevs.h.
+	// alongside the L7 /56 entries. Only the Go planner and dump use this bit.
 	netPolicyFlagL3Allowed = 1 << 1
 	// netPolicyFlagL7Sentinel distinguishes wildcard TCP steering from IP rules.
 	netPolicyFlagL7Sentinel = 1 << 2

@@ -57,7 +57,8 @@ func IsNotFound(err error) bool {
 
 // Client speaks the subset of CubeEgress's /admin/v1 we need:
 // PUT /policies/<ip> (full replace), DELETE /policies/<ip>, and
-// GET /policies/<ip> for checking both proxy subsystems and verifying deletes.
+// GET /policies/<ip> for checking both proxy subsystems and verifying deletes,
+// and GET /ready for the node-wide reconciliation preflight.
 //
 // Loopback only: by convention adminURL is http://127.0.0.1:9091, so
 // this connects over a localhost TCP socket. No keepalive pool is
@@ -94,6 +95,14 @@ func New(adminURL string, timeout time.Duration) *Client {
 // than receive ErrNotConfigured.
 func (c *Client) Configured() bool {
 	return c != nil && c.adminURL != ""
+}
+
+// Ready checks both HTTP and stream bootstrap, not individual policy versions.
+func (c *Client) Ready(ctx context.Context) error {
+	if !c.Configured() {
+		return ErrNotConfigured
+	}
+	return c.do(ctx, http.MethodGet, "/admin/v1/ready", nil)
 }
 
 // SandboxID distinguishes stable audit identity from a reusable sandbox IP.

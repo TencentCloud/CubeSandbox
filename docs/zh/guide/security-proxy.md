@@ -365,20 +365,28 @@ SDK 命令使用 envd 单独初始化的环境，具体生命周期见下文。
 
 ### lua 文件布局
 
-数据面按职责拆成 `CubeEgress/lua/` 下的多个模块：
+代理按职责拆成 `CubeEgress/lua/` 下的多个模块：
 
 | 文件 | Phase | 作用 |
 | --- | --- | --- |
 | `cert_signer.lua` | `ssl_certificate_by_lua` | 按 SNI 现场签发 leaf 证书 |
 | `init_worker_phase.lua` / `bootstrap.lua` | `init_worker_by_lua`（worker 0）| 启动时从 Cubelet 内置 network runtime 拉取沙箱初始策略 |
 | `access_phase.lua` | `access_by_lua`（`:8080` / `:18443`）| HTTP 策略、MITM 的 `Host == SNI` 校验、注入及按原目的地址转发 |
-| `stream_phase.lua` | `preread_by_lua` / `log_by_lua`（`:8443`）| HTTPS 按 SNI 分流、透传连接跟踪和本地策略同步 |
+| `stream_phase.lua` / `passthrough.lua` | `preread_by_lua` / `log_by_lua`（`:8443`）| HTTPS 按 SNI 分流，跟踪透传连接并在策略变更时撤销不再允许的连接 |
+| `routing.lua` / `ipv4.lua` | （模块）| 选择规则、域名放行或 IP 回退路径，解析 IPv4 地址和 CIDR |
 | `policy.lua` / `port_scheme.lua` | （模块）| 内存策略存储（`http`/`stream` 独立 shared dict）与 `(port, scheme)` 匹配 |
-| `admin.lua` | `:9091` 上的 `content_by_lua`（默认；`CUBE_EGRESS_ADMIN_PORT`） | 策略 CRUD admin API |
+| `policy_sync.lua` | （模块）| 在 HTTP 和 stream 两侧校验策略版本并应用更新 |
+| `admin.lua` | `:9091` 上的 `content_by_lua`（默认；`CUBE_EGRESS_ADMIN_PORT`） | 策略增删改查、与 `stream_phase.lua` 本地同步、存活和就绪检查 |
 | `audit.lua` | `log_by_lua` / `ssl_certificate_by_lua` | 落 JSONL 请求审计与 TLS 握手事件日志 |
-| `redactor.lua` | （helper）| 把敏感数据从用户可见路径里抹掉 |
+| `redactor.lua` | （helper）| 对敏感请求头和 JSON 字段脱敏 |
+| `metrics.lua` | （模块）| 统计请求、拒绝和 TLS 签名指标，通过 `/metrics` 暴露 |
+| `debug_dump.lua` | `access_by_lua` / `header_filter_by_lua` | 可选的请求头和响应头调试输出，未经脱敏，默认关闭 |
 
-`nginx.conf` 在每个 phase block 里通过 `require("…")` 调它们；
+`GET /admin/v1/health` 用于存活检查。只有 HTTP 和 stream 两侧的初始化状态均为
+`ready` 或 `skipped`（未设置引导 URL）时，`GET /admin/v1/ready` 才返回 200；
+任一侧未就绪或无法联系 stream 时返回 503。
+
+`nginx.conf` 在各 phase block 里通过 `require("…")` 加载入口模块；
 比如 HTTP 和 HTTPS server 块的 `access_by_lua_block` 都调
 `require("access_phase").decide()`。
 
@@ -403,8 +411,8 @@ local cjson = require("cjson.safe")
 local _M = {}
 
 -- 简陋启发式;真实部署应换成你安全团队给的方案。
--- 生产里通常用 lua-resty-http(openresty-tproxy 基础镜像已带)
--- 调外部分类服务,或从 policy 加载一个正则集合。
+-- 生产里可用 lua-resty-http 调外部分类服务，或从 policy 加载正则集合。
+-- CubeEgress/Dockerfile 在 cube-egress 阶段通过 LuaRocks 安装 lua-resty-http。
 local FORBIDDEN_PATTERNS = {
     "ignore previous instructions",
     "system prompt",
@@ -506,14 +514,14 @@ sudo docker exec cube-egress nginx -s reload
 
 | 来源 | 取法 | 用途 |
 | --- | --- | --- |
-| `ngx.ctx.cube_decision` | access_phase 留下的决策结构：`rule_name`、`allow`、`audit_level`、`inject_count` | 按命中规则分支 |
+| `ngx.ctx.cube_decision` | `rule_id`（命中规则时）、`allow`、`audit_level`；仅在尝试注入时设置 `injected_headers` 和 `injected_skipped` 两个数组 | 按命中规则分支或检查注入结果 |
 | `ngx.var.ssl_server_name` | 握手时记下的原始 SNI | 身份锁定路由 |
 | `ngx.var.cube_audit_host` | 匹配 host（SNI > Host header > dst IP）| 端点查找 |
 | `ngx.var.cube_client` | 来自透明套接字或内部 PROXY 头的沙箱 IP | 沙箱维度的状态 |
 | `lua_shared_dict policy_store` | 当前生效的 policy 表 | 运行时读规则，例如把扩展字段塞进 rule body 里读出来 |
 | `lua_shared_dict cert_cache` | leaf 证书缓存 | TLS 元信息 |
 | `audit.write_security_event(reason, decision)` | 写一行 `security_event` JSONL | 让你的拒绝出现在审计里 |
-| `redactor.scrub(s)` | 把字符串里的敏感数据抹掉 | 日志任何用户可见的字段 |
+| `redactor.redact_headers(headers)` / `redactor.redact_json(body, max_bytes)` | 对敏感请求头或 JSON 字段脱敏 | 记录请求数据 |
 
 ### 实现建议
 

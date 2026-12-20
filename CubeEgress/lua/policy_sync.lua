@@ -7,7 +7,7 @@ local function valid_revision(n)
     return type(n) == "number" and n >= 1 and n < 2^53 and n == math.floor(n)
 end
 
-local function mutate(store, op, ip, body, reject)
+local function mutate(guard, op, ip, body, reject)
     local old, err = policy.get(ip)
     if err then return nil, err end
     if op == "patch" then
@@ -27,15 +27,15 @@ local function mutate(store, op, ip, body, reject)
         end
     end
     local key = "deleted:" .. ip .. ":" .. tostring(id)
-    local deleted = store:get(key)
+    local deleted = guard:get(key)
     if op == "delete" then
         if old and id and id ~= old.policy_id then
             return nil, "different policy owner", 409
         end
         if rev then
             -- Fence late in-flight writes even when the IP is currently free.
-            local ok, why = store:safe_set(key, math.max(deleted or 0, rev), 300)
-            if not ok then return nil, why, 503 end
+            local ok, why = guard:safe_set(key, math.max(deleted or 0, rev), 300)
+            if not ok then return nil, "policy deletion fence: " .. tostring(why), 503 end
         end
         return policy.delete(ip)
     end
@@ -68,14 +68,15 @@ end
 -- This flag is separate from the wire operation and untrusted policy fields.
 function M.apply(op, ip, body, reject)
     if not policy.is_valid_sandbox_ip(ip) then return nil, "invalid sandbox_ip" end
-    local stream = ngx.config.subsystem == "stream"
-    local store = stream and ngx.shared.stream_policy_store or ngx.shared.policy_store
+    -- Deleting a policy still needs space for a lock and a revision fence
+    -- even when the policy body dictionary has no free pages.
+    local guard = ngx.shared[ngx.config.subsystem == "stream" and "stream_policy_guard" or "policy_guard"]
     local key = "writing:" .. ip
-    local locked, why = store:safe_add(key, true, 5)
+    local locked, why = guard:safe_add(key, true, 5)
     if not locked then return nil, "policy write busy: " .. tostring(why), 503 end
     -- No yielding between reading the revision and replacing the value.
-    local success, ok, err, status = pcall(mutate, store, op, ip, body, reject)
-    store:delete(key)
+    local success, ok, err, status = pcall(mutate, guard, op, ip, body, reject)
+    guard:delete(key)
     if not success then return nil, "policy write failed", 500 end
     return ok, err, status
 end

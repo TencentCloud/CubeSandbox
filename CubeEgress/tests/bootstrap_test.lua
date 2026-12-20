@@ -26,6 +26,12 @@ local function dict()
     end
     return {
         get = function(_, key) return values[key] end,
+        get_keys = function(_, limit)
+            assert(limit == 0)
+            local keys = {}
+            for k in pairs(values) do keys[#keys + 1] = k end
+            return keys
+        end,
         delete = function(_, key) values[key] = nil end,
         set = set, safe_set = set,
         safe_add = function(self, key, value)
@@ -51,7 +57,7 @@ end
 local prev_ngx, prev_passthrough = ngx, package.loaded.passthrough
 local good, bad, legacy = "192.168.0.1", "192.168.0.2", "192.168.0.3"
 for _, subsystem in ipairs({"http", "stream"}) do
-    local store, meta, errors = dict(), dict(), {}
+    local store, guard, meta, errors = dict(), dict(), dict(), {}
     local prefix = subsystem == "stream" and "stream_" or ""
     local notified, notify_ok = 0, true
     package.loaded.passthrough = {notify = function()
@@ -60,7 +66,11 @@ for _, subsystem in ipairs({"http", "stream"}) do
     end}
     _G.ngx = {
         config = {subsystem = subsystem},
-        shared = {[prefix .. "policy_store"] = store, [prefix .. "meta_store"] = meta},
+        shared = {
+            [prefix .. "policy_store"] = store,
+            [prefix .. "policy_guard"] = guard,
+            [prefix .. "meta_store"] = meta,
+        },
         ERR = 1, EMERG = 2, NOTICE = 3,
         log = function(level, ...)
             if level == ngx.ERR or level == ngx.EMERG then
@@ -112,27 +122,32 @@ for _, subsystem in ipairs({"http", "stream"}) do
     assert(route(bad) == "ip")
 
     dump.policies[bad] = invalid(4)
-    for _, key in ipairs({"writing:" .. bad, bad, "__index_lock__"}) do
-        store.fail = key
-        apply(dump, false)
-    end
+    guard.fail = "writing:" .. bad
+    apply(dump, false)
+    guard.fail, store.fail = nil, bad
+    apply(dump, false)
     store.fail = nil
     apply(dump, true)
     assert(route(bad) == "deny" and route(good) == "ip")
 
     -- Failed cleanup and failed writes must not publish a partial snapshot.
     dump.policies[bad] = nil
-    store.fail = "deleted:" .. bad .. ":bad"
+    local fence = "deleted:" .. bad .. ":bad"
+    guard.fail = fence
     apply(dump, false)
-    store.fail = "__index__"
-    apply(dump, false)
-    store.fail = nil
+    assert(policy.get(bad) and not guard:get("writing:" .. bad))
+    guard.fail = nil
+    dump.policies[legacy] = nil
+    store:set("legacy_metadata", true)
     apply(dump, true)
-    assert(#policy.list_ips() == 1)
+    local ips = policy.list_ips()
+    assert(#ips == 1 and ips[1] == good and policy.count() == 1)
+    assert(guard:get(fence) == 4 and not store:get(fence))
+    assert(policy.dump_all()[good].policy_id == "good")
     dump.policies[bad] = invalid(4)
     apply(dump, false) -- cannot resurrect a deleted revision
     dump.policies[bad] = grant("bad", 5)
-    store.fail = "__index__"
+    store.fail = bad
     apply(dump, false)
     assert(not policy.get(bad))
     store.fail, meta.fail = nil, "bootstrap_status"
@@ -148,8 +163,6 @@ for _, subsystem in ipairs({"http", "stream"}) do
     apply({}, false)
     store:set(bad, "corrupt")
     dump.policies[bad] = nil
-    apply(dump, false)
-    store:set("__index__", "corrupt")
     apply(dump, false)
 end
 _G.ngx, package.loaded.passthrough = prev_ngx, prev_passthrough

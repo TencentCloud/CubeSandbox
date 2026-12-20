@@ -6,6 +6,7 @@ End-to-end tests for the platform global egress denylist across Cubelet `dynamic
 
 - `test_framework.py` — Offline checks for editing and restoring the packaged YAML, delayed map updates, timeouts and dump errors. See `Cubelet/cmd/cubecli/commands/network/stage_config_test.go` for policy inheritance on install and upgrade, and `deploy/kubernetes/images/scripts/test-cubelet-policy.sh` for repeated container staging.
 - `test_dataplane.py` — Global deny precedence, toggling, clearing a live deny via omitted/`null`/`[]` lists or policy removal, invalid reload and correction, TCP session revocation, UDP/TCP/ICMP, on-demand DNS, L7 and static IP grants beyond eight ports. Optional cases cover operator grants, custom DNS and upgrades.
+  The steered HTTP probe requires a 200 with the injected marker before and after the deny. While `global_deny_out` matches, only a transport failure (`ERROR:`) passes; even HTTP 403 fails.
 - `test_port_limits.py` — Live policy updates steer all nine ports for domain grants and L7 rules.
 
 ## Requirements
@@ -43,7 +44,7 @@ Optional cases, enabled separately in the same environment:
 - `CUBE_CUSTOM_DNS_TEMPLATE_ID`: template with explicit IPv4 DNS and no business rules. Its first IPv4 resolver must answer `dns.google` over UDP/53 and accept TCP/53.
 - `GLOBAL_EGRESS_DNS_CONTROL_PORT`: a known listening TCP port other than 53 on that resolver. The test verifies reachability when explicitly allowed before checking that custom DNS alone does not authorize it.
 - `GLOBAL_EGRESS_RESTART_HOOK`: path to a local executable that restarts Cubelet without recreating sandboxes and waits for Cubelet and CubeEgress to be ready (no arguments, 120-second timeout per call). This test temporarily changes `operator_allow_out` from a CIDR to a TCP port. The existing sandbox retains the old grant until replacement; its clone and a fresh sandbox receive only the current grant. The test also checks global deny and L7 HTTP rejection, then restores the list. The hook runs three times including cleanup. Omit it to avoid restarts.
-- `GLOBAL_EGRESS_LEGACY_SANDBOX_ID`: a disposable, running sandbox created before upgrade with an explicit IPv4 resolver recorded in `dnsAllowOutCIDRs` (and a domain rule). The test replaces its network policy with a domain allow rule + deny-all and checks UDP/TCP 53 before and after. It does **not** restore the sandbox policy or delete the sandbox; remove it after testing.
+- `GLOBAL_EGRESS_LEGACY_SANDBOX_ID`: a disposable, running sandbox created before upgrade with an explicit IPv4 resolver recorded in `dnsAllowOutCIDRs` and a domain policy. The test replaces its policy with `allow_out: ["dns.google"]` plus deny-all (no `rules`) and checks UDP/TCP 53 before and after. It does **not** restore the sandbox policy or delete the sandbox; remove it after testing.
 
 ### Failed update, restart and clone
 

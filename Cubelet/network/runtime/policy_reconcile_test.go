@@ -16,6 +16,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,6 +33,166 @@ func assertBootstrapDeny(t *testing.T, vs *fakeCubeVSAdapter) {
 	if opts.AllowOut != nil || opts.L7AllowOut != nil || opts.L7SteerPorts != nil ||
 		opts.DenyOut == nil || !slices.Equal(*opts.DenyOut, []string{"0.0.0.0/0"}) {
 		t.Fatalf("expected deny-all before proxy confirmation, got %+v", opts)
+	}
+}
+
+func TestReconcileOfflineProbesOnceAndRestoresLocalTAP(t *testing.T) {
+	ctx := context.Background()
+	c := newRecoverTestController(t)
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.Method != http.MethodGet || r.URL.Path != "/admin/v1/ready" {
+			t.Errorf("unexpected request while offline: %s %s", r.Method, r.URL.Path)
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	c.cubeEgressAdapter = cubeegress.New(server.URL, time.Second)
+	local := &managedState{persistedState: persistedState{
+		SandboxID: "local", TapIfIndex: 7, CubeNetworkConfig: &CubeNetworkConfig{AllowOut: []string{"192.0.2.1"}},
+	}, policyPending: true}
+	c.states[local.SandboxID] = local
+	if !c.reconcilePolicies(ctx, true) || requests.Load() != 0 || local.policyPending {
+		t.Fatal("local-only recovery should not probe the proxy")
+	}
+
+	local.policyPending = true
+	for i := 0; i < 1000; i++ {
+		st := newEgressPolicyTestState()
+		st.SandboxID = fmt.Sprintf("sb-%d", i)
+		st.SandboxIP = fmt.Sprintf("10.0.%d.%d", i/256, i%256)
+		st.PolicyRevision, st.PolicyDigest = 7, "installed"
+		st.policyPending = i%2 == 0 // Mix recovery and ordinary audits.
+		c.states[st.SandboxID] = st
+	}
+	if c.reconcilePolicies(ctx, true) {
+		t.Fatal("failed readiness probe must leave the full audit due")
+	}
+	updates := c.cubevsAdapter.(*fakeCubeVSAdapter).updatedPolicies
+	if requests.Load() != 1 || local.policyPending || len(updates) != 2 || updates[1].ifindex != 7 {
+		t.Fatalf("requests=%d pending=%t TAP updates=%d", requests.Load(), local.policyPending, len(updates))
+	}
+	for i := 0; i < 1000; i++ {
+		st := c.states[fmt.Sprintf("sb-%d", i)]
+		if st.policyPending != (i%2 == 0) || st.PolicyRevision != 7 {
+			t.Fatalf("offline round changed %s", st.SandboxID)
+		}
+	}
+}
+
+func TestReconcileAfterReadyIsolatesPolicyFailures(t *testing.T) {
+	c := newRecoverTestController(t)
+	for i, id := range []string{"unavailable", "conflict", "healthy"} {
+		st := newEgressPolicyTestState()
+		st.SandboxID, st.SandboxIP = id, fmt.Sprintf("10.0.0.%d", i+1)
+		if err := preparePolicy(&st.persistedState, false); err != nil {
+			t.Fatal(err)
+		}
+		st.policyPending = id != "unavailable"
+		c.states[id] = st
+	}
+	healthy := c.states["healthy"]
+	var probes, reads atomic.Int32
+	var offline atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("unexpected %s after failed read", r.Method)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if r.URL.Path == "/admin/v1/ready" {
+			probes.Add(1)
+			return
+		}
+		reads.Add(1)
+		switch {
+		case offline.Load(), r.URL.Path == "/admin/v1/policies/10.0.0.1":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case r.URL.Path == "/admin/v1/policies/10.0.0.2":
+			w.WriteHeader(http.StatusConflict)
+		case r.URL.Path == "/admin/v1/policies/10.0.0.3":
+			_ = json.NewEncoder(w).Encode(cubeegress.PolicyStatus{
+				PolicyVersion:  cubeegress.PolicyVersion{PolicyID: healthy.SandboxID, Revision: healthy.PolicyRevision, Digest: healthy.PolicyDigest},
+				StreamPolicyID: healthy.SandboxID, StreamRevision: healthy.PolicyRevision, StreamDigest: healthy.PolicyDigest,
+			})
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+	c.cubeEgressAdapter = cubeegress.New(server.URL, time.Second)
+	// The proxy can go offline after a successful readiness check.
+	offline.Store(true)
+	if !c.reconcilePolicies(context.Background(), true) {
+		t.Fatal("individual policy failures must not reschedule a full audit")
+	}
+	if probes.Load() != 1 || reads.Load() != 3 || !healthy.policyPending || len(c.cubevsAdapter.(*fakeCubeVSAdapter).updatedPolicies) != 0 {
+		t.Fatalf("mid-round outage: probes=%d reads=%d", probes.Load(), reads.Load())
+	}
+	offline.Store(false)
+	c.reconcilePolicies(context.Background(), true)
+	if probes.Load() != 2 || reads.Load() != 6 || c.states["unavailable"].policyPending || !c.states["conflict"].policyPending ||
+		healthy.policyPending || len(c.cubevsAdapter.(*fakeCubeVSAdapter).updatedPolicies) != 1 {
+		t.Fatalf("expected only healthy TAP restored; probes=%d reads=%d", probes.Load(), reads.Load())
+	}
+}
+
+func TestBackgroundPutUnavailableRequiresReadback(t *testing.T) {
+	for _, committed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("committed=%t", committed), func(t *testing.T) {
+			c := newRecoverTestController(t)
+			st := newEgressPolicyTestState()
+			if err := preparePolicy(&st.persistedState, false); err != nil {
+				t.Fatal(err)
+			}
+			st.policyPending = true
+			c.states[st.SandboxID] = st
+			vs := c.cubevsAdapter.(*fakeCubeVSAdapter)
+			var reads, puts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/admin/v1/ready" {
+					return
+				}
+				switch r.Method {
+				case http.MethodPut:
+					if puts.Add(1) == 1 {
+						w.WriteHeader(http.StatusServiceUnavailable)
+					}
+				case http.MethodGet:
+					reads.Add(1)
+					if n := puts.Load(); n == 0 || (n == 1 && !committed) {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					_ = json.NewEncoder(w).Encode(cubeegress.PolicyStatus{
+						PolicyVersion:  cubeegress.PolicyVersion{PolicyID: st.SandboxID, Revision: st.PolicyRevision, Digest: st.PolicyDigest},
+						StreamPolicyID: st.SandboxID, StreamRevision: st.PolicyRevision, StreamDigest: st.PolicyDigest,
+					})
+				default:
+					t.Errorf("unexpected method %s", r.Method)
+				}
+			}))
+			defer server.Close()
+			c.cubeEgressAdapter = cubeegress.New(server.URL, time.Second)
+			c.reconcilePolicies(context.Background(), false)
+			if reads.Load() != 2 || puts.Load() != 1 || st.policyPending == committed {
+				t.Fatalf("after 503: reads=%d puts=%d pending=%t", reads.Load(), puts.Load(), st.policyPending)
+			}
+			if !committed {
+				if len(vs.updatedPolicies) != 0 {
+					t.Fatal("TAP restored without confirmation")
+				}
+				c.reconcilePolicies(context.Background(), false)
+				if reads.Load() != 4 || puts.Load() != 2 {
+					t.Fatalf("retry: reads=%d puts=%d", reads.Load(), puts.Load())
+				}
+			}
+			if st.policyPending || len(vs.updatedPolicies) != 1 {
+				t.Fatal("expected one TAP restore after confirmed delivery")
+			}
+		})
 	}
 }
 
@@ -87,26 +248,32 @@ func TestPartialPolicyRestoresCommittedGrantsAcrossRestart(t *testing.T) {
 	if err != nil || body["digest"] != saved.PolicyDigest || body["revision"] != saved.PolicyRevision || body["policy_id"] != id {
 		t.Fatalf("dump did not publish pending version: %v %v", body, err)
 	}
+	// A background PUT must read back both replicas, but not retry in place.
+	gets := proxy.getCalls
+	restarted.reconcilePolicies(ctx, false)
+	if proxy.putCalls != 8 || proxy.getCalls != gets+2 || !restarted.states[id].policyPending || len(vs.updatedPolicies) != 0 {
+		t.Fatal("partial background delivery retried or exposed an unconfirmed TAP")
+	}
 	proxy.partial = false
 	vs.updateTAPPolicyErr = errors.New("map unavailable")
 	restarted.reconcilePolicies(ctx, false)
-	if proxy.putCalls != 8 || proxy.status.StreamDigest != saved.PolicyDigest || !restarted.states[id].policyPending {
+	if proxy.putCalls != 9 || proxy.status.StreamDigest != saved.PolicyDigest || !restarted.states[id].policyPending {
 		t.Fatal("failed CubeVS replay was not kept pending")
 	}
 	vs.updateTAPPolicyErr = nil
 	restarted.reconcilePolicies(ctx, false)
-	if proxy.putCalls != 8 || len(vs.updatedPolicies) != 2 || restarted.states[id].policyPending {
+	if proxy.putCalls != 9 || len(vs.updatedPolicies) != 2 || restarted.states[id].policyPending {
 		t.Fatal("retry should only repair CubeVS after the proxy confirms")
 	}
 	if err := restarted.UpdateNetworkPolicy(ctx, &UpdateNetworkPolicyRequest{SandboxID: id, CubeNetworkConfig: saved.CubeNetworkConfig}); err != nil {
 		t.Fatal(err)
 	}
-	if proxy.putCalls != 8 || len(vs.updatedPolicies) != 2 || restarted.states[id].PolicyRevision != saved.PolicyRevision {
+	if proxy.putCalls != 9 || len(vs.updatedPolicies) != 2 || restarted.states[id].PolicyRevision != saved.PolicyRevision {
 		t.Fatal("identical request changed the proxy revision or TAP generation")
 	}
 	proxy.status = cubeegress.PolicyStatus{}
 	restarted.reconcilePolicies(ctx, true)
-	if proxy.putCalls != 9 || proxy.status.Revision != saved.PolicyRevision || proxy.status.StreamDigest != saved.PolicyDigest {
+	if proxy.putCalls != 10 || proxy.status.Revision != saved.PolicyRevision || proxy.status.StreamDigest != saved.PolicyDigest {
 		t.Fatal("periodic audit failed to repair a lost proxy policy")
 	}
 	if err := restarted.UpdateNetworkPolicy(ctx, req); err != nil {
@@ -157,6 +324,12 @@ func TestFailedTAPUpdateRetiresFirstProxyPolicy(t *testing.T) {
 		t.Fatalf("bootstrap exposed the failed candidate: %v %v", dump, err)
 	}
 	proxy.deleteErr = nil
+	proxy.readyErr = context.DeadlineExceeded
+	restarted.reconcilePolicies(ctx, false)
+	if proxy.readyCalls != 1 || proxy.deleteCalls != 1 || !restarted.states[id].EgressDelete || !restarted.states[id].policyPending {
+		t.Fatal("readiness timeout must defer deletion and keep the IP-only TAP pending")
+	}
+	proxy.readyErr = nil
 	restarted.reconcilePolicies(ctx, false)
 	saved, err = c.store.Load(id, StateFileSuccess)
 	if err != nil || saved.EgressDelete || restarted.states[id].policyPending || proxy.status != (cubeegress.PolicyStatus{}) {
@@ -348,6 +521,8 @@ func TestRuleIdentitiesRejectAndQuarantineWholePolicy(t *testing.T) {
 		{"HTTP wildcard SNI", EgressRuleMatch{Scheme: stringPtr("http"), SNI: stringPtr("*.example")}, "match.sni"},
 		{"HTTP catch-all SNI", EgressRuleMatch{Scheme: stringPtr("http"), SNI: stringPtr("*")}, "match.sni"},
 		{"invalid IPv4", EgressRuleMatch{Host: stringPtr("999.999.999.999"), Scheme: stringPtr("http")}, "match.host"},
+		{"numeric Host", EgressRuleMatch{Host: stringPtr("1.2.3")}, "match.host"},
+		{"wildcard IP SNI", EgressRuleMatch{SNI: stringPtr("*.1.2.3.4")}, "match.sni"},
 		{"subnet", EgressRuleMatch{Host: stringPtr("10.1.2.3/8"), Scheme: stringPtr("http")}, "match.host"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -535,58 +710,62 @@ func TestEgressClearExcludesRetiringPolicyFromBootstrap(t *testing.T) {
 	}
 }
 
-func TestFailedPolicyRestoreRetriesSuccessFile(t *testing.T) {
+func TestPolicyCommitOnTmpfsAcrossRestart(t *testing.T) {
+	t.Setenv("TMPDIR", "/dev/shm")
 	ctx := context.Background()
 	c := newCreateTestController(t, nil)
+	if !c.store.noSync {
+		t.Fatal("expected a tmpfs state store")
+	}
+	const id = "restore"
 	old := &CubeNetworkConfig{AllowOut: []string{"old.example"}, DenyOut: []string{"0.0.0.0/0"}}
-	state := registerActiveSandbox(t, c, "restore", old, nil)
-	next := &CubeNetworkConfig{AllowOut: []string{"new.example"}, DenyOut: []string{"0.0.0.0/0"}}
-	path, err := c.store.path(state.SandboxID, StateFileSuccess)
+	if _, err := c.EnsureNetwork(ctx, &EnsureNetworkRequest{SandboxID: id, CubeNetworkConfig: old}); err != nil {
+		t.Fatal(err)
+	}
+	state := c.states[id]
+	c.tapAdapter.Close(state.tap.File)
+	initial, digest := state.PolicyRevision, state.PolicyDigest
+	proxy := c.cubeEgressAdapter.(*fakeCubeEgressAdapter)
+	req := &UpdateNetworkPolicyRequest{SandboxID: id, CubeNetworkConfig: &CubeNetworkConfig{
+		AllowOut: []string{"new.example"}, DenyOut: []string{"0.0.0.0/0"},
+	}}
+	path, err := c.store.path(id, StateFileSuccess)
 	if err != nil {
 		t.Fatal(err)
 	}
 	vs := c.cubevsAdapter
 	c.cubevsAdapter = tapPolicyHook{vs, func() {
 		c.cubevsAdapter = vs
-		// Model the on-disk result of a successful rename followed by a
-		// directory sync error. Block the rollback write as well.
-		candidate := state.persistedState
-		candidate.CubeNetworkConfig = next
-		candidate.PolicyRevision++
-		if err := preparePolicy(&candidate, false); err != nil {
-			t.Fatal(err)
-		}
-		if err := c.store.RewriteSuccess(&candidate); err != nil {
-			t.Fatal(err)
-		}
+		// Block the candidate write after the recovery revision is reserved.
 		if err := os.Mkdir(path+".new", 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}}
-	err = c.UpdateNetworkPolicy(ctx, &UpdateNetworkPolicyRequest{SandboxID: state.SandboxID, CubeNetworkConfig: next})
-	proxy := c.cubeEgressAdapter.(*fakeCubeEgressAdapter)
-	if err == nil || !state.policyPending || !state.policyStorePending || proxy.status.StreamDigest != state.PolicyDigest ||
-		!reflect.DeepEqual(state.CubeNetworkConfig, old) {
-		t.Fatalf("rollback must restore grants and retain the failed write: %v", err)
+	if err := c.UpdateNetworkPolicy(ctx, req); err == nil || state.policyPending {
+		t.Fatalf("expected failed commit and completed rollback without another write: %v", err)
+	}
+	saved, err := c.store.Load(id, StateFileSuccess)
+	if err != nil || saved.PolicyRevision != initial+2 || saved.PolicyDigest != digest ||
+		!reflect.DeepEqual(saved.CubeNetworkConfig, old) || proxy.status.Revision != initial+2 ||
+		proxy.status.StreamRevision != initial+2 || proxy.status.Digest != digest || proxy.status.StreamDigest != digest {
+		t.Fatalf("success record and both replicas must retain the recovery policy: %+v, %+v, %v", saved, proxy.status, err)
+	}
+	// Restart before any maintenance pass with the same live proxy replicas.
+	restarted := restartPolicyController(t, c, saved)
+	restarted.cubeEgressAdapter = proxy
+	if dump, err := restarted.DumpEgressPolicies(ctx); err != nil || dump[state.SandboxIP]["digest"] != digest {
+		t.Fatalf("restart exposed the failed candidate: %v, %v", dump, err)
 	}
 	if err := os.Remove(path + ".new"); err != nil {
 		t.Fatal(err)
 	}
-	// Before repair the renamed candidate is still the only record on disk.
-	// A process restart here cannot infer the in-memory rollback.
-	onDisk, err := c.store.Load(state.SandboxID, StateFileSuccess)
-	if err != nil || onDisk.PolicyRevision+1 != state.PolicyRevision || onDisk.PolicyDigest == state.PolicyDigest {
-		t.Fatalf("expected an unrepaired candidate on disk: %+v, %v", onDisk, err)
+	if err := restarted.UpdateNetworkPolicy(ctx, req); err != nil {
+		t.Fatal(err)
 	}
-	c.reconcilePolicies(ctx, false)
-	saved, err := c.store.Load(state.SandboxID, StateFileSuccess)
-	if err != nil || state.policyPending || state.policyStorePending || saved.PolicyRevision != state.PolicyRevision ||
-		saved.PolicyDigest != state.PolicyDigest || !reflect.DeepEqual(saved.CubeNetworkConfig, old) {
-		t.Fatalf("committed policy not restored on disk: %+v, %v", saved, err)
-	}
-	restarted := restartPolicyController(t, c, saved)
-	if dump, err := restarted.DumpEgressPolicies(ctx); err != nil || dump[state.SandboxIP]["digest"] != state.PolicyDigest {
-		t.Fatalf("restart after repair exposed a failed candidate: %v, %v", dump, err)
+	committed := restartPolicyController(t, restarted, saved).states[id]
+	if committed.PolicyRevision != initial+3 || committed.PolicyDigest != proxy.status.StreamDigest ||
+		!reflect.DeepEqual(committed.CubeNetworkConfig, req.CubeNetworkConfig) {
+		t.Fatalf("restart after rename did not recover the committed replacement: %+v", committed)
 	}
 }
 

@@ -447,10 +447,10 @@ func classifyL7Target(host string) (l7TargetKind, error) {
 	if strings.Contains(host, "/") {
 		return 0, fmt.Errorf("invalid l7_allow_out CIDR target: %s", host) //nolint:err113
 	}
-	if net.ParseIP(host) != nil || isDottedDecimalLikeTarget(host) {
+	if net.ParseIP(host) != nil {
 		return 0, fmt.Errorf("unsupported l7_allow_out IP target: %s", host) //nolint:err113
 	}
-	if !isDNSAllowTarget(host) {
+	if !ValidEgressDomain(host) {
 		return 0, fmt.Errorf("invalid l7_allow_out domain target: %s", host) //nolint:err113
 	}
 	return l7KindDomain, nil
@@ -854,10 +854,10 @@ func splitAllowOutTargets(targets []string) ([]string, []domainPortTarget, []por
 		if strings.Contains(target, "/") {
 			return nil, nil, nil, fmt.Errorf("invalid allow_out CIDR target: %s", target) //nolint:err113
 		}
-		if net.ParseIP(target) != nil || isDottedDecimalLikeTarget(target) {
+		if net.ParseIP(target) != nil {
 			return nil, nil, nil, fmt.Errorf("unsupported allow_out IP target: %s", target) //nolint:err113
 		}
-		if !IsAllowOutDomainTarget(target) {
+		if !ValidEgressDomain(target) {
 			return nil, nil, nil, fmt.Errorf("invalid allow_out domain target: %s", target) //nolint:err113
 		}
 		domains = append(domains, domainPortTarget{
@@ -877,55 +877,29 @@ func isIPv4Target(target string) bool {
 	return ip != nil && ip.To4() != nil
 }
 
-func isDottedDecimalLikeTarget(target string) bool {
-	parts := strings.Split(strings.TrimSuffix(target, "."), ".")
-	if len(parts) != net.IPv4len {
-		return false
-	}
-	for _, part := range parts {
-		if part == "" {
-			return false
-		}
-		for _, ch := range part {
-			if ch < '0' || ch > '9' {
-				return false
-			}
-		}
-	}
-	return true
-}
-
 // IsAllowOutDomainTarget includes scoped L7 grants but excludes IPv4 literals.
 func IsAllowOutDomainTarget(target string) bool {
 	_, _, _, domain, err := ParseAllowOutDomainTarget(target)
 	return err == nil && domain
 }
 
-func isDNSAllowTarget(target string) bool {
-	domain := strings.ToLower(strings.TrimSuffix(target, "."))
-	if strings.HasPrefix(domain, "*.") {
-		domain = domain[2:]
-	} else if strings.Contains(domain, "*") {
+// ValidEgressDomain accepts a DNS name or wildcard suffix, without a port.
+// Only rule identities may additionally use the catch-all "*".
+func ValidEgressDomain(target string) bool {
+	domain := strings.TrimSuffix(target, ".")
+	if len(domain) > 253 {
 		return false
 	}
-	if domain == "" || len(domain) >= maxDNSNameLen-1 {
+	domain = strings.TrimPrefix(domain, "*.")
+	if strings.Trim(domain, "0123456789.") == "" {
 		return false
 	}
-	return isValidDNSDomainName(domain)
-}
-
-func isValidDNSDomainName(domain string) bool {
-	labels := strings.Split(domain, ".")
-	for _, label := range labels {
-		if label == "" || len(label) > 63 {
+	for _, label := range strings.Split(domain, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return false
 		}
-		for i, ch := range label {
-			isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
-			if !isAlphaNum && ch != '-' {
-				return false
-			}
-			if ch == '-' && (i == 0 || i == len(label)-1) {
+		for _, ch := range label {
+			if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '-') {
 				return false
 			}
 		}

@@ -807,8 +807,8 @@ def test_steered_http_injects_until_global_deny(
         deny = [f"{node_ip}/32"]
         apply_policy(deny=deny, deny_enabled=True)
         blocked = _run_cmd(sb, _http_probe(url, e2e_config.probe_timeout))
-        assert blocked.startswith(("ERROR:", "STATUS:403:")), (
-            f"expected {url} blocked while deny_enabled, got {blocked!r}"
+        assert blocked.startswith("ERROR:"), (
+            f"expected global_deny_out to block {url} before HTTP, got {blocked!r}"
         )
 
         apply_policy(deny=[])

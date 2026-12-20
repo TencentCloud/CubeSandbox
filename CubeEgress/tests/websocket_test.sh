@@ -4,6 +4,16 @@ set -euo pipefail
 
 [[ -f /.dockerenv ]] || { echo "Run make test-websocket instead" >&2; exit 1; }
 
+# Run stream assertions at init so a failure aborts startup and fails resty.
+resty -I /workspace/lua \
+    --http-conf 'lua_shared_dict policy_store 2m; lua_shared_dict policy_guard 8m;
+                 lua_shared_dict meta_store 1m;' \
+    --stream-conf 'lua_shared_dict stream_policy_store 2m; lua_shared_dict stream_policy_guard 8m;
+                   lua_shared_dict stream_meta_store 1m;
+                   init_by_lua_file /workspace/tests/bootstrap_integration.lua;' \
+    tests/bootstrap_integration.lua
+echo "bootstrap: HTTP and stream recovered after expected shared memory exhaustion"
+
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
     -addext 'subjectAltName=DNS:localhost,DNS:keep.test,DNS:drop.test' \
     -keyout /etc/cube/ca/cube-root-ca.key \

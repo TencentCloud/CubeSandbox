@@ -22,7 +22,7 @@ v0.9.0（`2e20c5e3`）通过观察 DNS 应答，把域名转换成 IP 策略。�
 
 以开头的例子为例，假设默认拒绝，只有 `allowOut=["docs.example.com"]`，没有其他授权：
 
-- **地址来自缓存或发生变化**：HTTP 80 和 HTTPS 443 都会进入代理，不需要先观察 DNS。代理始终连接沙箱选择的原目的 IPv4 和端口，不再根据名称另选地址。
+- **地址来自缓存或发生变化**：HTTP 80 和 HTTPS 443 都会进入代理，不需要先观察 DNS。CubeEgress 沿用 v0.9.0 的转发方式，连接沙箱选择的原目的 IPv4 和端口。变化的是 CubeVS 如何决定引流。
 - **两个站点共用 IP**：请求声明 `docs.example.com` 时可以放行；声明 `api.example.com` 时不会继承前者的授权。访问同一地址的 TCP 22 也不会因域名授权而放行。
 - **只需要放行 HTTPS 域名**：代理读取 SNI 后原样转发，客户端看到上游证书。只有由 `rules` 管辖的 HTTPS 才进入代理解密（MITM），以检查方法、路径或注入请求头。
 
@@ -32,10 +32,10 @@ v0.9.0（`2e20c5e3`）通过观察 DNS 应答，把域名转换成 IP 策略。�
 
 - **不能证明域名与目的 IP 的归属关系。** 明文 Host 和透传 SNI 都是客户端声明。CubeEgress 不解析域名，也不比较 DNS 结果。HTTPS 透传时代理看不到加密后的 Host、方法或路径；只有 MITM 路径由代理核对 Host 与 SNI，并按 SNI 验证上游证书。
 - **不能替代节点级地址隔离。** 沙箱 `denyOut` 用于直出和代理回退到 IP 策略时的兜底，不会覆盖已生效的域名或规则放行。需要对所有沙箱禁止的目的网段，应由部署方配置节点全局拒绝或独立网络隔离。节点全局拒绝默认关闭，只由 CubeVS 执行。
-- **引流端口不提供通用 TCP 透传。** 同一沙箱的同一 TCP 端口只能声明一种引流协议。自定义 TCP 协议必须使用对目标地址未引流的端口，无论客户端还是服务端先发数据。独立的 IP 放行不能跳过监听器，详见第 6.2 节。
+- **引流端口不提供通用 TCP 透传。** 自定义 TCP 协议必须使用对目标地址未引流的端口，原因见第 6.2 节。
 - **不提供通用域名网络授权。** 域名只支持 HTTP 和 HTTPS，不支持独立的 `tls`、任意 TCP、UDP、ICMP 或 IPv6 引流。沙箱仍需自己解决名称解析和目的地址可达性。
 
-**阅读导航：** [升级兼容性](#2-升级兼容性) · [总体方案](#3-总体方案) · [完整示例](#4-完整示例) · [流量判决](#5-cubevs-如何选择转发路径) · [策略下发](#8-策略编译与校验) · [存量恢复](#11-重启与存量升级) · [部署排查](#12-代理构建部署与排查) · [验证](#14-验证入口)
+**阅读导航：** [升级兼容性](#2-升级兼容性) · [运行前提](#3-总体架构与运行前提) · [完整示例](#4-完整示例) · [内核引流](#5-cubevs-如何选择转发路径) · [代理判决](#6-cubeegress-如何选择透传解密和拒绝) · [策略编译](#8-策略编译与校验) · [失败恢复](#10-更新失败与一致性边界) · [存量升级](#11-重启与存量升级) · [部署与排查](#12-部署排查与验证) · [验证](#123-验证入口)
 
 ## 2. 升级兼容性
 
@@ -43,7 +43,8 @@ v0.9.0（`2e20c5e3`）通过观察 DNS 应答，把域名转换成 IP 策略。�
 
 | 升级前的用法 | 当前行为 | 迁移动作 |
 | --- | --- | --- |
-| 仅配置 IP、网段或单 IP 的四层授权 | 未被引流时仍按 IP 转发；精确零地址保留给内部使用 | 删除精确 `0.0.0.0` 或其 `/32` 放行；`0.0.0.0/0` 仍表示全部 IPv4 |
+| 仅配置 IP、网段或单 IP 的四层授权 | 未被引流时仍按 IP 转发；不会仅因记录了解析器就自动放行 DNS | 删除精确 `0.0.0.0` 或其 `/32` 放行；`0.0.0.0/0` 仍表示全部 IPv4。依赖旧解析器授权时，替换前核对第 8.2 节 |
+| 以前只靠 DNS 学习放行域名，节点未部署代理 | 域名授权现在也需要 CubeEgress | 先按第 3 节部署并验证代理，再迁移沙箱 |
 | 用裸域名访问非默认端口 | 旧配置仍可提交，但只授权 HTTP 80 和 HTTPS 443 | 例如 HTTPS 8443 改写为 `api.example.com:8443:https`；如还需要默认端口，保留裸域名 |
 | 用 `域名:端口:tcp`、`域名:端口:udp` 或 `域名:icmp` | 新建和替换时拒绝；恢复旧记录时逐项移除，不推断应用协议 | HTTP/HTTPS 按实际协议改写；其他协议使用独立 IP 授权，TCP 避开引流端口 |
 | 只写 `rules`，没有默认拒绝 | 新建和替换仍接受；同端口其他域名可能改为经代理按沙箱 IP 策略放行 | 核对同端口的其他目的地址、SNI 和协议，见第 2.4 节 |
@@ -61,7 +62,7 @@ v0.9.0（`2e20c5e3`）通过观察 DNS 应答，把域名转换成 IP 策略。�
 
 ### 2.1 `allow_out`：一个字符串指定一个网络目标
 
-| 目标 | 写法示例 | v0.9.0 状态与效果 | 当前分支状态与效果 | 兼容性 |
+| 目标 | 写法示例 | v0.9.0 状态与效果 | 静态引流方案的状态与效果 | 兼容性 |
 | --- | --- | --- | --- | --- |
 | 单个非零 IPv4 或 `/32` | `192.0.2.7`、`192.0.2.7/32` | 允许，不限端口和协议 | 允许，单独配置仍按 IP 直出 | 兼容 |
 | 精确零地址 | `0.0.0.0`、`0.0.0.0/32`、`0.0.0.0:80:tcp` | 允许作为单地址写入 | 拒绝，保留给端口哨兵；不影响 `/0`、`/8` 等网段 | 不兼容 |
@@ -78,16 +79,18 @@ v0.9.0（`2e20c5e3`）通过观察 DNS 应答，把域名转换成 IP 策略。�
 | 缺少协议或端口、ICMP 带端口 | `api.example.com:443`、`192.0.2.7:tcp`、`192.0.2.7:7:icmp` | 拒绝 | 拒绝 | 均不支持 |
 
 - **deny-all** 指 `allowInternetAccess=false`（`POST /sandboxes` 使用顶层 `allow_internet_access=false`）或 `denyOut` 包含 `0.0.0.0/0`。两版都只有 `allow_out` 域名要求 deny-all；新版的自定义端口域名也在此列。单独配置 `rules` 或与 IP 放行项组合时，即使 Host 或 SNI 是域名，也不要求、不会自动添加 deny-all。与域名放行项并用时仍须满足该要求。
-- `*.example.com` 匹配 `a.example.com` 和 `a.b.example.com`，不匹配 `example.com`。旧版仅有缓存或 `/etc/hosts` 不会产生新的学习记录。当前分支不依赖 DNS 应答，但 Host 和透传 SNI 只是客户端声明，不证明目的 IP 属于该域名。
-- 协议名不区分大小写。字符串中的端口须为无前导零的十进制数。旧版每个目标最多 8 个去重后的 L4 协议/端口组合，`443:tcp` 与 `443:udp` 分别计数。当前分支取消每主机 8 项上限，仍受第 8.3 节的表容量和请求体大小限制。两版都不按 `allow_out` 列表顺序决定优先级。
+- `*.example.com` 匹配 `a.example.com` 和 `a.b.example.com`，不匹配 `example.com`。两版都不按 `allow_out` 列表顺序决定优先级。
+- 协议名不区分大小写。字符串中的端口须为无前导零的十进制数。旧版每个目标最多 8 个去重后的 L4 协议/端口组合，`443:tcp` 与 `443:udp` 分别计数。新版取消每主机 8 项上限，仍受第 8.3 节的容量限制。
 
 ### 2.2 `rules`：端口和协议怎样展开
 
 标准数组中每条规则写 `name`、`match` 和 `action`，规则名应非空且唯一。`action.allow` 是布尔值，`true` 放行、`false` 拒绝。`match` 没有独立的 `ip` 或 `cidr` 字段。下面两张表组合使用：先选一行端口条件，再选一行身份条件。**写入 CubeVS 的引流端口**与**代理收到请求后可以匹配的端口**不是同一件事。
 
-本表只比较端口展开和请求匹配，不代表引流的目标范围相同。旧版须能提取目标才生成引流项；当前分支即使不写 `host` 和 `sni` 也会引流。
+创建和更新沙箱时，CubeAPI 也接受 E2B 按主机组织的 `transform.headers` 映射，并将其转换为有序规则。映射不能指定 `scheme` 和 `port`，键只能是域名或通配符。IP Host、自定义端口、拒绝、方法、路径及审计条件请使用标准数组。示例见[网络策略](../../docs/zh/guide/network-policy.md)。
 
-| `port` | `scheme` | v0.9.0 状态与展开 | 当前分支状态与展开 | 两版 `allow=true` 匹配 | 两版 `allow=false` 匹配 | 兼容性 |
+本表只比较端口展开和请求匹配。旧版须能提取目标才生成引流项；新版即使不写 `host` 和 `sni` 也会引流。
+
+| `port` | `scheme` | v0.9.0 状态与展开 | 静态引流方案的状态与展开 | 两版 `allow=true` 匹配 | 两版 `allow=false` 匹配 | 兼容性 |
 | --- | --- | --- | --- | --- | --- | --- |
 | — | — | 允许：80/HTTP、443/HTTPS | 允许：80/HTTP、443/HTTPS | 仅这两个组合 | 已引流的任意 HTTP/HTTPS 端口 | 兼容 |
 | — | `http` | 允许：80/HTTP | 允许：80/HTTP | 仅 HTTP 80 | 已引流的任意 HTTP 端口 | 兼容 |
@@ -98,13 +101,13 @@ v0.9.0（`2e20c5e3`）通过观察 DNS 应答，把域名转换成 IP 策略。�
 | 任意 | `tls`、`tcp`、`udp` 等 | 拒绝 | 拒绝，仅 HTTP/HTTPS，不区分大小写 | — | — | 均不支持 |
 | 0、负数、超过 65535 或非整数 | 任意 | 拒绝 | 拒绝，非法目的端口 | — | — | 均不支持 |
 
-例如，省略端口的 HTTPS 拒绝规则自身只引流 443。若另一条规则还引流该目标的 HTTPS 8443，前一条拒绝规则也能匹配 8443；若没有其他引流来源，它不会凭空拦截 8443。`port` 比较的是沙箱的**原目的端口**，不是代理的监听端口，也不是 Host 文本中的端口。
+例如，拒绝 `host=api.example.com, scheme=https` 并省略 `port`，这条规则自身只引流 443。若同一沙箱的 `allowOut` 还有 `other.example.com:8443:https`，即使域名不同，TCP 8443 也会被引流，前一条拒绝规则就能匹配 `api.example.com:8443`。若只想拒绝 443，显式写 `port=443`。`port` 比较的是沙箱的**原目的端口**，不是代理监听端口或 Host 文本中的端口。
 
 ### 2.3 `rules`：Host 和 SNI 能否同时命中
 
 HTTP 的 Host 是请求头，HTTPS 的 SNI 来自客户端握手。HTTPS 解密前，代理用 SNI 判断是否需要处理该名称；解密后才看得到实际 Host。**配置被接受、连接被引流、规则完整命中是三个不同的结果。**
 
-| `host` | `sni` | `scheme` | v0.9.0 状态与匹配 | 当前分支状态与匹配 | 兼容性 |
+| `host` | `sni` | `scheme` | v0.9.0 状态与匹配 | 静态引流方案的状态与匹配 | 兼容性 |
 | --- | --- | --- | --- | --- | --- |
 | — | — | 任一合法组合 | 有条件：不产生目标，只有其他规则引流后才可能匹配 | 允许，按端口引流，不限定主机；`match={}` 或只写方法、路径也会生效 | 部分兼容 |
 | 域名或 `*.example.com` | — | `http` / `https` / — | 允许，按 DNS 学习引流，比较请求 Host | 允许，HTTP 看 Host；HTTPS 先按 SNI 选策略，若由规则管辖再解密并核对 Host | 部分兼容 |
@@ -123,15 +126,15 @@ HTTP 的 Host 是请求头，HTTPS 的 SNI 来自客户端握手。HTTPS 解密�
 | 任意或 — | IPv4 或 `/32` | 任意或 — | 有条件：部分校验接受，但不从 IP 型 SNI 提取引流目标 | 拒绝，`sni` 只接受域名、`*.` 通配域名或 `*` | 不兼容 |
 | — | `域名:端口` 或子网 CIDR | `https` 或 — | 不支持作为独立引流目标 | 拒绝，SNI 不带端口且不支持子网 | 均不支持 |
 
-两版的身份比较都不区分大小写。旧版 DNS 学习会去掉尾点，代理普通名称比较不统一去尾点；当前分支的 Host 和 SNI 比较会规范化单个尾点。`*` 与具体名称同写时，旧版仅生成 DNS 兜底项，当前分支按端口引流；两版完整匹配都要求两个字段分别成立。
+两版的身份比较都不区分大小写。旧版 DNS 学习会去掉尾点，代理普通名称比较不统一去尾点；新版的 Host 和 SNI 比较会规范化单个尾点。`*` 与具体名称同写时，旧版仅生成 DNS 兜底项，新版按端口引流；两版完整匹配都要求两个字段分别成立。
 
-旧版 HTTPS 进入 L7 路径即做 MITM，`Host == SNI` 只作为凭证注入的附加条件。当前分支由 `rules` 管辖的 HTTPS 必须满足 `Host == SNI`，客户端需信任代理 CA。仅由域名 `allow_out` 放行的 HTTPS 从普通 TCP 直出变为按 SNI 透传，两者均不解密。
+旧版 HTTPS 进入 L7 路径即做 MITM，`Host == SNI` 只作为凭证注入的附加条件。新版由 `rules` 管辖的 HTTPS 必须满足 `Host == SNI`，客户端需信任代理 CA。仅由域名 `allow_out` 放行的 HTTPS 从普通 TCP 直出变为按 SNI 透传，两者均不解密。
 
 **迁移示例：** `{"host":"192.0.2.7","scheme":"https","path":"/api/*"}` 会被拒绝。要保留 HTTPS 路径检查，改用证书覆盖的域名，例如 `{"host":"api.example.com","scheme":"https","path":"/api/*"}`，并让客户端使用该域名。只有业务本来就是明文 HTTP 时才使用 IP Host 和 `scheme=http`。如果只需放行 TCP，可用 `allowOut=["192.0.2.7:443:tcp"]`，但它不检查路径，也不能替代原来的拒绝规则。
 
 ### 2.4 重叠配置与端口冲突
 
-| 组合 | v0.9.0 状态与结果 | 当前分支状态与结果 | 兼容性 |
+| 组合 | v0.9.0 状态与结果 | 静态引流方案的状态与结果 | 兼容性 |
 | --- | --- | --- | --- |
 | 仅有 `rules`，没有 deny-all | 允许 | 允许，引流范围可能扩大；规则未管辖的其他有效域名可回退到沙箱 IP 策略 | 配置兼容，流量行为部分兼容 |
 | `allow_out` 含裸域名，同时有 `rules`，没有 deny-all | 拒绝 | 拒绝，域名放行项要求 deny-all | 均不支持 |
@@ -151,10 +154,9 @@ HTTP 的 Host 是请求头，HTTPS 的 SNI 来自客户端握手。HTTPS 解密�
 
 #### 默认放行的兼容范围
 
-- **未引流**：仍按 CubeVS 的 IP 放行和拒绝项判定，均未命中时默认放行。指定 IP Host 的 HTTP 规则只引流该 IP 和端口，本身不会引流同端口的其他目的地址。
-- **已引流**：HTTP Host 有效或 HTTPS SNI 为有效域名，且既不由 `rules` 管辖也没有域名授权时，CubeEgress 按原目的 IPv4 和 TCP 端口先查 `allow_out_ips`（含运维放行），再查沙箱 `deny_out_ips`，均未命中则默认允许。由 `rules` 管辖后，明确拒绝或没有规则完整匹配均拒绝，不再回退。HTTPS 无有效 SNI 不能默认放行，详见第 6.2 节。
+对未命中节点拒绝的普通出站流量，未引流时由 CubeVS 执行 IP 策略；已引流且没有适用的规则或域名授权时，由 CubeEgress 按原目的地址和端口执行 IP 回退。两者都先查放行、再查沙箱拒绝，均未命中则默认允许。**无效 HTTP Host 或缺少有效 SNI 不能按默认允许放行**，见第 6 节。
 
-例如，开启互联网访问，只配置一条 `scheme=https`、`port=443`、`sni=api.example.com` 的规则。在 `v0.9.0` 中，若 `other.example.com` 的目的 IP 不在该规则通过 DNS 学到的地址中，连接可能默认直出。新版会引流**所有目的地址**的 TCP/443。SNI 为 `other.example.com` 时，未被拒绝的公网地址默认经代理透传；`10.0.0.8` 命中内置拒绝，除非另有 IP 授权。若没有有效 SNI，上述规则覆盖该 HTTPS 端口，代理拒绝连接。未引流的公网 TCP/22 仍可能默认直出。
+例如，开启互联网访问，只配置一条 `scheme=https, port=443, sni=api.example.com` 的规则。旧版没有学到 `other.example.com` 的目的 IP 时，连接可能直出。新版同端口也会引流：SNI 为 `other.example.com` 时，未被拒绝的公网地址经代理透传；`10.0.0.8` 命中内置拒绝，除非另有 IP 授权。若没有有效 SNI，因有规则覆盖 HTTPS 443，代理拒绝连接。未引流的公网 TCP/22 仍可能直出。
 
 ### 2.5 新旧方案的匹配顺序
 
@@ -164,34 +166,25 @@ HTTP 的 Host 是请求头，HTTPS 的 SNI 来自客户端握手。HTTPS 解密�
 2. **判定连接**：对普通出站流量，CubeVS 先查 `allow_out_v3`，按 `(IP, 端口, 协议)/56` → 兼容旧 `(IP, 端口)/48` → IP `/32` → 最长匹配网段查找。普通项直出，带 L7 标记的 TCP 项按 scheme 引流。未命中放行才查 `deny_out`，仍未命中则默认允许。`action.allow=false` 的规则也会生成引流目标，实际拒绝发生在代理匹配之后。
 3. **判定请求**：CubeEgress 按最终 `rules` 数组顺序逐条检查；从模板创建时，请求规则在模板规则之前。单条规则依次检查 SNI、Host、方法、路径、端口与 scheme；字段之间是 AND，`method` 列表内部是 OR，`path` 默认精确匹配、末尾 `*` 表示前缀匹配。**第一条完整匹配即执行**，不按域名精度重排，拒绝也不自动优先。全部未命中则拒绝，不再回退到普通放行。
 
-**当前分支的匹配顺序**（详见第 5～6 节）：
+**静态引流方案的匹配顺序**（详见第 5～6 节）：
 
-1. **CubeVS 判定连接**：普通出站包先查节点 `global_deny_out`，再查 TCP 端口哨兵、实际目的地址的放行或定向引流项、沙箱 `deny_out`，均未命中才默认允许。没有 DNS 学习阶段。
-2. **CubeEgress 选择策略**：在适用的端口与 scheme 上，HTTP 按有效 Host、HTTPS 按有效域名 SNI 比较域名放行与规则。精确名称或指定目的 IP 的规则优先，其次是最长通配后缀，再次是 `*` 或不限主机；同级由 `rules` 管辖。此时不检查方法和路径。两组均不适用时才回退到沙箱 IP 策略。HTTPS 无有效 SNI 时，仅当没有规则覆盖该 HTTPS 端口且存在独立 IP 授权才可透传。
-3. **执行规则**：若由 `rules` 管辖，HTTPS 先做 MITM，再同 HTTP 一样按原数组顺序检查完整条件。具体程度不改变规则顺序；明确拒绝或全部未命中都不回退到域名或 IP 授权。
+1. **判定连接**：CubeVS 先查节点拒绝，再查 TCP 端口哨兵、真实地址放行或定向引流项、沙箱拒绝。
+2. **选择策略**：代理比较适用规则与域名授权的具体程度，同级选 `rules`。两组均不适用才考虑 IP 回退。
+3. **执行规则**：由 `rules` 管辖时，HTTPS 先做 MITM，再按原数组顺序取首条完整匹配。拒绝或全部未命中都不回退。
 
 **例：只拒绝 HTTP 的 `/admin`，其余路径允许，HTTPS 继续透传。** 当前配置中，若 `allowOut` 已有裸域名 `api.example.com`，再加同名 `scheme=http` 的 `/admin` 拒绝规则，HTTP 80 就由 `rules` 管辖。`/admin` 被明确拒绝，其他路径因没有规则放行也被拒绝。应在拒绝规则**之后**添加同名 HTTP 允许规则。若把允许规则放在前面，`/admin` 也会被允许。
 
 两条规则都只指定 `http` 时，HTTPS 443 仍由裸域名授权透传。若同时省略 `scheme` 和 `port`，HTTP 80 的结果不变，但规则也覆盖 HTTPS 443，连接将进入 MITM。这是引流范围的差别，不是 HTTP 规则排序发生了变化。
 
-旧版源码请查 `v0.9.0` 标签：请求结构与校验见 `CubeAPI/src/models/mod.rs`、`CubeAPI/src/services/{mod,sandboxes}.rs`；目标提取见 `Cubelet/network/runtime/policy_builder.go`；学习和表项合并见 `CubeNet/cubevs/{domain_rules,port_rules,netpolicy,policy_manager}.go`；请求匹配与证书处理见 `CubeEgress/lua/{policy,port_scheme,access_phase,cert_signer}.lua` 和 `CubeEgress/nginx.conf`。当前分支另见 `CubeMaster/pkg/service/sandbox/util.go`、`CubeNet/src/session.h` 和 `CubeEgress/lua/{routing,stream_phase}.lua`。
+## 3. 总体架构与运行前提
 
-## 3. 总体方案
+**Cubelet 网络运行时的状态目录必须位于 tmpfs。** 启动时检查实际目录（默认 `/dev/shm/cubelet/network-runtime/state`）的文件系统类型；检查失败或不是 tmpfs 时，网络运行时初始化失败。升级前请在 Cubelet 所在的挂载命名空间中确认，不能只看路径前缀。
 
-### 3.1 安装时确定范围，建连时选择路径，请求时执行规则
+### 3.1 何时需要 CubeEgress
 
-Cubelet 把同一份策略编译成两份配置。CubeVS 只需要知道哪些连接必须送代理，以及其余流量能否直出。CubeEgress 保留完整的域名授权、可用于 TCP 的 IP 授权、沙箱生效的拒绝网段和有序规则，负责决定透传、解密或拒绝。
-
-域名、通配和不限定主机的规则对该沙箱的**所有目的 IP** 按端口引流。只有显式指定 `scheme=http` 且 Host 是单个 IPv4 地址的规则才生成定向引流。下文把代表“任意目的 IP 上的这个 TCP 端口”的特殊表项称为**端口哨兵**。
-
-| 设计问题 | 当前选择 | 动机与代价 |
-| --- | --- | --- |
-| 何时决定是否引流 | 安装时编译端口，建连时先查端口哨兵 | 不依赖 DNS 历史；同端口上原本可直连的 TCP 也可能进入代理 |
-| 如何表示任意目的 IP | `allow_out_v3` 中的 `(0.0.0.0, port, TCP)/56` 专用行 | 复用现有 LPM 表，不在 `mvm_meta` 增加固定长度端口数组，不改写 DNS 应答 |
-| 精确 TCP 放行能否跳过端口哨兵 | 不能，先查哨兵，再查真实地址 | 由代理判断是否需要执行 `rules`，而不是由 IP 匹配精度决定 |
-| 是否对所有 HTTPS 做 MITM | 只对由 HTTPS `rules` 管辖的连接解密 | 普通域名放行和独立 IP 放行不需要信任代理 CA；透传无法检查 HTTP 内容 |
-| 如何处理重叠策略 | 先决定由哪组策略管辖，再按原顺序执行 `rules` | 保留精确域名例外和首条命中语义；规则未完整匹配不能回退 |
-| 更新失败能否稍后自动生效 | 不能。后台只恢复已提交配置 | 保留同步更新接口语义，避免父沙箱和 Clone 分别看到失败候选与旧配置 |
+- **纯 IP/CIDR 和四层授权**：没有域名、`rules` 或待删除的代理策略时，CubeVS 可独立执行，节点全局拒绝也不依赖代理。
+- **新建或替换为含域名或 `rules` 的策略**：节点必须配置 `cube_egress_admin_url`，且 Cubelet 必须能确认代理两侧的策略。未配置或无法确认时，创建或更新会失败。已引流的流量不会因代理故障自动改为直出。
+- **删除最后一项域名授权或规则，切回纯 IP**：这次更新仍需确认旧代理策略已删除。完成后，后续纯 IP 更新才不再依赖代理。
 
 ### 3.2 配置路径与流量路径
 
@@ -219,7 +212,7 @@ flowchart TB
 
 **图 1：实线表示请求或流量，虚线表示跨组件配置同步。** CubeMaster 负责用户意图；Cubelet 负责节点上的已提交配置；CubeVS 和 CubeEgress 持有可重建的执行状态。两条路径不能混为一谈：命中引流行只代表“必须交给代理判定”，不代表“已经允许”。
 
-本文讨论沙箱主动发出的 IPv4 流量。网关控制报文、入站端口映射的回包、同机 hairpin 有独立的既有分支，不是普通出网授权的替代入口。没有新增通用 UDP 域名代理、IPv6 引流、按流量猜测 scheme 或跨组件分布式事务。
+本文讨论沙箱主动发出的普通 IPv4 流量，不含网关控制报文、入站端口映射回包等特殊分支。域名授权、通配和不限定主机的规则用**端口哨兵**表示“该沙箱访问任意目的 IP 的这个 TCP 端口都需引流”。只有显式指定 `scheme=http` 且 Host 为单个 IPv4 的规则才生成定向引流项。
 
 ## 4. 完整示例
 
@@ -348,7 +341,9 @@ flowchart TD
 
 ```mermaid
 flowchart TB
-  V["CubeVS 会话判决"] -->|普通外部流量| N["分配 SNAT 地址与端口<br/>按现有路由出口发包"]
+  V["CubeVS 会话判决"] -->|FLOW_SNAT| D{"目的地址是节点 IP？"}
+  D -->|否| N["分配 SNAT 地址与端口<br/>按现有路由出口发包"]
+  D -->|是| X["未映射端口：本地交付<br/>映射端口：既有 hairpin 路径"]
   N --> W["外部网络"]
   W --> B["from_world<br/>反向 NAT"]
   B --> TAP["沙箱 TAP"]
@@ -362,10 +357,9 @@ flowchart TB
   P --> Q["代理向沙箱侧 socket 回写"]
   Q --> GW["localgw / from_envoy<br/>还原 guest 目的地址"]
   GW --> TAP
-  V -->|目标是节点自身| X["未映射端口：本地交付<br/>映射端口：既有 hairpin 路径"]
 ```
 
-**图 4：透明代理不是把目标端口改成 8443 后做普通 SNAT。** `L7PROXY_PACKET` 保存 `l7_scheme` 和反向会话，后续报文沿用标记，不再每包解析应用协议。`cube-dev` 是宿主机接口，代码中的 `cubegw0_ifindex` 指向该交付路径。代理出站连接和沙箱到代理的连接是两个 socket。
+**图 4：访问节点 IP 同样先做出网判决。** 只有普通转发才区分本地交付、hairpin 和外部 SNAT。引流会话保存 `l7_scheme` 和反向元组，后续报文沿用标记。`cube-dev` 是宿主机接口；代理出站连接和沙箱到代理的连接是两个 socket。
 
 | 判决 | 默认 mark | 透明监听 | 如何识别实际目的端口 |
 | --- | --- | --- | --- |
@@ -418,7 +412,7 @@ flowchart TD
 **图 5：集合选择不等于规则排序。** HTTPS 的“完整匹配”在解密后进行；HTTPS 透传在 stream 内完成。`domain`、`rules` 和 `ip` 描述的是授权依据，不改变上游地址。
 
 1. **确定候选。** 先看端口、scheme 和名称约束，不提前看 HTTP 方法或路径。HTTP 没有 SNI，因此带 SNI 条件的规则不管辖明文请求。指定 IP 的规则按原目的 IP 参与管辖，不能通过更换 Host 掩盖；完整匹配仍检查实际字段。
-2. **比较具体度。** 精确域名或适用的指定 IP 最高；`*.example.com` 类模式按后缀长度比较；`*` 或无主机约束最低。`*.example.com` 不匹配 `example.com` 本身。名称比较不区分大小写并规范化尾点。
+2. **比较具体度。** 精确域名或适用的指定 IP 最高；`*.example.com` 类模式按后缀长度比较；`*` 或无主机约束最低。规则同时指定 Host 和 SNI 时，两个模式都要匹配同一个名称，取两者中更具体的分值。
 3. **同分选 `rules`。** 具体度只决定哪个集合负责该连接。进入 `rules` 后，从头按配置顺序遍历全部规则，不只执行得分最高的规则。多个字段要同时满足，方法列表内任一满足即可；路径默认精确匹配，末尾 `*` 表示前缀匹配，使用 nginx 的 URI 路径。
 4. **首条完整匹配决定动作。** `deny` 没有额外排序权。明确拒绝或全部规则未匹配，均不能回退到域名授权、IP 授权或默认放行。
 5. **有效 Host 或域名 SNI 不受上述两组策略管辖时，按原目的元组回退。** `allow_out_ips` 匹配原目的 IPv4 地址和 TCP 端口，端口为 0 表示不限端口。未命中放行时，若原目的 IP 落入 `deny_out_ips` 中的任一网段则拒绝，否则默认允许。**旧策略缺少 `deny_out_ips` 不等于拒绝列表为空**：此时只接受显式 IP 授权。无效 HTTP Host 直接拒绝；无有效 SNI 另按第 6.2 节处理。
@@ -452,12 +446,14 @@ flowchart TD
 
 **图 6：外部 HTTPS 入口只负责预读和分流，内部 18443 才是 TLS 终止点。** 内部交接使用 PROXY 协议携带沙箱源地址及原目标地址、端口。没有这些信息时，内部 HTTP 层会看到回环连接，无法按沙箱查策略，也无法正确审计自定义端口。
 
-`access.jsonl` 的逐请求审计只覆盖明文 HTTP 和 HTTPS MITM，不覆盖 HTTPS 透传或 stream 预读阶段的拒绝。`tls_handshake` 只记录内部 MITM 证书签发失败，并非所有握手失败。
+- **明文 HTTP**：必须有有效 Host。Host 带端口时须与原目的端口一致，不会改变上游地址。命中允许规则时，若 Host 是 IP 字面量，还须等于原目的 IP，否则返回 403（`ip_host_dst_mismatch`）。
+- **HTTPS 透传**：按 SNI 或独立 IP 策略放行后，客户端直接与上游协商证书，代理不解密请求。
+- **HTTPS MITM**：客户端需信任 Cube CA。代理要求有效 SNI 且 `Host == SNI`，并按原始 SNI 校验上游证书。每个请求都重新选择策略，已解密的 keepalive 连接不能降级为透传。
+- **HTTPS 缺少有效 SNI**：任何允许或拒绝规则只要覆盖当前 HTTPS 端口，就不能排除该规则，连接被关闭。范围包括第 2.2 节的无端口拒绝规则。只有没有规则覆盖、且原目的 IP 与端口另有显式授权时才可透传；默认允许不够。
 
-- **明文 HTTP**：使用真实 Host，不能用 nginx 的默认主机名代替缺失的 Host。Host 中的端口只能确认原目的端口，不能选择另一个上游。域名/IP 独立放行不执行规则里的注入。
-- **HTTPS 透传**：域名放行使用 SNI，沙箱 IP 策略使用原目的地址和端口。两者都向原目的 IPv4 地址和端口原样转发 TLS 字节。客户端直接与上游协商证书；代理看不到方法、路径或请求头。
-- **HTTPS MITM**：客户端需信任部署的 Cube CA。进入内部监听后，HTTP 层要求有效 SNI 且 Host 与 SNI 一致；重新选择策略集合并执行完整规则。已解密的 keepalive 连接不能在策略变化后降级成透传。允许的请求才能进入注入流程，注入门禁失败按既有逻辑跳过注入并记录相应事件，不把规则拒绝改成放行。
-- **HTTPS 缺少有效 SNI**：不能用域名授权。若 `rules` 中有任何一条规则的协议和端口范围覆盖当前 HTTPS 连接，代理就无法排除该规则，直接关闭连接。允许和拒绝规则都算，此时还看不到方法和路径。只有能排除所有规则，且原目的 IP 和端口另有独立授权时，才允许透传。计算端口范围时也要考虑第 2.2 节的无端口拒绝规则。
+**注入与审计。** 明文 HTTP 和 HTTPS MITM 都可按允许规则注入请求头，域名或 IP 独立放行及 HTTPS 透传不执行注入。请求身份校验失败直接拒绝；通过校验并获准后，代理先清除客户端提供的同名头，注入复核或单项写入失败会跳过相应注入并记录事件，不撤销已有的允许判决。明文 HTTP 无法用证书验证上游身份，敏感凭证应使用 HTTPS MITM，见[安全代理](../../docs/zh/guide/security-proxy.md)。
+
+HTTP 层策略拒绝返回 403，stream 拒绝直接关闭连接。`access.jsonl` 的逐请求审计只覆盖明文 HTTP 和 HTTPS MITM；`tls_handshake` 只记录内部 MITM 证书签发失败。
 
 #### 同端口的自定义 TCP 协议能否透传
 
@@ -470,35 +466,7 @@ flowchart TD
 | 引流到 HTTPS，客户端先发送足以判定为非 TLS 的数据 | 预读可以在没有 ClientHello 的情况下结束。此时没有有效 SNI，只有没有 `rules` 覆盖该 HTTPS 端口且具备独立 IP 授权时，才可能原样转发 |
 | 引流到 HTTPS，客户端等待服务端问候，或只发了不足以完成预读的少量数据 | 代理尚未建立上游连接，双方可能一直等到超时。超时不会自动改为纯 TCP 透传 |
 
-**支持范围：自定义 TCP 协议必须使用对目标地址未引流的端口。** `IP:端口:tcp` 只表示四层授权，不会取消引流。即使某种客户端首包恰好能通过 HTTPS 预读，也不属于受支持的通用 TCP 透传行为。
-
-例如，同一沙箱中 `allowOut` 包含 `docs.example.com` 和 `192.0.2.7:443:tcp` 时，裸域名会对所有目的地址引流 TCP 443。若 `192.0.2.7` 提供自定义 TCP 服务，应将服务及对应授权改到未引流的端口，或调整域名授权使其不再引流该端口。仅增加 IP 授权不足以恢复直出。
-
-### 6.3 代理如何连接原目的地址
-
-```mermaid
-flowchart LR
-  A["HTTP 或 HTTPS 透传<br/>TPROXY 原目的地址"] -->|策略放行| P["连接原目的 IPv4 和端口"]
-  B["HTTPS MITM<br/>PROXY 头中的原目的地址"] -->|策略放行| P
-  P -->|HTTPS MITM| V["按原始 SNI 校验上游证书"]
-```
-
-**图 7：授权依据不改变上游地址。** 无论沙箱应用使用 DNS、缓存、`/etc/hosts` 还是直接指定 IP，命中域名授权、规则或独立 IP 授权后，代理都沿用应用发起连接时的原目的 IPv4 地址和端口。HTTP 和 HTTPS 透传从透明连接取得原目的地址，HTTPS MITM 通过内部 PROXY 头恢复该地址。
-
-CubeEgress 不自行解析域名，也不验证域名是否解析到目的 IP。**明文 HTTP Host 和 HTTPS 透传 SNI 只是客户端声明，匹配成功不能证明目标归属于该域名。** 命中 HTTP 规则时，若 Host 为 IP 字面量，则必须与原目的 IP 一致。HTTPS MITM 除了校验 `Host == SNI`，还会按原始 SNI 校验上游证书。
-
-沙箱 `deny_out` 在内核普通直出和代理 IP 回退时兜底，**不会把沙箱的拒绝 `/0` 再套到所有代理上游**。CubeVS 在引流前按节点 `global_deny_out` 检查原目的 IP。代理的 HTTP 层拒绝时返回 403；stream 在握手或连接阶段关闭，不伪造 HTTP 响应。
-
-### 6.4 引流优先级与授权优先级
-
-| 重叠情况 | 处理 | 原因 |
-| --- | --- | --- |
-| 域名端口哨兵和 `1.2.3.4:443:tcp` | 可共存；443 先引流，独立授权由代理判断 | 零地址键与真实 IP 键不同 |
-| 指定 IP 的 L7 行和用户同 IP、同端口 TCP 授权 | 拒绝配置 | 会争用同一个 `/56` 键 |
-| 指定 IP 的 L7 行和普通 IP/CIDR、同端口 UDP 授权 | 可共存 | 前缀长度或协议不同 |
-| 指定 IP 的 L7 行和同元组 `operator_allow_out` TCP 项 | 合并时跳过冲突的运维 TCP 项 | 运维默认放行不应阻断沙箱安装，也不能覆盖定向检查 |
-| 两条规则使用同一端口、不同 scheme | 拒绝配置，即使域名不同也一样 | 内核在读到 Host/SNI 前就需要选监听器 |
-| 节点拒绝和任何沙箱放行 | 节点拒绝优先 | 运维、DNS、域名和 IP 放行均不是节点拒绝的豁免 |
+例如，同时配置 `docs.example.com` 和 `192.0.2.7:443:tcp` 时，前者仍引流 TCP 443。若后者提供自定义 TCP 服务，须换到未引流的端口，或调整域名授权使其不再引流 443。
 
 ## 7. 已建立连接如何响应策略变化
 
@@ -535,7 +503,9 @@ sequenceDiagram
   H-->>C: 管理响应；随后读取双侧状态核对
 ```
 
-**图 8：撤权成功以 worker 完成复核为准，不以 Lua 表写入成功为准。** `passthrough.lua` 按 worker 记录连接并按沙箱 IP 建索引。定时器每 10 ms 检查变更，每批最多 512 条连接；变更环保留 256 个提示，提示缺失、被覆盖或启动恢复完成时全量复核。确认等待上限为 1 秒；这些参数是实现值，不是端到端生效时限。
+**图 7：撤权成功以 worker 完成复核为准。** `passthrough.lua` 按沙箱 IP 索引连接，但每个 worker 用共享的变更序号确认进度。一个沙箱仍有连接待关闭时，可能延迟其他沙箱的更新确认。
+
+定时器每 10 ms 检查变更，每批最多 512 条连接；变更环保留 256 个提示，提示缺失、被覆盖或启动恢复完成时全量复核。确认等待上限为 1 秒，不是端到端生效时限。
 
 复核使用登记时的原目的 IPv4 地址、端口和 SNI。策略归属变化、新路径要求解密或不再符合透传条件时，关闭连接。例如，有效 SNI 不受规则或域名授权管辖时，新增的沙箱拒绝网段可以撤销原先默认允许的空闲透传；若仍有匹配的显式 IP 授权，则优先放行。新连接从读取策略到登记透传状态之间不会让出执行权。
 
@@ -553,28 +523,8 @@ sequenceDiagram
 
 ### 8.2 节点配置、沙箱配置与版本分工
 
-```mermaid
-flowchart TD
-  U["模板与请求合并结果<br/>或运行中完整替换"] --> A["沙箱调用方配置"]
-  D["沙箱实际 IPv4 解析器<br/>dnsAllowOutCIDRs"] --> G{"出现域名、通配 Host 或 SNI？"}
-  G -->|是| D1["仅追加解析器 TCP 和 UDP 53"]
-  G -->|否| D2["只记录地址，不自动放行"]
-  A --> M["CubeNetworkConfig"]
-  D1 --> M
-  D2 --> M
-  O["本次安装的 operatorAllowOut 快照"] --> E["effectivePolicy"]
-  M --> E
-  E --> V["CubeVS plan<br/>展开、去重、检查容量"]
-  E --> P["代理策略<br/>rules + allow_out_domains<br/>allow_out_ips + deny_out_ips"]
-  P --> H["规范化内容计算 SHA-256<br/>附加身份和版本"]
-  B["节点 deny_enabled 和 deny_out"] --> J["独立热更新"]
-  J --> K["global_deny_out"]
-```
-
-**图 9：运维放行与节点拒绝不是一组相互抵消的规则。** `operator_allow_out` 合入各沙箱；节点拒绝单独更新，不进入沙箱策略摘要。
-
-- **DNS**：创建时记录平台默认或自定义的有效 IPv4 解析器，纯 IP 策略也记录，便于以后添加域名。创建和替换共用 `WithDNSResolverAllowOut`，不改写调用方对象。删除最后一个域名目标会撤销隐式授权；显式 IP 授权仍独立存在。无 Host/SNI 的规则本身不触发 DNS。旧记录缺少解析器时，更新回退到节点默认值，无法据此推断旧的自定义解析器。
-- **运维放行**：`common.operator_allow_out` 启动时读取。创建、明确替换或迁移无版本旧记录时使用节点列表，与用户配置分开保存。正常重启、后台恢复和更新失败补偿使用上次成功安装的 `operatorAllowOut`，即使节点刚删除了某项授权。要使新列表作用于存量沙箱，应明确替换或重建。Clone 不把父沙箱的运维快照当用户输入。
+- **DNS**：创建时记录有效 IPv4 解析器 `dnsAllowOutCIDRs`。创建和替换时，只有域名授权或规则中的域名、通配 Host/SNI（含 `*`）才触发解析器 TCP/UDP 53 放行。纯 IP 或没有 Host/SNI 的规则不触发。显式替换会重新计算隐式授权，不删除独立 IP 授权。旧记录缺少解析器时，更新回退到节点默认值，不能还原旧的自定义解析器。
+- **运维放行**：创建、显式替换或迁移无版本记录时合入节点启动时读取的 `common.operator_allow_out`。与定向 IP 引流同键的运维 TCP 项会跳过，用户配置同键则报冲突。重启、对账和失败补偿沿用上次安装的 `operatorAllowOut` 快照；存量沙箱须显式替换或重建才能采用新列表。Clone 不继承父沙箱的运维快照。
 - **全局拒绝**：`common.global_egress_policy.deny_enabled` 默认为 `false`，关闭时生效列表为空；开启时使用显式 `deny_out`。打包配置中预填的网段不会自动生效。文件事件触发更新，并有 10 秒周期检查。Cubelet 只向 CubeVS 的 `global_deny_out` 同步节点黑名单，不向 CubeEgress 下发这份全局列表。
 - **沙箱拒绝**：Cubelet 复用 `CubeNet/cubevs/netpolicy.go` 生成的有效拒绝 CIDR，包括五条内置网段 `10.0.0.0/8`、`127.0.0.0/8`、`169.254.0.0/16`、`172.16.0.0/12`、`192.168.0.0/16`，以及用户配置的 `deny_out`；`allow_internet_access=false` 时以 `0.0.0.0/0` 代替用户拒绝项。涉及代理时，这些网段作为 `deny_out_ips` 随现有沙箱策略版本下发，实时 `PUT` 和启动 `GET /v1/policies/dump` 使用相同内容，不另设版本或同步接口。
 
@@ -598,54 +548,31 @@ flowchart TD
 | 节点拒绝、运维放行各 512 项 | 各自独立校验，运维项合入后还要满足沙箱表容量 |
 | 代理单份请求 1 MiB | 序列化后的请求体大小；即使许多域名共享一条哨兵，代理仍需保存每个域名 |
 
-旧版每主机或域名的 8 项限制不再作为固定上限。**去掉 8 项限制不是无限制**，也不是把 8192 当作可配置端口数。容量以最终唯一行和请求体分别计算。
-
-## 9. 创建、替换与释放：写入顺序为什么不同
+## 9. 创建、替换与释放
 
 ### 9.1 创建新沙箱
 
-```mermaid
-sequenceDiagram
-  participant A as CubeAPI
-  participant M as CubeMaster
-  participant C as Cubelet
-  participant F as 本地状态文件
-  participant B as CubeVS
-  participant P as CubeEgress
-  A->>M: 创建请求与模板引用
-  M->>M: 合并并校验最终策略
-  M->>C: RunCubeSandbox
-  C->>C: 记录沙箱 DNS 服务器、分配 TAP 和端口、编译预检
-  C->>F: WriteTmp，提交为 creating
-  C->>B: 安装端口映射、TAP 元数据和静态策略
-  opt 存在域名或 rules
-    C->>P: 查询，必要时 PUT，再核对 HTTP 和 stream
-    P-->>C: 身份、版本、摘要一致
-  end
-  C->>F: CommitSuccess
-  C-->>M: 网络创建成功
-  M-->>A: 返回创建结果
-```
-
-**图 10：创建先安装 TAP，再确认代理，最后提交成功。** 新 TAP 尚未作为成功网络交给调用方。`creating` 记录让重启后能找到并清理半成品。提交前失败走创建清理；若成功记录已经落盘而目录同步报错，则按“可能已提交”处理，不直接把 TAP 放回可复用池。
+1. CubeMaster 合并、校验后调用 `RunCubeSandbox`。Cubelet 记录解析器、分配 TAP 和端口，编译预检并写入 `creating` 记录。
+2. 新 TAP 尚未交付使用，可以先安装端口映射、元数据和静态策略。若含域名或 `rules`，再确认 HTTP 与 stream 两侧策略。
+3. `CommitSuccess` 将 `creating` 原子改名为 `success`，再将 TAP 标记为活动。提交前失败按 `creating` 记录清理。
 
 ### 9.2 替换运行中沙箱策略
 
-外部 `PUT /sandboxes/{sandboxID}/network` 经 CubeAPI、CubeMaster 转为节点 `POST /cube/sandbox/network`，由 `Cubelet/services/cubebox/update.go` 进入网络运行时的 `replacePolicy()`。
-
-已有流量不能沿用创建顺序。新引流若早于代理授权到达，会让正在运行的沙箱使用旧代理配置；反过来，提前保存失败候选又会导致重启或后台重试将它意外激活。因此活动沙箱按 ID 加锁，与释放和后台对账串行。
+运行中的 TAP 已经承载流量。为避免新引流先于代理策略生效，Cubelet 的 `replacePolicy()` 先确认代理，再更新 TAP。替换、释放和后台对账按沙箱 ID 串行执行。
 
 ```mermaid
 sequenceDiagram
   participant U as 调用方
-  participant M as CubeAPI / CubeMaster
+  participant A as CubeAPI
+  participant M as CubeMaster
   participant C as Cubelet
   participant F as 成功记录
   participant H as HTTP 管理端
   participant S as stream
   participant B as CubeVS
-  U->>M: PUT 完整 network
-  M->>C: 已校验的完整替换
+  U->>A: PUT /sandboxes/{sandboxID}/network
+  A->>M: POST /cube/sandbox/network
+  M->>C: RPC UpdateCubeSandboxRequest（network）
   C->>C: 合并 DNS 和运维授权，预检候选
   opt 新旧任一侧涉及代理
     C->>H: GET 当前两侧身份和版本
@@ -662,20 +589,23 @@ sequenceDiagram
   C->>F: RewriteSuccess 写候选
   C->>C: 发布内存已提交态
   C-->>M: 节点更新成功
-  M->>M: 更新供后续 Clone 等使用的创建规格
-  M-->>U: 返回成功
+  M->>M: 尝试保存供 Clone 等使用的创建规格
+  M-->>A: 返回更新结果
+  A-->>U: 返回成功
 ```
 
-**图 11：在线更新的成功路径。** 图中代理步骤在纯 IP 到纯 IP 更新时跳过。相同配置的版本化代理策略重试仍校验代理，并完成尚未结束的 TAP 恢复；健康状态不因这次重试重复推进 TAP 代际。显式替换即使用户字段相同，也可能因新的运维列表或 DNS 记录产生新版本。
+**图 8：在线更新的成功路径。** 纯 IP 到纯 IP 且无待删除策略时跳过代理步骤。相同版本化代理策略重试仍核对代理并完成待处理的 TAP 恢复，不重复推进健康 TAP 的代际。用户字段相同但运维列表或 DNS 记录改变时，显式替换仍可能产生新版本。
 
 #### HTTP 与 stream 为什么要分别确认
 
-OpenResty 的两个子系统有各自的 `policy_store` 和 `meta_store`。HTTP 管理接口成功写入不说明 stream 已经生效。`admin.lua` 经 Unix socket `/var/run/openresty/stream-sync/policy.sock` 同步，允许配置不同于管理端口的本机 TCP 同步端口。两侧共用 `policy_sync.lua`。
+HTTP 与 stream 有独立的共享区。`admin.lua` 先检查 HTTP 就绪并写入，再通过 Unix socket（默认 `/var/run/openresty/stream-sync/policy.sock`）或本机 TCP 同步到 stream。stream 自行检查就绪并等待 worker 复核。**两次写入不原子**：stream 失败时 HTTP 可能已更新，管理接口返回 503，即使 stream 拒绝的原因是版本冲突。
 
-- `GET /admin/v1/policies/{sandbox_ip}` 返回 HTTP 状态和 `stream_policy_id`、`stream_revision`、`stream_digest`。只有确认两侧都没有策略才按不存在处理。stream 还需等待 worker 应用确认。
-- 缺失或较旧的副本可修复。不同归属、更高版本、同版本不同有效摘要不能盲目覆盖。相同版本的 HTTP 重放仍会把已保存内容送到 stream，修复单侧缺失。版本化策略只接受完整替换，不用 PATCH 拼接。
-- 删除携带沙箱身份和版本，删除后复读确认不存在。短期删除记录保留 300 秒，阻止同一身份的迟到旧写重新生效。删除不是无条件清空某个复用 IP。
-- 管理客户端默认单次超时 2 秒。代理写入失败可能意味着响应丢失，因此先读回状态再决定重试；一次交付最多尝试 3 轮，间隔 100 ms、250 ms。未能读取当前状态时不直接写入。超时和版本冲突不能等同于“代理为空”。
+`/admin/v1/ready` 只检查两侧就绪状态。Cubelet 还要用 `GET /admin/v1/policies/{sandbox_ip}` 核对单个沙箱，stream 读取也要等待 worker 确认：
+
+- **PUT**：先读再写，确认两侧身份、版本、摘要一致。缺失或较旧的副本可修复；同版重放将 HTTP 已保存的内容再次同步给 stream。不同所有者、更高版本或同版本不同有效摘要会阻止覆盖。版本化策略不支持 PATCH。
+- **DELETE**：携带沙箱身份和版本，删除后复查两侧均不存在。按 IP 和沙箱身份保留 300 秒删除记录，防止同一身份的迟到旧写重新生效。重试方式见第 10.3 节。
+
+HTTP 和 stream 各自将策略实体（`policy_store`、`stream_policy_store`，各 128 MiB）与写锁和删除版本记录（`policy_guard`、`stream_policy_guard`，各 8 MiB）分开存储。策略区写满后，仍可在独立控制区获取写锁、记录删除版本，再删除策略释放空间。若控制区本身无法分配写锁或删除记录，该侧不会删除策略，管理请求返回 503，bootstrap 也不会将本轮恢复标记为就绪。写锁正常释放，异常遗留时 5 秒过期；控制区有空间后可重试。
 
 #### CubeVS 如何发布内核策略
 
@@ -695,7 +625,7 @@ CubeVS 沿用 V1 快照的 `allow_out_ports[].ports` 字段，`deny_out` 保存�
 
 有持久化版本时，只按本地所有者和版本删除，不追随代理上的更新版本。无状态孤儿 TAP 的临时清理标识不是原策略所有者。清理此类 TAP 或缺少版本的旧记录时，Cubelet 先按沙箱 IP 查询 HTTP 和 stream 两侧。双侧均不存在时无需删除；只有一侧残留时采用该侧的所有者和版本；双侧所有者相同时采用较高版本。旧记录中已有的所有者必须与查询结果一致。所有者冲突、IP 或所有者仍在使用、查询失败、条件删除冲突或删除后未确认双侧为空时，均不允许复用 IP，后续维护轮次重新查询。
 
-## 10. 更新失败时如何恢复已提交的策略
+## 10. 更新失败与一致性边界
 
 ### 10.1 用一个版本例子说明提交点
 
@@ -708,45 +638,50 @@ flowchart TD
   P -->|是| F["成功文件暂存 A / 42<br/>内存仍为 A"]
   F --> W["代理写 B / 41 并读回"]
   W -->|双侧确认| K["更新 TAP"]
-  K -->|成功| D["成功文件提交 B / 41"]
+  K -->|成功| D["写临时文件，原子 rename 提交 B / 41"]
   D -->|成功| Z["发布内存 B / 41，返回成功"]
   W -->|部分成功或失败| R["恢复 A / 42"]
   K -->|失败| R
-  D -->|写入失败，重申旧记录| R
+  D -->|写入或 rename 失败| R
   F -.->|提交 B 前崩溃，重启读取旧记录| R
-  R --> Q{"代理和 TAP 都恢复？"}
+  R --> Q{"代理和 TAP 都已恢复？"}
   Q -->|是| O["保留 A，原更新仍返回失败"]
   Q -->|否| T["后台只重试 A 的恢复"]
   T --> R
 ```
 
-**图 12：恢复版本高于失败候选，避免旧内容被版本检查挡住。** 若 B 顺利提交，磁盘上的过渡记录 A/42 被 B/41 替换；A/42 从未作为成功路径的代理版本发出。若中途崩溃，以重启时实际可读的成功记录为准。成功文件的 rename 已发生而上层尚未收到响应时，不能仅根据调用方超时推断结果。
+**图 9：恢复版本高于失败候选，避免旧内容被版本检查挡住。** 若 B 顺利提交，成功文件中的 A/42 被 B/41 替换，代理未收到 A/42。若无法预留 A/42，节点在下发 B 前终止更新。调用方超时不能证明 B 尚未提交。
 
 | 故障或转换 | 本地与代理行为 | 调用方看到的含义 |
 | --- | --- | --- |
 | 编译、容量、首次代理读取失败 | 不把 B 发布给代理、TAP 或后台 | 修正策略或恢复服务后重新提交 |
-| HTTP 已写 B，stream 失败 | 先读回判断是否已经双侧成功；不能确认时以更高版本恢复 A | 不把半成功当作成功 |
+| HTTP 已写 B，stream 同步报错 | 读回确认双侧状态；最终仍未确认则以更高版本恢复 A | 不把单侧写入当作成功 |
 | 纯 IP 首次引入 L7 后失败 | 旧态记录 `egressDelete`，条件删除未提交代理策略，再恢复原 TAP | 重启 dump 不包含失败的 B |
 | 从 L7 改为纯 IP | 发出 DELETE 前先从启动 dump 中排除该沙箱，避免代理重启时重新装入旧授权。双侧删除确认后才切 TAP；失败则恢复原代理授权和 dump | 成功后代理不再保留该沙箱策略 |
-| TAP 发布或最终成功记录写入失败 | 恢复旧策略。写入失败可能发生在 rename 之后，因此重写旧记录；重写失败则保留待重试状态，同时恢复代理和 TAP | 若 rename 已成功、目录同步失败，且旧记录未能写回，Cubelet 在重试成功前重启可能重新加载失败的候选策略。应先恢复存储，确认成功记录与代理双侧均已恢复旧策略后再重启 |
+| TAP 发布、候选文件写入或 `rename` 失败 | 成功文件仍是 A/42，无须重写。用 A/42 恢复代理和 TAP | 未恢复完成则保留待重试状态；原更新仍返回失败 |
 | 纯 IP 到纯 IP | 不要求代理，更新 TAP 并保存；失败恢复旧 TAP | 不为纯 IP 沙箱引入代理可用性依赖 |
 | RPC 回包丢失、Master 或 CubeBox 后续保存异常 | 节点可能已提交；远端持久化不是该本地提交的一部分 | 核对父沙箱、节点和 Clone，必要时显式重提交 |
 
-### 10.2 为什么不让后台继续下发失败的 B
+### 10.2 调用方如何判断结果
 
-以父沙箱已提交 A 为例：若在代理不可用时先保存 B、随后返回 500，Master 不会按成功更新创建规格。代理恢复后后台若自动安装 B，父沙箱将使用 B，而新 Clone 仍可能按 A 创建。这是此前配置不一致问题的关键时序。
+- **请求被拒绝**：CubeAPI 校验请求，CubeMaster 还会校验合并后的策略。模板和请求分别合法，合并后仍可能出现同端口协议冲突。修正后重新提交完整配置。
+- **节点更新失败**：后台恢复内存中已发布的策略，不主动重试失败候选 B。代理恢复后，若仍希望使用 B，须显式重提。超时或回包丢失时，先按第 12.2 节核对实际提交结果。
+- **节点更新成功**：Cubelet 对 CubeBox 的 `SyncByID` 和 CubeMaster 的 `persistSandboxNetworkSpec` 是后续保存步骤。即使保存失败，API 仍可能返回成功，后续 Clone、快照或恢复可能沿用旧规格。节点对账不会反向修复 Master 数据库，应核对创建规格和新建副本。
 
-当前接口仍是同步替换。节点成功后，`Cubelet/services/cubebox/update.go` 更新 CubeBox 并尝试 `SyncByID`；`CubeMaster/pkg/service/sandbox/sandbox_update.go` 调用 `persistSandboxNetworkSpec` 更新供 Clone、快照等使用的规格。**节点后台对账不负责反向改写 Master 数据库**。这些既有后续持久化步骤仍可能失败；本设计没有引入新的 Master 控制器、跨库事务或自动把失败请求改判为成功。
+**候选文件原子 `rename` 成功是节点本地提交点。** tmpfs 上无需同步文件和目录。预留 A/42 后、提交 B 之前重启 Cubelet，恢复 A/42；提交之后即使尚未发布内存状态或返回响应，重启也恢复 B/41。该保证只覆盖同一 tmpfs 挂载内的进程重启，不覆盖宿主机重启或挂载被替换。
 
 ### 10.3 重试机制的职责
 
 | 执行者 | 节奏 | 负责什么 |
 | --- | --- | --- |
-| Cubelet 同步交付 | 本次调用内有限重试 | 读回并修复同一目标版本；明确冲突不强行降级 |
-| Cubelet `watchPolicies` | 5 秒维护周期；约每分钟审计一次 | 重试 pending 恢复；审计已提交的代理策略，修复代理重启后的缺失；最多 8 个并发处理，按沙箱加锁 |
+| Cubelet 在线代理 PUT | 单次管理请求默认超时 2 秒；交付最多 3 轮，间隔 100 ms、250 ms | 创建、更新及即时补偿使用有限重试。读取失败不直接写入；不确定是否成功时复读，必要时重试同一版本。明确的永久错误直接返回 |
+| Cubelet 代理 DELETE | 每次执行一次条件删除，成功或已不存在后复查 | 不套用 PUT 的三轮重试；失败由在线更新补偿、待恢复任务或清理维护处理 |
+| Cubelet `watchPolicies` | 启动后首个 5 秒周期才执行；此后每 5 秒处理待恢复任务，约每分钟审计一次 | 最多 8 个并发，按沙箱加锁。每轮每个沙箱只尝试一次，仍须读回确认 HTTP 和 stream 两侧，失败留到后续恢复或审计周期 |
 | Cubelet 节点配置同步 | 文件变更通知和 10 秒周期 | 比对并修复全局拒绝 map；独立于沙箱 revision |
 | CubeEgress bootstrap | 每轮最多 3 次，间隔 0.5 秒和 1 秒；整轮失败后 5 秒再试 | 分别重建 HTTP 与 stream 共享区，不依赖 Cubelet 构造阶段同步等待代理 |
 | 清理维护 | 保留未完成的清理状态 | 删除残留授权、完成资源回收后再复用 |
+
+后台先处理无需代理的本地恢复。仅当有代理策略或待确认的代理删除时，每轮检查一次 `GET /admin/v1/ready`。未就绪则保留待恢复和待删除标记，跳过本轮代理任务；已到期的全量审计延至下一个 5 秒周期重试，不重新等待一分钟。就绪后仍需逐沙箱确认；单个策略失败不阻止其他沙箱恢复，也不触发提前全量审计。
 
 上述间隔不是 SLA。后台审计不是周期性重写所有健康 TAP，也不是持续扫描所有内核 map 的通用控制器。代理不可达、持续磁盘错误、身份冲突或无效配置不能保证在固定时间内恢复。
 
@@ -776,9 +711,11 @@ sequenceDiagram
   C->>B: 重放待恢复的最终静态策略
 ```
 
-**图 13：避免启动互等。** Cubelet 先提供已有目标供代理拉取，不在构造函数里等待依赖该接口的代理先就绪。代理的 HTTP/stream 分别加载，只有双侧都可用时 `/admin/v1/ready` 才成功。
+**图 10：避免启动互等。** Cubelet 先提供已提交的目标供代理拉取，后台再确认代理并重放待恢复的 TAP。HTTP 与 stream 分别加载，不能用单侧就绪判断另一侧已恢复。
 
-**热重载时不能把“未提交”当成“已删除”。** 代理在拉取 dump 前先关闭对应子系统的写入入口。Cubelet 首次向代理发送候选 PUT 前标记该沙箱，提交、回滚发布或创建失败后清除标记。期间 `GET /v1/policies/dump` 返回 503，bootstrap 重试，避免把暂时缺失的策略删除并写入 300 秒删除记录。首次读取代理失败、重放已提交策略或纯 IP 到纯 IP 更新不会设置标记。该标记不串行化其他沙箱的更新。
+**重试时以实际存储为准。** HTTP 和 stream 各自用 `get_keys(0)` 枚举策略区的所有沙箱 IPv4 键，不扫描控制区。即使上次因内存不足只写入了部分策略，下一次 bootstrap 也能找到并清理已不在 dump 中的授权。管理接口的策略列表和计数使用同一枚举逻辑；单策略查询和数据面仍按 IP 直接读取。
+
+**热重载时不能把“未提交”当成“已删除”。** 代理拉取 dump 前将对应子系统置为未就绪。Cubelet 在首次发送候选 PUT 前标记该沙箱，提交、发布回滚状态或创建失败后清除。只要有一个这样的标记，**该节点整份** `GET /v1/policies/dump` 就返回 503，让 bootstrap 重试，避免误删刚收到的策略。标记不串行化其他沙箱的更新；首次读取失败、重放已提交策略、纯 IP 之间替换不设置标记。
 
 ### 11.1 旧状态如何处理
 
@@ -786,8 +723,10 @@ sequenceDiagram
 2. **从保存的配置重编译。** `recoverPolicy()` 不从内核学习行反推域名授权。逐项移除旧域名 `:端口:tcp`、`:端口:udp`、`:icmp`，保留合法静态 IP、TCP/UDP、ICMP 授权；不自动猜成 HTTP 或 HTTPS。即使移除了最后一个旧域名，已保存的解析器授权也可能保留，显式替换时才重新计算隐式 DNS 授权。旧 DNS 相关 pin 尽力清理，兼容旧 ABI 的保留字节不再承担策略语义。
 3. **防止过渡期继续沿用旧授权。** 无版本记录、元数据缺失或隔离状态需重建时，涉及代理或待删除代理策略的 TAP 先装临时 deny-all，不附加运维放行；纯 IP 可直接重装。已有版本且元数据完好的 TAP 在等待确认时保留已安装策略，后台按已提交快照恢复。
 4. **保护版本。** 恢复时若原有非空摘要与重新编译的内容不同，推进版本，不以同一版本写不同摘要。版本异常或内核写入失败不能伪装成正常迁移。
-5. **隔离不能编译的配置。** 第 2 节列出的不兼容规则会使整份配置保留在 `quarantinedPolicy`，实际安装 deny-all。旧策略有代理授权、待删除记录或无法确认目标类型时，仍须清理代理；纯 IP 旧配置（如含 `0.0.0.0/32`）没有代理历史时可直接用合法 IP 策略修复。重启不自动解除隔离，修正后须提交完整替换。
-6. **代理独立校验。** bootstrap 会移除本轮 dump 已不存在的旧策略。单沙箱内容无效则撤销其授权并隔离，不能把被拒绝的摘要报告为安装成功；版本冲突或存储失败阻止就绪。开发环境未设置 bootstrap URL 时状态可为 `skipped`，不表示自动允许无策略流量。
+5. **隔离迁移后仍不兼容的配置。** 逐项移除旧域名四层授权不等于隔离。迁移后仍因配置非法而无法编译时，原配置保留在 `quarantinedPolicy`，实际安装 deny-all。存在代理历史、待删除记录或无法判断目标类型时仍须清理代理；无代理历史的纯 IP 旧配置（如含 `0.0.0.0/32`）可直接用合法 IP 策略修复。隔离不会因重启解除，须提交完整替换。
+6. **代理独立校验。** bootstrap 移除 dump 中已不存在的旧策略。可单独处理的无效策略会撤销授权，不把被拒绝的摘要报告为安装成功。dump 结构错误、版本冲突或存储失败会阻止就绪。开发环境未设置 bootstrap URL 时状态可为 `skipped`，不表示自动允许无策略流量。
+
+**升级期间部分沙箱可能短暂无法出网。** 暂装 deny-all 的 TAP 要等代理确认、后台重放最终策略才恢复。首次对账在首个 5 秒维护周期触发，代理尚未就绪时可能更久；已有版本且元数据完整的 TAP 不一定经历中断。
 
 **节点恢复不会改写 CubeMaster 保存的创建规格。** 恢复其他条件合法的旧 `rules` 时不会自动补上 deny-all，Clone 或快照恢复也不会仅因 `rules` 缺少 deny-all 而失败。临时限制解除后，直出和代理 IP 回退的默认放行范围见第 2.4 节。若 Master 规格仍有旧域名 L4 授权，校验仍可能失败。此时应在克隆或创建快照前完整替换运行中沙箱的策略，并核对 Master 规格是否更新。
 
@@ -798,9 +737,9 @@ sequenceDiagram
 3. **按节点灰度**：确认双侧就绪，再对照第 12.2 节检查节点记录、代理策略和内核表。关注移除旧授权和隔离策略的日志；对被隔离的沙箱提交修正后的完整策略。
 4. **核对存量行为**：已版本化的沙箱保留安装时的运维快照。运维列表发生变化时，按需显式更新或重建，并检查新建沙箱和 Clone。已关闭的连接不会因授权恢复而自动复活，客户端需要重连。
 
-**不支持回滚到旧 DNS 学习实现。** 恢复上一次沙箱策略、热更新节点拒绝开关、回退软件版本是三件不同的事。
+**不支持回滚到旧 DNS 学习实现。** V1 快照可读不代表旧版能恢复域名引流语义或重建已清除的 DNS 学习状态。第 10 节的补偿只恢复沙箱策略，不回退软件版本。
 
-## 12. 代理构建、部署与排查
+## 12. 部署、排查与验证
 
 ### 12.1 为什么需要 OpenResty 补丁
 
@@ -812,14 +751,11 @@ sequenceDiagram
 | `0004`，新增 | 按 worker 本地 slot 和连接号复核并关闭指定连接 | 仅更新策略表无法及时关闭空闲透传，也不能误关复用槽位的新连接 |
 | `0005`，新增 | 要求透明监听设置成功 | 缺少必要能力时应启动失败，不能以普通监听冒充就绪 |
 
-`CubeEgress/Dockerfile` 以多阶段构建统一 OpenResty、补丁和运行镜像，默认 OpenResty `1.29.2.5`、nginx `1.29.2`。原独立 `openresty/Dockerfile` 删除，保留的子目录 Makefile 使用同一构建上下文和 `runtime` 阶段。Kubernetes 镜像脚本不再靠预先打固定基础镜像标签来串联两次构建。
+`CubeEgress/Dockerfile` 统一构建 OpenResty、补丁和运行镜像，默认 OpenResty `1.29.2.5`、nginx `1.29.2`。
 
 ```bash
 # 在仓库根目录构建当前架构的本地镜像；不会推送
 make -C CubeEgress build IMAGE_TAG=local-l7
-
-# 本机需安装 LuaJIT 或 Lua
-make -C CubeEgress test-lua
 ```
 
 部署时核对 `CUBE_SANDBOX_NETWORK_CIDR`、两种 mark 与 mask、`CUBE_EGRESS_BOOTSTRAP_URL`、`CUBE_EGRESS_ADMIN_PORT`、可选的 `CUBE_EGRESS_STREAM_SYNC_PORT`。一键安装与 Helm 必须给网络初始化和代理提供一致的网段；管理接口探活使用 `/admin/v1/health`，业务就绪使用 `/admin/v1/ready`。是否可接收流量不能只靠进程存活或端口存在判断。
@@ -833,102 +769,53 @@ make -C CubeEgress test-lua
 | 内核会把流量送到哪里 | `cubevsmapdump` 的 `allow_out_v3`、`deny_out`、`global_deny_out`、元数据 `policy_version` | 哨兵有 `l7_sentinel`、正确 scheme 和端口；不应依赖动态过期行 |
 
 ```bash
-# 在节点本机查询，管理接口端口以部署配置为准
+# 在节点本机设置 SANDBOX_IP 后查询，管理接口端口以部署配置为准
 ADMIN="http://127.0.0.1:${CUBE_EGRESS_ADMIN_PORT:-9091}/admin/v1"
 curl -fsS "$ADMIN/ready"
-curl -fsS "$ADMIN/policies/${SANDBOX_IP}" |
-  jq '{policy_id,revision,digest,stream_policy_id,stream_revision,stream_digest}'
+curl -sS -D /dev/stderr "$ADMIN/policies/${SANDBOX_IP:?请设置沙箱IPv4}" |
+  jq '{policy_id,revision,digest,stream_policy_id,stream_revision,stream_digest,error}'
 sudo cubevsmapdump --map global_deny_out
 sudo cubevsmapdump --map allow_out_v3
 ip rule show
 ip route show table 100
 ```
 
-Cubelet 的 bootstrap dump 可能包含注入凭证，只允许本机受信任客户端读取。不要把完整内容粘贴到日志或工单。CubeEgress 管理端的脱敏 dump 用于排查，不能代替 Cubelet 的恢复来源。若版本一致仍失败，继续区分原目的 IP 被节点拒绝、原目的地址不可达、SNI 与 Host 不一致、MITM 上游证书校验失败、规则未完整匹配及监听/路由配置错误。
+单策略 GET 返回 200 时仍需比较两侧字段，只有一侧有记录也会返回 200。404 表示两侧均不存在，删除后属于预期结果。写入返回 409 时核对所有者、版本、摘要和删除记录；503 还要排查就绪状态、stream 同步与撤权确认，不能推断写入未发生。
 
-## 13. 按职责查找源码
+Cubelet 的 bootstrap dump 可能含注入凭证，仅限本机受信任客户端读取，不要粘贴到日志或工单。代理的脱敏 dump 不能代替恢复来源。版本一致仍失败时，继续核对节点拒绝、目的地址可达性、Host/SNI、上游证书、完整规则及监听和路由。
 
-以下路径相对仓库根目录或所在组件目录。对照旧实现时，请在 `v0.9.0` 标签下查看已删除的 DNS 学习模块。
+### 12.3 验证入口
 
-### 13.1 API、模板、SDK 与事件
-
-| 文件或目录 | 修改点及动机 |
-| --- | --- |
-| `CubeAPI/src/models/mod.rs`、`src/openapi.rs`、根 `openapi.yml`、`web/src/api/generated/schema.ts` | 对齐 HTTP/HTTPS、端口、域名授权和注入限制的模型与生成契约 |
-| `CubeAPI/src/services/{mod,sandboxes,templates}.rs` | 区分 IP L4 和域名 L7，校验 Host、SNI 与 scheme 的组合、deny-all、保留地址及端口冲突；区分模板继承与完整替换 |
-| `CubeMaster/pkg/service/httpservice/cube/cubeboxutil*.go`、`pkg/service/sandbox/util*.go` | 对合并后的最终策略及无模板路径执行校验；防止两个分别合法的片段合并后冲突。补充创建、更新前拒绝、精确 IP 与规则顺序测试 |
-| `CubeMaster/pkg/templatecenter/request_validation*.go` | 复用沙箱校验，移除另一套域名猜测逻辑，避免模板能保存、实例却无法创建 |
-| `CubeMaster/pkg/webhook/updates*.go`、`pkg/service/sandbox/webhook_updates_destruction_test.go` | 按新语法归一化域名、端口与 IP 事件字段，修正生命周期事件测试，不把节点附加权限当作用户变更 |
-| `sdk/go/{models,policy,sandbox,template}.go`、`sdk/node/src/{policy,sandbox}.ts`、`sdk/python/cubesandbox/{_policy,_template,sandbox}.py` | 对齐创建、模板和更新的输入与序列化；在能确定的场景提前报错，不让客户端代替服务端判断未知的继承配置 |
-| 三套 SDK 的 README、策略/模板/沙箱测试、Go `aligned_test.go`、Python 自定义端口集成测试、`examples/code-sandbox-quickstart/network_l7_custom_port_echo.py` | 覆盖 HTTP/HTTPS 自定义端口、无效组合、旧语法收缩和示例，移除固定 8 项的误导 |
-
-### 13.2 节点运行时（Cubelet）
-
-| 文件或目录 | 修改点及动机 |
-| --- | --- |
-| `Cubelet/network/plugin_{policy,tap}.go`、`plugin_tap_create_test.go` | 统一 DNS 目标识别、解析器记录与按需授权，删除创建路径重复的域名解析和去重逻辑 |
-| `network/plugin_http.go`、`runtime/network_runtime*.go` | bootstrap dump 提供已提交的沙箱代理策略；保留本机访问限制 |
-| `runtime/policy_builder*.go`、`cubevs_adapter.go` | 编译哨兵、定向行和独立授权；统一生效配置，避免代理摘要与实际 TAP 采用两份不同的运维列表 |
-| `runtime/cubeegress/{wire,client}.go`、`cubeegress_adapter*.go` | 统一实时 PUT 与重启 dump 的序列化；双侧查询、有限重试、条件删除、版本冲突处理 |
-| `runtime/controller*.go`、`policy_reconcile*.go`、`state_store.go`、`types.go` | 创建预检、成功记录、候选与补偿版本、已提交态发布、清理标志、隔离配置、后台对账，避免更新失败后自行生效 |
-| `runtime/startup_recover*.go`、`tap_cleaner*.go`、`tap_device.go` | 区分升级、正常恢复和回收；缺失元数据时分阶段安装，移除旧 DNS 生命周期依赖，防止复用 IP 时遗留旧代理策略 |
-| `runtime/global_egress*.go`、`Cubelet/pkg/config/global_egress_test.go` | 将节点拒绝列表同步至 CubeVS，验证运维列表预检、已安装快照及重启行为 |
-| `runtime/tproxy_integration_test.go` | 用真实控制器与代理、内核程序联合验证迁移、故障中断、恢复、连接撤权和元组复用 |
-
-### 13.3 内核与 CubeVS
-
-| 文件或目录 | 修改点及动机 |
-| --- | --- |
-| `CubeNet/src/{cubevs.h,map.h,session.h}` | 按 HTTP/HTTPS 标记、哨兵与新流判决引流；移除 DNS 专用 map，保留 pinned ABI 必要字段；明确代际重判与全局拒绝优先级 |
-| `src/{mvmtap.bpf.c,nodenic.bpf.c,tcp_reset.h}` | 发送侧按会话打标，保护反向元组复用；返回侧移除 DNS 专用上传路径；单段 GSO 可发送 RST |
-| 删除 `src/{dns_parser.h,dns_query.h,dns_response.h,dns_upload_test.bpf.c}` | 删除内核 DNS 请求跟踪、响应解析、分段处理及不再对应生产路径的测试程序 |
-| 删除 `cubevs/{aging,dns_parser,dns_poller,dns_reaper,dnspolicy,domain_rules,raw_sender}.go` 及相关旧测试 | 不再消费 DNS 事件、生成动态 IP 权限、老化 TTL 或向沙箱重发 DNS 帧；保留正常 NAT 会话回收 |
-| `cubevs/{cubevs,tap,port_rules,l7_rows,netpolicy}.go`、`globalegress/policy.go` | 定义静态策略输入、端口展开、行编码、冲突和容量校验；保留独立拒绝表语义，阻止运维零地址进入放行表 |
-| `cubevs/{policy_manager,inner_cache,migration,miscs,reaper}.go` | 对比真实 map，支持满表替换和 FD 生命周期，推进代际后写快照；迁移静态旧行并清理旧 pin |
-| `cubevs/dump.go` | 诊断输出显示 HTTP/HTTPS、哨兵、静态或历史过期状态，不再展示废弃 DNS 表和策略字段 |
-| `cubevs` 下策略、端口、迁移、全局拒绝、TAP、活动时间、mark、hairpin、dump、verifier 等测试 | 验证缺失标志不误引流、旧行兼容、满表替换、会话撤销、连续快照失败、内核对象不再包含旧 DNS 流水线 |
-
-### 13.4 CubeEgress
-
-| 文件或目录 | 修改点及动机 |
-| --- | --- |
-| `CubeEgress/nginx.conf`、`start.sh`、`scripts/cube-egress-iptables-init.sh` | 拆分明文、外部 HTTPS 与内部 MITM，统一网关、标记、路由和监听器，避免上游协议与入口错配 |
-| `lua/{policy,port_scheme,routing}.lua` | 校验并保存独立授权，复用集合选择、端口约束与域名比较，不重排用户规则 |
-| `lua/{stream_phase,access_phase,ipv4}.lua` | SNI 预读、按需 MITM、HTTP 完整匹配、IPv4 地址解析及原地址和端口转发 |
-| `lua/{admin,bootstrap,policy_sync,passthrough}.lua` | HTTP/stream 双侧同步、就绪门禁、版本与删除约束、启动恢复、空闲连接主动撤权 |
-| `lua/{audit,debug_dump}.lua` | 经内部回环交接后仍记录原沙箱和目的元组，避免把回环地址或 18443 误报为真实目标 |
-| `Dockerfile`、`Makefile`、`openresty/Makefile`、删除的旧 `openresty/Dockerfile`、`0002`～`0005` 补丁 | 从同一源码构建具备透明监听、动态 PROXY 头和主动撤权能力的镜像，减少基础镜像漂移 |
-| `tests/` 下 Lua、iptables、ready、透明监听、WebSocket、透传集成、`Dockerfile.tproxy`、`tproxy.sh`、`tproxy_fixture.py` | 分层覆盖纯匹配、共享区与启动失败、真实握手、连接复核、TC/TPROXY 联调，避免只测配置可加载 |
-
-### 13.5 部署、文档与 E2E
-
-| 文件或目录 | 修改点及动机 |
-| --- | --- |
-| `deploy/kubernetes/chart/` 的 values、示例、模板、README 与网络 guard | 传递一致 CIDR，区分就绪与存活，验证实际渲染结果 |
-| `deploy/kubernetes/images/{build-cube-images.sh,README.md}` | 切到统一多阶段构建，删除对旧独立 OpenResty 构建步骤的依赖 |
-| `deploy/one-click/` 的安装脚本、环境示例、systemd、quickcheck、卸载、测试和中英文 README | 保持两种标记、启动环境、探针、清理及升级行为一致 |
-| `docs/{architecture,guide}` 及对应中文目录 | 对齐网络架构、总览、网络策略、安全代理、路由、服务管理和镜像模板教程，清除旧的 DNS 学习及固定端口限制描述 |
-| `tests/e2e/global_egress/` | 更新双语运行说明、数据面与端口容量场景，覆盖节点拒绝、运维授权、默认/自定义 DNS、Clone 和第九个端口 |
-| `tests/e2e/sdk_compat/` | 更新能力探测、测试辅助与重试单测、Webhook、域名/端口/模板合并、策略替换及静态引流场景；同步中英文用例编写与覆盖说明 |
-
-## 14. 验证入口
-
-Go 测试使用仓库的 Docker builder，`test-lua` 使用本机 LuaJIT 或 Lua。以下为独立入口；`test-tproxy` 会构建镜像并启动特权测试容器，应在隔离测试机执行，不要改为宿主网络或挂载生产 bpffs。
+在仓库根目录执行。Go 和 Rust 组件使用 Docker builder，`test-lua` 需要本机 LuaJIT 或 Lua。以下命令是独立入口，不代表验证已执行。
 
 ```bash
-# 仓库根目录
-make builder-run BUILDER_CMD='cd /workspace/CubeNet/cubevs && make gen && go test -count=1 ./...'
+make cube-api-test
+make cubemaster-test
 make builder-run BUILDER_CMD='cd /workspace/Cubelet && go test -race -count=1 ./network/...'
-make builder-run BUILDER_CMD='cd /workspace/CubeMaster && CI=true go test -short -gcflags=all=-l ./pkg/service/httpservice/cube ./pkg/service/sandbox ./pkg/templatecenter ./pkg/webhook'
+make builder-run BUILDER_CMD='cd /workspace/sdk/go && go test ./...'
+# Python 和 Node 需先安装对应 SDK 的测试依赖
+(cd sdk/python && python3 -m pytest tests/test_policy.py tests/test_policy_port_rules.py)
+(cd sdk/node && npm test -- test/policy.test.ts)
 make -C CubeEgress test-lua
+# 包含 HTTP 和 stream 的 2 MiB 策略区写满、缩容、清空及 8 MiB 控制区耗尽回归
 make -C CubeEgress test-websocket IMAGE_TAG=local-l7
+
+# 以下两项启动特权容器，仅在隔离测试机执行
+make cubevs-test
 make -C CubeEgress test-tproxy IMAGE_TAG=local-l7
 ```
 
-`test-tproxy` 验证旧学习行清理、代理离线时更新失败、恢复后显式重试及空闲透传撤权。可设置 `CUBE_TEST_STREAMS`（默认 16，范围 1–4096）调整连接数。容器测试不代表实机升级结果。
+`cubevs-test` 用特权 builder 加载 eBPF、挂载 bpffs；权限或内核能力不足时部分测试会跳过，普通 `go test` 通过不能证明真实 Map 已验证。`test-tproxy` 在隔离网络中验证旧学习行清理、代理离线、显式重试及空闲透传撤权，`CUBE_TEST_STREAMS` 默认 16，范围 1–4096。不要改用宿主网络或挂载生产 bpffs。
 
 - [节点本地网络回归](../../tests/e2e/sdk_compat/docs/zh/test-coverage.md)：验证 IP 回退撤权、删除最后一个域名后恢复直出和无 SNI 的显式 IP 授权。
-- [更新失败、重启及克隆](../../tests/e2e/global_egress/README_zh.md#更新失败重启及克隆)：在隔离节点按需启用故障钩子，对照用户规格、成功记录、代理双侧版本、TAP 与实际连接。
-- 发布前另用同一组二进制和镜像验证多节点滚动升级、原生 ARM64、分视图 DNS 及控制面回包丢失后的父沙箱和 Clone 一致性。
+- [更新失败、重启及克隆](../../tests/e2e/global_egress/README_zh.md#更新失败重启及克隆)：仅在专用单计算节点执行，未设置 `GLOBAL_EGRESS_RECOVERY_HOOK` 时该用例跳过。对照用户规格、成功记录、代理双侧版本、TAP 和实际连接。
+- 发布前另行验证：双侧未就绪与版本冲突、热重载期间并发创建和替换、旧策略隔离与修复、持久化异常后重启、回包丢失后的父沙箱和 Clone 一致性。多节点滚动升级、原生 ARM64 和分视图 DNS 需用同版本二进制与镜像实测。
+
+### 12.4 核心源码入口
+
+- 请求与合并校验：[CubeAPI](../../CubeAPI/src/services/sandboxes.rs)、[CubeMaster](../../CubeMaster/pkg/service/sandbox/util.go)。
+- 策略编译与发布：[构建策略](../../Cubelet/network/runtime/policy_builder.go)、[代理下发](../../Cubelet/network/runtime/cubeegress_adapter.go)、[提交与对账](../../Cubelet/network/runtime/policy_reconcile.go)、[启动恢复](../../Cubelet/network/runtime/startup_recover.go)。
+- CubeVS：[流量分类](../../CubeNet/src/session.h)、[TAP 转发](../../CubeNet/src/mvmtap.bpf.c)、[Map 更新](../../CubeNet/cubevs/policy_manager.go)。
+- CubeEgress：[策略选择](../lua/routing.lua)、[请求匹配](../lua/access_phase.lua)、[双侧同步](../lua/admin.lua)、[版本检查](../lua/policy_sync.lua)、[透传复核](../lua/passthrough.lua)、[启动加载](../lua/bootstrap.lua)。
 
 相关操作说明：[网络策略](../../docs/zh/guide/network-policy.md) · [安全代理](../../docs/zh/guide/security-proxy.md) · [网络架构](../../docs/zh/architecture/network.md) · [路由感知出网](../../docs/zh/guide/route-aware-egress.md)。

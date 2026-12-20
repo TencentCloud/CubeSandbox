@@ -133,7 +133,7 @@ func (s *persistedState) UnmarshalJSON(data []byte) error {
 type StateFileKind string
 
 const (
-	// tmp: JSON has been fsynced, but no recoverable host side effects should
+	// tmp: JSON has been written, but no recoverable host side effects should
 	// exist yet.
 	StateFileTmp StateFileKind = "tmp"
 	// creating: create intent is durable; recovery must clean or finish any
@@ -180,23 +180,23 @@ type stateStore struct {
 // tmpfsMagic is the statfs f_type for tmpfs (include/linux/magic.h).
 const tmpfsMagic = 0x1021994
 
-func isTmpfs(dir string) bool {
-	var st unix.Statfs_t
-	if err := unix.Statfs(dir, &st); err != nil {
-		return false
-	}
-	return st.Type == tmpfsMagic
-}
-
-// newStateStore ensures the directory exists before any state transaction runs.
-func newStateStore(dir string) (*stateStore, error) {
+func openStateStore(dir string, requireTmpfs bool) (*stateStore, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
+	}
+	var st unix.Statfs_t
+	if err := unix.Statfs(dir, &st); err != nil {
+		return nil, fmt.Errorf("check network runtime state filesystem %q: %w", dir, err)
+	}
+	// Production policy replacement relies on rename being the last fallible
+	// operation. Reject an unsupported mount before changing any permissions.
+	if requireTmpfs && st.Type != tmpfsMagic {
+		return nil, fmt.Errorf("network runtime state directory %q must be on tmpfs", dir)
 	}
 	if err := os.Chmod(dir, 0o700); err != nil {
 		return nil, err
 	}
-	s := &stateStore{dir: dir, noSync: isTmpfs(dir)}
+	s := &stateStore{dir: dir, noSync: st.Type == tmpfsMagic}
 	if err := s.normalizeFileModes(); err != nil {
 		return nil, err
 	}
@@ -234,8 +234,7 @@ func (s *stateStore) normalizeFileModes() error {
 	return nil
 }
 
-// WriteTmp validates and writes the initial state file. It is the only state
-// write that serializes JSON content; later steps are atomic renames.
+// WriteTmp validates and writes the initial state before the create intent.
 func (s *stateStore) WriteTmp(state *persistedState) error {
 	if state == nil {
 		return fmt.Errorf("state is nil")
@@ -319,8 +318,7 @@ func (s *stateStore) MarkDeleting(sandboxID string) error {
 	return s.rename(sandboxID, StateFileSuccess, StateFileDeleting)
 }
 
-// DeleteStateFile removes one state file and fsyncs the directory so cleanup is
-// durable across process or host crashes.
+// DeleteStateFile removes one state file by sandbox ID and lifecycle stage.
 func (s *stateStore) DeleteStateFile(sandboxID string, kind StateFileKind) error {
 	p, err := s.path(sandboxID, kind)
 	if err != nil {
@@ -504,8 +502,8 @@ func (s *stateStore) RecordCurrent(record *StateRecord) (bool, error) {
 	return record.Fingerprint == fmt.Sprintf("%x", sum[:]), nil
 }
 
-// DeleteRecordIfCurrent removes the exact scanned record and fsyncs its parent
-// directory. It never reconstructs the path from JSON fields.
+// DeleteRecordIfCurrent removes the exact scanned record without reconstructing
+// the path from JSON fields.
 func (s *stateStore) DeleteRecordIfCurrent(record *StateRecord) (bool, error) {
 	current, err := s.RecordCurrent(record)
 	if err != nil || !current {
@@ -542,8 +540,7 @@ func (s *stateStore) ensureNoCommittedState(sandboxID string) error {
 	return nil
 }
 
-// rename performs an atomic transition between state-file kinds and fsyncs the
-// directory so the rename is durable.
+// rename performs an atomic transition between state-file kinds.
 func (s *stateStore) rename(sandboxID string, from, to StateFileKind) error {
 	fromPath, err := s.path(sandboxID, from)
 	if err != nil {

@@ -26,21 +26,13 @@ const maxPolicyRevision = 1<<53 - 1
 // Keep in sync with client_max_body_size on the CubeEgress admin listener.
 const maxProxyPolicyBytes = 1 << 20
 
-func validProxyDomain(name string) bool {
-	if name == "*" {
-		return true
-	}
-	domain, ok := normalizeL7DomainTarget(name)
-	return ok && strings.Trim(strings.TrimPrefix(domain, "*."), "0123456789.") != ""
-}
-
 // Match CubeEgress's deterministic rejection conditions before publishing a
 // new desired revision. The proxy can be offline during startup, so this must
 // not depend on an admin request. The builder already validated scheme/port
 // and IP grants.
 func validateProxyPolicy(in *cubeegress.PolicyInput) error {
 	for _, grant := range in.AllowOutDomains {
-		if !validProxyDomain(grant.Domain) {
+		if !cubevs.ValidEgressDomain(grant.Domain) {
 			return fmt.Errorf("invalid allow_out domain %q", grant.Domain)
 		}
 	}
@@ -217,10 +209,10 @@ func (s *NetworkController) replacePolicy(ctx context.Context, state *managedSta
 	if err := preparePolicy(&next, false); err != nil {
 		return err
 	}
-	if !changed && state.PolicyRevision != 0 && (state.PolicyDigest != "" || state.EgressDelete) {
+	if !changed && state.PolicyRevision != 0 && state.needsEgress() {
 		// An idempotent retry still verifies the proxy and completes any
 		// pending TAP replay, but does not bump a healthy TAP's generation.
-		return s.reconcilePolicy(ctx, state)
+		return s.reconcilePolicy(ctx, state, egressCreatePushRetryDelays...)
 	}
 	previous := state.persistedState
 	old, err := toEgressInput(previous.effectivePolicy())
@@ -267,13 +259,11 @@ func (s *NetworkController) replacePolicy(ctx context.Context, state *managedSta
 	if err := s.updateCubeVSTapPolicy(state.TapIfIndex, state.SandboxID, next.effectivePolicy()); err != nil {
 		return s.restorePolicy(ctx, state, previous, fmt.Errorf("update CubeVS policy: %w", err))
 	}
+	// On tmpfs the rename commits the candidate. On error the previous
+	// record (including any reserved recovery revision) is still in place.
 	if err := s.store.RewriteSuccess(&next); err != nil {
-		// Directory sync can fail after rename. Reassert the old record
-		// during rollback and keep retrying if that write also fails.
-		state.policyStorePending = true
 		return s.restorePolicy(ctx, state, previous, fmt.Errorf("persist network policy: %w", err))
 	}
-	state.policyStorePending = false
 	s.publishPolicy(state, next, false)
 	return nil
 }
@@ -292,32 +282,23 @@ func (s *NetworkController) publishPolicy(state *managedState, policy persistedS
 
 func (s *NetworkController) restorePolicy(ctx context.Context, state *managedState, previous persistedState, cause error) error {
 	s.publishPolicy(state, previous, true)
-	if err := s.reconcilePolicy(ctx, state); err != nil {
+	if err := s.reconcilePolicy(ctx, state, egressCreatePushRetryDelays...); err != nil {
 		return errors.Join(cause, fmt.Errorf("restore committed policy for sandbox %s pending: %w", state.SandboxID, err))
 	}
 	return cause
 }
 
 // Caller holds the sandbox lock, never the controller mutex across I/O.
-func (s *NetworkController) reconcilePolicy(ctx context.Context, state *managedState) error {
-	// Repair disk and data planes independently: a storage outage must
-	// not prevent us from revoking an uncommitted candidate.
-	var storeErr error
-	if state.policyStorePending {
-		storeErr = s.store.RewriteSuccess(&state.persistedState)
-		state.policyStorePending = storeErr != nil
-	}
-	if err := s.pushEgressForState(ctx, state); err != nil {
-		return errors.Join(storeErr, fmt.Errorf("sync CubeEgress policy for sandbox %s: %w", state.SandboxID, err))
+// Only synchronous callers retry within the same delivery attempt.
+func (s *NetworkController) reconcilePolicy(ctx context.Context, state *managedState, retryDelays ...time.Duration) error {
+	if err := s.syncEgressForState(ctx, state, retryDelays); err != nil {
+		return fmt.Errorf("sync CubeEgress policy for sandbox %s: %w", state.SandboxID, err)
 	}
 	if !state.policyPending {
-		return storeErr
+		return nil
 	}
 	if err := s.updateCubeVSTapPolicy(state.TapIfIndex, state.SandboxID, state.effectivePolicy()); err != nil {
-		return errors.Join(storeErr, fmt.Errorf("update CubeVS policy for sandbox %s: %w", state.SandboxID, err))
-	}
-	if storeErr != nil {
-		return storeErr
+		return fmt.Errorf("update CubeVS policy for sandbox %s: %w", state.SandboxID, err)
 	}
 	if state.EgressDelete {
 		done := state.persistedState
@@ -346,24 +327,55 @@ func (s *NetworkController) watchPolicies(ctx context.Context) {
 			return
 		case now := <-ticker.C:
 			audit := now.Sub(lastAudit) >= time.Minute
-			if audit {
+			if ran := s.reconcilePolicies(ctx, audit); audit && ran {
 				lastAudit = now
 			}
-			s.reconcilePolicies(ctx, audit)
 		}
 	}
 }
 
-func (s *NetworkController) reconcilePolicies(ctx context.Context, audit bool) {
+func (state *managedState) needsEgress() bool {
+	return state.PolicyDigest != "" || state.EgressDelete
+}
+
+// A deferred proxy batch leaves the audit due on the next tick. Individual
+// policy errors do not force another full scan of healthy sandboxes.
+func (s *NetworkController) reconcilePolicies(ctx context.Context, audit bool) bool {
+	var localIDs, proxyIDs []string
 	s.mu.Lock()
-	var ids []string
 	for id, state := range s.states {
-		if state.policyPending || (audit && state.PolicyDigest != "") {
-			ids = append(ids, id)
+		if !state.policyPending && (!audit || state.PolicyDigest == "") {
+			continue
+		}
+		if state.needsEgress() {
+			proxyIDs = append(proxyIDs, id)
+		} else {
+			localIDs = append(localIDs, id)
 		}
 	}
 	s.mu.Unlock()
-	// Bound concurrency even when the proxy is down for the whole node.
+
+	// Local TAP recovery must not wait for a proxy outage. Probe once per
+	// round without holding any sandbox lock, including for pending deletes.
+	if len(localIDs) != 0 {
+		s.reconcilePolicyBatch(ctx, localIDs, false, false)
+	}
+	if len(proxyIDs) == 0 || ctx.Err() != nil {
+		return ctx.Err() == nil
+	}
+	if s.cubeEgressAdapter == nil || !s.cubeEgressAdapter.Configured() {
+		CubeLog.WithContext(ctx).Warnf("network policy reconciliation deferred: CubeEgress not configured, sandboxes=%d", len(proxyIDs))
+		return false
+	}
+	if err := s.cubeEgressAdapter.Ready(ctx); err != nil {
+		CubeLog.WithContext(ctx).Warnf("network policy reconciliation deferred: sandboxes=%d err=%v", len(proxyIDs), err)
+		return false
+	}
+	s.reconcilePolicyBatch(ctx, proxyIDs, audit, true)
+	return ctx.Err() == nil
+}
+
+func (s *NetworkController) reconcilePolicyBatch(ctx context.Context, ids []string, audit, proxy bool) {
 	workers := make(chan struct{}, 8)
 	var wg sync.WaitGroup
 	for _, id := range ids {
@@ -378,7 +390,8 @@ func (s *NetworkController) reconcilePolicies(ctx context.Context, audit bool) {
 			unlock := s.locks.Lock(id)
 			defer unlock()
 			state, active := s.activeStateBySandboxID(id)
-			if !active || (!state.policyPending && !audit) {
+			// An online update may have changed the target since collection.
+			if !active || state.needsEgress() != proxy || (!state.policyPending && !audit) {
 				return
 			}
 			if err := s.reconcilePolicy(ctx, state); err != nil {

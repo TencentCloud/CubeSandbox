@@ -1,19 +1,11 @@
 -- CubeSandbox cube-egress — Policy storage.
 --
--- Storage: ngx.shared.policy_store (lua_shared_dict declared in nginx.conf).
+-- Storage: policy_store (HTTP) or stream_policy_store (stream).
 --   key   = sandbox source IP, e.g. "169.254.68.6"
 --   value = cjson-encoded policy table
 --
--- Index: a special key "__index__" holds a cjson array of all known
--- sandbox_ip strings. We maintain it manually rather than relying on
--- shared_dict:get_keys() because the latter caps at 1024 and is
--- O(n_keys_in_dict) — both unacceptable for large fleets.
---
--- Concurrency: lua_shared_dict get/set are atomic and lock-free, but
--- the index update path (read index, modify, write back) is not. The
--- admin API is single-writer in practice (one external system), so
--- a strict CAS loop would be over-engineering. Instead we
--- serialize index mutations with shared_dict:add() on a sentinel key.
+-- Only sandbox IP keys are policies. Enumerate the actual records for
+-- bootstrap and admin queries so partial writes cannot hide stale policies.
 
 local cjson = require "cjson.safe"
 -- resty.openssl.digest is already used by cert_signer.lua (sha256 leaf
@@ -26,9 +18,6 @@ local ipv4 = require "ipv4"
 local _M = {}
 
 local STORE = "policy_store"
-local INDEX_KEY = "__index__"
-local INDEX_LOCK_KEY = "__index_lock__"
-local INDEX_LOCK_TIMEOUT_MS = 1000
 
 -- ---------- validation ----------
 
@@ -272,7 +261,7 @@ local function compute_fingerprint(value)
 end
 _M._compute_fingerprint = compute_fingerprint  -- exported for tests
 
--- ---------- index helpers ----------
+-- ---------- shared storage ----------
 
 local function store_name()
     if ngx and ngx.config and ngx.config.subsystem == "stream" then
@@ -290,63 +279,16 @@ local function shared()
     return d
 end
 
-local function read_index()
-    local d = shared()
-    local raw = d:get(INDEX_KEY)
-    if not raw then return {} end
-    local arr = cjson.decode(raw)
-    if not is_array(arr) then return nil, "corrupt policy index" end
-    return arr
-end
-
--- Atomic-ish index update. Single-writer assumption (see file header).
-local function with_index_lock(fn)
-    local d = shared()
-    local got, err = d:safe_add(INDEX_LOCK_KEY, 1, INDEX_LOCK_TIMEOUT_MS / 1000)
-    if not got then
-        return nil, "index lock contended: " .. (err or "unknown")
-    end
-    local ok, ret_or_err = pcall(fn)
-    d:delete(INDEX_LOCK_KEY)
-    if not ok then return nil, "index op failed: " .. tostring(ret_or_err) end
-    return ret_or_err, nil
-end
-
-local function write_index(arr)
-    local encoded = assert(cjson.encode(arr))
-    local ok, err = shared():safe_set(INDEX_KEY, encoded)
-    if not ok then error("index set: " .. tostring(err)) end
-    return true
-end
-
-local function index_add(sandbox_ip)
-    return with_index_lock(function()
-        local arr = assert(read_index())
-        for _, ip in ipairs(arr) do
-            if ip == sandbox_ip then return true end
-        end
-        table.insert(arr, sandbox_ip)
-        return write_index(arr)
-    end)
-end
-
-local function index_remove(sandbox_ip)
-    return with_index_lock(function()
-        local arr = assert(read_index())
-        local out = {}
-        for _, ip in ipairs(arr) do
-            if ip ~= sandbox_ip then table.insert(out, ip) end
-        end
-        if #out == #arr then return true end
-        return write_index(out)
-    end)
-end
-
 -- ---------- public CRUD ----------
 
--- list_ips() -> table of sandbox_ip strings (no values), or nil and an error
 function _M.list_ips()
-    return read_index()
+    -- Zero removes the default 1024-key limit. Ignore any non-IP keys
+    -- left in the shared zone by an earlier configuration.
+    local ips = {}
+    for _, key in ipairs(shared():get_keys(0)) do
+        if is_valid_sandbox_ip(key) then ips[#ips + 1] = key end
+    end
+    return ips
 end
 
 -- get(sandbox_ip) -> (policy_table | nil, err)
@@ -390,14 +332,7 @@ function _M.put(sandbox_ip, policy)
     end
     local encoded = cjson.encode(policy)
     if not encoded then return nil, "policy encode failed" end
-    -- Index first: if a write fails, bootstrap can prune a dangling index
-    -- entry, but it cannot discover an unindexed authorization on retry.
-    local _, idx_err = index_add(sandbox_ip)
-    if idx_err then
-        ngx.log(ngx.ERR, "policy index_add failed for ", sandbox_ip, ": ", idx_err)
-        return nil, idx_err, 503
-    end
-    -- Memory pressure must not evict another sandbox's policy or revision fence.
+    -- Memory pressure must not evict another sandbox's policy.
     local set_ok, set_err = shared():safe_set(sandbox_ip, encoded)
     if not set_ok then return nil, "shared_dict set: " .. tostring(set_err), 503 end
     return true, nil
@@ -409,11 +344,6 @@ function _M.delete(sandbox_ip)
         return nil, "invalid sandbox_ip"
     end
     shared():delete(sandbox_ip)
-    local _, idx_err = index_remove(sandbox_ip)
-    if idx_err then
-        ngx.log(ngx.ERR, "policy index_remove failed for ", sandbox_ip, ": ", idx_err)
-        return nil, idx_err, 503
-    end
     return true, nil
 end
 
@@ -443,7 +373,7 @@ end
 -- Used by GET /admin/v1/policies and /admin/v1/dump.
 function _M.dump_all()
     local out = {}
-    for _, ip in ipairs(assert(read_index())) do
+    for _, ip in ipairs(_M.list_ips()) do
         local p, err = _M.get(ip)
         if p then
             out[ip] = p
@@ -454,9 +384,8 @@ function _M.dump_all()
     return out
 end
 
--- count() -> integer (number of policies in index)
 function _M.count()
-    return #assert(read_index())
+    return #_M.list_ips()
 end
 
 return _M

@@ -16,6 +16,8 @@ import (
 
 type fakeCubeEgressAdapter struct {
 	configured  bool
+	readyErr    error
+	readyCalls  int
 	putErr      error
 	putErrs     []error
 	getErr      error
@@ -34,6 +36,11 @@ type fakeCubeEgressAdapter struct {
 
 func (f *fakeCubeEgressAdapter) Configured() bool {
 	return f.configured
+}
+
+func (f *fakeCubeEgressAdapter) Ready(context.Context) error {
+	f.readyCalls++
+	return f.readyErr
 }
 
 func (f *fakeCubeEgressAdapter) GetPolicy(_ context.Context, _ string) (cubeegress.PolicyStatus, error) {

@@ -187,8 +187,7 @@ func (s *NetworkController) updateCubeVSTapPolicy(ifindex int, sandboxID string,
 }
 
 // replaceCubeVSTap rewrites TAP metadata and the complete desired CubeVS policy.
-// Legacy recovery uses this to avoid carrying old allow/deny/DNS residue into
-// the recovered Active sandbox.
+// Legacy recovery replaces any stale grants and steering entries.
 func (s *NetworkController) replaceCubeVSTap(ifindex int, ip net.IP, sandboxID string, cfg *CubeNetworkConfig) error {
 	opts, err := cubeVSTapRegistration(cfg)
 	if err != nil {

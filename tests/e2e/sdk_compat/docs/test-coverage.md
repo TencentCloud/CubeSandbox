@@ -113,10 +113,25 @@ These scenarios require Code Interpreter support and validate normalized `CodeRe
 - `allow_internet_access=False` blocking public TCP;
 - explicit allowlist still working when public internet is disabled;
 - denying a selected target while preserving other public access;
+- global deny overriding explicit grants while public TCP still works (requires
+  an otherwise reachable listener configured via `SDK_E2E_ALWAYS_DENIED_LINK_LOCAL_IP`
+  or `SDK_E2E_ALWAYS_DENIED_PRIVATE_IP`);
 - internal command execution without public internet;
 - restricted public URL access: missing or invalid token returns 403, while
   `e2b-traffic-access-token` and `cube-traffic-access-token` both work with the
   correct token.
+
+`cases/network/test_dns_allow.py` (`network_dns_allow`, CubeSandbox only)
+checks IPv4 resolution and HTTP Host or TLS SNI under deny-all, not just TCP
+connectivity. Exact grants reject unrelated names; `*.example.com` allows a
+subdomain but rejects the apex and unrelated names.
+
+`cases/network/test_port_scoped_allow.py` (`network_port_scoped`, both SDKs)
+checks host, port and protocol isolation for node-local TCP, UDP and ICMP under
+deny-all. Creation rejects zero addresses, invalid port/protocol combinations
+and port-scoped subnets wider than `/32`. The HTTPS case also requires
+`network_dns_allow`: matching SNI passes without MITM, another name is denied
+and another TCP port on the resolved IP stays blocked.
 
 `cases/network/test_policy_update.py` covers in-place policy replacement on a
 running sandbox (`network_dynamic_update`, CubeSandbox only):
@@ -131,7 +146,8 @@ running sandbox (`network_dynamic_update`, CubeSandbox only):
 - **leaving an established connection alone when the update still permits it** —
   the necessary counterpart, since a datapath that killed every session on any
   update would otherwise pass the case above;
-- keeping DNS working after a domain-policy update, guarding the runtime's
+- preserving a domain grant when adding an unrelated IP and keeping DNS
+  working after a domain-policy update, guarding the runtime's
   on-demand resolver TCP/UDP 53 allowance (for domain rules, subject to global
   policy). After the last domain is removed, probe the previously resolved IPv4
   address to check L4 revocation independently of DNS;
@@ -229,9 +245,13 @@ steering (`network_l7_egress` + `network_dns_allow`, CubeSandbox only):
 steering and cross-rule validation invariants
 (`network_l7_egress` + `network_l7_custom_port`, CubeSandbox only):
 
-- create-time rejection of conflicting schemes on the same sandbox port,
-  exact `0.0.0.0` rule targets and domain grants without deny-all;
-- HTTP policy enforcement on all nine ports for a single domain;
+- creation rejects conflicting schemes on one port and bare or port-scoped
+  domain grants without deny-all;
+- invalid rule identities include zero targets (`0.0.0.0:80`, `0.0.0.0/32`,
+  SNI `0.0.0.0`), IP Host without a scheme, HTTPS IP Host with a port suffix
+  (`192.0.2.7/32:443`), IP SNI for HTTPS and wildcard SNI for HTTP;
+- an unlisted `Host:port` returns HTTP 403 on every port from 8001 to 8009,
+  proving the requests reached CubeEgress;
 - overlapping HTTPS policies (`network_dynamic_update`): exact domain beats
   wildcard, longer wildcard suffix beats shorter, and wildcard beats catch-all.
   Winning domain grants use SNI passthrough without MITM and require SNI.
@@ -239,8 +259,9 @@ steering and cross-rule validation invariants
   Choose an HTTPS host with at least four labels returning 2xx or 3xx for `/`.
   The test checks an exact grant before comparing the two wildcard suffixes.
 
-`cases/network/test_template_network_merge.py` checks that creation inherits the
-template's IP grant and deny-all, while a rules-only replacement clears both.
+`cases/network/test_template_network_merge.py` checks that creation merges
+`allow_out` with the template's IP grant and inherits deny-all, while a
+rules-only replacement clears both.
 Only bare or port-scoped domains in `allow_out` require deny-all. `rules` alone
 or with IP/CIDR entries do not require or add it.
 
@@ -257,6 +278,8 @@ on the runner to generate a certificate trusted only by the probe. They need
 neither public DNS nor an external origin. Node policy must leave the
 destination to sandbox policy.
 
+- Direct TCP/UDP and ICMP probes check node access; an HTTP rule on the
+  node IP checks header injection through CubeEgress.
 - An unrelated HTTPS rule steers the port. Adding a sandbox `/32` `deny_out`
   must close the idle IP-fallback stream (EOF or reset without another request)
   and reject a new handshake. Removing the deny restores passthrough.
@@ -279,22 +302,27 @@ The same file covers an exact domain tie: `rules` wins,
 the first full match in list order applies even if a later rule has a more
 specific domain. Explicit denies and path misses cannot fall back to `allow_out`
 or default public access once rules govern the name.
-Exact and trailing-star prefix rules match the normalized URI without the query.
+It also checks header injection, the MITM issuer and HTTP 403 for an HTTPS
+Host/SNI mismatch. Exact and trailing-star prefix rules match the normalized
+URI without the query.
 Domain denial requires HTTP 403 or a TLS handshake rejection, never a local
 encoding error, DNS failure or timeout. Use a reachable, ungranted
 `SDK_E2E_DNS_ALLOW_BLOCKED_DOMAIN` (default `example.org`) to avoid mistaking
 upstream handshake failures for denial.
 
-`cases/network/test_l7_custom_port.py` sends both an IP literal and
+`cases/network/test_l7_custom_port.py` checks the HTTP default port (80) and
+rejects a port without a scheme or a subnet Host. It sends both an IP literal and
 `echo.example.test` as Host to one local HTTP server and checks the echoed Host
 and injected marker. For HTTPS it checks the MITM issuer separately, retries
 transient failures in fresh curl processes and reports each attempt on failure.
 
-Shared TCP / public-access probe helpers live in
-`framework/network_probe.py`.
+`cases/framework/test_l7_egress_retry.py` is a local `framework` test, not
+live E2E. Loopback and mocks check retry budgets (retry transport errors and
+502/504, not 403 or success), denial classification, DNS failure handling,
+scheme/port agreement between grants and probes, and per-attempt curl diagnostics.
 
 The current network suite uses configurable public TCP targets for L3/L4 egress
-checks. Cases are marked `requires_internet`; runners without stable public
+checks. Only internet-dependent cases carry `requires_internet`; runners without stable public
 egress should set `SDK_E2E_SKIP_INTERNET_TESTS=true`.
 
 ### 2.6 Templates

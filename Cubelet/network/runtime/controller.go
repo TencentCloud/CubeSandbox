@@ -37,8 +37,6 @@ type managedState struct {
 	tap *tapDevice
 	// Protected by the sandbox lock; published to the audit loop under mu.
 	policyPending bool
-	// A failed rename/fsync may have left the candidate in the success file.
-	policyStorePending bool
 
 	// legacyStatePath is process-local cleanup metadata for old network-agent JSON
 	// files. It is never persisted as a new state-file kind.
@@ -205,7 +203,7 @@ func newProductionControllerDeps(cfg Config) (networkControllerDeps, error) {
 	if cfg.EthName == "" {
 		return networkControllerDeps{}, fmt.Errorf("network runtime requires explicit eth_name from cubelet config or flag")
 	}
-	store, err := newStateStore(cfg.StateDir)
+	store, err := openStateStore(cfg.StateDir, true)
 	if err != nil {
 		return networkControllerDeps{}, err
 	}

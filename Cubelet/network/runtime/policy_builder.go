@@ -233,14 +233,14 @@ func validateMatchTargets(host, sni, scheme *string) (ipHost bool, err error) {
 		if http {
 			return false, errors.New("match.sni is not allowed with scheme=http")
 		}
-		if *sni != strings.TrimSpace(*sni) || !validProxyDomain(*sni) {
+		if *sni != "*" && !cubevs.ValidEgressDomain(*sni) {
 			return false, errors.New("match.sni must be a domain or wildcard, not an IP address")
 		}
 	}
 	if host == nil {
 		return false, nil
 	}
-	if *host == strings.TrimSpace(*host) && validProxyDomain(*host) {
+	if *host == "*" || cubevs.ValidEgressDomain(*host) {
 		return false, nil
 	}
 	ip, err := netip.ParseAddr(strings.TrimSuffix(*host, "/32"))
@@ -579,67 +579,6 @@ func defaultPortForScheme(scheme uint8) uint16 {
 	default:
 		return 0
 	}
-}
-
-// normalizeL7DomainTarget canonicalizes a DNS name or wildcard suffix for the
-// eBPF-side allow list. Dotted-decimal strings are rejected here so malformed
-// IPv4 values do not get treated as domains.
-func normalizeL7DomainTarget(raw string) (string, bool) {
-	domain := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
-	if isDottedDecimalLikeL7Target(domain) || !isValidL7DomainName(domain) {
-		return "", false
-	}
-	return domain, true
-}
-
-// isDottedDecimalLikeL7Target catches strings such as "999.1.2.3" so they are
-// not accidentally accepted as domain names after net.ParseIP rejects them.
-func isDottedDecimalLikeL7Target(target string) bool {
-	parts := strings.Split(strings.TrimSuffix(target, "."), ".")
-	if len(parts) != net.IPv4len {
-		return false
-	}
-	for _, part := range parts {
-		if part == "" {
-			return false
-		}
-		for _, ch := range part {
-			if ch < '0' || ch > '9' {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-// isValidL7DomainName validates the conservative subset supported by the
-// datapath allow list: ordinary labels plus a single leading wildcard label.
-func isValidL7DomainName(domain string) bool {
-	if domain == "" || len(domain) >= 254 {
-		return false
-	}
-	if strings.Contains(domain, "*") {
-		if strings.Count(domain, "*") != 1 || !strings.HasPrefix(domain, "*.") || len(domain) <= len("*.") {
-			return false
-		}
-		domain = domain[2:]
-	}
-	labels := strings.Split(domain, ".")
-	for _, label := range labels {
-		if label == "" || len(label) > 63 {
-			return false
-		}
-		for i, ch := range label {
-			isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
-			if !isAlphaNum && ch != '-' {
-				return false
-			}
-			if ch == '-' && (i == 0 || i == len(label)-1) {
-				return false
-			}
-		}
-	}
-	return true
 }
 
 // nonEmpty returns value unless it is empty, in which case fallback is used.

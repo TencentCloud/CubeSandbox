@@ -167,7 +167,7 @@ func TestValidateCubeNetworkConfigRuleContract(t *testing.T) {
 			assert.NotContains(t, err.Error(), "not-in-errors")
 		}
 	}
-	for _, target := range []string{"api.*.example.org:80:http", "999.1.2.3", "bad name", "example.org.."} {
+	for _, target := range []string{"api.*.example.org:80:http", "999.1.2.3", "bad name", "example.org..", "\u212a.example"} {
 		assert.ErrorContains(t, ValidateCubeNetworkConfig(&types.CubeNetworkConfig{
 			DenyOut: []string{"0.0.0.0/0"}, AllowOut: []string{target},
 		}), "invalid allow_out domain", target)

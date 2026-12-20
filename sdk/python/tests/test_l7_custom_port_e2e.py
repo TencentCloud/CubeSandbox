@@ -9,8 +9,8 @@ both requests from inside the sandbox.
 Required opt-in:
 
 - ``CUBE_E2E=1`` or pytest ``--run-e2e``
-- For the HTTP inject case only, ``CUBE_L7_E2E_HTTP_TARGET_HOST``: an address reachable from sandboxes
-  that is not CubeVS's node-IP fast path (a Docker bridge gateway is suitable)
+- For the HTTP inject case only, ``CUBE_L7_E2E_HTTP_TARGET_HOST``: an address
+  of the echo server reachable from sandboxes (e.g. a Docker bridge gateway)
 - ``CUBE_TEMPLATE_ID`` or pytest ``--cube-template-id``
 
 Optional:

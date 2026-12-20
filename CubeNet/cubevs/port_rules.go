@@ -128,10 +128,10 @@ func ParseAllowOutDomainTarget(raw string) (domain string, port uint16, scheme u
 	if strings.Contains(target, "/") {
 		return "", 0, L7SchemeNone, false, fmt.Errorf("invalid allow_out CIDR target: %s", target) //nolint:err113
 	}
-	if net.ParseIP(target) != nil || isDottedDecimalLikeTarget(target) {
+	if net.ParseIP(target) != nil {
 		return "", 0, L7SchemeNone, false, fmt.Errorf("unsupported allow_out IP target: %s", target) //nolint:err113
 	}
-	if !isDNSAllowTarget(target) {
+	if !ValidEgressDomain(target) {
 		return "", 0, L7SchemeNone, false, fmt.Errorf("invalid allow_out domain target: %s", target) //nolint:err113
 	}
 	return normalizeDomainName(target), 0, L7SchemeNone, true, nil
@@ -160,19 +160,14 @@ func parseScopedAllowOutTarget(target string) (*portTarget, *domainPortTarget, e
 
 	isIP := false
 	var ipVal uint32
-	switch {
-	case net.ParseIP(host) != nil:
+	if net.ParseIP(host) != nil {
 		key, err := parseAllowCIDR(host)
 		if err != nil {
 			return nil, nil, err
 		}
 		isIP = true
 		ipVal = key.IP
-	case isDottedDecimalLikeTarget(host):
-		return nil, nil, fmt.Errorf("unsupported allow_out IP target: %s", target) //nolint:err113
-	case isDNSAllowTarget(host):
-		isIP = false
-	default:
+	} else if !ValidEgressDomain(host) {
 		return nil, nil, fmt.Errorf("invalid allow_out domain target: %s", target) //nolint:err113
 	}
 

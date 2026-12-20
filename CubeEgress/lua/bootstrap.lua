@@ -6,9 +6,8 @@
 --      without an external admin server; production deployment MUST
 --      set it.)
 --   2. HTTP GET <url> with timeout + 3 retries (exponential backoff).
---   3. Parse JSON body { "policies": {...} }.  A top-level "secrets"
---      key (legacy) triggers a WARN and is dropped — values must be
---      embedded in the per-rule inject[].secret field instead.
+--   3. Parse JSON body { "policies": {...} } with credentials inline
+--      in each rule's action.inject[].secret.
 --   4. Bulk-load policies, isolating invalid rules as deny-only. Mark ready.
 --   5. Keep the data plane closed on failure and retry with bounded backoff.
 --
@@ -129,12 +128,7 @@ function _M._apply(obj)
 
     -- A previous failed attempt may have loaded a sandbox since removed
     -- from Cubelet. Never make that partial snapshot visible on retry.
-    local ips, index_err = policy.list_ips()
-    if not ips then
-        ngx.log(ngx.ERR, "[bootstrap] failed to read policy index: ", index_err)
-        return false
-    end
-    for _, ip in ipairs(ips) do
+    for _, ip in ipairs(policy.list_ips()) do
         if obj.policies[ip] == nil then
             local old, err = policy.get(ip)
             if err then

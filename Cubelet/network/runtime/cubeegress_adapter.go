@@ -22,6 +22,7 @@ import (
 // deterministic failures in unit tests without spinning up an httptest server.
 type CubeEgressAdapter interface {
 	Configured() bool
+	Ready(ctx context.Context) error
 	PutPolicy(ctx context.Context, sandboxIP string, sandboxID cubeegress.SandboxID, in *cubeegress.PolicyInput) error
 	GetPolicy(ctx context.Context, sandboxIP string) (cubeegress.PolicyStatus, error)
 	DeletePolicy(ctx context.Context, sandboxIP string, version cubeegress.PolicyVersion) error
@@ -144,6 +145,10 @@ func toActionInput(a *EgressRuleAction) *cubeegress.ActionInput {
 // pushEgressForState confirms the desired version on both proxy paths before
 // a sandbox can be activated or its updated CubeVS policy can be installed.
 func (s *NetworkController) pushEgressForState(ctx context.Context, state *managedState) error {
+	return s.syncEgressForState(ctx, state, egressCreatePushRetryDelays)
+}
+
+func (s *NetworkController) syncEgressForState(ctx context.Context, state *managedState, retryDelays []time.Duration) error {
 	in, err := toEgressInput(state.effectivePolicy())
 	if err != nil {
 		return err
@@ -158,7 +163,7 @@ func (s *NetworkController) pushEgressForState(ctx context.Context, state *manag
 		return s.deleteEgressForState(ctx, &state.persistedState)
 	}
 	in.Revision = state.PolicyRevision
-	return s.putEgressPolicy(ctx, state, in)
+	return s.putEgressPolicy(ctx, state, in, retryDelays)
 }
 
 // A missing or older replica is repairable. A conflicting owner, newer
@@ -184,10 +189,15 @@ func (s *NetworkController) checkEgressVersion(ctx context.Context, ip string, w
 
 // Re-read after ambiguous failures: an HTTP error can mean one or both
 // subsystems committed. Retry the same revision within this delivery attempt.
-func (s *NetworkController) putEgressPolicy(ctx context.Context, state *managedState, in *cubeegress.PolicyInput) error {
+func (s *NetworkController) putEgressPolicy(ctx context.Context, state *managedState, in *cubeegress.PolicyInput, retryDelays []time.Duration) error {
 	want := in.Version(state.SandboxID)
-	attempts := len(egressCreatePushRetryDelays) + 1
+	attempts := len(retryDelays) + 1
 	ok, err := s.checkEgressVersion(ctx, state.SandboxIP, want)
+	// A failed initial read has no write to verify. Background reconciliation
+	// retries on the next tick, but still reads back any actual PUT below.
+	if err != nil && len(retryDelays) == 0 {
+		return err
+	}
 	for attempt := 1; attempt <= attempts; attempt++ {
 		if ok || cubeegress.IsPermanent(err) {
 			return err
@@ -222,7 +232,7 @@ func (s *NetworkController) putEgressPolicy(ctx context.Context, state *managedS
 		if attempt == attempts {
 			return failure
 		}
-		delay := egressCreatePushRetryDelays[attempt-1]
+		delay := retryDelays[attempt-1]
 		CubeLog.WithContext(ctx).Warnf(
 			"network runtime push egress policy failed, retrying: sandbox_id=%s sandbox_ip=%s attempt=%d/%d delay=%s err=%v",
 			state.SandboxID, state.SandboxIP, attempt, attempts, delay, failure,
