@@ -16,7 +16,7 @@ use ttrpc::context;
 use crate::log::Log;
 use crate::{errf, infof};
 
-const EXIT_CODE_255: u32 = 255;
+pub(crate) const EXIT_CODE_255: u32 = 255;
 
 #[derive(Clone, PartialEq, Default, Debug)]
 pub enum TaskState {

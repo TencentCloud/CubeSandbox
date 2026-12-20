@@ -180,7 +180,7 @@ items, _ = Sandbox.list_snapshots(sandbox_id=sb.sandbox_id)
 
 `list_snapshots()` returns `(list[SnapshotInfo], next_token)`. Pass `next_token` back to retrieve subsequent pages; `None` means no more pages.
 
-For the REST API, use `GET /snapshots?backend=xfs` to filter before pagination. Valid backends are `xfs`, `cubestor`, `jfs` and `s3` (deprecated). Historical snapshots without a recorded backend match `xfs`. A blank filter lists all backends; an unknown value returns HTTP 400.
+For the REST API, use `GET /snapshots?backend=xfs` to filter before pagination. Valid backends are `xfs`, `jfs` and `cubestor`. Historical snapshots without a recorded backend match `xfs`. A blank filter lists all backends. An unsupported value returns HTTP 400.
 
 Keep the same filters when passing the `x-next-token` response header as `nextToken` on the next request.
 

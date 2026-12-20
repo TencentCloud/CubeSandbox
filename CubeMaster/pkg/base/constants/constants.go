@@ -98,23 +98,16 @@ const (
 	// CubeAnnotationRuntimeRestoreSnapshotID is the memory image the VM was
 	// last restored from. User Create must not set it.
 	CubeAnnotationRuntimeRestoreSnapshotID         = "cube.master.runtime.restore.snapshot.id"
+	CubeAnnotationRuntimeRestoreSnapshotGen        = "cube.master.runtime.restore.snapshot.gen"
 	CubeAnnotationRuntimeRestoreSnapshotAttachedAt = "cube.master.runtime.restore.snapshot.attached_at"
 	// CubeAnnotationStorageBackend is the CoW backend Master passes to Cubelet
-	// on Pause / Commit (xfs｜s3). Empty means xfs.
+	// on Pause / Commit (xfs|jfs|cubestor). Empty means xfs.
 	CubeAnnotationStorageBackend = "cube.master.storage.backend"
-	// CubeAnnotationSnapshotRemoteUUIDs is the JSON blob of remote
-	// volume uuids (rootfs/memory/metadata) for cubecow_import_lvol.
-	CubeAnnotationSnapshotRemoteUUIDs = "cube.master.snapshot.remote_uuids"
 	// CubeAnnotationSnapshotAllowNonLocal lets the scheduler pick a node that
-	// does not already hold a local replica. Set on S3 remote_ready cross-node
-	// from-snapshot Create. Value is the literal "true". This is an input to
-	// placement; the outcome is CubeAnnotationSnapshotCrossNode.
+	// does not already hold a local replica. Set on a shared-remote-ready
+	// cross-node from-snapshot Create. Value is the literal "true". This is an
+	// input to placement.
 	CubeAnnotationSnapshotAllowNonLocal = "cube.master.snapshot.allow_nonlocal"
-	// CubeAnnotationSnapshotCrossNode tells Cubelet that placement did land
-	// this restore off the package's node, so the package has to be imported
-	// from S3 before it can be used. Value is the literal "true". Only Master
-	// knows this, and it is a fact about the chosen node, not a permission.
-	CubeAnnotationSnapshotCrossNode = "cube.master.snapshot.cross_node"
 	// CubeAnnotationPauseKeepTombstone is used by Cubelet's in-process Destroy
 	// after PauseToSnapshot (Master no longer issues a separate Destroy RPC).
 	CubeAnnotationPauseKeepTombstone = "cube.pause.keep_tombstone"
@@ -132,6 +125,9 @@ const (
 	CubeAnnotationRootfsArtifactDirectURL   = "cube.master.rootfs.artifact.direct_url"
 	CubeAnnotationRootfsArtifactSHA256      = "cube.master.rootfs.artifact.sha256"
 	CubeAnnotationRootfsArtifactSizeBytes   = "cube.master.rootfs.artifact.size_bytes"
+	CubeAnnotationRootfsImageVolume         = "cube.master.rootfs.image.volume"
+	CubeAnnotationRootfsImageDeactivateOnly = "cube.master.rootfs.image.deactivate_only"
+	DestroyImageCubestorNotConfiguredMsg    = "cubestor_not_configured"
 	CubeAnnotationWritableLayerSize         = "cube.master.rootfs.writable_layer_size"
 	CubeAnnotationTemplateSpecFingerprint   = "cube.master.template.spec_fingerprint"
 	// CubeAnnotationCreateTimeEnvVars stores the serialized create-time env map

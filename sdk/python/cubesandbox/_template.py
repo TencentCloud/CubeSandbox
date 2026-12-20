@@ -5,7 +5,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Dict
-import warnings
 
 import requests
 
@@ -43,6 +42,7 @@ class TemplateBuild:
     created_at: str = ""
     finished_at: str = ""
     logs: list[str] = field(default_factory=list)
+    diagnostics: dict[str, Any] | None = None
 
     @classmethod
     def from_dict(cls, data: dict) -> "TemplateBuild":
@@ -57,6 +57,7 @@ class TemplateBuild:
             created_at=data.get("createdAt") or data.get("created_at", ""),
             finished_at=data.get("finishedAt") or data.get("finished_at", ""),
             logs=data.get("logs") or [],
+            diagnostics=data.get("diagnostics"),
         )
 
     @property
@@ -242,6 +243,7 @@ class Template:
         command: list[str] | None = None,
         args: list[str] | None = None,
         dns: list[str] | None = None,
+        hosts: list[dict[str, Any]] | None = None,
         allow_out: list[str] | None = None,
         deny_out: list[str] | None = None,
         enable_ivshmem: bool | None = None,
@@ -289,12 +291,16 @@ class Template:
             command: Override container ENTRYPOINT.
             args: Override container CMD args.
             dns: Container DNS nameservers.
+            hosts: Extra ``/etc/hosts`` entries for sandboxes created from this
+                template. Each item is ``{"ip": "10.0.0.8", "hostnames":
+                ["registry.internal"]}``. Cubelet writes them at start; they
+                are not stored in the image.
             allow_out: Allowed outbound targets for CubeVS egress policy: IPv4
                 addresses/CIDRs, domains, or port-scoped entries such as
                 ``"203.0.113.10:993:tcp"`` / ``"example.com:icmp"``.
             deny_out: Denied outbound CIDRs for CubeVS egress policy.
             enable_ivshmem: Whether the template build sandbox should boot with ivshmem enabled.
-            backend: CoW backend for this template (``"xfs"`` | ``"jfs"`` | ``"s3"``; ``"s3"`` is deprecated and scheduled for removal in v1.0.0, use ``"jfs"``). Omitted keeps ``xfs``.
+            backend: CoW backend for this template (``"xfs"`` | ``"jfs"`` | ``"cubestor"``). Omitted keeps ``xfs``.
             user: Container user for the template build and later sandboxes.
                 ``uid``, ``uid:gid``, ``username``, or ``username:gid``. The group
                 must be numeric. Omitted keeps the default root user.
@@ -361,6 +367,8 @@ class Template:
             payload["args"] = args
         if dns is not None:
             payload["dns"] = dns
+        if hosts is not None:
+            payload["hosts"] = hosts
         if allow_out is not None:
             payload["allowOut"] = allow_out
         if deny_out is not None:
@@ -368,12 +376,6 @@ class Template:
         if enable_ivshmem is not None:
             payload["enableIvshmem"] = enable_ivshmem
         if backend is not None:
-            if isinstance(backend, str) and backend.strip().lower() == "s3":
-                warnings.warn(
-                    "backend='s3' (CubeS3lvol) is deprecated as of v0.9.0 and scheduled for removal in v1.0.0; migrate to backend='jfs'.",
-                    DeprecationWarning,
-                    stacklevel=2,
-                )
             payload["backend"] = backend
         if user is not None:
             payload["user"] = user
@@ -437,13 +439,20 @@ class Template:
         template_id: str,
         build_id: str,
         *,
+        since: int | None = None,
+        limit: int | None = None,
+        component: str | None = None,
+        level: str | None = None,
+        node: str | None = None,
         config: Config | None = None,
     ) -> dict:
-        """GET /templates/:templateID/builds/:buildID/logs."""
+        """Read one page of build events. Pass nextCursor as since to resume."""
         cfg = config or Config()
+        filters = dict(since=since, limit=limit, component=component, level=level, node=node)
         s = requests.Session()
         resp = s.get(
             f"{cfg.api_url}/templates/{template_id}/builds/{build_id}/logs",
+            params={k: v for k, v in filters.items() if v is not None},
             headers=_auth_headers(cfg),
             timeout=cfg.request_timeout,
         )

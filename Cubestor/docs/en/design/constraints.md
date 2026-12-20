@@ -4,9 +4,9 @@ This document collects the operating assumptions, boundaries, and explicitly uns
 
 ## Platform and network boundaries
 
-- **Linux only (`x86_64` / `aarch64`)**: Cubestor calls Linux-specific APIs directly (`epoll`, `eventfd`, `timerfd`, `pipe2`, `fallocate`, `flock`, and kernel NBD / NVMe-oF TCP). macOS, BSD, and Windows are not supported.
-- **Data-plane frontends accept TCP loopback only**: `cubestord` NBD and NVMe/TCP listeners enforce `is_loopback()` (`127.0.0.1` / `::1`). **Unix domain sockets and non-loopback addresses are not supported on the data plane.**
-- **Control channel is local only**: `control-socket` (which answers `cubestorcli stats` only) accepts a local Unix path or loopback TCP and is not intended for remote access.
+- **Linux only (`x86_64` / `aarch64`)**: Cubestor calls Linux-specific APIs directly (`epoll`, `io_uring`, `eventfd`, `timerfd`, `pipe2`, `fallocate`, `flock`, and kernel NBD / NVMe-oF TCP / `ublk_drv`). `--frontend ublk` requires Linux >= 6.6 with `ublk_drv` loaded and `CAP_SYS_ADMIN`. macOS, BSD, and Windows are not supported.
+- **Frontend listeners accept TCP loopback only**: `cubestord` NBD, NVMe/TCP, and ublk control listeners enforce `is_loopback()` (`127.0.0.1` / `::1`). **Unix domain sockets and non-loopback addresses are not supported on frontend listeners.**
+- **Control channel is local only**: the daemon control socket (serving `cubestorcli stats`, `perf`, and online local-flag updates) accepts only a local Unix path (mode `0600`, default `/run/cubestor/control/<ip>-<port>.ctl` for root or `$XDG_RUNTIME_DIR`/`$TMPDIR` for non-root) or loopback TCP and is not intended for remote access; mutating commands (`SET_LOCAL_FLAGS`) are accepted on Unix control sockets only.
 - **No built-in network auth or TLS**: the data plane relies on loopback isolation; `shared-fs-grpc` has no built-in authentication or TLS and restricts `--listen` to loopback addresses by default (binding a non-loopback address inside a trusted isolated network requires explicitly passing `--allow-non-loopback`).
 
 ## Volume lifecycle and write concurrency

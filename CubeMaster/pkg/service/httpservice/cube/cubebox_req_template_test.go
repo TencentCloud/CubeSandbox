@@ -84,10 +84,6 @@ func cubeBoxReqTemplateFromConfig(t *testing.T, path string) string {
 // network the template meant to block. This test deserializes the exact template
 // shipped in every config via the production unmarshal path and asserts the
 // network config is populated.
-//
-// Keep this in sync with the TKE deployer's cube_box_req_template in
-// deploy/one-click/terraform/tencentcloud/tke-addons.tf (guarded statically by
-// deploy/one-click/tests/test_package_layout.sh).
 func TestShippedCubeBoxReqTemplateDeserializesCubeNetworkConfig(t *testing.T) {
 	// The full RFC1918 / CGNAT blocks that every shipped config denies. The
 	// 192.168.x private block is asserted separately by prefix: its mask

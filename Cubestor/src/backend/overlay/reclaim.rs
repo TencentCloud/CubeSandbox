@@ -34,7 +34,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::format::{
     valid_export_name, volume_image_len, CubestorInfo, CUBESTOR_G_F_FULL, CUBESTOR_G_F_JOURNAL,
-    CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_SYNC_SYNCED,
+    CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE,
+    CUBESTOR_SYNC_SYNCED,
 };
 use super::shared::{read_volume_header, DirectoryShared, SharedStore};
 use crate::io_util::{fstat_fd, fsync_dir, lock_file_try, open_path, openat_fd, read_header};
@@ -207,7 +208,32 @@ fn statvfs(path: &Path) -> io::Result<libc::statvfs> {
 #[derive(Clone, Debug)]
 pub enum ReclaimError {
     Busy(String),
+    Errno { errno: i32, message: String },
     Message(String),
+}
+
+impl ReclaimError {
+    pub fn errno(&self) -> i32 {
+        match self {
+            Self::Busy(_) => libc::EBUSY,
+            Self::Errno { errno, .. } if *errno > 0 => *errno,
+            Self::Errno { .. } | Self::Message(_) => libc::EIO,
+        }
+    }
+
+    fn with_errno(errno: i32, message: impl Into<String>) -> Self {
+        Self::Errno {
+            errno: if errno > 0 { errno } else { libc::EIO },
+            message: message.into(),
+        }
+    }
+
+    fn from_io(prefix: impl std::fmt::Display, error: io::Error) -> Self {
+        Self::with_errno(
+            error.raw_os_error().unwrap_or(libc::EIO),
+            format!("{prefix}: {error}"),
+        )
+    }
 }
 
 impl std::fmt::Display for ReclaimError {
@@ -220,7 +246,7 @@ impl std::fmt::Display for ReclaimError {
                     write!(f, "reclaim is already running ({holder})")
                 }
             }
-            Self::Message(message) => write!(f, "{message}"),
+            Self::Errno { message, .. } | Self::Message(message) => write!(f, "{message}"),
         }
     }
 }
@@ -229,13 +255,13 @@ impl std::error::Error for ReclaimError {}
 
 impl From<String> for ReclaimError {
     fn from(message: String) -> Self {
-        Self::Message(message)
+        Self::with_errno(libc::EINVAL, message)
     }
 }
 
 impl From<io::Error> for ReclaimError {
     fn from(error: io::Error) -> Self {
-        Self::Message(error.to_string())
+        Self::with_errno(error.raw_os_error().unwrap_or(libc::EIO), error.to_string())
     }
 }
 
@@ -323,7 +349,7 @@ impl ReclaimLock {
             libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
             0o600,
         )
-        .map_err(|error| ReclaimError::Message(format!("open {}: {error}", path.display())))?;
+        .map_err(|error| ReclaimError::from_io(format!("open {}", path.display()), error))?;
         match lock_file_try(fd.as_raw_fd()) {
             Ok(true) => {}
             Ok(false) => {
@@ -334,10 +360,10 @@ impl ReclaimLock {
                 return Err(ReclaimError::Busy(holder));
             }
             Err(error) => {
-                return Err(ReclaimError::Message(format!(
-                    "lock {}: {error}",
-                    path.display()
-                )));
+                return Err(ReclaimError::from_io(
+                    format!("lock {}", path.display()),
+                    error,
+                ));
             }
         }
         let started = SystemTime::now()
@@ -702,6 +728,13 @@ fn shared_state(shared: &DirectoryShared, name: &str, shared_dir: &Path) -> Shar
     }
 }
 
+#[inline]
+fn local_reclaimable(info: &CubestorInfo) -> bool {
+    info.sync_state == CUBESTOR_SYNC_SYNCED
+        || ((info.local_flags & CUBESTOR_L_F_RECLAIMABLE) != 0
+            && (info.local_flags & CUBESTOR_L_F_READONLY) != 0)
+}
+
 fn build_candidates(
     records: &[LocalRecord],
     ranks: &HashMap<String, FollowRank>,
@@ -725,12 +758,17 @@ fn build_candidates(
             SharedState::Present { info, file_len } => {
                 if max_level < 2
                     || info.global_flags & CUBESTOR_G_F_FULL == 0
-                    || record.info.sync_state != CUBESTOR_SYNC_SYNCED
+                    || !local_reclaimable(&record.info)
                     || !compatible(&record.info, &info, file_len)
                 {
                     continue;
                 }
-                ("synced", 2)
+                let reason = if record.info.sync_state == CUBESTOR_SYNC_SYNCED {
+                    "synced"
+                } else {
+                    "reclaimable"
+                };
+                (reason, 2)
             }
             SharedState::Unavailable(_) => continue,
         };
@@ -859,9 +897,9 @@ fn validate_candidate(
             info: shared,
             file_len,
         } => {
-            if candidate.reason != "synced"
+            if candidate.target_level != 2
                 || shared.global_flags & CUBESTOR_G_F_FULL == 0
-                || info.sync_state != CUBESTOR_SYNC_SYNCED
+                || !local_reclaimable(&info)
                 || !compatible(&info, &shared, file_len)
             {
                 return Err("changed");
@@ -896,16 +934,19 @@ pub fn run_reclaim(
             .into());
     }
     let local_dir = fs::canonicalize(request.local_dir).map_err(|error| {
-        ReclaimError::Message(format!("stat {}: {error}", request.local_dir.display()))
+        ReclaimError::from_io(format!("stat {}", request.local_dir.display()), error)
     })?;
     if !local_dir.is_dir() {
-        return Err("local-dir must be a directory".to_string().into());
+        return Err(ReclaimError::with_errno(
+            libc::ENOTDIR,
+            "local-dir must be a directory",
+        ));
     }
     let mut shared_dir_owned = None;
     let mut directory = None;
     if request.shared_store.is_none() {
         let shared_dir = fs::canonicalize(request.shared_dir).map_err(|error| {
-            ReclaimError::Message(format!("stat {}: {error}", request.shared_dir.display()))
+            ReclaimError::from_io(format!("stat {}", request.shared_dir.display()), error)
         })?;
         if local_dir == shared_dir {
             return Err("local-dir and shared-dir must be different directories"
@@ -913,10 +954,16 @@ pub fn run_reclaim(
                 .into());
         }
         if !shared_dir.is_dir() {
-            return Err("shared-dir must be a directory".to_string().into());
+            return Err(ReclaimError::with_errno(
+                libc::ENOTDIR,
+                "shared-dir must be a directory",
+            ));
         }
         directory = Some(DirectoryShared::open(&shared_dir).map_err(|error| {
-            ReclaimError::Message(format!("open {}: {}", shared_dir.display(), error.message))
+            ReclaimError::with_errno(
+                error.errno,
+                format!("open {}: {}", shared_dir.display(), error.message),
+            )
         })?);
         shared_dir_owned = Some(shared_dir);
     }
@@ -927,7 +974,7 @@ pub fn run_reclaim(
         libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
         0,
     )
-    .map_err(|error| ReclaimError::Message(format!("open {}: {error}", local_dir.display())))?;
+    .map_err(|error| ReclaimError::from_io(format!("open {}", local_dir.display()), error))?;
     let shared = if let Some(store) = request.shared_store {
         SharedView::Store(store)
     } else {
@@ -1667,6 +1714,147 @@ mod tests {
         assert!(dirs.local.join("fallback").exists());
         assert!(dirs.local.join("unsynced").exists());
         assert!(dirs.local.join("notfull").exists());
+    }
+
+    #[test]
+    fn reclaim_flag_enables_level_two_without_sync_state_and_respects_safety() {
+        let dirs = TestDirs::new("reclaim-flag");
+
+        // 1. Prepared image-like volume: UNSYNCED + RECLAIMABLE + READONLY + FULL shared (priority 40).
+        write_image(
+            &dirs.shared,
+            "imgvol",
+            "",
+            40,
+            1,
+            CUBESTOR_G_F_FULL,
+            0,
+            false,
+        );
+        write_image(
+            &dirs.local,
+            "imgvol",
+            "",
+            40,
+            0,
+            0,
+            CUBESTOR_L_F_RECLAIMABLE | CUBESTOR_L_F_READONLY,
+            true,
+        );
+
+        // 2. Legacy SYNCED volume without RECLAIMABLE flag (priority 30): must still be
+        // reclaimed and evicted before priority-40 image.
+        write_synced_pair(&dirs, "tplvol", 30);
+
+        // 3. UNSYNCED + RECLAIMABLE + READONLY + FALLBACK: must NOT be reclaimed.
+        write_image(
+            &dirs.shared,
+            "reclaim-fb",
+            "",
+            0,
+            1,
+            CUBESTOR_G_F_FULL,
+            0,
+            false,
+        );
+        write_image(
+            &dirs.local,
+            "reclaim-fb",
+            "",
+            0,
+            0,
+            0,
+            CUBESTOR_L_F_RECLAIMABLE | CUBESTOR_L_F_READONLY | CUBESTOR_L_F_FALLBACK,
+            true,
+        );
+
+        // 4. UNSYNCED + RECLAIMABLE + READONLY + non-FULL shared: must NOT be reclaimed.
+        write_image(&dirs.shared, "reclaim-notfull", "", 0, 0, 0, 0, false);
+        write_image(
+            &dirs.local,
+            "reclaim-notfull",
+            "",
+            0,
+            0,
+            0,
+            CUBESTOR_L_F_RECLAIMABLE | CUBESTOR_L_F_READONLY,
+            true,
+        );
+
+        // 5. UNSYNCED + RECLAIMABLE without READONLY (writable): must NOT be reclaimed.
+        write_image(
+            &dirs.shared,
+            "reclaim-writable",
+            "",
+            0,
+            1,
+            CUBESTOR_G_F_FULL,
+            0,
+            false,
+        );
+        write_image(
+            &dirs.local,
+            "reclaim-writable",
+            "",
+            0,
+            0,
+            0,
+            CUBESTOR_L_F_RECLAIMABLE,
+            true,
+        );
+
+        // 6. UNSYNCED + READONLY without RECLAIMABLE (pinned read-only): must NOT be reclaimed.
+        write_image(
+            &dirs.shared,
+            "readonly-pinned",
+            "",
+            0,
+            1,
+            CUBESTOR_G_F_FULL,
+            0,
+            false,
+        );
+        write_image(
+            &dirs.local,
+            "readonly-pinned",
+            "",
+            0,
+            0,
+            0,
+            CUBESTOR_L_F_READONLY,
+            true,
+        );
+
+        // 7. Plain UNSYNCED without flags: must NOT be reclaimed.
+        write_image(
+            &dirs.shared,
+            "plain-unsynced",
+            "",
+            0,
+            1,
+            CUBESTOR_G_F_FULL,
+            0,
+            false,
+        );
+        write_image(&dirs.local, "plain-unsynced", "", 0, 0, 0, 0, true);
+
+        let (report, events) = run(&dirs, 2, false, u64::MAX / 4, u64::MAX / 2);
+        assert_eq!(report.deleted, 2, "{events:?}");
+        assert!(!dirs.local.join("tplvol").exists());
+        assert!(!dirs.local.join("imgvol").exists());
+        assert!(dirs.local.join("reclaim-fb").exists());
+        assert!(dirs.local.join("reclaim-notfull").exists());
+        assert!(dirs.local.join("reclaim-writable").exists());
+        assert!(dirs.local.join("readonly-pinned").exists());
+        assert!(dirs.local.join("plain-unsynced").exists());
+
+        let deletes: Vec<&String> = events
+            .iter()
+            .filter(|line| line.contains("action=delete"))
+            .collect();
+        assert_eq!(deletes.len(), 2, "{events:?}");
+        assert!(deletes[0].contains("name=tplvol") && deletes[0].contains("reason=synced"));
+        assert!(deletes[1].contains("name=imgvol") && deletes[1].contains("reason=reclaimable"));
     }
 
     #[test]

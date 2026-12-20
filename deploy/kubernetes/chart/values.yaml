@@ -114,11 +114,6 @@ images:
     tag: v0.9.0
     pullPolicy: IfNotPresent
 
-  cubeS3lvol:
-    repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-s3lvol
-    tag: v0.9.0
-    pullPolicy: IfNotPresent
-
   # Cubestor data-plane daemon (cubestord) and CLI (cubestorcli) image used by
   # the per-node Cubestor StatefulSet.
   cubestord:
@@ -130,6 +125,12 @@ images:
   juicefs:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs
     tag: ce-v1.4.2
+    pullPolicy: IfNotPresent
+
+  # JuiceFS volume controller (derived from images.juicefs + gRPC bridge).
+  volumeJuicefsController:
+    repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-volume-juicefs-controller
+    tag: v0.9.0
     pullPolicy: IfNotPresent
 
   webui:
@@ -246,6 +247,11 @@ externalControlPlane:
 controlPlane:
   enabled: true
   namespaceScoped: true
+  # Emit control-plane business logs to stdout/stderr for `kubectl logs` and
+  # CRI log collection; set to false to restore local file logging.
+  logs:
+    console:
+      enabled: true
   # Native Deployment rolling strategy for stateless control-plane workloads
   # (api, webui, proxy, cubemastercli, cube-ops). Do not
   # apply maxSurge > 0 to cube-master when it mounts a ReadWriteOnce PVC.
@@ -823,8 +829,12 @@ nodeRollout:
       limits: {cpu: 200m, memory: 256Mi}
 
 cubeNode:
-  # Operator-owned IPv4 CIDRs, all ports. Empty preserves existing policy.
-  # Restart Cubelet after changes; sandbox callers cannot modify this list.
+  # Node-local allowlist written to common.operator_allow_out in
+  # Cubelet/dynamicconf/conf.yaml and layered into every sandbox's allow_out_v3.
+  # Accepts IPv4 CIDRs (e.g. "10.200.0.0/24") and port-scoped IPv4 targets
+  # ("<ip>[/32]:<port>:tcp|udp", "<ip>[/32]:icmp"). Preserves CubeEgress L7
+  # precedence and does NOT override global_deny_out.
+  # Keep the desired list in your upgrade values; [] clears it.
   operatorAllowOut: []
   enabled: true
   podAnnotations:
@@ -1117,15 +1127,17 @@ cubeProxy:
   # Empty: generate once and persist in the release Secret. Separate from the
   # proxy wake token. An explicit change on upgrade rolls Master and Proxy.
   adminToken: ""
-  # Prometheus request metrics (opt-in). Serves GET /metrics when enabled.
+  # Prometheus request metrics (enabled by default). Serves GET /metrics.
   metrics:
-    enabled: false
-    # Listener bind address. Default loopback is Pod-local; set a Prometheus-
-    # reachable address (e.g. "0.0.0.0:18082"). Ignored when enabled is false.
-    listen: "127.0.0.1:18082"
+    enabled: true
+    # Listener bind address. Non-loopback default lets component-otelcol scrape
+    # across Pods on the cluster network. Ignored when enabled is false.
+    listen: "0.0.0.0:18082"
   # Sandbox data-plane tracing via OTLP/HTTP JSON (opt-in).
   tracing:
-    # Set a plain HTTP OTLP/JSON URL to enable. Leave empty to disable.
+    # Explicit plain HTTP OTLP/JSON URL overrides observability.traces.enabled.
+    # When empty, follows observability.enabled + observability.traces.enabled
+    # (auto-wired to component-otelcol :4318/v1/traces); otherwise disabled.
     # Example: http://otel-collector.monitoring.svc.cluster.local:4318/v1/traces.
     endpoint: ""
     serviceName: cube-proxy
@@ -1242,74 +1254,6 @@ cubeEgress:
     limits:
       memory: "128Mi"
 
-# DEPRECATED (since v0.9.0, scheduled for removal in v1.0.0):
-# cubeS3lvol (backend=s3) is deprecated. For cross-node snapshots and
-# pause/resume, use the JuiceFS backend (cubeJuiceFS.enabled=true, backend=jfs).
-# S3 Volume plugins (volumeS3) and S3-backed template artifacts
-# (controlPlane.artifactStore.s3Backed) are unaffected.
-#
-# Optional CubeS3lvol NVMe/TCP target sidecar (S3-backed cross-node snapshots)
-# in the cube-node Big Pod. Off by default, same as one-click. Enabling it
-# recreates the Big Pod and adds ~2 CPU
-# + 23 GiB RAM plus a ~512 GiB sparse WAL per compute node; x86_64 needs AVX2.
-# The 23 GiB request is 16 GiB tgtMemMB, the default 1 GiB RAM cache, a 4 GiB
-# process-shared write-back ring, and process overhead.
-cubeS3lvol:
-  enabled: false
-  # Optional cluster-wide pin. Empty: the sidecar hashes the full Kubernetes
-  # node name (spec.nodeName) to rcow-<8hex>. Do not set this on a multi-node
-  # cluster — every node would share one S3 prefix.
-  lvsName: ""
-  socketPath: /var/run/s3lvol/s3lvol.sock
-  # Empty: last two CPUs from Cpus_allowed_list (keeps CPU0 free when the
-  # set is 0..N-1). Set a hex mask when the container is pinned to isolated cores.
-  cpuMask: ""
-  tgtMemMB: 16384
-  # Whole-object RAM cache slots per lvstore. With 1 MiB chunks, 1024 is
-  # 1 GiB of resident memory; set 0 to keep only the disk cache.
-  cacheHotBufs: 1024
-  # The write-back ring defaults to 4 GiB per lvstore. The sidecar verifies
-  # that its host-backed /dev/shm mount is tmpfs and has enough free space.
-  journalMB: 1024
-  walMB: 32768
-  cacheMB: 490496
-  listenAddr: "127.0.0.1"
-  listenPort: 4420
-  # rcow_stop needs disconnect + unload; Big Pod default 30s is too short.
-  terminationGracePeriodSeconds: 180
-  s3:
-    # Existing Secret must contain key s3.cfg (s3lvol format, not volume-s3.conf).
-    existingSecret: ""
-    secretName: ""
-    # Explicit override; otherwise chart MinIO or volumeS3 is reused.
-    endpoint: ""
-    accessKeyId: ""
-    secretAccessKey: ""
-    bucket: cube-s3lvol
-    region: ""
-    # Default: true only when filling from chart MinIO; external path-style
-    # endpoints must set pathStyle: true.
-    # pathStyle: true
-  probes:
-    startup:
-      enabled: true
-      # Probe RPC uses --timeout 5; kubelet default timeoutSeconds is 1.
-      timeoutSeconds: 8
-      periodSeconds: 10
-      failureThreshold: 30
-    readiness:
-      enabled: true
-      timeoutSeconds: 8
-      initialDelaySeconds: 5
-      periodSeconds: 10
-      failureThreshold: 12
-  resources:
-    requests:
-      cpu: "2"
-      memory: "23Gi"
-    limits:
-      memory: "24Gi"
-
 # Optional shared JuiceFS CoW backend for cross-node templates, snapshots, and
 # pause/resume. The chart formats the volume idempotently and mounts the same
 # filesystem on every Cube compute node. Off by default.
@@ -1407,7 +1351,7 @@ cubeCubestor:
   cacheDir: ""
   cacheSizeMB: 102400
   # Host runtime dir mounted at /run/cubestor in cubestord, juicefs, and cubelet
-  # (control socket, pidfile, stats, instance locks, NBD bindings). Must not be
+  # (control socket, pidfile, stats, instance locks, device bindings). Must not be
   # /, /run, or /var/run.
   runDir: /run/cubestor
   # Optional host log directory for cubestord.log. Empty (default) logs to stderr
@@ -1430,15 +1374,21 @@ cubeCubestor:
     - --cache-large-write
   frontend:
     # Local block frontend: "nvme" (default, recommended; supports automatic
-    # nvme-tcp reconnect across cubestord restarts) or "nbd".
+    # nvme-tcp reconnect across cubestord restarts), "nbd", or "ublk" (uses
+    # Linux ublk_drv + io_uring with USER_RECOVERY).
     type: nvme
     # Loopback TCP port bound by cubestord on host netns. Empty defaults to
-    # 4420 (nvme) or 10809 (nbd). Override if 4420 collides with cubeS3lvol.
+    # 4420 (nvme), 10809 (nbd), or 10810 (ublk). Override if it collides with
+    # another host service.
     port: ""
-    ioQueues: 4
+    # I/O queues per device for nvme (defaults to 4 when empty) and ublk
+    # (defaults to daemon default 8 when empty); ignored for nbd.
+    ioQueues: ""
     # Kernel module parameters for NBD mode (applied on first modprobe nbd).
     nbdsMax: 1000
     nbdMaxPart: 15
+    # Kernel module parameter for ublk mode (applied on first modprobe ublk_drv).
+    ublksMax: 10240
   daemon:
     threads: 16
     logLevel: info
@@ -1544,7 +1494,7 @@ bootstrap:
     #   canary/batch rollouts.
     upgradePolicy: IfAbsent
     # Basic regular expression matching both the RPM build
-    # (e.g. 6.6.117-45.16.cubesandbox.oc9.x86_64) and the DEB build
+    # (e.g. 6.6.117-45.20.cubesandbox.oc9.x86_64) and the DEB build
     # (e.g. 6.6.117-opencloudos9.cubesandbox.pvm.host-g<sha>).
     desiredKernelPattern: 'cubesandbox\.\(oc9\|pvm\.host\)'
     # KPTI (Kernel Page-Table Isolation) is disabled here because kvm_pvm on the
@@ -1562,6 +1512,9 @@ bootstrap:
       # image: rpm/deb is baked into cube-pvm-host-bootstrap image under /artifacts.
       # production delivery should use image and normal registry pulls.
       source: image
+      # Install kernel-devel/kernel-headers. Off by default; enable only for
+      # out-of-tree host modules. When false, the dev fields below are ignored.
+      installDevPackages: false
       # rpmPath / rpmUrl point at the kernel-core RPM. Companion fields point
       # at the matching meta, modules, devel, and headers RPMs. In download
       # mode an empty companion URL is derived from rpmUrl, which must name a
@@ -1633,7 +1586,7 @@ security:
 hostPaths:
   root: /
   dev: /dev
-  # Host /dev/shm for cubelet. Not /dev/shm/cube-s3lvol.
+  # Host /dev/shm for cubelet.
   devShm: /dev/shm
   sys: /sys
   libModules: /lib/modules
@@ -1689,6 +1642,36 @@ volumeCos:
   bucket: ""
   region: ap-guangzhou
 
+# JuiceFS volume plugin. Controller hooks (Create/Destroy) run in a dedicated
+# unprivileged Deployment reached over gRPC; node hooks (Attach/Detach) keep
+# using the binary plugin in the cubelet image.
+# Non-secret settings are rendered into a ConfigMap; the metadata password is
+# read from an existing Secret so it never appears in Helm values.
+volumeJuicefs:
+  enabled: false
+  # Metadata engine URL of a file system created with `juicefs format`, e.g.
+  # redis://metadata.example.com:6379/0. Do not embed the password in the URL.
+  metaURL: ""
+  # Existing Secret containing the metadata password under key "meta-password".
+  # Required when enabled. Example:
+  #   kubectl -n cube-system create secret generic cube-volume-juicefs-meta \
+  #     --from-literal=meta-password='<password>'
+  metaPasswordSecretName: ""
+  # Local read cache size in MiB for node mounts.
+  cacheSizeMB: 102400
+  # Extra `juicefs mount` flags for every volume, e.g. "--writeback".
+  mountOpts: ""
+  controller:
+    # Stateless replicas; any replica can serve Create/Destroy.
+    replicas: 2
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+    networkPolicy:
+      # Only CubeMaster and CubeOps Pods may initiate connections to the controller port.
+      enabled: true
+
 # S3 volume plugin source of truth (volume-s3.conf). The plugin only reads
 # these fields (or the filled equivalent when MinIO is enabled).
 # Operator-supplied endpoint/existingSecret is mutually exclusive with
@@ -1733,10 +1716,8 @@ helmTest:
     tag: "1.36"
     pullPolicy: IfNotPresent
 
-# Observability suite (sandbox metrics/logs Collector on compute nodes, optional
-# component-log Collector, and optional in-cluster Prometheus / Loki or Elasticsearch /
-# Grafana backend with pre-provisioned dashboards). Disabled by default; enable via:
-#   --set observability.enabled=true
+# Observability suite (opt-in: disabled by default).
+# Enable via --set observability.enabled=true (metrics on by default; logs opt-in).
 observability:
   enabled: false
   clusterId: "cubesandbox"
@@ -1783,13 +1764,16 @@ observability:
           portName: cubemaster
         - component: templatecenter
           portName: templatecenter
+        - component: api
+          portName: metrics
+        - component: ops
+          portName: http
   logs:
-    # Collect sandbox stdout/stderr logs from /data/cubelet/log/<sandbox-id>/.
-    enabled: true
+    # Opt-in log collection (disabled by default; no Loki/ES deployed when false).
+    enabled: false
     # Optional component logs: CRI logs of the allowlisted CubeSandbox containers
-    # plus the Cubelet and CubeProxy log files already on the node
-    # (hostPaths.dataLog/Cubelet, cubeProxy.logs.hostPath). Control-plane
-    # containers run in component-otelcol (placement.controlPlane); cubelet logs
+    # plus node-side component log files (hostPaths.dataLog/*). Control-plane
+    # containers run in component-otelcol (placement.controlPlane); node logs
     # run in node-otelcol on compute nodes.
     components:
       enabled: false
@@ -1801,6 +1785,8 @@ observability:
         - cube-templatecenter
         - cubelet
         - cube-proxy
+        - cube-egress
+        - cubestord
     # Supported values: loki (recommended/default) or elasticsearch.
     backend: loki
     # External Elasticsearch endpoint (e.g. http://10.0.0.10:9200).
@@ -1819,13 +1805,62 @@ observability:
       existingSecret: ""
       authorizationKey: logs-authorization
       tenantIdKey: ""
+  alerts:
+    # Load built-in Prometheus alerting rules into the bundled Prometheus server.
+    enabled: true
+    # Optional HTTP(S) webhook URL for the bundled Alertmanager (zero-YAML
+    # notifications out of the box). Ignored when alertmanagerUrl is set.
+    webhookUrl: ""
+    # Optional full alertmanager.yml YAML override for the bundled Alertmanager
+    # (for WeCom/Slack/Email/custom routing). Ignored when alertmanagerUrl is set.
+    alertmanagerConfig: ""
+    # Optional external Alertmanager URL (e.g. http://alertmanager.monitoring:9093)
+    # used by the bundled Prometheus server. When set, bundled Alertmanager is skipped.
+    alertmanagerUrl: ""
+    # Optional Prometheus Operator PrometheusRule CRD (requires
+    # observability.enabled=true; works even when backend.enabled=false).
+    prometheusRule:
+      enabled: false
+      labels: {}
+    # Optional list of additional Prometheus rule groups appended to the bundled
+    # Prometheus config and PrometheusRule CRD.
+    extraRules: []
+  traces:
+    # Export sandbox-lifecycle spans from CubeAPI, CubeMaster, CubeTemplateCenter,
+    # Cubelet, CubeShim, and CubeProxy (OTLP/HTTP :4318) through the Collectors.
+    # Toggling it rolls those Pods. Explicit OTEL_EXPORTER_OTLP_* or
+    # cubeProxy.tracing.endpoint values keep exporting directly.
+    enabled: false
+    guest:
+      # Also pull cube-agent spans from sandboxes started afterwards.
+      enabled: false
+    proxy:
+      # Automatically wire CubeProxy data-plane tracing (:4318/v1/traces) when
+      # observability.traces.enabled=true. Set to false to opt CubeProxy out
+      # independently of control-plane / Cubelet lifecycle tracing.
+      enabled: true
+    # Optional root head-sampling ratio in [0, 1] (for example "0.1" for 10%).
+    # Empty keeps the SDK default (parentbased_always_on). When set, injects
+    # OTEL_TRACES_SAMPLER=parentbased_traceidratio and OTEL_TRACES_SAMPLER_ARG
+    # unless a component already sets OTEL_TRACES_SAMPLER*.
+    sampleRatio: ""
+    # External OTLP/gRPC receiver (e.g. http://10.0.0.10:4317). When empty and
+    # observability.backend.enabled=true, defaults to the in-cluster Tempo.
+    otlpEndpoint: ""
+    # Optional existing Secret for authenticated external OTLP/gRPC trace
+    # receivers. Store the complete Authorization header value (for example
+    # "Bearer ...") and, when required, X-Scope-OrgID under the configured keys.
+    auth:
+      existingSecret: ""
+      authorizationKey: traces-authorization
+      tenantIdKey: ""
   backend:
     # Deploy in-cluster Prometheus (:9092) + selected log backend + Grafana (:3001)
     # on control-plane nodes when observability.enabled=true. Set to false when
     # pushing to existing external backends.
     enabled: true
     prometheus:
-      image: "prom/prometheus:v3.2.1"
+      image: "prom/prometheus:v3.13.4"
       pullPolicy: IfNotPresent
       port: 9092
       retention: "15d"
@@ -1836,11 +1871,41 @@ observability:
         size: 40Gi
         accessModes:
           - ReadWriteOnce
+    alertmanager:
+      # Automatically skipped when observability.alerts.alertmanagerUrl is set.
+      # Uses emptyDir storage (silences are ephemeral across pod restarts); use
+      # alertmanagerUrl for persistent or HA Alertmanager deployments.
+      enabled: true
+      image: "prom/alertmanager:v0.28.1"
+      pullPolicy: IfNotPresent
+      port: 9093
     loki:
       image: "grafana/loki:3.7.9"
       pullPolicy: IfNotPresent
       port: 3100
       retention: "15d"
+      persistence:
+        enabled: true
+        existingClaim: ""
+        storageClassName: ""
+        size: 20Gi
+        accessModes:
+          - ReadWriteOnce
+    # Deployed only when observability.traces.enabled=true and
+    # observability.traces.otlpEndpoint is empty.
+    tempo:
+      image: "grafana/tempo:2.10.10"
+      pullPolicy: IfNotPresent
+      port: 3200
+      # Go duration accepted by Tempo block_retention (e.g. "360h", not "15d").
+      retention: "360h"
+      resources:
+        requests:
+          cpu: 100m
+          memory: 256Mi
+        limits:
+          cpu: 1000m
+          memory: 1Gi
       persistence:
         enabled: true
         existingClaim: ""
@@ -1882,3 +1947,11 @@ observability:
         size: 5Gi
         accessModes:
           - ReadWriteOnce
+
+migration:
+  # One-way switch for clusters that still carry the removed CubeS3lvol
+  # backend (backend=s3): acknowledges the upgrade gate that looks for
+  # leftover cube-s3lvol sidecars/Secret and lets CubeMaster accept historical
+  # backend='s3' rows at startup. Leave false unless the upgrade message asks
+  # for it.
+  s3lvolRemovalAck: false

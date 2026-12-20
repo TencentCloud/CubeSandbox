@@ -83,12 +83,12 @@ flowchart TB
 
 ## 二、当前有哪些现成的 Volume 插件
 
-CubeSandbox 仓库内置了 4 套面向不同存储后端的现成 Volume 插件，覆盖对象存储、高性能 POSIX 文件系统与企业级 NFS：
+CubeSandbox 仓库内置了 4 套面向不同存储后端的现成 Volume 插件，覆盖对象存储、高性能 POSIX 文件系统与企业级 NFS。其中 `s3` 与 `juicefs` 已内置在一键安装包和 Helm Chart 中；其余插件按需自行安装：
 
 | 插件（driver 名） | 后端存储 | 插件形态 | 架构支持 | 典型特点 | 适用场景 |
 |---|---|---|---|---|---|
 | **[S3 (`s3`)](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/s3/README.zh.md)** | MinIO、AWS S3、腾讯云 COS、Cloudflare R2 等任意 S3 兼容存储 | `binary`（内置 S3 客户端的静态 Go 二进制 + `s3fs`） | `amd64` / `arm64` | **默认内置开箱即用**；支持动态桶与凭证引用（`private_data`）；控制节点无需额外 CLI | 通用持久化存储、模型/数据集、任务产物、多租户动态分桶 |
-| **[JuiceFS (`juicefs`)](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/juicefs/README.zh.md)** | 对象存储（S3/COS/OSS/GCS）+ 元数据库（PostgreSQL / Redis / MySQL / TiKV） | `binary`（Shell + `juicefs` FUSE，每卷 `--subdir`） | `amd64` / `arm64` | **完整 POSIX 语义**；小文件、列目录、`git`、`SQLite` 性能远超 `s3fs`；多沙箱写入立即可见 | 代码工作区、`git` 仓库、编译构建、SQLite、高频小文件读写 |
+| **[JuiceFS (`juicefs`)](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/juicefs/README.zh.md)** | 对象存储（S3/COS/OSS/GCS）+ 元数据库（PostgreSQL / Redis / MySQL / TiKV） | `binary`（Shell + `juicefs` FUSE，每卷 `--subdir`） | `amd64` / `arm64` | **随一键包 / Helm 内置**；完整 POSIX 语义；小文件、列目录、`git`、`SQLite` 性能远超 `s3fs`；多沙箱写入立即可见 | 代码工作区、`git` 仓库、编译构建、SQLite、高频小文件读写 |
 | **[NFS (`nfs`)](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/nfs/README.zh.md)** | NFSv3 服务器 / 企业 NAS / 云文件存储 | `binary`（静态 Go 二进制 + `mount.nfs`） | `amd64` / `arm64` | 按需挂载预建 `<export>/<id>/data`；注销卷时保留原目录数据；支持与外部应用共享目录 | 复用已有 NFS / NAS 数据目录、多节点共享 POSIX 目录 |
 | **[腾讯云 COS (`cos` / `cos-rpc`)](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/cos/README.zh.md)** | 腾讯云对象存储 COS | `binary`（Shell + `coscmd` + `cosfs`）与 `rpc`（Go gRPC + `cosfs`） | `amd64`（`cosfs` 限制；`arm64` 请使用 `s3` 驱动对接 COS） | 腾讯云 COS 原生插件，同时提供 `binary` 和 `rpc` 两套参考实现 | 腾讯云 COS 专用接入、开发自定义 RPC 插件时的参考模板 |
 
@@ -171,7 +171,9 @@ volumeS3:
 
 ### 3.3 部署与注册其他插件（JuiceFS / NFS / COS / 自定义插件）
 
-无论部署仓库内置的其他插件还是自行开发的插件，通用步骤均分为三步：
+> **使用 JuiceFS？** 一键安装包和 Helm Chart 已内置该插件，无需手动安装。直接按 [JuiceFS 插件说明](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/juicefs/README.zh.md)（Kubernetes 见 [Helm Chart 说明](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/kubernetes/chart/README.md#juicefs-volume-plugin)）配置即可。
+
+部署 NFS、COS 或自行开发的插件分为三步：
 
 #### 第 1 步：安装宿主机依赖与插件程序
 
@@ -187,6 +189,8 @@ volumeS3:
 - 腾讯云 COS 插件（binary / rpc）部署：[`examples/volume/cos/README.zh.md`](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/cos/README.zh.md)
 
 #### 第 2 步：在 CubeMaster 与 Cubelet 中注册驱动
+
+在 CubeMaster 与 Cubelet 中追加插件条目（内置驱动无需重复配置）：
 
 **CubeMaster（`conf.yaml`）**：
 
@@ -236,6 +240,27 @@ volume_plugins:
 #### 第 3 步：重启服务
 
 修改配置后重启 CubeMaster 与各计算节点的 Cubelet 使注册生效。
+
+### 3.4 Volume 性能调优
+
+在计算节点修改 Cubelet 的 `config.toml`，重启 Cubelet 后生效。默认配置如下：
+
+```toml
+[plugins."io.cubelet.internal.v1.storage"]
+  virtiofs_thread_pool_size = 0
+  virtiofs_cache            = "auto"  # auto | always | none
+  virtiofs_readdirplus      = true
+  virtiofs_writeback        = false
+  virtiofs_xattr            = false   # 仅在后端支持且应用需要扩展属性时开启
+```
+
+- **网络存储并发读写**：可从 `virtiofs_thread_pool_size = 4`（每个请求队列 4 个工作线程）开始压测。低并发建议保持 `0`（串行），避免线程调度开销。
+- **频繁遍历目录或查询属性**：保留 `"auto"` 和 `virtiofs_readdirplus = true`。列目录时一并获取文件属性，目录项和属性缓存 1 秒，减少后续 `stat` 请求。
+- **多沙箱共享写入**：如需更快看到其他沙箱的修改，设置 `virtiofs_cache = "none"`。`"auto"` 模式下，外部修改文件后（含内存快照回滚），持续持有的已打开 fd 仍可能读到旧页缓存；切到 `"none"` 会自动关闭 `readdirplus` 和 `writeback`，增加后端请求。
+- **频繁小块写入**：只有一个写入方时，可设置 `virtiofs_writeback = true` 合并写入。若外部修改卷文件后还需回滚到之前的内存快照，请保持关闭。
+- **扩展属性（升级注意）**：Volume 默认改为 `virtiofs_xattr = false`（旧版本隐式开启），可减少无意义的 `getxattr` 开销。如业务在卷或 host-mount 上依赖 `user.*`、`setcap` 或 SELinux 标签，请显式设置为 `true`。
+
+暂停恢复或从内存快照创建沙箱时，匹配的卷采用目标节点的线程池大小（包括 `0`），缓存策略沿用快照。运行中的设备不会动态调整线程数；已协商 `VIRTIO_F_IN_ORDER` 的旧设备仍串行处理。升级时请同步更新 Cubelet 和 CubeShim，以确保新配置对热插卷和线程池生效。
 
 ---
 

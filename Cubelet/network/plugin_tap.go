@@ -8,7 +8,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	cubeletconfig "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
 	"net"
 	"time"
 
@@ -17,6 +16,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/internal/tomlext"
 	networkruntime "github.com/tencentcloud/CubeSandbox/Cubelet/network/runtime"
 	. "github.com/tencentcloud/CubeSandbox/Cubelet/network/types"
+	cubeletconfig "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	localnetfile "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/netfile"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
@@ -301,12 +301,12 @@ func decodeNetRequest(raw string) (*NetRequest, error) {
 
 func buildRuntimePolicy(ctx context.Context, request *cubebox.RunCubeSandboxRequest) (*networkruntime.CubeNetworkConfig, *networkruntime.CubeNetworkConfig, []string, []string, error) {
 	beforeDNS := buildNetworkRuntimeCubeNetworkConfig(request)
-	resolvedDNSServers, err := localnetfile.ResolveEffectiveDNSServers(request)
+	dns, err := localnetfile.ResolveEffectiveDNSConfig(request)
 	if err != nil {
 		return nil, nil, nil, nil, ret.Errorf(errorcode.ErrorCode_InvalidParamFormat, "resolve effective dns servers failed: %v", err)
 	}
-	policy, dnsAllowOutCIDRs := mergeDNSAllowOutCIDRs(ctx, beforeDNS, resolvedDNSServers)
-	return beforeDNS, policy, resolvedDNSServers, dnsAllowOutCIDRs, nil
+	policy, dnsAllowOutCIDRs := mergeDNSAllowOutCIDRs(ctx, beforeDNS, dns.Servers)
+	return beforeDNS, policy, dns.Servers, dnsAllowOutCIDRs, nil
 }
 
 func (l *local) rollbackCreatedNetwork(ctx context.Context, sandboxID string, ensureReq *networkruntime.EnsureNetworkRequest, ensureResp *networkruntime.EnsureNetworkResponse) {

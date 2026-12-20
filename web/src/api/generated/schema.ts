@@ -661,7 +661,7 @@ export interface components {
         CreateSnapshotRequest: {
             /**
              * @description Compatibility field. Snapshots use the sandbox's stored CoW backend
-             *     (xfs | cubestor | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
+             *     (xfs | jfs | cubestor).
              */
             backend?: string | null;
             /** @description Deprecated E2B alias for `memory`; false means fs-only. */
@@ -695,7 +695,7 @@ export interface components {
             /** @description Override container CMD args. */
             args?: string[] | null;
             /**
-             * @description CoW backend for this template and its sandboxes/snapshots ("xfs" | "cubestor" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs").
+             * @description CoW backend for this template and its sandboxes/snapshots ("xfs" | "jfs" | "cubestor").
              *     Omitted keeps the historical xfs path; normalized/validated by CubeMaster.
              */
             backend?: string | null;
@@ -716,6 +716,12 @@ export interface components {
             env?: string[] | null;
             /** @description Ports the container listens on. */
             exposedPorts?: number[] | null;
+            /**
+             * @description Extra /etc/hosts entries for sandboxes created from this template.
+             *     Each entry is an address plus the names that resolve to it. Cubelet
+             *     writes them at start; they are not stored in the rootfs image.
+             */
+            hosts?: components["schemas"]["TemplateHost"][] | null;
             /** @description Container image reference, e.g. `registry.example.com/code:latest`. */
             image: string;
             instanceType?: string | null;
@@ -936,7 +942,7 @@ export interface components {
             alias?: string | null;
             /** @description Persisted internet-access flag; absent when the spec was not read. */
             allowInternetAccess?: boolean | null;
-            /** @description CoW storage backend (xfs | cubestor | jfs | s3). Omitted when unreported. */
+            /** @description CoW storage backend (xfs | jfs | cubestor). Omitted when unreported. */
             backend?: string | null;
             clientID: string;
             /** Format: int32 */
@@ -1026,7 +1032,7 @@ export interface components {
              */
             autoPause?: boolean | null;
             autoResume?: null | components["schemas"]["SandboxAutoResume"];
-            /** @description CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Omitted = inherit from the template, else xfs. */
+            /** @description CoW backend (xfs | jfs | cubestor). Omitted = inherit from the template, else xfs. */
             backend?: string | null;
             /**
              * Format: int32
@@ -1267,7 +1273,7 @@ export interface components {
             /**
              * @description Compatibility field. Rollback uses the snapshot's stored CoW backend,
              *     falling back to the saved sandbox spec if the snapshot has none
-             *     (xfs | cubestor | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
+             *     (xfs | jfs | cubestor).
              */
             backend?: string | null;
             snapshotID: string;
@@ -1307,7 +1313,7 @@ export interface components {
             alias?: string | null;
             /** @description Persisted internet-access flag; absent when the spec was not read. */
             allowInternetAccess?: boolean | null;
-            /** @description CoW storage backend (xfs | cubestor | jfs | s3). Omitted when unreported. */
+            /** @description CoW storage backend (xfs | jfs | cubestor). Omitted when unreported. */
             backend?: string | null;
             clientID: string;
             configuredQos?: null | components["schemas"]["QosConfig"];
@@ -1486,7 +1492,7 @@ export interface components {
         };
         /** @description Response for POST /sandboxes/{id}/snapshots. */
         SnapshotInfo: {
-            /** @description CoW backend that produced this snapshot (xfs | cubestor | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0). */
+            /** @description CoW backend that produced this snapshot (xfs | jfs | cubestor). */
             backend?: string | null;
             /** Format: date-time */
             expiresAt?: string | null;
@@ -1499,7 +1505,7 @@ export interface components {
         };
         /** @description One entry in the GET /snapshots list. */
         SnapshotListItem: {
-            /** @description CoW backend that produced this snapshot (xfs | cubestor | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0). */
+            /** @description CoW backend that produced this snapshot (xfs | jfs | cubestor). */
             backend?: string | null;
             /** Format: date-time */
             createdAt?: string | null;
@@ -1538,6 +1544,7 @@ export interface components {
         /** @description Response for GET /templates/:id/builds/:bid/status */
         TemplateBuildStatus: {
             buildID: string;
+            diagnostics?: Record<string, never>;
             message: string;
             /** Format: int32 */
             progress: number;
@@ -1593,6 +1600,13 @@ export interface components {
             status: string;
             templateID: string;
             version?: string | null;
+        };
+        /** @description One extra /etc/hosts entry supplied when creating a template. */
+        TemplateHost: {
+            /** @description Names that resolve to `ip`. */
+            hostnames: string[];
+            /** @description Address written into /etc/hosts. */
+            ip: string;
         };
         TemplateLifecycle: {
             postStart?: null | components["schemas"]["TemplateLifecycleHook"];
@@ -2725,7 +2739,7 @@ export interface operations {
                 /** @description Filter by snapshot name or ID. (E2B SDK `list_snapshots` gained `name` in v2.33.0) */
                 name?: string;
                 /**
-                 * @description Filter by CoW backend (xfs | cubestor | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
+                 * @description Filter by CoW backend (xfs | jfs | cubestor).
                  *     Blank means no filter. Historical snapshots without a backend match xfs.
                  *     Aliases: cow, cubecow, reflink and xfscow match xfs; juicefs matches jfs.
                  *     Filtering happens before pagination. Keep the same backend when following nextToken.
@@ -3245,7 +3259,19 @@ export interface operations {
     };
     get_template_build_logs: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Exclusive event cursor */
+                since?: number;
+                /** @description Page size, 1 to 500 */
+                limit?: number;
+                /** @description Initial offset, mutually exclusive with since */
+                offset?: number;
+                component?: string;
+                node?: string;
+                level?: string;
+                /** @description 1 streams pages as server-sent events for up to 2 minutes */
+                follow?: number;
+            };
             header?: never;
             path: {
                 /** @description Template identifier */
@@ -3257,7 +3283,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Build logs (JSON) */
+            /** @description Build logs (JSON or SSE) */
             200: {
                 headers: {
                     [name: string]: unknown;

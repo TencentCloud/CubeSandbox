@@ -7,7 +7,6 @@ package log
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/version"
@@ -31,6 +30,14 @@ func Init(conf *Conf) {
 		CubeLog.EnableLogMetric()
 	}
 	CubeLog.SetVersion(version.ShowVersion())
+
+	if conf.Console {
+		console := &CubeLog.ConsoleWriter{}
+		CubeLog.SetOutput(console)
+		CubeLog.SetTraceOutput(console)
+		CubeLog.GetLogger("onion").SetOutput(console)
+		return
+	}
 
 	logPath := conf.Path
 	if logPath == "" {
@@ -62,6 +69,9 @@ func OnChangeConf(c *Conf) {
 	if !c.EnableLogMetric {
 		CubeLog.DisableLogMetric()
 	}
+	if c.Console != CubeLog.GetDefaultLogger().IsConsoleWriter() {
+		CubeLog.Warnf("config reload: log.console=%v is startup-only and does not match the active writer; restart required", c.Console)
+	}
 	CubeLog.SetLevel(CubeLog.StringToLevel(c.Level))
 	CubeLog.SetAsyncFlush(c.AsyncFlush == "true")
 	if IsDebug() {
@@ -69,7 +79,7 @@ func OnChangeConf(c *Conf) {
 	} else {
 		CubeLog.SetReportCaller(false)
 	}
-	fmt.Printf("setLogLevel:%+v\n", c.Level)
+	CubeLog.Infof("setLogLevel:%+v", c.Level)
 }
 
 func TraceReport(reqID string, startTime time.Time, callee, calleeEndPoint, action string, retCode int) {

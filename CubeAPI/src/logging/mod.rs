@@ -16,6 +16,7 @@
 //! | Module         | Backend                        | Status   |
 //! |----------------|-------------------------------|----------|
 //! | `file`         | Async rolling file (NDJSON)   | ✅ Ready |
+//! | `stdout`       | Async NDJSON to stdout        | ✅ Ready |
 //! | `noop`         | Discard all events            | ✅ Ready |
 //! | `multi`        | Fan-out to N backends         | ✅ Ready |
 //! | `filtered`     | Min-level gate wrapper        | ✅ Ready |
@@ -28,6 +29,7 @@ pub mod http;
 pub mod multi;
 pub mod noop;
 pub mod otlp;
+pub mod stdout;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -74,11 +76,16 @@ pub struct LogEvent {
 
 impl LogEvent {
     pub fn new(level: LogLevel, event: impl Into<String>) -> Self {
+        let mut fields = HashMap::new();
+        if let Some((trace_id, span_id)) = crate::telemetry::current_trace_context() {
+            fields.insert("trace_id".to_string(), serde_json::Value::String(trace_id));
+            fields.insert("span_id".to_string(), serde_json::Value::String(span_id));
+        }
         Self {
             timestamp: Utc::now(),
             level,
             event: event.into(),
-            fields: HashMap::new(),
+            fields,
         }
     }
 

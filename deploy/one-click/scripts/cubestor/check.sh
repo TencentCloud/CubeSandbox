@@ -51,6 +51,9 @@ dep_load_env_defaults() {
   [[ -f "${ENV_FILE}" ]] || return 0
   local had_local="${CUBE_CUBESTOR_LOCAL_DIR+set}" saved_local="${CUBE_CUBESTOR_LOCAL_DIR-}"
   local had_quota="${CUBE_CUBESTOR_LOCAL_QUOTA+set}" saved_quota="${CUBE_CUBESTOR_LOCAL_QUOTA-}"
+  local had_frontend="${CUBE_CUBESTOR_FRONTEND+set}" saved_frontend="${CUBE_CUBESTOR_FRONTEND-}"
+  local had_nbds_max="${CUBE_CUBESTOR_NBDS_MAX+set}" saved_nbds_max="${CUBE_CUBESTOR_NBDS_MAX-}"
+  local had_ublks_max="${CUBE_CUBESTOR_UBLKS_MAX+set}" saved_ublks_max="${CUBE_CUBESTOR_UBLKS_MAX-}"
   set -a
   # shellcheck disable=SC1090
   source "${ENV_FILE}"
@@ -60,6 +63,15 @@ dep_load_env_defaults() {
   fi
   if [[ "${had_quota}" == "set" ]]; then
     CUBE_CUBESTOR_LOCAL_QUOTA="${saved_quota}"
+  fi
+  if [[ "${had_frontend}" == "set" ]]; then
+    CUBE_CUBESTOR_FRONTEND="${saved_frontend}"
+  fi
+  if [[ "${had_nbds_max}" == "set" ]]; then
+    CUBE_CUBESTOR_NBDS_MAX="${saved_nbds_max}"
+  fi
+  if [[ "${had_ublks_max}" == "set" ]]; then
+    CUBE_CUBESTOR_UBLKS_MAX="${saved_ublks_max}"
   fi
 }
 
@@ -71,19 +83,6 @@ esac
 
 [[ "$(id -u)" -eq 0 ]] || die "run as root"
 
-# Load a kernel module and report whether it is usable. Loading is deliberate:
-# mount.sh does the same, and a module that cannot load is exactly what this
-# check is meant to surface before anyone wonders why attach fails.
-load_module() {
-  local module="$1"
-  shift
-  if modprobe "${module}" "$@" >/dev/null 2>&1; then
-    return 0
-  fi
-  # Already loaded with different parameters still counts as usable.
-  [[ -d "/sys/module/${module//-/_}" ]]
-}
-
 nbd_device_count() {
   local count=0 dev
   for dev in /dev/nbd*; do
@@ -92,12 +91,9 @@ nbd_device_count() {
   printf '%s' "${count}"
 }
 
-# Report one kernel piece as loadable-module-us, built-in, or absent.
-#
-# A distro may ship nvme_core / nvme_fabrics as modules or compile them into the
-# kernel, and `lsmod` only shows the former. modinfo distinguishes the two: a
-# built-in still has a modinfo entry but reports filename "(builtin)". Falling
-# back to /sys/module covers kernels whose modinfo cannot answer.
+# Report one kernel piece as built-in, loaded, loadable-module, or absent without
+# loading it. Loading modules with default parameters here would lock in kernel
+# defaults (e.g. nbd nbds_max=16 or ublk_drv ublks_max) before mount.sh runs.
 dep_check_kmod() {
   local module="$1"
   local filename initstate sysfs
@@ -110,14 +106,17 @@ dep_check_kmod() {
     return 0
   fi
 
-  # Loadable (or already loaded): try to load so a module that is present but
-  # not yet inserted is reported ready rather than missing.
-  if load_module "${module}"; then
+  if [[ -d "${sysfs}" ]]; then
     initstate="$(cat "${sysfs}/initstate" 2>/dev/null || true)"
     case "${initstate}" in
       live|coming) dep_ok "${module} module loaded" ;;
-      *) dep_ok "${module} module available" ;;
+      *) dep_ok "${module} module present" ;;
     esac
+    return 0
+  fi
+
+  if [[ -n "${filename}" ]]; then
+    dep_ok "${module} module available (not loaded)"
     return 0
   fi
 
@@ -126,14 +125,14 @@ dep_check_kmod() {
 }
 
 # Prerequisite checks target hosts where Cubestor is not installed yet, so they
-# only inspect kernel support and basic commands; Docker, the JuiceFS image,
-# and Cubestor binaries are handled by the install/init steps.
+# only inspect kernel support and basic commands without mutating host state;
+# Docker, the JuiceFS image, and Cubestor binaries are handled by install/init.
 run_dep_checks() {
   log "checking Cubestor prerequisites"
   local fatal=0
   local bin
 
-  for bin in modprobe findmnt; do
+  for bin in modprobe modinfo findmnt; do
     if command -v "${bin}" >/dev/null 2>&1; then
       dep_ok "${bin} available"
     else
@@ -144,66 +143,90 @@ run_dep_checks() {
 
   if [[ -c /dev/fuse ]]; then
     dep_ok "FUSE ready (/dev/fuse present)"
-  elif load_module fuse && [[ -c /dev/fuse ]]; then
-    dep_ok "FUSE ready (/dev/fuse present after loading fuse)"
+  elif [[ -n "$(modinfo -F filename fuse 2>/dev/null || true)" || -d /sys/module/fuse ]]; then
+    dep_ok "FUSE module available (/dev/fuse will appear when loaded)"
   else
     dep_fail "/dev/fuse missing (kernel FUSE support is required for the shared layer)"
     fatal=1
   fi
 
-  # NVMe-oF/TCP. cubestord serves the target in userspace; the kernel side
-  # provides the fabrics interface that attaches the namespace. Three pieces are
-  # involved: nvme_core (may be built into the kernel), nvme_fabrics (the
-  # fabrics layer), and nvme_tcp (the transport). modprobe nvme-tcp pulls in the
-  # other two when they are loadable modules, but any of them can also be
-  # compiled in, so each is checked on its own instead of assuming the chain.
-  printf '\nNVMe-oF/TCP (CUBE_CUBESTOR_FRONTEND=nvme)\n'
-  local mod
-  for mod in nvme_core nvme_fabrics nvme_tcp; do
-    dep_check_kmod "${mod}" || fatal=1
-  done
-  if [[ -d /sys/class/nvme-fabrics ]]; then
-    dep_ok "/sys/class/nvme-fabrics present"
-  else
-    dep_fail "/sys/class/nvme-fabrics missing (kernel NVMe fabrics interface not exposed)"
-    fatal=1
-  fi
-
-  # NBD. nbds_max caps how many block devices a node can export at once.
-  printf '\nNBD (CUBE_CUBESTOR_FRONTEND=nbd)\n'
-  local nbd_ok=1
-  if load_module nbd; then
-    dep_ok "nbd module ready"
-  else
-    dep_fail "nbd module unavailable (kernel lacks NBD support)"
-    fatal=1
-    nbd_ok=0
-  fi
-  # nbds_max / max_part are fixed when the module loads, so these are reported
-  # as-is. Raising them is a deploy-time decision (see the frontend section),
-  # not something this prerequisite check should judge.
-  local have_nbds have_part nbd_devs
-  have_nbds="$(cat /sys/module/nbd/parameters/nbds_max 2>/dev/null || true)"
-  have_part="$(cat /sys/module/nbd/parameters/max_part 2>/dev/null || true)"
-  if [[ "${have_nbds}" =~ ^[0-9]+$ ]]; then
-    dep_ok "nbds_max=${have_nbds} (max concurrent /dev/nbdN devices)"
-  elif ((nbd_ok)); then
-    dep_fail "cannot read /sys/module/nbd/parameters/nbds_max"
-    fatal=1
-  fi
-  if [[ "${have_part}" =~ ^[0-9]+$ ]]; then
-    dep_ok "max_part=${have_part} (partitions per NBD device)"
-  fi
-  nbd_devs="$(nbd_device_count)"
-  if ((nbd_devs > 0)); then
-    dep_ok "${nbd_devs} /dev/nbdN device node(s) available"
-  else
-    dep_fail "no /dev/nbd* device nodes found"
-    fatal=1
-  fi
+  dep_load_env_defaults
+  local frontend="${CUBE_CUBESTOR_FRONTEND:-nvme}"
+  case "${frontend}" in
+    nvme)
+      printf '\nNVMe-oF/TCP (CUBE_CUBESTOR_FRONTEND=nvme)\n'
+      local mod
+      for mod in nvme_core nvme_fabrics nvme_tcp; do
+        dep_check_kmod "${mod}" || fatal=1
+      done
+      if [[ -d /sys/class/nvme-fabrics ]]; then
+        dep_ok "/sys/class/nvme-fabrics present"
+      elif [[ -d /sys/module/nvme_fabrics ]]; then
+        dep_fail "/sys/class/nvme-fabrics missing (kernel NVMe fabrics interface not exposed)"
+        fatal=1
+      fi
+      ;;
+    nbd)
+      printf '\nNBD (CUBE_CUBESTOR_FRONTEND=nbd)\n'
+      if dep_check_kmod nbd; then
+        if [[ -d /sys/module/nbd ]]; then
+          local have_nbds have_part nbd_devs want_nbds="${CUBE_CUBESTOR_NBDS_MAX:-1000}"
+          have_nbds="$(cat /sys/module/nbd/parameters/nbds_max 2>/dev/null || true)"
+          have_part="$(cat /sys/module/nbd/parameters/max_part 2>/dev/null || true)"
+          if [[ "${have_nbds}" =~ ^[0-9]+$ ]]; then
+            dep_ok "nbds_max=${have_nbds} (max concurrent /dev/nbdN devices)"
+            if [[ "${want_nbds}" =~ ^[0-9]+$ ]] && (( have_nbds < want_nbds )); then
+              dep_warn "nbd already loaded with nbds_max=${have_nbds} (< configured ${want_nbds}); reload nbd to raise the cap"
+            fi
+          else
+            dep_fail "cannot read /sys/module/nbd/parameters/nbds_max"
+            fatal=1
+          fi
+          if [[ "${have_part}" =~ ^[0-9]+$ ]]; then
+            dep_ok "max_part=${have_part} (partitions per NBD device)"
+          fi
+          nbd_devs="$(nbd_device_count)"
+          if ((nbd_devs > 0)); then
+            dep_ok "${nbd_devs} /dev/nbdN device node(s) available"
+          else
+            dep_fail "no /dev/nbd* device nodes found"
+            fatal=1
+          fi
+        fi
+      else
+        fatal=1
+      fi
+      ;;
+    ublk)
+      printf '\nublk (CUBE_CUBESTOR_FRONTEND=ublk)\n'
+      if dep_check_kmod ublk_drv; then
+        if [[ -d /sys/module/ublk_drv ]]; then
+          if [[ -c /dev/ublk-control ]]; then
+            dep_ok "/dev/ublk-control present"
+          else
+            dep_fail "/dev/ublk-control missing (kernel ublk control device not exposed)"
+            fatal=1
+          fi
+          local have_ublks want_ublks="${CUBE_CUBESTOR_UBLKS_MAX:-10240}"
+          have_ublks="$(cat /sys/module/ublk_drv/parameters/ublks_max 2>/dev/null || true)"
+          if [[ "${have_ublks}" =~ ^[0-9]+$ ]]; then
+            dep_ok "ublks_max=${have_ublks} (max concurrent /dev/ublkbN devices)"
+            if [[ "${want_ublks}" =~ ^[0-9]+$ ]] && (( have_ublks < want_ublks )); then
+              dep_warn "ublk_drv already loaded with ublks_max=${have_ublks} (< configured ${want_ublks}); reload ublk_drv to raise the cap"
+            fi
+          fi
+        fi
+      else
+        fatal=1
+      fi
+      ;;
+    *)
+      dep_fail "CUBE_CUBESTOR_FRONTEND must be nvme, nbd, or ublk (got '${frontend}')"
+      fatal=1
+      ;;
+  esac
 
   # XFS local storage & project quota (CUBE_CUBESTOR_LOCAL_DIR / CUBE_CUBESTOR_LOCAL_QUOTA).
-  dep_load_env_defaults
   local local_dir="${CUBE_CUBESTOR_LOCAL_DIR:-/data/cubelet/storage/cubestor/local}"
   local quota_spec="${CUBE_CUBESTOR_LOCAL_QUOTA-1024G}"
   printf '\nXFS local storage & project quota (%s)\n' "${local_dir}"

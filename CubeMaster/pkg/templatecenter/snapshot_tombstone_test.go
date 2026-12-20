@@ -163,7 +163,7 @@ func TestMatchesSnapshotRecordListOptionsNameMatchesNameOrID(t *testing.T) {
 		}
 	}
 	// name AND backend must both hold.
-	if matchesSnapshotRecordListOptions(ready, ListSnapshotsOptions{Name: "prod", Backend: "s3"}) {
+	if matchesSnapshotRecordListOptions(ready, ListSnapshotsOptions{Name: "prod", Backend: "jfs"}) {
 		t.Fatal("name match must not bypass a non-matching backend")
 	}
 	// A name hit must not resurrect a tombstoned snapshot without status.
@@ -712,7 +712,7 @@ func TestSnapshotRuntimeRefFromTemplateIDIncludesTombstone(t *testing.T) {
 	}
 }
 
-func TestRetainUnobservedTombstoneRuntimeRef(t *testing.T) {
+func TestRetainUnobservedRuntimeRef(t *testing.T) {
 	oldDB := store.db
 	store.db = &gorm.DB{}
 	defer func() { store.db = oldDB }()
@@ -720,7 +720,7 @@ func TestRetainUnobservedTombstoneRuntimeRef(t *testing.T) {
 	origExists := sandboxExistsOnMasterFn
 	t.Cleanup(func() { sandboxExistsOnMasterFn = origExists })
 
-	item := models.SnapshotRuntimeActive{SnapshotID: "snap-1", SandboxID: "sb-1"}
+	item := models.SnapshotRuntimeActive{SnapshotID: "snap-1", SandboxID: "sb-1", BindingType: SnapshotRuntimeBindingMemoryBacking}
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
 
@@ -730,24 +730,28 @@ func TestRetainUnobservedTombstoneRuntimeRef(t *testing.T) {
 	})
 
 	sandboxExistsOnMasterFn = func(ctx context.Context, sandboxID string) bool { return true }
-	if !retainUnobservedTombstoneRuntimeRef(context.Background(), item) {
+	if !retainUnobservedRuntimeRef(context.Background(), item) {
 		t.Fatal("tombstone + sandbox on master must keep the unobserved ref")
 	}
 
 	status = StatusDeleting
-	if !retainUnobservedTombstoneRuntimeRef(context.Background(), item) {
+	if !retainUnobservedRuntimeRef(context.Background(), item) {
 		t.Fatal("DELETING + sandbox on master must keep the unobserved ref")
 	}
 
 	sandboxExistsOnMasterFn = func(ctx context.Context, sandboxID string) bool { return false }
-	if retainUnobservedTombstoneRuntimeRef(context.Background(), item) {
+	if retainUnobservedRuntimeRef(context.Background(), item) {
 		t.Fatal("tombstone + sandbox gone must still allow detach")
 	}
 
 	status = StatusReady
 	sandboxExistsOnMasterFn = func(ctx context.Context, sandboxID string) bool { return true }
-	if retainUnobservedTombstoneRuntimeRef(context.Background(), item) {
-		t.Fatal("READY snapshot must not skip detach-on-unobserved")
+	if !retainUnobservedRuntimeRef(context.Background(), item) {
+		t.Fatal("missing inventory before DELETE must not drop a live rollback binding")
+	}
+	item.BindingType = SnapshotRuntimeBindingCreatePending
+	if retainUnobservedRuntimeRef(context.Background(), item) {
+		t.Fatal("an unobserved READY create reservation must still expire after its grace period")
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"runtime/debug"
@@ -18,10 +19,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 )
 
 // templateJobStatusUpdatableColumns is the whitelist of image_jobs columns
@@ -68,8 +66,8 @@ var callbackTokenWarnOnce sync.Once
 // set. When it is not, the endpoint fails CLOSED: this handler trusts the
 // BUILT payload wholesale (artifact_url / ext4_path / image config become
 // the rootfs every node boots from), so an anonymous caller could point
-// Cubelet at an attacker-controlled rootfs. The chart, one-click installer
-// and Terraform all generate the token on both sides, so an unset token is
+// Cubelet at an attacker-controlled rootfs. The chart and one-click installer
+// generate the token on both sides, so an unset token is
 // a misconfiguration, not a supported mode. The only accepted exception is
 // an explicit opt-in via constants.TemplateCallbackInsecureNoTokenEnv,
 // intended for single-binary local development.
@@ -171,14 +169,8 @@ func handleTemplateJobStatusCallback(c *gin.Context) {
 	ctx := c.Request.Context()
 
 	var callbackErr error
-	var callbackSpan trace.Span
-	if builtReport {
-		ctx = telemetry.ExtractHTTP(ctx, c.Request.Header)
-		ctx, callbackSpan = telemetry.Start(ctx, telemetry.SpanTemplateImageCallback,
-			trace.WithSpanKind(trace.SpanKindServer),
-			trace.WithAttributes(attribute.String(telemetry.AttrJobID, jobID)))
-	}
-	defer func() { telemetry.End(callbackSpan, callbackErr) }()
+	ctx, endCallback := traceTemplateJobCallback(ctx, c.Request.Header, jobID, builtReport)
+	defer func() { endCallback(callbackErr) }()
 
 	// Conditional update: guards live in the UPDATE's WHERE (not a preceding
 	// SELECT). Terminal jobs cannot be rewritten, and a retried BUILT report
@@ -198,6 +190,36 @@ func handleTemplateJobStatusCallback(c *gin.Context) {
 				// without moving RUNNING/DISTRIBUTING back to BUILT.
 				c.JSON(http.StatusOK, gin.H{"status": "ok"})
 				return
+			}
+		} else if strings.EqualFold(newStatus, templatecenter.JobStatusFailed) {
+			// A FAILED report is CubeTemplateCenter's own terminal boundary for a
+			// build (its builder error report, and the stale-job reconciler). It
+			// shares the single conditional FAILED write + build.failed publish
+			// helper with the local paths: the write only touches a non-terminal
+			// row, so only the call that transitioned the row publishes. A
+			// retried FAILED report against an already-FAILED row is
+			// acknowledged with 200 OK; a late FAILED report against an
+			// already-READY row is rejected with 409 Conflict.
+			transitioned, err := templatecenter.FailTemplateImageJob(ctx, jobID, values)
+			if err != nil {
+				log.G(ctx).Errorf("template job status callback: update fail: job_id=%s err=%v", jobID, err)
+				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+				return
+			}
+			if !transitioned {
+				job, loadErr := templatecenter.GetTemplateImageJobRecordByID(ctx, jobID)
+				if loadErr != nil {
+					log.G(ctx).Errorf("template job status callback: load job fail: job_id=%s err=%v", jobID, loadErr)
+					c.JSON(http.StatusInternalServerError, gin.H{"error": loadErr.Error()})
+					return
+				}
+				if strings.EqualFold(job.Status, templatecenter.JobStatusReady) {
+					conflictErr := fmt.Errorf("%w: job %s is already %s, cannot flip to %s",
+						templatecenter.ErrTerminalJobStatusFlip, jobID, job.Status, newStatus)
+					log.G(ctx).Warnf("template job status callback rejected: job_id=%s err=%v", jobID, conflictErr)
+					c.JSON(http.StatusConflict, gin.H{"error": conflictErr.Error()})
+					return
+				}
 			}
 		} else if err := templatecenter.UpdateTemplateImageJobIfTransitionAllowed(ctx, jobID, values, newStatus); err != nil {
 			if errors.Is(err, templatecenter.ErrTerminalJobStatusFlip) {

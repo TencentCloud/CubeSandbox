@@ -17,7 +17,6 @@ existing versions; dependency/toolchain upgrades are not a test fix.
 REPO=$(pwd)
 python3 -m unittest discover -s tests/e2e/webhook -p test_receiver.py -v
 python3 -m unittest discover -s tests/e2e/webhook -p test_resources.py -v
-python3 -m unittest discover -s tests/e2e/webhook -p test_storage_proxy.py -v
 cd "$REPO/tests/e2e/sdk_compat"
 python3 -m pytest --confcutdir=. cases/framework/test_webhook.py -q
 python3 -m pytest --confcutdir=. --collect-only cases/lifecycle/test_webhook*.py -q
@@ -27,7 +26,7 @@ Receiver tests cover bounded records/concurrency, raw body and headers, 503,
 disconnect, retry identity and actual rejection policies. Resource tests cover
 path/symlink escape, exact labels, units and executable ownership. The small Unix
 RPC fixture tests native forwarding and local snapshot rejection. None of these
-is a six-event platform run; collection is only discovery.
+is a lifecycle platform run; collection is only discovery.
 
 Use the repository's existing Go toolchain or builder, from `CubeMaster`:
 
@@ -74,7 +73,7 @@ finally path restores configuration and receiver mode. HTTP counters belong only
 to HTTP; terminal counters require successful store Complete. Budget exhaustion
 may leave cancellation unconfirmed, with memory Close reporting actual discards.
 
-## Real six-event run
+## Real lifecycle run
 
 Reuse a healthy Master/Cubelet/API deployment and a real READY template. The
 runner does not provision a platform, change mounts or repair storage. Copy and
@@ -105,6 +104,17 @@ webhooks:
         - sandbox.lifecycle.checkpointed
         - sandbox.lifecycle.updated
         - sandbox.lifecycle.killed
+        # Extension events covered by test_webhook_resources.py:
+        - template.lifecycle.build.started
+        - template.lifecycle.build.completed
+        - template.lifecycle.build.failed
+        - template.lifecycle.deleted
+        - template.lifecycle.migrated
+        - template.lifecycle.snapshot.created
+        - template.lifecycle.snapshot.deleted
+        - template.lifecycle.snapshot.rollback.completed
+        - volume.lifecycle.created
+        - volume.lifecycle.deleted
 ```
 
 Restart the dedicated Master under your deployment procedure. In one shell:
@@ -130,9 +140,17 @@ In another shell:
 ```bash
 cd "$REPO/tests/e2e/sdk_compat"
 SDK_E2E_TRACE=true SDK_E2E_REPORT_DIR=/absolute/fresh/evidence/sdk \
-  python3 -m pytest --run-e2e --confcutdir=. cases/lifecycle/test_webhook.py -vv \
+  python3 -m pytest --run-e2e --confcutdir=. \
+  cases/lifecycle/test_webhook.py cases/lifecycle/test_webhook_resources.py -vv \
   --junitxml=/absolute/fresh/evidence/junit.xml
 ```
+
+`test_webhook_resources.py` exercises the ten extension events through real SDK
+and Volume API operations: snapshot create/rollback/delete, template
+build/delete, redo/migrated and volume create/delete. It needs the extension
+events listed in the subscription above and a `WEBHOOK_TEST_TEMPLATE_IMAGE`
+(default `cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:latest`)
+whose `49999/health` probe is reachable.
 
 This uses actual SDK operations, including checkpoint, pause/resume and kill.
 Async acceptance is separate from handler success. Metadata is checked only on
@@ -159,8 +177,7 @@ requires user `webhook_test_1903` and the matching isolated MySQL container.
 | `test_webhook_delivery.py` | Disabled/invalid config, static startup subscriptions, fanout/filter, SIGTERM/restart loss. `HTTP_FAILURES=1` covers finite 400/401/422/503/disconnect/5s timeout attempts and metric deltas. Fanout requires `CONCURRENT_RECEIVER_URL/LOG`. |
 | `test_webhook_boundaries.py` | `NODE_FAULTS=1`, owned node unit/binary, XFS root, egress container and LCM unit as applicable. Preserve node failure negatives and sync/async/paused/timeout destroy behavior. `BUSINESS_PROXY_DIR` plus inventoried business Redis tests HGET fallback and HSET/XADD best-effort faults. |
 | `test_webhook_completion_boundaries.py` | Existing business RESP proxy for create rollback and async cleanup; `NODE_CLI/SOCKET` for full-ID node observations. `DATABASE_FAULTS=1` plus owned MySQL for Complete/READY/spec failures and warn-only paused binding deletion. `PROXY_FAULTS=1` plus owned CubeProxy for resume purge. Receiver rejection and metadata limits need only Master/receiver control. |
-| `test_webhook_storage.py` | `STORAGE_BACKEND=xfs` or `s3`, matching real template, receiver and `MASTER_URL`: local READY and actual same-node user snapshot restore. No control opt-in needed. |
-| `test_webhook_s3_boundaries.py` | `STORAGE_BACKEND=s3`, `STORAGE_PROXY_MODE` with the narrow local snapshot fixture below; pause/checkpoint failure negatives. |
+| `test_webhook_storage.py` | `STORAGE_BACKEND=xfs`, `jfs` or `cubestor`, matching real template, receiver and `MASTER_URL`: local READY and actual same-node user snapshot restore. No control opt-in needed. |
 | `test_webhook_tls.py` | `TLS_CA` and trusted/untrusted/wrong-host HTTPS endpoints forwarding to the receiver log. Scope `SSL_CERT_FILE` to the dedicated Master. No global CA changes or disabled verification. |
 
 Run the selected file with the same `--run-e2e --confcutdir=.` and fresh
@@ -172,23 +189,9 @@ proxy test. If that external fixture is unavailable, record the missing
 integration coverage; the Go business Redis regressions remain independently
 runnable.
 
-For S3 local rejection only, point the dedicated node's existing storage socket
-configuration at a proxy under RUN_ROOT using your deployment procedure:
-
-```bash
-printf 'forward\n' > "$WEBHOOK_TEST_STORAGE_PROXY_MODE"
-python3 "$REPO/tests/e2e/webhook/storage_proxy.py" \
-  --upstream "$WEBHOOK_TEST_RUN_ROOT/rcow/native.sock" \
-  --listen "$WEBHOOK_TEST_RUN_ROOT/proxy-local-snapshot/rpc.sock" \
-  --control "$WEBHOOK_TEST_STORAGE_PROXY_MODE" \
-  --evidence "$WEBHOOK_TEST_RUN_ROOT/proxy-local-snapshot/faults.jsonl"
-```
-
-Only `forward` and `snapshot-error` are supported; no fabricated success, export
-reply manipulation, HTTP upload proxy, independent-node orchestration or host
-reboot. Existing small Go upload-reconciliation tests retain local READY/no-repeat
-checks. Run XFS and S3 separately and report their actual backend; one backend's
-result cannot establish the other's behavior. Deterministic queue capacity,
+Existing small Go upload-reconciliation tests retain local READY/no-repeat
+checks. Run each backend separately and report its actual backend; one
+backend's result cannot establish another's behavior. Deterministic queue capacity,
 DNS/SSRF/allowlist, TLS/hostname, proxy/redirect/POST-replay protection and webhook's
 own two-second shutdown budget are exercised in Go components. The platform
 SIGTERM observation includes existing App/systemd shutdown, not just that budget.

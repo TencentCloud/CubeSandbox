@@ -21,11 +21,10 @@
 - `build.env.example`：构建机环境变量模板，用于组装发布包。
 - `lib/common.sh`：公共 shell 函数。
 - `scripts/one-click/`：systemd 托管部署安装后使用的校验与维护辅助脚本。
-- `terraform/tencentcloud/`：在腾讯云上部署**集群版** CubeSandbox 的 Terraform 部署器（TKE 控制面 + CVM 计算节点）。`create.sh` 为入口，`destroy.sh` 负责整体销毁。这些文件同时位于发布包顶层和 `sandbox-package` 内（见“腾讯云集群部署”）。
 
 ## 生命周期安装前提（控制和计算节点）
 
-CubeMaster 管理生命周期变更，Cubelet 观察节点流量，Proxy 直接向 Master 申请唤醒；没有模式开关。首次安装或升级前，在控制主机的 `.env` 中用 `CUBE_SANDBOX_CUBE_PROXY_IMAGE` 指定与当前版本匹配的 Proxy 镜像（建议用镜像摘要），并按下表配置凭据。systemd 与 pidfile 启动均使用这些文件，安装器不会生成用于兜底的共享令牌。若使用 TKE 控制面和 CVM 计算节点，请按 [`terraform/tencentcloud/env.example`](terraform/tencentcloud/env.example) 分别配置 TKE Secret 与每台 CVM 的节点凭据。
+CubeMaster 管理生命周期变更，Cubelet 观察节点流量，Proxy 直接向 Master 申请唤醒；没有模式开关。首次安装或升级前，在控制主机的 `.env` 中用 `CUBE_SANDBOX_CUBE_PROXY_IMAGE` 指定与当前版本匹配的 Proxy 镜像（建议用镜像摘要），并按下表配置凭据。systemd 与 pidfile 启动均使用这些文件，安装器不会生成用于兜底的共享令牌。
 
 保留 Proxy 的服务注册和可达的 `CUBE_PROXY_ADMIN_URL`：Master 恢复后仍调用 `/admin/backend_cache/delete` 清理路由。在 `cubemaster.env` 和 `cube-proxy.env` 中配置**同一 `CUBE_PROXY_ADMIN_TOKEN`**。升级时把原有 `CUBE_ADMIN_TOKEN` 迁入这两个角色文件（或在排空期间同时轮换），从共享环境中删除。仅向可信控制面开放管理监听。
 
@@ -62,9 +61,9 @@ make help               # 查看全部根 target
 
 ## 支持的操作系统
 
-- 构建 / 部署执行机：推荐使用 Linux。腾讯云 Terraform 部署脚本（`terraform/tencentcloud/create.sh` 和 `destroy.sh`）也支持 macOS，包括 macOS 默认的 Bash 3.2 环境。
+- 构建 / 部署执行机：推荐使用 Linux。
 - Windows：不支持原生 `cmd.exe` / PowerShell 直接执行。Windows 用户请通过 WSL2（Ubuntu 或其他 Linux 发行版）运行这些 shell 脚本。
-- 目标机：one-click 运行时要求 Linux，并依赖 systemd 与 Docker/containerd 能力。腾讯云 Terraform 部署器会创建 Linux CVM/TKE 资源，并通过 SSH 完成配置。
+- 目标机：one-click 运行时要求 Linux，并依赖 systemd 与 Docker/containerd 能力。
 
 ## 构建输入
 
@@ -169,7 +168,7 @@ deploy/one-click/dist/cube-sandbox-one-click-<version>.tar.gz
 - `containerd-shim-cube-rs`、`cube-runtime`
 - 本地构建得到的 `cube-image/cube-guest-image-cpu.img`（含 `cube-init` 作为 `/sbin/init`）
 - 独立的 `cube-agent/cube-agent.ext4`（+ `cube-agent/version`）
-- `cubeproxy/` 目录（运行时拉取预构建镜像；`build-context` 仅供私有 TCR 重建）
+- `cubeproxy/` 目录（compose 模板、global.conf 模板与 nginx 模板）
 - `support/` 目录及其 compose 模板
 - `webui/` 目录、compose 模板、nginx 配置和已构建的 `web/dist` 静态资源
 - 基于 `vmlinux` 现场打包得到的 `cube-kernel-scf.zip`
@@ -189,7 +188,7 @@ one-click 不会在目标机额外创建一层全局 `configs/`，而是直接�
 - `cubeproxy/` -> `/usr/local/services/cubetoolbox/cubeproxy/`
 - `webui/` -> `/usr/local/services/cubetoolbox/webui/`
 
-其中 `Cubelet` 直接使用仓库内现成的 `dynamicconf/conf.yaml`，其内置 network runtime 直接读取 `Cubelet/config/config.toml` 中的网络插件配置；`cube-api` 和 `cubeops` 都从 `.one-click.env` 读环境变量。CubeOps 仓库相关项是 `CUBE_OPS_WAREHOUSE_*`（超时、GitHub/CNB 白名单和 token）以及 `CUBE_OPS_S3_*`；默认复用 Volume 的 MinIO/S3 连接、用独立的 `cube-ops` 桶，不需要额外配置。`CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO` 用于控制全新安装时初始化的集群默认 `paused_resource_release_ratio`（留空为自动模式：开启 `ONE_CLICK_ENABLE_CUBESTOR=1` 或 `ONE_CLICK_ENABLE_JFS=1` 时为 `1`，否则为 `0`；旧版升级默认保持 `0`，可通过 `.env` 或进程环境变量显式覆盖）。一键安装不写 CubeOps YAML。`cube-api` 默认监听 `0.0.0.0:3000` 并转发到本机 `cubemaster`。MySQL/Redis 固定部署到 `/usr/local/services/cubetoolbox/support`，以 Docker 容器运行并由专用 systemd service 管理；`cube proxy` 固定部署到 `/usr/local/services/cubetoolbox/cubeproxy`，从发布包内 build context 本地构建镜像，并由 systemd 管理。WebUI 固定部署到 `/usr/local/services/cubetoolbox/webui`，默认监听 `12088`，通过标准 nginx 容器托管发布包里的 `webui/dist`，并通过 Docker `host-gateway` 把 `/cubeapi` 反代到宿主机 CubeAPI；其生命周期同样由 systemd 托管。
+其中 `Cubelet` 从 `dynamicconf/conf.yaml` 读取安装时选定的沙箱 DNS，其内置 network runtime 直接读取 `Cubelet/config/config.toml` 中的网络插件配置；`cube-api` 和 `cubeops` 都从 `.one-click.env` 读环境变量。CubeOps 仓库相关项是 `CUBE_OPS_WAREHOUSE_*`（超时、GitHub/CNB 白名单和 token）以及 `CUBE_OPS_S3_*`；默认复用 Volume 的 MinIO/S3 连接、用独立的 `cube-ops` 桶，不需要额外配置。`CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO` 用于控制全新安装时初始化的集群默认 `paused_resource_release_ratio`（留空为自动模式：开启 `ONE_CLICK_ENABLE_CUBESTOR=1` 或 `ONE_CLICK_ENABLE_JFS=1` 时为 `1`，否则为 `0`；旧版升级默认保持 `0`，可通过 `.env` 或进程环境变量显式覆盖）。一键安装不写 CubeOps YAML。`cube-api` 默认监听 `0.0.0.0:3000` 并转发到本机 `cubemaster`。MySQL/Redis 固定部署到 `/usr/local/services/cubetoolbox/support`，以 Docker 容器运行并由专用 systemd service 管理；`cube proxy` 固定部署到 `/usr/local/services/cubetoolbox/cubeproxy`，运行时拉取预发布的 cube-proxy 镜像，并由 systemd 管理。WebUI 固定部署到 `/usr/local/services/cubetoolbox/webui`，默认监听 `12088`，通过标准 nginx 容器托管发布包里的 `webui/dist`，并通过 Docker `host-gateway` 把 `/cubeapi` 反代到宿主机 CubeAPI；其生命周期同样由 systemd 托管。
 
 若 COS/OBS 端点要求虚拟主机寻址，在 `.env` 中设置
 `CUBE_S3_ADDRESSING_STYLE=virtual`。CubeMaster 和 CubeTemplateCenter 使用此共享配置。
@@ -201,37 +200,27 @@ one-click 不会在目标机额外创建一层全局 `configs/`，而是直接�
 `.env` 优先于安装器进程环境，显式空值会清除旧配置，省略的键保留旧值。
 `CUBE_OPS_S3_ADDRESSING_STYLE` 为空时继承共享值。
 原有升级合并流程需要 `python3`。仓库仍使用独立的 `cube-ops` 存储桶，
-新的寻址方式不作用于 S3 Volume 插件和 S3lvol；它们的连接信息仍来自 `CUBE_S3_*`。
+新的寻址方式不作用于 S3 Volume 插件；其连接信息仍来自 `CUBE_S3_*`。
 
 ### OpenTelemetry 链路追踪（可选）
 
-链路追踪默认关闭。请在**安装前**在 `.env` 中设置 `OTEL_EXPORTER_OTLP_ENDPOINT`，然后（重新）执行 `install.sh` 生效——全新安装与升级同样适用。
+链路追踪默认关闭。在 `install.sh` 同级 `.env` 中随可观测栈一并开启，再（重新）执行 `sudo ./install.sh`：
 
-也可设置 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`。两者同时设置时，traces 专用地址优先；两个值都为空时才关闭追踪。
-
-接收端是外部自备的 OTLP/**gRPC** 接收器——OpenTelemetry Collector 或 Tempo 的 OTLP/gRPC 接收端。明文场景下取值为 `http://<receiver-host>:<OTLP-gRPC-port>`，其中 `receiver-host` 与 `OTLP-gRPC-port` 是接收端实际的 IP 或 DNS 名以及 gRPC 监听端口。请填接收端的 OTLP/gRPC 地址，而不是 Grafana/Tempo 的查询地址。例如：
-
-```bash
-OTEL_EXPORTER_OTLP_ENDPOINT=http://10.0.0.5:4317
+```dotenv
+ONE_CLICK_ENABLE_OBSERVABILITY=1
+CUBE_TRACES_ENABLED=1
+# 可选：对之后新建的沙箱同时采集 cube-agent span
+# CUBE_TRACES_GUEST_ENABLED=1
+# 可选：按 10% 对新根请求采样，同时保持跨服务父级采样决策一致
+# OTEL_TRACES_SAMPLER=parentbased_traceidratio
+# OTEL_TRACES_SAMPLER_ARG=0.1
 ```
 
-Span 来自沙箱生命周期各服务——CubeAPI、CubeMaster、CubeTemplateCenter、Cubelet，以及由 Cubelet 启动的 CubeShim。各服务以各自的服务名上报（`cube-api`、`cubemaster`、`cubetemplatecenter`、`cubelet`、`cube-shim`），因此**不要**设置共享的 `OTEL_SERVICE_NAME`。
+- **开箱即用**：自动部署本机 Collector、首节点内置 Tempo 与 Grafana `cubesandbox-traces` 看板。仅在转发外部 OTLP/gRPC 接收端时才需设置 `CUBE_TRACES_OTLP_ENDPOINT`（设置后将跳过部署内置 Tempo）。
+- **重启影响**：切换追踪开关会重启一次 CubeAPI、CubeMaster、CubeTemplateCenter、CubeProxy 和 Cubelet。运行中的沙箱不受影响（存量 `CubeShim` 保持旧配置，新建沙箱自动生效）。显式设置的 `OTEL_EXPORTER_OTLP_*` 或 `CUBE_PROXY_OTEL_ENDPOINT` 直连地址不会被覆盖。
+- **关闭方式**：在 `.env` 中设置 `CUBE_TRACES_ENABLED=0` 并重跑 `sudo ./install.sh`（请勿用 `cp env.example .env` 覆盖现有 `.env`，否则会重置所有可选开关）。
 
-安装器会把 endpoint 持久化到 `.one-click.env`，各单元通过 `EnvironmentFile` 加载；重新执行安装后，CubeAPI、CubeMaster、CubeTemplateCenter、Cubelet 会读到新值，因此已有沙箱的请求 span 也会导出。
-
-CubeShim 是例外：它是 Cubelet 为每个沙箱单独启动的进程，只有在新的 shim 进程启动时才继承 Cubelet 的环境变量，因此已在运行的 shim 会保留旧设置，只有新启动沙箱后 CubeShim 的 span 才生效。
-
-由于这两个 endpoint 是开关式配置项，若要关闭追踪，在 `.env` 中将 `OTEL_EXPORTER_OTLP_ENDPOINT=` 和 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=` 都设为空值并重新执行 `install.sh` 即可——请勿直接用 `cp env.example .env` 覆盖现有 `.env`，否则会把所有可选开关重置为默认值。
-
-one-click 不会安装任何接收端。
-
-要查看某个 trace，可在追踪后端按 trace ID 查询，或用 TraceQL，例如：
-
-```traceql
-{ resource.service.name = "cubelet" && name = "cubelet.sandbox.pause" }
-```
-
-被追踪的工作流以及如何解读 trace，见 [分布式链路追踪](../../docs/zh/guide/tracing.md)。
+采样策略、外部后端鉴权、直连导出及 Grafana / TraceQL 检索见[分布式链路追踪](../../docs/zh/guide/tracing.md)；端口与完整环境变量见[可观测性部署指南](../../docs/zh/guide/observability.md)。
 
 ## 目标机安装
 
@@ -272,10 +261,9 @@ curl -fsSL https://raw.githubusercontent.com/tencentcloud/CubeSandbox/master/dep
 `CUBE_METRICS_OTLP_HTTP_ENDPOINT` / `CUBE_LOGS_OTLP_HTTP_ENDPOINT` /
 `CUBE_LOGS_ES_ENDPOINT` 只配置数据去向，不会独立
 开启监控。本地解压安装请直接修改 `.env` 中的开关；在线管道安装则按上例通过
-`sudo env` 传入。节点 Collector 仅采集 Cubelet 沙箱资源指标、网络指标和
-`/data/cubelet/log/<sandbox-id>/{stdout,stderr}` 中的沙箱标准输出/标准错误日志。
+`sudo env` 传入。开启 `ONE_CLICK_ENABLE_OBSERVABILITY=1` 后默认仅启用指标栈（含沙箱资源与网络指标、Cubelet `/v1/metrics`、宿主机指标、组件 `/metrics`：CubeMaster `:8089`、CubeTemplateCenter `:8090`、CubeAPI `:13000`、CubeOps `:3010`、CubeProxy `:18082`、CubeEgress `:9091`，以及启用时的 Cubestor `:19092`；另含 Prometheus 与 Grafana）；Prometheus 在控制面节点 `CUBE_SANDBOX_NODE_IP` 为私网 IPv4 时默认监听 `<CUBE_SANDBOX_NODE_IP>:9092`（方便计算节点通过内网推送指标），否则回退到 `127.0.0.1:9092`（可通过 `CUBE_PROMETHEUS_LISTEN_ADDRESS` 显式覆盖）。
 
-日志后端支持 `CUBE_LOGS_BACKEND=loki|elasticsearch`，默认和后续建议均为 Loki；
+日志采集与内置日志后端默认关闭，按需通过 `CUBE_LOGS_ENABLED=1` 开启（额外加 `CUBE_LOGS_COMPONENTS_ENABLED=1` 开启组件日志）。日志后端支持 `CUBE_LOGS_BACKEND=loki|elasticsearch`，默认和后续建议均为 Loki；
 已有 ES 平台或需要复杂全文检索时可选择 Elasticsearch。安装器一次只启用一个日志
 后端，不默认双写。
 组件版本、Collector 配置、外部后端和运维命令见
@@ -307,27 +295,49 @@ sudo ./down.sh
 sudo /usr/local/services/cubetoolbox/scripts/cubestor/enable.sh
 ```
 
-### CubeS3lvol 的停止与升级语义
+<details>
+<summary>从 v0.9.x 升级（旧版 CubeS3lvol 后端已移除）</summary>
 
-> **即将废弃（自 v0.9.0 起，计划在 v1.0.0 移除）：**
-> CubeS3lvol（`ONE_CLICK_ENABLE_S3LVOL=1`、`backend=s3`）即将废弃，跨机快照与暂停恢复请改用 JuiceFS（`ONE_CLICK_ENABLE_JFS=1`、`backend=jfs`）。S3 Volume 插件与 S3 制品存储不受影响。
+`CubeS3lvol`（`ONE_CLICK_ENABLE_S3LVOL=1`、`backend=s3`）已在 v1.0.0 移除。原有 `s3` 模板、快照与暂停沙箱无法恢复，也不支持原地迁移，请删除后改用 `cubestor`（`ONE_CLICK_ENABLE_CUBESTOR=1`）或 `jfs`（`ONE_CLICK_ENABLE_JFS=1`）重新创建。
 
-CubeS3lvol（s3lvol）作为 `cube-sandbox-*` 角色 target 的 `Wants=` 成员被统一管理：
+安装器不会停止或杀死正在运行的旧版 CubeS3lvol 数据面。如果它仍然存在，安装器会退出并打印本机要执行的命令；执行后重新运行安装器。
 
-- **停止（`down.sh` / `systemctl stop cube-sandbox-{control,compute}.target`）**：s3lvol 单元会走 `cube-s3lvol-stop.sh` 的**条件卸载**——target 进程存活时完整执行 `rcow_stop.sh`（断开 initiator → 卸载 lvstore/回刷 → 终止 target），target 已崩溃时只清理 target 侧残留、绝不断开 NVMf initiator。`down.sh` 只停止服务，**不删除任何数据**（`/data/cubelet/rcow/wal_bdev.img` 与 bstore 元数据保留），再次启动走 attach/replay 恢复。
-- **升级（`install.sh` 升级模式）**：组件安装到**版本化目录**（`CubeS3lvol-<version>/`），裸名 `CubeS3lvol` 是指向它的软链；被替换的版本保留在旁边，更旧的会被清理。
-  - **首次升级**（旧装、或 target 过旧无法自述盘上格式、或脚本早于改名 `rcow_upgrade.sh`）：target 走**停止再启动**，仅这一次有中断。具体原因由 `install.sh` 说明。
-  - **此后每次升级都是原地热升级**：在线 checkpoint、直接 kill，替换进程重建同一套 NQN/(subsys, nsid)/UUID 网格，因此 host 重连到同一个 `/dev/nvmeXnY`，sandbox 的 I/O 只是暂停（约 8s）。initiator 全程不断开，lvstore 从不卸载。checkpoint 没能推上去的数据在共享内存 write-back 环里，不在磁盘 WAL 中，由同一节点上的替换进程 replay 这个环。节点重启会丢掉还没进入 S3 的记录。kill 前的 flush 默认被跳过（`RCOW_HOT_FLUSH_MS=0`）。新进程已经在服务，或已经 attach 了 lvstore 之后，脚本拒绝回滚到旧二进制。该步骤在 `install.sh` 停掉其它组件**之前**运行，因为 prepare 与 layout 快照都需要活着的 target 和 S3 端点。
-  - 若替换后布局未能完整恢复，只有新进程既没有开始服务、也没有 attach lvstore 时才会**回滚**到上一版本。已经服务或已经 attach 的，脚本让新版本继续跑。`install.sh` 仍会把其余部分装完，然后以非零退出。发生回滚时节点是完整的，但 s3lvol 仍是旧版本。
-  - `wal_bdev.img` **永不覆盖**（仅首次安装创建，其尺寸固定 journal/WAL 布局），`.one-click.env` 中 `RCOW_*` 配置经升级合并保留。热升级的两个旋钮 `RCOW_HOT_FLUSH_MS`（默认 `0`，跳过 kill 前 flush）与 `RCOW_HOT_PREPARE_SUSPEND_MS`（默认 `60000`，单次 flusher hold 的上限）也会写入 `.one-click.env`，可直接按常规 `.env` 方式调整。
-- **启停开关**：推荐 `ONE_CLICK_ENABLE_S3LVOL=0|1 ./install.sh`（upgrade 同样生效）。或在包内 `.env` **只写这一项** 再重跑 `install.sh`。不要整份 `cp env.example .env` 再 upgrade，否则这个开关会被重置成 `0`。不必再手改 `.one-click.env`。也可以直接 `systemctl enable/disable cube-sandbox-s3lvol.service`。`CUBE_PVM_ENABLE` 遵循同样规则：出现在 `.env` 或进程环境中即视为显式设置（整份 `cp` 同样会把它重置为 `0`）。
-- **S3 后端**：启用后 `install.sh` 用 `CUBE_S3_*` 自动写出 `/data/cubelet/s3.cfg`（默认对接内置 MinIO；配了外部 S3 就跟外部走）。s3lvol 使用独立桶 `CUBE_S3LVOL_BUCKET`（默认 `cube-s3lvol`），与 volume 插件的 `cube-volumes` 分开。supervisor 启动前会用 stdlib SigV4 工具幂等建桶，不依赖 awscli。手写且不含 one-click sentinel 的 `s3.cfg` 不会被覆盖。开发机上旧的 `/data/cubelet/cos.cfg` **不会回落**，请改名为 `s3.cfg` 并换成新字段名。
+unit 还存在时先停 unit。旧程序目录还在时，按提示执行 `rcow_stop.sh` 是更干净的停机方式；之后再断开残留控制器、停掉仍存活的进程。确认没有残留进程：
+
+```bash
+pgrep -af '(^|/)s3lvol_tgt([[:space:]]|$)'   # 必须没有输出
+```
+
+使用 `-f`：只按进程名检查可能漏掉正在运行的目标。
+
+确认只剩数据（数据库记录或旧本地数据文件）后，输入 `yes` 或设置 `ONE_CLICK_CONFIRM_S3LVOL_REMOVAL=1`。确认开关不能绕过仍在运行的数据面。已停止但仍 enabled 的旧 unit 会被直接移除，不再要求确认。
+
+数据面停止后，安装器会移除旧程序目录、unit 与日志轮转配置；本地数据文件与对象桶保留，供手工清理。确认不再需要后删除：
+
+```bash
+sudo rm -f /data/cubelet/s3.cfg /data/cubelet/rcow/wal_bdev.img
+sudo rm -rf /data/cubelet/storage/s3
+mc rb --force <ALIAS>/cube-s3lvol     # MinIO 客户端
+aws s3 rb s3://cube-s3lvol --force    # 或 AWS CLI
+```
+
+</details>
 
 控制节点安装完成后，可以打开 Dashboard：
 
 ```bash
 http://<target-host>:12088
 ```
+
+### 平台全局出网黑名单
+
+全局黑名单只在各计算节点的 `Cubelet/dynamicconf/conf.yaml` 中修改。`install.sh` 和 `install-compute.sh` 均不接受黑名单参数。`--mode=install` 会将 `Cubelet/dynamicconf/conf.yaml` 重置为安装包默认值（`deny_enabled: false`，预填 14 条 IPv4 网段）；`--mode=upgrade` 会原样保留已有的 `common.global_egress_policy`、`common.default_dns_servers` 与 `common.operator_allow_out`，仅对缺失字段采用安装包默认值。已有策略中省略 `deny_out`、设为 `null` 或 `[]` 均不拦截任何网段。要关闭黑名单但保留列表，只将 `deny_enabled` 改为 `false`。
+
+升级请使用 `--mode=upgrade`。安装脚本在停服前使用新包中的 `cubecli` 校验暂存的 `common.global_egress_policy` 与 `common.operator_allow_out`（包括继承的配置），无效配置会中止升级。旧配置在覆盖前备份到 `<安装目录>/.backup/upgrade-<时间戳>/Cubelet/dynamicconf/conf.yaml`。
+
+请确认 `deny_out` 覆盖宿主机、云元数据与管控服务，同时排除沙箱必需访问的 DNS 与共享服务 IP。核对并验证必需服务可达后，建议逐台将 `deny_enabled` 设为 `true`。新节点如需从首个业务沙箱起就执行黑名单，请在允许调度前用 `sudo cubevsmapdump --map global_deny_out` 核对生效网段。Cubelet 自动热加载 `Cubelet/dynamicconf/conf.yaml` 中的 `common.global_egress_policy`。修改 `common.operator_allow_out` 后需重启 Cubelet 读取新列表；新建沙箱使用新列表，存量沙箱保留原放行项，直到其网络策略更新或重新安装。
+
+完整配置示例和回滚步骤见[平台全局出网策略](../../docs/zh/guide/network-policy.md#平台全局出网策略)。从 `v0.9.0` 及之前版本升级前，请核对[存量沙箱的 DNS 放行和 HostPort 会话超时后的重连要求](../../docs/zh/guide/network-policy.md#升级兼容性)。
 
 安装前可以在 `.env` 里显式设置当前节点内网 IP；如果不设置，`install.sh` 会尝试自动探测 `eth0` 的 IPv4：
 
@@ -521,6 +531,27 @@ CUBE_S3_S3FS_EXTRA_OPTS=-ouse_path_request_style
 
 模板分发也会用到这个地址：模板制品存放在 S3 时，CubeMaster 会把基于控制节点 `CUBE_S3_ENDPOINT` 签名的预签名 URL 下发给 Cubelet，由 Cubelet 直接下载。计算节点需要能访问该地址；使用 HTTPS 时还需信任其证书，Cubelet 环境中的代理设置同样生效。访问不到时，Cubelet 会在短暂超时后改为通过 CubeMaster 下载。若希望始终通过 CubeMaster 下载，在控制节点 `.one-click.env` 中设置 `CUBE_MASTER_ARTIFACT_DIRECT_DOWNLOAD_DISABLED=true` 并重启 `cube-sandbox-cubemaster`。
 
+### JuiceFS Volume 插件
+
+一键包已内置并注册 JuiceFS 插件（驱动名 `juicefs`）与客户端。首次使用前，请在 `volume-juicefs.conf` 中配置元数据库（文件系统初始化与配置项说明见 [`examples/volume/juicefs/README.zh.md`](../../examples/volume/juicefs/README.zh.md)）；把 `META_URL` 和 `META_PASSWORD` 写在该文件中，无需修改 `.env`。
+
+单机 all-in-one 部署需要配置下面两处；控制面与计算面分开部署时，在对应节点配置各自路径：
+
+```bash
+# 计算节点
+sudo install -m 600 /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf.example \
+  /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf
+sudo vi /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf
+
+# 控制节点
+sudo install -m 600 /usr/local/services/cubetoolbox/CubeMaster/plugin/volume-juicefs.conf.example \
+  /usr/local/services/cubetoolbox/CubeMaster/plugin/volume-juicefs.conf
+sudo vi /usr/local/services/cubetoolbox/CubeMaster/plugin/volume-juicefs.conf
+```
+
+- 控制节点和计算节点均需具备宿主机 `/dev/fuse`。
+- 升级时会保留 `volume-juicefs.conf`。若此前按文档手工安装过，将原 `volume-juicefs.conf` 复制到上面对应路径即可（单机部署两处都需要）。
+
 `cube proxy` 和它的 DNS 解析在 one-click 里是必选能力，`.env` 中这两个值必须保持为 `1`：
 
 ```bash
@@ -600,8 +631,6 @@ export E2B_API_KEY=e2b_000000
 - 若启用 `ONE_CLICK_ENABLE_TENCENT_DOCKER_MIRROR=1` 且 `/etc/docker/daemon.json` 已存在，需要 `python3`
 - 若打包内 `Cubelet/config/config.toml` 启用了 `storage_backend = "cubecow"`，还会额外检查：
   `mkfs.ext4`、`mount`、`umount`、`losetup`
-- 若 `ONE_CLICK_ENABLE_S3LVOL=1` 且包内存在 `CubeS3lvol/bin/s3lvol_tgt`，还会额外检查：
-  `nvme`（nvme-cli）、`python3`、`truncate`，`s3lvol_tgt` 剩余的共享库（`ldd`；OpenSSL 已静态链入），以及（x86_64）`/proc/cpuinfo` 里的 `avx2`。发布包按 Haswell/AVX2 编，不是打包机的 `native`。缺 `nvme` 时 `install.sh` 会通过系统包管理器自动安装 `nvme-cli`。系统 `python3` 必须能跑通 `CubeS3lvol/scripts/rpc.py --help`（3.8 即可；发布包里的启动器会补上 SPDK 客户端所需的 3.9 `argparse` 接口）。
 
 推荐安装包（覆盖上述 `cubecow` 依赖）：
 
@@ -617,17 +646,6 @@ sudo apt-get install -y e2fsprogs util-linux
 # OpenCloudOS / RHEL / CentOS
 sudo dnf install -y e2fsprogs util-linux || \
 sudo yum install -y e2fsprogs util-linux
-```
-
-启用 `ONE_CLICK_ENABLE_S3LVOL=1` 时额外安装包（库依赖；`nvme-cli` 由 `install.sh` 自动安装）：
-
-```bash
-# Debian / Ubuntu
-sudo apt-get install -y python3 libaio1 libnuma1 uuid-runtime
-
-# OpenCloudOS / RHEL / CentOS
-sudo dnf install -y python3 libaio libnuma libuuid || \
-sudo yum install -y python3 libaio libnuma libuuid
 ```
 
 ### control 角色（`install.sh`，默认）
@@ -655,11 +673,10 @@ sudo yum install -y python3 libaio libnuma libuuid
 
 条件命令：
 
+- 说明（无需用户操作）：当 `mke2fs` 支持 tar 输入（带 libarchive 的 `e2fsprogs >= 1.47.1`）时，CubeTemplateCenter 会自动启用无特权层流式 ext4 构建（可通过 `CUBE_TEMPLATE_CENTER_LAYER_STREAM_EXT4_ENABLED=false` 关闭）；更老的宿主机自动回退到 rootfs 目录构建（若启用了 loop-mount 则优先 loop-mount）。
 - 若启用 `ONE_CLICK_ENABLE_TENCENT_DOCKER_MIRROR=1` 且 `/etc/docker/daemon.json` 已存在，需要 `python3`
 - 若打包内 `Cubelet/config/config.toml` 启用了 `storage_backend = "cubecow"`，还会额外检查：
   `mkfs.ext4`、`mount`、`umount`、`losetup`
-- 若 `ONE_CLICK_ENABLE_S3LVOL=1` 且包内存在 `CubeS3lvol/bin/s3lvol_tgt`，还会额外检查：
-  `nvme`（nvme-cli）、`python3`、`truncate`，`s3lvol_tgt` 剩余的共享库（`ldd`；OpenSSL 已静态链入），以及（x86_64）`/proc/cpuinfo` 里的 `avx2`。发布包按 Haswell/AVX2 编，不是打包机的 `native`。缺 `nvme` 时 `install.sh` 会通过系统包管理器自动安装 `nvme-cli`。系统 `python3` 必须能跑通 `CubeS3lvol/scripts/rpc.py --help`（3.8 即可；发布包里的启动器会补上 SPDK 客户端所需的 3.9 `argparse` 接口）。
 
 推荐安装包（覆盖上述 `cubecow` 依赖）：
 
@@ -675,17 +692,6 @@ sudo apt-get install -y e2fsprogs util-linux
 # OpenCloudOS / RHEL / CentOS
 sudo dnf install -y e2fsprogs util-linux || \
 sudo yum install -y e2fsprogs util-linux
-```
-
-启用 `ONE_CLICK_ENABLE_S3LVOL=1` 时额外安装包（库依赖；`nvme-cli` 由 `install.sh` 自动安装）：
-
-```bash
-# Debian / Ubuntu
-sudo apt-get install -y python3 libaio1 libnuma1 uuid-runtime
-
-# OpenCloudOS / RHEL / CentOS
-sudo dnf install -y python3 libaio libnuma libuuid || \
-sudo yum install -y python3 libaio libnuma libuuid
 ```
 
 ## 前置条件
@@ -722,189 +728,3 @@ sudo yum install -y python3 libaio libnuma libuuid
 - 验证宿主 `/etc/resolv.conf` 是否走该入口：`cat /etc/resolv.conf` 应能看到 `nameserver 169.254.254.53`（两条路径均如此）。
 - 验证容器视角：`docker run --rm alpine cat /etc/resolv.conf` 也应是 `nameserver 169.254.254.53`。如果看到 `nameserver 8.8.8.8`，说明宿主 `/etc/resolv.conf` 退化到了 loopback nameserver，导致 Docker 回退到内置公网 DNS。
 - 若使用 `systemd-resolved` 路径，正常情况下默认网卡不应承载本地 CoreDNS 地址；该地址应只出现在专用 dummy link 上。
-
-## 腾讯云集群部署 (Terraform)
-
-> **即将废弃（自 v0.9.0 起，计划在 v1.0.0 移除）：**
-> 腾讯云 Terraform 部署器（`terraform/tencentcloud/`）即将废弃，新建集群请改用[混合部署（推荐）](../../docs/zh/guide/hybrid-deploy.md)或[Kubernetes（Helm）部署](../../docs/zh/guide/kubernetes/index.md)。存量集群仍可使用 `./terraform/tencentcloud/destroy.sh` 拆除。
-
-> 完整指南（架构图、资源清单、TKE / PrivateDNS / CFS 前置条件、E2B 与 `*.cube.app` 域名、容量规划、加固与排障）请参阅文档站：[腾讯云集群部署（Terraform）](../../docs/zh/guide/tencentcloud-terraform-deploy.md)。
-
-除了单机的 `install.sh` 之外，发布包还附带一个基于 Terraform 的部署器，可在腾讯云上拉起**集群版** CubeSandbox：由托管的 TKE 控制面运行 `cubemaster` / `cube-api` / `cube-proxy` / `cube-webui`，后端使用云上 MySQL + Redis，并带一个或多个 CVM PVM 计算节点。跳板机（SSH 端口 `443`）既是构建主机，也是这个原本私有 VPC 的堡垒机。
-
-默认部署模式（与 `env.example` / `variables.tf` 一致）使用**公网预置镜像**（`TENCENTCLOUD_USE_TCR=false`），不在跳板机构建镜像；`cubemaster` 默认**单副本**且**不创建 CFS**（`TENCENTCLOUD_USE_CFS=false`，使用 Pod 本地存储）。启用 `TENCENTCLOUD_USE_CFS=true` 且提高 `TENCENTCLOUD_CUBEMASTER_REPLICAS` 时，才会创建 CFS 共享盘供多副本共用 `/data/CubeMaster/storage`。
-
-`cube-proxy` 默认运行**单副本**（`TENCENTCLOUD_CUBE_PROXY_REPLICAS=1`），需要时可直接横向扩展，无需会话保持——空闲观测在计算节点完成，冷唤醒由 CubeMaster 统一协调。
-
-### 部署前准备（摘要）
-
-首次 `create.sh` apply 前建议完成：
-
-1. **TKE 服务角色授权**（必须）：登录 [TKE 控制台](https://console.cloud.tencent.com/tke2) 完成服务授权。文档：[服务授权相关角色权限说明](https://cloud.tencent.com/document/product/457/43416)。子账号还需 [TKE 预设策略授权](https://cloud.tencent.com/document/product/457/46033)。
-2. **Private DNS**（按需）：`USE_TCR=true` 或 E2B SDK 访问 `*.cube.app` 时需开通。控制台：[DNSPod 内网解析](https://console.dnspod.cn/privateDNS)。文档：[Private DNS 产品介绍](https://cloud.tencent.com/document/product/1338/50527)。
-3. **CFS**（按需）：仅 `TENCENTCLOUD_USE_CFS=true` 且 cubemaster 多副本时需要。控制台：[CFS](https://console.cloud.tencent.com/cfs)。文档：[CFS 快速入门](https://cloud.tencent.com/document/product/582/9132)。
-
-> **TKE worker 与 PVM 计算节点是两套资源：** `TENCENTCLOUD_TKE_NODE_COUNT` 控制 TKE worker（运行控制面 Pod）；`TENCENTCLOUD_COMPUTE_NODE_COUNT` 控制 PVM 计算节点（运行 Cubelet / sandbox）。默认均为 `2`，职责不同。
-
-> **E2B SDK：** 集群版不含单机 one-click 的 CoreDNS split DNS。除配置 `E2B_API_URL` 外，还须为 `*.cube.app` 配置 Private DNS 或等价解析，详见[完整指南 — E2B 与 cube.app 域名](../../docs/zh/guide/tencentcloud-terraform-deploy.md#e2b-与-cubeapp-域名)。
-
-该部署器被放在解压后发布包的**顶层**，因此解压后即可直接运行：
-
-```bash
-tar -xzf cube-sandbox-one-click-<version>.tar.gz
-cd cube-sandbox-one-click-<version>
-
-export TENCENTCLOUD_SECRET_ID="your-secret-id"
-export TENCENTCLOUD_SECRET_KEY="your-secret-key"
-
-./terraform/tencentcloud/create.sh
-```
-
-`create.sh` 完全在解压后的发布包内运行：
-
-- 它会自动探测本地 bundle（外层的 `cube-sandbox-one-click-<version>.tar.gz`，若该 tar 包已不存在则重新打包解压目录），并将其作为组件镜像和计算节点安装的离线源。当探测到本地 bundle 或通过 `TENCENTCLOUD_LOCAL_BUNDLE=/path/to.tar.gz` 指定时，无需任何公网下载；否则跳板机会回退到**在线安装**（下载 `online-install.sh` 与安装包），此时需要公网访问。
-- 如果不存在 SSH 密钥对，它会在 `terraform/tencentcloud/.ssh/` 下自动生成。
-- 它会在跳板机上使用内置的 `mkcert`（随 `assets/package/sandbox-package.tar.gz` 发布，即解压内层包后的 `sandbox-package/support/bin/mkcert`，与 `scripts/one-click/up-cube-proxy.sh` 流程一致）生成 cube-proxy CLB 的 TLS 证书（`cube.app` / `*.cube.app`），在跳板机的 `/root/cubeproxy-certs` 保留一份副本，并下载到本地 `terraform/tencentcloud/cubeproxy-certs/` 供 Secret 挂载。
-- **默认模式**（`TENCENTCLOUD_USE_TCR=false`）：直接拉取公网预置镜像，部署 TKE addons 和 CVM 计算节点。
-- **TCR 模式**（`TENCENTCLOUD_USE_TCR=true`）：创建 TCR 并在跳板机构建/推送四个组件镜像，再部署 TKE addons 和计算节点。默认创建 2 个计算节点；用 `TENCENTCLOUD_COMPUTE_NODE_COUNT` 调整数量。
-
-cube-webui 的 nginx 配置（`webui-nginx.conf`）不单独维护：它派生自规范文件 `deploy/one-click/webui/nginx.conf`（由发布包构建时放入，或在源码树中运行 `create.sh` 时复制）。
-
-运行 `create.sh` 的机器要求：`ssh`、`scp`、`nc`，以及对腾讯云 API 的网络访问。`terraform` 和 `jq` 缺失时会自动安装——`terraform` 从 HashiCorp 发布站点下载（需要 `curl`/`wget` + `unzip`），`jq` 优先用系统包管理器安装，失败时回退到从 GitHub 下载静态二进制。本地无需 `mkcert`/`openssl` —— 证书在跳板机上生成。
-
-常用环境变量覆盖（下方默认值与 `create.sh`、`variables.tf` 中的默认值一致）：
-
-```bash
-export TENCENTCLOUD_REGION=ap-guangzhou
-export TENCENTCLOUD_AVAILABILITY_ZONE=ap-guangzhou-6
-export TENCENTCLOUD_COMPUTE_NODE_COUNT=2          # CVM PVM 计算节点数（默认 2）
-export TENCENTCLOUD_TKE_NODE_COUNT=2              # TKE worker 节点数（默认 2）
-export TENCENTCLOUD_COMPUTE_INSTANCE_TYPE=SA9.MEDIUM8
-export TENCENTCLOUD_USE_TCR=false                 # 默认使用公网预置镜像
-export TENCENTCLOUD_USE_CFS=false                 # 默认无 CFS，cubemaster 单副本
-export TENCENTCLOUD_CUBE_IMAGE_TAG=v0.9.0
-```
-
-非交互 / CI 运行时建议显式设置以下变量（没有 TTY 时交互菜单会回退到默认值，显式设置可避免意外）。密码变量是例外：非交互运行会拒绝使用仓库中公开可见的内置演示密码并要求显式设置；如需在临时沙箱中使用不安全的默认密码，可设置 `TENCENTCLOUD_ALLOW_INSECURE_DEFAULTS=1`。
-
-```bash
-export TENCENTCLOUD_AVAILABILITY_ZONE=ap-guangzhou-6
-export TENCENTCLOUD_COMPUTE_INSTANCE_TYPE=SA9.MEDIUM8
-export TENCENTCLOUD_LOCAL_BUNDLE=/path/to/cube-sandbox-one-click-<version>.tar.gz  # 在已解压的发布包内运行时会自动探测
-export TENCENTCLOUD_PVM_KERNEL_VMLINUX=/path/to/vmlinux-pvm  # 仅当发布包不含 vmlinux-pvm 时需要
-export TENCENTCLOUD_MYSQL_PASSWORD=...      # 非交互运行必填（无不安全回退）
-export TENCENTCLOUD_REDIS_PASSWORD=...      # 非交互运行必填
-export TENCENTCLOUD_CUBE_PASSWORD=...       # 非交互运行必填
-export TENCENTCLOUD_BUILD_IMAGES=0          # 复用已推送的镜像
-```
-
-整体销毁：
-
-```bash
-./terraform/tencentcloud/destroy.sh
-```
-
-`destroy.sh` 同样需要 `TENCENTCLOUD_SECRET_ID` / `TENCENTCLOUD_SECRET_KEY`，并复用 `create.sh` 保存在 `terraform/tencentcloud/.env` 中的选择。不再询问、直接销毁——运行 `destroy.sh` 本身即视为确认。
-
-> **⚠ 避免不合理计费：** 当 `destroy.sh` 无法正常删除全部资源时（例如 MySQL/Redis 处于回收站/隔离状态，或 Terraform 已无法感知的残留资源），请登录腾讯云控制台手动删除残留资源，以免被继续计费：
-> [VPC / 网络资源](https://console.cloud.tencent.com/vpc)、
-> [MySQL 回收站](https://console.cloud.tencent.com/cdb/recycle)、
-> [Redis 回收站](https://console.cloud.tencent.com/redis/recycle)、
-> [CFS 文件系统](https://console.cloud.tencent.com/cfs)（若曾启用 `USE_CFS=true`）。
-> 当某个销毁步骤失败或回收站清理未确认成功时，`destroy.sh` 也会打印这些链接进行提醒。
-
-上述文件也内嵌在 `assets/package/sandbox-package.tar.gz` 中（供跳板机侧的 `build_images.sh` 使用）；顶层副本只是让部署器无需先解压内层包即可访问。
-
-### 私有 CA 镜像仓库信任（可信 CA 证书）
-
-若 TemplateCenter 拉取镜像的仓库使用私有 CA 签发的证书，请以 Terraform 变量形式传入证书。这些值**不会**读入或写入 `.env`，推荐写入 `terraform/tencentcloud/terraform.tfvars`（可跨次运行持久生效），或在每次运行 `create.sh` 前通过 `TF_VAR_` 环境变量导出：
-
-```hcl
-# deploy/one-click/terraform/tencentcloud/terraform.tfvars
-templatecenter_trusted_ca_certs = [
-  <<-EOT
-  -----BEGIN CERTIFICATE-----
-  <替换为真实的 PEM CA 证书>
-  -----END CERTIFICATE-----
-  EOT
-]
-```
-
-或单次运行时通过环境变量传入：
-
-```bash
-export TF_VAR_templatecenter_trusted_ca_certs='["-----BEGIN CERTIFICATE-----\n<base64 PEM 正文>\n-----END CERTIFICATE-----"]'
-./terraform/tencentcloud/create.sh
-```
-
-- **重跑生命周期：** 每次运行 `create.sh` 都必须提供该变量（写入 `terraform.tfvars` 可避免遗忘）。重跑时若未提供，不仅会移除 `cube-templatecenter` 的挂载与 `SSL_CERT_DIR`，由于 Deployment 的 `volume` 块对托管 ConfigMap（`cube-templatecenter-trusted-ca`）存在静态依赖边，该 ConfigMap 也会在同一次 targeted addons apply 中**一并被销毁**；后续重新提供变量时会自动重建。
-- **机制与边界：** 每个条目可含一或多个证书（证书链），渲染为 `ca-N.crt` key 并以只读方式挂载到 `/etc/cube/trusted-ca`，通过 `SSL_CERT_DIR` 暴露给 Go——Go 在系统信任库**之外追加**读取该目录，公共 CA 仓库不受影响。注意 `SSL_CERT_DIR` 会对 `cube-templatecenter` pod 的**全部出站 TLS 连接**生效，不仅限于镜像仓库拉取。
-- **校验规则：** 仅接受完整的大写 PEM `CERTIFICATE` 块（含 base64 正文）；畸形块或非证书块（如私钥）会在首次 plan 时被拒绝，写入时会逐行去除首尾空白，因此从 YAML 复制出来的缩进块也能正常生效。Terraform 无法在 plan 期解码校验 DER/X.509 语义，若 PEM 封装合法但 DER 损坏，Go 会在运行期静默跳过。
-- **自建 ConfigMap（备选路径）：** 可设置 `templatecenter_trusted_ca_existing_config_map`（与 `templatecenter_trusted_ca_certs` 互斥），挂载你在 `cubesandbox` namespace 中自行维护的 ConfigMap：
-  1. 首次部署时先按默认配置正常运行 `./terraform/tencentcloud/create.sh`，以便先创建 `cubesandbox` namespace。
-  2. 登录跳板机（内置 `/root/.kube/config`）创建 ConfigMap（不要使用为 inline 路径保留的名称 `cube-templatecenter-trusted-ca`，plan 会拒绝；且 key 内容须为列 0 标准 PEM，此路径不做缩进清理）：
-     ```bash
-     kubectl -n cubesandbox create configmap my-registry-ca --from-file=ca-0.crt=/path/to/ca.crt
-     ```
-  3. 设置 `TF_VAR_templatecenter_trusted_ca_existing_config_map=my-registry-ca`（或写入 `terraform.tfvars`）后重跑 `create.sh`。
-- **滚动与验证：** inline 证书内容变更会通过 checksum 注解自动滚动 pod；自建 ConfigMap 内容变更需在跳板机手动执行 `kubectl -n cubesandbox rollout restart deploy/cube-templatecenter`。可在跳板机执行 `kubectl -n cubesandbox exec deploy/cube-templatecenter -- ls -la /etc/cube/trusted-ca` 验证挂载生效。
-
-### 运行环境要求与 Terraform 说明
-
-`create.sh` 在你的本地机器上驱动 Terraform，无需事先手动安装 Terraform：
-
-- **凭证：** 必须导出 `TENCENTCLOUD_SECRET_ID` / `TENCENTCLOUD_SECRET_KEY`（在
-  <https://console.cloud.tencent.com/cam/capi> 创建 API 密钥对）。常用的
-  `TENCENTCLOUD_*` 变量见 `terraform/tencentcloud/env.example`；更高级的开关在
-  `create.sh` 头部注释中说明。
-- **本地工具：** `ssh`、`scp`、`nc`，以及对腾讯云 API 的网络访问。`terraform` 和
-  `jq` 缺失时会自动安装——当 `/usr/local/bin` 可写时（例如以 root 运行）装到该目录，
-  否则装到本地 `.bin/`。`terraform` 从 HashiCorp 发布站点下载（需要 `curl`/`wget` +
-  `unzip`）；`jq` 优先用系统包管理器安装，失败时回退到从 GitHub 下载静态二进制。
-  本地**无需** `mkcert` / `openssl`——cube-proxy 证书在跳板机上生成。
-- **Terraform 状态保存在本地** `terraform/tencentcloud/` 下（`*.tfstate`，已
-  gitignore——没有远端 backend）。请保留该目录与生成的 `.env`，以便后续 `destroy.sh`
-  或重新运行能找到并管理同一批资源。不要在临时副本里运行 `create.sh` 后又指望另一个
-  副本来清理。
-- **分阶段、fail-fast 的 apply：** 资源按顺序创建——网络（VPC / 子网 / NAT）→ **（`USE_TCR=true` 时）** TCR →
-  CVM（跳板机 + 计算节点）→ **（TCR 模式）** 在跳板机上构建并推送镜像 → MySQL / Redis → **（`USE_CFS=true` 时）** CFS 共享存储 →
-  TKE 集群 + Kubernetes addons → 健康检查 → 计算节点初始化。Kubernetes provider 只有在
-  TKE API Server 就绪后才会启用。销毁时，若创建了 CFS，会在删除子网之前先删除 CFS（其 NFS 挂载点是该子网
-  内的一块弹性网卡）。
-- 解析后的选择会保存到 `terraform/tencentcloud/.env` 并在下次运行时自动加载；显式设置
-  的环境变量始终优先。
-
-### 部分资源创建失败后的重试
-
-如果某个阶段中途失败（例如所选地域/可用区下机型或可用区售罄、账号配额限制、或临时的
-API 错误），**无需**销毁全部资源重头再来：
-
-- 先修复原因——最常见的是**调整配置**：换一个 `TENCENTCLOUD_AVAILABILITY_ZONE` /
-  `TENCENTCLOUD_COMPUTE_INSTANCE_TYPE` / `TENCENTCLOUD_REGION`、提升配额、设置密码等
-  ——然后直接**重新运行 `./terraform/tencentcloud/create.sh`**。
-- 重新运行时，`create.sh` 会从 `.env` 重新加载已保存的选择，与云上已存在的资源做状态
-  对账（刷新并导入有状态资源，而不是重建），并**从上次中断处继续**。已存在的计算节点
-  会被保留（绝不缩容）。
-- 资源可用情况确实因**地域**与**可用区**而异：某个机型在一个可用区可用，在另一个可能
-  不可用。交互式的可用区 / 机型菜单会针对你的地域在线查询，最终选择会在 apply 阶段
-  校验。
-- 只有当你确实想拆除整个部署时才需要 `destroy.sh`；普通重试之间不需要它。
-
-### 高级用法：cube-proxy TLS 证书（使用你自己的证书）
-
-`cube-proxy` 负责为 `cube.app` / `*.cube.app` 终结 TLS，其内置 nginx 配置硬编码了
-证书路径 `…/certs/cube.app+3.pem` 和 `…/certs/cube.app+3-key.pem`：
-
-- 默认情况下，`create.sh`（`prepare_cubeproxy_certs`）会在跳板机上用内置 `mkcert`
-  生成一对**自签名**证书（SAN：`cube.app`、`*.cube.app`、`localhost`、`127.0.0.1`），
-  下载到 `terraform/tencentcloud/cubeproxy-certs/`；Terraform 会把该目录下的所有文件
-  打进 `cubeproxy-certs` Secret（因其包含 TLS 私钥，使用 Secret 而非 ConfigMap），
-  以只读方式挂载到 cube-proxy Pod 的 `/usr/local/openresty/nginx/certs/`。
-- **使用你自己的证书：** 在运行 `create.sh` 前，把你的 PEM 证书 + 私钥放进
-  `terraform/tencentcloud/cubeproxy-certs/`，文件名必须正好是 `cube.app+3.pem` 和
-  `cube.app+3-key.pem`（nginx 期望的名字），并覆盖 `cube.app` 与 `*.cube.app` 这两个
-  SAN。`create.sh` 会复用已存在的文件而不再生成，因此 CA 签发的证书（例如映射到
-  `cube.app` 的真实域名）会被原样使用，不再有自签名告警。
-- **轮换证书：** 替换这两个文件并重新运行 `create.sh`；部署阶段会刷新 `cubeproxy-certs`
-  Secret 并重启 cube-proxy 以加载新证书。自签名默认证书会让浏览器/客户端报“不受信任
-  的 CA”告警，任何非一次性用途都应替换它。

@@ -10,8 +10,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
+	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
 )
 
 func intelFacts() *nodemeta.HostFacts {
@@ -525,7 +530,7 @@ func TestListCompatibleNodesForMode_MachineTypeSkipsKernelPreFilter(t *testing.T
 		}, nil
 	}
 
-	nodes, err := listCompatibleNodesForMode(context.Background(), origin, false, true, "intel-k66")
+	nodes, err := listCompatibleNodesForMode(context.Background(), origin, false, true, "intel-k66", "")
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
@@ -555,7 +560,7 @@ func TestListCompatibleNodesForMode_NoMachineTypeKeepsStrictQuery(t *testing.T) 
 		return nil, nil
 	}
 
-	if _, err := listCompatibleNodesForMode(context.Background(), origin, false, true, ""); err != nil {
+	if _, err := listCompatibleNodesForMode(context.Background(), origin, false, true, "", ""); err != nil {
 		t.Fatalf("list: %v", err)
 	}
 	if gotCPUID != origin.CPUIDHash || gotKernel != origin.HostKernelRelease || gotMatchAll {
@@ -585,7 +590,7 @@ func TestListCompatibleNodesForMode_DifferentMachineTypeRejected(t *testing.T) {
 		}}, nil
 	}
 
-	nodes, err := listCompatibleNodesForMode(context.Background(), origin, false, true, "intel-k66")
+	nodes, err := listCompatibleNodesForMode(context.Background(), origin, false, true, "intel-k66", "")
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
@@ -611,7 +616,7 @@ func TestListCompatibleNodesForMode_IncludeAllReportsMachineTypeMismatch(t *test
 		}}, nil
 	}
 
-	nodes, err := listCompatibleNodesForMode(context.Background(), origin, true, true, "intel-k66")
+	nodes, err := listCompatibleNodesForMode(context.Background(), origin, true, true, "intel-k66", "")
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
@@ -735,4 +740,176 @@ func TestHostFactDimensionsFor_TruthTable(t *testing.T) {
 			}
 		})
 	}
+}
+
+func seedSnapshotRestoreCompatTest(t *testing.T) {
+	t.Helper()
+	db := newMigrateSharedStoreTestDB(t)
+	require.NoError(t, db.AutoMigrate(
+		&models.SnapshotRecord{},
+		&models.TemplateReplica{},
+		&models.SnapshotRuntimeActive{},
+	))
+	require.NoError(t, db.Create(&models.SnapshotRecord{
+		SnapshotID:          "snap-full",
+		OriginNodeID:        "node-a",
+		OriginNodeIP:        "10.0.0.1",
+		OriginHostFactsJSON: `{"cpuid_hash":"sha256:intel","host_kernel_release":"5.15.0"}`,
+		OriginMachineType:   "intel-k66",
+		Mode:                snapshotmode.Full.String(),
+		Status:              StatusReady,
+	}).Error)
+	require.NoError(t, db.Create(&models.SnapshotRecord{
+		SnapshotID:          "snap-fs",
+		OriginNodeID:        "node-a",
+		OriginNodeIP:        "10.0.0.1",
+		OriginHostFactsJSON: `{"cpuid_hash":"sha256:intel","host_kernel_release":"5.15.0"}`,
+		OriginMachineType:   "intel-k66",
+		Mode:                snapshotmode.FsOnly.String(),
+		Status:              StatusReady,
+	}).Error)
+}
+
+func testSnapshotMachineTypeNodes(t *testing.T) (*nodemeta.HostFacts, *nodemeta.HostFacts) {
+	t.Helper()
+	target := *intelFacts()
+	target.HostKernelRelease = "6.6.2"
+	other := target
+	other.HostKernelRelease = "6.6.3"
+	localcache.SetNodeForTest(&node.Node{
+		InsID: "node-b", IP: "10.0.0.2", Healthy: true,
+		HostFacts:  &target,
+		NodeLabels: map[string]string{constants.LabelMachineType: "intel-k66"},
+	})
+	localcache.SetNodeForTest(&node.Node{
+		InsID: "node-c", IP: "10.0.0.3", Healthy: true,
+		HostFacts:  &other,
+		NodeLabels: map[string]string{constants.LabelMachineType: "amd-k66"},
+	})
+	return &target, &other
+}
+
+func TestEvaluateSnapshotRestoreCompatUsesResolvedSourceMachineType(t *testing.T) {
+	seedSnapshotRestoreCompatTest(t)
+	restoreCache := localcache.ResetNodeCacheForTest()
+	t.Cleanup(restoreCache)
+	target, _ := testSnapshotMachineTypeNodes(t)
+	originFacts := intelFacts()
+	originFacts.HostKernelRelease = "5.15.0"
+	localcache.SetNodeForTest(&node.Node{
+		InsID: "node-a", IP: "10.0.0.1", Healthy: true, HostFacts: originFacts,
+	})
+	localcache.SetNodeForTest(&node.Node{
+		InsID: "node-d", IP: "10.0.0.4", Healthy: true, HostFacts: target,
+	})
+
+	ctx := context.Background()
+	res, err := EvaluateSnapshotRestoreCompat(ctx, "snap-full", "node-a")
+	require.NoError(t, err)
+	require.True(t, res.Compatible, "unbound origin node must not be incompatible with itself: %+v", res.Dimensions)
+	for _, d := range res.Dimensions {
+		if d.Name == "machine_type" {
+			t.Fatalf("self compatibility must not fabricate a machine_type dimension: %+v", d)
+		}
+	}
+
+	res, err = EvaluateSnapshotRestoreCompat(ctx, "snap-full", "node-b")
+	require.NoError(t, err)
+	require.True(t, res.Compatible, "frozen machine type must allow same-type different-kernel target: %+v", res.Dimensions)
+
+	res, err = EvaluateSnapshotRestoreCompat(ctx, "snap-full", "node-c")
+	require.NoError(t, err)
+	require.False(t, res.Compatible, "different machine type must be rejected")
+
+	res, err = EvaluateSnapshotRestoreCompat(ctx, "snap-full", "node-d")
+	require.NoError(t, err)
+	require.False(t, res.Compatible, "other unbound node must be rejected by the frozen machine type")
+
+	// A live non-empty label on the origin node overrides the frozen value.
+	localcache.SetNodeForTest(&node.Node{
+		InsID:      "node-a",
+		IP:         "10.0.0.1",
+		Healthy:    true,
+		HostFacts:  originFacts,
+		NodeLabels: map[string]string{constants.LabelMachineType: "amd-k66"},
+	})
+	res, err = EvaluateSnapshotRestoreCompat(ctx, "snap-full", "node-c")
+	require.NoError(t, err)
+	require.True(t, res.Compatible, "online rebind must win over frozen machine type")
+
+	res, err = EvaluateSnapshotRestoreCompat(ctx, "snap-fs", "node-b")
+	require.NoError(t, err)
+	require.True(t, res.Compatible, "filesystem-only snapshot must not require machine type")
+}
+
+func TestListCompatibleNodesForSnapshotUsesResolvedSourceMachineType(t *testing.T) {
+	seedSnapshotRestoreCompatTest(t)
+	restoreCache := localcache.ResetNodeCacheForTest()
+	t.Cleanup(restoreCache)
+	target, other := testSnapshotMachineTypeNodes(t)
+	originFacts := intelFacts()
+	originFacts.HostKernelRelease = "5.15.0"
+	localcache.SetNodeForTest(&node.Node{InsID: "node-a", IP: "10.0.0.1"})
+	nodeALabels := map[string]string(nil)
+
+	var gotCPUID, gotKernel string
+	var gotMatchAll bool
+	origQuery := queryCandidatesFn
+	t.Cleanup(func() { queryCandidatesFn = origQuery })
+	queryCandidatesFn = func(_ context.Context, cpuidHash, kernelRelease string, matchAll bool) ([]*nodemeta.CandidateNode, error) {
+		gotCPUID, gotKernel, gotMatchAll = cpuidHash, kernelRelease, matchAll
+		return []*nodemeta.CandidateNode{
+			{NodeID: "node-a", HostIP: "10.0.0.1", HostFacts: originFacts, NodeLabels: nodeALabels},
+			{
+				NodeID: "node-b", HostIP: "10.0.0.2", HostFacts: target,
+				NodeLabels: map[string]string{constants.LabelMachineType: "intel-k66"},
+			},
+			{
+				NodeID: "node-c", HostIP: "10.0.0.3", HostFacts: other,
+				NodeLabels: map[string]string{constants.LabelMachineType: "amd-k66"},
+			},
+			{NodeID: "node-d", HostIP: "10.0.0.4", HostFacts: target},
+		}, nil
+	}
+
+	ctx := context.Background()
+	res, err := ListCompatibleNodesForSnapshot(ctx, "snap-full", false)
+	require.NoError(t, err)
+	require.Equal(t, "", gotCPUID)
+	require.Equal(t, "", gotKernel)
+	require.True(t, gotMatchAll, "label-scoped query must not pre-filter by host facts")
+	byID := map[string]CompatibleNode{}
+	for _, n := range res.Nodes {
+		byID[n.NodeID] = n
+	}
+	require.Len(t, byID, 2)
+	require.Contains(t, byID, "node-a", "unbound origin node must remain compatible with itself")
+	require.Contains(t, byID, "node-b")
+	for _, d := range byID["node-a"].Dimensions {
+		if d.Name == "machine_type" {
+			t.Fatalf("unbound source self compatibility must not fabricate machine_type: %+v", d)
+		}
+	}
+	require.NotContains(t, byID, "node-d", "other unbound node must be rejected by the frozen machine type")
+
+	// Online rebind changes the source machine type used for filtering.
+	nodeALabels = map[string]string{constants.LabelMachineType: "amd-k66"}
+	localcache.SetNodeForTest(&node.Node{
+		InsID:      "node-a",
+		IP:         "10.0.0.1",
+		NodeLabels: nodeALabels,
+	})
+	res, err = ListCompatibleNodesForSnapshot(ctx, "snap-full", false)
+	require.NoError(t, err)
+	byID = map[string]CompatibleNode{}
+	for _, n := range res.Nodes {
+		byID[n.NodeID] = n
+	}
+	require.Len(t, byID, 2)
+	require.Contains(t, byID, "node-a")
+	require.Contains(t, byID, "node-c")
+
+	res, err = ListCompatibleNodesForSnapshot(ctx, "snap-fs", false)
+	require.NoError(t, err)
+	require.Len(t, res.Nodes, 4, "filesystem-only snapshot must not filter by machine type")
 }

@@ -121,6 +121,7 @@ WITH_TESTS=(
 	"snapshotmode|Go|0|cd pkgs/snapshotmode && go test ./..."
 	# kernelcmdline is stdlib-only shared security policy.
 	"kernelcmdline|Go|0|cd pkgs/kernelcmdline && go test ./..."
+	"telemetry|Go|0|make telemetry-test"
 	"redisx|Go|0|make redisx-test"
 	"cubebench|Shell|0|make cubebench-test"
 	# Same prerequisites and package set as CI's `make cubelet-test`, but via
@@ -152,6 +153,9 @@ GATED_TESTS=(
 	# Same split for CubeTemplateCenter: its reconcile MySQL test runs on the
 	# host so dockertest can reach the daemon without nested-container plumbing.
 	"cubetemplatecenter-docker|Go+Docker|0|reconcile Docker-backed MySQL test needs a reachable Docker daemon|make cubetemplatecenter-docker-test"
+	# Layer-stream ext4 E2E tests need e2fsprogs >= 1.47.1 + libarchive (run in an
+	# unprivileged ubuntu:26.04 container), matching CI's LayerStream lane.
+	"cubetemplatecenter-layerstream|Go+Docker|0|mke2fs -d - tests run inside an unprivileged ubuntu:26.04 container|make cubetemplatecenter-layerstream-test"
 	# The ordinary cubelet entry stays unprivileged. Run this explicitly to cover
 	# tests that format and mount images with CAP_SYS_ADMIN, matching CI's lane.
 	"cubelet-mount|Go|0|mount tests need a privileged root builder|make cubelet-mount-test"

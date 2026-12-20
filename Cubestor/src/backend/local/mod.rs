@@ -24,10 +24,12 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::backend::overlay::format::{unix_time, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE};
 use crate::backend::overlay::{
-    bitmap_bytes, chunk_crc_begin, chunk_delta_bitmap_begin, chunk_meta_begin, crc32c_zero_page,
-    crc_bytes, local_header_update, patch_u32, store_crc32c, volume_image_len, CubestorInfo,
-    CubestorState, VerifyPolicy, CUBESTOR_G_F_FULL, CUBESTOR_HEADER_SIZE, CUBESTOR_L_F_FOLLOW,
+    align4096, bitmap_bytes, chunk_crc_begin, chunk_delta_bitmap_begin, chunk_meta_begin,
+    crc32c_zero_page, crc_bytes, local_header_update, patch_u32, store_crc32c, volume_image_len,
+    CubestorInfo, CubestorState, LocalCacheOptions, LocalCachePolicy, VerifyPolicy,
+    WriteBehindConfig, CUBESTOR_G_F_FULL, CUBESTOR_HEADER_SIZE, CUBESTOR_L_F_FOLLOW,
     CUBESTOR_OFF_PRIORITY, CUBESTOR_OFF_VIRTUAL_SIZE,
 };
 use crate::core::{Backend, Error, Result};
@@ -86,6 +88,22 @@ impl LocalBackend {
     pub fn set_verify_policy(&self, policy: VerifyPolicy) {
         self.state.set_verify_policy(policy);
     }
+
+    pub fn set_local_prealloc_window_bytes(&self, window_bytes: u64) {
+        self.state.set_local_prealloc_window_bytes(window_bytes);
+    }
+
+    pub fn set_local_cache_policy(&self, policy: LocalCachePolicy) {
+        self.state.set_local_cache_policy(policy);
+    }
+
+    pub(crate) fn configure_local_cache(
+        &self,
+        policy: LocalCachePolicy,
+        config: WriteBehindConfig,
+    ) -> Result<()> {
+        self.state.configure_local_cache(policy, config)
+    }
 }
 
 impl Backend for LocalBackend {
@@ -104,6 +122,10 @@ impl Backend for LocalBackend {
     ) -> Result<Arc<dyn crate::core::Session>> {
         let session = self.state.open_session(export_name, force_readonly)?;
         Ok(Arc::new(session))
+    }
+
+    fn set_local_flags(&self, export_name: &str, flags: u64) -> Result<()> {
+        self.state.set_local_flags(export_name, flags)
     }
 
     fn shutdown(&self) {
@@ -135,8 +157,31 @@ pub fn create_with_verify(
     block_size: u32,
     verify: bool,
 ) -> Result<()> {
+    create_with_cache(
+        dir,
+        name,
+        size,
+        priority,
+        block_size,
+        verify,
+        LocalCacheOptions::default(),
+    )
+}
+
+/// Create a local image with per-image cache settings.
+pub fn create_with_cache(
+    dir: &Path,
+    name: &str,
+    size: u64,
+    priority: u32,
+    block_size: u32,
+    verify: bool,
+    cache: LocalCacheOptions,
+) -> Result<()> {
     check_name(name)?;
     let mut info = CubestorInfo::with_journal_verify(size, name, "", block_size, 0, verify)?;
+    cache.validate_block_size(info.block_size, 0)?;
+    cache.resolve(&info).initialize_volume(&mut info);
     info.uuid = crate::backend::overlay::format::new_volume_uuid()
         .map_err(|e| Error::from_io(&format!("uuid {name}"), e))?;
     info.priority = priority;
@@ -154,6 +199,7 @@ pub fn create_with_verify(
     .map_err(|e| {
         if e.raw_os_error() == Some(libc::EEXIST) {
             Error::new(libc::EEXIST, format!("{name} already exists"))
+                .with_code(crate::ErrorCode::VolumeAlreadyExists)
         } else {
             Error::from_io(&format!("create {name}"), e)
         }
@@ -205,11 +251,21 @@ pub fn create_with_verify(
 pub fn delete(dir: &Path, name: &str) -> Result<()> {
     check_name(name)?;
     let path = dir.join(name);
-    let fd = open_path(&path, libc::O_RDWR | libc::O_CLOEXEC, 0)
-        .map_err(|e| Error::from_io(&format!("open {name}"), e))?;
+    let fd = open_path(&path, libc::O_RDWR | libc::O_CLOEXEC, 0).map_err(|e| {
+        let err = Error::from_io(&format!("open {name}"), e);
+        if err.errno == libc::ENOENT && dir.is_dir() {
+            err.with_code(crate::ErrorCode::VolumeNotFound)
+        } else {
+            err
+        }
+    })?;
     match lock_file_try(fd.as_raw_fd()) {
         Ok(true) => {}
-        Ok(false) => return Err(Error::ebusy(format!("{name} is in use"))),
+        Ok(false) => {
+            return Err(
+                Error::ebusy(format!("{name} is in use")).with_code(crate::ErrorCode::VolumeBusy)
+            );
+        }
         Err(e) => return Err(Error::from_io(&format!("flock {name}"), e)),
     }
     fs::remove_file(&path).map_err(|e| Error::from_io(&format!("unlink {name}"), e))?;
@@ -220,12 +276,25 @@ pub fn delete(dir: &Path, name: &str) -> Result<()> {
 pub fn resize(dir: &Path, name: &str, new_size: u64) -> Result<()> {
     check_name(name)?;
     let path = dir.join(name);
-    let fd = open_path(&path, libc::O_RDWR | libc::O_CLOEXEC, 0)
-        .map_err(|e| Error::from_io(&format!("open {name}"), e))?;
+    let fd = open_path(&path, libc::O_RDWR | libc::O_CLOEXEC, 0).map_err(|e| {
+        let err = Error::from_io(&format!("open {name}"), e);
+        if err.errno == libc::ENOENT && dir.is_dir() {
+            err.with_code(crate::ErrorCode::VolumeNotFound)
+        } else {
+            err
+        }
+    })?;
     if !lock_file_try(fd.as_raw_fd()).map_err(|e| Error::from_io(&format!("flock {name}"), e))? {
-        return Err(Error::ebusy(format!("{name} is in use")));
+        return Err(
+            Error::ebusy(format!("{name} is in use")).with_code(crate::ErrorCode::VolumeBusy)
+        );
     }
     let info = read_header(fd.as_raw_fd())?;
+    if (info.local_flags & CUBESTOR_L_F_READONLY) != 0 {
+        return Err(Error::erofs(format!(
+            "{name}: readonly volume cannot be resized"
+        )));
+    }
     let next = info.grown_to(new_size)?;
     let end = volume_image_len(
         next.chunk_meta_offset,
@@ -268,11 +337,43 @@ pub fn resize(dir: &Path, name: &str, new_size: u64) -> Result<()> {
     );
     pwrite_full(fd.as_raw_fd(), &raw, 0)
         .map_err(|e| Error::from_io(&format!("write header {name}"), e))?;
+    if info.local_header_present && (info.local_flags & CUBESTOR_L_F_RECLAIMABLE) != 0 {
+        let mut updated = info;
+        updated.local_flags &= !CUBESTOR_L_F_RECLAIMABLE;
+        updated.last_meta_write_time = unix_time();
+        let mut local_raw = [0u8; CUBESTOR_HEADER_SIZE];
+        pread_full(fd.as_raw_fd(), &mut local_raw, updated.local_header_begin)
+            .map_err(|e| Error::from_io(&format!("read local header {name}"), e))?;
+        local_header_update(&mut local_raw, &updated);
+        pwrite_full(fd.as_raw_fd(), &local_raw, updated.local_header_begin)
+            .map_err(|e| Error::from_io(&format!("write local header {name}"), e))?;
+    }
     fdatasync_fd(fd.as_raw_fd()).map_err(|e| Error::from_io(&format!("sync {name}"), e))?;
     Ok(())
 }
 
 pub fn clone(dir: &Path, src: &str, dst: &str, priority: u32, follow: bool) -> Result<()> {
+    clone_with_cache(
+        dir,
+        src,
+        dst,
+        priority,
+        follow,
+        LocalCacheOptions::default(),
+        false,
+    )
+}
+
+/// Clone a local image with optional overrides for its cache settings and read-only policy flag.
+pub fn clone_with_cache(
+    dir: &Path,
+    src: &str,
+    dst: &str,
+    priority: u32,
+    follow: bool,
+    cache: LocalCacheOptions,
+    readonly: bool,
+) -> Result<()> {
     check_name(src)?;
     check_name(dst)?;
     if src == dst {
@@ -280,9 +381,17 @@ pub fn clone(dir: &Path, src: &str, dst: &str, priority: u32, follow: bool) -> R
     }
     let dfd = open_path(dir, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC, 0)
         .map_err(|e| Error::from_io("open dir", e))?;
-    let src_fd = openat_fd(dfd.as_raw_fd(), src, libc::O_RDONLY | libc::O_CLOEXEC, 0)
-        .map_err(|e| Error::from_io(&format!("open {src}"), e))?;
+    let src_fd =
+        openat_fd(dfd.as_raw_fd(), src, libc::O_RDONLY | libc::O_CLOEXEC, 0).map_err(|e| {
+            let err = Error::from_io(&format!("open {src}"), e);
+            if err.errno == libc::ENOENT {
+                err.with_code(crate::ErrorCode::SourceNotFound)
+            } else {
+                err
+            }
+        })?;
     let src_info = read_header(src_fd.as_raw_fd())?;
+    cache.validate_block_size(src_info.block_size, src_info.global_cache_policy)?;
     let st =
         fstat_fd(src_fd.as_raw_fd()).map_err(|e| Error::from_io(&format!("fstat {src}"), e))?;
     let base_name = src_info.name_str().to_string();
@@ -296,6 +405,7 @@ pub fn clone(dir: &Path, src: &str, dst: &str, priority: u32, follow: bool) -> R
     .map_err(|e| {
         if e.raw_os_error() == Some(libc::EEXIST) {
             Error::new(libc::EEXIST, format!("{dst} already exists"))
+                .with_code(crate::ErrorCode::VolumeAlreadyExists)
         } else {
             Error::from_io(&format!("create {dst}"), e)
         }
@@ -322,6 +432,8 @@ pub fn clone(dir: &Path, src: &str, dst: &str, priority: u32, follow: bool) -> R
     }
 
     let mut info = src_info;
+    let template = cache.resolve(&info);
+    template.initialize_volume(&mut info);
     let base_hash = info.uuid;
     crate::backend::overlay::set_name(&mut info.name, dst);
     crate::backend::overlay::set_name(&mut info.base_name, &base_name);
@@ -334,7 +446,11 @@ pub fn clone(dir: &Path, src: &str, dst: &str, priority: u32, follow: bool) -> R
     };
     info.base_uuid = base_hash;
     info.priority = priority;
-    info.local_flags = if follow { CUBESTOR_L_F_FOLLOW } else { 0 };
+    let mut local_flags = if follow { CUBESTOR_L_F_FOLLOW } else { 0 };
+    if readonly {
+        local_flags |= CUBESTOR_L_F_READONLY;
+    }
+    info.local_flags = local_flags;
     info.sync_state = crate::backend::overlay::format::CUBESTOR_SYNC_SYNCED;
     for chunk in 0..info.chunk_count {
         let delta_begin = chunk_delta_bitmap_begin(
@@ -348,9 +464,11 @@ pub fn clone(dir: &Path, src: &str, dst: &str, priority: u32, follow: bool) -> R
             info.chunk_blocks,
             info.block_size,
         );
-        if let Err(e) =
-            punch_hole_or_zero(dst_fd.as_raw_fd(), delta_begin, bitmap_bytes(info.nentries))
-        {
+        if let Err(e) = punch_hole_or_zero(
+            dst_fd.as_raw_fd(),
+            delta_begin,
+            align4096(bitmap_bytes(info.nentries)),
+        ) {
             cleanup(dfd.as_raw_fd());
             return Err(Error::from_io(&format!("clear bitmap {dst}"), e));
         }
@@ -361,6 +479,7 @@ pub fn clone(dir: &Path, src: &str, dst: &str, priority: u32, follow: bool) -> R
         return Err(Error::from_io(&format!("read {dst}"), e));
     }
     patch_u32(&mut global, CUBESTOR_OFF_PRIORITY, priority);
+    template.patch_global(&mut global);
     if let Err(e) = pwrite_full(dst_fd.as_raw_fd(), &global, 0) {
         cleanup(dfd.as_raw_fd());
         return Err(Error::from_io(&format!("write {dst}"), e));

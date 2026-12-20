@@ -25,6 +25,14 @@ import (
 	imagev1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
 )
 
+func cubestorSharedImageVolumeName(artifactID string) string {
+	id := strings.TrimSpace(artifactID)
+	if id == "" {
+		return ""
+	}
+	return "img-" + id
+}
+
 func generateTemplateCreateRequest(ctx context.Context, req *types.CreateTemplateFromImageReq, artifact *models.RootfsArtifact, imageCfg DockerImageConfig, downloadBaseURL string) (*types.CreateCubeSandboxReq, error) {
 	annotations := map[string]string{
 		constants.CubeAnnotationAppSnapshotTemplateID:      req.TemplateID,
@@ -92,6 +100,11 @@ func generateTemplateCreateRequest(ctx context.Context, req *types.CreateTemplat
 		constants.CubeAnnotationRootfsArtifactSizeBytes: strconv.FormatInt(artifact.Ext4SizeBytes, 10),
 		constants.CubeAnnotationWritableLayerSize:       req.WritableLayerSize,
 		constants.CubeAnnotationTemplateSpecFingerprint: artifact.TemplateSpecFingerprint,
+	}
+	if constants.IsCubestorBackend(req.Backend) {
+		if volName := cubestorSharedImageVolumeName(artifact.ArtifactID); volName != "" {
+			imageAnnotations[constants.CubeAnnotationRootfsImageVolume] = volName
+		}
 	}
 	command := imageCfg.Entrypoint
 	args := imageCfg.Cmd
@@ -178,6 +191,7 @@ func generateTemplateCreateRequest(ctx context.Context, req *types.CreateTemplat
 		Envs:            envs,
 		VolumeMounts:    volumeMounts,
 		DnsConfig:       dnsConfigOrNil(req.ContainerOverrides),
+		HostAliases:     hostAliasesFromOverrides(req.ContainerOverrides),
 		RLimit:          defaultRLimit(req.ContainerOverrides),
 		Resources:       resources,
 		SecurityContext: securityContext,
@@ -222,6 +236,20 @@ func dnsConfigOrNil(overrides *types.ContainerOverrides) *types.DNSConfig {
 		return nil
 	}
 	return overrides.DnsConfig
+}
+
+// hostAliasesFromOverrides hands the template host aliases to the stored
+// sandbox spec. Cubelet renders them into /etc/hosts at every start; they are
+// not baked into the rootfs image. Validation and normalization already
+// happened at submission in normalizeTemplateHostAliases.
+//
+// The slice is shared with the caller's request, not copied: nothing mutates
+// it before serialization, and Cubelet sorts its own protobuf copy.
+func hostAliasesFromOverrides(overrides *types.ContainerOverrides) []*types.HostAlias {
+	if overrides == nil || len(overrides.HostAliases) == 0 {
+		return nil
+	}
+	return overrides.HostAliases
 }
 
 func envListToKeyValues(envs []string) []*types.KeyValue {

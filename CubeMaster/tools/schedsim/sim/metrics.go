@@ -59,8 +59,8 @@ func JainIndex(xs []float64) float64 {
 // Definition: let freeCPU_i be node i's schedulable free CPU (node-reported
 // quota minus effective allocated usage, the same quantity the cpu filter
 // tests) and maxShape the largest cpu_millis over all trace requests. A node
-// "cannot fit" the shape when freeCPU_i <= maxShape (mirroring the filter's
-// strict free > req admission check). The ratio is
+// "cannot fit" the shape when freeCPU_i < maxShape (mirroring the filter's
+// free >= req admission check). The ratio is
 //
 //	Σ freeCPU_i over unfit nodes / Σ freeCPU_i over all nodes
 //
@@ -74,7 +74,7 @@ func FragmentationRatio(free []float64, maxShape float64) float64 {
 			continue
 		}
 		total += f
-		if f <= maxShape {
+		if f < maxShape {
 			stranded += f
 		}
 	}

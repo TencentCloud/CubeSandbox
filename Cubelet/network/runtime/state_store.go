@@ -32,11 +32,8 @@ type persistedState struct {
 	ARPNeighbors      []ARPNeighbor      `json:"arpNeighbors"`
 	PortMappings      []PortMapping      `json:"portMappings"`
 	CubeNetworkConfig *CubeNetworkConfig `json:"-"`
-	// DNSAllowOutCIDRs are the resolver /32s already folded into
-	// CubeNetworkConfig.AllowOut so domain rules can be resolved at all. They
-	// are kept separately because a policy update replaces AllowOut wholesale
-	// and has to fold the same resolvers back in — the caller only knows the
-	// user-authored targets.
+	// DNSAllowOutCIDRs records the sandbox's effective IPv4 resolver /32s so
+	// live policy updates keep UDP/TCP 53 access to those resolvers.
 	DNSAllowOutCIDRs []string          `json:"dnsAllowOutCIDRs,omitempty"`
 	PersistMetadata  map[string]string `json:"persistMetadata"`
 }

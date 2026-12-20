@@ -5,12 +5,14 @@
 package cube
 
 import (
+	"context"
 	"net/http"
 
 	"github.com/google/uuid"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/utils"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/httpservice/common"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/webhook"
@@ -29,7 +31,28 @@ func deleteSandbox(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 			},
 		}
 	}
+	return deleteSandboxByRequest(r.Context(), rt, req)
+}
 
+// deleteSandboxByID implements DELETE /cube/sandbox/:sandbox_id. The path
+// is authoritative; any sandbox_id in the body is ignored.
+func deleteSandboxByID(r *http.Request, rt *CubeLog.RequestTrace, pathSandboxID string) interface{} {
+	req := &types.DeleteCubeSandboxReq{}
+	if err := common.DecodeOptionalBody(r, req); err != nil {
+		rt.RetCode = int64(errorcode.ErrorCode_MasterParamsError)
+		return &types.Res{
+			Ret: &types.Ret{
+				RetCode: int(errorcode.ErrorCode_MasterParamsError),
+				RetMsg:  err.Error(),
+			},
+		}
+	}
+	req.SandboxID = pathSandboxID
+	return deleteSandboxByRequest(r.Context(), rt, req)
+}
+
+// deleteSandboxByRequest runs the delete once req.SandboxID is set.
+func deleteSandboxByRequest(ctx context.Context, rt *CubeLog.RequestTrace, req *types.DeleteCubeSandboxReq) interface{} {
 	if req.RequestID == "" {
 		req.RequestID = uuid.New().String()
 	}
@@ -38,12 +61,12 @@ func deleteSandbox(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 	}
 	rt.RequestID = req.RequestID
 	rt.InstanceType = req.InstanceType
-	ctx := log.WithLogger(r.Context(), log.G(r.Context()).WithFields(map[string]interface{}{
+	ctx = log.WithLogger(ctx, log.G(ctx).WithFields(map[string]interface{}{
 		"RequestId":    req.RequestID,
 		"InstanceId":   req.SandboxID,
 		"InstanceType": req.InstanceType,
 	}))
-	if sandbox.WebhooksEnabled() {
+	if sandbox.WebhooksEnabledFor(webhook.TypeKilled) {
 		ctx = webhook.WithKillReason(ctx, "request")
 	}
 	ret := sandbox.DestroySandbox(ctx, req)

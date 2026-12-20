@@ -33,8 +33,13 @@ Usage:
   uninstall.sh check    report CubeSandbox leftovers without changing the host
 
 The directory /usr/local/services/cubetoolbox and Docker/Podman images are
-always preserved. After a successful uninstall/check, remove the toolbox
-manually when it is no longer needed:
+always preserved. CubeSandbox systemd units are stopped before data is
+removed, including a retired cube-sandbox-s3lvol.service. If an s3lvol_tgt
+process survives that stop, the uninstaller refuses to delete data and
+prints manual stop steps.
+
+After a successful uninstall/check, remove the toolbox manually when it is
+no longer needed:
 
   rm -rf /usr/local/services/cubetoolbox
 EOF
@@ -322,8 +327,80 @@ clear_path_preserving_mountpoint() {
   fi
 }
 
+# Kept in sync with cubes3lvol_target_pids in deploy/one-click/install.sh.
+# This script cannot source it, so the probe is duplicated deliberately.
+cubes3lvol_target_pids() {
+  local proc_root="${1:-/proc}"
+  local sock="${RCOW_RPC_SOCK:-/var/run/s3lvol.sock}"
+  local install_root prefix d pid raw exe state uid
+  install_root="$(readlink -f "${TOOLBOX_ROOT}" 2>/dev/null || printf '%s' "${TOOLBOX_ROOT}")"
+  prefix="${install_root}/CubeS3lvol"
+  for d in "${proc_root}"/[0-9]*; do
+    [[ -d "${d}" ]] || continue
+    pid="${d##*/}"
+    raw="$(readlink "${d}/exe" 2>/dev/null)" || continue
+    raw="${raw% (deleted)}"
+    [[ "${raw##*/}" == "s3lvol_tgt" ]] || continue
+    state="$(awk -F'[\t ]+' '/^State:/ { print $2; exit }' "${d}/status" 2>/dev/null || true)"
+    [[ "${state}" == "Z" || "${state}" == "X" ]] && continue
+    uid="$(awk -F'[\t ]+' '/^Uid:/ { print $2; exit }' "${d}/status" 2>/dev/null || true)"
+    [[ "${uid}" == "0" ]] || continue
+    exe="$(readlink -f "${raw}" 2>/dev/null || printf '%s' "${raw}")"
+    if [[ "${exe}" == "${prefix}/"* || "${exe}" == "${prefix}-"*/* ]] ||
+       grep -qxF -- "${sock}" < <(tr '\0' '\n' <"${d}/cmdline" 2>/dev/null); then
+      printf '%s\n' "${pid}"
+    fi
+  done
+  return 0
+}
+
+# Kept in sync with cubes3lvol_rcow_nvme_nqns in install.sh.
+cubes3lvol_rcow_nvme_nqns() {
+  local sysfs_root="${1:-/sys/class/nvme}"
+  local nqn_prefix="${RCOW_NQN_PREFIX:-nqn.2026-08.io.spdk:rcow-}"
+  local f nqn
+  for f in "${sysfs_root}"/nvme*/subsysnqn; do
+    [[ -r "${f}" ]] || continue
+    nqn="$(tr -d '\r\n' <"${f}" 2>/dev/null || true)"
+    if [[ "${nqn}" == "${nqn_prefix}"* ]]; then
+      printf '%s\n' "${nqn}"
+    fi
+  done | sort -u || true
+  return 0
+}
+
+# assert_no_s3lvol_target refuses data deletion while a target survives the
+# unit stop. It runs after the unit file is gone, so it must not suggest
+# systemctl; it only reports local processes and controllers.
+assert_no_s3lvol_target() {
+  local -a pids=() nqns=()
+  mapfile -t pids < <(cubes3lvol_target_pids "${1:-/proc}")
+  if [[ "${#pids[@]}" -gt 0 ]]; then
+    warn "CubeS3lvol target is still running (pid: ${pids[*]}); refusing to delete data."
+    if [[ -x "${TOOLBOX_ROOT}/CubeS3lvol/scripts/rcow_stop.sh" ]]; then
+      warn "  stop it first: ${TOOLBOX_ROOT}/CubeS3lvol/scripts/rcow_stop.sh"
+    fi
+    warn "  re-check: pgrep -af '(^|/)s3lvol_tgt([[:space:]]|$)'"
+    warn "  then: kill -TERM ${pids[*]}; sleep 5; kill -KILL ${pids[*]}"
+    return 1
+  fi
+  mapfile -t nqns < <(cubes3lvol_rcow_nvme_nqns "${2:-/sys/class/nvme}")
+  if [[ "${#nqns[@]}" -gt 0 ]]; then
+    warn "leftover rcow NVMe controllers remain (${nqns[*]}); this script does not disconnect them"
+  fi
+  return 0
+}
+
+report_s3lvol_nvme_leftovers() {
+  local nqn
+  while IFS= read -r nqn; do
+    report_leftover nvme "${nqn}"
+  done < <(cubes3lvol_rcow_nvme_nqns "${1:-/sys/class/nvme}")
+}
+
 remove_data() {
   local path
+  assert_no_s3lvol_target || die "refusing to delete data while the CubeS3lvol target is still running"
   for path in \
     /data/cubelet /data/cube-shim /data/cube-shared /data/cubeops /data/CubeMaster \
     /data/log/Cubelet /data/log/CubeShim /data/log/CubeVmm /data/log/CubeAPI \
@@ -388,8 +465,9 @@ check_installation() {
 
   if command -v pgrep >/dev/null 2>&1; then
     while IFS= read -r line; do report_leftover process "${line}"; done \
-      < <(pgrep -af '(^|/)(cubelet|cubemaster|cubeops|cube-api|cube-templatecenter|cube-runtime|containerd-shim-cube-rs|cube-egress|cubestord)([[:space:]]|$)' 2>/dev/null || true)
+      < <(pgrep -af '(^|/)(cubelet|cubemaster|cubeops|cube-api|cube-templatecenter|cube-runtime|containerd-shim-cube-rs|cube-egress|cubestord|s3lvol_tgt)([[:space:]]|$)' 2>/dev/null || true)
   fi
+  report_s3lvol_nvme_leftovers
   if command -v docker >/dev/null 2>&1; then
     while IFS= read -r line; do report_leftover container "${line}"; done \
       < <(docker ps -a --format '{{.Names}} {{.Image}}' 2>/dev/null | awk 'tolower($0) ~ /cube|sandbox-code|juicedata\/mount/')
@@ -482,6 +560,7 @@ uninstall() {
   remove_egress_network_rules
   remove_dns_and_interfaces
   log "[5/6] unmounting CubeSandbox mounts and removing data"
+  assert_no_s3lvol_target || die "refusing to delete data while the CubeS3lvol target is still running"
   unmount_cube_mounts
   remove_data
 

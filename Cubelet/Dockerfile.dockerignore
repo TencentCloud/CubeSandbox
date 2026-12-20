@@ -10,6 +10,8 @@
 !pkgs
 !pkgs/CubeLog
 !pkgs/CubeLog/**
+!pkgs/telemetry
+!pkgs/telemetry/**
 !pkgs/proto
 !pkgs/proto/**
 !pkgs/sandboxrestart
@@ -39,4 +41,11 @@
 # module (not just a script) has to be in the context.
 !examples/volume/s3
 !examples/volume/s3/**
+# JuiceFS volume plugin: script + example + license (the client binary is
+# installed by docker-install-volume-deps.sh, not copied from the repo).
+!examples/volume/juicefs
+!examples/volume/juicefs/cube-volume-juicefs.sh
+!examples/volume/juicefs/volume-juicefs.conf.example
+!examples/volume/juicefs/LICENSE.juicefs
+
 examples/volume/s3/bin

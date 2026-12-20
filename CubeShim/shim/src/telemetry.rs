@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::time::Duration;
 
 use opentelemetry::global::BoxedSpan;
 use opentelemetry::propagation::{Extractor, Injector};
@@ -12,11 +13,22 @@ use opentelemetry::{
     trace::{Span, SpanKind, Status, TraceContextExt, Tracer},
     Context, KeyValue,
 };
-use opentelemetry_otlp::{SpanExporter, WithExportConfig};
-use opentelemetry_sdk::{propagation::TraceContextPropagator, trace::SdkTracerProvider, Resource};
+use opentelemetry_otlp::{SpanExporter, WithExportConfig, WithTonicConfig};
+use opentelemetry_sdk::{
+    propagation::TraceContextPropagator,
+    trace::{Sampler, SdkTracerProvider},
+    Resource,
+};
+use tonic::transport::Channel;
 
 const ENV_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
 const ENV_TRACES_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT";
+const ENV_TIMEOUT: &str = "OTEL_EXPORTER_OTLP_TIMEOUT";
+const ENV_TRACES_TIMEOUT: &str = "OTEL_EXPORTER_OTLP_TRACES_TIMEOUT";
+const ENV_TRACES_SAMPLER: &str = "OTEL_TRACES_SAMPLER";
+const ENV_TRACES_SAMPLER_ARG: &str = "OTEL_TRACES_SAMPLER_ARG";
+
+const DEFAULT_EXPORT_TIMEOUT: Duration = Duration::from_secs(10);
 
 // The shim inherits Cubelet's environment, which may name the service "cubelet".
 const SERVICE_NAME: &str = "cube-shim";
@@ -101,15 +113,70 @@ fn select_endpoint<'a>(traces: &'a str, generic: &'a str) -> Option<&'a str> {
         .or_else(|| (!generic.is_empty()).then_some(generic))
 }
 
+fn parse_sampler(name: &str, arg: &str) -> Sampler {
+    let ratio = arg
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| (0.0..=1.0).contains(v))
+        .unwrap_or(1.0);
+    match name.trim().to_ascii_lowercase().as_str() {
+        "always_on" => Sampler::AlwaysOn,
+        "always_off" => Sampler::AlwaysOff,
+        "traceidratio" => Sampler::TraceIdRatioBased(ratio),
+        "parentbased_always_off" => Sampler::ParentBased(Box::new(Sampler::AlwaysOff)),
+        "parentbased_traceidratio" => {
+            Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(ratio)))
+        }
+        "" | "parentbased_always_on" => Sampler::ParentBased(Box::new(Sampler::AlwaysOn)),
+        _ => Sampler::ParentBased(Box::new(Sampler::AlwaysOn)),
+    }
+}
+
+fn sampler_from_env() -> Sampler {
+    let name = std::env::var(ENV_TRACES_SAMPLER).unwrap_or_default();
+    let arg = std::env::var(ENV_TRACES_SAMPLER_ARG).unwrap_or_default();
+    parse_sampler(&name, &arg)
+}
+
+fn resolve_timeout(traces: &str, generic: &str) -> Duration {
+    let parse = |raw: &str| raw.trim().parse::<u64>().ok().map(Duration::from_secs);
+    parse(traces)
+        .or_else(|| parse(generic))
+        .unwrap_or(DEFAULT_EXPORT_TIMEOUT)
+}
+
+fn export_timeout_from_env() -> Duration {
+    let traces = std::env::var(ENV_TRACES_TIMEOUT).unwrap_or_default();
+    let generic = std::env::var(ENV_TIMEOUT).unwrap_or_default();
+    resolve_timeout(&traces, &generic)
+}
+
+// Build the tonic channel directly so opentelemetry-otlp 0.28 does not let an
+// empty OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="" (persisted by one-click) override
+// the resolved endpoint and fail with InvalidUri(Empty).
+pub(crate) fn build_exporter(
+    endpoint: &str,
+    timeout: Option<Duration>,
+) -> Result<SpanExporter, Box<dyn std::error::Error + Send + Sync>> {
+    let timeout = timeout.unwrap_or_else(export_timeout_from_env);
+    let channel = Channel::from_shared(endpoint.to_string())?
+        .timeout(timeout)
+        .connect_lazy();
+    Ok(SpanExporter::builder()
+        .with_tonic()
+        .with_channel(channel)
+        .with_timeout(timeout)
+        .build()?)
+}
+
 fn build_provider(
     endpoint: &str,
 ) -> Result<SdkTracerProvider, Box<dyn std::error::Error + Send + Sync>> {
-    let exporter = SpanExporter::builder()
-        .with_tonic()
-        .with_endpoint(endpoint)
-        .build()?;
+    let exporter = build_exporter(endpoint, None)?;
 
     Ok(SdkTracerProvider::builder()
+        .with_sampler(sampler_from_env())
         .with_batch_exporter(exporter)
         .with_resource(resource())
         .build())
@@ -329,6 +396,99 @@ mod tests {
     }
 
     #[test]
+    fn parse_sampler_handles_standard_and_invalid_values() {
+        assert_eq!(
+            format!("{:?}", parse_sampler("", "")),
+            "ParentBased(AlwaysOn)"
+        );
+        assert_eq!(format!("{:?}", parse_sampler("always_on", "")), "AlwaysOn");
+        assert_eq!(
+            format!("{:?}", parse_sampler("always_off", "")),
+            "AlwaysOff"
+        );
+        assert_eq!(
+            format!("{:?}", parse_sampler("parentbased_always_off", "")),
+            "ParentBased(AlwaysOff)"
+        );
+        assert_eq!(
+            format!("{:?}", parse_sampler("traceidratio", "0.1")),
+            "TraceIdRatioBased(0.1)"
+        );
+        assert_eq!(
+            format!("{:?}", parse_sampler("parentbased_traceidratio", "0.1")),
+            "ParentBased(TraceIdRatioBased(0.1))"
+        );
+        for arg in ["NaN", "inf", "-0.1", "1.5", "invalid"] {
+            assert!(
+                matches!(parse_sampler("traceidratio", arg), Sampler::TraceIdRatioBased(r) if r == 1.0)
+            );
+            assert_eq!(
+                format!("{:?}", parse_sampler("parentbased_traceidratio", arg)),
+                "ParentBased(TraceIdRatioBased(1.0))"
+            );
+        }
+        assert_eq!(
+            format!("{:?}", parse_sampler("unknown", "0.5")),
+            "ParentBased(AlwaysOn)"
+        );
+    }
+
+    #[test]
+    fn parse_sampler_decisions_follow_parent_and_fallback_rules() {
+        use opentelemetry::trace::{
+            SamplingDecision, SpanContext, SpanId, TraceFlags, TraceId, TraceState,
+        };
+        use opentelemetry_sdk::trace::ShouldSample;
+
+        let trace_id = TraceId::from_hex(INBOUND_TRACE_ID).unwrap();
+        let parent_span_id = SpanId::from_hex(INBOUND_PARENT_ID).unwrap();
+        let sampled_parent = Context::new().with_remote_span_context(SpanContext::new(
+            trace_id,
+            parent_span_id,
+            TraceFlags::SAMPLED,
+            true,
+            TraceState::default(),
+        ));
+        let unsampled_parent = Context::new().with_remote_span_context(SpanContext::new(
+            trace_id,
+            parent_span_id,
+            TraceFlags::default(),
+            true,
+            TraceState::default(),
+        ));
+
+        let decide = |sampler: &Sampler, parent: Option<&Context>| {
+            sampler
+                .should_sample(parent, trace_id, "test.op", &SpanKind::Internal, &[], &[])
+                .decision
+        };
+
+        let pb_zero = parse_sampler("parentbased_traceidratio", "0.0");
+        assert_eq!(decide(&pb_zero, None), SamplingDecision::Drop);
+        assert_eq!(
+            decide(&pb_zero, Some(&sampled_parent)),
+            SamplingDecision::RecordAndSample
+        );
+        assert_eq!(
+            decide(&pb_zero, Some(&unsampled_parent)),
+            SamplingDecision::Drop
+        );
+
+        let pb_invalid = parse_sampler("parentbased_traceidratio", "NaN");
+        assert_eq!(decide(&pb_invalid, None), SamplingDecision::RecordAndSample);
+        assert_eq!(
+            decide(&pb_invalid, Some(&unsampled_parent)),
+            SamplingDecision::Drop
+        );
+
+        let always_off = parse_sampler("always_off", "");
+        assert_eq!(
+            decide(&always_off, Some(&sampled_parent)),
+            SamplingDecision::Drop
+        );
+    }
+
+    #[test]
     fn traces_endpoint_takes_precedence_and_generic_is_a_fallback() {
         assert_eq!(select_endpoint("", ""), None);
         assert_eq!(
@@ -373,6 +533,53 @@ mod tests {
                 "a caller without a valid traceparent is not traced"
             );
         }
+    }
+
+    #[test]
+    fn resolve_timeout_prefers_traces_and_ignores_empty_or_invalid() {
+        assert_eq!(resolve_timeout("", ""), DEFAULT_EXPORT_TIMEOUT);
+        assert_eq!(resolve_timeout("  ", "invalid"), DEFAULT_EXPORT_TIMEOUT);
+        assert_eq!(resolve_timeout("", "15"), Duration::from_secs(15));
+        assert_eq!(resolve_timeout("5", "15"), Duration::from_secs(5));
+        assert_eq!(resolve_timeout("bad", "20"), Duration::from_secs(20));
+    }
+
+    #[tokio::test]
+    async fn empty_traces_endpoint_env_does_not_break_generic_endpoint() {
+        struct EnvRestore {
+            generic: Option<String>,
+            traces: Option<String>,
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match &self.generic {
+                    Some(v) => std::env::set_var(ENV_ENDPOINT, v),
+                    None => std::env::remove_var(ENV_ENDPOINT),
+                }
+                match &self.traces {
+                    Some(v) => std::env::set_var(ENV_TRACES_ENDPOINT, v),
+                    None => std::env::remove_var(ENV_TRACES_ENDPOINT),
+                }
+            }
+        }
+
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = EnvRestore {
+            generic: std::env::var(ENV_ENDPOINT).ok(),
+            traces: std::env::var(ENV_TRACES_ENDPOINT).ok(),
+        };
+        std::env::set_var(ENV_ENDPOINT, ENDPOINT);
+        std::env::set_var(ENV_TRACES_ENDPOINT, "");
+
+        assert!(
+            build_exporter(ENDPOINT, None).is_ok(),
+            "empty OTEL_EXPORTER_OTLP_TRACES_ENDPOINT must not override resolved endpoint"
+        );
+        assert!(
+            Guard::for_action("").provider.is_some(),
+            "Guard::for_action must enable tracing when generic endpoint is set and traces endpoint is empty"
+        );
     }
 
     #[tokio::test]

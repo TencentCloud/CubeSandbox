@@ -62,7 +62,6 @@ flowchart TB
       WAIT["init: wait-node-prep（就绪后退出）"]
       RUN["cubelet + embedded network runtime"]
       EG["cube-egress + cube-egress-net"]
-      S3L["optional cube-s3lvol"]
     end
   end
 
@@ -167,8 +166,7 @@ virtual-hosted URL；有此要求时应显式设置 `virtual`。同一策略同�
 `CUBE_OPS_S3_ADDRESSING_STYLE`（非空的环境变量值覆盖 YAML）；CubeMaster 和
 CubeTemplateCenter 均设置 `CUBE_S3_ADDRESSING_STYLE`。旧环境变量
 `CUBE_OPS_S3_PATH_STYLE` / `CUBE_S3_USE_PATH_STYLE` 继续支持。这些选项用于组件包和
-模板产物；S3 Volume 插件（`volumeS3.*`）和 S3lvol/SPDK（`cubeS3lvol.s3.*`）
-使用各自独立的配置。
+模板产物；S3 Volume 插件（`volumeS3.*`）使用独立的配置。
 
 ### 2.3 计算面：运行时 StatefulSet、节点准备与可选存储
 
@@ -193,7 +191,6 @@ Operator 按节点托管所有启用的计算组件。`nodeRollout` 统一控制
 | `wait-node-prep`（init） | `images.waitNodePrep` | 只读 hostPath `node-prep-ready` 自描述指纹；匹配后退出，主容器才启动 |
 | `cubelet` | `images.cubelet` | self-stage 后启动；包含内嵌 network runtime 和 CubeVS 工具 |
 | `cube-egress` / `cube-egress-net` | 对应镜像 | 透明出站代理与主机 TPROXY 规则 |
-| `cube-s3lvol` | `images.cubeS3lvol` | 可选（即将废弃）；SPDK NVMe/TCP target，用于 S3 CoW / 跨机迁移 |
 
 **容器名 / volumeMount / securityContext / imagePullPolicy 变更同样 recreate**。
 
@@ -362,7 +359,6 @@ sequenceDiagram
 - network-agent 合入 Cubelet 后，节点就绪 / `NotReady` 不再探测独立网络进程。运行期网络退化（例如 TAP 池耗尽、CubeEgress 持续推送失败）会体现在 create/release 失败与本地诊断上，而不会把节点打成 NotReady。请改看创建失败率、TAP 池状态（`cubecli container taps` / loopback `GET /v1/network/taps`）以及 CubeEgress 健康，而不是只依赖节点 Ready。
 - `cube-egress`：`127.0.0.1:9091/admin/v1/health`（默认；`cubeEgress.adminPort`）。
 - `cube-egress-net`：`cube-dev`、ip rule、table 100、mangle `TRANSPROXY`。
-- `cube-s3lvol`（启用时）：startup / readiness 探测 Unix socket `/var/run/s3lvol/s3lvol.sock` 与一次轻量 `s3lvol_rpc.py` RPC。没有 liveness：target 退出时 entrypoint 以非 0 退出，由 kubelet 重启容器。
 
 ### 4.4 注册与验收关注点
 
@@ -467,11 +463,11 @@ externalControlPlane:
 | `bootstrap.pvmHostKernel.enabled` | `true` | host kernel bootstrap（可能重启节点） |
 | `bootstrap.pvmHostKernel.startupGate.enabled` | `true` | PVM 未就绪时使用 Node NoSchedule 污点硬门闩 |
 | `bootstrap.pvmHostKernel.bootArgs` | `nopti pti=off` | 当前 `kvm_pvm` 不支持 host KPTI |
+| `bootstrap.pvmHostKernel.package.installDevPackages` | `false` | 是否安装宿主内核 dev 包（`kernel-devel`/`kernel-headers`）；仅在需要编译外部模块时打开 |
 | `bootstrap.nodeInit.*` | 多项 | 预检、XFS、KVM、CIDR |
 | `mysql.host` / `redis.host` | `""` | 非空则用第三方 |
 | `volumeS3.endpoint` / `existingSecret` | `""` | S3 配置来源：都为空且 `minio.enabled=true` 时由内置 MinIO 自动填充；显式设置任一值需 `minio.enabled=false`（二选一，互斥） |
 | `cubeProxy.enabled` / `ingress.enabled` | `true` | Proxy / Ingress |
-| `cubeS3lvol.enabled` | `false` | （即将废弃）Big Pod s3lvol sidecar（会重建 Pod；约 2 核 / 23 GiB / 512 GiB 稀疏 WAL，含默认 1 GiB RAM cache 和 4 GiB 宿主机 tmpfs 写回环） |
 | `cubeJuiceFS.enabled` | `false` | 共享 JuiceFS CoW 后端；增加独立元数据 Redis、格式化 Job 和逐节点 FUSE 挂载 StatefulSet |
 | `cubeJuiceFS.lifecycleChangeAck` | `false` | 启用或关闭 JuiceFS 前先排空计算节点，再为该次升级临时设置 |
 | `cubeCubestor.enabled` | `true` | Cubestor 分层跨机 CoW 后端；增加独立元数据 Redis、格式化 Job 和逐节点 `cube-cubestor` StatefulSet |
@@ -483,7 +479,7 @@ externalControlPlane:
 
 | Test Pod | 覆盖 |
 | --- | --- |
-| `<release>-health-test` | Master / Ops / API / 节点注册 / WebUI / Proxy / 工作负载 Ready / Egress 存在性 / 启用时的 s3lvol 存在性 |
+| `<release>-health-test` | Master / Ops / API / 节点注册 / WebUI / Proxy / 工作负载 Ready / Egress 存在性 |
 | `<release>-mysql-test` / `redis-test` | 内置依赖连通性 |
 | `<release>-dns-test` | `cube.app` / wildcard → Proxy Service |
 | `<release>-node-image-test` | 镜像内 runtime 工具与 asset |

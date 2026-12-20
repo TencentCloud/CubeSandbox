@@ -65,3 +65,6 @@ lang: en-US
 | [OMA: Architecture and Secure Execution Plane of a Cloud Managed Agents Platform](./oma.md) | Master Zhang's Blog | 2026-11-06 | agent, managed-agents, security, architecture |
 | [Yuxi: Sandbox Resource Management for a Multi-Tenant Agent Platform](./yuxi.md) | Zhang Wenjie | 2026-11-20 | agent, multi-tenant, pause-resume, density |
 | [AnyDev: Gateway, Network, Storage, and Blue-Green Upgrades for a Multi-Tenant Sandbox Platform](./anydev.md) | Liao Xiyou, Chang Zhenhua | 2026-11-20 | agent, multi-tenant, gateway, blue-green-deployment |
+| [Huawei: Latency Optimization for CubeSandbox Pause/Resume](./huawei-pause-resume.md) | Lou Zhihao | 2026-12-18 | pause-resume, performance, snapshot, aarch64 |
+| [Bayuegua: First-Token Latency Optimization for a Pi Agent on CubeSandbox](./bayuegua-ip.md) | Guo Xueshi, Qiu Tian | 2026-12-18 | agent, first-token-latency, template, pause-resume |
+| [Tencent Advertising AdataClaw: From a Process-Level Sandbox to a Private CubeSandbox Deployment](./adataclaw.md) | Yu Peng | 2026-12-18 | agent, private-deployment, security, production |

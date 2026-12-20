@@ -18,8 +18,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 	"gorm.io/gorm"
 )
 
@@ -236,11 +234,10 @@ func resumeStuckBuiltJobs(ctx context.Context) error {
 	logger.Warnf("found %d job(s) stuck at BUILT for over %s; replaying the post-build pipeline", len(jobs), threshold)
 
 	for _, job := range jobs {
-		jobCtx, span := telemetry.Start(ctx, telemetry.SpanTemplateImageReconcile,
-			trace.WithAttributes(
-				attribute.String(telemetry.AttrJobID, job.JobID),
-				attribute.String(telemetry.AttrTemplateID, job.TemplateID),
-			))
+		jobCtx, endJob := telemetry.Stage(ctx, telemetry.SpanTemplateImageReconcile,
+			telemetry.Str(telemetry.AttrJobID, job.JobID),
+			telemetry.Str(telemetry.AttrTemplateID, job.TemplateID),
+		)
 		result, err := remoteBuildResultFromResultJSON(job.ResultJSON)
 		if err != nil {
 			// Nothing to replay from. Fail with an actionable message instead
@@ -249,14 +246,13 @@ func resumeStuckBuiltJobs(ctx context.Context) error {
 				"build finished but the post-build step was lost (likely a CubeMaster restart) "+
 					"and cannot be replayed: %v. retry the build", err)
 			logger.Errorf("job %s: %s", job.JobID, msg)
-			if updErr := updateTemplateImageJob(ctx, job.JobID, map[string]any{
-				"status":        JobStatusFailed,
+			if _, updErr := failTemplateImageJob(ctx, job.JobID, map[string]any{
 				"progress":      100,
 				"error_message": msg,
 			}); updErr != nil {
 				logger.Errorf("job %s: mark FAILED: %v", job.JobID, updErr)
 			}
-			telemetry.End(span, err)
+			endJob(err)
 			continue
 		}
 
@@ -265,10 +261,10 @@ func resumeStuckBuiltJobs(ctx context.Context) error {
 			// ResumeTemplateImageJobAfterRemoteBuild already wrote the failure
 			// into the job row, so the client always has a concrete reason.
 			logger.Errorf("job %s: replay failed: %v", job.JobID, err)
-			telemetry.End(span, err)
+			endJob(err)
 			continue
 		}
-		telemetry.End(span, nil)
+		endJob(nil)
 		logger.Infof("job %s: replay succeeded", job.JobID)
 	}
 	return nil

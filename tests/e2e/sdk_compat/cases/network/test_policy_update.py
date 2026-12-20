@@ -233,9 +233,10 @@ def test_update_preserves_still_allowed_established_connection(
 def test_update_keeps_dns_working_for_domain_policy(sdk_sandbox, sdk_e2e_config):
     """Updating a domain policy must not withdraw resolver access along with it.
 
-    The resolver CIDRs are injected by the control plane, not authored by the
-    caller, so an update carrying only user targets could silently drop them and
-    black-hole every domain rule it just installed.
+    The resolver CIDRs are injected by the runtime when domain rules are
+    present, not authored by the caller, so an update carrying only user
+    targets could silently drop them and black-hole every domain rule it just
+    installed.
     """
     sdk_sandbox.update_network(
         network={"allow_out": ["dns.google", "one.one.one.one"], "allow_internet_access": False}

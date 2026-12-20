@@ -201,7 +201,7 @@ and then destroys the cubebox.
 | ----- | ---- | ----- | ----------- |
 | create_request | [RunCubeSandboxRequest](#cubelet-services-cubebox-v1-RunCubeSandboxRequest) |  | The RunCubeSandboxRequest to create the cubebox. Required annotations: - cube.master.appsnapshot.create: &#34;true&#34; - cube.master.appsnapshot.template.id: &#34;&lt;template_id&gt;&#34; |
 | snapshot_dir | [string](#string) |  | Custom snapshot directory path. If empty, uses default path. |
-| backend | [string](#string) |  | CoW backend from Master (xfs｜jfs｜s3, s3 deprecated). Empty means xfs. |
+| backend | [string](#string) |  | CoW backend from Master (xfs｜jfs｜cubestor). Empty means xfs. |
 
 
 
@@ -231,7 +231,7 @@ AppSnapshotResponse is the response for app snapshot creation.
 | kernel_version | [string](#string) |  | Guest kernel artifact identity bound when this snapshot was created. |
 | envd_version | [string](#string) |  | envd semantic version collected in-guest at snapshot time (best-effort). |
 | shim_version | [string](#string) |  | cube-shim (and sibling cube-runtime) version bound when this snapshot was created. |
-| remote_uuids | [string](#string) |  | S3: cubecow_export_snapshot uuids JSON (rootfs/memory/metadata). Filled before this RPC returns. Empty on xfs. |
+| remote_uuids | [string](#string) |  | Remote package locators JSON (rootfs/memory/metadata) reported by backends that publish asynchronously. Filled before this RPC returns. Empty on xfs. |
 
 
 
@@ -317,7 +317,7 @@ Capability contains the container capabilities to add or drop
 | templateID | [string](#string) |  | Logical template ID. |
 | snapshotPath | [string](#string) |  | Snapshot path recorded on this node, if any. DEPRECATED in v4: cubelet resolves this from local catalog; legacy masters may still send it for backward compatibility but new masters MUST send empty. |
 | objects | [CowObjectRef](#cubelet-services-cubebox-v1-CowObjectRef) | repeated | cubecow objects that should be removed on this node. DEPRECATED in v4: cubelet derives objects from local catalog; legacy masters may still populate this for backward compatibility but new masters MUST send empty. |
-| backend | [string](#string) |  | CoW backend from Master (xfs｜jfs｜s3, s3 deprecated). Empty means xfs. |
+| backend | [string](#string) |  | CoW backend from Master (xfs｜jfs｜cubestor). Empty means xfs. |
 
 
 
@@ -354,7 +354,7 @@ Capability contains the container capabilities to add or drop
 | sandboxID | [string](#string) |  | ID of the running sandbox to snapshot. |
 | templateID | [string](#string) |  | Logical template ID. |
 | snapshot_dir | [string](#string) |  | Custom snapshot directory path. If empty, uses default path. |
-| backend | [string](#string) |  | CoW backend from Master (xfs｜jfs｜s3, s3 deprecated). Empty means xfs. |
+| backend | [string](#string) |  | CoW backend from Master (xfs｜jfs｜cubestor). Empty means xfs. |
 | snapshot_mode | [string](#string) |  | Snapshot artifact mode: &#34;full&#34; or &#34;fs-only&#34;. Empty means full. |
 
 
@@ -387,7 +387,7 @@ Capability contains the container capabilities to add or drop
 | kernel_version | [string](#string) |  | Guest kernel artifact identity bound when this snapshot was created. |
 | envd_version | [string](#string) |  | envd semantic version collected in-guest at commit time (best-effort). |
 | shim_version | [string](#string) |  | cube-shim (and sibling cube-runtime) version bound when this snapshot was created. |
-| remote_uuids | [string](#string) |  | S3: cubecow_export_snapshot uuids JSON (rootfs/memory/metadata). Filled before this RPC returns. Empty on xfs. |
+| remote_uuids | [string](#string) |  | Remote package locators JSON (rootfs/memory/metadata) reported by backends that publish asynchronously. Filled before this RPC returns. Empty on xfs. |
 | snapshot_mode | [string](#string) |  | Canonical mode this commit actually produced: &#34;full&#34; or &#34;fs-only&#34;. |
 | rootfs_capture | [string](#string) |  | How the rootfs was captured: &#34;fs_frozen&#34;, &#34;vm_paused&#34; or &#34;live&#34;. Empty means unknown; a rootfs-only cross-node restore must not trust it. |
 
@@ -983,7 +983,7 @@ GetSandboxEventsResponse carries the matching events.
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
 | requestID | [string](#string) |  | requestID reqID |
-| backend | [string](#string) |  | CoW backend to read metrics from (xfs｜jfs｜s3, s3 deprecated). Empty means xfs. |
+| backend | [string](#string) |  | CoW backend to read metrics from (xfs｜jfs｜cubestor). Empty means xfs. |
 
 
 
@@ -1348,7 +1348,7 @@ LifecycleHandler defines a specific action that should be taken in a lifecycle h
 | sandboxID | [string](#string) |  | Logical sandbox ID for logging / correlation. |
 | objects | [CowObjectRef](#cubelet-services-cubebox-v1-CowObjectRef) | repeated | cubecow objects that should be inspected on this node. |
 | meta_dir | [string](#string) |  | Snapshot metadata directory that must remain restorable. |
-| backend | [string](#string) |  | CoW backend from Master (xfs｜jfs｜s3, s3 deprecated). Empty means xfs. |
+| backend | [string](#string) |  | CoW backend from Master (xfs｜jfs｜cubestor). Empty means xfs. |
 
 
 
@@ -1421,7 +1421,7 @@ the create-time readiness check and uses milliseconds.
 | build_rootfs_vol | [string](#string) |  | Build rootfs object name (template-build path only). Used to clean up the temporary writable layer during CleanupTemplate. |
 | build_rootfs_kind | [string](#string) |  | Build rootfs object kind. |
 | kind | [string](#string) |  | Catalog entry kind: &#34;template&#34; (AppSnapshot) or &#34;runtime_snapshot&#34; (CommitSandbox). Empty for pre-v4 legacy entries. |
-| backend | [string](#string) |  | CoW backend that produced this snapshot (xfs｜jfs｜s3, s3 deprecated). Empty means xfs. |
+| backend | [string](#string) |  | CoW backend that produced this snapshot (xfs｜jfs｜cubestor). Empty means xfs. |
 
 
 
@@ -1642,7 +1642,7 @@ RestartStats is the sandbox-level restart bookkeeping exposed on List.
 | meta_dir | [string](#string) |  | Optional snapshot metadata directory. Empty means &#34;resolve from local catalog using snapshotID&#34;. |
 | new_gen | [uint32](#uint32) |  | New sandbox rootfs generation to derive. |
 | desired_size | [uint64](#uint64) |  | Minimum rootfs size after deriving the new generation. |
-| backend | [string](#string) |  | CoW backend from Master (xfs｜jfs｜s3, s3 deprecated). Empty means: use catalog, else xfs. |
+| backend | [string](#string) |  | CoW backend from Master (xfs｜jfs｜cubestor). Empty means: use catalog, else xfs. |
 
 
 
@@ -1693,7 +1693,7 @@ RestartStats is the sandbox-level restart bookkeeping exposed on List.
 | network_type | [string](#string) |  | NetworkType default to tap |
 | namespace | [string](#string) |  | user define namespace |
 | cube_network_config | [CubeNetworkConfig](#cubelet-services-cubebox-v1-CubeNetworkConfig) | optional | Egress network policy for the sandbox template/runtime. |
-| backend | [string](#string) |  | CoW backend from Master (xfs｜jfs｜s3, s3 deprecated). Empty means xfs. Used when Create restores from a snapshot / pause-snap. |
+| backend | [string](#string) |  | CoW backend from Master (xfs｜jfs｜cubestor). Empty means xfs. Used when Create restores from a snapshot / pause-snap. |
 | restart_policy | [string](#string) |  | restart_policy is Never, OnFailure or Always (RESTART_POLICY_* also accepted). Empty means Never. OnFailure and Always persist the request for later restarts. |
 | restart_backoff | [RestartBackoffConfig](#cubelet-services-cubebox-v1-RestartBackoffConfig) |  |  |
 | snapshot_mode | [string](#string) |  | snapshot_mode describes the snapshot this sandbox is created from: &#34;full&#34; (memory restore) or &#34;fs-only&#34; (cold boot). Empty means full. It is set by Master from the snapshot record; clients cannot set it. |
@@ -1976,7 +1976,7 @@ Commands executed in a sandbox created from a template, as argv vectors.
 | requestID | [string](#string) |  | requestID reqID |
 | ret | [cubelet.services.errorcode.v1.Ret](#cubelet-services-errorcode-v1-Ret) |  | Ret. |
 | ext_info | [UpdateCubeSandboxResponse.ExtInfoEntry](#cubelet-services-cubebox-v1-UpdateCubeSandboxResponse-ExtInfoEntry) | repeated | Same shape as DestroyCubeSandboxResponse.ext_info. Pause returns volume ref-count events after in-process keep_tombstone cleanup. |
-| remote_uuids | [string](#string) |  | S3 Pause: cubecow_export_snapshot uuids JSON (rootfs/memory/metadata). Filled before this RPC returns. Empty on xfs. |
+| remote_uuids | [string](#string) |  | Remote package locators JSON (rootfs/memory/metadata) reported by backends that publish asynchronously. Filled before this RPC returns. Empty on xfs. |
 
 
 
@@ -2256,6 +2256,7 @@ Service for handling cubesandbox
 | TaskResumeFailed | 130589 |  |
 | UpdateNetworkFailed | 130590 |  |
 | HostResourcesNotEnough | 130591 |  |
+| ResumeRollbackPending | 130600 |  |
 | InitCommandPathError | 130445 |  |
 | ContainerStateExitedByUser | 130451 |  |
 | PullImageFailed | 130456 |  |
@@ -2571,7 +2572,7 @@ Service for handling image operations.
 | Field | Type | Label | Description |
 | ----- | ---- | ----- | ----------- |
 | snapshot_id | [string](#string) |  |  |
-| backend | [string](#string) |  | xfs｜jfs｜s3 (s3 deprecated; use jfs); empty defaults to xfs. |
+| backend | [string](#string) |  | xfs｜jfs｜cubestor; empty defaults to xfs. |
 
 
 
@@ -2588,7 +2589,7 @@ Service for handling image operations.
 | ----- | ---- | ----- | ----------- |
 | request_id | [string](#string) |  |  |
 | snapshot_id | [string](#string) |  |  |
-| backend | [string](#string) |  | xfs｜jfs｜s3 (s3 deprecated; use jfs); empty defaults to xfs. |
+| backend | [string](#string) |  | xfs｜jfs｜cubestor; empty defaults to xfs. |
 | wait_ready_ms | [int32](#int32) |  | When &gt; 0, hold the reply until the upload state is ready or failed, or this many milliseconds pass, so the caller learns of it at once instead of polling. A Cubelet without this field answers immediately. |
 
 
@@ -2610,7 +2611,7 @@ Service for handling image operations.
 | state | [string](#string) |  | pending | running | ready | failed (upload state) |
 | message | [string](#string) |  | Human message; may include remote_uuids JSON when ready. |
 | remote_ready | [bool](#bool) |  |  |
-| rootfs_deletable | [string](#string) |  | Rootfs snapshot cubecow deletable: &#34;true&#34; | &#34;false&#34; | &#34;&#34; (unknown / N/A). |
+| rootfs_deletable | [string](#string) |  | Reserved for wire compatibility; no current backend populates it. |
 
 
 
@@ -2628,10 +2629,10 @@ Service for handling image operations.
 ### Snapshot
 Snapshot is Cubelet&#39;s snapshot control-plane service.
 Status is the upload query CubeMaster polls for remote_status.
-State comes from cubecow_get_volume_info export_status
-(NONE→pending, INPROGRESS→running, DONE→ready).
-BatchStatus is for ops tooling (e.g. cubemastercli --s3 list) to query
-many snapshot packages on one node in a single RPC.
+State reports the backend&#39;s own publish readiness
+(pending / running / ready / failed).
+BatchStatus is for ops tooling to query many snapshot packages on one node
+in a single RPC.
 
 | Method Name | Request Type | Response Type | Description |
 | ----------- | ------------ | ------------- | ------------|

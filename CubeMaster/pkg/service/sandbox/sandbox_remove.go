@@ -11,13 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"go.opentelemetry.io/otel/attribute"
-
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/ret"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/utils"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
@@ -43,19 +40,8 @@ func DestroySandbox(ctx context.Context, req *types.DeleteCubeSandboxReq) (rsp *
 			RetMsg:  errorcode.ErrorCode_Success.String(),
 		},
 	}
-	ctx, span := telemetry.StartIfTraced(ctx, "cubemaster.sandbox.delete")
-	defer func() {
-		span.SetAttributes(attribute.String(telemetry.AttrSandboxID, req.SandboxID))
-		if p := recover(); p != nil {
-			telemetry.EndWithCode(span, -1)
-			panic(p)
-		}
-		code := -1
-		if rsp != nil && rsp.Ret != nil {
-			code = rsp.Ret.RetCode
-		}
-		telemetry.EndWithCode(span, code)
-	}()
+	ctx, dt := startDeleteTrace(ctx, req)
+	defer dt.finish(&rsp)
 	if req.SandboxID == "" {
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_MasterParamsError)
 		rsp.Ret.RetMsg = "should provide sandbox id"
@@ -97,7 +83,7 @@ func DestroySandbox(ctx context.Context, req *types.DeleteCubeSandboxReq) (rsp *
 			InstanceType:  req.InstanceType,
 		}
 	}
-	if lifecyclePublisher.Enabled() {
+	if lifecyclePublisher.EnabledFor(webhook.TypeKilled) {
 		reason := req.KillReason
 		if reason == "" {
 			reason = webhook.KillReasonFromContext(ctx)
@@ -138,7 +124,7 @@ func DestroySandbox(ctx context.Context, req *types.DeleteCubeSandboxReq) (rsp *
 		if req.Sync {
 			if err := callCubelet(ctx, t.NodeID, t.CallEp, destroyReq); err != nil {
 				setSyncDestroyFailure(rsp, err)
-			} else if lifecyclePublisher.Enabled() {
+			} else if lifecyclePublisher.EnabledFor(webhook.TypeKilled) {
 				lifecyclePublisher.PublishContext(ctx, webhook.TypeKilled, req.SandboxID, "", webhook.LifecycleFields{KillReason: webhook.KillReasonFromContext(ctx)})
 			}
 			return
@@ -172,7 +158,8 @@ func isDeleteAutoResumeBusinessCode(code errorcode.ErrorCode) bool {
 	switch code {
 	case errorcode.ErrorCode_Conflict,
 		errorcode.MasterCode(cubeleterrorcode.ErrorCode_TaskStateInvalid),
-		errorcode.MasterCode(cubeleterrorcode.ErrorCode_TaskResumeFailed):
+		errorcode.MasterCode(cubeleterrorcode.ErrorCode_TaskResumeFailed),
+		errorcode.MasterCode(cubeleterrorcode.ErrorCode_ResumeRollbackPending):
 		return true
 	default:
 		return false
@@ -229,6 +216,9 @@ func callCubelet(ctx context.Context, nodeID, callEp string, req *cubebox.Destro
 		// Destroy any remnant before deleting the pause record so a failure can be retried.
 		if pauseRec != nil && strings.TrimSpace(pauseRec.SnapshotID) != "" {
 			if err := pausesnap.DestroyCrossNodeRemnant(ctx, req, pauseRec, authHostID, authHostIP); err != nil {
+				if st, ok := ret.FromError(err); ok && isDeleteAutoResumeBusinessCode(st.Code()) {
+					return err
+				}
 				log.G(ctx).Errorf("delete: cross-node resume remnant sandbox=%s: %v", sandboxID, err)
 				return ret.Errorf(errorcode.ErrorCode_MasterInternalError,
 					"cross-node resume remnant cleanup failed: %s", err.Error())
@@ -297,7 +287,7 @@ func authoritativeDestroyHost(ctx context.Context, sandboxID, nodeID, callEp str
 }
 
 // stampDestroyStorageBackend copies the sandbox's persisted CoW backend onto
-// the Cubelet Destroy request so S3 sandboxes delete on the S3 Store.
+// the Cubelet Destroy request so each backend deletes from its own store.
 func stampDestroyStorageBackend(ctx context.Context, sandboxID string, req *cubebox.DestroyCubeSandboxRequest) {
 	if req == nil {
 		return

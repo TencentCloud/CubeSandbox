@@ -11,10 +11,13 @@ CubeSandbox 的控制面为无状态 Deployment，可直接通过 `helm upgrade`
 | 仅升级 shim / kernel / guest 等工具链产物 | 更新对应 Installer 镜像 tag（可配合 `nodeRollout` 分批灰度） | **无影响**（不重建 Big Pod，仅作用于后续新创建的沙箱） |
 
 ::: tip 升级前确认
+- **保留出网配置**：备份各节点 `Cubelet/dynamicconf/conf.yaml`。升级和 Pod 重建时，复用同一节点的 toolbox hostPath 会完整保留 `common.global_egress_policy`，缺少整个策略块时默认关闭并预填 14 条网段。Helm 不管理黑名单。每次升级仍需通过 `-f runtime-values.yaml` 指定 DNS 和 `cubeNode.operatorAllowOut`，使用 `[]` 清空放行列表。
+- **从 `v0.9.0` 及更早版本升级**：引入由各计算节点本地 `Cubelet/dynamicconf/conf.yaml`（`common.global_egress_policy`，Cubelet 自动热重载；`deny_enabled` 默认 `false`）管理的 `global_deny_out` 全局黑名单。计算节点级 `cubeNode.operatorAllowOut`（`common.operator_allow_out`）在全新安装与升级时均继续支持（并扩展支持 IPv4 CIDR 及 `<ip>[/32]:<port>:tcp|udp`、`<ip>[/32]:icmp`），合入沙箱级 `allow_out_v3` 且保留 L7 优先级。与 `v0.9.0` 一致，仅在沙箱配置域名或 L7 域名规则时为生效 IPv4 解析器（默认或自定义）按需放行 UDP/TCP 53。开启节点黑名单（`deny_enabled: true`）前，请确保 `deny_out` 不覆盖节点必需访问的 DNS 服务器及 `operatorAllowOut` 目标。详见[升级方案](../network-policy.md#upgrade-from-v0-9-0)。
 - **从 `v0.8.0` 及更早版本升级到 `v0.9.0`**：计算节点工作负载已由旧 DaemonSet 改为每节点 StatefulSet，无法保留旧节点存量沙箱，请先阅读[从旧 DaemonSet 迁移（v0.8.0 → v0.9.0）](#从旧-daemonset-迁移)。
 - 若本次跨版本升级涉及数据库表结构变更（尤其是从 `v0.8.0` 及更早版本升级且使用 PostgreSQL），请先阅读文末[数据库与版本迁移注意事项](#数据库与版本迁移注意事项)。
 - 建议每次升级只修改 `runtime-values.yaml` 中需要变更的镜像 `tag`，各镜像对应哪条工作负载见[工作负载分工与重建边界](#工作负载分工与重建边界)。
 - 本版本默认开启 Cubestor。原本关闭的集群若要保持关闭，升级时设置 `cubeCubestor.enabled: false`。
+- 本版本默认将控制面业务日志输出到容器标准输出（`stdout`/`stderr`）。若需保持原有文件日志行为，升级时设置 `controlPlane.logs.console.enabled=false`，详见文末[数据库与版本迁移注意事项](#数据库与版本迁移注意事项)。
 :::
 
 **从使用旧生命周期服务的版本升级时，不能直接滚动更新。** 先暂停生命周期写入和入口唤醒，排空旧服务已受理的操作，并暂停可能重建旧服务的自动化。再以前台级联方式删除旧 Deployment，等其 ReplicaSet 和 Pod 全部消失。仅将 Deployment 缩容到零不够。
@@ -280,10 +283,12 @@ helm upgrade cube ./deploy/kubernetes/chart -n cube-system -f runtime-values.yam
 
 ### 下线计算节点
 
-1. 隔离节点并停止新沙箱调度：`cubeopscli node isolate <node>`，同步执行 `kubectl cordon <node>`。
-2. 排空该节点上的存量沙箱。如果启用了 JuiceFS 或 Cubestor，确认节点本地缓存中没有待上传数据。
+1. 隔离节点并停止调度：`cubeopscli node isolate <node>`、`kubectl cordon <node>`。
+2. 排空存量沙箱，可执行 `cubeopscli node rm --dry-run <node>` 确认无残留沙箱与未完成上传。
 3. 移除计算标签：`kubectl label nodes <node> cube.tencent.com/cube-node-`。
-4. 确认 Big Pod 消失（TKE 上同时确认 `VpcIPClaim` 已清理），再执行 `cubeopscli node rm <node>`。
+4. 等待 Big Pod 消失且 `cubeopscli node list` 中节点已移除（Operator 会自动完成隔离确认、上传等待、Pod 缩容、TKE `VpcIPClaim` 清理与 `node rm`）。
+
+> 应急跳过健康节点的排空检查时，可在目标 Kubernetes Node 上添加注解 `cube.tencent.com/force-retire=true`。
 
 ::: tip 将非 PVM 计算节点切换为 PVM
 不同模式的模板所用内核不同，不支持直接对运行中的非 PVM 计算节点就地开启 PVM。请先按上方步骤迁移沙箱并下线节点，重装系统后同时打上 `cube.tencent.com/cube-node=true` 与 `cube.tencent.com/allow-pvm-bootstrap=true` 重新加入集群，走 PVM bootstrap 初始化。
@@ -347,6 +352,13 @@ helm upgrade cube ./deploy/kubernetes/chart -n cube-system \
 ::: warning 数据库表结构迁移
 - MySQL 和 PostgreSQL 均应先完成所需数据库迁移，再将流量切到依赖新表结构的组件版本。CubeMaster、CubeOps 和 CubeTemplateCenter 默认在启动时自动执行迁移；设置 `CUBE_AUTO_MIGRATION=false` 时，请在启动新版组件前带外执行迁移。
 - **PostgreSQL 从 `v0.8.0` 及更早版本升级**：若迁移向现有表添加列（`ADD COLUMN`），旧版连接上的缓存查询可能返回 `SQLSTATE 0A000`（[Issue #2380](https://github.com/TencentCloud/CubeSandbox/issues/2380)）。请先将读取受影响表的旧实例全部摘流并停止（注意 CubeOps 默认 `RollingUpdate` 且 `maxSurge: 1`，若 CubeMaster 配置了多副本 `RollingUpdate` 同样需确认所有旧副本已停止），再启动新版组件或执行带外迁移，待迁移成功且新连接建立后再恢复流量。
+:::
+
+::: info 控制面控制台日志（默认开启）
+- **控制面滚动与混合版本**：从旧版 Chart 首次升级会滚动全部 5 个控制面 Deployment。若分步做混合版本升级，请在所有控制面镜像更新完成前保持 `controlPlane.logs.console.enabled=false`。
+- **本地留存与集中采集**：容器日志由 kubelet 按 CRI 规则轮转，Pod 重建后本地副本即消失。如需持久化留存，请开启集中组件日志采集（详见[可观测性部署](../observability.md)）。
+- **外部 CubeProxy 日志采集**：控制台模式下，CubeProxy 改为输出到 `stdout`/`stderr` 而不再写入 `cubeProxy.logs.hostPath`。若集群有外部日志 Agent 采集该宿主机目录，请切换为容器日志采集并手动清理旧宿主机文件，或设置 `controlPlane.logs.console.enabled=false` 保持原文件采集方式。
+- **权限确认**：CubeProxy 访问日志（含请求路径与查询参数）可通过 `kubectl logs` 查看，共享集群请确认命名空间的 Pod 日志查看权限。
 :::
 
 ::: info 历史架构迁移顺序（cube-master → cube-ops）

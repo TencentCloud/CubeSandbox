@@ -19,6 +19,7 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/tencentcloud/CubeSandbox/CubeNet/cubevs"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/network/runtime/systemnet"
+	cubeletconfig "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 )
 
@@ -92,8 +93,9 @@ type NetworkController struct {
 	// CubeEgressAdminURL is empty (dev / test setups). The push and
 	// delete sites tolerate nil; the dump endpoint exposes the current
 	// state regardless of whether an adapter is configured.
-	cubeEgressAdapter CubeEgressAdapter
-	legacyStateDir    string
+	cubeEgressAdapter   CubeEgressAdapter
+	legacyStateDir      string
+	globalEgressLastErr string
 }
 
 // mustNewTapPool is used only for default dependency construction. A failure
@@ -178,9 +180,18 @@ func NewNetworkController(cfg Config) (NetworkRuntime, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Apply the node-local global egress policy from dynamicconf/conf.yaml
+	// before recovery, failing closed if an enabled denylist cannot be synced,
+	// then reconcile hot-reloads and transient map errors.
+	if err := controller.syncInitialGlobalEgressPolicy(cubeletconfig.GetGlobalEgressPolicy()); err != nil {
+		return nil, err
+	}
 	if err := controller.startControllerRuntime(); err != nil {
 		return nil, err
 	}
+	notifyCh := make(chan struct{}, 1)
+	cubeletconfig.AppendConfigWatcher(globalEgressConfigWatcher{notifyCh: notifyCh})
+	go controller.watchGlobalEgressPolicy(context.Background(), cubeletconfig.ReloadInterval, notifyCh)
 	return controller, nil
 }
 
@@ -584,8 +595,11 @@ func (s *NetworkController) EnsureNetwork(ctx context.Context, req *EnsureNetwor
 //     stops steering, so leftover traffic meets the proxy's default deny.
 //  2. CubeVS second, which also bumps the policy generation and so is the point
 //     where established flows start being re-evaluated.
-//  3. Persist last. A crash before this replays the previous policy on restart
-//     — the safe direction, since the caller was never told it succeeded.
+//  3. Persist last. A failure before this leaves the durable state file at the
+//     previous committed policy (since the caller was never told the update
+//     succeeded). Ordinary Cubelet restarts preserve the live dataplane maps
+//     rather than replaying persisted policies, so replaying the same request
+//     is what converges after a partial failure.
 //
 // There is no rollback. The CubeVS diff is computed from the live maps, so
 // replaying the same request converges.

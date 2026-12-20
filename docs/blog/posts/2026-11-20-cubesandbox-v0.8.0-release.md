@@ -3,8 +3,7 @@ title: "CubeSandbox v0.8.0 Release: Evolved Cross-Machine Flow, Customizable Sch
 date: 2026-11-20
 author: Cube Sandbox Team
 description: "Cross-machine pause/resume depends on the S3vol backend, scheduling policies cannot be tailored per business, metrics and logs are scattered across nodes, and a crashed in-sandbox service can only be restarted by the platform above — v0.8.0 responds to each of these directions: a new JuiceFS storage backend, pluggable scheduling policies, unified collection of runtime states, crash recovery handed back to the sandbox itself, plus new sandbox-to-sandbox communication and stronger E2B compatibility."
-featured: true
-weight: 1
+featured: false
 ---
 
 # CubeSandbox v0.8.0 Release: Evolved Cross-Machine Flow, Customizable Scheduling, Observable Runtime

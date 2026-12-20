@@ -6,22 +6,36 @@ package snapshot
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
 	"github.com/containerd/plugin"
 	"github.com/containerd/plugin/registry"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
+	"github.com/tencentcloud/CubeSandbox/Cubelet/internal/cube/server/images/ext4image"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
+	cubeimages "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
 	api "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/snapshot/v1"
 )
 
 var _ api.SnapshotServer = &service{}
 
-var snapshotUploadStatus = storage.SnapshotUploadStatus
+var (
+	snapshotUploadStatus     = storage.SnapshotUploadStatus
+	convertPackage           = storage.ConvertPackage
+	convertEnsureSharedImage = func(ctx context.Context, volumeName string, annotations map[string]string) error {
+		spec := &cubeimages.ImageSpec{Annotations: annotations}
+		return storage.EnsureCubestorImageVolume(ctx, volumeName, func(fetchCtx context.Context, dstPath string) error {
+			return ext4image.DownloadPmemToPath(fetchCtx, dstPath, spec)
+		})
+	}
+)
 
 func init() {
 	registry.Register(&plugin.Registration{
@@ -108,8 +122,8 @@ func (s *service) BatchStatus(ctx context.Context, req *api.BatchStatusRequest) 
 func (s *service) statusOne(ctx context.Context, requestID, snapshotID, rawBackend string) *api.StatusResponse {
 	backend, err := normalizeStatusBackend(rawBackend)
 	if err != nil {
-		// Unknown backend is not an s3lvol export failure; leave State unset
-		// so Master keeps remote_status=inprogress.
+		// Unknown backend leaves State unset so Master keeps
+		// remote_status=inprogress.
 		return unsetStatus(requestID, snapshotID, strings.TrimSpace(rawBackend), err.Error())
 	}
 	rsp := &api.StatusResponse{
@@ -141,13 +155,6 @@ func (s *service) statusOne(ctx context.Context, requestID, snapshotID, rawBacke
 		rsp.Message = st.RemoteUUIDs.JSON()
 	}
 	rsp.RemoteReady = rsp.State == cow.RemoteStateReady
-	if st.RootfsDeletable != nil {
-		if *st.RootfsDeletable {
-			rsp.RootfsDeletable = "true"
-		} else {
-			rsp.RootfsDeletable = "false"
-		}
-	}
 	return rsp
 }
 
@@ -162,4 +169,31 @@ func unsetStatus(requestID, snapshotID, backend, message string) *api.StatusResp
 
 func normalizeStatusBackend(raw string) (string, error) {
 	return cow.NormalizeBackend(raw)
+}
+
+// Convert copies a template or user snapshot onto cubestor.
+func (s *service) Convert(ctx context.Context, req *api.ConvertRequest) (*api.ConvertResponse, error) {
+	if req == nil {
+		return nil, status.Error(codes.InvalidArgument, "request is required")
+	}
+	entry, err := convertPackage(ctx, req.GetSourceBackend(), req.GetSourceId(), req.GetTargetBackend(), req.GetTargetId())
+	if err != nil {
+		if errors.Is(err, storage.ErrConvertInProgress) {
+			return nil, status.Errorf(codes.AlreadyExists, "convert package: %v", err)
+		}
+		return nil, status.Errorf(codes.FailedPrecondition, "convert package: %v", err)
+	}
+	if volName := strings.TrimSpace(req.GetSharedImageVolume()); volName != "" {
+		if err := convertEnsureSharedImage(ctx, volName, req.GetSharedImageAnnotations()); err != nil {
+			return nil, status.Errorf(codes.FailedPrecondition, "ensure cubestor shared image %s: %v", volName, err)
+		}
+	}
+	return &api.ConvertResponse{
+		RequestId:       req.GetRequestId(),
+		TargetId:        entry.SnapshotID,
+		TargetBackend:   entry.Backend,
+		RootfsSizeBytes: entry.RootfsSizeBytes,
+		RootfsVol:       entry.RootfsVol,
+		MemoryVol:       entry.MemoryVol,
+	}, nil
 }

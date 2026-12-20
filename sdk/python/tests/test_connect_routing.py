@@ -153,6 +153,58 @@ def test_commands_run_reports_non_envelope_body(content_type):
     assert "too large" not in str(exc.value)
 
 
+@pytest.mark.parametrize("trailer", ["{}", ""])
+def test_watch_dir_handles_split_frames_and_empty_end_stream(trailer):
+    sb = make_sandbox()
+    response = _stream(
+        connect_envelope(0, '{"start":{}}'),
+        connect_envelope(0, '{"keepalive":{}}'),
+        connect_envelope(0, '{"filesystem":{"name":"a.txt"}}'),
+        connect_envelope(0x02, trailer),
+    )
+    with patch.object(sb, "_build_data_client", return_value=_client(response)):
+        watcher = sb.files.watch_dir("/tmp")
+        assert [event.name for event in watcher] == ["a.txt"]
+        assert list(watcher) == []
+
+
+@pytest.mark.parametrize(
+    ("frame", "message"),
+    [
+        (connect_envelope(0, "{}")[:3], "partial"),
+        (connect_envelope(0, "{}")[:-1], "partial"),
+        (connect_envelope(0, "{"), "invalid"),
+        (connect_envelope(0, "[]"), "invalid"),
+        (connect_envelope(0, '{"filesystem":null}'), "invalid"),
+        (connect_envelope(0x02, "{"), "invalid"),
+        (connect_envelope(0x02, '{"error":"failed"}'), "invalid"),
+        (connect_envelope(0x01, "{}"), "compressed"),
+    ],
+)
+def test_watch_dir_reports_broken_frames_after_valid_event(frame, message):
+    sb = make_sandbox()
+    response = _stream(connect_envelope(0, '{"filesystem":{"name":"a.txt"}}'), frame)
+    with patch.object(sb, "_build_data_client", return_value=_client(response)):
+        watcher = sb.files.watch_dir("/tmp")
+        assert next(watcher).name == "a.txt"
+        with pytest.raises(IOError, match=message):
+            next(watcher)
+
+
+def test_watch_dir_propagates_transport_errors():
+    class BrokenStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield connect_envelope(0, '{"start":{}}')
+            raise httpx.ReadError("connection reset")
+
+    sb = make_sandbox()
+    response = httpx.Response(200, stream=BrokenStream())
+    with patch.object(sb, "_build_data_client", return_value=_client(response)):
+        watcher = sb.files.watch_dir("/tmp")
+        with pytest.raises(httpx.ReadError, match="connection reset"):
+            list(watcher)
+
+
 def test_watch_dir_reports_html_content_type():
     sb = make_sandbox()
     with patch.object(sb, "_build_data_client", return_value=_client(_html())):

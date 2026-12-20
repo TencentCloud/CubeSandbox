@@ -69,9 +69,8 @@ type ControlExportFn = unsafe extern "C" fn(*mut *const ControlV1) -> c_int;
 #[repr(C)]
 struct CloneV1 {
     abi_version: u32,
-    clone_volume: Option<
-        unsafe extern "C" fn(*const c_char, *const c_char, *mut c_char, usize) -> c_int,
-    >,
+    clone_volume:
+        Option<unsafe extern "C" fn(*const c_char, *const c_char, *mut c_char, usize) -> c_int>,
 }
 
 type CloneExportFn = unsafe extern "C" fn(*mut *const CloneV1) -> c_int;

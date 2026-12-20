@@ -18,7 +18,7 @@ Cubestor 跨机存储方案目前处于 Preview 预览阶段，配置项、部�
 ## 前置条件
 
 - 内核要求：
-  - 依赖 nvme 模块或 nbd 模块；
+  - 依赖 `nvme-tcp`、`nbd` 或 `ublk_drv` 内核模块（取决于所选前端模式）；
   - 所有节点内核支持 FUSE；
 - 网络要求：所有节点可访问同一个元数据引擎与存储服务；
 
@@ -145,6 +145,8 @@ cubemastercli tpl create-from-image \
 
 **控制节点和所有计算节点都要配置同一个 `CUBE_CUBESTOR_META_URL` 与 `CUBE_CUBESTOR_META_PASSWORD`**
 
+> Cubestor 使用的 JuiceFS 客户端与独立的 JuiceFS 存储后端是两个独立客户端。如果两者的元数据和数据需要相互独立，请勿将 `CUBE_CUBESTOR_META_URL` 与 `CUBE_JFS_META_URL` 配置为相同的元数据 URL；应分别使用不同的元数据库（或 Redis DB 编号）以及对象存储桶或前缀。
+
 ```bash
 CUBE_CUBESTOR_META_URL="mysql://user:@(10.0.0.20:3306)/cubestor"
 CUBE_CUBESTOR_META_PASSWORD="<password>"
@@ -255,19 +257,19 @@ cubeCubestor:
     secretRevision: initial               # 轮换 Secret 后更新此值以滚动 cube-cubestor
 ```
 
-> 若同时启用 `cubeJuiceFS` 与 `cubeCubestor`，两者的 `metadata.url`（或 Redis DB 编号）以及宿主机目录须保持独立，不可共用同一个 JuiceFS 卷。
+> Cubestor 使用的 JuiceFS 客户端与独立的 `cubeJuiceFS` 客户端是两个独立客户端。如果两者的元数据和数据需要相互独立，请勿配置相同的 `metadata.url`；应分别使用不同的元数据库（或 Redis DB 编号）、对象存储桶或前缀以及宿主机目录，不可共用同一个 JuiceFS 卷。
 
 ### 生产注意事项与排障
 
 - **本地盘配额**：默认 `cubeCubestor.localQuota: "1024G"`，要求宿主机 `/data/cubelet` 所在 XFS 文件系统以 `prjquota` 挂载（未挂载时自动跳过配额并打印告警，不影响启动；设为 `"0"` 可显式关闭）。
 - **文件描述符上限**：`cubestord` 与同 Pod 的 JuiceFS 客户端继承容器运行时的 `RLIMIT_NOFILE`。高密度节点请将 containerd / kubelet 默认 nofile 设为不少于 `524288`，避免打开大量 overlay 时报 `EMFILE`。
-- **前端与端口**：生产保持默认 `cubeCubestor.frontend.type: nvme`（重启后内核可自动重连；`nbd` 不会自动重连）。若同时启用 `cubeS3lvol`，须将 `cubeCubestor.frontend.port` 改为与 `4420` 不同的端口。
+- **前端与端口**：生产保持默认 `cubeCubestor.frontend.type: nvme`，或选用 `ublk`（基于 Linux `ublk_drv` + `io_uring` 与 `USER_RECOVERY`；注意 `ublk` 模式下 `cubestord` 需要 `privileged`/`SYS_ADMIN` 与宿主机 `/dev` 挂载）；`nbd` 不会在重启后自动重连。
 - **修改内置 Redis 密码**：变更 `cubeCubestor.metadata.password` 会立即滚动专用 Redis，请在维护窗口排空计算节点后操作。
 - **首次格式化 Job 失败**：凭据或桶地址填错时，修正配置后删除失败的 Job 再重新执行 `helm upgrade`：
   ```bash
   kubectl -n cube-system delete job -l app.kubernetes.io/component=cube-cubestor-format
   ```
-- **`prepare-cubestor` 预检失败**：确认计算节点具备 `nvme-tcp`（或 `nbd`）内核模块，且 `hostPaths.dataCubelet`（默认 `/data/cubelet`）为 XFS 文件系统。
+- **`prepare-cubestor` 预检失败**：确认计算节点具备 `nvme-tcp`（或 `nbd` / `ublk_drv`）内核模块，且 `hostPaths.dataCubelet`（默认 `/data/cubelet`）为 XFS 文件系统。
 
 更多可选调优项（回收水位、同步限速、日志目录等）见 Chart `values.yaml` 中的 `cubeCubestor` 注释。
 
@@ -350,16 +352,18 @@ sudo mount -t xfs -o prjquota /dev/sdb1 /data
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `CUBE_CUBESTOR_FRONTEND` | `nvme` | 本地读写层的前端类型，支持 `nvme` / `nbd` |
+| `CUBE_CUBESTOR_FRONTEND` | `nvme` | 本地读写层的前端类型，支持 `nvme` / `nbd` / `ublk` |
 | `CUBE_CUBESTOR_NBDS_MAX` | `1000` | NBD 模式下的最大 `/dev/nbdN` 设备数量（首次加载 `nbd` 内核模块时生效） |
+| `CUBE_CUBESTOR_UBLK_PORT` | `10810` | `ublk` 模式下的本地回环控制端口 |
+| `CUBE_CUBESTOR_UBLKS_MAX` | `10240` | `ublk` 模式下的最大 `/dev/ublkbN` 设备数量（首次加载 `ublk_drv` 内核模块时生效） |
 | `CUBE_CUBESTOR_SYNC_IOPS` / `CUBE_CUBESTOR_SYNC_BANDWIDTH` | 不限 | 限制模板快照上传时的 IOPS 与带宽（如 `200M`） |
 | `CUBE_CUBESTOR_MAX_OPEN_FILES` | 不设置（沿用 `524288`） | `cubestord` 及其 JuiceFS 子进程的 fd soft limit，可设到内核上限 |
 | `CUBE_CUBESTOR_COMMAND_TIMEOUT_MS` | `30000`（30秒） | Cubelet 调用 `cubestorcli` 的超时（元数据类命令）|
 | `CUBE_CUBESTOR_SYNC_TIMEOUT_MS` | `300000`（5分钟） | 数据上传到共享层的超时时间 |
 
-> cubestor 提供了两种前端模式：`nvme` 与 `nbd`，默认（推荐）使用 `nvme` 模式，因为 `nvme` 模式可以支持 cubestord 崩溃重启后自动重连，且无需配置数量上限。
+> cubestor 提供了三种前端模式：`nvme`、`nbd` 与 `ublk`。默认（推荐）使用 `nvme` 模式，支持 `cubestord` 崩溃重启后自动重连且无需配置数量上限；`ublk` 模式基于 Linux `ublk_drv` + `io_uring`，支持重启期间 `USER_RECOVERY` 自动恢复，要求内核版本 >= 6.6 且加载 `ublk_drv`（`cubestord` 容器需 `CAP_SYS_ADMIN` 与宿主机 `/dev` 挂载）。
 >
-> nbd 模式需要手动配置 `CUBE_CUBESTOR_NBDS_MAX` 最大 `/dev/nbdN` 设备数量。
+> `nbd` 模式通过 `CUBE_CUBESTOR_NBDS_MAX` 配置最大 `/dev/nbdN` 设备数量；`ublk` 模式通过 `CUBE_CUBESTOR_UBLKS_MAX` 调高内核默认的 `/dev/ublkbN` 设备上限。
 
 ## 节点变更
 
@@ -378,6 +382,7 @@ sudo /usr/local/services/cubetoolbox/scripts/cubestor/enable.sh
 执行 `./install.sh --mode=upgrade`（或计算节点 `./install-compute.sh --mode=upgrade`）时，若节点已启用 Cubestor，安装脚本会同步升级 `cubestorcli`、重新生成 `cubestor.conf`，并重启 `cube-sandbox-cubestor.service` 以切换到新版本 `cubestord` 容器镜像。
 
 - **NVMe 模式（`nvme`，默认）**：支持安全在线升级。`cubestord` 重启期间 Linux `nvme-tcp` 内核驱动会自动重连已有块设备，运行中的沙箱无需驱逐。
+- **ublk 模式（`ublk`）**：支持基于 `USER_RECOVERY` 的在线恢复。`cubestord` 重启期间活跃的 `/dev/ublkbN` 设备进入静默等待，新进程接管后自动恢复 I/O。
 - **NBD 模式（`nbd`）**：重启 `cubestord` 会断开当前活跃的 NBD 连接并中断运行中的沙箱，**升级前必须先按[节点相关操作](../node-operations.md)隔离节点并驱逐所有运行中的沙箱**。
 
 ### 停用 / 删除节点
@@ -411,7 +416,7 @@ docker logs cube-sandbox-cubestor-redis
 
 常见原因：
 
-- **`modprobe nvme-tcp` / `modprobe nbd` 失败**：宿主机内核缺少 `nvme-tcp` 或 `nbd` 模块。
+- **`modprobe nvme-tcp` / `modprobe nbd` / `modprobe ublk_drv` 失败**：宿主机内核缺少所选前端所需的内核模块。
 - **`Cubestor requires JuiceFS writeback disabled`**：`CUBE_CUBESTOR_MOUNT_OPTS` 误开了 `--writeback`，需保持 `--writeback=false`。
 - **JuiceFS 挂载失败**：检查 `/dev/fuse`、Docker 服务状态、以及各节点的 `CUBE_CUBESTOR_META_URL` / `CUBE_CUBESTOR_META_PASSWORD` / 对象存储凭证是否一致。
 - **`... is not a JuiceFS mount`**：`CUBE_CUBESTOR_SHARE_DIR` 已存在但已被占用或挂载点被覆盖，先 `mount.sh unmount` 再重试。

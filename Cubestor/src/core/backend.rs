@@ -68,6 +68,13 @@ pub trait Session: Send + Sync + 'static {
     fn info(&self) -> SessionInfo;
     fn volume_stats(&self) -> &VolumeStats;
     fn pread(&self, buf: &mut [u8], offset: u64, flags: IoFlags) -> Result<()>;
+    /// Non-consuming write rate-limit precheck for frontends (such as ublk
+    /// `USER_COPY`) that must copy payload from the kernel before calling
+    /// [`Self::pwrite`]. Returns `Err(Error::throttle(_))` if a write of
+    /// `bytes` would currently be deferred, avoiding wasted payload copies.
+    fn check_write_throttle(&self, _bytes: u64) -> Result<()> {
+        Ok(())
+    }
     fn pwrite(&self, buf: &[u8], offset: u64, flags: IoFlags) -> Result<()>;
     fn flush(&self) -> Result<()>;
     /// Copy dirty metadata into the local file page cache. Does not `fdatasync`.
@@ -81,6 +88,12 @@ pub trait Backend: Send + Sync + 'static {
     fn name(&self) -> &'static str;
     fn list_exports(&self) -> Result<Vec<String>>;
     fn open(&self, export_name: &str, force_readonly: bool) -> Result<Arc<dyn Session>>;
+    /// Set policy local header flags (such as `CUBESTOR_L_F_READONLY` and
+    /// `CUBESTOR_L_F_RECLAIMABLE`) on a currently attached export while the
+    /// daemon holds its exclusive file lock.
+    fn set_local_flags(&self, _export_name: &str, _flags: u64) -> Result<()> {
+        Err(unsupported("set-local-flags"))
+    }
     fn shutdown(&self);
 
     /// How often the daemon main thread should call `maintain`. `None` means never.

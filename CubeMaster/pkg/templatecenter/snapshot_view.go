@@ -35,6 +35,7 @@ type SnapshotInfo struct {
 	OriginNodeID        string `json:"origin_node_id,omitempty"`
 	OriginNodeIP        string `json:"origin_node_ip,omitempty"`
 	OriginHostFactsJSON string `json:"origin_host_facts_json,omitempty"`
+	OriginMachineType   string `json:"origin_machine_type,omitempty"`
 	StorageBackend      string `json:"storage_backend,omitempty"`
 	Backend             string `json:"backend,omitempty"`
 	Mode                string `json:"mode,omitempty"`

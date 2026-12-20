@@ -222,7 +222,7 @@ func (cn *CubeboxNetfile) OciContainerNetfileSpec(ctx context.Context, container
 // searches/options fall back to default_dns_searches / default_dns_options
 // (e.g. followNodeDns).
 func ResolveEffectiveDNSConfig(req *cubebox.RunCubeSandboxRequest) (EffectiveDNSConfig, error) {
-	requestServers, err := requestDNSServers(req)
+	servers, err := requestDNSServers(req)
 	if err != nil {
 		return EffectiveDNSConfig{}, err
 	}
@@ -235,17 +235,19 @@ func ResolveEffectiveDNSConfig(req *cubebox.RunCubeSandboxRequest) (EffectiveDNS
 		return EffectiveDNSConfig{}, err
 	}
 
-	servers := requestServers
 	if len(servers) == 0 {
-		servers = defaultDNSServers()
+		// Take all defaults from the same hot-reload snapshot.
+		if cfg := config.GetConfig(); cfg != nil && cfg.Common != nil {
+			servers = append([]string(nil), cfg.Common.DefaultDNSServers...)
+			if len(searches) == 0 {
+				searches = cfg.Common.DefaultDNSSearches
+			}
+			if len(options) == 0 {
+				options = cfg.Common.DefaultDNSOptions
+			}
+		}
 		if len(servers) == 0 {
 			servers = []string{defaultDNSIP}
-		}
-		if len(searches) == 0 {
-			searches = defaultDNSSearches()
-		}
-		if len(options) == 0 {
-			options = defaultDNSOptions()
 		}
 	}
 
@@ -254,18 +256,10 @@ func ResolveEffectiveDNSConfig(req *cubebox.RunCubeSandboxRequest) (EffectiveDNS
 	})
 
 	return EffectiveDNSConfig{
-		Servers:  append([]string(nil), servers...),
+		Servers:  servers,
 		Searches: append([]string(nil), searches...),
 		Options:  append([]string(nil), options...),
 	}, nil
-}
-
-func ResolveEffectiveDNSServers(req *cubebox.RunCubeSandboxRequest) ([]string, error) {
-	cfg, err := ResolveEffectiveDNSConfig(req)
-	if err != nil {
-		return nil, err
-	}
-	return append([]string(nil), cfg.Servers...), nil
 }
 
 func genHostsFileWithHostName(hostname string, hosts []*cubebox.HostAlias) ([]byte, error) {
@@ -417,30 +411,6 @@ func requestDNSStringList(req *cubebox.RunCubeSandboxRequest, kind string, get f
 		}
 	}
 	return out, nil
-}
-
-func defaultDNSServers() []string {
-	cfg := config.GetConfig()
-	if cfg == nil || cfg.Common == nil || len(cfg.Common.DefaultDNSServers) == 0 {
-		return nil
-	}
-	return append([]string(nil), cfg.Common.DefaultDNSServers...)
-}
-
-func defaultDNSSearches() []string {
-	cfg := config.GetConfig()
-	if cfg == nil || cfg.Common == nil || len(cfg.Common.DefaultDNSSearches) == 0 {
-		return nil
-	}
-	return append([]string(nil), cfg.Common.DefaultDNSSearches...)
-}
-
-func defaultDNSOptions() []string {
-	cfg := config.GetConfig()
-	if cfg == nil || cfg.Common == nil || len(cfg.Common.DefaultDNSOptions) == 0 {
-		return nil
-	}
-	return append([]string(nil), cfg.Common.DefaultDNSOptions...)
 }
 
 func Clean(ctx context.Context, containerID string) error {

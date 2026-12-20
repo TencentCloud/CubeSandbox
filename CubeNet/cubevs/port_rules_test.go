@@ -25,6 +25,7 @@ func TestParsePortScopedTarget(t *testing.T) {
 		{"imap.qq.com:993:tcp", "", "imap.qq.com", portRule{993, unix.IPPROTO_TCP}},
 		{"IMAP.QQ.com.:65535:tcp", "", "imap.qq.com", portRule{65535, unix.IPPROTO_TCP}},
 		{"*.qq.com:465:tcp", "", "*.qq.com", portRule{465, unix.IPPROTO_TCP}},
+		{"*.qq.com:icmp", "", "*.qq.com", portRule{0, unix.IPPROTO_ICMP}},
 		{"example.com:icmp", "", "example.com", portRule{0, unix.IPPROTO_ICMP}},
 		{"10.0.0.56/32:3000:tcp", "10.0.0.56", "", portRule{3000, unix.IPPROTO_TCP}},
 		{"10.0.0.56/32:icmp", "10.0.0.56", "", portRule{0, unix.IPPROTO_ICMP}},
@@ -34,10 +35,14 @@ func TestParsePortScopedTarget(t *testing.T) {
 			if !isPortScopedTarget(tc.in) {
 				t.Fatal("not recognised as port-scoped")
 			}
-			got, err := parsePortScopedTarget(tc.in)
+			cidrs, domains, ports, err := splitAllowOutTargets([]string{tc.in})
 			if err != nil {
 				t.Fatalf("parse: %v", err)
 			}
+			if len(cidrs) != 0 || len(domains) != 0 || len(ports) != 1 {
+				t.Fatalf("expected one port target, got cidrs=%v domains=%v ports=%v", cidrs, domains, ports)
+			}
+			got := ports[0]
 			if got.rule != tc.rule || got.domain != tc.domain {
 				t.Fatalf("got %+v, want rule %+v domain %q", got, tc.rule, tc.domain)
 			}
@@ -49,6 +54,7 @@ func TestParsePortScopedTarget(t *testing.T) {
 
 	invalid := []string{
 		"1.2.3.4:993",         // port without protocol
+		"imap.qq.com:993",     // domain port without protocol
 		"1.2.3.4:tcp",         // protocol without port
 		"1.2.3.4:0:tcp",       // port out of range
 		"1.2.3.4:65536:tcp",   // port out of range
@@ -89,6 +95,9 @@ func TestParsePortScopedTarget(t *testing.T) {
 	for _, v6 := range []string{"2001:db8::1", "2001:db8::/32"} {
 		if isPortScopedTarget(v6) {
 			t.Fatalf("IPv6 %q must not be treated as port-scoped", v6)
+		}
+		if _, _, _, err := splitAllowOutTargets([]string{v6}); err == nil {
+			t.Fatalf("splitAllowOutTargets(%q) accepted IPv6", v6)
 		}
 	}
 }
@@ -168,11 +177,32 @@ func rowKeys(rows []allowOutRow) map[lpmKeyV3]netPolicyValueV3 {
 
 func TestBuildNetPolicyPlanPortRuleLimit(t *testing.T) {
 	var allow []string
-	for p := 1; p <= maxPortRulesPerHost+1; p++ {
+	for p := 1; p <= maxNetPolicyEntries; p++ {
 		allow = append(allow, "203.0.113.10:"+strconv.Itoa(p)+":tcp")
 	}
-	if _, err := buildNetPolicyPlan(MVMOptions{AllowOut: &allow}); err == nil {
-		t.Fatal("more than maxPortRulesPerHost port rules on one host accepted")
+	plan, err := buildNetPolicyPlan(MVMOptions{AllowOut: &allow})
+	if err != nil {
+		t.Fatalf("static IP rules within the map budget: %v", err)
+	}
+	if got := portRuleRowCount(plan.allowOutPortEntries); got != maxNetPolicyEntries {
+		t.Fatalf("got %d static IP rows, want %d", got, maxNetPolicyEntries)
+	}
+	allow = append(allow, "203.0.113.10:53:udp")
+	if _, err := buildNetPolicyPlan(MVMOptions{AllowOut: &allow}); err == nil || !strings.Contains(err.Error(), "allow_out_v3 exceeds maximum entries") {
+		t.Fatalf("expected map budget error, got %v", err)
+	}
+
+	var domains []string
+	var l7 []L7Target
+	for p := 1; p <= 9; p++ {
+		domains = append(domains, "api.example.com:"+strconv.Itoa(p)+":tcp")
+		l7 = append(l7, L7Target{Host: "203.0.113.10", Port: uint16(p), Scheme: L7SchemeHTTP})
+	}
+	if _, err := buildNetPolicyPlan(MVMOptions{AllowOut: &domains}); err == nil {
+		t.Fatal("nine domain port rules accepted")
+	}
+	if _, err := buildNetPolicyPlan(MVMOptions{L7AllowOut: &l7}); err == nil {
+		t.Fatal("nine static IP L7 ports accepted")
 	}
 }
 

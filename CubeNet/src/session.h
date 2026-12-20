@@ -12,9 +12,10 @@ enum packet_class {
 	L7PROXY_PACKET,
 	/* PORT_MAPPING_PACKET marks sessions for statically port-mapped (inbound)
 	 * connections. They have no ingress_sessions entry and their key version is
-	 * fixed at 0; the rollback generation is carried in nat_session.gen so an
-	 * aged (reaped) connection misses and is rebuilt while a stale (rolled-back)
-	 * one is found and reset. */
+	 * fixed at 0; the rollback generation is carried in nat_session.gen so a
+	 * stale (rolled-back) session is found and reset. Only an inbound client
+	 * SYN may create a PORT_MAPPING_PACKET session; non-SYN packets without an
+	 * active session are rejected/reset. */
 	PORT_MAPPING_PACKET,
 	/* HAIRPIN_PACKET marks sessions for same-host port-mapping access
 	 * (sandbox -> its own node's nodeIP:hostPort). The flow takes the
@@ -168,7 +169,25 @@ enum flow_verdict {
 };
 
 /**
- * classify_egress_flow - single egress policy decision for a candidate flow
+ * global_egress_denied - platform-level per-packet egress deny check
+ * @daddr: destination IP address in network byte order
+ *
+ * Check global_deny_out on every outbound flow packet, even for an
+ * established session. A match rejects the packet before sandbox policy
+ * (including operator_allow_out, sandbox allow_out, and L7).
+ */
+static __always_inline bool global_egress_denied(__u32 daddr)
+{
+	struct lpm_key deny_key = {
+		.prefixlen = 32,
+		.ip = daddr,
+	};
+
+	return bpf_map_lookup_elem(&global_deny_out, &deny_key) != NULL;
+}
+
+/**
+ * classify_egress_flow - sandbox policy decision on a global miss
  * @ifindex:  TAP ifindex of the originating MVM (policy key)
  * @daddr:    destination IP address in network byte order
  * @dport:    destination port in network byte order (0 for port-agnostic)
@@ -356,10 +375,8 @@ static __always_inline bool session_policy_revoked(struct nat_session *sess,
  * single BPF_NOEXIST insertion. This prevents another CPU from observing a
  * partially classified session.
  *
- * Egress network policy is NOT enforced here. Callers must classify the
- * flow with classify_egress_flow() first and reject denied flows (stamping
- * skb->cb with NAT_CB_DENIED_BY_POLICY) before reaching this point. This
- * keeps the policy verdict a single decision taken once per new flow.
+ * Callers must check global policy and, on a miss, sandbox policy before
+ * reserving a session.
  *
  * policy_version comes from the caller for the same reason: it has to be the
  * generation read *before* that classification. Reading mvm_meta here would let
@@ -402,9 +419,6 @@ static __always_inline bool create_nat_session(struct __sk_buff *skb,
 	sess.state = initial_state;
 	sess.packet_class = packet_class;
 	sess.l7_scheme = l7_scheme;
-	/* Stamp the generation this verdict was taken under; comparing it against
-	 * mvm_meta is what schedules this flow's next re-check.
-	 */
 	sess.policy_version = policy_version;
 
 	/* Stamp the creation generation (the VM's current mvm_meta->version) so a

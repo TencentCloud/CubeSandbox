@@ -21,6 +21,13 @@ WORKDIR /workspace
 
 COPY Cubestor/ /workspace/Cubestor/
 
+ARG CUBE_VERSION=0.0.0-dev
+ARG CUBE_COMMIT=unknown
+ARG CUBE_BUILD_TIME=unknown
+ENV CUBE_VERSION=${CUBE_VERSION} \
+    CUBE_COMMIT=${CUBE_COMMIT} \
+    CUBE_BUILD_TIME=${CUBE_BUILD_TIME}
+
 RUN set -eux; \
     cd /workspace/Cubestor; \
     cargo build --release --locked --bin cubestord --bin cubestorcli; \

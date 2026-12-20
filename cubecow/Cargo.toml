@@ -15,9 +15,9 @@ crate-type = ["lib", "cdylib", "staticlib"]
 # One subcommand per API method (create-volume, delete-volume, resize-volume,
 # get-volume-info, get-volume-block-info, list-volumes, create-snapshot,
 # delete-snapshot, create-volume-from-snapshot, list-snapshots,
-# activate-volume, deactivate-volume, export-snapshot, import-lvol,
-# reset-node-storage, metrics). Handy for shell scripts and for the
-# `examples/cubecow_api_smoke` end-to-end test.
+# activate-volume, deactivate-volume, reset-node-storage, metrics).
+# Handy for shell scripts and for the `examples/cubecow_api_smoke`
+# end-to-end test.
 [[bin]]
 name = "cubecow-cli"
 path = "src/bin/cubecow_cli.rs"
@@ -88,22 +88,16 @@ harness = false
 # -----------------------------------------------------------------------------
 # Examples
 # -----------------------------------------------------------------------------
-# The `examples/` directory hosts two **standalone Cargo crates** (each
-# with its own `Cargo.toml` + `[workspace]` isolation) that exercise
-# cubecow at a different layer:
+# The `examples/` directory hosts a **standalone Cargo crate** (with its
+# own `Cargo.toml` + `[workspace]` isolation):
 #
-# * `examples/s3_rpc_smoke/` — drives the 11 raw JSON-RPC methods of
-#   the s3lvol / RCOW daemon over its Unix socket. Backend-level smoke
-#   test, does not link against the cubecow lib.
 # * `examples/cubecow_api_smoke/` — shells out to the `cubecow-cli`
 #   binary and exercises every public method of the `cubecow::Engine`
-#   trait end-to-end. API-level smoke test; works against either the
-#   reflink or the s3 backend depending on the config file supplied to
-#   `cubecow-cli`.
+#   trait end-to-end.
 #
-# Both crates are intentionally NOT declared as `[[example]]` targets
-# of the cubecow crate so they can be cross-compiled (e.g. to
-# `x86_64-unknown-linux-musl`) and shipped as single static binaries
+# The crate is intentionally NOT declared as an `[[example]]` target of
+# the cubecow crate so it can be cross-compiled (e.g. to
+# `x86_64-unknown-linux-musl`) and shipped as a single static binary
 # independently of the main lib.
 #
 # Build & run instructions live in each crate's `README.md`.

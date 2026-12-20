@@ -15,7 +15,7 @@ Both services share the same MySQL database. Schema migrations are managed
 by the shared [`CubeDB`](../pkgs/cubedb) Go module, which wraps goose with
 content-fingerprint tamper detection and cluster-wide locking.
 
-CubeOps exposes two API groups:
+CubeOps exposes the following API groups:
 
 1. **Admin/Ops API** (`/api/v1/auth`, `/api/v1/cluster`, `/api/v1/agenthub`,
    `/api/v1/store`, `/api/v1/config`, `/api/v1/warehouse`) — used by the WebUI for cluster
@@ -28,6 +28,10 @@ CubeOps exposes two API groups:
    isolation model as CubeMaster `/internal/meta`. Compute nodes download
    pinned component versions here. Do not publish this prefix on the public
    WebUI nginx.
+4. **Internal node and cluster API** (`/internal/v1/*`) — used by Cubelet,
+   OpsAgent, CubeMaster, and `cubeopscli` for node registration, status
+   reporting, lifecycle management, and quota configuration. Keep these
+   unauthenticated routes off public ingress.
 
 > **Multi-replica**: CubeOps node state lives in shared MySQL/Redis, so it can be scaled beyond one replica for availability.
 
@@ -119,6 +123,7 @@ defaults.
 | `CUBE_OPS_LOG_DIR` | `/data/log/CubeOps` | Log file directory. Logs are written to `cubeops-req.log` (business) and `cubeops-stat.log` (trace), rotated by size. |
 | `CUBE_OPS_LOG_FILE_NUM` | `10` | Number of rotated log files to retain. |
 | `CUBE_OPS_LOG_FILE_SIZE` | `100` | Max size in MB per log file before rotation. |
+| `CUBE_OPS_LOG_CONSOLE` | `false` | Write business and trace logs to stdout instead of rolling files. |
 | `JWT_SECRET` | *(optional)* | JWT signing secret. If unset, a secret is auto-generated on first startup and persisted to the `t_system_setting` table in the database. |
 | `JWT_ACCESS_TTL` | `15m` | Access token TTL |
 | `JWT_REFRESH_TTL` | `168h` | Refresh token TTL (7 days) |
@@ -134,7 +139,7 @@ defaults.
 | `CUBE_OPS_S3_ENDPOINT` | empty | Empty (with empty AK/SK) disables warehouse routes (`501 warehouse_disabled`) |
 | `CUBE_OPS_S3_NODE_ENDPOINT` | same as endpoint | Host signed into presigned GET URLs |
 | `CUBE_OPS_S3_ACCESS_KEY_ID` / `SECRET_ACCESS_KEY` | empty | Object-store credentials (never given to nodes) |
-| `CUBE_OPS_S3_BUCKET` | `cube-ops` | CubeOps dedicated bucket, separate from `cube-volumes` / `cube-s3lvol` |
+| `CUBE_OPS_S3_BUCKET` | `cube-ops` | CubeOps dedicated bucket, separate from `cube-volumes` |
 | `CUBE_OPS_S3_ADDRESSING_STYLE` | empty | Optional S3 addressing mode: `auto`, `path`, or `virtual`. A nonempty style overrides the legacy `s3.path_style` / `CUBE_OPS_S3_PATH_STYLE` boolean; leaving the style unset preserves that boolean's behavior (default: path style). `virtual` requires a DNS endpoint; IP literals are rejected. See [S3 bucket addressing](../pkgs/blobstore/README.md#s3-bucket-addressing). |
 | `CUBE_OPS_WAREHOUSE_PRESIGN_TTL` | `5m` | Presigned GET TTL (clamped 1m–15m) |
 | `CUBE_OPS_WAREHOUSE_GITHUB_REPOS` | `TencentCloud/CubeSandbox` | Comma-separated GitHub owner/repo allow-list (`warehouse.github_repos`) |

@@ -130,8 +130,8 @@ func (require NodeSelectorRequirement) Match(ls labels.Set) bool {
 			if err != nil {
 				return false
 			}
-			return (require.Operator == NodeSelectorOpGt && lValue.Cmp(rValue) >= 0) ||
-				(require.Operator == NodeSelectorOpLt && lValue.Cmp(rValue) <= 0)
+			return (require.Operator == NodeSelectorOpGt && lValue.Cmp(rValue) > 0) ||
+				(require.Operator == NodeSelectorOpLt && lValue.Cmp(rValue) < 0)
 		default:
 			return false
 		}

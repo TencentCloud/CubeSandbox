@@ -4,11 +4,21 @@
 
 use serde::Deserialize;
 
+pub const DEFAULT_METRICS_BIND: &str = "127.0.0.1:13000";
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct ServerConfig {
     /// Bind address, e.g. "0.0.0.0:3000". Env var: CUBE_API_BIND (default "0.0.0.0:3000")
     #[serde(default = "default_bind")]
     pub bind: String,
+
+    /// Prometheus metrics bind address. Env var: CUBE_API_METRICS_BIND (default "127.0.0.1:13000"; empty or "off" disables)
+    #[serde(default = "default_metrics_bind")]
+    pub metrics_bind: String,
+
+    /// True when metrics_bind was explicitly configured rather than defaulted.
+    #[serde(skip)]
+    pub metrics_bind_explicit: bool,
 
     /// Log level: trace | debug | info | warn | error
     #[serde(default = "default_log_level")]
@@ -60,6 +70,11 @@ pub struct ServerConfig {
     #[serde(default = "default_log_prefix")]
     pub log_prefix: String,
 
+    /// Write structured business events to stdout instead of rolling files.
+    /// Env var: CUBE_API_LOG_CONSOLE. Helm sets it to "true" so CRI captures the stream.
+    #[serde(skip)]
+    pub log_console: bool,
+
     /// Auth callback URL for HTTP authentication.
     ///
     /// When set, every request (except /health) must carry either:
@@ -108,6 +123,13 @@ pub struct ServerConfig {
 
 fn default_bind() -> String {
     std::env::var("CUBE_API_BIND").unwrap_or_else(|_| "0.0.0.0:3000".to_string())
+}
+fn default_metrics_bind() -> String {
+    resolve_metrics_bind(std::env::var("CUBE_API_METRICS_BIND").ok().as_deref())
+}
+
+fn resolve_metrics_bind(value: Option<&str>) -> String {
+    value.unwrap_or(DEFAULT_METRICS_BIND).to_string()
 }
 fn default_log_level() -> String {
     "info".to_string()
@@ -169,13 +191,44 @@ fn is_unrecognized_bool_flag(value: &str) -> bool {
         )
 }
 
+fn parse_log_console(value: Option<&str>) -> bool {
+    value.map(parse_bool_flag).unwrap_or(false)
+}
+
+fn log_console_from_env() -> bool {
+    let raw = std::env::var("CUBE_API_LOG_CONSOLE").ok();
+    if let Some(value) = raw
+        .as_deref()
+        .filter(|value| is_unrecognized_bool_flag(value))
+    {
+        eprintln!(
+            "cube-api: CUBE_API_LOG_CONSOLE={value:?} is not a recognized boolean; treating it as false"
+        );
+    }
+    parse_log_console(raw.as_deref())
+}
+
 impl ServerConfig {
-    pub fn from_env() -> anyhow::Result<Self> {
-        let _ = dotenvy::dotenv();
+    fn from_config_source(source: config::Environment) -> anyhow::Result<Self> {
         let cfg = config::Config::builder()
-            .add_source(config::Environment::default().separator("__"))
+            .add_source(source)
             .build()?
             .try_deserialize()?;
+        Ok(cfg)
+    }
+
+    pub fn from_env() -> anyhow::Result<Self> {
+        let _ = dotenvy::dotenv();
+        let mut cfg = Self::from_config_source(
+            config::Environment::default()
+                .ignore_empty(true)
+                .separator("__"),
+        )?;
+        cfg.metrics_bind_explicit = std::env::var_os("CUBE_API_METRICS_BIND").is_some()
+            || cfg.metrics_bind.trim() != DEFAULT_METRICS_BIND;
+        // Read only the explicit, namespaced switch. LOG_CONSOLE must not
+        // shadow it through serde's generic environment binding.
+        cfg.log_console = log_console_from_env();
         Ok(cfg)
     }
 }
@@ -184,6 +237,8 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             bind: default_bind(),
+            metrics_bind: default_metrics_bind(),
+            metrics_bind_explicit: false,
             log_level: default_log_level(),
             worker_threads: default_worker_threads(),
             rate_limit_per_sec: default_rate_limit(),
@@ -194,6 +249,7 @@ impl Default for ServerConfig {
             sandbox_domain: default_sandbox_domain(),
             log_dir: default_log_dir(),
             log_prefix: default_log_prefix(),
+            log_console: false,
             auth_callback_url: None,
             cube_api_key: std::env::var("CUBE_API_KEY").ok().filter(|s| !s.is_empty()),
             allow_get_host_port: default_allow_get_host_port(),
@@ -203,7 +259,8 @@ impl Default for ServerConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_unrecognized_bool_flag, parse_bool_flag};
+    use super::{is_unrecognized_bool_flag, parse_bool_flag, parse_log_console, ServerConfig};
+    use std::collections::HashMap;
 
     #[test]
     fn parse_bool_flag_accepts_only_explicit_yes() {
@@ -228,5 +285,59 @@ mod tests {
                 "{typo:?} should be flagged"
             );
         }
+    }
+
+    #[test]
+    fn parse_log_console_requires_only_explicit_yes() {
+        assert!(!parse_log_console(None));
+        for yes in ["1", "true", "TRUE", " yes ", "On"] {
+            assert!(parse_log_console(Some(yes)), "{yes:?} should enable");
+        }
+        for no in ["", "0", "false", "no", "off", "ture", "enabled"] {
+            assert!(
+                !parse_log_console(Some(no)),
+                "{no:?} should keep it disabled"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_metrics_bind_stays_disabled() {
+        // ignore_empty(true) makes serde call default_metrics_bind() for an
+        // empty CUBE_API_METRICS_BIND. That fallback must preserve the
+        // explicit empty value instead of restoring the default listener.
+        assert_eq!(
+            super::resolve_metrics_bind(None),
+            super::DEFAULT_METRICS_BIND
+        );
+        assert_eq!(super::resolve_metrics_bind(Some("")), "");
+        assert_eq!(super::resolve_metrics_bind(Some("off")), "off");
+    }
+
+    #[test]
+    fn empty_optional_values_default_and_unprefixed_log_console_is_ignored() {
+        let env: HashMap<String, String> = [
+            ("RATE_LIMIT_READ_PER_SEC", ""),
+            ("RATE_LIMIT_WRITE_PER_SEC", ""),
+            ("WORKER_THREADS", ""),
+            ("LOG_CONSOLE", "true"),
+            ("CUBE_API_LOG_CONSOLE", "true"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+        let source = config::Environment::default()
+            .ignore_empty(true)
+            .separator("__")
+            .source(Some(env));
+
+        let cfg = ServerConfig::from_config_source(source).unwrap();
+
+        assert_eq!(cfg.rate_limit_read_per_sec, None);
+        assert_eq!(cfg.rate_limit_write_per_sec, None);
+        assert_eq!(cfg.worker_threads, 16);
+        // Neither serde name is accepted here; from_env() applies only
+        // CUBE_API_LOG_CONSOLE explicitly after deserialization.
+        assert!(!cfg.log_console);
     }
 }

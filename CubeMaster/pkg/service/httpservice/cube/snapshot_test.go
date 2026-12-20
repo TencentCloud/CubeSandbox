@@ -20,12 +20,16 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/restoreplace"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxid"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler/selctx"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/httpservice/common"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
@@ -467,7 +471,10 @@ func TestGetSnapshotListSupportsFiltersAndPagination(t *testing.T) {
 		assert.Equal(t, "READY", opts.Status)
 		assert.Equal(t, 1, opts.Limit)
 		assert.Equal(t, "1", opts.NextToken)
-		return []templatecenter.SnapshotInfo{{SnapshotID: "snap-1", OriginSandboxID: "sb-1", Status: "READY"}}, "2", nil
+		return []templatecenter.SnapshotInfo{{
+			SnapshotID: "snap-1", OriginSandboxID: "sb-1", Status: "READY",
+			OriginMachineType: "amd-k66", Mode: "fs-only",
+		}}, "2", nil
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/cube/snapshot?snapshot_id=snap-1&sandbox_id=sb-1&name=prod&backend=jfs&status=READY&limit=1&next_token=1&request_id=req-list", nil)
@@ -480,18 +487,20 @@ func TestGetSnapshotListSupportsFiltersAndPagination(t *testing.T) {
 	assert.Equal(t, "2", got.NextToken)
 	if assert.Len(t, got.Data, 1) {
 		assert.Equal(t, "snap-1", got.Data[0].SnapshotID)
+		assert.Equal(t, "amd-k66", got.Data[0].OriginMachineType)
+		assert.Equal(t, "fs-only", got.Data[0].Mode)
 	}
 }
 
 func TestGetSnapshotListRejectsUnknownBackend(t *testing.T) {
 	// A rejected value that resembles another error must still produce a bad request.
-	for _, backend := range []string{"nfs", snapshotmode.ErrSnapshotMemoryMissing} {
+	for _, backend := range []string{"nfs", "s3", snapshotmode.ErrSnapshotMemoryMissing} {
 		t.Run(backend, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/cube/snapshot?backend="+backend, nil)
 			resp := getSnapshot(req, &CubeLog.RequestTrace{}, "").(*snapshotListResponse)
 			require.Equal(t, int(errorcode.ErrorCode_MasterParamsError), resp.Ret.RetCode)
 			require.True(t, strings.HasPrefix(resp.Ret.RetMsg, "snapshot_backend_invalid:"), "got %q", resp.Ret.RetMsg)
-			for _, value := range []string{backend, "xfs", "s3", "jfs", "cubestor"} {
+			for _, value := range []string{backend, "xfs", "jfs", "cubestor"} {
 				require.Contains(t, resp.Ret.RetMsg, fmt.Sprintf("%q", value))
 			}
 		})
@@ -816,18 +825,17 @@ func TestBindSnapshotCreateReplicaCrossNodeWhenOriginCannotSchedule(t *testing.T
 	getSnapshotRestoreSourceFn = func(ctx context.Context, snapshotID string) (*templatecenter.RestoreSource, error) {
 		return &templatecenter.RestoreSource{
 			SnapshotID:          snapshotID,
-			Backend:             constants.SnapshotBackendS3,
+			Backend:             constants.SnapshotBackendJFS,
 			RemoteStatus:        constants.RemoteStatusReady,
 			OriginNodeID:        "node-a",
 			OriginNodeIP:        "10.0.0.1",
 			OriginHostFactsJSON: `{"cpuid_hash":"sha256:cpu","host_kernel_release":"5.15.0"}`,
 			InstanceType:        "cubebox",
-			ExportUUIDs:         `{"rootfs":"r1","memory":"m1"}`,
 		}, nil
 	}
 	decideRestorePlacementFn = func(ctx context.Context, in restoreplace.Input) (*restoreplace.Placement, error) {
 		assert.Equal(t, "snap-1", in.SnapshotID)
-		assert.Equal(t, constants.SnapshotBackendS3, in.Backend)
+		assert.Equal(t, constants.SnapshotBackendJFS, in.Backend)
 		assert.Equal(t, constants.RemoteStatusReady, in.RemoteStatus)
 		return &restoreplace.Placement{NodeID: "node-b", NodeIP: "10.0.0.2", CrossNode: true}, nil
 	}
@@ -843,8 +851,7 @@ func TestBindSnapshotCreateReplicaCrossNodeWhenOriginCannotSchedule(t *testing.T
 	assert.NotContains(t, req.Annotations, constants.CubeAnnotationComponentCubeShimVersion)
 	assert.Equal(t, []string{"node-b"}, req.DistributionScope)
 	assert.Equal(t, "true", req.Annotations[constants.CubeAnnotationSnapshotAllowNonLocal])
-	assert.Equal(t, constants.SnapshotBackendS3, req.Annotations[constants.CubeAnnotationStorageBackend])
-	assert.Equal(t, `{"rootfs":"r1","memory":"m1"}`, req.Annotations[constants.CubeAnnotationSnapshotRemoteUUIDs])
+	assert.Equal(t, constants.SnapshotBackendJFS, req.Annotations[constants.CubeAnnotationStorageBackend])
 	assert.Equal(t, "snap-1", req.Annotations[constants.CubeAnnotationRuntimeSnapshotID])
 }
 
@@ -860,7 +867,7 @@ func TestBindSnapshotCreateReplicaPinsRawHostMountToOrigin(t *testing.T) {
 	})
 	getSnapshotRestoreSourceFn = func(context.Context, string) (*templatecenter.RestoreSource, error) {
 		return &templatecenter.RestoreSource{
-			SnapshotID: "snap-1", Backend: constants.SnapshotBackendS3,
+			SnapshotID: "snap-1", Backend: constants.SnapshotBackendJFS,
 			RemoteStatus: constants.RemoteStatusReady, OriginNodeID: "node-a", OriginNodeIP: "10.0.0.1",
 		}, nil
 	}
@@ -890,7 +897,7 @@ func TestBindSnapshotCreateReplicaAllowsPluginVolumeCrossNode(t *testing.T) {
 	})
 	getSnapshotRestoreSourceFn = func(context.Context, string) (*templatecenter.RestoreSource, error) {
 		return &templatecenter.RestoreSource{
-			SnapshotID: "snap-1", Backend: constants.SnapshotBackendS3,
+			SnapshotID: "snap-1", Backend: constants.SnapshotBackendJFS,
 			RemoteStatus: constants.RemoteStatusReady, OriginNodeID: "node-a", OriginNodeIP: "10.0.0.1",
 		}, nil
 	}
@@ -908,7 +915,6 @@ func TestBindSnapshotCreateReplicaAllowsPluginVolumeCrossNode(t *testing.T) {
 	require.NoError(t, bindSnapshotCreateReplica(context.Background(), "snap-1", req))
 	assert.Equal(t, []string{"node-b"}, req.DistributionScope)
 	assert.Equal(t, "true", req.Annotations[constants.CubeAnnotationSnapshotAllowNonLocal])
-	assert.Equal(t, "true", req.Annotations[constants.CubeAnnotationSnapshotCrossNode])
 }
 
 // A filesystem-only package carries no external mount and cold boot mounts none,
@@ -926,7 +932,7 @@ func TestBindFilesystemOnlySnapshotDoesNotPinToOrigin(t *testing.T) {
 	})
 	getSnapshotRestoreSourceFn = func(context.Context, string) (*templatecenter.RestoreSource, error) {
 		return &templatecenter.RestoreSource{
-			SnapshotID: "snap-1", Backend: constants.SnapshotBackendS3,
+			SnapshotID: "snap-1", Backend: constants.SnapshotBackendJFS,
 			RemoteStatus: constants.RemoteStatusReady, OriginNodeID: "node-a", OriginNodeIP: "10.0.0.1",
 			Mode: snapshotmode.FsOnly,
 		}, nil
@@ -974,7 +980,7 @@ func TestBindFilesystemOnlySnapshotAcceptsCallerExternalMounts(t *testing.T) {
 			})
 			getSnapshotRestoreSourceFn = func(context.Context, string) (*templatecenter.RestoreSource, error) {
 				return &templatecenter.RestoreSource{
-					SnapshotID: "snap-1", Backend: constants.SnapshotBackendS3,
+					SnapshotID: "snap-1", Backend: constants.SnapshotBackendJFS,
 					RemoteStatus: constants.RemoteStatusReady, OriginNodeID: "node-a", OriginNodeIP: "10.0.0.1",
 					Mode: snapshotmode.FsOnly,
 				}, nil
@@ -1237,7 +1243,7 @@ func TestBindSnapshotCreateReplicaKeepsOriginWhenPlacementSaysOrigin(t *testing.
 	getSnapshotRestoreSourceFn = func(ctx context.Context, snapshotID string) (*templatecenter.RestoreSource, error) {
 		return &templatecenter.RestoreSource{
 			SnapshotID:   snapshotID,
-			Backend:      constants.SnapshotBackendS3,
+			Backend:      constants.SnapshotBackendJFS,
 			RemoteStatus: constants.RemoteStatusReady,
 			OriginNodeID: "node-a",
 			OriginNodeIP: "10.0.0.1",
@@ -1258,43 +1264,6 @@ func TestBindSnapshotCreateReplicaKeepsOriginWhenPlacementSaysOrigin(t *testing.
 		t.Fatalf("bindSnapshotCreateReplica failed: %v", err)
 	}
 	assert.Equal(t, []string{"node-a"}, req.DistributionScope)
-	assert.Empty(t, req.Annotations[constants.CubeAnnotationSnapshotAllowNonLocal])
-	assert.Equal(t, `{"rootfs":"r1"}`, req.Annotations[constants.CubeAnnotationSnapshotRemoteUUIDs])
-}
-
-func TestBindSnapshotCreateReplicaXFSIgnoresExportUUIDs(t *testing.T) {
-	stubSnapshotReadyForNewUse(t)
-	origSource := getSnapshotRestoreSourceFn
-	origDecide := decideRestorePlacementFn
-	origReplica := resolveSnapshotReadyReplicaFn
-	t.Cleanup(func() {
-		getSnapshotRestoreSourceFn = origSource
-		decideRestorePlacementFn = origDecide
-		resolveSnapshotReadyReplicaFn = origReplica
-	})
-	getSnapshotRestoreSourceFn = func(ctx context.Context, snapshotID string) (*templatecenter.RestoreSource, error) {
-		return &templatecenter.RestoreSource{
-			SnapshotID:   snapshotID,
-			Backend:      constants.SnapshotBackendXFS,
-			OriginNodeID: "node-a",
-			OriginNodeIP: "10.0.0.1",
-			ExportUUIDs:  `{"rootfs":"should-not-propagate"}`,
-		}, nil
-	}
-	decideRestorePlacementFn = func(ctx context.Context, in restoreplace.Input) (*restoreplace.Placement, error) {
-		t.Fatal("XFS FromSnap must not call Decide")
-		return nil, fmt.Errorf("Decide must not run")
-	}
-	resolveSnapshotReadyReplicaFn = func(ctx context.Context, snapshotID, preferredNodeID string) (templatecenter.ReplicaStatus, error) {
-		return templatecenter.ReplicaStatus{NodeID: "node-a"}, nil
-	}
-
-	req := &types.CreateCubeSandboxReq{Annotations: map[string]string{}}
-	if err := bindSnapshotCreateReplica(context.Background(), "snap-1", req); err != nil {
-		t.Fatalf("bindSnapshotCreateReplica failed: %v", err)
-	}
-	assert.Equal(t, []string{"node-a"}, req.DistributionScope)
-	assert.Empty(t, req.Annotations[constants.CubeAnnotationSnapshotRemoteUUIDs])
 	assert.Empty(t, req.Annotations[constants.CubeAnnotationSnapshotAllowNonLocal])
 }
 
@@ -1538,13 +1507,12 @@ func TestBindSnapshotCreateReplicaEvaluatesEffectiveResizedResourcesForCrossNode
 	getSnapshotRestoreSourceFn = func(ctx context.Context, snapshotID string) (*templatecenter.RestoreSource, error) {
 		return &templatecenter.RestoreSource{
 			SnapshotID:          snapshotID,
-			Backend:             constants.SnapshotBackendS3,
+			Backend:             constants.SnapshotBackendJFS,
 			RemoteStatus:        constants.RemoteStatusReady,
 			OriginNodeID:        "node-small-origin",
 			OriginNodeIP:        "10.0.0.1",
 			OriginHostFactsJSON: `{"cpuid_hash":"sha256:cpu","host_kernel_release":"5.15.0"}`,
 			InstanceType:        "cubebox",
-			ExportUUIDs:         `{"rootfs":"r1","memory":"m1"}`,
 		}, nil
 	}
 
@@ -1688,4 +1656,53 @@ func TestBindSnapshotCreateReplicaRejectsFsOnlyRootfsResize(t *testing.T) {
 	_, plan, err = bindSnapshotCreateReplicaWithPlan(context.Background(), "snap-fsonly", defaultReq, templateReq, false)
 	require.NoError(t, err)
 	assert.False(t, plan.NeedsResize())
+}
+
+func TestFromSnapshotPlacementUsesFrozenSourceMachineType(t *testing.T) {
+	restoreCache := localcache.ResetNodeCacheForTest()
+	t.Cleanup(restoreCache)
+	localcache.SetNodeForTest(&node.Node{
+		InsID:      "node-b",
+		IP:         "10.0.0.2",
+		Healthy:    true,
+		NodeLabels: map[string]string{constants.LabelMachineType: "intel-k66"},
+		HostFacts: &nodemeta.HostFacts{
+			CPUIDHash:         "sha256:cpu",
+			HostKernelRelease: "6.6.2",
+		},
+	})
+	patches := gomonkey.NewPatches()
+	t.Cleanup(patches.Reset)
+	patches.ApplyFunc(scheduler.Select, func(*selctx.SelectorCtx) (*node.Node, error) {
+		return &node.Node{InsID: "node-b", IP: "10.0.0.2", Healthy: true}, nil
+	})
+
+	src := &templatecenter.RestoreSource{
+		SnapshotID:          "snap-1",
+		Backend:             constants.SnapshotBackendJFS,
+		RemoteStatus:        constants.RemoteStatusReady,
+		OriginNodeID:        "node-a",
+		OriginNodeIP:        "10.0.0.1",
+		OriginHostFactsJSON: `{"cpuid_hash":"sha256:cpu","host_kernel_release":"6.6.1"}`,
+		OriginMachineType:   "intel-k66",
+		InstanceType:        "cubebox",
+	}
+	got, err := fromSnapshotPlacement(context.Background(), "snap-1", nil, src, "cubebox", nil, false)
+	require.NoError(t, err)
+	require.True(t, got.CrossNode)
+	require.Equal(t, "node-b", got.NodeID)
+	require.Equal(t, "10.0.0.2", got.NodeIP)
+
+	// Source node still online and unbound: placement keeps using the frozen type.
+	origin := &node.Node{InsID: "node-a", IP: "10.0.0.1", Healthy: true}
+	origin.SetSchedulingDisabled(true)
+	localcache.SetNodeForTest(origin)
+	got, err = fromSnapshotPlacement(context.Background(), "snap-1", nil, src, "cubebox", nil, false)
+	require.NoError(t, err)
+	require.True(t, got.CrossNode)
+	require.Equal(t, "node-b", got.NodeID)
+
+	src.OriginMachineType = ""
+	_, err = fromSnapshotPlacement(context.Background(), "snap-1", nil, src, "cubebox", nil, false)
+	require.ErrorContains(t, err, "cpuid_hash/kernel match")
 }

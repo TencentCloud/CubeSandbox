@@ -8,6 +8,7 @@ mod cubemaster;
 mod error;
 mod handlers;
 mod logging;
+mod metrics;
 mod middleware;
 mod models;
 mod openapi;
@@ -34,7 +35,7 @@ use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 struct Cli {
     /// Enable debug log level (overrides LOG_LEVEL env var and config).
     ///
-    /// When set, both the stdout tracing subscriber and the structured file
+    /// When set, both the stderr tracing subscriber and the structured event
     /// logger will emit DEBUG-level messages. Equivalent to setting
     /// LOG_LEVEL=debug.
     #[arg(long, default_value_t = false)]
@@ -78,7 +79,7 @@ struct Cli {
     #[arg(long, value_name = "N")]
     worker_threads: Option<usize>,
 
-    /// Log level for stdout tracing (default: "info").
+    /// Log level for stderr tracing (default: "info").
     ///
     /// Valid values: trace | debug | info | warn | error
     /// The RUST_LOG environment variable takes precedence over this flag.
@@ -137,7 +138,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     // ── Config ─────────────────────────────────────────────────────────────
-    let mut cfg = config::ServerConfig::from_env().unwrap_or_default();
+    let mut cfg = config::ServerConfig::from_env()?;
 
     // CLI flags override env vars / config file (highest priority)
     if cli.debug {
@@ -174,10 +175,11 @@ fn main() -> anyhow::Result<()> {
         cfg.sandbox_domain = v;
     }
 
-    // ── Tracing (stdout) ───────────────────────────────────────────────────
+    // ── Tracing (stderr) ───────────────────────────────────────────────────
+    // Keep stdout as pure NDJSON for the structured event logger.
     // RUST_LOG env var takes precedence; --debug / --log-level / config is fallback.
     tracing_subscriber::registry()
-        .with(fmt::layer())
+        .with(fmt::layer().with_writer(std::io::stderr))
         .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&cfg.log_level)))
         .init();
 
@@ -212,7 +214,10 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn async_main(cfg: config::ServerConfig, debug: bool) -> anyhow::Result<()> {
-    use logging::{arc, file::FileLogger, filtered::FilteredLogger, multi::MultiLogger, LogLevel};
+    use logging::{
+        arc, file::FileLogger, filtered::FilteredLogger, multi::MultiLogger, stdout::StdoutLogger,
+        LogLevel,
+    };
 
     // ── Logger ────────────────────────────────────────────────────────────
     let min_level = if debug {
@@ -221,19 +226,21 @@ async fn async_main(cfg: config::ServerConfig, debug: bool) -> anyhow::Result<()
         LogLevel::Info
     };
 
-    let file_logger = FileLogger::new(cfg.log_dir.clone(), cfg.log_prefix.clone()).await?;
-
-    // FilteredLogger gates by level → MultiLogger fans out to file (+ future backends)
-    let logger: logging::ArcLogger = arc(FilteredLogger::new(
-        arc(
-            MultiLogger::new().add(arc(file_logger)), // Uncomment to add more backends:
-                                                      // .add(arc(logging::http::HttpLogger::new(Default::default())))
-                                                      // .add(arc(logging::otlp::OtlpLogger::new()))
-        ),
-        min_level,
-    ));
+    let logger: logging::ArcLogger = if cfg.log_console {
+        arc(FilteredLogger::new(
+            arc(MultiLogger::new().add(arc(StdoutLogger::new()))),
+            min_level,
+        ))
+    } else {
+        let file_logger = FileLogger::new(cfg.log_dir.clone(), cfg.log_prefix.clone()).await?;
+        arc(FilteredLogger::new(
+            arc(MultiLogger::new().add(arc(file_logger))),
+            min_level,
+        ))
+    };
 
     tracing::info!(
+        log_console = cfg.log_console,
         log_dir = %cfg.log_dir,
         log_prefix = %cfg.log_prefix,
         min_level = %min_level,
@@ -249,6 +256,21 @@ async fn async_main(cfg: config::ServerConfig, debug: bool) -> anyhow::Result<()
     let app = routes::build_router(state);
 
     // ── Bind ──────────────────────────────────────────────────────────────
+    metrics::init();
+    let metrics_handle =
+        match metrics::bind_metrics_listener(&cfg.metrics_bind, cfg.metrics_bind_explicit).await? {
+            Some(metrics_listener) => {
+                tracing::info!("cube-api metrics listening on {}", cfg.metrics_bind.trim());
+                Some(tokio::spawn(async move {
+                    if let Err(err) = axum::serve(metrics_listener, metrics::metrics_router()).await
+                    {
+                        tracing::error!(error = %err, "cube-api metrics server failed");
+                    }
+                }))
+            }
+            None => None,
+        };
+
     let listener = tokio::net::TcpListener::bind(&cfg.bind).await?;
     tracing::info!("cube-api listening on {}", cfg.bind);
 
@@ -256,6 +278,10 @@ async fn async_main(cfg: config::ServerConfig, debug: bool) -> anyhow::Result<()
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+
+    if let Some(handle) = metrics_handle {
+        handle.abort();
+    }
 
     telemetry_guard.shutdown();
 

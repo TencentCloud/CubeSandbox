@@ -1,0 +1,87 @@
+name: AI Attribution Check
+
+# Reject AI-vendor co-author trailers before they are squashed into master.
+#
+# Only `Co-authored-by:` creates co-author attribution (and the AI product logo
+# in the GitHub contributors graph). `Assisted-by:` / `Autonomously-by:` are
+# plain-text trailers and remain allowed in the AGENTS.md format.
+#
+# pull_request_target is used so the check script always comes from the base
+# branch and no PR code is executed.
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited]
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ai-attribution-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  attribution:
+    name: AI attribution
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout base (trusted)
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Check PR title, body, and commits
+        if: github.event_name == 'pull_request_target'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          DIR="${RUNNER_TEMP}/ai-attribution"
+          rm -rf "$DIR"
+          mkdir -p "$DIR"
+
+          # Squash messages are built from the PR title, body, and commits.
+          printf '%s\n' "$PR_TITLE" > "$DIR/pr-title.txt"
+          printf '%s\n' "$PR_BODY" > "$DIR/pr-body.txt"
+
+          gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/commits" \
+            --jq '.[] | [.sha, (.commit.message | @base64)] | @tsv' |
+          while IFS=$'\t' read -r sha message_b64; do
+            printf '%s' "$message_b64" | base64 -d > "$DIR/commit-${sha:0:12}.txt"
+          done
+
+          python3 scripts/check_ai_attribution.py "$DIR"
+
+      - name: Check pushed commit messages
+        if: github.event_name == 'push'
+        env:
+          EVENT_PATH: ${{ github.event_path }}
+        run: |
+          set -euo pipefail
+          DIR="${RUNNER_TEMP}/ai-attribution"
+          rm -rf "$DIR"
+          mkdir -p "$DIR"
+
+          python3 - "$EVENT_PATH" "$DIR" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          event = json.load(open(sys.argv[1], encoding="utf-8"))
+          out = pathlib.Path(sys.argv[2])
+          for commit in event.get("commits", []):
+              (out / f"commit-{commit['id'][:12]}.txt").write_text(
+                  commit.get("message", ""), encoding="utf-8"
+              )
+          PY
+
+          python3 scripts/check_ai_attribution.py "$DIR"

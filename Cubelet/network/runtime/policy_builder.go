@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/tencentcloud/CubeSandbox/CubeNet/cubevs"
+	"github.com/tencentcloud/CubeSandbox/CubeNet/cubevs/globalegress"
 )
 
 // cloneCubeNetworkConfig deep-copies the request policy before it is stored in
@@ -119,11 +120,6 @@ func formatCubeNetworkConfig(in *CubeNetworkConfig) string {
 	return fmt.Sprintf("allow_internet_access=%s allow_out=%v deny_out=%v rules=%d", allowInternetAccess, in.AllowOut, in.DenyOut, len(in.Rules))
 }
 
-// cubeVSTapRegistration translates a CubeNetworkConfig into the cubevs MVM
-// options consumed by the eBPF datapath. cubevs enforces L3/L4
-// allow_internet_access / allow_out / deny_out, and it also receives network
-// targets extracted from L7 rules as L7 allow targets. The complete L7 rules
-// are still pushed to CubeEgress separately.
 // withDNSResolverAllowOut folds the sandbox's resolver CIDRs back into cfg.
 //
 // An update request carries only user-authored targets, but the create path
@@ -146,18 +142,13 @@ func withDNSResolverAllowOut(cfg *CubeNetworkConfig, resolverCIDRs []string) *Cu
 	return cfg
 }
 
-// ResolverAllowOutTargets turns the sandbox's resolver CIDRs into the
-// allow_out entries that keep them reachable: UDP and TCP port 53 only, so
-// the DNS exception a domain policy needs does not open every port on the
-// resolver. Resolver CIDRs are recorded as single-address /32s; anything else
-// (never produced today) cannot carry a port and keeps the any-port entry.
+// ResolverAllowOutTargets grants only UDP and TCP port 53 on each IPv4 resolver.
 func ResolverAllowOutTargets(resolverCIDRs []string) []string {
 	out := make([]string, 0, 2*len(resolverCIDRs))
 	for _, cidr := range resolverCIDRs {
 		addr := strings.TrimSuffix(strings.TrimSpace(cidr), "/32")
 		ip := net.ParseIP(addr)
 		if ip == nil || ip.To4() == nil {
-			out = append(out, cidr)
 			continue
 		}
 		out = append(out, ip.To4().String()+":53:udp", ip.To4().String()+":53:tcp")
@@ -192,6 +183,11 @@ func needsDNSResolution(cfg *CubeNetworkConfig) bool {
 	})
 }
 
+// cubeVSTapRegistration translates a CubeNetworkConfig into the cubevs MVM
+// options consumed by the eBPF datapath. cubevs enforces L3/L4
+// allow_internet_access / allow_out / deny_out, and it also receives network
+// targets extracted from L7 rules as L7 allow targets. The complete L7 rules
+// are still pushed to CubeEgress separately.
 func cubeVSTapRegistration(cfg *CubeNetworkConfig) (cubevs.MVMOptions, error) {
 	if cfg == nil {
 		allowInternetAccess := true
@@ -532,19 +528,55 @@ func cloneStringMap(in map[string]string) map[string]string {
 	return out
 }
 
-// withOperatorAllowOut composes deployment policy at installation time. Keep
-// platform grants out of persisted caller policy so a restart can revoke them.
-func withOperatorAllowOut(cfg *CubeNetworkConfig, cidrs []string) *CubeNetworkConfig {
-	if len(cidrs) == 0 {
+// withOperatorAllowOut composes node-local IPv4 CIDR and port-scoped grants
+// ("<ip>[/32]:<port>:tcp|udp", "<ip>[/32]:icmp") onto each sandbox policy at
+// installation time. Keep these grants out of persisted caller policy so
+// updates and reinstalls use the current list. Ordinary startup recovery
+// leaves installed policies intact. If an L7 rule covers the same (ip, port, tcp)
+// tuple, skip the redundant operator TCP port passthrough so CubeEgress L7
+// interception retains precedence without triggering a port/L7 conflict error.
+func withOperatorAllowOut(cfg *CubeNetworkConfig, targets []string) *CubeNetworkConfig {
+	if len(targets) == 0 {
 		return cfg
 	}
 	out := cloneCubeNetworkConfig(cfg)
 	if out == nil {
 		out = &CubeNetworkConfig{}
 	}
-	for _, cidr := range cidrs {
-		if !slices.Contains(out.AllowOut, cidr) {
-			out.AllowOut = append(out.AllowOut, cidr)
+	l7PortsByIP := map[string]map[uint16]struct{}{}
+	if len(out.Rules) > 0 {
+		if l7Targets, err := extractL7AllowOutTargetsFromRules(out.Rules); err == nil {
+			for _, t := range l7Targets {
+				ip := net.ParseIP(strings.TrimSuffix(t.Host, "/32"))
+				if ip == nil || ip.To4() == nil {
+					continue
+				}
+				ipStr := ip.To4().String()
+				if l7PortsByIP[ipStr] == nil {
+					l7PortsByIP[ipStr] = map[uint16]struct{}{}
+				}
+				if t.Port == 0 {
+					l7PortsByIP[ipStr][80] = struct{}{}
+					l7PortsByIP[ipStr][443] = struct{}{}
+				} else {
+					l7PortsByIP[ipStr][t.Port] = struct{}{}
+				}
+			}
+		}
+	}
+	for _, raw := range targets {
+		target := raw
+		if parsed, err := globalegress.ParseAllowTarget(raw); err == nil {
+			target = parsed.Canonical
+			if parsed.PortScoped && parsed.Proto == globalegress.ProtoTCP {
+				ipStr := net.IP(parsed.IP[:]).String()
+				if _, shadowed := l7PortsByIP[ipStr][parsed.Port]; shadowed {
+					continue
+				}
+			}
+		}
+		if !slices.Contains(out.AllowOut, target) {
+			out.AllowOut = append(out.AllowOut, target)
 		}
 	}
 	return out

@@ -124,7 +124,7 @@ func defaultRouteInterface(r io.Reader) (string, error) {
 }
 
 func firstIPv4ForInterface(name string) (string, error) {
-	iface, err := net.InterfaceByName(name)
+	iface, err := interfaceForAddrs(name)
 	if err != nil {
 		return "", err
 	}

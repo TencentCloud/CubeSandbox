@@ -141,7 +141,7 @@ func patchPauseDependencies(t *testing.T, failure, backend string) *gomonkey.Pat
 	if failure != "real-store" {
 		p.ApplyFunc(pausesnap.Begin, func(context.Context, string, string, string, string, string) (string, error) { return "snap", nil })
 		p.ApplyFunc(pausesnap.MarkFailed, func(context.Context, string, string, string) {})
-		p.ApplyFunc(pausesnap.Complete, func(context.Context, string, string, string, string, string, []string, string) error {
+		p.ApplyFunc(pausesnap.Complete, func(context.Context, string, string, string, string, string, []string) error {
 			if failure == "complete" {
 				return errors.New("complete")
 			}
@@ -176,7 +176,7 @@ func patchPauseDependencies(t *testing.T, failure, backend string) *gomonkey.Pat
 	return p
 }
 func TestPauseLocalBoundary(t *testing.T) {
-	for _, backend := range []string{"xfs", "s3"} {
+	for _, backend := range []string{"xfs", "jfs"} {
 		for _, failure := range []string{"", "node", "timeout", "nil", "nil-ret", "complete"} {
 			t.Run(backend+failure, func(t *testing.T) {
 				p := lifecycleBuffer(t)
@@ -270,7 +270,7 @@ func TestPauseResumeRuntimeHTTP(t *testing.T) {
 	c := createLifecycleFixture(t, context.Background(), nil)
 	c.dealSuccResult()
 	t.Run("pause", func(t *testing.T) {
-		patchPauseDependencies(t, "", "s3")
+		patchPauseDependencies(t, "", "jfs")
 		rsp := pauseSandbox(context.Background(), &types.UpdateRequest{SandboxID: "sb", InstanceType: "cubebox"}, "", "127.0.0.1")
 		require.Equal(t, int(errorcode.ErrorCode_Success), rsp.Ret.RetCode)
 	})
@@ -357,7 +357,7 @@ func TestPauseResumeNotificationFailureIsolation(t *testing.T) {
 		c.dealSuccResult()
 		require.Equal(t, int(errorcode.ErrorCode_Success), c.masterRsp.Ret.RetCode)
 		t.Run("pause", func(t *testing.T) {
-			patchPauseDependencies(t, "", "s3")
+			patchPauseDependencies(t, "", "jfs")
 			rsp := pauseSandbox(context.Background(), &types.UpdateRequest{SandboxID: "sb", InstanceType: "cubebox"}, "", "127.0.0.1")
 			require.Equal(t, int(errorcode.ErrorCode_Success), rsp.Ret.RetCode)
 		})
@@ -375,7 +375,7 @@ func TestUpdateDetachedCancellationAndResumeTimeout(t *testing.T) {
 			t.Run(action, func(t *testing.T) {
 				buffer := lifecycleBuffer(t)
 				if action == "pause" {
-					patchPauseDependencies(t, "", "s3")
+					patchPauseDependencies(t, "", "jfs")
 				} else {
 					patchResumeDependencies(t, "")
 				}
@@ -422,7 +422,7 @@ func TestPauseDuplicateAndUploadResult(t *testing.T) {
 			pausesnap.Init(db)
 			defer pausesnap.Init(nil)
 			p := lifecycleBuffer(t)
-			patchPauseDependencies(t, "real-store", "s3")
+			patchPauseDependencies(t, "real-store", "jfs")
 			req := &types.UpdateRequest{SandboxID: "sb", InstanceType: "cubebox"}
 			first := pauseSandbox(context.Background(), req, "", "127.0.0.1")
 			require.Equal(t, int(errorcode.ErrorCode_Success), first.Ret.RetCode)
@@ -434,7 +434,7 @@ func TestPauseDuplicateAndUploadResult(t *testing.T) {
 			require.NotEqual(t, int(errorcode.ErrorCode_Success), again.Ret.RetCode)
 			require.Contains(t, again.Ret.RetMsg, "already has pause snapshot")
 			require.Len(t, p.Events(), 1)
-			webhooktest.ReconcileUpload(t, db, constants.PauseSnapshotTableName, row.SnapshotID, terminal, p)
+			webhooktest.ReconcileUpload(t, db, constants.PauseSnapshotTableName, row.SnapshotID, terminal, p, 1)
 			readLifecycleEvent(t, p, webhook.TypePaused)
 		})
 	}
@@ -445,7 +445,7 @@ func TestPauseTimeoutHealingDoesNotPublish(t *testing.T) {
 	pausesnap.Init(db)
 	defer pausesnap.Init(nil)
 	p := lifecycleBuffer(t)
-	row := &models.PauseSnapshotRecord{SnapshotID: "snap-timeout", SandboxID: "sb", NodeID: "node", NodeIP: "127.0.0.1", InstanceType: "cubebox", Backend: "s3", Status: "FAILED", LastError: "rpc error: code = DeadlineExceeded desc = context deadline exceeded"}
+	row := &models.PauseSnapshotRecord{SnapshotID: "snap-timeout", SandboxID: "sb", NodeID: "node", NodeIP: "127.0.0.1", InstanceType: "cubebox", Backend: "jfs", Status: "FAILED", LastError: "rpc error: code = DeadlineExceeded desc = context deadline exceeded"}
 	require.NoError(t, db.Create(row).Error)
 	rec, err := pausesnap.GetBySandbox(context.Background(), "sb")
 	require.NoError(t, err)

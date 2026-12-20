@@ -92,3 +92,108 @@ impl DeviceDisk {
         opt
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn disk() -> DeviceDisk {
+        DeviceDisk {
+            id: "disk-1".into(),
+            bdf: "0000:00:06.0".into(),
+            sysfs_dev: "/sys/bus/pci/devices/0000:00:06.0".into(),
+            guest_pci: "00:06.0".into(),
+            platform: false,
+            fs_type: "ext4".into(),
+            source_dir: "/".into(),
+            need_format: false,
+            fs_quota: 0,
+            need_resize: false,
+        }
+    }
+
+    #[test]
+    fn device_disk_deserializes_annotation_with_defaults() {
+        // Cubelet serializes the annotation; missing fields must default
+        // instead of failing the whole sandbox create.
+        let d: DeviceDisk =
+            serde_json::from_str(r#"{"id":"d1","guest_pci":"00:06.0","fs_type":"ext4"}"#).unwrap();
+        assert_eq!(d.id, "d1");
+        assert_eq!(d.guest_pci, "00:06.0");
+        assert_eq!(d.fs_type, "ext4");
+        assert!(d.bdf.is_empty());
+        assert!(d.sysfs_dev.is_empty());
+        assert!(d.source_dir.is_empty());
+        assert!(!d.platform);
+        assert!(!d.need_format);
+        assert!(!d.need_resize);
+        assert_eq!(d.fs_quota, 0);
+    }
+
+    #[test]
+    fn device_deserializes_empty_json() {
+        let d: Device = serde_json::from_str("{}").unwrap();
+        assert!(d.id.is_empty());
+        assert!(d.bdf.is_empty());
+        assert!(d.sysfs_dev.is_empty());
+    }
+
+    #[test]
+    fn mount_point_lands_under_sandbox_blk_cube_dir() {
+        assert_eq!(
+            disk().get_mount_point(),
+            "/run/cube-containers/sandbox/blk-cube/00:06.0"
+        );
+    }
+
+    #[test]
+    fn guest_pci_source_defaults_to_device_root_dir() {
+        // Cubelet emits source_dir="/" for blk-cube disks: without a
+        // blk-cube-source mount option the whole device dir is the mount
+        // source (the trailing separator comes from CPath::join("/")).
+        assert_eq!(
+            disk().guest_pci_source(&None),
+            "/run/cube-containers/sandbox/blk-cube/00:06.0/"
+        );
+    }
+
+    #[test]
+    fn guest_pci_source_blk_cube_source_opt_overrides_subdir() {
+        let opts = Some(vec!["ro".to_string(), "blk-cube-source=/data".to_string()]);
+        // CPath::join strips the leading '/', so the absolute option target
+        // stays confined under the sandbox blk-cube dir instead of escaping it.
+        assert_eq!(
+            disk().guest_pci_source(&opts),
+            "/run/cube-containers/sandbox/blk-cube/00:06.0/data/"
+        );
+    }
+
+    #[test]
+    fn guest_pci_source_ignores_opts_without_source_key() {
+        let opts = Some(vec!["ro".to_string(), "quota=1024".to_string()]);
+        assert_eq!(
+            disk().guest_pci_source(&opts),
+            "/run/cube-containers/sandbox/blk-cube/00:06.0/"
+        );
+    }
+
+    #[test]
+    fn guest_pci_source_first_source_opt_wins() {
+        let opts = Some(vec![
+            "blk-cube-source=/first".to_string(),
+            "blk-cube-source=/second".to_string(),
+        ]);
+        assert_eq!(
+            disk().guest_pci_source(&opts),
+            "/run/cube-containers/sandbox/blk-cube/00:06.0/first/"
+        );
+    }
+
+    #[test]
+    fn driver_opt_reports_quota_in_mib() {
+        let mut d = disk();
+        assert!(d.driver_opt().is_empty());
+        d.fs_quota = 100 * 1024 * 1024;
+        assert_eq!(d.driver_opt(), vec!["ext4-quota=100".to_string()]);
+    }
+}

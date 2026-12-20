@@ -388,6 +388,7 @@ function resolveCreateConfig(options: CreateOptions): Config {
     options.config instanceof Config
       ? {
           apiUrl: options.config.apiUrl,
+          apiKey: options.config.apiKey,
           templateId: options.config.templateId,
           mcpTemplateId: options.config.mcpTemplateId,
           proxyNodeIp: options.config.proxyNodeIp,
@@ -1173,7 +1174,13 @@ export class Sandbox {
    * successful siblings are killed and the first error is re-thrown.
    */
   async clone(n = 1, options: { concurrency?: number } = {}): Promise<Sandbox[]> {
+    if (!Number.isSafeInteger(n) || n < 1) {
+      throw new RangeError(`n must be a positive integer, got ${n}`);
+    }
     const concurrency = options.concurrency ?? 1;
+    if (!Number.isSafeInteger(concurrency) || concurrency < 1) {
+      throw new RangeError(`concurrency must be a positive integer, got ${concurrency}`);
+    }
     const snapshot = await this.createSnapshot();
     const snapId = snapshot.snapshotId;
     const cfg = this.config;

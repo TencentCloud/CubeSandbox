@@ -8,7 +8,7 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 OUT="${TMP_DIR}/host/output"
 BIN="${TMP_DIR}/bin"
 mkdir -p "${OUT}" "${BIN}"
-version=6.6.117-45.16.cubesandbox.oc9
+version=6.6.117-45.20.cubesandbox.oc9
 for package in kernel kernel-core kernel-modules kernel-devel kernel-headers; do
     : > "${OUT}/${package}-${version}.x86_64.rpm"
 done
@@ -61,7 +61,7 @@ fi
 
 rm -rf "${OUT}"
 mkdir -p "${OUT}"
-el9=6.6.117-45.16.cubesandbox.el9
+el9=6.6.117-45.20.cubesandbox.el9
 for package in kernel kernel-core kernel-modules kernel-devel kernel-headers; do
     : > "${OUT}/${package}-${el9}.x86_64.rpm"
 done

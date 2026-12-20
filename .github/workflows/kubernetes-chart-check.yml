@@ -80,29 +80,37 @@ jobs:
           )
           for backend in loki elasticsearch; do
             helm lint "${chart}" "${common[@]}" \
+              --set observability.logs.enabled=true \
               --set "observability.logs.backend=${backend}"
             helm template "observability-${backend}" "${chart}" "${common[@]}" \
+              --set observability.logs.enabled=true \
               --set "observability.logs.backend=${backend}" \
               -s templates/observability.yaml >/dev/null
           done
           helm template observability-external-loki "${chart}" "${common[@]}" \
             --set observability.backend.enabled=false \
             --set observability.metrics.otlpEndpoint=http://prometheus.example/api/v1/otlp \
+            --set observability.logs.enabled=true \
             --set observability.logs.backend=loki \
             --set observability.logs.otlpEndpoint=http://loki.example/otlp \
             -s templates/observability.yaml >/dev/null
           helm template observability-external-es "${chart}" "${common[@]}" \
             --set observability.backend.enabled=false \
             --set observability.metrics.remoteWriteUrl=http://prometheus.example/api/v1/write \
+            --set observability.logs.enabled=true \
             --set observability.logs.backend=elasticsearch \
             --set observability.logs.esEndpoint=http://elasticsearch.example:9200 \
             -s templates/observability.yaml >/dev/null
           helm template observability-metrics-only "${chart}" "${common[@]}" \
-            --set observability.logs.enabled=false \
+            -s templates/observability.yaml >/dev/null
+          helm template observability-traces "${chart}" "${common[@]}" \
+            --set observability.traces.enabled=true \
+            --set observability.traces.guest.enabled=true \
             -s templates/observability.yaml >/dev/null
           auth_render="$(mktemp)"
           trap 'rm -f "${auth_render}"' EXIT
           helm template observability-auth "${chart}" "${common[@]}" \
+            --set observability.logs.enabled=true \
             --set observability.logs.backend=loki \
             --set observability.metrics.auth.existingSecret=observability-auth \
             --set observability.metrics.auth.tenantIdKey=metrics-tenant \
@@ -114,16 +122,19 @@ jobs:
           grep -q 'CUBE_LOGS_AUTHORIZATION' "${auth_render}"
           grep -q 'checksum/grafana-admin-secret' "${auth_render}"
           helm template observability-ephemeral "${chart}" "${common[@]}" \
+            --set observability.logs.enabled=true \
             --set observability.backend.prometheus.persistence.enabled=false \
             --set observability.backend.loki.persistence.enabled=false \
             --set observability.backend.grafana.persistence.enabled=false \
             -s templates/observability.yaml >/dev/null
           helm template observability-existing-claims "${chart}" "${common[@]}" \
+            --set observability.logs.enabled=true \
             --set observability.backend.prometheus.persistence.existingClaim=prometheus-data \
             --set observability.backend.loki.persistence.existingClaim=loki-data \
             --set observability.backend.grafana.persistence.existingClaim=grafana-data \
             -s templates/observability.yaml >/dev/null
           if helm template observability-invalid "${chart}" "${common[@]}" \
+            --set observability.logs.enabled=true \
             --set observability.logs.backend=loki \
             --set observability.logs.esEndpoint=http://elasticsearch.example:9200 \
             -s templates/observability.yaml >/dev/null 2>&1; then
@@ -137,13 +148,19 @@ jobs:
           for dashboard in deploy/kubernetes/chart/files/cube-observability/grafana/dashboards/*.json; do
             python3 -m json.tool "${dashboard}" >/dev/null
           done
-          for dashboard in cubesandbox-cluster.json cubesandbox-node.json cubesandbox-sandbox.json cubesandbox-components.json cubesandbox-network.json cubesandbox-logs.json cubesandbox-logs-elasticsearch.json; do
+          for dashboard in cubesandbox-cluster.json cubesandbox-node.json cubesandbox-sandbox.json cubesandbox-components.json cubesandbox-network.json cubesandbox-traces.json cubesandbox-logs.json cubesandbox-logs-elasticsearch.json; do
             cmp \
               "CubeObservability/grafana/dashboards/${dashboard}" \
               "deploy/kubernetes/chart/files/cube-observability/grafana/dashboards/${dashboard}"
           done
           python3 CubeObservability/grafana/generate_dashboards.py --check
           python3 CubeObservability/grafana/test_dashboards.py
+          python3 CubeObservability/prometheus/test_alerts.py
+          docker run --rm --entrypoint promtool -v "${PWD}:/work:ro" \
+            prom/prometheus:v3.13.4 check rules /work/CubeObservability/prometheus/alerts.yml
+      - name: Run observability chart guards
+        shell: bash
+        run: bash deploy/kubernetes/chart/scripts/test-observability-guards.sh
       - name: Validate Helm Collector configs
         shell: bash
         run: |
@@ -152,6 +169,7 @@ jobs:
           trap 'rm -rf "${tmp}"' EXIT
           common=(
             --set observability.enabled=true
+            --set observability.logs.enabled=true
             --set observability.logs.components.enabled=true
             --set-string mysql.password=test
             --set-string mysql.rootPassword=test
@@ -169,6 +187,11 @@ jobs:
             --set observability.logs.otlpEndpoint=http://loki.example/otlp \
             --set observability.metrics.auth.existingSecret=ci-auth \
             --set observability.logs.auth.existingSecret=ci-auth > "${tmp}/external-rendered.yaml"
+          helm template validate-traces deploy/kubernetes/chart "${common[@]}" \
+            --set observability.traces.enabled=true \
+            --set observability.traces.guest.enabled=true > "${tmp}/traces-rendered.yaml"
+          helm template validate-console-false deploy/kubernetes/chart "${common[@]}" \
+            --set controlPlane.logs.console.enabled=false > "${tmp}/console-false-rendered.yaml"
           python3 -m venv "${tmp}/venv"
           "${tmp}/venv/bin/python" -m pip install PyYAML
           "${tmp}/venv/bin/python" - "${tmp}" <<'PY'
@@ -178,7 +201,7 @@ jobs:
           import yaml
 
           root = Path(sys.argv[1])
-          for scenario in ("loki", "elasticsearch", "external"):
+          for scenario in ("loki", "elasticsearch", "external", "traces", "console-false"):
               manifests = (root / f"{scenario}-rendered.yaml").read_text()
               config_maps = [doc.get("data", {}) for doc in yaml.safe_load_all(manifests)
                              if doc and doc["kind"] == "ConfigMap"]
@@ -194,6 +217,7 @@ jobs:
             docker run --rm \
               -e CUBE_NODE_NAME=ci-node \
               -e POD_IP=127.0.0.1 \
+              -e CUBE_HOST_IP=127.0.0.1 \
               -e CUBE_METRICS_AUTHORIZATION="Bearer ci-metrics-token" \
               -e CUBE_LOGS_AUTHORIZATION="Bearer ci-logs-token" \
               -v "${tmp}:/work:ro" \
@@ -209,7 +233,6 @@ jobs:
           sh -n deploy/kubernetes/images/scripts/pvm-host-bootstrap.sh
           sh -n deploy/kubernetes/images/scripts/wait-node-prep.sh
           sh -n deploy/kubernetes/chart/files/cube-proxy/cube-proxy-entrypoint.sh
-          bash -n deploy/kubernetes/images/scripts/cube-s3lvol-entrypoint.sh
           bash -n deploy/kubernetes/chart/files/cube-node-hostnet-preflight.sh
           bash -n deploy/kubernetes/chart/files/artifact-store-preflight.sh
           bash -n deploy/kubernetes/chart/files/cubevs-cidr-preflight.sh

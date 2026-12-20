@@ -51,6 +51,9 @@ GUEST_MEMORY = "cubesandbox_guest_workload_memory_current_bytes"
 GUEST_EPOCH = "cubesandbox_guest_workload_metrics_epoch"
 GUEST_EPOCH_START = "cubesandbox_guest_workload_metrics_epoch_start_time_seconds"
 HOST_CPU = "cubesandbox_host_sandbox_cpu_usage_seconds_total"
+HOST_MEMORY = "cubesandbox_host_sandbox_memory_current_bytes"
+HOST_MEMORY_ANON = "cubesandbox_host_sandbox_memory_anon_bytes"
+HOST_MEMORY_FILE = "cubesandbox_host_sandbox_memory_file_bytes"
 
 
 def parse_args() -> argparse.Namespace:
@@ -145,6 +148,30 @@ def snapshot(metrics_url: str, sandbox_id: str, *, require_guest: bool) -> dict[
 
 def no_series(metrics_url: str, sandbox_id: str) -> bool | None:
     return True if not scrape(metrics_url, sandbox_id) else None
+
+
+def assert_host_memory_split(values: dict[str, float], *, stage: str) -> None:
+    """Validate the host memory decomposition exported by host_sandbox.
+
+    The sampler reads memory.current and memory.stat at slightly different
+    instants, so allow a small skew. Kernel memory is not exported, therefore
+    anon + file must not exceed current beyond that skew.
+    """
+    missing = [name for name in (HOST_MEMORY, HOST_MEMORY_ANON, HOST_MEMORY_FILE) if name not in values]
+    if missing:
+        raise AssertionError(f"{stage}: missing host memory series: {', '.join(missing)}")
+    current = values[HOST_MEMORY]
+    anon = values[HOST_MEMORY_ANON]
+    file_bytes = values[HOST_MEMORY_FILE]
+    slack = current * 0.05 + 64 * 1024 * 1024
+    if anon > current + slack:
+        raise AssertionError(f"{stage}: anon {anon} exceeds current {current}")
+    if file_bytes > current + slack:
+        raise AssertionError(f"{stage}: file {file_bytes} exceeds current {current}")
+    if anon + file_bytes > current + slack:
+        raise AssertionError(
+            f"{stage}: anon + file {anon + file_bytes} exceeds current {current} beyond sampler skew"
+        )
 
 
 def run_workload(sandbox: Sandbox, code: str, *, timeout: float = 60.0) -> None:
@@ -263,7 +290,13 @@ def main() -> int:
             lambda: snapshot(args.metrics_url, sandbox_id, require_guest=require_guest),
         )
         assert isinstance(initial, dict)
+        assert_host_memory_split(initial, stage="initial")
         result["samples"]["initial"] = initial
+        result["host_memory_split_initial"] = {
+            "current": initial[HOST_MEMORY],
+            "anon": initial[HOST_MEMORY_ANON],
+            "file": initial[HOST_MEMORY_FILE],
+        }
 
         if args.mode == "capability-unavailable":
             result["capability_fail_closed"] = {
@@ -327,6 +360,7 @@ def main() -> int:
             )
             future.result()
         assert isinstance(during_memory, dict)
+        assert_host_memory_split(during_memory, stage="during_memory")
         result["samples"]["during_memory"] = during_memory
 
         log("creating snapshot, advancing CPU, and rolling back")
@@ -356,6 +390,7 @@ def main() -> int:
             ),
         )
         assert isinstance(after_rollback, dict)
+        assert_host_memory_split(after_rollback, stage="after_rollback")
         sandbox = wait_for_data_plane(sandbox_id, config, args.poll_timeout)
         if after_rollback[HOST_CPU] < initial_host_cpu:
             raise AssertionError("host_sandbox CPU counter regressed across rollback")
@@ -396,6 +431,7 @@ def main() -> int:
             lambda: snapshot(args.metrics_url, sandbox_id, require_guest=True),
         )
         assert isinstance(after_resume, dict)
+        assert_host_memory_split(after_resume, stage="after_resume")
         if after_resume[GUEST_EPOCH_START] <= after_rollback[GUEST_EPOCH_START]:
             raise AssertionError(
                 "pause/resume did not start a new guest metrics epoch: "

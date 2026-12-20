@@ -62,7 +62,6 @@ flowchart TB
       WAIT["init: wait-node-prep (exits when ready)"]
       RUN["cubelet + embedded network runtime"]
       EG["cube-egress + cube-egress-net"]
-      S3L["optional cube-s3lvol"]
     end
   end
 
@@ -177,8 +176,7 @@ Outside Helm, use CubeOps YAML `s3.addressing_style` or env
 `CUBE_S3_ADDRESSING_STYLE` in both CubeMaster and CubeTemplateCenter. The legacy
 `CUBE_OPS_S3_PATH_STYLE` / `CUBE_S3_USE_PATH_STYLE` variables remain supported.
 These options configure component packages and template artifacts. The S3
-Volume plugin (`volumeS3.*`) and S3lvol/SPDK (`cubeS3lvol.s3.*`) use separate
-settings.
+Volume plugin (`volumeS3.*`) uses separate settings.
 
 ### 2.3 Compute plane: StatefulSets, node preparation, and optional storage
 
@@ -208,7 +206,6 @@ Deployments; MySQL/Redis/MinIO continue to use native StatefulSets.
 | `wait-node-prep` (init) | `images.waitNodePrep` | Read-only hostPath `node-prep-ready` self-describing fingerprint; exits when matched so run containers can start |
 | `cubelet` | `images.cubelet` | Starts after self-stage; includes embedded network runtime and CubeVS tools |
 | `cube-egress` / `cube-egress-net` | matching images | Transparent egress proxy and host TPROXY rules |
-| `cube-s3lvol` | `images.cubeS3lvol` | Optional (Deprecated); SPDK NVMe/TCP target for S3 CoW / cross-node migration |
 
 **Container names / volumeMount / securityContext / imagePullPolicy changes also recreate**.
 
@@ -377,7 +374,6 @@ Probe conventions:
 - After network-agent was embedded into Cubelet, node readiness / `NotReady` no longer probes a standalone network daemon. Runtime network degradation (for example TAP pool exhaustion or sustained CubeEgress push failures) is surfaced on create/release paths and local diagnostics instead of flipping the node to NotReady. Monitor create failure rates, TAP pool state (`cubecli container taps` / loopback `GET /v1/network/taps`), and CubeEgress health rather than relying on node Ready alone.
 - `cube-egress`: `127.0.0.1:9091/admin/v1/health` (default; `cubeEgress.adminPort`).
 - `cube-egress-net`: `cube-dev`, ip rule, table 100, mangle `TRANSPROXY`.
-- `cube-s3lvol` (when enabled): startup and readiness probe the Unix socket `/var/run/s3lvol/s3lvol.sock` plus a light `s3lvol_rpc.py` RPC. There is no liveness probe — the entrypoint exits when the target dies so kubelet restarts the container.
 
 ### 4.4 Registration and acceptance checkpoints
 
@@ -483,11 +479,11 @@ Does not install built-in Master / API / MySQL / Redis / MinIO / WebUI; by defau
 | `bootstrap.pvmHostKernel.enabled` | `true` | host kernel bootstrap (may reboot nodes) |
 | `bootstrap.pvmHostKernel.startupGate.enabled` | `true` | Hard NoSchedule node taint gate when PVM is not ready |
 | `bootstrap.pvmHostKernel.bootArgs` | `nopti pti=off` | Current `kvm_pvm` does not support host KPTI |
+| `bootstrap.pvmHostKernel.package.installDevPackages` | `false` | Install host kernel dev packages (`kernel-devel`/`kernel-headers`); only for out-of-tree modules |
 | `bootstrap.nodeInit.*` | several | Preflight, XFS, KVM, CIDR |
 | `mysql.host` / `redis.host` | `""` | Non-empty → use third-party |
 | `volumeS3.endpoint` / `existingSecret` | `""` | S3 config source: auto-filled from the built-in MinIO when both are empty and `minio.enabled=true`; setting either explicitly requires `minio.enabled=false` (pick one, mutually exclusive) |
 | `cubeProxy.enabled` / `ingress.enabled` | `true` | Proxy / Ingress |
-| `cubeS3lvol.enabled` | `false` | (Deprecated) Big Pod s3lvol sidecar (recreates the Pod; ~2 CPU / 23 GiB / 512 GiB sparse WAL, including the default 1 GiB RAM cache and 4 GiB host-tmpfs write-back ring) |
 | `cubeJuiceFS.enabled` | `false` | Shared JuiceFS CoW backend; adds a dedicated metadata Redis, format Job, and per-node FUSE mount StatefulSet |
 | `cubeJuiceFS.lifecycleChangeAck` | `false` | Drain compute nodes first, then set temporarily for the upgrade that enables or disables JuiceFS |
 | `cubeCubestor.enabled` | `true` | Cubestor layered cross-node CoW backend; adds a dedicated metadata Redis, format Job, and per-node `cube-cubestor` StatefulSet |
@@ -499,7 +495,7 @@ Does not install built-in Master / API / MySQL / Redis / MinIO / WebUI; by defau
 
 | Test Pod | Coverage |
 | --- | --- |
-| `<release>-health-test` | Master / Ops / API / node registration / WebUI / Proxy / workload Ready / Egress presence / s3lvol presence when enabled |
+| `<release>-health-test` | Master / Ops / API / node registration / WebUI / Proxy / workload Ready / Egress presence |
 | `<release>-mysql-test` / `redis-test` | Built-in dependency connectivity |
 | `<release>-dns-test` | `cube.app` / wildcard → Proxy Service |
 | `<release>-node-image-test` | Runtime tools and assets inside the image |

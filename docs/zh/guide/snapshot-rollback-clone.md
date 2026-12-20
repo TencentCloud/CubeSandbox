@@ -157,7 +157,7 @@ items, _ = Sandbox.list_snapshots(sandbox_id=sb.sandbox_id)
 
 `list_snapshots()` 返回 `(list[SnapshotInfo], next_token)`，将 `next_token` 传回可获取后续页；为 `None` 时表示没有更多页。
 
-使用 REST API 时，可通过 `GET /snapshots?backend=xfs` 在分页前筛选后端。可选值为 `xfs`、`cubestor`、`jfs` 和 `s3`（已弃用）。未记录后端的历史快照按 `xfs` 匹配。留空表示不筛选；未知值返回 HTTP 400。
+使用 REST API 时，可通过 `GET /snapshots?backend=xfs` 在分页前筛选后端。可选值为 `xfs`、`jfs` 和 `cubestor`。未记录后端的历史快照按 `xfs` 匹配。留空表示不筛选。不支持的值返回 HTTP 400。
 
 获取下一页时，保持筛选条件不变，将响应头 `x-next-token` 的值作为 `nextToken` 传回。
 

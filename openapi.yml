@@ -802,7 +802,7 @@ paths:
       - name: backend
         in: query
         description: |-
-          Filter by CoW backend (xfs | cubestor | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
+          Filter by CoW backend (xfs | jfs | cubestor).
           Blank means no filter. Historical snapshots without a backend match xfs.
           Aliases: cow, cubecow, reflink and xfscow match xfs; juicefs matches jfs.
           Filtering happens before pagination. Keep the same backend when following nextToken.
@@ -1219,9 +1219,56 @@ paths:
         required: true
         schema:
           type: string
+      - name: since
+        in: query
+        description: Exclusive event cursor
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+      - name: limit
+        in: query
+        description: Page size, 1 to 500
+        required: false
+        schema:
+          type: integer
+          format: int32
+          minimum: 0
+      - name: offset
+        in: query
+        description: Initial offset, mutually exclusive with since
+        required: false
+        schema:
+          type: integer
+          format: int32
+          minimum: 0
+      - name: component
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: node
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: level
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: follow
+        in: query
+        description: 1 streams pages as server-sent events for up to 2 minutes
+        required: false
+        schema:
+          type: integer
+          format: int32
+          minimum: 0
       responses:
         '200':
-          description: Build logs (JSON)
+          description: Build logs (JSON or SSE)
         '404':
           description: Build not found
           content:
@@ -1958,7 +2005,7 @@ components:
           - 'null'
           description: |-
             Compatibility field. Snapshots use the sandbox's stored CoW backend
-            (xfs | cubestor | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
+            (xfs | jfs | cubestor).
         keepMemory:
           type:
           - boolean
@@ -2025,7 +2072,7 @@ components:
           - string
           - 'null'
           description: |-
-            CoW backend for this template and its sandboxes/snapshots ("xfs" | "cubestor" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs").
+            CoW backend for this template and its sandboxes/snapshots ("xfs" | "jfs" | "cubestor").
             Omitted keeps the historical xfs path; normalized/validated by CubeMaster.
         command:
           type:
@@ -2076,6 +2123,16 @@ components:
             format: int32
             minimum: 0
           description: Ports the container listens on.
+        hosts:
+          type:
+          - array
+          - 'null'
+          items:
+            $ref: '#/components/schemas/TemplateHost'
+          description: |-
+            Extra /etc/hosts entries for sandboxes created from this template.
+            Each entry is an address plus the names that resolve to it. Cubelet
+            writes them at start; they are not stored in the rootfs image.
         image:
           type: string
           description: Container image reference, e.g. `registry.example.com/code:latest`.
@@ -2483,7 +2540,7 @@ components:
           type:
           - string
           - 'null'
-          description: CoW storage backend (xfs | cubestor | jfs | s3). Omitted when unreported.
+          description: CoW storage backend (xfs | jfs | cubestor). Omitted when unreported.
         clientID:
           type: string
         cpuCount:
@@ -2671,7 +2728,7 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Omitted = inherit from the template, else xfs.
+          description: CoW backend (xfs | jfs | cubestor). Omitted = inherit from the template, else xfs.
         cpu:
           type:
           - integer
@@ -3088,7 +3145,7 @@ components:
           description: |-
             Compatibility field. Rollback uses the snapshot's stored CoW backend,
             falling back to the saved sandbox spec if the snapshot has none
-            (xfs | cubestor | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
+            (xfs | jfs | cubestor).
         snapshotID:
           type: string
     RollbackResponse:
@@ -3184,7 +3241,7 @@ components:
           type:
           - string
           - 'null'
-          description: CoW storage backend (xfs | cubestor | jfs | s3). Omitted when unreported.
+          description: CoW storage backend (xfs | jfs | cubestor). Omitted when unreported.
         clientID:
           type: string
         configuredQos:
@@ -3525,7 +3582,7 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend that produced this snapshot (xfs | cubestor | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
+          description: CoW backend that produced this snapshot (xfs | jfs | cubestor).
         expiresAt:
           type:
           - string
@@ -3558,7 +3615,7 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend that produced this snapshot (xfs | cubestor | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0).
+          description: CoW backend that produced this snapshot (xfs | jfs | cubestor).
         createdAt:
           type:
           - string
@@ -3645,6 +3702,8 @@ components:
       properties:
         buildID:
           type: string
+        diagnostics:
+          type: object
         message:
           type: string
         progress:
@@ -3779,6 +3838,21 @@ components:
           type:
           - string
           - 'null'
+    TemplateHost:
+      type: object
+      description: One extra /etc/hosts entry supplied when creating a template.
+      required:
+      - ip
+      - hostnames
+      properties:
+        hostnames:
+          type: array
+          items:
+            type: string
+          description: Names that resolve to `ip`.
+        ip:
+          type: string
+          description: Address written into /etc/hosts.
     TemplateLifecycle:
       type: object
       properties:

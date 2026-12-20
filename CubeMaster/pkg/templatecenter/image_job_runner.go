@@ -18,8 +18,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 )
 
 // distributionFailure decides whether a distribution outcome is terminal, and
@@ -86,13 +84,12 @@ func finishTemplateImageJobAfterArtifact(
 		"template_id": req.TemplateID,
 		"artifact_id": artifact.ArtifactID,
 	})
-	ctx, completeSpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateImageComplete,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrJobID, jobID),
-			attribute.String(telemetry.AttrTemplateID, req.TemplateID),
-			attribute.String(telemetry.AttrArtifactID, artifact.ArtifactID),
-		))
-	defer func() { telemetry.End(completeSpan, err) }()
+	ctx, endComplete := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateImageComplete,
+		telemetry.Str(telemetry.AttrJobID, jobID),
+		telemetry.Str(telemetry.AttrTemplateID, req.TemplateID),
+		telemetry.Str(telemetry.AttrArtifactID, artifact.ArtifactID),
+	)
+	defer func() { endComplete(err) }()
 
 	readyTargets, expected, ready, failed, distErr := distributeRootfsArtifact(ctx, req, generatedReq, artifact, req.TemplateID, jobID)
 	// Logged at Info even on success: before this, the only way to tell a
@@ -101,7 +98,7 @@ func finishTemplateImageJobAfterArtifact(
 	// pipeline silently not executing at all.
 	logger.Infof("distribute artifact: expected=%d ready=%d failed=%d err=%v",
 		expected, ready, failed, distErr)
-	if err := updateTemplateImageJob(ctx, jobID, map[string]any{
+	if updated, err := transitionTemplateImageJob(ctx, jobID, JobStatusRunning, map[string]any{
 		"phase":               JobPhaseCreatingTemplate,
 		"progress":            85,
 		"expected_node_count": expected,
@@ -110,6 +107,8 @@ func finishTemplateImageJobAfterArtifact(
 		"error_message":       errorString(distErr),
 	}); err != nil {
 		logger.Errorf("update distribution status fail: %v", err)
+	} else if !updated {
+		logger.Warnf("template job is already terminal, distribution status update skipped: job_id=%s", jobID)
 	}
 	// Zero ready nodes is terminal, whatever the reason.
 	if failErr := distributionFailure(expected, ready, distErr); failErr != nil {
@@ -119,8 +118,8 @@ func finishTemplateImageJobAfterArtifact(
 		// per-node error messages recorded during distribution do not survive
 		// it; the job row is the only place the reason can still be read
 		// afterwards, and it must be written even if cleanup then fails.
-		if err := updateTemplateImageJob(ctx, jobID, map[string]any{
-			"status":        JobStatusFailed,
+		// The write is conditional and publishes build.failed when it lands.
+		if _, err := failTemplateImageJob(ctx, jobID, map[string]any{
 			"phase":         JobPhaseDistributing,
 			"progress":      100,
 			"error_message": failErr.Error(),
@@ -136,12 +135,13 @@ func finishTemplateImageJobAfterArtifact(
 	}
 	jobRecord, err := getTemplateImageJobRecordByID(ctx, jobID)
 	if err != nil {
-		_ = updateTemplateImageJob(ctx, jobID, map[string]any{
-			"status":        JobStatusFailed,
+		if _, writeErr := failTemplateImageJob(ctx, jobID, map[string]any{
 			"phase":         JobPhaseCreatingTemplate,
 			"progress":      100,
 			"error_message": fmt.Sprintf("load template image job before replica creation: %v", err),
-		})
+		}); writeErr != nil {
+			logger.Errorf("record job failure on job fail: %v", writeErr)
+		}
 		return err
 	}
 	if jobRecord.Operation == JobOperationRedo {
@@ -150,21 +150,21 @@ func finishTemplateImageJobAfterArtifact(
 			listErr = prepareRedoTemplateReplicas(ctx, req.TemplateID, generatedReq.InstanceType, existingReplicas, readyTargets, storageBackendFromCreate(generatedReq))
 		}
 		if listErr != nil {
-			_ = updateTemplateImageJob(ctx, jobID, map[string]any{
-				"status":          JobStatusFailed,
+			if _, writeErr := failTemplateImageJob(ctx, jobID, map[string]any{
 				"phase":           JobPhaseCreatingTemplate,
 				"progress":        100,
 				"template_status": StatusFailed,
 				"error_message":   listErr.Error(),
-			})
+			}); writeErr != nil {
+				logger.Errorf("record job failure on job fail: %v", writeErr)
+			}
 			return listErr
 		}
 	}
-	registryCtx, registrySpan := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateRegistry,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrJobID, jobID),
-			attribute.String(telemetry.AttrTemplateID, req.TemplateID),
-		))
+	registryCtx, endRegistry := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateRegistry,
+		telemetry.Str(telemetry.AttrJobID, jobID),
+		telemetry.Str(telemetry.AttrTemplateID, req.TemplateID),
+	)
 	var info *TemplateInfo
 	storedReq, registryErr := normalizeStoredTemplateRequest(generatedReq, true)
 	if registryErr == nil {
@@ -172,51 +172,67 @@ func finishTemplateImageJobAfterArtifact(
 			StorageBackend: req.Backend,
 		})
 	}
-	telemetry.End(registrySpan, registryErr)
+	endRegistry(registryErr)
 	if registryErr != nil {
 		err = registryErr
-		_ = updateTemplateImageJob(ctx, jobID, map[string]any{
-			"status":          JobStatusFailed,
+		if _, writeErr := failTemplateImageJob(ctx, jobID, map[string]any{
 			"phase":           JobPhaseCreatingTemplate,
 			"progress":        100,
 			"template_status": StatusFailed,
 			"error_message":   registryErr.Error(),
-		})
+		}); writeErr != nil {
+			logger.Errorf("record job failure on job fail: %v", writeErr)
+		}
 		return err
 	}
 
 	logger.Infof("template definition written; creating replicas on %d node(s)", len(readyTargets))
 	replicas, persistErr := createTemplateReplicasOnNodes(ctx, req.TemplateID, generatedReq, readyTargets, replicaRunOptions{
+		TrackBuild: true,
 		ArtifactID: artifact.ArtifactID,
 		JobID:      jobID,
 	})
 	claimWarning := ""
-	var finalizeSpan trace.Span
+	endFinalize := func(error) {}
 	finalizeCtx := ctx
 	if persistErr != nil {
 		err = persistErr
 	} else {
-		finalizeCtx, finalizeSpan = telemetry.StartIfTraced(ctx, telemetry.SpanTemplateFinalize,
-			trace.WithAttributes(
-				attribute.String(telemetry.AttrJobID, jobID),
-				attribute.String(telemetry.AttrTemplateID, req.TemplateID),
-			))
+		finalizeCtx, endFinalize = telemetry.StageIfTraced(ctx, telemetry.SpanTemplateFinalize,
+			telemetry.Str(telemetry.AttrJobID, jobID),
+			telemetry.Str(telemetry.AttrTemplateID, req.TemplateID),
+		)
 		info, claimWarning, err = finalizeTemplateReplicas(finalizeCtx, req.TemplateID, jobID, generatedReq.InstanceType, constants.GetAppSnapshotVersion(generatedReq.Annotations), replicas)
 	}
 	if err != nil {
-		telemetry.End(finalizeSpan, err)
+		endFinalize(err)
 		if builtFreshArtifact {
 			if cleanupErr := cleanupFailedRootfsArtifact(ctx, artifact, req.InstanceType, req.TemplateID); cleanupErr != nil {
 				logger.Errorf("cleanup fresh rootfs artifact after create template error fail: %v", cleanupErr)
 			}
 		}
-		_ = updateTemplateImageJob(ctx, jobID, map[string]any{
-			"status":          JobStatusFailed,
+		failure := map[string]any{
 			"phase":           JobPhaseCreatingTemplate,
 			"progress":        100,
 			"template_status": StatusFailed,
 			"error_message":   err.Error(),
-		})
+		}
+		var step string
+		switch {
+		case persistErr != nil:
+			step = "PersistReplica"
+		case info == nil:
+			step = "FinalizeTemplate"
+		default:
+			// A non-nil result with an error means all replicas failed.
+			step = "AppSnapshot"
+		}
+		failed, writeErr := completeReplicaJobTransition(ctx, jobID, replicas, step, JobStatusFailed, failure)
+		if writeErr != nil {
+			logger.Errorf("record template failure on job fail: %v", writeErr)
+		} else if failed {
+			PublishTemplateBuildFailedForJob(ctx, jobID)
+		}
 		return err
 	}
 	resultPayload, _ := json.Marshal(info)
@@ -236,8 +252,7 @@ func finishTemplateImageJobAfterArtifact(
 	if errorMessage == "" && claimWarning != "" {
 		errorMessage = claimWarning
 	}
-	writeErr := updateTemplateImageJob(finalizeCtx, jobID, map[string]any{
-		"status":          jobStatus,
+	transitioned, writeErr := completeSnapshotJobTransition(finalizeCtx, jobID, jobStatus, replicas, map[string]any{
 		"phase":           jobPhase,
 		"progress":        100,
 		"template_status": info.Status,
@@ -248,8 +263,19 @@ func finishTemplateImageJobAfterArtifact(
 	if spanErr == nil && info.Status == StatusFailed {
 		spanErr = errors.New("template status failed")
 	}
-	telemetry.End(finalizeSpan, spanErr)
+	endFinalize(spanErr)
+	if writeErr != nil {
+		// The terminal write did not land: the row is still active and the
+		// caller must not announce a state it never persisted.
+		return fmt.Errorf("record template job terminal status: %w", writeErr)
+	}
+	if !transitioned {
+		// A concurrent terminal writer (force delete) already ended this job;
+		// its outcome, not this one, is what the row and subscribers see.
+		return fmt.Errorf("template job %s is already terminal", jobID)
+	}
 	if jobStatus == JobStatusFailed {
+		PublishTemplateBuildFailedForJob(ctx, jobID)
 		return fmt.Errorf("template creation failed: %s", errorMessage)
 	}
 	return nil

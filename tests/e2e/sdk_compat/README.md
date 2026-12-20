@@ -115,6 +115,21 @@ requests hit the proxy via `CUBE_PROXY_NODE_IP=127.0.0.1`). Override the image
 with `SDK_E2E_MASK_HOST_TEMPLATE_IMAGE` or `CUBE_TEMPLATE_E2E_IMAGE` if needed.
 The suite still requires a ready `CUBE_TEMPLATE_ID` for preflight.
 
+### Network policy prerequisites
+
+- For domain tests, the guest must reach its resolver on TCP/UDP 53 even
+  under default deny. Both default and custom IPv4 resolvers get sandbox
+  exceptions for both protocols, subject to global policy.
+- Choose probe destinations (including resolved IPs) outside node-local
+  `operator_allow_out` and any enabled `global_deny_out` ranges so node policy
+  does not override the expected sandbox verdict. Enabled `global_deny_out`
+  overrides sandbox allows, and `operator_allow_out` overrides sandbox denies.
+- IP protocol isolation tests bind TCP and UDP to the same ephemeral port
+  on the test host, independent of DNS grants. Set `SDK_E2E_NODE_IP` to a
+  local address if the default route's source address is unsuitable. Allow
+  ephemeral ports and ICMP echo from the control sandbox. The tests verify
+  connectivity before creating a restricted sandbox and never change global policy.
+
 ## Quick Start
 
 ```bash
@@ -493,6 +508,9 @@ Optional:
   `SDK_E2E_VOLUME_PLUGIN_BIN` (default
   `/usr/local/services/cubetoolbox/Cubelet/plugin/cube-volume-s3`) and
   `SDK_E2E_VOLUME_BASE_DIR` (default `/data/cube-shared/volume`).
+  If Cubelet's `state` directory differs from `/data/cubelet/state`, set
+  `SDK_E2E_CUBELET_STATE_DIR` to match it. The simulated reboot temporarily
+  overlays its `.boot_id` in Cubelet's mount namespace to preserve live tasks.
 - `SDK_E2E_RESTART_POLICY_WAIT`: seconds to wait for one restart-status
   transition. Defaults to `300`.
 

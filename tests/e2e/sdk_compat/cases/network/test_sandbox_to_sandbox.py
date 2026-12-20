@@ -408,8 +408,7 @@ def test_cubeproxy_host_routing_between_sandboxes(
     if not s2s_expose_template_id:
         pytest.skip("CubeProxy cases require a CubeSandbox template build")
     proxy_ip = _proxy_node_ip(sdk_e2e_config)
-    # The proxy node IP may fall inside the built-in always-denied private
-    # ranges, so make this test independent of the deployment's address space.
+    # A sandbox grant cannot override an enabled global deny for the proxy.
     sandbox_a = _create_sandbox(
         sdk_backend,
         sdk_e2e_config,
@@ -522,8 +521,7 @@ def test_host_port_mapping_between_sandboxes(
         endpoint = _wait_host_port_endpoint(sandbox_b, sdk_e2e_config)
         node_ip = endpoint.split(":")[0]
 
-        # The node IP may fall inside the built-in always-denied private
-        # ranges; an explicit allow_out keeps the case environment-independent.
+        # The global policy must leave this target to the sandbox policy.
         sandbox_a = _create_sandbox(
             sdk_backend,
             sdk_e2e_config,

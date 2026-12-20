@@ -10,8 +10,8 @@ other test running on the node.
 - Cubelet restart: the holders of a shared volume must survive the restart, so
   removing one sandbox does not unmount the volume under the other.
 - Host reboot: the reboot is simulated without restarting the machine. A fake
-  ``boot_id`` is bind-mounted over ``/proc/sys/kernel/random/boot_id`` in the
-  Cubelet mount namespace, Cubelet is restarted so it reads the fake value, and
+  ``boot_id`` is bind-mounted over both the kernel boot ID and Cubelet's task
+  state marker in its mount namespace. Cubelet reads the new ID on restart, and
   the plugin mount is removed, as a reboot would. The next attach must ask the
   plugin to mount again (``--ref-count 0``) and must not add a second node
   reference in CubeMaster. The ref-count the plugin receives is recorded by a
@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import time
 import uuid
+from contextlib import ExitStack
 
 import pytest
 from adapters import create_adapter_with_capacity_retry
@@ -54,6 +55,9 @@ PLUGIN_BIN = os.environ.get(
 )
 VOLUME_BASE_DIR = os.environ.get("SDK_E2E_VOLUME_BASE_DIR", "/data/cube-shared/volume")
 BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
+STATE_BOOT_ID_PATH = os.path.join(
+    os.environ.get("SDK_E2E_CUBELET_STATE_DIR", "/data/cubelet/state"), ".boot_id"
+)
 
 
 @pytest.fixture
@@ -136,15 +140,20 @@ class Node:
 
         wait_until(_ready, timeout=120, interval=2, description=f"{CUBELET_UNIT} ready")
 
-    def boot_id(self) -> str:
-        return self.in_cubelet_ns("cat", BOOT_ID_PATH).stdout.strip()
+    def boot_id(self, path: str = BOOT_ID_PATH) -> str:
+        return self.in_cubelet_ns("cat", path).stdout.strip()
 
-    def fake_boot_id(self, path: str) -> None:
-        self.in_cubelet_ns("mount", "--bind", path, BOOT_ID_PATH)
-
-    def restore_boot_id(self) -> None:
-        while self.in_cubelet_ns("umount", BOOT_ID_PATH, check=False).returncode == 0:
-            pass
+    def restart_with_fake_boot_id(self, path: str, cleanup: ExitStack) -> None:
+        # The shims are still alive. Keep syncStateBootID from deleting their
+        # task bundles, but leave the volume store's previous boot ID untouched.
+        real = self.boot_id()
+        assert self.boot_id(STATE_BOOT_ID_PATH) == real
+        cleanup.callback(self.restart_cubelet)
+        for target in (STATE_BOOT_ID_PATH, BOOT_ID_PATH):
+            self.in_cubelet_ns("mount", "--bind", path, target)
+            cleanup.callback(self.in_cubelet_ns, "umount", target)
+        self.restart_cubelet()
+        assert self.boot_id() != real
 
     def lose_mount(self, volume_id: str) -> None:
         self.in_cubelet_ns("umount", "-l", self.mount_dir(volume_id))
@@ -307,9 +316,8 @@ def test_new_boot_remounts_volume_without_second_reference(
     fake.write_text(f"{uuid.uuid4()}\n")
     fake.chmod(0o444)
 
-    with managed_volume(sdk_e2e_config) as (volume_id, api):
+    with managed_volume(sdk_e2e_config) as (volume_id, api), ExitStack() as cleanup:
         a = b = spy = None
-        faked = False
         try:
             spy = node.spy_plugin(tmp_path)
             a = create_with_volume(
@@ -321,11 +329,7 @@ def test_new_boot_remounts_volume_without_second_reference(
             assert node.mounted(volume_id)
 
             # "Reboot": new boot_id for Cubelet, and the host mount is gone.
-            real = node.boot_id()
-            node.fake_boot_id(str(fake))
-            faked = True
-            assert node.boot_id() != real
-            node.restart_cubelet()
+            node.restart_with_fake_boot_id(str(fake), cleanup)
             node.wait_sandboxes_visible(a)
             node.lose_mount(volume_id)
             assert not node.mounted(volume_id)
@@ -364,6 +368,3 @@ def test_new_boot_remounts_volume_without_second_reference(
                     safe_kill(adapter, sdk_e2e_config)
             if spy is not None:
                 spy.remove()
-            if faked:
-                node.restore_boot_id()
-                node.restart_cubelet()

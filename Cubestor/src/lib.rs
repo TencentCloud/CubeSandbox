@@ -19,6 +19,7 @@
 compile_error!("cubestor only supports Linux (x86_64 / aarch64)");
 
 pub mod backend;
+pub mod bindings;
 pub mod check;
 pub mod config;
 pub mod control;
@@ -26,9 +27,11 @@ pub mod core;
 pub mod frontend;
 pub mod io_util;
 pub mod observe;
+pub mod perf;
 pub mod plugins;
 pub mod ratelimit;
 pub mod stats;
 
-pub use core::{Backend, Error, Frontend, Result};
+pub use core::{Backend, Error, ErrorCode, Frontend, Result};
 pub use frontend::nbd::{NbdConfig, NbdServer};
+pub use frontend::ublk::{UblkConfig, UblkServer};

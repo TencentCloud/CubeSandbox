@@ -20,10 +20,12 @@
  *   - All functions are panic-safe (panics in Rust are caught and
  *     converted to COW_ERR_PANIC)
  *
- * NOTE: Function names retain the historical `cubecow_` prefix so
+ * NOTE: Function names retain the historical `cubecow_` prefix;
  * existing C/Go consumers do not need to rebuild against renamed
  * symbols. The product is now called cubecow, and the header has been
- * renamed accordingly; the ABI is unchanged.
+ * renamed accordingly. The S3 backend and its export/import entry
+ * points (cubecow_export_snapshot, cubecow_import_lvol) and their JSON
+ * fields were removed in v1.0.0, so the ABI changed in that release.
  */
 
 #ifndef CUBECOW_H
@@ -167,20 +169,8 @@ int32_t cubecow_resize_volume(
  *     "size_bytes":     0,
  *     "device_path":    "...",
  *     "snapshot_count": 0,
- *     "created_at":     "...",
- *     "export_uuid":    "",
- *     "export_status":  "",
- *     "deletable":      null
+ *     "created_at":     "..."
  *   }
- *
- * Notes on the export_* / deletable fields (see S3 backend design
- * doc §2.8 for the underlying rcow_get_snapshot_status contract):
- *   - export_uuid   is "" for plain volumes and for snapshots that
- *                   have never been exported.
- *   - export_status is one of "", "NONE", "INPROGRESS", "DONE".
- *                   Empty when the entry is not an exported snapshot
- *                   or when the refresh RPC transiently failed.
- *   - deletable     is null when not applicable, otherwise true/false.
  *
  * out_json is optional (may be NULL); when NULL the call still
  * validates the entry exists but produces no payload.
@@ -288,36 +278,6 @@ int32_t cubecow_list_snapshots(
     const char* page_token,
     char** out_json,
     char** out_next_page_token);
-
-/* ------------------------------------------------------------------ */
-/* Cross-node export / import (backend-specific)                       */
-/* ------------------------------------------------------------------ */
-
-/*
- * Publish a read-only snapshot for cross-node recovery.
- *
- * On success writes the opaque export_uuid to out_export_uuid (owned
- * C string, caller frees with cubecow_free_string). Backends that do
- * not support cross-node recovery return COW_ERR_PRECONDITION_FAILED.
- */
-int32_t cubecow_export_snapshot(
-    CubecowEngineHandle engine,
-    const char* snapshot_name,
-    char** out_export_uuid);
-
-/*
- * Instantiate a writable volume from an export_uuid produced by a
- * remote node's cubecow_export_snapshot().
- *
- * On success writes the new volume's device path to out_device_path
- * (owned C string, caller frees). Backends that do not support
- * cross-node recovery return COW_ERR_PRECONDITION_FAILED.
- */
-int32_t cubecow_import_lvol(
-    CubecowEngineHandle engine,
-    const char* lvol_name,
-    const char* export_uuid,
-    char** out_device_path);
 
 /*
  * Derive a writable, data-independent volume from an existing

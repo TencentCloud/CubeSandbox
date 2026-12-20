@@ -32,7 +32,7 @@ dynamic_config_path = "/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.
   uid = 0
   disable = true
 [debug]
-  address = ":9966"
+  address = "127.0.0.1:9966"
 [cubelog]
   path = "/data/log/Cubelet"
   file_num = 10      # retained files (current + numbered backups)
@@ -142,6 +142,13 @@ dynamic_config_path = "/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.
     # Parent directory for volume plugin host_path mounts (Attach --volume-base-dir).
     volume_plugin_base_dir = "/data/cube-shared/volume"
 
+    # Volume virtiofs tuning (set virtiofs_cache = "none" for strict real-time consistency).
+    virtiofs_thread_pool_size = 0   # 0 = serial; set a positive worker count per request queue (e.g. 4)
+    virtiofs_cache = "auto"         # auto | always | none
+    virtiofs_readdirplus = true     # auto-disabled when cache is none
+    virtiofs_writeback = false      # opt-in for write-heavy single-writer volumes without snapshot rollback over mutated files
+    virtiofs_xattr = false          # opt-in for extended attributes (also enables killpriv_v2)
+
     [[plugins."io.cubelet.internal.v1.storage".volume_plugins]]
       name        = "s3"
       type        = "binary"
@@ -152,18 +159,17 @@ dynamic_config_path = "/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.
       type        = "binary"
       binary_path = "/usr/local/services/cubetoolbox/Cubelet/plugin/cube-volume-cos"
 
+    [[plugins."io.cubelet.internal.v1.storage".volume_plugins]]
+      name        = "juicefs"
+      type        = "binary"
+      binary_path = "/usr/local/services/cubetoolbox/Cubelet/plugin/cube-volume-juicefs"
+
 
     [plugins."io.cubelet.internal.v1.storage".cow.log]
     level = "info,h2=warn,hyper=warn,tower=warn"
     format = "compact"
     file = "/data/log/cubecow/cubecow.log"
     rotation = "daily"
-
-    [plugins."io.cubelet.internal.v1.storage".cow.s3]
-    # CubeS3lvol opt-in. Default false: cubelet does not probe s3lvol.
-    # One-click flips this from ONE_CLICK_ENABLE_S3LVOL.
-    enable = false
-    socket_path = "/var/run/s3lvol.sock"
 
     [plugins."io.cubelet.internal.v1.storage".cow.jfs]
     # backend=jfs: the reflink Store on a JuiceFS mount (cube-sandbox-jfs.service).

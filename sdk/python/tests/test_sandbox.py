@@ -14,7 +14,6 @@ import json
 import struct
 import threading
 import time
-import warnings
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -3397,6 +3396,17 @@ class TestFork:
 # ── Templates ─────────────────────────────────────────────────────────────────
 
 class TestTemplateAPI:
+    def test_build_log_cursor_and_diagnostics(self):
+        cfg = make_config()
+        filters = {"since": 5, "limit": 2, "node": "n1", "level": "error", "component": "container"}
+        page = {"lines": ["bad interpreter"], "events": [{"cursor": 7}], "nextCursor": 7}
+        with patch("requests.Session.get", return_value=mock_response(page)) as get:
+            assert Template.get_build_logs("tpl", "build", **filters, config=cfg) == page
+            assert get.call_args.kwargs["params"] == filters
+        status = {"buildID": "build", "status": "error", "diagnostics": {"hint": "check shebang"}}
+        with patch("requests.Session.get", return_value=mock_response(status)):
+            assert Template.get_build_status("tpl", "build", config=cfg).diagnostics == status["diagnostics"]
+
     def test_build_uses_current_templates_endpoint(self):
         body = {
             "jobID": "job-001",
@@ -3468,10 +3478,11 @@ class TestTemplateAPI:
                 command=["/bin/sh", "-c"],
                 args=["sleep infinity"],
                 dns=["8.8.8.8", "1.1.1.1"],
+                hosts=[{"ip": "10.0.0.8", "hostnames": ["registry.internal"]}],
                 allow_out=["172.67.0.0/16"],
                 deny_out=["10.0.0.0/8"],
                 enable_ivshmem=True,
-                backend="s3",
+                backend="jfs",
                 user="1000:1000",
                 config=config,
             )
@@ -3488,10 +3499,11 @@ class TestTemplateAPI:
                 "command": ["/bin/sh", "-c"],
                 "args": ["sleep infinity"],
                 "dns": ["8.8.8.8", "1.1.1.1"],
+                "hosts": [{"ip": "10.0.0.8", "hostnames": ["registry.internal"]}],
                 "allowOut": ["172.67.0.0/16"],
                 "denyOut": ["10.0.0.0/8"],
                 "enableIvshmem": True,
-                "backend": "s3",
+                "backend": "jfs",
                 "user": "1000:1000",
             },
             headers={"Content-Type": "application/json"},
@@ -3508,29 +3520,6 @@ class TestTemplateAPI:
             Template.build(image="python:3.11-slim", config=make_config())
         assert "backend" not in post.call_args.kwargs["json"]
         assert "user" not in post.call_args.kwargs["json"]
-
-    def test_build_warns_when_backend_is_s3(self):
-        body = {
-            "jobID": "job-004",
-            "templateID": "tpl-backend-warn",
-            "status": "accepted",
-        }
-        with patch("requests.Session.post", return_value=mock_response(body)) as post:
-            with warnings.catch_warnings(record=True) as caught:
-                warnings.simplefilter("always", DeprecationWarning)
-                Template.build(image="python:3.11-slim", backend=" S3 ", config=make_config())
-        assert post.call_args.kwargs["json"]["backend"] == " S3 "
-        deprecations = [w for w in caught if issubclass(w.category, DeprecationWarning)]
-        assert len(deprecations) == 1
-        assert "backend='s3'" in str(deprecations[0].message)
-        assert "v1.0.0" in str(deprecations[0].message)
-        assert "backend='jfs'" in str(deprecations[0].message)
-
-        with patch("requests.Session.post", return_value=mock_response(body)):
-            with warnings.catch_warnings(record=True) as caught_jfs:
-                warnings.simplefilter("always", DeprecationWarning)
-                Template.build(image="python:3.11-slim", backend="jfs", config=make_config())
-        assert not [w for w in caught_jfs if issubclass(w.category, DeprecationWarning)]
 
     def test_build_rejects_allow_out_domain_without_deny_all(self):
         with pytest.raises(ApiError, match="must disable public outbound traffic or include '0.0.0.0/0' in deny_out") as exc:

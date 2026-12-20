@@ -12,7 +12,7 @@ CubeProxy 将指标保存在 Nginx 内存共享字典中。CubeProxy 重启后�
 
 ## 启用与禁用指标
 
-请求指标**默认关闭，需显式开启（opt-in）**。如需启用该功能，将环境变量 `CUBE_PROXY_METRICS_ENABLE` 设置为真值（`1`、`on`、`true` 或 `yes`）：
+在独立运行 CubeProxy 时，请求指标由环境变量 `CUBE_PROXY_METRICS_ENABLE` 控制（设为 `1`、`on`、`true` 或 `yes` 开启，未设置时默认关闭）：
 
 ```text
 CUBE_PROXY_METRICS_ENABLE=1
@@ -22,11 +22,10 @@ CUBE_PROXY_METRICS_ENABLE=1
 
 ### 部署配置
 
-每种部署方式都把该开关暴露为配置项（均默认关闭）：
+各部署方式的默认配置如下：
 
-- **one-click（docker compose）**：运行安装脚本前，在 `.env` 中设置 `CUBE_PROXY_METRICS_ENABLE=1`（可选 `CUBE_PROXY_METRICS_LISTEN`）。
-- **Helm chart**：在 values 中设置 `cubeProxy.metrics.enabled=true`（可选 `cubeProxy.metrics.listen`）。
-- **Terraform（TKE）**：在 tfvars 中设置 `cube_proxy_metrics_enabled = true`（可选 `cube_proxy_metrics_listen`）。
+- **one-click（docker compose）**：默认开启（`CUBE_PROXY_METRICS_ENABLE=1`，监听 `127.0.0.1:18082`），可在 `.env` 中设为 `0` 关闭或调整 `CUBE_PROXY_METRICS_LISTEN`。
+- **Helm chart**：默认开启（`cubeProxy.metrics.enabled=true`，监听 `0.0.0.0:18082` 以便 `component-otelcol` 通过 Pod IP 抓取），可设为 `false` 关闭，并建议配合 NetworkPolicy / 安全组限制 `:18082` 访问。
 
 ## 指标监听器
 
@@ -111,6 +110,14 @@ cube_proxy_upstream_response_seconds_count{...}
 没有到达沙箱的请求（例如 CubeProxy 自己返回的错误）会计入 `cube_proxy_request_total`，但不会记录到该 Histogram 中。
 
 该 Histogram 使用 `route`、`method` 和 `result` 标签。当前 bucket 的范围从 `0.001` 秒到 `8.192` 秒，并包含 `+Inf`。
+
+### `cube_proxy_route_cache_total`
+
+沙箱路由缓存查询计数器，按 `result`（`hit`、`miss`、`stale_hit`）区分。
+
+### `cube_proxy_redis_errors_total`
+
+解析沙箱路由元数据时的 Redis 错误计数器。
 
 ## 当前采集范围
 

@@ -122,7 +122,7 @@ func runCheckpointFixture(t *testing.T, backend, failure string) error {
 	return err
 }
 func TestCheckpointFinalBoundary(t *testing.T) {
-	for _, backend := range []string{"xfs", "s3"} {
+	for _, backend := range []string{"xfs", "jfs"} {
 		for _, failure := range []string{"", "commit", "replica", "snapshot", "ready", "query", "unclaimed", "uploading", "cancel-after-claim", "cancel-during", "cancel-failure", "cancel-at-claim"} {
 			t.Run(backend+failure, func(t *testing.T) {
 				p, e := webhook.NewBufferedPublisher(2)
@@ -144,19 +144,35 @@ func TestCheckpointFinalBoundary(t *testing.T) {
 					require.Empty(t, p.Events())
 					return
 				}
-				select {
-				case c := <-p.Events():
-					d, e := webhook.MapToProtocol(c)
-					require.NoError(t, e)
-					ev, e := webhook.Encode(c, d)
-					require.NoError(t, e)
-					var b map[string]any
-					require.NoError(t, json.Unmarshal(ev.Body(), &b))
-					require.Equal(t, "original-template", b["sandbox_template_id"])
-					require.Equal(t, webhook.TypeCheckpointed, ev.Type())
-				default:
-					t.Fatal("missing checkpoint")
+				// One success boundary, two views of it: the sandbox checkpoint
+				// and the snapshot resource it produced.
+				readEvent := func() (string, map[string]any) {
+					t.Helper()
+					select {
+					case c := <-p.Events():
+						d, e := webhook.MapToProtocol(c)
+						require.NoError(t, e)
+						ev, e := webhook.Encode(c, d)
+						require.NoError(t, e)
+						var b map[string]any
+						require.NoError(t, json.Unmarshal(ev.Body(), &b))
+						return ev.Type(), b
+					default:
+						t.Fatal("missing checkpoint")
+						return "", nil
+					}
 				}
+				eventType, body := readEvent()
+				require.Equal(t, webhook.TypeCheckpointed, eventType)
+				require.Equal(t, "original-template", body["sandbox_template_id"])
+				eventType, body = readEvent()
+				require.Equal(t, webhook.TypeSnapshotCreated, eventType)
+				require.Equal(t, "snap-new", body["snapshot_id"])
+				// The template the sandbox was forked from, not the snapshot this
+				// job just created: buildSnapshotRequests rewrites the annotation
+				// on the derived request only, and the identity here comes from the
+				// origin request captured before that derivation.
+				require.Equal(t, "original-template", body["sandbox_template_id"])
 				_, e = executeSnapshotCreateJob(context.Background(), &sandboxtypes.TemplateImageJobInfo{Status: JobStatusReady}, nil, "sb", "node", "ip", "")
 				require.NoError(t, e)
 				require.Empty(t, p.Events())
@@ -168,7 +184,7 @@ func TestCheckpointRuntimeHTTP(t *testing.T) {
 	r, bodies := webhooktest.Runtime(t, webhook.TypeCheckpointed)
 	SetWebhookPublisher(r.Publisher())
 	defer SetWebhookPublisher(nil)
-	require.NoError(t, runCheckpointFixture(t, "s3", ""))
+	require.NoError(t, runCheckpointFixture(t, "jfs", ""))
 	select {
 	case raw := <-bodies:
 		var b map[string]any
@@ -183,7 +199,7 @@ func TestCheckpointFailureIsolation(t *testing.T) {
 	webhooktest.FaultPublishers(t, func(t *testing.T, p webhook.Publisher) {
 		SetWebhookPublisher(p)
 		defer SetWebhookPublisher(nil)
-		require.NoError(t, runCheckpointFixture(t, "s3", ""))
+		require.NoError(t, runCheckpointFixture(t, "jfs", ""))
 	})
 }
 
@@ -194,14 +210,15 @@ func TestCheckpointUploadResult(t *testing.T) {
 			require.NoError(t, err)
 			SetWebhookPublisher(p)
 			defer SetWebhookPublisher(nil)
-			require.NoError(t, runCheckpointFixture(t, "s3", "uploading"))
+			require.NoError(t, runCheckpointFixture(t, "jfs", "uploading"))
 			db := webhooktest.SnapshotDB(t)
 			// Seed the persisted READY result of the controlled storage dependency.
-			require.NoError(t, db.Create(&models.SnapshotRecord{SnapshotID: "snap-new", OriginNodeIP: "127.0.0.1", Backend: "s3", Status: "READY", RemoteStatus: constants.RemoteStatusInProgress}).Error)
-			webhooktest.ReconcileUpload(t, db, constants.SnapshotTableName, "snap-new", terminal, p)
+			require.NoError(t, db.Create(&models.SnapshotRecord{SnapshotID: "snap-new", OriginNodeIP: "127.0.0.1", Backend: "jfs", Status: "READY", RemoteStatus: constants.RemoteStatusInProgress}).Error)
+			webhooktest.ReconcileUpload(t, db, constants.SnapshotTableName, "snap-new", terminal, p, 2)
 			_, err = executeSnapshotCreateJob(context.Background(), &sandboxtypes.TemplateImageJobInfo{Status: JobStatusReady}, nil, "sb", "node", "ip", "")
 			require.NoError(t, err)
-			require.Len(t, p.Events(), 1)
+			// checkpointed and snapshot.created, neither retracted nor repeated.
+			require.Len(t, p.Events(), 2)
 		})
 	}
 }

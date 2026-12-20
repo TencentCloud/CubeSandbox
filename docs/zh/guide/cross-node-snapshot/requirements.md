@@ -38,7 +38,12 @@ cubemastercli tpl create-from-image \
   --backend jfs
 ```
 
-> 已创建的模板不支持在 `xfs`、`cubestor` 与 `jfs` 之间原地转换。
+> 已创建的模板和快照不支持原地修改后端，但可以将现有的 `xfs` 或 `jfs` 模板/快照转换为新的 `cubestor` 副本（原对象及其别名/名称保持不变）：
+
+```bash
+cubemastercli tpl convert --template-id <template-id-or-alias> --backend cubestor
+cubemastercli snapshot convert --snapshot-id <snapshot-id-or-name> --backend cubestor
+```
 
 ### 源节点不可调度
 
@@ -202,3 +207,25 @@ curl -H "X-API-Key: <api-key>" \
   "pauseRemoteStatus": "ready"
 }
 ```
+
+::: details 从 v0.9.x 升级（CubeS3lvol 已移除）
+
+v1.0.0 已移除旧版 `CubeS3lvol` 后端（`backend=s3`）。原有 `s3` 模板、快照与暂停沙箱无法恢复，也不支持原地迁移，请删除后改用 `cubestor` 或 `jfs`（单机场景使用默认 `xfs`）重新创建。
+
+旧版 CubeS3lvol 数据面（`s3lvol_tgt`）仍然存在时，一键部署会在修改任何内容前停下，并打印停止它的命令。执行后重新运行安装器。
+
+- **一键部署**：`yes` / `ONE_CLICK_CONFIRM_S3LVOL_REMOVAL=1` 只确认旧数据，不能绕过仍在运行的数据面。已停止但仍 enabled 的旧 unit 会被自动移除。
+- **Helm**：重新执行升级并传入 `--set migration.s3lvolRemovalAck=true`，确认旧 `s3` 记录。
+- **独立启动 CubeMaster**：设置 `CUBE_CONFIRM_S3LVOL_REMOVAL=1` 做同样的确认。
+
+数据面停止后，升级会移除旧程序目录、unit 与日志轮转配置；旧数据文件和对象桶保留，供手工清理：
+
+```bash
+sudo rm -f /data/cubelet/s3.cfg /data/cubelet/rcow/wal_bdev.img
+sudo rm -rf /data/cubelet/storage/s3
+# 删除专用对象存储桶（按实际工具二选一）：
+mc rb --force <ALIAS>/cube-s3lvol
+aws s3 rb s3://cube-s3lvol --force
+```
+
+:::

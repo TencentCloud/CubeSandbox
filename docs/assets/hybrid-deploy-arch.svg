@@ -154,7 +154,7 @@
   <text x="918" y="281" class="f card-sub">• S3 Volume persistence</text>
   <text x="918" y="301" class="f card-sub">• Template artifacts (HA)</text>
   <text x="918" y="321" class="f card-sub">• Multi-version packages</text>
-  <text x="918" y="341" class="f card-sub">• Optional JuiceFS / S3lvol</text>
+  <text x="918" y="341" class="f card-sub">• Optional JuiceFS / Cubestor</text>
 
   <rect x="904" y="367" width="212" height="51" rx="8" fill="#fef3c7" stroke="#fde68a" stroke-width="1"/>
   <text x="918" y="388" class="f note-sm" font-weight="700">Reachable from both planes</text>

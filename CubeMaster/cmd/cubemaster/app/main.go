@@ -32,6 +32,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/server"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/httpservice/cube"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/task"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
@@ -177,6 +178,9 @@ func coreInit(ctx context.Context, cfg *config.Config) error {
 	// the post-migration schema.
 	if err := initDatabaseSchema(ctx, cfg); err != nil {
 		return fmt.Errorf("dao migrate: %w", err)
+	}
+	if err := checkRemovedS3BackendRows(ctx, dao.Default()); err != nil {
+		return fmt.Errorf("removed CubeS3lvol backend rows: %w", err)
 	}
 
 	// Launch the scheduled tombstone purger (issue #973): hard-purges
@@ -395,6 +399,7 @@ func (a *App) startWebhooks(ctx context.Context, cfg *config.Config) {
 		sandbox.SetWebhookPublisher(a.WebhookPublisher())
 		task.SetWebhookPublisher(a.WebhookPublisher())
 		templatecenter.SetWebhookPublisher(a.WebhookPublisher())
+		cube.SetVolumeWebhookPublisher(a.WebhookPublisher())
 		if err != nil {
 			CubeLog.Warnf("webhooks disabled: invalid startup configuration; values redacted")
 		}

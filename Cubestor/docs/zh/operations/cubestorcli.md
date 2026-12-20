@@ -5,10 +5,10 @@
 使用 `cubestorcli --help` 查看全部命令，使用 `cubestorcli <命令> --help` 查看具体参数。全局选项可以放在命令前或命令后。
 
 ```
-Global: --debug  --quiet  --config FILE
+Global: --debug  --quiet  --config FILE  --error-format text|json
 ```
 
-`--config`（别名 `-c`）决定默认目录，也决定卷命令使用 `overlay` 还是 `local`、`attach` 使用 NBD 还是 NVMe。`--frontend nbd|nvme` 是全局覆盖项，用于覆盖配置中的前端；帮助总览不会单独列出它。不指定配置和 `--frontend` 时，`attach` 默认使用 NVMe。`detach` 会根据设备路径判断使用 NBD 还是 NVMe；环境变量 `CUBESTOR_FRONTEND` 也接受 `nbd` 或 `nvme`。
+`--config`（别名 `-c`）决定默认目录，也决定卷命令使用 `overlay` 还是 `local`、`attach` 使用 NBD、NVMe 还是 ublk。`--frontend nbd|nvme|ublk` 是全局覆盖项，用于覆盖配置中的前端；帮助总览不会单独列出它。不指定配置和 `--frontend` 时，`attach` 默认使用 NVMe。`detach` 会根据设备路径判断使用 NBD、NVMe 还是 ublk；环境变量 `CUBESTOR_FRONTEND` 也接受 `nbd`、`nvme` 或 `ublk`。`--error-format text|json`（或环境变量 `CUBESTORCLI_ERROR_FORMAT=text|json`，命令行选项优先）可将标准错误输出切换为面向控制面的单行 JSON，详见[退出码与错误格式](#退出码与错误格式)。
 
 `--debug` 在命令结束时把耗时打到标准错误。`--quiet` 隐藏 create、import、clone、prepare、sync、delete、mark-shared、export、flush、detach 的成功提示，reclaim 只保留最后的 summary。`resize` 成功时本来就没有提示。错误仍走标准错误。`info`、`list`、`devices`、`stats`、`check`、`diff` 和 `attach` 的结果照常输出。
 
@@ -23,9 +23,97 @@ cubestorcli --config cubestord.conf local list volume
 
 卷命令在没有配置、也没有前缀时按 overlay 解析，因此仍然要自己给出目录。
 
+## 退出码与错误格式
+
+成功返回 `0`。命令执行失败时向标准错误输出诊断信息，并直接返回正的 Linux `errno`（范围 `1..=125`，超出该范围回退到 `EIO` 即 `5`），避开 Shell 保留退出码（`126`、`127` 及 `128 + 信号编号`）。例如：`ENOENT` 为 `2`，`EBUSY` 为 `16`，`EEXIST` 为 `17`，`EINVAL` 为 `22`。
+
+`diff` 与系统 `diff` 保持一致：`0` 表示逻辑内容相同，`1` 表示内容不同，`>1` 表示执行错误（返回对应 Linux `errno`，其中 `EPERM` 映射为 `EACCES`）。`check` 保持原有业务退出码：`0` 表示干净或已修复，`1` 表示存在未修复问题，`2` 表示存在不可修复损坏。由于 `check` 的命令错误仍直接返回原始 Linux `errno`，`EPERM`（`1`）和 `ENOENT`（`2`）会与上述业务退出码重叠；需要严格区分命令失败与检查结果的调用方应同时检查标准输出（检查报告）和标准错误（命令错误诊断），而不能只依赖退出码。
+
+### 结构化 JSON 错误输出（`--error-format`）
+
+同一个 Linux `errno` 可能对应多种不同的业务原因（例如 `ENOENT` 可能是 `--config` 配置文件缺失、目标卷不存在、`import`/`clone` 源文件或源卷不存在、`cubestord` 套接字不可达，或 `detach` 时没有已挂载设备）。面向控制面调用方，`cubestorcli` 提供全局选项 `--error-format=text|json`（也支持环境变量 `CUBESTORCLI_ERROR_FORMAT=text|json`，命令行选项优先级更高）：
+
+- `text`（默认）：继续向标准错误输出 `cubestorcli: <message>`，保持完全向后兼容。
+- `json`：命令失败时向标准错误输出单行 JSON 对象，标准输出和进程退出码保持不变（失败时会跳过 `--debug` 耗时统计输出，确保标准错误是纯净的单行 JSON）。诸如 `diff` 退出码 `1`（内容不同）和 `check` 退出码 `1`/`2`（检查报告发现问题）属于正常业务结果而非命令错误，不会在标准错误输出 JSON 对象：
+
+```json
+{"version":1,"code":"VOLUME_NOT_FOUND","errno":2,"errno_name":"ENOENT","command":"info","message":"info: vol1 not found"}
+```
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `version` | integer | 结构版本号（当前为 `1`）。 |
+| `code` | string | 稳定的语义错误码，供控制面精确分支判断。 |
+| `errno` | integer | 底层正的 Linux `errno`（无底层 errno 时归一化为 `EIO`）。注意当 `errno` 超出 `1..=125`（进程退出码回退为 `EIO` 即 `5`）或 `diff` 模式下 `EPERM`（`1`）映射为 `EACCES`（`13`）时，JSON 中的 `errno` 可能与进程退出码不同。 |
+| `errno_name` | string | POSIX 符号名（如 `ENOENT`、`EBUSY`，非常见值输出 `ERRNO_<N>`）。 |
+| `command` | string（可选） | 触发错误的子命令名（如 `info`、`delete`、`list volume`）；在识别出命令前即报错时省略。 |
+| `message` | string | 人类可读诊断详情（与 `text` 模式内容一致，不含 `cubestorcli: ` 前缀）。 |
+
+#### 语义错误码（`code`）参考表
+
+| `code` | 典型 `errno` | 含义 |
+| --- | --- | --- |
+| `CONFIG_NOT_FOUND` | `ENOENT` | `--config` 指定的配置文件不存在。 |
+| `CONFIG_INVALID` | `EINVAL` / `EISDIR` / `EACCES` | `--config` 无法读取、非合法 UTF-8，或配置语法/参数校验失败。 |
+| `INVALID_ARGUMENT` | `EINVAL` | 命令行参数、选项值或用法非法。 |
+| `VOLUME_NOT_FOUND` | `ENOENT` | 目标卷或 export 不存在。 |
+| `SOURCE_NOT_FOUND` | `ENOENT` | `import` 源文件或 `clone` 源卷不存在。 |
+| `VOLUME_ALREADY_EXISTS` | `EEXIST` | 目标卷已存在（`create`、`clone`、`import`、`prepare`）。 |
+| `VOLUME_BUSY` | `EBUSY` | 目标卷正被其他进程持锁占用（`is in use`）。 |
+| `VOLUME_MAPPED` | `EBUSY` | 目标卷仍映射到块设备，需先执行 `detach`。 |
+| `VOLUME_ALREADY_SYNCED` | `EALREADY` | 本地 overlay 卷已完成同步发布且 shared 层已标记为 `FULL`。 |
+| `VOLUME_CORRUPT` | `EIO` | 磁盘上的镜像头或块映射损坏，或不是有效的 Cubestor 镜像。 |
+| `METADATA_MISMATCH` | `EIO` | overlay 的 local 与 shared 元数据、布局或同步状态不一致（例如 local 标记为已同步而 shared 未标记 `FULL`）。 |
+| `DEVICE_NOT_ATTACHED` | `ENOENT` | `detach` 未找到指定 export 对应的已挂载设备。 |
+| `DAEMON_UNAVAILABLE` | `ENOENT` / `ECONNREFUSED` / `ETIMEDOUT` | 连接 `cubestord` 控制面或前端端点失败。 |
+| `RECLAIM_BUSY` | `EBUSY` | 已有另一个 `reclaim` 进程持有回收锁。 |
+| `NOT_FOUND` | `ENOENT` | 其他路径或目录不存在（例如 `reclaim` 的 `--shared-dir` 缺失）。 |
+| `ALREADY_EXISTS` | `EEXIST` | 其他目标路径已存在（例如 `export` 目标文件已存在）。 |
+| `BUSY` | `EBUSY` | 其他资源繁忙错误。 |
+| `PERMISSION_DENIED` | `EACCES` / `EPERM` | 权限不足或被服务端策略拒绝。 |
+| `READ_ONLY` | `EROFS` | 目标文件系统或卷为只读。 |
+| `NO_SPACE` | `ENOSPC` / `EDQUOT` | 磁盘空间不足或超过配额。 |
+| `UNSUPPORTED` | `ENOTSUP` | 不支持的镜像版本、不兼容特性位、同步状态或操作。 |
+| `TIMEOUT` | `ETIMEDOUT` | 操作超时。 |
+| `IO_ERROR` | `EIO`（或其他） | 通用 I/O 或未细分的底层存储错误（包括因空文件/短读导致无法读取完整镜像头的情形）。 |
+
+**兼容性约定**：已定义的特定 `code` 在其对应失败场景下语义冻结，后续版本不会更改。后续版本可在不升级 `version` 的前提下新增可选字段，或将通用兜底码（`IO_ERROR`、`NOT_FOUND`、`ALREADY_EXISTS`、`BUSY`）细化为更具体的 `code`。控制面解析时可忽略未知 JSON 字段，但对**未知的 `code` 或不支持的 `version` 必须按通用失败向上传播**，不得回退到 `errno` 来触发幂等成功、错误吞并或特定重试（例如未来新增携带 `ENOENT` 的 `SHARED_DIRECTORY_NOT_FOUND` 时，绝不能在 `delete` 路径被误判为目标卷已不存在而返回成功）。只有当前命令显式识别的 `code` 才应触发幂等成功、错误忽略或特定重试策略。
+
+**并发 `import` 限制说明**：仅凭空文件或读不到完整镜像头，无法可靠区分“另一个进程正在 `import` 写入”与“真实 I/O 错误或文件损坏”。因此 `cubestorcli` 不会根据空读/短读猜测并返回 `VOLUME_INITIALIZING`；依赖并发 `import` 等待的控制面逻辑（如 Cubelet 的共享镜像卷初始化）应保持独立，待存储层实现原子发布或显式写入者归属跟踪后再迁移。
+
 ## 1. 卷命令
 
 这些命令直接读写镜像文件，不连接守护进程。
+
+### 按卷设置本地缓存
+
+全局头（Global Header）保存随卷传递的缓存模板，本地头（Local Header）保存当前副本的原始设置。守护进程在[首次打开卷时](configuration.md#本地缓存默认值)只根据本地头和自身默认值逐字段确定缓存设置，不查模板。不支持就地修改或热更新。
+
+两个后端的 `create`、`import`、`clone` 以及 `overlay prepare` 都支持以下两个独立参数：
+
+- `--local-cache-policy inherit|writeback|writebehind|writearound` 选择本地数据写入时的宿主机页缓存策略。`inherit` 表示沿用守护进程的策略。
+- `--local-cache-writebehind-threshold 0|SIZE` 设置每个 8 MiB 区域的回写提示阈值（`4K`–`8M`，须为 `4K` 的倍数）。同一批次内，写入涉及的每个 4 KiB 单元只计一次，部分写入也算一个完整单元。`0` 表示沿用守护进程的阈值。单独设置阈值不会启用 `writebehind`。
+
+`create`、`import`、`clone` 和 `overlay prepare` 设置 `writearound` 时，要求块大小至少为 4096 字节且为 4 KiB 的倍数。守护进程可写打开卷时会再次校验块大小，继承 `writearound` 的卷也要校验。
+
+省略参数与显式指定 `inherit` 或 `0` 的区别取决于命令：
+
+- `create`、`import` 按参数写入模板，再用模板初始化本地副本。省略的字段写 0，即使用了 `--config` 也一样。`import` 不复制源卷的缓存设置，即使源卷是 `FULL` 镜像。
+- `clone` 以父卷模板为基础，只替换显式指定的字段。若同时创建本地副本，则用子卷模板初始化它。
+- `overlay prepare` 新建本地层时从模板取值，只在**本地头**中覆盖显式指定的字段。显式传入 `inherit` 或 `0` 会把对应字段写为 0，跳过模板。
+
+以下示例使用 overlay 配置，先发布父卷，再克隆子卷，只把子卷的阈值重置为继承：
+
+```bash
+cfg=/etc/cubestor/cubestord.conf
+cubestorcli -c "$cfg" create --name cache-base --size 1G \
+  --local-cache-policy writebehind --local-cache-writebehind-threshold 1M
+cubestorcli -c "$cfg" sync --name cache-base
+cubestorcli -c "$cfg" clone cache-base cache-child --local-cache-writebehind-threshold 0
+cubestorcli -c "$cfg" info --name cache-child
+```
+
+子卷模板和本地副本都保存 `writebehind` 和 `0`。按守护进程默认配置，区域内写入涉及 1024 个不同的 4 KiB 单元（`4M`），或从首次写入算起经过 100 ms 即可请求回写，以先到者为准。
 
 ### create
 
@@ -40,35 +128,69 @@ cubestorcli --config cubestord.conf local list volume
 | `--dir` / `--shared-dir` | 配置里的 shared 或 local 后端目录 | 共享目录（overlay），或 local 后端目录（`local` 仅用 `--dir`） |
 | `--local-dir` | 配置里的 local | 仅 overlay |
 | `--priority` | 0 | 写进镜像，回收时越大越晚淘汰 |
-| `--type` | 不写 | `temporary` `snapshot` `checkpoint` `template`，对应 priority 0 到 3。不能和 `--priority` 一起用 |
+| `--type` | 不写 | `temporary` `snapshot` `checkpoint` `template` `image`，对应 priority 0 / 10 / 20 / 30 / 40。不能和 `--priority` 一起用 |
 | `--block-size` | 4096 | 2 的幂，至少 512，至多 1 MiB |
 | `--journal-size` | 0 | 仅 overlay。预留 journal 空间并置上 journal flag；journal 本身未实现 |
 | `--verify` | false | 预留每段 CRC32C 校验表并置上 `DATA_VERIFY` |
+| `--local-cache-policy` | `inherit` | [本地写入策略](#按卷设置本地缓存) |
+| `--local-cache-writebehind-threshold` | `0` | 每个区域的回写阈值 |
 
-已存在的同名文件不会被覆盖。
+`local create` 拒绝同名文件。`overlay create` 拒绝已有的同名共享基线。**如果共享基线不存在，但本机有同名普通文件，创建共享基线后会删除并重建该本地文件**，前提是它未映射到设备且能取得排他锁。旧文件的数据和缓存设置都不会保留；新文件采用本次命令指定的设置，省略的字段继承守护进程默认值。
 
 ### import
 
 `cubestorcli import --file FILE --name NAME`
 
-把裸文件或完整的 Cubestor 卷导入成新的 v1 卷。源若是 Cubestor 卷，按魔数识别，且必须带 FULL。overlay 同时创建 local。其余参数与 create 相同。虚拟大小必须对齐块大小；裸文件默认块大小 4096，Cubestor 源默认沿用源卷块大小。
+把裸文件或完整的 Cubestor 卷导入成新的 v1 卷。源若是 Cubestor 卷，按魔数识别，且必须带 FULL。其余参数与 create 相同。虚拟大小必须对齐块大小；裸文件默认块大小 4096，Cubestor 源默认沿用源卷块大小。
+
+在 `overlay` 后端，未传 `--local-dir` 且配置中也没有本地目录时，`import` 只写共享基线，包括全局头中的缓存模板。首次 `prepare` 或 `attach` 时再用模板初始化本地副本。指定或配置了本地目录时，同时创建两层。
+
+```bash
+cubestorcli import --file disk.raw --dir /mnt/shared --name disk \
+  --local-cache-policy writebehind --local-cache-writebehind-threshold 2M
+cubestorcli prepare --name disk --shared-dir /mnt/shared --local-dir /var/lib/cubestor/local
+```
+
+例如，即使守护进程配置为 `writebehind`，也可以让导入的单文件卷固定使用 `writeback`：
+
+```bash
+cubestorcli local import --dir /var/lib/cubestor/volumes --file disk.raw \
+  --name disk --local-cache-policy writeback
+```
 
 ### clone
 
 `cubestorcli clone SRC DST`
 
-整文件复制后，只在本地目标文件上更新 `priority` 和 local header 里的身份（`name`、`uuid`、`base_*`、`--follow`）。overlay 同时复制 local 和 shared；shared 目标文件保持原样复制，其头部的 `priority` 留待后续 `sync` 更新。
+有本地源卷时，整文件复制后更新本地目标文件的 `priority` 和本地头里的身份（`name`、`uuid`、`base_*`、`--follow`）。overlay 同时复制 local 和 shared；shared 目标文件立即写入子卷缓存模板，`priority` 留待后续 `sync` 更新。
+
+所有 `clone`（包括只复制共享基线的情况）都继承父卷的**全局头模板**，不继承父卷的本地覆盖值或运行时生效值，也不受 `--follow` 影响。传入 `--local-cache-policy inherit --local-cache-writebehind-threshold 0` 可将子卷模板的两项都重置为 0。
 
 如果本机还没有源卷的本地层（卷只存在于 shared），`clone` 只复制共享基线，不创建本地目标文件；此时 `--follow` 不生效，目标基线沿用源基线的 `priority`，本地层在后续 `prepare` / `attach` 时再生成。
+
+例如，另一台主机能访问上例已发布的 `cache-base`，但没有本地副本。将子卷模板的阈值设为 `2M`，仅在这台主机上改用守护进程的阈值：
+
+```bash
+cfg=/etc/cubestor/cubestord.conf
+cubestorcli -c "$cfg" clone cache-base remote-child --local-cache-writebehind-threshold 2M
+cubestorcli -c "$cfg" prepare --name remote-child --local-cache-writebehind-threshold 0
+cubestorcli -c "$cfg" info --name remote-child
+```
+
+两处策略都是 `writebehind`，全局阈值为 `2097152` 字节，本地阈值为 `0`。再克隆 `remote-child` 或回收后重建其本地层时，省略阈值就会采用模板中的 `2M`。
 
 | 参数 | 作用 |
 | --- | --- |
 | `SRC DST`（overlay 也支持 `--src` / `--dst`） | 源和目标名字 |
 | `--follow true\|false` | 未改写的页是否读不可变父卷（默认 `false`） |
+| `--readonly` | 将克隆出的本地镜像设为只读，不会将其标记为可回收 |
 | `--priority` / `--type` | 与 create 相同，默认 priority 0 |
+| `--local-cache-policy` / `--local-cache-writebehind-threshold` | 分别覆盖[子卷模板](#按卷设置本地缓存)的对应字段，并按新值初始化本地副本（如有） |
 | `--dir` `--local-dir` `--shared-dir` | 覆盖配置目录 |
 
 源和目标不能同名。目标已存在则失败。local 和 shared 不能是同一目录。
+
+子卷可能包含从父卷复制的未发布写入，因此 `clone` 不接受 `--reclaimable`。在 overlay 后端，对子卷执行 `sync` 成功后会自动设置 `RECLAIMABLE` 和 `READONLY`。
 
 ### resize
 
@@ -91,7 +213,7 @@ overlay 同时扩大 local 和 shared，并且要求两边当前的块大小、�
 
 `cubestorcli sync --name NAME [--iops N] [--bandwidth RATE]`
 
-overlay 把 local 的改动发布到 shared。`--name` 可以重复。local 后端接受限速参数但不复制。
+overlay 把 local 的改动发布到 shared。`sync` 不会把本地缓存覆盖值写入模板。`--name` 可以重复。local 后端接受限速参数但不复制。
 
 `--iops` 和 `--bandwidth` 覆盖 `[cli] sync-iops` 和 `sync-bandwidth`。0 不限制。一次合并后的范围算 1 个 I/O。
 
@@ -109,21 +231,44 @@ overlay 删除 local 和 shared。`--name` 可以重复。正在被打开或映�
 
 只对 overlay。默认 level 2。level 0 只列出候选。level 2 还要 `--reclaim-low` / `--reclaim-high`，省略时按 [回收与回退](../design/reclaim-and-fallback.md) 从文件系统大小计算。
 
+回收只会丢失本地覆盖值，共享基线上的模板仍保留。下次 `prepare` 或 `attach` 自动重建本地层时默认采用原模板。如需恢复本机特有的设置，在 `attach` 前显式传给 `prepare`。
+
 ### mark-shared
 
 `cubestorcli mark-shared {--name NAME | --file FILE}`
 
 给已经映射的数据块置上“来自共享”。之后的读仍读本地文件，但下一次发布会跳过这些块。`--name` 可以重复。
 
+### set-local-flags / clear-local-flags
+
+`cubestorcli set-local-flags {--name NAME | --file FILE} [--readonly] [--reclaimable]`
+`cubestorcli clear-local-flags {--name NAME | --file FILE} [--readonly] [--reclaimable]`
+
+在离线本地镜像头上设置或清除用户策略类 local flags（`--readonly`、`--reclaimable`），至少需显式指定一个标记位；系统内部位（`follow`、`delta`、`fallback`）不可手动修改。可写卷不允许携带 `RECLAIMABLE`：设置 `--reclaimable` 要求目标卷同时具备 `READONLY`（仅 overlay 支持），清除 `--readonly` 时若卷上仍有 `RECLAIMABLE` 需一并传 `--reclaimable`。`--name` 可配合 `--local-dir`（或 `--dir`）重复指定。
+
+设置 `--reclaimable` 时，必须通过 `--local-dir DIR --name NAME`、overlay 配置或 `overlay` 命令前缀明确指定后端。单独使用 `--file` 或 `--dir` 无法确认后端。例如：`cubestorcli overlay set-local-flags --file /path/to/local/vol --readonly --reclaimable`。
+
+清除两个标记**不会撤销发布**。对于 `SYNCED` 的 overlay 卷，设备写入仍返回 `EROFS`；满足其他安全条件时，级别 2 回收仍可选中该卷（`reason=synced`）。离线 `resize` 单独检查 `READONLY`，清除此标记后即解除这项扩容限制。
+
 ### prepare
 
-`cubestorcli prepare --name NAME`
+`cubestorcli prepare --name NAME [--readonly] [--reclaimable] [--local-block-remap[=BOOL]] [--local-cache-policy POLICY] [--local-cache-writebehind-threshold 0|SIZE]`
 
-overlay 按共享基线的头部生成本地层，不复制数据块。`--name` 可以重复。local 后端没有第二份文件，直接成功。
+`overlay prepare` 新建本地层时，逐项从共享基线模板复制省略的[缓存设置](#按卷设置本地缓存)。显式参数只影响本地头：即使模板值非零，传入 `inherit` 或 `0` 也会让对应字段采用守护进程默认值。`prepare` 会在新建本地层时写入指定的策略标记，`--reclaimable` 须配合 `--readonly`。
+
+已有有效本地层时，`prepare` 要求显式指定的标记已置位，且显式传入的缓存值与**本地头中保存的值**一致。省略的选项不参与校验。例如，两个标记都已置位时，仅传 `--readonly` 可以成功；若只有 `READONLY`，传 `--readonly --reclaimable` 会报冲突。对非零缓存字段显式传入 `inherit` 或 `0` 也会报冲突。无论成功与否，都不会修改已有本地头。请用 `set-local-flags` / `clear-local-flags` 离线修改标记。
+
+在 `local` 后端，`prepare` 不创建或修改卷。为兼容已有脚本，它接受并忽略 `--local-block-remap[=BOOL]`，但拒绝缓存参数、`--readonly` 和 `--reclaimable`。
+
+已发布的镜像必须能完整读出本地头。读到完整的全零页表示没有本地头，可以重新创建本地层；读取失败或本地头被截断时，`prepare`（包括 `attach` 触发的准备步骤）报错并保留原文件。
+
+overlay 按共享基线的头部生成本地层，不复制数据块。`--name` 可以重复。新建稀疏本地层时，`--local-block-remap` 可覆盖 `--config` 中的 `local-block-remap`（已存在的有效本地层保持原特性位不变）。**兼容性提示**：开启 `--local-block-remap=true` 仅在本地头置 `local_incompat_features = 0x1`（共享基线格式不变），旧版本 `cubestord` / `cubestorcli` 会安全拒绝打开、`sync` 或 `check --fix` 该本地文件。
 
 ### info
 
 `cubestorcli info --name NAME [--size]`
+
+完整 `info` 显示全局头模板（`global_cache_policy`、`global_cache_writebehind_threshold`）和本地头原值（`local_cache_policy`、`local_cache_writebehind_threshold`）。策略按名称显示，阈值按十进制字节数显示（如 `1M` 显示为 `1048576`）。`info` 不会将 `inherit` 或 `0` 换算为守护进程默认值。
 
 打印 header 字段和 map 计数。overlay 同时打印 local 和 shared。`--dir` 只看这一个目录里的文件。`--size` 只打印一行 virtual size；overlay 优先读 local 头部，local 不存在时再回退读 shared。完整 `info` 会扫描每个 chunk 的 map。多 TiB 卷用 `--size`，不要扫整张表。
 
@@ -131,7 +276,7 @@ overlay 按共享基线的头部生成本地层，不复制数据块。`--name` 
 
 `cubestorcli diff LEFT RIGHT` 或 `cubestorcli diff --name NAME`
 
-比较逻辑内容。退出码 0 表示相同，1 表示不同。位置参数可以是两个镜像路径或两个卷名；`--name` 比较 overlay 中同名的 local 和 shared，`--layer` 是它的兼容别名。
+比较逻辑内容。退出码 `0` 表示相同，`1` 表示不同，`>1` 表示命令执行失败（返回正的 Linux `errno`，其中 `EPERM` 映射为 `EACCES`）。位置参数可以是两个镜像路径或两个卷名；`--name` 比较 overlay 中同名的 local 和 shared，`--layer` 是它的兼容别名。
 
 | 参数 | 作用 |
 | --- | --- |
@@ -144,7 +289,9 @@ overlay 按共享基线的头部生成本地层，不复制数据块。`--name` 
 
 `cubestorcli check [--fix] {--name NAME | --file FILE}`
 
-检查元数据。退出码 0 表示干净或已经修完，1 表示有报告，2 表示无法修复。`--fix` 只修补能安全修补的 header 和位图，拒绝仍被映射或锁住的卷。修补是按字段写回，不会把整页 header 清零。
+检查元数据。退出码 `0` 表示干净或已经修完，`1` 表示有报告，`2` 表示无法修复（检查报告输出到标准输出）。命令失败时向标准错误输出诊断信息、标准输出为空，并返回正的 Linux `errno`，其中 `EPERM`（`1`）和 `ENOENT`（`2`）与检查结果码重叠，需结合标准输出与标准错误区分。`--fix` 拒绝仍被映射或锁住的卷。通常按字段修补；若因分配页计数损坏等原因需要重建本地头，且头部布局可信，则保留原始缓存策略和阈值。无法完整读取本地头时拒绝重建。
+
+`check --file FILE` 和 `check --dir DIR --name NAME` 无法仅凭镜像头区分 overlay 本地层与 local 后端镜像。除非使用 `local check` 或明确配置 local 后端，否则保留 `READONLY | RECLAIMABLE` 组合。任何后端上，缺少 `READONLY` 的 `RECLAIMABLE` 都是非法标记，`--fix` 会清除 `RECLAIMABLE`。
 
 ### list volume
 
@@ -173,17 +320,21 @@ NBD：
 | 参数 | 默认 | 作用 |
 | --- | --- | --- |
 | `--listen` | 配置里的 NBD 地址 | 守护进程 TCP |
+| `--control` | 配置里的 `control-socket` 或 `<control-dir>/<ip>-<port>.ctl`（root 为 `/run/cubestor/control`，非 root 回退 `$XDG_RUNTIME_DIR`/`$TMPDIR`） | 守护进程 Unix 控制套接字（供 `--reclaimable` 使用） |
 | `--device` | 内核自选空闲 `/dev/nbdN` | 指定设备 |
 | `--timeout` | 内核默认 | 内核超时秒数 |
 | `--blocksize` | 卷的块大小 | 内核逻辑块大小 |
 | `--readonly` | 可写 | 只读挂载 |
+| `--reclaimable` | false | 在守护进程持有文件锁后，通过控制套接字将已挂载的 overlay 卷标记为 `READONLY \| RECLAIMABLE`（须配合 `--readonly`） |
 
 NVMe：
 
 | 参数 | 默认 | 作用 |
 | --- | --- | --- |
 | `--listen` | 配置里的 NVMe 地址 | discovery / I/O 的 TCP |
+| `--control` | 配置里的 `control-socket` 或 `<control-dir>/<ip>-<port>.ctl`（root 为 `/run/cubestor/control`，非 root 回退 `$XDG_RUNTIME_DIR`/`$TMPDIR`） | 守护进程 Unix 控制套接字（供 `--reclaimable` 使用） |
 | `--readonly` | 可写 | 连接后把块设备设为只读 |
+| `--reclaimable` | false | 在守护进程持有文件锁后，通过控制套接字将已挂载的 overlay 卷标记为 `READONLY \| RECLAIMABLE`（须配合 `--readonly`） |
 | `--reconnect-delay` | 内核默认 | 写入 `reconnect_delay`（秒） |
 | `--ctrl-loss-tmo` | 内核默认 | 写入 `ctrl_loss_tmo`（秒，`-1` 不限） |
 | `--keep-alive-tmo` | 内核默认 | 写入 `keep_alive_tmo`（秒） |
@@ -191,29 +342,43 @@ NVMe：
 
 NVMe 直接通过内核 `/dev/nvme-fabrics` 和 `/sys/class/nvme` 连接与断开（需要加载 `nvme_tcp` / `nvme_fabrics` 内核模块，不依赖外部 `nvme-cli`）。NBD 的 `--device` 不能用在 NVMe 上。
 
-overlay 上如果配置了两个目录，attach 会先做一次 prepare。
+ublk：
+
+| 参数 | 默认 | 作用 |
+| --- | --- | --- |
+| `--listen` | 配置里的 ublk 地址（`127.0.0.1:10810`） | 守护进程 ublk 本机回环 TCP 控制地址 |
+| `--control` | 配置里的 `control-socket` 或 `<control-dir>/<ip>-<port>.ctl`（root 为 `/run/cubestor/control`，非 root 回退 `$XDG_RUNTIME_DIR`/`$TMPDIR`） | 守护进程 Unix 控制套接字（供 `--reclaimable` 使用） |
+| `--device` | 内核自选空闲 `/dev/ublkbN` | 指定 `/dev/ublkbN` 设备 |
+| `--readonly` | 可写 | 只读挂载 |
+| `--reclaimable` | false | 在守护进程持有文件锁后，通过控制套接字将已挂载的 overlay 卷标记为 `READONLY \| RECLAIMABLE`（须配合 `--readonly`） |
+| `--io-queues` | 配置里的 `io-queues`（默认 8） | 硬件队列数 |
+| `--queue-depth` | 配置里的 `queue-depth`（默认 16） | 每个硬件队列深度（`1..=1024`） |
+
+`attach` 不接受缓存参数。overlay 上如果配置了两个目录，`attach` 会先做一次 `prepare`（不提前打 `RECLAIMABLE`）。已有本地层沿用盘上的缓存设置；自动新建的本地层从共享基线模板复制两个字段。给 `attach` 传入 `--readonly --reclaimable` 会把 `READONLY | RECLAIMABLE` 推迟到守护进程持锁打开卷之后再通过控制套接字落盘，避免 `prepare` 到 `attach` 之间与后台 `reclaim` 线程发生竞态。
 
 ### detach
 
 `cubestorcli detach {--all | --device PATH | --name NAME}`
 
-三者只能选一个。`--device` 可以重复指定多个设备。设备路径自己决定处理方式：`/dev/nbdN` 走 NBD，`/dev/nvmeXnY` 走 NVMe，一次可以混着写。不依赖 `--frontend`。`--name` 和 `--all` 同时处理两边；加上 `--listen` 就只处理那个 NBD 守护进程。`--local-dir` 仅作为查找守护进程绑定信息的提示。配置成 NVMe 且没有 NBD 地址时，`--name` 和 `--all` 不扫描本机全部 NBD 设备。
+三者只能选一个。`--device` 可以重复指定多个设备。设备路径自己决定处理方式：`/dev/nbdN` 走 NBD，`/dev/nvmeXnY` 走 NVMe，`/dev/ublkbN` 走 ublk，一次可以混着写，不依赖 `--frontend`。`--name` 和 `--all` 覆盖全部活动前端；加上 `--listen` 就只限定到那个 NBD 或 ublk 守护进程。`--local-dir` 仅作为查找守护进程绑定信息的提示。配置成 NVMe 且没有 NBD 地址时，`--name` 和 `--all` 不扫描本机全部 NBD 设备。
 
-NBD 在断开前对设备 `fsync`。`--light` 只用 `sync_file_range` 写回脏页，不发 cache flush。NVMe 的断开本身不 `fsync`，`--light` 可以写，但不改变行为。
+NBD 和 ublk 在断开前对设备 `fsync`。`--light` 只用 `sync_file_range` 写回脏页，不发 cache flush。NVMe 的断开本身不 `fsync`，`--light` 可以写，但不改变行为。
 
-`--listen` 默认取配置里的 NBD 地址，不能和 NVMe 设备一起用。`--export` 仅 NBD，并且配一个 `--device`。NVMe 通过 sysfs `delete_controller` 断开对应控制器。
+如果 ublk 守护进程已停机，对 `/dev/ublkbN` 执行 `detach` 会进入离线逃生路径：校验 `/run/cubestor/ublk/` 下的绑定记录与 `sysfs_ino`，拒绝强拆仍由存活进程持有的 `LIVE` 设备，对 `QUIESCED` 设备则通过 `/dev/ublk-control` 强制停止并删除。
+
+`--listen` 默认取配置里的前端监听地址，不能和 NVMe 设备一起用。`--export` 仅 NBD，并且配一个 `--device`。NVMe 通过 sysfs `delete_controller` 断开对应控制器。
 
 ### devices
 
 `cubestorcli devices`
 
-没有参数。同时列出这个守护进程绑定的 `/dev/nbdN`，以及已经连上的 cubestor NVMe namespace。配置成 NVMe 且没有 NBD 地址时，只列 NVMe，避免把机器上无关的 NBD 设备都打出来。
+没有参数。列出这个守护进程绑定的 `/dev/nbdN`、已经连上的 cubestor NVMe namespace，以及当前 ublk 守护进程（或本机绑定记录）对应的 `/dev/ublkbN`。配置成 NVMe 且没有 NBD 地址时，会跳过无关的 NBD 设备。
 
 ### flush
 
 `cubestorcli flush --device PATH [--light]`
 
-对 `/dev` 下的块设备做 flush，NBD、ublk、NVMe 设备都可以。`--light` 只对 NBD 有意义，不把 flush 发到后端。
+对 `/dev` 下的块设备做 flush，NBD、ublk、NVMe 设备都可以。带 `--device` 时，`--light` 使用 `sync_file_range` 写回脏页而不是 `fsync`，避免把 cache flush 发到后端。
 
 不带 `--device` 时，只能对 NBD 用 `--listen` 加 `--name`，直接发 `NBD_CMD_FLUSH`。
 
@@ -221,7 +386,7 @@ NBD 在断开前对设备 `fsync`。`--light` 只用 `sync_file_range` 写回脏
 
 `cubestorcli export NAME DEST`
 
-直接读镜像文件写出。不连接 NBD 或 NVMe，也不读 `/dev` 设备。
+直接读镜像文件写出。不连接 NBD、NVMe 或 ublk，也不读 `/dev` 设备。
 
 overlay 先读本地层的映射。没有映射时读共享基线。卷打开了跟随，并且这一块还没在本地改过时，读父卷对应的数据块。
 
@@ -241,16 +406,22 @@ local 后端用 `local export`，或者配置成 local 之后直接 `export`。�
 
 `cubestorcli stats {--unix PATH | --listen ADDR:PORT}`
 
-读控制通道，不是数据面。省略地址时用配置里的 `control-socket`。没开 `metrics` 时计数是 0。
+读控制通道，不是数据面。省略地址时优先用配置里的 `control-socket`，否则使用当前前端默认的 `/run/cubestor/control/<ip>-<port>.ctl`。没开 `metrics` 时计数是 0。
 
 | 参数 | 默认 | 作用 |
 | --- | --- | --- |
 | `--unix` / `-U` | 配置里的控制套接字 | 控制套接字路径 |
 | `--listen` | 同上 | 控制通道的 TCP |
-| `--export` | 全部卷 | 只留一个名字 |
+| `--export` | 全部卷 | 只留一个卷名（仅卷统计视图） |
 | `--interval` / `--watch` | 只打一次累计表 | 秒。先累计，再按间隔打速率 |
 | `--count` | 不限 | 打完 N 张表停止。大于 1 必须有 interval |
 | `--source` | `all` | `all`、`frontend`、`backend`、`nbd` |
 | `--timestamp` | 间隔模式自带时间 | 单次表也打本地时间 |
+| `--perf` | false | 切换到按工作线程 × IO 阶段的 `p50/p90/p99` 耗时拆解表（顶部附阶段图例，末行为 `ALL` 汇总） |
+| `--perf-on` | false | 通过控制通道在线开启守护进程的阶段级 perf 采集 |
+| `--perf-off` | false | 通过控制通道在线关闭守护进程的阶段级 perf 采集 |
+| `--perf-reset` | false | 重置守护进程的阶段级 perf 直方图 |
+| `--op` | `all` | 仅与 `--perf` 配合，按请求类型过滤：`all`、`read`、`write`、`flush`、`other` |
+| `--all-stages` | false | 仅与 `--perf` 配合，强制显示全部阶段列（包括未触发的 `throttle`） |
 
 `--unix` 和 `--listen` 不能同时给。

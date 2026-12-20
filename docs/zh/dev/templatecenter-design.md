@@ -8,7 +8,7 @@ CubeTemplateCenter（TC）是从 CubeMaster 拆分出来的独立模板构建服
 
 拆分的主要理由：
 
-- **权限隔离。** 构建需要 root（`umoci unpack` 保留 uid/gid、`mkfs.ext4`、loop 设备）。把这些操作移出公开 API 进程，可以缩小爆炸半径。
+- **权限隔离。** loop-mount 与 rootfs 目录构建需要 root（`umoci unpack` 保留 uid/gid、loop 设备），只有层流式构建（§5.4）无需特权。把这些操作移出公开 API 进程，可以缩小爆炸半径。
 - **资源隔离。** 构建会瞬时打满 CPU / IO；管控面的时延 SLO 不应直接受并发构建影响。
 - **独立生命周期。** CubeMaster 主要承载 API、状态与编排；TC 主要承载构建、artifact 落盘 / 上传、对账。两者可以独立升级和排障。
 
@@ -168,6 +168,10 @@ TC 读取的变量一律是 `CUBE_TEMPLATE_CENTER_*`。CubeMaster 主要读取�
 
 新部署应只使用 `CUBE_TEMPLATE_CENTER_*` 命名。
 
+### 5.4 层流式 ext4 构建
+
+在 native 导出模式下，TC 默认优先走用户态层流式构建：将展平后的 OCI 层 tar 流直接送入 `mke2fs -t ext4 -d -`（需要带 `libarchive` 支持的 `e2fsprogs >= 1.47.1`，无需解包 rootfs 目录、loop 设备或特权）。TC 运行镜像（`ubuntu:26.04`）已内置该工具链；设置 `CUBE_TEMPLATE_CENTER_LAYER_STREAM_EXT4_ENABLED=false` 可关闭该路径。当 `mke2fs` 不支持 tar 输入、无法从 manifest 估算镜像大小，或镜像包含 `mke2fs -d -` 无法无损表达的内容（具体判定见 `layerstream.go`）时，TC 会自动回退到 rootfs 目录构建（若启用了 `CUBEMASTER_LOOP_MOUNT_EXT4_ENABLED=true` 则先尝试 loop-mount）。回退路径需要 root，因此在无特权（`CapEff=0`）的 Pod 中此类构建会失败。
+
 ## 6. 安全
 
 ### 6.1 回调认证
@@ -178,7 +182,7 @@ TC 读取的变量一律是 `CUBE_TEMPLATE_CENTER_*`。CubeMaster 主要读取�
 - CubeMaster 用常量时间与 `CUBE_TEMPLATE_CALLBACK_TOKEN` 比较
 - 不匹配返回 `401`
 
-为了兼容滚动升级，若 CubeMaster 未设置该变量，端点会暂时保持开放并打印一次警告。Helm、one-click 与 terraform 都会默认接好该密钥。
+为了兼容滚动升级，若 CubeMaster 未设置该变量，端点会暂时保持开放并打印一次警告。Helm 与 one-click 都会默认接好该密钥。
 
 ### 6.2 TC 内部端点
 

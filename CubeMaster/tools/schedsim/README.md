@@ -185,7 +185,7 @@ example.sim.yaml 把 `metric_update_timeout` 调到 86400s，同时引擎每次�
 | `cpu_alloc_rate` / `mem_alloc_rate` | Σ 用量 / Σ 原始配额（集群级，时间平均；节点配额为 Cubelet 上报的原始值，CubeMaster 已不再对配额施加超卖系数） |
 | `load_cv_cpu` / `load_cv_mem` | 节点用量率（用量/配额）总体标准差 / 均值；均值为 0 定义为 0 |
 | `jain_cpu` / `jain_mem` | Jain 公平指数 (Σx)²/(n·Σx²)；全 0 定义为 1（完全均衡） |
-| `fragmentation_ratio` | 对 trace 中**最大请求 shape**（max cpu_millis）：放不下该 shape 的节点的空闲 CPU 占总空闲 CPU 的比例。"空闲"与 cpu filter 同口径（节点上报配额 − 有效分配用量，无超卖系数），"放不下"与 filter 的 `free > req` 判定互补（`free <= maxShape`） |
+| `fragmentation_ratio` | 对 trace 中**最大请求 shape**（max cpu_millis）：放不下该 shape 的节点的空闲 CPU 占总空闲 CPU 的比例。"空闲"与 cpu filter 同口径（节点上报配额 − 有效分配用量，无超卖系数），"放不下"与 filter 的 `free >= req` 判定互补（`free < maxShape`） |
 | `herding_top1_share` | 被选中次数最多的节点占总成功放置的比例（羊群度） |
 | `template_hit_rate` | 成功放置中选中节点持有该模板本地副本的比例（分母为带模板的成功请求）。`AllowNonLocalTemplate=true` 时模拟缓存升温：远程落盘的模板随后在服务节点注册本地副本，同模板后续创建可命中，该指标因此能区分 locality 策略收益；`AllowNonLocalTemplate=false` 且配合 template_locality filter 时恒为 1（该形态下仅用于检测配置漂移） |
 | `active_nodes_avg` / `empty_nodes_avg` | 有/无运行中沙箱的节点数，时间平均 |
@@ -203,8 +203,8 @@ example.sim.yaml 把 `metric_update_timeout` 调到 86400s，同时引擎每次�
 - **空集群的 Jain 指数**：schedsim 把空输入定义为完全均衡（1）；生产
   gauge（`jainOfRatios`）对空集群报 0。两者对全 0（完全空闲）集合都返回 1。
 - **碎片率**：schedsim 的 `fragmentation_ratio` 只看 CPU，参考 shape 取
-  trace 中最大请求（`free <= shape` 即放不下，与 filter 的 `free > req`
-  严格准入互补）；生产的 `fragmented_capacity_ratio` 用集群级 MaxMvm
+  trace 中最大请求（`free < shape` 即放不下，与 filter 的 `free >= req`
+  准入互补）；生产的 `fragmented_capacity_ratio` 用集群级 MaxMvm
   shape、CPU 或内存任一不足即判放不下，并取 CPU/内存两个比例的均值。
 - **羊群度窗口**：schedsim 的 `herding_top1_share` 是单次运行全部成功
   放置中被选最多节点的占比；生产的 `scheduler_herding_top1_share{profile}`

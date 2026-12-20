@@ -137,6 +137,7 @@ func snapshotInfoFromRecord(rec *models.SnapshotRecord, replicas []ReplicaStatus
 		OriginNodeID:              rec.OriginNodeID,
 		OriginNodeIP:              rec.OriginNodeIP,
 		OriginHostFactsJSON:       rec.OriginHostFactsJSON,
+		OriginMachineType:         rec.OriginMachineType,
 		StorageBackend:            rec.Backend,
 		Backend:                   rec.Backend,
 		Mode:                      snapshotmode.Normalize(rec.Mode).String(),
@@ -201,6 +202,7 @@ type RestoreSource struct {
 	OriginNodeID              string
 	OriginNodeIP              string
 	OriginHostFactsJSON       string
+	OriginMachineType         string
 	InstanceType              string
 	ExportUUIDs               string
 	RootfsSizeBytesAtSnapshot uint64
@@ -224,6 +226,7 @@ func GetSnapshotRestoreSource(ctx context.Context, snapshotID string) (*RestoreS
 		OriginNodeID:              rec.OriginNodeID,
 		OriginNodeIP:              rec.OriginNodeIP,
 		OriginHostFactsJSON:       rec.OriginHostFactsJSON,
+		OriginMachineType:         rec.OriginMachineType,
 		InstanceType:              rec.InstanceType,
 		ExportUUIDs:               rec.ExportUUIDs,
 		RootfsSizeBytesAtSnapshot: rec.RootfsSizeBytesAtSnapshot,
