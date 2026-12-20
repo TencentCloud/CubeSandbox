@@ -91,6 +91,7 @@ impl TestEnv {
                     threads: Some(8),
                     conn_batch: 4,
                     readonly,
+                    max_io_size: None,
                 },
                 Arc::new(backend),
             ) {
@@ -6383,6 +6384,7 @@ fn test_concurrent_multiconn_and_local_clone_data_integrity() {
             threads: Some(4),
             conn_batch: 4,
             readonly: false,
+            max_io_size: None,
         },
         Arc::new(fbackend),
     )
@@ -7204,6 +7206,7 @@ fn test_shared_fallback_writes_shared_until_sync() {
             threads: Some(2),
             conn_batch: 1,
             readonly: false,
+            max_io_size: None,
         },
         Arc::new(backend),
     )
@@ -7230,6 +7233,7 @@ fn test_shared_fallback_writes_shared_until_sync() {
             threads: Some(2),
             conn_batch: 1,
             readonly: false,
+            max_io_size: None,
         },
         Arc::new(backend),
     )
@@ -7303,6 +7307,7 @@ fn test_shared_fallback_writes_shared_until_sync() {
             threads: Some(2),
             conn_batch: 1,
             readonly: false,
+            max_io_size: None,
         },
         Arc::new(backend),
     )
@@ -7420,6 +7425,7 @@ fn test_shared_cache_off_and_all() {
                 threads: Some(2),
                 conn_batch: 1,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -8138,6 +8144,7 @@ fn test_local_block_remap_lifecycle_overwrites_cache_zeroes_clone_and_sync() {
                 threads: Some(4),
                 conn_batch: 4,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -8494,6 +8501,7 @@ fn test_local_block_remap_shared_fallback_sync_and_check() {
                 threads: Some(2),
                 conn_batch: 1,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -8543,6 +8551,7 @@ fn test_local_block_remap_shared_fallback_sync_and_check() {
                 threads: Some(2),
                 conn_batch: 1,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -8575,6 +8584,7 @@ fn test_local_block_remap_shared_fallback_sync_and_check() {
                 threads: Some(2),
                 conn_batch: 1,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -8615,6 +8625,7 @@ fn test_local_block_remap_shared_fallback_sync_and_check() {
                 threads: Some(2),
                 conn_batch: 1,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -8686,6 +8697,7 @@ fn test_local_block_remap_shared_fallback_sync_and_check() {
                 threads: Some(2),
                 conn_batch: 1,
                 readonly: true,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -8748,6 +8760,7 @@ fn test_local_block_remap_multichunk_and_verify() {
                 threads: Some(4),
                 conn_batch: 4,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -8794,6 +8807,7 @@ fn test_local_block_remap_multichunk_and_verify() {
                 threads: Some(4),
                 conn_batch: 4,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -8858,6 +8872,7 @@ fn test_local_block_remap_multichunk_and_verify() {
                 threads: Some(4),
                 conn_batch: 4,
                 readonly: true,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -8984,6 +8999,7 @@ fn test_local_block_remap_randomized_matrix_clone_export_diff_and_reclaim() {
                 threads: Some(4),
                 conn_batch: 4,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -9786,6 +9802,7 @@ fn test_local_block_remap_fallback_crash_recovery_multi_cycle_verify_and_reclaim
                 threads: Some(2),
                 conn_batch: 1,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -9835,6 +9852,7 @@ fn test_local_block_remap_fallback_crash_recovery_multi_cycle_verify_and_reclaim
                 threads: Some(2),
                 conn_batch: 1,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -9866,6 +9884,7 @@ fn test_local_block_remap_fallback_crash_recovery_multi_cycle_verify_and_reclaim
                     threads: Some(2),
                     conn_batch: 1,
                     readonly: false,
+                    max_io_size: None,
                 },
                 Arc::new(backend),
             )
@@ -9917,6 +9936,7 @@ fn test_local_block_remap_fallback_crash_recovery_multi_cycle_verify_and_reclaim
                     threads: Some(2),
                     conn_batch: 1,
                     readonly: false,
+                    max_io_size: None,
                 },
                 Arc::new(backend),
             )
@@ -9962,6 +9982,7 @@ fn test_local_block_remap_fallback_crash_recovery_multi_cycle_verify_and_reclaim
                     threads: Some(2),
                     conn_batch: 1,
                     readonly: false,
+                    max_io_size: None,
                 },
                 Arc::new(backend),
             )
@@ -10071,6 +10092,7 @@ fn test_local_block_remap_fallback_crash_recovery_multi_cycle_verify_and_reclaim
                 threads: Some(2),
                 conn_batch: 1,
                 readonly: true,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -10157,6 +10179,7 @@ fn test_local_block_remap_concurrent_clients_follow_chain_and_resize() {
                 threads: Some(8),
                 conn_batch: 4,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -10457,6 +10480,7 @@ fn test_control_set_local_flags_attach_reclaim_and_cli_validation() {
             readonly: false,
             threads: Some(2),
             conn_batch: 8,
+            max_io_size: None,
         },
         backend,
     )

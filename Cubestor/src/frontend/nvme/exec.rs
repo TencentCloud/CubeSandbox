@@ -228,7 +228,7 @@ fn identify(controller: &Controller, cid: u16, sqe: &[u8; 64]) -> Step {
     let cns = (u32_at(sqe, 40) & 0xff) as u8;
     let nsid = u32_at(sqe, 4);
     let want = sgl_len(sqe).max(1) as usize;
-    if want > wire::MAX_TRANSFER {
+    if want > controller.max_transfer.max(wire::MAX_TRANSFER) {
         return status(cid, INVALID_FIELD);
     }
     let page = match cns {
@@ -259,7 +259,7 @@ fn get_log(target: &Target, controller: &Controller, cid: u16, sqe: &[u8; 64]) -
     } else {
         nbytes as usize
     };
-    if want > wire::MAX_TRANSFER {
+    if want > controller.max_transfer.max(wire::MAX_TRANSFER) {
         return status(cid, INVALID_FIELD);
     }
     let page = match lid {
@@ -415,7 +415,6 @@ pub(super) fn recycle_response_buf(buf: Vec<u8>) {
 }
 
 fn take_write_buf(len: usize) -> Option<AlignedBuf> {
-    debug_assert!(len <= wire::MAX_TRANSFER);
     let mut buf = WRITE_BUF.with(|slot| slot.replace(AlignedBuf::empty()));
     if len > buf.capacity() {
         return AlignedBuf::try_new(len);
@@ -465,7 +464,7 @@ fn write_cmd(
             ))
         }
         SGL_TRANSPORT => {
-            if !data.is_empty() || len > wire::MAX_TRANSFER as u32 {
+            if !data.is_empty() || len > controller.max_transfer as u32 {
                 return Ok(status(cid, INVALID_FIELD));
             }
             let Some(ttag) = pendings.iter().position(|slot| slot.is_none()) else {
@@ -623,7 +622,7 @@ fn xfer(controller: &Controller, sqe: &[u8; 64]) -> Result<(u64, u32), u16> {
     let slba = u64::from(u32_at(sqe, 40)) | (u64::from(u32_at(sqe, 44)) << 32);
     let nlb = (u32_at(sqe, 48) & 0xffff) + 1;
     let len = nlb << 9;
-    if len == 0 || len > wire::MAX_TRANSFER as u32 {
+    if len == 0 || len > controller.max_transfer as u32 {
         return Err(INVALID_FIELD);
     }
     if slba
@@ -663,7 +662,7 @@ fn id_controller(controller: &Controller) -> Vec<u8> {
         id[516..520].copy_from_slice(&1u32.to_le_bytes());
         id[520..522].copy_from_slice(&(1u16 << 3).to_le_bytes());
         id[525] = 1;
-        id[77] = 5;
+        id[77] = (controller.max_transfer / 4096).trailing_zeros() as u8;
         id[536..540].copy_from_slice(&1u32.to_le_bytes());
         let ioccsz: u32 = (64 + 16 * 1024) / 16;
         id[1792..1796].copy_from_slice(&ioccsz.to_le_bytes());
@@ -845,7 +844,13 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         local::create(&dir, "vol", 65536, 0, 4096).unwrap();
         let backend = Arc::new(LocalBackend::open(&dir, false).unwrap());
-        let target = Target::new(backend, false, 1, "127.0.0.1:0".parse().unwrap());
+        let target = Target::new(
+            backend,
+            false,
+            1,
+            super::super::wire::MAX_TRANSFER,
+            "127.0.0.1:0".parse().unwrap(),
+        );
         let mut connect = [0; 64];
         connect[0] = 0x7f;
         connect[4] = 1;

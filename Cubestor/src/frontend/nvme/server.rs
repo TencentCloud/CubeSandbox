@@ -100,6 +100,7 @@ pub struct NvmeConfig {
     pub conn_batch: usize,
     pub readonly: bool,
     pub io_queues: u16,
+    pub max_io_size: Option<u32>,
 }
 
 pub struct NvmeServer {
@@ -132,11 +133,23 @@ impl NvmeServer {
             .threads
             .unwrap_or_else(crate::frontend::default_worker_threads)
             .max(1);
+        let max_transfer = match cfg.max_io_size {
+            Some(bytes) => {
+                crate::config::validate_frontend_max_io_size(bytes).map_err(Error::einval)? as usize
+            }
+            None => wire::MAX_TRANSFER,
+        };
         let pool = WorkerPool::start(threads, cfg.conn_batch)
             .map_err(|e| Error::from_io("start nvme workers", e))?;
-        let target = Target::new(Arc::clone(&backend), cfg.readonly, cfg.io_queues, bound);
+        let target = Target::new(
+            Arc::clone(&backend),
+            cfg.readonly,
+            cfg.io_queues,
+            max_transfer,
+            bound,
+        );
         observe::info(format_args!(
-            "nvme listening {bound} threads {threads} io-queues {} readonly {}",
+            "nvme listening {bound} threads {threads} io-queues {} max-io-size {max_transfer} readonly {}",
             cfg.io_queues, cfg.readonly
         ));
 
@@ -318,14 +331,18 @@ fn handshake(stream: TcpStream, pool: &Arc<PoolShared>, target: &Arc<Target>) ->
     let _ = stream.set_nodelay(true);
     stream.set_nonblocking(false)?;
     set_timeout(stream.as_raw_fd(), HANDSHAKE_TIMEOUT_SECS);
-    let Pdu::IcReq { pfv, hpda, digest } = wire::read_pdu(stream.as_raw_fd())? else {
+    let max_transfer = target.max_transfer();
+    let Pdu::IcReq { pfv, hpda, digest } =
+        wire::read_pdu_with_max(stream.as_raw_fd(), max_transfer)?
+    else {
         return Err(io::Error::new(ErrorKind::InvalidData, "expected ICReq"));
     };
     if pfv != 0 || hpda != 0 || digest != 0 {
         return Err(io::Error::new(ErrorKind::InvalidData, "unsupported ICReq"));
     }
-    wire::send_icresp(stream.as_raw_fd(), wire::MAX_TRANSFER as u32)?;
-    let Pdu::Capsule { sqe, data } = wire::read_pdu(stream.as_raw_fd())? else {
+    wire::send_icresp(stream.as_raw_fd(), max_transfer as u32)?;
+    let Pdu::Capsule { sqe, data } = wire::read_pdu_with_max(stream.as_raw_fd(), max_transfer)?
+    else {
         return Err(io::Error::new(ErrorKind::InvalidData, "expected Connect"));
     };
     let result = target.connect(&sqe, &data);
@@ -334,7 +351,7 @@ fn handshake(stream: TcpStream, pool: &Arc<PoolShared>, target: &Arc<Target>) ->
     let depth = result.queue.as_ref().map(|q| q.depth).unwrap_or(2);
     let disabled = result.queue.as_ref().is_some_and(|q| q.sqhd_disabled);
     let qid = result.queue.as_ref().map(|q| q.qid).unwrap_or(0);
-    if let Err(err) = wire::send_completion(
+    if let Err(err) = wire::send_completion_with_max(
         fd,
         qid,
         &mut sqhd,
@@ -345,6 +362,7 @@ fn handshake(stream: TcpStream, pool: &Arc<PoolShared>, target: &Arc<Target>) ->
         0,
         result.status,
         &[],
+        max_transfer,
     ) {
         if let Some(queue) = result.queue {
             abandon(target, &queue);

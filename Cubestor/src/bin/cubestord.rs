@@ -145,9 +145,9 @@ fn print_usage() {
          Common: --threads N --conn-batch N --metrics --perf --metrics-listen ADDR:PORT|off --multi-instance --debug --readonly --pidfile FILE --daemon --run CMD\n\
          \x20        --log-level error|warn|info|debug --log-file FILE --stats-file FILE\n\
          \x20        --control PATH|ADDR:PORT --verify-policy off|warn|error|abort|fence\n\
-         Frontend nvme: --listen ADDR:PORT (default 127.0.0.1:4420) [--io-queues N]\n\
-         Frontend nbd: --listen ADDR:PORT (default 127.0.0.1:10809)\n\
-         Frontend ublk: --listen ADDR:PORT (default 127.0.0.1:10810) [--io-queues N] [--queue-depth N]\n\
+         Frontend nvme: --listen ADDR:PORT (default 127.0.0.1:4420) [--io-queues N] [--max-io-size SIZE]\n\
+         Frontend nbd: --listen ADDR:PORT (default 127.0.0.1:10809) [--max-io-size SIZE]\n\
+         Frontend ublk: --listen ADDR:PORT (default 127.0.0.1:10810) [--io-queues N] [--queue-depth N] [--max-io-size SIZE]\n\
          Backend overlay: --local-dir DIR [--follow[=BOOL]] and one of:\n\
          \x20        --shared-dir DIR | --shared-plugin-so FILE [--shared-plugin-so-config CONFIG] | --shared-plugin-grpc ENDPOINT\n\
          \x20        [--shared-fallback-low MB] [--shared-fallback-high MB]\n\

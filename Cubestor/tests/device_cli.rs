@@ -42,6 +42,7 @@ fn nvme_attach_lists_and_detaches_the_namespace() {
             conn_batch: 4,
             readonly: false,
             io_queues: 2,
+            max_io_size: None,
         },
         Arc::new(backend),
     )
@@ -758,4 +759,186 @@ fn cubestorcli(config: &Path, args: &[&str]) -> std::process::Output {
     cmd.arg("-c").arg(config);
     cmd.args(args);
     cmd.output().expect("run cubestorcli")
+}
+
+#[test]
+#[ignore = "requires root and kernel /dev/nvme-fabrics"]
+fn nvme_max_io_size_updates_kernel_max_hw_sectors_and_writearound_io() {
+    for (cfg_val, want_kb) in [("64K", 64u32), ("512K", 512u32), ("1M", 1024u32)] {
+        let root = PathBuf::from(format!(
+            "/tmp/cubestor-nvme-maxio-{cfg_val}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let vol = format!("maxio-{cfg_val}");
+        local::create(&root, &vol, 8 * 1024 * 1024, 0, 4096).unwrap();
+
+        let listen = reserve_loopback_port();
+        let ctl = root.join("cubestord.ctl");
+        let conf = root.join("cubestord.conf");
+        fs::write(
+            &conf,
+            format!(
+                "[common]\nthreads = 2\ncontrol-socket = {}\n\n\
+                 [frontend]\ntype = nvme\nlisten = {listen}\nio-queues = 2\nmax-io-size = {cfg_val}\n\n\
+                 [backend]\ntype = local\ndir = {}\nlocal-cache-policy = writearound\n",
+                ctl.display(),
+                root.display()
+            ),
+        )
+        .unwrap();
+
+        let nqn = nqn_for_export(&vol).unwrap();
+        let _disconnect = Disconnect(nqn);
+        let mut daemon = spawn_cubestord(&conf, &ctl);
+
+        let attach = cubestorcli(&conf, &["attach", "--name", &vol]);
+        assert!(
+            attach.status.success(),
+            "attach failed: {}",
+            String::from_utf8_lossy(&attach.stderr)
+        );
+        let dev = parse_device(&String::from_utf8_lossy(&attach.stdout));
+        let dev_name = Path::new(&dev).file_name().unwrap().to_str().unwrap();
+        let max_hw_kb: u32 =
+            fs::read_to_string(format!("/sys/block/{dev_name}/queue/max_hw_sectors_kb"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+        assert_eq!(
+            max_hw_kb, want_kb,
+            "NVMe max_hw_sectors_kb mismatch for max-io-size={cfg_val}"
+        );
+
+        let bytes = 1024 * 1024usize;
+        let payload: Vec<u8> = (0..bytes)
+            .map(|i| ((i / 4096) as u8).wrapping_mul(29).wrapping_add(11))
+            .collect();
+        {
+            let mut f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&dev)
+                .unwrap();
+            f.write_all(&payload).unwrap();
+            f.sync_all().unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            let mut got = vec![0u8; bytes];
+            f.read_exact(&mut got).unwrap();
+            assert_eq!(got, payload);
+        }
+
+        let detach = cubestorcli(&conf, &["detach", "--name", &vol]);
+        assert!(
+            detach.status.success(),
+            "detach failed: {}",
+            String::from_utf8_lossy(&detach.stderr)
+        );
+        stop_cubestord(&mut daemon);
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[test]
+#[ignore = "requires root and kernel /dev/nbdN"]
+fn nbd_max_io_size_updates_kernel_max_sectors_and_writearound_io() {
+    struct NbdCleanup {
+        conf: PathBuf,
+        vol: String,
+        attached: bool,
+        daemon: std::process::Child,
+        root: PathBuf,
+    }
+    impl Drop for NbdCleanup {
+        fn drop(&mut self) {
+            if self.attached {
+                let _ = cubestorcli(&self.conf, &["detach", "--name", &self.vol]);
+            }
+            stop_cubestord(&mut self.daemon);
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    for (cfg_val, want_kb) in [("64K", 64u32), ("512K", 512u32), ("1M", 1024u32)] {
+        let root = PathBuf::from(format!(
+            "/tmp/cubestor-nbd-maxio-{cfg_val}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let vol = format!("nbd-maxio-{cfg_val}");
+        local::create(&root, &vol, 8 * 1024 * 1024, 0, 4096).unwrap();
+
+        let listen = reserve_loopback_port();
+        let ctl = root.join("cubestord.ctl");
+        let conf = root.join("cubestord.conf");
+        fs::write(
+            &conf,
+            format!(
+                "[common]\nthreads = 2\ncontrol-socket = {}\n\n\
+                 [frontend]\ntype = nbd\nlisten = {listen}\nmax-io-size = {cfg_val}\n\n\
+                 [backend]\ntype = local\ndir = {}\nlocal-cache-policy = writearound\n",
+                ctl.display(),
+                root.display()
+            ),
+        )
+        .unwrap();
+
+        let mut guard = NbdCleanup {
+            conf: conf.clone(),
+            vol: vol.clone(),
+            attached: false,
+            daemon: spawn_cubestord(&conf, &ctl),
+            root: root.clone(),
+        };
+
+        let attach = cubestorcli(&conf, &["attach", "--name", &vol]);
+        assert!(
+            attach.status.success(),
+            "nbd attach failed: {}",
+            String::from_utf8_lossy(&attach.stderr)
+        );
+        guard.attached = true;
+        let dev = parse_device(&String::from_utf8_lossy(&attach.stdout));
+        let dev_name = Path::new(&dev).file_name().unwrap().to_str().unwrap();
+        let max_sectors_kb: u32 =
+            fs::read_to_string(format!("/sys/block/{dev_name}/queue/max_sectors_kb"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+        assert_eq!(
+            max_sectors_kb, want_kb,
+            "NBD max_sectors_kb mismatch for max-io-size={cfg_val}"
+        );
+
+        let bytes = 1024 * 1024usize;
+        let payload: Vec<u8> = (0..bytes)
+            .map(|i| ((i / 4096) as u8).wrapping_mul(37).wrapping_add(19))
+            .collect();
+        {
+            let mut f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&dev)
+                .unwrap();
+            f.write_all(&payload).unwrap();
+            f.sync_all().unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            let mut got = vec![0u8; bytes];
+            f.read_exact(&mut got).unwrap();
+            assert_eq!(got, payload);
+        }
+
+        let detach = cubestorcli(&conf, &["detach", "--name", &vol]);
+        assert!(
+            detach.status.success(),
+            "nbd detach failed: {}",
+            String::from_utf8_lossy(&detach.stderr)
+        );
+        guard.attached = false;
+        drop(guard);
+    }
 }

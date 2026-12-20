@@ -37,12 +37,18 @@ Omitting `type` selects `nvme` with listen `127.0.0.1:4420`.
 | `listen` | `127.0.0.1:4420` for NVMe; `127.0.0.1:10809` for NBD; `127.0.0.1:10810` for ublk | Loopback TCP listener (data plane for NBD/NVMe; control endpoint for ublk) |
 | `io-queues` | 4 for NVMe; 8 for ublk | Maximum I/O queues (NVMe) or default hardware queues per device (ublk); invalid for NBD |
 | `queue-depth` | 16 for ublk | Default queue depth per hardware queue (`1..=1024`); ublk only |
+| `max-io-size` | protocol default (`128K` NVMe, `512K` ublk, `64M` NBD) | Optional maximum single I/O transfer size shared across all frontends (CLI flag: `--max-io-size`, power of two in `64K..=1M`, e.g. `256K`, `512K`, `1M`). Sets NVMe `MDTS`/`MAXH2CDATA`, ublk `max_io_buf_bytes`/`max_sectors`, and NBD `NBD_INFO_BLOCK_SIZE` max block size |
 | `vol-read-iops` | 0 | Per-volume read IOPS limit |
 | `vol-read-bandwidth` | 0 | Per-volume read bytes/second limit |
 | `vol-write-iops` | 0 | Per-volume write IOPS limit |
 | `vol-write-bandwidth` | 0 | Per-volume write bytes/second limit |
 
 Zero disables a limit.
+
+Notes on `max-io-size`:
+- **Applies on new attachments**: Changing `max-io-size` and restarting `cubestord` only affects newly attached devices. Existing ublk devices recovered via `USER_RECOVERY` retain their original `max_io_buf_bytes`, and existing NVMe/NBD connections keep their previously negotiated limits until re-attached.
+- **NBD kernel sync**: For NBD, `cubestorcli attach` reads the advertised `NBD_INFO_BLOCK_SIZE` maximum and writes `/sys/block/nbdN/queue/max_sectors_kb` automatically. Older CLI binaries or third-party `nbd-client` tools do not update `max_sectors_kb` (Linux defaults to 128 KiB), so values `< 128K` may trigger `EINVAL` and values `> 128K` will not take effect unless attached with a matching `cubestorcli`.
+- **Interaction with `shared-cache-max-io`**: On overlay, `[backend] shared-cache-max-io` defaults to `256K`. Raising `max-io-size` to `512K` or `1M` allows larger reads to stream directly from the shared layer without copying into the local cache unless `shared-cache-max-io` is raised (or set to `0`) as well.
 
 ## `[backend]`
 

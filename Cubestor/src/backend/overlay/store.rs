@@ -55,8 +55,8 @@ use crate::io_util::{
 
 const PAGE_LOCKS: usize = 1024;
 /// Maximum aligned pages coalesced under one page-lock batch during writes and
-/// shared-to-local cache fills (`256 KiB` at 4 KiB blocks; must stay `< PAGE_LOCKS`).
-const MAX_BATCH_PAGES: usize = 64;
+/// shared-to-local cache fills (`1 MiB` at 4 KiB blocks; must stay `< PAGE_LOCKS`).
+const MAX_BATCH_PAGES: usize = 256;
 /// Default sliding preallocation window (`fallocate(FALLOC_FL_KEEP_SIZE)`) for
 /// newly allocated sequential blocks in local writable images. `0` disables
 /// preallocation.
@@ -6247,7 +6247,7 @@ impl ExportSession {
             let in_chunk_rem = (cblk - (start_page % cblk)) as usize;
             let chunk_take = remaining_pages.min(in_chunk_rem);
             // Avoid splitting a multi-page contiguous discard on the
-            // MAX_BATCH_PAGES boundary into `64 + 1`, which would otherwise
+            // MAX_BATCH_PAGES boundary into `256 + 1`, which would otherwise
             // turn the trailing page right next to a punched hole into a
             // single-block zero-fill.
             let count = if chunk_take > MAX_BATCH_PAGES && chunk_take % MAX_BATCH_PAGES == 1 {
@@ -8167,7 +8167,8 @@ mod tests {
         fs::create_dir_all(&local_dir).unwrap();
         fs::create_dir_all(&shared_dir).unwrap();
         let block = 4096usize;
-        let nentries = 96u32;
+        let write_pages = MAX_BATCH_PAGES + 16;
+        let nentries = (write_pages + 16) as u32;
         let mut shared_map = vec![CUBESTOR_ABSENT; nentries as usize];
         let mut shared_blocks = Vec::new();
         for p in 0..16u32 {
@@ -8236,10 +8237,10 @@ mod tests {
             );
         }
 
-        // Multi-batch aligned write (80 pages > MAX_BATCH_PAGES=64) overlapping cached
-        // pages 8..16 and unmapped pages 16..88, WITHOUT calling flush().
-        let mut wbuf = vec![0u8; 80 * block];
-        for p in 0..80 {
+        // Multi-batch aligned write (> MAX_BATCH_PAGES) overlapping cached
+        // pages 8..16 and unmapped pages 16..8+write_pages, WITHOUT calling flush().
+        let mut wbuf = vec![0u8; write_pages * block];
+        for p in 0..write_pages {
             wbuf[p * block..(p + 1) * block].fill((0x80 + (p % 64)) as u8);
         }
         session.pwrite(&wbuf, (8 * block) as u64).unwrap();
@@ -8248,7 +8249,7 @@ mod tests {
         session.pwrite(&ow, (10 * block) as u64).unwrap();
 
         // Inspect on-disk local file directly via pread BEFORE flush or close:
-        // MAP_SHARED must already expose cached pages 0..8 and written pages 8..88.
+        // MAP_SHARED must already expose cached pages 0..8 and written pages 8..8+write_pages.
         for p in 0..8u64 {
             let w = map_word(&local_path, p);
             assert!(
@@ -8256,7 +8257,7 @@ mod tests {
                 "page {p} should be cached in mmap: {w:#x}"
             );
         }
-        for p in 8..88u64 {
+        for p in 8..(8 + write_pages as u64) {
             let w = map_word(&local_path, p);
             assert!(
                 cubestor_is_block(w) && (w & CUBESTOR_FROM_SHARED) == 0,
