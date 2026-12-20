@@ -4,7 +4,6 @@
 package cubebox
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -12,10 +11,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
-	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/restartpolicy"
-	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/semaphore"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
-	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
@@ -34,55 +30,34 @@ func TestQueuedRestartPreservesCurrentNetworkPolicy(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		live, want *cubebox.CubeNetworkConfig
-		missingRaw bool
 	}{
 		{name: "updated_policy", live: currentPolicy, want: currentPolicy},
 		{name: "empty_policy_overrides_original", live: &cubebox.CubeNetworkConfig{}, want: &cubebox.CubeNetworkConfig{}},
 		{name: "legacy_missing_live_policy", want: oldPolicy},
-		{name: "missing_original_request", live: currentPolicy, want: currentPolicy, missingRaw: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sb := newCubeboxWithStatusForTest("sb-restart-network", cubeboxstore.Status{StartedAt: 1})
 			req := resumeReplaceRequest(sb.ID)
-			req.CubeNetworkConfig = cloneCubeNetworkConfig(oldPolicy)
-			sb.FirstContainer().Config = proto.Clone(req.Containers[0]).(*cubebox.ContainerConfig)
-			require.NoError(t, sb.SetOriginalRequest(req))
-			payload := hotplugVolumePayload{VolumeID: "data", ContainerPath: "/data", Driver: "cos", PrivateData: "config", ReadOnly: true}
-			_, err := mergeHotplugBinding(sb, payload)
-			require.NoError(t, err)
-			if tc.missingRaw {
-				req, err = sb.CopyOriginalRequest()
-				require.NoError(t, err)
-				sb.OriginalRequest = nil
-			}
+			req.CubeNetworkConfig = oldPolicy
+			setupQueuedRestart(t, sb, req)
 			sb.CubeNetworkConfig = cloneCubeNetworkConfig(tc.live)
 			raw := append([]byte(nil), sb.OriginalRequest...)
-			caller := proto.Clone(req)
-			var startup *cubebox.RunCubeSandboxRequest
-			flow := &fakeCreateFlow{onCreate: func(opts *workflow.CreateContext) error {
-				startup = opts.ReqInfo
-				return nil
-			}}
+			flow := &restartRecordingFlow{}
 			s := queuedRestartServiceForTest(sb, flow)
-			rsp, class, effective, err := s.restartClassified(context.Background(), req)
+			rsp, class, err := s.restartClassified(t.Context(), sb.ID)
 			require.NoError(t, err)
 			require.Equal(t, errorcode.ErrorCode_Success, rsp.GetRet().GetRetCode(), rsp.GetRet().GetRetMsg())
 			require.Equal(t, restartOK, class)
-			require.True(t, proto.Equal(tc.want, startup.GetCubeNetworkConfig()), "rebuild must preserve the live policy, including an explicit empty policy")
-			complete, err := describeVolumeBinding(startup.GetVolumes(), requestMounts(startup), startup.GetAnnotations(), payload)
-			require.NoError(t, err)
-			require.True(t, complete, "current policy and confirmed hotplug must survive together")
-			require.Equal(t, raw, sb.OriginalRequest)
-			require.True(t, proto.Equal(caller, req), "fallback must not change its caller")
-			require.True(t, proto.Equal(tc.want, effective.GetCubeNetworkConfig()))
-			if tc.live != nil && len(tc.live.Rules) != 0 {
-				*effective.CubeNetworkConfig.AllowInternetAccess = true
-				effective.CubeNetworkConfig.AllowOut[0] = "changed"
-				effective.CubeNetworkConfig.Rules[0].Name = "changed"
-				require.True(t, proto.Equal(tc.live, sb.CubeNetworkConfig), "the effective request must not alias live metadata")
-				require.True(t, proto.Equal(tc.want, startup.GetCubeNetworkConfig()), "workflow input must be an independent clone")
-				require.True(t, proto.Equal(caller, req))
+			require.Equal(t, 1, flow.createCalls)
+			got := flow.startup.ReqInfo.GetCubeNetworkConfig()
+			require.True(t, proto.Equal(tc.want, got), "rebuild policy: got %v, want %v", got, tc.want)
+			if len(got.GetRules()) != 0 {
+				*got.AllowInternetAccess = true
+				got.AllowOut[0] = "changed"
+				got.Rules[0].Name = "changed"
 			}
+			require.True(t, proto.Equal(tc.live, sb.CubeNetworkConfig), "workflow input must not alias live metadata")
+			require.Equal(t, raw, sb.OriginalRequest)
 		})
 	}
 }
@@ -91,17 +66,14 @@ func TestQueuedRestartPreservesNetworkPolicyAfterResume(t *testing.T) {
 	restoreNumaQueries(t, 0, 1)
 	sb := resumableForCreateTest("sb-restart-resumed-network", "1000m", "2Gi")
 	initial := resumeReplaceRequest(sb.ID)
-	initial.RestartPolicy = restartpolicy.OnFailure
 	initial.CubeNetworkConfig = &cubebox.CubeNetworkConfig{AllowInternetAccess: proto.Bool(true)}
-	sb.FirstContainer().Config = proto.Clone(initial.Containers[0]).(*cubebox.ContainerConfig)
-	require.NoError(t, sb.SetOriginalRequest(initial))
+	setupQueuedRestart(t, sb, initial)
 	payload := hotplugVolumePayload{VolumeID: "data", ContainerPath: "/data", Driver: "cos", PrivateData: "config", ReadOnly: true}
 	_, err := mergeHotplugBinding(sb, payload)
 	require.NoError(t, err)
-	// Start at the persisted state produced by Update(network): the live field
-	// changed, while OriginalRequest still contains the creation-time policy.
-	current := &cubebox.CubeNetworkConfig{AllowInternetAccess: proto.Bool(false), DenyOut: []string{"0.0.0.0/0"}}
-	sb.CubeNetworkConfig = cloneCubeNetworkConfig(current)
+	// Update(network) changes the live field, leaving the original request intact.
+	paused := &cubebox.CubeNetworkConfig{AllowInternetAccess: proto.Bool(false), DenyOut: []string{"0.0.0.0/0"}}
+	sb.CubeNetworkConfig = cloneCubeNetworkConfig(paused)
 	raw := append([]byte(nil), sb.OriginalRequest...)
 	entry := &storage.SnapshotCatalogEntry{SnapshotID: "snap-restart-resumed-network", SnapshotPath: t.TempDir(), Kind: storage.CatalogKindPauseSnapshot}
 	require.NoError(t, storage.WriteSnapshotCatalogFor(cow.BackendXFS, entry))
@@ -111,32 +83,33 @@ func TestQueuedRestartPreservesNetworkPolicyAfterResume(t *testing.T) {
 	resume.Annotations[constants.MasterAnnotationPauseSnapshotID] = entry.SnapshotID
 	resume.Annotations[constants.MasterAnnotationStorageBackend] = cow.BackendXFS
 	resume.Annotations[cubebox.AnnotationPluginVolumeSources] = sb.Annotations[cubebox.AnnotationPluginVolumeSources]
-	var startup *cubebox.RunCubeSandboxRequest
-	flow := &fakeCreateFlow{onCreate: func(opts *workflow.CreateContext) error {
-		startup = opts.ReqInfo
-		return nil
-	}}
+	flow := &restartRecordingFlow{}
 	s, _ := resumeCreateService(t, sb, []*cubeboxstore.CubeBox{sb}, flow, 1, 16000, "8Gi")
-	s.expandPauseSnapshotPackageFn = nil // Read and expand the actual packed spec.
-	s.engine.AddFlow("destroy", &workflow.Workflow{Name: "destroy", Limiter: semaphore.NewLimiter(1), Steps: []*workflow.Step{{Name: flow.ID(), Actions: []workflow.Flow{flow}}}})
-	rsp, err := s.Create(context.Background(), resume)
+	s.expandPauseSnapshotPackageFn = nil // Expand the actual packed spec.
+	addRestartDestroyFlow(s, flow)
+	rsp, err := s.Create(t.Context(), resume)
 	require.NoError(t, err)
 	require.Equal(t, errorcode.ErrorCode_Success, rsp.GetRet().GetRetCode(), rsp.GetRet().GetRetMsg())
-	require.True(t, proto.Equal(current, startup.GetCubeNetworkConfig()), "resume must use the updated policy from the pause package")
-	// The workflow is a VM double; mark it Running without modelling row creation.
-	// Assertions below cover the real service's rebuild input, not a guest NIC.
+	require.Equal(t, 1, flow.createCalls)
+	require.True(t, proto.Equal(paused, flow.startup.ReqInfo.GetCubeNetworkConfig()))
+
+	// The fake flow did not create a new row. Mark it running and change the
+	// policy again so neither the expanded resume request nor the original can pass.
 	require.NoError(t, sb.GetStatus().Update(func(st cubeboxstore.Status) (cubeboxstore.Status, error) {
 		st.PausedAt = 0
 		st.StartedAt = time.Now().UnixNano()
 		return st, nil
 	}))
-	rsp, err = s.Restart(context.Background(), resume)
+	updated := &cubebox.CubeNetworkConfig{AllowInternetAccess: proto.Bool(false), AllowOut: []string{"10.0.0.0/8"}}
+	sb.CubeNetworkConfig = cloneCubeNetworkConfig(updated)
+	rsp, class, err := s.restartClassified(t.Context(), sb.ID)
 	require.NoError(t, err)
 	require.Equal(t, errorcode.ErrorCode_Success, rsp.GetRet().GetRetCode(), rsp.GetRet().GetRetMsg())
-	require.True(t, proto.Equal(current, startup.GetCubeNetworkConfig()), "restart after resume must retain the updated policy")
-	complete, err := describeVolumeBinding(startup.GetVolumes(), requestMounts(startup), startup.GetAnnotations(), payload)
-	require.NoError(t, err)
-	require.True(t, complete)
-	require.Equal(t, raw, sb.OriginalRequest, "resume/restart must not rewrite the old request bytes")
+	require.Equal(t, restartOK, class)
+	require.Equal(t, 1, flow.destroyCalls)
 	require.Equal(t, 2, flow.createCalls)
+	startup := flow.startup.ReqInfo
+	require.True(t, proto.Equal(updated, startup.GetCubeNetworkConfig()), "restart must pick up the policy applied after resume")
+	requireRestartBinding(t, startup, payload)
+	require.Equal(t, raw, sb.OriginalRequest)
 }
