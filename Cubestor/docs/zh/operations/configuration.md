@@ -37,6 +37,7 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | --- | --- | --- |
 | `listen` | `127.0.0.1:4420` | 本机回环 TCP |
 | `io-queues` | 4 | I/O 队列上限，至少 1 |
+| `max-io-size` | 协议默认（NVMe `128K` / ublk `512K` / NBD `64M`） | 可选跨前端统一单次 I/O 传输上限（命令行 `--max-io-size`，须为 `16K`–`1M` 之间的 2 的幂，如 `256K`、`512K`、`1M`）；未配置时各前端沿用各自默认值。NVMe 用于设置 `MDTS`/`MAXH2CDATA`，ublk 用于设置 `max_io_buf_bytes`/`max_sectors`，NBD 用于通告并校验 `NBD_INFO_BLOCK_SIZE` 上限 |
 | `vol-read-iops` | 0 | 每个卷各自的读 IOPS，0 不限制 |
 | `vol-read-bandwidth` | 0 | 每个卷各自的读带宽，字节/秒，后缀 K/M/G/T |
 | `vol-write-iops` | 0 | 每个卷各自的写 IOPS。flush 算 1 次，不计字节 |
@@ -47,6 +48,7 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | 键 | 默认 | 作用 |
 | --- | --- | --- |
 | `listen` | `127.0.0.1:10809` | 本机回环 TCP。非回环地址被拒绝 |
+| `max-io-size` | 协议默认（`64M`） | 与 NVMe 相同，可选跨前端单次 I/O 上限（`16K`–`1M`，2 的幂） |
 | `vol-*` | 0 | 与 NVMe 相同，按卷限流 |
 
 `io-queues` 和 `queue-depth` 出现在 NBD 段里会报错；`queue-depth` 出现在 NVMe 段里也会报错。
@@ -60,7 +62,13 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | `listen` | `127.0.0.1:10810` | 本机回环 TCP 控制地址（供 `cubestorcli attach/detach/devices` 使用）。非回环地址被拒绝 |
 | `io-queues` | 8 | 每块设备默认硬件队列数，至少 1（运行时上限为在线 CPU 数） |
 | `queue-depth` | 16 | 每个硬件队列默认深度，`1..=1024` |
+| `max-io-size` | 协议默认（`512K`） | 与 NVMe 相同，可选跨前端单次 I/O 上限（`16K`–`1M`，2 的幂），对应 `max_io_buf_bytes` / `max_sectors` |
 | `vol-*` | 0 | 与 NVMe 相同，按卷限流 |
+
+关于 `max-io-size` 的使用说明：
+- **仅对新挂载生效**：修改 `max-io-size` 并重启 `cubestord` 后，仅影响新 attach 的设备；ublk 经 `USER_RECOVERY` 恢复的存量设备仍保留创建时的 `max_io_buf_bytes`，存量 NVMe/NBD 连接也需重新挂载才会重新协商。
+- **NBD 内核队列同步**：使用 NBD 时，`cubestorcli attach` 会自动读取服务端通过 `NBD_INFO_BLOCK_SIZE` 通告的最大块大小并写入 `/sys/block/nbdN/queue/max_sectors_kb`。若使用旧版 CLI 或第三方 `nbd-client` 挂载，Linux 内核会停在默认 128 KiB（配置 `< 128K` 时可能触发 `EINVAL`，配置 `> 128K` 时不会放大）。
+- **与 `shared-cache-max-io` 的联动**：overlay 后端的 `[backend] shared-cache-max-io` 默认为 `256K`；将 `max-io-size` 调大到 `512K` 或 `1M` 后，大于 `256K` 的顺序大读默认直接透读共享层而不触发 `shared → local` 缓存填充，如需缓存请同步调大 `shared-cache-max-io`（或设为 `0`）。
 
 ## `[backend]`
 

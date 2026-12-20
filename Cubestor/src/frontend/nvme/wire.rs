@@ -82,6 +82,10 @@ pub enum Pdu {
 }
 
 pub fn read_pdu(fd: RawFd) -> io::Result<Pdu> {
+    read_pdu_with_max(fd, MAX_TRANSFER)
+}
+
+pub fn read_pdu_with_max(fd: RawFd, max_transfer: usize) -> io::Result<Pdu> {
     let mut common = [0u8; 8];
     recv_exact(fd, &mut common)?;
     let pdu_type = common[0];
@@ -91,7 +95,8 @@ pub fn read_pdu(fd: RawFd) -> io::Result<Pdu> {
     if flags & 0x3 != 0 {
         return Err(proto("digest flag set"));
     }
-    if !(8..=128).contains(&hlen) || plen < hlen || plen > MAX_PLEN {
+    let max_plen = max_transfer.saturating_add(128).max(MAX_PLEN);
+    if !(8..=128).contains(&hlen) || plen < hlen || plen > max_plen {
         return Err(proto("bad PDU lengths"));
     }
     let mut header = vec![0u8; hlen];
@@ -306,9 +311,39 @@ pub fn send_completion(
     status: u16,
     data: &[u8],
 ) -> io::Result<()> {
+    send_completion_with_max(
+        fd,
+        qid,
+        sqhd,
+        depth,
+        disabled,
+        cid,
+        dw0,
+        dw1,
+        status,
+        data,
+        MAX_TRANSFER,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn send_completion_with_max(
+    fd: RawFd,
+    qid: u16,
+    sqhd: &mut u16,
+    depth: u16,
+    disabled: bool,
+    cid: u16,
+    dw0: u32,
+    dw1: u32,
+    status: u16,
+    data: &[u8],
+    max_transfer: usize,
+) -> io::Result<()> {
+    let chunk = max_transfer.max(4096);
     let mut offset = 0usize;
     while offset < data.len() {
-        let n = (data.len() - offset).min(MAX_TRANSFER);
+        let n = (data.len() - offset).min(chunk);
         let last = offset + n == data.len();
         send_c2h(fd, cid, offset as u32, &data[offset..offset + n], last)?;
         offset += n;

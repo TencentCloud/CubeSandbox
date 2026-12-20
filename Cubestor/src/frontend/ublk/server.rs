@@ -68,6 +68,7 @@ pub struct UblkConfig {
     pub readonly: bool,
     pub io_queues: u16,
     pub queue_depth: u16,
+    pub max_io_size: Option<u32>,
     pub bind_dir: PathBuf,
     pub bindings_dir: PathBuf,
     pub control_endpoint: String,
@@ -81,6 +82,7 @@ impl UblkConfig {
             readonly: false,
             io_queues: DEFAULT_UBLK_IO_QUEUES,
             queue_depth: DEFAULT_UBLK_QUEUE_DEPTH,
+            max_io_size: None,
             bind_dir: PathBuf::from(BIND_DIR),
             bindings_dir: PathBuf::from(BINDINGS_DIR),
             control_endpoint: String::new(),
@@ -117,6 +119,7 @@ struct ServerShared {
     readonly: bool,
     default_io_queues: u16,
     default_queue_depth: u16,
+    max_io_bytes_cap: u32,
     bind_dir: PathBuf,
     bindings_dir: PathBuf,
     control_endpoint: Mutex<String>,
@@ -148,6 +151,12 @@ impl UblkServer {
                 "ublk queue-depth must be in 1..={MAX_QUEUE_DEPTH}"
             )));
         }
+        let max_io_bytes_cap = match cfg.max_io_size {
+            Some(bytes) => {
+                crate::config::validate_frontend_max_io_size(bytes).map_err(Error::einval)?
+            }
+            None => MAX_IO_BYTES_CAP,
+        };
 
         let dev_flags = probe_kernel_features()?;
         let listener =
@@ -171,6 +180,7 @@ impl UblkServer {
             readonly: cfg.readonly,
             default_io_queues: cfg.io_queues,
             default_queue_depth: cfg.queue_depth,
+            max_io_bytes_cap,
             bind_dir: cfg.bind_dir,
             bindings_dir: cfg.bindings_dir,
             control_endpoint: Mutex::new(cfg.control_endpoint),
@@ -182,7 +192,7 @@ impl UblkServer {
 
         let recovered = recover_existing_devices(&shared);
         observe::info(format_args!(
-            "ublk listening {bound} threads {threads} io-queues {} queue-depth {} readonly {} recovered {recovered}",
+            "ublk listening {bound} threads {threads} io-queues {} queue-depth {} max-io-size {max_io_bytes_cap} readonly {} recovered {recovered}",
             cfg.io_queues, cfg.queue_depth, cfg.readonly
         ));
 
@@ -807,7 +817,7 @@ fn attach_device(
     let nr_hw_queues = requested_queues.clamp(1, max_queues);
     let max_io_bytes = info
         .max_block
-        .min(MAX_IO_BYTES_CAP)
+        .min(shared.max_io_bytes_cap)
         .max(info.min_block.max(4096))
         & !4095;
     let mut params = compute_params(

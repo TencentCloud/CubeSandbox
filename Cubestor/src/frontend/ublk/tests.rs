@@ -442,6 +442,7 @@ fn ublk_end_to_end_io_and_restart_recovery() {
             readonly: false,
             io_queues: 4,
             queue_depth: 16,
+            max_io_size: None,
             bind_dir: bind_dir.clone(),
             bindings_dir: unified_dir.clone(),
             control_endpoint: "127.0.0.1:9100".to_string(),
@@ -543,6 +544,7 @@ fn ublk_end_to_end_io_and_restart_recovery() {
             readonly: false,
             io_queues: 4,
             queue_depth: 16,
+            max_io_size: None,
             bind_dir: bind_dir.clone(),
             bindings_dir: unified_dir.clone(),
             control_endpoint: "127.0.0.1:9101".to_string(),
@@ -630,6 +632,7 @@ fn ublk_deferred_ratelimit_and_detach_drain() {
             readonly: false,
             io_queues: 2,
             queue_depth: 16,
+            max_io_size: None,
             bind_dir: bind_dir.clone(),
             bindings_dir: root.join("unified"),
             control_endpoint: String::new(),
@@ -723,6 +726,7 @@ fn ublk_readonly_write_zeroes_multi_disk_recovery_and_offline_escape() {
             readonly: false,
             io_queues: 4,
             queue_depth: 16,
+            max_io_size: None,
             bind_dir: bind_dir.clone(),
             bindings_dir: root.join("unified"),
             control_endpoint: String::new(),
@@ -843,6 +847,7 @@ fn ublk_readonly_write_zeroes_multi_disk_recovery_and_offline_escape() {
             readonly: false,
             io_queues: 4,
             queue_depth: 16,
+            max_io_size: None,
             bind_dir: bind_dir.clone(),
             bindings_dir: root.join("unified"),
             control_endpoint: String::new(),
@@ -914,6 +919,7 @@ fn ublk_recovery_fewer_threads_and_stale_sysfs_ino_guard() {
             readonly: false,
             io_queues: 4,
             queue_depth: 16,
+            max_io_size: None,
             bind_dir: bind_dir.clone(),
             bindings_dir: unified_dir.clone(),
             control_endpoint: String::new(),
@@ -984,6 +990,7 @@ fn ublk_recovery_fewer_threads_and_stale_sysfs_ino_guard() {
             readonly: false,
             io_queues: 4,
             queue_depth: 16,
+            max_io_size: None,
             bind_dir: bind_dir.clone(),
             bindings_dir: unified_dir.clone(),
             control_endpoint: String::new(),
@@ -1027,6 +1034,7 @@ fn ublk_recovery_fewer_threads_and_stale_sysfs_ino_guard() {
             readonly: false,
             io_queues: 4,
             queue_depth: 16,
+            max_io_size: None,
             bind_dir: fake_bind_dir.clone(),
             bindings_dir: root.join("fake-unified"),
             control_endpoint: String::new(),
@@ -1047,6 +1055,7 @@ fn ublk_recovery_fewer_threads_and_stale_sysfs_ino_guard() {
             readonly: false,
             io_queues: 4,
             queue_depth: 16,
+            max_io_size: None,
             bind_dir: bind_dir.clone(),
             bindings_dir: unified_dir.clone(),
             control_endpoint: String::new(),
@@ -1169,6 +1178,7 @@ fn ublk_kernel_readonly_overlay_copy_up_and_user_recovery() {
             readonly: false,
             io_queues: 2,
             queue_depth: 16,
+            max_io_size: None,
             bind_dir: bind_dir.clone(),
             bindings_dir: unified_dir.clone(),
             control_endpoint: String::new(),
@@ -1246,6 +1256,7 @@ fn ublk_kernel_readonly_overlay_copy_up_and_user_recovery() {
             readonly: false,
             io_queues: 2,
             queue_depth: 16,
+            max_io_size: None,
             bind_dir: bind_dir.clone(),
             bindings_dir: unified_dir.clone(),
             control_endpoint: String::new(),
@@ -1284,4 +1295,105 @@ fn ublk_kernel_readonly_overlay_copy_up_and_user_recovery() {
         vec![0x22u8; 4096],
         "recovered kernel ublk read-only device must still copy-up OFF_AFTER into local"
     );
+}
+
+#[test]
+fn ublk_max_io_size_config_validation_and_kernel_max_sectors() {
+    let root = temp_dir("ublk-max-io");
+    local::create(&root, "disk", 4 * 1024 * 1024, 0, 4096).unwrap();
+    let backend: Arc<dyn Backend> = Arc::new(LocalBackend::open(&root, false).unwrap());
+    let listen: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+
+    // Invalid max_io_size must be rejected before touching /dev/ublk-control.
+    let err = UblkServer::start(
+        UblkConfig {
+            listen,
+            threads: Some(1),
+            readonly: false,
+            io_queues: 1,
+            queue_depth: 16,
+            max_io_size: Some(192 * 1024),
+            bind_dir: root.join("bind"),
+            bindings_dir: root.join("unified"),
+            control_endpoint: String::new(),
+        },
+        Arc::clone(&backend),
+    )
+    .err()
+    .expect("non-power-of-two max_io_size must fail");
+    assert_eq!(err.errno, libc::EINVAL);
+
+    if !can_run_kernel_ublk() {
+        let _ = fs::remove_dir_all(&root);
+        return;
+    }
+
+    for max_io in [16 * 1024u32, 256 * 1024u32, 1024 * 1024u32] {
+        let bind_dir = root.join(format!("bind-{max_io}"));
+        let unified_dir = root.join(format!("unified-{max_io}"));
+        let server = UblkServer::start(
+            UblkConfig {
+                listen,
+                threads: Some(2),
+                readonly: false,
+                io_queues: 2,
+                queue_depth: 16,
+                max_io_size: Some(max_io),
+                bind_dir,
+                bindings_dir: unified_dir,
+                control_endpoint: String::new(),
+            },
+            Arc::clone(&backend),
+        )
+        .unwrap();
+        let listen_str = server.bound_addr().to_string();
+        let attached = rpc_attach(
+            &listen_str,
+            &AttachRequest {
+                export: "disk",
+                dev_id: None,
+                readonly: false,
+                io_queues: Some(2),
+                queue_depth: Some(16),
+            },
+        )
+        .unwrap();
+        let max_hw_kb: u32 = fs::read_to_string(format!(
+            "/sys/block/ublkb{}/queue/max_hw_sectors_kb",
+            attached.dev_id
+        ))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+        assert_eq!(
+            max_hw_kb,
+            max_io / 1024,
+            "ublk max_hw_sectors_kb should match max_io_size={max_io}"
+        );
+
+        // Verify a 1 MiB write+read works on the kernel block device even when
+        // max_io_size is 16 KiB (kernel splits cleanly to max_hw_sectors_kb).
+        let io_len = 1024 * 1024usize;
+        let payload: Vec<u8> = (0..io_len)
+            .map(|i| ((i / 4096) as u8).wrapping_mul(13).wrapping_add(5))
+            .collect();
+        {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&attached.device)
+                .unwrap();
+            f.write_all(&payload).unwrap();
+            f.sync_all().unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            let mut got = vec![0u8; io_len];
+            f.read_exact(&mut got).unwrap();
+            assert_eq!(got, payload);
+        }
+
+        rpc_detach_dev(&listen_str, attached.dev_id).unwrap();
+        server.shutdown();
+    }
+    let _ = fs::remove_dir_all(&root);
 }

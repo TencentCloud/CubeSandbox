@@ -510,7 +510,7 @@ fn process_one(shared: &PoolShared, conn: &Conn) -> IoFlow {
     };
     let pdu = {
         let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
-        match wire::read_pdu(fd) {
+        match wire::read_pdu_with_max(fd, conn.target.max_transfer()) {
             Ok(pdu) => pdu,
             Err(_) => {
                 perf_req.cancel();
@@ -648,7 +648,7 @@ fn deliver(
             let sent = {
                 let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
                 let mut runtime = lock(&conn.runtime);
-                wire::send_completion(
+                wire::send_completion_with_max(
                     conn.fd.as_raw_fd(),
                     conn.queue.qid,
                     &mut runtime.sqhd,
@@ -659,6 +659,7 @@ fn deliver(
                     dw1,
                     status,
                     &data,
+                    conn.target.max_transfer(),
                 )
             };
             exec::recycle_response_buf(data);

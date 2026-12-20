@@ -6532,7 +6532,10 @@ fn nbd_reply_errno(reply: u32) -> i32 {
 
 type CliFailure = (Option<ErrorCode>, i32, String);
 
-fn try_nbd_handshake_go(sock: &mut IoStream, export: &str) -> Result<(u64, u16, u32), CliFailure> {
+fn try_nbd_handshake_go(
+    sock: &mut IoStream,
+    export: &str,
+) -> Result<(u64, u16, u32, Option<u32>), CliFailure> {
     nbd_begin_newstyle(sock);
     let nbytes = export.as_bytes();
     if nbytes.len() > 255 {
@@ -6553,6 +6556,7 @@ fn try_nbd_handshake_go(sock: &mut IoStream, export: &str) -> Result<(u64, u16, 
     let mut size = 0u64;
     let mut eflags = 0u16;
     let mut blocksize = 512u32;
+    let mut max_block: Option<u32> = None;
 
     loop {
         let (reply, body) = nbd_recv_opt_reply(sock, NBD_OPT_GO);
@@ -6583,6 +6587,10 @@ fn try_nbd_handshake_go(sock: &mut IoStream, export: &str) -> Result<(u64, u16, 
                 if matches!(minimum, 512 | 1024 | 2048 | 4096) {
                     blocksize = minimum;
                 }
+                let maximum = u32::from_be_bytes(body[10..14].try_into().unwrap());
+                if maximum > 0 && maximum != u32::MAX {
+                    max_block = Some(maximum);
+                }
             }
         }
     }
@@ -6594,14 +6602,16 @@ fn try_nbd_handshake_go(sock: &mut IoStream, export: &str) -> Result<(u64, u16, 
             format!("export size {size} is not usable with block size {blocksize}"),
         ));
     }
-    Ok((size, eflags, blocksize))
+    Ok((size, eflags, blocksize, max_block))
 }
 
 fn nbd_handshake_go(sock: &mut IoStream, export: &str) -> (u64, u16, u32) {
-    try_nbd_handshake_go(sock, export).unwrap_or_else(|(code, errno, msg)| match code {
-        Some(code) => die_coded(code, errno, msg),
-        None => die_errno(errno, msg),
-    })
+    let (size, eflags, blocksize, _) =
+        try_nbd_handshake_go(sock, export).unwrap_or_else(|(code, errno, msg)| match code {
+            Some(code) => die_coded(code, errno, msg),
+            None => die_errno(errno, msg),
+        });
+    (size, eflags, blocksize)
 }
 
 // ============================================================================
@@ -7253,6 +7263,20 @@ fn list_active_nbd_from_sysfs() -> Vec<(String, u64)> {
 fn set_nbd_nomerges(nbd_name: &str) {
     let path = format!("/sys/block/{nbd_name}/queue/nomerges");
     fs::write(&path, "0\n").unwrap_or_else(|err| die_io(format!("write {path}"), err));
+}
+
+fn set_nbd_max_sectors_kb(nbd_name: &str, max_io_bytes: u32) {
+    let mut kb = (max_io_bytes / 1024).max(4);
+    let hw_path = format!("/sys/block/{nbd_name}/queue/max_hw_sectors_kb");
+    if let Ok(raw) = fs::read_to_string(&hw_path) {
+        if let Ok(hw_kb) = raw.trim().parse::<u32>() {
+            if hw_kb > 0 {
+                kb = kb.min(hw_kb);
+            }
+        }
+    }
+    let path = format!("/sys/block/{nbd_name}/queue/max_sectors_kb");
+    fs::write(&path, format!("{kb}\n")).unwrap_or_else(|err| die_io(format!("write {path}"), err));
 }
 
 fn flush_device_try(path: &str, light: bool) -> Result<(), io::Error> {
@@ -9713,11 +9737,13 @@ fn cmd_attach(args: &[String]) {
     let reclaim_control = validate_attach_reclaimable(readonly, reclaimable, control_arg, listen);
 
     let mut attempt = 0u8;
-    let (sock, size, eflags, mut blocksize) = loop {
+    let (sock, size, eflags, mut blocksize, max_block) = loop {
         let materialized = prepare_attach_for_listen(listen, export).is_some();
         let mut sock = connect_endpoint(listen);
         match try_nbd_handshake_go(&mut sock, export) {
-            Ok((size, eflags, blocksize)) => break (sock, size, eflags, blocksize),
+            Ok((size, eflags, blocksize, max_block)) => {
+                break (sock, size, eflags, blocksize, max_block)
+            }
             Err((_, libc::ENOENT, _)) if materialized && attempt < 2 => {
                 attempt += 1;
                 continue;
@@ -9764,6 +9790,9 @@ fn cmd_attach(args: &[String]) {
     loop {
         if nbd_size_sectors(&nbd_name) > 0 {
             set_nbd_nomerges(&nbd_name);
+            if let Some(max_io) = max_block {
+                set_nbd_max_sectors_kb(&nbd_name, max_io);
+            }
             break;
         }
         if mono_ns() >= deadline {

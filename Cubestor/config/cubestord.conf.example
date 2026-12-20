@@ -29,6 +29,12 @@ stats-file = /run/cubestord.stats
 type = nvme
 listen = 127.0.0.1:4420
 io-queues = 4
+# Optional maximum single I/O transfer size shared across all frontends
+# (power of two in 16K..=1M, e.g. 128K, 256K, 512K, 1M). When omitted, each
+# frontend keeps its protocol default (NVMe 128K, ublk 512K, NBD 64M).
+# Applies to newly attached devices; on overlay, reads larger than
+# [backend] shared-cache-max-io (default 256K) bypass shared->local copy-up.
+# max-io-size = 256K
 
 # NBD instead of NVMe:
 # type = nbd

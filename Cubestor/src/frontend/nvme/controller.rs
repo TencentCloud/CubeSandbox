@@ -35,6 +35,7 @@ pub struct Target {
     backend: Arc<dyn Backend>,
     readonly: bool,
     max_io_queues: u16,
+    max_transfer: usize,
     pub traddr: String,
     pub trsvcid: String,
     next_cntlid: AtomicU16,
@@ -50,6 +51,7 @@ pub struct Controller {
     pub session: Option<Arc<dyn Session>>,
     pub blocks: u64,
     pub writable: bool,
+    pub max_transfer: usize,
     pub alive: AtomicBool,
     regs: Mutex<Regs>,
     allowed_io_queues: AtomicU16,
@@ -87,17 +89,23 @@ impl Target {
         backend: Arc<dyn Backend>,
         readonly: bool,
         max_io_queues: u16,
+        max_transfer: usize,
         bound: SocketAddr,
     ) -> Arc<Self> {
         Arc::new(Self {
             backend,
             readonly,
             max_io_queues: max_io_queues.max(1),
+            max_transfer,
             traddr: bound.ip().to_string(),
             trsvcid: bound.port().to_string(),
             next_cntlid: AtomicU16::new(1),
             controllers: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn max_transfer(&self) -> usize {
+        self.max_transfer
     }
 
     pub fn connect(&self, sqe: &[u8; 64], data: &[u8]) -> ConnectResult {
@@ -213,6 +221,7 @@ impl Target {
             session,
             blocks,
             writable,
+            max_transfer: self.max_transfer,
             alive: AtomicBool::new(true),
             regs: Mutex::new(Regs {
                 cc: 0,

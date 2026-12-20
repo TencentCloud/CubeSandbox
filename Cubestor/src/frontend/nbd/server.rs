@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use super::pool::WorkerPool;
-use super::protocol::{negotiate_newstyle, set_socket_timeout};
+use super::protocol::{negotiate_newstyle_with_max_io, set_socket_timeout};
 use crate::core::{Backend, Error, Frontend, Result};
 use crate::frontend::default_worker_threads;
 use crate::observe;
@@ -69,6 +69,7 @@ pub struct NbdConfig {
     pub readonly: bool,
     /// Requests handled on one connection before it is armed again.
     pub conn_batch: usize,
+    pub max_io_size: Option<u32>,
 }
 
 pub struct NbdServer {
@@ -88,6 +89,12 @@ impl NbdServer {
                 cfg.listen
             )));
         }
+        let max_io_size = match cfg.max_io_size {
+            Some(bytes) => {
+                Some(crate::config::validate_frontend_max_io_size(bytes).map_err(Error::einval)?)
+            }
+            None => None,
+        };
         let parts = prepare_runtime(cfg.threads, cfg.conn_batch)?;
         let listener =
             TcpListener::bind(cfg.listen).map_err(|e| Error::from_io("bind nbd tcp", e))?;
@@ -98,19 +105,26 @@ impl NbdServer {
             .local_addr()
             .map_err(|e| Error::from_io("nbd local_addr", e))?;
         observe::info(format_args!(
-            "listening nbd tcp {bound} threads {} conn-batch {} readonly {}",
-            parts.nthreads, parts.conn_batch, cfg.readonly
+            "listening nbd tcp {bound} threads {} conn-batch {} max-io-size {:?} readonly {}",
+            parts.nthreads, parts.conn_batch, max_io_size, cfg.readonly
         ));
         let fd = listener.as_raw_fd();
-        Self::spawn(parts, backend, cfg.readonly, bound, fd, move || {
-            listener.accept().map(|(stream, _)| stream)
-        })
+        Self::spawn(
+            parts,
+            backend,
+            cfg.readonly,
+            max_io_size,
+            bound,
+            fd,
+            move || listener.accept().map(|(stream, _)| stream),
+        )
     }
 
     fn spawn<S, F>(
         parts: RuntimeParts,
         backend: Arc<dyn Backend>,
         readonly: bool,
+        max_io_size: Option<u32>,
         tcp_addr: SocketAddr,
         listener_fd: RawFd,
         accept: F,
@@ -138,6 +152,7 @@ impl NbdServer {
                     pool_clone,
                     backend_clone,
                     readonly,
+                    max_io_size,
                     stop_clone,
                     accept,
                 )
@@ -286,8 +301,13 @@ fn set_tcp_nodelay(fd: RawFd) {
     }
 }
 
-fn serve_stream<S>(mut stream: S, pool: Arc<WorkerPool>, backend: Arc<dyn Backend>, readonly: bool)
-where
+fn serve_stream<S>(
+    mut stream: S,
+    pool: Arc<WorkerPool>,
+    backend: Arc<dyn Backend>,
+    readonly: bool,
+    max_io_size: Option<u32>,
+) where
     S: Read + Write + AsRawFd + Into<OwnedFd>,
 {
     if let Err(err) = set_blocking(stream.as_raw_fd()) {
@@ -296,7 +316,7 @@ where
     }
     set_tcp_nodelay(stream.as_raw_fd());
     set_socket_timeout(stream.as_raw_fd(), HANDSHAKE_TIMEOUT_SECS);
-    match negotiate_newstyle(&mut stream, backend.as_ref(), readonly) {
+    match negotiate_newstyle_with_max_io(&mut stream, backend.as_ref(), readonly, max_io_size) {
         Ok(Some(neg)) => {
             set_socket_timeout(stream.as_raw_fd(), 0);
             if let Err(err) = pool.register(stream, neg) {
@@ -308,12 +328,14 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn accept_loop<S, F>(
     listener_fd: RawFd,
     wake_read: OwnedFd,
     pool: Arc<WorkerPool>,
     backend: Arc<dyn Backend>,
     readonly: bool,
+    max_io_size: Option<u32>,
     stop: Arc<AtomicBool>,
     mut accept: F,
 ) where
@@ -375,7 +397,7 @@ fn accept_loop<S, F>(
                             .name(format!("cubestord-hs-{id}"))
                             .spawn(move || {
                                 let _permit = permit;
-                                serve_stream(stream, p, st, readonly);
+                                serve_stream(stream, p, st, readonly, max_io_size);
                             });
                     }
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -423,6 +445,7 @@ mod tests {
                 threads: Some(2),
                 conn_batch: 1,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -486,6 +509,7 @@ mod tests {
                 threads: Some(1),
                 readonly: false,
                 conn_batch: 8,
+                max_io_size: None,
             },
             backend,
         )
@@ -520,6 +544,7 @@ mod tests {
                     eflags: 0,
                     structured_replies: false,
                     meta_context_base_allocation: false,
+                    max_io_size: None,
                 },
             )
             .unwrap_err();
@@ -527,6 +552,140 @@ mod tests {
 
         drop(stalled);
         drop(pool_ref);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn max_io_size_advertises_block_size_and_enforces_limit() {
+        use super::super::protocol::{
+            NBD_CMD_READ, NBD_CMD_WRITE, NBD_INFO_BLOCK_SIZE, NBD_OPT_GO, NBD_REP_INFO,
+            NBD_REQUEST_MAGIC, NBD_SIMPLE_REPLY_MAGIC,
+        };
+
+        let root = PathBuf::from(format!("/tmp/cubestor-nbd-maxio-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        local::create(&root, "disk", 2 * 1024 * 1024, 0, 4096).unwrap();
+
+        // Reject invalid max_io_size at server start.
+        let bad_backend = LocalBackend::open(&root, false).unwrap();
+        assert!(NbdServer::start(
+            NbdConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                threads: Some(1),
+                readonly: false,
+                conn_batch: 1,
+                max_io_size: Some(300 * 1024),
+            },
+            Arc::new(bad_backend),
+        )
+        .is_err());
+
+        let limit: u32 = 256 * 1024;
+        let backend = LocalBackend::open(&root, false).unwrap();
+        let server = NbdServer::start(
+            NbdConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                threads: Some(2),
+                readonly: false,
+                conn_batch: 4,
+                max_io_size: Some(limit),
+            },
+            Arc::new(backend),
+        )
+        .unwrap();
+        let addr = server.listen_addr();
+        let mut sock = std::net::TcpStream::connect(addr).unwrap();
+        let mut hdr = [0u8; 18];
+        read_exact(&mut sock, &mut hdr);
+        let cflags = NBD_FLAG_C_FIXED_NEWSTYLE | NBD_FLAG_C_NO_ZEROES;
+        sock.write_all(&cflags.to_be_bytes()).unwrap();
+
+        // NBD_OPT_GO requesting NBD_INFO_BLOCK_SIZE.
+        let name = b"disk";
+        let mut go_data = Vec::new();
+        go_data.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        go_data.extend_from_slice(name);
+        go_data.extend_from_slice(&1u16.to_be_bytes());
+        go_data.extend_from_slice(&NBD_INFO_BLOCK_SIZE.to_be_bytes());
+        let mut opt = [0u8; 16];
+        opt[0..8].copy_from_slice(&NBD_NEW_VERSION.to_be_bytes());
+        opt[8..12].copy_from_slice(&NBD_OPT_GO.to_be_bytes());
+        opt[12..16].copy_from_slice(&(go_data.len() as u32).to_be_bytes());
+        sock.write_all(&opt).unwrap();
+        sock.write_all(&go_data).unwrap();
+
+        let mut advertised_max = None;
+        loop {
+            let mut oh = [0u8; 20];
+            read_exact(&mut sock, &mut oh);
+            let reply = u32::from_be_bytes(oh[12..16].try_into().unwrap());
+            let len = u32::from_be_bytes(oh[16..20].try_into().unwrap()) as usize;
+            let mut body = vec![0u8; len];
+            if len > 0 {
+                read_exact(&mut sock, &mut body);
+            }
+            if reply == NBD_REP_INFO && body.len() == 14 {
+                let kind = u16::from_be_bytes([body[0], body[1]]);
+                if kind == NBD_INFO_BLOCK_SIZE {
+                    advertised_max = Some(u32::from_be_bytes(body[10..14].try_into().unwrap()));
+                }
+            }
+            if reply == NBD_REP_ACK {
+                break;
+            }
+        }
+        assert_eq!(advertised_max, Some(limit));
+
+        let send_req =
+            |sock: &mut std::net::TcpStream, cmd: u16, handle: u64, off: u64, len: u32| {
+                let mut req = [0u8; 28];
+                req[0..4].copy_from_slice(&NBD_REQUEST_MAGIC.to_be_bytes());
+                req[6..8].copy_from_slice(&cmd.to_be_bytes());
+                req[8..16].copy_from_slice(&handle.to_be_bytes());
+                req[16..24].copy_from_slice(&off.to_be_bytes());
+                req[24..28].copy_from_slice(&len.to_be_bytes());
+                sock.write_all(&req).unwrap();
+            };
+        let recv_rep = |sock: &mut std::net::TcpStream| -> (u32, u64) {
+            let mut rep = [0u8; 16];
+            read_exact(sock, &mut rep);
+            assert_eq!(
+                u32::from_be_bytes(rep[0..4].try_into().unwrap()),
+                NBD_SIMPLE_REPLY_MAGIC
+            );
+            (
+                u32::from_be_bytes(rep[4..8].try_into().unwrap()),
+                u64::from_be_bytes(rep[8..16].try_into().unwrap()),
+            )
+        };
+
+        // 512 KiB write (> 256 KiB limit) must return EINVAL while keeping connection alive.
+        let oversized = vec![0x5au8; (limit * 2) as usize];
+        send_req(&mut sock, NBD_CMD_WRITE, 1, 0, limit * 2);
+        sock.write_all(&oversized).unwrap();
+        assert_eq!(recv_rep(&mut sock), (libc::EINVAL as u32, 1));
+
+        // 512 KiB read (> 256 KiB limit) must return EINVAL.
+        send_req(&mut sock, NBD_CMD_READ, 2, 0, limit * 2);
+        assert_eq!(recv_rep(&mut sock), (libc::EINVAL as u32, 2));
+
+        // 256 KiB write + read (== limit) must succeed.
+        let valid: Vec<u8> = (0..limit as usize)
+            .map(|i| ((i / 4096) as u8).wrapping_mul(17).wrapping_add(3))
+            .collect();
+        send_req(&mut sock, NBD_CMD_WRITE, 3, 0, limit);
+        sock.write_all(&valid).unwrap();
+        assert_eq!(recv_rep(&mut sock), (0, 3));
+
+        send_req(&mut sock, NBD_CMD_READ, 4, 0, limit);
+        assert_eq!(recv_rep(&mut sock), (0, 4));
+        let mut got = vec![0u8; limit as usize];
+        read_exact(&mut sock, &mut got);
+        assert_eq!(got, valid);
+
+        drop(sock);
+        drop(server);
         let _ = fs::remove_dir_all(&root);
     }
 }

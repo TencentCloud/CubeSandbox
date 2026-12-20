@@ -72,15 +72,35 @@ impl CommonConfig {
     }
 }
 
+pub const MIN_FRONTEND_MAX_IO_SIZE: u32 = 16 * 1024;
+pub const MAX_FRONTEND_MAX_IO_SIZE: u32 = 1024 * 1024;
+
+/// Validate a frontend-neutral `max-io-size` setting shared across NBD, NVMe,
+/// and ublk. Must be a power of two in `16 KiB..=1 MiB` (which guarantees 4 KiB
+/// page alignment, exact NVMe MDTS power-of-two encoding, ublk `max_io_buf_bytes`
+/// alignment, and fitting within the overlay backend's single-batch page cap).
+pub fn validate_frontend_max_io_size(bytes: u32) -> std::result::Result<u32, String> {
+    if !(MIN_FRONTEND_MAX_IO_SIZE..=MAX_FRONTEND_MAX_IO_SIZE).contains(&bytes)
+        || !bytes.is_power_of_two()
+    {
+        return Err(format!(
+            "max-io-size must be a power of two between 16K and 1M (got {bytes})"
+        ));
+    }
+    Ok(bytes)
+}
+
 #[derive(Clone, Debug)]
 pub struct NbdConfig {
     pub listen: SocketAddr,
+    pub max_io_size: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
 pub struct NvmeConfig {
     pub listen: String,
     pub io_queues: u16,
+    pub max_io_size: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -88,6 +108,7 @@ pub struct UblkConfig {
     pub listen: SocketAddr,
     pub io_queues: u16,
     pub queue_depth: u16,
+    pub max_io_size: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -195,6 +216,7 @@ const FRONTEND_KEYS: &[&str] = &[
     "listen",
     "io-queues",
     "queue-depth",
+    "max-io-size",
     "vol-read-iops",
     "vol-read-bandwidth",
     "vol-write-iops",
@@ -583,6 +605,16 @@ fn apply_flag(
                 "command line",
             )?;
         }
+        "max-io-size" => {
+            let v = take_val(args, i, inline, "--max-io-size")?;
+            insert(
+                sections,
+                "frontend",
+                "max-io-size".into(),
+                v,
+                "command line",
+            )?;
+        }
         "frontend" => {
             let v = take_val(args, i, inline, "--frontend")?;
             insert(sections, "frontend", "type".into(), v, "command line")?;
@@ -770,6 +802,15 @@ fn assemble(
     }
 
     let volume_ratelimit = parse_rw_limit(&sections.frontend, "vol")?;
+    let max_io_size = match sections.frontend.get("max-io-size") {
+        Some(v) => {
+            let bytes = parse_size_key("max-io-size", v)?;
+            let bytes = u32::try_from(bytes)
+                .map_err(|_| format!("max-io-size '{v}' exceeds 1M maximum"))?;
+            Some(validate_frontend_max_io_size(bytes)?)
+        }
+        None => None,
+    };
     let frontend_type = sections
         .frontend
         .get("type")
@@ -789,7 +830,10 @@ fn assemble(
             if !listen.ip().is_loopback() {
                 return Err(format!("nbd listen {listen} must be loopback"));
             }
-            FrontendConfig::Nbd(NbdConfig { listen })
+            FrontendConfig::Nbd(NbdConfig {
+                listen,
+                max_io_size,
+            })
         }
         "nvme" => {
             reject_frontend_keys(&sections.frontend, &["queue-depth", "socket"], "nvme")?;
@@ -811,7 +855,11 @@ fn assemble(
                 }
                 None => 4,
             };
-            FrontendConfig::Nvme(NvmeConfig { listen, io_queues })
+            FrontendConfig::Nvme(NvmeConfig {
+                listen,
+                io_queues,
+                max_io_size,
+            })
         }
         "ublk" => {
             reject_frontend_keys(&sections.frontend, &["socket"], "ublk")?;
@@ -848,6 +896,7 @@ fn assemble(
                 listen,
                 io_queues,
                 queue_depth,
+                max_io_size,
             })
         }
         other => return Err(format!("unknown frontend '{other}'")),
@@ -1283,6 +1332,7 @@ pub fn start_frontend(
                     threads: common.threads,
                     conn_batch: common.conn_batch,
                     readonly: common.readonly,
+                    max_io_size: nbd.max_io_size,
                 },
                 backend,
             )?;
@@ -1300,6 +1350,7 @@ pub fn start_frontend(
                     conn_batch: common.conn_batch,
                     readonly: common.readonly,
                     io_queues: nvme.io_queues,
+                    max_io_size: nvme.max_io_size,
                 },
                 backend,
             )?;
@@ -1318,6 +1369,7 @@ pub fn start_frontend(
                     readonly: common.readonly,
                     io_queues: ublk.io_queues,
                     queue_depth: ublk.queue_depth,
+                    max_io_size: ublk.max_io_size,
                     bind_dir: PathBuf::from(UBLK_BIND_DIR),
                     bindings_dir: PathBuf::from(crate::bindings::BINDINGS_DIR),
                     control_endpoint,
@@ -2316,5 +2368,70 @@ sync-bandwidth = 100M
         let err = super::load_with_errno(&args).unwrap_err();
         let _ = std::fs::remove_file(&path);
         assert_eq!(err.errno, libc::EINVAL, "{err}");
+    }
+
+    #[test]
+    fn frontend_max_io_size_defaults_parsing_and_validation() {
+        let max_io = |args: &[String]| match super::load(args).unwrap().0.frontend {
+            super::FrontendConfig::Nbd(c) => c.max_io_size,
+            super::FrontendConfig::Nvme(c) => c.max_io_size,
+            super::FrontendConfig::Ublk(c) => c.max_io_size,
+        };
+
+        // Omitting max-io-size yields None across all three frontends so each
+        // keeps its own protocol default.
+        for frontend in ["nvme", "nbd", "ublk"] {
+            let base = vec![
+                "cubestord".to_string(),
+                "--frontend".to_string(),
+                frontend.to_string(),
+                "--backend".to_string(),
+                "local".to_string(),
+                "--dir".to_string(),
+                "/tmp/cubestor".to_string(),
+            ];
+            assert_eq!(max_io(&base), None, "default for {frontend}");
+
+            for (raw, want) in [
+                ("16K", 16 * 1024),
+                ("128K", 128 * 1024),
+                ("256K", 256 * 1024),
+                ("512K", 512 * 1024),
+                ("1M", 1024 * 1024),
+                ("262144", 262_144),
+            ] {
+                let mut args = base.clone();
+                args.extend(["--max-io-size".to_string(), raw.to_string()]);
+                assert_eq!(max_io(&args), Some(want), "{frontend} --max-io-size {raw}");
+            }
+
+            for bad in ["0", "4K", "8K", "192K", "300K", "2M", "-16K", "bogus"] {
+                let mut args = base.clone();
+                args.extend(["--max-io-size".to_string(), bad.to_string()]);
+                assert!(
+                    super::load(&args).is_err(),
+                    "{frontend} should reject --max-io-size {bad}"
+                );
+            }
+        }
+
+        // Config file + CLI override.
+        let path =
+            std::env::temp_dir().join(format!("cubestor-max-io-{}.conf", std::process::id()));
+        std::fs::write(
+            &path,
+            "[frontend]\ntype = nvme\nmax-io-size = 256K\n\n\
+             [backend]\ntype = local\ndir = /tmp/cubestor\n",
+        )
+        .unwrap();
+        let mut args = vec![
+            "cubestord".to_string(),
+            "--config".to_string(),
+            path.display().to_string(),
+        ];
+        assert_eq!(max_io(&args), Some(256 * 1024));
+        args.extend(["--max-io-size=1M".to_string()]);
+        assert_eq!(max_io(&args), Some(1024 * 1024));
+        let _ = std::fs::remove_file(path);
     }
 }
