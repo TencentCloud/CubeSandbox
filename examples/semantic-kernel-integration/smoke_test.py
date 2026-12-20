@@ -47,6 +47,7 @@ def main() -> None:
     assert "/workspace/_agent_1.py" in sandbox.files.written
 
     # Semantic Kernel registration + function metadata (no network call).
+    from openai import AsyncOpenAI
     from semantic_kernel import Kernel
     from semantic_kernel.connectors.ai import FunctionChoiceBehavior
     from semantic_kernel.connectors.ai.open_ai import (
@@ -64,7 +65,7 @@ def main() -> None:
 
     # Chat service + settings construction (no network call is made here).
     kernel.add_service(
-        OpenAIChatCompletion(ai_model_id="deepseek-v3", api_key="sk-test")
+        OpenAIChatCompletion(ai_model_id="deepseek-v3", async_client=AsyncOpenAI(api_key="sk-test"))
     )
     settings = OpenAIChatPromptExecutionSettings(
         temperature=0,
