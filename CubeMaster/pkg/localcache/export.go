@@ -214,6 +214,24 @@ func GetNodesByIp(ip string) (*node.Node, bool) {
 	return nil, false
 }
 
+// IsNodeMarkedDown reports whether the node is marked down in the node cache.
+// If nodeID is given but not cached, fallback to nodeIP lookup.
+func IsNodeMarkedDown(nodeID, nodeIP string) bool {
+	nodeID = strings.TrimSpace(nodeID)
+	nodeIP = strings.TrimSpace(nodeIP)
+	if nodeID != "" {
+		if n, ok := GetNode(nodeID); ok && n != nil {
+			return n.IsMarkedDown()
+		}
+	}
+	if nodeIP != "" {
+		if n, ok := GetNodesByIp(nodeIP); ok && n != nil {
+			return n.IsMarkedDown()
+		}
+	}
+	return false
+}
+
 // ResolveNodeIP returns the node's current IP from localcache when nodeID is
 // known, falling back to fallbackIP for legacy entries or unknown nodes.
 func ResolveNodeIP(nodeID, fallbackIP string) string {

@@ -24,7 +24,6 @@ import (
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	cubeleterrorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
-	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
 	"gorm.io/gorm"
 )
 
@@ -324,26 +323,20 @@ func reclaimTimedOutSnapshotRecord(ctx context.Context, rec models.SnapshotRecor
 	if status == StatusFailed &&
 		constants.IsRemoteTrackedBackend(rec.Backend) &&
 		strings.EqualFold(strings.TrimSpace(rec.RemoteStatus), constants.RemoteStatusPending) {
-		if constants.IsJFSBackend(rec.Backend) || constants.IsCubestorBackend(rec.Backend) {
-			// Master may have exited after CommitSandbox succeeded on Cubelet
-			// but before persisting remote_status=inprogress. Query Cubelet
-			// instead of blindly marking failed, which would let DeleteSnapshot
-			// race an in-flight publish/writeback.
-			watchHostIP = resolveNodeIP(rec.OriginNodeID, rec.OriginNodeIP)
-			var remoteStatus string
-			remoteStatus, watchInProgress = resolveUncertainRemoteStatus(ctx, rec.SnapshotID, watchHostIP, rec.Backend)
-			fields["remote_status"] = remoteStatus
-		} else {
-			// S3 delete is not gated on remote_status and has no export_uuids
-			// before completion; settle out of pending directly.
-			fields["remote_status"] = constants.RemoteStatusFailed
-		}
+		// Master may have exited after CommitSandbox succeeded on Cubelet but
+		// before persisting remote_status=inprogress. Query Cubelet instead of
+		// blindly marking failed, which would let DeleteSnapshot race an
+		// in-flight publish/writeback.
+		watchHostIP = resolveNodeIP(rec.OriginNodeID, rec.OriginNodeIP)
+		var remoteStatus string
+		remoteStatus, watchInProgress = resolveUncertainRemoteStatus(ctx, rec.SnapshotID, watchHostIP, rec.Backend)
+		fields["remote_status"] = remoteStatus
 	}
 	if err := updateSnapshotFields(ctx, rec.SnapshotID, fields); err != nil {
 		return err
 	}
 	if watchInProgress {
-		remotestatus.WatchSnapshot(ctx, rec.SnapshotID, rec.OriginNodeID, watchHostIP, rec.Backend, "", snapshotmode.Normalize(rec.Mode))
+		remotestatus.WatchSnapshot(ctx, rec.SnapshotID, rec.OriginNodeID, watchHostIP, rec.Backend)
 	}
 	return nil
 }
@@ -358,12 +351,19 @@ func reconcileSnapshotReplicaPresence(ctx context.Context) error {
 		Find(&rows).Error; err != nil {
 		return err
 	}
+	skippedUnsupported := 0
+	skippedBackend := ""
 	for _, rec := range rows {
-		// S3 packages are cluster-shared. A node catalog miss after Finalize
-		// is normal (metadata is unmounted), and CleanupTemplate(s3) would
-		// delete objects every node still needs. Existence is remote_status
-		// plus the remotestatus poller — not this XFS replica-presence walk.
-		if constants.IsS3Backend(rec.Backend) {
+		// A row recorded on a backend this release no longer supports (for
+		// example the removed CubeS3lvol "s3") must not block reconciliation of
+		// the other snapshots. Skip it; its metadata can still be deleted
+		// through the template/snapshot delete flow. Report the count once per
+		// pass instead of warning for every row every five minutes.
+		if _, err := constants.NormalizeSnapshotBackend(rec.Backend); err != nil {
+			skippedUnsupported++
+			if skippedBackend == "" {
+				skippedBackend = strings.TrimSpace(rec.Backend)
+			}
 			continue
 		}
 		snapshotBackend := pinnedCleanupBackend(rec.Backend)
@@ -383,6 +383,9 @@ func reconcileSnapshotReplicaPresence(ctx context.Context) error {
 		}
 		for _, model := range replicas {
 			replica := replicaModelToStatus(model)
+			if !nodeInClusterView(replica.NodeID, replica.NodeIP) {
+				continue
+			}
 			hostIP := resolveNodeIP(replica.NodeID, replica.NodeIP)
 			if hostIP == "" {
 				err := fmt.Errorf("snapshot %s replica on node %s has no reachable node address", rec.SnapshotID, firstNonEmpty(replica.NodeID, replica.NodeIP))
@@ -395,7 +398,8 @@ func reconcileSnapshotReplicaPresence(ctx context.Context) error {
 			//
 			// Backend must be sent: cubelet reads one backend namespace per
 			// call and an empty value means xfs, so omitting it reports every
-			// s3 package as missing and stamps a healthy snapshot FAILED.
+			// shared-backend package as missing and stamps a healthy snapshot
+			// FAILED.
 			rsp, err := getLocalSnapshotOnCubelet(ctx, cubelet.GetCubeletAddr(hostIP), &cubeboxv1.GetLocalSnapshotRequest{
 				RequestID:  uuid.NewString(),
 				SnapshotID: rec.SnapshotID,
@@ -441,6 +445,13 @@ func reconcileSnapshotReplicaPresence(ctx context.Context) error {
 				reconcileErr = errors.Join(reconcileErr, fmt.Errorf("snapshot %s reconcile on node %s returned ret=%d %s", rec.SnapshotID, firstNonEmpty(replica.NodeID, hostIP), retCode, retMsg))
 			}
 		}
+	}
+	if skippedUnsupported > 0 {
+		log.G(ctx).WithFields(map[string]any{
+			"component": "snapshot_reconciler",
+			"count":     skippedUnsupported,
+			"backend":   skippedBackend,
+		}).Warnf("skipped replica-presence reconciliation for snapshots with an unsupported backend")
 	}
 	return reconcileErr
 }
@@ -582,15 +593,65 @@ func validateSnapshotMetrics(metrics map[string]uint64) error {
 	return nil
 }
 
-func cacheSnapshotStorageState(nodeID, nodeIP string, state snapshotStorageState) {
+func evictSnapshotStorageState(nodeID, nodeIP string) {
+	nodeID = strings.TrimSpace(nodeID)
+	nodeIP = strings.TrimSpace(nodeIP)
+	owned := func(state snapshotStorageState) bool {
+		if nodeID != "" {
+			if state.NodeID != "" {
+				return state.NodeID == nodeID
+			}
+			return nodeIP != "" && state.NodeIP == nodeIP
+		}
+		if nodeIP == "" {
+			return false
+		}
+		return state.NodeID == "" && state.NodeIP == nodeIP
+	}
+	deleted := make(map[string][2]string, 2)
 	snapshotStorageCache.Lock()
-	defer snapshotStorageCache.Unlock()
+	for key, state := range snapshotStorageCache.byNode {
+		if !owned(state) {
+			continue
+		}
+		delete(snapshotStorageCache.byNode, key)
+		if state.NodeID != "" || state.NodeIP != "" {
+			deleted[state.NodeID+"|"+state.NodeIP] = [2]string{state.NodeID, state.NodeIP}
+		}
+	}
+	snapshotStorageCache.Unlock()
+	if nodeID != "" || nodeIP != "" {
+		deleted[nodeID+"|"+nodeIP] = [2]string{nodeID, nodeIP}
+	}
+	for _, pair := range deleted {
+		if pair[0] == "" && pair[1] == "" {
+			continue
+		}
+		deleteSnapshotStorageModeMetric(pair[0], pair[1])
+	}
+}
+
+func cacheSnapshotStorageState(nodeID, nodeIP string, state snapshotStorageState) {
+	// An in-flight metrics refresh must not resurrect a node that has already
+	// left the loaded cluster view.
+	if localcache.IsNodeViewReady() && !nodeInClusterView(nodeID, nodeIP) {
+		return
+	}
+	snapshotStorageCache.Lock()
+	if state.NodeID != "" {
+		for key, existing := range snapshotStorageCache.byNode {
+			if existing.NodeID == state.NodeID && key != state.NodeID && key != state.NodeIP {
+				delete(snapshotStorageCache.byNode, key)
+			}
+		}
+	}
 	if nodeID != "" {
 		snapshotStorageCache.byNode[nodeID] = state
 	}
 	if nodeIP != "" {
 		snapshotStorageCache.byNode[nodeIP] = state
 	}
+	snapshotStorageCache.Unlock()
 	localcache.SetSnapshotStorageState(localcache.SnapshotStorageState{
 		NodeID:        firstNonEmpty(state.NodeID, nodeID),
 		NodeIP:        firstNonEmpty(state.NodeIP, nodeIP),

@@ -130,8 +130,9 @@ running sandbox (`network_dynamic_update`, CubeSandbox only):
 - **leaving an established connection alone when the update still permits it** —
   the necessary counterpart, since a datapath that killed every session on any
   update would otherwise pass the case above;
-- keeping DNS working after a domain-policy update, guarding the control-plane
-  resolver allowance that the caller never authors and could silently lose;
+- keeping DNS working after a domain-policy update, guarding the runtime's
+  on-demand resolver TCP/UDP 53 allowance (for domain rules, subject to global
+  policy) that the caller never authors and could silently lose;
 - **a clone inheriting the updated policy rather than the create-time one**, which
   also covers read-your-writes: clone snapshots immediately after the update
   returns, so it fails if the spec write lagged the response;
@@ -161,8 +162,8 @@ data-plane access (`network_sandbox_to_sandbox`, CubeSandbox only), mirroring
   exposing the service port, the `hostIP:hostPort` endpoint is discovered via
   the SDK's `get_exposed_port_endpoint` (a caller-IP override forces
   `host_port` mode),
-  and A is created with `allow_out` for the node IP so the case also holds
-  when the node IP falls inside the built-in always-denied private ranges;
+  and A is created with `allow_out` for the node IP. The global policy must
+  leave the target to the sandbox policy;
 - egress policy applied to hairpin traffic: a deny-all A is rejected when
   curling `nodeIP:hostPort`;
 - a paused B has no host-port endpoint: the exposed-port API answers 404 (the

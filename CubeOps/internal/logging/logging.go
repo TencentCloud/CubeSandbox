@@ -21,6 +21,9 @@ type Options struct {
 	Module     string
 	FileNum    int
 	FileSizeMB int
+	// Console writes to stdout instead of a rolling file. The Helm chart sets
+	// CUBE_OPS_LOG_CONSOLE=true so CRI captures business logs.
+	Console bool
 }
 
 type loggerKey struct{}
@@ -46,6 +49,13 @@ func Init(opts Options) {
 	cubelog.SetSkipCallerDepth(0)
 	cubelog.SetCallerPrettyfier(cubelog.SuccinctCallerPath)
 	cubelog.SetReportCaller(parseCubeLogLevel(opts.Level) == cubelog.DEBUG)
+
+	if opts.Console {
+		console := &cubelog.ConsoleWriter{}
+		cubelog.SetOutput(console)
+		cubelog.SetTraceOutput(console)
+		return
+	}
 
 	if err := os.MkdirAll(logDir, 0755); err != nil {
 		G(context.Background()).Errorf("logging: failed to create log directory, falling back to stdout: dir=%s err=%v", logDir, err)

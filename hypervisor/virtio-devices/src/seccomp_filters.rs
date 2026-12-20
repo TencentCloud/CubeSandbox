@@ -351,6 +351,7 @@ fn virtio_fs_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
         (libc::SYS_renameat, vec![]),
         (libc::SYS_renameat2, vec![]),
         (libc::SYS_removexattr, vec![]),
+        (libc::SYS_rseq, vec![]),
         (libc::SYS_rt_sigaction, vec![]),
         (libc::SYS_rt_sigprocmask, vec![]),
         (libc::SYS_rt_sigreturn, vec![]),

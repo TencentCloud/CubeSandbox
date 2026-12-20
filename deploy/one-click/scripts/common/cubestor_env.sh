@@ -168,18 +168,18 @@ cubestor_check_kernel_and_ports() {
   case "${frontend}" in
     nvme)
       cubestor_kernel_module_ready nvme_tcp \
-        || die "Cubestor NVMe frontend requires the nvme-tcp kernel module. Install it, set CUBE_CUBESTOR_FRONTEND=nbd, or set ONE_CLICK_ENABLE_CUBESTOR=0."
+        || die "Cubestor NVMe frontend requires the nvme-tcp kernel module. Install it, switch CUBE_CUBESTOR_FRONTEND to nbd/ublk, or set ONE_CLICK_ENABLE_CUBESTOR=0."
       ;;
     nbd)
       cubestor_kernel_module_ready nbd \
-        || die "Cubestor NBD frontend requires the nbd kernel module. Install it, set CUBE_CUBESTOR_FRONTEND=nvme, or set ONE_CLICK_ENABLE_CUBESTOR=0."
+        || die "Cubestor NBD frontend requires the nbd kernel module. Install it, switch CUBE_CUBESTOR_FRONTEND to nvme/ublk, or set ONE_CLICK_ENABLE_CUBESTOR=0."
+      ;;
+    ublk)
+      cubestor_kernel_module_ready ublk_drv \
+        || die "Cubestor ublk frontend requires the ublk_drv kernel module. Install it, switch CUBE_CUBESTOR_FRONTEND to nvme/nbd, or set ONE_CLICK_ENABLE_CUBESTOR=0."
       ;;
     *)
-      die "CUBE_CUBESTOR_FRONTEND must be nvme or nbd (got: '${frontend}')"
+      die "CUBE_CUBESTOR_FRONTEND must be nvme, nbd, or ublk (got: '${frontend}')"
       ;;
   esac
-  if [[ "${ONE_CLICK_ENABLE_S3LVOL:-0}" == "1" && "${frontend}" == "nvme" \
-        && "${CUBE_CUBESTOR_NVME_PORT:-4420}" == "${RCOW_LISTEN_PORT:-4420}" ]]; then
-    die "CUBE_CUBESTOR_NVME_PORT (${CUBE_CUBESTOR_NVME_PORT:-4420}) collides with CubeS3lvol RCOW_LISTEN_PORT (${RCOW_LISTEN_PORT:-4420}). Set a different CUBE_CUBESTOR_NVME_PORT, or turn off ONE_CLICK_ENABLE_S3LVOL or ONE_CLICK_ENABLE_CUBESTOR."
-  fi
 }

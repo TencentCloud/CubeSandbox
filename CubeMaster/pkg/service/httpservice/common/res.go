@@ -5,6 +5,7 @@
 package common
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -90,6 +91,28 @@ func GetRetCodeByReflect(res interface{}) int {
 		}
 	}
 	return 0
+}
+
+// DecodeOptionalBody unmarshals r.Body into object; a missing or blank body
+// is not an error. Unlike checking r.ContentLength, this is safe for chunked
+// and HTTP/2 requests where ContentLength is -1.
+func DecodeOptionalBody(r *http.Request, object interface{}) error {
+	if r.Body == nil || r.Body == http.NoBody {
+		return nil
+	}
+	buffer := reqRspPool.Get()
+	defer func() {
+		if buffer != nil {
+			reqRspPool.Put(buffer)
+		}
+	}()
+	if _, err := io.Copy(buffer, r.Body); err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(buffer.Bytes())) == 0 {
+		return nil
+	}
+	return FastestJsoniter.Unmarshal(buffer.Bytes(), object)
 }
 
 func GetBodyReq(r *http.Request, object interface{}) (err error) {

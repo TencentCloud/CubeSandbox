@@ -52,7 +52,7 @@ interface CreateFormState {
   envVars: string;
   forbidInternet: boolean;
   // advanced
-  backend: 'xfs' | 'jfs' | 's3';
+  backend: 'xfs' | 'jfs' | 'cubestor';
   networkType: string;
   nodes: string;
   command: string;
@@ -517,15 +517,9 @@ function CreateTemplateModal({ onClose }: CreateModalProps) {
                   >
                     <option value="xfs">{t('create.backendOptions.xfs')}</option>
                     <option value="jfs">{t('create.backendOptions.jfs')}</option>
-                    <option value="s3">{t('create.backendOptions.s3')}</option>
+                    <option value="cubestor">{t('create.backendOptions.cubestor')}</option>
                   </select>
-                  {form.backend === 's3' ? (
-                    <p className="text-xs text-amber-600 dark:text-amber-400">
-                      {t('create.backendS3DeprecatedWarning')}
-                    </p>
-                  ) : (
-                    <p className="text-xs text-muted-foreground">{t('create.backendHint')}</p>
-                  )}
+                  <p className="text-xs text-muted-foreground">{t('create.backendHint')}</p>
                 </div>
 
                 {/* with_cube_ca */}

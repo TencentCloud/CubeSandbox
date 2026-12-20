@@ -116,7 +116,7 @@ The install script runs similar checks when using `--cosfs` / `--coscmd` / `--jq
 
 ## 2. Install plugin and COS credentials
 
-> For Kubernetes / Terraform deployments, configure the plugin and `volume-cos.conf` yourself using native cluster mechanisms. The steps below use one-click / bare-metal paths as examples.
+> For Kubernetes deployments, configure the plugin and `volume-cos.conf` yourself using native cluster mechanisms. The steps below use one-click / bare-metal paths as examples.
 
 One-click install places the binary plugin under **`/usr/local/services/cubetoolbox/CubeMaster/plugin/`** (Controller) and **`/usr/local/services/cubetoolbox/Cubelet/plugin/`** (Node), and seeds `volume-cos.conf` from `volume-cos.conf.example` in each directory. After install, edit credentials on the matching node:
 

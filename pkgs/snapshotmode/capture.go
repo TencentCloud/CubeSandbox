@@ -71,12 +71,10 @@ func (c Capture) Quiesced() bool {
 }
 
 // ColdBootSafeOn reports whether a rootfs captured this way may be cold booted
-// on the given backend. S3 freezes the volume, so every capture is safe; JFS
-// and Cubestor clone live files, so only a recorded quiesced capture is safe.
+// on the given backend. JFS and Cubestor clone live files, so only a recorded
+// quiesced capture is safe; xfs restores on the origin only.
 func (c Capture) ColdBootSafeOn(backend string) bool {
 	switch strings.ToLower(strings.TrimSpace(backend)) {
-	case "s3":
-		return true
 	case "jfs", "cubestor":
 		return c.Quiesced()
 	default:

@@ -25,7 +25,11 @@ from framework.host_mount import (
     skip_if_host_mount_unavailable,
     under_prefix,
 )
-from framework.volume import managed_volume, wait_delete_volume_status
+from framework.volume import (
+    managed_volume,
+    wait_delete_volume_status,
+    wait_external_file_content,
+)
 
 pytestmark = [
     pytest.mark.e2e,
@@ -165,15 +169,15 @@ def _assert_reference_state(sandbox, paths: _Paths, *, timeout: int) -> None:
     assert _run_ok(
         sandbox, f"cat {shlex.quote(paths.rootfs)}", timeout=timeout
     ) == "rootfs-at-snapshot"
-    assert _run_ok(
-        sandbox, f"cat {shlex.quote(paths.plugin_rw)}", timeout=timeout
-    ) == "plugin-after-snapshot"
-    assert _run_ok(
-        sandbox, f"cat {shlex.quote(paths.host_rw)}", timeout=timeout
-    ) == "host-after-snapshot"
-    assert _run_ok(
-        sandbox, f"cat {shlex.quote(paths.host_ro)}", timeout=timeout
-    ) == "host-ro-after-snapshot"
+    wait_external_file_content(
+        sandbox, paths.plugin_rw, "plugin-after-snapshot", command_timeout=timeout
+    )
+    wait_external_file_content(
+        sandbox, paths.host_rw, "host-after-snapshot", command_timeout=timeout
+    )
+    wait_external_file_content(
+        sandbox, paths.host_ro, "host-ro-after-snapshot", command_timeout=timeout
+    )
 
 
 def _assert_read_only(sandbox, path: str, *, timeout: int) -> None:
@@ -506,16 +510,18 @@ def test_snapshot_restore_chain_remaps_plugin_and_host_mounts_each_generation(
                 f"cat {shlex.quote(paths.rootfs)}",
                 timeout=sdk_e2e_config.command_timeout,
             ) == "rootfs-generation-b"
-            assert _run_ok(
+            wait_external_file_content(
                 second,
-                f"cat {shlex.quote(paths.plugin_rw)}",
-                timeout=sdk_e2e_config.command_timeout,
-            ) == "plugin-after-generation-b"
-            assert _run_ok(
+                paths.plugin_rw,
+                "plugin-after-generation-b",
+                command_timeout=sdk_e2e_config.command_timeout,
+            )
+            wait_external_file_content(
                 second,
-                f"cat {shlex.quote(paths.host_rw)}",
-                timeout=sdk_e2e_config.command_timeout,
-            ) == "host-after-generation-b"
+                paths.host_rw,
+                "host-after-generation-b",
+                command_timeout=sdk_e2e_config.command_timeout,
+            )
             _remove_host_state(
                 second, paths, timeout=sdk_e2e_config.command_timeout
             )
@@ -601,16 +607,18 @@ def test_clone_isolates_rootfs_and_shares_writable_plugin_and_host_mounts(
                     f"cat {shlex.quote(paths.rootfs)}",
                     timeout=sdk_e2e_config.command_timeout,
                 ) == "rootfs-at-snapshot"
-                assert _run_ok(
+                wait_external_file_content(
                     sandbox,
-                    f"cat {shlex.quote(paths.plugin_rw)}",
-                    timeout=sdk_e2e_config.command_timeout,
-                ) == "left-plugin"
-                assert _run_ok(
+                    paths.plugin_rw,
+                    "left-plugin",
+                    command_timeout=sdk_e2e_config.command_timeout,
+                )
+                wait_external_file_content(
                     sandbox,
-                    f"cat {shlex.quote(paths.host_rw)}",
-                    timeout=sdk_e2e_config.command_timeout,
-                ) == "left-host"
+                    paths.host_rw,
+                    "left-host",
+                    command_timeout=sdk_e2e_config.command_timeout,
+                )
             _remove_host_state(
                 source, paths, timeout=sdk_e2e_config.command_timeout
             )
@@ -692,8 +700,20 @@ def test_read_only_plugin_and_host_mounts_remain_read_only_after_restore(
             response = source.rollback(snapshot_id)
             assert response.get("snapshotID") == snapshot_id, response
             assert source.read_file(paths.rootfs) == "rootfs-at-snapshot"
-            assert source.read_file(paths.plugin_ro) == "plugin-ro-after-snapshot"
-            assert source.read_file(paths.host_ro) == "host-ro-after-snapshot"
+            wait_external_file_content(
+                source,
+                paths.plugin_ro,
+                "plugin-ro-after-snapshot",
+                command_timeout=sdk_e2e_config.command_timeout,
+                via_file_api=True,
+            )
+            wait_external_file_content(
+                source,
+                paths.host_ro,
+                "host-ro-after-snapshot",
+                command_timeout=sdk_e2e_config.command_timeout,
+                via_file_api=True,
+            )
             for path in (
                 f"{_PLUGIN_RO}/denied-after-rollback-{paths.token}.txt",
                 f"{paths.host_ro_dir}/denied-after-rollback.txt",
@@ -707,8 +727,20 @@ def test_read_only_plugin_and_host_mounts_remain_read_only_after_restore(
             clones = source.clone(n=1)
             assert len(clones) == 1
             clone = clones[0]
-            assert clone.read_file(paths.plugin_ro) == "plugin-ro-after-snapshot"
-            assert clone.read_file(paths.host_ro) == "host-ro-after-snapshot"
+            wait_external_file_content(
+                clone,
+                paths.plugin_ro,
+                "plugin-ro-after-snapshot",
+                command_timeout=sdk_e2e_config.command_timeout,
+                via_file_api=True,
+            )
+            wait_external_file_content(
+                clone,
+                paths.host_ro,
+                "host-ro-after-snapshot",
+                command_timeout=sdk_e2e_config.command_timeout,
+                via_file_api=True,
+            )
             for path in (
                 f"{_PLUGIN_RO}/denied-from-clone-{paths.token}.txt",
                 f"{paths.host_ro_dir}/denied-from-clone.txt",
@@ -729,8 +761,20 @@ def test_read_only_plugin_and_host_mounts_remain_read_only_after_restore(
                 role="plugin_host_ro_restore",
             )
             assert restored.read_file(paths.rootfs) == "rootfs-at-snapshot"
-            assert restored.read_file(paths.plugin_ro) == "plugin-ro-after-snapshot"
-            assert restored.read_file(paths.host_ro) == "host-ro-after-snapshot"
+            wait_external_file_content(
+                restored,
+                paths.plugin_ro,
+                "plugin-ro-after-snapshot",
+                command_timeout=sdk_e2e_config.command_timeout,
+                via_file_api=True,
+            )
+            wait_external_file_content(
+                restored,
+                paths.host_ro,
+                "host-ro-after-snapshot",
+                command_timeout=sdk_e2e_config.command_timeout,
+                via_file_api=True,
+            )
             _assert_read_only(
                 restored,
                 f"{_PLUGIN_RO}/denied-{paths.token}.txt",

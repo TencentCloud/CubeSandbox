@@ -1,0 +1,147 @@
+groups:
+  - name: cubesandbox.availability
+    rules:
+      - alert: CubeComponentDown
+        expr: up{job=~"cubesandbox-(components|cubelet|otelcol)|otelcol-contrib"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "CubeSandbox component {{ $labels.component }} is down on {{ $labels.node }}"
+          description: "Scrape target {{ $labels.instance }} (component={{ $labels.component }}, job={{ $labels.job }}, cluster={{ $labels.cluster }}) has been unreachable for 2 minutes."
+
+      - alert: CubeTelemetryMissing
+        expr: >-
+          absent_over_time(up{job=~"cubesandbox-(components|cubelet|otelcol)|otelcol-contrib"}[5m])
+          and on() (count(count_over_time(up{job=~"cubesandbox-(components|cubelet|otelcol)|otelcol-contrib"}[1h])) > 0)
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "CubeSandbox metric telemetry is missing"
+          description: "No CubeSandbox component or collector up metrics have been received in the last 5 minutes (collector or push pipeline may be down)."
+
+      - alert: CubeNoHealthyComputeNodes
+        expr: >-
+          (max by (cluster) (scheduler_active_nodes{job=~"cubesandbox-(components|cubelet|otelcol)|otelcol-contrib",component="cube-master"})
+          + max by (cluster) (scheduler_empty_nodes{job=~"cubesandbox-(components|cubelet|otelcol)|otelcol-contrib",component="cube-master"})) == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No healthy CubeSandbox compute nodes in cluster {{ $labels.cluster }}"
+          description: "CubeMaster scheduler reports zero healthy compute nodes (active + empty == 0) in cluster {{ $labels.cluster }} for 2 minutes."
+
+      - alert: CubeNetworkExporterDown
+        expr: min by (cluster, node, source) (cubesandbox_network_exporter_up{job="cubesandbox-network"}) == 0
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CubeSandbox network exporter {{ $labels.source }} is down on {{ $labels.node }}"
+          description: "Network telemetry source {{ $labels.source }} on node {{ $labels.node }} (cluster={{ $labels.cluster }}) has been down for 3 minutes."
+
+  - name: cubesandbox.traffic
+    rules:
+      - alert: CubeAPIServerErrorRateHigh
+        expr: >-
+          (sum by (cluster) (rate(cube_api_http_requests_total{status=~"5.."}[5m]))
+          / sum by (cluster) (rate(cube_api_http_requests_total[5m]))) > 0.05
+          and sum by (cluster) (rate(cube_api_http_requests_total[5m])) > 0.1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "CubeAPI 5xx error rate exceeds 5% in cluster {{ $labels.cluster }}"
+          description: "CubeAPI 5xx ratio in cluster {{ $labels.cluster }} is {{ $value | humanizePercentage }} over the last 5 minutes."
+
+      - alert: CubeAPIHighLatencyP95
+        expr: >-
+          histogram_quantile(0.95, sum by (cluster, le) (rate(cube_api_http_request_duration_seconds_bucket[5m]))) > 5
+          and sum by (cluster) (rate(cube_api_http_request_duration_seconds_count[5m])) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CubeAPI P95 latency exceeds 5s in cluster {{ $labels.cluster }}"
+          description: "CubeAPI P95 HTTP request latency in cluster {{ $labels.cluster }} is {{ $value | humanizeDuration }} over the last 5 minutes."
+
+      - alert: CubeSchedulerFailureRateHigh
+        expr: >-
+          (sum by (cluster) (rate(scheduler_attempts_total{result!="success"}[5m]))
+          / sum by (cluster) (rate(scheduler_attempts_total[5m]))) > 0.1
+          and sum by (cluster) (rate(scheduler_attempts_total[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CubeMaster scheduler failure rate exceeds 10% in cluster {{ $labels.cluster }}"
+          description: "Scheduler failure ratio in cluster {{ $labels.cluster }} is {{ $value | humanizePercentage }} over the last 5 minutes."
+
+      - alert: CubeProxyFailureRateHigh
+        expr: >-
+          (sum by (cluster) (rate(cube_proxy_request_total{result="fail"}[5m]))
+          / sum by (cluster) (rate(cube_proxy_request_total[5m]))) > 0.05
+          and sum by (cluster) (rate(cube_proxy_request_total[5m])) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CubeProxy request failure rate exceeds 5% in cluster {{ $labels.cluster }}"
+          description: "CubeProxy failed request ratio in cluster {{ $labels.cluster }} is {{ $value | humanizePercentage }} over the last 5 minutes."
+
+      - alert: CubeTemplateBuildFailureRateHigh
+        expr: >-
+          (sum by (cluster) (rate(cube_tc_build_total{result="failure"}[15m]))
+          / sum by (cluster) (rate(cube_tc_build_total{result=~"success|failure"}[15m]))) > 0.3
+          and sum by (cluster) (rate(cube_tc_build_total{result=~"success|failure"}[15m])) > 0.005
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "TemplateCenter build failure rate exceeds 30% in cluster {{ $labels.cluster }}"
+          description: "Template build failure ratio in cluster {{ $labels.cluster }} is {{ $value | humanizePercentage }} over the last 15 minutes."
+
+  - name: cubesandbox.resources
+    rules:
+      - alert: CubeSNATPortUsageHigh
+        expr: >-
+          (1 - (cubesandbox_network_snat_ports_unused{job="cubesandbox-network"}
+          / cubesandbox_network_snat_ports_capacity{job="cubesandbox-network"})) > 0.85
+          and cubesandbox_network_snat_ports_capacity{job="cubesandbox-network"} > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "SNAT port occupancy exceeds 85% on {{ $labels.node }} ({{ $labels.snat_ip }})"
+          description: "SNAT IP {{ $labels.snat_ip }} on node {{ $labels.node }} (cluster={{ $labels.cluster }}) is at {{ $value | humanizePercentage }} port utilization."
+
+      - alert: CubeSNATAllocFailures
+        expr: sum by (cluster, node) (rate(cubesandbox_network_sandbox_snat_alloc_failures_total{job="cubesandbox-network"}[5m])) > 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "SNAT port allocation failures on {{ $labels.node }}"
+          description: "Node {{ $labels.node }} (cluster={{ $labels.cluster }}) is experiencing {{ $value | humanize }}/s SNAT port allocation failures."
+
+      - alert: CubeHostMemoryFailures
+        expr: sum by (cluster, node) (rate(cubesandbox_host_sandbox_memory_failures_total{job="cubesandbox-resource"}[5m])) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Host sandbox memory allocation failures on {{ $labels.node }}"
+          description: "Node {{ $labels.node }} (cluster={{ $labels.cluster }}) recorded {{ $value | humanize }}/s host sandbox memory failures over 5 minutes."
+
+      - alert: CubeOtelCollectorExportFailed
+        expr: >-
+          sum by (cluster, node, exporter) (
+            rate({__name__=~"otelcol_exporter_send_failed_metric_points(_total)?",job=~"cubesandbox-(components|cubelet|otelcol)|otelcol-contrib"}[5m])
+          ) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "OTel Collector metric export failures on {{ $labels.node }}"
+          description: "Collector exporter {{ $labels.exporter }} on node {{ $labels.node }} (cluster={{ $labels.cluster }}) failed to send {{ $value | humanize }} metric points/s over 5 minutes."

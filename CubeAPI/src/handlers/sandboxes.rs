@@ -277,7 +277,6 @@ async fn create_sandbox_response(
         )
         .await;
 
-    let requested_backend = body.backend.clone();
     let created = state
         .services
         .sandboxes
@@ -295,14 +294,7 @@ async fn create_sandbox_response(
         )
         .await;
 
-    let mut headers = HeaderMap::new();
-    super::warn_and_attach_s3_deprecation(
-        "POST /sandboxes",
-        requested_backend.as_deref(),
-        &mut headers,
-    );
-
-    Ok((StatusCode::CREATED, headers, Json(created)))
+    Ok((StatusCode::CREATED, Json(created)))
 }
 
 fn create_idempotency(

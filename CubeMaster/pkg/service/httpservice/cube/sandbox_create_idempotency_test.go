@@ -4,6 +4,7 @@
 package cube
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -59,10 +60,17 @@ func TestKeyedCreateReplaysLostResponse(t *testing.T) {
 
 func checkKeyedCreateReplay(t *testing.T, key string) {
 	creates := 0
+	var dispatchErr error
 	installKeyedCreateRunner(t, func(ctx context.Context, req *types.CreateCubeSandboxReq) *types.CreateCubeSandboxRes {
 		creates++
 		operation := createoperation.FromContext(ctx)
-		require.NoError(t, operation.Dispatch(ctx, "node-a", "10.0.0.1"))
+		dispatchErr = operation.Dispatch(ctx, "node-a", "10.0.0.1")
+		if dispatchErr != nil {
+			return &types.CreateCubeSandboxRes{
+				RequestID: req.RequestID,
+				Ret:       &types.Ret{RetCode: createoperation.Unavailable, RetMsg: dispatchErr.Error()},
+			}
+		}
 		response := createTestSuccess(req, operation)
 		response.ExtInfo = map[string]string{constants.CubeAnnotationAppSnapshotTemplateAlias: "template-🌱"}
 		return response
@@ -81,12 +89,21 @@ func checkKeyedCreateReplay(t *testing.T, key string) {
 	}))
 	defer server.Close()
 	initial := keyedCreateRequest("request-one", "template-a", key)
-	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+initial.URL.Path, initial.Body)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+initial.URL.Path, initial.Body)
 	require.NoError(t, err)
 	request.Header = initial.Header
 	_, err = server.Client().Do(request)
 	require.Error(t, err, "client must lose the response")
-	lost := decodeKeyedCreate(t, <-completed)
+	var recorded *httptest.ResponseRecorder
+	select {
+	case recorded = <-completed:
+		require.NoError(t, dispatchErr)
+	case <-ctx.Done():
+		t.Fatal("original create did not finish before the test deadline")
+	}
+	lost := decodeKeyedCreate(t, recorded)
 	require.NotEmpty(t, lost.SandboxID)
 	replayed := sendKeyedCreate(t, retry, keyedCreateRequest("request-two", "template-a", key))
 	require.Equal(t, lost.SandboxID, replayed.SandboxID)
@@ -184,6 +201,158 @@ func checkKeyedCreateConcurrency(t *testing.T, key string) {
 	crossVersion.Header.Set("X-Cube-Idempotency-Path", "/v2/sandboxes")
 	require.Equal(t, createoperation.Mismatch, sendKeyedCreate(t, retry, crossVersion).Ret.RetCode)
 	require.EqualValues(t, 1, creates.Load())
+}
+
+func TestKeyedCreateNetworkOverrideDiffersFromTemplateInheritance(t *testing.T) {
+	openCreateOperationTestDB(t)
+	installKeyedCreateRunner(t, func(ctx context.Context, req *types.CreateCubeSandboxReq) *types.CreateCubeSandboxRes {
+		require.True(t, requiresPrivateRoute(req), "omitting the network setting inherits the private template")
+		op := createoperation.FromContext(ctx)
+		require.NoError(t, op.Dispatch(ctx, "node-a", "10.0.0.1"))
+		response := createTestSuccess(req, op)
+		response.TrafficAccessToken = "test-token"
+		return response
+	})
+	private := false
+	createSandboxDealCubeboxCreateReqWithTemplateFn = func(_ context.Context, req *types.CreateCubeSandboxReq) error {
+		req.CubeNetworkConfig = mergeCubeNetworkConfigs(&types.CubeNetworkConfig{AllowPublicTraffic: &private}, req.CubeNetworkConfig)
+		return nil
+	}
+	router := keyedCreateRouter()
+	first := keyedCreateRequest("first", "base", "net-key")
+	first.Header.Set("X-Cube-Idempotency-Scope", "caller")
+	require.NotEmpty(t, sendKeyedCreate(t, router, first).SandboxID)
+	retry := keyedCreateRequest("next", "base", "net-key")
+	retry.Header.Set("X-Cube-Idempotency-Scope", "caller")
+	retry.Body = io.NopCloser(strings.NewReader(`{"requestID":"next","annotations":{"cube.master.appsnapshot.template.id":"base"},"cube_network_config":{"allowPublicTraffic":true}}`))
+	require.Equal(t, createoperation.Mismatch, sendKeyedCreate(t, router, retry).Ret.RetCode)
+}
+
+func TestKeyedCreateExplicitRestartPolicyAliases(t *testing.T) {
+	openCreateOperationTestDB(t)
+	var dispatched []string
+	installKeyedCreateRunner(t, func(ctx context.Context, req *types.CreateCubeSandboxReq) *types.CreateCubeSandboxRes {
+		op := createoperation.FromContext(ctx)
+		require.NoError(t, op.Dispatch(ctx, "node-a", "10.0.0.1"))
+		dispatched = append(dispatched, req.RestartPolicy)
+		return createTestSuccess(req, op)
+	})
+	router := keyedCreateRouter()
+	for _, tc := range []struct{ key, first, alias, different string }{
+		{"never", "Never", "RESTART_POLICY_NEVER", "Always"},
+		{"always", "RESTART_POLICY_ALWAYS", "Always", "OnFailure"},
+		{"failure", "OnFailure", "RESTART_POLICY_ON_FAILURE", "Never"},
+		{"inherit", "", "  ", "Never"},
+	} {
+		create := func(id, policy string) types.CreateCubeSandboxRes {
+			req := keyedCreateRequest(id, "base", tc.key)
+			if policy != "" {
+				req.Body = io.NopCloser(strings.NewReader(fmt.Sprintf(
+					`{"requestID":%q,"annotations":{"cube.master.appsnapshot.template.id":"base"},"restart_policy":%q}`, id, policy)))
+			}
+			return sendKeyedCreate(t, router, req)
+		}
+		first := create("first", tc.first)
+		require.NotEmpty(t, first.SandboxID)
+		require.Equal(t, first.SandboxID, create("alias", tc.alias).SandboxID)
+		if tc.first != "" {
+			require.Equal(t, createoperation.Mismatch, create("inherit", "").Ret.RetCode)
+		}
+		require.Equal(t, createoperation.Mismatch, create("different", tc.different).Ret.RetCode)
+		require.Equal(t, createoperation.Mismatch, create("invalid", "unknown").Ret.RetCode)
+	}
+	require.Equal(t, []string{"Never", "RESTART_POLICY_ALWAYS", "OnFailure", ""}, dispatched)
+}
+
+func TestKeyedCreateRootfsSizeReplay(t *testing.T) {
+	openCreateOperationTestDB(t)
+	var dispatched []string
+	installKeyedCreateRunner(t, func(ctx context.Context, req *types.CreateCubeSandboxReq) *types.CreateCubeSandboxRes {
+		op := createoperation.FromContext(ctx)
+		require.NoError(t, op.Dispatch(ctx, "node-a", "10.0.0.1"))
+		dispatched = append(dispatched, req.RootfsSize)
+		return createTestSuccess(req, op)
+	})
+	router := keyedCreateRouter()
+	create := func(key, id, size string) types.CreateCubeSandboxRes {
+		t.Helper()
+		body, err := json.Marshal(types.CreateCubeSandboxReq{
+			Request: &types.Request{RequestID: id},
+			Annotations: map[string]string{
+				constants.CubeAnnotationAppSnapshotTemplateID: "base",
+				constants.CubeAnnotationAppSnapshotVersion:    templatecenter.DefaultTemplateVersion,
+			},
+			RootfsSize: size,
+		})
+		require.NoError(t, err)
+		return sendKeyedCreate(t, router, keyedCreateRequestWithBody(key, bytes.NewReader(body)))
+	}
+
+	// The real v2 resolver rejects invalid sizes before looking up a template.
+	resolve := createSandboxDealCubeboxCreateReqWithTemplateFn
+	createSandboxDealCubeboxCreateReqWithTemplateFn = dealCubeboxCreateReqWithTemplate
+	for _, invalid := range []string{"bad", "0", "2Pi", "4294967295.5"} {
+		require.Equal(t, int(errorcode.ErrorCode_MasterParamsError), create("resize", "invalid", invalid).Ret.RetCode)
+	}
+	createSandboxDealCubeboxCreateReqWithTemplateFn = resolve
+	require.Empty(t, dispatched)
+
+	first := create("resize", "first", "4Gi")
+	require.NotEmpty(t, first.SandboxID)
+	for _, alias := range []string{"4Gi", "4096Mi", "4294967296", "4.0Gi"} {
+		require.Equal(t, first.SandboxID, create("resize", "retry", alias).SandboxID, alias)
+	}
+	for _, different := range []string{"3584Mi", "4294967295.5", "4294967295.9999", ""} {
+		require.Equal(t, createoperation.Mismatch, create("resize", "different", different).Ret.RetCode, different)
+	}
+	require.Equal(t, []string{"4Gi"}, dispatched)
+
+	omitted := create("inherit", "default", "")
+	require.NotEmpty(t, omitted.SandboxID)
+	require.Equal(t, omitted.SandboxID, create("inherit", "retry", "").SandboxID)
+	require.Equal(t, createoperation.Mismatch, create("inherit", "invalid", "bad").Ret.RetCode)
+	require.Equal(t, createoperation.Mismatch, create("inherit", "explicit", "1Gi").Ret.RetCode)
+
+	// These targets share a backend allocation floor but request different byte counts.
+	require.NotEmpty(t, create("small", "small", "512Mi").SandboxID)
+	require.Equal(t, createoperation.Mismatch, create("small", "larger", "1Gi").Ret.RetCode)
+	require.Equal(t, []string{"4Gi", "", "512Mi"}, dispatched)
+}
+
+func TestKeyedCreateChecksResolvedRuntimeBeforeDispatch(t *testing.T) {
+	db := openCreateOperationTestDB(t)
+	var dispatched []string
+	installKeyedCreateRunner(t, func(ctx context.Context, req *types.CreateCubeSandboxReq) *types.CreateCubeSandboxRes {
+		dispatched = append(dispatched, req.RuntimeHandler)
+		op := createoperation.FromContext(ctx)
+		if op == nil {
+			return &types.CreateCubeSandboxRes{SandboxID: "unkeyed", Ret: &types.Ret{RetCode: int(errorcode.ErrorCode_Success)}}
+		}
+		require.NoError(t, op.Dispatch(ctx, "node-a", "10.0.0.1"))
+		return createTestSuccess(req, op)
+	})
+	resolve := createSandboxDealCubeboxCreateReqWithTemplateFn
+	createSandboxDealCubeboxCreateReqWithTemplateFn = func(ctx context.Context, req *types.CreateCubeSandboxReq) error {
+		req.RuntimeHandler = req.Annotations[constants.CubeAnnotationAppSnapshotTemplateID]
+		return resolve(ctx, req)
+	}
+	router := keyedCreateRouter()
+	for _, handler := range []string{constants.RuntimeHandlerRunc, "custom"} {
+		rejected := sendKeyedCreate(t, router, keyedCreateRequest("unsupported", handler, "runtime-key"))
+		require.Equal(t, int(errorcode.ErrorCode_MasterParamsError), rejected.Ret.RetCode)
+		require.Contains(t, rejected.Ret.RetMsg, "cube")
+	}
+	require.Empty(t, dispatched)
+	var records int64
+	require.NoError(t, db.Model(&createoperation.Record{}).Count(&records).Error)
+	require.Zero(t, records)
+	created := sendKeyedCreate(t, router, keyedCreateRequest("supported", constants.RuntimeHandlerCube, "runtime-key"))
+	require.NotEmpty(t, created.SandboxID)
+	unkeyed := keyedCreateRequest("unkeyed", constants.RuntimeHandlerRunc, "unused")
+	unkeyed.URL.Path = "/cube/sandbox"
+	unkeyed.Header = make(http.Header)
+	require.Equal(t, "unkeyed", sendKeyedCreate(t, router, unkeyed).SandboxID)
+	require.Equal(t, []string{constants.RuntimeHandlerCube, constants.RuntimeHandlerRunc}, dispatched)
 }
 
 func TestKeyedCreateValidationFailureReleasesKey(t *testing.T) {
@@ -564,6 +733,7 @@ func TestKeyedCreateCubeletRPCTimeoutDoesNotReschedule(t *testing.T) {
 		var row createoperation.Record
 		require.NoError(t, db.Take(&row, "request_id = ?", "original-rpc").Error)
 		require.Equal(t, nodeA.ID(), row.NodeID)
+		require.Equal(t, constants.RuntimeHandlerCube, req.GetRuntimeHandler(), "do not fall back to an OCI node default")
 		require.Equal(t, row.SandboxID, req.Annotations[constants.CubeAnnotationDesiredSandboxID])
 	case <-done:
 		t.Fatalf("original finished before reaching gRPC: %s", first.Body.String())
@@ -625,9 +795,13 @@ func keyedCreateRouter() *gin.Engine {
 }
 
 func keyedCreateRequest(requestID, template, key string) *http.Request {
-	req := httptest.NewRequest(http.MethodPost, "/cube/sandbox/idempotent", strings.NewReader(fmt.Sprintf(
+	return keyedCreateRequestWithBody(key, strings.NewReader(fmt.Sprintf(
 		`{"requestID":%q,"annotations":{"cube.master.appsnapshot.template.id":%q}}`, requestID, template,
 	)))
+}
+
+func keyedCreateRequestWithBody(key string, body io.Reader) *http.Request {
+	req := httptest.NewRequest(http.MethodPost, "/cube/sandbox/idempotent", body)
 	req.Header.Set("Idempotency-Key", key)
 	req.Header.Set("X-Cube-Idempotency-Scope", "anonymous")
 	req.Header.Set("X-Cube-Idempotency-Path", "/sandboxes")

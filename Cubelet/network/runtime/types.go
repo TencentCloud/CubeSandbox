@@ -14,9 +14,8 @@ type EnsureNetworkRequest struct {
 	ARPNeighbors      []ARPNeighbor      `json:"arpNeighbors,omitempty"`
 	PortMappings      []PortMapping      `json:"portMappings,omitempty"`
 	CubeNetworkConfig *CubeNetworkConfig `json:"cubeNetworkConfig,omitempty"`
-	// DNSAllowOutCIDRs are the resolver /32s the caller already folded into
-	// CubeNetworkConfig.AllowOut. Recorded so a later policy update, which only
-	// carries user-authored targets, can fold the same resolvers back in.
+	// DNSAllowOutCIDRs are the effective IPv4 resolver /32s (platform defaults
+	// or explicitly requested servers) folded into CubeNetworkConfig.AllowOut.
 	DNSAllowOutCIDRs []string          `json:"dnsAllowOutCIDRs,omitempty"`
 	PersistMetadata  map[string]string `json:"persistMetadata,omitempty"`
 }

@@ -352,6 +352,33 @@ func TestUpdateResumeFailureTracesOnlyPrepareStage(t *testing.T) {
 	}
 }
 
+func TestStartUpdateStagesUnknownActionNoEmptySpan(t *testing.T) {
+	rec, flush := installQueueSpanRecorder(t)
+
+	rootCtx, root := telemetry.Start(context.Background(), "test.root")
+	stages, sctx := startUpdateTrace(rootCtx, &types.UpdateRequest{
+		RequestID: "req-unknown",
+		SandboxID: "sb-unknown",
+		Action:    "unknown_action",
+	})
+	if stages != nil {
+		t.Fatalf("expected nil stages for unknown action, got %+v", stages)
+	}
+	if sctx != rootCtx {
+		t.Fatalf("expected rootCtx unchanged for unknown action")
+	}
+	var rsp *types.Res
+	stages.finish(&rsp)
+	root.End()
+	flush()
+
+	for _, sp := range rec.snapshot() {
+		if sp.Name() == "" {
+			t.Fatalf("unexpected empty-name span emitted for unknown action")
+		}
+	}
+}
+
 func traceSpanID(ctx context.Context) string {
 	return trace.SpanContextFromContext(ctx).SpanID().String()
 }

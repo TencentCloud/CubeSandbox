@@ -10,19 +10,45 @@ option go_package = "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/sna
 
 // Snapshot is Cubelet's snapshot control-plane service.
 // Status is the upload query CubeMaster polls for remote_status.
-// State comes from cubecow_get_volume_info export_status
-// (NONE→pending, INPROGRESS→running, DONE→ready).
-// BatchStatus is for ops tooling (e.g. cubemastercli --s3 list) to query
-// many snapshot packages on one node in a single RPC.
+// State reports the backend's own publish readiness
+// (pending / running / ready / failed).
+// BatchStatus is for ops tooling to query many snapshot packages on one node
+// in a single RPC.
 service Snapshot {
   rpc Status(StatusRequest) returns (StatusResponse);
   rpc BatchStatus(BatchStatusRequest) returns (BatchStatusResponse);
+  // Convert copies one template or user snapshot onto another CoW backend.
+  // The caller allocates target_id. Source objects are left in place.
+  rpc Convert(ConvertRequest) returns (ConvertResponse);
+}
+
+message ConvertRequest {
+  string request_id = 1;
+  string source_id = 2;
+  string source_backend = 3;
+  string target_id = 4;
+  string target_backend = 5;
+  // Optional Cubestor shared ext4 image volume (img-<artifactID>) to ensure
+  // exists in the shared baseline during conversion.
+  string shared_image_volume = 6;
+  // Download annotations for shared_image_volume used when importing it into
+  // Cubestor for the first time.
+  map<string, string> shared_image_annotations = 7;
+}
+
+message ConvertResponse {
+  string request_id = 1;
+  string target_id = 2;
+  string target_backend = 3;
+  uint64 rootfs_size_bytes = 4;
+  string rootfs_vol = 5;
+  string memory_vol = 6;
 }
 
 message StatusRequest {
   string request_id = 1;
   string snapshot_id = 2;
-  // xfs｜jfs｜s3 (s3 deprecated; use jfs); empty defaults to xfs.
+  // xfs｜jfs｜cubestor; empty defaults to xfs.
   string backend = 3;
   // When > 0, hold the reply until the upload state is ready or failed, or
   // this many milliseconds pass, so the caller learns of it at once instead
@@ -39,13 +65,13 @@ message StatusResponse {
   // Human message; may include remote_uuids JSON when ready.
   string message = 5;
   bool remote_ready = 6;
-  // Rootfs snapshot cubecow deletable: "true" | "false" | "" (unknown / N/A).
+  // Reserved for wire compatibility; no current backend populates it.
   string rootfs_deletable = 7;
 }
 
 message StatusQuery {
   string snapshot_id = 1;
-  // xfs｜jfs｜s3 (s3 deprecated; use jfs); empty defaults to xfs.
+  // xfs｜jfs｜cubestor; empty defaults to xfs.
   string backend = 2;
 }
 

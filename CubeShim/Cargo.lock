@@ -521,6 +521,7 @@ dependencies = [
  "sha2",
  "time",
  "tokio",
+ "tonic",
  "ttrpc 0.5.8",
  "uuid",
 ]

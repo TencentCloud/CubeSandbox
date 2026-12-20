@@ -26,6 +26,7 @@ COPY pkgs/sandboxrestart/go.mod /pkgs/sandboxrestart/
 COPY pkgs/redisx/go.mod pkgs/redisx/go.sum /pkgs/redisx/
 COPY pkgs/snapshotmode/go.mod /pkgs/snapshotmode/
 COPY pkgs/kernelcmdline/go.mod /pkgs/kernelcmdline/
+COPY pkgs/telemetry/go.mod pkgs/telemetry/go.sum /pkgs/telemetry/
 RUN go mod download
 
 COPY CubeMaster/ ./
@@ -37,6 +38,7 @@ COPY pkgs/sandboxrestart/ /pkgs/sandboxrestart/
 COPY pkgs/redisx/ /pkgs/redisx/
 COPY pkgs/snapshotmode/ /pkgs/snapshotmode/
 COPY pkgs/kernelcmdline/ /pkgs/kernelcmdline/
+COPY pkgs/telemetry/ /pkgs/telemetry/
 
 ENV CGO_ENABLED=0
 RUN set -eux; \
@@ -105,8 +107,10 @@ RUN apt-get update \
 # Volume plugin host tools (cosfs / coscmd / jq) for containerized CubeMaster.
 # Build context is the repository root (see header comment).
 COPY deploy/scripts/docker-install-volume-deps.sh /tmp/docker-install-volume-deps.sh
+# JuiceFS volume control-plane hooks run in the unprivileged controller
+# Deployment, so the CubeMaster image needs no JuiceFS client.
 RUN chmod +x /tmp/docker-install-volume-deps.sh \
-    && /tmp/docker-install-volume-deps.sh \
+    && VOLUME_DEPS_SKIP_JUICEFS=1 /tmp/docker-install-volume-deps.sh \
     && rm -f /tmp/docker-install-volume-deps.sh
 
 # Layout matches one-click install prefix:

@@ -11,6 +11,7 @@ log_level: "info"               # CUBE_OPS_LOG_LEVEL
 log_dir: "/data/log/CubeOps"    # CUBE_OPS_LOG_DIR
 log_file_num: 10                # CUBE_OPS_LOG_FILE_NUM
 log_file_size: 100              # CUBE_OPS_LOG_FILE_SIZE
+log_console: false              # CUBE_OPS_LOG_CONSOLE
 jwt_secret: ""                  # JWT_SECRET; leave empty to auto-generate on first start
 
 # --- Database (MySQL) ---

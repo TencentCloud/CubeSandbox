@@ -14,6 +14,13 @@ import { cn, formatArtifactBytes, formatDeleteError } from '@/lib/utils';
 import { CopyButton, CopyableText } from '@/components/ui/copy';
 import { statusDotClass, statusTextClass } from '@/lib/status';
 
+// jfs and cubestor publish snapshots to the shared backend asynchronously;
+// xfs keeps the snapshot on the origin and has no remote status.
+function hasRemoteCopy(backend: string | null | undefined): boolean {
+  const normalized = backend?.toLowerCase();
+  return normalized === 'jfs' || normalized === 'cubestor';
+}
+
 function Section({
   title,
   description,
@@ -493,7 +500,7 @@ export default function SnapshotDetailPage() {
           <Field
             label={t('fields.remoteStatus')}
             value={
-              snap.storageBackend?.toLowerCase() === 's3'
+              hasRemoteCopy(snap.storageBackend) || snap.remoteStatus
                 ? snap.remoteStatus || t('fields.notSynced')
                 : '—'
             }

@@ -7,6 +7,7 @@ import (
 	"context"
 	"net/http"
 	"regexp"
+	"strconv"
 	"time"
 	"unicode/utf8"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/createoperation"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
@@ -43,8 +45,17 @@ func keyedSandboxCreate(r *http.Request, rt *CubeLog.RequestTrace, req *types.Cr
 	if requiresPrivateRoute(req) && scope == "anonymous" {
 		return reply(int(errorcode.ErrorCode_MasterParamsError), "idempotent private create requires authenticated CubeAPI")
 	}
+	// Template resolution and validation must still see the original request.
+	fingerprintReq := *req
+	if req.RootfsSize != "" {
+		size, err := sandbox.ParseRootfsSize(req.RootfsSize)
+		// Quantity.Value rounds up fractional bytes. Only use an exact conversion.
+		if err == nil && size.CmpInt64(size.Value()) == 0 {
+			fingerprintReq.RootfsSize = strconv.FormatInt(size.Value(), 10)
+		}
+	}
 	budget := time.Duration(config.GetConfig().CubeletConf.CreateTimeoutInsec)*time.Second + time.Minute
-	attempt, replay, code, err := createoperation.Claim(r.Context(), createOperationDB(), scope, key, path, req, budget)
+	attempt, replay, code, err := createoperation.Claim(r.Context(), createOperationDB(), scope, key, path, &fingerprintReq, budget)
 	if err != nil {
 		log.G(r.Context()).Warnf("claim sandbox create operation: %v", err)
 	}

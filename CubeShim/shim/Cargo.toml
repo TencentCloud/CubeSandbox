@@ -45,3 +45,4 @@ http-body-util = "0.1"
 opentelemetry = { version = "=0.28.0", default-features = false, features = ["trace"] }
 opentelemetry_sdk = { version = "=0.28.0", default-features = false, features = ["trace", "rt-tokio"] }
 opentelemetry-otlp = { version = "=0.28.0", default-features = false, features = ["grpc-tonic", "trace"] }
+tonic = { version = "=0.12.3", default-features = false, features = ["transport"] }

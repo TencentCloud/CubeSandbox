@@ -224,12 +224,6 @@ test_unit_dependency_order() {
   assert_contains "${ONE_CLICK_DIR}/systemd/cube-sandbox-cubemaster.service" "After=network-online.target cube-sandbox-mysql.service cube-sandbox-redis.service"
   assert_contains "${ONE_CLICK_DIR}/systemd/cube-sandbox-cube-api.service" "After=network-online.target cube-sandbox-cubemaster.service"
   assert_contains "${ONE_CLICK_DIR}/systemd/cube-sandbox-webui.service" "After=docker.service network-online.target cube-sandbox-cubemaster.service cube-sandbox-cubeops.service"
-  # s3lvol must start after MinIO and therefore stop before it (no Requires=:
-  # compute nodes do not ship MinIO).
-  assert_contains "${ONE_CLICK_DIR}/systemd/cube-sandbox-s3lvol.service" "After=network-online.target cube-sandbox-minio.service"
-  if grep -Fq 'Requires=cube-sandbox-minio.service' "${ONE_CLICK_DIR}/systemd/cube-sandbox-s3lvol.service"; then
-    fail "s3lvol must not Require minio (compute nodes have no MinIO unit)"
-  fi
 }
 
 test_detect_glibc_version_consumes_full_ldd_output() {
@@ -1310,7 +1304,6 @@ EOF
   # enables create_bucket, so a missing bucket only surfaces after an ext4 build.
   assert_contains "${ONE_CLICK_DIR}/scripts/systemd/minio-postcheck.sh" 's3_bucket.py'
   assert_contains "${ONE_CLICK_DIR}/scripts/systemd/minio-postcheck.sh" 'CUBE_S3_BUCKET'
-  assert_contains "${ONE_CLICK_DIR}/scripts/systemd/minio-postcheck.sh" 'CUBE_S3LVOL_BUCKET'
   assert_contains "${ONE_CLICK_DIR}/scripts/systemd/minio-postcheck.sh" 'CUBE_OPS_S3_BUCKET'
   # The local layer is capped with an XFS project quota (default 1024G). Keep the
   # env default, the apply call on every service start, and the failure checks
@@ -1535,5 +1528,58 @@ test_ops_default_paused_ratio_wiring() {
 }
 
 test_ops_default_paused_ratio_wiring
+
+test_cubelet_network_wiring() {
+  local install_sh="${ONE_CLICK_DIR}/install.sh"
+  local common_sh="${ONE_CLICK_DIR}/lib/common.sh"
+  local env_example="${ONE_CLICK_DIR}/env.example"
+  assert_not_contains "${env_example}" "CUBE_SANDBOX_DNS_SERVERS"
+  assert_not_contains "${env_example}" "CUBE_SANDBOX_OPERATOR_ALLOW_OUT"
+  assert_not_contains "${install_sh}" "CUBE_SANDBOX_DNS_SERVERS"
+  assert_not_contains "${install_sh}" "CUBE_SANDBOX_OPERATOR_ALLOW_OUT"
+  assert_not_contains "${common_sh}" "CUBE_SANDBOX_DNS_SERVERS"
+  assert_not_contains "${common_sh}" "CUBE_SANDBOX_OPERATOR_ALLOW_OUT"
+  assert_not_contains "${common_sh}" "--inherit-dns-and-allow"
+  assert_contains "${install_sh}" 'configure_cubelet_network "${INSTALL_MODE}" "${INSTALL_PREFIX}" "${PKG_ROOT}"'
+}
+
+# The command's Go tests exercise the real packaged YAML. Here verify that
+# one-click passes --installed only on upgrade (when an existing conf.yaml is
+# present), while install resets to the packaged defaults.
+test_cubelet_network_staging() (
+  local package="${TMP_DIR}/gep-pkg" old="${TMP_DIR}/gep-old"
+  local config=Cubelet/dynamicconf/conf.yaml
+  mkdir -p "${package}/Cubelet/bin" "${old}/Cubelet/dynamicconf"
+  printf 'common:\n  global_egress_policy:\n    deny_enabled: true\n' > "${old}/${config}"
+  cat > "${package}/Cubelet/bin/cubecli" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+[[ "$1 $2" == "network stage-config" && "$3" == "--staged=${EXPECTED_STAGE}" ]] || exit 1
+shift 3
+case "$#" in
+  0) [[ "${EXPECT_INSTALLED}" == "0" ]] || exit 1 ;;
+  1) [[ "${EXPECT_INSTALLED}" == "1" && "$1" == "--installed=${EXPECTED_OLD}" ]] || exit 1 ;;
+  *) exit 1 ;;
+esac
+EOF
+  chmod -x "${package}/Cubelet/bin/cubecli"
+  export EXPECTED_STAGE="${package}/${config}" EXPECTED_OLD="${old}/${config}"
+
+  EXPECT_INSTALLED=0 configure_cubelet_network install "${TMP_DIR}/new" "${package}"
+  EXPECT_INSTALLED=0 configure_cubelet_network install "${old}" "${package}"
+  EXPECT_INSTALLED=0 configure_cubelet_network upgrade "${TMP_DIR}/new" "${package}"
+  EXPECT_INSTALLED=1 configure_cubelet_network upgrade "${old}" "${package}"
+
+  if EXPECT_INSTALLED=1 configure_cubelet_network install "${old}" "${package}"; then
+    fail "cubecli failure did not propagate"
+  fi
+
+  local backup
+  backup="$(backup_before_upgrade "${old}")"
+  assert_contains "${backup}/${config}" "deny_enabled: true"
+)
+
+test_cubelet_network_wiring
+test_cubelet_network_staging
 
 echo "runtime file safety tests OK"

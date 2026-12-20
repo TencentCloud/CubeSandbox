@@ -3761,22 +3761,26 @@ OtherField:other
             "ip tables should be empty initially"
         );
 
-        // Initial ip6 ip tables should also be empty:
-        let result = agent_service
-            .get_ip_tables(
-                &ctx,
-                GetIPTablesRequest {
-                    is_ipv6: true,
-                    ..Default::default()
-                },
-            )
-            .await;
-        assert!(result.is_ok(), "get ip6 tables should succeed");
-        assert_eq!(
-            result.unwrap().data.len(),
-            0,
-            "ip tables should be empty initially"
-        );
+        // Initial ip6 ip tables should also be empty (only when the kernel
+        // actually supports IPv6; otherwise ip6tables cannot initialize).
+        let ipv6_enabled = crate::test_utils::test_utils::ipv6_enabled();
+        if ipv6_enabled {
+            let result = agent_service
+                .get_ip_tables(
+                    &ctx,
+                    GetIPTablesRequest {
+                        is_ipv6: true,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            assert!(result.is_ok(), "get ip6 tables should succeed");
+            assert_eq!(
+                result.unwrap().data.len(),
+                0,
+                "ip tables should be empty initially"
+            );
+        }
 
         // Verify that attempting to write 'empty' iptables results in no error:
         let empty_rules = "";
@@ -3848,7 +3852,15 @@ COMMIT
             "We should see the resulting rule"
         );
 
-        // Verify setup of valid ip6tables:
+        // Verify setup of valid ip6tables (skipped when the kernel has no
+        // IPv6 support; `ipv6` is absent on some container/builder hosts).
+        if !ipv6_enabled {
+            println!(
+                "INFO: skipping IPv6 part of {} which needs IPv6 enabled",
+                module_path!()
+            );
+            return;
+        }
         let valid_ipv6_rules = r#"
 *filter
 -A INPUT -s 2001:db8:100::1/128 -i sit+ -p tcp -m tcp --sport 512:65535

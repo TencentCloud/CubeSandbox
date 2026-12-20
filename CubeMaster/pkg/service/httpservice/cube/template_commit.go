@@ -18,9 +18,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
 	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
-	"go.opentelemetry.io/otel/trace"
 )
 
 // submitTemplateCommitFn indirects templatecenter.SubmitTemplateCommit so tests
@@ -48,6 +45,7 @@ type commitTemplateResponse struct {
 }
 
 type templateBuildStatusResponse struct {
+	Diagnostics *types.BuildDiagnostics `json:"diagnostics,omitempty"`
 	*types.Res
 	BuildID      string `json:"build_id,omitempty"`
 	TemplateID   string `json:"template_id,omitempty"`
@@ -61,13 +59,9 @@ type templateBuildStatusResponse struct {
 func handleSandboxCommitAction(c *gin.Context) {
 	rt := CubeLog.GetTraceInfo(c.Request.Context())
 	// Business failures return HTTP 200, so flag them on the GinMiddleware route span.
-	span := trace.SpanFromContext(c.Request.Context())
 	retCode := int(errorcode.ErrorCode_MasterParamsError)
 	defer func() {
-		span.SetAttributes(attribute.Int(telemetry.AttrRetCode, retCode))
-		if retCode != telemetry.SuccessCode {
-			span.SetStatus(codes.Error, "")
-		}
+		telemetry.RecordRetCode(c.Request.Context(), retCode)
 	}()
 	req := &commitTemplateRequest{}
 	if err := common.GetBodyReq(c.Request, req); err != nil {
@@ -245,13 +239,7 @@ func handleTemplateBuildStatusAction(c *gin.Context) {
 		})
 		return
 	}
-	status := "building"
-	switch strings.ToUpper(job.Status) {
-	case templatecenter.JobStatusReady:
-		status = "ready"
-	case templatecenter.JobStatusFailed:
-		status = "error"
-	}
+	status := publicBuildStatus(job.Status)
 	message := job.Phase
 	if step := job.BuildStepText(); step != "" && status == "building" {
 		message += ": " + step
@@ -266,8 +254,9 @@ func handleTemplateBuildStatusAction(c *gin.Context) {
 		TemplateID:   job.TemplateID,
 		AttemptNo:    int(job.AttemptNo),
 		RetryOfJobID: job.RetryOfJobID,
-		Status:       strings.ToLower(status),
+		Status:       status,
 		Progress:     int(job.Progress),
 		Message:      message,
+		Diagnostics:  job.Diagnostics,
 	})
 }

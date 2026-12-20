@@ -98,6 +98,7 @@ pub async fn unified_auth(
         if let Some(expected_key) = state.config.cube_api_key.as_deref() {
             if !expected_key.is_empty() {
                 let credential = extract_credential(&request).ok_or_else(|| {
+                    crate::metrics::inc_auth_failure("missing");
                     AppError::Unauthorized(
                         "Missing authentication: provide 'Authorization: Bearer <token>' or 'X-API-Key: <key>'"
                             .to_string(),
@@ -108,6 +109,7 @@ pub async fn unified_auth(
                     AuthCredential::ApiKey(k) => k.as_str(),
                 };
                 if provided != expected_key {
+                    crate::metrics::inc_auth_failure("invalid");
                     tracing::warn!(
                         path = %request.uri().path(),
                         method = %request.method(),
@@ -137,6 +139,7 @@ pub async fn unified_auth(
 
     // Require a credential when a callback is configured.
     let credential = extract_credential(&request).ok_or_else(|| {
+        crate::metrics::inc_auth_failure("missing");
         AppError::Unauthorized(
             "Missing authentication: provide 'Authorization: Bearer <token>' or 'X-API-Key: <key>'"
                 .to_string(),
@@ -160,6 +163,7 @@ pub async fn unified_auth(
     };
 
     let callback_resp = req_builder.send().await.map_err(|e| {
+        crate::metrics::inc_auth_failure("callback_error");
         tracing::error!(error = %e, callback_url = %callback_url, "auth callback request failed");
         AppError::Internal(anyhow::anyhow!("Auth callback unreachable: {}", e))
     })?;
@@ -188,6 +192,7 @@ pub async fn unified_auth(
         );
         Ok(next.run(request).await)
     } else {
+        crate::metrics::inc_auth_failure("callback_rejected");
         tracing::warn!(
             status = %callback_resp.status(),
             path = %request_path,

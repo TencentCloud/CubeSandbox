@@ -89,6 +89,9 @@ func loadPortmapTestEnvWithEgressIfindex(t *testing.T, ifindex uint32) *portmapT
 	for _, mapSpec := range spec.Maps {
 		mapSpec.Pinning = ebpf.PinNone
 	}
+	if err := populateDNSTailCalls(spec); err != nil {
+		t.Fatalf("populate DNS tail calls: %v", err)
+	}
 
 	coll, err := ebpf.NewCollection(spec)
 	if err != nil {
@@ -171,6 +174,34 @@ func (env *portmapTestEnv) setRemoteMapping(t *testing.T) {
 	value := portmapMvmPort{Ifindex: hairpinBTapIfidx, ListenPort: htons(hairpinListenPort)}
 	if err := env.remote.Put(&key, &value); err != nil {
 		t.Fatalf("set remote_port_mapping: %v", err)
+	}
+}
+
+// seedPortMappingSession installs an inbound PORT_MAPPING_PACKET session in
+// egress_sessions matching port_mapping_key(vmIP, clientIP, clientPort, listenPort).
+func (env *portmapTestEnv) seedPortMappingSession(t *testing.T, vmIP, clientIP string, clientPort, listenPort uint16, gen uint32) {
+	t.Helper()
+	key := portmapSessionKey{
+		SrcIp:    ipToUint32(net.ParseIP(vmIP)),
+		DstIp:    ipToUint32(net.ParseIP(clientIP)),
+		SrcPort:  htons(listenPort),
+		DstPort:  htons(clientPort),
+		Version:  0,
+		Protocol: 6, // IPPROTO_TCP
+	}
+	sess := portmapNatSession{
+		VmIp:        ipToUint32(net.ParseIP(vmIP)),
+		VmIfindex:   env.ifindex,
+		VmPort:      htons(listenPort),
+		NodeIp:      ipToUint32(net.ParseIP(hairpinNodeIP)),
+		NodeIfindex: hairpinNodeIfindex,
+		NodePort:    htons(hairpinHostPort),
+		State:       1, // TCP_CONNTRACK_SYN_SENT
+		PacketClass: packetClassPortMapping,
+		Gen:         gen,
+	}
+	if err := env.egress.Put(&key, &sess); err != nil {
+		t.Fatalf("seed port_mapping session: %v", err)
 	}
 }
 
@@ -529,6 +560,7 @@ func TestHairpinReplyLoopsBack(t *testing.T) {
 			env.setMvmMeta(t, 3, hairpinVmBIP)
 			env.setLocalMapping(t)
 			env.setSnatIPs(t, tt.snatIP, hairpinSnatPort)
+			env.seedPortMappingSession(t, hairpinVmBIP, tt.peerIP, hairpinSnatPort, hairpinListenPort, 3)
 
 			in := buildTCPPacket(hairpinInnerIP, tt.peerIP, hairpinListenPort, hairpinSnatPort, 5000, 1001, tcpFlagSYN|tcpFlagACK)
 			ret, out, rec := env.runFromCube(t, in)
@@ -557,6 +589,7 @@ func TestPortMappingReplyToExternalClientUnchanged(t *testing.T) {
 	env.setMvmMeta(t, 3, hairpinVmBIP)
 	env.setLocalMapping(t)
 	env.setSnatIPs(t, hairpinNodeIP, hairpinSnatPort)
+	env.seedPortMappingSession(t, hairpinVmBIP, hairpinExternalIP, 5000, hairpinListenPort, 3)
 
 	in := buildTCPPacket(hairpinInnerIP, hairpinExternalIP, hairpinListenPort, 5000, 5000, 1001, tcpFlagSYN|tcpFlagACK)
 	ret, out, rec := env.runFromCube(t, in)

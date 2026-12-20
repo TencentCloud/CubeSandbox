@@ -152,15 +152,8 @@ pub async fn create_template(
     State(state): State<AppState>,
     Json(body): Json<CreateTemplateRequest>,
 ) -> AppResult<impl IntoResponse> {
-    let requested_backend = body.backend.clone();
     let job = state.services.templates.create_template(body).await?;
-    let mut headers = HeaderMap::new();
-    super::warn_and_attach_s3_deprecation(
-        "POST /templates",
-        requested_backend.as_deref(),
-        &mut headers,
-    );
-    Ok((StatusCode::ACCEPTED, headers, Json(job)))
+    Ok((StatusCode::ACCEPTED, Json(job)))
 }
 
 // ─── POST /templates/:templateID (rebuild) ────────────────────────────────────
@@ -381,17 +374,38 @@ pub async fn get_template_build_status(
 
 // ─── GET /templates/:templateID/builds/:buildID/logs ─────────────────────────
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct BuildLogsQuery {
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub offset: i32,
-    #[serde(default = "default_log_limit")]
-    #[allow(dead_code)]
-    pub limit: i32,
+    pub offset: u32,
+    pub limit: Option<u32>,
+    pub since: u64,
+    pub follow: u8,
+    pub level: String,
+    pub component: String,
+    pub node: String,
 }
-fn default_log_limit() -> i32 {
-    100
+
+impl BuildLogsQuery {
+    fn params(&self) -> AppResult<Vec<(&'static str, String)>> {
+        let limit = self.limit.unwrap_or(100);
+        if !(1..=500).contains(&limit)
+            || self.offset > 100_000
+            || self.since > i64::MAX as u64
+            || (self.since != 0 && self.offset != 0)
+            || self.follow > 1
+        {
+            return Err(AppError::BadRequest("invalid build log pagination".into()));
+        }
+        Ok(vec![
+            ("limit", limit.to_string()),
+            ("offset", self.offset.to_string()),
+            ("since", self.since.to_string()),
+            ("component", self.component.clone()),
+            ("level", self.level.clone()),
+            ("node", self.node.clone()),
+        ])
+    }
 }
 
 #[utoipa::path(
@@ -399,23 +413,202 @@ fn default_log_limit() -> i32 {
     path = "/templates/{templateID}/builds/{buildID}/logs",
     params(
         ("templateID" = String, Path, description = "Template identifier"),
-        ("buildID" = String, Path, description = "Build identifier")
+        ("buildID" = String, Path, description = "Build identifier"),
+        ("since" = Option<u64>, Query, description = "Exclusive event cursor"),
+        ("limit" = Option<u32>, Query, description = "Page size, 1 to 500"),
+        ("offset" = Option<u32>, Query, description = "Initial offset, mutually exclusive with since"),
+        ("component" = Option<String>, Query), ("node" = Option<String>, Query), ("level" = Option<String>, Query),
+        ("follow" = Option<u8>, Query, description = "1 streams pages as server-sent events for up to 2 minutes")
     ),
     responses(
-        (status = 200, description = "Build logs (JSON)"),
+        (status = 200, description = "Build logs (JSON or SSE)"),
         (status = 404, description = "Build not found", body = ApiError),
         (status = 500, description = "Unexpected backend error", body = ApiError)
     )
 )]
 pub async fn get_template_build_logs(
     State(state): State<AppState>,
-    Path((_template_id, build_id)): Path<(String, String)>,
-    Query(_params): Query<BuildLogsQuery>,
+    Path((template_id, build_id)): Path<(String, String)>,
+    Query(query): Query<BuildLogsQuery>,
 ) -> AppResult<impl IntoResponse> {
-    let logs = state
-        .services
-        .templates
-        .get_template_build_logs(&build_id)
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    use futures::StreamExt;
+    use std::time::Duration;
+
+    const POLL_INTERVAL: Duration = Duration::from_secs(2);
+    const MAX_FOLLOW: Duration = Duration::from_secs(120);
+
+    let service = state.services.templates;
+    let first = service
+        .get_template_build_logs(&template_id, &build_id, &query.params()?)
         .await?;
-    Ok((StatusCode::OK, Json(logs)))
+    if query.follow == 0 {
+        return Ok(Json(first).into_response());
+    }
+    // No detached polling task: dropping the response cancels the next read.
+    let pages = futures::stream::unfold(
+        Some((service, template_id, build_id, query, Some(first), false)),
+        |state| async move {
+            let (service, tid, bid, mut q, first, wait) = state?;
+            if wait {
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+            let page = if let Some(page) = first {
+                page
+            } else {
+                let params = q.params().ok()?;
+                match service.get_template_build_logs(&tid, &bid, &params).await {
+                    Ok(page) => page,
+                    Err(_) => {
+                        return Some((
+                            Ok::<_, std::convert::Infallible>(
+                                Event::default()
+                                    .event("error")
+                                    .data("build logs unavailable"),
+                            ),
+                            None,
+                        ))
+                    }
+                }
+            };
+            let next = page["nextCursor"].as_u64()?;
+            let more = page["hasMore"].as_bool().unwrap_or(false);
+            if more && next <= q.since {
+                return None;
+            }
+            if next > q.since {
+                q.offset = 0;
+            }
+            q.since = next;
+            let done = !more && page["status"] != "building";
+            let event = Event::default()
+                .event("build")
+                .id(next.to_string())
+                .data(page.to_string());
+            let next_state = (!done).then_some((service, tid, bid, q, None, !more));
+            Some((Ok(event), next_state))
+        },
+    )
+    // Bound even a pending Master read. Clients can resume with the last cursor.
+    .take_until(tokio::time::sleep(MAX_FOLLOW));
+    Ok(Sse::new(pages)
+        .keep_alive(KeepAlive::default())
+        .into_response())
+}
+
+#[cfg(test)]
+mod build_logs_tests {
+    use super::*;
+    use crate::{
+        config::ServerConfig,
+        logging::{arc, noop::NoopLogger},
+        services::test_support::serve,
+    };
+    use axum::{routing::get, Router};
+    use axum_test::TestServer;
+    use serde_json::{json, Value};
+    use std::collections::HashMap;
+
+    async fn logs(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+        assert_eq!(q["limit"], "1");
+        assert_eq!(q["component"], "container");
+        assert_eq!(q["level"], "error");
+        assert_eq!(q["node"], "192.0.2.1");
+        let first = q["since"] == "0";
+        let cursor = if first {
+            7
+        } else {
+            assert_eq!(q["since"], "7");
+            12
+        };
+        Json(
+            json!({"ret":{"ret_code":200,"ret_msg":"success"},"templateID":"tpl","buildID":"b",
+            "status":"error","events":[{"cursor":cursor}],"lines":["diagnostic"],
+            "nextCursor":cursor,"hasMore":first,"availability":"available"}),
+        )
+    }
+
+    async fn server() -> TestServer {
+        let master=Router::new().route("/cube/template/build/b/logs",get(logs))
+            .route("/cube/template/build/b/status",get(||async { Json(json!({
+               "ret":{"ret_code":200,"ret_msg":"success"},"template_id":"tpl","build_id":"b",
+               "status":"error","diagnostics":{"hint":"check the shebang"}
+            }))}));
+        let state = AppState::new(
+            ServerConfig {
+                cubemaster_url: serve(master).await,
+                ..Default::default()
+            },
+            arc(NoopLogger),
+        )
+        .await;
+        TestServer::new(crate::routes::build_router(state)).unwrap()
+    }
+
+    const URL: &str = "/templates/tpl/builds/b/logs";
+    const FILTERS: &str = "limit=1&component=container&level=error&node=192.0.2.1";
+
+    #[tokio::test]
+    async fn logs_and_status_are_scoped_and_keep_compatibility() {
+        let server = server().await;
+        let response = server.get(URL).add_raw_query_param(FILTERS).await;
+        assert_eq!(
+            response.status_code(),
+            StatusCode::OK,
+            "{}",
+            response.text()
+        );
+        let page = response.json::<Value>();
+        assert_eq!(page["lines"][0], "diagnostic");
+        assert_eq!(page["events"][0]["cursor"], 7);
+        assert!(page.get("ret").is_none());
+        let status = server
+            .get("/templates/tpl/builds/b/status")
+            .await
+            .json::<Value>();
+        assert_eq!(status["diagnostics"]["hint"], "check the shebang");
+        for wrong in [
+            URL.replace("/tpl/", "/wrong/"),
+            "/templates/wrong/builds/b/status".to_string(),
+        ] {
+            assert_eq!(
+                server
+                    .get(&wrong)
+                    .add_raw_query_param(FILTERS)
+                    .await
+                    .status_code(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        for invalid in ["since=1&offset=1", "limit=501", "limit=0", "follow=2"] {
+            assert_eq!(
+                server
+                    .get(URL)
+                    .add_raw_query_param(invalid)
+                    .await
+                    .status_code(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn follow_drains_terminal_pages_once() {
+        let server = server().await;
+        let response = server
+            .get(URL)
+            .add_raw_query_param(FILTERS)
+            .add_query_param("follow", "1")
+            .await;
+        assert_eq!(
+            response.status_code(),
+            StatusCode::OK,
+            "{}",
+            response.text()
+        );
+        let body = response.text();
+        assert_eq!(body.matches("event: build").count(), 2);
+        assert_eq!(body.matches("id: 7").count(), 1);
+        assert_eq!(body.matches("id: 12").count(), 1);
+    }
 }

@@ -1,17 +1,23 @@
 # 出网安全代理（过滤与凭证注入）
 
 Cube Sandbox 在每台宿主机上部署一个透明出网代理 —— **CubeEgress** ——
-拦截沙箱发起的所有出方向 HTTP/HTTPS 请求，按运维侧定义的 L7 规则
-做匹配，对每个请求选择放行、拒绝、或在转发前重写。数据面位于沙箱
-的 TAP 设备和外网之间，沙箱无法绕过它（除非破坏宿主机隔离）。
+按 L7 规则对经过代理的出方向 HTTP/HTTPS 请求放行、拒绝或在转发前重写。
+
+::: warning 全局黑名单优先于 L7 策略
+CubeVS 会在沙箱策略（含 `operator_allow_out`、沙箱 `allow_out` 和 CubeEgress L7）之前检查 `global_deny_out`。
+当节点启用 `common.global_egress_policy.deny_enabled: true` 时，命中 `global_deny_out` 的流量会被直接拦截，即使沙箱策略或 L7 规则允许。
+节点本地 `common.operator_allow_out` 会合入沙箱级 `allow_out_v3`，不会绕过 CubeEgress L7 规则。
+详见[平台全局出网策略](./network-policy.md#平台全局出网策略)。
+:::
+
+下文示例假设目标未被 `global_deny_out` 拦截，且沙箱能访问 DNS 服务器。当沙箱策略包含域名或 L7 域名规则时，Cubelet 会将沙箱实际生效的 IPv4 DNS（平台默认或显式自定义）追加到沙箱级 `allow_out_v3` 的 TCP/UDP 53；节点启用全局黑名单时，请确保 `global_deny_out` 不覆盖节点必需访问的 DNS 服务器。
 
 代理提供三类核心能力，全部由"创建沙箱时携带的同一份规则列表"驱动：
 
 - **域名过滤** —— 按 SNI / Host / 方法 / scheme / 路径放行或拒绝
 - **凭证注入** —— 自动追加固定 header（典型场景是
   `Authorization: Bearer …`），密钥不进沙箱
-- **访问审计** —— 每一次决策（放行 / 拒绝 / 注入 / TLS 握手结果）
-  都落到主机本地的 JSONL 审计日志
+- **访问审计** —— 将代理决策和 TLS 握手失败事件记录到主机本地的 JSONL 审计日志
 
 上游 `proxy_read_timeout` / `proxy_send_timeout` 为 2h（与 CubeProxy
 同量级）。`proxy_connect_timeout` 仍是 10s。
@@ -183,8 +189,8 @@ scheme="https"` 同时存在时，deny 仍会命中
 子域**单独**追加 `host="…"` 的 deny 规则。
 :::
 
-deny 命中时 CubeEgress 直接返 HTTP 403，**完全不**接触上游 ——
-沙箱马上看到拒绝，没 DNS 泄漏、没 TCP 握手。
+deny 命中时 CubeEgress 直接返回 HTTP 403，不连接上游。沙箱可能已经
+通过 DNS 解析了目标域名。
 
 ## 凭证注入
 
@@ -251,7 +257,7 @@ HTTP 和 HTTPS，HTTP 一侧同样会注入凭证。
 
 ## 访问审计
 
-每个请求按规则上的 `action.audit` 字段在三种审计级别里走一种：
+经过代理的请求按规则上的 `action.audit` 字段使用以下三种审计级别之一：
 
 | 级别 | 落盘内容 |
 | --- | --- |

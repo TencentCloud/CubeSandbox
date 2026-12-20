@@ -15,9 +15,6 @@ import (
 
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/google/uuid"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
-	"go.opentelemetry.io/otel/trace/noop"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
@@ -28,6 +25,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/recov"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/rollback"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/semaphore"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
@@ -140,6 +138,11 @@ type CreateContext struct {
 	VolumeInfo interface{}
 
 	Failover bool
+	// RollbackTask assigns cleanup ownership to the service. Synchronous
+	// volume failover also uses it to preserve runtime evidence.
+	RollbackTask *rollback.Task
+	// RollbackCompleted means synchronous failover finished all destroy steps.
+	RollbackCompleted bool
 
 	// Fatal bootstrap failures must finish rollback before replying, including
 	// debug-disabled failover and restarts (which retain their disk/network).
@@ -412,6 +415,8 @@ type DestroyContext struct {
 	// and cubebox row. The VM, shim and cgroup are still torn down.
 	// What is kept is decided only by Retain.
 	IsRestartDestroy bool
+	// Rollback owns durable evidence and retries for a same-ID resume cleanup.
+	Rollback *rollback.Task
 
 	// CreateVolumeRollback is set only while a failed Create is waiting for
 	// its own cleanup. Storage sets PluginVolumeRollback once it proves release.
@@ -538,24 +543,10 @@ func (e *Engine) AddFlow(k string, f *Workflow) {
 	e.workflows[k] = f
 }
 
-func tracesFlow(do string, ctx context.Context) bool {
-	return do == flow_create || constants.IsFailoverOperation(ctx)
-}
-
-func startFlowSpan(do, name string, ctx context.Context, attrs ...attribute.KeyValue) (context.Context, trace.Span) {
-	if !tracesFlow(do, ctx) {
-		return ctx, noop.Span{}
-	}
-	return telemetry.StartIfTraced(ctx, name, trace.WithAttributes(attrs...))
-}
-
 func (e *Engine) run(do string, ctx context.Context, opts ReqContext) (err error) {
 	if flow, ok := e.workflows[do]; ok {
-		ctx, span := startFlowSpan(do, telemetry.SpanWorkflow, ctx,
-			attribute.String(telemetry.AttrWorkflow, flow.ID()))
-		defer func() {
-			telemetry.End(span, err)
-		}()
+		ctx, endFlow := startFlowStage(ctx, do, telemetry.SpanWorkflow, telemetry.Str(telemetry.AttrWorkflow, flow.ID()))
+		defer func() { endFlow(err) }()
 
 		start := time.Now()
 		if !flow.Limiter.TryAcquire() {
@@ -570,6 +561,15 @@ func (e *Engine) run(do string, ctx context.Context, opts ReqContext) (err error
 		}
 
 		defer flow.Limiter.Release()
+		// Persist allocation only after a create slot is held, and before any
+		// step can replace the PAUSED row or acquire resources.
+		if flow_create == do {
+			if task := opts.(*CreateContext).RollbackTask; task != nil {
+				if err := task.BeginAllocation(); err != nil {
+					return err
+				}
+			}
+		}
 
 		var continueCancel context.CancelFunc
 		defer func() {
@@ -591,7 +591,7 @@ func (e *Engine) run(do string, ctx context.Context, opts ReqContext) (err error
 					e.failCreate(ctx, opts.(*CreateContext))
 				}
 
-				if flow_destroy == do && !restartDestroyKeepsResources(opts) && !pausedTombstoneRollbackKeepsRow(opts) {
+				if flow_destroy == do && !restartDestroyKeepsResources(opts) && !pausedTombstoneRollbackKeepsRow(opts) && opts.(*DestroyContext).Rollback == nil {
 					e.cleanUp(ctx, opts)
 				}
 
@@ -697,8 +697,7 @@ func (e *Engine) parallelRunSteps(do string, ctx context.Context, opts ReqContex
 	if rt == nil {
 		return fmt.Errorf("missing trace info in context")
 	}
-	stepCtx, stepSpan := startFlowSpan(do, telemetry.SpanStep, ctx,
-		attribute.String(telemetry.AttrStep, step.ID()))
+	stepCtx, endStep := startFlowStage(ctx, do, telemetry.SpanStep, telemetry.Str(telemetry.AttrStep, step.ID()))
 	eg, ctxWithCancel := errgroup.WithContext(stepCtx)
 	for i := range step.Actions {
 		flow := step.Actions[i]
@@ -706,12 +705,9 @@ func (e *Engine) parallelRunSteps(do string, ctx context.Context, opts ReqContex
 		eg.Go(func() (err error) {
 			// Registered before HandleCrash so it runs after it on panic
 			// unwinding, and records the error HandleCrash synthesised.
-			actionCtx, actionSpan := startFlowSpan(do, telemetry.SpanAction, ctxWithCancel,
-				attribute.String(telemetry.AttrWorkflow, do),
-				attribute.String(telemetry.AttrAction, flow.ID()))
-			defer func() {
-				telemetry.End(actionSpan, err)
-			}()
+			actionCtx, endAction := startFlowStage(ctxWithCancel, do, telemetry.SpanAction,
+				telemetry.Str(telemetry.AttrWorkflow, do), telemetry.Str(telemetry.AttrAction, flow.ID()))
+			defer func() { endAction(err) }()
 			defer recov.HandleCrash(func(panicError interface{}) {
 				err = ret.Errorf(errorcode.ErrorCode_Unknown, "flow[%v] do %s panic :%v %v", flow.ID(), do, panicError, string(debug.Stack()))
 			})
@@ -758,11 +754,11 @@ func (e *Engine) parallelRunSteps(do string, ctx context.Context, opts ReqContex
 		})
 	}
 	if err := eg.Wait(); err != nil {
-		telemetry.End(stepSpan, err)
+		endStep(err)
 		return err
 
 	}
-	telemetry.End(stepSpan, nil)
+	endStep(nil)
 	return nil
 }
 
@@ -770,6 +766,8 @@ func (e *Engine) failCreate(ctx context.Context, opts *CreateContext) {
 	if !opts.Failover && !opts.ForceSynchronousRollback {
 		return
 	}
+	// Attached plugin volumes need a synchronous release receipt in the Create
+	// response so Master can settle this attempt's admission reservation.
 	if len(opts.PluginVolumeIDs) != 0 && !opts.PluginVolumeAttachUncertain && opts.PluginVolumeRollback == nil {
 		e.failover(ctx, opts, true)
 		return
@@ -784,6 +782,11 @@ func (e *Engine) failCreate(ctx context.Context, opts *CreateContext) {
 		// reservation, so an immediate retry neither collides with leftover
 		// per-ID state nor races this rollback.
 		e.failover(ctx, opts, false)
+		return
+	}
+	// Other durable tasks are scheduled by the service; they must not also
+	// enter generic asynchronous failover.
+	if opts.RollbackTask != nil {
 		return
 	}
 	go e.failover(ctx, opts, false)
@@ -828,6 +831,7 @@ func (e *Engine) failover(ctx context.Context, opts *CreateContext, reportVolume
 		},
 	}
 	destroyOpt.IsRollBack = true
+	destroyOpt.Rollback = opts.RollbackTask
 	if reportVolumeRelease {
 		destroyOpt.CreateVolumeRollback = opts
 	}
@@ -856,6 +860,10 @@ func (e *Engine) failover(ctx context.Context, opts *CreateContext, reportVolume
 	log.G(ctx).Warnf("fail over doing SandboxID:%v", sandboxID)
 	defer func() {
 		if err != nil {
+			if opts.RollbackTask != nil {
+				log.G(ctx).Warnf("durable rollback retains cleanup ownership for %s: %v", sandboxID, err)
+				return
+			}
 			if opts.IsRestart {
 				log.G(ctx).Warnf("restart failover keeps sandbox %s: %v", sandboxID, err)
 				return
@@ -872,8 +880,13 @@ func (e *Engine) failover(ctx context.Context, opts *CreateContext, reportVolume
 		log.G(ctx).Fatalf("fail over Destroy  panic :%v %v", panicError, string(debug.Stack()))
 	})
 	if err = e.Destroy(ctx, destroyOpt); err != nil {
-
+		if opts.RollbackTask != nil {
+			// The deferred handler leaves failed cleanup with its durable owner.
+			return
+		}
 		log.G(ctx).Fatalf("fail over Destroy fatal error:%v", err)
+	} else {
+		opts.RollbackCompleted = true
 	}
 }
 
@@ -885,13 +898,11 @@ func (e *Engine) Init(ctx context.Context, opts *InitInfo) error {
 }
 
 func (e *Engine) Create(ctx context.Context, opts *CreateContext) error {
-	// An admitted attempt cannot release its lease with allocations left
-	// behind. Reject this unsupported combination before running any step.
+	// Reject unsupported admitted creates before entering the workflow.
 	if opts != nil && opts.ReserveResources != nil && !opts.Failover {
 		return ret.Err(errorcode.ErrorCode_Unknown, "admitted creates require failure rollback")
 	}
-	err := e.run(flow_create, ctx, opts)
-	return err
+	return e.run(flow_create, ctx, opts)
 }
 
 func (e *Engine) Destroy(ctx context.Context, opts *DestroyContext) error {

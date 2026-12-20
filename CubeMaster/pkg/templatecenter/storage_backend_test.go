@@ -40,12 +40,12 @@ func TestInheritCreateBackendFromTemplateBothEmpty(t *testing.T) {
 
 func TestInheritCreateBackendFromTemplateCopiesWhenRequestOmits(t *testing.T) {
 	req := &sandboxtypes.CreateCubeSandboxReq{Annotations: map[string]string{}}
-	tpl := &sandboxtypes.CreateCubeSandboxReq{Backend: constants.SnapshotBackendS3}
+	tpl := &sandboxtypes.CreateCubeSandboxReq{Backend: constants.SnapshotBackendJFS}
 	if err := InheritCreateBackendFromTemplate(req, tpl); err != nil {
 		t.Fatal(err)
 	}
-	if req.Backend != constants.SnapshotBackendS3 {
-		t.Fatalf("Backend=%q, want s3", req.Backend)
+	if req.Backend != constants.SnapshotBackendJFS {
+		t.Fatalf("Backend=%q, want jfs", req.Backend)
 	}
 }
 
@@ -56,18 +56,21 @@ func TestPinnedCleanupBackendIgnoresHistoricalAndEmpty(t *testing.T) {
 	if got := pinnedCleanupBackend("cubecow"); got != "" {
 		t.Fatalf("historical cubecow cleanup backend=%q", got)
 	}
-	if got := pinnedCleanupBackend(constants.SnapshotBackendS3); got != constants.SnapshotBackendS3 {
-		t.Fatalf("s3 cleanup backend=%q", got)
+	if got := pinnedCleanupBackend(constants.SnapshotBackendJFS); got != constants.SnapshotBackendJFS {
+		t.Fatalf("jfs cleanup backend=%q", got)
+	}
+	if got := pinnedCleanupBackend("s3"); got != "" {
+		t.Fatalf("removed s3 backend must not be pinned, got %q", got)
 	}
 }
 
 func TestCleanupBackendFromTargetsPrefersSnapshotPin(t *testing.T) {
 	got := cleanupBackendFromTargets(&templateCleanupTargets{
-		Snapshot:   &models.SnapshotRecord{Backend: constants.SnapshotBackendS3},
+		Snapshot:   &models.SnapshotRecord{Backend: constants.SnapshotBackendJFS},
 		Definition: &models.TemplateDefinition{StorageBackend: constants.SnapshotBackendXFS},
 	})
-	if got != constants.SnapshotBackendS3 {
-		t.Fatalf("cleanup backend=%q, want s3 from snapshot row", got)
+	if got != constants.SnapshotBackendJFS {
+		t.Fatalf("cleanup backend=%q, want jfs from snapshot row", got)
 	}
 	if got := cleanupBackendFromTargets(&templateCleanupTargets{
 		Definition: &models.TemplateDefinition{StorageBackend: "cubecow"},
@@ -88,16 +91,16 @@ func TestApplyStoredCreateBackendIgnoresHistoricalCubecow(t *testing.T) {
 
 func TestApplyStoredCreateBackendPrefersDBColumn(t *testing.T) {
 	req := &sandboxtypes.CreateCubeSandboxReq{Backend: constants.SnapshotBackendXFS}
-	if err := applyStoredCreateBackend(req, constants.SnapshotBackendS3); err != nil {
+	if err := applyStoredCreateBackend(req, constants.SnapshotBackendJFS); err != nil {
 		t.Fatal(err)
 	}
-	if req.Backend != constants.SnapshotBackendS3 {
-		t.Fatalf("Backend=%q, want s3 from DB column", req.Backend)
+	if req.Backend != constants.SnapshotBackendJFS {
+		t.Fatalf("Backend=%q, want jfs from DB column", req.Backend)
 	}
 }
 
 func TestInheritCreateBackendFromTemplateUsesTemplateDB(t *testing.T) {
-	req := &sandboxtypes.CreateCubeSandboxReq{Backend: constants.SnapshotBackendS3}
+	req := &sandboxtypes.CreateCubeSandboxReq{Backend: constants.SnapshotBackendJFS}
 	tpl := &sandboxtypes.CreateCubeSandboxReq{Backend: constants.SnapshotBackendXFS}
 	if err := InheritCreateBackendFromTemplate(req, tpl); err != nil {
 		t.Fatal(err)
@@ -109,9 +112,9 @@ func TestInheritCreateBackendFromTemplateUsesTemplateDB(t *testing.T) {
 
 func TestInheritCreateBackendFromTemplateStripsRequestWhenTemplateEmpty(t *testing.T) {
 	req := &sandboxtypes.CreateCubeSandboxReq{
-		Backend: constants.SnapshotBackendS3,
+		Backend: constants.SnapshotBackendJFS,
 		Annotations: map[string]string{
-			constants.CubeAnnotationStorageBackend: constants.SnapshotBackendS3,
+			constants.CubeAnnotationStorageBackend: constants.SnapshotBackendJFS,
 		},
 	}
 	if err := InheritCreateBackendFromTemplate(req, &sandboxtypes.CreateCubeSandboxReq{}); err != nil {
@@ -126,12 +129,12 @@ func TestInheritCreateBackendFromTemplateStripsRequestWhenTemplateEmpty(t *testi
 }
 
 func TestResolvePersistedCreateBackendUsesSandboxSpec(t *testing.T) {
-	got, err := resolvePersistedCreateBackend(&sandboxtypes.CreateCubeSandboxReq{Backend: constants.SnapshotBackendS3})
+	got, err := resolvePersistedCreateBackend(&sandboxtypes.CreateCubeSandboxReq{Backend: constants.SnapshotBackendJFS})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != constants.SnapshotBackendS3 {
-		t.Fatalf("backend=%q, want s3", got)
+	if got != constants.SnapshotBackendJFS {
+		t.Fatalf("backend=%q, want jfs", got)
 	}
 	got, err = resolvePersistedCreateBackend(&sandboxtypes.CreateCubeSandboxReq{})
 	if err != nil {

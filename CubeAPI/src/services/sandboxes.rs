@@ -45,6 +45,7 @@ const RET_CODE_INVALID_PARAM: i32 = 130483;
 const RET_CODE_UNAVAILABLE: i32 = 130503;
 const RET_CODE_TASK_STATE_INVALID: i32 = 130490;
 const RET_CODE_TASK_RESUME_FAILED: i32 = 130589;
+const RET_CODE_RESUME_ROLLBACK_PENDING: i32 = 130600;
 /// Sentinel for a fork result with neither sandbox nor ret (130502 is
 /// unassigned; 130500 is GrpcError in the shared enum).
 const RET_CODE_UNKNOWN_DERIVE: i32 = 130502;
@@ -748,18 +749,18 @@ impl SandboxService {
         distribution_scope: Option<Vec<String>>,
     ) -> AppResult<Sandbox> {
         let distribution_scope = normalize_optional_distribution_scope(distribution_scope)?;
-        let (detail_opt, needs_resume) = match self.fetch_sandbox_detail(sandbox_id).await {
+        let (detail_opt, needs_resume) = match self.load_sandbox_detail(sandbox_id).await {
             Ok(detail) => {
                 let paused = detail.status == SandboxStatus::Paused;
                 (Some(detail), paused)
             }
-            // Interrupted RESUMING returns 503 on detail; route through Update(resume) to reconcile.
-            Err(AppError::ServiceUnavailable { message, .. })
-                if message.to_ascii_lowercase().contains("resume") =>
-            {
-                (None, true)
-            }
-            Err(e) => return Err(e),
+            // Only interrupted RESUMING needs reconciliation. A rollback gate
+            // (130600) must reach the client without another resume request.
+            Err(CubeMasterError::Api {
+                ret_code: RET_CODE_UNAVAILABLE,
+                ret_msg,
+            }) if ret_msg.to_ascii_lowercase().contains("resume") => (None, true),
+            Err(e) => return Err(map_sandbox_detail_err(e, sandbox_id)),
         };
 
         let d = if needs_resume {
@@ -1112,18 +1113,25 @@ impl SandboxService {
         &self,
         sandbox_id: &str,
     ) -> AppResult<crate::cubemaster::SandboxDetail> {
+        self.load_sandbox_detail(sandbox_id)
+            .await
+            .map_err(|e| map_sandbox_detail_err(e, sandbox_id))
+    }
+
+    async fn load_sandbox_detail(
+        &self,
+        sandbox_id: &str,
+    ) -> Result<crate::cubemaster::SandboxDetail, CubeMasterError> {
         let resp = self
             .cubemaster
             .get_sandbox(sandbox_id, &self.instance_type)
-            .await
-            .map_err(|e| map_sandbox_detail_err(e, sandbox_id))?;
-
-        resp.ret
-            .as_result()
-            .map_err(|e| map_sandbox_detail_err(e, sandbox_id))?;
-
+            .await?;
+        resp.ret.as_result()?;
         resp.into_first_sandbox(&self.instance_type)
-            .ok_or_else(|| AppError::NotFound(format!("sandbox {} not found", sandbox_id)))
+            .ok_or_else(|| CubeMasterError::Api {
+                ret_code: RET_CODE_NOT_FOUND,
+                ret_msg: format!("sandbox {} not found", sandbox_id),
+            })
     }
 
     fn sandbox_response(
@@ -1544,18 +1552,22 @@ fn ensure_create_result(ret_code: i32, ret_msg: String) -> AppResult<()> {
     Err(AppError::Internal(anyhow::anyhow!(ret_msg)))
 }
 
+fn retry_after_two_seconds(message: String) -> AppError {
+    AppError::ServiceUnavailable {
+        message,
+        retry_after: 2,
+    }
+}
+
 // CubeMaster returns NotFoundAtCubelet when a cached route reaches a Cubelet
 // that successfully answers with no sandbox. Keep this detail-only: other
 // resources use different not-found contracts, and transport failures are 5xx.
 fn map_sandbox_detail_err(e: CubeMasterError, sandbox_id: &str) -> AppError {
     match e {
         CubeMasterError::Api {
-            ret_code: 130503,
+            ret_code: RET_CODE_UNAVAILABLE | RET_CODE_RESUME_ROLLBACK_PENDING,
             ret_msg,
-        } => AppError::ServiceUnavailable {
-            message: ret_msg,
-            retry_after: 2,
-        },
+        } => retry_after_two_seconds(ret_msg),
         CubeMasterError::Api { ret_code, .. }
             if matches!(ret_code, RET_CODE_NOT_FOUND | RET_CODE_NOT_FOUND_AT_CUBELET) =>
         {
@@ -1606,6 +1618,10 @@ fn map_delete_cubemaster_err(e: CubeMasterError, sandbox_id: &str) -> AppError {
                 retry_after: 5,
             }
         }
+        CubeMasterError::Api {
+            ret_code: RET_CODE_RESUME_ROLLBACK_PENDING,
+            ret_msg,
+        } => retry_after_two_seconds(ret_msg),
         other => sandbox_not_found_or_internal(other, sandbox_id),
     }
 }
@@ -1623,6 +1639,10 @@ fn delete_retry_message(ret_msg: String, sandbox_id: &str, fallback: &str) -> St
 // (ensure_update_result alone never runs on that path).
 fn map_update_cubemaster_err(e: CubeMasterError, sandbox_id: &str) -> AppError {
     match e {
+        CubeMasterError::Api {
+            ret_code: RET_CODE_RESUME_ROLLBACK_PENDING,
+            ret_msg,
+        } => retry_after_two_seconds(ret_msg),
         CubeMasterError::Api { ret_code, .. } if ret_code == RET_CODE_NOT_FOUND => {
             AppError::NotFound(format!("sandbox {} not found", sandbox_id))
         }
@@ -2513,8 +2533,8 @@ mod tests {
         map_exposed_port_err, map_volume_mounts, parse_metadata_filter, parse_state_filter,
         resolve_lifecycle_flags, sandbox_state_from_status, sandbox_state_from_str,
         template_alias_from_annotations, validate_mask_request_host, SandboxService,
-        RET_CODE_CONFLICT, RET_CODE_NOT_FOUND, RET_CODE_TASK_RESUME_FAILED,
-        RET_CODE_TASK_STATE_INVALID,
+        RET_CODE_CONFLICT, RET_CODE_NOT_FOUND, RET_CODE_RESUME_ROLLBACK_PENDING,
+        RET_CODE_TASK_RESUME_FAILED, RET_CODE_TASK_STATE_INVALID,
     };
     use crate::constants::TEMPLATE_ALIAS_ANNOTATION;
     use crate::cubemaster::{
@@ -3258,6 +3278,63 @@ mod tests {
         let response = err.into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response.headers().get(RETRY_AFTER).unwrap(), "2");
+    }
+
+    async fn rollback_pending() -> Json<Value> {
+        ret_envelope(
+            RET_CODE_RESUME_ROLLBACK_PENDING,
+            "previous resume rollback is in progress",
+        )
+    }
+
+    fn assert_rollback_pending(err: AppError) {
+        let response = err.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[RETRY_AFTER], "2");
+    }
+
+    #[tokio::test]
+    async fn rollback_on_detail_blocks_connect_without_dispatching_resume() {
+        // Intentionally no update route. A second request would fail.
+        let service =
+            spawn_fake_cubemaster(Router::new().route("/cube/sandbox/info", get(rollback_pending)))
+                .await;
+        assert_rollback_pending(service.get_sandbox("sbx-1").await.unwrap_err());
+        assert_rollback_pending(
+            service
+                .connect_sandbox("sbx-1", None, None)
+                .await
+                .unwrap_err(),
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_and_connect_return_retry_after_while_rollback_is_pending() {
+        let service = spawn_fake_cubemaster(
+            Router::new()
+                .route(
+                    "/cube/sandbox/info",
+                    get(|| async { sandbox_detail_envelope(5) }),
+                )
+                .route("/cube/sandbox/update", post(rollback_pending)),
+        )
+        .await;
+        assert_rollback_pending(service.resume_sandbox("sbx-1", None).await.unwrap_err());
+        assert_rollback_pending(
+            service
+                .connect_sandbox("sbx-1", None, None)
+                .await
+                .unwrap_err(),
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_returns_retry_after_while_rollback_is_pending() {
+        let service = spawn_fake_cubemaster(
+            Router::new().route("/cube/sandbox", axum::routing::delete(rollback_pending)),
+        )
+        .await;
+        assert_rollback_pending(service.kill_sandbox("sbx-1").await.unwrap_err());
     }
 
     #[tokio::test]

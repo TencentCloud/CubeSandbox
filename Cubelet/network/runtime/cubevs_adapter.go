@@ -64,6 +64,7 @@ type CubeVSAdapter interface {
 	AddPortMapping(ifindex uint32, containerPort, hostPort uint16) error
 	DelPortMapping(ifindex uint32, containerPort, hostPort uint16) error
 	DeletePortMappingsByIfindex(ifindex uint32) error
+	SyncGlobalEgressPolicy(opts cubevs.GlobalEgressPolicyOptions) error
 }
 
 // realCubeVSAdapter forwards calls to the production cubevs package.
@@ -132,6 +133,10 @@ func (realCubeVSAdapter) DelPortMapping(ifindex uint32, containerPort, hostPort 
 
 func (realCubeVSAdapter) DeletePortMappingsByIfindex(ifindex uint32) error {
 	return cubevs.DeletePortMappingsByIfindex(ifindex)
+}
+
+func (realCubeVSAdapter) SyncGlobalEgressPolicy(opts cubevs.GlobalEgressPolicyOptions) error {
+	return cubevs.SyncGlobalEgressPolicy(opts)
 }
 
 // registerCubeVSTap writes the complete TAP metadata and policy options into

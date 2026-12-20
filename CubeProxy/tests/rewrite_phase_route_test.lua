@@ -53,6 +53,9 @@ local function expect_route(case, want_id, want_port, message)
     assert(resolved[1].container_port == want_port,
         string.format("%s: container_port mismatch: got=%s want=%s",
             message, tostring(resolved[1].container_port), tostring(want_port)))
+    assert(ngx.var.ins_id == want_id,
+        string.format("%s: ngx.var.ins_id mismatch: got=%s want=%s",
+            message, tostring(ngx.var.ins_id), tostring(want_id)))
     assert(ngx.var.backend_ip == "192.168.0.10" and ngx.var.backend_port == "30000",
         message .. ": resolved address must be used by the balancer")
 end

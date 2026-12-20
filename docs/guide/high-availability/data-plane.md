@@ -275,7 +275,7 @@ assert info.is_pause_remote_ready
 | **Single `cube-proxy` dies or rolls** | **Unaffected** | Active long-lived streams (WS/SSE/gRPC) on that replica drop | Clients reconnect to healthy replicas via LB; new requests are unaffected |
 | **Bare-metal `Cubelet` restarts** (host stays up) | **Running VMs stay alive**; paused VMs stay intact | **Existing connections stay up** | `Cubelet` reattaches running shims and disks; APIs pause briefly during restart |
 | **K8s `cube-node` Pod recreates** | Memory and disk kept via `pause-resume` | **Active connections drop**; clients reconnect | Operator isolates → pauses → recreates Pod → resumes → unisolates; new IP syncs to `cube-proxy` |
-| **`cubestord` crashes or upgrades** | **`nvme`: VMs stay alive**. `nbd`: VMs fail | Brief I/O pause under `nvme` | Kernel `nvme-tcp` reconnects automatically; with `nbd`, drain node first |
+| **`cubestord` crashes or upgrades** | **`nvme` / `ublk`: VMs stay alive**. `nbd`: VMs fail | Brief I/O pause under `nvme` / `ublk` | Kernel `nvme-tcp` reconnects automatically; `ublk` recovers via `USER_RECOVERY`; with `nbd`, drain node first |
 | **`cube-juicefs` FUSE restarts** | Active `jfs` VMs fail with I/O errors | Connections drop | On K8s, Operator pauses and uploads before replacing Pod; on bare metal, drain first |
 | **`cube-egress` restarts** | VMs stay alive | **Active outbound TCP connections drop** | Reloads policies automatically; new outbound connections succeed |
 | **Compute host loses power / reboots** | Memory lost; persistent disk & paused state kept | All connections drop | On boot, `OnFailure`/`Always` sandboxes **cold-restart locally** (same ID & disk) and routes refresh; paused sandboxes stay resumable |
@@ -330,7 +330,6 @@ cubeopscli node unisolate <failed-node-id>
 
 8. **Cubestor `EDQUOT` or high-density `EMFILE` errors**
    - `EDQUOT` with free disk remaining means the `localQuota` XFS project quota was hit — raise `localQuota` or run `cubestorcli reclaim --level 2`.
-   - If the legacy `cubeS3lvol` sidecar is also enabled, change `cubeCubestor.frontend.port` away from `4420` to avoid port conflicts.
 
 ---
 

@@ -1,6 +1,6 @@
 # Multi-Node Cluster Deployment
 
-This guide explains how to expand a single-node Cube Sandbox deployment into a multi-node cluster by adding **compute nodes**. Compute nodes run only the sandbox runtime components (`Cubelet` with the embedded network runtime, `CubeShim`) and register themselves to the control plane on the first machine.
+This guide explains how to add **compute nodes** to a single-node Cube Sandbox deployment. New nodes register with the existing control plane without installing another copy of its services.
 
 :::: warning Production Use
 If you plan to use Cube Sandbox in a production environment, please refer to the [Network Hardening](./network-hardening.md) guide to secure your deployment before exposing services to untrusted networks.
@@ -17,20 +17,21 @@ You must have a working control node deployed via the [Self-Build Deployment Gui
 │           Control Node                  │
 │  CubeMaster, CubeOps, cube-api,         │
 │  CubeProxy, CoreDNS, MySQL, Redis,      │
-│  Cubelet (network runtime)              │
+│  Cubelet, OpsAgent, CubeEgress          │
 └──────────────────┬──────────────────────┘
-                   │  /internal/v1/node-agent API
+                   │  CubeOps API
        ┌───────────┼───────────┐
        ▼           ▼           ▼
 ┌────────────┐┌────────────┐┌────────────┐
 │ Compute #1 ││ Compute #2 ││ Compute #N │
 │ Cubelet    ││ Cubelet    ││ Cubelet    │
-│ net runtime││ net runtime││ net runtime│
+│ OpsAgent   ││ OpsAgent   ││ OpsAgent   │
+│ CubeEgress ││ CubeEgress ││ CubeEgress │
 └────────────┘└────────────┘└────────────┘
 ```
 
 - The **control node** runs the full stack: orchestration (CubeMaster), node management (CubeOps), API gateway (cube-api), proxy (CubeProxy + CoreDNS), databases (MySQL + Redis), the bundled MinIO S3 volume store, and also acts as a compute node itself.
-- Each **compute node** runs only `Cubelet` with its embedded network runtime. It registers to the control-plane `CubeOps` and receives sandbox scheduling requests from `CubeMaster`.
+- On each **compute node**, `Cubelet` registers with `CubeOps` and receives scheduling requests from `CubeMaster`. It hot-reloads the [global egress denylist](./network-policy.md#platform-global-egress-policy) (`common.global_egress_policy`) from the local `Cubelet/dynamicconf/conf.yaml` and reads `common.operator_allow_out` only at startup. `CubeEgress` handles traffic that requires an L7 proxy.
 
 ## Prerequisites
 
@@ -41,7 +42,7 @@ Each compute node must meet the same hardware and software requirements as the c
 - **x86_64** or **aarch64** (ARM64) architecture with **KVM enabled** (`ls /dev/kvm`)
 - **Docker** installed and running
 - **Time synchronization** enabled on every cluster node, including the control node and all compute nodes, using `chrony`, `ntpd`, `systemd-timesyncd`, PTP, or another suitable time synchronization solution
-- **Network connectivity** to the control node (specifically to `CubeOps` on port `3010` for node registration, and to the S3 endpoint — port `9000` with the bundled MinIO)
+- **Network connectivity** to the control node (specifically to `CubeOps` on port `3010` for node registration and status reporting, and to the S3 endpoint — port `9000` with the bundled MinIO)
 
 For the control node prerequisites, see [Self-Build Deployment — Prerequisites](./self-build-deploy.md#prerequisites).
 
@@ -121,6 +122,8 @@ ONE_CLICK_CONTROL_PLANE_CUBEOPS_ADDR=<control-plane-ip>:3010
 
 `ONE_CLICK_CONTROL_PLANE_CUBEOPS_ADDR` takes precedence over `ONE_CLICK_CONTROL_PLANE_IP` when both are set.
 
+**Check sandbox DNS before enabling global denies.** When a sandbox policy includes domain or L7 domain rules, Cubelet automatically appends `<ip>:53:udp` and `<ip>:53:tcp` for each effective IPv4 resolver into sandbox `allow_out_v3`. To customize this node's default resolvers, edit `common.default_dns_servers` in `Cubelet/dynamicconf/conf.yaml` and restart Cubelet. If you enable `common.global_egress_policy.deny_enabled: true`, make sure `common.global_egress_policy.deny_out` does not cover your DNS servers.
+
 ## Step 3: Install
 
 ```bash
@@ -129,10 +132,9 @@ sudo ./install-compute.sh
 
 The compute-node install script will:
 
-1. Install only `Cubelet` with the embedded network runtime, `cube-shim`, `cube-image`, `cube-kernel-scf`, and the runtime scripts
-2. Start only the host process `cubelet`
-3. Automatically point `Cubelet`'s `meta_server_endpoint` to the control-plane `CubeOps`
-4. Register the node and report status through the control plane `/internal/v1/node-agent` API to CubeOps
+1. Install components including `Cubelet`, `cube-shim`, `cube-image`, `cube-kernel-scf`, `ops-agent`, and `CubeEgress`
+2. Point `Cubelet` and `OpsAgent` at the control-plane `CubeOps` and start the services under `cube-sandbox-compute.target`
+3. Have `Cubelet` register the node and report status to `CubeOps` through `/internal/v1/node-agent`
 
 ## Verifying the Deployment
 
@@ -145,18 +147,19 @@ sudo ./smoke.sh
 In compute-node mode, `quickcheck.sh` verifies:
 
 - Local `Cubelet` and embedded network runtime health
+- That `cube-sandbox-ops-agent.service` is active and its configuration file exists
 - Reachability of the control-plane `CubeOps`
 - That the current node appears under `/internal/v1/nodes/{node_id}` on the control plane
 
 ### Verify from the Control Node
 
-On the control node, you can confirm the compute node has registered:
+On the control node, check node readiness:
 
 ```bash
-curl http://127.0.0.1:3010/internal/v1/nodes
+cubeopscli node list --json
 ```
 
-The response should include the compute node's IP and a healthy status.
+Confirm that every expected node appears with both `ReportedReady` and `Healthy` set to `true`. On each new compute node, review `common.global_egress_policy` in `Cubelet/dynamicconf/conf.yaml`, then check `/etc/resolv.conf` and resolve an application domain inside a sandbox on the new node.
 
 ## Configure CubeMaster Scheduler Scoring
 
@@ -298,7 +301,7 @@ python demo.py
 sudo ./down.sh
 ```
 
-In compute-node mode, this only stops `cubelet`. It does not affect the control plane or other compute nodes.
+This stops the local compute services, including `Cubelet`, `OpsAgent`, and `CubeEgress`. It does not affect the control plane or other compute nodes.
 
 ### Uninstall
 
@@ -328,6 +331,7 @@ To reinstall a compute node, simply run `install-compute.sh` again. The script a
 | Component | Log Path |
 |-----------|----------|
 | Cubelet | `/data/log/Cubelet/` |
+| OpsAgent | `/data/log/ops-agent/` |
 | CubeShim | `/data/log/CubeShim/` |
 | Hypervisor (VMM) | `/data/log/CubeVmm/` |
 | Runtime PID files | `/var/run/cube-sandbox-one-click/` |

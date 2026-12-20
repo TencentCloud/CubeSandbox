@@ -70,6 +70,9 @@ func TestPostgres_Run_Fresh(t *testing.T) {
 		t.Fatalf("migrate.Run (fresh postgres): %v", err)
 	}
 	assertPGHeadSchema(t, db)
+	assertLegacyPauseSnapshotInsert(ctx, t, db)
+	assertLegacySnapshotInsert(ctx, t, db)
+	assertLegacyReplicaInsert(ctx, t, db)
 }
 
 // TestPostgres_Run_Idempotent verifies re-running on an already-migrated DB is a no-op.
@@ -132,7 +135,7 @@ func assertPGHeadSchema(t *testing.T, db *sql.DB) {
 			absent: []string{
 				"snapshot_path", "rootfs_vol", "memory_vol",
 			},
-			columns: []string{"guest_image_version", "compat_status"},
+			columns: []string{"guest_image_version", "compat_status", "origin_host_facts_json", "origin_machine_type"},
 			indexes: []string{"idx_template_replica_deleted_at"},
 		},
 		{
@@ -161,7 +164,7 @@ func assertPGHeadSchema(t *testing.T, db *sql.DB) {
 			columns: []string{
 				"snapshot_id", "origin_sandbox_id", "origin_node_id",
 				"backend", "remote_status", "request_json", "export_uuids",
-				"rootfs_capture",
+				"rootfs_capture", "origin_machine_type",
 			},
 			absent: []string{"retain"},
 			indexes: []string{
@@ -175,7 +178,7 @@ func assertPGHeadSchema(t *testing.T, db *sql.DB) {
 			columns: []string{
 				"snapshot_id", "sandbox_id", "node_id", "node_ip",
 				"backend", "remote_status", "origin_host_facts_json",
-				"export_uuids",
+				"origin_machine_type", "export_uuids",
 			},
 			indexes: []string{
 				"uniq_pause_snapshot_id",

@@ -47,11 +47,12 @@ CACHE_SIZE_MB="${CUBE_CUBESTOR_CACHE_SIZE_MB:-102400}"
 EXTRA_OPTS="${CUBE_CUBESTOR_MOUNT_OPTS:---writeback=false}"
 FRONTEND_TYPE="${CUBE_CUBESTOR_FRONTEND:-nvme}"
 NVME_IO_QUEUES="${CUBE_CUBESTOR_NVME_IO_QUEUES:-4}"
-# Frontend ports. Both frontends listen on loopback only; the port is
-# configurable because 4420 collides with CubeS3lvol's NVMe target and 10809
-# can clash with other NBD users on the same host.
+# Frontend ports. All frontends listen on loopback only; the port is
+# configurable because another NVMe target can also use 4420 and 10809 / 10810
+# can clash with other services on the same host.
 NVME_PORT="${CUBE_CUBESTOR_NVME_PORT:-4420}"
 NBD_PORT="${CUBE_CUBESTOR_NBD_PORT:-10809}"
+UBLK_PORT="${CUBE_CUBESTOR_UBLK_PORT:-10810}"
 CONTROL_SOCKET="${CUBE_CUBESTOR_CONTROL_SOCKET:-/run/cubestor/cubestord.ctl}"
 CUBESTORCLI_BIN="${CUBE_CUBESTOR_CUBESTORCLI_PATH:-/usr/local/bin/cubestorcli}"
 # Keep runtime files under /run/cubestor so containerized cubestord only needs
@@ -305,9 +306,15 @@ type = nbd
 listen = 127.0.0.1:${NBD_PORT}
 EOF
         ;;
+      ublk)
+        cat <<EOF
+type = ublk
+listen = 127.0.0.1:${UBLK_PORT}
+EOF
+        ;;
       *)
         rm -f "${tmp}"
-        die "unsupported CUBE_CUBESTOR_FRONTEND '${FRONTEND_TYPE}' (expected nbd or nvme)"
+        die "unsupported CUBE_CUBESTOR_FRONTEND '${FRONTEND_TYPE}' (expected nvme, nbd, or ublk)"
         ;;
     esac
     cat <<EOF
@@ -361,6 +368,44 @@ EOF
   log "wrote cubestor config ${CUBESTOR_CONF} (frontend=${FRONTEND_TYPE})"
 }
 
+cubestor_ublk_control_mm() {
+  [[ -c /dev/ublk-control ]] || return 1
+  stat -c '%t:%T' /dev/ublk-control 2>/dev/null
+}
+
+cubestor_ublk_char_major() {
+  awk '$2=="ublk-char"{print $1}' /proc/devices 2>/dev/null
+}
+
+build_cubestord_security_args() {
+  local frontend="$1"
+  cubestord_security_args=(
+    --cap-drop ALL
+    --security-opt no-new-privileges:true
+  )
+  if [[ "${frontend}" == "ublk" ]]; then
+    # ublk runs the kernel control plane and io_uring data plane directly from
+    # cubestord: it opens /dev/ublk-control, dynamically created /dev/ublkc<N>,
+    # and stats /dev/ublkb<N>. Grant only SYS_ADMIN, io_uring (seccomp), host
+    # /dev visibility, and device-cgroup rules for ublk-control + ublk-char.
+    local ublk_ctrl_mm ublk_char_major
+    ublk_ctrl_mm="$(cubestor_ublk_control_mm || true)"
+    ublk_char_major="$(cubestor_ublk_char_major || true)"
+    if [[ -z "${ublk_ctrl_mm}" || -z "${ublk_char_major}" ]]; then
+      die "CUBE_CUBESTOR_FRONTEND=ublk requires the ublk_drv kernel module (/dev/ublk-control or ublk-char is missing). Load ublk_drv on the host, or switch to nvme/nbd."
+    fi
+    cubestord_security_args=(
+      --cap-drop ALL
+      --cap-add SYS_ADMIN
+      --security-opt no-new-privileges:true
+      --security-opt seccomp=unconfined
+      --mount "type=bind,source=/dev,target=/dev"
+      --device-cgroup-rule="c $((16#${ublk_ctrl_mm%:*})):$((16#${ublk_ctrl_mm#*:})) rwm"
+      --device-cgroup-rule="c ${ublk_char_major}:* rwm"
+    )
+  fi
+}
+
 do_start() {
   local option
   for option in ${EXTRA_OPTS}; do
@@ -394,13 +439,40 @@ do_start() {
 
   case "${FRONTEND_TYPE}" in
     nbd)
-      modprobe nbd nbds_max="${CUBE_CUBESTOR_NBDS_MAX:-1000}" max_part="${CUBE_CUBESTOR_NBD_MAX_PART:-15}"
+      local want_nbds_max="${CUBE_CUBESTOR_NBDS_MAX:-1000}" want_nbd_max_part="${CUBE_CUBESTOR_NBD_MAX_PART:-15}" cur_nbds_max=""
+      [[ "${want_nbds_max}" =~ ^[1-9][0-9]*$ ]] || die "CUBE_CUBESTOR_NBDS_MAX must be a positive integer (got '${want_nbds_max}')"
+      [[ "${want_nbd_max_part}" =~ ^[0-9]+$ ]] || die "CUBE_CUBESTOR_NBD_MAX_PART must be a non-negative integer (got '${want_nbd_max_part}')"
+      [[ -d /sys/module/nbd ]] || modprobe nbd nbds_max="${want_nbds_max}" max_part="${want_nbd_max_part}" \
+        || die "failed to load nbd kernel module"
+      if [[ -r /sys/module/nbd/parameters/nbds_max ]]; then
+        cur_nbds_max="$(cat /sys/module/nbd/parameters/nbds_max 2>/dev/null || true)"
+        if [[ "${cur_nbds_max}" =~ ^[0-9]+$ ]] && (( cur_nbds_max < want_nbds_max )); then
+          log "WARNING: nbd loaded with nbds_max=${cur_nbds_max} (< requested ${want_nbds_max}); reload nbd before attaching to raise the cap"
+        fi
+      fi
       ;;
     nvme)
-      modprobe nvme-tcp
+      [[ -d /sys/module/nvme_tcp ]] || modprobe nvme-tcp \
+        || die "failed to load nvme-tcp kernel module"
+      ;;
+    ublk)
+      local want_ublks_max="${CUBE_CUBESTOR_UBLKS_MAX:-10240}" cur_ublks_max=""
+      [[ "${want_ublks_max}" =~ ^[1-9][0-9]*$ ]] || die "CUBE_CUBESTOR_UBLKS_MAX must be a positive integer (got '${want_ublks_max}')"
+      if [[ ! -d /sys/module/ublk_drv ]]; then
+        modprobe ublk_drv ublks_max="${want_ublks_max}" \
+          || die "failed to load ublk_drv kernel module with ublks_max=${want_ublks_max} (check kernel support or lower CUBE_CUBESTOR_UBLKS_MAX)"
+      fi
+      [[ -d /sys/module/ublk_drv && -c /dev/ublk-control ]] \
+        || die "ublk_drv kernel module or /dev/ublk-control is not available"
+      if [[ -r /sys/module/ublk_drv/parameters/ublks_max ]]; then
+        cur_ublks_max="$(cat /sys/module/ublk_drv/parameters/ublks_max 2>/dev/null || true)"
+        if [[ "${cur_ublks_max}" =~ ^[0-9]+$ ]] && (( cur_ublks_max < want_ublks_max )); then
+          log "WARNING: ublk_drv loaded with ublks_max=${cur_ublks_max} (< requested ${want_ublks_max}); reload ublk_drv before attaching to raise the cap"
+        fi
+      fi
       ;;
     *)
-      die "unsupported CUBE_CUBESTOR_FRONTEND '${FRONTEND_TYPE}' (expected nbd or nvme)"
+      die "unsupported CUBE_CUBESTOR_FRONTEND '${FRONTEND_TYPE}' (expected nvme, nbd, or ublk)"
       ;;
   esac
   mkdir -p "${LOCAL_DIR}" "${MOUNT_PATH}" "${CACHE_DIR}" "${CUBESTORD_RUN_DIR}"
@@ -488,13 +560,14 @@ do_start() {
   nofile_soft="$(ulimit -Sn)"
   nofile_hard="$(ulimit -Hn)"
   [[ "${nofile_hard}" =~ ^[0-9]+$ ]] || nofile_hard="${nofile_soft}"
+  local -a cubestord_security_args=()
+  build_cubestord_security_args "${FRONTEND_TYPE}"
   docker rm -f "${CUBESTORD_CONTAINER_NAME}" >/dev/null 2>&1 || true
   log "starting cubestord container ${CUBESTORD_CONTAINER_NAME} (image=${CUBESTORD_IMAGE}, frontend=${FRONTEND_TYPE}, control=${CONTROL_SOCKET}, nofile=${nofile_soft}:${nofile_hard})"
   docker run --rm --name "${CUBESTORD_CONTAINER_NAME}" \
     --network host \
     --pid host \
-    --cap-drop ALL \
-    --security-opt no-new-privileges:true \
+    "${cubestord_security_args[@]}" \
     --ulimit "nofile=${nofile_soft}:${nofile_hard}" \
     "${cubestord_mounts[@]}" \
     "${CUBESTORD_IMAGE}" \

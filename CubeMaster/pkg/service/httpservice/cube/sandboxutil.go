@@ -29,3 +29,9 @@ func deleteSandboxGinHandler(c *gin.Context) {
 	rt := CubeLog.GetTraceInfo(c.Request.Context())
 	common.WriteAPI(c, deleteSandbox(c.Request, rt))
 }
+
+// deleteSandboxByIDGinHandler serves DELETE /cube/sandbox/:sandbox_id.
+func deleteSandboxByIDGinHandler(c *gin.Context) {
+	rt := CubeLog.GetTraceInfo(c.Request.Context())
+	common.WriteAPI(c, deleteSandboxByID(c.Request, rt, c.Param("sandbox_id")))
+}

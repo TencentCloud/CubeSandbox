@@ -35,6 +35,10 @@ import (
 // memory already has the mounts, remap_filter reconnects the host path and
 // the shim does not mount again.
 func virtiofsSpecOpts(ctx context.Context, flowOpts *workflow.CreateContext, containerReq *cubebox.ContainerConfig) ([]oci.SpecOpts, error) {
+	return virtiofsSpecOptsWithConfig(ctx, flowOpts, containerReq, storage.VirtiofsConfig())
+}
+
+func virtiofsSpecOptsWithConfig(ctx context.Context, flowOpts *workflow.CreateContext, containerReq *cubebox.ContainerConfig, vfs storage.VirtiofsOptions) ([]oci.SpecOpts, error) {
 	if flowOpts == nil || flowOpts.StorageInfo == nil || containerReq == nil {
 		return nil, nil
 	}
@@ -73,13 +77,20 @@ func virtiofsSpecOpts(ctx context.Context, flowOpts *workflow.CreateContext, con
 		if err != nil {
 			return nil, err
 		}
+		xattr := vfs.Xattr
+		noReaddirplus := vfs.NoReaddirplus
 		cfg := &virtiofs.VirtiofsConfig{
 			ID: tag,
 			VirtioBackendFsConfig: virtiofs.VirtioBackendFsConfig{
-				SharedDir:   info.BindPath,
-				ReadOnly:    info.ReadOnly,
-				Cache:       constants.VirtiofsCacheNone,
-				RemapFilter: guestRestore,
+				SharedDir:      info.BindPath,
+				ReadOnly:       info.ReadOnly,
+				Cache:          vfs.Cache,
+				RemapFilter:    guestRestore,
+				Xattr:          &xattr,
+				KillprivV2:     &xattr,
+				Writeback:      vfs.Writeback && !info.ReadOnly,
+				NoReaddirplus:  &noReaddirplus,
+				ThreadPoolSize: vfs.ThreadPoolSize,
 			},
 			Mounts: []virtiofs.VirtioFsMount{{
 				ContainerPath: mount.ContainerPath,
@@ -151,35 +162,37 @@ func legacySandboxVirtiofsOpts(ctx context.Context, flowOpts *workflow.CreateCon
 		shareDir string
 		readOnly bool
 	}
-	type channelVal struct {
-		bindPaths []string
-	}
-	channels := make(map[channelKey]*channelVal)
+	channels := make(map[channelKey][]string)
 	for key, info := range storageInfo.HostDirBackendInfos {
 		if info == nil {
 			return nil, fmt.Errorf("host-dir backend %q has no volume record", key)
 		}
 		k := channelKey{shareDir: info.ShareDir, readOnly: info.ReadOnly}
-		if channels[k] == nil {
-			channels[k] = &channelVal{}
-		}
-		channels[k].bindPaths = append(channels[k].bindPaths, info.BindPath)
+		channels[k] = append(channels[k], info.BindPath)
 	}
 
 	limit, err := flowOpts.GetQos(constants.MasterAnnotationsFSQos)
 	if err != nil {
 		return nil, err
 	}
+	vfs := storage.VirtiofsConfig()
 	devices := make([]*virtiofs.VirtiofsConfig, 0, len(channels))
-	for k, v := range channels {
+	for k, bindPaths := range channels {
+		xattr := vfs.Xattr
+		noReaddirplus := vfs.NoReaddirplus
 		cfg := &virtiofs.VirtiofsConfig{
 			ID: virtiofs.Channel(k.readOnly),
 			VirtioBackendFsConfig: virtiofs.VirtioBackendFsConfig{
-				SharedDir:   k.shareDir,
-				AllowedDirs: v.bindPaths,
-				ReadOnly:    k.readOnly,
-				Cache:       constants.VirtiofsCacheNone,
-				RemapFilter: flowOpts.IsGuestMountRestore(),
+				SharedDir:      k.shareDir,
+				AllowedDirs:    bindPaths,
+				ReadOnly:       k.readOnly,
+				Cache:          vfs.Cache,
+				RemapFilter:    flowOpts.IsGuestMountRestore(),
+				Xattr:          &xattr,
+				KillprivV2:     &xattr,
+				Writeback:      vfs.Writeback && !k.readOnly,
+				NoReaddirplus:  &noReaddirplus,
+				ThreadPoolSize: vfs.ThreadPoolSize,
 			},
 		}
 		if mountIntoSharedDir {
@@ -190,7 +203,7 @@ func legacySandboxVirtiofsOpts(ctx context.Context, flowOpts *workflow.CreateCon
 		}
 		devices = append(devices, cfg)
 		log.G(ctx).Infof("[hostdir] legacy virtiofs id=%s shareDir=%s allowed=%v shared=%v",
-			cfg.ID, k.shareDir, v.bindPaths, mountIntoSharedDir)
+			cfg.ID, k.shareDir, bindPaths, mountIntoSharedDir)
 	}
 	raw, err := jsoniter.Marshal(devices)
 	if err != nil {

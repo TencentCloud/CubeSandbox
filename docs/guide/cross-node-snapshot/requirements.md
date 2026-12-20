@@ -27,7 +27,12 @@ cubemastercli tpl create-from-image \
   --probe-path /health
 ```
 
-Check `BACKEND` with `cubemastercli cubebox template list`. Existing templates cannot be converted between `xfs`, `cubestor`, and `jfs` in place.
+Check `BACKEND` with `cubemastercli cubebox template list`. Existing `xfs` or `jfs` templates and snapshots cannot be changed in place, but can be converted into a new `cubestor` copy (the original and its alias/name stay untouched):
+
+```bash
+cubemastercli tpl convert --template-id <template-id-or-alias> --backend cubestor
+cubemastercli snapshot convert --snapshot-id <snapshot-id-or-name> --backend cubestor
+```
 
 ### The origin cannot schedule
 
@@ -200,3 +205,25 @@ Key response fields:
   "pauseRemoteStatus": "ready"
 }
 ```
+
+::: details Upgrading from v0.9.x (CubeS3lvol removed)
+
+`CubeS3lvol` (`backend=s3`) was removed in v1.0.0. Old `s3` templates, snapshots, and paused sandboxes cannot be restored or migrated in place — delete them and recreate on `cubestor` or `jfs` (or `xfs` for single-node).
+
+If the old CubeS3lvol data plane (`s3lvol_tgt`) is still present, the one-click installer stops before changing anything and prints the commands to shut it down. Run them and re-run the installer.
+
+- **One-click**: `yes` / `ONE_CLICK_CONFIRM_S3LVOL_REMOVAL=1` only confirms old data; it does not bypass a running data plane. A stopped but enabled old unit is removed automatically.
+- **Helm**: re-run with `--set migration.s3lvolRemovalAck=true` to confirm old `s3` records.
+- **Standalone CubeMaster**: set `CUBE_CONFIRM_S3LVOL_REMOVAL=1` for the same confirmation.
+
+After the data plane is stopped, the upgrade removes the old program tree, unit, and logrotate rule. Old data files and the bucket are kept for manual cleanup:
+
+```bash
+sudo rm -f /data/cubelet/s3.cfg /data/cubelet/rcow/wal_bdev.img
+sudo rm -rf /data/cubelet/storage/s3
+# Remove the dedicated object-store bucket (choose either CLI):
+mc rb --force <ALIAS>/cube-s3lvol
+aws s3 rb s3://cube-s3lvol --force
+```
+
+:::

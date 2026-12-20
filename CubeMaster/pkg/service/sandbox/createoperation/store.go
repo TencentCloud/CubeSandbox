@@ -11,11 +11,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"github.com/tencentcloud/CubeSandbox/pkgs/sandboxrestart"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -83,6 +85,11 @@ func Claim(ctx context.Context, db *gorm.DB, scope, key, path string, req *types
 ) {
 	normalized := *req
 	normalized.Request = nil
+	// Only explicit overrides are aliases. An omitted policy inherits the template.
+	normalized.RestartPolicy = strings.TrimSpace(normalized.RestartPolicy)
+	if normalized.RestartPolicy != "" {
+		normalized.RestartPolicy = sandboxrestart.Display(normalized.RestartPolicy)
+	}
 	body, err := json.Marshal(normalized)
 	if err != nil {
 		return nil, nil, Unavailable, err

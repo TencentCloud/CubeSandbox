@@ -20,7 +20,7 @@ on:
         type: string
         default: ''
       components:
-        description: 'Comma-separated components to build, or "all" (cube-egress, cube-egress-net, cube-s3lvol, cubestord, cube-master, cubemastercli, cube-templatecenter, cubelet, cube-node-operator, cube-shim, cube-kernel, cube-guest, cube-agent, cube-pvm-host-bootstrap, cube-node-init, cube-wait-node-prep, cube-api, cube-ops, cube-ops-agent, cube-proxy, webui)'
+        description: 'Comma-separated components to build, or "all" (cube-egress, cube-egress-net, cubestord, cube-master, cube-volume-juicefs-controller, cubemastercli, cube-templatecenter, cubelet, cube-node-operator, cube-shim, cube-kernel, cube-guest, cube-agent, cube-pvm-host-bootstrap, cube-node-init, cube-wait-node-prep, cube-api, cube-ops, cube-ops-agent, cube-proxy, webui)'
         required: false
         type: string
         default: all
@@ -206,9 +206,9 @@ jobs:
           known = {
               "cube-egress",
               "cube-egress-net",
-              "cube-s3lvol",
               "cubestord",
               "cube-master",
+              "cube-volume-juicefs-controller",
               "cubemastercli",
               "cube-templatecenter",
               "cubelet",
@@ -252,14 +252,6 @@ jobs:
                   "cache_scope": "cube-egress-net",
               },
               {
-                  "component": "cube-s3lvol",
-                  "image": "cube-s3lvol",
-                  "context": ".",
-                  "dockerfile": "deploy/kubernetes/images/cube-s3lvol/Dockerfile",
-                  "cache_scope": "cube-s3lvol",
-                  "arches": ["amd64"],
-              },
-              {
                   "component": "cubestord",
                   "image": "cubestord",
                   "context": ".",
@@ -272,6 +264,13 @@ jobs:
                   "context": ".",
                   "dockerfile": "CubeMaster/docker/Dockerfile",
                   "cache_scope": "cube-master",
+              },
+              {
+                  "component": "cube-volume-juicefs-controller",
+                  "image": "cube-volume-juicefs-controller",
+                  "context": ".",
+                  "dockerfile": "examples/volume/juicefs/controller/Dockerfile",
+                  "cache_scope": "cube-volume-juicefs-controller",
               },
               {
                   "component": "cubemastercli",
@@ -780,6 +779,7 @@ jobs:
             CUBE_BUILDER_IMAGE=ghcr.io/tencentcloud/cubesandbox-builder:ubuntu2004
             CUBE_PROXY_BASE_IMAGE=${{ env.OPENRESTY_BASE_IMAGE }}
             OPENRESTY_BASE_IMAGE=${{ env.OPENRESTY_BASE_IMAGE }}
+            JUICEFS_IMAGE=cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2
             CUBE_KERNEL_BM_VERSION=${{ steps.stage_kernel.outputs.asset_tag_bm || inputs.image_tag }}
             CUBE_KERNEL_PVM_VERSION=${{ steps.stage_kernel.outputs.asset_tag_pvm || inputs.image_tag }}
           tags: |

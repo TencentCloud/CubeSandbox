@@ -10,9 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
-
 	"github.com/patrickmn/go-cache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
@@ -24,6 +21,13 @@ import (
 
 type templateLocalitySnapshot struct {
 	ReadyReplicas []ReplicaStatus
+}
+
+type templateCommitCompatMeta struct {
+	committed           bool
+	originNodeID        string
+	originHostFactsJSON string
+	instanceType        string
 }
 
 type templateFetchCall struct {
@@ -49,6 +53,10 @@ var (
 	// t_cube_template_definition, so its only mutation source is the same
 	// definition write paths that already call invalidateTemplateCaches.
 	templateKindCache = cache.New(templateCacheTTL(), templateCacheTTL())
+	// templateCommitCompatCache caches immutable commit-compatibility metadata
+	// keyed by templateID so shared-backend sandbox creation does not hit the
+	// database on every create request (including image-based templates).
+	templateCommitCompatCache = cache.New(templateCacheTTL(), templateCacheTTL())
 	// templateListCache caches the full ListTemplates result under a single
 	// key. Template metadata changes infrequently (minutes to hours between
 	// writes), but ListTemplates is polled aggressively by the console/UI, so
@@ -120,10 +128,10 @@ func (g *templateFetchGroup) Do(ctx context.Context, key string, fn func() (inte
 	g.mu.Lock()
 	if call, ok := g.calls[key]; ok {
 		g.mu.Unlock()
-		_, span := telemetry.StartIfTraced(ctx, telemetry.SpanTemplateWait,
-			trace.WithAttributes(attribute.String(telemetry.AttrTemplateID, key)))
+		_, endWait := telemetry.StageIfTraced(ctx, telemetry.SpanTemplateWait,
+			telemetry.Str(telemetry.AttrTemplateID, key))
 		<-call.done
-		span.End()
+		endWait(nil)
 		return call.val, call.err
 	}
 	call := &templateFetchCall{done: make(chan struct{})}
@@ -220,6 +228,26 @@ func evictReplicaFromLocalityCache(templateID, nodeID string) {
 	templateLocalityReadyCache.Set(templateID, &templateLocalitySnapshot{ReadyReplicas: next}, templateCacheTTL())
 }
 
+// InvalidateCachesForDeletedNode drops per-node locality and the query caches
+// that may still embed the removed node's replicas.
+func InvalidateCachesForDeletedNode(nodeID string) {
+	if nodeID == "" {
+		return
+	}
+	for templateID, item := range templateLocalityReadyCache.Items() {
+		if snapshot, ok := item.Object.(*templateLocalitySnapshot); ok && snapshot != nil {
+			for _, replica := range snapshot.ReadyReplicas {
+				if replica.NodeID == nodeID {
+					evictReplicaFromLocalityCache(templateID, nodeID)
+					break
+				}
+			}
+		}
+	}
+	templateListCache.Delete(templateListCacheKey)
+	templateInfoCache.Flush()
+}
+
 func invalidateTemplateCaches(templateID string) {
 	if templateID == "" {
 		return
@@ -227,6 +255,7 @@ func invalidateTemplateCaches(templateID string) {
 	templateDefinitionCache.Delete(templateID)
 	templateLocalityReadyCache.Delete(templateID)
 	templateKindCache.Delete(templateID)
+	templateCommitCompatCache.Delete(templateID)
 	templateInfoCache.Delete(templateID)
 	// Any single-template write can change the aggregate list (status, replica
 	// counts), so the list cache is dropped alongside the per-template one.

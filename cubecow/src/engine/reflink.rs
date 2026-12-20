@@ -449,9 +449,6 @@ impl ReflinkEngine {
             device_path: main.to_string_lossy().into_owned(),
             snapshot_count,
             created_at: rfc3339_from_meta(&meta),
-            export_uuid: String::new(),
-            export_status: String::new(),
-            deletable: None,
         })
     }
 
@@ -502,9 +499,6 @@ impl ReflinkEngine {
             device_path: path.to_string_lossy().into_owned(),
             origin_volume: origin_volume.to_string(),
             created_at: rfc3339_from_meta(&meta),
-            export_uuid: String::new(),
-            export_status: String::new(),
-            deletable: None,
         }
     }
 
@@ -530,9 +524,6 @@ impl ReflinkEngine {
                     device_path: snap.device_path,
                     snapshot_count: 0,
                     created_at: snap.created_at,
-                    export_uuid: snap.export_uuid,
-                    export_status: snap.export_status,
-                    deletable: snap.deletable,
                 })
             }
         }
@@ -996,7 +987,7 @@ impl Engine for ReflinkEngine {
         let _ = self.lookup_existing_name(source_snapshot)?;
 
         // XFS: volume and snapshot are both independent FICLONE files.
-        // Clone from either. (S3 keeps a real snapshot vs volume split.)
+        // Clone from either.
         let source_path = {
             let idx = self
                 .name_index
@@ -1214,40 +1205,6 @@ impl Engine for ReflinkEngine {
             "reflink node storage reset"
         );
         Ok(())
-    }
-
-    /// Clone a file from another node's tree on the same shared file system
-    /// into a new volume. `export_uuid` is the absolute path of the source
-    /// file: the reflink backend has no export step, so a path is all
-    /// another node needs to hand over.
-    fn import_lvol(&self, lvol_name: &str, export_uuid: &str) -> CubecowResult<Volume> {
-        Self::validate_name(lvol_name, "volume")?;
-        let source_path = PathBuf::from(export_uuid.trim());
-        if !source_path.is_absolute() {
-            return Err(CubecowError::InvalidArg(format!(
-                "import source '{export_uuid}' must be an absolute path"
-            )));
-        }
-        let meta = std::fs::metadata(&source_path).map_err(|e| {
-            if e.kind() == ErrorKind::NotFound {
-                CubecowError::NotFound(format!("import source '{}'", source_path.display()))
-            } else {
-                CubecowError::IoError(e)
-            }
-        })?;
-        if !meta.is_file() {
-            return Err(CubecowError::InvalidArg(format!(
-                "import source '{}' is not a regular file",
-                source_path.display()
-            )));
-        }
-        self.clone_into_new_volume(lvol_name, &source_path)?;
-        info!(
-            volume = lvol_name,
-            source = %source_path.display(),
-            "reflink volume imported"
-        );
-        self.project_volume(lvol_name)
     }
 
     fn metrics(&self) -> HashMap<String, u64> {
@@ -1753,42 +1710,6 @@ mod tests {
             engine.create_snapshot_from_volume("v1", "s1", true),
             Err(CubecowError::AlreadyExists(_))
         ));
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn import_lvol_clones_a_foreign_file_into_a_volume() {
-        let root = unique_root("import");
-        let mut engine = make_engine(&root);
-        engine.clone_method = CloneMethod::CopyFileRange;
-
-        let foreign = root.join("other-node-snapshot");
-        {
-            use std::os::unix::fs::FileExt;
-            let f = File::create(&foreign).unwrap();
-            f.set_len(2 * 4096).unwrap();
-            f.write_all_at(b"from-a", 4096).unwrap();
-        }
-        let vol = engine
-            .import_lvol("sb-x-rootfs-gen0", foreign.to_str().unwrap())
-            .unwrap();
-        let data = std::fs::read(&vol.device_path).unwrap();
-        assert_eq!(data.len(), 2 * 4096);
-        assert_eq!(&data[4096..4102], b"from-a");
-        assert!(engine.get_volume_info("sb-x-rootfs-gen0").is_ok());
-        assert!(matches!(
-            engine.import_lvol("sb-x-rootfs-gen0", foreign.to_str().unwrap()),
-            Err(CubecowError::AlreadyExists(_))
-        ));
-        assert!(matches!(
-            engine.import_lvol("sb-y", "relative/path"),
-            Err(CubecowError::InvalidArg(_))
-        ));
-        assert!(matches!(
-            engine.import_lvol("sb-z", root.join("missing").to_str().unwrap()),
-            Err(CubecowError::NotFound(_))
-        ));
-        assert!(engine.get_volume_info("sb-z").is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 

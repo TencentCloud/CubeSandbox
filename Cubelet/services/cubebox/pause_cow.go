@@ -23,15 +23,12 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/pathutil"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
-	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 )
 
 type pauseSnapshotConfig struct {
@@ -266,9 +263,7 @@ func stripUserCubeMasterLabels(in map[string]string) map[string]string {
 }
 
 // keepLivePausePackage is true when Master's Resume-time CleanupTemplate
-// must leave this pause catalog on disk. XFS Resume mmaps the package
-// file; S3 Resume keeps it so CommitSandbox can still resolve a
-// last-restore memory base (Snapshot does not clone sb-*-memory).
+// must leave this pause catalog on disk: Resume mmaps the package file.
 // PAUSED / EXITED / UNKNOWN do not hold a live restore, so DelPaused
 // and leftover GC still delete.
 //
@@ -366,11 +361,9 @@ var (
 	pauseSnapshotRootfs    = storage.GetSandboxRootfsFor
 	pauseSnapshotMemory    = preparePauseMemoryArtifact
 	pausePrepareMetadata   = snapshotWorkLayout.prepareWork
-	pauseReleaseMetadata   = snapshotWorkLayout.releaseMetadata
 	pauseCleanupObjects    = cleanupCowSnapshotObjectsOn
 	pauseCommitRootfs      = storage.CommitPauseRootfsFor
 	pauseDeactivateObjects = deactivateCowSnapshotObjectsOn
-	pauseFinalizePackage   = storage.FinalizePublishedPackage
 	pauseDestroyLive       = (*service).destroyLiveAfterPause
 )
 
@@ -393,36 +386,10 @@ func (s *service) updateWithPauseCow(
 		"sandboxID": req.SandboxID,
 	})
 
-	rootCtx := ctx
-	var stageSpan trace.Span
-	var stageCtx context.Context
-	endStage := func(code int) {
-		if stageSpan == nil {
-			return
-		}
-		telemetry.EndWithCode(stageSpan, code)
-		stageSpan = nil
-	}
-	startStage := func(name string, attrs ...attribute.KeyValue) context.Context {
-		endStage(int(rsp.GetRet().GetRetCode()))
-		c, active := telemetry.StartIfTraced(rootCtx, name, trace.WithAttributes(attrs...))
-		stageSpan = active
-		stageCtx = c
-		return c
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			if stageSpan != nil {
-				telemetry.End(stageSpan, errors.New("pause panicked"))
-				stageSpan = nil
-			}
-			panic(r)
-		}
-		endStage(int(rsp.GetRet().GetRetCode()))
-	}()
+	pt := newPauseTrace(ctx, req.SandboxID, rsp)
+	defer pt.finish()
 
-	ctx = startStage(telemetry.SpanPausePrepare,
-		attribute.String(telemetry.AttrSandboxID, req.SandboxID))
+	ctx = pt.enterPrepare()
 
 	snapID, err := resolvePauseSnapshotID(req)
 	if err != nil {
@@ -511,13 +478,6 @@ func (s *service) updateWithPauseCow(
 		rsp.Ret.RetMsg = fmt.Sprintf("invalid pause snapshot path: %v", err)
 		return rsp, nil
 	}
-	ctx, releaseMetadataWrite, err := storage.BeginS3PackageWrite(ctx, backend, snapID)
-	if err != nil {
-		rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
-		rsp.Ret.RetMsg = err.Error()
-		return rsp, nil
-	}
-	defer releaseMetadataWrite()
 	snapshotPath := layout.Home
 
 	memorySizeBytes := snapshotMemorySizeBytes(resourceSpec.Memory)
@@ -534,7 +494,6 @@ func (s *service) updateWithPauseCow(
 	// objects. Run them together so JuiceFS metadata latency is paid once on
 	// the pause critical path.
 	cleanupPreparedLayout := func(cleanupCtx context.Context) {
-		pauseReleaseMetadata(layout, cleanupCtx)
 		layout.discardTmpDir()
 	}
 	stageTimings.SetupMS = durationMS(time.Since(pauseStarted))
@@ -582,7 +541,7 @@ func (s *service) updateWithPauseCow(
 
 	var rootfsObject *storage.CowSnapshotObject
 	cleanupArtifacts := func(base context.Context) bool {
-		c := telemetry.DetachTrace(base, stageCtx)
+		c := pt.detach(base)
 		cleanupPreparedLayout(c)
 		objectsOK := pauseCleanupObjects(c, stepLog, backend, memoryObject, rootfsObject)
 		catalogOK := s.bestEffortCleanupPauseSnapshot(c, req.RequestID, snapID, backend)
@@ -670,8 +629,7 @@ func (s *service) updateWithPauseCow(
 
 	stepLog.Infof("PauseToSnapshot destination=%s memory_vol=%s snapID=%s snapshot_type=%s",
 		layout.MetaWork, memURL, snapID, pauseCfg.SnapshotType)
-	captureCtx := telemetry.DetachTrace(workCtx, startStage(telemetry.SpanPauseCapture,
-		attribute.String(telemetry.AttrSandboxID, req.SandboxID)))
+	captureCtx := pt.enterCapture(workCtx)
 	// Shim returns Update OK and stays alive (Paused). Any error is Pause
 	// failure — do not treat ttrpc closed as success (shim no longer self-exits
 	// on PauseToSnapshot). Cubelet reaps the shim via keep_tombstone Delete below.
@@ -702,8 +660,7 @@ func (s *service) updateWithPauseCow(
 	// Disk after memory freeze: live rootfs volume is still present until
 	// keep_tombstone Destroy. If this fails the MicroVM is already gone —
 	// Pause fails and the sandbox is not Resume-able (delete only).
-	workCtx = telemetry.DetachTrace(workCtx, startStage(telemetry.SpanPausePublish,
-		attribute.String(telemetry.AttrSandboxID, req.SandboxID)))
+	workCtx = pt.enterPublish(workCtx)
 	type rootfsCommitResult struct {
 		object   *storage.CowSnapshotObject
 		err      error
@@ -759,9 +716,6 @@ func (s *service) updateWithPauseCow(
 	if specErr != nil {
 		return failPause(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to write pause sandbox_spec: %v", specErr))
 	}
-	if err := storage.ValidateStagedPackage(backend, layout.MetaWork, true); err != nil {
-		return failPause(errorcode.ErrorCode_Unknown, fmt.Sprintf("invalid pause snapshot metadata: %v", err))
-	}
 	packageFinalizeStarted := time.Now()
 	// Do not write memory.dev — restore uses catalog vol name + ResolveDevPath.
 	memoryToDeactivate := memoryObject
@@ -788,19 +742,6 @@ func (s *service) updateWithPauseCow(
 		return failPause(errorcode.ErrorCode_Unknown,
 			fmt.Sprintf("failed to persist pause snapshot catalog for %s: %v", snapID, err))
 	}
-	// Post-publish packaging: no-op on XFS/JFS, seal on S3.
-	if finalizeRes, err := pauseFinalizePackage(workCtx, backend, snapID); err != nil {
-		_ = os.RemoveAll(snapshotPath) // NOCC:Path Traversal()
-		return failPause(errorcode.ErrorCode_Unknown,
-			fmt.Sprintf("failed to finalize pause package snapshots for %s: %v", snapID, err))
-	} else if finalizeRes.CleanupErr != nil {
-		if finalizeRes.Sealed {
-			stepLog.Warnf("pause package %s sealed with deferred post-seal cleanup: %v", snapID, finalizeRes.CleanupErr)
-		} else {
-			stepLog.Warnf("pause package %s left unsealed, keeping it for cleanup: %v", snapID, finalizeRes.CleanupErr)
-		}
-	}
-
 	// Mark PAUSED before keep_tombstone Destroy so the destroy path takes the
 	// IsPaused branch (task Delete reaps the still-living shim). Pause catalog
 	// CoW objects (tpl-<snapID>-*) survive for Resume.
@@ -829,8 +770,7 @@ func (s *service) updateWithPauseCow(
 	stageTimings.PackageFinalizeMS = durationMS(time.Since(packageFinalizeStarted))
 
 	stepLog.Infof("PauseToSnapshot completed: snapID=%s path=%s; running in-process keep_tombstone Destroy", snapID, snapshotPath)
-	workCtx = telemetry.DetachTrace(workCtx, startStage(telemetry.SpanPauseTeardown,
-		attribute.String(telemetry.AttrSandboxID, req.SandboxID)))
+	workCtx = pt.enterTeardown(workCtx)
 	destroyStarted := time.Now()
 	extInfo, err := pauseDestroyLive(s, workCtx, req, sb, pauseStateSyncErr != nil)
 	stageTimings.DestroyLiveMS = durationMS(time.Since(destroyStarted))
@@ -1120,7 +1060,7 @@ func firstPauseSnapshotID(candidates []string, allowCatalogMiss bool, backend st
 
 func lookupPauseCatalog(id, preferred string) (*storage.SnapshotCatalogEntry, string) {
 	seen := map[string]struct{}{}
-	for _, backend := range []string{preferred, cow.BackendS3, cow.BackendXFS, cow.BackendJFS, cow.BackendCubestor} {
+	for _, backend := range []string{preferred, cow.BackendXFS, cow.BackendJFS, cow.BackendCubestor} {
 		backend = strings.TrimSpace(backend)
 		if backend == "" {
 			continue

@@ -10,9 +10,6 @@ import (
 	"net/http"
 	"strings"
 
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
-
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
@@ -91,21 +88,21 @@ func executeSandboxCreate(ctx context.Context, rt *CubeLog.RequestTrace, req *ty
 	resolveResult := &templateResolveResult{}
 	ctx = withTemplateResolveResult(ctx, resolveResult)
 	var metadata webhook.LifecycleFields
-	if sandbox.WebhooksEnabled() {
+	if sandbox.WebhooksEnabledFor(webhook.TypeCreated) || sandbox.WebhooksEnabledFor(webhook.TypeResumed) {
 		metadata = webhook.UserMetadata(req.Labels)
 	}
 
-	ctx, span := telemetry.Start(ctx, telemetry.SpanCreate, trace.WithAttributes(
-		attribute.String(telemetry.AttrRequestID, req.RequestID),
-		attribute.String(telemetry.AttrInstanceType, req.InstanceType),
-	))
+	ctx, createSpan := telemetry.StartSpan(ctx, telemetry.SpanCreate,
+		telemetry.Str(telemetry.AttrRequestID, req.RequestID),
+		telemetry.Str(telemetry.AttrInstanceType, req.InstanceType),
+	)
 
 	defer func() {
-		span.SetAttributes(
-			attribute.String(telemetry.AttrTemplateID, req.Annotations[constants.CubeAnnotationAppSnapshotTemplateID]),
-			attribute.String(AttrCreateMode, createMode(req)),
+		createSpan.SetAttrs(
+			telemetry.Str(telemetry.AttrTemplateID, req.Annotations[constants.CubeAnnotationAppSnapshotTemplateID]),
+			telemetry.Str(AttrCreateMode, createMode(req)),
 		)
-		telemetry.EndWithCode(span, int(rt.RetCode))
+		createSpan.EndCode(int(rt.RetCode))
 	}()
 
 	if err := createSandboxDealCubeboxCreateReqWithTemplateFn(ctx, req); err != nil {
@@ -126,6 +123,14 @@ func executeSandboxCreate(ctx context.Context, rt *CubeLog.RequestTrace, req *ty
 		return rsp
 	}
 	if operation := createoperation.FromContext(ctx); operation != nil {
+		// Only the Cube runtime honors the reserved ID for every restart policy.
+		// Pin it even when the template leaves the node's default unspecified.
+		if req.RuntimeHandler != "" && req.RuntimeHandler != constants.RuntimeHandlerCube {
+			rt.RetCode = int64(errorcode.ErrorCode_MasterParamsError)
+			rsp.Ret = &types.Ret{RetCode: int(rt.RetCode), RetMsg: "idempotent sandbox creation requires the cube runtime"}
+			return rsp
+		}
+		req.RuntimeHandler = constants.RuntimeHandlerCube
 		if requiresPrivateRoute(req) && !operation.AllowsPrivateRoute() {
 			rt.RetCode = int64(errorcode.ErrorCode_MasterParamsError)
 			rsp.Ret = &types.Ret{RetCode: int(rt.RetCode), RetMsg: "idempotent private create requires authenticated CubeAPI"}
@@ -142,9 +147,9 @@ func executeSandboxCreate(ctx context.Context, rt *CubeLog.RequestTrace, req *ty
 	ret := createSandboxRunFn(ctx, req)
 	releaseUndispatchedSnapshotCreate(ctx, req, ret)
 	if ret != nil && ret.Ret != nil && ret.Ret.RetCode == int(errorcode.ErrorCode_Success) {
-		span.SetAttributes(
-			attribute.String(telemetry.AttrSandboxID, ret.SandboxID),
-			attribute.String(telemetry.AttrNodeID, ret.HostID),
+		createSpan.SetAttrs(
+			telemetry.Str(telemetry.AttrSandboxID, ret.SandboxID),
+			telemetry.Str(telemetry.AttrNodeID, ret.HostID),
 		)
 		if err := registerCreatedSandboxRuntimeRef(ctx, req, ret); err != nil {
 			log.G(ctx).Warnf("register snapshot runtime ref after create failed: %v", err)
@@ -165,7 +170,7 @@ func executeSandboxCreate(ctx context.Context, rt *CubeLog.RequestTrace, req *ty
 			}
 			ret.ExtInfo[constants.CubeAnnotationAppSnapshotTemplateAlias] = v
 		}
-		if sandbox.WebhooksEnabled() {
+		if sandbox.WebhooksEnabledFor(webhook.TypeCreated) || sandbox.WebhooksEnabledFor(webhook.TypeResumed) {
 			sandbox.PublishCreatedSandbox(ctx, req, ret.SandboxID, resolveResult.TemplateID,
 				strings.EqualFold(resolveResult.Kind, templatecenter.TemplateKindSnapshot), metadata)
 		}
@@ -201,11 +206,9 @@ func registerCreatedSandboxRuntimeRef(ctx context.Context, req *types.CreateCube
 	if !strings.EqualFold(strings.TrimSpace(kind), templatecenter.TemplateKindSnapshot) {
 		return nil
 	}
-	ctx, span := telemetry.Start(ctx, telemetry.SpanRegisterRef,
-		trace.WithAttributes(attribute.String(telemetry.AttrTemplateID, templateID)))
-	defer func() {
-		telemetry.End(span, err)
-	}()
+	ctx, endRef := telemetry.Stage(ctx, telemetry.SpanRegisterRef,
+		telemetry.Str(telemetry.AttrTemplateID, templateID))
+	defer func() { endRef(err) }()
 	if strings.TrimSpace(req.Annotations[constants.CubeAnnotationRuntimeSnapshotID]) == templateID &&
 		strings.TrimSpace(req.Annotations[constants.CubeAnnotationDesiredSandboxID]) == ret.SandboxID {
 		return createSandboxPromoteReservedSnapshotRefFn(ctx, templateID, ret.SandboxID, ret.HostID, ret.HostIP)

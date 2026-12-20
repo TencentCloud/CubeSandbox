@@ -19,8 +19,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
@@ -55,10 +53,13 @@ var readEvacuationProxyRouteFn = localcache.ReadProxyRoute
 // publishSandboxRouteInvalidateFn broadcasts a cross-replica route expiry.
 var publishSandboxRouteInvalidateFn = localcache.PublishSandboxRouteInvalidate
 
-// JFSTemplateVariantResolver verifies that the variant selected for a
-// target host-fact class was built successfully. Templatecenter wires the DB
-// lookup during CubeMaster initialization.
-type JFSTemplateVariantResolver func(ctx context.Context, templateID, variantID string) (string, error)
+// JFSTemplateVariantResolver returns the physical package selected for the
+// scheduled node. A nil target is allowed only for a rootfs-only cold boot.
+type JFSTemplateVariantResolver func(ctx context.Context, templateID string, target *node.Node) (string, error)
+
+// ErrTemplateHasNoReadyReplica permits a rootfs-only retry without a node
+// constraint. A resolver failure must still reach the caller.
+var ErrTemplateHasNoReadyReplica = errors.New("template has no ready replica")
 
 var jfsTemplateVariantResolver JFSTemplateVariantResolver
 
@@ -147,15 +148,7 @@ type createSandboxContext struct {
 	pendingEvacuationProxy *proxytypes.SandboxProxyMap
 	evacuationSourceNodeID string
 
-	queueSpan    trace.Span
-	queueSpanEnd sync.Once
-}
-
-func (c *createSandboxContext) endQueueSpan() {
-	if c.queueSpan == nil {
-		return
-	}
-	c.queueSpanEnd.Do(func() { c.queueSpan.End() })
+	queueTrace
 }
 
 type createOriginRequestKey struct{}
@@ -299,8 +292,7 @@ func CreateSandbox(ctx context.Context, req *types.CreateCubeSandboxReq) (rsp *t
 	if config.GetConfig().Common.MockCreateDirectHandle {
 		createCtx.Handle()
 	} else {
-		_, createCtx.queueSpan = telemetry.Start(ctx, telemetry.SpanCreateQueue,
-			trace.WithAttributes(attribute.String(telemetry.AttrInstanceType, req.InstanceType)))
+		createCtx.startQueueSpan(ctx, req.InstanceType)
 		// The worker ends this span; the defer covers cancellation before pickup.
 		defer createCtx.endQueueSpan()
 		scheduler.AddBufferTask(createCtx, req.InstanceType)
@@ -441,6 +433,9 @@ func (c *createSandboxContext) bindJFSTemplateVariant() error {
 	if c == nil || c.cubeletReq == nil || c.selectHost == nil {
 		return nil
 	}
+	// The selected package is owned by Master. Drop caller input and any
+	// previous choice before a scheduling retry.
+	delete(c.cubeletReq.Labels, constants.CubeAnnotationJFSTemplateVariantID)
 	annotations := c.cubeletReq.GetAnnotations()
 	if annotations == nil {
 		return nil
@@ -459,55 +454,21 @@ func (c *createSandboxContext) bindJFSTemplateVariant() error {
 			"JFS template variant resolver is not initialized")
 	}
 	rootfsOnly := strings.EqualFold(strings.TrimSpace(annotations[constants.CubeAnnotationRestoreRootfsOnly]), "true")
-	var variantID string
-	var hasHostFacts bool
-	if c.selectHost.HostFacts != nil {
-		variantID, _, hasHostFacts = hostcompat.TemplateVariantID(
-			logicalID,
-			c.selectHost.HostFacts.CPUIDHash,
-			c.selectHost.HostFacts.HostKernelRelease,
-		)
+	resolved, err := jfsTemplateVariantResolver(c.ctx, logicalID, c.selectHost)
+	if rootfsOnly && errors.Is(err, ErrTemplateHasNoReadyReplica) {
+		resolved, err = jfsTemplateVariantResolver(c.ctx, logicalID, nil)
 	}
-	if !hasHostFacts {
-		if !rootfsOnly {
-			if c.selectHost.HostFacts == nil {
-				return ret.Errorf(errorcode.ErrorCode_SelectNodesFailed,
-					"node %s has no host facts for JFS template %s", c.selectHost.ID(), logicalID)
-			}
-			return ret.Errorf(errorcode.ErrorCode_SelectNodesFailed,
-				"node %s has incomplete cpuid_hash/host_kernel_release for JFS template %s",
-				c.selectHost.ID(), logicalID)
-		}
-		// Rootfs-only cold boot does not restore guest memory, so any READY
-		// variant of the template shares the same rootfs image.
-		resolved, err := jfsTemplateVariantResolver(c.ctx, logicalID, "")
-		if err != nil || strings.TrimSpace(resolved) == "" {
-			return ret.Errorf(errorcode.ErrorCode_SelectNodesFailed,
-				"JFS template %s has no ready variant for rootfs-only boot on node %s: %v",
-				logicalID, c.selectHost.ID(), err)
-		}
-		annotations[constants.CubeAnnotationJFSTemplateVariantID] = strings.TrimSpace(resolved)
-		return nil
-	}
-	resolved, err := jfsTemplateVariantResolver(c.ctx, logicalID, variantID)
-	if err != nil {
-		if rootfsOnly {
-			resolved, err = jfsTemplateVariantResolver(c.ctx, logicalID, "")
-			if err == nil && strings.TrimSpace(resolved) != "" {
-				annotations[constants.CubeAnnotationJFSTemplateVariantID] = strings.TrimSpace(resolved)
-				return nil
-			}
-		}
+	if err != nil || strings.TrimSpace(resolved) == "" {
 		return ret.Errorf(errorcode.ErrorCode_SelectNodesFailed,
-			"JFS template %s has no ready variant for node %s: %v",
-			logicalID, c.selectHost.ID(), err)
+			"JFS template %s has no ready variant for node %s: %v", logicalID, c.selectHost.ID(), err)
 	}
-	if strings.TrimSpace(resolved) != variantID {
-		return ret.Errorf(errorcode.ErrorCode_SelectNodesFailed,
-			"JFS template %s variant mapping mismatch for node %s",
-			logicalID, c.selectHost.ID())
+	annotations[constants.CubeAnnotationJFSTemplateVariantID] = resolved
+	// Cubelet List exposes labels, not the original create annotations.
+	// Keep the physical ID available even after the host changes type.
+	if c.cubeletReq.Labels == nil {
+		c.cubeletReq.Labels = make(map[string]string)
 	}
-	annotations[constants.CubeAnnotationJFSTemplateVariantID] = variantID
+	c.cubeletReq.Labels[constants.CubeAnnotationJFSTemplateVariantID] = resolved
 	return nil
 }
 
@@ -633,11 +594,10 @@ func (c *createSandboxContext) callCubelet() bool {
 		c.masterRsp.HostIP = c.selectHost.HostIP()
 	}
 	calleeEndpoint := cubelet.GetCubeletAddr(c.selectHost.HostIP())
-	rpcCtx, rpcSpan := telemetry.Start(c.ctx, telemetry.SpanCreateCubelet,
-		trace.WithAttributes(
-			attribute.Int(telemetry.AttrAttempt, int(c.retryTimes)+1),
-			attribute.String(telemetry.AttrNodeID, c.selectHost.ID()),
-		))
+	rpcCtx, rpcSpan := telemetry.StartSpan(c.ctx, telemetry.SpanCreateCubelet,
+		telemetry.Int(telemetry.AttrAttempt, int(c.retryTimes)+1),
+		telemetry.Str(telemetry.AttrNodeID, c.selectHost.ID()),
+	)
 	c.cubeletStartTime = time.Now()
 	var beforeDispatch func() error
 	if operation != nil {
@@ -667,7 +627,12 @@ func (c *createSandboxContext) callCubelet() bool {
 	if operation != nil {
 		switch {
 		case err != nil:
-			telemetry.End(rpcSpan, err)
+			rpcSpan.End(err)
+			// Volume admission can join a dispatch rejection with a cleanup error.
+			var dispatchErr *ret.Error
+			if errors.As(err, &dispatchErr) {
+				err = dispatchErr
+			}
 			status, _ := ret.FromError(err)
 			c.setMasterRsp(int(status.Code()), status.Message())
 			c.cubeletRsp = nil
@@ -676,12 +641,12 @@ func (c *createSandboxContext) callCubelet() bool {
 			(c.cubeletRsp.GetRet().GetRetCode() == cubeleterrorcode.ErrorCode_Success &&
 				c.cubeletRsp.GetSandboxID() != operation.SandboxID()) ||
 			!matchesCreateResponse(c.cubeletReq, c.cubeletRsp):
-			telemetry.EndWithCode(rpcSpan, createoperation.Unknown)
+			rpcSpan.EndCode(createoperation.Unknown)
 			c.setMasterRsp(createoperation.Unknown, "missing or mismatched sandbox create response")
 			c.cubeletRsp = nil
 			return false
 		}
-		telemetry.EndWithCode(rpcSpan, int(c.cubeletRsp.GetRet().GetRetCode()))
+		rpcSpan.EndCode(int(c.cubeletRsp.GetRet().GetRetCode()))
 		// No scheduler retry is permitted after a keyed RPC. Even a node
 		// application error does not generally certify that no VM started.
 		return false
@@ -691,27 +656,27 @@ func (c *createSandboxContext) callCubelet() bool {
 		c.volumeAdmissionFailed = true
 		switch {
 		case err != nil:
-			telemetry.End(rpcSpan, err)
+			rpcSpan.End(err)
 			if status, ok := ret.FromError(err); ok {
 				c.setMasterRsp(int(status.Code()), status.Message())
 			} else {
 				c.setMasterRsp(int(errorcode.ErrorCode_ReqCubeAPIFailed), "plugin volume Create outcome unknown")
 			}
 		case c.cubeletRsp.GetRet() == nil:
-			telemetry.EndWithCode(rpcSpan, int(errorcode.ErrorCode_Unknown))
+			rpcSpan.EndCode(int(errorcode.ErrorCode_Unknown))
 			c.setMasterRsp(int(errorcode.ErrorCode_Unknown), "missing plugin volume Create result")
 		default:
 			status := c.cubeletRsp.GetRet()
-			telemetry.EndWithCode(rpcSpan, int(status.GetRetCode()))
+			rpcSpan.EndCode(int(status.GetRetCode()))
 			c.setMasterRsp(int(status.GetRetCode()), status.GetRetMsg())
 		}
 		return false
 	}
 	if err != nil {
-		telemetry.End(rpcSpan, err)
+		rpcSpan.End(err)
 		return c.errRetry(err)
 	}
-	telemetry.EndWithCode(rpcSpan, int(c.cubeletRsp.GetRet().GetRetCode()))
+	rpcSpan.EndCode(int(c.cubeletRsp.GetRet().GetRetCode()))
 	retry := c.errorCodeRetry()
 	if result.failureSettled && !retry {
 		status := c.cubeletRsp.GetRet()
@@ -754,17 +719,17 @@ func (c *createSandboxContext) dealSuccResult() {
 		g := new(errgroup.Group)
 		g.Go(func() error {
 			redisStart := time.Now()
-			_, span := telemetry.Start(c.ctx, telemetry.SpanCreateRedis)
+			_, endRedis := telemetry.Stage(c.ctx, telemetry.SpanCreateRedis)
 			redisErr := c.setProxyToRedis()
-			telemetry.End(span, redisErr)
+			endRedis(redisErr)
 			c.redisCost = time.Since(redisStart)
 			return redisErr
 		})
-		g.Go(func() error {
+		g.Go(func() (err error) {
 			specStart := time.Now()
-			_, span := telemetry.Start(c.ctx, telemetry.SpanCreateSpec)
-			defer span.End()
-			err := c.persistSandboxSpec()
+			_, endSpec := telemetry.Stage(c.ctx, telemetry.SpanCreateSpec)
+			defer func() { endSpec(err) }()
+			err = c.persistSandboxSpec()
 			c.specCost = time.Since(specStart)
 			return err
 		})
@@ -848,7 +813,7 @@ func (c *createSandboxContext) failover() {
 	rt.CalleeAction = string(task.DestroySandbox)
 	rt.CalleeEndpoint = t.CallEp
 	t.Ctx = CubeLog.WithRequestTrace(context.WithoutCancel(c.ctx), rt)
-	if lifecyclePublisher.Enabled() {
+	if lifecyclePublisher.EnabledFor(webhook.TypeKilled) {
 		t.Ctx = webhook.WithOrigin(t.Ctx, webhook.OriginCreateFailover)
 	}
 	if err := task.AddAsyncTask(t); err != nil {
@@ -932,10 +897,8 @@ func (c *createSandboxContext) schedule() (err error) {
 		return nil
 	}
 
-	_, span := telemetry.Start(c.ctx, telemetry.SpanCreateSchedule)
-	defer func() {
-		telemetry.End(span, err)
-	}()
+	_, endSchedule := telemetry.Stage(c.ctx, telemetry.SpanCreateSchedule)
+	defer func() { endSchedule(err) }()
 
 	c.selectHost, err = scheduler.Select(c.selctx)
 	if err != nil {
@@ -959,10 +922,10 @@ func (c *createSandboxContext) backoffRetryDelay() {
 	}
 
 	if c.delay > 0 {
-		_, span := telemetry.Start(c.ctx, telemetry.SpanCreateBackoff,
-			trace.WithAttributes(attribute.Int64(telemetry.AttrWaitMS, c.delay.Milliseconds())))
+		_, endBackoff := telemetry.Stage(c.ctx, telemetry.SpanCreateBackoff,
+			telemetry.Int64(telemetry.AttrWaitMS, c.delay.Milliseconds()))
 		time.Sleep(c.delay)
-		span.End()
+		endBackoff(nil)
 	}
 }
 

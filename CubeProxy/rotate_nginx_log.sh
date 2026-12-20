@@ -1,7 +1,12 @@
 #!/bin/bash
 
+case "$(printf '%s' "${CUBE_PROXY_LOG_CONSOLE:-}" | tr '[:upper:]' '[:lower:]')" in
+  1|on|true|yes) exit 0 ;;
+esac
+
+logPath="${CUBE_PROXY_LOG_DIR:-/data/log/cube-proxy}"
+
 curHour=$(date +%Y:%m:%d-%H:%M:%S)
-logPath="/data/log/cube-proxy"
 maxSize=512000
 i=0
 

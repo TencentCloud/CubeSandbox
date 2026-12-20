@@ -1,6 +1,6 @@
 # 多机集群部署
 
-本指南介绍如何将单机 Cube Sandbox 部署扩展为多机集群，通过添加**计算节点**来实现。计算节点只运行沙箱运行时组件（内置 network runtime 的 `Cubelet`、`CubeShim`），并向第一台机器上的控制面注册。
+本指南介绍如何为单机 Cube Sandbox 部署添加**计算节点**。新节点向已有控制面注册，不重复部署控制面服务。
 
 :::: warning 生产环境注意
 如果您计划在生产环境中使用 Cube Sandbox，请参阅[网络加固](./network-hardening.md)指南，在将服务暴露到不可信网络之前完成安全加固。
@@ -17,20 +17,21 @@
 │              控制节点                    │
 │  CubeMaster, CubeOps, cube-api,         │
 │  CubeProxy, CoreDNS, MySQL, Redis,      │
-│  Cubelet (network runtime)              │
+│  Cubelet, OpsAgent, CubeEgress          │
 └──────────────────┬──────────────────────┘
-                   │  /internal/v1/node-agent API
+                   │  CubeOps API
        ┌───────────┼───────────┐
        ▼           ▼           ▼
 ┌────────────┐┌────────────┐┌────────────┐
 │ 计算节点 #1 ││ 计算节点 #2 ││ 计算节点 #N │
 │ Cubelet    ││ Cubelet    ││ Cubelet    │
-│ net runtime││ net runtime││ net runtime│
+│ OpsAgent   ││ OpsAgent   ││ OpsAgent   │
+│ CubeEgress ││ CubeEgress ││ CubeEgress │
 └────────────┘└────────────┘└────────────┘
 ```
 
 - **控制节点**运行完整技术栈：编排调度（CubeMaster）、节点管理（CubeOps）、API 网关（cube-api）、代理（CubeProxy + CoreDNS）、数据库（MySQL + Redis）、内置 MinIO S3 存储（供 volume 使用），同时自身也作为计算节点。
-- 每个**计算节点**只运行内置 network runtime 的 `Cubelet`，向控制面 `CubeOps` 注册并接收来自 `CubeMaster` 的沙箱调度请求。
+- 每个**计算节点**上的 `Cubelet` 向 `CubeOps` 注册并接收 `CubeMaster` 的调度请求。它从本机 `Cubelet/dynamicconf/conf.yaml` 热加载[全局出网黑名单](./network-policy.md#平台全局出网策略)（`common.global_egress_policy`），仅在启动时读取 `common.operator_allow_out`。`CubeEgress` 处理需要 L7 代理的流量。
 
 ## 前置条件
 
@@ -41,7 +42,7 @@
 - **x86_64** 或 **aarch64**（ARM64）架构，**已启用 KVM**（`ls /dev/kvm`）
 - **Docker** 已安装并运行
 - 所有集群节点（包括控制节点和所有计算节点）均已启用**时间同步**，可使用 `chrony`、`ntpd`、`systemd-timesyncd`、PTP 或其他合适的时间同步方案
-- 到控制节点的**网络连通性**（默认需访问 `CubeOps` 的 `3010` 端口进行节点注册；使用内置 MinIO 时还需访问 `9000` 端口）
+- 到控制节点的**网络连通性**（默认需访问 `CubeOps` 的 `3010` 端口进行节点注册和状态上报；使用内置 MinIO 时还需访问 `9000` 端口）
 
 控制节点的前置条件请参阅[本地构建部署 — 前置条件](./self-build-deploy.md#前置条件)。
 
@@ -113,6 +114,8 @@ ONE_CLICK_CONTROL_PLANE_CUBEOPS_ADDR=<控制节点IP>:3010
 
 同时设置时，`ONE_CLICK_CONTROL_PLANE_CUBEOPS_ADDR` 优先级高于 `ONE_CLICK_CONTROL_PLANE_IP`。
 
+**开启全局黑名单前核对沙箱 DNS。** 当沙箱策略包含域名或 L7 域名规则时，Cubelet 会自动将每个生效 IPv4 解析器的 `<ip>:53:udp` 和 `<ip>:53:tcp` 加入沙箱级 `allow_out_v3`。如需自定义本节点的默认解析器，请编辑 `Cubelet/dynamicconf/conf.yaml` 中的 `common.default_dns_servers` 并重启 Cubelet。若开启 `common.global_egress_policy.deny_enabled: true`，请确保 `common.global_egress_policy.deny_out` 不覆盖节点必需访问的 DNS 服务器。
+
 ## 第三步：安装
 
 ```bash
@@ -121,10 +124,9 @@ sudo ./install-compute.sh
 
 计算节点安装脚本会：
 
-1. 只安装内置 network runtime 的 `Cubelet`、`cube-shim`、`cube-image`、`cube-kernel-scf` 和运行时脚本
-2. 只启动宿主机进程：`cubelet`
-3. 自动把 `Cubelet` 的 `meta_server_endpoint` 指向控制面 `CubeOps`
-4. 通过控制面的 `/internal/v1/node-agent` 接口向 CubeOps 注册节点并上报状态
+1. 安装 `Cubelet`、`cube-shim`、`cube-image`、`cube-kernel-scf`、`ops-agent` 和 `CubeEgress` 等组件
+2. 将 `Cubelet` 和 `OpsAgent` 指向控制面的 `CubeOps`，启动 `cube-sandbox-compute.target` 下的服务
+3. 由 `Cubelet` 通过 `/internal/v1/node-agent` 接口向 `CubeOps` 注册节点并上报状态
 
 ## 验证部署
 
@@ -137,18 +139,19 @@ sudo ./smoke.sh
 计算节点模式下，`quickcheck.sh` 会验证：
 
 - 本机 `Cubelet` 及其内置 network runtime 健康状态
+- `cube-sandbox-ops-agent.service` 已启动且配置文件存在
 - 控制面 `CubeOps` 可达
 - 当前节点已出现在控制面的 `/internal/v1/nodes/{node_id}` 中
 
 ### 从控制节点验证
 
-在控制节点上确认计算节点已注册：
+在控制节点上检查节点就绪状态：
 
 ```bash
-curl http://127.0.0.1:3010/internal/v1/nodes
+cubeopscli node list --json
 ```
 
-返回结果中应包含计算节点的 IP 和健康状态。
+确认所有预期节点均已列出，`ReportedReady` 和 `Healthy` 都为 `true`。同时在各新计算节点核对本地 `Cubelet/dynamicconf/conf.yaml` 中的 `common.global_egress_policy`，并在新节点的沙箱内检查 `/etc/resolv.conf` 且实际解析业务域名。
 
 ## 配置 CubeMaster 调度评分
 
@@ -290,7 +293,7 @@ python demo.py
 sudo ./down.sh
 ```
 
-计算节点模式下，该命令只会停止 `cubelet`，不影响控制面或其他计算节点。
+该命令停止本机的计算节点服务，包括 `Cubelet`、`OpsAgent` 和 `CubeEgress`，不影响控制面或其他计算节点。
 
 ### 卸载
 
@@ -320,6 +323,7 @@ sudo rm -rf /usr/local/services/cubetoolbox
 | 组件 | 日志路径 |
 |------|----------|
 | Cubelet | `/data/log/Cubelet/` |
+| OpsAgent | `/data/log/ops-agent/` |
 | CubeShim | `/data/log/CubeShim/` |
 | Hypervisor (VMM) | `/data/log/CubeVmm/` |
 | 运行时 PID 文件 | `/var/run/cube-sandbox-one-click/` |

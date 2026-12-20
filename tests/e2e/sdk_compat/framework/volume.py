@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+import shlex
 import sys
 import time
 import uuid
@@ -34,6 +35,8 @@ __all__ = [
     "wait_delete_volume_status",
     "safe_delete_volume",
     "managed_volume",
+    "wait_external_file_content",
+    "wait_external_file_absent",
 ]
 
 
@@ -288,3 +291,96 @@ def managed_volume(
             raise AssertionError(
                 f"managed_volume cleanup failed for {created}: {'; '.join(cleanup_errors)}"
             )
+
+
+def _is_file_not_found(exc: Exception) -> bool:
+    if isinstance(exc, FileNotFoundError):
+        return True
+    if getattr(exc, "status_code", None) == 404:
+        return True
+    msg = str(exc).lower()
+    return (
+        "notfound" in type(exc).__name__.lower()
+        or "no such file" in msg
+        or "not found" in msg
+    )
+
+
+def wait_external_file_content(
+    sandbox,
+    path: str,
+    expected: str,
+    *,
+    command_timeout: int,
+    via_file_api: bool = False,
+    timeout: float = 5.0,
+    interval: float = 0.25,
+) -> None:
+    """Poll an externally mutated virtiofs file until its content matches.
+
+    Default virtiofs cache="auto" caches dentries and inode attributes for 1s
+    (in guest jiffies, including right after a memory-snapshot rollback or
+    clone), so a reader on another sandbox or mount can transiently observe
+    ENOENT or the prior i_size until that TTL expires. Under cache="none" the
+    first read succeeds immediately.
+    """
+    deadline = time.monotonic() + timeout
+    last_observed = "not attempted"
+    while True:
+        if via_file_api:
+            try:
+                got = sandbox.read_file(path)
+                if got == expected:
+                    return
+                last_observed = f"content={got!r}"
+            except Exception as exc:  # noqa: BLE001 - retry past 1s dentry TTL
+                if not _is_file_not_found(exc):
+                    raise
+                last_observed = f"{type(exc).__name__}: {exc}"
+        else:
+            result = sandbox.run_command(
+                f"cat {shlex.quote(path)}",
+                timeout=command_timeout,
+            )
+            if result.exit_code == 0 and result.stdout.strip() == expected:
+                return
+            last_observed = (
+                f"exit_code={result.exit_code} stdout={result.stdout!r} "
+                f"stderr={result.stderr!r}"
+            )
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                f"external file {path!r} in sandbox {sandbox.sandbox_id} did not "
+                f"converge to {expected!r} within {timeout}s (last: {last_observed})"
+            )
+        time.sleep(interval)
+
+
+def wait_external_file_absent(
+    sandbox,
+    path: str,
+    *,
+    command_timeout: int,
+    timeout: float = 5.0,
+    interval: float = 0.25,
+) -> None:
+    """Poll until an externally deleted virtiofs path is no longer visible."""
+    deadline = time.monotonic() + timeout
+    last_observed = "not attempted"
+    while True:
+        result = sandbox.run_command(
+            f"test ! -e {shlex.quote(path)}",
+            timeout=command_timeout,
+        )
+        if result.exit_code == 0:
+            return
+        last_observed = (
+            f"exit_code={result.exit_code} stdout={result.stdout!r} "
+            f"stderr={result.stderr!r}"
+        )
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                f"external path {path!r} in sandbox {sandbox.sandbox_id} still "
+                f"existed after {timeout}s (last: {last_observed})"
+            )
+        time.sleep(interval)

@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Single source of truth for the release image tag hard-coded across the
-# one-click deployment surface (terraform defaults, systemd launcher, env
+# one-click deployment surface (systemd launcher, env
 # examples, CubeEgress Makefile, install docs), the Helm chart defaults
 # (deploy/kubernetes/chart/values.yaml component image tags and Chart.yaml
 # version / appVersion), and the kubernetes image-build docs / usage examples
@@ -35,7 +35,7 @@ PERL_IMAGE_ASSIGN="s{((?:IMAGE_TAG|CUBE_VERSION)=)${PERL_SEMVER}}{\$1\$ENV{VER}}
 # Component images that follow the release version (chart + one-click / CI).
 # openresty-tproxy is deliberately excluded: its tag tracks the OpenResty
 # version, not the release.
-COMPONENTS='cube-egress|cube-egress-net|cube-s3lvol|cubestord|cube-master|cubemastercli|cube-api|cube-ops|cube-proxy|cube-webui|cube-templatecenter|cubelet|cube-shim|cube-kernel|cube-guest|cube-agent|cube-node-init|cube-wait-node-prep|cube-pvm-host-bootstrap'
+COMPONENTS='cube-egress|cube-egress-net|cubestord|cube-master|cube-volume-juicefs-controller|cubemastercli|cube-api|cube-ops|cube-proxy|cube-webui|cube-templatecenter|cubelet|cube-shim|cube-kernel|cube-guest|cube-agent|cube-node-init|cube-wait-node-prep|cube-pvm-host-bootstrap'
 
 usage() {
 	sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -97,29 +97,6 @@ edit_expr() {
 		# juicefs:ce-v1.4.2) untouched.
 		echo "s{(cubestord:)${PERL_SEMVER}}{\$1\$ENV{VER}}g"
 		;;
-	deploy/one-click/terraform/tencentcloud/variables.tf)
-		# Only rewrite semvers on image-tag `default` lines (the bare image_tag
-		# default and the fully-qualified per-component image defaults), so an
-		# unrelated v-prefixed semver added later (e.g. a provider constraint)
-		# is left untouched.
-		echo "s{${PERL_SEMVER}}{\$ENV{VER}}g if /^\\s*default\\s*=.*(?:\"v\\d|:v\\d)/;"
-		;;
-	deploy/one-click/terraform/tencentcloud/create.sh | \
-		deploy/one-click/README.md | \
-		deploy/one-click/README_zh.md | \
-		docs/guide/tencentcloud-terraform-deploy.md | \
-		docs/zh/guide/tencentcloud-terraform-deploy.md)
-		# Only touch the image-tag defaults/examples (:- fallbacks, select_env
-		# positional default, generated env template, `TAG=vX`), never other
-		# semvers that may live in these files.
-		echo "s{${PERL_SEMVER}}{\$ENV{VER}}g if /CUBE_IMAGE_TAG/;"
-		;;
-	deploy/one-click/terraform/tencentcloud/build_images.sh)
-		echo "s{(TAG:-)${PERL_SEMVER}}{\$1\$ENV{VER}}g"
-		;;
-	deploy/one-click/terraform/tencentcloud/env.example)
-		echo "s{${PERL_SEMVER}}{\$ENV{VER}}g if /IMAGE/;"
-		;;
 	deploy/kubernetes/chart/values.yaml)
 		# Only rewrite unquoted release tags (tag: vX.Y.Z). Third-party pins
 		# use quoted non-v tags (e.g. "1.28.15", "8.0") and are left alone.
@@ -171,14 +148,6 @@ FILES=(
 	deploy/one-click/scripts/systemd/cubestor-mount.sh
 	CubeEgress/Makefile
 	CubeProxy/Makefile
-	deploy/one-click/terraform/tencentcloud/variables.tf
-	deploy/one-click/terraform/tencentcloud/create.sh
-	deploy/one-click/terraform/tencentcloud/build_images.sh
-	deploy/one-click/terraform/tencentcloud/env.example
-	deploy/one-click/README.md
-	deploy/one-click/README_zh.md
-	docs/guide/tencentcloud-terraform-deploy.md
-	docs/zh/guide/tencentcloud-terraform-deploy.md
 	deploy/kubernetes/chart/values.yaml
 	deploy/kubernetes/chart/Chart.yaml
 	deploy/kubernetes/chart/runtime-values.example.yaml

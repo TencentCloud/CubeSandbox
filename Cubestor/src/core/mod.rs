@@ -18,5 +18,5 @@ mod error;
 mod frontend;
 
 pub use backend::{unsupported, Backend, Extent, IoFlags, Session, SessionInfo};
-pub use error::{Error, Result};
+pub use error::{Error, ErrorCode, Result};
 pub use frontend::Frontend;

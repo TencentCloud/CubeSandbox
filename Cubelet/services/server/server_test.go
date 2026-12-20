@@ -5,6 +5,7 @@
 package server
 
 import (
+	"net"
 	"net/http"
 	"testing"
 )
@@ -42,5 +43,34 @@ func TestServeMetricsIncludesDedicatedResourceEndpoint(t *testing.T) {
 	handler.ServeHTTP(nil, nil)
 	if !called {
 		t.Fatal("resource metrics endpoint did not invoke the configured handler")
+	}
+}
+
+func TestServeHttpDoesNotExposeSNHostRoutes(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- (&Server{}).ServeHttp(ln)
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		if err := <-errCh; err != nil {
+			t.Errorf("ServeHttp returned unexpected error: %v", err)
+		}
+	})
+
+	baseURL := "http://" + ln.Addr().String()
+	for _, path := range []string{"/v1/snhost/bdf/by-ifname", "/v1/snhost/bdf/by-uuid"} {
+		resp, err := http.Get(baseURL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET %s status = %d, want %d", path, resp.StatusCode, http.StatusNotFound)
+		}
 	}
 }

@@ -95,23 +95,6 @@ func TestCleanupObjectsLeavesLegacyWhenPresentOnNewPath(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestCleanupObjectsS3DoesNotTouchLegacyXfsPool(t *testing.T) {
-	work := t.TempDir()
-	legacy := filepath.Join(work, legacyReflinkDirName)
-	volDir := writeLegacyVolume(t, legacy, "tpl-s3-rootfs")
-
-	engine := &fakeCowEngine{}
-	useTestCowStorage(t, engine)
-	localStorage.config.DataPath = work
-
-	err := CleanupObjectsFor(context.Background(), cow.BackendS3, []CowObjectRef{
-		{Name: "tpl-s3-rootfs", Kind: CowKindSnapshot, Role: "rootfs"},
-	})
-	require.NoError(t, err)
-	_, err = os.Stat(volDir)
-	require.NoError(t, err)
-}
-
 func TestRemoveLegacyXfsCowObjectRejectsTraversalName(t *testing.T) {
 	work := t.TempDir()
 	engine := &fakeCowEngine{}

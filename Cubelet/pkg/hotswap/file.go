@@ -107,7 +107,22 @@ func (o *FileOperator) load(path string) (interface{}, error) {
 		o.Errorf(context.Background(), "Read file:%s fail:%v", path, err)
 		return nil, err
 	}
-	if err := yaml.Unmarshal(data, conf); err != nil {
+	if len(bytes.TrimSpace(data)) == 0 {
+		err := errors.New("config file is empty")
+		o.Errorf(context.Background(), "Read file:%s fail:%v", path, err)
+		return nil, err
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		o.Errorf(context.Background(), "Unmarshal file:%s fail:%v", path, err)
+		return nil, err
+	}
+	if len(doc.Content) == 0 || (doc.Content[0].Kind == yaml.ScalarNode && doc.Content[0].Tag == "!!null") {
+		err := errors.New("config file has empty YAML document")
+		o.Errorf(context.Background(), "Unmarshal file:%s fail:%v", path, err)
+		return nil, err
+	}
+	if err := doc.Decode(conf); err != nil {
 		o.Errorf(context.Background(), "Unmarshal file:%s fail:%v", path, err)
 		return nil, err
 	}
@@ -136,8 +151,9 @@ func (o *FileOperator) listenFile(path string) error {
 				switch {
 				case event.Op&fsnotify.Write == fsnotify.Write:
 					o.reload(path)
-				case event.Op&fsnotify.Remove == fsnotify.Remove:
+				case event.Op&(fsnotify.Remove|fsnotify.Rename) != 0:
 					time.Sleep(time.Millisecond * 200)
+					_ = o.Watcher.Remove(path)
 					if err := o.Watcher.Add(path); err != nil {
 						o.Errorf(context.Background(), "fileWatcher reWatch file error:%v", err)
 					}

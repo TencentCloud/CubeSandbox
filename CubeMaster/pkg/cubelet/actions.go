@@ -19,7 +19,36 @@ import (
 	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	imagesv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
 	snapshotv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/snapshot/v1"
+	"google.golang.org/grpc/metadata"
 )
+
+const (
+	// BuildJobIDMetadataKey carries the template build job_id across gRPC calls
+	// from CubeMaster to Cubelet so component logs can be correlated by job_id.
+	BuildJobIDMetadataKey = cubebox.BuildJobMetadata
+
+	// appSnapshotProbeHeadroom reserves time above a container's declared probe
+	// budget so Cubelet can finish returning the concrete probe failure instead
+	// of CubeMaster cutting the RPC off with a bare context deadline exceeded.
+	appSnapshotProbeHeadroom = 30 * time.Second
+
+	// maxAppSnapshotProbeExtension caps probe-driven RPC timeout extension so a
+	// misconfigured oversized Probe.TimeoutMs cannot hang CubeMaster workers.
+	maxAppSnapshotProbeExtension = 15 * time.Minute
+)
+
+// WithBuildJobID attaches jobID to outgoing gRPC metadata when non-empty and
+// not already present on ctx.
+func WithBuildJobID(ctx context.Context, jobID string) context.Context {
+	jobID = strings.TrimSpace(jobID)
+	if jobID == "" {
+		return ctx
+	}
+	if md, ok := metadata.FromOutgoingContext(ctx); ok && len(md.Get(BuildJobIDMetadataKey)) > 0 {
+		return ctx
+	}
+	return metadata.AppendToOutgoingContext(ctx, BuildJobIDMetadataKey, jobID)
+}
 
 func Destroy(ctx context.Context, calleeEp string,
 	req *cubebox.DestroyCubeSandboxRequest) (*cubebox.DestroyCubeSandboxResponse, error) {
@@ -71,8 +100,8 @@ func CreatePrepared(ctx context.Context, calleeEp string, req *cubebox.RunCubeSa
 func AppSnapshot(ctx context.Context, calleeEp string,
 	req *cubebox.AppSnapshotRequest) (*cubebox.AppSnapshotResponse, error) {
 
-	rpcCtx, cancel := appSnapshotContext(ctx,
-		config.GetConfig().CubeletConf.AppSnapshotTimeoutInSec)
+	rpcCtx, cancel := appSnapshotContextForRequest(ctx,
+		config.GetConfig().CubeletConf.AppSnapshotTimeoutInSec, req)
 	defer cancel()
 
 	conn, err := grpcconn.GetWorkerConn(rpcCtx, calleeEp)
@@ -86,6 +115,43 @@ func AppSnapshot(ctx context.Context, calleeEp string,
 
 func appSnapshotContext(ctx context.Context, timeoutInSec int) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(ctx, time.Duration(timeoutInSec)*time.Second)
+}
+
+func appSnapshotContextForRequest(ctx context.Context, timeoutInSec int, req *cubebox.AppSnapshotRequest) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, appSnapshotTimeout(timeoutInSec, req))
+}
+
+// appSnapshotTimeout returns the configured AppSnapshot RPC timeout, extended
+// when the combined readiness probe budgets across containers plus headroom
+// exceed it (Cubelet probes containers sequentially).
+func appSnapshotTimeout(timeoutInSec int, req *cubebox.AppSnapshotRequest) time.Duration {
+	base := time.Duration(timeoutInSec) * time.Second
+	var totalProbe time.Duration
+	for _, ctr := range req.GetCreateRequest().GetContainers() {
+		p := ctr.GetProbe()
+		if p == nil || p.GetProbeHandler() == nil || p.GetTimeoutMs() <= 0 {
+			continue
+		}
+		budget := time.Duration(p.GetTimeoutMs()) * time.Millisecond
+		if p.GetInitialDelayMs() > 0 {
+			budget += time.Duration(p.GetInitialDelayMs()) * time.Millisecond
+		}
+		totalProbe += budget
+	}
+	if totalProbe > 0 {
+		needed := totalProbe + appSnapshotProbeHeadroom
+		maxAllowed := maxAppSnapshotProbeExtension
+		if base > maxAllowed {
+			maxAllowed = base
+		}
+		if needed > maxAllowed {
+			needed = maxAllowed
+		}
+		if needed > base {
+			return needed
+		}
+	}
+	return base
 }
 
 func CommitSandbox(ctx context.Context, calleeEp string,
@@ -154,6 +220,19 @@ func GetLocalSnapshot(ctx context.Context, calleeEp string,
 	return c.GetLocalSnapshot(ctx, req)
 }
 
+// ConvertPackage copies one template or user snapshot onto another backend.
+// The caller owns the timeout on ctx.
+func ConvertPackage(ctx context.Context, calleeEp string,
+	req *snapshotv1.ConvertRequest) (*snapshotv1.ConvertResponse, error) {
+	conn, err := grpcconn.GetWorkerConn(ctx, calleeEp)
+	if err != nil {
+		return nil, ret.Err(errorcode.ErrorCode_ConnHostFailed, err.Error())
+	}
+	defer conn.Close()
+	c := snapshotv1.NewSnapshotClient(conn.Value())
+	return c.Convert(telemetry.InjectGRPC(ctx), req)
+}
+
 // SnapshotStatus is Cubelet's upload query. CubeMaster calls this from the
 // background inprogress reconciler, not on the Pause／Commit hot path.
 func SnapshotStatus(ctx context.Context, calleeEp string,
@@ -194,6 +273,21 @@ func GetSandboxEvents(ctx context.Context, calleeEp string,
 	return c.GetSandboxEvents(ctx, req)
 }
 
+func GetTemplateBuildLogs(ctx context.Context, calleeEp string,
+	req *cubebox.GetTemplateBuildLogsRequest) (*cubebox.GetTemplateBuildLogsResponse, error) {
+	conn, err := grpcconn.GetWorkerConn(ctx, calleeEp)
+	if err != nil {
+		return nil, ret.Err(errorcode.ErrorCode_ConnHostFailed, err.Error())
+	}
+	defer conn.Close()
+	c := cubebox.NewCubeboxMgrClient(conn.Value())
+	ctx, cancel := context.WithTimeout(ctx,
+		time.Duration(config.GetConfig().CubeletConf.CommonTimeoutInsec)*time.Second)
+	defer cancel()
+
+	return c.GetTemplateBuildLogs(ctx, req)
+}
+
 func List(ctx context.Context, calleeEp string,
 	req *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
 	conn, err := grpcconn.GetWorkerConn(ctx, calleeEp)
@@ -221,7 +315,11 @@ func CreateImage(ctx context.Context, calleeEp string,
 		time.Duration(config.GetConfig().CubeletConf.CreateImageTimeoutInSec)*time.Second)
 	defer cancel()
 
-	return c.CreateImage(telemetry.InjectGRPC(telemetry.DetachTrace(rpcCtx, ctx)), req)
+	detached := telemetry.DetachTrace(rpcCtx, ctx)
+	if md, ok := metadata.FromOutgoingContext(ctx); ok {
+		detached = metadata.NewOutgoingContext(detached, md.Copy())
+	}
+	return c.CreateImage(telemetry.InjectGRPC(detached), req)
 }
 
 func DeleteImage(ctx context.Context, calleeEp string, req *imagesv1.DestroyImageRequest) (*imagesv1.DestroyImageResponse,

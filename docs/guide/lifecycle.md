@@ -144,6 +144,8 @@ sandbox.kill()
 - **Irreversible**: Even with `on_timeout="pause"`, `kill()` immediately terminates the sandbox and discards its snapshot.
 - **Deleting a `paused` sandbox does not wake the VM**: The control plane removes the snapshot and metadata directly without emitting a `resumed` event or consuming node resume capacity. It returns `204 No Content` synchronously once cleanup finishes, or `503 Service Unavailable` + `Retry-After: 2` if another lifecycle operation holds the lock (the client must retry).
 
+If a previous resume failed and is still cleaning up, retrying Resume returns HTTP 503 with `Retry-After: 2`. `DELETE` waits for cleanup and continues deleting the sandbox if cleanup finishes within the request budget; otherwise, it returns HTTP 503 with `Retry-After: 2`. Cleanup continues in the background. After a 503 response, wait at least `Retry-After` seconds and retry the request.
+
 ### 4. Timeouts, auto-pause, and auto-resume
 
 Ideal for bursty AI Agent workloads ("run code → wait for LLM/user → run code again"): let the platform automatically destroy or pause/wake idle sandboxes to cut compute costs:
@@ -282,9 +284,13 @@ When `ratio > 0` and a node lacks free quota at resume time, resume returns **`H
 
 ## Retrying sandbox creation
 
-Send an optional `Idempotency-Key` on `POST /sandboxes` or `POST /v2/sandboxes`. Use 1–255 lowercase ASCII letters, digits, or hyphens. Generate one key per intended sandbox and keep the key, endpoint, credential, and effective create parameters when retrying after a timeout or disconnect. CubeMaster compares the normalized create input before resolving the template. Per-call request IDs and JSON object field order do not affect the comparison. Using the same key on the other endpoint conflicts while the record is retained. A request rejected before dispatch leaves the key available.
+Send an optional `Idempotency-Key` on `POST /sandboxes` or `POST /v2/sandboxes`. Use 1–255 lowercase ASCII letters, digits, or hyphens. Generate one key per intended sandbox and keep the key, endpoint, credential, and effective create parameters when retrying after a timeout or disconnect. CubeMaster compares the normalized create input before resolving the template. Per-call request IDs and JSON object field order do not affect the comparison. An omitted network setting inherits the template; an explicit `network.allowPublicTraffic: true` is an override, so use the same form when retrying. Using the same key on the other endpoint conflicts while the record is retained. A request rejected before dispatch leaves the key available.
 
-| HTTP result | `error_code` | Behavior |
+Keyed creates use the `cube` handler even when the template omits it. Configure this handler to use the Cube microVM runtime on every eligible node. If the resolved template selects another handler such as `runc`, CubeMaster rejects the request before dispatch (HTTP 400). The key remains available. Unkeyed creates keep their usual runtime selection.
+
+Explicit restart policy aliases such as `Never` and `RESTART_POLICY_NEVER` are equivalent. Omitting `restartPolicy` can inherit the template's policy and is distinct from an explicit override.
+
+| HTTP result | `error_code` | `Should-Retry` header and behavior |
 | --- | --- | --- |
 | 201 | | A successful create or replay. The original `sandboxID` is returned for 24 hours after success. |
 | 409 | `idempotency_request_mismatch` | `false`. Use the original request. |
@@ -297,7 +303,7 @@ CubeAPI authorizes every HTTP attempt. Static-key deployments share a scope amon
 
 Requests with a key reject MCP setup and `secure=false` before dispatch. Omitting `secure` and setting it to `true` use the same create semantics.
 
-The replay window starts when CubeMaster records success. Once the window ends, a confirmed success can be replaced by a new operation. A dispatch with an unknown outcome stays reserved even after 24 hours. An empty node lookup and a missing route cannot establish that a VM never started. If the Master loses the create result before recording confirmed completion, a later retry can still return 422 even when the VM is running.
+The replay window starts when CubeMaster records success. Deleting a public sandbox does not invalidate its create record: a replay within the window still returns the original ID, not a replacement sandbox. Use `GET /sandboxes/{sandboxID}` to check whether it still exists. Once the window ends, a confirmed success can be replaced by a new operation. A dispatch with an unknown outcome stays reserved even after 24 hours. An empty node lookup and a missing route cannot establish that a VM never started. If the Master loses the create result before recording confirmed completion, a later retry can still return 422 even when the VM is running.
 
 Apply the database migration and upgrade CubeMaster and every CubeAPI instance serving keyed traffic before relying on retries. A new CubeAPI sends keyed requests to a dedicated Master route and returns 503 when the route is missing. An old CubeAPI ignores the header. Keep the Master endpoint inside the trusted control plane and retain the operation table when rolling back binaries.
 

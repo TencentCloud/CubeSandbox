@@ -214,22 +214,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/sandboxes/{sandboxID}/volumes": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["attach_sandbox_volume"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/sandboxes/{sandboxID}/timeout": {
         parameters: {
             query?: never;
@@ -240,6 +224,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["set_sandbox_timeout"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/sandboxes/{sandboxID}/volumes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["attach_sandbox_volume"];
         delete?: never;
         options?: never;
         head?: never;
@@ -549,7 +549,21 @@ export interface components {
         ApiError: {
             /** Format: int32 */
             code: number;
+            error_code?: string | null;
             message: string;
+        };
+        /**
+         * @description Request body for POST /sandboxes/{id}/volumes.
+         *
+         *     Mounts one existing plugin volume into a running sandbox. The same volume
+         *     at the same path and read-only flag is success; a different path or flag
+         *     is rejected by CubeMaster.
+         */
+        AttachVolumeRequest: {
+            /** @description Absolute container path below `/`. */
+            path: string;
+            readOnly?: boolean;
+            volumeID: string;
         };
         BlockIoQosConfig: {
             /** Format: int32 */
@@ -610,11 +624,16 @@ export interface components {
         /** @description Request body for POST /sandboxes/{id}/connect. */
         ConnectSandbox: {
             /**
+             * @description Compute node IDs or host IPs eligible to host the sandbox when resuming
+             *     a paused sandbox (ignored if the sandbox is already running).
+             */
+            distributionScope?: string[] | null;
+            /**
              * Format: int32
              * @description Idle timeout in seconds; omitted to keep the current value, -1 for no expiry,
-             *     and a positive value ensures at least that much remaining lifetime. For an
-             *     already-running sandbox, a shorter positive window is ignored; use
-             *     POST /sandboxes/{id}/timeout to shorten it.
+             *     and a positive value ensures at least that much remaining idle time without
+             *     shortening a longer or unlimited window. Use POST /sandboxes/{id}/timeout
+             *     to shorten it.
              *     Zero and values below -1 are invalid.
              */
             timeout?: number | null;
@@ -641,12 +660,7 @@ export interface components {
         };
         /** @description Request body for POST /sandboxes/{id}/snapshots. */
         CreateSnapshotRequest: {
-            /**
-             * Format: int64
-             * @description Lifetime from READY in seconds; omitted or zero means no expiration.
-             */
-            ttlSeconds?: number | null;
-            /** @description CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Empty means xfs. */
+            /** @description CoW backend (xfs | jfs | cubestor). Empty means xfs. */
             backend?: string | null;
             /** @description Deprecated E2B alias for `memory`; false means fs-only. */
             keepMemory?: boolean | null;
@@ -655,6 +669,11 @@ export interface components {
             /** @description Snapshot artifact mode: full | fs-only | filesystem (E2B alias). */
             mode?: string | null;
             name?: string | null;
+            /**
+             * Format: int64
+             * @description Lifetime from READY in seconds; omitted or zero means no expiration.
+             */
+            ttlSeconds?: number | null;
         };
         /** @description Body for POST /templates (create from image). */
         CreateTemplateRequest: {
@@ -674,7 +693,7 @@ export interface components {
             /** @description Override container CMD args. */
             args?: string[] | null;
             /**
-             * @description CoW backend for this template and its sandboxes/snapshots ("xfs" | "jfs" | "s3"; "s3" is deprecated and scheduled for removal in v1.0.0, use "jfs").
+             * @description CoW backend for this template and its sandboxes/snapshots ("xfs" | "jfs" | "cubestor").
              *     Omitted keeps the historical xfs path; normalized/validated by CubeMaster.
              */
             backend?: string | null;
@@ -699,6 +718,16 @@ export interface components {
             image: string;
             instanceType?: string | null;
             lifecycle?: null | components["schemas"]["TemplateLifecycle"];
+            /**
+             * Format: int32
+             * @description Maximum hotplug vCPU ceiling in millicores, e.g. 8000 means 8 vCPUs.
+             */
+            maxCpu?: number | null;
+            /**
+             * Format: int32
+             * @description Maximum hotplug memory ceiling in MiB, e.g. 8192.
+             */
+            maxMemory?: number | null;
             /**
              * Format: int32
              * @description Memory in MiB, e.g. 2000.
@@ -903,6 +932,10 @@ export interface components {
         /** @description One entry in GET /sandboxes (RunningSandbox in OpenAPI spec). */
         ListedSandbox: {
             alias?: string | null;
+            /** @description Persisted internet-access flag; absent when the spec was not read. */
+            allowInternetAccess?: boolean | null;
+            /** @description CoW storage backend (xfs | jfs | cubestor). Omitted when unreported. */
+            backend?: string | null;
             clientID: string;
             /** Format: int32 */
             cpuCount: number;
@@ -915,16 +948,24 @@ export interface components {
             diskSizeMB?: number | null;
             /**
              * Format: date-time
-             * @description Never-timeout sandboxes serialize a 9999-12-31 sentinel (E2B SDK requires endAt).
+             * @description Estimated deadline. If none is available, the E2B SDK receives a 9999-12-31 sentinel; see endAtStatus.
              */
             endAt: string;
+            /** @description "deadline" | "never" | "unknown"; absent when the backend did not report it. */
+            endAtStatus?: string | null;
             envdVersion: string;
+            lifecycle?: null | components["schemas"]["SandboxLifecycleConfig"];
             /**
              * Format: int32
              * @description Historical field name; the value is memory in MiB.
              */
             memoryMB: number;
             metadata?: null | components["schemas"]["HashMap"];
+            network?: null | components["schemas"]["SandboxNetworkConfigEcho"];
+            /** @description Shared-backend sync status of the pause package (pending|inprogress|ready|failed). */
+            pauseRemoteStatus?: string | null;
+            /** @description Active pause snapshot ID when the sandbox is paused. */
+            pauseSnapshotID?: string | null;
             restartStatus?: null | components["schemas"]["RestartStatus"];
             sandboxID: string;
             /** Format: date-time */
@@ -932,12 +973,6 @@ export interface components {
             state: components["schemas"]["SandboxState"];
             templateID: string;
             volumeMounts?: components["schemas"]["SandboxVolumeMount"][] | null;
-            /** @description Persisted internet-access flag; absent when the spec was not read. */
-            allowInternetAccess?: boolean | null;
-            /** @description "deadline" | "never" | "unknown"; absent when the backend did not report it. */
-            endAtStatus?: string | null;
-            lifecycle?: null | components["schemas"]["SandboxLifecycleConfig"];
-            network?: null | components["schemas"]["SandboxNetworkConfigEcho"];
         };
         LivenessHTTPGet: {
             path?: string | null;
@@ -989,8 +1024,13 @@ export interface components {
              */
             autoPause?: boolean | null;
             autoResume?: null | components["schemas"]["SandboxAutoResume"];
-            /** @description CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0, use jfs). Omitted = inherit from the template, else xfs. */
+            /** @description CoW backend (xfs | jfs | cubestor). Omitted = inherit from the template, else xfs. */
             backend?: string | null;
+            /**
+             * Format: int32
+             * @description Optional requested CPU in millicores (whole vCPUs, e.g. 4000 = 4 vCPUs, within template [cpu, maxCpu]).
+             */
+            cpu?: number | null;
             distributionScope?: string[] | null;
             envVars?: null | components["schemas"]["HashMap"];
             lifecycle?: null | components["schemas"]["SandboxLifecycleConfig"];
@@ -1005,11 +1045,22 @@ export interface components {
             mcp?: {
                 [key: string]: Record<string, never>;
             } | null;
+            /**
+             * Format: int32
+             * @description Optional requested memory in MiB (within template [memory, maxMemory], 128 MiB step).
+             */
+            memory?: number | null;
             metadata?: null | components["schemas"]["HashMap"];
             network?: null | components["schemas"]["SandboxNetworkConfig"];
             restartBackoff?: null | components["schemas"]["RestartBackoff"];
-            /** @description Never, OnFailure or Always. Omitted means Never. */
+            /** @description Never, OnFailure or Always. If omitted, inherits the template policy or defaults to Never. */
             restartPolicy?: string | null;
+            /**
+             * @description Optional writable rootfs target size in Kubernetes quantity syntax (e.g. "2560Mi", "4Gi").
+             *     Must be >= the template/snapshot baseline rootfs size (scale-up only), a multiple of 512Mi,
+             *     and at most 1Pi.
+             */
+            rootfsSize?: string | null;
             secure?: boolean | null;
             templateID: string;
             /**
@@ -1174,16 +1225,7 @@ export interface components {
              * @description 0 or omitted uses the node default (2). It does not select a constant interval.
              */
             multiplier?: number | null;
-            /**
-             * Format: int32
-             * @description Seconds of uninterrupted uptime after which the restart count is
-             *     reset. Zero or omitted uses the node default (600). The clock starts
-             *     when the current run starts being up -- on create, on a successful
-             *     restart, or on resume -- and a failed attempt does not restart it.
-             *     The reset is applied as soon as the window elapses; it does not wait
-             *     for the next exit, and it never revives a sandbox that already
-             *     reached maxRestarts.
-             */
+            /** Format: int32 */
             stableDurationSecond?: number | null;
         };
         /**
@@ -1220,7 +1262,7 @@ export interface components {
         };
         /** @description Request body for POST /sandboxes/{id}/rollback. */
         RollbackRequest: {
-            /** @description CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0). Empty means Cubelet uses the snapshot catalog. */
+            /** @description CoW backend (xfs | jfs | cubestor). Empty means Cubelet uses the snapshot catalog. */
             backend?: string | null;
             snapshotID: string;
         };
@@ -1257,6 +1299,10 @@ export interface components {
         /** @description Detailed sandbox info returned by GET /sandboxes/{sandboxID}. */
         SandboxDetail: {
             alias?: string | null;
+            /** @description Persisted internet-access flag; absent when the spec was not read. */
+            allowInternetAccess?: boolean | null;
+            /** @description CoW storage backend (xfs | jfs | cubestor). Omitted when unreported. */
+            backend?: string | null;
             clientID: string;
             configuredQos?: null | components["schemas"]["QosConfig"];
             /** Format: int32 */
@@ -1271,19 +1317,27 @@ export interface components {
             domain?: string | null;
             /**
              * Format: date-time
-             * @description Never-timeout sandboxes serialize a 9999-12-31 sentinel (E2B SDK requires endAt).
+             * @description Estimated deadline. If none is available, the E2B SDK receives a 9999-12-31 sentinel; see endAtStatus.
              */
             endAt: string;
+            /** @description "deadline" | "never" | "unknown"; absent when the backend did not report it. */
+            endAtStatus?: string | null;
             envdAccessToken?: string | null;
             envdVersion: string;
             /** @description Stored status or exit reason for the primary container. Omitted when unavailable. */
             errorReason?: string;
+            lifecycle?: null | components["schemas"]["SandboxLifecycleConfig"];
             /**
              * Format: int32
              * @description Historical field name; the value is memory in MiB.
              */
             memoryMB: number;
             metadata?: null | components["schemas"]["HashMap"];
+            network?: null | components["schemas"]["SandboxNetworkConfigEcho"];
+            /** @description Shared-backend sync status of the pause package (pending|inprogress|ready|failed). */
+            pauseRemoteStatus?: string | null;
+            /** @description Active pause snapshot ID when the sandbox is paused. */
+            pauseSnapshotID?: string | null;
             restartStatus?: null | components["schemas"]["RestartStatus"];
             sandboxID: string;
             /** Format: date-time */
@@ -1291,22 +1345,14 @@ export interface components {
             state: components["schemas"]["SandboxState"];
             templateID: string;
             volumeMounts?: components["schemas"]["SandboxVolumeMount"][] | null;
-            /** @description Persisted internet-access flag; absent when the spec was not read. */
-            allowInternetAccess?: boolean | null;
-            /** @description "deadline" | "never" | "unknown"; absent when the backend did not report it. */
-            endAtStatus?: string | null;
-            lifecycle?: null | components["schemas"]["SandboxLifecycleConfig"];
-            network?: null | components["schemas"]["SandboxNetworkConfigEcho"];
         };
         /**
          * @description Sandbox lifecycle configuration. Mirrors the e2b SDK's `lifecycle` object —
          *     see https://e2b.dev/docs/sandbox/auto-resume for the canonical reference.
          *
-         *     `on_timeout` decides what happens when the sandbox idle timer fires; the
-         *     historical default is "kill" (delete the sandbox) which matches today's
-         *     behaviour. `auto_resume` only takes effect when `on_timeout = "pause"` —
-         *     it tells the proxy/sidecar to wake a paused sandbox up automatically when
-         *     activity arrives, instead of returning an error.
+         *     `on_timeout` selects the action when the sandbox is idle: "kill" (delete,
+         *     the default) or "pause". With "pause", enabling `auto_resume` allows an
+         *     authorized incoming request to wake the sandbox.
          */
         SandboxLifecycleConfig: {
             /**
@@ -1427,19 +1473,6 @@ export interface components {
         SetTemplateAliasRequest: {
             alias?: string | null;
         };
-        /**
-         * @description Request body for POST /sandboxes/{sandboxID}/volumes.
-         *
-         *     `path` is an absolute container path below `/`. `readOnly` defaults to false.
-         */
-        AttachVolumeRequest: {
-            /** @description Existing plugin volume id. */
-            volumeID: string;
-            /** @description Absolute mount path inside the sandbox, below `/`. */
-            path: string;
-            /** @description Mount the volume read-only. Defaults to false. */
-            readOnly?: boolean;
-        };
         /** @description Request body for POST /sandboxes/{id}/timeout */
         SetTimeoutRequest: {
             /** Format: int32 */
@@ -1447,10 +1480,10 @@ export interface components {
         };
         /** @description Response for POST /sandboxes/{id}/snapshots. */
         SnapshotInfo: {
+            /** @description CoW backend that produced this snapshot (xfs | jfs | cubestor). */
+            backend?: string | null;
             /** Format: date-time */
             expiresAt?: string | null;
-            /** @description CoW backend that produced this snapshot (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0). */
-            backend?: string | null;
             /** @description Snapshot artifact mode. Always one of full | fs-only. */
             mode: components["schemas"]["SnapshotMode"];
             names: string[];
@@ -1460,12 +1493,12 @@ export interface components {
         };
         /** @description One entry in the GET /snapshots list. */
         SnapshotListItem: {
-            /** Format: date-time */
-            expiresAt?: string | null;
-            /** @description CoW backend that produced this snapshot (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0). */
+            /** @description CoW backend that produced this snapshot (xfs | jfs | cubestor). */
             backend?: string | null;
             /** Format: date-time */
             createdAt?: string | null;
+            /** Format: date-time */
+            expiresAt?: string | null;
             /** @description Snapshot artifact mode. Always one of full | fs-only. */
             mode: components["schemas"]["SnapshotMode"];
             names: string[];
@@ -1774,7 +1807,10 @@ export interface operations {
     create_sandbox: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Caller-scoped create retry key. Successful results can be replayed for 24 hours. */
+                "Idempotency-Key"?: string | null;
+            };
             path?: never;
             cookie?: never;
         };
@@ -1793,7 +1829,7 @@ export interface operations {
                     "application/json": components["schemas"]["Sandbox"];
                 };
             };
-            /** @description Invalid request */
+            /** @description Invalid request, including keyed create with mcp or secure=false */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -1811,9 +1847,20 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
-            /** @description A referenced resource is in a conflicting state and cannot be used to create a sandbox */
+            /** @description Resource conflict, idempotency_request_mismatch, or idempotency_in_progress */
             409: {
                 headers: {
+                    "Should-Retry"?: boolean;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description idempotency_outcome_unknown */
+            422: {
+                headers: {
+                    "Should-Retry"?: boolean;
                     [name: string]: unknown;
                 };
                 content: {
@@ -1823,6 +1870,16 @@ export interface operations {
             /** @description Unexpected backend error */
             500: {
                 headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description idempotency_unavailable or idempotency_replay_route_missing */
+            503: {
+                headers: {
+                    "Should-Retry"?: boolean;
                     [name: string]: unknown;
                 };
                 content: {
@@ -1864,6 +1921,17 @@ export interface operations {
             /** @description Unexpected backend error */
             500: {
                 headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Sandbox state cannot be confirmed yet; retry */
+            503: {
+                headers: {
+                    /** @description Seconds to wait before retrying */
+                    "Retry-After"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -1963,7 +2031,7 @@ export interface operations {
                     "application/json": components["schemas"]["Sandbox"];
                 };
             };
-            /** @description Invalid timeout value */
+            /** @description Invalid timeout or distributionScope value */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -1981,7 +2049,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
-            /** @description Sandbox is not connectable in its current state, or a lifecycle transition conflicts with the request */
+            /** @description Sandbox is not connectable in its current state, a lifecycle transition conflicts with the request, or requested distributionScope cannot be satisfied */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -1999,7 +2067,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
-            /** @description A concurrent lifecycle operation has not settled and the sandbox is not running yet; retry */
+            /** @description The sandbox state or requested minimum idle window could not be confirmed; retry */
             503: {
                 headers: {
                     /** @description Seconds a client should wait before retrying connect */
@@ -2330,6 +2398,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
+            /** @description Another lifecycle operation prevents changing the timeout */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
             /** @description Unexpected backend error */
             500: {
                 headers: {
@@ -2532,6 +2609,67 @@ export interface operations {
             };
         };
     };
+    set_sandbox_timeout: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Sandbox identifier */
+                sandboxID: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetTimeoutRequest"];
+            };
+        };
+        responses: {
+            /** @description Timeout updated */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid timeout value */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Sandbox not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Another lifecycle operation prevents changing the timeout */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unexpected backend error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     attach_sandbox_volume: {
         parameters: {
             query?: never;
@@ -2593,58 +2731,6 @@ export interface operations {
             };
         };
     };
-    set_sandbox_timeout: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Sandbox identifier */
-                sandboxID: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["SetTimeoutRequest"];
-            };
-        };
-        responses: {
-            /** @description Timeout updated */
-            204: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Invalid timeout value */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiError"];
-                };
-            };
-            /** @description Sandbox not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiError"];
-                };
-            };
-            /** @description Unexpected backend error */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiError"];
-                };
-            };
-        };
-    };
     list_snapshots: {
         parameters: {
             query?: {
@@ -2656,7 +2742,7 @@ export interface operations {
                 nextToken?: string;
                 /** @description Filter by snapshot name or ID. (E2B SDK `list_snapshots` gained `name` in v2.33.0) */
                 name?: string;
-                /** @description Filter by CoW backend (xfs | jfs | s3; s3 is deprecated and scheduled for removal in v1.0.0). */
+                /** @description Filter by CoW backend (xfs | jfs | cubestor). */
                 backend?: string;
             };
             header?: never;
@@ -3304,7 +3390,10 @@ export interface operations {
     create_sandbox_v2: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Caller-scoped create retry key. Reusing a v1 key on this path conflicts while its record is retained. */
+                "Idempotency-Key"?: string | null;
+            };
             path?: never;
             cookie?: never;
         };
@@ -3323,9 +3412,38 @@ export interface operations {
                     "application/json": components["schemas"]["Sandbox"];
                 };
             };
-            /** @description Invalid request */
+            /** @description Invalid request, including keyed create with mcp or secure=false */
             400: {
                 headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Template or snapshot not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Resource conflict, idempotency_request_mismatch, or idempotency_in_progress */
+            409: {
+                headers: {
+                    "Should-Retry"?: boolean;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description idempotency_outcome_unknown */
+            422: {
+                headers: {
+                    "Should-Retry"?: boolean;
                     [name: string]: unknown;
                 };
                 content: {
@@ -3335,6 +3453,16 @@ export interface operations {
             /** @description Unexpected backend error */
             500: {
                 headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description idempotency_unavailable or idempotency_replay_route_missing */
+            503: {
+                headers: {
+                    "Should-Retry"?: boolean;
                     [name: string]: unknown;
                 };
                 content: {
@@ -3368,7 +3496,7 @@ export interface operations {
                     "application/json": components["schemas"]["Sandbox"];
                 };
             };
-            /** @description Invalid timeout value */
+            /** @description Invalid timeout, memory, or distributionScope value */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -3386,7 +3514,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
-            /** @description Paused sandbox cannot be resumed during a conflicting lifecycle transition */
+            /** @description Paused sandbox cannot be resumed during a conflicting lifecycle transition or requested distributionScope cannot be satisfied */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3404,7 +3532,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
-            /** @description A concurrent lifecycle operation has not settled and the sandbox is not running yet; retry */
+            /** @description The sandbox state or requested minimum idle window could not be confirmed; retry */
             503: {
                 headers: {
                     /** @description Seconds a client should wait before retrying connect */
@@ -3639,6 +3767,72 @@ export interface operations {
                     "application/json": components["schemas"]["VolumeDetails"];
                 };
             };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Authentication error */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    delete_volume: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Identifier of the volume */
+                volumeID: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successfully deleted a volume */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
             /** @description Authentication error */
             401: {
                 headers: {
@@ -3740,54 +3934,6 @@ export interface operations {
             };
             /** @description Volume driver does not support content access */
             501: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiError"];
-                };
-            };
-        };
-    };
-    delete_volume: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Identifier of the volume */
-                volumeID: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successfully deleted a volume */
-            204: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Authentication error */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiError"];
-                };
-            };
-            /** @description Not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiError"];
-                };
-            };
-            /** @description Server error */
-            500: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -1,18 +1,10 @@
 # cubecow_api_smoke
 
-An **end-to-end** smoke test that drives every one of the 16 subcommands
-exposed by [`cubecow-cli`](../../src/bin/cubecow_cli.rs), which in turn
-covers every method of the public `cubecow::Engine` trait.
+An **end-to-end** smoke test that drives every subcommand exposed by
+[`cubecow-cli`](../../src/bin/cubecow_cli.rs), which in turn covers
+every method of the public `cubecow::Engine` trait.
 
-This is the CLI counterpart to [`examples/s3_rpc_smoke`](../s3_rpc_smoke/):
-
-| Smoke binary            | What it drives                                        |
-|-------------------------|-------------------------------------------------------|
-| `s3_rpc_smoke`          | The raw 11 JSON-RPC methods of the s3lvol daemon      |
-| `cubecow_api_smoke`     | The 16 subcommands of `cubecow-cli` (Engine trait)    |
-
-Just like `s3_rpc_smoke`, this crate carries its own `[workspace]`
-marker in `Cargo.toml` so it is **isolated** from the outer `cubecow`
+This crate carries its own `[workspace]` marker in `Cargo.toml` so it is **isolated** from the outer `cubecow`
 workspace. It only depends on `serde_json` (for parsing the JSON that
 `cubecow-cli --json` prints on stdout), so a `cargo build --release`
 here does *not* recompile the cubecow lib and the resulting binary can
@@ -21,7 +13,7 @@ be shipped independently — including cross-compiled to
 
 ## What the test does
 
-The 15 numbered steps mirror the lifecycle in
+The numbered steps mirror the lifecycle in
 `docs/design/zh/cubecow-api.md` §5:
 
 |  # | Subcommand                     | Notes                                                        |
@@ -37,10 +29,7 @@ The 15 numbered steps mirror the lifecycle in
 |  9 | `deactivate-volume`            | + idempotency probe (2nd deactivate must also succeed)       |
 | 10 | `activate-volume`              | re-attach the snapshot                                       |
 | 11 | `metrics`                      | dump backend metrics                                         |
-| 12 | `export-snapshot`              | **S3 backend only**; skipped for reflink                     |
-| 13 | `get-volume-info` (status)     | poll `export_status = DONE` when exported                    |
-| 14 | `import-lvol`                  | **S3 backend only**; skipped for reflink                     |
-| 15 | `delete-snapshot` + `delete-volume` | cleanup + idempotency (2nd delete must yield "not found") |
+| 12 | `delete-snapshot` + `delete-volume` | cleanup + idempotency (2nd delete must yield "not found") |
 
 A best-effort cleanup pass runs on exit (both success and failure) so a
 partial run does not leak names into the backend.
@@ -99,14 +88,6 @@ cubecow_api_smoke \
 cubecow_api_smoke \
     --cubecow-cli /usr/local/bin/cubecow-cli \
     --json-config-inline '{"log":{},"backend":{"kind":"reflink","reflink":{"root_dir":"/tmp/cbc"}}}'
-
-# Exercise the S3 backend end-to-end, including export/status/import,
-# waiting up to 300s for the async COS upload to reach DONE:
-cubecow_api_smoke \
-    --cubecow-cli /usr/local/bin/cubecow-cli \
-    --config /etc/cubecow/cubecow-s3.toml \
-    --backend s3 \
-    --upload-timeout-secs 300
 
 # Keep created artefacts for offline inspection:
 cubecow_api_smoke --config /etc/cubecow/cubecow.toml --keep

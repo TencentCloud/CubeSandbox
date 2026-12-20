@@ -60,14 +60,13 @@ When no internal mirror is available (or it lacks the packages below), download 
 
   > ⚠️ **Snap Docker is rejected** (its confinement cannot read `/usr/local/services`, and the installer aborts if detected). Install `docker-ce` or `docker.io` from standard packages instead.
 
-- **Basic CLI tools**: `tar`, `ss`, `ip` (`iproute2`), `bash`, `curl`, `grep`, `sed`, `pgrep` (`procps`), `awk`, `date`, `openssl`
+- **Basic CLI tools**: `tar`, `ss`, `ip` (`iproute2`), `bash`, `curl`, `grep`, `sed`, `pgrep` (`procps`), `awk`, `date`, `openssl`, `python3` (used for bundled MinIO bucket setup and upgrade config merging)
 - **Storage dependencies**: `e2fsprogs`, `util-linux` (required by the default `cubecow` storage backend for `mkfs.ext4`, `mount`, `umount`, `losetup`)
 
 **Required only when applicable:**
 
 - `dnsmasq`: **mandatory** when the host does not run `systemd-resolved` / `resolvectl`; otherwise the DNS fallback attempts to install it online.
 - `s3fs` + `jq`: dependencies for S3 volume mounts. The installer attempts best-effort installation and only logs a warning on failure, so pre-install them in offline environments to avoid volume attach errors later.
-- `python3`, `nvme-cli`, `libaio`, `libnuma`, `libuuid`: only required when enabling CubeS3lvol (`ONE_CLICK_ENABLE_S3LVOL=1`).
 - `logrotate`: install if omitted from a minimal OS image.
 
 :::

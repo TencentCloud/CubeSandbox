@@ -33,6 +33,7 @@ from framework.host_mount import (
     skip_if_host_mount_unavailable,
     under_prefix,
 )
+from framework.volume import wait_external_file_absent, wait_external_file_content
 
 pytestmark = [
     pytest.mark.e2e,
@@ -179,16 +180,18 @@ def test_snapshot_restore_reverts_guest_and_keeps_external_mounts_current(
             f"cat {shlex.quote(paths.guest_file)}",
             timeout=sdk_e2e_config.command_timeout,
         ) == "guest-before"
-        assert _run_ok(
+        wait_external_file_content(
             restored,
-            f"cat {shlex.quote(paths.rw_file)}",
-            timeout=sdk_e2e_config.command_timeout,
-        ) == "external-after"
-        assert _run_ok(
+            paths.rw_file,
+            "external-after",
+            command_timeout=sdk_e2e_config.command_timeout,
+        )
+        wait_external_file_content(
             restored,
-            f"cat {shlex.quote(paths.ro_file)}",
-            timeout=sdk_e2e_config.command_timeout,
-        ) == "external-ro-after"
+            paths.ro_file,
+            "external-ro-after",
+            command_timeout=sdk_e2e_config.command_timeout,
+        )
         _assert_ro_mount_rejects_write(
             restored,
             f"{paths.ro_dir}/denied.txt",
@@ -200,11 +203,12 @@ def test_snapshot_restore_reverts_guest_and_keeps_external_mounts_current(
             f"printf restored-rw > {shlex.quote(paths.rw_file)}",
             timeout=sdk_e2e_config.command_timeout,
         )
-        assert _run_ok(
+        wait_external_file_content(
             sdk_sandbox,
-            f"cat {shlex.quote(paths.rw_file)}",
-            timeout=sdk_e2e_config.command_timeout,
-        ) == "restored-rw"
+            paths.rw_file,
+            "restored-rw",
+            command_timeout=sdk_e2e_config.command_timeout,
+        )
     finally:
         try:
             _remove_host_dirs(
@@ -398,25 +402,28 @@ def test_rollback_restores_guest_state_but_not_host_mount_data(
             f"cat {shlex.quote(paths.guest_file)}",
             timeout=sdk_e2e_config.command_timeout,
         ) == "guest-before"
-        assert _run_ok(
+        wait_external_file_content(
             sdk_sandbox,
-            f"cat {shlex.quote(paths.rw_file)}",
-            timeout=sdk_e2e_config.command_timeout,
-        ) == "external-after"
-        assert _run_ok(
+            paths.rw_file,
+            "external-after",
+            command_timeout=sdk_e2e_config.command_timeout,
+        )
+        wait_external_file_content(
             sdk_sandbox,
-            f"cat {shlex.quote(paths.ro_file)}",
-            timeout=sdk_e2e_config.command_timeout,
-        ) == "external-ro-after"
-        assert _run_ok(
+            paths.ro_file,
+            "external-ro-after",
+            command_timeout=sdk_e2e_config.command_timeout,
+        )
+        wait_external_file_content(
             sdk_sandbox,
-            f"cat {shlex.quote(host_created_after)}",
-            timeout=sdk_e2e_config.command_timeout,
-        ) == "created-after"
-        _run_ok(
+            host_created_after,
+            "created-after",
+            command_timeout=sdk_e2e_config.command_timeout,
+        )
+        wait_external_file_absent(
             sdk_sandbox,
-            f"test ! -e {shlex.quote(host_deleted_after)}",
-            timeout=sdk_e2e_config.command_timeout,
+            host_deleted_after,
+            command_timeout=sdk_e2e_config.command_timeout,
         )
         _assert_ro_mount_rejects_write(
             sdk_sandbox,
@@ -523,11 +530,12 @@ def test_clone_isolates_guest_state_and_shares_rw_host_mount(
             timeout=sdk_e2e_config.command_timeout,
         )
         for sandbox in (right, sdk_sandbox):
-            assert _run_ok(
+            wait_external_file_content(
                 sandbox,
-                f"cat {shlex.quote(paths.rw_file)}",
-                timeout=sdk_e2e_config.command_timeout,
-            ) == "external-from-left"
+                paths.rw_file,
+                "external-from-left",
+                command_timeout=sdk_e2e_config.command_timeout,
+            )
 
         _run_ok(
             left,
@@ -535,11 +543,12 @@ def test_clone_isolates_guest_state_and_shares_rw_host_mount(
             timeout=sdk_e2e_config.command_timeout,
         )
         for sandbox in (left, right, sdk_sandbox):
-            assert _run_ok(
+            wait_external_file_content(
                 sandbox,
-                f"cat {shlex.quote(paths.ro_file)}",
-                timeout=sdk_e2e_config.command_timeout,
-            ) == "external-ro-from-left"
+                paths.ro_file,
+                "external-ro-from-left",
+                command_timeout=sdk_e2e_config.command_timeout,
+            )
 
     finally:
         try:

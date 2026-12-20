@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -109,6 +110,8 @@ type templateCommitResponse struct {
 }
 
 type templateBuildStatusResponse struct {
+	Diagnostics *types.BuildDiagnostics `json:"diagnostics,omitempty"`
+
 	RequestID    string     `json:"requestID,omitempty"`
 	Ret          *types.Ret `json:"ret,omitempty"`
 	BuildID      string     `json:"build_id,omitempty"`
@@ -368,7 +371,9 @@ var TemplateCommand = cli.Command{
 		TemplateRedoCommand,
 		TemplateDeleteCommand,
 		TemplateSetAliasCommand,
+		TemplateConvertCommand,
 		TemplateStatusCommand,
+		TemplateLogsCommand,
 		TemplateWatchCommand,
 		TemplateBuildStatusCommand,
 		TemplateBuildWatchCommand,
@@ -800,6 +805,79 @@ var TemplateSetAliasCommand = cli.Command{
 	},
 }
 
+type convertBackendRequest struct {
+	TemplateID string `json:"template_id,omitempty"`
+	SnapshotID string `json:"snapshot_id,omitempty"`
+	Backend    string `json:"backend,omitempty"`
+}
+
+type convertBackendResponse struct {
+	Ret      *types.Ret `json:"ret,omitempty"`
+	SourceID string     `json:"source_id,omitempty"`
+	ID       string     `json:"id,omitempty"`
+	Backend  string     `json:"backend,omitempty"`
+	NodeID   string     `json:"node_id,omitempty"`
+}
+
+func runConvert(c *cli.Context, endpoint string, req convertBackendRequest) error {
+	req.Backend = strings.TrimSpace(c.String("backend"))
+	if err := requireCubestorTarget(req.Backend); err != nil {
+		return err
+	}
+	body, err := jsoniter.Marshal(&req)
+	if err != nil {
+		return err
+	}
+	if !c.GlobalIsSet("timeout") {
+		timeout := templatecenter.SnapshotOperationTimeout()
+		if req.TemplateID != "" {
+			timeout = templatecenter.TemplateConvertTimeout
+		}
+		_ = c.GlobalSet("timeout", (timeout + time.Minute).String())
+	}
+	rsp := &convertBackendResponse{}
+	if err := doSnapshotReq(c, http.MethodPost, endpoint, uuid.New().String(), bytes.NewReader(body), rsp); err != nil {
+		return err
+	}
+	if err := ensureSuccessRet(rsp.Ret); err != nil {
+		return err
+	}
+	if c.Bool("json") {
+		commands.PrintAsJSON(rsp)
+	} else {
+		fmt.Printf("source_id=%s id=%s backend=%s node_id=%s\n", rsp.SourceID, rsp.ID, rsp.Backend, rsp.NodeID)
+	}
+	return nil
+}
+
+func requireCubestorTarget(backend string) error {
+	switch strings.ToLower(strings.TrimSpace(backend)) {
+	case "":
+		return errors.New("backend is required")
+	case "cubestor":
+		return nil
+	default:
+		return errors.New("backend must be cubestor; only xfs and juicefs can be converted to cubestor")
+	}
+}
+
+var TemplateConvertCommand = cli.Command{
+	Name:  "convert",
+	Usage: "copy an xfs or juicefs template onto cubestor; the new template id changes and the alias stays on the original",
+	Flags: []cli.Flag{
+		cli.StringFlag{Name: "template-id", Usage: "template id or current alias"},
+		cli.StringFlag{Name: "backend", Usage: "target backend; must be cubestor"},
+		cli.BoolFlag{Name: "json", Usage: "print raw json response"},
+	},
+	Action: func(c *cli.Context) error {
+		templateID := strings.TrimSpace(resolveTemplateID(c))
+		if templateID == "" {
+			return errors.New("template-id is required")
+		}
+		return runConvert(c, "/cube/template/convert", convertBackendRequest{TemplateID: templateID})
+	},
+}
+
 var TemplateCommitCommand = cli.Command{
 	Name:  "commit",
 	Usage: "commit an existing sandbox into a template",
@@ -919,7 +997,7 @@ var TemplateCreateFromImageCommand = cli.Command{
 		cli.StringFlag{Name: "writable-layer-size", Usage: "immutable writable layer size, e.g. 20Gi"},
 		cli.StringSliceFlag{Name: "expose-port", Usage: "container port to expose for the template; repeat the flag to specify multiple ports"},
 		cli.StringFlag{Name: "instance-type", Value: "cubebox", Usage: "instance type"},
-		cli.StringFlag{Name: "backend", Usage: "CoW backend for this template and its sandboxes/snapshots (xfs|jfs|cubestor|s3; jfs keeps volumes and snapshots on the JuiceFS mount; cubestor uses cubestord local overlays over a shared baseline; s3/CubeS3lvol is deprecated as of v0.9.0 and scheduled for removal in v1.0.0); omit to keep the historical xfs path"},
+		cli.StringFlag{Name: "backend", Usage: "CoW backend for this template and its sandboxes/snapshots (xfs|jfs|cubestor; jfs keeps volumes and snapshots on the JuiceFS mount; cubestor uses cubestord local overlays over a shared baseline); omit to keep the historical xfs path"},
 		cli.StringFlag{Name: "network-type", Value: "tap", Usage: "network type"},
 		cli.StringSliceFlag{Name: "node", Usage: "create template only on the specified node id or host ip; repeat to specify multiple nodes"},
 		cli.BoolFlag{Name: "allow-internet-access", Usage: "set allowInternetAccess on the network config for the generated template request"},
@@ -936,6 +1014,7 @@ var TemplateCreateFromImageCommand = cli.Command{
 		cli.StringSliceFlag{Name: "env", Usage: "set environment variable, KEY=VALUE format; repeat for multiple envs. Merged over the image ENV (same key overrides, like docker run -e)"},
 		cli.StringFlag{Name: "user", Usage: "container user for the template build and later sandboxes: uid, uid:gid, username, or username:gid (gid must be numeric). Omit to keep the default root user"},
 		cli.StringSliceFlag{Name: "dns", Usage: "set container DNS nameserver; repeat for multiple servers"},
+		cli.StringSliceFlag{Name: "host", Usage: "extra /etc/hosts entry as hostname:ip; repeat to add names. Several names can share one address with commas. Quote IPv6 addresses so the shell keeps the brackets, e.g. --host registry.internal:10.0.0.8 --host 'git.internal:[2001:db8::1]'"},
 		cli.IntFlag{Name: "probe", Usage: "enable HTTP GET probe on the specified port (e.g. --probe 9000); sets period_ms=100 and probe_timeout_ms=300, with timeout_ms taken from --probe-timeout"},
 		cli.StringFlag{Name: "probe-path", Value: "/health", Usage: "HTTP path for the readiness probe (default: /health); only effective when --probe is set"},
 		cli.DurationFlag{Name: "probe-timeout", Value: 30 * time.Second, Usage: "overall probe timeout as a duration (default: 30s, e.g. 90s or 2m); only effective when --probe is set; raise it for guests that need a long boot before the probe endpoint listens, e.g. Android starts adbd after 1-2 minutes"},
@@ -978,7 +1057,6 @@ var TemplateCreateFromImageCommand = cli.Command{
 			return err
 		}
 		backend := c.String("backend")
-		warnDeprecatedTemplateBackend(os.Stderr, backend)
 		req := &types.CreateTemplateFromImageReq{
 			Request:        &types.Request{RequestID: uuid.New().String()},
 			SourceImageRef: c.String("image"),
@@ -1160,6 +1238,109 @@ var TemplateRedoCommand = cli.Command{
 		}
 		log.Printf("submitted redo job: job_id=%s template_id=%s\n", rsp.Job.JobID, rsp.Job.TemplateID)
 		return runImageJobWatch(c, rsp.Job.JobID)
+	},
+}
+
+// Each node and stream rotates independently. Match the longest old suffix
+// against the new prefix so repeated lines within a tail retain their count.
+func newBuildLogLines(previous, current []templatecenter.BuildEvent) []string {
+	type source struct{ node, ip, component, stream string }
+	key := func(e templatecenter.BuildEvent) source {
+		return source{e.NodeID, e.NodeIP, e.Component, e.Stream}
+	}
+	old := make(map[source][]string)
+	for _, e := range previous {
+		old[key(e)] = append(old[key(e)], e.Line())
+	}
+	var lines []string
+	for len(current) > 0 {
+		// Master emits each stream as a contiguous block.
+		k := key(current[0])
+		var block []string
+		for len(current) > 0 && key(current[0]) == k {
+			block = append(block, current[0].Line())
+			current = current[1:]
+		}
+		prev := old[k]
+		overlap := min(len(prev), len(block))
+		for overlap > 0 && !slices.Equal(prev[len(prev)-overlap:], block[:overlap]) {
+			overlap--
+		}
+		lines = append(lines, block[overlap:]...)
+	}
+	return lines
+}
+
+var TemplateLogsCommand = cli.Command{
+	Name:  "logs",
+	Usage: "read the build timeline for one job",
+	Flags: []cli.Flag{
+		cli.StringFlag{Name: "job-id", Required: true},
+		cli.BoolFlag{Name: "follow, f", Usage: "follow live output until the build finishes"},
+		cli.StringFlag{Name: "component", Usage: "filter by component (CubeMaster, CubeTemplateCenter, Cubelet, container)"},
+		cli.StringFlag{Name: "level", Usage: "filter by level (info, warn, error)"},
+		cli.StringFlag{Name: "node", Usage: "filter by node ID or IP address"},
+		cli.Uint64Flag{Name: "since", Usage: "read persisted events after this cursor"},
+	},
+	Action: func(c *cli.Context) error {
+		id := strings.TrimSpace(c.String("job-id"))
+		if id == "" || id == "." || id == ".." || strings.ContainsAny(id, "/\\?#") {
+			return errors.New("invalid job-id")
+		}
+		hosts := getServerAddrs(c)
+		if len(hosts) == 0 {
+			return errors.New("no server addr")
+		}
+		endpoint := "http://" + net.JoinHostPort(hosts[0], c.GlobalString("port")) + "/cube/template/build/" + url.PathEscape(id) + "/logs"
+		query := url.Values{}
+		for _, k := range []string{"component", "node", "level"} {
+			if v := c.String(k); v != "" {
+				query.Set(k, v)
+			}
+		}
+		cursor := c.Uint64("since")
+		var previous, pending []templatecenter.BuildEvent
+		for {
+			query.Set("since", strconv.FormatUint(cursor, 10))
+			var rsp struct {
+				templatecenter.BuildLogPage
+				Ret    *types.Ret `json:"ret"`
+				Status string     `json:"status"`
+			}
+			if err := doHttpReq(c, endpoint+"?"+query.Encode(), http.MethodGet, uuid.NewString(), nil, &rsp); err != nil {
+				return err
+			}
+			if rsp.Ret == nil || rsp.Ret.RetCode != 200 {
+				return errors.New("build log query failed")
+			}
+			if len(previous) == 0 {
+				for _, line := range rsp.Lines {
+					fmt.Println(line)
+				}
+			} else {
+				// A frozen stream can straddle a page boundary. Drain the
+				// bounded history before matching it against the last live tail.
+				pending = append(pending, rsp.Events...)
+			}
+			if rsp.HasMore && rsp.NextCursor <= cursor {
+				return errors.New("non-advancing build cursor")
+			}
+			cursor = rsp.NextCursor
+			if rsp.HasMore {
+				continue
+			}
+			for _, line := range newBuildLogLines(previous, append(pending, rsp.Live...)) {
+				fmt.Println(line)
+			}
+			previous, pending = rsp.Live, nil
+			if !c.Bool("follow") || rsp.Status != "building" {
+				if rsp.Availability != "available" {
+					fmt.Fprintln(os.Stderr, "Build log history:", rsp.Availability)
+				}
+				return nil
+			}
+			time.Sleep(2 * time.Second)
+		}
 	},
 }
 
@@ -1567,6 +1748,30 @@ func printTemplateImageJob(job *types.TemplateImageJobInfo) {
 	if job.ErrorMessage != "" {
 		log.Printf("error: %s\n", job.ErrorMessage)
 	}
+	printBuildDiagnostics(job.Diagnostics)
+}
+
+func printBuildDiagnostics(d *types.BuildDiagnostics) {
+	if d == nil {
+		return
+	}
+	log.Printf("build diagnostics: %s phase=%s last_completed=%s failed_step=%s budget_ms=%d\n", d.Availability, d.Phase, d.LastCompletedStep, d.FailingStep, d.BudgetMS)
+	seen := make(map[string]bool)
+	if d.Cause != "" {
+		log.Println("first diagnostic:", d.Cause)
+		seen[d.Cause] = true
+	}
+	for _, lines := range [][]string{d.Errors, d.Stderr} {
+		for _, line := range lines {
+			if !seen[line] {
+				log.Println(line)
+				seen[line] = true
+			}
+		}
+	}
+	if d.Hint != "" {
+		log.Println("hint:", d.Hint)
+	}
 }
 
 func formatTemplateImageJobWatchPhase(job *types.TemplateImageJobInfo) string {
@@ -1637,6 +1842,9 @@ func formatTemplateImageJobCompletionSummary(job *types.TemplateImageJobInfo) st
 	status := "finished"
 	if job.Status == "READY" {
 		status = "succeeded"
+		if job.TemplateStatus == templatecenter.StatusPartiallyReady {
+			status = "partially ready"
+		}
 	} else if job.Status == "FAILED" {
 		status = "failed"
 	}
@@ -1665,6 +1873,9 @@ func printTemplateImageJobWatchLine(job *types.TemplateImageJobInfo) {
 
 func printTemplateImageJobCompletionSummary(job *types.TemplateImageJobInfo) {
 	log.Print(formatTemplateImageJobCompletionSummary(job) + "\n")
+	if job != nil {
+		printBuildDiagnostics(job.Diagnostics)
+	}
 }
 
 func fetchTemplateBuildStatus(c *cli.Context, buildID string) (*templateBuildStatusResponse, error) {
@@ -1707,6 +1918,7 @@ func printTemplateBuildStatus(rsp *templateBuildStatusResponse) {
 	if rsp.Message != "" {
 		log.Printf("message: %s\n", rsp.Message)
 	}
+	printBuildDiagnostics(rsp.Diagnostics)
 }
 
 func parseExposePortFlags(values []string) ([]int32, error) {
@@ -1770,11 +1982,84 @@ func parseCreateFromImageQos(c *cli.Context) (*qos.Config, error) {
 	return configured, nil
 }
 
+// parseHostAliasFlags accepts hostname:ip, comma-separated names sharing one
+// address, and bracketed IPv6 (name:[2001:db8::1]). Repeated flags for the
+// same IP are merged.
+func parseHostAliasFlags(values []string) ([]*types.HostAlias, error) {
+	if len(values) == 0 {
+		return nil, nil
+	}
+	order := make([]string, 0, len(values))
+	byIP := make(map[string]*types.HostAlias, len(values))
+	for _, value := range values {
+		names, ip, err := splitHostAliasFlag(value)
+		if err != nil {
+			return nil, err
+		}
+		alias, ok := byIP[ip]
+		if !ok {
+			alias = &types.HostAlias{Ip: ip}
+			byIP[ip] = alias
+			order = append(order, ip)
+		}
+		seen := make(map[string]struct{}, len(alias.Hostnames))
+		for _, name := range alias.Hostnames {
+			seen[name] = struct{}{}
+		}
+		for _, name := range names {
+			if _, exists := seen[name]; exists {
+				continue
+			}
+			seen[name] = struct{}{}
+			alias.Hostnames = append(alias.Hostnames, name)
+		}
+	}
+	out := make([]*types.HostAlias, 0, len(order))
+	for _, ip := range order {
+		out = append(out, byIP[ip])
+	}
+	return out, nil
+}
+
+// splitHostAliasFlag only parses the flag syntax. Address and hostname rules
+// belong to CubeMaster, which every client reaches through
+// normalizeTemplateImageRequest; a second copy here could only drift from it.
+func splitHostAliasFlag(value string) ([]string, string, error) {
+	value = strings.TrimSpace(value)
+	var namesPart, ip string
+	if idx := strings.Index(value, ":["); idx >= 0 && strings.HasSuffix(value, "]") {
+		namesPart = value[:idx]
+		ip = value[idx+2 : len(value)-1]
+	} else {
+		idx := strings.LastIndex(value, ":")
+		if idx <= 0 || idx == len(value)-1 {
+			return nil, "", fmt.Errorf("invalid host %q: expected hostname:ip", value)
+		}
+		namesPart = value[:idx]
+		ip = value[idx+1:]
+	}
+	ip = strings.TrimSpace(ip)
+	rawNames := strings.Split(namesPart, ",")
+	names := make([]string, 0, len(rawNames))
+	for _, name := range rawNames {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return nil, "", fmt.Errorf("invalid host %q: expected hostname:ip", value)
+		}
+		names = append(names, name)
+	}
+	if len(names) == 0 {
+		return nil, "", fmt.Errorf("invalid host %q: expected hostname:ip", value)
+	}
+	return names, ip, nil
+}
+
 func parseContainerOverrides(c *cli.Context) (*types.ContainerOverrides, error) {
 	cmds := c.StringSlice("cmd")
 	args := c.StringSlice("arg")
 	rawEnvs := c.StringSlice("env")
 	dnsServers := c.StringSlice("dns")
+	hostFlags := c.StringSlice("host")
 	probePort := c.Int("probe")
 	probeTimeout := c.Duration("probe-timeout")
 	cpuMillicores := c.Int("cpu")
@@ -1783,7 +2068,7 @@ func parseContainerOverrides(c *cli.Context) (*types.ContainerOverrides, error) 
 	kernelCmdline := c.StringSlice("kernel-cmdline-append")
 	user := strings.TrimSpace(c.String("user"))
 
-	if len(cmds) == 0 && len(args) == 0 && len(rawEnvs) == 0 && len(dnsServers) == 0 && probePort == 0 && !c.IsSet("cpu") && !c.IsSet("memory") && !enableInjectEnvd && len(kernelCmdline) == 0 && user == "" {
+	if len(cmds) == 0 && len(args) == 0 && len(rawEnvs) == 0 && len(dnsServers) == 0 && len(hostFlags) == 0 && probePort == 0 && !c.IsSet("cpu") && !c.IsSet("memory") && !enableInjectEnvd && len(kernelCmdline) == 0 && user == "" {
 		return nil, nil
 	}
 
@@ -1812,6 +2097,11 @@ func parseContainerOverrides(c *cli.Context) (*types.ContainerOverrides, error) 
 		}
 		overrides.DnsConfig = &types.DNSConfig{Servers: dnsServers}
 	}
+	hostAliases, err := parseHostAliasFlags(hostFlags)
+	if err != nil {
+		return nil, err
+	}
+	overrides.HostAliases = hostAliases
 	if c.IsSet("cpu") || c.IsSet("memory") {
 		overrides.Resources = &types.Resource{
 			Cpu: fmt.Sprintf("%dm", cpuMillicores),
@@ -1881,10 +2171,4 @@ func parseContainerOverrides(c *cli.Context) (*types.ContainerOverrides, error) 
 		}
 	}
 	return overrides, nil
-}
-
-func warnDeprecatedTemplateBackend(w io.Writer, backend string) {
-	if strings.EqualFold(strings.TrimSpace(backend), "s3") {
-		fmt.Fprintln(w, "WARNING: --backend s3 (CubeS3lvol) is deprecated as of v0.9.0 and scheduled for removal in v1.0.0; migrate to --backend jfs (JuiceFS).")
-	}
 }

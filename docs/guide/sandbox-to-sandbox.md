@@ -164,8 +164,7 @@ sandbox — **no CubeProxy involved**.
   `get_exposed_port_endpoint` / `GET /sandboxes/{id}/exposed-ports/{port}`
   then answer **403**. Enable it at install time:
   - one-click: `CUBE_API_ALLOW_GET_HOST_PORT=true` in `.env`;
-  - Helm: `controlPlane.api.allowGetHostPort: true`;
-  - Tencent Cloud Terraform: `TENCENTCLOUD_CUBE_API_ALLOW_GET_HOST_PORT=true`.
+  - Helm: `controlPlane.api.allowGetHostPort: true`.
 
 > **Not a security boundary.** The switch only controls whether the API
 > returns the `nodeIP:hostPort` address. It does not close the host port:
@@ -193,10 +192,9 @@ instead — host-local traffic does not traverse the from_world/hairpin DNAT
 path. The Go / Node SDKs expose the same method as `GetExposedPortEndpoint`
 / `getExposedPortEndpoint`.
 
-**Node version requirement**: same-node sandbox-to-sandbox access requires a
-hairpin-capable CubeVS (shipped in the same release as this API). Older nodes
-have no same-node access at all (neither hostPort nor tap-direct); upgrade
-the nodes to gain it — no caller-side changes needed.
+**Node version & global egress policy requirements**: same-node sandbox-to-sandbox access requires a hairpin-capable CubeVS (shipped in the same release as this API). Older nodes have no same-node access at all (neither hostPort nor tap-direct); upgrade the nodes to gain it — no caller-side changes needed.
+
+> **Hairpin and [global egress](./network-policy.md#platform-global-egress-policy)**: If global deny enforcement is enabled on the node (`common.global_egress_policy.deny_enabled: true`) and `deny_out` covers the node IP, hairpin access to `nodeIP:hostPort` is blocked regardless of sandbox `allow_out` or `operator_allow_out`. Exclude the node IP from `deny_out` if same-node hairpin access is needed, and use `operator_allow_out` or sandbox `allow_out` to control which sandboxes may reach `<nodeIP>:<hostPort>:tcp`.
 
 HTTP fallback (CubeAPI forwards to CubeMaster):
 

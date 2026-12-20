@@ -8,7 +8,6 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -18,7 +17,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	snapshotv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/snapshot/v1"
-	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -43,14 +41,14 @@ func TestReconcileOncePromotesInProgressOnly(t *testing.T) {
 	requireNoErr(t, db.Create(&models.SnapshotRecord{
 		SnapshotID:   "snap-up",
 		OriginNodeIP: "10.0.0.1",
-		Backend:      constants.SnapshotBackendS3,
+		Backend:      constants.SnapshotBackendJFS,
 		RemoteStatus: constants.RemoteStatusInProgress,
 		Status:       "READY",
 	}).Error)
 	requireNoErr(t, db.Create(&models.SnapshotRecord{
 		SnapshotID:   "snap-ready",
 		OriginNodeIP: "10.0.0.1",
-		Backend:      constants.SnapshotBackendS3,
+		Backend:      constants.SnapshotBackendJFS,
 		RemoteStatus: constants.RemoteStatusReady,
 		Status:       "READY",
 	}).Error)
@@ -58,7 +56,7 @@ func TestReconcileOncePromotesInProgressOnly(t *testing.T) {
 		SnapshotID:   "pause-up",
 		SandboxID:    "sb-1",
 		NodeIP:       "10.0.0.2",
-		Backend:      constants.SnapshotBackendS3,
+		Backend:      constants.SnapshotBackendJFS,
 		RemoteStatus: constants.RemoteStatusInProgress,
 		Status:       "READY",
 	}).Error)
@@ -66,7 +64,7 @@ func TestReconcileOncePromotesInProgressOnly(t *testing.T) {
 		SnapshotID:   "pause-pending",
 		SandboxID:    "sb-2",
 		NodeIP:       "10.0.0.2",
-		Backend:      constants.SnapshotBackendS3,
+		Backend:      constants.SnapshotBackendJFS,
 		RemoteStatus: constants.RemoteStatusPending,
 		Status:       "CREATING",
 	}).Error)
@@ -143,7 +141,7 @@ func TestReconcileOnceLeavesInProgressWhenCubeletNotReady(t *testing.T) {
 	requireNoErr(t, db.Create(&models.SnapshotRecord{
 		SnapshotID:   "snap-wait",
 		OriginNodeIP: "10.0.0.1",
-		Backend:      constants.SnapshotBackendS3,
+		Backend:      constants.SnapshotBackendJFS,
 		RemoteStatus: constants.RemoteStatusInProgress,
 	}).Error)
 	prevQuery := queryStatus
@@ -166,7 +164,7 @@ func TestReconcileOnceDoesNotOverwriteAfterPeerUpdate(t *testing.T) {
 	requireNoErr(t, db.Create(&models.SnapshotRecord{
 		SnapshotID:   "snap-race",
 		OriginNodeIP: "10.0.0.1",
-		Backend:      constants.SnapshotBackendS3,
+		Backend:      constants.SnapshotBackendJFS,
 		RemoteStatus: constants.RemoteStatusInProgress,
 	}).Error)
 	prevQuery := queryStatus
@@ -193,7 +191,7 @@ func TestReconcileOnceSkipsQueryError(t *testing.T) {
 		SnapshotID:   "pause-err",
 		SandboxID:    "sb-err",
 		NodeIP:       "10.0.0.9",
-		Backend:      constants.SnapshotBackendS3,
+		Backend:      constants.SnapshotBackendJFS,
 		RemoteStatus: constants.RemoteStatusInProgress,
 	}).Error)
 	prevQuery := queryStatus
@@ -318,9 +316,9 @@ func TestWatchPauseSettlesWithoutWaitingForTheLoop(t *testing.T) {
 func TestWatchSnapshotStopsOnceSettledElsewhere(t *testing.T) {
 	db := setupReconcilerDB(t)
 	requireNoErr(t, db.Create(&models.SnapshotRecord{
-		SnapshotID:   "snap-s3",
+		SnapshotID:   "snap-jfs",
 		OriginNodeIP: "10.0.0.1",
-		Backend:      constants.SnapshotBackendS3,
+		Backend:      constants.SnapshotBackendJFS,
 		RemoteStatus: constants.RemoteStatusReady,
 		Status:       "READY",
 	}).Error)
@@ -330,72 +328,10 @@ func TestWatchSnapshotStopsOnceSettledElsewhere(t *testing.T) {
 		return &snapshotv1.StatusResponse{State: constants.RemoteStatusFailed}
 	})
 
-	WatchSnapshot(context.Background(), "snap-s3", "", "10.0.0.1", constants.SnapshotBackendS3, `{"rootfs":"r1","memory":"m1"}`, snapshotmode.Full)
+	WatchSnapshot(context.Background(), "snap-jfs", "", "10.0.0.1", constants.SnapshotBackendJFS)
 	time.Sleep(3 * watchRetryGap)
 	if calls.Load() != 1 {
 		t.Fatalf("queries=%d", calls.Load())
 	}
-	waitRemoteStatus(t, db, constants.SnapshotTableName, "snap-s3", constants.RemoteStatusReady)
-}
-
-// The mode guard must work on the first settle pass, not only for rows the
-// periodic reconciler picks up later: a full package that exported no memory
-// must be reported failed the moment Cubelet answers.
-func TestRemotePackageDefect(t *testing.T) {
-	cases := []struct {
-		name   string
-		item   workItem
-		defect string
-	}{
-		{
-			name:   "full package with memory export",
-			item:   workItem{kind: kindSnapshot, mode: snapshotmode.Full, exportUUIDs: `{"rootfs":"r1","memory":"m1","metadata":"c1"}`},
-			defect: "",
-		},
-		{
-			name:   "full package without memory export",
-			item:   workItem{kind: kindSnapshot, mode: snapshotmode.Full, exportUUIDs: `{"rootfs":"r1","metadata":"c1"}`},
-			defect: "full package exported no guest memory",
-		},
-		{
-			name:   "filesystem-only package has no memory by design",
-			item:   workItem{kind: kindSnapshot, mode: snapshotmode.FsOnly, exportUUIDs: `{"rootfs":"r1","metadata":"c1"}`},
-			defect: "",
-		},
-		{
-			name:   "filesystem-only package that exported memory",
-			item:   workItem{kind: kindSnapshot, mode: snapshotmode.FsOnly, exportUUIDs: `{"rootfs":"r1","memory":"m1","metadata":"c1"}`},
-			defect: "filesystem-only package exported guest memory",
-		},
-		{
-			name:   "snapshot package without metadata",
-			item:   workItem{kind: kindSnapshot, mode: snapshotmode.Full, exportUUIDs: `{"rootfs":"r1","memory":"m1"}`},
-			defect: "package exported no metadata, so it cannot be cold booted",
-		},
-		{
-			name:   "unreadable export list",
-			item:   workItem{kind: kindSnapshot, mode: snapshotmode.Full, exportUUIDs: `not-json`},
-			defect: "exported uuids are unreadable",
-		},
-		{
-			name: "pause packages always carry memory",
-			item: workItem{kind: kindPause, exportUUIDs: `{"rootfs":"r1","metadata":"c1"}`},
-		},
-		{
-			name: "row without a recorded export list is not audited",
-			item: workItem{kind: kindSnapshot, mode: snapshotmode.Full},
-		},
-	}
-	for _, tc := range cases {
-		got := remotePackageDefect(tc.item)
-		if tc.defect == "" {
-			if got != "" {
-				t.Fatalf("%s: remotePackageDefect = %q, want no defect", tc.name, got)
-			}
-			continue
-		}
-		if !strings.Contains(got, tc.defect) {
-			t.Fatalf("%s: remotePackageDefect = %q, want it to mention %q", tc.name, got, tc.defect)
-		}
-	}
+	waitRemoteStatus(t, db, constants.SnapshotTableName, "snap-jfs", constants.RemoteStatusReady)
 }

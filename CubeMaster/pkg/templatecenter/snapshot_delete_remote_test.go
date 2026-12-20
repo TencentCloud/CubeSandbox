@@ -59,7 +59,7 @@ func TestDeleteSnapshotAllowsSettledRemoteStates(t *testing.T) {
 func TestDeleteSnapshotRemoteCheckSkipsLocalBackends(t *testing.T) {
 	t.Parallel()
 
-	for _, backend := range []string{"", constants.SnapshotBackendXFS, constants.SnapshotBackendS3} {
+	for _, backend := range []string{"", constants.SnapshotBackendXFS} {
 		rec := &models.SnapshotRecord{Backend: backend, RemoteStatus: constants.RemoteStatusInProgress}
 		require.NoError(t, ensureSnapshotRemoteSettled(rec, "snap-local"), "backend=%q", backend)
 	}
@@ -130,7 +130,6 @@ func TestWaitForCubestorSnapshotRemoteSettledSkipsNonSharedAndCreating(t *testin
 	t.Parallel()
 
 	for _, rec := range []*models.SnapshotRecord{
-		{Backend: constants.SnapshotBackendS3, Status: StatusReady, RemoteStatus: constants.RemoteStatusInProgress},
 		{Backend: constants.SnapshotBackendXFS, Status: StatusReady, RemoteStatus: constants.RemoteStatusInProgress},
 		{Backend: constants.SnapshotBackendCubestor, Status: StatusCreating, RemoteStatus: constants.RemoteStatusInProgress},
 		{Backend: constants.SnapshotBackendCubestor, Status: StatusDeleting, RemoteStatus: constants.RemoteStatusInProgress},

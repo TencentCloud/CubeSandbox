@@ -77,7 +77,7 @@ type CreateCubeSandboxReq struct {
 	DistributionScope []string          `json:"distribution_scope,omitempty"`
 	InstanceType      string            `json:"instance_type,omitempty"`
 	NetworkType       string            `json:"network_type,omitempty"`
-	// Backend is the CoW store (xfs｜s3) for snapshot restore / create-from-snap.
+	// Backend is the CoW store (xfs/jfs/cubestor) for snapshot restore / create-from-snap.
 	// Empty means xfs.
 	Backend string `json:"backend,omitempty"`
 
@@ -86,7 +86,7 @@ type CreateCubeSandboxReq struct {
 	// exposes it (constructCreateReq clears any client value).
 	SnapshotMode string `json:"snapshot_mode,omitempty"`
 
-	// RestartPolicy is Never, OnFailure or Always. Empty means Never.
+	// RestartPolicy is Never, OnFailure or Always. Empty inherits the template policy or defaults to Never.
 	RestartPolicy  string                          `json:"restart_policy,omitempty"`
 	RestartBackoff *cubeboxv1.RestartBackoffConfig `json:"restart_backoff,omitempty"`
 	// LivenessProbe is applied to the first container when that container
@@ -590,6 +590,10 @@ type ListCubeSandboxReq struct {
 
 	Filter       *CubeSandboxFilter `json:"filter,omitempty"`
 	InstanceType string             `json:"instance_type,omitempty"`
+
+	// SkipPauseBindings leaves out Master pause-binding rows synthesized on
+	// top of the Cubelet scan (used by the node deletion live inventory check).
+	SkipPauseBindings bool `json:"-"`
 }
 
 type ListCubeSandboxRes struct {
@@ -611,8 +615,8 @@ type SandboxBriefData struct {
 	TemplateID string `json:"template_id,omitempty"`
 	Backend    string `json:"backend,omitempty"`
 	// PauseSnapshotID / RemoteStatus / PauseStatus come from the Master pause
-	// binding, not from the node. RemoteStatus is the S3 upload state of the
-	// pause snapshot (empty on xfs); cross-node Resume needs "ready".
+	// binding, not from the node. RemoteStatus is the shared-backend upload
+	// state of the pause snapshot (empty on xfs); cross-node Resume needs "ready".
 	// PauseStatus is only worth showing when it is not READY, e.g.
 	// DELETE_FAILED for a package the node could not sweep.
 	PauseSnapshotID string             `json:"pause_snapshot_id,omitempty"`
@@ -775,6 +779,7 @@ type ContainerOverrides struct {
 	WorkingDir      string                    `json:"working_dir,omitempty"`
 	Envs            []*KeyValue               `json:"envs,omitempty"`
 	DnsConfig       *DNSConfig                `json:"dns_config,omitempty"`
+	HostAliases     []*HostAlias              `json:"host_aliases,omitempty"`
 	Resources       *Resource                 `json:"resources,omitempty"`
 	SecurityContext *ContainerSecurityContext `json:"security_context,omitempty"`
 	Probe           *Probe                    `json:"probe,omitempty"`
@@ -833,7 +838,7 @@ type CreateTemplateFromImageReq struct {
 	// (required by Android init).
 	CgroupMode *string `json:"cgroup_mode,omitempty"`
 
-	// Backend is the CoW store (xfs｜s3) for this template and every
+	// Backend is the CoW store (xfs/jfs/cubestor) for this template and every
 	// sandbox / pause-snap / commit snapshot created from it. Empty means xfs.
 	Backend string `json:"backend,omitempty"`
 
@@ -867,7 +872,20 @@ type RootfsArtifactInfo struct {
 	LastError               string `json:"last_error,omitempty"`
 }
 
+type BuildDiagnostics struct {
+	Cause             string   `json:"cause,omitempty"`
+	Phase             string   `json:"phase"`
+	LastCompletedStep string   `json:"lastCompletedStep,omitempty"`
+	FailingStep       string   `json:"failingStep,omitempty"`
+	BudgetMS          int64    `json:"budgetMs,omitempty"`
+	Errors            []string `json:"errors,omitempty"`
+	Stderr            []string `json:"stderr,omitempty"`
+	Hint              string   `json:"hint,omitempty"`
+	Availability      string   `json:"availability"`
+}
+
 type TemplateImageJobInfo struct {
+	Diagnostics             *BuildDiagnostics   `json:"diagnostics,omitempty"`
 	JobID                   string              `json:"job_id,omitempty"`
 	TemplateID              string              `json:"template_id,omitempty"`
 	RequestID               string              `json:"request_id,omitempty"`
@@ -975,7 +993,7 @@ type UpdateRequest struct {
 	Timeout *int `json:"timeout,omitempty"`
 	// Only Connect requests a minimum window; a direct Resume can replace it.
 	MinimumRemaining bool `json:"minimum_remaining,omitempty"`
-	// Backend is the CoW store (xfs｜s3) forwarded to Cubelet as
+	// Backend is the CoW store (xfs/jfs/cubestor) forwarded to Cubelet as
 	// cube.master.storage.backend. Empty means xfs.
 	Backend string `json:"backend,omitempty"`
 	// DistributionScope optionally constrains which compute node IDs or host IPs

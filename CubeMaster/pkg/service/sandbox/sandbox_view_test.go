@@ -118,7 +118,7 @@ func specWithIdentity() *types.CreateCubeSandboxReq {
 		},
 		Annotations: map[string]string{
 			AnnotationHostDirMount:                        `[{"hostPath":"/data/shared/a","mountPath":"/mnt"}]`,
-			constants.CubeAnnotationStorageBackend:        "s3",
+			constants.CubeAnnotationStorageBackend:        "jfs",
 			constants.CubeAnnotationAppSnapshotTemplateID: "tpl-from-annotation",
 		},
 		Containers: []*types.Container{

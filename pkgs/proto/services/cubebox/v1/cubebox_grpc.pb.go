@@ -39,6 +39,7 @@ const (
 	CubeboxMgr_InspectStorageVolumes_FullMethodName     = "/cubelet.services.cubebox.v1.CubeboxMgr/InspectStorageVolumes"
 	CubeboxMgr_CleanupOrphanStorageFiles_FullMethodName = "/cubelet.services.cubebox.v1.CubeboxMgr/CleanupOrphanStorageFiles"
 	CubeboxMgr_GetSandboxEvents_FullMethodName          = "/cubelet.services.cubebox.v1.CubeboxMgr/GetSandboxEvents"
+	CubeboxMgr_GetTemplateBuildLogs_FullMethodName      = "/cubelet.services.cubebox.v1.CubeboxMgr/GetTemplateBuildLogs"
 )
 
 // CubeboxMgrClient is the client API for CubeboxMgr service.
@@ -83,6 +84,8 @@ type CubeboxMgrClient interface {
 	CleanupOrphanStorageFiles(ctx context.Context, in *CleanupOrphanStorageFilesRequest, opts ...grpc.CallOption) (*CleanupOrphanStorageFilesResponse, error)
 	// GetSandboxEvents returns events from the Cubelet owning the sandbox.
 	GetSandboxEvents(ctx context.Context, in *GetSandboxEventsRequest, opts ...grpc.CallOption) (*GetSandboxEventsResponse, error)
+	// Read bounded, redacted output for an existing build attempt.
+	GetTemplateBuildLogs(ctx context.Context, in *GetTemplateBuildLogsRequest, opts ...grpc.CallOption) (*GetTemplateBuildLogsResponse, error)
 }
 
 type cubeboxMgrClient struct {
@@ -253,6 +256,16 @@ func (c *cubeboxMgrClient) GetSandboxEvents(ctx context.Context, in *GetSandboxE
 	return out, nil
 }
 
+func (c *cubeboxMgrClient) GetTemplateBuildLogs(ctx context.Context, in *GetTemplateBuildLogsRequest, opts ...grpc.CallOption) (*GetTemplateBuildLogsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetTemplateBuildLogsResponse)
+	err := c.cc.Invoke(ctx, CubeboxMgr_GetTemplateBuildLogs_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // CubeboxMgrServer is the server API for CubeboxMgr service.
 // All implementations must embed UnimplementedCubeboxMgrServer
 // for forward compatibility.
@@ -295,6 +308,8 @@ type CubeboxMgrServer interface {
 	CleanupOrphanStorageFiles(context.Context, *CleanupOrphanStorageFilesRequest) (*CleanupOrphanStorageFilesResponse, error)
 	// GetSandboxEvents returns events from the Cubelet owning the sandbox.
 	GetSandboxEvents(context.Context, *GetSandboxEventsRequest) (*GetSandboxEventsResponse, error)
+	// Read bounded, redacted output for an existing build attempt.
+	GetTemplateBuildLogs(context.Context, *GetTemplateBuildLogsRequest) (*GetTemplateBuildLogsResponse, error)
 	mustEmbedUnimplementedCubeboxMgrServer()
 }
 
@@ -352,6 +367,9 @@ func (UnimplementedCubeboxMgrServer) CleanupOrphanStorageFiles(context.Context, 
 }
 func (UnimplementedCubeboxMgrServer) GetSandboxEvents(context.Context, *GetSandboxEventsRequest) (*GetSandboxEventsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetSandboxEvents not implemented")
+}
+func (UnimplementedCubeboxMgrServer) GetTemplateBuildLogs(context.Context, *GetTemplateBuildLogsRequest) (*GetTemplateBuildLogsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetTemplateBuildLogs not implemented")
 }
 func (UnimplementedCubeboxMgrServer) mustEmbedUnimplementedCubeboxMgrServer() {}
 func (UnimplementedCubeboxMgrServer) testEmbeddedByValue()                    {}
@@ -662,6 +680,24 @@ func _CubeboxMgr_GetSandboxEvents_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _CubeboxMgr_GetTemplateBuildLogs_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetTemplateBuildLogsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CubeboxMgrServer).GetTemplateBuildLogs(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: CubeboxMgr_GetTemplateBuildLogs_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CubeboxMgrServer).GetTemplateBuildLogs(ctx, req.(*GetTemplateBuildLogsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // CubeboxMgr_ServiceDesc is the grpc.ServiceDesc for CubeboxMgr service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -732,6 +768,10 @@ var CubeboxMgr_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetSandboxEvents",
 			Handler:    _CubeboxMgr_GetSandboxEvents_Handler,
+		},
+		{
+			MethodName: "GetTemplateBuildLogs",
+			Handler:    _CubeboxMgr_GetTemplateBuildLogs_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

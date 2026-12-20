@@ -141,6 +141,19 @@ struct {
 	});
 } allow_out_v3 SEC(".maps");
 
+/* Platform-wide global egress denylist (evaluated per-packet before
+ * sandbox-level allow_out_v3). Any destination matching an IPv4 CIDR here
+ * is rejected immediately regardless of sandbox policy.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
+	__uint(max_entries, MAX_GLOBAL_POLICY_ENTRIES);
+	__type(key, struct lpm_key);
+	__type(value, __u32);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} global_deny_out SEC(".maps");
+
 /* Egress deny list (hash of maps)
  *
  * key:   ifindex of the TAP device

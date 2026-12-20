@@ -57,17 +57,17 @@ type RestoreCompatResult struct {
 }
 
 // EvaluateSnapshotRestoreCompat judges whether snapshotID (created on its origin
-// node A) can be restored on targetNode B. The v1 policy requires strict
-// equality of only two dimensions — cpuid_hash and host_kernel_release — plus an
-// absolute kvm_module_taint security gate. The richer facts (cpu_vendor /
-// cpu_model / host_kernel_fingerprint / kvm_api_version / kvm_module_fingerprint)
-// and the guest component versions are still reported, but only as informational
-// (non-required) dimensions so they do not block restore yet; they exist for
-// debugging and a future, tighter policy.
+// node A) can be restored on targetNode B. Required dimensions are cpuid_hash,
+// host_kernel_release (waived when both sides share a machine type),
+// machine_type (when the source resolves one), and the target kvm_module_taint
+// gate. The richer facts (cpu_vendor / cpu_model / host_kernel_fingerprint /
+// kvm_api_version / kvm_module_fingerprint) and guest component versions are
+// reported as informational only.
 //
-// The origin fingerprint is the one frozen into the snapshot at create time, so
-// the judgment is immune to later host drift on A. When either side lacks usable
-// data the result is Compatible=false with a Reason set.
+// Origin host facts are frozen at snapshot create time; the source machine type
+// prefers a non-empty live node label and otherwise falls back to the frozen
+// value. When either side lacks usable host facts the result is Compatible=false
+// with a Reason set.
 func EvaluateSnapshotRestoreCompat(ctx context.Context, snapshotID, targetNode string) (*RestoreCompatResult, error) {
 	snapshotID = strings.TrimSpace(snapshotID)
 	targetNode = strings.TrimSpace(targetNode)
@@ -109,10 +109,12 @@ func EvaluateSnapshotRestoreCompat(ctx context.Context, snapshotID, targetNode s
 		targetVersions = nil
 	}
 
+	originMT := nodemeta.ResolveSourceMachineType(info.OriginNodeID, info.OriginNodeIP, info.OriginMachineType)
+	targetMT := nodemeta.NodeMachineType(targetNode, "")
 	dims := hostFactDimensionsFor(
 		origin, target,
-		nodemeta.NodeMachineType(info.OriginNodeID, info.OriginNodeIP),
-		nodemeta.NodeMachineType(targetNode, ""),
+		effectiveOriginMachineTypeForTarget(info.OriginNodeID, targetNode, originMT, targetMT),
+		targetMT,
 		!fsOnly,
 	)
 	dims = append(dims, buildGuestDimensions(originGuestImage, originAgent, targetVersions)...)
@@ -173,6 +175,19 @@ func parseFrozenHostFacts(raw string) *nodemeta.HostFacts {
 // facts are collected and reported but demoted to informational so boot-param
 // drift, rolling kvm.ko upgrades and marketing model strings do not split the
 // node pool. The kvm_module_taint gate stays required — see below.
+// effectiveOriginMachineTypeForTarget avoids reporting a snapshot's own
+// unbound origin node as incompatible with itself: restoreplace.Decide accepts
+// the origin, and comparing the frozen label against the origin's cleared label
+// would otherwise fail machine_type.
+func effectiveOriginMachineTypeForTarget(originNodeID, targetNodeID, originMT, targetMT string) string {
+	originNodeID = strings.TrimSpace(originNodeID)
+	targetNodeID = strings.TrimSpace(targetNodeID)
+	if strings.TrimSpace(targetMT) == "" && originNodeID != "" && originNodeID == targetNodeID {
+		return ""
+	}
+	return originMT
+}
+
 // hostFactDimensionsFor is the single place that decides how the HostFacts
 // dimensions are assembled for a label-aware comparison, so the single-node
 // and aggregate previews cannot drift apart, and both mirror restoreplace's
@@ -421,7 +436,8 @@ func ListCompatibleNodesForSnapshot(ctx context.Context, snapshotID string, incl
 		origin = &nodemeta.HostFacts{}
 	}
 	nodes, err := listCompatibleNodesForMode(ctx, origin, includeAll, !fsOnly,
-		nodemeta.NodeMachineType(info.OriginNodeID, info.OriginNodeIP))
+		nodemeta.ResolveSourceMachineType(info.OriginNodeID, info.OriginNodeIP, info.OriginMachineType),
+		info.OriginNodeID)
 	if err != nil {
 		return nil, err
 	}
@@ -466,7 +482,7 @@ func ListCompatibleNodesForFactors(ctx context.Context, factors *nodemeta.HostFa
 func listCompatibleNodes(ctx context.Context, origin *nodemeta.HostFacts, includeAll bool) ([]CompatibleNode, error) {
 	// No origin node id here, so no machine-type label can be resolved; the
 	// strict HostFacts policy is the only correct answer.
-	return listCompatibleNodesForMode(ctx, origin, includeAll, true, "")
+	return listCompatibleNodesForMode(ctx, origin, includeAll, true, "", "")
 }
 
 // listCompatibleNodesForMode applies the shared judgment with an explicit
@@ -478,7 +494,7 @@ func listCompatibleNodesForMode(
 	ctx context.Context,
 	origin *nodemeta.HostFacts,
 	includeAll, hostFactsRequired bool,
-	originMachineType string,
+	originMachineType, originNodeID string,
 ) ([]CompatibleNode, error) {
 	// With a machine type the kernel release is no longer a selection key, so
 	// the query must not pre-filter on it: otherwise same-machine-type peers on
@@ -498,7 +514,10 @@ func listCompatibleNodesForMode(
 		if c == nil || c.HostFacts == nil {
 			continue
 		}
-		dims := hostFactDimensionsFor(origin, c.HostFacts, originMachineType, candidateMachineTypeOf(c), hostFactsRequired)
+		targetMT := candidateMachineTypeOf(c)
+		dims := hostFactDimensionsFor(origin, c.HostFacts,
+			effectiveOriginMachineTypeForTarget(originNodeID, c.NodeID, originMachineType, targetMT),
+			targetMT, hostFactsRequired)
 		compatible := allRequiredDimensionsMatch(dims)
 		if !compatible && !includeAll {
 			continue

@@ -6,7 +6,6 @@
 package ret
 
 import (
-	"errors"
 	"fmt"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
@@ -70,10 +69,9 @@ func FromError(err error) (s *Status, ok bool) {
 	if err == nil {
 		return nil, true
 	}
-	var se interface {
+	if se, ok := err.(interface {
 		GRPCStatus() *Status
-	}
-	if errors.As(err, &se) {
+	}); ok {
 		return se.GRPCStatus(), true
 	}
 	return New(errorcode.ErrorCode_Unknown, err.Error()), false

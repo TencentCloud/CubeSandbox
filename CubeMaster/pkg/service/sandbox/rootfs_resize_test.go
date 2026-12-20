@@ -55,12 +55,12 @@ func TestParseRootfsSizeValidation(t *testing.T) {
 	require.ErrorContains(t, err, "exceeds maximum supported size (1Pi)")
 }
 
-func TestApplyRootfsResizeScaleUpIdempotentAndRejectsShrinkOrS3(t *testing.T) {
+func TestApplyRootfsResizeScaleUpIdempotentAndRejectsShrink(t *testing.T) {
 	base := sampleRootfsReq("2Gi")
 	req := sampleRootfsReq("2Gi")
 	req.RootfsSize = "4Gi"
 
-	err := ApplyRootfsResize(base, req, req.RootfsSize, 2<<30, constants.SnapshotBackendXFS)
+	err := ApplyRootfsResize(base, req, req.RootfsSize, 2<<30)
 	require.NoError(t, err)
 	require.Empty(t, req.RootfsSize)
 	require.Equal(t, "4Gi", req.Volumes[0].VolumeSource.EmptyDir.SizeLimit)
@@ -71,7 +71,7 @@ func TestApplyRootfsResizeScaleUpIdempotentAndRejectsShrinkOrS3(t *testing.T) {
 
 	// 512Mi-aligned non-GiB target (e.g. 2560Mi) is accepted.
 	mibStepReq := sampleRootfsReq("2Gi")
-	err = ApplyRootfsResize(base, mibStepReq, "2560Mi", 2<<30, constants.SnapshotBackendXFS)
+	err = ApplyRootfsResize(base, mibStepReq, "2560Mi", 2<<30)
 	require.NoError(t, err)
 	require.Equal(t, "2560Mi", mibStepReq.Volumes[0].VolumeSource.EmptyDir.SizeLimit)
 	require.Equal(t, "3", mibStepReq.Annotations[constants.CubeAnnotationsSystemDiskSize])
@@ -79,40 +79,35 @@ func TestApplyRootfsResizeScaleUpIdempotentAndRejectsShrinkOrS3(t *testing.T) {
 	// Unaligned targets (not a multiple of 512Mi, e.g. 2049Mi, 2100Mi, 2097664Ki, decimal 4G) are rejected.
 	for _, unaligned := range []string{"2049Mi", "2100Mi", "2097664Ki", "4G", "2147484160"} {
 		badReq := sampleRootfsReq("2Gi")
-		err = ApplyRootfsResize(base, badReq, unaligned, 2<<30, constants.SnapshotBackendXFS)
+		err = ApplyRootfsResize(base, badReq, unaligned, 2<<30)
 		require.ErrorContains(t, err, "multiple of 512Mi", "expected step error for %q", unaligned)
 	}
 
 	// Equal size is an idempotent no-op (even if baseline itself is not 512Mi-aligned).
 	sameReq := sampleRootfsReq("2Gi")
 	sameReq.RootfsSize = "2Gi"
-	err = ApplyRootfsResize(base, sameReq, sameReq.RootfsSize, 2<<30, constants.SnapshotBackendS3)
+	err = ApplyRootfsResize(base, sameReq, sameReq.RootfsSize, 2<<30)
 	require.NoError(t, err)
 	require.Empty(t, sameReq.RootfsSize)
 
 	decimalBase := sampleRootfsReq("2G")
 	decimalSameReq := sampleRootfsReq("2G")
-	err = ApplyRootfsResize(decimalBase, decimalSameReq, "2G", 0, constants.SnapshotBackendXFS)
+	err = ApplyRootfsResize(decimalBase, decimalSameReq, "2G", 0)
 	require.NoError(t, err)
 
 	// Shrink is rejected.
 	shrinkReq := sampleRootfsReq("2Gi")
-	err = ApplyRootfsResize(base, shrinkReq, "1Gi", 2<<30, constants.SnapshotBackendXFS)
+	err = ApplyRootfsResize(base, shrinkReq, "1Gi", 2<<30)
 	require.ErrorContains(t, err, "must be >= baseline")
 
 	// Cubestor backend is supported on growth.
 	cubeReq := sampleRootfsReq("2Gi")
-	err = ApplyRootfsResize(base, cubeReq, "4Gi", 2<<30, constants.SnapshotBackendCubestor)
+	err = ApplyRootfsResize(base, cubeReq, "4Gi", 2<<30)
 	require.NoError(t, err)
 	require.Equal(t, "4Gi", cubeReq.Volumes[0].VolumeSource.EmptyDir.SizeLimit)
 
-	// S3 backend is rejected on growth.
-	s3Req := sampleRootfsReq("2Gi")
-	err = ApplyRootfsResize(base, s3Req, "4Gi", 2<<30, constants.SnapshotBackendS3)
-	require.ErrorContains(t, err, "s3")
-
 	// Missing baseline metadata is rejected instead of defaulting to 0.
-	err = ApplyRootfsResize(&types.CreateCubeSandboxReq{}, &types.CreateCubeSandboxReq{}, "4Gi", 0, constants.SnapshotBackendXFS)
+	err = ApplyRootfsResize(&types.CreateCubeSandboxReq{}, &types.CreateCubeSandboxReq{}, "4Gi", 0)
 	require.ErrorContains(t, err, "baseline rootfs size metadata is missing")
 }
 
@@ -130,17 +125,17 @@ func TestResolveRootfsResizePlanWithoutBaselineRejectsSubGiBShrink(t *testing.T)
 	// Without baseline metadata, a 1Gi snapshot must reject requests < 1Gi
 	// rather than clamping them to the 1Gi backend minimum as a no-op.
 	for _, smaller := range []string{"1Mi", "512Mi", "100"} {
-		_, err := ResolveRootfsResizePlan(&types.CreateCubeSandboxReq{}, smaller, 1<<30, constants.SnapshotBackendXFS)
+		_, err := ResolveRootfsResizePlan(&types.CreateCubeSandboxReq{}, smaller, 1<<30)
 		require.ErrorContains(t, err, "must be >= snapshot rootfs size", "expected shrink error for %q", smaller)
 	}
 
 	// Exact match against 1Gi snapshot without baseline remains an idempotent no-op.
-	plan, err := ResolveRootfsResizePlan(&types.CreateCubeSandboxReq{}, "1Gi", 1<<30, constants.SnapshotBackendXFS)
+	plan, err := ResolveRootfsResizePlan(&types.CreateCubeSandboxReq{}, "1Gi", 1<<30)
 	require.NoError(t, err)
 	require.False(t, plan.NeedsResize())
 
 	// Scale-up above 1Gi snapshot without baseline succeeds.
-	plan, err = ResolveRootfsResizePlan(&types.CreateCubeSandboxReq{}, "2Gi", 1<<30, constants.SnapshotBackendXFS)
+	plan, err = ResolveRootfsResizePlan(&types.CreateCubeSandboxReq{}, "2Gi", 1<<30)
 	require.NoError(t, err)
 	require.True(t, plan.NeedsResize())
 }
@@ -183,7 +178,7 @@ func TestRootfsResizePrefersRootfsVolumeAndSkipsPluginAndExtraEmptyDirs(t *testi
 		Volumes:     append([]*types.Volume(nil), base.Volumes...),
 		Annotations: map[string]string{AnnotationPluginVolumeSources: base.Annotations[AnnotationPluginVolumeSources]},
 	}
-	plan, err := ResolveRootfsResizePlan(base, "4Gi", 2<<30, constants.SnapshotBackendXFS)
+	plan, err := ResolveRootfsResizePlan(base, "4Gi", 2<<30)
 	require.NoError(t, err)
 	require.True(t, plan.NeedsResize())
 	plan.ApplyTo(req)
@@ -202,28 +197,28 @@ func TestResolveRootfsResizePlanNormalizesLegacyGiBRoundedSnapshotBaseline(t *te
 	base.Annotations[constants.CubeAnnotationsSystemDiskSize] = "3"
 
 	// Passing the documented equal baseline ("2560Mi") must be an idempotent no-op.
-	plan, err := ResolveRootfsResizePlan(base, "2560Mi", 3<<30, constants.SnapshotBackendXFS)
+	plan, err := ResolveRootfsResizePlan(base, "2560Mi", 3<<30)
 	require.NoError(t, err)
 	require.False(t, plan.NeedsResize())
 
 	// Shrinking below the 2560Mi baseline is still rejected.
-	_, err = ResolveRootfsResizePlan(base, "2Gi", 3<<30, constants.SnapshotBackendXFS)
+	_, err = ResolveRootfsResizePlan(base, "2Gi", 3<<30)
 	require.ErrorContains(t, err, "must be >=")
 
 	// Scaling up above 2560Mi (to 3Gi or 4Gi) succeeds.
-	plan, err = ResolveRootfsResizePlan(base, "3Gi", 3<<30, constants.SnapshotBackendXFS)
+	plan, err = ResolveRootfsResizePlan(base, "3Gi", 3<<30)
 	require.NoError(t, err)
 	require.True(t, plan.NeedsResize())
 
-	plan, err = ResolveRootfsResizePlan(base, "4Gi", 3<<30, constants.SnapshotBackendXFS)
+	plan, err = ResolveRootfsResizePlan(base, "4Gi", 3<<30)
 	require.NoError(t, err)
 	require.True(t, plan.NeedsResize())
 
 	// Genuine larger snapshot volume (e.g. stale 2Gi metadata with an actual 4Gi
 	// snapshot volume) is NOT normalized away and still rejects shrinking.
 	base2Gi := sampleRootfsReq("2Gi")
-	_, err = ResolveRootfsResizePlan(base2Gi, "2Gi", 4<<30, constants.SnapshotBackendXFS)
+	_, err = ResolveRootfsResizePlan(base2Gi, "2Gi", 4<<30)
 	require.ErrorContains(t, err, "must be >= snapshot rootfs size")
-	_, err = ResolveRootfsResizePlan(base2Gi, "3Gi", 4<<30, constants.SnapshotBackendXFS)
+	_, err = ResolveRootfsResizePlan(base2Gi, "3Gi", 4<<30)
 	require.ErrorContains(t, err, "must be >= snapshot rootfs size")
 }

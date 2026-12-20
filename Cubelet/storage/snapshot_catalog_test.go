@@ -18,12 +18,12 @@ import (
 // cleared them).
 func TestSnapshotCatalogNamespacesAreIsolated(t *testing.T) {
 	xfsRoot := t.TempDir()
-	s3Root := t.TempDir()
+	cubestorRoot := t.TempDir()
 	SetSnapshotCatalogRootsFor(cow.BackendXFS, xfsRoot)
-	SetSnapshotCatalogRootsFor(cow.BackendS3, s3Root)
+	SetSnapshotCatalogRootsFor(cow.BackendCubestor, cubestorRoot)
 	t.Cleanup(func() {
 		SetSnapshotCatalogRootsFor(cow.BackendXFS)
-		SetSnapshotCatalogRootsFor(cow.BackendS3)
+		SetSnapshotCatalogRootsFor(cow.BackendCubestor)
 	})
 
 	xfsEntry := &SnapshotCatalogEntry{
@@ -32,70 +32,70 @@ func TestSnapshotCatalogNamespacesAreIsolated(t *testing.T) {
 		RootfsVol:    "xfs-rootfs",
 		MemoryVol:    "xfs-mem",
 	}
-	s3Entry := &SnapshotCatalogEntry{
-		SnapshotID:   "snap-s3",
-		SnapshotPath: filepath.Join(s3Root, "snap-s3"),
-		RootfsVol:    "s3-rootfs",
-		MemoryVol:    "s3-mem",
+	cubestorEntry := &SnapshotCatalogEntry{
+		SnapshotID:   "snap-cubestor",
+		SnapshotPath: filepath.Join(cubestorRoot, "snap-cubestor"),
+		RootfsVol:    "cubestor-rootfs",
+		MemoryVol:    "cubestor-mem",
 	}
 	if err := WriteSnapshotCatalogFor(cow.BackendXFS, xfsEntry); err != nil {
 		t.Fatal(err)
 	}
-	if err := WriteSnapshotCatalogFor(cow.BackendS3, s3Entry); err != nil {
+	if err := WriteSnapshotCatalogFor(cow.BackendCubestor, cubestorEntry); err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err := GetLocalSnapshotFor(context.Background(), cow.BackendXFS, "snap-s3"); err == nil {
-		t.Fatal("xfs namespace must not see s3 catalog")
+	if _, err := GetLocalSnapshotFor(context.Background(), cow.BackendXFS, "snap-cubestor"); err == nil {
+		t.Fatal("xfs namespace must not see cubestor catalog")
 	}
-	if _, err := GetLocalSnapshotFor(context.Background(), cow.BackendS3, "snap-xfs"); err == nil {
-		t.Fatal("s3 namespace must not see xfs catalog")
+	if _, err := GetLocalSnapshotFor(context.Background(), cow.BackendCubestor, "snap-xfs"); err == nil {
+		t.Fatal("cubestor namespace must not see xfs catalog")
 	}
-	got, err := GetLocalSnapshotFor(context.Background(), cow.BackendS3, "snap-s3")
+	got, err := GetLocalSnapshotFor(context.Background(), cow.BackendCubestor, "snap-cubestor")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.RootfsVol != "s3-rootfs" {
-		t.Fatalf("s3 catalog rootfs=%q", got.RootfsVol)
+	if got.RootfsVol != "cubestor-rootfs" {
+		t.Fatalf("cubestor catalog rootfs=%q", got.RootfsVol)
 	}
-	if got.Backend != cow.BackendS3 {
-		t.Fatalf("s3 catalog backend=%q, want s3", got.Backend)
+	if got.Backend != cow.BackendCubestor {
+		t.Fatalf("cubestor catalog backend=%q, want cubestor", got.Backend)
 	}
 }
 
-func TestS3CatalogLivesUnderMetadata(t *testing.T) {
-	s3Root := t.TempDir()
-	SetSnapshotCatalogRootsFor(cow.BackendS3, s3Root)
+func TestCubestorCatalogLivesUnderMetadata(t *testing.T) {
+	cubestorRoot := t.TempDir()
+	SetSnapshotCatalogRootsFor(cow.BackendCubestor, cubestorRoot)
 	t.Cleanup(func() {
-		SetSnapshotCatalogRootsFor(cow.BackendS3)
+		SetSnapshotCatalogRootsFor(cow.BackendCubestor)
 	})
 
-	home := filepath.Join(s3Root, "snap-s3")
-	if err := WriteSnapshotCatalogFor(cow.BackendS3, &SnapshotCatalogEntry{
-		SnapshotID:   "snap-s3",
+	home := filepath.Join(cubestorRoot, "snap-cubestor")
+	if err := WriteSnapshotCatalogFor(cow.BackendCubestor, &SnapshotCatalogEntry{
+		SnapshotID:   "snap-cubestor",
 		SnapshotPath: home,
-		RootfsVol:    "s3-rootfs",
-		MemoryVol:    "s3-mem",
+		RootfsVol:    "cubestor-rootfs",
+		MemoryVol:    "cubestor-mem",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	catalogPath := filepath.Join(home, S3SnapshotMetadataDir, snapshotCatalogFileName)
+	catalogPath := filepath.Join(home, SnapshotMetadataDir, snapshotCatalogFileName)
 	if _, err := os.Stat(catalogPath); err != nil {
 		t.Fatalf("expected catalog at %s: %v", catalogPath, err)
 	}
 	if _, err := os.Stat(filepath.Join(home, snapshotCatalogFileName)); err == nil {
-		t.Fatal("s3 catalog must not sit at snapshot home root")
+		t.Fatal("cubestor catalog must not sit at snapshot home root")
 	}
 
-	SetSnapshotCatalogRootsFor(cow.BackendS3, s3Root)
-	got, err := GetLocalSnapshotFor(context.Background(), cow.BackendS3, "snap-s3")
+	SetSnapshotCatalogRootsFor(cow.BackendCubestor, cubestorRoot)
+	got, err := GetLocalSnapshotFor(context.Background(), cow.BackendCubestor, "snap-cubestor")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got.SnapshotPath != home {
 		t.Fatalf("snapshot_path=%q want %q", got.SnapshotPath, home)
 	}
-	if got.MetaDir != filepath.Join(home, S3SnapshotMetadataDir) {
+	if got.MetaDir != filepath.Join(home, SnapshotMetadataDir) {
 		t.Fatalf("meta_dir=%q", got.MetaDir)
 	}
 }

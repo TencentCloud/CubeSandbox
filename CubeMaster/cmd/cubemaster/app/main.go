@@ -32,6 +32,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/server"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/httpservice/cube"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/createoperation"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/task"
@@ -179,6 +180,9 @@ func coreInit(ctx context.Context, cfg *config.Config) error {
 	if err := initDatabaseSchema(ctx, cfg); err != nil {
 		return fmt.Errorf("dao migrate: %w", err)
 	}
+	if err := checkRemovedS3BackendRows(ctx, dao.Default()); err != nil {
+		return fmt.Errorf("removed CubeS3lvol backend rows: %w", err)
+	}
 	go pruneCreateOperations(ctx)
 
 	// Launch the scheduled tombstone purger (issue #973): hard-purges
@@ -256,12 +260,6 @@ func coreInit(ctx context.Context, cfg *config.Config) error {
 	return nil
 }
 
-// initDatabaseSchema opens the canonical dao handle and runs every
-// pending migration. The cluster-wide GET_LOCK held by the driver's
-// SessionLocker serialises this across CubeMaster instances starting up
-// in parallel, so it is safe to invoke unconditionally from every
-// process; whoever loses the lock race blocks until the winner is done,
-// then sees the schema is already at HEAD and returns immediately.
 func pruneCreateOperations(ctx context.Context) {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
@@ -280,6 +278,12 @@ func pruneCreateOperations(ctx context.Context) {
 	}
 }
 
+// initDatabaseSchema opens the canonical dao handle and runs every
+// pending migration. The cluster-wide GET_LOCK held by the driver's
+// SessionLocker serialises this across CubeMaster instances starting up
+// in parallel, so it is safe to invoke unconditionally from every
+// process; whoever loses the lock race blocks until the winner is done,
+// then sees the schema is already at HEAD and returns immediately.
 func initDatabaseSchema(ctx context.Context, cfg *config.Config) error {
 	// Migrations put every table in the one configured database; build the
 	// dao config through the shared helper so both dao.Open identities match.
@@ -415,6 +419,7 @@ func (a *App) startWebhooks(ctx context.Context, cfg *config.Config) {
 		sandbox.SetWebhookPublisher(a.WebhookPublisher())
 		task.SetWebhookPublisher(a.WebhookPublisher())
 		templatecenter.SetWebhookPublisher(a.WebhookPublisher())
+		cube.SetVolumeWebhookPublisher(a.WebhookPublisher())
 		if err != nil {
 			CubeLog.Warnf("webhooks disabled: invalid startup configuration; values redacted")
 		}

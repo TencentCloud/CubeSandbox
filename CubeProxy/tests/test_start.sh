@@ -696,7 +696,6 @@ test_cube_proxy_start_metrics_include_does_not_modify_nginx_conf() {
   local metrics_inc="${TMP_DIR}/metrics_server.inc"
 
   printf 'include metrics_server.inc;\n' > "${nginx_conf}"
-  CUBE_PROXY_NGINX_CONF_PATH="${nginx_conf}" \
   CUBE_PROXY_METRICS_INCLUDE_PATH="${metrics_inc}" \
   CUBE_PROXY_METRICS_ENABLE='1' \
   CUBE_PROXY_METRICS_LISTEN='127.0.0.1:18082' \
@@ -721,6 +720,115 @@ test_master_wake_env
 
 # Exercise exact argv, idempotence, counter parsing, and stale-rule handling;
 # these shell functions replace both firewall binaries, including for failures.
+
+test_cube_proxy_start_console_logs_renders_stdout_targets() {
+  local main_inc="${TMP_DIR}/log_main.inc"
+  local http_inc="${TMP_DIR}/log_http.inc"
+
+  CUBE_PROXY_LOG_MAIN_INCLUDE_PATH="${main_inc}" \
+  CUBE_PROXY_LOG_HTTP_INCLUDE_PATH="${http_inc}" \
+  CUBE_PROXY_LOG_CONSOLE='true' \
+    bash -c '
+      set -euo pipefail
+      source "'"${CUBE_PROXY_START_SH}"'"
+      render_log_includes
+    '
+
+  assert_contains "${main_inc}" 'error_log /dev/stderr notice;'
+  assert_contains "${http_inc}" 'access_log /dev/stdout access;'
+}
+
+test_cube_proxy_start_console_logs_disabled_renders_file_targets() {
+  local main_inc="${TMP_DIR}/log_main-file.inc"
+  local http_inc="${TMP_DIR}/log_http-file.inc"
+
+  CUBE_PROXY_LOG_MAIN_INCLUDE_PATH="${main_inc}" \
+  CUBE_PROXY_LOG_HTTP_INCLUDE_PATH="${http_inc}" \
+  CUBE_PROXY_LOG_CONSOLE='false' \
+    bash -c '
+      set -euo pipefail
+      source "'"${CUBE_PROXY_START_SH}"'"
+      render_log_includes
+    '
+
+  assert_contains "${main_inc}" 'error_log /data/log/cube-proxy/error.log notice;'
+  assert_contains "${http_inc}" 'access_log /data/log/cube-proxy/access.log access;'
+}
+
+test_cube_proxy_start_console_logs_idempotent_and_toggle_back() {
+  local main_inc="${TMP_DIR}/log_main-toggle.inc"
+  local http_inc="${TMP_DIR}/log_http-toggle.inc"
+  local run
+
+  run() {
+    CUBE_PROXY_LOG_MAIN_INCLUDE_PATH="${main_inc}" \
+    CUBE_PROXY_LOG_HTTP_INCLUDE_PATH="${http_inc}" \
+    CUBE_PROXY_LOG_CONSOLE="$1" \
+      bash -c '
+        set -euo pipefail
+        source "'"${CUBE_PROXY_START_SH}"'"
+        render_log_includes
+      '
+  }
+
+  run 'true'
+  run 'true'
+  assert_contains "${main_inc}" 'error_log /dev/stderr notice;'
+  assert_contains "${http_inc}" 'access_log /dev/stdout access;'
+
+  run 'false'
+  assert_contains "${main_inc}" 'error_log /data/log/cube-proxy/error.log notice;'
+  assert_contains "${http_inc}" 'access_log /data/log/cube-proxy/access.log access;'
+}
+
+test_cube_proxy_start_console_logs_truthy_values() {
+  local value
+  for value in 1 on TRUE Yes; do
+    local main_inc="${TMP_DIR}/log_main-${value}.inc"
+    local http_inc="${TMP_DIR}/log_http-${value}.inc"
+    CUBE_PROXY_LOG_MAIN_INCLUDE_PATH="${main_inc}" \
+    CUBE_PROXY_LOG_HTTP_INCLUDE_PATH="${http_inc}" \
+    CUBE_PROXY_LOG_CONSOLE="${value}" \
+      bash -c '
+        set -euo pipefail
+        source "'"${CUBE_PROXY_START_SH}"'"
+        render_log_includes
+      '
+    assert_contains "${main_inc}" 'error_log /dev/stderr notice;'
+    assert_contains "${http_inc}" 'access_log /dev/stdout access;'
+  done
+}
+
+test_cube_proxy_start_rotate_script_skips_console_mode() {
+  local log_dir="${TMP_DIR}/rotate-console"
+  local stub_bin="${TMP_DIR}/rotate-stub-bin"
+  local kill_marker="${TMP_DIR}/rotate-kill-called"
+
+  mkdir -p "${log_dir}" "${stub_bin}"
+  printf 'x\n' > "${log_dir}/access.log"
+  printf 'x\n' > "${log_dir}/error.log"
+
+  cat > "${stub_bin}/du" <<'EOF'
+#!/bin/sh
+echo 600000
+EOF
+  cat > "${stub_bin}/kill" <<EOF
+#!/bin/sh
+touch "${kill_marker}"
+EOF
+  chmod +x "${stub_bin}/du" "${stub_bin}/kill"
+
+  PATH="${stub_bin}:${PATH}" \
+  CUBE_PROXY_LOG_DIR="${log_dir}" \
+  CUBE_PROXY_LOG_CONSOLE='true' \
+    bash "${CUBE_PROXY_DIR}/rotate_nginx_log.sh"
+
+  [[ -f "${log_dir}/access.log" && ! -e "${log_dir}/access.log."* ]] \
+    || fail "console mode should not rotate nginx log files"
+  [[ ! -e "${kill_marker}" ]] \
+    || fail "console mode should not signal nginx for log rotation"
+}
+
 test_cube_proxy_start_discover_resolver_addresses
 test_cube_proxy_start_build_resolver_include
 test_cube_proxy_start_prepare_resolver_include_for_hostname
@@ -746,5 +854,10 @@ test_cube_proxy_start_metrics_disabled_emits_no_server_block
 test_cube_proxy_start_render_metrics_include_replaces_previous_value
 test_cube_proxy_start_rejects_invalid_metrics_listen
 test_cube_proxy_start_metrics_include_does_not_modify_nginx_conf
+test_cube_proxy_start_console_logs_renders_stdout_targets
+test_cube_proxy_start_console_logs_disabled_renders_file_targets
+test_cube_proxy_start_console_logs_idempotent_and_toggle_back
+test_cube_proxy_start_console_logs_truthy_values
+test_cube_proxy_start_rotate_script_skips_console_mode
 
-echo "CubeProxy resolver tests OK"
+echo "CubeProxy start.sh tests OK"

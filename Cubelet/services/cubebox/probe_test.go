@@ -29,6 +29,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
+	"google.golang.org/grpc/metadata"
 	"k8s.io/utils/pointer"
 )
 
@@ -1203,4 +1204,79 @@ func TestProbeConcurrentMixed(t *testing.T) {
 	assert.GreaterOrEqual(t, successRate, 0.8, "混合并发探测成功率应该大于等于80%%")
 	t.Logf("混合并发探测测试完成: 总数=%d, 成功=%d, 失败=%d, 成功率=%.2f%%",
 		concurrentCount, successCount, failCount, successRate*100)
+}
+
+func TestDoProbeIncludesExitCodeOnContainerExit(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	assert.NoError(t, err)
+	port := l.Addr().(*net.TCPAddr).Port
+	l.Close()
+
+	exitCh := make(chan containerd.ExitStatus, 1)
+	exitCh <- *containerd.NewExitStatus(127, time.Now(), nil)
+
+	cnt := &cubebox.ContainerConfig{
+		Probe: &cubebox.Probe{
+			TimeoutMs:        5000,
+			PeriodMs:         50,
+			SuccessThreshold: 1,
+			FailureThreshold: 100,
+			ProbeHandler: &cubebox.ProbeHandler{
+				TcpSocket: &cubebox.TCPSocketAction{Port: int32(port)},
+			},
+		},
+	}
+	ci := &cubeboxstore.Container{
+		IP:     "127.0.0.1",
+		ExitCh: exitCh,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	ctx = context.WithValue(ctx, workflow.KCreateContext, &workflow.CreateContext{})
+
+	retErr := (&local{}).doProbe(ctx, cnt, ci)
+	assert.Error(t, retErr)
+	assert.True(t, ret.IsErrorCode(retErr, errorcode.ErrorCode_PortBindingFailed))
+	assert.Contains(t, retErr.Error(), "exit code 127")
+}
+
+func TestDoProbeIncludesTargetAndLastErrorOnOuterTimeout(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	assert.NoError(t, err)
+	port := l.Addr().(*net.TCPAddr).Port
+	l.Close()
+
+	cnt := &cubebox.ContainerConfig{
+		Probe: &cubebox.Probe{
+			TimeoutMs:        5000,
+			PeriodMs:         5,
+			ProbeTimeoutMs:   50,
+			SuccessThreshold: 1,
+			FailureThreshold: 10000,
+			ProbeHandler: &cubebox.ProbeHandler{
+				TcpSocket: &cubebox.TCPSocketAction{Port: int32(port)},
+			},
+		},
+	}
+	ci := &cubeboxstore.Container{
+		IP:     "127.0.0.1",
+		ExitCh: make(chan containerd.ExitStatus),
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	ctx = context.WithValue(ctx, workflow.KCreateContext, &workflow.CreateContext{})
+
+	retErr := (&local{}).doProbe(ctx, cnt, ci)
+	assert.Error(t, retErr)
+	assert.True(t, ret.IsErrorCode(retErr, errorcode.ErrorCode_PortBindingFailed))
+	assert.Contains(t, retErr.Error(), fmt.Sprintf("tcp 127.0.0.1:%d", port))
+	assert.Contains(t, retErr.Error(), "connection refused")
+}
+
+func TestIncomingBuildJobID(t *testing.T) {
+	assert.Equal(t, "", incomingBuildJobID(context.Background()))
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(buildJobIDMetadataKey, "  job-123  "))
+	assert.Equal(t, "job-123", incomingBuildJobID(ctx))
 }

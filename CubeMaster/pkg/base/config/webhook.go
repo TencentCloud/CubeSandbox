@@ -14,6 +14,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"gopkg.in/yaml.v3"
 )
 
@@ -77,6 +78,14 @@ func (c WebhookConf) MarshalJSON() ([]byte, error) {
 
 var ErrWebhookConfig = errors.New("webhooks disabled: invalid configuration (values redacted)")
 
+// webhookEventNames is the closed set of event names a subscription may select,
+// shared with pkg/webhook through pkg/base/constants so the two cannot drift.
+var webhookEventNames = constants.WebhookEventCategories
+
+// maxWebhookEventsPerSubscription bounds one subscription's event list at the
+// number of supported events, so subscribing to every one of them stays valid.
+var maxWebhookEventsPerSubscription = len(webhookEventNames)
+
 func (c WebhookConf) Validate() error {
 	s := c.Store
 	if c.Invalid || c.IngressCapacity < 1 || c.IngressCapacity > 4096 || c.Workers < 1 || c.Workers > 32 || c.MaxAttempts < 1 || c.MaxAttempts > 1000 ||
@@ -91,7 +100,7 @@ func (c WebhookConf) Validate() error {
 	}
 	seen := map[string]bool{}
 	for _, sub := range c.Subscriptions {
-		if strings.TrimSpace(sub.ID) == "" || len(sub.ID) > 1024 || !utf8.ValidString(sub.ID) || strings.IndexFunc(sub.ID, unicode.IsControl) >= 0 || seen[sub.ID] || len(sub.Events) == 0 || len(sub.Events) > 6 {
+		if strings.TrimSpace(sub.ID) == "" || len(sub.ID) > 1024 || !utf8.ValidString(sub.ID) || strings.IndexFunc(sub.ID, unicode.IsControl) >= 0 || seen[sub.ID] || len(sub.Events) == 0 || len(sub.Events) > maxWebhookEventsPerSubscription {
 			return ErrWebhookConfig
 		}
 		seen[sub.ID] = true
@@ -100,12 +109,7 @@ func (c WebhookConf) Validate() error {
 		}
 		events := map[string]bool{}
 		for _, e := range sub.Events {
-			switch e {
-			case "sandbox.lifecycle.created", "sandbox.lifecycle.killed", "sandbox.lifecycle.paused", "sandbox.lifecycle.resumed", "sandbox.lifecycle.updated", "sandbox.lifecycle.checkpointed":
-			default:
-				return ErrWebhookConfig
-			}
-			if events[e] {
+			if _, ok := webhookEventNames[e]; !ok || events[e] {
 				return ErrWebhookConfig
 			}
 			events[e] = true

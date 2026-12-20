@@ -24,6 +24,10 @@ import (
 // failing on the (artifact_id, node_id) primary key. nodeID is required (it is
 // part of the primary key); calls with an empty nodeID are ignored.
 func upsertArtifactNodePlacement(ctx context.Context, artifactID, nodeID, nodeIP, instanceType string) error {
+	return upsertArtifactNodePlacementTx(store.db.WithContext(ctx), artifactID, nodeID, nodeIP, instanceType)
+}
+
+func upsertArtifactNodePlacementTx(tx *gorm.DB, artifactID, nodeID, nodeIP, instanceType string) error {
 	artifactID = strings.TrimSpace(artifactID)
 	nodeID = strings.TrimSpace(nodeID)
 	if artifactID == "" || nodeID == "" {
@@ -36,7 +40,7 @@ func upsertArtifactNodePlacement(ctx context.Context, artifactID, nodeID, nodeIP
 		InstanceType: strings.TrimSpace(instanceType),
 		CreatedAt:    time.Now().Unix(),
 	}
-	return store.db.WithContext(ctx).Table(constants.ArtifactNodePlacementTableName).
+	return tx.Table(constants.ArtifactNodePlacementTableName).
 		Clauses(clause.OnConflict{
 			Columns: []clause.Column{{Name: "artifact_id"}, {Name: "node_id"}},
 			// deferred_at resets: a re-distribution makes the row live again.
@@ -100,10 +104,38 @@ const (
 	// placement-table backfill for replica rows that only carried an IP.
 	legacyPlacementNodeIDPrefix = "ip:"
 
+	// cubestorSharedPlacementNodeID is the sentinel placement row for a
+	// cluster-shared Cubestor ext4 image volume (img-<artifactID>). Keeping a
+	// deferred_at=0 row blocks TC's CLEANUP_PENDING backstop while sandboxes
+	// still use the volume; deferring it (deferred_at>0) when no Cubestor node
+	// is online lets S3 reclaim proceed while deferred GC retries later.
+	cubestorSharedPlacementNodeID = "cubestor:shared"
+
 	// placementAbsenceGrace is how long a node must stay absent before cleanup
 	// is deferred; equals the async-operation timeout (> one GC period/RPC).
 	placementAbsenceGrace = snapshotOperationTimeout
 )
+
+func isCubestorSharedPlacement(p *models.ArtifactNodePlacement) bool {
+	return p != nil && p.NodeID == cubestorSharedPlacementNodeID
+}
+
+func ensureDeferredCubestorPlacementTx(tx *gorm.DB, artifactID, instanceType string, now int64) error {
+	artifactID = strings.TrimSpace(artifactID)
+	if artifactID == "" {
+		return nil
+	}
+	row := &models.ArtifactNodePlacement{
+		ArtifactID:   artifactID,
+		NodeID:       cubestorSharedPlacementNodeID,
+		InstanceType: strings.TrimSpace(instanceType),
+		CreatedAt:    now,
+		DeferredAt:   now,
+	}
+	return tx.Table(constants.ArtifactNodePlacementTableName).
+		Clauses(clause.OnConflict{DoNothing: true}).
+		Create(row).Error
+}
 
 // nodeUnreachableLongEnough reports nodes absent from the view or from which no
 // heartbeat has reached CubeOps for the full grace period.
@@ -138,16 +170,17 @@ func listDeferredArtifactNodePlacements(ctx context.Context, limit int) ([]model
 	if len(nodeIDs) == 0 {
 		return nil, nil
 	}
+	queryNodeIDs := append(append([]string(nil), nodeIDs...), cubestorSharedPlacementNodeID)
 	deferredScanCursor.mu.Lock()
 	afterArtifact, afterNode := deferredScanCursor.artifactID, deferredScanCursor.nodeID
 	deferredScanCursor.mu.Unlock()
 
-	rows, err := listDeferredPageAfter(ctx, nodeIDs, afterArtifact, afterNode, limit)
+	rows, err := listDeferredPageAfter(ctx, queryNodeIDs, afterArtifact, afterNode, limit)
 	if err != nil {
 		return nil, err
 	}
 	if len(rows) == 0 && afterArtifact != "" {
-		if rows, err = listDeferredPageAfter(ctx, nodeIDs, "", "", limit); err != nil {
+		if rows, err = listDeferredPageAfter(ctx, queryNodeIDs, "", "", limit); err != nil {
 			return nil, err
 		}
 	}
@@ -215,6 +248,23 @@ func reconcileDeferredArtifactPlacements(ctx context.Context) {
 	logger := log.G(ctx).WithFields(map[string]any{"component": "artifact_gc"})
 	for i := range rows {
 		p := &rows[i]
+		if isCubestorSharedPlacement(p) {
+			if live, err := artifactRowIsLive(ctx, p.ArtifactID); err != nil {
+				logger.Warnf("deferred placement cleanup: liveness check failed, skipping: artifact=%s node=%s err=%v", p.ArtifactID, p.NodeID, err)
+				continue
+			} else if live {
+				continue // resurrected by a rebuild: do not touch its volume
+			}
+			if cleanupCubestorSharedImage(ctx, p.ArtifactID, p.InstanceType) != cubestorCleanupDone {
+				continue
+			}
+			if err := deleteDeferredArtifactNodePlacement(ctx, p.ArtifactID, p.NodeID); err != nil {
+				logger.Warnf("deferred placement cleanup: row delete failed: artifact=%s node=%s err=%v", p.ArtifactID, p.NodeID, err)
+				continue
+			}
+			logger.Infof("deferred placement cleanup converged: artifact=%s node=%s", p.ArtifactID, p.NodeID)
+			continue
+		}
 		cached, ok := localcache.GetNode(p.NodeID)
 		if !ok || cached == nil || cached.HostIP() == "" {
 			continue

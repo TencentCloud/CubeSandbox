@@ -207,9 +207,11 @@ func Trace(trace *RequestTrace) {
 		fields["CostTime"] = cost
 
 		if traceStd.writer != nil {
-			traceStd.WithFields(fields).Errorf("")
+			entry := traceStd.WithFields(fields)
+			entry.writefWithoutLevelFilter(entry.ctx, INFO, "", nil)
 		} else {
-			std.WithFields(fields).Errorf("")
+			entry := std.WithFields(fields)
+			entry.writefWithoutLevelFilter(entry.ctx, INFO, "", nil)
 		}
 	}
 }

@@ -98,6 +98,11 @@ func TestSetSyncDestroyFailurePreservesDeleteAutoResumeBusinessCodes(t *testing.
 		msg  string
 	}{
 		{
+			name: "resume rollback pending",
+			code: errorcode.MasterCode(cubeleterrorcode.ErrorCode_ResumeRollbackPending),
+			msg:  "previous resume rollback is in progress; retry after 2 seconds",
+		},
+		{
 			name: "capacity admission conflict",
 			code: errorcode.ErrorCode_Conflict,
 			msg:  "resume rejected by paused_resource_release_ratio policy: node capacity is unavailable",
@@ -151,23 +156,23 @@ func TestStampDestroyStorageBackendFromSpec(t *testing.T) {
 	defer patches.Reset()
 	patches.ApplyFunc(sandboxspec.Get, func(_ context.Context, sandboxID string) (*types.CreateCubeSandboxReq, error) {
 		assert.Equal(t, "sb-s3", sandboxID)
-		return &types.CreateCubeSandboxReq{Backend: constants.SnapshotBackendS3}, nil
+		return &types.CreateCubeSandboxReq{Backend: constants.SnapshotBackendJFS}, nil
 	})
 
 	req := &cubebox.DestroyCubeSandboxRequest{SandboxID: "sb-s3"}
 	stampDestroyStorageBackend(context.Background(), "sb-s3", req)
-	assert.Equal(t, constants.SnapshotBackendS3, req.Annotations[constants.CubeAnnotationStorageBackend])
+	assert.Equal(t, constants.SnapshotBackendJFS, req.Annotations[constants.CubeAnnotationStorageBackend])
 }
 
 func TestStampDestroyStorageBackendKeepsExistingAnnotation(t *testing.T) {
 	req := &cubebox.DestroyCubeSandboxRequest{
 		SandboxID: "sb-s3",
 		Annotations: map[string]string{
-			constants.CubeAnnotationStorageBackend: constants.SnapshotBackendS3,
+			constants.CubeAnnotationStorageBackend: constants.SnapshotBackendJFS,
 		},
 	}
 	stampDestroyStorageBackend(context.Background(), "sb-s3", req)
-	assert.Equal(t, constants.SnapshotBackendS3, req.Annotations[constants.CubeAnnotationStorageBackend])
+	assert.Equal(t, constants.SnapshotBackendJFS, req.Annotations[constants.CubeAnnotationStorageBackend])
 }
 
 // TestCallCubeletReResolvesMovedRouteInsideLock covers a delete that resolved
@@ -274,8 +279,9 @@ func TestCallCubeletKeepsRouteWhenRemnantFails(t *testing.T) {
 	patches.ApplyFunc(pausesnap.TryDeletePausedWithRecord, func(context.Context, string, string, string, *pausesnap.Record) (bool, error) {
 		return true, nil
 	})
+	var remnantErr error
 	patches.ApplyFunc(pausesnap.DestroyCrossNodeRemnant, func(context.Context, *cubebox.DestroyCubeSandboxRequest, *pausesnap.Record, string, string) error {
-		return errors.New("remnant failed")
+		return remnantErr
 	})
 	patches.ApplyFunc(localcache.GetSandboxProxyMap, func(context.Context, string) (*basetypes.SandboxProxyMap, bool) {
 		return &basetypes.SandboxProxyMap{SandboxID: id, HostID: "node-b", HostIP: "10.0.0.8"}, true
@@ -299,8 +305,22 @@ func TestCallCubeletKeepsRouteWhenRemnantFails(t *testing.T) {
 		return nil
 	})
 
-	err := callCubelet(context.Background(), "node-a", "10.0.0.1:9999",
-		&cubebox.DestroyCubeSandboxRequest{SandboxID: id})
-	require.ErrorContains(t, err, "remnant cleanup failed")
-	assert.Zero(t, proxyDeletes, "a failed remnant must keep the route for retry")
+	for _, tc := range []struct {
+		name string
+		err  error
+		want errorcode.ErrorCode
+	}{
+		{"internal", errors.New("remnant failed"), errorcode.ErrorCode_MasterInternalError},
+		{"rollback", ret.Err(errorcode.MasterCode(cubeleterrorcode.ErrorCode_ResumeRollbackPending), "cleanup pending"), errorcode.MasterCode(cubeleterrorcode.ErrorCode_ResumeRollbackPending)},
+		{"lifecycle", ret.Err(errorcode.MasterCode(cubeleterrorcode.ErrorCode_TaskStateInvalid), "lifecycle busy"), errorcode.MasterCode(cubeleterrorcode.ErrorCode_TaskStateInvalid)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			remnantErr = tc.err
+			err := callCubelet(context.Background(), "node-a", "10.0.0.1:9999", &cubebox.DestroyCubeSandboxRequest{SandboxID: id})
+			st, ok := ret.FromError(err)
+			require.True(t, ok)
+			require.Equal(t, tc.want, st.Code())
+			assert.Zero(t, proxyDeletes, "a failed remnant must keep the route for retry")
+		})
+	}
 }

@@ -83,7 +83,7 @@ func resolveRedoAffectedNodes(templateID, instanceType, backend string, needsFul
 	if len(targets) == 0 {
 		return nil, false
 	}
-	targetVariants := make(map[string]struct{}, len(targets))
+	targetGroups := make(map[string]struct{}, len(targets))
 	seenNodeIDs := make(map[string]struct{}, len(targets))
 	affected := make([]*node.Node, 0, len(targets))
 	appendUnique := func(n *node.Node) {
@@ -96,23 +96,21 @@ func resolveRedoAffectedNodes(templateID, instanceType, backend string, needsFul
 		affected = append(affected, n)
 	}
 	for _, target := range targets {
-		variantID, ok := jfsNodeVariantID(templateID, target)
+		group, ok := sharedBuildGroup(target)
 		if !ok {
 			return nil, false
 		}
-		targetVariants[variantID] = struct{}{}
+		targetGroups[group] = struct{}{}
 		appendUnique(target)
 	}
-	// Only peers sharing a target's JFS variant can read/execute the same
-	// shared rootfs files; candidates without HostFacts have no computable
-	// variant ID and cannot host that variant. (Target nodes themselves fail
-	// closed above if any lacks HostFacts.)
+	// Include every peer that could restore a package built by this group,
+	// even when the peer has already upgraded its kernel.
 	for _, candidate := range healthyTemplateNodes(instanceType) {
-		variantID, ok := jfsNodeVariantID(templateID, candidate)
+		group, ok := sharedRestoreGroup(candidate)
 		if !ok {
 			continue
 		}
-		if _, match := targetVariants[variantID]; !match {
+		if _, match := targetGroups[group]; !match {
 			continue
 		}
 		appendUnique(candidate)
@@ -246,42 +244,7 @@ func replicaNeedsRedo(replica models.TemplateReplica) bool {
 	return replica.Status != ReplicaStatusReady || replica.CleanupRequired
 }
 
-func failedRedoScope(replicas []models.TemplateReplica) []string {
-	failedScope := make([]string, 0, len(replicas))
-	for _, replica := range replicas {
-		if !replicaNeedsRedo(replica) {
-			continue
-		}
-		if replica.NodeID != "" {
-			failedScope = append(failedScope, replica.NodeID)
-			continue
-		}
-		if replica.NodeIP != "" {
-			failedScope = append(failedScope, replica.NodeIP)
-		}
-	}
-	return failedScope
-}
-
-func jfsRedoVariantIDs(templateID string, targets []*node.Node) []string {
-	variantIDs := make([]string, 0, len(targets))
-	seen := make(map[string]struct{}, len(targets))
-	for _, target := range targets {
-		variantID, ok := jfsNodeVariantID(templateID, target)
-		if !ok {
-			continue
-		}
-		if _, exists := seen[variantID]; exists {
-			continue
-		}
-		seen[variantID] = struct{}{}
-		variantIDs = append(variantIDs, variantID)
-	}
-	return variantIDs
-}
-
-func markJFSRedoReplicaRowsUnavailable(ctx context.Context, templateID string, targets []*node.Node) error {
-	variantIDs := jfsRedoVariantIDs(templateID, targets)
+func markJFSRedoReplicaRowsUnavailable(ctx context.Context, templateID string, variantIDs []string) error {
 	if len(variantIDs) == 0 {
 		return nil
 	}
@@ -294,8 +257,7 @@ func markJFSRedoReplicaRowsUnavailable(ctx context.Context, templateID string, t
 		}).Error
 }
 
-func deleteJFSRedoReplicaRows(ctx context.Context, templateID string, targets []*node.Node) error {
-	variantIDs := jfsRedoVariantIDs(templateID, targets)
+func deleteJFSRedoReplicaRows(ctx context.Context, templateID string, variantIDs []string) error {
 	if len(variantIDs) == 0 {
 		return nil
 	}
@@ -304,23 +266,76 @@ func deleteJFSRedoReplicaRows(ctx context.Context, templateID string, targets []
 		Delete(&models.TemplateReplica{}).Error
 }
 
+// A node can change machine type while a sandbox still uses the old package.
+// Before deleting a physical ID, include healthy peers with a matching or
+// unknown CPU even if their current labels would prevent a new restore.
+func checkSharedRedoConsumers(ctx context.Context, templateID, instanceType string, targets []*node.Node, ids []string) error {
+	cpus := make(map[string]bool)
+	for _, n := range targets {
+		if _, ok := sharedBuildGroup(n); !ok {
+			return ensureRedoTemplateNotInUse(ctx, templateID, instanceType, "", true, nil)
+		}
+		cpus[strings.TrimSpace(n.HostFacts.CPUIDHash)] = true
+	}
+	consumers := append([]*node.Node(nil), targets...)
+	for _, n := range healthyTemplateNodes(instanceType) {
+		if n == nil {
+			continue
+		}
+		var cpu string
+		if n.HostFacts != nil {
+			cpu = strings.TrimSpace(n.HostFacts.CPUIDHash)
+		}
+		if cpu == "" || cpus[cpu] {
+			consumers = append(consumers, n)
+		}
+	}
+	selected := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		selected[id] = true
+	}
+	inUse, err := templatePackagesInUseOnNodes(ctx, templateID, instanceType, consumers, selected)
+	if err != nil {
+		return fmt.Errorf("check shared template consumers before redo: %w", err)
+	}
+	if inUse {
+		return ErrTemplateInUse
+	}
+	return nil
+}
+
 func prepareRedoTemplateReplicas(ctx context.Context, templateID, instanceType string, existingReplicas []models.TemplateReplica, targets []*node.Node, backend string) error {
-	if err := ensureRedoTemplateNotInUse(ctx, templateID, instanceType, backend, false, targets); err != nil {
+	backend = pinnedCleanupBackend(backend)
+	shared := constants.IsSharedRemoteBackend(backend)
+	var locators []templateCleanupLocator
+	var clusterWide bool
+	if shared {
+		locators, clusterWide = planSharedRedoCleanup(templateID, existingReplicas, targets)
+	}
+	ids := make([]string, 0, len(locators))
+	for _, l := range locators {
+		ids = append(ids, l.TemplateVariantID)
+	}
+	if len(ids) > 0 && !clusterWide {
+		if err := checkSharedRedoConsumers(ctx, templateID, instanceType, targets, ids); err != nil {
+			return err
+		}
+	} else if err := ensureRedoTemplateNotInUse(ctx, templateID, instanceType, backend, clusterWide, targets); err != nil {
 		return err
 	}
-	backend = pinnedCleanupBackend(backend)
-	if constants.IsSharedRemoteBackend(backend) {
-		if err := markJFSRedoReplicaRowsUnavailable(ctx, templateID, targets); err != nil {
+	if shared {
+		if err := markJFSRedoReplicaRowsUnavailable(ctx, templateID, ids); err != nil {
 			return fmt.Errorf("mark old %s template variant replicas unavailable before redo: %w", backend, err)
 		}
+		// Reuse one plan for the DB and physical cleanup. A label update during
+		// cleanup must never change the set of rows being deleted.
+		if err := cleanupSharedRedoLocators(ctx, templateID, existingReplicas, locators, backend); err != nil {
+			return fmt.Errorf("cleanup shared template replicas before redo: %w", err)
+		}
+		return deleteJFSRedoReplicaRows(ctx, templateID, ids)
 	}
 	if err := cleanupTemplateReplicasOnNodes(ctx, templateID, existingReplicas, targets, backend); err != nil {
 		return fmt.Errorf("cleanup template replicas before redo snapshot: %w", err)
-	}
-	if constants.IsSharedRemoteBackend(backend) {
-		if err := deleteJFSRedoReplicaRows(ctx, templateID, targets); err != nil {
-			return fmt.Errorf("delete old %s template variant replicas before redo: %w", backend, err)
-		}
 	}
 	return nil
 }
@@ -387,35 +402,80 @@ func resolveRedoTargets(instanceType string, req *types.RedoTemplateFromImageReq
 	if !req.FailedOnly {
 		return targets, nil
 	}
-	failedScope := failedRedoScope(replicas)
-	if len(failedScope) == 0 {
-		return nil, ErrNoFailedTemplateReplicas
-	}
-	failedSet := make(map[string]struct{}, len(failedScope))
-	failedVariants := make(map[string]struct{}, len(replicas))
-	for _, replica := range replicas {
-		if replicaNeedsRedo(replica) {
-			if variantID := strings.TrimSpace(replica.TemplateVariantID); variantID != "" {
-				failedVariants[variantID] = struct{}{}
-			}
-		}
-	}
-	for _, item := range failedScope {
-		if strings.TrimSpace(item) == "" {
+	// A shared package belongs to its build group, not to whatever
+	// machine type happens to be assigned to its former builder now.
+	// If no live target still belongs to that original group (e.g. an unbound
+	// node upgraded its kernel, origin facts are corrupt, or the only node in
+	// that group was rebound), fall back to the failed row's node only when
+	// that node's current compatibility group does not already have a healthy
+	// READY package — failed-only redo must never tear down an unrelated healthy group.
+	legacy := hasLegacyVariants(replicas)
+	readyKeys := make(map[restoreKey]bool)
+	for i := range replicas {
+		r := &replicas[i]
+		if replicaNeedsRedo(*r) || r.TemplateVariantID == "" {
 			continue
 		}
-		failedSet[item] = struct{}{}
+		if key, _, ok := replicaRestoreKey(req.TemplateID, r); ok {
+			readyKeys[key] = true
+		}
+	}
+	targetHasReadyGroup := func(r *models.TemplateReplica) bool {
+		if len(readyKeys) == 0 {
+			return false
+		}
+		for _, target := range targets {
+			if target == nil {
+				continue
+			}
+			if (r.NodeID != "" && target.ID() == r.NodeID) || (r.NodeID == "" && r.NodeIP != "" && target.HostIP() == r.NodeIP) {
+				group, ok := sharedBuildGroup(target)
+				if !ok {
+					return false
+				}
+				for _, tk := range targetRestoreKeys(req.TemplateID, target, group, legacy) {
+					if readyKeys[tk] {
+						return true
+					}
+				}
+				return false
+			}
+		}
+		return false
+	}
+
+	failedSet := make(map[string]struct{})
+	index := indexRestoreTargets(req.TemplateID, targets, legacy)
+	for i := range replicas {
+		r := &replicas[i]
+		if !replicaNeedsRedo(*r) {
+			continue
+		}
+		if r.TemplateVariantID == "" {
+			addFailedReplicaNode(failedSet, r)
+			continue
+		}
+		key, _, ok := replicaRestoreKey(req.TemplateID, r)
+		if ok {
+			if nodes, exists := index[key]; exists {
+				for _, n := range nodes {
+					failedSet[n.ID()] = struct{}{}
+				}
+				index[key] = nil
+				continue
+			}
+			if groupHasLiveNode(req.TemplateID, key, instanceType, legacy) {
+				continue
+			}
+		}
+		if !targetHasReadyGroup(r) {
+			addFailedReplicaNode(failedSet, r)
+		}
 	}
 	filtered := make([]*node.Node, 0, len(targets))
 	for _, target := range targets {
 		if target == nil {
 			continue
-		}
-		if variantID, ok := jfsNodeVariantID(req.TemplateID, target); ok {
-			if _, failed := failedVariants[variantID]; failed {
-				filtered = append(filtered, target)
-				continue
-			}
 		}
 		if _, ok := failedSet[target.ID()]; ok {
 			filtered = append(filtered, target)
@@ -429,6 +489,14 @@ func resolveRedoTargets(instanceType string, req *types.RedoTemplateFromImageReq
 		return nil, ErrNoFailedTemplateReplicas
 	}
 	return filtered, nil
+}
+
+func addFailedReplicaNode(failedSet map[string]struct{}, r *models.TemplateReplica) {
+	if r.NodeID != "" {
+		failedSet[r.NodeID] = struct{}{}
+	} else if r.NodeIP != "" {
+		failedSet[r.NodeIP] = struct{}{}
+	}
 }
 
 // rootfsArtifactReusableForRedo reports whether a redo may skip the rebuild and
@@ -482,13 +550,20 @@ func artifactStatusReusableForRedo(status string) bool {
 // artifact-reuse path also needs to serialize against last-owner-cleanup.
 var artifactBuildLocks sync.Map // map[string]*sync.Mutex
 
+// failRedoTemplateImageJob persists the terminal FAILED state of a redo job and,
+// through failTemplateImageJob, publishes template.lifecycle.build.failed once
+// the write lands. A redistribution-only redo runs inside this process instead
+// of being forwarded, but it announces its own build.started (see
+// runRedoTemplateImageJob), so its failures are not the orphan event they would
+// be if only forwarded builds could start.
 func failRedoTemplateImageJob(ctx context.Context, jobID, phase, message string) {
-	_ = updateTemplateImageJob(ctx, jobID, map[string]any{
-		"status":        JobStatusFailed,
+	if _, err := failTemplateImageJob(ctx, jobID, map[string]any{
 		"phase":         phase,
 		"progress":      100,
 		"error_message": message,
-	})
+	}); err != nil {
+		log.G(ctx).Errorf("redo job terminal write fail: job_id=%s err=%v", jobID, err)
+	}
 }
 
 // prepareRootfsArtifactForRedoBuild removes leftovers from an interrupted
@@ -529,19 +604,43 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 		"job_id":      jobID,
 		"template_id": req.TemplateID,
 	})
+	def, defErr := GetDefinition(ctx, req.TemplateID)
+	if defErr == nil && isCommittedTemplateDefinition(def) {
+		runRedoCommitTemplateJob(ctx, jobID, req, def)
+		return
+	}
+	if defErr != nil && !errors.Is(defErr, ErrTemplateNotFound) && !errors.Is(defErr, ErrTemplateStoreNotInitialized) {
+		logger.Errorf("lookup template definition for redo fail: %v", defErr)
+		failRedoTemplateImageJob(ctx, jobID, JobPhaseDistributing, fmt.Sprintf("load template definition fail: %v", defErr))
+		return
+	}
 	jobRecord, err := getTemplateImageJobRecordByID(ctx, jobID)
 	if err != nil {
 		logger.Errorf("lookup redo job fail: %v", err)
 		return
 	}
-	if err := updateTemplateImageJob(ctx, jobID, map[string]any{
-		"status":   JobStatusRunning,
+	// The start transition is conditional on the job not having ended yet: a
+	// force delete may have already moved the row to FAILED (and closed its
+	// pair with build.failed) while this goroutine was starting up.
+	started, err := transitionTemplateImageJob(ctx, jobID, JobStatusRunning, map[string]any{
 		"phase":    jobRecord.ResumePhase,
 		"progress": 5,
-	}); err != nil {
+	})
+	if err != nil {
 		logger.Errorf("update redo job start fail: %v", err)
 		return
 	}
+	if !started {
+		logger.Warnf("redo job is already terminal, skipping run: job_id=%s status=%s", jobID, jobRecord.Status)
+		return
+	}
+	// From the subscriber's side this redo is a build: it produces a new
+	// distribution of the same template under the same build id. Announcing the
+	// start here is what lets every failure below publish build.failed with a
+	// start to pair with; the forwarded path announces at forward time instead.
+	// The announcement is recorded on the row, so a resumed job that comes back
+	// through this function does not announce the same start twice.
+	PublishTemplateBuildStartedForJob(ctx, jobID)
 	sourceReq, err := unmarshalTemplateImageJobRequest(jobRecord.RequestJSON)
 	if err != nil {
 		failRedoTemplateImageJob(ctx, jobID, jobRecord.ResumePhase, err.Error())
@@ -686,8 +785,22 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 		failRedoTemplateImageJob(ctx, jobID, resumePhase, fmt.Sprintf("generated template request id mismatch: got %q, want %q", generatedTemplateID, req.TemplateID))
 		return
 	}
+	// Preserve legacy pre-upgrade Cubestor templates (built with per-node local
+	// ext4 files) across redo so snapshots stay consistent with the persisted
+	// TemplateDefinition.
+	if hasSharedImageVolume(generatedReq) {
+		if existingDef, defErr := GetDefinition(ctx, req.TemplateID); defErr == nil && existingDef != nil &&
+			!requestJSONUsesSharedImageVolume(existingDef.RequestJSON) {
+			for _, c := range generatedReq.Containers {
+				if c != nil && c.Image != nil && c.Image.Annotations != nil {
+					delete(c.Image.Annotations, constants.CubeAnnotationRootfsImageVolume)
+				}
+			}
+		}
+	}
 
 	readyTargets := targets
+	directURLStamped := false
 	if resumePhase == JobPhaseDistributing {
 		if err := ensureRedoTemplateNotInUse(ctx, req.TemplateID, generatedReq.InstanceType, storageBackendFromCreate(generatedReq), false, targets); err != nil {
 			failRedoTemplateImageJob(ctx, jobID, JobPhaseDistributing, err.Error())
@@ -698,7 +811,8 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 			return
 		}
 		distributedTargets, expected, ready, failed, distErr := distributeRootfsArtifact(ctx, &workingReq, generatedReq, artifact, req.TemplateID, jobID)
-		if err := updateTemplateImageJob(ctx, jobID, map[string]any{
+		directURLStamped = true
+		if updated, err := transitionTemplateImageJob(ctx, jobID, JobStatusRunning, map[string]any{
 			"phase":               JobPhaseSnapshotting,
 			"progress":            80,
 			"expected_node_count": expected,
@@ -708,14 +822,12 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 			"error_message":       errorString(distErr),
 		}); err != nil {
 			logger.Errorf("update redo distribution status fail: %v", err)
+		} else if !updated {
+			logger.Warnf("redo job is already terminal, distribution status update skipped: job_id=%s", jobID)
 		}
 		if expected > 0 && ready == 0 {
-			_ = updateTemplateImageJob(ctx, jobID, map[string]any{
-				"status":        JobStatusFailed,
-				"phase":         JobPhaseDistributing,
-				"progress":      100,
-				"error_message": fmt.Sprintf("artifact redistribution failed on all %d nodes: %v", expected, distErr),
-			})
+			failRedoTemplateImageJob(ctx, jobID, JobPhaseDistributing,
+				fmt.Sprintf("artifact redistribution failed on all %d nodes: %v", expected, distErr))
 			return
 		}
 		readyTargets = distributedTargets
@@ -738,17 +850,20 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 		failRedoTemplateImageJob(ctx, jobID, resumePhase, err.Error())
 		return
 	}
-	if _, err := createTemplateReplicasOnNodes(ctx, req.TemplateID, generatedReq, readyTargets, replicaRunOptions{
+	if !directURLStamped && hasSharedImageVolume(generatedReq) {
+		if err := markArtifactCubestorSharedImage(ctx, artifact, generatedReq.InstanceType); err != nil {
+			failRedoTemplateImageJob(ctx, jobID, JobPhaseSnapshotting, err.Error())
+			return
+		}
+		stampCubestorDirectDownloadURL(ctx, generatedReq, artifact)
+	}
+	replicas, snapshotErr := createTemplateReplicasOnNodes(ctx, req.TemplateID, generatedReq, readyTargets, replicaRunOptions{
+		TrackBuild: true,
 		ArtifactID: artifact.ArtifactID,
 		JobID:      jobID,
-	}); err != nil {
-		_ = updateTemplateImageJob(ctx, jobID, map[string]any{
-			"status":          JobStatusFailed,
-			"phase":           JobPhaseSnapshotting,
-			"progress":        100,
-			"template_status": StatusFailed,
-			"error_message":   err.Error(),
-		})
+	})
+	if snapshotErr != nil {
+		failRedoAfterReplicas(ctx, jobID, replicas, "PersistReplica", snapshotErr.Error(), nil)
 		return
 	}
 	// refreshTemplateReplicaSummary claims the alias *before* publishing the
@@ -756,45 +871,78 @@ func runRedoTemplateImageJob(ctx context.Context, jobID string, req *types.RedoT
 	// resolve the alias (closes the redo/claim publish-ordering race).
 	claimWarning, err := refreshTemplateReplicaSummary(ctx, req.TemplateID, jobID)
 	if err != nil {
-		_ = updateTemplateImageJob(ctx, jobID, map[string]any{
-			"status":          JobStatusFailed,
-			"phase":           JobPhaseSnapshotting,
-			"progress":        100,
-			"template_status": StatusFailed,
-			"error_message":   err.Error(),
-		})
+		failRedoAfterReplicas(ctx, jobID, replicas, "RefreshTemplateReplicaSummary", err.Error(), nil)
 		return
 	}
 	info, err := GetTemplateInfo(ctx, req.TemplateID)
 	if err != nil {
-		_ = updateTemplateImageJob(ctx, jobID, map[string]any{
-			"status":          JobStatusFailed,
-			"phase":           JobPhaseSnapshotting,
-			"progress":        100,
-			"template_status": StatusFailed,
-			"error_message":   err.Error(),
-		})
+		failRedoAfterReplicas(ctx, jobID, replicas, "GetTemplateInfo", err.Error(), nil)
 		return
-	}
-	finalStatus := JobStatusReady
-	finalPhase := JobPhaseReady
-	if info.Status == StatusFailed {
-		finalStatus = JobStatusFailed
-		finalPhase = JobPhaseSnapshotting
 	}
 	resultPayload, _ := json.Marshal(info)
 	errorMessage := info.LastError
 	if errorMessage == "" && claimWarning != "" {
 		errorMessage = claimWarning
 	}
-	_ = updateTemplateImageJob(ctx, jobID, map[string]any{
-		"status":          finalStatus,
-		"phase":           finalPhase,
+	if info.Status == StatusFailed {
+		failRedoAfterReplicas(ctx, jobID, replicas, "AppSnapshot", errorMessage, map[string]any{
+			"artifact_id":     artifact.ArtifactID,
+			"artifact_status": artifact.Status,
+			"result_json":     string(resultPayload),
+		})
+		return
+	}
+	// Terminal READY write, conditional on the row not having ended already: a
+	// concurrent force delete must not be turned back into READY, and only the
+	// write that landed may announce the completion.
+	values := map[string]any{
+		"phase":            JobPhaseReady,
+		"progress":         100,
+		"artifact_id":      artifact.ArtifactID,
+		"artifact_status":  artifact.Status,
+		"template_status":  info.Status,
+		"ready_node_count": len(readyTargets),
+		"result_json":      string(resultPayload),
+		"error_message":    errorMessage,
+	}
+	ready, err := completeSnapshotJobTransition(ctx, jobID, JobStatusReady, replicas, values)
+	if err != nil {
+		log.G(ctx).Errorf("redo job terminal write fail: job_id=%s err=%v", jobID, err)
+		return
+	}
+	if !ready {
+		log.G(ctx).Warnf("redo job is already terminal, READY write skipped: job_id=%s", jobID)
+		return
+	}
+	// A redo IS the migrate/redistribute flow: the template now serves from its
+	// new node set. The shared completion helper publishes build.completed and,
+	// because the job is a redo, template.lifecycle.migrated — both rebuilt
+	// from the row that just reached READY.
+	publishTemplateBuildCompletionForJob(ctx, jobID, artifact.ArtifactID)
+}
+
+// failRedoAfterReplicas marks a redo job FAILED after replica work and closes
+// its build pair through the shared conditional write. It passes the explicit
+// failing step and replica build tails so the diagnostics stay identical to a
+// fresh build failure.
+func failRedoAfterReplicas(ctx context.Context, jobID string, replicas []ReplicaStatus, step, message string, extra map[string]any) {
+	failure := map[string]any{
+		"phase":           JobPhaseSnapshotting,
 		"progress":        100,
-		"artifact_id":     artifact.ArtifactID,
-		"artifact_status": artifact.Status,
-		"template_status": info.Status,
-		"result_json":     string(resultPayload),
-		"error_message":   errorMessage,
-	})
+		"template_status": StatusFailed,
+		"error_message":   message,
+	}
+	for k, v := range extra {
+		failure[k] = v
+	}
+	failed, writeErr := completeReplicaJobTransition(ctx, jobID, replicas, step, JobStatusFailed, failure)
+	if writeErr != nil {
+		log.G(ctx).Errorf("redo job terminal write fail: job_id=%s err=%v", jobID, writeErr)
+		return
+	}
+	if !failed {
+		log.G(ctx).Warnf("redo job is already terminal, FAILED write skipped: job_id=%s", jobID)
+		return
+	}
+	PublishTemplateBuildFailedForJob(ctx, jobID)
 }

@@ -233,6 +233,9 @@ func deleteTemplateWithTargets(ctx context.Context, templateID string, targets *
 	if err := runTemplateJobCleanup(ctx, templateID); err != nil {
 		return err
 	}
+
+	// Publish template deleted event after successful cleanup.
+	PublishTemplateDeleted(ctx, templateID, targets.InstanceType)
 	return nil
 }
 
@@ -240,26 +243,46 @@ func deleteTemplateWithTargets(ctx context.Context, templateID string, targets *
 // reason survives in logs and in any job row that outlives the cleanup.
 const forcedDeleteJobError = "template force-deleted while this job was still active"
 
-// failActiveTemplateWork marks every PENDING/RUNNING job and an in-progress
-// definition build as FAILED. Errors are joined rather than returned early: a
-// force delete that gives up halfway would leave exactly the inconsistent state
-// the caller is trying to escape.
+// failActiveTemplateWork marks every active job (PENDING/RUNNING/BUILT) and an
+// in-progress definition build as FAILED. Errors are joined rather than
+// returned early: a force delete that gives up halfway would leave exactly the
+// inconsistent state the caller is trying to escape.
 func failActiveTemplateWork(ctx context.Context, templateID string, targets *templateCleanupTargets) error {
 	if targets == nil {
 		return nil
 	}
 	var errs error
 	for _, job := range targets.Jobs {
-		if !strings.EqualFold(job.Status, JobStatusPending) && !strings.EqualFold(job.Status, JobStatusRunning) {
+		if !strings.EqualFold(job.Status, JobStatusPending) &&
+			!strings.EqualFold(job.Status, JobStatusRunning) &&
+			!strings.EqualFold(job.Status, JobStatusBuilt) {
 			continue
 		}
-		log.G(ctx).Warnf("force delete: marking active template job %s (status=%s phase=%s) as %s",
-			job.JobID, job.Status, job.Phase, JobStatusFailed)
-		if err := updateTemplateImageJob(ctx, job.JobID, map[string]any{
-			"status":        JobStatusFailed,
+		log.G(ctx).Warnf("force delete: marking active template job %s (status=%s phase=%s operation=%s) as %s",
+			job.JobID, job.Status, job.Phase, job.Operation, JobStatusFailed)
+		values := map[string]any{
 			"progress":      100,
 			"error_message": forcedDeleteJobError,
-		}); err != nil {
+		}
+		var err error
+		if isCreateRedoJobOperation(job.Operation) {
+			// The conditional write skips a job that reached READY while this
+			// delete was cleaning up, and failTemplateImageJob only emits
+			// build.failed when this call actually transitioned the row to FAILED.
+			_, err = failTemplateImageJob(ctx, job.JobID, values)
+		} else {
+			// Non-build operations (e.g. COMMIT, MIGRATE) do not belong to the
+			// template.lifecycle.build.* lifecycle: transition to FAILED without
+			// publishing a spurious build.failed event.
+			var failed bool
+			failed, err = transitionTemplateImageJob(ctx, job.JobID, JobStatusFailed, values)
+			if err == nil && !failed {
+				if _, loadErr := getTemplateImageJobWebhookRecordByID(ctx, job.JobID); loadErr != nil {
+					err = loadErr
+				}
+			}
+		}
+		if err != nil {
 			errs = errors.Join(errs, fmt.Errorf("fail active job %s: %w", job.JobID, err))
 		}
 	}
@@ -747,8 +770,10 @@ func isTemplateInUseClusterWide(ctx context.Context, listFn sandboxListFunc, tem
 		return false, nil
 	}
 	// ListSandbox rejects Size <= 0; redo submission fails earlier with
-	// ErrNoTemplateNodes when zero healthy nodes exist.
-	nodeCount := localcache.GetHealthyNodesByInstanceType(-1, instanceType).Len()
+	// ErrNoTemplateNodes when zero healthy nodes exist. Count through
+	// healthyTemplateNodes so tests can stub one function: GetHealthyNodesByInstanceType
+	// is inlined into this package and a gomonkey patch on it does not run.
+	nodeCount := len(healthyTemplateNodes(instanceType))
 	if nodeCount == 0 {
 		return false, nil
 	}
@@ -772,6 +797,12 @@ func isTemplateInUseFailClosed(ctx context.Context, templateID, instanceType str
 // sandbox on targets. An empty targets slice means no nodes are affected and
 // returns (false, nil).
 func isTemplateInUseOnNodes(ctx context.Context, templateID, instanceType string, targets []*node.Node) (bool, error) {
+	return templatePackagesInUseOnNodes(ctx, templateID, instanceType, targets, nil)
+}
+
+// A nil selection checks the entire template. Otherwise check the selected
+// packages and consumers whose physical package ID is unknown.
+func templatePackagesInUseOnNodes(ctx context.Context, templateID, instanceType string, targets []*node.Node, selected map[string]bool) (bool, error) {
 	if templateID == "" || len(targets) == 0 {
 		return false, nil
 	}
@@ -796,6 +827,11 @@ func isTemplateInUseOnNodes(ctx context.Context, templateID, instanceType string
 		return false, nil
 	}
 	matchHost := func(item *sandboxtypes.SandboxBriefData) bool {
+		// Older Masters did not stamp the physical ID. A missing label
+		// cannot prove that the sandbox uses a different package.
+		if id := item.Labels[constants.CubeAnnotationJFSTemplateVariantID]; selected != nil && id != "" && !selected[id] {
+			return false
+		}
 		_, idOK := checkNodeIDs[strings.TrimSpace(item.HostID)]
 		_, ipOK := checkNodeIPs[strings.TrimSpace(item.HostIP)]
 		return idOK || ipOK

@@ -56,8 +56,10 @@ type snapshotResource struct {
 	OriginSandboxID           string                      `json:"origin_sandbox_id,omitempty"`
 	OriginNodeID              string                      `json:"origin_node_id,omitempty"`
 	OriginNodeIP              string                      `json:"origin_node_ip,omitempty"`
+	OriginMachineType         string                      `json:"origin_machine_type,omitempty"`
 	StorageBackend            string                      `json:"storage_backend,omitempty"`
 	Backend                   string                      `json:"backend,omitempty"`
+	Mode                      string                      `json:"mode,omitempty"`
 	RemoteStatus              string                      `json:"remote_status,omitempty"`
 	RootfsSizeBytesAtSnapshot uint64                      `json:"rootfs_size_bytes_at_snapshot,omitempty"`
 	LastError                 string                      `json:"last_error,omitempty"`
@@ -125,6 +127,7 @@ var SnapshotCommand = cli.Command{
 	Usage: "manage runtime snapshots",
 	Subcommands: cli.Commands{
 		SnapshotCreateCommand,
+		SnapshotConvertCommand,
 		SnapshotListCommand,
 		SnapshotInfoCommand,
 		SnapshotDeleteCommand,
@@ -170,6 +173,23 @@ var SnapshotCreateCommand = cli.Command{
 		}
 		printSnapshotResponse(rsp)
 		return nil
+	},
+}
+
+var SnapshotConvertCommand = cli.Command{
+	Name:  "convert",
+	Usage: "copy an xfs or juicefs snapshot onto cubestor; the new snapshot id changes and the display name stays on the original",
+	Flags: []cli.Flag{
+		cli.StringFlag{Name: "snapshot-id", Usage: "snapshot id or display name"},
+		cli.StringFlag{Name: "backend", Usage: "target backend; must be cubestor"},
+		cli.BoolFlag{Name: "json", Usage: "print raw json response"},
+	},
+	Action: func(c *cli.Context) error {
+		snapshotID := strings.TrimSpace(c.String("snapshot-id"))
+		if snapshotID == "" {
+			return errors.New("snapshot-id is required")
+		}
+		return runConvert(c, "/cube/snapshot/convert", convertBackendRequest{SnapshotID: snapshotID})
 	},
 }
 
@@ -488,6 +508,12 @@ func printSnapshotResponse(rsp *snapshotResponse) {
 	log.Printf("display_name: %s\n", rsp.Snapshot.DisplayName)
 	log.Printf("origin_sandbox_id: %s\n", rsp.Snapshot.OriginSandboxID)
 	log.Printf("origin_node_id: %s\n", rsp.Snapshot.OriginNodeID)
+	if rsp.Snapshot.OriginMachineType != "" {
+		log.Printf("origin_machine_type: %s\n", rsp.Snapshot.OriginMachineType)
+	}
+	if rsp.Snapshot.Mode != "" {
+		log.Printf("mode: %s\n", rsp.Snapshot.Mode)
+	}
 	log.Printf("backend: %s\n", firstNonEmptyCLI(rsp.Snapshot.Backend, rsp.Snapshot.StorageBackend))
 	log.Printf("remote_status: %s\n", rsp.Snapshot.RemoteStatus)
 	log.Printf("runtime_ref_count: %d\n", rsp.Snapshot.RuntimeRefCount)

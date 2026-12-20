@@ -4,13 +4,11 @@
 from __future__ import annotations
 
 import json
-import logging
 import struct
 from typing import TYPE_CHECKING, Any, Iterator, Literal, Union, overload
 
-logger = logging.getLogger(__name__)
-
 from ._commands import (
+    CONNECT_COMPRESSED_FLAG,
     DEFAULT_ENVD_USER,
     ENVD_PORT,
     MAX_CONNECT_ENVELOPE_SIZE,
@@ -348,6 +346,8 @@ class Watcher:
     def _read_frame(self) -> WatchEvent | None | object:
         try:
             if not self._fill(5):
+                if self._buf:
+                    raise IOError("Connect stream ended with a partial message")
                 return None
 
             header_error = _connect_header_error(self._buf)
@@ -358,15 +358,17 @@ class Watcher:
 
             if size > MAX_CONNECT_ENVELOPE_SIZE:
                 raise IOError(f"frame too large: {size} bytes")
+            if flags & CONNECT_COMPRESSED_FLAG:
+                raise IOError("unsupported compressed Connect stream message")
 
             if not self._fill(5 + size):
-                return None
+                raise IOError("Connect stream ended with a partial message")
 
             payload = self._buf[5 : 5 + size]
             self._buf = self._buf[5 + size :]
 
             if flags & 0x02:
-                data = json.loads(payload)
+                data = json.loads(payload) if payload else {}
                 err = data.get("error")
                 if err:
                     msg = err.get("message", "watch stream error")
@@ -374,14 +376,15 @@ class Watcher:
                 return None
 
             data = json.loads(payload)
+            if not isinstance(data, dict):
+                raise IOError("invalid WatchDir frame")
             if "filesystem" in data:
                 return WatchEvent(data["filesystem"])
             return _SKIP
         except IOError:
             raise
-        except Exception:  # noqa: BLE001
-            logger.debug("unexpected error parsing watch frame", exc_info=True)
-            return None
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise IOError(f"invalid WatchDir frame: {exc}") from exc
 
 
 _SKIP = object()

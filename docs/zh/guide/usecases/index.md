@@ -65,3 +65,6 @@ lang: zh-CN
 | [OMA：云端托管智能体平台的架构与安全执行面](./oma.md) | 张师傅的博客 | 2026-11-06 | agent, managed-agents, security, architecture |
 | [Yuxi：多租户 Agent 平台的沙箱资源管理实践](./yuxi.md) | 张文杰 | 2026-11-20 | agent, multi-tenant, pause-resume, density |
 | [AnyDev：多租户沙箱平台的网关、网络、存储与蓝绿升级](./anydev.md) | 廖喜友、常震华 | 2026-11-20 | agent, multi-tenant, gateway, blue-green-deployment |
+| [华为：CubeSandbox 暂停恢复的延迟优化实践](./huawei-pause-resume.md) | 楼智豪 | 2026-12-18 | pause-resume, performance, snapshot, aarch64 |
+| [八月瓜：Pi Agent 沙箱化的首包延迟优化实践](./bayuegua-ip.md) | 郭学士、邱天 | 2026-12-18 | agent, first-token-latency, template, pause-resume |
+| [腾讯广告 AdataClaw：从进程级沙箱到 CubeSandbox 私有化落地](./adataclaw.md) | 于鹏 | 2026-12-18 | agent, private-deployment, security, production |

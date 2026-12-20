@@ -12,13 +12,19 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/containerd/containerd/v2/pkg/namespaces"
+	"github.com/tencentcloud/CubeSandbox/CubeNet/cubevs/globalegress"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/hotswap"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
 	"k8s.io/apimachinery/pkg/api/resource"
 )
+
+// ReloadInterval is the fallback cadence for file checks and global policy
+// reconciliation. File notifications still trigger immediate updates.
+const ReloadInterval = 10 * time.Second
 
 // Keep in sync with CubeOps maxCPUOvercommit / maxMemOvercommit (quota.go).
 const (
@@ -26,7 +32,9 @@ const (
 	maxHostMemOvercommitFactor = 3.0
 )
 
-var cfg *Config
+var (
+	cfg atomic.Pointer[Config]
+)
 
 type MetaServerConfig struct {
 	MetaServerEndpoint  string `yaml:"meta_server_endpoint,omitempty"`
@@ -121,11 +129,6 @@ type CommonConf struct {
 	LogLevel              string        `yaml:"log_level"`
 	DescribeAsyncInterval time.Duration `yaml:"describe_asynchronous"`
 	EnablePFMode          bool          `yaml:"enable_pf_mode"`
-	DescribeBDFInterval   time.Duration `yaml:"describe_bdf"`
-	DescribeBDFTimeout    time.Duration `yaml:"describe_bdf_timeout"`
-	GetBDFByUuidCmd       string        `yaml:"get_bdf_by_uuid_cmd"`
-	GetBDFByIfNameCmd     string        `yaml:"get_bdf_by_ifname_cmd"`
-	CommandTimeout        time.Duration `yaml:"command_timeout"`
 
 	DisableHostCgroup bool `yaml:"disable_host_cgroup"`
 
@@ -162,19 +165,26 @@ type CommonConf struct {
 
 	DisableHostNetfile bool `yaml:"disable_host_netfile"`
 
-	// OperatorAllowOut is an administrator-owned IPv4 CIDR allowlist. Restart Cubelet after changes.
-	OperatorAllowOut   []string      `yaml:"operator_allow_out"`
-	DefaultDNSServers  []string      `yaml:"default_dns_servers"`
-	DefaultDNSSearches []string      `yaml:"default_dns_searches"`
-	DefaultDNSOptions  []string      `yaml:"default_dns_options"`
-	ReconcileInterval  time.Duration `yaml:"reconcile_interval"`
+	// OperatorAllowOut is a node-local allowlist (IPv4 CIDRs and port-scoped
+	// IPv4 targets "<ip>[/32]:<port>:tcp|udp" or "<ip>[/32]:icmp") merged into
+	// each sandbox's allow_out_v3 (preserves L7 precedence and does not
+	// override global_deny_out). Restart to load changes; existing sandbox
+	// policies retain their grants until updated or reinstalled.
+	OperatorAllowOut   []string `yaml:"operator_allow_out"`
+	DefaultDNSServers  []string `yaml:"default_dns_servers"`
+	DefaultDNSSearches []string `yaml:"default_dns_searches"`
+	DefaultDNSOptions  []string `yaml:"default_dns_options"`
+	// GlobalEgressPolicy configures the node-local global egress denylist
+	// enforced by CubeVS eBPF map global_deny_out.
+	GlobalEgressPolicy *GlobalEgressPolicyConf `yaml:"global_egress_policy"`
+	ReconcileInterval  time.Duration           `yaml:"reconcile_interval"`
 
 	DisableCubeBoxTemplateBaseFormatPoolOfNumberVer bool `yaml:"disable_cube_box_template_base_format_pool_of_number_ver"`
 }
 
 func Init(configPath string, useDefault bool) (*Config, error) {
 	var data interface{}
-	watcher, err := hotswap.NewWatcher(configPath, 10, &Config{})
+	watcher, err := hotswap.NewWatcher(configPath, int(ReloadInterval/time.Second), &Config{})
 	if err != nil {
 		return nil, err
 	}
@@ -197,8 +207,8 @@ func Init(configPath string, useDefault bool) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("validate config fail:%v", err)
 	}
-	cfg = newCfg
-	fmt.Printf("cfg:%+v\n", utils.InterfaceToString(cfg))
+	cfg.Store(newCfg)
+	fmt.Printf("cfg:%+v\n", utils.InterfaceToString(newCfg))
 	return newCfg, nil
 }
 
@@ -248,12 +258,6 @@ func validate(cfg *Config) error {
 		}
 	}
 	if cfg.Common != nil {
-		for _, cidr := range cfg.Common.OperatorAllowOut {
-			ip, _, err := net.ParseCIDR(cidr)
-			if err != nil || ip.To4() == nil {
-				return fmt.Errorf("invalid common.operator_allow_out IPv4 CIDR: %q", cidr)
-			}
-		}
 		for _, dns := range cfg.Common.DefaultDNSServers {
 			if net.ParseIP(dns) == nil {
 				return fmt.Errorf("invalid common.default_dns_servers entry: %q", dns)
@@ -268,6 +272,9 @@ func validate(cfg *Config) error {
 			if !validDNSConfigToken(option) {
 				return fmt.Errorf("invalid common.default_dns_options entry: %q", option)
 			}
+		}
+		if _, err := ResolveGlobalEgressPolicy(cfg.Common.GlobalEgressPolicy); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -318,25 +325,12 @@ func preHandle(config *Config) (*Config, error) {
 		config.Common.SandboxExecCmdTimeOut = 1 * time.Second
 	}
 
-	if config.Common.DescribeBDFInterval == time.Duration(0) {
-
-		config.Common.DescribeBDFInterval = 10 * time.Millisecond
+	// Preserve the existing YAML convention of ignoring blank entries.
+	allow, err := globalegress.NormalizeOperatorAllowOut(normalizeStringList(config.Common.OperatorAllowOut))
+	if err != nil {
+		return nil, fmt.Errorf("invalid common.operator_allow_out: %w", err)
 	}
-	if config.Common.DescribeBDFTimeout == time.Duration(0) {
-		config.Common.DescribeBDFTimeout = 10 * time.Second
-	}
-	if config.Common.CommandTimeout == time.Duration(0) {
-		config.Common.CommandTimeout = time.Second
-	}
-
-	if config.Common.GetBDFByUuidCmd == "" {
-		config.Common.GetBDFByUuidCmd = "/usr/local/services/AdamPlugins-1.0/snhost_snic_sdk/cath/bm/tools/get_bdf_by_uuid"
-	}
-
-	if config.Common.GetBDFByIfNameCmd == "" {
-		config.Common.GetBDFByIfNameCmd = "/usr/local/services/AdamPlugins-1.0/snhost_snic_sdk/cath/bm/tools/get_bdf_by_ifname"
-	}
-	config.Common.OperatorAllowOut = normalizeStringList(config.Common.OperatorAllowOut)
+	config.Common.OperatorAllowOut = allow
 	config.Common.DefaultDNSServers = normalizeStringList(config.Common.DefaultDNSServers)
 	config.Common.DefaultDNSSearches = normalizeStringList(config.Common.DefaultDNSSearches)
 	config.Common.DefaultDNSOptions = normalizeStringList(config.Common.DefaultDNSOptions)
@@ -400,12 +394,12 @@ func normalizeStringList(values []string) []string {
 
 //go:noinline
 func GetConfig() *Config {
-	return cfg
+	return cfg.Load()
 }
 
 //go:noinline
 func GetCommon() *CommonConf {
-	return cfg.Common
+	return GetConfig().Common
 }
 
 // DefaultLivenessProbeEnabled is true unless config turns the envd probe off.
@@ -466,6 +460,7 @@ func defaultHostConf() *HostConf {
 
 //go:noinline
 func GetHostConf() *HostConf {
+	cfg := GetConfig()
 	if cfg == nil || cfg.HostConf == nil {
 		return defaultHostConf()
 	}
@@ -485,7 +480,12 @@ type listener struct {
 }
 
 func (l *listener) OnEvent(data interface{}) {
-	conf, err := preHandle(data.(*Config))
+	raw, ok := data.(*Config)
+	if !ok || raw == nil || raw.Common == nil {
+		fmt.Printf("reload Config ignored: missing top-level common mapping\n")
+		return
+	}
+	conf, err := preHandle(raw)
 	if err != nil {
 		fmt.Printf("preHandle Config:%v fail:%v\n", data, err)
 		return
@@ -495,13 +495,16 @@ func (l *listener) OnEvent(data interface{}) {
 		fmt.Printf("validate Config:%v fail:%v\n", data, err)
 		return
 	}
-	cfg = conf
-	fmt.Printf("cfg:%+v\n", utils.InterfaceToString(cfg))
+	cfg.Store(conf)
+	fmt.Printf("cfg:%+v\n", utils.InterfaceToString(conf))
 	notify(conf)
 }
 
 func notify(config *Config) {
-	for _, l := range listeners {
+	listenerMutex.RLock()
+	snapshot := append([]Watcher(nil), listeners...)
+	listenerMutex.RUnlock()
+	for _, l := range snapshot {
 		l.OnEvent(config)
 	}
 }
@@ -533,5 +536,5 @@ type TenantConf struct {
 
 func GetTenantNamespaceFromMap(annos map[string]string) string {
 	_ = annos
-	return cfg.Tenant.DefaultNS
+	return GetConfig().Tenant.DefaultNS
 }

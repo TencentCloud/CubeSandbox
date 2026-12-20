@@ -18,8 +18,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/tcclient"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 )
 
 // submitBuildJobFn is a seam over tcclient.SubmitBuildJob so tests can
@@ -56,32 +54,30 @@ func isRetryableTCStatus(code int) bool {
 func submitBuildJobWithRetry(ctx context.Context, endpoint, jobID string, req *types.CreateTemplateFromImageReq, downloadBaseURL, envdSHA string, envdData []byte) error {
 	var lastErr error
 	for attempt := 0; ; attempt++ {
-		attemptCtx, attemptSpan := telemetry.Start(ctx, telemetry.SpanTemplateSubmitAttempt,
-			trace.WithSpanKind(trace.SpanKindClient),
-			trace.WithAttributes(
-				attribute.String(telemetry.AttrJobID, jobID),
-				attribute.Int(telemetry.AttrAttempt, attempt+1),
-			))
+		attemptCtx, attemptSpan := telemetry.StartClientSpan(ctx, telemetry.SpanTemplateSubmitAttempt,
+			telemetry.Str(telemetry.AttrJobID, jobID),
+			telemetry.Int(telemetry.AttrAttempt, attempt+1),
+		)
 		err := submitBuildJobFn(attemptCtx, endpoint, jobID, req, downloadBaseURL, envdSHA, envdData)
 		if err == nil {
-			telemetry.End(attemptSpan, nil)
+			attemptSpan.End(nil)
 			return nil
 		}
 		var statusErr *tcclient.StatusError
 		if errors.As(err, &statusErr) {
-			attemptSpan.SetAttributes(attribute.Int("http.response.status_code", statusErr.StatusCode))
+			attemptSpan.SetAttrs(telemetry.Int("http.response.status_code", statusErr.StatusCode))
 			if statusErr.StatusCode == http.StatusConflict {
-				attemptSpan.SetAttributes(attribute.Bool(telemetry.AttrDuplicate, true))
-				telemetry.End(attemptSpan, nil)
+				attemptSpan.SetAttrs(telemetry.Bool(telemetry.AttrDuplicate, true))
+				attemptSpan.End(nil)
 				log.G(ctx).Infof("forward to templatecenter: job %s already submitted (409), treating as success", jobID)
 				return nil
 			}
-			telemetry.End(attemptSpan, err)
+			attemptSpan.End(err)
 			if !isRetryableTCStatus(statusErr.StatusCode) {
 				return err
 			}
 		} else {
-			telemetry.End(attemptSpan, err)
+			attemptSpan.End(err)
 		}
 		lastErr = err
 		if attempt >= len(forwardBuildJobRetryDelays) {
@@ -90,18 +86,17 @@ func submitBuildJobWithRetry(ctx context.Context, endpoint, jobID string, req *t
 		wait := forwardBuildJobRetryDelays[attempt]
 		log.G(ctx).Warnf("forward to templatecenter: transient error (attempt %d/%d), retrying in %s: job_id=%s err=%v",
 			attempt+1, len(forwardBuildJobRetryDelays)+1, wait, jobID, err)
-		waitCtx, waitSpan := telemetry.Start(ctx, telemetry.SpanTemplateDispatchBackoff,
-			trace.WithAttributes(
-				attribute.String(telemetry.AttrJobID, jobID),
-				attribute.Int(telemetry.AttrAttempt, attempt+1),
-				attribute.Int64(telemetry.AttrWaitMS, wait.Milliseconds()),
-			))
+		waitCtx, endWait := telemetry.Stage(ctx, telemetry.SpanTemplateDispatchBackoff,
+			telemetry.Str(telemetry.AttrJobID, jobID),
+			telemetry.Int(telemetry.AttrAttempt, attempt+1),
+			telemetry.Int64(telemetry.AttrWaitMS, wait.Milliseconds()),
+		)
 		select {
 		case <-waitCtx.Done():
-			telemetry.End(waitSpan, waitCtx.Err())
+			endWait(waitCtx.Err())
 			return waitCtx.Err()
 		case <-time.After(wait):
-			telemetry.End(waitSpan, nil)
+			endWait(nil)
 		}
 	}
 }
@@ -130,46 +125,55 @@ func remoteTemplateBuildEnabled() bool {
 //     callCtx would be dropped, so the job would stay PENDING -- exactly what
 //     markForwardBuildJobFailed exists to prevent.
 //
-// updateTemplateImageJobFn is the lowest seam: the actual DB write. Tests stub
-// THIS (not markForwardBuildJobFailed) so the real context-creation logic in
+// failTemplateImageJobFn is the lowest seam over the shared conditional FAILED
+// write + build.failed publish helper. Tests stub THIS (not
+// markForwardBuildJobFailed) so the real context-creation logic in
 // markForwardBuildJobFailed runs and the ctx it produces can be observed.
 // Stubbing markForwardBuildJobFailed itself would bypass exactly the code under
 // test, which is the mistake that made the original tests assert the caller's
 // deadline-bound ctx instead of the fresh one.
-var updateTemplateImageJobFn = templatecenter.UpdateTemplateImageJob
+var failTemplateImageJobFn = templatecenter.FailTemplateImageJob
 
 // markForwardBuildJobFailed marks the job FAILED. It derives its context from
 // context.Background(), NOT from the caller's callCtx: by the time the submit's
 // 60s deadline fires, a callCtx-derived write would be dropped and the job
 // would stay PENDING -- exactly what this function exists to prevent. Asserted
 // by TestForwardBuildJobFailed*.
+//
+// The write is conditional (status NOT IN READY/FAILED) and build.failed is
+// published only if this call transitioned the row: a job that reached
+// BUILT/READY in the meantime is never rewritten to FAILED, and a failure the
+// builder callback already reported is not announced twice.
 func markForwardBuildJobFailed(ctx context.Context, jobID, msg string) {
 	// Persist failure even if the dispatch deadline has expired.
 	failCtx, failCancel := context.WithTimeout(telemetry.DetachTrace(context.Background(), ctx), 10*time.Second)
 	defer failCancel()
-	if err := updateTemplateImageJobFn(failCtx, jobID, map[string]any{
-		"status":        templatecenter.JobStatusFailed,
+	if _, err := failTemplateImageJobFn(failCtx, jobID, map[string]any{
 		"error_message": msg,
 	}); err != nil {
 		log.G(failCtx).Errorf("forward to templatecenter: mark job failed fail: job_id=%s err=%v", jobID, err)
 	}
 }
 
-func forwardBuildJobToTemplateCenter(jobID string, req *types.CreateTemplateFromImageReq, downloadBaseURL string, envdPayload *templatecenter.EnvdInjectionPayload, parent trace.SpanContext) {
+func forwardBuildJobToTemplateCenter(jobID string, req *types.CreateTemplateFromImageReq, downloadBaseURL string, envdPayload *templatecenter.EnvdInjectionPayload, parent traceParent) {
 	// Allow four attempts and backoff within the dispatch deadline.
-	callCtx, cancel := context.WithTimeout(trace.ContextWithSpanContext(context.Background(), parent), 120*time.Second)
+	callCtx, cancel := context.WithTimeout(contextWithTraceParent(context.Background(), parent), 120*time.Second)
 	defer cancel()
+	// The job is already persisted, so this is the accepted-and-forwarded
+	// boundary build.started is contracted to fire on: it precedes the image
+	// pull and pairs with the build.failed markForwardBuildJobFailed publishes
+	// when this forward cannot be delivered.
+	templatecenter.PublishTemplateBuildStartedForJob(callCtx, jobID)
 	templateID := ""
 	if req != nil {
 		templateID = req.TemplateID
 	}
-	callCtx, dispatchSpan := telemetry.Start(callCtx, telemetry.SpanTemplateImageDispatch,
-		trace.WithAttributes(
-			attribute.String(telemetry.AttrJobID, jobID),
-			attribute.String(telemetry.AttrTemplateID, templateID),
-		))
+	callCtx, endDispatch := telemetry.Stage(callCtx, telemetry.SpanTemplateImageDispatch,
+		telemetry.Str(telemetry.AttrJobID, jobID),
+		telemetry.Str(telemetry.AttrTemplateID, templateID),
+	)
 	var dispatchErr error
-	defer func() { telemetry.End(dispatchSpan, dispatchErr) }()
+	defer func() { endDispatch(dispatchErr) }()
 
 	cfg := config.GetConfig()
 	endpoint := ""
@@ -215,6 +219,9 @@ func forwardBuildJobToTemplateCenter(jobID string, req *types.CreateTemplateFrom
 func forwardRedoBuildJobToTemplateCenter(jobID string, downloadBaseURL string) {
 	callCtx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
+	// Same accepted-and-forwarded boundary as a fresh build; the row already
+	// carries Operation=redo, so the event reports build_mode redo:<instance>.
+	templatecenter.PublishTemplateBuildStartedForJob(callCtx, jobID)
 
 	cfg := config.GetConfig()
 	endpoint := ""
