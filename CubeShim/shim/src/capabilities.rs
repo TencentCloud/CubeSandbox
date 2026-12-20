@@ -43,6 +43,8 @@ pub const CAP_EXT_HOTPLUG_VIRTIOFS: &str = "ext.hotplug_virtiofs";
 pub const CAP_ROOTFS_RESIZE: &str = "rootfs.resize";
 /// Optional asynchronous writeback on a writable RAW file.
 pub const CAP_DISK_CACHE_WRITEBEHIND: &str = "disk.cache.writebehind";
+/// Optional direct I/O on a writable block device.
+pub const CAP_DISK_CACHE_DIRECT: &str = "disk.cache.direct";
 
 // ── coded error prefixes ─────────────────────────────────────────────────────
 
@@ -83,6 +85,7 @@ pub const STATIC_CAPABILITIES: &[(&str, u32)] = &[
     (CAP_EXT_HOTPLUG_VIRTIOFS, 1),
     (CAP_ROOTFS_RESIZE, 1),
     (CAP_DISK_CACHE_WRITEBEHIND, 1),
+    (CAP_DISK_CACHE_DIRECT, 1),
 ];
 
 // ── Update action names ──────────────────────────────────────────────────────
@@ -233,6 +236,7 @@ mod tests {
         }
         assert_eq!(declared(CAP_ROOTFS_RESIZE), Some(1));
         assert_eq!(declared(CAP_DISK_CACHE_WRITEBEHIND), Some(1));
+        assert_eq!(declared(CAP_DISK_CACHE_DIRECT), Some(1));
     }
 
     #[test]
