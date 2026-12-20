@@ -69,7 +69,7 @@ use std::fs::{read_link, File, OpenOptions};
 use std::io::{self, stdout, Seek, SeekFrom};
 use std::mem::zeroed;
 use std::num::Wrapping;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::path::PathBuf;
 use std::result;
@@ -145,6 +145,9 @@ pub enum DeviceManagerError {
 
     /// Cannot open disk path
     Disk(io::Error),
+
+    /// Failed to verify the target of an optional direct open.
+    DiskMetadata(io::Error),
 
     /// Cannot create vhost-user-net device
     CreateVhostUserNet(virtio_devices::vhost_user::Error),
@@ -2245,24 +2248,39 @@ impl DeviceManager {
                 vhost_user_block as Arc<Mutex<dyn Migratable>>,
             )
         } else {
-            let mut options = OpenOptions::new();
-            options.read(true);
-            options.write(!disk_cfg.readonly);
-            if disk_cfg.direct {
-                options.custom_flags(libc::O_DIRECT);
-            }
-            // Open block device path
-            let mut file: File = options
-                .open(
-                    disk_cfg
-                        .path
-                        .as_ref()
-                        .ok_or(DeviceManagerError::NoDiskPath)?
-                        .clone(),
-                )
-                .map_err(DeviceManagerError::Disk)?;
-            let image_type =
-                detect_image_type(&mut file).map_err(DeviceManagerError::DetectImageType)?;
+            let path = disk_cfg
+                .path
+                .as_ref()
+                .ok_or(DeviceManagerError::NoDiskPath)?;
+            let device = if disk_cfg.vmm_cache_mode == VmmCacheMode::Direct && !disk_cfg.readonly {
+                let meta = path.metadata().map_err(DeviceManagerError::DiskMetadata)?;
+                meta.file_type().is_block_device().then(|| meta.rdev())
+            } else {
+                None
+            };
+            let (file, image_type, direct) =
+                open_disk_image(disk_cfg, device.is_some(), |direct| {
+                    let mut options = OpenOptions::new();
+                    options.read(true).write(!disk_cfg.readonly);
+                    if direct {
+                        options.custom_flags(libc::O_DIRECT);
+                    }
+                    let mut file = options.open(path).map_err(DeviceManagerError::Disk)?;
+                    // A retry must still open the same block device. A metadata
+                    // failure is not evidence that O_DIRECT is unsupported.
+                    if let Some(expected) = device {
+                        let meta = file.metadata().map_err(DeviceManagerError::DiskMetadata)?;
+                        if !meta.file_type().is_block_device() || meta.rdev() != expected {
+                            return Err(DeviceManagerError::DiskMetadata(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "writable layer device changed during open",
+                            )));
+                        }
+                    }
+                    let kind = detect_image_type(&mut file)
+                        .map_err(DeviceManagerError::DetectImageType)?;
+                    Ok((file, kind, direct))
+                })?;
 
             if disk_cfg.vmm_cache_mode == VmmCacheMode::WriteBehind
                 && !matches!(image_type, ImageType::Raw)
@@ -2321,7 +2339,7 @@ impl DeviceManager {
                 ImageType::Qcow2 => {
                     info!("Using synchronous QCOW disk file");
                     Box::new(
-                        QcowDiskSync::new(file, disk_cfg.direct)
+                        QcowDiskSync::new(file, direct)
                             .map_err(DeviceManagerError::CreateQcowDiskSync)?,
                     ) as Box<dyn DiskFile>
                 }
@@ -5113,6 +5131,47 @@ impl Drop for DeviceManager {
     }
 }
 
+// Only the optional mode may reopen after EINVAL. Never retry guest I/O.
+fn open_disk_image<T>(
+    disk: &DiskConfig,
+    block_device: bool,
+    mut open_and_probe: impl FnMut(bool) -> DeviceManagerResult<T>,
+) -> DeviceManagerResult<T> {
+    if disk.direct || disk.vmm_cache_mode != VmmCacheMode::Direct {
+        return open_and_probe(disk.direct);
+    }
+    let id = disk.id.as_deref().unwrap_or("unknown");
+    if disk.readonly || !block_device {
+        warn!("disk_id={id} requested=direct effective=buffered reason=writable_block_device_required");
+        return open_and_probe(false);
+    }
+    match open_and_probe(true) {
+        Ok(image) => {
+            info!("disk_id={id} requested=direct effective=direct");
+            Ok(image)
+        }
+        Err(e) => {
+            let reason = match &e {
+                DeviceManagerError::Disk(err) if err.raw_os_error() == Some(libc::EINVAL) => {
+                    "open_einval"
+                }
+                DeviceManagerError::DetectImageType(err)
+                    if err.raw_os_error() == Some(libc::EINVAL) =>
+                {
+                    "probe_einval"
+                }
+                _ => return Err(e),
+            };
+            let image = open_and_probe(false)?;
+            warn!(
+                "disk_id={id} requested=direct effective=buffered reason={reason} errno={}",
+                libc::EINVAL
+            );
+            Ok(image)
+        }
+    }
+}
+
 // Keep the ordinary RAW queue selection independent of this optional hint.
 fn writebehind_fallback(disk: &DiskConfig, regular: bool, use_ring: bool) -> Option<&'static str> {
     if disk.readonly {
@@ -5154,12 +5213,82 @@ fn tty_console_endpoint(stdout_fd: RawFd, stdin_fd: RawFd) -> DeviceManagerResul
 
 #[cfg(test)]
 mod tests {
-    use super::{create_pty, tty_console_endpoint};
+    use super::{create_pty, open_disk_image, tty_console_endpoint, DeviceManagerError};
     use super::{writebehind_fallback, DiskConfig, VmmCacheMode};
     use std::fs::File;
+    use std::io;
     use std::os::unix::io::{AsRawFd, FromRawFd};
     use std::os::unix::net::UnixStream;
     use virtio_devices::Endpoint;
+
+    #[test]
+    fn optional_block_direct_retries_only_unsupported_opens_and_probes() {
+        let mut cfg = DiskConfig {
+            vmm_cache_mode: VmmCacheMode::Direct,
+            ..Default::default()
+        };
+        assert!(open_disk_image(&cfg, true, Ok).unwrap());
+        assert!(!open_disk_image(&cfg, false, Ok).unwrap());
+        cfg.readonly = true;
+        assert!(!open_disk_image(&cfg, true, Ok).unwrap());
+        cfg.readonly = false;
+        let err = open_disk_image(&cfg, true, |direct| {
+            let errno = if direct { libc::EINVAL } else { libc::EIO };
+            Err::<(), _>(DeviceManagerError::Disk(io::Error::from_raw_os_error(
+                errno,
+            )))
+        })
+        .unwrap_err();
+        assert!(matches!(err,DeviceManagerError::Disk(e) if e.raw_os_error()==Some(libc::EIO)));
+        let mut calls = 0;
+        let result = open_disk_image(&cfg, true, |_| {
+            calls += 1;
+            Err::<(), _>(DeviceManagerError::DiskMetadata(
+                io::Error::from_raw_os_error(libc::EINVAL),
+            ))
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+        for failure in [
+            DeviceManagerError::Disk,
+            DeviceManagerError::DetectImageType,
+        ] {
+            let mut attempts = Vec::new();
+            open_disk_image(&cfg, true, |direct| {
+                attempts.push(direct);
+                if direct {
+                    return Err(failure(io::Error::from_raw_os_error(libc::EINVAL)));
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(attempts, [true, false]);
+
+            for (opt_in, strict, errno) in [
+                (false, false, libc::EINVAL),
+                (true, true, libc::EINVAL),
+                (true, false, libc::EIO),
+            ] {
+                let disk = DiskConfig {
+                    direct: strict,
+                    vmm_cache_mode: if opt_in {
+                        VmmCacheMode::Direct
+                    } else {
+                        VmmCacheMode::Buffered
+                    },
+                    ..Default::default()
+                };
+                let mut calls = 0;
+                let res = open_disk_image(&disk, true, |direct| {
+                    assert_eq!(direct, opt_in || strict);
+                    calls += 1;
+                    Err::<(), _>(failure(io::Error::from_raw_os_error(errno)))
+                });
+                assert!(res.is_err());
+                assert_eq!(calls, 1);
+            }
+        }
+    }
 
     #[test]
     fn writebehind_requires_a_single_async_writable_raw_file_queue() {

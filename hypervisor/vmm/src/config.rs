@@ -2857,7 +2857,7 @@ mod tests {
 
     #[test]
     fn disk_cache_request_is_host_local() {
-        for mode in ["writebehind"] {
+        for mode in ["writebehind", "direct"] {
             let input = serde_json::json!({"path":"/root","id":"disk-0","vmm_cache_mode":mode});
             let disk: DiskConfig = serde_json::from_value(input).unwrap();
             let config = VmConfig {

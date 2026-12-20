@@ -224,6 +224,8 @@ pub enum VmmCacheMode {
     #[default]
     Buffered,
     WriteBehind,
+    /// Best-effort O_DIRECT on a writable block device, unlike strict `direct`.
+    Direct,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
