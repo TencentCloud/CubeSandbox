@@ -16,6 +16,7 @@ import (
 
 	containerd "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/disk"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/pathutil"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/restartpolicy"
@@ -53,9 +54,10 @@ type rollbackRestoreConfig struct {
 }
 
 type rollbackDiskConfig struct {
-	Path              string          `json:"path,omitempty"`
-	ID                string          `json:"id,omitempty"`
-	RateLimiterConfig json.RawMessage `json:"rate_limiter_config,omitempty"`
+	Path              string            `json:"path,omitempty"`
+	ID                string            `json:"id,omitempty"`
+	VMMCacheMode      disk.VMMCacheMode `json:"vmm_cache_mode,omitempty"`
+	RateLimiterConfig json.RawMessage   `json:"rate_limiter_config,omitempty"`
 }
 
 type rollbackPmemConfig struct {
@@ -191,7 +193,7 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 		}
 	}()
 
-	restoreConfig, err := s.buildRollbackRestoreConfig(prepareCtx, req.GetSandboxID(), metaDir, currentRootfs, newRootfs, refs.Memory)
+	restoreConfig, err := s.buildRollbackRestoreConfig(log.WithLogger(prepareCtx, stepLog), cb, metaDir, backend, currentRootfs, newRootfs, refs.Memory)
 	if err != nil {
 		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
 		rsp.Ret.RetMsg = fmt.Sprintf("failed to build restore config: %v", err)
@@ -482,7 +484,7 @@ func bumpRollbackNetworkGeneration(sandboxIP string) error {
 	return cubevs.BumpMvmVersion(ifindex)
 }
 
-func (s *service) buildRollbackRestoreConfig(ctx context.Context, sandboxID, metaDir string, currentRootfs, newRootfs, memory *storage.CowSnapshotObject) (string, error) {
+func (s *service) buildRollbackRestoreConfig(ctx context.Context, cb *cubeboxstore.CubeBox, metaDir, backend string, currentRootfs, newRootfs, memory *storage.CowSnapshotObject) (string, error) {
 	if currentRootfs == nil || currentRootfs.DevPath == "" {
 		return "", fmt.Errorf("current rootfs dev path is required")
 	}
@@ -493,11 +495,17 @@ func (s *service) buildRollbackRestoreConfig(ctx context.Context, sandboxID, met
 		return "", fmt.Errorf("snapshot memory dev path is required")
 	}
 
-	spec, err := s.getCubeboxSnapshotSpec(ctx, sandboxID)
+	spec, err := s.getCubeboxSnapshotSpec(ctx, cb.ID)
 	if err != nil {
 		return "", err
 	}
-	disks, err := rollbackDisksFromSnapshotSpec(spec, currentRootfs.MountName, currentRootfs.DevPath, newRootfs.DevPath)
+	// The new root belongs to the destination node. Do not inherit the
+	// snapshot's cache policy or apply it to unrelated disks.
+	mode := storage.WritableLayerCacheFor(backend)
+	if mode != disk.CacheBuffered {
+		mode = rootCacheMode(ctx, cb, cb.AllContainers(), currentRootfs.MountName, mode)
+	}
+	disks, err := rollbackDisksFromSnapshotSpec(ctx, spec, currentRootfs.MountName, currentRootfs.DevPath, newRootfs.DevPath, mode)
 	if err != nil {
 		return "", err
 	}
@@ -532,7 +540,7 @@ func rollbackPmemsFromSnapshotSpec(spec *CubeboxSnapshotSpec) ([]rollbackPmemCon
 	return src, nil
 }
 
-func rollbackDisksFromSnapshotSpec(spec *CubeboxSnapshotSpec, rootfsMountName, oldRootfsDev, newRootfsDev string) ([]rollbackDiskConfig, error) {
+func rollbackDisksFromSnapshotSpec(ctx context.Context, spec *CubeboxSnapshotSpec, rootfsMountName, oldRootfsDev, newRootfsDev string, mode disk.VMMCacheMode) ([]rollbackDiskConfig, error) {
 	if spec == nil || len(spec.Disk) == 0 {
 		return nil, fmt.Errorf("snapshot disk spec is empty")
 	}
@@ -541,21 +549,36 @@ func rollbackDisksFromSnapshotSpec(spec *CubeboxSnapshotSpec, rootfsMountName, o
 		return nil, fmt.Errorf("unmarshal snapshot disk spec: %w", err)
 	}
 	disks := make([]rollbackDiskConfig, 0, len(src))
-	replaced := false
-	for idx, disk := range src {
-		path := disk.Path
-		if path == oldRootfsDev || (rootfsMountName != "" && disk.VolumeSourceName == rootfsMountName) {
+	root := -1
+	matches := 0
+	for idx, entry := range src {
+		path := entry.Path
+		if path == oldRootfsDev || (rootfsMountName != "" && entry.VolumeSourceName == rootfsMountName) {
 			path = newRootfsDev
-			replaced = true
+			matches++
+			root = idx
 		}
 		disks = append(disks, rollbackDiskConfig{
 			Path:              path,
 			ID:                fmt.Sprintf("disk-%d", idx),
-			RateLimiterConfig: disk.RateLimiterConfig,
+			RateLimiterConfig: entry.RateLimiterConfig,
 		})
 	}
-	if !replaced {
+	if root < 0 {
 		return nil, fmt.Errorf("current rootfs dev %s not found in snapshot disk spec", oldRootfsDev)
+	}
+	// Preserve existing path replacement. Only an unambiguous root may
+	// receive a cache hint. Old snapshots may omit the source name.
+	if mode != disk.CacheBuffered {
+		source := src[root].VolumeSourceName
+		switch {
+		case matches > 1:
+			log.G(ctx).Warnf("volume=%s configured=%s requested=buffered reason=multiple_root_matches", rootfsMountName, mode)
+		case source != "" && rootfsMountName != "" && source != rootfsMountName:
+			log.G(ctx).Warnf("volume=%s configured=%s requested=buffered reason=root_volume_mismatch", rootfsMountName, mode)
+		default:
+			disks[root].VMMCacheMode = mode
+		}
 	}
 	return disks, nil
 }
