@@ -343,8 +343,8 @@ with Sandbox.create(
 ## 参考
 
 - 可运行示例：[`examples/semantic-kernel-integration`](https://github.com/TencentCloud/CubeSandbox/tree/master/examples/semantic-kernel-integration)
-- 自定义模板镜像：[`docs/zh/guide/tutorials/bring-your-own-image.md`](../../tutorials/bring-your-own-image.md)
-- 从镜像创建模板：[`docs/zh/guide/tutorials/template-from-image.md`](../../tutorials/template-from-image.md)
-- 凭据保管 + 出口控制：[`docs/zh/guide/security-proxy.md`](../../security-proxy.md)
+- 自定义模板镜像：[`docs/zh/guide/tutorials/bring-your-own-image.md`](../tutorials/bring-your-own-image.md)
+- 从镜像创建模板：[`docs/zh/guide/tutorials/template-from-image.md`](../tutorials/template-from-image.md)
+- 凭据保管 + 出口控制：[`docs/zh/guide/security-proxy.md`](../security-proxy.md)
 - Semantic Kernel：<https://github.com/microsoft/semantic-kernel>
 - E2B SDK：<https://github.com/e2b-dev/e2b>
