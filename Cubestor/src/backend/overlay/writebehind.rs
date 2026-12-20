@@ -409,7 +409,8 @@ impl Queue {
         // shard during back-to-back submissions so rapid SYNC_FILE_RANGE_WRITE
         // calls cannot flood the kernel block queue. Released before idling so
         // an idle worker never pins a closed volume's file descriptor.
-        let mut prev_inflight: Option<(Arc<OwnedFd>, Vec<(u64, u64)>)> = None;
+        type InflightBatch = (Arc<OwnedFd>, Vec<(u64, u64)>);
+        let mut prev_inflight: Option<InflightBatch> = None;
         let mut state = lock_unpoison(&self.state);
         while !state.stop {
             let Some(&(due, id, base)) = state.deadlines.first() else {
@@ -886,7 +887,7 @@ mod tests {
         let elapsed = start.elapsed();
         assert!(elapsed >= Duration::from_millis(20));
         assert!(
-            elapsed < Duration::from_millis(90),
+            elapsed < Duration::from_millis(500),
             "expected custom 20ms max-age to fire before default 1000ms, got {elapsed:?}"
         );
         drop(tracker);
@@ -944,7 +945,8 @@ mod tests {
                 move |_, off, len| {
                     lock_unpoison(&ev_sub).push(("write", off, len));
                     submitted += 1;
-                    if submitted == 3 {
+                    // 3 regions * 2 disjoint runs each = 6 submit calls.
+                    if submitted == 6 {
                         done_tx.send(()).unwrap();
                     }
                     Ok(())

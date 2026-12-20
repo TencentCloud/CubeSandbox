@@ -7541,19 +7541,33 @@ fn test_writebehind_custom_max_age_and_max_dirty_dataplane() {
     )
     .unwrap();
 
-    let child = Command::new(srv_bin())
-        .args([
-            "--multi-instance",
-            "--config",
-            conf.to_str().unwrap(),
-            "--local-cache-writebehind-max-age-ms=20",
-            "--local-cache-writebehind-max-dirty=24M",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn cubestord");
+    struct DaemonGuard(Option<Child>);
+    impl Drop for DaemonGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                unsafe {
+                    libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+                }
+                let _ = child.wait();
+            }
+        }
+    }
+
+    let mut daemon = DaemonGuard(Some(
+        Command::new(srv_bin())
+            .args([
+                "--multi-instance",
+                "--config",
+                conf.to_str().unwrap(),
+                "--local-cache-writebehind-max-age-ms=20",
+                "--local-cache-writebehind-max-dirty=24M",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn cubestord"),
+    ));
 
     for _ in 0..100 {
         if ctl.exists() {
@@ -7580,6 +7594,7 @@ fn test_writebehind_custom_max_age_and_max_dirty_dataplane() {
         c.disconnect();
     }
 
+    let child = daemon.0.take().unwrap();
     unsafe {
         libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
     }
