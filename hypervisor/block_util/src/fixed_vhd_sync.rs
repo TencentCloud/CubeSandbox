@@ -55,6 +55,10 @@ impl FixedVhdSync {
 }
 
 impl AsyncIo for FixedVhdSync {
+    fn requires_aligned_segments(&self) -> bool {
+        self.raw_file_sync.requires_aligned_segments()
+    }
+
     fn notifier(&self) -> &EventFd {
         self.raw_file_sync.notifier()
     }

@@ -47,6 +47,7 @@ impl DiskFile for RawFileDisk {
 
 pub struct RawFileAsync {
     fd: RawFd,
+    direct: bool,
     io_uring: IoUring,
     eventfd: EventFd,
 }
@@ -62,6 +63,7 @@ impl RawFileAsync {
 
         Ok(RawFileAsync {
             fd,
+            direct: crate::async_io::direct_io(fd),
             io_uring,
             eventfd,
         })
@@ -69,6 +71,10 @@ impl RawFileAsync {
 }
 
 impl AsyncIo for RawFileAsync {
+    fn requires_aligned_segments(&self) -> bool {
+        self.direct
+    }
+
     fn notifier(&self) -> &EventFd {
         &self.eventfd
     }
