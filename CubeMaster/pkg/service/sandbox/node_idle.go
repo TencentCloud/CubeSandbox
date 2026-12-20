@@ -216,6 +216,13 @@ func hasWakeableRedisRecord(ctx context.Context, id string) (bool, error) {
 	return ok && info.Found, nil
 }
 
+// Start resume stages only after authorization and the concurrent-wake checks.
+func resumeIdleSandbox(ctx context.Context, req *types.UpdateRequest, hostIP string) (rsp *types.Res) {
+	stages, ctx := startUpdateTrace(ctx, req)
+	defer stages.finish(&rsp)
+	return resumeFromPauseSnapshot(ctx, req, hostIP)
+}
+
 // WakeIdleSandbox handles cold-route wake requests forwarded by CubeProxy over
 // the internal network. A concurrent successful resume is acknowledged only
 // after reading its dialable route and verifying traffic access.
@@ -302,7 +309,7 @@ func WakeIdleSandbox(ctx context.Context, id, token string) int {
 		}
 		ctx = context.WithValue(ctx, wakeAccessKey{}, access)
 		req := &types.UpdateRequest{SandboxID: id, RequestID: uuid.NewString(), Action: "resume", InstanceType: rec.InstanceType}
-		rsp := resumeFromPauseSnapshot(ctx, req, rec.NodeIP)
+		rsp := resumeIdleSandbox(ctx, req, rec.NodeIP)
 		if rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
 			log.G(ctx).Warnf("idle wake resume failed sandbox=%s snap=%s code=%d msg=%s", id, rec.SnapshotID, rsp.Ret.RetCode, rsp.Ret.RetMsg)
 			return nil
