@@ -9867,8 +9867,8 @@ mod tests {
         let state = Arc::new(state);
         let slow = state.open_session("slow", false).unwrap();
         let other = state.open_session("other", false).unwrap();
-        // Fill the single shard's budget without writing 64 MiB to the test disk.
-        slow.img.data_io.writebehind.record(0, 0, 64 << 20);
+        // Fill the single shard's budget without writing 256 MiB to the test disk.
+        slow.img.data_io.writebehind.record(0, 0, 256 << 20);
         blocked.recv_timeout(Duration::from_secs(5)).unwrap();
         let (done, result) = mpsc::channel();
         let writer = std::thread::spawn(move || {

@@ -7385,7 +7385,7 @@ fn test_shared_cache_off_and_all() {
     let srv = env.start_server(false, false);
     {
         let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
-        for page in 0..4u64 {
+        for page in 0..5u64 {
             assert_eq!(c.pwrite(page * 4096, &[0x40 + page as u8; 4096], 0), 0);
         }
         assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
@@ -7415,10 +7415,27 @@ fn test_shared_cache_off_and_all() {
     ]);
     assert_eq!(rc, 0, "{err}");
 
-    let serve = |cache_shared: bool| {
-        let backend =
-            OverlayBackend::open_with_fallback(&env.local, &env.shared, false, 0, 0, cache_shared)
-                .expect("open overlay");
+    let serve = |cache_shared: bool, max_io: Option<u64>| {
+        let backend = match max_io {
+            Some(limit) => OverlayBackend::open_with_fallback_and_cache_limit(
+                &env.local,
+                &env.shared,
+                false,
+                0,
+                0,
+                cache_shared,
+                limit,
+            ),
+            None => OverlayBackend::open_with_fallback(
+                &env.local,
+                &env.shared,
+                false,
+                0,
+                0,
+                cache_shared,
+            ),
+        }
+        .expect("open overlay");
         NbdServer::start(
             NbdConfig {
                 listen: env.listen().parse().unwrap(),
@@ -7437,7 +7454,7 @@ fn test_shared_cache_off_and_all() {
         map_entry(&raw, &info, page)
     };
 
-    let srv = serve(false);
+    let srv = serve(false, None);
     {
         let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
         assert_eq!(c.pread(0, 4096).unwrap(), vec![0x40u8; 4096]);
@@ -7446,7 +7463,20 @@ fn test_shared_cache_off_and_all() {
     srv.shutdown();
     assert_eq!(map(0), CUBESTOR_ABSENT);
 
-    let srv = serve(true);
+    // Explicit 256 KiB cap skips copy-up for a 512 KiB read.
+    let srv = serve(true, Some(256 * 1024));
+    {
+        let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
+        let large = c.pread(4 * 4096, 512 * 1024).unwrap();
+        assert_eq!(&large[..4096], &[0x44u8; 4096]);
+        assert!(large[4096..].iter().all(|byte| *byte == 0));
+        c.disconnect();
+    }
+    srv.shutdown();
+    assert_eq!(map(4), CUBESTOR_ABSENT);
+
+    // Default shared-cache-max-io = 0 (unlimited) caches small and large reads alike.
+    let srv = serve(true, None);
     {
         let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
         assert_eq!(c.pread(7 * 4096, 4096).unwrap(), vec![0u8; 4096]);
@@ -7456,7 +7486,8 @@ fn test_shared_cache_off_and_all() {
         assert_eq!(c.pread(4096, 8192).unwrap(), two_pages);
         let large = c.pread(3 * 4096, 512 * 1024).unwrap();
         assert_eq!(&large[..4096], &[0x43u8; 4096]);
-        assert!(large[4096..].iter().all(|byte| *byte == 0));
+        assert_eq!(&large[4096..8192], &[0x44u8; 4096]);
+        assert!(large[8192..].iter().all(|byte| *byte == 0));
         c.disconnect();
     }
     assert_eq!(map(7), CUBESTOR_ABSENT);
@@ -7464,8 +7495,115 @@ fn test_shared_cache_off_and_all() {
     assert_eq!(image_page(&env.local.join("vol"), 0), vec![0x40u8; 4096]);
     assert_eq!(map(1) & CUBESTOR_FROM_SHARED, CUBESTOR_FROM_SHARED);
     assert_eq!(map(2) & CUBESTOR_FROM_SHARED, CUBESTOR_FROM_SHARED);
-    assert_eq!(map(3), CUBESTOR_ABSENT);
+    assert_eq!(map(3) & CUBESTOR_FROM_SHARED, CUBESTOR_FROM_SHARED);
+    assert_eq!(image_page(&env.local.join("vol"), 3), vec![0x43u8; 4096]);
+    assert_eq!(map(4) & CUBESTOR_FROM_SHARED, CUBESTOR_FROM_SHARED);
+    assert_eq!(image_page(&env.local.join("vol"), 4), vec![0x44u8; 4096]);
     srv.shutdown();
+}
+
+#[test]
+fn test_writebehind_custom_max_age_and_max_dirty_dataplane() {
+    let env = TestEnv::new("wb-custom-limits");
+    let local = env.local.to_str().unwrap();
+    let shared = env.shared.to_str().unwrap();
+    let (rc, _, err) = run_cli(&[
+        "create",
+        "--size",
+        "16M",
+        "--dir",
+        shared,
+        "--local-dir",
+        local,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    let conf = env.root.join("cubestord.conf");
+    let ctl = env.root.join("cubestord.ctl");
+    fs::write(
+        &conf,
+        format!(
+            "[common]\nthreads = 2\ncontrol-socket = {}\n\n\
+             [frontend]\ntype = nbd\nlisten = {}\n\n\
+             [backend]\ntype = overlay\nlocal-dir = {}\nshared-dir = {}\n\
+             local-cache-policy = writebehind\n\
+             local-cache-writebehind-threads-max = 2\n\
+             local-cache-writebehind-threshold = 64K\n\
+             local-cache-writebehind-max-age-ms = 25\n\
+             local-cache-writebehind-max-dirty = 32M\n",
+            ctl.display(),
+            env.listen(),
+            env.local.display(),
+            env.shared.display()
+        ),
+    )
+    .unwrap();
+
+    struct DaemonGuard(Option<Child>);
+    impl Drop for DaemonGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                unsafe {
+                    libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+                }
+                let _ = child.wait();
+            }
+        }
+    }
+
+    let mut daemon = DaemonGuard(Some(
+        Command::new(srv_bin())
+            .args([
+                "--multi-instance",
+                "--config",
+                conf.to_str().unwrap(),
+                "--local-cache-writebehind-max-age-ms=20",
+                "--local-cache-writebehind-max-dirty=24M",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn cubestord"),
+    ));
+
+    for _ in 0..100 {
+        if ctl.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ctl.exists(), "control socket did not appear");
+
+    {
+        let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
+        // Small write (< 64K threshold) exercises the custom 20ms max-age timer path.
+        assert_eq!(c.pwrite(0, &[0x11u8; 4096], 0), 0);
+        // Larger write (>= 64K threshold) across second 8 MiB region exercises threshold path.
+        let region2_off = 8 * 1024 * 1024;
+        assert_eq!(c.pwrite(region2_off, &[0x22u8; 128 * 1024], 0), 0);
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        assert_eq!(c.pread(0, 4096).unwrap(), vec![0x11u8; 4096]);
+        assert_eq!(
+            c.pread(region2_off, 128 * 1024).unwrap(),
+            vec![0x22u8; 128 * 1024]
+        );
+        c.disconnect();
+    }
+
+    let child = daemon.0.take().unwrap();
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let output = child.wait_with_output().expect("wait cubestord");
+    assert!(
+        output.status.success(),
+        "cubestord failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

@@ -113,7 +113,7 @@ cubestorcli -c "$cfg" clone cache-base cache-child --local-cache-writebehind-thr
 cubestorcli -c "$cfg" info --name cache-child
 ```
 
-子卷模板和本地副本都保存 `writebehind` 和 `0`。按守护进程默认配置，区域内写入涉及 1024 个不同的 4 KiB 单元（`4M`），或从首次写入算起经过 100 ms 即可请求回写，以先到者为准。
+子卷模板和本地副本都保存 `writebehind` 和 `0`。按守护进程默认配置，区域内写入涉及 1024 个不同的 4 KiB 单元（`4M`），或从首次写入算起经过 `local-cache-writebehind-max-age-ms`（默认 `1000` ms）即可请求回写，以先到者为准。
 
 ### create
 

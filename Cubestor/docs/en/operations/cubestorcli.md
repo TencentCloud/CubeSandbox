@@ -113,7 +113,7 @@ cubestorcli -c "$cfg" clone cache-base cache-child --local-cache-writebehind-thr
 cubestorcli -c "$cfg" info --name cache-child
 ```
 
-The child's template and local copy both store `writebehind` and `0`. With daemon defaults, a region becomes eligible for a writeback hint after writes touch 1024 distinct 4 KiB units (`4M`) or 100 ms after the first write, whichever comes first.
+The child's template and local copy both store `writebehind` and `0`. With daemon defaults, a region becomes eligible for a writeback hint after writes touch 1024 distinct 4 KiB units (`4M`) or `local-cache-writebehind-max-age-ms` (default `1000` ms) after the first write, whichever comes first.
 
 ### create
 

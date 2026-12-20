@@ -63,6 +63,8 @@ cubestord --config /etc/cubestor/cubestord.conf --daemon
 --local-cache-policy writeback|writebehind|writearound
 --local-cache-writebehind-threads-max N     （1..=64，默认 4）
 --local-cache-writebehind-threshold SIZE    （4K 到 8M，须为 4K 的倍数，默认 4M）
+--local-cache-writebehind-max-age-ms MS     （1..=3600000，默认 1000）
+--local-cache-writebehind-max-dirty SIZE    （8M 到 64G，须为 4K 的倍数，默认 256M）
 --local-block-remap[=BOOL]
 --reclaim 0|1|2 --reclaim-low MB --reclaim-high MB --reclaim-interval SEC
 ```

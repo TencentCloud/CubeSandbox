@@ -152,7 +152,7 @@ fn print_usage() {
          \x20        --shared-dir DIR | --shared-plugin-so FILE [--shared-plugin-so-config CONFIG] | --shared-plugin-grpc ENDPOINT\n\
          \x20        [--shared-fallback-low MB] [--shared-fallback-high MB]\n\
          \x20        [--shared-cache off|all]  (default all)\n\
-         \x20        [--shared-cache-max-io SIZE]  (default 256K, 0 = unlimited)\n\
+         \x20        [--shared-cache-max-io SIZE]  (default 0 = unlimited)\n\
          \x20        [--shared-meta-cache SIZE]    (default 256M, 0 = disabled)\n\
          \x20        [--local-prealloc-window SIZE] (default 8M, 0 = disabled)\n\
          \x20        [--local-block-remap[=BOOL]]   (default true)\n\
@@ -163,6 +163,8 @@ fn print_usage() {
          \x20        writebehind requests asynchronous writeback, not durability on write.\n\
          \x20        [--local-cache-writebehind-threads-max N] (1 to 64, default 4)\n\
          \x20        [--local-cache-writebehind-threshold SIZE] (4K to 8M in multiples of 4K, default 4M)\n\
+         \x20        [--local-cache-writebehind-max-age-ms MS] (1 to 3600000, default 1000)\n\
+         \x20        [--local-cache-writebehind-max-dirty SIZE] (8M to 64G in multiples of 4K, default 256M)\n\
          Rate limit 0 = unlimited. Bandwidth accepts K/M/G (1024-based).\n\
          \x20        --vol-read-iops N --vol-read-bandwidth BYTES\n\
          \x20        --vol-write-iops N --vol-write-bandwidth BYTES\n\
