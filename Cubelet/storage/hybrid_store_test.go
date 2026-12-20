@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -103,7 +104,7 @@ func (s *HybridStore) create(ctx context.Context, name string, sizeBytes uint64,
 }
 
 func (s *HybridStore) clone(ctx context.Context, source, destination, kind string) (*cowVolume, error) {
-	return s.cloneWithOptions(ctx, source, destination, kind, true, CubestorVolumeTypeTemporary)
+	return s.cloneWithOptions(ctx, source, destination, kind, true, false, CubestorVolumeTypeTemporary)
 }
 
 func newFakeCubestorStore(t *testing.T) (*HybridStore, *[]string) {
@@ -148,7 +149,16 @@ func newFakeCubestorStore(t *testing.T) (*HybridStore, *[]string) {
 			return []byte(strings.Join(lines, "\n")), nil
 		case "prepare":
 			// Attaching needs a consistent local overlay; prepare creates it.
-			name := args[len(args)-1]
+			var name string
+			for i := 1; i+1 < len(args); i++ {
+				if args[i] == "--name" {
+					name = args[i+1]
+					break
+				}
+			}
+			if name == "" {
+				name = args[len(args)-1]
+			}
 			for _, dir := range []string{localDir, sharedDir} {
 				if err := os.WriteFile(filepath.Join(dir, name), cubestorTestImageData(8192), 0o600); err != nil {
 					return nil, err
@@ -2203,7 +2213,7 @@ func TestCubestorCloneFollowFlags(t *testing.T) {
 		{
 			name:         "snapshot rootfs omits follow because live sandbox keeps writing",
 			source:       "sb-live-rootfs-gen0",
-			wantContains: "clone --type snapshot sb-live-rootfs-gen0 tpl-snap-live-rootfs",
+			wantContains: "clone --readonly --type snapshot sb-live-rootfs-gen0 tpl-snap-live-rootfs",
 			wantNoFollow: true,
 			invoke: func(s *HybridStore) error {
 				_, err := s.CommitSnapshotRootfs(ctx, "sb-live-rootfs-gen0", "snap-live", false)
@@ -2213,7 +2223,7 @@ func TestCubestorCloneFollowFlags(t *testing.T) {
 		{
 			name:         "pause rootfs passes follow true",
 			source:       "sb-paused-rootfs-gen0",
-			wantContains: "clone --follow true --type checkpoint sb-paused-rootfs-gen0 tpl-snap-paused-rootfs",
+			wantContains: "clone --follow true --readonly --type checkpoint sb-paused-rootfs-gen0 tpl-snap-paused-rootfs",
 			invoke: func(s *HybridStore) error {
 				_, err := s.CommitSnapshotRootfs(ctx, "sb-paused-rootfs-gen0", "snap-paused", true)
 				return err
@@ -2260,7 +2270,7 @@ func TestCubestorCloneFollowFlags(t *testing.T) {
 		{
 			name:         "template build rootfs omits follow because legacy capture resumes build VM",
 			source:       "tpl-tpl1-build-rootfs",
-			wantContains: "clone --type template tpl-tpl1-build-rootfs tpl-tpl1-rootfs",
+			wantContains: "clone --readonly --type template tpl-tpl1-build-rootfs tpl-tpl1-rootfs",
 			wantNoFollow: true,
 			invoke: func(s *HybridStore) error {
 				cubestorTestImages(t, "tpl-tpl1-rootfs", 8192, s.sharedDir)
@@ -2287,6 +2297,130 @@ func TestCubestorCloneFollowFlags(t *testing.T) {
 			}
 		})
 	}
+}
+
+func assertCubestorSingleAttach(t *testing.T, calls []string, want string) {
+	t.Helper()
+	var operations []string
+	for _, call := range calls {
+		switch strings.Fields(call)[0] {
+		case "prepare", "attach", "set-local-flags", "seal":
+			operations = append(operations, call)
+		}
+	}
+	if !slices.Equal(operations, []string{want}) {
+		t.Fatalf("expected only %q, got %v", want, operations)
+	}
+}
+
+func TestCubestorLocalPolicyFlags(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("clone missing immutable rootfs source prepares readonly and reclaimable", func(t *testing.T) {
+		t.Parallel()
+		store, calls := newFakeCubestorStore(t)
+		cubestorTestImages(t, "tpl-src-rootfs", 8192, store.sharedDir)
+
+		if _, err := store.CreateSandboxRootfsFromTemplate(ctx, "sb1", "src", 0, 8192); err != nil {
+			t.Fatalf("CreateSandboxRootfsFromTemplate failed: %v", err)
+		}
+		joined := strings.Join(*calls, "\n")
+		wantPrepare := "prepare --name tpl-src-rootfs --readonly --reclaimable"
+		wantClone := "clone --follow true --type temporary tpl-src-rootfs sb-sb1-rootfs-gen0"
+		prepIdx := strings.Index(joined, wantPrepare)
+		cloneIdx := strings.Index(joined, wantClone)
+		if prepIdx < 0 || cloneIdx < 0 || prepIdx > cloneIdx {
+			t.Fatalf("expected %q before %q in:\n%s", wantPrepare, wantClone, joined)
+		}
+	})
+
+	t.Run("clone missing immutable memory source prepares readonly and reclaimable while dest stays writable", func(t *testing.T) {
+		t.Parallel()
+		store, calls := newFakeCubestorStore(t)
+		cubestorTestImages(t, "tpl-base-memory", 8192, store.sharedDir)
+
+		if _, err := store.CommitTemplateMemory(ctx, "tpl-base-memory", "snap1", 8192); err != nil {
+			t.Fatalf("CommitTemplateMemory failed: %v", err)
+		}
+		joined := strings.Join(*calls, "\n")
+		wantPrepare := "prepare --name tpl-base-memory --readonly --reclaimable"
+		wantClone := "clone --follow true --type snapshot tpl-base-memory tpl-snap1-memory"
+		prepIdx := strings.Index(joined, wantPrepare)
+		cloneIdx := strings.Index(joined, wantClone)
+		if prepIdx < 0 || cloneIdx < 0 || prepIdx > cloneIdx {
+			t.Fatalf("expected %q before %q in:\n%s", wantPrepare, wantClone, joined)
+		}
+	})
+
+	t.Run("clone existing local immutable source leaves local flags untouched", func(t *testing.T) {
+		t.Parallel()
+		store, calls := newFakeCubestorStore(t)
+		cubestorTestImages(t, "tpl-src-rootfs", 8192, store.localDir, store.sharedDir)
+
+		if _, err := store.CreateSandboxRootfsFromTemplate(ctx, "sb2", "src", 0, 8192); err != nil {
+			t.Fatalf("CreateSandboxRootfsFromTemplate failed: %v", err)
+		}
+		joined := strings.Join(*calls, "\n")
+		if strings.Contains(joined, "prepare ") || strings.Contains(joined, "set-local-flags") {
+			t.Fatalf("existing local source must not be re-prepared or mutated:\n%s", joined)
+		}
+	})
+
+	t.Run("read-only attach failure never retries without flags", func(t *testing.T) {
+		t.Parallel()
+		store, calls := newFakeCubestorStore(t)
+		base := store.run
+		store.run = func(ctx context.Context, path string, args ...string) ([]byte, error) {
+			if bare := cubestorTestArgs(args); bare[0] == "attach" {
+				*calls = append(*calls, cubestorTestCLI(args))
+				return nil, errors.New("marking failed")
+			}
+			return base(ctx, path, args...)
+		}
+		if _, err := store.ResolveReadOnlyDevPath(ctx, "tpl-src-memory", cowKindSnapshot); err == nil {
+			t.Fatal("expected attach error")
+		}
+		assertCubestorSingleAttach(t, *calls, "attach --readonly --reclaimable --name tpl-src-memory")
+	})
+
+	t.Run("writable ResolveDevPath never sets readonly or reclaimable", func(t *testing.T) {
+		t.Parallel()
+		store, calls := newFakeCubestorStore(t)
+		cubestorTestImages(t, "sb-rw-rootfs-gen0", 8192, store.sharedDir)
+
+		if _, err := store.ResolveDevPath(ctx, "sb-rw-rootfs-gen0", cowKindSnapshot); err != nil {
+			t.Fatalf("ResolveDevPath failed: %v", err)
+		}
+		joined := strings.Join(*calls, "\n")
+		if strings.Contains(joined, "--readonly") || strings.Contains(joined, "--reclaimable") || strings.Contains(joined, "prepare ") {
+			t.Fatalf("writable ResolveDevPath must not prepare with policy flags:\n%s", joined)
+		}
+	})
+
+	t.Run("template memory create and publish rely on sync without set-local-flags", func(t *testing.T) {
+		t.Parallel()
+		store, calls := newFakeCubestorStore(t)
+		tplCtx := WithCubestorVolumeType(ctx, CubestorVolumeTypeTemplate)
+
+		vol, err := store.CreateMemoryVolume(tplCtx, "tpl-mem-sync", 8192)
+		if err != nil {
+			t.Fatalf("CreateMemoryVolume failed: %v", err)
+		}
+		if err := store.DeactivateByKind(ctx, vol.VolumeName, vol.Kind); err != nil {
+			t.Fatalf("DeactivateByKind failed: %v", err)
+		}
+		if err := store.PublishTemplateMemory(ctx, vol.VolumeName); err != nil {
+			t.Fatalf("PublishTemplateMemory failed: %v", err)
+		}
+		joined := strings.Join(*calls, "\n")
+		if strings.Contains(joined, "set-local-flags") || strings.Contains(joined, "--readonly") || strings.Contains(joined, "--reclaimable") {
+			t.Fatalf("template memory create/publish must not pass explicit policy flags:\n%s", joined)
+		}
+		if !strings.Contains(joined, "sync --name tpl-tpl-mem-sync-memory") {
+			t.Fatalf("expected sync call in:\n%s", joined)
+		}
+	})
 }
 
 func TestCubestorCreateVolumeTypeFlags(t *testing.T) {
@@ -2807,6 +2941,424 @@ func TestCubestorRollbackDeriveNewGenCleansUpOnResizeError(t *testing.T) {
 	if !deleted {
 		t.Fatalf("expected cleanup delete after resize error, calls=%v", *calls)
 	}
+}
+
+func TestCubestorRollbackDeriveNewGenPreparesMissingLocalBeforeResize(t *testing.T) {
+	t.Parallel()
+	store, calls := newFakeCubestorStore(t)
+	src := "tpl-src-rootfs"
+	dest := "sb-sb3-rootfs-gen0"
+	cubestorTestImages(t, src, 8192, store.localDir, store.sharedDir)
+
+	origRun := store.run
+	store.run = func(ctx context.Context, bin string, args ...string) ([]byte, error) {
+		trimmed := cubestorTestArgs(args)
+		switch trimmed[0] {
+		case "clone":
+			*calls = append(*calls, cubestorTestCLI(args))
+			// Simulate level-2 reclaim removing the local source right before
+			// `cubestorcli clone` opens it, causing a shared-only clone that
+			// writes sharedDir/<dest> without localDir/<dest>.
+			cubestorTestImages(t, dest, 8192, store.sharedDir)
+			return nil, nil
+		case "resize":
+			if _, err := os.Stat(filepath.Join(store.localDir, dest)); err != nil {
+				*calls = append(*calls, cubestorTestCLI(args))
+				return cubestorTestJSONError(cubestorErrVolumeNotFound, "resize", "open local "+dest+": No such file or directory"), errors.New("exit status 1")
+			}
+		}
+		return origRun(ctx, bin, args...)
+	}
+
+	vol, err := store.RollbackDeriveNewGen(context.Background(), "sb3", src, 0, 16384)
+	if err != nil {
+		t.Fatalf("RollbackDeriveNewGen failed: %v", err)
+	}
+	if vol.SizeBytes != 16384 || !vol.Resized || vol.FilePath != "/dev/nbd7" {
+		t.Fatalf("unexpected volume: %+v", vol)
+	}
+
+	var cloneIdx, prepareIdx, resizeIdx = -1, -1, -1
+	for i, c := range *calls {
+		switch {
+		case strings.HasPrefix(c, "clone "):
+			cloneIdx = i
+		case c == "prepare --name "+dest:
+			prepareIdx = i
+		case strings.Contains(c, "--readonly") || strings.Contains(c, "--reclaimable"):
+			t.Fatalf("writable resize prepare must not pass policy flags: %q", c)
+		case c == "resize --name "+dest+" --size 16384":
+			resizeIdx = i
+		}
+	}
+	if cloneIdx < 0 || prepareIdx < 0 || resizeIdx < 0 || !(cloneIdx < prepareIdx && prepareIdx < resizeIdx) {
+		t.Fatalf("expected clone < unmarked prepare < resize, got clone=%d prepare=%d resize=%d calls=%v",
+			cloneIdx, prepareIdx, resizeIdx, *calls)
+	}
+}
+
+func TestCubestorCloneReMaterializesWhenLocalSourceReclaimedBeforeReadLock(t *testing.T) {
+	t.Parallel()
+	store, calls := newFakeCubestorStore(t)
+	src := "tpl-race-rootfs"
+	cubestorTestImages(t, src, 8192, store.localDir, store.sharedDir)
+
+	// Hold the source lock so CreateSandboxRootfsFromTemplate completes its
+	// optimistic os.Stat (choosing sharedSource=true) and blocks waiting for
+	// rlock(src). Then remove localDir/<src> to simulate level-2 reclaim.
+	unlock := store.nameLocks.lock(src)
+	done := make(chan error, 1)
+	go func() {
+		_, err := store.CreateSandboxRootfsFromTemplate(context.Background(), "sb-race", "race", 0, 8192)
+		done <- err
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		store.nameLocks.mu.Lock()
+		entry := store.nameLocks.locks[src]
+		waiting := entry != nil && entry.refs >= 2
+		store.nameLocks.mu.Unlock()
+		if waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			unlock()
+			t.Fatal("timed out waiting for cloneWithOptions to queue on source read lock")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	if err := os.Remove(filepath.Join(store.localDir, src)); err != nil {
+		unlock()
+		t.Fatalf("remove local source: %v", err)
+	}
+	unlock()
+
+	if err := <-done; err != nil {
+		t.Fatalf("CreateSandboxRootfsFromTemplate failed after source reclaim: %v", err)
+	}
+	joined := strings.Join(*calls, "\n")
+	wantPrepare := "prepare --name " + src + " --readonly --reclaimable"
+	wantClone := "clone --follow true --type temporary " + src + " sb-sb-race-rootfs-gen0"
+	prepIdx := strings.Index(joined, wantPrepare)
+	cloneIdx := strings.Index(joined, wantClone)
+	if prepIdx < 0 || cloneIdx < 0 || prepIdx > cloneIdx {
+		t.Fatalf("expected %q before %q in:\n%s", wantPrepare, wantClone, joined)
+	}
+}
+
+func TestCubestorImmutableSourcePrepareLocks(t *testing.T) {
+	t.Parallel()
+
+	t.Run("cold source prepares once and clones run in parallel", func(t *testing.T) {
+		t.Parallel()
+		const workers = 10
+		store, calls := newFakeCubestorStore(t)
+		store.timeout = 5 * time.Second
+		src := "tpl-cold-parallel-rootfs"
+		cubestorTestImages(t, src, 8192, store.sharedDir)
+
+		origRun := store.run
+		prepareStarted := make(chan struct{})
+		releasePrepare := make(chan struct{})
+		cloneEntered := make(chan struct{}, workers)
+		releaseClones := make(chan struct{})
+		var prepareCount atomic.Int32
+
+		store.run = func(ctx context.Context, bin string, args ...string) ([]byte, error) {
+			switch cubestorTestArgs(args)[0] {
+			case "prepare":
+				if prepareCount.Add(1) == 1 {
+					close(prepareStarted)
+					<-releasePrepare
+				}
+			case "clone":
+				cloneEntered <- struct{}{}
+				<-releaseClones
+			}
+			return origRun(ctx, bin, args...)
+		}
+
+		errs := make(chan error, workers)
+		for i := 0; i < workers; i++ {
+			dest := fmt.Sprintf("sb-cold-%d-rootfs-gen0", i)
+			go func() {
+				_, err := store.cloneWithOptions(context.Background(), src, dest, cowKindSnapshot, true, false, CubestorVolumeTypeTemporary)
+				errs <- err
+			}()
+		}
+
+		select {
+		case <-prepareStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for first prepare to start")
+		}
+
+		// Wait until all remaining workers queue on prepareLocks(src).
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			store.prepareLocks.mu.Lock()
+			entry := store.prepareLocks.locks[src]
+			queued := entry != nil && entry.refs == workers
+			store.prepareLocks.mu.Unlock()
+			if queued {
+				break
+			}
+			if time.Now().After(deadline) {
+				close(releasePrepare)
+				close(releaseClones)
+				t.Fatalf("timed out waiting for %d workers to queue on prepareLocks", workers)
+			}
+			time.Sleep(time.Millisecond)
+		}
+		close(releasePrepare)
+
+		// All workers must enter clone concurrently once prepare finishes.
+		for i := 0; i < workers; i++ {
+			select {
+			case <-cloneEntered:
+			case <-time.After(3 * time.Second):
+				close(releaseClones)
+				t.Fatalf("only %d/%d workers entered clone concurrently", i, workers)
+			}
+		}
+		close(releaseClones)
+
+		for i := 0; i < workers; i++ {
+			if err := <-errs; err != nil {
+				t.Fatalf("clone worker failed: %v", err)
+			}
+		}
+		if got := prepareCount.Load(); got != 1 {
+			t.Fatalf("prepare count = %d, want 1", got)
+		}
+		joined := strings.Join(*calls, "\n")
+		if got := strings.Count(joined, "prepare --name "+src+" --readonly --reclaimable"); got != 1 {
+			t.Fatalf("expected exactly 1 readonly+reclaimable prepare, got %d:\n%s", got, joined)
+		}
+	})
+
+	t.Run("hot source skips prepare and overlaps clones", func(t *testing.T) {
+		t.Parallel()
+		const workers = 4
+		store, calls := newFakeCubestorStore(t)
+		store.timeout = 5 * time.Second
+		src := "tpl-hot-parallel-rootfs"
+		cubestorTestImages(t, src, 8192, store.localDir, store.sharedDir)
+
+		origRun := store.run
+		cloneEntered := make(chan struct{}, workers)
+		releaseClones := make(chan struct{})
+		store.run = func(ctx context.Context, bin string, args ...string) ([]byte, error) {
+			if cubestorTestArgs(args)[0] == "clone" {
+				cloneEntered <- struct{}{}
+				<-releaseClones
+			}
+			return origRun(ctx, bin, args...)
+		}
+
+		errs := make(chan error, workers)
+		for i := 0; i < workers; i++ {
+			dest := fmt.Sprintf("sb-hot-%d-rootfs-gen0", i)
+			go func() {
+				_, err := store.cloneWithOptions(context.Background(), src, dest, cowKindSnapshot, true, false, CubestorVolumeTypeTemporary)
+				errs <- err
+			}()
+		}
+
+		for i := 0; i < workers; i++ {
+			select {
+			case <-cloneEntered:
+			case <-time.After(3 * time.Second):
+				close(releaseClones)
+				t.Fatalf("only %d/%d hot clones entered concurrently", i, workers)
+			}
+		}
+		close(releaseClones)
+
+		for i := 0; i < workers; i++ {
+			if err := <-errs; err != nil {
+				t.Fatalf("hot clone failed: %v", err)
+			}
+		}
+		if joined := strings.Join(*calls, "\n"); strings.Contains(joined, "prepare ") {
+			t.Fatalf("hot source must not run prepare:\n%s", joined)
+		}
+	})
+
+	t.Run("missing shared source returns error and releases all locks", func(t *testing.T) {
+		t.Parallel()
+		store, _ := newFakeCubestorStore(t)
+		src := "tpl-deleted-rootfs"
+		origRun := store.run
+		store.run = func(ctx context.Context, bin string, args ...string) ([]byte, error) {
+			if cubestorTestArgs(args)[0] == "prepare" {
+				return cubestorTestJSONError(cubestorErrVolumeNotFound, "prepare", "open shared "+src+": No such file or directory"), errors.New("exit status 1")
+			}
+			return origRun(ctx, bin, args...)
+		}
+
+		_, err := store.cloneWithOptions(context.Background(), src, "sb-del-rootfs-gen0", cowKindSnapshot, true, false, CubestorVolumeTypeTemporary)
+		if err == nil || !isCubestorObjectMissing(err) {
+			t.Fatalf("cloneWithOptions err = %v, want VOLUME_NOT_FOUND", err)
+		}
+		store.prepareLocks.mu.Lock()
+		prepLen := len(store.prepareLocks.locks)
+		store.prepareLocks.mu.Unlock()
+		store.nameLocks.mu.Lock()
+		nameLen := len(store.nameLocks.locks)
+		store.nameLocks.mu.Unlock()
+		if prepLen != 0 || nameLen != 0 {
+			t.Fatalf("expected all locks released, got prepareLocks=%d nameLocks=%d", prepLen, nameLen)
+		}
+	})
+
+	t.Run("failed first prepare allows waiter to retry with its own context", func(t *testing.T) {
+		t.Parallel()
+		store, _ := newFakeCubestorStore(t)
+		store.timeout = 5 * time.Second
+		src := "tpl-retry-rootfs"
+		cubestorTestImages(t, src, 8192, store.sharedDir)
+
+		origRun := store.run
+		firstPrepareStarted := make(chan struct{})
+		var prepareCount atomic.Int32
+		store.run = func(ctx context.Context, bin string, args ...string) ([]byte, error) {
+			if cubestorTestArgs(args)[0] == "prepare" {
+				if prepareCount.Add(1) == 1 {
+					close(firstPrepareStarted)
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+			}
+			return origRun(ctx, bin, args...)
+		}
+
+		firstCtx, cancelFirst := context.WithCancel(context.Background())
+		firstDone := make(chan error, 1)
+		go func() {
+			_, err := store.cloneWithOptions(firstCtx, src, "sb-first-rootfs-gen0", cowKindSnapshot, true, false, CubestorVolumeTypeTemporary)
+			firstDone <- err
+		}()
+
+		select {
+		case <-firstPrepareStarted:
+		case <-time.After(3 * time.Second):
+			cancelFirst()
+			t.Fatal("timed out waiting for first prepare")
+		}
+
+		waiterDone := make(chan error, 2)
+		for i := 0; i < 2; i++ {
+			dest := fmt.Sprintf("sb-waiter-%d-rootfs-gen0", i)
+			go func() {
+				_, err := store.cloneWithOptions(context.Background(), src, dest, cowKindSnapshot, true, false, CubestorVolumeTypeTemporary)
+				waiterDone <- err
+			}()
+		}
+
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			store.prepareLocks.mu.Lock()
+			entry := store.prepareLocks.locks[src]
+			queued := entry != nil && entry.refs == 3
+			store.prepareLocks.mu.Unlock()
+			if queued {
+				break
+			}
+			if time.Now().After(deadline) {
+				cancelFirst()
+				t.Fatal("timed out waiting for waiters to queue on prepareLocks")
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		cancelFirst()
+		if err := <-firstDone; !errors.Is(err, context.Canceled) {
+			t.Fatalf("first caller err = %v, want context.Canceled", err)
+		}
+		for i := 0; i < 2; i++ {
+			if err := <-waiterDone; err != nil {
+				t.Fatalf("waiter %d failed: %v", i, err)
+			}
+		}
+		if got := prepareCount.Load(); got != 2 {
+			t.Fatalf("prepare count = %d, want 2 (1 canceled + 1 retry)", got)
+		}
+	})
+
+	t.Run("same destination stays serialized", func(t *testing.T) {
+		t.Parallel()
+		store, _ := newFakeCubestorStore(t)
+		store.timeout = 5 * time.Second
+		src := "tpl-mutex-rootfs"
+		dest := "sb-same-dest-rootfs-gen0"
+		cubestorTestImages(t, src, 8192, store.localDir, store.sharedDir)
+
+		origRun := store.run
+		firstCloneEntered := make(chan struct{})
+		releaseFirstClone := make(chan struct{})
+		var activeClones atomic.Int32
+		var overlap atomic.Bool
+		var cloneSeq atomic.Int32
+
+		store.run = func(ctx context.Context, bin string, args ...string) ([]byte, error) {
+			if cubestorTestArgs(args)[0] == "clone" {
+				if activeClones.Add(1) > 1 {
+					overlap.Store(true)
+				}
+				defer activeClones.Add(-1)
+				if cloneSeq.Add(1) == 1 {
+					close(firstCloneEntered)
+					<-releaseFirstClone
+				}
+			}
+			return origRun(ctx, bin, args...)
+		}
+
+		done := make(chan error, 2)
+		go func() {
+			_, err := store.cloneWithOptions(context.Background(), src, dest, cowKindSnapshot, true, false, CubestorVolumeTypeTemporary)
+			done <- err
+		}()
+		select {
+		case <-firstCloneEntered:
+		case <-time.After(3 * time.Second):
+			close(releaseFirstClone)
+			t.Fatal("timed out waiting for first clone")
+		}
+		go func() {
+			_, err := store.cloneWithOptions(context.Background(), src, dest, cowKindSnapshot, true, false, CubestorVolumeTypeTemporary)
+			done <- err
+		}()
+
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			store.nameLocks.mu.Lock()
+			entry := store.nameLocks.locks[dest]
+			queued := entry != nil && entry.refs >= 2
+			store.nameLocks.mu.Unlock()
+			if queued {
+				break
+			}
+			if time.Now().After(deadline) {
+				close(releaseFirstClone)
+				t.Fatal("timed out waiting for second clone to queue on destination lock")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		close(releaseFirstClone)
+
+		for i := 0; i < 2; i++ {
+			if err := <-done; err != nil {
+				t.Fatalf("clone %d failed: %v", i, err)
+			}
+		}
+		if overlap.Load() {
+			t.Fatal("same-destination clones overlapped")
+		}
+	})
 }
 
 func TestCubestorCloneFailureCleansUpPartialDestination(t *testing.T) {
