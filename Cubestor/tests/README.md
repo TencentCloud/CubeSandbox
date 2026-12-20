@@ -104,7 +104,7 @@ directly, not a frontend or a guest.
 `tail`/`tails` write 512 KiB to one/64 volumes, below the default threshold.
 Linux `cachestat` (6.5+) samples dirty + writeback pages at 0, 250 and
 1000 ms before an explicit flush. Check that idle batches drain; a clean
-page is not proof of durability. After 100 ms a batch is eligible for a
+page is not proof of durability. After `local-cache-writebehind-max-age-ms` (default 1000 ms) a batch is eligible for a
 hint, not guaranteed to complete. Under load the queue can drop hints;
 kernel writeback still applies.
 

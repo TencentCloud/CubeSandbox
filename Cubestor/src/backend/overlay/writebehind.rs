@@ -15,13 +15,20 @@ use std::time::{Duration, Instant};
 
 const PAGE: u64 = 4096;
 const REGION: u64 = 8 << 20;
-const MAX_AGE: Duration = Duration::from_millis(100);
+const DEFAULT_MAX_AGE_MS: u64 = 1000;
+const MIN_MAX_AGE_MS: u64 = 1;
+const MAX_MAX_AGE_MS: u64 = 3_600_000;
+const DEFAULT_MAX_DIRTY_BYTES: u64 = 256 << 20;
+const MIN_MAX_DIRTY_BYTES: u64 = REGION;
+const MAX_MAX_DIRTY_BYTES: u64 = 64 << 30;
 
 /// Startup settings shared by all local images in a backend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WriteBehindConfig {
     pub(crate) max_threads: usize,
     pub(crate) threshold_bytes: u64,
+    pub(crate) max_age_ms: u64,
+    pub(crate) max_dirty_bytes: u64,
 }
 
 impl Default for WriteBehindConfig {
@@ -29,19 +36,39 @@ impl Default for WriteBehindConfig {
         Self {
             max_threads: 4,
             threshold_bytes: 4 << 20,
+            max_age_ms: DEFAULT_MAX_AGE_MS,
+            max_dirty_bytes: DEFAULT_MAX_DIRTY_BYTES,
         }
     }
 }
 
 impl WriteBehindConfig {
     pub fn new(max_threads: usize, threshold_bytes: u64) -> Result<Self, String> {
+        Self::with_limits(
+            max_threads,
+            threshold_bytes,
+            DEFAULT_MAX_AGE_MS,
+            DEFAULT_MAX_DIRTY_BYTES,
+        )
+    }
+
+    pub fn with_limits(
+        max_threads: usize,
+        threshold_bytes: u64,
+        max_age_ms: u64,
+        max_dirty_bytes: u64,
+    ) -> Result<Self, String> {
         if !(1..=64).contains(&max_threads) {
             return Err("local-cache-writebehind-threads-max must be between 1 and 64".into());
         }
         Self::validate_threshold(threshold_bytes)?;
+        Self::validate_max_age_ms(max_age_ms)?;
+        Self::validate_max_dirty_bytes(max_dirty_bytes)?;
         Ok(Self {
             max_threads,
             threshold_bytes,
+            max_age_ms,
+            max_dirty_bytes,
         })
     }
 
@@ -54,10 +81,32 @@ impl WriteBehindConfig {
         Ok(())
     }
 
+    pub fn validate_max_age_ms(ms: u64) -> Result<(), String> {
+        if !(MIN_MAX_AGE_MS..=MAX_MAX_AGE_MS).contains(&ms) {
+            return Err(format!(
+                "local-cache-writebehind-max-age-ms must be between {MIN_MAX_AGE_MS} and {MAX_MAX_AGE_MS}"
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate_max_dirty_bytes(bytes: u64) -> Result<(), String> {
+        if !(MIN_MAX_DIRTY_BYTES..=MAX_MAX_DIRTY_BYTES).contains(&bytes) || bytes % PAGE != 0 {
+            return Err(
+                "local-cache-writebehind-max-dirty must be a multiple of 4K from 8M to 64G".into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn max_age(self) -> Duration {
+        Duration::from_millis(self.max_age_ms)
+    }
+
     // Charge queued and in-flight hints in whole pages, not actual kernel
     // dirty bytes. Even the largest per-volume threshold must fit.
     fn queue_limit(self) -> u64 {
-        ((64 << 20) / PAGE / self.max_threads as u64 * PAGE).max(REGION)
+        (self.max_dirty_bytes / PAGE / self.max_threads as u64 * PAGE).max(REGION)
     }
 }
 
@@ -123,9 +172,9 @@ struct Region {
 }
 
 impl Region {
-    fn new(now: Instant) -> Self {
+    fn new(now: Instant, max_age: Duration) -> Self {
         Self {
-            due: now + MAX_AGE,
+            due: now + max_age,
             first: REGION,
             end: 0,
             bytes: 0,
@@ -190,6 +239,7 @@ impl State {
 
     fn record(&mut self, id: u64, data_begin: u64, mut off: u64, len: u64, now: Instant) -> bool {
         let limit = self.config.queue_limit();
+        let max_age = self.config.max_age();
         let volume = self.volumes.get_mut(&id).unwrap();
         if self.stop || volume.disabled || len == 0 || self.queued == limit {
             return false;
@@ -209,7 +259,7 @@ impl State {
             let region = volume
                 .regions
                 .entry(base)
-                .or_insert_with(|| Region::new(now));
+                .or_insert_with(|| Region::new(now, max_age));
             let before = region.bytes;
             self.queued += region.mark(off - base, next - base);
             if before < volume.threshold && region.bytes >= volume.threshold {
@@ -453,12 +503,13 @@ mod tests {
         let start = Instant::now();
         let later = start + Duration::from_millis(20);
         let base = 128 * 1024;
+        let max_age = state.config.max_age();
         assert!(state.record(1, base, base, 512, start));
         for _ in 0..2048 {
             assert!(!state.record(1, base, base + 512, 512, later));
         }
         assert_eq!(state.queued, PAGE);
-        assert_eq!(state.deadlines.first(), Some(&(start + MAX_AGE, 1, base)));
+        assert_eq!(state.deadlines.first(), Some(&(start + max_age, 1, base)));
         let threshold = state.config.threshold_bytes;
         assert!(state.record(1, base, base + PAGE, threshold - PAGE, later));
         assert_eq!(state.queued, threshold);
@@ -519,7 +570,8 @@ mod tests {
 
     #[test]
     fn timer_submits_without_queue_lock_and_pins_fd_across_close() {
-        let queue = Arc::new(Queue::default());
+        let config = WriteBehindConfig::with_limits(4, 4 << 20, 50, 64 << 20).unwrap();
+        let queue = Arc::new(Queue::new(config));
         let fd = file();
         let weak = Arc::downgrade(&fd);
         let tracker = queue.register(1, "test", &fd, 0);
@@ -541,7 +593,7 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(5)).unwrap(),
             (PAGE, PAGE)
         );
-        assert!(start.elapsed() >= MAX_AGE);
+        assert!(start.elapsed() >= config.max_age());
         // Submit is still blocked. A write to the same region must get its
         // own batch and closing the image must not close the in-use fd.
         tracker.record(0, PAGE, PAGE);
@@ -573,12 +625,13 @@ mod tests {
         assert!(!Arc::ptr_eq(a_queue, &b.0.as_ref().unwrap().queue));
         let mut state = lock_unpoison(&a_queue.state);
         let now = Instant::now();
+        let max_age = state.config.max_age();
         state.record(1, 0, 0, PAGE, now);
         state.record(3, 0, 0, PAGE, now);
-        assert_eq!(state.deadlines.first().unwrap().0, now + MAX_AGE);
+        assert_eq!(state.deadlines.first().unwrap().0, now + max_age);
         state.record(1, 0, PAGE, PAGE, now);
         assert_eq!(state.deadlines.first(), Some(&(now, 1, 0)));
-        assert_eq!(state.volumes[&3].regions[&0].due, now + MAX_AGE);
+        assert_eq!(state.volumes[&3].regions[&0].due, now + max_age);
         drop(state);
         let queue = Arc::clone(a_queue);
         drop((a, b, c));
@@ -604,13 +657,14 @@ mod tests {
         {
             let mut state = lock_unpoison(&queue.state);
             let now = Instant::now();
+            let max_age = state.config.max_age();
             for id in 1..=3 {
                 state.record(id, 0, 0, 8192, now);
             }
             assert_eq!(state.deadlines.first(), Some(&(now, 2, 0)));
-            assert_eq!(state.volumes[&1].regions[&0].due, now + MAX_AGE);
+            assert_eq!(state.volumes[&1].regions[&0].due, now + max_age);
             state.record(3, 0, 0, 4 << 20, now);
-            assert_eq!(state.volumes[&3].regions[&0].due, now + MAX_AGE);
+            assert_eq!(state.volumes[&3].regions[&0].due, now + max_age);
             assert_eq!(state.config.queue_limit(), REGION);
         }
         drop(small);
@@ -659,5 +713,71 @@ mod tests {
         assert!(!state.volumes[&2].disabled);
         assert_eq!(state.deadlines.len(), 1);
         assert_eq!(state.queued, 2 << 20);
+    }
+
+    #[test]
+    fn custom_max_age_and_max_dirty_control_deadline_and_queue_limit() {
+        let config = WriteBehindConfig::with_limits(2, 4 << 20, 25, 40 << 20).unwrap();
+        assert_eq!(config.max_age(), Duration::from_millis(25));
+        assert_eq!(config.queue_limit(), 20 << 20);
+
+        let queue = Arc::new(Queue::new(config));
+        let _tracker = queue.register(1, "custom", &file(), 0);
+        let mut state = lock_unpoison(&queue.state);
+        let now = Instant::now();
+        assert!(state.record(1, 0, 0, PAGE, now));
+        assert_eq!(
+            state.deadlines.first(),
+            Some(&(now + Duration::from_millis(25), 1, 0))
+        );
+        // Filling the 20 MiB per-shard queue limit stops queueing further hints.
+        assert!(state.record(1, 0, REGION, 8 << 20, now));
+        assert!(!state.record(1, 0, 2 * REGION, 8 << 20, now));
+        assert!(state.record(1, 0, 3 * REGION, 8 << 20, now));
+        assert_eq!(state.queued, 20 << 20);
+        assert!(!state.record(1, 0, 4 * REGION, PAGE, now));
+
+        // Shard floor stays at REGION (8 MiB) when max_dirty / max_threads < REGION.
+        let floored = WriteBehindConfig::with_limits(8, 4 << 20, 50, 16 << 20).unwrap();
+        assert_eq!(floored.queue_limit(), REGION);
+
+        // Validation rejects out-of-range and unaligned values.
+        assert!(WriteBehindConfig::with_limits(4, 4 << 20, 0, 64 << 20).is_err());
+        assert!(WriteBehindConfig::with_limits(4, 4 << 20, MAX_MAX_AGE_MS + 1, 64 << 20).is_err());
+        assert!(WriteBehindConfig::with_limits(4, 4 << 20, 100, REGION - PAGE).is_err());
+        assert!(WriteBehindConfig::with_limits(4, 4 << 20, 100, (16 << 20) + 512).is_err());
+        assert!(
+            WriteBehindConfig::with_limits(4, 4 << 20, 100, MAX_MAX_DIRTY_BYTES + PAGE).is_err()
+        );
+    }
+
+    #[test]
+    fn custom_max_age_timer_submits_at_configured_interval() {
+        let config = WriteBehindConfig::with_limits(1, 4 << 20, 20, 16 << 20).unwrap();
+        let queue = Arc::new(Queue::new(config));
+        let tracker = queue.register(1, "fast-age", &file(), 0);
+        let (tx, rx) = mpsc::channel();
+        let run = Arc::clone(&queue);
+        let handle = thread::spawn(move || {
+            run.run(|_, off, len| {
+                tx.send((off, len)).unwrap();
+                lock_unpoison(&run.state).stop = true;
+                Ok(())
+            })
+        });
+        let start = Instant::now();
+        tracker.record(0, PAGE, PAGE);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (PAGE, PAGE)
+        );
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_millis(20));
+        assert!(
+            elapsed < Duration::from_millis(90),
+            "expected custom 20ms max-age to fire before default 1000ms, got {elapsed:?}"
+        );
+        drop(tracker);
+        handle.join().unwrap();
     }
 }

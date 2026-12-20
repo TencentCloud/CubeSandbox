@@ -240,6 +240,8 @@ const OVERLAY_KEYS: &[&str] = &[
     "local-cache-policy",
     "local-cache-writebehind-threads-max",
     "local-cache-writebehind-threshold",
+    "local-cache-writebehind-max-age-ms",
+    "local-cache-writebehind-max-dirty",
     "local-block-remap",
     "reclaim",
     "reclaim-low",
@@ -262,6 +264,8 @@ const FILE_KEYS: &[&str] = &[
     "local-cache-policy",
     "local-cache-writebehind-threads-max",
     "local-cache-writebehind-threshold",
+    "local-cache-writebehind-max-age-ms",
+    "local-cache-writebehind-max-dirty",
     "local-read-iops",
     "local-read-bandwidth",
     "local-write-iops",
@@ -651,7 +655,9 @@ fn apply_flag(
         }
         "local-cache-policy"
         | "local-cache-writebehind-threads-max"
-        | "local-cache-writebehind-threshold" => {
+        | "local-cache-writebehind-threshold"
+        | "local-cache-writebehind-max-age-ms"
+        | "local-cache-writebehind-max-dirty" => {
             let v = take_val(args, i, inline, &format!("--{name}"))?;
             insert(sections, "backend", name, v, "command line")?;
         }
@@ -1201,9 +1207,17 @@ fn parse_local_cache(
         Some(value) => parse_size_key("local-cache-writebehind-threshold", value)?,
         None => defaults.threshold_bytes,
     };
+    let max_age_ms = match map.get("local-cache-writebehind-max-age-ms") {
+        Some(value) => parse_u64_key("local-cache-writebehind-max-age-ms", value)?,
+        None => defaults.max_age_ms,
+    };
+    let max_dirty_bytes = match map.get("local-cache-writebehind-max-dirty") {
+        Some(value) => parse_size_key("local-cache-writebehind-max-dirty", value)?,
+        None => defaults.max_dirty_bytes,
+    };
     Ok((
         policy,
-        WriteBehindConfig::new(max_threads, threshold_bytes)?,
+        WriteBehindConfig::with_limits(max_threads, threshold_bytes, max_age_ms, max_dirty_bytes)?,
     ))
 }
 
@@ -2242,7 +2256,7 @@ sync-bandwidth = 100M
         assert!(err.contains("local-block-remap"), "{err}");
     }
 
-    fn local_cache_settings(args: &[String]) -> (super::LocalCachePolicy, usize, u64) {
+    fn local_cache_settings(args: &[String]) -> (super::LocalCachePolicy, usize, u64, u64, u64) {
         let (cfg, _) = super::load(args).unwrap();
         match cfg.backend {
             super::BackendConfig::Local {
@@ -2258,6 +2272,8 @@ sync-bandwidth = 100M
                 local_cache_policy,
                 writebehind.max_threads,
                 writebehind.threshold_bytes,
+                writebehind.max_age_ms,
+                writebehind.max_dirty_bytes,
             ),
         }
     }
@@ -2280,7 +2296,10 @@ sync-bandwidth = 100M
         ] {
             let mut base = vec!["cubestord".to_string()];
             base.extend(backend.into_iter().map(str::to_string));
-            assert_eq!(local_cache_settings(&base), (WriteBack, 4, 4 << 20));
+            assert_eq!(
+                local_cache_settings(&base),
+                (WriteBack, 4, 4 << 20, 1000, 256 << 20)
+            );
             for (raw, expected) in [
                 ("writeback", WriteBack),
                 ("writebehind", WriteBehind),
@@ -2292,8 +2311,13 @@ sync-bandwidth = 100M
                     raw.into(),
                     "--local-cache-writebehind-threads-max=1".into(),
                     "--local-cache-writebehind-threshold=4K".into(),
+                    "--local-cache-writebehind-max-age-ms=250".into(),
+                    "--local-cache-writebehind-max-dirty=128M".into(),
                 ]);
-                assert_eq!(local_cache_settings(&args), (expected, 1, 4096));
+                assert_eq!(
+                    local_cache_settings(&args),
+                    (expected, 1, 4096, 250, 128 << 20)
+                );
             }
         }
     }
@@ -2309,7 +2333,9 @@ sync-bandwidth = 100M
             "[backend]\ntype = local\ndir = /tmp/local\n\
              local-cache-policy = writearound\n\
              local-cache-writebehind-threads-max = 2\n\
-             local-cache-writebehind-threshold = 12K\n",
+             local-cache-writebehind-threshold = 12K\n\
+             local-cache-writebehind-max-age-ms = 500\n\
+             local-cache-writebehind-max-dirty = 96M\n",
         )
         .unwrap();
         let mut args = vec![
@@ -2317,15 +2343,25 @@ sync-bandwidth = 100M
             "--config".into(),
             path.display().to_string(),
         ];
-        assert_eq!(local_cache_settings(&args), (WriteAround, 2, 12 << 10));
+        assert_eq!(
+            local_cache_settings(&args),
+            (WriteAround, 2, 12 << 10, 500, 96 << 20)
+        );
         args.extend([
             "--local-cache-policy=writebehind".into(),
             "--local-cache-writebehind-threads-max".into(),
             "64".into(),
             "--local-cache-writebehind-threshold".into(),
             "8M".into(),
+            "--local-cache-writebehind-max-age-ms".into(),
+            "50".into(),
+            "--local-cache-writebehind-max-dirty".into(),
+            "256M".into(),
         ]);
-        assert_eq!(local_cache_settings(&args), (WriteBehind, 64, 8 << 20));
+        assert_eq!(
+            local_cache_settings(&args),
+            (WriteBehind, 64, 8 << 20, 50, 256 << 20)
+        );
         std::fs::remove_file(path).unwrap();
     }
 
@@ -2343,6 +2379,14 @@ sync-bandwidth = 100M
             (
                 "local-cache-writebehind-threshold",
                 &["0", "2K", "4097", "9M", "-4K", "bad"][..],
+            ),
+            (
+                "local-cache-writebehind-max-age-ms",
+                &["0", "3600001", "-1", "bad"][..],
+            ),
+            (
+                "local-cache-writebehind-max-dirty",
+                &["0", "4M", "8388609", "65G", "-8M", "bad"][..],
             ),
         ] {
             for value in values {

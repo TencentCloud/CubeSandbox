@@ -163,6 +163,8 @@ fn print_usage() {
          \x20        writebehind requests asynchronous writeback, not durability on write.\n\
          \x20        [--local-cache-writebehind-threads-max N] (1 to 64, default 4)\n\
          \x20        [--local-cache-writebehind-threshold SIZE] (4K to 8M in multiples of 4K, default 4M)\n\
+         \x20        [--local-cache-writebehind-max-age-ms MS] (1 to 3600000, default 1000)\n\
+         \x20        [--local-cache-writebehind-max-dirty SIZE] (8M to 64G in multiples of 4K, default 256M)\n\
          Rate limit 0 = unlimited. Bandwidth accepts K/M/G (1024-based).\n\
          \x20        --vol-read-iops N --vol-read-bandwidth BYTES\n\
          \x20        --vol-write-iops N --vol-write-bandwidth BYTES\n\

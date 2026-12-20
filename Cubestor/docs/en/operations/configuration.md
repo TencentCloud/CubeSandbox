@@ -67,7 +67,9 @@ Notes on `max-io-size`:
 | `local-prealloc-window` | `8M` | Sliding `fallocate(FALLOC_FL_KEEP_SIZE)` window for sequential local allocations plus lazy 512 KiB banded metadata materialization; 0 (or values `< 2 * block_size`) disables both |
 | `local-cache-policy` | `writeback` | Local data writes: `writeback` (kernel writeback), `writebehind` (background writeback hints), or `writearound` (`O_DIRECT` writes). Reads and metadata stay buffered |
 | `local-cache-writebehind-threads-max` | `4` | Daemon-wide worker limit, 1–64. One worker per shard starts on demand |
-| `local-cache-writebehind-threshold` | `4M` | Per 8 MiB region, count each distinct 4 KiB unit touched once, even for partial writes. Range: `4K`–`8M` in `4K` steps. A region also becomes eligible 100 ms after its first write |
+| `local-cache-writebehind-threshold` | `4M` | Per 8 MiB region, count each distinct 4 KiB unit touched once, even for partial writes. Range: `4K`–`8M` in `4K` steps. A region also becomes eligible after `local-cache-writebehind-max-age-ms` from its first write |
+| `local-cache-writebehind-max-age-ms` | `1000` | Maximum age in milliseconds before a dirty 8 MiB region becomes eligible for background writeback, 1–3600000 |
+| `local-cache-writebehind-max-dirty` | `256M` | Daemon-wide budget for queued and in-flight writebehind hints across shards (`8M`–`64G` in `4K` steps); divided across shards with a per-shard floor of 8 MiB |
 | `local-block-remap` | `true` | Default policy for newly prepared sparse local images: decouple local physical block numbers and `alloc_bitmap` from shared (`CUBESTOR_L_INCOMPAT_BLOCK_REMAP = 0x1`). **Compatibility**: shared format is unchanged (nodes with remap on/off can share the same baseline), but older `cubestord`/`cubestorcli` binaries that do not know bit `0x1` refuse to open, `sync`, or `check --fix` remap local images — set `local-block-remap = false` during mixed-version rollouts or before downgrading |
 | `shared-fallback-low` | 2048 MiB | Start fallback writes at or below this free space |
 | `shared-fallback-high` | 4096 MiB | Resume local writes at this free space |
@@ -90,6 +92,8 @@ Notes on `max-io-size`:
 | `local-cache-policy` | `writeback` | `writeback`, `writebehind`, or `writearound` (same semantics as overlay) |
 | `local-cache-writebehind-threads-max` | `4` | Daemon-wide worker limit, 1–64 |
 | `local-cache-writebehind-threshold` | `4M` | Same per-region threshold as overlay, `4K`–`8M` in `4K` steps |
+| `local-cache-writebehind-max-age-ms` | `1000` | Maximum dirty region age in milliseconds, 1–3600000 (same semantics as overlay) |
+| `local-cache-writebehind-max-dirty` | `256M` | Daemon-wide writebehind dirty hint budget, `8M`–`64G` in `4K` steps (same semantics as overlay) |
 | `local-*` limits | 0 | Process-wide limits for all images in `dir` |
 
 Shared storage, shared cache, fallback, and reclaim keys are invalid for the local backend. When `type` is omitted, `local-dir` plus shared storage selects overlay, while `dir` selects local.
@@ -98,11 +102,11 @@ Shared storage, shared cache, fallback, and reclaim keys are invalid for the loc
 
 These settings configure the daemon, not the volume's Global Header cache template. `cubestorcli` uses the template to initialize new local copies. It does not write resolved daemon defaults into the volume, even with `--config`.
 
-On both backends, `cubestord` resolves `local-cache-policy` and `local-cache-writebehind-threshold` independently on the first open of an image. A valid, nonzero local-header value overrides the corresponding daemon setting. Zero, an unknown policy, or an invalid threshold uses the daemon setting for that field without rewriting the header. `local-cache-writebehind-threads-max` is always daemon-wide.
+On both backends, `cubestord` resolves `local-cache-policy` and `local-cache-writebehind-threshold` independently on the first open of an image. A valid, nonzero local-header value overrides the corresponding daemon setting. Zero, an unknown policy, or an invalid threshold uses the daemon setting for that field without rewriting the header. `local-cache-writebehind-threads-max`, `local-cache-writebehind-max-age-ms`, and `local-cache-writebehind-max-dirty` are always daemon-wide.
 
 For example, with daemon defaults (`writeback`, `4M`, 4 workers maximum), a volume that specifies only `writebehind` uses `4M`. A volume that specifies only `1M` still uses `writeback`; its threshold is inactive.
 
-`writebehind` never makes foreground writes wait for queue space. Each shard tracks up to `64 MiB / local-cache-writebehind-threads-max` in whole 4 KiB units, with a minimum of 8 MiB. Under load, hints may be dropped. Kernel writeback and flush/FUA semantics are unchanged.
+`writebehind` never makes foreground writes wait for queue space. Each shard tracks up to `local-cache-writebehind-max-dirty / local-cache-writebehind-threads-max` (default `256 MiB / 4 = 64 MiB`) in whole 4 KiB units, with a minimum of 8 MiB. Under load, hints may be dropped. Kernel writeback and flush/FUA semantics are unchanged.
 
 Writable `writearound` opens require a block size of at least 4096 bytes and a multiple of 4 KiB. If the filesystem does not support `O_DIRECT` or setting `POSIX_FADV_RANDOM` fails, the open fails without falling back to `writeback`.
 
