@@ -62,6 +62,22 @@ with Sandbox.create(template=TEMPLATE_ID) as sb:
 
 A snapshot's lifecycle is independent of the sandbox: the snapshot remains usable even after the source sandbox is `kill()`ed. Call `Sandbox.delete_snapshot(snapshot_id_or_name)` to clean up when it is no longer needed. It accepts either a snapshot ID or the name you passed to `create_snapshot`, and returns `True` when the snapshot was deleted or `False` when it did not exist. The SDK only matches snapshots, never templates: a name that matches no snapshot returns `False` even if a template alias has that name, and the template is left untouched. If a name matches several snapshots the call fails with HTTP 409 and nothing is deleted; use the `snap-` ID instead. This requires a CubeAPI that supports `snapshot_only`; older servers ignore it and still route a name that matches no snapshot to the template of that name.
 
+### Asynchronous writeback for the writable layer of an XFS root filesystem
+
+Taking a snapshot immediately after a large sequential write can leave the VM paused while the host drains dirty pages. To start some of that work earlier, opt in on the worker in the Cubelet configuration.
+
+```toml
+[plugins."io.cubelet.internal.v1.storage".vmm_writable_layer_cache]
+xfs = "writebehind"
+```
+
+Both `buffered` (the default) and `writebehind` keep the host page cache. With `writebehind`, the VMM tracks contiguous ranges of completed writes and asks Linux to write back older ranges asynchronously. Each eligible disk can have one hint in flight. Interleaved writes can reduce coverage, and repeated overwrites can increase device writes. Hints provide no durability guarantee or hard limit on dirty memory. Guest flush and snapshot synchronization are unchanged.
+
+- **Scope**. Only the private writable layer of an XFS root filesystem is eligible. It must be a regular RAW file with a single asynchronous queue. Data disks, read-only layers and JFS keep their existing behavior. This setting is independent of cubestord's `local-cache-policy`.
+- **Host requirements**. The kernel must support io_uring, `IORING_REGISTER_PROBE` (upstream Linux 5.6 or a backport) and `IORING_OP_SYNC_FILE_RANGE`. Check `kernel.io_uring_disabled` and seccomp restrictions. Each enabled disk needs one additional depth-one ring and a registered file. At high density check descriptor and memory limits, including `RLIMIT_MEMLOCK` where enforced.
+- **Verification**. Look for `requested=writebehind effective=writebehind` and the `disk_id` in the VMM log. Synchronous RAW, multiple queues, hint setup failure or a permanent hint error leave ordinary buffered I/O in place. The warning reports `effective=buffered` and a `reason`. Guest queue setup and I/O errors still propagate normally. Cubelet logs `aliased_root_volume` for duplicate volume names or paths, `multiple_root_matches` for ambiguous rollback matches and `root_volume_mismatch` for a conflicting source name. Each of these skips the optional request.
+- **Upgrade and rollback**. Cubelet sends the request only when the template-bound shim advertises `disk.cache.writebehind`. Otherwise it keeps the existing behavior and logs `reason=shim_capability_missing`. Create, clone, restore and rollback use the destination node's policy. VMM file snapshots omit this preference. Remove `xfs` or set it to `"buffered"` and restart Cubelet to disable hints on the next open. Remove the table before downgrading to a Cubelet that does not support it.
+
 ### Snapshot expiration
 
 Set a TTL for temporary checkpoints, experiment snapshots or short-lived restore
