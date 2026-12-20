@@ -7,6 +7,7 @@ import errno
 import io
 import json
 from pathlib import Path
+import signal
 import sys
 import tempfile
 import threading
@@ -109,6 +110,18 @@ class DeleteBenchTests(unittest.TestCase):
 
     def summary(self):
         return json.loads((self.output / "summary.json").read_text())
+
+    def test_interrupt_requests_cleanup_then_restores_handler(self):
+        previous = signal.getsignal(signal.SIGINT)
+
+        def interrupt(args, result, sdk, stop):
+            signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+            self.assertTrue(stop.is_set())
+            self.assertIs(signal.getsignal(signal.SIGINT), previous)
+
+        with patch.object(bench, "run", side_effect=interrupt):
+            self.assertEqual(self.invoke(1, "1"), 1)
+        self.assertEqual(self.summary()["error"], "interrupted")
 
     def test_fixed_population_excludes_cleanup_from_samples(self):
         self.assertEqual(self.invoke(3, "1,2"), 0)

@@ -27,7 +27,7 @@ def arguments(argv):
     parser.add_argument("--create-workers", type=int, default=8, help="parallelism for setup and cleanup")
     parser.add_argument("--ttl", type=int, default=1800, help="sandbox idle timeout in seconds")
     parser.add_argument("--confirm-timeout", type=float, default=30,
-                        help="seconds after the last response to start confirmation polls (default 30)")
+                        help="seconds after the last response during which confirmation polls may start (default 30)")
     parser.add_argument("--poll-interval", type=float, default=0.1, help="seconds between confirmation polls")
     parser.add_argument("--output", type=Path, help="new directory for summary.json and report.md")
     parser.add_argument("--preview", action="store_true", help="print the plan without contacting CubeAPI")
@@ -267,8 +267,15 @@ def main(argv=None):
                   batches=[], cleanup_pending=[], phase="setup", error=None)
     print(f"Results: {output} (cubebench_run={result['run_id']})", flush=True)
     stop = threading.Event()
-    previous = {s: signal.signal(s, lambda *_: stop.set()) for s in (signal.SIGINT, signal.SIGTERM)}
+    previous = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+
+    def request_stop(signum, frame):
+        signal.signal(signum, previous[signum])
+        stop.set()
+
     try:
+        for sig in previous:
+            signal.signal(sig, request_stop)
         run(args, result, sdk, stop)
     except Exception as exc:
         result["error"] = error_label(exc)

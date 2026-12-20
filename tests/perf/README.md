@@ -46,6 +46,8 @@ bash tests/perf/cubebench.sh delete-bench --population 250 \
 
 每批前补足存量并逐个核实状态，创建和核验耗时不计入删除延迟。可用 `--create-workers` 控制准备和清理的并发数，默认为 8。
 
+首次按 Ctrl-C 后，脚本会在当前阶段结束后停止并尝试清理。再次按 Ctrl-C 会使用原有信号处理方式，可能中断清理并留下测试沙箱。
+
 输出目录须为新目录。省略 `--output` 时会创建临时目录并打印路径。`summary.json` 保存参数、逐请求记录、错误和未确认清理的 ID，`report.md` 每批一行。
 
 | 指标 | 测量口径 |
