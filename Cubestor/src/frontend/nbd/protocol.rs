@@ -543,10 +543,11 @@ pub fn negotiate_newstyle_with_max_io<S: Read + Write>(
                         }
                         NBD_INFO_BLOCK_SIZE => {
                             let max_block = max_io_size.unwrap_or(u32::MAX);
+                            let pref_block = preferred.min(max_block).max(512);
                             let mut body = [0u8; 14];
                             body[0..2].copy_from_slice(&NBD_INFO_BLOCK_SIZE.to_be_bytes());
                             body[2..6].copy_from_slice(&512u32.to_be_bytes());
-                            body[6..10].copy_from_slice(&preferred.to_be_bytes());
+                            body[6..10].copy_from_slice(&pref_block.to_be_bytes());
                             body[10..14].copy_from_slice(&max_block.to_be_bytes());
                             send_option_reply(stream, option, NBD_REP_INFO, &body)?;
                         }

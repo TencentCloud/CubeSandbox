@@ -72,19 +72,20 @@ impl CommonConfig {
     }
 }
 
-pub const MIN_FRONTEND_MAX_IO_SIZE: u32 = 16 * 1024;
+pub const MIN_FRONTEND_MAX_IO_SIZE: u32 = 64 * 1024;
 pub const MAX_FRONTEND_MAX_IO_SIZE: u32 = 1024 * 1024;
 
 /// Validate a frontend-neutral `max-io-size` setting shared across NBD, NVMe,
-/// and ublk. Must be a power of two in `16 KiB..=1 MiB` (which guarantees 4 KiB
-/// page alignment, exact NVMe MDTS power-of-two encoding, ublk `max_io_buf_bytes`
-/// alignment, and fitting within the overlay backend's single-batch page cap).
+/// and ublk. Must be a power of two in `64 KiB..=1 MiB` (which guarantees
+/// compatibility with both 4 KiB and 64 KiB Linux host page sizes, exact NVMe
+/// MDTS power-of-two encoding, ublk `max_io_buf_bytes` alignment, and fitting
+/// within the overlay backend's single-batch page cap).
 pub fn validate_frontend_max_io_size(bytes: u32) -> std::result::Result<u32, String> {
     if !(MIN_FRONTEND_MAX_IO_SIZE..=MAX_FRONTEND_MAX_IO_SIZE).contains(&bytes)
         || !bytes.is_power_of_two()
     {
         return Err(format!(
-            "max-io-size must be a power of two between 16K and 1M (got {bytes})"
+            "max-io-size must be a power of two between 64K and 1M (got {bytes})"
         ));
     }
     Ok(bytes)
@@ -2393,7 +2394,7 @@ sync-bandwidth = 100M
             assert_eq!(max_io(&base), None, "default for {frontend}");
 
             for (raw, want) in [
-                ("16K", 16 * 1024),
+                ("64K", 64 * 1024),
                 ("128K", 128 * 1024),
                 ("256K", 256 * 1024),
                 ("512K", 512 * 1024),
@@ -2405,7 +2406,9 @@ sync-bandwidth = 100M
                 assert_eq!(max_io(&args), Some(want), "{frontend} --max-io-size {raw}");
             }
 
-            for bad in ["0", "4K", "8K", "192K", "300K", "2M", "-16K", "bogus"] {
+            for bad in [
+                "0", "4K", "8K", "16K", "32K", "192K", "300K", "2M", "-64K", "bogus",
+            ] {
                 let mut args = base.clone();
                 args.extend(["--max-io-size".to_string(), bad.to_string()]);
                 assert!(

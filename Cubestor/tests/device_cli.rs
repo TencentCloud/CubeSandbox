@@ -764,7 +764,7 @@ fn cubestorcli(config: &Path, args: &[&str]) -> std::process::Output {
 #[test]
 #[ignore = "requires root and kernel /dev/nvme-fabrics"]
 fn nvme_max_io_size_updates_kernel_max_hw_sectors_and_writearound_io() {
-    for (cfg_val, want_kb) in [("16K", 16u32), ("512K", 512u32), ("1M", 1024u32)] {
+    for (cfg_val, want_kb) in [("64K", 64u32), ("512K", 512u32), ("1M", 1024u32)] {
         let root = PathBuf::from(format!(
             "/tmp/cubestor-nvme-maxio-{cfg_val}-{}",
             std::process::id()
@@ -844,7 +844,24 @@ fn nvme_max_io_size_updates_kernel_max_hw_sectors_and_writearound_io() {
 #[test]
 #[ignore = "requires root and kernel /dev/nbdN"]
 fn nbd_max_io_size_updates_kernel_max_sectors_and_writearound_io() {
-    for (cfg_val, want_kb) in [("16K", 16u32), ("512K", 512u32), ("1M", 1024u32)] {
+    struct NbdCleanup {
+        conf: PathBuf,
+        vol: String,
+        attached: bool,
+        daemon: std::process::Child,
+        root: PathBuf,
+    }
+    impl Drop for NbdCleanup {
+        fn drop(&mut self) {
+            if self.attached {
+                let _ = cubestorcli(&self.conf, &["detach", "--name", &self.vol]);
+            }
+            stop_cubestord(&mut self.daemon);
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    for (cfg_val, want_kb) in [("64K", 64u32), ("512K", 512u32), ("1M", 1024u32)] {
         let root = PathBuf::from(format!(
             "/tmp/cubestor-nbd-maxio-{cfg_val}-{}",
             std::process::id()
@@ -869,7 +886,13 @@ fn nbd_max_io_size_updates_kernel_max_sectors_and_writearound_io() {
         )
         .unwrap();
 
-        let mut daemon = spawn_cubestord(&conf, &ctl);
+        let mut guard = NbdCleanup {
+            conf: conf.clone(),
+            vol: vol.clone(),
+            attached: false,
+            daemon: spawn_cubestord(&conf, &ctl),
+            root: root.clone(),
+        };
 
         let attach = cubestorcli(&conf, &["attach", "--name", &vol]);
         assert!(
@@ -877,6 +900,7 @@ fn nbd_max_io_size_updates_kernel_max_sectors_and_writearound_io() {
             "nbd attach failed: {}",
             String::from_utf8_lossy(&attach.stderr)
         );
+        guard.attached = true;
         let dev = parse_device(&String::from_utf8_lossy(&attach.stdout));
         let dev_name = Path::new(&dev).file_name().unwrap().to_str().unwrap();
         let max_sectors_kb: u32 =
@@ -914,7 +938,7 @@ fn nbd_max_io_size_updates_kernel_max_sectors_and_writearound_io() {
             "nbd detach failed: {}",
             String::from_utf8_lossy(&detach.stderr)
         );
-        stop_cubestord(&mut daemon);
-        let _ = fs::remove_dir_all(&root);
+        guard.attached = false;
+        drop(guard);
     }
 }

@@ -38,7 +38,6 @@ pub const SGL_TRANSPORT: u8 = 0x5A;
 
 /// One in-capsule command or one H2C payload. Also the MDTS we advertise.
 pub const MAX_TRANSFER: usize = 128 * 1024;
-const MAX_PLEN: usize = 1024 * 1024;
 
 #[derive(Debug)]
 pub enum Pdu {
@@ -95,7 +94,7 @@ pub fn read_pdu_with_max(fd: RawFd, max_transfer: usize) -> io::Result<Pdu> {
     if flags & 0x3 != 0 {
         return Err(proto("digest flag set"));
     }
-    let max_plen = max_transfer.saturating_add(128).max(MAX_PLEN);
+    let max_plen = max_transfer.max(MAX_TRANSFER).saturating_add(128);
     if !(8..=128).contains(&hlen) || plen < hlen || plen > max_plen {
         return Err(proto("bad PDU lengths"));
     }

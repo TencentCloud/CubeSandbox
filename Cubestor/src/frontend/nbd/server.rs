@@ -686,6 +686,66 @@ mod tests {
 
         drop(sock);
         drop(server);
+
+        // When a volume's preferred block size exceeds max_io_size, NBD_INFO_BLOCK_SIZE
+        // must clamp preferred <= maximum to satisfy the NBD specification.
+        local::create(&root, "bigblk", 2 * 1024 * 1024, 0, 256 * 1024).unwrap();
+        let clamp_limit: u32 = 64 * 1024;
+        let clamp_backend = LocalBackend::open(&root, false).unwrap();
+        let clamp_srv = NbdServer::start(
+            NbdConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                threads: Some(1),
+                readonly: false,
+                conn_batch: 1,
+                max_io_size: Some(clamp_limit),
+            },
+            Arc::new(clamp_backend),
+        )
+        .unwrap();
+        let mut sock = std::net::TcpStream::connect(clamp_srv.listen_addr()).unwrap();
+        let mut hdr = [0u8; 18];
+        read_exact(&mut sock, &mut hdr);
+        let cflags = NBD_FLAG_C_FIXED_NEWSTYLE | NBD_FLAG_C_NO_ZEROES;
+        sock.write_all(&cflags.to_be_bytes()).unwrap();
+        let name = b"bigblk";
+        let mut go_data = Vec::new();
+        go_data.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        go_data.extend_from_slice(name);
+        go_data.extend_from_slice(&1u16.to_be_bytes());
+        go_data.extend_from_slice(&NBD_INFO_BLOCK_SIZE.to_be_bytes());
+        let mut opt = [0u8; 16];
+        opt[0..8].copy_from_slice(&NBD_NEW_VERSION.to_be_bytes());
+        opt[8..12].copy_from_slice(&NBD_OPT_GO.to_be_bytes());
+        opt[12..16].copy_from_slice(&(go_data.len() as u32).to_be_bytes());
+        sock.write_all(&opt).unwrap();
+        sock.write_all(&go_data).unwrap();
+        let mut clamped = None;
+        loop {
+            let mut oh = [0u8; 20];
+            read_exact(&mut sock, &mut oh);
+            let reply = u32::from_be_bytes(oh[12..16].try_into().unwrap());
+            let len = u32::from_be_bytes(oh[16..20].try_into().unwrap()) as usize;
+            let mut body = vec![0u8; len];
+            if len > 0 {
+                read_exact(&mut sock, &mut body);
+            }
+            if reply == NBD_REP_INFO && body.len() == 14 {
+                let kind = u16::from_be_bytes([body[0], body[1]]);
+                if kind == NBD_INFO_BLOCK_SIZE {
+                    let min_b = u32::from_be_bytes(body[2..6].try_into().unwrap());
+                    let pref_b = u32::from_be_bytes(body[6..10].try_into().unwrap());
+                    let max_b = u32::from_be_bytes(body[10..14].try_into().unwrap());
+                    clamped = Some((min_b, pref_b, max_b));
+                }
+            }
+            if reply == NBD_REP_ACK {
+                break;
+            }
+        }
+        assert_eq!(clamped, Some((512, clamp_limit, clamp_limit)));
+        drop(sock);
+        drop(clamp_srv);
         let _ = fs::remove_dir_all(&root);
     }
 }

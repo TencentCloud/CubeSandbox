@@ -26,7 +26,7 @@ thread_local! {
 }
 
 use super::controller::{Controller, Target, DISCOVERY_NQN};
-use super::wire::{SGL_DATA_OFFSET, SGL_IN_CAPSULE, SGL_TRANSPORT};
+use super::wire::{self, SGL_DATA_OFFSET, SGL_IN_CAPSULE, SGL_TRANSPORT};
 use crate::core::{Error, IoFlags, Session};
 use crate::io_util::AlignedBuf;
 use crate::observe;
@@ -228,7 +228,7 @@ fn identify(controller: &Controller, cid: u16, sqe: &[u8; 64]) -> Step {
     let cns = (u32_at(sqe, 40) & 0xff) as u8;
     let nsid = u32_at(sqe, 4);
     let want = sgl_len(sqe).max(1) as usize;
-    if want > controller.max_transfer {
+    if want > controller.max_transfer.max(wire::MAX_TRANSFER) {
         return status(cid, INVALID_FIELD);
     }
     let page = match cns {
@@ -259,7 +259,7 @@ fn get_log(target: &Target, controller: &Controller, cid: u16, sqe: &[u8; 64]) -
     } else {
         nbytes as usize
     };
-    if want > controller.max_transfer {
+    if want > controller.max_transfer.max(wire::MAX_TRANSFER) {
         return status(cid, INVALID_FIELD);
     }
     let page = match lid {

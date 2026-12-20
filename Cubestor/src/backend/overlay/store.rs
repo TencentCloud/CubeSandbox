@@ -6247,7 +6247,7 @@ impl ExportSession {
             let in_chunk_rem = (cblk - (start_page % cblk)) as usize;
             let chunk_take = remaining_pages.min(in_chunk_rem);
             // Avoid splitting a multi-page contiguous discard on the
-            // MAX_BATCH_PAGES boundary into `64 + 1`, which would otherwise
+            // MAX_BATCH_PAGES boundary into `256 + 1`, which would otherwise
             // turn the trailing page right next to a punched hole into a
             // single-block zero-fill.
             let count = if chunk_take > MAX_BATCH_PAGES && chunk_take % MAX_BATCH_PAGES == 1 {

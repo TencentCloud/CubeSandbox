@@ -372,8 +372,9 @@ fn max_io_size_updates_mdts_icresp_and_allows_large_transfers() {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // Verify a request larger than configured max_io_size (32 KiB) is rejected.
-    let small_root = make_dir("nvme-max-io-32k");
+    // Verify a request larger than configured max_io_size (64 KiB) is rejected,
+    // while discovery Get Log Page (> 64 KiB) still succeeds.
+    let small_root = make_dir("nvme-max-io-64k");
     local::create(&small_root, "disk", 512 * 1024, 0, 4096).unwrap();
     let small_backend = LocalBackend::open(&small_root, false).unwrap();
     let server = NvmeServer::start(
@@ -383,7 +384,7 @@ fn max_io_size_updates_mdts_icresp_and_allows_large_transfers() {
             conn_batch: 1,
             readonly: false,
             io_queues: 1,
-            max_io_size: Some(32 * 1024),
+            max_io_size: Some(64 * 1024),
         },
         std::sync::Arc::new(small_backend),
     )
@@ -394,15 +395,39 @@ fn max_io_size_updates_mdts_icresp_and_allows_large_transfers() {
     arm(&admin);
     let cntlid = connect_queue(&admin, &nqn, 0, 0xffff, 1);
     enable(&admin, 2);
-    assert_eq!(identify(&admin, 3, 1, 0)[77], 3); // 2^3 * 4 KiB = 32 KiB
+    assert_eq!(identify(&admin, 3, 1, 0)[77], 4); // 2^4 * 4 KiB = 64 KiB
     let io = TcpStream::connect(addr).unwrap();
     arm(&io);
     let _ = connect_queue(&io, &nqn, 1, cntlid, 4);
-    let over = rw(&io, 5, 0x02, 0, &vec![0u8; 64 * 1024], false);
+    let over = rw(&io, 5, 0x02, 0, &vec![0u8; 128 * 1024], false);
     assert_ne!(
         over.status, 0,
-        "64 KiB read must fail when max_io_size=32 KiB"
+        "128 KiB read must fail when max_io_size=64 KiB"
     );
+    // Discovery log > 64 KiB (e.g. 96 KiB request) must still succeed.
+    let disc = TcpStream::connect(addr).unwrap();
+    arm(&disc);
+    let _ = connect_queue(&disc, DISCOVERY_NQN, 0, 0xffff, 1);
+    enable(&disc, 2);
+    let mut gsqe = [0u8; 64];
+    gsqe[0] = 0x02; // Get Log Page
+    gsqe[1] = 0x40;
+    gsqe[2..4].copy_from_slice(&3u16.to_le_bytes());
+    let log_len = 96 * 1024u32;
+    gsqe[32..36].copy_from_slice(&log_len.to_le_bytes());
+    gsqe[39] = wire::SGL_TRANSPORT;
+    let numd = (log_len / 4) - 1;
+    let cdw10 = 0x70u32 | ((numd & 0xffff) << 16);
+    let cdw11 = numd >> 16;
+    gsqe[40..44].copy_from_slice(&cdw10.to_le_bytes());
+    gsqe[44..48].copy_from_slice(&cdw11.to_le_bytes());
+    wire::send_capsule_cmd(disc.as_raw_fd(), &gsqe, &[]).unwrap();
+    let greply = recv(&disc);
+    assert_eq!(
+        greply.status, 0,
+        "96 KiB discovery Get Log Page must succeed even when max_io_size=64 KiB"
+    );
+    drop(disc);
     drop(io);
     drop(admin);
     drop(server);

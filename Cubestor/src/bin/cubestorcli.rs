@@ -7265,8 +7265,13 @@ fn set_nbd_nomerges(nbd_name: &str) {
     fs::write(&path, "0\n").unwrap_or_else(|err| die_io(format!("write {path}"), err));
 }
 
-fn set_nbd_max_sectors_kb(nbd_name: &str, max_io_bytes: u32) {
-    let mut kb = (max_io_bytes / 1024).max(4);
+fn set_nbd_max_sectors_kb(nbd_name: &str, max_io_bytes: u32) -> Result<(), (String, io::Error)> {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions and is always safe.
+    let page_kb = match unsafe { libc::sysconf(libc::_SC_PAGESIZE) } {
+        n if n > 0 => ((n as u64) / 1024).max(4) as u32,
+        _ => 4,
+    };
+    let mut kb = (max_io_bytes / 1024).max(page_kb);
     let hw_path = format!("/sys/block/{nbd_name}/queue/max_hw_sectors_kb");
     if let Ok(raw) = fs::read_to_string(&hw_path) {
         if let Ok(hw_kb) = raw.trim().parse::<u32>() {
@@ -7276,7 +7281,7 @@ fn set_nbd_max_sectors_kb(nbd_name: &str, max_io_bytes: u32) {
         }
     }
     let path = format!("/sys/block/{nbd_name}/queue/max_sectors_kb");
-    fs::write(&path, format!("{kb}\n")).unwrap_or_else(|err| die_io(format!("write {path}"), err));
+    fs::write(&path, format!("{kb}\n")).map_err(|err| (path, err))
 }
 
 fn flush_device_try(path: &str, light: bool) -> Result<(), io::Error> {
@@ -9791,7 +9796,11 @@ fn cmd_attach(args: &[String]) {
         if nbd_size_sectors(&nbd_name) > 0 {
             set_nbd_nomerges(&nbd_name);
             if let Some(max_io) = max_block {
-                set_nbd_max_sectors_kb(&nbd_name, max_io);
+                if let Err((sys_path, err)) = set_nbd_max_sectors_kb(&nbd_name, max_io) {
+                    let _ = nbd_netlink_disconnect(index);
+                    remove_binding(&nbd_name);
+                    die_io(format!("write {sys_path}"), err);
+                }
             }
             break;
         }

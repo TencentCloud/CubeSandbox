@@ -1328,9 +1328,30 @@ fn ublk_max_io_size_config_validation_and_kernel_max_sectors() {
         return;
     }
 
-    for max_io in [16 * 1024u32, 256 * 1024u32, 1024 * 1024u32] {
+    struct MaxIoCleanup {
+        dev_id: Option<u32>,
+        bind_dir: PathBuf,
+        root: PathBuf,
+    }
+    impl Drop for MaxIoCleanup {
+        fn drop(&mut self) {
+            if let Some(id) = self.dev_id {
+                let _ = force_detach_kernel_device(id);
+                remove_binding(&self.bind_dir, id);
+            }
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+    let mut cleanup = MaxIoCleanup {
+        dev_id: None,
+        bind_dir: root.clone(),
+        root: root.clone(),
+    };
+
+    for max_io in [64 * 1024u32, 256 * 1024u32, 1024 * 1024u32] {
         let bind_dir = root.join(format!("bind-{max_io}"));
         let unified_dir = root.join(format!("unified-{max_io}"));
+        cleanup.bind_dir = bind_dir.clone();
         let server = UblkServer::start(
             UblkConfig {
                 listen,
@@ -1358,6 +1379,7 @@ fn ublk_max_io_size_config_validation_and_kernel_max_sectors() {
             },
         )
         .unwrap();
+        cleanup.dev_id = Some(attached.dev_id);
         let max_hw_kb: u32 = fs::read_to_string(format!(
             "/sys/block/ublkb{}/queue/max_hw_sectors_kb",
             attached.dev_id
@@ -1373,7 +1395,7 @@ fn ublk_max_io_size_config_validation_and_kernel_max_sectors() {
         );
 
         // Verify a 1 MiB write+read works on the kernel block device even when
-        // max_io_size is 16 KiB (kernel splits cleanly to max_hw_sectors_kb).
+        // max_io_size is 64 KiB (kernel splits cleanly to max_hw_sectors_kb).
         let io_len = 1024 * 1024usize;
         let payload: Vec<u8> = (0..io_len)
             .map(|i| ((i / 4096) as u8).wrapping_mul(13).wrapping_add(5))
@@ -1393,7 +1415,7 @@ fn ublk_max_io_size_config_validation_and_kernel_max_sectors() {
         }
 
         rpc_detach_dev(&listen_str, attached.dev_id).unwrap();
+        cleanup.dev_id = None;
         server.shutdown();
     }
-    let _ = fs::remove_dir_all(&root);
 }
