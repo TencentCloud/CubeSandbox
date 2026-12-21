@@ -25,6 +25,10 @@ from cubesandbox._exceptions import ApiError, TemplateNotFoundError
 
 from cases.templates.test_alias import DEFAULT_IMAGE
 from framework.build_throttle import template_build_slot
+from framework.lifecycle import (
+    MIN_DATA_PLANE_PROBE_TIMEOUT,
+    wait_until_sandbox_data_plane_ready,
+)
 from framework.parallel import scale_timeout_for_xdist
 
 pytestmark = [
@@ -35,6 +39,7 @@ pytestmark = [
 ]
 
 DEFAULT_WRITABLE_LAYER_SIZE = "1G"
+_SANDBOX_TTL_SECONDS = 120
 
 # Annotation stamped on the stored create request with the built artifact id.
 _ARTIFACT_ID_ANNOTATION = "cube.master.rootfs.artifact.id"
@@ -105,8 +110,25 @@ def _kill(sandbox) -> None:
             pass
 
 
-def _read_etc_hosts(sandbox: Sandbox) -> str:
-    result = sandbox.commands.run("cat /etc/hosts", timeout=30)
+def _read_etc_hosts(
+    sandbox: Sandbox, *, sandbox_ttl: int = _SANDBOX_TTL_SECONDS
+) -> str:
+    """Read ``/etc/hosts`` within one budget shorter than the sandbox TTL."""
+    operation_budget = min(float(sandbox_ttl) - 5.0, scale_timeout_for_xdist(90))
+    if operation_budget <= 1.0:
+        raise ValueError("sandbox_ttl must exceed 6 seconds to budget readiness and /etc/hosts read")
+    deadline = time.monotonic() + operation_budget
+    read_reserve = min(30.0, max(1.0, operation_budget / 4.0))
+    readiness_timeout = operation_budget - read_reserve
+    wait_until_sandbox_data_plane_ready(
+        sandbox,
+        timeout=readiness_timeout,
+        command_timeout=min(10.0, readiness_timeout),
+    )
+    remaining = deadline - time.monotonic()
+    if remaining < MIN_DATA_PLANE_PROBE_TIMEOUT:
+        raise AssertionError("sandbox TTL budget expired before reading /etc/hosts")
+    result = sandbox.commands.run("cat /etc/hosts", timeout=min(30.0, remaining))
     assert result.exit_code == 0, (
         f"reading /etc/hosts failed (exit={result.exit_code})\n"
         f"stdout={result.stdout!r}\nstderr={result.stderr!r}"
@@ -150,7 +172,9 @@ def test_template_hosts_land_in_sandbox_etc_hosts(sdk_backend, sdk_e2e_config):
             label="hosts_basic",
         )
 
-        sandbox = Sandbox.create(template=template_id, timeout=120, config=cfg)
+        sandbox = Sandbox.create(
+            template=template_id, timeout=_SANDBOX_TTL_SECONDS, config=cfg
+        )
         hosts = _read_etc_hosts(sandbox)
         assert "10.0.0.8 registry.internal" in hosts, hosts
         assert "10.0.0.8 git.internal" in hosts, hosts
@@ -249,7 +273,9 @@ def test_template_hosts_survive_a_shared_rootfs_artifact(
             (first, "10.0.0.8 registry.internal", "mirror.internal"),
             (second, "10.0.0.9 mirror.internal", "registry.internal"),
         ):
-            sandbox = Sandbox.create(template=template_id, timeout=120, config=cfg)
+            sandbox = Sandbox.create(
+                template=template_id, timeout=_SANDBOX_TTL_SECONDS, config=cfg
+            )
             sandboxes.append(sandbox)
             hosts = _read_etc_hosts(sandbox)
             assert expect in hosts, hosts

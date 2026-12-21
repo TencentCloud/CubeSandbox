@@ -10,24 +10,32 @@ entry does the same for each address DNS learning resolves it to.
 
 from __future__ import annotations
 
+import errno
 import os
 import socket
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 
 import pytest
 from adapters import create_adapter, create_adapter_with_capacity_retry
 from framework.assertions import assert_command_ok
-from framework.capabilities import NETWORK_DNS_ALLOW, NETWORK_PORT_SCOPED
+from framework.capabilities import (
+    NETWORK_DNS_ALLOW,
+    NETWORK_PORT_SCOPED,
+    require_capabilities,
+)
 from framework.cleanup import safe_kill
 from framework.network_probe import (
     ALTERNATE_TCP_TARGET_IP,
     assert_tcp_blocked,
     assert_tcp_reachable,
+    node_answers_icmp,
     node_ipv4,
     tcp_probe_command,
     udp_echo_server,
     udp_probe_command,
 )
+from framework.trace import reset_current_trace, set_current_trace
 
 DOMAIN = os.environ.get("SDK_E2E_DNS_ALLOW_DOMAIN", "example.com")
 DOMAIN_TCP_PORT = int(os.environ.get("SDK_E2E_DNS_ALLOW_TCP_PORT", "443"))
@@ -42,14 +50,30 @@ pytestmark = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def _gate_port_scoped_case(sdk_backend: str, sdk_e2e_config, sdk_e2e_trace):
+    """Enforce capability, template, and trace setup for non-sdk_sandbox cases."""
+    require_capabilities(sdk_backend, NETWORK_PORT_SCOPED)
+    if not sdk_e2e_config.cube_template_id:
+        pytest.skip("CUBE_TEMPLATE_ID or --cube-template-id is required for SDK E2E")
+    trace_token = set_current_trace(sdk_e2e_trace)
+    try:
+        yield
+    finally:
+        reset_current_trace(trace_token)
+
+
 @contextmanager
 def _restricted(backend, config, *targets):
-    sb = create_adapter_with_capacity_retry(
-        backend,
-        config,
-        metadata={"test_suite": "sdk_compat", "test_backend": backend, "test_case": "port_scoped"},
-        create_options={"network": {"allow_out": list(targets), "deny_out": ["0.0.0.0/0"]}},
-    )
+    try:
+        sb = create_adapter_with_capacity_retry(
+            backend,
+            config,
+            metadata={"test_suite": "sdk_compat", "test_backend": backend, "test_case": "port_scoped"},
+            create_options={"network": {"allow_out": list(targets), "deny_out": ["0.0.0.0/0"]}},
+        )
+    except ImportError as exc:
+        pytest.skip(str(exc))
     try:
         yield sb
     finally:
@@ -144,45 +168,178 @@ def _assert_udp(sb, config, host, port, *, reachable: bool):
     )
 
 
-@pytest.fixture
-def port_target(sdk_sandbox, sdk_e2e_config):
-    """Use a known-live TCP/UDP pair independent of any resolver grants."""
+_PORT_PAIR_BIND_ATTEMPTS = 16
+
+
+@pytest.fixture(scope="module")
+def port_target():
+    """Use a known-live TCP/UDP pair independent of sandbox network policy."""
     host = node_ipv4()
-    with socket.create_server((host, 0)) as tcp:
-        port = tcp.getsockname()[1]
-        with udp_echo_server(host, port, "egress"):
-            assert_tcp_reachable(_tcp(sdk_sandbox, sdk_e2e_config, host, port), host, port)
-            _assert_udp(sdk_sandbox, sdk_e2e_config, host, port, reachable=True)
+    last_err: OSError | None = None
+    for _ in range(_PORT_PAIR_BIND_ATTEMPTS):
+        with ExitStack() as stack:
+            tcp = stack.enter_context(socket.create_server((host, 0)))
+            port = tcp.getsockname()[1]
+            try:
+                stack.enter_context(udp_echo_server(host, port, "egress"))
+            except OSError as exc:
+                if exc.errno == errno.EADDRINUSE:
+                    last_err = exc
+                    continue
+                raise
+            # Validate both host listeners locally first. The default sandbox
+            # policy intentionally denies private node addresses, so sandbox-
+            # side reachability is preflighted separately via exact
+            # protocol-and-port allow_out rules rather than a default sandbox.
+            with socket.create_connection((host, port), timeout=2):
+                pass
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.settimeout(2)
+                probe.sendto(b"egress", (host, port))
+                reply, _ = probe.recvfrom(64)
+                assert reply == b"egress", f"local UDP echo probe failed: {reply!r}"
             yield host, port
+            return
+    raise RuntimeError(
+        f"failed to bind a matched TCP/UDP ephemeral port on {host} "
+        f"after {_PORT_PAIR_BIND_ATTEMPTS} attempts: {last_err}"
+    ) from last_err
+
+
+@dataclass(frozen=True)
+class _PortTargetPreflight:
+    icmp_available: bool
+    tcp_udp_error: BaseException | None = None
+    icmp_error: BaseException | None = None
+
+
+@pytest.fixture(scope="module")
+def _verified_port_targets() -> dict[tuple[str, str, int], _PortTargetPreflight]:
+    return {}
+
+
+def _ensure_port_target_preflight(
+    port_target: tuple[str, int],
+    verified_cache: dict[tuple[str, str, int], _PortTargetPreflight],
+    sdk_backend: str,
+    sdk_e2e_config,
+) -> _PortTargetPreflight:
+    """Preflight sandbox-to-node TCP, UDP, and optional ICMP once per backend.
+
+    Uses protocol-scoped rules for only the temporary test target because the
+    default sandbox policy intentionally denies private node addresses.
+    Optional ICMP preflight errors are cached separately so an ICMP-only
+    failure cannot poison TCP/UDP-only cases.
+    """
+    host, port = port_target
+    key = (sdk_backend, host, port)
+    if key not in verified_cache:
+        icmp_available = node_answers_icmp(host)
+        targets = [f"{host}:{port}:tcp", f"{host}:{port}:udp"]
+        if icmp_available:
+            targets.append(f"{host}:icmp")
+        icmp_error: BaseException | None = None
+        try:
+            with _restricted(sdk_backend, sdk_e2e_config, *targets) as control:
+                assert_tcp_reachable(_tcp(control, sdk_e2e_config, host, port), host, port)
+                _assert_udp(control, sdk_e2e_config, host, port, reachable=True)
+                if icmp_available:
+                    icmp = _icmp_echo_probe_command(
+                        host, sdk_e2e_config.network_probe_timeout
+                    )
+                    try:
+                        _assert_icmp(
+                            _run(control, sdk_e2e_config, icmp),
+                            host,
+                            reachable=True,
+                        )
+                    except Exception as exc:  # noqa: BLE001 - isolate ICMP failure from TCP/UDP tests
+                        icmp_error = exc
+        except Exception as exc:  # noqa: BLE001 - cache TCP/UDP preflight failure once per backend
+            verified_cache[key] = _PortTargetPreflight(
+                icmp_available=icmp_available,
+                tcp_udp_error=exc,
+            )
+            raise
+        verified_cache[key] = _PortTargetPreflight(
+            icmp_available=icmp_available,
+            icmp_error=icmp_error,
+        )
+
+    entry = verified_cache[key]
+    if entry.tcp_udp_error is not None:
+        raise RuntimeError(
+            f"port_target sandbox preflight failed for {host}:{port}: {entry.tcp_udp_error}"
+        ) from entry.tcp_udp_error
+    return entry
+
+
+@pytest.fixture
+def verified_tcp_udp_target(
+    port_target,
+    _verified_port_targets,
+    sdk_backend,
+    sdk_e2e_config,
+):
+    """Return a TCP/UDP-preflighted target independent of optional ICMP status."""
+    _ensure_port_target_preflight(
+        port_target, _verified_port_targets, sdk_backend, sdk_e2e_config
+    )
+    return port_target
+
+
+@pytest.fixture
+def verified_port_target(
+    port_target,
+    _verified_port_targets,
+    sdk_backend,
+    sdk_e2e_config,
+):
+    """Return a preflighted TCP/UDP/ICMP target, failing explicitly on ICMP errors."""
+    host, port = port_target
+    entry = _ensure_port_target_preflight(
+        port_target, _verified_port_targets, sdk_backend, sdk_e2e_config
+    )
+    if entry.icmp_error is not None:
+        raise RuntimeError(
+            f"port_target ICMP sandbox preflight failed for {host}: {entry.icmp_error}"
+        ) from entry.icmp_error
+    return host, port, entry.icmp_available
 
 
 def test_ip_tcp_port_entry_opens_only_that_port(
-    port_target, sdk_sandbox, sdk_backend, sdk_e2e_config
+    verified_port_target, sdk_backend, sdk_e2e_config
 ):
-    host, port = port_target
+    host, port, icmp_available = verified_port_target
     config = sdk_e2e_config
     icmp = _icmp_echo_probe_command(host, config.network_probe_timeout)
-    _assert_icmp(_run(sdk_sandbox, config, icmp), host, reachable=True)
     with socket.create_server((host, 0)) as other:
         other_port = other.getsockname()[1]
-        assert_tcp_reachable(_tcp(sdk_sandbox, config, host, other_port), host, other_port)
+        with socket.create_connection((host, other_port), timeout=2):
+            pass
         # The /32 form names the same single address as the bare IP.
         with _restricted(sdk_backend, config, f"{host}/32:{port}:tcp") as sb:
             assert_tcp_reachable(_tcp(sb, config, host, port), host, port)
             assert_tcp_blocked(_tcp(sb, config, host, other_port), host, other_port)
-            _assert_icmp(_run(sb, config, icmp), host, reachable=False)
+            if icmp_available:
+                _assert_icmp(_run(sb, config, icmp), host, reachable=False)
             _assert_udp(sb, config, host, port, reachable=False)
 
 
-def test_ip_udp_port_entry_opens_udp_only(port_target, sdk_backend, sdk_e2e_config):
-    host, port = port_target
+def test_ip_udp_port_entry_opens_udp_only(verified_tcp_udp_target, sdk_backend, sdk_e2e_config):
+    host, port = verified_tcp_udp_target
     with _restricted(sdk_backend, sdk_e2e_config, f"{host}:{port}:udp") as sb:
         _assert_udp(sb, sdk_e2e_config, host, port, reachable=True)
         assert_tcp_blocked(_tcp(sb, sdk_e2e_config, host, port), host, port)
 
 
-def test_ip_icmp_entry_opens_icmp_only(port_target, sdk_backend, sdk_e2e_config):
-    host, port = port_target
+def test_ip_icmp_entry_opens_icmp_only(verified_port_target, sdk_backend, sdk_e2e_config):
+    host, port, icmp_available = verified_port_target
+    if not icmp_available:
+        pytest.skip(
+            f"node does not answer ICMP echo on {host}; "
+            "enable echo replies to cover the ICMP path"
+        )
     with _restricted(sdk_backend, sdk_e2e_config, f"{host}:icmp") as sb:
         icmp = _icmp_echo_probe_command(host, sdk_e2e_config.network_probe_timeout)
         _assert_icmp(_run(sb, sdk_e2e_config, icmp), host, reachable=True)
@@ -191,18 +348,18 @@ def test_ip_icmp_entry_opens_icmp_only(port_target, sdk_backend, sdk_e2e_config)
 
 
 def test_ip_entries_do_not_grant_another_host(
-    port_target, sdk_sandbox, sdk_backend, sdk_e2e_config
+    verified_port_target, sdk_backend, sdk_e2e_config
 ):
     # Grant a different IP, then probe the known-live host, never a public server.
-    host, port = port_target
+    host, port, icmp_available = verified_port_target
     other = ALTERNATE_TCP_TARGET_IP
     assert other != host, "SDK_E2E_ALTERNATE_TCP_TARGET_IP must differ from SDK_E2E_NODE_IP"
     config = sdk_e2e_config
     icmp = _icmp_echo_probe_command(host, config.network_probe_timeout)
-    _assert_icmp(_run(sdk_sandbox, config, icmp), host, reachable=True)
     with _restricted(sdk_backend, config, f"{other}:{port}:tcp", f"{other}:icmp") as sb:
         assert_tcp_blocked(_tcp(sb, config, host, port), host, port)
-        _assert_icmp(_run(sb, config, icmp), host, reachable=False)
+        if icmp_available:
+            _assert_icmp(_run(sb, config, icmp), host, reachable=False)
 
 
 @pytest.mark.requires_internet
@@ -249,9 +406,6 @@ def test_domain_tcp_port_entry_opens_only_that_port(sdk_sandbox, sdk_e2e_config)
     ],
 )
 def test_malformed_port_scoped_entry_is_rejected_at_create(sdk_backend, sdk_e2e_config, target):
-    if not sdk_e2e_config.cube_template_id:
-        pytest.skip("a CubeSandbox template is required for SDK E2E create")
-
     adapter = None
     try:
         with pytest.raises(Exception) as exc_info:

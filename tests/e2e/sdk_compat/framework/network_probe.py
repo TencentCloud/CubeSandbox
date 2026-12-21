@@ -56,6 +56,21 @@ def node_ipv4() -> str:
     return str(ipaddress.IPv4Address(match.group(1)))
 
 
+def node_answers_icmp(host: str) -> bool:
+    """Return True when the local host answers an ICMP echo to ``host``."""
+    try:
+        proc = subprocess.run(
+            ["ping", "-c", "1", "-W", "1", host],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0
+
+
 @contextmanager
 def udp_echo_server(host: str, port: int, payload: str) -> Iterator[int]:
     class Echo(socketserver.BaseRequestHandler):
@@ -66,12 +81,17 @@ def udp_echo_server(host: str, port: int, payload: str) -> Iterator[int]:
 
     # Bind the actual destination so connected clients see the expected reply source.
     with socketserver.UDPServer((host, port), Echo) as server:
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
+        )
         thread.start()
         try:
             yield server.server_address[1]
         finally:
             server.shutdown()
+            thread.join(timeout=2)
 
 
 def udp_probe_command(host: str, port: int, payload: str, timeout: int = 5) -> str:
