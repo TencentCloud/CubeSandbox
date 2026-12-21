@@ -1,59 +1,33 @@
 // Copyright (c) 2026 Tencent Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// Package globalegress defines the shared, pure-Go data model, defaults,
-// validation, normalization, and policy file codec for the platform-wide
-// global egress policy across CubeOps, OpsAgent, Cubelet, and CubeNet.
+// Package globalegress defines the shared, pure-Go data model, validation,
+// and normalization for the node-local platform global egress policy shared
+// by Cubelet and CubeNet/cubevs.
 package globalegress
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
-	"slices"
 	"sort"
 	"strings"
 )
 
 const (
-	// MaxKernelEntries is the kernel LPM map capacity for both global_allow_out
-	// and global_deny_out (kept in sync with MAX_GLOBAL_POLICY_ENTRIES in cubevs.h).
+	// MaxKernelEntries is the kernel LPM map capacity for global_deny_out
+	// (kept in sync with MAX_GLOBAL_POLICY_ENTRIES in cubevs.h).
 	MaxKernelEntries = 4096
 
-	// MaxUserEntries bounds operator-configured deny_out and allow_out lists.
+	// MaxUserEntries bounds operator-configured deny_out and operator_allow_out lists.
 	MaxUserEntries = 512
-
-	// PolicyFileName is the dedicated policy file managed by OpsAgent and
-	// watched by Cubelet inside the dynamicconf directory.
-	PolicyFileName = "global-egress.json"
 )
 
 // ErrValidation marks policy validation failures so callers can distinguish
 // invalid specs from I/O errors.
 var ErrValidation = errors.New("global egress policy validation failed")
 
-// DefaultDenyOutCIDRs is the built-in platform-wide egress denylist covering
-// 14 special-purpose IPv4 ranges.
-var DefaultDenyOutCIDRs = []string{
-	"0.0.0.0/8",
-	"10.0.0.0/8",
-	"100.64.0.0/10",
-	"127.0.0.0/8",
-	"169.254.0.0/16",
-	"172.16.0.0/12",
-	"192.0.0.0/24",
-	"192.0.2.0/24",
-	"192.168.0.0/16",
-	"198.18.0.0/15",
-	"198.51.100.0/24",
-	"203.0.113.0/24",
-	"224.0.0.0/4",
-	"240.0.0.0/4",
-}
-
-// Proto represents the IP protocol encoded in a port-scoped global allow target.
+// Proto represents the IP protocol encoded in a port-scoped allow target.
 type Proto uint8
 
 const (
@@ -63,48 +37,9 @@ const (
 	ProtoUDP  Proto = 17
 )
 
-// Spec is the cluster-wide policy. AllowOut is always active and takes
-// precedence over DenyOut and sandbox policy. DenyEnabled gates DenyOut only.
+// Spec is the normalized node-local global egress deny policy.
 type Spec struct {
-	DenyEnabled bool     `json:"deny_enabled"`
-	DenyOut     []string `json:"deny_out"`
-	AllowOut    []string `json:"allow_out"`
-}
-
-// SpecInput holds required pointer fields for strict JSON decoding (shared by
-// global-egress.json and CubeOps full-replace PUT).
-type SpecInput struct {
-	DenyEnabled *bool     `json:"deny_enabled"`
-	DenyOut     *[]string `json:"deny_out"`
-	AllowOut    *[]string `json:"allow_out"`
-}
-
-// ValidateAndNormalize checks all required fields are present and normalizes the spec.
-func (in *SpecInput) ValidateAndNormalize() (Spec, error) {
-	if in == nil {
-		return Spec{}, fmt.Errorf("%w: missing spec", ErrValidation)
-	}
-	if in.DenyEnabled == nil {
-		return Spec{}, fmt.Errorf("%w: deny_enabled is required", ErrValidation)
-	}
-	if in.DenyOut == nil {
-		return Spec{}, fmt.Errorf("%w: deny_out is required", ErrValidation)
-	}
-	if in.AllowOut == nil {
-		return Spec{}, fmt.Errorf("%w: allow_out is required", ErrValidation)
-	}
-	return NormalizeSpec(Spec{
-		DenyEnabled: *in.DenyEnabled,
-		DenyOut:     *in.DenyOut,
-		AllowOut:    *in.AllowOut,
-	})
-}
-
-// PolicyFile is the on-disk envelope written atomically by OpsAgent and read
-// by Cubelet from dynamicconf/global-egress.json.
-type PolicyFile struct {
-	Revision int64 `json:"revision"`
-	Spec     Spec  `json:"spec"`
+	DenyOut []string `json:"deny_out" yaml:"deny_out"`
 }
 
 // ParsedDenyTarget is a validated IPv4 CIDR entry for global_deny_out.
@@ -115,7 +50,7 @@ type ParsedDenyTarget struct {
 }
 
 // ParsedAllowTarget is a validated IPv4 CIDR or port-scoped entry for
-// global_allow_out.
+// operator_allow_out.
 type ParsedAllowTarget struct {
 	Canonical  string
 	IP         [4]byte
@@ -123,17 +58,6 @@ type ParsedAllowTarget struct {
 	PortScoped bool
 	Port       uint16
 	Proto      Proto
-}
-
-// DefaultSpec returns a fresh copy of the built-in default global egress spec.
-func DefaultSpec() Spec {
-	deny := append([]string(nil), DefaultDenyOutCIDRs...)
-	sort.Strings(deny)
-	return Spec{
-		DenyEnabled: false,
-		DenyOut:     deny,
-		AllowOut:    []string{},
-	}
 }
 
 // ParseDenyTarget parses and validates a strict IPv4 CIDR target.
@@ -228,8 +152,8 @@ func ParseAllowTarget(raw string) (ParsedAllowTarget, error) {
 	}, nil
 }
 
-// ValidateAllowTarget validates a global_allow_out entry
-// and returns its canonical string representation.
+// ValidateAllowTarget validates an operator_allow_out entry (IPv4 CIDR or
+// port-scoped target) and returns its canonical string representation.
 func ValidateAllowTarget(raw string) (string, error) {
 	parsed, err := ParseAllowTarget(raw)
 	if err != nil {
@@ -278,9 +202,6 @@ func parseCanonicalPort(s string) (uint16, bool) {
 }
 
 func normalizeTargetList(field string, raw []string, validate func(string) (string, error)) ([]string, error) {
-	if len(raw) > MaxUserEntries {
-		return nil, fmt.Errorf("%w: %s exceeds max entries (%d)", ErrValidation, field, MaxUserEntries)
-	}
 	seen := make(map[string]struct{}, len(raw))
 	out := make([]string, 0, len(raw))
 	for _, item := range raw {
@@ -293,85 +214,29 @@ func normalizeTargetList(field string, raw []string, validate func(string) (stri
 			out = append(out, c)
 		}
 	}
-	sort.Strings(out)
 	return out, nil
+}
+
+// NormalizeOperatorAllowOut counts distinct grants, as Cubelet does at startup.
+func NormalizeOperatorAllowOut(raw []string) ([]string, error) {
+	out, err := normalizeTargetList("operator_allow_out", raw, ValidateAllowTarget)
+	if len(out) > MaxUserEntries {
+		return nil, fmt.Errorf("%w: operator_allow_out exceeds max entries (%d)", ErrValidation, MaxUserEntries)
+	}
+	return out, err
 }
 
 // NormalizeSpec validates, deduplicates, and sorts a Spec.
 func NormalizeSpec(in Spec) (Spec, error) {
+	if len(in.DenyOut) > MaxUserEntries {
+		return Spec{}, fmt.Errorf("%w: deny_out exceeds max entries (%d)", ErrValidation, MaxUserEntries)
+	}
 	deny, err := normalizeTargetList("deny_out", in.DenyOut, ValidateDenyTarget)
 	if err != nil {
 		return Spec{}, err
 	}
-	allow, err := normalizeTargetList("allow_out", in.AllowOut, ValidateAllowTarget)
-	if err != nil {
-		return Spec{}, err
-	}
+	sort.Strings(deny)
 	return Spec{
-		DenyEnabled: in.DenyEnabled,
-		DenyOut:     deny,
-		AllowOut:    allow,
+		DenyOut: deny,
 	}, nil
-}
-
-// NormalizePolicyFile validates and normalizes a PolicyFile envelope.
-func NormalizePolicyFile(in PolicyFile) (PolicyFile, error) {
-	if in.Revision <= 0 {
-		return PolicyFile{}, fmt.Errorf("%w: revision must be > 0, got %d", ErrValidation, in.Revision)
-	}
-	spec, err := NormalizeSpec(in.Spec)
-	if err != nil {
-		return PolicyFile{}, err
-	}
-	return PolicyFile{Revision: in.Revision, Spec: spec}, nil
-}
-
-// EncodePolicyFile renders a pre-normalized PolicyFile as deterministic indented JSON.
-func EncodePolicyFile(norm PolicyFile) ([]byte, error) {
-	raw, err := json.MarshalIndent(norm, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	return append(raw, '\n'), nil
-}
-
-// ParsePolicyFile strictly decodes and validates a global-egress.json file.
-func ParsePolicyFile(data []byte) (PolicyFile, error) {
-	var raw struct {
-		Revision *int64     `json:"revision"`
-		Spec     *SpecInput `json:"spec"`
-	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&raw); err != nil {
-		return PolicyFile{}, fmt.Errorf("%w: decode policy file: %v", ErrValidation, err)
-	}
-	if len(bytes.TrimSpace(data[dec.InputOffset():])) != 0 {
-		return PolicyFile{}, fmt.Errorf("%w: trailing data after policy", ErrValidation)
-	}
-	if raw.Revision == nil {
-		return PolicyFile{}, fmt.Errorf("%w: missing revision", ErrValidation)
-	}
-	if *raw.Revision <= 0 {
-		return PolicyFile{}, fmt.Errorf("%w: revision must be > 0, got %d", ErrValidation, *raw.Revision)
-	}
-	spec, err := raw.Spec.ValidateAndNormalize()
-	if err != nil {
-		return PolicyFile{}, err
-	}
-	return PolicyFile{Revision: *raw.Revision, Spec: spec}, nil
-}
-
-// EqualSpec reports whether two normalized specs have identical enforcement
-// semantics.
-func EqualSpec(a, b Spec) bool {
-	return a.DenyEnabled == b.DenyEnabled &&
-		slices.Equal(a.DenyOut, b.DenyOut) &&
-		slices.Equal(a.AllowOut, b.AllowOut)
-}
-
-// EqualPolicyFile reports whether two normalized PolicyFiles carry the same
-// revision and enforcement spec.
-func EqualPolicyFile(a, b PolicyFile) bool {
-	return a.Revision == b.Revision && EqualSpec(a.Spec, b.Spec)
 }

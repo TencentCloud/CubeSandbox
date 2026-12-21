@@ -118,13 +118,12 @@ The suite still requires a ready `CUBE_TEMPLATE_ID` for preflight.
 ### Network policy prerequisites
 
 - For domain tests, the guest must reach its resolver on TCP/UDP 53 even
-  under default deny. Platform DNS normally relies on global grants. Explicit
-  custom IPv4 resolvers get sandbox exceptions for both protocols, subject to
-  global policy.
-- Choose probe destinations (including resolved IPs) where global policy
-  does not override the expected sandbox verdict. Global allows bypass
-  sandbox denies and L7 filtering, audit logging, and credential injection.
-  Otherwise, enabled global denies override sandbox allows.
+  under default deny. Both default and custom IPv4 resolvers get sandbox
+  exceptions for both protocols, subject to global policy.
+- Choose probe destinations (including resolved IPs) outside node-local
+  `operator_allow_out` and any enabled `global_deny_out` ranges so node policy
+  does not override the expected sandbox verdict. Enabled `global_deny_out`
+  overrides sandbox allows, and `operator_allow_out` overrides sandbox denies.
 - IP protocol isolation tests bind TCP and UDP to the same ephemeral port
   on the test host, independent of DNS grants. Set `SDK_E2E_NODE_IP` to a
   local address if the default route's source address is unsuitable. Allow

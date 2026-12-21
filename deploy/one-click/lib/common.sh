@@ -448,7 +448,7 @@ load_env_file() {
 # process environment counts as explicit operator intent and is re-applied
 # after the merge (snapshot_one_click_toggles / apply_one_click_toggles).
 #
-# MinIO, the logs backend, observability, global egress and Cubestor retain the merge's
+# MinIO, the logs backend, observability, and Cubestor retain the merge's
 # template-default safeguard. Their defaults copied from env.example are not
 # intent; use the process environment to explicitly switch back to them.
 ONE_CLICK_TOGGLE_KEYS=(
@@ -469,8 +469,6 @@ ONE_CLICK_TOGGLE_KEYS=(
   CUBE_PROXY_OTEL_SERVICE_NAME
   CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS
   CUBE_PROXY_OTEL_TIMEOUT_MS
-  CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED
-  CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT
   "${ONE_CLICK_S3_ADDRESSING_KEYS[@]}"
 )
 
@@ -481,7 +479,7 @@ ONE_CLICK_TOGGLE_KEYS=(
 #   ONE_CLICK_TOGGLE_ENV_SNAPSHOT     key -> value from the process environment
 #   ONE_CLICK_TOGGLE_DOTENV_SNAPSHOT  key -> value from the bundle .env
 # Most toggles accept presence as intent, including their default value.
-# For keys protected from copied template defaults, see the case below.
+# MinIO, the logs backend, observability, and Cubestor only accept non-default dotenv values as intent.
 snapshot_one_click_toggles() {
   local env_file="$1"
   local key value default_value
@@ -510,7 +508,7 @@ snapshot_one_click_toggles() {
     if [[ -f "${env_file}" ]] && grep -q "^${key}=" "${env_file}"; then
       value="$(read_env_key "${env_file}" "${key}")"
       case "${key}" in
-        CUBE_SANDBOX_MINIO_ENABLED|CUBE_LOGS_BACKEND|ONE_CLICK_ENABLE_OBSERVABILITY|ONE_CLICK_ENABLE_CUBESTOR|CUBE_OPS_GLOBAL_EGRESS_*)
+        CUBE_SANDBOX_MINIO_ENABLED|CUBE_LOGS_BACKEND|ONE_CLICK_ENABLE_OBSERVABILITY|ONE_CLICK_ENABLE_CUBESTOR)
           default_value="$(read_env_key "${template}" "${key}")"
           [[ "${value}" == "${default_value}" ]] && continue
           ;;
@@ -598,7 +596,7 @@ one_click_toggle_explicit() {
 # Map CUBE_TRACES_ENABLED / CUBE_TRACES_GUEST_ENABLED onto the variables the
 # components read: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT and CUBE_GUEST_TRACE.
 resolve_one_click_trace_env() {
-  local enabled=0 guest=0
+  local enabled=0 guest=0 proxy=1
   local explicit_endpoint=0 explicit_proxy=0 explicit_guest=0
   case "${CUBE_TRACES_ENABLED:-0}" in
     1|true) enabled=1 ;;
@@ -609,6 +607,11 @@ resolve_one_click_trace_env() {
     1|true) guest=1 ;;
     0|false) ;;
     *) die "CUBE_TRACES_GUEST_ENABLED must be 0 or 1 (got: '${CUBE_TRACES_GUEST_ENABLED}')" ;;
+  esac
+  case "${CUBE_TRACES_PROXY_ENABLED:-1}" in
+    1|true|"") proxy=1 ;;
+    0|false) proxy=0 ;;
+    *) die "CUBE_TRACES_PROXY_ENABLED must be 0 or 1 (got: '${CUBE_TRACES_PROXY_ENABLED}')" ;;
   esac
   if [[ "${enabled}" == "1" && "${ONE_CLICK_ENABLE_OBSERVABILITY:-0}" != "1" ]]; then
     if one_click_observability_intent_declared CUBE_TRACES_ENABLED; then
@@ -668,7 +671,7 @@ resolve_one_click_trace_env() {
       OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="${ONE_CLICK_TRACES_COLLECTOR_ENDPOINT}"
       CUBE_TRACES_MANAGED_ENDPOINT=1
     fi
-    if [[ -z "${CUBE_PROXY_OTEL_ENDPOINT:-}" ]]; then
+    if [[ "${proxy}" == "1" && -z "${CUBE_PROXY_OTEL_ENDPOINT:-}" ]]; then
       CUBE_PROXY_OTEL_ENDPOINT="${ONE_CLICK_TRACES_PROXY_COLLECTOR_ENDPOINT}"
       CUBE_TRACES_MANAGED_PROXY_ENDPOINT=1
     fi
@@ -716,6 +719,7 @@ ONE_CLICK_OBSERVABILITY_INTENT_KEYS=(
   CUBE_ALERT_WEBHOOK_URL
   CUBE_TRACES_ENABLED
   CUBE_TRACES_GUEST_ENABLED
+  CUBE_TRACES_PROXY_ENABLED
   CUBE_TRACES_OTLP_ENDPOINT
   CUBE_TRACES_AUTHORIZATION
   CUBE_TRACES_TOKEN
@@ -826,34 +830,17 @@ apply_one_click_ops_ratio_intent() {
   return 0
 }
 
-# Capture after loading .env but before merging the old runtime. An absent
-# option inherits the installed YAML; an explicit empty value must fail.
-snapshot_one_click_dns_intent() {
-  ONE_CLICK_DNS_ARGS=()
-  if [[ -v CUBE_SANDBOX_DNS_SERVERS ]]; then
-    ONE_CLICK_DNS_ARGS=("--servers=${CUBE_SANDBOX_DNS_SERVERS}")
+# Stage Cubelet/dynamicconf/conf.yaml. Upgrades preserve node-local network
+# settings (global_egress_policy, default_dns_servers, operator_allow_out);
+# installs reset to the packaged defaults.
+configure_cubelet_network() {
+  local mode="$1" prefix="$2" package="$3" config="Cubelet/dynamicconf/conf.yaml"
+  local args=("--staged=${package}/${config}")
+  if [[ "${mode}" == "upgrade" && -f "${prefix}/${config}" ]]; then
+    args+=("--installed=${prefix}/${config}")
   fi
-}
-
-configure_sandbox_dns() {
-  local legacy="$1" package="$2" config="Cubelet/dynamicconf/conf.yaml"
-  "${package}/CubeOps/bin/cubeopscli" cluster global-egress configure-dns \
-    --defaults "${package}/${config}" --legacy "${legacy:+${legacy}/${config}}" \
-    "${ONE_CLICK_DNS_ARGS[@]}"
-}
-
-# Use the bundled offline YAML reader before replacing the old Cubelet config.
-# A compute-only host has no CubeOps and must never publish node-local rules.
-one_click_initial_allow_out() {
-  local role="$1" legacy="$2" package="$3"
-  local config="Cubelet/dynamicconf/conf.yaml"
-  if [[ "${role}" == compute ]]; then
-    warn "Add this node's legacy CIDRs and DNS to global allow_out manually on the control node."
-    return 0
-  fi
-  "${package}/CubeOps/bin/cubeopscli" cluster global-egress initial-allow-out \
-    --defaults "${package}/${config}" --legacy "${legacy:+${legacy}/${config}}" \
-    --allow "${CUBE_OPS_GLOBAL_EGRESS_INITIAL_ALLOW_OUT:-}"
+  chmod +x "${package}/Cubelet/bin/cubecli" 2>/dev/null || true
+  "${package}/Cubelet/bin/cubecli" network stage-config "${args[@]}"
 }
 
 # Database engine keys (and CUBE_EXTERNAL_REDIS_DB) are commented out of

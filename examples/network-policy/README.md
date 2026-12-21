@@ -1,14 +1,15 @@
 # Network Policy
 
 Control outbound network access for a Cube Sandbox. Three modes are set at
-creation time — default deny, CIDR allowlist, CIDR denylist — and a fourth
+creation time — fully air-gapped, CIDR allowlist, CIDR denylist — and a fourth
 example changes the policy of a sandbox that is already running.
 
 ## 1. Background
 
 **Cube Sandbox** is a lightweight MicroVM platform compatible with the
-[E2B SDK](https://e2b.dev). The host enforces global and sandbox egress
-policies at the MicroVM's TAP device.
+[E2B SDK](https://e2b.dev). Network policies are enforced at the **Cubelet tap
+network layer** — before packets leave the VM — so they cannot be bypassed from
+inside the sandbox.
 
 ```
 Sandbox VM
@@ -22,20 +23,10 @@ Public internet / internal network
 
 ## 2. Policy Modes
 
-These are **sandbox defaults, not complete isolation**. A `global_allow_out`
-match permits direct access, bypassing sandbox rules and CubeEgress L7
-filtering, audit logging, and credential injection. Otherwise, an enabled
-`global_deny_out` match overrides sandbox allows. Only the remaining traffic
-uses the sandbox policy, where allows take precedence over denies.
-
-Platform DNS normally relies on global TCP/UDP 53 grants. Explicit custom
-IPv4 resolvers automatically get sandbox exceptions for TCP/UDP 53, subject
-to global policy. Adding a domain rule does not grant resolver access.
-
 ### Mode 1 — No Internet (`network_no_internet.py`)
 
-The sandbox denies outbound traffic by default. Global grants and custom DNS
-exceptions still apply.
+All outbound traffic is blocked. Use this for code execution and data-processing
+tasks that have no legitimate need for external network access.
 
 ```python
 Sandbox.create(
@@ -46,7 +37,9 @@ Sandbox.create(
 
 ### Mode 2 — Allowlist (`network_allowlist.py`)
 
-The sandbox allows the listed CIDRs and denies other traffic by default.
+Only traffic to the specified CIDR ranges is allowed; everything else is dropped.
+Use this when the sandbox needs to reach specific internal services and must not
+reach any other destination.
 
 ```python
 Sandbox.create(
@@ -60,9 +53,9 @@ Sandbox.create(
 
 ### Mode 3 — Denylist (`network_denylist.py`)
 
-The sandbox denies the listed CIDRs and allows other traffic by default.
-Check for overlapping grants before relying on a deny to protect a metadata
-endpoint or internal subnet.
+Full internet access is allowed, but traffic to the specified CIDR ranges is
+blocked. Use this to block cloud-provider metadata endpoints or sensitive
+internal subnets while keeping general internet access intact.
 
 ```python
 Sandbox.create(
@@ -76,7 +69,7 @@ Sandbox.create(
 
 ### Mode 4 — Update a running sandbox (`network_dynamic_update.py`)
 
-Replace the sandbox's egress policy while it is running, without losing
+Replace the egress policy of a sandbox that is already running, without losing
 its filesystem or process state. Use this when an agent must be granted a
 destination partway through a task, or must lose one as soon as a step finishes.
 
@@ -94,8 +87,8 @@ following it is what lets code written against either SDK work unchanged.
 Two things set this apart from the create-time modes:
 
 - **It is a replacement, not a patch.** A key you leave out is cleared, so
-  `sandbox.update_network(network={"allow_internet_access": False})` clears
-  the sandbox allowlist but leaves global grants and custom DNS exceptions intact.
+  `sandbox.update_network(network={"allow_internet_access": False})` revokes
+  everything.
 - **It reaches connections that are already open.** A connection the new policy
   no longer permits is reset, rather than surviving until the peer closes it.
   This is what makes revocation take effect rather than merely apply to future
@@ -113,25 +106,23 @@ running sandbox.
 The fourth is worth calling out. A domain rule does not filter by name at
 connect time: DNS replies are learned, and the addresses they carry become
 allow entries carrying the record's TTL. Revoking the rule retires those
-entries immediately, without waiting for the TTL to expire. Probe the resolved
-address to verify revocation, and make sure no other rule grants access to it.
+entries with it, so access is gone at once rather than when the TTL — floored
+at 300s — runs out. Probing the resolved address rather than the domain is what
+distinguishes the two.
 
 ## 3. Policy Summary
 
-| Mode | `allow_internet_access` | `network` key | Sandbox policy |
+| Mode | `allow_internet_access` | `network` key | Effect |
 |------|------------------------|---------------|--------|
-| No internet | `False` | _(none)_ | Deny by default |
-| Allowlist | `False` | `allow_out` | Allow listed CIDRs, otherwise default deny |
-| Denylist | `True` | `deny_out` | Deny listed CIDRs, otherwise default allow |
+| No internet | `False` | _(none)_ | All outbound traffic blocked |
+| Allowlist | `False` | `allow_out` | Only listed CIDRs reachable |
+| Denylist | `True` | `deny_out` | Listed CIDRs blocked, rest allowed |
 | Dynamic update | either | any of the above | Replaces the policy of a running sandbox, resetting connections it no longer permits |
 
 ## 4. Prerequisites
 
 - A running Cube Sandbox deployment
 - Python 3.8+
-- A reachable guest resolver and probe destinations not covered by global
-  policy or custom DNS grants. For `network_dynamic_update.py`, override
-  `GRANTED_IP`, `OTHER_IP`, or `PROBE_PORT` if TCP/53 is already allowed.
 
 ```bash
 pip install -r requirements.txt
@@ -173,34 +164,31 @@ export CUBE_TEMPLATE_ID=<template-id>
 ### Step 3 — Run an Example
 
 ```bash
-# Default-deny sandbox
+# Fully air-gapped sandbox
 python network_no_internet.py
 
-# Allowlist: allow specific CIDRs, deny by default
+# Allowlist: only specific CIDRs are reachable
 python network_allowlist.py
 
-# Denylist: deny specific CIDRs, allow by default
+# Denylist: block specific CIDRs, allow everything else
 python network_denylist.py
 
 # Grant, then revoke, a destination on a running sandbox
 python network_dynamic_update.py
 ```
 
-These probes check individual endpoints. A failed request alone does not
-prove a policy denial: DNS or the service itself may be unavailable.
-
 Expected output for `network_no_internet.py`:
 
 ```
-example.com HTTPS probe failed: True
-local execution ok
+internet access blocked: True
+isolated execution ok
 ```
 
 Expected output for `network_denylist.py`:
 
 ```
 public internet: 200
-metadata endpoint probe failed: True
+metadata endpoint blocked: True
 denylist network ok
 ```
 
@@ -209,33 +197,34 @@ denylist network ok
 Cube Sandbox translates the `network` parameter into a `CubeVSContext` struct
 that is passed to Cubelet when the VM is created:
 
-| SDK parameter | Cubelet field | Sandbox policy |
+| SDK parameter | Cubelet field | Enforcement |
 |---------------|---------------|-------------|
-| `allow_internet_access=False` | `AllowInternetAccess=false` | Deny by default |
-| `network.allow_out` | `AllowOut` (CIDR list) | Allow matching destinations |
+| `allow_internet_access=False` | `AllowInternetAccess=false` | Drop all public-IP traffic |
+| `network.allow_out` | `AllowOut` (CIDR list) | Forward only matching destinations |
 | `network.deny_out` | `DenyOut` (CIDR list) | Drop matching destinations |
 | `update_network(...)` | `UpdateNetworkPolicy` | Converge the live policy maps, then re-evaluate established connections |
 
-The host enforces global and sandbox L3/L4 policies at the MicroVM's TAP
-device. CubeEgress handles L7 rules for traffic redirected to the proxy.
+All enforcement happens in the tap network device of the KVM MicroVM, so
+policies are applied at the kernel level and cannot be bypassed from inside
+the sandbox.
 
 ## 7. Troubleshooting
 
 | Symptom | Likely Cause | Fix |
 |---------|-------------|-----|
-| Sandbox cannot reach expected address | Wrong allowlist CIDR or global deny | Check the target IP against both policies |
-| Metadata endpoint still reachable | Missing deny or overlapping allow | Check global and sandbox grants as well as `deny_out` |
+| Sandbox cannot reach expected address | Wrong CIDR in allowlist | Verify the CIDR covers the target IP |
+| Metadata endpoint still reachable | CIDR not in denylist | Add `169.254.0.0/16` to `deny_out` |
 | `Template not found` | Wrong template ID | Run `cubemastercli tpl list` |
 | `Connection refused` | CubeAPI not reachable | Check `E2B_API_URL` and port 3000 |
 | `update_network` returns 409 | Sandbox is paused or already gone | Resume it first; a paused sandbox has no live policy to update |
-| A domain does not resolve with `allow_internet_access=False` | A domain rule does not grant access to the DNS server | Check TCP/UDP 53 for the guest's resolver. Platform DNS normally uses global `allow_out`; explicit custom DNS gets sandbox grants subject to global deny rules. |
+| Update succeeded but a domain stopped resolving | Every domain was dropped from the policy, which also withdraws the implicit DNS-resolver allowance | Keep at least one domain target, or add the resolver IP to `allow_out` |
 
 ## 8. Directory Structure
 
 ```
 network-policy/
 ├── README.md                  # This file
-├── network_no_internet.py     # Mode 1: default-deny sandbox
+├── network_no_internet.py     # Mode 1: fully air-gapped sandbox
 ├── network_allowlist.py       # Mode 2: outbound CIDR allowlist
 ├── network_denylist.py        # Mode 3: outbound CIDR denylist
 ├── network_dynamic_update.py  # Mode 4: change the policy of a running sandbox

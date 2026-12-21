@@ -91,6 +91,7 @@ impl TestEnv {
                     threads: Some(8),
                     conn_batch: 4,
                     readonly,
+                    max_io_size: None,
                 },
                 Arc::new(backend),
             ) {
@@ -6383,6 +6384,7 @@ fn test_concurrent_multiconn_and_local_clone_data_integrity() {
             threads: Some(4),
             conn_batch: 4,
             readonly: false,
+            max_io_size: None,
         },
         Arc::new(fbackend),
     )
@@ -7204,6 +7206,7 @@ fn test_shared_fallback_writes_shared_until_sync() {
             threads: Some(2),
             conn_batch: 1,
             readonly: false,
+            max_io_size: None,
         },
         Arc::new(backend),
     )
@@ -7230,6 +7233,7 @@ fn test_shared_fallback_writes_shared_until_sync() {
             threads: Some(2),
             conn_batch: 1,
             readonly: false,
+            max_io_size: None,
         },
         Arc::new(backend),
     )
@@ -7303,6 +7307,7 @@ fn test_shared_fallback_writes_shared_until_sync() {
             threads: Some(2),
             conn_batch: 1,
             readonly: false,
+            max_io_size: None,
         },
         Arc::new(backend),
     )
@@ -7380,7 +7385,7 @@ fn test_shared_cache_off_and_all() {
     let srv = env.start_server(false, false);
     {
         let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
-        for page in 0..4u64 {
+        for page in 0..5u64 {
             assert_eq!(c.pwrite(page * 4096, &[0x40 + page as u8; 4096], 0), 0);
         }
         assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
@@ -7410,16 +7415,34 @@ fn test_shared_cache_off_and_all() {
     ]);
     assert_eq!(rc, 0, "{err}");
 
-    let serve = |cache_shared: bool| {
-        let backend =
-            OverlayBackend::open_with_fallback(&env.local, &env.shared, false, 0, 0, cache_shared)
-                .expect("open overlay");
+    let serve = |cache_shared: bool, max_io: Option<u64>| {
+        let backend = match max_io {
+            Some(limit) => OverlayBackend::open_with_fallback_and_cache_limit(
+                &env.local,
+                &env.shared,
+                false,
+                0,
+                0,
+                cache_shared,
+                limit,
+            ),
+            None => OverlayBackend::open_with_fallback(
+                &env.local,
+                &env.shared,
+                false,
+                0,
+                0,
+                cache_shared,
+            ),
+        }
+        .expect("open overlay");
         NbdServer::start(
             NbdConfig {
                 listen: env.listen().parse().unwrap(),
                 threads: Some(2),
                 conn_batch: 1,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -7431,7 +7454,7 @@ fn test_shared_cache_off_and_all() {
         map_entry(&raw, &info, page)
     };
 
-    let srv = serve(false);
+    let srv = serve(false, None);
     {
         let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
         assert_eq!(c.pread(0, 4096).unwrap(), vec![0x40u8; 4096]);
@@ -7440,7 +7463,20 @@ fn test_shared_cache_off_and_all() {
     srv.shutdown();
     assert_eq!(map(0), CUBESTOR_ABSENT);
 
-    let srv = serve(true);
+    // Explicit 256 KiB cap skips copy-up for a 512 KiB read.
+    let srv = serve(true, Some(256 * 1024));
+    {
+        let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
+        let large = c.pread(4 * 4096, 512 * 1024).unwrap();
+        assert_eq!(&large[..4096], &[0x44u8; 4096]);
+        assert!(large[4096..].iter().all(|byte| *byte == 0));
+        c.disconnect();
+    }
+    srv.shutdown();
+    assert_eq!(map(4), CUBESTOR_ABSENT);
+
+    // Default shared-cache-max-io = 0 (unlimited) caches small and large reads alike.
+    let srv = serve(true, None);
     {
         let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
         assert_eq!(c.pread(7 * 4096, 4096).unwrap(), vec![0u8; 4096]);
@@ -7450,7 +7486,8 @@ fn test_shared_cache_off_and_all() {
         assert_eq!(c.pread(4096, 8192).unwrap(), two_pages);
         let large = c.pread(3 * 4096, 512 * 1024).unwrap();
         assert_eq!(&large[..4096], &[0x43u8; 4096]);
-        assert!(large[4096..].iter().all(|byte| *byte == 0));
+        assert_eq!(&large[4096..8192], &[0x44u8; 4096]);
+        assert!(large[8192..].iter().all(|byte| *byte == 0));
         c.disconnect();
     }
     assert_eq!(map(7), CUBESTOR_ABSENT);
@@ -7458,8 +7495,115 @@ fn test_shared_cache_off_and_all() {
     assert_eq!(image_page(&env.local.join("vol"), 0), vec![0x40u8; 4096]);
     assert_eq!(map(1) & CUBESTOR_FROM_SHARED, CUBESTOR_FROM_SHARED);
     assert_eq!(map(2) & CUBESTOR_FROM_SHARED, CUBESTOR_FROM_SHARED);
-    assert_eq!(map(3), CUBESTOR_ABSENT);
+    assert_eq!(map(3) & CUBESTOR_FROM_SHARED, CUBESTOR_FROM_SHARED);
+    assert_eq!(image_page(&env.local.join("vol"), 3), vec![0x43u8; 4096]);
+    assert_eq!(map(4) & CUBESTOR_FROM_SHARED, CUBESTOR_FROM_SHARED);
+    assert_eq!(image_page(&env.local.join("vol"), 4), vec![0x44u8; 4096]);
     srv.shutdown();
+}
+
+#[test]
+fn test_writebehind_custom_max_age_and_max_dirty_dataplane() {
+    let env = TestEnv::new("wb-custom-limits");
+    let local = env.local.to_str().unwrap();
+    let shared = env.shared.to_str().unwrap();
+    let (rc, _, err) = run_cli(&[
+        "create",
+        "--size",
+        "16M",
+        "--dir",
+        shared,
+        "--local-dir",
+        local,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    let conf = env.root.join("cubestord.conf");
+    let ctl = env.root.join("cubestord.ctl");
+    fs::write(
+        &conf,
+        format!(
+            "[common]\nthreads = 2\ncontrol-socket = {}\n\n\
+             [frontend]\ntype = nbd\nlisten = {}\n\n\
+             [backend]\ntype = overlay\nlocal-dir = {}\nshared-dir = {}\n\
+             local-cache-policy = writebehind\n\
+             local-cache-writebehind-threads-max = 2\n\
+             local-cache-writebehind-threshold = 64K\n\
+             local-cache-writebehind-max-age-ms = 25\n\
+             local-cache-writebehind-max-dirty = 32M\n",
+            ctl.display(),
+            env.listen(),
+            env.local.display(),
+            env.shared.display()
+        ),
+    )
+    .unwrap();
+
+    struct DaemonGuard(Option<Child>);
+    impl Drop for DaemonGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                unsafe {
+                    libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+                }
+                let _ = child.wait();
+            }
+        }
+    }
+
+    let mut daemon = DaemonGuard(Some(
+        Command::new(srv_bin())
+            .args([
+                "--multi-instance",
+                "--config",
+                conf.to_str().unwrap(),
+                "--local-cache-writebehind-max-age-ms=20",
+                "--local-cache-writebehind-max-dirty=24M",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn cubestord"),
+    ));
+
+    for _ in 0..100 {
+        if ctl.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ctl.exists(), "control socket did not appear");
+
+    {
+        let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
+        // Small write (< 64K threshold) exercises the custom 20ms max-age timer path.
+        assert_eq!(c.pwrite(0, &[0x11u8; 4096], 0), 0);
+        // Larger write (>= 64K threshold) across second 8 MiB region exercises threshold path.
+        let region2_off = 8 * 1024 * 1024;
+        assert_eq!(c.pwrite(region2_off, &[0x22u8; 128 * 1024], 0), 0);
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        assert_eq!(c.pread(0, 4096).unwrap(), vec![0x11u8; 4096]);
+        assert_eq!(
+            c.pread(region2_off, 128 * 1024).unwrap(),
+            vec![0x22u8; 128 * 1024]
+        );
+        c.disconnect();
+    }
+
+    let child = daemon.0.take().unwrap();
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let output = child.wait_with_output().expect("wait cubestord");
+    assert!(
+        output.status.success(),
+        "cubestord failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -8138,6 +8282,7 @@ fn test_local_block_remap_lifecycle_overwrites_cache_zeroes_clone_and_sync() {
                 threads: Some(4),
                 conn_batch: 4,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -8494,6 +8639,7 @@ fn test_local_block_remap_shared_fallback_sync_and_check() {
                 threads: Some(2),
                 conn_batch: 1,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -8543,6 +8689,7 @@ fn test_local_block_remap_shared_fallback_sync_and_check() {
                 threads: Some(2),
                 conn_batch: 1,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -8575,6 +8722,7 @@ fn test_local_block_remap_shared_fallback_sync_and_check() {
                 threads: Some(2),
                 conn_batch: 1,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -8615,6 +8763,7 @@ fn test_local_block_remap_shared_fallback_sync_and_check() {
                 threads: Some(2),
                 conn_batch: 1,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -8686,6 +8835,7 @@ fn test_local_block_remap_shared_fallback_sync_and_check() {
                 threads: Some(2),
                 conn_batch: 1,
                 readonly: true,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -8748,6 +8898,7 @@ fn test_local_block_remap_multichunk_and_verify() {
                 threads: Some(4),
                 conn_batch: 4,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -8794,6 +8945,7 @@ fn test_local_block_remap_multichunk_and_verify() {
                 threads: Some(4),
                 conn_batch: 4,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -8858,6 +9010,7 @@ fn test_local_block_remap_multichunk_and_verify() {
                 threads: Some(4),
                 conn_batch: 4,
                 readonly: true,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -8984,6 +9137,7 @@ fn test_local_block_remap_randomized_matrix_clone_export_diff_and_reclaim() {
                 threads: Some(4),
                 conn_batch: 4,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -9786,6 +9940,7 @@ fn test_local_block_remap_fallback_crash_recovery_multi_cycle_verify_and_reclaim
                 threads: Some(2),
                 conn_batch: 1,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -9835,6 +9990,7 @@ fn test_local_block_remap_fallback_crash_recovery_multi_cycle_verify_and_reclaim
                 threads: Some(2),
                 conn_batch: 1,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -9866,6 +10022,7 @@ fn test_local_block_remap_fallback_crash_recovery_multi_cycle_verify_and_reclaim
                     threads: Some(2),
                     conn_batch: 1,
                     readonly: false,
+                    max_io_size: None,
                 },
                 Arc::new(backend),
             )
@@ -9917,6 +10074,7 @@ fn test_local_block_remap_fallback_crash_recovery_multi_cycle_verify_and_reclaim
                     threads: Some(2),
                     conn_batch: 1,
                     readonly: false,
+                    max_io_size: None,
                 },
                 Arc::new(backend),
             )
@@ -9962,6 +10120,7 @@ fn test_local_block_remap_fallback_crash_recovery_multi_cycle_verify_and_reclaim
                     threads: Some(2),
                     conn_batch: 1,
                     readonly: false,
+                    max_io_size: None,
                 },
                 Arc::new(backend),
             )
@@ -10071,6 +10230,7 @@ fn test_local_block_remap_fallback_crash_recovery_multi_cycle_verify_and_reclaim
                 threads: Some(2),
                 conn_batch: 1,
                 readonly: true,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -10157,6 +10317,7 @@ fn test_local_block_remap_concurrent_clients_follow_chain_and_resize() {
                 threads: Some(8),
                 conn_batch: 4,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -10378,4 +10539,277 @@ fn test_local_block_remap_concurrent_clients_follow_chain_and_resize() {
         client.disconnect();
         srv.shutdown();
     }
+}
+
+#[test]
+fn test_control_set_local_flags_attach_reclaim_and_cli_validation() {
+    use cubestor::backend::overlay::format::{CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE};
+    use cubestor::backend::overlay::reclaim::{run_reclaim, ReclaimRequest, ReclaimRole};
+    use cubestor::control::{ControlServer, ListenAddr};
+    use std::io::{Read as _, Write as _};
+    use std::sync::atomic::AtomicBool;
+
+    let env = TestEnv::new("attach-reclaimable-ctl");
+    let local = env.local.to_str().unwrap();
+    let shared = env.shared.to_str().unwrap();
+
+    // 1) Create a FULL shared baseline, then run plain `prepare` WITHOUT --reclaimable.
+    let raw = env.root.join("src.raw");
+    fs::write(&raw, vec![0x42u8; 16 * 4096]).unwrap();
+    let (rc, _, err) = run_cli(&[
+        "import",
+        "--shared-dir",
+        shared,
+        "--name",
+        "img",
+        "--file",
+        raw.to_str().unwrap(),
+    ]);
+    assert_eq!(rc, 0, "import shared: {err}");
+    let (rc, _, err) = run_cli(&[
+        "prepare",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "img",
+    ]);
+    assert_eq!(rc, 0, "prepare plain: {err}");
+
+    let run_l2_reclaim = || {
+        let stop = AtomicBool::new(false);
+        let never_mapped = |_: &str| false;
+        let req = ReclaimRequest {
+            local_dir: &env.local,
+            shared_dir: &env.shared,
+            shared_store: None,
+            level: 2,
+            dry_run: false,
+            low_bytes: u64::MAX - 1,
+            high_bytes: u64::MAX,
+            role: ReclaimRole::Daemon,
+            stop: &stop,
+            mapped: &never_mapped,
+        };
+        let mut logs = Vec::new();
+        let report = run_reclaim(&req, &mut |line| logs.push(line)).unwrap();
+        (report, logs)
+    };
+
+    // Before attach, the prepared volume has no RECLAIMABLE flag so L2 reclaim must NOT touch it.
+    let (report, logs) = run_l2_reclaim();
+    assert_eq!(report.deleted, 0, "unexpected pre-attach reclaim: {logs:?}");
+    assert!(env.local.join("img").exists());
+
+    // 2) Start daemon + Unix control socket (0600), attach via NBD, then set READONLY | RECLAIMABLE over control socket.
+    let backend = Arc::new(
+        OverlayBackend::open(&env.local, &env.shared, false).expect("open overlay backend"),
+    );
+    let ctl_path = env.root.join("cubestord.ctl");
+    let ctl = ControlServer::start_with_backend(
+        ListenAddr::Unix(ctl_path.clone()),
+        Some(Arc::clone(&backend) as Arc<dyn cubestor::core::Backend>),
+    )
+    .expect("start control server");
+    let srv = NbdServer::start(
+        NbdConfig {
+            listen: env.listen().parse().unwrap(),
+            readonly: false,
+            threads: Some(2),
+            conn_batch: 8,
+            max_io_size: None,
+        },
+        backend,
+    )
+    .expect("start nbd server");
+
+    {
+        let mut client = NbdTestClient::connect(&env.listen(), "img", false);
+        assert_eq!(client.pread(0, 4096).unwrap(), vec![0x42u8; 4096]);
+
+        let mut stream = std::os::unix::net::UnixStream::connect(&ctl_path).unwrap();
+        stream
+            .write_all(b"SET_LOCAL_FLAGS img readonly reclaimable\n")
+            .unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        assert_eq!(reply, "ok\nupdated 1\nend\n");
+
+        // On-disk local header immediately carries READONLY | RECLAIMABLE.
+        let hdr = image_header(&env.local.join("img"));
+        assert_eq!(
+            hdr.local_flags & (CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE),
+            CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE
+        );
+
+        // While attached (flocked by daemon), L2 reclaim must skip it as in-use.
+        let (report, logs) = run_l2_reclaim();
+        assert_eq!(report.deleted, 0, "reclaimed while attached: {logs:?}");
+        assert!(
+            logs.iter().any(|l| l.contains("reason=in-use")),
+            "expected in-use skip: {logs:?}"
+        );
+        assert!(env.local.join("img").exists());
+
+        // Subsequent guest writes on the live session must be rejected with EROFS.
+        let write_err = client.pwrite(0, &[0x99u8; 4096], 0);
+        assert_ne!(
+            write_err, 0,
+            "write after SET_LOCAL_FLAGS readonly must fail"
+        );
+
+        client.disconnect();
+    }
+
+    // Wait briefly for server disconnect to drop the session and release flock.
+    let mut reclaimed = false;
+    for _ in 0..40 {
+        let (report, _) = run_l2_reclaim();
+        if report.deleted == 1 {
+            reclaimed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        reclaimed,
+        "detached READONLY|RECLAIMABLE volume must be reclaimed"
+    );
+    assert!(!env.local.join("img").exists());
+
+    srv.shutdown();
+    ctl.shutdown();
+
+    // 3) CLI option validation for `attach --reclaimable`.
+    let (rc, _, err) = run_cli(&[
+        "--frontend",
+        "nbd",
+        "attach",
+        "--listen",
+        "127.0.0.1:10809",
+        "--name",
+        "img",
+        "--reclaimable",
+    ]);
+    assert_ne!(rc, 0);
+    assert!(err.contains("--reclaimable requires --readonly"), "{err}");
+
+    let (rc, _, err) = run_cli(&[
+        "--frontend",
+        "nbd",
+        "attach",
+        "--listen",
+        "127.0.0.1:10809",
+        "--control",
+        "127.0.0.1:9100",
+        "--name",
+        "img",
+        "--readonly",
+        "--reclaimable",
+    ]);
+    assert_eq!(rc, libc::EACCES);
+    assert!(err.contains("requires a Unix control socket"), "{err}");
+
+    let local_conf = env.root.join("local.conf");
+    fs::write(
+        &local_conf,
+        format!(
+            "[frontend]\ntype = nvme\nlisten = 127.0.0.1:4420\n\n[backend]\ntype = local\ndir = {local}\n"
+        ),
+    )
+    .unwrap();
+    let (rc, _, err) = run_cli(&[
+        "--config",
+        local_conf.to_str().unwrap(),
+        "attach",
+        "--name",
+        "img",
+        "--readonly",
+        "--reclaimable",
+    ]);
+    assert_ne!(rc, 0);
+    assert!(
+        err.contains("reclaimable is only supported by the overlay backend"),
+        "{err}"
+    );
+
+    // 4) Mandatory control socket without `[common] control-socket` in config:
+    // cubestord must open /run/cubestor/control/<ip>-<port>.ctl automatically
+    // (tested here on NVMe) and cubestorcli must discover it via --config alone.
+    let nvme_listen = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().to_string()
+    };
+    let expected_ctl = match cubestor::control::default_control_for_endpoint(&nvme_listen).unwrap()
+    {
+        cubestor::control::ListenAddr::Unix(p) => p,
+        other => panic!("expected unix default control path, got {other:?}"),
+    };
+    let nvme_conf = env.root.join("nvme-default-ctl.conf");
+    fs::write(
+        &nvme_conf,
+        format!(
+            "[common]\nthreads = 2\n\n\
+             [frontend]\ntype = nvme\nlisten = {nvme_listen}\nio-queues = 2\n\n\
+             [backend]\ntype = overlay\nlocal-dir = {local}\nshared-dir = {shared}\n"
+        ),
+    )
+    .unwrap();
+    struct DaemonCleanup {
+        child: Option<std::process::Child>,
+        ctl_path: PathBuf,
+    }
+    impl Drop for DaemonCleanup {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                unsafe {
+                    libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+                }
+                let _ = child.wait();
+            }
+            let _ = fs::remove_file(&self.ctl_path);
+        }
+    }
+    let daemon = Command::new(srv_bin())
+        .args(["--multi-instance", "--config", nvme_conf.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn nvme cubestord without control-socket");
+    let mut daemon_guard = DaemonCleanup {
+        child: Some(daemon),
+        ctl_path: expected_ctl.clone(),
+    };
+    for _ in 0..100 {
+        if expected_ctl.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let ctl_appeared = expected_ctl.exists();
+    let stats_res = if ctl_appeared {
+        Some(run_cli(&["--config", nvme_conf.to_str().unwrap(), "stats"]))
+    } else {
+        None
+    };
+    if let Some(mut child) = daemon_guard.child.take() {
+        unsafe {
+            libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+        }
+        let _ = child.wait();
+    }
+    assert!(
+        ctl_appeared,
+        "expected mandatory default control socket {}",
+        expected_ctl.display()
+    );
+    let (rc, out, err) = stats_res.unwrap();
+    assert_eq!(rc, 0, "stats via default control socket failed: {err}");
+    assert!(out.contains("frontend_reads") || !out.is_empty(), "{out}");
+    assert!(
+        !expected_ctl.exists(),
+        "default control socket should be removed on graceful shutdown"
+    );
 }

@@ -58,8 +58,6 @@ reset_toggle_vars() {
     CUBE_PROXY_OTEL_SERVICE_NAME \
     CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS \
     CUBE_PROXY_OTEL_TIMEOUT_MS \
-    CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED \
-    CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT \
     CUBE_S3_ADDRESSING_STYLE \
     CUBE_OPS_S3_ADDRESSING_STYLE
 }
@@ -88,8 +86,6 @@ run_toggle_roundtrip() {
   OTEL_TRACES_SAMPLER_ARG="${MERGED_TRACES_SAMPLER_ARG:-}"
   CUBE_API_ALLOW_GET_HOST_PORT="${MERGED_ALLOW_GET_HOST_PORT:-}"
   CUBE_PROXY_OTEL_ENDPOINT="${MERGED_PROXY_OTEL:-}"
-  CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED=false
-  CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT=
   apply_one_click_toggles 2>/dev/null
 }
 
@@ -112,22 +108,9 @@ test_toggle_keys_registry() {
     CUBE_PROXY_OTEL_SERVICE_NAME \
     CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS \
     CUBE_PROXY_OTEL_TIMEOUT_MS \
-    CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED \
-    CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT \
     CUBE_S3_ADDRESSING_STYLE \
     CUBE_OPS_S3_ADDRESSING_STYLE
 }
-
-test_global_egress_inputs() {
-  reset_toggle_vars
-  CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED=true
-  CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT=10.0.0.0/8
-  printf "CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT='[]'\n" > "${TMP_DIR}/egress.env"
-  run_toggle_roundtrip "${TMP_DIR}/egress.env"
-  [[ "${CUBE_OPS_GLOBAL_EGRESS_DENY_OUT_ENABLED}" == true ]] || fail "lost process deny switch"
-  [[ "${CUBE_OPS_GLOBAL_EGRESS_INITIAL_DENY_OUT}" == '[]' ]] || fail "lost explicit empty deny list"
-}
-test_global_egress_inputs
 
 # Some toggles still accept their template default as explicit intent. The
 # observability default is protected so a copied template cannot disable it.
@@ -532,6 +515,13 @@ test_trace_switches_map_to_component_env() {
     || fail "a direct generic endpoint must not be shadowed by the Collector address"
   [[ "$(trace_env CUBE_TRACES_ENABLED=0 OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="${direct}")" == "${direct}|||||" ]] \
     || fail "legacy direct export must keep working with the switch off"
+  [[ "$(trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 CUBE_TRACES_ENABLED=1 CUBE_TRACES_PROXY_ENABLED=0)" == "${managed}|||1||" ]] \
+    || fail "CUBE_TRACES_PROXY_ENABLED=0 must opt CubeProxy out while keeping lifecycle tracing enabled"
+  [[ "$(trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 CUBE_TRACES_ENABLED=1 CUBE_TRACES_PROXY_ENABLED=0 CUBE_PROXY_OTEL_ENDPOINT="http://10.0.0.9:4318/v1/traces")" == "${managed}|http://10.0.0.9:4318/v1/traces||1||" ]] \
+    || fail "explicit CUBE_PROXY_OTEL_ENDPOINT must still win when CUBE_TRACES_PROXY_ENABLED=0"
+  if trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 CUBE_TRACES_ENABLED=1 CUBE_TRACES_PROXY_ENABLED=yes >/dev/null 2>&1; then
+    fail "non-boolean CUBE_TRACES_PROXY_ENABLED must be rejected"
+  fi
   if trace_env ONE_CLICK_ENABLE_OBSERVABILITY=1 CUBE_TRACES_ENABLED=yes >/dev/null 2>&1; then
     fail "non-boolean CUBE_TRACES_ENABLED must be rejected"
   fi

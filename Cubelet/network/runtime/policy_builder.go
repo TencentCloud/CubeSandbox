@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/tencentcloud/CubeSandbox/CubeNet/cubevs"
+	"github.com/tencentcloud/CubeSandbox/CubeNet/cubevs/globalegress"
 )
 
 // cloneCubeNetworkConfig deep-copies the request policy before it is stored in
@@ -119,14 +120,21 @@ func formatCubeNetworkConfig(in *CubeNetworkConfig) string {
 	return fmt.Sprintf("allow_internet_access=%s allow_out=%v deny_out=%v rules=%d", allowInternetAccess, in.AllowOut, in.DenyOut, len(in.Rules))
 }
 
-// WithDNSResolverAllowOut copies the request and grants the sandbox's explicit
-// DNS servers, including when an update clears the rest of the policy.
-func WithDNSResolverAllowOut(request *CubeNetworkConfig, resolverCIDRs []string) *CubeNetworkConfig {
-	cfg := cloneCubeNetworkConfig(request)
+// withDNSResolverAllowOut folds the sandbox's resolver CIDRs back into cfg.
+//
+// An update request carries only user-authored targets, but the create path
+// appended the resolver /32s so domain rules could be resolved at all. Without
+// this the first update of a domain-based policy would revoke DNS itself and
+// black-hole every domain rule it just installed.
+//
+// Same condition as the create path: only a policy that still names a domain
+// keeps the resolver exception, so an update that drops every domain also drops
+// the implicit DNS access.
+func withDNSResolverAllowOut(cfg *CubeNetworkConfig, resolverCIDRs []string) *CubeNetworkConfig {
+	if cfg == nil || len(resolverCIDRs) == 0 || !needsDNSResolution(cfg) {
+		return cfg
+	}
 	for _, target := range ResolverAllowOutTargets(resolverCIDRs) {
-		if cfg == nil {
-			cfg = &CubeNetworkConfig{}
-		}
 		if !slices.Contains(cfg.AllowOut, target) {
 			cfg.AllowOut = append(cfg.AllowOut, target)
 		}
@@ -146,6 +154,33 @@ func ResolverAllowOutTargets(resolverCIDRs []string) []string {
 		out = append(out, ip.To4().String()+":53:udp", ip.To4().String()+":53:tcp")
 	}
 	return out
+}
+
+// needsDNSResolution reports whether any allow_out target or L7 rule host is a
+// domain. It asks the predicate that mirrors where cubevs actually installs a
+// target, so a bare IPv4 literal does not read as a domain -- a name-shape check
+// accepts "10.0.0.1" because digits are valid DNS label characters, and folding
+// the resolver in for an IP-only policy would grant access nobody asked for.
+func needsDNSResolution(cfg *CubeNetworkConfig) bool {
+	if slices.ContainsFunc(cfg.AllowOut, cubevs.IsAllowOutDomainTarget) {
+		return true
+	}
+	catchAll, err := catchAllFromRules(cfg.Rules)
+	if err != nil || catchAll != nil {
+		// A catch-all rule learns every name, so the resolver must stay reachable.
+		// Malformed rules are rejected later; assume DNS is needed so a bad
+		// request cannot silently strip that access.
+		return true
+	}
+	targets, err := extractL7AllowOutTargetsFromRules(cfg.Rules)
+	if err != nil {
+		// Malformed rules are rejected later with a precise error. Assume DNS is
+		// needed so a bad request cannot silently strip resolver access.
+		return true
+	}
+	return slices.ContainsFunc(targets, func(t cubevs.L7Target) bool {
+		return cubevs.IsAllowOutDomainTarget(t.Host)
+	})
 }
 
 // cubeVSTapRegistration translates a CubeNetworkConfig into the cubevs MVM
@@ -489,6 +524,60 @@ func cloneStringMap(in map[string]string) map[string]string {
 	out := make(map[string]string, len(in))
 	for k, v := range in {
 		out[k] = v
+	}
+	return out
+}
+
+// withOperatorAllowOut composes node-local IPv4 CIDR and port-scoped grants
+// ("<ip>[/32]:<port>:tcp|udp", "<ip>[/32]:icmp") onto each sandbox policy at
+// installation time. Keep these grants out of persisted caller policy so
+// updates and reinstalls use the current list. Ordinary startup recovery
+// leaves installed policies intact. If an L7 rule covers the same (ip, port, tcp)
+// tuple, skip the redundant operator TCP port passthrough so CubeEgress L7
+// interception retains precedence without triggering a port/L7 conflict error.
+func withOperatorAllowOut(cfg *CubeNetworkConfig, targets []string) *CubeNetworkConfig {
+	if len(targets) == 0 {
+		return cfg
+	}
+	out := cloneCubeNetworkConfig(cfg)
+	if out == nil {
+		out = &CubeNetworkConfig{}
+	}
+	l7PortsByIP := map[string]map[uint16]struct{}{}
+	if len(out.Rules) > 0 {
+		if l7Targets, err := extractL7AllowOutTargetsFromRules(out.Rules); err == nil {
+			for _, t := range l7Targets {
+				ip := net.ParseIP(strings.TrimSuffix(t.Host, "/32"))
+				if ip == nil || ip.To4() == nil {
+					continue
+				}
+				ipStr := ip.To4().String()
+				if l7PortsByIP[ipStr] == nil {
+					l7PortsByIP[ipStr] = map[uint16]struct{}{}
+				}
+				if t.Port == 0 {
+					l7PortsByIP[ipStr][80] = struct{}{}
+					l7PortsByIP[ipStr][443] = struct{}{}
+				} else {
+					l7PortsByIP[ipStr][t.Port] = struct{}{}
+				}
+			}
+		}
+	}
+	for _, raw := range targets {
+		target := raw
+		if parsed, err := globalegress.ParseAllowTarget(raw); err == nil {
+			target = parsed.Canonical
+			if parsed.PortScoped && parsed.Proto == globalegress.ProtoTCP {
+				ipStr := net.IP(parsed.IP[:]).String()
+				if _, shadowed := l7PortsByIP[ipStr][parsed.Port]; shadowed {
+					continue
+				}
+			}
+		}
+		if !slices.Contains(out.AllowOut, target) {
+			out.AllowOut = append(out.AllowOut, target)
+		}
 	}
 	return out
 }

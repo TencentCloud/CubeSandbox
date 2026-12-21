@@ -22,9 +22,10 @@ const (
 
 // Config keeps the embedded network runtime settings aligned with Cubelet.
 type Config struct {
-	// GlobalEgressPolicyPath optionally overrides the dedicated JSON policy file
-	// path (defaults to <dynamicconf_dir>/global-egress.json).
-	GlobalEgressPolicyPath string
+	// OperatorAllowOut is a node-local allowlist (IPv4 CIDRs and port-scoped
+	// IPv4 targets "<ip>[/32]:<port>:tcp|udp" or "<ip>[/32]:icmp") layered onto
+	// every installed sandbox policy, never persisted as caller state.
+	OperatorAllowOut []string
 
 	// Host and sandbox network identity. EthName must be provided by Cubelet; the
 	// rest are defaults for the mvm-facing gateway and inner interface.

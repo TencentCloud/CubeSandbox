@@ -364,7 +364,6 @@ func TestResolveEffectiveDNSConfig(t *testing.T) {
 			Containers: []*cubebox.ContainerConfig{{}},
 		})
 		assert.NoError(t, err)
-		assert.False(t, got.ServersFromRequest)
 		assert.Equal(t, []string{"10.96.0.10"}, got.Servers)
 		assert.Equal(t, []string{"default.svc.cluster.local", "svc.cluster.local"}, got.Searches)
 		assert.Equal(t, []string{"ndots:5"}, got.Options)
@@ -375,7 +374,7 @@ func TestResolveEffectiveDNSConfig(t *testing.T) {
 		}, got.AnnotationLines())
 	})
 
-	t.Run("explicit server matching default is still requested", func(t *testing.T) {
+	t.Run("explicit server matching default overrides search/options", func(t *testing.T) {
 		got, err := ResolveEffectiveDNSConfig(&cubebox.RunCubeSandboxRequest{
 			Containers: []*cubebox.ContainerConfig{
 				{},
@@ -383,7 +382,6 @@ func TestResolveEffectiveDNSConfig(t *testing.T) {
 			},
 		})
 		assert.NoError(t, err)
-		assert.True(t, got.ServersFromRequest)
 		assert.Equal(t, []string{"10.96.0.10"}, got.AnnotationLines())
 	})
 
@@ -395,7 +393,6 @@ func TestResolveEffectiveDNSConfig(t *testing.T) {
 			},
 		})
 		assert.NoError(t, err)
-		assert.True(t, got.ServersFromRequest)
 		assert.Equal(t, []string{"1.1.1.1", "8.8.8.8"}, got.Servers)
 		assert.Empty(t, got.Searches)
 		assert.Empty(t, got.Options)
@@ -425,7 +422,6 @@ func TestResolveEffectiveDNSConfig(t *testing.T) {
 			},
 		})
 		assert.NoError(t, err)
-		assert.False(t, got.ServersFromRequest)
 		assert.Equal(t, []string{"10.96.0.10"}, got.Servers)
 		assert.Equal(t, []string{"custom.local"}, got.Searches)
 		assert.Equal(t, []string{"ndots:5"}, got.Options)
@@ -477,7 +473,6 @@ func TestResolveEffectiveDNSConfig(t *testing.T) {
 		loadNetfileTestConfig(t, "common:\n  default_dns_servers: [9.9.9.9, 1.1.1.1]\n")
 		got, err := ResolveEffectiveDNSConfig(&cubebox.RunCubeSandboxRequest{})
 		require.NoError(t, err)
-		assert.False(t, got.ServersFromRequest)
 		assert.Equal(t, []string{"1.1.1.1", "9.9.9.9"}, got.Servers)
 	})
 
@@ -485,7 +480,6 @@ func TestResolveEffectiveDNSConfig(t *testing.T) {
 		loadNetfileTestConfig(t, "common: {}\n")
 		got, err := ResolveEffectiveDNSConfig(&cubebox.RunCubeSandboxRequest{})
 		require.NoError(t, err)
-		assert.False(t, got.ServersFromRequest)
 		assert.Equal(t, []string{"119.29.29.29"}, got.Servers)
 	})
 }

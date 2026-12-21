@@ -673,8 +673,15 @@ grep -Fq 'query: '\''{cubesandbox_cluster_id=~".+"} |= "$${__trace.traceId}"'\''
   fail "Tempo tracesToLogsV2 query must escape dollar for Grafana provisioning"
 grep -Fq 'tracesToMetrics:' "${graf_corr}/provisioning/datasources/cubesandbox.yaml" || \
   fail "Tempo datasource must include tracesToMetrics"
+grep -Fq 'key: cubesandbox.cluster.id' "${graf_corr}/provisioning/datasources/cubesandbox.yaml" || \
+  fail "Tempo tracesToMetrics must map cubesandbox.cluster.id to cluster"
+grep -Fq 'value: cluster' "${graf_corr}/provisioning/datasources/cubesandbox.yaml" || \
+  fail "Tempo tracesToMetrics must map cubesandbox.cluster.id to cluster"
 grep -Fq 'traces_span_metrics_calls_total{$$__tags}' "${graf_corr}/provisioning/datasources/cubesandbox.yaml" || \
   fail "Tempo tracesToMetrics query must escape dollar for Grafana provisioning"
+if grep -Fq 'serviceMap:' "${graf_corr}/provisioning/datasources/cubesandbox.yaml"; then
+  fail "Tempo datasource must not enable serviceMap without service-graph metrics generation"
+fi
 
 graf_ext_tempo="${TMP_DIR}/grafana-ext-tempo"
 env -i PATH="${PATH}" HOME="${HOME:-/tmp}" \

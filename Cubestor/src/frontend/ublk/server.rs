@@ -68,6 +68,7 @@ pub struct UblkConfig {
     pub readonly: bool,
     pub io_queues: u16,
     pub queue_depth: u16,
+    pub max_io_size: Option<u32>,
     pub bind_dir: PathBuf,
     pub bindings_dir: PathBuf,
     pub control_endpoint: String,
@@ -81,6 +82,7 @@ impl UblkConfig {
             readonly: false,
             io_queues: DEFAULT_UBLK_IO_QUEUES,
             queue_depth: DEFAULT_UBLK_QUEUE_DEPTH,
+            max_io_size: None,
             bind_dir: PathBuf::from(BIND_DIR),
             bindings_dir: PathBuf::from(BINDINGS_DIR),
             control_endpoint: String::new(),
@@ -117,6 +119,7 @@ struct ServerShared {
     readonly: bool,
     default_io_queues: u16,
     default_queue_depth: u16,
+    max_io_bytes_cap: u32,
     bind_dir: PathBuf,
     bindings_dir: PathBuf,
     control_endpoint: Mutex<String>,
@@ -148,6 +151,12 @@ impl UblkServer {
                 "ublk queue-depth must be in 1..={MAX_QUEUE_DEPTH}"
             )));
         }
+        let max_io_bytes_cap = match cfg.max_io_size {
+            Some(bytes) => {
+                crate::config::validate_frontend_max_io_size(bytes).map_err(Error::einval)?
+            }
+            None => MAX_IO_BYTES_CAP,
+        };
 
         let dev_flags = probe_kernel_features()?;
         let listener =
@@ -171,6 +180,7 @@ impl UblkServer {
             readonly: cfg.readonly,
             default_io_queues: cfg.io_queues,
             default_queue_depth: cfg.queue_depth,
+            max_io_bytes_cap,
             bind_dir: cfg.bind_dir,
             bindings_dir: cfg.bindings_dir,
             control_endpoint: Mutex::new(cfg.control_endpoint),
@@ -182,7 +192,7 @@ impl UblkServer {
 
         let recovered = recover_existing_devices(&shared);
         observe::info(format_args!(
-            "ublk listening {bound} threads {threads} io-queues {} queue-depth {} readonly {} recovered {recovered}",
+            "ublk listening {bound} threads {threads} io-queues {} queue-depth {} max-io-size {max_io_bytes_cap} readonly {} recovered {recovered}",
             cfg.io_queues, cfg.queue_depth, cfg.readonly
         ));
 
@@ -693,10 +703,10 @@ pub(super) fn compute_params(
     if readonly {
         attrs |= UBLK_ATTR_READ_ONLY;
     }
-    if can_flush {
+    if can_flush && !readonly {
         attrs |= UBLK_ATTR_VOLATILE_CACHE;
     }
-    if can_fua {
+    if can_fua && !readonly {
         attrs |= UBLK_ATTR_FUA;
     }
     let max_sectors = (effective_max_io / 512).max(logical_bs / 512);
@@ -727,6 +737,37 @@ pub(super) fn compute_params(
         discard,
         ..Default::default()
     })
+}
+
+/// Open a backend session for a ublk device while separating daemon-level
+/// read-only from device-level read-only.
+///
+/// Overlay `shared-cache` copy-up requires a writable backend session even
+/// when the ublk device is read-only (`force_readonly`, `binding.readonly`,
+/// or `CUBESTOR_L_F_READONLY`); device-level write protection is enforced via
+/// `UBLK_ATTR_READ_ONLY` and `worker.rs`. When the daemon is writable but the
+/// device is requested read-only, fall back to `readonly = true` on `EACCES`
+/// / `EROFS` / `EPERM` so read-only or immutable backing files (e.g. `0444`
+/// or `chattr +i`) still attach and recover cleanly.
+pub(super) fn open_backend_session(
+    backend: &dyn Backend,
+    export: &str,
+    daemon_readonly: bool,
+    device_readonly: bool,
+) -> crate::core::Result<(Arc<dyn crate::core::Session>, bool)> {
+    let session = match backend.open(export, daemon_readonly) {
+        Ok(session) => session,
+        Err(err)
+            if !daemon_readonly
+                && device_readonly
+                && matches!(err.errno, libc::EACCES | libc::EROFS | libc::EPERM) =>
+        {
+            backend.open(export, true)?
+        }
+        Err(err) => return Err(err),
+    };
+    let effective_ro = daemon_readonly || device_readonly || !session.info().writable;
+    Ok((session, effective_ro))
 }
 
 fn attach_device(
@@ -760,13 +801,14 @@ fn attach_device(
         active: true,
     };
 
-    let readonly = shared.readonly || force_readonly;
-    let session = shared
-        .backend
-        .open(export, readonly)
-        .map_err(|err| err.message)?;
+    let (session, effective_ro) = open_backend_session(
+        shared.backend.as_ref(),
+        export,
+        shared.readonly,
+        force_readonly,
+    )
+    .map_err(|err| err.message)?;
     let info = session.info();
-    let effective_ro = readonly || !info.writable;
 
     let max_queues = shared
         .online_cpus
@@ -775,7 +817,7 @@ fn attach_device(
     let nr_hw_queues = requested_queues.clamp(1, max_queues);
     let max_io_bytes = info
         .max_block
-        .min(MAX_IO_BYTES_CAP)
+        .min(shared.max_io_bytes_cap)
         .max(info.min_block.max(4096))
         & !4095;
     let mut params = compute_params(
@@ -1225,11 +1267,15 @@ fn recover_one(
         ));
     }
 
-    let readonly = shared.readonly || binding.readonly;
     let open_deadline = Instant::now() + RECOVERY_OPEN_WAIT;
-    let session = loop {
-        match shared.backend.open(&binding.export, readonly) {
-            Ok(s) => break s,
+    let (session, effective_ro) = loop {
+        match open_backend_session(
+            shared.backend.as_ref(),
+            &binding.export,
+            shared.readonly,
+            binding.readonly,
+        ) {
+            Ok(opened) => break opened,
             Err(err)
                 if matches!(err.errno, libc::EBUSY | libc::EAGAIN)
                     && Instant::now() < open_deadline =>
@@ -1241,7 +1287,6 @@ fn recover_one(
     };
 
     let info = session.info();
-    let effective_ro = readonly || !info.writable;
 
     // Linux 6.6 `ublk_quiesce_dev` transitions `state = QUIESCED` before
     // `ublk_ch_release` finishes clearing `UB_STATE_OPEN` from async `io_uring`

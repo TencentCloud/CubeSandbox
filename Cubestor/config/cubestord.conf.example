@@ -18,8 +18,9 @@ metrics = true
 # multi-instance = false
 log-file = /var/log/cubestord.log
 stats-file = /run/cubestord.stats
-# Stats listener, independent of the data plane. Path or ADDR:PORT.
-# Set it explicitly; it is not derived from the frontend listen address.
+# Local control socket (stats, perf, online local-flags). Always enabled for
+# all frontends, defaulting to /run/cubestor/control/<ip>-<port>.ctl.
+# Set explicitly to override with a custom Unix path or loopback ADDR:PORT.
 # control-socket = /run/cubestord.ctl
 # control-socket = 127.0.0.1:9100
 
@@ -28,6 +29,13 @@ stats-file = /run/cubestord.stats
 type = nvme
 listen = 127.0.0.1:4420
 io-queues = 4
+# Optional maximum single I/O transfer size shared across all frontends
+# (power of two in 64K..=1M, e.g. 64K, 128K, 256K, 512K, 1M). When omitted, each
+# frontend keeps its protocol default (NVMe 128K, ublk 512K, NBD 64M).
+# Applies to newly attached devices; on overlay, [backend] shared-cache-max-io
+# defaults to 0 (unlimited). Set a positive cap (e.g. 256K) if you want large
+# reads to bypass shared->local copy-up.
+# max-io-size = 256K
 
 # NBD instead of NVMe:
 # type = nbd
@@ -81,12 +89,18 @@ follow = true
 # Reads and metadata stay buffered in all modes.
 # local-cache-policy = writeback
 # Daemon-wide limit (1-64). Each shard starts a worker on demand.
-# Each shard tracks 64 MiB / max threads in whole 4 KiB units, minimum 8 MiB.
+# Each shard tracks max-dirty / max threads in whole 4 KiB units, minimum 8 MiB.
 # local-cache-writebehind-threads-max = 4
 # Count each distinct 4 KiB unit touched per 8 MiB region once per batch,
 # even for partial writes (4K-8M in 4K steps). A region also becomes
-# eligible 100 ms after its first write.
+# eligible after local-cache-writebehind-max-age-ms from its first write.
 # local-cache-writebehind-threshold = 4M
+# Maximum age in milliseconds before a dirty 8 MiB region becomes eligible for
+# background writeback (1-3600000, default 1000).
+# local-cache-writebehind-max-age-ms = 1000
+# Daemon-wide budget for queued and in-flight writebehind hints across shards
+# (8M-64G in 4K steps, default 256M; per-shard floor is 8M).
+# local-cache-writebehind-max-dirty = 256M
 # Decouple local physical block numbers and alloc_bitmap from shared on newly
 # prepared sparse overlay local images so random overwrites and read copy-ups
 # allocate sequentially. Existing local images keep their header feature bit.

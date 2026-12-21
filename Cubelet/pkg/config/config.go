@@ -10,17 +10,21 @@ import (
 	"math"
 	"net"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/containerd/containerd/v2/pkg/namespaces"
+	"github.com/tencentcloud/CubeSandbox/CubeNet/cubevs/globalegress"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/hotswap"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
-	"github.com/tencentcloud/CubeSandbox/pkgs/globalegress"
 	"k8s.io/apimachinery/pkg/api/resource"
 )
+
+// ReloadInterval is the fallback cadence for file checks and global policy
+// reconciliation. File notifications still trigger immediate updates.
+const ReloadInterval = 10 * time.Second
 
 // Keep in sync with CubeOps maxCPUOvercommit / maxMemOvercommit (quota.go).
 const (
@@ -29,8 +33,7 @@ const (
 )
 
 var (
-	cfg             *Config
-	dynamicConfPath string
+	cfg atomic.Pointer[Config]
 )
 
 type MetaServerConfig struct {
@@ -162,17 +165,26 @@ type CommonConf struct {
 
 	DisableHostNetfile bool `yaml:"disable_host_netfile"`
 
-	DefaultDNSServers  []string      `yaml:"default_dns_servers"`
-	DefaultDNSSearches []string      `yaml:"default_dns_searches"`
-	DefaultDNSOptions  []string      `yaml:"default_dns_options"`
-	ReconcileInterval  time.Duration `yaml:"reconcile_interval"`
+	// OperatorAllowOut is a node-local allowlist (IPv4 CIDRs and port-scoped
+	// IPv4 targets "<ip>[/32]:<port>:tcp|udp" or "<ip>[/32]:icmp") merged into
+	// each sandbox's allow_out_v3 (preserves L7 precedence and does not
+	// override global_deny_out). Restart to load changes; existing sandbox
+	// policies retain their grants until updated or reinstalled.
+	OperatorAllowOut   []string `yaml:"operator_allow_out"`
+	DefaultDNSServers  []string `yaml:"default_dns_servers"`
+	DefaultDNSSearches []string `yaml:"default_dns_searches"`
+	DefaultDNSOptions  []string `yaml:"default_dns_options"`
+	// GlobalEgressPolicy configures the node-local global egress denylist
+	// enforced by CubeVS eBPF map global_deny_out.
+	GlobalEgressPolicy *GlobalEgressPolicyConf `yaml:"global_egress_policy"`
+	ReconcileInterval  time.Duration           `yaml:"reconcile_interval"`
 
 	DisableCubeBoxTemplateBaseFormatPoolOfNumberVer bool `yaml:"disable_cube_box_template_base_format_pool_of_number_ver"`
 }
 
 func Init(configPath string, useDefault bool) (*Config, error) {
 	var data interface{}
-	watcher, err := hotswap.NewWatcher(configPath, 10, &Config{})
+	watcher, err := hotswap.NewWatcher(configPath, int(ReloadInterval/time.Second), &Config{})
 	if err != nil {
 		return nil, err
 	}
@@ -195,21 +207,9 @@ func Init(configPath string, useDefault bool) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("validate config fail:%v", err)
 	}
-	cfg = newCfg
-	dynamicConfPath = configPath
+	cfg.Store(newCfg)
 	fmt.Printf("cfg:%+v\n", utils.InterfaceToString(newCfg))
 	return newCfg, nil
-}
-
-// GetGlobalEgressPolicyPath returns the path of the dedicated global egress
-// policy JSON file next to dynamicconf/conf.yaml, or "" when Cubelet was
-// initialized without a config file path.
-func GetGlobalEgressPolicyPath() string {
-	p := dynamicConfPath
-	if strings.TrimSpace(p) == "" {
-		return ""
-	}
-	return filepath.Join(filepath.Dir(p), globalegress.PolicyFileName)
 }
 
 // validateHostOvercommitFactor accepts 0 ("use default") and rejects NaN/Inf,
@@ -273,6 +273,9 @@ func validate(cfg *Config) error {
 				return fmt.Errorf("invalid common.default_dns_options entry: %q", option)
 			}
 		}
+		if _, err := ResolveGlobalEgressPolicy(cfg.Common.GlobalEgressPolicy); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -322,6 +325,12 @@ func preHandle(config *Config) (*Config, error) {
 		config.Common.SandboxExecCmdTimeOut = 1 * time.Second
 	}
 
+	// Preserve the existing YAML convention of ignoring blank entries.
+	allow, err := globalegress.NormalizeOperatorAllowOut(normalizeStringList(config.Common.OperatorAllowOut))
+	if err != nil {
+		return nil, fmt.Errorf("invalid common.operator_allow_out: %w", err)
+	}
+	config.Common.OperatorAllowOut = allow
 	config.Common.DefaultDNSServers = normalizeStringList(config.Common.DefaultDNSServers)
 	config.Common.DefaultDNSSearches = normalizeStringList(config.Common.DefaultDNSSearches)
 	config.Common.DefaultDNSOptions = normalizeStringList(config.Common.DefaultDNSOptions)
@@ -385,12 +394,12 @@ func normalizeStringList(values []string) []string {
 
 //go:noinline
 func GetConfig() *Config {
-	return cfg
+	return cfg.Load()
 }
 
 //go:noinline
 func GetCommon() *CommonConf {
-	return cfg.Common
+	return GetConfig().Common
 }
 
 // DefaultLivenessProbeEnabled is true unless config turns the envd probe off.
@@ -451,6 +460,7 @@ func defaultHostConf() *HostConf {
 
 //go:noinline
 func GetHostConf() *HostConf {
+	cfg := GetConfig()
 	if cfg == nil || cfg.HostConf == nil {
 		return defaultHostConf()
 	}
@@ -470,7 +480,12 @@ type listener struct {
 }
 
 func (l *listener) OnEvent(data interface{}) {
-	conf, err := preHandle(data.(*Config))
+	raw, ok := data.(*Config)
+	if !ok || raw == nil || raw.Common == nil {
+		fmt.Printf("reload Config ignored: missing top-level common mapping\n")
+		return
+	}
+	conf, err := preHandle(raw)
 	if err != nil {
 		fmt.Printf("preHandle Config:%v fail:%v\n", data, err)
 		return
@@ -480,13 +495,16 @@ func (l *listener) OnEvent(data interface{}) {
 		fmt.Printf("validate Config:%v fail:%v\n", data, err)
 		return
 	}
-	cfg = conf
-	fmt.Printf("cfg:%+v\n", utils.InterfaceToString(cfg))
+	cfg.Store(conf)
+	fmt.Printf("cfg:%+v\n", utils.InterfaceToString(conf))
 	notify(conf)
 }
 
 func notify(config *Config) {
-	for _, l := range listeners {
+	listenerMutex.RLock()
+	snapshot := append([]Watcher(nil), listeners...)
+	listenerMutex.RUnlock()
+	for _, l := range snapshot {
 		l.OnEvent(config)
 	}
 }
@@ -518,5 +536,5 @@ type TenantConf struct {
 
 func GetTenantNamespaceFromMap(annos map[string]string) string {
 	_ = annos
-	return cfg.Tenant.DefaultNS
+	return GetConfig().Tenant.DefaultNS
 }

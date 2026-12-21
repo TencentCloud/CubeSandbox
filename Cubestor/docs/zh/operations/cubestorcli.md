@@ -113,7 +113,7 @@ cubestorcli -c "$cfg" clone cache-base cache-child --local-cache-writebehind-thr
 cubestorcli -c "$cfg" info --name cache-child
 ```
 
-子卷模板和本地副本都保存 `writebehind` 和 `0`。按守护进程默认配置，区域内写入涉及 1024 个不同的 4 KiB 单元（`4M`），或从首次写入算起经过 100 ms 即可请求回写，以先到者为准。
+子卷模板和本地副本都保存 `writebehind` 和 `0`。按守护进程默认配置，区域内写入涉及 1024 个不同的 4 KiB 单元（`4M`），或从首次写入算起经过 `local-cache-writebehind-max-age-ms`（默认 `1000` ms）即可请求回写，以先到者为准。
 
 ### create
 
@@ -320,17 +320,21 @@ NBD：
 | 参数 | 默认 | 作用 |
 | --- | --- | --- |
 | `--listen` | 配置里的 NBD 地址 | 守护进程 TCP |
+| `--control` | 配置里的 `control-socket` 或 `<control-dir>/<ip>-<port>.ctl`（root 为 `/run/cubestor/control`，非 root 回退 `$XDG_RUNTIME_DIR`/`$TMPDIR`） | 守护进程 Unix 控制套接字（供 `--reclaimable` 使用） |
 | `--device` | 内核自选空闲 `/dev/nbdN` | 指定设备 |
 | `--timeout` | 内核默认 | 内核超时秒数 |
 | `--blocksize` | 卷的块大小 | 内核逻辑块大小 |
 | `--readonly` | 可写 | 只读挂载 |
+| `--reclaimable` | false | 在守护进程持有文件锁后，通过控制套接字将已挂载的 overlay 卷标记为 `READONLY \| RECLAIMABLE`（须配合 `--readonly`） |
 
 NVMe：
 
 | 参数 | 默认 | 作用 |
 | --- | --- | --- |
 | `--listen` | 配置里的 NVMe 地址 | discovery / I/O 的 TCP |
+| `--control` | 配置里的 `control-socket` 或 `<control-dir>/<ip>-<port>.ctl`（root 为 `/run/cubestor/control`，非 root 回退 `$XDG_RUNTIME_DIR`/`$TMPDIR`） | 守护进程 Unix 控制套接字（供 `--reclaimable` 使用） |
 | `--readonly` | 可写 | 连接后把块设备设为只读 |
+| `--reclaimable` | false | 在守护进程持有文件锁后，通过控制套接字将已挂载的 overlay 卷标记为 `READONLY \| RECLAIMABLE`（须配合 `--readonly`） |
 | `--reconnect-delay` | 内核默认 | 写入 `reconnect_delay`（秒） |
 | `--ctrl-loss-tmo` | 内核默认 | 写入 `ctrl_loss_tmo`（秒，`-1` 不限） |
 | `--keep-alive-tmo` | 内核默认 | 写入 `keep_alive_tmo`（秒） |
@@ -343,12 +347,14 @@ ublk：
 | 参数 | 默认 | 作用 |
 | --- | --- | --- |
 | `--listen` | 配置里的 ublk 地址（`127.0.0.1:10810`） | 守护进程 ublk 本机回环 TCP 控制地址 |
+| `--control` | 配置里的 `control-socket` 或 `<control-dir>/<ip>-<port>.ctl`（root 为 `/run/cubestor/control`，非 root 回退 `$XDG_RUNTIME_DIR`/`$TMPDIR`） | 守护进程 Unix 控制套接字（供 `--reclaimable` 使用） |
 | `--device` | 内核自选空闲 `/dev/ublkbN` | 指定 `/dev/ublkbN` 设备 |
 | `--readonly` | 可写 | 只读挂载 |
+| `--reclaimable` | false | 在守护进程持有文件锁后，通过控制套接字将已挂载的 overlay 卷标记为 `READONLY \| RECLAIMABLE`（须配合 `--readonly`） |
 | `--io-queues` | 配置里的 `io-queues`（默认 8） | 硬件队列数 |
 | `--queue-depth` | 配置里的 `queue-depth`（默认 16） | 每个硬件队列深度（`1..=1024`） |
 
-`attach` 不接受缓存参数。overlay 上如果配置了两个目录，`attach` 会先做一次 `prepare`。已有本地层沿用盘上的缓存设置；自动新建的本地层从共享基线模板复制两个字段。
+`attach` 不接受缓存参数。overlay 上如果配置了两个目录，`attach` 会先做一次 `prepare`（不提前打 `RECLAIMABLE`）。已有本地层沿用盘上的缓存设置；自动新建的本地层从共享基线模板复制两个字段。给 `attach` 传入 `--readonly --reclaimable` 会把 `READONLY | RECLAIMABLE` 推迟到守护进程持锁打开卷之后再通过控制套接字落盘，避免 `prepare` 到 `attach` 之间与后台 `reclaim` 线程发生竞态。
 
 ### detach
 
@@ -400,7 +406,7 @@ local 后端用 `local export`，或者配置成 local 之后直接 `export`。�
 
 `cubestorcli stats {--unix PATH | --listen ADDR:PORT}`
 
-读控制通道，不是数据面。省略地址时用配置里的 `control-socket`。没开 `metrics` 时计数是 0。
+读控制通道，不是数据面。省略地址时优先用配置里的 `control-socket`，否则使用当前前端默认的 `/run/cubestor/control/<ip>-<port>.ctl`。没开 `metrics` 时计数是 0。
 
 | 参数 | 默认 | 作用 |
 | --- | --- | --- |

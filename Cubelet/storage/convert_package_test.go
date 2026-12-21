@@ -7,6 +7,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -663,10 +664,18 @@ func TestHybridStoreImportVolumeInvokesCubestorCLI(t *testing.T) {
 	}, gotArgs)
 
 	store.run = func(context.Context, string, ...string) ([]byte, error) {
-		return []byte("cubestorcli: already exists"), errors.New("exit status 1")
+		return cubestorTestJSONError(cubestorErrVolumeAlreadyExists, "import", "/shared/tpl-dst-rootfs already exists"), errors.New("exit status 1")
 	}
 	err = store.ImportVolume(context.Background(), "/xfs/volumes/src/src", "tpl-dst-rootfs", CubestorVolumeTypeTemplate)
 	require.ErrorIs(t, err, ErrCowObjectAlreadyExists)
+	require.True(t, isCubestorImportConflictError(err))
+
+	store.run = func(context.Context, string, ...string) ([]byte, error) {
+		return []byte("cubestorcli: already exists"), errors.New("exit status 1")
+	}
+	err = store.ImportVolume(context.Background(), "/xfs/volumes/src/src", "tpl-dst-rootfs", CubestorVolumeTypeTemplate)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrCowObjectAlreadyExists)
 }
 
 func TestConvertPackagePreservesConflictingVolume(t *testing.T) {
@@ -681,6 +690,36 @@ func TestConvertPackagePreservesConflictingVolume(t *testing.T) {
 			require.ErrorIs(t, err, ErrCowObjectAlreadyExists)
 			require.NotContains(t, ops.deleted, name)
 			require.FileExists(t, path)
+		})
+	}
+}
+
+func TestConvertPackagePreservesConflictingVolumeWhenCanceled(t *testing.T) {
+	rootfsName := cowTemplateRootfsName("tpl-dst")
+	memoryName := cowTemplateMemoryName("tpl-dst")
+	for _, name := range []string{rootfsName, memoryName} {
+		t.Run(name, func(t *testing.T) {
+			ops, _ := newConvertTestEnv(t)
+			seedConvertSource(t, "tpl-src", true)
+			path := filepath.Join(ops.dir, name)
+			require.NoError(t, os.WriteFile(path, []byte("existing"), 0o600))
+
+			ctx, cancel := context.WithCancel(context.Background())
+			ops.onImport = func(_ context.Context, _, dstName, _ string) error {
+				if dstName == name {
+					cancel()
+					return fmt.Errorf("%w: name=%s kind=%s", ErrCowObjectAlreadyExists, dstName, cowKindVolume)
+				}
+				return nil
+			}
+
+			_, err := ConvertPackage(ctx, "xfs", "tpl-src", "cubestor", "tpl-dst")
+			require.ErrorIs(t, err, ErrCowObjectAlreadyExists)
+			require.NotContains(t, ops.deleted, name)
+			require.FileExists(t, path)
+			if name == memoryName {
+				require.Contains(t, ops.deleted, rootfsName, "rootfs created by this attempt must still roll back")
+			}
 		})
 	}
 }

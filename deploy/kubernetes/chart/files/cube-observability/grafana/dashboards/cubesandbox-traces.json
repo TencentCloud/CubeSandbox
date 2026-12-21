@@ -31,8 +31,12 @@
     },
     {
       "title": "Logs",
-      "type": "link",
-      "url": "/d/cubesandbox-logs",
+      "type": "dashboards",
+      "tags": [
+        "cubesandbox",
+        "logs"
+      ],
+      "asDropdown": false,
       "includeVars": false,
       "keepTime": true,
       "targetBlank": false
@@ -311,7 +315,7 @@
         "x": 0,
         "y": 20
       },
-      "description": "",
+      "description": "Recent traces in the selected cluster matching the Service filter.",
       "datasource": {
         "type": "tempo",
         "uid": "${tempo}"
@@ -373,7 +377,7 @@
         "x": 0,
         "y": 30
       },
-      "description": "",
+      "description": "Lists traces matching the selected cluster and Sandbox ID across all services (not restricted by the Service filter) so the full sandbox lifecycle remains visible.",
       "datasource": {
         "type": "tempo",
         "uid": "${tempo}"

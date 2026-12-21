@@ -145,6 +145,7 @@ fn one_worker_does_not_sleep_on_a_throttled_volume() {
             threads: Some(1),
             conn_batch: 1,
             readonly: false,
+            max_io_size: None,
         },
         Arc::new(backend) as Arc<dyn Backend>,
     )

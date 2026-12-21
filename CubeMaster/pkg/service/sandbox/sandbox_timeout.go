@@ -83,14 +83,14 @@ func SetTimeout(ctx context.Context, req *types.SetTimeoutRequest) (rsp *types.S
 		})
 		if err != nil {
 			applyLifecycleLockError(&types.Res{Ret: rsp.Ret}, err)
-		} else if lifecyclePublisher.Enabled() && req.Timeout >= 0 && rsp.EndAt > 0 {
+		} else if lifecyclePublisher.EnabledFor(webhook.TypeUpdated) && req.Timeout >= 0 && rsp.EndAt > 0 {
 			lifecyclePublisher.PublishContext(ctx, webhook.TypeUpdated, req.SandboxID, "", webhook.LifecycleFields{EndAtMS: rsp.EndAt})
 		}
 		return
 	}
 	endAt := updateTimeout(ctx, req.SandboxID, int(req.Timeout), rsp.Ret)
 	rsp.EndAt = endAt
-	if lifecyclePublisher.Enabled() && req.Timeout >= 0 && rsp.EndAt > 0 {
+	if lifecyclePublisher.EnabledFor(webhook.TypeUpdated) && req.Timeout >= 0 && rsp.EndAt > 0 {
 		lifecyclePublisher.PublishContext(ctx, webhook.TypeUpdated, req.SandboxID, "", webhook.LifecycleFields{EndAtMS: rsp.EndAt})
 	}
 	return
@@ -141,7 +141,7 @@ func Refresh(ctx context.Context, req *types.RefreshSandboxRequest) (rsp *types.
 
 	endAt := updateTimeout(ctx, req.SandboxID, int(req.Duration), rsp.Ret)
 	rsp.EndAt = endAt
-	if lifecyclePublisher.Enabled() && rsp.EndAt > 0 {
+	if lifecyclePublisher.EnabledFor(webhook.TypeUpdated) && rsp.EndAt > 0 {
 		lifecyclePublisher.PublishContext(ctx, webhook.TypeUpdated, req.SandboxID, "", webhook.LifecycleFields{EndAtMS: rsp.EndAt})
 	}
 	return

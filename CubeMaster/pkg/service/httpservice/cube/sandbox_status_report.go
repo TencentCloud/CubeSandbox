@@ -13,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxstatus"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 )
@@ -28,7 +29,7 @@ func RegisterInternalSandboxStatusRoutes(g *gin.RouterGroup) {
 	g.POST("/internal/v1/sandbox-status:batch", handleSandboxStatusBatch)
 	idle := g.Group("/internal/v1/idle")
 	idle.POST("/policies", idlePolicies)
-	idle.POST("/candidates", idleCandidate)
+	idle.POST("/candidates", telemetry.IdleCandidateMiddleware, idleCandidate)
 	idle.POST("/wake", idleWake)
 }
 

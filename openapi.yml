@@ -1069,6 +1069,12 @@ paths:
       responses:
         '204':
           description: Template or snapshot deleted; data on nodes unreachable past the 15-minute grace period is cleaned in the background once they return
+        '400':
+          description: Invalid snapshot deletion request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
         '404':
           description: Template or snapshot not found
           content:
@@ -1076,13 +1082,26 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '409':
-          description: Name matches both a template alias and a snapshot, or several snapshots
+          description: A snapshot operation is in progress or the name matches multiple snapshots or both a snapshot and a template alias
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '500':
           description: Unexpected backend error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '503':
+          description: The control plane is temporarily unavailable for snapshot deletion
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                format: int64
+                minimum: 0
+              description: Seconds to wait before retrying
           content:
             application/json:
               schema:

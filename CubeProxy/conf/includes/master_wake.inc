@@ -9,6 +9,8 @@ location = /_master_wake {
     set_by_lua_block $idle_master_addr { return os.getenv("CUBE_IDLE_MASTER_ADDR") or "" }
     proxy_http_version 1.1;
     proxy_pass_request_headers off;
+    set_by_lua_block $idle_wake_traceparent { return ngx.ctx.wake_traceparent or "" }
+    proxy_set_header traceparent $idle_wake_traceparent;
     proxy_set_header Connection "";
     proxy_set_header Content-Type application/json;
     proxy_set_header Content-Length $idle_wake_size;

@@ -164,20 +164,3 @@ type MachineType struct {
 }
 
 func (MachineType) TableName() string { return "t_cube_machine_type" }
-
-// ClusterGlobalEgressPolicyScope is the singleton scope key.
-const ClusterGlobalEgressPolicyScope = "cluster"
-
-// ClusterGlobalEgressPolicy stores the authoritative cluster-wide platform
-// global egress policy pulled by nodes via ops-agent.
-type ClusterGlobalEgressPolicy struct {
-	gorm.Model
-	Scope     string `gorm:"column:scope"`
-	Revision  int64  `gorm:"column:revision"`
-	SpecJSON  string `gorm:"column:spec_json"`
-	UpdatedBy string `gorm:"column:updated_by"`
-}
-
-func (ClusterGlobalEgressPolicy) TableName() string {
-	return "t_cube_cluster_global_egress_policy"
-}

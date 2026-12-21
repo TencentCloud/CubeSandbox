@@ -93,7 +93,7 @@ NBD、NVMe 和 ublk 最终都变成同一组操作：按字节偏移读、写、
 - **控制面**：`cubestorcli` 对卷文件的创建、导入、克隆、发布、检查、删除、扩容。这些操作在卷被打开服务之前就把头部写完整。守护进程打开时发现文件不存在就失败，不会补建。同机 local+shared、跨机只有 shared 等节奏见 [控制面流程](control-plane.md)。
 - **数据面**：已打开卷上的读写。数据块先落盘，块映射随后更新；刷盘时再按固定顺序写稳位图和映射，见 [数据面流程](data-plane.md)。
 
-统计通道是另一条路径，只响应 `cubestorcli stats`。不配置 `control-socket` / `--control` 就没有这条通道，也不会从数据监听地址推导出来。
+控制通道与数据面监听分离，负责响应 `cubestorcli stats`、`perf` 以及在线策略标记命令。所有前端默认都会自动开启（root 位于 `/run/cubestor/control/<ip>-<port>.ctl`，非 root 回退 `$XDG_RUNTIME_DIR`/`$TMPDIR`），也可通过 `control-socket` / `--control` 显式覆盖。
 
 ## 启动与停止
 

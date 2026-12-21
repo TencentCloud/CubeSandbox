@@ -9,6 +9,23 @@ import (
 	"testing"
 )
 
+func TestNeedsDNSResolutionPortScopedTargets(t *testing.T) {
+	cases := []struct {
+		allowOut []string
+		want     bool
+	}{
+		{[]string{"imap.example.com:993:tcp"}, true},
+		{[]string{"*.example.com:icmp"}, true},
+		{[]string{"203.0.113.10:993:tcp"}, false},
+		{[]string{"203.0.113.10:icmp"}, false},
+	}
+	for _, tc := range cases {
+		if got := needsDNSResolution(&CubeNetworkConfig{AllowOut: tc.allowOut}); got != tc.want {
+			t.Errorf("needsDNSResolution(%v)=%v, want %v", tc.allowOut, got, tc.want)
+		}
+	}
+}
+
 func TestResolverAllowOutTargets(t *testing.T) {
 	got := ResolverAllowOutTargets([]string{"169.254.0.53/32", "8.8.8.8", "10.0.0.0/24", "2001:db8::1"})
 	want := []string{
@@ -21,16 +38,20 @@ func TestResolverAllowOutTargets(t *testing.T) {
 }
 
 // TestWithDNSResolverAllowOutIsIdempotent: folding the resolver twice (an
-// update replaying a config that already carries it) adds nothing.
+// update replaying a config that already carries it) adds nothing, while a
+// policy without domain rules receives no resolver allowance.
 func TestWithDNSResolverAllowOutIsIdempotent(t *testing.T) {
-	request := &CubeNetworkConfig{AllowOut: []string{"api.example.com"}}
-	cfg := WithDNSResolverAllowOut(request, []string{"8.8.8.8/32"})
-	cfg = WithDNSResolverAllowOut(cfg, []string{"8.8.8.8/32"})
-	if len(request.AllowOut) != 1 {
-		t.Fatalf("mutated request: %v", request.AllowOut)
-	}
+	cfg := &CubeNetworkConfig{AllowOut: []string{"api.example.com"}}
+	cfg = withDNSResolverAllowOut(cfg, []string{"8.8.8.8/32"})
+	cfg = withDNSResolverAllowOut(cfg, []string{"8.8.8.8/32"})
 	want := []string{"api.example.com", "8.8.8.8:53:udp", "8.8.8.8:53:tcp"}
 	if !slices.Equal(cfg.AllowOut, want) {
 		t.Fatalf("AllowOut=%v, want %v", cfg.AllowOut, want)
+	}
+
+	ipOnly := &CubeNetworkConfig{AllowOut: []string{"203.0.113.10:443:tcp"}}
+	got := withDNSResolverAllowOut(ipOnly, []string{"8.8.8.8/32"})
+	if !slices.Equal(got.AllowOut, []string{"203.0.113.10:443:tcp"}) {
+		t.Fatalf("IP-only policy got DNS resolver entries: %v", got.AllowOut)
 	}
 }

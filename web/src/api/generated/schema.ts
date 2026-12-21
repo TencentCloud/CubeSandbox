@@ -3064,6 +3064,15 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Invalid snapshot deletion request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
             /** @description Template or snapshot not found */
             404: {
                 headers: {
@@ -3073,7 +3082,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
-            /** @description Name matches both a template alias and a snapshot, or several snapshots */
+            /** @description A snapshot operation is in progress or the name matches multiple snapshots or both a snapshot and a template alias */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3085,6 +3094,17 @@ export interface operations {
             /** @description Unexpected backend error */
             500: {
                 headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description The control plane is temporarily unavailable for snapshot deletion */
+            503: {
+                headers: {
+                    /** @description Seconds to wait before retrying */
+                    "Retry-After"?: number;
                     [name: string]: unknown;
                 };
                 content: {

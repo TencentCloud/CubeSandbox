@@ -6,6 +6,7 @@ package templatecenter
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/agiledragon/gomonkey/v2"
@@ -206,6 +207,29 @@ func TestReplicaNodeSpanEndsOnJFSVariantValidationFailures(t *testing.T) {
 				t.Error("node span did not continue the caller trace")
 			}
 		})
+	}
+}
+
+func TestReplicaFanOutSpanEndsOnVariantLookupFailure(t *testing.T) {
+	newReplicaWriteTestDB(t)
+	rec, flush := installSpanRecorder(t)
+	ctx, parent := telemetry.Start(context.Background(), "test.root")
+	defer parent.End()
+
+	req := replicaReq()
+	req.Backend = "jfs"
+	req.Annotations = map[string]string{constants.CubeAnnotationsAppSnapshotCreate: "true"}
+	ctx, cancel := context.WithCancel(ctx)
+	cancel() // Fail the existing-variant lookup before any replica workers start.
+
+	_, err := createTemplateReplicasOnNodes(ctx, "tpl-1", req, nil, replicaRunOptions{})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("variant lookup error = %v, want context.Canceled", err)
+	}
+	flush()
+	span := spanNamed(t, rec, telemetry.SpanTemplateReplicate)
+	if span.Status().Code != codes.Error {
+		t.Errorf("replicate span status = %v, want Error", span.Status().Code)
 	}
 }
 

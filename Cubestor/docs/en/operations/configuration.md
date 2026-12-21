@@ -25,9 +25,7 @@ Keys are case-insensitive and `_` and `-` are equivalent. Boolean values accept 
 | `metrics-listen` | `127.0.0.1:19092` | HTTP `/metrics` listen address (`off` or empty disables; env `CUBESTOR_METRICS_LISTEN`) |
 | `multi-instance` | `false` | Allow more than one daemon instance |
 | `verify-policy` | `off` | Mismatch policy for `DATA_VERIFY` reads: `off`, `warn`, `error`, `abort`, or `fence` |
-| `control-socket` | unset | Path or loopback `ADDR:PORT` for stats (CLI flag: `--control`) |
-
-`control-socket` must be set explicitly; it is not inferred from the data listener.
+| `control-socket` | `/run/cubestor/control/<ip>-<port>.ctl` | Local control socket for `stats`, `perf`, and online policy flags (CLI flag: `--control`). Always enabled for all frontends (non-root falls back to `$XDG_RUNTIME_DIR/cubestor/control` or `$TMPDIR/cubestor-control-<uid>`). Set explicitly to override the path or bind loopback `ADDR:PORT` (mutating commands like `SET_LOCAL_FLAGS` / `attach --reclaimable` require a Unix socket). |
 
 ## `[frontend]`
 
@@ -39,12 +37,18 @@ Omitting `type` selects `nvme` with listen `127.0.0.1:4420`.
 | `listen` | `127.0.0.1:4420` for NVMe; `127.0.0.1:10809` for NBD; `127.0.0.1:10810` for ublk | Loopback TCP listener (data plane for NBD/NVMe; control endpoint for ublk) |
 | `io-queues` | 4 for NVMe; 8 for ublk | Maximum I/O queues (NVMe) or default hardware queues per device (ublk); invalid for NBD |
 | `queue-depth` | 16 for ublk | Default queue depth per hardware queue (`1..=1024`); ublk only |
+| `max-io-size` | protocol default (`128K` NVMe, `512K` ublk, `64M` NBD) | Optional maximum single I/O transfer size shared across all frontends (CLI flag: `--max-io-size`, power of two in `64K..=1M`, e.g. `256K`, `512K`, `1M`). Sets NVMe `MDTS`/`MAXH2CDATA`, ublk `max_io_buf_bytes`/`max_sectors`, and NBD `NBD_INFO_BLOCK_SIZE` max block size |
 | `vol-read-iops` | 0 | Per-volume read IOPS limit |
 | `vol-read-bandwidth` | 0 | Per-volume read bytes/second limit |
 | `vol-write-iops` | 0 | Per-volume write IOPS limit |
 | `vol-write-bandwidth` | 0 | Per-volume write bytes/second limit |
 
 Zero disables a limit.
+
+Notes on `max-io-size`:
+- **Applies on new attachments**: Changing `max-io-size` and restarting `cubestord` only affects newly attached devices. Existing ublk devices recovered via `USER_RECOVERY` retain their original `max_io_buf_bytes`, and existing NVMe/NBD connections keep their previously negotiated limits until re-attached.
+- **NBD kernel sync**: For NBD, `cubestorcli attach` reads the advertised `NBD_INFO_BLOCK_SIZE` maximum and writes `/sys/block/nbdN/queue/max_sectors_kb` automatically. Older CLI binaries or third-party `nbd-client` tools do not update `max_sectors_kb` (Linux defaults to 128 KiB), so values `< 128K` may trigger `EINVAL` and values `> 128K` will not take effect unless attached with a matching `cubestorcli`.
+- **Interaction with `shared-cache-max-io`**: On overlay, `[backend] shared-cache-max-io` defaults to `0` (unlimited), so larger reads under `max-io-size = 512K` or `1M` still trigger `shared -> local` cache fill by default. Set a positive `shared-cache-max-io` (for example `256K`) if you want large sequential reads to bypass local caching and stream directly from the shared layer.
 
 ## `[backend]`
 
@@ -59,11 +63,13 @@ Zero disables a limit.
 | `shared-plugin-grpc` | unset | gRPC shared-store endpoint |
 | `follow` | `true` | Read unchanged pages from a local parent |
 | `shared-cache` | `all` | Cache shared reads locally; `off` disables it |
-| `shared-cache-max-io` | `256K` | Maximum read length eligible for cache fill; 0 means unlimited |
+| `shared-cache-max-io` | `0` | Maximum read length eligible for cache fill; 0 means unlimited |
 | `local-prealloc-window` | `8M` | Sliding `fallocate(FALLOC_FL_KEEP_SIZE)` window for sequential local allocations plus lazy 512 KiB banded metadata materialization; 0 (or values `< 2 * block_size`) disables both |
 | `local-cache-policy` | `writeback` | Local data writes: `writeback` (kernel writeback), `writebehind` (background writeback hints), or `writearound` (`O_DIRECT` writes). Reads and metadata stay buffered |
 | `local-cache-writebehind-threads-max` | `4` | Daemon-wide worker limit, 1–64. One worker per shard starts on demand |
-| `local-cache-writebehind-threshold` | `4M` | Per 8 MiB region, count each distinct 4 KiB unit touched once, even for partial writes. Range: `4K`–`8M` in `4K` steps. A region also becomes eligible 100 ms after its first write |
+| `local-cache-writebehind-threshold` | `4M` | Per 8 MiB region, count each distinct 4 KiB unit touched once, even for partial writes. Range: `4K`–`8M` in `4K` steps. A region also becomes eligible after `local-cache-writebehind-max-age-ms` from its first write |
+| `local-cache-writebehind-max-age-ms` | `1000` | Maximum age in milliseconds before a dirty 8 MiB region becomes eligible for background writeback, 1–3600000 |
+| `local-cache-writebehind-max-dirty` | `256M` | Daemon-wide budget for queued and in-flight writebehind hints across shards (`8M`–`64G` in `4K` steps); divided across shards with a per-shard floor of 8 MiB |
 | `local-block-remap` | `true` | Default policy for newly prepared sparse local images: decouple local physical block numbers and `alloc_bitmap` from shared (`CUBESTOR_L_INCOMPAT_BLOCK_REMAP = 0x1`). **Compatibility**: shared format is unchanged (nodes with remap on/off can share the same baseline), but older `cubestord`/`cubestorcli` binaries that do not know bit `0x1` refuse to open, `sync`, or `check --fix` remap local images — set `local-block-remap = false` during mixed-version rollouts or before downgrading |
 | `shared-fallback-low` | 2048 MiB | Start fallback writes at or below this free space |
 | `shared-fallback-high` | 4096 MiB | Resume local writes at this free space |
@@ -86,6 +92,8 @@ Zero disables a limit.
 | `local-cache-policy` | `writeback` | `writeback`, `writebehind`, or `writearound` (same semantics as overlay) |
 | `local-cache-writebehind-threads-max` | `4` | Daemon-wide worker limit, 1–64 |
 | `local-cache-writebehind-threshold` | `4M` | Same per-region threshold as overlay, `4K`–`8M` in `4K` steps |
+| `local-cache-writebehind-max-age-ms` | `1000` | Maximum dirty region age in milliseconds, 1–3600000 (same semantics as overlay) |
+| `local-cache-writebehind-max-dirty` | `256M` | Daemon-wide writebehind dirty hint budget, `8M`–`64G` in `4K` steps (same semantics as overlay) |
 | `local-*` limits | 0 | Process-wide limits for all images in `dir` |
 
 Shared storage, shared cache, fallback, and reclaim keys are invalid for the local backend. When `type` is omitted, `local-dir` plus shared storage selects overlay, while `dir` selects local.
@@ -94,11 +102,11 @@ Shared storage, shared cache, fallback, and reclaim keys are invalid for the loc
 
 These settings configure the daemon, not the volume's Global Header cache template. `cubestorcli` uses the template to initialize new local copies. It does not write resolved daemon defaults into the volume, even with `--config`.
 
-On both backends, `cubestord` resolves `local-cache-policy` and `local-cache-writebehind-threshold` independently on the first open of an image. A valid, nonzero local-header value overrides the corresponding daemon setting. Zero, an unknown policy, or an invalid threshold uses the daemon setting for that field without rewriting the header. `local-cache-writebehind-threads-max` is always daemon-wide.
+On both backends, `cubestord` resolves `local-cache-policy` and `local-cache-writebehind-threshold` independently on the first open of an image. A valid, nonzero local-header value overrides the corresponding daemon setting. Zero, an unknown policy, or an invalid threshold uses the daemon setting for that field without rewriting the header. `local-cache-writebehind-threads-max`, `local-cache-writebehind-max-age-ms`, and `local-cache-writebehind-max-dirty` are always daemon-wide.
 
 For example, with daemon defaults (`writeback`, `4M`, 4 workers maximum), a volume that specifies only `writebehind` uses `4M`. A volume that specifies only `1M` still uses `writeback`; its threshold is inactive.
 
-`writebehind` never makes foreground writes wait for queue space. Each shard tracks up to `64 MiB / local-cache-writebehind-threads-max` in whole 4 KiB units, with a minimum of 8 MiB. Under load, hints may be dropped. Kernel writeback and flush/FUA semantics are unchanged.
+`writebehind` never makes foreground writes wait for queue space. Each shard tracks up to `local-cache-writebehind-max-dirty / local-cache-writebehind-threads-max` (default `256 MiB / 4 = 64 MiB`) in whole 4 KiB units, with a minimum of 8 MiB. Under load, hints may be dropped. Kernel writeback and flush/FUA semantics are unchanged.
 
 Writable `writearound` opens require a block size of at least 4096 bytes and a multiple of 4 KiB. If the filesystem does not support `O_DIRECT` or setting `POSIX_FADV_RANDOM` fails, the open fails without falling back to `writeback`.
 

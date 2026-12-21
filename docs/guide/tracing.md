@@ -41,6 +41,20 @@ A few boundaries are worth knowing:
 - Propagation uses W3C Trace Context. Requests from SDKs that do not propagate context are still traced server-side — you get the full server trace, just without the client's own spans.
 - Clone and other SDK-composed workflows are not merged into a single trace. When guest tracing is enabled, supported `cube-agent` RPCs appear under their parent `cube-shim` spans.
 
+### Idle timeout
+
+Cubelet starts a new `cubelet.idle.report` trace when it reports an idle candidate. Routine timer checks and policy refreshes do not start traces. Each retry is a separate attempt. With tracing enabled on both services, CubeMaster continues the trace over HTTP under `POST /internal/v1/idle/candidates` and records `cubemaster.idle.evaluate`. Search Tempo by sandbox ID:
+
+```traceql
+{ name = "cubemaster.idle.evaluate" && span.cube.sandbox_id = "YOUR_SANDBOX_ID" }
+```
+
+The evaluation span records `cube.sandbox_id`, `cube.node_id`, and `cube.idle.outcome`. A stale policy (`policy_changed`) or missing binding (`binding_missing`) skips execution. For `deferred`, inspect `cube.idle.defer_reason`.
+
+`cubelet.idle.report` and `POST /internal/v1/idle/candidates` record `http.response.status_code` when a response is available. Both deferrals and failed actions return HTTP 503. Cubelet keeps a received 503 unset unless reading the response fails. On CubeMaster, expected retries such as `sandbox_exited` leave the span status unset. Dependency and action failures are marked as errors.
+
+The evaluation span records `cube.action` when execution starts. Only attempted actions produce `cubemaster.idle.kill` or `cubemaster.idle.pause`, with `completed` or `failed` on the evaluation span.
+
 ## Enabling tracing
 
 Tracing is **off by default**. Turn it on alongside the observability stack — no separate trace receiver is needed unless you want to forward to your own backend.
@@ -113,7 +127,8 @@ Requirements and limits:
 
 ### CubeProxy and Rust `envd` data-plane tracing
 
-- **CubeProxy**: automatically wired to the Collector when tracing is enabled via the observability stack, recording spans for both regular HTTP(S) and dedicated gRPC (port `9090`) requests carrying a sampled W3C `traceparent` and forwarding child context to the sandbox. gRPC spans record the final gRPC status from response trailers or headers, set `cube.grpc.error_source` (`proxy` or `upstream_transport`) on proxy-generated errors, and use route templates as span names (omitting raw RPC paths and messages). To override the Collector and send CubeProxy spans directly to a separate plain `http://` OTLP/HTTP JSON endpoint, set `CUBE_PROXY_OTEL_ENDPOINT` (one-click; set `CUBE_PROXY_OTEL_ENDPOINT=` on upgrade to revert) or `cubeProxy.tracing.endpoint` (Helm, using a full cluster DNS name). Optional tuning keys: `CUBE_PROXY_OTEL_SERVICE_NAME`, `CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS`, `CUBE_PROXY_OTEL_TIMEOUT_MS` (Helm: `cubeProxy.tracing.{serviceName,flushIntervalMs,timeoutMs}`).
+- **CubeProxy**: automatically wired to the Collector when tracing is enabled via the observability stack, recording spans for both regular HTTP(S) and dedicated gRPC (port `9090`) requests carrying a sampled W3C `traceparent` and forwarding child context to the sandbox. gRPC spans record the final gRPC status from response trailers or headers, set `cube.grpc.error_source` (`proxy` or `upstream_transport`) on proxy-generated errors, and use route templates as span names (omitting raw RPC paths and messages). To opt CubeProxy out independently while keeping control-plane and Cubelet lifecycle tracing enabled, set `CUBE_TRACES_PROXY_ENABLED=0` (one-click) or `observability.traces.proxy.enabled=false` (Helm). To override the Collector and send CubeProxy spans directly to a separate plain `http://` OTLP/HTTP JSON endpoint, set `CUBE_PROXY_OTEL_ENDPOINT` (one-click; set `CUBE_PROXY_OTEL_ENDPOINT=` on upgrade to revert) or `cubeProxy.tracing.endpoint` (Helm, using a full cluster DNS name). Optional tuning keys: `CUBE_PROXY_OTEL_SERVICE_NAME`, `CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS`, `CUBE_PROXY_OTEL_TIMEOUT_MS` (Helm: `cubeProxy.tracing.{serviceName,flushIntervalMs,timeoutMs}`).
+- **Automatic resume**: When a sampled CubeProxy request triggers a wake, CubeMaster records `POST /internal/v1/idle/wake` under the proxy span with `cube.sandbox_id` and `http.response.status_code`. Only requests entering recovery produce `cubemaster.sandbox.resume.*` stages. An already running sandbox can return 200 without those stages. Search by sandbox ID in Tempo and expand the wake span. This uses the existing CubeProxy and CubeMaster tracing endpoints. Without a sampled proxy span, the wake does not start a new trace.
 - **Rust `envd`**: not enabled by control-plane switches. Set `CUBE_ENVD_OTEL_ENDPOINT` inside the sandbox environment to a guest-reachable OTLP/HTTP protobuf URL (for example `http://<receiver>:4318/v1/traces`). Sampled `traceparent` headers (such as those forwarded by CubeProxy) attach `envd` server spans under the parent trace.
 
 ### Advanced: Direct export without the Collector

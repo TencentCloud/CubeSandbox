@@ -2,16 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-network_denylist.py — Deny specific CIDRs under a sandbox default-allow policy.
+network_denylist.py — Allow normal internet access but block specific IP/CIDR ranges.
 
 Use case:
-    The sandbox needs general internet access but should not reach cloud
-    metadata endpoints or internal management subnets.
+    The sandbox needs full internet access (to install packages, fetch resources,
+    etc.) but specific addresses must be blocked — for example, cloud provider
+    metadata endpoints and internal management subnets — to prevent sandbox code
+    from probing host information or performing lateral movement.
 
 How it works:
-    Global allows and enabled global denies take precedence over sandbox policy.
-    Sandbox grants, including TCP/UDP 53 for explicit custom DNS, also take
-    precedence over network.deny_out.
+    network.deny_out sets a CIDR denylist passed to CubeVSContext.DenyOut.
+    The Cubelet tap network layer drops all outbound packets whose destination
+    address matches one of the listed CIDRs; all other traffic is allowed.
 """
 
 import os
@@ -38,17 +40,17 @@ with Sandbox.create(
         "deny_out": DENIED_CIDRS,
     },
 ) as sandbox:
-    # Expect success if DNS works and global policy permits this destination.
+    # Public internet is still accessible
     result = sandbox.commands.run(
         "curl -s --max-time 5 https://example.com -o /dev/null -w '%{http_code}'"
     )
     print("public internet:", result.stdout.strip())
 
-    # Expect failure unless a higher-priority grant covers the endpoint.
+    # Cloud metadata endpoint is blocked
     result = sandbox.commands.run(
         "curl -s --max-time 3 http://169.254.169.254/latest/meta-data/ || echo 'blocked'"
     )
-    print("metadata endpoint probe failed:", "blocked" in result.stdout or result.exit_code != 0)
+    print("metadata endpoint blocked:", "blocked" in result.stdout or result.exit_code != 0)
 
     result = sandbox.commands.run("echo 'denylist network ok'")
     print(result.stdout.strip())

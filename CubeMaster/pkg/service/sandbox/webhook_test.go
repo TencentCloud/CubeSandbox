@@ -434,7 +434,7 @@ func TestPauseDuplicateAndUploadResult(t *testing.T) {
 			require.NotEqual(t, int(errorcode.ErrorCode_Success), again.Ret.RetCode)
 			require.Contains(t, again.Ret.RetMsg, "already has pause snapshot")
 			require.Len(t, p.Events(), 1)
-			webhooktest.ReconcileUpload(t, db, constants.PauseSnapshotTableName, row.SnapshotID, terminal, p)
+			webhooktest.ReconcileUpload(t, db, constants.PauseSnapshotTableName, row.SnapshotID, terminal, p, 1)
 			readLifecycleEvent(t, p, webhook.TypePaused)
 		})
 	}

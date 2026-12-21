@@ -219,7 +219,7 @@ func updateSandboxNetworkOnNode(ctx context.Context, req *types.UpdateNetworkReq
 		return result
 	}
 	persistSandboxNetworkSpec(ctx, req, hostIP)
-	if lifecyclePublisher.Enabled() {
+	if lifecyclePublisher.EnabledFor(webhook.TypeUpdated) {
 		fields := webhook.LifecycleFields{Network: &webhook.NetworkFields{AllowOut: req.CubeNetworkConfig.AllowOut, DenyOut: req.CubeNetworkConfig.DenyOut, DenyInternet: req.CubeNetworkConfig.AllowInternetAccess != nil && !*req.CubeNetworkConfig.AllowInternetAccess}}
 		lifecyclePublisher.PublishContext(ctx, webhook.TypeUpdated, req.SandboxID, "", fields)
 	}

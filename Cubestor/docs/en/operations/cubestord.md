@@ -63,6 +63,8 @@ Backend flags:
 --local-cache-policy writeback|writebehind|writearound
 --local-cache-writebehind-threads-max N     (1..=64, default 4)
 --local-cache-writebehind-threshold SIZE    (4K to 8M in 4K steps, default 4M)
+--local-cache-writebehind-max-age-ms MS     (1..=3600000, default 1000)
+--local-cache-writebehind-max-dirty SIZE    (8M to 64G in 4K steps, default 256M)
 --local-block-remap[=BOOL]
 --reclaim 0|1|2 --reclaim-low MB --reclaim-high MB --reclaim-interval SEC
 ```

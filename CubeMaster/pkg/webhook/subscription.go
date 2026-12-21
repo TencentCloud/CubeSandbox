@@ -15,7 +15,11 @@ type Subscription struct {
 	Events  []string
 }
 type SubscriptionProvider interface{ List() []Subscription }
-type StaticSubscriptionProvider struct{ subscriptions []Subscription }
+type StaticSubscriptionProvider struct {
+	subscriptions []Subscription
+	byEvent       map[string][]Subscription
+	eventMask     uint64
+}
 
 func NewStaticSubscriptionProvider(subscriptions []Subscription) (*StaticSubscriptionProvider, error) {
 	if len(subscriptions) > 64 {
@@ -23,7 +27,7 @@ func NewStaticSubscriptionProvider(subscriptions []Subscription) (*StaticSubscri
 	}
 	seen := make(map[string]bool)
 	for _, s := range subscriptions {
-		if !validSubscriptionText(s.ID, MaxSubscriptionIDBytes) || !validSubscriptionText(s.Target, MaxDeliveryTargetBytes) || seen[s.ID] || len(s.Events) == 0 || len(s.Events) > 6 {
+		if !validSubscriptionText(s.ID, MaxSubscriptionIDBytes) || !validSubscriptionText(s.Target, MaxDeliveryTargetBytes) || seen[s.ID] || len(s.Events) == 0 || len(s.Events) > MaxEventsPerSubscription {
 			return nil, ErrInvalidDelivery
 		}
 		seen[s.ID] = true
@@ -35,7 +39,23 @@ func NewStaticSubscriptionProvider(subscriptions []Subscription) (*StaticSubscri
 			events[e] = true
 		}
 	}
-	return &StaticSubscriptionProvider{subscriptions: cloneSubscriptions(subscriptions)}, nil
+	cloned := cloneSubscriptions(subscriptions)
+	byEvent := make(map[string][]Subscription)
+	var eventMask uint64
+	for _, s := range cloned {
+		if !s.Enabled {
+			continue
+		}
+		for _, e := range s.Events {
+			byEvent[e] = append(byEvent[e], s)
+			eventMask |= eventBit(e)
+		}
+	}
+	return &StaticSubscriptionProvider{
+		subscriptions: cloned,
+		byEvent:       byEvent,
+		eventMask:     eventMask,
+	}, nil
 }
 func validSubscriptionText(s string, max int) bool {
 	return strings.TrimSpace(s) != "" && validText(s, max) && strings.IndexFunc(s, unicode.IsControl) < 0
@@ -50,13 +70,9 @@ func cloneSubscriptions(in []Subscription) []Subscription {
 func (p *StaticSubscriptionProvider) List() []Subscription {
 	return cloneSubscriptions(p.subscriptions)
 }
-func matches(s Subscription, kind string) bool {
-	if s.Enabled {
-		for _, e := range s.Events {
-			if e == kind {
-				return true
-			}
-		}
-	}
-	return false
+
+// matchesFor returns the pre-indexed enabled subscriptions for kind. Callers
+// must treat the returned slice as read-only.
+func (p *StaticSubscriptionProvider) matchesFor(kind string) []Subscription {
+	return p.byEvent[kind]
 }

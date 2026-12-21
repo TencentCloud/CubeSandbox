@@ -122,6 +122,7 @@ pub struct NegotiatedExport {
     pub eflags: u16,
     pub structured_replies: bool,
     pub meta_context_base_allocation: bool,
+    pub max_io_size: Option<u32>,
 }
 
 pub fn set_socket_timeout(fd: RawFd, secs: i64) {
@@ -335,6 +336,15 @@ pub fn negotiate_newstyle<S: Read + Write>(
     backend: &dyn Backend,
     server_readonly: bool,
 ) -> io::Result<Option<NegotiatedExport>> {
+    negotiate_newstyle_with_max_io(stream, backend, server_readonly, None)
+}
+
+pub fn negotiate_newstyle_with_max_io<S: Read + Write>(
+    stream: &mut S,
+    backend: &dyn Backend,
+    server_readonly: bool,
+    max_io_size: Option<u32>,
+) -> io::Result<Option<NegotiatedExport>> {
     let gflags = NBD_FLAG_FIXED_NEWSTYLE | NBD_FLAG_NO_ZEROES;
     let mut init = [0u8; 18];
     init[0..8].copy_from_slice(&NBD_MAGIC.to_be_bytes());
@@ -428,6 +438,7 @@ pub fn negotiate_newstyle<S: Read + Write>(
                     eflags,
                     structured_replies,
                     meta_context_base_allocation,
+                    max_io_size,
                 }));
             }
 
@@ -531,11 +542,13 @@ pub fn negotiate_newstyle<S: Read + Write>(
                             send_option_reply(stream, option, NBD_REP_INFO, &body)?;
                         }
                         NBD_INFO_BLOCK_SIZE => {
+                            let max_block = max_io_size.unwrap_or(u32::MAX);
+                            let pref_block = preferred.min(max_block).max(512);
                             let mut body = [0u8; 14];
                             body[0..2].copy_from_slice(&NBD_INFO_BLOCK_SIZE.to_be_bytes());
                             body[2..6].copy_from_slice(&512u32.to_be_bytes());
-                            body[6..10].copy_from_slice(&preferred.to_be_bytes());
-                            body[10..14].copy_from_slice(&u32::MAX.to_be_bytes());
+                            body[6..10].copy_from_slice(&pref_block.to_be_bytes());
+                            body[10..14].copy_from_slice(&max_block.to_be_bytes());
                             send_option_reply(stream, option, NBD_REP_INFO, &body)?;
                         }
                         // NBD_INFO_EXPORT is already sent above; NBD_INFO_DESCRIPTION and
@@ -554,6 +567,7 @@ pub fn negotiate_newstyle<S: Read + Write>(
                         eflags,
                         structured_replies,
                         meta_context_base_allocation,
+                        max_io_size,
                     }));
                 }
             }
@@ -707,6 +721,7 @@ pub struct TransmissionState {
     pub eflags: u16,
     pub structured_replies: bool,
     pub meta_context_base_allocation: bool,
+    pub max_io_size: Option<u32>,
     pub read_lock: Mutex<()>,
     pub write_lock: Mutex<()>,
     pub dead: AtomicBool,
@@ -722,6 +737,7 @@ impl TransmissionState {
             eflags: neg.eflags,
             structured_replies: neg.structured_replies,
             meta_context_base_allocation: neg.meta_context_base_allocation,
+            max_io_size: neg.max_io_size,
             read_lock: Mutex::new(()),
             write_lock: Mutex::new(()),
             dead: AtomicBool::new(false),
@@ -791,8 +807,15 @@ impl TransmissionState {
         if (flags & NBD_CMD_FLAG_FUA) != 0 && (self.eflags & NBD_FLAG_SEND_FUA) == 0 {
             return libc::EINVAL;
         }
-        if (cmd == NBD_CMD_WRITE || cmd == NBD_CMD_READ) && count as usize > MAX_REQUEST_SIZE {
-            return libc::ENOMEM;
+        if cmd == NBD_CMD_WRITE || cmd == NBD_CMD_READ {
+            if let Some(limit) = self.max_io_size {
+                if count > limit {
+                    return libc::EINVAL;
+                }
+            }
+            if count as usize > MAX_REQUEST_SIZE {
+                return libc::ENOMEM;
+            }
         }
         if cmd == NBD_CMD_FLUSH && (self.eflags & NBD_FLAG_SEND_FLUSH) == 0 {
             return libc::EINVAL;

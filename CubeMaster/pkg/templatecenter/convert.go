@@ -229,9 +229,11 @@ func ConvertTemplate(ctx context.Context, sourceID, targetBackend string) (*Conv
 		if size := resp.GetRootfsSizeBytes(); size > 0 && row.RootfsSizeBytesAtSnapshot == 0 {
 			row.RootfsSizeBytesAtSnapshot = size
 		}
-		replica := replicaForConverted(pkg.owner, def.InstanceType, def.RootfsArtifactID, replicas)
+		replica := replicaForConverted(pkg.owner, def.InstanceType, def.RootfsArtifactID, pkg.sourceReplica, replicas)
 		if variants {
 			replica.TemplateVariantID = pkg.targetID
+			replica.OriginHostFactsJSON = pkg.originHostFactsJSON
+			replica.OriginMachineType = pkg.originMachineType
 		}
 		converted = append(converted, replica)
 	}
@@ -375,7 +377,7 @@ func ConvertSnapshot(ctx context.Context, sourceID, targetBackend string) (*Conv
 		markConvertFailed(newID, row.UpdatedAt, err)
 		return result, err
 	}
-	replica := replicaForConverted(node, rec.InstanceType, rec.RootfsArtifactID, replicas)
+	replica := replicaForConverted(node, rec.InstanceType, rec.RootfsArtifactID, nil, replicas)
 	values := map[string]any{
 		"status":        StatusReady,
 		"last_error":    "",
@@ -626,7 +628,7 @@ func sameConvertedRequestJSON(left, right string) bool {
 	return reflect.DeepEqual(a, b)
 }
 
-func replicaForConverted(node convertNode, instanceType, artifactID string, rows []models.TemplateReplica) ReplicaStatus {
+func replicaForConverted(node convertNode, instanceType, artifactID string, source *models.TemplateReplica, rows []models.TemplateReplica) ReplicaStatus {
 	out := ReplicaStatus{
 		NodeID:       node.NodeID,
 		NodeIP:       node.NodeIP,
@@ -635,25 +637,33 @@ func replicaForConverted(node convertNode, instanceType, artifactID string, rows
 		Phase:        ReplicaPhaseReady,
 		ArtifactID:   artifactID,
 	}
+	if source != nil {
+		copyConvertedReplicaMeta(&out, *source)
+		return out
+	}
 	for _, row := range rows {
 		if row.NodeID != node.NodeID || row.Status != ReplicaStatusReady {
 			continue
 		}
-		src := replicaModelToStatus(row)
-		out.Spec = src.Spec
-		out.GuestImageVersion = src.GuestImageVersion
-		out.AgentVersion = src.AgentVersion
-		out.KernelVersion = src.KernelVersion
-		out.ShimVersion = src.ShimVersion
-		out.CompatStatus = src.CompatStatus
-		out.CompatPolicy = src.CompatPolicy
-		out.CompatCheckedUnix = src.CompatCheckedUnix
-		if strings.TrimSpace(out.ArtifactID) == "" {
-			out.ArtifactID = src.ArtifactID
-		}
+		copyConvertedReplicaMeta(&out, row)
 		break
 	}
 	return out
+}
+
+func copyConvertedReplicaMeta(out *ReplicaStatus, row models.TemplateReplica) {
+	src := replicaModelToStatus(row)
+	out.Spec = src.Spec
+	out.GuestImageVersion = src.GuestImageVersion
+	out.AgentVersion = src.AgentVersion
+	out.KernelVersion = src.KernelVersion
+	out.ShimVersion = src.ShimVersion
+	out.CompatStatus = src.CompatStatus
+	out.CompatPolicy = src.CompatPolicy
+	out.CompatCheckedUnix = src.CompatCheckedUnix
+	if strings.TrimSpace(out.ArtifactID) == "" {
+		out.ArtifactID = src.ArtifactID
+	}
 }
 
 func listConvertNodes(instanceType string) []convertNode {

@@ -72,15 +72,36 @@ impl CommonConfig {
     }
 }
 
+pub const MIN_FRONTEND_MAX_IO_SIZE: u32 = 64 * 1024;
+pub const MAX_FRONTEND_MAX_IO_SIZE: u32 = 1024 * 1024;
+
+/// Validate a frontend-neutral `max-io-size` setting shared across NBD, NVMe,
+/// and ublk. Must be a power of two in `64 KiB..=1 MiB` (which guarantees
+/// compatibility with both 4 KiB and 64 KiB Linux host page sizes, exact NVMe
+/// MDTS power-of-two encoding, ublk `max_io_buf_bytes` alignment, and fitting
+/// within the overlay backend's single-batch page cap).
+pub fn validate_frontend_max_io_size(bytes: u32) -> std::result::Result<u32, String> {
+    if !(MIN_FRONTEND_MAX_IO_SIZE..=MAX_FRONTEND_MAX_IO_SIZE).contains(&bytes)
+        || !bytes.is_power_of_two()
+    {
+        return Err(format!(
+            "max-io-size must be a power of two between 64K and 1M (got {bytes})"
+        ));
+    }
+    Ok(bytes)
+}
+
 #[derive(Clone, Debug)]
 pub struct NbdConfig {
     pub listen: SocketAddr,
+    pub max_io_size: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
 pub struct NvmeConfig {
     pub listen: String,
     pub io_queues: u16,
+    pub max_io_size: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -88,6 +109,7 @@ pub struct UblkConfig {
     pub listen: SocketAddr,
     pub io_queues: u16,
     pub queue_depth: u16,
+    pub max_io_size: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -195,6 +217,7 @@ const FRONTEND_KEYS: &[&str] = &[
     "listen",
     "io-queues",
     "queue-depth",
+    "max-io-size",
     "vol-read-iops",
     "vol-read-bandwidth",
     "vol-write-iops",
@@ -217,6 +240,8 @@ const OVERLAY_KEYS: &[&str] = &[
     "local-cache-policy",
     "local-cache-writebehind-threads-max",
     "local-cache-writebehind-threshold",
+    "local-cache-writebehind-max-age-ms",
+    "local-cache-writebehind-max-dirty",
     "local-block-remap",
     "reclaim",
     "reclaim-low",
@@ -239,6 +264,8 @@ const FILE_KEYS: &[&str] = &[
     "local-cache-policy",
     "local-cache-writebehind-threads-max",
     "local-cache-writebehind-threshold",
+    "local-cache-writebehind-max-age-ms",
+    "local-cache-writebehind-max-dirty",
     "local-read-iops",
     "local-read-bandwidth",
     "local-write-iops",
@@ -583,6 +610,16 @@ fn apply_flag(
                 "command line",
             )?;
         }
+        "max-io-size" => {
+            let v = take_val(args, i, inline, "--max-io-size")?;
+            insert(
+                sections,
+                "frontend",
+                "max-io-size".into(),
+                v,
+                "command line",
+            )?;
+        }
         "frontend" => {
             let v = take_val(args, i, inline, "--frontend")?;
             insert(sections, "frontend", "type".into(), v, "command line")?;
@@ -618,7 +655,9 @@ fn apply_flag(
         }
         "local-cache-policy"
         | "local-cache-writebehind-threads-max"
-        | "local-cache-writebehind-threshold" => {
+        | "local-cache-writebehind-threshold"
+        | "local-cache-writebehind-max-age-ms"
+        | "local-cache-writebehind-max-dirty" => {
             let v = take_val(args, i, inline, &format!("--{name}"))?;
             insert(sections, "backend", name, v, "command line")?;
         }
@@ -770,6 +809,15 @@ fn assemble(
     }
 
     let volume_ratelimit = parse_rw_limit(&sections.frontend, "vol")?;
+    let max_io_size = match sections.frontend.get("max-io-size") {
+        Some(v) => {
+            let bytes = parse_size_key("max-io-size", v)?;
+            let bytes = u32::try_from(bytes)
+                .map_err(|_| format!("max-io-size '{v}' exceeds 1M maximum"))?;
+            Some(validate_frontend_max_io_size(bytes)?)
+        }
+        None => None,
+    };
     let frontend_type = sections
         .frontend
         .get("type")
@@ -789,7 +837,10 @@ fn assemble(
             if !listen.ip().is_loopback() {
                 return Err(format!("nbd listen {listen} must be loopback"));
             }
-            FrontendConfig::Nbd(NbdConfig { listen })
+            FrontendConfig::Nbd(NbdConfig {
+                listen,
+                max_io_size,
+            })
         }
         "nvme" => {
             reject_frontend_keys(&sections.frontend, &["queue-depth", "socket"], "nvme")?;
@@ -811,7 +862,11 @@ fn assemble(
                 }
                 None => 4,
             };
-            FrontendConfig::Nvme(NvmeConfig { listen, io_queues })
+            FrontendConfig::Nvme(NvmeConfig {
+                listen,
+                io_queues,
+                max_io_size,
+            })
         }
         "ublk" => {
             reject_frontend_keys(&sections.frontend, &["socket"], "ublk")?;
@@ -848,6 +903,7 @@ fn assemble(
                 listen,
                 io_queues,
                 queue_depth,
+                max_io_size,
             })
         }
         other => return Err(format!("unknown frontend '{other}'")),
@@ -1151,9 +1207,17 @@ fn parse_local_cache(
         Some(value) => parse_size_key("local-cache-writebehind-threshold", value)?,
         None => defaults.threshold_bytes,
     };
+    let max_age_ms = match map.get("local-cache-writebehind-max-age-ms") {
+        Some(value) => parse_u64_key("local-cache-writebehind-max-age-ms", value)?,
+        None => defaults.max_age_ms,
+    };
+    let max_dirty_bytes = match map.get("local-cache-writebehind-max-dirty") {
+        Some(value) => parse_size_key("local-cache-writebehind-max-dirty", value)?,
+        None => defaults.max_dirty_bytes,
+    };
     Ok((
         policy,
-        WriteBehindConfig::new(max_threads, threshold_bytes)?,
+        WriteBehindConfig::with_limits(max_threads, threshold_bytes, max_age_ms, max_dirty_bytes)?,
     ))
 }
 
@@ -1283,6 +1347,7 @@ pub fn start_frontend(
                     threads: common.threads,
                     conn_batch: common.conn_batch,
                     readonly: common.readonly,
+                    max_io_size: nbd.max_io_size,
                 },
                 backend,
             )?;
@@ -1300,6 +1365,7 @@ pub fn start_frontend(
                     conn_batch: common.conn_batch,
                     readonly: common.readonly,
                     io_queues: nvme.io_queues,
+                    max_io_size: nvme.max_io_size,
                 },
                 backend,
             )?;
@@ -1318,6 +1384,7 @@ pub fn start_frontend(
                     readonly: common.readonly,
                     io_queues: ublk.io_queues,
                     queue_depth: ublk.queue_depth,
+                    max_io_size: ublk.max_io_size,
                     bind_dir: PathBuf::from(UBLK_BIND_DIR),
                     bindings_dir: PathBuf::from(crate::bindings::BINDINGS_DIR),
                     control_endpoint,
@@ -1644,6 +1711,7 @@ mod tests {
                 ..
             } => {
                 assert!(cache_shared);
+                assert_eq!(cache_shared_max_io_bytes, 0);
                 assert_eq!(cache_shared_max_io_bytes, DEFAULT_SHARED_CACHE_MAX_IO_BYTES);
                 assert_eq!(shared_meta_cache_bytes, DEFAULT_SHARED_META_CACHE_BYTES);
             }
@@ -2188,7 +2256,7 @@ sync-bandwidth = 100M
         assert!(err.contains("local-block-remap"), "{err}");
     }
 
-    fn local_cache_settings(args: &[String]) -> (super::LocalCachePolicy, usize, u64) {
+    fn local_cache_settings(args: &[String]) -> (super::LocalCachePolicy, usize, u64, u64, u64) {
         let (cfg, _) = super::load(args).unwrap();
         match cfg.backend {
             super::BackendConfig::Local {
@@ -2204,6 +2272,8 @@ sync-bandwidth = 100M
                 local_cache_policy,
                 writebehind.max_threads,
                 writebehind.threshold_bytes,
+                writebehind.max_age_ms,
+                writebehind.max_dirty_bytes,
             ),
         }
     }
@@ -2226,7 +2296,10 @@ sync-bandwidth = 100M
         ] {
             let mut base = vec!["cubestord".to_string()];
             base.extend(backend.into_iter().map(str::to_string));
-            assert_eq!(local_cache_settings(&base), (WriteBack, 4, 4 << 20));
+            assert_eq!(
+                local_cache_settings(&base),
+                (WriteBack, 4, 4 << 20, 1000, 256 << 20)
+            );
             for (raw, expected) in [
                 ("writeback", WriteBack),
                 ("writebehind", WriteBehind),
@@ -2238,8 +2311,13 @@ sync-bandwidth = 100M
                     raw.into(),
                     "--local-cache-writebehind-threads-max=1".into(),
                     "--local-cache-writebehind-threshold=4K".into(),
+                    "--local-cache-writebehind-max-age-ms=250".into(),
+                    "--local-cache-writebehind-max-dirty=128M".into(),
                 ]);
-                assert_eq!(local_cache_settings(&args), (expected, 1, 4096));
+                assert_eq!(
+                    local_cache_settings(&args),
+                    (expected, 1, 4096, 250, 128 << 20)
+                );
             }
         }
     }
@@ -2255,7 +2333,9 @@ sync-bandwidth = 100M
             "[backend]\ntype = local\ndir = /tmp/local\n\
              local-cache-policy = writearound\n\
              local-cache-writebehind-threads-max = 2\n\
-             local-cache-writebehind-threshold = 12K\n",
+             local-cache-writebehind-threshold = 12K\n\
+             local-cache-writebehind-max-age-ms = 500\n\
+             local-cache-writebehind-max-dirty = 96M\n",
         )
         .unwrap();
         let mut args = vec![
@@ -2263,15 +2343,25 @@ sync-bandwidth = 100M
             "--config".into(),
             path.display().to_string(),
         ];
-        assert_eq!(local_cache_settings(&args), (WriteAround, 2, 12 << 10));
+        assert_eq!(
+            local_cache_settings(&args),
+            (WriteAround, 2, 12 << 10, 500, 96 << 20)
+        );
         args.extend([
             "--local-cache-policy=writebehind".into(),
             "--local-cache-writebehind-threads-max".into(),
             "64".into(),
             "--local-cache-writebehind-threshold".into(),
             "8M".into(),
+            "--local-cache-writebehind-max-age-ms".into(),
+            "50".into(),
+            "--local-cache-writebehind-max-dirty".into(),
+            "256M".into(),
         ]);
-        assert_eq!(local_cache_settings(&args), (WriteBehind, 64, 8 << 20));
+        assert_eq!(
+            local_cache_settings(&args),
+            (WriteBehind, 64, 8 << 20, 50, 256 << 20)
+        );
         std::fs::remove_file(path).unwrap();
     }
 
@@ -2289,6 +2379,14 @@ sync-bandwidth = 100M
             (
                 "local-cache-writebehind-threshold",
                 &["0", "2K", "4097", "9M", "-4K", "bad"][..],
+            ),
+            (
+                "local-cache-writebehind-max-age-ms",
+                &["0", "3600001", "-1", "bad"][..],
+            ),
+            (
+                "local-cache-writebehind-max-dirty",
+                &["0", "4M", "8388609", "65G", "-8M", "bad"][..],
             ),
         ] {
             for value in values {
@@ -2316,5 +2414,72 @@ sync-bandwidth = 100M
         let err = super::load_with_errno(&args).unwrap_err();
         let _ = std::fs::remove_file(&path);
         assert_eq!(err.errno, libc::EINVAL, "{err}");
+    }
+
+    #[test]
+    fn frontend_max_io_size_defaults_parsing_and_validation() {
+        let max_io = |args: &[String]| match super::load(args).unwrap().0.frontend {
+            super::FrontendConfig::Nbd(c) => c.max_io_size,
+            super::FrontendConfig::Nvme(c) => c.max_io_size,
+            super::FrontendConfig::Ublk(c) => c.max_io_size,
+        };
+
+        // Omitting max-io-size yields None across all three frontends so each
+        // keeps its own protocol default.
+        for frontend in ["nvme", "nbd", "ublk"] {
+            let base = vec![
+                "cubestord".to_string(),
+                "--frontend".to_string(),
+                frontend.to_string(),
+                "--backend".to_string(),
+                "local".to_string(),
+                "--dir".to_string(),
+                "/tmp/cubestor".to_string(),
+            ];
+            assert_eq!(max_io(&base), None, "default for {frontend}");
+
+            for (raw, want) in [
+                ("64K", 64 * 1024),
+                ("128K", 128 * 1024),
+                ("256K", 256 * 1024),
+                ("512K", 512 * 1024),
+                ("1M", 1024 * 1024),
+                ("262144", 262_144),
+            ] {
+                let mut args = base.clone();
+                args.extend(["--max-io-size".to_string(), raw.to_string()]);
+                assert_eq!(max_io(&args), Some(want), "{frontend} --max-io-size {raw}");
+            }
+
+            for bad in [
+                "0", "4K", "8K", "16K", "32K", "192K", "300K", "2M", "-64K", "bogus",
+            ] {
+                let mut args = base.clone();
+                args.extend(["--max-io-size".to_string(), bad.to_string()]);
+                assert!(
+                    super::load(&args).is_err(),
+                    "{frontend} should reject --max-io-size {bad}"
+                );
+            }
+        }
+
+        // Config file + CLI override.
+        let path =
+            std::env::temp_dir().join(format!("cubestor-max-io-{}.conf", std::process::id()));
+        std::fs::write(
+            &path,
+            "[frontend]\ntype = nvme\nmax-io-size = 256K\n\n\
+             [backend]\ntype = local\ndir = /tmp/cubestor\n",
+        )
+        .unwrap();
+        let mut args = vec![
+            "cubestord".to_string(),
+            "--config".to_string(),
+            path.display().to_string(),
+        ];
+        assert_eq!(max_io(&args), Some(256 * 1024));
+        args.extend(["--max-io-size=1M".to_string()]);
+        assert_eq!(max_io(&args), Some(1024 * 1024));
+        let _ = std::fs::remove_file(path);
     }
 }

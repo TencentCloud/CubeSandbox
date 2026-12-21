@@ -147,7 +147,8 @@ func isCubestorHeaderInProgressError(err error) bool {
 }
 
 func isCubestorImportConflictError(err error) bool {
-	return isCubestorErrorCode(err, cubestorErrVolumeAlreadyExists, cubestorErrVolumeBusy)
+	return errors.Is(err, ErrCowObjectAlreadyExists) ||
+		isCubestorErrorCode(err, cubestorErrVolumeAlreadyExists, cubestorErrVolumeBusy)
 }
 
 // waitSharedVolumeFull polls infoOverlay while a concurrent peer import is
@@ -203,16 +204,16 @@ func alignFileToBlockSize(path string, blockSize int64) error {
 }
 
 // AttachSharedImageVolume attaches an already-published shared image volume on
-// this node (materializing the local overlay automatically via cubestorcli
-// attach) and returns its block device path and 2 MiB-aligned virtual size.
+// this node (marking a missing local overlay with --readonly --reclaimable
+// during attach) and returns its block device path and 2 MiB-aligned virtual size.
 func (s *HybridStore) AttachSharedImageVolume(ctx context.Context, name string) (string, uint64, error) {
-	device, err := s.ResolveDevPath(ctx, name, cowKindVolume)
+	device, err := s.ResolveReadOnlyDevPath(ctx, name, cowKindVolume)
 	if err != nil {
 		return "", 0, err
 	}
 	size, err := s.GetSizeBytes(ctx, name)
 	if err != nil {
-		// Do not detach on transient GetSizeBytes errors: ResolveDevPath may
+		// Do not detach on transient GetSizeBytes errors: ResolveReadOnlyDevPath may
 		// have reused an already-attached device shared by live sandboxes.
 		return "", 0, err
 	}

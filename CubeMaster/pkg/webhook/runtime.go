@@ -95,6 +95,13 @@ func (r *Runtime) Publisher() Publisher {
 	return r
 }
 
+func (r *Runtime) subscribedEventsMask() uint64 {
+	if r == nil || r.provider == nil {
+		return 0
+	}
+	return r.provider.eventMask
+}
+
 // Prebind finite labels: the business path performs atomic increments only,
 // never a metric-vector lookup or registry lock.
 var captureCounters = func() [4]prometheus.Counter {
@@ -265,12 +272,7 @@ func (r *Runtime) writer() {
 }
 func (r *Runtime) write(c *CapturedEvent) {
 	queueDepth.Set(float64(len(r.buffer.Events())))
-	var targets []Subscription
-	for _, s := range r.provider.List() {
-		if matches(s, c.input.Type) {
-			targets = append(targets, s)
-		}
-	}
+	targets := r.provider.matchesFor(c.input.Type)
 	if len(targets) == 0 {
 		count("event", "unmatched")
 		return
@@ -352,8 +354,8 @@ func (r *Runtime) deliver(t ClaimedTask) {
 	inFlight.Inc()
 	defer inFlight.Dec()
 	valid := false
-	for _, s := range r.provider.List() {
-		if s.ID == t.Task.SubscriptionID && s.Target == t.Task.Target && matches(s, t.Task.Event.Type()) {
+	for _, s := range r.provider.matchesFor(t.Task.Event.Type()) {
+		if s.ID == t.Task.SubscriptionID && s.Target == t.Task.Target {
 			valid = true
 			break
 		}

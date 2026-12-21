@@ -25,6 +25,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/rediskey"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/wrapredis"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubeproxy"
@@ -35,6 +36,10 @@ import (
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	nodecode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -150,19 +155,56 @@ func TestIdleCandidatePauseBranchAndExitedDefer(t *testing.T) {
 	})
 	patches.ApplyFunc(cubeproxy.PurgeRouteCache, func(context.Context, string, string) error { return nil })
 
+	rec := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
+	prev := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	defer otel.SetTracerProvider(prev)
+	defer provider.Shutdown(context.Background())
+	ctx, root := telemetry.Start(context.Background(), "test.idle")
+	defer root.End()
+
 	// Exited sandbox with on_timeout=pause is deferred without calling pause.
-	code, _ := sandbox.ProcessIdleCandidate(context.Background(), sandbox.IdleCandidate{
-		SandboxID: "sb-pause", NodeID: "n", PolicyID: "policy", Exited: true,
-	})
-	require.Equal(t, http.StatusServiceUnavailable, code)
+	engine := gin.New()
+	RegisterInternalSandboxStatusRoutes(engine.Group(""))
+	body, err := json.Marshal(sandbox.IdleCandidate{SandboxID: "sb-pause", NodeID: "n", PolicyID: "policy", Exited: true})
+	require.NoError(t, err)
+	w := httptest.NewRecorder()
+	engine.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/internal/v1/idle/candidates", bytes.NewReader(body)))
+	require.Equal(t, http.StatusServiceUnavailable, w.Code)
+	ended := rec.Ended()
+	require.Len(t, ended, 2)
+	require.Equal(t, telemetry.SpanIdleEvaluate, ended[0].Name())
+	require.Equal(t, "POST /internal/v1/idle/candidates", ended[1].Name())
+	require.Equal(t, codes.Unset, ended[0].Status().Code)
+	require.Equal(t, codes.Unset, ended[1].Status().Code)
 	require.Zero(t, pauseCalls)
 
 	// Running sandbox with on_timeout=pause dispatches pause and completes.
-	code, _ = sandbox.ProcessIdleCandidate(context.Background(), sandbox.IdleCandidate{
+	code, _ := sandbox.ProcessIdleCandidate(ctx, sandbox.IdleCandidate{
 		SandboxID: "sb-pause", NodeID: "n", PolicyID: "policy",
 	})
 	require.Equal(t, http.StatusOK, code)
 	require.Equal(t, 1, pauseCalls)
+
+	var pauseID string
+	var stages []sdktrace.ReadOnlySpan
+	for _, span := range rec.Ended() {
+		switch span.Name() {
+		case telemetry.SpanIdlePause:
+			require.Empty(t, pauseID, "only the running sandbox should attempt pause")
+			pauseID = span.SpanContext().SpanID().String()
+		case telemetry.SpanSandboxPausePrepare, telemetry.SpanSandboxPauseRuntime, telemetry.SpanSandboxPauseFinalize:
+			stages = append(stages, span)
+		}
+	}
+	require.NotEmpty(t, pauseID)
+	var names []string
+	for _, stage := range stages {
+		require.Equal(t, pauseID, stage.Parent().SpanID().String())
+		names = append(names, stage.Name())
+	}
+	require.Equal(t, []string{telemetry.SpanSandboxPausePrepare, telemetry.SpanSandboxPauseRuntime, telemetry.SpanSandboxPauseFinalize}, names)
 }
 
 func TestIdleNodeRoutesRejectMissingNodeID(t *testing.T) {
@@ -177,6 +219,28 @@ func TestIdleNodeRoutesRejectMissingNodeID(t *testing.T) {
 		e.ServeHTTP(r, req)
 		require.Equal(t, http.StatusBadRequest, r.Code, tc.path)
 	}
+}
+
+const wakeParent = "00-0123456789abcdef0123456789abcdef-1234567890abcdef-01"
+
+func TestIdleWakeRequiresSampledParent(t *testing.T) {
+	rec, flush := installTestTracer(t)
+	for _, values := range [][]string{nil, {"invalid"}, {wakeParent, wakeParent}, {strings.TrimSuffix(wakeParent, "01") + "00"}} {
+		_, finish := traceIdleWake(t.Context(), http.Header{"Traceparent": values}, "s")
+		finish(http.StatusOK)
+	}
+	flush()
+	require.Empty(t, rec.snapshot())
+}
+
+func TestIdleWakeTraceFailure(t *testing.T) {
+	rec, flush := installTestTracer(t)
+	_, finish := traceIdleWake(t.Context(), http.Header{"Traceparent": {wakeParent}}, "s")
+	finish(http.StatusServiceUnavailable)
+	flush()
+	spans := rec.snapshot()
+	require.Len(t, spans, 1)
+	require.Equal(t, "Error", spans[0].Status().Code.String())
 }
 
 func TestIdleWakeTrafficHeaders(t *testing.T) {
@@ -210,9 +274,22 @@ func TestIdleWakeTrafficHeaders(t *testing.T) {
 					req.Header.Set(k, v)
 				}
 			}
+			rec, flush := installTestTracer(t)
+			req.Header.Set("traceparent", wakeParent)
 			w := httptest.NewRecorder()
 			e.ServeHTTP(w, req)
 			require.Equal(t, tc.status, w.Code)
+			flush()
+			spans := rec.snapshot()
+			require.Len(t, spans, 1, "a running sandbox or rejected request must not start resume stages")
+			require.Equal(t, "POST /internal/v1/idle/wake", spans[0].Name())
+			require.Equal(t, "1234567890abcdef", spans[0].Parent().SpanID().String())
+			attrs := map[string]any{}
+			for _, kv := range spans[0].Attributes() {
+				attrs[string(kv.Key)] = kv.Value.AsInterface()
+			}
+			require.Equal(t, int64(tc.status), attrs["http.response.status_code"])
+			require.Equal(t, "s", attrs["cube.sandbox_id"])
 		})
 	}
 
@@ -286,9 +363,24 @@ func TestIdleWakeTrafficHeaders(t *testing.T) {
 		})
 
 		req := httptest.NewRequest(http.MethodPost, "/internal/v1/idle/wake", strings.NewReader(`{"sandbox_id":"`+sbID+`"}`))
+		rec, flush := installTestTracer(t)
+		req.Header.Set("traceparent", wakeParent)
 		w := httptest.NewRecorder()
 		e.ServeHTTP(w, req)
 		require.Equal(t, http.StatusOK, w.Code)
+		flush()
+		var wakeID, prepareParent string
+		for _, span := range rec.snapshot() {
+			switch span.Name() {
+			case "POST /internal/v1/idle/wake":
+				wakeID = span.SpanContext().SpanID().String()
+				require.Equal(t, "0123456789abcdef0123456789abcdef", span.SpanContext().TraceID().String())
+			case "cubemaster.sandbox.resume.prepare":
+				prepareParent = span.Parent().SpanID().String()
+			}
+		}
+		require.NotEmpty(t, wakeID)
+		require.Equal(t, wakeID, prepareParent)
 		_, err = pausesnap.GetBySandbox(t.Context(), sbID)
 		require.ErrorIs(t, err, pausesnap.ErrNotFound, "interrupted RESUMING binding must be finalized by Wake")
 	})

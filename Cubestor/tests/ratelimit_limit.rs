@@ -366,15 +366,15 @@ fn overlay_sync_iops_counts_each_copy_and_cli_overrides_config() {
 #[test]
 fn multipage_write_under_storage_iops_does_not_livelock() {
     let dir = scratch("livelock");
-    local::create(&dir, "disk", 2 * 1024 * 1024, 0, 4096).unwrap();
+    local::create(&dir, "disk", 4 * 1024 * 1024, 0, 4096).unwrap();
     let backend =
         LocalBackend::open_with_limits(&dir, false, RwLimit::unlimited(), RwLimit::new(0, 0, 2, 0))
             .unwrap();
     let session = backend.open("disk", false).unwrap();
     let _defer = DeferGuard::enter();
-    // Aligned writes coalesce up to 64 pages (256 KiB) per local pwrite; 192 pages
+    // Aligned writes coalesce up to 256 pages (1 MiB) per local pwrite; 768 pages
     // spans 3 local pwrite batches (> iops=2) within one request.
-    let buf = vec![0xabu8; 3 * 64 * 4096];
+    let buf = vec![0xabu8; 3 * 256 * 4096];
     let started = Instant::now();
     session.pwrite(&buf, 0, IoFlags(0)).unwrap();
     assert!(

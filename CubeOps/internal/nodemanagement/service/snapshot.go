@@ -143,10 +143,6 @@ func cloneSnapshot(in *model.NodeSnapshot) *model.NodeSnapshot {
 		hf := *in.HostFacts
 		out.HostFacts = &hf
 	}
-	if in.GlobalEgress != nil {
-		ge := *in.GlobalEgress
-		out.GlobalEgress = &ge
-	}
 	// Re-derive from Labels to guard against upstream only updating Labels
 	// without syncing the cached SchedulingDisabled field.
 	out.SchedulingDisabled = snapSchedulingDisabled(in)
@@ -285,7 +281,6 @@ func ToSchedulerNode(snap *model.NodeSnapshot) *model.SchedulerNode {
 		LocalTemplates:        localTemplates,
 		Versions:              snap.Versions,
 		HostFacts:             cloneHostFacts(snap.HostFacts),
-		GlobalEgress:          cloneGlobalEgressReport(snap.GlobalEgress),
 	}
 }
 

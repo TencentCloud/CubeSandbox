@@ -37,7 +37,7 @@ priority 越大越晚被级别 2 选中。`temporary` / `snapshot` / `checkpoint
 典型分工与生命周期：
 
 1. **自动置位（`sync` / overlay `import`）**：发布完成后，源节点本地层同时获得 `SYNCED`、`CUBESTOR_L_F_RECLAIMABLE` 与 `CUBESTOR_L_F_READONLY`（`SYNCED` 自身仍保持已发布不可写语义；同时置 `READONLY` 使源节点与跨节点只读缓存呈现一致的策略标记）。
-2. **控制面显式打标（`prepare` / `set-local-flags` / `clear-local-flags`）**：普通 `prepare` 默认不自动打 `RECLAIMABLE` 或 `READONLY`；控制面在物化跨节点只读缓存（如共享 OS `image`、跨节点只读 `template`/`snapshot`/`checkpoint` 父卷与内存卷）时必须同时传 `--readonly --reclaimable`（单独传 `--reclaimable` 会被拒绝；若卷仍带 `RECLAIMABLE`，单独执行 `clear-local-flags --readonly` 也会被拒绝，需一并传 `--reclaimable`）。`set-local-flags` / `clear-local-flags` 仅开放 `--readonly` / `--reclaimable`，不暴露内部位 `follow`/`delta`/`fallback`。
+2. **控制面显式打标（`attach` / `prepare` / `set-local-flags` / `clear-local-flags`）**：普通 `prepare` 默认不自动打 `RECLAIMABLE` 或 `READONLY`；挂载跨节点只读缓存（如共享 OS `image`、跨节点只读 `template`/`snapshot`/`checkpoint` 父卷与内存卷）时优先使用 `cubestorcli attach --readonly --reclaimable`，由 `cubestord` 持有排他文件锁后再落盘 `READONLY | RECLAIMABLE`（避免 `prepare` 到 `attach` 之间与后台 `reclaim` 发生竞态）。离线物化仍可使用 `prepare --readonly --reclaimable`（单独传 `--reclaimable` 会被拒绝；若卷仍带 `RECLAIMABLE`，单独执行 `clear-local-flags --readonly` 也会被拒绝，需一并传 `--reclaimable`）。`set-local-flags` / `clear-local-flags` 仅开放 `--readonly` / `--reclaimable`，不暴露内部位 `follow`/`delta`/`fallback`。
 3. **读操作与 `shared-cache` copy-up 保持不变**：缓存共享基线的干净数据块到本地层（`CUBESTOR_FROM_SHARED`）不产生未发布写入，不会清除 `RECLAIMABLE` 或 `READONLY`。
 4. **发生未发布本地变更时自动清除 `RECLAIMABLE`**：
    - **首次设备写**（`pwrite` / `write_zeroes`）：对未标 `READONLY` 的可写卷，`stamp_device_write()` 会立刻清除内存与本地头映射中的 `RECLAIMABLE` 并置 `flags_dirty` 刷盘落盘。

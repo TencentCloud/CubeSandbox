@@ -4,7 +4,6 @@ listen_addr: "0.0.0.0:8890"   # push endpoint; limit :8890 to the control plane 
 cubeops_url: "http://127.0.0.1:3010"
 dynamicconf_path: "/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.yaml"
 reconcile_interval: 300s
-global_egress_reconcile_interval: 10s
 backup_keep: 5
 log_level: "info"
 log_dir: "/data/log/ops-agent"

@@ -139,8 +139,11 @@ func sourcePackageForConvert(templateID, originNodeID string, node convertNode, 
 }
 
 type templateConvertPackage struct {
-	executor, owner    convertNode
-	sourceID, targetID string
+	executor, owner     convertNode
+	sourceID, targetID  string
+	sourceReplica       *models.TemplateReplica
+	originHostFactsJSON string
+	originMachineType   string
 }
 
 func hasHF1Replica(id string, rows []models.TemplateReplica) bool {
@@ -152,28 +155,49 @@ func hasHF1Replica(id string, rows []models.TemplateReplica) bool {
 	return false
 }
 
-// XFS packages have the same local name on every host. For shared JFS
-// packages the suffix already identifies the build host's compatibility group.
+// XFS packages have the same local name on every host, so group them by the
+// same (cpuid_hash, machine-type/kernel) restore contract used for shared
+// builds and freeze each selected owner's origin metadata. Bound groups always
+// carry a group-derived suffix so a partial conversion followed by retry never
+// reuses another group's physical package under the base ID. For shared JFS
+// packages, preserve the physical suffix and carry the source restore contract.
 func templateVariantPackages(ctx context.Context, src, id, target string, preferred convertNode, nodes []convertNode, rows []models.TemplateReplica) ([]templateConvertPackage, error) {
 	groups := make(map[string]int)
 	var out []templateConvertPackage
-	for _, r := range rows {
+	for idx := range rows {
+		r := &rows[idx]
 		if r.Status != ReplicaStatusReady || r.CleanupRequired {
 			continue
 		}
-		p := templateConvertPackage{executor: preferred, owner: convertNode{NodeID: r.NodeID, NodeIP: r.NodeIP}}
+		p := templateConvertPackage{
+			executor:      preferred,
+			owner:         convertNode{NodeID: r.NodeID, NodeIP: r.NodeIP},
+			sourceReplica: r,
+		}
+		var dedupKey string
 		if src == constants.SnapshotBackendXFS {
 			facts, ok := nodemeta.GetPersistedNodeHostFacts(ctx, r.NodeID)
 			if !ok {
 				return nil, fmt.Errorf("%w: missing host facts for %s", ErrConvertNoCompatibleNode, r.NodeID)
 			}
-			p.targetID, _, ok = hostcompat.TemplateVariantID(target, facts.CPUIDHash, facts.HostKernelRelease)
+			baseID, _, ok := hostcompat.TemplateVariantID(target, facts.CPUIDHash, facts.HostKernelRelease)
 			if !ok {
 				return nil, fmt.Errorf("%w: incomplete host facts for %s", ErrConvertNoCompatibleNode, r.NodeID)
+			}
+			mt := nodemeta.NodeMachineType(r.NodeID, r.NodeIP)
+			groupKey, ok := compatibilityGroup(facts, mt)
+			if !ok {
+				return nil, fmt.Errorf("%w: incomplete host facts for %s", ErrConvertNoCompatibleNode, r.NodeID)
+			}
+			p.targetID = baseID
+			if mt != "" {
+				p.targetID = baseID + "-" + variantDisambiguator(groupKey)
 			}
 			p.sourceID = id
 			p.executor, _ = nodeByID(nodes, r.NodeID)
 			p.owner = p.executor
+			p.originHostFactsJSON, p.originMachineType = freezeReplicaOrigin(facts, mt)
+			dedupKey = groupKey
 		} else {
 			suffix, ok := strings.CutPrefix(r.TemplateVariantID, id+"-")
 			if !ok || !strings.HasPrefix(suffix, hostcompat.VariantPolicyV1+"-") {
@@ -181,14 +205,16 @@ func templateVariantPackages(ctx context.Context, src, id, target string, prefer
 			}
 			p.sourceID = r.TemplateVariantID
 			p.targetID = target + "-" + suffix
+			p.originHostFactsJSON, p.originMachineType = carryReplicaOrigin(id, r)
+			dedupKey = p.targetID
 		}
-		if i, found := groups[p.targetID]; found {
-			if out[i].executor.NodeID == "" || r.NodeID == preferred.NodeID {
+		if i, found := groups[dedupKey]; found {
+			if p.executor.NodeID != "" && (out[i].executor.NodeID == "" || r.NodeID == preferred.NodeID) {
 				out[i] = p
 			}
 			continue
 		}
-		groups[p.targetID] = len(out)
+		groups[dedupKey] = len(out)
 		out = append(out, p)
 	}
 	if len(out) == 0 {

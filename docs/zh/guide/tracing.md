@@ -41,6 +41,20 @@ containerd 插桩还会记录 Task、RPC 和传输等 span，归属到对应调�
 - 上下文传播采用 W3C Trace Context。未透传上下文的 SDK 发来的请求仍会在服务端生成完整 trace，只是缺少客户端自身的 span。
 - 克隆等由 SDK 组合的多次调用不会合并成同一条 trace。开启 Guest 追踪后，支持的 `cube-agent` RPC 会作为子 span 挂在对应 `cube-shim` span 下。
 
+### 空闲超时
+
+Cubelet 上报空闲候选时以 `cubelet.idle.report` 开启新链路，每次重试独立起链。常规定时检查和策略刷新不产生链路。两个服务均启用追踪时，CubeMaster 通过 HTTP 延续链路并在 `POST /internal/v1/idle/candidates` Server Span 下记录 `cubemaster.idle.evaluate`。在 Tempo 中按沙箱 ID 查询：
+
+```traceql
+{ name = "cubemaster.idle.evaluate" && span.cube.sandbox_id = "YOUR_SANDBOX_ID" }
+```
+
+评估 Span 记录 `cube.sandbox_id`、`cube.node_id` 和 `cube.idle.outcome`。策略已变更（`policy_changed`）或绑定缺失（`binding_missing`）时会跳过执行。暂缓处理（`deferred`）时可查看 `cube.idle.defer_reason`。
+
+`cubelet.idle.report` 和 `POST /internal/v1/idle/candidates` 两个 Span 在有响应时记录 `http.response.status_code`。暂缓处理和执行失败都会返回 HTTP 503。Cubelet 完整收到 503 时保留 `Unset`，读取响应失败时标记为 `Error`。CubeMaster 对 `sandbox_exited` 等预期重试保留 `Unset`，对依赖异常和执行失败标记为 `Error`。
+
+开始执行时，评估 Span 会记录 `cube.action`。只有尝试执行时才会产生 `cubemaster.idle.kill` 或 `cubemaster.idle.pause`，评估结果为 `completed` 或 `failed`。
+
 ## 启用追踪
 
 链路追踪**默认关闭**。随可观测栈一并开启即可，无需额外自备接收端（如需推送到自有追踪平台，见下文「接入外部追踪后端」）。
@@ -113,7 +127,8 @@ OTEL_TRACES_SAMPLER_ARG=0.1
 
 ### CubeProxy 与 Rust `envd` 数据面追踪
 
-- **CubeProxy**：通过内置可观测栈开启追踪后会自动接入 Collector，无需额外配置。CubeProxy 会为常规 HTTP(S) 入口以及专用 gRPC 入口（默认 `9090`）上携带已采样 W3C `traceparent` 的请求记录 span 并向沙箱透传子上下文；gRPC span 会从响应尾部或响应头读取最终的 gRPC 状态，对 CubeProxy 生成的错误通过 `cube.grpc.error_source` 区分代理拒绝（`proxy`）和上游传输失败（`upstream_transport`），并使用路由模板作为 span 名称（不记录原始 RPC 路径或消息）。如需绕过 Collector 单独指向外部明文 `http://` OTLP/HTTP JSON 接收端，可设置 `CUBE_PROXY_OTEL_ENDPOINT`（one-click；升级时设为空值 `CUBE_PROXY_OTEL_ENDPOINT=` 可恢复默认）或 `cubeProxy.tracing.endpoint`（Helm，需填写完整集群域名）。可选调优项：`CUBE_PROXY_OTEL_SERVICE_NAME`、`CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS`、`CUBE_PROXY_OTEL_TIMEOUT_MS`（Helm 对应 `cubeProxy.tracing.{serviceName,flushIntervalMs,timeoutMs}`）。
+- **CubeProxy**：通过内置可观测栈开启追踪后会自动接入 Collector，无需额外配置。CubeProxy 会为常规 HTTP(S) 入口以及专用 gRPC 入口（默认 `9090`）上携带已采样 W3C `traceparent` 的请求记录 span 并向沙箱透传子上下文；gRPC span 会从响应尾部或响应头读取最终的 gRPC 状态，对 CubeProxy 生成的错误通过 `cube.grpc.error_source` 区分代理拒绝（`proxy`）和上游传输失败（`upstream_transport`），并使用路由模板作为 span 名称（不记录原始 RPC 路径或消息）。如需保持控制面与 Cubelet 生命周期追踪开启的同时单独关闭 CubeProxy 数据面追踪，可设置 `CUBE_TRACES_PROXY_ENABLED=0`（one-click）或 `observability.traces.proxy.enabled=false`（Helm）。如需绕过 Collector 单独指向外部明文 `http://` OTLP/HTTP JSON 接收端，可设置 `CUBE_PROXY_OTEL_ENDPOINT`（one-click；升级时设为空值 `CUBE_PROXY_OTEL_ENDPOINT=` 可恢复默认）或 `cubeProxy.tracing.endpoint`（Helm，需填写完整集群域名）。可选调优项：`CUBE_PROXY_OTEL_SERVICE_NAME`、`CUBE_PROXY_OTEL_FLUSH_INTERVAL_MS`、`CUBE_PROXY_OTEL_TIMEOUT_MS`（Helm 对应 `cubeProxy.tracing.{serviceName,flushIntervalMs,timeoutMs}`）。
+- **自动恢复**：已采样的 CubeProxy 请求触发唤醒时，CubeMaster 在代理 span 下记录 `POST /internal/v1/idle/wake`，包含 `cube.sandbox_id` 和 `http.response.status_code`。只有进入恢复流程才会出现 `cubemaster.sandbox.resume.*` 阶段。并发请求发现沙箱已运行时，可以返回 200 而不产生恢复阶段。在 Tempo 中按沙箱 ID 搜索并展开唤醒 span 即可查看。沿用 CubeProxy 和 CubeMaster 现有追踪端点。没有已采样的代理 span 时，唤醒不会新建链路。
 - **Rust `envd`**：不受控制面追踪开关控制。如需启用，请在沙箱内 `envd` 启动环境中设置 `CUBE_ENVD_OTEL_ENDPOINT` 为沙箱可达的 OTLP/HTTP protobuf 地址（如 `http://<receiver>:4318/v1/traces`）。请求携带已采样 `traceparent`（例如由 CubeProxy 透传）时，会生成对应的 `envd` server span。
 
 ### 高级：不经 Collector 直接导出

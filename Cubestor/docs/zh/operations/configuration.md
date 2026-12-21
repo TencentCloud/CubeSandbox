@@ -25,7 +25,7 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | `metrics-listen` | `127.0.0.1:19092` | HTTP `/metrics` 监听地址（`off` 或空值关闭；环境变量 `CUBESTOR_METRICS_LISTEN`） |
 | `multi-instance` | false | false 时第二个 `cubestord` 因实例锁退出 |
 | `verify-policy` | `off` | `DATA_VERIFY` 卷读校验失败时的处理策略：`off`、`warn`、`error`、`abort`、`fence` |
-| `control-socket` | 不监听 | stats 通道。路径或本机回环 `ADDR:PORT`（命令行对应 `--control`）。必须显式写，不会从数据监听地址推导 |
+| `control-socket` | `/run/cubestor/control/<ip>-<port>.ctl` | 本机控制通道，用于 `stats`、`perf` 与在线策略标记（命令行对应 `--control`）。所有前端始终开启（非 root 回退到 `$XDG_RUNTIME_DIR/cubestor/control` 或 `$TMPDIR/cubestor-control-<uid>`）；显式配置可覆盖为自定义路径或本机回环 `ADDR:PORT`（`SET_LOCAL_FLAGS` / `attach --reclaimable` 等写类命令仅限 Unix 套接字） |
 
 ## `[frontend]`
 
@@ -37,6 +37,7 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | --- | --- | --- |
 | `listen` | `127.0.0.1:4420` | 本机回环 TCP |
 | `io-queues` | 4 | I/O 队列上限，至少 1 |
+| `max-io-size` | 协议默认（NVMe `128K` / ublk `512K` / NBD `64M`） | 可选跨前端统一单次 I/O 传输上限（命令行 `--max-io-size`，须为 `64K`–`1M` 之间的 2 的幂，如 `256K`、`512K`、`1M`）；未配置时各前端沿用各自默认值。NVMe 用于设置 `MDTS`/`MAXH2CDATA`，ublk 用于设置 `max_io_buf_bytes`/`max_sectors`，NBD 用于通告并校验 `NBD_INFO_BLOCK_SIZE` 上限 |
 | `vol-read-iops` | 0 | 每个卷各自的读 IOPS，0 不限制 |
 | `vol-read-bandwidth` | 0 | 每个卷各自的读带宽，字节/秒，后缀 K/M/G/T |
 | `vol-write-iops` | 0 | 每个卷各自的写 IOPS。flush 算 1 次，不计字节 |
@@ -47,6 +48,7 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | 键 | 默认 | 作用 |
 | --- | --- | --- |
 | `listen` | `127.0.0.1:10809` | 本机回环 TCP。非回环地址被拒绝 |
+| `max-io-size` | 协议默认（`64M`） | 与 NVMe 相同，可选跨前端单次 I/O 上限（`64K`–`1M`，2 的幂） |
 | `vol-*` | 0 | 与 NVMe 相同，按卷限流 |
 
 `io-queues` 和 `queue-depth` 出现在 NBD 段里会报错；`queue-depth` 出现在 NVMe 段里也会报错。
@@ -60,7 +62,13 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | `listen` | `127.0.0.1:10810` | 本机回环 TCP 控制地址（供 `cubestorcli attach/detach/devices` 使用）。非回环地址被拒绝 |
 | `io-queues` | 8 | 每块设备默认硬件队列数，至少 1（运行时上限为在线 CPU 数） |
 | `queue-depth` | 16 | 每个硬件队列默认深度，`1..=1024` |
+| `max-io-size` | 协议默认（`512K`） | 与 NVMe 相同，可选跨前端单次 I/O 上限（`64K`–`1M`，2 的幂），对应 `max_io_buf_bytes` / `max_sectors` |
 | `vol-*` | 0 | 与 NVMe 相同，按卷限流 |
+
+关于 `max-io-size` 的使用说明：
+- **仅对新挂载生效**：修改 `max-io-size` 并重启 `cubestord` 后，仅影响新 attach 的设备；ublk 经 `USER_RECOVERY` 恢复的存量设备仍保留创建时的 `max_io_buf_bytes`，存量 NVMe/NBD 连接也需重新挂载才会重新协商。
+- **NBD 内核队列同步**：使用 NBD 时，`cubestorcli attach` 会自动读取服务端通过 `NBD_INFO_BLOCK_SIZE` 通告的最大块大小并写入 `/sys/block/nbdN/queue/max_sectors_kb`。若使用旧版 CLI 或第三方 `nbd-client` 挂载，Linux 内核会停在默认 128 KiB（配置 `< 128K` 时可能触发 `EINVAL`，配置 `> 128K` 时不会放大）。
+- **与 `shared-cache-max-io` 的联动**：overlay 后端的 `[backend] shared-cache-max-io` 默认为 `0`（不限长度），将 `max-io-size` 调大到 `512K` 或 `1M` 后，大读默认同样会触发 `shared → local` 缓存填充；如果希望大于某阈值的顺序大读直接透读共享层而不写本地盘，可显式配置 `shared-cache-max-io`（如 `256K`）。
 
 ## `[backend]`
 
@@ -77,11 +85,13 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | `shared-plugin-grpc` | 与 `shared-dir`、`shared-plugin-so` 三选一 | gRPC 转发进程地址，`HOST:PORT` 或 URL |
 | `follow` | true | 未改写的页是否读本地父卷 |
 | `shared-cache` | `all` | `all` 把读到的共享数据写入本地层，并标成来自共享。`off` 不缓存 |
-| `shared-cache-max-io` | `256K` | 只有不超过这个长度的读才缓存到本地。0 表示不限长度 |
+| `shared-cache-max-io` | `0` | 只有不超过这个长度的读才缓存到本地。0 表示不限长度 |
 | `local-prealloc-window` | `8M` | 本地顺序新分配块的 `fallocate(FALLOC_FL_KEEP_SIZE)` 滑动预分配窗口，同时启用元数据区 512 KiB 按段惰性写实；0（或小于 `2 * block_size` 的值）表示全部关闭，卷关闭时自动回收数据区末尾未用块 |
 | `local-cache-policy` | `writeback` | 本地数据区写入策略：`writeback`（内核回写）、`writebehind`（后台请求回写）、`writearound`（`O_DIRECT` 写）。所有模式下数据读和元数据均保持 buffered |
 | `local-cache-writebehind-threads-max` | `4` | 整个守护进程的回写线程上限，范围 1–64。每个分片按需启动一个线程 |
-| `local-cache-writebehind-threshold` | `4M` | 每个 8 MiB 区域按写入涉及的 4 KiB 单元去重计数，部分写入也算一个完整单元。范围为 `4K`–`8M`，须为 `4K` 的倍数。区域首次写入后经过 100 ms 也可触发回写 |
+| `local-cache-writebehind-threshold` | `4M` | 每个 8 MiB 区域按写入涉及的 4 KiB 单元去重计数，部分写入也算一个完整单元。范围为 `4K`–`8M`，须为 `4K` 的倍数。区域首次写入后经过 `local-cache-writebehind-max-age-ms` 也可触发回写 |
+| `local-cache-writebehind-max-age-ms` | `1000` | 脏区域自首次写入起等待触发后台回写的最大时间（毫秒），范围 1–3600000 |
+| `local-cache-writebehind-max-dirty` | `256M` | 守护进程级排队及在途回写提示总脏页额度，范围 `8M`–`64G`，须为 `4K` 的倍数；按分片均分且每分片最低 8 MiB |
 | `local-block-remap` | `true` | 新建稀疏本地 overlay 卷（`prepare`/`attach`）的默认策略：将本地物理块号及 `alloc_bitmap` 与共享层解耦（写 `CUBESTOR_L_INCOMPAT_BLOCK_REMAP = 0x1`），使随机覆盖写和读缓存均顺序分配。**兼容性提示**：共享基线格式零变化（集群内开/关节点可混用同一共享存储），但旧版本 `cubestord`/`cubestorcli` 不认识本地 incompat 位 `0x1`，会直接拒绝打开、`sync` 或 `check --fix`；如需兼容旧版本或准备回滚，显式配置 `local-block-remap = false`（并在回滚前 `sync` 并清理本机已生成的 remap 本地文件） |
 | `shared-fallback-low` | 2048 | MiB。可用空间降到这里及以下时，新的设备写入改到共享基线 |
 | `shared-fallback-high` | 4096 | MiB。要涨回这里才恢复写 local。0 表示一超过 low 就恢复。low 显式为 0 且 high 省略或也为 0 时关闭。low 为 0 同时把 high 写成正数会被拒绝 |
@@ -106,6 +116,8 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | `local-cache-policy` | `writeback` | `writeback`、`writebehind` 或 `writearound`（语义与 overlay 后端一致） |
 | `local-cache-writebehind-threads-max` | `4` | 整个守护进程的回写线程上限，范围 1–64 |
 | `local-cache-writebehind-threshold` | `4M` | 区域回写阈值，语义与 overlay 一致，`4K`–`8M`，须为 `4K` 的倍数 |
+| `local-cache-writebehind-max-age-ms` | `1000` | 脏区域最大等待回写时间（毫秒），1–3600000（语义与 overlay 一致） |
+| `local-cache-writebehind-max-dirty` | `256M` | 守护进程级回写提示总脏页额度，`8M`–`64G`，须为 `4K` 的倍数（语义与 overlay 一致） |
 | `local-read-*` / `local-write-*` | 0 | 这个目录上全部卷合计 |
 
 `reclaim` 只删除 local 文件。插件或 gRPC 模式下，它通过对应的 shared store 检查卷是否存在并读取 header，不删除 shared 数据。store 如果没有声明 shared fallback，把 `shared-fallback-low` 设为 0，并且不要把 `shared-fallback-high` 写成正数。省略 high 会和 low 一起关掉。
@@ -116,11 +128,11 @@ local 段里不能写 `local-dir`、`shared-dir`、`shared-plugin-so`、`shared-
 
 这些配置项设置的是守护进程默认值，不是卷的全局头缓存模板。`cubestorcli` 用模板初始化新本地副本，即使指定 `--config`，也不会把守护进程的生效值写入卷。
 
-两个后端都由 `cubestord` 在首次打开镜像时分别确定 `local-cache-policy` 和 `local-cache-writebehind-threshold`。本地头中合法且非零的字段优先于守护进程的对应设置。字段为零、策略未知或阈值非法时，仅该字段回退到守护进程的设置，盘上原值不变。`local-cache-writebehind-threads-max` 始终由守护进程统一控制。
+两个后端都由 `cubestord` 在首次打开镜像时分别确定 `local-cache-policy` 和 `local-cache-writebehind-threshold`。本地头中合法且非零的字段优先于守护进程的对应设置。字段为零、策略未知或阈值非法时，仅该字段回退到守护进程的设置，盘上原值不变。`local-cache-writebehind-threads-max`、`local-cache-writebehind-max-age-ms` 和 `local-cache-writebehind-max-dirty` 始终由守护进程统一控制。
 
 例如，守护进程采用默认配置（`writeback`、`4M`、最多 4 个后台线程）时，只指定 `writebehind` 的卷使用 `4M` 阈值；只指定 `1M` 的卷仍用 `writeback`，阈值不起作用。
 
-`writebehind` 的前台写入不等待队列腾出空间。每个分片的队列上限为 `64 MiB / local-cache-writebehind-threads-max`，按 4 KiB 单元向下取整，最低为 8 MiB。过载时可能丢弃回写提示，内核仍会回写，flush/FUA 语义不变。
+`writebehind` 的前台写入不等待队列腾出空间。每个分片的队列上限为 `local-cache-writebehind-max-dirty / local-cache-writebehind-threads-max`（默认 `256 MiB / 4 = 64 MiB`），按 4 KiB 单元向下取整，最低为 8 MiB。过载时可能丢弃回写提示，内核仍会回写，flush/FUA 语义不变。
 
 可写打开 `writearound` 卷时，块大小必须至少为 4096 字节且为 4 KiB 的倍数。文件系统不支持 `O_DIRECT` 或设置 `POSIX_FADV_RANDOM` 失败时，打开失败，不会自动切换到 `writeback`。
 

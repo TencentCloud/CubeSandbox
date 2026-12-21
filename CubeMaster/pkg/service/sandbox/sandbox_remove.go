@@ -83,7 +83,7 @@ func DestroySandbox(ctx context.Context, req *types.DeleteCubeSandboxReq) (rsp *
 			InstanceType:  req.InstanceType,
 		}
 	}
-	if lifecyclePublisher.Enabled() {
+	if lifecyclePublisher.EnabledFor(webhook.TypeKilled) {
 		reason := req.KillReason
 		if reason == "" {
 			reason = webhook.KillReasonFromContext(ctx)
@@ -124,7 +124,7 @@ func DestroySandbox(ctx context.Context, req *types.DeleteCubeSandboxReq) (rsp *
 		if req.Sync {
 			if err := callCubelet(ctx, t.NodeID, t.CallEp, destroyReq); err != nil {
 				setSyncDestroyFailure(rsp, err)
-			} else if lifecyclePublisher.Enabled() {
+			} else if lifecyclePublisher.EnabledFor(webhook.TypeKilled) {
 				lifecyclePublisher.PublishContext(ctx, webhook.TypeKilled, req.SandboxID, "", webhook.LifecycleFields{KillReason: webhook.KillReasonFromContext(ctx)})
 			}
 			return

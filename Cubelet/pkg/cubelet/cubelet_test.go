@@ -444,32 +444,6 @@ func TestNetworkErrorsFunc(t *testing.T) {
 	}
 }
 
-func TestGlobalEgressReadyCondition(t *testing.T) {
-	config.ResetGlobalEgressAppliedStatus()
-	t.Cleanup(config.ResetGlobalEgressAppliedStatus)
-	node := &cubeletnodemeta.Node{}
-	ok := func() error { return nil }
-	network := func() error { return config.GlobalEgressReadiness("global-egress.json") }
-	setReady := ReadyCondition(time.Now, ok, network, ok, ok, nil, false)
-	check := func(want corev1.ConditionStatus, revision int64) {
-		t.Helper()
-		if err := setReady(context.Background(), node); err != nil {
-			t.Fatal(err)
-		}
-		_, ready := cubeletnodemeta.GetNodeCondition(&node.Status, corev1.NodeReady)
-		report := buildGlobalEgressReport()
-		if ready == nil || ready.Status != want || report == nil || report.AppliedRevision != revision {
-			t.Fatalf("unexpected node readiness: %+v, global egress: %+v", ready, report)
-		}
-	}
-	config.RecordGlobalEgressError(config.ErrGlobalEgressNotReady)
-	check(corev1.ConditionFalse, 0)
-	config.SetGlobalEgressAppliedStatus(config.GlobalEgressAppliedStatus{AppliedRevision: 1})
-	check(corev1.ConditionTrue, 1)
-	config.RecordGlobalEgressError(context.DeadlineExceeded)
-	check(corev1.ConditionTrue, 1)
-}
-
 func BenchmarkNewCubelet(b *testing.B) {
 	config := DefaultCubeletConfig()
 	mockRunTemplateManager := &MockRunTemplateManager{}

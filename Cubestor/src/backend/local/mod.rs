@@ -124,6 +124,10 @@ impl Backend for LocalBackend {
         Ok(Arc::new(session))
     }
 
+    fn set_local_flags(&self, export_name: &str, flags: u64) -> Result<()> {
+        self.state.set_local_flags(export_name, flags)
+    }
+
     fn shutdown(&self) {
         self.state.flush_all_and_drain();
     }
