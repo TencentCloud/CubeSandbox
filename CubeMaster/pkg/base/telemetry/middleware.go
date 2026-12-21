@@ -5,6 +5,7 @@
 package telemetry
 
 import (
+	"context"
 	"net/http"
 	"strings"
 
@@ -47,4 +48,34 @@ func GinMiddleware() gin.HandlerFunc {
 			span.SetStatus(codes.Error, "")
 		}
 	}
+}
+
+type idleDeferralKey struct{}
+
+// MarkIdleDeferred is scoped to the synchronous idle candidate handler.
+// Only expected retries may suppress a 503 error on the HTTP span.
+func MarkIdleDeferred(ctx context.Context) {
+	if deferred, ok := ctx.Value(idleDeferralKey{}).(*bool); ok {
+		*deferred = true
+	}
+}
+
+func IdleCandidateMiddleware(c *gin.Context) {
+	ctx := ExtractHTTP(c.Request.Context(), c.Request.Header)
+	ctx, span := Start(ctx, c.Request.Method+" "+c.FullPath(), trace.WithSpanKind(trace.SpanKindServer))
+	var deferred bool
+	c.Request = c.Request.WithContext(context.WithValue(ctx, idleDeferralKey{}, &deferred))
+	defer span.End()
+	defer func() {
+		if r := recover(); r != nil {
+			span.SetStatus(codes.Error, "idle handler panic")
+			panic(r)
+		}
+		status := c.Writer.Status()
+		span.SetAttributes(attribute.Int("http.response.status_code", status))
+		if status >= http.StatusInternalServerError && !(status == http.StatusServiceUnavailable && deferred) {
+			span.SetStatus(codes.Error, "")
+		}
+	}()
+	c.Next()
 }
