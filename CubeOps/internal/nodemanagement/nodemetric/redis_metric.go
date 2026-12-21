@@ -229,16 +229,25 @@ type NodeMetric struct {
 	DataDiskUsagePer    float64
 	StorageDiskUsagePer float64
 	SysDiskUsagePer     float64
+
+	// HasLoad marks a fresh physical-load reading (issue #1939): CpuUtil is
+	// 0~100 over the heartbeat window and MemUsageMB is MemTotal -
+	// MemAvailable. LoadMetricTime is the sampling instant, kept separate
+	// from MetricTime so freshness can be judged per metric group.
+	HasLoad        bool
+	CpuUtil        float64
+	MemUsageMB     int64
+	LoadMetricTime time.Time
 }
 
 // WriteNodeMetric writes the metric snapshot to Redis, mirroring
 // CubeMaster's localcache.WriteNodeMetric. Only the groups the cubelet
-// actually reported are written (HasAllocated / HasDisk).
+// actually reported are written (HasAllocated / HasDisk / HasLoad).
 func WriteNodeMetric(m *NodeMetric) error {
 	if m == nil || m.NodeID == "" {
 		return errors.New("WriteNodeMetric: node id required")
 	}
-	if !m.HasAllocated && !m.HasDisk {
+	if !m.HasAllocated && !m.HasDisk && !m.HasLoad {
 		return nil
 	}
 	if m.MetricTime.IsZero() {
@@ -272,6 +281,17 @@ func WriteNodeMetric(m *NodeMetric) error {
 			"data_disk_usage_per", m.DataDiskUsagePer,
 			"storage_disk_usage_per", m.StorageDiskUsagePer,
 			"sys_disk_usage_per", m.SysDiskUsagePer,
+		)
+	}
+	if m.HasLoad {
+		loadAt, err := m.LoadMetricTime.MarshalText()
+		if err != nil {
+			return fmt.Errorf("marshal load metric time: %w", err)
+		}
+		fields = append(fields,
+			"cpu_util", m.CpuUtil,
+			"mem_load_mb_usage", m.MemUsageMB,
+			"load_update_at", loadAt,
 		)
 	}
 	conn := pool.Get()
@@ -376,6 +396,12 @@ func ReadNodeMetric(nodeID string) (*NodeMetric, error) {
 		nm.DataDiskUsagePer = atof64(m["data_disk_usage_per"])
 		nm.StorageDiskUsagePer = atof64(m["storage_disk_usage_per"])
 		nm.SysDiskUsagePer = atof64(m["sys_disk_usage_per"])
+	}
+	if _, ok := m["load_update_at"]; ok {
+		nm.HasLoad = true
+		nm.CpuUtil = atof64(m["cpu_util"])
+		nm.MemUsageMB = atoi64(m["mem_load_mb_usage"])
+		_ = nm.LoadMetricTime.UnmarshalText([]byte(m["load_update_at"]))
 	}
 	return nm, nil
 }

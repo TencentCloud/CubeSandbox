@@ -15,6 +15,7 @@ import (
 
 	imagestore "github.com/tencentcloud/CubeSandbox/Cubelet/internal/cube/store/image"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/cubelet/hostload"
 	cubeletnodemeta "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/cubelet/nodemeta"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/cubelet/nodestatus"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/cubelet/resourcesource"
@@ -676,6 +677,13 @@ func attachResourceReport(req *masterclient.UpdateNodeStatusRequest, now time.Ti
 		if req.MetricTime.IsZero() {
 			req.MetricTime = now
 		}
+	}
+	// Physical host load feeds the scheduler's mem/cpu filters. A nil Load
+	// keeps the "unknown load" semantics the filters fail closed on; the
+	// first heartbeat after cubelet start carries no reading by design.
+	if load, at, ok := hostload.Collect(); ok {
+		req.Load = load
+		req.LoadMetricTime = at
 	}
 }
 

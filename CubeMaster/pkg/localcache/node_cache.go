@@ -516,6 +516,9 @@ func (l *local) updateNodeMetric(n *node.Node) error {
 		old.CpuLoadUsage = n.CpuLoadUsage
 		old.CpuUtil = n.CpuUtil
 		old.MemUsage = n.MemUsage
+		old.HasLoadMetrics = n.HasLoadMetrics
+		old.LoadMetricUpdate = n.LoadMetricUpdate
+		old.LoadMetricLocalUpdateAt = n.LoadMetricLocalUpdateAt
 		old.DataDiskUsagePer = n.DataDiskUsagePer
 		old.StorageDiskUsagePer = n.StorageDiskUsagePer
 		old.SysDiskUsagePer = n.SysDiskUsagePer

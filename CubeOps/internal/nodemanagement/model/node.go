@@ -114,6 +114,8 @@ type UpdateNodeStatusRequest struct {
 	Allocated           *AllocatedResources `json:"allocated,omitempty"`
 	DiskUsage           *DiskUsage          `json:"disk_usage,omitempty"`
 	MetricTime          time.Time           `json:"metric_time,omitempty"`
+	Load                *LoadMetrics        `json:"load,omitempty"`
+	LoadMetricTime      time.Time           `json:"load_metric_time,omitempty"`
 	Quota               *QuotaReport        `json:"quota,omitempty"`
 	Versions            []ComponentVersion  `json:"versions,omitempty"`
 	InventoryIncomplete bool                `json:"inventory_incomplete,omitempty"`
@@ -166,6 +168,17 @@ type DiskUsage struct {
 	DataDiskUsagePer    float64 `json:"data_disk_usage_per,omitempty"`
 	StorageDiskUsagePer float64 `json:"storage_disk_usage_per,omitempty"`
 	SysDiskUsagePer     float64 `json:"sys_disk_usage_per,omitempty"`
+}
+
+// LoadMetrics carries the host's physical load as observed by the cubelet
+// (issue #1939): CpuUtilPercent is 0~100 over the window between heartbeats
+// and MemUsageMB is MemTotal - MemAvailable (reclaimable page cache does not
+// read as load). A nil Load section means "no fresh reading", never zero load.
+type LoadMetrics struct {
+	CpuUtilPercent float64 `json:"cpu_util_percent"`
+	MemTotalMB     int64   `json:"mem_total_mb"`
+	MemAvailableMB int64   `json:"mem_available_mb"`
+	MemUsageMB     int64   `json:"mem_usage_mb"`
 }
 
 // NodeSnapshot is the authoritative per-node view owned by CubeOps.
@@ -222,6 +235,12 @@ type NodeSnapshot struct {
 	StorageDiskUsagePer float64 `json:"storage_disk_usage_per,omitempty"`
 	SysDiskUsagePer     float64 `json:"sys_disk_usage_per,omitempty"`
 	NicQueues           int64   `json:"nic_queues,omitempty"`
+
+	// Physical host load from the cubelet's load sampler (issue #1939).
+	// Zero values here mean "no fresh reading" (nil Load section), never an
+	// actually idle host.
+	CpuUtil  float64 `json:"cpu_util,omitempty"`
+	MemUsage int64   `json:"mem_usage,omitempty"`
 
 	VersionsHash      string `json:"versions_hash,omitempty"`
 	LabelsJSONCorrupt bool   `json:"labels_json_corrupt,omitempty"`

@@ -99,6 +99,10 @@ func restoreMetricFromRedis(snap *model.NodeSnapshot) {
 		snap.StorageDiskUsagePer = m.StorageDiskUsagePer
 		snap.SysDiskUsagePer = m.SysDiskUsagePer
 	}
+	if m.HasLoad {
+		snap.CpuUtil = m.CpuUtil
+		snap.MemUsage = m.MemUsageMB
+	}
 }
 
 func cloneSnapshotWithCurrentHealth(in *model.NodeSnapshot) *model.NodeSnapshot {
@@ -275,6 +279,8 @@ func ToSchedulerNode(snap *model.NodeSnapshot) *model.SchedulerNode {
 		MetricLocalUpdateAt:   snap.MetricLocalUpdateAt,
 		QuotaCpuUsage:         snap.QuotaCpuUsage,
 		QuotaMemUsage:         snap.QuotaMemUsage,
+		CpuUtil:               snap.CpuUtil,
+		MemUsage:              snap.MemUsage,
 		MvmNum:                snap.MvmNum,
 		DataDiskUsagePer:      snap.DataDiskUsagePer,
 		StorageDiskUsagePer:   snap.StorageDiskUsagePer,

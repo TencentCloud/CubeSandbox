@@ -6,6 +6,7 @@ package filter
 
 import (
 	"errors"
+	"time"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
@@ -52,6 +53,20 @@ func (l *memFilter) Select(selCtx *selctx.SelectorCtx) (node.NodeList, error) {
 			continue
 		}
 
+		// Physical-load guard (issue #1939). MemUsage is only meaningful when
+		// the cubelet delivered a fresh load reading; without one the values
+		// are placeholders that would read as an idle host, so fail closed
+		// unless the operator explicitly opted out.
+		if !loadMetricsFresh(inList[i], sconf) {
+			if !sconf.AllowMissingLoadMetrics {
+				rejects.warnf("%v select:%v, no fresh host load metrics (mem guard skipped is unsafe)",
+					l.ID(), inList[i].ID())
+				continue
+			}
+			nodes.Append(inList[i])
+			continue
+		}
+
 		loadMemFree := inList[i].MemMBTotal - inList[i].MemUsage
 		nodeMaxMemReservedInMB := sconf.GetEffectiveNodeMaxMemReservedInMB(inList[i].InstanceType, inList[i].QuotaMem)
 
@@ -67,4 +82,18 @@ func (l *memFilter) Select(selCtx *selctx.SelectorCtx) (node.NodeList, error) {
 		log.G(selCtx.Ctx).Debugf("%v select:%v", l.ID(), nodes.String())
 	}
 	return nodes, nil
+}
+
+// loadMetricsFresh reports whether the node carries a physical-load reading
+// that is recent enough to trust. Both the presence flag and the age gate on
+// the cubelet-side sampling instant, so a node that stopped reporting load
+// but keeps heartbeating is not mistaken for an idle one.
+func loadMetricsFresh(n *node.Node, sconf *config.WrapperSchedulerConf) bool {
+	if sconf == nil || !n.HasLoadMetrics {
+		return false
+	}
+	if n.LoadMetricUpdate.IsZero() {
+		return false
+	}
+	return time.Since(n.LoadMetricUpdate) <= sconf.LoadMetricUpdateTimeout
 }

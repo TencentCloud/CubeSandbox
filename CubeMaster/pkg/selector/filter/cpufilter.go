@@ -51,6 +51,20 @@ func (l *cpuFilter) Select(selCtx *selctx.SelectorCtx) (node.NodeList, error) {
 			continue
 		}
 
+		// Physical-load guard (issue #1939). CpuUtil is only meaningful when
+		// the cubelet delivered a fresh load reading; without one the value
+		// is a placeholder that would read as an idle host, so fail closed
+		// unless the operator explicitly opted out.
+		if !loadMetricsFresh(inList[i], sconf) {
+			if !sconf.AllowMissingLoadMetrics {
+				rejects.warnf("%v select:%v, no fresh host load metrics (cpu guard skipped is unsafe)",
+					l.ID(), inList[i].ID())
+				continue
+			}
+			nodes.Append(inList[i])
+			continue
+		}
+
 		if inList[i].CpuUtil >= sconf.NodeMaxCpuUtil {
 			rejects.warnf("%v select:%v, CpuUtil:%v, NodeMaxCpuUsage:%v",
 				l.ID(), inList[i].ID(), inList[i].CpuUtil, sconf.NodeMaxCpuUtil)

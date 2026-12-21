@@ -111,6 +111,12 @@ type UpdateNodeStatusRequest struct {
 	DiskUsage  *DiskUsage          `json:"disk_usage,omitempty"`
 	MetricTime time.Time           `json:"metric_time,omitempty"`
 
+	// Load is the host's physical load; nil = no fresh reading this
+	// heartbeat (first sample, counter reset, or read failure). The
+	// scheduler must treat nil as "unknown load", not zero load.
+	Load           *LoadMetrics `json:"load,omitempty"`
+	LoadMetricTime time.Time    `json:"load_metric_time,omitempty"`
+
 	// Quota is the current effective quota; nil = not reported.
 	Quota *QuotaReport `json:"quota,omitempty"`
 
@@ -142,6 +148,19 @@ type DiskUsage struct {
 	DataDiskUsagePer    float64 `json:"data_disk_usage_per,omitempty"`
 	StorageDiskUsagePer float64 `json:"storage_disk_usage_per,omitempty"`
 	SysDiskUsagePer     float64 `json:"sys_disk_usage_per,omitempty"`
+}
+
+// LoadMetrics carries the host's physical load as observed by the cubelet.
+// It feeds the scheduler's physical-resource guards (memFilter / cpuFilter):
+// CpuUtilPercent is 0~100 averaged over the window between consecutive
+// heartbeats, and MemUsageMB is MemTotal - MemAvailable so reclaimable page
+// cache does not read as load. A nil Load section means "no fresh reading"
+// (first sample, counter reset, or read failure) — never zero load.
+type LoadMetrics struct {
+	CpuUtilPercent float64 `json:"cpu_util_percent"`
+	MemTotalMB     int64   `json:"mem_total_mb"`
+	MemAvailableMB int64   `json:"mem_available_mb"`
+	MemUsageMB     int64   `json:"mem_usage_mb"`
 }
 
 type Client struct {

@@ -250,16 +250,24 @@ type RedisConf struct {
 }
 
 type SchedulerConf struct {
-	Overhead                         *OverheadConf                `yaml:"overhead"`
-	NodeMaxMvmNum                    int64                        `yaml:"node_max_mvm_num"`
-	NodeMaxMvmNumReserveNumPercent   float64                      `yaml:"node_max_mvm_num_reserve_num_percent"`
-	NodeMaxMemReservedInMB           int64                        `yaml:"node_max_mem_reserved_in_mb"`
-	NodeMaxCpuUtil                   float64                      `yaml:"node_max_cpu_util"`
-	PreSelectNum                     int                          `yaml:"pre_select_num"`
-	PrioritySelectNum                int                          `yaml:"priority_select_num"`
-	LeastSelectName                  string                       `yaml:"least_select_name"`
-	MetricUpdateTimeout              time.Duration                `yaml:"metric_update_timeout"`
-	LocalMetricUpdateTimeout         time.Duration                `yaml:"local_metric_update_timeout"`
+	Overhead                       *OverheadConf `yaml:"overhead"`
+	NodeMaxMvmNum                  int64         `yaml:"node_max_mvm_num"`
+	NodeMaxMvmNumReserveNumPercent float64       `yaml:"node_max_mvm_num_reserve_num_percent"`
+	NodeMaxMemReservedInMB         int64         `yaml:"node_max_mem_reserved_in_mb"`
+	NodeMaxCpuUtil                 float64       `yaml:"node_max_cpu_util"`
+	PreSelectNum                   int           `yaml:"pre_select_num"`
+	PrioritySelectNum              int           `yaml:"priority_select_num"`
+	LeastSelectName                string        `yaml:"least_select_name"`
+	MetricUpdateTimeout            time.Duration `yaml:"metric_update_timeout"`
+	LocalMetricUpdateTimeout       time.Duration `yaml:"local_metric_update_timeout"`
+	// AllowMissingLoadMetrics keeps the pre-#1939 behavior where the
+	// physical-load guards silently pass when a node reports no fresh host
+	// load. Defaults to false: nodes without fresh load metrics fail closed
+	// (rejected) instead of being read as an idle zero load.
+	AllowMissingLoadMetrics bool `yaml:"allow_missing_load_metrics"`
+	// LoadMetricUpdateTimeout is how long a physical-load reading stays
+	// trusted for the scheduler guards. Zero defaults to 10 minutes.
+	LoadMetricUpdateTimeout          time.Duration                `yaml:"load_metric_update_timeout"`
 	Filter                           *SchedulerFilterConf         `yaml:"filter"`
 	Score                            *SchedulerScoreConf          `yaml:"score"`
 	PostScore                        *PostScoreConf               `yaml:"postscore"`
@@ -1262,6 +1270,10 @@ func preHandleScheduler(config *Config) error {
 
 	if config.Scheduler.LocalMetricUpdateTimeout == time.Duration(0) {
 		config.Scheduler.LocalMetricUpdateTimeout = time.Hour
+	}
+
+	if config.Scheduler.LoadMetricUpdateTimeout == time.Duration(0) {
+		config.Scheduler.LoadMetricUpdateTimeout = 10 * time.Minute
 	}
 	if config.Scheduler.MaxMvmCPU == "" {
 		config.Scheduler.maxCpu = resource.MustParse("100")
