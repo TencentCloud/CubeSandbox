@@ -15,6 +15,13 @@ function _M.sandbox_proxy(ins_id)
     return PREFIX .. ":" .. VERSION .. ":shared:sandbox:proxy:" .. ins_id
 end
 
+-- Caller-specified stable routing name -> sandbox_id pointer (issue #2005,
+-- written by CubeMaster). Resolved by sandbox_backend.lua when the id slot
+-- holds a name instead of a generated id.
+function _M.sandbox_name(name)
+    return PREFIX .. ":" .. VERSION .. ":shared:sandbox:name:" .. name
+end
+
 -- NodeID -> live HostIP Hash (written by CubeOps, read by CubeProxy).
 function _M.node_endpoint()
     return PREFIX .. ":" .. VERSION .. ":shared:node:endpoint"
