@@ -6,7 +6,7 @@ trap 'rm -f "$fixture/cert" "$fixture/key"; rmdir "$fixture"' EXIT
 openssl req -newkey rsa:2048 -nodes -x509 -days 1 -subj /CN=api.test \
   -addext 'subjectAltName=DNS:api.test,DNS:public.test,DNS:blocked.test,DNS:sub.api.test,DNS:notapi.test' \
   -keyout "$fixture/key" -out "$fixture/cert" 2>/dev/null
-docker run --rm -i --network none -v "$src:/src:ro" -v "$fixture:/fixture:ro" \
+docker run --rm -i --network none -e CUBE_EGRESS_DEBUG_DUMP=1 -v "$src:/src:ro" -v "$fixture:/fixture:ro" \
   --entrypoint sh openresty/openresty:alpine-fat <<'SCRIPT'
 set -eu
 mkdir -p /tmp/ngx/logs
@@ -39,6 +39,36 @@ expect "||{\"x\":\"$a:a&b\"}" "$(request api.test -H 'Content-Type: application/
 expect '||token=a%26b' "$(request api.test -H 'Transfer-Encoding: chunked' -d "token=$b")"
 pad=$(printf '%016370d' 0)
 expect "||token=${pad}a%26b" "$(request api.test -d "token=${pad}${b}")"
+# The same host serves public probes and CLI traffic. Only matched
+# requests suppress debug dumps and the sensitive fields in audit.
+decision() {
+    request api.test -D - -o /dev/null "$@" | tr -d '\r' | awk 'tolower($1)=="x-lab-decision:" {print $2}'
+}
+expect ordinary "$(decision -A public-agent -H 'X-Trace: ordinary-probe')"
+expect matched "$(decision -A private-agent -H "Authorization: Bearer $a" -H 'X-Trace: private-probe')"
+grep -q 'ordinary-probe' /tmp/test-debug.log
+grep -q 'ordinary-probe' /tmp/test-audit.jsonl
+grep -q '"user_agent":"public-agent"' /tmp/test-audit.jsonl
+grep -Fq '"user_agent":"[redacted]"' /tmp/test-audit.jsonl
+if grep -Eq 'private-probe|private-agent|Bearer first' /tmp/test-debug.log /tmp/test-audit.jsonl; then exit 1; fi
+expect ordinary "$(decision -H "X-Key: $a" -H 'Connection: X-Key')"
+expect matched "$(decision -H "Authorization: Bearer $a")"
+expect matched "$(decision -d "token=$b")"
+expect ordinary "$(decision -d "token=$a")"
+# A rewritten field has one 8192-byte budget, including Basic re-encoding.
+large=$(printf '%04096d' 0)
+put "$(echo "$first" | sed "s/first/$large/")"
+status() { request api.test -o /dev/null -w '%{http_code}' "$@"; }
+expect 431 "$(status -H "X-Key: x$a$a")"
+expect 431 "$(status -H "X-Key: $a${a}x")"
+expect 431 "$(status -u "u:$a$a")"
+expect 431 "$(status -u "u:$a$(printf '%02200d' 0)")"
+expect 200 "$(status -H "X-Key: $a$a")"
+expect 200 "$(status -H "X-Key: x$large$large")"
+put "$first,$second"
+head -c 131072 /dev/zero | tr '\000' p >/tmp/no-token
+expect ordinary "$(decision --data-binary @/tmp/no-token)"
+expect "$(md5sum /tmp/no-token | cut -d' ' -f1)" "$(endpoint=digest request api.test --data-binary @/tmp/no-token)"
 # The rewrite cap is not a host-wide upload cap. Compare the actual
 # upstream body in memory and on disk, including an unbound key.
 head -c 9437184 /dev/zero | tr '\000' x >/tmp/pad
@@ -52,9 +82,9 @@ for endpoint in digest memory; do
     for transfer in 'Transfer-Encoding:' 'Transfer-Encoding: chunked'; do
         expect "$(md5sum /tmp/plain | cut -d' ' -f1)" "$(request api.test -H "$transfer" -H 'Content-Type: application/json' --data-binary @/tmp/plain)"
         expect "$(md5sum /tmp/unbound | cut -d' ' -f1)" "$(request api.test -H "$transfer" --data-binary @/tmp/unbound)"
-        for input in /tmp/oversize /tmp/expand; do
-            expect 413 "$(request api.test -H "$transfer" --data-binary @"$input" -o /dev/null -w '%{http_code}')"
-        done
+        # Oversized inputs are never searched, even when a token is at the end.
+        expect "$(md5sum /tmp/oversize | cut -d' ' -f1)" "$(request api.test -H "$transfer" --data-binary @/tmp/oversize)"
+        expect 413 "$(status -H "$transfer" --data-binary @/tmp/expand)"
     done
 done
 # Three 72-byte placeholders become 146 + 35 + 35 bytes after JSON
@@ -79,9 +109,8 @@ check_boundary() {
     for endpoint in digest memory; do
         for transfer in 'Transfer-Encoding:' 'Transfer-Encoding: chunked'; do
             expect "$digest" "$(request api.test -H "$transfer" -H 'Content-Type: application/json' --data-binary @/tmp/boundary)"
-            for input in /tmp/original-over /tmp/expanded-over; do
-                expect 413 "$(request api.test -H "$transfer" -H 'Content-Type: application/json' --data-binary @"$input" -o /dev/null -w '%{http_code}')"
-            done
+            expect "$(md5sum /tmp/original-over | cut -d' ' -f1)" "$(request api.test -H "$transfer" -H 'Content-Type: application/json' --data-binary @/tmp/original-over)"
+            expect 413 "$(status -H "$transfer" -H 'Content-Type: application/json' --data-binary @/tmp/expanded-over)"
         done
     done
 }

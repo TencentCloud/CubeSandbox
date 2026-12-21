@@ -132,6 +132,10 @@ type destroyFixture struct {
 	readErr                   error
 	loseStoreAfterApply       bool
 	installed                 *cubebox.CubeNetworkConfig
+	pause                     *pausesnap.Record
+	pauseErr                  error
+	rejectNetwork             ec.ErrorCode
+	failRollback              bool
 }
 
 type capturedDestroyQueue struct {
@@ -186,7 +190,12 @@ func setupDestroyFixture(t *testing.T) *destroyFixture {
 		}
 		return f.specErr
 	})
-	p.ApplyFuncReturn(pausesnap.GetBySandbox, nil, pausesnap.ErrNotFound)
+	p.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
+		if f.pause != nil || f.pauseErr != nil {
+			return f.pause, f.pauseErr
+		}
+		return nil, pausesnap.ErrNotFound
+	})
 	p.ApplyFunc(pausesnap.TryDeletePausedWithRecord, func(context.Context, string, string, string, *pausesnap.Record) (bool, error) { return false, nil })
 	p.ApplyFunc(localcache.DeleteSandboxProxyMap, func(context.Context, string) error { f.order = append(f.order, "proxy-delete"); return f.proxyErr })
 	// Patching the function itself covers both the sync (sandbox) and async
@@ -215,6 +224,12 @@ func setupDestroyFixture(t *testing.T) *destroyFixture {
 		}
 		if f.nilReply {
 			return nil, nil
+		}
+		if f.rejectNetwork != 0 {
+			if f.failRollback {
+				f.specErr = errors.New("storage unavailable on rollback")
+			}
+			return &cubebox.UpdateCubeSandboxResponse{Ret: &ec.Ret{RetCode: f.rejectNetwork}}, nil
 		}
 		f.installed = req.CubeNetworkConfig
 		if f.loseStoreAfterApply {
@@ -246,6 +261,89 @@ func (f *destroyFixture) resetNetworkCase() {
 	*f = destroyFixture{patches: f.patches, spec: lifecycleSpec(), node: true}
 }
 
+func TestNetworkUpdateWithUnavailablePauseState(t *testing.T) {
+	if webhooktest.Isolated(t) {
+		return
+	}
+	f := setupDestroyFixture(t)
+	f.pauseErr = errors.New("pause storage unavailable")
+	f.spec.CubeNetworkConfig = credentialNetwork()
+	result := UpdateNetwork(context.Background(), networkFixture())
+	require.Equal(t, int(errorcode.ErrorCode_MasterUnavailable), result.Ret.RetCode)
+	require.Empty(t, f.order)
+	require.Len(t, f.spec.CubeNetworkConfig.Credentials, 1)
+}
+
+func TestCredentialRevocationOnPausedSandbox(t *testing.T) {
+	if webhooktest.Isolated(t) {
+		return
+	}
+	f := setupDestroyFixture(t)
+	for _, tc := range []struct {
+		name                        string
+		paused                      bool
+		code                        ec.ErrorCode
+		rollbackFailure, wasPending bool
+	}{
+		{name: "paused with stale route", paused: true},
+		{name: "node reports pause", code: ec.ErrorCode_Conflict},
+		{name: "node rejects input", code: ec.ErrorCode_InvalidParamFormat},
+		{name: "earlier pending state preserved", code: ec.ErrorCode_Conflict, wasPending: true},
+		{name: "rollback unavailable", code: ec.ErrorCode_Conflict, rollbackFailure: true},
+		{name: "partial apply possible", code: ec.ErrorCode_UpdateNetworkFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.resetNetworkCase()
+			events := lifecycleBuffer(t)
+			original := credentialNetwork()
+			f.spec.CubeNetworkConfig = original.DeepCopy()
+			f.spec.CredentialRevocationPending = tc.wasPending
+			if tc.paused {
+				f.pause = &pausesnap.Record{Status: pausesnap.StatusReady, NodeIP: "127.0.0.1"}
+			}
+			f.rejectNetwork = tc.code
+			f.failRollback = tc.rollbackFailure
+			result := UpdateNetwork(context.Background(), networkFixture())
+			require.Empty(t, events.Events())
+			require.Nil(t, f.installed)
+			if tc.paused {
+				require.Equal(t, int(errorcode.ErrorCode_Conflict), result.Ret.RetCode)
+				require.Empty(t, f.order)
+			} else if tc.rollbackFailure || tc.code == ec.ErrorCode_UpdateNetworkFailed {
+				if tc.rollbackFailure {
+					require.Equal(t, int(errorcode.ErrorCode_MasterUnavailable), result.Ret.RetCode)
+				} else {
+					require.Equal(t, int(tc.code), result.Ret.RetCode)
+				}
+				require.True(t, f.spec.CredentialRevocationPending)
+				require.Empty(t, f.spec.CubeNetworkConfig.Credentials)
+				return
+			} else {
+				require.Equal(t, int(tc.code), result.Ret.RetCode)
+				require.Equal(t, []string{"spec-get", "spec-put", "node-network", "spec-put"}, f.order)
+			}
+			// Check the actual resume payload before rotating by name.
+			ctx := context.Background()
+			restored := loadResumeSandboxSpec(ctx, "sb-destroy")
+			require.NotNil(t, restored)
+			require.Equal(t, tc.wasPending, restored.CredentialRevocationPending)
+			resume := &cubebox.RunCubeSandboxRequest{}
+			fillResumeRecreateFields(ctx, "sb-destroy", resume, restored)
+			require.Equal(t, mapCubeNetworkConfig(original), resume.CubeNetworkConfig)
+			f.pause = nil
+			f.rejectNetwork = 0
+			req := networkFixture()
+			req.CubeNetworkConfig = original.DeepCopy()
+			c := req.CubeNetworkConfig.Credentials[0]
+			c.Placeholder = ""
+			c.Secret = "rotated"
+			require.Equal(t, 200, UpdateNetwork(context.Background(), req).Ret.RetCode)
+			require.Equal(t, original.Credentials[0].Placeholder, f.installed.Credentials[0].Placeholder)
+			require.Equal(t, "rotated", f.installed.Credentials[0].Secret)
+		})
+	}
+}
+
 func TestCredentialRevocationAfterStorageFailure(t *testing.T) {
 	if webhooktest.Isolated(t) {
 		return
@@ -256,14 +354,17 @@ func TestCredentialRevocationAfterStorageFailure(t *testing.T) {
 			f.resetNetworkCase()
 			p := lifecycleBuffer(t)
 			f.spec.CubeNetworkConfig = &types.CubeNetworkConfig{Credentials: []*cubebox.AgentCredential{
-				{Name: "A", Placeholder: "first", Secret: "old-A"},
-				{Name: "B", Placeholder: "second", Secret: "old-B"},
+				{Name: "A", Placeholder: "cube_ph_" + strings.Repeat("a", 64), Secret: "old-A"},
+				{Name: "B", Placeholder: "cube_ph_" + strings.Repeat("b", 64), Secret: "old-B"},
 			}}
 			// A fresh request on each call simulates a reconnected SDK handle.
 			update := func(names ...string) int {
 				req := networkFixture()
+				if len(names) > 0 {
+					req.CubeNetworkConfig.Rules = credentialRules()
+				}
 				for _, name := range names {
-					req.CubeNetworkConfig.Credentials = append(req.CubeNetworkConfig.Credentials, &cubebox.AgentCredential{Name: name, Secret: "rotated-" + name})
+					req.CubeNetworkConfig.Credentials = append(req.CubeNetworkConfig.Credentials, &cubebox.AgentCredential{Name: name, Secret: "rotated-" + name, Header: true, AllowedHosts: []string{"api.test"}})
 				}
 				return UpdateNetwork(context.Background(), req).Ret.RetCode
 			}
@@ -294,7 +395,7 @@ func TestCredentialRevocationAfterStorageFailure(t *testing.T) {
 			require.Len(t, f.spec.CubeNetworkConfig.Credentials, len(remain))
 			require.Equal(t, int(errorcode.ErrorCode_MasterParamsError), update("A"))
 			if keepB {
-				require.Equal(t, "second", f.installed.Credentials[0].Placeholder)
+				require.Equal(t, "cube_ph_"+strings.Repeat("b", 64), f.installed.Credentials[0].Placeholder)
 				require.Equal(t, "rotated-B", f.spec.CubeNetworkConfig.Credentials[0].Secret)
 			} else {
 				// Losing the response after commit must not make a repeated full
@@ -320,7 +421,7 @@ func TestCredentialRevocationBeforeAcknowledgement(t *testing.T) {
 			p := lifecycleBuffer(t)
 			f.spec.CubeNetworkConfig = &types.CubeNetworkConfig{
 				AllowOut:    []string{"old.example"},
-				Credentials: []*cubebox.AgentCredential{{Name: "A", Placeholder: "first"}},
+				Credentials: []*cubebox.AgentCredential{{Name: "A", Placeholder: "cube_ph_" + strings.Repeat("a", 64)}},
 			}
 			failure := errors.New("unavailable")
 			switch fault {

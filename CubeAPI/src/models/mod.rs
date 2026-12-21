@@ -59,7 +59,8 @@ pub struct AgentCredential {
     pub secret: String,
     #[serde(alias = "allowedHosts")]
     pub allowed_hosts: Vec<String>,
-    #[serde(default = "InjectionLocation::both", alias = "injectionLocation")]
+    /// Omitting this field enables headers only. Body injection requires explicit opt-in.
+    #[serde(default = "InjectionLocation::headers_only", alias = "injectionLocation")]
     pub injection_location: InjectionLocation,
 }
 
@@ -79,10 +80,10 @@ pub struct InjectionLocation {
 }
 
 impl InjectionLocation {
-    fn both() -> Self {
+    fn headers_only() -> Self {
         Self {
             header: true,
-            body: true,
+            body: false,
         }
     }
 }

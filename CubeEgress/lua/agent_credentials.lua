@@ -1,7 +1,10 @@
 -- Session bindings are independent of network grants. Only run after an allow.
 local json = require 'cjson.safe'
 local M = {}
-local token = 'cube_ph_' .. string.rep('[0-9a-f]', 64)
+local prefix = 'cube_ph_'
+local token = prefix .. string.rep('[0-9a-f]', 64)
+local token_bytes = #prefix + 64
+local max_header = 8192
 local token_with_end = '(' .. token .. ')()'
 local max_body = 8 * 1024 * 1024
 local expansion_limit = {}
@@ -56,12 +59,15 @@ local function grants(list, host)
     return headers, bodies
 end
 
-local function substitute(value, secrets, escape, limit)
+local function substitute(value, secrets, escape, limit, decision)
+    if not value:find(prefix, 1, true) then return value end
     local delta = 0
     -- One pass: a secret that looks like another placeholder is still data.
     local updated = value:gsub(token_with_end, function(key, after)
         local real = secrets[key]
         if not real then return key end
+        -- Set before writing anything, including on a subsequent failure.
+        decision.agent_credentials = true
         local replacement = escape and escape(real) or real
         delta = delta + #replacement - #key
         -- A later match can shrink the unprocessed suffix. Only the bytes
@@ -69,109 +75,89 @@ local function substitute(value, secrets, escape, limit)
         if after - 1 + delta > limit then error(expansion_limit) end
         return replacement
     end)
-    -- Include the literal tail after the last match in the body budget.
-    if escape and #updated > limit then error(expansion_limit) end
+    -- The cap applies to a rewrite, never to an unrelated incoming field.
+    if updated ~= value and #updated > limit then error(expansion_limit) end
     return updated
 end
 
-local function header_value(name, value, secrets)
+local function header_value(name, value, secrets, decision)
     if name == 'authorization' then
         local prefix, encoded = value:match('^(%a+ +)(%S+)$')
         if prefix and prefix:lower():match('^basic ') then
             local raw = ngx.decode_base64(encoded)
             if not raw then return value end
-            local updated = substitute(raw, secrets, nil, 8192)
+            local updated = substitute(raw, secrets, nil, max_header, decision)
             if raw ~= updated then return prefix .. ngx.encode_base64(updated) end
             return value
         end
     end
-    return substitute(value, secrets, nil, 8192)
+    return substitute(value, secrets, nil, max_header, decision)
 end
 
 local function json_string(value)
     return assert(json.encode(value)):sub(2, -2)
 end
 
--- Reject an oversized original only when a binding for this host would
--- actually rewrite it. Unknown placeholders pass through untouched.
-local function check_oversized(data, secrets)
-    for key in data:gmatch(token) do
-        if secrets[key] then error(expansion_limit) end
-    end
-end
-
--- Nginx may spool the original body. Read it in blocks, retaining only a
--- potential split token between blocks. Keep substituted data out of temp files.
-local function replace_file(file, secrets, escape)
+-- The guest may upload a large dataset to the same host as an OAuth
+-- endpoint. Only materialize a spooled body after an authorized match.
+local function read_matching_file(file, secrets)
     local f = assert(io.open(file, 'rb'))
-    local chunks, tail, size, changed = {}, '', 0, false
     local function scan()
-        local oversized = assert(f:seek('end')) > max_body
+        local size = assert(f:seek('end'))
+        if size > max_body then return end
         assert(f:seek('set', 0))
+        local tail = ''
         while true do
-            local part, err = f:read(16384)
+            local block, err = f:read(64 * 1024)
             if err then error('body read failed') end
-            local data = tail .. (part or '')
-            local stop = part and math.max(0, #data - 71) or #data
-            -- Consume a complete 72-byte match crossing the cut atomically.
-            local i, j = data:find(token, math.max(1, stop - 70))
-            if i and i <= stop then stop = j end
-            local input = data:sub(1, stop)
-            tail = data:sub(stop + 1)
-            if oversized then
-                check_oversized(input, secrets)
-            else
-                local output = substitute(input, secrets, escape, max_body - size)
-                changed = changed or output ~= input
-                size = size + #output
-                chunks[#chunks+1] = output
+            if not block then return end
+            local data = tail .. block
+            if data:find(prefix, 1, true) then
+                for key in data:gmatch(token) do
+                    if secrets[key] then
+                        assert(f:seek('set', 0))
+                        local raw = assert(f:read(size))
+                        if #raw ~= size then error('short body read') end
+                        return raw
+                    end
+                end
             end
-            if not part then return end
+            -- Carry a possible split token, never the accumulated output.
+            tail = data:sub(1 - token_bytes)
         end
     end
-    local ok, err = pcall(scan)
+    local ok, data = pcall(scan)
     f:close()
-    if not ok then error(err) end
-    if changed then return table.concat(chunks) end
+    if not ok then error(data) end
+    return data
 end
 
-local function replace_body(secrets)
+local function replace_body(secrets, decision)
+    -- Oversized uploads are outside the opt-in rewrite window. Do not
+    -- force buffering on known lengths. Check the actual size for chunked.
+    if (tonumber(ngx.var.content_length) or 0) > max_body then return end
     local media = (ngx.var.content_type or ''):lower():match('^%s*([^;%s]+)')
     local form = media == 'application/x-www-form-urlencoded'
     if not form and media ~= 'application/json' and not (media and media:match('^application/[^;]+%+json$')) then return end
     if ngx.var.http_content_encoding and ngx.var.http_content_encoding ~= 'identity' then return end
     ngx.req.read_body()
-    local data = ngx.req.get_body_data()
     local file = ngx.req.get_body_file()
-    local escape = form and ngx.escape_uri or json_string
-    local updated
+    local data
     if file then
-        updated = replace_file(file, secrets, escape)
-    elseif data and data:find('cube_ph_', 1, true) then
-        if #data > max_body then return check_oversized(data, secrets) end
-        updated = substitute(data, secrets, escape, max_body)
+        data = read_matching_file(file, secrets)
+    else
+        data = ngx.req.get_body_data()
     end
-    if updated and updated ~= data then
+    if not data or #data > max_body then return end
+    local updated = substitute(data, secrets, form and ngx.escape_uri or json_string, max_body, decision)
+    if updated ~= data then
         ngx.req.set_body_data(updated)
         ngx.req.clear_header('Transfer-Encoding')
         ngx.req.set_header('Content-Length', tostring(#updated))
     end
 end
 
-function M.apply(list, d)
-    if d.scheme ~= 'https' or d.dst_port ~= 443 or not d.sni or not d.host
-        or d.host:lower() ~= d.sni:lower() then return end
-    local headers, bodies = grants(list, d.host:lower())
-    if not next(headers) and not next(bodies) then return end
-    d.agent_credentials = true
-    if next(bodies) then
-        local ok, err = pcall(replace_body, bodies)
-        if not ok then
-            if err == expansion_limit then return 413 end
-            error(err)
-        end
-    end
-    if not next(headers) then return end
+local function replace_headers(headers, decision)
     local all, err = ngx.req.get_headers(100, true)
     if err then return 431 end
     local skip = {}
@@ -187,12 +173,36 @@ function M.apply(list, d)
         if not (excluded[name] or skip[name] or name:match('^x%-forwarded%-') or name:match('^proxy%-')) then
             local changed, values = false, {}
             for i,old in ipairs(type(v)=='table' and v or {v}) do
-                values[i] = header_value(name, old, headers)
-                if #values[i] > 8192 then return 431 end
-                changed = changed or values[i] ~= old
+                values[i] = header_value(name, old, headers, decision)
+                if values[i] ~= old then
+                    -- Include the Basic scheme and base64 padding.
+                    if #values[i] > max_header then return 431 end
+                    changed = true
+                end
             end
             if changed then ngx.req.set_header(k, values) end
         end
+    end
+end
+
+function M.apply(list, d)
+    if d.scheme ~= 'https' or d.dst_port ~= 443 or not d.sni or not d.host
+        or d.host:lower() ~= d.sni:lower() then return end
+    local headers, bodies = grants(list, d.host:lower())
+    if next(bodies) then
+        local ok, err = pcall(replace_body, bodies, d)
+        if not ok then
+            if err == expansion_limit then return 413 end
+            error(err)
+        end
+    end
+    if next(headers) then
+        local ok, status = pcall(replace_headers, headers, d)
+        if not ok then
+            if status == expansion_limit then return 431 end
+            error(status)
+        end
+        return status
     end
 end
 

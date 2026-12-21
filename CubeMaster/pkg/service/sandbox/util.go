@@ -104,7 +104,17 @@ func checkParam(req *types.CreateCubeSandboxReq) error {
 		return ret.Err(errorcode.ErrorCode_MasterParamsError, "containers param is nil")
 	}
 
-	return validateCubeNetworkConfig(req.CubeNetworkConfig)
+	if err := validateCubeNetworkConfig(req.CubeNetworkConfig); err != nil {
+		return err
+	}
+	if cfg := req.CubeNetworkConfig; cfg != nil {
+		for _, c := range cfg.Credentials {
+			if c.Placeholder == "" || req.CreateTimeEnvVars[c.Name] != c.Placeholder {
+				return ret.Err(errorcode.ErrorCode_MasterParamsError, "credential must match its environment placeholder")
+			}
+		}
+	}
+	return nil
 }
 
 // validateCubeNetworkConfig runs the server-side egress policy checks shared by
@@ -116,6 +126,11 @@ func validateCubeNetworkConfig(cfg *types.CubeNetworkConfig) error {
 	}
 	if cfg.MaskRequestHost != nil {
 		if err := validateMaskRequestHost(*cfg.MaskRequestHost); err != nil {
+			return ret.Err(errorcode.ErrorCode_MasterParamsError, err.Error())
+		}
+	}
+	if len(cfg.Credentials) > 0 {
+		if err := validateAgentCredentials(cfg); err != nil {
 			return ret.Err(errorcode.ErrorCode_MasterParamsError, err.Error())
 		}
 	}

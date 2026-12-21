@@ -234,12 +234,12 @@ from cubesandbox import Sandbox
 
 def policy(token):
     return {"rules": {"api.github.com": [{"transform": {"credentials": {
-        "GH_TOKEN": {"value": token, "injection_location": {"header": True}}
+        "GH_TOKEN": token
     }}}]}}
 
 sb = Sandbox.create(allow_internet_access=False, envs={"LANG": "C"},
                     network=policy(os.environ["GH_TOKEN"]))
-sb.commands.run('curl -fsS -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/user')
+sb.commands.run("gh api user --jq .login")
 sb.update_network({**policy(os.environ["NEW_TOKEN"]), "allow_internet_access": False})
 ```
 
@@ -249,10 +249,31 @@ import { Sandbox } from "@cubesandbox/sdk";
 const sb = await Sandbox.create({
   allowInternetAccess: false, envs: { LANG: "C" },
   network: { rules: { "api.github.com": [{ transform: { credentials: {
-    GH_TOKEN: { value: process.env.GH_TOKEN!, injectionLocation: { header: true } }
+    GH_TOKEN: process.env.GH_TOKEN!
   } } }] } }
 });
 ```
+
+The example assumes the guest has the GitHub CLI installed. The CLI reads
+`GH_TOKEN` at startup. CubeEgress replaces its placeholder in the outgoing
+Authorization header. A public probe to the same host gets no token.
+The default leaves request bodies alone, including large JSON uploads.
+
+For an OAuth client that submits a refresh token in a form, opt in on
+that variable only. The client sends the placeholder in the form field.
+The proxy escapes the replacement and updates the body length.
+
+```python
+network = {"rules": {"auth.example.org": [{"transform": {"credentials": {
+    "REFRESH_TOKEN": {
+        "value": os.environ["REFRESH_TOKEN"],
+        "injection_location": {"body": True},
+    }
+}}}]}}
+```
+
+Use `injectionLocation: { body: true }` in TypeScript. Set both `header` and
+`body` to true only if the same variable is used in both locations.
 
 - The SDK expands this shortcut into one HTTPS port 443 allow rule and separate
   `network.credentials` bindings. To scope a credential independently, use
@@ -264,23 +285,27 @@ const sb = await Sandbox.create({
   `envs`. CubeMaster resolves existing bindings by variable name, even after reconnect. Network
   updates replace the full policy: keep the rules and credentials you still
   need; omit a binding to revoke it. New variables require a new sandbox.
-  A revoked name cannot be rebound to an old placeholder.
+  A revoked name cannot be rebound to an old placeholder. Resume a paused
+  sandbox before updating its policy. A rejected update preserves its prior
+  bindings. After an ambiguous failure, retry the full desired policy.
 - Fork copies the source's active bindings with their placeholders. Rotating
   a credential in the child does not change the source. Ordinary creation
   from a template or snapshot does not inherit these bindings. For new
   processes, a memory restore overrides a revoked placeholder with an empty
   value in envd. A filesystem-only restore omits it. Neither operation can
   change environment values already cached by a running process.
-- No placeholder means no injection. For an allowed but unauthorized host or
-  location the placeholder stays literal. Omitting the location (including
-  string shorthand) enables both headers and bodies. Explicit options enable
-  only the selected locations. Basic authorization is decoded and re-encoded;
-  routing and framing headers are excluded. Uncompressed JSON and URL-encoded
-  forms are escaped and re-sized. A body without a matching placeholder
-  passes through unchanged. For rewrites, both the original and rewritten
-  body must fit in 8 MiB or the proxy returns HTTP 413, including for chunked
-  uploads. Nginx buffers the request before forwarding. Local signing
-  protocols are not supported.
+- Omitted locations and string values enable headers only. Explicit locations
+  enable exactly the selected fields. Basic authorization is decoded and
+  re-encoded. A rewritten header value over 8192 bytes, including the Basic
+  prefix and encoding, returns HTTP 431. Routing and framing headers are excluded.
+- Body injection supports uncompressed JSON and URL-encoded forms. Inputs over
+  8 MiB pass through unchanged, including any literal placeholders. Use a
+  header for authentication on large uploads. If a replacement expands a
+  supported body beyond 8 MiB, the proxy returns HTTP 413. These rules apply
+  to fixed-length and chunked uploads. Nginx still buffers requests.
+- Unmatched requests retain their normal audit and debugging behavior. A
+  placeholder outside its authorized host or location stays literal. Protocols
+  that sign requests locally need a different authentication mechanism.
 - Upgrade the proxy and all control-plane components before use. As with
   static injection, real values travel in trusted policy storage, not in guest
   environment variables. This is not a vault. Use only trusted destinations:

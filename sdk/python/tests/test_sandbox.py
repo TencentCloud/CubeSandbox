@@ -595,10 +595,22 @@ class TestDomainFiltering:
 # ── network rules (L7 policy) ────────────────────────────────────────────────
 
 class TestNetworkRules:
+    def test_credential_body_requires_explicit_opt_in(self):
+        network = {"rules": {"api.example.org": [{"transform": {"credentials": {
+            "SHORT": "one", "OBJECT": {"value": "two"},
+            "FORM": {"value": "three", "injection_location": {"body": True}},
+        }}}]}}
+        with patch("requests.Session.post", return_value=mock_response(SANDBOX_DATA, 201)) as post:
+            Sandbox.create(config=make_config(), network=network)
+            short, obj, form = post.call_args.kwargs["json"]["network"]["credentials"]
+            assert short["injection_location"] == {"header": True}
+            assert obj["injection_location"] == {"header": True}
+            assert form["injection_location"] == {"body": True}
+
     def test_agent_credentials_are_scoped_to_one_create(self):
         def policy(value):
             return {"rules": {"api.example.org": [{"transform": {"credentials": {
-                "TOKEN": {"value": value, "injection_location": {"header": True}},
+                "TOKEN": value,
             }}}]}}
 
         with patch("requests.Session.post", return_value=mock_response(SANDBOX_DATA, 201)) as post:

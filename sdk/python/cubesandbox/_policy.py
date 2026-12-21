@@ -440,9 +440,9 @@ def _credential_policy(network: dict):
             raise ValueError("credential requires allowed_hosts")
         binding = {
             "name": name, "secret": spec["value"], "allowed_hosts": hosts,
+            # Send the default explicitly, including to older API servers.
+            "injection_location": spec.get("injection_location", {"header": True}),
         }
-        if "injection_location" in spec:
-            binding["injection_location"] = spec["injection_location"]
         bindings[name] = binding
 
     for name, spec in net.pop("credentials", {}).items():

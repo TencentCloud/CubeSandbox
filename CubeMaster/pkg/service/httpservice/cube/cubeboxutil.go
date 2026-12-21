@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -261,10 +260,6 @@ func applyTemplateImageSpec(imageSpecIn *types.ImageSpec, imageSpecOut *types.Im
 	}
 }
 
-// CubeAPI uses two simple UUIDs. A post-revocation snapshot can still
-// contain the value even though its network policy no longer names it.
-var credentialPlaceholder = regexp.MustCompile(`^cube_ph_[0-9a-f]{64}$`)
-
 // Snapshot environments are defaults, never authority to restore credentials.
 // For a memory restore, envd merges /init into its existing environment:
 // omitting a key would silently retain the captured placeholder. Explicit
@@ -279,7 +274,7 @@ func snapshotEnvironment(tpl *types.CreateCubeSandboxReq, restoreMemory bool) ma
 		}
 	}
 	for name, value := range env {
-		if credentialPlaceholder.MatchString(value) {
+		if sandbox.IsCredentialPlaceholder(value) {
 			clearPlaceholder(name)
 		}
 	}

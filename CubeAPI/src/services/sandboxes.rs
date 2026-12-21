@@ -5061,16 +5061,21 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(cfg.credentials[0].allowed_hosts, ["api.example.org"]);
-        assert!(cfg.credentials[0].header && cfg.credentials[0].body);
+        assert!(cfg.credentials[0].header && !cfg.credentials[0].body);
         assert!(!format!("{cfg:?}").contains("fixture-only"));
+        for (location, header, body) in [
+            (serde_json::json!({"header": true}), true, false),
+            (serde_json::json!({"body": true}), false, true),
+            (serde_json::json!({"header": true, "body": true}), true, true),
+        ] {
+            net.credentials[0].injection_location = serde_json::from_value(location).unwrap();
+            let binding = super::agent_credentials(Some(&net)).unwrap().remove(0);
+            assert_eq!((binding.header, binding.body), (header, body));
+        }
+        net.credentials[0].injection_location.header = false;
         net.credentials[0].injection_location.body = false;
-        assert!(
-            !build_cube_network_config(None, Some(&net))
-                .unwrap()
-                .unwrap()
-                .credentials[0]
-                .body
-        );
+        assert!(super::agent_credentials(Some(&net)).is_err());
+        net.credentials[0].injection_location.header = true;
         net.credentials[0].secret = "x".repeat(4097);
         assert!(build_cube_network_config(None, Some(&net)).is_err());
         net.credentials[0].secret = "x".repeat(4096);
@@ -6283,8 +6288,7 @@ mod tests {
         let network = serde_json::from_value(serde_json::json!({
             "rules": [{"name": "api", "match": {"host": "api.test"}, "action": {"allow": true}}],
             "credentials": [{"name": "GH_TOKEN",
-                "secret": "only-on-host", "allowed_hosts": ["api.test"],
-                "injection_location": {"header": true}}]
+                "secret": "only-on-host", "allowed_hosts": ["api.test"]}]
         }))
         .unwrap();
         let sandbox = service

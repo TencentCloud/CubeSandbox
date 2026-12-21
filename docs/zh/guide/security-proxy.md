@@ -206,12 +206,12 @@ from cubesandbox import Sandbox
 
 def policy(token):
     return {"rules": {"api.github.com": [{"transform": {"credentials": {
-        "GH_TOKEN": {"value": token, "injection_location": {"header": True}}
+        "GH_TOKEN": token
     }}}]}}
 
 sb = Sandbox.create(allow_internet_access=False, envs={"LANG": "C"},
                     network=policy(os.environ["GH_TOKEN"]))
-sb.commands.run('curl -fsS -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/user')
+sb.commands.run("gh api user --jq .login")
 sb.update_network({**policy(os.environ["NEW_TOKEN"]), "allow_internet_access": False})
 ```
 
@@ -221,10 +221,29 @@ import { Sandbox } from "@cubesandbox/sdk";
 const sb = await Sandbox.create({
   allowInternetAccess: false, envs: { LANG: "C" },
   network: { rules: { "api.github.com": [{ transform: { credentials: {
-    GH_TOKEN: { value: process.env.GH_TOKEN!, injectionLocation: { header: true } }
+    GH_TOKEN: process.env.GH_TOKEN!
   } } }] } }
 });
 ```
+
+上例假设沙箱已安装 GitHub CLI。CLI 启动时读取 `GH_TOKEN`，CubeEgress 只在出站请求的
+Authorization 头中替换占位符。同域的公开探测请求不会带上令牌。默认不处理请求体，
+上传大型 JSON 文件也不会触发正文扫描。
+
+如果 OAuth 客户端通过表单提交刷新令牌，可以只为这个变量开启正文注入。
+客户端在表单字段里发送占位符，代理按表单格式转义真实值并重算正文长度。
+
+```python
+network = {"rules": {"auth.example.org": [{"transform": {"credentials": {
+    "REFRESH_TOKEN": {
+        "value": os.environ["REFRESH_TOKEN"],
+        "injection_location": {"body": True},
+    }
+}}}]}}
+```
+
+TypeScript 使用 `injectionLocation: { body: true }`。只有同一个变量在请求头和正文里都要使用时，
+才将 `header` 和 `body` 同时设为 true。
 
 - SDK 将简写展开成一条 HTTPS 443 放行规则和独立的 `network.credentials` 绑定。
   要分开配置网络和凭据，使用有序 L7 规则与
@@ -233,16 +252,20 @@ const sb = await Sandbox.create({
   `*.example.org` 不含根域，`*` 允许向任意网络已放行且收到该占位符的 HTTPS 目标代填。
 - 同一域名可用多个变量区分账号，不要在 `envs` 中重复声明。服务端每次创建时生成新占位符，
   重连后可按变量名轮换。更新为全量替换：保留需要的规则和凭据，移除某个绑定即可单独撤销。
-  新增变量或恢复已撤销的变量需重新创建沙箱。
+  新增变量或恢复已撤销的变量需重新创建沙箱。暂停的沙箱应先恢复再更新网络策略。
+  节点明确拒绝时保留原绑定。如果无法确认节点是否已应用策略，请重试完整的目标策略。
 - 通过 fork 派生时，子沙箱会复制源沙箱当前有效的绑定和对应占位符，之后可独立轮换。
   直接从模板或快照创建沙箱不会继承这些绑定。恢复含内存的快照时，envd 会将已撤销的
   占位符覆盖为空值；仅恢复文件系统时会省略该变量。此行为只影响新启动的进程，
   无法修改已有进程缓存的环境变量。
-- 无占位符不注入；网络放行但域名或位置未授权时，原样透传占位符。直接传字符串或省略位置时，
-  默认启用头和正文；显式指定后只启用选中的位置。支持 Basic 解码和重新编码，排除路由和报文定界字段。
-  未压缩的 JSON 和 URL 编码表单会按格式转义并重算长度。没有匹配的占位符时原样透传。
-  需要改写时，原始或改写后的正文超过 8 MiB 均返回 HTTP 413，分块上传也适用。转发前由 Nginx 缓冲。
-  不支持在客户端用密钥计算签名的协议。
+- 直接传字符串或省略位置时只启用请求头。显式指定后只启用选中的位置。
+  代理支持 Basic 认证的解码和重新编码，排除路由和报文定界字段。
+  改写后的单个请求头值超过 8192 字节时返回 HTTP 431，Basic 前缀和编码也计入长度。
+- 正文注入支持未压缩的 JSON 和 URL 编码表单。原始正文超过 8 MiB 时直接透传，
+  其中的占位符也保持原样。大文件上传建议使用请求头认证。限额内的正文如果改写后
+  超过 8 MiB 则返回 HTTP 413。定长和分块请求遵守相同规则。Nginx 仍会缓冲请求。
+- 未命中凭据的请求保留正常审计和调试行为。域名或位置未授权时，原样透传占位符。
+  需要客户端本地签名的协议应使用其他认证方式。
 - 使用前先升级代理和全套控制面。与静态注入一样，真实值经过可信策略存储，不进入沙箱环境变量。
   此功能不提供密钥保险库；只授权可信服务，目标服务仍可在响应中回显凭据。最多 32 个绑定，
   每个密钥不超过 4096 字节。同一份策略不可同时配置静态注入。

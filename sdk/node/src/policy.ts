@@ -87,7 +87,11 @@ export interface Rule {
 }
 
 /** E2B per-host request transform entry. */
-export type Credential = { value: string; injectionLocation?: { header?: boolean; body?: boolean } };
+export type Credential = {
+  value: string;
+  /** Defaults to headers only. Set body explicitly for JSON or form fields. */
+  injectionLocation?: { header?: boolean; body?: boolean };
+};
 export type Credentials = Record<string, Credential & { allowedHosts: string[] }>;
 export interface E2BTransformEntry {
   transform: { headers: Record<string, string> } | { credentials: Record<string, string | Credential> };
@@ -297,7 +301,9 @@ export function credentialPolicy(net: { rules?: NetworkRules; credentials?: Cred
       throw new Error("Invalid credential specification");
     }
     names.add(name);
-    credentials.push({ name, secret: c.value, allowed_hosts: hosts, injection_location: c.injectionLocation });
+    // Send the default explicitly, including to older API servers.
+    const location = c.injectionLocation === undefined ? { header: true } : c.injectionLocation;
+    credentials.push({ name, secret: c.value, allowed_hosts: hosts, injection_location: location });
   }
   for (const [name, spec] of Object.entries(net.credentials ?? {})) bind(name, spec, spec.allowedHosts);
   let rules = net.rules;

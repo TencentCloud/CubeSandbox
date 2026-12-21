@@ -20,6 +20,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
@@ -197,6 +198,7 @@ func TestCredentialForkAndSnapshotIsolation(t *testing.T) {
 	require.NotSame(t, source.CubeNetworkConfig.Credentials[0], binding)
 	// Drive the real name-based network update using the derived spec.
 	registerKnownSandboxTestID(t)
+	patches.ApplyFuncReturn(pausesnap.GetBySandbox, nil, pausesnap.ErrNotFound)
 	patches.ApplyFunc(sandboxlock.WithLock, func(ctx context.Context, _ string, _ sandboxlock.Options, fn func(context.Context) error) error {
 		return fn(ctx)
 	})
@@ -309,7 +311,7 @@ func TestForkDoesNotReplayRevokedPlaceholders(t *testing.T) {
 	require.Empty(t, child.CubeNetworkConfig.Credentials)
 
 	// Partial revocation keeps the other binding and its live, rotated value.
-	active := &api.AgentCredential{Name: "OTHER", Placeholder: "cube_ph_" + strings.Repeat("b", 64), Secret: "old"}
+	active := &api.AgentCredential{Name: "OTHER", Placeholder: "cube_ph_" + strings.Repeat("b", 64), Secret: "old", AllowedHosts: []string{"api.test"}, Header: true}
 	snap.CubeNetworkConfig.Credentials = []*api.AgentCredential{revoked, active}
 	snap.CreateTimeEnvVars["OTHER"] = active.Placeholder
 	source.CubeNetworkConfig.Credentials = api.CloneCredentials([]*api.AgentCredential{active})

@@ -1764,6 +1764,7 @@ components:
             type: string
         injection_location:
           $ref: '#/components/schemas/InjectionLocation'
+          description: Omitting this field enables headers only. Body injection requires explicit opt-in.
         name:
           type: string
         secret:

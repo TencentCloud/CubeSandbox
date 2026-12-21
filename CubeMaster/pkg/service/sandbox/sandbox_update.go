@@ -17,11 +17,13 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/webhook"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	ec "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
 
 func Update(ctx context.Context, req *types.UpdateRequest) (rsp *types.Res) {
@@ -175,8 +177,19 @@ func UpdateNetwork(ctx context.Context, req *types.UpdateNetworkRequest) (rsp *t
 		// A client disconnect must not abandon the update between the node and
 		// sandboxspec, which would leave the two disagreeing until the next write.
 		ctx = context.WithoutCancel(ctx)
-		_, hostIP, source := resolveSandboxHostAuthoritative(ctx, req.SandboxID)
-		if source == hostSourceNone {
+		// A paused sandbox can still have a routable entry. Check the pause
+		// binding under the lifecycle lock before staging any removals.
+		paused, err := pausesnap.GetBySandbox(ctx, req.SandboxID)
+		if err != nil && !errors.Is(err, pausesnap.ErrNotFound) {
+			rsp.Ret = &types.Ret{RetCode: int(errorcode.ErrorCode_MasterUnavailable), RetMsg: "cannot verify sandbox pause state"}
+			return nil
+		}
+		if paused != nil {
+			rsp.Ret = &types.Ret{RetCode: int(errorcode.ErrorCode_Conflict), RetMsg: "cannot update network policy of a paused sandbox"}
+			return nil
+		}
+		hostIP := sandboxRouteAuthoritative(ctx, req.SandboxID).Host.IP
+		if hostIP == "" {
 			rsp.Ret.RetCode = int(errorcode.ErrorCode_NotFound)
 			rsp.Ret.RetMsg = "sandbox not found"
 			return nil
@@ -208,18 +221,21 @@ func updateSandboxNetworkOnNode(ctx context.Context, req *types.UpdateNetworkReq
 	if len(next.Credentials) > 0 && !restoreCredentialBindings(current, next) {
 		return &types.Ret{RetCode: int(errorcode.ErrorCode_MasterParamsError), RetMsg: "unknown credential environment variable"}
 	}
-	if current != nil && len(next.Credentials) < len(current.Credentials) {
-		// Persist the intersection using OLD values, hosts and rules. Never
-		// roll this back: an RPC error may mean the acknowledgement was lost.
+	removing := current != nil && len(next.Credentials) < len(current.Credentials)
+	if removing {
+		// Stage only removals. Keep the original spec (including an earlier
+		// pending flag) intact in case the node rejects this request.
+		pending := *spec
+		pending.CubeNetworkConfig = current.DeepCopy()
+		pending.CredentialRevocationPending = true
 		keep := make(map[string]bool, len(next.Credentials))
 		for _, c := range next.Credentials {
 			keep[c.Name] = true
 		}
-		current.Credentials = slices.DeleteFunc(current.Credentials, func(c *cubebox.AgentCredential) bool {
+		pending.CubeNetworkConfig.Credentials = slices.DeleteFunc(pending.CubeNetworkConfig.Credentials, func(c *cubebox.AgentCredential) bool {
 			return c == nil || !keep[c.Name]
 		})
-		spec.CredentialRevocationPending = true
-		if err := persistSandboxNetworkSpec(ctx, req.SandboxID, hostIP, spec); err != nil {
+		if err := persistSandboxNetworkSpec(ctx, req.SandboxID, hostIP, &pending); err != nil {
 			return &types.Ret{RetCode: int(errorcode.ErrorCode_MasterUnavailable), RetMsg: "could not record credential removal; retry the request"}
 		}
 	}
@@ -245,11 +261,19 @@ func updateSandboxNetworkOnNode(ctx context.Context, req *types.UpdateNetworkReq
 		RetMsg:  cubeRsp.GetRet().GetRetMsg(),
 	}
 	if result.RetCode != int(errorcode.ErrorCode_Success) {
+		// Only pre-apply rejections are definitive. UpdateNetworkFailed can
+		// follow a successful CubeEgress write, and a transport error can
+		// lose the acknowledgement. Neither may restore revoked access.
+		if removing && networkUpdateRejected(cubeRsp.GetRet().GetRetCode()) {
+			if err := persistSandboxNetworkSpec(ctx, req.SandboxID, hostIP, spec); err != nil {
+				return &types.Ret{RetCode: int(errorcode.ErrorCode_MasterUnavailable), RetMsg: "network update rejected but restoring the previous policy failed"}
+			}
+		}
 		return result
 	}
 	// If the last acknowledgement was lost, replay the RPC but don't rewrite
 	// an already committed empty binding set. Pending removals always need a save.
-	requirePersistence := spec.CredentialRevocationPending || len(next.Credentials) > 0
+	requirePersistence := removing || spec.CredentialRevocationPending || len(next.Credentials) > 0
 	if !legacy && (requirePersistence || !reflect.DeepEqual(current, next)) {
 		spec.CubeNetworkConfig = next
 		spec.CredentialRevocationPending = false
@@ -262,6 +286,15 @@ func updateSandboxNetworkOnNode(ctx context.Context, req *types.UpdateNetworkReq
 		lifecyclePublisher.PublishContext(ctx, webhook.TypeUpdated, req.SandboxID, "", fields)
 	}
 	return result
+}
+
+func networkUpdateRejected(code ec.ErrorCode) bool {
+	switch code {
+	case ec.ErrorCode_Conflict, ec.ErrorCode_InvalidParamFormat, ec.ErrorCode_PreConditionFailed:
+		return true
+	default:
+		return false
+	}
 }
 
 // The running guest cannot receive new environment variables on a policy PUT.
@@ -277,7 +310,7 @@ func restoreCredentialBindings(current, next *types.CubeNetworkConfig) bool {
 		}
 	}
 	for _, c := range next.Credentials {
-		if c == nil || byName[c.Name] == "" {
+		if c == nil || !IsCredentialPlaceholder(byName[c.Name]) {
 			return false
 		}
 		c.Placeholder = byName[c.Name]
