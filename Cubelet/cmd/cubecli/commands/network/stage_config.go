@@ -75,17 +75,26 @@ func stageNetworkConfig(c *cli.Context) error {
 		}
 		// Preserve node-local network settings verbatim. Never merge subfields
 		// with package defaults, even when deny_out is omitted or explicitly null.
-		for _, key := range []string{"global_egress_policy", "default_dns_servers", "operator_allow_out"} {
+		for _, key := range []string{"global_egress_policy", "default_dns_servers", "operator_allow_out", "dns_learn_server_ip_check_enabled"} {
 			if node, ok := installed.Common[key]; ok {
 				*mappingValue(common, key) = node
+			}
+		}
+		// Older releases had no DNS server IP check. A missing key must keep
+		// that legacy behaviour instead of picking up the new package default.
+		if _, ok := installed.Common["dns_learn_server_ip_check_enabled"]; !ok {
+			*mappingValue(common, "dns_learn_server_ip_check_enabled") = yaml.Node{
+				Kind:  yaml.ScalarNode,
+				Tag:   "!!bool",
+				Value: "false",
 			}
 		}
 	}
 
 	// Keep the package's sibling fields, ordering and comments. Decode with
 	// Cubelet's Config type and validate common.global_egress_policy,
-	// common.default_dns_servers, and common.operator_allow_out before
-	// replacing the staged file.
+	// common.default_dns_servers, common.operator_allow_out, and
+	// common.dns_learn_server_ip_check_enabled before replacing the staged file.
 	var buf bytes.Buffer
 	enc := yaml.NewEncoder(&buf)
 	enc.SetIndent(2)

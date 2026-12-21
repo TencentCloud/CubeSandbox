@@ -20,6 +20,12 @@ common:
   # Default search domains / options for guest resolv.conf (e.g. followNodeDns).
   default_dns_searches: []
   default_dns_options: []
+  # DNS learning requires the query to hit a static allow_out_v3 /56 row for
+  # the resolver (typically "<dns-ip>:53:udp"). Default true on fresh install.
+  # Cubelet hot-reloads this into the node-level dns_learn_ipchk map; existing
+  # and new sandboxes pick up the change immediately. Missing key is treated
+  # as false so upgrades from older releases keep the previous learning path.
+  dns_learn_server_ip_check_enabled: true
   # Node-local allowlist layered into every sandbox's allow_out_v3 policy.
   # Accepts IPv4 CIDRs (e.g. "10.200.0.0/24") and port-scoped IPv4 targets
   # ("<ip>[/32]:<port>:tcp|udp", "<ip>[/32]:icmp"). Preserves CubeEgress L7
