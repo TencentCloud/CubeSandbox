@@ -176,6 +176,28 @@ func TestIdleNodeRoutesRejectMissingNodeID(t *testing.T) {
 	}
 }
 
+const wakeParent = "00-0123456789abcdef0123456789abcdef-1234567890abcdef-01"
+
+func TestIdleWakeRequiresSampledParent(t *testing.T) {
+	rec, flush := installTestTracer(t)
+	for _, values := range [][]string{nil, {"invalid"}, {wakeParent, wakeParent}, {strings.TrimSuffix(wakeParent, "01") + "00"}} {
+		_, finish := traceIdleWake(t.Context(), http.Header{"Traceparent": values}, "s")
+		finish(http.StatusOK)
+	}
+	flush()
+	require.Empty(t, rec.snapshot())
+}
+
+func TestIdleWakeTraceFailure(t *testing.T) {
+	rec, flush := installTestTracer(t)
+	_, finish := traceIdleWake(t.Context(), http.Header{"Traceparent": {wakeParent}}, "s")
+	finish(http.StatusServiceUnavailable)
+	flush()
+	spans := rec.snapshot()
+	require.Len(t, spans, 1)
+	require.Equal(t, "Error", spans[0].Status().Code.String())
+}
+
 func TestIdleWakeTrafficHeaders(t *testing.T) {
 	r := miniredis.RunT(t)
 	pool := wrapredis.GetRedisConnPoolWrap("wake-test", &config.RedisConf{Nodes: r.Addr(), MaxRetry: 1, MaxActive: 4})
@@ -207,9 +229,22 @@ func TestIdleWakeTrafficHeaders(t *testing.T) {
 					req.Header.Set(k, v)
 				}
 			}
+			rec, flush := installTestTracer(t)
+			req.Header.Set("traceparent", wakeParent)
 			w := httptest.NewRecorder()
 			e.ServeHTTP(w, req)
 			require.Equal(t, tc.status, w.Code)
+			flush()
+			spans := rec.snapshot()
+			require.Len(t, spans, 1, "a running sandbox or rejected request must not start resume stages")
+			require.Equal(t, "POST /internal/v1/idle/wake", spans[0].Name())
+			require.Equal(t, "1234567890abcdef", spans[0].Parent().SpanID().String())
+			attrs := map[string]any{}
+			for _, kv := range spans[0].Attributes() {
+				attrs[string(kv.Key)] = kv.Value.AsInterface()
+			}
+			require.Equal(t, int64(tc.status), attrs["http.response.status_code"])
+			require.Equal(t, "s", attrs["cube.sandbox_id"])
 		})
 	}
 
@@ -283,9 +318,24 @@ func TestIdleWakeTrafficHeaders(t *testing.T) {
 		})
 
 		req := httptest.NewRequest(http.MethodPost, "/internal/v1/idle/wake", strings.NewReader(`{"sandbox_id":"`+sbID+`"}`))
+		rec, flush := installTestTracer(t)
+		req.Header.Set("traceparent", wakeParent)
 		w := httptest.NewRecorder()
 		e.ServeHTTP(w, req)
 		require.Equal(t, http.StatusOK, w.Code)
+		flush()
+		var wakeID, prepareParent string
+		for _, span := range rec.snapshot() {
+			switch span.Name() {
+			case "POST /internal/v1/idle/wake":
+				wakeID = span.SpanContext().SpanID().String()
+				require.Equal(t, "0123456789abcdef0123456789abcdef", span.SpanContext().TraceID().String())
+			case "cubemaster.sandbox.resume.prepare":
+				prepareParent = span.Parent().SpanID().String()
+			}
+		}
+		require.NotEmpty(t, wakeID)
+		require.Equal(t, wakeID, prepareParent)
 		_, err = pausesnap.GetBySandbox(t.Context(), sbID)
 		require.ErrorIs(t, err, pausesnap.ErrNotFound, "interrupted RESUMING binding must be finalized by Wake")
 	})
