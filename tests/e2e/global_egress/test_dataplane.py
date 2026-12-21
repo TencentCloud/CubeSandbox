@@ -445,6 +445,88 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
 PY""")
 
 
+def _udp_dns_a(sb, resolver: str, name: str = "dns.google") -> str:
+    """Resolve *name* at one resolver and return the first A record."""
+    labels = b"".join(bytes([len(part)]) + part.encode() for part in name.split(".")) + b"\x00"
+    result = _run_cmd(sb, f"""python3 - <<'PY'
+import socket, struct
+name = {labels!r}
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+    s.settimeout(2)
+    s.connect(("{resolver}", 53))
+    s.send(struct.pack("!6H", 42, 0x0100, 1, 0, 0, 0) + name + b"\\x00\\x01\\x00\\x01")
+    try:
+        response = s.recv(4096)
+    except socket.timeout:
+        print("timeout")
+        raise SystemExit
+ident, flags, questions, answers = struct.unpack("!4H", response[:8])
+assert ident == 42 and flags & 0x8000 and not flags & 15 and questions == 1 and answers > 0
+off = 12
+while response[off]:
+    off += 1 + response[off]
+off += 5
+for _ in range(answers):
+    if response[off] & 0xC0 == 0xC0:
+        off += 2
+    else:
+        while response[off]:
+            off += 1 + response[off]
+        off += 1
+    rtype, _, _, rdlen = struct.unpack("!HHIH", response[off:off+10])
+    off += 10
+    if rtype == 1 and rdlen == 4:
+        print(socket.inet_ntoa(response[off:off+4]))
+        break
+    off += rdlen
+else:
+    print("FAILED: no A record")
+PY""")
+    if result == "timeout" or result.startswith("FAILED:"):
+        pytest.fail(f"expected {name} A record from {resolver}, got {result!r}")
+    return str(ipaddress.IPv4Address(result))
+
+
+def _unauthorized_resolver(servers: list[str], sb) -> str:
+    override = os.environ.get("GLOBAL_EGRESS_UNAUTHORIZED_DNS", "").strip()
+    candidates = [override] if override else ["1.1.1.1", "8.8.8.8", "9.9.9.9"]
+    for resolver in candidates:
+        if resolver in servers:
+            continue
+        ipaddress.IPv4Address(resolver)
+        if _udp_dns(sb, resolver) == "resolved":
+            return resolver
+    pytest.skip(
+        "no unauthorized resolver answered dns.google; set GLOBAL_EGRESS_UNAUTHORIZED_DNS"
+    )
+
+
+def test_unauthorized_resolver_does_not_learn_when_ip_check_is_on(
+    default_dns, apply_policy, local_policy, sandboxes
+) -> None:
+    apply_policy()
+    control = sandboxes.create(allow_internet_access=True)
+    unauthorized = _unauthorized_resolver(default_dns, control)
+    policy = {"allow_out": ["dns.google", f"{unauthorized}/32"]}
+
+    local_policy.apply_dns_learn_check(True)
+    allowed = sandboxes.create(
+        allow_internet_access=False, network={"allow_out": ["dns.google"]}
+    )
+    authorized_ip = _resolve(allowed, default_dns, phase="platform DNS still learns with the switch on")
+    _assert_tcp_ok(allowed, authorized_ip, 443)
+
+    blocked = sandboxes.create(allow_internet_access=False, network=policy)
+    learned_ip = _udp_dns_a(blocked, unauthorized)
+    # /32 restores UDP/53, but the switch requires a static /56 to learn.
+    _assert_tcp_blocked(blocked, learned_ip, 443)
+
+    local_policy.apply_dns_learn_check(False)
+    learned = sandboxes.create(allow_internet_access=False, network=policy)
+    legacy_ip = _udp_dns_a(learned, unauthorized)
+    _assert_tcp_ok(learned, legacy_ip, 443)
+
+
 def test_offline_default_dns_gated_by_domain_rules_and_learning(
     default_dns, apply_policy, sandboxes
 ) -> None:

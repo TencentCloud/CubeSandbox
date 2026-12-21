@@ -35,6 +35,7 @@ def test_packaged_config_apply_and_restore(tmp_path, monkeypatch) -> None:
     applied = {"10.0.0.0/8"}
     reads = iter([set(), set(), applied, applied, set()])
     monkeypatch.setattr(local_config, "_active_deny", lambda: next(reads))
+    monkeypatch.setattr(local_config, "_active_dns_learn", lambda: True)
     monkeypatch.setattr(local_config.time, "sleep", lambda _: None)
     mgr = LocalGlobalEgressConfig(conf)
     original = mgr.snapshot()
@@ -95,9 +96,33 @@ def test_wait_reports_map_mismatch(tmp_path, monkeypatch) -> None:
         mgr.wait_for_policy(None)
 
 
+def test_patch_dns_learn_switch(tmp_path) -> None:
+    updated = patch_common_yaml(_SAMPLE_CONF, "dns_learn_server_ip_check_enabled", True)
+    assert yaml.safe_load(updated)["common"]["dns_learn_server_ip_check_enabled"] is True
+    updated = patch_common_yaml(updated, "dns_learn_server_ip_check_enabled", False)
+    assert yaml.safe_load(updated)["common"]["dns_learn_server_ip_check_enabled"] is False
+    assert local_config._expected_dns_learn({}) is False
+    assert local_config._expected_dns_learn({"dns_learn_server_ip_check_enabled": True}) is True
+
+
+def test_wait_reports_dns_learn_mismatch(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(local_config, "_active_dns_learn", lambda: False)
+    mgr = LocalGlobalEgressConfig(tmp_path / "conf.yaml", reload_timeout=0)
+    with pytest.raises(AssertionError, match="dns_learn_ipchk: expected True, got False"):
+        mgr.wait_for_dns_learn(True)
+
+
 def test_map_dump_errors_are_not_an_empty_map(monkeypatch) -> None:
     monkeypatch.setattr(local_config.subprocess, "check_output", lambda *_a, **_kw: (
         b'{"maps":{}, "errors":[{"map":"global_deny_out","error":"permission denied"}]}'
     ))
     with pytest.raises(RuntimeError, match="permission denied"):
         local_config._active_deny()
+
+
+def test_dns_learn_dump_errors_are_not_false(monkeypatch) -> None:
+    monkeypatch.setattr(local_config.subprocess, "check_output", lambda *_a, **_kw: (
+        b'{"maps":{}, "errors":[{"map":"dns_learn_ipchk","error":"permission denied"}]}'
+    ))
+    with pytest.raises(RuntimeError, match="permission denied"):
+        local_config._active_dns_learn()
