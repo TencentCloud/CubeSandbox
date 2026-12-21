@@ -72,6 +72,8 @@ If any number is red, click into **Nodes** to see which host is unhappy.
 
 To stop a sandbox, go to **Sandboxes**, find the row, and click the pause / kill button on the right.
 
+Clicking **Resume** in the list or on the detail page keeps the sandbox's configured idle timeout.
+
 ### 3.3 Log in (JWT authentication)
 
 The Dashboard uses **JWT-based authentication** (since v0.6.0, replacing the old `X-API-Key` scheme). On first visit you'll be redirected to the login page.

@@ -235,7 +235,6 @@ function mapNode(dto: ApiNodeView): ClusterNodeView {
 }
 
 const DEFAULT_RESUME_BODY: SandboxResumeRequest = {
-  timeout: 15,
   autoPause: false,
 };
 
