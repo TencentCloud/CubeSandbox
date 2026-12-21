@@ -85,6 +85,7 @@ use std::io::{self, Seek, SeekFrom, Write};
 use std::mem::size_of;
 use std::num::Wrapping;
 use std::ops::Deref;
+use std::os::unix::io::RawFd;
 use std::os::unix::net::UnixStream;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::AtomicBool;
@@ -2800,7 +2801,7 @@ impl Vm {
         &self,
         snapshot: &Snapshot,
         config: &SnapshotConfig,
-    ) -> std::result::Result<(libc::pid_t, std::os::unix::io::RawFd), MigratableError> {
+    ) -> std::result::Result<(libc::pid_t, RawFd, Option<Arc<AtomicBool>>), MigratableError> {
         let destination_url = &config.destination_url;
 
         info!(
@@ -2815,18 +2816,19 @@ impl Vm {
 
         // Step 1: build the fork plan while we still hold a snapshot
         // of the memory layout, then immediately drop the lock so the
-        // child does not inherit any held mutex.  The plan also carries
-        // whatever scratch the child's page scan needs, so that nothing
-        // after the fork has to allocate.  Built before any file is
-        // touched, so a plan that cannot be made leaves the snapshot
-        // directory as it was.
-        let plan = {
+        // child does not inherit any held mutex.  All range filtering
+        // (incremental / soft-dirty) runs here in the parent before
+        // forking, so the child only pwrites the resulting regions.
+        let (plan, soft_dirty_armed) = {
             let mm = self.memory_manager.lock().unwrap();
-            mm.prepare_fork_plan(
+            let plan = mm.prepare_fork_plan(
                 url_to_path(destination_url)?,
                 config.snapshot_type,
                 config.memory_vol_url.as_deref(),
-            )?
+            )?;
+            let armed =
+                (config.snapshot_type == SnapshotType::SoftDirty).then(|| mm.soft_dirty_armed());
+            (plan, armed)
         };
 
         // Step 2: write config.json + state.json synchronously.  These
@@ -2840,8 +2842,18 @@ impl Vm {
         // child only uses the plan's primitive fields.  Also returns
         // the parent's read end of the errno-report pipe, which the
         // caller must hand to `reap`.
-        crate::vm_fork::fork_and_dump(plan)
-            .map_err(|e| MigratableError::MigrateSend(anyhow!("VmFork: fork failed: {e}")))
+        let (pid, report_rd) = crate::vm_fork::fork_and_dump(plan)
+            .map_err(|e| MigratableError::MigrateSend(anyhow!("VmFork: fork failed: {e}")))?;
+
+        // Step 4: re-arm soft-dirty tracking in the parent while vCPUs are
+        // still paused.  The child already holds the point-in-time memory
+        // and the pre-computed delta regions, so clearing the parent's
+        // bit 55 anchors the next window right at the fork point.
+        if let Some(armed) = &soft_dirty_armed {
+            crate::memory_manager::rearm_soft_dirty(armed);
+        }
+
+        Ok((pid, report_rd, soft_dirty_armed))
     }
 
     #[cfg(feature = "guest_debug")]

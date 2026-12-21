@@ -44,9 +44,11 @@ use crate::vm_config::{
     DeviceConfig, DiskConfig, FsConfig, NetConfig, PmemConfig, UserDeviceConfig, VdpaConfig,
     VmConfig, VsockConfig,
 };
+use event_notifier::NotifyEvent;
 use micro_http::Body;
 use serde::{Deserialize, Serialize};
 use service::Error as VmmServiceError;
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use vm_migration::{MigratableError, SnapshotConfig};
@@ -380,8 +382,9 @@ pub enum ApiRequest {
     /// Add a vsock device to the VM.
     VmAddVsock(Arc<VsockConfig>),
 
-    /// Take a VM snapshot
-    VmSnapshot(Arc<SnapshotConfig>),
+    /// Take a VM snapshot. Passing `Some(tx)` enables VmFork and delivers the
+    /// terminal event on `tx`; `None` runs synchronously inline.
+    VmSnapshot(Arc<SnapshotConfig>, Option<Sender<NotifyEvent>>),
 
     /// Restore from a VM snapshot
     VmRestore(Arc<RestoreConfig>),
@@ -530,7 +533,10 @@ fn vm_action(action: VmAction) -> ApiResult<Option<Body>> {
         Resize(v) => ApiRequest::VmResize(v),
         ResizeZone(v) => ApiRequest::VmResizeZone(v),
         Restore(v) => ApiRequest::VmRestore(v),
-        Snapshot(v) => ApiRequest::VmSnapshot(v),
+        Snapshot(v) => {
+            let notifier = v.fork.then(|| std::sync::mpsc::channel().0);
+            ApiRequest::VmSnapshot(v, notifier)
+        }
         #[cfg(all(target_arch = "x86_64", feature = "guest_debug"))]
         Coredump(v) => ApiRequest::VmCoredump(v),
         ReceiveMigration(v) => ApiRequest::VmReceiveMigration(v),

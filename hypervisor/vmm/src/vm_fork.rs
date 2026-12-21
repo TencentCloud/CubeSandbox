@@ -9,15 +9,12 @@
 //! legacy synchronous snapshot path, so a snapshot directory produced by
 //! either path is interchangeable on restore.
 //!
-//! The child can produce that file two ways, one per [`SnapshotType`]:
-//! [`SnapshotType::Full`] writes every region into a fresh image, and
-//! [`SnapshotType::Incremental`] overlays just the copy-on-write anonymous
-//! pages onto an image that already exists.  Whether a snapshot forks and
-//! which memory image it produces are independent choices; the anonymous
-//! page classification itself lives in [`crate::pagemap_anon`] and is
-//! shared with the inline path.  [`SnapshotType::SoftDirty`] is not
-//! supported here: it has to re-arm soft-dirty tracking in the parent
-//! after the scan, which the child cannot do.
+//! The parent computes the exact list of `(host_addr, length, file_offset)`
+//! ranges to dump before `fork(2)` — every region for `Full`, CoW anonymous
+//! pages for `Incremental`, and `anon ∩ soft-dirty` pages for `SoftDirty` —
+//! so the forked child only opens the image, sizes it if needed, and
+//! `pwrite(2)`s those ranges.  All classification logic stays in the parent
+//! (`pagemap_anon` / `soft_dirty`), shared directly with the inline path.
 //!
 //! Constraints:
 //! - Guest RAM must be backed by `MAP_PRIVATE` mappings so that `fork(2)`
@@ -31,8 +28,7 @@
 //! - The child process MUST NOT take any Rust-level lock (including the
 //!   global stdio / log locks) or allocate.  Anything held by another
 //!   thread at fork time stays locked forever in the child.  This module
-//!   sticks to raw `libc` I/O in the child path, and any buffer the child
-//!   needs is allocated by the parent before forking.
+//!   sticks to raw `libc` I/O in the child path.
 
 use std::ffi::CString;
 use std::io;
@@ -42,9 +38,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use libc::{c_int, pid_t};
-use vm_migration::{SharedFlag, SnapshotType};
-
-use crate::pagemap_anon::{self, host_page_size, page_count, pagemap_scratch_len, AnonScanner};
+use vm_migration::SharedFlag;
 
 /// Final memory image filename.  Matches the legacy synchronous path so
 /// VmFork output is a drop-in replacement.
@@ -52,10 +46,7 @@ pub const FORK_MEMORY_FILENAME: &str = "memory-ranges";
 
 /// Exit code the forked child uses when it aborts because
 /// `plan.cancel` was raised (i.e. the operator called
-/// `vm.cancel-snapshot`).  Deliberately distinct from every
-/// [`crate::pagemap_anon::AnonScanError::exit_code`] value (30..=34) so the
-/// parent's reaper can tell "user cancelled" apart from "pagemap I/O
-/// failed" by inspecting only the exit status.
+/// `vm.cancel-snapshot`).
 pub const CANCEL_EXIT_CODE: i32 = 40;
 
 /// Exit code the forked child uses when its parent was already gone
@@ -94,12 +85,9 @@ pub struct ChildReport {
     /// Latency of every `pwrite(2)` that wrote at least one byte.
     pub writes: WriteStats,
     /// Wall time of each phase of the dump, in nanoseconds.  A phase the
-    /// child never reached (or that does not apply to the snapshot
-    /// type, e.g. `scan_ns` under a full dump) stays 0.
+    /// child never reached stays 0.
     pub open_ns: u64,
     pub truncate_ns: u64,
-    /// Anonymous page scan (`/proc/self/pagemap`), incremental only.
-    pub scan_ns: u64,
     pub fsync_ns: u64,
     /// From entering the dump to the report being sent.
     pub total_ns: u64,
@@ -225,12 +213,11 @@ impl ChildReport {
     /// Write latency plus per-phase timings, for the reaper's log.
     pub fn stats_summary(&self) -> String {
         format!(
-            "{}; phases: open {} us, truncate {} us, scan {} us, fsync {} us, \
+            "{}; phases: open {} us, truncate {} us, fsync {} us, \
              child total {} us",
             self.writes.summary(),
             self.open_ns / 1000,
             self.truncate_ns / 1000,
-            self.scan_ns / 1000,
             self.fsync_ns / 1000,
             self.total_ns / 1000,
         )
@@ -300,19 +287,20 @@ pub struct ForkRegion {
 /// can drop all locks before calling [`fork_and_dump`].
 #[derive(Clone, Debug)]
 pub struct VmForkPlan {
+    /// Exact guest RAM ranges the child must write.  Full snapshots carry
+    /// every region; incremental and soft-dirty snapshots carry only the
+    /// filtered ranges computed by the parent before `fork(2)`.
     pub regions: Vec<ForkRegion>,
+    /// Full guest RAM layout size in bytes, used to size or extend the
+    /// image even when `regions` is a sparse overlay subset.
     pub total_size: u64,
-    pub snapshot_type: SnapshotType,
+    /// When true, overlay `regions` onto an existing image without creating
+    /// or truncating it; when false, create/truncate a fresh image.
+    pub overlay: bool,
     /// Where the memory image goes, already resolved by
     /// `MemoryManager::prepare_fork_plan`: either `memory-ranges` inside
-    /// the snapshot directory or wherever `--memory-vol-url` put it.  That
-    /// choice is independent of `snapshot_type`.
+    /// the snapshot directory or wherever `--memory-vol-url` put it.
     pub memory_image: PathBuf,
-    /// Scratch for the child's anonymous page scan.  Allocated here, by
-    /// the parent, because the child cannot call the allocator.  Empty
-    /// under [`SnapshotType::Full`], which scans nothing.
-    pagemap_scratch: Vec<u8>,
-    page_flags: Vec<u8>,
     /// Cancel flag polled by the child between (and within) region
     /// writes.  Must be created via [`SharedFlag::new`] **before**
     /// `fork(2)` so parent and child observe the same MAP_SHARED page.
@@ -320,32 +308,19 @@ pub struct VmForkPlan {
 }
 
 impl VmForkPlan {
-    /// Assemble a plan and size whatever scratch the child will need.
-    /// The `cancel` flag is polled by the child between (and within)
-    /// region writes and must therefore be created before `fork(2)` --
-    /// same `MAP_SHARED` page for parent and child.
+    /// Assemble a plan from the pre-computed `regions` and full layout size.
     pub fn new(
         regions: Vec<ForkRegion>,
-        snapshot_type: SnapshotType,
+        total_size: u64,
+        overlay: bool,
         memory_image: PathBuf,
         cancel: Arc<SharedFlag>,
     ) -> Self {
-        let total_size = regions.iter().map(|r| r.length).sum();
-        // The child scans one region at a time, so the widest region
-        // bounds the scratch it needs.
-        let widest = if snapshot_type == SnapshotType::Incremental {
-            regions.iter().map(|r| r.length).max().unwrap_or(0)
-        } else {
-            0
-        };
-
         VmForkPlan {
             regions,
             total_size,
-            snapshot_type,
+            overlay,
             memory_image,
-            pagemap_scratch: vec![0u8; pagemap_scratch_len(widest)],
-            page_flags: vec![0u8; page_count(widest)],
             cancel,
         }
     }
@@ -360,16 +335,11 @@ impl VmForkPlan {
 ///   - The VM is paused, so no vCPU will mutate guest RAM concurrently.
 ///   - All `Mutex` / `RwLock` guards have been dropped on the calling
 ///     thread.
-///   - `plan.regions` reference live, anonymous `MAP_PRIVATE` mappings.
-pub fn fork_and_dump(mut plan: VmForkPlan) -> io::Result<(pid_t, RawFd)> {
+///   - `plan.regions` reference live, `MAP_PRIVATE` mappings.
+pub fn fork_and_dump(plan: VmForkPlan) -> io::Result<(pid_t, RawFd)> {
     // Pre-build C strings on the parent side so the child only does
     // async-signal-safe work after fork.
     let image = path_to_cstring(&plan.memory_image)?;
-    let target = if plan.snapshot_type == SnapshotType::Incremental {
-        ChildTarget::AnonOverlay { image }
-    } else {
-        ChildTarget::Full { image }
-    };
 
     // A tiny private channel for the child to hand its libc errno back
     // to the parent.  We use a pipe rather than stderr because stderr
@@ -447,7 +417,7 @@ pub fn fork_and_dump(mut plan: VmForkPlan) -> io::Result<(pid_t, RawFd)> {
     let dump_result = {
         // SAFETY: we are in the child of a successful fork(2) and hold no
         // Rust locks; child_dump only calls async-signal-safe libc.
-        unsafe { child_dump(&mut plan, &target, report_wr, &mut report) }
+        unsafe { child_dump(&plan, &image, report_wr, &mut report) }
     };
     report.total_ns = now_ns().saturating_sub(child_start);
     let code = match dump_result {
@@ -579,26 +549,14 @@ fn path_to_cstring(p: &Path) -> io::Result<CString> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
 }
 
-/// Destination paths, converted to C strings by the parent so the child
-/// never has to allocate.
-enum ChildTarget {
-    /// Write the whole image, in place.
-    Full {
-        image: CString,
-    },
-    AnonOverlay {
-        image: CString,
-    },
-}
-
 /// All work the child does after `fork`.  On failure returns the exit
 /// code the caller should pass to `_exit`; the parent surfaces it via
 /// [`reap`].
 ///
 /// SAFETY: must run only in the child of [`fork_and_dump`].
 unsafe fn child_dump(
-    plan: &mut VmForkPlan,
-    target: &ChildTarget,
+    plan: &VmForkPlan,
+    image: &CString,
     report_wr: c_int,
     report: &mut ChildReport,
 ) -> Result<(), i32> {
@@ -607,61 +565,40 @@ unsafe fn child_dump(
     // ioeventfds, virtio queue eventfds, etc.
     close_inherited_fds(report_wr);
 
-    match target {
-        ChildTarget::Full { image } => {
-            child_dump_full(plan, image, report)?;
-        }
-        ChildTarget::AnonOverlay { image } => child_dump_anon_overlay(plan, image, report)?,
-    }
-
-    Ok(())
-}
-
-/// Write every region into the image, in place.
-///
-/// SAFETY: must run only in the child of [`fork_and_dump`].
-unsafe fn child_dump_full(
-    plan: &VmForkPlan,
-    image: &CString,
-    report: &mut ChildReport,
-) -> Result<(), i32> {
-    // O_CLOEXEC, and O_TRUNC so a longer image already at this path
-    // cannot contribute stale tail bytes.
+    // Full mode opens with O_CREAT | O_TRUNC so a longer image already at
+    // this path cannot contribute stale tail bytes.  Overlay mode opens an
+    // existing image without truncating: every skipped page is asserted to
+    // already hold the right bytes in the base.
+    let open_flags = if plan.overlay {
+        libc::O_WRONLY | libc::O_CLOEXEC
+    } else {
+        libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC
+    };
     let t = now_ns();
-    let fd = libc::open(
-        image.as_ptr(),
-        libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
-        0o600,
-    );
+    let fd = libc::open(image.as_ptr(), open_flags, 0o600);
     report.open_ns = now_ns().saturating_sub(t);
     if fd < 0 {
         return Err(11);
     }
 
-    // Size the file up front so the pwrite()s below cannot leave it short
-    // of `total_size` when a trailing region is never written.  A block
-    // device already has its size and rejects ftruncate, so skip it
-    // there; fstat rather than trusting the caller, since this is the one
-    // place that can tell cheaply.
+    // Size a regular file to `total_size`: full mode always sets the exact
+    // length, overlay mode extends a shorter image (e.g. after ACPI memory
+    // hotplug) without ever shrinking it.  Leave block devices alone.
     let mut st: libc::stat = std::mem::zeroed();
     if libc::fstat(fd, &mut st) < 0 {
         libc::close(fd);
         return Err(12);
     }
+    let need_truncate = st.st_mode & libc::S_IFMT != libc::S_IFBLK
+        && (!plan.overlay || (st.st_size as u64) < plan.total_size);
     let t = now_ns();
-    if st.st_mode & libc::S_IFMT != libc::S_IFBLK
-        && libc::ftruncate(fd, plan.total_size as libc::off_t) < 0
-    {
+    if need_truncate && libc::ftruncate(fd, plan.total_size as libc::off_t) < 0 {
         libc::close(fd);
         return Err(12);
     }
     report.truncate_ns = now_ns().saturating_sub(t);
 
     for r in &plan.regions {
-        // Poll the shared cancel flag between region writes. The child
-        // cannot use any Rust-level synchronisation primitive, so it
-        // only touches the AtomicBool that lives on a MAP_SHARED page
-        // set up by the parent before fork(2).
         if plan.cancel.is_cancelled() {
             libc::close(fd);
             return Err(CANCEL_EXIT_CODE);
@@ -681,8 +618,7 @@ unsafe fn child_dump_full(
 
     // fsync(2) on a large memory image can block for seconds; check the
     // cancel flag one last time before entering it, since the syscall
-    // itself is uninterruptible from user space.  This closes the
-    // pwrite-loop-exit -> fsync window.
+    // itself is uninterruptible from user space.
     if plan.cancel.is_cancelled() {
         libc::close(fd);
         return Err(CANCEL_EXIT_CODE);
@@ -693,132 +629,6 @@ unsafe fn child_dump_full(
     if rc < 0 {
         libc::close(fd);
         return Err(15);
-    }
-    libc::close(fd);
-
-    Ok(())
-}
-
-/// Overlay only the guest's copy-on-write anonymous pages onto an image
-/// that already exists.
-///
-/// The scan happens here, in the child, rather than in the parent before
-/// the fork: by this point the parent has already resumed its vCPUs, so
-/// walking `/proc/self/pagemap` costs no guest downtime.  Our address
-/// space is a frozen copy of the parent's at fork time, which is exactly
-/// the point-in-time view the snapshot needs.  Pages the parent copies on
-/// write after we forked do not move us -- we keep seeing, and dumping,
-/// the originals.
-///
-/// SAFETY: must run only in the child of [`fork_and_dump`].
-unsafe fn child_dump_anon_overlay(
-    plan: &mut VmForkPlan,
-    image: &CString,
-    report: &mut ChildReport,
-) -> Result<(), i32> {
-    // No O_CREAT and no O_TRUNC: the image must already hold a full
-    // memory dump, since every page we skip is a page we are asserting
-    // the image already has right.  The parent checks this too before
-    // forking; doing it first here keeps the more likely failure ahead
-    // of the privilege check below.
-    let t = now_ns();
-    let fd = libc::open(image.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-    report.open_ns = now_ns().saturating_sub(t);
-    if fd < 0 {
-        return Err(21);
-    }
-
-    // Memory hot-plugged (ACPI) since the base image was taken makes the
-    // layout longer than the image.  Pages of the new range the guest
-    // never touched have no PTE, so the scan skips them, and the image
-    // would stay short of `total_size`: restore then fails mapping past
-    // EOF.  Extend a short regular file; the new tail reads as zeroes,
-    // which is exactly what an untouched anonymous page holds.  Never
-    // shrink, and leave a block device alone, as in child_dump_full.
-    let mut st: libc::stat = std::mem::zeroed();
-    if libc::fstat(fd, &mut st) < 0 {
-        libc::close(fd);
-        return Err(23);
-    }
-    let t = now_ns();
-    if st.st_mode & libc::S_IFMT != libc::S_IFBLK
-        && (st.st_size as u64) < plan.total_size
-        && libc::ftruncate(fd, plan.total_size as libc::off_t) < 0
-    {
-        libc::close(fd);
-        return Err(23);
-    }
-    report.truncate_ns = now_ns().saturating_sub(t);
-
-    let scanner = match AnonScanner::new() {
-        Ok(scanner) => scanner,
-        Err(e) => {
-            libc::close(fd);
-            return Err(e.exit_code());
-        }
-    };
-
-    // Borrow individual fields; we cannot destructure plan because we
-    // still need to reference plan.cancel below and destructuring would
-    // partially move the plan.
-    let cancel: &SharedFlag = &plan.cancel;
-    let regions: &[ForkRegion] = &plan.regions;
-    let pagemap_scratch: &mut [u8] = &mut plan.pagemap_scratch;
-    let page_flags: &mut [u8] = &mut plan.page_flags;
-
-    // Probed (and cached) by the parent when it sized the scratch, so
-    // this is a plain load here.
-    let page_size = host_page_size();
-
-    for r in regions.iter() {
-        if cancel.is_cancelled() {
-            libc::close(fd);
-            return Err(CANCEL_EXIT_CODE);
-        }
-        let pages = page_count(r.length);
-
-        let t = now_ns();
-        let scanned = scanner.scan(r.host_addr, r.length, pagemap_scratch, page_flags);
-        report.scan_ns += now_ns().saturating_sub(t);
-        if let Err(e) = scanned {
-            libc::close(fd);
-            return Err(e.exit_code());
-        }
-
-        let written = pagemap_anon::try_for_each_run(&page_flags[..pages], |start, count| {
-            let offset = start as u64 * page_size;
-            // The final page of a region may run past its end.
-            let length = (count as u64 * page_size).min(r.length - offset);
-            pwrite_all(
-                fd,
-                r.host_addr + offset,
-                length,
-                r.file_offset + offset,
-                cancel,
-                report,
-            )
-        });
-
-        if let Err(code) = written {
-            libc::close(fd);
-            return Err(code);
-        }
-    }
-
-    // fsync(2) on a large memory image can block for seconds; check the
-    // cancel flag one last time before entering it, since the syscall
-    // itself is uninterruptible from user space.  This closes the
-    // pwrite-loop-exit -> fsync window.
-    if cancel.is_cancelled() {
-        libc::close(fd);
-        return Err(CANCEL_EXIT_CODE);
-    }
-    let t = now_ns();
-    let rc = libc::fsync(fd);
-    report.fsync_ns = now_ns().saturating_sub(t);
-    if rc < 0 {
-        libc::close(fd);
-        return Err(22);
     }
     libc::close(fd);
 
@@ -1017,7 +827,8 @@ mod tests {
                 length: payload.len() as u64,
                 file_offset: 0,
             }],
-            SnapshotType::Full,
+            payload.len() as u64,
+            false,
             dir.join(FORK_MEMORY_FILENAME),
             test_cancel(),
         );
@@ -1089,7 +900,8 @@ mod tests {
                 length: payload.len() as u64,
                 file_offset: 0,
             }],
-            SnapshotType::Full,
+            payload.len() as u64,
+            false,
             image.clone(),
             test_cancel(),
         );
@@ -1166,7 +978,8 @@ mod tests {
                 length: payload.len() as u64,
                 file_offset: 0,
             }],
-            SnapshotType::Full,
+            payload.len() as u64,
+            false,
             dir.join(FORK_MEMORY_FILENAME),
             test_cancel(),
         );
@@ -1186,13 +999,13 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Incremental path: guest RAM is `MAP_PRIVATE` over a base image (as
-    /// after `fast_restore`), some pages get written, and the child
-    /// overlays only those onto the base.  Verifies both halves of the
-    /// contract: written pages reach the image, and untouched pages keep
+    /// Overlay path: the parent pre-computes the modified page ranges
+    /// (here via `get_anon_pages`) and hands only those `ForkRegion`s to
+    /// the child.  Written pages reach the image, and untouched pages keep
     /// the base's bytes rather than being rewritten or zeroed.
     #[test]
     fn fork_anon_overlay_writes_only_modified_pages() {
+        use crate::pagemap_anon::{coalesce_pages_to_ranges, get_anon_pages, host_page_size};
         use std::io::Write;
         use std::os::fd::AsRawFd;
 
@@ -1242,17 +1055,20 @@ mod tests {
             };
         }
 
-        let plan = VmForkPlan::new(
-            vec![ForkRegion {
-                gpa: 0,
-                host_addr: addr as u64,
-                length: len as u64,
-                file_offset: 0,
-            }],
-            SnapshotType::Incremental,
-            image_path.clone(),
-            test_cancel(),
-        );
+        // Parent computes the exact dirty regions before forking.
+        let anon = get_anon_pages(addr as u64, len as u64).expect("scan anon");
+        let (ranges, _) = coalesce_pages_to_ranges(0, &anon, page as u64);
+        let regions: Vec<ForkRegion> = ranges
+            .into_iter()
+            .map(|r| ForkRegion {
+                gpa: r.gpa,
+                host_addr: addr as u64 + r.gpa,
+                length: r.length,
+                file_offset: r.gpa,
+            })
+            .collect();
+
+        let plan = VmForkPlan::new(regions, len as u64, true, image_path.clone(), test_cancel());
 
         let (pid, report_rd) = fork_and_dump(plan).expect("fork");
         let status = reap(pid, report_rd).expect("reap");
@@ -1283,13 +1099,35 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Overlay must grow a shorter base image up to `total_size` (e.g.
+    /// after ACPI memory hotplug) even when `regions` is empty or sparse.
+    #[test]
+    fn fork_overlay_grows_short_image_to_total_size() {
+        let dir = tempdir();
+        let image_path = dir.join(FORK_MEMORY_FILENAME);
+        fs::write(&image_path, vec![0xaa; 4096]).expect("write short base");
+
+        let plan = VmForkPlan::new(Vec::new(), 8192, true, image_path.clone(), test_cancel());
+
+        let (pid, report_rd) = fork_and_dump(plan).expect("fork");
+        let status = reap(pid, report_rd).expect("reap");
+        assert_eq!(status.exit_code, 0, "child exit code");
+
+        let got = fs::read(&image_path).expect("read extended image");
+        assert_eq!(got.len(), 8192);
+        assert!(got[..4096].iter().all(|&b| b == 0xaa));
+        assert!(got[4096..].iter().all(|&b| b == 0));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// An overlay must refuse to invent an image: skipping a page means
     /// asserting the image already has it right, which is meaningless if
     /// the image does not exist.
     #[test]
     fn fork_anon_overlay_fails_without_an_existing_image() {
         let dir = tempdir();
-        let payload = vec![0u8; host_page_size() as usize];
+        let payload = vec![0u8; 4096];
         let plan = VmForkPlan::new(
             vec![ForkRegion {
                 gpa: 0,
@@ -1297,14 +1135,15 @@ mod tests {
                 length: payload.len() as u64,
                 file_offset: 0,
             }],
-            SnapshotType::Incremental,
+            payload.len() as u64,
+            true,
             dir.join("does-not-exist"),
             test_cancel(),
         );
 
         let (pid, report_rd) = fork_and_dump(plan).expect("fork");
         let status = reap(pid, report_rd).expect("reap");
-        assert_eq!(status.exit_code, 21, "child should fail to open");
+        assert_eq!(status.exit_code, 11, "child should fail to open");
         // A libc open() failure must have reported its errno through
         // the pipe; ENOENT is the expected value, but any non-zero
         // errno proves the channel is wired end-to-end.
@@ -1312,47 +1151,6 @@ mod tests {
         assert_eq!(status.child.written, 0, "open failure writes nothing");
 
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// `Full` scans nothing, so it must not carry scan scratch; an
-    /// overlay must size its scratch off the widest region, since the
-    /// child scans one region at a time and cannot grow a buffer.
-    #[test]
-    fn scratch_is_sized_for_the_widest_region() {
-        let regions = vec![
-            ForkRegion {
-                gpa: 0,
-                host_addr: 0,
-                length: host_page_size() * 2,
-                file_offset: 0,
-            },
-            ForkRegion {
-                gpa: host_page_size() * 2,
-                host_addr: 0,
-                length: host_page_size() * 9,
-                file_offset: host_page_size() * 2,
-            },
-        ];
-
-        let full = VmForkPlan::new(
-            regions.clone(),
-            SnapshotType::Full,
-            PathBuf::from("/tmp/memory-ranges"),
-            test_cancel(),
-        );
-        assert_eq!(full.total_size, host_page_size() * 11);
-        assert!(full.pagemap_scratch.is_empty());
-        assert!(full.page_flags.is_empty());
-
-        let overlay = VmForkPlan::new(
-            regions,
-            SnapshotType::Incremental,
-            PathBuf::from("/tmp/memory-ranges"),
-            test_cancel(),
-        );
-        assert_eq!(overlay.total_size, host_page_size() * 11);
-        assert_eq!(overlay.page_flags.len(), 9);
-        assert_eq!(overlay.pagemap_scratch.len(), 9 * 8);
     }
 
     #[test]
@@ -1373,7 +1171,8 @@ mod tests {
                 length: payload.len() as u64,
                 file_offset: 0,
             }],
-            SnapshotType::Full,
+            payload.len() as u64,
+            false,
             image,
             test_cancel(),
         );
@@ -1420,7 +1219,8 @@ mod tests {
                 length: payload.len() as u64,
                 file_offset: 0,
             }],
-            SnapshotType::Full,
+            payload.len() as u64,
+            false,
             image,
             test_cancel(),
         );

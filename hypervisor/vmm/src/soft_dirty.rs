@@ -831,4 +831,203 @@ mod tests {
         assert_eq!(stats.dirty_pages, 2);
         assert_eq!(stats.saved_bytes, 2 * page_size);
     }
+
+    /// End-to-end soft-dirty VmFork cycle:
+    ///   - Round 1 (unarmed): parent computes full anon overlay, forks child,
+    ///     arms soft-dirty via `rearm_soft_dirty`.
+    ///   - Round 2 (armed): guest dirties page 3; parent computes
+    ///     `anon ∩ soft-dirty` (only page 3), forks child, re-arms right after
+    ///     fork, then mutates page 6 *before* reaping the child (simulating
+    ///     post-resume guest writes during the fork dump).
+    ///   - Round 3 (armed): parent computes `anon ∩ soft-dirty` (only page 6),
+    ///     forks child, reaps, and verifies every page in the overlaid image.
+    #[test]
+    fn test_soft_dirty_fork_delta_cycle() {
+        use crate::memory_manager::rearm_soft_dirty;
+        use crate::vm_fork::{fork_and_dump, reap, ForkRegion, VmForkPlan, FORK_MEMORY_FILENAME};
+        use std::os::fd::AsRawFd;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use vm_migration::SharedFlag;
+
+        let _guard = CLEAR_REFS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !probe_soft_dirty_support() {
+            eprintln!(
+                "kernel has no soft-dirty support (CONFIG_MEM_SOFT_DIRTY=n); skipping \
+                 test_soft_dirty_fork_delta_cycle"
+            );
+            return;
+        }
+
+        let page = host_page_size() as usize;
+        let pages = 8usize;
+        let len = page * pages;
+
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "vmfork-softdirty-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let image_path = dir.join(FORK_MEMORY_FILENAME);
+
+        let mut base = Vec::with_capacity(len);
+        for p in 0..pages {
+            base.extend(std::iter::repeat(p as u8).take(page));
+        }
+        std::fs::write(&image_path, &base).unwrap();
+
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .open(&image_path)
+            .unwrap();
+        // SAFETY: private read/write mapping of an existing len-byte file.
+        let addr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE,
+                f.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(addr, libc::MAP_FAILED, "mmap failed");
+
+        let write_page = |p: usize, byte: u8| {
+            // SAFETY: p < pages, mapping is PROT_WRITE of length `pages * page`.
+            unsafe {
+                libc::memset(
+                    (addr as *mut u8).add(p * page) as *mut libc::c_void,
+                    byte as i32,
+                    page,
+                );
+            }
+        };
+
+        let build_regions = |bitmap: &[bool]| -> Vec<ForkRegion> {
+            let (ranges, _) = coalesce_pages_to_ranges(0, bitmap, page as u64);
+            ranges
+                .into_iter()
+                .map(|r| ForkRegion {
+                    gpa: r.gpa,
+                    host_addr: addr as u64 + r.gpa,
+                    length: r.length,
+                    file_offset: r.gpa,
+                })
+                .collect()
+        };
+
+        let armed = AtomicBool::new(false);
+        let cancel = Arc::new(SharedFlag::new().unwrap());
+
+        // Round 1 (unarmed): dirty page 1, write full anon overlay, then arm.
+        write_page(1, 0x11);
+        let r1_bitmap = get_anon_pages(addr as u64, len as u64).unwrap();
+        let r1_regions = build_regions(&r1_bitmap);
+        assert_eq!(r1_regions.len(), 1);
+        assert_eq!(r1_regions[0].gpa, page as u64);
+        let plan1 = VmForkPlan::new(
+            r1_regions,
+            len as u64,
+            true,
+            image_path.clone(),
+            cancel.clone(),
+        );
+        let (pid1, rd1) = fork_and_dump(plan1).unwrap();
+        rearm_soft_dirty(&armed);
+        assert!(armed.load(Ordering::Acquire), "tracker should now be armed");
+        let st1 = reap(pid1, rd1).unwrap();
+        assert_eq!(st1.exit_code, 0);
+        assert_eq!(st1.child.written, page as u64);
+
+        // Round 2 (armed): dirty page 3, compute anon ∩ soft-dirty (only page 3),
+        // fork, re-arm, then immediately dirty page 6 in the parent before the
+        // child is reaped.
+        write_page(3, 0x33);
+        let anon2 = get_anon_pages(addr as u64, len as u64).unwrap();
+        let dirty2 = get_soft_dirty_pages(addr as u64, len as u64).unwrap();
+        let r2_bitmap: Vec<bool> = anon2
+            .iter()
+            .zip(dirty2.iter())
+            .map(|(&a, &d)| a && d)
+            .collect();
+        let r2_regions = build_regions(&r2_bitmap);
+        assert_eq!(
+            r2_regions.len(),
+            1,
+            "only page 3 should be in round 2 delta"
+        );
+        assert_eq!(r2_regions[0].gpa, (3 * page) as u64);
+        let plan2 = VmForkPlan::new(
+            r2_regions,
+            len as u64,
+            true,
+            image_path.clone(),
+            cancel.clone(),
+        );
+        let (pid2, rd2) = fork_and_dump(plan2).unwrap();
+        rearm_soft_dirty(&armed);
+        // Simulate guest resuming and mutating page 6 while round 2 child dumps.
+        write_page(6, 0x66);
+        let st2 = reap(pid2, rd2).unwrap();
+        assert_eq!(st2.exit_code, 0);
+        assert_eq!(st2.child.written, page as u64);
+
+        let after_r2 = std::fs::read(&image_path).unwrap();
+        assert!(after_r2[page..2 * page].iter().all(|&b| b == 0x11));
+        assert!(after_r2[3 * page..4 * page].iter().all(|&b| b == 0x33));
+        assert!(
+            after_r2[6 * page..7 * page].iter().all(|&b| b == 6),
+            "post-fork parent write to page 6 must not leak into round 2 image"
+        );
+
+        // Round 3 (armed): only page 6 (written after round 2's rearm) must show up.
+        let anon3 = get_anon_pages(addr as u64, len as u64).unwrap();
+        let dirty3 = get_soft_dirty_pages(addr as u64, len as u64).unwrap();
+        let r3_bitmap: Vec<bool> = anon3
+            .iter()
+            .zip(dirty3.iter())
+            .map(|(&a, &d)| a && d)
+            .collect();
+        let r3_regions = build_regions(&r3_bitmap);
+        assert_eq!(
+            r3_regions.len(),
+            1,
+            "only page 6 should be in round 3 delta"
+        );
+        assert_eq!(r3_regions[0].gpa, (6 * page) as u64);
+        let plan3 = VmForkPlan::new(r3_regions, len as u64, true, image_path.clone(), cancel);
+        let (pid3, rd3) = fork_and_dump(plan3).unwrap();
+        rearm_soft_dirty(&armed);
+        let st3 = reap(pid3, rd3).unwrap();
+        assert_eq!(st3.exit_code, 0);
+        assert_eq!(st3.child.written, page as u64);
+
+        // SAFETY: addr came from mmap above with length len.
+        unsafe { libc::munmap(addr, len) };
+
+        let final_img = std::fs::read(&image_path).unwrap();
+        assert_eq!(final_img.len(), len);
+        for p in 0..pages {
+            let expected = match p {
+                1 => 0x11,
+                3 => 0x33,
+                6 => 0x66,
+                _ => p as u8,
+            };
+            assert!(
+                final_img[p * page..(p + 1) * page]
+                    .iter()
+                    .all(|&b| b == expected),
+                "page {p} should be {expected:#x}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
