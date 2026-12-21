@@ -328,6 +328,20 @@ impl SandBox {
                 );
             }
         }
+        if let Some(sock) = self.conf.snapshot_memory_prefetch_sock.as_deref() {
+            if self.conf.snapshot_memory_vol_url.is_none() {
+                return Err(format!(
+                    "{} needs {}",
+                    config::ANNO_SNAPSHOT_MEMORY_PREFETCH_SOCK,
+                    config::ANNO_SNAPSHOT_MEMORY_VOL_URL
+                ));
+            }
+            infof!(
+                self.log,
+                "the modified pages of this VM are written into memory before it starts by the process on {}",
+                sock
+            );
+        }
         let mut vm_dir = PathBuf::from(utils::VM_PATH);
         vm_dir.push(self.id.clone());
         stdfs::create_dir_all(vm_dir).map_err(|e| format!("Mkdir vm run dir failed:{}", e))?;
@@ -1212,6 +1226,7 @@ impl SandBox {
             pmem: Some(pmems_cfg),
             vsock: Some(vsock),
             memory_vol_url,
+            memory_prefetch_sock: self.conf.snapshot_memory_prefetch_sock.clone(),
             ivshmem: if enable_ivshmem {
                 Some(Self::default_ivshmem_config(&self.id)?)
             } else {
@@ -1272,6 +1287,10 @@ impl SandBox {
         base.disks = caller.disks;
         base.prefault = caller.prefault;
         base.dirty_log = caller.dirty_log;
+        // Like memory_vol_url, the socket belongs to the snapshot being
+        // restored: the caller names the process it started for this
+        // rollback, and a raw snapshot has none.
+        base.memory_prefetch_sock = caller.memory_prefetch_sock;
         base.net = caller.net.or(base.net);
         base.fs = caller.fs.or(base.fs);
         base.pmem = caller.pmem.or(base.pmem);
@@ -4026,6 +4045,36 @@ mod tests {
                 .unwrap_err()
                 .contains("disks id must be disk-"));
         }
+    }
+
+    #[test]
+    fn rollback_merge_takes_the_prefetch_socket_from_the_caller() {
+        // The socket belongs to the snapshot being restored: the caller names
+        // the process it started for this rollback, and a raw snapshot has none.
+        // What the live config still carries from an earlier restore is never
+        // used, or the VM would wait for a process that is not there.
+        let mut sb = host_device_sandbox();
+        sb.conf.snapshot_memory_prefetch_sock =
+            Some("/data/cubelet/cubeiaa-fill/old/snap.sock".into());
+        let restore = |sock: Option<&str>| RestoreConfig {
+            source_url: "file:///snap".into(),
+            disks: Some(vec![rollback_disk("disk-0", "/dev/gen1")]),
+            memory_prefetch_sock: sock.map(str::to_string),
+            ..Default::default()
+        };
+
+        let compressed = sb
+            .merge_rollback_restore_config(restore(Some(
+                "/data/cubelet/cubeiaa-fill/new/snap.sock",
+            )))
+            .unwrap();
+        assert_eq!(
+            compressed.memory_prefetch_sock.as_deref(),
+            Some("/data/cubelet/cubeiaa-fill/new/snap.sock")
+        );
+
+        let raw = sb.merge_rollback_restore_config(restore(None)).unwrap();
+        assert!(raw.memory_prefetch_sock.is_none());
     }
 
     #[tokio::test]

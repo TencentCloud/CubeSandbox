@@ -219,7 +219,7 @@ func TestMemoryDevicePrefetchAndFailure(t *testing.T) {
 		constants.MasterAnnotationRuntimeSnapshotID: "snap-test",
 		constants.MasterAnnotationStorageBackend:    cow.BackendCubestor,
 	})
-	url, abort, err := l.prefetchRestoreMemoryVolURL(t.Context(), opts)
+	url, abort, _, err := l.prefetchRestoreMemoryVolURL(t.Context(), opts)
 	require.NoError(t, err)
 	require.NotEmpty(t, url)
 	require.NotNil(t, abort)

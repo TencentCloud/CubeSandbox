@@ -78,6 +78,7 @@ pub mod device_tree;
 #[cfg(feature = "guest_debug")]
 mod gdb;
 pub mod interrupt;
+pub mod memory_compression;
 pub mod memory_manager;
 pub mod migration;
 pub mod pagemap_anon;
@@ -857,6 +858,7 @@ impl Vmm {
             self.sandbox_id.clone(),
             self.vcpu_started.clone(),
             restore_cfg.memory_vol_url.as_deref(),
+            restore_cfg.memory_prefetch_sock.as_deref(),
             self.guest_reset_shutdown,
         )?;
 
