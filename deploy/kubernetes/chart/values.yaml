@@ -423,13 +423,17 @@ controlPlane:
       # default. Point this at another claim only if that claim is mounted by the
       # CubeMaster replica serving downloads as well.
       existingClaim: ""
-    # Per-Pod generic ephemeral volume (PVC created with each Pod and deleted
-    # automatically when the Pod terminates) for template build scratch
-    # (rootfs unpack and ext4 creation). Keeps large builds off the node's root
-    # disk while allowing multiple replicas and RollingUpdate without RWO
-    # multi-attach conflicts. Set enabled=false to fall back to emptyDir.
+    # Per-Pod scratch for rootfs unpack and ext4 creation. By default the
+    # ephemeral PVC follows the Pod's lifetime, including during rolling updates.
+    # With master persistence off, disabling scratch falls back to emptyDir.
     scratch:
       enabled: true
+      # Optional node-local directory (DirectoryOrCreate). Mount the SSD on
+      # every eligible node first. Each Pod mounts its own UID subdirectory.
+      # Monitor space and remove abandoned directories after Pod deletion.
+      # Leave empty to use the ephemeral PVC.
+      hostPath: ""
+      # The following three settings apply only to the ephemeral PVC.
       size: 50Gi
       # Empty falls back to persistence.storageClassName, then the cluster
       # default StorageClass.

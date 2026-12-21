@@ -288,8 +288,22 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- fail "controlPlane.templateCenter.service.nodePort must be empty when service.type is ClusterIP" }}
 {{- end }}
 {{- $tcScratch := $templateCenter.scratch | default dict -}}
-{{- if and .Values.controlPlane.enabled ($tcScratch.enabled | default false) (not ($tcScratch.size | default "")) }}
-{{- fail "controlPlane.templateCenter.scratch.size is required when controlPlane.templateCenter.scratch.enabled=true" }}
+{{- if and .Values.controlPlane.enabled $tcScratch.enabled }}
+{{- if and (hasKey $tcScratch "hostPath") (not (kindIs "string" $tcScratch.hostPath)) }}
+{{- fail "controlPlane.templateCenter.scratch.hostPath must be a string" }}
+{{- else if $tcScratch.hostPath }}
+{{- $path := $tcScratch.hostPath }}
+{{- if or (not (regexMatch "^/[A-Za-z0-9._/-]+$" $path)) (ne (clean $path) $path) }}
+{{- fail "controlPlane.templateCenter.scratch.hostPath must be a clean absolute path other than / using only letters, digits, dots, underscores, hyphens and slashes" }}
+{{- end }}
+{{- range (concat $globalEnv ($templateCenter.env | default list)) }}
+{{- if eq .name "CUBE_TEMPLATE_CENTER_SCRATCH_POD_UID" }}
+{{- fail "CUBE_TEMPLATE_CENTER_SCRATCH_POD_UID is reserved when controlPlane.templateCenter.scratch.hostPath is set" }}
+{{- end }}
+{{- end }}
+{{- else if not $tcScratch.size }}
+{{- fail "controlPlane.templateCenter.scratch.size is required for an ephemeral scratch PVC" }}
+{{- end }}
 {{- end }}
 {{- if .Values.cubeNode.enabled }}
 {{- if not .Values.security.hostPID }}
