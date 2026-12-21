@@ -280,6 +280,9 @@ struct Metrics {
     nbd_accepted: AtomicU64,
     nbd_current: AtomicU64,
     nbd_handshake_rejected: AtomicU64,
+    nvme_handshake_rejected: AtomicU64,
+    control_rejected: AtomicU64,
+    ublk_control_rejected: AtomicU64,
     nbd: Family,
     backend: Family,
     backend_opens: AtomicU64,
@@ -290,6 +293,9 @@ static METRICS: Metrics = Metrics {
     nbd_accepted: AtomicU64::new(0),
     nbd_current: AtomicU64::new(0),
     nbd_handshake_rejected: AtomicU64::new(0),
+    nvme_handshake_rejected: AtomicU64::new(0),
+    control_rejected: AtomicU64::new(0),
+    ublk_control_rejected: AtomicU64::new(0),
     nbd: Family::new(),
     backend: Family::new(),
     backend_opens: AtomicU64::new(0),
@@ -351,13 +357,39 @@ pub fn connection_closed() {
         });
 }
 
-pub fn handshake_rejected() {
-    if !metrics_enabled() {
-        return;
-    }
+pub fn handshake_rejected() -> u64 {
     METRICS
         .nbd_handshake_rejected
-        .fetch_add(1, Ordering::Relaxed);
+        .fetch_add(1, Ordering::Relaxed)
+        + 1
+}
+
+pub fn nvme_handshake_rejected() -> u64 {
+    METRICS
+        .nvme_handshake_rejected
+        .fetch_add(1, Ordering::Relaxed)
+        + 1
+}
+
+pub fn control_rejected() -> u64 {
+    METRICS.control_rejected.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+#[cfg(test)]
+pub fn control_rejected_total() -> u64 {
+    METRICS.control_rejected.load(Ordering::Relaxed)
+}
+
+pub fn ublk_control_rejected() -> u64 {
+    METRICS
+        .ublk_control_rejected
+        .fetch_add(1, Ordering::Relaxed)
+        + 1
+}
+
+#[cfg(test)]
+pub fn ublk_control_rejected_total() -> u64 {
+    METRICS.ublk_control_rejected.load(Ordering::Relaxed)
 }
 
 pub fn record_nbd(
@@ -643,6 +675,21 @@ pub fn render() -> String {
         "cubestor_nbd_handshake_rejected_total",
         METRICS.nbd_handshake_rejected.load(Ordering::Relaxed),
     );
+    counter(
+        &mut out,
+        "cubestor_nvme_handshake_rejected_total",
+        METRICS.nvme_handshake_rejected.load(Ordering::Relaxed),
+    );
+    counter(
+        &mut out,
+        "cubestor_control_rejected_total",
+        METRICS.control_rejected.load(Ordering::Relaxed),
+    );
+    counter(
+        &mut out,
+        "cubestor_ublk_control_rejected_total",
+        METRICS.ublk_control_rejected.load(Ordering::Relaxed),
+    );
     out.push_str("# TYPE cubestor_nbd_requests_total counter\n");
     for cmd in [0, 1, 2, 3, 5, 6, 7, 8] {
         let name = if cmd == 8 { "other" } else { nbd_op(cmd) };
@@ -757,6 +804,21 @@ pub fn control_snapshot(export: Option<&str>) -> Result<String, String> {
         &mut out,
         "handshake_rejected",
         METRICS.nbd_handshake_rejected.load(Ordering::Relaxed),
+    );
+    kv(
+        &mut out,
+        "nvme_handshake_rejected",
+        METRICS.nvme_handshake_rejected.load(Ordering::Relaxed),
+    );
+    kv(
+        &mut out,
+        "control_rejected",
+        METRICS.control_rejected.load(Ordering::Relaxed),
+    );
+    kv(
+        &mut out,
+        "ublk_control_rejected",
+        METRICS.ublk_control_rejected.load(Ordering::Relaxed),
     );
     emit_nbd_family(&mut out, "nbd", &METRICS.nbd);
     emit_backend_family(&mut out, "backend", &METRICS.backend);

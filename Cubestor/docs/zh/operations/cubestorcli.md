@@ -406,7 +406,7 @@ local 后端用 `local export`，或者配置成 local 之后直接 `export`。�
 
 `cubestorcli stats {--unix PATH | --listen ADDR:PORT}`
 
-读控制通道，不是数据面。省略地址时优先用配置里的 `control-socket`，否则使用当前前端默认的 `/run/cubestor/control/<ip>-<port>.ctl`。没开 `metrics` 时计数是 0。
+读控制通道，不是数据面。省略地址时优先用配置里的 `control-socket`，否则使用当前前端默认的 `/run/cubestor/control/<ip>-<port>.ctl`。没开 `metrics` 时 I/O 计数是 0，但排队拒绝计数（`control_rejected`、`ublk_control_rejected`、`handshake_rejected`、`nvme_handshake_rejected`）仍会递增。
 
 | 参数 | 默认 | 作用 |
 | --- | --- | --- |

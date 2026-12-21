@@ -18,6 +18,10 @@
 
 use std::io;
 use std::os::fd::RawFd;
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
+
+use crate::io_util::poll_readable_until;
 
 pub const ICREQ: u8 = 0x0;
 pub const ICRESP: u8 = 0x1;
@@ -85,8 +89,28 @@ pub fn read_pdu(fd: RawFd) -> io::Result<Pdu> {
 }
 
 pub fn read_pdu_with_max(fd: RawFd, max_transfer: usize) -> io::Result<Pdu> {
+    read_pdu_with(max_transfer, |buf| recv_exact(fd, buf))
+}
+
+/// Read one NVMe/TCP PDU while checking `stop` and `deadline` before every
+/// underlying `recv(2)` call so partial-PDU stalls cannot block shutdown.
+pub fn read_pdu_with_max_until(
+    fd: RawFd,
+    max_transfer: usize,
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> io::Result<Pdu> {
+    read_pdu_with(max_transfer, |buf| {
+        recv_exact_until(fd, buf, deadline, stop)
+    })
+}
+
+fn read_pdu_with<F>(max_transfer: usize, mut read_exact: F) -> io::Result<Pdu>
+where
+    F: FnMut(&mut [u8]) -> io::Result<()>,
+{
     let mut common = [0u8; 8];
-    recv_exact(fd, &mut common)?;
+    read_exact(&mut common)?;
     let pdu_type = common[0];
     let flags = common[1];
     let hlen = common[2] as usize;
@@ -101,11 +125,11 @@ pub fn read_pdu_with_max(fd: RawFd, max_transfer: usize) -> io::Result<Pdu> {
     let mut header = vec![0u8; hlen];
     header[..8].copy_from_slice(&common);
     if hlen > 8 {
-        recv_exact(fd, &mut header[8..])?;
+        read_exact(&mut header[8..])?;
     }
     let mut data = vec![0u8; plen - hlen];
     if !data.is_empty() {
-        recv_exact(fd, &mut data)?;
+        read_exact(&mut data)?;
     }
     parse_pdu(pdu_type, flags, &header, data)
 }
@@ -382,6 +406,47 @@ pub fn recv_exact(fd: RawFd, buf: &mut [u8]) -> io::Result<()> {
         if n < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        off += n as usize;
+    }
+    Ok(())
+}
+
+fn recv_exact_until(
+    fd: RawFd,
+    buf: &mut [u8],
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    let mut off = 0;
+    while off < buf.len() {
+        if !poll_readable_until(fd, deadline, stop)? {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "nvme handshake timed out or server stopping",
+            ));
+        }
+        // SAFETY: `buf[off..]` is a valid mutable byte slice; kernel validates `fd`.
+        let n = unsafe {
+            libc::recv(
+                fd,
+                buf[off..].as_mut_ptr().cast(),
+                buf.len() - off,
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+            )
+        };
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed",
+            ));
+        }
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted || err.kind() == io::ErrorKind::WouldBlock {
                 continue;
             }
             return Err(err);

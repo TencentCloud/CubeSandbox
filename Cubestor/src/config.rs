@@ -37,6 +37,7 @@ use crate::frontend::ublk::{
     UblkConfig as UblkListenConfig, UblkServer, BIND_DIR as UBLK_BIND_DIR, DEFAULT_UBLK_IO_QUEUES,
     DEFAULT_UBLK_LISTEN, DEFAULT_UBLK_QUEUE_DEPTH,
 };
+use crate::io_util::{ACCEPT_QUEUE_CAPACITY, MAX_ACCEPT_QUEUE_CAPACITY};
 use crate::ratelimit::RateSpec;
 
 const DEFAULT_SHARED_FALLBACK_LOW_MB: u64 = 2 * 1024;
@@ -46,6 +47,9 @@ const DEFAULT_SHARED_FALLBACK_HIGH_MB: u64 = 4 * 1024;
 pub struct CommonConfig {
     pub threads: Option<usize>,
     pub conn_batch: usize,
+    /// Bounded pending-connection queue depth for control/frontend accept loops
+    /// and matching socket `listen(2)` backlog (default 512).
+    pub accept_queue: usize,
     pub readonly: bool,
     pub pidfile: Option<PathBuf>,
     pub log_level: Option<String>,
@@ -199,6 +203,7 @@ struct Sections {
 const COMMON_KEYS: &[&str] = &[
     "threads",
     "conn-batch",
+    "accept-queue",
     "readonly",
     "pidfile",
     "log-level",
@@ -561,6 +566,10 @@ fn apply_flag(
             let v = take_val(args, i, inline, "--conn-batch")?;
             insert(sections, "common", "conn-batch".into(), v, "command line")?;
         }
+        "accept-queue" => {
+            let v = take_val(args, i, inline, "--accept-queue")?;
+            insert(sections, "common", "accept-queue".into(), v, "command line")?;
+        }
         "-P" | "pidfile" => {
             let v = take_val(args, i, inline, "--pidfile")?;
             insert(sections, "common", "pidfile".into(), v, "command line")?;
@@ -744,6 +753,20 @@ fn assemble(
             n
         }
         None => DEFAULT_CONN_BATCH,
+    };
+    let accept_queue = match sections.common.get("accept-queue") {
+        Some(v) => {
+            let n: usize = v
+                .parse()
+                .map_err(|_| format!("invalid accept-queue '{v}'"))?;
+            if !(1..=MAX_ACCEPT_QUEUE_CAPACITY).contains(&n) {
+                return Err(format!(
+                    "accept-queue must be in 1..={MAX_ACCEPT_QUEUE_CAPACITY}"
+                ));
+            }
+            n
+        }
+        None => ACCEPT_QUEUE_CAPACITY,
     };
     let readonly = match sections.common.get("readonly") {
         Some(v) => parse_bool(v)?,
@@ -1077,6 +1100,7 @@ fn assemble(
             common: CommonConfig {
                 threads,
                 conn_batch,
+                accept_queue,
                 readonly,
                 pidfile,
                 log_level,
@@ -1341,7 +1365,7 @@ pub fn start_frontend(
 ) -> Result<Box<dyn Frontend>> {
     match cfg {
         FrontendConfig::Nbd(nbd) => {
-            let server = NbdServer::start(
+            let server = NbdServer::start_with_accept_queue(
                 NbdListenConfig {
                     listen: nbd.listen,
                     threads: common.threads,
@@ -1350,6 +1374,7 @@ pub fn start_frontend(
                     max_io_size: nbd.max_io_size,
                 },
                 backend,
+                common.accept_queue,
             )?;
             Ok(Box::new(server))
         }
@@ -1358,7 +1383,7 @@ pub fn start_frontend(
                 .listen
                 .parse()
                 .map_err(|_| Error::einval(format!("invalid nvme listen '{}'", nvme.listen)))?;
-            let server = NvmeServer::start(
+            let server = NvmeServer::start_with_accept_queue(
                 NvmeListenConfig {
                     listen,
                     threads: common.threads,
@@ -1368,6 +1393,7 @@ pub fn start_frontend(
                     max_io_size: nvme.max_io_size,
                 },
                 backend,
+                common.accept_queue,
             )?;
             Ok(Box::new(server))
         }
@@ -1377,7 +1403,7 @@ pub fn start_frontend(
                 .as_ref()
                 .map(|addr| addr.to_string_lossy())
                 .unwrap_or_default();
-            let server = UblkServer::start(
+            let server = UblkServer::start_with_accept_queue(
                 UblkListenConfig {
                     listen: ublk.listen,
                     threads: common.threads,
@@ -1390,6 +1416,7 @@ pub fn start_frontend(
                     control_endpoint,
                 },
                 backend,
+                common.accept_queue,
             )?;
             Ok(Box::new(server))
         }
@@ -2480,6 +2507,54 @@ sync-bandwidth = 100M
         assert_eq!(max_io(&args), Some(256 * 1024));
         args.extend(["--max-io-size=1M".to_string()]);
         assert_eq!(max_io(&args), Some(1024 * 1024));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn accept_queue_defaults_to_512_overrides_and_validates() {
+        let base = vec![
+            "cubestord".to_string(),
+            "--frontend".to_string(),
+            "nvme".to_string(),
+            "--backend".to_string(),
+            "local".to_string(),
+            "--dir".to_string(),
+            "/tmp/cubestor".to_string(),
+        ];
+        let (cfg, _) = super::load(&base).unwrap();
+        assert_eq!(cfg.common.accept_queue, 512);
+
+        let mut custom = base.clone();
+        custom.extend(["--accept-queue".to_string(), "1024".to_string()]);
+        let (cfg, _) = super::load(&custom).unwrap();
+        assert_eq!(cfg.common.accept_queue, 1024);
+
+        for bad in ["0", "65537", "-1", "abc"] {
+            let mut args = base.clone();
+            args.extend(["--accept-queue".to_string(), bad.to_string()]);
+            assert!(
+                super::load(&args).is_err(),
+                "expected --accept-queue {bad} to fail validation"
+            );
+        }
+
+        let path =
+            std::env::temp_dir().join(format!("cubestor-accept-queue-{}.conf", std::process::id()));
+        std::fs::write(
+            &path,
+            "[common]\naccept-queue = 256\n\n\
+             [frontend]\ntype = ublk\n\n\
+             [backend]\ntype = local\ndir = /tmp/cubestor\n",
+        )
+        .unwrap();
+        let mut args = vec![
+            "cubestord".to_string(),
+            "--config".to_string(),
+            path.display().to_string(),
+        ];
+        assert_eq!(super::load(&args).unwrap().0.common.accept_queue, 256);
+        args.push("--accept-queue=2048".to_string());
+        assert_eq!(super::load(&args).unwrap().0.common.accept_queue, 2048);
         let _ = std::fs::remove_file(path);
     }
 }

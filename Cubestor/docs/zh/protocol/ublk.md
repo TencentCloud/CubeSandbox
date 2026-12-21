@@ -53,7 +53,7 @@ ublk 前端基于内核 `ublk_drv` 和 `io_uring`，把卷直接暴露为本机 
 
 ## 本机回环控制协议
 
-TCP 回环监听接受行文本命令（单行最长 4096 字节，最多 64 个并发控制连接，60 秒读写超时）：
+TCP 回环监听接受行文本命令（单行最长 4096 字节，固定 8–32 个控制工作线程 + 默认 512 有界排队队列，由 `[common] accept-queue` 统一控制队列长度与 TCP `listen` backlog；队满返回 `error busy` 并计入 `cubestor_ublk_control_rejected_total`，服务端命令读写超时 5 秒、客户端 RPC 总超时 60 秒）：
 
 | 命令 | 参数 | 用途 |
 | --- | --- | --- |

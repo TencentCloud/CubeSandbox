@@ -406,7 +406,7 @@ For the `local` backend, use `local export` (or `export` when configured as `loc
 
 `cubestorcli stats {--unix PATH | --listen ADDR:PORT}`
 
-Queries the control channel (`control-socket`), not the data-plane listener. Uses the configured `control-socket` or the frontend default `/run/cubestor/control/<ip>-<port>.ctl` when omitted. Counters are zero when `metrics` is disabled.
+Queries the control channel (`control-socket`), not the data-plane listener. Uses the configured `control-socket` or the frontend default `/run/cubestor/control/<ip>-<port>.ctl` when omitted. I/O counters are zero when `metrics` is disabled, while accept-queue rejection counters (`control_rejected`, `ublk_control_rejected`, `handshake_rejected`, `nvme_handshake_rejected`) still increment.
 
 | Option | Default | Meaning |
 | --- | --- | --- |

@@ -10813,3 +10813,148 @@ fn test_control_set_local_flags_attach_reclaim_and_cli_validation() {
         "default control socket should be removed on graceful shutdown"
     );
 }
+
+#[test]
+fn test_concurrent_cross_node_attach_reclaimable_control_burst() {
+    use cubestor::backend::overlay::format::{CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE};
+    use cubestor::backend::overlay::reclaim::{run_reclaim, ReclaimRequest, ReclaimRole};
+    use cubestor::control::{ControlServer, ListenAddr};
+    use std::io::{Read as _, Write as _};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Barrier;
+
+    const CONCURRENCY: usize = 32;
+    let env = TestEnv::new("concurrent-attach-reclaimable");
+    let local = env.local.to_str().unwrap();
+    let shared = env.shared.to_str().unwrap();
+
+    // Prepare CONCURRENCY distinct FULL shared snapshots and materialize them
+    // locally without --reclaimable, mirroring cross-node concurrent resume.
+    for i in 0..CONCURRENCY {
+        let name = format!("snap-{i:02}");
+        let raw = env.root.join(format!("{name}.raw"));
+        fs::write(&raw, vec![(0x30 + i) as u8; 4 * 4096]).unwrap();
+        let (rc, _, err) = run_cli(&[
+            "import",
+            "--shared-dir",
+            shared,
+            "--name",
+            &name,
+            "--file",
+            raw.to_str().unwrap(),
+        ]);
+        assert_eq!(rc, 0, "import {name}: {err}");
+        let (rc, _, err) = run_cli(&[
+            "prepare",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--name",
+            &name,
+        ]);
+        assert_eq!(rc, 0, "prepare {name}: {err}");
+    }
+
+    let backend = Arc::new(
+        OverlayBackend::open(&env.local, &env.shared, false).expect("open overlay backend"),
+    );
+    let ctl_path = env.root.join("cubestord.ctl");
+    let ctl = ControlServer::start_with_backend(
+        ListenAddr::Unix(ctl_path.clone()),
+        Some(Arc::clone(&backend) as Arc<dyn cubestor::core::Backend>),
+    )
+    .expect("start control server");
+    let srv = NbdServer::start(
+        NbdConfig {
+            listen: env.listen().parse().unwrap(),
+            readonly: false,
+            threads: Some(4),
+            conn_batch: 8,
+            max_io_size: None,
+        },
+        backend,
+    )
+    .expect("start nbd server");
+
+    let barrier = Arc::new(Barrier::new(CONCURRENCY));
+    let listen = env.listen();
+    let mut handles = Vec::with_capacity(CONCURRENCY);
+    for i in 0..CONCURRENCY {
+        let barrier = Arc::clone(&barrier);
+        let listen = listen.clone();
+        let ctl_path = ctl_path.clone();
+        handles.push(thread::spawn(move || {
+            let name = format!("snap-{i:02}");
+            let expected_byte = (0x30 + i) as u8;
+            // Synchronize right before attach + SET_LOCAL_FLAGS so all 32
+            // distinct snapshots hit the daemon and control socket together.
+            barrier.wait();
+            let mut client = NbdTestClient::connect(&listen, &name, true);
+            let mut stream = std::os::unix::net::UnixStream::connect(&ctl_path)
+                .expect("connect unix control socket");
+            stream
+                .write_all(format!("SET_LOCAL_FLAGS {name} readonly reclaimable\n").as_bytes())
+                .expect("write SET_LOCAL_FLAGS");
+            let mut reply = String::new();
+            stream
+                .read_to_string(&mut reply)
+                .expect("read SET_LOCAL_FLAGS reply");
+            assert_eq!(
+                reply, "ok\nupdated 1\nend\n",
+                "unexpected control reply for {name}: {reply}"
+            );
+            assert_eq!(
+                client.pread(0, 4096).expect("pread after attach"),
+                vec![expected_byte; 4096]
+            );
+            client.disconnect();
+        }));
+    }
+    for h in handles {
+        h.join().expect("worker thread panicked");
+    }
+
+    // All 32 distinct snapshots must now have READONLY | RECLAIMABLE persisted.
+    for i in 0..CONCURRENCY {
+        let name = format!("snap-{i:02}");
+        let hdr = image_header(&env.local.join(&name));
+        assert_eq!(
+            hdr.local_flags & (CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE),
+            CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE,
+            "{name} missing READONLY | RECLAIMABLE"
+        );
+    }
+
+    // After all sessions disconnect, L2 reclaim should be able to clean all 32.
+    let stop = AtomicBool::new(false);
+    let never_mapped = |_: &str| false;
+    let mut total_deleted = 0usize;
+    for _ in 0..40 {
+        let req = ReclaimRequest {
+            local_dir: &env.local,
+            shared_dir: &env.shared,
+            shared_store: None,
+            level: 2,
+            dry_run: false,
+            low_bytes: u64::MAX - 1,
+            high_bytes: u64::MAX,
+            role: ReclaimRole::Daemon,
+            stop: &stop,
+            mapped: &never_mapped,
+        };
+        let report = run_reclaim(&req, &mut |_| {}).unwrap();
+        total_deleted += report.deleted;
+        if total_deleted == CONCURRENCY {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        total_deleted, CONCURRENCY,
+        "all {CONCURRENCY} detached reclaimable snapshots must be reclaimed"
+    );
+
+    srv.shutdown();
+    ctl.shutdown();
+}

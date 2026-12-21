@@ -11968,15 +11968,35 @@ fn validate_control_response(unix: &str, text: &str) -> Result<(), (i32, String)
 
 fn try_fetch_control(unix: &str, cmd: &str) -> Result<String, CliFailure> {
     let mut sock = try_connect_endpoint(unix).map_err(|(c, e, m)| (Some(c), e, m))?;
-    sock.write_all(cmd.as_bytes()).map_err(|e| {
-        let (errno, msg) = format_io_error(format!("write {unix}"), &e);
-        (None, errno, msg)
-    })?;
+    let write_err = sock.write_all(cmd.as_bytes()).err();
+    if let Some(ref e) = write_err {
+        if !matches!(
+            e.kind(),
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+        ) {
+            let (errno, msg) = format_io_error(format!("write {unix}"), e);
+            return Err((None, errno, msg));
+        }
+    }
     let mut text = String::new();
-    sock.read_to_string(&mut text).map_err(|e| {
-        let (errno, msg) = format_io_error(format!("read {unix}"), &e);
-        (None, errno, msg)
-    })?;
+    if let Err(e) = sock.read_to_string(&mut text) {
+        // If the server sent an explicit `error ...` reply (e.g. `reject_busy`)
+        // and closed the socket before the client finished writing, a late TCP
+        // RST can surface as ECONNRESET after the error line was buffered.
+        if !text.starts_with("error ") || !text.contains('\n') {
+            let (ctx, err) = match write_err.as_ref() {
+                Some(we) => (format!("write {unix}"), we),
+                None => (format!("read {unix}"), &e),
+            };
+            let (errno, msg) = format_io_error(ctx, err);
+            return Err((None, errno, msg));
+        }
+    } else if text.is_empty() {
+        if let Some(ref e) = write_err {
+            let (errno, msg) = format_io_error(format!("write {unix}"), e);
+            return Err((None, errno, msg));
+        }
+    }
     validate_control_response(unix, &text).map_err(|(errno, msg)| (None, errno, msg))?;
     Ok(text)
 }
@@ -12302,26 +12322,11 @@ struct Sample {
 }
 
 fn fetch_stats(unix: &str, export: Option<&str>) -> String {
-    let mut sock = connect_endpoint(unix);
     let line = match export {
         Some(name) => format!("STATS {name}\n"),
         None => "STATS\n".to_string(),
     };
-    sock.write_all(line.as_bytes())
-        .unwrap_or_else(|e| die_io(format!("write {unix}"), e));
-    let mut text = String::new();
-    sock.read_to_string(&mut text)
-        .unwrap_or_else(|e| die_io(format!("read {unix}"), e));
-    if let Some(rest) = text.strip_prefix("error ") {
-        die_errno(libc::EIO, rest.trim());
-    }
-    if !text.starts_with("ok\n") {
-        die_errno(
-            libc::EPROTO,
-            format!("{unix}: not a cubestor control socket"),
-        );
-    }
-    text
+    fetch_control(unix, &line)
 }
 
 fn parse_sample(text: &str) -> Sample {
@@ -13734,5 +13739,56 @@ end
         );
         assert_eq!(infer_error_code(libc::EIO), ErrorCode::IoError);
         assert_eq!(infer_error_code(libc::ESTALE), ErrorCode::IoError);
+    }
+
+    #[test]
+    fn try_fetch_control_reads_busy_reply_when_peer_closes_early() {
+        let reply = format!(
+            "error errno={} busy: control connection queue full (4)\n",
+            libc::EBUSY
+        );
+
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let reply_tcp = reply.clone();
+        let tcp_server = std::thread::spawn(move || {
+            let (mut s, _) = tcp.accept().unwrap();
+            let _ = s.write_all(reply_tcp.as_bytes());
+            let _ = s.shutdown(std::net::Shutdown::Write);
+            drop(s);
+        });
+        let err = try_fetch_control(&addr.to_string(), "STATS\n").unwrap_err();
+        assert_eq!(err.1, libc::EBUSY, "expected EBUSY, got {err:?}");
+        assert!(
+            err.2.contains("busy: control connection queue full (4)"),
+            "{err:?}"
+        );
+        tcp_server.join().unwrap();
+
+        let dir =
+            std::env::temp_dir().join(format!("cubestorcli-busy-unix-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("daemon.ctl");
+        let unix = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let reply_unix = reply;
+        let unix_server = std::thread::spawn(move || {
+            let (mut s, _) = unix.accept().unwrap();
+            let _ = s.write_all(reply_unix.as_bytes());
+            let _ = s.shutdown(std::net::Shutdown::Write);
+            drop(s);
+        });
+        let err = try_fetch_control(
+            &sock.to_string_lossy(),
+            "SET_LOCAL_FLAGS vol readonly reclaimable\n",
+        )
+        .unwrap_err();
+        assert_eq!(err.1, libc::EBUSY, "expected EBUSY, got {err:?}");
+        assert!(
+            err.2.contains("busy: control connection queue full (4)"),
+            "{err:?}"
+        );
+        unix_server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

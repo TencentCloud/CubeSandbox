@@ -53,7 +53,7 @@ Unsupported operations and constraints:
 
 ## Loopback control protocol
 
-The TCP loopback listener accepts line-oriented commands (max 4096 bytes per line, up to 64 concurrent control connections, 60 s I/O timeout):
+The TCP loopback listener accepts line-oriented commands (max 4096 bytes per line, served by a fixed pool of 8–32 control workers backed by a bounded pending queue defaulting to 512 via `[common] accept-queue`, which also sizes the TCP `listen` backlog; queue overflow returns explicit `error busy` counted in `cubestor_ublk_control_rejected_total`, 5 s command read/reply timeout, 60 s client RPC timeout):
 
 | Command | Arguments | Purpose |
 | --- | --- | --- |

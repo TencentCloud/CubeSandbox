@@ -47,10 +47,16 @@ use crate::bindings::{
 };
 use crate::core::{Backend, Error, Frontend, Result};
 use crate::frontend::default_worker_threads;
-use crate::io_util::lock_unpoison;
+use crate::io_util::{
+    classify_accept_error, listen_backlog_for_queue, lock_unpoison, poll_readable_until,
+    raise_listen_backlog, should_log_rate_limited, wait_accept_backoff, AcceptErrorAction,
+    BoundedQueue, ACCEPT_QUEUE_CAPACITY,
+};
 use crate::observe;
 
-const MAX_CONTROL_CLIENTS: usize = 64;
+const UBLK_CONTROL_WORKERS_MIN: usize = 8;
+const UBLK_CONTROL_WORKERS_MAX: usize = 32;
+const CONTROL_READ_TIMEOUT_SECS: i64 = 5;
 const CONTROL_IO_TIMEOUT_SECS: i64 = 60;
 const MAX_IO_BYTES_CAP: u32 = 512 * 1024;
 const MAX_QUEUE_DEPTH: u16 = 1024;
@@ -126,6 +132,7 @@ struct ServerShared {
     dev_flags: u64,
     online_cpus: usize,
     stop: AtomicBool,
+    #[cfg(test)]
     clients: AtomicUsize,
 }
 
@@ -133,10 +140,20 @@ pub struct UblkServer {
     shared: Arc<ServerShared>,
     wake_write: Option<OwnedFd>,
     listener_thread: Option<JoinHandle<()>>,
+    control_queue: Arc<BoundedQueue<TcpStream>>,
+    control_threads: Vec<JoinHandle<()>>,
 }
 
 impl UblkServer {
     pub fn start(cfg: UblkConfig, backend: Arc<dyn Backend>) -> Result<Self> {
+        Self::start_with_accept_queue(cfg, backend, ACCEPT_QUEUE_CAPACITY)
+    }
+
+    pub fn start_with_accept_queue(
+        cfg: UblkConfig,
+        backend: Arc<dyn Backend>,
+        accept_queue: usize,
+    ) -> Result<Self> {
         if !cfg.listen.ip().is_loopback() {
             return Err(Error::einval(format!(
                 "ublk listen {} must be loopback",
@@ -161,6 +178,8 @@ impl UblkServer {
         let dev_flags = probe_kernel_features()?;
         let listener =
             TcpListener::bind(cfg.listen).map_err(|e| Error::from_io("bind ublk control", e))?;
+        raise_listen_backlog(listener.as_raw_fd(), listen_backlog_for_queue(accept_queue))
+            .map_err(|e| Error::from_io("ublk listen backlog", e))?;
         listener
             .set_nonblocking(true)
             .map_err(|e| Error::from_io("ublk nonblocking", e))?;
@@ -187,12 +206,13 @@ impl UblkServer {
             dev_flags,
             online_cpus: online_cpu_count(),
             stop: AtomicBool::new(false),
+            #[cfg(test)]
             clients: AtomicUsize::new(0),
         });
 
         let recovered = recover_existing_devices(&shared);
         observe::info(format_args!(
-            "ublk listening {bound} threads {threads} io-queues {} queue-depth {} max-io-size {max_io_bytes_cap} readonly {} recovered {recovered}",
+            "ublk listening {bound} threads {threads} accept-queue {accept_queue} io-queues {} queue-depth {} max-io-size {max_io_bytes_cap} readonly {} recovered {recovered}",
             cfg.io_queues, cfg.queue_depth, cfg.readonly
         ));
 
@@ -206,19 +226,53 @@ impl UblkServer {
         let wake_read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
         let wake_write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
 
+        let control_queue = Arc::new(BoundedQueue::new(accept_queue));
+        let control_workers = threads.clamp(UBLK_CONTROL_WORKERS_MIN, UBLK_CONTROL_WORKERS_MAX);
+        let mut control_threads = Vec::with_capacity(control_workers);
+        for i in 0..control_workers {
+            let q = Arc::clone(&control_queue);
+            let s = Arc::clone(&shared);
+            match thread::Builder::new()
+                .name(format!("cubestord-ublk-ctl-{i}"))
+                .spawn(move || control_worker(q, s))
+            {
+                Ok(h) => control_threads.push(h),
+                Err(e) => {
+                    shared.stop.store(true, Ordering::Release);
+                    control_queue.close();
+                    for h in control_threads {
+                        let _ = h.join();
+                    }
+                    shared.pool.shutdown();
+                    return Err(Error::from_io("spawn ublk control worker", e));
+                }
+            }
+        }
+
         let accept_shared = Arc::clone(&shared);
-        let listener_thread = thread::Builder::new()
+        let accept_queue_ref = Arc::clone(&control_queue);
+        let listener_thread = match thread::Builder::new()
             .name("cubestord-ublk-accept".to_string())
-            .spawn(move || accept_loop(listener, wake_read, accept_shared))
-            .map_err(|e| {
+            .spawn(move || accept_loop(listener, wake_read, accept_queue_ref, accept_shared))
+        {
+            Ok(h) => h,
+            Err(e) => {
+                shared.stop.store(true, Ordering::Release);
+                control_queue.close();
+                for h in control_threads {
+                    let _ = h.join();
+                }
                 shared.pool.shutdown();
-                Error::from_io("spawn ublk accept", e)
-            })?;
+                return Err(Error::from_io("spawn ublk accept", e));
+            }
+        };
 
         Ok(Self {
             shared,
             wake_write: Some(wake_write),
             listener_thread: Some(listener_thread),
+            control_queue,
+            control_threads,
         })
     }
 
@@ -242,9 +296,9 @@ impl UblkServer {
         if let Some(h) = self.listener_thread.take() {
             let _ = h.join();
         }
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while self.shared.clients.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
+        self.control_queue.close();
+        for h in self.control_threads.drain(..) {
+            let _ = h.join();
         }
 
         // Stop workers first without sending `STOP_DEV`, so no I/O is in flight
@@ -339,7 +393,23 @@ fn probe_kernel_features() -> Result<u64> {
     Ok(flags)
 }
 
-fn accept_loop(listener: TcpListener, wake: OwnedFd, shared: Arc<ServerShared>) {
+fn control_worker(queue: Arc<BoundedQueue<TcpStream>>, shared: Arc<ServerShared>) {
+    while let Some(stream) = queue.pop() {
+        #[cfg(test)]
+        shared.clients.fetch_add(1, Ordering::AcqRel);
+        serve_client(stream, &shared);
+        #[cfg(test)]
+        shared.clients.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn accept_loop(
+    listener: TcpListener,
+    wake: OwnedFd,
+    queue: Arc<BoundedQueue<TcpStream>>,
+    shared: Arc<ServerShared>,
+) {
+    let mut accept_errors = 0u64;
     let mut pfds = [
         libc::pollfd {
             fd: listener.as_raw_fd(),
@@ -371,46 +441,44 @@ fn accept_loop(listener: TcpListener, wake: OwnedFd, shared: Arc<ServerShared>) 
         }
         loop {
             match listener.accept() {
-                Ok((stream, _)) => spawn_client(stream, Arc::clone(&shared)),
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Ok((stream, _)) => {
+                    if shared.stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if let Err(stream) = queue.push(stream) {
+                        let total = observe::ublk_control_rejected();
+                        let cap = queue.capacity();
+                        if should_log_rate_limited(total) {
+                            observe::warn(format_args!(
+                                "ublk control connection queue full ({cap}), rejecting client (rejected_total={total})"
+                            ));
+                        }
+                        let reply =
+                            format!("error busy: ublk control connection queue full ({cap})\n");
+                        crate::control::reject_busy(stream, reply.as_bytes());
+                    }
+                }
+                Err(err) => match classify_accept_error(&err) {
+                    AcceptErrorAction::Break => break,
+                    AcceptErrorAction::Retry => continue,
+                    AcceptErrorAction::Backoff => {
+                        accept_errors += 1;
+                        if should_log_rate_limited(accept_errors) {
+                            observe::warn(format_args!(
+                                "ublk control accept failed ({err}), backing off (errors_total={accept_errors})"
+                            ));
+                        }
+                        wait_accept_backoff(wake.as_raw_fd(), &shared.stop, 25);
+                        break;
+                    }
+                    AcceptErrorAction::Fatal => {
+                        observe::warn(format_args!("ublk control accept fatal error: {err}"));
+                        return;
+                    }
+                },
             }
         }
     }
-}
-
-struct ClientPermit(Arc<ServerShared>);
-
-impl Drop for ClientPermit {
-    fn drop(&mut self) {
-        self.0.clients.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-fn spawn_client(stream: TcpStream, shared: Arc<ServerShared>) {
-    let mut cur = shared.clients.load(Ordering::Relaxed);
-    loop {
-        if cur >= MAX_CONTROL_CLIENTS {
-            return;
-        }
-        match shared.clients.compare_exchange_weak(
-            cur,
-            cur + 1,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => break,
-            Err(observed) => cur = observed,
-        }
-    }
-    let permit = ClientPermit(Arc::clone(&shared));
-    let _ = thread::Builder::new()
-        .name("cubestord-ublk-ctl".to_string())
-        .spawn(move || {
-            serve_client(stream, &shared);
-            drop(permit);
-        });
 }
 
 fn set_socket_timeout(fd: RawFd, secs: i64) {
@@ -440,11 +508,17 @@ fn set_socket_timeout(fd: RawFd, secs: i64) {
 
 fn serve_client(mut stream: TcpStream, shared: &ServerShared) {
     let _ = stream.set_nonblocking(false);
-    set_socket_timeout(stream.as_raw_fd(), CONTROL_IO_TIMEOUT_SECS);
+    let fd = stream.as_raw_fd();
+    set_socket_timeout(fd, CONTROL_READ_TIMEOUT_SECS);
+    let deadline = Instant::now() + Duration::from_secs(CONTROL_READ_TIMEOUT_SECS as u64);
     let mut buf = [0u8; 4096];
     let mut n = 0usize;
     let mut saw_newline = false;
     while n < buf.len() {
+        match poll_readable_until(fd, deadline, &shared.stop) {
+            Ok(true) => {}
+            _ => return,
+        }
         match stream.read(&mut buf[n..]) {
             Ok(0) => break,
             Ok(got) => {
@@ -1463,14 +1537,32 @@ fn send_rpc(listen: &str, request: &str) -> std::result::Result<Vec<String>, Str
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
         .map_err(|e| format!("connect ublk control {listen}: {e}"))?;
     set_socket_timeout(stream.as_raw_fd(), CONTROL_IO_TIMEOUT_SECS);
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|e| format!("write ublk control {listen}: {e}"))?;
+    let write_err = stream.write_all(request.as_bytes()).err();
+    if let Some(ref e) = write_err {
+        if !matches!(
+            e.kind(),
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+        ) {
+            return Err(format!("write ublk control {listen}: {e}"));
+        }
+    }
     let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut body = String::new();
-    stream
-        .read_to_string(&mut body)
-        .map_err(|e| format!("read ublk control {listen}: {e}"))?;
+    if let Err(e) = stream.read_to_string(&mut body) {
+        // If `reject_busy` sent an `error ...` line and closed the socket before
+        // the client finished writing, a late TCP RST can surface as ECONNRESET
+        // on the trailing read after the error line was already buffered.
+        if !body.starts_with("error ") || !body.contains('\n') {
+            return match write_err {
+                Some(we) => Err(format!("write ublk control {listen}: {we}")),
+                None => Err(format!("read ublk control {listen}: {e}")),
+            };
+        }
+    } else if body.is_empty() {
+        if let Some(we) = write_err {
+            return Err(format!("write ublk control {listen}: {we}"));
+        }
+    }
     let mut lines = body.lines();
     let Some(first) = lines.next() else {
         return Err(format!("empty reply from ublk control {listen}"));
@@ -1704,5 +1796,245 @@ pub fn cleanup_stale_bindings(dir: &Path, listen: Option<&str>) {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::Session;
+
+    struct DummyBackend;
+
+    impl Backend for DummyBackend {
+        fn name(&self) -> &'static str {
+            "dummy"
+        }
+        fn list_exports(&self) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+        fn open(&self, _export_name: &str, _force_readonly: bool) -> Result<Arc<dyn Session>> {
+            Err(Error::new(libc::ENOENT, "unused"))
+        }
+        fn shutdown(&self) {}
+    }
+
+    #[test]
+    fn ublk_control_fixed_pool_rejects_overflow_with_busy_and_recovers() {
+        let workers = 2;
+        let queue_cap = 4;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        raise_listen_backlog(listener.as_raw_fd(), listen_backlog_for_queue(queue_cap)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let bound = listener.local_addr().unwrap();
+        let pool = WorkerPool::start(1).unwrap();
+        let shared = Arc::new(ServerShared {
+            backend: Arc::new(DummyBackend),
+            pool,
+            table: Mutex::new(DeviceTable::default()),
+            bound,
+            readonly: false,
+            default_io_queues: 1,
+            default_queue_depth: 64,
+            max_io_bytes_cap: MAX_IO_BYTES_CAP,
+            bind_dir: std::env::temp_dir(),
+            bindings_dir: PathBuf::from(BINDINGS_DIR),
+            control_endpoint: Mutex::new(String::new()),
+            dev_flags: 0,
+            online_cpus: 1,
+            stop: AtomicBool::new(false),
+            clients: AtomicUsize::new(0),
+        });
+
+        let mut fds = [-1 as RawFd; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe2`.
+        assert_eq!(
+            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
+            0
+        );
+        // SAFETY: `pipe2` returned two newly opened fds owned here.
+        let wake_read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let wake_write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let queue = Arc::new(BoundedQueue::new(queue_cap));
+        let mut worker_threads = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let q = Arc::clone(&queue);
+            let s = Arc::clone(&shared);
+            worker_threads.push(thread::spawn(move || control_worker(q, s)));
+        }
+        let shared_thread = Arc::clone(&shared);
+        let queue_thread = Arc::clone(&queue);
+        let accept_thread =
+            thread::spawn(move || accept_loop(listener, wake_read, queue_thread, shared_thread));
+
+        // Occupy every control worker thread first.
+        let mut active = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let stream = TcpStream::connect(bound).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            active.push(stream);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while shared.clients.load(Ordering::Acquire) < workers {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {workers} active ublk control workers (got {})",
+                shared.clients.load(Ordering::Acquire)
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Fill the bounded queue completely.
+        let mut queued = Vec::with_capacity(queue_cap);
+        for _ in 0..queue_cap {
+            let stream = TcpStream::connect(bound).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            queued.push(stream);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while queue.len() < queue_cap {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {queue_cap} queued ublk control clients (got {})",
+                queue.len()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let before = observe::ublk_control_rejected_total();
+        let err = rpc_list(&bound.to_string()).unwrap_err();
+        assert_eq!(
+            err,
+            format!("busy: ublk control connection queue full ({queue_cap})")
+        );
+        assert!(
+            observe::ublk_control_rejected_total() > before,
+            "expected ublk_control_rejected counter to increment"
+        );
+
+        // One active connection can still complete a LIST command.
+        active[0].write_all(b"LIST\n").unwrap();
+        let _ = active[0].shutdown(std::net::Shutdown::Write);
+        let mut reply = String::new();
+        active[0].read_to_string(&mut reply).unwrap();
+        assert!(
+            reply.starts_with("ok\n") && reply.ends_with("end\n"),
+            "{reply}"
+        );
+
+        drop(active);
+        drop(queued);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while shared.clients.load(Ordering::Acquire) > 0 || !queue.is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for ublk control clients to drain"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Subsequent RPC succeeds cleanly once slots free up.
+        assert!(rpc_list(&bound.to_string()).unwrap().is_empty());
+
+        shared.stop.store(true, Ordering::Release);
+        let one = 1u8;
+        // SAFETY: `wake_write` is a valid open pipe fd and `&one` points to 1 byte.
+        unsafe {
+            libc::write(wake_write.as_raw_fd(), (&one as *const u8).cast(), 1);
+        }
+        drop(wake_write);
+        let _ = accept_thread.join();
+        queue.close();
+        for h in worker_threads {
+            let _ = h.join();
+        }
+        shared.pool.shutdown();
+    }
+
+    #[test]
+    fn ublk_control_fixed_pool_absorbs_concurrent_burst() {
+        use std::sync::Barrier;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        raise_listen_backlog(
+            listener.as_raw_fd(),
+            listen_backlog_for_queue(ACCEPT_QUEUE_CAPACITY),
+        )
+        .unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let bound = listener.local_addr().unwrap();
+        let pool = WorkerPool::start(1).unwrap();
+        let shared = Arc::new(ServerShared {
+            backend: Arc::new(DummyBackend),
+            pool,
+            table: Mutex::new(DeviceTable::default()),
+            bound,
+            readonly: false,
+            default_io_queues: 1,
+            default_queue_depth: 64,
+            max_io_bytes_cap: MAX_IO_BYTES_CAP,
+            bind_dir: std::env::temp_dir(),
+            bindings_dir: PathBuf::from(BINDINGS_DIR),
+            control_endpoint: Mutex::new(String::new()),
+            dev_flags: 0,
+            online_cpus: 1,
+            stop: AtomicBool::new(false),
+            clients: AtomicUsize::new(0),
+        });
+
+        let mut fds = [-1 as RawFd; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe2`.
+        assert_eq!(
+            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
+            0
+        );
+        // SAFETY: `pipe2` returned two newly opened fds owned here.
+        let wake_read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let wake_write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let queue = Arc::new(BoundedQueue::new(ACCEPT_QUEUE_CAPACITY));
+        let mut worker_threads = Vec::with_capacity(UBLK_CONTROL_WORKERS_MIN);
+        for _ in 0..UBLK_CONTROL_WORKERS_MIN {
+            let q = Arc::clone(&queue);
+            let s = Arc::clone(&shared);
+            worker_threads.push(thread::spawn(move || control_worker(q, s)));
+        }
+        let shared_thread = Arc::clone(&shared);
+        let queue_thread = Arc::clone(&queue);
+        let accept_thread =
+            thread::spawn(move || accept_loop(listener, wake_read, queue_thread, shared_thread));
+
+        let n = 128;
+        let barrier = Arc::new(Barrier::new(n));
+        let endpoint = bound.to_string();
+        let mut handles = Vec::with_capacity(n);
+        for _ in 0..n {
+            let b = Arc::clone(&barrier);
+            let ep = endpoint.clone();
+            handles.push(thread::spawn(move || {
+                b.wait();
+                assert!(rpc_list(&ep).expect("rpc_list").is_empty());
+            }));
+        }
+        for h in handles {
+            h.join().expect("client thread panicked");
+        }
+
+        shared.stop.store(true, Ordering::Release);
+        let one = 1u8;
+        // SAFETY: `wake_write` is a valid open pipe fd and `&one` points to 1 byte.
+        unsafe {
+            libc::write(wake_write.as_raw_fd(), (&one as *const u8).cast(), 1);
+        }
+        drop(wake_write);
+        let _ = accept_thread.join();
+        queue.close();
+        for h in worker_threads {
+            let _ = h.join();
+        }
+        shared.pool.shutdown();
     }
 }

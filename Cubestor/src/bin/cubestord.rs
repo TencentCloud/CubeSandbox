@@ -142,7 +142,7 @@ fn print_usage() {
          \x20 cubestord --frontend nvme --listen ADDR:PORT --backend local --dir DIR\n\
          \x20 cubestord --frontend nbd --listen ADDR:PORT --backend local --dir DIR\n\
          \x20 cubestord --frontend ublk --listen ADDR:PORT --backend local --dir DIR\n\n\
-         Common: --threads N --conn-batch N --metrics --perf --metrics-listen ADDR:PORT|off --multi-instance --debug --readonly --pidfile FILE --daemon --run CMD\n\
+         Common: --threads N --conn-batch N --accept-queue N --metrics --perf --metrics-listen ADDR:PORT|off --multi-instance --debug --readonly --pidfile FILE --daemon --run CMD\n\
          \x20        --log-level error|warn|info|debug --log-file FILE --stats-file FILE\n\
          \x20        --control PATH|ADDR:PORT --verify-policy off|warn|error|abort|fence\n\
          Frontend nvme: --listen ADDR:PORT (default 127.0.0.1:4420) [--io-queues N] [--max-io-size SIZE]\n\
@@ -499,9 +499,10 @@ fn run() -> Result<i32, String> {
         None
     };
     observe::info(format_args!(
-        "cubestord starting threads {:?} conn-batch {} metrics {} perf {} debug {} readonly {}",
+        "cubestord starting threads {:?} conn-batch {} accept-queue {} metrics {} perf {} debug {} readonly {}",
         common.threads,
         common.conn_batch,
+        common.accept_queue,
         common.collect_metrics(runtime.debug),
         common.perf,
         runtime.debug,
@@ -548,9 +549,10 @@ fn run() -> Result<i32, String> {
             }
         }
     }
-    let control = match control::ControlServer::start_with_backend(
+    let control = match control::ControlServer::start_with_accept_queue(
         control_addr,
         Some(std::sync::Arc::clone(&backend)),
+        common.accept_queue,
     ) {
         Ok(control) => control,
         Err(err) => {

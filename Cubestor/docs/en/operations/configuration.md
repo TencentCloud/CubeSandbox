@@ -15,6 +15,7 @@ Keys are case-insensitive and `_` and `-` are equivalent. Boolean values accept 
 | --- | --- | --- |
 | `threads` | 4 × online CPUs, clamped to 16–256 | Worker threads; must be at least 1 (applies to NBD, NVMe, and ublk) |
 | `conn-batch` | 8 | Maximum events handled per epoll wakeup (NBD and NVMe) |
+| `accept-queue` | 512 | Bounded pending-connection queue capacity in front of the fixed worker pools for `control-socket`, `ublk` control, and `nbd`/`nvme` handshakes, and the matching socket `listen(2)` backlog (`1..=65536`, backlog clamped to `128..=65535` and kernel `net.core.somaxconn`; CLI flag: `--accept-queue`) |
 | `readonly` | `false` | Export every volume read-only |
 | `pidfile` | unset | File held with a non-blocking exclusive lock |
 | `log-level` | `info` | `error`, `warn`, `info`, or `debug` |
