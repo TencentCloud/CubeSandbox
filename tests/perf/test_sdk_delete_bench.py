@@ -98,11 +98,11 @@ class DeleteBenchTests(unittest.TestCase):
         module.start()
         self.addCleanup(module.stop)
 
-    def invoke(self, population, levels, *extra):
+    def invoke(self, population, levels, *extra, confirm_timeout="2"):
         args = [
             "--population", str(population), "--levels", levels,
             "--rounds", "1", "--create-workers", "2", "--template", "tpl",
-            "--poll-interval", "0.01", "--confirm-timeout", "0.2",
+            "--poll-interval", "0.01", "--confirm-timeout", confirm_timeout,
             "--output", str(self.output), *extra,
         ]
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -163,7 +163,7 @@ class DeleteBenchTests(unittest.TestCase):
 
     def test_unconfirmed_deletion_has_no_absence_time(self):
         self.cluster.delay_polls = 1000000
-        self.assertEqual(self.invoke(1, "1"), 1)
+        self.assertEqual(self.invoke(1, "1", confirm_timeout="0.2"), 1)
         summary = self.summary()
         self.assertFalse(summary["ok"])
         batch, = summary["batches"]

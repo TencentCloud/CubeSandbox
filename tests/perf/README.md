@@ -52,7 +52,7 @@ bash tests/perf/cubebench.sh delete-bench --population 250 \
 
 | 指标 | 测量口径 |
 |---|---|
-| SDK P50 / P95 | 同一批中单个 `Sandbox.kill()` 调用的耗时，按 nearest rank 计算。并发为 1 时只有一个样本 |
+| SDK P50 / P95 | 同一批中单个 `Sandbox.kill()` 调用的耗时，按 nearest rank 计算。并发为 1 时只有一个样本。存量核验会关闭句柄连接以限制文件描述符数，因此每次计时删除都包含重新建连的耗时 |
 | Last response | 从同步发起删除到最后一个 SDK 调用返回 |
 | All absent | 从同步发起删除到所有目标的 `get_info()` 都返回 404。查询在全部删除调用返回后开始，包含轮询开销，不能证明底层资源已全部释放 |
 

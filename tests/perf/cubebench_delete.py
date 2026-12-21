@@ -235,6 +235,7 @@ def markdown(result):
         rows.append(row + f" {times[math.ceil(c * 0.5) - 1]:.3f} | {times[math.ceil(c * 0.95) - 1]:.3f} |"
                     f" {batch['ack_ms']:.3f} | {batch['absent_ms']:.3f} |")
     rows += ["", "SDK percentiles use nearest rank within one wave. For C1 both are the single observation.",
+             "Each timed kill() opens a fresh connection because population checks close handles to cap fds.",
              "Batch times start at release. All absent includes polling for a 404 on each target."]
     if not result["ok"]:
         rows += ["", f"**Incomplete** — {result['error'] or 'cleanup failed'}. Check summary.json."]
