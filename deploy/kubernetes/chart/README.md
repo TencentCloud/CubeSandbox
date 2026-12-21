@@ -478,6 +478,37 @@ Built-in MySQL and Redis use StatefulSet `volumeClaimTemplates` by default.
 For a release named `cube`, the generated claims are owned by the StatefulSet
 Pod, such as `mysql-data-cube-mysql-0` and `redis-data-cube-redis-0`.
 
+### Template build callback token
+
+CubeTemplateCenter authenticates build-status callbacks to CubeMaster with
+`CUBE_TEMPLATE_CALLBACK_TOKEN`. By default both Deployments read
+`cube-template-callback-token` from the release Secret. Helm reuses that token
+when `lookup` can read it. Offline renders such as `helm template` generate a
+fresh token each time. Applying a changed Secret and restarting only one
+consumer can leave the two processes using different tokens.
+
+For GitOps or CI pipelines that render manifests offline, provision a separate
+Secret in the release namespace with a non-empty token, then set these values.
+
+```yaml
+controlPlane:
+  templateCallback:
+    existingSecret: cube-template-callback
+    existingSecretKey: token  # optional, defaults to token
+```
+
+Both Deployments reference this key directly via `secretKeyRef`. The chart
+omits the callback key from the release Secret and never reads or writes the
+external token. Remove any `CUBE_TEMPLATE_CALLBACK_TOKEN` overrides from
+`global.env`, `controlPlane.master.env` and `controlPlane.templateCenter.env`.
+If using an external CubeMaster, configure it with the same token.
+
+To migrate, first copy the verified active token into the new Secret and
+confirm the key is available before upgrading. Drain in-flight builds before
+restarting CubeTemplateCenter. For later rotations, coordinate a restart of
+both Deployments while builds are paused. Running containers keep the value
+they read at startup.
+
 ### Tencent Cloud TKE preset
 
 Layer `runtime-values.yaml` on top of `values-tke.yaml` to have the chart

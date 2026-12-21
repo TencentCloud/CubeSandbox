@@ -377,6 +377,13 @@ controlPlane:
     # existing CUBEMASTER_ROOTFS_ARTIFACT_STORE_DIR mount.
     fsRoot: ""
 
+  # Shared by CubeMaster and CubeTemplateCenter for build-status callbacks.
+  # Leave existingSecret empty to keep the chart-managed token. For offline
+  # rendering, provision a Secret in the release namespace before deployment.
+  templateCallback:
+    existingSecret: ""
+    existingSecretKey: token
+
   # Standalone template build service (CubeTemplateCenter). REQUIRED.
   #
   # CubeTemplateCenter is the ONLY component that builds template ext4 images
