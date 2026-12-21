@@ -116,8 +116,9 @@ cubemastercli tpl create-from-image \
   已启用的 `global_deny_out` 优先于沙箱放行，`operator_allow_out` 优先于沙箱拒绝。
 - IP 协议隔离测试在测试机上临时监听同一端口的 TCP 和 UDP，不使用 DNS 端口。
   默认使用测试机的默认路由源地址，可用 `SDK_E2E_NODE_IP` 指定本机地址。
-  请确保对照沙箱能访问这些临时端口，且测试机能响应 ICMP 回显。
-  用例先验证连通性，再创建受限沙箱检查隔离，不修改全局策略。
+  fixture 会先在本机校验两个监听端口，再通过显式配置 `allow_out` 放行
+  `SDK_E2E_NODE_IP` 的沙箱预检 TCP、UDP 与 ICMP 连通性（默认沙箱策略会拒绝
+  私有节点地址），随后创建更窄的受限沙箱检查隔离，不修改全局策略。
 
 ## 快速开始
 

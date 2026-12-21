@@ -25,6 +25,7 @@ from cubesandbox._exceptions import ApiError, TemplateNotFoundError
 
 from cases.templates.test_alias import DEFAULT_IMAGE
 from framework.build_throttle import template_build_slot
+from framework.lifecycle import wait_until_sandbox_data_plane_ready
 from framework.parallel import scale_timeout_for_xdist
 
 pytestmark = [
@@ -35,6 +36,7 @@ pytestmark = [
 ]
 
 DEFAULT_WRITABLE_LAYER_SIZE = "1G"
+_SANDBOX_TTL_SECONDS = 120
 
 # Annotation stamped on the stored create request with the built artifact id.
 _ARTIFACT_ID_ANNOTATION = "cube.master.rootfs.artifact.id"
@@ -105,7 +107,24 @@ def _kill(sandbox) -> None:
             pass
 
 
-def _read_etc_hosts(sandbox: Sandbox) -> str:
+def _read_etc_hosts(
+    sandbox: Sandbox, *, sandbox_ttl: int = _SANDBOX_TTL_SECONDS
+) -> str:
+    """Wait for envd readiness, then read ``/etc/hosts`` from the sandbox.
+
+    Caps readiness polling strictly below ``sandbox_ttl`` so xdist timeout
+    scaling cannot outlive the sandbox. Once ``true`` succeeds over the data
+    plane, ``cat /etc/hosts`` runs once and fails immediately on non-zero exit.
+    """
+    readiness_timeout = min(
+        scale_timeout_for_xdist(60),
+        max(sandbox_ttl - 30, 30),
+    )
+    wait_until_sandbox_data_plane_ready(
+        sandbox,
+        timeout=readiness_timeout,
+        command_timeout=10.0,
+    )
     result = sandbox.commands.run("cat /etc/hosts", timeout=30)
     assert result.exit_code == 0, (
         f"reading /etc/hosts failed (exit={result.exit_code})\n"
@@ -150,7 +169,9 @@ def test_template_hosts_land_in_sandbox_etc_hosts(sdk_backend, sdk_e2e_config):
             label="hosts_basic",
         )
 
-        sandbox = Sandbox.create(template=template_id, timeout=120, config=cfg)
+        sandbox = Sandbox.create(
+            template=template_id, timeout=_SANDBOX_TTL_SECONDS, config=cfg
+        )
         hosts = _read_etc_hosts(sandbox)
         assert "10.0.0.8 registry.internal" in hosts, hosts
         assert "10.0.0.8 git.internal" in hosts, hosts
@@ -249,7 +270,9 @@ def test_template_hosts_survive_a_shared_rootfs_artifact(
             (first, "10.0.0.8 registry.internal", "mirror.internal"),
             (second, "10.0.0.9 mirror.internal", "registry.internal"),
         ):
-            sandbox = Sandbox.create(template=template_id, timeout=120, config=cfg)
+            sandbox = Sandbox.create(
+                template=template_id, timeout=_SANDBOX_TTL_SECONDS, config=cfg
+            )
             sandboxes.append(sandbox)
             hosts = _read_etc_hosts(sandbox)
             assert expect in hosts, hosts

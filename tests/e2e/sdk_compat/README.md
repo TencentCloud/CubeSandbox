@@ -130,9 +130,11 @@ The suite still requires a ready `CUBE_TEMPLATE_ID` for preflight.
   overrides sandbox allows, and `operator_allow_out` overrides sandbox denies.
 - IP protocol isolation tests bind TCP and UDP to the same ephemeral port
   on the test host, independent of DNS grants. Set `SDK_E2E_NODE_IP` to a
-  local address if the default route's source address is unsuitable. Allow
-  ephemeral ports and ICMP echo from the control sandbox. The tests verify
-  connectivity before creating a restricted sandbox and never change global policy.
+  local address if the default route's source address is unsuitable. The fixture
+  validates both listeners locally and preflights sandbox-to-node TCP, UDP, and
+  ICMP reachability with an explicit `allow_out` rule for `SDK_E2E_NODE_IP`
+  (the default sandbox policy denies private node addresses), then creates
+  narrower restricted sandboxes to check isolation without changing global policy.
 
 ## Quick Start
 
