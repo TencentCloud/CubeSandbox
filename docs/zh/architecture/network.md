@@ -223,7 +223,7 @@ CubeVS 完全在内核态执行每沙箱的出站网络策略，使用 LPM（最
 - 精确匹配，例如 `qq.com` —— 只匹配 `qq.com` 本身。
 - 通配前缀，例如 `*.qq.com` —— 匹配 `a.qq.com` 等子域名，但不匹配顶级域名本身。
 
-沙箱发出 DNS 查询时，`from_cube` 先检查沙箱 DNS 学习标志、格式正确的 DNS payload 和 `global_deny_out`。当 `dns_learn_ipchk` 要求校验服务器 IP 时，仅当 `allow_out_v3` 存在静态 `(解析器 IP, 53, UDP)` `/56` 行（`key_prefixlen == 56` 且 `expires_at_ns == 0`）时才进入学习流水线。`/56` 查找可能回退命中更宽的 `/48` 或 `/32` 行，这些命中不能授权学习。允许学习时，再提取查询名并到 `dns_allow_v2` 中查找。若域名被允许，就将该次查询的 id 与源端口记入 `dns_query_track`。响应回来时，`from_world` 在 `dns_query_track` 中匹配。可以学习的正向 A 应答不会转发给沙箱：内核把帧交给 Cubelet，由它把每个解析出的 IP 写入该沙箱的 `allow_out_v3`（过期时间取自 DNS TTL），再把帧注入 TAP。DNS 回收器按与 NAT 会话回收器一致的方式清理过期条目。
+沙箱发出 DNS 查询时，`from_cube` 先检查沙箱 DNS 学习标志、UDP payload 是否足够容纳 DNS 头部（`dns_payload_offset`）和 `global_deny_out`。当 `dns_learn_ipchk` 要求校验服务器 IP 时，仅当 `allow_out_v3` 存在静态 `(解析器 IP, 53, UDP)` `/56` 行（`key_prefixlen == 56` 且 `expires_at_ns == 0`）时才进入学习流水线。`/56` 查找可能回退命中更宽的 `/48` 或 `/32` 行，这些命中不能授权学习。若跳过学习，查询走普通 UDP NAT，DNS 应答仍回到客户机；在 deny-all 下，随后连接该 IP 会失败。允许学习时，`dns_handle_query` 再提取查询名并到 `dns_allow_v2` 中查找。若域名被允许，就将该次查询的 id 与源端口记入 `dns_query_track`。响应回来时，`from_world` 在 `dns_query_track` 中匹配。可以学习的正向 A 应答不会转发给沙箱：内核把帧交给 Cubelet，由它把每个解析出的 IP 写入该沙箱的 `allow_out_v3`（过期时间取自 DNS TTL），再把帧注入 TAP。DNS 回收器按与 NAT 会话回收器一致的方式清理过期条目。
 
 Cubelet 在这条投递路径上。它停机期间，命中域名规则的 DNS 会被阻断。没有命中规则的名字，以及否定应答和截断应答，仍由数据面转发。已经学到的地址留在内核 map 里，直到 TTL 到期。
 
