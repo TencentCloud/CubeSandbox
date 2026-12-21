@@ -9,6 +9,26 @@ TMP_GIT_CREDENTIALS ?= /tmp/.cube-sandbox-builder-tmp-git-credentials
 BUILDER_CMD ?= bash
 BUILDER_RUN_EXTRA_MOUNTS ?=
 BUILDER_RUN_LABELS ?=
+# Set to 1 (or true/yes/on) to force a --no-cache rebuild of $(BUILDER_IMAGE)
+# even when the image already exists. Empty or 0 (or false/no/off) skips
+# building when the image is already present.
+BUILDER_FORCE_REBUILD ?= 0
+_BUILDER_FORCE_REBUILD_VAL := $(strip $(BUILDER_FORCE_REBUILD))
+ifeq ($(_BUILDER_FORCE_REBUILD_VAL),)
+_BUILDER_FORCE_REBUILD := 0
+else ifeq ($(words $(_BUILDER_FORCE_REBUILD_VAL)),1)
+ifneq ($(filter 1 true TRUE True yes YES Yes on ON On,$(_BUILDER_FORCE_REBUILD_VAL)),)
+_BUILDER_FORCE_REBUILD := 1
+else ifneq ($(filter 0 false FALSE False no NO No off OFF Off,$(_BUILDER_FORCE_REBUILD_VAL)),)
+_BUILDER_FORCE_REBUILD := 0
+else
+$(warning BUILDER_FORCE_REBUILD='$(BUILDER_FORCE_REBUILD)' is not recognized by builder-image; expected 1/0 (or true/false/yes/no/on/off) -- treating as disabled)
+_BUILDER_FORCE_REBUILD := 0
+endif
+else
+$(warning BUILDER_FORCE_REBUILD='$(BUILDER_FORCE_REBUILD)' is not recognized by builder-image; expected 1/0 (or true/false/yes/no/on/off) -- treating as disabled)
+_BUILDER_FORCE_REBUILD := 0
+endif
 # User the builder container runs as. Defaults to the host user so bind-mounted
 # outputs stay host-writable; privileged test targets (e.g. cubevs-test, which
 # loads eBPF / mounts bpffs) override this to 0:0 along with --privileged.
@@ -134,7 +154,7 @@ all: $(BINARIES)
 .PHONY: help
 help:
 	@printf "Targets:\n"
-	@printf "  builder-image  Build unified builder image (%s)\n" "$(BUILDER_IMAGE)"
+	@printf "  builder-image  Build unified builder image (%s; BUILDER_FORCE_REBUILD=1 for --no-cache)\n" "$(BUILDER_IMAGE)"
 	@printf "  builder-shell  Start interactive shell with persisted HOME (%s)\n" "$(BUILDER_HOME)"
 	@printf "  builder-run    Run command inside builder image (BUILDER_CMD=...)\n"
 	@printf "  cubemaster    Build cubemaster and cubemastercli in Docker\n"
@@ -209,19 +229,18 @@ help:
 
 .PHONY: builder-image
 # Context is the repo root (the Dockerfile COPYs in-tree sources).
-# Rebuilds only when the image is missing or BUILDER_FORCE_REBUILD=1; existing
-# toolchain layers stay cached.
+# Skips building when the image already exists unless BUILDER_FORCE_REBUILD is
+# enabled (1/true/yes/on). Missing-image builds reuse Docker's layer cache;
+# forced rebuilds pass --no-cache to rebuild from scratch.
 builder-image:
-	@need_build=0; \
-	if [ -n "$(BUILDER_FORCE_REBUILD)" ]; then \
-		need_build=1; \
-	elif ! docker image inspect $(BUILDER_IMAGE) >/dev/null 2>&1; then \
+	@need_build=$(_BUILDER_FORCE_REBUILD); \
+	if [ "$$need_build" -eq 0 ] && ! docker image inspect "$(BUILDER_IMAGE)" >/dev/null 2>&1; then \
 		need_build=1; \
 	fi; \
 	if [ "$$need_build" -eq 0 ]; then \
 		printf 'Builder image %s already present, skipping build (set BUILDER_FORCE_REBUILD=1 to rebuild)\n' "$(BUILDER_IMAGE)"; \
 	else \
-		docker build $(if $(filter-out 0,$(BUILDER_FORCE_REBUILD)),--no-cache) $(BUILDER_BUILD_ARGS) \
+		docker build $(if $(filter 1,$(_BUILDER_FORCE_REBUILD)),--no-cache) $(BUILDER_BUILD_ARGS) \
 			-t $(BUILDER_IMAGE) -f $(BUILDER_DOCKERFILE) .; \
 	fi
 

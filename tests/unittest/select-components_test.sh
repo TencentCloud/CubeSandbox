@@ -214,6 +214,9 @@ assert_all "matrix filter forces all"
 files=(tests/unittest/run.sh)
 assert_set "run.sh no-op"
 
+files=(tests/unittest/builder-image_test.sh)
+assert_set "builder-image test no-op"
+
 files=(tests/unittest/unit-test-matrix_test.sh)
 assert_set "matrix test no-op"
 

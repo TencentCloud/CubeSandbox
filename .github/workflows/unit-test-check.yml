@@ -32,6 +32,7 @@ on:
       - 'examples/volume/juicefs/controller/**'
       - 'tests/perf/**'
       - 'tests/unittest/run.sh'
+      - 'tests/unittest/builder-image_test.sh'
       - 'tests/unittest/select-components.sh'
       - 'tests/unittest/select-components_test.sh'
       - 'tests/unittest/unit-test-matrix.jq'
@@ -70,6 +71,7 @@ on:
       - 'examples/volume/juicefs/controller/**'
       - 'tests/perf/**'
       - 'tests/unittest/run.sh'
+      - 'tests/unittest/builder-image_test.sh'
       - 'tests/unittest/select-components.sh'
       - 'tests/unittest/select-components_test.sh'
       - 'tests/unittest/unit-test-matrix.jq'
@@ -145,6 +147,8 @@ jobs:
           bash -n tests/unittest/run.sh
           tests/unittest/run.sh --list >/dev/null
           tests/unittest/run.sh --help >/dev/null
+          bash -n tests/unittest/builder-image_test.sh
+          bash tests/unittest/builder-image_test.sh
           bash -n tests/unittest/select-components.sh
           bash tests/unittest/select-components_test.sh
           bash -n tests/unittest/unit-test-matrix_test.sh

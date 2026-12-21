@@ -65,6 +65,7 @@ __pycache__
 # stays ignored except these files; run.sh and run_sdk_test.sh are already tracked.
 !/tests/unittest/
 /tests/unittest/*
+!/tests/unittest/builder-image_test.sh
 !/tests/unittest/select-components.sh
 !/tests/unittest/select-components_test.sh
 !/tests/unittest/unit-test-matrix.jq

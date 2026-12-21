@@ -104,7 +104,7 @@ while IFS= read -r file || [[ -n "${file}" ]]; do
 		# is host-only, the guard below also falls back to the full set.
 		makefile_changed=1
 		;;
-	tests/unittest/run.sh | tests/unittest/select-components_test.sh | tests/unittest/unit-test-matrix_test.sh)
+	tests/unittest/run.sh | tests/unittest/builder-image_test.sh | tests/unittest/select-components_test.sh | tests/unittest/unit-test-matrix_test.sh)
 		# Validated on their own; they do not select component lanes.
 		;;
 	CubeAPI/*)
