@@ -17,6 +17,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/qos"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/pkgs/kernelcmdline"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
@@ -370,95 +371,7 @@ func validateSnapshotName(name string) error {
 }
 
 func validateTemplateCubeNetworkConfig(cfg *types.CubeNetworkConfig) error {
-	if cfg == nil || !hasDomainAllowOutTarget(cfg.AllowOut) {
-		return nil
-	}
-	if cfg.AllowInternetAccess != nil && !*cfg.AllowInternetAccess {
-		return nil
-	}
-	if hasDenyAllIPv4Target(cfg.DenyOut) {
-		return nil
-	}
-	return errors.New("when specifying allowed domains in allow_out, you must disable public outbound traffic or include '0.0.0.0/0' in deny_out to block all other traffic")
-}
-
-func hasDomainAllowOutTarget(targets []string) bool {
-	for _, target := range targets {
-		if isDomainAllowOutTarget(target) {
-			return true
-		}
-	}
-	return false
-}
-
-func hasDenyAllIPv4Target(targets []string) bool {
-	for _, target := range targets {
-		if strings.TrimSpace(target) == "0.0.0.0/0" {
-			return true
-		}
-	}
-	return false
-}
-
-func isDomainAllowOutTarget(target string) bool {
-	target = strings.TrimSpace(target)
-	// A port-scoped entry ("<host>:<port>:tcp|udp", "<host>:icmp") is a domain
-	// target when its host is; its full syntax is validated by CubeAPI and
-	// Cubelet. IPv6 literals and CIDRs also contain ':' and are not.
-	if addr, _, _ := strings.Cut(target, "/"); strings.Contains(target, ":") &&
-		!(strings.Contains(addr, ":") && net.ParseIP(addr) != nil) {
-		host, _, _ := strings.Cut(target, ":")
-		return isDomainAllowOutTarget(host)
-	}
-	if target == "" || strings.Contains(target, "/") || net.ParseIP(target) != nil {
-		return false
-	}
-	if isDottedDecimalLikeTarget(target) {
-		return false
-	}
-	domain := strings.ToLower(strings.TrimSuffix(target, "."))
-	if strings.HasPrefix(domain, "*.") {
-		domain = strings.TrimPrefix(domain, "*.")
-	} else if strings.Contains(domain, "*") {
-		return false
-	}
-	return isValidDNSDomainName(domain)
-}
-
-func isDottedDecimalLikeTarget(target string) bool {
-	parts := strings.Split(strings.TrimSuffix(target, "."), ".")
-	if len(parts) != 4 {
-		return false
-	}
-	for _, part := range parts {
-		if part == "" {
-			return false
-		}
-		for _, ch := range part {
-			if ch < '0' || ch > '9' {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func isValidDNSDomainName(domain string) bool {
-	if domain == "" || len(domain) >= 255 {
-		return false
-	}
-	for _, label := range strings.Split(domain, ".") {
-		if label == "" || len(label) > 63 || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
-			return false
-		}
-		for _, ch := range label {
-			if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' {
-				continue
-			}
-			return false
-		}
-	}
-	return true
+	return sandbox.ValidateCubeNetworkConfig(cfg)
 }
 
 func containsString(items []string, target string) bool {

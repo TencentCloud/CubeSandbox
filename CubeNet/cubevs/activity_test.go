@@ -37,6 +37,8 @@ func TestActivityWireFormat(t *testing.T) {
 		t.Fatal("redundant activity_events perf map should be removed")
 	}
 	if unsafe.Sizeof(mvmMetadata{}) != 128 ||
+		unsafe.Offsetof(mvmMetadata{}.DNSPolicyFlags) != 72 ||
+		unsafe.Offsetof(mvmMetadata{}.PolicyVersion) != 76 ||
 		unsafe.Offsetof(mvmMetadata{}.LastActiveNS) != 80 ||
 		unsafe.Offsetof(mvmMetadata{}.Reserved) != 88 {
 		t.Fatal("TAP metadata ABI changed")

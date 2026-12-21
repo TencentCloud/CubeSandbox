@@ -204,6 +204,7 @@ can set it to `false`.
 - `cubeNode.network.autoDetectEthName=true` detects the primary NIC of the Big Pod and sets Cubelet `eth_name`.
 - To use the node IP, set `cubeNode.hostNetwork: true` with `pause-resume`. Switching an existing release requires [draining and retiring the old workloads](../../../docs/guide/kubernetes/upgrade.md#switching-the-big-pod-network-mode).
 - `hostPaths.devShm` (default `/dev/shm`) is mounted at cubelet's `/dev/shm`. That host per-boot tmpfs holds network recovery state (`/dev/shm/cubelet/network-runtime/state`), CubeVS policy snapshots, and ivshmem segments. It survives Pod recreation and is cleared on node reboot. The first upgrade that adds this mount recreates the Big Pod while the previous state is still in the old container's private tmpfs — drain before that upgrade.
+  - **Cubelet's network runtime fails to start if the state directory is not on tmpfs.** On each compute node, run `stat -f -c %T /dev/shm` (substitute the host path if you override `hostPaths.devShm`). The result must be `tmpfs`. Once the directory exists, verify it inside the `cubelet` container with `stat -f -c %T /dev/shm/cubelet/network-runtime/state`.
 - `cubeNode.network.cidr` patches Cubelet cubevs/sandbox CIDR (default `172.16.0.0/18`, chosen to avoid common cluster Service CIDR `192.168.0.0/16` while keeping a /18 pool). A Helm `pre-install`/`pre-upgrade` Hook fails fast when this range overlaps the cluster Service CIDR or existing ClusterIPs; set `cubeNode.network.cidrSkipConflictCheck=true` only if you accept that risk. On a cluster whose Service CIDR is `172.16.0.0/16` (e.g. TKE) layer the provider preset, such as `values-tke.yaml`.
 - `cubeNode.network.mtu` patches Cubelet `mvm_mtu`, the MTU the sandbox tap is created with and, via `VIRTIO_NET_F_MTU`, the MTU the guest configures. It must not exceed the MTU of the interface the traffic leaves through — the CNI interface, which encapsulates below 1500 (Flannel VXLAN is 1450; Calico's documented IPIP default is 1480). A guest on a 1500 tap emits frames the CNI drops, and it cannot recover on its own, because inbound ICMP fragmentation-needed is not forwarded into it, so connections stall rather than fail. The default `auto` lowers `mvm_mtu` to the detected NIC's MTU and never raises it, so it is a no-op wherever the CNI interface is already >= the packaged value; set an integer in `1280`..`65535` to pin it, or `0` to keep the packaged Cubelet `config.toml` value.
 - `cubeNode.hostNetworkChangeAck` is only for one-time migration from drained legacy DaemonSets, not ordinary StatefulSet upgrades.
@@ -871,6 +872,16 @@ CubeEgress always runs inside the Cube Node Big Pod:
 - `cube-egress` mounts `/etc/cube/ca` and exposes the loopback admin API on `127.0.0.1:9091` by default (`cubeEgress.adminPort` / `CUBE_EGRESS_ADMIN_PORT`);
 - `cube-egress-net` waits for the `cube-dev` interface, applies the upstream `CubeEgress/scripts/cube-egress-iptables-init.sh` rules, periodically reapplies them, and removes them on Pod termination;
 - CubeMaster and CubeAPI both mount the same CA Secret at `/etc/cube/ca` so template CA bake and AgentHub/OpenClaw CA injection use the same trust root.
+
+Set `cubeNode.network.cidr` for Cubelet and both egress containers. TPROXY and
+the listeners use its first usable address; remove `cubeEgress.network.tproxyOnIP`.
+Keep the MITM listener (`127.0.0.1:18443`) and policy sync volume private.
+
+Upgrade the chart and CubeEgress image together. Older images lack the
+`/admin/v1/ready` probe, which checks both HTTP and stream policy readiness.
+When reusing values, remove stale probe port overrides (default: `cubeEgress.adminPort`)
+and any readiness override pointing to `/admin/v1/health` (liveness only).
+Review [egress migration and rollback limits](../../../docs/guide/network-policy.md#upgrade-compatibility).
 
 Default CA mode is `selfSigned`; the chart creates and reuses a release-scoped Secret named `<release>-egress-ca` with:
 

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -239,23 +240,29 @@ func TestNetworkBoundary(t *testing.T) {
 			case "nil":
 				f.nilReply = true
 			case "oversize":
-				req.CubeNetworkConfig.AllowOut = []string{strings.Repeat("a", 17000)}
+				// Exercise the webhook size limit with valid, distinct DNS names.
+				for i := 0; i < 300; i++ {
+					req.CubeNetworkConfig.AllowOut = append(req.CubeNetworkConfig.AllowOut, fmt.Sprintf("%s-%d.example", strings.Repeat("a", 55), i))
+				}
 			case "l7-empty":
 				req.CubeNetworkConfig = &types.CubeNetworkConfig{}
 			case "port-scoped":
-				req.CubeNetworkConfig.AllowOut = append(req.CubeNetworkConfig.AllowOut, "203.0.113.10/32:993:tcp", "IMAP.example.com:icmp")
+				req.CubeNetworkConfig.AllowOut = append(req.CubeNetworkConfig.AllowOut, "203.0.113.10/32:993:tcp", "API.example.com:8443:HTTPS")
 			}
 			if scenario == "mixed" || scenario == "l7-only" {
 				if scenario == "l7-only" {
-					req.CubeNetworkConfig = &types.CubeNetworkConfig{}
+					req.CubeNetworkConfig = &types.CubeNetworkConfig{AllowInternetAccess: req.CubeNetworkConfig.AllowInternetAccess}
 				}
 				host := "private.example"
-				req.CubeNetworkConfig.Rules = []*types.EgressRule{{Match: &types.EgressRuleMatch{Host: &host}, Action: &types.EgressRuleAction{Allow: true, Inject: []*types.EgressRuleInject{{Header: "Authorization", Secret: "never-export"}}}}}
+				req.CubeNetworkConfig.Rules = []*types.EgressRule{{Name: "private", Match: &types.EgressRuleMatch{Host: &host}, Action: &types.EgressRuleAction{Allow: true, Inject: []*types.EgressRuleInject{{Header: "Authorization", Secret: "never-export"}}}}}
 			}
 			before, _ := json.Marshal(req)
 			rsp := UpdateNetwork(context.Background(), req)
 			after, _ := json.Marshal(req)
 			require.Equal(t, string(before), string(after))
+			if scenario == "oversize" {
+				require.Equal(t, 200, rsp.Ret.RetCode)
+			}
 			if scenario == "rpc-fail" || scenario == "nil" || scenario == "oversize" {
 				require.Empty(t, p.Events())
 				return
@@ -266,7 +273,7 @@ func TestNetworkBoundary(t *testing.T) {
 			n := data["network_egress"].(map[string]any)
 			if scenario == "port-scoped" {
 				require.Len(t, n, 4)
-				require.Equal(t, []any{"203.0.113.10:993:tcp", "imap.example.com:icmp"}, n["allowed_ports"])
+				require.Equal(t, []any{"203.0.113.10:993:tcp", "api.example.com:8443:https"}, n["allowed_ports"])
 			} else {
 				require.Len(t, n, 3)
 			}

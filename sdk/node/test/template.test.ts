@@ -4,7 +4,7 @@
 import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 
 import { Config } from "../src/config.js";
 import { TemplateNotFoundError } from "../src/exceptions.js";
@@ -134,6 +134,13 @@ describe("Template.get", () => {
 });
 
 describe("Template.build", () => {
+  it("rejects a scoped zero address before sending the template policy", async () => {
+    await expect(
+      Template.build({ image: "python:3.11-slim", allowOut: ["0.0.0.0/32:icmp"], config: makeConfig() }),
+    ).rejects.toThrow("0.0.0.0");
+    expect(requests).toHaveLength(0);
+  });
+
   it("rejects when no image is provided", async () => {
     await expect(Template.build({ config: makeConfig() })).rejects.toThrow(/image/);
   });

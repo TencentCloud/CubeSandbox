@@ -11,8 +11,8 @@
 --   PUT    /policies/{sandbox_ip}     — full replace; secrets inline in inject
 --   PATCH  /policies/{sandbox_ip}     — upsert one rule by id; secrets inline
 --   DELETE /policies/{sandbox_ip}
---   ANY    /secrets...                — 410 Gone (DEVIATION 15: removed)
 --   GET    /health                    — liveness + counts + bootstrap status
+--   GET    /ready                     — HTTP and stream policy readiness
 --   GET    /dump                      — full state (REDACTED policies)
 --
 -- Redaction:
@@ -23,8 +23,9 @@
 --   exfiltration channel. Operators must keep the source of truth
 --   externally (control plane / config store).
 
-local cjson  = require "cjson.safe"
-local policy = require "policy"
+local cjson             = require "cjson.safe"
+local policy            = require "policy"
+local sync              = require "policy_sync"
 
 local _M = {}
 
@@ -118,33 +119,106 @@ local function h_get_policies()
     return send_json(200, redact_dump(policy.dump_all()))
 end
 
+local function sync_to_stream(op, sandbox_ip, body)
+    local sock = ngx.socket.tcp()
+    sock:settimeout(3000)
+    local port = os.getenv("CUBE_EGRESS_STREAM_SYNC_PORT")
+    local ok, err
+    if port and port ~= "" then
+        ok, err = sock:connect("127.0.0.1", tonumber(port))
+    else
+        ok, err = sock:connect("unix:/var/run/openresty/stream-sync/policy.sock")
+    end
+    if not ok then
+        return nil, "stream sync connect failed: " .. tostring(err)
+    end
+    local payload, eerr = cjson.encode({ op = op, sandbox_ip = sandbox_ip, body = body })
+    if not payload then
+        sock:close()
+        return nil, "stream sync encode failed: " .. tostring(eerr)
+    end
+    local _, serr = sock:send(payload .. "\n")
+    if serr then
+        sock:close()
+        return nil, "stream sync send failed: " .. tostring(serr)
+    end
+    local line, rerr = sock:receive("*l")
+    sock:close()
+    if not line then
+        return nil, "stream sync read failed: " .. tostring(rerr)
+    end
+    local resp = cjson.decode(line)
+    if type(resp) ~= "table" or resp.ok ~= true then
+        return nil, "stream sync rejected: " .. tostring(type(resp) == "table" and resp.error or "invalid response")
+    end
+    return resp
+end
+
+local function ready()
+    local status = ngx.shared.meta_store:get("bootstrap_status")
+    return status == "ready" or status == "skipped"
+end
+
+local function h_ready()
+    if not ready() then return err_response(503, "HTTP bootstrap not ready") end
+    if not sync_to_stream("ready") then
+        return err_response(503, "stream not ready")
+    end
+    return send_json(200, { status = "ready" })
+end
+
 local function h_get_policy(sandbox_ip)
+    if not ready() then return err_response(503, "HTTP bootstrap not ready") end
     local p, err = policy.get(sandbox_ip)
     if err then return err_response(400, err) end
-    if not p then return err_response(404, "policy not found") end
-    return send_json(200, redact_policy(p))
+    local stream, serr = sync_to_stream("get", sandbox_ip)
+    if not stream then return err_response(503, serr) end
+    if not p and not stream.policy_id then return err_response(404, "policy not found") end
+    local result = redact_policy(p) or {}
+    result.stream_policy_id = stream.policy_id
+    result.stream_revision = stream.revision
+    result.stream_digest = stream.digest
+    return send_json(200, result)
+end
+
+local function apply_both(op, sandbox_ip, body)
+    if not ready() then return err_response(503, "HTTP bootstrap not ready") end
+    local ok, perr, status = sync.apply(op, sandbox_ip, body)
+    if not ok then return err_response(status or 400, perr) end
+    if op == "put" and body.revision then
+        -- Replays repair a missing stream replica from the committed HTTP
+        -- value, never from a different body carrying the same version.
+        body = policy.get(sandbox_ip)
+        if not body then return err_response(503, "policy changed during sync") end
+    end
+    local sok, serr = sync_to_stream(op, sandbox_ip, body)
+    if not sok then
+        ngx.log(ngx.ERR, "[admin] ", serr)
+        return err_response(503, serr)
+    end
+    return send_json(200, { ok = true })
 end
 
 local function h_put_policy(sandbox_ip)
     local body, err = read_json_body()
     if not body then return err_response(400, err) end
-    local ok, perr = policy.put(sandbox_ip, body)
-    if not ok then return err_response(400, perr) end
-    return send_json(200, { ok = true })
+    return apply_both("put", sandbox_ip, body)
 end
 
 local function h_patch_policy(sandbox_ip)
     local body, err = read_json_body()
     if not body then return err_response(400, err) end
-    local ok, perr = policy.patch(sandbox_ip, body)
-    if not ok then return err_response(400, perr) end
-    return send_json(200, { ok = true })
+    return apply_both("patch", sandbox_ip, body)
 end
 
 local function h_delete_policy(sandbox_ip)
-    local ok, err = policy.delete(sandbox_ip)
-    if not ok then return err_response(400, err) end
-    return send_json(200, { ok = true })
+    local args = ngx.req.get_uri_args()
+    if args.revision and (type(args.revision) ~= "string" or not tonumber(args.revision)) then
+        return err_response(400, "invalid revision")
+    end
+    return apply_both("delete", sandbox_ip, {
+        policy_id = args.policy_id, revision = tonumber(args.revision),
+    })
 end
 
 local function h_health()
@@ -175,7 +249,7 @@ end
 
 local function h_dump()
     return send_json(200, {
-        policies = redact_dump(policy.dump_all()),
+        policies      = redact_dump(policy.dump_all()),
     })
 end
 
@@ -185,13 +259,14 @@ end
 -- The capturing flag tells the dispatcher whether the pattern has a
 -- capture group; when true, the captured string is passed to handler.
 local routes = {
-    {"GET",    "^/admin/v1/health$",                     h_health,         false},
-    {"GET",    "^/admin/v1/dump$",                       h_dump,           false},
-    {"GET",    "^/admin/v1/policies$",                   h_get_policies,   false},
-    {"GET",    "^/admin/v1/policies/([%d%.]+)$",         h_get_policy,     true},
-    {"PUT",    "^/admin/v1/policies/([%d%.]+)$",         h_put_policy,     true},
-    {"PATCH",  "^/admin/v1/policies/([%d%.]+)$",         h_patch_policy,   true},
-    {"DELETE", "^/admin/v1/policies/([%d%.]+)$",         h_delete_policy,  true},
+    {"GET",    "^/admin/v1/health$",                     h_health,            false},
+    {"GET",    "^/admin/v1/ready$",                      h_ready,             false},
+    {"GET",    "^/admin/v1/dump$",                       h_dump,              false},
+    {"GET",    "^/admin/v1/policies$",                   h_get_policies,      false},
+    {"GET",    "^/admin/v1/policies/([%d%.]+)$",         h_get_policy,        true},
+    {"PUT",    "^/admin/v1/policies/([%d%.]+)$",         h_put_policy,        true},
+    {"PATCH",  "^/admin/v1/policies/([%d%.]+)$",         h_patch_policy,      true},
+    {"DELETE", "^/admin/v1/policies/([%d%.]+)$",         h_delete_policy,     true},
 }
 
 function _M.dispatch()

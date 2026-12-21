@@ -2,7 +2,7 @@
 
 By default, CubeSandbox keeps the original egress behavior: CubeVS sends sandbox outbound packets directly to the node's primary network interface. This is simple and works well for single-NIC nodes, but it does not let the Linux routing table choose another egress device, such as a secondary NIC, GRE tunnel, VXLAN device, VPN interface, or policy-routed path.
 
-The optional **cube-router** mode changes only the host-side egress path. Sandbox network policy, DNS allow-list learning, CubeEgress L7 proxying, and port mapping keep their existing semantics.
+The optional **cube-router** mode changes only the host-side egress path. Sandbox network policy, static TCP port steering, CubeEgress L7 proxying, and port mapping keep their existing semantics.
 
 ## When To Enable It
 

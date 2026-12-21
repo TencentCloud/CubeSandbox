@@ -1,0 +1,91 @@
+Subject: [PATCH] stream: allow a per-session proxy_protocol value
+
+Keep the static on/off/v2 parser. Evaluate a variable before connecting,
+never mutate the shared server config, and reject unset or invalid values.
+
+--- a/bundle/nginx-1.29.2/src/stream/ngx_stream_proxy_module.c
++++ b/bundle/nginx-1.29.2/src/stream/ngx_stream_proxy_module.c
+@@ -32,4 +32,5 @@
+     ngx_flag_t                       next_upstream;
+     ngx_uint_t                       proxy_protocol;
++    ngx_stream_complex_value_t      *proxy_protocol_value;
+     ngx_flag_t                       half_close;
+     ngx_stream_upstream_local_t     *local;
+@@ -64,2 +65,4 @@
++static char *ngx_stream_proxy_protocol_slot(ngx_conf_t *cf,
++    ngx_command_t *cmd, void *conf);
+ static void ngx_stream_proxy_handler(ngx_stream_session_t *s);
+ static ngx_int_t ngx_stream_proxy_eval(ngx_stream_session_t *s,
+@@ -257,4 +260,4 @@
+     { ngx_string("proxy_protocol"),
+-      NGX_STREAM_MAIN_CONF|NGX_STREAM_SRV_CONF|NGX_CONF_FLAG,
+-      ngx_conf_set_enum_slot,
++      NGX_STREAM_MAIN_CONF|NGX_STREAM_SRV_CONF|NGX_CONF_TAKE1,
++      ngx_stream_proxy_protocol_slot,
+       NGX_STREAM_SRV_CONF_OFFSET,
+@@ -412,2 +415,32 @@
++static char *
++ngx_stream_proxy_protocol_slot(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
++{
++    ngx_stream_proxy_srv_conf_t         *pscf = conf;
++    ngx_stream_compile_complex_value_t   ccv;
++    ngx_str_t                           *args;
++
++    if (pscf->proxy_protocol != NGX_CONF_UNSET_UINT) {
++        return "is duplicate";
++    }
++    args = cf->args->elts;
++    if (ngx_stream_script_variables_count(&args[1]) == 0) {
++        return ngx_conf_set_enum_slot(cf, cmd, conf);
++    }
++    pscf->proxy_protocol_value = ngx_pcalloc(cf->pool,
++                                            sizeof(ngx_stream_complex_value_t));
++    if (pscf->proxy_protocol_value == NULL) {
++        return NGX_CONF_ERROR;
++    }
++    ngx_memzero(&ccv, sizeof(ccv));
++    ccv.cf = cf;
++    ccv.value = &args[1];
++    ccv.complex_value = pscf->proxy_protocol_value;
++    pscf->proxy_protocol = 0;
++    if (ngx_stream_compile_complex_value(&ccv) != NGX_OK) {
++        return NGX_CONF_ERROR;
++    }
++    return NGX_CONF_OK;
++}
++
+ static void
+ ngx_stream_proxy_handler(ngx_stream_session_t *s)
+@@ -749,1 +782,26 @@
+-    u->proxy_protocol = pscf->proxy_protocol;
++    u->proxy_protocol = pscf->proxy_protocol;
++    if (pscf->proxy_protocol_value) {
++        ngx_str_t         value;
++        ngx_conf_enum_t  *entry;
++
++        if (ngx_stream_complex_value(s, pscf->proxy_protocol_value, &value)
++            != NGX_OK)
++        {
++            ngx_stream_proxy_finalize(s, NGX_STREAM_INTERNAL_SERVER_ERROR);
++            return;
++        }
++        for (entry = ngx_stream_proxy_protocol; entry->name.len; entry++) {
++            if (entry->name.len == value.len
++                && ngx_strncasecmp(entry->name.data, value.data, value.len) == 0)
++            {
++                u->proxy_protocol = entry->value;
++                break;
++            }
++        }
++        if (!entry->name.len) {
++            ngx_log_error(NGX_LOG_ERR, c->log, 0,
++                          "invalid dynamic proxy_protocol");
++            ngx_stream_proxy_finalize(s, NGX_STREAM_INTERNAL_SERVER_ERROR);
++            return;
++        }
++    }
+@@ -2309,1 +2367,4 @@
++    if (conf->proxy_protocol == NGX_CONF_UNSET_UINT) {
++        conf->proxy_protocol_value = prev->proxy_protocol_value;
++    }
+     ngx_conf_merge_uint_value(conf->proxy_protocol, prev->proxy_protocol, 0);

@@ -11,8 +11,7 @@ import (
 const (
 	// defaultObjectDir is where cube-vs objects are deployed on production nodes.
 	defaultObjectDir = "/usr/local/services/cubetoolbox/cube-vs/network"
-	// defaultStateDir keeps runtime state in tmpfs so each host reboot starts from
-	// the live kernel inventory plus the state files left by the previous process.
+	// Network state must live on tmpfs. It survives a Cubelet restart, not a host reboot.
 	defaultStateDir = "/dev/shm/cubelet/network-runtime/state"
 	// defaultLegacyStateDir is the recovery input source from the old
 	// network-agent state directory. Startup recovery is the only production caller

@@ -14,9 +14,9 @@ import (
 // instead of looking up the outer map on every call.
 //
 // FD budget: each live TAP may pin up to one FD per net-policy outer
-// (allow_out_v3, deny_out, dns_allow_v2) — about 3 × active-TAP-count on Cubelet,
-// plus any Active ifindexes warmed by the DNS reaper. Entries are released only
-// on TAP destroy / startup stale-outer GC; there is no size-bounded eviction.
+// (allow_out_v3, deny_out) — about 2 × active-TAP-count on Cubelet.
+// FDs are released on inner replacement, TAP destroy or stale-outer GC;
+// there is no size-bounded eviction.
 // There is also no BPF-reload generation counter today (no reload path); if
 // pinned outers are ever recreated, call clearPolicyInnerCacheForTest-style
 // invalidation (or add a generation) before reuse.
@@ -73,6 +73,20 @@ func acquireInnerMap(outerMap *ebpf.Map, ifindex uint32, mapName string,
 		return actual.(*ebpf.Map), nil
 	}
 	return created, nil
+}
+
+// replaceCachedInner publishes a populated trie before retiring the old FD.
+// The caller must exclude other users of this TAP's cached FD. On success
+// the cache owns replacement; on failure ownership stays with the caller.
+func replaceCachedInner(outer *ebpf.Map, mapName string, ifindex uint32, replacement *ebpf.Map) error {
+	if err := outer.Update(&ifindex, replacement, ebpf.UpdateExist); err != nil {
+		return fmt.Errorf("replace %s[%d]: %w", mapName, ifindex, err)
+	}
+	key := policyInnerKey{mapName: mapName, ifindex: ifindex}
+	if old, ok := policyInnerMaps.Swap(key, replacement); ok {
+		_ = old.(*ebpf.Map).Close()
+	}
+	return nil
 }
 
 // releaseCachedInner closes and drops a cached inner FD.

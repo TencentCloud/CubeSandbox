@@ -63,7 +63,7 @@ func TestGlobalEgressDeniedBPF(t *testing.T) {
 	}
 	for name, mapSpec := range spec.Maps {
 		switch name {
-		case ".rodata", "allow_out_v3", "deny_out", "global_deny_out":
+		case ".rodata", "allow_out_v3", "deny_out", "global_deny_out", "ifindex_to_mvmmeta":
 			mapSpec.Pinning = ebpf.PinNone
 		default:
 			delete(spec.Maps, name)
@@ -242,6 +242,19 @@ func TestGlobalDenyOverridesSandboxAllowAndRevokesEstablishedSessions(t *testing
 		t.Fatal("expected established TCP egress session")
 	}
 
+	// A steered HTTPS session must obey the same node deny change, even
+	// without a change to the sandbox policy generation.
+	const httpsPort = 9443
+	row := l7Row(0, netPolicyFlagL7Required|netPolicyFlagL7Sentinel, l7PortEntry{Port: htonsPort(httpsPort), Scheme: L7SchemeHTTPS})
+	if err := allowInner.Put(row.key, row.val); err != nil {
+		t.Fatal(err)
+	}
+	httpsSyn := buildTCPPacket(hairpinInnerIP, privateTarget, hairpinClientPort, httpsPort, 1000, 0, tcpFlagSYN)
+	env.runFromCube(t, httpsSyn)
+	if sess, ok := env.egressSession(t, hairpinVmAIP, privateTarget, hairpinClientPort, httpsPort, 7); !ok || sess.L7Scheme != L7SchemeHTTPS {
+		t.Fatal("expected HTTPS steering session")
+	}
+
 	// Also establish UDP and ICMP sessions to privateTarget.
 	udpPkt := buildUDPPacket(hairpinInnerIP, privateTarget, 41000, 5353)
 	if ret, rec := env.runFromCubeRaw(t, udpPkt); ret != tcActRedirectRet || rec.Ifindex != hairpinNodeIfindex {
@@ -263,6 +276,14 @@ func TestGlobalDenyOverridesSandboxAllowAndRevokesEstablishedSessions(t *testing
 	}
 	if _, ok := env.egressSession(t, hairpinVmAIP, privateTarget, hairpinClientPort, targetPort, 7); ok {
 		t.Fatal("globally revoked TCP session was not deleted from egress_sessions")
+	}
+
+	httpsAck := buildTCPPacket(hairpinInnerIP, privateTarget, hairpinClientPort, httpsPort, 1001, 2001, tcpFlagACK)
+	if ret, out, rec := env.runFromCube(t, httpsAck); ret != tcActRedirectRet || rec.Ifindex != env.ifindex || !out.rst {
+		t.Fatal("expected HTTPS session reset after global deny")
+	}
+	if _, ok := env.egressSession(t, hairpinVmAIP, privateTarget, hairpinClientPort, httpsPort, 7); ok {
+		t.Fatal("globally revoked HTTPS session was not deleted")
 	}
 
 	// RST packet to denied IP must drop without sending another RST.

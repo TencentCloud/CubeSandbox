@@ -9,8 +9,8 @@ both requests from inside the sandbox.
 Required opt-in:
 
 - ``CUBE_E2E=1`` or pytest ``--run-e2e``
-- ``CUBE_L7_E2E_HTTP_TARGET_HOST``: a host address reachable from sandboxes
-  that is not CubeVS's node-IP fast path (a Docker bridge gateway is suitable)
+- For the HTTP inject case only, ``CUBE_L7_E2E_HTTP_TARGET_HOST``: an address
+  of the echo server reachable from sandboxes (e.g. a Docker bridge gateway)
 - ``CUBE_TEMPLATE_ID`` or pytest ``--cube-template-id``
 
 Optional:
@@ -53,22 +53,6 @@ class _HeaderEchoHandler(BaseHTTPRequestHandler):
         return
 
 
-def _option(pytestconfig: pytest.Config, option: str, env: str) -> str | None:
-    return pytestconfig.getoption(option) or os.environ.get(env)
-
-
-def _require_custom_port_e2e(pytestconfig: pytest.Config) -> tuple[str, str]:
-    if not pytestconfig.getoption("--run-e2e") and os.environ.get("CUBE_E2E") != "1":
-        pytest.skip("use --run-e2e or set CUBE_E2E=1")
-    target_host = os.environ.get("CUBE_L7_E2E_HTTP_TARGET_HOST")
-    if not target_host:
-        pytest.skip("set CUBE_L7_E2E_HTTP_TARGET_HOST to a sandbox-reachable host address")
-    template_id = _option(pytestconfig, "--cube-template-id", "CUBE_TEMPLATE_ID")
-    if not template_id:
-        pytest.skip("set CUBE_TEMPLATE_ID or --cube-template-id")
-    return target_host, template_id
-
-
 def _python_command(source: str) -> str:
     encoded = base64.b64encode(source.encode()).decode()
     return f"python3 -c \"import base64;exec(base64.b64decode('{encoded}'))\""
@@ -89,8 +73,11 @@ except urllib.error.HTTPError as error:
 """
 
 
-def test_l7_custom_http_inject_and_https_deny(pytestconfig: pytest.Config) -> None:
-    target_host, template_id = _require_custom_port_e2e(pytestconfig)
+def test_l7_custom_http_inject_and_https_deny(l7_e2e_env: tuple[str, Config]) -> None:
+    template_id, config = l7_e2e_env
+    target_host = os.environ.get("CUBE_L7_E2E_HTTP_TARGET_HOST")
+    if not target_host:
+        pytest.skip("set CUBE_L7_E2E_HTTP_TARGET_HOST to a sandbox-reachable host address")
     bind_host = os.environ.get("CUBE_L7_E2E_HTTP_BIND_HOST", "0.0.0.0")
     http_port = int(os.environ.get("CUBE_L7_E2E_HTTP_PORT", "18080"))
     https_url = os.environ.get(
@@ -104,7 +91,6 @@ def test_l7_custom_http_inject_and_https_deny(pytestconfig: pytest.Config) -> No
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
 
-    config = Config(api_url=os.environ.get("CUBE_API_URL", "http://127.0.0.1:3000"))
     rules = [
         Rule(
             name="e2e-custom-http-inject",
@@ -158,8 +144,8 @@ with opener.open({http_url!r}, timeout=20) as response:
         thread.join(timeout=5)
 
 
-def test_l7_custom_https_allow_reaches_real_upstream(pytestconfig: pytest.Config) -> None:
-    _, template_id = _require_custom_port_e2e(pytestconfig)
+def test_l7_custom_https_allow_reaches_real_upstream(l7_e2e_env: tuple[str, Config]) -> None:
+    template_id, config = l7_e2e_env
     https_url = os.environ.get(
         "CUBE_L7_E2E_HTTPS_ALLOW_URL",
         os.environ.get("CUBE_L7_E2E_HTTPS_URL", "https://tls-v1-2.badssl.com:1012/"),
@@ -168,7 +154,6 @@ def test_l7_custom_https_allow_reaches_real_upstream(pytestconfig: pytest.Config
     assert parsed.scheme == "https" and parsed.hostname and parsed.port
     assert parsed.port != 443, "custom HTTPS allow E2E requires a non-standard port"
 
-    config = Config(api_url=os.environ.get("CUBE_API_URL", "http://127.0.0.1:3000"))
     rule = Rule(
         name="e2e-custom-https-allow",
         match=Match(host=parsed.hostname, port=parsed.port, scheme="https"),

@@ -27,8 +27,7 @@ This script walks five scenarios:
     1. IP allow list — grant one, confirm another stays blocked, revoke.
     2. A live connection carried across a revoking update, which gets reset.
     3. Domain allow list — grant one, then switch the policy to another.
-    4. Revoking a domain, seen from the address it taught: the learned entry
-       goes with the rule instead of lingering until its DNS TTL expires.
+    4. Remove the last domain and check that TCP/443 is no longer steered.
     5. L7 rules — start intercepting a host mid-run, with no restart.
 
 Run:
@@ -114,28 +113,22 @@ def tcp_reachable(sandbox: Sandbox, ip: str, port: int | None = None) -> bool:
     return "REACHABLE" in result.stdout
 
 
-def resolve_ipv4(sandbox: Sandbox, domain: str) -> str:
-    """First IPv4 address the guest resolves for domain, or "" when it cannot.
-
-    Used to aim a probe at the address a domain rule taught, which is the only
-    way to observe that revoking the rule retires that address rather than
-    leaving it usable until its DNS TTL runs out.
-    """
+def probe_https(sandbox: Sandbox, domain: str, *, allowed: bool) -> str:
+    """Check the domain verdict and return the guest's actual IPv4 peer."""
     result = sandbox.commands.run(
-        f"getent ahostsv4 {domain} | awk '{{print $1; exit}}'",
-        timeout=20,
-    )
-    return result.stdout.strip()
-
-
-def https_status(sandbox: Sandbox, domain: str) -> str:
-    """HTTP status from an HTTPS request; curl reports 000 when it never connected."""
-    result = sandbox.commands.run(
-        f"curl -sS --max-time 8 -o /dev/null -w '%{{http_code}}\\n' https://{domain}/ || true",
+        f"curl -4 -sS --max-time 8 -o /dev/null -w '%{{http_code}}:%{{remote_ip}}:' "
+        f"https://{domain}/; echo $?",
         timeout=30,
     )
-    status = result.stdout.strip().splitlines()[-1] if result.stdout.strip() else "000"
-    return "BLOCKED" if status == "000" else status
+    status, peer, code = result.stdout.strip().split(":")
+    print(f"  https://{domain} -> HTTP {status}, curl exit {code}")
+    if allowed:
+        assert code == "0" and 200 <= int(status) < 400 and peer, result.stderr
+    else:
+        # A rejected SNI ends the TLS handshake (curl 35). DNS errors and
+        # timeouts also produce HTTP 000, but are not policy verdicts.
+        assert code == "35" or (code == "0" and status == "403"), result.stderr
+    return peer
 
 
 def l7_probe(sandbox: Sandbox, path: str) -> str:
@@ -232,38 +225,23 @@ def main() -> None:
             network={"allow_out": [GRANTED_DOMAIN], "allow_internet_access": False}
         )
         print(f"\ngranted domain {GRANTED_DOMAIN}")
-        print(f"  https://{GRANTED_DOMAIN} -> {https_status(sandbox, GRANTED_DOMAIN)}   (expect 200)")
-        print(f"  https://{OTHER_DOMAIN} -> {https_status(sandbox, OTHER_DOMAIN)}   (expect BLOCKED)")
+        probe_https(sandbox, GRANTED_DOMAIN, allowed=True)
+        probe_https(sandbox, OTHER_DOMAIN, allowed=False)
 
         sandbox.update_network(
             network={"allow_out": [OTHER_DOMAIN], "allow_internet_access": False}
         )
         print(f"\nswitched the allow list to {OTHER_DOMAIN}")
-        print(f"  https://{OTHER_DOMAIN} -> {https_status(sandbox, OTHER_DOMAIN)}   (expect 200)")
+        # TCP/443 still reaches CubeEgress. Only a real HTTPS request checks SNI.
+        probe_https(sandbox, GRANTED_DOMAIN, allowed=False)
+        peer = probe_https(sandbox, OTHER_DOMAIN, allowed=True)
 
-        # --- 4. Revoking a domain retires the addresses it taught -------------
-        # A domain rule does not filter by name at connect time: DNS replies are
-        # learned, and the addresses they carry become allow entries stamped with
-        # the record's TTL. So "the domain is no longer allowed" and "the address
-        # it resolved to is no longer reachable" are two different claims, and
-        # only the second one matters to a caller who wants access gone now.
-        #
-        # Probing the resolved address rather than the domain is what tells them
-        # apart. The TTL floor is 300s, so a learned entry left behind would keep
-        # working for five minutes after the rule went away.
-        sandbox.update_network(
-            network={"allow_out": [GRANTED_DOMAIN], "allow_internet_access": False}
-        )
-        learned_ip = resolve_ipv4(sandbox, GRANTED_DOMAIN)
-        if not learned_ip:
-            print(f"\ncould not resolve {GRANTED_DOMAIN}; skipping the revocation check")
-        else:
-            print(f"\ngranted {GRANTED_DOMAIN}, which resolved to {learned_ip}")
-            print(f"  {learned_ip} reachable: {tcp_reachable(sandbox, learned_ip, 443)}   (expect True)")
-
-            sandbox.update_network(network={"allow_internet_access": False})
-            print(f"\nrevoked {GRANTED_DOMAIN}")
-            print(f"  {learned_ip} reachable: {tcp_reachable(sandbox, learned_ip, 443)}   (expect False, immediately)")
+        # --- 4. Removing the last domain also removes port steering -----------
+        # Probe the previous peer directly: implicit DNS access is now gone too.
+        sandbox.update_network(network={"allow_internet_access": False})
+        print(f"\nrevoked {OTHER_DOMAIN}")
+        assert not tcp_reachable(sandbox, peer, 443), f"{peer}:443 still reachable"
+        print(f"  {peer}:443 blocked at L4")
 
         # --- 5. L7 rules ------------------------------------------------------
         # Start intercepting a host mid-run. A rule's host is allowed implicitly,

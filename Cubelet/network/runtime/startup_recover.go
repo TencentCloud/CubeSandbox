@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
@@ -72,15 +73,15 @@ func (s *NetworkController) recover() error {
 	return nil
 }
 
-// runStaleNetPolicyMapGC deletes allow_out_v3 / deny_out / dns_allow_v2 outer keys
+// runStaleNetPolicyMapGC deletes allow_out_v3 / deny_out outer keys
 // for ifindexes that are not in the live TAP set / pool. Normal TAP teardown
-// removes these keys, so the healthy startup path only scans the three outer
+// removes these keys, so the healthy startup path only scans the outer
 // maps and deletes nothing. Cleanup can be slow when failed/bypassed teardown
 // has left thousands of stale inners; that exceptional recovery work runs
 // synchronously during controller startup.
 //
 // startControllerRuntime invokes this after recover has registered every live
-// TAP, but before the DNS reaper, background pool warmup, and request handling
+// TAP, but before background pool warmup and request handling
 // can create or use another TAP lifecycle. The stillPresent/onConflict callbacks
 // remain as defensive checks for host-netdev changes outside this controller.
 func (s *NetworkController) runStaleNetPolicyMapGC() {
@@ -327,7 +328,20 @@ func lifecycleRecordsCanSupersede(winner, candidate *StateRecord) bool {
 	// Success restores Active, so port mappings and policy must match before the
 	// legacy file can be retired without a cleanup pass.
 	return samePortMappingSet(runtimeRecord.State.PortMappings, legacyRecord.State.PortMappings) &&
-		reflect.DeepEqual(runtimeRecord.State.CubeNetworkConfig, legacyRecord.State.CubeNetworkConfig)
+		sameMigratedPolicy(runtimeRecord.State, legacyRecord.State.CubeNetworkConfig)
+}
+
+// A crash after CommitSuccess can leave the original legacy file alongside
+// the migrated policy. Only the legacy side may have obsolete grants removed.
+func sameMigratedPolicy(committed *persistedState, legacy *CubeNetworkConfig) bool {
+	if committed.PolicyRevision == 0 {
+		return reflect.DeepEqual(committed.CubeNetworkConfig, legacy)
+	}
+	if committed.QuarantinedPolicy != nil {
+		return reflect.DeepEqual(committed.QuarantinedPolicy, cloneCubeNetworkConfig(legacy)) &&
+			reflect.DeepEqual(committed.CubeNetworkConfig, &CubeNetworkConfig{DenyOut: []string{"0.0.0.0/0"}})
+	}
+	return reflect.DeepEqual(committed.CubeNetworkConfig, migrateLegacyPolicy(legacy, ""))
 }
 
 func sameLegacyRuntimeIdentity(runtimeState, legacyState *persistedState) bool {
@@ -516,6 +530,9 @@ func (s *NetworkController) restoreLegacyActiveTap(tap *tapDevice, record *State
 		state.PersistMetadata = s.persistMetadata(nil, state.TapName, state.SandboxIP)
 	}
 	managed := &managedState{persistedState: *state, tap: tap}
+	if err := s.recoverPolicy(managed); err != nil {
+		return nil, false, fmt.Errorf("prepare legacy network policy for %s: %w", managed.SandboxID, err)
+	}
 	if err := s.store.WriteTmp(&managed.persistedState); err != nil {
 		return nil, true, err
 	}
@@ -549,7 +566,13 @@ func (s *NetworkController) restoreLegacyActiveTap(tap *tapDevice, record *State
 	if creatingRecord.Kind != StateFileCreating {
 		return nil, false, fmt.Errorf("legacy migration expected creating state, found %s at %s", creatingRecord.Kind, creatingRecord.Path)
 	}
-	if err := s.replaceCubeVSTap(managed.TapIfIndex, net.ParseIP(managed.SandboxIP).To4(), managed.SandboxID, managed.CubeNetworkConfig); err != nil {
+	if managed.PolicyDigest != "" || managed.EgressDelete {
+		// Bootstrap needs the dump before either proxy can confirm steering.
+		err = s.restoreRecoveredCubeVS(managed, true)
+	} else {
+		err = s.replaceCubeVSTap(managed.TapIfIndex, net.ParseIP(managed.SandboxIP).To4(), managed.SandboxID, managed.effectivePolicy())
+	}
+	if err != nil {
 		return creatingRecord, true, err
 	}
 	if ip := net.ParseIP(managed.SandboxIP).To4(); ip != nil {
@@ -628,8 +651,8 @@ func (s *NetworkController) recoverLegacyTapCleanup(tap *tapDevice, record, runt
 }
 
 func (s *NetworkController) recoverActiveTap(tap *tapDevice, record *StateRecord) error {
-	// success records are active networks. Rebuild process-local ownership and
-	// datapath state before exposing the network again.
+	// Restore active ownership and metadata here. Policy replay waits for
+	// proxy confirmation in the background after bootstrap can read the dump.
 	tap.PortMappings = append([]PortMapping(nil), record.State.PortMappings...)
 	managed := &managedState{persistedState: *record.State, tap: tap}
 	if managed.TapIfIndex != 0 && managed.TapIfIndex != tap.Index {
@@ -638,8 +661,11 @@ func (s *NetworkController) recoverActiveTap(tap *tapDevice, record *StateRecord
 	managed.TapIfIndex = tap.Index
 	managed.TapName = tap.Name
 	managed.SandboxIP = tap.IP.String()
-	if err := s.restoreRecoveredCubeVSMetadata(managed); err != nil {
-		return fmt.Errorf("restore CubeVS metadata for active sandbox %s: %w", managed.SandboxID, err)
+	if err := s.recoverPolicy(managed); err != nil {
+		return fmt.Errorf("prepare recovered network policy for %s: %w", managed.SandboxID, err)
+	}
+	if err := s.restoreRecoveredCubeVS(managed, record.State.PolicyRevision == 0 || managed.QuarantinedPolicy != nil); err != nil {
+		return fmt.Errorf("restore CubeVS state for active sandbox %s: %w", managed.SandboxID, err)
 	}
 	if err := s.claimRecoveredSuccessResources(managed); err != nil {
 		return fmt.Errorf("claim resources for active sandbox %s: %w", managed.SandboxID, err)
@@ -649,6 +675,12 @@ func (s *NetworkController) recoverActiveTap(tap *tapDevice, record *StateRecord
 	}
 	if managed.PersistMetadata == nil {
 		managed.PersistMetadata = s.persistMetadata(nil, managed.TapName, managed.SandboxIP)
+	}
+	if managed.PolicyRevision != record.State.PolicyRevision || managed.PolicyDigest != record.State.PolicyDigest ||
+		!reflect.DeepEqual(managed.CubeNetworkConfig, record.State.CubeNetworkConfig) {
+		if err := s.store.RewriteSuccess(&managed.persistedState); err != nil {
+			return fmt.Errorf("persist recovered policy for %s: %w", managed.SandboxID, err)
+		}
 	}
 	entry, err := tapPoolEntryFromDevice(managed.tap, managed.SandboxID, TapPoolActive)
 	if err != nil {
@@ -737,15 +769,17 @@ func (s *NetworkController) restoreRecoveredTap(state *managedState) error {
 	return nil
 }
 
-func (s *NetworkController) restoreRecoveredCubeVSMetadata(state *managedState) error {
+func (s *NetworkController) restoreRecoveredCubeVS(state *managedState, migrating bool) error {
 	if state == nil {
 		return nil
 	}
 	device, err := s.cubevsAdapter.GetTAPDevice(uint32(state.TapIfIndex))
 	if err != nil {
 		if errors.Is(err, ebpf.ErrKeyNotExist) {
-			CubeLog.WithContext(context.Background()).Warnf("network runtime recover cubevs tap metadata missing, restoring metadata only: sandbox_id=%s tap=%s ifindex=%d", state.SandboxID, state.TapName, state.TapIfIndex)
-			return s.upsertCubeVSTapMeta(state.TapIfIndex, net.ParseIP(state.SandboxIP).To4(), state.SandboxID)
+			if err := s.upsertCubeVSTapMeta(state.TapIfIndex, net.ParseIP(state.SandboxIP).To4(), state.SandboxID); err != nil {
+				return err
+			}
+			return s.stageRecoveredPolicy(state)
 		}
 		return fmt.Errorf("lookup cubevs TAP metadata for %s(%d): %w", state.TapName, state.TapIfIndex, err)
 	}
@@ -764,6 +798,29 @@ func (s *NetworkController) restoreRecoveredCubeVSMetadata(state *managedState) 
 			state.SandboxID, state.TapName, state.TapIfIndex, err,
 		)
 	}
+	if migrating {
+		return s.stageRecoveredPolicy(state)
+	}
+	return nil
+}
+
+// A missing map or a pre-versioned TAP cannot provide a safe policy while
+// CubeEgress is bootstrapping. Remove learned allows before attaching the
+// new filter. Versioned TAPs with intact metadata keep their last policy.
+func (s *NetworkController) stageRecoveredPolicy(state *managedState) error {
+	if state.PolicyDigest != "" || state.EgressDelete {
+		deny := &CubeNetworkConfig{DenyOut: []string{"0.0.0.0/0"}}
+		// Staging must not add operator grants before steering is ready.
+		opts, err := cubeVSTapRegistration(deny)
+		if err != nil {
+			return err
+		}
+		return s.cubevsAdapter.UpdateTAPPolicy(uint32(state.TapIfIndex), opts)
+	}
+	if err := s.updateCubeVSTapPolicy(state.TapIfIndex, state.SandboxID, state.effectivePolicy()); err != nil {
+		return err
+	}
+	state.policyPending = false
 	return nil
 }
 
@@ -949,6 +1006,9 @@ func clonePersistedState(in *persistedState) *persistedState {
 	out.ARPNeighbors = append([]ARPNeighbor(nil), in.ARPNeighbors...)
 	out.PortMappings = append([]PortMapping(nil), in.PortMappings...)
 	out.CubeNetworkConfig = cloneCubeNetworkConfig(in.CubeNetworkConfig)
+	out.QuarantinedPolicy = cloneCubeNetworkConfig(in.QuarantinedPolicy)
+	out.OperatorAllowOut = slices.Clone(in.OperatorAllowOut)
+	out.DNSAllowOutCIDRs = slices.Clone(in.DNSAllowOutCIDRs)
 	out.PersistMetadata = cloneStringMap(in.PersistMetadata)
 	return &out
 }

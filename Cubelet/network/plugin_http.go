@@ -6,6 +6,7 @@ package network
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -93,6 +94,10 @@ func (l *local) handleDumpEgressPolicies(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	policies, err := l.networkRuntime.DumpEgressPolicies(r.Context())
+	if errors.Is(err, networkruntime.ErrEgressPublishing) {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -102,7 +107,9 @@ func (l *local) handleDumpEgressPolicies(w http.ResponseWriter, r *http.Request)
 	}
 	resp := struct {
 		Policies map[string]map[string]any `json:"policies"`
-	}{Policies: policies}
+	}{
+		Policies: policies,
+	}
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(resp); err != nil {
 		log.G(r.Context()).Warnf("encode egress policies dump failed: %v", err)

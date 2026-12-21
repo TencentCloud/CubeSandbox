@@ -161,9 +161,12 @@ const token = await sb.getMcpToken();  // send as "Authorization: Bearer <token>
 
 ### Network policy
 
-Two layers can be combined inside `network`:
+Combine these options inside `network`:
 
-- **L3/L4** — `allowOut` / `denyOut` lists of CIDRs or hostnames.
+- **IP** — `allowOut` / `denyOut` accept IPv4 addresses and CIDRs.
+  `allowOut` also accepts `<ip>:<port>:tcp|udp` and `<ip>:icmp`.
+- **Domains** — `allowOut` accepts names and `*.` wildcards on HTTP/80 and
+  HTTPS/443, or `<domain>:<port>:http|https` for a single port.
 - **L7** — `rules` for host / path / SNI matching, audit, and credential
   injection using the typed `Rule` / `Match` / `Action` / `Inject` shapes.
 - **Inbound Host** — `maskRequestHost` customizes the Host CubeProxy forwards
@@ -199,27 +202,63 @@ const rules: Rule[] = [
 ];
 
 const sb = await Sandbox.create({
-  network: { allowOut: ["172.67.0.0/16"], rules },
+  allowInternetAccess: false,
+  network: { allowOut: ["*.deepseek.com:443:https"], rules },
 });
 await sb.runCode("import requests; requests.post('https://api.deepseek.com/v1/chat')");
 ```
 
-Rules are evaluated **first-match-wins** in list order. Credential injection
-only runs on HTTPS requests where SNI and Host match (server-enforced).
+On creation and `updateNetwork`, only domains in `allowOut` (including
+port-scoped domains) require `allowInternetAccess: false` or `0.0.0.0/0` in
+`denyOut`. Allow and deny `rules` can match Host or SNI without this
+restriction and do not add a deny-all entry.
+
+`match.port` requires `scheme`. Without `port`, steering and allow rules use
+HTTP/80 or HTTPS/443 (both if `scheme` is omitted). A deny without `port`
+also matches other ports already steered for that scheme, or all steered
+ports if `scheme` is omitted. To deny only HTTPS/443, set `scheme: "https"`
+and `port: 443`. A `match.host` port suffix cannot replace `match.port`: it
+requires `scheme` and must equal `match.port` or, if omitted, the scheme default.
+
+`match.host` is optional. An IPv4 address, including `/32` or a port suffix,
+requires explicit `scheme: "http"` (case-insensitive). `match.sni` accepts
+domains and wildcards with `scheme: "https"` or no scheme, never IP addresses
+or CIDRs. Omit `sni` for HTTP. These restrictions do not apply to `allowOut`.
+
+All hosts in a sandbox must use the same scheme on a given
+steered port. The single address `0.0.0.0` (including `/32` and scoped forms)
+is reserved and cannot be an `allowOut` or rule target.
+
+On each port, domain specificity selects **between** `allowOut` and `rules`:
+exact name, then longest matching wildcard suffix, then catch-all. Ties go
+to `rules`. Once `rules` wins, the first full match in list order decides;
+a deny or no full match rejects the request without fallback. An exact `allowOut` name beats
+a broader wildcard deny. When `allowOut` wins, HTTPS passes through by SNI.
+
+`action.inject` can send credentials **in cleartext** on allowed HTTP requests.
+On allowed HTTPS requests, injection requires TLS interception (MITM) and
+a Host matching the SNI. TLS passthrough never injects headers.
+
+For a valid HTTP Host or HTTPS domain SNI, if neither `rules` nor a domain
+grant wins, CubeEgress checks the original destination IP and TCP port
+against explicit IP grants in `allowOut`, then sandbox `denyOut` (including
+built-in private network denies), and otherwise allows the request.
+`allowInternetAccess: false` acts like `0.0.0.0/0` in `denyOut`.
+
+HTTPS without valid domain SNI is denied by default. It can pass through
+only if no rule covers that HTTPS port and a separate IP grant in `allowOut`
+covers the original destination IP and TCP port. Only CubeVS enforces global denies.
 
 #### E2B per-host request transforms (compat shape)
 
 For drop-in compatibility with E2B's per-host request transforms,
 `network.rules` also accepts a host-keyed mapping. Each `transform.headers`
-entry is converted into a CubeEgress L7 rule that injects the same headers on
-outbound HTTPS requests to that host:
+entry becomes a CubeEgress L7 rule with `action.inject` for that host.
+The same HTTP and HTTPS injection conditions apply:
 
 ```ts
 const sb = await Sandbox.create({
   network: {
-    // The host must still be referenced via allowOut — registering a rule
-    // alone does not grant egress.
-    allowOut: ["api.example.com"],
     denyOut: ["0.0.0.0/0"],
     rules: {
       "api.example.com": [{ transform: { headers: { "X-Header": "Content" } } }],
@@ -521,6 +560,7 @@ Direct volume content reads use `POST /volumes/:id/content-url` and send presign
 | `sb.pause(options?)` | `POST /sandboxes/:id/pause` — pause sandbox |
 | `sb.resume(timeout?)` | `POST /sandboxes/:id/resume` — resume (deprecated, use `connect`) |
 | `sb.setTimeout(timeout)` | `POST /sandboxes/:id/timeout` — set sandbox idle timeout |
+| `sb.updateNetwork(network?)` | `PUT /sandboxes/:id/network` — replace the entire egress policy, including `allowInternetAccess` |
 | `sb.kill()` | `DELETE /sandboxes/:id` — destroy sandbox |
 | `sb.createSnapshot(name?)` | `POST /sandboxes/:id/snapshots` — create a snapshot |
 | `sb.rollback(snapshotId)` | `POST /sandboxes/:id/rollback` — roll back to a snapshot |

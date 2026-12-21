@@ -55,12 +55,12 @@ pub enum SandboxState {
 pub struct SandboxNetworkConfig {
     #[serde(rename = "allowPublicTraffic", skip_serializing_if = "Option::is_none")]
     pub allow_public_traffic: Option<bool>,
-    /// Allowed outbound targets: IPv4 addresses and CIDRs, domains
-    /// (`api.example.com`, `*.example.com`), or a single IPv4 address or
-    /// domain limited to one port and protocol (`host:port:tcp`,
-    /// `host:port:udp`, `host:icmp`; a CubeSandbox extension). Domain targets
-    /// require deny-all (`allowInternetAccess=false` or `0.0.0.0/0` in
-    /// `denyOut`).
+    /// Allowed outbound targets: IPv4 addresses and CIDRs, `ip:port:tcp|udp`,
+    /// `ip:icmp`, domains (`api.example.com`, `*.example.com`), or
+    /// `domain:port:http|https`. A scoped IP may include `/32`.
+    /// The single address `0.0.0.0` is reserved; broader CIDRs are allowed.
+    /// Domains require top-level `allow_internet_access=false` or
+    /// `0.0.0.0/0` in `network.denyOut`.
     #[serde(
         rename = "allowOut",
         alias = "allow_out",
@@ -210,7 +210,8 @@ where
 ///
 /// CubeSandbox clients use the ordered rule array. E2B clients use a
 /// host-keyed map whose values are request transforms. CubeAPI normalizes both
-/// shapes into the internal ordered egress-rule model.
+/// shapes into the internal ordered egress-rule model. The map cannot specify
+/// a scheme, so its keys must be domains or wildcards, not IP addresses.
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(untagged)]
 enum SandboxNetworkRulesInput {
@@ -246,10 +247,35 @@ pub struct EgressRule {
 /// Multi-field semantics: AND across fields, OR within `method`.
 /// Comparisons on sni/host/scheme are case-insensitive.
 ///
-/// `port` + `scheme` together pin the (host, port) tuple CubeEgress intercepts.
-/// Both nil keeps the legacy default {80/http, 443/https}. When `port` is set,
-/// `scheme` MUST also be set — same-`(host, port)` rules across the policy
-/// must agree on `scheme` (the server rejects the whole policy on mismatch).
+/// `port` requires `scheme`. Without `port`, steering and allow rules use
+/// HTTP/80 or HTTPS/443 (both if `scheme` is omitted). A deny without `port`
+/// also matches other ports already steered for that scheme, or all steered
+/// ports if `scheme` is omitted. Set `match.port` to limit a deny to one port.
+/// A `host:port` suffix does not replace `match.port`: it requires `scheme`
+/// and must equal `match.port` or, if omitted, the scheme default.
+/// All rules and `allowOut` domains sharing a port in one sandbox must agree
+/// on its scheme.
+/// An IPv4 `host` (including `/32` or a port suffix) requires explicit
+/// `scheme: http`. The single address `0.0.0.0` is reserved.
+/// `sni` accepts only domains and wildcards, never IP addresses. It is allowed
+/// when `scheme` is omitted or `https`, but not with `http`.
+///
+/// `rules` alone do not require deny-all, even for domain `host` or `sni`
+/// matches. Only domains in `allowOut` (including custom ports) require it.
+///
+/// For overlaps with `allowOut`, exact names beat the longest matching
+/// wildcard, which beats a catch-all. Rules win ties and keep their original order.
+/// Once `rules` wins, a deny or no full match rejects the request without fallback.
+///
+/// For a valid HTTP Host or HTTPS domain SNI, if neither `rules` nor a domain
+/// grant wins, CubeEgress checks the original destination IP and TCP port
+/// against explicit IP grants in `allowOut`, then sandbox `denyOut` (including
+/// built-in private network denies), and otherwise allows the request.
+/// `allow_internet_access=false` acts like `0.0.0.0/0` in `denyOut`.
+///
+/// HTTPS without valid domain SNI is denied by default. It can pass through
+/// only if no rule covers that HTTPS port and a separate IP grant in `allowOut`
+/// covers the original destination IP and TCP port. Only CubeVS enforces global denies.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, ToSchema)]
 pub struct EgressRuleMatch {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -268,7 +294,7 @@ pub struct EgressRuleMatch {
 
 /// Rule action.
 ///
-/// - `allow=true`: pass the request through; optional credential injection.
+/// - `allow=true`: allow the request; optional credential injection.
 /// - `allow=false`: reject (HTTP 403); `inject` is ignored if set.
 /// - `audit` defaults to `"metadata"` server-side when omitted.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -281,8 +307,9 @@ pub struct EgressRuleAction {
     pub inject: Option<Vec<EgressRuleInject>>,
 }
 
-/// Credential injection. Only honored when `Action.allow=true` and the
-/// request is HTTPS with matching SNI/Host (downstream enforces).
+/// Inject headers only on allowed requests. HTTP sends injected credentials
+/// in cleartext. HTTPS injection requires TLS interception (MITM) and a Host
+/// matching the SNI. TLS passthrough never injects headers.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct EgressRuleInject {
     pub header: String,
@@ -318,6 +345,8 @@ pub struct E2bNetworkRule {
 /// and credential injection. E2B's are a map from host to header rewrites, with
 /// no verdict, no audit and no match beyond the host -- a strict subset, and one
 /// that its own docs note "does not allow egress on its own".
+/// The map cannot specify a scheme, so its keys must be domains or wildcards,
+/// not IP addresses.
 ///
 /// Both are accepted so an E2B client works unchanged, but the list stays the
 /// canonical form: converting our rules into E2B's map would silently drop
@@ -1302,12 +1331,11 @@ fn default_log_limit() -> i32 {
 pub struct UpdateSandboxNetworkRequest {
     #[serde(rename = "allowInternetAccess", alias = "allow_internet_access")]
     pub allow_internet_access: Option<bool>,
-    /// Allowed outbound targets: IPv4 addresses and CIDRs, domains
-    /// (`api.example.com`, `*.example.com`), or a single IPv4 address or
-    /// domain limited to one port and protocol (`host:port:tcp`,
-    /// `host:port:udp`, `host:icmp`; a CubeSandbox extension). Domain targets
-    /// require deny-all (`allowInternetAccess=false` or `0.0.0.0/0` in
-    /// `denyOut`).
+    /// Allowed outbound targets: IPv4 addresses and CIDRs, `ip:port:tcp|udp`,
+    /// `ip:icmp`, domains (`api.example.com`, `*.example.com`), or
+    /// `domain:port:http|https`. A scoped IP may include `/32`.
+    /// The single address `0.0.0.0` is reserved; broader CIDRs are allowed.
+    /// Domains require `allowInternetAccess=false` or `0.0.0.0/0` in `denyOut`.
     #[serde(rename = "allowOut", alias = "allow_out", default)]
     pub allow_out: Option<Vec<String>>,
     #[serde(rename = "denyOut", alias = "deny_out", default)]
@@ -2371,12 +2399,11 @@ pub struct CreateTemplateRequest {
     /// writes them at start; they are not stored in the rootfs image.
     #[serde(default)]
     pub hosts: Option<Vec<TemplateHost>>,
-    /// Allowed outbound targets: IPv4 addresses and CIDRs, domains
-    /// (`api.example.com`, `*.example.com`), or a single IPv4 address or
-    /// domain limited to one port and protocol (`host:port:tcp`,
-    /// `host:port:udp`, `host:icmp`; a CubeSandbox extension). Domain targets
-    /// require deny-all (`allowInternetAccess=false` or `0.0.0.0/0` in
-    /// `denyOut`).
+    /// Allowed outbound targets: IPv4 addresses and CIDRs, `ip:port:tcp|udp`,
+    /// `ip:icmp`, domains (`api.example.com`, `*.example.com`), or
+    /// `domain:port:http|https`. A scoped IP may include `/32`.
+    /// The single address `0.0.0.0` is reserved; broader CIDRs are allowed.
+    /// Domains require `allowInternetAccess=false` or `0.0.0.0/0` in `denyOut`.
     #[serde(rename = "allowOut", default)]
     pub allow_out: Option<Vec<String>>,
     /// Denied outbound CIDRs for CubeVS egress policy.

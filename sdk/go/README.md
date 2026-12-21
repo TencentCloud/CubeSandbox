@@ -416,9 +416,54 @@ ok, err := vol.Exists(ctx, "/missing") // false on 404
 
 ## L7 Egress Policy
 
+`AllowOut` and `DenyOut` accept IPv4 addresses and CIDRs. `AllowOut` also
+accepts `<ip>:<port>:tcp|udp`, `<ip>:icmp`, domains and `*.` wildcards
+(HTTP/80 and HTTPS/443), or `<domain>:<port>:http|https`. The single
+address `0.0.0.0`, including `/32` and scoped forms, is reserved and cannot be
+an `AllowOut` or rule target.
+
+On creation and `UpdateNetwork`, only domains in `AllowOut` (including
+port-scoped domains) require `AllowInternetAccess` set to false or `0.0.0.0/0`
+in `DenyOut`. Allow and deny `Rules` can match Host or SNI without this
+restriction and do not add a deny-all entry.
+
+`Match.Port` requires `Scheme`. Without `Port`, steering and allow rules use
+HTTP/80 or HTTPS/443 (both if `Scheme` is omitted). A deny without `Port`
+also matches other ports already steered for that scheme, or all steered
+ports if `Scheme` is omitted. To deny only HTTPS/443, set `Scheme: "https"`
+and `Port: 443`. A `Match.Host` port suffix cannot replace `Port`: it requires
+`Scheme` and must equal `Port` or, if omitted, the scheme default.
+
+`Match.Host` is optional. An IPv4 address, including `/32` or a port suffix,
+requires explicit `Scheme: "http"` (case-insensitive). `Match.SNI` accepts
+domains and wildcards with `Scheme: "https"` or no scheme, never IP addresses
+or CIDRs. Omit `SNI` for HTTP. These restrictions do not apply to `AllowOut`.
+
+All hosts in a sandbox must use the same scheme on a given
+steered port. Domain specificity selects **between** `AllowOut` and `Rules`:
+exact name, then longest matching wildcard suffix, then catch-all. Ties go
+to `Rules`. Once `Rules` wins, the first full match in list order decides;
+a deny or no full match rejects the request without fallback. An exact `AllowOut` name beats
+a broader wildcard deny. When `AllowOut` wins, HTTPS passes through by SNI.
+
+`Inject` can send credentials **in cleartext** on allowed HTTP requests.
+On allowed HTTPS requests, injection requires TLS interception (MITM) and
+a Host matching the SNI. TLS passthrough never injects headers.
+
+For a valid HTTP Host or HTTPS domain SNI, if neither `Rules` nor a domain
+grant wins, CubeEgress checks the original destination IP and TCP port
+against explicit IP grants in `AllowOut`, then sandbox `DenyOut` (including
+built-in private network denies), and otherwise allows the request.
+Setting `AllowInternetAccess` to false acts like `0.0.0.0/0` in `DenyOut`.
+
+HTTPS without valid domain SNI is denied by default. It can pass through
+only if no rule covers that HTTPS port and a separate IP grant in `AllowOut`
+covers the original destination IP and TCP port. Only CubeVS enforces global denies.
+
 ```go
 sb, err := client.Create(ctx, cubesandbox.CreateOptions{
 	Network: cubesandbox.NetworkOptions{
+		DenyOut: []string{"0.0.0.0/0"},
 		Rules: []cubesandbox.Rule{{
 			Name:  "github-api",
 			Match: cubesandbox.Match{Host: "api.github.com", Scheme: "https"},

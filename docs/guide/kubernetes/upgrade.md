@@ -144,7 +144,7 @@ helm test cube -n cube-system --timeout 20m --logs
 If you detect an issue during green-batch verification, the blue batch remains completely unaffected:
 
 - **Isolate the affected batch**: `cubeopscli node isolate <worker-01> <worker-02>` so new traffic stays on the untouched blue nodes.
-- **Revert the version**:
+- **Revert only to a compatible version**: After [migration to static L7 port steering](../network-policy.md#upgrade-compatibility), neither Helm rollback nor an image tag change can safely restore a DNS-learning release.
   - If the target historical revision had compute rollouts enabled and included the green nodes, run `helm rollback cube <revision> -n cube-system --wait --timeout 20m` (blue nodes already on that revision are not restarted).
   - If that revision was frozen or excluded the green nodes, use `helm upgrade` to reapply the previous image tags with the green batch explicitly targeted so those nodes are not left frozen.
 - **Canceling an active `pause-resume` rollout**: Reapply the previous settings with a chart and Operator that support `pause-resume` so the Operator restores paused sandboxes and clears its isolation.
@@ -298,7 +298,7 @@ On TKE, if a Node is missing or stays `NotReady`, the Operator retains its `VpcI
 
 ### Recovering a stalled Big Pod rollout
 
-Roll back to a healthy revision:
+Roll back to a healthy revision compatible with the [current egress policy format](../network-policy.md#upgrade-compatibility):
 
 ```bash
 helm rollback cube <revision> -n cube-system --wait --timeout 20m

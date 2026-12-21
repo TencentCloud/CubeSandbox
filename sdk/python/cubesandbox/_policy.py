@@ -56,6 +56,65 @@ def _validate_scheme(value: Any, field: str) -> Optional[str]:
     return normalized
 
 
+def _target_host(target: object) -> str:
+    """Strip port/protocol suffixes and /32 for single-address checks."""
+    if not isinstance(target, str):
+        return ""
+    host = target.partition(":")[0].strip()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    return host.removesuffix("/32").rstrip(".")
+
+
+def _is_ipv4(addr: str) -> bool:
+    import ipaddress
+
+    try:
+        ipaddress.IPv4Address(addr)
+        return True
+    except ValueError:
+        return False
+
+
+def _valid_match_cidr(target: object) -> bool:
+    if not isinstance(target, str) or "/" not in target:
+        return True
+    addr, _, suffix = target.strip().partition("/")
+    return suffix.partition(":")[0] == "32" and _is_ipv4(addr)
+
+
+def _validate_match_targets(
+    scheme: Optional[str],
+    port: Optional[int],
+    host: Any,
+    sni: Any,
+    prefix: str,
+) -> None:
+    host_name, sni_name = _target_host(host), _target_host(sni)
+    if host_name == "0.0.0.0" or sni_name == "0.0.0.0":
+        raise ValueError(f"{prefix}.host and {prefix}.sni cannot target 0.0.0.0")
+    if not _valid_match_cidr(host):
+        raise ValueError(f"{prefix}.host only supports single IPv4 /32 CIDRs, not subnets")
+    if isinstance(sni, str) and not sni.strip():
+        raise ValueError(f"{prefix}.sni must not be empty")
+    if isinstance(sni, str) and (":" in sni or "/" in sni or _is_ipv4(sni_name)):
+        raise ValueError(
+            f"{prefix}.sni must be a domain or wildcard, not an IP address or CIDR (including /32)"
+        )
+    if isinstance(host, str) and ":" in host:
+        name, _, suffix = host.partition(":")
+        expected = port if port is not None else {"http": 80, "https": 443}.get(scheme or "")
+        if not name or expected is None or suffix != str(expected):
+            raise ValueError(
+                f"{prefix}.host port requires {prefix}.scheme and must equal "
+                f"{prefix}.port or its scheme default"
+            )
+    if scheme != "http" and _is_ipv4(host_name):
+        raise ValueError(f"IPv4 {prefix}.host requires explicit {prefix}.scheme 'http'")
+    if scheme == "http" and sni is not None:
+        raise ValueError(f"{prefix}.sni cannot be used with {prefix}.scheme 'http'")
+
+
 @dataclass
 class Match:
     """
@@ -63,16 +122,21 @@ class Match:
 
     Multi-field semantics: AND across fields, OR within ``method``.
     Comparisons on sni/host/scheme are case-insensitive.
+    IPv4 hosts (including /32) require explicit ``scheme="http"``. SNI accepts
+    domains and wildcards with ``scheme="https"`` or no scheme, never IPs.
 
-    ``port`` + ``scheme`` together drive which TCP port CubeEgress intercepts
-    on the sandbox side. Both must be set together or both omitted:
+    ``port`` requires ``scheme``. Without ``port``, steering and allow rules use
+    HTTP/80 or HTTPS/443 (both if ``scheme`` is omitted). A deny without ``port``
+    also matches other ports already steered for that scheme, or all steered
+    ports if ``scheme`` is omitted. A ``host:port`` suffix does not replace
+    ``port``: it requires ``scheme`` and must equal ``port`` or, if omitted,
+    the scheme default.
+    All rules and ``allow_out`` domains sharing a port in one sandbox must
+    agree on the scheme, even when the hosts differ.
 
-    - Both omitted → default set ``{80/http, 443/https}`` (backward compatible).
-    - Both set → CubeEgress intercepts only that (host, port, scheme) tuple.
-
-    Every rule sharing the same ``(host, port)`` MUST agree on ``scheme`` —
-    a port can only route to one nginx listener (HTTP → 8080, HTTPS → 8443).
-    The server rejects the whole policy if it detects a mismatch.
+    HTTPS without valid domain SNI is denied by default. It can pass through
+    only if no rule covers that HTTPS port and a separate IP grant in
+    ``allow_out`` covers the original destination IP and TCP port.
     """
     sni: Optional[str] = None
     host: Optional[str] = None
@@ -95,12 +159,7 @@ class Match:
                 raise ValueError(f"Match.port must be in [1, 65535], got {self.port}")
             if self.scheme is None:
                 raise ValueError("Match.port requires Match.scheme to be set")
-        if self.scheme is not None and self.port is None:
-            # Legacy shape: scheme alone (no port) is still accepted server-side
-            # as a match qualifier that filters by HTTP vs HTTPS on the default
-            # {80, 443} set. This is not the new port-scoped feature, so we do
-            # NOT raise — but callers relying on it get the classic behavior.
-            pass
+        _validate_match_targets(self.scheme, self.port, self.host, self.sni, "Match")
 
     def to_wire(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {}
@@ -116,14 +175,16 @@ class Match:
             out["scheme"] = self.scheme
         if self.port is not None:
             out["port"] = self.port
-        return out
+        # Match is mutable; validate the current values before sending them.
+        return _normalize_match_dict(out)
 
 
 @dataclass
 class Inject:
     """
-    Credential injection. Only honored when ``Action.allow=True`` and the
-    request is HTTPS with matching SNI/Host (server enforces).
+    Inject headers only on allowed requests. HTTP sends injected credentials
+    in cleartext. HTTPS injection requires TLS interception (MITM) and a Host
+    matching the SNI. TLS passthrough never injects headers.
     """
     header: str
     secret: str
@@ -149,7 +210,7 @@ class Action:
     """
     Rule action.
 
-    - ``allow=True``: pass the request through; optional credential injection.
+    - ``allow=True``: allow the request; optional credential injection.
     - ``allow=False``: reject (HTTP 403); ``inject`` is ignored if set.
     - ``audit`` defaults to ``"metadata"`` server-side when omitted.
     """
@@ -213,6 +274,7 @@ def _normalize_match_dict(m: Dict[str, Any]) -> Dict[str, Any]:
             raise ValueError(f"match.port must be in [1, 65535], got {port}")
         if scheme is None:
             raise ValueError("match.port requires match.scheme to be set")
+    _validate_match_targets(scheme, port, out.get("host"), out.get("sni"), "match")
     return out
 
 
@@ -435,13 +497,15 @@ def _validate_allow_out_domains_require_deny_all(
 ) -> None:
     """Validate allow_out/deny_out targets client-side.
 
-    Port-scoped allow_out entries (``"<host>:<port>:tcp"``, ``"<host>:<port>:udp"``,
-    ``"<host>:icmp"``) must be well formed, deny_out takes none, and allow_out
+    Scoped allow_out entries (TCP/UDP/ICMP for IPs, HTTP/HTTPS for domains)
+    must be well formed, deny_out takes none, and allow_out
     domains (port-scoped ones included) require all other egress to be denied.
     """
     from ._exceptions import ApiError
 
     for target in allow_out or []:
+        if _target_host(target) == "0.0.0.0":
+            raise ApiError(f"invalid allow_out target '{target}': cannot target 0.0.0.0", 400)
         if isinstance(target, str) and _is_port_scoped_target(target.strip()):
             _parse_port_scoped_target(target.strip())
     for target in deny_out or []:
@@ -549,11 +613,11 @@ def _is_port_scoped_target(target: str) -> bool:
 
 
 def _parse_port_scoped_target(target: str) -> str:
-    """Parse ``"<host>:<port>:tcp|udp"`` or ``"<host>:icmp"`` and return the host.
+    """Parse ``"<ip>:<port>:tcp|udp"``, ``"<ip>:icmp"``, or ``"<domain>:<port>:http|https"``.
 
-    Mirrors the server: a port requires tcp or udp, icmp takes no port, and the
-    host is a single IPv4 address or a domain (no CIDR). Raises
-    :class:`ApiError` (400) otherwise.
+    Returns the normalized host string (IPv4 or domain). Raises
+    :class:`ApiError` (400) on invalid syntax or disallowed protocol for the
+    host kind.
     """
     import ipaddress
 
@@ -563,20 +627,8 @@ def _parse_port_scoped_target(target: str) -> str:
         return ApiError(f"invalid allow_out target '{target}': {reason}", 400)
 
     parts = target.split(":")
-    if len(parts) == 2:
-        if parts[1].lower() != "icmp":
-            raise bad("want <host>:<port>:tcp, <host>:<port>:udp or <host>:icmp")
-    elif len(parts) == 3:
-        port, proto = parts[1], parts[2].lower()
-        if proto == "icmp":
-            raise bad("icmp takes no port, use <host>:icmp")
-        if proto not in ("tcp", "udp"):
-            raise bad("protocol must be tcp or udp")
-        canonical = port.isascii() and port.isdigit() and not port.startswith("0")
-        if not (canonical and len(port) <= 5 and int(port) <= 65535):
-            raise bad("port must be a decimal number in 1-65535")
-    else:
-        raise bad("want <host>:<port>:tcp, <host>:<port>:udp or <host>:icmp")
+    if len(parts) not in (2, 3):
+        raise bad("want <ip>:<port>:tcp|udp, <ip>:icmp, or <domain>:<port>:http|https")
 
     host = parts[0]
     if "/" in host:
@@ -594,16 +646,43 @@ def _parse_port_scoped_target(target: str) -> str:
         host = addr
     if not host:
         raise bad("empty host")
+
+    is_ip = False
     try:
         if ipaddress.ip_address(host).version == 4:
-            return host
-        raise ApiError(f"unsupported allow_out IP target: {target}", 400)
+            is_ip = True
+        else:
+            raise ApiError(f"unsupported allow_out IP target: {target}", 400)
     except ValueError:
-        pass
-    if _is_dotted_decimal_like_target(host):
-        raise ApiError(f"unsupported allow_out IP target: {target}", 400)
-    if not _is_domain_allow_out_target(host):
-        raise ApiError(f"invalid allow_out domain target: {target}", 400)
+        if _is_dotted_decimal_like_target(host):
+            raise ApiError(f"unsupported allow_out IP target: {target}", 400)
+        if not _is_domain_allow_out_target(host):
+            raise ApiError(f"invalid allow_out domain target: {target}", 400)
+
+    if is_ip:
+        if len(parts) == 2:
+            if parts[1].lower() != "icmp":
+                raise bad("want <ip>:<port>:tcp, <ip>:<port>:udp or <ip>:icmp")
+            return host
+        port, proto = parts[1], parts[2].lower()
+        if proto == "icmp":
+            raise bad("icmp takes no port, use <ip>:icmp")
+        if proto not in ("tcp", "udp"):
+            raise bad("IP port-scoped protocol must be tcp or udp")
+        canonical = port.isascii() and port.isdigit() and not port.startswith("0")
+        if not (canonical and len(port) <= 5 and int(port) <= 65535):
+            raise bad("port must be a decimal number in 1-65535")
+        return host
+
+    # Domain target: must be <domain>:<port>:http|https.
+    if len(parts) != 3:
+        raise bad("domain port-scoped targets must be <domain>:<port>:http|https")
+    port, proto = parts[1], parts[2].lower()
+    if proto not in ("http", "https"):
+        raise bad("domain port-scoped protocol must be http or https")
+    canonical = port.isascii() and port.isdigit() and not port.startswith("0")
+    if not (canonical and len(port) <= 5 and int(port) <= 65535):
+        raise bad("port must be a decimal number in 1-65535")
     return host
 
 

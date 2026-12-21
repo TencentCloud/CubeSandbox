@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -10,7 +11,7 @@ import (
 func TestCubeVSTapRegistrationBuildsL3L4AndL7Options(t *testing.T) {
 	allowInternet := false
 	sni := "API.Example.COM."
-	host := "10.1.2.3:443"
+	host := "10.1.2.3:80"
 	cfg := &CubeNetworkConfig{
 		AllowInternetAccess: &allowInternet,
 		AllowOut:            []string{"1.1.1.1/32"},
@@ -20,7 +21,7 @@ func TestCubeVSTapRegistrationBuildsL3L4AndL7Options(t *testing.T) {
 			Match: &EgressRuleMatch{SNI: &sni},
 		}, {
 			Name:  "allow-host",
-			Match: &EgressRuleMatch{Host: &host},
+			Match: &EgressRuleMatch{Host: &host, Scheme: stringPtr("Http")},
 		}},
 	}
 
@@ -41,15 +42,12 @@ func TestCubeVSTapRegistrationBuildsL3L4AndL7Options(t *testing.T) {
 		t.Fatalf("L7AllowOut = %#v", opts.L7AllowOut)
 	}
 	got := *opts.L7AllowOut
-	if got[0].Host != "api.example.com" || got[1].Host != "10.1.2.3" {
+	if got[0] != (cubevs.L7Target{Host: "api.example.com"}) ||
+		got[1] != (cubevs.L7Target{Host: "10.1.2.3", Port: 80, Scheme: cubevs.L7SchemeHTTP}) {
 		t.Fatalf("L7AllowOut = %#v", got)
 	}
-	// No explicit port/scheme on the rules: legacy default targets.
-	for i, tgt := range got {
-		if tgt.Port != 0 || tgt.Scheme != cubevs.L7SchemeNone {
-			t.Fatalf("L7AllowOut[%d] = {Port:%d Scheme:%d}, want legacy default {0/L7SchemeNone}",
-				i, tgt.Port, tgt.Scheme)
-		}
+	if err := preparePolicy(&persistedState{CubeNetworkConfig: cfg}, false); err != nil {
+		t.Fatalf("preflight: %v", err)
 	}
 }
 
@@ -69,23 +67,17 @@ func TestCubeVSTapRegistrationBlockAll(t *testing.T) {
 func TestCubeVSTapRegistrationExtractsL7AllowOut(t *testing.T) {
 	sni := "API.Example.COM."
 	sniWildcard := "*.SNI.Example.COM"
-	hostIP := "1.2.3.4:443"
-	hostCIDR := "10.1.2.3/8"
-	hostDomain := "Gateway.Example.COM:8443"
+	hostDomain := "Gateway.Example.COM."
 	hostWildcard := "*.Gateway.Example.COM"
 	duplicateHost := "gateway.example.com"
-	invalidHost := "999.999.999.999"
 	opts, err := cubeVSTapRegistration(&CubeNetworkConfig{
 		AllowOut: []string{"8.8.8.8"},
 		Rules: []*EgressRule{
-			{Match: &EgressRuleMatch{SNI: &sni, Host: &hostIP}},
-			{Match: &EgressRuleMatch{Host: &hostCIDR}},
-			{Match: &EgressRuleMatch{Host: &hostDomain}},
+			{Match: &EgressRuleMatch{SNI: &sni, Host: &hostDomain}},
 			{Match: &EgressRuleMatch{SNI: &sni}},
 			{Match: &EgressRuleMatch{SNI: &sniWildcard}},
 			{Match: &EgressRuleMatch{Host: &hostWildcard}},
 			{Match: &EgressRuleMatch{Host: &duplicateHost}},
-			{Match: &EgressRuleMatch{Host: &invalidHost}},
 			{Match: &EgressRuleMatch{Path: stringPtr("/v1/chat")}},
 		},
 	})
@@ -98,15 +90,9 @@ func TestCubeVSTapRegistrationExtractsL7AllowOut(t *testing.T) {
 	if opts.L7AllowOut == nil {
 		t.Fatal("opts.L7AllowOut=nil, want extracted targets")
 	}
-	// Rules without explicit Port + Scheme land as legacy default targets
-	// (Port=0, Scheme=L7SchemeNone) — downstream buildL7Plan expands them
-	// to {80/http, 443/https}. Assert host projection only; port/scheme
-	// coverage is in TestExtractL7PortScheme.
-	// The first rule carries both SNI and Host: BOTH are projected (SNI
-	// first, then Host), so "api.example.com" (from SNI) and "1.2.3.4" (from
-	// Host) both appear; the later duplicate SNI is deduplicated.
+	// Project both names (SNI first), then deduplicate later occurrences.
 	wantHosts := []string{
-		"api.example.com", "1.2.3.4", "10.0.0.0/8", "gateway.example.com",
+		"api.example.com", "gateway.example.com",
 		"*.sni.example.com", "*.gateway.example.com",
 	}
 	gotTargets := *opts.L7AllowOut
@@ -206,10 +192,10 @@ func TestCubeVSTapRegistrationCatchAllSkipsNameExtraction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cubeVSTapRegistration error=%v", err)
 	}
-	if opts.DNSCatchAll == nil || len(opts.DNSCatchAll.Ports) != 2 ||
-		opts.DNSCatchAll.Ports[0].Port != 80 || opts.DNSCatchAll.Ports[0].Scheme != cubevs.L7SchemeHTTP ||
-		opts.DNSCatchAll.Ports[1].Port != 443 || opts.DNSCatchAll.Ports[1].Scheme != cubevs.L7SchemeHTTPS {
-		t.Fatalf("DNSCatchAll=%+v, want explicit 80/http and 443/https", opts.DNSCatchAll)
+	if opts.L7SteerPorts == nil || len(*opts.L7SteerPorts) != 2 ||
+		(*opts.L7SteerPorts)[0] != (cubevs.L7Port{Port: 80, Scheme: cubevs.L7SchemeHTTP}) ||
+		(*opts.L7SteerPorts)[1] != (cubevs.L7Port{Port: 443, Scheme: cubevs.L7SchemeHTTPS}) {
+		t.Fatalf("L7SteerPorts=%+v, want 80/http and 443/https", opts.L7SteerPorts)
 	}
 	if opts.L7AllowOut == nil || len(*opts.L7AllowOut) != 1 || (*opts.L7AllowOut)[0].Host != specific {
 		t.Fatalf("L7AllowOut=%v, want only %s", opts.L7AllowOut, specific)
@@ -228,9 +214,9 @@ func TestCubeVSTapRegistrationCatchAllHTTPOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cubeVSTapRegistration error=%v", err)
 	}
-	if opts.DNSCatchAll == nil || len(opts.DNSCatchAll.Ports) != 1 ||
-		opts.DNSCatchAll.Ports[0].Port != 80 || opts.DNSCatchAll.Ports[0].Scheme != cubevs.L7SchemeHTTP {
-		t.Fatalf("DNSCatchAll=%+v, want port 80/http", opts.DNSCatchAll)
+	if opts.L7SteerPorts == nil || len(*opts.L7SteerPorts) != 1 ||
+		(*opts.L7SteerPorts)[0] != (cubevs.L7Port{Port: 80, Scheme: cubevs.L7SchemeHTTP}) {
+		t.Fatalf("L7SteerPorts=%+v, want port 80/http", opts.L7SteerPorts)
 	}
 	if opts.L7AllowOut != nil {
 		t.Fatalf("L7AllowOut=%v, want none", opts.L7AllowOut)
@@ -248,8 +234,10 @@ func TestCubeVSTapRegistrationCatchAllDefaultSet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cubeVSTapRegistration error=%v", err)
 	}
-	if opts.DNSCatchAll == nil || len(opts.DNSCatchAll.Ports) != 0 {
-		t.Fatalf("DNSCatchAll=%+v, want default port set", opts.DNSCatchAll)
+	if opts.L7SteerPorts == nil || len(*opts.L7SteerPorts) != 2 ||
+		(*opts.L7SteerPorts)[0] != (cubevs.L7Port{Port: 80, Scheme: cubevs.L7SchemeHTTP}) ||
+		(*opts.L7SteerPorts)[1] != (cubevs.L7Port{Port: 443, Scheme: cubevs.L7SchemeHTTPS}) {
+		t.Fatalf("L7SteerPorts=%+v, want default {80/http, 443/https}", opts.L7SteerPorts)
 	}
 }
 
@@ -266,9 +254,9 @@ func TestCubeVSTapRegistrationCatchAllCustomPort(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cubeVSTapRegistration error=%v", err)
 	}
-	if opts.DNSCatchAll == nil || len(opts.DNSCatchAll.Ports) != 1 ||
-		opts.DNSCatchAll.Ports[0].Port != 8443 || opts.DNSCatchAll.Ports[0].Scheme != cubevs.L7SchemeHTTPS {
-		t.Fatalf("DNSCatchAll=%+v, want port 8443/https", opts.DNSCatchAll)
+	if opts.L7SteerPorts == nil || len(*opts.L7SteerPorts) != 1 ||
+		(*opts.L7SteerPorts)[0] != (cubevs.L7Port{Port: 8443, Scheme: cubevs.L7SchemeHTTPS}) {
+		t.Fatalf("L7SteerPorts=%+v, want port 8443/https", opts.L7SteerPorts)
 	}
 }
 
@@ -286,10 +274,10 @@ func TestCubeVSTapRegistrationCatchAllMergesSchemeDefaultAndCustomPort(t *testin
 	if err != nil {
 		t.Fatalf("cubeVSTapRegistration error=%v", err)
 	}
-	if opts.DNSCatchAll == nil || len(opts.DNSCatchAll.Ports) != 2 ||
-		opts.DNSCatchAll.Ports[0].Port != 80 || opts.DNSCatchAll.Ports[0].Scheme != cubevs.L7SchemeHTTP ||
-		opts.DNSCatchAll.Ports[1].Port != 8443 || opts.DNSCatchAll.Ports[1].Scheme != cubevs.L7SchemeHTTPS {
-		t.Fatalf("DNSCatchAll=%+v, want 80/http and 8443/https", opts.DNSCatchAll)
+	if opts.L7SteerPorts == nil || len(*opts.L7SteerPorts) != 2 ||
+		(*opts.L7SteerPorts)[0] != (cubevs.L7Port{Port: 80, Scheme: cubevs.L7SchemeHTTP}) ||
+		(*opts.L7SteerPorts)[1] != (cubevs.L7Port{Port: 8443, Scheme: cubevs.L7SchemeHTTPS}) {
+		t.Fatalf("L7SteerPorts=%+v, want 80/http and 8443/https", opts.L7SteerPorts)
 	}
 }
 
@@ -304,8 +292,64 @@ func TestCubeVSTapRegistrationCatchAllRejectsSchemeConflict(t *testing.T) {
 			{Name: "https", Match: &EgressRuleMatch{Host: &star, Scheme: &https, Port: &port}},
 		},
 	})
-	if err == nil || !strings.Contains(err.Error(), "scheme conflict") {
-		t.Fatalf("error=%v, want catch-all scheme conflict", err)
+	if err == nil || !strings.Contains(err.Error(), "conflicting L7 scheme") {
+		t.Fatalf("error=%v, want conflicting L7 scheme", err)
+	}
+}
+
+func TestCubeVSTapRegistrationSteeringAndOverlap(t *testing.T) {
+	https := "https"
+	sni := "grpc.example.com"
+	p9443 := 9443
+	opts, err := cubeVSTapRegistration(&CubeNetworkConfig{
+		AllowOut: []string{"1.2.3.4", "example.com", "alt.example.com:8443:https"},
+		Rules: []*EgressRule{
+			{Name: "grpc", Match: &EgressRuleMatch{SNI: &sni, Scheme: &https, Port: &p9443}, Action: &EgressRuleAction{Allow: true}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if opts.AllowOut == nil || len(*opts.AllowOut) != 1 || (*opts.AllowOut)[0] != "1.2.3.4" {
+		t.Fatalf("AllowOut=%v, want only IP [1.2.3.4]", opts.AllowOut)
+	}
+	wantSteer := []cubevs.L7Port{
+		{Port: 80, Scheme: cubevs.L7SchemeHTTP},
+		{Port: 443, Scheme: cubevs.L7SchemeHTTPS},
+		{Port: 8443, Scheme: cubevs.L7SchemeHTTPS},
+		{Port: 9443, Scheme: cubevs.L7SchemeHTTPS},
+	}
+	if opts.L7SteerPorts == nil || len(*opts.L7SteerPorts) != len(wantSteer) {
+		t.Fatalf("L7SteerPorts=%+v, want %+v", opts.L7SteerPorts, wantSteer)
+	}
+	for i := range wantSteer {
+		if (*opts.L7SteerPorts)[i] != wantSteer[i] {
+			t.Fatalf("L7SteerPorts[%d]=%+v, want %+v", i, (*opts.L7SteerPorts)[i], wantSteer[i])
+		}
+	}
+
+	// A wildcard grant and a more specific ordered rule can share a port.
+	p443 := 443
+	sub := "api.example.com"
+	_, err = cubeVSTapRegistration(&CubeNetworkConfig{
+		AllowOut: []string{"*.example.com"},
+		Rules: []*EgressRule{
+			{Name: "sub-rule", Match: &EgressRuleMatch{SNI: &sub, Scheme: &https, Port: &p443}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("overlap on the same scheme should be allowed: %v", err)
+	}
+
+	// Disjoint port on same domain is allowed.
+	p8443 := 8443
+	if _, err := cubeVSTapRegistration(&CubeNetworkConfig{
+		AllowOut: []string{"*.example.com"},
+		Rules: []*EgressRule{
+			{Name: "sub-8443", Match: &EgressRuleMatch{SNI: &sub, Scheme: &https, Port: &p8443}},
+		},
+	}); err != nil {
+		t.Fatalf("disjoint port should be allowed, got %v", err)
 	}
 }
 
@@ -365,7 +409,10 @@ func TestToEgressInputTranslatesL7Rules(t *testing.T) {
 		},
 	}}}
 
-	input := toEgressInput(cfg)
+	input, err := toEgressInput(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if input == nil || len(input.Rules) != 1 {
 		t.Fatalf("input = %#v", input)
 	}
@@ -386,6 +433,68 @@ func TestToEgressInputTranslatesL7Rules(t *testing.T) {
 
 func stringPtr(value string) *string {
 	return &value
+}
+
+func TestIPOnlyL7UsesSpecificSteeringAndChecksSchemes(t *testing.T) {
+	port := 8443
+	cfg := &CubeNetworkConfig{DenyOut: []string{"0.0.0.0/0"}, Rules: []*EgressRule{{Name: "ip", Match: &EgressRuleMatch{
+		Host: stringPtr("192.0.2.1/32:8443"), Scheme: stringPtr("hTtP"), Port: &port,
+	}}}}
+	if err := preparePolicy(&persistedState{CubeNetworkConfig: cfg}, false); err != nil {
+		t.Fatalf("preflight: %v", err)
+	}
+	opts, err := cubeVSTapRegistration(cfg)
+	if err != nil || opts.L7SteerPorts != nil || opts.L7AllowOut == nil || len(*opts.L7AllowOut) != 1 ||
+		(*opts.L7AllowOut)[0] != (cubevs.L7Target{Host: "192.0.2.1/32", Scheme: cubevs.L7SchemeHTTP, Port: 8443}) {
+		t.Fatalf("specific L7 policy: %+v, %v", opts, err)
+	}
+	cfg.AllowOut = []string{"example.com:8443:https"}
+	if _, err := cubeVSTapRegistration(cfg); err == nil {
+		t.Fatal("IP-only rule did not participate in scheme validation")
+	}
+	cfg.AllowOut = nil
+	for i := range 12 {
+		cfg.AllowOut = append(cfg.AllowOut, fmt.Sprintf("example.com:%d:http", 8443+i))
+	}
+	opts, err = cubeVSTapRegistration(cfg)
+	if err != nil || opts.L7SteerPorts == nil || len(*opts.L7SteerPorts) != 12 {
+		t.Fatalf("steering >8 ports: %+v, %v", opts, err)
+	}
+}
+
+func TestReservedWildcardIPAndDenyAll(t *testing.T) {
+	for _, target := range []string{"0.0.0.0", "0.0.0.0/32", "0.0.0.0:443:tcp", "0.0.0.0/32:53:udp", "0.0.0.0:icmp"} {
+		if _, err := cubeVSTapRegistration(&CubeNetworkConfig{AllowOut: []string{target}}); err == nil {
+			t.Errorf("accepted reserved target %s", target)
+		}
+		if _, err := cubeVSTapRegistration(&CubeNetworkConfig{Rules: []*EgressRule{{Match: &EgressRuleMatch{Host: &target, Scheme: stringPtr("http")}}}}); err == nil {
+			t.Errorf("accepted reserved L7 host %s", target)
+		}
+	}
+	for _, target := range []string{"0.0.0.0", "0.0.0.0/32"} {
+		st := &persistedState{CubeNetworkConfig: &CubeNetworkConfig{DenyOut: []string{target}}}
+		if err := preparePolicy(st, false); err != nil {
+			t.Errorf("deny_out uses a separate map; rejected %s: %v", target, err)
+		}
+	}
+	if _, err := cubeVSTapRegistration(&CubeNetworkConfig{AllowOut: []string{"0.0.0.0/0"}}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &CubeNetworkConfig{Rules: []*EgressRule{{Name: "all"}}}
+	if err := preparePolicy(&persistedState{CubeNetworkConfig: cfg}, false); err != nil {
+		t.Fatalf("rules alone must not require deny-all: %v", err)
+	}
+	for _, target := range []string{"example.com", "example.com:8443:https"} {
+		cfg := &CubeNetworkConfig{AllowOut: []string{target}, Rules: cfg.Rules}
+		st := &persistedState{CubeNetworkConfig: cfg}
+		if err := preparePolicy(st, false); err == nil {
+			t.Fatalf("accepted domain %q without deny-all", target)
+		}
+		cfg.DenyOut = []string{"0.0.0.0/0"}
+		if err := preparePolicy(st, false); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 // TestCloneEgressRulesDeepCopiesMatchPointers guards against the shallow-copy

@@ -101,8 +101,8 @@ WITH_TESTS=(
 	# like every other Go component. Docker-backed cases are excluded here and
 	# covered by the gated cubetemplatecenter-docker lane below.
 	"cubetemplatecenter|Go|0|make cubetemplatecenter-test"
-	# cubevs: the CubeNet/cubevs module's OWN unit tests (dataplane policy, DNS
-	# learning, migration, dump, classify). cubevs-test regenerates the BPF
+	# cubevs: the CubeNet/cubevs module's OWN unit tests (dataplane policy,
+	# port steering, migration, dump, classify). cubevs-test regenerates the BPF
 	# objects (make gen) and runs the full module set in a privileged root
 	# builder (eBPF load + bpffs mount need the privilege).
 	"cubevs|Go|0|make cubevs-test"
@@ -136,8 +136,8 @@ WITH_TESTS=(
 	# The root package command does not execute workspace member tests, so run
 	# block_util explicitly. Runtime-KVM tests run in `hypervisor-kvm` below.
 	"hypervisor|Rust|1|make builder-run BUILDER_CMD='cd /workspace/hypervisor && cargo test --features kvm --lib --bins && cargo test -p block_util --lib'"
-	# Shell-only test; no builder or KVM needed.
-	"cubeegress|Shell|0|bash CubeEgress/tests/cube-egress-iptables-init_test.sh"
+	# Same iptables and Lua tests as CI; no builder or KVM needed.
+	"cubeegress|Shell+Lua|0|make cubeegress-test"
 )
 
 GATED_TESTS=(

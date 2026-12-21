@@ -183,6 +183,8 @@ one-click 不会在目标机额外创建一层全局 `configs/`，而是直接�
 - `Cubelet/config/` -> `Cubelet/config/`
 - `Cubelet/dynamicconf/` -> `Cubelet/dynamicconf/`
 - `CUBE_L7_MARK_{HTTP,HTTPS,MASK}`（环境变量） -> `/etc/cubeegress/l7-marks.conf` —— L7 egress 的 skb->mark 值，由 Cubelet 内置 network runtime 的 eBPF 数据面（负责打标）与 `cube-egress-iptables-init` 的 TPROXY 规则（负责匹配）共用。两侧读取同一文件并各自校验（`HTTP != HTTPS`、取值只能落在 mask 位内）。默认值与覆盖方式见 `env.example`。
+- `CUBE_SANDBOX_NETWORK_CIDR` 为 Cubelet、CubeEgress 和 TPROXY 设置同一网段。
+- 请同步升级 CubeEgress 镜像和脚本：启动检查和 quickcheck 要求 `/admin/v1/ready` 返回就绪（HTTP 和 stream 策略均已就绪），不能只检查 `/admin/v1/health`（存活）。参见[出网策略迁移与回滚限制](../../docs/zh/guide/network-policy.md#升级兼容性)。
 - `CubeAPI/bin/cube-api` -> `/usr/local/services/cubetoolbox/CubeAPI/bin/cube-api`
 - `support/` -> `/usr/local/services/cubetoolbox/support/`
 - `cubeproxy/` -> `/usr/local/services/cubetoolbox/cubeproxy/`
@@ -701,6 +703,7 @@ sudo yum install -y e2fsprogs util-linux
 > 配置、防火墙规则与凭据轮换。
 
 - 目标机需要 `root` 权限。
+- 每台运行 Cubelet 的主机上，`/dev/shm/cubelet/network-runtime/state` 必须位于 tmpfs，否则内置网络运行时将启动失败。安装前执行 `stat -f -c %T /dev/shm`，状态目录创建后执行 `stat -f -c %T /dev/shm/cubelet/network-runtime/state`，两次都应输出 `tmpfs`。
 - 目标机优先使用 `systemd-resolved` / `resolvectl` 做 `cube.app` 的 split DNS；当前实现会创建专用 dummy link（默认 `cube-dns0`）并为其添加本地 `/32` 地址，`CoreDNS` 默认绑定到 `169.254.254.53`，再把该地址和 `~cube.app` 绑定到该链路。若该能力不可用，则安装脚本会回退到 `NetworkManager + dnsmasq`：同样创建该 dummy link，并通过 `listen-address` / `bind-interfaces` 让 `dnsmasq` 同时绑定 `127.0.0.1` 和 `169.254.254.53`；随后安装器自己写 `/etc/resolv.conf`（NetworkManager 切到 `rc-manager=unmanaged`），把 nameserver 指向 `169.254.254.53`，让宿主应用和 Docker 容器看到同一个非 loopback 解析器。当 NetworkManager 会加载其 `dnsmasq` 插件但从不拉起子进程（例如通过 `ifcfg` + `assume` 管理的 bond 网卡）时，可在 `.one-click.env` 中设置 `CUBE_PROXY_DNSMASQ_MODE=standalone`，让 DNS 脚本直接拉起并管理 `dnsmasq`。
 - 目标机默认联网拉取 `mysql:8.0` 和 `redis:7-alpine`。
 - `mkcert` 二进制已内置在发布包中（`support/bin/mkcert`），安装时若系统未预装 `mkcert`，会自动从包内复制到 `/usr/local/bin/mkcert`，无需联网下载。

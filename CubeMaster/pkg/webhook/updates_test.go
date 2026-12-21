@@ -45,8 +45,8 @@ func TestNetworkProjectionPortScopedEntries(t *testing.T) {
 			"api.example.com",
 			"203.0.113.10:993:tcp",
 			"203.0.113.10/32:993:tcp", // same address in /32 form
-			"IMAP.QQ.com.:993:TCP",
-			"*.example.com:465:tcp",
+			"API.Example.com.:8443:HTTPS",
+			"*.example.com:8080:http",
 			"10.0.0.56/32:3000:tcp",
 			"8.8.4.4:ICMP",
 			"183.60.83.19:53:udp",
@@ -59,8 +59,8 @@ func TestNetworkProjectionPortScopedEntries(t *testing.T) {
 	require.Equal(t, []string{"api.example.com"}, n.AllowedDomains)
 	require.Equal(t, []string{
 		"203.0.113.10:993:tcp",
-		"imap.qq.com:993:tcp",
-		"*.example.com:465:tcp",
+		"api.example.com:8443:https",
+		"*.example.com:8080:http",
 		"10.0.0.56:3000:tcp",
 		"8.8.4.4:icmp",
 		"183.60.83.19:53:udp",
@@ -77,6 +77,7 @@ func TestPortScopedAllowOutRejectsNonPortEntries(t *testing.T) {
 	for _, raw := range []string{
 		"", "8.8.8.8", "10.0.0.0/8", "api.example.com", "2001:db8::1", "2001:db8::/32",
 		"1.2.3.4:993", "1.2.3.4:0:tcp", "1.2.3.4:65536:tcp", "1.2.3.4:993:sctp",
+		"1.2.3.4:443:https", "imap.qq.com:993:tcp", "example.com:icmp",
 		"1.2.3.4/24:993:tcp", "1.2.3.4:993:tcp:x", ":993:tcp",
 		// Rejected upstream; never rewritten into a different, valid entry.
 		"1.2.3.4:099:tcp", "1.2.3.4:00053:udp", "1.2.3.4:+99:tcp",

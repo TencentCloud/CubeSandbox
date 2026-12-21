@@ -102,7 +102,7 @@ static __always_inline int rewrite_l3_tot_len(struct __sk_buff *skb,
  * RFC 793/5961: if the trigger had ACK set, the RST's seq is that ack value
  * (which the sender accepts as within its window); otherwise the RST carries
  * ACK = trigger.seq + seg_len. Returns the bpf_redirect action, or TC_ACT_SHOT
- * when the packet can't be safely rewritten (GSO, fragmented, or a RST).
+ * when the packet can't be safely rewritten (multi-segment, fragmented, or a RST).
  *
  * Callers pick new_daddr per direction: peer/proxy-facing paths (nodenic /
  * localgw) pass the trigger's source (l3->saddr, i.e. back to the sender);
@@ -125,9 +125,9 @@ static __always_inline int tcp_send_reset(struct __sk_buff *skb, __u32 out_ifind
 	__u16 ip_hlen, new_ip_len;
 	long err;
 
-	/* bpf_skb_change_tail() may fail on GSO skbs or leave segmentation
-	 * state inconsistent. Fall back to drop instead of sending RST. */
-	if (skb->gso_segs)
+	/* A single SYN can have gso_segs == 1 after crossing a veth. Only
+	 * multi-segment skbs need the drop fallback before change_tail. */
+	if (skb->gso_segs > 1)
 		return TC_ACT_SHOT;
 
 	if (!__pull_headers(skb, &l2, &l3, &l4))

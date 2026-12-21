@@ -14,8 +14,8 @@ func TestNeedsDNSResolutionPortScopedTargets(t *testing.T) {
 		allowOut []string
 		want     bool
 	}{
-		{[]string{"imap.example.com:993:tcp"}, true},
-		{[]string{"*.example.com:icmp"}, true},
+		{[]string{"api.example.com:8443:https"}, true},
+		{[]string{"*.example.com:80:http"}, true},
 		{[]string{"203.0.113.10:993:tcp"}, false},
 		{[]string{"203.0.113.10:icmp"}, false},
 	}
@@ -42,15 +42,19 @@ func TestResolverAllowOutTargets(t *testing.T) {
 // policy without domain rules receives no resolver allowance.
 func TestWithDNSResolverAllowOutIsIdempotent(t *testing.T) {
 	cfg := &CubeNetworkConfig{AllowOut: []string{"api.example.com"}}
-	cfg = withDNSResolverAllowOut(cfg, []string{"8.8.8.8/32"})
-	cfg = withDNSResolverAllowOut(cfg, []string{"8.8.8.8/32"})
+	caller := cfg
+	cfg = WithDNSResolverAllowOut(caller, []string{"8.8.8.8/32"})
+	if len(caller.AllowOut) != 1 {
+		t.Fatal("resolver grants mutated caller policy")
+	}
+	cfg = WithDNSResolverAllowOut(cfg, []string{"8.8.8.8/32"})
 	want := []string{"api.example.com", "8.8.8.8:53:udp", "8.8.8.8:53:tcp"}
 	if !slices.Equal(cfg.AllowOut, want) {
 		t.Fatalf("AllowOut=%v, want %v", cfg.AllowOut, want)
 	}
 
 	ipOnly := &CubeNetworkConfig{AllowOut: []string{"203.0.113.10:443:tcp"}}
-	got := withDNSResolverAllowOut(ipOnly, []string{"8.8.8.8/32"})
+	got := WithDNSResolverAllowOut(ipOnly, []string{"8.8.8.8/32"})
 	if !slices.Equal(got.AllowOut, []string{"203.0.113.10:443:tcp"}) {
 		t.Fatalf("IP-only policy got DNS resolver entries: %v", got.AllowOut)
 	}

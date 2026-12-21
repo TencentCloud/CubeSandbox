@@ -150,9 +150,12 @@ sb = Sandbox.create(
 
 ### Network policy
 
-Two layers can be combined inside `network=`:
+Combine these options inside `network=`:
 
-- **L3/L4** — `allow_out` / `deny_out` lists of CIDRs or hostnames.
+- **IP** — `allow_out` / `deny_out` accept IPv4 addresses and CIDRs.
+  `allow_out` also accepts `<ip>:<port>:tcp|udp` and `<ip>:icmp`.
+- **Domains** — `allow_out` accepts names and `*.` wildcards on HTTP/80 and
+  HTTPS/443, or `<domain>:<port>:http|https` for a single port.
 - **L7** — `rules` for host / path / SNI matching, audit, and credential
   injection. Use the typed `Rule` / `Match` / `Action` / `Inject` dataclasses.
 - **Inbound Host** — `mask_request_host` customizes the Host CubeProxy forwards
@@ -190,30 +193,66 @@ rules = [
 ]
 
 with Sandbox.create(
-    network={"allow_out": ["172.67.0.0/16"], "rules": rules},
+    allow_internet_access=False,
+    network={"allow_out": ["*.deepseek.com:443:https"], "rules": rules},
 ) as sb:
     sb.run_code("import requests; requests.post('https://api.deepseek.com/v1/chat')")
 ```
 
-Rules are evaluated **first-match-wins** in list order. Credential injection
-only runs on HTTPS requests where SNI and Host match (server-enforced).
+On creation and `update_network`, only domains in `allow_out` (including
+port-scoped domains) require `allow_internet_access=False` or `0.0.0.0/0` in
+`deny_out`. Allow and deny `rules` can match Host or SNI without this
+restriction and do not add a deny-all entry.
+
+`match.port` requires `scheme`. Without `port`, steering and allow rules use
+HTTP/80 or HTTPS/443 (both if `scheme` is omitted). A deny without `port`
+also matches other ports already steered for that scheme, or all steered
+ports if `scheme` is omitted. To deny only HTTPS/443, set `scheme="https"`
+and `port=443`. A `match.host` port suffix cannot replace `match.port`: it
+requires `scheme` and must equal `match.port` or, if omitted, the scheme default.
+
+`match.host` is optional. An IPv4 address, including `/32` or a port suffix,
+requires explicit `scheme="http"` (case-insensitive). `match.sni` accepts
+domains and wildcards with `scheme="https"` or no scheme, never IP addresses
+or CIDRs. Omit `sni` for HTTP. These restrictions do not apply to `allow_out`.
+
+All hosts in a sandbox must use the same scheme on a given
+steered port. The single address `0.0.0.0` (including `/32` and scoped forms)
+is reserved and cannot be an `allow_out` or rule target.
+
+On each port, domain specificity selects **between** `allow_out` and `rules`:
+exact name, then longest matching wildcard suffix, then catch-all. Ties go
+to `rules`. Once `rules` wins, the first full match in list order decides;
+a deny or no full match rejects the request without fallback. An exact `allow_out` name beats
+a broader wildcard deny. When `allow_out` wins, HTTPS passes through by SNI.
+
+`action.inject` can send credentials **in cleartext** on allowed HTTP requests.
+On allowed HTTPS requests, injection requires TLS interception (MITM) and
+a Host matching the SNI. TLS passthrough never injects headers.
+
+For a valid HTTP Host or HTTPS domain SNI, if neither `rules` nor a domain
+grant wins, CubeEgress checks the original destination IP and TCP port
+against explicit IP grants in `allow_out`, then sandbox `deny_out` (including
+built-in private network denies), and otherwise allows the request.
+`allow_internet_access=False` acts like `0.0.0.0/0` in `deny_out`.
+
+HTTPS without valid domain SNI is denied by default. It can pass through
+only if no rule covers that HTTPS port and a separate IP grant in `allow_out`
+covers the original destination IP and TCP port. Only CubeVS enforces global denies.
 
 #### E2B per-host request transforms (compat shape)
 
 For drop-in compatibility with E2B's
 [per-host request transforms](https://e2b.dev/docs/network/internet-access#per-host-request-transforms),
 `network["rules"]` also accepts a host-keyed mapping. Each `transform.headers`
-entry is converted into a CubeEgress L7 rule whose `action.inject` injects
-the same headers on outbound HTTPS requests to that host:
+entry becomes a CubeEgress L7 rule with `action.inject` for that host.
+The same HTTP and HTTPS injection conditions apply:
 
 ```python
 from cubesandbox import Sandbox
 
 with Sandbox.create(
     network={
-        # The host must still be referenced via allow_out — registering a
-        # rule alone does not grant egress.
-        "allow_out": ["api.example.com"],
         "deny_out": ["0.0.0.0/0"],
         "rules": {
             "api.example.com": [
@@ -385,6 +424,7 @@ with Sandbox.create(config=cfg) as sb:
 | `sb.pause(*, wait, timeout, interval)` | `POST /sandboxes/:id/pause` — pause sandbox |
 | `sb.resume(timeout)` | `POST /sandboxes/:id/resume` — resume (deprecated, use `connect`) |
 | `sb.set_timeout(timeout)` | `POST /sandboxes/:id/timeout` — set sandbox idle timeout |
+| `sb.update_network(network=None)` | `PUT /sandboxes/:id/network` — replace the entire egress policy, including `allow_internet_access` |
 | `sb.kill()` | `DELETE /sandboxes/:id` — destroy sandbox |
 | `sb.get_host(port)` | Return virtual hostname `{port}-{id}.{domain}` |
 

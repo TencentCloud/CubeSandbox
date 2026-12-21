@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/tencentcloud/CubeSandbox/CubeNet/cubevs/globalegress"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/network/runtime/cubeegress"
 	cubeletconfig "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
 )
 
@@ -106,11 +107,11 @@ func TestOperatorAllowlistLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	installed := original.cubevsAdapter.(*fakeCubeVSAdapter).installedPolicies
-	if len(installed) != 1 || installed[0].AllowOut == nil || !slices.Equal(*installed[0].AllowOut, append(slices.Clone(caller.AllowOut), original.cfg.OperatorAllowOut...)) {
+	if len(installed) != 1 || installed[0].AllowOut == nil || !slices.Equal(*installed[0].AllowOut, original.cfg.OperatorAllowOut) {
 		t.Fatalf("initial policy missing operator grants: %+v", installed)
 	}
 
-	// Normal startup restores TAP metadata, not the installed sandbox policy.
+	// Restart with a different operator list and missing TAP metadata.
 	state := original.states[id]
 	original.tapAdapter.Close(state.tap.File)
 	c := newRecoverTestController(t)
@@ -121,14 +122,50 @@ func TestOperatorAllowlistLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	adapter := c.cubevsAdapter.(*fakeCubeVSAdapter)
-	if len(adapter.installedPolicies) != 0 || len(adapter.updatedPolicies) != 0 {
-		t.Fatal("ordinary restart rewrote an existing sandbox policy")
+	// The fake has no pinned metadata. Stage deny-all without operator
+	// grants until the restored steering policy can be confirmed.
+	assertBootstrapDeny(t, adapter)
+	ctx := context.Background()
+	c.reconcilePolicies(ctx, false)
+	checkInstalled := func(grants []string, revision uint64) {
+		t.Helper()
+		installed := adapter.updatedPolicies[len(adapter.updatedPolicies)-1].opts.AllowOut
+		if installed == nil || !slices.Equal(*installed, grants) {
+			t.Fatalf("TAP grants = %v, want %v", installed, grants)
+		}
+		saved, err := c.store.Load(id, StateFileSuccess)
+		if err != nil || !slices.Equal(saved.OperatorAllowOut, grants) || !slices.Equal(saved.CubeNetworkConfig.AllowOut, caller.AllowOut) {
+			t.Fatalf("incorrect saved grants: %+v err=%v", saved, err)
+		}
+		want, err := toEgressInput(withOperatorAllowOut(caller, grants))
+		if err != nil {
+			t.Fatal(err)
+		}
+		version := cubeegress.PolicyVersion{PolicyID: id, Revision: revision, Digest: want.Version(id).Digest}
+		dump, err := c.DumpEgressPolicies(ctx)
+		body := dump[state.SandboxIP]
+		proxy := c.cubeEgressAdapter.(*fakeCubeEgressAdapter).status
+		if err != nil || saved.PolicyRevision != revision || saved.PolicyDigest != version.Digest ||
+			body["digest"] != version.Digest || body["revision"] != revision ||
+			proxy.PolicyVersion != version || proxy.StreamDigest != version.Digest || proxy.StreamRevision != revision {
+			t.Fatalf("policy mismatch after replay: saved=%d dump=%v proxy=%+v err=%v", saved.PolicyRevision, body, proxy, err)
+		}
 	}
+	checkInstalled(original.cfg.OperatorAllowOut, state.PolicyRevision)
+	// Even a replacement with identical caller input picks up new node grants.
+	if err := c.UpdateNetworkPolicy(ctx, &UpdateNetworkPolicyRequest{SandboxID: id, CubeNetworkConfig: caller}); err != nil {
+		t.Fatal(err)
+	}
+	checkInstalled(c.cfg.OperatorAllowOut, state.PolicyRevision+1)
+	adapter.updatedPolicies = nil
 	for i, targets := range [][]string{{"203.0.113.0/24"}, {"api.example.com"}, nil} {
 		if err := c.UpdateNetworkPolicy(context.Background(), &UpdateNetworkPolicyRequest{SandboxID: id, CubeNetworkConfig: &CubeNetworkConfig{AllowInternetAccess: &block, AllowOut: targets}}); err != nil {
 			t.Fatal(err)
 		}
-		want := append(slices.Clone(targets), c.cfg.OperatorAllowOut...)
+		want := c.cfg.OperatorAllowOut
+		if i == 0 {
+			want = append(slices.Clone(targets), want...)
+		}
 		actual := adapter.updatedPolicies[i].opts.AllowOut
 		if actual == nil || !slices.Equal(*actual, want) {
 			t.Fatalf("updated policy = %v, want only current grants %v", actual, want)
@@ -145,34 +182,34 @@ func TestOperatorAllowlistLifecycle(t *testing.T) {
 func TestOperatorAllowlistPreservesL7Precedence(t *testing.T) {
 	host := "10.20.0.5"
 	hostCIDR := "10.20.0.6/32"
-	scheme := "https"
-	port := 443
+	scheme := "http"
+	port := 8080
 	cfg := &CubeNetworkConfig{
 		Rules: []*EgressRule{
 			{
-				Name:  "l7-https",
+				Name:  "l7-http",
 				Match: &EgressRuleMatch{Host: &host, Scheme: &scheme, Port: &port},
 			},
 			{
-				Name:  "l7-cidr32-defaults",
-				Match: &EgressRuleMatch{Host: &hostCIDR},
+				Name:  "l7-cidr32-default-http",
+				Match: &EgressRuleMatch{Host: &hostCIDR, Scheme: &scheme},
 			},
 		},
 	}
 	got := withOperatorAllowOut(cfg, []string{
-		"10.20.0.5/32:443:TCP",
+		"10.20.0.5/32:8080:TCP",
 		"10.20.0.5:8443:tcp",
 		"10.20.0.5:icmp",
 		"10.20.0.6:80:tcp",
 		"10.20.0.6:443:tcp",
 		"10.20.0.6:8080:tcp",
 	})
-	for _, shadowed := range []string{"10.20.0.5:443:tcp", "10.20.0.6:80:tcp", "10.20.0.6:443:tcp"} {
+	for _, shadowed := range []string{"10.20.0.5:8080:tcp", "10.20.0.6:80:tcp"} {
 		if slices.Contains(got.AllowOut, shadowed) {
 			t.Fatalf("expected L7-covered port rule %q to be skipped so L7 wins: %v", shadowed, got.AllowOut)
 		}
 	}
-	for _, kept := range []string{"10.20.0.5:8443:tcp", "10.20.0.5:icmp", "10.20.0.6:8080:tcp"} {
+	for _, kept := range []string{"10.20.0.5:8443:tcp", "10.20.0.5:icmp", "10.20.0.6:443:tcp", "10.20.0.6:8080:tcp"} {
 		if !slices.Contains(got.AllowOut, kept) {
 			t.Fatalf("expected non-conflicting operator rule %q to be preserved: %v", kept, got.AllowOut)
 		}

@@ -34,47 +34,23 @@
 #define MAX_ENTRIES			8192
 #define MAX_IP_RULE_ENTRIES		8192
 #define MAX_GLOBAL_POLICY_ENTRIES	4096
-#define MAX_DOMAIN_RULE_ENTRIES		1024
 #define MAX_PORTS			65536
 #define MAX_SESSIONS			1048576
 #define MAX_SNAT_IPS			4
 #define MAX_PORT_START			30000
-#define MAX_DNS_QUERY_TRACK_ENTRIES	65536
-#define MAX_DNS_NAME_LEN		256
-#define DNS_POLICY_FLAG_LEARNING_ENABLED	1
 #define NET_POLICY_FLAG_L7_REQUIRED	1
-/* Set alongside NET_POLICY_FLAG_L7_REQUIRED when a domain is present in BOTH
- * a plain (L3) allow_out rule and an L7 rule. Tells the user-space DNS learner
- * to derive the plain /32 any-port row in addition to the L7 (ip, port, TCP)/56
- * rows, so non-rule ports (and UDP/ICMP on every port, since L7 rows authorize
- * TCP only) keep plain SNAT access while the rule's TCP ports are
- * L7-intercepted. Without it an L7 rule silently narrows a same-domain plain
- * allow_out to only the rule's ports.
- */
-#define NET_POLICY_FLAG_L3_ALLOWED	2
-/* dns_allow_value only: the entry exists so queries for a domain that has
- * only port-scoped allow_out entries ("<domain>:<port>:tcp") are tracked. It
- * grants nothing itself; the user-space learner installs the domain's
- * (ip, port, proto)/56 rows. The datapath does not read it.
- */
-#define NET_POLICY_FLAG_PORT_RULE	4
+#define NET_POLICY_FLAG_L7_SENTINEL	4 /* (0.0.0.0, port, TCP)/56 only */
 #define NSEC_PER_SEC			1000000000ULL
 
-/* L7 scheme values embedded in dns_allow_value / net_policy_value_v2 per-port
- * entries. Used by the eBPF datapath to compute skb->mark so CubeEgress's
- * iptables TPROXY rules can steer HTTP vs HTTPS traffic to distinct listeners
+/* L7 scheme values embedded in net_policy_value_v3.
+ * Used by the eBPF datapath to compute skb->mark so CubeEgress's iptables
+ * TPROXY rules can steer HTTP and HTTPS traffic to distinct listeners
  * without depending on the destination port number. Keep in sync with
  * cubevs/cubevs.go (L7SchemeHTTP / L7SchemeHTTPS).
  */
 #define L7_SCHEME_NONE	0
 #define L7_SCHEME_HTTP	1
 #define L7_SCHEME_HTTPS	2
-
-/* Maximum number of (port, scheme) tuples a single L7 rule host may declare.
- * Bounded so the map value size stays small and BPF verifier can unroll the
- * lookup loop. Users needing more should merge rules or reuse ports.
- */
-#define MAX_L7_PORTS_PER_HOST	8
 
 /* skb->mark encoding for L7 redirect. The high 16 bits carry a cube-owned
  * prefix (0xCE?? masked by cube_l7_mark_mask) so cube marks do not collide
@@ -86,33 +62,9 @@
  * install-time config the iptables init script reads), keeping the dataplane
  * and iptables in lock-step. Defaults match the shipped values.
  */
-const volatile __u32 cube_l7_mark_mask = 0xFFFF0000u;
-const volatile __u32 cube_l7_mark_http = 0xCE010000u;
+const volatile __u32 cube_l7_mark_mask  = 0xFFFF0000u;
+const volatile __u32 cube_l7_mark_http  = 0xCE010000u;
 const volatile __u32 cube_l7_mark_https = 0xCE020000u;
-#define DNS_QUERY_TRACK_TTL_NS		(10ULL * NSEC_PER_SEC)
-
-/* Per-sandbox ceiling on tracked DNS queries. Only queries that matched a
- * dns_allow_v2 rule consume budget, so a sandbox with no domain rule is
- * unaffected. A catch-all rule matches every name, so the whole resolver
- * burst shares this budget.
- *
- * Over budget the matched query is dropped, not forwarded. Forwarding it
- * would hand the guest an address that will never be learned; with
- * allow_internet_access off that is a cached connect failure, and the stub
- * resolver will not ask again until the TTL expires. Dropping it makes the
- * resolver retry, and the next window can track the retry.
- */
-#define DNS_TRACK_QPS_LIMIT		100
-#define DNS_TRACK_WINDOW_NS		(1ULL * NSEC_PER_SEC)
-
-/* Upper bound on a frame handed to user space on dns_events.
- *
- * Large enough for a typical EDNS0 reply. A tracked response bigger than
- * this is dropped rather than delivered: truncating it would make the
- * user-space parse fail, and handing the guest the original would cache
- * addresses that were never learned. The resolver retries.
- */
-#define DNS_EVENT_MAX_FRAME		2048
 /* Positive cache lifetime for a fib-learned neighbor MAC. Must be well below
  * the userspace keepalive period (16s) so the cache is re-validated against the
  * kernel neighbor table at least once per keepalive cycle. */
@@ -213,8 +165,8 @@ struct mvm_meta {
 	__u32 version;
 	__u32 ip;
 	__u8 uuid[64];
-	__u8 dns_policy_flags;
-	__u8 reserved0[3];	/* aligns policy_version; reserved starts at an odd offset */
+	__u8 dns_policy_flags;	/* unused; retained for pinned map ABI */
+	__u8 reserved0[3];
 	__u32 policy_version;
 	__u64 last_active_ns;	/* approximate monotonic ns of last mapped inbound packet (unlocked; may step back) */
 	__u8 reserved[40];
@@ -293,76 +245,6 @@ struct lpm_key_v3 {
 	__u8 _pad;    /* 0; keeps the data payload at 8 bytes */
 };
 
-struct dns_allow_key {
-	__u32 prefixlen;
-	char name[MAX_DNS_NAME_LEN];
-};
-
-/* Per-host L7 port entry. Attached inline to both dns_allow_value and
- * net_policy_value_v2 so the datapath can pick the right scheme for a given
- * destination port without a second map lookup. port is in network byte order
- * (matches tcphdr->dest), scheme is one of L7_SCHEME_HTTP / L7_SCHEME_HTTPS.
- */
-struct l7_port_entry {
-	__u16 port;   /* network byte order */
-	__u8 scheme;
-	__u8 _pad;
-};
-
-/* dns_allow_value carries the L7 policy attached to a matched DNS name.
- * port_count = 0 is the "unspecified" case: the datapath applies the default
- * port set {80/http, 443/https} for backward compatibility with rules that
- * omit port. port_count > 0 restricts L7 handling to the listed (port, scheme)
- * tuples only.
- */
-struct dns_allow_value {
-	__u32 name_len;
-	__u8 flags;
-	__u8 port_count;
-	__u8 reserved[2];
-	struct l7_port_entry ports[MAX_L7_PORTS_PER_HOST];
-};
-
-struct dns_query_track_key {
-	__u32 ifindex;
-	__u32 server_ip;
-	__u16 source_port;
-	__u16 dns_id;
-	__u32 reserved;
-	__u64 qname_hash;
-};
-
-/* A pending query, recorded so its response can be recognised.
- *
- * The response path only asks "did we track this query"; it does not need to
- * know what the query matched. The (port, scheme) set the matched rule carried
- * used to be copied in here so the BPF learner could rebuild an allow_out_v3
- * row without a second dns_allow_v2 lookup. Learning is in user space now, and
- * it derives the ports from its own domain index — deliberately, so a policy
- * update applies to replies that are already in flight rather than to whatever
- * the rule said when the query left. flags is kept only because a map dump of
- * pending queries is easier to read when it shows what each one matched.
- */
-struct dns_query_track_value {
-	__u64 expires_at_ns;
-	__u8 flags;
-	__u8 reserved[39];
-};
-
-/* Per-packet query parser state shared by the DNS tail-call pipeline. */
-struct dns_query_state {
-	__u32 dns_off;
-	__u32 ifindex;
-	__u16 flags;
-	__u32 cursor;
-	__u32 label_remaining;
-	__u32 dotted_len;
-	__u32 reverse_pos;
-	bool failed;
-	bool done;
-	char name[MAX_DNS_NAME_LEN];
-};
-
 /* net_policy_value_v2 stores the per-sandbox allow_out_v2 verdict. This is the
  * legacy 16-byte layout read only when migrating a pre-v3 allow_out_v2 map to
  * allow_out_v3; the current dataplane uses net_policy_value_v3.
@@ -373,22 +255,11 @@ struct net_policy_value_v2 {
 	__u8 reserved[7];
 };
 
-/* Per-sandbox allow_out_v3 verdict. Unlike v2, the port lives in the
- * LPM key (see lpm_key_v3), so the value no longer needs the 8-tuple
- * (port, scheme) array: the scheme is resolved at insert time and
- * stored here directly. A zero expires_at_ns is a static entry; a
- * non-zero expires_at_ns is a temporary DNS-learned entry.
- */
+/* New rules are static (expires_at_ns == 0); old pins may contain learned rows. */
 struct net_policy_value_v3 {
 	__u64 expires_at_ns;
 	__u8 flags;
 	__u8 scheme;   /* L7_SCHEME_* */
-	/* prefixlen of the lpm_key_v3 this value was written under. LPM trie
-	 * lookups are longest-prefix, so a lookup for key K may return an
-	 * entry written under a SHORTER covering key; writers that mean to
-	 * merge with an existing entry for the EXACT same key must compare
-	 * this field against their key's prefixlen first.
-	 */
 	__u8 key_prefixlen;
 	__u8 reserved[5];
 };
@@ -467,53 +338,6 @@ enum sandbox_metric_reason {
 	SANDBOX_METRIC_SNAT_ALLOC_FAIL = 2,
 };
 
-/* Tail-call state for DNS response handling on the ingress UDP NAT path.
- *
- * The response handler is split into its own tail-called program to keep the
- * from_world verifier complexity within the 1M instruction budget. We stash
- * the values the caller already derived (DNS payload offset, target sandbox
- * ifindex, DNS server IP, sandbox-side port) so the tail-called program can
- * re-pull headers, learn A records, and finish UDP NAT without re-deriving
- * them from scratch.
- */
-struct dns_response_state {
-	__u32 dns_off;
-	__u32 ifindex;		/* sandbox tap ifindex (sess->vm_ifindex) */
-	__u32 server_ip;	/* DNS server IP (l3->saddr in network byte order) */
-	__u16 source_port;	/* sandbox-side UDP port (sess->vm_port in nbo) */
-	/* dns_handle_response_prog writes one of DNS_RESP_FORWARD / _DROP /
-	 * _UPLOAD. Finish reads it after reverse NAT: forward an unrelated
-	 * reply, drop a tracked reply we could not learn from, or upload a
-	 * tracked reply and let user space inject it after the allow write.
-	 */
-	__u16 upload;
-};
-
-/* Per-sandbox DNS query tracking rate limit: a fixed 1s window.
- *
- * Coarse by design — a burst can straddle a window boundary and admit up to
- * 2 * DNS_TRACK_QPS_LIMIT. That is fine: this exists to bound how fast a
- * sandbox can drive the user-space learning path, not to shape DNS traffic.
- */
-struct dns_track_rl_state {
-	struct bpf_spin_lock lock;
-	__u32 count;
-	__u64 window_end_ns;
-	__u64 reserved[2];
-};
-
-/* Prefix on every dns_events record, followed by the raw Ethernet frame.
- *
- * ifindex is carried in-band so user space injects onto the right TAP without
- * having to resolve the frame's destination back to a sandbox — after reverse
- * NAT the destination is mvm_inner_ip, which every sandbox shares.
- */
-struct dns_event_prefix {
-	__u16 frame_len;
-	__u16 reserved;
-	__u32 ifindex;
-} __attribute__((packed));
-
 /* skb->cb[0] is reserved as a per-invocation NAT status word used by
  * create_nat_session() to communicate the failure reason back to callers
  * in from_cube(). skb->cb[] is 5 * u32 scratch that survives across
@@ -543,23 +367,15 @@ static __always_inline int _()
 	int dv3[sizeof(struct lpm_key_v3) == 12 ? 1 : -1] = {};
 	int r[sizeof(struct net_policy_value_v2) == 16 ? 1 : -1] = {};
 	int rv3[sizeof(struct net_policy_value_v3) == 16 ? 1 : -1] = {};
-	int f[sizeof(struct dns_allow_key) == MAX_DNS_NAME_LEN + 4 ? 1 : -1] = {};
-	int g[sizeof(struct dns_allow_value) == 40 ? 1 : -1] = {};
-	int h[sizeof(struct dns_query_track_key) == 24 ? 1 : -1] = {};
-	int i[sizeof(struct dns_query_track_value) == 48 ? 1 : -1] = {};
 	int l[sizeof(struct mvm_port) == 8 ? 1 : -1] = {};
 	int n[sizeof(struct session_key) % 20 == 0 ? 1 : -1] = {};
 	int o[sizeof(struct nat_session) == 64 ? 1 : -1] = {};
 	int p[sizeof(struct ingress_session) % 16 == 0 ? 1 : -1] = {};
 	int q[sizeof(struct snat_ip) % 16 == 0 ? 1 : -1] = {};
-	int s[sizeof(struct l7_port_entry) == 4 ? 1 : -1] = {};
+	int s[__builtin_offsetof(struct mvm_meta, policy_version) == 76 ? 1 : -1] = {};
 	int t[sizeof(struct sandbox_metrics) == 72 ? 1 : -1] = {};
-	int u[sizeof(struct dns_track_rl_state) == 32 ? 1 : -1] = {};
-	int v[sizeof(struct dns_event_prefix) == 8 ? 1 : -1] = {};
-	int w[sizeof(struct dns_response_state) == 16 ? 1 : -1] = {};
 
-	return b[0] + d[0] + dv3[0] + r[0] + rv3[0] + f[0] + g[0] + h[0] + i[0] + l[0] + n[0] + o[0] + p[0] + q[0] + s[0] +
-	       t[0] + u[0] + v[0] + w[0];
+	return b[0] + d[0] + dv3[0] + r[0] + rv3[0] + l[0] + n[0] + o[0] + p[0] + q[0] + s[0] + t[0];
 }
 
 static __always_inline __attribute__((used)) __u32 __btf_pin(void)
@@ -567,9 +383,7 @@ static __always_inline __attribute__((used)) __u32 __btf_pin(void)
 	return __builtin_btf_type_id(*(struct lpm_key *)0, BPF_TYPE_ID_LOCAL) +
 	       __builtin_btf_type_id(*(struct net_policy_value_v2 *)0, BPF_TYPE_ID_LOCAL) +
 	       __builtin_btf_type_id(*(struct lpm_key_v3 *)0, BPF_TYPE_ID_LOCAL) +
-	       __builtin_btf_type_id(*(struct net_policy_value_v3 *)0, BPF_TYPE_ID_LOCAL) +
-	       __builtin_btf_type_id(*(struct dns_allow_key *)0, BPF_TYPE_ID_LOCAL) +
-	       __builtin_btf_type_id(*(struct dns_allow_value *)0, BPF_TYPE_ID_LOCAL);
+	       __builtin_btf_type_id(*(struct net_policy_value_v3 *)0, BPF_TYPE_ID_LOCAL);
 }
 
 #endif /* __CUBEVS_H */

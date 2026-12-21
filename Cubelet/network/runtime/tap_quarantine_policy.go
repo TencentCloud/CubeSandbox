@@ -13,7 +13,7 @@ type tapQuarantinePolicyAdapter interface {
 	InstallTAPDefaultDenyPolicy(uint32) error
 }
 
-// resetTAPQuarantinePolicy requires old allow/DNS state to be removed before
+// resetTAPQuarantinePolicy requires stale TAP policies to be removed before
 // the link can be restored. Attempt default deny even after a partial flush,
 // but propagate either failure so callers cannot publish Ready.
 func resetTAPQuarantinePolicy(adapter tapQuarantinePolicyAdapter, ifindex uint32) error {

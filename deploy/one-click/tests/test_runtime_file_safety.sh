@@ -293,6 +293,8 @@ test_quickcheck_checks_egress_net_unit() {
   assert_contains "${path}" "check_unit_active cube-sandbox-cube-egress.service"
   assert_contains "${path}" 'check_container_ready "${CUBE_SANDBOX_CUBE_EGRESS_CONTAINER:-cube-egress}"'
   assert_contains "${path}" 'check_http "${CUBE_EGRESS_ADMIN_HEALTH_URL}"'
+  assert_contains "${path}" 'http://127.0.0.1:${CUBE_EGRESS_ADMIN_PORT:-9091}/admin/v1/ready'
+  assert_contains "${ONE_CLICK_DIR}/scripts/systemd/cube-egress-postcheck.sh" 'http://127.0.0.1:${ADMIN_PORT}/admin/v1/ready'
   assert_contains "${path}" "check_unit_active cube-sandbox-cubelet.service"
 }
 

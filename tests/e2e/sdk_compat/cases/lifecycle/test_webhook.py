@@ -165,7 +165,7 @@ def test_port_scoped_network_projection(request, sdk_backend, sdk_e2e_config):
             "api.example.com",
             "203.0.113.10:993:tcp",
             "203.0.113.10/32:993:tcp",  # same entry in /32 form: deduplicated
-            "IMAP.Example.com.:993:TCP",  # normalized to lowercase, no trailing dot
+            "Web.Example.com.:8443:HTTPS",  # normalized to lowercase, no trailing dot
             "10.0.0.56/32:3000:tcp",
             "8.8.4.4:ICMP",
         ],
@@ -176,7 +176,7 @@ def test_port_scoped_network_projection(request, sdk_backend, sdk_e2e_config):
         "allowed_domains": ["api.example.com"],
         "allowed_ports": [
             "203.0.113.10:993:tcp",
-            "imap.example.com:993:tcp",
+            "web.example.com:8443:https",
             "10.0.0.56:3000:tcp",
             "8.8.4.4:icmp",
         ],

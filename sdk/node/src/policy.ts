@@ -36,16 +36,21 @@ export type AuditLevel = "full" | "metadata" | "none";
  * Rule match conditions. All fields optional; an empty match matches any
  * request. Semantics: AND across fields, OR within ``method``. Comparisons on
  * sni/host/scheme are case-insensitive (server-enforced).
+ * IPv4 hosts (including /32) require explicit ``scheme: "http"``. SNI accepts
+ * domains and wildcards with ``scheme: "https"`` or no scheme, never IPs.
  *
- * ``port`` + ``scheme`` together drive which TCP port CubeEgress intercepts
- * on the sandbox side. Both must be set together or both omitted:
+ * ``port`` requires ``scheme``. Without ``port``, steering and allow rules use
+ * HTTP/80 or HTTPS/443 (both if ``scheme`` is omitted). A deny without ``port``
+ * also matches other ports already steered for that scheme, or all steered
+ * ports if ``scheme`` is omitted. A ``host:port`` suffix does not replace
+ * ``port``: it requires ``scheme`` and must equal ``port`` or, if omitted,
+ * the scheme default.
+ * All rules and ``allowOut`` domains sharing a port in one sandbox must
+ * agree on the scheme, even when the hosts differ.
  *
- * - Both omitted → default set ``{80/http, 443/https}`` (backward compatible).
- * - Both set → CubeEgress intercepts only that (host, port, scheme) tuple.
- *
- * Every rule sharing the same ``(host, port)`` MUST agree on ``scheme`` —
- * a port can only route to one nginx listener (HTTP → 8080, HTTPS → 8443).
- * The server rejects the whole policy if it detects a mismatch.
+ * HTTPS without valid domain SNI is denied by default. It can pass through
+ * only if no rule covers that HTTPS port and a separate IP grant in
+ * ``allowOut`` covers the original destination IP and TCP port.
  */
 export interface Match {
   sni?: string;
@@ -57,8 +62,9 @@ export interface Match {
 }
 
 /**
- * Credential injection. Only honored when ``Action.allow`` is true and the
- * request is HTTPS with matching SNI/Host (server enforces).
+ * Inject headers only on allowed requests. HTTP sends injected credentials
+ * in cleartext. HTTPS injection requires TLS interception (MITM) and a Host
+ * matching the SNI. TLS passthrough never injects headers.
  */
 export interface Inject {
   header: string;
@@ -69,7 +75,7 @@ export interface Inject {
 /**
  * Rule action.
  *
- * - ``allow: true`` — pass the request through; optional credential injection.
+ * - ``allow: true`` — allow the request; optional credential injection.
  * - ``allow: false`` — reject (HTTP 403); ``inject`` is ignored if set.
  * - ``audit`` defaults to ``"metadata"`` server-side when omitted.
  */
@@ -126,17 +132,23 @@ function validateScheme(value: unknown, field: string): Scheme | undefined {
   return normalized;
 }
 
-/**
- * Client-side validation of the port/scheme pair, mirroring the Python SDK
- * contract and the CubeAPI/CubeMaster server-side checks: a set port must be
- * an integer in [1, 65535] and must be paired with a scheme. Scheme alone
- * (no port) stays legal — it filters HTTP vs HTTPS on the default {80, 443}
- * set, which is the classic behavior, not the port-scoped feature.
- *
- * Not strictly required (the server would reject the same shape) but catches
- * typos before the network round-trip.
- */
-function validateMatchPortScheme(match: Match): void {
+// Strip port/protocol suffixes and /32 for single-address checks.
+function targetHost(target?: string): string {
+  if (!target) return "";
+  let host = target.split(":", 1)[0].trim();
+  if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+  return host.replace(/\/32$/, "").replace(/\.+$/, "");
+}
+
+function validMatchCIDR(target?: string): boolean {
+  if (!target?.includes("/")) return true;
+  const raw = target.trim();
+  const slash = raw.indexOf("/");
+  const prefix = raw.slice(slash + 1).split(":", 1)[0];
+  return prefix === "32" && isIPv4(raw.slice(0, slash));
+}
+
+function validateMatchPortScheme(match: Match, scheme?: Scheme): void {
   if (match.port !== undefined) {
     if (typeof match.port !== "number" || !Number.isInteger(match.port)) {
       throw new Error(`match.port must be an int, got ${typeof match.port}`);
@@ -148,13 +160,42 @@ function validateMatchPortScheme(match: Match): void {
       throw new Error("match.port requires match.scheme to be set");
     }
   }
+  if (match.host?.includes(":")) {
+    const colon = match.host.indexOf(":");
+    const port = match.port ?? (scheme === "http" ? 80 : scheme === "https" ? 443 : undefined);
+    if (colon === 0 || port === undefined || match.host.slice(colon + 1) !== String(port)) {
+      throw new Error(
+        "match.host port requires match.scheme and must equal match.port or its scheme default",
+      );
+    }
+  }
 }
 
 function serializeMatch(match: Match): Record<string, unknown> {
+  const host = targetHost(match.host);
+  const sni = targetHost(match.sni);
+  if (host === "0.0.0.0" || sni === "0.0.0.0") {
+    throw new Error("match.host and match.sni cannot target 0.0.0.0");
+  }
+  if (!validMatchCIDR(match.host)) {
+    throw new Error("match.host only supports single IPv4 /32 CIDRs, not subnets");
+  }
+  if (match.sni?.trim() === "") {
+    throw new Error("match.sni must not be empty");
+  }
+  if (match.sni?.includes(":") || match.sni?.includes("/") || isIPv4(sni)) {
+    throw new Error("match.sni must be a domain or wildcard, not an IP address or CIDR (including /32)");
+  }
   // Validate and normalize before emitting the wire form so the canonical
   // lowercase scheme reaches the server regardless of caller casing.
   const scheme = validateScheme(match.scheme, "match.scheme");
-  validateMatchPortScheme(match);
+  validateMatchPortScheme(match, scheme);
+  if (scheme !== "http" && isIPv4(host)) {
+    throw new Error("IPv4 match.host requires explicit match.scheme 'http'");
+  }
+  if (scheme === "http" && match.sni !== undefined) {
+    throw new Error("match.sni cannot be used with match.scheme 'http'");
+  }
   const out: Record<string, unknown> = {};
   if (match.sni !== undefined) out.sni = match.sni;
   if (match.host !== undefined) out.host = match.host;
@@ -329,8 +370,7 @@ function isValidDnsDomainName(domain: string): boolean {
 }
 
 /**
- * Whether an allowOut entry uses the port-scoped syntax
- * (`"<host>:<port>:tcp|udp"`, `"<host>:icmp"`). IPv6 literals and CIDRs
+ * Whether an allowOut entry uses the port-scoped syntax. IPv6 literals and CIDRs
  * also contain ':' but are not port-scoped.
  */
 function isPortScopedTarget(target: string): boolean {
@@ -338,39 +378,18 @@ function isPortScopedTarget(target: string): boolean {
 }
 
 /**
- * Parse `"<host>:<port>:tcp|udp"` or `"<host>:icmp"` and return the host.
- * Mirrors the server: a port requires tcp or udp, icmp takes no port, and the
- * host is a single IPv4 address or a domain (no CIDR). Throws
- * {@link ApiError} (400) otherwise.
+ * Parse `"<ip>:<port>:tcp|udp"`, `"<ip>:icmp"`, or `"<domain>:<port>:http|https"`
+ * and return the host. Throws {@link ApiError} (400) otherwise.
  */
 function parsePortScopedTarget(target: string): string {
   const bad = (reason: string) => new ApiError(`invalid allow_out target '${target}': ${reason}`, 400);
   const parts = target.split(":");
-  if (parts.length === 2) {
-    if (parts[1].toLowerCase() !== "icmp") {
-      throw bad("want <host>:<port>:tcp, <host>:<port>:udp or <host>:icmp");
-    }
-  } else if (parts.length === 3) {
-    const [, port, rawProto] = parts;
-    const proto = rawProto.toLowerCase();
-    if (proto === "icmp") {
-      throw bad("icmp takes no port, use <host>:icmp");
-    }
-    if (proto !== "tcp" && proto !== "udp") {
-      throw bad("protocol must be tcp or udp");
-    }
-    if (!/^[1-9][0-9]{0,4}$/.test(port) || Number(port) > 65535) {
-      throw bad("port must be a decimal number in 1-65535");
-    }
-  } else {
-    throw bad("want <host>:<port>:tcp, <host>:<port>:udp or <host>:icmp");
+  if (parts.length !== 2 && parts.length !== 3) {
+    throw bad("want <ip>:<port>:tcp|udp, <ip>:icmp, or <domain>:<port>:http|https");
   }
 
   let host = parts[0];
   if (host.includes("/")) {
-    // "<ip>/32" names the same single address; anything wider cannot carry a port.
-    // Split at the first "/" only, like the server: "1.2.3.4/32/24" has
-    // prefix "32/24" and is rejected rather than truncated to "/32".
     const slash = host.indexOf("/");
     const addr = host.slice(0, slash);
     const prefix = host.slice(slash + 1);
@@ -384,14 +403,47 @@ function parsePortScopedTarget(target: string): string {
   if (!host) {
     throw bad("empty host");
   }
+
+  let isIp = false;
   if (isIPv4(host)) {
+    isIp = true;
+  } else if (isDottedDecimalLike(host)) {
+    throw new ApiError(`unsupported allow_out IP target: ${target}`, 400);
+  } else if (!isDomainAllowOutTarget(host)) {
+    throw new ApiError(`invalid allow_out domain target: ${target}`, 400);
+  }
+
+  if (isIp) {
+    if (parts.length === 2) {
+      if (parts[1].toLowerCase() !== "icmp") {
+        throw bad("want <ip>:<port>:tcp, <ip>:<port>:udp or <ip>:icmp");
+      }
+      return host;
+    }
+    const [, port, rawProto] = parts;
+    const proto = rawProto.toLowerCase();
+    if (proto === "icmp") {
+      throw bad("icmp takes no port, use <ip>:icmp");
+    }
+    if (proto !== "tcp" && proto !== "udp") {
+      throw bad("IP port-scoped protocol must be tcp or udp");
+    }
+    if (!/^[1-9][0-9]{0,4}$/.test(port) || Number(port) > 65535) {
+      throw bad("port must be a decimal number in 1-65535");
+    }
     return host;
   }
-  if (isDottedDecimalLike(host)) {
-    throw new ApiError(`unsupported allow_out IP target: ${target}`, 400);
+
+  if (parts.length !== 3) {
+    throw bad("domain port-scoped targets must be <domain>:<port>:http|https");
   }
-  if (!isDomainAllowOutTarget(host)) {
-    throw new ApiError(`invalid allow_out domain target: ${target}`, 400);
+  const [, port, rawProto] = parts;
+  const proto = rawProto.toLowerCase();
+  if (proto !== "http" && proto !== "https") {
+    throw bad("domain port-scoped protocol must be http or https");
+  }
+  if (!/^[1-9][0-9]{0,4}$/.test(port) || Number(port) > 65535) {
+    throw bad("port must be a decimal number in 1-65535");
   }
   return host;
 }
@@ -428,7 +480,7 @@ function isDomainAllowOutTarget(target: unknown): boolean {
 
 /**
  * Validate ``allowOut`` / ``denyOut`` client-side. Port-scoped allowOut
- * entries (``"<host>:<port>:tcp"``, ``"<host>:<port>:udp"``, ``"<host>:icmp"``)
+ * entries (TCP/UDP/ICMP for IPs, HTTP/HTTPS for domains)
  * must be well formed, denyOut takes none, and allowing specific domains
  * (port-scoped ones included) is only permitted when all other egress is
  * denied (public traffic off, or ``0.0.0.0/0`` in ``denyOut``). Throws
@@ -440,7 +492,11 @@ export function validateAllowOutDomainsRequireDenyAll(
   defaultDenyAll = false,
 ): void {
   for (const target of allowOut ?? []) {
-    if (typeof target === "string" && isPortScopedTarget(target.trim())) {
+    if (typeof target !== "string") continue;
+    if (targetHost(target) === "0.0.0.0") {
+      throw new ApiError(`invalid allow_out target '${target}': cannot target 0.0.0.0`, 400);
+    }
+    if (isPortScopedTarget(target.trim())) {
       parsePortScopedTarget(target.trim());
     }
   }

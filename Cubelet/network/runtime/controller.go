@@ -35,6 +35,8 @@ var (
 type managedState struct {
 	persistedState
 	tap *tapDevice
+	// Protected by the sandbox lock; published to the audit loop under mu.
+	policyPending bool
 
 	// legacyStatePath is process-local cleanup metadata for old network-agent JSON
 	// files. It is never persisted as a new state-file kind.
@@ -68,6 +70,9 @@ type NetworkController struct {
 	locks   *SandboxLocks
 	states  map[string]*managedState
 	tapPool *TapPool
+	// Guarded by mu. A bootstrap snapshot is incomplete between the first
+	// candidate PUT and publication of the committed or restored state.
+	egressPublishing map[string]struct{}
 	// tapFds retains one runtime-owned fd per idle pooled TAP. The fd moves to
 	// the owning managedState at acquireTap and returns here on release, so the
 	// GetTapFile hot path only duplicates and never pays a TUNSETIFF. Guarded
@@ -90,9 +95,8 @@ type NetworkController struct {
 	attachedFilters sync.Map
 
 	// cubeEgressAdapter is the loopback admin adapter toward CubeEgress. nil when
-	// CubeEgressAdminURL is empty (dev / test setups). The push and
-	// delete sites tolerate nil; the dump endpoint exposes the current
-	// state regardless of whether an adapter is configured.
+	// CubeEgressAdminURL is empty. Only IP-only policies can be installed
+	// without an adapter; bootstrap still exposes committed state.
 	cubeEgressAdapter   CubeEgressAdapter
 	legacyStateDir      string
 	globalEgressLastErr string
@@ -199,7 +203,7 @@ func newProductionControllerDeps(cfg Config) (networkControllerDeps, error) {
 	if cfg.EthName == "" {
 		return networkControllerDeps{}, fmt.Errorf("network runtime requires explicit eth_name from cubelet config or flag")
 	}
-	store, err := newStateStore(cfg.StateDir)
+	store, err := openStateStore(cfg.StateDir, true)
 	if err != nil {
 		return networkControllerDeps{}, err
 	}
@@ -321,16 +325,7 @@ func initCubeVS(cfg Config, device *systemnet.HostDevice, cubeDev *systemnet.Cub
 	}}); err != nil {
 		return nil, fmt.Errorf("set egress snat ip failed: %w", err)
 	}
-	// DNS-learned egress rules are written from user space, so the poller is
-	// not optional: without it a sandbox whose policy names a domain would
-	// resolve the name and then be denied the address it resolved. Fail
-	// startup rather than come up with DNS-based policy silently broken.
-	poller, err := cubevs.StartDNSPoller()
-	if err != nil {
-		return nil, fmt.Errorf("start dns poller failed: %w", err)
-	}
 	if err := os.WriteFile("/proc/sys/net/ipv4/ip_local_port_range", []byte("10000\t19999"), 0644); err != nil {
-		poller.Stop()
 		return nil, fmt.Errorf("set ip_local_port_range failed: %w", err)
 	}
 	// Direct mode (no cube-router): the datapath resolves on-link neighbors via
@@ -339,11 +334,9 @@ func initCubeVS(cfg Config, device *systemnet.HostDevice, cubeDev *systemnet.Cub
 	// the direct on-link path, so there is nothing to scan.
 	if params.EgressRedirectFlags == 0 {
 		if err := cubevs.StartDirectNeighScanner(params.NodeIP); err != nil {
-			poller.Stop()
 			return nil, fmt.Errorf("start direct neighbor scanner failed: %w", err)
 		}
 	}
-	startDNSPollerStatsDrain(poller)
 	return cubeRouter, nil
 }
 
@@ -405,38 +398,6 @@ func loadL7MarksConfig(params *cubevs.Params) error {
 	return nil
 }
 
-// dnsPollerStatsInterval is how often the DNS poller's counters are logged. The
-// counters are the only way a dropped DNS reply becomes visible — a lost perf
-// sample or a failed re-injection means one resolution silently did not get
-// learned — so they need a reader, but they move slowly enough that a minute is
-// plenty.
-const dnsPollerStatsInterval = time.Minute
-
-// startDNSPollerStatsDrain logs the poller's counters whenever they change.
-// The poller owns its own lifecycle, exactly like StartSessionReaper; the
-// controller only surfaces its health in Cubelet logs.
-func startDNSPollerStatsDrain(poller *cubevs.DNSPoller) {
-	go func() {
-		logger := CubeLog.WithContext(context.Background())
-		ticker := time.NewTicker(dnsPollerStatsInterval)
-		defer ticker.Stop()
-		var last cubevs.DNSPollerStats
-		for range ticker.C {
-			cur := poller.Stats()
-			if cur == last {
-				continue
-			}
-			last = cur
-			if cur.EventsLost > 0 || cur.ParseErrors > 0 || cur.LearnErrors > 0 || cur.InjectErrors > 0 {
-				logger.Warnf("cubevs dns poller: seen=%d lost=%d parse_err=%d learn_err=%d inject_err=%d",
-					cur.EventsSeen, cur.EventsLost, cur.ParseErrors, cur.LearnErrors, cur.InjectErrors)
-				continue
-			}
-			logger.Infof("cubevs dns poller: seen=%d", cur.EventsSeen)
-		}
-	}()
-}
-
 func startCubeVSSessionLogDrain() {
 	sessionEvents := cubevs.StartSessionReaper()
 	go func() {
@@ -473,6 +434,7 @@ func (s *NetworkController) startControllerRuntime() error {
 	// code-analysis/network/11-network runtime-async-init-plan.md.
 	go s.warmupTapPoolBackground()
 	s.startMaintenanceLoop()
+	go s.watchPolicies(context.Background())
 	return nil
 }
 
@@ -575,34 +537,23 @@ func (s *NetworkController) EnsureNetwork(ctx context.Context, req *EnsureNetwor
 	stageStart = time.Now()
 
 	state, createErr := s.createState(ctx, req)
+	s.mu.Lock()
+	delete(s.egressPublishing, req.SandboxID)
+	if createErr == nil {
+		s.states[state.SandboxID] = state
+	}
+	s.mu.Unlock()
 	if createErr != nil {
 		return nil, createErr
 	}
-	s.mu.Lock()
-	s.states[state.SandboxID] = state
-	s.mu.Unlock()
 	pre.createState = time.Since(stageStart)
 	return state.ensureResponse(), nil
 }
 
 // UpdateNetworkPolicy replaces the egress policy of a running sandbox.
 //
-// Step order is the contract, not an implementation detail:
-//
-//  1. CubeEgress before CubeVS. Whichever way the rule set moves the transient
-//     state errs towards more interception: a new rule is installed before
-//     anything is steered at it, and a removed rule is gone before the datapath
-//     stops steering, so leftover traffic meets the proxy's default deny.
-//  2. CubeVS second, which also bumps the policy generation and so is the point
-//     where established flows start being re-evaluated.
-//  3. Persist last. A failure before this leaves the durable state file at the
-//     previous committed policy (since the caller was never told the update
-//     succeeded). Ordinary Cubelet restarts preserve the live dataplane maps
-//     rather than replaying persisted policies, so replaying the same request
-//     is what converges after a partial failure.
-//
-// There is no rollback. The CubeVS diff is computed from the live maps, so
-// replaying the same request converges.
+// Confirm both proxy subsystems before changing steering. On failure only
+// restoration of the last committed policy can remain pending.
 func (s *NetworkController) UpdateNetworkPolicy(ctx context.Context, req *UpdateNetworkPolicyRequest) error {
 	if req == nil || req.SandboxID == "" {
 		return fmt.Errorf("sandboxID is required")
@@ -633,23 +584,8 @@ func (s *NetworkController) UpdateNetworkPolicy(ctx context.Context, req *Update
 	if len(resolverCIDRs) == 0 {
 		resolverCIDRs = req.DNSAllowOutCIDRs
 	}
-	cfg := withDNSResolverAllowOut(cloneCubeNetworkConfig(req.CubeNetworkConfig), resolverCIDRs)
-	if err := s.syncEgressPolicy(ctx, state, cfg); err != nil {
-		return fmt.Errorf("sync CubeEgress policy for sandbox %s: %w", req.SandboxID, err)
-	}
-	if err := s.updateCubeVSTapPolicy(state.TapIfIndex, req.SandboxID, cfg); err != nil {
-		return fmt.Errorf("update CubeVS policy for sandbox %s: %w", req.SandboxID, err)
-	}
-
-	s.mu.Lock()
-	state.CubeNetworkConfig = cfg
-	state.DNSAllowOutCIDRs = resolverCIDRs
-	s.mu.Unlock()
-
-	if err := s.store.RewriteSuccess(&state.persistedState); err != nil {
-		return fmt.Errorf("persist network policy for sandbox %s: %w", req.SandboxID, err)
-	}
-	return nil
+	cfg := WithDNSResolverAllowOut(req.CubeNetworkConfig, resolverCIDRs)
+	return s.replacePolicy(ctx, state, cfg, resolverCIDRs)
 }
 
 // createState builds the network for a sandbox. It does NOT hold s.mu across
@@ -709,10 +645,20 @@ func (s *NetworkController) createState(ctx context.Context, req *EnsureNetworkR
 			ARPNeighbors:      slices.Clone(req.ARPNeighbors),
 			PortMappings:      actualMappings,
 			CubeNetworkConfig: cloneCubeNetworkConfig(req.CubeNetworkConfig),
-			DNSAllowOutCIDRs:  slices.Clone(req.DNSAllowOutCIDRs),
-			PersistMetadata:   s.persistMetadata(req.PersistMetadata, tap.Name, tap.IP.String()),
+			// A failed create can leave a short-lived delete fence for the
+			// same sandbox ID and IP. Seed new lifecycles above older fences;
+			// all updates within this lifecycle use the durable counter.
+			PolicyRevision:   uint64(time.Now().UnixMilli()),
+			OperatorAllowOut: s.cfg.OperatorAllowOut,
+			DNSAllowOutCIDRs: slices.Clone(req.DNSAllowOutCIDRs),
+			PersistMetadata:  s.persistMetadata(req.PersistMetadata, tap.Name, tap.IP.String()),
 		},
 		tap: tap,
+	}
+	if err := preparePolicy(&state.persistedState, false); err != nil {
+		s.releasePortOwnership(req.SandboxID)
+		s.releaseAcquiredTap(req.SandboxID, tap, entry)
+		return nil, err
 	}
 	if err := s.store.WriteTmp(&state.persistedState); err != nil {
 		s.releasePortOwnership(req.SandboxID)
@@ -763,7 +709,7 @@ func (s *NetworkController) createState(ctx context.Context, req *EnsureNetworkR
 	}
 	t.applyPortMappings = time.Since(stageStart)
 	stageStart = time.Now()
-	if err := s.registerCubeVSTap(tap.Index, tap.IP, req.SandboxID, req.CubeNetworkConfig); err != nil {
+	if err := s.registerCubeVSTap(tap.Index, tap.IP, req.SandboxID, state.effectivePolicy()); err != nil {
 		s.cleanupCreateFailure(ctx, state, err)
 		return nil, err
 	}

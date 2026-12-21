@@ -1257,6 +1257,18 @@ mod tests {
     }
 
     #[test]
+    fn template_allow_out_accepts_ipv4_without_an_http_scheme() {
+        let mut body = sample_request();
+        body.allow_out = Some(vec![
+            "198.51.100.1".into(),
+            "198.51.100.2/32".into(),
+            "198.51.100.3/32:443:tcp".into(),
+        ]);
+        let config = build_template_cube_network_config(&body).unwrap().unwrap();
+        assert_eq!(config.allow_out, body.allow_out.unwrap());
+    }
+
+    #[test]
     fn build_template_cube_network_config_rejects_allow_out_domain_without_deny_all() {
         let mut body = sample_request();
         body.allow_internet_access = Some(true);
@@ -1267,6 +1279,34 @@ mod tests {
         assert!(err
             .to_string()
             .contains("must disable public outbound traffic or include '0.0.0.0/0' in deny_out"));
+    }
+
+    #[test]
+    fn build_template_cube_network_config_checks_static_steering() {
+        let mut body = sample_request();
+        body.allow_internet_access = Some(false);
+        for targets in [
+            vec!["0.0.0.0"],
+            vec!["0.0.0.0/32:443:tcp"],
+            vec!["example.com:443:tcp"],
+            vec!["1.2.3.4:443:https"],
+            vec!["example.com", "other.test:443:http"],
+        ] {
+            body.allow_out = Some(targets.iter().map(|s| s.to_string()).collect());
+            assert!(
+                matches!(
+                    build_template_cube_network_config(&body),
+                    Err(AppError::BadRequest(_))
+                ),
+                "{targets:?}"
+            );
+        }
+        body.allow_out = Some(
+            (8000..8010)
+                .map(|port| format!("example.com:{port}:https"))
+                .collect(),
+        );
+        build_template_cube_network_config(&body).expect("more than eight ports are allowed");
     }
 
     #[test]

@@ -214,6 +214,18 @@ mod tests {
     }
 
     #[test]
+    fn egress_match_schema_keeps_scheme_case_insensitive() {
+        let generated = serde_json::to_value(build_openapi()).expect("serialize OpenAPI document");
+        let checked_in: serde_json::Value =
+            serde_norway::from_str(include_str!("../../openapi.yml"))
+                .expect("parse checked-in spec");
+        let pointer = "/components/schemas/EgressRuleMatch";
+        let schema = generated.pointer(pointer).expect("egress match schema");
+        assert!(schema["properties"]["scheme"].get("enum").is_none());
+        assert_eq!(checked_in.pointer(pointer), Some(schema));
+    }
+
+    #[test]
     fn network_rules_schema_documents_native_and_e2b_shapes() {
         let document = serde_json::to_value(build_openapi()).expect("serialize OpenAPI document");
         let rules =

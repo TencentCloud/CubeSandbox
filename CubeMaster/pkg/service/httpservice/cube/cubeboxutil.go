@@ -88,7 +88,9 @@ func dealCubeboxReqTemplateByLocalConfig(ctx context.Context, reqInOut *types.Cr
 	}
 
 	applyTemplateAnnotationsAndLabels(templateReq, reqInOut)
-	reqInOut.CubeNetworkConfig = mergeCubeNetworkConfigs(templateReq.CubeNetworkConfig, reqInOut.CubeNetworkConfig)
+	if err := applyTemplateNetwork(templateReq, reqInOut); err != nil {
+		return err
+	}
 
 	if templateReq.NetworkType != "" {
 		reqInOut.NetworkType = templateReq.NetworkType
@@ -327,6 +329,17 @@ func applyTemplateAnnotationsAndLabels(reqIn *types.CreateCubeSandboxReq, reqOut
 		}
 		reqOut.Labels[constants.CubeAnnotationAppSnapshotTemplateAlias] = v
 	}
+}
+
+// A request can change a template's deny-all fallback or introduce a second
+// scheme on an inherited port. Validate the effective policy before binding it.
+func applyTemplateNetwork(template, req *types.CreateCubeSandboxReq) error {
+	merged := mergeCubeNetworkConfigs(template.CubeNetworkConfig, req.CubeNetworkConfig)
+	if err := sandbox.ValidateCubeNetworkConfig(merged); err != nil {
+		return err
+	}
+	req.CubeNetworkConfig = merged
+	return nil
 }
 
 func mergeCubeNetworkConfigs(templateCfg *types.CubeNetworkConfig, requestCfg *types.CubeNetworkConfig) *types.CubeNetworkConfig {
@@ -639,7 +652,9 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 			return err
 		}
 	}
-	reqInOut.CubeNetworkConfig = mergeCubeNetworkConfigs(templateReq.CubeNetworkConfig, reqInOut.CubeNetworkConfig)
+	if err := applyTemplateNetwork(templateReq, reqInOut); err != nil {
+		return err
+	}
 
 	reqInOut.Volumes = append(reqInOut.Volumes, templateReq.Volumes...)
 

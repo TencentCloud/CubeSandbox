@@ -8,8 +8,56 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
+
+// Unit tests may use t.TempDir even when the test runner uses a disk mount.
+func newStateStore(dir string) (*stateStore, error) {
+	return openStateStore(dir, false)
+}
+
+func TestProductionControllerRejectsNonTmpfsStateDir(t *testing.T) {
+	dir := t.TempDir()
+	var st unix.Statfs_t
+	if err := unix.Statfs(dir, &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Type == tmpfsMagic {
+		t.Skip("temporary directory already on tmpfs")
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, shardOf("old"), "old.success.json")
+	if err := os.Mkdir(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// No valid CIDR or host device: reject the store before network setup.
+	_, err := newProductionControllerDeps(Config{EthName: "test", StateDir: dir})
+	if err == nil || !strings.Contains(err.Error(), "must be on tmpfs") || !strings.Contains(err.Error(), dir) {
+		t.Fatalf("expected tmpfs requirement for %s, got %v", dir, err)
+	}
+	assertFileMode(t, dir, 0o755)
+	assertFileMode(t, path, 0o644)
+}
+
+func TestClonePersistedStateCopiesDNSAllowOutCIDRs(t *testing.T) {
+	state := &persistedState{DNSAllowOutCIDRs: []string{"192.0.2.1/32"}}
+	clone := clonePersistedState(state)
+	clone.DNSAllowOutCIDRs[0] = "192.0.2.2/32"
+	if state.DNSAllowOutCIDRs[0] != "192.0.2.1/32" {
+		t.Fatal("clone modified the original resolver list")
+	}
+}
 
 func TestStateStoreUsesPrivatePermissions(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "state")

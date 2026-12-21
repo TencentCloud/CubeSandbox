@@ -192,6 +192,8 @@ One-click does not create an extra global `configs/` layer on the target machine
 - `Cubelet/config/` → `Cubelet/config/`
 - `Cubelet/dynamicconf/` → `Cubelet/dynamicconf/`
 - `CUBE_L7_MARK_{HTTP,HTTPS,MASK}` (env) → `/etc/cubeegress/l7-marks.conf` — the L7 egress skb->mark values shared by Cubelet's embedded network runtime eBPF dataplane (which stamps `skb->mark`) and the `cube-egress-iptables-init` TPROXY rules (which match it). Both read the same file, and both validate the values (`HTTP != HTTPS`, bits confined to the mask). See `env.example` for the shipped defaults and how to override them.
+- `CUBE_SANDBOX_NETWORK_CIDR` sets the shared network for Cubelet, CubeEgress and TPROXY.
+- Upgrade the CubeEgress image with the scripts: startup and quickcheck require `/admin/v1/ready` (HTTP and stream policies), not just `/admin/v1/health` (liveness). See [egress migration and rollback limits](../../docs/guide/network-policy.md#upgrade-compatibility).
 - `CubeAPI/bin/cube-api` → `/usr/local/services/cubetoolbox/CubeAPI/bin/cube-api`
 - `support/` → `/usr/local/services/cubetoolbox/support/`
 - `cubeproxy/` → `/usr/local/services/cubetoolbox/cubeproxy/`
@@ -796,6 +798,7 @@ sudo yum install -y e2fsprogs util-linux
 > configuration, firewall rules, and credential rotation.
 
 - The target machine requires `root` privileges.
+- On each host running Cubelet, `/dev/shm/cubelet/network-runtime/state` must be on tmpfs or the embedded network runtime fails to start. Run `stat -f -c %T /dev/shm` before installation and `stat -f -c %T /dev/shm/cubelet/network-runtime/state` once the directory exists. Both should print `tmpfs`.
 - The target machine preferentially uses `systemd-resolved` / `resolvectl` for split DNS of `cube.app`. The current implementation creates a dedicated dummy link (default `cube-dns0`), assigns it a local `/32` address, binds CoreDNS to `169.254.254.53` on that link by default, and attaches that address plus `~cube.app` to the link. If that capability is unavailable, the installation script will fall back to `NetworkManager + dnsmasq`: the same dummy link is created and `dnsmasq` is configured (via `listen-address` / `bind-interfaces`) to listen on both `127.0.0.1` and `169.254.254.53`. `/etc/resolv.conf` is then written by the installer (NetworkManager runs with `rc-manager=unmanaged`) to point at `169.254.254.53`, so host applications and Docker containers see the same non-loopback resolver. When NetworkManager loads its `dnsmasq` plugin but never spawns the child (for example bonded interfaces managed via `ifcfg` + `assume`), set `CUBE_PROXY_DNSMASQ_MODE=standalone` in `.one-click.env` so the DNS scripts start and manage `dnsmasq` directly.
 - The target machine pulls `mysql:8.0` and `redis:7-alpine` from the internet by default.
 - The `mkcert` binary is bundled in the release package (`support/bin/mkcert`). If `mkcert` is not pre-installed on the system, it is automatically copied from the package to `/usr/local/bin/mkcert` — no internet download required.

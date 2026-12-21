@@ -332,14 +332,17 @@ class Sandbox:
             metadata: Arbitrary key-value metadata (e.g. network-policy, host-mount).
             distribution_scope: Compute node IDs or host IPs eligible to run the
                 sandbox. Pass a single entry to pin the sandbox to one node.
-            allow_internet_access: When ``False``, the sandbox is blocked from
-                making outbound traffic to the public internet.
+            allow_internet_access: Default when no sandbox IP grant or deny
+                matches. ``False`` acts like ``0.0.0.0/0`` in ``deny_out``.
+                For valid HTTP Host or HTTPS domain SNI, the proxy checks the
+                original destination IP and TCP port only if neither ``rules``
+                nor a domain grant is selected.
             network: Egress network policy. Accepts keys:
-                - ``allow_out`` / ``deny_out``: lists of CIDRs or hostnames (L3/L4).
-                  ``allow_out`` entries may also be limited to one port and protocol:
-                  ``"<ip|domain>:<port>:tcp"``, ``"<ip|domain>:<port>:udp"`` or
-                  ``"<ip|domain>:icmp"`` (a CubeSandbox extension). Domains,
-                  port-scoped ones included, require deny-all.
+                - ``allow_out`` / ``deny_out``: lists of IPv4 addresses or CIDRs.
+                  ``allow_out`` also accepts ``<ip>:<port>:tcp|udp``, ``<ip>:icmp``,
+                  domains and ``<domain>:<port>:http|https``. Only domains in
+                  ``allow_out`` require deny-all (``allow_internet_access=False`` or
+                  ``0.0.0.0/0`` in ``deny_out``).
                 - ``mask_request_host``: Host authority forwarded to user services;
                   ``${PORT}`` expands to the requested sandbox port.
                 - ``rules``: list of :class:`~cubesandbox.Rule` dataclasses (or

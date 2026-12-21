@@ -7,15 +7,14 @@ example changes the policy of a sandbox that is already running.
 ## 1. Background
 
 **Cube Sandbox** is a lightweight MicroVM platform compatible with the
-[E2B SDK](https://e2b.dev). Network policies are enforced at the **Cubelet tap
-network layer** — before packets leave the VM — so they cannot be bypassed from
-inside the sandbox.
+[E2B SDK](https://e2b.dev). CubeVS enforces IP and transport policies at the
+VM tap and steers configured TCP ports to CubeEgress for HTTP/HTTPS checks.
 
 ```
 Sandbox VM
     │  outbound packet
     ▼
-Cubelet tap network layer  ◄── policy applied here
+CubeVS at the VM tap  ──► CubeEgress for steered ports
     │  allowed
     ▼
 Public internet / internal network
@@ -98,17 +97,15 @@ This is a CubeSandbox extension, so the example uses the `cubesandbox` SDK
 (`sandbox.updateNetwork(...)` in Node, `sandbox.UpdateNetwork(...)` in Go).
 
 The script walks five scenarios, in order: an IP allow list, a live connection
-carried across a revoking update, a domain allow list, revoking a domain seen
-from the address it taught, and switching on L7 interception mid-run. Unlike
+carried across a revoking update, switching domain grants, removing the last
+domain grant, and switching on L7 interception mid-run. Unlike
 E2B — where `network.rules` is create-only — L7 rules can be changed on a
 running sandbox.
 
-The fourth is worth calling out. A domain rule does not filter by name at
-connect time: DNS replies are learned, and the addresses they carry become
-allow entries carrying the record's TTL. Revoking the rule retires those
-entries with it, so access is gone at once rather than when the TTL — floored
-at 300s — runs out. Probing the resolved address rather than the domain is what
-distinguishes the two.
+While switching domains, the script sends HTTPS requests to both names:
+a TCP handshake alone only proves that the proxy is reachable. Removing
+the last domain grant also removes steering and implicit DNS access in this
+example, so the script checks TCP/443 against the previous peer's IPv4 address.
 
 ## 3. Policy Summary
 
@@ -194,19 +191,22 @@ denylist network ok
 
 ## 6. How It Works
 
-Cube Sandbox translates the `network` parameter into a `CubeVSContext` struct
-that is passed to Cubelet when the VM is created:
+Cubelet's embedded network runtime receives the sandbox egress policy as
+`CubeNetworkConfig`. It programs CubeVS for IP filtering and traffic steering
+and sends domain grants and L7 rules to CubeEgress.
 
-| SDK parameter | Cubelet field | Enforcement |
+| SDK parameter or method | Cubelet field or method | Enforcement |
 |---------------|---------------|-------------|
-| `allow_internet_access=False` | `AllowInternetAccess=false` | Drop all public-IP traffic |
-| `network.allow_out` | `AllowOut` (CIDR list) | Forward only matching destinations |
+| `allow_internet_access=False` | `AllowInternetAccess=false` | Deny direct egress unless separately granted |
+| `network.allow_out` | `AllowOut` | Grant IP/CIDR access or steer domain traffic to CubeEgress |
 | `network.deny_out` | `DenyOut` (CIDR list) | Drop matching destinations |
 | `update_network(...)` | `UpdateNetworkPolicy` | Converge the live policy maps, then re-evaluate established connections |
 
-All enforcement happens in the tap network device of the KVM MicroVM, so
-policies are applied at the kernel level and cannot be bypassed from inside
-the sandbox.
+Domains in `allow_out` require `allow_internet_access=False` or `0.0.0.0/0`
+in `deny_out` on creation and every replacement. A bare domain steers HTTP/80
+and HTTPS/443 for all destinations. CubeEgress checks Host or SNI; DNS answers
+do not grant IP access. With `rules` alone, unmatched names can still be allowed
+by [sandbox IP policy](../../docs/guide/network-policy.md#overlapping-domain-grants-and-rules).
 
 ## 7. Troubleshooting
 

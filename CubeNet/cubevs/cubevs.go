@@ -55,18 +55,16 @@ type TAPDevice struct {
 	LastActiveNS uint64
 }
 
-// mvmMetadata is used to retrieve BPF map values.
-// The struct layout should be exactly the same as BPF side.
-// mvmMetadata mirrors struct mvm_meta on the BPF side. PolicyVersion is the
-// per-sandbox network-policy generation; the datapath compares it against the
-// copy cached in each nat_session to decide whether an established flow needs
-// re-evaluating. Version is a different thing entirely (TAP generation, part of
-// session_key) and must not be reused for it.
+// mvmMetadata mirrors struct mvm_meta on the BPF side (128 bytes total).
+// PolicyVersion is the per-sandbox network-policy generation; the datapath
+// compares it against the copy cached in each nat_session to decide whether an
+// established flow needs re-evaluating. Version is a different thing entirely
+// (TAP generation, part of session_key) and must not be reused for it.
 type mvmMetadata struct {
 	Version        uint32
 	IP             uint32
 	UUID           [64]byte
-	DNSPolicyFlags uint8
+	DNSPolicyFlags uint8 // Unused; retained for pinned map ABI.
 	Reserved0      [3]uint8
 	PolicyVersion  uint32
 	LastActiveNS   uint64
@@ -98,13 +96,10 @@ type lpmKey struct {
 	IP        uint32
 }
 
-// l7PortEntry mirrors struct l7_port_entry on the BPF side. Port is stored in
-// network byte order to match tcphdr->dest so the datapath can compare without
-// an endianness conversion. Scheme is one of L7SchemeHTTP / L7SchemeHTTPS.
+// l7PortEntry holds a port in the byte order of lpmKeyV3, unlike L7Port.
 type l7PortEntry struct {
 	Port   uint16 // network byte order
 	Scheme uint8
-	Pad    uint8
 }
 
 // netPolicyValueV2 mirrors struct net_policy_value_v2 on the BPF side. This is
@@ -145,85 +140,22 @@ type netPolicyValueV3 struct {
 	Reserved     [5]uint8
 }
 
-// dnsAllowKey mirrors struct dns_allow_key on the BPF side.
-type dnsAllowKey struct {
-	Prefixlen uint32
-	Name      [maxDNSNameLen]byte
-}
-
-// dnsAllowValue mirrors struct dns_allow_value on the BPF side. Ports carries
-// the (port, scheme) tuples the userspace built from all rules sharing this
-// host. PortCount == 0 means "unspecified, default 80/443".
-type dnsAllowValue struct {
-	NameLen   uint32
-	Flags     uint8
-	PortCount uint8
-	Reserved  [2]uint8
-	Ports     [maxL7PortsPerHost]l7PortEntry
-}
-
-// dnsQueryTrackKey mirrors struct dns_query_track_key on the BPF side.
-type dnsQueryTrackKey struct {
-	Ifindex    uint32
-	ServerIP   uint32
-	SourcePort uint16
-	DNSID      uint16
-	Reserved   uint32
-	QnameHash  uint64
-}
-
-// dnsQueryTrackValue mirrors struct dns_query_track_value on the BPF side.
-//
-// Only ExpiresAtNS is read by the datapath: the response path just asks whether
-// a reply answers a query it tracked. Flags is written purely so a dump of
-// pending queries shows what each one matched. The (port, scheme) set the
-// matched rule carried is no longer copied here — the user-space learner
-// derives ports from its own domain index, so a policy update applies to
-// replies already in flight.
-type dnsQueryTrackValue struct {
-	ExpiresAtNS uint64
-	Flags       uint8
-	Reserved    [39]uint8
-}
-
-// dnsTrackRLState mirrors struct dns_track_rl_state in src/cubevs.h. Installed
-// per sandbox at AddTAPDevice time; the BPF side then enforces
-// DNS_TRACK_QPS_LIMIT tracked queries per second via a fixed window. A
-// catch-all rule matches every name, so the whole resolver burst shares this
-// budget. Over budget the matched query is dropped rather than answered: an
-// answered-but-untracked lookup is cached by the guest and then denied. The
-// Lock field is a bpf_spin_lock placeholder whose contents the kernel owns.
-// Zero-initialising everything is safe: the first BPF access sees
-// window_end_ns == 0 and opens a fresh window.
-type dnsTrackRLState struct {
-	Lock        uint32
-	Count       uint32
-	WindowEndNS uint64
-	Reserved    [2]uint64
-}
-
 const (
 	// max length of MVM ID.
 	maxIDLength = 64
-	// DNS allow map layout. Must match src/cubevs.h.
-	maxDNSAllowEntries = 1024
-	maxDNSNameLen      = 256
-	// DNS policy flags. Must match src/cubevs.h.
-	dnsPolicyFlagLearningEnabled = 1 << 0
 	// Network policy flags. Must match src/cubevs.h.
 	netPolicyFlagL7Required = 1 << 0
-	// netPolicyFlagL3Allowed marks a domain present in both plain allow_out
-	// and an L7 rule, so the datapath learns the plain /32 any-port entry
-	// alongside the L7 /56 entries. Must match src/cubevs.h.
+	// netPolicyFlagL3Allowed marks an IP host present in both plain allow_out
+	// and an L7 rule, so expandAllowOutEntry emits the plain /32 any-port entry
+	// alongside the L7 /56 entries. Only the Go planner and dump use this bit.
 	netPolicyFlagL3Allowed = 1 << 1
-	// L7 scheme values in dns_allow_value / net_policy_value_v3 per-port
-	// entries. Must match L7_SCHEME_* in src/cubevs.h.
+	// netPolicyFlagL7Sentinel distinguishes wildcard TCP steering from IP rules.
+	netPolicyFlagL7Sentinel = 1 << 2
+	// L7 scheme values in net_policy_value_v3.
+	// Must match L7_SCHEME_* in src/cubevs.h.
 	L7SchemeNone  uint8 = 0
 	L7SchemeHTTP  uint8 = 1
 	L7SchemeHTTPS uint8 = 2
-	// Maximum number of (port, scheme) tuples per host. Must match
-	// MAX_L7_PORTS_PER_HOST in src/cubevs.h.
-	maxL7PortsPerHost = 8
 	// Network policy value marker. Must match src/cubevs.h.
 	netPolicyValueStatic = 1
 	// Session packet classes. Must match enum packet_class in src/session.h.
@@ -231,34 +163,10 @@ const (
 	packetClassL7Proxy     = uint8(1)
 	packetClassPortMapping = uint8(2)
 	packetClassHairpin     = uint8(3)
-	// dnsEventPrefixLen is the size of struct dns_event_prefix, which precedes
-	// the raw Ethernet frame in every dns_events record:
-	//
-	//	[0:2]  frame_len (u16, little-endian)
-	//	[2:4]  reserved  (u16)
-	//	[4:8]  ifindex   (u32, little-endian)
-	//	[8:]   frame
-	dnsEventPrefixLen = 8
-	// dnsEventMaxFrame must match DNS_EVENT_MAX_FRAME in src/cubevs.h: a
-	// larger reply is not uploaded at all, so it is never truncated.
-	dnsEventMaxFrame = 2048
 	// programs that power CubeVS.
 	programNameFromEnvoy = "from_envoy"
 	programNameFromCube  = "from_cube"
 	programNameFromWorld = "from_world"
-
-	// DNS tail-call programs and slot layout. Must match src/dns_query.h.
-	programNameDNSParseChunk            = "dns_parse_chunk"
-	programNameDNSRevChunk              = "dns_rev_chunk"
-	programNameDNSFinish                = "dns_finish"
-	programNameDNSHandleResponse        = "dns_handle_response_prog"
-	programNameDNSResponseFinish        = "dns_response_finish_prog"
-	mapNameDNSTailCalls                 = "dns_tail_calls"
-	dnsTailCallParse             uint32 = 0
-	dnsTailCallReverse           uint32 = 1
-	dnsTailCallFinish            uint32 = 2
-	dnsTailCallResponse          uint32 = 3
-	dnsTailCallResponseFinish    uint32 = 4
 
 	// MapNameIfindexToMVMMetadata and the following are maps created by CubeVS.
 	MapNameIfindexToMVMMetadata = "ifindex_to_mvmmeta"
@@ -267,16 +175,12 @@ const (
 	MapNameLocalPortMapping     = "local_port_mapping"
 	MapNameSandboxMetrics       = "sandbox_metrics"
 	// MapNameAllowOut is the cube-v0.2.0 legacy migration source.
-	MapNameAllowOut      = "allow_out"
-	MapNameAllowOutV2    = "allow_out_v2" // legacy 16-byte policy value
-	MapNameAllowOutV3    = "allow_out_v3" // current 16-byte policy value
-	MapNameDenyOut       = "deny_out"
+	MapNameAllowOut   = "allow_out"
+	MapNameAllowOutV2 = "allow_out_v2" // legacy 16-byte policy value
+	MapNameAllowOutV3 = "allow_out_v3" // current 16-byte policy value
+	MapNameDenyOut    = "deny_out"
+
 	MapNameGlobalDenyOut = "global_deny_out"
-	MapNameDNSAllow      = "dns_allow"    // legacy 8-byte DNS value
-	MapNameDNSAllowV2    = "dns_allow_v2" // current 40-byte DNS value
-	MapNameDNSQueryTrack = "dns_query_track"
-	MapNameDNSTrackRL    = "dns_track_rl"
-	MapNameDNSEvents     = "dns_events"
 	MapNameDirectNeigh   = "direct_neigh" // direct-mode on-link neighbor trigger/cache
 	// constants referenced by BPF programs.
 	globalNameMVMInnerIP           = "mvm_inner_ip"
@@ -394,12 +298,12 @@ func _() {
 	}
 
 	{
-		// static assert, make sure l7PortEntry is of size 4
-		var arr [4]struct{}
-		var obj l7PortEntry
+		// static assert, make sure netPolicyValueV3 is of size 16
+		var arr [16]struct{}
+		var obj netPolicyValueV3
 		const size = unsafe.Sizeof(obj)
-		_ = arr[size-1] // error if size > 4
-		_ = arr[size-4] // error if size < 4
+		_ = arr[size-1]
+		_ = arr[size-16]
 	}
 
 	{
@@ -409,41 +313,5 @@ func _() {
 		const size = unsafe.Sizeof(obj)
 		_ = arr[size-1]  // error if size > 16
 		_ = arr[size-16] // error if size < 16
-	}
-
-	{
-		// static assert, make sure dnsAllowKey is of size 260
-		var arr [260]struct{}
-		var obj dnsAllowKey
-		const size = unsafe.Sizeof(obj)
-		_ = arr[size-1]   // error if size > 260
-		_ = arr[size-260] // error if size < 260
-	}
-
-	{
-		// static assert, make sure dnsAllowValue is of size 40
-		var arr [40]struct{}
-		var obj dnsAllowValue
-		const size = unsafe.Sizeof(obj)
-		_ = arr[size-1]  // error if size > 40
-		_ = arr[size-40] // error if size < 40
-	}
-
-	{
-		// static assert, make sure dnsQueryTrackKey is of size 24
-		var arr [24]struct{}
-		var obj dnsQueryTrackKey
-		const size = unsafe.Sizeof(obj)
-		_ = arr[size-1]  // error if size > 24
-		_ = arr[size-24] // error if size < 24
-	}
-
-	{
-		// static assert, make sure dnsQueryTrackValue is of size 48
-		var arr [48]struct{}
-		var obj dnsQueryTrackValue
-		const size = unsafe.Sizeof(obj)
-		_ = arr[size-1]  // error if size > 48
-		_ = arr[size-48] // error if size < 48
 	}
 }

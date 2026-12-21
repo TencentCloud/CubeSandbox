@@ -104,41 +104,128 @@ pytest --run-e2e -m "lifecycle and slow"
 - `allow_internet_access=False` 阻断公共 TCP；
 - 禁用公共网络后指定 allowlist 仍可访问；
 - 指定 deny target 时其他公共 target 仍可访问；
+- 全局拒绝优先于显式放行，其他公网 TCP 仍可达（需通过
+  `SDK_E2E_ALWAYS_DENIED_LINK_LOCAL_IP` 或 `SDK_E2E_ALWAYS_DENIED_PRIVATE_IP`
+  指定未被拦截时可达的监听地址）；
 - 无公网时 sandbox 内部 command 仍可运行；
 - 限制公网 URL 访问时，缺失/错误 token 返回 403，`e2b-traffic-access-token`
   与 `cube-traffic-access-token` 携带正确 token 时均可访问。
+
+`cases/network/test_dns_allow.py`（`network_dns_allow`，仅 CubeSandbox）
+在 deny-all 下检查 IPv4 解析和 HTTP Host 或 TLS SNI，不能只看 TCP 是否连通。
+精确域名放行不覆盖无关域名；`*.example.com` 放行子域名，拒绝根域名和无关域名。
+
+`cases/network/test_port_scoped_allow.py`（`network_port_scoped`，两种 SDK）
+在 deny-all 下用节点本地 TCP、UDP、ICMP 验证主机、端口和协议隔离。创建时拒绝
+零地址、非法端口或协议组合，以及带端口且范围大于 `/32` 的子网。HTTPS 用例还需
+`network_dns_allow`：匹配的 SNI 透传且不做 MITM，其他域名被拒，解析所得 IP 的
+另一 TCP 端口仍被阻断。
 
 `cases/network/test_policy_update.py` 覆盖运行中沙箱的策略原地替换
 （`network_dynamic_update`，仅 CubeSandbox）：
 
 - 放通创建时被阻断的目标；
-- 传空策略即撤销全部——更新是整体替换而不是增量打补丁；
+- 保留 `allow_internet_access=False` 并省略 `allow_out` 时撤销原放行；
+  替换为空策略则连隐式默认拒绝也会清除；
 - 替换 allow list 时访问权限是「转移」而不是「叠加」；
 - **被撤销的存量连接会被拆掉**——这一条是本功能与创建时策略的分界线：没有数据面
   重判的话，已经打开的通道会一直沿用创建时的判决；
 - **更新后仍放行的存量连接不受影响**——上一条的必要配套，否则一个「任何更新都
   杀光所有 session」的实现也能通过上一条；
-- 域名策略更新后 DNS 仍可用，守住域名规则下由运行时按需注入的解析器
-  TCP/UDP 53 放行条目（仍受全局策略约束），避免调用方未显式书写而被静默丢弃；
+- 增加无关 IP 不影响原域名放行；域名策略更新后 DNS 仍可用，守住按需注入的解析器
+  TCP/UDP 53 放行条目（仍受全局策略约束）。移除最后一个域名后，用预先解析的
+  IPv4 地址验证 L4 撤销，避免将 DNS 失败当作端口被阻断；
+- 撤销一个 HTTPS 域名后，其空闲 TLS 连接关闭且新连接被拒，另一个域名仍复用原连接。
+  `SDK_E2E_DNS_ALLOW_DOMAIN` 和 `SDK_E2E_DNS_ALLOW_ALTERNATE_DOMAIN` 必须不同，
+  且均支持在 443 端口通过 HTTP/1.1 长连接执行 `HEAD /`；
 - **clone 继承的是更新后的策略而不是创建时的策略**，这条同时覆盖 read-your-writes：
   clone 在 update 返回后立刻做快照，spec 写入慢于响应就会失败；
 - **收紧型 update 之后的 clone 不会更宽松** —— 这是 spec 落后时会静默放大权限的方向；
+- clone 继承更新后的精确拒绝规则，覆盖同名域名放行，另一域名仍可达。
+  替换克隆的策略时省略 `rules`，原域名恢复可达；
 - **更新后的策略能扛过 pause/resume**，因为 pause 打包读的是 Cubelet 自己的 store，
   不是 network runtime 的 state file；
 - 反复更新可收敛，守住增量 map diff 不漏删、不重复删。
 
-`cases/network/test_l7_catch_all.py` 覆盖 `"*"` L7 规则
-（`network_l7_egress` + `network_dns_allow`，仅 CubeSandbox）：
-
-- 沙箱里解析出的名字可以访问 80 和 443，HTTPS 响应由 catch-all 放行；
-- 该名字上另一个本来开放的端口仍然不通；
-- 没有做过 DNS 查询的公网 IP 不通；
-- 针对单个名字的规则先于 catch-all 生效；
-- 创建带凭证注入的 catch-all 规则会被接受。
-
-存量连接相关用例使用 `framework/network_probe.py` 里的 guest 侧 holder，它会
+L4 存量连接相关用例使用 `framework/network_probe.py` 里的 guest 侧 holder，它会
 刻意持续向对端发包：被撤销的流是在 guest 下一次发包时才被重判的，光挂着一个
 空闲 socket 观察不到任何现象。
+
+`cases/network/test_l7_catch_all.py` 覆盖静态端口牵引下的 `"*"` L7 规则
+（`network_l7_egress` + `network_dns_allow`，仅 CubeSandbox）：
+
+- 端口 80 和 443 被静态牵引至 CubeEgress，HTTP/HTTPS 请求由 catch-all 放行；
+- 该名字上另一个本来开放的非牵引端口在 L4 层保持阻断；
+- 在被牵引的 HTTPS 端口上，直连 IP 且未携带 SNI 时被拒绝；
+- 同时命中时，排在 catch-all 前面的规则先执行；
+- 创建带凭证注入的 catch-all 规则会被接受。
+
+`cases/network/test_l7_static_port_steer.py` 覆盖每个沙箱的静态端口牵引和跨规则校验
+（`network_l7_egress` + `network_l7_custom_port`，仅 CubeSandbox）：
+
+- 创建时拒绝同端口 scheme 冲突，以及未配合 deny-all 的裸域名或带端口域名放行；
+- 拒绝零地址目标（`0.0.0.0:80`、`0.0.0.0/32`、SNI `0.0.0.0`）、未指定 scheme
+  的 IP Host、HTTPS 下带端口后缀的 IP Host（`192.0.2.7/32:443`）或 IP SNI，
+  以及 HTTP 下的通配符 SNI；
+- 未放行的 `Host:port` 在 8001 至 8009 九个端口均返回 HTTP 403，证明请求已到达 CubeEgress；
+- HTTPS 策略重叠时（`network_dynamic_update`），精确域名优先于通配符，
+  长后缀优先于短后缀，通配符优先于兜底。域名放行胜出时必须携带 SNI，
+  TLS 透传且不进行 MITM。
+  `SDK_E2E_L7_LONGER_WILDCARD_HOST` 默认为 `docs.cloud.google.com`，可指定至少
+  四级且访问 `/` 返回 2xx 或 3xx 的 HTTPS 域名。测试先验证精确放行是否可达，
+  再比较由该域名生成的两级通配后缀。
+
+`cases/network/test_template_network_merge.py` 验证创建时合并 `allow_out` 与模板的 IP 放行并继承
+deny-all，仅用 `rules` 完整替换策略则清除两者。只有 `allow_out` 包含裸域名或
+带端口的域名时才要求 deny-all。单独使用 `rules` 或搭配 IP/CIDR 时既不要求
+也不会自动添加 deny-all。
+
+域名和策略更新探测使用 `SDK_E2E_DNS_ALLOW_TCP_PORT`（默认 443）及
+`SDK_E2E_DNS_ALLOW_SCHEME`（80 默认 `http`，其余默认 `https`）。非标准组合
+使用 `<域名>:<端口>:<协议>` 放行。选择 HTTP 时，证书签发者检查使用 443；
+撤销域名授权的空闲连接测试始终使用 HTTPS 443。
+
+`cases/network/test_node_local_service.py` 在沙箱所在计算节点执行（需要
+`cube-dev` 和 `ip`，可用 `SDK_E2E_NODE_IP` 指定默认路由以外的节点地址）。
+在线更新用例使用临时端口和沙箱内的 Python 3（空闲连接用例还用 `mktemp`
+创建就绪标记文件）。TLS 用例在测试节点上通过 `openssl req -addext` 生成
+仅供探测客户端信任的证书。无需公网 DNS 或外部服务，节点级策略不能覆盖
+待测的沙箱策略。
+
+- 通过 TCP/UDP、ICMP 验证节点直连，通过节点 IP 的 HTTP 规则验证 CubeEgress 注入请求头。
+- 由无关域名的 HTTPS 规则牵引端口。在线添加沙箱 `/32` `deny_out` 后，
+  走 IP 回退的空闲连接必须主动关闭（不再发请求即收到 EOF 或重置），
+  新连接握手也应被拒绝。移除拒绝项后恢复透传。
+- HTTP 和 HTTPS 分别在同一端口核对服务端看到的源地址：直出时是沙箱 IP，
+  仅授权一个域名后变为 `cube-dev` 网段外的代理地址，删除授权并恢复默认
+  放行后重新变为原沙箱 IP。本项和上一项依赖默认放行，节点为私网地址时跳过。
+- 端口仅由域名授权牵引、没有规则覆盖时，即使默认拒绝，显式 IP/TCP 放行
+  仍允许不带 SNI 的 HTTPS 连接经代理透传。
+
+`cases/network/test_l7_egress.py` 在另一域名的规则牵引的 443 端口上固定同一个
+公网 IPv4，验证默认 TLS 透传、添加 `/32` 拒绝后阻断、再添加匹配的 TCP 放行后
+恢复透传。该规则端口仍拒绝无 SNI 的连接。有效 HTTP Host 或 HTTPS 域名 SNI
+不受规则和域名授权管辖时，CubeEgress 优先匹配沙箱 IP/TCP 放行，其次匹配沙箱
+拒绝（含内置私网拒绝，`allow_internet_access=False` 等价于拒绝 `0.0.0.0/0`），
+其余默认放行。全局拒绝仅由 CubeVS 执行。
+
+同一文件还验证域名精确度相同时选择 `rules`，
+即使后续规则的域名更精确，也按原顺序执行第一条完全匹配的规则。
+进入规则后，显式拒绝或路径未命中都不会回退至 `allow_out` 或默认公网放行。
+还验证请求头注入、MITM 签发者及 HTTPS Host 与 SNI 不一致时返回 HTTP 403。
+精确路径与末尾 `*` 前缀规则匹配去掉查询串的规范化 URI。
+域名拒绝须收到 HTTP 403 或 TLS 握手拒绝；客户端编码错误、DNS 失败和超时均不算。
+`SDK_E2E_DNS_ALLOW_BLOCKED_DOMAIN`（默认 `example.org`）应指向授权范围外的
+可达站点，避免把上游握手失败误判为策略拒绝。
+
+`cases/network/test_l7_custom_port.py` 验证 HTTP 默认端口 80，拒绝指定端口却省略
+scheme 或使用子网作为 Host 的规则。分别用 IP 和 `echo.example.test` 作为
+Host 请求同一本地 HTTP 服务，核对回显的 Host 和注入标记。HTTPS 用例单独核对
+MITM 签发者，仅对瞬时错误启动新 curl 进程重试，失败时报告各次结果。
+
+`cases/framework/test_l7_egress_retry.py` 是本地 `framework` 测试，不是实机 E2E。
+通过回环服务和 mock 验证重试预算（传输错误、502/504 重试，403 和成功响应不重试）、
+拒绝判定、DNS 失败处理、授权与探测的 scheme/端口一致性及 curl 逐次诊断。
 
 `cases/lifecycle/test_pause_resume_network.py` 覆盖 SDK pause + connect resume
 后同一批创建时策略仍生效：
@@ -148,9 +235,7 @@ pytest --run-e2e -m "lifecycle and slow"
 - 限制公网访问在 resume 后仍要求 traffic access token（覆盖 CubeProxy
   HostIP 改写路径）。
 
-共享 TCP / 公网访问探测 helper 在 `framework/network_probe.py`。
-
-当前以可配置的公共 TCP endpoint 验证 L3/L4 出站策略。用例带
+当前以可配置的公共 TCP endpoint 验证 L3/L4 出站策略。仅依赖公网的用例带
 `requires_internet`，运行器没有稳定公网时应使用
 `SDK_E2E_SKIP_INTERNET_TESTS=true` 跳过。
 

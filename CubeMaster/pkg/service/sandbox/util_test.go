@@ -6,6 +6,7 @@ package sandbox
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -56,6 +57,15 @@ func TestValidateEgressRuleMatch(t *testing.T) {
 		{"scheme only", &types.EgressRuleMatch{Scheme: strPtr("https")}},
 		{"scheme case variant", &types.EgressRuleMatch{Scheme: strPtr("HTTPS")}},
 		{"scheme with spaces", &types.EgressRuleMatch{Scheme: strPtr(" http ")}},
+		{"host HTTP default", &types.EgressRuleMatch{Host: strPtr("example.com:80"), Scheme: strPtr(" HTTP ")}},
+		{"host HTTPS default", &types.EgressRuleMatch{Host: strPtr("*.example.com:443"), Scheme: strPtr("https")}},
+		{"host custom port", &types.EgressRuleMatch{Host: strPtr("example.com:8443"), Port: intPtr(8443), Scheme: strPtr("https")}},
+		{"IP host HTTP", &types.EgressRuleMatch{Host: strPtr("198.51.100.1"), Scheme: strPtr("HtTp")}},
+		{"IP host HTTP default", &types.EgressRuleMatch{Host: strPtr("198.51.100.1:80"), Scheme: strPtr("http")}},
+		{"IP prefix HTTP custom port", &types.EgressRuleMatch{Host: strPtr("198.51.100.1/32:8080"), Scheme: strPtr(" HTTP "), Port: intPtr(8080)}},
+		{"domain SNI without scheme", &types.EgressRuleMatch{SNI: strPtr("api.example.com")}},
+		{"wildcard SNI without scheme", &types.EgressRuleMatch{SNI: strPtr("*.example.com")}},
+		{"any SNI without scheme", &types.EgressRuleMatch{SNI: strPtr("*")}},
 		{"port with scheme", &types.EgressRuleMatch{Port: intPtr(8443), Scheme: strPtr("https")}},
 		{"port boundary low", &types.EgressRuleMatch{Port: intPtr(1), Scheme: strPtr("http")}},
 		{"port boundary high", &types.EgressRuleMatch{Port: intPtr(65535), Scheme: strPtr("https")}},
@@ -72,10 +82,27 @@ func TestValidateEgressRuleMatch(t *testing.T) {
 		wantErr string
 	}{
 		{"port without scheme", &types.EgressRuleMatch{Port: intPtr(8443)}, "requires match.scheme"},
+		{"IP host without scheme", &types.EgressRuleMatch{Host: strPtr("198.51.100.1")}, "requires match.scheme 'http'"},
+		{"IP prefix without scheme", &types.EgressRuleMatch{Host: strPtr("198.51.100.1/32")}, "requires match.scheme 'http'"},
+		{"IP host HTTPS", &types.EgressRuleMatch{Host: strPtr("198.51.100.1"), Scheme: strPtr("https")}, "requires match.scheme 'http'"},
+		{"IP host HTTPS default", &types.EgressRuleMatch{Host: strPtr("198.51.100.1:443"), Scheme: strPtr("HTTPS")}, "requires match.scheme 'http'"},
+		{"IP prefix HTTPS custom port", &types.EgressRuleMatch{Host: strPtr("198.51.100.1/32:8443"), Scheme: strPtr("https"), Port: intPtr(8443)}, "requires match.scheme 'http'"},
+		{"IP SNI without scheme", &types.EgressRuleMatch{SNI: strPtr("198.51.100.1")}, "match.sni must be a domain or wildcard"},
+		{"IP prefix SNI HTTPS", &types.EgressRuleMatch{SNI: strPtr("198.51.100.1/32"), Scheme: strPtr("https")}, "match.sni must be a domain or wildcard"},
+		{"domain SNI HTTP", &types.EgressRuleMatch{SNI: strPtr("api.example.com"), Scheme: strPtr(" HTTP ")}, "match.sni is not supported"},
+		{"wildcard SNI HTTP", &types.EgressRuleMatch{SNI: strPtr("*"), Scheme: strPtr("http")}, "match.sni is not supported"},
+		{"host ambiguous port", &types.EgressRuleMatch{Host: strPtr("example.com:80")}, "match.host port"},
+		{"host wrong default", &types.EgressRuleMatch{Host: strPtr("example.com:80"), Scheme: strPtr("https")}, "match.host port"},
+		{"host wrong port", &types.EgressRuleMatch{Host: strPtr("example.com:443"), Scheme: strPtr("https"), Port: intPtr(8443)}, "match.host port"},
+		{"host noncanonical port", &types.EgressRuleMatch{Host: strPtr("example.com:080"), Scheme: strPtr("http")}, "match.host port"},
+		{"host named port", &types.EgressRuleMatch{Host: strPtr("example.com:http"), Scheme: strPtr("http")}, "match.host port"},
+		{"host missing port", &types.EgressRuleMatch{Host: strPtr("example.com:"), Scheme: strPtr("http")}, "match.host port"},
+		{"multiple colons", &types.EgressRuleMatch{Host: strPtr("[::1]:443"), Scheme: strPtr("https")}, "match.host port"},
+		{"missing host", &types.EgressRuleMatch{Host: strPtr(":80"), Scheme: strPtr("http")}, "match.host port"},
 		{"port zero", &types.EgressRuleMatch{Port: intPtr(0), Scheme: strPtr("http")}, "[1, 65535]"},
 		{"port negative", &types.EgressRuleMatch{Port: intPtr(-1), Scheme: strPtr("http")}, "[1, 65535]"},
 		{"port too large", &types.EgressRuleMatch{Port: intPtr(65536), Scheme: strPtr("http")}, "[1, 65535]"},
-		{"scheme not http", &types.EgressRuleMatch{Scheme: strPtr("ftp")}, "must be 'http' or 'https'"},
+		{"scheme not http/https", &types.EgressRuleMatch{Scheme: strPtr("ftp")}, "must be 'http' or 'https'"},
 	}
 	for _, tt := range invalid {
 		t.Run(tt.name, func(t *testing.T) {
@@ -83,6 +110,178 @@ func TestValidateEgressRuleMatch(t *testing.T) {
 			assert.Error(t, err)
 			assert.Contains(t, err.Error(), tt.wantErr)
 		})
+	}
+
+	t.Run("overlapping domains accepted", func(t *testing.T) {
+		err := validateCubeNetworkConfig(&types.CubeNetworkConfig{
+			DenyOut:  []string{"0.0.0.0/0"},
+			AllowOut: []string{"*.example.com", "api.example.com:443:https"},
+			Rules: []*types.EgressRule{{
+				Name:  "overlap",
+				Match: &types.EgressRuleMatch{Scheme: strPtr("https"), SNI: strPtr("api.example.com")},
+			}},
+		})
+		assert.NoError(t, err)
+	})
+	t.Run("conflicting scheme on same port rejected", func(t *testing.T) {
+		err := validateCubeNetworkConfig(&types.CubeNetworkConfig{
+			DenyOut:  []string{"0.0.0.0/0"},
+			AllowOut: []string{"a.example.com:8443:https"},
+			Rules: []*types.EgressRule{{
+				Name:  "http-conflict",
+				Match: &types.EgressRuleMatch{Scheme: strPtr("http"), Port: intPtr(8443), Host: strPtr("b.example.com")},
+			}},
+		})
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "conflicting L7 schemes on port 8443")
+	})
+	t.Run("domain tcp port-scoped rejected", func(t *testing.T) {
+		err := validateCubeNetworkConfig(&types.CubeNetworkConfig{
+			AllowOut: []string{"imap.qq.com:993:tcp"},
+		})
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "http or https")
+	})
+}
+
+func TestValidateCubeNetworkConfigRuleContract(t *testing.T) {
+	subnet, withPort, https, badAudit := "10.0.0.0/8", "10.0.0.0/8:443", "https", "verbose"
+	for _, tc := range []struct {
+		field string
+		rule  *types.EgressRule
+	}{
+		{"name", nil},
+		{"name", &types.EgressRule{Name: " "}},
+		{"name duplicates", &types.EgressRule{Name: "existing"}},
+		{"match.host", &types.EgressRule{Name: "a", Match: &types.EgressRuleMatch{Host: &withPort, Scheme: &https}}},
+		{"match.sni", &types.EgressRule{Name: "a", Match: &types.EgressRuleMatch{SNI: &subnet}}},
+		{"method[1]", &types.EgressRule{Name: "a", Match: &types.EgressRuleMatch{Method: []string{"GET", ""}}}},
+		{"action.audit", &types.EgressRule{Name: "a", Action: &types.EgressRuleAction{Audit: &badAudit}}},
+		{"inject[0]", &types.EgressRule{Name: "a", Action: &types.EgressRuleAction{Inject: []*types.EgressRuleInject{nil}}}},
+		{"inject[0]", &types.EgressRule{Name: "a", Action: &types.EgressRuleAction{Inject: []*types.EgressRuleInject{{Header: "X-Test"}}}}},
+		{"inject[0]", &types.EgressRule{Name: "a", Action: &types.EgressRuleAction{Inject: []*types.EgressRuleInject{{Secret: "not-in-errors"}}}}},
+	} {
+		cfg := &types.CubeNetworkConfig{DenyOut: []string{"0.0.0.0/0"}, Rules: []*types.EgressRule{{Name: "existing"}, tc.rule}}
+		err := ValidateCubeNetworkConfig(cfg)
+		if assert.ErrorContains(t, err, tc.field) {
+			assert.NotContains(t, err.Error(), "not-in-errors")
+		}
+	}
+	for _, target := range []string{"api.*.example.org:80:http", "999.1.2.3", "bad name", "example.org..", "\u212a.example"} {
+		assert.ErrorContains(t, ValidateCubeNetworkConfig(&types.CubeNetworkConfig{
+			DenyOut: []string{"0.0.0.0/0"}, AllowOut: []string{target},
+		}), "invalid allow_out domain", target)
+	}
+}
+
+func TestValidateCubeNetworkConfigSteering(t *testing.T) {
+	off, httpScheme := false, "http"
+	cfg := &types.CubeNetworkConfig{AllowInternetAccess: &off}
+	for port := 8000; port < 8010; port++ {
+		cfg.AllowOut = append(cfg.AllowOut, fmt.Sprintf("*.example.com:%d:http", port))
+		cfg.Rules = append(cfg.Rules, &types.EgressRule{Name: fmt.Sprintf("http-%d", port), Match: &types.EgressRuleMatch{Port: &port, Scheme: &httpScheme}})
+	}
+	assert.NoError(t, validateCubeNetworkConfig(cfg))
+	https := "https"
+	cfg.Rules[9].Match.Scheme = &https
+	assert.ErrorContains(t, validateCubeNetworkConfig(cfg), "conflicting L7 schemes on port 8009")
+
+	for _, target := range []string{"0.0.0.0", "0.0.0.0/32", "0.0.0.0:80:tcp", "0.0.0.0/32:53:udp", "0.0.0.0:icmp", "0.0.0.0/32:icmp"} {
+		assert.ErrorContains(t, validateCubeNetworkConfig(&types.CubeNetworkConfig{
+			AllowInternetAccess: &off, AllowOut: []string{target},
+		}), "0.0.0.0", target)
+	}
+	for _, target := range []string{"0.0.0.0", " 0.0.0.0/32 ", "0.0.0.0:443", "0.0.0.0/32:443", "0.0.0.0/32:443:tcp", "[0.0.0.0]:80"} {
+		assert.ErrorContains(t, validateEgressRuleMatch(&types.EgressRuleMatch{Host: &target, Scheme: &httpScheme}, 0), "0.0.0.0", target)
+		assert.ErrorContains(t, validateEgressRuleMatch(&types.EgressRuleMatch{SNI: &target}, 0), "match.sni", target)
+	}
+	assert.NoError(t, validateCubeNetworkConfig(&types.CubeNetworkConfig{
+		AllowOut: []string{"0.0.0.0/0", "0.0.0.0/8", "0.0.0.0/31", "10.0.0.1/32:53:udp", "198.51.100.1", "198.51.100.2/32", "198.51.100.3:443:tcp"},
+		DenyOut:  []string{"0.0.0.0", "0.0.0.0/32"},
+	}))
+}
+
+func TestValidateCubeNetworkConfigIPRuleConflicts(t *testing.T) {
+	host, scheme := "198.51.100.1/32:80", "http"
+	cfg := &types.CubeNetworkConfig{
+		DenyOut:  []string{"0.0.0.0/0"},
+		AllowOut: []string{"198.51.100.1:80:udp", "198.51.100.1:22:tcp"},
+		Rules:    []*types.EgressRule{{Name: "ip", Match: &types.EgressRuleMatch{Host: &host, Scheme: &scheme}}},
+	}
+	assert.NoError(t, validateCubeNetworkConfig(cfg))
+	cfg.AllowOut = []string{"198.51.100.1/32:80:tcp"}
+	assert.ErrorContains(t, validateCubeNetworkConfig(cfg), "conflicts with network.rules[0]")
+	cfg.AllowOut = []string{"example.com:80:https"}
+	assert.ErrorContains(t, validateCubeNetworkConfig(cfg), "conflicting L7 schemes on port 80")
+
+	port := 8443
+	cfg.AllowOut = []string{"198.51.100.1:8443:tcp"}
+	for _, ip := range []string{"198.51.100.1", "198.51.100.1/32"} {
+		cfg.Rules[0].Match = &types.EgressRuleMatch{Host: &ip, Port: &port, Scheme: &scheme}
+		assert.ErrorContains(t, validateCubeNetworkConfig(cfg), "conflicts with network.rules[0]")
+	}
+	cfg.AllowOut = []string{"198.51.100.1:8443:udp", "198.51.100.1:22:tcp"}
+	assert.NoError(t, validateCubeNetworkConfig(cfg))
+}
+
+func TestCreateAndUpdateRejectInvalidRuleIdentities(t *testing.T) {
+	ip, prefix, domain, http := "198.51.100.1", "198.51.100.1/32", "example.com", "HTTP"
+	for _, match := range []*types.EgressRuleMatch{
+		{Host: &ip},
+		{SNI: &prefix},
+		{SNI: &domain, Scheme: &http},
+	} {
+		cfg := &types.CubeNetworkConfig{
+			DenyOut: []string{"0.0.0.0/0"},
+			Rules:   []*types.EgressRule{{Name: "invalid", Match: match}},
+		}
+		err := checkParam(&types.CreateCubeSandboxReq{
+			Request:           &types.Request{RequestID: "no-template"},
+			Containers:        []*types.Container{{Name: "test"}},
+			CubeNetworkConfig: cfg,
+		})
+		if assert.ErrorContains(t, err, "network.rules[0].match.") {
+			rsp := UpdateNetwork(context.Background(), &types.UpdateNetworkRequest{SandboxID: "sb-invalid", CubeNetworkConfig: cfg})
+			assert.Equal(t, err.Error(), rsp.Ret.RetMsg)
+		}
+	}
+}
+
+func TestCreateWithoutTemplateAllowsRulesWithoutDenyAll(t *testing.T) {
+	host, sni := "api.example.com", "other.example.com"
+	req := &types.CreateCubeSandboxReq{
+		Request:    &types.Request{RequestID: "no-template"},
+		Containers: []*types.Container{{Name: "test"}},
+		CubeNetworkConfig: &types.CubeNetworkConfig{
+			Rules: []*types.EgressRule{
+				{Name: "allow", Match: &types.EgressRuleMatch{Host: &host}, Action: &types.EgressRuleAction{Allow: true}},
+				{Name: "deny", Match: &types.EgressRuleMatch{SNI: &sni}, Action: &types.EgressRuleAction{Allow: false}},
+			},
+		},
+	}
+	assert.NoError(t, checkParam(req))
+	assert.Nil(t, req.CubeNetworkConfig.AllowInternetAccess)
+	assert.Empty(t, req.CubeNetworkConfig.DenyOut)
+
+	req.CubeNetworkConfig.AllowOut = []string{"198.51.100.1:443:tcp", "192.0.2.0/24"}
+	req.CubeNetworkConfig.DenyOut = []string{"198.51.100.0/24"}
+	assert.NoError(t, checkParam(req))
+	assert.Equal(t, []string{"198.51.100.0/24"}, req.CubeNetworkConfig.DenyOut)
+}
+
+func TestUpdateNetworkRejectsInvalidPolicyBeforeDispatch(t *testing.T) {
+	for _, cfg := range []*types.CubeNetworkConfig{
+		{AllowOut: []string{"example.com"}},
+		{AllowOut: []string{"example.com:8443:https"}, Rules: []*types.EgressRule{{Name: "request"}}},
+		{DenyOut: []string{"0.0.0.0/0"}, Rules: []*types.EgressRule{{Name: "a"}, {Name: "a"}}},
+		{AllowOut: []string{"0.0.0.0:icmp"}},
+		{AllowOut: []string{"example.com", "other.com:443:http"}, DenyOut: []string{"0.0.0.0/0"}},
+	} {
+		err := validateCubeNetworkConfig(cfg)
+		if assert.Error(t, err) {
+			rsp := UpdateNetwork(context.Background(), &types.UpdateNetworkRequest{SandboxID: "sb-invalid", CubeNetworkConfig: cfg})
+			assert.Equal(t, err.Error(), rsp.Ret.RetMsg)
+		}
 	}
 }
 

@@ -199,6 +199,10 @@ func buildTemplatePayload(opts BuildTemplateOptions) (map[string]any, error) {
 	if image == "" {
 		return nil, fmt.Errorf("image is required")
 	}
+	disabled := opts.AllowInternetAccess != nil && !*opts.AllowInternetAccess
+	if err := validateAllowOutDomainsRequireDenyAll(opts.AllowOut, opts.DenyOut, disabled); err != nil {
+		return nil, err
+	}
 
 	payload := map[string]any{
 		"image": image,

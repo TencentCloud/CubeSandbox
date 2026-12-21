@@ -64,13 +64,11 @@ type VolumeMount struct {
 	ReadOnly bool `json:"readOnly,omitempty"`
 }
 
+// NetworkOptions configures sandbox network policy. AllowOut and DenyOut
+// accept IPv4 addresses and CIDRs. AllowOut also accepts <ip>:<port>:tcp|udp,
+// <ip>:icmp, domains, and <domain>:<port>:http|https. Only domains in AllowOut
+// require deny-all (AllowInternetAccess=false or 0.0.0.0/0 in DenyOut).
 type NetworkOptions struct {
-	// AllowPublicTraffic gates default public egress; nil leaves it to the
-	// server default. AllowOut/DenyOut are L3/L4 CIDRs or hostnames; an
-	// AllowOut entry may be limited to one port and protocol
-	// ("<host>:<port>:tcp", "<host>:<port>:udp", "<host>:icmp"; host is a
-	// single IPv4 address or a domain), DenyOut takes no such entries. Rules
-	// are L7 host/path/SNI matches with audit and credential injection.
 	AllowPublicTraffic *bool
 	AllowOut           []string
 	DenyOut            []string

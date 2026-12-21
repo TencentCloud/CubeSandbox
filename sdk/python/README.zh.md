@@ -137,9 +137,12 @@ sb = Sandbox.create(
 
 ### 网络策略
 
-`network=` 内部可以组合两个层次：
+`network=` 支持组合以下选项：
 
-- **L3/L4** — `allow_out` / `deny_out`，CIDR 或主机名列表。
+- **IP** — `allow_out` / `deny_out` 支持 IPv4 地址及 CIDR。
+  `allow_out` 还支持 `<ip>:<port>:tcp|udp` 和 `<ip>:icmp`。
+- **域名** — `allow_out` 支持域名及 `*.` 通配符，默认放行 HTTP/80 和
+  HTTPS/443；也可以用 `<domain>:<port>:http|https` 指定单个端口。
 - **L7** — `rules`，主机/路径/SNI 匹配、审计和凭证注入。使用类型化
   `Rule` / `Match` / `Action` / `Inject` 数据类。
 
@@ -169,29 +172,61 @@ rules = [
 ]
 
 with Sandbox.create(
-    network={"allow_out": ["172.67.0.0/16"], "rules": rules},
+    allow_internet_access=False,
+    network={"allow_out": ["*.deepseek.com:443:https"], "rules": rules},
 ) as sb:
     sb.run_code("import requests; requests.post('https://api.deepseek.com/v1/chat')")
 ```
 
-规则按列表顺序**先匹配先生效**。凭证注入仅在 SNI 和 Host 均匹配的 HTTPS
-请求上执行（服务端强制）。
+创建沙箱或用 `update_network` 替换策略时，只有 `allow_out` 中的域名（含限定端口的域名）
+要求设置 `allow_internet_access=False` 或在 `deny_out` 中包含 `0.0.0.0/0`。
+按 Host 或 SNI 匹配域名的允许或拒绝规则均不受此限制，也不会自动添加 `0.0.0.0/0`。
+
+指定 `match.port` 时必须指定 `scheme`。省略 `port` 时，引流和允许规则使用协议默认端口
+（HTTP/80 或 HTTPS/443，省略 `scheme` 则两者都用）。未指定 `port` 的拒绝规则还匹配
+同一协议的其他已引流端口；若也省略 `scheme`，则覆盖所有已引流端口。
+要仅拒绝 HTTPS/443，须设置 `scheme="https"` 和 `port=443`。`match.host` 的端口后缀
+不能替代 `match.port`；使用后缀时须指定 `scheme`，后缀须等于 `match.port` 或其省略时的协议默认端口。
+
+`match.host` 可省略。使用 IPv4 地址（包括带 `/32` 或端口后缀的形式）时，
+必须显式指定 `scheme="http"`（不区分大小写）。`match.sni` 只接受域名或通配符，
+不接受 IP 地址或 CIDR；可指定 `scheme="https"` 或省略协议。显式指定 HTTP 时
+不能设置 `sni`。这些限制不适用于 `allow_out`。
+
+同一沙箱内所有主机在同一引流端口上必须使用相同的协议。
+`allow_out` 和规则均不能以单个地址 `0.0.0.0`（含 `/32` 及限定端口或协议的形式）为目标。
+
+域名匹配的精确度仅用于在 `allow_out` 和 `rules` 之间选择：精确域名优先，
+其次是后缀最长的通配符，最后是兜底匹配。精确度相同时选择 `rules`。
+选中 `rules` 后，按原顺序执行第一条完全匹配的规则；规则拒绝或没有完全匹配时，
+直接拒绝请求，不再回退。
+`allow_out` 中的精确域名优先于更宽泛的通配符拒绝规则。命中 `allow_out` 的
+HTTPS 请求按 SNI 透传。
+
+对允许的 HTTP 请求，`action.inject` 注入的凭证会以**明文**传输。对允许的 HTTPS 请求，
+仅在代理终止 TLS（MITM）且 Host 与 SNI 匹配时才能注入。TLS 透传时不会注入请求头。
+
+对于具有有效 HTTP Host 或 HTTPS 域名 SNI 的请求，如果未选中 `rules`，也未命中域名授权，
+CubeEgress 会按原目的 IP 和 TCP 端口先检查 `allow_out` 中的显式 IP 授权，
+再检查沙箱的 `deny_out`（含内置私网拒绝规则），均未命中时默认允许。
+`allow_internet_access=False` 等价于在 `deny_out` 中设置 `0.0.0.0/0`。
+
+没有有效域名 SNI 的 HTTPS 请求默认拒绝。仅当没有规则覆盖该 HTTPS 端口，且 `allow_out`
+中另有覆盖原目的 IP 和 TCP 端口的显式 IP 授权时，才可透传。全局拒绝规则仅由 CubeVS 执行。
 
 #### E2B 每主机请求转换（兼容格式）
 
 为与 E2B 的
 [per-host request transforms](https://e2b.dev/docs/network/internet-access#per-host-request-transforms)
 无缝兼容，`network["rules"]` 也接受以主机名为键的映射。每个
-`transform.headers` 条目会被转换为 CubeEgress L7 规则，其 `action.inject`
-会在发往该主机的出站 HTTPS 请求中注入相同的请求头：
+`transform.headers` 条目会被转换为针对该主机的 CubeEgress L7 规则，
+其 `action.inject` 遵循上述 HTTP 和 HTTPS 注入条件：
 
 ```python
 from cubesandbox import Sandbox
 
 with Sandbox.create(
     network={
-        # 主机仍须通过 allow_out 引用 —— 仅注册规则不会授予出站权限。
-        "allow_out": ["api.example.com"],
         "deny_out": ["0.0.0.0/0"],
         "rules": {
             "api.example.com": [
@@ -358,6 +393,7 @@ with Sandbox.create(config=cfg) as sb:
 | `sb.resume(timeout)` | `POST /sandboxes/:id/resume` — 恢复（已弃用，请用 `connect`） |
 | `sb.kill()` | `DELETE /sandboxes/:id` — 销毁沙箱 |
 | `sb.set_timeout(timeout)` | `POST /sandboxes/:id/timeout` — 设置沙箱空闲超时 |
+| `sb.update_network(network=None)` | `PUT /sandboxes/:id/network` — 整体替换出站策略（含 `allow_internet_access`） |
 | `sb.get_host(port)` | 返回虚拟主机名 `{port}-{id}.{domain}` |
 
 ### `sb.files` — 文件系统

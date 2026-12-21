@@ -13,6 +13,8 @@ import pytest
 from adapters import create_adapter
 from framework.build_throttle import template_build_slot
 from framework.capabilities import (
+    NETWORK_DYNAMIC_UPDATE,
+    NETWORK_L7_EGRESS,
     NETWORK_TEMPLATE_MERGE,
     capabilities_for_backend,
     require_capabilities,
@@ -207,6 +209,44 @@ def network_merge_template_id(pytestconfig: pytest.Config):
                 _delete_template(created_id, sdk_config)
             except Exception:
                 pass
+
+
+def test_create_rules_inherit_template_deny_all(
+    sdk_backend, sdk_e2e_config, network_merge_template_id
+):
+    """Create merges the template IP policy; a rules-only replacement clears it."""
+    require_capabilities(sdk_backend, NETWORK_L7_EGRESS, NETWORK_DYNAMIC_UPDATE)
+    if sdk_backend != "cubesandbox":
+        pytest.skip("template network merge is CubeSandbox-specific")
+    if not network_merge_template_id:
+        pytest.fail(f"failed to provision merge template: {_TEMPLATE_BUILD_ERROR!r}")
+
+    rule = {
+        "name": "deny-example",
+        "match": {"host": "example.com:80", "scheme": "HTTP"},
+        "action": {"allow": False},
+    }
+    adapter = create_adapter(
+        sdk_backend,
+        sdk_e2e_config,
+        metadata={"test_suite": "sdk_compat", "test_case": "template_rules_inherit_deny_all"},
+        create_options={"template": network_merge_template_id, "network": {"rules": [rule]}},
+    )
+    try:
+        info = adapter.info().raw
+        assert info["allowInternetAccess"] is False
+        assert "0.0.0.0/0" in info["network"]["denyOut"]
+        assert TEMPLATE_ALLOW_IP in info["network"]["allowOut"]
+        assert info["network"]["rulesPresent"] is True
+
+        adapter.update_network(network={"rules": [rule]})
+        replaced = adapter.info().raw
+        assert replaced.get("allowInternetAccess") is not False
+        assert not replaced["network"].get("denyOut")
+        assert not replaced["network"].get("allowOut")
+        assert replaced["network"]["rulesPresent"] is True
+    finally:
+        safe_kill(adapter, sdk_e2e_config)
 
 
 def test_template_and_create_allow_out_merge(

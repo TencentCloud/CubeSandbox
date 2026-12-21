@@ -8,8 +8,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"strings"
 	"time"
 
+	"github.com/tencentcloud/CubeSandbox/CubeNet/cubevs"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/network/runtime/cubeegress"
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 )
@@ -19,14 +22,16 @@ import (
 // deterministic failures in unit tests without spinning up an httptest server.
 type CubeEgressAdapter interface {
 	Configured() bool
+	Ready(ctx context.Context) error
 	PutPolicy(ctx context.Context, sandboxIP string, sandboxID cubeegress.SandboxID, in *cubeegress.PolicyInput) error
-	DeletePolicy(ctx context.Context, sandboxIP string) error
+	GetPolicy(ctx context.Context, sandboxIP string) (cubeegress.PolicyStatus, error)
+	DeletePolicy(ctx context.Context, sandboxIP string, version cubeegress.PolicyVersion) error
 	VerifyPolicyAbsent(ctx context.Context, sandboxIP string) error
 }
 
 // newCubeEgressAdapterFromConfig builds the production adapter from Config.
-// Returns nil when CubeEgressAdminURL is empty; the call sites tolerate
-// nil and skip the push silently.
+// A nil adapter supports IP-only operation; policies requiring the proxy
+// fail closed when CubeEgressAdminURL is empty.
 func newCubeEgressAdapterFromConfig(cfg Config) CubeEgressAdapter {
 	if cfg.CubeEgressAdminURL == "" {
 		return nil
@@ -38,34 +43,55 @@ func newCubeEgressAdapterFromConfig(cfg Config) CubeEgressAdapter {
 	return cubeegress.New(cfg.CubeEgressAdminURL, timeout)
 }
 
-// toEgressInput maps the runtime CubeNetworkConfig into the cubeegress
-// package's wire-input shape. Returns nil when there are no L7 rules to push —
-// this is the canonical "skip the push" signal that both the per-sandbox push
-// and the bulk dump endpoint share, so they can never disagree about whether a
-// sandbox has an L7 policy.
-//
-// CubeEgress wire types intentionally live below this adapter boundary so the
-// transport client never imports the runtime controller model. The mapping is
-// mechanical and covered by toEgressInputTranslates_test below.
-func toEgressInput(cfg *CubeNetworkConfig) *cubeegress.PolicyInput {
-	if cfg == nil || len(cfg.Rules) == 0 {
-		return nil
+// toEgressInput keeps first-match rules in request order, separate from
+// fallback grants. IP-only policies need no proxy or proxy bootstrap entry.
+func toEgressInput(cfg *CubeNetworkConfig) (*cubeegress.PolicyInput, error) {
+	if cfg == nil {
+		return nil, nil
+	}
+	ips, domains, err := splitAllowOutDomainsAndIPs(cfg.AllowOut)
+	if err != nil {
+		return nil, err
 	}
 	rules := make([]cubeegress.RuleInput, 0, len(cfg.Rules))
-	for _, r := range cfg.Rules {
+	for i, r := range cfg.Rules {
 		if r == nil {
 			continue
 		}
+		match := toMatchInput(r.Match)
+		if match != nil && match.Host != nil && strings.Contains(*match.Host, ":") {
+			host, suffix, _ := strings.Cut(*match.Host, ":")
+			port, _, err := extractL7PortScheme(r.Match)
+			if err != nil || host == "" || port == 0 || suffix != fmt.Sprint(port) {
+				return nil, fmt.Errorf("network.rules[%d]: match.host port must match the explicit port or scheme default", i)
+			}
+			// CubeVS projects the bare host. Use the same identity for
+			// proxy matching, hashing and bootstrap without mutating cfg.
+			match.Host = &host
+		}
 		rules = append(rules, cubeegress.RuleInput{
 			Name:   r.Name,
-			Match:  toMatchInput(r.Match),
+			Match:  match,
 			Action: toActionInput(r.Action),
 		})
 	}
-	if len(rules) == 0 {
-		return nil
+	if len(rules) == 0 && len(domains) == 0 {
+		return nil, nil
 	}
-	return &cubeegress.PolicyInput{Rules: rules}
+	grants, err := ipGrants(ips)
+	if err != nil {
+		return nil, err
+	}
+	denied, err := cubevs.EffectiveSandboxDenyOut(cfg.AllowInternetAccess, cfg.DenyOut)
+	if err != nil {
+		return nil, err
+	}
+	return &cubeegress.PolicyInput{
+		Rules:           rules,
+		AllowOutDomains: domainGrants(domains),
+		AllowOutIPs:     grants,
+		DenyOutIPs:      denied,
+	}, nil
 }
 
 // toMatchInput deep-copies the match section into the cubeegress boundary type.
@@ -78,7 +104,10 @@ func toMatchInput(m *EgressRuleMatch) *cubeegress.MatchInput {
 		Host:   m.Host,
 		Method: append([]string(nil), m.Method...),
 		Path:   m.Path,
-		Scheme: m.Scheme,
+	}
+	if m.Scheme != nil {
+		scheme := strings.ToLower(strings.TrimSpace(*m.Scheme))
+		out.Scheme = &scheme
 	}
 	if m.Port != nil {
 		p := *m.Port
@@ -113,71 +142,100 @@ func toActionInput(a *EgressRuleAction) *cubeegress.ActionInput {
 	return out
 }
 
-// pushEgressForState is the EnsureNetwork side dispatcher. When there are L7
-// rules, transient push failures are retried synchronously before creation is
-// aborted; permanent 4xx errors are returned immediately.
+// pushEgressForState confirms the desired version on both proxy paths before
+// a sandbox can be activated or its updated CubeVS policy can be installed.
 func (s *NetworkController) pushEgressForState(ctx context.Context, state *managedState) error {
-	if s.cubeEgressAdapter == nil || !s.cubeEgressAdapter.Configured() {
+	return s.syncEgressForState(ctx, state, egressCreatePushRetryDelays)
+}
+
+func (s *NetworkController) syncEgressForState(ctx context.Context, state *managedState, retryDelays []time.Duration) error {
+	in, err := toEgressInput(state.effectivePolicy())
+	if err != nil {
+		return err
+	}
+	if in == nil && !state.EgressDelete {
 		return nil
 	}
-	in := toEgressInput(state.CubeNetworkConfig)
+	if s.cubeEgressAdapter == nil || !s.cubeEgressAdapter.Configured() {
+		return fmt.Errorf("CubeEgress is required for domain or L7 egress policies (sandbox %s) but CubeEgressAdminURL is not configured", state.SandboxID)
+	}
 	if in == nil {
-		return nil
+		return s.deleteEgressForState(ctx, &state.persistedState)
 	}
-	return s.putEgressPolicyForCreate(ctx, state, in)
+	in.Revision = state.PolicyRevision
+	return s.putEgressPolicy(ctx, state, in, retryDelays)
 }
 
-// syncEgressPolicy converges CubeEgress on cfg's rule set for a live sandbox.
-//
-// Whether CubeEgress is involved at all is decided by the rule sets alone:
-//
-//	want != nil                 -> install the new rules
-//	want == nil, installed != nil -> clear the rules the sandbox still has
-//	want == nil, installed == nil -> L7 is not in play; do not touch CubeEgress
-//
-// The third row is why this exists. pushEgressForState can stop at "no rules, no
-// call" because on create nothing is installed yet, but an update must also be
-// able to clear. Deriving that from the rule sets keeps an L3-only sandbox — one
-// that never had L7 rules and still doesn't — independent of CubeEgress instead
-// of failing its policy updates whenever the proxy is unreachable.
-//
-// `installed` comes from the state's own config, which can under-report if an
-// earlier update pushed rules and then failed before persisting. Those leftovers
-// are inert (the datapath was never told to steer at them) and CubeEgress
-// re-seeds from DumpEgressPolicies on its next reload.
-func (s *NetworkController) syncEgressPolicy(ctx context.Context, state *managedState, cfg *CubeNetworkConfig) error {
-	want := toEgressInput(cfg)
-	installed := toEgressInput(state.CubeNetworkConfig)
-	if want == nil && installed == nil {
-		return nil
+// A missing or older replica is repairable. A conflicting owner, newer
+// revision, or another digest at this revision must never be overwritten.
+func (s *NetworkController) checkEgressVersion(ctx context.Context, ip string, want cubeegress.PolicyVersion) (bool, error) {
+	status, err := s.cubeEgressAdapter.GetPolicy(ctx, ip)
+	if cubeegress.IsNotFound(err) {
+		return false, nil
 	}
-	// L7 is in play, so CubeEgress has to be part of this deployment. An unset
-	// admin URL means it is not (dev mode), which the create and release paths
-	// also treat as a silent no-op.
-	if s.cubeEgressAdapter == nil || !s.cubeEgressAdapter.Configured() {
-		return nil
+	if err != nil {
+		return false, err
 	}
-	if want == nil {
-		return s.deleteEgressForState(ctx, state.SandboxID, state.SandboxIP)
+	replicas := status.Replicas()
+	for _, got := range replicas {
+		if (got.PolicyID != "" && got.PolicyID != want.PolicyID) || got.Revision > want.Revision ||
+			(got.Revision == want.Revision && got.Digest != "" && got.Digest != want.Digest) {
+			return false, &cubeegress.PermanentError{Status: http.StatusConflict,
+				Body: fmt.Sprintf("conflicting policy for %s: owner=%q revision=%d, want owner=%q revision=%d", ip, got.PolicyID, got.Revision, want.PolicyID, want.Revision)}
+		}
 	}
-	return s.putEgressPolicyForCreate(ctx, state, want)
+	return replicas[0] == want && replicas[1] == want, nil
 }
 
-// putEgressPolicyForCreate keeps sandbox creation from failing on a single
-// transient CubeEgress admin blip. Three total attempts are deliberately small:
-// with the default 2s per-call timeout the worst case is bounded around six
-// seconds, while the two short gaps cover common OpenResty reload/startup races.
-func (s *NetworkController) putEgressPolicyForCreate(ctx context.Context, state *managedState, in *cubeegress.PolicyInput) error {
-	attempts := len(egressCreatePushRetryDelays) + 1
+// Re-read after ambiguous failures: an HTTP error can mean one or both
+// subsystems committed. Retry the same revision within this delivery attempt.
+func (s *NetworkController) putEgressPolicy(ctx context.Context, state *managedState, in *cubeegress.PolicyInput, retryDelays []time.Duration) error {
+	want := in.Version(state.SandboxID)
+	attempts := len(retryDelays) + 1
+	ok, err := s.checkEgressVersion(ctx, state.SandboxIP, want)
+	// A failed initial read has no write to verify. Background reconciliation
+	// retries on the next tick, but still reads back any actual PUT below.
+	if err != nil && len(retryDelays) == 0 {
+		return err
+	}
 	for attempt := 1; attempt <= attempts; attempt++ {
-		err := s.cubeEgressAdapter.PutPolicy(ctx, state.SandboxIP, cubeegress.SandboxID(state.SandboxID), in)
-		if err == nil || cubeegress.IsPermanent(err) || attempt == attempts {
+		if ok || cubeegress.IsPermanent(err) {
 			return err
 		}
-		delay := egressCreatePushRetryDelays[attempt-1]
+		// Never PUT on a failed read: the remote revision is unknown.
+		var putErr error
+		if err == nil {
+			// Start only after the proxy answers, never while waiting for
+			// bootstrap. Reconciliation uses the published state itself;
+			// creation and replacement send a private candidate.
+			s.mu.Lock()
+			if s.states[state.SandboxID] != state {
+				if s.egressPublishing == nil {
+					s.egressPublishing = make(map[string]struct{})
+				}
+				s.egressPublishing[state.SandboxID] = struct{}{}
+			}
+			s.mu.Unlock()
+			putErr = s.cubeEgressAdapter.PutPolicy(ctx, state.SandboxIP, cubeegress.SandboxID(state.SandboxID), in)
+			if cubeegress.IsPermanent(putErr) {
+				return putErr
+			}
+		}
+		ok, err = s.checkEgressVersion(ctx, state.SandboxIP, want)
+		if ok || cubeegress.IsPermanent(err) {
+			return err
+		}
+		failure := errors.Join(putErr, err)
+		if failure == nil {
+			failure = fmt.Errorf("CubeEgress HTTP and stream policies did not confirm revision %d", want.Revision)
+		}
+		if attempt == attempts {
+			return failure
+		}
+		delay := retryDelays[attempt-1]
 		CubeLog.WithContext(ctx).Warnf(
 			"network runtime push egress policy failed, retrying: sandbox_id=%s sandbox_ip=%s attempt=%d/%d delay=%s err=%v",
-			state.SandboxID, state.SandboxIP, attempt, attempts, delay, err,
+			state.SandboxID, state.SandboxIP, attempt, attempts, delay, failure,
 		)
 		if err := waitBeforeEgressCreateRetry(ctx, delay); err != nil {
 			return err
@@ -208,50 +266,54 @@ var egressCreatePushRetryDelays = []time.Duration{
 // deleteEgressForState fires DELETE /admin/v1/policies/<ip> at release/cleanup
 // time. A failed delete leaves the TAP/state in Cleaning so the maintenance loop
 // retries before the sandbox IP can be reused by a different sandbox.
-func (s *NetworkController) deleteEgressForState(ctx context.Context, sandboxID, sandboxIP string) error {
+func (s *NetworkController) deleteEgressForState(ctx context.Context, state *persistedState) error {
 	if s.cubeEgressAdapter == nil || !s.cubeEgressAdapter.Configured() {
 		return nil
 	}
-	if err := s.cubeEgressAdapter.DeletePolicy(ctx, sandboxIP); err != nil && !errors.Is(err, cubeegress.ErrNotConfigured) {
-		return fmt.Errorf("delete CubeEgress policy for sandbox %s ip %s: %w", sandboxID, sandboxIP, err)
+	version := cubeegress.PolicyVersion{PolicyID: state.SandboxID, Revision: state.PolicyRevision}
+	return s.deleteEgressPolicy(ctx, state.SandboxIP, version)
+}
+
+func (s *NetworkController) deleteEgressPolicy(ctx context.Context, sandboxIP string, version cubeegress.PolicyVersion) error {
+	if err := s.cubeEgressAdapter.DeletePolicy(ctx, sandboxIP, version); err != nil && !cubeegress.IsNotFound(err) && !errors.Is(err, cubeegress.ErrNotConfigured) {
+		return fmt.Errorf("delete CubeEgress policy for sandbox %s ip %s: %w", version.PolicyID, sandboxIP, err)
 	}
 	if err := s.cubeEgressAdapter.VerifyPolicyAbsent(ctx, sandboxIP); err != nil && !errors.Is(err, cubeegress.ErrNotConfigured) {
-		return fmt.Errorf("verify CubeEgress policy absent for sandbox %s ip %s: %w", sandboxID, sandboxIP, err)
+		return fmt.Errorf("verify CubeEgress policy absent for sandbox %s ip %s: %w", version.PolicyID, sandboxIP, err)
 	}
 	return nil
 }
 
-// DumpEgressPolicies serves the GET /v1/policies/dump endpoint that
-// CubeEgress's bootstrap.lua reads on worker init. The wire shape
-// matches what bootstrap.lua's `_apply` already accepts:
-//
-//	{ "policies": { "<sandbox_ip>": { "policy_id": "<sandbox_id>", "rules": [...] } } }
-//
-// (the outer `policies` wrapper is added by the HTTP layer; this
-// method returns the inner map only).
-//
-// The body for each sandbox is built through the same renderer used
-// by per-sandbox push — see cubeegress.BuildPolicyBody — so a fresh
-// CubeEgress that bootstraps off this endpoint sees byte-identical
-// rules to whatever a live network runtime would have just pushed via
-// PUT /admin/v1/policies/<ip>. That equivalence is what makes the
-// race "EnsureNetwork during CubeEgress bootstrap" benign (see
-// design/cube-egress-rule-delivery.md "Failure handling" table).
-//
-// Sandboxes whose CubeNetworkConfig has no L7 rules are omitted; the
-// caller (CubeEgress) only cares about sandboxes that actually have
-// an L7 policy to install.
+// DumpEgressPolicies includes committed policies awaiting recovery, never
+// in-flight replacements. Snapshot immutable policies before rendering so a
+// large bootstrap never holds the controller lock during hashing.
 func (s *NetworkController) DumpEgressPolicies(_ context.Context) (map[string]map[string]any, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make(map[string]map[string]any, len(s.states))
+	if len(s.egressPublishing) != 0 {
+		// Bootstrap treats absence as a versioned DELETE. Ask it to retry
+		// instead of fencing a PUT that has not reached s.states yet.
+		s.mu.Unlock()
+		return nil, ErrEgressPublishing
+	}
+	states := make([]persistedState, 0, len(s.states))
 	for _, st := range s.states {
-		input := toEgressInput(st.CubeNetworkConfig)
-		body := cubeegress.BuildPolicyBody(st.SandboxID, input)
-		if body == nil {
+		if st.EgressDelete {
+			continue // Do not undo a conditional DELETE during bootstrap.
+		}
+		states = append(states, st.persistedState)
+	}
+	s.mu.Unlock()
+	out := make(map[string]map[string]any, len(states))
+	for _, st := range states {
+		input, err := toEgressInput(st.effectivePolicy())
+		if err != nil {
+			return nil, fmt.Errorf("render sandbox %s policy: %w", st.SandboxID, err)
+		}
+		if input == nil {
 			continue
 		}
-		out[st.SandboxIP] = body
+		input.Revision = st.PolicyRevision
+		out[st.SandboxIP] = cubeegress.BuildPolicyBody(st.SandboxID, input)
 	}
 	return out, nil
 }
