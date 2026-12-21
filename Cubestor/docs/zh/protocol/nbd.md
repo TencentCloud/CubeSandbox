@@ -17,7 +17,7 @@ NBD 前端使用 Fixed Newstyle，默认监听 `127.0.0.1:10809`。
 | 项目 | 值 |
 | --- | --- |
 | 握手读写超时 | 30 秒 |
-| 同时进行的握手 | 最多 64，超出的计入 `cubestor_nbd_handshake_rejected_total` |
+| 排队握手连接上限 | 默认 512（由 `[common] accept-queue` 配置，固定 4–16 个握手工作线程处理，同步设置 TCP `listen` backlog），超出的计入 `cubestor_nbd_handshake_rejected_total` |
 | 每个连接的选项个数 | 最多 32 |
 | 选项里的字符串 | 最长 4096 字节 |
 | 单次请求载荷 | 最大 64 MiB |

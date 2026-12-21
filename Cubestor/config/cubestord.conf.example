@@ -3,6 +3,9 @@
 
 [common]
 threads = 16
+# Bounded pending-connection queue depth for control/frontend accept loops and
+# matching socket listen(2) backlog (1..=65536, default 512).
+# accept-queue = 512
 readonly = false
 pidfile = /run/cubestord.pid
 log-level = info

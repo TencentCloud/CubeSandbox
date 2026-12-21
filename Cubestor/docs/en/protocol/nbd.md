@@ -17,7 +17,7 @@ Limits:
 | Item | Limit |
 | --- | --- |
 | Handshake read/write timeout | 30 s |
-| Concurrent handshakes | max 64 (overflow increments `cubestor_nbd_handshake_rejected_total`) |
+| Pending handshake queue | default 512 (configured via `[common] accept-queue`, served by a fixed pool of 4–16 handshake workers with matching TCP `listen` backlog; overflow increments `cubestor_nbd_handshake_rejected_total`) |
 | Options per connection | max 32 |
 | Option string length | max 4096 bytes |
 | Max request payload | 64 MiB |

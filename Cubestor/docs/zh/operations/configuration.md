@@ -15,6 +15,7 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | --- | --- | --- |
 | `threads` | 在线 CPU 数乘 4，再限制在 16 到 256 之间 | 工作线程数，至少 1。NBD、NVMe 和 ublk 相同 |
 | `conn-batch` | 8 | 一次 epoll 唤醒最多连续处理的事件数，至少 1（用于 NBD / NVMe） |
+| `accept-queue` | 512 | 控制通道（`control-socket`、`ublk` 控制口）与前端握手（`nbd`、`nvme`）固定工作线程池前的有界排队队列容量，同时决定对应监听套接字的 `listen(2)` backlog（范围 `1..=65536`，backlog 限制在 `128..=65535` 且受内核 `net.core.somaxconn` 约束；命令行对应 `--accept-queue`） |
 | `readonly` | false | 所有导出只读 |
 | `pidfile` | 不创建 | 启动时非阻塞排他 `flock`，进程退出前一直持有 |
 | `log-level` | `info` | `error`、`warn`、`info`、`debug` |
