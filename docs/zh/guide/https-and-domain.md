@@ -93,6 +93,45 @@ CubeProxy 还有第三种回退路由来源，面向官方 E2B SDK：当 `Host` 
 
 Host 路由保持优先，存量泛域名流量不受影响。与路径模式一样，该方式在明文端口上暴露整条数据面，请仅在可信网络中使用。客户端配置见[固定地址下的 E2B SDK：header 模式](./multi-node-deploy.md#固定地址下的-e2b-sdkheader-模式)。
 
+## 稳定路由名（sandbox name）
+
+默认情况下，沙箱 URL 包含生成的沙箱 ID，kill 后重建沙箱会得到新 URL。创建时可传入可选的 `name`，为沙箱指定稳定路由名：
+
+```python
+from cubesandbox import Sandbox
+
+with Sandbox.create(template="python-runtime", name="code-interpreter") as sandbox:
+    print(sandbox.sandbox_name)  # code-interpreter
+```
+
+名称规则：
+
+- 只能包含小写字母、数字和连字符；
+- 必须以字母或数字开头；
+- 长度为 1 到 64 个字符；
+- 不能以保留前缀 `tpl-` 或 `snap-` 开头；
+- 不能是生成的沙箱 ID 形态（32 位十六进制）；
+- 在集群内存活沙箱之间全局唯一。
+
+合法名称示例：`code-interpreter`、`my-app`、`a`。非法名称返回 `400`。名称已被存活沙箱占用时返回 `409`。
+
+CubeProxy 的所有路由形态都接受 name：Host 模式（`<port>-<name>.<domain>`）、路径模式（`/sandbox/<name>/<port>/...`）、header 模式（`E2b-Sandbox-Id: <name>`）和 gRPC（`:authority: <port>-<name>`）。生成的沙箱 ID 仍是内部标识。创建、详情和列表响应在设置了 name 时回显 `name` 字段。按 name 路由时，每次请求会先查询一次 Redis，再进入 CubeProxy 本地路由缓存，因此重建后指向新沙箱 ID 的路由会立即生效。
+
+### 同名 kill 后重建
+
+销毁旧沙箱，再用同名创建新沙箱。新沙箱会得到新的沙箱 ID，既有 URL 无需修改即可继续使用：
+
+```python
+sandbox = Sandbox.create(template="python-runtime", name="code-interpreter")
+# ... 之后
+sandbox.kill()
+sandbox = Sandbox.create(template="python-runtime", name="code-interpreter")
+```
+
+从 kill 到重建成功之间，访问该名称会返回 `502` 及 `{"sandboxId":"<name>","message":"The sandbox was not found","code":502}`，与访问未知沙箱 ID 的响应一致。销毁是异步的：在销毁完成前，旧沙箱仍占用该名称，此时用同名创建会返回 `409`。请等待 kill 完成后重试。
+
+name 是路由键，不是展示名。它与[模板别名](./template-aliases.md)以及 `labels["alias"]` 不同，后者只是自由字段元数据，不参与路由。
+
 ## 自定义沙箱服务收到的 Host
 
 部分 Web 框架会校验 HTTP `Host`，而 Cube 的 public URL Host 默认是
