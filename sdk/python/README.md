@@ -345,6 +345,7 @@ print(Sandbox.list_v2())    # v2 E2B view: running and paused only
 | `CUBE_PROXY_NODE_IP` | remote | — | CubeProxy node IP, bypasses DNS for `*.cube.app` |
 | `CUBE_API_KEY` | | — | API key for auth-enabled deployments |
 | `CUBE_PROXY_PORT_HTTP` | | `80` | CubeProxy HTTP port |
+| `CUBE_PROXY_SCHEME` | | `http` | Data-plane scheme (`http` / `https`); defaults to `https` when `CUBE_PROXY_PORT_HTTP=443`, otherwise `http` |
 | `CUBE_SANDBOX_DOMAIN` | | `cube.app` | Sandbox domain suffix |
 | `CUBE_MCP_TEMPLATE_ID` | | `mcp-gateway` | Template tried first when `mcp` is set and no template is given; falls back to `CUBE_TEMPLATE_ID` if it does not exist |
 
@@ -480,6 +481,8 @@ info.get("state")      # "running"
 When running outside the CubeSandbox node, `*.cube.app` cannot be resolved by the OS DNS.
 Set `CUBE_PROXY_NODE_IP` to enable `IPOverrideTransport`: all data-plane connections are
 routed directly to that IP with the virtual `Host` header preserved for CubeProxy routing.
+When `CUBE_PROXY_SCHEME=https` (or `CUBE_PROXY_PORT_HTTP=443`), TLS SNI and certificate
+hostname verification are also pinned to the virtual sandbox host rather than the proxy IP.
 
 ```
 Without CUBE_PROXY_NODE_IP:

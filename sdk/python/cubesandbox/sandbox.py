@@ -19,6 +19,7 @@ from ._config import (
     SNAPSHOT_REQUEST_TIMEOUT_S,
     Config,
     _auth_headers,
+    _normalize_proxy_scheme,
 )
 from ._exceptions import ApiError, AuthenticationError, CubeSandboxError, SandboxNotFoundError, TemplateNotFoundError, VolumeNotFoundError
 from ._filesystem import Filesystem
@@ -218,6 +219,14 @@ class Sandbox:
         """
         return f"{port}-{self.sandbox_id}.{self.domain}"
 
+    def _data_url(self, port: int, path: str) -> str:
+        """Return the CubeProxy data-plane URL for a sandbox port and path."""
+        scheme = _normalize_proxy_scheme(
+            getattr(self._config, "proxy_scheme", None),
+            getattr(self._config, "proxy_port", 80),
+        )
+        return f"{scheme}://{self.get_host(port)}{path}"
+
     def get_exposed_port_endpoint(self, port: int) -> str:
         """Return the hostIP:hostPort endpoint of a template-declared exposed port.
 
@@ -253,7 +262,7 @@ class Sandbox:
 
         Send ``Authorization: Bearer <get_mcp_token()>`` with every request.
         """
-        return f"http://{self.get_host(MCP_PORT)}/mcp"
+        return self._data_url(MCP_PORT, "/mcp")
 
     def get_mcp_token(self) -> str | None:
         """Return the MCP gateway bearer token, or ``None`` if MCP is not enabled.
@@ -669,7 +678,7 @@ class Sandbox:
         if self._client is None:
             self._client = self._build_data_client()
 
-        url = f"http://{self.get_host(JUPYTER_PORT)}/execute"
+        url = self._data_url(JUPYTER_PORT, "/execute")
         payload = {
             "code": code,
             "language": language,
@@ -971,7 +980,7 @@ class Sandbox:
         # envd /health is unauthenticated, so no X-Access-Token is sent.
         try:
             resp = self._client.get(
-                f"http://{self.get_host(ENVD_PORT)}/health",
+                self._data_url(ENVD_PORT, "/health"),
                 timeout=timeout,
             )
         except httpx.TransportError:
