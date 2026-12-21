@@ -338,10 +338,9 @@ sequenceDiagram
     Note over Reaper,Child: VM is running again, child dumps in parallel
     Child->>Child: prctl(PR_SET_PDEATHSIG, SIGKILL)
     Child->>Child: close inherited fds
-    Child->>Child: full: pwrite() each guest region
-    Child->>Child: full: fsync the image
-    Child->>Child: pagemap_anon: scan pagemap bit 61, pwrite changed runs
-    Child->>Child: pagemap_anon: fsync the overlaid image
+    Child->>Child: open & size image (full: O_CREAT|O_TRUNC; overlay: extend if short)
+    Child->>Child: pwrite() each pre-computed ForkRegion
+    Child->>Child: fsync the image
     Child->>Child: _exit(0)
     Reaper->>Reaper: waitpid(pid)
     Reaper->>API: NotifyEvent::SnapshotComplete / SnapshotFail
@@ -355,19 +354,16 @@ implementation works around this by:
 
 1. Pausing the VM first, so vCPU threads are not actively touching
    guest memory or devices.
-2. Building a self-contained `VmForkPlan` (just primitive numbers and
-   host pointers) before `fork()`, then dropping every Rust mutex.
+2. Computing the exact list of `ForkRegion`s (every region for `Full`,
+   CoW anonymous pages for `Incremental`, `anon ∩ soft-dirty` for
+   `SoftDirty`) in the parent before `fork()` into a self-contained
+   `VmForkPlan`, then dropping every Rust mutex. For `SoftDirty`, the
+   parent re-arms tracking (`clear_refs(4)`) right after `fork()` returns
+   while vCPUs are still paused, and disarms if the dump fails or is
+   cancelled.
 3. In the child, **never** taking a Rust-level lock. The child path
-   is pure `libc` — `open`, `pread`, `pwrite`, `fsync`,
+   is pure `libc` — `open`, `fstat`, `ftruncate`, `pwrite`, `fsync`,
    `_exit`. No `println!`, no `log` crate, no allocator pressure.
-
-The incremental scan obeys the same rule. `AnonScanner` in
-`vmm/src/pagemap_anon.rs` issues only `open(2)` and `pread(2)` and
-scans into buffers the caller supplies, so it allocates nothing; the
-`VmForkPlan` carries the pagemap and page-flag scratch buffers, sized
-for the widest region and allocated before `fork()`. That is also why
-the inline path and the child share one implementation instead of
-having two that could drift apart.
 
 ### File descriptor hygiene
 

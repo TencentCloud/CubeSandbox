@@ -348,7 +348,7 @@ pub struct MemoryManager {
     /// snapshot cycle ended with a successful `clear_soft_dirty()`, so the
     /// pagemap bit-55 set this cycle reflects only writes that happened
     /// since then).
-    soft_dirty_armed: AtomicBool,
+    soft_dirty_armed: Arc<AtomicBool>,
     memory_zones: MemoryZones,
     log_dirty: bool, // Enable dirty logging for created RAM regions
     arch_mem_regions: Vec<ArchMemRegion>,
@@ -1333,7 +1333,7 @@ impl MemoryManager {
             user_provided_zones,
             snapshot_memory_ranges: MemoryRangeTable::default(),
             snapshot_cancel,
-            soft_dirty_armed: AtomicBool::new(false),
+            soft_dirty_armed: Arc::new(AtomicBool::new(false)),
             memory_zones,
             guest_ram_mappings: Vec::new(),
             acpi_address,
@@ -2246,13 +2246,16 @@ impl MemoryManager {
     /// mode are rejected: under `MAP_SHARED` the child would observe
     /// the parent's post-fork writes, corrupting the dump.
     ///
-    /// `snapshot_type` selects what the child writes, exactly as it does
-    /// on the inline path -- forking and incremental snapshots are
-    /// independent choices.  A [`SnapshotType::Incremental`] plan needs
-    /// an image to overlay, resolved the same way
-    /// [`MemorySnapshotFile::from_snapshot_url`] resolves it inline.
-    /// [`SnapshotType::SoftDirty`] is refused: it re-arms soft-dirty
-    /// tracking after the scan, which only the parent could do.
+    /// `snapshot_type` selects which ranges the parent computes before
+    /// `fork(2)`:
+    /// - [`SnapshotType::Full`] / [`SnapshotType::SparseFull`]: every
+    ///   guest RAM region, written into a freshly truncated image.
+    /// - [`SnapshotType::Incremental`]: CoW anonymous pages overlaid onto
+    ///   an existing base image.
+    /// - [`SnapshotType::SoftDirty`]: `anon ∩ soft-dirty` delta overlaid
+    ///   onto an existing base image when armed, or the full `pagemap_anon`
+    ///   set on the first (unarmed) cycle. Re-arming happens in the parent
+    ///   via [`rearm_soft_dirty`] right after `fork(2)` returns.
     pub fn prepare_fork_plan(
         &self,
         dst_dir: PathBuf,
@@ -2262,32 +2265,130 @@ impl MemoryManager {
         let memory_image = self.check_fork_snapshot(&dst_dir, snapshot_type, memory_vol_url)?;
 
         let guest_memory = self.guest_memory.memory();
-        let mut regions = Vec::with_capacity(self.snapshot_memory_ranges.regions().len());
-        let mut file_offset: u64 = 0;
+        let mut gpa_to_file_offset: Vec<(u64, u64, u64)> =
+            Vec::with_capacity(self.snapshot_memory_ranges.regions().len());
+        let mut total_size: u64 = 0;
         for range in self.snapshot_memory_ranges.regions() {
-            let region = guest_memory
-                .find_region(GuestAddress(range.gpa))
-                .ok_or_else(|| {
-                    MigratableError::MigrateSend(anyhow!(
-                        "VmFork: missing guest region for gpa {:x}",
-                        range.gpa
-                    ))
-                })?;
-            regions.push(ForkRegion {
-                gpa: range.gpa,
-                host_addr: region.as_ptr() as u64,
-                length: range.length,
-                file_offset,
-            });
-            file_offset += range.length;
+            gpa_to_file_offset.push((range.gpa, range.length, total_size));
+            total_size += range.length;
         }
+
+        let overlay = matches!(
+            snapshot_type,
+            SnapshotType::Incremental | SnapshotType::SoftDirty
+        );
+        let regions = if !overlay {
+            let mut regions = Vec::with_capacity(self.snapshot_memory_ranges.regions().len());
+            for &(gpa, length, file_offset) in &gpa_to_file_offset {
+                let host_addr = guest_memory
+                    .get_host_address(GuestAddress(gpa))
+                    .map_err(|_| {
+                        MigratableError::MigrateSend(anyhow!(
+                            "VmFork: missing guest region for gpa {:x}",
+                            gpa
+                        ))
+                    })? as u64;
+                regions.push(ForkRegion {
+                    gpa,
+                    host_addr,
+                    length,
+                    file_offset,
+                });
+            }
+            regions
+        } else if self.snapshot_memory_ranges.is_empty() {
+            Vec::new()
+        } else {
+            let filtered_ranges = match snapshot_type {
+                SnapshotType::SoftDirty if self.soft_dirty_armed.load(Ordering::Acquire) => {
+                    let (ranges, stats) = filter_memory_ranges_by_anon_and_soft_dirty(
+                        &guest_memory,
+                        &self.snapshot_memory_ranges,
+                    )
+                    .map_err(|e| {
+                        MigratableError::MigrateSend(anyhow!(
+                            "Failed to filter memory with anon ∩ soft-dirty: {}",
+                            e
+                        ))
+                    })?;
+                    info!(
+                        "VmFork soft-dirty snapshot (anon ∩ soft-dirty): total={} bytes ({} pages), \
+                         dirty={} bytes ({} pages), savings={:.1}%",
+                        stats.total_bytes,
+                        stats.total_pages,
+                        stats.saved_bytes,
+                        stats.dirty_pages,
+                        stats.savings_percentage()
+                    );
+                    ranges
+                }
+                SnapshotType::SoftDirty | SnapshotType::Incremental => {
+                    if snapshot_type == SnapshotType::SoftDirty {
+                        info!(
+                            "VmFork soft-dirty: tracker not yet armed, writing full anon-page \
+                             overlay and arming soft-dirty after fork"
+                        );
+                    }
+                    let (ranges, stats) = filter_memory_ranges_by_pagemap_anon(
+                        &guest_memory,
+                        &self.snapshot_memory_ranges,
+                    )
+                    .map_err(|e| {
+                        MigratableError::MigrateSend(anyhow!(
+                            "Failed to filter memory with pagemap_anon: {}",
+                            e
+                        ))
+                    })?;
+                    info!(
+                        "VmFork pagemap_anon snapshot: total={} bytes ({} pages), \
+                         anon={} bytes ({} pages), savings={:.1}%",
+                        stats.total_bytes,
+                        stats.total_pages,
+                        stats.saved_bytes,
+                        stats.anon_pages,
+                        stats.savings_percentage()
+                    );
+                    ranges
+                }
+                SnapshotType::Full | SnapshotType::SparseFull => unreachable!(),
+            };
+
+            let align = File::open(&memory_image)
+                .map(|f| snapshot_write_align(&f))
+                .unwrap_or(0);
+            let writes =
+                snapshot_file_writes(filtered_ranges.regions(), &gpa_to_file_offset, align)?;
+            let mut regions = Vec::with_capacity(writes.len());
+            for (range, file_offset) in writes {
+                let host_addr = guest_memory
+                    .get_host_address(GuestAddress(range.gpa))
+                    .map_err(|_| {
+                        MigratableError::MigrateSend(anyhow!(
+                            "VmFork: missing guest region for gpa {:x}",
+                            range.gpa
+                        ))
+                    })? as u64;
+                regions.push(ForkRegion {
+                    gpa: range.gpa,
+                    host_addr,
+                    length: range.length,
+                    file_offset,
+                });
+            }
+            regions
+        };
 
         Ok(VmForkPlan::new(
             regions,
-            snapshot_type,
+            total_size,
+            overlay,
             memory_image,
             self.snapshot_cancel.clone(),
         ))
+    }
+
+    pub fn soft_dirty_armed(&self) -> Arc<AtomicBool> {
+        self.soft_dirty_armed.clone()
     }
 
     /// The guest memory half of the fork-snapshot checks: everything
@@ -2304,11 +2405,6 @@ impl MemoryManager {
         snapshot_type: SnapshotType,
         memory_vol_url: Option<&str>,
     ) -> result::Result<PathBuf, MigratableError> {
-        if snapshot_type == SnapshotType::SoftDirty {
-            return Err(MigratableError::MigrateSend(anyhow!(
-                "VmFork snapshot does not support the soft-dirty snapshot type"
-            )));
-        }
         if self.shared || self.hugepages {
             return Err(MigratableError::MigrateSend(anyhow!(
                 "VmFork snapshot is unsupported when guest memory is shared or hugepage-backed"
@@ -2332,12 +2428,15 @@ impl MemoryManager {
             }
         }
 
-        let incremental = snapshot_type == SnapshotType::Incremental;
+        let overlay = matches!(
+            snapshot_type,
+            SnapshotType::Incremental | SnapshotType::SoftDirty
+        );
         let memory_image = match memory_vol_url {
             Some(url) => memory_blob_to_path(url)?,
             None => dst_dir.join(crate::vm_fork::FORK_MEMORY_FILENAME),
         };
-        if incremental && !memory_image.exists() {
+        if overlay && !memory_image.exists() {
             return Err(MigratableError::MigrateSend(anyhow!(
                 "A {snapshot_type} snapshot overlays an existing memory image, but none \
                  was found at {}",
@@ -2345,7 +2444,7 @@ impl MemoryManager {
             )));
         }
 
-        if !incremental {
+        if !overlay {
             self.check_image_not_guest_backing(&memory_image)?;
         }
 
@@ -2997,6 +3096,34 @@ impl MemoryManager {
             gpa,
             length
         )))
+    }
+}
+
+/// Arm or re-arm soft-dirty tracking in the parent right after `fork(2)`
+/// returns (while vCPUs are still paused).
+///
+/// Mirrors the probe/clear behaviour of `MemoryManager::send_soft_dirty_memory`:
+/// on the first cycle probes kernel support and arms tracking; on subsequent
+/// cycles clears PTE bit 55 and disarms if `clear_soft_dirty()` fails.
+pub fn rearm_soft_dirty(armed: &AtomicBool) {
+    if !armed.load(Ordering::Acquire) {
+        if probe_soft_dirty_support() {
+            armed.store(true, Ordering::Release);
+            info!("Soft-dirty: tracker armed for next snapshot cycle");
+        } else {
+            debug!(
+                "Soft-dirty: kernel does not support CONFIG_MEM_SOFT_DIRTY, \
+                 subsequent snapshots will keep using the anon-page path"
+            );
+        }
+    } else if let Err(e) = clear_soft_dirty() {
+        warn!(
+            "Soft-dirty: clear_soft_dirty() failed after fork ({}), \
+             disarming; the next snapshot will fall back to the full \
+             anon-page path and try to re-arm",
+            e
+        );
+        armed.store(false, Ordering::Release);
     }
 }
 

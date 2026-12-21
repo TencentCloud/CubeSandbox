@@ -10590,7 +10590,7 @@ mod vmm_instance {
             destination_url: format!("file://{snapshot_dir}"),
             ..Default::default()
         };
-        assert!(vmm.send_request(ApiRequest::VmSnapshot(Arc::new(snapshot_config))));
+        assert!(vmm.send_request(ApiRequest::VmSnapshot(Arc::new(snapshot_config), None)));
         let latest_events = [
             &MetaEvent {
                 event: "snapshotting".to_string(),
