@@ -217,7 +217,7 @@ the sandbox.
 | `Template not found` | Wrong template ID | Run `cubemastercli tpl list` |
 | `Connection refused` | CubeAPI not reachable | Check `E2B_API_URL` and port 3000 |
 | `update_network` returns 409 | Sandbox is paused or already gone | Resume it first; a paused sandbox has no live policy to update |
-| Update succeeded but a domain stopped resolving | Every domain was dropped from the policy, which also withdraws the implicit DNS-resolver allowance | Keep at least one domain target, or add the resolver IP to `allow_out` |
+| Update succeeded but a domain stopped resolving | Every domain was dropped from the policy, which also withdraws the implicit DNS-resolver allowance | Keep at least one domain target, or add the resolver IP to `allow_out`. A `/32` grant restores UDP/53; when `dns_learn_server_ip_check_enabled` is on, learning still needs a static `<resolver>:53:udp` `/56` row. See [network policy](../../docs/guide/network-policy.md#platform-global-egress-policy). |
 
 ## 8. Directory Structure
 

@@ -49,7 +49,7 @@ The three programs share state through pinned BPF maps under `/sys/fs/bpf/`. The
 | Port mappings | `remote_port_mapping`, `local_port_mapping` | Static NAT rules for services the sandbox exposes (see §7) |
 | Global policy | `global_deny_out` | Node-local global denylist, checked before sandbox rules (see §5) |
 | L3/L4 policy | `allow_out_v3`, `deny_out` | Per-sandbox CIDR allow/deny lists (see §5) |
-| L7 / domain policy | `dns_allow_v2`, `dns_query_track` | Per-sandbox domain rules and pending DNS query state (see §6) |
+| L7 / domain policy | `dns_allow_v2`, `dns_query_track`, `dns_learn_ipchk` | Per-sandbox domain rules, pending DNS query state, and the node-level DNS learning server IP check (see §6) |
 
 Entries in `allow_out_v3` carry an optional expiration, which lets DNS-learned rules share the map with statically configured ones.
 
@@ -77,8 +77,8 @@ graph LR
 2. The packet enters the TAP device and hits the `from_cube` TC ingress filter.
 3. `from_cube` checks the destination. If it is the sandbox gateway (`169.254.68.5`), the filter redirects the packet into `cube-dev` so the host stack can handle it.
 4. For all other destinations, `from_cube`:
-   - **Evaluates network policy** against the destination IP (see §5). Traffic that policy has marked for inspection by the L7 transparent proxy (CubeEgress) is redirected into `cube-dev` instead of being NATed directly; the host-side proxy picks it up from there.
-   - **Inspects DNS queries** on the way out, so that domain-based rules (see §6) can learn the resolved IPs when the response comes back.
+   - For UDP/53 from a sandbox with DNS learning enabled, **inspects the DNS query** first (see §6), then evaluates sandbox policy while creating the NAT session.
+   - For other traffic, **evaluates network policy** against the destination IP (see §5). Traffic that policy has marked for inspection by the L7 transparent proxy (CubeEgress) is redirected into `cube-dev` instead of being NATed directly; the host-side proxy picks it up from there.
    - **Creates or updates a NAT session** in `egress_sessions` and `ingress_sessions`.
    - **Performs SNAT**: replaces the sandbox source IP and port with an IP from the SNAT pool and a dynamically allocated port, updating L3 and L4 checksums.
    - **Redirects** the rewritten packet to the host NIC.
@@ -223,7 +223,7 @@ Domain rules are stored per sandbox in `dns_allow_v2`, an LPM trie keyed by reve
 - Exact match, for example `qq.com` -- matches only `qq.com`.
 - Wildcard prefix, for example `*.qq.com` -- matches subdomains such as `a.qq.com` but not the apex.
 
-When the sandbox sends a DNS query, `from_cube` extracts the queried name and looks it up in `dns_allow_v2`. If the name is allowed, the query id and source port are recorded in `dns_query_track`. When the response comes back, `from_world` matches it against `dns_query_track`. A learnable positive A reply is not forwarded to the sandbox: the kernel hands the frame to Cubelet, which inserts each resolved IP into the sandbox's `allow_out_v3` with an expiration derived from the DNS TTL and injects the frame onto the TAP. The DNS reaper sweeps expired entries in the same way the NAT session reaper sweeps stale connections.
+When the sandbox sends a DNS query, `from_cube` first checks sandbox DNS learning flags, a well-formed DNS payload, and `global_deny_out`. When `dns_learn_ipchk` requires a server IP check, the query enters the learning pipeline only if `allow_out_v3` has a static `/56` row (`key_prefixlen == 56`, `expires_at_ns == 0`) for `(resolver IP, 53, UDP)`. A `/56` LPM lookup can fall back to a broader `/48` or `/32` row; those hits do not authorize learning. If learning is allowed, `from_cube` extracts the queried name and looks it up in `dns_allow_v2`. If the name is allowed, the query id and source port are recorded in `dns_query_track`. When the response comes back, `from_world` matches it against `dns_query_track`. A learnable positive A reply is not forwarded to the sandbox: the kernel hands the frame to Cubelet, which inserts each resolved IP into the sandbox's `allow_out_v3` with an expiration derived from the DNS TTL and injects the frame onto the TAP. The DNS reaper sweeps expired entries in the same way the NAT session reaper sweeps stale connections.
 
 Cubelet is on this delivery path. While it is stopped, DNS for names that match a domain rule is blocked. Names that match no rule, and negative or truncated replies, are still forwarded by the datapath. Addresses already learned stay in the kernel map until their TTL expires.
 

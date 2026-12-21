@@ -399,7 +399,7 @@ More detail in the other docs in this directory:
 
 ## Next steps
 
-- **Verify [global egress policy](../network-policy.md#platform-global-egress-policy)**: Check that `deny_out` covers sandbox hosts and control-plane services but excludes required DNS and shared services. Set `deny_enabled: true` on a canary first. If new nodes require enforcement, verify `sudo cubevsmapdump --map global_deny_out` before allowing scheduling.
+- **Verify [global egress policy](../network-policy.md#platform-global-egress-policy)**: Check that `deny_out` covers sandbox hosts and control-plane services but excludes required DNS and shared services. Set `deny_enabled: true` on a canary first. If new nodes require enforcement, verify `sudo cubevsmapdump --map global_deny_out` before allowing scheduling. New nodes use packaged `dns_learn_server_ip_check_enabled: true`; see the same page for DNS learning semantics.
 - [Kubernetes Deployment Overview](./index.md)
 - [Architecture](./architecture.md)
 - [Upgrade](./upgrade.md)
