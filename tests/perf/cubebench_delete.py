@@ -42,6 +42,8 @@ def arguments(argv):
         parser.error("--levels must be distinct integers from 1 to --population")
     if not all(math.isfinite(t) and t > 0 for t in (args.confirm_timeout, args.poll_interval)):
         parser.error("--confirm-timeout and --poll-interval must be finite and positive")
+    if args.poll_interval >= args.confirm_timeout:
+        parser.error("--poll-interval must be less than --confirm-timeout")
     if not args.preview and not args.template:
         parser.error("provide --template or CUBE_TEMPLATE_ID")
     return args
@@ -278,18 +280,21 @@ def main(argv=None):
         for sig in previous:
             signal.signal(sig, request_stop)
         run(args, result, sdk, stop)
+    except KeyboardInterrupt:
+        result["error"] = result["error"] or "interrupted"
+        raise
     except Exception as exc:
         result["error"] = error_label(exc)
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
-    if stop.is_set() and not result["error"]:
-        result["error"] = "interrupted"
-    result["ok"] = not (result["error"] or result["cleanup_pending"])
-    if result["ok"]:
-        result["phase"] = "complete"
-    (output / "summary.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-    (output / "report.md").write_text(markdown(result), encoding="utf-8")
+        if stop.is_set() and not result["error"]:
+            result["error"] = "interrupted"
+        result["ok"] = not (result["error"] or result["cleanup_pending"])
+        if result["ok"]:
+            result["phase"] = "complete"
+        (output / "summary.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        (output / "report.md").write_text(markdown(result), encoding="utf-8")
     if not result["ok"]:
         print(f"Failed during {result['phase']}: {result['error'] or 'check cleanup'} (see {output})", file=sys.stderr)
         return 1

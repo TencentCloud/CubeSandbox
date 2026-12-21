@@ -98,10 +98,10 @@ class DeleteBenchTests(unittest.TestCase):
         module.start()
         self.addCleanup(module.stop)
 
-    def invoke(self, population, levels, *extra, confirm_timeout="2"):
+    def invoke(self, population, levels, *extra, rounds="1", confirm_timeout="2"):
         args = [
             "--population", str(population), "--levels", levels,
-            "--rounds", "1", "--create-workers", "2", "--template", "tpl",
+            "--rounds", rounds, "--create-workers", "2", "--template", "tpl",
             "--poll-interval", "0.01", "--confirm-timeout", confirm_timeout,
             "--output", str(self.output), *extra,
         ]
@@ -122,6 +122,34 @@ class DeleteBenchTests(unittest.TestCase):
         with patch.object(bench, "run", side_effect=interrupt):
             self.assertEqual(self.invoke(1, "1"), 1)
         self.assertEqual(self.summary()["error"], "interrupted")
+
+    def test_keyboard_interrupt_writes_partial_report(self):
+        def abort(args, result, sdk, stop):
+            result["batches"].append({
+                "round": 1, "population": 1, "concurrency": 1,
+                "requests": [{"sandbox_id": "owned-1", "latency_ms": 1.0,
+                              "absent_ms": 2.0, "error": None, "confirmation_error": None}],
+                "errors": 0, "ack_ms": 1.0, "absent_ms": 2.0,
+            })
+            raise KeyboardInterrupt
+
+        with patch.object(bench, "run", side_effect=abort):
+            with self.assertRaises(KeyboardInterrupt):
+                self.invoke(1, "1")
+        summary = self.summary()
+        self.assertFalse(summary["ok"])
+        self.assertEqual(summary["error"], "interrupted")
+        self.assertEqual(len(summary["batches"]), 1)
+        self.assertTrue((self.output / "report.md").is_file())
+
+    def test_multiple_rounds_refill_population_before_each_wave(self):
+        self.assertEqual(self.invoke(3, "1,2", rounds="2"), 0)
+        summary = self.summary()
+        self.assertTrue(summary["ok"])
+        self.assertEqual(self.cluster.populations, [3, 3, 3, 3])
+        self.assertEqual([b["round"] for b in summary["batches"]], [1, 1, 2, 2])
+        self.assertEqual([b["concurrency"] for b in summary["batches"]], [1, 2, 1, 2])
+        self.assertEqual(self.cluster.live, {"foreign"})
 
     def test_fixed_population_excludes_cleanup_from_samples(self):
         self.assertEqual(self.invoke(3, "1,2"), 0)
@@ -255,10 +283,18 @@ class DeleteBenchTests(unittest.TestCase):
         self.assertEqual(self.cluster.attempts, 0)
 
     def test_invalid_workloads_rejected_before_creation(self):
-        for population, levels in [(0, "1"), (2, "3"), (2, "0"), (2, "1,x")]:
-            with self.subTest(population=population, levels=levels):
+        cases = [
+            (0, "1", ()),
+            (2, "3", ()),
+            (2, "0", ()),
+            (2, "1,x", ()),
+            (2, "1", ("--poll-interval", "0.2", "--confirm-timeout", "0.2")),
+            (2, "1", ("--poll-interval", "0.3", "--confirm-timeout", "0.2")),
+        ]
+        for population, levels, extra in cases:
+            with self.subTest(population=population, levels=levels, extra=extra):
                 with self.assertRaises(SystemExit) as exc:
-                    self.invoke(population, levels)
+                    self.invoke(population, levels, *extra)
                 self.assertEqual(exc.exception.code, 2)
         self.assertEqual(self.cluster.attempts, 0)
 
