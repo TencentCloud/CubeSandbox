@@ -461,7 +461,7 @@ Set `persistence.storageClassName` (or a component-level
 `premium-rwo` on GKE, `managed-csi` on AKS, `local-path`, or `cube-cbs-wffc`
 via `values-tke.yaml`) if you need to pin PVCs. Empty falls back to the
 cluster's default StorageClass, which works out of the box for most
-self-hosted / EKS / GKE / AKS clusters. Use `hostPath` only for
+self-hosted / EKS / GKE / AKS clusters. For persistent data, use `hostPath` only for
 single-node throwaway environments; multi-control-node deployments must
 use PVCs or external MySQL / Redis / S3. `existingClaim` overrides both
 `storageClassName` and `hostPath`. Warehouse blobs live in S3 (chart MinIO
@@ -508,6 +508,42 @@ confirm the key is available before upgrading. Drain in-flight builds before
 restarting CubeTemplateCenter. For later rotations, coordinate a restart of
 both Deployments while builds are paused. Running containers keep the value
 they read at startup.
+
+### TemplateCenter build scratch on a local SSD
+
+TemplateCenter uses a 50 GiB generic ephemeral PVC per Pod by default.
+If your StorageClass uses network storage and the nodes have dedicated SSDs,
+you can put rootfs unpacking and ext4 creation on local disk while keeping
+the durable artifacts in S3. With the default S3 settings, use this override:
+
+```yaml
+controlPlane:
+  templateCenter:
+    scratch:
+      enabled: true
+      hostPath: /mnt/ssd/template-builds
+```
+
+Choose a dedicated, trusted path on the SSD. Use a clean absolute path
+other than `/`. The volume uses `DirectoryOrCreate`, so kubelet creates the
+base directory if it is missing. Verify that the SSD is mounted on every
+eligible node before scheduling TemplateCenter. Otherwise, kubelet may
+create the directory on the node's root filesystem and builds can fill it.
+
+Each Pod mounts its own `<hostPath>/<pod-uid>` subdirectory, including during
+rolling updates. The chart reserves `CUBE_TEMPLATE_CENTER_SCRATCH_POD_UID`
+for this purpose. Monitor free space and inodes across concurrent builds.
+The PVC settings `size`, `accessModes` and `storageClassName` do not apply.
+Host directories survive Pod deletion and uninstall. Remove abandoned
+directories only after confirming their Pods have terminated.
+
+With `controlPlane.master.persistence.enabled=false`, scratch covers
+`/data/CubeMaster/storage` and its default work directory `.work`. With master
+persistence enabled, the artifact mount stays in place and scratch mounts
+separately at `/var/tmp/cube-templatecenter-scratch`. Explicit work directory
+overrides still take precedence. Leave `hostPath` empty for the ephemeral PVC.
+Setting `scratch.enabled=false` ignores `hostPath` and uses the master storage
+settings (an `emptyDir` when master persistence is disabled).
 
 ### Tencent Cloud TKE preset
 

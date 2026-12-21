@@ -5,6 +5,7 @@
 {{- $s3Backed := ((.Values.controlPlane.artifactStore).s3Backed) | default false -}}
 {{- $scratch := .Values.controlPlane.templateCenter.scratch | default dict -}}
 {{- $scratchEnabled := $scratch.enabled | default false -}}
+{{- $scratchHostPath := and $scratchEnabled $scratch.hostPath -}}
 {{- $scratchCoversStore := and $scratchEnabled (not .Values.controlPlane.master.persistence.enabled) -}}
 {{- $hasCustomWorkDir := false -}}
 {{- range (concat $globalEnv $serviceEnv) -}}
@@ -151,6 +152,12 @@ spec:
             # wins.
             {{- include "cube.artifactStoreEnv" . | nindent 12 }}
             {{- include "cube.artifactS3Env" . | nindent 12 }}
+            {{- if $scratchHostPath }}
+            - name: CUBE_TEMPLATE_CENTER_SCRATCH_POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            {{- end }}
             {{- if and $scratchEnabled (not $hasCustomWorkDir) }}
             - name: CUBE_TEMPLATE_CENTER_ARTIFACT_WORK_DIR
               value: {{ ternary "/data/CubeMaster/storage/.work" "/var/tmp/cube-templatecenter-scratch" $scratchCoversStore | quote }}
@@ -228,16 +235,16 @@ spec:
               readOnly: true
             - name: cube-templatecenter-log
               mountPath: /data/log/CubeTemplateCenter
-            {{- if $scratchCoversStore }}
-            - name: cube-templatecenter-scratch
-              mountPath: /data/CubeMaster/storage
-            {{- else }}
+            {{- if not $scratchCoversStore }}
             - name: cube-master-storage
               mountPath: /data/CubeMaster/storage
+            {{- end }}
             {{- if $scratchEnabled }}
             - name: cube-templatecenter-scratch
-              mountPath: /var/tmp/cube-templatecenter-scratch
-            {{- end }}
+              mountPath: {{ ternary "/data/CubeMaster/storage" "/var/tmp/cube-templatecenter-scratch" $scratchCoversStore }}
+              {{- if $scratchHostPath }}
+              subPathExpr: $(CUBE_TEMPLATE_CENTER_SCRATCH_POD_UID)
+              {{- end }}
             {{- end }}
           {{- with .Values.controlPlane.templateCenter.resources }}
           resources:
@@ -275,7 +282,12 @@ spec:
           emptyDir: {}
           {{- end }}
         {{- end }}
-        {{- if $scratchEnabled }}
+        {{- if $scratchHostPath }}
+        - name: cube-templatecenter-scratch
+          hostPath:
+            path: {{ $scratchHostPath | quote }}
+            type: DirectoryOrCreate
+        {{- else if $scratchEnabled }}
         # Per-Pod generic ephemeral volume (created with the Pod, deleted when
         # the Pod terminates). Holds build scratch off the node root disk while
         # allowing multi-replica TC and RollingUpdate without RWO conflicts.
