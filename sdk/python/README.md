@@ -425,6 +425,12 @@ Mount a volume into a sandbox with `Sandbox.create(volume_mounts={path: vol})`. 
 | `.error` | `ExecutionError \| None` | Exception info if execution failed |
 | `.results` | `list[Result]` | All result events |
 
+`Execution.to_json()` returns a JSON string. Extra MIME formats in
+`Result.extra` (such as `application/vnd.plotly.v1+json`) appear alongside
+built-in formats in each result object, not under a nested `extra` key. If
+keys overlap, a built-in value other than `None` takes precedence. The
+`text` key always contains `Result.text`, even when it is `None` (JSON `null`).
+
 ### `SandboxInfo` object
 
 Returned by `sb.get_info()`. Exposes E2B-compatible `snake_case` attributes with

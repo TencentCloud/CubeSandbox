@@ -397,6 +397,11 @@ with Sandbox.create(config=cfg) as sb:
 | `.error` | `ExecutionError \| None` | 执行失败的异常信息 |
 | `.results` | `list[Result]` | 全部结果事件 |
 
+`Execution.to_json()` 返回 JSON 字符串。`Result.extra` 中的额外 MIME 格式
+（如 `application/vnd.plotly.v1+json`）与内置格式位于每个结果对象的同一层，
+不会放在嵌套的 `extra` 键下。键名冲突时，非 `None` 的内置值优先。
+`text` 始终取 `Result.text` 的值，即使它是 `None`（JSON 中的 `null`）。
+
 ## 示例
 
 | 脚本 | 说明 |

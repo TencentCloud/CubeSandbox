@@ -1602,6 +1602,32 @@ class TestExecutionModel:
         assert '"results"' in ex.to_json()
         assert '"text": "2"' in ex.to_json()
 
+    def test_execution_to_json_preserves_extra_formats(self):
+        extra = {"application/vnd.plotly.v1+json": {"data": []}, "audio/wav": ""}
+        result = Result(text="plot", extra=extra)
+        ex = Execution(results=[result, Result(text="plain")])
+
+        assert json.loads(ex.to_json())["results"] == [
+            {"text": "plot", **extra},
+            {"text": "plain"},
+        ]
+        assert result["audio/wav"] == ""
+
+    def test_execution_to_json_prefers_non_null_result_fields(self):
+        result = Result(html="", extra={"html": "fallback", "markdown": "extra", "text": "extra"})
+        ex = Execution(results=[result])
+
+        assert json.loads(ex.to_json())["results"] == [
+            {"html": "", "markdown": "extra", "text": None}
+        ]
+
+    def test_result_extra_keys_preserve_json_alias_and_skip_methods(self):
+        result = Result(json={"a": 1}, extra={"json_data": "other", "formats": "custom"})
+        assert result["json_data"] == result.json
+        assert result["formats"] == "custom"
+        with pytest.raises(AttributeError):
+            result["missing"]
+
     def test_logs_to_json_returns_json_string(self):
         logs = Logs(stdout=["a"], stderr=["b"])
         assert json.loads(logs.to_json()) == {"stdout": ["a"], "stderr": ["b"]}
