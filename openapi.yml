@@ -2531,6 +2531,13 @@ components:
           oneOf:
           - type: 'null'
           - $ref: '#/components/schemas/HashMap'
+        name:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Optional caller-specified stable routing name (issue #2005). Omitted
+            when the sandbox has none.
         network:
           oneOf:
           - type: 'null'
@@ -2734,6 +2741,14 @@ components:
           oneOf:
           - type: 'null'
           - $ref: '#/components/schemas/HashMap'
+        name:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Optional caller-specified stable routing name (issue #2005). Unique
+            among live sandboxes cluster-wide; resolves in CubeProxy host and path
+            routes, so URLs survive kill and recreate with the same name.
         network:
           oneOf:
           - type: 'null'
@@ -3139,6 +3154,13 @@ components:
           - 'null'
         envdVersion:
           type: string
+        name:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Optional caller-specified stable routing name (issue #2005). Omitted
+            when the sandbox has none.
         sandboxID:
           type: string
         templateID:
@@ -3244,6 +3266,13 @@ components:
           oneOf:
           - type: 'null'
           - $ref: '#/components/schemas/HashMap'
+        name:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Optional caller-specified stable routing name (issue #2005). Omitted
+            when the sandbox has none.
         network:
           oneOf:
           - type: 'null'

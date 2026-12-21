@@ -479,6 +479,12 @@ pub struct NewSandbox {
     #[serde(rename = "templateID")]
     pub template_id: String,
 
+    /// Optional caller-specified stable routing name (issue #2005). Unique
+    /// among live sandboxes cluster-wide; resolves in CubeProxy host and path
+    /// routes, so URLs survive kill and recreate with the same name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+
     /// Optional idle TTL in seconds. See docs/guide/lifecycle.md.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<i32>,
@@ -739,6 +745,11 @@ pub struct Sandbox {
     #[serde(rename = "sandboxID")]
     pub sandbox_id: String,
 
+    /// Optional caller-specified stable routing name (issue #2005). Omitted
+    /// when the sandbox has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
 
@@ -897,6 +908,10 @@ pub struct ListedSandbox {
     pub alias: Option<String>,
     #[serde(rename = "sandboxID")]
     pub sandbox_id: String,
+    /// Optional caller-specified stable routing name (issue #2005). Omitted
+    /// when the sandbox has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(rename = "clientID")]
     pub client_id: String,
     #[serde(rename = "startedAt")]
@@ -965,6 +980,10 @@ pub struct SandboxDetail {
     pub alias: Option<String>,
     #[serde(rename = "sandboxID")]
     pub sandbox_id: String,
+    /// Optional caller-specified stable routing name (issue #2005). Omitted
+    /// when the sandbox has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(rename = "clientID")]
     pub client_id: String,
     #[serde(rename = "startedAt")]
@@ -1498,6 +1517,7 @@ mod tests {
             template_id: "tpl-1".into(),
             alias: None,
             sandbox_id: "sb-1".into(),
+            name: None,
             client_id: "host-1".into(),
             started_at: ts(1_700_000_000),
             end_at,
@@ -1525,6 +1545,7 @@ mod tests {
             template_id: "tpl-1".into(),
             alias: None,
             sandbox_id: "sb-1".into(),
+            name: None,
             client_id: "host-1".into(),
             started_at: ts(1_700_000_000),
             end_at,

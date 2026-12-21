@@ -60,6 +60,39 @@ const MCP_GITHUB_PREFIX: &str = "github/";
 /// Matches CubeMaster's maxLogLimit / Cubelet's maxEventLimit.
 const MAX_SANDBOX_LOG_LIMIT: i32 = 2000;
 
+/// Validate and normalize the optional caller-specified stable routing name
+/// (issue #2005). Mirrors CubeMaster's sandbox.ValidateSandboxName so callers
+/// get a 400 before any node work starts: lowercase alphanumeric and hyphens,
+/// start alphanumeric, max 64 chars; no tpl-/snap- prefix and not a generated
+/// 32-hex sandbox id shape. Empty/whitespace means "not specified".
+fn normalize_optional_sandbox_name(name: Option<String>) -> AppResult<Option<String>> {
+    let Some(raw) = name else {
+        return Ok(None);
+    };
+    let name = raw.trim();
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let valid = name.len() <= 64
+        && !name.starts_with("tpl-")
+        && !name.starts_with("snap-")
+        && !(name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+        && name.bytes().enumerate().all(|(i, b)| {
+            if i == 0 {
+                b.is_ascii_lowercase() || b.is_ascii_digit()
+            } else {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'
+            }
+        });
+    if !valid {
+        return Err(AppError::BadRequest(
+            "name must match ^[a-z0-9][a-z0-9-]{0,63}$, not start with tpl-/snap-, and not be a 32-hex sandbox id"
+                .to_string(),
+        ));
+    }
+    Ok(Some(name.to_string()))
+}
+
 /// Environment variable names that may compromise sandbox isolation if injected
 /// at the runtime level (loader overrides, language runtime paths).
 const FORBIDDEN_ENV_NAMES: &[&str] = &[
@@ -363,6 +396,7 @@ impl SandboxService {
             template_id: d.template_id,
             alias,
             sandbox_id: d.sandbox_id,
+            name: d.name,
             client_id: d.host_id,
             started_at,
             end_at,
@@ -450,6 +484,7 @@ impl SandboxService {
     pub async fn create_sandbox(&self, body: NewSandbox) -> AppResult<Sandbox> {
         let NewSandbox {
             template_id,
+            name,
             timeout,
             lifecycle,
             auto_pause: flat_auto_pause,
@@ -470,6 +505,7 @@ impl SandboxService {
             rootfs_size,
             ..
         } = body;
+        let name = normalize_optional_sandbox_name(name)?;
         let rootfs_size = normalize_optional_rootfs_size(rootfs_size)?;
         let distribution_scope = normalize_optional_distribution_scope(distribution_scope)?;
         if let Some(env_vars) = env_vars.as_ref() {
@@ -571,6 +607,7 @@ impl SandboxService {
             // CubeMaster applies its server default; Some(0) → immediate
             // timeout; Some(n) → explicit TTL. No SDK/API-side default fill.
             timeout,
+            name: name.clone(),
             annotations,
             labels,
             create_time_env_vars: env_vars,
@@ -615,6 +652,7 @@ impl SandboxService {
             envd_version,
             resp.traffic_access_token,
             alias,
+            resp.name.or(name),
         ))
     }
 
@@ -711,6 +749,7 @@ impl SandboxService {
             envd_version,
             None,
             alias,
+            d.name,
         ))
     }
 
@@ -799,6 +838,7 @@ impl SandboxService {
             envd_version,
             None,
             alias,
+            d.name,
         ))
     }
 
@@ -863,6 +903,7 @@ impl SandboxService {
                         envd_version.clone(),
                         fb.traffic_access_token,
                         alias.clone(),
+                        None,
                     )),
                     error: None,
                 },
@@ -1114,10 +1155,12 @@ impl SandboxService {
         envd_version: String,
         traffic_access_token: Option<String>,
         alias: Option<String>,
+        name: Option<String>,
     ) -> Sandbox {
         Sandbox {
             template_id,
             sandbox_id,
+            name,
             alias,
             client_id,
             envd_version,
@@ -1753,6 +1796,7 @@ pub(crate) fn from_cubemaster_info(s: SandboxInfo) -> crate::models::ListedSandb
         template_id,
         alias,
         sandbox_id: s.sandbox_id,
+        name: non_empty(s.name),
         client_id: s.host_id,
         started_at,
         end_at: s.end_at,
@@ -2734,6 +2778,7 @@ mod tests {
     fn probe_sandbox() -> NewSandbox {
         NewSandbox {
             template_id: "tpl-1".to_string(),
+            name: None,
             timeout: Some(30),
             lifecycle: None,
             auto_pause: None,
@@ -5512,6 +5557,7 @@ mod tests {
     fn listed_sandbox_preserves_resources_from_cubemaster_list() {
         let listed = from_cubemaster_info(SandboxInfo {
             sandbox_id: "sb-1".to_string(),
+            name: "svc-name".to_string(),
             host_id: "host-1".to_string(),
             status: "running".to_string(),
             started_at: None,
@@ -5540,6 +5586,7 @@ mod tests {
         assert_eq!(listed.cpu_milli, None);
         assert_eq!(listed.memory_mb, 2048);
         assert_eq!(listed.template_id, "tpl-1");
+        assert_eq!(listed.name.as_deref(), Some("svc-name"));
     }
 
     #[test]
@@ -5572,6 +5619,7 @@ mod tests {
         );
         let listed = from_cubemaster_info(SandboxInfo {
             sandbox_id: "sb-alias".to_string(),
+            name: String::new(),
             host_id: "host-1".to_string(),
             status: "running".to_string(),
             started_at: None,
@@ -5603,6 +5651,7 @@ mod tests {
     fn listed_sandbox_prefers_exact_resource_units_from_cubemaster() {
         let listed = from_cubemaster_info(SandboxInfo {
             sandbox_id: "sb-small".to_string(),
+            name: String::new(),
             host_id: "host-1".to_string(),
             status: "running".to_string(),
             started_at: None,
@@ -5723,6 +5772,7 @@ mod tests {
             request_id: "req-1".to_string(),
             instance_type: "cubebox".to_string(),
             timeout: Some(60),
+            name: None,
             annotations: HashMap::new(),
             labels: None,
             create_time_env_vars: None,
@@ -5850,6 +5900,7 @@ mod tests {
             request_id: "req-1".to_string(),
             instance_type: "cubebox".to_string(),
             timeout: None,
+            name: None,
             annotations: HashMap::new(),
             labels: None,
             create_time_env_vars: None,
@@ -6070,6 +6121,7 @@ mod tests {
         let sandbox = service
             .create_sandbox(NewSandbox {
                 template_id: "tpl-1".to_string(),
+                name: None,
                 timeout: Some(30),
                 lifecycle: None,
                 auto_pause: Some(true),
@@ -6109,6 +6161,98 @@ mod tests {
             create_body.get("auto_resume"),
             Some(&serde_json::Value::Bool(true)),
             "flat autoResume must reach CubeMaster, got: {create_body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_sandbox_rejects_invalid_name_before_calling_cubemaster() {
+        let service = SandboxService::new(
+            CubeMasterClient::new("http://127.0.0.1:9".to_string(), reqwest::Client::new()),
+            "cubebox".to_string(),
+            "cube.app".to_string(),
+        );
+        let bad_names = [
+            "My_App".to_string(),
+            "my app".to_string(),
+            "tpl-custom".to_string(),
+            "snap-custom".to_string(),
+            "a".repeat(65),
+            "ab".repeat(16),
+        ];
+        for bad in bad_names {
+            let mut body = probe_sandbox();
+            body.name = Some(bad.clone());
+            let err = service
+                .create_sandbox(body)
+                .await
+                .expect_err("invalid name must be rejected");
+            assert_bad_request(err, "name must match");
+        }
+    }
+
+    #[tokio::test]
+    async fn create_sandbox_forwards_name_and_echoes_it() {
+        #[derive(Clone, Default)]
+        struct Capture {
+            create_body: Arc<Mutex<Option<Value>>>,
+        }
+
+        async fn create_handler(
+            State(capture): State<Capture>,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            *capture.create_body.lock().await = Some(body);
+            Json(serde_json::json!({
+                "requestID": "req-1",
+                "sandbox_id": "sb-named",
+                "name": "code-interpreter",
+                "ret": { "ret_code": 0, "ret_msg": "ok" }
+            }))
+        }
+
+        async fn spawn_server(app: Router) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listener should bind");
+            let addr = listener.local_addr().expect("listener addr");
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.expect("server should run");
+            });
+            format!("http://{}", addr)
+        }
+
+        let capture = Capture::default();
+        let cubemaster_url = spawn_server(
+            Router::new()
+                .route("/cube/sandbox", post(create_handler))
+                .with_state(capture.clone()),
+        )
+        .await;
+
+        let service = SandboxService::new(
+            CubeMasterClient::new(cubemaster_url, reqwest::Client::new()),
+            "cubebox".to_string(),
+            "cube.app".to_string(),
+        );
+        let mut body = probe_sandbox();
+        body.name = Some("  code-interpreter  ".to_string());
+
+        let sandbox = service
+            .create_sandbox(body)
+            .await
+            .expect("named create should succeed");
+        assert_eq!(sandbox.name.as_deref(), Some("code-interpreter"));
+
+        let create_body = capture
+            .create_body
+            .lock()
+            .await
+            .clone()
+            .expect("create body");
+        assert_eq!(
+            create_body.get("name"),
+            Some(&serde_json::Value::from("code-interpreter")),
+            "trimmed name must reach CubeMaster, got: {create_body}"
         );
     }
 
@@ -6163,6 +6307,7 @@ mod tests {
         let sandbox = service
             .create_sandbox(NewSandbox {
                 template_id: "tpl-1".to_string(),
+                name: None,
                 timeout: Some(15),
                 lifecycle: None,
                 auto_pause: None,
@@ -6247,6 +6392,7 @@ mod tests {
         let sandbox = service
             .create_sandbox(NewSandbox {
                 template_id: "tpl-1".to_string(),
+                name: None,
                 timeout: Some(15),
                 lifecycle: None,
                 auto_pause: None,
@@ -6323,6 +6469,7 @@ mod tests {
         service
             .create_sandbox(NewSandbox {
                 template_id: "tpl-1".to_string(),
+                name: None,
                 timeout: Some(15),
                 lifecycle: None,
                 auto_pause: None,
@@ -7777,6 +7924,7 @@ mod tests {
     fn from_cubemaster_info_filters_pause_metadata_by_state() {
         let base = |status: &str| crate::cubemaster::SandboxInfo {
             sandbox_id: "sb-list".to_string(),
+            name: String::new(),
             host_id: "node-1".to_string(),
             status: status.to_string(),
             started_at: None,
