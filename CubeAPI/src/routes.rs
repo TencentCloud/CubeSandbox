@@ -462,6 +462,7 @@ mod tests {
             };
             match id.as_str() {
                 "snap-busy" => rejection(130409, "snapshot snap-busy is already deleting"),
+                "snap-unavailable" => rejection(130503, "snapshot store unavailable"),
                 "snap-missing" => rejection(130404, "snapshot not found"),
                 "snap-failed" => rejection(130593, "context deadline exceeded"),
                 "snap-http-error" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -613,21 +614,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshot_only_delete_maps_active_operation_to_conflict() {
+    async fn delete_by_snap_id_preserves_conflict_with_or_without_snapshot_only() {
+        for snapshot_only in [false, true] {
+            let (server, calls) = delete_routing_server(vec![], false).await;
+            let mut request = server.delete("/templates/snap-busy");
+            if snapshot_only {
+                request = request.add_query_param("snapshot_only", "true");
+            }
+            let resp = request.await;
+
+            assert_eq!(*calls.lock().unwrap(), vec!["delete_snapshot:snap-busy"]);
+            assert_eq!(resp.status_code(), StatusCode::CONFLICT, "{}", resp.text());
+            let error: crate::models::ApiError = resp.json();
+            assert_eq!(error.code, 409);
+            assert_eq!(error.message, "snapshot snap-busy is already deleting");
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_only_delete_maps_master_unavailable_to_retryable_503() {
         let (server, calls) = delete_routing_server(vec![], false).await;
         let resp = server
-            .delete("/templates/snap-busy")
+            .delete("/templates/snap-unavailable")
             .add_query_param("snapshot_only", "true")
             .await;
 
-        assert_eq!(*calls.lock().unwrap(), vec!["delete_snapshot:snap-busy"]);
-        assert_eq!(resp.status_code(), StatusCode::CONFLICT, "{}", resp.text());
-        let error: crate::models::ApiError = resp.json();
-        assert_eq!(error.code, 409);
         assert_eq!(
-            error.message,
-            "snapshot snap-busy cannot be deleted (active operation in progress)"
+            *calls.lock().unwrap(),
+            vec!["delete_snapshot:snap-unavailable"]
         );
+        assert_eq!(resp.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.header(RETRY_AFTER), "1");
+        let error: crate::models::ApiError = resp.json();
+        assert_eq!(error.code, 503);
+        assert_eq!(error.message, "snapshot store unavailable");
     }
 
     #[tokio::test]

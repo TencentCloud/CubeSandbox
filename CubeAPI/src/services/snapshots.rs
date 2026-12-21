@@ -312,12 +312,22 @@ fn map_snapshot_create_error(e: crate::cubemaster::CubeMasterError, sandbox_id: 
 
 fn map_snapshot_delete_error(e: CubeMasterError, snapshot_id: &str) -> AppError {
     if e.is_not_found() {
-        snapshot_not_found(snapshot_id)
-    } else if e.is_conflict() {
-        snapshot_delete_conflict(snapshot_id)
-    } else {
-        internal_error(e)
+        return snapshot_not_found(snapshot_id);
     }
+    if let Some(err) = stable_rejection(&e) {
+        return err;
+    }
+    if let CubeMasterError::Api {
+        ret_code: 130409,
+        ret_msg,
+    } = e
+    {
+        if ret_msg.trim().is_empty() {
+            return snapshot_delete_conflict(snapshot_id);
+        }
+        return AppError::Conflict(ret_msg);
+    }
+    map_master_rejection(e)
 }
 
 fn map_rollback_error(
@@ -668,6 +678,42 @@ mod tests {
             AppError::Conflict(message) => assert!(message.contains("in progress"), "{message}"),
             other => panic!("expected Conflict, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn delete_only_maps_identified_client_errors_to_bad_request() {
+        let reason = "snapshot_mode_invalid: unsupported mode";
+        assert!(matches!(
+            map_snapshot_delete_error(master_api(130400, reason), "snap-1"),
+            AppError::BadRequest(message) if message == reason
+        ));
+        assert!(matches!(
+            map_snapshot_delete_error(master_api(130400, "database is locked"), "snap-1"),
+            AppError::Internal(_)
+        ));
+    }
+
+    #[test]
+    fn delete_preserves_not_found_and_deserialization_errors() {
+        assert!(matches!(
+            map_snapshot_delete_error(master_api(130404, "missing"), "snap-1"),
+            AppError::NotFound(message) if message == "snapshot snap-1 not found"
+        ));
+        assert!(matches!(
+            map_snapshot_delete_error(
+                CubeMasterError::Deserialize("invalid JSON".into()),
+                "snap-1"
+            ),
+            AppError::Internal(_)
+        ));
+    }
+
+    #[test]
+    fn delete_falls_back_to_a_snapshot_conflict_when_master_sends_a_blank_message() {
+        assert!(matches!(
+            map_snapshot_delete_error(master_api(130409, "  "), "snap-1"),
+            AppError::Conflict(message) if message.contains("snap-1")
+        ));
     }
 
     #[test]

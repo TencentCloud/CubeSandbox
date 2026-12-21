@@ -264,9 +264,13 @@ pub struct DeleteTemplateQuery {
     ),
     responses(
         (status = 204, description = "Template or snapshot deleted; data on nodes unreachable past the 15-minute grace period is cleaned in the background once they return"),
+        (status = 400, description = "Invalid snapshot deletion request", body = ApiError),
         (status = 404, description = "Template or snapshot not found", body = ApiError),
         (status = 409, description = "A snapshot operation is in progress or the name matches multiple snapshots or both a snapshot and a template alias", body = ApiError),
-        (status = 500, description = "Unexpected backend error", body = ApiError)
+        (status = 500, description = "Unexpected backend error", body = ApiError),
+        (status = 503, description = "The control plane is temporarily unavailable for snapshot deletion", body = ApiError,
+            headers(("Retry-After" = u64, description = "Seconds to wait before retrying"))
+        )
     )
 )]
 pub async fn delete_template(
