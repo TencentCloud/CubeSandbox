@@ -25,6 +25,12 @@ type SandboxSpec struct {
 	RequestJSON  string `json:"request_json" gorm:"column:request_json"`
 	Backend      string `json:"backend" gorm:"column:backend"`
 	Backfilled   bool   `json:"backfilled" gorm:"column:backfilled"`
+	// Name is the optional caller-specified stable routing name (issue #2005).
+	// NULL = caller did not request a name. Uniqueness for live rows is
+	// enforced by the name_key generated column + uk_sandbox_spec_name index
+	// (owned by pkgs/cubedb/migrate); gorm must not manage that column.
+	Name    *string `json:"name,omitempty" gorm:"column:name"`
+	NameKey *string `json:"-" gorm:"->;column:name_key"`
 }
 
 func (SandboxSpec) TableName() string {

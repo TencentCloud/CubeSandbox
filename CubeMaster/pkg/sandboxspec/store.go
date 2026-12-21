@@ -41,6 +41,9 @@ var (
 	ErrSandboxSpecNotFound = errors.New("sandbox spec not found")
 	// ErrSandboxSpecStoreNotReady is returned when Init has not been called.
 	ErrSandboxSpecStoreNotReady = errors.New("sandbox spec store is not initialized")
+	// ErrSandboxNameInUse reports that the requested stable routing name is
+	// held by a live sandbox. Wrapped errors carry the owner sandbox_id.
+	ErrSandboxNameInUse = errors.New("sandbox name already in use")
 )
 
 var (
@@ -142,29 +145,91 @@ func doPut(ctx context.Context, sandboxID string, req *sandboxtypes.CreateCubeSa
 		Backend:      backend,
 		Backfilled:   opts.Backfilled,
 	}
-	// Single-roundtrip UPSERT keyed on the unique sandbox_id index so the
-	// hot create-success path doesn't pay for a SELECT+INSERT/UPDATE pair.
-	// gorm.Model's auto-managed id/created_at/updated_at columns are
-	// intentionally omitted from DoUpdates so:
-	//   - id is preserved on conflict (UNIQUE-key-only conflict path),
-	//   - created_at is preserved on conflict (only set on first insert),
-	//   - updated_at is automatically refreshed by gorm via UpdateTime hook.
-	return client.WithContext(ctx).Table(constants.SandboxSpecTableName).
-		Clauses(clause.OnConflict{
-			Columns: []clause.Column{{Name: "sandbox_id"}},
-			DoUpdates: clause.AssignmentColumns([]string{
-				"template_id",
-				"instance_type",
-				"network_type",
-				"host_id",
-				"host_ip",
-				"request_json",
-				"backend",
-				"backfilled",
-				"updated_at",
-			}),
-		}).
-		Create(rec).Error
+	// Optional stable routing name (issue #2005). Empty means "not specified"
+	// and is stored as NULL so the name_key generated column (and its unique
+	// index) never sees empty-string collisions across unnamed sandboxes.
+	if name := strings.TrimSpace(canonical.Name); name != "" {
+		rec.Name = &name
+	}
+	// Dialect-safe write: plain INSERT first (one roundtrip on the hot create
+	// path), falling back to a targeted UPDATE keyed on sandbox_id when that
+	// id already exists. We deliberately avoid GORM's OnConflict here: MySQL
+	// ignores Columns and emits INSERT ... ON DUPLICATE KEY UPDATE, which
+	// fires on ANY unique-key violation - including uk_sandbox_spec_name - and
+	// would silently overwrite the existing owner's row instead of surfacing
+	// the name conflict as a duplicate-key error.
+	//
+	// gorm.Model's auto-managed id/created_at columns are never updated:
+	//   - id is preserved on the update path (WHERE sandbox_id = ?),
+	//   - created_at is preserved (only set on the initial insert).
+	newSession := func() *gorm.DB {
+		return client.WithContext(ctx).Table(constants.SandboxSpecTableName)
+	}
+	err = newSession().Create(rec).Error
+	if err == nil {
+		return nil
+	}
+	if isSandboxNameUniqueViolation(err) {
+		return fmt.Errorf("%w: %v", ErrSandboxNameInUse, err)
+	}
+	if !isDuplicateKeyViolation(err) {
+		return err
+	}
+	res := newSession().Where("sandbox_id = ?", sandboxID).Updates(map[string]any{
+		"template_id":   rec.TemplateID,
+		"instance_type": rec.InstanceType,
+		"network_type":  rec.NetworkType,
+		"host_id":       rec.HostID,
+		"host_ip":       rec.HostIP,
+		"request_json":  rec.RequestJSON,
+		"backend":       rec.Backend,
+		"backfilled":    rec.Backfilled,
+		"name":          rec.Name,
+		"updated_at":    time.Now(),
+	})
+	if res.Error != nil {
+		if isSandboxNameUniqueViolation(res.Error) {
+			return fmt.Errorf("%w: %v", ErrSandboxNameInUse, res.Error)
+		}
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		// MySQL reports 0 when the row exists and the values are unchanged;
+		// distinguish that from the row disappearing between INSERT and UPDATE.
+		var count int64
+		if err := newSession().Where("sandbox_id = ?", sandboxID).Count(&count).Error; err != nil {
+			return err
+		}
+		if count == 0 {
+			err = newSession().Create(rec).Error
+			if err != nil && isSandboxNameUniqueViolation(err) {
+				return fmt.Errorf("%w: %v", ErrSandboxNameInUse, err)
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+// isDuplicateKeyViolation reports whether err is a unique/duplicate key
+// violation from any supported dialect (MySQL, PostgreSQL, SQLite).
+func isDuplicateKeyViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "duplicate") || strings.Contains(msg, "unique")
+}
+
+func isSandboxNameUniqueViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	if !strings.Contains(msg, "duplicate") && !strings.Contains(msg, "unique") && !strings.Contains(msg, "constraint") {
+		return false
+	}
+	return strings.Contains(msg, "uk_sandbox_spec_name") || strings.Contains(msg, "name_key")
 }
 
 // persistFailureReason classifies a Put error into a low-cardinality metric
@@ -389,6 +454,34 @@ func GetAnnotations(ctx context.Context, sandboxID string) (map[string]string, e
 		out[key] = value
 	}
 	return out, nil
+}
+
+// GetByName returns the live spec holding the given stable routing name
+// (issue #2005), or ErrSandboxSpecNotFound when the name is free. GORM's
+// soft-delete scoping hides tombstones automatically, so a destroyed
+// sandbox's name reads as available here even before the tombstone purge
+// runs; concurrent creates are still serialized by the name_key unique
+// index at write time.
+func GetByName(ctx context.Context, name string) (*models.SandboxSpec, error) {
+	client := getDB()
+	if client == nil {
+		return nil, ErrSandboxSpecStoreNotReady
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, errors.New("sandboxspec.GetByName: name is required")
+	}
+	var rec models.SandboxSpec
+	err := client.WithContext(ctx).Table(constants.SandboxSpecTableName).
+		Where("name = ?", name).
+		First(&rec).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrSandboxSpecNotFound
+		}
+		return nil, err
+	}
+	return &rec, nil
 }
 
 // Delete removes the spec record for sandboxID. Missing records are a no-op.

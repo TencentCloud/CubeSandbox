@@ -5,6 +5,7 @@ package localcache
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/rediskey"
 	proxytypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 )
 
@@ -225,5 +227,134 @@ func TestSandboxProxyMapHostIDRoundTripAndLiveResolution(t *testing.T) {
 	}
 	if got2.HostIP != "10.4.0.77" {
 		t.Fatalf("HostIP=%q after rewrite, want 10.4.0.77", got2.HostIP)
+	}
+}
+
+// TestSandboxNamePointerLifecycle covers the stable-routing-name pointer
+// (issue #2005): written with the route hash, first owner wins, a rebuild
+// replay of the same sandbox re-runs cleanly, and teardown deletes the
+// pointer only while it still names the deleting sandbox.
+func TestSandboxNamePointerLifecycle(t *testing.T) {
+	mr := ensureTestMiniredis(t)
+	cache := &local{}
+
+	nameKey := rediskey.SandboxName("code-interpreter")
+
+	// First create wins the pointer and the route hash carries Name.
+	firstKey := rediskey.SandboxProxy("sb-first")
+	if err := cache.setByPassProsyToRedis(context.Background(), firstKey,
+		&proxytypes.SandboxProxyMap{HostIP: "10.0.0.1", SandboxID: "sb-first", Name: "code-interpreter"}); err != nil {
+		t.Fatalf("setByPassProsyToRedis failed: %v", err)
+	}
+	got, _ := mr.Get(nameKey)
+	if got != "sb-first" {
+		t.Fatalf("name pointer = %q, want sb-first", got)
+	}
+	route, ok := GetSandboxProxyMap(context.Background(), "sb-first")
+	if !ok || route == nil || route.Name != "code-interpreter" {
+		t.Fatalf("GetSandboxProxyMap().Name = %+v, want code-interpreter", route)
+	}
+
+	// A rebuild replay of the same sandbox tolerates its own pointer (NX lost,
+	// owner matches).
+	if err := cache.setByPassProsyToRedis(context.Background(), firstKey,
+		&proxytypes.SandboxProxyMap{HostIP: "10.0.0.2", SandboxID: "sb-first", Name: "code-interpreter"}); err != nil {
+		t.Fatalf("rebuild replay must tolerate its own pointer: %v", err)
+	}
+
+	// A different sandbox losing the race surfaces a conflict, and the
+	// pointer still names the first owner.
+	err := cache.setByPassProsyToRedis(context.Background(), rediskey.SandboxProxy("sb-second"),
+		&proxytypes.SandboxProxyMap{HostIP: "10.0.0.3", SandboxID: "sb-second", Name: "code-interpreter"})
+	if !errors.Is(err, ErrSandboxNameInUse) {
+		t.Fatalf("a second sandbox claiming a held name must fail with ErrSandboxNameInUse, got %v", err)
+	}
+	got, _ = mr.Get(nameKey)
+	if got != "sb-first" {
+		t.Fatalf("name pointer = %q after conflict, want sb-first", got)
+	}
+
+	// Teardown with a mismatched id must NOT delete the new owner's pointer.
+	if err := DelSandboxNameIfOwner(context.Background(), "code-interpreter", "sb-old"); err != nil {
+		t.Fatalf("DelSandboxNameIfOwner failed: %v", err)
+	}
+	got, _ = mr.Get(nameKey)
+	if got != "sb-first" {
+		t.Fatalf("kill+recreate race guard failed: pointer = %q, want sb-first kept", got)
+	}
+
+	// Teardown from the owner deletes the pointer.
+	if err := DelSandboxNameIfOwner(context.Background(), "code-interpreter", "sb-first"); err != nil {
+		t.Fatalf("DelSandboxNameIfOwner failed: %v", err)
+	}
+	got, _ = mr.Get(nameKey)
+	if got != "" {
+		t.Fatalf("pointer = %q, want deleted by its owner", got)
+	}
+	_ = mr
+}
+
+// TestDeleteSandboxProxyMapReleasesNamePointer covers the destroy path: the
+// route hash carries Name, so teardown deletes the name pointer and a same-name
+// recreate succeeds.
+func TestDeleteSandboxProxyMapReleasesNamePointer(t *testing.T) {
+	mr := ensureTestMiniredis(t)
+	cache := &local{}
+	ctx := context.Background()
+	nameKey := rediskey.SandboxName("reuse-me")
+
+	if err := cache.setByPassProsyToRedis(ctx, rediskey.SandboxProxy("sb-old"), &proxytypes.SandboxProxyMap{
+		HostIP: "10.0.0.1", SandboxID: "sb-old", Name: "reuse-me",
+	}); err != nil {
+		t.Fatalf("seed route: %v", err)
+	}
+	if err := DeleteSandboxProxyMap(ctx, "sb-old"); err != nil {
+		t.Fatalf("DeleteSandboxProxyMap: %v", err)
+	}
+	if got, _ := mr.Get(nameKey); got != "" {
+		t.Fatalf("name pointer after destroy = %q, want empty", got)
+	}
+	if err := cache.setByPassProsyToRedis(ctx, rediskey.SandboxProxy("sb-new"), &proxytypes.SandboxProxyMap{
+		HostIP: "10.0.0.2", SandboxID: "sb-new", Name: "reuse-me",
+	}); err != nil {
+		t.Fatalf("same-name recreate should succeed, got: %v", err)
+	}
+}
+
+// TestStaleSandboxNamePointerIsReclaimed covers the recovery path for a pointer
+// left behind by an older build: when the old owner has no route hash, a new
+// create may reclaim the name with compare-and-swap.
+func TestStaleSandboxNamePointerIsReclaimed(t *testing.T) {
+	mr := ensureTestMiniredis(t)
+	cache := &local{}
+	ctx := context.Background()
+
+	nameKey := rediskey.SandboxName("reclaim-name")
+	if err := mr.Set(nameKey, "dead0000dead0000dead0000dead0000"); err != nil {
+		t.Fatalf("seed stale pointer: %v", err)
+	}
+	if err := cache.setByPassProsyToRedis(ctx, rediskey.SandboxProxy("sb-new"), &proxytypes.SandboxProxyMap{
+		HostIP: "10.0.0.9", SandboxID: "sb-new", Name: "reclaim-name",
+	}); err != nil {
+		t.Fatalf("stale pointer should be reclaimed, got: %v", err)
+	}
+	if got, _ := mr.Get(nameKey); got != "sb-new" {
+		t.Fatalf("name pointer = %q, want sb-new", got)
+	}
+}
+
+// TestSandboxNamePointerSurvivesTTLlessRestart pins the no-TTL decision: the
+// pointer key must not carry an expiry (a live sandbox's name routing would
+// otherwise be cut off with no wake path to recover it).
+func TestSandboxNamePointerSurvivesTTLlessRestart(t *testing.T) {
+	mr := ensureTestMiniredis(t)
+	cache := &local{}
+
+	if err := cache.setByPassProsyToRedis(context.Background(), "test:proxy:named",
+		&proxytypes.SandboxProxyMap{HostIP: "10.0.0.1", SandboxID: "sb-named", Name: "persistent-name"}); err != nil {
+		t.Fatalf("setByPassProsyToRedis failed: %v", err)
+	}
+	if mr.TTL(rediskey.SandboxName("persistent-name")) != 0 {
+		t.Fatal("the name pointer must not carry a TTL; stale pointers are safe (they name a dead sandbox and resolve to 502)")
 	}
 }

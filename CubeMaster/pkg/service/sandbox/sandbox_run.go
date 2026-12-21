@@ -33,6 +33,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/hostcompat"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler/affinity"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler/selctx"
@@ -614,6 +615,11 @@ func (c *createSandboxContext) dealSuccResult() {
 		c.masterRsp.SandboxIP = c.cubeletRsp.GetSandboxIP()
 		c.masterRsp.HostIP = c.selectHost.HostIP()
 		c.masterRsp.HostID = c.selectHost.ID()
+		// Echo the optional stable routing name (issue #2005) so callers can
+		// capture their URL-stable handle without a follow-up GET.
+		if origReq := createOriginRequestFromContext(c.ctx); origReq != nil {
+			c.masterRsp.Name = strings.TrimSpace(origReq.Name)
+		}
 		if c.cubeletRsp.GetExtInfo() != nil {
 			if v, ok := c.cubeletRsp.GetExtInfo()[constants.CubeExtQueueKey]; ok {
 				c.masterRsp.ExtInfo[constants.CubeExtQueueKey] = string(v)
@@ -657,6 +663,10 @@ func (c *createSandboxContext) dealSuccResult() {
 			return err
 		})
 		if err := g.Wait(); err != nil {
+			if errors.Is(err, sandboxspec.ErrSandboxNameInUse) || errors.Is(err, localcache.ErrSandboxNameInUse) {
+				c.setMasterRsp(int(errorcode.ErrorCode_Conflict), fmt.Sprintf("sandbox name conflict: %v", err))
+				return
+			}
 			c.setMasterRsp(int(errorcode.ErrorCode_DBError), fmt.Sprintf("persist sandbox metadata: %v", err))
 			return
 		}
@@ -685,7 +695,7 @@ func (c *createSandboxContext) persistSandboxSpec() error {
 	}
 	if err := runAfterCreateSandboxSuccessHook(hookCtx, sandboxID, c.selectHost.ID(), c.selectHost.HostIP(), originReq); err != nil {
 		log.G(c.ctx).Warnf("post-create hook failed sandbox=%s: %v", sandboxID, err)
-		if errors.Is(err, ErrIdlePolicyWrite) {
+		if errors.Is(err, ErrIdlePolicyWrite) || errors.Is(err, sandboxspec.ErrSandboxNameInUse) {
 			return err
 		}
 	}
@@ -961,6 +971,9 @@ func (c *createSandboxContext) setProxyToRedis() error {
 			CreatedAt:          strconv.FormatInt(time.Now().UnixNano(), 10),
 			AllowPublicTraffic: true,
 		}
+		if origReq != nil {
+			proxy.Name = strings.TrimSpace(origReq.Name)
+		}
 		if network != nil && network.AllowPublicTraffic != nil {
 			proxy.AllowPublicTraffic = *network.AllowPublicTraffic
 		}
@@ -992,6 +1005,9 @@ func (c *createSandboxContext) setProxyToRedis() error {
 				}
 				if prev.CreatedAt != "" {
 					proxy.CreatedAt = prev.CreatedAt
+				}
+				if proxy.Name == "" {
+					proxy.Name = strings.TrimSpace(prev.Name)
 				}
 			case localcache.RouteReadGone:
 				// Confirmed absent. Use the defaults for a new route.

@@ -239,6 +239,7 @@ func applyPauseBindings(ctx context.Context, items []*types.SandboxBriefData, re
 			continue
 		}
 		if spec != nil {
+			item.Name = strings.TrimSpace(spec.Name)
 			item.AutoPause = &spec.AutoPause
 			item.AutoResume = &spec.AutoResume
 			item.CubeNetworkConfig = echoNetworkConfig(spec.CubeNetworkConfig)
@@ -367,6 +368,7 @@ func enrichSandboxList(ctx context.Context, items []*types.SandboxBriefData) {
 		if strings.TrimSpace(item.Backend) == "" {
 			item.Backend = strings.TrimSpace(spec.Backend)
 		}
+		item.Name = strings.TrimSpace(spec.Name)
 		item.AutoPause = &spec.AutoPause
 		item.AutoResume = &spec.AutoResume
 		item.CubeNetworkConfig = echoNetworkConfig(spec.CubeNetworkConfig)

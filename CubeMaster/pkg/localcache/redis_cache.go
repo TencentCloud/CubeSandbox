@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gomodule/redigo/redis"
@@ -399,6 +400,10 @@ func (l *local) getByPassProsyFromRedis(ctx context.Context, key string) (*types
 		nodeIdIp.MaskRequestHost = v
 		delete(mapvalues, "MaskRequestHost")
 	}
+	if v, ok := mapvalues["Name"]; ok {
+		nodeIdIp.Name = strings.TrimSpace(v)
+		delete(mapvalues, "Name")
+	}
 
 	if len(mapvalues) == 0 {
 		log.G(ctx).Warnf("key: %s,has no ContainerToHostPorts", key)
@@ -502,6 +507,9 @@ func (l *local) setByPassProsyToRedis(ctx context.Context, key string, byPassPro
 	if byPassProsy.MaskRequestHost != "" {
 		fieldValues = append(fieldValues, "MaskRequestHost", byPassProsy.MaskRequestHost)
 	}
+	if name := strings.TrimSpace(byPassProsy.Name); name != "" {
+		fieldValues = append(fieldValues, "Name", name)
+	}
 	for k, v := range byPassProsy.ContainerToHostPorts {
 		fieldValues = append(fieldValues, k, v)
 	}
@@ -518,10 +526,119 @@ func (l *local) setByPassProsyToRedis(ctx context.Context, key string, byPassPro
 		log.G(ctx).Errorf("redis replace route error, key: %s, err: %s", key, err)
 		return err
 	}
+	// Stable routing name (issue #2005): publish the name→sandbox_id pointer
+	// after the route hash is in place. It is a separate write because the
+	// name key lives in a different Redis Cluster slot than the proxy hash
+	// (one EVAL cannot touch both). No TTL by design: a stale pointer can
+	// only name a dead sandbox, which resolves through the route-miss path
+	// to the same 502 as a missing route, whereas a TTL would cut off a LIVE
+	// sandbox's name routing with no wake path to recover it (the proxy hash
+	// has that recovery via /idle/wake, the name pointer does not). NX keeps
+	// the first owner: a late create retry for the same sandbox re-runs this
+	// write and is tolerated below (same id, rebuild replay), while a
+	// different sandbox losing the race surfaces as a conflict error instead
+	// of silently stealing the name.
+	if name := byPassProsy.Name; name != "" {
+		nameKey := rediskey.SandboxName(name)
+		set, setErr := wrapredis.GetRedis().Do("SET", nameKey, byPassProsy.SandboxID, "NX")
+		if setErr != nil {
+			log.G(ctx).Errorf("redis set sandbox name pointer error, key: %s, err: %s", nameKey, setErr)
+			return setErr
+		}
+		if set == nil {
+			// NX lost: either a rebuild replay of this same sandbox or a
+			// concurrent different sandbox holding the name.
+			owner, getErr := wrapredis.GetRedis().Do("GET", nameKey)
+			if getErr != nil {
+				log.G(ctx).Errorf("redis read sandbox name pointer error, key: %s, err: %s", nameKey, getErr)
+				return getErr
+			}
+			var ownerStr string
+			switch v := owner.(type) {
+			case string:
+				ownerStr = v
+			case []byte:
+				ownerStr = string(v)
+			}
+			if ownerStr != byPassProsy.SandboxID {
+				// The pointer may be left over from a sandbox destroyed before
+				// this fix (or a missed cleanup). If the old owner has no route
+				// hash left, reclaim the pointer with compare-and-swap; a live
+				// owner keeps its route hash and wins the conflict.
+				routeExists := int64(0)
+				if ownerStr != "" {
+					exists, existsErr := redis.Int64(wrapredis.GetRedis().Do("EXISTS", rediskey.SandboxProxy(ownerStr)))
+					if existsErr != nil {
+						log.G(ctx).Errorf("redis check stale sandbox name owner route error, key: %s, owner: %s, err: %s", nameKey, ownerStr, existsErr)
+						return existsErr
+					}
+					routeExists = exists
+				}
+				if routeExists > 0 {
+					return fmt.Errorf("%w: %q already routed to %s", ErrSandboxNameInUse, name, ownerStr)
+				}
+				replaced, replaceErr := wrapredis.GetRedis().Do("EVAL", replaceStaleSandboxNameScript, 1, nameKey, ownerStr, byPassProsy.SandboxID)
+				if replaceErr != nil {
+					log.G(ctx).Errorf("redis reclaim stale sandbox name pointer error, key: %s, err: %s", nameKey, replaceErr)
+					return replaceErr
+				}
+				if n, _ := redis.Int(replaced, nil); n != 1 {
+					return fmt.Errorf("%w: %q already routed to %s", ErrSandboxNameInUse, name, ownerStr)
+				}
+			}
+		}
+	}
 	if log.IsDebug() {
 		log.G(ctx).Debugf("setByPassProsyToRedis:%s,%s", key, fieldValues)
 	}
 	return nil
+}
+
+// ErrSandboxNameInUse reports that the stable routing name is already held by
+// a live sandbox route. Callers map it to a 409 conflict.
+var ErrSandboxNameInUse = errors.New("sandbox name already in use")
+
+// replaceStaleSandboxNameScript swaps the name pointer only while it still
+// points at the expected stale owner, so a concurrent winner is not overwritten.
+const replaceStaleSandboxNameScript = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  redis.call('SET', KEYS[1], ARGV[2])
+  return 1
+end
+return 0
+`
+
+// delSandboxNameIfOwnerScript deletes the name→sandbox_id pointer only when
+// it still points at the deleting sandbox. A blind DEL would break the
+// kill+recreate race where the recreate wrote the name for a NEW sandbox
+// before the old sandbox's destroy completes: the destroy would wipe the
+// new owner's mapping and kill its stable URL. A leftover pointer (missed
+// delete) is safe: it names a dead sandbox and resolves to the same 502 as
+// a missing route.
+const delSandboxNameIfOwnerScript = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+`
+
+// DelSandboxNameIfOwner releases the stable routing name pointer held by
+// sandboxID, if it is still the owner. Best-effort: callers log failures.
+func DelSandboxNameIfOwner(ctx context.Context, name, sandboxID string) error {
+	if name == "" || sandboxID == "" {
+		return nil
+	}
+	key := rediskey.SandboxName(name)
+	start := time.Now()
+	var err error
+	defer func() {
+		traceRedis(ctx, "Delete", "EVAL", key, start, err)
+	}()
+	_, err = wrapredis.GetRedis().Do("EVAL", delSandboxNameIfOwnerScript, 1, key, sandboxID)
+	if err != nil {
+		log.G(ctx).Errorf("redis del sandbox name pointer error, key: %s, err: %s", key, err)
+	}
+	return err
 }
 
 func (l *local) setDescribeTaskToRedis(ctx context.Context, key string, taskInfo *types.DescribeTaskMap) (err error) {

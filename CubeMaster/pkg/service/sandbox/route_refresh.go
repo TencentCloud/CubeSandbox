@@ -21,6 +21,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 )
 
 // restartedProxyPurgeTimeout covers InvalidateBackendCache's 3 attempts (3s
@@ -174,9 +175,21 @@ func planRestartedProxyRoute(ctx context.Context, sandboxID, hostID, sandboxIP s
 		desiredPorts = sanitizeRoutePorts(ports)
 	}
 
+	// Backfill the stable routing name (issue #2005) from the persisted spec
+	// when the stored route hash predates it, so a restart refresh repairs an
+	// older route and teardown still releases the name pointer.
+	storedName := strings.TrimSpace(raw["Name"])
+	routeName := storedName
+	if routeName == "" {
+		if spec, err := sandboxspec.Get(ctx, sandboxID); err == nil && spec != nil {
+			routeName = strings.TrimSpace(spec.Name)
+		}
+	}
+
 	if storedHostID == effectiveHostID &&
 		storedHostIP == hostIP &&
 		strings.TrimSpace(raw["SandboxIP"]) == sandboxIP &&
+		routeName == storedName &&
 		routePortsEqualRaw(raw, desiredPorts) {
 		return nil, nil
 	}
@@ -194,6 +207,7 @@ func planRestartedProxyRoute(ctx context.Context, sandboxID, hostID, sandboxIP s
 		HostID:               effectiveHostID,
 		HostIP:               hostIP,
 		SandboxID:            sandboxID,
+		Name:                 routeName,
 		SandboxIP:            sandboxIP,
 		CreatedAt:            createdAt,
 		ContainerToHostPorts: desiredPorts,

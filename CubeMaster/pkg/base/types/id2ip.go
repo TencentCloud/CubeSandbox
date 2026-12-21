@@ -11,6 +11,13 @@ type SandboxProxyMap struct {
 	SandboxIP   string `json:"SandboxIP,omitempty"`
 	SandboxPort string `json:"SandboxPort,omitempty"`
 
+	// Name is the optional caller-specified stable routing name (issue #2005).
+	// Empty when the sandbox was created without one. CubeMaster deletes the
+	// name→sandbox_id Redis mapping on destroy only when it still points at
+	// this sandbox; the hash field is the source CubeMaster reads to find the
+	// name at teardown time.
+	Name string `json:"Name,omitempty"`
+
 	CreatedAt            string            `json:"CreatedAt,omitempty"`
 	ContainerToHostPorts map[string]string `json:"ContainerToHostPorts,omitempty"`
 

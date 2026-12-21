@@ -6,6 +6,7 @@ package cube
 
 import (
 	"context"
+	"fmt"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
@@ -450,4 +452,105 @@ func TestCreateSandboxRegistersSnapshotRefBeforeReturning(t *testing.T) {
 			assert.Equal(t, tc.wantCalls, calls, "registration must finish before the handler returns")
 		})
 	}
+}
+
+func TestCreateSandboxRejectsInvalidName(t *testing.T) {
+	origCheckFn := createSandboxCheckNameFn
+	origCreateFn := createSandboxRunFn
+	t.Cleanup(func() {
+		createSandboxCheckNameFn = origCheckFn
+		createSandboxRunFn = origCreateFn
+	})
+	createSandboxCheckNameFn = func(context.Context, string) error {
+		t.Fatalf("an invalid name must be rejected before the availability check")
+		return nil
+	}
+	createSandboxRunFn = func(context.Context, *types.CreateCubeSandboxReq) *types.CreateCubeSandboxRes {
+		t.Fatalf("sandbox.CreateSandbox should not be called when the name is invalid")
+		return nil
+	}
+
+	req := httptest.NewRequest("POST", "/cube/sandbox", strings.NewReader(`{
+		"requestID":"req-bad-name",
+		"name":"My_App"
+	}`))
+	rt := &CubeLog.RequestTrace{}
+	resp := createSandbox(req, rt)
+
+	got, ok := resp.(*types.Res)
+	if !ok {
+		t.Fatalf("unexpected response type %T", resp)
+	}
+	assert.Equal(t, int(errorcode.ErrorCode_MasterParamsError), got.Ret.RetCode)
+	assert.Contains(t, got.Ret.RetMsg, "sandbox name")
+}
+
+func TestCreateSandboxRejectsNameConflictAs409(t *testing.T) {
+	origCheckFn := createSandboxCheckNameFn
+	origCreateFn := createSandboxRunFn
+	t.Cleanup(func() {
+		createSandboxCheckNameFn = origCheckFn
+		createSandboxRunFn = origCreateFn
+	})
+	createSandboxCheckNameFn = func(_ context.Context, name string) error {
+		return fmt.Errorf("%w: held by sandbox sb-owner", sandboxspec.ErrSandboxNameInUse)
+	}
+	createSandboxRunFn = func(context.Context, *types.CreateCubeSandboxReq) *types.CreateCubeSandboxRes {
+		t.Fatalf("sandbox.CreateSandbox should not be called when the name is taken")
+		return nil
+	}
+
+	req := httptest.NewRequest("POST", "/cube/sandbox", strings.NewReader(`{
+		"requestID":"req-conflict",
+		"name":"taken-name"
+	}`))
+	rt := &CubeLog.RequestTrace{}
+	resp := createSandbox(req, rt)
+
+	got, ok := resp.(*types.Res)
+	if !ok {
+		t.Fatalf("unexpected response type %T", resp)
+	}
+	assert.Equal(t, int(errorcode.ErrorCode_Conflict), got.Ret.RetCode)
+	assert.Contains(t, got.Ret.RetMsg, "sb-owner")
+}
+
+func TestCreateSandboxAllowsFreshNameThroughCheck(t *testing.T) {
+	origCheckFn := createSandboxCheckNameFn
+	origDealFn := createSandboxDealCubeboxCreateReqWithTemplateFn
+	origCreateFn := createSandboxRunFn
+	t.Cleanup(func() {
+		createSandboxCheckNameFn = origCheckFn
+		createSandboxDealCubeboxCreateReqWithTemplateFn = origDealFn
+		createSandboxRunFn = origCreateFn
+	})
+	var checkedName string
+	createSandboxCheckNameFn = func(_ context.Context, name string) error {
+		checkedName = name
+		return nil
+	}
+	createSandboxDealCubeboxCreateReqWithTemplateFn = func(ctx context.Context, req *types.CreateCubeSandboxReq) error {
+		return templatecenter.ErrTemplateNotFound
+	}
+	createSandboxRunFn = func(context.Context, *types.CreateCubeSandboxReq) *types.CreateCubeSandboxRes {
+		t.Fatalf("not reached: template lookup fails first")
+		return nil
+	}
+
+	req := httptest.NewRequest("POST", "/cube/sandbox", strings.NewReader(`{
+		"requestID":"req-fresh-name",
+		"name":"fresh-name"
+	}`))
+	rt := &CubeLog.RequestTrace{}
+	resp := createSandbox(req, rt)
+
+	got, ok := resp.(*types.Res)
+	if !ok {
+		t.Fatalf("unexpected response type %T", resp)
+	}
+	// The name passed the precheck and the handler proceeded to template
+	// resolution (which fails with NotFound for this stub), proving a fresh
+	// name does not block the create path.
+	assert.Equal(t, int(errorcode.ErrorCode_NotFound), got.Ret.RetCode)
+	assert.Equal(t, "fresh-name", checkedName)
 }

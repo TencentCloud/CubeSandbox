@@ -382,6 +382,16 @@ func DeleteSandboxProxyMap(ctx context.Context, sandboxID string) error {
 	// address without evicting it.
 	claims := currentRouteClaims(ctx, sandboxID)
 	routeKey := rediskey.SandboxProxy(sandboxID)
+	// Stable routing name (issue #2005): the route hash carries the sandbox's
+	// name (if any). Read it before the hash goes away, then release the
+	// pointer only while it still points at this sandbox (compare-and-delete,
+	// see DelSandboxNameIfOwner) so a kill+recreate race cannot wipe the new
+	// owner's mapping.
+	if proxy, ok := GetSandboxProxyMap(ctx, sandboxID); ok && proxy != nil {
+		if err := DelSandboxNameIfOwner(ctx, proxy.Name, sandboxID); err != nil {
+			log.G(ctx).Errorf("delete sandbox name pointer for %s: %v", sandboxID, err)
+		}
+	}
 	var firstErr error
 	routeDeleted := false
 	for _, key := range rediskey.DeleteKeys(routeKey, rediskey.LegacySandboxProxy(sandboxID)) {

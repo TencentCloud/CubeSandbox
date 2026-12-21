@@ -11,7 +11,7 @@ func TestApplySandboxConfigEchoesPersistedSpec(t *testing.T) {
 	allowInternet := true
 	secret := "topsecret"
 	specs := map[string]*types.CreateCubeSandboxReq{
-		"sb-full": {AutoPause: true, AutoResume: true, CubeNetworkConfig: &types.CubeNetworkConfig{
+		"sb-full": {Name: "stable-name", AutoPause: true, AutoResume: true, CubeNetworkConfig: &types.CubeNetworkConfig{
 			AllowInternetAccess: &allowInternet,
 			Rules: []*types.EgressRule{{
 				Name: "inject-cred",
@@ -32,6 +32,9 @@ func TestApplySandboxConfigEchoesPersistedSpec(t *testing.T) {
 	applySandboxConfig(items, specs, nil)
 
 	full := items[0]
+	if full.Name != "stable-name" {
+		t.Fatalf("sb-full name echo = %q, want stable-name", full.Name)
+	}
 	if full.AutoPause == nil || !*full.AutoPause || full.AutoResume == nil || !*full.AutoResume {
 		t.Fatalf("sb-full lifecycle echo = %v/%v, want true/true", full.AutoPause, full.AutoResume)
 	}
@@ -54,8 +57,8 @@ func TestApplySandboxConfigEchoesPersistedSpec(t *testing.T) {
 	}
 
 	noSpec := items[2]
-	if noSpec.AutoPause != nil || noSpec.AutoResume != nil || noSpec.CubeNetworkConfig != nil {
-		t.Fatalf("sb-no-spec fields = %v/%v/%+v, want all unset", noSpec.AutoPause, noSpec.AutoResume, noSpec.CubeNetworkConfig)
+	if noSpec.Name != "" || noSpec.AutoPause != nil || noSpec.AutoResume != nil || noSpec.CubeNetworkConfig != nil {
+		t.Fatalf("sb-no-spec fields = name:%q %v/%v/%+v, want all unset", noSpec.Name, noSpec.AutoPause, noSpec.AutoResume, noSpec.CubeNetworkConfig)
 	}
 
 	if items[3] != nil {

@@ -133,7 +133,7 @@ test-race:
 			-gcflags=all=-l -timeout=20m $$pkg || exit 1 ;\
 	done )
 
-DOCKER_TEST_PATTERN=^(TestAliasStoreMySQL|TestAliasStorePostgreSQL|TestUpsertReplicaPostgreSQLUpdatePath|TestTrySessionLockPostgreSQL|TestArtifactGCSessionLockMySQL|TestInitReturnsDaoDefaultOnPostgreSQL|TestCleanupArtifactFullyAbsentNodeMySQL|TestReconcileDeferredArtifactPlacementsMySQL|TestUpsertArtifactNodePlacementResetsDeferred|TestSnapshotReadsPostgreSQLAddColumn)$$
+DOCKER_TEST_PATTERN=^(TestAliasStoreMySQL|TestAliasStorePostgreSQL|TestUpsertReplicaPostgreSQLUpdatePath|TestTrySessionLockPostgreSQL|TestArtifactGCSessionLockMySQL|TestInitReturnsDaoDefaultOnPostgreSQL|TestCleanupArtifactFullyAbsentNodeMySQL|TestReconcileDeferredArtifactPlacementsMySQL|TestUpsertArtifactNodePlacementResetsDeferred|TestSnapshotReadsPostgreSQLAddColumn|TestNameConflictRejectedByUniqueIndexMySQL)$$
 
 .PHONY: test-docker
 test-docker:
@@ -142,7 +142,7 @@ test-docker:
 	@docker info >/dev/null 2>&1 || { echo "error: docker daemon is not reachable"; exit 1; }
 	$(Q)CI=true CUBEMASTER_REQUIRE_DOCKER_TESTS=1 go test -v -count=1 \
 		-gcflags=all=-l -timeout=20m -run '$(DOCKER_TEST_PATTERN)' \
-		./pkg/base/db ./pkg/templatecenter
+		./pkg/base/db ./pkg/templatecenter ./pkg/sandboxspec
 
 .PHONY: coverage
 coverage:
