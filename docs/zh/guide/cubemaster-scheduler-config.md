@@ -155,15 +155,38 @@ Cubelet 通过 CubeOps 的 `/internal/v1/node-agent` 接口注册并持续上报
 
 ## 扩容后的 template redo
 
-新节点注册成功不代表模板已经在它上面可用——`template_locality` 过滤器要求目标节点有模板副本，否则创建会失败或继续落到旧节点。镜像构建的模板需要在扩容后执行一次 redo：
+CubeMaster 会为 `READY` 状态的镜像模板定期执行副本自动补齐（backfill，每 5 分钟一次）。新扩容或恢复的节点是否需要手动执行 `tpl redo`，取决于存储后端和模板的节点范围（`--node`）：
+
+| 存储后端 | 节点扩容或恢复后的默认行为 | 何时需要手动 `tpl redo` |
+|----------|----------------------------|-------------------------|
+| `xfs` | `template_locality` 要求目标节点具备本地副本；自动 backfill 会为范围内健康节点下发 ext4 并完成 `AppSnapshot` 准备。 | 不想等待下一个 backfill 周期、希望立即放量时；或需要把新节点加入 `--node` 限定模板时。 |
+| `jfs` | 兼容节点可直接从共享卷调度；自动 backfill 会预热节点本地 ext4 缓存，避免首次创建时现场下载。 | 可选：放量前执行 `tpl redo --node <node>` 立即预热。 |
+| `cubestor`（共享镜像卷） | 兼容节点直接读取共享基线镜像和模板，无需逐节点 backfill。 | 仅当新节点引入了尚无已构建变体的新 CPU/内核兼容组时。 |
+
+> 从运行中沙箱提交的模板（`tpl commit`）不参与自动 backfill。
+
+### 节点范围（`--node`）与节点下线行为
+
+- **全集群模板**（创建时未指定 `--node`）：覆盖该 `instance_type` 下所有健康节点。后续执行 `tpl redo` 不会把模板锁死在 redo 当时的节点列表上，之后新扩容的节点仍会自动 backfill。
+- **指定节点模板**（创建时传了 `--node`）：自动 backfill 只在声明的节点范围（以及后续 `tpl redo --node` 新增的节点）内生效。若范围内有节点下线或退服，自动 backfill 会跳过已下线节点并继续修复其余健康节点；节点恢复后再自动补回。
+- **解除范围限制，恢复全集群自动补齐**：执行 `tpl redo --all-nodes` 显式清空历史 `--node` 范围，之后新加入的节点都会自动 backfill（不可与 `--node` 或 `--failed-only` 同时使用）。
+
+### 常用命令
 
 ```bash
-cubemastercli tpl redo --template-id <tpl-id> --node <node-ip>
+# 立即将模板同步到新节点（或将新节点加入 --node 限定模板）
+cubemastercli tpl redo --template-id <tpl-id> --node <node-id-or-ip>
+
+# 仅重试失败副本
+cubemastercli tpl redo --template-id <tpl-id> --failed-only
+
+# 在全部健康节点重做，并清空历史 --node 范围，恢复全集群自动 backfill
+cubemastercli tpl redo --template-id <tpl-id> --all-nodes
 ```
 
-`--node` 可重复传入多个节点；默认等待任务完成，`--detach` 只提交不等待，`--failed-only` 只重做失败的节点。redo 成功后再放开这个节点上的业务流量。
+`--node` 支持节点 ID 或宿主机 IP，可重复传入；默认等待任务完成，`--detach` 只提交不等待。`xfs` 集群建议等自动 backfill 或 redo 完成后再放开新节点流量。
 
-标准扩容顺序：装节点 → 确认节点健康、上报正常 → 对需要的模板执行 redo → 等任务成功 → 放流量。
+标准扩容顺序：装节点 → 确认节点健康、上报正常 → 等待自动 backfill（`xfs`/`jfs` 如需立即就绪可执行 `tpl redo --node`）→ 放流量。
 
 ## 节点侧容量准入
 
@@ -191,7 +214,7 @@ sudo tail -F /data/log/Cubelet/Cubelet-req.log
 
 ### 模板不可用
 
-新节点加入后创建仍只落旧节点，或日志提示模板本地副本不可用。确认请求的 `template_id`，对新增节点执行 redo，看模板 job 状态确认成功。不要通过关掉 `template_locality` 来绕过。
+新节点加入后创建仍只落旧节点，或日志提示模板本地副本不可用。先确认请求的 `template_id` 以及该模板创建时是否指定了 `--node`（限定节点的模板不会自动覆盖新节点，需通过 `tpl redo --node <new-node>` 或 `tpl redo --all-nodes` 扩展范围）；对于全集群 `xfs` 模板，可等待下一轮自动 backfill 或直接对新节点执行 `tpl redo --node <new-node>` 立即同步。不要通过关掉 `template_locality` 来绕过。
 
 ### 节点标签不匹配
 

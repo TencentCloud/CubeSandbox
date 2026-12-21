@@ -86,17 +86,22 @@ var (
 
 // placementScopeFromJobs derives where a redone template belongs from its
 // create/redo jobs, newest first: the latest create's scope plus the nodes of
-// every redo after it. A create without a scope means every in-scope node
-// (nil). Without a usable create (none on record, or its request no longer
-// decodes) the redo scopes alone are used, so a scoped template does not
-// widen to the whole fleet; an undecodable create still ends the walk, so
-// redos before it do not count. Any row that does not decode is logged and
-// skipped: the scope only narrows targets, so one bad historical row must
-// not block backfill for good.
+// every READY redo after it. In-flight or failed redo jobs are ignored so an
+// incomplete redo cannot widen the template's backfill scope early. A create
+// without a scope — or a READY --all-nodes redo whose stored scope is empty —
+// means every in-scope node (nil). Without a usable create (none on record, or
+// its request no longer decodes) the redo scopes alone are used, so a scoped
+// template does not widen to the whole fleet; an undecodable create still ends
+// the walk, so redos before it do not count. Any row that does not decode is
+// logged and skipped: the scope only narrows targets, so one bad historical
+// row must not block backfill for good.
 func placementScopeFromJobs(ctx context.Context, templateID string, records []models.TemplateImageJob) []string {
 	var redoScopes [][]string
 	for _, record := range records {
 		isCreate := strings.EqualFold(record.Operation, JobOperationCreate)
+		if !isCreate && record.Status != "" && !strings.EqualFold(record.Status, JobStatusReady) {
+			continue
+		}
 		req, err := unmarshalTemplateImageJobRequest(record.RequestJSON)
 		if err != nil {
 			log.G(ctx).Warnf("template replica backfill: skip undecodable %s job %s in placement scope, template=%s err=%v",
@@ -107,6 +112,10 @@ func placementScopeFromJobs(ctx context.Context, templateID string, records []mo
 			continue
 		}
 		if !isCreate {
+			if len(req.DistributionScope) == 0 {
+				// Explicit --all-nodes redo cleared the template's scope.
+				return nil
+			}
 			redoScopes = append(redoScopes, req.DistributionScope)
 			continue
 		}

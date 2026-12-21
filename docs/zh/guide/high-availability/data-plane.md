@@ -193,7 +193,8 @@ cubemastercli tpl create-from-image \
   --probe 49999 \
   --backend cubestor
 
-# 2. 新节点加入后提前预热常用模板，避免故障切换时现拉镜像超时
+# 2. 可选：同构 Cubestor 新节点可直接复用共享镜像与模板，无需逐个 redo；
+#    仅在引入新 CPU/内核兼容组，或希望 jfs/xfs 节点不等自动 backfill 立即预热时执行：
 cubemastercli tpl redo --template-id <template-id> --node <new-node-id>
 ```
 
