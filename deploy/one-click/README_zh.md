@@ -331,13 +331,13 @@ http://<target-host>:12088
 
 ### 平台全局出网黑名单
 
-全局黑名单只在各计算节点的 `Cubelet/dynamicconf/conf.yaml` 中修改。`install.sh` 和 `install-compute.sh` 均不接受黑名单参数。`--mode=install` 会将 `Cubelet/dynamicconf/conf.yaml` 重置为安装包默认值（`deny_enabled: false`，预填 14 条 IPv4 网段）；`--mode=upgrade` 会原样保留已有的 `common.global_egress_policy`、`common.default_dns_servers` 与 `common.operator_allow_out`，仅对缺失字段采用安装包默认值。已有策略中省略 `deny_out`、设为 `null` 或 `[]` 均不拦截任何网段。要关闭黑名单但保留列表，只将 `deny_enabled` 改为 `false`。
+全局黑名单只在各计算节点的 `Cubelet/dynamicconf/conf.yaml` 中修改。`install.sh` 和 `install-compute.sh` 均不接受黑名单参数。`--mode=install` 会将 `Cubelet/dynamicconf/conf.yaml` 重置为安装包默认值（`deny_enabled: false`，预填 14 条 IPv4 网段）；`--mode=upgrade` 会原样保留已有的 `common.global_egress_policy`、`common.default_dns_servers`、`common.operator_allow_out` 与 `common.dns_learn_server_ip_check_enabled`；旧文件缺少 DNS 学习开关时写入 `false`。其余缺失字段采用安装包默认值。已有策略中省略 `deny_out`、设为 `null` 或 `[]` 均不拦截任何网段。要关闭黑名单但保留列表，只将 `deny_enabled` 改为 `false`。
 
-升级请使用 `--mode=upgrade`。安装脚本在停服前使用新包中的 `cubecli` 校验暂存的 `common.global_egress_policy` 与 `common.operator_allow_out`（包括继承的配置），无效配置会中止升级。旧配置在覆盖前备份到 `<安装目录>/.backup/upgrade-<时间戳>/Cubelet/dynamicconf/conf.yaml`。
+升级请使用 `--mode=upgrade`。安装脚本在停服前使用新包中的 `cubecli` 校验暂存的 `common.global_egress_policy`、`common.operator_allow_out` 与 `common.dns_learn_server_ip_check_enabled`（包括继承的配置），无效配置会中止升级。旧配置在覆盖前备份到 `<安装目录>/.backup/upgrade-<时间戳>/Cubelet/dynamicconf/conf.yaml`。
 
-请确认 `deny_out` 覆盖宿主机、云元数据与管控服务，同时排除沙箱必需访问的 DNS 与共享服务 IP。核对并验证必需服务可达后，建议逐台将 `deny_enabled` 设为 `true`。新节点如需从首个业务沙箱起就执行黑名单，请在允许调度前用 `sudo cubevsmapdump --map global_deny_out` 核对生效网段。Cubelet 自动热加载 `Cubelet/dynamicconf/conf.yaml` 中的 `common.global_egress_policy`。修改 `common.operator_allow_out` 后需重启 Cubelet 读取新列表；新建沙箱使用新列表，存量沙箱保留原放行项，直到其网络策略更新或重新安装。
+请确认 `deny_out` 覆盖宿主机、云元数据与管控服务，同时排除沙箱必需访问的 DNS 与共享服务 IP。核对并验证必需服务可达后，建议逐台将 `deny_enabled` 设为 `true`。新节点如需从首个业务沙箱起就执行黑名单，请在允许调度前用 `sudo cubevsmapdump --map global_deny_out` 核对生效网段。Cubelet 自动热加载 `Cubelet/dynamicconf/conf.yaml` 中的 `common.global_egress_policy` 与 `common.dns_learn_server_ip_check_enabled`。全新安装时 DNS 学习校验默认为 `true`。修改 `common.operator_allow_out` 后需重启 Cubelet 读取新列表；新建沙箱使用新列表，存量沙箱保留原放行项，直到其网络策略更新或重新安装。
 
-完整配置示例和回滚步骤见[平台全局出网策略](../../docs/zh/guide/network-policy.md#平台全局出网策略)。从 `v0.9.0` 及之前版本升级前，请核对[存量沙箱的 DNS 放行和 HostPort 会话超时后的重连要求](../../docs/zh/guide/network-policy.md#升级兼容性)。
+DNS 学习语义、完整配置示例和回滚步骤见[平台全局出网策略](../../docs/zh/guide/network-policy.md#平台全局出网策略)。从 `v0.9.0` 及之前版本升级前，请核对[存量沙箱的 DNS 放行和 HostPort 会话超时后的重连要求](../../docs/zh/guide/network-policy.md#升级兼容性)。
 
 安装前可以在 `.env` 里显式设置当前节点内网 IP；如果不设置，`install.sh` 会尝试自动探测 `eth0` 的 IPv4：
 
