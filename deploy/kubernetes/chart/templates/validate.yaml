@@ -165,6 +165,22 @@ S3 and every replica builds to its own node-local disk. */ -}}
 {{- fail "controlPlane.artifactStore.s3Backed=true requires a complete CUBE_S3_* set to reach BOTH the cube-master and cube-templatecenter pods: set CUBE_S3_ENDPOINT+BUCKET+ACCESS_KEY_ID+SECRET_ACCESS_KEY in global.env, or make them chart-injectable via volumeS3.endpoint+accessKeyId+secretAccessKey or the builtin minio (volumeS3.existingSecret only ships a volume-s3.conf file and cannot feed env injection -- combine it with global.env)" }}
 {{- end }}
 {{- end }}
+{{- $callback := .Values.controlPlane.templateCallback | default dict }}
+{{- if and .Values.controlPlane.enabled (not $callback.existingSecret) (ne ($callback.existingSecretKey | default "token") "token") }}
+{{- fail "controlPlane.templateCallback.existingSecretKey requires controlPlane.templateCallback.existingSecret" }}
+{{- end }}
+{{- if and .Values.controlPlane.enabled $callback.existingSecret }}
+{{- if eq $callback.existingSecret (include "cube.secretName" .) }}
+{{- fail "controlPlane.templateCallback.existingSecret must be different from the chart-managed release Secret" }}
+{{- end }}
+{{- range $source, $entries := dict "global.env" .Values.global.env "controlPlane.master.env" .Values.controlPlane.master.env "controlPlane.templateCenter.env" $templateCenter.env }}
+{{- range $entries }}
+{{- if eq .name "CUBE_TEMPLATE_CALLBACK_TOKEN" }}
+{{- fail (printf "%s must not override CUBE_TEMPLATE_CALLBACK_TOKEN when controlPlane.templateCallback.existingSecret is set" $source) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- if hasKey $templateCenter "buildMode" }}
 {{- fail "controlPlane.templateCenter.buildMode no longer exists: template builds always go to CubeTemplateCenter, which deploys automatically whenever controlPlane.enabled=true. Remove controlPlane.templateCenter.buildMode from your values" }}
 {{- end }}

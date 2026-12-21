@@ -523,8 +523,23 @@ persisted key on upgrade unless an explicit rotation was requested.
 {{- printf "%s-templatecenter-config" (include "cube.fullname" .) -}}
 {{- end -}}
 
+{{/* Keep the callback token source identical in both Deployments. */}}
+{{- define "cube.templateCallbackEnv" -}}
+{{- $callback := .Values.controlPlane.templateCallback | default dict -}}
+- name: CUBE_TEMPLATE_CALLBACK_TOKEN
+  valueFrom:
+    secretKeyRef:
+      {{- if $callback.existingSecret }}
+      name: {{ $callback.existingSecret | quote }}
+      key: {{ $callback.existingSecretKey | default "token" | quote }}
+      {{- else }}
+      name: {{ include "cube.secretName" . }}
+      key: cube-template-callback-token
+      {{- end }}
+{{- end -}}
+
 {{/*
-cube.templateCallbackToken resolves the shared secret gating CubeTemplateCenter's
+cube.templateCallbackToken resolves the chart-managed secret gating CubeTemplateCenter's
 build-status callbacks to CubeMaster (POST /internal/template/jobs/:job_id/status;
 both sides read it as CUBE_TEMPLATE_CALLBACK_TOKEN). Persisted as the
 cube-template-callback-token key in the release Secret, looked up first so
