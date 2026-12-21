@@ -62,6 +62,23 @@ func (cb *CubeBox) MemoryLineageCopy() *MemoryLineage {
 	return cb.MemoryLineage.DeepCopy()
 }
 
+// RecoveryMemorySources includes both possible mappings of an interrupted rollback.
+func (cb *CubeBox) RecoveryMemorySources() []string {
+	lineage := cb.MemoryLineageCopy()
+	if lineage == nil {
+		return nil
+	}
+	guards := lineage.RollbackGuards
+	lineage.RollbackGuards = nil
+	for _, id := range guards {
+		lineage.guardSnapshot(id)
+	}
+	if lineage.Restore != nil {
+		lineage.guardSnapshot(lineage.Restore.SnapshotID)
+	}
+	return lineage.RollbackGuards
+}
+
 func (cb *CubeBox) RestoreMemoryLineage(lineage *MemoryLineage) {
 	if cb == nil {
 		return
