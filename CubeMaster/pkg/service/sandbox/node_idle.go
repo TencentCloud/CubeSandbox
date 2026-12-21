@@ -70,7 +70,7 @@ type IdleCandidate struct {
 // 409 with the latest IdlePolicy when the node's cached policy_id is stale.
 func ProcessIdleCandidate(ctx context.Context, c IdleCandidate) (code int, current *IdlePolicy) {
 	ctx, evaluation := startIdleEvaluation(ctx, c)
-	defer evaluation.finish(&code)
+	defer evaluation.finish(ctx, &code)
 	wait, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
 	code = http.StatusServiceUnavailable
@@ -163,8 +163,10 @@ func ProcessIdleCandidate(ctx context.Context, c IdleCandidate) (code int, curre
 		return nil
 	})
 	if err != nil {
-		if !evaluation.attempted {
+		if errors.Is(err, sandboxlock.ErrLockNotAcquired) && !evaluation.attempted {
 			evaluation.deferred("lock_unavailable")
+		} else if !evaluation.attempted {
+			evaluation.deferred("lock_error")
 		}
 		log.G(ctx).Warnf("idle candidate unavailable sandbox=%s node=%s: %v", c.SandboxID, c.NodeID, err)
 		return http.StatusServiceUnavailable, nil

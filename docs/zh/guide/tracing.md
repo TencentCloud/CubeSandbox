@@ -49,7 +49,11 @@ Cubelet 上报空闲候选时以 `cubelet.idle.report` 开启新链路，每次�
 { name = "cubemaster.idle.evaluate" && span.cube.sandbox_id = "YOUR_SANDBOX_ID" }
 ```
 
-评估 Span 的关键属性包括：`cube.sandbox_id`、`cube.node_id`、`cube.action`、`cube.idle.outcome`（`completed`/`policy_changed`/`binding_missing`/`failed`/`deferred`）、`cube.idle.defer_reason` 和 `http.response.status_code`。策略已变更（`policy_changed`）或绑定缺失（`binding_missing`）时会跳过执行。暂缓处理（`deferred`）时可查看 `cube.idle.defer_reason`。暂缓处理和执行失败都会返回 HTTP 503。只有尝试执行时才会产生 `cubemaster.idle.kill` 或 `cubemaster.idle.pause`，评估结果为 `completed` 或 `failed`。
+评估 Span 记录 `cube.sandbox_id`、`cube.node_id` 和 `cube.idle.outcome`。策略已变更（`policy_changed`）或绑定缺失（`binding_missing`）时会跳过执行。暂缓处理（`deferred`）时可查看 `cube.idle.defer_reason`。
+
+`cubelet.idle.report` 和 `POST /internal/v1/idle/candidates` 两个 Span 在有响应时记录 `http.response.status_code`。暂缓处理和执行失败都会返回 HTTP 503。Cubelet 完整收到 503 时保留 `Unset`，读取响应失败时标记为 `Error`。CubeMaster 对 `sandbox_exited` 等预期重试保留 `Unset`，对依赖异常和执行失败标记为 `Error`。
+
+开始执行时，评估 Span 会记录 `cube.action`。只有尝试执行时才会产生 `cubemaster.idle.kill` 或 `cubemaster.idle.pause`，评估结果为 `completed` 或 `failed`。
 
 ## 启用追踪
 

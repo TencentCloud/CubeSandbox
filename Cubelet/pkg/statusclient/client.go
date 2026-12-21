@@ -19,8 +19,11 @@ import (
 	"time"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
-	"github.com/tencentcloud/CubeSandbox/pkgs/telemetry"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
 )
+
+// ErrIdleResponseRead indicates a failed or oversized body, even if the status was received.
+var ErrIdleResponseRead = errors.New("could not read bounded idle response")
 
 const idleCandidatePath = "/internal/v1/idle/candidates"
 
@@ -133,7 +136,7 @@ func (c *Client) doIdlePost(ctx context.Context, path string, timeout time.Durat
 	}
 	b, err := io.ReadAll(io.LimitReader(rsp.Body, bodyLimit+1))
 	if err != nil || int64(len(b)) > bodyLimit {
-		return rsp.StatusCode, nil, errors.New("could not read bounded idle response")
+		return rsp.StatusCode, nil, ErrIdleResponseRead
 	}
 	return rsp.StatusCode, b, nil
 }

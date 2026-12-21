@@ -273,18 +273,20 @@ func (t *commitTrace) startSubPhase(ctx context.Context, name string, extra ...t
 
 // Only an actual candidate report starts a trace, not every timer recheck.
 func (r *idleObserver) reportIdle(ctx context.Context, candidate statusclient.IdleCandidate, timeout int64, elapsedNS uint64) (statusclient.IdleReportResult, error) {
-	ctx, span := telemetry.Start(ctx, "cubelet.idle.report", trace.WithNewRoot(), trace.WithSpanKind(trace.SpanKindClient))
+	ctx, span := telemetry.Start(ctx, telemetry.SpanIdleReport, trace.WithNewRoot(), trace.WithSpanKind(trace.SpanKindClient))
 	defer span.End()
 	telemetry.SetAttrs(ctx, telemetry.Str(telemetry.AttrSandboxID, candidate.SandboxID),
-		telemetry.Str("cube.node_id", candidate.NodeID),
+		telemetry.Str(telemetry.AttrNodeID, candidate.NodeID),
 		telemetry.Int64("cube.idle.timeout_seconds", timeout),
 		telemetry.Int64("cube.idle.elapsed_seconds", int64(elapsedNS/uint64(time.Second))))
 	res, err := r.master.ReportIdle(ctx, candidate)
 	if res.StatusCode != 0 {
 		telemetry.SetAttrs(ctx, telemetry.Int("http.response.status_code", res.StatusCode))
 	}
-	// Stale policies and missing bindings are control responses, not RPC failures.
-	if err != nil && res.StatusCode != http.StatusConflict && res.StatusCode != http.StatusNotFound {
+	// Master distinguishes expected retries from failed actions. A response
+	// read failure still counts as a transport error even after receiving 503.
+	control := res.StatusCode == http.StatusConflict || res.StatusCode == http.StatusNotFound || res.StatusCode == http.StatusServiceUnavailable
+	if err != nil && (!control || errors.Is(err, statusclient.ErrIdleResponseRead)) {
 		span.SetStatus(codes.Error, "idle report failed")
 	}
 	return res, err

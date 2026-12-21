@@ -215,10 +215,15 @@ func startIdleEvaluation(ctx context.Context, c IdleCandidate) (context.Context,
 	return ctx, &idleEvaluation{span: span, sandboxID: c.SandboxID}
 }
 
-// deferred records a normal wait-and-retry decision; it must not mark the span as an error.
+// A retry may be expected or caused by a dependency failure.
 func (e *idleEvaluation) deferred(reason string) { e.reason = reason }
 
-func (e *idleEvaluation) finish(code *int) {
+func (e *idleEvaluation) finish(ctx context.Context, code *int) {
+	if r := recover(); r != nil {
+		e.span.SetError("idle evaluation panic")
+		e.span.End(nil)
+		panic(r)
+	}
 	outcome := "deferred"
 	switch *code {
 	case http.StatusOK:
@@ -231,6 +236,13 @@ func (e *idleEvaluation) finish(code *int) {
 		if e.attempted {
 			outcome = "failed"
 			e.span.SetError("idle action failed")
+		} else {
+			switch e.reason {
+			case "sandbox_exited", "pause_binding_active", "lock_unavailable":
+				telemetry.MarkIdleDeferred(ctx)
+			default:
+				e.span.SetError("idle evaluation unavailable")
+			}
 		}
 	}
 	e.span.SetAttrs(telemetry.Str("cube.idle.outcome", outcome))

@@ -22,6 +22,8 @@ func TestIdleEvaluationTrace(t *testing.T) {
 		{"policy_changed", "", "", "", http.StatusConflict, codes.Unset},
 		{"binding_missing", "", "", "", http.StatusNotFound, codes.Unset},
 		{"deferred", "", "lock_unavailable", "", http.StatusServiceUnavailable, codes.Unset},
+		{"deferred", "", "policy_read", "", http.StatusServiceUnavailable, codes.Error},
+		{"deferred", "", "lock_error", "", http.StatusServiceUnavailable, codes.Error},
 		{"failed", "kill", "", telemetry.SpanIdleKill, http.StatusServiceUnavailable, codes.Error},
 		{"completed", "pause", "", telemetry.SpanIdlePause, http.StatusOK, codes.Unset},
 	} {
@@ -36,7 +38,7 @@ func TestIdleEvaluationTrace(t *testing.T) {
 				_, finish := e.action(ctx, tc.action, &tc.code)
 				finish()
 			}
-			e.finish(&tc.code)
+			e.finish(ctx, &tc.code)
 			root.End()
 			flush()
 			spans := rec.snapshot()

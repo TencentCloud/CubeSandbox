@@ -7,6 +7,7 @@ package telemetry
 
 import (
 	"context"
+	"net/http"
 
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
@@ -33,6 +34,7 @@ const SuccessCode = int(errorcode.ErrorCode_Success)
 const statusError = "error"
 
 const (
+	SpanIdleReport       = "cubelet.idle.report"
 	SpanDelete           = "cubelet.sandbox.delete"
 	SpanCreate           = "cubelet.create"
 	SpanCreateLock       = "cubelet.create.lifecycle_lock"
@@ -70,6 +72,7 @@ const (
 
 const (
 	AttrRequestID    = "cube.request_id"
+	AttrNodeID       = "cube.node_id"
 	AttrSandboxID    = "cube.sandbox_id"
 	AttrSnapshotID   = "cube.snapshot_id"
 	AttrTemplateID   = "cube.template_id"
@@ -187,4 +190,8 @@ func StageIfTraced(ctx context.Context, name string, attrs ...Attr) (context.Con
 
 func ExtractGRPC(ctx context.Context) context.Context {
 	return shared.ExtractGRPC(ctx)
+}
+
+func InjectHTTP(ctx context.Context, header http.Header) {
+	shared.InjectHTTP(ctx, header)
 }

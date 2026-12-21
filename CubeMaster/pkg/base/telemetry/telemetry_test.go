@@ -459,19 +459,51 @@ func TestStageAndRecordRetCodeHelpers(t *testing.T) {
 	}
 }
 
-func TestGinMiddlewareTracesIdleCandidatesOnly(t *testing.T) {
+func TestIdleCandidateMiddleware(t *testing.T) {
 	exp, flush := setupTest(t)
 	r := gin.New()
-	r.Use(GinMiddleware())
-	for _, path := range []string{"/internal/v1/idle/candidates", "/internal/v1/idle/policies"} {
-		r.POST(path, func(c *gin.Context) { c.Status(http.StatusConflict) })
-		req := httptest.NewRequest(http.MethodPost, path, nil)
+	const path = "/internal/v1/idle/candidates"
+	r.POST(path, IdleCandidateMiddleware, func(c *gin.Context) {
+		switch c.Query("case") {
+		case "panic":
+			panic("test panic")
+		case "deferred":
+			MarkIdleDeferred(c.Request.Context())
+		case "unexpected":
+			c.Status(http.StatusBadGateway)
+			return
+		}
+		c.Status(http.StatusServiceUnavailable)
+	})
+	for _, kind := range []string{"deferred", "failed", "unexpected", "panic"} {
+		req := httptest.NewRequest(http.MethodPost, path+"?case="+kind, nil)
 		req.Header.Set("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
-		r.ServeHTTP(httptest.NewRecorder(), req)
+		func() {
+			if kind == "panic" {
+				defer func() {
+					if recover() != "test panic" {
+						t.Error("panic did not propagate")
+					}
+				}()
+			}
+			r.ServeHTTP(httptest.NewRecorder(), req)
+		}()
 	}
 	flush()
 	spans := exp.snapshot()
-	if len(spans) != 1 || spans[0].Name() != "POST /internal/v1/idle/candidates" || spans[0].Parent().SpanID().String() != "00f067aa0ba902b7" {
-		t.Fatalf("unexpected idle spans: %v", spans)
+	if len(spans) != 4 {
+		t.Fatalf("got %d spans", len(spans))
+	}
+	for i, s := range spans {
+		want := codes.Error
+		if i == 0 {
+			want = codes.Unset
+		}
+		if s.Name() != "POST "+path || s.Parent().SpanID().String() != "00f067aa0ba902b7" || s.Status().Code != want {
+			t.Errorf("span %d: %v", i, s)
+		}
+		if i < 2 && attr(t, s, "http.response.status_code").AsInt64() != 503 {
+			t.Errorf("missing 503 for span %d", i)
+		}
 	}
 }

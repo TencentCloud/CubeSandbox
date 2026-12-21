@@ -49,7 +49,11 @@ Cubelet starts a new `cubelet.idle.report` trace when it reports an idle candida
 { name = "cubemaster.idle.evaluate" && span.cube.sandbox_id = "YOUR_SANDBOX_ID" }
 ```
 
-Key evaluation attributes: `cube.sandbox_id`, `cube.node_id`, `cube.action`, `cube.idle.outcome` (`completed`/`policy_changed`/`binding_missing`/`failed`/`deferred`), `cube.idle.defer_reason`, and `http.response.status_code`. A stale policy (`policy_changed`) or missing binding (`binding_missing`) skips execution. For `deferred`, inspect `cube.idle.defer_reason`. Both deferral and action failure return HTTP 503. Only attempted actions produce `cubemaster.idle.kill` or `cubemaster.idle.pause`, with `completed` or `failed` on the evaluation span.
+The evaluation span records `cube.sandbox_id`, `cube.node_id`, and `cube.idle.outcome`. A stale policy (`policy_changed`) or missing binding (`binding_missing`) skips execution. For `deferred`, inspect `cube.idle.defer_reason`.
+
+`cubelet.idle.report` and `POST /internal/v1/idle/candidates` record `http.response.status_code` when a response is available. Both deferrals and failed actions return HTTP 503. Cubelet keeps a received 503 unset unless reading the response fails. On CubeMaster, expected retries such as `sandbox_exited` leave the span status unset. Dependency and action failures are marked as errors.
+
+The evaluation span records `cube.action` when execution starts. Only attempted actions produce `cubemaster.idle.kill` or `cubemaster.idle.pause`, with `completed` or `failed` on the evaluation span.
 
 ## Enabling tracing
 

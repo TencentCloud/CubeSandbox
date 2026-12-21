@@ -7,6 +7,7 @@ package statusclient
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -101,5 +102,19 @@ func TestIdleTracePropagation(t *testing.T) {
 	}
 	if _, _, err := c.IdlePolicies(ctx, "node", nil); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestIdleReportTruncated503(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", "10")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("short"))
+	}))
+	defer srv.Close()
+	c := &Client{base: srv.URL, http: srv.Client()}
+	res, err := c.ReportIdle(context.Background(), IdleCandidate{})
+	if res.StatusCode != http.StatusServiceUnavailable || !errors.Is(err, ErrIdleResponseRead) {
+		t.Fatalf("expected 503 and read error, got %d, %v", res.StatusCode, err)
 	}
 }

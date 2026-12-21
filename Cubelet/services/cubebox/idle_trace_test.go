@@ -29,15 +29,22 @@ func TestIdleReportTrace(t *testing.T) {
 	defer provider.Shutdown(context.Background())
 	ctx, parent := provider.Tracer("test").Start(context.Background(), "create")
 	defer parent.End()
-	for i, status := range []int{http.StatusOK, http.StatusConflict, http.StatusNotFound, http.StatusServiceUnavailable} {
-		m := &fakeIdleMaster{repRes: statusclient.IdleReportResult{StatusCode: status}}
-		want := codes.Unset
-		if status != http.StatusOK {
-			m.repErr = errors.New("report rejected")
-		}
-		if status == http.StatusServiceUnavailable {
-			want = codes.Error
-		}
+	rejected := errors.New("report rejected")
+	for i, tc := range []struct {
+		status int
+		err    error
+		want   codes.Code
+	}{
+		{http.StatusOK, nil, codes.Unset},
+		{http.StatusConflict, rejected, codes.Unset},
+		{http.StatusNotFound, rejected, codes.Unset},
+		{http.StatusServiceUnavailable, rejected, codes.Unset},
+		{http.StatusServiceUnavailable, statusclient.ErrIdleResponseRead, codes.Error},
+		{http.StatusBadGateway, rejected, codes.Error},
+		{0, context.DeadlineExceeded, codes.Error},
+	} {
+		status, want := tc.status, tc.want
+		m := &fakeIdleMaster{repRes: statusclient.IdleReportResult{StatusCode: status}, repErr: tc.err}
 		r := &idleObserver{master: m}
 		res, err := r.reportIdle(ctx, statusclient.IdleCandidate{SandboxID: "s1", NodeID: "n1"}, 60, uint64(63*time.Second))
 		if err != m.repErr || res.StatusCode != status {
@@ -55,8 +62,11 @@ func TestIdleReportTrace(t *testing.T) {
 		for _, a := range s.Attributes() {
 			attrs[string(a.Key)] = a.Value.AsInterface()
 		}
-		if attrs["cube.sandbox_id"] != "s1" || attrs["cube.idle.timeout_seconds"] != int64(60) || attrs["cube.idle.elapsed_seconds"] != int64(63) || attrs["http.response.status_code"] != int64(status) {
+		if attrs["cube.sandbox_id"] != "s1" || attrs["cube.idle.timeout_seconds"] != int64(60) || attrs["cube.idle.elapsed_seconds"] != int64(63) || attrs["cube.node_id"] != "n1" {
 			t.Errorf("unexpected attributes: %v", attrs)
+		}
+		if got, ok := attrs["http.response.status_code"]; ok != (status != 0) || (ok && got != int64(status)) {
+			t.Errorf("HTTP status = %v, want %d", got, status)
 		}
 	}
 }

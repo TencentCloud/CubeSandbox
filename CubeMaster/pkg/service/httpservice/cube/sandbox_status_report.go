@@ -29,7 +29,7 @@ func RegisterInternalSandboxStatusRoutes(g *gin.RouterGroup) {
 	g.POST("/internal/v1/sandbox-status:batch", handleSandboxStatusBatch)
 	idle := g.Group("/internal/v1/idle")
 	idle.POST("/policies", idlePolicies)
-	idle.POST("/candidates", telemetry.GinMiddleware(), idleCandidate)
+	idle.POST("/candidates", telemetry.IdleCandidateMiddleware, idleCandidate)
 	idle.POST("/wake", idleWake)
 }
 

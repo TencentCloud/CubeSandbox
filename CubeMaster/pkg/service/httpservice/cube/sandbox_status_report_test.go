@@ -37,6 +37,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	nodecode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"gorm.io/gorm"
@@ -161,14 +162,23 @@ func TestIdleCandidatePauseBranchAndExitedDefer(t *testing.T) {
 	defer root.End()
 
 	// Exited sandbox with on_timeout=pause is deferred without calling pause.
-	code, _ := sandbox.ProcessIdleCandidate(ctx, sandbox.IdleCandidate{
-		SandboxID: "sb-pause", NodeID: "n", PolicyID: "policy", Exited: true,
-	})
-	require.Equal(t, http.StatusServiceUnavailable, code)
+	engine := gin.New()
+	RegisterInternalSandboxStatusRoutes(engine.Group(""))
+	body, err := json.Marshal(sandbox.IdleCandidate{SandboxID: "sb-pause", NodeID: "n", PolicyID: "policy", Exited: true})
+	require.NoError(t, err)
+	w := httptest.NewRecorder()
+	engine.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/internal/v1/idle/candidates", bytes.NewReader(body)))
+	require.Equal(t, http.StatusServiceUnavailable, w.Code)
+	ended := rec.Ended()
+	require.Len(t, ended, 2)
+	require.Equal(t, telemetry.SpanIdleEvaluate, ended[0].Name())
+	require.Equal(t, "POST /internal/v1/idle/candidates", ended[1].Name())
+	require.Equal(t, codes.Unset, ended[0].Status().Code)
+	require.Equal(t, codes.Unset, ended[1].Status().Code)
 	require.Zero(t, pauseCalls)
 
 	// Running sandbox with on_timeout=pause dispatches pause and completes.
-	code, _ = sandbox.ProcessIdleCandidate(ctx, sandbox.IdleCandidate{
+	code, _ := sandbox.ProcessIdleCandidate(ctx, sandbox.IdleCandidate{
 		SandboxID: "sb-pause", NodeID: "n", PolicyID: "policy",
 	})
 	require.Equal(t, http.StatusOK, code)
