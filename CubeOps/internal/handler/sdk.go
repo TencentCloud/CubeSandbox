@@ -152,6 +152,12 @@ func writeCMError(c *gin.Context, err error) {
 			httputil.WriteError(c, http.StatusServiceUnavailable, cmErr.RetMsg)
 		case cmErr.RetCode == http.StatusBadRequest:
 			httputil.WriteError(c, http.StatusBadRequest, cmErr.RetMsg)
+		case cmErr.RetCode == 130400 && strings.HasPrefix(cmErr.RetMsg, "sandbox name "):
+			// CubeMaster's sandbox name validation reports 130400; CubeAPI
+			// maps that to 400, so mirror it here for name errors only. Other
+			// 130400s remain 502 (catch-all, pinned by tests).
+			logging.G(ctx).Errorf("sdk: cubemaster invalid sandbox name: %s", cmErr.RetMsg)
+			httputil.WriteError(c, http.StatusBadRequest, cmErr.RetMsg)
 		default:
 			logging.G(ctx).Errorf("sdk: cubemaster error: %s", cmErr.RetMsg)
 			httputil.WriteError(c, http.StatusBadGateway, fmt.Sprintf("cubemaster error %d: %s", cmErr.RetCode, cmErr.RetMsg))
@@ -336,6 +342,13 @@ func (h *SDKHandler) CreateSandbox(c *gin.Context) {
 	if alias := getString(req, "alias"); alias != "" {
 		labels := cmReq["labels"].(map[string]string)
 		labels["alias"] = alias
+	}
+	// Forward the optional stable routing name (issue #2005) as a first-class
+	// CubeMaster field, distinct from the display-only alias label above:
+	// name is unique across live sandboxes and resolves in CubeProxy host and
+	// path routes, so URLs survive kill + recreate with the same name.
+	if name := getString(req, "name"); name != "" {
+		cmReq["name"] = name
 	}
 	// Only forward timeout when the client sends a positive value; 0 or
 	// absent means "use CubeMaster's default", so omit the field instead
