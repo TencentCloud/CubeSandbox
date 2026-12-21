@@ -106,12 +106,32 @@ def _kill(sandbox) -> None:
 
 
 def _read_etc_hosts(sandbox: Sandbox) -> str:
-    result = sandbox.commands.run("cat /etc/hosts", timeout=30)
-    assert result.exit_code == 0, (
-        f"reading /etc/hosts failed (exit={result.exit_code})\n"
-        f"stdout={result.stdout!r}\nstderr={result.stderr!r}"
+    """Read hosts after the newly created sandbox data plane becomes ready."""
+    timeout = scale_timeout_for_xdist(60)
+    deadline = time.monotonic() + timeout
+    last_error = "not attempted"
+    while time.monotonic() < deadline:
+        try:
+            result = sandbox.commands.run("cat /etc/hosts", timeout=30)
+            if result.exit_code == 0:
+                return result.stdout
+            last_error = (
+                f"exit={result.exit_code} stdout={result.stdout!r} "
+                f"stderr={result.stderr!r}"
+            )
+        except RuntimeError as exc:
+            message = str(exc)
+            if not any(
+                marker in message
+                for marker in ("HTTP 502", "HTTP 503", "Connection refused")
+            ):
+                raise
+            last_error = message
+        time.sleep(1)
+    pytest.fail(
+        f"sandbox data plane did not become ready within {timeout}s; "
+        f"last={last_error}"
     )
-    return result.stdout
 
 
 def _build_with_hosts(cfg: Config, hosts, *, label: str) -> str:
