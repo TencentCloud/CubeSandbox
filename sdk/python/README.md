@@ -136,6 +136,27 @@ Partial success keeps the copies and does not raise; only whole-request
 failures raise (e.g. unknown sandbox). `count` is 1..100 (default 1). Unlike
 `clone`, the temporary snapshot is managed by the server.
 
+### Stable sandbox name
+
+Pass `name` to create to give the sandbox a stable routing name. CubeProxy
+accepts it in host (`<port>-<name>.<domain>`) and path
+(`/sandbox/<name>/<port>/`) routes the same way as `sandbox_id`, so URLs keep
+working after kill and recreate with the same name.
+
+```python
+with Sandbox.create(name="code-interpreter") as sb:
+    print(sb.sandbox_name)             # "code-interpreter"
+    print(sb.get_info().sandbox_name)  # "code-interpreter"
+    print(sb.get_host(49999))          # host route: 49999-<sandbox_id>.<domain>
+```
+
+Names match `^[a-z0-9][a-z0-9-]{0,63}$`, must not start with `tpl-` or `snap-`,
+and must not be a 32-hex sandbox ID. The name is unique among live sandboxes:
+a duplicate fails with HTTP 409 and an invalid name with HTTP 400. `name=None`
+omits the field from the request body. `get_info()` exposes the name as
+`SandboxInfo.sandbox_name` (raw dict key `name`), and `list()` / `list_v2()`
+items echo it under `name`.
+
 ### Compute node placement
 
 Restrict scheduling to one or more compute node IDs or host IPs. A single
@@ -369,7 +390,7 @@ with Sandbox.create(config=cfg) as sb:
 
 | Method | Description |
 |---|---|
-| `Sandbox.create(template, *, timeout, env_vars, envs, metadata, distribution_scope, volume_mounts, cpu_count, memory_mb, rootfs_size, config)` | `POST /sandboxes` — create a new sandbox (optionally scaling up `cpu_count` in **millicores** — e.g. `4000` = 4 vCPUs — and/or `memory_mb` in MiB within template `[cpu, maxCpu]` / `[memory, maxMemory]`, expanding writable rootfs via `rootfs_size` in 512 MiB steps up to 1 PiB e.g. `"20Gi"`, restricting compute nodes, or mounting volumes); `envs` is the E2B-compatible alias for `env_vars` |
+| `Sandbox.create(template, *, name, timeout, env_vars, envs, metadata, distribution_scope, volume_mounts, cpu_count, memory_mb, rootfs_size, config)` | `POST /sandboxes` — create a new sandbox (optional `name` stable routing name, optionally scaling up `cpu_count` in **millicores** — e.g. `4000` = 4 vCPUs — and/or `memory_mb` in MiB within template `[cpu, maxCpu]` / `[memory, maxMemory]`, expanding writable rootfs via `rootfs_size` in 512 MiB steps up to 1 PiB e.g. `"20Gi"`, restricting compute nodes, or mounting volumes); `envs` is the E2B-compatible alias for `env_vars` |
 | `Sandbox.connect(sandbox_id, timeout=None, *, config)` | `POST /sandboxes/:id/connect` — connect (auto-resumes if paused) and optionally reset the idle timeout |
 | `Sandbox.list(config)` | `GET /sandboxes` — list running sandboxes (v1) |
 | `Sandbox.list_v2(config)` | `GET /v2/sandboxes` — list running and paused sandboxes (v2 E2B view) |
@@ -379,6 +400,8 @@ with Sandbox.create(config=cfg) as sb:
 
 | Method | Description |
 |---|---|
+| `sb.sandbox_id` | Sandbox ID |
+| `sb.sandbox_name` | Caller-specified stable routing name (raw `name`), or `None` |
 | `sb.run_code(code, *, on_stdout, on_stderr, on_result, on_error, envs, timeout)` | `POST /execute` — execute code, returns `Execution` |
 | `sb.get_info()` | `GET /sandboxes/:id` — get sandbox state and metadata as a `SandboxInfo` |
 | `sb.is_running(request_timeout=None)` | Report if the sandbox is running — checks control-plane state first, probes envd `/health` only when running/unknown; returns `bool` (`False` on unreachable/transport errors) |
@@ -448,6 +471,7 @@ lookup remains supported.
 | `.envd_version` | `str` | envd version (raw `envdVersion`) |
 | `.state` | `SandboxState \| str \| None` | Lifecycle state; unknown values fall back to the raw string |
 | `.name` | `str \| None` | Alias (raw `alias`) |
+| `.sandbox_name` | `str \| None` | Caller-specified stable routing name (raw `name`) |
 | `.metadata` | `dict[str, str]` | User metadata |
 
 ```python

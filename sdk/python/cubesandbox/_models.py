@@ -325,12 +325,19 @@ class SandboxInfo(dict[str, Any]):
 
     Mutating the dict does not update the typed attributes, and mutating an
     attribute does not update the raw dict snapshot.
+
+    Note: raw dict key ``"name"`` (``info["name"]``) is the caller-specified
+    stable routing name, while the attribute ``.name`` remains the template
+    alias (raw ``alias``). Use ``.sandbox_name`` for the routing name.
     """
 
     sandbox_id: str
     template_id: str
     sandbox_domain: str | None = None
     name: str | None = None
+    #: Caller-specified stable routing name (raw ``name``). Distinct from
+    #: ``name``, which stays the E2B-compatible template alias (raw ``alias``).
+    sandbox_name: str | None = None
     metadata: dict[str, str] = field(default_factory=dict)
     started_at: datetime | None = None
     end_at: datetime | None = None
@@ -360,6 +367,7 @@ class SandboxInfo(dict[str, Any]):
         optional = {
             "domain": self.sandbox_domain,
             "alias": self.name,
+            "name": self.sandbox_name,
             "startedAt": self.started_at.isoformat() if self.started_at else None,
             "endAt": self.end_at.isoformat() if self.end_at else None,
             "state": self.state.value if isinstance(self.state, SandboxState) else self.state,
@@ -383,6 +391,7 @@ class SandboxInfo(dict[str, Any]):
             template_id=data.get("templateID", ""),
             sandbox_domain=data.get("domain"),
             name=data.get("alias"),
+            sandbox_name=data.get("name") or None,
             metadata=data.get("metadata") or {},
             started_at=_parse_timestamp(data.get("startedAt")),
             end_at=_parse_timestamp(data.get("endAt")),

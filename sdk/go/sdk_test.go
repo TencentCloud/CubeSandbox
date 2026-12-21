@@ -170,13 +170,36 @@ func TestCreateOmitsOptionalFieldsAndRequiresTemplate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create returned error: %v", err)
 	}
-	for _, key := range []string{"allow_internet_access", "allowInternetAccess", "cpu", "memory", "rootfsSize"} {
+	for _, key := range []string{"allow_internet_access", "allowInternetAccess", "cpu", "memory", "rootfsSize", "name"} {
 		if _, ok := got[key]; ok {
 			t.Fatalf("%s should be omitted when unset: %#v", key, got)
 		}
 	}
 	if _, ok := got["network"]; ok {
 		t.Fatalf("network should be omitted when empty: %#v", got)
+	}
+}
+
+func TestCreateForwardsSandboxNameAndEchoesIt(t *testing.T) {
+	var got map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Fatalf("decode body: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		fmt.Fprint(w, `{"sandboxID":"sb-name-1","templateID":"tpl-env","name":"code-interpreter"}`)
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{APIURL: server.URL, TemplateID: "tpl-env", Timeout: 300 * time.Second})
+	sb, err := client.Create(context.Background(), CreateOptions{Name: "code-interpreter"})
+	if err != nil {
+		t.Fatalf("Create returned error: %v", err)
+	}
+	assertString(t, got, "name", "code-interpreter")
+	if sb.Name != "code-interpreter" {
+		t.Fatalf("Sandbox.Name=%q, want code-interpreter", sb.Name)
 	}
 }
 
@@ -1327,6 +1350,63 @@ func TestGetInfoDecodesCPUMilli(t *testing.T) {
 	}
 	if *info.CPUMilli != 500 {
 		t.Errorf("CPUMilli = %d, want 500", *info.CPUMilli)
+	}
+}
+
+func TestGetInfoDecodesSandboxName(t *testing.T) {
+	const sandboxID = "sb-name-1"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/sandboxes/"+sandboxID {
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		fmt.Fprint(w, `{"sandboxID":"sb-name-1","templateID":"tpl-test","clientID":"client-1","startedAt":"2026-05-14T00:00:00Z","envdVersion":"0.0.1","cpuCount":2,"memoryMB":512,"state":"running","name":"code-interpreter"}`)
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{APIURL: server.URL, TemplateID: "tpl-test"})
+	sb := &Sandbox{client: client, SandboxID: sandboxID}
+	info, err := sb.GetInfo(context.Background())
+	if err != nil {
+		t.Fatalf("GetInfo: %v", err)
+	}
+	if info.Name != "code-interpreter" {
+		t.Fatalf("GetInfo Name=%q, want code-interpreter", info.Name)
+	}
+}
+
+func TestListDecodesSandboxName(t *testing.T) {
+	const sandboxID = "sb-name-1"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `[{"sandboxID":"sb-name-1","templateID":"tpl-test","clientID":"client-1","startedAt":"2026-05-14T00:00:00Z","envdVersion":"0.0.1","cpuCount":2,"memoryMB":512,"state":"running","name":"code-interpreter"}]`)
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{APIURL: server.URL, TemplateID: "tpl-test"})
+	list, err := client.List(context.Background())
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(list) != 1 || list[0].Name != "code-interpreter" {
+		t.Fatalf("List=%#v, want sandbox %s named code-interpreter", list, sandboxID)
+	}
+}
+
+func TestListV2DecodesSandboxName(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v2/sandboxes" {
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		fmt.Fprint(w, `[{"sandboxID":"sb-name-1","templateID":"tpl-test","clientID":"client-1","startedAt":"2026-05-14T00:00:00Z","envdVersion":"0.0.1","cpuCount":2,"memoryMB":512,"state":"running","name":"code-interpreter"}]`)
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{APIURL: server.URL, TemplateID: "tpl-test"})
+	list, err := client.ListV2(context.Background())
+	if err != nil {
+		t.Fatalf("ListV2: %v", err)
+	}
+	if len(list) != 1 || list[0].Name != "code-interpreter" {
+		t.Fatalf("ListV2=%#v, want name code-interpreter", list)
 	}
 }
 

@@ -223,6 +223,9 @@ func (c *Client) createPayload(opts CreateOptions) (map[string]any, error) {
 	payload := map[string]any{
 		"templateID": templateID,
 	}
+	if opts.Name != "" {
+		payload["name"] = opts.Name
+	}
 	// Omitted when nil; see docs/guide/lifecycle.md.
 	if opts.Timeout != nil {
 		payload["timeout"] = timeoutPayloadSeconds(*opts.Timeout)

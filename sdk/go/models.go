@@ -15,9 +15,13 @@ type Sandbox struct {
 	cloneCleanup *cloneCleanup `json:"-"`
 	mcpToken     string
 
-	TemplateID         string `json:"templateID"`
-	SandboxID          string `json:"sandboxID"`
-	Alias              string `json:"alias,omitempty"`
+	TemplateID string `json:"templateID"`
+	SandboxID  string `json:"sandboxID"`
+	Alias      string `json:"alias,omitempty"`
+	// Name is the optional caller-specified stable routing name echoed by the
+	// create response. CubeProxy accepts it in host and path routes the same
+	// way as SandboxID, so URLs survive kill and recreate with the same name.
+	Name               string `json:"name,omitempty"`
 	ClientID           string `json:"clientID"`
 	EnvdVersion        string `json:"envdVersion"`
 	EnvdAccessToken    string `json:"envdAccessToken,omitempty"`
@@ -27,8 +31,11 @@ type Sandbox struct {
 
 // SandboxInfo is returned by list and get-info endpoints.
 type SandboxInfo struct {
-	TemplateID  string     `json:"templateID"`
-	Alias       string     `json:"alias,omitempty"`
+	TemplateID string `json:"templateID"`
+	Alias      string `json:"alias,omitempty"`
+	// Name is the optional caller-specified stable routing name echoed by the
+	// detail and list endpoints; empty when the sandbox has none.
+	Name        string     `json:"name,omitempty"`
 	SandboxID   string     `json:"sandboxID"`
 	ClientID    string     `json:"clientID"`
 	StartedAt   time.Time  `json:"startedAt"`
@@ -82,6 +89,14 @@ type NetworkOptions struct {
 
 type CreateOptions struct {
 	TemplateID string
+	// Name is the optional caller-specified stable routing name. CubeProxy
+	// accepts it in host (`<port>-<name>.<domain>`) and path
+	// (`/sandbox/<name>/<port>/`) routes the same way as sandbox_id, so URLs
+	// survive kill and recreate with the same name. Names match
+	// `^[a-z0-9][a-z0-9-]{0,63}$`, must not start with `tpl-` or `snap-`, and
+	// must not be a 32-hex sandbox ID. The name is unique among live sandboxes
+	// (duplicate → HTTP 409; invalid name → HTTP 400). Empty omits the field.
+	Name string
 	// Optional idle TTL; nil omits the field. See docs/guide/lifecycle.md.
 	Timeout             *time.Duration
 	EnvVars             map[string]string
