@@ -252,6 +252,7 @@ impl Container {
                 }
             }
         }
+        let rpc_timeout_nano = sb_conf.container_rpc_timeout().as_nanos() as i64;
         let c = Container {
             sandbox_id,
             id,
@@ -261,7 +262,7 @@ impl Container {
             log,
             sb_conf,
             info,
-            ctx: context::with_timeout(1000 * 1000 * 1000 * 10),
+            ctx: context::with_timeout(rpc_timeout_nano),
             state: None,
             execs: Arc::new(Mutex::new(HashMap::new())),
             tx_containerd,

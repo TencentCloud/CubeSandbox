@@ -10,6 +10,13 @@ common:
   disable_host_cgroup: true
   # Disable the legacy netfile.
   disable_host_netfile: true
+  # Raise CubeShim's default guest-agent RPC timeouts (sandbox context 3s,
+  # container context 10s) for hosts where guest init runs slower than the
+  # defaults, e.g. VMware nested virtualization (in-guest cgroup init has
+  # been observed at 6.6s). Milliseconds; Cubelet validates 1000..600000 at
+  # config load/hot-reload and CubeShim only raises timeouts, never lowers
+  # them. 0 / commented = shim defaults.
+  # shim_rpc_timeout_ms: 30000
   # Default DNS servers for guest containers.
   # When a template/request sets dns_config.servers, the whole guest DNS config
   # comes from the request (servers plus any request searches/options); defaults

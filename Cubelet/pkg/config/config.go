@@ -30,6 +30,9 @@ const ReloadInterval = 10 * time.Second
 const (
 	maxHostCPUOvercommitFactor = 20.0
 	maxHostMemOvercommitFactor = 3.0
+	// Keep in sync with CubeShim sandbox config MIN/MAX_RPC_TIMEOUT_MS.
+	minShimRPCTimeoutMs = 1000
+	maxShimRPCTimeoutMs = 600000
 )
 
 var (
@@ -131,6 +134,17 @@ type CommonConf struct {
 	EnablePFMode          bool          `yaml:"enable_pf_mode"`
 
 	DisableHostCgroup bool `yaml:"disable_host_cgroup"`
+
+	// ShimRPCTimeoutMs raises the CubeShim default guest-agent RPC timeouts
+	// (sandbox context 3s, container context 10s) by attaching the
+	// cube.shim.rpc_timeout_ms annotation to every sandbox spec this node
+	// creates. For hosts where guest init runs slower than the defaults
+	// (e.g. nested virtualization), set it above the slowest guest init
+	// step. 0 keeps the shim defaults; validate rejects values outside
+	// 1000..600000 (except 0) at config load/hot-reload so a typo keeps the
+	// previous config instead of failing every sandbox create on the node.
+	// CubeShim applies the value only where it exceeds a built-in default.
+	ShimRPCTimeoutMs int `yaml:"shim_rpc_timeout_ms"`
 
 	// DisableRestartPolicy stops new liveness probes and restart loops.
 	// In-flight loops exit at their next check. Default false (enabled).
@@ -258,6 +272,10 @@ func validate(cfg *Config) error {
 		}
 	}
 	if cfg.Common != nil {
+		if v := cfg.Common.ShimRPCTimeoutMs; v != 0 && (v < minShimRPCTimeoutMs || v > maxShimRPCTimeoutMs) {
+			return fmt.Errorf("invalid common.shim_rpc_timeout_ms: %d must be 0 (disabled) or in [%d, %d]",
+				v, minShimRPCTimeoutMs, maxShimRPCTimeoutMs)
+		}
 		for _, dns := range cfg.Common.DefaultDNSServers {
 			if net.ParseIP(dns) == nil {
 				return fmt.Errorf("invalid common.default_dns_servers entry: %q", dns)

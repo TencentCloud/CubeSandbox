@@ -306,9 +306,15 @@ const (
 	AnnotationsVMSpecKey    = "cube.vmmres"
 	AnnotationsRootfsKey    = "cube.rootfs.info"
 
-	AnnotationsNetCubeVips        = "cube.net.vips"
-	AnnotationsCgroupPath         = "cube.sandbox_cgroup_path"
-	AnnotationsRuntimeCfgPath     = "cube.runtime.config.path"
+	AnnotationsNetCubeVips    = "cube.net.vips"
+	AnnotationsCgroupPath     = "cube.sandbox_cgroup_path"
+	AnnotationsRuntimeCfgPath = "cube.runtime.config.path"
+	// AnnotationsShimRPCTimeout carries the shim_rpc_timeout_ms dynamicconf
+	// value into the sandbox spec so CubeShim raises its default guest-agent
+	// RPC timeouts on hosts where guest init is slower than the built-ins
+	// (e.g. nested virtualization). See CubeShim sandbox config for the
+	// accepted range and raise-only semantics.
+	AnnotationsShimRPCTimeout     = "cube.shim.rpc_timeout_ms"
 	AnnotationsVMOSImagePath      = "cube.vm.os-image.path"
 	AnnotationsVMKernelPath       = "cube.vm.kernel.path"
 	AnnotationsVMAgentPath        = "cube.vm.agent.path"

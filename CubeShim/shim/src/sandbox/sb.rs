@@ -64,6 +64,13 @@ const RECONNECT_BACKOFF_MS: u64 = 200;
 /// 3 s RPC timeout, a hung agent gets ~3 attempts rather than all 5.
 /// Fast-failing attempts exhaust RECONNECT_ATTEMPTS in ~1 s; this deadline
 /// only binds when an attempt hangs.
+/// When `cube.shim.rpc_timeout_ms` actually raises the sandbox RPC timeout
+/// (> 3 s), the deadline scales with it (attempts × effective timeout) so a
+/// raised timeout is not silently cut short here; the default stays 10 s.
+/// The scaled window counts only the RPC timeout: a parked attempt may also
+/// spend the 10 s connect budget plus the 200 ms backoff, and at the 600 s
+/// maximum the backstop is ~50 min while `TaskService::create` holds the
+/// sandbox and lifecycle locks. Values <= 3 s keep this 10 s deadline.
 const RECONNECT_DEADLINE: Duration = Duration::from_secs(10);
 
 /// How often the snapshot recovery task re-checks the lease and retries a
@@ -231,7 +238,9 @@ impl SandBox {
             client: None,
             spec: Spec::default(),
             conf: config::Config::default(),
-            ctx: context::with_timeout(1000 * 1000 * 1000 * 3),
+            ctx: context::with_timeout(
+                Duration::from_millis(config::DEFAULT_SANDBOX_RPC_TIMEOUT_MS).as_nanos() as i64,
+            ),
             ch: Some(Arc::new(Mutex::new(ch))),
             containers: Arc::new(Mutex::new(HashMap::new())),
             log,
@@ -298,6 +307,16 @@ impl SandBox {
         self.spec = spec;
         let annotations = self.spec.annotations();
         self.conf = config::Config::new(annotations)?;
+        if self.conf.sandbox_rpc_timeout_raised() {
+            let effective = self.conf.sandbox_rpc_timeout();
+            self.ctx = context::with_timeout(effective.as_nanos() as i64);
+            infof!(
+                self.log,
+                "sandbox rpc timeout raised to {}ms via {}",
+                effective.as_millis(),
+                config::ANNO_SHIM_RPC_TIMEOUT_MS
+            );
+        }
         if self.conf.app_snapshot_restore {
             let snapshot_base = annotations
                 .as_ref()
@@ -362,13 +381,22 @@ impl SandBox {
     /// RPC. What follows the first RPC is not retried: it is not idempotent,
     /// and reset_guest passing is the signal that the guest can serve again.
     /// A restored guest whose agent is dead pays the full 10 s deadline
-    /// before the create or resume fails.
+    /// before the create or resume fails (or attempts × the raised sandbox
+    /// timeout when `cube.shim.rpc_timeout_ms` actually raises it).
     async fn connect_agent_with_retry(&mut self, restore: bool) -> CResult<()> {
         // One stat for the whole sequence: a failed attempt that a later one
         // supersedes must not record an Err.
         let mut stat =
             restore.then(|| self.new_create_stat(stat_defer::CALLEE_ACT_RESET_VM.to_string()));
         let mut last_err: Option<String> = None;
+        let deadline = if self.conf.sandbox_rpc_timeout_raised() {
+            // Keep the ~attempts-long shape of the window when the RPC
+            // timeout is raised, so the backstop does not end the sequence
+            // before the first configured-length attempt can finish.
+            self.conf.sandbox_rpc_timeout() * RECONNECT_ATTEMPTS
+        } else {
+            RECONNECT_DEADLINE
+        };
         let retry = async {
             let max_attempts = if restore { RECONNECT_ATTEMPTS } else { 1 };
             let mut attempt = 0;
@@ -399,7 +427,7 @@ impl SandBox {
                 }
             }
         };
-        let res = match tokio::time::timeout(RECONNECT_DEADLINE, retry).await {
+        let res = match tokio::time::timeout(deadline, retry).await {
             Ok(res) => res,
             Err(_) => Err(format!(
                 "agent reconnect exceeded the deadline (last attempt: {})",

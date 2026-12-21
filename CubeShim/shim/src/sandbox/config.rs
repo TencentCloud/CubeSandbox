@@ -3,6 +3,7 @@
 //
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use cube_hypervisor::config::{BackendFsConfig, RateLimiterConfig};
 use cube_hypervisor::vm_config::DiskConfig;
@@ -50,6 +51,26 @@ pub use crate::hypervisor::config::{DEFAULT_AGENT_PATH, IMAGE_PATH, VIRTIO_FS_ID
 
 const KERNEL_SCF: &str = "/usr/local/services/cubetoolbox/cube-kernel-scf/vmlinux";
 
+/// Sandbox annotation that raises the shim's default guest-agent ttrpc RPC
+/// timeouts. Integer milliseconds; set by Cubelet from the
+/// `shim_rpc_timeout_ms` dynamicconf key for hosts where guest init runs
+/// slower than the built-in defaults (e.g. nested virtualization, where
+/// in-guest cgroup init has been observed at 6.6 s). Absent or `0` keeps the
+/// built-in defaults.
+pub const ANNO_SHIM_RPC_TIMEOUT_MS: &str = "cube.shim.rpc_timeout_ms";
+/// Built-in sandbox-level default guest-agent RPC timeout (3 s). Covers the
+/// sandbox context used by reset/stats/signal-style RPCs and the notify
+/// waits that inherit its timeout.
+pub const DEFAULT_SANDBOX_RPC_TIMEOUT_MS: u64 = 3_000;
+/// Built-in container-level default guest-agent RPC timeout (10 s). Covers
+/// the container context used by create/start/signal-style RPCs.
+pub const DEFAULT_CONTAINER_RPC_TIMEOUT_MS: u64 = 10_000;
+/// Accepted range for [`ANNO_SHIM_RPC_TIMEOUT_MS`] when non-zero. Values
+/// outside are rejected so a typo fails sandbox creation with a clear error
+/// instead of silently mis-timing every guest RPC.
+pub const MIN_RPC_TIMEOUT_MS: u64 = 1_000;
+pub const MAX_RPC_TIMEOUT_MS: u64 = 600_000;
+
 #[derive(Clone)]
 pub struct Config {
     pub net: Net,
@@ -77,6 +98,10 @@ pub struct Config {
     pub use_passfd_io: bool,
     /// Extra kernel cmdline parameters injected through annotations.
     pub extra_kernel_params: Vec<String>,
+    /// [`ANNO_SHIM_RPC_TIMEOUT_MS`] value in milliseconds; `0` keeps the
+    /// built-in defaults. See [`Config::sandbox_rpc_timeout`] and
+    /// [`Config::container_rpc_timeout`] for the effective values.
+    pub rpc_timeout_ms: u64,
 }
 
 impl Default for Config {
@@ -106,6 +131,7 @@ impl Default for Config {
             app_snapshot_restore: false,
             use_passfd_io: false,
             extra_kernel_params: Vec::new(),
+            rpc_timeout_ms: 0,
         }
     }
 }
@@ -191,6 +217,8 @@ impl Config {
             .get("cube.use_passfd_io")
             .map(|v| v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
+
+        let rpc_timeout_ms = parse_rpc_timeout_ms(anno)?;
 
         let mut cube_vips = String::new();
         if let Some(v) = anno.get(ANNO_CUBE_VIPS) {
@@ -284,6 +312,7 @@ impl Config {
             app_snapshot_restore,
             use_passfd_io,
             extra_kernel_params,
+            rpc_timeout_ms,
         };
         Ok(c)
     }
@@ -332,6 +361,54 @@ impl Config {
                 .collect();
         }
     }
+
+    /// Effective sandbox-level default guest-agent RPC timeout: the built-in
+    /// 3 s default, raised to [`ANNO_SHIM_RPC_TIMEOUT_MS`] when configured
+    /// larger. The annotation never lowers a built-in default.
+    pub fn sandbox_rpc_timeout(&self) -> Duration {
+        self.raised_rpc_timeout(DEFAULT_SANDBOX_RPC_TIMEOUT_MS)
+    }
+
+    /// Effective container-level default guest-agent RPC timeout: the
+    /// built-in 10 s default, raised to [`ANNO_SHIM_RPC_TIMEOUT_MS`] when
+    /// configured larger. The annotation never lowers a built-in default.
+    pub fn container_rpc_timeout(&self) -> Duration {
+        self.raised_rpc_timeout(DEFAULT_CONTAINER_RPC_TIMEOUT_MS)
+    }
+
+    fn raised_rpc_timeout(&self, default_ms: u64) -> Duration {
+        Duration::from_millis(default_ms.max(self.rpc_timeout_ms))
+    }
+
+    /// True only when [`ANNO_SHIM_RPC_TIMEOUT_MS`] actually raises the
+    /// built-in sandbox default (> 3 s). Values that raise neither default
+    /// (<= 3000 ms) keep the default reconnect deadline and raise no log.
+    pub fn sandbox_rpc_timeout_raised(&self) -> bool {
+        self.rpc_timeout_ms > DEFAULT_SANDBOX_RPC_TIMEOUT_MS
+    }
+}
+
+fn parse_rpc_timeout_ms(anno: &HashMap<String, String>) -> CResult<u64> {
+    let Some(raw) = anno.get(ANNO_SHIM_RPC_TIMEOUT_MS) else {
+        return Ok(0);
+    };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(0);
+    }
+    let ms: u64 = raw.parse().map_err(|_| {
+        format!(
+            "invalid {}:{}, expect integer milliseconds",
+            ANNO_SHIM_RPC_TIMEOUT_MS, raw
+        )
+    })?;
+    if ms != 0 && !(MIN_RPC_TIMEOUT_MS..=MAX_RPC_TIMEOUT_MS).contains(&ms) {
+        return Err(format!(
+            "{} {} out of range {}..={} (ms); 0 keeps the built-in default",
+            ANNO_SHIM_RPC_TIMEOUT_MS, ms, MIN_RPC_TIMEOUT_MS, MAX_RPC_TIMEOUT_MS
+        ));
+    }
+    Ok(ms)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -455,6 +532,7 @@ mod tests {
     use crate::common::utils::Utils;
     use crate::common::PRODUCT_CUBEBOX;
     use crate::sandbox::config::Config;
+    use crate::sandbox::config::ANNO_SHIM_RPC_TIMEOUT_MS;
     use crate::sandbox::config::ANNO_SNAPSHOT_BASE;
     use crate::sandbox::config::ANNO_SNAPSHOT_MEMORY_VOL_URL;
     use crate::sandbox::config::ANNO_VM_AGENT;
@@ -692,6 +770,110 @@ mod tests {
                 .unwrap()
                 .use_passfd_io
         );
+    }
+
+    #[test]
+    fn shim_rpc_timeout_annotation() {
+        let mut annotations = HashMap::<String, String>::new();
+        let res = r#"{"cpu": 1, "memory": 2048, "preserve_memory": 2048, "snap_memory": 2048}"#;
+        annotations.insert(ANNO_VM_RES.to_string(), res.to_string());
+
+        let config = Config::new(&Some(annotations.clone())).unwrap();
+        assert_eq!(config.rpc_timeout_ms, 0);
+        assert!(!config.sandbox_rpc_timeout_raised());
+        assert_eq!(
+            config.sandbox_rpc_timeout(),
+            std::time::Duration::from_secs(3)
+        );
+        assert_eq!(
+            config.container_rpc_timeout(),
+            std::time::Duration::from_secs(10)
+        );
+
+        // Raise both defaults above the annotation.
+        annotations.insert(ANNO_SHIM_RPC_TIMEOUT_MS.to_string(), "30000".to_string());
+        let config = Config::new(&Some(annotations.clone())).unwrap();
+        assert_eq!(config.rpc_timeout_ms, 30_000);
+        assert!(config.sandbox_rpc_timeout_raised());
+        assert_eq!(
+            config.sandbox_rpc_timeout(),
+            std::time::Duration::from_secs(30)
+        );
+        assert_eq!(
+            config.container_rpc_timeout(),
+            std::time::Duration::from_secs(30)
+        );
+
+        // Values below a built-in default never lower it.
+        annotations.insert(ANNO_SHIM_RPC_TIMEOUT_MS.to_string(), "5000".to_string());
+        let config = Config::new(&Some(annotations.clone())).unwrap();
+        assert!(config.sandbox_rpc_timeout_raised());
+        assert_eq!(
+            config.sandbox_rpc_timeout(),
+            std::time::Duration::from_secs(5)
+        );
+        assert_eq!(
+            config.container_rpc_timeout(),
+            std::time::Duration::from_secs(10)
+        );
+
+        // Sub-default values (1000..=3000 ms) raise neither default and
+        // therefore have no reconnect-deadline or logging side effects.
+        for sub_default in ["1000", "2999", "3000"] {
+            annotations.insert(
+                ANNO_SHIM_RPC_TIMEOUT_MS.to_string(),
+                sub_default.to_string(),
+            );
+            let config = Config::new(&Some(annotations.clone())).unwrap();
+            assert!(!config.sandbox_rpc_timeout_raised());
+            assert_eq!(
+                config.sandbox_rpc_timeout(),
+                std::time::Duration::from_secs(3)
+            );
+            assert_eq!(
+                config.container_rpc_timeout(),
+                std::time::Duration::from_secs(10)
+            );
+        }
+
+        // The first value above the sandbox default counts as a raise.
+        annotations.insert(ANNO_SHIM_RPC_TIMEOUT_MS.to_string(), "3001".to_string());
+        let config = Config::new(&Some(annotations.clone())).unwrap();
+        assert!(config.sandbox_rpc_timeout_raised());
+        assert_eq!(
+            config.sandbox_rpc_timeout(),
+            std::time::Duration::from_millis(3001)
+        );
+
+        // "0" and empty keep the defaults.
+        for disabled in ["0", "  "] {
+            annotations.insert(ANNO_SHIM_RPC_TIMEOUT_MS.to_string(), disabled.to_string());
+            let config = Config::new(&Some(annotations.clone())).unwrap();
+            assert_eq!(config.rpc_timeout_ms, 0);
+            assert!(!config.sandbox_rpc_timeout_raised());
+            assert_eq!(
+                config.container_rpc_timeout(),
+                std::time::Duration::from_secs(10)
+            );
+        }
+
+        // Whitespace around the number is accepted.
+        annotations.insert(ANNO_SHIM_RPC_TIMEOUT_MS.to_string(), " 15000 ".to_string());
+        let config = Config::new(&Some(annotations.clone())).unwrap();
+        assert_eq!(config.rpc_timeout_ms, 15_000);
+
+        // Boundary values are accepted.
+        annotations.insert(ANNO_SHIM_RPC_TIMEOUT_MS.to_string(), "1000".to_string());
+        assert!(Config::new(&Some(annotations.clone())).is_ok());
+        annotations.insert(ANNO_SHIM_RPC_TIMEOUT_MS.to_string(), "600000".to_string());
+        assert!(Config::new(&Some(annotations.clone())).is_ok());
+
+        // Unparsable and out-of-range values fail loudly.
+        for bad in ["abc", "-1", "999", "600001"] {
+            annotations.insert(ANNO_SHIM_RPC_TIMEOUT_MS.to_string(), bad.to_string());
+            let ret = Config::new(&Some(annotations.clone()));
+            assert!(ret.is_err(), "value {} must be rejected", bad);
+        }
     }
 
     #[test]

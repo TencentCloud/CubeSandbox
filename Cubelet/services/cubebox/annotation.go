@@ -87,6 +87,9 @@ func genContainerAnnotationReq(ctx context.Context, c *cubebox.ContainerConfig, 
 	// Drop the sandbox-wide cmdline annotation here so WithCubeFsAnnotation stays
 	// the single assembly point; it is never written per container.
 	delete(anno, constants.AnnotationVMKernelCmdlineAppend)
+	// Operator-only knob: Cubelet attaches this annotation from its own
+	// dynamicconf; a user-supplied value must never reach the shim.
+	delete(anno, constants.AnnotationsShimRPCTimeout)
 	return oci.WithAnnotations(anno)
 }
 
