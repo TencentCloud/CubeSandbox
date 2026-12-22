@@ -22,9 +22,10 @@ install only ``requirements.txt`` stay green.
 from __future__ import annotations
 
 import importlib.metadata
-import inspect
 
 import pytest
+
+from adapters.e2b_adapter import _accepts_keyword
 
 pytestmark = [
     pytest.mark.framework,
@@ -93,15 +94,17 @@ def _new_sandbox_classes() -> tuple:
 def test_sandbox_create_signature_carries_resource_kwargs(e2b_version):
     import e2b
 
-    parameters = inspect.signature(e2b.Sandbox.create).parameters
+    # "accepted" means a named parameter or a **kwargs passthrough — the
+    # suite's own _accepts_keyword() predicate (review of #2874), not a
+    # check that the SDK happens to name the parameter explicitly.
     if e2b_version >= CPU_COUNT_FLOOR:
-        assert "cpu_count" in parameters, (
-            f"e2b {e2b_version} Sandbox.create lost the cpu_count kwarg "
+        assert _accepts_keyword(e2b.Sandbox.create, "cpu_count"), (
+            f"e2b {e2b_version} Sandbox.create no longer accepts cpu_count "
             "(the >= 2.64.0 wire contract)"
         )
     if e2b_version >= MEMORY_MB_FLOOR:
-        assert "memory_mb" in parameters, (
-            f"e2b {e2b_version} Sandbox.create lost the memory_mb kwarg "
+        assert _accepts_keyword(e2b.Sandbox.create, "memory_mb"), (
+            f"e2b {e2b_version} Sandbox.create no longer accepts memory_mb "
             "(the >= 2.66.0 wire contract)"
         )
 

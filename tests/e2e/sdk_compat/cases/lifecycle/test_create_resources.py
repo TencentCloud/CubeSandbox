@@ -7,35 +7,28 @@ on (issue #2873: CubeAPI silently dropped the E2B spellings):
 
 * The CubeSandbox SDK sends ``cpu`` (millicores) / ``memory`` (MiB).
 * The E2B SDK sends ``cpuCount`` (whole vCPUs) since 2.64.0 and ``memoryMB``
-  (MiB) since 2.66.0. Verified against the published e2b wheels: 2.63.0 has
-  neither field on ``NewSandbox``, 2.64.0 adds ``cpu_count`` -> ``cpuCount``,
-  and 2.66.0 adds ``memory_mb`` -> ``memoryMB``.
+  (MiB) since 2.66.0. Verified against the published e2b wheels and recorded
+  in ``e2b-versions.txt``; the hermetic counterpart in
+  ``cases/framework/test_e2b_create_wire_contract.py`` re-checks the
+  installed SDK offline.
 
 CubeAPI must reconcile both spellings into the same resources override and
 report the effective size back as ``cpuCount`` (vCPUs) / ``memoryMB`` (MiB);
 otherwise an E2B SDK create silently falls back to the template defaults.
 
-The requested sizes sit deliberately above the suite's 2C/1G template
-baseline (``BOOT_CPU_MCORES = 2000`` / ``BOOT_MEMORY_MB = 1024`` in
-``cases/templates/test_dynamic_resize.py``): if CubeAPI dropped
-``cpuCount`` / ``memoryMB`` again, the sandbox would boot at the template
-baseline and the assertions below would fail on the mismatch instead of
-passing on coincidentally equal values.
-
-The requested sizes may still fall outside the target template's
-``[cpu, maxCpu]`` / ``[memory, maxMemory]`` range on a given deployment.
-Only CubeMaster's resource-range rejections skip the case — and only when
-the rejection message echoes the value this case actually requested; any
-other 4xx (including a 400 caused by ``cpuCount`` / ``memoryMB`` being
-mis-parsed) fails it. The acceptance rules are deployment-specific and
-asserted by the CubeAPI unit tests, while this case locks the names and
-units of the round trip.
+The case plans its request from the target template's own recorded create
+request (``TemplateDetail.createRequest``): it asks for a genuine scale-up —
+one whole vCPU above boot and/or +128 MiB, on whichever axes the template's
+``maxCpu`` / ``maxMemory`` ceilings allow — and asserts the reported sizes
+match the request. Templates that cannot serve a scale-up skip up front with
+an explicit reason; once the preflight has proven a real scale-up, any create
+failure fails the case, because a rejection can no longer be a legitimate
+deployment limit.
 """
 
 from __future__ import annotations
 
 import importlib.metadata
-import re
 
 import pytest
 from adapters import create_adapter_with_capacity_retry
@@ -48,20 +41,16 @@ pytestmark = [
     pytest.mark.p1,
 ]
 
-# The locked pair: 4 vCPUs and 2048 MiB, reported back as cpuCount=4 and
-# memoryMB=2048. Deliberately above the suite's 2C/1G template baseline
-# (BOOT_CPU_MCORES = 2000 / BOOT_MEMORY_MB = 1024 in
-# cases/templates/test_dynamic_resize.py) so a dropped create override boots
-# at baseline and fails the assertions below instead of coinciding with the
-# request. Per-backend create kwargs differ in units because the SDK kwarg
-# names collide with different meanings: the CubeSandbox SDK counts
-# millicores, the E2B SDK counts vCPUs (memory is MiB in both).
-REQUESTED_VCPUS = 4
-REQUESTED_MEMORY_MIB = 2048
+# Per-backend create kwargs differ in units because the SDK kwarg names
+# collide with different meanings: the CubeSandbox SDK counts millicores,
+# the E2B SDK counts vCPUs (memory is MiB in both).
+CPU_STEP_MILLI = 1000
+MEMORY_STEP_MIB = 128
 
-# Floor for the e2b backend: NewSandbox carries cpuCount since SDK 2.64.0 and
-# memoryMB since 2.66.0, so the pair only round-trips from 2.66.0 on.
-E2B_CREATE_RESOURCES_FLOOR = (2, 66, 0)
+# Floors for the e2b backend: NewSandbox carries cpuCount since SDK 2.64.0
+# and memoryMB since 2.66.0, so each axis only round-trips from its floor on.
+E2B_CPU_COUNT_FLOOR = (2, 64, 0)
+E2B_MEMORY_MB_FLOOR = (2, 66, 0)
 
 
 def _e2b_sdk_version() -> tuple[int, int, int] | None:
@@ -85,61 +74,121 @@ def _e2b_sdk_version() -> tuple[int, int, int] | None:
     return parts[0], parts[1], parts[2]
 
 
-def _create_resources_options(backend: str) -> dict:
-    if backend == "e2b":
-        return {"cpu_count": REQUESTED_VCPUS, "memory_mb": REQUESTED_MEMORY_MIB}
-    return {
-        "cpu_count": REQUESTED_VCPUS * 1000,
-        "memory_mb": REQUESTED_MEMORY_MIB,
-    }
+def _fetch_template(sdk_e2e_config) -> dict:
+    from adapters.api_adapter import ApiClient
+
+    api = ApiClient(sdk_e2e_config)
+    try:
+        return api.get_template(sdk_e2e_config.cube_template_id)
+    finally:
+        api.close()
 
 
-# CubeMaster's resource-range rejection messages echo the requested value,
-# e.g. "requested cpu (4) must be >= template cpu (2)", "requested cpu (9)
-# exceeds template max_cpu (8)" or "requested memory (3072Mi) exceeds
-# template max_memory (2048Mi)". A 4xx therefore only counts as the known
-# deployment-capability skip when such a range echo is present AND the
-# echoed number is the value this case actually requested — otherwise a 400
-# raised by a mis-parsed cpuCount/memoryMB (whose echo would name a
-# different magnitude) or any unrelated 4xx fails the case instead of
-# silently skipping it.
-_RANGE_ECHOES = (
-    (re.compile(r"requested cpu \((\d+)\)"), REQUESTED_VCPUS),
-    (re.compile(r"requested memory \((\d+)Mi\)"), REQUESTED_MEMORY_MIB),
-)
+def _template_resource_bounds(create_request: object) -> dict:
+    """Extract boot/ceiling resources from a template's recorded create request.
+
+    ``TemplateDetail.createRequest`` mirrors the ``POST /templates`` body
+    (``CreateTemplateRequest``): ``cpu`` and ``maxCpu`` in millicores,
+    ``memory`` and ``maxMemory`` in MiB. All fields are optional; a missing
+    ceiling means CubeMaster falls back to the boot size as the maximum, so
+    the axis has no scale-up headroom.
+    """
+    if not isinstance(create_request, dict):
+        return {}
+    bounds: dict = {}
+
+    def _int_value(key: str) -> int | None:
+        value = create_request.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+        return None
+
+    boot_cpu_milli = _int_value("cpu")
+    if boot_cpu_milli is not None:
+        bounds["boot_cpu_milli"] = boot_cpu_milli
+        max_cpu_milli = _int_value("maxCpu")
+        if max_cpu_milli is not None:
+            bounds["max_cpu_vcpus"] = max_cpu_milli // 1000
+    boot_memory_mib = _int_value("memory")
+    if boot_memory_mib is not None:
+        bounds["boot_memory_mib"] = boot_memory_mib
+        max_memory_mib = _int_value("maxMemory")
+        if max_memory_mib is not None:
+            bounds["max_memory_mib"] = max_memory_mib
+    return bounds
 
 
-def _is_template_range_rejection(exc: BaseException) -> bool:
-    """True only for CubeMaster resource-range rejections of *this* request."""
-    status_code = getattr(exc, "status_code", None)
-    text = str(exc)
-    is_client_error = (
-        isinstance(status_code, int) and 400 <= status_code < 500
-    ) or "400" in text
-    if not is_client_error:
-        return False
-    echoes = [
-        int(match.group(1)) == expected
-        for pattern, expected in _RANGE_ECHOES
-        for match in pattern.finditer(text)
-    ]
-    # A 4xx without any range echo is not a deployment-capability skip.
-    return bool(echoes) and all(echoes)
+def _plan_scale_up(bounds: dict) -> dict:
+    """Plan a genuine scale-up: strictly above boot, within ceilings, aligned."""
+    request: dict = {}
+    boot_cpu_milli = bounds.get("boot_cpu_milli")
+    max_cpu_vcpus = bounds.get("max_cpu_vcpus")
+    if boot_cpu_milli is not None and max_cpu_vcpus is not None:
+        next_vcpus = boot_cpu_milli // CPU_STEP_MILLI + 1
+        if next_vcpus <= max_cpu_vcpus:
+            request["cpu_vcpus"] = next_vcpus
+    boot_memory_mib = bounds.get("boot_memory_mib")
+    max_memory_mib = bounds.get("max_memory_mib")
+    if boot_memory_mib is not None and max_memory_mib is not None:
+        next_memory_mib = boot_memory_mib + MEMORY_STEP_MIB
+        if next_memory_mib <= max_memory_mib:
+            request["memory_mib"] = next_memory_mib
+    return request
+
+
+def _describe_bounds(bounds: dict) -> str:
+    return (
+        f"boot cpu {bounds.get('boot_cpu_milli', '?')}m / max "
+        f"{bounds.get('max_cpu_vcpus', '?')} vCPUs, boot memory "
+        f"{bounds.get('boot_memory_mib', '?')}Mi / max "
+        f"{bounds.get('max_memory_mib', '?')}Mi"
+    )
+
+
+def _create_resources_options(backend: str, request: dict) -> dict:
+    options: dict = {}
+    cpu_vcpus = request.get("cpu_vcpus")
+    if cpu_vcpus is not None:
+        options["cpu_count"] = cpu_vcpus if backend == "e2b" else cpu_vcpus * 1000
+    memory_mib = request.get("memory_mib")
+    if memory_mib is not None:
+        options["memory_mb"] = memory_mib
+    return options
 
 
 def test_create_resources_reported_in_info(sdk_backend, sdk_e2e_config):
     if not sdk_e2e_config.cube_template_id:
         pytest.skip("CUBE_TEMPLATE_ID or --cube-template-id is required for SDK E2E")
 
+    template = _fetch_template(sdk_e2e_config)
+    if not template:
+        pytest.skip(
+            f"CUBE_TEMPLATE_ID {sdk_e2e_config.cube_template_id!r} not found "
+            "via GET /templates/{id}"
+        )
+    bounds = _template_resource_bounds(template.get("createRequest"))
+    request = _plan_scale_up(bounds)
+    if not request:
+        pytest.skip(
+            "target template cannot serve a scale-up to plan a request from "
+            f"({_describe_bounds(bounds)}); "
+            "a create override would be a no-op or a legitimate range rejection, "
+            "so the round trip cannot be exercised here"
+        )
+
     if sdk_backend == "e2b":
         version = _e2b_sdk_version()
         if version is None:
             pytest.skip("e2b SDK not installed or its version is unparseable here")
-        if version < E2B_CREATE_RESOURCES_FLOOR:
+        if "cpu_vcpus" in request and version < E2B_CPU_COUNT_FLOOR:
             pytest.skip(
-                f"installed e2b SDK {version} predates cpuCount/memoryMB "
-                f"(cpuCount since 2.64.0, memoryMB since 2.66.0); need >= "
-                f"{E2B_CREATE_RESOURCES_FLOOR}"
+                f"installed e2b SDK {version} predates cpuCount "
+                f"(since 2.64.0); need >= {E2B_CPU_COUNT_FLOOR}"
+            )
+        if "memory_mib" in request and version < E2B_MEMORY_MB_FLOOR:
+            pytest.skip(
+                f"installed e2b SDK {version} predates memoryMB "
+                f"(since 2.66.0); need >= {E2B_MEMORY_MB_FLOOR}"
             )
 
     adapter = None
@@ -153,41 +202,39 @@ def test_create_resources_reported_in_info(sdk_backend, sdk_e2e_config):
                     "test_role": "create_resources",
                     "test_backend": sdk_backend,
                 },
-                create_options=_create_resources_options(sdk_backend),
+                create_options=_create_resources_options(sdk_backend, request),
             )
         except ImportError as exc:
             pytest.skip(f"backend SDK unavailable: {exc}")
-        except Exception as exc:
-            if _is_template_range_rejection(exc):
-                pytest.skip(
-                    "target template rejected the requested "
-                    f"{REQUESTED_VCPUS} vCPU / {REQUESTED_MEMORY_MIB} MiB "
-                    f"create override: {exc}"
-                )
-            raise
-
+        # No skip on create rejections: the preflight proved the request is a
+        # real scale-up within [boot, max] with an aligned delta, so a range
+        # rejection would be a contract bug (e.g. mis-parsed cpuCount /
+        # memoryMB) and must fail rather than skip.
         raw = adapter.info().raw
-        reported_cpu = raw.get("cpuCount")
-        reported_memory = raw.get("memoryMB")
-        assert reported_cpu is not None, (
-            f"backend {sdk_backend!r} sandbox info does not report cpuCount; "
-            "the requested create resources were likely dropped (issue #2873 "
-            f"contract); raw={raw!r}"
-        )
-        assert reported_memory is not None, (
-            f"backend {sdk_backend!r} sandbox info does not report memoryMB; "
-            "the requested create resources were likely dropped (issue #2873 "
-            f"contract); raw={raw!r}"
-        )
-        assert int(reported_cpu) == REQUESTED_VCPUS, (
-            f"reported cpuCount={reported_cpu!r} does not match the requested "
-            f"{REQUESTED_VCPUS} vCPUs (create units drifted); raw={raw!r}"
-        )
-        assert int(reported_memory) == REQUESTED_MEMORY_MIB, (
-            f"reported memoryMB={reported_memory!r} does not match the "
-            f"requested {REQUESTED_MEMORY_MIB} MiB (create units drifted); "
-            f"raw={raw!r}"
-        )
+        cpu_vcpus = request.get("cpu_vcpus")
+        if cpu_vcpus is not None:
+            reported_cpu = raw.get("cpuCount")
+            assert reported_cpu is not None, (
+                f"backend {sdk_backend!r} sandbox info does not report cpuCount; "
+                "the requested create resources were likely dropped (issue #2873 "
+                f"contract); raw={raw!r}"
+            )
+            assert int(reported_cpu) == cpu_vcpus, (
+                f"reported cpuCount={reported_cpu!r} does not match the requested "
+                f"{cpu_vcpus} vCPUs (create units drifted); raw={raw!r}"
+            )
+        memory_mib = request.get("memory_mib")
+        if memory_mib is not None:
+            reported_memory = raw.get("memoryMB")
+            assert reported_memory is not None, (
+                f"backend {sdk_backend!r} sandbox info does not report memoryMB; "
+                "the requested create resources were likely dropped (issue #2873 "
+                f"contract); raw={raw!r}"
+            )
+            assert int(reported_memory) == memory_mib, (
+                f"reported memoryMB={reported_memory!r} does not match the "
+                f"requested {memory_mib} MiB (create units drifted); raw={raw!r}"
+            )
     finally:
         if adapter is not None:
             safe_kill(adapter, sdk_e2e_config)
