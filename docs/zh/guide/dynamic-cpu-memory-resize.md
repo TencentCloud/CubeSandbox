@@ -20,6 +20,8 @@
 ## 参数单位与约束规则
 
 > **单位注意**：REST API、CLI、Go SDK 中的 `cpu` / `maxCpu`，Python SDK 中的 `cpu_count` / `max_cpu_count`，以及 Node.js SDK 中的 `cpuCount` / `maxCpuCount`，单位均为**毫核（millicores）**而非 vCPU 核数——例如 **2 核传 `2000`**、**4 核传 `4000`**、**8 核传 `8000`**。内存参数单位为 **MiB**。`rootfsSize` 使用与 `writableLayerSize` 相同的 **Kubernetes 容量字符串**（例如 `"2560Mi"`、`"4Gi"`、`"20Gi"`）。
+>
+> **E2B 兼容例外**：`POST /sandboxes` 与 `POST /v2/sandboxes` 额外接受的 `cpuCount` / `memoryMB` 请求字段遵循 E2B 线上协议约定，不适用上表单位规则：`cpuCount` 以整数 **vCPU** 计（`2` 表示 2 核），`memoryMB` 以 **MiB** 计。注意该字段名与 Node.js SDK 的 `cpuCount` 选项（毫核）同名不同义，直接调用 REST 的使用方切勿混淆两者。
 
 ### CPU 与内存
 

@@ -15,16 +15,27 @@ CubeAPI must reconcile both spellings into the same resources override and
 report the effective size back as ``cpuCount`` (vCPUs) / ``memoryMB`` (MiB);
 otherwise an E2B SDK create silently falls back to the template defaults.
 
-The requested sizes may fall outside the target template's
-``[cpu, maxCpu]`` / ``[memory, maxMemory]`` range on a given deployment. Such
-create rejections skip the case: the acceptance rules are deployment-specific
-and asserted by the CubeAPI unit tests, while this case locks the names and
+The requested sizes sit deliberately above the suite's 2C/1G template
+baseline (``BOOT_CPU_MCORES = 2000`` / ``BOOT_MEMORY_MB = 1024`` in
+``cases/templates/test_dynamic_resize.py``): if CubeAPI dropped
+``cpuCount`` / ``memoryMB`` again, the sandbox would boot at the template
+baseline and the assertions below would fail on the mismatch instead of
+passing on coincidentally equal values.
+
+The requested sizes may still fall outside the target template's
+``[cpu, maxCpu]`` / ``[memory, maxMemory]`` range on a given deployment.
+Only CubeMaster's resource-range rejections skip the case — and only when
+the rejection message echoes the value this case actually requested; any
+other 4xx (including a 400 caused by ``cpuCount`` / ``memoryMB`` being
+mis-parsed) fails it. The acceptance rules are deployment-specific and
+asserted by the CubeAPI unit tests, while this case locks the names and
 units of the round trip.
 """
 
 from __future__ import annotations
 
 import importlib.metadata
+import re
 
 import pytest
 from adapters import create_adapter_with_capacity_retry
@@ -37,12 +48,16 @@ pytestmark = [
     pytest.mark.p1,
 ]
 
-# The locked pair: 2 vCPUs and 1024 MiB, reported back as cpuCount=2 and
-# memoryMB=1024. Per-backend create kwargs differ in units because the SDK
-# kwarg names collide with different meanings: the CubeSandbox SDK counts
+# The locked pair: 4 vCPUs and 2048 MiB, reported back as cpuCount=4 and
+# memoryMB=2048. Deliberately above the suite's 2C/1G template baseline
+# (BOOT_CPU_MCORES = 2000 / BOOT_MEMORY_MB = 1024 in
+# cases/templates/test_dynamic_resize.py) so a dropped create override boots
+# at baseline and fails the assertions below instead of coinciding with the
+# request. Per-backend create kwargs differ in units because the SDK kwarg
+# names collide with different meanings: the CubeSandbox SDK counts
 # millicores, the E2B SDK counts vCPUs (memory is MiB in both).
-REQUESTED_VCPUS = 2
-REQUESTED_MEMORY_MIB = 1024
+REQUESTED_VCPUS = 4
+REQUESTED_MEMORY_MIB = 2048
 
 # Floor for the e2b backend: NewSandbox carries cpuCount since SDK 2.64.0 and
 # memoryMB since 2.66.0, so the pair only round-trips from 2.66.0 on.
@@ -79,11 +94,37 @@ def _create_resources_options(backend: str) -> dict:
     }
 
 
-def _is_create_rejection(exc: BaseException) -> bool:
+# CubeMaster's resource-range rejection messages echo the requested value,
+# e.g. "requested cpu (4) must be >= template cpu (2)", "requested cpu (9)
+# exceeds template max_cpu (8)" or "requested memory (3072Mi) exceeds
+# template max_memory (2048Mi)". A 4xx therefore only counts as the known
+# deployment-capability skip when such a range echo is present AND the
+# echoed number is the value this case actually requested — otherwise a 400
+# raised by a mis-parsed cpuCount/memoryMB (whose echo would name a
+# different magnitude) or any unrelated 4xx fails the case instead of
+# silently skipping it.
+_RANGE_ECHOES = (
+    (re.compile(r"requested cpu \((\d+)\)"), REQUESTED_VCPUS),
+    (re.compile(r"requested memory \((\d+)Mi\)"), REQUESTED_MEMORY_MIB),
+)
+
+
+def _is_template_range_rejection(exc: BaseException) -> bool:
+    """True only for CubeMaster resource-range rejections of *this* request."""
     status_code = getattr(exc, "status_code", None)
-    if isinstance(status_code, int) and 400 <= status_code < 500:
-        return True
-    return "400" in str(exc)
+    text = str(exc)
+    is_client_error = (
+        isinstance(status_code, int) and 400 <= status_code < 500
+    ) or "400" in text
+    if not is_client_error:
+        return False
+    echoes = [
+        int(match.group(1)) == expected
+        for pattern, expected in _RANGE_ECHOES
+        for match in pattern.finditer(text)
+    ]
+    # A 4xx without any range echo is not a deployment-capability skip.
+    return bool(echoes) and all(echoes)
 
 
 def test_create_resources_reported_in_info(sdk_backend, sdk_e2e_config):
@@ -117,7 +158,7 @@ def test_create_resources_reported_in_info(sdk_backend, sdk_e2e_config):
         except ImportError as exc:
             pytest.skip(f"backend SDK unavailable: {exc}")
         except Exception as exc:
-            if _is_create_rejection(exc):
+            if _is_template_range_rejection(exc):
                 pytest.skip(
                     "target template rejected the requested "
                     f"{REQUESTED_VCPUS} vCPU / {REQUESTED_MEMORY_MIB} MiB "

@@ -46,6 +46,37 @@ e2b==2.29.5
 # interpreter package can pair with, so it is the ceiling, not 2.35.0.
 e2b==2.37.1
 
+# --- Offline wheel record: create-resources wire contract (2026-12-22) -------
+# Recorded while landing the CubeAPI fix for the E2B create spellings
+# (issue #2873, PR #2874), by inspecting the published e2b wheels offline —
+# one fresh virtualenv per version, seconds each, NO live backend. Scope is
+# narrow on purpose: which field names the create request models carry and
+# which units they pass through. These are NOT suite validation rows: no
+# line below has been run against a live CubeSandbox backend, and the
+# interpreter-pairing constraints in the sections below still apply
+# independently.
+#
+#   2.63.0  new_sandbox.py / new_sandbox_v2.py carry neither field; both
+#           models reject cpu_count/memory_mb kwargs (floor of the contract)
+#   2.64.0  Sandbox.create gains cpu_count; NewSandbox(.v2).to_dict()
+#           serializes it verbatim as "cpuCount" (whole vCPUs)
+#   2.66.0  Sandbox.create gains memory_mb; NewSandbox(.v2).to_dict()
+#           serializes it verbatim as "memoryMB" (MiB)
+#
+# The hermetic assertions in
+# cases/framework/test_e2b_create_wire_contract.py re-check the installed
+# version automatically wherever e2b is installed. To re-confirm the
+# boundary by hand (fresh venv, no backend):
+#
+#   python3 -m venv "/tmp/e2b-<v>" && "/tmp/e2b-<v>/bin/pip" -q install "e2b==<v>"
+#   "/tmp/e2b-<v>/bin/python" -c "from e2b.api.client.models.new_sandbox_v2 import NewSandboxV2 as M; print(M(template_id='t', cpu_count=4, memory_mb=2048).to_dict())"
+#
+# (2.63.0 rejects both kwargs with a TypeError; 2.64.0 rejects memory_mb;
+# 2.66.0 prints {'templateID': 't', 'cpuCount': 4, 'memoryMB': 2048}.)
+e2b==2.63.0
+e2b==2.64.0
+e2b==2.66.0
+
 # --- The two E2B packages do not agree with each other -----------------------
 # Worth stating before the individual pairings, because the packages' own
 # metadata does not describe the working set in either direction:
