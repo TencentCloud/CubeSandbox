@@ -38,6 +38,11 @@ const (
 	allowDelete  = "cube.tencent.com/allow-sts-delete"
 	// forceRetire skips the healthy-node delete-check gate on the node annotation.
 	forceRetire = "cube.tencent.com/force-retire"
+	// The StatefulSet controller stamps Pods with controller-revision-hash=<set name>-<revision>,
+	// where the revision suffix adds up to 10 bytes, so the set name must stay within 52 bytes to
+	// keep that label under the 63-byte label limit.
+	maxSetNameBytes = 52
+	prefixHashBytes = 6
 )
 
 var claimResource = schema.GroupVersionResource{Group: "networking.tke.cloud.tencent.com", Version: "v1", Resource: "vpcipclaims"}
@@ -294,6 +299,14 @@ func (c *controller) reconcileNodes(ctx context.Context, config *core.ConfigMap,
 		if current != nil {
 			phase = current.Annotations[upgradePhaseKey]
 			finishProvisioning = phase == "" && current.Annotations[provisioningKey] != "" && stable(current)
+			if current.DeletionTimestamp == nil && current.Name != desired.Name && current.Status.ReadyReplicas == 0 {
+				log.Printf("replace StatefulSet %s with %s for node %s: existing set has no ready Pods", current.Name, desired.Name, node.Name)
+				err := sets.Delete(ctx, current.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &current.UID}, PropagationPolicy: ptr.To(metav1.DeletePropagationForeground)})
+				if err != nil && !apierrors.IsNotFound(err) {
+					return err
+				}
+				continue
+			}
 		}
 		if phase == "" {
 			blocked, started, err := c.reconcileAuxiliaries(ctx, config, options, node, live, current == nil, inScope && !finishProvisioning, canStart, beforeCubeNode)
@@ -578,13 +591,13 @@ func desiredSet(config *core.ConfigMap, options settings, template *core.PodTemp
 	pod.Labels[nodeKey] = key
 	metadata := labels.Merge(pod.Labels, map[string]string{managedLabel: managedValue, nodeHash: hash})
 	encoded, _ := json.Marshal(pod)
-	// The StatefulSet controller stamps Pods with controller-revision-hash=<set name>-<revision>,
-	// where the revision suffix is up to 10 bytes, so the set name must stay within 52 bytes to
-	// keep that label under the 63-byte label limit.
 	prefix := options.NamePrefix
-	if len(prefix) > 51-len(key) {
+	if len(prefix) > maxSetNameBytes-1-len(key) {
 		digest := fmt.Sprintf("%x", sha256.Sum256([]byte(prefix)))
-		prefix = strings.TrimRight(prefix[:44-len(key)], "-.") + "-" + digest[:6]
+		// The hashed form is <prefix>-<6 hex>-<key>, so cap the kept prefix at
+		// maxSetNameBytes - 1 - prefixHashBytes - 1 - len(key) bytes.
+		keep := maxSetNameBytes - 1 - prefixHashBytes - 1 - len(key)
+		prefix = strings.TrimRight(prefix[:keep], "-.") + "-" + digest[:prefixHashBytes]
 	}
 	return &apps.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{

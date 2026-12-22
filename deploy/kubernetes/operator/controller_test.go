@@ -216,7 +216,7 @@ func TestDesiredSetNameFitsControllerRevisionLabel(t *testing.T) {
 		"IP-203-0-113-7." + strings.Repeat("z", 64) + ".compute.internal",
 	}
 	seen := make(map[string]string)
-	for _, prefix := range []string{options.NamePrefix, "cube-node-prod-a1", strings.Repeat("long-prefix-", 10)} {
+	for _, prefix := range []string{options.NamePrefix, "cube-node-prod-a1", "cube-poc-node-bootstrap", strings.Repeat("long-prefix-", 10)} {
 		for _, node := range nodes {
 			options.NamePrefix = prefix
 			set := desiredSet(config, options, template, node)
@@ -225,11 +225,11 @@ func TestDesiredSetNameFitsControllerRevisionLabel(t *testing.T) {
 				t.Fatalf("prefix %q node %q: name %q does not keep the node identity %q", prefix, node, set.Name, key)
 			}
 			// The StatefulSet controller stamps Pods with controller-revision-hash=<set name>-<revision>;
-			// with the revision suffix up to 10 bytes the set name must stay within 52 bytes.
-			if len(set.Name) > 52 {
-				t.Fatalf("prefix %q node %q: StatefulSet name is %d bytes, over the 52-byte budget for the controller-revision-hash Pod label", prefix, node, len(set.Name))
+			// with the revision suffix up to 10 bytes the set name must stay within maxSetNameBytes.
+			if len(set.Name) > maxSetNameBytes {
+				t.Fatalf("prefix %q node %q: StatefulSet name is %d bytes, over the %d-byte budget for the controller-revision-hash Pod label", prefix, node, len(set.Name), maxSetNameBytes)
 			}
-			if len(prefix)+1+len(key) <= 52 && set.Name != prefix+"-"+key {
+			if len(prefix)+1+len(key) <= maxSetNameBytes && set.Name != prefix+"-"+key {
 				t.Fatalf("prefix %q node %q: name within budget must stay %q, got %q", prefix, node, prefix+"-"+key, set.Name)
 			}
 			if other, collision := seen[set.Name]; collision && other != prefix {
@@ -240,5 +240,72 @@ func TestDesiredSetNameFitsControllerRevisionLabel(t *testing.T) {
 				t.Fatalf("prefix %q node %q: name is not stable: %q then %q", prefix, node, set.Name, again)
 			}
 		}
+	}
+}
+
+func TestReconcileReplacesUnreadyStaleStatefulSet(t *testing.T) {
+	ctx := context.Background()
+	config, node := rolloutFixture()
+	node.Name = "ip-10-10-17-54.ap-southeast-3.compute.internal"
+	client := fake.NewSimpleClientset(config, node)
+	ctrl := &controller{client: client, namespace: config.Namespace, templateName: config.Name}
+	_, options, template, err := ctrl.loadConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	options.NamePrefix = "cube-node-prod-a1"
+	sets := client.AppsV1().StatefulSets(config.Namespace)
+	desired := desiredSet(config, options, template, node.Name)
+	key, _ := nodeIdentity(node.Name)
+	stale := desired.DeepCopy()
+	stale.Name = options.NamePrefix + "-" + key
+	stale.UID = "stale"
+	if _, err := sets.Create(ctx, stale, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.reconcileNodes(ctx, config, options, template); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sets.Get(ctx, stale.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("stale StatefulSet %s was not deleted: %v", stale.Name, err)
+	}
+	if err := ctrl.reconcileNodes(ctx, config, options, template); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sets.Get(ctx, desired.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("replacement StatefulSet %s was not created: %v", desired.Name, err)
+	}
+}
+
+func TestReconcileKeepsReadyStatefulSetWithDifferentName(t *testing.T) {
+	ctx := context.Background()
+	config, node := rolloutFixture()
+	node.Name = "ip-10-10-17-54.ap-southeast-3.compute.internal"
+	client := fake.NewSimpleClientset(config, node)
+	ctrl := &controller{client: client, namespace: config.Namespace, templateName: config.Name}
+	_, options, template, err := ctrl.loadConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	options.NamePrefix = "cube-node-prod-a1"
+	sets := client.AppsV1().StatefulSets(config.Namespace)
+	desired := desiredSet(config, options, template, node.Name)
+	key, _ := nodeIdentity(node.Name)
+	existing := desired.DeepCopy()
+	existing.Name = options.NamePrefix + "-" + key
+	existing.UID = "existing"
+	existing.Generation = 1
+	existing.Status = apps.StatefulSetStatus{ObservedGeneration: 1, ReadyReplicas: 1, UpdatedReplicas: 1, CurrentRevision: "rev", UpdateRevision: "rev"}
+	if _, err := sets.Create(ctx, existing, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.reconcileNodes(ctx, config, options, template); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sets.Get(ctx, existing.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("ready StatefulSet %s was removed: %v", existing.Name, err)
+	}
+	if _, err := sets.Get(ctx, desired.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("replacement StatefulSet %s was created next to a ready set: %v", desired.Name, err)
 	}
 }
