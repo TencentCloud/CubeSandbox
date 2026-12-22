@@ -6,6 +6,7 @@
 package types
 
 import (
+	"slices"
 	"time"
 
 	jsoniter "github.com/json-iterator/go"
@@ -231,66 +232,77 @@ type EgressRuleInject struct {
 // DeepCopy returns an independent copy of the network configuration, including
 // all nested rule pointers. Keep field-copy knowledge here so template, HTTP,
 // and CLI paths cannot drift when the contract grows.
+//
+// Like the copies in deepcopy.go, it starts from a value copy and replaces each
+// reference-typed field it inherited, rather than rebuilding from a literal:
+// a literal silently zeroes fields added later, and collapses empty-but-non-nil
+// slices to nil. Nil-ness must be preserved because the guards in
+// deepcopy_test.go compare it field by field.
 func (c *CubeNetworkConfig) DeepCopy() *CubeNetworkConfig {
 	if c == nil {
 		return nil
 	}
-	out := &CubeNetworkConfig{
-		AllowInternetAccess: cloneBoolPtr(c.AllowInternetAccess),
-		AllowPublicTraffic:  cloneBoolPtr(c.AllowPublicTraffic),
-		AllowOut:            append([]string(nil), c.AllowOut...),
-		DenyOut:             append([]string(nil), c.DenyOut...),
-		MaskRequestHost:     cloneStringPtr(c.MaskRequestHost),
-		RulesPresent:        cloneBoolPtr(c.RulesPresent),
-	}
-	if len(c.Rules) > 0 {
-		out.Rules = make([]*EgressRule, 0, len(c.Rules))
-		for _, rule := range c.Rules {
-			out.Rules = append(out.Rules, rule.DeepCopy())
-		}
-	}
-	return out
+	out := *c
+	out.AllowInternetAccess = cloneBoolPtr(c.AllowInternetAccess)
+	out.AllowPublicTraffic = cloneBoolPtr(c.AllowPublicTraffic)
+	out.AllowOut = slices.Clone(c.AllowOut)
+	out.DenyOut = slices.Clone(c.DenyOut)
+	out.MaskRequestHost = cloneStringPtr(c.MaskRequestHost)
+	out.RulesPresent = cloneBoolPtr(c.RulesPresent)
+	out.Rules = copyPtrSlice(c.Rules, (*EgressRule).DeepCopy)
+	return &out
 }
 
+// DeepCopy returns an egress rule that shares no mutable state with r.
 func (r *EgressRule) DeepCopy() *EgressRule {
 	if r == nil {
 		return nil
 	}
-	out := &EgressRule{Name: r.Name}
-	if r.Match != nil {
-		out.Match = &EgressRuleMatch{
-			SNI:    cloneStringPtr(r.Match.SNI),
-			Host:   cloneStringPtr(r.Match.Host),
-			Method: append([]string(nil), r.Match.Method...),
-			Path:   cloneStringPtr(r.Match.Path),
-			Scheme: cloneStringPtr(r.Match.Scheme),
-			Port:   cloneIntPtr(r.Match.Port),
-		}
+	out := *r
+	out.Match = r.Match.DeepCopy()
+	out.Action = r.Action.DeepCopy()
+	return &out
+}
+
+// DeepCopy returns match conditions that share no mutable state with m.
+func (m *EgressRuleMatch) DeepCopy() *EgressRuleMatch {
+	if m == nil {
+		return nil
 	}
-	if r.Action != nil {
-		out.Action = &EgressRuleAction{
-			Allow: r.Action.Allow,
-			Audit: cloneStringPtr(r.Action.Audit),
-		}
-		if r.Action.Inject != nil {
-			// Keep nil entries. A request decoded from `"inject":[null]` holds
-			// one, the JSON round trip this copy replaces keeps it as null, and
-			// dropping it would drop the whole inject key under omitempty —
-			// which changes the serialized bytes and the commit fingerprint.
-			out.Action.Inject = make([]*EgressRuleInject, len(r.Action.Inject))
-			for i, inject := range r.Action.Inject {
-				if inject == nil {
-					continue
-				}
-				out.Action.Inject[i] = &EgressRuleInject{
-					Header: inject.Header,
-					Secret: inject.Secret,
-					Format: cloneStringPtr(inject.Format),
-				}
-			}
-		}
+	out := *m
+	out.SNI = cloneStringPtr(m.SNI)
+	out.Host = cloneStringPtr(m.Host)
+	out.Method = slices.Clone(m.Method)
+	out.Path = cloneStringPtr(m.Path)
+	out.Scheme = cloneStringPtr(m.Scheme)
+	out.Port = cloneIntPtr(m.Port)
+	return &out
+}
+
+// DeepCopy returns an action that shares no mutable state with a.
+func (a *EgressRuleAction) DeepCopy() *EgressRuleAction {
+	if a == nil {
+		return nil
 	}
-	return out
+	out := *a
+	out.Audit = cloneStringPtr(a.Audit)
+	// copyPtrSlice keeps the slice length: a request decoded from
+	// `"inject":[null]` holds a nil entry, the JSON round trip this copy
+	// replaced keeps it as null, and dropping it would drop the whole inject
+	// key under omitempty — which changes the serialized bytes and the commit
+	// fingerprint.
+	out.Inject = copyPtrSlice(a.Inject, (*EgressRuleInject).DeepCopy)
+	return &out
+}
+
+// DeepCopy returns a credential injection that shares no mutable state with i.
+func (i *EgressRuleInject) DeepCopy() *EgressRuleInject {
+	if i == nil {
+		return nil
+	}
+	out := *i
+	out.Format = cloneStringPtr(i.Format)
+	return &out
 }
 
 func cloneBoolPtr(value *bool) *bool {

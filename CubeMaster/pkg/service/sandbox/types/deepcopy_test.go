@@ -270,11 +270,11 @@ func minimalCreateRequest() *CreateCubeSandboxReq {
 	}
 }
 
-func mustJSON(t *testing.T, req *CreateCubeSandboxReq) string {
+func mustJSON(t *testing.T, value any) string {
 	t.Helper()
-	payload, err := json.Marshal(req)
+	payload, err := json.Marshal(value)
 	if err != nil {
-		t.Fatalf("marshal request: %v", err)
+		t.Fatalf("marshal value: %v", err)
 	}
 	return string(payload)
 }
@@ -332,6 +332,32 @@ func TestEgressRuleDeepCopyKeepsNilInjectEntries(t *testing.T) {
 		t.Fatalf("fixture does not serialize a null entry: %s", mustJSON(t, req))
 	}
 	assertDeepCopyMatchesJSONClone(t, req)
+}
+
+// TestCubeNetworkConfigDeepCopyKeepsEmptySlices pins the nil/empty distinction
+// the value-copy shape preserves. The literal rebuild this replaced ran
+// AllowOut/DenyOut through append([]string(nil), ...) and allocated Rules only
+// when len > 0, so empty-but-non-nil slices arrived as nil -- which
+// assertNoSharedState rejects even though the copy was otherwise fine.
+func TestCubeNetworkConfigDeepCopyKeepsEmptySlices(t *testing.T) {
+	orig := &CubeNetworkConfig{
+		AllowOut: []string{},
+		DenyOut:  []string{},
+		Rules: []*EgressRule{{
+			Name:   "empty",
+			Match:  &EgressRuleMatch{Method: []string{}},
+			Action: &EgressRuleAction{Inject: []*EgressRuleInject{}},
+		}},
+	}
+	copied := orig.DeepCopy()
+	if copied.AllowOut == nil || copied.DenyOut == nil || copied.Rules == nil ||
+		copied.Rules[0].Match.Method == nil || copied.Rules[0].Action.Inject == nil {
+		t.Fatalf("empty-but-non-nil slices became nil: %#v", copied)
+	}
+	if got, want := mustJSON(t, copied), mustJSON(t, orig); got != want {
+		t.Fatalf("deep copy and original serialize differently\n got: %s\nwant: %s", got, want)
+	}
+	assertNoSharedState(t, "config", reflect.ValueOf(orig), reflect.ValueOf(copied))
 }
 
 var protoMessageType = reflect.TypeOf((*proto.Message)(nil)).Elem()

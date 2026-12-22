@@ -25,9 +25,10 @@ import (
 // result (annotations, container spec, volumes) while the original stays in
 // templateDefinitionCache and is handed to concurrent creates.
 //
-// Every DeepCopy below therefore starts from a value copy and then replaces
-// each reference-typed field it inherited. Starting from the value copy (rather
-// than from an explicit literal) is what makes the guard in deepcopy_test.go
+// Every DeepCopy in this package therefore starts from a value copy and
+// replaces each reference-typed field it inherited, including the
+// network-config copies in types.go. Starting from the value copy (rather than
+// from an explicit literal) is what makes the guard in deepcopy_test.go
 // self-extending: a pointer, slice or map added to any of these types later is
 // inherited by reference, so the reflection test fails until the copy line is
 // written, instead of quietly handing out a request that aliases the cached
