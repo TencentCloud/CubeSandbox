@@ -305,6 +305,7 @@ sudo rm -rf /usr/local/services/cubetoolbox
 
 ## Next Steps
 
+- [Sandbox Basics](./getting-started.md) — Start by running Python code, then explore persistent storage, networking, snapshots, and recovery
 - [Create Templates from OCI Images](./tutorials/template-from-image.md) — Customize sandbox environments
 - [Bare-Metal Deployment](./bare-metal-deploy.md) — Already have a KVM-enabled server? Install directly
 - [Multi-Node Cluster](./multi-node-deploy.md) — Scale across multiple machines

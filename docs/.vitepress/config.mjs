@@ -174,6 +174,7 @@ export default withMermaid(defineConfig({
               items: [
                 { text: 'Introduction', link: '/guide/introduction' },
                 { text: 'Quick Start', link: '/guide/quickstart' },
+                { text: 'Sandbox Basics', link: '/guide/getting-started' },
                 { text: 'E2B Compatibility', link: '/guide/e2b-compatibility' }
               ]
             },
@@ -437,6 +438,7 @@ export default withMermaid(defineConfig({
               items: [
                 { text: '产品简介', link: '/zh/guide/introduction' },
                 { text: '快速开始', link: '/zh/guide/quickstart' },
+                { text: '入门指南', link: '/zh/guide/getting-started' },
                 { text: 'E2B 兼容性与差异', link: '/zh/guide/e2b-compatibility' }
               ]
             },

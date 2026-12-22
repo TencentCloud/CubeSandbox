@@ -161,22 +161,50 @@ sandbox = Sandbox.create(
 )
 ```
 
-**`timeout` values** (in **seconds** — note E2B uses `timeoutMs` in milliseconds):
+`timeout` sets the sandbox idle timeout in seconds. E2B uses milliseconds for `timeoutMs`.
 
-| `timeout` value | Behavior |
+- If omitted, the cluster's default idle timeout applies. The default is `-1`.
+- A positive integer `N` triggers `on_timeout` after `N` idle seconds.
+- `-1` (`NEVER_TIMEOUT`) disables idle timeouts.
+- `0` starts the timeout check immediately. The sandbox is not destroyed synchronously.
+
+> You can change the cluster default in the CubeMaster configuration file. See [Cluster default idle timeout](#cluster-default-idle-timeout-default-timeout-insec).
+
+### Resetting the idle timer
+
+Cube updates the sandbox's last activity time based on **inbound TCP traffic forwarded to mapped sandbox ports**.
+
+| Operation | Resets the idle timer? |
 | --- | --- |
-| Omitted | Uses CubeMaster's `cubelet_conf.default_timeout_insec` (defaults to `-1`, meaning **never** times out; if set to a positive integer `N`, times out after `N` idle seconds — see [Cluster default idle timeout](#cluster-default-idle-timeout-default-timeout-insec)) |
-| `NEVER_TIMEOUT` (`-1`) | **Never** times out (Python: `from cubesandbox import NEVER_TIMEOUT`; Go: `cubesandbox.NeverTimeout`) |
-| `0` | Immediately eligible for timeout (still goes through normal policy checks; not synchronous destroy) |
-| Positive integer `N` | Fires `on_timeout` after **N seconds** of idle time |
+| Run a command with `commands.run()` | ✅ |
+| Execute code with `run_code()` | ✅ |
+| Upload or download files | ✅ |
+| Access a web service exposed by the sandbox | ✅ |
+| Query sandbox information with `get_info()` | ❌ |
+| Perform continuous CPU computations inside the sandbox | ❌ |
+| Call an external API from inside the sandbox | ❌ |
 
-**What counts as activity?**
-The compute node tracks **inbound TCP packets forwarded to mapped sandbox ports** (including SDK traffic and probes over those ports) to renew the idle timer. Pure CPU computation, unmapped traffic, egress replies, and control-plane queries (like `get_info`) do **not** renew it. Raise `timeout` beforehand for long-running tasks with no inbound traffic.
+**CPU activity inside the sandbox does not reset the idle timer** because Cube cannot tell whether the CPU is idle or performing useful work.
 
-**`on_timeout` and `auto_resume` behavior**:
-- **`on_timeout="kill"` (default)**: Applies only while `running`. A paused sandbox is never automatically deleted by timeout.
-- **`on_timeout="pause"` + `auto_resume=True`**: Auto-pauses when idle; when an authorized request arrives, CubeProxy asks CubeMaster to wake it, forwards the request once ready, and **resets the idle timer** — enabling endless "run → idle pause → wake" cycles. On the wake path, unauthorized requests receive `403`, non-restorable sandboxes receive `502`, and a busy Master returns `503` + `Retry-After: 2`.
-- **`auto_resume=False`** (default): The sandbox stays `paused` until you explicitly call `Sandbox.connect()`.
+> For long-running tasks like these, call `sb.set_timeout()` to adjust the timeout before submitting the task.
+
+### What happens when a sandbox times out?
+
+**By default, Cube destroys a running sandbox when its idle timeout expires.** `on_timeout` determines what happens when the sandbox times out.
+
+- **`"kill"` (default)** destroys the sandbox and releases its resources.
+- **`"pause"`** saves a snapshot and pauses the sandbox.
+
+Idle timeouts apply only to running sandboxes. Whether paused manually or automatically, a paused sandbox will never be destroyed by an idle timeout.
+
+#### How does a paused sandbox resume?
+
+`auto_resume` controls whether a new request can wake a paused sandbox. It cannot restore a destroyed sandbox.
+
+- With **`False` (default)**, ordinary requests leave the sandbox paused. You must resume it manually.
+- With **`True`**, an authorized request automatically resumes the sandbox and resets the idle timer.
+
+> During automatic resume, CubeProxy returns `403` for unauthorized requests and `502` if CubeMaster confirms it cannot restore the sandbox. If CubeMaster is busy, CubeProxy returns `503` with `Retry-After: 2`. Retry after two seconds.
 
 End-to-end examples in the repository:
 - Auto-pause + auto-resume: [`examples/code-sandbox-quickstart/auto-resume.py`](https://github.com/tencentcloud/CubeSandbox/blob/master/examples/code-sandbox-quickstart/auto-resume.py)

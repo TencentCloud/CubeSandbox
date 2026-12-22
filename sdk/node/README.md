@@ -149,7 +149,7 @@ await sb.pause({ timeoutMs: 60000, intervalMs: 500 }); // custom poll params
 const sb2 = await Sandbox.connect(sb.sandboxId);
 ```
 
-### MCP gateway (preview)
+### MCP gateway
 
 Pass the E2B-compatible `mcp` option to start an MCP gateway inside the sandbox. It needs a template that ships `mcp-gateway`; when `template` is omitted, the alias `mcp-gateway` is tried first (override with `CUBE_MCP_TEMPLATE_ID` or `mcpTemplateId`), then `CUBE_TEMPLATE_ID` if that template does not exist. `TemplateNotFoundError` is thrown when neither exists. See [MCP Gateway](../../docs/guide/mcp-gateway.md).
 

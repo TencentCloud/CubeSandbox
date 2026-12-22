@@ -6,10 +6,6 @@ Cubestor is a cross-node storage backend built for sandboxes. Its layered design
 - **Shared baseline tier (`share`)**: provides cross-node sharing of templates and snapshots through JuiceFS, backed by remote shared storage.
   > Cubestor supports many kinds of storage backends, including filesystems, object storage, and block storage. C ABI `.so` plugins or gRPC let you plug in other filesystems as well as non-filesystem shared storage.
 
-::: warning Preview
-The Cubestor cross-node storage solution is in preview. Configuration options, deployment scripts, and plugin interfaces may still change in later releases. The built-in Redis and MinIO on the control node are only suitable for quick trials; switch to high-availability metadata engines and object storage in production.
-:::
-
 **Note** that if you plan to use Cubestor, read the [configuration](#configuration) section carefully after installation so you can tune the storage settings for your hardware.
 
 > - For performance benchmarks, see [Cubestor Multi-Node Performance Benchmark](https://cubesandbox.com/blog/posts/2026-12-04-cubesandbox-cubestor-perf-benchmark).
@@ -345,9 +341,11 @@ By default the `local` directory quota is 1024G. Once its free space drops below
 | `CUBE_CUBESTOR_COMMAND_TIMEOUT_MS` | `30000` (30s) | Timeout for Cubelet's `cubestorcli` calls (metadata commands) |
 | `CUBE_CUBESTOR_SYNC_TIMEOUT_MS` | `300000` (5min) | Timeout for uploading data to the shared tier |
 
-> Cubestor provides three frontend modes: `nvme`, `nbd`, and `ublk`. `nvme` is the default and recommended mode because it supports automatic reconnection after a `cubestord` crash and has no device count limit. `ublk` uses Linux `ublk_drv` + `io_uring` with `USER_RECOVERY` across `cubestord` restarts and requires Linux >= 6.6 with `ublk_drv` (and `CAP_SYS_ADMIN` / host `/dev` access for `cubestord`).
+> Cubestor provides three frontend modes, `nvme`, `nbd`, and `ublk`.
 >
-> NBD mode requires configuring `CUBE_CUBESTOR_NBDS_MAX` to cap the number of `/dev/nbdN` devices, and `ublk` mode uses `CUBE_CUBESTOR_UBLKS_MAX` to raise the kernel's default `/dev/ublkbN` device cap.
+> - `nvme` (default) reconnects automatically when `cubestord` restarts after a crash.
+> - `ublk` also reconnects automatically when `cubestord` restarts after a crash. It requires Linux 6.6 or later with `ublk` and `io_uring` enabled and offers the best performance.
+> - `nbd` requires a limit on the number of devices per node and does not reconnect automatically after a crash.
 
 ## Node changes
 
