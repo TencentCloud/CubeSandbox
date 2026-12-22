@@ -178,12 +178,92 @@ render_template_atomic \
   -e "s/__CUBE_PROXY_REDIS_DB__/$(escape_sed "${CUBE_PROXY_REDIS_DB}" '/')/g" \
   -e "s/__CUBE_PROXY_HOST_IP__/$(escape_sed "${CUBE_SANDBOX_NODE_IP}" '/')/g"
 
+# Default worker_processes to min(nproc, 16). Unbounded worker_processes=auto
+# on 128-512 CPU hosts opens 3*N reuseport sockets + 2*N IPC FDs in the master
+# process and faults ~42 MB/worker for worker_connections=100000 (>20 GB idle
+# RSS at 512 CPUs) while multiplying per-worker Redis pools and OTLP timers.
+resolve_cube_proxy_worker_processes() {
+  local want="${CUBE_PROXY_WORKER_PROCESSES:-}"
+  local max_auto=16
+  local detected
+
+  if [[ -z "${want}" ]]; then
+    detected="$(nproc 2>/dev/null || echo 4)"
+    if [[ ! "${detected}" =~ ^[1-9][0-9]*$ ]]; then
+      detected=4
+    elif (( detected > max_auto )); then
+      detected="${max_auto}"
+    fi
+    CUBE_PROXY_WORKER_PROCESSES="${detected}"
+    return 0
+  fi
+
+  if [[ "${want}" == "auto" ]]; then
+    CUBE_PROXY_WORKER_PROCESSES="${want}"
+    return 0
+  fi
+
+  if [[ "${want}" =~ ^[1-9][0-9]*$ ]]; then
+    if (( want > 64 )); then
+      log "WARNING: CUBE_PROXY_WORKER_PROCESSES=${want} is high; each worker allocates ~42 MB for worker_connections=100000 plus per-worker Redis pools"
+    fi
+    CUBE_PROXY_WORKER_PROCESSES="${want}"
+    return 0
+  fi
+
+  die "CUBE_PROXY_WORKER_PROCESSES must be a positive integer or 'auto', got: '${want}'"
+}
+
+# Resolve container ulimits.nofile (soft/hard) and clamp to host fs.nr_open.
+# Unlike systemd's LimitNOFILE=, OCI runtimes (runc) fail container creation
+# with EPERM if nofile exceeds fs.nr_open. Clamping keeps hardened hosts
+# bootable (if fs.nr_open < 100000, nginx logs a non-fatal alert and runs with
+# the clamped ceiling), while standard hosts (fs.nr_open >= 100000) keep master
+# well above 1024 and give workers a hard ceiling >= worker_rlimit_nofile
+# (100000) without CAP_SYS_RESOURCE.
+resolve_cube_proxy_nofile_limits() {
+  local soft="${CUBE_PROXY_NOFILE_SOFT:-65536}"
+  local hard="${CUBE_PROXY_NOFILE_HARD:-524288}"
+  local nr_open_path="${CUBE_PROXY_NR_OPEN_PATH:-/proc/sys/fs/nr_open}"
+  local nr_open=""
+
+  [[ "${soft}" =~ ^[1-9][0-9]*$ ]] \
+    || die "CUBE_PROXY_NOFILE_SOFT must be a positive integer, got: '${soft}'"
+  [[ "${hard}" =~ ^[1-9][0-9]*$ ]] \
+    || die "CUBE_PROXY_NOFILE_HARD must be a positive integer, got: '${hard}'"
+  (( soft <= hard )) \
+    || die "CUBE_PROXY_NOFILE_SOFT (${soft}) must be <= CUBE_PROXY_NOFILE_HARD (${hard})"
+
+  if [[ -r "${nr_open_path}" ]]; then
+    nr_open="$(<"${nr_open_path}")"
+    nr_open="${nr_open//[[:space:]]/}"
+    if [[ "${nr_open}" =~ ^[1-9][0-9]*$ ]]; then
+      if (( hard > nr_open )); then
+        log "clamping cube-proxy nofile hard limit from ${hard} to host fs.nr_open (${nr_open})"
+        hard="${nr_open}"
+      fi
+      if (( soft > hard )); then
+        log "clamping cube-proxy nofile soft limit from ${soft} to ${hard}"
+        soft="${hard}"
+      fi
+    fi
+  fi
+
+  CUBE_PROXY_NOFILE_SOFT="${soft}"
+  CUBE_PROXY_NOFILE_HARD="${hard}"
+}
+
+resolve_cube_proxy_worker_processes
+resolve_cube_proxy_nofile_limits
+log "cube-proxy worker_processes=${CUBE_PROXY_WORKER_PROCESSES} nofile=${CUBE_PROXY_NOFILE_SOFT}:${CUBE_PROXY_NOFILE_HARD}"
+
 NGINX_TEMPLATE="${PROXY_DIR}/nginx.conf.template"
 NGINX_CONF="${PROXY_DIR}/nginx.conf"
 ensure_file "${NGINX_TEMPLATE}"
 render_template_atomic \
   "${NGINX_TEMPLATE}" \
   "${NGINX_CONF}" \
+  -e "s/__CUBE_PROXY_WORKER_PROCESSES__/$(escape_sed "${CUBE_PROXY_WORKER_PROCESSES}")/g" \
   -e "s/__CUBE_PROXY_HTTPS_PORT__/$(escape_sed "${CUBE_PROXY_HTTPS_PORT}")/g" \
   -e "s/__CUBE_PROXY_HTTP_PORT__/$(escape_sed "${CUBE_PROXY_HTTP_PORT}")/g" \
   -e "s/__CUBE_PROXY_GRPC_PORT__/$(escape_sed "${CUBE_PROXY_GRPC_PORT}")/g" \
@@ -209,6 +289,8 @@ render_template_atomic \
   "${COMPOSE_FILE}" \
   -e "s#__CUBE_PROXY_IMAGE__#$(escape_sed "${CUBE_PROXY_IMAGE}" '#')#g" \
   -e "s#__CUBE_PROXY_CONTAINER_NAME__#$(escape_sed "${CUBE_PROXY_CONTAINER_NAME}" '#')#g" \
+  -e "s#__CUBE_PROXY_NOFILE_SOFT__#$(escape_sed "${CUBE_PROXY_NOFILE_SOFT}" '#')#g" \
+  -e "s#__CUBE_PROXY_NOFILE_HARD__#$(escape_sed "${CUBE_PROXY_NOFILE_HARD}" '#')#g" \
   -e "s#__CUBE_PROXY_CERT_DIR__#$(escape_sed "${CERT_DIR}" '#')#g" \
   -e "s#__CUBE_PROXY_GLOBAL_CONF__#$(escape_sed "${GLOBAL_CONF}" '#')#g" \
   -e "s#__CUBE_PROXY_NGINX_CONF__#$(escape_sed "${NGINX_CONF}" '#')#g" \
