@@ -428,6 +428,7 @@ dependencies = [
  "connectrpc-build",
  "flate2",
  "futures",
+ "h2",
  "http",
  "http-body",
  "http-body-util",
