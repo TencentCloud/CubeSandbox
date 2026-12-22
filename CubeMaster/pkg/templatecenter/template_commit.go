@@ -459,6 +459,15 @@ func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 	}
 
 	originFactsJSON := originHostFactsJSON(registerCtx, nodeID)
+	// Shared-remote committed templates outlive the origin node: freeze the
+	// operator machine type alongside the host facts so admission scope,
+	// re-anchor and redo compatibility keep working after that node is gone.
+	// This mirrors createReplicaOnNode for image-based shared-backend builds.
+	var originMachineType string
+	if constants.IsSharedRemoteBackend(commitBackend) {
+		originMachineType = resolveOriginMachineTypeForCommit(nodeID, nodeIP,
+			filterCommitHealthyNodesByScope(healthyTemplateNodes(createReq.InstanceType), createReq.DistributionScope), "")
+	}
 	if err := createDefinitionWithOptions(registerCtx, templateID, storedReq, createReq.InstanceType, constants.GetAppSnapshotVersion(createReq.Annotations), definitionCreateOptions{
 		OriginSandboxID:           sandboxID,
 		OriginNodeID:              nodeID,
@@ -483,6 +492,10 @@ func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 		Phase:        ReplicaPhaseReady,
 		LastJobID:    jobID,
 	}
+	if constants.IsSharedRemoteBackend(commitBackend) {
+		originReplica.OriginHostFactsJSON = originFactsJSON
+		originReplica.OriginMachineType = originMachineType
+	}
 	bindGuestVersionToReplica(&originReplica, commitRsp.GetGuestImageVersion(), commitRsp.GetAgentVersion(), commitRsp.GetKernelVersion(), commitRsp.GetShimVersion())
 	if err := UpsertReplica(registerCtx, templateID, createReq.InstanceType, originReplica); err != nil {
 		cleanupOnFailure(err)
@@ -502,18 +515,25 @@ func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP 
 	// template pinned to the origin node only.
 	if constants.IsSharedRemoteBackend(commitBackend) {
 		allHealthy := filterCommitHealthyNodesByScope(healthyTemplateNodes(createReq.InstanceType), createReq.DistributionScope)
-		originMachineType := resolveOriginMachineTypeForCommit(nodeID, nodeIP, allHealthy)
 		compatibleTargets, incompatible := partitionCommitTargetNodes(nodeID, nodeIP, originFactsJSON, originMachineType, allHealthy)
 		var baseFailed map[string]error
 		if len(compatibleTargets) > 0 {
 			baseFailed = ensureCommitBaseArtifactOnNodes(registerCtx, storedReq, templateID, jobID, compatibleTargets)
 		}
-		expectedNodes = int32(1 + len(compatibleTargets) + len(incompatible))
-		failedNodes = int32(len(incompatible) + len(baseFailed))
+		// Host-incompatible nodes can never restore this snapshot (frozen
+		// cpuid/machine-type contract). They are excluded from the expected
+		// set instead of failing the template, so a mixed cluster still
+		// converges to READY for every node the snapshot can serve.
+		expectedNodes = int32(1 + len(compatibleTargets))
+		failedNodes = int32(len(baseFailed))
 		readyNodes = max(expectedNodes-failedNodes, 0)
 		if failedNodes > 0 {
 			templateStatus = StatusPartiallyReady
-			lastError = firstCommitNodeError(incompatible, compatibleTargets, baseFailed)
+			lastError = firstCommitNodeError(compatibleTargets, baseFailed)
+		}
+		if len(incompatible) > 0 {
+			logger.Infof("template commit excluded %d host-incompatible nodes for template %s: first_error=%v",
+				len(incompatible), templateID, incompatible[0].err)
 		}
 	}
 
@@ -756,10 +776,10 @@ func filterCommitHealthyNodesByScope(healthy []*node.Node, scope []string) []*no
 	return filtered
 }
 
-func firstCommitNodeError(incompatible []commitIncompatibleNode, compatible []*node.Node, baseFailed map[string]error) string {
-	if len(incompatible) > 0 {
-		return incompatible[0].err.Error()
-	}
+// firstCommitNodeError reports the first real failure among commit
+// registration targets. Host-incompatible nodes are not failures: they are
+// excluded from the expected set before this is called.
+func firstCommitNodeError(compatible []*node.Node, baseFailed map[string]error) string {
 	for _, n := range compatible {
 		if n == nil {
 			continue
@@ -784,19 +804,61 @@ func sameNodeRef(n *node.Node, nodeID, nodeIP string) bool {
 	return false
 }
 
-func resolveOriginMachineTypeForCommit(originNodeID, originNodeIP string, healthy []*node.Node) string {
+// resolveOriginMachineTypeForCommit resolves the origin machine type for a
+// committed template: a non-empty live label wins so operator rebinds take
+// effect immediately, then the node's persisted metadata, and finally the
+// machine type frozen onto the replica at commit time — which keeps node
+// removal (and the cache drop that follows it) from degrading every
+// subsequent compatibility decision to kernel-name equality.
+func resolveOriginMachineTypeForCommit(originNodeID, originNodeIP string, healthy []*node.Node, frozenMachineType string) string {
 	for _, n := range healthy {
 		if sameNodeRef(n, originNodeID, originNodeIP) {
-			return nodeMachineTypeForCommit(n)
+			if mt := nodeMachineTypeForCommit(n); mt != "" {
+				return mt
+			}
+			break
 		}
 	}
-	return nodemeta.NodeMachineType(originNodeID, originNodeIP)
+	if mt := nodemeta.NodeMachineType(originNodeID, originNodeIP); mt != "" {
+		return mt
+	}
+	return strings.TrimSpace(frozenMachineType)
+}
+
+// frozenOriginMachineTypeFromReplicas reads the machine type frozen onto a
+// committed template's replica rows at commit time. Empty for legacy rows
+// created before freezing existed.
+func frozenOriginMachineTypeFromReplicas(replicas []models.TemplateReplica) string {
+	for i := range replicas {
+		if mt := strings.TrimSpace(replicas[i].OriginMachineType); mt != "" {
+			return mt
+		}
+	}
+	return ""
+}
+
+// committedOriginMachineTypeLookup reads the frozen machine type from the
+// template's replica rows for callers that only hold the definition. Seam so
+// admission-scope tests can stub the row read.
+var committedOriginMachineTypeLookup = func(ctx context.Context, templateID string) string {
+	if !isReady() {
+		return ""
+	}
+	var rows []models.TemplateReplica
+	if err := store.db.WithContext(ctx).Model(&models.TemplateReplica{}).
+		Select("origin_machine_type").
+		Where("template_id = ?", templateID).
+		Order("id").
+		Find(&rows).Error; err != nil {
+		return ""
+	}
+	return frozenOriginMachineTypeFromReplicas(rows)
 }
 
 func partitionCommitTargetNodes(originNodeID, originNodeIP, originFactsJSON, originMachineType string, targets []*node.Node) (compatible []*node.Node, incompatible []commitIncompatibleNode) {
 	originFacts := parseFrozenHostFacts(originFactsJSON)
 	if originMachineType == "" {
-		originMachineType = resolveOriginMachineTypeForCommit(originNodeID, originNodeIP, targets)
+		originMachineType = resolveOriginMachineTypeForCommit(originNodeID, originNodeIP, targets, "")
 	}
 	for _, n := range targets {
 		if n == nil || sameNodeRef(n, originNodeID, originNodeIP) {
@@ -837,6 +899,7 @@ func ResolveSharedCommittedTemplateScope(ctx context.Context, templateID, instan
 			committed:           isCommittedTemplateDefinition(def),
 			originNodeID:        strings.TrimSpace(def.OriginNodeID),
 			originHostFactsJSON: def.OriginHostFactsJSON,
+			originMachineType:   committedOriginMachineTypeLookup(ctx, templateID),
 			instanceType:        strings.TrimSpace(def.InstanceType),
 		}
 		templateCommitCompatCache.Set(templateID, meta, templateCacheTTL())
@@ -857,7 +920,7 @@ func ResolveSharedCommittedTemplateScope(ctx context.Context, templateID, instan
 	if len(candidates) == 0 {
 		return nil, false, nil
 	}
-	originMachineType := resolveOriginMachineTypeForCommit(meta.originNodeID, "", allHealthy)
+	originMachineType := resolveOriginMachineTypeForCommit(meta.originNodeID, "", allHealthy, meta.originMachineType)
 	compatible := make([]*node.Node, 0, len(candidates))
 	hasIncompatible := false
 	for _, n := range candidates {

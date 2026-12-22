@@ -96,7 +96,7 @@ func selectCommitRedoSourceReplica(
 			healthyByIP[ip] = n
 		}
 	}
-	originMachineType := resolveOriginMachineTypeForCommit(originNodeID, "", healthy)
+	originMachineType := resolveOriginMachineTypeForCommit(originNodeID, "", healthy, frozenOriginMachineTypeFromReplicas(replicas))
 
 	avoid := make(map[string]struct{}, len(avoidScope))
 	for _, item := range avoidScope {
@@ -263,7 +263,7 @@ func resolveCommitRedoPlan(
 		return srcNode, srcReplica, nil, nil, nil
 	}
 
-	originMachineType := resolveOriginMachineTypeForCommit(def.OriginNodeID, srcNode.HostIP(), healthy)
+	originMachineType := resolveOriginMachineTypeForCommit(def.OriginNodeID, srcNode.HostIP(), healthy, frozenOriginMachineTypeFromReplicas(replicas))
 	compatibleTargets, incompatible = partitionCommitTargetNodes(
 		srcNode.ID(), srcNode.HostIP(), def.OriginHostFactsJSON, originMachineType, candidates,
 	)
@@ -406,7 +406,7 @@ func runRedoCommitTemplateJob(ctx context.Context, jobID string, req *types.Redo
 	// template's stored DistributionScope so partial redo (--node) cannot
 	// falsely converge to READY while other nodes still lack the base artifact.
 	allHealthy := filterCommitHealthyNodesByScope(healthyTemplateNodes(def.InstanceType), templateStoredDistributionScope(def))
-	originMachineType := resolveOriginMachineTypeForCommit(def.OriginNodeID, srcNode.HostIP(), allHealthy)
+	originMachineType := resolveOriginMachineTypeForCommit(def.OriginNodeID, srcNode.HostIP(), allHealthy, frozenOriginMachineTypeFromReplicas(existingReplicas))
 	allCompat, allIncompat := partitionCommitTargetNodes(srcNode.ID(), srcNode.HostIP(), def.OriginHostFactsJSON, originMachineType, allHealthy)
 
 	allCompatByID := make(map[string]struct{}, len(allCompat))
@@ -432,14 +432,21 @@ func runRedoCommitTemplateJob(ctx context.Context, jobID string, req *types.Redo
 		}
 	}
 
-	expectedNodes := int32(1 + len(allCompat) + len(allIncompat))
-	failedNodes := int32(len(allIncompat) + len(allBaseFailed))
+	// Host-incompatible nodes can never restore this snapshot and are
+	// excluded from the expected set instead of failing the template, the
+	// same way the original commit registration treats them.
+	expectedNodes := int32(1 + len(allCompat))
+	failedNodes := int32(len(allBaseFailed))
 	readyNodes := max(expectedNodes-failedNodes, 0)
 	templateStatus := StatusReady
 	lastError := ""
 	if failedNodes > 0 {
 		templateStatus = StatusPartiallyReady
-		lastError = firstCommitNodeError(allIncompat, allCompat, allBaseFailed)
+		lastError = firstCommitNodeError(allCompat, allBaseFailed)
+	}
+	if len(allIncompat) > 0 {
+		logger.Infof("commit redo excluded %d host-incompatible nodes for template %s: first_error=%v",
+			len(allIncompat), req.TemplateID, allIncompat[0].err)
 	}
 	if err := UpdateDefinitionStatus(ctx, req.TemplateID, templateStatus, lastError); err != nil {
 		failRedoTemplateImageJob(ctx, jobID, JobPhaseRegistering, fmt.Sprintf("update template status fail: %v", err))
@@ -462,7 +469,7 @@ func runRedoCommitTemplateJob(ctx context.Context, jobID string, req *types.Redo
 	finalPhase := JobPhaseReady
 	errorMessage := lastError
 	if errorMessage == "" && len(baseFailed) > 0 {
-		errorMessage = firstCommitNodeError(nil, compatibleTargets, baseFailed)
+		errorMessage = firstCommitNodeError(compatibleTargets, baseFailed)
 	}
 	if len(compatibleTargets) > 0 && len(baseFailed) == len(compatibleTargets) {
 		finalStatus = JobStatusFailed

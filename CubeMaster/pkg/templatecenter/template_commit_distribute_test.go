@@ -117,11 +117,11 @@ func TestCommitMultiNodeDistribution(t *testing.T) {
 			wantReplicaNodes: []string{"node-a"},
 		},
 		{
-			name:             "cubestor_incompatible_peer_partially_ready",
+			name:             "cubestor_incompatible_peer_excluded_stays_ready",
 			backend:          constants.SnapshotBackendCubestor,
 			nodes:            node.NodeList{nodeA, nodeB, nodeIncompat},
 			wantJobStatus:    JobStatusReady,
-			wantTplStatus:    StatusPartiallyReady,
+			wantTplStatus:    StatusReady,
 			wantBaseTargets:  []string{"node-b"},
 			wantReplicaNodes: []string{"node-a"},
 		},
@@ -469,4 +469,180 @@ func TestEnsureCommitBaseArtifactOnNodesSkipsSharedImageVolume(t *testing.T) {
 	if called {
 		t.Fatal("expected getRootfsArtifactByID not to be called when shared image volume is set")
 	}
+}
+
+// TestCommitSharedRemoteFreezesOriginMetadataAndExcludesIncompatiblePeers pins
+// the committed-template contract on shared-remote backends: the origin
+// replica row freezes the host facts and operator machine type exactly like
+// image-based builds do (createReplicaOnNode), and host-incompatible peers are
+// excluded from the expected set instead of failing the template status.
+func TestCommitSharedRemoteFreezesOriginMetadataAndExcludesIncompatiblePeers(t *testing.T) {
+	origTimeout, origStep, origPoll := cubestorCommitPublishTimeout, cubestorCommitPublishWaitStep, cubestorCommitPublishPollInterval
+	cubestorCommitPublishTimeout, cubestorCommitPublishWaitStep, cubestorCommitPublishPollInterval = time.Second, 20*time.Millisecond, 5*time.Millisecond
+	t.Cleanup(func() {
+		cubestorCommitPublishTimeout, cubestorCommitPublishWaitStep, cubestorCommitPublishPollInterval = origTimeout, origStep, origPoll
+	})
+
+	nodeA := makeCommitTestNode("node-a", "10.0.0.1", "sha256:cpu1", "6.6.69", "")
+	nodeA.NodeLabels = map[string]string{constants.LabelMachineType: "sa5"}
+	nodeB := makeCommitTestNode("node-b", "10.0.0.2", "sha256:cpu1", "6.6.69", "")
+	nodeB.NodeLabels = map[string]string{constants.LabelMachineType: "sa5"}
+	nodeIncompat := makeCommitTestNode("node-x", "10.0.0.9", "sha256:cpu-other", "6.6.69", "")
+
+	var (
+		mu          sync.Mutex
+		upserted    ReplicaStatus
+		baseTargets []string
+	)
+	writes := stubCommitJob(t, commitJobStubs{
+		status: func(_ context.Context, _ string, _ *snapshotv1.StatusRequest) (*snapshotv1.StatusResponse, error) {
+			return &snapshotv1.StatusResponse{State: constants.RemoteStatusReady, RemoteReady: true}, nil
+		},
+	})
+	patches := gomonkey.NewPatches()
+	t.Cleanup(patches.Reset)
+
+	patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
+		return node.NodeList{nodeA, nodeB, nodeIncompat}
+	})
+	originFacts := commitTestOriginFactsJSON(t, "sha256:cpu1", "6.6.69")
+	patches.ApplyFunc(originHostFactsJSON, func(context.Context, string) string { return originFacts })
+	patches.ApplyFunc(ensureCommitBaseArtifactOnNodes, func(_ context.Context, _ *sandboxtypes.CreateCubeSandboxReq, _ string, _ string, targets []*node.Node) map[string]error {
+		mu.Lock()
+		baseTargets = distributionScopeFromTargets(targets)
+		mu.Unlock()
+		return nil
+	})
+	patches.ApplyFunc(UpsertReplica, func(_ context.Context, _ string, _ string, rep ReplicaStatus) error {
+		mu.Lock()
+		upserted = rep
+		mu.Unlock()
+		return nil
+	})
+	patches.ApplyFunc(UpdateDefinitionStatus, func(_ context.Context, _ string, status string, lastErr string) error {
+		if status != StatusReady || lastErr != "" {
+			t.Errorf("template status = %q lastErr = %q, want ready/empty (incompatible peer must not fail the template)", status, lastErr)
+		}
+		return nil
+	})
+
+	createReq, storedReq := newCommitFixtureRequests()
+	createReq.Backend, storedReq.Backend = constants.SnapshotBackendCubestor, constants.SnapshotBackendCubestor
+	runTemplateCommitJob(context.Background(), "job-commit-freeze", "sb-1", "node-a", "10.0.0.1", createReq, storedReq)
+
+	if got := writes.finalStatus(); got != JobStatusReady {
+		t.Fatalf("job status = %q, want %q (err=%q)", got, JobStatusReady, writes.finalErrorMessage())
+	}
+	if upserted.NodeID != "node-a" {
+		t.Fatalf("upserted replica node = %q, want node-a", upserted.NodeID)
+	}
+	if upserted.OriginHostFactsJSON != originFacts {
+		t.Fatalf("origin replica OriginHostFactsJSON not frozen: got %q", upserted.OriginHostFactsJSON)
+	}
+	if upserted.OriginMachineType != "sa5" {
+		t.Fatalf("origin replica OriginMachineType = %q, want sa5", upserted.OriginMachineType)
+	}
+	if upserted.TemplateVariantID != "" {
+		t.Fatalf("origin replica TemplateVariantID = %q, want empty (committed physical package lives under the logical template ID)", upserted.TemplateVariantID)
+	}
+	if strings.Join(baseTargets, ",") != "node-b" {
+		t.Fatalf("base artifact targets = %v, want [node-b] (incompatible peer excluded)", baseTargets)
+	}
+	lastWrite := writes.writes[len(writes.writes)-1]
+	exp, _ := lastWrite["expected_node_count"].(int32)
+	rdy, _ := lastWrite["ready_node_count"].(int32)
+	failed, _ := lastWrite["failed_node_count"].(int32)
+	if exp != 2 || rdy != 2 || failed != 0 {
+		t.Fatalf("counts = (expected=%d, ready=%d, failed=%d), want (2, 2, 0)", exp, rdy, failed)
+	}
+}
+
+func TestResolveOriginMachineTypeForCommitFrozenFallback(t *testing.T) {
+	nodeA := makeCommitTestNode("node-a", "10.0.0.1", "sha256:cpu1", "6.6.69", "")
+	nodeA.NodeLabels = map[string]string{constants.LabelMachineType: "sa5-live"}
+	nodeA2 := makeCommitTestNode("node-a", "10.0.0.1", "sha256:cpu1", "6.6.69", "")
+
+	// Live node label wins over the frozen value.
+	if got := resolveOriginMachineTypeForCommit("node-a", "10.0.0.1", []*node.Node{nodeA}, "sa5-frozen"); got != "sa5-live" {
+		t.Fatalf("live label = %q, want sa5-live", got)
+	}
+
+	// A live node without a label falls back to persisted node metadata.
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(nodemeta.NodeMachineType, func(nodeID, _ string) string {
+		if nodeID == "node-a" {
+			return "sa5-persisted"
+		}
+		return ""
+	})
+	if got := resolveOriginMachineTypeForCommit("node-a", "10.0.0.1", []*node.Node{nodeA2}, "sa5-frozen"); got != "sa5-persisted" {
+		t.Fatalf("persisted metadata = %q, want sa5-persisted", got)
+	}
+
+	// After the origin node is gone (not in the healthy set, metadata dropped)
+	// the frozen value keeps compatibility decisions stable.
+	patches.ApplyFunc(nodemeta.NodeMachineType, func(string, string) string { return "" })
+	if got := resolveOriginMachineTypeForCommit("node-a", "10.0.0.1", []*node.Node{nodeA2}, "sa5-frozen"); got != "sa5-frozen" {
+		t.Fatalf("frozen fallback = %q, want sa5-frozen", got)
+	}
+}
+
+// TestResolveSharedCommittedTemplateScopeFrozenMachineTypeBridgesKernelRename
+// covers the post-re-anchor admission path: once the origin node is removed,
+// the frozen machine type (not the live lookup) decides whether a peer with a
+// renamed kernel but the same machine type may restore the committed
+// template. Legacy rows without frozen metadata keep failing closed.
+func TestResolveSharedCommittedTemplateScopeFrozenMachineTypeBridgesKernelRename(t *testing.T) {
+	nodeB := makeCommitTestNode("node-b", "10.0.0.2", "sha256:cpu1", "6.10.5", "")
+	nodeB.NodeLabels = map[string]string{constants.LabelMachineType: "sa5"}
+	factsJSON := commitTestOriginFactsJSON(t, "sha256:cpu1", "6.6.69")
+
+	newDef := func(id string) *models.TemplateDefinition {
+		return &models.TemplateDefinition{
+			TemplateID:          id,
+			InstanceType:        cubeboxv1.InstanceType_cubebox.String(),
+			StorageBackend:      constants.SnapshotBackendCubestor,
+			OriginSandboxID:     "sb-1",
+			OriginNodeID:        "node-a",
+			OriginHostFactsJSON: factsJSON,
+		}
+	}
+
+	origLookup := committedOriginMachineTypeLookup
+	t.Cleanup(func() { committedOriginMachineTypeLookup = origLookup })
+
+	t.Run("frozen_machine_type_bridges_kernel_rename", func(t *testing.T) {
+		def := newDef("tpl-commit-frozen-mt")
+		committedOriginMachineTypeLookup = func(context.Context, string) string { return "sa5" }
+		invalidateTemplateCaches(def.TemplateID)
+		t.Cleanup(func() { invalidateTemplateCaches(def.TemplateID) })
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patches.ApplyFunc(GetDefinition, func(context.Context, string) (*models.TemplateDefinition, error) { return def, nil })
+		patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
+			return node.NodeList{nodeB}
+		})
+		scope, scoped, err := ResolveSharedCommittedTemplateScope(context.Background(), def.TemplateID, def.InstanceType, nil)
+		if err != nil || scoped || len(scope) != 0 {
+			t.Fatalf("got scope=%v scoped=%v err=%v, want unscoped (node-b is compatible via frozen machine type)", scope, scoped, err)
+		}
+	})
+
+	t.Run("legacy_row_without_frozen_machine_type_fails_closed", func(t *testing.T) {
+		def := newDef("tpl-commit-legacy-mt")
+		committedOriginMachineTypeLookup = func(context.Context, string) string { return "" }
+		invalidateTemplateCaches(def.TemplateID)
+		t.Cleanup(func() { invalidateTemplateCaches(def.TemplateID) })
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patches.ApplyFunc(GetDefinition, func(context.Context, string) (*models.TemplateDefinition, error) { return def, nil })
+		patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
+			return node.NodeList{nodeB}
+		})
+		_, _, err := ResolveSharedCommittedTemplateScope(context.Background(), def.TemplateID, def.InstanceType, nil)
+		if err == nil || !strings.Contains(err.Error(), "no healthy host-compatible nodes") {
+			t.Fatalf("err = %v, want no-host-compatible-nodes failure for legacy row with renamed kernel", err)
+		}
+	})
 }

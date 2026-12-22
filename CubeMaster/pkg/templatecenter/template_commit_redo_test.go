@@ -897,3 +897,96 @@ func TestBuildRedoSubmissionPlanRejectsLegacyCommitTemplate(t *testing.T) {
 		t.Fatalf("err = %v, want legacy committed template re-commit error", err)
 	}
 }
+
+// TestRunRedoCommitTemplateJobExcludesIncompatibleNodesFromAccounting pins the
+// redo counterpart of the commit registration fix: host-incompatible healthy
+// nodes are excluded from the expected set so a mixed cluster converges to
+// READY instead of PARTIALLY_READY.
+func TestRunRedoCommitTemplateJobExcludesIncompatibleNodesFromAccounting(t *testing.T) {
+	origTimeout, origStep, origPoll := cubestorCommitPublishTimeout, cubestorCommitPublishWaitStep, cubestorCommitPublishPollInterval
+	cubestorCommitPublishTimeout, cubestorCommitPublishWaitStep, cubestorCommitPublishPollInterval = time.Second, 20*time.Millisecond, 5*time.Millisecond
+	t.Cleanup(func() {
+		cubestorCommitPublishTimeout, cubestorCommitPublishWaitStep, cubestorCommitPublishPollInterval = origTimeout, origStep, origPoll
+	})
+
+	nodeA := makeCommitTestNode("node-a", "10.0.0.1", "sha256:cpu1", "6.6.69", "")
+	nodeB := makeCommitTestNode("node-b", "10.0.0.2", "sha256:cpu1", "6.6.69", "")
+	nodeIncompat := makeCommitTestNode("node-x", "10.0.0.9", "sha256:cpu-other", "6.6.69", "")
+	factsJSON := commitTestOriginFactsJSON(t, "sha256:cpu1", "6.6.69")
+
+	def := &models.TemplateDefinition{
+		TemplateID:          "tpl-commit-redo-mixed",
+		InstanceType:        cubeboxv1.InstanceType_cubebox.String(),
+		StorageBackend:      constants.SnapshotBackendCubestor,
+		Status:              StatusPartiallyReady,
+		OriginSandboxID:     "sb-1",
+		OriginNodeID:        "node-a",
+		OriginHostFactsJSON: factsJSON,
+	}
+
+	var (
+		writes        = &jobWriteLog{}
+		updatedStatus string
+	)
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+
+	patches.ApplyFunc(isReady, func() bool { return true })
+	patches.ApplyFunc(transitionTemplateImageJob, func(_ context.Context, _ string, status string, fields map[string]any) (bool, error) {
+		f := make(map[string]any, len(fields)+1)
+		for k, v := range fields {
+			f[k] = v
+		}
+		f["status"] = status
+		writes.record(f)
+		return true, nil
+	})
+	_, storedReq := newCommitFixtureRequests()
+	storedReq.Backend = constants.SnapshotBackendCubestor
+	patches.ApplyFunc(GetTemplateRequest, func(context.Context, string) (*sandboxtypes.CreateCubeSandboxReq, error) {
+		return storedReq, nil
+	})
+	patches.ApplyFunc(ListReplicas, func(context.Context, string) ([]models.TemplateReplica, error) {
+		return []models.TemplateReplica{
+			{TemplateID: def.TemplateID, NodeID: "node-a", NodeIP: "10.0.0.1", Status: ReplicaStatusReady},
+		}, nil
+	})
+	patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
+		return node.NodeList{nodeA, nodeB, nodeIncompat}
+	})
+	patches.ApplyFunc(cubelet.GetCubeletAddr, func(ip string) string { return ip })
+	patches.ApplyFunc(cubelet.SnapshotStatus, func(context.Context, string, *snapshotv1.StatusRequest) (*snapshotv1.StatusResponse, error) {
+		return &snapshotv1.StatusResponse{State: constants.RemoteStatusReady, RemoteReady: true}, nil
+	})
+	patches.ApplyFunc(ensureCommitBaseArtifactOnNodes, func(context.Context, *sandboxtypes.CreateCubeSandboxReq, string, string, []*node.Node) map[string]error {
+		return nil
+	})
+	patches.ApplyFunc(UpdateDefinitionStatus, func(_ context.Context, _ string, status string, _ string) error {
+		updatedStatus = status
+		return nil
+	})
+	patches.ApplyFunc(invalidateTemplateCaches, func(string) {})
+	patches.ApplyFunc(setTemplateLocalityCache, func(string, []ReplicaStatus) {})
+	patches.ApplyFunc(localcache.RegisterTemplateReplica, func(string, string, int64) {})
+	patches.ApplyFunc(GetTemplateInfo, func(context.Context, string) (*TemplateInfo, error) {
+		return &TemplateInfo{TemplateID: def.TemplateID, Status: updatedStatus}, nil
+	})
+
+	runRedoCommitTemplateJob(context.Background(), "job-redo-mixed", &sandboxtypes.RedoTemplateFromImageReq{
+		TemplateID: def.TemplateID,
+	}, def)
+
+	if got := writes.finalStatus(); got != JobStatusReady {
+		t.Fatalf("job status = %q, want %q (err=%q)", got, JobStatusReady, writes.finalErrorMessage())
+	}
+	if updatedStatus != StatusReady {
+		t.Fatalf("updatedStatus = %q, want %q (incompatible node must not fail the template)", updatedStatus, StatusReady)
+	}
+	lastWrite := writes.writes[len(writes.writes)-1]
+	exp, _ := lastWrite["expected_node_count"].(int32)
+	rdy, _ := lastWrite["ready_node_count"].(int32)
+	failed, _ := lastWrite["failed_node_count"].(int32)
+	if exp != 2 || rdy != 2 || failed != 0 {
+		t.Fatalf("counts = (expected=%d, ready=%d, failed=%d), want (2, 2, 0)", exp, rdy, failed)
+	}
+}
