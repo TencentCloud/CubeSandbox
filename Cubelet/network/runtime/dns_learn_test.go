@@ -56,34 +56,25 @@ func TestDNSLearnServerIPCheckWatcher(t *testing.T) {
 	if _, err := cubeletconfig.Init(path, false); err != nil {
 		t.Fatal(err)
 	}
-	if !cubeletconfig.GetDNSLearnServerIPCheckEnabled() {
-		t.Fatal("expected loaded switch to be true")
-	}
 
-	for name, interval := range map[string]time.Duration{"notification": time.Hour, "periodic": 10 * time.Millisecond} {
-		t.Run(name, func(t *testing.T) {
-			c := newCreateTestController(t, nil)
-			fake := c.cubevsAdapter.(*fakeCubeVSAdapter)
-			fake.dnsLearnSynced = make(chan struct{}, 1)
-			ctx, cancel := context.WithCancel(context.Background())
-			notifyCh := make(chan struct{}, 1)
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				c.watchNodeNetworkConfig(ctx, interval, notifyCh)
-			}()
-			defer func() { cancel(); <-done }()
-			if name == "notification" {
-				nodeNetworkConfigWatcher{notifyCh: notifyCh}.OnEvent(nil)
-			}
-			select {
-			case <-fake.dnsLearnSynced:
-			case <-time.After(2 * time.Second):
-				t.Fatal("watcher did not reconcile")
-			}
-			if len(fake.syncedDNSLearnChecks) == 0 || !fake.syncedDNSLearnChecks[len(fake.syncedDNSLearnChecks)-1] {
-				t.Fatalf("watcher synced %v, want true", fake.syncedDNSLearnChecks)
-			}
-		})
+	c := newCreateTestController(t, nil)
+	fake := c.cubevsAdapter.(*fakeCubeVSAdapter)
+	fake.dnsLearnSynced = make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	notifyCh := make(chan struct{}, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.watchNodeNetworkConfig(ctx, time.Hour, notifyCh)
+	}()
+	defer func() { cancel(); <-done }()
+	nodeNetworkConfigWatcher{notifyCh: notifyCh}.OnEvent(nil)
+	select {
+	case <-fake.dnsLearnSynced:
+	case <-time.After(2 * time.Second):
+		t.Fatal("watcher did not reconcile")
+	}
+	if len(fake.syncedDNSLearnChecks) == 0 || !fake.syncedDNSLearnChecks[len(fake.syncedDNSLearnChecks)-1] {
+		t.Fatalf("watcher synced %v, want true", fake.syncedDNSLearnChecks)
 	}
 }

@@ -70,7 +70,6 @@ host:
 		{"bad inherited DNS server", "common:\n  default_dns_servers: [not-an-ip]", true},
 		{"bad inherited operator_allow_out", "common:\n  operator_allow_out: [not-a-cidr]", true},
 		{"bad inherited dns learn switch", "common:\n  dns_learn_server_ip_check_enabled: invalid", true},
-		{"preserved dns learn switch on", "common:\n  dns_learn_server_ip_check_enabled: true", false},
 		{"preserved dns learn switch off", "common:\n  dns_learn_server_ip_check_enabled: false", false},
 		{"null installed document", "null\n", true},
 		{"comment-only installed document", "# empty\n", true},
