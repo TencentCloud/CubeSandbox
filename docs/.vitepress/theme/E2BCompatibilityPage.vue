@@ -146,7 +146,7 @@ const cubeApi = [
     endpoints: [
       { m: 'POST', path: '/v2/sandboxes', status: 'warn', en: 'Missing secure/iam inputs; the response is otherwise aligned (alias included).', zh: '缺 secure/iam 入参，其余一致（响应含 alias）。' },
       { m: 'GET', path: '/v2/sandboxes', status: 'warn', en: 'state/metadata filters work; order, start-time, and template filters are missing.', zh: '支持 state/metadata 筛选；缺排序、开始时间和模板筛选。' },
-      { m: 'GET', path: '/sandboxes/{id}', status: 'ok', en: 'All required fields present (endAt, alias, disk size).', zh: '必填字段齐全（endAt、alias、磁盘大小）。' },
+      { m: 'GET', path: '/sandboxes/{id}', status: 'ok', en: 'All required fields present (endAt, alias, disk size, nullable pausedRetentionSeconds/expiresAt).', zh: '必填字段齐全（endAt、alias、磁盘大小及可空的 pausedRetentionSeconds/expiresAt）。' },
       { m: 'DELETE', path: '/sandboxes/{id}', status: 'warn', en: 'Same route; e2b returns False on 404 while Cube raises not-found.', zh: '路由一致；404 时 e2b 返回 False、Cube 抛异常。' },
       { m: 'POST', path: '/v2/sandboxes/{id}/connect', status: 'warn', en: 'Missing on_resume — restore always resumes the saved state.', zh: '缺 on_resume 参数；恢复固定回到保存时的状态。' },
       { m: 'POST', path: '/sandboxes/{id}/pause', status: 'bad', en: 'keep_memory=false is rejected — pause always keeps the memory snapshot.', zh: 'keep_memory=false 被拒绝；暂停总是保留内存。' },

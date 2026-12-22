@@ -2476,6 +2476,8 @@ components:
       - memoryMB
       - state
       - envdVersion
+      - pausedRetentionSeconds
+      - expiresAt
       properties:
         alias:
           type:
@@ -2518,6 +2520,15 @@ components:
           description: '"deadline" | "never" | "unknown"; absent when the backend did not report it.'
         envdVersion:
           type: string
+        expiresAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+          description: |-
+            When a paused sandbox will be deleted under its paused retention policy.
+            Always serialized (explicit `null` while running or when no paused
+            retention is configured) for E2B Python SDK >= 2.67.0 compatibility.
         lifecycle:
           oneOf:
           - type: 'null'
@@ -2548,6 +2559,15 @@ components:
           - string
           - 'null'
           description: Active pause snapshot ID when the sandbox is paused.
+        pausedRetentionSeconds:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: |-
+            Optional paused-state retention period in seconds. Always serialized
+            (explicit `null` when unset) because E2B Python SDK >= 2.67.0 requires
+            the key on every `ListedSandbox` response.
         restartStatus:
           oneOf:
           - type: 'null'
@@ -3174,6 +3194,8 @@ components:
       - cpuCount
       - memoryMB
       - state
+      - pausedRetentionSeconds
+      - expiresAt
       properties:
         alias:
           type:
@@ -3231,6 +3253,15 @@ components:
         errorReason:
           type: string
           description: Stored status or exit reason for the primary container. Omitted when unavailable.
+        expiresAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+          description: |-
+            When a paused sandbox will be deleted under its paused retention policy.
+            Always serialized (explicit `null` while running or when no paused
+            retention is configured) for E2B Python SDK >= 2.67.0 compatibility.
         lifecycle:
           oneOf:
           - type: 'null'
@@ -3261,6 +3292,15 @@ components:
           - string
           - 'null'
           description: Active pause snapshot ID when the sandbox is paused.
+        pausedRetentionSeconds:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: |-
+            Optional paused-state retention period in seconds. Always serialized
+            (explicit `null` when unset) because E2B Python SDK >= 2.67.0 requires
+            the key on every `SandboxDetail` response.
         restartStatus:
           oneOf:
           - type: 'null'

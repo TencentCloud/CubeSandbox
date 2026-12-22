@@ -1632,6 +1632,101 @@ mod tests {
         assert_eq!(states, ["pausing"]);
     }
 
+    /// E2B Python SDK >= 2.67.0 unconditionally reads `pausedRetentionSeconds`
+    /// and `expiresAt` from both `ListedSandbox` and `SandboxDetail`, raising
+    /// `KeyError` when either key is omitted. Both keys must stay present as
+    /// explicit JSON `null` on all list and detail routes when no paused
+    /// retention policy is configured.
+    #[tokio::test]
+    async fn sandbox_list_and_detail_routes_include_nullable_paused_retention_fields() {
+        async fn list_handler(Json(_request): Json<Value>) -> Json<Value> {
+            Json(serde_json::json!({
+                "requestID": "req-list",
+                "ret": { "ret_code": 0, "ret_msg": "ok" },
+                "size": 1,
+                "data": [{
+                    "sandbox_id": "sb-e2b",
+                    "host_id": "h1",
+                    "status": 1,
+                    "template_id": "tpl-1"
+                }]
+            }))
+        }
+
+        async fn info_handler() -> Json<Value> {
+            Json(serde_json::json!({
+                "requestID": "req-info",
+                "ret": { "ret_code": 0, "ret_msg": "ok" },
+                "data": [{
+                    "sandbox_id": "sb-e2b",
+                    "host_id": "h1",
+                    "status": 1,
+                    "template_id": "tpl-1",
+                    "cpu_count": 2,
+                    "memory_mb": 1024,
+                    "disk_size_mb": 2048
+                }]
+            }))
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock CubeMaster listener should bind");
+        let address = listener.local_addr().expect("mock CubeMaster address");
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/cube/sandbox/list", post(list_handler))
+                    .route("/cube/sandbox/info", axum::routing::get(info_handler)),
+            )
+            .await
+            .expect("mock CubeMaster server should run");
+        });
+
+        let config = ServerConfig {
+            cubemaster_url: format!("http://{address}"),
+            ..Default::default()
+        };
+        let state = AppState::new(config, arc(NoopLogger)).await;
+        let server = TestServer::new(build_router(state)).expect("router should build");
+
+        for path in ["/sandboxes", "/v2/sandboxes"] {
+            let response = server.get(path).await;
+            assert_eq!(response.status_code(), StatusCode::OK, "{path}");
+            let body: Vec<Value> = response.json();
+            assert_eq!(body.len(), 1, "{path}");
+            let obj = body[0].as_object().expect("list item should be object");
+            assert_eq!(
+                obj.get("pausedRetentionSeconds"),
+                Some(&Value::Null),
+                "{path} must serialize explicit null pausedRetentionSeconds"
+            );
+            assert_eq!(
+                obj.get("expiresAt"),
+                Some(&Value::Null),
+                "{path} must serialize explicit null expiresAt"
+            );
+        }
+
+        let detail_resp = server.get("/sandboxes/sb-e2b").await;
+        assert_eq!(detail_resp.status_code(), StatusCode::OK);
+        let detail_body: Value = detail_resp.json();
+        let detail_obj = detail_body
+            .as_object()
+            .expect("detail response should be object");
+        assert_eq!(
+            detail_obj.get("pausedRetentionSeconds"),
+            Some(&Value::Null),
+            "GET /sandboxes/{{id}} must serialize explicit null pausedRetentionSeconds"
+        );
+        assert_eq!(
+            detail_obj.get("expiresAt"),
+            Some(&Value::Null),
+            "GET /sandboxes/{{id}} must serialize explicit null expiresAt"
+        );
+    }
+
     async fn sandbox_list_server<F, Fut>(list_handler: F) -> TestServer
     where
         F: Fn(Json<Value>) -> Fut + Clone + Send + 'static,

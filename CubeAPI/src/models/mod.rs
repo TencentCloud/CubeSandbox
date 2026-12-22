@@ -954,6 +954,18 @@ pub struct ListedSandbox {
     /// Shared-backend sync status of the pause package (pending|inprogress|ready|failed).
     #[serde(rename = "pauseRemoteStatus", skip_serializing_if = "Option::is_none")]
     pub pause_remote_status: Option<String>,
+    /// Optional paused-state retention period in seconds. Always serialized
+    /// (explicit `null` when unset) because E2B Python SDK >= 2.67.0 requires
+    /// the key on every `ListedSandbox` response.
+    #[serde(rename = "pausedRetentionSeconds", default)]
+    #[schema(required = true, nullable = true)]
+    pub paused_retention_seconds: Option<i64>,
+    /// When a paused sandbox will be deleted under its paused retention policy.
+    /// Always serialized (explicit `null` while running or when no paused
+    /// retention is configured) for E2B Python SDK >= 2.67.0 compatibility.
+    #[serde(rename = "expiresAt", default)]
+    #[schema(required = true, nullable = true)]
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 /// Detailed sandbox info returned by GET /sandboxes/{sandboxID}.
@@ -1032,6 +1044,18 @@ pub struct SandboxDetail {
     /// Shared-backend sync status of the pause package (pending|inprogress|ready|failed).
     #[serde(rename = "pauseRemoteStatus", skip_serializing_if = "Option::is_none")]
     pub pause_remote_status: Option<String>,
+    /// Optional paused-state retention period in seconds. Always serialized
+    /// (explicit `null` when unset) because E2B Python SDK >= 2.67.0 requires
+    /// the key on every `SandboxDetail` response.
+    #[serde(rename = "pausedRetentionSeconds", default)]
+    #[schema(required = true, nullable = true)]
+    pub paused_retention_seconds: Option<i64>,
+    /// When a paused sandbox will be deleted under its paused retention policy.
+    /// Always serialized (explicit `null` while running or when no paused
+    /// retention is configured) for E2B Python SDK >= 2.67.0 compatibility.
+    #[serde(rename = "expiresAt", default)]
+    #[schema(required = true, nullable = true)]
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 // ─── Sandbox — pause/resume/connect/snapshot ──────────────────────────────
@@ -1517,6 +1541,8 @@ mod tests {
             backend: None,
             pause_snapshot_id: None,
             pause_remote_status: None,
+            paused_retention_seconds: None,
+            expires_at: None,
         }
     }
 
@@ -1548,6 +1574,8 @@ mod tests {
             backend: None,
             pause_snapshot_id: None,
             pause_remote_status: None,
+            paused_retention_seconds: None,
+            expires_at: None,
         }
     }
 
@@ -1581,6 +1609,49 @@ mod tests {
         }"#;
         let parsed: ListedSandbox = serde_json::from_str(body).unwrap();
         assert!(parsed.end_at.is_none());
+        assert!(parsed.paused_retention_seconds.is_none());
+        assert!(parsed.expires_at.is_none());
+    }
+
+    #[test]
+    fn paused_retention_fields_always_serialize_when_unset() {
+        for value in [
+            serde_json::to_value(listed(None)).unwrap(),
+            serde_json::to_value(detail(None)).unwrap(),
+        ] {
+            let obj = value
+                .as_object()
+                .expect("sandbox serializes as JSON object");
+            assert_eq!(
+                obj.get("pausedRetentionSeconds"),
+                Some(&serde_json::Value::Null)
+            );
+            assert_eq!(obj.get("expiresAt"), Some(&serde_json::Value::Null));
+        }
+    }
+
+    #[test]
+    fn paused_retention_fields_round_trip_when_set() {
+        let expiry = ts(1_800_000_000);
+        let mut l = listed(None);
+        l.paused_retention_seconds = Some(3600);
+        l.expires_at = Some(expiry);
+        let lv = serde_json::to_value(&l).unwrap();
+        assert_eq!(lv["pausedRetentionSeconds"], 3600);
+        assert_eq!(lv["expiresAt"], "2027-01-15T08:00:00Z");
+        let l_parsed: ListedSandbox = serde_json::from_value(lv).unwrap();
+        assert_eq!(l_parsed.paused_retention_seconds, Some(3600));
+        assert_eq!(l_parsed.expires_at, Some(expiry));
+
+        let mut d = detail(None);
+        d.paused_retention_seconds = Some(86_400);
+        d.expires_at = Some(expiry);
+        let dv = serde_json::to_value(&d).unwrap();
+        assert_eq!(dv["pausedRetentionSeconds"], 86_400);
+        assert_eq!(dv["expiresAt"], "2027-01-15T08:00:00Z");
+        let d_parsed: SandboxDetail = serde_json::from_value(dv).unwrap();
+        assert_eq!(d_parsed.paused_retention_seconds, Some(86_400));
+        assert_eq!(d_parsed.expires_at, Some(expiry));
     }
 
     #[test]

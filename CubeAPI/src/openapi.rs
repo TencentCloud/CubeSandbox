@@ -235,6 +235,48 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_models_require_nullable_paused_retention_fields() {
+        let generated = serde_json::to_value(build_openapi()).expect("serialize OpenAPI document");
+        let checked_in: serde_json::Value =
+            serde_norway::from_str(include_str!("../../openapi.yml"))
+                .expect("parse checked-in spec");
+
+        for schema_name in ["ListedSandbox", "SandboxDetail"] {
+            for (label, doc) in [("generated", &generated), ("checked-in", &checked_in)] {
+                let schema = &doc["components"]["schemas"][schema_name];
+                let required: Vec<&str> = schema["required"]
+                    .as_array()
+                    .expect("schema must list required fields")
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .collect();
+                assert!(
+                    required.contains(&"pausedRetentionSeconds"),
+                    "{label} {schema_name} missing required pausedRetentionSeconds: {required:?}"
+                );
+                assert!(
+                    required.contains(&"expiresAt"),
+                    "{label} {schema_name} missing required expiresAt: {required:?}"
+                );
+                assert_eq!(
+                    schema["properties"]["pausedRetentionSeconds"]["type"],
+                    serde_json::json!(["integer", "null"]),
+                    "{label} {schema_name}.pausedRetentionSeconds must be nullable integer"
+                );
+                assert_eq!(
+                    schema["properties"]["expiresAt"]["type"],
+                    serde_json::json!(["string", "null"]),
+                    "{label} {schema_name}.expiresAt must be nullable date-time string"
+                );
+                assert_eq!(
+                    schema["properties"]["expiresAt"]["format"], "date-time",
+                    "{label} {schema_name}.expiresAt must carry date-time format"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn sandbox_logs_v2_documents_legacy_and_composite_cursor_params() {
         let document = serde_json::to_value(build_openapi()).expect("serialize OpenAPI document");
         let params = document["paths"]["/v2/sandboxes/{sandboxID}/logs"]["get"]["parameters"]
