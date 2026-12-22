@@ -903,6 +903,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pause_rejects_unsupported_memory_false() {
+        let server = test_server().await;
+
+        let resp = server
+            .post("/sandboxes/sb-1/pause")
+            .json(&serde_json::json!({ "memory": false }))
+            .await;
+        assert_eq!(resp.status_code(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn pause_without_body_and_memory_true_reach_the_service_layer() {
+        let server = test_server().await;
+
+        // No body: the pre-existing no-body contract must keep reaching the
+        // service layer (unreachable CubeMaster surfaces as 5xx, never 400).
+        let resp = server.post("/sandboxes/sb-1/pause").await;
+        assert_ne!(resp.status_code(), StatusCode::BAD_REQUEST);
+
+        // The e2b default pause body passes through unchanged.
+        let resp = server
+            .post("/sandboxes/sb-1/pause")
+            .json(&serde_json::json!({ "memory": true }))
+            .await;
+        assert_ne!(resp.status_code(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn resume_rejects_unsupported_memory_false() {
+        let server = test_server().await;
+
+        let resp = server
+            .post("/sandboxes/sb-1/resume")
+            .json(&serde_json::json!({ "memory": false }))
+            .await;
+        assert_eq!(resp.status_code(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn resume_memory_true_reaches_the_service_layer() {
+        let server = test_server().await;
+
+        let resp = server
+            .post("/sandboxes/sb-1/resume")
+            .json(&serde_json::json!({ "memory": true }))
+            .await;
+        assert_ne!(resp.status_code(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn create_rejects_unsupported_iam_tokens() {
+        let server = test_server().await;
+
+        for path in ["/sandboxes", "/v2/sandboxes"] {
+            let resp = server
+                .post(path)
+                .json(&serde_json::json!({
+                    "templateID": "tpl-1",
+                    "iam": { "tokens": { "aws": { "audience": "sts.amazonaws.com" } } }
+                }))
+                .await;
+            assert_eq!(resp.status_code(), StatusCode::BAD_REQUEST, "path={path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn create_accepts_empty_iam_object() {
+        let server = test_server().await;
+
+        // An empty iam object carries no tokens and stays a no-op, matching
+        // the tolerance for unknown/empty fields.
+        let resp = server
+            .post("/v2/sandboxes")
+            .json(&serde_json::json!({
+                "templateID": "tpl-1",
+                "iam": {}
+            }))
+            .await;
+        assert_ne!(resp.status_code(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn resume_and_connect_reject_invalid_timeout_before_cubemaster() {
         let server = test_server().await;
 

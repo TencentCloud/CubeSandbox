@@ -2753,6 +2753,7 @@ mod tests {
             cpu: None,
             memory: None,
             rootfs_size: None,
+            iam: None,
         }
     }
 
@@ -6089,6 +6090,7 @@ mod tests {
                 cpu: None,
                 memory: None,
                 rootfs_size: None,
+                iam: None,
             })
             .await
             .expect("sandbox create should succeed");
@@ -6182,6 +6184,7 @@ mod tests {
                 cpu: None,
                 memory: None,
                 rootfs_size: None,
+                iam: None,
             })
             .await
             .expect("sandbox create should succeed");
@@ -6266,6 +6269,7 @@ mod tests {
                 cpu: None,
                 memory: None,
                 rootfs_size: None,
+                iam: None,
             })
             .await
             .expect("sandbox create should succeed");
@@ -6353,6 +6357,7 @@ mod tests {
                 cpu: None,
                 memory: None,
                 rootfs_size: None,
+                iam: None,
             })
             .await
             .expect("sandbox create should succeed");

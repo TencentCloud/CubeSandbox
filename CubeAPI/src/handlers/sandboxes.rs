@@ -16,9 +16,9 @@ use crate::{
     models::{
         validate_attach_volume, ApiError, AttachVolumeRequest, ConnectSandbox, ConnectSandboxV2,
         ExposedPortEndpoint, ForkRequest, ForkResult, ListSandboxesQuery, ListSandboxesV2Query,
-        NewSandbox, NewSandboxV2, RefreshRequest, ResumedSandbox, Sandbox, SandboxDetail,
-        SandboxLogsQuery, SandboxLogsV2Query, SandboxLogsV2Response, SetTimeoutRequest,
-        UpdateSandboxNetworkRequest,
+        NewSandbox, NewSandboxV2, PauseSandbox, RefreshRequest, ResumedSandbox, Sandbox,
+        SandboxDetail, SandboxLogsQuery, SandboxLogsV2Query, SandboxLogsV2Response,
+        SetTimeoutRequest, UpdateSandboxNetworkRequest,
     },
     state::AppState,
 };
@@ -249,6 +249,21 @@ pub async fn create_sandbox(
     State(state): State<AppState>,
     Json(body): Json<NewSandbox>,
 ) -> AppResult<impl IntoResponse> {
+    // E2B Workload Identity (private beta) is not supported yet; reject it
+    // explicitly instead of silently ignoring the tokens. The v2 handler
+    // delegates here, so this check covers both create paths.
+    if body
+        .iam
+        .as_ref()
+        .and_then(|iam| iam.get("tokens"))
+        .and_then(|tokens| tokens.as_object())
+        .is_some_and(|tokens| !tokens.is_empty())
+    {
+        return Err(AppError::BadRequest(
+            "iam is not accepted; Workload Identity is not supported yet".to_string(),
+        ));
+    }
+
     let template_id = body.template_id.clone();
     let timeout = body.timeout;
     state
@@ -406,8 +421,10 @@ pub async fn kill_sandbox(
     params(
         ("sandboxID" = String, Path, description = "Sandbox identifier")
     ),
+    request_body = PauseSandbox,
     responses(
         (status = 204, description = "Sandbox paused"),
+        (status = 400, description = "memory=false is not supported", body = ApiError),
         (status = 404, description = "Sandbox not found", body = ApiError),
         (status = 409, description = "Sandbox cannot be paused", body = ApiError),
         (status = 500, description = "Unexpected backend error", body = ApiError)
@@ -416,7 +433,18 @@ pub async fn kill_sandbox(
 pub async fn pause_sandbox(
     State(state): State<AppState>,
     Path(sandbox_id): Path<String>,
+    body: Option<Json<PauseSandbox>>,
 ) -> AppResult<impl IntoResponse> {
+    // E2B SDKs send `{"memory": false}` to opt out of memory snapshots, which
+    // is not supported yet; reject it explicitly instead of silently keeping
+    // the full memory snapshot. An omitted body keeps the original behaviour.
+    if body.as_ref().and_then(|b| b.memory) == Some(false) {
+        return Err(AppError::BadRequest(
+            "memory=false is not accepted; CubeSandbox always keeps \
+             the full memory snapshot on pause"
+                .to_string(),
+        ));
+    }
     state
         .logger
         .log(
@@ -465,6 +493,16 @@ pub async fn resume_sandbox(
 ) -> AppResult<impl IntoResponse> {
     body.validate()
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
+
+    // Same contract as connect: a cold-boot resume from disk state is not
+    // supported yet and must not be silently downgraded to a memory restore.
+    if body.memory == Some(false) {
+        return Err(AppError::BadRequest(
+            "memory=false is not accepted; CubeSandbox always resumes from \
+             the memory snapshot"
+                .to_string(),
+        ));
+    }
 
     state
         .logger

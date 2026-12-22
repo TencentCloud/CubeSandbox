@@ -536,6 +536,12 @@ pub struct NewSandbox {
     #[schema(value_type = Option<HashMap<String, Object>>)]
     pub mcp: Option<serde_json::Value>,
 
+    /// E2B Workload Identity (private beta). Captured only so create requests
+    /// that carry it are rejected explicitly instead of silently ignored — the
+    /// capability is not supported yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iam: Option<serde_json::Value>,
+
     #[serde(rename = "volumeMounts", skip_serializing_if = "Option::is_none")]
     pub volume_mounts: Option<Vec<SandboxVolumeMount>>,
 
@@ -1036,6 +1042,18 @@ pub struct SandboxDetail {
 
 // ─── Sandbox — pause/resume/connect/snapshot ──────────────────────────────
 
+/// Request body for POST /sandboxes/{id}/pause. E2B SDKs send
+/// `{"memory": true}` by default; an omitted body keeps the original
+/// no-body behaviour of the endpoint.
+#[derive(Debug, Deserialize, ToSchema, Default)]
+#[allow(dead_code)]
+pub struct PauseSandbox {
+    /// `false` asks for a filesystem-only pause (cold boot on resume), which
+    /// is not supported and is rejected by the handler.
+    #[serde(default)]
+    pub memory: Option<bool>,
+}
+
 /// Request body for POST /sandboxes/{id}/resume (deprecated).
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 #[allow(dead_code)]
@@ -1048,6 +1066,10 @@ pub struct ResumedSandbox {
     pub timeout: Option<i32>,
     #[serde(rename = "autoPause", default)]
     pub auto_pause: bool,
+    /// `false` asks for a cold-boot resume from disk state, which is not
+    /// supported and is rejected by the handler.
+    #[serde(default)]
+    pub memory: Option<bool>,
 }
 
 /// Request body for POST /sandboxes/{id}/connect.
@@ -1795,6 +1817,7 @@ mod tests {
             ResumedSandbox {
                 timeout,
                 auto_pause: false,
+                memory: None,
             }
             .validate()
             .unwrap_or_else(|e| panic!("resume timeout={timeout:?} should be valid: {e}"));
@@ -1803,6 +1826,7 @@ mod tests {
         ResumedSandbox {
             timeout: Some(0),
             auto_pause: false,
+            memory: None,
         }
         .validate()
         .expect("deprecated resume keeps the current timeout for zero");
@@ -1818,6 +1842,7 @@ mod tests {
         assert!(ResumedSandbox {
             timeout: Some(-2),
             auto_pause: false,
+            memory: None,
         }
         .validate()
         .is_err());
