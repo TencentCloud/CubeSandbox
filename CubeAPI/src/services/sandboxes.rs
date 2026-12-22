@@ -466,7 +466,9 @@ impl SandboxService {
             restart_backoff,
             liveness_probe,
             cpu,
+            cpu_count,
             memory,
+            memory_mb,
             rootfs_size,
             ..
         } = body;
@@ -484,6 +486,11 @@ impl SandboxService {
         if let Some(probe) = liveness_probe.as_ref() {
             validate_liveness_probe(probe)?;
         }
+        // Reconcile the native and E2B SDK spellings of the requested CPU and
+        // memory before anything else so conflicts and invalid values fail
+        // fast as 400 instead of being dropped silently by serde.
+        let cpu = resolve_requested_cpu(cpu, cpu_count)?;
+        let memory = resolve_requested_memory(memory, memory_mb)?;
         let mut annotations = HashMap::from([
             (
                 "cube.master.appsnapshot.template.id".to_string(),
@@ -1832,6 +1839,56 @@ fn normalize_optional_distribution_scope(
     }
 }
 
+/// Merges the two CPU spellings: CubeAPI's native `cpu` (millicores) and the
+/// official E2B SDK's `cpuCount` (whole vCPUs, sent since SDK 2.64.0). The
+/// SDK value is converted to millicores; zero and overflow are rejected, and
+/// when both fields are supplied they must agree.
+fn resolve_requested_cpu(cpu: Option<u32>, cpu_count: Option<u32>) -> AppResult<Option<u32>> {
+    let Some(vcpus) = cpu_count else {
+        return Ok(cpu);
+    };
+    if vcpus == 0 {
+        return Err(AppError::BadRequest(
+            "cpuCount must be a positive number of vCPUs".to_string(),
+        ));
+    }
+    let millicores = vcpus.checked_mul(1000).ok_or_else(|| {
+        AppError::BadRequest("cpuCount is too large to convert to millicores".to_string())
+    })?;
+    if let Some(cpu) = cpu {
+        if cpu != millicores {
+            return Err(AppError::BadRequest(format!(
+                "cpu ({cpu} millicores) and cpuCount ({vcpus} vCPUs) disagree; \
+                 send matching values (cpu == cpuCount * 1000) or only one of them"
+            )));
+        }
+    }
+    Ok(Some(millicores))
+}
+
+/// Merges the two memory spellings: CubeAPI's native `memory` and the
+/// official E2B SDK's `memoryMB` (both MiB, the SDK field sent since 2.66.0).
+/// Zero is rejected, and when both fields are supplied they must agree.
+fn resolve_requested_memory(memory: Option<u32>, memory_mb: Option<u32>) -> AppResult<Option<u32>> {
+    let Some(mib) = memory_mb else {
+        return Ok(memory);
+    };
+    if mib == 0 {
+        return Err(AppError::BadRequest(
+            "memoryMB must be a positive number of MiB".to_string(),
+        ));
+    }
+    if let Some(memory) = memory {
+        if memory != mib {
+            return Err(AppError::BadRequest(format!(
+                "memory ({memory} MiB) and memoryMB ({mib} MiB) disagree; \
+                 send matching values or only one of them"
+            )));
+        }
+    }
+    Ok(Some(mib))
+}
+
 fn build_sandbox_resources(
     cpu: Option<u32>,
     memory: Option<u32>,
@@ -2751,7 +2808,9 @@ mod tests {
             restart_backoff: None,
             liveness_probe: None,
             cpu: None,
+            cpu_count: None,
             memory: None,
+            memory_mb: None,
             rootfs_size: None,
         }
     }
@@ -6087,7 +6146,9 @@ mod tests {
                 restart_backoff: None,
                 liveness_probe: None,
                 cpu: None,
+                cpu_count: None,
                 memory: None,
+                memory_mb: None,
                 rootfs_size: None,
             })
             .await
@@ -6180,7 +6241,9 @@ mod tests {
                 restart_backoff: None,
                 liveness_probe: None,
                 cpu: None,
+                cpu_count: None,
                 memory: None,
+                memory_mb: None,
                 rootfs_size: None,
             })
             .await
@@ -6264,7 +6327,9 @@ mod tests {
                 restart_backoff: None,
                 liveness_probe: None,
                 cpu: None,
+                cpu_count: None,
                 memory: None,
+                memory_mb: None,
                 rootfs_size: None,
             })
             .await
@@ -6351,7 +6416,9 @@ mod tests {
                 restart_backoff: None,
                 liveness_probe: None,
                 cpu: None,
+                cpu_count: None,
                 memory: None,
+                memory_mb: None,
                 rootfs_size: None,
             })
             .await
@@ -7665,6 +7732,116 @@ mod tests {
         let cpu_only = super::build_sandbox_resources(Some(2000), None).unwrap();
         assert_eq!(cpu_only.cpu.as_deref(), Some("2000m"));
         assert_eq!(cpu_only.mem, None);
+    }
+
+    #[test]
+    fn requested_resources_reconcile_cpu_count_and_memory_mb() {
+        // E2B SDK spellings convert into the native units.
+        assert_eq!(
+            super::resolve_requested_cpu(None, Some(4)).unwrap(),
+            Some(4000)
+        );
+        assert_eq!(
+            super::resolve_requested_memory(None, Some(4096)).unwrap(),
+            Some(4096)
+        );
+        // Matching native + E2B values are accepted.
+        assert_eq!(
+            super::resolve_requested_cpu(Some(4000), Some(4)).unwrap(),
+            Some(4000)
+        );
+        assert_eq!(
+            super::resolve_requested_memory(Some(4096), Some(4096)).unwrap(),
+            Some(4096)
+        );
+        // Native-only callers keep the existing behaviour.
+        assert_eq!(
+            super::resolve_requested_cpu(Some(2000), None).unwrap(),
+            Some(2000)
+        );
+        assert_eq!(
+            super::resolve_requested_memory(Some(2048), None).unwrap(),
+            Some(2048)
+        );
+
+        // Conflicting pairs, zero and overflow are rejected.
+        assert!(super::resolve_requested_cpu(Some(2000), Some(4)).is_err());
+        assert!(super::resolve_requested_memory(Some(2048), Some(4096)).is_err());
+        assert!(super::resolve_requested_cpu(None, Some(0)).is_err());
+        assert!(super::resolve_requested_memory(None, Some(0)).is_err());
+        assert!(super::resolve_requested_cpu(None, Some(u32::MAX / 1000 + 1)).is_err());
+        // One below the overflow boundary still converts.
+        assert_eq!(
+            super::resolve_requested_cpu(None, Some(u32::MAX / 1000)).unwrap(),
+            Some(u32::MAX / 1000 * 1000)
+        );
+    }
+
+    #[tokio::test]
+    async fn create_sandbox_forwards_e2b_cpu_count_and_memory_mb_as_resources() {
+        let create_body = Arc::new(std::sync::Mutex::new(None::<Value>));
+        let cb = create_body.clone();
+        let service = spawn_fake_cubemaster(Router::new().route(
+            "/cube/sandbox",
+            post(move |Json(payload): Json<Value>| {
+                let cb = cb.clone();
+                async move {
+                    *cb.lock().unwrap() = Some(payload);
+                    Json(serde_json::json!({
+                        "requestID": "req-create",
+                        "ret": { "ret_code": 0, "ret_msg": "ok" },
+                        "sandbox_id": "sb-e2b-res",
+                        "host_id": "host-1",
+                        "host_ip": "10.0.0.1",
+                        "sandbox_ip": "10.0.0.2",
+                        "traffic_access_token": "tok-1",
+                        "ext_info": {}
+                    }))
+                }
+            }),
+        ))
+        .await;
+
+        let mut create_req = probe_sandbox();
+        create_req.cpu_count = Some(4);
+        create_req.memory_mb = Some(4096);
+        service
+            .create_sandbox(create_req)
+            .await
+            .expect("create with cpuCount/memoryMB should succeed");
+        let resources = create_body
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|v| v.get("resources"))
+            .cloned()
+            .expect("create payload should carry resources");
+        assert_eq!(resources["cpu"], serde_json::json!("4000m"));
+        assert_eq!(resources["mem"], serde_json::json!("4096Mi"));
+    }
+
+    #[tokio::test]
+    async fn create_rejects_conflicting_cpu_count_and_memory_mb_before_cubemaster() {
+        let service = spawn_fake_cubemaster(Router::new()).await;
+        let mut body = probe_sandbox();
+        body.cpu = Some(2000);
+        body.cpu_count = Some(4);
+        let err = service
+            .create_sandbox(body)
+            .await
+            .expect_err("conflicting cpu/cpuCount must be rejected");
+        assert!(matches!(err, AppError::BadRequest(ref m) if m.contains("cpuCount")));
+        assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
+
+        let mut body = probe_sandbox();
+        body.memory = Some(2048);
+        body.memory_mb = Some(4096);
+        let err = service
+            .create_sandbox(body)
+            .await
+            .expect_err("conflicting memory/memoryMB must be rejected");
+        assert!(matches!(err, AppError::BadRequest(ref m) if m.contains("memoryMB")));
+        assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

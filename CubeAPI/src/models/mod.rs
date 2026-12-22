@@ -580,6 +580,21 @@ pub struct NewSandbox {
     #[schema(minimum = 1)]
     pub memory: Option<u32>,
 
+    /// Optional requested CPU in whole vCPUs, as sent by the official E2B SDK
+    /// (>= 2.64.0). Converted to millicores (`cpuCount * 1000`) and forwarded
+    /// like `cpu`; rejected (400) when zero or overflowing, and when it
+    /// disagrees with `cpu` if both are supplied.
+    #[serde(rename = "cpuCount", default, skip_serializing_if = "Option::is_none")]
+    #[schema(minimum = 1)]
+    pub cpu_count: Option<u32>,
+
+    /// Optional requested memory in MiB, as sent by the official E2B SDK
+    /// (>= 2.66.0). Same unit as `memory`; rejected (400) when zero, and when
+    /// it disagrees with `memory` if both are supplied.
+    #[serde(rename = "memoryMB", default, skip_serializing_if = "Option::is_none")]
+    #[schema(minimum = 1)]
+    pub memory_mb: Option<u32>,
+
     /// Optional writable rootfs target size in Kubernetes quantity syntax (e.g. "2560Mi", "4Gi").
     /// Must be >= the template/snapshot baseline rootfs size (scale-up only), a multiple of 512Mi,
     /// and at most 1Pi.
@@ -2070,6 +2085,39 @@ mod tests {
                 .map(String::as_str),
             Some("value")
         );
+    }
+
+    /// The official E2B SDK sends `cpuCount` (whole vCPUs) since 2.64.0 and
+    /// `memoryMB` (MiB) since 2.66.0. Both must bind instead of being dropped
+    /// silently by serde, or the sandbox is created with template defaults.
+    #[test]
+    fn new_sandbox_accepts_e2b_cpu_count_and_memory_mb() {
+        let req: NewSandbox = serde_json::from_value(serde_json::json!({
+            "templateID": "tpl-1",
+            "cpuCount": 4,
+            "memoryMB": 4096
+        }))
+        .expect("e2b create request should deserialize");
+
+        assert_eq!(req.cpu_count, Some(4));
+        assert_eq!(req.memory_mb, Some(4096));
+        assert_eq!(req.cpu, None);
+        assert_eq!(req.memory, None);
+    }
+
+    #[test]
+    fn new_sandbox_v2_flatten_carries_cpu_count_and_memory_mb() {
+        let req: NewSandboxV2 = serde_json::from_value(serde_json::json!({
+            "templateID": "tpl-1",
+            "autoPauseMemory": true,
+            "cpuCount": 4,
+            "memoryMB": 4096
+        }))
+        .expect("v2 create request should deserialize through flatten");
+
+        assert_eq!(req.auto_pause_memory, Some(true));
+        assert_eq!(req.base.cpu_count, Some(4));
+        assert_eq!(req.base.memory_mb, Some(4096));
     }
 
     #[test]

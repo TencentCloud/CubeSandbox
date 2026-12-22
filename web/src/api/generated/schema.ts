@@ -1030,6 +1030,14 @@ export interface components {
              * @description Optional requested CPU in millicores (whole vCPUs, e.g. 4000 = 4 vCPUs, within template [cpu, maxCpu]).
              */
             cpu?: number | null;
+            /**
+             * Format: int32
+             * @description Optional requested CPU in whole vCPUs, as sent by the official E2B SDK
+             *     (>= 2.64.0). Converted to millicores (`cpuCount * 1000`) and forwarded
+             *     like `cpu`; rejected (400) when zero or overflowing, and when it
+             *     disagrees with `cpu` if both are supplied.
+             */
+            cpuCount?: number | null;
             distributionScope?: string[] | null;
             envVars?: null | components["schemas"]["HashMap"];
             lifecycle?: null | components["schemas"]["SandboxLifecycleConfig"];
@@ -1049,6 +1057,13 @@ export interface components {
              * @description Optional requested memory in MiB (within template [memory, maxMemory], 128 MiB step).
              */
             memory?: number | null;
+            /**
+             * Format: int32
+             * @description Optional requested memory in MiB, as sent by the official E2B SDK
+             *     (>= 2.66.0). Same unit as `memory`; rejected (400) when zero, and when
+             *     it disagrees with `memory` if both are supplied.
+             */
+            memoryMB?: number | null;
             metadata?: null | components["schemas"]["HashMap"];
             network?: null | components["schemas"]["SandboxNetworkConfig"];
             restartBackoff?: null | components["schemas"]["RestartBackoff"];
