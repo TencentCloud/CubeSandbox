@@ -93,9 +93,10 @@ type NetworkController struct {
 	// CubeEgressAdminURL is empty (dev / test setups). The push and
 	// delete sites tolerate nil; the dump endpoint exposes the current
 	// state regardless of whether an adapter is configured.
-	cubeEgressAdapter   CubeEgressAdapter
-	legacyStateDir      string
-	globalEgressLastErr string
+	cubeEgressAdapter    CubeEgressAdapter
+	legacyStateDir       string
+	globalEgressLastErr  string
+	dnsLearnCheckLastErr string
 }
 
 // mustNewTapPool is used only for default dependency construction. A failure
@@ -186,12 +187,15 @@ func NewNetworkController(cfg Config) (NetworkRuntime, error) {
 	if err := controller.syncInitialGlobalEgressPolicy(cubeletconfig.GetGlobalEgressPolicy()); err != nil {
 		return nil, err
 	}
+	if err := controller.syncInitialDNSLearnServerIPCheck(cubeletconfig.GetDNSLearnServerIPCheckEnabled()); err != nil {
+		return nil, err
+	}
 	if err := controller.startControllerRuntime(); err != nil {
 		return nil, err
 	}
 	notifyCh := make(chan struct{}, 1)
-	cubeletconfig.AppendConfigWatcher(globalEgressConfigWatcher{notifyCh: notifyCh})
-	go controller.watchGlobalEgressPolicy(context.Background(), cubeletconfig.ReloadInterval, notifyCh)
+	cubeletconfig.AppendConfigWatcher(nodeNetworkConfigWatcher{notifyCh: notifyCh})
+	go controller.watchNodeNetworkConfig(context.Background(), cubeletconfig.ReloadInterval, notifyCh)
 	return controller, nil
 }
 

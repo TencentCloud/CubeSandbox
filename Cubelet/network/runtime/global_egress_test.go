@@ -81,11 +81,11 @@ func TestGlobalEgressWatcher(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				c.watchGlobalEgressPolicy(ctx, interval, notifyCh)
+				c.watchNodeNetworkConfig(ctx, interval, notifyCh)
 			}()
 			defer func() { cancel(); <-done }()
 			if name == "notification" {
-				globalEgressConfigWatcher{notifyCh: notifyCh}.OnEvent(nil)
+				nodeNetworkConfigWatcher{notifyCh: notifyCh}.OnEvent(nil)
 			}
 			select {
 			case <-fake.globalPolicySynced:

@@ -107,7 +107,10 @@ cubemastercli tpl create-from-image \
 
 - 域名测试要求沙箱在默认拒绝出网时仍能通过 TCP/UDP 53 访问 DNS 服务器。
   平台默认和自定义 IPv4 DNS 服务器都会自动获得
-  沙箱级 TCP/UDP 53 放行，但仍受全局策略约束。
+  沙箱级 TCP/UDP 53 放行，但仍受全局策略约束。当
+  `common.dns_learn_server_ip_check_enabled` 开启时，DNS 学习还要求该静态
+  `(解析器, 53, UDP)` `/56` 放行；`/32` 放行只能恢复 UDP/53，不能授权学习。
+  详见[平台全局出网策略](../../../docs/zh/guide/network-policy.md#平台全局出网策略)。
 - 选择探测目标（包括域名解析出的 IP）时，避开节点本地 `operator_allow_out`
   与已启用的 `global_deny_out` 网段，确保节点级策略不会改变预期的沙箱策略结果：
   已启用的 `global_deny_out` 优先于沙箱放行，`operator_allow_out` 优先于沙箱拒绝。

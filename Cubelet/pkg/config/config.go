@@ -174,6 +174,11 @@ type CommonConf struct {
 	DefaultDNSServers  []string `yaml:"default_dns_servers"`
 	DefaultDNSSearches []string `yaml:"default_dns_searches"`
 	DefaultDNSOptions  []string `yaml:"default_dns_options"`
+	// DNSLearnServerIPCheckEnabled requires DNS learning to see a matching
+	// allow_out_v3 /56 row for the query's resolver. Missing key is false so
+	// upgrades from older releases keep the previous learning path. Fresh
+	// installs ship this as true in dynamicconf/conf.yaml.
+	DNSLearnServerIPCheckEnabled bool `yaml:"dns_learn_server_ip_check_enabled"`
 	// GlobalEgressPolicy configures the node-local global egress denylist
 	// enforced by CubeVS eBPF map global_deny_out.
 	GlobalEgressPolicy *GlobalEgressPolicyConf `yaml:"global_egress_policy"`
@@ -400,6 +405,16 @@ func GetConfig() *Config {
 //go:noinline
 func GetCommon() *CommonConf {
 	return GetConfig().Common
+}
+
+// GetDNSLearnServerIPCheckEnabled reports whether DNS learning on this node
+// requires the query destination to match an allow_out_v3 /56 row. A missing
+// config or key is false.
+func GetDNSLearnServerIPCheckEnabled() bool {
+	if c := GetConfig(); c != nil && c.Common != nil {
+		return c.Common.DNSLearnServerIPCheckEnabled
+	}
+	return false
 }
 
 // DefaultLivenessProbeEnabled is true unless config turns the envd probe off.

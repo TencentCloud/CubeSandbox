@@ -65,6 +65,7 @@ type CubeVSAdapter interface {
 	DelPortMapping(ifindex uint32, containerPort, hostPort uint16) error
 	DeletePortMappingsByIfindex(ifindex uint32) error
 	SyncGlobalEgressPolicy(opts cubevs.GlobalEgressPolicyOptions) error
+	SyncDNSLearnServerIPCheck(enabled bool) error
 }
 
 // realCubeVSAdapter forwards calls to the production cubevs package.
@@ -137,6 +138,10 @@ func (realCubeVSAdapter) DeletePortMappingsByIfindex(ifindex uint32) error {
 
 func (realCubeVSAdapter) SyncGlobalEgressPolicy(opts cubevs.GlobalEgressPolicyOptions) error {
 	return cubevs.SyncGlobalEgressPolicy(opts)
+}
+
+func (realCubeVSAdapter) SyncDNSLearnServerIPCheck(enabled bool) error {
+	return cubevs.SyncDNSLearnServerIPCheck(enabled)
 }
 
 // registerCubeVSTap writes the complete TAP metadata and policy options into

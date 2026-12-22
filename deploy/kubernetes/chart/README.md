@@ -1086,12 +1086,15 @@ Clean those items using the platform runbook for the target environment.
 
 Manage `common.global_egress_policy` only in `Cubelet/dynamicconf/conf.yaml`
 on each compute node. Helm does not set the denylist. Upgrades and Pod
-recreation on the same toolbox hostPath preserve the entire policy. A new
-node or a file without the policy block uses the packaged default: enforcement
-off with 14 prefilled IPv4 CIDRs. An omitted, `null` or empty `deny_out` in an
-existing policy stays empty.
+recreation on the same toolbox hostPath preserve the entire policy, including
+`common.dns_learn_server_ip_check_enabled`. A new node uses packaged defaults
+(`dns_learn_server_ip_check_enabled: true`). An upgraded file that lacks the
+DNS-learn key is staged as `false`. A new node or a file without the policy
+block uses the packaged default: enforcement off with 14 prefilled IPv4 CIDRs.
+An omitted, `null` or empty `deny_out` in an existing policy stays empty.
+DNS-learn semantics are in [network policy](../../../docs/guide/network-policy.md#platform-global-egress-policy).
 
-Cubelet hot-reloads the policy. Before setting `deny_enabled: true`, check
+Cubelet hot-reloads `common.global_egress_policy` and `common.dns_learn_server_ip_check_enabled`. Before setting `deny_enabled: true`, check
 that `deny_out` excludes required DNS and shared services: `global_deny_out`
 takes precedence over sandbox grants and CubeEgress L7. If enforcement is
 required on new nodes, verify `sudo cubevsmapdump --map global_deny_out`
@@ -1100,9 +1103,9 @@ before allowing scheduling.
 Keep DNS and operator grants in `runtime-values.yaml` on each upgrade.
 Use `operatorAllowOut: []` to clear grants. Helm validates both lists.
 
-仅在各计算节点的 `Cubelet/dynamicconf/conf.yaml` 中修改 `common.global_egress_policy`，Helm 不下发黑名单。升级和 Pod 重建时，复用原节点的 toolbox hostPath 即可完整保留策略。新节点或旧文件缺少整个策略块时使用打包默认值（关闭，预填 14 条 IPv4 网段）。已有策略中省略 `deny_out`、设为 `null` 或 `[]` 均不会补入默认网段。
+仅在各计算节点的 `Cubelet/dynamicconf/conf.yaml` 中修改 `common.global_egress_policy`，Helm 不下发黑名单。升级和 Pod 重建时，复用原节点的 toolbox hostPath 即可完整保留策略，含 `common.dns_learn_server_ip_check_enabled`。新节点使用打包默认值（DNS 学习校验为 `true`）；升级时旧文件缺少该键则写入 `false`。新节点或旧文件缺少整个策略块时使用打包默认值（关闭，预填 14 条 IPv4 网段）。已有策略中省略 `deny_out`、设为 `null` 或 `[]` 均不会补入默认网段。DNS 学习语义见[平台全局出网策略](../../../docs/zh/guide/network-policy.md#平台全局出网策略)。
 
-Cubelet 自动热加载黑名单。`global_deny_out` 优先于沙箱放行和 CubeEgress L7，将 `deny_enabled` 设为 `true` 前请排除必需的 DNS 和共享服务。新节点如需启用黑名单，请在允许调度前用 `sudo cubevsmapdump --map global_deny_out` 核对。每次升级仍需在 `runtime-values.yaml` 中保留 DNS 和运维放行配置，使用 `operatorAllowOut: []` 清空放行列表。Helm 校验这两项配置。
+Cubelet 自动热加载 `common.global_egress_policy` 与 `common.dns_learn_server_ip_check_enabled`。`global_deny_out` 优先于沙箱放行和 CubeEgress L7，将 `deny_enabled` 设为 `true` 前请排除必需的 DNS 和共享服务。新节点如需启用黑名单，请在允许调度前用 `sudo cubevsmapdump --map global_deny_out` 核对。每次升级仍需在 `runtime-values.yaml` 中保留 DNS 和运维放行配置，使用 `operatorAllowOut: []` 清空放行列表。Helm 校验这两项配置。
 
 ```yaml
 cubeNode:

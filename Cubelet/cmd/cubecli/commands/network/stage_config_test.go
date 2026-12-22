@@ -69,6 +69,8 @@ host:
 		{"bad CIDR while disabled", "common:\n  global_egress_policy: {deny_enabled: false, deny_out: [bad]}", true},
 		{"bad inherited DNS server", "common:\n  default_dns_servers: [not-an-ip]", true},
 		{"bad inherited operator_allow_out", "common:\n  operator_allow_out: [not-a-cidr]", true},
+		{"bad inherited dns learn switch", "common:\n  dns_learn_server_ip_check_enabled: invalid", true},
+		{"preserved dns learn switch off", "common:\n  dns_learn_server_ip_check_enabled: false", false},
 		{"null installed document", "null\n", true},
 		{"comment-only installed document", "# empty\n", true},
 		{"non-mapping installed document", "- a\n- b\n", true},
@@ -136,7 +138,7 @@ host:
 			if err := yaml.Unmarshal(data, &after); err != nil {
 				t.Fatal(err)
 			}
-			for _, key := range []string{"global_egress_policy", "default_dns_servers", "operator_allow_out"} {
+			for _, key := range []string{"global_egress_policy", "default_dns_servers", "operator_allow_out", "dns_learn_server_ip_check_enabled"} {
 				if want, exists := before.Common[key]; exists {
 					if actual, ok := after.Common[key]; !ok || !reflect.DeepEqual(actual, want) {
 						t.Fatalf("changed installed %s: got %#v, want %#v", key, actual, want)
@@ -155,6 +157,14 @@ host:
 						if !reflect.DeepEqual(got.Common.OperatorAllowOut, defaults.Common.OperatorAllowOut) {
 							t.Fatal("lost packaged operator_allow_out")
 						}
+					case "dns_learn_server_ip_check_enabled":
+						if tc.installed == "" {
+							if !got.Common.DNSLearnServerIPCheckEnabled {
+								t.Fatal("fresh stage lost packaged dns_learn_server_ip_check_enabled")
+							}
+						} else if got.Common.DNSLearnServerIPCheckEnabled {
+							t.Fatal("upgrade without dns_learn_server_ip_check_enabled must keep legacy false")
+						}
 					}
 				}
 			}
@@ -163,6 +173,7 @@ host:
 			got.Common.GlobalEgressPolicy = defaults.Common.GlobalEgressPolicy
 			got.Common.DefaultDNSServers = defaults.Common.DefaultDNSServers
 			got.Common.OperatorAllowOut = defaults.Common.OperatorAllowOut
+			got.Common.DNSLearnServerIPCheckEnabled = defaults.Common.DNSLearnServerIPCheckEnabled
 			if !reflect.DeepEqual(got, defaults) || !bytes.Contains(data, []byte("# Node-local global egress")) {
 				t.Fatal("lost packaged siblings or comments")
 			}

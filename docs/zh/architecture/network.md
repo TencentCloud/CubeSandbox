@@ -49,7 +49,7 @@ CubeVS 在报文可能经过的三个网络边界上各挂载一个 BPF 程序�
 | 端口映射 | `remote_port_mapping`、`local_port_mapping` | 沙箱对外暴露服务的静态 NAT 规则（见 §7） |
 | 全局策略 | `global_deny_out` | 计算节点本地全局黑名单，先于沙箱规则检查（见 §5） |
 | L3/L4 策略 | `allow_out_v3`、`deny_out` | 每沙箱的 CIDR 允许/拒绝列表（见 §5） |
-| L7 / 域名策略 | `dns_allow_v2`、`dns_query_track` | 每沙箱的域名规则与 DNS 查询待响应状态（见 §6） |
+| L7 / 域名策略 | `dns_allow_v2`、`dns_query_track`、`dns_learn_ipchk` | 每沙箱的域名规则、DNS 查询待响应状态，以及节点级 DNS 学习服务器 IP 校验开关（见 §6） |
 
 `allow_out_v3` 中的条目可携带可选的过期时间，使 DNS 学习出来的规则与静态规则共存于同一个 Map。
 
@@ -77,8 +77,8 @@ graph LR
 2. 报文进入 TAP 设备，命中 `from_cube` TC ingress 过滤器。
 3. `from_cube` 检查目标。若为沙箱网关（`169.254.68.5`），过滤器将报文重定向到 `cube-dev`，交给宿主机协议栈处理。
 4. 对于其他目标，`from_cube` 依次执行：
-   - **评估网络策略**（见 §5）。被策略标记为需要经 L7 透明代理（CubeEgress）检查的流量会被重定向到 `cube-dev`，不再走直接 NAT 路径；宿主机侧代理再从那里接手。
-   - **拦截 DNS 查询**，供域名策略（见 §6）在响应回来时学习解析出的 IP。
+   - 对已开启 DNS 学习的沙箱发出的 UDP/53，先**拦截 DNS 查询**（见 §6），再在创建 NAT 会话时评估沙箱策略。
+   - 对其余流量，**评估网络策略**（见 §5）。被策略标记为需要经 L7 透明代理（CubeEgress）检查的流量会被重定向到 `cube-dev`，不再走直接 NAT 路径；宿主机侧代理再从那里接手。
    - **创建或更新 NAT 会话**，写入 `egress_sessions` 与 `ingress_sessions`。
    - **执行 SNAT**：将沙箱源 IP 和端口替换为 SNAT 池中的 IP 及动态分配的端口，同时更新 L3 和 L4 校验和。
    - **重定向**改写后的报文到宿主机网卡。
@@ -223,7 +223,7 @@ CubeVS 完全在内核态执行每沙箱的出站网络策略，使用 LPM（最
 - 精确匹配，例如 `qq.com` —— 只匹配 `qq.com` 本身。
 - 通配前缀，例如 `*.qq.com` —— 匹配 `a.qq.com` 等子域名，但不匹配顶级域名本身。
 
-沙箱发出 DNS 查询时，`from_cube` 从中提取查询名并到 `dns_allow_v2` 中查找。若域名被允许，就将该次查询的 id 与源端口记入 `dns_query_track`。响应回来时，`from_world` 在 `dns_query_track` 中匹配。可以学习的正向 A 应答不会转发给沙箱：内核把帧交给 Cubelet，由它把每个解析出的 IP 写入该沙箱的 `allow_out_v3`（过期时间取自 DNS TTL），再把帧注入 TAP。DNS 回收器按与 NAT 会话回收器一致的方式清理过期条目。
+沙箱发出 DNS 查询时，`from_cube` 先检查沙箱 DNS 学习标志、UDP payload 是否足够容纳 DNS 头部（`dns_payload_offset`）和 `global_deny_out`。当 `dns_learn_ipchk` 要求校验服务器 IP 时，仅当 `allow_out_v3` 存在静态 `(解析器 IP, 53, UDP)` `/56` 行（`key_prefixlen == 56` 且 `expires_at_ns == 0`）时才进入学习流水线。`/56` 查找可能回退命中更宽的 `/48` 或 `/32` 行，这些命中不能授权学习。若跳过学习，查询走普通 UDP NAT，DNS 应答仍回到客户机；在 deny-all 下，随后连接该 IP 会失败。允许学习时，`dns_handle_query` 再提取查询名并到 `dns_allow_v2` 中查找。若域名被允许，就将该次查询的 id 与源端口记入 `dns_query_track`。响应回来时，`from_world` 在 `dns_query_track` 中匹配。可以学习的正向 A 应答不会转发给沙箱：内核把帧交给 Cubelet，由它把每个解析出的 IP 写入该沙箱的 `allow_out_v3`（过期时间取自 DNS TTL），再把帧注入 TAP。DNS 回收器按与 NAT 会话回收器一致的方式清理过期条目。
 
 Cubelet 在这条投递路径上。它停机期间，命中域名规则的 DNS 会被阻断。没有命中规则的名字，以及否定应答和截断应答，仍由数据面转发。已经学到的地址留在内核 map 里，直到 TTL 到期。
 

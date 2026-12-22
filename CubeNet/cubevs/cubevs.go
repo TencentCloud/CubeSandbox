@@ -272,6 +272,7 @@ const (
 	MapNameAllowOutV3    = "allow_out_v3" // current 16-byte policy value
 	MapNameDenyOut       = "deny_out"
 	MapNameGlobalDenyOut = "global_deny_out"
+	MapNameDNSLearnIPChk = "dns_learn_ipchk"
 	MapNameDNSAllow      = "dns_allow"    // legacy 8-byte DNS value
 	MapNameDNSAllowV2    = "dns_allow_v2" // current 40-byte DNS value
 	MapNameDNSQueryTrack = "dns_query_track"

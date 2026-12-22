@@ -31,7 +31,7 @@ You must have a working control node deployed via the [Self-Build Deployment Gui
 ```
 
 - The **control node** runs the full stack: orchestration (CubeMaster), node management (CubeOps), API gateway (cube-api), proxy (CubeProxy + CoreDNS), databases (MySQL + Redis), the bundled MinIO S3 volume store, and also acts as a compute node itself.
-- On each **compute node**, `Cubelet` registers with `CubeOps` and receives scheduling requests from `CubeMaster`. It hot-reloads the [global egress denylist](./network-policy.md#platform-global-egress-policy) (`common.global_egress_policy`) from the local `Cubelet/dynamicconf/conf.yaml` and reads `common.operator_allow_out` only at startup. `CubeEgress` handles traffic that requires an L7 proxy.
+- On each **compute node**, `Cubelet` registers with `CubeOps` and receives scheduling requests from `CubeMaster`. It hot-reloads the [global egress denylist](./network-policy.md#platform-global-egress-policy) (`common.global_egress_policy`) and `common.dns_learn_server_ip_check_enabled` from the local `Cubelet/dynamicconf/conf.yaml` and reads `common.operator_allow_out` only at startup. `CubeEgress` handles traffic that requires an L7 proxy.
 
 ## Prerequisites
 

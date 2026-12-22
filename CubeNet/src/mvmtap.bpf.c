@@ -1386,7 +1386,8 @@ int from_cube(struct __sk_buff *skb)
 
 		if (udp->dest == DNS_PORT && dns_policy_enabled(mvm_meta) &&
 		    dns_payload_offset(l3, udp, &dns_off) &&
-		    !global_egress_denied(daddr)) {
+		    !global_egress_denied(daddr) &&
+		    dns_learn_query_allowed(ifindex, daddr)) {
 			ret = dns_handle_query(skb, dns_off, ifindex);
 			if (ret != CUBE_DNS_PASS) {
 				if (ret == TC_ACT_SHOT)

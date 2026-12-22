@@ -35,6 +35,7 @@ def test_packaged_config_apply_and_restore(tmp_path, monkeypatch) -> None:
     applied = {"10.0.0.0/8"}
     reads = iter([set(), set(), applied, applied, set()])
     monkeypatch.setattr(local_config, "_active_deny", lambda: next(reads))
+    monkeypatch.setattr(local_config, "_active_dns_learn", lambda: True)
     monkeypatch.setattr(local_config.time, "sleep", lambda _: None)
     mgr = LocalGlobalEgressConfig(conf)
     original = mgr.snapshot()
