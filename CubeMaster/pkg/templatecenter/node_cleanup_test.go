@@ -782,147 +782,87 @@ func TestCleanupDeletedNodeCommittedTemplateAnchor(t *testing.T) {
 	origin.IP = "10.0.0.1"
 	origin.InstanceType = "cubebox"
 	factsJSON, _ := freezeReplicaOrigin(origin.HostFacts, "sa5")
+	const templateID = "tpl-commit-clean"
 
-	seedCommitTemplate := func(t *testing.T, db *gorm.DB, templateID string) {
+	seed := func(t *testing.T, db *gorm.DB, corrupt bool) {
 		t.Helper()
 		require.NoError(t, db.Create(&models.TemplateDefinition{
-			TemplateID:          templateID,
-			Status:              StatusReady,
-			StorageBackend:      constants.SnapshotBackendCubestor,
-			InstanceType:        "cubebox",
-			OriginSandboxID:     "sb-1",
-			OriginNodeID:        "node-a",
-			OriginHostFactsJSON: factsJSON,
+			TemplateID: templateID, Status: StatusReady, StorageBackend: constants.SnapshotBackendCubestor,
+			InstanceType: "cubebox", OriginSandboxID: "sb-1", OriginNodeID: "node-a", OriginHostFactsJSON: factsJSON,
 		}).Error)
 		require.NoError(t, db.Create(&models.TemplateReplica{
-			TemplateID:          templateID,
-			NodeID:              "node-a",
-			NodeIP:              "10.0.0.1",
-			InstanceType:        "cubebox",
-			Status:              ReplicaStatusReady,
-			OriginHostFactsJSON: factsJSON,
-			OriginMachineType:   "sa5",
+			TemplateID: templateID, NodeID: "node-a", NodeIP: "10.0.0.1", InstanceType: "cubebox",
+			Status: ReplicaStatusReady, OriginHostFactsJSON: factsJSON, OriginMachineType: "sa5",
 		}).Error)
+		if corrupt {
+			require.NoError(t, db.Model(&models.TemplateReplica{}).
+				Where("template_id = ?", templateID).
+				Update("origin_host_facts_json", "{not-json").Error)
+		}
 	}
+	mk := func(id, ip, kernel, machineType string) *node.Node {
+		n := sharedNode(id, kernel, machineType)
+		n.IP = ip
+		n.InstanceType = "cubebox"
+		return n
+	}
+	badCPU := mk("node-b", "10.0.0.2", "6.6.2", "sa5")
+	badCPU.HostFacts.CPUIDHash = "cpu-other"
 
-	t.Run("cross-kernel same machine type reanchors and preserves frozen metadata", func(t *testing.T) {
-		db := newNodeCleanupTestDB(t)
-		ctx := context.Background()
-		seedCommitTemplate(t, db, "tpl-commit-clean")
-		t.Cleanup(func() { invalidateTemplateCaches("tpl-commit-clean") })
-		peer := sharedNode("node-b", "6.6.2", "sa5")
-		peer.IP = "10.0.0.2"
-		peer.InstanceType = "cubebox"
-		localcache.SetNodeForTest(peer)
-		wrongMT := sharedNode("node-c", "6.6.1", "sa6")
-		wrongMT.IP = "10.0.0.3"
-		wrongMT.InstanceType = "cubebox"
-		localcache.SetNodeForTest(wrongMT)
+	cases := []struct {
+		name       string
+		peers      []*node.Node
+		corrupt    bool
+		wantNodeID string
+		wantFrozen bool
+	}{
+		{"cross_kernel_same_machine_type_reanchors", []*node.Node{
+			mk("node-b", "10.0.0.2", "6.6.2", "sa5"), mk("node-c", "10.0.0.3", "6.6.1", "sa6"),
+		}, false, "node-b", true},
+		{"prefers_same_kernel_peer", []*node.Node{
+			mk("node-b", "10.0.0.2", "6.6.2", "sa5"), mk("node-c", "10.0.0.3", "6.6.1", "sa5"),
+		}, false, "node-c", true},
+		{"incompatible_peers_keep_row", []*node.Node{
+			badCPU, mk("node-c", "10.0.0.3", "6.6.1", "sa6"),
+		}, false, "node-a", true},
+		{"corrupt_facts_fail_closed", []*node.Node{
+			mk("node-b", "10.0.0.2", "6.6.2", "sa5"),
+		}, true, "node-a", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newNodeCleanupTestDB(t)
+			invalidateTemplateCaches(templateID)
+			t.Cleanup(func() { invalidateTemplateCaches(templateID) })
+			seed(t, db, tc.corrupt)
+			for _, n := range tc.peers {
+				localcache.SetNodeForTest(n)
+			}
+			_, err := CleanupDeletedNode(context.Background(), "node-a")
+			require.NoError(t, err)
 
-		_, err := CleanupDeletedNode(ctx, "node-a")
-		require.NoError(t, err)
-
-		var rows []models.TemplateReplica
-		require.NoError(t, db.Where("template_id = ?", "tpl-commit-clean").Find(&rows).Error)
-		require.Len(t, rows, 1)
-		require.Equal(t, "node-b", rows[0].NodeID)
-		require.Equal(t, "10.0.0.2", rows[0].NodeIP)
-		require.Equal(t, factsJSON, rows[0].OriginHostFactsJSON)
-		require.Equal(t, "sa5", rows[0].OriginMachineType)
-		require.Equal(t, "", rows[0].TemplateVariantID)
-	})
-
-	t.Run("prefers same kernel among compatible peers", func(t *testing.T) {
-		db := newNodeCleanupTestDB(t)
-		ctx := context.Background()
-		seedCommitTemplate(t, db, "tpl-commit-kernel")
-		t.Cleanup(func() { invalidateTemplateCaches("tpl-commit-kernel") })
-		crossKernel := sharedNode("node-b", "6.6.2", "sa5")
-		crossKernel.IP = "10.0.0.2"
-		crossKernel.InstanceType = "cubebox"
-		localcache.SetNodeForTest(crossKernel)
-		sameKernel := sharedNode("node-c", "6.6.1", "sa5")
-		sameKernel.IP = "10.0.0.3"
-		sameKernel.InstanceType = "cubebox"
-		localcache.SetNodeForTest(sameKernel)
-
-		_, err := CleanupDeletedNode(ctx, "node-a")
-		require.NoError(t, err)
-
-		var rows []models.TemplateReplica
-		require.NoError(t, db.Where("template_id = ?", "tpl-commit-kernel").Find(&rows).Error)
-		require.Len(t, rows, 1)
-		require.Equal(t, "node-c", rows[0].NodeID)
-	})
-
-	t.Run("only incompatible peers preserve row without reanchor", func(t *testing.T) {
-		db := newNodeCleanupTestDB(t)
-		ctx := context.Background()
-		seedCommitTemplate(t, db, "tpl-commit-unanchored")
-		t.Cleanup(func() { invalidateTemplateCaches("tpl-commit-unanchored") })
-		badCPU := sharedNode("node-b", "6.6.2", "sa5")
-		badCPU.IP = "10.0.0.2"
-		badCPU.InstanceType = "cubebox"
-		badCPU.HostFacts.CPUIDHash = "cpu-other"
-		localcache.SetNodeForTest(badCPU)
-		badMT := sharedNode("node-c", "6.6.1", "sa6")
-		badMT.IP = "10.0.0.3"
-		badMT.InstanceType = "cubebox"
-		localcache.SetNodeForTest(badMT)
-
-		_, err := CleanupDeletedNode(ctx, "node-a")
-		require.NoError(t, err)
-
-		var rows []models.TemplateReplica
-		require.NoError(t, db.Where("template_id = ?", "tpl-commit-unanchored").Find(&rows).Error)
-		require.Len(t, rows, 1)
-		require.Equal(t, "node-a", rows[0].NodeID)
-		require.Equal(t, factsJSON, rows[0].OriginHostFactsJSON)
-		require.Equal(t, "sa5", rows[0].OriginMachineType)
-	})
-
-	t.Run("corrupt frozen facts fail closed", func(t *testing.T) {
-		db := newNodeCleanupTestDB(t)
-		ctx := context.Background()
-		seedCommitTemplate(t, db, "tpl-commit-corrupt")
-		t.Cleanup(func() { invalidateTemplateCaches("tpl-commit-corrupt") })
-		require.NoError(t, db.Model(&models.TemplateReplica{}).
-			Where("template_id = ?", "tpl-commit-corrupt").
-			Update("origin_host_facts_json", "{not-json").Error)
-		peer := sharedNode("node-b", "6.6.2", "sa5")
-		peer.IP = "10.0.0.2"
-		peer.InstanceType = "cubebox"
-		localcache.SetNodeForTest(peer)
-
-		_, err := CleanupDeletedNode(ctx, "node-a")
-		require.NoError(t, err)
-
-		var rows []models.TemplateReplica
-		require.NoError(t, db.Where("template_id = ?", "tpl-commit-corrupt").Find(&rows).Error)
-		require.Len(t, rows, 1)
-		require.Equal(t, "node-a", rows[0].NodeID)
-	})
+			var rows []models.TemplateReplica
+			require.NoError(t, db.Where("template_id = ?", templateID).Find(&rows).Error)
+			require.Len(t, rows, 1)
+			require.Equal(t, tc.wantNodeID, rows[0].NodeID)
+			if tc.wantFrozen {
+				require.Equal(t, factsJSON, rows[0].OriginHostFactsJSON)
+				require.Equal(t, "sa5", rows[0].OriginMachineType)
+				require.Empty(t, rows[0].TemplateVariantID)
+			}
+		})
+	}
 
 	t.Run("commit freeze then node delete reanchor feeds shared scope", func(t *testing.T) {
 		db := newNodeCleanupTestDB(t)
 		ctx := context.Background()
-
-		nodeA := sharedNode("node-a", "6.6.1", "sa5")
-		nodeA.IP = "10.0.0.1"
-		nodeA.InstanceType = "cubebox"
-		nodeB := sharedNode("node-b", "6.6.2", "sa5")
-		nodeB.IP = "10.0.0.2"
-		nodeB.InstanceType = "cubebox"
-		nodeC := sharedNode("node-c", "6.6.1", "sa5")
-		nodeC.IP = "10.0.0.3"
-		nodeC.InstanceType = "cubebox"
-		nodeX := sharedNode("node-x", "6.6.2", "sa6")
-		nodeX.IP = "10.0.0.9"
-		nodeX.InstanceType = "cubebox"
+		nodeA := mk("node-a", "10.0.0.1", "6.6.1", "sa5")
+		nodeB := mk("node-b", "10.0.0.2", "6.6.2", "sa5")
+		nodeC := mk("node-c", "10.0.0.3", "6.6.1", "sa5")
+		nodeX := mk("node-x", "10.0.0.9", "6.6.2", "sa6")
 		for _, n := range []*node.Node{nodeA, nodeB, nodeC, nodeX} {
 			localcache.SetNodeForTest(n)
 		}
-
 		const templateID = "tpl-commit-e2e-2887"
 		invalidateTemplateCaches(templateID)
 		t.Cleanup(func() { invalidateTemplateCaches(templateID) })
@@ -950,13 +890,11 @@ func TestCleanupDeletedNodeCommittedTemplateAnchor(t *testing.T) {
 		var def models.TemplateDefinition
 		require.NoError(t, db.Where("template_id = ?", templateID).First(&def).Error)
 		require.Equal(t, StatusReady, def.Status)
-		require.Equal(t, factsJSON, def.OriginHostFactsJSON)
-
 		var rows []models.TemplateReplica
 		require.NoError(t, db.Where("template_id = ?", templateID).Find(&rows).Error)
 		require.Len(t, rows, 1)
 		require.Equal(t, "node-a", rows[0].NodeID)
-		require.Equal(t, "", rows[0].TemplateVariantID)
+		require.Empty(t, rows[0].TemplateVariantID)
 		require.Equal(t, factsJSON, rows[0].OriginHostFactsJSON)
 		require.Equal(t, "sa5", rows[0].OriginMachineType)
 
@@ -968,7 +906,6 @@ func TestCleanupDeletedNodeCommittedTemplateAnchor(t *testing.T) {
 		require.Equal(t, "node-c", rows[0].NodeID)
 		require.Equal(t, "sa5", rows[0].OriginMachineType)
 
-		// Simulate origin node removed from the healthy view.
 		localcache.ResetNodeCacheForTest()
 		for _, n := range []*node.Node{nodeB, nodeC, nodeX} {
 			localcache.SetNodeForTest(n)

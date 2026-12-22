@@ -158,14 +158,7 @@ func ConvertTemplate(ctx context.Context, sourceID, targetBackend string) (*Conv
 		var sourcePkgID string
 		sourcePkgID, variantNodeID = sourcePackageForConvert(def.TemplateID, def.OriginNodeID, node, replicas)
 		if !variants {
-			pkg := templateConvertPackage{executor: node, owner: node, sourceID: sourcePkgID, targetID: newID}
-			if srcReplica := selectConvertTemplateSourceReplica(def.OriginNodeID, replicas); srcReplica != nil {
-				pkg.owner = convertNode{NodeID: srcReplica.NodeID, NodeIP: srcReplica.NodeIP}
-				pkg.sourceReplica = srcReplica
-				pkg.originHostFactsJSON = strings.TrimSpace(srcReplica.OriginHostFactsJSON)
-				pkg.originMachineType = strings.TrimSpace(srcReplica.OriginMachineType)
-			}
-			packages = []templateConvertPackage{pkg}
+			packages = []templateConvertPackage{{executor: node, owner: node, sourceID: sourcePkgID, targetID: newID}}
 		}
 	}
 	if variants {
@@ -241,19 +234,6 @@ func ConvertTemplate(ctx context.Context, sourceID, targetBackend string) (*Conv
 			replica.TemplateVariantID = pkg.targetID
 			replica.OriginHostFactsJSON = pkg.originHostFactsJSON
 			replica.OriginMachineType = pkg.originMachineType
-		} else {
-			replica.OriginHostFactsJSON = pkg.originHostFactsJSON
-			replica.OriginMachineType = pkg.originMachineType
-			if (isCommittedTemplateDefinition(def) ||
-				(strings.TrimSpace(def.OriginNodeID) != "" && originNodeID == strings.TrimSpace(def.OriginNodeID))) &&
-				(strings.TrimSpace(replica.OriginHostFactsJSON) == "" || strings.TrimSpace(replica.OriginMachineType) == "") {
-				if strings.TrimSpace(replica.OriginHostFactsJSON) == "" {
-					replica.OriginHostFactsJSON = originHostFacts
-				}
-				if strings.TrimSpace(replica.OriginMachineType) == "" {
-					replica.OriginMachineType = nodemeta.NodeMachineType(originNodeID, "")
-				}
-			}
 		}
 		converted = append(converted, replica)
 	}
@@ -646,24 +626,6 @@ func sameConvertedRequestJSON(left, right string) bool {
 		return false
 	}
 	return reflect.DeepEqual(a, b)
-}
-
-func selectConvertTemplateSourceReplica(originNodeID string, replicas []models.TemplateReplica) *models.TemplateReplica {
-	originNodeID = strings.TrimSpace(originNodeID)
-	var fallback *models.TemplateReplica
-	for i := range replicas {
-		row := &replicas[i]
-		if !isReplicaSchedulable(replicaModelToStatus(*row)) {
-			continue
-		}
-		if originNodeID != "" && strings.TrimSpace(row.NodeID) == originNodeID {
-			return row
-		}
-		if fallback == nil {
-			fallback = row
-		}
-	}
-	return fallback
 }
 
 func replicaForConverted(node convertNode, instanceType, artifactID string, source *models.TemplateReplica, rows []models.TemplateReplica) ReplicaStatus {

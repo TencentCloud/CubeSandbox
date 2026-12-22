@@ -807,39 +807,26 @@ func sameNodeRef(n *node.Node, nodeID, nodeIP string) bool {
 	return false
 }
 
-func frozenOriginMetaFromReplicas(replicas []models.TemplateReplica, originNodeID string) (factsJSON, machineType string) {
+func frozenOriginMachineTypeFromReplicas(replicas []models.TemplateReplica, originNodeID string) string {
 	originNodeID = strings.TrimSpace(originNodeID)
-	var originFacts, originMT, fallbackFacts, fallbackMT string
+	var fallback string
 	for i := range replicas {
 		rep := &replicas[i]
 		if !isReplicaSchedulable(replicaModelToStatus(*rep)) {
 			continue
 		}
+		mt := strings.TrimSpace(rep.OriginMachineType)
+		if mt == "" {
+			continue
+		}
 		if originNodeID != "" && strings.TrimSpace(rep.NodeID) == originNodeID {
-			if originFacts == "" {
-				originFacts = strings.TrimSpace(rep.OriginHostFactsJSON)
-			}
-			if originMT == "" {
-				originMT = strings.TrimSpace(rep.OriginMachineType)
-			}
-		} else {
-			if fallbackFacts == "" {
-				fallbackFacts = strings.TrimSpace(rep.OriginHostFactsJSON)
-			}
-			if fallbackMT == "" {
-				fallbackMT = strings.TrimSpace(rep.OriginMachineType)
-			}
+			return mt
+		}
+		if fallback == "" {
+			fallback = mt
 		}
 	}
-	factsJSON = originFacts
-	if factsJSON == "" {
-		factsJSON = fallbackFacts
-	}
-	machineType = originMT
-	if machineType == "" {
-		machineType = fallbackMT
-	}
-	return factsJSON, machineType
+	return fallback
 }
 
 func resolveCommitOriginCompat(def *models.TemplateDefinition, replicas []models.TemplateReplica, healthy []*node.Node) commitOriginCompat {
@@ -847,15 +834,10 @@ func resolveCommitOriginCompat(def *models.TemplateDefinition, replicas []models
 		return commitOriginCompat{}
 	}
 	originNodeID := strings.TrimSpace(def.OriginNodeID)
-	repFacts, repMT := frozenOriginMetaFromReplicas(replicas, originNodeID)
-	factsJSON := strings.TrimSpace(def.OriginHostFactsJSON)
-	if factsJSON == "" {
-		factsJSON = repFacts
-	}
 	return commitOriginCompat{
 		nodeID:      originNodeID,
-		facts:       parseFrozenHostFacts(factsJSON),
-		machineType: resolveOriginMachineTypeForCommit(originNodeID, "", repMT, healthy),
+		facts:       parseFrozenHostFacts(def.OriginHostFactsJSON),
+		machineType: resolveOriginMachineTypeForCommit(originNodeID, "", frozenOriginMachineTypeFromReplicas(replicas, originNodeID), healthy),
 	}
 }
 
@@ -921,11 +903,7 @@ func ResolveSharedCommittedTemplateScope(ctx context.Context, templateID, instan
 				return nil, false, repErr
 			}
 			if repErr == nil {
-				repFacts, repMT := frozenOriginMetaFromReplicas(replicas, meta.originNodeID)
-				if strings.TrimSpace(meta.originHostFactsJSON) == "" {
-					meta.originHostFactsJSON = repFacts
-				}
-				meta.originMachineType = repMT
+				meta.originMachineType = frozenOriginMachineTypeFromReplicas(replicas, meta.originNodeID)
 			}
 		}
 		templateCommitCompatCache.Set(templateID, meta, templateCacheTTL())

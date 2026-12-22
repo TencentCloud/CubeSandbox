@@ -16,7 +16,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/hostcompat"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/restoreplace"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -484,11 +483,7 @@ func findSharedTemplateAnchor(templateID string, def *models.TemplateDefinition,
 			if def != nil {
 				originNodeID = strings.TrimSpace(def.OriginNodeID)
 			}
-			originMT := strings.TrimSpace(row.OriginMachineType)
-			if originMT == "" && originNodeID != "" && originNodeID != deletedNodeID {
-				originMT = nodemeta.NodeMachineType(originNodeID, "")
-			}
-			compatOrigin = &commitOriginCompat{nodeID: originNodeID, facts: originFacts, machineType: originMT}
+			compatOrigin = &commitOriginCompat{nodeID: originNodeID, facts: originFacts, machineType: strings.TrimSpace(row.OriginMachineType)}
 		}
 	}
 	var best *node.Node

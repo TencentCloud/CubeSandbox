@@ -376,8 +376,6 @@ func runRedoCommitTemplateJob(ctx context.Context, jobID string, req *types.Redo
 		failRedoTemplateImageJob(ctx, jobID, JobPhaseDistributing, fmt.Sprintf("list template replicas fail: %v", err))
 		return
 	}
-	healthy := healthyTemplateNodes(def.InstanceType)
-	origin := resolveCommitOriginCompat(def, existingReplicas, healthy)
 	srcNode, _, compatibleTargets, _, err := resolveCommitRedoPlan(ctx, def, req, existingReplicas)
 	if err != nil {
 		failRedoTemplateImageJob(ctx, jobID, JobPhaseDistributing, err.Error())
@@ -407,6 +405,8 @@ func runRedoCommitTemplateJob(ctx context.Context, jobID string, req *types.Redo
 	// Recompute template status across all healthy nodes within the
 	// template's stored DistributionScope so partial redo (--node) cannot
 	// falsely converge to READY while other nodes still lack the base artifact.
+	healthy := healthyTemplateNodes(def.InstanceType)
+	origin := resolveCommitOriginCompat(def, existingReplicas, healthy)
 	allHealthy := filterCommitHealthyNodesByScope(healthy, templateStoredDistributionScope(def))
 	allCompat, allIncompat := partitionCommitTargetNodes(srcNode.ID(), srcNode.HostIP(), origin, allHealthy)
 	if len(allIncompat) > 0 {
