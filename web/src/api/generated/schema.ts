@@ -953,6 +953,13 @@ export interface components {
             /** @description "deadline" | "never" | "unknown"; absent when the backend did not report it. */
             endAtStatus?: string | null;
             envdVersion: string;
+            /**
+             * Format: date-time
+             * @description When a paused sandbox will be deleted under its paused retention policy.
+             *     Always serialized (explicit `null` while running or when no paused
+             *     retention is configured) for E2B Python SDK >= 2.67.0 compatibility.
+             */
+            expiresAt: string | null;
             lifecycle?: null | components["schemas"]["SandboxLifecycleConfig"];
             /**
              * Format: int32
@@ -965,6 +972,13 @@ export interface components {
             pauseRemoteStatus?: string | null;
             /** @description Active pause snapshot ID when the sandbox is paused. */
             pauseSnapshotID?: string | null;
+            /**
+             * Format: int64
+             * @description Optional paused-state retention period in seconds. Always serialized
+             *     (explicit `null` when unset) because E2B Python SDK >= 2.67.0 requires
+             *     the key on every `ListedSandbox` response.
+             */
+            pausedRetentionSeconds: number | null;
             restartStatus?: null | components["schemas"]["RestartStatus"];
             sandboxID: string;
             /** Format: date-time */
@@ -1325,6 +1339,13 @@ export interface components {
             envdVersion: string;
             /** @description Stored status or exit reason for the primary container. Omitted when unavailable. */
             errorReason?: string;
+            /**
+             * Format: date-time
+             * @description When a paused sandbox will be deleted under its paused retention policy.
+             *     Always serialized (explicit `null` while running or when no paused
+             *     retention is configured) for E2B Python SDK >= 2.67.0 compatibility.
+             */
+            expiresAt: string | null;
             lifecycle?: null | components["schemas"]["SandboxLifecycleConfig"];
             /**
              * Format: int32
@@ -1337,6 +1358,13 @@ export interface components {
             pauseRemoteStatus?: string | null;
             /** @description Active pause snapshot ID when the sandbox is paused. */
             pauseSnapshotID?: string | null;
+            /**
+             * Format: int64
+             * @description Optional paused-state retention period in seconds. Always serialized
+             *     (explicit `null` when unset) because E2B Python SDK >= 2.67.0 requires
+             *     the key on every `SandboxDetail` response.
+             */
+            pausedRetentionSeconds: number | null;
             restartStatus?: null | components["schemas"]["RestartStatus"];
             sandboxID: string;
             /** Format: date-time */

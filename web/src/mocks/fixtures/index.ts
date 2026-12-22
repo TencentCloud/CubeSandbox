@@ -46,6 +46,8 @@ function buildSandboxes(): ListedSandboxDto[] {
       metadata: { project: 'data-pipeline', owner: 'ops@cube.dev', region: 'cn-shanghai' },
       state: 'running',
       envdVersion: '0.1.7',
+      pausedRetentionSeconds: null,
+      expiresAt: null,
       volumeMounts: [{ name: 'workspace', path: '/workspace' }],
     },
     {
@@ -62,6 +64,8 @@ function buildSandboxes(): ListedSandboxDto[] {
       metadata: { branch: 'feat/dashboard-ui' },
       state: 'running',
       envdVersion: '0.1.7',
+      pausedRetentionSeconds: null,
+      expiresAt: null,
     },
     {
       templateID: 'ubuntu-24.04',
@@ -77,6 +81,8 @@ function buildSandboxes(): ListedSandboxDto[] {
       metadata: { paused_reason: 'manual' },
       state: 'paused',
       envdVersion: '0.1.6',
+      pausedRetentionSeconds: null,
+      expiresAt: null,
     },
     {
       templateID: 'go-1.22',
@@ -92,6 +98,8 @@ function buildSandboxes(): ListedSandboxDto[] {
       metadata: { deployment: 'canary-0.3' },
       state: 'running',
       envdVersion: '0.1.7',
+      pausedRetentionSeconds: null,
+      expiresAt: null,
     },
   ];
 }
@@ -925,6 +933,8 @@ export function createSandbox(body: {
     metadata: body.metadata ?? {},
     state: 'running',
     envdVersion: '0.1.7',
+    pausedRetentionSeconds: null,
+    expiresAt: null,
   };
   sandboxes.push(newSandbox);
   return {

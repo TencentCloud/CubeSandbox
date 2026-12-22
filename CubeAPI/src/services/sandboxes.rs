@@ -386,6 +386,8 @@ impl SandboxService {
             backend: d.backend,
             pause_snapshot_id: d.pause_snapshot_id,
             pause_remote_status: d.pause_remote_status,
+            paused_retention_seconds: None,
+            expires_at: None,
         })
     }
 
@@ -1792,6 +1794,8 @@ pub(crate) fn from_cubemaster_info(s: SandboxInfo) -> crate::models::ListedSandb
         } else {
             None
         },
+        paused_retention_seconds: None,
+        expires_at: None,
     }
 }
 
