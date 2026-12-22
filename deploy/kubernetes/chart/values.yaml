@@ -1188,9 +1188,11 @@ cubeProxy:
 cubeEgress:
   # Transparent outbound egress/MITM data-plane component. cube-egress-net
   # owns the host TPROXY iptables and ip-rule state configured under network.
-  # Loopback admin API port (policy push from Cubelet). Default 9091 avoids
-  # colliding with CubeProxy plaintext gRPC on 9090. Keep cubeNode / Cubelet
-  # cube_egress_admin_url in sync (chart sets CUBE_EGRESS_ADMIN_PORT on both).
+  # Admin API port (policy push from Cubelet); /admin/v1/ is always loopback-only.
+  # With Pod networking the same listener also exposes /metrics on the Pod IP
+  # for node-otelcol. Default 9091 avoids colliding with CubeProxy plaintext gRPC
+  # on 9090. Keep cubeNode / Cubelet cube_egress_admin_url in sync (chart sets
+  # CUBE_EGRESS_ADMIN_PORT on both).
   adminPort: 9091
   bootstrapURL: http://127.0.0.1:9998/v1/policies/dump
   debugDump: false

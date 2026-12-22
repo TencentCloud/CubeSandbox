@@ -253,6 +253,10 @@
               value: {{ ternary "1" "0" .Values.cubeEgress.debugDump | quote }}
             - name: CUBE_EGRESS_ADMIN_PORT
               value: {{ .Values.cubeEgress.adminPort | quote }}
+{{- if not $hostNetwork }}
+            - name: CUBE_EGRESS_ADMIN_LISTEN
+              value: "0.0.0.0"
+{{- end }}
           ports:
             - name: egress-admin
               containerPort: {{ .Values.cubeEgress.adminPort }}
