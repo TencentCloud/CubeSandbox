@@ -274,37 +274,60 @@ var SnapshotInfoCommand = cli.Command{
 }
 
 var SnapshotDeleteCommand = cli.Command{
-	Name:  "delete",
-	Usage: "delete snapshot metadata and node replicas",
+	Name:      "delete",
+	ArgsUsage: "<snapshot-id> [snapshot-id ...]",
+	Usage:     "delete snapshot metadata and node replicas",
 	Flags: []cli.Flag{
-		cli.StringFlag{Name: "snapshot-id", Usage: "snapshot id to delete"},
+		cli.StringFlag{Name: "snapshot-id", Usage: "delete only this snapshot, overriding positional IDs"},
 		cli.StringFlag{Name: "instance-type", Usage: "instance type override"},
-		cli.BoolFlag{Name: "json", Usage: "print raw json response"},
+		cli.BoolFlag{Name: "json", Usage: "print JSON (an array of successful responses for multiple IDs)"},
 	},
 	Action: func(c *cli.Context) error {
-		snapshotID := c.String("snapshot-id")
-		if snapshotID == "" {
+		snapshotIDs := c.Args()
+		if id := c.String("snapshot-id"); id != "" {
+			snapshotIDs = []string{id}
+		}
+		if len(snapshotIDs) == 0 {
 			return errors.New("snapshot-id is required")
 		}
-		requestID := uuid.NewString()
-		query := fmt.Sprintf("?request_id=%s", requestID)
-		if instanceType := strings.TrimSpace(c.String("instance-type")); instanceType != "" {
-			query += "&instance_type=" + instanceType
+
+		var deleteErr error
+		responses := make([]*operationResponse, 0, len(snapshotIDs))
+		for _, id := range snapshotIDs {
+			rsp, err := deleteSnapshot(c, id)
+			if err != nil {
+				deleteErr = errors.Join(deleteErr, fmt.Errorf("%s: %w", id, err))
+				continue
+			}
+			if !c.Bool("json") {
+				log.Printf("snapshot deleted: %s\n", id)
+			} else if len(snapshotIDs) == 1 {
+				commands.PrintAsJSON(rsp)
+			} else {
+				responses = append(responses, rsp)
+			}
 		}
-		rsp := &operationResponse{}
-		if err := doSnapshotReq(c, http.MethodDelete, "/cube/snapshot/"+snapshotID+query, requestID, nil, rsp); err != nil {
-			return err
+		if c.Bool("json") && len(snapshotIDs) > 1 {
+			commands.PrintAsJSON(responses)
 		}
-		if err := ensureSuccessRet(rsp.Ret); err != nil {
-			return err
-		}
-		if c.Bool("json") {
-			commands.PrintAsJSON(rsp)
-			return nil
-		}
-		printOperationResponse(rsp.Operation)
-		return nil
+		return deleteErr
 	},
+}
+
+func deleteSnapshot(c *cli.Context, snapshotID string) (*operationResponse, error) {
+	requestID := uuid.NewString()
+	query := fmt.Sprintf("?request_id=%s", requestID)
+	if instanceType := strings.TrimSpace(c.String("instance-type")); instanceType != "" {
+		query += "&instance_type=" + instanceType
+	}
+	rsp := &operationResponse{}
+	if err := doSnapshotReq(c, http.MethodDelete, "/cube/snapshot/"+snapshotID+query, requestID, nil, rsp); err != nil {
+		return nil, err
+	}
+	if err := ensureSuccessRet(rsp.Ret); err != nil {
+		return nil, err
+	}
+	return rsp, nil
 }
 
 var StorageCommand = cli.Command{

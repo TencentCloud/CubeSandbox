@@ -93,12 +93,17 @@ func newCommitContext(t *testing.T, args []string) *cli.Context {
 
 func newDeleteContext(t *testing.T, args []string) *cli.Context {
 	t.Helper()
+	return newDeleteCommandContext(t, TemplateDeleteCommand, args)
+}
+
+func newDeleteCommandContext(t *testing.T, cmd cli.Command, args []string) *cli.Context {
+	t.Helper()
 
 	set := flag.NewFlagSet("delete", flag.ContinueOnError)
 	set.String("address", "", "cubemaster address")
 	set.String("port", "", "cubemaster port")
 	set.Duration("timeout", 0, "request timeout")
-	for _, cliFlag := range TemplateDeleteCommand.Flags {
+	for _, cliFlag := range cmd.Flags {
 		cliFlag.Apply(set)
 	}
 	if err := set.Parse(args); err != nil {
@@ -106,7 +111,7 @@ func newDeleteContext(t *testing.T, args []string) *cli.Context {
 	}
 
 	ctx := cli.NewContext(nil, set, nil)
-	ctx.Command = TemplateDeleteCommand
+	ctx.Command = cmd
 	return ctx
 }
 
