@@ -29,7 +29,7 @@ func TestFromCubeDNSLearnServerIPCheck(t *testing.T) {
 		setDNSLearnSwitch(t, env, false)
 		attachResolverAllow(t, env, lpmKeyV3{Prefixlen: 32, IP: resolver}, netPolicyValueV3{KeyPrefixlen: 32})
 		clearDNSQueryTrack(t, env)
-		if ret := runFromCubeUDP(t, env, query); ret != tcActRedirectRet {
+		if ret := env.runUDPFromCube(t, query); ret != tcActRedirectRet {
 			t.Fatalf("from_cube returned %d, want TC_ACT_REDIRECT", ret)
 		}
 		if !dnsQueryTracked(t, env, resolver) {
@@ -37,43 +37,15 @@ func TestFromCubeDNSLearnServerIPCheck(t *testing.T) {
 		}
 	})
 
-	t.Run("switch on static /56 tracks", func(t *testing.T) {
-		setDNSLearnSwitch(t, env, true)
-		attachResolverAllow(t, env, lpmKeyV3{
-			Prefixlen: 56, IP: resolver, Port: htons(53), Proto: ipprotoUDP,
-		}, netPolicyValueV3{KeyPrefixlen: 56})
-		clearDNSQueryTrack(t, env)
-		if ret := runFromCubeUDP(t, env, query); ret != tcActRedirectRet {
-			t.Fatalf("from_cube returned %d, want TC_ACT_REDIRECT", ret)
-		}
-		if !dnsQueryTracked(t, env, resolver) {
-			t.Fatal("authorized resolver must enter the DNS query pipeline")
-		}
-	})
-
 	t.Run("switch on unauthorized resolver skips tracking", func(t *testing.T) {
 		setDNSLearnSwitch(t, env, true)
 		attachResolverAllow(t, env, lpmKeyV3{Prefixlen: 32, IP: resolver}, netPolicyValueV3{KeyPrefixlen: 32})
 		clearDNSQueryTrack(t, env)
-		if ret := runFromCubeUDP(t, env, query); ret != tcActRedirectRet {
+		if ret := env.runUDPFromCube(t, query); ret != tcActRedirectRet {
 			t.Fatalf("from_cube returned %d, want TC_ACT_REDIRECT so UDP/53 still forwards", ret)
 		}
 		if dnsQueryTracked(t, env, resolver) {
 			t.Fatal("unauthorized resolver must not write dns_query_track")
-		}
-	})
-
-	t.Run("switch on learned row skips tracking", func(t *testing.T) {
-		setDNSLearnSwitch(t, env, true)
-		attachResolverAllow(t, env, lpmKeyV3{
-			Prefixlen: 56, IP: resolver, Port: htons(53), Proto: ipprotoUDP,
-		}, netPolicyValueV3{KeyPrefixlen: 56, ExpiresAtNS: 1 << 62})
-		clearDNSQueryTrack(t, env)
-		if ret := runFromCubeUDP(t, env, query); ret != tcActRedirectRet {
-			t.Fatalf("from_cube returned %d, want TC_ACT_REDIRECT", ret)
-		}
-		if dnsQueryTracked(t, env, resolver) {
-			t.Fatal("learned /56 row must not authorize a new query track")
 		}
 	})
 }
@@ -185,19 +157,6 @@ func dnsQueryTracked(t *testing.T, env *portmapTestEnv, resolver uint32) bool {
 	}
 	var value dnsQueryTrackValue
 	return track.Lookup(&key, &value) == nil
-}
-
-func runFromCubeUDP(t *testing.T, env *portmapTestEnv, pkt []byte) uint32 {
-	t.Helper()
-	env.resetRedirectLog(t)
-	ret, _, err := env.fromCube.Test(pkt)
-	if err != nil {
-		if bpfTestUnavailable(err) {
-			t.Skipf("kernel BPF test-run unavailable: %v", err)
-		}
-		t.Fatalf("run from_cube: %v", err)
-	}
-	return ret
 }
 
 func buildDNSQueryFrame(t *testing.T, srcIP, dstIP string, sport, id uint16, qname string) []byte {

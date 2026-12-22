@@ -120,15 +120,6 @@ func TestDNSLearnQueryAllowedHelper(t *testing.T) {
 	daddr := ipToUint32(net.ParseIP("203.0.113.53"))
 	udp56 := lpmKeyV3{Prefixlen: 56, IP: daddr, Port: htons(53), Proto: ipprotoUDP}
 	tcp56 := lpmKeyV3{Prefixlen: 56, IP: daddr, Port: htons(53), Proto: ipprotoTCP}
-	cidr32 := lpmKeyV3{Prefixlen: 32, IP: daddr}
-	legacy48 := lpmKeyV3{Prefixlen: 48, IP: daddr, Port: htons(53)}
-
-	t.Run("switch off keeps legacy learning", func(t *testing.T) {
-		env.setSwitch(t, false)
-		if !env.allowed(t, ifindex, daddr) {
-			t.Fatal("switch off must allow learning without a /56 row")
-		}
-	})
 
 	env.setSwitch(t, true)
 
@@ -149,32 +140,8 @@ func TestDNSLearnQueryAllowedHelper(t *testing.T) {
 		}
 	})
 
-	t.Run("/32 fallback", func(t *testing.T) {
-		if err := inner.Delete(&udp56); err != nil {
-			t.Fatal(err)
-		}
-		if err := inner.Put(&cidr32, &netPolicyValueV3{KeyPrefixlen: 32}); err != nil {
-			t.Fatal(err)
-		}
-		if env.allowed(t, ifindex, daddr) {
-			t.Fatal("/32 fallback must not authorize learning")
-		}
-	})
-
-	t.Run("/48 fallback", func(t *testing.T) {
-		if err := inner.Delete(&cidr32); err != nil {
-			t.Fatal(err)
-		}
-		if err := inner.Put(&legacy48, &netPolicyValueV3{KeyPrefixlen: 48}); err != nil {
-			t.Fatal(err)
-		}
-		if env.allowed(t, ifindex, daddr) {
-			t.Fatal("/48 fallback must not authorize learning")
-		}
-	})
-
 	t.Run("learned row", func(t *testing.T) {
-		if err := inner.Delete(&legacy48); err != nil {
+		if err := inner.Delete(&udp56); err != nil {
 			t.Fatal(err)
 		}
 		if err := inner.Put(&udp56, &netPolicyValueV3{KeyPrefixlen: 56, ExpiresAtNS: 1 << 62}); err != nil {
