@@ -1662,7 +1662,7 @@ select_installed_kernel_vmlinux() {
     target="vmlinux-pvm"
   fi
 
-  ensure_file "${kernel_dir}/${target}"
+  ensure_nonempty_file "${kernel_dir}/${target}"
   ln -sfn "${target}" "${kernel_dir}/vmlinux"
   if [[ "${target}" == "vmlinux-pvm" ]]; then
     log "CUBE_PVM_ENABLE=1, selected PVM guest kernel: ${kernel_dir}/vmlinux -> ${target}"
@@ -1686,6 +1686,7 @@ inventory_kernel_content_variants() {
   for variant in bm pvm; do
     file="${src_dir}/vmlinux-${variant}"
     [[ -f "${file}" ]] || continue
+    [[ -s "${file}" ]] || die "guest kernel is empty: ${file}"
     digest="$(file_sha256_hex "${file}")" || die "cannot hash ${file}"
     short_key="sha256-${digest:0:12}"
     dst="${COMPONENT_VERSIONS_ROOT}/${name}/${short_key}"

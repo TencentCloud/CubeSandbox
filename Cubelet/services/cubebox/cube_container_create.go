@@ -259,6 +259,22 @@ func persistCreateResult(sandboxID string, retE, saveErr error) error {
 		fmt.Sprintf("persist sandbox %s after create: %v", sandboxID, saveErr))
 }
 
+func prepareSandboxComponents(ctx context.Context, sandBox *cubeboxstore.CubeBox, flowOpts *workflow.CreateContext) error {
+	if err := seedCubeBoxComponentVersionsFromRequest(sandBox, flowOpts); err != nil {
+		return ret.Err(errorcode.ErrorCode_InvalidParamFormat, err.Error())
+	}
+	if err := EnsureCubeBoxComponents(ctx, sandBox); err != nil {
+		return err
+	}
+	// Component annotations can create and resolve the template after the
+	// CubeBox is initialized. Keep the workflow context on the same resolved
+	// template so runtime plugins boot the component versions we persist.
+	if flowOpts != nil {
+		flowOpts.LocalRunTemplate = sandBox.LocalRunTemplate
+	}
+	return nil
+}
+
 func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateContext) error {
 	realReq := flowOpts.ReqInfo
 
@@ -316,10 +332,7 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 
 	log.G(ctx).Infof("create sandbox with namespace %s", sandBox.Namespace)
 
-	if err := seedCubeBoxComponentVersionsFromRequest(sandBox, flowOpts); err != nil {
-		return ret.Err(errorcode.ErrorCode_InvalidParamFormat, err.Error())
-	}
-	if err := EnsureCubeBoxComponents(ctx, sandBox); err != nil {
+	if err := prepareSandboxComponents(ctx, sandBox, flowOpts); err != nil {
 		return err
 	}
 	if storageInfoNeedsRootfsResize(flowOpts.StorageInfo) {

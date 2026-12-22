@@ -70,5 +70,17 @@ test_dual_variant_content_inventory() {
   [[ "${count}" -eq 2 ]] || fail "expected exactly 2 inventory dirs, got ${count}"
 }
 
+test_empty_kernel_rejected() {
+  local src="${TMP_DIR}/pkg-empty/cube-kernel-scf"
+  mkdir -p "${src}"
+  printf 'bm-kernel-bytes\n' > "${src}/vmlinux-bm"
+  : > "${src}/vmlinux-pvm"
+
+  if ( inventory_kernel_content_variants "${src}" ) >/dev/null 2>&1; then
+    fail "empty guest kernel must hard-fail inventory"
+  fi
+}
+
 test_dual_variant_content_inventory
+test_empty_kernel_rejected
 echo "ALL PASS"

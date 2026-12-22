@@ -25,8 +25,8 @@ assert_eq() {
 setup_kernels() {
   local dir="$1"
   mkdir -p "${dir}"
-  : >"${dir}/vmlinux-bm"
-  : >"${dir}/vmlinux-pvm"
+  printf 'bm-kernel\n' >"${dir}/vmlinux-bm"
+  printf 'pvm-kernel\n' >"${dir}/vmlinux-pvm"
 }
 
 # --- select_guest_kernel priorities ---
@@ -291,6 +291,19 @@ if ls -d "${COMPONENT_VERSIONS_ROOT}/cube-kernel-scf/"*@* >/dev/null 2>&1; then
 fi
 printf 'ok: kernel dual content inventory with variant markers\n'
 
+# Empty kernels must never become valid content-addressed components. The
+# empty-file digest would otherwise be advertised to Master and make every
+# snapshot restore fail against the kernel that actually booted the guest.
+empty_ksrc="${TMP}/inv-kernel-empty"
+mkdir -p "${empty_ksrc}"
+printf 'bm-kernel-bytes\n' >"${empty_ksrc}/vmlinux-bm"
+: >"${empty_ksrc}/vmlinux-pvm"
+if ( inventory_kernel_content_variants "${empty_ksrc}" "cube-kernel-empty" ) 2>/dev/null; then
+  echo "FAIL: empty guest kernel must hard-fail inventory" >&2
+  exit 1
+fi
+printf 'ok: empty guest kernel hard-fails inventory\n'
+
 # --- kernel version.json digest rewrite (legacy tag-only JSON) ---
 kdst="${TMP}/kernel-json"
 mkdir -p "${kdst}"
@@ -314,11 +327,30 @@ grep -q "\"version\": \"${pvm_short}\"" "${kdst}/version.json" \
 assert_eq "$(tr -d '[:space:]' < "${kdst}/version")" "sha256:${bm_digest}" "bm version marker"
 printf 'ok: tag-only kernel version.json rewritten with digests\n'
 
-# Idempotent: complete digest JSON must not be rewritten to something else.
-cp "${kdst}/version.json" "${kdst}/version.json.before"
+# A syntactically valid stale digest must also be corrected from content.
+empty_digest="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+printf '{"schema_version":1,"variants":{"bm":{"version":"sha256-e3b0c44298fc","digest_sha256":"sha256:%s"},"pvm":{"version":"sha256-e3b0c44298fc","digest_sha256":"sha256:%s"}}}\n' \
+  "${empty_digest}" "${empty_digest}" >"${kdst}/version.json"
 ensure_component_version_json cube-kernel "${kdst}"
-cmp -s "${kdst}/version.json.before" "${kdst}/version.json" \
-  || { echo "FAIL: complete digest JSON should not be rewritten"; exit 1; }
-printf 'ok: complete kernel version.json left unchanged\n'
+grep -q "\"digest_sha256\": \"sha256:${bm_digest}\"" "${kdst}/version.json" \
+  || { echo "FAIL: stale bm digest not corrected"; exit 1; }
+grep -q "\"digest_sha256\": \"sha256:${pvm_digest}\"" "${kdst}/version.json" \
+  || { echo "FAIL: stale pvm digest not corrected"; exit 1; }
+printf 'ok: stale valid kernel digests corrected from content\n'
+
+# Empty kernel files must fail closed during version.json generation and selection.
+empty_kdst="${TMP}/kernel-json-empty"
+mkdir -p "${empty_kdst}"
+printf 'bm-kernel-bytes\n' >"${empty_kdst}/vmlinux-bm"
+: >"${empty_kdst}/vmlinux-pvm"
+if ( ensure_component_version_json cube-kernel "${empty_kdst}" ) 2>/dev/null; then
+  echo "FAIL: ensure_component_version_json must reject empty vmlinux-pvm" >&2
+  exit 1
+fi
+if ( CUBE_PVM_ENABLE=1 select_guest_kernel "${empty_kdst}" "${TMP}/state-empty" ) 2>/dev/null; then
+  echo "FAIL: select_guest_kernel must reject empty vmlinux-pvm" >&2
+  exit 1
+fi
+printf 'ok: empty kernel fails closed in version.json and select_guest_kernel\n'
 
 printf 'ALL PASS\n'

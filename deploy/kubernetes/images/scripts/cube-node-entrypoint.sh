@@ -46,7 +46,7 @@ select_guest_kernel() {
     0|false|FALSE|no|NO) target="vmlinux-bm" ;;
     *) fail "unsupported CUBE_PVM_ENABLE=${CUBE_PVM_ENABLE}; expected true/false" ;;
   esac
-  [[ -f "${CUBE_KERNEL_DIR}/${target}" ]] || fail "missing guest kernel: ${CUBE_KERNEL_DIR}/${target}"
+  [[ -f "${CUBE_KERNEL_DIR}/${target}" && -s "${CUBE_KERNEL_DIR}/${target}" ]] || fail "missing or empty guest kernel: ${CUBE_KERNEL_DIR}/${target}"
   ln -sfn "${target}" "${CUBE_KERNEL_DIR}/vmlinux"
   log "selected guest kernel: ${CUBE_KERNEL_DIR}/vmlinux -> ${target}"
 }

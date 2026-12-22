@@ -70,10 +70,39 @@ test_unknown_tag_falls_back_to_hash() {
   assert_eq "${want}" "${hashed}" "empty tag"
 }
 
+test_ensure_file_rejects_empty() {
+  local f="${TMP_DIR}/vmlinux-empty"
+  local d="${TMP_DIR}/vmlinux-dir"
+  local ok="${TMP_DIR}/vmlinux-ok"
+  : > "${f}"
+  mkdir -p "${d}"
+  printf 'kernel-bytes\n' > "${ok}"
+
+  if ( ensure_nonempty_file "${f}" ) >/dev/null 2>&1; then
+    fail "ensure_nonempty_file must reject empty artifacts"
+  fi
+  if ( ensure_nonempty_file "${d}" ) >/dev/null 2>&1; then
+    fail "ensure_nonempty_file must reject directories"
+  fi
+  ensure_nonempty_file "${ok}" || fail "ensure_nonempty_file must accept non-empty files"
+
+  if ( file_content_version "${f}" ) >/dev/null 2>&1; then
+    fail "file_content_version must reject empty files"
+  fi
+  if ( ensure_kernel_vmlinux "${f}" "${TMP_DIR}" ) >/dev/null 2>&1; then
+    fail "ensure_kernel_vmlinux must reject empty files"
+  fi
+  if ( ensure_kernel_vmlinux "${d}" "${TMP_DIR}" ) >/dev/null 2>&1; then
+    fail "ensure_kernel_vmlinux must reject directories"
+  fi
+  ensure_kernel_vmlinux "${ok}" "${TMP_DIR}" || fail "ensure_kernel_vmlinux must accept non-empty files"
+}
+
 test_file_content_version_format
 test_same_bytes_same_version
 test_different_bytes_different_version
 test_explicit_tag_wins
 test_unknown_tag_falls_back_to_hash
+test_ensure_file_rejects_empty
 
 echo "kernel content version tests OK"

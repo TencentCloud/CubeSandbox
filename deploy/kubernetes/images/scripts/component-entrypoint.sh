@@ -105,7 +105,7 @@ inventory_component_version() {
 file_sha256_hex() {
   local path="$1"
   local digest=""
-  [[ -f "${path}" ]] || return 1
+  [[ -f "${path}" && -s "${path}" ]] || return 1
   if command -v sha256sum >/dev/null 2>&1; then
     digest="$(sha256sum -- "${path}" | awk '{print $1}')"
   elif command -v shasum >/dev/null 2>&1; then
@@ -128,6 +128,7 @@ inventory_kernel_content_variants() {
   for variant in bm pvm; do
     file="${src}/vmlinux-${variant}"
     [[ -f "${file}" ]] || continue
+    [[ -s "${file}" ]] || fail "guest kernel is empty: ${file}"
     digest="$(file_sha256_hex "${file}")" || fail "cannot hash ${file}"
     short_key="sha256-${digest:0:12}"
     dst="${COMPONENT_VERSIONS_ROOT}/${rel}/${short_key}"
@@ -475,56 +476,39 @@ write_atomic() {
   mv -f "${tmp}" "${dest}"
 }
 
-# True when kernel version.json is missing digests for present vmlinux variants.
-kernel_version_json_needs_digest_rewrite() {
-  local dst="$1"
-  local json="${dst}/version.json"
-  local collapsed=""
-
-  [[ -f "${dst}/vmlinux-bm" || -f "${dst}/vmlinux-pvm" ]] || return 1
-  if [[ ! -f "${json}" ]]; then
-    return 0
-  fi
-  collapsed="$(tr '\n' ' ' < "${json}" 2>/dev/null || true)"
-  if [[ -f "${dst}/vmlinux-bm" ]]; then
-    printf '%s' "${collapsed}" | grep -Eq '"bm"[[:space:]]*:[[:space:]]*\{[^}]*"digest_sha256"[[:space:]]*:[[:space:]]*"sha256:[0-9a-f]{64}"' \
-      || return 0
-  fi
-  if [[ -f "${dst}/vmlinux-pvm" ]]; then
-    printf '%s' "${collapsed}" | grep -Eq '"pvm"[[:space:]]*:[[:space:]]*\{[^}]*"digest_sha256"[[:space:]]*:[[:space:]]*"sha256:[0-9a-f]{64}"' \
-      || return 0
-  fi
-  return 1
-}
-
 write_kernel_version_json_from_content() {
   local dst="$1"
   local json="${dst}/version.json"
-  local bm_digest pvm_digest bm_short pvm_short first=1
+  local bm_digest="" pvm_digest="" bm_short="" pvm_short="" first=1
+
+  if [[ -f "${dst}/vmlinux-bm" ]]; then
+    [[ -s "${dst}/vmlinux-bm" ]] || fail "guest kernel is empty: ${dst}/vmlinux-bm"
+    bm_digest="$(file_sha256_hex "${dst}/vmlinux-bm")" || fail "cannot hash ${dst}/vmlinux-bm"
+    bm_short="sha256-${bm_digest:0:12}"
+  fi
+  if [[ -f "${dst}/vmlinux-pvm" ]]; then
+    [[ -s "${dst}/vmlinux-pvm" ]] || fail "guest kernel is empty: ${dst}/vmlinux-pvm"
+    pvm_digest="$(file_sha256_hex "${dst}/vmlinux-pvm")" || fail "cannot hash ${dst}/vmlinux-pvm"
+    pvm_short="sha256-${pvm_digest:0:12}"
+  fi
 
   {
     printf '{\n  "schema_version": 1,\n  "variants": {\n'
-    if [[ -f "${dst}/vmlinux-bm" ]]; then
-      bm_digest="$(file_sha256_hex "${dst}/vmlinux-bm")" || true
-      if [[ -n "${bm_digest}" ]]; then
-        bm_short="sha256-${bm_digest:0:12}"
-        printf '    "bm": {"version": "%s", "digest_sha256": "sha256:%s"}' \
-          "$(json_escape "${bm_short}")" "$(json_escape "${bm_digest}")"
-        first=0
-        printf 'sha256:%s\n' "${bm_digest}" > "${dst}/version"
-      fi
+    if [[ -n "${bm_digest}" ]]; then
+      printf '    "bm": {"version": "%s", "digest_sha256": "sha256:%s"}' \
+        "$(json_escape "${bm_short}")" "$(json_escape "${bm_digest}")"
+      first=0
     fi
-    if [[ -f "${dst}/vmlinux-pvm" ]]; then
-      pvm_digest="$(file_sha256_hex "${dst}/vmlinux-pvm")" || true
-      if [[ -n "${pvm_digest}" ]]; then
-        pvm_short="sha256-${pvm_digest:0:12}"
-        [[ "${first}" == "1" ]] || printf ','
-        printf '\n    "pvm": {"version": "%s", "digest_sha256": "sha256:%s"}' \
-          "$(json_escape "${pvm_short}")" "$(json_escape "${pvm_digest}")"
-      fi
+    if [[ -n "${pvm_digest}" ]]; then
+      [[ "${first}" == "1" ]] || printf ','
+      printf '\n    "pvm": {"version": "%s", "digest_sha256": "sha256:%s"}' \
+        "$(json_escape "${pvm_short}")" "$(json_escape "${pvm_digest}")"
     fi
     printf '\n  }\n}\n'
   } | write_atomic "${json}"
+  if [[ -n "${bm_digest}" ]]; then
+    printf 'sha256:%s\n' "${bm_digest}" | write_atomic "${dst}/version"
+  fi
   log "wrote content-addressed ${json}"
 }
 
@@ -559,9 +543,10 @@ ensure_component_version_json() {
       log "synthesized ${json}"
       ;;
     cube-kernel)
-      if kernel_version_json_needs_digest_rewrite "${dst}"; then
-        write_kernel_version_json_from_content "${dst}"
-      fi
+      # The kernel identity is content-addressed. Always regenerate this file:
+      # a syntactically valid but stale digest (notably sha256:e3b0...) would
+      # otherwise be advertised even though a different kernel boots guests.
+      write_kernel_version_json_from_content "${dst}"
       ;;
   esac
 }
@@ -1065,7 +1050,7 @@ select_guest_kernel() {
   fi
   # 5) first-install default
   [[ -n "${target}" ]] || target="vmlinux-bm"
-  [[ -f "${dir}/${target}" ]] || fail "missing guest kernel: ${dir}/${target}"
+  [[ -f "${dir}/${target}" && -s "${dir}/${target}" ]] || fail "missing or empty guest kernel: ${dir}/${target}"
   ln -sfn "${target}" "${dir}/vmlinux"
   mkdir -p "${state_dir}"
   ln -sfn "${dir}/${target}" "${state_dir}/vmlinux-active"

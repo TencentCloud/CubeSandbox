@@ -61,6 +61,56 @@ func TestComponentManager_Ensure(t *testing.T) {
 	_, err = manager.Ensure(context.Background(), "cube-shim", "1.0.0", "bin/missing")
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, ErrComponentVersionMissing))
+
+	emptyFile := path.Join(shimDir, "empty")
+	require.NoError(t, os.WriteFile(emptyFile, nil, 0644))
+	_, err = manager.Ensure(context.Background(), "cube-shim", "1.0.0", "bin/empty")
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrComponentVersionMissing))
+	assert.Contains(t, err.Error(), "is not a non-empty regular file")
+
+	directory := path.Join(shimDir, "directory")
+	require.NoError(t, os.Mkdir(directory, 0755))
+	_, err = manager.Ensure(context.Background(), "cube-shim", "1.0.0", "bin/directory")
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrComponentVersionMissing))
+
+	// Valid symlink within inventory resolves.
+	validLink := path.Join(shimDir, "vmlinux-link")
+	require.NoError(t, os.Symlink("containerd-shim-cube-rs", validLink))
+	gotLink, err := manager.Ensure(context.Background(), "cube-shim", "1.0.0", "bin/vmlinux-link")
+	require.NoError(t, err)
+	assert.Equal(t, validLink, gotLink)
+
+	// Symlink pointing to an empty file or dangling target fails closed.
+	emptyLink := path.Join(shimDir, "empty-link")
+	require.NoError(t, os.Symlink("empty", emptyLink))
+	_, err = manager.Ensure(context.Background(), "cube-shim", "1.0.0", "bin/empty-link")
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrComponentVersionMissing))
+
+	danglingLink := path.Join(shimDir, "dangling-link")
+	require.NoError(t, os.Symlink("does-not-exist", danglingLink))
+	_, err = manager.Ensure(context.Background(), "cube-shim", "1.0.0", "bin/dangling-link")
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrComponentVersionMissing))
+
+	// Path traversal and symlink escape outside versionedDir are rejected.
+	outsideFile := path.Join(t.TempDir(), "outside-kernel")
+	require.NoError(t, os.WriteFile(outsideFile, []byte("outside"), 0644))
+	escapeLink := path.Join(shimDir, "escape-link")
+	require.NoError(t, os.Symlink(outsideFile, escapeLink))
+	_, err = manager.Ensure(context.Background(), "cube-shim", "1.0.0", "bin/escape-link")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "outside inventory directory")
+
+	_, err = manager.Ensure(context.Background(), "cube-shim", "1.0.0", "../../outside")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "escapes inventory directory")
+
+	_, err = manager.Ensure(context.Background(), "../escape", "1.0.0", "bin/containerd-shim-cube-rs")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid component name")
 }
 
 func TestComponentManager_Handle(t *testing.T) {

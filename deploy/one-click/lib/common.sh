@@ -1056,6 +1056,11 @@ ensure_file() {
   [[ -f "${path}" ]] || die "required file not found: ${path}"
 }
 
+ensure_nonempty_file() {
+  local path="$1"
+  [[ -f "${path}" && -s "${path}" ]] || die "required file missing or empty: ${path}"
+}
+
 # assert_component_capabilities FILE [COMPONENT]
 #
 # Rejects a declaration Cubelet could not read. An unreadable one degrades silently
@@ -1075,7 +1080,7 @@ assert_component_capabilities() {
 file_sha256_hex() {
   local path="$1"
   local digest=""
-  [[ -f "${path}" ]] || return 1
+  [[ -f "${path}" && -s "${path}" ]] || return 1
   if command -v sha256sum >/dev/null 2>&1; then
     digest="$(sha256sum -- "${path}" | awk '{print $1}')"
   elif command -v shasum >/dev/null 2>&1; then
@@ -3394,17 +3399,27 @@ ensure_kernel_vmlinux() {
   local vmlinux_path="$1"
   local default_dir="$2"
 
-  if [[ -f "${vmlinux_path}" ]]; then
+  if [[ -f "${vmlinux_path}" && -s "${vmlinux_path}" ]]; then
     return 0
+  fi
+
+  local reason_label="Missing"
+  local title="ERROR: Kernel vmlinux file not found!"
+  if [[ -f "${vmlinux_path}" ]]; then
+    reason_label="Empty (0 bytes)"
+    title="ERROR: Kernel vmlinux file is empty!"
+  elif [[ -e "${vmlinux_path}" ]]; then
+    reason_label="Not a regular file"
+    title="ERROR: Kernel vmlinux path is invalid!"
   fi
 
   cat >&2 <<EOF
 
 ============================================================
-  ERROR: Kernel vmlinux file not found!
+  ${title}
 ============================================================
 
-  Missing: ${vmlinux_path}
+  ${reason_label}: ${vmlinux_path}
 
   The vmlinux file is a required Linux kernel image used to
   boot guest VMs. You must provide it before building.

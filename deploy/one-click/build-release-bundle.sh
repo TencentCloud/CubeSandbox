@@ -278,7 +278,8 @@ generate_release_manifest() {
   local kernel_vmlinux="${RUNTIME_LAYOUT_DIR}/cube-kernel-scf/vmlinux-bm"
   local kernel_pvm_vmlinux="${RUNTIME_LAYOUT_DIR}/cube-kernel-scf/vmlinux-pvm"
 
-  # Prefer version.json variant digests for kernel inventory keys.
+  # Derive kernel inventory keys from actual vmlinux bytes; warn and overwrite
+  # if version.json disagrees.
   local kernel_version=""
   local kernel_pvm_version=""
   local kernel_json="${RUNTIME_LAYOUT_DIR}/cube-kernel-scf/version.json"
@@ -296,8 +297,17 @@ print(((d.get("variants") or {}).get("pvm") or {}).get("version") or "", end="")
 PY
 )"
   fi
-  if [[ -z "${kernel_version}" || "${kernel_version}" == "unknown" ]]; then
-    kernel_version="$(file_content_version "${kernel_vmlinux}")" || kernel_version="unknown"
+  local actual_kernel_version=""
+  if [[ -e "${kernel_vmlinux}" ]]; then
+    ensure_nonempty_file "${kernel_vmlinux}"
+    actual_kernel_version="$(file_content_version "${kernel_vmlinux}")" \
+      || die "cannot compute content version for ${kernel_vmlinux}"
+  fi
+  if [[ -n "${actual_kernel_version}" && "${kernel_version}" != "${actual_kernel_version}" ]]; then
+    log "WARNING: correcting stale kernel.version=${kernel_version:-missing} to ${actual_kernel_version}"
+    kernel_version="${actual_kernel_version}"
+  elif [[ -z "${kernel_version}" || "${kernel_version}" == "unknown" ]]; then
+    kernel_version="${actual_kernel_version:-unknown}"
   fi
   if [[ "${kernel_version}" == "unknown" ]]; then
     log "WARNING: cannot resolve kernel.version (no vmlinux-bm); manifest will record unknown"
@@ -305,16 +315,21 @@ PY
     log "release manifest kernel.version=${kernel_version} (content short hash)"
   fi
 
-  if [[ -z "${kernel_pvm_version}" || "${kernel_pvm_version}" == "unknown" ]]; then
-    if [[ -f "${kernel_pvm_vmlinux}" ]]; then
-      kernel_pvm_version="$(file_content_version "${kernel_pvm_vmlinux}")" \
-        || kernel_pvm_version="unknown"
-      log "release manifest kernel.pvm_version=${kernel_pvm_version} (content short hash)"
-    else
-      kernel_pvm_version="unknown"
+  if [[ -e "${kernel_pvm_vmlinux}" ]]; then
+    ensure_nonempty_file "${kernel_pvm_vmlinux}"
+    local actual_kernel_pvm_version=""
+    actual_kernel_pvm_version="$(file_content_version "${kernel_pvm_vmlinux}")" \
+      || die "cannot compute content version for ${kernel_pvm_vmlinux}"
+    if [[ -n "${actual_kernel_pvm_version}" && "${kernel_pvm_version}" != "${actual_kernel_pvm_version}" ]]; then
+      log "WARNING: correcting stale kernel.pvm_version=${kernel_pvm_version:-missing} to ${actual_kernel_pvm_version}"
+      kernel_pvm_version="${actual_kernel_pvm_version}"
+    elif [[ -z "${kernel_pvm_version}" || "${kernel_pvm_version}" == "unknown" ]]; then
+      kernel_pvm_version="${actual_kernel_pvm_version:-unknown}"
     fi
-  else
     log "release manifest kernel.pvm_version=${kernel_pvm_version} (content short hash)"
+  else
+    kernel_pvm_version="unknown"
+    log "release manifest kernel.pvm_version=unknown (no vmlinux-pvm)"
   fi
 
   # Agent digest: prefer cube-agent.ext4; fall back to ELF binary for older layouts.
@@ -374,11 +389,15 @@ def sha256_hex(path):
 def required_sha256(path):
     if not path or not os.path.isfile(path):
         raise FileNotFoundError(f"required release artifact is missing: {path}")
+    if os.path.getsize(path) == 0:
+        raise ValueError(f"required release artifact is empty: {path}")
     return sha256_hex(path)
 
 def optional_sha256(path):
     if not path or not os.path.isfile(path):
         return None
+    if os.path.getsize(path) == 0:
+        raise ValueError(f"optional release artifact is empty: {path}")
     return sha256_hex(path)
 
 components = {}

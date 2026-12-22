@@ -12,8 +12,12 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/controller/runtemplate/components"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/controller/runtemplate/templatetypes"
+	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
+	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
 func TestEnsureTemplateComponentsWritesLocalPath(t *testing.T) {
@@ -99,4 +103,30 @@ func TestEnsureTemplateComponentsOnClonesConcurrent(t *testing.T) {
 	}
 	done.Wait()
 	require.Empty(t, src.Componts)
+}
+
+func TestPrepareSandboxComponentsPropagatesLocalRunTemplateToFlowOpts(t *testing.T) {
+	base := t.TempDir()
+	kernelVer := "sha256-abcdef123456"
+	kernelFile := filepath.Join(base, templatetypes.CubeComponentCubeKernel, kernelVer, templatetypes.RelativePathCubeKernel)
+	require.NoError(t, os.MkdirAll(filepath.Dir(kernelFile), 0o755))
+	require.NoError(t, os.WriteFile(kernelFile, []byte("vmlinux-bytes"), 0o644))
+
+	SetComponentManagerForTest(components.NewComponentManager(&components.ComponentManagerConfig{
+		VersionedBaseDir: base,
+	}))
+
+	sandBox := &cubeboxstore.CubeBox{}
+	flowOpts := &workflow.CreateContext{
+		ReqInfo: &cubebox.RunCubeSandboxRequest{
+			Annotations: map[string]string{
+				constants.MasterAnnotationComponentCubeKernelVersion: kernelVer,
+			},
+		},
+	}
+
+	require.NoError(t, prepareSandboxComponents(context.Background(), sandBox, flowOpts))
+	require.NotNil(t, sandBox.LocalRunTemplate)
+	require.Same(t, sandBox.LocalRunTemplate, flowOpts.LocalRunTemplate)
+	require.Equal(t, kernelFile, flowOpts.LocalRunTemplate.Componts[templatetypes.CubeComponentCubeKernel].Component.Path)
 }

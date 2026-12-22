@@ -184,15 +184,19 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 			specOpts = append(specOpts, oci.WithRootFSPath(e.config.BasePath))
 		}
 	} else {
-		if flowOpts.IsCreateSnapshot() {
-			if err := e.syncLatestKernelForImage(ctx, appImageID); err != nil {
-				return nil, err
-			}
-		}
 		kernelPath = e.getKernelFilePath(appImageID)
 		rootfs := filepath.Join(e.artifactPaths.ImageDir(e.config.instanceType), appImageID)
 		specOpts = append(specOpts, oci.WithRootFSPath(rootfs))
 		logEntry = logEntry.WithField("rootfs", rootfs)
+	}
+	if flowOpts.IsCreateSnapshot() {
+		if pinnedKernel := resolveTemplateComponentPath(flowOpts.LocalRunTemplate, templatetypes.CubeComponentCubeKernel); pinnedKernel != "" {
+			kernelPath = pinnedKernel
+		} else if appImageID != "" {
+			if err := e.syncLatestKernelForImage(ctx, appImageID); err != nil {
+				return nil, err
+			}
+		}
 	}
 	annotations[constants.AnnotationsVMKernelPath] = kernelPath
 	annotations[constants.AnnotationsProduct] = e.config.instanceType
@@ -202,6 +206,7 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 	}
 
 	if flowOpts.IsCreateSnapshot() {
+		e.applyPinnedGuestArtifacts(annotations, flowOpts.LocalRunTemplate)
 		annotations[constants.AnnotationAppSnapshotCreate] = "true"
 		legacy, err := emptyLegacyVirtiofsAnnotations(ctx)
 		if err != nil {
@@ -335,10 +340,9 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 
 	} else {
 
-		// Restart bypasses the branches above, so re-apply the guest artifact
-		// pin: the toolbox default would make the next snapshot disagree with
-		// the catalog and fail to restore.
-		if flowOpts.IsRestart {
+		// Cold create and restart bypass the snapshot branches above, so apply
+		// any resolved component pins before falling back to toolbox defaults.
+		if flowOpts.LocalRunTemplate != nil {
 			e.applyPinnedGuestArtifacts(annotations, flowOpts.LocalRunTemplate)
 		}
 

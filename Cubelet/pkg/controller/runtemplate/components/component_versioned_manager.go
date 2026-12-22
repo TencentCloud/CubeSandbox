@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -80,6 +81,9 @@ func (c *ComponentManager) Ensure(ctx context.Context, name, version, relativePa
 	if name == "" {
 		return "", fmt.Errorf("component name is empty")
 	}
+	if name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+		return "", fmt.Errorf("invalid component name %q", name)
+	}
 	if version == "" {
 		return "", fmt.Errorf("component %s version is empty", name)
 	}
@@ -92,6 +96,9 @@ func (c *ComponentManager) Ensure(ctx context.Context, name, version, relativePa
 	}
 	if relativePath == "" {
 		return "", fmt.Errorf("component %s relative path is empty", name)
+	}
+	if !filepath.IsLocal(filepath.FromSlash(relativePath)) {
+		return "", fmt.Errorf("component %s relative path %q escapes inventory directory", name, relativePath)
 	}
 
 	versionedDir := templatetypes.VersionedComponentDir(c.config.VersionedBaseDir, name, version)
@@ -117,11 +124,30 @@ func (c *ComponentManager) Ensure(ctx context.Context, name, version, relativePa
 	}
 
 	localPath := path.Join(versionedDir, relativePath)
-	if _, err := os.Stat(localPath); err != nil {
+	canonDir, err := filepath.EvalSymlinks(versionedDir)
+	if err != nil {
+		return "", err
+	}
+	canonPath, err := filepath.EvalSymlinks(localPath)
+	if err != nil {
 		if os.IsNotExist(err) {
 			return "", fmt.Errorf("%w: file %s (component=%s version=%s path=%s)", ErrComponentVersionMissing, localPath, name, version, relativePath)
 		}
 		return "", err
+	}
+	rel, err := filepath.Rel(canonDir, canonPath)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("component %s path %q resolves outside inventory directory", name, relativePath)
+	}
+	info, err := os.Stat(canonPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", fmt.Errorf("%w: file %s (component=%s version=%s path=%s)", ErrComponentVersionMissing, localPath, name, version, relativePath)
+		}
+		return "", err
+	}
+	if !info.Mode().IsRegular() || info.Size() == 0 {
+		return "", fmt.Errorf("%w: file %s is not a non-empty regular file (component=%s version=%s path=%s)", ErrComponentVersionMissing, localPath, name, version, relativePath)
 	}
 	return localPath, nil
 }

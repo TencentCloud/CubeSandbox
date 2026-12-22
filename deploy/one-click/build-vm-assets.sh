@@ -135,12 +135,12 @@ OUTPUT_DIR="${RUNTIME_LAYOUT_DIR}/cube-agent" \
 
 log "copying ordinary guest kernel vmlinux"
 copy_file "${CUBE_KERNEL_VMLINUX}" "${RUNTIME_LAYOUT_DIR}/cube-kernel-scf/vmlinux-bm"
-ensure_file "${RUNTIME_LAYOUT_DIR}/cube-kernel-scf/vmlinux-bm"
+ensure_nonempty_file "${RUNTIME_LAYOUT_DIR}/cube-kernel-scf/vmlinux-bm"
 ln -sfn "vmlinux-bm" "${RUNTIME_LAYOUT_DIR}/cube-kernel-scf/vmlinux"
 if [[ -f "${CUBE_KERNEL_PVM_VMLINUX}" ]]; then
   log "copying PVM kernel vmlinux"
   copy_file "${CUBE_KERNEL_PVM_VMLINUX}" "${RUNTIME_LAYOUT_DIR}/cube-kernel-scf/vmlinux-pvm"
-  ensure_file "${RUNTIME_LAYOUT_DIR}/cube-kernel-scf/vmlinux-pvm"
+  ensure_nonempty_file "${RUNTIME_LAYOUT_DIR}/cube-kernel-scf/vmlinux-pvm"
 elif [[ -n "${ONE_CLICK_CUBE_KERNEL_PVM_VMLINUX:-}" ]]; then
   die "PVM kernel vmlinux file not found: ${CUBE_KERNEL_PVM_VMLINUX}"
 else
