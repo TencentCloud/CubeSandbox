@@ -36,7 +36,10 @@ type RedisNodeInfo struct {
 
 	QuotaMemUsage int64 `json:"QuotaMemUsage" redis:"quota_mem_mb_usage"`
 
-	CpuUtil float64 `json:"CpuUtil" redis:"cpu_util"`
+	HostMetrics    bool    `redis:"host_metrics"`
+	CpuUtilUpdate  string  `redis:"cpu_util_update_at"`
+	MemUsageUpdate string  `redis:"mem_usage_update_at"`
+	CpuUtil        float64 `json:"CpuUtil" redis:"cpu_util"`
 
 	CpuLoadUsage float64 `json:"CpuLoadUsage" redis:"cpu_load_usage"`
 
@@ -324,6 +327,9 @@ func (l *local) getNodeMetricFromRedis(ctx context.Context, key string) (*node.N
 	n.InsID = redisNode.InsID
 	n.QuotaCpuUsage = redisNode.QuotaCpuUsage
 	n.QuotaMemUsage = redisNode.QuotaMemUsage
+	n.HostMetrics = redisNode.HostMetrics
+	_ = n.CpuUtilUpdate.UnmarshalText([]byte(redisNode.CpuUtilUpdate))
+	_ = n.MemUsageUpdate.UnmarshalText([]byte(redisNode.MemUsageUpdate))
 	n.CpuUtil = redisNode.CpuUtil
 	n.CpuLoadUsage = redisNode.CpuLoadUsage
 	n.MemUsage = redisNode.MemUsage

@@ -43,6 +43,10 @@ func (l *memFilter) Select(selCtx *selctx.SelectorCtx) (node.NodeList, error) {
 	// Round up like Cubelet admission: floor would admit a node one MiB short.
 	memReqMB := (memq.Value() + (1 << 20) - 1) / (1 << 20)
 	for i := range inList {
+		if at := inList[i].MemUsageUpdate; sconf.HostMetricExpired(inList[i].HostMetrics, at) {
+			rejects.warnf("%v select:%v, missing or stale host mem sample:%v", l.ID(), inList[i].ID(), at)
+			continue
+		}
 		quotaMemFree := inList[i].QuotaMem -
 			sconf.EffectiveAllocated(inList[i].QuotaMemUsage)
 
@@ -53,7 +57,7 @@ func (l *memFilter) Select(selCtx *selctx.SelectorCtx) (node.NodeList, error) {
 		}
 
 		loadMemFree := inList[i].MemMBTotal - inList[i].MemUsage
-		nodeMaxMemReservedInMB := sconf.GetEffectiveNodeMaxMemReservedInMB(inList[i].InstanceType, inList[i].QuotaMem)
+		nodeMaxMemReservedInMB := sconf.GetEffectiveNodeMaxMemReservedInMB(inList[i].InstanceType, inList[i].MemMBTotal)
 
 		if loadMemFree < memReqMB+nodeMaxMemReservedInMB {
 			rejects.warnf("%v select:%v, loadMemFree:%v, expectWithReserved:%v",

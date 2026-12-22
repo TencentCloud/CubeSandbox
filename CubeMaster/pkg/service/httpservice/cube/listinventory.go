@@ -105,7 +105,7 @@ func getNodeMaxMemReservedConf(n *node.Node) int64 {
 		return 0
 	}
 	if sconf := config.GetConfig().Scheduler; sconf != nil {
-		return sconf.GetEffectiveNodeMaxMemReservedInMB(n.InstanceType, n.QuotaMem)
+		return sconf.GetEffectiveNodeMaxMemReservedInMB(n.InstanceType, n.MemMBTotal)
 	}
 	return 0
 }

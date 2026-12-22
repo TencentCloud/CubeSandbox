@@ -99,7 +99,10 @@ type Node struct {
 
 	QuotaCpuUsage int64 `json:"QuotaCpuUsage,omitempty"`
 
-	QuotaMemUsage int64 `json:"QuotaMemUsage,omitempty"`
+	HostMetrics    bool      `json:"HostMetrics,omitempty"`
+	CpuUtilUpdate  time.Time `json:"CpuUtilUpdateAt,omitzero"`
+	MemUsageUpdate time.Time `json:"MemUsageUpdateAt,omitzero"`
+	QuotaMemUsage  int64     `json:"QuotaMemUsage,omitempty"`
 
 	CpuUtil float64 `json:"CpuUtil,omitempty"`
 
@@ -268,6 +271,7 @@ func (n *Node) Clone() *Node {
 		HeartbeatReceivedAt: n.HeartbeatReceivedAt, HeartbeatObservedAt: n.HeartbeatObservedAt,
 		ReportedReady: n.ReportedReady, Healthy: n.Healthy, UnhealthyReason: n.UnhealthyReason,
 		QuotaCpuUsage: n.QuotaCpuUsage, QuotaMemUsage: n.QuotaMemUsage,
+		HostMetrics: n.HostMetrics, CpuUtilUpdate: n.CpuUtilUpdate, MemUsageUpdate: n.MemUsageUpdate,
 		CpuUtil: n.CpuUtil, CpuLoadUsage: n.CpuLoadUsage, MemUsage: n.MemUsage,
 		DataDiskUsagePer: n.DataDiskUsagePer, StorageDiskUsagePer: n.StorageDiskUsagePer,
 		SysDiskUsagePer: n.SysDiskUsagePer, MvmNum: n.MvmNum, MetricUpdate: n.MetricUpdate,

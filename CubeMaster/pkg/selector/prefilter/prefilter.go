@@ -101,10 +101,10 @@ func nodeAdmitted(selCtx *selctx.SelectorCtx, sconf *config.WrapperSchedulerConf
 			"CalleeCluster": n.ClusterLabel,
 		}).Fatalf("%s CpuLoadUsage exceed:%v", n.IP, n.CpuLoadUsage)
 	}
-	if time.Since(n.MetricUpdate) > sconf.MetricUpdateTimeout {
+	if config.MetricFromFuture(n.MetricUpdate) || time.Since(n.MetricUpdate) > sconf.MetricUpdateTimeout {
 		log.G(selCtx.Ctx).WithFields(map[string]any{
 			"CalleeCluster": n.ClusterLabel,
-		}).Warnf("%s MetricUpdate timeout,lastupdate:%v", n.IP, n.MetricUpdate)
+		}).Warnf("%s invalid or stale MetricUpdate,lastupdate:%v", n.IP, n.MetricUpdate)
 		return false
 	}
 	if time.Since(n.MetricLocalUpdateAt) > sconf.MetricUpdateTimeout {

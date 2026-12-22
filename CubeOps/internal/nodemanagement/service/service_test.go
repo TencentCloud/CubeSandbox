@@ -535,7 +535,10 @@ func TestUpdateNodeStatus_WritesMetricToRedis(t *testing.T) {
 	defer cleanup()
 
 	metricTime := time.Now().Add(-time.Minute)
-	_, err := svc.UpdateNodeStatus(ctx, "node-1", &model.UpdateNodeStatusRequest{
+	pct := 85.25
+	snap, err := svc.UpdateNodeStatus(ctx, "node-1", &model.UpdateNodeStatusRequest{
+		HostMetrics:   true,
+		CPUUtil:       &pct,
 		Conditions:    []model.NodeCondition{{Type: "Ready", Status: "True"}},
 		HeartbeatTime: time.Now(),
 		Allocated: &model.AllocatedResources{
@@ -554,6 +557,9 @@ func TestUpdateNodeStatus_WritesMetricToRedis(t *testing.T) {
 	if captured == nil {
 		t.Fatal("expected metric to be written")
 	}
+	if captured.CPUUtil == nil || *captured.CPUUtil != pct || service.ToSchedulerNode(snap).CpuUtil != pct {
+		t.Fatal("host CPU utilization missing from scheduler view or Redis write")
+	}
 	if captured.NodeID != "node-1" {
 		t.Errorf("nodeID = %s", captured.NodeID)
 	}
@@ -565,6 +571,67 @@ func TestUpdateNodeStatus_WritesMetricToRedis(t *testing.T) {
 	}
 	if !captured.HasDisk || captured.DataDiskUsagePer != 30.5 {
 		t.Errorf("disk usage mismatch: %+v", captured)
+	}
+}
+
+func TestUpdateNodeStatusCPUUtilSamples(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+	if _, err := svc.RegisterNode(ctx, &model.RegisterNodeRequest{NodeID: "node-cpu"}); err != nil {
+		t.Fatal(err)
+	}
+	var written *nodemetric.NodeMetric
+	defer nodemetric.SetWriteNodeMetricHook(func(m *nodemetric.NodeMetric) error { written = m; return nil })()
+	var stored *model.NodeSnapshot
+	defer nodemetric.SetNodeSnapshotHooks(func(string) (*model.NodeSnapshot, error) { return stored, nil }, func(s *model.NodeSnapshot) { stored = s })()
+	high, zero, bad := 91.5, 0.0, 101.0
+	for _, tc := range []struct {
+		sample *float64
+		want   *float64
+		view   float64
+	}{
+		{&high, &high, high},
+		{nil, nil, high},
+		{&bad, nil, high},
+		{&zero, &zero, zero},
+	} {
+		written = nil
+		snap, err := svc.UpdateNodeStatus(ctx, "node-cpu", &model.UpdateNodeStatusRequest{HostMetrics: true, CPUUtil: tc.sample, Allocated: &model.AllocatedResources{MilliCPU: 2000}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if written == nil || written.MilliCPUUsage != 2000 || snap.CPUUtil != tc.view {
+			t.Fatalf("unexpected update: %+v, view=%v", written, snap.CPUUtil)
+		}
+		if (written.CPUUtil == nil) != (tc.want == nil) || tc.want != nil && *written.CPUUtil != *tc.want {
+			t.Fatalf("unexpected CPU sample: %v", written.CPUUtil)
+		}
+	}
+}
+
+func TestHostMetricClockAndRollback(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+	const id = "node-recovery"
+	if _, err := svc.RegisterNode(ctx, &model.RegisterNodeRequest{NodeID: id}); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(time.Hour)
+	stored := &model.NodeSnapshot{NodeID: id, HostMetrics: true, MetricUpdate: future, CpuUtilUpdate: future, MemUsageUpdate: future}
+	defer nodemetric.SetNodeSnapshotHooks(func(string) (*model.NodeSnapshot, error) { return stored, nil }, func(s *model.NodeSnapshot) { stored = s })()
+	cpu, mem := 95.0, int64(7000)
+	req := &model.UpdateNodeStatusRequest{HostMetrics: true, MetricTime: future, CPUUtil: &cpu, MemUsage: &mem, Allocated: &model.AllocatedResources{MilliCPU: 9000}}
+	snap, err := svc.UpdateNodeStatus(ctx, id, req)
+	if err != nil || snap.MetricUpdate.After(time.Now()) || !snap.CpuUtilUpdate.Equal(snap.MetricUpdate) || !snap.MemUsageUpdate.Equal(snap.MetricUpdate) || snap.CPUUtil != cpu || snap.MemUsage != mem {
+		t.Fatalf("future sample: %+v, err=%v", snap, err)
+	}
+	req.MetricTime = snap.MetricUpdate
+	legacy := &model.UpdateNodeStatusRequest{MetricTime: snap.MetricUpdate.Add(time.Second), Allocated: &model.AllocatedResources{MilliCPU: 100}}
+	for _, report := range []*model.UpdateNodeStatusRequest{legacy, req} {
+		snap, err = svc.UpdateNodeStatus(ctx, id, report)
+		if err != nil || snap.HostMetrics || snap.QuotaCpuUsage != 100 || snap.CPUUtil != 0 || snap.MemUsage != 0 || !snap.CpuUtilUpdate.IsZero() || !snap.MemUsageUpdate.IsZero() {
+			t.Fatalf("legacy allocation: %+v, err=%v", snap, err)
+		}
 	}
 }
 
@@ -1228,7 +1295,9 @@ func TestGetNode_DBRebuildRestoresMetricFromRedis(t *testing.T) {
 		if nodeID != "node-metric" {
 			t.Errorf("metric hook nodeID = %q, want node-metric", nodeID)
 		}
+		pct := 83.5
 		return &nodemetric.NodeMetric{
+			CPUUtil:             &pct,
 			NodeID:              nodeID,
 			MetricTime:          time.Now(),
 			HasAllocated:        true,
@@ -1254,6 +1323,9 @@ func TestGetNode_DBRebuildRestoresMetricFromRedis(t *testing.T) {
 	}
 
 	// Verify the metric fields were restored from the metric hash.
+	if service.ToSchedulerNode(snap).CpuUtil != 83.5 {
+		t.Fatalf("restored CPU utilization = %v", snap.CPUUtil)
+	}
 	if snap.MvmNum != 1 {
 		t.Errorf("MvmNum = %d, want 1", snap.MvmNum)
 	}
@@ -1804,5 +1876,23 @@ func TestUpdateNodeLabels_NotFoundDoesNotWriteSnapshot(t *testing.T) {
 	svc, _ := newTestService(t)
 	if err := svc.UpdateNodeLabels(context.Background(), "missing", map[string]string{"a": "b"}, "admin"); err == nil {
 		t.Fatal("expected error for missing node")
+	}
+}
+
+func TestSchedulerPhysicalTotalsAfterQuotaReconciliation(t *testing.T) {
+	snap := &model.NodeSnapshot{Capacity: model.ResourceSnapshot{MilliCPU: 16000, MemoryMB: 16384}, QuotaCPU: 16000, QuotaMemMB: 16384,
+		HostFacts: &model.HostFacts{CPUCount: 8, MemTotalMB: 8192}, MemUsage: 6144}
+	n := service.ToSchedulerNode(snap)
+	if n.CpuTotal != 8 || n.MemMBTotal != 8192 || n.MemUsage != 6144 || n.QuotaCpu != 16000 || n.QuotaMem != 16384 {
+		t.Fatalf("unexpected scheduler resources: %+v", n)
+	}
+	snap.HostFacts = nil
+	snap.HostMetrics = true
+	if got := service.ToSchedulerNode(snap); got.MemMBTotal != 0 || got.QuotaMem != 16384 {
+		t.Fatalf("quota used as physical memory: %+v", got)
+	}
+	snap.HostMetrics = false
+	if got := service.ToSchedulerNode(snap); got.MemMBTotal != 16384 {
+		t.Fatalf("legacy capacity lost: %+v", got)
 	}
 }

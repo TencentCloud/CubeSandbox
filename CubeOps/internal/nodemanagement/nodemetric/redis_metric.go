@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -216,8 +217,12 @@ func buildRedisURL(host string, port int, db int, password string) string {
 // NodeMetric is the per-node resource snapshot written to Redis.
 // Field names mirror CubeMaster's localcache.NodeMetric / RedisNodeInfo.
 type NodeMetric struct {
-	NodeID     string
-	MetricTime time.Time
+	HostMetrics                   bool
+	MemUsage                      *int64
+	CpuUtilUpdate, MemUsageUpdate time.Time
+	CPUUtil                       *float64
+	NodeID                        string
+	MetricTime                    time.Time
 
 	HasAllocated  bool
 	MilliCPUUsage int64
@@ -231,6 +236,49 @@ type NodeMetric struct {
 	SysDiskUsagePer     float64
 }
 
+// Allow small clock differences between nodes, but never let a fast Cubelet
+// prevent subsequent heartbeats from updating the allocation after an NTP step.
+const MaxMetricClockSkew = 30 * time.Second
+
+func NormalizeMetricTime(at, received time.Time) time.Time {
+	if at.IsZero() || at.After(received.Add(MaxMetricClockSkew)) {
+		return received
+	}
+	return at
+}
+
+// Compare fixed-width UTC times atomically. Disk-only reports cannot refresh
+// allocation freshness, and a missing host sample must not erase the last value.
+const writeMetricScript = `
+local key, at = KEYS[1], ARGV[1]
+local function fresh(field)
+ local prev = redis.call("HGET", key, field)
+ return not prev or prev <= at or prev > ARGV[16]
+end
+if ARGV[4] == "1" and fresh("allocated_at") then
+ redis.call("HSET", key, "allocated_at", at, "update_at", at,
+  "quota_cpu_usage", ARGV[5], "quota_mem_mb_usage", ARGV[6],
+  "mvm_num", ARGV[7], "nic_queues", ARGV[8], "host_metrics", ARGV[9])
+ if ARGV[9] == "0" then
+  redis.call("HDEL", key, "cpu_util", "cpu_util_update_at", "mem_load_mb_usage", "mem_usage_update_at")
+ end
+end
+-- A delayed sample must not undo a newer downgrade to a legacy Cubelet.
+local sampling = ARGV[9] == "1" and redis.call("HGET", key, "host_metrics") == "1"
+if sampling and ARGV[10] ~= "" and fresh("cpu_util_update_at") then
+ redis.call("HSET", key, "cpu_util", ARGV[10], "cpu_util_update_at", at)
+end
+if sampling and ARGV[11] ~= "" and fresh("mem_usage_update_at") then
+ redis.call("HSET", key, "mem_load_mb_usage", ARGV[11], "mem_usage_update_at", at)
+end
+if ARGV[12] == "1" and fresh("disk_at") then
+ redis.call("HSET", key, "disk_at", at, "data_disk_usage_per", ARGV[13],
+  "storage_disk_usage_per", ARGV[14], "sys_disk_usage_per", ARGV[15])
+end
+redis.call("HSET", key, "ins_id", ARGV[2])
+return redis.call("EXPIRE", key, ARGV[3])
+`
+
 // WriteNodeMetric writes the metric snapshot to Redis, mirroring
 // CubeMaster's localcache.WriteNodeMetric. Only the groups the cubelet
 // actually reported are written (HasAllocated / HasDisk).
@@ -241,47 +289,31 @@ func WriteNodeMetric(m *NodeMetric) error {
 	if !m.HasAllocated && !m.HasDisk {
 		return nil
 	}
-	if m.MetricTime.IsZero() {
-		m.MetricTime = time.Now()
-	}
+	now := time.Now()
+	m.MetricTime = NormalizeMetricTime(m.MetricTime, now)
 	if writeNodeMetricHook != nil {
 		return writeNodeMetricHook(m)
 	}
 	if pool == nil {
 		return nil
 	}
-	updateAt, err := m.MetricTime.MarshalText()
-	if err != nil {
-		return fmt.Errorf("marshal metric time: %w", err)
+	const layout = "2006-01-02T15:04:05.000000000Z"
+	at := m.MetricTime.UTC().Format(layout)
+	latest := now.UTC().Add(MaxMetricClockSkew).Format(layout)
+	var cpu, mem any = "", ""
+	if m.HasAllocated && m.CPUUtil != nil {
+		cpu = *m.CPUUtil
 	}
-	key := nodeMetricKeyPrefix + m.NodeID
-	fields := []any{
-		"ins_id", m.NodeID,
-		"update_at", string(updateAt),
-	}
-	if m.HasAllocated {
-		fields = append(fields,
-			"quota_cpu_usage", m.MilliCPUUsage,
-			"quota_mem_mb_usage", m.MemoryMBUsage,
-			"mvm_num", m.MvmNum,
-			"nic_queues", m.NicQueues,
-		)
-	}
-	if m.HasDisk {
-		fields = append(fields,
-			"data_disk_usage_per", m.DataDiskUsagePer,
-			"storage_disk_usage_per", m.StorageDiskUsagePer,
-			"sys_disk_usage_per", m.SysDiskUsagePer,
-		)
+	if m.HasAllocated && m.MemUsage != nil {
+		mem = *m.MemUsage
 	}
 	conn := pool.Get()
 	defer conn.Close()
-	if _, err := conn.Do("HSET", redis.Args{key}.Add(fields...)...); err != nil {
-		logging.G(context.Background()).Warnf("nodemetric: redis HSET failed: node=%s: %v", m.NodeID, err)
-		return err
-	}
-	if nodeMetricTTLSec > 0 {
-		_, _ = conn.Do("EXPIRE", key, nodeMetricTTLSec)
+	_, err := conn.Do("EVAL", writeMetricScript, 1, nodeMetricKeyPrefix+m.NodeID, at, m.NodeID, nodeMetricTTLSec,
+		m.HasAllocated, m.MilliCPUUsage, m.MemoryMBUsage, m.MvmNum, m.NicQueues, m.HostMetrics, cpu, mem,
+		m.HasDisk, m.DataDiskUsagePer, m.StorageDiskUsagePer, m.SysDiskUsagePer, latest)
+	if err != nil {
+		return fmt.Errorf("write node metric %s: %w", m.NodeID, err)
 	}
 	return nil
 }
@@ -363,6 +395,17 @@ func ReadNodeMetric(nodeID string) (*NodeMetric, error) {
 	nm := &NodeMetric{NodeID: nodeID}
 	if raw, ok := m["update_at"]; ok {
 		_ = nm.MetricTime.UnmarshalText([]byte(raw))
+	}
+	nm.HostMetrics = m["host_metrics"] == "1"
+	if used, err := strconv.ParseInt(m["mem_load_mb_usage"], 10, 64); err == nil && used >= 0 {
+		nm.MemUsage = &used
+		_ = nm.MemUsageUpdate.UnmarshalText([]byte(m["mem_usage_update_at"]))
+	}
+	if raw, ok := m["cpu_util"]; ok {
+		if pct, err := strconv.ParseFloat(raw, 64); err == nil && pct >= 0 && pct <= 100 {
+			_ = nm.CpuUtilUpdate.UnmarshalText([]byte(m["cpu_util_update_at"]))
+			nm.CPUUtil = &pct
+		}
 	}
 	if _, ok := m["quota_cpu_usage"]; ok {
 		nm.HasAllocated = true

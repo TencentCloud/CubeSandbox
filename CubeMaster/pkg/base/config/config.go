@@ -258,6 +258,7 @@ type SchedulerConf struct {
 	PreSelectNum                     int                          `yaml:"pre_select_num"`
 	PrioritySelectNum                int                          `yaml:"priority_select_num"`
 	LeastSelectName                  string                       `yaml:"least_select_name"`
+	HostMetricUpdateTimeout          time.Duration                `yaml:"host_metric_update_timeout"`
 	MetricUpdateTimeout              time.Duration                `yaml:"metric_update_timeout"`
 	LocalMetricUpdateTimeout         time.Duration                `yaml:"local_metric_update_timeout"`
 	Filter                           *SchedulerFilterConf         `yaml:"filter"`
@@ -490,18 +491,36 @@ func (s *SchedulerConf) GetNodeMaxMemReservedConf(instanceType string) NodeMaxMe
 
 }
 
-func (s *SchedulerConf) GetEffectiveNodeMaxMemReservedInMB(instanceType string, quotaMemMB int64) int64 {
+// MetricFromFuture matches the clock skew allowance used by CubeOps.
+// An invalid high-water mark must not block the next valid report.
+func MetricFromFuture(at time.Time) bool {
+	return time.Until(at) > 30*time.Second
+}
+
+// HostMetricExpired preserves legacy nodes that do not advertise host sampling.
+func (s *SchedulerConf) HostMetricExpired(required bool, at time.Time) bool {
+	if at.IsZero() {
+		return required
+	}
+	timeout := s.HostMetricUpdateTimeout
+	if timeout <= 0 {
+		timeout = s.MetricUpdateTimeout
+	}
+	return MetricFromFuture(at) || (timeout > 0 && time.Since(at) > timeout)
+}
+
+func (s *SchedulerConf) GetEffectiveNodeMaxMemReservedInMB(instanceType string, physicalMemMB int64) int64 {
 	conf := s.GetNodeMaxMemReservedConf(instanceType)
 	reservedMB := conf.MaxMemReservedInMB
-	if reservedMB <= 0 && conf.MaxMemReservedInMBPercent > 0 && quotaMemMB > 0 {
-		reservedMB = int64(math.Ceil(float64(quotaMemMB) * conf.MaxMemReservedInMBPercent))
+	if reservedMB <= 0 && conf.MaxMemReservedInMBPercent > 0 && physicalMemMB > 0 {
+		reservedMB = int64(math.Ceil(float64(physicalMemMB) * conf.MaxMemReservedInMBPercent))
 	}
 	if reservedMB <= 0 {
 		reservedMB = s.NodeMaxMemReservedInMB
 	}
-	if quotaMemMB > 0 && reservedMB >= quotaMemMB {
+	if physicalMemMB > 0 && reservedMB >= physicalMemMB {
 
-		reservedMB = int64(math.Ceil(float64(quotaMemMB) * 0.1))
+		reservedMB = int64(math.Ceil(float64(physicalMemMB) * 0.1))
 	}
 	if reservedMB < 0 {
 		return 0

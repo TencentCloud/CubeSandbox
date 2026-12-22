@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/gomodule/redigo/redis"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/logging"
@@ -30,6 +31,29 @@ func nodeSnapshotKey(nodeID string) string {
 // the shared NodeID -> HostIP endpoint mapping in sync. Best-effort: errors are
 // logged, not returned, so a Redis hiccup does not break registration.
 func WriteNodeSnapshot(snap *model.NodeSnapshot) {
+	writeNodeSnapshot(snap, nil)
+}
+
+// Two heartbeats can start from the same snapshot on different replicas.
+// On contention neither copy is guaranteed to contain every accepted sample.
+// Invalidate the cache so the next read rebuilds from DB and the metric hash.
+const writeHeartbeatScript = `
+local current = redis.call("GET", KEYS[1])
+if not current then return 0 end
+local ok, prior = pcall(cjson.decode, current)
+if not ok or type(prior) ~= "table" or prior.heartbeat_received_at ~= ARGV[1] then
+ redis.call("DEL", KEYS[1])
+ return 0
+end
+redis.call("SET", KEYS[1], ARGV[2], "EX", ARGV[3])
+return 1
+`
+
+func WriteHeartbeatSnapshot(snap *model.NodeSnapshot, previous time.Time) {
+	writeNodeSnapshot(snap, &previous)
+}
+
+func writeNodeSnapshot(snap *model.NodeSnapshot, previous *time.Time) {
 	if snap != nil && snap.NodeID != "" && writeNodeSnapshotHook != nil {
 		writeNodeSnapshotHook(snap)
 		return
@@ -44,7 +68,17 @@ func WriteNodeSnapshot(snap *model.NodeSnapshot) {
 	}
 	conn := pool.Get()
 	defer conn.Close()
-	if _, err := conn.Do("SET", nodeSnapshotKey(snap.NodeID), data, "EX", nodeSnapshotTTLSec); err != nil {
+	if previous == nil {
+		_, err = conn.Do("SET", nodeSnapshotKey(snap.NodeID), data, "EX", nodeSnapshotTTLSec)
+	} else {
+		var written int
+		written, err = redis.Int(conn.Do("EVAL", writeHeartbeatScript, 1, nodeSnapshotKey(snap.NodeID),
+			previous.Format(time.RFC3339Nano), data, nodeSnapshotTTLSec))
+		if err == nil && written == 0 {
+			return
+		}
+	}
+	if err != nil {
 		logging.G(context.Background()).Warnf("nodesnapshot: redis SET failed: node=%s: %v", snap.NodeID, err)
 	}
 	if snap.HostIP != "" {

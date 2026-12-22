@@ -535,6 +535,10 @@ func (kl *Cubelet) buildStatusRequest(node *cubeletnodemeta.Node) *masterclient.
 		HeartbeatTime:  kl.clock.Now(),
 	}
 	attachResourceReport(req, kl.clock.Now())
+	if req.Allocated != nil {
+		req.HostMetrics = true
+		req.CPUUtil, req.MemUsage = kl.hostCPU.sample()
+	}
 	req.Quota = buildQuotaReport(hostCfg)
 	versions, incomplete := kl.collectVersionReport()
 	req.Versions = versions

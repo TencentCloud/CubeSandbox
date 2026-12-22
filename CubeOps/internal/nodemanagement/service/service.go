@@ -235,6 +235,7 @@ func (svc *NodeService) UpdateNodeStatus(ctx context.Context, nodeID string, req
 	snap.Conditions = append([]model.NodeCondition(nil), req.Conditions...)
 	snap.Images = append([]model.ContainerImage(nil), req.Images...)
 	snap.LocalTemplates = append([]model.LocalTemplate(nil), req.LocalTemplates...)
+	previousHeartbeat := snap.HeartbeatReceivedAt
 	snap.HeartbeatTime = req.HeartbeatTime
 	snap.HeartbeatReceivedAt = receivedAt
 	snap.ReportedReady = reportedReady
@@ -245,16 +246,33 @@ func (svc *NodeService) UpdateNodeStatus(ctx context.Context, nodeID string, req
 	if metricTime.IsZero() {
 		metricTime = req.HeartbeatTime
 	}
+	metricTime = nodemetric.NormalizeMetricTime(metricTime, receivedAt)
+	fresh := func(prev time.Time) bool {
+		return !metricTime.Before(prev) || prev.After(receivedAt.Add(nodemetric.MaxMetricClockSkew))
+	}
 	slowPathDBWrite := false
 
 	if req.Allocated != nil || req.DiskUsage != nil {
-		snap.MetricUpdate = metricTime
-		snap.MetricLocalUpdateAt = time.Now()
-		if a := req.Allocated; a != nil {
+		if a := req.Allocated; a != nil && fresh(snap.MetricUpdate) {
+			snap.MetricUpdate = metricTime
+			snap.MetricLocalUpdateAt = time.Now()
+			snap.HostMetrics = req.HostMetrics
 			snap.QuotaCpuUsage = a.MilliCPU
 			snap.QuotaMemUsage = a.MemoryMB
 			snap.MvmNum = a.MvmNum
 			snap.NicQueues = a.NicQueues
+			if !req.HostMetrics {
+				snap.CPUUtil, snap.CpuUtilUpdate = 0, time.Time{}
+				snap.MemUsage, snap.MemUsageUpdate = 0, time.Time{}
+			}
+		}
+		if req.Allocated != nil && req.HostMetrics && snap.HostMetrics {
+			if pct := req.HostCPUUtil(); pct != nil && fresh(snap.CpuUtilUpdate) {
+				snap.CPUUtil, snap.CpuUtilUpdate = *pct, metricTime
+			}
+			if used := req.MemUsage; used != nil && *used >= 0 && fresh(snap.MemUsageUpdate) {
+				snap.MemUsage, snap.MemUsageUpdate = *used, metricTime
+			}
 		}
 		if d := req.DiskUsage; d != nil {
 			snap.DataDiskUsagePer = d.DataDiskUsagePer
@@ -304,7 +322,7 @@ func (svc *NodeService) UpdateNodeStatus(ctx context.Context, nodeID string, req
 		}
 	}
 	fanOutResourceMetric(ctx, nodeID, req, metricTime)
-	nodemetric.WriteNodeSnapshot(snap)
+	nodemetric.WriteHeartbeatSnapshot(snap, previousHeartbeat)
 	return cloneSnapshot(snap), nil
 }
 
@@ -362,6 +380,11 @@ func fanOutResourceMetric(ctx context.Context, nodeID string, req *model.UpdateN
 	m := &nodemetric.NodeMetric{NodeID: nodeID, MetricTime: metricTime}
 	if a := req.Allocated; a != nil {
 		m.HasAllocated = true
+		m.HostMetrics = req.HostMetrics
+		if req.MemUsage != nil && *req.MemUsage >= 0 {
+			m.MemUsage = req.MemUsage
+		}
+		m.CPUUtil = req.HostCPUUtil()
 		m.MilliCPUUsage = a.MilliCPU
 		m.MemoryMBUsage = a.MemoryMB
 		m.MvmNum = a.MvmNum

@@ -54,7 +54,7 @@ func (*nodeSafetyFilter) Select(selection *selctx.SelectorCtx) (node.NodeList, e
 		if candidate.CpuLoadUsage > float64(candidate.CpuTotal) {
 			continue
 		}
-		if scheduler.MetricUpdateTimeout > 0 && time.Since(candidate.MetricUpdate) > scheduler.MetricUpdateTimeout {
+		if config.MetricFromFuture(candidate.MetricUpdate) || (scheduler.MetricUpdateTimeout > 0 && time.Since(candidate.MetricUpdate) > scheduler.MetricUpdateTimeout) {
 			continue
 		}
 		if localMetricTimeout > 0 && time.Since(candidate.MetricLocalUpdateAt) > localMetricTimeout {

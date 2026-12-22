@@ -91,6 +91,9 @@ type QuotaReport struct {
 }
 
 type UpdateNodeStatusRequest struct {
+	HostMetrics    bool                             `json:"host_metrics,omitempty"`
+	MemUsage       *int64                           `json:"mem_load_mb_usage,omitempty"`
+	CPUUtil        *float64                         `json:"cpu_util,omitempty"` // Host busy percentage (0-100), absent until sampled.
 	RequestID      string                           `json:"requestID,omitempty"`
 	Conditions     []corev1.NodeCondition           `json:"conditions,omitempty"`
 	Images         []cubeletnodemeta.ContainerImage `json:"images,omitempty"`

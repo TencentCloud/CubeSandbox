@@ -510,18 +510,32 @@ func (l *local) updateNodeMetric(n *node.Node) error {
 		l.lockMetaData.Lock()
 		defer l.lockMetaData.Unlock()
 		old := v.(*node.Node)
-		old.MetricUpdate = n.MetricUpdate
-		old.QuotaCpuUsage = n.QuotaCpuUsage
-		old.QuotaMemUsage = n.QuotaMemUsage
-		old.CpuLoadUsage = n.CpuLoadUsage
-		old.CpuUtil = n.CpuUtil
-		old.MemUsage = n.MemUsage
+		if !n.MetricUpdate.Before(old.MetricUpdate) || config.MetricFromFuture(old.MetricUpdate) {
+			old.MetricUpdate = n.MetricUpdate
+			old.QuotaCpuUsage = n.QuotaCpuUsage
+			old.QuotaMemUsage = n.QuotaMemUsage
+			old.CpuLoadUsage = n.CpuLoadUsage
+			old.HostMetrics = n.HostMetrics
+			old.MvmNum = n.MvmNum
+			old.NicQueues = n.NicQueues
+		}
+		// A legacy allocation resets both sample clocks. Do not let a delayed
+		// report resurrect the previous Cubelet's samples after a rollback.
+		if !old.HostMetrics {
+			old.CpuUtil, old.CpuUtilUpdate = 0, time.Time{}
+			old.MemUsage, old.MemUsageUpdate = 0, time.Time{}
+		} else {
+			if !n.CpuUtilUpdate.Before(old.CpuUtilUpdate) || config.MetricFromFuture(old.CpuUtilUpdate) {
+				old.CpuUtil, old.CpuUtilUpdate = n.CpuUtil, n.CpuUtilUpdate
+			}
+			if !n.MemUsageUpdate.Before(old.MemUsageUpdate) || config.MetricFromFuture(old.MemUsageUpdate) {
+				old.MemUsage, old.MemUsageUpdate = n.MemUsage, n.MemUsageUpdate
+			}
+		}
 		old.DataDiskUsagePer = n.DataDiskUsagePer
 		old.StorageDiskUsagePer = n.StorageDiskUsagePer
 		old.SysDiskUsagePer = n.SysDiskUsagePer
-		old.MvmNum = n.MvmNum
 		old.RealTimeCreateNum = n.RealTimeCreateNum
-		old.NicQueues = n.NicQueues
 		old.MetricLocalUpdateAt = time.Now().Local()
 		return nil
 	} else {

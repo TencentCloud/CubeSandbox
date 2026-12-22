@@ -105,6 +105,9 @@ type RegisterNodeRequest struct {
 
 // UpdateNodeStatusRequest is the cubelet heartbeat payload.
 type UpdateNodeStatusRequest struct {
+	HostMetrics         bool                `json:"host_metrics,omitempty"`
+	MemUsage            *int64              `json:"mem_load_mb_usage,omitempty"`
+	CPUUtil             *float64            `json:"cpu_util,omitempty"` // Host busy percentage (0-100), absent until sampled.
 	RequestID           string              `json:"requestID,omitempty"`
 	Conditions          []NodeCondition     `json:"conditions,omitempty"`
 	Images              []ContainerImage    `json:"images,omitempty"`
@@ -117,6 +120,14 @@ type UpdateNodeStatusRequest struct {
 	Versions            []ComponentVersion  `json:"versions,omitempty"`
 	InventoryIncomplete bool                `json:"inventory_incomplete,omitempty"`
 	HostFacts           *HostFacts          `json:"host_facts,omitempty"`
+}
+
+// HostCPUUtil distinguishes a measured zero from missing or invalid samples.
+func (r *UpdateNodeStatusRequest) HostCPUUtil() *float64 {
+	if v := r.CPUUtil; v != nil && *v >= 0 && *v <= 100 {
+		return v
+	}
+	return nil
 }
 
 // QuotaReport is the effective quota reported by cubelet on register/heartbeat.
@@ -199,13 +210,18 @@ type NodeSnapshot struct {
 	// Resource usage observed by cubelet and mirrored into the snapshot so that
 	// the node view API exposes the same values as CubeMaster's Redis-driven
 	// metric path.
-	QuotaCpuUsage       int64   `json:"quota_cpu_usage,omitempty"`
-	QuotaMemUsage       int64   `json:"quota_mem_mb_usage,omitempty"`
-	MvmNum              int64   `json:"mvm_num,omitempty"`
-	DataDiskUsagePer    float64 `json:"data_disk_usage_per,omitempty"`
-	StorageDiskUsagePer float64 `json:"storage_disk_usage_per,omitempty"`
-	SysDiskUsagePer     float64 `json:"sys_disk_usage_per,omitempty"`
-	NicQueues           int64   `json:"nic_queues,omitempty"`
+	HostMetrics         bool      `json:"host_metrics,omitempty"`
+	CpuUtilUpdate       time.Time `json:"cpu_util_update_at,omitzero"`
+	MemUsageUpdate      time.Time `json:"mem_usage_update_at,omitzero"`
+	MemUsage            int64     `json:"mem_load_mb_usage,omitempty"`
+	CPUUtil             float64   `json:"cpu_util,omitempty"`
+	QuotaCpuUsage       int64     `json:"quota_cpu_usage,omitempty"`
+	QuotaMemUsage       int64     `json:"quota_mem_mb_usage,omitempty"`
+	MvmNum              int64     `json:"mvm_num,omitempty"`
+	DataDiskUsagePer    float64   `json:"data_disk_usage_per,omitempty"`
+	StorageDiskUsagePer float64   `json:"storage_disk_usage_per,omitempty"`
+	SysDiskUsagePer     float64   `json:"sys_disk_usage_per,omitempty"`
+	NicQueues           int64     `json:"nic_queues,omitempty"`
 
 	VersionsHash      string `json:"versions_hash,omitempty"`
 	LabelsJSONCorrupt bool   `json:"labels_json_corrupt,omitempty"`
@@ -292,6 +308,9 @@ type SchedulerNode struct {
 	Score                 float64            `json:"Score,omitempty"`
 	QuotaCpuUsage         int64              `json:"QuotaCpuUsage,omitempty"`
 	QuotaMemUsage         int64              `json:"QuotaMemUsage,omitempty"`
+	HostMetrics           bool               `json:"HostMetrics,omitempty"`
+	CpuUtilUpdate         time.Time          `json:"CpuUtilUpdateAt,omitzero"`
+	MemUsageUpdate        time.Time          `json:"MemUsageUpdateAt,omitzero"`
 	CpuUtil               float64            `json:"CpuUtil,omitempty"`
 	CpuLoadUsage          float64            `json:"CpuLoadUsage,omitempty"`
 	MemUsage              int64              `json:"MemUsage,omitempty"`

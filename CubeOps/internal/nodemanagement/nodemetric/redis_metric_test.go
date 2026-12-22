@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/gomodule/redigo/redis"
 	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/config"
+	"github.com/tencentcloud/CubeSandbox/CubeOps/internal/nodemanagement/model"
 )
 
 func TestWriteNodeMetric_NilPool(t *testing.T) {
@@ -344,5 +346,83 @@ func TestReadNodeMetric_HookMiss(t *testing.T) {
 	}
 	if m != nil {
 		t.Errorf("expected nil metric on miss, got %+v", m)
+	}
+}
+
+// Run against an isolated Redis instance to exercise the actual Lua and redigo encoding.
+func TestHostMetricsRedis(t *testing.T) {
+	addr := os.Getenv("CUBE_TEST_REDIS_ADDR")
+	if addr == "" {
+		t.Skip("set CUBE_TEST_REDIS_ADDR to an isolated Redis instance")
+	}
+	prev := pool
+	pool = &redis.Pool{Dial: func() (redis.Conn, error) { return redis.Dial("tcp", addr) }}
+	defer func() { pool.Close(); pool = prev }()
+	id := fmt.Sprintf("test-host-%d", time.Now().UnixNano())
+	defer DeleteNodeMetric(id)
+	start := time.Now().UTC()
+	high, zero, used := 91.5, 0.0, int64(300)
+	write := func(m NodeMetric) {
+		m.NodeID = id
+		if err := WriteNodeMetric(&m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func() *NodeMetric {
+		m, err := ReadNodeMetric(id)
+		if err != nil || m == nil {
+			t.Fatalf("read: %v %v", m, err)
+		}
+		return m
+	}
+	write(NodeMetric{MetricTime: start, HasAllocated: true, HostMetrics: true, CPUUtil: &high, MemUsage: &used, MilliCPUUsage: 1000})
+	write(NodeMetric{MetricTime: start.Add(-time.Second), HasAllocated: true, CPUUtil: &zero})
+	write(NodeMetric{MetricTime: start.Add(time.Second), HasDisk: true})
+	m := read()
+	if !m.MetricTime.Equal(start) || !m.HostMetrics || m.MilliCPUUsage != 1000 || m.CPUUtil == nil || *m.CPUUtil != high || m.MemUsage == nil || *m.MemUsage != used {
+		t.Fatalf("stale or disk-only report changed allocation: %+v", m)
+	}
+	next := start.Add(2 * time.Second)
+	write(NodeMetric{MetricTime: next, HasAllocated: true, HostMetrics: true, CPUUtil: &zero})
+	m = read()
+	if m.CPUUtil == nil || *m.CPUUtil != 0 || !m.CpuUtilUpdate.Equal(next) || !m.MemUsageUpdate.Equal(start) || m.MemUsage == nil || *m.MemUsage != used {
+		t.Fatalf("independent host samples: %+v", m)
+	}
+
+	// Simulate a future high-water mark left behind by an older writer.
+	future := start.Add(time.Hour).Format("2006-01-02T15:04:05.000000000Z")
+	conn := pool.Get()
+	_, err := conn.Do("HSET", nodeMetricKeyPrefix+id, "allocated_at", future, "update_at", future,
+		"cpu_util_update_at", future, "mem_usage_update_at", future)
+	conn.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	next = next.Add(time.Second)
+	write(NodeMetric{MetricTime: next, HasAllocated: true, HostMetrics: true, CPUUtil: &high, MemUsage: &used, MilliCPUUsage: 9000})
+	if m := read(); !m.MetricTime.Equal(next) || !m.CpuUtilUpdate.Equal(next) || !m.MemUsageUpdate.Equal(next) || m.MilliCPUUsage != 9000 {
+		t.Fatalf("clock correction: %+v", m)
+	}
+	legacy := next.Add(time.Second)
+	write(NodeMetric{MetricTime: legacy, HasAllocated: true, MilliCPUUsage: 2000})
+	write(NodeMetric{MetricTime: next, HasAllocated: true, HostMetrics: true, CPUUtil: &high, MemUsage: &used})
+	if m := read(); m.HostMetrics || m.CPUUtil != nil || m.MemUsage != nil || m.MilliCPUUsage != 2000 {
+		t.Fatalf("late sample after downgrade: %+v", m)
+	}
+
+	defer DeleteNodeSnapshot(id)
+	snap := &model.NodeSnapshot{NodeID: id, HeartbeatReceivedAt: start}
+	WriteNodeSnapshot(snap)
+	snap.HeartbeatReceivedAt = next
+	WriteHeartbeatSnapshot(snap, start)
+	if got, err := ReadNodeSnapshot(id); err != nil || got == nil || !got.HeartbeatReceivedAt.Equal(next) {
+		t.Fatalf("heartbeat snapshot: %+v, err=%v", got, err)
+	}
+	snap.HeartbeatReceivedAt = start.Add(time.Second)
+	WriteHeartbeatSnapshot(snap, start)
+	// A third writer must not repopulate the invalidated entry.
+	WriteHeartbeatSnapshot(snap, start)
+	if got, err := ReadNodeSnapshot(id); err != nil || got != nil {
+		t.Fatalf("concurrent snapshot was not invalidated: %+v, err=%v", got, err)
 	}
 }

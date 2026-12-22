@@ -10,8 +10,10 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/patrickmn/go-cache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/rediskey"
 	proxytypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/types"
 )
 
@@ -225,5 +227,60 @@ func TestSandboxProxyMapHostIDRoundTripAndLiveResolution(t *testing.T) {
 	}
 	if got2.HostIP != "10.4.0.77" {
 		t.Fatalf("HostIP=%q after rewrite, want 10.4.0.77", got2.HostIP)
+	}
+}
+
+func TestNodeMetricHostCPUUtil(t *testing.T) {
+	mr := ensureTestMiniredis(t)
+	key := rediskey.NodeMetric("cpu-test")
+	mr.HSet(key, "ins_id", "cpu-test", "quota_cpu_usage", "4096")
+	for _, tc := range []struct {
+		raw  string
+		want float64
+	}{{"", 0}, {"85.5", 85.5}, {"0", 0}} {
+		if tc.raw != "" {
+			mr.HSet(key, "cpu_util", tc.raw)
+		}
+		n, ok, err := new(local).getNodeMetricWithFallback(context.Background(), "cpu-test")
+		if err != nil || !ok || n == nil || n.CpuUtil != tc.want || n.QuotaCpuUsage != 4096 {
+			t.Fatalf("cpu_util=%q: node=%+v ok=%v err=%v", tc.raw, n, ok, err)
+		}
+	}
+}
+
+func TestHostMetricOrder(t *testing.T) {
+	mr := ensureTestMiniredis(t)
+	now := time.Now().UTC()
+	mr.HSet(rediskey.NodeMetric("sample"), "ins_id", "sample", "update_at", now.Format(time.RFC3339Nano), "host_metrics", "1", "cpu_util", "91", "cpu_util_update_at", now.Format(time.RFC3339Nano), "mem_load_mb_usage", "300", "mem_usage_update_at", now.Format(time.RFC3339Nano))
+	l := &local{cache: cache.New(0, 0)}
+	n, ok, err := l.getNodeMetricWithFallback(context.Background(), "sample")
+	if err != nil || !ok || !n.HostMetrics || !n.CpuUtilUpdate.Equal(now) || !n.MemUsageUpdate.Equal(now) {
+		t.Fatalf("metric=%+v err=%v", n, err)
+	}
+	l.cache.SetDefault(n.ID(), n)
+	err = l.updateNodeMetric(&node.Node{InsID: n.ID(), MetricUpdate: now.Add(-time.Second), CpuUtil: 1, CpuUtilUpdate: now.Add(-time.Second), MemUsage: 200, MemUsageUpdate: now.Add(time.Second)})
+	if err != nil || !n.HostMetrics || !n.MetricUpdate.Equal(now) || n.CpuUtil != 91 || n.MemUsage != 200 {
+		t.Fatalf("metric=%+v err=%v", n, err)
+	}
+}
+
+func TestHostMetricRecovery(t *testing.T) {
+	now := time.Now()
+	future := now.Add(time.Hour)
+	l := &local{cache: cache.New(0, 0)}
+	n := &node.Node{InsID: "recover", HostMetrics: true, MetricUpdate: future,
+		CpuUtil: 5, CpuUtilUpdate: future, MemUsage: 100, MemUsageUpdate: future}
+	l.cache.SetDefault(n.ID(), n)
+	current := &node.Node{InsID: n.ID(), HostMetrics: true, MetricUpdate: now, QuotaCpuUsage: 9000,
+		CpuUtil: 95, CpuUtilUpdate: now, MemUsage: 7000, MemUsageUpdate: now}
+	if err := l.updateNodeMetric(current); err != nil || n.QuotaCpuUsage != 9000 || n.CpuUtil != 95 || n.MemUsage != 7000 {
+		t.Fatalf("clock correction: node=%+v err=%v", n, err)
+	}
+	legacy := &node.Node{InsID: n.ID(), MetricUpdate: now.Add(time.Second), QuotaCpuUsage: 1000}
+	for _, report := range []*node.Node{legacy, current} {
+		if err := l.updateNodeMetric(report); err != nil || n.HostMetrics || n.QuotaCpuUsage != 1000 ||
+			n.CpuUtil != 0 || !n.CpuUtilUpdate.IsZero() || n.MemUsage != 0 || !n.MemUsageUpdate.IsZero() {
+			t.Fatalf("legacy allocation: node=%+v err=%v", n, err)
+		}
 	}
 }

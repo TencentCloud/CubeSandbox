@@ -106,6 +106,16 @@ On top of the starting config, for larger scale:
 - Set an explicit `host.quota.creation_concurrent_num` so a burst of creates can't saturate a single node.
 - Scale the control plane too (TKE nodes, control-plane replicas) so CubeMaster or cube-api isn't the bottleneck.
 
+## Host CPU and memory admission
+
+Cubelet reports host CPU busy percentage from successive /proc/stat samples and memory used in MiB from MemTotal minus MemAvailable. CPU utilization at or above the configured threshold rejects the node. The memory filter checks physical free memory against the request plus the reserve, separately from the allocation quota. CubeOps uses host facts for physical totals when available.
+
+Nodes advertising `host_metrics` need a valid sample for each enabled filter. The first CPU reading establishes a baseline, so admission may wait until the second allocation report. A missed sample retains the last value until it expires. Set `scheduler.host_metric_update_timeout` above the heartbeat and cache refresh intervals. If unset or nonpositive it inherits `metric_update_timeout`. Choose a timeout that covers a few heartbeat intervals plus cache refresh latency.
+
+A newer allocation from a legacy Cubelet clears previous host samples. A disk-only update does not change sampling capability. If the physical memory total is unknown, the memory filter rejects a node advertising host metrics until the total is available. Legacy nodes retain the capacity fallback.
+
+CubeOps uses its receive time for samples more than 30 seconds ahead of its clock. CubeMaster rejects timestamps beyond this allowance until a valid report replaces them.
+
 ## Scheduling flow
 
 For each create request, CubeMaster runs four steps:

@@ -89,6 +89,14 @@ func restoreMetricFromRedis(snap *model.NodeSnapshot) {
 	}
 	snap.MetricUpdate = m.MetricTime
 	if m.HasAllocated {
+		snap.HostMetrics = m.HostMetrics
+		snap.CpuUtilUpdate, snap.MemUsageUpdate = m.CpuUtilUpdate, m.MemUsageUpdate
+		if m.MemUsage != nil {
+			snap.MemUsage = *m.MemUsage
+		}
+		if m.CPUUtil != nil {
+			snap.CPUUtil = *m.CPUUtil
+		}
 		snap.QuotaCpuUsage = m.MilliCPUUsage
 		snap.QuotaMemUsage = m.MemoryMBUsage
 		snap.MvmNum = m.MvmNum
@@ -237,12 +245,28 @@ func ToSchedulerNode(snap *model.NodeSnapshot) *model.SchedulerNode {
 			localTemplates = append(localTemplates, t.TemplateID)
 		}
 	}
+	// Quota reconciliation mirrors overcommit into Capacity. Host pressure
+	// must use physical totals when available, including after a quota change.
+	cores, memMB := snap.Capacity.MilliCPU/1000, snap.Capacity.MemoryMB
+	// A physical usage sample cannot be subtracted from an overcommitted quota.
+	// Keep the capacity fallback only for legacy reporters.
+	if snap.HostMetrics {
+		memMB = 0
+	}
+	if h := snap.HostFacts; h != nil {
+		if h.CPUCount > 0 {
+			cores = h.CPUCount
+		}
+		if h.MemTotalMB > 0 {
+			memMB = h.MemTotalMB
+		}
+	}
 	return &model.SchedulerNode{
 		InsID:                 snap.NodeID,
 		UUID:                  snap.NodeID,
 		IP:                    hostIP,
-		CpuTotal:              int(snap.Capacity.MilliCPU / 1000),
-		MemMBTotal:            snap.Capacity.MemoryMB,
+		CpuTotal:              int(cores),
+		MemMBTotal:            memMB,
 		SystemDiskSize:        snap.SystemDiskSize,
 		DataDiskSize:          snap.DataDiskSize,
 		Zone:                  snap.Zone,
@@ -270,6 +294,11 @@ func ToSchedulerNode(snap *model.NodeSnapshot) *model.SchedulerNode {
 		MetricUpdate:          snap.MetricUpdate,
 		MetricLocalUpdateAt:   snap.MetricLocalUpdateAt,
 		QuotaCpuUsage:         snap.QuotaCpuUsage,
+		HostMetrics:           snap.HostMetrics,
+		CpuUtilUpdate:         snap.CpuUtilUpdate,
+		MemUsageUpdate:        snap.MemUsageUpdate,
+		MemUsage:              snap.MemUsage,
+		CpuUtil:               snap.CPUUtil,
 		QuotaMemUsage:         snap.QuotaMemUsage,
 		MvmNum:                snap.MvmNum,
 		DataDiskUsagePer:      snap.DataDiskUsagePer,

@@ -97,6 +97,7 @@ type Cubelet struct {
 	registrationCompleted bool
 
 	syncNodeStatusMux sync.Mutex
+	hostCPU           hostCPUSampler
 
 	resyncInterval time.Duration
 

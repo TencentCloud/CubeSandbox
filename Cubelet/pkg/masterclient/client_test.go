@@ -54,7 +54,10 @@ func TestUpdateNodeStatusCarriesAllocatedAndDisk(t *testing.T) {
 	defer srv.Close()
 
 	c := New(srv.URL, time.Second)
+	zero := 0.0
 	want := &UpdateNodeStatusRequest{
+		HostMetrics: true, MemUsage: new(int64),
+		CPUUtil:       &zero,
 		HeartbeatTime: time.Unix(1700000000, 0).UTC(),
 		MetricTime:    time.Unix(1700000001, 0).UTC(),
 		Allocated: &AllocatedResources{
@@ -68,6 +71,12 @@ func TestUpdateNodeStatusCarriesAllocatedAndDisk(t *testing.T) {
 	}
 	if err := c.UpdateNodeStatus(context.Background(), "node-a", want); err != nil {
 		t.Fatalf("UpdateNodeStatus: %v", err)
+	}
+	if !received.HostMetrics || received.MemUsage == nil || *received.MemUsage != 0 {
+		t.Fatal("host memory sample lost in heartbeat")
+	}
+	if received.CPUUtil == nil || *received.CPUUtil != 0 {
+		t.Fatal("explicit idle CPU sample lost in heartbeat")
 	}
 	if received.Allocated == nil || received.Allocated.MilliCPU != 4500 ||
 		received.Allocated.MemoryMB != 8192 || received.Allocated.MvmNum != 3 ||

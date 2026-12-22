@@ -67,7 +67,11 @@ func TestPreFilterExcludesMetricTimeoutNode(t *testing.T) {
 
 	original := getSchedulableNodesByInstanceType
 	getSchedulableNodesByInstanceType = func(n int, product string) node.NodeList {
-		return node.NodeList{fresh, staleMetric}
+		future := &node.Node{
+			InsID: "node-future", IP: "10.0.0.3", Healthy: true,
+			MetaDataUpdateAt: now, MetricUpdate: now.Add(time.Hour), MetricLocalUpdateAt: now,
+		}
+		return node.NodeList{fresh, staleMetric, future}
 	}
 	t.Cleanup(func() { getSchedulableNodesByInstanceType = original })
 

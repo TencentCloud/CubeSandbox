@@ -106,6 +106,16 @@ scheduler:
 - 给 `host.quota.creation_concurrent_num` 设明确上限，防止单节点被突发创建打满。
 - 控制面同步扩容（TKE 节点数、控制面副本数），别让 CubeMaster 或 cube-api 先成为瓶颈。
 
+## 宿主机 CPU 和内存准入
+
+Cubelet 通过相邻两次 /proc/stat 采样计算 CPU 忙碌百分比，根据 MemTotal 和 MemAvailable 的差值上报已用内存（MiB）。CPU 利用率达到或超过阈值时过滤节点。内存过滤器分别检查剩余配额和物理可用内存，后者须覆盖请求量与预留量之和。CubeOps 优先从宿主机信息中读取物理容量。
+
+声明 `host_metrics` 的节点需要为已启用的过滤器提供有效样本。首次 CPU 采样仅建立基线，节点可能要等到第二次上报分配量后才可接受调度。短暂缺报时沿用最近有效值，过期后过滤节点。可将 `scheduler.host_metric_update_timeout` 设为大于心跳和缓存刷新周期的时长，未设置或非正值时沿用 `metric_update_timeout`。建议超时时间覆盖几个心跳周期和缓存刷新延迟。
+
+回滚到旧版 Cubelet 后，较新的分配量上报会清除历史宿主机样本。单独上报磁盘用量不会改变采样能力。已声明支持采样的节点缺少物理内存总量时，内存过滤器会暂时排除该节点，直到取得有效总量。旧节点仍可使用原有容量值。
+
+采样时间比 CubeOps 的时钟超前 30 秒以上时，CubeOps 使用接收时间。CubeMaster 会拒绝超出这一容差的时间戳，直到收到有效上报。
+
 ## 调度流程
 
 一次创建请求进来后，CubeMaster 做四步：

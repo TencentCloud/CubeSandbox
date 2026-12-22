@@ -7,6 +7,7 @@ package filter
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/agiledragon/gomonkey/v2"
 
@@ -58,13 +59,20 @@ func TestCpuFilterIgnoreRedisAllocation(t *testing.T) {
 func TestCpuFilterRejectsHighUtilization(t *testing.T) {
 	patchSchedulerConf(t, config.SchedulerConf{NodeMaxCpuUtil: 80})
 
-	n := &node.Node{InsID: "n0", QuotaCpu: 3000, QuotaCpuUsage: 0, CpuUtil: 80}
-	got, err := NewCpuFilter().Select(filterCtx("1", "1Gi", node.NodeList{n}))
-	if err != nil {
-		t.Fatalf("Select returned error: %v", err)
-	}
-	if got.Len() != 0 {
-		t.Fatalf("node at NodeMaxCpuUtil should be rejected, got %v", got.String())
+	for _, tc := range []struct {
+		pct  float64
+		want int
+	}{
+		{79.9, 1}, {80, 0}, {96.25, 0}, {0, 1},
+	} {
+		n := &node.Node{InsID: "n0", QuotaCpu: 3000, CpuUtil: tc.pct}
+		got, err := NewCpuFilter().Select(filterCtx("1", "1Gi", node.NodeList{n}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Len() != tc.want {
+			t.Fatalf("CPU %v%%: got %d candidates, want %d", tc.pct, got.Len(), tc.want)
+		}
 	}
 }
 
@@ -87,5 +95,40 @@ func TestCpuFilterMissingSchedulerConf(t *testing.T) {
 
 	if _, err := NewCpuFilter().Select(filterCtx("1", "1Gi", node.NodeList{{InsID: "n0"}})); err == nil {
 		t.Fatal("expected error for missing scheduler config")
+	}
+}
+
+func TestHostSampleAdmission(t *testing.T) {
+	patchSchedulerConf(t, config.SchedulerConf{NodeMaxCpuUtil: 80, MetricUpdateTimeout: time.Hour, HostMetricUpdateTimeout: time.Minute, NodeMaxMemReservedInMB: 1024})
+	now := time.Now()
+	stale := now.Add(-2 * time.Minute)
+	var missing time.Time
+	for _, tc := range []struct {
+		name             string
+		required         bool
+		cpu, mem         time.Time
+		used             int64
+		wantCPU, wantMem int
+	}{
+		{"legacy", false, missing, missing, 0, 1, 1},
+		{"no samples", true, missing, missing, 0, 0, 0},
+		{"future cpu", true, now.Add(time.Hour), now, 0, 0, 1},
+		{"future memory", true, now, now.Add(time.Hour), 0, 1, 0},
+		{"cpu stale", true, stale, now, 0, 0, 1},
+		{"memory stale", true, now, stale, 0, 1, 0},
+		{"exact physical fit", true, now, now, 6144, 1, 1},
+		{"overcommit cannot cover physical shortfall", true, now, now, 6145, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := &node.Node{InsID: "host", QuotaCpu: 4000, QuotaMem: 16384, MemMBTotal: 8192, HostMetrics: tc.required, CpuUtilUpdate: tc.cpu, MemUsageUpdate: tc.mem, MemUsage: tc.used}
+			cpu, err := NewCpuFilter().Select(filterCtx("1", "1Gi", node.NodeList{n}))
+			if err != nil || cpu.Len() != tc.wantCPU {
+				t.Fatalf("cpu=%v err=%v", cpu, err)
+			}
+			mem, err := NewMemFilter().Select(filterCtx("1", "1Gi", node.NodeList{n}))
+			if err != nil || mem.Len() != tc.wantMem {
+				t.Fatalf("mem=%v err=%v", mem, err)
+			}
+		})
 	}
 }

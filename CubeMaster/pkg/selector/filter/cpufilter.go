@@ -42,6 +42,10 @@ func (l *cpuFilter) Select(selCtx *selctx.SelectorCtx) (node.NodeList, error) {
 	rejects := newRejectLog(selCtx)
 	cpuReqMilli := cpuq.MilliValue()
 	for i := range inList {
+		if at := inList[i].CpuUtilUpdate; sconf.HostMetricExpired(inList[i].HostMetrics, at) {
+			rejects.warnf("%v select:%v, missing or stale host cpu sample:%v", l.ID(), inList[i].ID(), at)
+			continue
+		}
 
 		quotaCpuFree := inList[i].QuotaCpu -
 			sconf.EffectiveAllocated(inList[i].QuotaCpuUsage)
