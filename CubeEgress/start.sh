@@ -81,9 +81,12 @@ configure_listen_ip() {
 }
 
 configure_admin_port() {
-    # Loopback admin API for Cubelet policy push. Default 9091 avoids
+    # Admin API (/admin/v1/) is loopback-only in nginx. /metrics shares this
+    # listener; Pod networking sets CUBE_EGRESS_ADMIN_LISTEN=0.0.0.0 so the
+    # node collector can scrape metrics at the Pod IP. Default 9091 avoids
     # colliding with CubeProxy plaintext gRPC on :9090 (all-in-one).
     local admin_port="${CUBE_EGRESS_ADMIN_PORT:-9091}"
+    local admin_listen="${CUBE_EGRESS_ADMIN_LISTEN:-127.0.0.1}"
 
     case "${admin_port}" in
         *[!0-9]*|"")
@@ -92,14 +95,15 @@ configure_admin_port() {
     esac
     (( 10#${admin_port} >= 1 && 10#${admin_port} <= 65535 )) \
         || fatal "CUBE_EGRESS_ADMIN_PORT out of range: ${admin_port}"
+    validate_ipv4_literal "${admin_listen}" "CUBE_EGRESS_ADMIN_LISTEN"
 
     [[ -f "${NGINX_CONF}" ]] || fatal "nginx config missing: ${NGINX_CONF}"
     sed -i -E \
-        -e "s/listen 127\\.0\\.0\\.1:[0-9]+;/listen 127.0.0.1:${admin_port};/" \
+        -e "s/^([[:space:]]*)listen [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+;/\1listen ${admin_listen}:${admin_port};/" \
         "${NGINX_CONF}"
-    grep -Fq "listen 127.0.0.1:${admin_port};" "${NGINX_CONF}" \
-        || fatal "failed to render admin listen port in ${NGINX_CONF}"
-    log "nginx admin listen: 127.0.0.1:${admin_port}"
+    grep -Fq "listen ${admin_listen}:${admin_port};" "${NGINX_CONF}" \
+        || fatal "failed to render admin listen address in ${NGINX_CONF}"
+    log "nginx admin listen: ${admin_listen}:${admin_port}"
 }
 
 # -------- 0. Must run as root --------
