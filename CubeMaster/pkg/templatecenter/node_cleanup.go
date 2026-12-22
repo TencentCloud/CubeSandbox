@@ -16,6 +16,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/hostcompat"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/restoreplace"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -468,6 +469,28 @@ func findSharedTemplateAnchor(templateID string, def *models.TemplateDefinition,
 			return nil
 		}
 	}
+	var compatOrigin *commitOriginCompat
+	if variantID == "" {
+		rawFacts := strings.TrimSpace(row.OriginHostFactsJSON)
+		if rawFacts == "" && def != nil {
+			rawFacts = strings.TrimSpace(def.OriginHostFactsJSON)
+		}
+		if rawFacts != "" {
+			originFacts := parseFrozenHostFacts(rawFacts)
+			if originFacts == nil {
+				return nil
+			}
+			originNodeID := ""
+			if def != nil {
+				originNodeID = strings.TrimSpace(def.OriginNodeID)
+			}
+			originMT := strings.TrimSpace(row.OriginMachineType)
+			if originMT == "" && originNodeID != "" && originNodeID != deletedNodeID {
+				originMT = nodemeta.NodeMachineType(originNodeID, "")
+			}
+			compatOrigin = &commitOriginCompat{nodeID: originNodeID, facts: originFacts, machineType: originMT}
+		}
+	}
 	var best *node.Node
 	bestRank := 0
 	for _, candidate := range nodes {
@@ -495,8 +518,16 @@ func findSharedTemplateAnchor(templateID string, def *models.TemplateDefinition,
 				}
 				sameKernel = true
 			}
-		} else if instanceType != "" && candidate.InstanceType != "" && candidate.InstanceType != instanceType {
-			continue
+		} else {
+			if instanceType != "" && candidate.InstanceType != "" && candidate.InstanceType != instanceType {
+				continue
+			}
+			if compatOrigin != nil {
+				if compatOrigin.checkNode(candidate) != nil {
+					continue
+				}
+				sameKernel = strings.TrimSpace(candidate.HostFacts.HostKernelRelease) == strings.TrimSpace(compatOrigin.facts.HostKernelRelease)
+			}
 		}
 		rank := 1
 		if candidate.SchedulingAllowed() {

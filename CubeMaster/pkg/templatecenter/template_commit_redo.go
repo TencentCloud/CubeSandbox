@@ -80,8 +80,8 @@ func selectCommitRedoSourceReplica(
 	healthy []*node.Node,
 	avoidScope []string,
 ) (*node.Node, ReplicaStatus, error) {
-	originFacts := parseFrozenHostFacts(def.OriginHostFactsJSON)
-	originNodeID := strings.TrimSpace(def.OriginNodeID)
+	origin := resolveCommitOriginCompat(def, replicas, healthy)
+	originNodeID := origin.nodeID
 
 	healthyByID := make(map[string]*node.Node, len(healthy))
 	healthyByIP := make(map[string]*node.Node, len(healthy))
@@ -96,7 +96,6 @@ func selectCommitRedoSourceReplica(
 			healthyByIP[ip] = n
 		}
 	}
-	originMachineType := resolveOriginMachineTypeForCommit(originNodeID, "", healthy)
 
 	avoid := make(map[string]struct{}, len(avoidScope))
 	for _, item := range avoidScope {
@@ -122,7 +121,7 @@ func selectCommitRedoSourceReplica(
 		if n == nil {
 			continue
 		}
-		if err := commitNodeCompatibilityError(originFacts, originMachineType, n); err != nil {
+		if err := origin.checkNode(n); err != nil {
 			continue
 		}
 		score := 0
@@ -263,11 +262,17 @@ func resolveCommitRedoPlan(
 		return srcNode, srcReplica, nil, nil, nil
 	}
 
-	originMachineType := resolveOriginMachineTypeForCommit(def.OriginNodeID, srcNode.HostIP(), healthy)
+	origin := resolveCommitOriginCompat(def, replicas, healthy)
 	compatibleTargets, incompatible = partitionCommitTargetNodes(
-		srcNode.ID(), srcNode.HostIP(), def.OriginHostFactsJSON, originMachineType, candidates,
+		srcNode.ID(), srcNode.HostIP(), origin, candidates,
 	)
 	if len(compatibleTargets) == 0 {
+		if !explicitNodes && req.FailedOnly {
+			if def.Status == StatusReady {
+				return nil, ReplicaStatus{}, nil, nil, ErrNoFailedTemplateReplicas
+			}
+			return srcNode, srcReplica, nil, incompatible, nil
+		}
 		if len(incompatible) > 0 {
 			return nil, ReplicaStatus{}, nil, nil, incompatible[0].err
 		}
@@ -293,7 +298,7 @@ func buildCommitRedoSubmissionPlan(
 	if err != nil {
 		return nil, err
 	}
-	_, _, compatibleTargets, incompatible, err := resolveCommitRedoPlan(ctx, definition, normalized, replicas)
+	_, _, compatibleTargets, _, err := resolveCommitRedoPlan(ctx, definition, normalized, replicas)
 	if err != nil {
 		return nil, err
 	}
@@ -302,12 +307,7 @@ func buildCommitRedoSubmissionPlan(
 	if err != nil {
 		return nil, err
 	}
-	scopeNodes := make([]*node.Node, 0, len(compatibleTargets)+len(incompatible))
-	scopeNodes = append(scopeNodes, compatibleTargets...)
-	for _, item := range incompatible {
-		scopeNodes = append(scopeNodes, item.node)
-	}
-	targetScope := distributionScopeFromTargets(scopeNodes)
+	targetScope := distributionScopeFromTargets(compatibleTargets)
 	sourceReq := &types.CreateTemplateFromImageReq{
 		TemplateID:        normalized.TemplateID,
 		InstanceType:      strings.TrimSpace(definition.InstanceType),
@@ -376,6 +376,8 @@ func runRedoCommitTemplateJob(ctx context.Context, jobID string, req *types.Redo
 		failRedoTemplateImageJob(ctx, jobID, JobPhaseDistributing, fmt.Sprintf("list template replicas fail: %v", err))
 		return
 	}
+	healthy := healthyTemplateNodes(def.InstanceType)
+	origin := resolveCommitOriginCompat(def, existingReplicas, healthy)
 	srcNode, _, compatibleTargets, _, err := resolveCommitRedoPlan(ctx, def, req, existingReplicas)
 	if err != nil {
 		failRedoTemplateImageJob(ctx, jobID, JobPhaseDistributing, err.Error())
@@ -405,9 +407,12 @@ func runRedoCommitTemplateJob(ctx context.Context, jobID string, req *types.Redo
 	// Recompute template status across all healthy nodes within the
 	// template's stored DistributionScope so partial redo (--node) cannot
 	// falsely converge to READY while other nodes still lack the base artifact.
-	allHealthy := filterCommitHealthyNodesByScope(healthyTemplateNodes(def.InstanceType), templateStoredDistributionScope(def))
-	originMachineType := resolveOriginMachineTypeForCommit(def.OriginNodeID, srcNode.HostIP(), allHealthy)
-	allCompat, allIncompat := partitionCommitTargetNodes(srcNode.ID(), srcNode.HostIP(), def.OriginHostFactsJSON, originMachineType, allHealthy)
+	allHealthy := filterCommitHealthyNodesByScope(healthy, templateStoredDistributionScope(def))
+	allCompat, allIncompat := partitionCommitTargetNodes(srcNode.ID(), srcNode.HostIP(), origin, allHealthy)
+	if len(allIncompat) > 0 {
+		logger.Infof("committed template %s: skipping %d incompatible node(s) for warm snapshot restore; first=%v",
+			req.TemplateID, len(allIncompat), allIncompat[0].err)
+	}
 
 	allCompatByID := make(map[string]struct{}, len(allCompat))
 	for _, n := range allCompat {
@@ -432,14 +437,14 @@ func runRedoCommitTemplateJob(ctx context.Context, jobID string, req *types.Redo
 		}
 	}
 
-	expectedNodes := int32(1 + len(allCompat) + len(allIncompat))
-	failedNodes := int32(len(allIncompat) + len(allBaseFailed))
+	expectedNodes := int32(1 + len(allCompat))
+	failedNodes := int32(len(allBaseFailed))
 	readyNodes := max(expectedNodes-failedNodes, 0)
 	templateStatus := StatusReady
 	lastError := ""
 	if failedNodes > 0 {
 		templateStatus = StatusPartiallyReady
-		lastError = firstCommitNodeError(allIncompat, allCompat, allBaseFailed)
+		lastError = firstCommitNodeError(allCompat, allBaseFailed)
 	}
 	if err := UpdateDefinitionStatus(ctx, req.TemplateID, templateStatus, lastError); err != nil {
 		failRedoTemplateImageJob(ctx, jobID, JobPhaseRegistering, fmt.Sprintf("update template status fail: %v", err))
@@ -462,7 +467,7 @@ func runRedoCommitTemplateJob(ctx context.Context, jobID string, req *types.Redo
 	finalPhase := JobPhaseReady
 	errorMessage := lastError
 	if errorMessage == "" && len(baseFailed) > 0 {
-		errorMessage = firstCommitNodeError(nil, compatibleTargets, baseFailed)
+		errorMessage = firstCommitNodeError(compatibleTargets, baseFailed)
 	}
 	if len(compatibleTargets) > 0 && len(baseFailed) == len(compatibleTargets) {
 		finalStatus = JobStatusFailed

@@ -334,6 +334,7 @@ func TestRunRedoCommitTemplateJobCubestorConvergesReady(t *testing.T) {
 
 	nodeA := makeCommitTestNode("node-a", "10.0.0.1", "sha256:cpu1", "6.6.69", "")
 	nodeB := makeCommitTestNode("node-b", "10.0.0.2", "sha256:cpu1", "6.6.69", "")
+	nodeIncompat := makeCommitTestNode("node-x", "10.0.0.9", "sha256:cpu-other", "6.6.69", "")
 	factsJSON := commitTestOriginFactsJSON(t, "sha256:cpu1", "6.6.69")
 
 	def := &models.TemplateDefinition{
@@ -375,7 +376,7 @@ func TestRunRedoCommitTemplateJobCubestorConvergesReady(t *testing.T) {
 		}, nil
 	})
 	patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
-		return node.NodeList{nodeA, nodeB}
+		return node.NodeList{nodeA, nodeB, nodeIncompat}
 	})
 	patches.ApplyFunc(cubelet.GetCubeletAddr, func(ip string) string { return ip })
 	patches.ApplyFunc(cubelet.SnapshotStatus, func(context.Context, string, *snapshotv1.StatusRequest) (*snapshotv1.StatusResponse, error) {
@@ -546,6 +547,7 @@ func TestBuildCommitRedoSubmissionPlan(t *testing.T) {
 	})
 
 	t.Run("cubestor_skips_destructive_in_use_check", func(t *testing.T) {
+		nodeIncompat := makeCommitTestNode("node-x", "10.0.0.9", "sha256:cpu-other", "6.6.69", "")
 		patches := gomonkey.NewPatches()
 		defer patches.Reset()
 		patches.ApplyFunc(ListReplicas, func(context.Context, string) ([]models.TemplateReplica, error) {
@@ -554,7 +556,7 @@ func TestBuildCommitRedoSubmissionPlan(t *testing.T) {
 			}, nil
 		})
 		patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
-			return node.NodeList{nodeA, nodeB}
+			return node.NodeList{nodeA, nodeB, nodeIncompat}
 		})
 		def := &models.TemplateDefinition{
 			TemplateID:          "tpl-commit-plan",
@@ -577,6 +579,9 @@ func TestBuildCommitRedoSubmissionPlan(t *testing.T) {
 		}
 		if !plan.skipInUseCheck {
 			t.Fatal("shared-remote commit redo must skip destructive in-use check")
+		}
+		if got := distributionScopeFromTargets(plan.targetNodes); strings.Join(got, ",") != "node-b" {
+			t.Fatalf("target nodes = %v, want [node-b]", got)
 		}
 	})
 }
@@ -895,5 +900,348 @@ func TestBuildRedoSubmissionPlanRejectsLegacyCommitTemplate(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "legacy committed template") || !strings.Contains(err.Error(), "re-commit") {
 		t.Fatalf("err = %v, want legacy committed template re-commit error", err)
+	}
+}
+
+func TestCommitRedoUsesFrozenOriginMachineType(t *testing.T) {
+	origTimeout, origStep, origPoll := cubestorCommitPublishTimeout, cubestorCommitPublishWaitStep, cubestorCommitPublishPollInterval
+	cubestorCommitPublishTimeout, cubestorCommitPublishWaitStep, cubestorCommitPublishPollInterval = time.Second, 20*time.Millisecond, 5*time.Millisecond
+	t.Cleanup(func() {
+		cubestorCommitPublishTimeout, cubestorCommitPublishWaitStep, cubestorCommitPublishPollInterval = origTimeout, origStep, origPoll
+	})
+
+	factsJSON := commitTestOriginFactsJSON(t, "sha256:cpu1", "6.6.69")
+	nodeB := makeCommitTestNode("node-b", "10.0.0.2", "sha256:cpu1", "6.6.70", "")
+	nodeB.NodeLabels = map[string]string{constants.LabelMachineType: "sa5"}
+	nodeC := makeCommitTestNode("node-c", "10.0.0.3", "sha256:cpu1", "6.6.71", "")
+	nodeC.NodeLabels = map[string]string{constants.LabelMachineType: "sa5"}
+	nodeX := makeCommitTestNode("node-x", "10.0.0.9", "sha256:cpu1", "6.6.71", "")
+	nodeX.NodeLabels = map[string]string{constants.LabelMachineType: "sa6"}
+	def := &models.TemplateDefinition{
+		TemplateID:          "tpl-commit-frozen-mt",
+		InstanceType:        cubeboxv1.InstanceType_cubebox.String(),
+		StorageBackend:      constants.SnapshotBackendCubestor,
+		Status:              StatusReady,
+		OriginSandboxID:     "sb-1",
+		OriginNodeID:        "node-a",
+		OriginHostFactsJSON: factsJSON,
+	}
+	replicas := []models.TemplateReplica{
+		{
+			TemplateID:          def.TemplateID,
+			NodeID:              "node-b",
+			NodeIP:              "10.0.0.2",
+			Status:              ReplicaStatusReady,
+			OriginHostFactsJSON: factsJSON,
+			OriginMachineType:   "sa5",
+		},
+	}
+
+	t.Run("plan_uses_frozen_replica_metadata", func(t *testing.T) {
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
+			return node.NodeList{nodeB, nodeC, nodeX}
+		})
+		src, _, compat, incompat, err := resolveCommitRedoPlan(context.Background(), def, &sandboxtypes.RedoTemplateFromImageReq{
+			TemplateID: def.TemplateID,
+		}, replicas)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if src.ID() != "node-b" {
+			t.Fatalf("src = %s, want node-b", src.ID())
+		}
+		if got := distributionScopeFromTargets(compat); strings.Join(got, ",") != "node-c" {
+			t.Fatalf("compatible targets = %v, want [node-c]", got)
+		}
+		if len(incompat) != 1 || incompat[0].node.ID() != "node-x" {
+			t.Fatalf("incompatible = %+v, want only node-x", incompat)
+		}
+	})
+
+	t.Run("unbound_live_source_label_does_not_override_frozen_machine_type", func(t *testing.T) {
+		localcache.ResetNodeCacheForTest()
+		srcNode := makeCommitTestNode("node-b", "10.0.0.2", "sha256:cpu1", "6.6.69", "")
+		srcNode.NodeLabels = map[string]string{constants.LabelMachineType: ""}
+		unboundDef := *def
+		unboundDef.OriginNodeID = srcNode.ID()
+		unboundReplicas := []models.TemplateReplica{
+			{
+				TemplateID:          unboundDef.TemplateID,
+				NodeID:              srcNode.ID(),
+				NodeIP:              srcNode.HostIP(),
+				Status:              ReplicaStatusReady,
+				OriginHostFactsJSON: factsJSON,
+				OriginMachineType:   "sa5",
+			},
+		}
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
+			return node.NodeList{srcNode, nodeC, nodeX}
+		})
+		healthy := node.NodeList{srcNode, nodeC, nodeX}
+		src, _, err := selectCommitRedoSourceReplica(&unboundDef, unboundReplicas, healthy, nil)
+		if err != nil || src.ID() != srcNode.ID() {
+			t.Fatalf("selected src = %v err=%v, want %s", src, err, srcNode.ID())
+		}
+		gotSrc, _, compat, incompat, err := resolveCommitRedoPlan(context.Background(), &unboundDef, &sandboxtypes.RedoTemplateFromImageReq{
+			TemplateID: unboundDef.TemplateID,
+		}, unboundReplicas)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if gotSrc.ID() != srcNode.ID() {
+			t.Fatalf("plan src = %s, want %s", gotSrc.ID(), srcNode.ID())
+		}
+		if got := distributionScopeFromTargets(compat); strings.Join(got, ",") != "node-c" {
+			t.Fatalf("compatible targets = %v, want [node-c]", got)
+		}
+		if len(incompat) != 1 || incompat[0].node.ID() != "node-x" {
+			t.Fatalf("incompatible = %+v, want only node-x", incompat)
+		}
+	})
+
+	t.Run("job_consumes_frozen_metadata", func(t *testing.T) {
+		_, storedReq := newCommitFixtureRequests()
+		storedReq.Backend = constants.SnapshotBackendCubestor
+		writes := &jobWriteLog{}
+		var (
+			updatedStatus string
+			preCached     []string
+		)
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patches.ApplyFunc(transitionTemplateImageJob, func(_ context.Context, _ string, status string, fields map[string]any) (bool, error) {
+			f := make(map[string]any, len(fields)+1)
+			for k, v := range fields {
+				f[k] = v
+			}
+			f["status"] = status
+			writes.record(f)
+			return true, nil
+		})
+		patches.ApplyFunc(GetTemplateRequest, func(context.Context, string) (*sandboxtypes.CreateCubeSandboxReq, error) {
+			return storedReq, nil
+		})
+		patches.ApplyFunc(ListReplicas, func(context.Context, string) ([]models.TemplateReplica, error) {
+			return replicas, nil
+		})
+		patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
+			return node.NodeList{nodeB, nodeC, nodeX}
+		})
+		patches.ApplyFunc(cubelet.GetCubeletAddr, func(ip string) string { return ip })
+		patches.ApplyFunc(cubelet.SnapshotStatus, func(context.Context, string, *snapshotv1.StatusRequest) (*snapshotv1.StatusResponse, error) {
+			return &snapshotv1.StatusResponse{State: constants.RemoteStatusReady, RemoteReady: true}, nil
+		})
+		patches.ApplyFunc(ensureCommitBaseArtifactOnNodes, func(_ context.Context, _ *sandboxtypes.CreateCubeSandboxReq, _ string, _ string, targets []*node.Node) map[string]error {
+			preCached = distributionScopeFromTargets(targets)
+			return nil
+		})
+		patches.ApplyFunc(UpdateDefinitionStatus, func(_ context.Context, _ string, status string, _ string) error {
+			updatedStatus = status
+			return nil
+		})
+		patches.ApplyFunc(invalidateTemplateCaches, func(string) {})
+		patches.ApplyFunc(setTemplateLocalityCache, func(string, []ReplicaStatus) {})
+		patches.ApplyFunc(localcache.RegisterTemplateReplica, func(string, string, int64) {})
+		patches.ApplyFunc(GetTemplateInfo, func(context.Context, string) (*TemplateInfo, error) {
+			return &TemplateInfo{TemplateID: def.TemplateID, Status: updatedStatus}, nil
+		})
+
+		runRedoCommitTemplateJob(context.Background(), "job-commit-frozen-mt", &sandboxtypes.RedoTemplateFromImageReq{
+			TemplateID: def.TemplateID,
+		}, def)
+
+		if got := writes.finalStatus(); got != JobStatusReady {
+			t.Fatalf("job status = %q, want %q (err=%q)", got, JobStatusReady, writes.finalErrorMessage())
+		}
+		if updatedStatus != StatusReady {
+			t.Fatalf("updatedStatus = %q, want %q", updatedStatus, StatusReady)
+		}
+		if strings.Join(preCached, ",") != "node-c" {
+			t.Fatalf("preCached = %v, want [node-c]", preCached)
+		}
+	})
+}
+
+func TestCommitRedoFailedOnlyMixedCPU(t *testing.T) {
+	origTimeout, origStep, origPoll := cubestorCommitPublishTimeout, cubestorCommitPublishWaitStep, cubestorCommitPublishPollInterval
+	cubestorCommitPublishTimeout, cubestorCommitPublishWaitStep, cubestorCommitPublishPollInterval = time.Second, 20*time.Millisecond, 5*time.Millisecond
+	t.Cleanup(func() {
+		cubestorCommitPublishTimeout, cubestorCommitPublishWaitStep, cubestorCommitPublishPollInterval = origTimeout, origStep, origPoll
+	})
+
+	nodeA := makeCommitTestNode("node-a", "10.0.0.1", "sha256:cpu1", "6.6.69", "")
+	nodeX := makeCommitTestNode("node-x", "10.0.0.9", "sha256:cpu-other", "6.6.69", "")
+	factsJSON := commitTestOriginFactsJSON(t, "sha256:cpu1", "6.6.69")
+	artifactReqJSON, err := json.Marshal(&sandboxtypes.CreateCubeSandboxReq{
+		Annotations: map[string]string{constants.CubeAnnotationRootfsArtifactID: "art-1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedImageReqJSON, err := json.Marshal(&sandboxtypes.CreateCubeSandboxReq{
+		Containers: []*sandboxtypes.Container{
+			{
+				Name: "app",
+				Image: &sandboxtypes.ImageSpec{
+					Image:       "rfs-art-1",
+					Annotations: map[string]string{constants.CubeAnnotationRootfsImageVolume: "img-art-1"},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	replicas := []models.TemplateReplica{
+		{TemplateID: "tpl-commit-mixed", NodeID: "node-a", NodeIP: "10.0.0.1", Status: ReplicaStatusReady},
+	}
+
+	t.Run("ready_jfs_failed_only_returns_no_failed_replicas", func(t *testing.T) {
+		def := &models.TemplateDefinition{
+			TemplateID:          "tpl-commit-mixed-ready",
+			InstanceType:        cubeboxv1.InstanceType_cubebox.String(),
+			StorageBackend:      constants.SnapshotBackendJFS,
+			Status:              StatusReady,
+			OriginSandboxID:     "sb-1",
+			OriginNodeID:        "node-a",
+			OriginHostFactsJSON: factsJSON,
+			RequestJSON:         string(artifactReqJSON),
+		}
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patches.ApplyFunc(isReady, func() bool { return true })
+		patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
+			return node.NodeList{nodeA, nodeX}
+		})
+		patches.ApplyFunc(listArtifactNodePlacements, func(context.Context, string) ([]models.ArtifactNodePlacement, error) {
+			return nil, nil
+		})
+		_, _, _, _, err := resolveCommitRedoPlan(context.Background(), def, &sandboxtypes.RedoTemplateFromImageReq{
+			TemplateID: def.TemplateID,
+			FailedOnly: true,
+		}, replicas)
+		if !errors.Is(err, ErrNoFailedTemplateReplicas) {
+			t.Fatalf("err = %v, want ErrNoFailedTemplateReplicas", err)
+		}
+	})
+
+	t.Run("explicit_incompatible_node_still_rejected", func(t *testing.T) {
+		def := &models.TemplateDefinition{
+			TemplateID:          "tpl-commit-mixed-explicit",
+			InstanceType:        cubeboxv1.InstanceType_cubebox.String(),
+			StorageBackend:      constants.SnapshotBackendJFS,
+			Status:              StatusReady,
+			OriginSandboxID:     "sb-1",
+			OriginNodeID:        "node-a",
+			OriginHostFactsJSON: factsJSON,
+			RequestJSON:         string(artifactReqJSON),
+		}
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patches.ApplyFunc(isReady, func() bool { return true })
+		patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
+			return node.NodeList{nodeA, nodeX}
+		})
+		patches.ApplyFunc(listArtifactNodePlacements, func(context.Context, string) ([]models.ArtifactNodePlacement, error) {
+			return nil, nil
+		})
+		_, _, _, _, err := resolveCommitRedoPlan(context.Background(), def, &sandboxtypes.RedoTemplateFromImageReq{
+			TemplateID:        def.TemplateID,
+			FailedOnly:        true,
+			DistributionScope: []string{"node-x"},
+		}, replicas)
+		if err == nil || !strings.Contains(err.Error(), "incompatible for warm snapshot restore") {
+			t.Fatalf("err = %v, want explicit incompatible node error", err)
+		}
+		if errors.Is(err, ErrNoFailedTemplateReplicas) {
+			t.Fatalf("explicit incompatible node must not collapse to ErrNoFailedTemplateReplicas")
+		}
+	})
+
+	for _, tc := range []struct {
+		name    string
+		backend string
+		reqJSON []byte
+	}{
+		{name: "cubestor_shared_image", backend: constants.SnapshotBackendCubestor, reqJSON: sharedImageReqJSON},
+		{name: "jfs_artifact", backend: constants.SnapshotBackendJFS, reqJSON: artifactReqJSON},
+	} {
+		t.Run("legacy_partially_ready_"+tc.name+"_converges_ready", func(t *testing.T) {
+			def := &models.TemplateDefinition{
+				TemplateID:          "tpl-commit-legacy-" + tc.name,
+				InstanceType:        cubeboxv1.InstanceType_cubebox.String(),
+				StorageBackend:      tc.backend,
+				Status:              StatusPartiallyReady,
+				OriginSandboxID:     "sb-1",
+				OriginNodeID:        "node-a",
+				OriginHostFactsJSON: factsJSON,
+				RequestJSON:         string(tc.reqJSON),
+			}
+			localReplicas := []models.TemplateReplica{
+				{TemplateID: def.TemplateID, NodeID: "node-a", NodeIP: "10.0.0.1", Status: ReplicaStatusReady},
+			}
+			_, storedReq := newCommitFixtureRequests()
+			storedReq.Backend = tc.backend
+			writes := &jobWriteLog{}
+			var updatedStatus, updatedLastError string
+			patches := gomonkey.NewPatches()
+			defer patches.Reset()
+			patches.ApplyFunc(isReady, func() bool { return true })
+			patches.ApplyFunc(listArtifactNodePlacements, func(context.Context, string) ([]models.ArtifactNodePlacement, error) {
+				return nil, nil
+			})
+			patches.ApplyFunc(transitionTemplateImageJob, func(_ context.Context, _ string, status string, fields map[string]any) (bool, error) {
+				f := make(map[string]any, len(fields)+1)
+				for k, v := range fields {
+					f[k] = v
+				}
+				f["status"] = status
+				writes.record(f)
+				return true, nil
+			})
+			patches.ApplyFunc(GetTemplateRequest, func(context.Context, string) (*sandboxtypes.CreateCubeSandboxReq, error) {
+				return storedReq, nil
+			})
+			patches.ApplyFunc(ListReplicas, func(context.Context, string) ([]models.TemplateReplica, error) {
+				return localReplicas, nil
+			})
+			patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
+				return node.NodeList{nodeA, nodeX}
+			})
+			patches.ApplyFunc(cubelet.GetCubeletAddr, func(ip string) string { return ip })
+			patches.ApplyFunc(cubelet.SnapshotStatus, func(context.Context, string, *snapshotv1.StatusRequest) (*snapshotv1.StatusResponse, error) {
+				return &snapshotv1.StatusResponse{State: constants.RemoteStatusReady, RemoteReady: true}, nil
+			})
+			patches.ApplyFunc(ensureCommitBaseArtifactOnNodes, func(context.Context, *sandboxtypes.CreateCubeSandboxReq, string, string, []*node.Node) map[string]error {
+				return nil
+			})
+			patches.ApplyFunc(UpdateDefinitionStatus, func(_ context.Context, _ string, status string, lastErr string) error {
+				updatedStatus = status
+				updatedLastError = lastErr
+				return nil
+			})
+			patches.ApplyFunc(invalidateTemplateCaches, func(string) {})
+			patches.ApplyFunc(setTemplateLocalityCache, func(string, []ReplicaStatus) {})
+			patches.ApplyFunc(localcache.RegisterTemplateReplica, func(string, string, int64) {})
+			patches.ApplyFunc(GetTemplateInfo, func(context.Context, string) (*TemplateInfo, error) {
+				return &TemplateInfo{TemplateID: def.TemplateID, Status: updatedStatus}, nil
+			})
+
+			runRedoCommitTemplateJob(context.Background(), "job-commit-legacy-"+tc.name, &sandboxtypes.RedoTemplateFromImageReq{
+				TemplateID: def.TemplateID,
+				FailedOnly: true,
+			}, def)
+
+			if got := writes.finalStatus(); got != JobStatusReady {
+				t.Fatalf("job status = %q, want %q (err=%q)", got, JobStatusReady, writes.finalErrorMessage())
+			}
+			if updatedStatus != StatusReady || updatedLastError != "" {
+				t.Fatalf("template status = %q lastErr=%q, want READY with empty error", updatedStatus, updatedLastError)
+			}
+		})
 	}
 }

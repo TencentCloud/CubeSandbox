@@ -184,7 +184,10 @@ func templateVariantPackages(ctx context.Context, src, id, target string, prefer
 			if !ok {
 				return nil, fmt.Errorf("%w: incomplete host facts for %s", ErrConvertNoCompatibleNode, r.NodeID)
 			}
-			mt := nodemeta.NodeMachineType(r.NodeID, r.NodeIP)
+			mt := strings.TrimSpace(r.OriginMachineType)
+			if mt == "" {
+				mt = nodemeta.NodeMachineType(r.NodeID, r.NodeIP)
+			}
 			groupKey, ok := compatibilityGroup(facts, mt)
 			if !ok {
 				return nil, fmt.Errorf("%w: incomplete host facts for %s", ErrConvertNoCompatibleNode, r.NodeID)
