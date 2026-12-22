@@ -33,11 +33,22 @@ that cannot rely on wildcard DNS (`*.cube.app`) or TLS on CubeProxy.
                                envd in sandbox (:49983)
 ```
 
+The ready-channel wait proves that CubeProxy routed the transport. Set
+`GRPC_VERIFY_RPC=1` to additionally call `process.Process/List` on envd
+through the ingress. That step is opt-in on purpose: the default envd in
+standard template images only answers HTTP/1.1 and is not reachable through
+`:9090`, so the round trip only succeeds on templates built with the opt-in
+Rust envd (`cube-envd`), which serves gRPC over h2c (see
+`cube-envd/README.md`).
+
 ## Prerequisites
 
 - A running Cube Sandbox deployment with CubeProxy gRPC ingress enabled
 - Python 3.8+
-- A template that exposes envd on port `49983` (standard Cube templates)
+- A template that exposes envd on port `49983`
+- For `GRPC_VERIFY_RPC=1`: a template built with the opt-in Rust envd
+  (`cube-envd`), whose gRPC endpoints speak h2c (standard template images
+  ship an HTTP/1.1-only envd and cannot serve this check)
 
 ```bash
 pip install -r requirements.txt
@@ -55,6 +66,7 @@ python grpc_plaintext.py
 | `CUBE_PROXY_NODE_IP` | yes | — | CubeProxy IP (no DNS needed) |
 | `CUBE_PROXY_GRPC_PORT` | no | `9090` | Plaintext gRPC listen port |
 | `ENVD_PORT` | no | `49983` | Sandbox service port in `:authority` |
+| `GRPC_VERIFY_RPC` | no | unset | Also make a real `process.Process/List` round trip to envd (needs a template with the opt-in Rust envd) |
 
 ## Restricted sandboxes
 

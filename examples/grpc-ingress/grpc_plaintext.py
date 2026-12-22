@@ -13,6 +13,12 @@
 #     cp .env.example .env   # fill in values
 #     pip install -r requirements.txt
 #     python grpc_plaintext.py
+#
+# Optional: GRPC_VERIFY_RPC=1 also makes a real envd RPC round trip after
+# the channel is ready. It only succeeds on templates built with the opt-in
+# Rust envd (cube-envd), which serves gRPC over h2c; the default envd in
+# standard template images only answers HTTP/1.1 and is not reachable
+# through the gRPC ingress.
 
 import os
 import sys
@@ -49,6 +55,33 @@ def main() -> None:
         try:
             grpc.channel_ready_future(channel).result(timeout=15)
             print("gRPC channel is READY (CubeProxy routed the connection)")
+
+            # A ready channel only proves transport connectivity. Optionally
+            # make a real envd RPC round trip with GRPC_VERIFY_RPC=1: it is
+            # opt-in because the default envd in standard template images only
+            # answers HTTP/1.1 and is not reachable through the gRPC ingress,
+            # so this step only succeeds on templates built with the Rust envd
+            # (cube-envd), which serves gRPC over h2c. Runs inside this try so
+            # the channel is still open; sys.exit below raises SystemExit,
+            # which the except clauses here cannot swallow, and the finally
+            # still closes the channel on every path.
+            if os.environ.get("GRPC_VERIFY_RPC", "") == "1":
+                list_rpc = channel.unary_unary(
+                    "/process.Process/List",
+                    request_serializer=lambda message: message,
+                    response_deserializer=lambda message: message,
+                )
+                try:
+                    list_rpc(b"", timeout=30)
+                    print("envd RPC round trip OK (process.Process/List returned grpc-status 0)")
+                except grpc.RpcError as exc:
+                    sys.exit(
+                        "envd RPC failed through the gRPC ingress: "
+                        f"{exc.code().name} {exc.details()} (the default envd in "
+                        "standard template images only answers HTTP/1.1; use the "
+                        "HTTP ingress for envd, or build the template with the "
+                        "opt-in Rust envd (cube-envd), which serves gRPC over HTTP/2)"
+                    )
         except grpc.FutureTimeoutError:
             sys.exit(
                 f"timed out connecting to {target} "
