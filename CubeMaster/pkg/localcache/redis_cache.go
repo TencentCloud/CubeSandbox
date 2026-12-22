@@ -187,21 +187,8 @@ func sandboxProxyTTLSec() int {
 	return 0
 }
 
-// getNodeMetricWithFallback reads a node metric following the migration read
-// order (new key first, legacy bare-id fallback during the dual phase).
-func (l *local) getNodeMetricWithFallback(ctx context.Context, nodeID string) (*node.Node, bool, error) {
-	var lastErr error
-	for _, key := range rediskey.ReadKeysWithFallback(rediskey.NodeMetric(nodeID), rediskey.LegacyNodeMetric(nodeID)) {
-		n, found, err := l.getNodeMetricFromRedis(ctx, key)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if found {
-			return n, true, nil
-		}
-	}
-	return nil, false, lastErr
+var redisBatchHGetAllFn = func(keys []string) ([]wrapredis.BatchHashResult, error) {
+	return wrapredis.GetRedis().BatchHGetAll(keys)
 }
 
 // UpdateNodeMetricInProcess pushes a metric directly into the receiving
@@ -251,18 +238,7 @@ func UpdateNodeMetricInProcess(m *NodeMetric) error {
 }
 
 func (l *local) loadMetricFromRedis() error {
-	elems := l.cache.Items()
-	for k := range elems {
-		if tmpNode, found, err := l.getNodeMetricWithFallback(context.Background(), k); found && err == nil {
-			if err := l.updateNodeMetric(tmpNode); err != nil {
-
-				CubeLog.WithContext(context.Background()).Warnf("updateMetric fail:%v", err)
-			}
-		} else if err != nil {
-			return err
-		}
-	}
-	return nil
+	return l.syncMetricsFromRedis(context.Background(), true)
 }
 
 func (l *local) loopUpdateMetric(ctx context.Context) {
@@ -285,15 +261,7 @@ func (l *local) loopUpdateMetric(ctx context.Context) {
 				// create an unbounded valueCtx chain (one layer per metric tick),
 				// making every later ctx.Value/Done lookup increasingly expensive.
 				metricCtx := context.WithValue(ctx, CubeLog.KeyRequestID, uuid.New().String())
-				elems := l.cache.Items()
-				for k := range elems {
-					if tmpNode, found, err := l.getNodeMetricWithFallback(metricCtx, k); found && err == nil {
-						if err := l.updateNodeMetric(tmpNode); err != nil {
-
-							CubeLog.WithContext(context.Background()).Fatalf("updateMetric fail:%v", err)
-						}
-					}
-				}
+				_ = l.syncMetricsFromRedis(metricCtx, false)
 			}, func(panicError interface{}) {
 				checkDeadline = time.Now().Add(config.GetConfig().Common.SyncMetricDataInterval)
 				CubeLog.WithContext(context.Background()).Fatalf("loopUpdateMetric panic:%v", panicError)
@@ -304,21 +272,115 @@ func (l *local) loopUpdateMetric(ctx context.Context) {
 	}
 }
 
-func (l *local) getNodeMetricFromRedis(ctx context.Context, key string) (*node.Node, bool, error) {
-	values, err := redis.Values(wrapredis.GetRedis().Do("HGETALL", key))
-	if err != nil {
-		CubeLog.WithContext(ctx).Fatalf("getNodeMetricFromRedis %s err:%s", key, err)
-		return nil, false, err
+// syncMetricsFromRedis refreshes metrics for all cached nodes using two
+// pipelined batch phases:
+//  1. Batch-fetch primary keys (rediskey.NodeMetric) for every cached node.
+//  2. Batch-fetch legacy fallback keys (rediskey.LegacyNodeMetric) only for
+//     nodes whose primary key returned an empty reply.
+//
+// When failFast is true (loadMetricFromRedis), Redis or decode errors are
+// returned to the caller. When failFast is false (loopUpdateMetric), errors
+// are logged without stopping updates for healthy nodes.
+func (l *local) syncMetricsFromRedis(ctx context.Context, failFast bool) error {
+	elems := l.cache.Items()
+	if len(elems) == 0 {
+		return nil
 	}
-	if len(values) == 0 {
-		CubeLog.WithContext(ctx).Warnf("redis hgetall empty, key: %s", key)
-		return nil, false, nil
+	nodeIDs := make([]string, 0, len(elems))
+	primaryKeys := make([]string, 0, len(elems))
+	for k := range elems {
+		nodeIDs = append(nodeIDs, k)
+		primaryKeys = append(primaryKeys, rediskey.NodeMetric(k))
 	}
 
+	primaryResults, primaryErr := redisBatchHGetAllFn(primaryKeys)
+	if primaryErr != nil {
+		CubeLog.WithContext(ctx).Errorf("syncMetricsFromRedis primary batch err:%v", primaryErr)
+		if failFast {
+			return primaryErr
+		}
+	}
+
+	var fallbackKeys []string
+	for i, res := range primaryResults {
+		if res.Err != nil {
+			if primaryErr == nil || !errors.Is(res.Err, primaryErr) {
+				CubeLog.WithContext(ctx).Errorf("syncMetricsFromRedis %s err:%v", primaryKeys[i], res.Err)
+			}
+			if failFast {
+				return res.Err
+			}
+			continue
+		}
+		if len(res.Values) == 0 {
+			fallbackKeys = append(fallbackKeys, rediskey.LegacyNodeMetric(nodeIDs[i]))
+			continue
+		}
+		tmpNode, err := decodeNodeMetric(ctx, primaryKeys[i], res.Values)
+		if err != nil {
+			if failFast {
+				return err
+			}
+			continue
+		}
+		if err := l.updateNodeMetric(tmpNode); err != nil {
+			if failFast {
+				CubeLog.WithContext(ctx).Warnf("updateMetric fail:%v", err)
+			} else {
+				CubeLog.WithContext(context.Background()).Fatalf("updateMetric fail:%v", err)
+			}
+		}
+	}
+
+	if len(fallbackKeys) == 0 || primaryErr != nil {
+		return nil
+	}
+
+	legacyResults, legacyErr := redisBatchHGetAllFn(fallbackKeys)
+	if legacyErr != nil {
+		CubeLog.WithContext(ctx).Errorf("syncMetricsFromRedis legacy batch err:%v", legacyErr)
+		if failFast {
+			return legacyErr
+		}
+	}
+
+	for i, res := range legacyResults {
+		if res.Err != nil {
+			if legacyErr == nil || !errors.Is(res.Err, legacyErr) {
+				CubeLog.WithContext(ctx).Errorf("syncMetricsFromRedis %s err:%v", fallbackKeys[i], res.Err)
+			}
+			if failFast {
+				return res.Err
+			}
+			continue
+		}
+		if len(res.Values) == 0 {
+			CubeLog.WithContext(ctx).Warnf("redis hgetall empty, key: %s", fallbackKeys[i])
+			continue
+		}
+		tmpNode, err := decodeNodeMetric(ctx, fallbackKeys[i], res.Values)
+		if err != nil {
+			if failFast {
+				return err
+			}
+			continue
+		}
+		if err := l.updateNodeMetric(tmpNode); err != nil {
+			if failFast {
+				CubeLog.WithContext(ctx).Warnf("updateMetric fail:%v", err)
+			} else {
+				CubeLog.WithContext(context.Background()).Fatalf("updateMetric fail:%v", err)
+			}
+		}
+	}
+	return nil
+}
+
+func decodeNodeMetric(ctx context.Context, key string, values []interface{}) (*node.Node, error) {
 	redisNode := &RedisNodeInfo{}
 	if err := redis.ScanStruct(values, redisNode); err != nil {
 		CubeLog.WithContext(ctx).Errorf("redis scanStruct error, key: %s, err: %s,values:%v", key, err, values)
-		return nil, true, err
+		return nil, err
 	}
 	n := &node.Node{}
 	n.InsID = redisNode.InsID
@@ -337,7 +399,7 @@ func (l *local) getNodeMetricFromRedis(ctx context.Context, key string) (*node.N
 	if log.IsDebug() {
 		CubeLog.WithContext(ctx).Debugf("getNodeMetricFromRedis:%+v", utils.InterfaceToString(redisNode))
 	}
-	return n, true, nil
+	return n, nil
 }
 
 func (l *local) getByPassProsyFromRedis(ctx context.Context, key string) (*types.SandboxProxyMap, error) {
