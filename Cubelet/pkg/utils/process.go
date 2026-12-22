@@ -139,8 +139,10 @@ func (id ProcessIdentity) Status() Liveness {
 // into the fail-closed answer, and that answer still never claims the process
 // exited.
 func WaitIdentityGone(ctx context.Context, id ProcessIdentity) error {
-	ticker := time.NewTicker(20 * time.Millisecond)
-	defer ticker.Stop()
+	delay := 20 * time.Millisecond
+	const maxDelay = 200 * time.Millisecond
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
 	for {
 		if id.Status() == LivenessGone {
 			return nil
@@ -152,7 +154,14 @@ func WaitIdentityGone(ctx context.Context, id ProcessIdentity) error {
 					id.Pid, ctx.Err())
 			}
 			return fmt.Errorf("process %d still running: %w", id.Pid, ctx.Err())
-		case <-ticker.C:
+		case <-timer.C:
+			if delay < maxDelay {
+				delay *= 2
+				if delay > maxDelay {
+					delay = maxDelay
+				}
+			}
+			timer.Reset(delay)
 		}
 	}
 }

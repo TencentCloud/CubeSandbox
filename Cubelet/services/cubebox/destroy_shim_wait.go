@@ -32,6 +32,8 @@ var resolveShimBundles = (*local).shimBundlePaths
 // Tests can model transient /proc read failures without depending on host
 // permissions; liveness checks still use the captured process identity.
 var readRuntimeProcessIdentity = utils.ReadProcessIdentity
+var runtimeProcessIdentityStatus = utils.ProcessIdentity.Status
+var waitRuntimeProcessIdentityGone = utils.WaitIdentityGone
 
 // reapProcessIdentity is the only signal path for a rollback. Tests replace it.
 var reapProcessIdentity = utils.ReapProcessIdentity
@@ -364,7 +366,7 @@ func (l *local) collectRuntimeEvidence(ctx context.Context, sb *cubeboxstore.Cub
 	}
 
 	seen := map[int]struct{}{}
-	aliveStart := map[int]uint64{}
+	recorded := map[utils.ProcessIdentity]struct{}{}
 	for _, c := range candidates {
 		if c.pid <= 1 || c.pid == os.Getpid() {
 			continue
@@ -426,26 +428,34 @@ func (l *local) collectRuntimeEvidence(ctx context.Context, sb *cubeboxstore.Cub
 		// authorize signaling, after rollback persists the captured identity.
 		reapable := c.reapable
 
-		switch identity.Status() {
+		switch runtimeProcessIdentityStatus(*identity) {
 		case utils.LivenessGone:
 			// An exited record must not hide a later identity for the same number.
-		case utils.LivenessUnknown:
-			if _, ok := seen[c.pid]; ok {
+		default:
+			if identity.StartTime == 0 {
+				if _, ok := seen[c.pid]; ok {
+					continue
+				}
+				seen[c.pid] = struct{}{}
+				c.identity = identity
+				ev.markUnresolvedPID(c, "pid %d recorded in %s has no verifiable identity", c.pid, c.source)
 				continue
 			}
-			seen[c.pid] = struct{}{}
-			// Preserve the incarnation we already read; a recycled PID must
-			// not be adopted as the original process on the next attempt.
-			c.identity = identity
-			ev.markUnresolvedPID(c, "pid %d recorded in %s has no verifiable identity", c.pid, c.source)
-		default:
-			if start, ok := aliveStart[c.pid]; ok {
-				if start == identity.StartTime && reapable {
+			// The record identifies one concrete process incarnation (Pid +
+			// StartTime). Even if a single /proc read returned LivenessUnknown,
+			// retain the incarnation and hand it to WaitIdentityGone, which
+			// retries Unknown until the caller deadline and fails closed if
+			// liveness cannot be established. Deduplicate by (Pid, StartTime) so
+			// later candidates can still upgrade reapable permission and distinct
+			// incarnations on a recycled PID are never dropped.
+			key := utils.ProcessIdentity{Pid: identity.Pid, StartTime: identity.StartTime}
+			if _, ok := recorded[key]; ok {
+				if reapable {
 					appendReapable(&ev, *identity)
 				}
 				continue
 			}
-			aliveStart[c.pid] = identity.StartTime
+			recorded[key] = struct{}{}
 			seen[c.pid] = struct{}{}
 			ev.identities = append(ev.identities, *identity)
 			if reapable {
@@ -662,7 +672,7 @@ func waitSandboxRuntimeGone(ctx context.Context, sandboxID string, ev sandboxRun
 	if len(ev.identities) > 0 {
 		start := time.Now()
 		for _, id := range ev.identities {
-			if err := utils.WaitIdentityGone(ctx, id); err != nil {
+			if err := waitRuntimeProcessIdentityGone(ctx, id); err != nil {
 				log.G(ctx).Errorf("sandbox %s: runtime pid %d still alive after %s; refuse resource cleanup: %v",
 					sandboxID, id.Pid, time.Since(start), err)
 				return err

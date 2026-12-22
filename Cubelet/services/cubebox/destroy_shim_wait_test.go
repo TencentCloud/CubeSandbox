@@ -638,3 +638,127 @@ func TestWaitReplacedSandboxGoneStillRefusesAVerifiableLiveRuntime(t *testing.T)
 	assert.False(t, pendingIntentOnlyError(t, err),
 		"a runtime we can prove is alive is refused, not deferred")
 }
+
+func TestCollectEvidenceRetainsRecordedIdentityOnUnknownLiveness(t *testing.T) {
+	origStatus := runtimeProcessIdentityStatus
+	t.Cleanup(func() { runtimeProcessIdentityStatus = origStatus })
+	runtimeProcessIdentityStatus = func(utils.ProcessIdentity) utils.Liveness {
+		return utils.LivenessUnknown
+	}
+
+	withShimBundles(t, t.TempDir())
+	sb := newCubeboxWithStatusForTest("sb-unknown-retain", cubeboxstore.Status{})
+	sb.Endpoint = sandboxstore.Endpoint{
+		Pid:          424242,
+		PidStartTime: 987654,
+		ShimSpawned:  true,
+	}
+
+	ev := (&local{}).collectSandboxRuntimeEvidence(context.Background(), sb)
+	assert.Empty(t, ev.unresolved, "a recorded incarnation with StartTime must not be marked unresolved on transient Unknown")
+	require.Len(t, ev.identities, 1)
+	assert.Equal(t, 424242, ev.identities[0].Pid)
+	assert.Equal(t, uint64(987654), ev.identities[0].StartTime)
+	assert.Equal(t, []utils.ProcessIdentity{{Pid: 424242, StartTime: 987654}}, ev.reapable)
+}
+
+func TestCollectEvidenceMarksZeroStartTimeIdentityUnresolved(t *testing.T) {
+	origStatus := runtimeProcessIdentityStatus
+	t.Cleanup(func() { runtimeProcessIdentityStatus = origStatus })
+	runtimeProcessIdentityStatus = func(utils.ProcessIdentity) utils.Liveness {
+		return utils.LivenessUnknown
+	}
+
+	withShimBundles(t, t.TempDir())
+	sb := newCubeboxWithStatusForTest("sb-zero-start", cubeboxstore.Status{})
+	zeroID := utils.ProcessIdentity{Pid: 424243, StartTime: 0}
+	remembered := runtimePIDCandidate{
+		pid:      zeroID.Pid,
+		source:   "remembered",
+		identity: &zeroID,
+		reapable: true,
+	}
+
+	ev := (&local{}).collectSandboxRuntimeEvidence(context.Background(), sb, remembered)
+	assert.Empty(t, ev.identities, "a zero-StartTime identity must not be handed to WaitIdentityGone")
+	assert.Empty(t, ev.reapable)
+	require.Len(t, ev.unresolved, 1)
+}
+
+func TestCollectEvidenceUnknownPreservesReapableAndDedup(t *testing.T) {
+	origStatus := runtimeProcessIdentityStatus
+	t.Cleanup(func() { runtimeProcessIdentityStatus = origStatus })
+
+	calls := 0
+	runtimeProcessIdentityStatus = func(id utils.ProcessIdentity) utils.Liveness {
+		calls++
+		// First observation (bundle) hits transient Unknown; subsequent observations recover.
+		if calls == 1 {
+			return utils.LivenessUnknown
+		}
+		return utils.LivenessAlive
+	}
+
+	bundle := t.TempDir()
+	writeBundlePidFile(t, bundle, shimPidFileName, 424244)
+	withShimBundles(t, bundle)
+
+	sb := newCubeboxWithStatusForTest("sb-unknown-reapable", cubeboxstore.Status{})
+	sb.Endpoint = sandboxstore.Endpoint{
+		Pid:          424244,
+		PidStartTime: 111111,
+		ShimSpawned:  true,
+	}
+	// Remembered verified incarnation for the same (Pid, StartTime) carries reapable=true,
+	// plus a second distinct incarnation for the same recycled PID.
+	sameID := utils.ProcessIdentity{Pid: 424244, StartTime: 111111}
+	otherID := utils.ProcessIdentity{Pid: 424244, StartTime: 222222}
+	ev := (&local{}).collectSandboxRuntimeEvidence(
+		context.Background(),
+		sb,
+		runtimePIDCandidate{pid: sameID.Pid, source: "saved-reapable", identity: &sameID, reapable: true},
+		runtimePIDCandidate{pid: otherID.Pid, source: "saved-other", identity: &otherID, reapable: false},
+	)
+
+	assert.Empty(t, ev.unresolved)
+	require.Len(t, ev.identities, 2, "same (Pid, StartTime) must be deduplicated while distinct StartTimes are kept")
+	require.Len(t, ev.reapable, 1, "reapable permission must be preserved when bundle observation fails transiently")
+	assert.Equal(t, sameID, ev.reapable[0])
+}
+
+func TestWaitSandboxRuntimeGoneRetriesUnknownAndFailsClosed(t *testing.T) {
+	origStatus := runtimeProcessIdentityStatus
+	origWait := waitRuntimeProcessIdentityGone
+	t.Cleanup(func() {
+		runtimeProcessIdentityStatus = origStatus
+		waitRuntimeProcessIdentityGone = origWait
+	})
+	runtimeProcessIdentityStatus = func(utils.ProcessIdentity) utils.Liveness {
+		return utils.LivenessUnknown
+	}
+
+	withShimBundles(t, t.TempDir())
+	sb := newCubeboxWithStatusForTest("sb-unknown-wait", cubeboxstore.Status{})
+	sb.Endpoint = sandboxstore.Endpoint{
+		Pid:          424245,
+		PidStartTime: 333333,
+		ShimSpawned:  true,
+	}
+
+	// Transient Unknown that resolves to Gone succeeds.
+	waitRuntimeProcessIdentityGone = func(ctx context.Context, id utils.ProcessIdentity) error {
+		assert.Equal(t, 424245, id.Pid)
+		assert.Equal(t, uint64(333333), id.StartTime)
+		return nil
+	}
+	ev := (&local{}).collectSandboxRuntimeEvidence(context.Background(), sb)
+	require.NoError(t, waitSandboxRuntimeGone(context.Background(), "sb-unknown-wait", ev))
+
+	// Persistent Unknown fails closed at deadline.
+	waitRuntimeProcessIdentityGone = func(ctx context.Context, id utils.ProcessIdentity) error {
+		return fmt.Errorf("process %d liveness unknown: %w", id.Pid, context.DeadlineExceeded)
+	}
+	err := waitSandboxRuntimeGone(context.Background(), "sb-unknown-wait", ev)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+}
