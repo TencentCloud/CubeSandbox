@@ -6,10 +6,6 @@ Cubestor 是一个专为沙箱设计的跨机存储后端服务，通过分层�
 - **共享基线层（`share`）**：通过 JuiceFS 实现模板/快照的跨节点共享，对接远端共享存储；
   > Cubestor 支持各种类型的存储后端，包括文件系统/对象存储/块存储等等，可以通过 **C ABI `.so` 插件**或 **gRPC** 对接其他文件系统以及非文件系统的共享存储。
 
-::: warning 预览版
-Cubestor 跨机存储方案目前处于 Preview 预览阶段，配置项、部署脚本及插件接口在后续版本中仍可能调整。默认搭配控制节点内置 Redis 与 MinIO 仅适用于快速体验；生产环境请切换到高可用的元数据引擎与对象存储。
-:::
-
 **请注意**，如需使用 Cubestor 请在安装完成后详细阅读[配置说明](#配置说明)了解相关概念，以便针对系统存储情况进行配置。
 
 > - 性能基准见 [Cubestor 多节点性能基准测试报告](https://cubesandbox.com/zh/blog/posts/2026-12-04-cubesandbox-cubestor-perf-benchmark)。
@@ -71,7 +67,7 @@ ONE_CLICK_ENABLE_CUBESTOR=1
 2. 在控制节点初始化 Cubestor 专用 JuiceFS 卷（**全集群只需执行一次**）：
 
 > 初始化默认使用控制节点上的 Redis 和 MinIO 作为元数据引擎和对象存储
-> 
+>
 > 如需生产使用请参考[更换元数据/对象存储](#更换元数据-对象存储)再执行 init.sh
 
 ```bash
@@ -361,9 +357,11 @@ sudo mount -t xfs -o prjquota /dev/sdb1 /data
 | `CUBE_CUBESTOR_COMMAND_TIMEOUT_MS` | `30000`（30秒） | Cubelet 调用 `cubestorcli` 的超时（元数据类命令）|
 | `CUBE_CUBESTOR_SYNC_TIMEOUT_MS` | `300000`（5分钟） | 数据上传到共享层的超时时间 |
 
-> cubestor 提供了三种前端模式：`nvme`、`nbd` 与 `ublk`。默认（推荐）使用 `nvme` 模式，支持 `cubestord` 崩溃重启后自动重连且无需配置数量上限；`ublk` 模式基于 Linux `ublk_drv` + `io_uring`，支持重启期间 `USER_RECOVERY` 自动恢复，要求内核版本 >= 6.6 且加载 `ublk_drv`（`cubestord` 容器需 `CAP_SYS_ADMIN` 与宿主机 `/dev` 挂载）。
+> cubestor 提供了三种前端模式：`nvme`、`nbd` 与 `ublk`。
 >
-> `nbd` 模式通过 `CUBE_CUBESTOR_NBDS_MAX` 配置最大 `/dev/nbdN` 设备数量；`ublk` 模式通过 `CUBE_CUBESTOR_UBLKS_MAX` 调高内核默认的 `/dev/ublkbN` 设备上限。
+> - `nvme` 模式（默认），支持 `cubestord` 崩溃重启后自动重连；
+> - `ublk` 模式，支持 `cubestord` 崩溃重启后自动重连，要求内核版本 >= 6.6 且加载 ublk 模块和 io_uring 模块，性能最好。
+> - `nbd` 模式，需要配置节点上限，不支持崩溃重启后自动重连。
 
 ## 节点变更
 

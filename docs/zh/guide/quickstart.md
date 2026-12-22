@@ -310,6 +310,7 @@ sudo rm -rf /usr/local/services/cubetoolbox
 
 ## 下一步
 
+- [入门指南](./getting-started.md) — 从运行一段 Python 代码开始，逐步尝试持久化、联网、快照与恢复
 - [从 OCI 镜像制作模板](./tutorials/template-from-image.md) — 自定义沙箱运行环境
 - [裸金属 / 物理机部署](./bare-metal-deploy.md) — 已有支持 KVM 的机器直接部署
 - [多机集群部署](./multi-node-deploy.md) — 扩展到多台机器

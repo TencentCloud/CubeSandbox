@@ -4,10 +4,6 @@
 
 CubeSandbox 借助 JuiceFS 的能力实现跨机存储方案，具体架构见 [JuiceFS 跨机存储架构](/zh/architecture/juicefs-storage)，性能测试数据见 [JuiceFS 性能测试](/zh/blog/posts/2026-11-04-cubesandbox-juicefs-perf-benchmark)。
 
-::: warning 预览版
-JuiceFS 存储方案目前处于 Preview 预览阶段，适合快速上手与早期试用。配置项、部署脚本和运行行为在后续版本中仍可能调整。默认搭配控制节点 Redis/MinIO 仅适用于试用；生产环境请先在测试环境验证，并参考[更换存储](#更换存储)切换到更可靠的元数据引擎与对象存储。
-:::
-
 ## 前置条件
 
 - 所有节点的内核需要 FUSE 支持
