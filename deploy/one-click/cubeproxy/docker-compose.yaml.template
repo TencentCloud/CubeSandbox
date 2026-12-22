@@ -5,6 +5,16 @@ services:
     container_name: __CUBE_PROXY_CONTAINER_NAME__
     restart: unless-stopped
     network_mode: host
+    # Raise container nofile above containerd/systemd's 1024 soft default.
+    # nginx master opens all reuseport listening sockets before forking workers
+    # (so worker_rlimit_nofile does not help), and on hosts with fs.nr_open >=
+    # 100000 workers need a hard ceiling >= worker_rlimit_nofile without
+    # CAP_SYS_RESOURCE. up-cube-proxy.sh clamps these values to host fs.nr_open
+    # at render time so hardened hosts still start.
+    ulimits:
+      nofile:
+        soft: __CUBE_PROXY_NOFILE_SOFT__
+        hard: __CUBE_PROXY_NOFILE_HARD__
     environment:
       CUBE_PROXY_ADMIN_TOKEN: "${CUBE_PROXY_ADMIN_TOKEN:-}"
       CUBE_IDLE_MASTER_ADDR: "${CUBE_IDLE_MASTER_ADDR:-}"
