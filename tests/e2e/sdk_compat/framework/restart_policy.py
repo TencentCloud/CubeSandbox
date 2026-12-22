@@ -32,6 +32,7 @@ import ctypes
 import ctypes.util
 import os
 import platform
+import signal
 
 PTRACE_PEEKTEXT = 1
 PTRACE_POKETEXT = 4
@@ -39,9 +40,15 @@ PTRACE_CONT = 7
 PTRACE_GETREGS = 12
 PTRACE_SETREGS = 13
 PTRACE_ATTACH = 16
+PTRACE_SYSCALL = 24
+PTRACE_SETOPTIONS = 0x4200
 PTRACE_GETREGSET = 0x4204
 PTRACE_SETREGSET = 0x4205
+PTRACE_GET_SYSCALL_INFO = 0x420E
+PTRACE_O_TRACESYSGOOD = 1
+PTRACE_SYSCALL_INFO_ENTRY = 1
 NT_PRSTATUS = 1
+NT_ARM_SYSTEM_CALL = 0x404
 
 libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
 libc.ptrace.restype = ctypes.c_long
@@ -82,6 +89,43 @@ class Iovec(ctypes.Structure):
     _fields_ = [("iov_base", ctypes.c_void_p), ("iov_len", ctypes.c_size_t)]
 
 
+class SyscallInfo(ctypes.Structure):
+    _fields_ = [
+        ("op", ctypes.c_ubyte),
+        ("pad", ctypes.c_ubyte * 3),
+        ("arch", ctypes.c_uint),
+        ("instruction_pointer", ctypes.c_ulonglong),
+        ("stack_pointer", ctypes.c_ulonglong),
+        ("data", ctypes.c_ubyte * 64),
+    ]
+
+
+def wait_for_syscall_entry(pid):
+    sig = 0
+    while True:
+        ptrace(PTRACE_SYSCALL, pid, 0, sig)
+        sig = 0
+        _, status = os.waitpid(pid, 0)
+        if os.WIFEXITED(status) or os.WIFSIGNALED(status):
+            raise RuntimeError("target exited before syscall entry")
+        if not os.WIFSTOPPED(status):
+            continue
+        stopsig = os.WSTOPSIG(status)
+        if stopsig != signal.SIGTRAP | 0x80:
+            if stopsig != signal.SIGTRAP:
+                sig = stopsig
+            continue
+        info = SyscallInfo()
+        size = ptrace(
+            PTRACE_GET_SYSCALL_INFO,
+            pid,
+            ctypes.sizeof(info),
+            ctypes.byref(info),
+        )
+        if size > 0 and info.op == PTRACE_SYSCALL_INFO_ENTRY:
+            return
+
+
 def inject_x86_64(pid):
     regs = X86Regs()
     ptrace(PTRACE_GETREGS, pid, data=ctypes.byref(regs))
@@ -94,44 +138,52 @@ def inject_x86_64(pid):
 
 
 def inject_aarch64(pid):
+    # Reuse the tracee's next svc instruction. Patching its current PC with
+    # POKETEXT is not safe without a remote instruction-cache flush on ARM.
+    # On Linux ARM64, el0_svc_common dispatches regs->syscallno (updated via
+    # NT_ARM_SYSTEM_CALL), not user_pt_regs.regs[8].
+    ptrace(PTRACE_SETOPTIONS, pid, data=PTRACE_O_TRACESYSGOOD)
+    wait_for_syscall_entry(pid)
     regs = Arm64Regs()
     iov = Iovec(ctypes.addressof(regs), ctypes.sizeof(regs))
     ptrace(PTRACE_GETREGSET, pid, NT_PRSTATUS, ctypes.byref(iov))
-    addr = regs.pc & ~7
-    original = ptrace(PTRACE_PEEKTEXT, pid, addr)
-    word = bytearray(int(original & 0xFFFFFFFFFFFFFFFF).to_bytes(8, "little"))
-    offset = regs.pc - addr
-    word[offset:offset + 4] = (0xD4000001).to_bytes(4, "little")  # svc #0
-    ptrace(PTRACE_POKETEXT, pid, addr, int.from_bytes(word, "little"))
     regs.regs[0] = 1
     regs.regs[8] = 94
     iov = Iovec(ctypes.addressof(regs), ctypes.sizeof(regs))
     ptrace(PTRACE_SETREGSET, pid, NT_PRSTATUS, ctypes.byref(iov))
+    scno = ctypes.c_int(94)
+    scno_iov = Iovec(ctypes.addressof(scno), ctypes.sizeof(scno))
+    ptrace(PTRACE_SETREGSET, pid, NT_ARM_SYSTEM_CALL, ctypes.byref(scno_iov))
 
 
-pid = 1
-machine = platform.machine().lower()
-if machine in ("x86_64", "amd64"):
-    inject = inject_x86_64
-elif machine in ("aarch64", "arm64"):
-    inject = inject_aarch64
-else:
-    raise RuntimeError(f"unsupported guest architecture: {machine}")
+def main():
+    pid = 1
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64"):
+        inject = inject_x86_64
+    elif machine in ("aarch64", "arm64"):
+        inject = inject_aarch64
+    else:
+        raise RuntimeError(f"unsupported guest architecture: {machine}")
 
-attached = False
-try:
-    ptrace(PTRACE_ATTACH, pid)
-    attached = True
-    os.waitpid(pid, 0)
-    inject(pid)
-    ptrace(PTRACE_CONT, pid)
     attached = False
-finally:
-    if attached:
-        try:
-            ptrace(PTRACE_CONT, pid)
-        except OSError:
-            pass
+    try:
+        ptrace(PTRACE_ATTACH, pid)
+        attached = True
+        os.waitpid(pid, 0)
+        inject(pid)
+        ptrace(PTRACE_CONT, pid)
+        attached = False
+    finally:
+        if attached:
+            try:
+                ptrace(PTRACE_CONT, pid)
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    main()
 """
 # Stop envd without killing the container init, so the default liveness probe
 # fails while the main process is still the one that was started.

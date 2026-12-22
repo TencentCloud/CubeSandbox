@@ -81,7 +81,7 @@ class SdkE2EConfig:
             api_timeout=float(os.environ.get("SDK_E2E_API_TIMEOUT", "5")),
             create_timeout=int(os.environ.get("SDK_E2E_CREATE_TIMEOUT", "120")),
             command_timeout=int(os.environ.get("SDK_E2E_COMMAND_TIMEOUT", "30")),
-            run_code_timeout=int(os.environ.get("SDK_E2E_RUN_CODE_TIMEOUT", "60")),
+            run_code_timeout=int(os.environ.get("SDK_E2E_RUN_CODE_TIMEOUT", "120")),
             run_code_env_inheritance_enabled=_bool_env(
                 "SDK_E2E_RUN_CODE_ENV_INHERITANCE"
             ),

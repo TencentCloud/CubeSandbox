@@ -144,28 +144,59 @@ def _assert_udp(sb, config, host, port, *, reachable: bool):
     )
 
 
+@pytest.fixture(scope="module")
+def _port_target_controls(sdk_e2e_config):
+    """Reuse one read-only control sandbox per backend across port-scoped tests."""
+    pool: dict[str, tuple[str, object]] = {}
+    try:
+        yield pool
+    finally:
+        for _host, control in pool.values():
+            safe_kill(control, sdk_e2e_config)
+
+
 @pytest.fixture
-def port_target(sdk_sandbox, sdk_e2e_config):
-    """Use a known-live TCP/UDP pair independent of any resolver grants."""
-    host = node_ipv4()
+def port_target(_port_target_controls, sdk_backend, sdk_e2e_config):
+    """Use a known-live TCP/UDP pair independent of any resolver grants.
+
+    The default control sandbox can inherit a deployment policy that denies
+    private ranges.  That includes the test host when the suite itself runs in
+    a VM behind user-mode networking (for example 10.0.2.15).  Create an
+    explicit control sandbox restricted to the selected node address before
+    using it to prove the listeners are live.
+    """
+    if sdk_backend not in _port_target_controls:
+        host = node_ipv4()
+        control = create_adapter_with_capacity_retry(
+            sdk_backend,
+            sdk_e2e_config,
+            metadata={
+                "test_suite": "sdk_compat",
+                "test_backend": sdk_backend,
+                "test_case": "port_scoped_control",
+            },
+            create_options={"network": {"allow_out": [host], "deny_out": ["0.0.0.0/0"]}},
+        )
+        _port_target_controls[sdk_backend] = (host, control)
+    host, control = _port_target_controls[sdk_backend]
     with socket.create_server((host, 0)) as tcp:
         port = tcp.getsockname()[1]
         with udp_echo_server(host, port, "egress"):
-            assert_tcp_reachable(_tcp(sdk_sandbox, sdk_e2e_config, host, port), host, port)
-            _assert_udp(sdk_sandbox, sdk_e2e_config, host, port, reachable=True)
-            yield host, port
+            assert_tcp_reachable(_tcp(control, sdk_e2e_config, host, port), host, port)
+            _assert_udp(control, sdk_e2e_config, host, port, reachable=True)
+            yield host, port, control
 
 
 def test_ip_tcp_port_entry_opens_only_that_port(
-    port_target, sdk_sandbox, sdk_backend, sdk_e2e_config
+    port_target, sdk_backend, sdk_e2e_config
 ):
-    host, port = port_target
+    host, port, control = port_target
     config = sdk_e2e_config
     icmp = _icmp_echo_probe_command(host, config.network_probe_timeout)
-    _assert_icmp(_run(sdk_sandbox, config, icmp), host, reachable=True)
+    _assert_icmp(_run(control, config, icmp), host, reachable=True)
     with socket.create_server((host, 0)) as other:
         other_port = other.getsockname()[1]
-        assert_tcp_reachable(_tcp(sdk_sandbox, config, host, other_port), host, other_port)
+        assert_tcp_reachable(_tcp(control, config, host, other_port), host, other_port)
         # The /32 form names the same single address as the bare IP.
         with _restricted(sdk_backend, config, f"{host}/32:{port}:tcp") as sb:
             assert_tcp_reachable(_tcp(sb, config, host, port), host, port)
@@ -175,14 +206,14 @@ def test_ip_tcp_port_entry_opens_only_that_port(
 
 
 def test_ip_udp_port_entry_opens_udp_only(port_target, sdk_backend, sdk_e2e_config):
-    host, port = port_target
+    host, port, _control = port_target
     with _restricted(sdk_backend, sdk_e2e_config, f"{host}:{port}:udp") as sb:
         _assert_udp(sb, sdk_e2e_config, host, port, reachable=True)
         assert_tcp_blocked(_tcp(sb, sdk_e2e_config, host, port), host, port)
 
 
 def test_ip_icmp_entry_opens_icmp_only(port_target, sdk_backend, sdk_e2e_config):
-    host, port = port_target
+    host, port, _control = port_target
     with _restricted(sdk_backend, sdk_e2e_config, f"{host}:icmp") as sb:
         icmp = _icmp_echo_probe_command(host, sdk_e2e_config.network_probe_timeout)
         _assert_icmp(_run(sb, sdk_e2e_config, icmp), host, reachable=True)
@@ -191,15 +222,15 @@ def test_ip_icmp_entry_opens_icmp_only(port_target, sdk_backend, sdk_e2e_config)
 
 
 def test_ip_entries_do_not_grant_another_host(
-    port_target, sdk_sandbox, sdk_backend, sdk_e2e_config
+    port_target, sdk_backend, sdk_e2e_config
 ):
     # Grant a different IP, then probe the known-live host, never a public server.
-    host, port = port_target
+    host, port, control = port_target
     other = ALTERNATE_TCP_TARGET_IP
     assert other != host, "SDK_E2E_ALTERNATE_TCP_TARGET_IP must differ from SDK_E2E_NODE_IP"
     config = sdk_e2e_config
     icmp = _icmp_echo_probe_command(host, config.network_probe_timeout)
-    _assert_icmp(_run(sdk_sandbox, config, icmp), host, reachable=True)
+    _assert_icmp(_run(control, config, icmp), host, reachable=True)
     with _restricted(sdk_backend, config, f"{other}:{port}:tcp", f"{other}:icmp") as sb:
         assert_tcp_blocked(_tcp(sb, config, host, port), host, port)
         _assert_icmp(_run(sb, config, icmp), host, reachable=False)

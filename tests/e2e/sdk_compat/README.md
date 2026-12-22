@@ -133,9 +133,12 @@ The suite still requires a ready `CUBE_TEMPLATE_ID` for preflight.
   overrides sandbox allows, and `operator_allow_out` overrides sandbox denies.
 - IP protocol isolation tests bind TCP and UDP to the same ephemeral port
   on the test host, independent of DNS grants. Set `SDK_E2E_NODE_IP` to a
-  local address if the default route's source address is unsuitable. Allow
-  ephemeral ports and ICMP echo from the control sandbox. The tests verify
-  connectivity before creating a restricted sandbox and never change global policy.
+  local address if the default route's source address is unsuitable. The fixture
+  creates an explicit control sandbox with `allow_out: [host]` (so deployments
+  whose default policy denies private ranges still work while node-level
+  `global_deny_out` remains authoritative), verifies ephemeral TCP/UDP and ICMP
+  echo connectivity before creating restricted sandboxes, and never changes
+  global policy.
 
 ## Quick Start
 
@@ -435,9 +438,11 @@ Optional:
   `(RETRIES + 1) × CREATE_TIMEOUT + BUDGET` per test. On the fast-rejection path
   (immediate HTTP 500) the budget effectively bounds per-create retry time.
 - `SDK_E2E_COMMAND_TIMEOUT`: command timeout in seconds. Defaults to `30`.
-- `SDK_E2E_RUN_CODE_TIMEOUT`: code execution timeout in seconds. Defaults to `60`.
+- `SDK_E2E_RUN_CODE_TIMEOUT`: code execution timeout in seconds. Defaults to `120` (ARM PVM cold starts can exceed 60 seconds).
 - `SDK_E2E_NETWORK_PROBE_TIMEOUT`: TCP probe socket timeout in seconds for
   network policy cases. Defaults to `5`.
+- `SDK_E2E_NODE_IP`: local IPv4 address used by node-local TCP/UDP/ICMP policy
+  probes. When unset, derived from the source address of the default IPv4 route.
 - `SDK_E2E_TCP_TARGET_IP`: primary public TCP probe address. Defaults to
   `8.8.8.8`.
 - `SDK_E2E_TCP_TARGET_PORT`: public TCP probe port. Defaults to `53`.

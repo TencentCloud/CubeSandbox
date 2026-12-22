@@ -85,6 +85,10 @@ _STABLE = {
     "jitter": 0.1,
     "stableDurationSecond": 8,
 }
+# Rebuilding an ARM PVM sandbox can take more than the short stability window.
+# This case must observe count=1 before the stabilizer clears it, so give that
+# observation a window comfortably longer than a cold restart.
+_STABLE_CLEAR = {**_STABLE, "stableDurationSecond": 60}
 # Long enough that delete can land while the sandbox is still waiting.
 _HOLD_BACKOFF = {
     "initialIntervalSecond": 20,
@@ -741,7 +745,7 @@ def test_backoff_follows_configured_schedule(sdk_sandbox, sdk_e2e_config):
 @pytest.mark.requires_capability(COMMANDS)
 @pytest.mark.sandbox_create_options(
     restartPolicy="OnFailure",
-    restartBackoff=_STABLE,
+    restartBackoff=_STABLE_CLEAR,
     livenessProbe=_FAST_PROBE,
     timeout=1800,
 )
@@ -762,7 +766,7 @@ def test_stable_period_resets_count_and_backoff(sdk_sandbox, sdk_e2e_config):
         timeout=sdk_e2e_config.default_timeout,
         command_timeout=sdk_e2e_config.command_timeout,
     )
-    time.sleep(_STABLE["stableDurationSecond"] + 2)
+    time.sleep(_STABLE_CLEAR["stableDurationSecond"] + 2)
     crash_guest(sdk_sandbox, timeout=sdk_e2e_config.command_timeout)
     reset = wait_for_restart_status(
         sdk_sandbox,
@@ -787,7 +791,7 @@ def test_stable_period_resets_count_and_backoff(sdk_sandbox, sdk_e2e_config):
 @pytest.mark.requires_capability(COMMANDS)
 @pytest.mark.sandbox_create_options(
     restartPolicy="OnFailure",
-    restartBackoff=_STABLE,
+    restartBackoff=_STABLE_CLEAR,
     livenessProbe=_FAST_PROBE,
     timeout=1800,
 )
@@ -833,7 +837,7 @@ def test_stable_period_clears_count_without_another_exit(sdk_sandbox, sdk_e2e_co
         lambda item: bool(item)
         and item.get("restartState") == "Running"
         and _count(item) == 0,
-        timeout=_STABLE["stableDurationSecond"] + _STABLE_CLEAR_SLACK_SECONDS,
+        timeout=_STABLE_CLEAR["stableDurationSecond"] + _STABLE_CLEAR_SLACK_SECONDS,
         interval=1,
     )
     assert _count(cleared) == 0, (
@@ -948,13 +952,17 @@ def test_pause_and_resume_after_cold_restart(sdk_sandbox, sdk_e2e_config):
     address = guest_ipv4(sdk_sandbox, timeout=sdk_e2e_config.command_timeout)
     write_durable_marker(sdk_sandbox, _MARKER, timeout=sdk_e2e_config.command_timeout)
     exit_main_error(sdk_sandbox, timeout=sdk_e2e_config.command_timeout)
-    _assert_restarted(
+    before_pause = _assert_restarted(
         sdk_sandbox,
         sdk_e2e_config,
         sandbox_id,
         address,
         reason="Error",
         code=1,
+    )
+    expected_count = _count(before_pause)
+    assert expected_count >= 1, (
+        f"sandbox={sandbox_id} expected at least one counted restart before pause: {before_pause!r}"
     )
     sdk_sandbox.pause(timeout=sdk_e2e_config.default_timeout)
     wait_until_paused(sdk_sandbox, timeout=sdk_e2e_config.default_timeout)
@@ -968,8 +976,9 @@ def test_pause_and_resume_after_cold_restart(sdk_sandbox, sdk_e2e_config):
         )
         assert resumed.sandbox_id == sandbox_id
         status = restart_status(resumed.info().raw)
-        assert _count(status) == 1, (
-            f"sandbox={sandbox_id} lost the restart count after resume status={status!r}"
+        assert _count(status) == expected_count, (
+            f"sandbox={sandbox_id} changed the restart count across pause/resume "
+            f"before={before_pause!r} after={status!r}"
         )
         assert guest_ipv4(resumed, timeout=sdk_e2e_config.command_timeout) == address
         assert read_marker(resumed, timeout=sdk_e2e_config.command_timeout) == _MARKER

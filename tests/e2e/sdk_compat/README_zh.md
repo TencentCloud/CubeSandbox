@@ -118,8 +118,9 @@ cubemastercli tpl create-from-image \
   已启用的 `global_deny_out` 优先于沙箱放行，`operator_allow_out` 优先于沙箱拒绝。
 - IP 协议隔离测试在测试机上临时监听同一端口的 TCP 和 UDP，不使用 DNS 端口。
   默认使用测试机的默认路由源地址，可用 `SDK_E2E_NODE_IP` 指定本机地址。
-  请确保对照沙箱能访问这些临时端口，且测试机能响应 ICMP 回显。
-  用例先验证连通性，再创建受限沙箱检查隔离，不修改全局策略。
+  fixture 会为对照沙箱显式放行 `allow_out: [host]`（使默认拒绝私网段的部署
+  也能运行，同时仍受节点级 `global_deny_out` 约束），请确保测试机能响应临时
+  端口与 ICMP 回显。用例先验证连通性，再创建受限沙箱检查隔离，不修改全局策略。
 
 ## 快速开始
 
@@ -377,9 +378,11 @@ cp env.example .env
   `(RETRIES + 1) × CREATE_TIMEOUT + BUDGET`。在快速拒绝路径（立即返回 HTTP 500）
   下，该预算可有效约束单次创建的重试时长；
 - `SDK_E2E_COMMAND_TIMEOUT`：命令超时，默认 `30` 秒；
-- `SDK_E2E_RUN_CODE_TIMEOUT`：代码执行超时，默认 `60` 秒；
+- `SDK_E2E_RUN_CODE_TIMEOUT`：代码执行超时，默认 `120` 秒（ARM PVM 冷启动可能超过 60 秒）；
 - `SDK_E2E_NETWORK_PROBE_TIMEOUT`：network policy 用例中的 TCP socket
   探测超时，默认 `5` 秒；
+- `SDK_E2E_NODE_IP`：节点本地 TCP/UDP/ICMP 策略探测使用的本机 IPv4 地址；
+  未设置时取默认 IPv4 路由的源地址；
 - `SDK_E2E_TCP_TARGET_IP`：公网 TCP 探测地址，默认 `8.8.8.8`；
 - `SDK_E2E_TCP_TARGET_PORT`：公网 TCP 探测端口，默认 `53`；
 - `SDK_E2E_ALTERNATE_TCP_TARGET_IP`：备用公网 TCP 探测地址，默认
