@@ -39,6 +39,8 @@
 - `E2B_API_KEY`：E2B SDK 使用的 API key，必须显式设置；
 - `CUBE_API_URL`：兼容 E2B 的 CubeSandbox 控制面地址，adapter 会显式传给
   E2B SDK；
+- `CUBE_SANDBOX_DOMAIN`：沙箱域名，未显式设置 `E2B_DOMAIN` 时会作为 `domain`
+  传给 E2B SDK 用于构造 envd URL，默认 `cube.app`；
 - `SSL_CERT_FILE`：自托管 HTTPS sandbox endpoint 使用的本地 CA 文件。
 
 E2B 后端不会关闭 TLS 证书校验。自托管 HTTPS 环境必须配置
@@ -353,7 +355,8 @@ cp env.example .env
   `controlPlane.api.allowGetHostPort`）；该开关默认关闭，关闭时这 5 个用例会在
   开始前被跳过，其中包括 CubeProxy 暂停后地址复用不串路由的回归用例，E2E 部署
   应开启该开关以保留这部分覆盖；
-- `CUBE_SANDBOX_DOMAIN`：默认 `cube.app`；
+- `CUBE_SANDBOX_DOMAIN`：默认 `cube.app`；未显式设置 `E2B_DOMAIN` 时也会作为
+  `domain` 传给 `e2b` SDK 用于构造 envd URL；
 - `SDK_E2E_DEFAULT_TIMEOUT`：显式 connect、cleanup resume 等操作的默认
   超时，默认 `120` 秒；
 - `SDK_E2E_API_TIMEOUT`：CubeAPI 控制面请求超时，用于 preflight、诊断

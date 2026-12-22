@@ -607,11 +607,17 @@ def _e2b_api_params(config: SdkE2EConfig) -> dict[str, Any]:
     api_key = os.environ.get("E2B_API_KEY")
     if not api_key:
         raise RuntimeError("E2B backend requires E2B_API_KEY")
-    params = {
+    params: dict[str, Any] = {
         "api_url": config.cube_api_url,
         "api_key": api_key,
         "validate_api_key": config.e2b_validate_api_key,
     }
+    # E2B builds envd URLs from its own domain, independently of the
+    # CubeSandbox adapter proxy settings. Respect an explicit E2B_DOMAIN
+    # override before falling back to CUBE_SANDBOX_DOMAIN.
+    domain = (os.environ.get("E2B_DOMAIN") or config.cube_sandbox_domain or "").strip()
+    if domain:
+        params["domain"] = domain
     return {
         key: value
         for key, value in params.items()

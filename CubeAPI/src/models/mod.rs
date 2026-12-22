@@ -910,6 +910,14 @@ pub struct ListedSandbox {
     )]
     #[schema(required = true, nullable = false)]
     pub end_at: Option<DateTime<Utc>>,
+    /// E2B compatibility field. Always serialized; null means retention is not configured.
+    #[serde(rename = "pausedRetentionSeconds")]
+    #[schema(required = true, nullable = true)]
+    pub paused_retention_seconds: Option<i64>,
+    /// E2B compatibility field. Always serialized; null means no separate expiry is known.
+    #[serde(rename = "expiresAt")]
+    #[schema(required = true, nullable = true)]
+    pub expires_at: Option<DateTime<Utc>>,
     /// "deadline" | "never" | "unknown"; absent when the backend did not report it.
     #[serde(rename = "endAtStatus", skip_serializing_if = "Option::is_none")]
     pub end_at_status: Option<String>,
@@ -978,6 +986,14 @@ pub struct SandboxDetail {
     )]
     #[schema(required = true, nullable = false)]
     pub end_at: Option<DateTime<Utc>>,
+    /// E2B compatibility field. Always serialized; null means retention is not configured.
+    #[serde(rename = "pausedRetentionSeconds")]
+    #[schema(required = true, nullable = true)]
+    pub paused_retention_seconds: Option<i64>,
+    /// E2B compatibility field. Always serialized; null means no separate expiry is known.
+    #[serde(rename = "expiresAt")]
+    #[schema(required = true, nullable = true)]
+    pub expires_at: Option<DateTime<Utc>>,
     /// "deadline" | "never" | "unknown"; absent when the backend did not report it.
     #[serde(rename = "endAtStatus", skip_serializing_if = "Option::is_none")]
     pub end_at_status: Option<String>,
@@ -1501,6 +1517,8 @@ mod tests {
             client_id: "host-1".into(),
             started_at: ts(1_700_000_000),
             end_at,
+            paused_retention_seconds: None,
+            expires_at: None,
             cpu_count: 2,
             cpu_milli: None,
             memory_mb: 1024,
@@ -1528,6 +1546,8 @@ mod tests {
             client_id: "host-1".into(),
             started_at: ts(1_700_000_000),
             end_at,
+            paused_retention_seconds: None,
+            expires_at: None,
             error_reason: None,
             envd_version: "v1".into(),
             envd_access_token: None,
@@ -1558,6 +1578,8 @@ mod tests {
             serde_json::to_value(detail(None)).unwrap(),
         ] {
             assert_eq!(value["endAt"], SENTINEL);
+            assert!(value.get("pausedRetentionSeconds").unwrap().is_null());
+            assert!(value.get("expiresAt").unwrap().is_null());
         }
     }
 
@@ -1569,7 +1591,43 @@ mod tests {
             serde_json::to_value(detail(Some(deadline))).unwrap(),
         ] {
             assert_eq!(value["endAt"], "2027-01-15T08:00:00Z");
+            assert!(value.get("pausedRetentionSeconds").unwrap().is_null());
+            assert!(value.get("expiresAt").unwrap().is_null());
         }
+    }
+
+    #[test]
+    fn e2b_compatibility_metadata_always_serializes_and_round_trips() {
+        let expiry = ts(1_800_003_600);
+
+        let mut l = listed(Some(ts(1_800_000_000)));
+        l.paused_retention_seconds = Some(3600);
+        l.expires_at = Some(expiry);
+        let l_val = serde_json::to_value(&l).unwrap();
+        assert_eq!(l_val["pausedRetentionSeconds"], 3600);
+        assert_eq!(l_val["expiresAt"], "2027-01-15T09:00:00Z");
+        let l_rt: ListedSandbox = serde_json::from_value(l_val).unwrap();
+        assert_eq!(l_rt.paused_retention_seconds, Some(3600));
+        assert_eq!(l_rt.expires_at, Some(expiry));
+
+        let mut d = detail(Some(ts(1_800_000_000)));
+        d.paused_retention_seconds = Some(7200);
+        d.expires_at = Some(expiry);
+        let d_val = serde_json::to_value(&d).unwrap();
+        assert_eq!(d_val["pausedRetentionSeconds"], 7200);
+        assert_eq!(d_val["expiresAt"], "2027-01-15T09:00:00Z");
+        let d_rt: SandboxDetail = serde_json::from_value(d_val).unwrap();
+        assert_eq!(d_rt.paused_retention_seconds, Some(7200));
+        assert_eq!(d_rt.expires_at, Some(expiry));
+
+        let legacy_detail = r#"{
+            "templateID": "tpl-1", "sandboxID": "sb-1", "clientID": "host-1",
+            "startedAt": "2023-11-14T22:13:20Z", "cpuCount": 2, "memoryMB": 1024,
+            "envdVersion": "v1", "state": "running"
+        }"#;
+        let parsed_detail: SandboxDetail = serde_json::from_str(legacy_detail).unwrap();
+        assert_eq!(parsed_detail.paused_retention_seconds, None);
+        assert_eq!(parsed_detail.expires_at, None);
     }
 
     #[test]

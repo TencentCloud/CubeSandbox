@@ -2472,6 +2472,8 @@ components:
       - clientID
       - startedAt
       - endAt
+      - pausedRetentionSeconds
+      - expiresAt
       - cpuCount
       - memoryMB
       - state
@@ -2518,11 +2520,17 @@ components:
           description: '"deadline" | "never" | "unknown"; absent when the backend did not report it.'
         envdVersion:
           type: string
+        expiresAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+          description: E2B compatibility field. Always serialized; null means no separate expiry is known.
         lifecycle:
           oneOf:
           - type: 'null'
           - $ref: '#/components/schemas/SandboxLifecycleConfig'
-            description: Persisted lifecycle config; absent when the spec was not read.
+          description: Persisted lifecycle config; absent when the spec was not read.
         memoryMB:
           type: integer
           format: int32
@@ -2535,9 +2543,9 @@ components:
           oneOf:
           - type: 'null'
           - $ref: '#/components/schemas/SandboxNetworkConfigEcho'
-            description: |-
-              Persisted egress config; absent when the spec was not read or when it
-              carried only egress rules (rules never appear on the wire).
+          description: |-
+            Persisted egress config; absent when the spec was not read or when it
+            carried only egress rules (rules never appear on the wire).
         pauseRemoteStatus:
           type:
           - string
@@ -2548,6 +2556,12 @@ components:
           - string
           - 'null'
           description: Active pause snapshot ID when the sandbox is paused.
+        pausedRetentionSeconds:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: E2B compatibility field. Always serialized; null means retention is not configured.
         restartStatus:
           oneOf:
           - type: 'null'
@@ -3170,6 +3184,8 @@ components:
       - clientID
       - startedAt
       - endAt
+      - pausedRetentionSeconds
+      - expiresAt
       - envdVersion
       - cpuCount
       - memoryMB
@@ -3231,11 +3247,17 @@ components:
         errorReason:
           type: string
           description: Stored status or exit reason for the primary container. Omitted when unavailable.
+        expiresAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+          description: E2B compatibility field. Always serialized; null means no separate expiry is known.
         lifecycle:
           oneOf:
           - type: 'null'
           - $ref: '#/components/schemas/SandboxLifecycleConfig'
-            description: Persisted lifecycle config; absent when the spec was not read.
+          description: Persisted lifecycle config; absent when the spec was not read.
         memoryMB:
           type: integer
           format: int32
@@ -3248,9 +3270,9 @@ components:
           oneOf:
           - type: 'null'
           - $ref: '#/components/schemas/SandboxNetworkConfigEcho'
-            description: |-
-              Persisted egress config; absent when the spec was not read or when it
-              carried only egress rules (rules never appear on the wire).
+          description: |-
+            Persisted egress config; absent when the spec was not read or when it
+            carried only egress rules (rules never appear on the wire).
         pauseRemoteStatus:
           type:
           - string
@@ -3261,6 +3283,12 @@ components:
           - string
           - 'null'
           description: Active pause snapshot ID when the sandbox is paused.
+        pausedRetentionSeconds:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: E2B compatibility field. Always serialized; null means retention is not configured.
         restartStatus:
           oneOf:
           - type: 'null'

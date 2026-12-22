@@ -42,6 +42,9 @@ Documentation:
 - `E2B_API_KEY`: API key used by the E2B SDK. For a self-hosted CubeSandbox
   endpoint, use the key accepted by that endpoint.
 - `CUBE_TEMPLATE_ID`: ready CubeSandbox template ID used for sandbox creation.
+- `CUBE_SANDBOX_DOMAIN`: sandbox domain forwarded to the E2B SDK as `domain` for
+  envd URL construction (unless `E2B_DOMAIN` is set explicitly). Defaults to
+  `cube.app`.
 - `SSL_CERT_FILE`: local CA bundle for self-hosted HTTPS sandbox endpoints.
 
 Shared timeout, reporting, tracing, and lifecycle variables are listed in the
@@ -406,7 +409,8 @@ Optional:
   case those five cases are skipped up front, including the CubeProxy
   paused-address-reuse regression; enable it on the E2E deployment to keep
   that coverage.
-- `CUBE_SANDBOX_DOMAIN`: defaults to `cube.app`.
+- `CUBE_SANDBOX_DOMAIN`: defaults to `cube.app`. Also forwarded to the `e2b`
+  SDK as `domain` for envd URL construction unless `E2B_DOMAIN` is set.
 - `SDK_E2E_DEFAULT_TIMEOUT`: default timeout for operations such as explicit
   connect and cleanup resume. Defaults to `120`.
 - `SDK_E2E_API_TIMEOUT`: CubeAPI control-plane request timeout in seconds for

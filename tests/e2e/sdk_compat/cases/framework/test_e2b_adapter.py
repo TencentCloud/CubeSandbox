@@ -9,7 +9,7 @@ import sys
 from types import ModuleType, SimpleNamespace
 
 import pytest
-from adapters.e2b_adapter import E2BAdapter
+from adapters.e2b_adapter import E2BAdapter, _e2b_api_params
 from framework.exceptions import UnsupportedCapability
 
 pytestmark = pytest.mark.framework
@@ -131,3 +131,94 @@ def test_is_running_checks_capability_before_control_plane() -> None:
     with pytest.raises(UnsupportedCapability):
         E2BAdapter(sandbox, e2e_config=SimpleNamespace()).is_running()
     assert get_info_calls == 0
+
+
+def _install_fake_connection_config(
+    monkeypatch: pytest.MonkeyPatch, connection_config_cls: type
+) -> None:
+    e2b_module = ModuleType("e2b")
+    conn_module = ModuleType("e2b.connection_config")
+    conn_module.ConnectionConfig = connection_config_cls
+    e2b_module.connection_config = conn_module
+    monkeypatch.setitem(sys.modules, "e2b", e2b_module)
+    monkeypatch.setitem(sys.modules, "e2b.connection_config", conn_module)
+
+
+def test_e2b_api_params_forwards_cube_sandbox_domain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _ModernConnectionConfig:
+        def __init__(self, api_url=None, api_key=None, validate_api_key=True, domain=None):
+            pass
+
+    _install_fake_connection_config(monkeypatch, _ModernConnectionConfig)
+    monkeypatch.setenv("E2B_API_KEY", "test-key")
+    monkeypatch.delenv("E2B_DOMAIN", raising=False)
+    cfg = SimpleNamespace(
+        cube_api_url="http://127.0.0.1:3000",
+        e2b_validate_api_key=False,
+        cube_sandbox_domain="sandbox.internal",
+    )
+
+    assert _e2b_api_params(cfg) == {
+        "api_url": "http://127.0.0.1:3000",
+        "api_key": "test-key",
+        "validate_api_key": False,
+        "domain": "sandbox.internal",
+    }
+
+
+def test_e2b_api_params_respects_e2b_domain_override_and_omits_blank(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _ModernConnectionConfig:
+        def __init__(self, api_url=None, api_key=None, validate_api_key=True, domain=None):
+            pass
+
+    _install_fake_connection_config(monkeypatch, _ModernConnectionConfig)
+    monkeypatch.setenv("E2B_API_KEY", "test-key")
+    monkeypatch.setenv("E2B_DOMAIN", "custom.e2b.dev")
+    cfg = SimpleNamespace(
+        cube_api_url="http://127.0.0.1:3000",
+        e2b_validate_api_key=False,
+        cube_sandbox_domain="cube.app",
+    )
+    assert _e2b_api_params(cfg)["domain"] == "custom.e2b.dev"
+
+    monkeypatch.delenv("E2B_DOMAIN", raising=False)
+    cfg.cube_sandbox_domain = "   "
+    assert "domain" not in _e2b_api_params(cfg)
+
+
+def test_e2b_api_params_filters_unsupported_legacy_connection_config_kwargs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _LegacyConnectionConfig:
+        def __init__(self, api_url=None, api_key=None):
+            pass
+
+    _install_fake_connection_config(monkeypatch, _LegacyConnectionConfig)
+    monkeypatch.setenv("E2B_API_KEY", "test-key")
+    monkeypatch.delenv("E2B_DOMAIN", raising=False)
+    cfg = SimpleNamespace(
+        cube_api_url="http://127.0.0.1:3000",
+        e2b_validate_api_key=False,
+        cube_sandbox_domain="cube.app",
+    )
+
+    assert _e2b_api_params(cfg) == {
+        "api_url": "http://127.0.0.1:3000",
+        "api_key": "test-key",
+    }
+
+
+def test_e2b_api_params_requires_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("E2B_API_KEY", raising=False)
+    cfg = SimpleNamespace(
+        cube_api_url="http://127.0.0.1:3000",
+        e2b_validate_api_key=False,
+        cube_sandbox_domain="cube.app",
+    )
+
+    with pytest.raises(RuntimeError, match="E2B_API_KEY"):
+        _e2b_api_params(cfg)
