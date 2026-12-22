@@ -5,7 +5,7 @@
 #
 # Build context must contain:
 #   artifacts/vmlinux-bm          # required
-#   artifacts/vmlinux-pvm         # required on amd64; optional on arm64 (no PVM guest)
+#   artifacts/vmlinux-pvm         # required on amd64; optional on arm64 (staged when present)
 #   scripts/component-entrypoint.sh
 #
 # Example:
@@ -39,13 +39,14 @@ ARG CUBE_KERNEL_BM_VERSION=
 ARG CUBE_KERNEL_PVM_VERSION=
 RUN set -eux; \
     mkdir -p ${IMAGE_ROOT}/cube-kernel-scf; \
-    test -f /tmp/kernel-artifacts/vmlinux-bm; \
+    test -s /tmp/kernel-artifacts/vmlinux-bm; \
     cp /tmp/kernel-artifacts/vmlinux-bm ${IMAGE_ROOT}/cube-kernel-scf/vmlinux-bm; \
     ln -sfn vmlinux-bm ${IMAGE_ROOT}/cube-kernel-scf/vmlinux; \
     if [ -f /tmp/kernel-artifacts/vmlinux-pvm ]; then \
+      test -s /tmp/kernel-artifacts/vmlinux-pvm; \
       cp /tmp/kernel-artifacts/vmlinux-pvm ${IMAGE_ROOT}/cube-kernel-scf/vmlinux-pvm; \
     elif [ "${TARGETARCH}" = "arm64" ]; then \
-      echo "skipping vmlinux-pvm on TARGETARCH=${TARGETARCH} (no PVM guest kernel)"; \
+      echo "skipping vmlinux-pvm on TARGETARCH=${TARGETARCH} (optional arm64 PVM asset absent)"; \
     else \
       echo "vmlinux-pvm is required for TARGETARCH=${TARGETARCH:-amd64} cube-kernel images" >&2; \
       exit 1; \

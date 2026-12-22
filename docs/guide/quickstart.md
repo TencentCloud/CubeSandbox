@@ -23,9 +23,11 @@ If you already have an x86_64 or aarch64 (ARM64) Linux server with KVM enabled (
 - **One-click lifecycle prerequisites:** select a CubeProxy image matching the release and provision the root-only `cubemaster.env` and `cube-proxy.env` role files in `/etc/cubesandbox/lifecycle` on the control host (on a fresh single-host install, the installer auto-generates them if absent). The route-cache admin credential belongs only to Proxy and Master. Follow the release's [one-click setup](https://github.com/tencentcloud/CubeSandbox/blob/master/deploy/one-click/README.md) for formats and permissions.
 
 ::: warning ARM64 (aarch64) hosts
-This Quick Start uses **PVM** to enable KVM on standard cloud VMs, and the PVM host kernel is **x86_64-only** (release attachments are `*.x86_64.rpm` / `*_amd64.deb`). PVM does **not** support ARM64.
+This Quick Start uses the prebuilt PVM host kernel packages (`*.x86_64.rpm` / `*_amd64.deb`), which are **x86_64-only**.
 
-On **aarch64 (ARM64)**, use a machine that already exposes native KVM (a physical/bare-metal ARM64 server) and follow [Bare-Metal Deployment](./bare-metal-deploy.md) or [Self-Build Deployment](./self-build-deploy.md) instead — both support aarch64.
+On **aarch64 (ARM64)**:
+- For native KVM (physical/bare-metal ARM64 servers), follow [Bare-Metal Deployment](./bare-metal-deploy.md) or [Self-Build Deployment](./self-build-deploy.md).
+- For **ARM64 PVM** on a host with `FEAT_E0PD` and a separately provisioned ARM PVM host kernel (`kvm-arm.mode=pvm`), follow [PVM Deployment](./pvm-deploy.md).
 :::
 
 ### 🖥 Supported Systems

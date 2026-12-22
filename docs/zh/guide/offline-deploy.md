@@ -22,7 +22,7 @@
 - **虚拟化支持（KVM / PVM）**：
   - 物理机 / 裸金属服务器原生提供 `/dev/kvm`。
   - 无 `/dev/kvm` 的 `x86_64` 云服务器需提前准备 PVM 宿主机内核包（见 [1.2](#download-artifacts) 与 [2.1](#install-pvm-kernel)）。
-  - `aarch64`（ARM64）节点不支持 PVM，宿主机必须本身已启用 KVM。
+  - 在 `aarch64`（ARM64）节点上使用 PVM 时，CPU 必须具备 `FEAT_E0PD` 特性；同时必须通过 `kvm-arm.mode=pvm` 启动 PVM host 内核，并在安装前使用 `test -d /sys/module/kvm/pvm` 与 `test -c /dev/kvm` 确认 PVM sysfs 目录和 `/dev/kvm` 字符设备已就绪。
 - **多节点集群额外要求**：控制节点与所有计算节点之间需配置时间同步（如内网 `chrony` / NTP，避免心跳偏差超过 15 秒导致节点抖动），且内网端口互通（详见[多机集群部署](./multi-node-deploy.md)）。
 
 ### 1.2 下载离线安装产物 {#download-artifacts}
@@ -170,9 +170,11 @@ sudo su root
 
 ### 2.1（仅无 `/dev/kvm` 的 x86_64 云服务器）安装 PVM 宿主内核 {#install-pvm-kernel}
 
-若目标机已有 `/dev/kvm`（物理机 / 裸金属 / 已启用 KVM 的 ARM64 机器），直接跳过本步进入 [2.2](#deploy-control-node)。
+若目标机已有 `/dev/kvm`（物理机 / 裸金属 / 标准 KVM 的 ARM64 机器），直接跳过本步进入 [2.2](#deploy-control-node)。
 
 对于无 `/dev/kvm` 的 `x86_64` 云服务器，先离线安装 [1.2](#download-artifacts) 拷贝过来的 PVM 宿主内核包（RPM / DEB）并重启机器，确认新内核生效后再继续部署（详细命令见 [PVM 部署 — 第一步](./pvm-deploy.md#第一步安装-pvm-宿主机内核)）。
+
+对于 **ARM64 PVM 宿主机**，需提前在具备 `FEAT_E0PD` 的主机上以 `kvm-arm.mode=pvm` 启动支持 ARM PVM 的 host 内核，并确认 `test -d /sys/module/kvm/pvm` 与 `test -c /dev/kvm` 均通过后，再进入 [2.2](#deploy-control-node) 并启用 `CUBE_PVM_ENABLE=1`。
 
 ### 2.2 部署控制节点（或 All-in-One 单机） {#deploy-control-node}
 
@@ -195,7 +197,7 @@ cp env.example .env
 # 按需指定当前节点内网 IP（留空则自动探测 eth0）
 CUBE_SANDBOX_NODE_IP=10.0.0.10
 
-# 若使用 PVM 虚拟机环境，取消注释设为 1
+# 所有 PVM host（包括 ARM PVM host）均需取消注释并设为 1
 # CUBE_PVM_ENABLE=1
 
 # 使用内网仓库覆盖各组件镜像（按实际仓库地址与版本 tag 替换）
@@ -215,8 +217,8 @@ CUBE_SANDBOX_CUBE_EGRESS_IMAGE=harbor.internal/cube/cube-egress:<tag>
 ```
 
 按机器形态对照参考文档（仅用上述本地包安装步骤替代在线安装命令，其余流程一致）：
-- **无 `/dev/kvm` 的云服务器（PVM）**：参考[快速开始](./quickstart.md)。
-- **裸金属 / 已有 KVM 的机器**：参考[裸金属部署](./bare-metal-deploy.md)。
+- **PVM host（x86_64 或 ARM64）**：参考 [PVM 部署](./pvm-deploy.md)。
+- **不使用 PVM 的标准 KVM host**：参考[裸金属部署](./bare-metal-deploy.md)。
 
 ::: tip 离线安装日志说明
 当公网 registry 不可达时，`cube-proxy`、`cube-egress` 会各输出一行 `WARN: pull failed but local image exists; using cached copy` 并自动使用预载镜像，其余服务也会静默使用本地镜像。**这些均属正常预期行为，并非报错。** 仅当出现 `pull failed ... and no local copy is cached` 时，才表示对应镜像未导入或名称不匹配，请回到 [1.4](#prepare-container-images) 核对。

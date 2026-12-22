@@ -137,6 +137,7 @@ detect_host_env() {
 
   grep -q 'hypervisor' /proc/cpuinfo 2>/dev/null && has_hypervisor_flag=1
   grep -qE '\bvmx\b|\bsvm\b' /proc/cpuinfo 2>/dev/null && has_vmx_or_svm=1
+  [[ -d /sys/module/kvm/pvm ]] && has_kvm_pvm_mod=1
   lsmod 2>/dev/null | grep -qE '^kvm_pvm[[:space:]]' && has_kvm_pvm_mod=1
 
   if [[ "${has_kvm_pvm_mod}" -eq 1 ]]; then

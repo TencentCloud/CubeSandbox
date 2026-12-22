@@ -2,9 +2,9 @@ name: Release Kernel Assets
 
 # Triggered by dedicated kernel-release-* tags (artifact-store versions such as
 # kernel-release-v1.0.0 — not OpenCloudOS/PVM source tags). Builds BM guest
-# vmlinux (amd64/arm64), PVM guest vmlinux, and PVM host deb/rpm, then uploads
-# all assets onto the same GitHub Release. Cube product (v*) releases only
-# download from this Release via deploy/release-assets.yaml.
+# vmlinux (amd64/arm64), PVM guest vmlinux (amd64/arm64), and PVM host deb/rpm,
+# then uploads all assets onto the same GitHub Release. Cube product (v*)
+# releases only download from this Release via deploy/release-assets.yaml.
 
 on:
   push:
@@ -24,7 +24,7 @@ env:
   KERNEL_TAG: 6.6.119-49.6
   KERNEL_ARCHIVE_URL: https://cnb.cool/CubeSandbox/OpenCloudOS-Kernel/-/git/archive/6.6.119-49.6.zip
   PVM_KERNEL_TAG: 6.6.117-45.20.cubesandbox
-  PVM_VMLINUX_CACHE_PATH: kernel-cache/vmlinux-pvm
+  PVM_GUEST_KERNEL_TAG: 6.6.117-45.20.2.cubesandbox
 
 defaults:
   run:
@@ -171,11 +171,28 @@ jobs:
           retention-days: 14
 
   build_pvm_guest:
-    name: Build PVM guest vmlinux (x86_64)
+    name: Build PVM guest kernel (${{ matrix.target_arch }})
     needs: ensure_release
-    runs-on: arc-runner-set-16c32g-containerd
+    runs-on: ${{ matrix.runner }}
     container:
       image: ubuntu:24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target_arch: x86_64
+            bundle_arch: amd64
+            runner: arc-runner-set-16c32g-containerd
+            config: deploy/pvm/configs/pvm_guest
+          - target_arch: aarch64
+            bundle_arch: arm64
+            runner: ubuntu-24.04-arm
+            config: deploy/pvm/configs/pvm_guest_arm64.fragment
+    env:
+      TARGET_ARCH: ${{ matrix.target_arch }}
+      BUNDLE_ARCH: ${{ matrix.bundle_arch }}
+      PVM_CONFIG_PATH: ${{ matrix.config }}
+      PVM_VMLINUX_CACHE_PATH: kernel-cache/${{ matrix.target_arch }}/vmlinux-pvm
 
     steps:
       - name: Checkout
@@ -195,11 +212,12 @@ jobs:
             sha256sum \
               deploy/pvm/build-pvm-guest-vmlinux.sh \
               deploy/pvm/common.sh \
-              deploy/pvm/configs/pvm_guest \
+              "${PVM_CONFIG_PATH}" \
               | sha256sum \
               | awk '{print $1}'
           )"
-          echo "cache_key=vmlinux-pvm-${PVM_KERNEL_TAG}-x86_64-${source_hash}-ubuntu-latest" >> "${GITHUB_OUTPUT}"
+          tag_key="${PVM_GUEST_KERNEL_TAG//\//-}"
+          echo "cache_key=vmlinux-pvm-${tag_key}-${TARGET_ARCH}-${source_hash}-ubuntu-latest" >> "${GITHUB_OUTPUT}"
 
       - name: Restore cached PVM vmlinux
         id: restore_pvm_vmlinux
@@ -211,6 +229,8 @@ jobs:
       - name: Build PVM guest vmlinux
         if: steps.restore_pvm_vmlinux.outputs.cache-hit != 'true'
         run: |
+          TARGET_ARCH="${TARGET_ARCH}" \
+          BRANCH="${PVM_GUEST_KERNEL_TAG}" \
           WORK_DIR="${GITHUB_WORKSPACE}/pvm-guest-build" \
           OUTPUT_DIR="${GITHUB_WORKSPACE}/pvm-guest-build/output" \
             bash deploy/pvm/build-pvm-guest-vmlinux.sh
@@ -218,10 +238,16 @@ jobs:
             "${GITHUB_WORKSPACE}/pvm-guest-build/output/vmlinux" \
             "${PVM_VMLINUX_CACHE_PATH}"
 
-      - name: Verify PVM vmlinux
+      - name: Verify PVM guest kernel
         run: |
-          test -f "${PVM_VMLINUX_CACHE_PATH}"
-          file "${PVM_VMLINUX_CACHE_PATH}"
+          test -s "${PVM_VMLINUX_CACHE_PATH}"
+          description="$(file -b "${PVM_VMLINUX_CACHE_PATH}")"
+          echo "${description}"
+          if [[ "${TARGET_ARCH}" == "aarch64" ]]; then
+            grep -qiE 'ARM aarch64|ARM64|Linux kernel ARM64 boot executable Image' <<<"${description}"
+          else
+            grep -qiE 'x86-64|x86_64' <<<"${description}"
+          fi
 
       - name: Save PVM vmlinux cache
         if: steps.restore_pvm_vmlinux.outputs.cache-hit != 'true'
@@ -235,13 +261,13 @@ jobs:
           rm -rf pvm-guest-release-assets
           mkdir -p pvm-guest-release-assets
           install -D -m 0644 "${PVM_VMLINUX_CACHE_PATH}" \
-            pvm-guest-release-assets/vmlinux-pvm-amd64
+            "pvm-guest-release-assets/vmlinux-pvm-${BUNDLE_ARCH}"
 
       - name: Upload PVM guest artifact
         uses: actions/upload-artifact@v4
         with:
-          name: kernel-pvm-guest-amd64
-          path: pvm-guest-release-assets/vmlinux-pvm-amd64
+          name: kernel-pvm-guest-${{ matrix.bundle_arch }}
+          path: pvm-guest-release-assets/vmlinux-pvm-${{ matrix.bundle_arch }}
           if-no-files-found: error
           retention-days: 14
 
@@ -265,6 +291,7 @@ jobs:
 
       - name: Build DEB package
         run: |
+          BRANCH="${PVM_KERNEL_TAG}" \
           WORK_DIR="${GITHUB_WORKSPACE}/pvm-host-build" \
           OUTPUT_DIR="${GITHUB_WORKSPACE}/pvm-host-build/output" \
             bash deploy/pvm/build-pvm-host-kernel-pkg.sh
@@ -310,6 +337,7 @@ jobs:
 
       - name: Build RPM packages (dist-rpm)
         run: |
+          BRANCH="${PVM_KERNEL_TAG}" \
           DIST_RPM_DIST=oc9 \
           WORK_DIR="${GITHUB_WORKSPACE}/pvm-host-build" \
           OUTPUT_DIR="${GITHUB_WORKSPACE}/pvm-host-build/output" \
@@ -394,9 +422,10 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           ls -lhR kernel-release-assets
-          test -f kernel-release-assets/vmlinux-amd64
-          test -f kernel-release-assets/vmlinux-arm64
-          test -f kernel-release-assets/vmlinux-pvm-amd64
+          test -s kernel-release-assets/vmlinux-amd64
+          test -s kernel-release-assets/vmlinux-arm64
+          test -s kernel-release-assets/vmlinux-pvm-amd64
+          test -s kernel-release-assets/vmlinux-pvm-arm64
 
           has_rpm=1
           expected_packages=(
@@ -464,7 +493,8 @@ jobs:
                   "archive_url": os.environ["KERNEL_ARCHIVE_URL"],
               },
               "pvm": {
-                  "source_tag": os.environ["PVM_KERNEL_TAG"],
+                  "source_tag": os.environ["PVM_GUEST_KERNEL_TAG"],
+                  "host_source_tag": os.environ["PVM_KERNEL_TAG"],
               },
           }
           path = "kernel-release-assets/kernel-metadata.json"
@@ -486,6 +516,7 @@ jobs:
             kernel-release-assets/vmlinux-amd64
             kernel-release-assets/vmlinux-arm64
             kernel-release-assets/vmlinux-pvm-amd64
+            kernel-release-assets/vmlinux-pvm-arm64
             kernel-release-assets/*.deb
             kernel-release-assets/*.rpm
           )

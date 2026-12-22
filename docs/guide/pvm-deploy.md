@@ -1,6 +1,6 @@
 # PVM Deployment
 
-> **When to use this guide:** Your cloud server does not expose `/dev/kvm` (nested virtualization is blocked by the cloud provider). If your machine already has KVM support, refer to [Quick Start](./quickstart.md) or [Self-Build Deployment](./self-build-deploy.md) instead.
+> **When to use this guide:** Use it for an x86_64 cloud server that does not initially expose `/dev/kvm`, or for an ARM64 host configured to run ARM PVM. For a standard KVM deployment that does not use PVM, refer to [Quick Start](./quickstart.md) or [Self-Build Deployment](./self-build-deploy.md) instead.
 
 ::: warning Production Use
 If you plan to use Cube Sandbox in a production environment, please refer to the [Network Hardening](./network-hardening.md) guide to secure your deployment before exposing services to untrusted networks.
@@ -25,10 +25,23 @@ PVM was originally proposed in the paper [*PVM: Efficient Shadow Paging for Depl
 
 ## Prerequisites
 
-- **x86_64** Linux server (cloud server or physical machine)
+- **x86_64 or aarch64 (ARM64)** Linux server (cloud server or physical machine)
 - **Root access**
-- **No `/dev/kvm` required** — PVM provides KVM capability after the kernel switch
+- On x86_64, no initial `/dev/kvm` is required — PVM provides KVM capability after the kernel switch
+- On ARM64, the CPU must implement the `FEAT_E0PD` architectural feature, the PVM host kernel must be booted with `kvm-arm.mode=pvm`, and `/dev/kvm` must appear as a character device before Cube Sandbox is installed
 - All other requirements are the same as [Quick Start](./quickstart.md#prerequisites) (≥ 8 GB RAM, XFS-capable storage for `/data/cubelet`, etc.)
+
+::: warning ARM PVM host requirement
+ARM PVM currently requires an ARM CPU that implements `FEAT_E0PD`; CPUs without this architectural feature are not supported. Installing the guest kernel alone does not enable ARM PVM. Add `kvm-arm.mode=pvm` to the **PVM host kernel command line**, reboot, and verify both the active command line and KVM device:
+
+```bash
+grep -qw 'kvm-arm.mode=pvm' /proc/cmdline
+test -d /sys/module/kvm/pvm
+test -c /dev/kvm && ls -l /dev/kvm
+```
+
+Do not continue with Cube Sandbox installation if any command fails. A missing `/sys/module/kvm/pvm` or `/dev/kvm` means the ARM PVM host is not ready; check the bootloader configuration, active host kernel, and host kernel PVM support first.
+:::
 
 ::: warning Run all commands as root
 Every command in this guide must be run as **root**. Switch to the root user first:
@@ -42,9 +55,9 @@ Then run all subsequent commands directly in the root shell.
 
 ## Step 0: Provision a Cloud Server
 
-Purchase an **x86_64** cloud server from any cloud provider — no special requirements apply.
+Provision an **x86_64 or ARM64** server that meets the prerequisites above. On ARM64, confirm that the CPU provides `FEAT_E0PD` and that the host kernel supports ARM PVM; the generic x86_64 PVM packages described below do not provide that support.
 
-**OpenCloudOS 9 (RPM-based) is the recommended OS.** The Cube Sandbox PVM host kernel is built on the OpenCloudOS kernel, so choosing OpenCloudOS 9 gives the best compatibility with the fewest distribution-specific differences to handle. Other mainstream distributions — Ubuntu, Debian, CentOS, etc. — are equally supported; just follow the corresponding section below.
+**OpenCloudOS 9 (RPM-based) is the recommended OS for the packaged x86_64 path.** The Cube Sandbox PVM host kernel is built on the OpenCloudOS kernel, so choosing OpenCloudOS 9 gives the best compatibility with the fewest distribution-specific differences to handle. Other mainstream distributions — Ubuntu, Debian, CentOS, etc. — are equally supported; just follow the corresponding section below.
 
 > 📌 **Shortcut for OpenCloudOS 9 users**
 > The Cube PVM host kernel package is also available on the official OpenCloudOS yum repository — `dnf install` installs it directly, no manual rpm download needed, and the whole deployment takes about 5 commands.
@@ -57,6 +70,10 @@ Purchase an **x86_64** cloud server from any cloud provider — no special requi
 :::
 
 ## Step 1: Install the PVM Host Kernel
+
+::: warning ARM64 host kernel provisioning
+The RPM/DEB package instructions below currently describe the x86_64 PVM host kernel. ARM PVM users must provision an ARM64 PVM-capable host kernel separately, add `kvm-arm.mode=pvm` to its kernel command line, reboot into that kernel, and confirm `test -c /dev/kvm` succeeds before continuing to Step 2.
+:::
 
 ### Download the kernel package
 
@@ -133,27 +150,31 @@ bash <(curl -fsSL \
 reboot
 ```
 
-After rebooting, confirm you are running the PVM kernel and that the KVM module loads successfully:
+After rebooting, verify the PVM host according to its architecture.
+
+For **x86_64**, confirm the packaged PVM kernel is active and load its KVM module:
 
 ```bash
-# Confirm the kernel version
 uname -r
 # Expected output contains: cubesandbox
 # (RPM: e.g. 6.6.117-45.20.cubesandbox.oc9.x86_64; DEB: *-opencloudos9.cubesandbox.pvm.host*)
 
-# Load the PVM KVM module
 modprobe kvm_pvm
+lsmod | grep kvm_pvm
+test -c /dev/kvm && ls -l /dev/kvm
 
-# Confirm the module is loaded
-lsmod | grep kvm
-# Expected output includes kvm_pvm
-```
-
-Configure `kvm_pvm` to load automatically on boot:
-
-```bash
 echo 'kvm_pvm' > /etc/modules-load.d/kvm-pvm.conf
 ```
+
+For **ARM64**, confirm the required host mode is active and `/dev/kvm` is a character device:
+
+```bash
+uname -r
+grep -qw 'kvm-arm.mode=pvm' /proc/cmdline
+test -c /dev/kvm && ls -l /dev/kvm
+```
+
+Do not run `modprobe kvm_pvm` on ARM64; that module step belongs to the x86_64 PVM host path.
 
 ::: tip Already have Cube Sandbox installed?
 If you have a running Cube Sandbox installation using the standard kernel, **you do not need to reinstall it**. Simply reboot into the PVM kernel and proceed to [Step 2](#step-2-install-cube-sandbox-with-pvm-enabled).
@@ -162,12 +183,14 @@ If you have a running Cube Sandbox installation using the standard kernel, **you
 ## Step 2: Install Cube Sandbox with PVM Enabled
 
 ::: tip Why `CUBE_PVM_ENABLE=1`?
-The release bundle ships two guest kernels: a standard one (`vmlinux`) and a PVM-optimized one (`vmlinux-pvm`). Setting `CUBE_PVM_ENABLE=1` tells the installer to use the PVM guest kernel as the active runtime kernel. Without this flag, the standard guest kernel is used and PVM has no effect.
+The release bundle ships two guest kernels: a standard one (`vmlinux-bm`) and a PVM-optimized one (`vmlinux-pvm`). Setting `CUBE_PVM_ENABLE=1` tells the installer to point the active `vmlinux` symlink at `vmlinux-pvm`. Without this flag, `vmlinux-bm` is selected and PVM has no effect.
 :::
 
-### Option A: Online Install (Recommended)
+### Option A: Online Install (Recommended on `x86_64`)
 
-The online install script downloads the release bundle to a temporary directory before running `install.sh`. Because the temporary directory contains no `.env` file, the `CUBE_PVM_ENABLE=1` environment variable takes effect directly:
+The online install script downloads the release bundle to a temporary directory before running `install.sh`. Because the temporary directory contains no `.env` file, the `CUBE_PVM_ENABLE=1` environment variable takes effect directly.
+
+> **ARM64 (`aarch64`) note:** `online-install.sh` auto-discovers `x86_64` (`amd64`) release bundles only. On ARM64, either pass `--url=<arm64-bundle-url>` to `online-install.sh` or use [Option B](#option-b-manual-download) with the `arm64` tarball.
 
 ```bash
 # Using GitHub (default)
@@ -190,11 +213,11 @@ curl -sL https://github.com/tencentcloud/CubeSandbox/raw/master/deploy/one-click
 
 ### Option B: Manual Download
 
-Download `cube-sandbox-one-click-<sha>.tar.gz` from [GitHub Releases](https://github.com/TencentCloud/CubeSandbox/releases), extract it, and pass the environment variable inline:
+Download `cube-sandbox-one-click-<version>-<arch>.tar.gz` (`amd64` or `arm64`) from [GitHub Releases](https://github.com/TencentCloud/CubeSandbox/releases), extract it, and pass the environment variable inline:
 
 ```bash
-tar -xzf cube-sandbox-one-click-<sha>.tar.gz
-cd cube-sandbox-one-click-<sha>
+tar -xzf cube-sandbox-one-click-<version>-<arch>.tar.gz
+cd cube-sandbox-one-click-<version>-<arch>
 
 # The extracted directory contains no .env file, so the env variable takes effect
 CUBE_PVM_ENABLE=1 ./install.sh
@@ -218,7 +241,7 @@ grep CUBE_PVM_ENABLE .env   # Verify: expected CUBE_PVM_ENABLE=1
 The install log should contain:
 
 ```
-[one-click] CUBE_PVM_ENABLE=1, installed PVM guest kernel as .../cube-kernel-scf/vmlinux
+[one-click] CUBE_PVM_ENABLE=1, selected PVM guest kernel: .../cube-kernel-scf/vmlinux -> vmlinux-pvm
 ```
 
 ## Step 3: Verify the PVM Environment
@@ -228,10 +251,14 @@ The install log should contain:
 grep CUBE_PVM_ENABLE /usr/local/services/cubetoolbox/.one-click.env
 # Expected: CUBE_PVM_ENABLE=1
 
-# Confirm the KVM device is available
-ls -la /dev/kvm
+# Confirm /dev/kvm exists and is a character device
+test -c /dev/kvm && ls -l /dev/kvm
 
-# Confirm the PVM KVM module is loaded
+# ARM PVM: confirm the required host kernel command-line parameter and sysfs marker are active
+grep -qw 'kvm-arm.mode=pvm' /proc/cmdline
+test -d /sys/module/kvm/pvm
+
+# x86_64 PVM: confirm the PVM KVM module is loaded
 lsmod | grep kvm_pvm
 ```
 
@@ -263,17 +290,30 @@ sudo rm -rf /usr/local/services/cubetoolbox
 
 ## Troubleshooting
 
-**Q1: Install log shows `using ordinary guest kernel` instead of the PVM guest kernel**
+**Q1: Install log shows `selected ordinary guest kernel` instead of the PVM guest kernel**
 
 **A:** This is almost always caused by a `.env` file containing `CUBE_PVM_ENABLE=0` overriding the environment variable. See the warning in [Option B](#option-b-manual-download) above.
 
 ---
 
-**Q2: `lsmod | grep kvm_pvm` returns no output, or `/dev/kvm` does not exist**
+**Q2: `/dev/kvm` does not exist or is not a character device**
 
-**A:** Run `uname -r` to confirm you rebooted into the PVM kernel (the version string should contain `cubesandbox`). Once confirmed, run `modprobe kvm_pvm` manually. If it still fails, verify the kernel packages are installed correctly:
+**A:** First run `uname -r` to confirm that the intended PVM host kernel is active.
+
+On **ARM64**, verify the required kernel command-line parameter and KVM PVM sysfs directory. If any check fails, fix the bootloader configuration or use an ARM PVM-capable host kernel, then reboot:
 
 ```bash
+grep -qw 'kvm-arm.mode=pvm' /proc/cmdline
+test -d /sys/module/kvm/pvm
+test -c /dev/kvm
+```
+
+On **x86_64**, run `modprobe kvm_pvm` and verify the installed PVM kernel packages:
+
+```bash
+modprobe kvm_pvm
+lsmod | grep kvm_pvm
+
 # RPM-based (expect kernel, kernel-core, kernel-modules, kernel-devel and kernel-headers)
 rpm -qa | grep cubesandbox
 

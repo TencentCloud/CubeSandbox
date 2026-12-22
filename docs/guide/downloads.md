@@ -53,7 +53,7 @@ You only need these when [building the release bundle yourself](./self-build-dep
 ```bash
 # Guest kernels (published under kernel-release-*, filenames are stable)
 wget "https://github.com/TencentCloud/CubeSandbox/releases/download/kernel-release-260812-1/vmlinux-amd64"    # bare-metal/KVM; use vmlinux-arm64 on aarch64
-wget "https://github.com/TencentCloud/CubeSandbox/releases/download/kernel-release-260812-1/vmlinux-pvm-amd64" # PVM guest kernel (x86_64 only)
+wget "https://github.com/TencentCloud/CubeSandbox/releases/download/kernel-release-260812-1/vmlinux-pvm-amd64" # PVM guest kernel; use vmlinux-pvm-arm64 on aarch64
 
 # Guest image (published under guest-image-*, contains cube-guest-image-cpu.img)
 wget https://github.com/TencentCloud/CubeSandbox/releases/download/guest-image-260820-1/cube-guest-image-amd64.tar.gz

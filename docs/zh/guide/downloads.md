@@ -53,7 +53,7 @@ PVM 部署中，唯一需要手动下载的就是宿主机内核包 —— 装�
 ```bash
 # guest 内核（发布在 kernel-release-* 下，文件名固定）
 wget "https://cnb.cool/CubeSandbox/CubeSandbox/-/releases/download/kernel-release-260812-1/vmlinux-amd64"       # 裸金属/KVM，aarch64 用 vmlinux-arm64
-wget "https://cnb.cool/CubeSandbox/CubeSandbox/-/releases/download/kernel-release-260812-1/vmlinux-pvm-amd64"    # PVM guest 内核（仅 x86_64）
+wget "https://cnb.cool/CubeSandbox/CubeSandbox/-/releases/download/kernel-release-260812-1/vmlinux-pvm-amd64"    # PVM guest 内核，aarch64 用 vmlinux-pvm-arm64
 
 # guest 镜像（发布在 guest-image-* 下，内含 cube-guest-image-cpu.img）
 wget https://cnb.cool/CubeSandbox/CubeSandbox/-/releases/download/guest-image-260820-1/cube-guest-image-amd64.tar.gz

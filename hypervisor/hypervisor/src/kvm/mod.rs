@@ -951,7 +951,10 @@ impl KvmHypervisor {
             return Err(hypervisor::HypervisorError::IncompatibleApiVersion);
         }
 
-        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+        #[cfg_attr(
+            not(any(target_arch = "x86_64", target_arch = "aarch64")),
+            allow(unused_mut)
+        )]
         let mut hypervisor_type = HypervisorType::Kvm;
 
         #[cfg(target_arch = "x86_64")]
@@ -961,6 +964,14 @@ impl KvmHypervisor {
             .unwrap_or(false)
         {
             hypervisor_type = HypervisorType::KvmPvm;
+        }
+
+        // ARM PVM does not currently expose a userspace KVM capability like
+        // the x86 PVM MSR. Use KVM's PVM sysfs directory as the runtime boundary
+        // so the same aarch64 binary keeps ordinary KVM semantics on non-PVM hosts.
+        #[cfg(target_arch = "aarch64")]
+        {
+            hypervisor_type = detect_arm_pvm_type(std::path::Path::new("/sys/module/kvm/pvm"))?;
         }
 
         Ok(Arc::new(KvmHypervisor {
@@ -2402,5 +2413,59 @@ impl KvmVcpu {
             .unwrap()
             .set_vcpu_events(events)
             .map_err(|e| cpu::HypervisorCpuError::SetVcpuEvents(e.into()))
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", test))]
+fn detect_arm_pvm_type(sysfs_pvm_path: &std::path::Path) -> hypervisor::Result<HypervisorType> {
+    match std::fs::symlink_metadata(sysfs_pvm_path) {
+        Ok(meta) if meta.is_dir() => Ok(HypervisorType::KvmPvm),
+        Ok(_) => Ok(HypervisorType::Kvm),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(HypervisorType::Kvm),
+        Err(err) => Err(hypervisor::HypervisorError::HypervisorCreate(anyhow!(
+            "Failed to inspect {}: {}",
+            sysfs_pvm_path.display(),
+            err
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod arm_pvm_detection_tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use vmm_sys_util::tempdir::TempDir;
+
+    #[test]
+    fn detects_arm_pvm_only_for_real_directory() {
+        let dir = TempDir::new().unwrap();
+
+        let missing = dir.as_path().join("pvm-missing");
+        assert!(matches!(
+            detect_arm_pvm_type(&missing).unwrap(),
+            HypervisorType::Kvm
+        ));
+
+        let pvm_dir = dir.as_path().join("pvm");
+        fs::create_dir(&pvm_dir).unwrap();
+        assert!(matches!(
+            detect_arm_pvm_type(&pvm_dir).unwrap(),
+            HypervisorType::KvmPvm
+        ));
+
+        let regular_file = dir.as_path().join("pvm-file");
+        fs::write(&regular_file, b"").unwrap();
+        assert!(matches!(
+            detect_arm_pvm_type(&regular_file).unwrap(),
+            HypervisorType::Kvm
+        ));
+
+        let link = dir.as_path().join("pvm-link");
+        symlink(&pvm_dir, &link).unwrap();
+        assert!(matches!(
+            detect_arm_pvm_type(&link).unwrap(),
+            HypervisorType::Kvm
+        ));
     }
 }

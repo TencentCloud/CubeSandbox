@@ -23,9 +23,11 @@
 - **一键安装的生命周期配置：** 选择与发布包匹配的 CubeProxy 镜像，在控制主机的 `/etc/cubesandbox/lifecycle` 下准备仅 root 可读的 `cubemaster.env` 和 `cube-proxy.env`（全新单机安装未预置时安装器会自动生成）。路由缓存管理凭据仅由 Proxy 和 Master 持有。格式与权限见相应版本的[一键部署说明](https://github.com/tencentcloud/CubeSandbox/blob/master/deploy/one-click/README_zh.md)。
 
 ::: warning ARM64（aarch64）主机
-本快速开始通过 **PVM** 在普通云服务器上启用 KVM，而 PVM 宿主机内核**仅支持 x86_64**（发布附件为 `*.x86_64.rpm` / `*_amd64.deb`）。PVM **不支持** ARM64。
+本快速开始使用的预编译 PVM 宿主机内核包（`*.x86_64.rpm` / `*_amd64.deb`）**仅提供 x86_64 版本**。
 
-在 **aarch64（ARM64）** 上，请使用本身已提供原生 KVM 的机器（物理机 / 裸金属 ARM64 服务器），改为参阅[裸金属 / 物理机部署](./bare-metal-deploy.md)或[本地构建部署](./self-build-deploy.md) —— 两者均支持 aarch64。
+在 **aarch64（ARM64）** 上：
+- 若使用原生 KVM（物理机 / 裸金属 ARM64 服务器），请参阅[裸金属 / 物理机部署](./bare-metal-deploy.md)或[本地构建部署](./self-build-deploy.md)。
+- 若在具备 `FEAT_E0PD` 且已单独准备 ARM PVM 宿主机内核（`kvm-arm.mode=pvm`）的主机上运行 **ARM64 PVM**，请参阅[PVM 部署](./pvm-deploy.md)。
 :::
 
 ### 🖥 受支持的系统

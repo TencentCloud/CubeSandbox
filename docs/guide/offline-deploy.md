@@ -22,7 +22,7 @@ Target host requirements are identical to an online deployment (see [Quick Start
 - **Virtualization (KVM / PVM)**:
   - Bare-metal hosts provide native `/dev/kvm`.
   - `x86_64` cloud VMs without `/dev/kvm` require the PVM host kernel package (see [1.2](#download-artifacts) and [2.1](#install-pvm-kernel)).
-  - `aarch64` (ARM64) machines do not support PVM and must already expose `/dev/kvm`.
+  - ARM PVM on `aarch64` requires a CPU with `FEAT_E0PD`. Boot the PVM host kernel with `kvm-arm.mode=pvm`, then verify that `/sys/module/kvm/pvm` exists (`test -d /sys/module/kvm/pvm`) and `/dev/kvm` exists as a character device (`test -c /dev/kvm`) before installation.
 - **Multi-node cluster requirements**: keep time synchronized across control and compute nodes (e.g., internal `chrony` / NTP so clock skew stays well within the 15-second heartbeat window) and verify internal port reachability (see [Multi-Node Cluster](./multi-node-deploy.md)).
 
 ### 1.2 Download Offline Release Artifacts {#download-artifacts}
@@ -170,9 +170,11 @@ sudo su root
 
 ### 2.1 (x86_64 Cloud VMs Without `/dev/kvm` Only) Install the PVM Host Kernel {#install-pvm-kernel}
 
-If your target node already has `/dev/kvm` (bare metal or KVM-enabled ARM64 hosts), skip ahead to [2.2](#deploy-control-node).
+If your target node already has `/dev/kvm` (bare metal or standard KVM-enabled ARM64 hosts), skip ahead to [2.2](#deploy-control-node).
 
 For `x86_64` cloud VMs without `/dev/kvm`, install the PVM host kernel package (RPM / DEB) transferred in [1.2](#download-artifacts), reboot into the new kernel, and verify it is active before continuing (see [PVM Deployment — Step 1](./pvm-deploy.md#step-1-install-the-pvm-host-kernel)).
+
+For **ARM64 PVM hosts**, provision and boot your `FEAT_E0PD`-compatible ARM64 PVM host kernel with `kvm-arm.mode=pvm`, then verify `test -d /sys/module/kvm/pvm` and `test -c /dev/kvm` before continuing to [2.2](#deploy-control-node) with `CUBE_PVM_ENABLE=1`.
 
 ### 2.2 Deploy the Control Node (or All-in-One Single Node) {#deploy-control-node}
 
@@ -195,7 +197,7 @@ Adjust the node IP, external MySQL/Redis settings (if used) and PVM toggle. Prov
 # Optional explicit node private IP (auto-detected from eth0 when unset)
 CUBE_SANDBOX_NODE_IP=10.0.0.10
 
-# Set to 1 on x86_64 cloud VMs running the PVM host kernel
+# Set to 1 on every PVM host, including ARM PVM hosts
 # CUBE_PVM_ENABLE=1
 
 # Override container images with your internal registry references
@@ -215,8 +217,8 @@ CUBE_SANDBOX_CUBE_EGRESS_IMAGE=harbor.internal/cube/cube-egress:<tag>
 ```
 
 Match the rest of your workflow to your host type (replacing only the online install command with the offline bundle steps above):
-- **Cloud VM without `/dev/kvm` (PVM)**: follow [Quick Start](./quickstart.md).
-- **Bare metal / KVM-enabled hosts**: follow [Bare-Metal Deployment](./bare-metal-deploy.md).
+- **PVM hosts (x86_64 or ARM64)**: follow [PVM Deployment](./pvm-deploy.md).
+- **Standard KVM hosts that do not use PVM**: follow [Bare-Metal Deployment](./bare-metal-deploy.md).
 
 ::: tip Expected log output during offline installs
 When the upstream registry is unreachable, `cube-proxy` and `cube-egress` each log `WARN: pull failed but local image exists; using cached copy` and proceed with the cached local image, while the other containers reuse theirs silently. **This is expected behavior, not an error.** Only `pull failed ... and no local copy is cached` indicates a missing or mismatched image — recheck [1.4](#prepare-container-images).

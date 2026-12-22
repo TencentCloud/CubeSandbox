@@ -44,7 +44,7 @@ Each physical machine or VM serving as a compute node must satisfy:
 
 - **Virtualization capability (choose one)**:
   - **Physical machine / bare-metal server / VM with nested virtualization**: `x86_64` or `aarch64` (ARM64) Linux host with native `/dev/kvm` available (`ls -la /dev/kvm`).
-  - **Standard cloud VM without `/dev/kvm`**: `x86_64` only. Install the **PVM host kernel** first and reboot (recommended OS: **OpenCloudOS 9**; Ubuntu, Debian, RHEL, and CentOS are also supported), then deploy with `CUBE_PVM_ENABLE=1`.
+  - **Standard cloud VM without `/dev/kvm` (`x86_64`) or ARM64 PVM host**: On `x86_64`, install the **PVM host kernel** first and reboot (recommended OS: **OpenCloudOS 9**; Ubuntu, Debian, RHEL, and CentOS are also supported); on `aarch64`, use a `FEAT_E0PD` host booted with an ARM PVM host kernel (`kvm-arm.mode=pvm` and `/sys/module/kvm/pvm`). Then deploy with `CUBE_PVM_ENABLE=1` (see [PVM Deployment](./pvm-deploy.md)).
 - **Hardware specs**: Minimum **4 vCPU, 8 GiB RAM**, >= 50 GB system disk; for production, **16 vCPU, 32 GiB+ RAM** with a dedicated data disk is recommended.
 - **Filesystem (mandatory)**: `/data/cubelet` **must** be on an **XFS** filesystem (`df -T /data/cubelet` reports `xfs`). Otherwise `install-compute.sh` fails fast during preflight. For production, format and mount a dedicated data disk as XFS at `/data/cubelet`.
 - **Container runtime (mandatory)**: **Docker** installed and running (**Snap Docker is not supported** and rejected by preflight). Even though compute nodes run MicroVMs rather than Docker containers for sandboxes, `cube-egress` runs as a host-network Docker container.
@@ -492,7 +492,7 @@ Run all commands below as **root** (`sudo su root`) on each compute node.
   lsmod | grep kvm
   ```
 
-- **Case B: Standard cloud VM without `/dev/kvm` (`x86_64` only)**
+- **Case B: Standard cloud VM without `/dev/kvm` (`x86_64` packaged PVM host kernel; ARM64 PVM hosts must provision their own `FEAT_E0PD` + `kvm-arm.mode=pvm` kernel)**
 
   Follow [PVM Deployment — Step 1: Install the PVM Host Kernel](./pvm-deploy.md#step-1-install-the-pvm-host-kernel) to install the PVM host kernel and reboot:
 
@@ -755,9 +755,10 @@ kubectl get secret -n cube-system cube-egress-ca \
 df -T /data/cubelet            # Expected: xfs
 ls -la /dev/kvm                # Expected: present and readable/writable
 
-# PVM VMs only:
-uname -r                       # Expected: includes cubesandbox
-lsmod | grep kvm_pvm           # Expected: kvm_pvm loaded
+# PVM hosts only:
+uname -r                       # Expected: PVM host kernel (includes cubesandbox on x86_64)
+lsmod | grep kvm_pvm           # x86_64 PVM: expected kvm_pvm loaded
+test -d /sys/module/kvm/pvm    # ARM64 PVM: expected PVM sysfs directory present
 grep CUBE_PVM_ENABLE /usr/local/services/cubetoolbox/.one-click.env   # Expected: =1
 ```
 

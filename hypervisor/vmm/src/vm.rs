@@ -533,21 +533,77 @@ impl VmOps for VmOpsHandler {
     }
 }
 
-pub fn physical_bits(max_phys_bits: u8, hypervisor_type: HypervisorType) -> u8 {
-    let host_phys_bits = get_host_cpu_phys_bits();
+#[cfg(target_arch = "aarch64")]
+const PVM_MAX_PHYS_BITS: u8 = 38;
+#[cfg(not(target_arch = "aarch64"))]
+const PVM_MAX_PHYS_BITS: u8 = 43;
 
-    let guest_phys_bits = if matches!(hypervisor_type, HypervisorType::KvmPvm) {
-        cmp::min(max_phys_bits, 43)
+fn guest_physical_bits(max_phys_bits: u8, hypervisor_type: HypervisorType) -> u8 {
+    if matches!(hypervisor_type, HypervisorType::KvmPvm) {
+        // ARM PVM guests currently use a VA39 kernel. Keep RAM, MMIO, and
+        // virtio-pmem below the 38-bit boundary covered by its linear map.
+        cmp::min(max_phys_bits, PVM_MAX_PHYS_BITS)
     } else {
         max_phys_bits
-    };
+    }
+}
+
+fn clamp_physical_bits(
+    host_phys_bits: u8,
+    max_phys_bits: u8,
+    hypervisor_type: HypervisorType,
+) -> u8 {
+    cmp::min(
+        host_phys_bits,
+        guest_physical_bits(max_phys_bits, hypervisor_type),
+    )
+}
+
+pub fn physical_bits(max_phys_bits: u8, hypervisor_type: HypervisorType) -> u8 {
+    let host_phys_bits = get_host_cpu_phys_bits();
+    let guest_phys_bits = guest_physical_bits(max_phys_bits, hypervisor_type);
 
     debug!(
         "physical bits {:?} for hypervisor {:?}",
         guest_phys_bits, hypervisor_type
     );
 
-    cmp::min(host_phys_bits, guest_phys_bits)
+    clamp_physical_bits(host_phys_bits, max_phys_bits, hypervisor_type)
+}
+
+#[cfg(test)]
+mod physical_bits_tests {
+    use super::*;
+
+    #[test]
+    fn limits_pvm_without_changing_plain_kvm() {
+        #[cfg(target_arch = "aarch64")]
+        const EXPECTED_PVM_MAX: u8 = 38;
+        #[cfg(not(target_arch = "aarch64"))]
+        const EXPECTED_PVM_MAX: u8 = 43;
+
+        assert_eq!(PVM_MAX_PHYS_BITS, EXPECTED_PVM_MAX);
+        assert_eq!(
+            guest_physical_bits(EXPECTED_PVM_MAX, HypervisorType::KvmPvm),
+            EXPECTED_PVM_MAX
+        );
+        assert_eq!(
+            guest_physical_bits(EXPECTED_PVM_MAX + 1, HypervisorType::KvmPvm),
+            EXPECTED_PVM_MAX
+        );
+        assert_eq!(
+            guest_physical_bits(46, HypervisorType::KvmPvm),
+            EXPECTED_PVM_MAX
+        );
+        assert_eq!(guest_physical_bits(36, HypervisorType::KvmPvm), 36);
+        assert_eq!(guest_physical_bits(46, HypervisorType::Kvm), 46);
+        assert_eq!(clamp_physical_bits(36, 46, HypervisorType::KvmPvm), 36);
+        assert_eq!(
+            clamp_physical_bits(48, 46, HypervisorType::KvmPvm),
+            EXPECTED_PVM_MAX
+        );
+        assert_eq!(clamp_physical_bits(40, 46, HypervisorType::Kvm), 40);
+    }
 }
 
 pub struct Vm {

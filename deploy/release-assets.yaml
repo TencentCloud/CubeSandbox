@@ -9,7 +9,7 @@
 # Each kernel family may point at a different Release:
 #   kernel_bm_amd64  → vmlinux-amd64 (+ kernel-metadata.json)
 #   kernel_bm_arm64  → vmlinux-arm64 (+ kernel-metadata.json)
-#   kernel_pvm       → vmlinux-pvm-amd64 + PVM host deb/rpm (+ kernel-metadata.json)
+#   kernel_pvm       → vmlinux-pvm-{amd64,arm64} + PVM host deb/rpm (+ kernel-metadata.json)
 #
 # Each pinned kernel-release-* must include kernel-metadata.json so product
 # releases can record BM/PVM source tags in release-manifest.json.

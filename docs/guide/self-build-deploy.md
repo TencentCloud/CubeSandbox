@@ -72,6 +72,7 @@ wget -O deploy/one-click/assets/kernel-artifacts/vmlinux \
 # If the target host deploys with PVM, also fetch the PVM guest kernel
 wget -O deploy/one-click/assets/kernel-artifacts/vmlinux-pvm \
   "https://github.com/TencentCloud/CubeSandbox/releases/download/kernel-release-260812-1/vmlinux-pvm-amd64"
+# (use vmlinux-pvm-arm64 on aarch64)
 ```
 
 The tag above is an example — see [Downloads & Releases](./downloads.md) for the latest tag, the CNB mirror, and the full asset list.

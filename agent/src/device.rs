@@ -13,7 +13,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use tokio::sync::Mutex;
 
 use crate::linux_abi::*;
@@ -316,32 +317,140 @@ pub async fn wait_for_pmem_device(sandbox: &Arc<Mutex<Sandbox>>, devpath: &str) 
 // Same shape as CubeVirtioBlkPciMatcher. virtio-fs has no child device node,
 // and its virtio `add` uevent is emitted before probe registers the mount tag.
 // The `bind` uevent is the one that arrives after the driver is ready.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct CubeVirtioFsPciMatcher {
-    prefix: String,
+    pci_addr: String,
 }
 
 impl CubeVirtioFsPciMatcher {
-    fn new(pcipath: &str) -> Self {
-        Self {
-            prefix: format!("{}/{}", create_pci_root_bus_path(), pcipath),
-        }
+    fn new(pcipath: &str) -> Result<Self> {
+        let pci_addr = pci::Address::from_str(pcipath)?;
+        Ok(Self {
+            pci_addr: pci_addr.to_string(),
+        })
     }
+
+    // A virtio device is ready once its PCI function has a virtio child whose
+    // driver symlink points at virtio-fs. Checking sysfs closes two races that
+    // uevents alone cannot: the bind may arrive before the RPC waiter is
+    // registered, or before cube-agent starts listening during guest boot.
+    fn is_ready_in_sysfs(&self, sysfs_root: &Path) -> bool {
+        let Ok(entries) = fs::read_dir(sysfs_root.join("bus/pci/devices").join(&self.pci_addr))
+        else {
+            return false;
+        };
+
+        entries.filter_map(Result::ok).any(|entry| {
+            let name = entry.file_name();
+            if !name.as_bytes().starts_with(b"virtio") {
+                return false;
+            }
+            fs::read_link(entry.path().join("driver"))
+                .ok()
+                .and_then(|driver| driver.file_name().map(|name| name == "virtio-fs"))
+                .unwrap_or(false)
+        })
+    }
+}
+
+fn rescan_pci_bus(sysfs_root: &Path) -> std::io::Result<()> {
+    fs::write(sysfs_root.join("bus/pci/rescan"), b"1")
+}
+
+fn pci_rescan_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+async fn is_virtiofs_ready_async(matcher: CubeVirtioFsPciMatcher, sysfs_root: PathBuf) -> bool {
+    tokio::task::spawn_blocking(move || matcher.is_ready_in_sysfs(&sysfs_root))
+        .await
+        .unwrap_or(false)
+}
+
+async fn rescan_pci_bus_serialized(sysfs_root: PathBuf) -> std::io::Result<()> {
+    let _guard = pci_rescan_lock().lock().await;
+    tokio::task::spawn_blocking(move || rescan_pci_bus(&sysfs_root))
+        .await
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::Other, err))?
 }
 
 impl UeventMatcher for CubeVirtioFsPciMatcher {
     fn is_match(&self, uev: &Uevent) -> bool {
-        uev.action == U_EVENT_ACTION_BIND
-            && uev.subsystem == "virtio"
-            && uev.devpath.starts_with(&self.prefix)
+        if uev.action != U_EVENT_ACTION_BIND || uev.subsystem != "virtio" {
+            return false;
+        }
+        // The PCI root differs between ACPI and device-tree guests and can
+        // change with the VMM's ECAM layout. Match the direct PCI parent BDF
+        // immediately preceding the virtio child segment.
+        let mut segments = uev.devpath.rsplit('/');
+        let Some(leaf) = segments.next() else {
+            return false;
+        };
+        let Some(parent) = segments.next() else {
+            return false;
+        };
+        leaf.starts_with("virtio") && parent == self.pci_addr
+    }
+}
+
+async fn wait_for_virtiofs_pci_in(
+    sandbox: &Arc<Mutex<Sandbox>>,
+    pcipath: &str,
+    sysfs_root: &Path,
+) -> Result<()> {
+    let matcher = CubeVirtioFsPciMatcher::new(pcipath)?;
+    let sysfs_root = sysfs_root.to_path_buf();
+    if is_virtiofs_ready_async(matcher.clone(), sysfs_root.clone()).await {
+        return Ok(());
+    }
+
+    // Race normal uevent delivery against a serialized, bounded-backoff PCI
+    // bus rescan. Hosts with working hotplug notifications complete without
+    // rescanning; ARM PVM guests without hotplug IRQs recover within ~100ms
+    // without blocking Tokio worker threads.
+    let uevent_fut = wait_for_uevent(sandbox, matcher.clone());
+    tokio::pin!(uevent_fut);
+
+    let mut rescan_delay = Duration::from_millis(100);
+    loop {
+        tokio::select! {
+            res = &mut uevent_fut => {
+                if res.is_ok() {
+                    return Ok(());
+                }
+                if let Err(rescan_err) = rescan_pci_bus_serialized(sysfs_root.clone()).await {
+                    warn!(
+                        sl!(),
+                        "failed to rescan PCI bus after virtiofs timeout";
+                        "error" => format!("{}", rescan_err)
+                    );
+                }
+                if is_virtiofs_ready_async(matcher.clone(), sysfs_root.clone()).await {
+                    return Ok(());
+                }
+                return Err(res.unwrap_err());
+            }
+            _ = tokio::time::sleep(rescan_delay) => {
+                if let Err(rescan_err) = rescan_pci_bus_serialized(sysfs_root.clone()).await {
+                    warn!(
+                        sl!(),
+                        "failed to rescan PCI bus for virtiofs";
+                        "error" => format!("{}", rescan_err)
+                    );
+                }
+                if is_virtiofs_ready_async(matcher.clone(), sysfs_root.clone()).await {
+                    return Ok(());
+                }
+                rescan_delay = (rescan_delay * 2).min(Duration::from_millis(500));
+            }
+        }
     }
 }
 
 #[instrument]
 pub async fn wait_for_virtiofs_pci(sandbox: &Arc<Mutex<Sandbox>>, pcipath: &str) -> Result<()> {
-    let matcher = CubeVirtioFsPciMatcher::new(pcipath);
-    wait_for_uevent(sandbox, matcher).await?;
-    Ok(())
+    wait_for_virtiofs_pci_in(sandbox, pcipath, Path::new(SYSFS_DIR)).await
 }
 
 #[derive(Debug)]
@@ -897,22 +1006,176 @@ mod tests {
 
     #[test]
     fn test_virtiofs_pci_matcher_waits_for_driver_bind() {
-        let matcher = CubeVirtioFsPciMatcher::new("0000:00:0c.0");
-        let devpath = format!("{}/0000:00:0c.0/virtio11", create_pci_root_bus_path());
+        let matcher = CubeVirtioFsPciMatcher::new("0000:00:0c.0").unwrap();
+        let arm_devpath = "/devices/platform/30000000.pcie/pci0000:00/0000:00:0c.0/virtio11";
 
         let mut add_ev = Uevent::default();
         add_ev.action = U_EVENT_ACTION_ADD.into();
         add_ev.subsystem = "virtio".into();
-        add_ev.devpath = devpath.clone();
+        add_ev.devpath = arm_devpath.into();
         assert!(!matcher.is_match(&add_ev));
 
         let mut bind_ev = add_ev.clone();
         bind_ev.action = U_EVENT_ACTION_BIND.into();
         assert!(matcher.is_match(&bind_ev));
 
-        let mut wrong_bdf = bind_ev;
-        wrong_bdf.devpath = format!("{}/0000:00:0d.0/virtio12", create_pci_root_bus_path());
+        bind_ev.devpath = "/devices/pci0000:00/0000:00:0c.0/virtio11".into();
+        assert!(matcher.is_match(&bind_ev));
+
+        let mut wrong_bdf = bind_ev.clone();
+        wrong_bdf.devpath =
+            "/devices/platform/30000000.pcie/pci0000:00/0000:00:0d.0/virtio12".into();
         assert!(!matcher.is_match(&wrong_bdf));
+
+        let mut bdf_in_root_name = bind_ev.clone();
+        bdf_in_root_name.devpath =
+            "/devices/platform/0000:00:0c.0.bridge/pci0000:00/0000:00:0d.0/virtio12".into();
+        assert!(!matcher.is_match(&bdf_in_root_name));
+
+        let mut bridge_parent_bdf = bind_ev.clone();
+        bridge_parent_bdf.devpath =
+            "/devices/platform/30000000.pcie/pci0000:00/0000:00:0c.0/0000:01:00.0/virtio12".into();
+        assert!(!matcher.is_match(&bridge_parent_bdf));
+
+        let mut wrong_subsystem = bind_ev;
+        wrong_subsystem.subsystem = "pci".into();
+        assert!(!matcher.is_match(&wrong_subsystem));
+
+        assert!(CubeVirtioFsPciMatcher::new("00:0c.0").is_err());
+        assert!(CubeVirtioFsPciMatcher::new("virtio11").is_err());
+        assert!(CubeVirtioFsPciMatcher::new("0000:00:0c.0/virtio11").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_virtiofs_pci_matcher_finds_bound_device_in_sysfs() {
+        use std::os::unix::fs::symlink;
+
+        let sysfs = tempdir().unwrap();
+        let pci_dir = sysfs.path().join("bus/pci/devices/0000:00:0c.0");
+        let unbound_virtio = pci_dir.join("virtio10");
+        let wrong_driver_virtio = pci_dir.join("virtio11");
+        let non_virtio = pci_dir.join("power");
+        fs::create_dir_all(&unbound_virtio).unwrap();
+        fs::create_dir_all(&wrong_driver_virtio).unwrap();
+        fs::create_dir_all(&non_virtio).unwrap();
+        fs::create_dir_all(sysfs.path().join("bus/virtio/drivers/virtio-blk")).unwrap();
+        fs::create_dir_all(sysfs.path().join("bus/virtio/drivers/virtio-fs")).unwrap();
+        symlink(
+            sysfs.path().join("bus/virtio/drivers/virtio-blk"),
+            wrong_driver_virtio.join("driver"),
+        )
+        .unwrap();
+        symlink(
+            sysfs.path().join("bus/virtio/drivers/virtio-fs"),
+            non_virtio.join("driver"),
+        )
+        .unwrap();
+
+        let matcher = CubeVirtioFsPciMatcher::new("0000:00:0c.0").unwrap();
+        assert!(!matcher.is_ready_in_sysfs(sysfs.path()));
+
+        let bound_virtio = pci_dir.join("virtio12");
+        fs::create_dir_all(&bound_virtio).unwrap();
+        symlink(
+            sysfs.path().join("bus/virtio/drivers/virtio-fs"),
+            bound_virtio.join("driver"),
+        )
+        .unwrap();
+        assert!(matcher.is_ready_in_sysfs(sysfs.path()));
+
+        let wrong = CubeVirtioFsPciMatcher::new("0000:00:0d.0").unwrap();
+        assert!(!wrong.is_ready_in_sysfs(sysfs.path()));
+    }
+
+    #[test]
+    fn test_rescan_pci_bus() {
+        let sysfs = tempdir().unwrap();
+        fs::create_dir_all(sysfs.path().join("bus/pci")).unwrap();
+        fs::write(sysfs.path().join("bus/pci/rescan"), b"").unwrap();
+
+        rescan_pci_bus(sysfs.path()).unwrap();
+        assert_eq!(fs::read(sysfs.path().join("bus/pci/rescan")).unwrap(), b"1");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_wait_for_virtiofs_pci_in_paths() {
+        use std::os::unix::fs::symlink;
+
+        let logger = slog::Logger::root(slog::Discard, o!());
+        let sandbox = Arc::new(Mutex::new(Sandbox::new(&logger).unwrap()));
+
+        // Invalid PCI address fails immediately.
+        let empty_sysfs = tempdir().unwrap();
+        assert!(
+            wait_for_virtiofs_pci_in(&sandbox, "bad-bdf", empty_sysfs.path())
+                .await
+                .is_err()
+        );
+
+        // Already bound in sysfs succeeds without writing bus/pci/rescan.
+        let ready_sysfs = tempdir().unwrap();
+        fs::create_dir_all(ready_sysfs.path().join("bus/pci")).unwrap();
+        fs::write(ready_sysfs.path().join("bus/pci/rescan"), b"").unwrap();
+        let pci_device = ready_sysfs
+            .path()
+            .join("bus/pci/devices/0000:00:0c.0/virtio11");
+        fs::create_dir_all(&pci_device).unwrap();
+        fs::create_dir_all(ready_sysfs.path().join("bus/virtio/drivers/virtio-fs")).unwrap();
+        symlink(
+            ready_sysfs.path().join("bus/virtio/drivers/virtio-fs"),
+            pci_device.join("driver"),
+        )
+        .unwrap();
+        wait_for_virtiofs_pci_in(&sandbox, "0000:00:0c.0", ready_sysfs.path())
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read(ready_sysfs.path().join("bus/pci/rescan")).unwrap(),
+            b""
+        );
+
+        // Missing bus/pci/rescan is non-fatal when matching bind uevent arrives.
+        let mut uev = Uevent::default();
+        uev.action = U_EVENT_ACTION_BIND.into();
+        uev.subsystem = "virtio".into();
+        uev.devpath = "/devices/platform/30000000.pcie/pci0000:00/0000:00:0c.0/virtio11".into();
+        spawn_test_watcher(sandbox.clone(), uev);
+        wait_for_virtiofs_pci_in(&sandbox, "0000:00:0c.0", empty_sysfs.path())
+            .await
+            .unwrap();
+
+        // When no uevent arrives, periodic rescan detects sysfs readiness before timeout.
+        let delayed_sysfs = tempdir().unwrap();
+        fs::create_dir_all(delayed_sysfs.path().join("bus/pci")).unwrap();
+        fs::write(delayed_sysfs.path().join("bus/pci/rescan"), b"").unwrap();
+        let delayed_root = delayed_sysfs.path().to_path_buf();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let dev = delayed_root.join("bus/pci/devices/0000:00:0d.0/virtio12");
+            fs::create_dir_all(&dev).unwrap();
+            fs::create_dir_all(delayed_root.join("bus/virtio/drivers/virtio-fs")).unwrap();
+            symlink(
+                delayed_root.join("bus/virtio/drivers/virtio-fs"),
+                dev.join("driver"),
+            )
+            .unwrap();
+        });
+        wait_for_virtiofs_pci_in(&sandbox, "0000:00:0d.0", delayed_sysfs.path())
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read(delayed_sysfs.path().join("bus/pci/rescan")).unwrap(),
+            b"1"
+        );
+
+        // Unbound device with no uevent returns an error after hotplug_timeout.
+        assert!(
+            wait_for_virtiofs_pci_in(&sandbox, "0000:00:0e.0", empty_sysfs.path())
+                .await
+                .is_err()
+        );
     }
 
     #[test]

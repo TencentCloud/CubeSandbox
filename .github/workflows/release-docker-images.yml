@@ -520,17 +520,25 @@ jobs:
           test -f /tmp/cube-kernel-dl/bm-meta/kernel-metadata.json \
             || { echo "missing kernel-metadata.json on ${BM_RELEASE_TAG}" >&2; exit 1; }
 
-          # PVM guest kernel is amd64-only.
+          # PVM guest kernel is required on amd64 and optional on arm64 (staged
+          # whenever the pinned kernel-release-* publishes vmlinux-pvm-arm64).
           if [[ "${ARCH}" == "amd64" ]]; then
             gh release download "${PVM_RELEASE_TAG}" \
               --repo "${GITHUB_REPOSITORY}" \
               --dir /tmp/cube-kernel-dl \
               --pattern "vmlinux-pvm-${ARCH}"
-            test -f "/tmp/cube-kernel-dl/vmlinux-pvm-${ARCH}" \
-              || { echo "missing Release asset vmlinux-pvm-${ARCH} on ${PVM_RELEASE_TAG}" >&2; exit 1; }
+            test -s "/tmp/cube-kernel-dl/vmlinux-pvm-${ARCH}" \
+              || { echo "missing or empty Release asset vmlinux-pvm-${ARCH} on ${PVM_RELEASE_TAG}" >&2; exit 1; }
+            install -m 0644 "/tmp/cube-kernel-dl/vmlinux-pvm-${ARCH}" cube-kernel-ctx/artifacts/vmlinux-pvm
+          elif gh release download "${PVM_RELEASE_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --dir /tmp/cube-kernel-dl \
+            --pattern "vmlinux-pvm-${ARCH}"; then
+            test -s "/tmp/cube-kernel-dl/vmlinux-pvm-${ARCH}" \
+              || { echo "empty Release asset vmlinux-pvm-${ARCH} on ${PVM_RELEASE_TAG}" >&2; exit 1; }
             install -m 0644 "/tmp/cube-kernel-dl/vmlinux-pvm-${ARCH}" cube-kernel-ctx/artifacts/vmlinux-pvm
           else
-            echo "no PVM guest kernel for ${ARCH}; building BM-only cube-kernel"
+            echo "no vmlinux-pvm-${ARCH} on ${PVM_RELEASE_TAG}; building BM-only cube-kernel"
           fi
 
           if [[ "${PVM_RELEASE_TAG}" == "${BM_RELEASE_TAG}" ]]; then

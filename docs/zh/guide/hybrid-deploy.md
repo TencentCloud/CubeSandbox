@@ -44,7 +44,7 @@
 
 - **虚拟化能力（二选一）**：
   - **物理机 / 裸金属 / 支持嵌套虚拟化的虚拟机**：`x86_64` 或 `aarch64`（ARM64）Linux 主机，`/dev/kvm` 存在且可用（`ls -la /dev/kvm`）。
-  - **无 `/dev/kvm` 的普通云服务器 / 虚拟机**：仅支持 **`x86_64`**；需先安装 **PVM 宿主机内核** 并重启（推荐操作系统 **OpenCloudOS 9**，也支持 Ubuntu / Debian / RHEL / CentOS），安装数据面时启用 `CUBE_PVM_ENABLE=1`。
+  - **无 `/dev/kvm` 的普通云服务器（`x86_64`）或 ARM64 PVM 主机**：`x86_64` 需先安装 **PVM 宿主机内核** 并重启（推荐操作系统 **OpenCloudOS 9**，也支持 Ubuntu / Debian / RHEL / CentOS）；`aarch64` 需在具备 `FEAT_E0PD` 的主机上以 `kvm-arm.mode=pvm` 启动支持 ARM PVM 的 host 内核（出现 `/sys/module/kvm/pvm`）。安装数据面时均需启用 `CUBE_PVM_ENABLE=1`（见 [PVM 部署](./pvm-deploy.md)）。
 - **硬件规格**：单节点最低 **4C8G**、系统盘 ≥ 50 GB；生产环境建议 **16C32G+** 并挂载独立数据盘。
 - **文件系统（硬性要求）**：`/data/cubelet` 必须位于 **XFS** 文件系统上（`df -T /data/cubelet` 输出为 `xfs`），否则 `install-compute.sh` 预检会直接中止。生产环境建议为每台计算节点挂载独立数据盘并格式化为 XFS。
 - **容器运行时（必需）**：已安装并运行 **Docker**（**不支持 Snap 版 Docker**）。即使计算节点不跑控制面容器，`cube-egress` 仍以宿主机网络 Docker 容器形态运行。
@@ -495,7 +495,7 @@ kubectl get secret -n cube-system \
 
   确认输出包含 `/dev/kvm` 与 `kvm_intel` / `kvm_amd`（或 ARM64 内核内置 KVM）即可继续下一步。
 
-- **场景 B：无 `/dev/kvm` 的普通云服务器 / 虚拟机（仅 x86_64）**
+- **场景 B：无 `/dev/kvm` 的普通云服务器 / 虚拟机（`x86_64` 提供预编译 PVM 宿主内核包；ARM64 PVM 需单独准备支持 `FEAT_E0PD` + `kvm-arm.mode=pvm` 的宿主机内核）**
 
   按 [PVM 部署](./pvm-deploy.md#第一步安装-pvm-宿主机内核) 为宿主机安装 PVM 内核并重启：
 
@@ -756,9 +756,10 @@ kubectl get secret -n cube-system cube-egress-ca \
 df -T /data/cubelet            # 期望文件系统为 xfs
 ls -la /dev/kvm                # 期望存在且可读写
 
-# 仅 PVM 虚拟机需要核对以下三项：
-uname -r                       # 期望包含 cubesandbox
-lsmod | grep kvm_pvm           # 期望已加载 kvm_pvm
+# 仅 PVM 主机需要核对以下项：
+uname -r                       # 期望：PVM 宿主机内核（x86_64 包含 cubesandbox）
+lsmod | grep kvm_pvm           # x86_64 PVM：期望已加载 kvm_pvm
+test -d /sys/module/kvm/pvm    # ARM64 PVM：期望存在 PVM sysfs 目录
 grep CUBE_PVM_ENABLE /usr/local/services/cubetoolbox/.one-click.env   # 期望 =1
 ```
 

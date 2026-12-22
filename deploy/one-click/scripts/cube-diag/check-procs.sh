@@ -415,6 +415,7 @@ check_cube_kernel() {
   # Determine which kernel variant is expected based on host environment.
   # PVM hosts boot guests with vmlinux-pvm; KVM/bare-metal use vmlinux.
   local pvm_host=0
+  [[ -d /sys/module/kvm/pvm ]] && pvm_host=1
   lsmod 2>/dev/null | grep -qE '^kvm_pvm[[:space:]]' && pvm_host=1
 
   # Always check the generic vmlinux (required for KVM/nested)

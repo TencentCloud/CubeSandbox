@@ -165,13 +165,19 @@ EOF
     exit 3
   fi
 
-  # 5a. PVM consistency check: if kvm_pvm module is loaded but
-  # CUBE_PVM_ENABLE is not 1, warn the user before downloading the
-  # large bundle.  The ordinary guest kernel will cause VM template
-  # creation failures on a PVM host.
-  if lsmod 2>/dev/null | grep -qE '^kvm_pvm[[:space:]]'; then
+  # 5a. PVM consistency check: if the host runs PVM (kvm_pvm module on x86_64
+  # or /sys/module/kvm/pvm on arm64) but CUBE_PVM_ENABLE is not 1, warn the
+  # user before downloading the large bundle. The ordinary guest kernel will
+  # cause VM template creation failures on a PVM host.
+  local pvm_host_reason=""
+  if [[ -d /sys/module/kvm/pvm ]]; then
+    pvm_host_reason="/sys/module/kvm/pvm present"
+  elif lsmod 2>/dev/null | grep -qE '^kvm_pvm[[:space:]]'; then
+    pvm_host_reason="kvm_pvm module loaded"
+  fi
+  if [[ -n "${pvm_host_reason}" ]]; then
     if [[ "${CUBE_PVM_ENABLE:-0}" != "1" ]]; then
-      echo "[online-install] ERROR: PVM host detected (kvm_pvm module loaded) but CUBE_PVM_ENABLE is not 1." >&2
+      echo "[online-install] ERROR: PVM host detected (${pvm_host_reason}) but CUBE_PVM_ENABLE is not 1." >&2
       echo "[online-install]" >&2
       echo "[online-install] The installer will use the ordinary guest kernel (vmlinux) instead" >&2
       echo "[online-install] of the PVM-optimized guest kernel (vmlinux-pvm). This will cause VM" >&2
@@ -189,7 +195,7 @@ EOF
       fi
       echo "[online-install] ONE_CLICK_SKIP_PVM_CHECK=1 -- bypassing PVM consistency check (not recommended)." >&2
     else
-      echo "[online-install] PVM host detected (kvm_pvm loaded) and CUBE_PVM_ENABLE=1 -- proceeding with PVM guest kernel." >&2
+      echo "[online-install] PVM host detected (${pvm_host_reason}) and CUBE_PVM_ENABLE=1 -- proceeding with PVM guest kernel." >&2
     fi
   fi
 

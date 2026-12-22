@@ -1,6 +1,6 @@
 # PVM 部署
 
-> **适用场景：** 云服务器上 `/dev/kvm` 不可用（云服务商屏蔽了嵌套虚拟化）。如果你的机器已经支持 KVM，直接参阅[快速开始](./quickstart.md)或[本地构建部署](./self-build-deploy.md)即可。
+> **适用场景：** 无法直接提供 `/dev/kvm` 的 x86_64 云服务器，或需要运行 ARM PVM 的 ARM64 宿主机。如果使用不启用 PVM 的标准 KVM 部署，请参阅[快速开始](./quickstart.md)或[本地构建部署](./self-build-deploy.md)。
 
 ::: warning 生产环境注意
 如果您计划在生产环境中使用 Cube Sandbox，请参阅[网络加固](./network-hardening.md)指南，在将服务暴露到不可信网络之前完成安全加固。
@@ -25,10 +25,23 @@ PVM 最初由论文 [《PVM: Efficient Shadow Paging for Deploying Secure Contai
 
 ## 前置条件
 
-- **x86_64** 架构的 Linux 服务器（云服务器或物理机均可）
+- **x86_64 或 aarch64（ARM64）**架构的 Linux 服务器（云服务器或物理机均可）
 - 有 **root 权限**
-- **无需 `/dev/kvm`**（安装 PVM 内核后由 PVM 提供 KVM 能力）
+- x86_64 宿主机初始无需提供 `/dev/kvm`，切换 PVM 内核后由 PVM 提供 KVM 能力
+- ARM64 CPU 必须具备 `FEAT_E0PD` 架构特性，宿主机必须使用 `kvm-arm.mode=pvm` 启动 PVM host 内核，并且在安装 Cube Sandbox 前确认 `/dev/kvm` 字符设备已正常出现
 - 其余要求与[快速开始](./quickstart.md#前置条件)相同（内存 ≥ 8 GB、XFS 或可用于 `/data/cubelet` 的分区等）
+
+::: warning ARM PVM 宿主机要求
+ARM PVM 目前要求 ARM CPU 具备 `FEAT_E0PD` 架构特性，不支持缺少该特性的 CPU。仅安装 guest 内核不会自动启用 ARM PVM。必须在 **PVM host 内核命令行**中添加 `kvm-arm.mode=pvm`，重启后检查实际生效的命令行和 KVM 字符设备：
+
+```bash
+grep -qw 'kvm-arm.mode=pvm' /proc/cmdline
+test -d /sys/module/kvm/pvm
+test -c /dev/kvm && ls -l /dev/kvm
+```
+
+任一命令失败时，请勿继续安装 Cube Sandbox。若 `/sys/module/kvm/pvm` 或 `/dev/kvm` 不存在，说明 ARM PVM host 尚未就绪，应先检查 bootloader 配置、当前启动的 host 内核以及该内核的 PVM 支持。
+:::
 
 ::: warning 以 root 身份执行所有操作
 本文档中的所有命令均需在 **root** 用户下执行。请先切换到 root：
@@ -42,9 +55,9 @@ sudo su root
 
 ## 第零步：购买云服务器
 
-在任意云服务商购买一台 **x86_64** 架构的云服务器即可，无特殊要求。
+准备一台符合上述前置条件的 **x86_64 或 ARM64** 服务器。ARM64 平台还必须确认 CPU 具备 `FEAT_E0PD`，并且 host 内核支持 ARM PVM；下文介绍的通用 x86_64 PVM 内核包不提供该能力。
 
-**操作系统推荐选择 OpenCloudOS 9**（RPM 系）。Cube Sandbox 的 PVM 宿主机内核基于 OpenCloudOS 内核构建，选用 OpenCloudOS 9 可获得最佳兼容性，且无需处理发行版差异。
+**使用已打包的 x86_64 安装路径时，推荐选择 OpenCloudOS 9**（RPM 系）。Cube Sandbox 的 PVM 宿主机内核基于 OpenCloudOS 内核构建，选用 OpenCloudOS 9 可获得最佳兼容性，且无需处理发行版差异。
 
 > 📌 **OpenCloudOS 9 用户专属快捷路径**
 > Cube PVM 宿主机内核包已上架 OpenCloudOS 官方 yum 仓库，无需手动下载 rpm， dnf install 一行命令可实现直装，整体部署只需 5 条命令。
@@ -59,6 +72,10 @@ Ubuntu / Debian / CentOS 等其他主流发行版同样支持，按对应章节�
 :::
 
 ## 第一步：安装 PVM 宿主机内核
+
+::: warning ARM64 host 内核准备
+以下 RPM/DEB 安装说明目前针对 x86_64 PVM host 内核。ARM PVM 用户需要另行准备支持 ARM64 PVM 的 host 内核，在该内核的命令行中添加 `kvm-arm.mode=pvm`，重启进入该内核，并确认 `test -c /dev/kvm` 成功后再继续第二步。
+:::
 
 ### 下载内核包
 
@@ -133,27 +150,31 @@ curl -sL https://cnb.cool/CubeSandbox/CubeSandbox/-/git/raw/master/deploy/pvm/gr
 reboot
 ```
 
-重启后，确认已进入 PVM 内核并加载 KVM 模块：
+重启后，按宿主机架构验证 PVM host。
+
+对于 **x86_64**，确认已进入打包的 PVM 内核并加载对应 KVM 模块：
 
 ```bash
-# 确认内核版本
 uname -r
 # 期望输出包含：cubesandbox
 # （RPM 例如 6.6.117-45.20.cubesandbox.oc9.x86_64；DEB 为 *-opencloudos9.cubesandbox.pvm.host*）
 
-# 加载 PVM KVM 模块
 modprobe kvm_pvm
+lsmod | grep kvm_pvm
+test -c /dev/kvm && ls -l /dev/kvm
 
-# 确认模块已加载
-lsmod | grep kvm
-# 期望输出中包含 kvm_pvm
-```
-
-设置开机自动加载 `kvm_pvm` 模块：
-
-```bash
 echo 'kvm_pvm' > /etc/modules-load.d/kvm-pvm.conf
 ```
+
+对于 **ARM64**，确认必需的 host 模式已生效，并且 `/dev/kvm` 是字符设备：
+
+```bash
+uname -r
+grep -qw 'kvm-arm.mode=pvm' /proc/cmdline
+test -c /dev/kvm && ls -l /dev/kvm
+```
+
+ARM64 不应执行 `modprobe kvm_pvm`；该模块加载步骤仅适用于 x86_64 PVM host。
 
 ::: tip 已经安装过 Cube Sandbox？
 如果你已通过一键部署安装了 Cube Sandbox 普通版，**无需重新安装全套服务**。重启进入 PVM 内核后直接跳到[第二步](#第二步-安装-cube-sandbox-启用-pvm)即可。
@@ -162,12 +183,14 @@ echo 'kvm_pvm' > /etc/modules-load.d/kvm-pvm.conf
 ## 第二步：安装 Cube Sandbox（启用 PVM）
 
 ::: tip 为什么需要 `CUBE_PVM_ENABLE=1`？
-发布包中包含两份 guest 内核：普通版（`vmlinux`）和 PVM 版（`vmlinux-pvm`）。`CUBE_PVM_ENABLE=1` 告知安装脚本将 PVM guest 内核覆盖安装为运行时使用的 `vmlinux`。不设置此变量则默认使用普通 guest 内核，PVM 不会生效。
+发布包中包含两份 guest 内核：普通版（`vmlinux-bm`）和 PVM 版（`vmlinux-pvm`）。`CUBE_PVM_ENABLE=1` 告知安装脚本将活跃软链接 `vmlinux` 指向 `vmlinux-pvm`。不设置此变量则默认指向 `vmlinux-bm`，PVM 不会生效。
 :::
 
-### 方式一：在线安装（推荐）
+### 方式一：在线安装（`x86_64` 推荐）
 
-在线安装脚本将发布包下载到临时目录再执行，安装目录中无 `.env` 文件，因此直接在命令前加 `CUBE_PVM_ENABLE=1` 即可生效：
+在线安装脚本将发布包下载到临时目录再执行，安装目录中无 `.env` 文件，因此直接在命令前加 `CUBE_PVM_ENABLE=1` 即可生效。
+
+> **ARM64（`aarch64`）说明：** `online-install.sh` 默认仅自动发现 `x86_64`（`amd64`）发布包。在 ARM64 机器上，请通过 `--url=<arm64-bundle-url>` 显式指定下载地址，或采用下方[方式二](#方式二-手动下载发布包)下载 `arm64` 发布包。
 
 ```bash
 # 国内访问（推荐，从 CNB 拉取脚本）
@@ -190,11 +213,11 @@ curl -sL https://cnb.cool/CubeSandbox/CubeSandbox/-/git/raw/master/deploy/one-cl
 
 ### 方式二：手动下载发布包
 
-从 [CubeSandbox Releases](https://cnb.cool/CubeSandbox/CubeSandbox/-/releases) 下载 `cube-sandbox-one-click-<sha>.tar.gz`，解压后直接传入环境变量安装：
+从 [CubeSandbox Releases](https://cnb.cool/CubeSandbox/CubeSandbox/-/releases) 下载 `cube-sandbox-one-click-<version>-<arch>.tar.gz`（`amd64` 或 `arm64`），解压后直接传入环境变量安装：
 
 ```bash
-tar -xzf cube-sandbox-one-click-<sha>.tar.gz
-cd cube-sandbox-one-click-<sha>
+tar -xzf cube-sandbox-one-click-<version>-<arch>.tar.gz
+cd cube-sandbox-one-click-<version>-<arch>
 
 # 解压目录中不含 .env，环境变量可直接生效
 CUBE_PVM_ENABLE=1 ./install.sh
@@ -219,7 +242,7 @@ grep CUBE_PVM_ENABLE .env   # 期望：CUBE_PVM_ENABLE=1
 安装日志中应出现以下行：
 
 ```
-[one-click] CUBE_PVM_ENABLE=1, installed PVM guest kernel as .../cube-kernel-scf/vmlinux
+[one-click] CUBE_PVM_ENABLE=1, selected PVM guest kernel: .../cube-kernel-scf/vmlinux -> vmlinux-pvm
 ```
 
 ## 第三步：验证 PVM 环境
@@ -229,10 +252,14 @@ grep CUBE_PVM_ENABLE .env   # 期望：CUBE_PVM_ENABLE=1
 grep CUBE_PVM_ENABLE /usr/local/services/cubetoolbox/.one-click.env
 # 期望：CUBE_PVM_ENABLE=1
 
-# 确认 KVM 设备可用
-ls -la /dev/kvm
+# 确认 /dev/kvm 存在且为字符设备
+test -c /dev/kvm && ls -l /dev/kvm
 
-# 确认 PVM KVM 模块已加载
+# ARM PVM：确认必需的 host 内核命令行参数与 sysfs 标记已生效
+grep -qw 'kvm-arm.mode=pvm' /proc/cmdline
+test -d /sys/module/kvm/pvm
+
+# x86_64 PVM：确认 PVM KVM 模块已加载
 lsmod | grep kvm_pvm
 ```
 
@@ -264,17 +291,30 @@ sudo rm -rf /usr/local/services/cubetoolbox
 
 ## 常见问题
 
-**Q1：安装日志显示 `using ordinary guest kernel`，而非 PVM guest kernel**
+**Q1：安装日志显示 `selected ordinary guest kernel`，而非 PVM guest kernel**
 
 **A：** 大概率是 `.env` 文件中的 `CUBE_PVM_ENABLE=0` 覆盖了环境变量，参见上方[方式二的注意事项](#方式二-手动下载发布包)。
 
 ---
 
-**Q2：`lsmod | grep kvm_pvm` 无输出，或 `/dev/kvm` 不存在**
+**Q2：`/dev/kvm` 不存在或不是字符设备**
 
-**A：** 执行 `uname -r` 确认已重启进入 PVM 内核，内核版本应包含 `cubesandbox`。确认后手动执行 `modprobe kvm_pvm`。若仍失败，检查内核包是否正确安装：
+**A：** 先执行 `uname -r`，确认当前运行的是预期的 PVM host 内核。
+
+在 **ARM64** 上，检查必需的内核命令行参数与 KVM PVM sysfs 目录。任一检查失败时，应修正 bootloader 配置或换用支持 ARM PVM 的 host 内核，然后重启：
 
 ```bash
+grep -qw 'kvm-arm.mode=pvm' /proc/cmdline
+test -d /sys/module/kvm/pvm
+test -c /dev/kvm
+```
+
+在 **x86_64** 上，执行 `modprobe kvm_pvm` 并检查已安装的 PVM 内核包：
+
+```bash
+modprobe kvm_pvm
+lsmod | grep kvm_pvm
+
 # RPM 系（应看到 kernel、kernel-core、kernel-modules、kernel-devel 与 kernel-headers）
 rpm -qa | grep cubesandbox
 

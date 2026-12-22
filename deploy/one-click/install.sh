@@ -1391,8 +1391,13 @@ check_hardware_preflight() {
 # fail-fast message before the installer touches the system.
 check_pvm_consistency_preflight() {
   local has_kvm_pvm=0
-  if lsmod 2>/dev/null | grep -qE '^kvm_pvm[[:space:]]'; then
+  local pvm_reason=""
+  if [[ -d /sys/module/kvm/pvm ]]; then
     has_kvm_pvm=1
+    pvm_reason="/sys/module/kvm/pvm present"
+  elif lsmod 2>/dev/null | grep -qE '^kvm_pvm[[:space:]]'; then
+    has_kvm_pvm=1
+    pvm_reason="kvm_pvm loaded"
   fi
 
   # Not a PVM host — nothing to check.
@@ -1402,7 +1407,7 @@ check_pvm_consistency_preflight() {
 
   # PVM host detected, CUBE_PVM_ENABLE is already set correctly.
   if [[ "${CUBE_PVM_ENABLE}" == "1" ]]; then
-    log "PVM host detected (kvm_pvm loaded) and CUBE_PVM_ENABLE=1 — proceeding with PVM guest kernel."
+    log "PVM host detected (${pvm_reason}) and CUBE_PVM_ENABLE=1 — proceeding with PVM guest kernel."
     return 0
   fi
 

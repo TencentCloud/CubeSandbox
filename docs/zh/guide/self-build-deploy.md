@@ -72,6 +72,7 @@ wget -O deploy/one-click/assets/kernel-artifacts/vmlinux \
 # 若目标主机以 PVM 方式部署，另需下载 PVM guest 内核
 wget -O deploy/one-click/assets/kernel-artifacts/vmlinux-pvm \
   "https://cnb.cool/CubeSandbox/CubeSandbox/-/releases/download/kernel-release-260812-1/vmlinux-pvm-amd64"
+# （aarch64 使用 vmlinux-pvm-arm64）
 ```
 
 上面的 tag 仅为示例 —— 最新 tag、CNB 镜像及完整资产列表见[下载与 Release 说明](./downloads.md)。

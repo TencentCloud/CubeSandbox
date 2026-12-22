@@ -57,8 +57,10 @@ compile from the current worktree (see below).
    (same source CI uses; BM and PVM may be different Releases).
    `IMAGE_TAG` is only the output image tag.
 
-**PVM policy:** required on `amd64`; optional on `arm64` (no PVM guest kernel
-today — arm64 images are BM-only when `vmlinux-pvm-arm64` is absent).
+**PVM policy:** required on `amd64`; optional on `arm64` (arm64 images remain
+BM-only when `vmlinux-pvm-arm64` is absent). ARM PVM requires a CPU with
+`FEAT_E0PD`; hosts must boot with `kvm-arm.mode=pvm` and expose `/dev/kvm` as
+a character device before use.
 
 ```bash
 CUBE_KERNEL_VMLINUX=/path/to/vmlinux \

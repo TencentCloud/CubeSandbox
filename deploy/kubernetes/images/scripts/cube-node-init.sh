@@ -331,23 +331,28 @@ normalize_pvm_enable() {
 
 check_pvm_consistency() {
   normalize_pvm_enable
-  command -v lsmod >/dev/null 2>&1 || fail "lsmod is required for PVM consistency check"
 
   has_kvm_pvm=0
-  if lsmod 2>/dev/null | grep -qE '^kvm_pvm[[:space:]]'; then
+  if [ -d /sys/module/kvm/pvm ]; then
     has_kvm_pvm=1
+  elif command -v lsmod >/dev/null 2>&1; then
+    if lsmod 2>/dev/null | grep -qE '^kvm_pvm[[:space:]]'; then
+      has_kvm_pvm=1
+    fi
+  elif [ "$(uname -m)" = "x86_64" ]; then
+    fail "lsmod is required for PVM consistency check on x86_64"
   fi
 
   if [ "$has_kvm_pvm" -eq 1 ] && [ "$CUBE_PVM_ENABLE" != "1" ]; then
-    fail "PVM host detected because kvm_pvm is loaded, but CUBE_PVM_ENABLE=0. Set cubeNode.pvmGuestKernel.enabled=true so cube-node selects cube-kernel-scf/vmlinux-pvm."
+    fail "PVM host detected (kvm_pvm module or /sys/module/kvm/pvm present), but CUBE_PVM_ENABLE=0. Set cubeNode.pvmGuestKernel.enabled=true so cube-node selects cube-kernel-scf/vmlinux-pvm."
   fi
 
   if [ "$has_kvm_pvm" -eq 0 ] && [ "$CUBE_PVM_ENABLE" = "1" ]; then
-    fail "CUBE_PVM_ENABLE=1 requires kvm_pvm to be loaded on the host. Enable bootstrap.pvmHostKernel.enabled=true for chart-managed PVM host bootstrap, or prepare/reboot the node into a PVM host kernel before starting cube-node."
+    fail "CUBE_PVM_ENABLE=1 requires a PVM host (kvm_pvm loaded on x86_64, or /sys/module/kvm/pvm present with kvm-arm.mode=pvm on arm64). Enable bootstrap.pvmHostKernel.enabled=true for chart-managed x86_64 PVM host bootstrap, or prepare/reboot the node into a PVM host kernel before starting cube-node."
   fi
 
   if [ "$CUBE_PVM_ENABLE" = "1" ]; then
-    log "PVM consistency check passed: kvm_pvm loaded and CUBE_PVM_ENABLE=1"
+    log "PVM consistency check passed: PVM host detected and CUBE_PVM_ENABLE=1"
   else
     log "PVM consistency check passed: ordinary guest kernel mode"
   fi
@@ -362,8 +367,15 @@ check_host_ports
 check_cubecow_deps
 
 if [ "$LOAD_KVM_MODULE" = "true" ]; then
-  log "loading kvm_pvm module"
-  modprobe kvm_pvm 2>/dev/null || host_chroot_sh "modprobe kvm_pvm" 2>/dev/null || true
+  case "$(uname -m)" in
+    aarch64|arm64)
+      log "skipping modprobe kvm_pvm on arm64 (ARM PVM uses kvm-arm.mode=pvm)"
+      ;;
+    *)
+      log "loading kvm_pvm module"
+      modprobe kvm_pvm 2>/dev/null || host_chroot_sh "modprobe kvm_pvm" 2>/dev/null || true
+      ;;
+  esac
 fi
 
 if [ "$REQUIRE_KVM" = "true" ]; then

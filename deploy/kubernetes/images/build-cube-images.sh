@@ -1125,7 +1125,7 @@ release_download_base_for_tag() {
 }
 
 # Assemble cube-kernel from pre-built vmlinux artifacts.
-# BM is always required. PVM is required on amd64, optional on arm64 (no PVM guest).
+# BM is always required. PVM is required on amd64, optional on arm64 (staged when present).
 # Priority: CUBE_KERNEL_VMLINUX (+ optional CUBE_KERNEL_PVM_VMLINUX), else the
 # dedicated kernel-release-* pins in deploy/release-assets.yaml (BM and PVM
 # may be different Releases).
