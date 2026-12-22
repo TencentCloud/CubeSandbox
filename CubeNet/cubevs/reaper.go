@@ -22,6 +22,7 @@ const (
 	sessionUsageMaxAge   = reapSessionsInterval * 2
 	maxSessions          = 1048576
 	maxSessionPercentage = 0.8
+	sessionReapBatchSize = 4096
 )
 
 type tcpConntrackState uint8
@@ -112,7 +113,8 @@ var (
 	once     sync.Once
 	vsEvents = make(chan Event, 1024)
 
-	cachedSessionUsage atomic.Pointer[sessionUsageSnapshot]
+	cachedSessionUsage   atomic.Pointer[sessionUsageSnapshot]
+	defaultSessionReaper = &sessionReaper{}
 )
 
 type sessionUsageSnapshot struct {
@@ -128,11 +130,6 @@ type snatPortUsage struct {
 type sessionUsageKey struct {
 	sandboxIP   uint32
 	packetClass uint8
-}
-
-type snatPort struct {
-	nodeIP   uint32
-	nodePort uint16
 }
 
 var tcpTimeouts = map[tcpConntrackState]time.Duration{
@@ -255,22 +252,31 @@ type ingressSessionValue struct {
 	Reserved [3]uint16
 }
 
-// StartSessionReaper starts a goroutine that will periodically
-// check for sessions and DNS-learned policies that have expired and remove them.
+// StartSessionReaper starts background goroutines that periodically
+// check for expired sessions and DNS-learned policies and remove them.
 func StartSessionReaper() <-chan Event {
 	once.Do(func() {
-		go doReap()
+		startReaperLoops(reapSessionsInterval, nil, reapSessions, reapDNSState)
 	})
 	return vsEvents
 }
 
-func doReap() {
-	ticker := time.NewTicker(reapSessionsInterval)
+func startReaperLoops(interval time.Duration, stop <-chan struct{}, sessionFn, dnsFn func()) {
+	go runPeriodicReaper(interval, stop, sessionFn)
+	go runPeriodicReaper(interval, stop, dnsFn)
+}
+
+func runPeriodicReaper(interval time.Duration, stop <-chan struct{}, fn func()) {
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	for range ticker.C {
-		reapSessions()
-		reapDNSState()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			fn()
+		}
 	}
 }
 
@@ -301,17 +307,14 @@ func reportCount(count int) {
 	}
 }
 
+// publishSessionUsage stores a newly built usage snapshot for lock-free
+// readers. It takes ownership of both maps without copying; callers must not
+// mutate either map after calling publishSessionUsage.
 func publishSessionUsage(snatPortUsageByNodeIP map[uint32]snatPortUsage, sessionsBySandboxIPAndPacketClass map[sessionUsageKey]uint64, collectedAt time.Time) {
 	snapshot := &sessionUsageSnapshot{
-		snatPortUsageByNodeIP:             make(map[uint32]snatPortUsage, len(snatPortUsageByNodeIP)),
-		sessionsBySandboxIPAndPacketClass: make(map[sessionUsageKey]uint64, len(sessionsBySandboxIPAndPacketClass)),
+		snatPortUsageByNodeIP:             snatPortUsageByNodeIP,
+		sessionsBySandboxIPAndPacketClass: sessionsBySandboxIPAndPacketClass,
 		collectedAt:                       collectedAt,
-	}
-	for nodeIP, usage := range snatPortUsageByNodeIP {
-		snapshot.snatPortUsageByNodeIP[nodeIP] = usage
-	}
-	for key, sessions := range sessionsBySandboxIPAndPacketClass {
-		snapshot.sessionsBySandboxIPAndPacketClass[key] = sessions
 	}
 	cachedSessionUsage.Store(snapshot)
 }
@@ -355,22 +358,6 @@ func readCachedSessionUsage(now time.Time) (map[sessionUsageKey]uint64, error) {
 	return sessionsBySandboxIPAndPacketClass, nil
 }
 
-func recordSessionUsage(snatPortUsageByNodeIP map[uint32]snatPortUsage, sessionsBySandboxIPAndPacketClass map[sessionUsageKey]uint64, portsInUse map[snatPort]struct{}, value *natSession) {
-	key := sessionUsageKey{sandboxIP: value.VMIP, packetClass: value.PacketClass}
-	sessionsBySandboxIPAndPacketClass[key]++
-	if (value.PacketClass != packetClassSNAT && value.PacketClass != packetClassHairpin) || value.NodeIP == 0 {
-		return
-	}
-
-	usage := snatPortUsageByNodeIP[value.NodeIP]
-	port := snatPort{nodeIP: value.NodeIP, nodePort: value.NodePort}
-	if _, exists := portsInUse[port]; !exists {
-		portsInUse[port] = struct{}{}
-		usage.portsInUse++
-	}
-	snatPortUsageByNodeIP[value.NodeIP] = usage
-}
-
 func sessionExpired(now uint64, key *sessionKey, sess *natSession) bool {
 	var timeout uint64
 	switch key.Protocol {
@@ -396,12 +383,46 @@ func sessionClosedNormally(key *sessionKey, sess *natSession) bool {
 	}
 }
 
-func deleteSessions(egressSessions, ingressSessions *ebpf.Map,
-	egressKey *sessionKey, sess *natSession,
-) error {
-	// delete ingress session first because we need egress session to
-	// construct the ingress session key.
-	ingressKey := sessionKey{
+type sessionMapIterator interface {
+	Next(keyOut, valueOut any) bool
+	Err() error
+}
+
+type sessionMap interface {
+	BatchLookup(cursor *ebpf.MapBatchCursor, keysOut, valuesOut any, opts *ebpf.BatchOptions) (int, error)
+	BatchDelete(keys any, opts *ebpf.BatchOptions) (int, error)
+	Delete(key any) error
+	IterateSessions() sessionMapIterator
+}
+
+type ebpfSessionMap struct {
+	*ebpf.Map
+}
+
+func (m ebpfSessionMap) IterateSessions() sessionMapIterator {
+	return m.Iterate()
+}
+
+type snatPortBitset [65536 / 64]uint64
+
+type sessionReaper struct {
+	batchKeys      []sessionKey
+	batchValues    []natSession
+	expiredEgress  []sessionKey
+	expiredIngress []sessionKey
+	expiredValues  []natSession
+
+	portBitsets map[uint32]*snatPortBitset
+
+	lastNodeIPCount       int
+	lastSessionUsageCount int
+
+	batchLookupUnsupported bool
+	batchDeleteUnsupported bool
+}
+
+func ingressKeyForSession(egressKey *sessionKey, sess *natSession) sessionKey {
+	return sessionKey{
 		SourceIP:   egressKey.TargetIP,
 		TargetIP:   sess.NodeIP,
 		SourcePort: egressKey.TargetPort,
@@ -409,6 +430,14 @@ func deleteSessions(egressSessions, ingressSessions *ebpf.Map,
 		Version:    0,
 		Protocol:   egressKey.Protocol,
 	}
+}
+
+func deleteSessions(egressSessions, ingressSessions sessionMap,
+	egressKey *sessionKey, sess *natSession,
+) error {
+	// delete ingress session first because we need egress session to
+	// construct the ingress session key.
+	ingressKey := ingressKeyForSession(egressKey, sess)
 	err := ingressSessions.Delete(&ingressKey)
 	if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 		return fmt.Errorf("failed to delete ingress session: %w", err)
@@ -422,7 +451,78 @@ func deleteSessions(egressSessions, ingressSessions *ebpf.Map,
 	return nil
 }
 
+func (r *sessionReaper) ensureBatchBuffers() {
+	if len(r.batchKeys) != sessionReapBatchSize {
+		r.batchKeys = make([]sessionKey, sessionReapBatchSize)
+	}
+	if len(r.batchValues) != sessionReapBatchSize {
+		r.batchValues = make([]natSession, sessionReapBatchSize)
+	}
+	if cap(r.expiredEgress) < sessionReapBatchSize {
+		r.expiredEgress = make([]sessionKey, 0, sessionReapBatchSize)
+	} else {
+		r.expiredEgress = r.expiredEgress[:0]
+	}
+	if cap(r.expiredIngress) < sessionReapBatchSize {
+		r.expiredIngress = make([]sessionKey, 0, sessionReapBatchSize)
+	} else {
+		r.expiredIngress = r.expiredIngress[:0]
+	}
+	if cap(r.expiredValues) < sessionReapBatchSize {
+		r.expiredValues = make([]natSession, 0, sessionReapBatchSize)
+	} else {
+		r.expiredValues = r.expiredValues[:0]
+	}
+}
+
+func (r *sessionReaper) resetPortBitsets() {
+	for _, bs := range r.portBitsets {
+		clear(bs[:])
+	}
+}
+
+func (r *sessionReaper) recordUsage(snatPortUsageByNodeIP map[uint32]snatPortUsage, sessionsBySandboxIPAndPacketClass map[sessionUsageKey]uint64, value *natSession) {
+	key := sessionUsageKey{sandboxIP: value.VMIP, packetClass: value.PacketClass}
+	sessionsBySandboxIPAndPacketClass[key]++
+	if (value.PacketClass != packetClassSNAT && value.PacketClass != packetClassHairpin) || value.NodeIP == 0 {
+		return
+	}
+
+	if r.portBitsets == nil {
+		r.portBitsets = make(map[uint32]*snatPortBitset, 4)
+	}
+	bs := r.portBitsets[value.NodeIP]
+	if bs == nil {
+		bs = new(snatPortBitset)
+		r.portBitsets[value.NodeIP] = bs
+	}
+	word := value.NodePort >> 6
+	bit := uint64(1) << (value.NodePort & 63)
+	if bs[word]&bit == 0 {
+		bs[word] |= bit
+		usage := snatPortUsageByNodeIP[value.NodeIP]
+		usage.portsInUse++
+		snatPortUsageByNodeIP[value.NodeIP] = usage
+	}
+}
+
+func (r *sessionReaper) newUsageMaps() (map[uint32]snatPortUsage, map[sessionUsageKey]uint64) {
+	r.resetPortBitsets()
+	return make(map[uint32]snatPortUsage, r.lastNodeIPCount),
+		make(map[sessionUsageKey]uint64, r.lastSessionUsageCount)
+}
+
+func (r *sessionReaper) finishUsageSnapshot(snatPortUsageByNodeIP map[uint32]snatPortUsage, sessionsBySandboxIPAndPacketClass map[sessionUsageKey]uint64) {
+	r.lastNodeIPCount = len(snatPortUsageByNodeIP)
+	r.lastSessionUsageCount = len(sessionsBySandboxIPAndPacketClass)
+	publishSessionUsage(snatPortUsageByNodeIP, sessionsBySandboxIPAndPacketClass, time.Now())
+}
+
 func reapSessions() {
+	defaultSessionReaper.reap()
+}
+
+func (r *sessionReaper) reap() {
 	// A failed collection must not leave the previous snapshot visible.
 	// Successful scans publish a replacement before returning.
 	succeeded := false
@@ -432,7 +532,7 @@ func reapSessions() {
 		}
 	}()
 
-	m, err := loadPinnedMap(MapNameEgressSessions)
+	egressSessions, err := loadPinnedMap(MapNameEgressSessions)
 	if err != nil {
 		enqueueEvent(Event{
 			Error:   err,
@@ -440,9 +540,9 @@ func reapSessions() {
 		})
 		return
 	}
-	defer m.Close()
+	defer egressSessions.Close()
 
-	m2, err := loadPinnedMap(MapNameIngressSessions)
+	ingressSessions, err := loadPinnedMap(MapNameIngressSessions)
 	if err != nil {
 		enqueueEvent(Event{
 			Error:   err,
@@ -450,7 +550,7 @@ func reapSessions() {
 		})
 		return
 	}
-	defer m2.Close()
+	defer ingressSessions.Close()
 
 	now, err := currentNS()
 	if err != nil {
@@ -461,7 +561,7 @@ func reapSessions() {
 		return
 	}
 
-	count, err := reapSessionMaps(m, m2, now)
+	count, err := r.reapMaps(ebpfSessionMap{egressSessions}, ebpfSessionMap{ingressSessions}, now)
 	if err != nil {
 		// Known error:
 		//   - ErrIterationAborted
@@ -482,26 +582,81 @@ func reapSessions() {
 
 // reapSessionMaps removes expired egress sessions and their ingress
 // counterparts. count is the number of entries visited.
+func reapSessionMaps(egressSessions, ingressSessions *ebpf.Map, now uint64) (int, error) {
+	var r sessionReaper
+	return r.reapMaps(ebpfSessionMap{egressSessions}, ebpfSessionMap{ingressSessions}, now)
+}
+
+func (r *sessionReaper) reapMaps(egressSessions, ingressSessions sessionMap, now uint64) (int, error) {
+	if !r.batchLookupUnsupported {
+		count, err := r.reapMapsBatch(egressSessions, ingressSessions, now)
+		if !errors.Is(err, ebpf.ErrNotSupported) {
+			return count, err
+		}
+		r.batchLookupUnsupported = true
+	}
+	return r.reapMapsIterate(egressSessions, ingressSessions, now)
+}
+
+func (r *sessionReaper) reapMapsBatch(egressSessions, ingressSessions sessionMap, now uint64) (int, error) {
+	r.ensureBatchBuffers()
+	snatPortUsageByNodeIP, sessionsBySandboxIPAndPacketClass := r.newUsageMaps()
+
+	var (
+		cursor ebpf.MapBatchCursor
+		count  int
+	)
+	for {
+		n, err := egressSessions.BatchLookup(&cursor, r.batchKeys, r.batchValues, nil)
+		if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return count, err
+		}
+		for i := range n {
+			key := &r.batchKeys[i]
+			val := &r.batchValues[i]
+			if !sessionExpired(now, key, val) {
+				r.recordUsage(snatPortUsageByNodeIP, sessionsBySandboxIPAndPacketClass, val)
+				continue
+			}
+			r.expiredEgress = append(r.expiredEgress, *key)
+			r.expiredIngress = append(r.expiredIngress, ingressKeyForSession(key, val))
+			r.expiredValues = append(r.expiredValues, *val)
+			if len(r.expiredEgress) == sessionReapBatchSize {
+				r.flushExpiredBatch(egressSessions, ingressSessions, now, snatPortUsageByNodeIP, sessionsBySandboxIPAndPacketClass)
+			}
+		}
+		count += n
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			break
+		}
+	}
+
+	if len(r.expiredEgress) > 0 {
+		r.flushExpiredBatch(egressSessions, ingressSessions, now, snatPortUsageByNodeIP, sessionsBySandboxIPAndPacketClass)
+	}
+	r.finishUsageSnapshot(snatPortUsageByNodeIP, sessionsBySandboxIPAndPacketClass)
+	return count, nil
+}
+
+// reapMapsIterate is the fallback path for kernels without BPF batch support.
 //
 // An expired key is deleted on the following step, after Iterate has moved
 // the cursor past it. Deleting the key Iterate will use next restarts a hash
 // map from the first bucket. The last key is deleted after the walk finishes.
-func reapSessionMaps(egressSessions, ingressSessions *ebpf.Map, now uint64) (int, error) {
+func (r *sessionReaper) reapMapsIterate(egressSessions, ingressSessions sessionMap, now uint64) (int, error) {
 	var (
-		key                               sessionKey
-		value                             natSession
-		prevKey                           sessionKey
-		prevVal                           natSession
-		hasPrev                           bool
-		count                             int
-		snatPortUsageByNodeIP             = make(map[uint32]snatPortUsage)
-		sessionsBySandboxIPAndPacketClass = make(map[sessionUsageKey]uint64)
-		portsInUse                        = make(map[snatPort]struct{})
+		key                                                      sessionKey
+		value                                                    natSession
+		prevKey                                                  sessionKey
+		prevVal                                                  natSession
+		hasPrev                                                  bool
+		count                                                    int
+		snatPortUsageByNodeIP, sessionsBySandboxIPAndPacketClass = r.newUsageMaps()
 	)
-	iter := egressSessions.Iterate()
+	iter := egressSessions.IterateSessions()
 	for iter.Next(&key, &value) {
 		if hasPrev && deleteExpiredSession(egressSessions, ingressSessions, now, &prevKey, &prevVal) {
-			recordSessionUsage(snatPortUsageByNodeIP, sessionsBySandboxIPAndPacketClass, portsInUse, &prevVal)
+			r.recordUsage(snatPortUsageByNodeIP, sessionsBySandboxIPAndPacketClass, &prevVal)
 		}
 		prevKey = key
 		prevVal = value
@@ -509,16 +664,160 @@ func reapSessionMaps(egressSessions, ingressSessions *ebpf.Map, now uint64) (int
 		count++
 	}
 	if hasPrev && deleteExpiredSession(egressSessions, ingressSessions, now, &prevKey, &prevVal) {
-		recordSessionUsage(snatPortUsageByNodeIP, sessionsBySandboxIPAndPacketClass, portsInUse, &prevVal)
+		r.recordUsage(snatPortUsageByNodeIP, sessionsBySandboxIPAndPacketClass, &prevVal)
 	}
 	if err := iter.Err(); err != nil {
 		return count, err
 	}
-	publishSessionUsage(snatPortUsageByNodeIP, sessionsBySandboxIPAndPacketClass, time.Now())
+	r.finishUsageSnapshot(snatPortUsageByNodeIP, sessionsBySandboxIPAndPacketClass)
 	return count, nil
 }
 
-func deleteExpiredSession(egressSessions, ingressSessions *ebpf.Map, now uint64, key *sessionKey, sess *natSession) bool {
+func (r *sessionReaper) flushExpiredBatch(
+	egressSessions, ingressSessions sessionMap,
+	now uint64,
+	snatPortUsageByNodeIP map[uint32]snatPortUsage,
+	sessionsBySandboxIPAndPacketClass map[sessionUsageKey]uint64,
+) {
+	defer func() {
+		r.expiredEgress = r.expiredEgress[:0]
+		r.expiredIngress = r.expiredIngress[:0]
+		r.expiredValues = r.expiredValues[:0]
+	}()
+
+	if r.batchDeleteUnsupported {
+		r.flushExpiredRangePerEntry(egressSessions, ingressSessions, now, 0, snatPortUsageByNodeIP, sessionsBySandboxIPAndPacketClass)
+		return
+	}
+
+	// Delete ingress keys first because ingress keys are derived from egress values.
+	ingressProcessed, err := batchDeleteKeys(ingressSessions, r.expiredIngress)
+	if errors.Is(err, ebpf.ErrNotSupported) {
+		r.batchDeleteUnsupported = true
+		r.deleteEgressPerEntry(egressSessions, now, 0, ingressProcessed, snatPortUsageByNodeIP, sessionsBySandboxIPAndPacketClass)
+		r.flushExpiredRangePerEntry(egressSessions, ingressSessions, now, ingressProcessed, snatPortUsageByNodeIP, sessionsBySandboxIPAndPacketClass)
+		return
+	}
+	if err != nil {
+		enqueueEvent(Event{
+			Error:   fmt.Errorf("failed to delete ingress session: %w", err),
+			Message: "failed to delete sessions",
+		})
+		r.flushExpiredEgressBatch(egressSessions, now, ingressProcessed, snatPortUsageByNodeIP, sessionsBySandboxIPAndPacketClass)
+		for i := ingressProcessed; i < len(r.expiredEgress); i++ {
+			r.recordUsage(snatPortUsageByNodeIP, sessionsBySandboxIPAndPacketClass, &r.expiredValues[i])
+		}
+		r.emitNotClosedEvents(now, ingressProcessed, len(r.expiredEgress))
+		return
+	}
+
+	r.flushExpiredEgressBatch(egressSessions, now, len(r.expiredEgress), snatPortUsageByNodeIP, sessionsBySandboxIPAndPacketClass)
+}
+
+func (r *sessionReaper) flushExpiredEgressBatch(
+	egressSessions sessionMap,
+	now uint64,
+	count int,
+	snatPortUsageByNodeIP map[uint32]snatPortUsage,
+	sessionsBySandboxIPAndPacketClass map[sessionUsageKey]uint64,
+) {
+	if count == 0 {
+		return
+	}
+	egressProcessed, err := batchDeleteKeys(egressSessions, r.expiredEgress[:count])
+	if errors.Is(err, ebpf.ErrNotSupported) {
+		r.batchDeleteUnsupported = true
+		r.emitNotClosedEvents(now, 0, egressProcessed)
+		r.deleteEgressPerEntry(egressSessions, now, egressProcessed, count, snatPortUsageByNodeIP, sessionsBySandboxIPAndPacketClass)
+		return
+	}
+	if err != nil {
+		enqueueEvent(Event{
+			Error:   fmt.Errorf("failed to delete egress session: %w", err),
+			Message: "failed to delete sessions",
+		})
+		for i := egressProcessed; i < count; i++ {
+			r.recordUsage(snatPortUsageByNodeIP, sessionsBySandboxIPAndPacketClass, &r.expiredValues[i])
+		}
+	}
+	r.emitNotClosedEvents(now, 0, count)
+}
+
+func (r *sessionReaper) flushExpiredRangePerEntry(
+	egressSessions, ingressSessions sessionMap,
+	now uint64,
+	start int,
+	snatPortUsageByNodeIP map[uint32]snatPortUsage,
+	sessionsBySandboxIPAndPacketClass map[sessionUsageKey]uint64,
+) {
+	for i := start; i < len(r.expiredEgress); i++ {
+		if deleteExpiredSession(egressSessions, ingressSessions, now, &r.expiredEgress[i], &r.expiredValues[i]) {
+			r.recordUsage(snatPortUsageByNodeIP, sessionsBySandboxIPAndPacketClass, &r.expiredValues[i])
+		}
+	}
+}
+
+func (r *sessionReaper) deleteEgressPerEntry(
+	egressSessions sessionMap,
+	now uint64,
+	start, end int,
+	snatPortUsageByNodeIP map[uint32]snatPortUsage,
+	sessionsBySandboxIPAndPacketClass map[sessionUsageKey]uint64,
+) {
+	for i := start; i < end; i++ {
+		if err := egressSessions.Delete(&r.expiredEgress[i]); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			enqueueEvent(Event{
+				Error:   fmt.Errorf("failed to delete egress session: %w", err),
+				Message: "failed to delete sessions",
+			})
+			r.recordUsage(snatPortUsageByNodeIP, sessionsBySandboxIPAndPacketClass, &r.expiredValues[i])
+		}
+		if !sessionClosedNormally(&r.expiredEgress[i], &r.expiredValues[i]) {
+			enqueueEvent(Event{
+				Error:   ErrSessionExpiredNotClosed,
+				Message: egressSession(&r.expiredEgress[i], &r.expiredValues[i], now),
+			})
+		}
+	}
+}
+
+func (r *sessionReaper) emitNotClosedEvents(now uint64, start, end int) {
+	for i := start; i < end; i++ {
+		if !sessionClosedNormally(&r.expiredEgress[i], &r.expiredValues[i]) {
+			enqueueEvent(Event{
+				Error:   ErrSessionExpiredNotClosed,
+				Message: egressSession(&r.expiredEgress[i], &r.expiredValues[i], now),
+			})
+		}
+	}
+}
+
+// batchDeleteKeys deletes keys using BatchDelete. On BPF hash maps, the kernel
+// stops a batch delete at the first missing key and returns ErrKeyNotExist with
+// the count deleted so far; this helper skips that key and continues so all
+// remaining keys in the batch are deleted. Any other error (including
+// ErrNotSupported) is a map/syscall failure, so the loop stops immediately and
+// returns the number of keys processed before the failure along with the error.
+func batchDeleteKeys(m sessionMap, keys []sessionKey) (int, error) {
+	offset := 0
+	for offset < len(keys) {
+		deleted, err := m.BatchDelete(keys[offset:], nil)
+		if deleted < 0 {
+			deleted = 0
+		}
+		if err == nil {
+			return len(keys), nil
+		}
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			offset += deleted + 1
+			continue
+		}
+		return min(offset+deleted, len(keys)), err
+	}
+	return len(keys), nil
+}
+
+func deleteExpiredSession(egressSessions, ingressSessions sessionMap, now uint64, key *sessionKey, sess *natSession) bool {
 	if !sessionExpired(now, key, sess) {
 		return true
 	}
