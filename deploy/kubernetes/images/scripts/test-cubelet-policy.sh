@@ -24,10 +24,10 @@ else
   cat >"${IMAGE_ROOT}/Cubelet/bin/cubecli" <<'EOF'
 #!/usr/bin/env bash
 set -eu
-[[ $# == 4 && "$1 $2" == "network stage-config" && "$3" == --staged=* && "$4" == "--installed=${HOST_CONF}" ]]
+[[ $# == 4 && "$1 $2" == "config stage" && "$3" == --staged=* && "$4" == "--installed=${HOST_CONF}" ]]
 grep -q '^    deny_enabled: true' "${HOST_CONF}"
 grep -q 'sandbox_exec_cmd_time_out' "${3#--staged=}"
-printf 'common:\n  sandbox_exec_cmd_time_out: 5s\n  default_dns_servers: [10.0.0.53]\n  operator_allow_out: [10.1.0.0/16]\n  global_egress_policy:\n    deny_enabled: true\n' >"${3#--staged=}"
+printf 'common:\n  sandbox_exec_cmd_time_out: 5s\n  default_dns_servers: [10.0.0.53]\n  operator_allow_out: [10.1.0.0/16]\n  global_egress_policy:\n    deny_enabled: true\nhost:\n  scheduler_label: pool-a\n  quota:\n    mcpu_limit: 8000\n    mem_limit: "9445Mi"\n    mvm_limit: 18\n    paused_resource_release_ratio: 0.8\n' >"${3#--staged=}"
 EOF
   chmod +x "${IMAGE_ROOT}/Cubelet/bin/cubecli"
 fi
@@ -45,7 +45,7 @@ for layout in component toolbox; do
   export HOST_CONF="${TOOLBOX_ROOT}/${conf}"
   stage
   cmp "${IMAGE_ROOT}/${conf}" "${HOST_CONF}"
-  printf 'common:\n  default_dns_servers: [10.0.0.53]\n  operator_allow_out: [10.1.0.0/16]\n  global_egress_policy:\n    deny_enabled: true\n' >"${HOST_CONF}"
+  printf 'common:\n  default_dns_servers: [10.0.0.53]\n  operator_allow_out: [10.1.0.0/16]\n  global_egress_policy:\n    deny_enabled: true\nhost:\n  scheduler_label: pool-a\n  quota:\n    mcpu_limit: 8000\n    mem_limit: "9445Mi"\n    mvm_limit: 18\n    paused_resource_release_ratio: 0.8\n' >"${HOST_CONF}"
   chmod -x "${IMAGE_ROOT}/Cubelet/bin/cubecli"
   for run in 1 2; do
     stage
@@ -53,6 +53,9 @@ for layout in component toolbox; do
     grep -q '10.0.0.53' "${HOST_CONF}"
     grep -q '10.1.0.0/16' "${HOST_CONF}"
     grep -q 'sandbox_exec_cmd_time_out' "${HOST_CONF}"
+    grep -q 'scheduler_label: pool-a' "${HOST_CONF}"
+    grep -q '^    mcpu_limit: 8000' "${HOST_CONF}"
+    grep -q '^    paused_resource_release_ratio: 0.8' "${HOST_CONF}"
     if grep -q '^    deny_out:' "${HOST_CONF}"; then
       fail "${layout} backfilled an omitted list on run ${run}"
     fi
@@ -107,4 +110,4 @@ EOF
     fi
   done
 done
-echo "PASS: Cubelet node policy survives repeated staging"
+echo "PASS: Cubelet config survives repeated staging"

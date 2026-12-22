@@ -1529,7 +1529,7 @@ test_ops_default_paused_ratio_wiring() {
 
 test_ops_default_paused_ratio_wiring
 
-test_cubelet_network_wiring() {
+test_cubelet_config_staging_wiring() {
   local install_sh="${ONE_CLICK_DIR}/install.sh"
   local common_sh="${ONE_CLICK_DIR}/lib/common.sh"
   local env_example="${ONE_CLICK_DIR}/env.example"
@@ -1540,13 +1540,13 @@ test_cubelet_network_wiring() {
   assert_not_contains "${common_sh}" "CUBE_SANDBOX_DNS_SERVERS"
   assert_not_contains "${common_sh}" "CUBE_SANDBOX_OPERATOR_ALLOW_OUT"
   assert_not_contains "${common_sh}" "--inherit-dns-and-allow"
-  assert_contains "${install_sh}" 'configure_cubelet_network "${INSTALL_MODE}" "${INSTALL_PREFIX}" "${PKG_ROOT}"'
+  assert_contains "${install_sh}" 'stage_cubelet_config "${INSTALL_MODE}" "${INSTALL_PREFIX}" "${PKG_ROOT}"'
 }
 
-# The command's Go tests exercise the real packaged YAML. Here verify that
+# The config package tests exercise the real packaged YAML. Here verify that
 # one-click passes --installed only on upgrade (when an existing conf.yaml is
 # present), while install resets to the packaged defaults.
-test_cubelet_network_staging() (
+test_cubelet_config_staging() (
   local package="${TMP_DIR}/gep-pkg" old="${TMP_DIR}/gep-old"
   local config=Cubelet/dynamicconf/conf.yaml
   mkdir -p "${package}/Cubelet/bin" "${old}/Cubelet/dynamicconf"
@@ -1554,7 +1554,7 @@ test_cubelet_network_staging() (
   cat > "${package}/Cubelet/bin/cubecli" <<'EOF'
 #!/usr/bin/env bash
 set -eu
-[[ "$1 $2" == "network stage-config" && "$3" == "--staged=${EXPECTED_STAGE}" ]] || exit 1
+[[ "$1 $2" == "config stage" && "$3" == "--staged=${EXPECTED_STAGE}" ]] || exit 1
 shift 3
 case "$#" in
   0) [[ "${EXPECT_INSTALLED}" == "0" ]] || exit 1 ;;
@@ -1565,12 +1565,12 @@ EOF
   chmod -x "${package}/Cubelet/bin/cubecli"
   export EXPECTED_STAGE="${package}/${config}" EXPECTED_OLD="${old}/${config}"
 
-  EXPECT_INSTALLED=0 configure_cubelet_network install "${TMP_DIR}/new" "${package}"
-  EXPECT_INSTALLED=0 configure_cubelet_network install "${old}" "${package}"
-  EXPECT_INSTALLED=0 configure_cubelet_network upgrade "${TMP_DIR}/new" "${package}"
-  EXPECT_INSTALLED=1 configure_cubelet_network upgrade "${old}" "${package}"
+  EXPECT_INSTALLED=0 stage_cubelet_config install "${TMP_DIR}/new" "${package}"
+  EXPECT_INSTALLED=0 stage_cubelet_config install "${old}" "${package}"
+  EXPECT_INSTALLED=0 stage_cubelet_config upgrade "${TMP_DIR}/new" "${package}"
+  EXPECT_INSTALLED=1 stage_cubelet_config upgrade "${old}" "${package}"
 
-  if EXPECT_INSTALLED=1 configure_cubelet_network install "${old}" "${package}"; then
+  if EXPECT_INSTALLED=1 stage_cubelet_config install "${old}" "${package}"; then
     fail "cubecli failure did not propagate"
   fi
 
@@ -1579,7 +1579,7 @@ EOF
   assert_contains "${backup}/${config}" "deny_enabled: true"
 )
 
-test_cubelet_network_wiring
-test_cubelet_network_staging
+test_cubelet_config_staging_wiring
+test_cubelet_config_staging
 
 echo "runtime file safety tests OK"

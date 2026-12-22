@@ -832,16 +832,17 @@ apply_one_click_ops_ratio_intent() {
 
 # Stage Cubelet/dynamicconf/conf.yaml. Upgrades preserve node-local network
 # settings (global_egress_policy, default_dns_servers, operator_allow_out,
-# dns_learn_server_ip_check_enabled); a missing DNS-learn key is written as
-# false. Installs reset to the packaged defaults.
-configure_cubelet_network() {
+# dns_learn_server_ip_check_enabled) and node-local host settings
+# (scheduler_label, quota, gc); a missing DNS-learn key is written as false.
+# Installs reset to the packaged defaults.
+stage_cubelet_config() {
   local mode="$1" prefix="$2" package="$3" config="Cubelet/dynamicconf/conf.yaml"
   local args=("--staged=${package}/${config}")
   if [[ "${mode}" == "upgrade" && -f "${prefix}/${config}" ]]; then
     args+=("--installed=${prefix}/${config}")
   fi
   chmod +x "${package}/Cubelet/bin/cubecli" 2>/dev/null || true
-  "${package}/Cubelet/bin/cubecli" network stage-config "${args[@]}"
+  "${package}/Cubelet/bin/cubecli" config stage "${args[@]}"
 }
 
 # Database engine keys (and CUBE_EXTERNAL_REDIS_DB) are commented out of
