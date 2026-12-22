@@ -4,7 +4,7 @@ End-to-end tests for the platform global egress denylist and DNS learning server
 
 ## Test Files
 
-- `test_framework.py` — Offline checks for editing and restoring the packaged YAML, delayed map updates, timeouts and dump errors. See `Cubelet/cmd/cubecli/commands/network/stage_config_test.go` for policy inheritance on install and upgrade, and `deploy/kubernetes/images/scripts/test-cubelet-policy.sh` for repeated container staging.
+- `test_framework.py` — Offline checks for editing and restoring the packaged YAML, delayed map updates, timeouts and dump errors. See `Cubelet/pkg/config/stage_test.go` for policy inheritance on install and upgrade, and `deploy/kubernetes/images/scripts/test-cubelet-policy.sh` for repeated container staging.
 - `test_dataplane.py` — Global deny precedence, toggling, clearing a live deny via omitted/`null`/`[]` lists or policy removal, invalid reload and correction, TCP session revocation, UDP/TCP/ICMP, DNS and static IP port limits. When `dns_learn_server_ip_check_enabled` is on, a `/32` grant to an unauthorized resolver restores UDP/53 without learning; turning the switch off restores the previous learning path. Optional cases cover operator grants, L7 and upgrades.
 - `test_port_limits.py` — Eight port rules accepted and nine rejected for domains and L7 hosts.
 

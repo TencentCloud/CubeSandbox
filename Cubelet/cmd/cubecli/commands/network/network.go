@@ -14,6 +14,5 @@ var Command = &cli.Command{
 	Usage:   "network operations",
 	Subcommands: []*cli.Command{
 		list,
-		stageConfig,
 	},
 }

@@ -226,63 +226,89 @@ func validateHostOvercommitFactor(name string, f, max float64) error {
 	return nil
 }
 
-func validate(cfg *Config) error {
-	if cfg == nil {
-		return fmt.Errorf("config is nil")
+// ValidateHostConfig validates the node-local host section shared by Cubelet
+// startup and config staging.
+func ValidateHostConfig(h *HostConf) error {
+	if h == nil {
+		return nil
 	}
-	if cfg.HostConf != nil {
-		if cfg.HostConf.Quota.Mem != "" {
-			if _, err := resource.ParseQuantity(cfg.HostConf.Quota.Mem); err != nil {
-				return fmt.Errorf("invalid host.quota.mem_limit: %w", err)
-			}
-		}
-		if cfg.HostConf.Quota.CreationConcurrentNum < 0 {
-			return fmt.Errorf("invalid host.quota.creation_concurrent_num: must be >= 0")
-		}
-		if err := validateHostOvercommitFactor(
-			"cpu_overcommit_factor", cfg.HostConf.Quota.CpuOvercommitFactor, maxHostCPUOvercommitFactor,
-		); err != nil {
-			return err
-		}
-		if err := validateHostOvercommitFactor(
-			"mem_overcommit_factor", cfg.HostConf.Quota.MemOvercommitFactor, maxHostMemOvercommitFactor,
-		); err != nil {
-			return err
-		}
-		if cfg.HostConf.GC.CodeExpirationTime != "" {
-			t, err := time.ParseDuration(cfg.HostConf.GC.CodeExpirationTime)
-			if err != nil || t <= 0 {
-				return fmt.Errorf("invalid host.gc.code_expiration_time")
-			}
-		}
-		if cfg.HostConf.GC.ImageExpirationTime != "" {
-			t, err := time.ParseDuration(cfg.HostConf.GC.ImageExpirationTime)
-			if err != nil || t <= 0 {
-				return fmt.Errorf("invalid host.gc.image_expiration_time")
-			}
+	if h.Quota.Mem != "" {
+		if _, err := resource.ParseQuantity(h.Quota.Mem); err != nil {
+			return fmt.Errorf("invalid host.quota.mem_limit: %w", err)
 		}
 	}
-	if cfg.Common != nil {
-		for _, dns := range cfg.Common.DefaultDNSServers {
-			if net.ParseIP(dns) == nil {
-				return fmt.Errorf("invalid common.default_dns_servers entry: %q", dns)
-			}
+	if h.Quota.CreationConcurrentNum < 0 {
+		return fmt.Errorf("invalid host.quota.creation_concurrent_num: must be >= 0")
+	}
+	if err := validateHostOvercommitFactor(
+		"cpu_overcommit_factor", h.Quota.CpuOvercommitFactor, maxHostCPUOvercommitFactor,
+	); err != nil {
+		return err
+	}
+	if err := validateHostOvercommitFactor(
+		"mem_overcommit_factor", h.Quota.MemOvercommitFactor, maxHostMemOvercommitFactor,
+	); err != nil {
+		return err
+	}
+	if h.GC.CodeExpirationTime != "" {
+		t, err := time.ParseDuration(h.GC.CodeExpirationTime)
+		if err != nil || t <= 0 {
+			return fmt.Errorf("invalid host.gc.code_expiration_time")
 		}
-		for _, search := range cfg.Common.DefaultDNSSearches {
-			if !validDNSConfigToken(search) {
-				return fmt.Errorf("invalid common.default_dns_searches entry: %q", search)
-			}
-		}
-		for _, option := range cfg.Common.DefaultDNSOptions {
-			if !validDNSConfigToken(option) {
-				return fmt.Errorf("invalid common.default_dns_options entry: %q", option)
-			}
-		}
-		if _, err := ResolveGlobalEgressPolicy(cfg.Common.GlobalEgressPolicy); err != nil {
-			return err
+	}
+	if h.GC.ImageExpirationTime != "" {
+		t, err := time.ParseDuration(h.GC.ImageExpirationTime)
+		if err != nil || t <= 0 {
+			return fmt.Errorf("invalid host.gc.image_expiration_time")
 		}
 	}
 	return nil
+}
+
+// ValidateCommonConfig validates the shared common section. List fields are
+// normalized the same way preHandle normalizes them before Cubelet startup
+// validation, so raw YAML can be validated independently.
+func ValidateCommonConfig(c *CommonConf) error {
+	if c == nil {
+		return nil
+	}
+	for _, dns := range normalizeStringList(c.DefaultDNSServers) {
+		if net.ParseIP(dns) == nil {
+			return fmt.Errorf("invalid common.default_dns_servers entry: %q", dns)
+		}
+	}
+	for _, search := range normalizeStringList(c.DefaultDNSSearches) {
+		if !validDNSConfigToken(search) {
+			return fmt.Errorf("invalid common.default_dns_searches entry: %q", search)
+		}
+	}
+	for _, option := range normalizeStringList(c.DefaultDNSOptions) {
+		if !validDNSConfigToken(option) {
+			return fmt.Errorf("invalid common.default_dns_options entry: %q", option)
+		}
+	}
+	if _, err := globalegress.NormalizeOperatorAllowOut(normalizeStringList(c.OperatorAllowOut)); err != nil {
+		return fmt.Errorf("invalid common.operator_allow_out: %w", err)
+	}
+	if _, err := ResolveGlobalEgressPolicy(c.GlobalEgressPolicy); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ValidateConfig is the single validation entry point for Cubelet configuration.
+func ValidateConfig(cfg *Config) error {
+	if cfg == nil {
+		return fmt.Errorf("config is nil")
+	}
+	if err := ValidateHostConfig(cfg.HostConf); err != nil {
+		return err
+	}
+	return ValidateCommonConfig(cfg.Common)
+}
+
+func validate(cfg *Config) error {
+	return ValidateConfig(cfg)
 }
 
 // validDNSConfigToken mirrors netfile token rules for search/options config entries.

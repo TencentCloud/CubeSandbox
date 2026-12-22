@@ -4,7 +4,7 @@
 
 ## 测试文件
 
-- `test_framework.py` — 离线验证真实打包 YAML 的改写与恢复、Map 延迟更新、超时和读取失败。安装和升级的策略继承由 `Cubelet/cmd/cubecli/commands/network/stage_config_test.go` 覆盖；容器重复部署由 `deploy/kubernetes/images/scripts/test-cubelet-policy.sh` 覆盖。
+- `test_framework.py` — 离线验证真实打包 YAML 的改写与恢复、Map 延迟更新、超时和读取失败。安装和升级的策略继承由 `Cubelet/pkg/config/stage_test.go` 覆盖；容器重复部署由 `deploy/kubernetes/images/scripts/test-cubelet-policy.sh` 覆盖。
 - `test_dataplane.py` — 全局黑名单优先级、开关、通过省略列表、`null`、`[]` 或删除策略解除已有拦截、非法热更新及修正、存量 TCP 会话撤销、UDP/TCP/ICMP、DNS 和静态 IP 端口限制。当 `dns_learn_server_ip_check_enabled` 开启时，对未授权解析器的 `/32` 放行只能恢复 UDP/53，不能学习；关闭开关后恢复原有学习路径。可选用例覆盖运维放行、L7 和升级。
 - `test_port_limits.py` — 域名及 L7 主机的端口规则八条成功、九条失败。
 

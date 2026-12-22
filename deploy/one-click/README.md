@@ -328,9 +328,10 @@ each compute node. Neither `install.sh` nor `install-compute.sh` accepts a
 denylist override. `--mode=install` resets `Cubelet/dynamicconf/conf.yaml` to
 the packaged defaults (`deny_enabled: false`, 14 prefilled IPv4 CIDRs).
 `--mode=upgrade` preserves existing `common.global_egress_policy`,
-`common.default_dns_servers`, `common.operator_allow_out`, and
-`common.dns_learn_server_ip_check_enabled`; a missing DNS-learn key is
-written as `false`. Other missing fields use the package default. An omitted, `null` or empty `deny_out`
+`common.default_dns_servers`, `common.operator_allow_out`,
+`common.dns_learn_server_ip_check_enabled` (a missing DNS-learn key is written
+as `false`), and node-local `host` settings (`scheduler_label`, `quota`, and
+`gc`). Other missing fields use the package default. An omitted, `null` or empty `deny_out`
 in an existing policy denies nothing. Set `deny_enabled: false` to disable
 enforcement without losing the list.
 

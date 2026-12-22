@@ -324,14 +324,14 @@ atomic_replace_dir() {
     return 0
   fi
 
-  # Merge the node policy before either promotion path replaces conf.yaml.
+  # Merge node-local Cubelet settings before either promotion path replaces conf.yaml.
   if [[ "${dst}" == "${TOOLBOX_ROOT}/Cubelet" && -f "${dst}/dynamicconf/conf.yaml" ]]; then
     chmod +x "${new}/bin/cubecli" 2>/dev/null || true
-    if ! "${new}/bin/cubecli" network stage-config \
+    if ! "${new}/bin/cubecli" config stage \
       --staged="${new}/dynamicconf/conf.yaml" --installed="${dst}/dynamicconf/conf.yaml" \
       >/dev/null; then
       rm -rf "${new}"
-      fail "cannot preserve Cubelet policy from ${dst}/dynamicconf/conf.yaml"
+      fail "cannot stage Cubelet config from ${dst}/dynamicconf/conf.yaml"
     fi
   fi
 

@@ -2472,8 +2472,8 @@ fi
 assert_safe_install_prefix "${INSTALL_PREFIX}"
 
 # Validate staged Cubelet config and, on upgrade, preserve node-local network
-# settings before stopping services.
-configure_cubelet_network "${INSTALL_MODE}" "${INSTALL_PREFIX}" "${PKG_ROOT}"
+# and host settings before stopping services.
+stage_cubelet_config "${INSTALL_MODE}" "${INSTALL_PREFIX}" "${PKG_ROOT}"
 
 stop_existing_systemd_deployment
 stop_existing_legacy_deployment "${installed_role}"

@@ -49,7 +49,7 @@ mkdir -p "${HOST_TOOLBOX_ROOT}"
 
 log "staging ${IMAGE_TOOLBOX_ROOT} -> ${HOST_TOOLBOX_ROOT} (selective overwrite, preserve runtime dirs)"
 
-# Stage Cubelet separately when the host already owns a policy. Validate the
+# Stage Cubelet separately when the host already owns a config. Validate the
 # merged config with the new binary before removing any installed files.
 cubelet="${HOST_TOOLBOX_ROOT}/Cubelet"
 if [[ ! -e "${cubelet}" && -d "${cubelet}.legacy" ]]; then
@@ -59,10 +59,10 @@ if [[ -f "${cubelet}/dynamicconf/conf.yaml" ]]; then
   rm -rf "${cubelet}.new" "${cubelet}.legacy"
   cp -a "${IMAGE_TOOLBOX_ROOT}/Cubelet" "${cubelet}.new"
   chmod +x "${cubelet}.new/bin/cubecli" 2>/dev/null || true
-  if ! "${cubelet}.new/bin/cubecli" network stage-config \
+  if ! "${cubelet}.new/bin/cubecli" config stage \
     --staged="${cubelet}.new/dynamicconf/conf.yaml" --installed="${cubelet}/dynamicconf/conf.yaml" >/dev/null; then
     rm -rf "${cubelet}.new"
-    fail "cannot preserve Cubelet policy from ${cubelet}/dynamicconf/conf.yaml"
+    fail "cannot stage Cubelet config from ${cubelet}/dynamicconf/conf.yaml"
   fi
   if ! mv "${cubelet}" "${cubelet}.legacy"; then
     rm -rf "${cubelet}.new"

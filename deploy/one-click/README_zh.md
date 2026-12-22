@@ -331,7 +331,7 @@ http://<target-host>:12088
 
 ### 平台全局出网黑名单
 
-全局黑名单只在各计算节点的 `Cubelet/dynamicconf/conf.yaml` 中修改。`install.sh` 和 `install-compute.sh` 均不接受黑名单参数。`--mode=install` 会将 `Cubelet/dynamicconf/conf.yaml` 重置为安装包默认值（`deny_enabled: false`，预填 14 条 IPv4 网段）；`--mode=upgrade` 会原样保留已有的 `common.global_egress_policy`、`common.default_dns_servers`、`common.operator_allow_out` 与 `common.dns_learn_server_ip_check_enabled`；旧文件缺少 DNS 学习开关时写入 `false`。其余缺失字段采用安装包默认值。已有策略中省略 `deny_out`、设为 `null` 或 `[]` 均不拦截任何网段。要关闭黑名单但保留列表，只将 `deny_enabled` 改为 `false`。
+全局黑名单只在各计算节点的 `Cubelet/dynamicconf/conf.yaml` 中修改。`install.sh` 和 `install-compute.sh` 均不接受黑名单参数。`--mode=install` 会将 `Cubelet/dynamicconf/conf.yaml` 重置为安装包默认值（`deny_enabled: false`，预填 14 条 IPv4 网段）；`--mode=upgrade` 会保留已有的 `common.global_egress_policy`、`common.default_dns_servers`、`common.operator_allow_out`、`common.dns_learn_server_ip_check_enabled`（旧文件缺少 DNS 学习开关时写入 `false`）以及节点本地 `host` 配置（调度标签、配额与 GC）。其余缺失字段采用安装包默认值。已有策略中省略 `deny_out`、设为 `null` 或 `[]` 均不拦截任何网段。要关闭黑名单但保留列表，只将 `deny_enabled` 改为 `false`。
 
 升级请使用 `--mode=upgrade`。安装脚本在停服前使用新包中的 `cubecli` 校验暂存的 `common.global_egress_policy`、`common.operator_allow_out` 与 `common.dns_learn_server_ip_check_enabled`（包括继承的配置），无效配置会中止升级。旧配置在覆盖前备份到 `<安装目录>/.backup/upgrade-<时间戳>/Cubelet/dynamicconf/conf.yaml`。
 
