@@ -578,10 +578,13 @@ func desiredSet(config *core.ConfigMap, options settings, template *core.PodTemp
 	pod.Labels[nodeKey] = key
 	metadata := labels.Merge(pod.Labels, map[string]string{managedLabel: managedValue, nodeHash: hash})
 	encoded, _ := json.Marshal(pod)
+	// The StatefulSet controller stamps Pods with controller-revision-hash=<set name>-<revision>,
+	// where the revision suffix is up to 10 bytes, so the set name must stay within 52 bytes to
+	// keep that label under the 63-byte label limit.
 	prefix := options.NamePrefix
-	if len(prefix) > 59-len(key) {
+	if len(prefix) > 51-len(key) {
 		digest := fmt.Sprintf("%x", sha256.Sum256([]byte(prefix)))
-		prefix = strings.TrimRight(prefix[:52-len(key)], "-.") + "-" + digest[:6]
+		prefix = strings.TrimRight(prefix[:44-len(key)], "-.") + "-" + digest[:6]
 	}
 	return &apps.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{

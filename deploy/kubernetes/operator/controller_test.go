@@ -200,3 +200,45 @@ func TestReconcileRolloutAndRetirement(t *testing.T) {
 	}
 	get(firstName)
 }
+
+func TestDesiredSetNameFitsControllerRevisionLabel(t *testing.T) {
+	config, _ := rolloutFixture()
+	client := fake.NewSimpleClientset(config)
+	ctrl := &controller{client: client, namespace: config.Namespace, templateName: config.Name}
+	_, options, template, err := ctrl.loadConfig(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes := []string{
+		"worker",
+		"ip-10-10-17-54.ap-southeast-3.compute.internal",
+		strings.Repeat("m", 64),
+		"IP-203-0-113-7." + strings.Repeat("z", 64) + ".compute.internal",
+	}
+	seen := make(map[string]string)
+	for _, prefix := range []string{options.NamePrefix, "cube-node-prod-a1", strings.Repeat("long-prefix-", 10)} {
+		for _, node := range nodes {
+			options.NamePrefix = prefix
+			set := desiredSet(config, options, template, node)
+			key, _ := nodeIdentity(node)
+			if !strings.HasSuffix(set.Name, "-"+key) {
+				t.Fatalf("prefix %q node %q: name %q does not keep the node identity %q", prefix, node, set.Name, key)
+			}
+			// The StatefulSet controller stamps Pods with controller-revision-hash=<set name>-<revision>;
+			// with the revision suffix up to 10 bytes the set name must stay within 52 bytes.
+			if len(set.Name) > 52 {
+				t.Fatalf("prefix %q node %q: StatefulSet name is %d bytes, over the 52-byte budget for the controller-revision-hash Pod label", prefix, node, len(set.Name))
+			}
+			if len(prefix)+1+len(key) <= 52 && set.Name != prefix+"-"+key {
+				t.Fatalf("prefix %q node %q: name within budget must stay %q, got %q", prefix, node, prefix+"-"+key, set.Name)
+			}
+			if other, collision := seen[set.Name]; collision && other != prefix {
+				t.Fatalf("prefixes %q and %q collide on name %q", other, prefix, set.Name)
+			}
+			seen[set.Name] = prefix
+			if again := desiredSet(config, options, template, node).Name; again != set.Name {
+				t.Fatalf("prefix %q node %q: name is not stable: %q then %q", prefix, node, set.Name, again)
+			}
+		}
+	}
+}
