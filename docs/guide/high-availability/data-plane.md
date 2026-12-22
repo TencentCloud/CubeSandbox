@@ -193,7 +193,9 @@ cubemastercli tpl create-from-image \
   --probe 49999 \
   --backend cubestor
 
-# 2. Pre-warm key templates on newly added nodes to keep failovers fast
+# 2. Optional: homogeneous Cubestor nodes reuse the shared image/template directly.
+#    Run tpl redo --node only when adding a new CPU/kernel compatibility group,
+#    or to pre-warm jfs/xfs nodes immediately without waiting for automatic backfill.
 cubemastercli tpl redo --template-id <template-id> --node <new-node-id>
 ```
 

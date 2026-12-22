@@ -206,6 +206,12 @@ func normalizeRedoTemplateImageRequest(req *types.RedoTemplateFromImageReq) (*ty
 	if strings.TrimSpace(req.TemplateID) == "" {
 		return nil, errors.New("template_id is required")
 	}
+	if req.AllNodes && len(req.DistributionScope) > 0 {
+		return nil, errors.New("all_nodes cannot be combined with distribution_scope")
+	}
+	if req.AllNodes && req.FailedOnly {
+		return nil, errors.New("all_nodes cannot be combined with failed_only")
+	}
 	cloned := *req
 	if len(req.DistributionScope) > 0 {
 		cloned.DistributionScope = append([]string(nil), req.DistributionScope...)

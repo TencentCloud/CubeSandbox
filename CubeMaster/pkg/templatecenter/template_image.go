@@ -327,7 +327,14 @@ func buildRedoSubmissionPlan(ctx context.Context, db *gorm.DB, definition *model
 		return nil, err
 	}
 	targetScope := distributionScopeFromTargets(targetNodes)
-	sourceReq.DistributionScope = append([]string(nil), targetScope...)
+	if normalized.AllNodes {
+		// Explicitly clear any previous node scope so the persisted redo
+		// request (and subsequent replica backfill sweeps) treat the template
+		// as fleet-wide (unscoped). RedoScopeJSON still records targetScope.
+		sourceReq.DistributionScope = nil
+	} else {
+		sourceReq.DistributionScope = append([]string(nil), targetScope...)
+	}
 	attemptNo := nextAttemptNoFromLatest(latestJob.AttemptNo)
 	requestSnapshot, err := marshalTemplateImageJobRequest(sourceReq)
 	if err != nil {

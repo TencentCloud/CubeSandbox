@@ -854,7 +854,11 @@ type RedoTemplateFromImageReq struct {
 	TemplateID        string   `json:"template_id,omitempty"`
 	DistributionScope []string `json:"distribution_scope,omitempty"`
 	FailedOnly        bool     `json:"failed_only,omitempty"`
-	Wait              bool     `json:"wait,omitempty"`
+	// AllNodes explicitly clears any previous distribution_scope so the redo
+	// targets all healthy nodes and future nodes are backfilled automatically.
+	// Cannot be combined with DistributionScope or FailedOnly.
+	AllNodes bool `json:"all_nodes,omitempty"`
+	Wait     bool `json:"wait,omitempty"`
 }
 
 type RootfsArtifactInfo struct {

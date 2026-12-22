@@ -286,6 +286,9 @@ func buildCommitRedoSubmissionPlan(
 	jobID string,
 	normalized *types.RedoTemplateFromImageReq,
 ) (*redoSubmissionPlan, error) {
+	if normalized != nil && normalized.AllNodes {
+		return nil, fmt.Errorf("redo --all-nodes is only supported for image-based templates, not committed template %s", normalized.TemplateID)
+	}
 	replicas, err := ListReplicas(ctx, normalized.TemplateID)
 	if err != nil {
 		return nil, err

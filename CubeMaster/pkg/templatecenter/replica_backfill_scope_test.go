@@ -90,7 +90,10 @@ func TestBackfillPlacementScopeFromJobTable(t *testing.T) {
 		return string(raw)
 	}
 	job := func(id, tpl, op string, attempt int32, requestJSON string) models.TemplateImageJob {
-		return models.TemplateImageJob{JobID: id, TemplateID: tpl, Operation: op, AttemptNo: attempt, RequestJSON: requestJSON}
+		return models.TemplateImageJob{JobID: id, TemplateID: tpl, Operation: op, Status: JobStatusReady, AttemptNo: attempt, RequestJSON: requestJSON}
+	}
+	jobWithStatus := func(id, tpl, op, status string, attempt int32, requestJSON string) models.TemplateImageJob {
+		return models.TemplateImageJob{JobID: id, TemplateID: tpl, Operation: op, Status: status, AttemptNo: attempt, RequestJSON: requestJSON}
 	}
 	rows := []models.TemplateImageJob{
 		// tpl-1: an older create and the redo before the latest create do
@@ -118,6 +121,25 @@ func TestBackfillPlacementScopeFromJobTable(t *testing.T) {
 		job("t6-create-1", "tpl-6", JobOperationCreate, 1, request("node-a")),
 		job("t6-redo-2", "tpl-6", JobOperationRedo, 2, "{not json"),
 		job("t6-redo-3", "tpl-6", JobOperationRedo, 3, request("node-c")),
+		// tpl-7: an explicit --all-nodes redo (empty stored scope) clears an
+		// earlier scoped create so the template becomes unscoped.
+		job("t7-create-1", "tpl-7", JobOperationCreate, 1, request("node-a")),
+		job("t7-redo-2", "tpl-7", JobOperationRedo, 2, request()),
+		// tpl-8: a later scoped redo after an --all-nodes redo keeps the
+		// template unscoped, matching an unscoped create.
+		job("t8-create-1", "tpl-8", JobOperationCreate, 1, request("node-a")),
+		job("t8-redo-2", "tpl-8", JobOperationRedo, 2, request()),
+		job("t8-redo-3", "tpl-8", JobOperationRedo, 3, request("node-b")),
+		// tpl-9: a FAILED --all-nodes redo must not widen a scoped template.
+		job("t9-create-1", "tpl-9", JobOperationCreate, 1, request("node-a")),
+		jobWithStatus("t9-redo-2", "tpl-9", JobOperationRedo, JobStatusFailed, 2, request()),
+		// tpl-10: PENDING/RUNNING --all-nodes redos must not widen a scoped template.
+		job("t10-create-1", "tpl-10", JobOperationCreate, 1, request("node-a")),
+		jobWithStatus("t10-redo-2", "tpl-10", JobOperationRedo, JobStatusPending, 2, request()),
+		jobWithStatus("t10-redo-3", "tpl-10", JobOperationRedo, JobStatusRunning, 3, request()),
+		// tpl-11: a FAILED scoped redo must not add its node to backfill scope.
+		job("t11-create-1", "tpl-11", JobOperationCreate, 1, request("node-a")),
+		jobWithStatus("t11-redo-2", "tpl-11", JobOperationRedo, JobStatusFailed, 2, request("node-b")),
 	}
 	if err := db.Create(&rows).Error; err != nil {
 		t.Fatalf("insert jobs: %v", err)
@@ -134,6 +156,11 @@ func TestBackfillPlacementScopeFromJobTable(t *testing.T) {
 		{tpl: "tpl-4", want: []string{"node-a", "node-b"}},
 		{tpl: "tpl-5", want: []string{"node-b"}},
 		{tpl: "tpl-6", want: []string{"node-a", "node-c"}},
+		{tpl: "tpl-7", want: nil},
+		{tpl: "tpl-8", want: nil},
+		{tpl: "tpl-9", want: []string{"node-a"}},
+		{tpl: "tpl-10", want: []string{"node-a"}},
+		{tpl: "tpl-11", want: []string{"node-a"}},
 	} {
 		got, err := backfillPlacementScope(ctx, tc.tpl)
 		if err != nil {

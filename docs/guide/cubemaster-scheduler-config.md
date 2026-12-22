@@ -155,15 +155,38 @@ These are configured per node — heterogeneous clusters can run different label
 
 ## Template redo after scale-out
 
-A newly registered node does not have templates yet — the `template_locality` filter requires a local replica on the target node, so creates fail or keep landing on older nodes until sync. Image-built templates need a redo after scale-out:
+CubeMaster runs a periodic replica backfill sweep (every 5 minutes) for `READY` image-built templates. Whether a newly added or recovered node needs manual `tpl redo` depends on the storage backend and the template's node scope:
+
+| Backend | Behavior when a node joins or recovers | When to run `tpl redo` |
+|---------|----------------------------------------|------------------------|
+| `xfs` | `template_locality` requires a local replica; automatic backfill pushes the ext4 artifact and prepares `AppSnapshot` on healthy in-scope nodes. | When you want the node schedulable immediately instead of waiting for the next backfill tick, or to add a node to a `--node`-scoped template. |
+| `jfs` | Compatible nodes can schedule immediately from the shared volume; automatic backfill pre-warms the local ext4 cache to avoid on-demand download on first create. | Optional: run `tpl redo --node <node>` to pre-warm immediately before opening traffic. |
+| `cubestor` (shared image) | Compatible nodes read both the shared baseline image and template directly — no per-node backfill is needed. | Only when the new node introduces a new CPU/kernel compatibility group that has no built variant yet. |
+
+> Sandbox-committed templates (`tpl commit`) are excluded from automatic backfill.
+
+### Node scope (`--node`) and offline nodes
+
+- **Unscoped templates** (created without `--node`): target all healthy nodes of the template's `instance_type`. Running `tpl redo` later does not lock the template to the nodes present at redo time — newly added nodes are still backfilled automatically.
+- **Scoped templates** (created with `--node`): backfill stays within the declared scope (plus any nodes added by later `tpl redo --node`). If a scoped node goes offline or is decommissioned, automatic backfill skips the missing entry and continues repairing healthy peers; once the node recovers, it is backfilled again.
+- **Expanding a scoped template to all nodes**: pass `--all-nodes` to explicitly clear the previous scope so future nodes are backfilled automatically (cannot be combined with `--node` or `--failed-only`).
+
+### Common commands
 
 ```bash
-cubemastercli tpl redo --template-id <tpl-id> --node <node-ip>
+# Sync a template to a newly added node immediately (or add it to a scoped template)
+cubemastercli tpl redo --template-id <tpl-id> --node <node-id-or-ip>
+
+# Retry only failed replicas
+cubemastercli tpl redo --template-id <tpl-id> --failed-only
+
+# Rebuild/sync across all healthy nodes and clear any previous --node scope
+cubemastercli tpl redo --template-id <tpl-id> --all-nodes
 ```
 
-`--node` accepts a node ID or host IP and can be repeated; `redo` waits for completion by default, `--detach` submits without waiting, and `--failed-only` retries only failed nodes. Open traffic on the node after the redo job succeeds.
+`--node` accepts a node ID or host IP and can be repeated; `redo` waits for completion by default, and `--detach` submits without waiting. On `xfs`, open traffic on the node after backfill or redo completes.
 
-Standard scale-out order: install node → confirm health and fresh reports → redo needed templates → wait for jobs → open traffic.
+Standard scale-out order: install node → confirm health and fresh reports → wait for automatic backfill (or run `tpl redo --node` for immediate readiness on `xfs`/`jfs`) → open traffic.
 
 ## Node-side capacity admission
 
@@ -191,7 +214,7 @@ When logs mention metric update timeouts: confirm `cube-sandbox-cubelet.service`
 
 ### Template unavailable
 
-New sandboxes still land on old nodes after scale-out, or logs mention missing local template replicas. Confirm the request's `template_id`, run redo on the new node, and check the template job status. Don't work around this by disabling `template_locality`.
+New sandboxes still land on old nodes after scale-out, or logs mention missing local template replicas. Confirm the request's `template_id` and whether the template was created with `--node` (scoped templates do not auto-backfill new nodes unless expanded with `tpl redo --node <new-node>` or `tpl redo --all-nodes`). For unscoped `xfs` templates, wait for the next backfill tick or run `tpl redo --node <new-node>` for immediate sync. Don't work around this by disabling `template_locality`.
 
 ### Node label mismatch
 
