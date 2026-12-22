@@ -60,6 +60,7 @@ func (r *CreateCubeSandboxReq) DeepCopy() *CreateCubeSandboxReq {
 	out.Volumes = copyPtrSlice(r.Volumes, (*Volume).DeepCopy)
 	out.CubeNetworkConfig = r.CubeNetworkConfig.DeepCopy()
 	out.Containers = copyPtrSlice(r.Containers, (*Container).DeepCopy)
+	out.Resources = r.Resources.DeepCopy()
 	out.Annotations = maps.Clone(r.Annotations)
 	out.Labels = maps.Clone(r.Labels)
 	out.CreateTimeEnvVars = maps.Clone(r.CreateTimeEnvVars)

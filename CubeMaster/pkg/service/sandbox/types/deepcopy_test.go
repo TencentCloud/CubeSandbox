@@ -33,6 +33,12 @@ func fullCreateRequest() *CreateCubeSandboxReq {
 		SnapshotDir: "/var/lib/cube/snapshot",
 		InsId:       "ins-1",
 		InsIp:       "10.0.0.1",
+		Resources: &Resource{
+			Cpu:   "2",
+			Mem:   "4Gi",
+			Limit: &RequestLimit{Cpu: "4", Mem: "8Gi"},
+		},
+		RootfsSize: "2560Mi",
 		Volumes: []*Volume{{
 			Name: "vol1",
 			VolumeSource: &VolumeSource{
