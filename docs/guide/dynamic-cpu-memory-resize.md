@@ -20,6 +20,8 @@ Sandboxes still restore from the same warm snapshot and expand the requested vCP
 ## Units, Rules, and Constraints
 
 > **Unit warning**: CPU fields in REST, CLI, Go (`cpu` / `maxCpu`), Python (`cpu_count` / `max_cpu_count`), and Node.js (`cpuCount` / `maxCpuCount`) are in **millicores**, not vCPU counts — pass `2000` for **2 vCPUs**, `4000` for **4 vCPUs**, and `8000` for **8 vCPUs**. Memory fields are in **MiB**. `rootfsSize` uses **Kubernetes quantity strings** (same syntax as `writableLayerSize`, e.g. `"2560Mi"`, `"4Gi"`, `"20Gi"`).
+>
+> **E2B-compatible exception**: the `cpuCount` / `memoryMB` request fields accepted on `POST /sandboxes` and `POST /v2/sandboxes` follow the E2B wire convention, not the table above: `cpuCount` is in whole **vCPUs** (`2` = 2 vCPUs) and `memoryMB` is in **MiB**. This collides by name with the Node.js SDK option `cpuCount` (millicores) — direct REST callers must not conflate the two.
 
 ### CPU & Memory
 
