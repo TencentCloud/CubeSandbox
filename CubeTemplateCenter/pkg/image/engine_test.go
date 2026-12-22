@@ -408,3 +408,181 @@ func TestEngineImagePullQuery(t *testing.T) {
 		})
 	}
 }
+
+func TestNormalizeDockerImageRef(t *testing.T) {
+	tests := []struct {
+		name          string
+		imageRef      string
+		wantRef       string
+		wantPlainHTTP bool
+	}{
+		{name: "plain ref", imageRef: "docker.io/library/nginx:latest", wantRef: "docker.io/library/nginx:latest"},
+		{name: "docker prefix", imageRef: "docker://docker.io/library/nginx:latest", wantRef: "docker.io/library/nginx:latest"},
+		{name: "https prefix", imageRef: "https://registry.example.com/ns/app:v1", wantRef: "registry.example.com/ns/app:v1"},
+		{name: "http prefix is plain HTTP", imageRef: "http://harbor.internal:5000/ns/app:tag", wantRef: "harbor.internal:5000/ns/app:tag", wantPlainHTTP: true},
+		{name: "docker then http prefix", imageRef: "docker://http://harbor.internal:5000/ns/app:tag", wantRef: "harbor.internal:5000/ns/app:tag", wantPlainHTTP: true},
+		{name: "tag and digest preserved", imageRef: "https://registry.example.com/ns/app:tag@sha256:abc123", wantRef: "registry.example.com/ns/app:tag@sha256:abc123"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotRef, gotPlainHTTP := normalizeDockerImageRef(tt.imageRef)
+			if gotRef != tt.wantRef || gotPlainHTTP != tt.wantPlainHTTP {
+				t.Fatalf("normalizeDockerImageRef(%q)=(%q,%v) want (%q,%v)", tt.imageRef, gotRef, gotPlainHTTP, tt.wantRef, tt.wantPlainHTTP)
+			}
+		})
+	}
+}
+
+// Transport-prefixed refs must be normalized once at the Docker boundary so
+// the pre-pull inspect, the pull, the post-pull inspect, LocalRef and the
+// Cleanup image rm all use the bare ref the daemon actually stores.
+func TestPrepareDockerSourceNormalizesTransportPrefixedRef(t *testing.T) {
+	tests := []struct {
+		name     string
+		imageRef string
+		wantRef  string
+	}{
+		{name: "https prefix", imageRef: "https://registry.example.com/ns/app:v1", wantRef: "registry.example.com/ns/app:v1"},
+		{name: "docker prefix", imageRef: "docker://docker.io/library/nginx:latest", wantRef: "docker.io/library/nginx:latest"},
+		{name: "http prefix", imageRef: "http://harbor.internal:5000/ns/app:tag", wantRef: "harbor.internal:5000/ns/app:tag"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			patches := gomonkey.NewPatches()
+			defer patches.Reset()
+			withExecutableLookPath(t, func(file string) (string, error) {
+				return "", errors.New("not found")
+			})
+
+			var inspectRefs []string
+			var pullRef string
+			withEngineClient(t, &fakeEngineClient{
+				inspect: func(_ context.Context, imageRef string) (*dockerInspectImage, error) {
+					inspectRefs = append(inspectRefs, imageRef)
+					if len(inspectRefs) == 1 {
+						return nil, errEngineImageNotFound
+					}
+					return &dockerInspectImage{RepoDigests: []string{imageRef + "@sha256:pulled"}}, nil
+				},
+				pull: func(_ context.Context, imageRef, _ string) (io.ReadCloser, error) {
+					pullRef = imageRef
+					return io.NopCloser(strings.NewReader(`{"id":"a","status":"Pull complete","progressDetail":{"current":10,"total":10}}` + "\n")), nil
+				},
+			}, nil)
+
+			var cleanupArgs []string
+			patches.ApplyFunc(dockerOutput, func(_ context.Context, _ string, args ...string) ([]byte, error) {
+				cleanupArgs = append([]string(nil), args...)
+				return nil, nil
+			})
+
+			got, err := prepareDockerSource(context.Background(), SourceSpec{ImageRef: tt.imageRef})
+			if err != nil {
+				t.Fatalf("prepareDockerSource: %v", err)
+			}
+			if len(inspectRefs) != 2 || inspectRefs[0] != tt.wantRef || inspectRefs[1] != tt.wantRef {
+				t.Fatalf("inspect refs=%v want [%s %s]", inspectRefs, tt.wantRef, tt.wantRef)
+			}
+			if pullRef != tt.wantRef {
+				t.Fatalf("pull ref=%q want %q", pullRef, tt.wantRef)
+			}
+			if got.LocalRef != tt.wantRef {
+				t.Fatalf("LocalRef=%q want %q", got.LocalRef, tt.wantRef)
+			}
+			got.Cleanup(context.Background())
+			wantCleanup := []string{"image", "rm", "-f", "--", tt.wantRef}
+			if strings.Join(cleanupArgs, " ") != strings.Join(wantCleanup, " ") {
+				t.Fatalf("cleanup args=%v want %v", cleanupArgs, wantCleanup)
+			}
+		})
+	}
+}
+
+// The CLI fallback must also receive the normalized ref; a prefixed ref is
+// an invalid reference format for the docker CLI.
+func TestPrepareDockerSourceCLIFallbackNormalizesTransportPrefixedRef(t *testing.T) {
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	withExecutableLookPath(t, func(file string) (string, error) {
+		return "", errors.New("not found")
+	})
+	withEngineClient(t, &fakeEngineClient{
+		inspect: func(context.Context, string) (*dockerInspectImage, error) {
+			return nil, errEngineImageNotFound
+		},
+		pull: func(context.Context, string, string) (io.ReadCloser, error) {
+			return nil, errors.New("compat api pull failed")
+		},
+	}, nil)
+
+	const wantRef = "harbor.internal:5000/ns/app:tag"
+	inspectCalls := 0
+	pullCalled := false
+	inspectPayload := `[{"RepoDigests":["harbor.internal:5000/ns/app@sha256:cli"],"Config":{"Cmd":["run"]}}]`
+	patches.ApplyFunc(dockerOutput, func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		for _, arg := range args {
+			if strings.Contains(arg, "://") {
+				t.Fatalf("dockerOutput received transport-prefixed arg in %v", args)
+			}
+		}
+		if len(args) == 4 && args[0] == "image" && args[1] == "inspect" && args[2] == "--" && args[3] == wantRef {
+			inspectCalls++
+			if inspectCalls == 1 {
+				return nil, errors.New("No such image")
+			}
+			return []byte(inspectPayload), nil
+		}
+		if len(args) == 3 && args[0] == "pull" && args[1] == "--" && args[2] == wantRef {
+			pullCalled = true
+			return nil, nil
+		}
+		t.Fatalf("unexpected dockerOutput args=%v", args)
+		return nil, nil
+	})
+
+	got, err := prepareDockerSource(context.Background(), SourceSpec{ImageRef: "http://" + wantRef})
+	if err != nil {
+		t.Fatalf("prepareDockerSource: %v", err)
+	}
+	if !pullCalled || inspectCalls != 2 {
+		t.Fatalf("pullCalled=%v inspectCalls=%d", pullCalled, inspectCalls)
+	}
+	if got.LocalRef != wantRef {
+		t.Fatalf("LocalRef=%q want %q", got.LocalRef, wantRef)
+	}
+	if got.Digest != "sha256:cli" {
+		t.Fatalf("unexpected digest: %s", got.Digest)
+	}
+}
+
+// PrepareLocalSource's docker branch (redo path) must normalize too, so the
+// local inspect and LocalRef use the bare ref.
+func TestPrepareLocalSourceDockerBranchNormalizesTransportPrefixedRef(t *testing.T) {
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	disableNativeRootfsExport(t)
+	withExecutableLookPath(t, func(file string) (string, error) {
+		return "", errors.New("not found")
+	})
+
+	const wantRef = "registry.example.com/ns/app:v1"
+	inspectPayload := `[{"RepoDigests":["registry.example.com/ns/app@sha256:local"],"Config":{"Cmd":["run"]}}]`
+	patches.ApplyFunc(dockerOutput, func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		if len(args) == 4 && args[0] == "image" && args[1] == "inspect" && args[2] == "--" && args[3] == wantRef {
+			return []byte(inspectPayload), nil
+		}
+		t.Fatalf("unexpected dockerOutput args=%v", args)
+		return nil, nil
+	})
+
+	got, err := PrepareLocalSource(context.Background(), SourceSpec{ImageRef: "https://" + wantRef})
+	if err != nil {
+		t.Fatalf("PrepareLocalSource: %v", err)
+	}
+	if got.LocalRef != wantRef {
+		t.Fatalf("LocalRef=%q want %q", got.LocalRef, wantRef)
+	}
+	if got.Digest != "sha256:local" {
+		t.Fatalf("unexpected digest: %s", got.Digest)
+	}
+}
