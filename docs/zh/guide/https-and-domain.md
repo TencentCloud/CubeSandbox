@@ -146,6 +146,8 @@ dial: 10.0.0.5:9090
 
 该模式适用于无法使用泛域名 DNS 或在 CubeProxy 侧终止 TLS 的 gRPC 客户端，路由元数据与 Host 模式共用，无需额外配置。
 
+本监听以 gRPC 语义经明文 HTTP/2（h2c）转发到沙箱内服务，因此目标服务必须支持 HTTP/2 上的原生 gRPC。注意 envd 的可达性边界：标准模板镜像内置的默认 envd（由 e2b-dev/infra 编译的 Go 守护进程）仅支持 HTTP/1.1，envd 的 RPC 不能经本监听直连——SDK 与 Connect 流量请走 HTTP 入口（`:80`/`:443`）。只有使用 opt-in Rust envd（`cube-envd`，经 `cubemastercli tpl create-from-image --enable-inject-envd --envd-path ...` 注入）构建的模板才在 `49983` 端口提供 gRPC-over-h2c；此类模板的 envd RPC（例如 `process.Process/List`）可经本监听直连。仅支持 HTTP/1.1 的沙箱内服务无法在此桥接：调用会以 `grpc-status: 14`（`UNAVAILABLE`）失败，错误消息会指向上游传输协议不匹配，请求 span 记录 `cube.grpc.error_source=upstream_transport`。
+
 若沙箱创建时设置了 `network.allow_public_traffic = false`，本监听端口同样会校验
 `e2b-traffic-access-token` / `cube-traffic-access-token`；gRPC 客户端需在每次请求的
 metadata（或等效 header）中携带 token。详见[限制公网访问](./restrict-public-access.md)。

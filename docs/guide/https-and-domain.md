@@ -149,6 +149,8 @@ dial: 10.0.0.5:9090
 
 This mode is intended for gRPC clients that cannot rely on wildcard DNS or TLS on CubeProxy. It reuses the same Redis-backed routing metadata as host-based HTTP routing.
 
+The listener forwards requests with gRPC semantics over plaintext HTTP/2 (h2c) to the sandbox service, so targets must accept native gRPC on HTTP/2. Mind the envd reachability boundary: the default envd agent shipped in standard template images (the Go daemon compiled from e2b-dev/infra) only answers HTTP/1.1, so envd RPCs are not reachable through this listener — use the HTTP ingress (`:80`/`:443`) for SDK and Connect traffic to envd. Only templates built with the opt-in Rust envd (`cube-envd`, injected via `cubemastercli tpl create-from-image --enable-inject-envd --envd-path ...`) serve gRPC-over-h2c on port `49983`; on such templates, envd RPCs (for example `process.Process/List`) work through this listener. A sandbox service that only answers HTTP/1.1 cannot be bridged here: the call fails with `grpc-status: 14` (`UNAVAILABLE`) and a message pointing at the transport mismatch, and the request span records `cube.grpc.error_source=upstream_transport`.
+
 When a sandbox is created with `network.allow_public_traffic = false`, the same
 `e2b-traffic-access-token` / `cube-traffic-access-token` checks apply on this
 listener too. Pass the token as gRPC metadata (or the equivalent request header)
