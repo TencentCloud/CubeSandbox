@@ -41,7 +41,9 @@ type CMRet struct {
 
 // CMSandboxListItem matches CubeMaster's /cube/sandbox/list response items.
 type CMSandboxListItem struct {
-	SandboxID   string            `json:"sandbox_id"`
+	SandboxID string `json:"sandbox_id"`
+	// Name is the optional caller-specified stable routing name (issue #2005).
+	Name        string            `json:"name"`
 	HostID      string            `json:"host_id"`
 	Status      json.RawMessage   `json:"status"`     // may be string or int
 	StartedAt   json.RawMessage   `json:"started_at"` // may be ISO string or timestamp
@@ -58,7 +60,9 @@ type CMSandboxListItem struct {
 
 // CMSandboxDetailItem matches CubeMaster's /cube/sandbox/info response items.
 type CMSandboxDetailItem struct {
-	SandboxID   string               `json:"sandbox_id"`
+	SandboxID string `json:"sandbox_id"`
+	// Name is the optional caller-specified stable routing name (issue #2005).
+	Name        string               `json:"name"`
 	Status      int                  `json:"status"`
 	HostID      string               `json:"host_id"`
 	TemplateID  string               `json:"template_id"`
@@ -379,6 +383,9 @@ func TransformSandboxList(raw json.RawMessage) interface{} {
 		if item.Labels != nil {
 			entry["metadata"] = item.Labels
 		}
+		if item.Name != "" {
+			entry["name"] = item.Name
+		}
 		result = append(result, entry)
 	}
 	return result
@@ -454,6 +461,9 @@ func TransformSandboxDetail(raw json.RawMessage) interface{} {
 	}
 	if item.Labels != nil {
 		result["metadata"] = item.Labels
+	}
+	if item.Name != "" {
+		result["name"] = item.Name
 	}
 	return result
 }

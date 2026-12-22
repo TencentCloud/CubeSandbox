@@ -136,6 +136,19 @@ class TestCreate:
         assert body["templateID"] == "tpl-foo"
         assert body["timeout"] == 600
 
+    def test_create_sends_name_when_provided(self):
+        response = {**SANDBOX_DATA, "name": "code-interpreter"}
+        with patch("requests.Session.post", return_value=mock_response(response, status=201)) as m:
+            sb = Sandbox.create(name="code-interpreter", config=make_config())
+        assert m.call_args.kwargs["json"]["name"] == "code-interpreter"
+        assert sb.sandbox_name == "code-interpreter"
+
+    def test_create_omits_name_when_absent(self):
+        with patch("requests.Session.post", return_value=mock_response(SANDBOX_DATA, status=201)) as m:
+            sb = Sandbox.create(config=make_config())
+        assert "name" not in m.call_args.kwargs["json"]
+        assert sb.sandbox_name is None
+
     def test_create_omits_timeout_when_absent(self):
         # No timeout argument → the field is omitted so CubeMaster applies its
         # server-side default (no implicit client fill).
@@ -1000,6 +1013,12 @@ class TestListSandboxesV1:
             Sandbox.list(config=make_config())
         assert "/sandboxes" in str(m.call_args)
 
+    def test_list_echoes_sandbox_name(self):
+        data = [{**SANDBOX_DATA, "name": "code-interpreter"}]
+        with patch("requests.Session.get", return_value=mock_response(data)):
+            result = Sandbox.list(config=make_config())
+        assert result[0]["name"] == "code-interpreter"
+
     def test_list_server_error(self):
         with patch("requests.Session.get",
                    return_value=mock_response({"message": "error"}, status=500)):
@@ -1037,6 +1056,12 @@ class TestListSandboxesV2:
         with patch("requests.Session.get", return_value=mock_response([])) as m:
             Sandbox.list_v2(config=make_config())
         assert "/v2/sandboxes" in str(m.call_args)
+
+    def test_list_v2_echoes_sandbox_name(self):
+        data = [{**SANDBOX_DATA, "name": "code-interpreter"}]
+        with patch("requests.Session.get", return_value=mock_response(data)):
+            result = Sandbox.list_v2(config=make_config())
+        assert result[0]["name"] == "code-interpreter"
 
 
 # ── GET /health ───────────────────────────────────────────────────────────────
@@ -1145,6 +1170,32 @@ class TestGetInfo:
         assert info.envd_version == "0.0.1"
         assert info.name == "my-sandbox"
         assert info.metadata == {"team": "core"}
+
+    def test_get_info_echoes_sandbox_name(self):
+        sb = make_sandbox()
+        raw = {**FULL_INFO_DATA, "name": "code-interpreter"}
+        with patch.object(sb._session, "get", return_value=mock_response(raw)):
+            info = sb.get_info()
+        assert info.sandbox_name == "code-interpreter"
+        assert info["name"] == "code-interpreter"
+        # ``name`` keeps the E2B-compatible template alias mapping.
+        assert info.name == "my-sandbox"
+
+    def test_get_info_omits_sandbox_name_when_absent(self):
+        sb = make_sandbox()
+        with patch.object(sb._session, "get", return_value=mock_response(FULL_INFO_DATA)):
+            info = sb.get_info()
+        assert info.sandbox_name is None
+        assert "name" not in info
+
+    def test_sandbox_info_sandbox_name_round_trips_in_raw_dict(self):
+        info = SandboxInfo(
+            sandbox_id="sb-direct",
+            template_id="tpl-direct",
+            sandbox_name="code-interpreter",
+        )
+        assert info.sandbox_name == "code-interpreter"
+        assert info["name"] == "code-interpreter"
 
     def test_get_info_timestamp_parsing(self):
         sb = make_sandbox()

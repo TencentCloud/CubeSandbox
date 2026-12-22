@@ -149,6 +149,26 @@ await sb.pause({ timeoutMs: 60000, intervalMs: 500 }); // custom poll params
 const sb2 = await Sandbox.connect(sb.sandboxId);
 ```
 
+### Stable sandbox name
+
+Pass `name` to `Sandbox.create` to give the sandbox a stable routing name.
+CubeProxy accepts it in host (`<port>-<name>.<domain>`) and path
+(`/sandbox/<name>/<port>/`) routes the same way as `sandboxId`, so URLs keep
+working after kill and recreate with the same name.
+
+```ts
+const sb = await Sandbox.create({ name: "code-interpreter" });
+console.log(sb.name);                 // "code-interpreter"
+console.log((await sb.getInfo()).name); // "code-interpreter"
+```
+
+Names match `^[a-z0-9][a-z0-9-]{0,63}$`, must not start with `tpl-` or `snap-`,
+and must not be a 32-hex sandbox ID. The name is unique among live sandboxes:
+a duplicate fails with HTTP 409 and an invalid name with HTTP 400. `name` is
+omitted from the request body when not set. `sb.getInfo()` returns the raw
+detail object with `name`, and `Sandbox.list()` / `Sandbox.listV2()` items echo
+it under `name`.
+
 ### MCP gateway (preview)
 
 Pass the E2B-compatible `mcp` option to start an MCP gateway inside the sandbox. It needs a template that ships `mcp-gateway`; when `template` is omitted, the alias `mcp-gateway` is tried first (override with `CUBE_MCP_TEMPLATE_ID` or `mcpTemplateId`), then `CUBE_TEMPLATE_ID` if that template does not exist. `TemplateNotFoundError` is thrown when neither exists. See [MCP Gateway](../../docs/guide/mcp-gateway.md).
@@ -481,10 +501,10 @@ var**. Inline fields accepted by `create`: `apiUrl`, `proxyNodeIp`,
 
 | Method | Description |
 |---|---|
-| `Sandbox.create(options?)` | `POST /sandboxes` — create a new sandbox (optional `cpuCount` in **millicores** — e.g. `4000` = 4 vCPUs — and `memoryMb` in MiB to scale up within template `[cpu, maxCpu]` / `[memory, maxMemory]`; optional `rootfsSize` Kubernetes quantity in 512 MiB steps up to 1 PiB, e.g. `"20Gi"`, to expand writable rootfs on create) |
+| `Sandbox.create(options?)` | `POST /sandboxes` — create a new sandbox (optional `name` stable routing name, optional `cpuCount` in **millicores** — e.g. `4000` = 4 vCPUs — and `memoryMb` in MiB to scale up within template `[cpu, maxCpu]` / `[memory, maxMemory]`; optional `rootfsSize` Kubernetes quantity in 512 MiB steps up to 1 PiB, e.g. `"20Gi"`, to expand writable rootfs on create) |
 | `Sandbox.connect(sandboxId, options?)` | `POST /sandboxes/:id/connect` — connect (auto-resumes if paused) |
-| `Sandbox.list(config?)` | `GET /sandboxes` — list running sandboxes (v1) |
-| `Sandbox.listV2(config?)` | `GET /v2/sandboxes` — list running and paused sandboxes (v2 E2B view) |
+| `Sandbox.list(config?)` | `GET /sandboxes` — list running sandboxes (v1); items echo `name` |
+| `Sandbox.listV2(config?)` | `GET /v2/sandboxes` — list running and paused sandboxes (v2 E2B view); items echo `name` |
 | `Sandbox.health(config?)` | `GET /health` — service health check |
 | `Sandbox.listSnapshots(options?)` | `GET /snapshots` — list snapshots (paginated) |
 | `Sandbox.deleteSnapshot(idOrName, options?)` | `DELETE /templates/:id?snapshot_only=true` — delete a snapshot by ID or name, returns `boolean` |
@@ -516,7 +536,9 @@ Direct volume content reads use `POST /volumes/:id/content-url` and send presign
 | Method | Description |
 |---|---|
 | `sb.runCode(code, options?)` | `POST /execute` — execute code, returns `Execution` |
-| `sb.getInfo()` | `GET /sandboxes/:id` — get sandbox state and metadata |
+| `sb.sandboxId` | Sandbox ID |
+| `sb.name` | Caller-specified stable routing name (raw `name`), or `undefined` |
+| `sb.getInfo()` | `GET /sandboxes/:id` — get sandbox state and metadata (includes `name` when set) |
 | `sb.isRunning(options?)` | Report if the sandbox is running — checks control-plane state first, probes envd `/health` only when running/unknown; returns `boolean` (`false` on unreachable/transport errors) |
 | `sb.pause(options?)` | `POST /sandboxes/:id/pause` — pause sandbox |
 | `sb.resume(timeout?)` | `POST /sandboxes/:id/resume` — resume (deprecated, use `connect`) |

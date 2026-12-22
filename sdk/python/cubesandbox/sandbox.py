@@ -189,6 +189,20 @@ class Sandbox:
         return self._data["templateID"]
 
     @property
+    def sandbox_name(self) -> str | None:
+        """Caller-specified stable routing name (raw ``name``), if any.
+
+        Set when the sandbox was created with ``name=...``. CubeProxy accepts
+        the name in host (``<port>-<name>.<domain>``) and path
+        (``/sandbox/<name>/<port>/``) routes the same way as ``sandbox_id``, so
+        URLs survive kill and recreate with the same name.
+
+        Named ``sandbox_name`` to match :attr:`SandboxInfo.sandbox_name`; the
+        existing ``SandboxInfo.name`` attribute remains the template alias.
+        """
+        return self._data.get("name") or None
+
+    @property
     def domain(self) -> str:
         return self._data.get("domain") or self._config.sandbox_domain
 
@@ -301,6 +315,7 @@ class Sandbox:
         cls,
         template: str | None = None,
         *,
+        name: str | None = None,
         timeout: int | None = None,
         env_vars: Dict[str, str] | None = None,
         envs: Dict[str, str] | None = None,
@@ -324,6 +339,15 @@ class Sandbox:
                 When ``mcp`` is set, ``Config.mcp_template_id`` (``mcp-gateway``
                 by default) is tried first and ``CUBE_TEMPLATE_ID`` is used only
                 if that template does not exist.
+            name: Optional caller-specified stable routing name. Must match
+                ``^[a-z0-9][a-z0-9-]{0,63}$``, must not start with ``tpl-`` or
+                ``snap-``, and must not be a 32-hex sandbox ID. The name is
+                unique among live sandboxes: a duplicate fails with HTTP 409.
+                CubeProxy accepts it in host
+                (``<port>-<name>.<domain>``) and path
+                (``/sandbox/<name>/<port>/``) routes the same way as
+                ``sandbox_id``, so URLs keep working after kill and recreate
+                with the same name. ``None`` omits the field.
             timeout: Sandbox idle timeout in seconds (``None`` omits the field).
                 See ``docs/guide/lifecycle.md``.
             env_vars: Environment variables injected into the sandbox.
@@ -433,6 +457,8 @@ class Sandbox:
 
         # Omitted when None; see docs/guide/lifecycle.md.
         payload: dict = {"templateID": templates[0]}
+        if name:
+            payload["name"] = name
         if timeout is not None:
             payload["timeout"] = timeout
         if sandbox_env_vars:
@@ -555,7 +581,8 @@ class Sandbox:
 
         Returns:
             A list of sandbox info dicts, each containing at least
-            ``sandboxID``, ``templateID``, and ``state`` keys.
+            ``sandboxID``, ``templateID``, and ``state`` keys. Sandboxes
+            created with a stable routing name echo it under ``name``.
         """
         cfg = config or Config()
         s = requests.Session()
@@ -586,7 +613,8 @@ class Sandbox:
             config: SDK config. Uses default (env-based) config if omitted.
 
         Returns:
-            A list of sandbox info dicts.
+            A list of sandbox info dicts. Sandboxes created with a stable
+            routing name echo it under ``name``.
         """
         cfg = config or Config()
         s = requests.Session()
@@ -934,10 +962,13 @@ class Sandbox:
             ``started_at`` / ``end_at`` as ``datetime``, ``state`` as
             ``SandboxState | str | None``, ``cpu_count``, ``memory_mb``,
             ``envd_version``, ``metadata``, ``name`` ...), plus the
-            CubeSandbox-specific ``disk_size_mb`` attribute. For backward
-            compatibility the object is also a dict containing the raw CubeAPI
-            JSON snapshot (excluding the sensitive ``envdAccessToken``), e.g.
-            ``info["sandboxID"]`` or ``info.get("state")``.
+            CubeSandbox-specific ``disk_size_mb`` and ``sandbox_name``
+            attributes. ``sandbox_name`` is the caller-specified stable routing
+            name (raw ``name``); ``name`` stays the E2B-compatible template
+            alias (raw ``alias``). For backward compatibility the object is
+            also a dict containing the raw CubeAPI JSON snapshot (excluding the
+            sensitive ``envdAccessToken``), e.g. ``info["sandboxID"]``,
+            ``info.get("name")``, or ``info.get("state")``.
 
         Raises:
             SandboxNotFoundError: If the sandbox does not exist (HTTP 404).

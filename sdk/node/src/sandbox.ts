@@ -108,6 +108,16 @@ export interface CreateOptions {
   template?: string;
   /** Alias for {@link CreateOptions.template}, matching the Issue #760 / E2B shape. */
   templateId?: string;
+  /**
+   * Optional caller-specified stable routing name. CubeProxy accepts it in
+   * host (`<port>-<name>.<domain>`) and path (`/sandbox/<name>/<port>/`)
+   * routes the same way as `sandbox_id`, so URLs survive kill and recreate
+   * with the same name. Names match `^[a-z0-9][a-z0-9-]{0,63}$`, must not
+   * start with `tpl-` or `snap-`, and must not be a 32-hex sandbox ID. The
+   * name is unique among live sandboxes (duplicate → HTTP 409; invalid name →
+   * HTTP 400). Omitted from the request body when not set.
+   */
+  name?: string;
   timeout?: number;
   envVars?: Record<string, string>;
   metadata?: Record<string, string>;
@@ -451,6 +461,16 @@ export class Sandbox {
     return this._data.templateID;
   }
 
+  /**
+   * Caller-specified stable routing name (raw `name`), or `undefined` when
+   * the sandbox was created without one. The name resolves in CubeProxy host
+   * and path routes the same way as `sandboxId`, so URLs survive kill and
+   * recreate with the same name.
+   */
+  get name(): string | undefined {
+    return this._data.name || undefined;
+  }
+
   get domain(): string {
     return this._data.domain || this.config.sandboxDomain;
   }
@@ -529,6 +549,9 @@ export class Sandbox {
     }
 
     const payload: Record<string, unknown> = { templateID: templates[0] };
+    if (options.name) {
+      payload.name = options.name;
+    }
     if (options.timeout !== undefined) {
       payload.timeout = options.timeout;
     }
@@ -868,7 +891,7 @@ export class Sandbox {
     return execution;
   }
 
-  /** GET /sandboxes/:id — get sandbox detail. */
+  /** GET /sandboxes/:id — get sandbox detail. Includes `name` when the sandbox has a stable routing name. */
   async getInfo(): Promise<Record<string, any>> {
     const resp = await controlFetch(this.config, `${this.config.apiUrl}/sandboxes/${this.sandboxId}`);
     await checkControlResponse(resp);

@@ -66,6 +66,29 @@ When `WithHTTPClient` is used with a shared `*http.Client`, `Client.Close` also 
 To scale up a sandbox created from a template configured with `MaxCPU` / `MaxMemory` (`x86_64` only), pass `CPU` (in **millicores**, e.g. `cubesandbox.Uint32Ptr(4000)` for 4 vCPUs) and/or `Memory` (in MiB, 128 MiB step) on `CreateOptions`.
 To expand the writable rootfs at create time (scale-up only against the template or snapshot baseline), pass `RootfsSize` as a Kubernetes quantity string in 512 MiB steps up to 1 PiB (e.g. `"2560Mi"`, `"20Gi"`).
 
+### Stable sandbox name
+
+Pass `Name` on `CreateOptions` to give the sandbox a stable routing name.
+CubeProxy accepts it in host (`<port>-<name>.<domain>`) and path
+(`/sandbox/<name>/<port>/`) routes the same way as `SandboxID`, so URLs keep
+working after kill and recreate with the same name.
+
+```go
+sb, err := client.Create(ctx, cubesandbox.CreateOptions{Name: "code-interpreter"})
+if err != nil {
+	panic(err)
+}
+fmt.Println(sb.Name) // "code-interpreter"
+
+info, err := sb.GetInfo(ctx) // detail echoes Name
+list, err := client.List(ctx) // list and ListV2 items echo Name
+```
+
+Names match `^[a-z0-9][a-z0-9-]{0,63}$`, must not start with `tpl-` or `snap-`,
+and must not be a 32-hex sandbox ID. The name is unique among live sandboxes:
+a duplicate fails with HTTP 409 and an invalid name with HTTP 400. An empty
+`Name` omits the field from the request body.
+
 ## Commands
 
 ```go

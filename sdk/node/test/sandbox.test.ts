@@ -179,6 +179,24 @@ describe("Sandbox.create", () => {
     sb.close();
   });
 
+  it("sends name when provided and exposes it on the sandbox", async () => {
+    setHandler(() => ({ status: 201, json: { ...SANDBOX_DATA, name: "code-interpreter" } }));
+    const sb = await Sandbox.create({ name: "code-interpreter", config: makeConfig() });
+    const body = JSON.parse(requests[0].body.toString());
+    expect(body.name).toBe("code-interpreter");
+    expect(sb.name).toBe("code-interpreter");
+    sb.close();
+  });
+
+  it("omits name from the request body when not provided", async () => {
+    setHandler(() => ({ status: 201, json: SANDBOX_DATA }));
+    const sb = await Sandbox.create({ config: makeConfig() });
+    const body = JSON.parse(requests[0].body.toString());
+    expect("name" in body).toBe(false);
+    expect(sb.name).toBeUndefined();
+    sb.close();
+  });
+
   it("sends cpu and memory when cpuCount and memoryMb are provided", async () => {
     setHandler(() => ({ status: 201, json: SANDBOX_DATA }));
     const sb = await Sandbox.create({
@@ -449,19 +467,22 @@ describe("Sandbox list / health", () => {
     setHandler((req) => {
       expect(req.pathname).toBe("/sandboxes");
       expect(req.method).toBe("GET");
-      return { status: 200, json: [SANDBOX_DATA] };
+      return { status: 200, json: [{ ...SANDBOX_DATA, name: "code-interpreter" }] };
     });
     const result = await Sandbox.list(makeConfig());
     expect(result).toHaveLength(1);
     expect(result[0].sandboxID).toBe(SANDBOX_ID);
+    expect(result[0].name).toBe("code-interpreter");
   });
 
   it("lists sandboxes (v2) from the /v2 endpoint", async () => {
     setHandler((req) => {
       expect(req.pathname).toBe("/v2/sandboxes");
-      return { status: 200, json: [] };
+      return { status: 200, json: [{ ...SANDBOX_DATA, name: "code-interpreter" }] };
     });
-    expect(await Sandbox.listV2(makeConfig())).toEqual([]);
+    const result = await Sandbox.listV2(makeConfig());
+    expect(result).toHaveLength(1);
+    expect(result[0].name).toBe("code-interpreter");
   });
 
   it("follows x-next-token so 'list all' really is all", async () => {
@@ -534,6 +555,17 @@ describe("Sandbox instance operations", () => {
     });
     const info = await sb.getInfo();
     expect(info.state).toBe("paused");
+    sb.close();
+  });
+
+  it("echoes name from GET /sandboxes/:id", async () => {
+    const sb = await createSandbox();
+    setHandler((req) => {
+      expect(req.pathname).toBe(`/sandboxes/${SANDBOX_ID}`);
+      return { status: 200, json: { ...SANDBOX_DATA, name: "code-interpreter" } };
+    });
+    const info = await sb.getInfo();
+    expect(info.name).toBe("code-interpreter");
     sb.close();
   });
 

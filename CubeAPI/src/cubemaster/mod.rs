@@ -813,6 +813,11 @@ pub struct CreateSandboxRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout: Option<i32>,
 
+    /// Optional caller-specified stable routing name (issue #2005). CubeMaster
+    /// validates the shape and enforces live uniqueness across the cluster.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+
     pub containers: Vec<ContainerSpec>,
     pub annotations: HashMap<String, String>,
 
@@ -1195,6 +1200,10 @@ pub struct CreateSandboxResponse {
     pub request_id: String,
     #[serde(default)]
     pub sandbox_id: String,
+    /// Echo of the caller-specified stable routing name (issue #2005);
+    /// absent when the sandbox was created without one.
+    #[serde(default)]
+    pub name: Option<String>,
     /// Per-sandbox token CubeProxy enforces against
     /// e2b-traffic-access-token / cube-traffic-access-token request
     /// headers. Populated only when the create request set
@@ -1327,6 +1336,9 @@ pub struct CubeRestartStatus {
 #[derive(Debug, Deserialize)]
 pub struct SandboxInfo {
     pub sandbox_id: String,
+    /// Optional caller-specified stable routing name (issue #2005).
+    #[serde(default)]
+    pub name: String,
     #[serde(default)]
     pub host_id: String,
     #[serde(default, deserialize_with = "deserialize_sandbox_status")]
@@ -1392,6 +1404,9 @@ pub struct GetSandboxResponse {
 pub struct GetSandboxDataItem {
     #[serde(default)]
     pub sandbox_id: String,
+    /// Optional caller-specified stable routing name (issue #2005).
+    #[serde(default)]
+    pub name: String,
     #[serde(default)]
     pub status: i32,
     #[serde(default)]
@@ -1480,6 +1495,8 @@ pub struct GetSandboxContainerItem {
 #[allow(dead_code)]
 pub struct SandboxDetail {
     pub sandbox_id: String,
+    /// Optional caller-specified stable routing name (issue #2005).
+    pub name: Option<String>,
     pub host_id: String,
     pub error_reason: Option<String>,
     pub instance_type: String,
@@ -1755,6 +1772,7 @@ impl GetSandboxResponse {
         };
         Some(SandboxDetail {
             sandbox_id: sid.clone(),
+            name: non_empty(item.name),
             host_id: item.host_id,
             error_reason: item.error_reason.filter(|reason| !reason.trim().is_empty()),
             instance_type: instance_type.to_string(),

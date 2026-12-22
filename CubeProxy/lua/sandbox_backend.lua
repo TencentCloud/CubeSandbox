@@ -171,6 +171,39 @@ local function resolve_node_ip(cache, host_id, fallback_ip)
     return live_ip or fallback_ip
 end
 
+-- is_sandbox_id_shape matches the generated sandbox_id (32 lowercase hex,
+-- Cubelet utils.GenerateID). Only that namespace is resolvable via the
+-- proxy-hash id key on the first probe; anything else may be a caller-
+-- specified stable name (issue #2005) and gets a name-pointer lookup first.
+local function is_sandbox_id_shape(id)
+    return #id == 32 and id:match("^%x+$") ~= nil
+end
+
+-- resolve_name_to_id normalizes the route slot into a sandbox_id. Generated
+-- ids pass through untouched; anything else is looked up in the
+-- name→sandbox_id pointer written by CubeMaster (redis_keys.sandbox_name).
+-- A miss keeps the original value so the downstream miss path answers with
+-- the same 502 "sandbox was not found" body as an unknown id, echoing the
+-- name the caller used. A stale pointer can only name a dead sandbox and
+-- therefore degrades to exactly that same 502 - never to a wrong backend.
+local function resolve_name_to_id(ins_id)
+    if is_sandbox_id_shape(ins_id) then
+        return ins_id
+    end
+    local red = new_redis_client()
+    local value, err = red:get(redis_keys.sandbox_name(ins_id))
+    if err then
+        ngx.log(ngx.ERR, "LEVEL_WARN||",
+            string.format("request %s resolve sandbox name %s err: %s",
+                ngx.var.http_x_cube_request_id, ins_id, tostring(err)))
+        return ins_id
+    end
+    if type(value) == "string" and value ~= "" then
+        return value
+    end
+    return ins_id
+end
+
 local function load_sandbox_proxy_metadata(ins_id)
     local red = new_redis_client()
 
@@ -328,6 +361,13 @@ function _M.resolve_backend(ins_id, container_port, after_wake)
     local caller_host_ip = get_caller_host_ip()
     local cache = ngx.shared.local_cache
     local timeout = get_cache_timeout()
+
+    -- Stable routing names (issue #2005) are normalized to their sandbox_id
+    -- before any probe; every later branch (cache, Redis, wake, 502 body)
+    -- then behaves exactly as for a generated id.
+    if not after_wake then
+        ins_id = resolve_name_to_id(ins_id)
+    end
 
     local host_ip, host_port, mask_request_host
     if not after_wake then

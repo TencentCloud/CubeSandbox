@@ -50,6 +50,15 @@ func SandboxProxy(sandboxID string) string {
 	return join(Prefix, Version, ScopeShared, "sandbox", "proxy", sandboxID)
 }
 
+// SandboxName maps a caller-specified stable routing name to its sandbox_id
+// (issue #2005). Written by CubeMaster on create, deleted on destroy only
+// when the mapping still points at the deleting sandbox (compare-and-delete,
+// so a kill+recreate race cannot wipe the new owner's mapping). Shared with
+// CubeProxy, which resolves name routes through it.
+func SandboxName(name string) string {
+	return join(Prefix, Version, ScopeShared, "sandbox", "name", name)
+}
+
 // InstanceInfo is the instance metadata Hash key.
 func InstanceInfo(insID string) string {
 	return join(Prefix, Version, ScopeMaster, "instance", "info", insID)

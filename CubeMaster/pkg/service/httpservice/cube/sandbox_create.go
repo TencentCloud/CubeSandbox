@@ -7,6 +7,7 @@ package cube
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/httpservice/common"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
@@ -46,7 +48,23 @@ var (
 	createSandboxRegisterRuntimeRefFn               = templatecenter.RegisterSnapshotRuntimeRefForCreatedSandbox
 	createSandboxRegisterRuntimeRefWithReplicaFn    = templatecenter.RegisterSnapshotRuntimeRefForCreatedSandboxWithReplica
 	createSandboxPromoteReservedSnapshotRefFn       = templatecenter.PromoteReservedSnapshotCreate
+	createSandboxCheckNameFn                        = checkSandboxNameAvailable
 )
+
+// checkSandboxNameAvailable fails fast when the requested stable routing
+// name (issue #2005) is already held by a live sandbox. The name_key unique
+// index remains the concurrency backstop; this precheck only turns a DB
+// duplicate-key error into a readable 409 before any node work starts.
+func checkSandboxNameAvailable(ctx context.Context, name string) error {
+	owner, err := sandboxspec.GetByName(ctx, name)
+	if err != nil {
+		if errors.Is(err, sandboxspec.ErrSandboxSpecNotFound) {
+			return nil
+		}
+		return fmt.Errorf("check sandbox name %q: %w", name, err)
+	}
+	return fmt.Errorf("%w: held by sandbox %s", sandboxspec.ErrSandboxNameInUse, owner.SandboxID)
+}
 
 func createSandbox(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 	rt.RetCode = -1
@@ -77,6 +95,28 @@ func createSandbox(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 		"RequestId":    req.RequestID,
 		"InstanceType": req.InstanceType,
 	}))
+	// Optional stable routing name (issue #2005): validate the shape, then
+	// claim-check against live specs. Conflict maps to 409 semantics; see
+	// docs/guide/https-and-domain.md once the name-routing section lands.
+	if name := strings.TrimSpace(req.Name); name != "" {
+		if err := sandbox.ValidateSandboxName(name); err != nil {
+			rsp.Ret.RetCode = int(errorcode.ErrorCode_MasterParamsError)
+			rsp.Ret.RetMsg = err.Error()
+			rt.RetCode = int64(errorcode.ErrorCode_MasterParamsError)
+			return rsp
+		}
+		if err := createSandboxCheckNameFn(ctx, name); err != nil {
+			retCode := int(errorcode.ErrorCode_DBError)
+			if errors.Is(err, sandboxspec.ErrSandboxNameInUse) {
+				retCode = int(errorcode.ErrorCode_Conflict)
+			}
+			rsp.Ret.RetCode = retCode
+			rsp.Ret.RetMsg = err.Error()
+			rt.RetCode = int64(retCode)
+			log.G(ctx).Error(err)
+			return rsp
+		}
+	}
 	resolveResult := &templateResolveResult{}
 	ctx = withTemplateResolveResult(ctx, resolveResult)
 	var metadata webhook.LifecycleFields

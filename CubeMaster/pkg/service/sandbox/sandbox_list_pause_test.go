@@ -85,6 +85,7 @@ func TestApplyPauseBindingsAppendsRowMissingFromNodeScan(t *testing.T) {
 
 func TestEnrichSandboxListConfigsCoversPauseSynthesizedRows(t *testing.T) {
 	spec := specWithIdentity()
+	spec.Name = "cfg-name"
 	spec.AutoPause = true
 	spec.AutoResume = true
 	maskHost := "masked.example.com"
@@ -108,6 +109,7 @@ func TestEnrichSandboxListConfigsCoversPauseSynthesizedRows(t *testing.T) {
 	})
 	require.Len(t, rows, 1)
 
+	require.Equal(t, "cfg-name", rows[0].Name)
 	require.NotNil(t, rows[0].AutoPause)
 	require.True(t, *rows[0].AutoPause)
 	require.NotNil(t, rows[0].AutoResume)
@@ -124,6 +126,7 @@ func TestEnrichSandboxListConfigsCoversPauseSynthesizedRows(t *testing.T) {
 	})
 
 	enrichSandboxList(t.Context(), rows)
+	require.Equal(t, "cfg-name", rows[0].Name)
 	require.NotNil(t, rows[0].AutoPause)
 	require.True(t, *rows[0].AutoPause)
 	require.NotNil(t, rows[0].AutoResume)

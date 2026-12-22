@@ -57,6 +57,13 @@ type HostChangeEvent struct {
 type CreateCubeSandboxReq struct {
 	*Request
 
+	// Name is the optional caller-specified stable routing name (issue #2005).
+	// CubeProxy accepts it in host (`<port>-<name>.<domain>`) and path
+	// (`/sandbox/<name>/<port>/`) routes the same way as sandbox_id, so URLs
+	// survive kill + recreate with the same name. Uniquely held by one live
+	// sandbox cluster-wide; validated by sandbox.ValidateSandboxName and
+	// persisted on t_cube_sandbox_spec. Empty = no stable name.
+	Name string `json:"name,omitempty"`
 	// Optional idle TTL in seconds; nil = client omitted the field.
 	// See docs/guide/lifecycle.md — Timeout semantics (canonical).
 	Timeout           *int               `json:"timeout,omitempty"`
@@ -150,6 +157,9 @@ type CreateCubeSandboxRes struct {
 	SandboxIP        string `json:"sandbox_ip,omitempty"`
 	HostID           string `json:"host_id,omitempty"`
 	HostIP           string `json:"host_ip,omitempty"`
+	// Name echoes the caller-specified stable routing name from the request.
+	// Empty when the sandbox was created without one.
+	Name string `json:"name,omitempty"`
 	// TrafficAccessToken is populated only when the request set
 	// CubeNetworkConfig.AllowPublicTraffic = false. Empty otherwise.
 	TrafficAccessToken string            `json:"traffic_access_token,omitempty"`
@@ -608,7 +618,10 @@ type ListCubeSandboxRes struct {
 // SandboxBriefData is the list view of one sandbox. CreateAt and PauseAt are
 // Unix nanoseconds; EndAt is Unix milliseconds.
 type SandboxBriefData struct {
-	SandboxID  string `json:"sandbox_id,omitempty"`
+	SandboxID string `json:"sandbox_id,omitempty"`
+	// Name is the optional caller-specified stable routing name (issue #2005).
+	// Echoed from the persisted spec; empty when the sandbox has none.
+	Name       string `json:"name,omitempty"`
 	Status     int32  `json:"status,omitempty"`
 	HostID     string `json:"host_id,omitempty"`
 	HostIP     string `json:"host_ip,omitempty"`
@@ -672,7 +685,10 @@ type GetCubeSandboxRes struct {
 // SandboxData is the detail view of one sandbox. CreateAt is Unix
 // nanoseconds; EndAt is Unix milliseconds.
 type SandboxData struct {
-	SandboxID              string            `json:"sandbox_id,omitempty"`
+	SandboxID string `json:"sandbox_id,omitempty"`
+	// Name is the optional caller-specified stable routing name (issue #2005).
+	// Echoed from the persisted spec; empty when the sandbox has none.
+	Name                   string            `json:"name,omitempty"`
 	Status                 int32             `json:"status,omitempty"`
 	ErrorReason            string            `json:"error_reason,omitempty"`
 	HostID                 string            `json:"host_id,omitempty"`

@@ -71,6 +71,46 @@ func TestTransformSandboxListPreservesUnknownState(t *testing.T) {
 	}
 }
 
+func TestTransformSandboxListEchoesName(t *testing.T) {
+	raw := json.RawMessage(`{
+		"ret":{"ret_code":0},
+		"data":[
+			{"sandbox_id":"sb-named","name":"code-interpreter","status":1,"annotations":{},"labels":{}},
+			{"sandbox_id":"sb-unnamed","status":1,"annotations":{},"labels":{}}
+		]
+	}`)
+	items, ok := TransformSandboxList(raw).([]map[string]interface{})
+	if !ok || len(items) != 2 {
+		t.Fatalf("TransformSandboxList() = %#v, want two sandboxes", TransformSandboxList(raw))
+	}
+	byID := map[string]map[string]interface{}{}
+	for _, item := range items {
+		byID[item["sandboxID"].(string)] = item
+	}
+	if got := byID["sb-named"]["name"]; got != "code-interpreter" {
+		t.Errorf("named sandbox name = %v, want code-interpreter", got)
+	}
+	if _, present := byID["sb-unnamed"]["name"]; present {
+		t.Errorf("unnamed sandbox must omit name, got %v", byID["sb-unnamed"]["name"])
+	}
+}
+
+func TestTransformSandboxDetailEchoesName(t *testing.T) {
+	raw := json.RawMessage(`{
+		"ret":{"ret_code":0},
+		"data":[{"sandbox_id":"sb-named","name":"code-interpreter","status":1,
+			"containers":[{"container_id":"sb-named","status":1,"cpu_milli":1000,"memory_mib":512}],
+			"annotations":{},"labels":{}}]
+	}`)
+	got, ok := TransformSandboxDetail(raw).(map[string]interface{})
+	if !ok {
+		t.Fatalf("TransformSandboxDetail() = %#v, want an object", TransformSandboxDetail(raw))
+	}
+	if got["name"] != "code-interpreter" {
+		t.Errorf("name = %v, want code-interpreter", got["name"])
+	}
+}
+
 // TestParseMemoryMB verifies the K8s-quantity-to-MiB conversion used by the
 // sandbox detail path. It must agree with CubeMaster's parseMemoryMiB and
 // CubeAPI's parse_mem_mib so list and detail report identical memory for the

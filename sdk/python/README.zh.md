@@ -124,6 +124,25 @@ for f in forks:
 部分成功会保留副本且不抛异常；只有整体失败才抛异常（如源沙箱不存在）。
 `count` 为 1..100（默认 1）。与 `clone` 不同，临时快照由服务端管理。
 
+### 稳定的沙箱名（Stable sandbox name）
+
+创建时传入 `name` 可指定稳定的路由名。CubeProxy 的 host
+（`<port>-<name>.<domain>`）与 path（`/sandbox/<name>/<port>/`）路由都接受该名，
+语义与 `sandbox_id` 一致；kill 后用同名重建，原有 URL 继续可用。
+
+```python
+with Sandbox.create(name="code-interpreter") as sb:
+    print(sb.sandbox_name)             # "code-interpreter"
+    print(sb.get_info().sandbox_name)  # "code-interpreter"
+    print(sb.get_host(49999))          # host 路由仍使用 sandbox_id
+```
+
+名称需匹配 `^[a-z0-9][a-z0-9-]{0,63}$`，不能以 `tpl-` 或 `snap-` 开头，也不能是
+32 位十六进制沙箱 ID。名称在存活沙箱间全局唯一：重名返回 HTTP 409，非法名称返回
+HTTP 400。`name=None` 时请求体不含该字段。`get_info()` 通过
+`SandboxInfo.sandbox_name` 回显（原始字典键 `name`），`list()` / `list_v2()` 的
+列表项在 `name` 键中回显。
+
 ### 指定计算节点
 
 通过计算节点 ID 或 Host IP 限定调度范围。只传一个节点即可将沙箱固定到
@@ -341,7 +360,7 @@ with Sandbox.create(config=cfg) as sb:
 
 | 方法 | 说明 |
 |---|---|
-| `Sandbox.create(template, *, timeout, env_vars, metadata, distribution_scope, volume_mounts, cpu_count, memory_mb, rootfs_size, config)` | `POST /sandboxes` — 创建新沙箱（可按需扩容 `cpu_count`（单位**毫核**，如 `4000` = 4 核）、`memory_mb`（MiB，需在模板 `[cpu, maxCpu]` / `[memory, maxMemory]` 范围内）与 `rootfs_size`（Kubernetes 容量字符串，512 MiB 步进，最大 1 PiB，如 `"20Gi"`，仅支持扩容）、限定计算节点或挂载卷） |
+| `Sandbox.create(template, *, name, timeout, env_vars, metadata, distribution_scope, volume_mounts, cpu_count, memory_mb, rootfs_size, config)` | `POST /sandboxes` — 创建新沙箱（可选 `name` 稳定路由名；可按需扩容 `cpu_count`（单位**毫核**，如 `4000` = 4 核）、`memory_mb`（MiB，需在模板 `[cpu, maxCpu]` / `[memory, maxMemory]` 范围内）与 `rootfs_size`（Kubernetes 容量字符串，512 MiB 步进，最大 1 PiB，如 `"20Gi"`，仅支持扩容）、限定计算节点或挂载卷） |
 | `Sandbox.connect(sandbox_id, timeout=None, *, config)` | `POST /sandboxes/:id/connect` — 连接（暂停状态下自动恢复），并可选地重置空闲超时 |
 | `Sandbox.list(config)` | `GET /sandboxes` — 列出运行中沙箱（v1） |
 | `Sandbox.list_v2(config)` | `GET /v2/sandboxes` — 列出运行中与已暂停的沙箱（v2 E2B 视图） |
@@ -351,8 +370,10 @@ with Sandbox.create(config=cfg) as sb:
 
 | 方法 | 说明 |
 |---|---|
+| `sb.sandbox_id` | 沙箱 ID |
+| `sb.sandbox_name` | 调用方指定的稳定路由名（原始 `name`），未指定时为 `None` |
 | `sb.run_code(code, *, on_stdout, on_stderr, on_result, on_error, envs, timeout)` | `POST /execute` — 执行代码，返回 `Execution` |
-| `sb.get_info()` | `GET /sandboxes/:id` — 获取沙箱状态和元数据 |
+| `sb.get_info()` | `GET /sandboxes/:id` — 获取沙箱状态和元数据（`sandbox_name` 回显稳定路由名） |
 | `sb.is_running(request_timeout=None)` | 判断沙箱是否运行中 — 先查控制面状态，仅 running/unknown 时才探测 envd `/health`，返回 `bool`（不可达/传输错误返回 `False`） |
 | `sb.pause(*, wait, timeout, interval)` | `POST /sandboxes/:id/pause` — 暂停沙箱 |
 | `sb.resume(timeout)` | `POST /sandboxes/:id/resume` — 恢复（已弃用，请用 `connect`） |

@@ -93,6 +93,45 @@ CubeProxy has a third, fallback routing source for the official E2B SDKs: when t
 
 Host-based routing keeps priority, so wildcard-domain traffic is unaffected. Like path mode, this exposes the whole data plane on the plaintext listener — trusted networks only. See [E2B SDKs on a fixed address: header mode](./multi-node-deploy.md#e2b-sdks-on-a-fixed-address-header-mode) for the client configuration.
 
+## Stable Routing Names (Sandbox Name)
+
+By default, sandbox URLs contain the generated sandbox ID, so killing and recreating a sandbox changes its URL. Pass an optional `name` at create time to keep a stable routing name:
+
+```python
+from cubesandbox import Sandbox
+
+with Sandbox.create(template="python-runtime", name="code-interpreter") as sandbox:
+    print(sandbox.sandbox_name)  # code-interpreter
+```
+
+A name:
+
+- contains only lowercase letters, digits, and hyphens;
+- starts with a letter or digit;
+- is between 1 and 64 characters;
+- must not start with the reserved `tpl-` or `snap-` prefix;
+- must not look like a generated sandbox ID (32 hex characters);
+- is unique among live sandboxes in the cluster.
+
+Examples of valid names are `code-interpreter`, `my-app`, and `a`. Invalid names return `400`. A name that is already held by a live sandbox returns `409`.
+
+A name resolves in every CubeProxy route form: host-based (`<port>-<name>.<domain>`), path-based (`/sandbox/<name>/<port>/...`), header mode (`E2b-Sandbox-Id: <name>`), and gRPC (`:authority: <port>-<name>`). The generated sandbox ID remains the internal identity. Create, get, and list responses echo `name` when it is set. Name routing performs one Redis lookup per request before CubeProxy's local route cache, so a recreated sandbox's new route is picked up immediately.
+
+### Kill and recreate with the same name
+
+Destroy the old sandbox, then create a new sandbox with the same `name`. The new sandbox gets a new sandbox ID, and existing URLs keep working without any change:
+
+```python
+sandbox = Sandbox.create(template="python-runtime", name="code-interpreter")
+# ... later
+sandbox.kill()
+sandbox = Sandbox.create(template="python-runtime", name="code-interpreter")
+```
+
+Between the kill and the successful recreate, requests to the name return `502` with `{"sandboxId":"<name>","message":"The sandbox was not found","code":502}` — the same response as an unknown sandbox ID. Destroy is asynchronous: until it completes, the old sandbox still holds the name, and creating a sandbox with that name returns `409`. Wait for the kill to finish, then retry.
+
+A name is a routing key, not a display label. It is different from a [template alias](./template-aliases.md) and from `labels["alias"]`, which is free-form metadata and does not participate in routing.
+
 ## Customizing the Host Seen by Sandbox Services
 
 Some web frameworks validate the HTTP `Host`, while Cube public URLs use

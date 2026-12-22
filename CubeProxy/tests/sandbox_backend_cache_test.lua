@@ -61,6 +61,10 @@ package.loaded["redis_iresty"] = {
                 end
                 return node_endpoints[field], nil
             end,
+            -- Default name-pointer lookup: nil unless a test seeds a mapping.
+            get = function(_, key)
+                return nil, nil
+            end,
             hgetall = function(_, key)
                 redis_calls = redis_calls + 1
                 local sandbox_id = key:match("([^:]+)$")

@@ -1208,6 +1208,16 @@ func refreshProxyMapAfterResume(ctx context.Context, sandboxID, hostID, hostIP s
 			proxy.SandboxPort = prev.SandboxPort
 		}
 	}
+	if strings.TrimSpace(proxy.Name) == "" {
+		if prev, ok := getSandboxProxyMapFn(ctx, sandboxID); ok && prev != nil {
+			proxy.Name = strings.TrimSpace(prev.Name)
+		}
+	}
+	if strings.TrimSpace(proxy.Name) == "" {
+		if spec, err := sandboxspec.Get(ctx, sandboxID); err == nil && spec != nil {
+			proxy.Name = strings.TrimSpace(spec.Name)
+		}
+	}
 	if proxy.SandboxIP == "" {
 		return fmt.Errorf("cubelet create response missing SandboxIP")
 	}

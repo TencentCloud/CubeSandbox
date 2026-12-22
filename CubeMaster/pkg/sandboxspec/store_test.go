@@ -7,6 +7,7 @@ package sandboxspec
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/glebarez/sqlite"
@@ -134,4 +135,83 @@ func TestGetAnnotationsReadsOnlyPersistedAnnotations(t *testing.T) {
 	again, err := GetAnnotations(context.Background(), "sb-qos")
 	require.NoError(t, err)
 	assert.Equal(t, "keep", again["unrelated"])
+}
+
+// newNameIndexedTestDB opens an in-memory sqlite DB whose t_cube_sandbox_spec
+// mirrors the production uniqueness contract from the 0002 migration: a
+// unique index on sandbox_id plus the name_key unique index (sqlite has no
+// stored generated columns via AutoMigrate, but the equivalent CASE
+// expression index enforces the same live-rows-only uniqueness).
+func newNameIndexedTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	name := "file:" + strings.ReplaceAll(t.Name(), "/", "_") + "?mode=memory&cache=shared"
+	testDB, err := gorm.Open(sqlite.Open(name), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, testDB.AutoMigrate(&models.SandboxSpec{}))
+	require.NoError(t, testDB.Exec(
+		"CREATE UNIQUE INDEX IF NOT EXISTS idx_sandbox_spec_sandbox_id ON t_cube_sandbox_spec (sandbox_id)").Error)
+	require.NoError(t, testDB.Exec(
+		"CREATE UNIQUE INDEX IF NOT EXISTS uk_sandbox_spec_name_test ON t_cube_sandbox_spec "+
+			"(CASE WHEN deleted_at IS NULL THEN name ELSE NULL END)").
+		Error)
+	t.Cleanup(func() {
+		dbMu.Lock()
+		db = nil
+		dbMu.Unlock()
+	})
+	require.NoError(t, Init(testDB))
+	return testDB
+}
+
+func TestPutPersistsNameAndGetByNameResolvesIt(t *testing.T) {
+	testDB := newNameIndexedTestDB(t)
+	ctx := context.Background()
+
+	req := &sandboxtypes.CreateCubeSandboxReq{Request: &sandboxtypes.Request{}, Name: "code-interpreter"}
+	require.NoError(t, Put(ctx, "sb-named", req, PutOptions{HostID: "node-a", HostIP: "10.0.0.1"}))
+
+	owner, err := GetByName(ctx, "code-interpreter")
+	require.NoError(t, err)
+	assert.Equal(t, "sb-named", owner.SandboxID)
+
+	var rec models.SandboxSpec
+	require.NoError(t, testDB.Where("sandbox_id = ?", "sb-named").First(&rec).Error)
+	require.NotNil(t, rec.Name)
+	assert.Equal(t, "code-interpreter", *rec.Name)
+}
+
+func TestNameConflictRejectedByUniqueIndex(t *testing.T) {
+	newNameIndexedTestDB(t)
+	ctx := context.Background()
+
+	require.NoError(t, Put(ctx, "sb-first", &sandboxtypes.CreateCubeSandboxReq{Request: &sandboxtypes.Request{}, Name: "dup"}, PutOptions{}))
+	err := Put(ctx, "sb-second", &sandboxtypes.CreateCubeSandboxReq{Request: &sandboxtypes.Request{}, Name: "dup"}, PutOptions{})
+	require.Error(t, err, "the name_key unique index must reject a second live holder")
+	require.ErrorIs(t, err, ErrSandboxNameInUse, "duplicate-name Put errors must be classified for 409 handling")
+}
+
+func TestUnnamedSandboxesCoexistAndSoftDeleteReleasesName(t *testing.T) {
+	testDB := newNameIndexedTestDB(t)
+	ctx := context.Background()
+
+	// Multiple NULL-name rows must coexist (NULLs are exempt from uniqueness).
+	require.NoError(t, Put(ctx, "sb-anon-1", &sandboxtypes.CreateCubeSandboxReq{Request: &sandboxtypes.Request{}}, PutOptions{}))
+	require.NoError(t, Put(ctx, "sb-anon-2", &sandboxtypes.CreateCubeSandboxReq{Request: &sandboxtypes.Request{}}, PutOptions{}))
+
+	require.NoError(t, Put(ctx, "sb-holder", &sandboxtypes.CreateCubeSandboxReq{Request: &sandboxtypes.Request{}, Name: "recyclable"}, PutOptions{}))
+	_, err := GetByName(ctx, "recyclable")
+	require.NoError(t, err)
+
+	// Destroy soft-deletes the spec row; the generated/partial name key sees
+	// the tombstone and releases the name, so a recreate with the same name
+	// succeeds without waiting for the (default-off) tombstone purge.
+	require.NoError(t, Delete(ctx, "sb-holder"))
+	_, err = GetByName(ctx, "recyclable")
+	require.ErrorIs(t, err, ErrSandboxSpecNotFound)
+	require.NoError(t, Put(ctx, "sb-recreated", &sandboxtypes.CreateCubeSandboxReq{Request: &sandboxtypes.Request{}, Name: "recyclable"}, PutOptions{}))
+
+	owner, err := GetByName(ctx, "recyclable")
+	require.NoError(t, err)
+	assert.Equal(t, "sb-recreated", owner.SandboxID)
+	_ = testDB
 }

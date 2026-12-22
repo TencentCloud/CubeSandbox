@@ -109,6 +109,10 @@ package.loaded["redis_iresty"] = {
                 end
                 return ({ ["node-remote"] = "10.0.0.9", ["node-local"] = "10.0.0.1" })[field], nil
             end,
+            -- Default name-pointer lookup: nil unless a test seeds a mapping.
+            get = function(_, key)
+                return nil, nil
+            end,
             hgetall = function(_, key)
                 if redis_down then
                     return nil, "connection refused"

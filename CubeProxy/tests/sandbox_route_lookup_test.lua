@@ -42,6 +42,10 @@ local redis_calls = {}
 package.loaded["redis_iresty"] = {
     new = function()
         return {
+            -- Default name-pointer lookup: nil unless a test seeds a mapping.
+            get = function(_, key)
+                return nil, nil
+            end,
             hgetall = function(_, key)
                 local sandbox_id = key:match("([^:]+)$")
                 redis_calls[sandbox_id] = (redis_calls[sandbox_id] or 0) + 1

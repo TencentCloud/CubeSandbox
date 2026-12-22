@@ -1570,3 +1570,89 @@ func TestR12_LongOpHandlerUsesLongContext(t *testing.T) {
 		t.Errorf("CreateSnapshot context deadline remaining = %v, want >=14m (15m budget)", remaining)
 	}
 }
+
+// TestR13_CreateSandbox_ForwardsName verifies that the optional stable
+// routing name (issue #2005) is forwarded to CubeMaster as a first-class
+// request field - distinct from the display-only alias label.
+func TestR13_CreateSandbox_ForwardsName(t *testing.T) {
+	var capturedBody map[string]interface{}
+	cm := &fakeCM{
+		createSandbox: func(_ context.Context, body interface{}) (json.RawMessage, error) {
+			b, _ := json.Marshal(body)
+			_ = json.Unmarshal(b, &capturedBody)
+			return raw(`{"ret": {"ret_code": 0}, "sandbox_id": "sb-1", "name": "code-interpreter"}`), nil
+		},
+	}
+	r := newSDKRouter(t, cm)
+
+	code, _ := doJSON(t, r, "POST", "/api/v1/sdk/sandboxes",
+		`{"templateID": "tpl-x", "name": "code-interpreter"}`)
+	if code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", code)
+	}
+	if capturedBody["name"] != "code-interpreter" {
+		t.Errorf("name = %v, want \"code-interpreter\" (forward stable routing name)", capturedBody["name"])
+	}
+}
+
+// TestR13_CreateSandbox_NameAbsentOmitted verifies that when the name field
+// is absent, it is NOT sent to CubeMaster at all.
+func TestR13_CreateSandbox_NameAbsentOmitted(t *testing.T) {
+	var capturedBody map[string]interface{}
+	cm := &fakeCM{
+		createSandbox: func(_ context.Context, body interface{}) (json.RawMessage, error) {
+			b, _ := json.Marshal(body)
+			_ = json.Unmarshal(b, &capturedBody)
+			return raw(`{"ret": {"ret_code": 0}, "sandbox_id": "sb-1"}`), nil
+		},
+	}
+	r := newSDKRouter(t, cm)
+
+	code, _ := doJSON(t, r, "POST", "/api/v1/sdk/sandboxes",
+		`{"templateID": "tpl-x", "alias": "only-alias"}`)
+	if code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", code)
+	}
+	if _, present := capturedBody["name"]; present {
+		t.Errorf("name = %v, want the key omitted when the caller sent none", capturedBody["name"])
+	}
+}
+
+// TestSDK_CreateSandbox_InvalidNameReturns400 verifies CubeMaster's name
+// validation error (130400 + "sandbox name ..." message) maps to 400 on this
+// surface instead of falling through to 502.
+func TestSDK_CreateSandbox_InvalidNameReturns400(t *testing.T) {
+	const msg = `sandbox name "Bad_Name" must match ^[a-z0-9][a-z0-9-]{0,63}$`
+	cm := &fakeCM{
+		createSandbox: func(context.Context, interface{}) (json.RawMessage, error) {
+			return raw(`{"ret":{"ret_code":130400,"ret_msg":"sandbox name \"Bad_Name\" must match ^[a-z0-9][a-z0-9-]{0,63}$"}}`), nil
+		},
+	}
+	code, body := doJSON(t, newSDKRouter(t, cm), "POST", "/api/v1/sdk/sandboxes",
+		`{"templateID": "tpl-x", "name": "Bad_Name"}`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body=%v", code, body)
+	}
+	if body["error"] != msg {
+		t.Errorf("error = %v, want %q", body["error"], msg)
+	}
+}
+
+// TestSDK_CreateSandbox_NameConflictReturns409 verifies a duplicate stable
+// routing name surfaces as 409.
+func TestSDK_CreateSandbox_NameConflictReturns409(t *testing.T) {
+	const msg = "sandbox name already in use: held by sandbox sb-owner"
+	cm := &fakeCM{
+		createSandbox: func(context.Context, interface{}) (json.RawMessage, error) {
+			return raw(`{"ret":{"ret_code":130409,"ret_msg":"sandbox name already in use: held by sandbox sb-owner"}}`), nil
+		},
+	}
+	code, body := doJSON(t, newSDKRouter(t, cm), "POST", "/api/v1/sdk/sandboxes",
+		`{"templateID": "tpl-x", "name": "dup"}`)
+	if code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409; body=%v", code, body)
+	}
+	if body["error"] != msg {
+		t.Errorf("error = %v, want %q", body["error"], msg)
+	}
+}
