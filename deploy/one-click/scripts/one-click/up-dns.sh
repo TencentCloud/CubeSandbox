@@ -169,6 +169,8 @@ render_template_atomic \
   -e "s#__COREDNS_DIR__#${COREDNS_DIR//\//\\/}#g"
 
 ensure_bind_mount_file "${RESOLV_UPSTREAM_PATH}"
+chmod 0755 "${COREDNS_DIR}"
+chmod 0644 "${COREFILE_PATH}" "${RESOLV_UPSTREAM_PATH}"
 
 coredns_compose_run down --remove-orphans >/dev/null 2>&1 || true
 coredns_compose_run up -d coredns >/dev/null

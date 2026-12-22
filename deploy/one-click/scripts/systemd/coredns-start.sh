@@ -77,6 +77,7 @@ write_upstream_resolv_conf() {
     return 1
   fi
 
+  chmod 0644 "${tmp_path}"
   mv -f "${tmp_path}" "${dst_path}"
   return 0
 }
@@ -136,6 +137,8 @@ render_template_atomic \
   -e "s/__COREDNS_BIND_ADDR__/$(escape_sed "${COREDNS_BIND_ADDR}")/g"
 
 ensure_bind_mount_file "${RESOLV_UPSTREAM_PATH}"
+chmod 0755 "${COREDNS_DIR}"
+chmod 0644 "${COREFILE_PATH}" "${RESOLV_UPSTREAM_PATH}"
 
 if [[ "${PREPARE_ONLY}" == "1" ]]; then
   log "coredns runtime files prepared under ${COREDNS_DIR}"
@@ -146,6 +149,11 @@ docker_rm_if_exists "${COREDNS_CONTAINER}"
 docker create \
   --name "${COREDNS_CONTAINER}" \
   --network host \
+  --user 0:0 \
+  --read-only \
+  --security-opt=no-new-privileges:true \
+  --cap-drop=ALL \
+  --cap-add=NET_BIND_SERVICE \
   -v "${COREFILE_PATH}:/etc/coredns/Corefile:ro" \
   -v "${RESOLV_UPSTREAM_PATH}:/etc/resolv.conf:ro" \
   "${COREDNS_IMAGE}" \

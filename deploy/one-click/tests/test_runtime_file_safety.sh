@@ -1579,7 +1579,37 @@ EOF
   assert_contains "${backup}/${config}" "deny_enabled: true"
 )
 
+test_coredns_least_privilege_and_config_permissions() {
+  local start_sh="${ONE_CLICK_DIR}/scripts/systemd/coredns-start.sh"
+  local up_dns="${ONE_CLICK_DIR}/scripts/one-click/up-dns.sh"
+  local compose_tpl="${ONE_CLICK_DIR}/coredns/docker-compose.yaml.template"
+
+  assert_contains "${start_sh}" 'chmod 0755 "${COREDNS_DIR}"'
+  assert_contains "${start_sh}" 'chmod 0644 "${COREFILE_PATH}" "${RESOLV_UPSTREAM_PATH}"'
+  assert_contains "${start_sh}" '--read-only'
+  assert_contains "${start_sh}" '--security-opt=no-new-privileges:true'
+  assert_contains "${start_sh}" '--cap-drop=ALL'
+  assert_contains "${start_sh}" '--cap-add=NET_BIND_SERVICE'
+  assert_contains "${up_dns}" 'chmod 0755 "${COREDNS_DIR}"'
+  assert_contains "${up_dns}" 'chmod 0644 "${COREFILE_PATH}" "${RESOLV_UPSTREAM_PATH}"'
+  assert_contains "${compose_tpl}" 'read_only: true'
+  assert_contains "${compose_tpl}" 'no-new-privileges:true'
+  assert_contains "${compose_tpl}" 'NET_BIND_SERVICE'
+}
+
+test_support_compose_network_creation_is_serialized() {
+  local up_support="${ONE_CLICK_DIR}/scripts/one-click/up-support.sh"
+  local redis_unit="${ONE_CLICK_DIR}/systemd/cube-sandbox-redis.service"
+
+  assert_contains "${up_support}" 'prepare_support_containers()'
+  assert_contains "${up_support}" 'support_compose_run up --no-start ${SUPPORT_SERVICES}'
+  assert_contains "${up_support}" 'support_compose_run up --no-recreate ${SUPPORT_SERVICES}'
+  assert_not_contains "${redis_unit}" 'cube-sandbox-mysql.service'
+}
+
 test_cubelet_network_wiring
 test_cubelet_network_staging
+test_coredns_least_privilege_and_config_permissions
+test_support_compose_network_creation_is_serialized
 
 echo "runtime file safety tests OK"

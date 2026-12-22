@@ -5,6 +5,14 @@ services:
     container_name: __COREDNS_CONTAINER__
     restart: unless-stopped
     network_mode: host
+    user: "0:0"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
     command:
       - -conf
       - /etc/coredns/Corefile

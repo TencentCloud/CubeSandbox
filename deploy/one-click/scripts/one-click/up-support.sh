@@ -191,28 +191,42 @@ wait_for_support_service() {
   esac
 }
 
-# Systemd manages mysql, redis and minio as separate foreground services. In
-# that mode do not run compose down here, because it would stop the sibling unit.
-for service in ${SUPPORT_SERVICES}; do
-  case "${service}" in
-    mysql)
-      docker_rm_if_exists "${MYSQL_CONTAINER}"
-      ;;
-    redis)
-      docker_rm_if_exists "${REDIS_CONTAINER}"
-      ;;
-    minio)
-      docker_rm_if_exists "${MINIO_CONTAINER}"
-      ;;
-    *)
-      die "unsupported support compose service: ${service}"
-      ;;
-  esac
-done
+# Systemd manages mysql, redis and minio as separate foreground services that
+# share the "support" Compose project. In that mode do not run compose down
+# here, because it would stop the sibling unit. Serialize container/network
+# creation under SUPPORT_COMPOSE_LOCK so parallel unit starts cannot race while
+# creating support_default, then start the prepared container without recreating
+# it.
+prepare_support_containers() {
+  mkdir -p "$(dirname "${SUPPORT_COMPOSE_LOCK}")"
+  (
+    flock -x 9
+    for service in ${SUPPORT_SERVICES}; do
+      case "${service}" in
+        mysql)
+          docker_rm_if_exists "${MYSQL_CONTAINER}"
+          ;;
+        redis)
+          docker_rm_if_exists "${REDIS_CONTAINER}"
+          ;;
+        minio)
+          docker_rm_if_exists "${MINIO_CONTAINER}"
+          ;;
+        *)
+          die "unsupported support compose service: ${service}"
+          ;;
+      esac
+    done
+    # shellcheck disable=SC2086
+    support_compose_run up --no-start ${SUPPORT_SERVICES}
+  ) 9>"${SUPPORT_COMPOSE_LOCK}"
+}
+
+prepare_support_containers
 
 if [[ "${COMPOSE_DETACH}" == "1" ]]; then
   # shellcheck disable=SC2086
-  support_compose_run up -d ${SUPPORT_SERVICES}
+  support_compose_run up -d --no-recreate ${SUPPORT_SERVICES}
   for service in ${SUPPORT_SERVICES}; do
     wait_for_support_service "${service}"
   done
@@ -221,4 +235,4 @@ if [[ "${COMPOSE_DETACH}" == "1" ]]; then
 fi
 
 # shellcheck disable=SC2086
-support_compose_run up ${SUPPORT_SERVICES}
+support_compose_run up --no-recreate ${SUPPORT_SERVICES}
