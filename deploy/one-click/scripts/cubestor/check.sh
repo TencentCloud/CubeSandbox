@@ -13,6 +13,8 @@ ENV_FILE="${PREFIX}/.one-click.env"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../common/cubestor_quota.sh
 source "${SCRIPT_DIR}/../common/cubestor_quota.sh"
+# shellcheck source=../common/docker_lsm.sh
+source "${SCRIPT_DIR}/../common/docker_lsm.sh"
 
 if [[ -t 1 ]] && [[ -z "${NO_COLOR:-}" ]] && [[ "${TERM:-}" != "dumb" ]]; then
   GREEN=$'\033[32m' YELLOW=$'\033[33m' RED=$'\033[31m' NC=$'\033[0m'
@@ -260,6 +262,37 @@ run_dep_checks() {
           dep_warn "${mountpoint} is mounted without XFS prjquota; local quota will not be enforced"
         fi
       fi
+    fi
+  fi
+
+  printf '\nHost LSM (AppArmor / SELinux)\n'
+  local docker_secopts="" docker_lsm_known=0
+  if docker_secopts="$(docker_lsm_query_security_options)"; then
+    docker_lsm_known=1
+  fi
+  if (( docker_lsm_known )); then
+    if [[ "${docker_secopts}" == *"name=apparmor"* ]]; then
+      dep_warn "Docker AppArmor is enabled; cubestor-mount.sh will pass --security-opt apparmor=unconfined to the JuiceFS container"
+    else
+      dep_ok "Docker AppArmor is not enabled"
+    fi
+    if [[ "${docker_secopts}" == *"name=selinux"* ]] && docker_lsm_host_selinux_enforcing; then
+      dep_warn "Docker SELinux is enabled and host SELinux is enforcing; default container labels will be kept (check audit/AVC logs if mount or bind-mount access fails)"
+    elif docker_lsm_host_selinux_enforcing; then
+      dep_ok "host SELinux is enforcing, but Docker SELinux is not enabled"
+    else
+      dep_ok "SELinux not enforcing for Docker containers"
+    fi
+  else
+    if docker_lsm_host_apparmor_enabled; then
+      dep_warn "Docker SecurityOptions unavailable; host kernel AppArmor is enabled (if Docker enables AppArmor, cubestor-mount.sh will pass --security-opt apparmor=unconfined to the JuiceFS container)"
+    else
+      dep_warn "Docker SecurityOptions unavailable; Docker AppArmor state could not be confirmed (host kernel AppArmor is not enabled)"
+    fi
+    if docker_lsm_host_selinux_enforcing; then
+      dep_warn "Docker SecurityOptions unavailable; host SELinux is enforcing (if Docker enables SELinux, check audit/AVC logs if mount or bind-mount access fails)"
+    else
+      dep_ok "host SELinux not enforcing (Docker SecurityOptions unavailable)"
     fi
   fi
 

@@ -17,6 +17,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/../common/cubestor_quota.sh"
 # shellcheck source=../common/cubestor_env.sh
 source "${SCRIPT_DIR}/../common/cubestor_env.sh"
+# shellcheck source=../common/docker_lsm.sh
+source "${SCRIPT_DIR}/../common/docker_lsm.sh"
 if [[ -n "${CUBE_CUBESTOR_JFS_IMAGE:-}" ]]; then
   JFS_IMAGE="${CUBE_CUBESTOR_JFS_IMAGE}"
 elif [[ "${MIRROR:-}" == "cn" ]]; then
@@ -503,11 +505,13 @@ do_start() {
     export META_PASSWORD="${CUBE_CUBESTOR_META_PASSWORD}"
     meta_env_args+=(--env META_PASSWORD)
   fi
+  docker_lsm_build_fuse_security_opts "JuiceFS mount container"
   log "mounting JuiceFS at ${MOUNT_PATH}"
   # shellcheck disable=SC2086 # READ_OPTS and EXTRA_OPTS are option lists.
   docker run --rm --name "${CONTAINER_NAME}" \
     --device /dev/fuse \
     --cap-add SYS_ADMIN \
+    "${DOCKER_LSM_SECURITY_OPTS[@]}" \
     "${meta_env_args[@]}" \
     --mount "type=bind,source=${MOUNT_PATH},target=${MOUNT_PATH},bind-propagation=rshared" \
     --mount "type=bind,source=${CACHE_DIR},target=${CACHE_DIR}" \

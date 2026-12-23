@@ -369,6 +369,7 @@ esac
 EOF
 sed '/id -u/s/.*/true/' "${ONE_CLICK_DIR}/scripts/cubestor/check.sh" > "${TMP_DIR}/dep-tree/scripts/cubestor/check.sh"
 ln -s "${ONE_CLICK_DIR}/scripts/common/cubestor_quota.sh" "${TMP_DIR}/dep-tree/scripts/common/cubestor_quota.sh"
+ln -s "${ONE_CLICK_DIR}/scripts/common/docker_lsm.sh" "${TMP_DIR}/dep-tree/scripts/common/docker_lsm.sh"
 chmod 0755 "${dep_bin}/modprobe" "${dep_bin}/modinfo" "${dep_bin}/findmnt" "${TMP_DIR}/dep-tree/scripts/cubestor/check.sh"
 for fe in nvme nbd ublk; do
   PATH="${dep_bin}:${PATH}" \
