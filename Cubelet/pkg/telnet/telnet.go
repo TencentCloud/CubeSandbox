@@ -31,7 +31,9 @@ const (
 var (
 	defaultDialTimeOut = 100 * time.Millisecond
 	defaultMaxTTL      = 5 * time.Millisecond
-	transport          = &http.Transport{}
+	// Probes must not leave an idle connection open to the guest: its TCP
+	// keepalive counts as inbound activity and delays idle auto-pause.
+	transport = &http.Transport{DisableKeepAlives: true}
 )
 
 type ProbeConfig struct {
