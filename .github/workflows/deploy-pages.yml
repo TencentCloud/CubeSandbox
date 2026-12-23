@@ -1,4 +1,4 @@
-name: Deploy VitePress site to GitHub Pages
+name: Deploy Docs Site
 
 on:
   push:
@@ -8,57 +8,65 @@ on:
       - '.github/workflows/deploy-pages.yml'
   workflow_dispatch:
 
-# Allow only one concurrent deployment; do not cancel in-progress runs so
-# that production deployments are always allowed to finish.
 concurrency:
-  group: pages
-  cancel-in-progress: false
+  group: pages-deploy
+  cancel-in-progress: true
 
-# Workflow-level permissions: read source + write Pages artifact + OIDC token
-permissions:
-  contents: read
-  pages: write
-  id-token: write
+permissions: {}
 
 jobs:
-  build:
+  trigger-deploy:
+    name: Trigger Docs Deployment
+    if: github.repository == 'TencentCloud/CubeSandbox' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - name: Trigger deployment webhook
+        env:
+          WEBHOOK_URL: ${{ secrets.CUBE_PAGES_WEBHOOK_URL }}
+          WEBHOOK_SECRET: ${{ secrets.CUBE_PAGES_WEBHOOK_SECRET }}
+          SITE: cubesandbox-docs
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+          RUN_NUMBER: ${{ github.run_number }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
 
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-          cache-dependency-path: docs/package-lock.json
+          WEBHOOK_URL="$(python3 -c 'import os; print(os.environ["WEBHOOK_URL"].strip(), end="")')"
+          if [ -z "${WEBHOOK_URL}" ]; then
+            echo "::error::Repository secret CUBE_PAGES_WEBHOOK_URL is not configured."
+            exit 1
+          fi
+          if [ -z "${WEBHOOK_SECRET//[[:space:]]/}" ]; then
+            echo "::error::Repository secret CUBE_PAGES_WEBHOOK_SECRET is not configured."
+            exit 1
+          fi
 
-      - name: Setup Pages
-        uses: actions/configure-pages@v5
+          TS="$(date +%s)"
+          BODY="$(jq -nc \
+            --arg site "${SITE}" \
+            --arg repo "${REPO}" \
+            --arg ref "${REF}" \
+            --arg sha "${SHA}" \
+            --argjson run_number "${RUN_NUMBER}" \
+            --arg actor "${ACTOR}" \
+            '{site:$site, repository:$repo, ref:$ref, sha:$sha, run_number:$run_number, actor:$actor}')"
 
-      - name: Install dependencies
-        run: npm ci
-        working-directory: docs
+          SIG="$(TS="${TS}" BODY="${BODY}" python3 -c '
+          import hashlib, hmac, os
+          secret = os.environ["WEBHOOK_SECRET"].strip().encode("utf-8")
+          msg = (os.environ["TS"] + "." + os.environ["BODY"]).encode("utf-8")
+          print("sha256=" + hmac.new(secret, msg, hashlib.sha256).hexdigest())
+          ')"
 
-      - name: Build with VitePress
-        run: npm run docs:build
-        working-directory: docs
-
-      - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: docs/.vitepress/dist
-
-  deploy:
-    needs: build
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
+          echo "Triggering docs deployment webhook (site=${SITE}, ref=${REF}, sha=${SHA})"
+          curl -sS --fail-with-body --connect-timeout 10 --max-time 30 \
+            --retry 3 --retry-delay 3 --retry-connrefused \
+            -w "\nHTTP %{http_code}\n" \
+            -X POST "${WEBHOOK_URL}" \
+            -H "Content-Type: application/json" \
+            -H "X-Cube-Timestamp: ${TS}" \
+            -H "X-Cube-Signature-256: ${SIG}" \
+            -d "${BODY}"
