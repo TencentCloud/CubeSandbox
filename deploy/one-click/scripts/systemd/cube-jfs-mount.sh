@@ -47,6 +47,10 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../common/docker_lsm.sh
+source "${SCRIPT_DIR}/../common/docker_lsm.sh"
+
 JFS_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2"
 JFS_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/juicefs:ce-v1.4.2"
 if [[ -n "${CUBE_JFS_IMAGE:-}" ]]; then
@@ -117,16 +121,20 @@ do_start() {
     export META_PASSWORD="${CUBE_JFS_META_PASSWORD}"
     meta_env_args+=(--env META_PASSWORD)
   fi
-  # Minimal privileges instead of --privileged (verified on TencentOS 4.4,
-  # SELinux disabled, no AppArmor): the container only needs the FUSE
-  # character device and CAP_SYS_ADMIN to call mount(2) for the FUSE mount.
+  # Minimal privileges instead of --privileged: the container only needs the
+  # FUSE character device and CAP_SYS_ADMIN to call mount(2) for the FUSE mount.
   # The rshared bind propagation below is applied by dockerd itself and does
-  # not need a privileged container. On hosts with an enforcing LSM
-  # (AppArmor/SELinux) an equivalent security-opt allow rule may be needed.
+  # not need a privileged container. When Docker reports AppArmor enabled,
+  # docker_lsm_build_fuse_security_opts adds --security-opt apparmor=unconfined
+  # for this container only (Moby's docker-default profile denies mount(2)) and
+  # logs the relaxation; when Docker SELinux is active on an enforcing host, it
+  # logs a warning while keeping default label isolation.
+  docker_lsm_build_fuse_security_opts "JuiceFS mount container"
   # shellcheck disable=SC2086 # READ_OPTS and EXTRA_OPTS are lists of options.
   exec docker run --rm --name "${CONTAINER_NAME}" \
     --device /dev/fuse \
     --cap-add SYS_ADMIN \
+    "${DOCKER_LSM_SECURITY_OPTS[@]}" \
     "${meta_env_args[@]}" \
     --mount "type=bind,source=${MOUNT_PATH},target=${MOUNT_PATH},bind-propagation=rshared" \
     --mount "type=bind,source=${CACHE_DIR},target=${CACHE_DIR}" \
