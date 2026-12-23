@@ -39,16 +39,18 @@ func makeCommitTestNode(id, ip, cpuidHash, kernel, taint string) *node.Node {
 }
 
 type commitDistributeCase struct {
-	name             string
-	backend          string
-	nodes            node.NodeList
-	baseFailed       map[string]error
-	updateStatusErr  error
-	wantJobStatus    string
-	wantTplStatus    string
-	wantBaseTargets  []string
-	wantCleanedEps   []string
-	wantReplicaNodes []string
+	name                  string
+	backend               string
+	nodes                 node.NodeList
+	distributionScope     []string
+	baseFailed            map[string]error
+	updateStatusErr       error
+	wantJobStatus         string
+	wantTplStatus         string
+	wantBaseTargets       []string
+	wantCleanedEps        []string
+	wantReplicaNodes      []string
+	wantOriginMachineType string
 }
 
 func TestCommitMultiNodeDistribution(t *testing.T) {
@@ -62,6 +64,10 @@ func TestCommitMultiNodeDistribution(t *testing.T) {
 	nodeB := makeCommitTestNode("node-b", "10.0.0.2", "sha256:cpu1", "6.6.69", "")
 	nodeC := makeCommitTestNode("node-c", "10.0.0.3", "sha256:cpu1", "6.6.69", "")
 	nodeIncompat := makeCommitTestNode("node-x", "10.0.0.9", "sha256:cpu-other", "6.6.69", "")
+	nodeOriginMT := makeCommitTestNode("node-a", "10.0.0.1", "sha256:cpu1", "6.6.69", "")
+	nodeOriginMT.NodeLabels = map[string]string{constants.LabelMachineType: "mt-origin"}
+	nodeBMT := makeCommitTestNode("node-b", "10.0.0.2", "sha256:cpu1", "6.6.69", "")
+	nodeBMT.NodeLabels = map[string]string{constants.LabelMachineType: "mt-origin"}
 
 	cases := []commitDistributeCase{
 		{
@@ -117,11 +123,11 @@ func TestCommitMultiNodeDistribution(t *testing.T) {
 			wantReplicaNodes: []string{"node-a"},
 		},
 		{
-			name:             "cubestor_incompatible_peer_partially_ready",
+			name:             "cubestor_incompatible_peer_skipped_ready",
 			backend:          constants.SnapshotBackendCubestor,
 			nodes:            node.NodeList{nodeA, nodeB, nodeIncompat},
 			wantJobStatus:    JobStatusReady,
-			wantTplStatus:    StatusPartiallyReady,
+			wantTplStatus:    StatusReady,
 			wantBaseTargets:  []string{"node-b"},
 			wantReplicaNodes: []string{"node-a"},
 		},
@@ -134,6 +140,17 @@ func TestCommitMultiNodeDistribution(t *testing.T) {
 			wantBaseTargets:  []string{"node-b", "node-c"},
 			wantReplicaNodes: []string{"node-a"},
 		},
+		{
+			name:                  "cubestor_freezes_machine_type_outside_distribution_scope",
+			backend:               constants.SnapshotBackendCubestor,
+			nodes:                 node.NodeList{nodeOriginMT, nodeBMT},
+			distributionScope:     []string{"node-b"},
+			wantJobStatus:         JobStatusReady,
+			wantTplStatus:         StatusReady,
+			wantBaseTargets:       []string{"node-b"},
+			wantReplicaNodes:      []string{"node-a"},
+			wantOriginMachineType: "mt-origin",
+		},
 	}
 
 	for _, tc := range cases {
@@ -145,6 +162,7 @@ func TestCommitMultiNodeDistribution(t *testing.T) {
 				upsertedNodes  []string
 				upserted       = map[string]ReplicaStatus{}
 				finalTplStatus string
+				finalLastError string
 			)
 
 			writes := stubCommitJob(t, commitJobStubs{
@@ -177,12 +195,13 @@ func TestCommitMultiNodeDistribution(t *testing.T) {
 				mu.Unlock()
 				return nil
 			})
-			patches.ApplyFunc(UpdateDefinitionStatus, func(_ context.Context, _ string, status string, _ string) error {
+			patches.ApplyFunc(UpdateDefinitionStatus, func(_ context.Context, _ string, status string, lastErr string) error {
 				if tc.updateStatusErr != nil {
 					return tc.updateStatusErr
 				}
 				mu.Lock()
 				finalTplStatus = status
+				finalLastError = lastErr
 				mu.Unlock()
 				return nil
 			})
@@ -190,6 +209,7 @@ func TestCommitMultiNodeDistribution(t *testing.T) {
 
 			createReq, storedReq := newCommitFixtureRequests()
 			createReq.Backend, storedReq.Backend = tc.backend, tc.backend
+			createReq.DistributionScope = tc.distributionScope
 			runTemplateCommitJob(context.Background(), "job-"+tc.name, "sb-1", "node-a", "10.0.0.1", createReq, storedReq)
 
 			if got := writes.finalStatus(); got != tc.wantJobStatus {
@@ -197,6 +217,22 @@ func TestCommitMultiNodeDistribution(t *testing.T) {
 			}
 			if tc.wantTplStatus != "" && finalTplStatus != tc.wantTplStatus {
 				t.Fatalf("template status = %q, want %q", finalTplStatus, tc.wantTplStatus)
+			}
+			if tc.wantTplStatus != "" {
+				wantExpected := int32(1 + len(tc.wantBaseTargets))
+				wantFailed := int32(len(tc.baseFailed))
+				if got := writes.finalValue("expected_node_count"); got != wantExpected {
+					t.Fatalf("expected_node_count = %v, want %d", got, wantExpected)
+				}
+				if got := writes.finalValue("failed_node_count"); got != wantFailed {
+					t.Fatalf("failed_node_count = %v, want %d", got, wantFailed)
+				}
+				if tc.wantTplStatus == StatusReady && finalLastError != "" {
+					t.Fatalf("last_error = %q, want empty", finalLastError)
+				}
+				if tc.wantTplStatus == StatusPartiallyReady && finalLastError == "" {
+					t.Fatal("last_error must report the real base artifact failure")
+				}
 			}
 			if strings.Join(baseTargets, ",") != strings.Join(tc.wantBaseTargets, ",") {
 				t.Fatalf("baseTargets = %v, want %v", baseTargets, tc.wantBaseTargets)
@@ -208,8 +244,18 @@ func TestCommitMultiNodeDistribution(t *testing.T) {
 				t.Fatalf("upsertedNodes = %v, want %v", upsertedNodes, tc.wantReplicaNodes)
 			}
 			for _, nid := range tc.wantReplicaNodes {
-				if upserted[nid].Status != ReplicaStatusReady {
-					t.Fatalf("replica %s status = %q, want %q", nid, upserted[nid].Status, ReplicaStatusReady)
+				rep := upserted[nid]
+				if rep.Status != ReplicaStatusReady {
+					t.Fatalf("replica %s status = %q, want %q", nid, rep.Status, ReplicaStatusReady)
+				}
+				if rep.TemplateVariantID != "" {
+					t.Fatalf("commit replica %s variant = %q, want empty", nid, rep.TemplateVariantID)
+				}
+				if strings.TrimSpace(rep.OriginHostFactsJSON) == "" {
+					t.Fatalf("commit replica %s did not freeze origin host facts", nid)
+				}
+				if tc.wantOriginMachineType != "" && rep.OriginMachineType != tc.wantOriginMachineType {
+					t.Fatalf("commit replica %s origin_machine_type = %q, want %q", nid, rep.OriginMachineType, tc.wantOriginMachineType)
 				}
 			}
 		})
@@ -468,5 +514,116 @@ func TestEnsureCommitBaseArtifactOnNodesSkipsSharedImageVolume(t *testing.T) {
 	}
 	if called {
 		t.Fatal("expected getRootfsArtifactByID not to be called when shared image volume is set")
+	}
+}
+
+func TestResolveSharedCommittedTemplateScopeFrozenCommitMetadata(t *testing.T) {
+	factsJSON := commitTestOriginFactsJSON(t, "sha256:cpu1", "6.6.69")
+	def := &models.TemplateDefinition{
+		TemplateID:          "tpl-shared-frozen-commit",
+		InstanceType:        cubeboxv1.InstanceType_cubebox.String(),
+		StorageBackend:      constants.SnapshotBackendCubestor,
+		OriginSandboxID:     "sb-1",
+		OriginNodeID:        "node-a",
+		OriginHostFactsJSON: factsJSON,
+	}
+	replica := models.TemplateReplica{
+		TemplateID:          def.TemplateID,
+		NodeID:              "node-a",
+		NodeIP:              "10.0.0.1",
+		Status:              ReplicaStatusReady,
+		OriginHostFactsJSON: factsJSON,
+		OriginMachineType:   "sa5",
+	}
+	mkNode := func(id, ip, cpu, kernel, machineType string) *node.Node {
+		n := makeCommitTestNode(id, ip, cpu, kernel, "")
+		if machineType != "" {
+			n.NodeLabels = map[string]string{constants.LabelMachineType: machineType}
+		}
+		return n
+	}
+	cases := []struct {
+		name       string
+		nodes      node.NodeList
+		replicaErr error
+		wantScope  string
+		wantScoped bool
+		wantErr    string
+		repeat     bool
+	}{
+		{
+			name: "deleted_origin_cross_kernel_same_machine_type_allowed",
+			nodes: node.NodeList{
+				mkNode("node-b", "10.0.0.2", "sha256:cpu1", "6.6.70", "sa5"),
+				mkNode("node-c", "10.0.0.3", "sha256:cpu1", "6.6.70", "sa6"),
+			},
+			wantScope: "node-b", wantScoped: true, repeat: true,
+		},
+		{
+			name: "deleted_origin_different_machine_type_or_cpu_rejected",
+			nodes: node.NodeList{
+				mkNode("node-b", "10.0.0.2", "sha256:cpu1", "6.6.70", "sa6"),
+				mkNode("node-c", "10.0.0.3", "sha256:cpu-other", "6.6.70", "sa5"),
+			},
+			wantErr: "has no healthy host-compatible nodes",
+		},
+		{
+			name: "source_unbound_stays_compatible_while_other_unbound_rejected",
+			nodes: node.NodeList{
+				mkNode("node-a", "10.0.0.1", "sha256:cpu1", "6.6.69", ""),
+				mkNode("node-b", "10.0.0.2", "sha256:cpu1", "6.6.69", ""),
+			},
+			wantScope: "node-a", wantScoped: true,
+		},
+		{
+			name:       "replica_listing_db_error_propagates",
+			replicaErr: errors.New("replica db down"),
+			wantErr:    "replica db down",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			invalidateTemplateCaches(def.TemplateID)
+			t.Cleanup(func() { invalidateTemplateCaches(def.TemplateID) })
+			var defCalls, replicaCalls int
+			patches := gomonkey.NewPatches()
+			defer patches.Reset()
+			patches.ApplyFunc(GetDefinition, func(context.Context, string) (*models.TemplateDefinition, error) {
+				defCalls++
+				return def, nil
+			})
+			patches.ApplyFunc(ListReplicas, func(context.Context, string) ([]models.TemplateReplica, error) {
+				replicaCalls++
+				if tc.replicaErr != nil {
+					return nil, tc.replicaErr
+				}
+				return []models.TemplateReplica{replica}, nil
+			})
+			patches.ApplyFunc(localcache.GetHealthyNodesByInstanceType, func(int, string) node.NodeList {
+				return tc.nodes
+			})
+			check := func() ([]string, bool, error) {
+				return ResolveSharedCommittedTemplateScope(context.Background(), def.TemplateID, def.InstanceType, nil)
+			}
+			scope, scoped, err := check()
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) || scoped {
+					t.Fatalf("got scope=%v scoped=%v err=%v, want error containing %q", scope, scoped, err, tc.wantErr)
+				}
+			} else {
+				if err != nil || scoped != tc.wantScoped || strings.Join(scope, ",") != tc.wantScope {
+					t.Fatalf("got scope=%v scoped=%v err=%v, want scope=[%s] scoped=%v", scope, scoped, err, tc.wantScope, tc.wantScoped)
+				}
+			}
+			if tc.repeat {
+				scope, scoped, err = check()
+				if err != nil || !scoped || strings.Join(scope, ",") != tc.wantScope {
+					t.Fatalf("cached call got scope=%v scoped=%v err=%v", scope, scoped, err)
+				}
+			}
+			if defCalls != 1 || replicaCalls != 1 {
+				t.Fatalf("DB calls = def %d replica %d, want 1 each", defCalls, replicaCalls)
+			}
+		})
 	}
 }
