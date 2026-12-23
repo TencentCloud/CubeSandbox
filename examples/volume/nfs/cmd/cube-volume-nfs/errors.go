@@ -3,20 +3,16 @@
 
 package main
 
-import "errors"
+import (
+	"errors"
 
-type invalidArgumentError struct {
-	message string
-	cause   error
-}
-
-func (e *invalidArgumentError) Error() string { return e.message }
-func (e *invalidArgumentError) Unwrap() error { return e.cause }
+	"github.com/tencentcloud/CubeSandbox/examples/volume/nfs/internal/driver"
+)
 
 func errorResult(op string, err error) result {
-	var invalid *invalidArgumentError
+	var invalid *driver.InvalidArgumentError
 	if errors.As(err, &invalid) {
-		return result{Error: invalid.message, ErrorKind: "invalid_argument"}
+		return result{Error: invalid.Error(), ErrorKind: "invalid_argument"}
 	}
 	// Internal paths and helper output belong in stderr, not in API responses.
 	switch op {

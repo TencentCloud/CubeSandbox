@@ -48,6 +48,52 @@ NFSv4 只要求 Worker 能访问服务器的 2049 端口，NFSv3 所需的 `moun
 
 NFSv4 的文件归属通过字符串 principal 经各 Worker 的 `rpc.idmapd` 解析：idmapd 配置错误会表现为挂载内文件归属为 `nobody`，并破坏非特权沙箱的访问；注册卷之前应先在每个 Worker 上验证 uid 解析正常。NFSv4 服务器重启后，客户端 I/O 会在服务器宽限期内阻塞（挂载本身仍有效），请据此安排恢复时间。
 
+### RPC 模式
+
+同一个二进制也支持 rpc 插件协议：`cube-volume-nfs serve` 启动长驻 gRPC daemon，基于共享的驱动核心同时实现 `VolumeControllerService`（Create/Destroy，CubeMaster 调用）与 `VolumePluginService`（Attach/Detach，Cubelet 调用），因此两种入口的语义完全一致——认领、版本固定、挂载校验、附件元数据记录。同一驱动名二选一注册即可；也可以用不同的名字把 binary 和 rpc 两种入口并存注册。
+
+daemon 监听 `CUBE_NFS_LISTEN`（完整的 `unix://` 或 `tcp://` 地址，或 `host:port`）或 `CUBE_NFS_SOCKET`（纯 socket 路径），默认 `/run/cube-volume-nfs.sock`；该值必须与两端配置的 `socket_path` 一致。`CUBE_NFS_CONTROL_ROOT`（控制面 daemon）与 `CUBE_NFS_EXPORT` / `CUBE_NFS_VERSION`（计算节点 daemon）从 daemon 的环境变量读取，并在其生命周期内固定；变更后需重启服务。
+
+```yaml
+volume_plugins:
+  - name: nfs
+    type: rpc
+    socket_path: /run/cube-volume-nfs.sock
+```
+
+```toml
+[[plugins."io.cubelet.internal.v1.storage".volume_plugins]]
+  name = "nfs"
+  type = "rpc"
+  socket_path = "/run/cube-volume-nfs.sock"
+```
+
+框架按需懒连接 socket，但不托管 daemon 进程；请用 systemd 单元或 DaemonSet 以失败重启方式运行。调用方错误以 gRPC `codes.InvalidArgument` 保留公开安全消息，上下文取消保留原状态，其余失败一律返回脱敏的通用内部错误、完整细节写入 daemon 的 stderr 日志——与 binary 入口的隐私纪律一致。超时由调用方约束；20 秒 Hook 预算仍为 binary 入口专属。
+
+目前框架侧仍有一处分类差异：CubeMaster 的 rpc 驱动尚未把 `codes.InvalidArgument` 转换为其参数错误类型，在该映射落地之前，本入口的调用方错误在 CubeAPI 层表现为通用 500（`130593`），而不是 binary 入口经 `error_kind: invalid_argument` 得到的 400（`130400`）。插件侧的映射已就绪，补齐该缺口属于 CubeMaster rpc 驱动的改动。
+
+> **挂载命名空间注意**：rpc daemon 在自身的挂载命名空间里执行内核 NFS 挂载，而 Cubelet 始终运行在独立的挂载命名空间中（宿主共享树的 slave）。因此 daemon 必须运行在宿主挂载命名空间——其挂载经单向传播进入 Cubelet 的 rslave 命名空间——或直接加入 Cubelet 的命名空间（见 [Volume 插件指南](../../../docs/zh/guide/volume-plugin.md) 对 rpc 插件的说明）。该传播要求宿主 `/` 为 shared 挂载（systemd 发行版默认如此），daemon 的服务单元若被赋予私有挂载命名空间（如设置 `PrivateMounts=yes`）即失效；容器化 Cubelet 部署同样需要 daemon 与 Cubelet 共享命名空间或显式传播。binary 入口由 Cubelet 直接 fork 进其自身命名空间，不受此约束。
+
+一个同时覆盖控制面与计算节点的 systemd 单元（纯控制面节点只需 `CUBE_NFS_CONTROL_ROOT`；纯计算节点只需 `CUBE_NFS_EXPORT` 和 `CUBE_NFS_VERSION`）：
+
+```ini
+[Unit]
+Description=CubeSandbox NFS volume plugin (rpc)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/cube-plugins/cube-volume-nfs serve
+Environment=CUBE_NFS_CONTROL_ROOT=/mnt/nfs-volumes
+Environment=CUBE_NFS_EXPORT=nfs.example:/exports/volumes
+Environment=CUBE_NFS_VERSION=4.1
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
 ## 注册与挂载
 
 必须显式指定卷名，并与预建目录名一致。卷名由 1 到 128 个 ASCII 字母、数字、下划线或连字符组成。省略名称时 CubeMaster 会生成 UUID，但对应目录尚未预建，注册将失败。注册前请在 NFS 服务器上创建 `data` 目录，并设置所需文件系统权限。以下示例使用 `/exports/volumes/session-1/data`，注册名为 `session-1`。

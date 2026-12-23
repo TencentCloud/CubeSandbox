@@ -185,6 +185,7 @@ while IFS= read -r file || [[ -n "${file}" ]]; do
 		add_component "cubelet"
 		add_component "volume-cos-rpc"
 		add_component "volume-juicefs"
+		add_component "volume-nfs"
 		;;
 	pkgs/sandboxrestart/*)
 		add_component "sandboxrestart"
