@@ -111,7 +111,7 @@ PY"""
 def tcp_probe_command(
     host: str = TCP_TARGET_IP,
     port: int = TCP_TARGET_PORT,
-    timeout: int = 5,
+    timeout: float = 5,
 ) -> str:
     return (
         "python3 - <<'PY'\n"
