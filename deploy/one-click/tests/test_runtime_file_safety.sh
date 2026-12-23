@@ -1353,6 +1353,13 @@ EOF
   assert_contains "${cubelet_config}" 'sync_timeout_ms'
   assert_contains "${ONE_CLICK_DIR}/../../Cubelet/config/config.toml" 'sync_timeout_ms = 300000'
   assert_contains "${ONE_CLICK_DIR}/../../Cubelet/config/config.toml" 'command_timeout_ms = 30000'
+  assert_contains "${env_example}" 'CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL=60'
+  assert_contains "${install_sh}" 'CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL="${CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL:-60}"'
+  assert_contains "${install_sh}" 'upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL"'
+  assert_contains "${cubelet_start}" 'CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL'
+  assert_contains "${ONE_CLICK_DIR}/scripts/cubestor/mount.sh" 'CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL'
+  assert_contains "${cubelet_config}" 'memory_device_idle_ttl'
+  assert_contains "${ONE_CLICK_DIR}/../../Cubelet/config/config.toml" 'memory_device_idle_ttl = 60'
   # The helper ships with scripts/common, which the bundle already copies; a
   # dedicated copy step would drift from that single source.
   assert_contains "${bundle}" 'copy_dir_contents "${SCRIPT_DIR}/scripts/common" "${PACKAGE_ROOT}/scripts/common"'

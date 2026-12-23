@@ -40,7 +40,8 @@ write_cubelet_cubestor_config \
   "${CUBE_CUBESTOR_CONFIG_PATH:-${TOOLBOX_ROOT}/Cubelet/config/cubestor.conf}" \
   "${CUBE_CUBESTOR_COMMAND_TIMEOUT_MS:-}" \
   "${CUBE_CUBESTOR_SYNC_TIMEOUT_MS:-}" \
-  "${CUBE_CUBESTOR_VERIFY_CRC:-false}"
+  "${CUBE_CUBESTOR_VERIFY_CRC:-false}" \
+  "${CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL:-}"
 mkdir -p \
   "${TOOLBOX_ROOT}/cube-vs/network" \
   "${TOOLBOX_ROOT}/cube-snapshot" \

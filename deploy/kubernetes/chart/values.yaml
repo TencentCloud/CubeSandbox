@@ -1425,6 +1425,9 @@ cubeCubestor:
     # Cubelet cubestorcli timeouts (milliseconds).
     commandTimeoutMs: 30000
     syncTimeoutMs: 300000
+    # Idle TTL (seconds) for Cubelet's pinned Cubestor memory device and cache
+    # fd before detaching so cubestord can reclaim its local file (0 uses 60).
+    memoryDeviceIdleTTL: 60
   metadata:
     # Empty deploys a dedicated Redis StatefulSet for Cubestor's JuiceFS volume.
     # It never shares Cube's application Redis or cubeJuiceFS's Redis.

@@ -139,6 +139,8 @@
               value: {{ ((.Values.cubeCubestor.daemon).syncTimeoutMs) | default 300000 | quote }}
             - name: CUBE_CUBESTOR_VERIFY_CRC
               value: {{ ternary "true" "false" (((.Values.cubeCubestor.daemon).verifyCrc) | default false) | quote }}
+            - name: CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL
+              value: {{ include "cube.cubestorMemoryDeviceIdleTTL" . | quote }}
             {{- end }}
           ports:
             - name: cubelet-grpc

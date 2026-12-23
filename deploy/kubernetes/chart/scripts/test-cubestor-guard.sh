@@ -537,6 +537,83 @@ expect_fail cs-reclaim-out-of-range "must be <= 2" \
   --set cubeCubestor.enabled=true \
   --set cubeCubestor.daemon.reclaim=3
 
+# Cubelet pinned memory-device idle TTL (seconds) is passed to cube-node and validated.
+awk '/name: CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL/{getline; if ($0 ~ /value: "60"/) found=1} END{exit !found}' "$TMP_DIR/on.yaml" \
+  || { echo "default enabled render must set CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL=60 on cube-node" >&2; exit 1; }
+if grep -q 'name: CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL' "$TMP_DIR/off.yaml"; then
+  echo "cubeCubestor.enabled=false must not set CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL" >&2
+  exit 1
+fi
+helm template cs-on "$CHART_DIR" $COMMON_SETS \
+  --set cubeCubestor.enabled=true \
+  --set cubeCubestor.daemon.memoryDeviceIdleTTL=300 > "$TMP_DIR/mem-ttl.yaml"
+awk '/name: CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL/{getline; if ($0 ~ /value: "300"/) found=1} END{exit !found}' "$TMP_DIR/mem-ttl.yaml" \
+  || { echo "custom cubeCubestor.daemon.memoryDeviceIdleTTL must update CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL" >&2; exit 1; }
+mem_ttl_cubestor_tpl=$(sed -n '/^  template-cube-cubestor.yaml: |/,/^  template-cube-node.yaml: |/p' "$TMP_DIR/mem-ttl.yaml")
+[ "$nvme_tpl_base" = "$mem_ttl_cubestor_tpl" ] \
+  || { echo "changing Cubelet-only memoryDeviceIdleTTL must not churn cube-cubestor template" >&2; exit 1; }
+helm template cs-mem-ttl-zero "$CHART_DIR" $COMMON_SETS \
+  --set cubeCubestor.enabled=true \
+  --set cubeCubestor.daemon.memoryDeviceIdleTTL=0 > "$TMP_DIR/mem-ttl-zero.yaml"
+awk '/name: CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL/{getline; if ($0 ~ /value: "0"/) found=1} END{exit !found}' "$TMP_DIR/mem-ttl-zero.yaml" \
+  || { echo "memoryDeviceIdleTTL=0 must be emitted explicitly" >&2; exit 1; }
+helm template cs-mem-ttl-large "$CHART_DIR" $COMMON_SETS \
+  --set cubeCubestor.enabled=true \
+  --set cubeCubestor.daemon.memoryDeviceIdleTTL=1000000 > "$TMP_DIR/mem-ttl-large.yaml"
+awk '/name: CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL/{getline; if ($0 ~ /value: "1000000"/) found=1} END{exit !found}' "$TMP_DIR/mem-ttl-large.yaml" \
+  || { echo "large memoryDeviceIdleTTL must render as plain integer, not scientific notation" >&2; exit 1; }
+helm template cs-mem-ttl-leading-zero "$CHART_DIR" $COMMON_SETS \
+  --set cubeCubestor.enabled=true \
+  --set-string cubeCubestor.daemon.memoryDeviceIdleTTL=0000000060 > "$TMP_DIR/mem-ttl-leading-zero.yaml"
+awk '/name: CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL/{getline; if ($0 ~ /value: "60"/) found=1} END{exit !found}' "$TMP_DIR/mem-ttl-leading-zero.yaml" \
+  || { echo "leading-zero memoryDeviceIdleTTL must be normalized to base-10 integer" >&2; exit 1; }
+helm template cs-mem-ttl-max "$CHART_DIR" $COMMON_SETS \
+  --set cubeCubestor.enabled=true \
+  --set cubeCubestor.daemon.memoryDeviceIdleTTL=4294967295 > "$TMP_DIR/mem-ttl-max.yaml"
+awk '/name: CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL/{getline; if ($0 ~ /value: "4294967295"/) found=1} END{exit !found}' "$TMP_DIR/mem-ttl-max.yaml" \
+  || { echo "max uint32 memoryDeviceIdleTTL must render as 4294967295" >&2; exit 1; }
+helm template cs-mem-ttl-max-lz "$CHART_DIR" $COMMON_SETS \
+  --set cubeCubestor.enabled=true \
+  --set-string cubeCubestor.daemon.memoryDeviceIdleTTL=04294967295 > "$TMP_DIR/mem-ttl-max-lz.yaml"
+awk '/name: CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL/{getline; if ($0 ~ /value: "4294967295"/) found=1} END{exit !found}' "$TMP_DIR/mem-ttl-max-lz.yaml" \
+  || { echo "leading-zero max uint32 memoryDeviceIdleTTL must normalize to 4294967295" >&2; exit 1; }
+cat > "$TMP_DIR/mem-ttl-quoted-ok.yaml" <<'EOF'
+cubeCubestor:
+  enabled: true
+  daemon:
+    memoryDeviceIdleTTL: "0000000060"
+EOF
+helm template cs-mem-ttl-quoted-ok "$CHART_DIR" $COMMON_SETS \
+  -f "$TMP_DIR/mem-ttl-quoted-ok.yaml" > "$TMP_DIR/mem-ttl-quoted-ok-out.yaml"
+awk '/name: CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL/{getline; if ($0 ~ /value: "60"/) found=1} END{exit !found}' "$TMP_DIR/mem-ttl-quoted-ok-out.yaml" \
+  || { echo "quoted values-file memoryDeviceIdleTTL must normalize to 60" >&2; exit 1; }
+cat > "$TMP_DIR/mem-ttl-quoted-overflow.yaml" <<'EOF'
+cubeCubestor:
+  enabled: true
+  daemon:
+    memoryDeviceIdleTTL: "04294967296"
+EOF
+expect_fail cs-mem-ttl-quoted-overflow "must be <= 4294967295" \
+  -f "$TMP_DIR/mem-ttl-quoted-overflow.yaml"
+expect_fail cs-mem-ttl-non-numeric "must be a non-negative integer" \
+  --set cubeCubestor.enabled=true \
+  --set-string cubeCubestor.daemon.memoryDeviceIdleTTL=abc
+expect_fail cs-mem-ttl-negative "must be a non-negative integer" \
+  --set cubeCubestor.enabled=true \
+  --set cubeCubestor.daemon.memoryDeviceIdleTTL=-1
+expect_fail cs-mem-ttl-overflow "must be <= 4294967295" \
+  --set cubeCubestor.enabled=true \
+  --set cubeCubestor.daemon.memoryDeviceIdleTTL=4294967296
+expect_fail cs-mem-ttl-overflow-lz "must be <= 4294967295" \
+  --set cubeCubestor.enabled=true \
+  --set-string cubeCubestor.daemon.memoryDeviceIdleTTL=04294967296
+expect_fail cs-mem-ttl-overflow-octal "must be <= 4294967295" \
+  --set cubeCubestor.enabled=true \
+  --set-string cubeCubestor.daemon.memoryDeviceIdleTTL=05000000000
+expect_fail cs-mem-ttl-overflow-huge "must be <= 4294967295" \
+  --set cubeCubestor.enabled=true \
+  --set-string cubeCubestor.daemon.memoryDeviceIdleTTL=999999999999999999999999999
+
 # Default cubestord logs to stderr (no log-file); explicit logDir enables file logging.
 if grep -q 'log-file =' "$TMP_DIR/on.yaml"; then
   echo "default cubestor.conf must omit log-file so cubestord logs to stderr" >&2

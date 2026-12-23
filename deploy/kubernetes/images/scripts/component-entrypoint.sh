@@ -798,6 +798,8 @@ patch_cow_cubestor_opt_in() {
   local cmd_timeout_ms="${7:-}"
   local sync_timeout_ms="${8:-}"
   local verify_crc="${9:-}"
+  local mem_idle_ttl_raw="${10:-}"
+  local mem_idle_ttl=""
   local header='[plugins."io.cubelet.internal.v1.storage".cow.cubestor]'
   local tmp
 
@@ -815,6 +817,16 @@ patch_cow_cubestor_opt_in() {
   if [[ -n "${verify_crc}" && "${verify_crc}" != "true" && "${verify_crc}" != "false" ]]; then
     fail "CUBE_CUBESTOR_VERIFY_CRC must be true or false (got '${verify_crc}')"
   fi
+  if [[ -n "${mem_idle_ttl_raw}" ]]; then
+    if [[ ! "${mem_idle_ttl_raw}" =~ ^[0-9]+$ ]]; then
+      fail "CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL must be a non-negative integer (got '${mem_idle_ttl_raw}')"
+    fi
+    mem_idle_ttl="${mem_idle_ttl_raw#"${mem_idle_ttl_raw%%[!0]*}"}"
+    mem_idle_ttl="${mem_idle_ttl:-0}"
+    if (( ${#mem_idle_ttl} > 10 || 10#${mem_idle_ttl} > 4294967295 )); then
+      fail "CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL must be <= 4294967295 (got '${mem_idle_ttl_raw}')"
+    fi
+  fi
 
   tmp="$(mktemp "${cfg}.XXXXXX")"
   awk \
@@ -826,7 +838,8 @@ patch_cow_cubestor_opt_in() {
     -v shared_dir="${shared_dir}" \
     -v cmd_timeout_ms="${cmd_timeout_ms}" \
     -v sync_timeout_ms="${sync_timeout_ms}" \
-    -v verify_crc="${verify_crc}" '
+    -v verify_crc="${verify_crc}" \
+    -v mem_idle_ttl="${mem_idle_ttl}" '
     function is_table(line, name,    t) {
       t = line
       sub(/^[[:space:]]+/, "", t)
@@ -843,6 +856,7 @@ patch_cow_cubestor_opt_in() {
       if (cmd_timeout_ms != "" && !found_cmd_timeout) print "    command_timeout_ms = " cmd_timeout_ms
       if (sync_timeout_ms != "" && !found_sync_timeout) print "    sync_timeout_ms = " sync_timeout_ms
       if (verify_crc != "" && !found_verify_crc) print "    verify_crc = " verify_crc
+      if (mem_idle_ttl != "" && !found_mem_idle_ttl) print "    memory_device_idle_ttl = " mem_idle_ttl
       in_cs = 0
     }
     is_table($0, header) {
@@ -850,7 +864,7 @@ patch_cow_cubestor_opt_in() {
       in_cs = 1
       seen_header++
       found_enable = found_config = found_cli = found_socket = found_local = found_shared = 0
-      found_cmd_timeout = found_sync_timeout = found_verify_crc = 0
+      found_cmd_timeout = found_sync_timeout = found_verify_crc = found_mem_idle_ttl = 0
       print
       next
     }
@@ -884,6 +898,9 @@ patch_cow_cubestor_opt_in() {
     in_cs && verify_crc != "" && /^[[:space:]]*verify_crc[[:space:]]*=/ {
       print "    verify_crc = " verify_crc; found_verify_crc = 1; next
     }
+    in_cs && mem_idle_ttl != "" && /^[[:space:]]*memory_device_idle_ttl[[:space:]]*=/ {
+      print "    memory_device_idle_ttl = " mem_idle_ttl; found_mem_idle_ttl = 1; next
+    }
     { print }
     END {
       flush_cubestor()
@@ -899,6 +916,7 @@ patch_cow_cubestor_opt_in() {
         if (cmd_timeout_ms != "") print "    command_timeout_ms = " cmd_timeout_ms
         if (sync_timeout_ms != "") print "    sync_timeout_ms = " sync_timeout_ms
         if (verify_crc != "") print "    verify_crc = " verify_crc
+        if (mem_idle_ttl != "") print "    memory_device_idle_ttl = " mem_idle_ttl
       }
     }
   ' "${cfg}" > "${tmp}"
@@ -1408,7 +1426,8 @@ run_cubelet() {
       "${CUBE_CUBESTOR_SHARE_DIR:-/data/cubelet/storage/cubestor/share}" \
       "${CUBE_CUBESTOR_COMMAND_TIMEOUT_MS:-}" \
       "${CUBE_CUBESTOR_SYNC_TIMEOUT_MS:-}" \
-      "${CUBE_CUBESTOR_VERIFY_CRC:-}"
+      "${CUBE_CUBESTOR_VERIFY_CRC:-}" \
+      "${CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL:-}"
   fi
   if [[ -n "${CUBE_TAP_INIT_NUM:-}" ]]; then
     [[ "${CUBE_TAP_INIT_NUM}" =~ ^[0-9]+$ ]] || fail "CUBE_TAP_INIT_NUM must be a non-negative integer"

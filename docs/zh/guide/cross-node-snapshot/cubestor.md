@@ -260,6 +260,7 @@ cubeCubestor:
 - **本地盘配额**：默认 `cubeCubestor.localQuota: "1024G"`，要求宿主机 `/data/cubelet` 所在 XFS 文件系统以 `prjquota` 挂载（未挂载时自动跳过配额并打印告警，不影响启动；设为 `"0"` 可显式关闭）。
 - **文件描述符上限**：`cubestord` 与同 Pod 的 JuiceFS 客户端继承容器运行时的 `RLIMIT_NOFILE`。高密度节点请将 containerd / kubelet 默认 nofile 设为不少于 `524288`，避免打开大量 overlay 时报 `EMFILE`。
 - **前端与端口**：生产保持默认 `cubeCubestor.frontend.type: nvme`，或选用 `ublk`（基于 Linux `ublk_drv` + `io_uring` 与 `USER_RECOVERY`；注意 `ublk` 模式下 `cubestord` 需要 `privileged`/`SYS_ADMIN` 与宿主机 `/dev` 挂载）；`nbd` 不会在重启后自动重连。
+- **内存设备空闲缓存 TTL**：默认 `cubeCubestor.daemon.memoryDeviceIdleTTL: 60`（秒，`0` 等价于 `60`），控制无沙箱引用后 Cubelet 保留 Cubestor 内存块设备及只读 fd 的时长；同一热点快照存在超过 60 秒的间歇性重复恢复且节点资源充裕时，可适当调大以提高页缓存复用概率、减少重复挂载与冷读（详见下文[其他配置参数](#其他配置参数)）。
 - **修改内置 Redis 密码**：变更 `cubeCubestor.metadata.password` 会立即滚动专用 Redis，请在维护窗口排空计算节点后操作。
 - **首次格式化 Job 失败**：凭据或桶地址填错时，修正配置后删除失败的 Job 再重新执行 `helm upgrade`：
   ```bash
@@ -356,6 +357,12 @@ sudo mount -t xfs -o prjquota /dev/sdb1 /data
 | `CUBE_CUBESTOR_MAX_OPEN_FILES` | 不设置（沿用 `524288`） | `cubestord` 及其 JuiceFS 子进程的 fd soft limit，可设到内核上限 |
 | `CUBE_CUBESTOR_COMMAND_TIMEOUT_MS` | `30000`（30秒） | Cubelet 调用 `cubestorcli` 的超时（元数据类命令）|
 | `CUBE_CUBESTOR_SYNC_TIMEOUT_MS` | `300000`（5分钟） | 数据上传到共享层的超时时间 |
+| `CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL` | `60`（60秒） | 内存快照设备在无沙箱引用后的空闲保留时间（秒，`0` 表示使用默认值 `60`） |
+
+> 关于 `CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL`（Kubernetes 对应 `cubeCubestor.daemon.memoryDeviceIdleTTL`）：
+>
+> - **作用**：基于 Cubestor 的内存快照在恢复/回滚时以块设备形式挂载。最后一个沙箱释放后，Cubelet 不会立即关闭设备，而是持有一个只读 fd（pin fd），避免因关闭最后一个句柄而立即丢弃设备页缓存；在超过该空闲时长仍无新沙箱复用时，才关闭 fd 并执行 `detach`，以便 `cubestord` 回收其本地文件。
+> - **何时适合调大**：如果同一热点模板/快照的恢复或回滚间隔经常超过 60 秒（例如几分钟触发一次的批任务或 Agent 会话），可在节点资源充足时适当调大（如 `300`～`1800`），以提高仍驻留内存的页缓存复用概率，减少重复 `attach` 和冷读（注：宿主机存在内存压力时，内核仍可能回收缓存页）。较长的 TTL 会延后本地文件回收，并让空闲设备更久地占用文件描述符和设备槽位；若节点模板种类多、本地盘空间紧张或 NBD 设备余量有限，建议保持默认或适当调小，调整时同步观察恢复延迟、本地磁盘余量、打开的 fd 数量与可用设备数。
 
 > cubestor 提供了三种前端模式：`nvme`、`nbd` 与 `ublk`。
 >
