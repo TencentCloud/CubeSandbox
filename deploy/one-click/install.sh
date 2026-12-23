@@ -1468,6 +1468,40 @@ See: https://cubesandbox.com/guide/pvm-deploy.html"
   esac
 }
 
+check_lsm_preflight() {
+  local skip="${ONE_CLICK_SKIP_LSM_CHECK:-0}"
+  validate_bool_01 "${skip}" "ONE_CLICK_SKIP_LSM_CHECK"
+  if [[ "${skip}" == "1" ]]; then
+    return 0
+  fi
+
+  local selinux_path="${ONE_CLICK_SELINUX_ENFORCE_PATH:-/sys/fs/selinux/enforce}"
+  local apparmor_path="${ONE_CLICK_APPARMOR_ENABLED_PATH:-/sys/module/apparmor/parameters/enabled}"
+  local enforce="" enabled=""
+
+  if [[ -r "${selinux_path}" ]]; then
+    read -r enforce < "${selinux_path}" 2>/dev/null || true
+  fi
+  if [[ -r "${apparmor_path}" ]]; then
+    read -r enabled < "${apparmor_path}" 2>/dev/null || true
+  fi
+
+  if [[ "${enforce}" == "1" ]]; then
+    warn "SELinux is in enforcing mode and may block CubeSandbox container bind-mounts or services.
+Consider switching to permissive mode on dedicated deployment hosts if compatible SELinux policies are unavailable."
+  fi
+
+  if [[ "${enabled}" == "Y" ]]; then
+    warn "AppArmor is enabled on this host and may block JuiceFS FUSE mounts.
+Review your Docker AppArmor policy before deploying CubeSandbox."
+  fi
+
+  if [[ "${enforce}" == "1" || "${enabled}" == "Y" ]]; then
+    warn "Disabling host-wide security enforcement reduces system protection. If you have configured compatible policies, you can keep these security modules enabled."
+    die "Host LSM preflight check failed. Switch SELinux to permissive mode / disable AppArmor, or set ONE_CLICK_SKIP_LSM_CHECK=1 (in .env or the environment) to skip this check."
+  fi
+}
+
 check_cubelet_fs_preflight() {
   local cubelet_dir="/data/cubelet"
 
@@ -2147,6 +2181,7 @@ mask_external_dep_services() {
 # to ensure we fail fast before installing or modifying any local system packages.
 check_hardware_preflight
 check_pvm_consistency_preflight
+check_lsm_preflight
 check_cubelet_fs_preflight
 check_cgroup_cpu_preflight
 check_bpf_fs_preflight
