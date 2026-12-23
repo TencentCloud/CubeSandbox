@@ -609,11 +609,21 @@ func GetDB() *gorm.DB {
 	return store.db
 }
 
+// NormalizeRequest validates req and returns a normalized deep copy of it
+// along with the resolved template ID. The caller owns the returned request;
+// its embedded *Request is always materialized, as it was under the JSON clone
+// this used to run.
 func NormalizeRequest(req *sandboxtypes.CreateCubeSandboxReq) (*sandboxtypes.CreateCubeSandboxReq, string, error) {
 	if req == nil {
 		return nil, "", errors.New("request is nil")
 	}
 	cloned := req.DeepCopy()
+	// DeepCopy preserves a nil embedded Request, but the promoted RequestID
+	// access panics on one. UnmarshalJSON in the JSON clone this replaced
+	// always materialized it, so keep that part of the contract here.
+	if cloned.Request == nil {
+		cloned.Request = &sandboxtypes.Request{}
+	}
 	if cloned.Annotations == nil {
 		cloned.Annotations = make(map[string]string)
 	}

@@ -18,8 +18,8 @@ import (
 // clones a template request on every cache hit, i.e. on every sandbox create,
 // and the previous implementation round-tripped the whole request through
 // encoding/json. That is a full serialize plus parse per request for a copy
-// that never leaves the process; the CPU profile in the PR shows it at ~5.5%
-// of create time on a 384-core master.
+// that never leaves the process; a CPU profile attributed 5.46% of CubeMaster
+// CPU to this clone on a 384-core master at 100 concurrent creates.
 //
 // The copy must be deep, not just a struct assignment: callers mutate the
 // result (annotations, container spec, volumes) while the original stays in
