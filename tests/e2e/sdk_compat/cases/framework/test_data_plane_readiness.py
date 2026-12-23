@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import errno
 import inspect
+import socket
 import subprocess
 from contextlib import contextmanager
 from dataclasses import replace
@@ -280,6 +281,17 @@ def test_verified_port_target_skips_icmp_preflight_when_host_drops_icmp(
 
     assert result == ("10.0.0.5", 45678, False)
     assert not any("SOCK_RAW" in cmd for cmd in commands_seen)
+
+
+def test_tcp_accept_server_drains_connections_and_stops() -> None:
+    host = "127.0.0.1"
+    with test_port_scoped_allow._tcp_accept_server(host) as port:
+        for _ in range(256):
+            with socket.create_connection((host, port), timeout=1):
+                pass
+
+    with pytest.raises(OSError), socket.create_connection((host, port), timeout=0.1):
+        pass
 
 
 def test_port_scoped_gate_skips_missing_capability_and_template() -> None:

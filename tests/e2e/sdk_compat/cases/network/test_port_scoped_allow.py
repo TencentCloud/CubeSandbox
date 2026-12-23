@@ -13,6 +13,8 @@ from __future__ import annotations
 import errno
 import os
 import socket
+import socketserver
+import threading
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 
@@ -171,6 +173,31 @@ def _assert_udp(sb, config, host, port, *, reachable: bool):
 _PORT_PAIR_BIND_ATTEMPTS = 16
 
 
+@contextmanager
+def _tcp_accept_server(host: str):
+    """Run a TCP listener that drains successful readiness connections."""
+
+    class CloseConnection(socketserver.BaseRequestHandler):
+        def handle(self):
+            pass
+
+    class AcceptServer(socketserver.TCPServer):
+        request_queue_size = 64
+
+    with AcceptServer((host, 0), CloseConnection) as server:
+        thread = threading.Thread(
+            target=server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
+        )
+        thread.start()
+        try:
+            yield server.server_address[1]
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
+
+
 @pytest.fixture(scope="module")
 def port_target():
     """Use a known-live TCP/UDP pair independent of sandbox network policy."""
@@ -178,8 +205,7 @@ def port_target():
     last_err: OSError | None = None
     for _ in range(_PORT_PAIR_BIND_ATTEMPTS):
         with ExitStack() as stack:
-            tcp = stack.enter_context(socket.create_server((host, 0)))
-            port = tcp.getsockname()[1]
+            port = stack.enter_context(_tcp_accept_server(host))
             try:
                 stack.enter_context(udp_echo_server(host, port, "egress"))
             except OSError as exc:
@@ -313,8 +339,7 @@ def test_ip_tcp_port_entry_opens_only_that_port(
     host, port, icmp_available = verified_port_target
     config = sdk_e2e_config
     icmp = _icmp_echo_probe_command(host, config.network_probe_timeout)
-    with socket.create_server((host, 0)) as other:
-        other_port = other.getsockname()[1]
+    with _tcp_accept_server(host) as other_port:
         with socket.create_connection((host, other_port), timeout=2):
             pass
         # The /32 form names the same single address as the bare IP.
