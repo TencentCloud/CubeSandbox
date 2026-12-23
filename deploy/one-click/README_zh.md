@@ -719,6 +719,8 @@ sudo yum install -y e2fsprogs util-linux
 - `cube-snapshot/spec.json` 在当前 one-click 首版中不是强制产物；缺失时相关插件会退化为告警，而不是阻塞基础启动。
 - 默认的 `NetworkManager + dnsmasq` 回退路径依赖 NetworkManager 拉起 `dnsmasq` 子进程。在 NetworkManager 会初始化插件但从不真正拉起它的目标机上（例如通过 `ifcfg` + `assume` 管理的 bond 网卡），可设置 `CUBE_PROXY_DNSMASQ_MODE=standalone`，让 DNS 脚本自己拉起并管理 `dnsmasq`。standalone 模式不需要可重启的 `NetworkManager`，但在完全没有任何解析器管理器的目标机上，你必须确保之后没有其它组件覆盖 `/etc/resolv.conf`。该模式下 `dnsmasq` 作为一个不受 systemd 托管的裸子进程运行，若之后崩溃不会自动重启；可通过 `systemctl restart cube-sandbox-dns` 恢复。
 - **不支持 snap Docker。** Ubuntu Server 安装器（Subiquity）在装系统时会将 Docker 列为 "Featured Snap" 可勾选项；勾选后或后续执行 `snap install docker` 装的都是带 AppArmor 沙箱限制的 snap 版 Docker daemon，无法访问 `/usr/local/services` 等受限路径。安装脚本会自动检测并中止，同时给出修复步骤。修复：`sudo snap remove docker`，再按 <https://docs.docker.com/engine/install/ubuntu/> 安装 docker-ce。
+- **宿主机 SELinux enforcing 模式默认会拦截安装。** `online-install.sh`、`install.sh` 和 `install-compute.sh` 检测到宿主机 SELinux 处于 `enforcing` 模式时会提前中止，避免后续容器 bind-mount 或服务因权限被拒失败。部署前请切换为 permissive 模式（执行 `sudo setenforce 0` 并将 `/etc/selinux/config` 中改为 `SELINUX=permissive`）；若已配置兼容的 SELinux 策略，可通过设置 `ONE_CLICK_SKIP_SELINUX_CHECK=1`（在 `.env` 或环境变量中）跳过该检查。
+- **宿主机 AppArmor（Ubuntu / Debian）。** 使用官方 `docker-ce` 部署时无需禁用宿主机 AppArmor。当 Docker 启用 `name=apparmor` 时，Cubestor / JuiceFS 挂载脚本会自动且仅对 JuiceFS FUSE 挂载容器追加 `--security-opt apparmor=unconfined`（绕过 `docker-default` 对 `mount(2)` 的限制），其余容器保持默认安全隔离。
 
 ## DNS 排障
 

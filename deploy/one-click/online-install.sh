@@ -76,6 +76,42 @@ check_bpf_fs_preflight() {
   fi
 }
 
+check_selinux_preflight() {
+  local skip="${ONE_CLICK_SKIP_SELINUX_CHECK:-0}"
+  case "${skip}" in
+    0|1) ;;
+    *)
+      echo "[online-install] ERROR: ONE_CLICK_SKIP_SELINUX_CHECK must be 0 or 1 (got: '${skip}')." >&2
+      exit 2
+      ;;
+  esac
+  if [[ "${skip}" == "1" ]]; then
+    echo "[online-install] ONE_CLICK_SKIP_SELINUX_CHECK=1 — skipping host SELinux preflight check." >&2
+    return 0
+  fi
+
+  local selinux_path="${ONE_CLICK_SELINUX_ENFORCE_PATH:-/sys/fs/selinux/enforce}"
+  local enforcing=0 enforce=""
+
+  if [[ -r "${selinux_path}" ]]; then
+    read -r enforce < "${selinux_path}" 2>/dev/null || true
+    [[ "${enforce}" == "1" ]] && enforcing=1
+  elif [[ -z "${ONE_CLICK_SELINUX_ENFORCE_PATH:-}" ]] && command -v getenforce >/dev/null 2>&1; then
+    [[ "$(getenforce 2>/dev/null || true)" == "Enforcing" ]] && enforcing=1
+  fi
+
+  if [[ "${enforcing}" == "1" ]]; then
+    echo "[online-install] WARNING: SELinux is in enforcing mode and may block CubeSandbox container bind-mounts or services." >&2
+    echo "[online-install] ERROR: Host SELinux preflight check failed (SELinux is enforcing)." >&2
+    echo "[online-install] Switch SELinux to permissive mode before deploying:" >&2
+    echo "[online-install]   sudo setenforce 0" >&2
+    echo "[online-install]   sudo sed -i 's/^SELINUX=enforcing/SELINUX=permissive/' /etc/selinux/config" >&2
+    echo "[online-install] Or set ONE_CLICK_SKIP_SELINUX_CHECK=1 to skip this check:" >&2
+    echo "[online-install]   curl .../online-install.sh | sudo env ONE_CLICK_SKIP_SELINUX_CHECK=1 bash" >&2
+    exit 3
+  fi
+}
+
 check_early_preflight() {
   if [[ "${SKIP_PRECHECK:-0}" == "1" ]]; then
     echo "[online-install] Skipping pre-download preflight checks." >&2
@@ -192,6 +228,9 @@ EOF
       echo "[online-install] PVM host detected (kvm_pvm loaded) and CUBE_PVM_ENABLE=1 -- proceeding with PVM guest kernel." >&2
     fi
   fi
+
+  # 5b. Host SELinux check (mirrors check_selinux_preflight in install.sh)
+  check_selinux_preflight
 
   # 6. Memory check (>= 8GB or configurable threshold)
   local mem_total_kb

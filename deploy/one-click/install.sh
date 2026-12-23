@@ -1468,37 +1468,32 @@ See: https://cubesandbox.com/guide/pvm-deploy.html"
   esac
 }
 
-check_lsm_preflight() {
-  local skip="${ONE_CLICK_SKIP_LSM_CHECK:-0}"
-  validate_bool_01 "${skip}" "ONE_CLICK_SKIP_LSM_CHECK"
+check_selinux_preflight() {
+  local skip="${ONE_CLICK_SKIP_SELINUX_CHECK:-0}"
+  validate_bool_01 "${skip}" "ONE_CLICK_SKIP_SELINUX_CHECK"
   if [[ "${skip}" == "1" ]]; then
+    log "ONE_CLICK_SKIP_SELINUX_CHECK=1 — skipping host SELinux preflight check."
     return 0
   fi
 
   local selinux_path="${ONE_CLICK_SELINUX_ENFORCE_PATH:-/sys/fs/selinux/enforce}"
-  local apparmor_path="${ONE_CLICK_APPARMOR_ENABLED_PATH:-/sys/module/apparmor/parameters/enabled}"
-  local enforce="" enabled=""
+  local enforcing=0 enforce=""
 
   if [[ -r "${selinux_path}" ]]; then
     read -r enforce < "${selinux_path}" 2>/dev/null || true
-  fi
-  if [[ -r "${apparmor_path}" ]]; then
-    read -r enabled < "${apparmor_path}" 2>/dev/null || true
+    [[ "${enforce}" == "1" ]] && enforcing=1
+  elif [[ -z "${ONE_CLICK_SELINUX_ENFORCE_PATH:-}" ]] && command -v getenforce >/dev/null 2>&1; then
+    [[ "$(getenforce 2>/dev/null || true)" == "Enforcing" ]] && enforcing=1
   fi
 
-  if [[ "${enforce}" == "1" ]]; then
+  if [[ "${enforcing}" == "1" ]]; then
     warn "SELinux is in enforcing mode and may block CubeSandbox container bind-mounts or services.
-Consider switching to permissive mode on dedicated deployment hosts if compatible SELinux policies are unavailable."
-  fi
-
-  if [[ "${enabled}" == "Y" ]]; then
-    warn "AppArmor is enabled on this host and may block JuiceFS FUSE mounts.
-Review your Docker AppArmor policy before deploying CubeSandbox."
-  fi
-
-  if [[ "${enforce}" == "1" || "${enabled}" == "Y" ]]; then
-    warn "Disabling host-wide security enforcement reduces system protection. If you have configured compatible policies, you can keep these security modules enabled."
-    die "Host LSM preflight check failed. Switch SELinux to permissive mode / disable AppArmor, or set ONE_CLICK_SKIP_LSM_CHECK=1 (in .env or the environment) to skip this check."
+Disabling or relaxing host-wide SELinux reduces system protection; if you have configured compatible SELinux policies, you can keep SELinux enforcing and skip this check."
+    die "Host SELinux preflight check failed (SELinux is enforcing).
+  Switch SELinux to permissive mode before deploying:
+    sudo setenforce 0
+    sudo sed -i 's/^SELINUX=enforcing/SELINUX=permissive/' /etc/selinux/config
+  Or set ONE_CLICK_SKIP_SELINUX_CHECK=1 (in .env or the environment) to skip this check."
   fi
 }
 
@@ -2181,7 +2176,7 @@ mask_external_dep_services() {
 # to ensure we fail fast before installing or modifying any local system packages.
 check_hardware_preflight
 check_pvm_consistency_preflight
-check_lsm_preflight
+check_selinux_preflight
 check_cubelet_fs_preflight
 check_cgroup_cpu_preflight
 check_bpf_fs_preflight
