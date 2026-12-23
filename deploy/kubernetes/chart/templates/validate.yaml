@@ -840,6 +840,7 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- end }}
 {{- end }}
 {{- end }}
+{{- $_ := include "cube.cubestorMemoryDeviceIdleTTL" . }}
 {{- $fbLowSet := and (hasKey $dm "sharedFallbackLow") (not (kindIs "invalid" $dm.sharedFallbackLow)) (ne (toString $dm.sharedFallbackLow) "") }}
 {{- $fbHighSet := and (hasKey $dm "sharedFallbackHigh") (not (kindIs "invalid" $dm.sharedFallbackHigh)) (ne (toString $dm.sharedFallbackHigh) "") }}
 {{- $recLowSet := and (hasKey $dm "reclaimLowMB") (not (kindIs "invalid" $dm.reclaimLowMB)) (ne (toString $dm.reclaimLowMB) "") }}

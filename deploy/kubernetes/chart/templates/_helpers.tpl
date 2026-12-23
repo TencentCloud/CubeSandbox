@@ -1909,6 +1909,35 @@ sync-bandwidth = {{ $dm.syncBandwidth }}
 {{- end }}
 {{- end -}}
 
+{{/* Canonical decimal string for cubeCubestor.daemon.memoryDeviceIdleTTL
+(uint32 seconds, 0..4294967295; unset/empty defaults to "60"). Validates in
+base-10 string form before any integer conversion so leading zeros (which
+Sprig's `int` parses as octal or silently turns into 0 on error/overflow)
+cannot smuggle out-of-range values past Helm into Cubelet startup. */}}
+{{- define "cube.cubestorMemoryDeviceIdleTTL" -}}
+{{- $dm := default dict ((.Values.cubeCubestor).daemon) -}}
+{{- if or (not (hasKey $dm "memoryDeviceIdleTTL")) (kindIs "invalid" $dm.memoryDeviceIdleTTL) (eq (toString $dm.memoryDeviceIdleTTL) "") -}}
+{{- "60" -}}
+{{- else -}}
+{{- $rawVal := $dm.memoryDeviceIdleTTL -}}
+{{- $valStr := toString $rawVal -}}
+{{- if kindIs "float64" $rawVal -}}
+{{- $valStr = ternary (printf "%.0f" $rawVal) (printf "%v" $rawVal) (eq (float64 ($rawVal | int64)) $rawVal) -}}
+{{- end -}}
+{{- if not (regexMatch "^[0-9]+$" $valStr) -}}
+{{- fail (printf "cubeCubestor.daemon.memoryDeviceIdleTTL must be a non-negative integer (got %q)" (toString $rawVal)) -}}
+{{- end -}}
+{{- $norm := regexReplaceAll "^0+" $valStr "" -}}
+{{- if eq $norm "" -}}
+{{- $norm = "0" -}}
+{{- end -}}
+{{- if or (gt (len $norm) 10) (and (eq (len $norm) 10) (gt $norm "4294967295")) -}}
+{{- fail (printf "cubeCubestor.daemon.memoryDeviceIdleTTL must be <= 4294967295 (got %q)" (toString $rawVal)) -}}
+{{- end -}}
+{{- $norm -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "cube.cubestorConfigHash" -}}
 {{- $meta := default dict ((.Values.cubeCubestor).metadata) -}}
 {{- $storage := default dict ((.Values.cubeCubestor).storage) -}}

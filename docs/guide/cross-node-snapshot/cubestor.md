@@ -259,6 +259,7 @@ cubeCubestor:
 - **Local disk quota**: `cubeCubestor.localQuota` defaults to `"1024G"` and requires `/data/cubelet` to be mounted with XFS `prjquota` (skipped with a warning if absent; set `"0"` to disable).
 - **Open-file limit**: `cubestord` and the JuiceFS client in the same Pod inherit the container runtime's `RLIMIT_NOFILE`. On dense nodes set the containerd/kubelet default nofile to at least `524288`, or opening many overlays will fail with `EMFILE`.
 - **Frontend & port**: Keep the default `cubeCubestor.frontend.type: nvme` in production, or choose `ublk` (Linux `ublk_drv` + `io_uring` with `USER_RECOVERY`; note `ublk` grants `cubestord` `privileged`/`SYS_ADMIN`/host `/dev` access). `nbd` does not reconnect across restarts.
+- **Memory-device idle cache TTL**: `cubeCubestor.daemon.memoryDeviceIdleTTL` defaults to `60` seconds (`0` also uses `60`) and controls how long Cubelet keeps an idle Cubestor memory block device and its read-only fd pinned after the last sandbox releases it. Raise it when the same hot snapshot is restored intermittently with gaps longer than 60s and node resources are ample to improve page-cache reuse and reduce repeated attaches (see [Other configuration parameters](#other-configuration-parameters)).
 - **Built-in Redis password**: Changing `cubeCubestor.metadata.password` rolls the dedicated Redis immediately; do it in a maintenance window after draining compute nodes.
 - **Format Job fails on initial install**: Fix metadata or object-store credentials, delete the failed Job, and re-run `helm upgrade`:
   ```bash
@@ -340,6 +341,12 @@ By default the `local` directory quota is 1024G. Once its free space drops below
 | `CUBE_CUBESTOR_MAX_OPEN_FILES` | unset (inherits `524288`) | fd soft limit for `cubestord` and its JuiceFS child processes; can be raised to the kernel limit |
 | `CUBE_CUBESTOR_COMMAND_TIMEOUT_MS` | `30000` (30s) | Timeout for Cubelet's `cubestorcli` calls (metadata commands) |
 | `CUBE_CUBESTOR_SYNC_TIMEOUT_MS` | `300000` (5min) | Timeout for uploading data to the shared tier |
+| `CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL` | `60` (60s) | Idle retention time in seconds for an unreferenced Cubestor memory snapshot device (`0` uses `60`) |
+
+> About `CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL` (`cubeCubestor.daemon.memoryDeviceIdleTTL` in Kubernetes):
+>
+> - **What it does**: Cubestor memory snapshots are attached as block devices during sandbox restore and rollback. After the last sandbox releases a memory volume, Cubelet keeps a read-only fd pinned so closing the last handle does not immediately discard the device page cache. Once the volume stays idle for this TTL, Cubelet closes the fd and detaches the device so `cubestord` can reclaim its local file.
+> - **When to raise it**: When restores or rollbacks of the same hot template/snapshot frequently have idle gaps longer than 60 seconds (such as periodic jobs or bursty agent sessions) and node resources are ample, raise this value (for example `300`–`1800`) to improve reuse of resident page-cache pages and avoid repeated attaches and cold reads (note that the kernel may still reclaim cached pages under host memory pressure). A longer TTL delays local file reclamation and keeps file descriptors and block device slots occupied longer; keep the default or lower it when a node serves many templates, local disk space is tight, or NBD device slots are constrained, and monitor restore latency, local disk headroom, open file descriptors, and available device slots when tuning.
 
 > Cubestor provides three frontend modes, `nvme`, `nbd`, and `ublk`.
 >

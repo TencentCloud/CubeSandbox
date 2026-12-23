@@ -71,9 +71,9 @@ value_of() {
 }
 
 apply() {
-  # args: CONFIG_PATH CMD_TIMEOUT SYNC_TIMEOUT
+  # args: CONFIG_PATH CMD_TIMEOUT SYNC_TIMEOUT [VERIFY_CRC] [MEM_IDLE_TTL]
   write_cubelet_cubestor_config "$1" /new/local /new/share \
-    /usr/local/bin/cubestorcli /run/cubestord.ctl 1 /new/cubestor.conf "$2" "$3"
+    /usr/local/bin/cubestorcli /run/cubestord.ctl 1 /new/cubestor.conf "$2" "$3" "${4:-}" "${5:-}"
 }
 
 echo "== explicit timeouts are written, sync right after command"
@@ -146,6 +146,45 @@ apply "${cfg}" 30000 300000
 [[ "$(count_key sync_timeout_ms "${cfg}")" == "1" ]] || fail "sync_timeout_ms duplicated across blank line"
 awk '/sync_timeout_ms/ {found=NR} /cow.jfs/ {jfs=NR} END {exit !(found && jfs && found < jfs)}' "${cfg}" \
   || fail "sync_timeout_ms appears after the next table (blank line case)"
+
+echo "== memory_device_idle_ttl is inserted, rewritten, normalized, and preserved"
+cfg="${TMP_DIR}/mem-ttl.toml"
+seed_shipped_config "${cfg}"
+apply "${cfg}" "" "" "" 180
+[[ "$(value_of memory_device_idle_ttl "${cfg}")" == "180" ]] \
+  || fail "memory_device_idle_ttl not inserted (got '$(value_of memory_device_idle_ttl "${cfg}")')"
+[[ "$(count_key memory_device_idle_ttl "${cfg}")" == "1" ]] \
+  || fail "memory_device_idle_ttl duplicated on insert"
+awk '/memory_device_idle_ttl/ {found=NR} /cow.jfs/ {jfs=NR} END {exit !(found && jfs && found < jfs)}' "${cfg}" \
+  || fail "memory_device_idle_ttl appears after the next table"
+
+apply "${cfg}" "" "" "" 090
+[[ "$(value_of memory_device_idle_ttl "${cfg}")" == "90" ]] \
+  || fail "memory_device_idle_ttl leading zero not normalized (got '$(value_of memory_device_idle_ttl "${cfg}")')"
+[[ "$(count_key memory_device_idle_ttl "${cfg}")" == "1" ]] \
+  || fail "memory_device_idle_ttl duplicated on rewrite"
+
+apply "${cfg}" "" "" "" ""
+[[ "$(value_of memory_device_idle_ttl "${cfg}")" == "90" ]] \
+  || fail "empty memory_device_idle_ttl clobbered existing value (got '$(value_of memory_device_idle_ttl "${cfg}")')"
+
+apply "${cfg}" "" "" "" 0
+[[ "$(value_of memory_device_idle_ttl "${cfg}")" == "0" ]] \
+  || fail "zero memory_device_idle_ttl not written (got '$(value_of memory_device_idle_ttl "${cfg}")')"
+
+for pair in "0000000060:60" "4294967295:4294967295" "04294967295:4294967295"; do
+  raw="${pair%%:*}"
+  want="${pair##*:}"
+  apply "${cfg}" "" "" "" "${raw}"
+  [[ "$(value_of memory_device_idle_ttl "${cfg}")" == "${want}" ]] \
+    || fail "memory_device_idle_ttl '${raw}' did not normalize to '${want}' (got '$(value_of memory_device_idle_ttl "${cfg}")')"
+done
+
+for bad in -1 abc 4294967296 04294967296 05000000000 999999999999999999999999999 1.5; do
+  if (apply "${cfg}" "" "" "" "${bad}") 2>/dev/null; then
+    fail "invalid memory_device_idle_ttl '${bad}' was accepted"
+  fi
+done
 
 echo
 echo "cubestor config timeout tests: OK"

@@ -104,7 +104,7 @@ write_cubelet_jfs_config() {
   log "updated Cubelet cow.jfs enable=${enable_toml} at ${mount_path}"
 }
 
-# write_cubelet_cubestor_config CONFIG_PATH LOCAL_DIR SHARED_DIR CLI_PATH SOCKET_PATH [0|1] [CONFIG_FILE] [COMMAND_TIMEOUT_MS] [SYNC_TIMEOUT_MS] [VERIFY_CRC]
+# write_cubelet_cubestor_config CONFIG_PATH LOCAL_DIR SHARED_DIR CLI_PATH SOCKET_PATH [0|1] [CONFIG_FILE] [COMMAND_TIMEOUT_MS] [SYNC_TIMEOUT_MS] [VERIFY_CRC] [MEMORY_DEVICE_IDLE_TTL]
 # Keep [cow.cubestor] aligned with the installed layout and the one-click switch.
 # scripts/systemd/cubestor-mount.sh configures cubestor too, but a package upgrade replaces
 # config.toml wholesale, so every Cubelet start must re-apply the desired state
@@ -112,9 +112,9 @@ write_cubelet_jfs_config() {
 # empty on purpose: Cubelet then resolves <data_path>/cubestor/share itself.
 # CONFIG_FILE is the cubestor.conf shared by cubestord and cubestorcli; it is
 # what lets Cubelet's CLI calls omit --unix/--local-dir/--shared-dir.
-# An empty COMMAND_TIMEOUT_MS / SYNC_TIMEOUT_MS / VERIFY_CRC leaves the existing
-# keys alone, so Cubelet keeps its own defaults instead of being pinned to an
-# empty value.
+# An empty COMMAND_TIMEOUT_MS / SYNC_TIMEOUT_MS / VERIFY_CRC /
+# MEMORY_DEVICE_IDLE_TTL leaves the existing keys alone, so Cubelet keeps its
+# own defaults instead of being pinned to an empty value.
 write_cubelet_cubestor_config() {
   local config_path="${1:-}"
   local local_dir="${2:-}"
@@ -126,7 +126,8 @@ write_cubelet_cubestor_config() {
   local command_timeout_ms="${8:-}"
   local sync_timeout_ms="${9:-}"
   local verify_crc_raw="${10:-}"
-  local enable_toml verify_crc_toml=""
+  local memory_device_idle_ttl_raw="${11:-}"
+  local enable_toml verify_crc_toml="" memory_device_idle_ttl=""
   local header='[plugins."io.cubelet.internal.v1.storage".cow.cubestor]'
   local tmp
   [[ -f "${config_path}" ]] || die "required file not found: ${config_path}"
@@ -143,6 +144,15 @@ write_cubelet_cubestor_config() {
     false|FALSE|0|no|NO|off|OFF) verify_crc_toml=false ;;
     *) die "write_cubelet_cubestor_config verify_crc must be true/false/1/0 (got: '${verify_crc_raw}')" ;;
   esac
+  if [[ -n "${memory_device_idle_ttl_raw}" ]]; then
+    [[ "${memory_device_idle_ttl_raw}" =~ ^[0-9]+$ ]] \
+      || die "write_cubelet_cubestor_config memory_device_idle_ttl must be a non-negative integer (got: '${memory_device_idle_ttl_raw}')"
+    memory_device_idle_ttl="${memory_device_idle_ttl_raw#"${memory_device_idle_ttl_raw%%[!0]*}"}"
+    memory_device_idle_ttl="${memory_device_idle_ttl:-0}"
+    if (( ${#memory_device_idle_ttl} > 10 || 10#${memory_device_idle_ttl} > 4294967295 )); then
+      die "write_cubelet_cubestor_config memory_device_idle_ttl must be <= 4294967295 (got: '${memory_device_idle_ttl_raw}')"
+    fi
+  fi
   for value in "${local_dir}" "${shared_dir}" "${cli_path}" "${socket_path}" "${cubestor_conf}"; do
     [[ "${value}" != *$'\n'* && "${value}" != *'"'* ]] \
       || die "invalid newline or quote in Cubestor path"
@@ -156,7 +166,8 @@ write_cubelet_cubestor_config() {
     -v cubestor_conf="${cubestor_conf}" \
     -v command_timeout_ms="${command_timeout_ms}" \
     -v sync_timeout_ms="${sync_timeout_ms}" \
-    -v verify_crc_toml="${verify_crc_toml}" '
+    -v verify_crc_toml="${verify_crc_toml}" \
+    -v memory_device_idle_ttl="${memory_device_idle_ttl}" '
   function is_table(line, name, t) {
     t = line
     sub(/^[[:space:]]+/, "", t)
@@ -178,6 +189,7 @@ write_cubelet_cubestor_config() {
       if (!seen_cmd_timeout && command_timeout_ms != "") print "    command_timeout_ms = " command_timeout_ms
       if (!seen_sync_timeout && sync_timeout_ms != "") print "    sync_timeout_ms = " sync_timeout_ms
       if (!seen_verify_crc && verify_crc_toml != "") print "    verify_crc = " verify_crc_toml
+      if (!seen_mem_idle_ttl && memory_device_idle_ttl != "") print "    memory_device_idle_ttl = " memory_device_idle_ttl
       in_cubestor = 0
     }
   }
@@ -221,9 +233,14 @@ write_cubelet_cubestor_config() {
     else print
     seen_verify_crc = 1; next
   }
+  in_cubestor && /^[[:space:]]*memory_device_idle_ttl[[:space:]]*=/ {
+    if (memory_device_idle_ttl != "") print "    memory_device_idle_ttl = " memory_device_idle_ttl
+    else print
+    seen_mem_idle_ttl = 1; next
+  }
   { print }
   END { flush_block() }
   ' "${config_path}" > "${tmp}"
   mv -f "${tmp}" "${config_path}"
-  log "updated Cubelet cow.cubestor enable=${enable_toml} local=${local_dir} verify_crc=${verify_crc_toml:-unchanged}"
+  log "updated Cubelet cow.cubestor enable=${enable_toml} local=${local_dir} verify_crc=${verify_crc_toml:-unchanged} memory_device_idle_ttl=${memory_device_idle_ttl:-unchanged}"
 }
