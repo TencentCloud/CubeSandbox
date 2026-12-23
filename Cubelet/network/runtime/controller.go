@@ -878,8 +878,15 @@ func (s *NetworkController) cleanupCreateFailure(ctx context.Context, state *man
 // remains Ready but owner-reserved until success is committed; Active is only
 // published after creating -> success.
 func (s *NetworkController) acquireTap(owner string) (*tapDevice, *TapPoolEntry, error) {
-	entry, err := s.tapPool.Acquire(owner)
-	if err == nil {
+	// Bound the number of synchronous filter attaches on the create path.
+	const maxAttachAttempts = 3
+	var skipped []*TapPoolEntry
+	var attachErr error
+	for range maxAttachAttempts {
+		entry, err := s.tapPool.acquireSkipping(owner, skipped)
+		if err != nil {
+			break
+		}
 		tap, err := tapDeviceFromEntry(entry)
 		if err != nil {
 			return nil, nil, err
@@ -889,9 +896,17 @@ func (s *NetworkController) acquireTap(owner string) (*tapDevice, *TapPoolEntry,
 		// GetTapFile then falls back to a lazy open.
 		tap.File = s.takePooledTapFD(entry.TapName)
 		if err := s.ensureAttachFilter(tap.Index); err != nil {
-			return nil, nil, s.rollbackUnattachedAcquire(owner, tap, entry, err)
+			attachErr = errors.Join(attachErr, err)
+			if releaseErr := s.releaseUnattachedTap(owner, tap, entry, err); releaseErr != nil {
+				return nil, nil, errors.Join(attachErr, releaseErr)
+			}
+			skipped = append(skipped, entry)
+			continue
 		}
 		return tap, entry, nil
+	}
+	if attachErr != nil {
+		return nil, nil, attachErr
 	}
 	ip, err := s.allocator.Allocate()
 	if err != nil {
@@ -906,7 +921,7 @@ func (s *NetworkController) acquireTap(owner string) (*tapDevice, *TapPoolEntry,
 		s.allocator.Release(ip)
 		return nil, nil, err
 	}
-	// newTap already attached. Record it so the ensure below does not attach again.
+	// newTap already attached. Record it before publishing the new TAP.
 	s.markFilterAttached(tap.Index)
 	if err := s.resetTapPolicyForPool(tap); err != nil {
 		s.tapAdapter.Close(tap.File)
@@ -914,7 +929,7 @@ func (s *NetworkController) acquireTap(owner string) (*tapDevice, *TapPoolEntry,
 		s.allocator.Release(ip)
 		return nil, nil, err
 	}
-	entry, err = tapPoolEntryFromDevice(tap, "", TapPoolReady)
+	entry, err := tapPoolEntryFromDevice(tap, "", TapPoolReady)
 	if err != nil {
 		s.tapAdapter.Close(tap.File)
 		_ = s.destroyTapIndex(tap.Index)
@@ -926,9 +941,6 @@ func (s *NetworkController) acquireTap(owner string) (*tapDevice, *TapPoolEntry,
 		_ = s.destroyTapIndex(tap.Index)
 		s.allocator.Release(ip)
 		return nil, nil, err
-	}
-	if err := s.ensureAttachFilter(tap.Index); err != nil {
-		return nil, nil, s.rollbackUnattachedAcquire(owner, tap, entry, err)
 	}
 	return tap, entry, nil
 }
