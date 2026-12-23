@@ -19,7 +19,8 @@ PLACEHOLDER_CERT="${CA_DIR}/placeholder.crt"
 PLACEHOLDER_KEY="${CA_DIR}/placeholder.key"
 AUDIT_DIR="/data/log/cube-egress"
 NGINX_BIN="/usr/local/openresty/nginx/sbin/nginx"
-NGINX_CONF="/usr/local/openresty/nginx/conf/nginx.conf"
+NGINX_CONF="${CUBE_EGRESS_NGINX_CONF:-/usr/local/openresty/nginx/conf/nginx.conf}"
+METRICS_INCLUDE_PATH="${CUBE_EGRESS_METRICS_INCLUDE_PATH:-/usr/local/openresty/nginx/conf/includes/metrics_server.inc}"
 
 log()   { printf '[entrypoint] %s\n' "$*" >&2; }
 fatal() { log "FATAL: $*"; exit 1; }
@@ -81,12 +82,9 @@ configure_listen_ip() {
 }
 
 configure_admin_port() {
-    # Admin API (/admin/v1/) is loopback-only in nginx. /metrics shares this
-    # listener; Pod networking sets CUBE_EGRESS_ADMIN_LISTEN=0.0.0.0 so the
-    # node collector can scrape metrics at the Pod IP. Default 9091 avoids
+    # Loopback admin API for Cubelet policy push. Default 9091 avoids
     # colliding with CubeProxy plaintext gRPC on :9090 (all-in-one).
     local admin_port="${CUBE_EGRESS_ADMIN_PORT:-9091}"
-    local admin_listen="${CUBE_EGRESS_ADMIN_LISTEN:-127.0.0.1}"
 
     case "${admin_port}" in
         *[!0-9]*|"")
@@ -95,17 +93,78 @@ configure_admin_port() {
     esac
     (( 10#${admin_port} >= 1 && 10#${admin_port} <= 65535 )) \
         || fatal "CUBE_EGRESS_ADMIN_PORT out of range: ${admin_port}"
-    validate_ipv4_literal "${admin_listen}" "CUBE_EGRESS_ADMIN_LISTEN"
 
     [[ -f "${NGINX_CONF}" ]] || fatal "nginx config missing: ${NGINX_CONF}"
     sed -i -E \
-        -e "s/^([[:space:]]*)listen [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+;/\1listen ${admin_listen}:${admin_port};/" \
+        -e "s/listen 127\\.0\\.0\\.1:[0-9]+;/listen 127.0.0.1:${admin_port};/" \
         "${NGINX_CONF}"
-    grep -Fq "listen ${admin_listen}:${admin_port};" "${NGINX_CONF}" \
-        || fatal "failed to render admin listen address in ${NGINX_CONF}"
-    log "nginx admin listen: ${admin_listen}:${admin_port}"
+    grep -Fq "listen 127.0.0.1:${admin_port};" "${NGINX_CONF}" \
+        || fatal "failed to render admin listen port in ${NGINX_CONF}"
+    log "nginx admin listen: 127.0.0.1:${admin_port}"
 }
 
+configure_metrics_listener() {
+    # Optional dedicated metrics-only listener (e.g. <podIP>:19091 in K8s
+    # Pod-network mode). Empty disables the extra listener so one-click and
+    # host-network deployments keep only the loopback admin socket.
+    local listen="${CUBE_EGRESS_METRICS_LISTEN:-}"
+    local admin_port="${CUBE_EGRESS_ADMIN_PORT:-9091}"
+    local include_dir host port tmp
+
+    include_dir="$(dirname "${METRICS_INCLUDE_PATH}")"
+    mkdir -p "${include_dir}" \
+        || fatal "cannot create metrics include dir: ${include_dir}"
+
+    if [[ -z "${listen}" ]]; then
+        printf '# cube-egress dedicated metrics listener disabled\n' > "${METRICS_INCLUDE_PATH}"
+        return 0
+    fi
+
+    if [[ "${listen}" =~ [[:space:]] || "${listen}" == *[\;\{\}\$\`\"\\]* ]]; then
+        fatal "invalid CUBE_EGRESS_METRICS_LISTEN: ${listen}"
+    fi
+    if [[ "${listen}" != *:* ]]; then
+        fatal "CUBE_EGRESS_METRICS_LISTEN must be <ipv4>:<port>: ${listen}"
+    fi
+
+    host="${listen%:*}"
+    port="${listen##*:}"
+    validate_ipv4_literal "${host}" "CUBE_EGRESS_METRICS_LISTEN host"
+    case "${port}" in
+        *[!0-9]*|"")
+            fatal "invalid CUBE_EGRESS_METRICS_LISTEN port: ${port}"
+            ;;
+    esac
+    (( 10#${port} >= 1 && 10#${port} <= 65535 )) \
+        || fatal "CUBE_EGRESS_METRICS_LISTEN port out of range: ${port}"
+    (( 10#${port} != 10#${admin_port} )) \
+        || fatal "CUBE_EGRESS_METRICS_LISTEN port ${port} must differ from CUBE_EGRESS_ADMIN_PORT ${admin_port}"
+
+    tmp="${METRICS_INCLUDE_PATH}.tmp.$$"
+    cat > "${tmp}" <<EOF
+server {
+    listen ${host}:${port};
+    server_name _;
+    keepalive_timeout 5s;
+    client_header_timeout 5s;
+    client_body_timeout 5s;
+    access_log off;
+    location = /metrics {
+        content_by_lua_block {
+            ngx.header["Content-Type"] = "text/plain; version=0.0.4; charset=utf-8"
+            ngx.print(require("metrics").render_prometheus())
+        }
+    }
+    location / {
+        return 404;
+    }
+}
+EOF
+    mv -f "${tmp}" "${METRICS_INCLUDE_PATH}"
+    log "nginx metrics listen: ${host}:${port}"
+}
+
+main() {
 # -------- 0. Must run as root --------
 # Several downstream steps require uid 0:
 #   - chown the bind-mounted audit dir (CAP_CHOWN)
@@ -201,6 +260,7 @@ fi
 # -------- 5. Render listener IP / admin port and validate nginx config --------
 configure_listen_ip
 configure_admin_port
+configure_metrics_listener
 log "Running nginx -t"
 "${NGINX_BIN}" -t
 
@@ -259,3 +319,8 @@ publish_version_json
 # -------- 6. exec openresty (becomes PID 1) --------
 log "Starting openresty (PID 1)"
 exec "${NGINX_BIN}" -g "daemon off;"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

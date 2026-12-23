@@ -33,6 +33,8 @@ WORKDIR /usr/local/openresty/nginx/
 COPY lua/ /usr/local/openresty/nginx/lua/
 COPY nginx.conf /usr/local/openresty/nginx/conf/nginx.conf
 COPY start.sh /usr/local/openresty/nginx/sbin/start.sh
+RUN mkdir -p /usr/local/openresty/nginx/conf/includes && \
+    : > /usr/local/openresty/nginx/conf/includes/metrics_server.inc
 
 EXPOSE 8080 8443 9091
 

@@ -430,7 +430,9 @@ already in .env is left to export directly. */}}
               relabel_configs:
                 - source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_container_port_name, __meta_kubernetes_pod_ready]
                   action: keep
-                  regex: "cube-egress;egress-admin;true"
+                  regex: "cube-egress;egress-metrics;true"
+                - target_label: job
+                  replacement: "cubesandbox-components"
                 - target_label: cluster
                   replacement: {{ $obs.clusterId | default "cubesandbox" | quote }}
                 - source_labels: [__meta_kubernetes_pod_node_name]

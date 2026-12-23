@@ -73,9 +73,15 @@ if grep -Fq 'component: "cube-egress"' "$TMP_DIR/default.yaml"; then
   echo "cube-egress loopback scrape must stay off when cubeNode.hostNetwork=false" >&2
   exit 1
 fi
-# Pod network mode discovers the same-node cube-node Pod's cube-egress port.
+# Pod-network mode exposes a dedicated Pod-IP metrics port and discovers it into cubesandbox-components.
 grep -Fq 'job_name: cubesandbox-cube-egress' "$TMP_DIR/default.yaml"
-grep -Fq 'regex: "cube-egress;egress-admin;true"' "$TMP_DIR/default.yaml"
+grep -Fq 'regex: "cube-egress;egress-metrics;true"' "$TMP_DIR/default.yaml"
+grep -Fq 'target_label: job' "$TMP_DIR/default.yaml"
+grep -Fq 'replacement: "cubesandbox-components"' "$TMP_DIR/default.yaml"
+grep -Fq 'name: CUBE_EGRESS_POD_IP' "$TMP_DIR/default.yaml"
+grep -Fq 'name: CUBE_EGRESS_METRICS_LISTEN' "$TMP_DIR/default.yaml"
+grep -Fq 'value: "$(CUBE_EGRESS_POD_IP):19091"' "$TMP_DIR/default.yaml"
+grep -Fq 'name: egress-metrics' "$TMP_DIR/default.yaml"
 if grep -Fq 'targets: ["127.0.0.1:9091"]' "$TMP_DIR/default.yaml"; then
   echo "Pod-network CubeEgress scrape must not target node loopback" >&2
   exit 1
@@ -87,6 +93,17 @@ if grep -Fq 'job_name: cubesandbox-cube-egress' "$TMP_DIR/hostnet.yaml"; then
   echo "host-network CubeEgress scrape must stay on the loopback target" >&2
   exit 1
 fi
+if grep -Fq 'CUBE_EGRESS_METRICS_LISTEN' "$TMP_DIR/hostnet.yaml"; then
+  echo "host-network CubeEgress must not enable the dedicated Pod-IP metrics listener" >&2
+  exit 1
+fi
+if helm template obs "$CHART_DIR" -n cube-system \
+  --set-string mysql.password=render-only --set-string mysql.rootPassword=render-only --set-string redis.password=render-only \
+  --set cubeEgress.metricsPort=9091 > "$TMP_DIR/egress-port-conflict.yaml" 2> "$TMP_DIR/egress-port-conflict.err"; then
+  echo "cubeEgress.metricsPort equal to adminPort must fail Helm rendering" >&2
+  exit 1
+fi
+grep -Fq 'cubeEgress.metricsPort must differ from cubeEgress.adminPort' "$TMP_DIR/egress-port-conflict.err"
 # Set explicitly so the off case does not depend on the chart default.
 render --set cubeCubestor.enabled=false > "$TMP_DIR/cubestor-off.yaml"
 if grep -Fq 'component: "cubestor"' "$TMP_DIR/cubestor-off.yaml"; then
