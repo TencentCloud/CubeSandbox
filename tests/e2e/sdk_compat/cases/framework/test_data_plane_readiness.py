@@ -205,6 +205,153 @@ def test_port_target_does_not_depend_on_sdk_sandbox_and_probes_tcp_udp(
             next(gen)
 
 
+def _tcp_result(output: str, *, exit_code: int = 0) -> SimpleNamespace:
+    return SimpleNamespace(exit_code=exit_code, stdout=output + "\n", stderr="")
+
+
+def test_positive_tcp_probe_retries_refused_and_timed_out_only_while_listener_lives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    results = iter([_tcp_result("FAIL:111"), _tcp_result("FAIL:110"), _tcp_result("OK")])
+    events: list[str] = []
+    now = [0.0]
+
+    monkeypatch.setattr(test_port_scoped_allow, "_tcp", lambda *_args: next(results))
+    monkeypatch.setattr(
+        test_port_scoped_allow,
+        "_assert_local_tcp_listener",
+        lambda *_args: events.append("listener"),
+    )
+    monkeypatch.setattr(test_port_scoped_allow.time, "monotonic", lambda: now[0])
+
+    def _sleep(seconds: float) -> None:
+        events.append("sleep")
+        now[0] += seconds
+
+    monkeypatch.setattr(test_port_scoped_allow.time, "sleep", _sleep)
+
+    test_port_scoped_allow._assert_tcp_reachable_with_retry(
+        object(), SimpleNamespace(), "127.0.0.1", 43210
+    )
+
+    assert events == ["listener", "sleep", "listener", "sleep"]
+
+
+@pytest.mark.parametrize(
+    "output",
+    ["FAIL:11", "ERROR:TimeoutError:timed out", "timeout", "", "garbage"],
+)
+def test_positive_tcp_probe_does_not_retry_other_outputs(
+    monkeypatch: pytest.MonkeyPatch,
+    output: str,
+) -> None:
+    listener_checks: list[bool] = []
+    sleeps: list[float] = []
+    monkeypatch.setattr(test_port_scoped_allow, "_tcp", lambda *_args: _tcp_result(output))
+    monkeypatch.setattr(
+        test_port_scoped_allow,
+        "_assert_local_tcp_listener",
+        lambda *_args: listener_checks.append(True),
+    )
+    monkeypatch.setattr(test_port_scoped_allow.time, "sleep", sleeps.append)
+
+    with pytest.raises(AssertionError, match="should be reachable"):
+        test_port_scoped_allow._assert_tcp_reachable_with_retry(
+            object(), SimpleNamespace(), "127.0.0.1", 43210
+        )
+
+    assert listener_checks == []
+    assert sleeps == []
+
+
+def test_positive_tcp_probe_does_not_retry_command_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        test_port_scoped_allow,
+        "_tcp",
+        lambda *_args: _tcp_result("FAIL:111", exit_code=1),
+    )
+    monkeypatch.setattr(
+        test_port_scoped_allow,
+        "_assert_local_tcp_listener",
+        lambda *_args: pytest.fail("must not check listener after command failure"),
+    )
+    monkeypatch.setattr(
+        test_port_scoped_allow.time,
+        "sleep",
+        lambda _seconds: pytest.fail("must not retry command failure"),
+    )
+
+    with pytest.raises(AssertionError, match="expected command exit 0"):
+        test_port_scoped_allow._assert_tcp_reachable_with_retry(
+            object(), SimpleNamespace(), "127.0.0.1", 43210
+        )
+
+
+def test_positive_tcp_probe_fails_immediately_when_local_listener_dies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+
+    def _probe(*_args):
+        nonlocal calls
+        calls += 1
+        return _tcp_result("FAIL:111")
+
+    monkeypatch.setattr(test_port_scoped_allow, "_tcp", _probe)
+    monkeypatch.setattr(
+        test_port_scoped_allow,
+        "_assert_local_tcp_listener",
+        lambda *_args: (_ for _ in ()).throw(AssertionError("listener died")),
+    )
+    monkeypatch.setattr(
+        test_port_scoped_allow.time,
+        "sleep",
+        lambda _seconds: pytest.fail("must not sleep after listener death"),
+    )
+
+    with pytest.raises(AssertionError, match="listener died"):
+        test_port_scoped_allow._assert_tcp_reachable_with_retry(
+            object(), SimpleNamespace(), "127.0.0.1", 43210
+        )
+    assert calls == 1
+
+
+def test_positive_tcp_probe_stops_at_bounded_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [0.0]
+    calls = 0
+
+    def _probe(*_args):
+        nonlocal calls
+        calls += 1
+        return _tcp_result("FAIL:110")
+
+    monkeypatch.setattr(test_port_scoped_allow, "_tcp", _probe)
+    monkeypatch.setattr(
+        test_port_scoped_allow, "_assert_local_tcp_listener", lambda *_args: None
+    )
+    monkeypatch.setattr(test_port_scoped_allow.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(
+        test_port_scoped_allow.time,
+        "sleep",
+        lambda seconds: now.__setitem__(0, now[0] + seconds),
+    )
+
+    with pytest.raises(AssertionError, match="should be reachable"):
+        test_port_scoped_allow._assert_tcp_reachable_with_retry(
+            object(), SimpleNamespace(), "127.0.0.1", 43210
+        )
+
+    assert now[0] == test_port_scoped_allow._POSITIVE_TCP_RETRY_SECONDS
+    assert calls == 1 + int(
+        test_port_scoped_allow._POSITIVE_TCP_RETRY_SECONDS
+        / test_port_scoped_allow._POSITIVE_TCP_RETRY_INTERVAL
+    )
+
+
 def test_verified_port_target_preflights_once_with_explicit_host_allow(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

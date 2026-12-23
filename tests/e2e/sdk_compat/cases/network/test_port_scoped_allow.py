@@ -14,6 +14,7 @@ import os
 import socket
 import socketserver
 import threading
+import time
 from contextlib import contextmanager
 
 import pytest
@@ -40,6 +41,9 @@ from framework.trace import reset_current_trace, set_current_trace
 DOMAIN = os.environ.get("SDK_E2E_DNS_ALLOW_DOMAIN", "example.com")
 DOMAIN_TCP_PORT = int(os.environ.get("SDK_E2E_DNS_ALLOW_TCP_PORT", "443"))
 DOMAIN_OTHER_TCP_PORT = int(os.environ.get("SDK_E2E_PORT_SCOPED_DOMAIN_OTHER_PORT", "80"))
+_POSITIVE_TCP_RETRY_SECONDS = 3.0
+_POSITIVE_TCP_RETRY_INTERVAL = 0.25
+_RETRYABLE_POSITIVE_TCP_RESULTS = frozenset({"FAIL:111", "FAIL:110"})
 
 pytestmark = [
     pytest.mark.e2e,
@@ -158,6 +162,31 @@ def _tcp(sb, config, host, port):
     return _run(sb, config, tcp_probe_command(host, port, config.network_probe_timeout))
 
 
+def _assert_local_tcp_listener(host: str, port: int) -> None:
+    try:
+        with socket.create_connection((host, port), timeout=0.5):
+            pass
+    except OSError as exc:
+        raise AssertionError(
+            f"host-local TCP listener {host}:{port} died during positive probe retry: {exc}"
+        ) from exc
+
+
+def _assert_tcp_reachable_with_retry(sb, config, host: str, port: int) -> None:
+    """Retry only transient positive-probe refusals while the target stays live."""
+    deadline = time.monotonic() + _POSITIVE_TCP_RETRY_SECONDS
+    while True:
+        result = _tcp(sb, config, host, port)
+        assert_command_ok(result)
+        output = result.stdout.strip()
+        if output == "OK":
+            return
+        if output not in _RETRYABLE_POSITIVE_TCP_RESULTS or time.monotonic() >= deadline:
+            assert_tcp_reachable(result, host, port)
+        _assert_local_tcp_listener(host, port)
+        time.sleep(min(_POSITIVE_TCP_RETRY_INTERVAL, max(0.0, deadline - time.monotonic())))
+
+
 def _assert_udp(sb, config, host, port, *, reachable: bool):
     cmd = udp_probe_command(host, port, "egress", config.network_probe_timeout)
     result = _run(sb, config, cmd)
@@ -233,7 +262,7 @@ def verified_port_target(
         icmp_available = node_answers_icmp(host)
         try:
             with _restricted(sdk_backend, sdk_e2e_config, host) as control:
-                assert_tcp_reachable(_tcp(control, sdk_e2e_config, host, port), host, port)
+                _assert_tcp_reachable_with_retry(control, sdk_e2e_config, host, port)
                 _assert_udp(control, sdk_e2e_config, host, port, reachable=True)
                 if icmp_available:
                     icmp = _icmp_echo_probe_command(host, sdk_e2e_config.network_probe_timeout)
@@ -262,7 +291,7 @@ def test_ip_tcp_port_entry_opens_only_that_port(
             pass
         # The /32 form names the same single address as the bare IP.
         with _restricted(sdk_backend, config, f"{host}/32:{port}:tcp") as sb:
-            assert_tcp_reachable(_tcp(sb, config, host, port), host, port)
+            _assert_tcp_reachable_with_retry(sb, config, host, port)
             assert_tcp_blocked(_tcp(sb, config, host, other_port), host, other_port)
             if icmp_available:
                 _assert_icmp(_run(sb, config, icmp), host, reachable=False)
