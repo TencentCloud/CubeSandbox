@@ -143,3 +143,33 @@ func TestHostLoadSampler_UnreadableProcReportsNoReading(t *testing.T) {
 		t.Fatalf("unreadable proc files must report no reading")
 	}
 }
+
+func TestHostLoadSampler_GuestTimeNotDoubleCounted(t *testing.T) {
+	dir := t.TempDir()
+	// Baseline: 100 user, 700 idle, 200 guest (already inside user).
+	// Total (without guest) = 1000, idle = 700.
+	statPath := writeProcFile(t, dir, "stat", "cpu  100 0 0 700 0 0 0 200 0 0\n")
+	memPath := writeProcFile(t, dir, "meminfo", "MemTotal:   1000 kB\nMemAvailable: 500 kB\n")
+
+	var s Sampler
+	procStatPath, procMemInfoPath = statPath, memPath
+	t.Cleanup(func() { procStatPath, procMemInfoPath = "/proc/stat", "/proc/meminfo" })
+
+	if _, _, ok := s.collect(); ok {
+		t.Fatalf("baseline collect must not report a reading")
+	}
+	time.Sleep(2 * time.Millisecond)
+	// Advance: +100 busy (user), +600 idle, guest +300 (already inside user).
+	// Excluding guest columns: dTotal=1000, dIdle=600 -> 40% busy. Summing
+	// guest would give dTotal=1300 -> 53.8%, the drift the review flagged.
+	if err := os.WriteFile(statPath, []byte("cpu  200 0 0 1300 0 0 0 500 0 0\n"), 0o644); err != nil {
+		t.Fatalf("rewrite stat: %v", err)
+	}
+	load, _, ok := s.collect()
+	if !ok {
+		t.Fatalf("second collect must report a reading")
+	}
+	if load.CpuUtilPercent < 39.9 || load.CpuUtilPercent > 40.1 {
+		t.Fatalf("cpu util = %v, want ~40 (guest time must not be double counted)", load.CpuUtilPercent)
+	}
+}

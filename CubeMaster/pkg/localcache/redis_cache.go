@@ -276,7 +276,17 @@ func UpdateNodeMetricInProcess(m *NodeMetric) error {
 		old.CpuUtil = m.CpuUtil
 		old.MemUsage = m.MemUsageMB
 		old.LoadMetricUpdate = m.LoadMetricTime
+		// The heartbeat arrived directly on this replica: the reading is
+		// fresh by construction, so mark presence and stamp the local
+		// arrival clock (issue #2870 review: the presence flag must match
+		// the values here, same as the Redis read path).
+		old.HasLoadMetrics = true
 		old.LoadMetricLocalUpdateAt = time.Now().Local()
+		// Track the raw stamp so a later Redis tick that replays the same
+		// reading does not refresh the arrival time (which would keep a
+		// stopped sampler looking fresh forever).
+		raw, _ := m.LoadMetricTime.MarshalText()
+		old.LoadUpdateRaw = string(raw)
 	}
 	return nil
 }
@@ -368,10 +378,14 @@ func (l *local) getNodeMetricFromRedis(ctx context.Context, key string) (*node.N
 	// Physical-load group (issue #1939). Presence is decided by the
 	// load_update_at field: an old cubelet that never writes it keeps the
 	// zero values, and the filters treat the node as "no load metrics".
+	// The raw stamp is carried through to the merge step, which refreshes
+	// the local arrival clock only when the stamp actually changed —
+	// replaying the same reading must not keep a stopped sampler looking
+	// fresh (issue #2870 review).
 	if redisNode.LoadUpdate != "" {
 		if err := n.LoadMetricUpdate.UnmarshalText([]byte(redisNode.LoadUpdate)); err == nil && !n.LoadMetricUpdate.IsZero() {
 			n.HasLoadMetrics = true
-			n.LoadMetricLocalUpdateAt = time.Now().Local()
+			n.LoadUpdateRaw = redisNode.LoadUpdate
 		}
 	}
 	if log.IsDebug() {

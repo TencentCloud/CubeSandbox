@@ -34,10 +34,7 @@ func rawCtx(reqCpu, reqMem string, nodes node.NodeList) *selctx.SelectorCtx {
 // placeholder zero values, unless the operator opted out.
 func TestMemFilterMissingLoadMetricsFailsClosed(t *testing.T) {
 	patchSchedulerConf(t, config.SchedulerConf{NodeMaxMemReservedInMB: 500})
-	n := &node.Node{InsID: "n0", QuotaMem: 3000, MemMBTotal: 4000}
-	// Mark explicitly "load group absent" so filterCtx does not inject.
-	n.HasLoadMetrics = false
-	n.LoadMetricUpdate = time.Now()
+	n := &node.Node{InsID: "n0", QuotaMem: 3000, MemMBTotal: 4000, HasLoadMetrics: false}
 
 	got, err := NewMemFilter().Select(rawCtx("1", "1Gi", node.NodeList{n}))
 	if err != nil {
@@ -49,10 +46,14 @@ func TestMemFilterMissingLoadMetricsFailsClosed(t *testing.T) {
 }
 
 func TestMemFilterStaleLoadMetricsFailsClosed(t *testing.T) {
-	patchSchedulerConf(t, config.SchedulerConf{NodeMaxMemReservedInMB: 500})
+	patchSchedulerConf(t, config.SchedulerConf{
+		NodeMaxMemReservedInMB:  500,
+		LoadMetricUpdateTimeout: time.Minute,
+	})
 	n := &node.Node{InsID: "n0", QuotaMem: 3000, MemMBTotal: 4000, HasLoadMetrics: true}
-	// 10 minutes is the default LoadMetricUpdateTimeout; go one past it.
-	n.LoadMetricUpdate = time.Now().Add(-11 * time.Minute)
+	// Freshness is judged on the local arrival clock; go one past a one
+	// minute window.
+	n.LoadMetricLocalUpdateAt = time.Now().Add(-2 * time.Minute)
 
 	got, err := NewMemFilter().Select(rawCtx("1", "1Gi", node.NodeList{n}))
 	if err != nil {
@@ -68,9 +69,7 @@ func TestMemFilterAllowMissingLoadMetricsOptOut(t *testing.T) {
 		NodeMaxMemReservedInMB:  500,
 		AllowMissingLoadMetrics: true,
 	})
-	n := &node.Node{InsID: "n0", QuotaMem: 3000, MemMBTotal: 4000}
-	n.HasLoadMetrics = false
-	n.LoadMetricUpdate = time.Now()
+	n := &node.Node{InsID: "n0", QuotaMem: 3000, MemMBTotal: 4000, HasLoadMetrics: false}
 
 	got, err := NewMemFilter().Select(rawCtx("1", "1Gi", node.NodeList{n}))
 	if err != nil {
@@ -99,9 +98,7 @@ func TestMemFilterFreshLoadKeepsPhysicalGuard(t *testing.T) {
 
 func TestCpuFilterMissingLoadMetricsFailsClosed(t *testing.T) {
 	patchSchedulerConf(t, config.SchedulerConf{})
-	n := &node.Node{InsID: "n0", QuotaCpu: 4000}
-	n.HasLoadMetrics = false
-	n.LoadMetricUpdate = time.Now()
+	n := &node.Node{InsID: "n0", QuotaCpu: 4000, HasLoadMetrics: false}
 
 	got, err := NewCpuFilter().Select(rawCtx("2", "0", node.NodeList{n}))
 	if err != nil {
@@ -113,9 +110,9 @@ func TestCpuFilterMissingLoadMetricsFailsClosed(t *testing.T) {
 }
 
 func TestCpuFilterStaleLoadMetricsFailsClosed(t *testing.T) {
-	patchSchedulerConf(t, config.SchedulerConf{})
+	patchSchedulerConf(t, config.SchedulerConf{LoadMetricUpdateTimeout: time.Minute})
 	n := &node.Node{InsID: "n0", QuotaCpu: 4000, HasLoadMetrics: true}
-	n.LoadMetricUpdate = time.Now().Add(-11 * time.Minute)
+	n.LoadMetricLocalUpdateAt = time.Now().Add(-2 * time.Minute)
 
 	got, err := NewCpuFilter().Select(rawCtx("2", "0", node.NodeList{n}))
 	if err != nil {
@@ -128,9 +125,7 @@ func TestCpuFilterStaleLoadMetricsFailsClosed(t *testing.T) {
 
 func TestCpuFilterAllowMissingLoadMetricsOptOut(t *testing.T) {
 	patchSchedulerConf(t, config.SchedulerConf{AllowMissingLoadMetrics: true})
-	n := &node.Node{InsID: "n0", QuotaCpu: 4000}
-	n.HasLoadMetrics = false
-	n.LoadMetricUpdate = time.Now()
+	n := &node.Node{InsID: "n0", QuotaCpu: 4000, HasLoadMetrics: false}
 
 	got, err := NewCpuFilter().Select(rawCtx("2", "0", node.NodeList{n}))
 	if err != nil {

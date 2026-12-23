@@ -107,8 +107,12 @@ type memUsage struct {
 }
 
 // readProcStatSample parses the aggregate "cpu " line of /proc/stat.
-// total sums every counter column; idle is idle + iowait, matching how the
-// kernel and node exporters attribute unbusy time.
+// total sums every counter column except guest/guest_nice: the kernel
+// already accounts guest time inside user/nice, so summing the guest
+// columns again would inflate total without inflating idle and
+// overestimate utilization on hosts running microVMs. idle is idle +
+// iowait, matching how the kernel and node exporters attribute unbusy
+// time.
 func readProcStatSample(path string) (procStatSample, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -131,6 +135,9 @@ func readProcStatSample(path string) (procStatSample, error) {
 			v, err := strconv.ParseUint(field, 10, 64)
 			if err != nil {
 				return procStatSample{}, err
+			}
+			if i == 8 || i == 9 { // guest, guest_nice: already in user/nice
+				continue
 			}
 			total += v
 			if i == 3 || i == 4 { // idle, iowait

@@ -240,30 +240,25 @@ type NodeMetric struct {
 	LoadMetricTime time.Time
 }
 
-// WriteNodeMetric writes the metric snapshot to Redis, mirroring
-// CubeMaster's localcache.WriteNodeMetric. Only the groups the cubelet
-// actually reported are written (HasAllocated / HasDisk / HasLoad).
-func WriteNodeMetric(m *NodeMetric) error {
+// nodeMetricFields builds the HSET field/value list for one metric snapshot.
+// The hash field names are the cross-component contract with CubeMaster's
+// RedisNodeInfo (cpu_util / mem_load_mb_usage / load_update_at); keeping the
+// builder a pure function lets tests pin those names exactly (issue #2870
+// review).
+func nodeMetricFields(m *NodeMetric) ([]any, error) {
 	if m == nil || m.NodeID == "" {
-		return errors.New("WriteNodeMetric: node id required")
+		return nil, errors.New("WriteNodeMetric: node id required")
 	}
 	if !m.HasAllocated && !m.HasDisk && !m.HasLoad {
-		return nil
+		return nil, nil
 	}
 	if m.MetricTime.IsZero() {
 		m.MetricTime = time.Now()
 	}
-	if writeNodeMetricHook != nil {
-		return writeNodeMetricHook(m)
-	}
-	if pool == nil {
-		return nil
-	}
 	updateAt, err := m.MetricTime.MarshalText()
 	if err != nil {
-		return fmt.Errorf("marshal metric time: %w", err)
+		return nil, fmt.Errorf("marshal metric time: %w", err)
 	}
-	key := nodeMetricKeyPrefix + m.NodeID
 	fields := []any{
 		"ins_id", m.NodeID,
 		"update_at", string(updateAt),
@@ -286,14 +281,41 @@ func WriteNodeMetric(m *NodeMetric) error {
 	if m.HasLoad {
 		loadAt, err := m.LoadMetricTime.MarshalText()
 		if err != nil {
-			return fmt.Errorf("marshal load metric time: %w", err)
+			return nil, fmt.Errorf("marshal load metric time: %w", err)
 		}
 		fields = append(fields,
 			"cpu_util", m.CpuUtil,
 			"mem_load_mb_usage", m.MemUsageMB,
-			"load_update_at", loadAt,
+			"load_update_at", string(loadAt),
 		)
 	}
+	return fields, nil
+}
+
+// WriteNodeMetric writes the metric snapshot to Redis, mirroring
+// CubeMaster's localcache.WriteNodeMetric. Only the groups the cubelet
+// actually reported are written (HasAllocated / HasDisk / HasLoad).
+func WriteNodeMetric(m *NodeMetric) error {
+	if m == nil || m.NodeID == "" {
+		return errors.New("WriteNodeMetric: node id required")
+	}
+	if !m.HasAllocated && !m.HasDisk && !m.HasLoad {
+		return nil
+	}
+	if m.MetricTime.IsZero() {
+		m.MetricTime = time.Now()
+	}
+	if writeNodeMetricHook != nil {
+		return writeNodeMetricHook(m)
+	}
+	if pool == nil {
+		return nil
+	}
+	fields, err := nodeMetricFields(m)
+	if err != nil {
+		return err
+	}
+	key := nodeMetricKeyPrefix + m.NodeID
 	conn := pool.Get()
 	defer conn.Close()
 	if _, err := conn.Do("HSET", redis.Args{key}.Add(fields...)...); err != nil {
@@ -380,6 +402,15 @@ func ReadNodeMetric(nodeID string) (*NodeMetric, error) {
 	if err != nil {
 		return nil, fmt.Errorf("nodemetric: redis StringMap failed: node=%s: %w", nodeID, err)
 	}
+	return parseNodeMetricFields(nodeID, m), nil
+}
+
+// parseNodeMetricFields rebuilds a NodeMetric from the raw Redis hash
+// fields. The field names are the cross-component contract with the
+// nodeMetricFields writer (and with CubeMaster's RedisNodeInfo); keeping
+// the parser a pure function lets tests feed canned HGETALL maps and fail
+// on renames (issue #2870 review).
+func parseNodeMetricFields(nodeID string, m map[string]string) *NodeMetric {
 	nm := &NodeMetric{NodeID: nodeID}
 	if raw, ok := m["update_at"]; ok {
 		_ = nm.MetricTime.UnmarshalText([]byte(raw))
@@ -403,7 +434,7 @@ func ReadNodeMetric(nodeID string) (*NodeMetric, error) {
 		nm.MemUsageMB = atoi64(m["mem_load_mb_usage"])
 		_ = nm.LoadMetricTime.UnmarshalText([]byte(m["load_update_at"]))
 	}
-	return nm, nil
+	return nm
 }
 
 // atoi64 parses s as int64; 0 on error.

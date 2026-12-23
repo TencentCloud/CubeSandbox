@@ -85,15 +85,23 @@ func (l *memFilter) Select(selCtx *selctx.SelectorCtx) (node.NodeList, error) {
 }
 
 // loadMetricsFresh reports whether the node carries a physical-load reading
-// that is recent enough to trust. Both the presence flag and the age gate on
-// the cubelet-side sampling instant, so a node that stopped reporting load
-// but keeps heartbeating is not mistaken for an idle one.
+// that is recent enough to trust. Presence gates on the HasLoadMetrics flag;
+// age is judged with the *local* arrival clock (LoadMetricLocalUpdateAt),
+// which is stamped when a new reading actually reaches this replica — never
+// by comparing the cubelet's clock against the master's clock (issue #2870
+// review: clock skew would either reject forever or never go stale). A
+// non-positive LoadMetricUpdateTimeout disables the age check and trusts
+// presence alone; this also keeps direct-constructed test configs (which do
+// not run the defaults pre-handler) from rejecting everything.
 func loadMetricsFresh(n *node.Node, sconf *config.WrapperSchedulerConf) bool {
 	if sconf == nil || !n.HasLoadMetrics {
 		return false
 	}
-	if n.LoadMetricUpdate.IsZero() {
+	if sconf.LoadMetricUpdateTimeout <= 0 {
+		return true
+	}
+	if n.LoadMetricLocalUpdateAt.IsZero() {
 		return false
 	}
-	return time.Since(n.LoadMetricUpdate) <= sconf.LoadMetricUpdateTimeout
+	return time.Since(n.LoadMetricLocalUpdateAt) <= sconf.LoadMetricUpdateTimeout
 }
