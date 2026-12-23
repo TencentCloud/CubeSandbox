@@ -620,13 +620,13 @@ impl SandboxService {
         ))
     }
 
-    pub async fn kill_sandbox(&self, sandbox_id: &str) -> AppResult<()> {
+    pub async fn kill_sandbox(&self, sandbox_id: &str, sync: bool) -> AppResult<()> {
         let req = DeleteSandboxRequest {
             request_id: new_request_id(),
             sandbox_id: sandbox_id.to_string(),
             instance_type: self.instance_type.clone(),
             filter: None,
-            sync: Some(true),
+            sync: Some(sync),
             annotations: None,
         };
 
@@ -3283,7 +3283,7 @@ mod tests {
             Router::new().route("/cube/sandbox", axum::routing::delete(rollback_pending)),
         )
         .await;
-        assert_rollback_pending(service.kill_sandbox("sbx-1").await.unwrap_err());
+        assert_rollback_pending(service.kill_sandbox("sbx-1", true).await.unwrap_err());
     }
 
     #[tokio::test]
@@ -3900,7 +3900,7 @@ mod tests {
         .await;
 
         let err = service
-            .kill_sandbox("../invalid")
+            .kill_sandbox("../invalid", true)
             .await
             .expect_err("rejected delete should not succeed");
         assert_bad_request(err, reason);
@@ -6410,7 +6410,7 @@ mod tests {
         );
 
         let err = service
-            .kill_sandbox("sandbox-missing")
+            .kill_sandbox("sandbox-missing", true)
             .await
             .expect_err("missing sandbox delete should return not found");
 

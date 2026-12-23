@@ -1945,7 +1945,10 @@ export interface operations {
     };
     kill_sandbox: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Wait for deletion to complete. Set to false to return once CubeMaster accepts the request. */
+                sync?: boolean;
+            };
             header?: never;
             path: {
                 /** @description Sandbox identifier */
@@ -1955,12 +1958,28 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
+            /** @description Asynchronous deletion accepted (sync=false). Cleanup may still be in progress. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Sandbox deleted */
             204: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Invalid sandbox ID or sync parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
             /** @description Sandbox not found */
             404: {
@@ -1971,7 +1990,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
-            /** @description The existing standard API request timeout expired before the synchronous delete completed */
+            /** @description The delete request timed out */
             408: {
                 headers: {
                     [name: string]: unknown;
