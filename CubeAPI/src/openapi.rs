@@ -277,6 +277,33 @@ mod tests {
     }
 
     #[test]
+    fn new_sandbox_documents_e2b_cpu_count_and_memory_mb() {
+        let generated = serde_json::to_value(build_openapi()).expect("serialize OpenAPI document");
+        let checked_in: serde_json::Value =
+            serde_norway::from_str(include_str!("../../openapi.yml"))
+                .expect("parse checked-in spec");
+
+        for (label, doc) in [("generated", &generated), ("checked-in", &checked_in)] {
+            let props = &doc["components"]["schemas"]["NewSandbox"]["properties"];
+            for field in ["cpuCount", "memoryMB"] {
+                assert_eq!(
+                    props[field]["type"],
+                    serde_json::json!(["integer", "null"]),
+                    "{label} NewSandbox.{field} must be nullable integer"
+                );
+                assert_eq!(
+                    props[field]["format"], "int32",
+                    "{label} NewSandbox.{field} must carry int32 format"
+                );
+                assert_eq!(
+                    props[field]["minimum"], 1,
+                    "{label} NewSandbox.{field} must carry minimum = 1"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn sandbox_logs_v2_documents_legacy_and_composite_cursor_params() {
         let document = serde_json::to_value(build_openapi()).expect("serialize OpenAPI document");
         let params = document["paths"]["/v2/sandboxes/{sandboxID}/logs"]["get"]["parameters"]

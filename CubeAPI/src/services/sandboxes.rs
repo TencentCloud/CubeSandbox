@@ -468,10 +468,14 @@ impl SandboxService {
             restart_backoff,
             liveness_probe,
             cpu,
+            cpu_count,
             memory,
+            memory_mb,
             rootfs_size,
             ..
         } = body;
+        let cpu = resolve_sandbox_cpu_millicores(cpu, cpu_count)?;
+        let memory = resolve_sandbox_memory_mib(memory, memory_mb)?;
         let rootfs_size = normalize_optional_rootfs_size(rootfs_size)?;
         let distribution_scope = normalize_optional_distribution_scope(distribution_scope)?;
         if let Some(env_vars) = env_vars.as_ref() {
@@ -1836,6 +1840,65 @@ fn normalize_optional_distribution_scope(
     }
 }
 
+fn resolve_sandbox_cpu_millicores(
+    cpu: Option<u32>,
+    cpu_count: Option<u32>,
+) -> AppResult<Option<u32>> {
+    if matches!(cpu, Some(0)) {
+        return Err(AppError::BadRequest(
+            "cpu must be a positive integer (millicores)".to_string(),
+        ));
+    }
+    let from_count = match cpu_count {
+        None => None,
+        Some(0) => {
+            return Err(AppError::BadRequest(
+                "cpuCount must be a positive integer (vCPUs)".to_string(),
+            ));
+        }
+        Some(cores) => Some(cores.checked_mul(1000).ok_or_else(|| {
+            AppError::BadRequest(format!(
+                "cpuCount {cores} overflows millicores when converted to cpu"
+            ))
+        })?),
+    };
+
+    match (cpu, from_count) {
+        (Some(c), Some(cc)) if c != cc => Err(AppError::BadRequest(format!(
+            "conflicting cpu ({c} millicores) and cpuCount ({} vCPUs = {cc} millicores)",
+            cpu_count.unwrap_or_default()
+        ))),
+        (Some(c), _) => Ok(Some(c)),
+        (None, Some(cc)) => Ok(Some(cc)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn resolve_sandbox_memory_mib(
+    memory: Option<u32>,
+    memory_mb: Option<u32>,
+) -> AppResult<Option<u32>> {
+    if matches!(memory, Some(0)) {
+        return Err(AppError::BadRequest(
+            "memory must be a positive integer (MiB)".to_string(),
+        ));
+    }
+    if matches!(memory_mb, Some(0)) {
+        return Err(AppError::BadRequest(
+            "memoryMB must be a positive integer (MiB)".to_string(),
+        ));
+    }
+
+    match (memory, memory_mb) {
+        (Some(m), Some(mb)) if m != mb => Err(AppError::BadRequest(format!(
+            "conflicting memory ({m} MiB) and memoryMB ({mb} MiB)"
+        ))),
+        (Some(m), _) => Ok(Some(m)),
+        (None, Some(mb)) => Ok(Some(mb)),
+        (None, None) => Ok(None),
+    }
+}
+
 fn build_sandbox_resources(
     cpu: Option<u32>,
     memory: Option<u32>,
@@ -2755,7 +2818,9 @@ mod tests {
             restart_backoff: None,
             liveness_probe: None,
             cpu: None,
+            cpu_count: None,
             memory: None,
+            memory_mb: None,
             rootfs_size: None,
         }
     }
@@ -6091,7 +6156,9 @@ mod tests {
                 restart_backoff: None,
                 liveness_probe: None,
                 cpu: None,
+                cpu_count: None,
                 memory: None,
+                memory_mb: None,
                 rootfs_size: None,
             })
             .await
@@ -6184,7 +6251,9 @@ mod tests {
                 restart_backoff: None,
                 liveness_probe: None,
                 cpu: None,
+                cpu_count: None,
                 memory: None,
+                memory_mb: None,
                 rootfs_size: None,
             })
             .await
@@ -6268,7 +6337,9 @@ mod tests {
                 restart_backoff: None,
                 liveness_probe: None,
                 cpu: None,
+                cpu_count: None,
                 memory: None,
+                memory_mb: None,
                 rootfs_size: None,
             })
             .await
@@ -6355,7 +6426,9 @@ mod tests {
                 restart_backoff: None,
                 liveness_probe: None,
                 cpu: None,
+                cpu_count: None,
                 memory: None,
+                memory_mb: None,
                 rootfs_size: None,
             })
             .await
@@ -7659,6 +7732,72 @@ mod tests {
     }
 
     #[test]
+    fn resolve_sandbox_cpu_and_memory_aliases() {
+        assert_eq!(
+            super::resolve_sandbox_cpu_millicores(None, None).unwrap(),
+            None
+        );
+        assert_eq!(
+            super::resolve_sandbox_cpu_millicores(Some(4000), None).unwrap(),
+            Some(4000)
+        );
+        assert_eq!(
+            super::resolve_sandbox_cpu_millicores(None, Some(4)).unwrap(),
+            Some(4000)
+        );
+        assert_eq!(
+            super::resolve_sandbox_cpu_millicores(Some(4000), Some(4)).unwrap(),
+            Some(4000)
+        );
+        assert_bad_request(
+            super::resolve_sandbox_cpu_millicores(Some(4000), Some(2)).unwrap_err(),
+            "conflicting cpu",
+        );
+        assert_bad_request(
+            super::resolve_sandbox_cpu_millicores(Some(0), None).unwrap_err(),
+            "cpu must be a positive integer",
+        );
+        assert_bad_request(
+            super::resolve_sandbox_cpu_millicores(None, Some(0)).unwrap_err(),
+            "cpuCount must be a positive integer",
+        );
+        assert_bad_request(
+            super::resolve_sandbox_cpu_millicores(None, Some(u32::MAX)).unwrap_err(),
+            "overflows millicores",
+        );
+        assert_bad_request(
+            super::resolve_sandbox_cpu_millicores(Some(4000), Some(u32::MAX)).unwrap_err(),
+            "overflows millicores",
+        );
+
+        assert_eq!(super::resolve_sandbox_memory_mib(None, None).unwrap(), None);
+        assert_eq!(
+            super::resolve_sandbox_memory_mib(Some(2048), None).unwrap(),
+            Some(2048)
+        );
+        assert_eq!(
+            super::resolve_sandbox_memory_mib(None, Some(2048)).unwrap(),
+            Some(2048)
+        );
+        assert_eq!(
+            super::resolve_sandbox_memory_mib(Some(2048), Some(2048)).unwrap(),
+            Some(2048)
+        );
+        assert_bad_request(
+            super::resolve_sandbox_memory_mib(Some(2048), Some(4096)).unwrap_err(),
+            "conflicting memory",
+        );
+        assert_bad_request(
+            super::resolve_sandbox_memory_mib(Some(0), None).unwrap_err(),
+            "memory must be a positive integer",
+        );
+        assert_bad_request(
+            super::resolve_sandbox_memory_mib(None, Some(0)).unwrap_err(),
+            "memoryMB must be a positive integer",
+        );
+    }
+
+    #[test]
     fn build_sandbox_resources_formats_cpu_and_memory() {
         assert!(super::build_sandbox_resources(None, None).is_none());
 
@@ -7669,6 +7808,78 @@ mod tests {
         let cpu_only = super::build_sandbox_resources(Some(2000), None).unwrap();
         assert_eq!(cpu_only.cpu.as_deref(), Some("2000m"));
         assert_eq!(cpu_only.mem, None);
+    }
+
+    #[tokio::test]
+    async fn create_sandbox_maps_e2b_cpu_count_and_memory_mb_and_rejects_conflicts() {
+        let create_bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let cb = create_bodies.clone();
+
+        let service = spawn_fake_cubemaster(Router::new().route(
+            "/cube/sandbox",
+            post(move |Json(payload): Json<Value>| {
+                let cb = cb.clone();
+                async move {
+                    cb.lock().unwrap().push(payload);
+                    Json(serde_json::json!({
+                        "requestID": "req-create",
+                        "ret": { "ret_code": 0, "ret_msg": "ok" },
+                        "sandbox_id": "sb-e2b-res",
+                        "host_id": "host-1",
+                        "host_ip": "10.0.0.1",
+                        "sandbox_ip": "10.0.0.2",
+                        "traffic_access_token": "tok-1",
+                        "ext_info": {}
+                    }))
+                }
+            }),
+        ))
+        .await;
+
+        let mut e2b_req = probe_sandbox();
+        e2b_req.cpu_count = Some(4);
+        e2b_req.memory_mb = Some(4096);
+        service
+            .create_sandbox(e2b_req)
+            .await
+            .expect("create with cpuCount/memoryMB should succeed");
+
+        let mut matching_req = probe_sandbox();
+        matching_req.cpu = Some(2000);
+        matching_req.cpu_count = Some(2);
+        matching_req.memory = Some(1024);
+        matching_req.memory_mb = Some(1024);
+        service
+            .create_sandbox(matching_req)
+            .await
+            .expect("create with matching cpu/cpuCount and memory/memoryMB should succeed");
+
+        let mut conflict_cpu = probe_sandbox();
+        conflict_cpu.cpu = Some(4000);
+        conflict_cpu.cpu_count = Some(2);
+        assert_bad_request(
+            service.create_sandbox(conflict_cpu).await.unwrap_err(),
+            "conflicting cpu",
+        );
+
+        let mut conflict_mem = probe_sandbox();
+        conflict_mem.memory = Some(2048);
+        conflict_mem.memory_mb = Some(4096);
+        assert_bad_request(
+            service.create_sandbox(conflict_mem).await.unwrap_err(),
+            "conflicting memory",
+        );
+
+        let captured = create_bodies.lock().unwrap();
+        assert_eq!(
+            captured.len(),
+            2,
+            "rejected requests must not hit CubeMaster"
+        );
+        assert_eq!(captured[0]["resources"]["cpu"], serde_json::json!("4000m"));
+        assert_eq!(captured[0]["resources"]["mem"], serde_json::json!("4096Mi"));
+        assert_eq!(captured[1]["resources"]["cpu"], serde_json::json!("2000m"));
+        assert_eq!(captured[1]["resources"]["mem"], serde_json::json!("1024Mi"));
     }
 
     #[tokio::test]

@@ -19,7 +19,7 @@ Sandboxes still restore from the same warm snapshot and expand the requested vCP
 
 ## Units, Rules, and Constraints
 
-> **Unit warning**: CPU fields in REST, CLI, Go (`cpu` / `maxCpu`), Python (`cpu_count` / `max_cpu_count`), and Node.js (`cpuCount` / `maxCpuCount`) are in **millicores**, not vCPU counts — pass `2000` for **2 vCPUs**, `4000` for **4 vCPUs**, and `8000` for **8 vCPUs**. Memory fields are in **MiB**. `rootfsSize` uses **Kubernetes quantity strings** (same syntax as `writableLayerSize`, e.g. `"2560Mi"`, `"4Gi"`, `"20Gi"`).
+> **Unit warning**: CPU fields in REST, CLI, Go (`cpu` / `maxCpu`), Python (`cpu_count` / `max_cpu_count`), and Node.js (`cpuCount` / `maxCpuCount`) are in **millicores**, not vCPU counts — pass `2000` for **2 vCPUs**, `4000` for **4 vCPUs**, and `8000` for **8 vCPUs**. For E2B SDK compatibility, `POST /sandboxes` and `POST /v2/sandboxes` also accept `cpuCount` in **whole vCPUs** (converted via `cpuCount * 1000` millicores) and `memoryMB` in **MiB**; supplying conflicting `cpu`/`cpuCount` or `memory`/`memoryMB` values returns `400`. Memory fields are in **MiB**. `rootfsSize` uses **Kubernetes quantity strings** (same syntax as `writableLayerSize`, e.g. `"2560Mi"`, `"4Gi"`, `"20Gi"`).
 
 ### CPU & Memory
 
@@ -59,8 +59,8 @@ Sandboxes still restore from the same warm snapshot and expand the requested vCP
 | Template max CPU | `maxCpu` | `--max-cpu` | `max_cpu_count` | `maxCpuCount` | `MaxCPU` | Millicores (multiple of `1000`) |
 | Template max memory | `maxMemory` | `--max-memory` | `max_memory_mb` | `maxMemoryMb` | `MaxMemory` | MiB (`128` MiB step above base) |
 | Template base rootfs | `writableLayerSize` | `--writable-layer-size` | `writable_layer_size` | `writableLayerSize` | `WritableLayerSize` | Kubernetes quantity (e.g. `"2Gi"`) |
-| Sandbox CPU override | `cpu` | — | `cpu_count` | `cpuCount` | `CPU` | Millicores (multiple of `1000`) |
-| Sandbox memory override | `memory` | — | `memory_mb` | `memoryMb` | `Memory` | MiB (`128` MiB step above base) |
+| Sandbox CPU override | `cpu` (`cpuCount` E2B alias) | — | `cpu_count` | `cpuCount` | `CPU` | Millicores (`1000` multiple); REST `cpuCount` is whole vCPUs |
+| Sandbox memory override | `memory` (`memoryMB` E2B alias) | — | `memory_mb` | `memoryMb` | `Memory` | MiB (`128` MiB step above base) |
 | Sandbox rootfs override | `rootfsSize` | — | `rootfs_size` | `rootfsSize` | `RootfsSize` | Kubernetes quantity (`512Mi` step, max `1Pi`) |
 
 ## Step 1: Build a Template with Max CPU and Memory

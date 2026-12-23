@@ -2706,6 +2706,15 @@ components:
           format: int32
           description: Optional requested CPU in millicores (whole vCPUs, e.g. 4000 = 4 vCPUs, within template [cpu, maxCpu]).
           minimum: 1
+        cpuCount:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: |-
+            E2B SDK compatibility: optional requested CPU in whole vCPUs (e.g. 4 = 4000 millicores,
+            within template [cpu, maxCpu]). Validated against `cpu` when both are provided.
+          minimum: 1
         distributionScope:
           type:
           - array
@@ -2749,6 +2758,16 @@ components:
           - 'null'
           format: int32
           description: Optional requested memory in MiB (within template [memory, maxMemory], 128 MiB step).
+          minimum: 1
+        memoryMB:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: |-
+            E2B SDK compatibility: optional requested memory in MiB (alias for `memory`, within
+            template [memory, maxMemory], 128 MiB step). Validated against `memory` when both are
+            provided.
           minimum: 1
         metadata:
           oneOf:

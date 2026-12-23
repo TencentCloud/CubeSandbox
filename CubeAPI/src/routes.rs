@@ -1727,6 +1727,146 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn create_routes_accept_e2b_cpu_count_and_memory_mb_and_reject_conflicts() {
+        use axum::{extract::State, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Capture {
+            bodies: Arc<Mutex<Vec<Value>>>,
+        }
+
+        async fn create_handler(
+            State(capture): State<Capture>,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            capture.bodies.lock().unwrap().push(body);
+            Json(serde_json::json!({
+                "requestID": "req-create",
+                "sandbox_id": "sb-e2b-size",
+                "ret": { "ret_code": 0, "ret_msg": "ok" }
+            }))
+        }
+
+        let captured = Capture::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock CubeMaster listener should bind");
+        let address = listener.local_addr().expect("mock CubeMaster address");
+        let server_capture = captured.clone();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/cube/sandbox", post(create_handler))
+                    .with_state(server_capture),
+            )
+            .await
+            .expect("mock CubeMaster server should run");
+        });
+
+        let config = ServerConfig {
+            cubemaster_url: format!("http://{address}"),
+            ..Default::default()
+        };
+        let state = AppState::new(config, arc(NoopLogger)).await;
+        let server = TestServer::new(build_router(state)).expect("router should build");
+
+        for path in ["/sandboxes", "/v2/sandboxes"] {
+            let resp = server
+                .post(path)
+                .json(&serde_json::json!({
+                    "templateID": "tpl-1",
+                    "cpuCount": 4,
+                    "memoryMB": 4096
+                }))
+                .await;
+            assert_eq!(
+                resp.status_code(),
+                StatusCode::CREATED,
+                "{path}: {}",
+                resp.text()
+            );
+        }
+
+        let matching = server
+            .post("/v2/sandboxes")
+            .json(&serde_json::json!({
+                "templateID": "tpl-1",
+                "cpu": 4000,
+                "cpuCount": 4,
+                "memory": 2048,
+                "memoryMB": 2048
+            }))
+            .await;
+        assert_eq!(
+            matching.status_code(),
+            StatusCode::CREATED,
+            "{}",
+            matching.text()
+        );
+
+        for (path, payload, expected_msg) in [
+            (
+                "/sandboxes",
+                serde_json::json!({"templateID": "tpl-1", "cpu": 4000, "cpuCount": 2}),
+                "conflicting cpu",
+            ),
+            (
+                "/v2/sandboxes",
+                serde_json::json!({"templateID": "tpl-1", "memory": 2048, "memoryMB": 4096}),
+                "conflicting memory",
+            ),
+            (
+                "/v2/sandboxes",
+                serde_json::json!({"templateID": "tpl-1", "cpuCount": 0}),
+                "cpuCount must be a positive integer",
+            ),
+            (
+                "/sandboxes",
+                serde_json::json!({"templateID": "tpl-1", "memoryMB": 0}),
+                "memoryMB must be a positive integer",
+            ),
+            (
+                "/v2/sandboxes",
+                serde_json::json!({"templateID": "tpl-1", "cpuCount": u32::MAX}),
+                "overflows millicores",
+            ),
+        ] {
+            let resp = server.post(path).json(&payload).await;
+            assert_eq!(
+                resp.status_code(),
+                StatusCode::BAD_REQUEST,
+                "{path}: {}",
+                resp.text()
+            );
+            let err: crate::models::ApiError = resp.json();
+            assert_eq!(err.code, 400);
+            assert!(
+                err.message.contains(expected_msg),
+                "{path} expected '{expected_msg}' in '{}'",
+                err.message
+            );
+        }
+
+        let bodies = captured.bodies.lock().unwrap();
+        assert_eq!(
+            bodies.len(),
+            3,
+            "only the 3 valid create requests should reach CubeMaster"
+        );
+        for (idx, expected_mem) in [(0, "4096Mi"), (1, "4096Mi"), (2, "2048Mi")] {
+            assert_eq!(bodies[idx]["resources"]["cpu"], serde_json::json!("4000m"));
+            assert_eq!(
+                bodies[idx]["resources"]["mem"],
+                serde_json::json!(expected_mem)
+            );
+            assert!(bodies[idx].get("cpuCount").is_none());
+            assert!(bodies[idx].get("memoryMB").is_none());
+        }
+    }
+
     async fn sandbox_list_server<F, Fut>(list_handler: F) -> TestServer
     where
         F: Fn(Json<Value>) -> Fut + Clone + Send + 'static,
