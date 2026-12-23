@@ -570,6 +570,14 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- if not .Values.cubeEgress.network.ingressInterface }}
 {{- fail "cubeEgress.network.ingressInterface is required" }}
 {{- end }}
+{{- $egressAdminPort := int (.Values.cubeEgress.adminPort | default 9091) -}}
+{{- $egressMetricsPort := int (.Values.cubeEgress.metricsPort | default 19091) -}}
+{{- if or (lt $egressMetricsPort 1) (gt $egressMetricsPort 65535) }}
+{{- fail "cubeEgress.metricsPort must be between 1 and 65535" }}
+{{- end }}
+{{- if eq $egressMetricsPort $egressAdminPort }}
+{{- fail "cubeEgress.metricsPort must differ from cubeEgress.adminPort" }}
+{{- end }}
 {{- if .Values.volumeCos.enabled }}
 {{- if and (not .Values.volumeCos.existingSecret) (or (not .Values.volumeCos.secretId) (not .Values.volumeCos.secretKey) (not .Values.volumeCos.bucket)) }}
 {{- fail "volumeCos.enabled=true requires volumeCos.existingSecret or volumeCos.secretId/secretKey/bucket" }}

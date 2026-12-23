@@ -59,8 +59,9 @@ and (when `observability.logs.enabled=true`) sandbox `stdout`/`stderr` logs. The
 `observability.metrics.components.targets` (on by default: CubeMaster `:8089`,
 CubeTemplateCenter `:8090`, CubeAPI `:13000`, CubeOps `:3010`, plus CubeProxy
 when `cubeProxy.metrics` is enabled on a non-loopback listen). `node-otelcol`
-also scrapes node-local CubeEgress (`127.0.0.1:9091`, when
-`cubeNode.hostNetwork=true`) and, when Cubestor is
+also scrapes CubeEgress (`127.0.0.1:9091` when `cubeNode.hostNetwork=true`, or
+the same-node `cube-node` Pod's dedicated `egress-metrics` port `:19091` bound
+to `status.podIP` when `cubeNode.hostNetwork=false`) and, when Cubestor is
 enabled, Cubestor (`127.0.0.1:19092`). Setting both `observability.logs.enabled=true` and
 `observability.logs.components.enabled=true` adds component logs:
 `component-otelcol` tails allowlisted control-plane containers under
@@ -935,7 +936,7 @@ durations, see [Distributed Tracing](https://cubesandbox.com/guide/tracing) /
 
 CubeEgress always runs inside the Cube Node Big Pod:
 
-- `cube-egress` mounts `/etc/cube/ca` and exposes the loopback admin API on `127.0.0.1:9091` by default (`cubeEgress.adminPort` / `CUBE_EGRESS_ADMIN_PORT`);
+- `cube-egress` mounts `/etc/cube/ca` and exposes the loopback admin API on `127.0.0.1:9091` by default (`cubeEgress.adminPort` / `CUBE_EGRESS_ADMIN_PORT`). In Pod-network mode (`cubeNode.hostNetwork=false`), it also opens a dedicated read-only `/metrics` listener on `status.podIP:19091` (`cubeEgress.metricsPort` / `CUBE_EGRESS_METRICS_LISTEN`) for `node-otelcol` Pod discovery while `:9091` remains loopback-only;
 - `cube-egress-net` waits for the `cube-dev` interface, applies the upstream `CubeEgress/scripts/cube-egress-iptables-init.sh` rules, periodically reapplies them, and removes them on Pod termination;
 - CubeMaster and CubeAPI both mount the same CA Secret at `/etc/cube/ca` so template CA bake and AgentHub/OpenClaw CA injection use the same trust root.
 

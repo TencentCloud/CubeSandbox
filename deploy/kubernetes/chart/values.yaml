@@ -1192,6 +1192,10 @@ cubeEgress:
   # colliding with CubeProxy plaintext gRPC on 9090. Keep cubeNode / Cubelet
   # cube_egress_admin_url in sync (chart sets CUBE_EGRESS_ADMIN_PORT on both).
   adminPort: 9091
+  # Dedicated Prometheus /metrics port bound to status.podIP in Pod-network
+  # mode (cubeNode.hostNetwork=false) so node-otelcol can scrape CubeEgress
+  # while adminPort (:9091) stays loopback-only. Ignored when hostNetwork=true.
+  metricsPort: 19091
   bootstrapURL: http://127.0.0.1:9998/v1/policies/dump
   debugDump: false
   ca:

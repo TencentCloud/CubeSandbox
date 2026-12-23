@@ -43,6 +43,9 @@
 {{- $grafPort := int ($obs.backend.grafana.port | default 3001) -}}
 {{- $cubeletMetricsTarget := $obs.otelCollector.cubeletMetricsTarget | default "" -}}
 {{- $discoverCubelet := or (eq $cubeletMetricsTarget "") (eq $cubeletMetricsTarget "127.0.0.1:9998") -}}
+{{- $nodeCompMetrics := ($obs.metrics.components | default dict).enabled -}}
+{{- $nodeCompMetricsEnabled := or (eq $nodeCompMetrics nil) $nodeCompMetrics -}}
+{{- $discoverCubeEgress := and (not .Values.cubeNode.hostNetwork) $nodeCompMetricsEnabled -}}
 {{- $otelStateHostPath := $obs.otelCollector.stateHostPath | default "/var/lib/cube-sandbox/otelcol-k8s" -}}
 {{- if not (hasPrefix "/" $otelStateHostPath) -}}
 {{- fail "observability.otelCollector.stateHostPath must be an absolute host path" -}}
@@ -244,7 +247,7 @@
 {{- if and $obs.logs.enabled (eq $logsEs "") (eq $logsOtlp "") -}}
 {{- fail "observability.logs.enabled=true requires observability.logs.esEndpoint or observability.logs.otlpEndpoint when the in-cluster backend is disabled" -}}
 {{- end -}}
-{{- if and .Values.cubeNode.enabled $discoverCubelet }}
+{{- if and .Values.cubeNode.enabled (or $discoverCubelet $discoverCubeEgress) }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role

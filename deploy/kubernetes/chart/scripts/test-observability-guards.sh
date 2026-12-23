@@ -53,6 +53,10 @@ if grep -Fq 'component-otelcol' "$TMP_DIR/no-components.yaml"; then
   echo "component Collector must not render with both component switches off" >&2
   exit 1
 fi
+if grep -Fq 'job_name: cubesandbox-cube-egress' "$TMP_DIR/no-components.yaml"; then
+  echo "CubeEgress discovery must not render when component metrics are disabled" >&2
+  exit 1
+fi
 grep -Fq 'path: /-/ready' "$TMP_DIR/default.yaml"
 grep -Fq 'prom/prometheus:v3.13.4' "$TMP_DIR/default.yaml"
 grep -Fq 'created-timestamp-zero-ingestion' "$TMP_DIR/default.yaml"
@@ -69,9 +73,37 @@ if grep -Fq 'component: "cube-egress"' "$TMP_DIR/default.yaml"; then
   echo "cube-egress loopback scrape must stay off when cubeNode.hostNetwork=false" >&2
   exit 1
 fi
+# Pod-network mode exposes a dedicated Pod-IP metrics port and discovers it into cubesandbox-components.
+grep -Fq 'job_name: cubesandbox-cube-egress' "$TMP_DIR/default.yaml"
+grep -Fq 'regex: "cube-egress;egress-metrics;true"' "$TMP_DIR/default.yaml"
+grep -Fq 'target_label: job' "$TMP_DIR/default.yaml"
+grep -Fq 'replacement: "cubesandbox-components"' "$TMP_DIR/default.yaml"
+grep -Fq 'name: CUBE_EGRESS_POD_IP' "$TMP_DIR/default.yaml"
+grep -Fq 'name: CUBE_EGRESS_METRICS_LISTEN' "$TMP_DIR/default.yaml"
+grep -Fq 'value: "$(CUBE_EGRESS_POD_IP):19091"' "$TMP_DIR/default.yaml"
+grep -Fq 'name: egress-metrics' "$TMP_DIR/default.yaml"
+if grep -Fq 'targets: ["127.0.0.1:9091"]' "$TMP_DIR/default.yaml"; then
+  echo "Pod-network CubeEgress scrape must not target node loopback" >&2
+  exit 1
+fi
 render --set cubeNode.hostNetwork=true > "$TMP_DIR/hostnet.yaml"
 grep -Fq 'component: "cube-egress"' "$TMP_DIR/hostnet.yaml"
 grep -Fq '127.0.0.1:9091' "$TMP_DIR/hostnet.yaml"
+if grep -Fq 'job_name: cubesandbox-cube-egress' "$TMP_DIR/hostnet.yaml"; then
+  echo "host-network CubeEgress scrape must stay on the loopback target" >&2
+  exit 1
+fi
+if grep -Fq 'CUBE_EGRESS_METRICS_LISTEN' "$TMP_DIR/hostnet.yaml"; then
+  echo "host-network CubeEgress must not enable the dedicated Pod-IP metrics listener" >&2
+  exit 1
+fi
+if helm template obs "$CHART_DIR" -n cube-system \
+  --set-string mysql.password=render-only --set-string mysql.rootPassword=render-only --set-string redis.password=render-only \
+  --set cubeEgress.metricsPort=9091 > "$TMP_DIR/egress-port-conflict.yaml" 2> "$TMP_DIR/egress-port-conflict.err"; then
+  echo "cubeEgress.metricsPort equal to adminPort must fail Helm rendering" >&2
+  exit 1
+fi
+grep -Fq 'cubeEgress.metricsPort must differ from cubeEgress.adminPort' "$TMP_DIR/egress-port-conflict.err"
 # Set explicitly so the off case does not depend on the chart default.
 render --set cubeCubestor.enabled=false > "$TMP_DIR/cubestor-off.yaml"
 if grep -Fq 'component: "cubestor"' "$TMP_DIR/cubestor-off.yaml"; then
@@ -105,6 +137,8 @@ render --set-string observability.otelCollector.scrapeInterval=1m > "$TMP_DIR/re
 render --set-string observability.otelCollector.cubeletMetricsTarget=10.0.0.5:9998 > "$TMP_DIR/static-target.yaml"
 [ "$(grep -Fc 'targets: ["10.0.0.5:9998"]' "$TMP_DIR/static-target.yaml")" -eq 3 ] || {
   echo "static cubeletMetricsTarget must apply to resource, network, and cubelet jobs" >&2; exit 1; }
+grep -Fq 'job_name: cubesandbox-cube-egress' "$TMP_DIR/static-target.yaml"
+grep -Fq 'name: obs-cube-node-otelcol-pods' "$TMP_DIR/static-target.yaml"
 echo "OK network job keeps a fixed cadence and shares Cubelet targets"
 
 if render --set-string observability.backend.grafana.adminPassword=short \
@@ -188,8 +222,8 @@ for f in node-cm node-ds component-cm component-ds; do
   [ -s "$TMP_DIR/$f.yaml" ] || { echo "could not locate rendered $f document" >&2; exit 1; }
 done
 grep -Fq 'endpoint: 127.0.0.1:13133' "$TMP_DIR/node-cm.yaml"
-[ "$(grep -Fc 'kubernetes_sd_configs:' "$TMP_DIR/node-cm.yaml")" -eq 3 ] || {
-  echo "resource, network, and cubelet jobs must discover the same-node Cubelet Pod" >&2; exit 1; }
+[ "$(grep -Fc 'kubernetes_sd_configs:' "$TMP_DIR/node-cm.yaml")" -eq 4 ] || {
+  echo "resource, network, cubelet, and cube-egress jobs must discover same-node Pods" >&2; exit 1; }
 grep -Fq 'label: "app.kubernetes.io/instance=obs,app.kubernetes.io/component=cube-node"' "$TMP_DIR/node-cm.yaml"
 grep -Fq 'field: "spec.nodeName=${env:CUBE_NODE_NAME}"' "$TMP_DIR/node-cm.yaml"
 grep -Fq 'regex: "cubelet;cubelet-http;true"' "$TMP_DIR/node-cm.yaml"
