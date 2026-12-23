@@ -314,7 +314,7 @@ func TestPortRulesInstallAndLearn(t *testing.T) {
 	const ifindex = uint32(94)
 	newPolicyManagerTest(t, ifindex)
 
-	allow := []string{"203.0.113.10:993:tcp", "imap.example.com:993:tcp", "*.example.com:465:tcp"}
+	allow := []string{"203.0.113.10/32:993:tcp", "imap.example.com:993:tcp", "*.example.com:465:tcp"}
 	if err := applyPolicyPlan(ifindex, MVMOptions{AllowOut: &allow}); err != nil {
 		t.Fatalf("applyPolicyPlan: %v", err)
 	}
