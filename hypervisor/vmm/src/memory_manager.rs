@@ -13,6 +13,7 @@ use crate::pagemap_anon::{
 };
 #[cfg(test)]
 use crate::pagemap_anon::{scan_pagemap_residency, PageResidency};
+use crate::snapshot_image::{rebase_image, ImageLayout};
 use crate::soft_dirty::{
     clear_soft_dirty, filter_memory_ranges_by_anon_and_soft_dirty, probe_soft_dirty_support,
 };
@@ -42,6 +43,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom};
 use std::ops::Deref;
 use std::os::fd::AsFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::result;
@@ -56,13 +58,14 @@ use vm_device::BusDevice;
 use vm_memory::bitmap::AtomicBitmap;
 use vm_memory::guest_memory::FileOffset;
 use vm_memory::{
-    mmap::MmapRegionError, Address, Error as MmapError, GuestAddress, GuestAddressSpace,
+    mmap::MmapRegionError, Address, Bytes, Error as MmapError, GuestAddress, GuestAddressSpace,
     GuestMemory, GuestMemoryAtomic, GuestMemoryError, GuestMemoryRegion, GuestUsize, MmapRegion,
     ReadVolatile,
 };
 use vm_migration::{
     protocol::MemoryRange, protocol::MemoryRangeTable, Migratable, MigratableError, Pausable,
-    Snapshot, SnapshotConfig, SnapshotDataSection, SnapshotType, Snapshottable, Transportable,
+    Snapshot, SnapshotCaptureStrategy, SnapshotConfig, SnapshotDataSection, SnapshotType,
+    Snapshottable, Transportable,
 };
 
 pub const MEMORY_MANAGER_ACPI_SIZE: usize = 0x18;
@@ -3204,6 +3207,21 @@ impl Transportable for MemoryManager {
         _snapshot: &Snapshot,
         config: &SnapshotConfig,
     ) -> result::Result<(), MigratableError> {
+        if let Some(SnapshotCaptureStrategy::ContentRebaseV1) = config.capture_strategy {
+            if self.dirty_log
+                || !matches!(config.snapshot_type, SnapshotType::Full)
+                || !config.include_memory
+            {
+                return Err(MigratableError::MigrateSend(anyhow!(
+                    "Content rebase requires a full pause capture without migration dirty logging"
+                )));
+            }
+            let target = MemorySnapshotFile::from_snapshot_url(
+                &config.destination_url,
+                config.memory_vol_url.as_deref(),
+            )?;
+            return self.send_content_rebase_memory(&target);
+        }
         if self.snapshot_memory_ranges.is_empty() {
             return Ok(());
         }
@@ -3889,6 +3907,82 @@ fn ensure_sparse_full_file_size(
 }
 
 impl MemoryManager {
+    fn send_content_rebase_memory(
+        &self,
+        target: &MemorySnapshotFile,
+    ) -> result::Result<(), MigratableError> {
+        const XFS_SUPER_MAGIC: i64 = 0x5846_5342;
+        let fail = |e: io::Error| MigratableError::MigrateSend(e.into());
+        if !target.is_external() {
+            return Err(MigratableError::MigrateSend(anyhow!(
+                "Content rebase requires a staged external memory clone"
+            )));
+        }
+        // Cubelet owns the unpublished staging object and serializes its only
+        // writer. Do not reopen the path between the comparison and writes.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(target.path())
+            .map_err(fail)?;
+        let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatfs(file.as_raw_fd(), &mut fs) } != 0 {
+            return Err(fail(io::Error::last_os_error()));
+        }
+        let metadata = file.metadata().map_err(fail)?;
+        if fs.f_type as i64 != XFS_SUPER_MAGIC || !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(MigratableError::MigrateSend(anyhow!(
+                "Content rebase requires a regular XFS clone with one link"
+            )));
+        }
+        let layout = ImageLayout::new(
+            self.snapshot_memory_ranges
+                .regions()
+                .iter()
+                .map(|r| (r.gpa, r.length)),
+            host_page_size() as usize,
+        )
+        .map_err(fail)?;
+        let guest_memory = self.guest_memory.memory();
+        if layout.ranges().len() != self.guest_ram_mappings.len()
+            || layout.ranges().iter().any(|r| {
+                !self
+                    .guest_ram_mappings
+                    .iter()
+                    .any(|m| !m.virtio_mem && m.gpa == r.gpa && m.size == r.len)
+                    || !guest_memory
+                        .find_region(GuestAddress(r.gpa))
+                        .is_some_and(|region| {
+                            region.start_addr().raw_value() == r.gpa && region.len() == r.len
+                        })
+            })
+        {
+            return Err(MigratableError::MigrateSend(anyhow!(
+                "Content rebase requires complete, region-aligned guest RAM coverage"
+            )));
+        }
+        let stats = rebase_image(&layout, &file, |gpa, bytes| {
+            guest_memory
+                .read_slice(bytes, GuestAddress(gpa))
+                .map_err(io::Error::other)
+        })
+        .map_err(fail)?;
+        let flush_started = std::time::Instant::now();
+        file.sync_data().map_err(fail)?;
+        info!(
+            "p6b: content rebase complete: compared_bytes={} diff_bytes={} written_bytes={} writes={} compare_ms={:.1} write_ms={:.1} flush_ms={:.1}",
+            stats.compared_bytes,
+            stats.diff_bytes,
+            stats.diff_bytes,
+            stats.runs,
+            stats.read_compare_time.as_secs_f64() * 1000.0,
+            stats.emit_time.as_secs_f64() * 1000.0,
+            flush_started.elapsed().as_secs_f64() * 1000.0,
+        );
+        Ok(())
+    }
+
     fn send_sparse_full_memory(
         &self,
         memory_file_target: &MemorySnapshotFile,
