@@ -282,12 +282,26 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 	rsp.RootfsDev = newRootfs.DevPath
 	rsp.NewGen = newRootfs.Gen
 	rsp.MemoryVol = refs.Memory.Name
+	// Stamp the restore-base memory fingerprint while the package memory
+	// object is still activated (the deferred deactivate below may release
+	// it once this function returns). A fingerprint failure here is not
+	// fatal: the binding records without one and the next capture tier
+	// falls back to trust-on-first-use for this base.
+	rollbackMemoryFingerprint := ""
+	if refs.Memory != nil && refs.Memory.DevPath != "" {
+		if fp, fpErr := fingerprintMemoryObject(refs.Memory); fpErr != nil {
+			stepLog.Warnf("rollback memory lineage: fingerprint %s failed: %v; capture gate degrades to trust-on-first-use", refs.Memory.Name, fpErr)
+		} else {
+			rollbackMemoryFingerprint = fp
+		}
+	}
 	if err := activateAndPersistRollbackGuestMetricsEpoch(
 		finalizeCtx,
 		s.cubeboxMgr.cubeboxManger,
 		cb,
 		req.GetSnapshotID(),
 		rsp.NewGen,
+		rollbackMemoryFingerprint,
 	); err != nil {
 		stepLog.Warnf("rollback succeeded but guest metrics epoch remains pending or prepared: %v", err)
 	}

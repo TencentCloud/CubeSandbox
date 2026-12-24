@@ -259,6 +259,17 @@ func (cb *CubeBox) BindRollbackBase(snapshotID string, sandboxGen uint32) {
 	})
 }
 
+// BindRollbackBaseWithFingerprint also stamps the base volume's memfp
+// fingerprint recorded at the trusted rollback moment, so any capture tier
+// cloning this base later can re-verify it.
+func (cb *CubeBox) BindRollbackBaseWithFingerprint(snapshotID string, sandboxGen uint32, fingerprint string) {
+	cb.bindMemoryBase(snapshotID, fingerprint, func(l *MemoryLineage, base *MemoryBase) {
+		l.Runtime = base
+		l.Restore = &MemoryBase{SnapshotID: base.SnapshotID, SandboxGen: sandboxGen, Fingerprint: base.Fingerprint}
+		l.RollbackGuards = nil
+	})
+}
+
 // BindLaunchAncestorOnce records the start image the first time it is known.
 // Later calls do not overwrite it, so Resume cannot replace a customer
 // snapshot with the pause package.

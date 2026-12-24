@@ -93,6 +93,7 @@ func activateAndPersistRollbackGuestMetricsEpoch(
 	cb *cubeboxstore.CubeBox,
 	snapshotID string,
 	sandboxGen uint32,
+	memoryFingerprint string,
 ) error {
 	if syncer == nil {
 		return fmt.Errorf("guest metrics epoch syncer is required")
@@ -108,7 +109,10 @@ func activateAndPersistRollbackGuestMetricsEpoch(
 	if err := cb.ActivatePreparedGuestMetricsEpoch(epoch.Generation); err != nil {
 		return err
 	}
-	cb.BindRollbackBase(snapshotID, sandboxGen)
+	// The memory fingerprint is stamped at the moment the restore base is
+	// rebound: from here on, any capture tier cloning this base re-verifies
+	// it, and drift means the snapshot chain is no longer trustworthy.
+	cb.BindRollbackBaseWithFingerprint(snapshotID, sandboxGen, memoryFingerprint)
 	if err := syncer.SyncByID(ctx, cb.ID); err != nil {
 		// The shim already confirmed the restore. Disable soft-dirty capture
 		// but keep the actual backing and generation for List and cleanup.

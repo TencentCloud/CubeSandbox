@@ -134,11 +134,12 @@ func TestActivateAndPersistRollbackGuestMetricsEpochAdvancesBindings(t *testing.
 	require.NoError(t, cb.PrepareRollbackGuestMetricsEpoch(startedAt))
 	syncer := &guestMetricsEpochSyncerFake{}
 
-	require.NoError(t, activateAndPersistRollbackGuestMetricsEpoch(context.Background(), syncer, cb, "snapshot", 42))
+	require.NoError(t, activateAndPersistRollbackGuestMetricsEpoch(context.Background(), syncer, cb, "snapshot", 42, "memfp-v1:rollback-fp"))
 	require.Equal(t, cubeboxstore.GuestMetricsEpochPending, cb.GuestMetricsEpoch.State)
 	require.Equal(t, "snapshot", cb.RuntimeBaseID())
 	require.Equal(t, "snapshot", cb.RestoreBaseID())
 	require.Equal(t, uint32(42), cb.RestoreBase().SandboxGen)
+	require.Equal(t, "memfp-v1:rollback-fp", cb.RestoreBaseFingerprint())
 	require.Equal(t, []string{"sandbox"}, syncer.syncIDs)
 }
 
@@ -152,7 +153,7 @@ func TestActivateRollbackGuestMetricsEpochKeepsBackingOnPersistenceFailure(t *te
 	previousEpoch := cb.GuestMetricsEpochCopy()
 	syncer := &guestMetricsEpochSyncerFake{err: errors.New("metadata store unavailable")}
 
-	err := activateAndPersistRollbackGuestMetricsEpoch(ctx, syncer, cb, "snap-target", 42)
+	err := activateAndPersistRollbackGuestMetricsEpoch(ctx, syncer, cb, "snap-target", 42, "")
 	require.ErrorContains(t, err, "persist activated guest metrics epoch")
 	require.Equal(t, previousEpoch, cb.GuestMetricsEpochCopy())
 	require.Empty(t, cb.RuntimeBaseID())
