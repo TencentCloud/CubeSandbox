@@ -26,6 +26,19 @@ import (
 
 const testMemoryVolume = "tpl-snap-test-memory"
 
+func (s *HybridStore) loadMemoryDevices(dir string, ttl time.Duration, owners map[string][]string) error {
+	m, err := s.loadDevices(dir, ttl, "memory", owners)
+	if err != nil {
+		return err
+	}
+	s.memory = m
+	return nil
+}
+
+func (s *HybridStore) sweepMemory(ctx context.Context, now time.Time) {
+	s.sweepDevices(ctx, s.memory, now)
+}
+
 // Use a real fd on a temporary file, with a synthetic device identity.
 func memoryStore(t *testing.T) (*HybridStore, *[]string) {
 	t.Helper()
@@ -69,10 +82,10 @@ func TestMemoryDeviceIdleTTL(t *testing.T) {
 	c := takeRef(t, s, "a")
 	s.releaseMemory(testMemoryVolume, a) // late callback for the same sandbox
 	require.Len(t, s.memory.get(testMemoryVolume).refs, 1)
-	require.NoError(t, s.evictMemory(ctx, testMemoryVolume, old))
+	require.NoError(t, s.evictDevice(ctx, s.memory, testMemoryVolume, old))
 	s.releaseMemory(testMemoryVolume, c)
 	require.NotSame(t, old, s.memory.get(testMemoryVolume))
-	require.NoError(t, s.evictMemory(ctx, testMemoryVolume, old))
+	require.NoError(t, s.evictDevice(ctx, s.memory, testMemoryVolume, old))
 	require.Empty(t, *calls)
 	s.sweepMemory(ctx, s.memory.get(testMemoryVolume).idle.Add(time.Minute))
 	require.Nil(t, s.memory.get(testMemoryVolume))
@@ -98,7 +111,7 @@ func TestMemoryDeviceDetachWins(t *testing.T) {
 	}
 	done := make(chan error, 2)
 	go func() {
-		done <- s.evictMemory(ctx, testMemoryVolume, d)
+		done <- s.evictDevice(ctx, s.memory, testMemoryVolume, d)
 	}()
 	<-entered
 	go func() {
@@ -141,7 +154,7 @@ func TestMemoryDeviceRestart(t *testing.T) {
 	old := s.memory.get(testMemoryVolume)
 	oldPin := old.pin
 	dir := s.memory.dir
-	s.runMemorySweep()
+	s.runDeviceSweep(s.memory)
 	require.NoError(t, s.Close(ctx))
 	require.Nil(t, old.pin)
 	_, err := oldPin.Stat()
@@ -266,7 +279,7 @@ func TestMemoryDeviceRollback(t *testing.T) {
 func TestMemoryDeviceDynamicTimer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, calls := memoryStore(t)
-		s.runMemorySweep()
+		s.runDeviceSweep(s.memory)
 		defer s.Close(t.Context())
 		synctest.Wait()
 		time.Sleep(time.Hour) // empty queue
@@ -300,7 +313,7 @@ func TestMemoryDeviceFIFO(t *testing.T) {
 			id, _ := s.deviceIdentity(name)
 			m.replace(name, &memoryDevice{memoryAttachment: memoryAttachment{Binding: id, Path: name}})
 		}
-		s.runMemorySweep()
+		s.runDeviceSweep(s.memory)
 		defer s.Close(t.Context())
 		add("a")
 		time.Sleep(10 * time.Second)
@@ -332,7 +345,7 @@ func TestMemoryDeviceTimerRetry(t *testing.T) {
 			return run(ctx, cli, args...)
 		}
 		refID := takeRef(t, s, "vm")
-		s.runMemorySweep()
+		s.runDeviceSweep(s.memory)
 		defer s.Close(t.Context())
 		s.releaseMemory(testMemoryVolume, refID)
 		time.Sleep(119 * time.Second)
@@ -1807,4 +1820,35 @@ func TestMemoryDeviceAcquireTrimsSnapshotID(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, refID)
 	s.releaseMemory(testMemoryVolume, refID)
+}
+
+func TestMemoryDeviceConcurrentCloseRejectsAcquire(t *testing.T) {
+	s, calls := memoryStore(t)
+	s.runDeviceSweep(s.memory)
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = s.Close(t.Context())
+		}()
+	}
+	wg.Wait()
+	before := len(*calls)
+	_, _, _, err := s.acquireMemory(t.Context(), testMemoryVolume, "sb", "")
+	require.ErrorContains(t, err, "pool closed")
+	require.Len(t, *calls, before)
+}
+
+func TestMemoryDeviceCloseDuringDetach(t *testing.T) {
+	s, _ := memoryStore(t)
+	ref := takeRef(t, s, "sb")
+	s.releaseMemory(testMemoryVolume, ref)
+	// Close after detach has started, while it is verifying the binding.
+	read := s.readDevice
+	s.readDevice = func(path string) (cubestorDeviceIdentity, error) {
+		require.NoError(t, s.Close(t.Context()))
+		return read(path)
+	}
+	require.NoError(t, s.DeleteByKind(t.Context(), testMemoryVolume, cowKindVolume))
 }

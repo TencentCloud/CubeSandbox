@@ -175,6 +175,7 @@ type HybridStore struct {
 	run         cubestorCommandRunner
 
 	memory *memoryDevices
+	image  *memoryDevices
 
 	devMu         sync.Mutex
 	devEpoch      uint64
@@ -1456,16 +1457,22 @@ func (s *HybridStore) prepareLocked(ctx context.Context, name string, immutableS
 }
 
 func (s *HybridStore) deactivateLocked(ctx context.Context, name string) error {
-	if s.memory != nil {
-		s.memory.mu.Lock()
-		d := s.memory.entries[name]
-		inUse := len(s.memory.pending[name]) > 0 || (d != nil && len(d.refs) > 0)
-		s.memory.mu.Unlock()
+	for _, pool := range []*memoryDevices{s.memory, s.image} {
+		if pool == nil {
+			continue
+		}
+		pool.mu.Lock()
+		d := pool.entries[name]
+		inUse := len(pool.pending[name]) > 0 || (d != nil && len(d.refs) > 0)
+		pool.mu.Unlock()
 		if inUse {
+			if pool == s.image {
+				return fmt.Errorf("%w: cubestor image %s still in use", ErrCubestorBusy, name)
+			}
 			return fmt.Errorf("cubestor memory %s still in use", name)
 		}
 		if d != nil {
-			return s.detachMemory(ctx, name, d)
+			return s.detachManagedDevice(ctx, pool, name, d)
 		}
 	}
 	// Let Cubestor locate and flush the export even when its binding is stale.
@@ -1715,19 +1722,25 @@ func (s *HybridStore) GetMetrics(ctx context.Context) (map[string]uint64, error)
 		"snapshot_count": 0,
 		"local_objects":  0,
 	}
-	if s.memory != nil {
-		s.memory.mu.Lock()
-		for _, d := range s.memory.entries {
-			metrics["memory_devices"]++
-			metrics["memory_refs"] += uint64(len(d.refs))
+	for _, pool := range []*memoryDevices{s.memory, s.image} {
+		if pool == nil {
+			continue
+		}
+		prefix := pool.kindLabel()
+		devices, refs := prefix+"_devices", prefix+"_refs"
+		idle, pins := prefix+"_devices_idle", prefix+"_pins"
+		pool.mu.Lock()
+		for _, d := range pool.entries {
+			metrics[devices]++
+			metrics[refs] += uint64(len(d.refs))
 			if !d.idle.IsZero() {
-				metrics["memory_devices_idle"]++
+				metrics[idle]++
 			}
 			if d.pin != nil {
-				metrics["memory_pins"]++
+				metrics[pins]++
 			}
 		}
-		s.memory.mu.Unlock()
+		pool.mu.Unlock()
 	}
 	// Scan only the node-local XFS overlay directory; sharedDir holds objects
 	// across the entire cluster on JuiceFS, where O(N) FUSE stats stall metrics.
@@ -1763,6 +1776,9 @@ func (s *HybridStore) Close(_ context.Context) error {
 	}
 	if s.memory != nil {
 		s.memory.stop()
+	}
+	if s.image != nil {
+		s.image.stop()
 	}
 	s.devMu.Lock()
 	clear(s.ownedDevice)

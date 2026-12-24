@@ -196,6 +196,8 @@ dynamic_config_path = "/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.
     cubestorcli_path = "/usr/local/bin/cubestorcli"
     # Keep the memory device and its cache fd for this many idle seconds (0 uses 60).
     memory_device_idle_ttl = 60
+    # Keep the shared ext4 image device and its cache fd for this many idle seconds (0 uses 60).
+    image_device_idle_ttl = 60
     # Fallback used only when config_path is empty or unset; when cubestor.conf
     # is readable its control-socket wins.
     socket_path = "/run/cubestor/cubestord.ctl"
