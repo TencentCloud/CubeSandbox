@@ -39,6 +39,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/disk"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/memfp"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/recov"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
@@ -1093,7 +1094,7 @@ func (l *local) prefetchRestoreMemoryVolURL(ctx context.Context, opts *workflow.
 	// file:///dev/nvmeXn1 from a previous activate on this or another node.
 	// Always resolve the catalog vol name and Activate for the live path.
 	backend := createContextStorageBackend(opts)
-	volumeName, volumeKind, err := l.resolveSnapshotMemoryVolFromCatalog(ctx, backend, annotations)
+	volumeName, volumeKind, memoryFingerprint, err := l.resolveSnapshotMemoryVolFromCatalog(ctx, backend, annotations)
 	if err != nil {
 		return "", nil, err
 	}
@@ -1143,6 +1144,13 @@ func (l *local) prefetchRestoreMemoryVolURL(ctx context.Context, opts *workflow.
 	if err != nil {
 		return "", nil, fmt.Errorf("resolve snapshot memory volume %s: %w", volumeName, err)
 	}
+	// The volume about to be mapped MAP_PRIVATE - directly (XFS) or through a
+	// runtime-snapshot resolver - must still match what the catalog recorded
+	// at publish; an empty record (legacy entry, or a producer that could not
+	// fingerprint) skips the check.
+	if err := verifyRestoreMemoryFingerprint(devPath, memoryFingerprint, volumeName); err != nil {
+		return "", nil, err
+	}
 	return cowFileURLFromPath(devPath), release, nil
 }
 
@@ -1185,16 +1193,40 @@ func (l *local) releaseImportedMemoryVol(ctx context.Context, backend string, in
 // in cubelet's local catalog.
 //
 // Semantics:
-//   - No logical id annotation -> ("", "", nil): non-snapshot create path,
+//   - No logical id annotation -> ("", "", "", nil): non-snapshot create path,
 //     caller skips memory prefetch entirely.
 //   - Logical id present, catalog miss -> error: deliberately fails the
 //     surrounding create flow rather than silently degrading to a cold start
 //     for what was meant to be a memory-snapshot restore.
-//   - Logical id present, catalog hit with empty memory_vol -> ("", "", nil):
+//   - Logical id present, catalog hit with empty memory_vol -> ("", "", "", nil):
 //     the snapshot/template legitimately has no memory image (e.g. rootfs-only
 //     template), so memory prefetch is correctly a no-op.
 //   - Logical id present, catalog hit with memory_vol -> normal restore.
-func (l *local) resolveSnapshotMemoryVolFromCatalog(ctx context.Context, backend string, annotations map[string]string) (string, string, error) {
+func (l *local) resolveSnapshotMemoryVolFromCatalog(ctx context.Context, backend string, annotations map[string]string) (string, string, string, error) {
+	entry, err := l.resolveSnapshotMemoryCatalogEntry(ctx, backend, annotations)
+	if err != nil {
+		return "", "", "", err
+	}
+	if entry == nil {
+		// No logical id annotation resolves: non-snapshot create path, caller
+		// skips memory prefetch entirely.
+		return "", "", "", nil
+	}
+	volumeName := strings.TrimSpace(entry.MemoryVol)
+	if volumeName == "" {
+		return "", "", "", nil
+	}
+	volumeKind := strings.TrimSpace(entry.MemoryKind)
+	if volumeKind == "" {
+		volumeKind = CowKindVolume
+	}
+	return volumeName, volumeKind, strings.TrimSpace(entry.MemoryFingerprint), nil
+}
+
+// resolveSnapshotMemoryCatalogEntry resolves the restore snapshot's local
+// catalog entry from the create/resume request annotations. Returned errors
+// match resolveSnapshotMemoryVolFromCatalog's historical contract.
+func (l *local) resolveSnapshotMemoryCatalogEntry(ctx context.Context, backend string, annotations map[string]string) (*SnapshotCatalogEntry, error) {
 	storageID := strings.TrimSpace(annotations[constants.MasterAnnotationRuntimeSnapshotID])
 	if storageID == "" &&
 		annotations[constants.MasterAnnotationJFSTemplateVariantPolicy] == constants.MasterJFSTemplateVariantPolicyV1 {
@@ -1204,27 +1236,47 @@ func (l *local) resolveSnapshotMemoryVolFromCatalog(ctx context.Context, backend
 		storageID = strings.TrimSpace(annotations[constants.MasterAnnotationAppSnapshotTemplateID])
 	}
 	if storageID == "" {
-		return "", "", nil
+		return nil, nil
 	}
 	if strings.TrimSpace(backend) == "" {
 		backend = annotations[constants.MasterAnnotationStorageBackend]
 	}
 	entry, err := GetLocalSnapshotFor(ctx, backend, storageID)
 	if err != nil {
-		return "", "", fmt.Errorf("resolve snapshot %s from local catalog: %w", storageID, err)
+		return nil, fmt.Errorf("resolve snapshot %s from local catalog: %w", storageID, err)
 	}
 	if entry == nil {
-		return "", "", fmt.Errorf("snapshot %s missing from local catalog", storageID)
+		return nil, fmt.Errorf("snapshot %s missing from local catalog", storageID)
 	}
-	volumeName := strings.TrimSpace(entry.MemoryVol)
-	if volumeName == "" {
-		return "", "", nil
+	return entry, nil
+}
+
+// ErrMemoryFingerprintMismatch is returned by restore attach when the memory
+// volume no longer matches the fingerprint the snapshot catalog recorded at
+// publish time. The snapshot chain is untrusted at that point: restoring
+// anyway would silently serve tampered bytes as guest RAM, so the create
+// fails with this error instead.
+var ErrMemoryFingerprintMismatch = errors.New("memory volume fingerprint mismatch")
+
+// verifyRestoreMemoryFingerprint is the restore-attach gate (G2). The
+// volume about to be mapped — attached directly (XFS) or freshly cloned
+// (S3) — must still match what the catalog recorded at publish; an empty
+// record (legacy entry, or a producer that could not fingerprint) skips
+// the check.
+func verifyRestoreMemoryFingerprint(path, recorded, volumeName string) error {
+	recorded = strings.TrimSpace(recorded)
+	if recorded == "" || strings.TrimSpace(path) == "" {
+		return nil
 	}
-	volumeKind := strings.TrimSpace(entry.MemoryKind)
-	if volumeKind == "" {
-		volumeKind = CowKindVolume
+	current, err := memfp.FingerprintPath(path)
+	if err != nil {
+		return fmt.Errorf("fingerprint memory volume %s: %w", volumeName, err)
 	}
-	return volumeName, volumeKind, nil
+	if current != recorded {
+		return fmt.Errorf("%w: memory volume %s changed since publish (recorded %s, current %s)",
+			ErrMemoryFingerprintMismatch, volumeName, recorded, current)
+	}
+	return nil
 }
 
 func cowFileURLFromPath(value string) string {
