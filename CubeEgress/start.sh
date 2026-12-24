@@ -25,6 +25,32 @@ METRICS_INCLUDE_PATH="${CUBE_EGRESS_METRICS_INCLUDE_PATH:-/usr/local/openresty/n
 log()   { printf '[entrypoint] %s\n' "$*" >&2; }
 fatal() { log "FATAL: $*"; exit 1; }
 
+wait_for_ingress_sessions() {
+    local pin="${CUBE_EGRESS_INGRESS_PIN:-/sys/fs/bpf/ingress_sessions}"
+    local timeout_s="${CUBE_EGRESS_INGRESS_WAIT_SECONDS:-60}"
+    local waited_ms=0
+    local timeout_ms
+
+    case "${timeout_s}" in
+        *[!0-9]*|"")
+            fatal "invalid CUBE_EGRESS_INGRESS_WAIT_SECONDS: ${timeout_s}"
+            ;;
+    esac
+    timeout_ms=$((10#${timeout_s} * 1000))
+
+    while [[ ! -e "${pin}" ]]; do
+        if (( waited_ms >= timeout_ms )); then
+            fatal "ingress_sessions pin missing after ${timeout_s}s: ${pin}"
+        fi
+        if (( waited_ms == 0 )); then
+            log "waiting for ingress_sessions pin: ${pin}"
+        fi
+        sleep 0.2
+        waited_ms=$((waited_ms + 200))
+    done
+    log "ingress_sessions pin ready: ${pin}"
+}
+
 validate_ipv4_literal() {
     local value="$1"
     local name="${2:-IPv4 address}"
@@ -263,6 +289,11 @@ configure_admin_port
 configure_metrics_listener
 log "Running nginx -t"
 "${NGINX_BIN}" -t
+
+# Cubelet and CubeEgress start independently in Kubernetes, so the
+# ingress_sessions pin may appear after this container. Wait before
+# nginx opens the map; a missing pin after the timeout is fatal.
+wait_for_ingress_sessions
 
 # -------- 5b. Version marker for inventory (optional) --------
 # Write TOOLBOX/cube-egress/version.json when toolbox is mounted and writable.

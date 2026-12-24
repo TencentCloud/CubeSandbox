@@ -74,4 +74,18 @@ expect_metrics_fail "10.244.0.15:65536"
 expect_metrics_fail "10.244.0.15:9091"
 expect_metrics_fail "10.244.0.15:19091; evil"
 
+# 5. Wait for the ingress_sessions pin, then fail closed on timeout.
+PIN_PATH="${TMP_DIR}/ingress_sessions"
+: > "${PIN_PATH}"
+CUBE_EGRESS_INGRESS_PIN="${PIN_PATH}" CUBE_EGRESS_INGRESS_WAIT_SECONDS=1 \
+    wait_for_ingress_sessions >/dev/null
+if (
+    CUBE_EGRESS_INGRESS_PIN="${TMP_DIR}/missing-ingress-sessions"
+    CUBE_EGRESS_INGRESS_WAIT_SECONDS=1
+    wait_for_ingress_sessions >/dev/null 2>&1
+); then
+    echo "FAIL: missing ingress_sessions pin must fail startup" >&2
+    exit 1
+fi
+
 echo "cube-egress test_start.sh: PASS"

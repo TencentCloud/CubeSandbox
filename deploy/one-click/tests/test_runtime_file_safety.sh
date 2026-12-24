@@ -1192,6 +1192,37 @@ test_cube_runtime_images_prefer_local_cache() {
   assert_not_contains "${egress}" 'log "pulling image ${CUBE_EGRESS_IMAGE}"'
 }
 
+test_cube_egress_seccomp_is_runtime_default_plus_bpf_lookup() {
+  local one_click="${ONE_CLICK_DIR}/scripts/systemd/cube-egress-seccomp.json"
+  local k8s="${ONE_CLICK_DIR}/../kubernetes/chart/files/cube-egress-seccomp.json"
+  local start="${ONE_CLICK_DIR}/scripts/systemd/cube-egress-start.sh"
+
+  assert_file "${one_click}"
+  assert_file "${k8s}"
+  cmp -s "${one_click}" "${k8s}" || fail "one-click and k8s CubeEgress seccomp profiles must stay identical"
+  assert_contains "${start}" 'seccomp=${SECCOMP_PROFILE}'
+  assert_contains "${start}" 'wait_for_ingress_sessions'
+  assert_contains "${start}" '/sys/fs/bpf/ingress_sessions'
+  python3 - "${one_click}" <<'PY' || fail "CubeEgress seccomp profile must be RuntimeDefault plus masked bpf lookup"
+import json
+import sys
+
+profile = json.load(open(sys.argv[1]))
+if profile.get("defaultAction") != "SCMP_ACT_ERRNO":
+    raise SystemExit("defaultAction must stay SCMP_ACT_ERRNO")
+masked = []
+for rule in profile.get("syscalls", []):
+    if rule.get("names") == ["bpf"] and rule.get("action") == "SCMP_ACT_ALLOW" and rule.get("args"):
+        masked.append(rule["args"][0])
+expected = [
+    {"index": 0, "value": 4294967295, "valueTwo": 1, "op": "SCMP_CMP_MASKED_EQ"},
+    {"index": 0, "value": 4294967295, "valueTwo": 7, "op": "SCMP_CMP_MASKED_EQ"},
+]
+if masked != expected:
+    raise SystemExit("bpf allow rules must match low 32 bits of cmd 1 and 7")
+PY
+}
+
 test_mask_external_dep_services_remove_then_mask() {
   local path="${ONE_CLICK_DIR}/install.sh"
 
@@ -1521,6 +1552,7 @@ test_cube_proxy_postcheck_fails_when_grpc_port_not_ready
 test_postcheck_skips_when_external_host_set
 test_webui_postcheck_skips_when_disabled
 test_cube_runtime_images_prefer_local_cache
+test_cube_egress_seccomp_is_runtime_default_plus_bpf_lookup
 test_external_redis_sentinel_wiring
 test_mask_external_dep_services_remove_then_mask
 test_cubestor_release_and_runtime_wiring

@@ -63,7 +63,7 @@ func TestGlobalEgressDeniedBPF(t *testing.T) {
 	}
 	for name, mapSpec := range spec.Maps {
 		switch name {
-		case ".rodata", "allow_out_v3", "deny_out", "global_deny_out", "dns_learn_ipchk":
+		case ".rodata", "allow_out_v3", "deny_out", "global_deny_out", "dns_learn_ipchk", "ingress_sessions":
 			mapSpec.Pinning = ebpf.PinNone
 		default:
 			delete(spec.Maps, name)

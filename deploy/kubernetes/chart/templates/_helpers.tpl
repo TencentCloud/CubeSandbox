@@ -1505,6 +1505,9 @@ Bootstrap: host mutation mounts for pvm / node-init.
   hostPath:
     path: {{ .Values.hostPaths.tmpCube }}
     type: DirectoryOrCreate
+- name: cube-egress-seccomp
+  configMap:
+    name: {{ include "cube.egressSeccompConfigMapName" . }}
 {{- end -}}
 
 {{- define "cube.followNodeDns" -}}
@@ -1797,6 +1800,10 @@ generated-secret
 {{- else -}}
 {{- printf "%s-storage" (include "cube.cubestorName" .) -}}
 {{- end -}}
+{{- end -}}
+
+{{- define "cube.egressSeccompConfigMapName" -}}
+{{- printf "%s-cube-egress-seccomp" (include "cube.fullname" .) -}}
 {{- end -}}
 
 {{- define "cube.cubestorConfigMapName" -}}

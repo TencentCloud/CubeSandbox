@@ -195,14 +195,15 @@ static __always_inline bool global_egress_denied(__u32 daddr)
  *
  * Priority: allow_out_v3 > deny_out > default allow.
  *
- *   1. Look up (daddr, dport, protocol)/56 in allow_out_v3. LPM
- *      automatically falls back to a matching (daddr, dport)/48, /32 or
- *      subnet entry. A non-expired L7_REQUIRED entry written as an exact
- *      (ip, port, proto)/56 row returns FLOW_HTTP / FLOW_HTTPS whatever the
- *      protocol: the row's key already names the protocol it authorizes
- *      (userspace writes L7 rows with proto TCP, so UDP and ICMP never hit
- *      them and fall back to the plain /32 or subnet row, if any). A legacy
- *      (ip, port)/48 L7 row kept from an older release matches every
+ *   1. Look up (daddr, dport, protocol)/58 in allow_out_v3. LPM
+ *      automatically falls back to a matching /56 port-scoped row, a
+ *      previous-release /56 L7 row, a legacy /48 L7 row, or a /32/subnet
+ *      entry. A non-expired L7_REQUIRED entry written as an exact
+ *      (ip, port, proto)/58 or /56 row returns FLOW_HTTP / FLOW_HTTPS
+ *      whatever the protocol: the row's key already names the protocol it
+ *      authorizes (userspace writes L7 rows with proto TCP, so UDP and ICMP
+ *      never hit them and fall back to the plain /32 or subnet row, if any).
+ *      A legacy (ip, port)/48 L7 row kept from an older release matches every
  *      protocol, so only its TCP goes to L7; UDP and ICMP keep the old
  *      FLOW_SNAT verdict. Any other non-expired allow entry returns
  *      FLOW_SNAT.
@@ -213,11 +214,9 @@ static __always_inline bool global_egress_denied(__u32 daddr)
  * Traffic to mvm_gateway_ip is internal (destined for cube-dev) and always
  * allowed regardless of policy.
  *
- * The exact (/56) lookup is performed FIRST, before the deny check. This is
- * the key fix for DNS-learned L7 entries: those are stored as (ip, port, TCP)/56
- * in allow_out_v3, but the old session_policy_allowed() used a hardcoded
- * /32 key and could never match them, so an already-authorized L7 flow fell
- * through to deny_out (e.g. 0.0.0.0/0) and was silently dropped.
+ * The L7 (/58) lookup is performed FIRST, before the deny check. DNS-learned
+ * L7 entries are stored as (ip, port, TCP)/58 so a later /56 lookup can still
+ * recover the L3 verdict for CubeEgress fallback.
  */
 static __always_inline __u8 classify_egress_flow(__u32 ifindex, __u32 daddr,
 						 __u16 dport, __u8 protocol)
@@ -231,25 +230,27 @@ static __always_inline __u8 classify_egress_flow(__u32 ifindex, __u32 daddr,
 	if (daddr == mvm_gateway_ip)
 		return FLOW_SNAT;
 
-	/* 1) Allow: the /56 lookup resolves an exact (ip, port, proto) rule or
-	 * falls back to an (ip, port)/48 L7 rule or a plain /32/subnet rule in
-	 * the same LPM trie.
+	/* 1) Allow: the /58 lookup resolves an exact L7 (ip, port, proto) rule
+	 * or falls back to a /56 port-scoped row, a previous /56 L7 row, a
+	 * legacy /48 L7 row, or a plain /32/subnet rule in the same LPM trie.
 	 */
 	inner_map = bpf_map_lookup_elem(&allow_out_v3, &ifindex);
 	if (inner_map) {
-		key.prefixlen = 56;
+		key.prefixlen = L7_ROW_PREFIXLEN;
 		key.ip = daddr;
 		key.port = dport;
 		key.proto = protocol;
 		value = bpf_map_lookup_elem(inner_map, &key);
 		if (value && (value->expires_at_ns == 0 ||
 			      value->expires_at_ns > now)) {
-			/* key_prefixlen == 56: an exact (ip, port, proto) L7 row,
-			 * hit only by the protocol it names. Shorter: a legacy
-			 * (ip, port)/48 L7 row, whose L7 intercept is TCP-only.
+			/* key_prefixlen 58 or 56: an exact (ip, port, proto) L7
+			 * row, hit only by the protocol it names. Shorter: a
+			 * legacy (ip, port)/48 L7 row, whose L7 intercept is
+			 * TCP-only.
 			 */
 			if ((value->flags & NET_POLICY_FLAG_L7_REQUIRED) &&
-			    (value->key_prefixlen == 56 ||
+			    (value->key_prefixlen == L7_ROW_PREFIXLEN ||
+			     value->key_prefixlen == L3_PORT_ROW_PREFIXLEN ||
 			     protocol == IPPROTO_TCP)) {
 				if (value->scheme == L7_SCHEME_HTTP)
 					return FLOW_HTTP;
@@ -283,6 +284,75 @@ static __always_inline __u8 classify_egress_flow(__u32 ifindex, __u32 daddr,
 
 	/* 3) Default: allow via SNAT */
 	return FLOW_SNAT;
+}
+
+/**
+ * classify_l3_allowed - L3 verdict used when CubeEgress falls back
+ *
+ * Looks up allow_out_v3 at /56 so L7 /58 rows are invisible. A non-expired
+ * non-L7 allow hit is L3 allow. Otherwise deny_out, then default allow.
+ * L7_REQUIRED hits at /56 are previous-release L7 rows and do not count as
+ * an L3 grant.
+ */
+static __always_inline bool classify_l3_allowed(__u32 ifindex, __u32 daddr,
+						__u16 dport, __u8 protocol)
+{
+	struct lpm_key_v3 key = {};
+	struct net_policy_value_v3 *value;
+	void *inner_map;
+	__u64 now = bpf_ktime_get_ns();
+
+	if (daddr == mvm_gateway_ip)
+		return true;
+
+	inner_map = bpf_map_lookup_elem(&allow_out_v3, &ifindex);
+	if (inner_map) {
+		key.prefixlen = L3_PORT_ROW_PREFIXLEN;
+		key.ip = daddr;
+		key.port = dport;
+		key.proto = protocol;
+		value = bpf_map_lookup_elem(inner_map, &key);
+		if (value && (value->expires_at_ns == 0 ||
+			      value->expires_at_ns > now) &&
+		    !(value->flags & NET_POLICY_FLAG_L7_REQUIRED))
+			return true;
+	}
+
+	inner_map = bpf_map_lookup_elem(&deny_out, &ifindex);
+	if (inner_map) {
+		struct lpm_key deny_key = { .prefixlen = 32, .ip = daddr };
+		if (bpf_map_lookup_elem(inner_map, &deny_key))
+			return false;
+	}
+
+	return true;
+}
+
+static __always_inline void session_stamp_l3_fallback(struct nat_session *sess,
+						     __u32 ifindex, __u32 daddr,
+						     __u16 dport, __u8 protocol)
+{
+	struct session_key ikey = {};
+	struct ingress_session *isess;
+
+	if (!sess || sess->packet_class != L7PROXY_PACKET)
+		return;
+
+	/* L7 is not SNATed, so the reverse tuple is dest ↔ sandbox. CubeEgress
+	 * rebuilds this key from the TPROXY 5-tuple and reads l3_fallback here.
+	 */
+	ikey.src_ip = daddr;
+	ikey.dst_ip = sess->vm_ip;
+	ikey.src_port = dport;
+	ikey.dst_port = sess->vm_port;
+	ikey.version = 0;
+	ikey.protocol = protocol;
+
+	isess = bpf_map_lookup_elem(&ingress_sessions, &ikey);
+	if (!isess)
+		return;
+	isess->l3_fallback = classify_l3_allowed(ifindex, daddr, dport, protocol) ?
+			     L3_FALLBACK_ALLOW : 0;
 }
 
 /**
@@ -355,6 +425,7 @@ static __always_inline bool session_policy_revoked(struct nat_session *sess,
 	if (verdict == FLOW_REJECT || verdict != session_verdict(sess))
 		return true;
 	sess->policy_version = policy_version;
+	session_stamp_l3_fallback(sess, ifindex, daddr, dport, protocol);
 	return false;
 }
 

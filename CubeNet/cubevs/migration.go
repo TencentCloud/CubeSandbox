@@ -8,6 +8,7 @@ import (
 	"unsafe"
 
 	"github.com/cilium/ebpf"
+	"golang.org/x/sys/unix"
 )
 
 const legacyAllowOutValueSize = uint32(4)
@@ -43,9 +44,7 @@ type allowOutV3Entry struct {
 
 // buildV3Entries expands one legacy (ip CIDR, flags, ports, expires) into
 // the new allow_out_v3 entries:
-//   - L7 flag set: one exact (ip, port)/48 entry per (port, scheme), the
-//     legacy L7 row form (see l7_rows.go); the sandbox's first converge
-//     replaces it with the (ip, port, TCP)/56 row;
+//   - L7 flag set: one exact (ip, port, TCP)/58 entry per (port, scheme);
 //     a default port set (port_count == 0) expands to {80/http, 443/https}.
 //   - otherwise:     one ip-only (or subnet) /32 entry, scheme = NONE.
 //
@@ -59,8 +58,8 @@ func buildV3Entries(ipKey lpmKey, flags uint8, ports []l7PortEntry, expires uint
 		out := make([]allowOutV3Entry, 0, len(ports))
 		for _, p := range ports {
 			out = append(out, allowOutV3Entry{
-				key:   lpmKeyV3{Prefixlen: 48, IP: ipKey.IP, Port: p.Port},
-				value: netPolicyValueV3{Flags: flags, Scheme: p.Scheme, ExpiresAtNS: expires, KeyPrefixlen: 48},
+				key:   lpmKeyV3{Prefixlen: l7RowPrefixlen, IP: ipKey.IP, Port: p.Port, Proto: unix.IPPROTO_TCP},
+				value: netPolicyValueV3{Flags: flags, Scheme: p.Scheme, ExpiresAtNS: expires, KeyPrefixlen: l7RowPrefixlen},
 			})
 		}
 		return out

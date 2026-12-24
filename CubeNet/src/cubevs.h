@@ -43,9 +43,16 @@
 #define MAX_DNS_NAME_LEN		256
 #define DNS_POLICY_FLAG_LEARNING_ENABLED	1
 #define NET_POLICY_FLAG_L7_REQUIRED	1
+/* L7 allow_out_v3 rows are (ip, port, TCP)/58 so a /56 LPM lookup can still
+ * see port-scoped L3 rows and shorter CIDR rows for the same destination.
+ * /57 is reserved. Port-scoped allow_out rows stay (ip, port, proto)/56.
+ */
+#define L7_ROW_PREFIXLEN		58
+#define L3_PORT_ROW_PREFIXLEN		56
+#define L3_FALLBACK_ALLOW		1
 /* Set alongside NET_POLICY_FLAG_L7_REQUIRED when a domain is present in BOTH
  * a plain (L3) allow_out rule and an L7 rule. Tells the user-space DNS learner
- * to derive the plain /32 any-port row in addition to the L7 (ip, port, TCP)/56
+ * to derive the plain /32 any-port row in addition to the L7 (ip, port, TCP)/58
  * rows, so non-rule ports (and UDP/ICMP on every port, since L7 rows authorize
  * TCP only) keep plain SNAT access while the rule's TCP ports are
  * L7-intercepted. Without it an L7 rule silently narrows a same-domain plain
@@ -201,8 +208,9 @@ const volatile __u16 nodegw_macaddr_p2  = 0x936b;
  *
  * No value is reserved: this is a plain counter compared for equality. A fresh
  * TAP starts at 0, which is also what metadata and sessions written before this
- * field existed carry, so an upgrade finds them in agreement and re-checks
- * nothing -- those flows were admitted under a policy that has not changed.
+ * field existed carry, so introducing the field itself re-checks nothing.
+ * Recover after a datapath upgrade that changes session meaning converges the
+ * sandbox first, then bumps this generation so established flows restamp.
  * Wrapping takes 2^32 updates to one sandbox and would at worst let a session
  * that outlived all of them skip one re-check, so it is not special-cased.
  *
@@ -270,15 +278,18 @@ struct lpm_key {
 /* LPM key for allow_out_v3. Carries the destination IP (32-bit, network
  * byte order), an optional destination port (16-bit, network byte order) and
  * an optional IP protocol, so a single longest-prefix lookup resolves:
+ *   - exact (ip, port, proto) L7: prefixlen = 58 (ip[4] + port[2] + proto[1]
+ *     + 2 pad bits, pad stays 0); L7 rows (proto TCP)
  *   - exact (ip, port, proto): prefixlen = 56  (ip[4] + port[2] + proto[1]);
- *     L7 rows (proto TCP) and port-scoped allow_out rows
+ *     port-scoped allow_out rows, and L7 rows written by the previous release
  *   - exact (ip, port):        prefixlen = 48  (ip[4] + port[2], any proto);
  *     legacy L7 rows written by older releases, replaced on the next converge
  *   - ip only (any port):      prefixlen = 32  (ip[4], port ignored)
  *   - ip/mask subnet:          prefixlen < 32  (only top bits of ip matter)
- * The datapath always looks up at /56, so shorter rows keep matching through
- * the trie's longest-prefix fallback. ICMP rows use port 0. Rows shorter than
- * /56 leave proto 0 (the trie ignores bits past an entry's prefixlen).
+ * The datapath looks up L7 at /58 and L3 at /56, so shorter rows keep matching
+ * through the trie's longest-prefix fallback. ICMP rows use port 0. Rows
+ * shorter than /56 leave proto 0 (the trie ignores bits past an entry's
+ * prefixlen).
  * The struct is padded to 12 bytes (8-byte data payload) so the trie's
  * word-wise compare stays 4-byte aligned on every kernel. Insert and
  * lookup MUST both fill ip/port from network-byte-order bytes (matching
@@ -433,7 +444,8 @@ struct ingress_session {
 	__u32 version;
 	__u32 vm_ip;
 	__u16 vm_port;
-	__u16 reserved[3];
+	__u8 l3_fallback;	/* L3_FALLBACK_ALLOW when L3 would SNAT this L7 flow */
+	__u8 reserved[5];
 };
 
 struct snat_ip {
