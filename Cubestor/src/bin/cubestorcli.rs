@@ -3829,10 +3829,151 @@ fn coalesce_usize_runs(
     runs
 }
 
+#[inline]
+fn is_all_zero(buf: &[u8]) -> bool {
+    let mut chunks = buf.chunks_exact(8);
+    for c in &mut chunks {
+        if u64::from_ne_bytes(c.try_into().unwrap()) != 0 {
+            return false;
+        }
+    }
+    chunks.remainder().iter().all(|&b| b == 0)
+}
+
 fn local_block_is_hole(local_fd: RawFd, off: u64, block_bytes: u64) -> bool {
     match next_file_extent(local_fd, off, off + block_bytes) {
         Ok(Some((FileExtentKind::Hole, n))) => n >= block_bytes,
         _ => false,
+    }
+}
+
+/// Minimum contiguous `lblk` sub-run length (`16` blocks = `64 KiB` at 4 KiB
+/// blocks) before `read_contiguous_local_lblk_run` probes extents up front via
+/// `next_file_extent` (`SEEK_DATA`/`SEEK_HOLE`). Shorter dense runs read
+/// directly with `pread_full` and only issue `lseek` for all-zero dirty blocks.
+const REMAP_EXTENT_SEEK_MIN_BLOCKS: usize = 16;
+
+/// Read a contiguous `lblk` run `[start_lblk, start_lblk + sub)` from `local_fd`.
+///
+/// For runs `>= REMAP_EXTENT_SEEK_MIN_BLOCKS`, probes extents up front via
+/// `next_file_extent` so punched holes skip `pread` and non-hole data skips
+/// per-block `lseek` checks. Shorter runs read directly via `pread_full` and
+/// only probe holes on all-zero dirty blocks (zero `lseek` overhead on dense
+/// non-zero data).
+///
+/// `items` maps each position `j in 0..sub` to `(lblk, dst_k, is_dirty)`. When
+/// `dst_k` is contiguous (`direct_dst = Some(first_dst)`), data is read
+/// straight into `io_buf` without touching `local_buf`.
+#[allow(clippy::too_many_arguments)]
+fn read_contiguous_local_lblk_run(
+    local_fd: RawFd,
+    local_path: &str,
+    local_data_begin: u64,
+    block_bytes: usize,
+    start_lblk: u32,
+    items: &[(u32, usize, bool)],
+    direct_dst: Option<usize>,
+    io_buf: &mut [u8],
+    local_buf: &mut Vec<u8>,
+    run_is_hole: &mut [bool],
+    any_hole: &mut bool,
+) {
+    let sub = items.len();
+    let run_bytes = sub * block_bytes;
+    let run_off = local_data_begin + u64::from(start_lblk - 1) * (block_bytes as u64);
+    let run_end = run_off + run_bytes as u64;
+
+    let mut read_direct_span = |span_off: u64, span_len: usize, io_buf: &mut [u8]| {
+        let rel = (span_off - run_off) as usize;
+        if let Some(first_dst) = direct_dst {
+            let dst_off = first_dst * block_bytes + rel;
+            if let Err(e) = pread_full(local_fd, &mut io_buf[dst_off..dst_off + span_len], span_off)
+            {
+                die_io(format!("read {local_path}"), e);
+            }
+        } else {
+            if local_buf.len() < span_len {
+                local_buf.resize(span_len, 0);
+            }
+            if let Err(e) = pread_full(local_fd, &mut local_buf[..span_len], span_off) {
+                die_io(format!("read {local_path}"), e);
+            }
+            let first_j = rel / block_bytes;
+            let last_j = (rel + span_len - 1) / block_bytes;
+            for (j, &(_, dst_k, _)) in items.iter().enumerate().take(last_j + 1).skip(first_j) {
+                let blk_rel_start = j * block_bytes;
+                let blk_rel_end = blk_rel_start + block_bytes;
+                let copy_start = rel.max(blk_rel_start);
+                let copy_end = (rel + span_len).min(blk_rel_end);
+                let src_start = copy_start - rel;
+                let dst_start = dst_k * block_bytes + (copy_start - blk_rel_start);
+                let n = copy_end - copy_start;
+                io_buf[dst_start..dst_start + n]
+                    .copy_from_slice(&local_buf[src_start..src_start + n]);
+            }
+        }
+    };
+
+    if sub < REMAP_EXTENT_SEEK_MIN_BLOCKS {
+        read_direct_span(run_off, run_bytes, io_buf);
+        for &(lblk, dst_k, is_dirty) in items {
+            if is_dirty
+                && is_all_zero(&io_buf[dst_k * block_bytes..(dst_k + 1) * block_bytes])
+                && local_block_is_hole(
+                    local_fd,
+                    local_data_begin + u64::from(lblk - 1) * (block_bytes as u64),
+                    block_bytes as u64,
+                )
+            {
+                run_is_hole[dst_k] = true;
+                *any_hole = true;
+            }
+        }
+        return;
+    }
+
+    let mut pos = run_off;
+    while pos < run_end {
+        match next_file_extent(local_fd, pos, run_end) {
+            Ok(Some((FileExtentKind::Data, n))) => {
+                debug_assert!(n > 0);
+                read_direct_span(pos, n as usize, io_buf);
+                pos += n;
+            }
+            Ok(Some((FileExtentKind::Hole, n))) => {
+                debug_assert!(n > 0);
+                let hole_start = (pos - run_off) as usize;
+                let hole_end = hole_start + n as usize;
+                let first_j = hole_start / block_bytes;
+                let last_j = (hole_end - 1) / block_bytes;
+                for (j, &(_, dst_k, is_dirty)) in
+                    items.iter().enumerate().take(last_j + 1).skip(first_j)
+                {
+                    let blk_start = j * block_bytes;
+                    let blk_end = blk_start + block_bytes;
+                    if hole_start <= blk_start && hole_end >= blk_end {
+                        if is_dirty {
+                            run_is_hole[dst_k] = true;
+                            *any_hole = true;
+                        } else {
+                            io_buf[dst_k * block_bytes..(dst_k + 1) * block_bytes].fill(0);
+                        }
+                    } else {
+                        // Partial sub-block hole (rare): zero only the covered slice.
+                        let zstart = hole_start.max(blk_start) - blk_start;
+                        let zend = hole_end.min(blk_end) - blk_start;
+                        io_buf[dst_k * block_bytes + zstart..dst_k * block_bytes + zend].fill(0);
+                    }
+                }
+                pos += n;
+            }
+            Ok(None) => unreachable!("next_file_extent only returns Ok(None) when pos >= run_end"),
+            Err(e) if extent_seek_unsupported(&e) => {
+                read_direct_span(pos, (run_end - pos) as usize, io_buf);
+                break;
+            }
+            Err(e) => die_io(format!("seek {local_path}"), e),
+        }
     }
 }
 
@@ -3844,9 +3985,10 @@ fn local_block_is_hole(local_fd: RawFd, off: u64, block_bytes: u64) -> bool {
 /// - Overwrites (`shared_map[page] == sblk`) copy `local[lblk]` directly into
 ///   `shared[sblk]` without touching `shared_map` or `shared_alloc`.
 /// - Brand-new pages (`shared_map[page] == ABSENT | ZERO`) allocate sequential
-///   `sblk`s from a bitmap derived from `shared_map`, sorted by `lblk` so both
-///   local reads and shared writes are sequential, and write only the modified
-///   `shared_alloc` pages before `shared_map`.
+///   `sblk`s starting after the chunk's highest live `sblk` (wrapping around to
+///   earlier free slots only if the tail fills), sorted by `lblk` so both local
+///   reads and shared writes coalesce into contiguous 4 MiB runs, and write
+///   only the modified `shared_alloc` pages before `shared_map`.
 /// - `CUBESTOR_ZERO` pages punch/zero `shared[sblk]` in place when `shared`
 ///   already owns a block, or set `shared_map[page] = CUBESTOR_ZERO` otherwise.
 #[allow(clippy::too_many_arguments)]
@@ -3871,11 +4013,10 @@ fn sync_remap_data(
     let chunk_count = shared_info.chunk_count.max(1) as usize;
     let total_pages = (shared_info.virtual_size / u64::from(shared_info.block_size)) as usize;
 
-    // Per-chunk mapping of bridgeable `sblk -> lblk` where `local[lblk]` holds
-    // the exact unchanged baseline bytes already stored in `shared[sblk]`.
-    let mut bridgeable: Vec<std::collections::HashMap<u32, u32>> = (0..chunk_count)
-        .map(|_| std::collections::HashMap::new())
-        .collect();
+    // Per-chunk flat list of bridgeable `(sblk, lblk)` pairs where `local[lblk]`
+    // holds the exact unchanged baseline bytes already stored in `shared[sblk]`.
+    // Sorted lazily only for chunks whose dirty writes actually contain bridgeable gaps.
+    let mut bridgeable: Vec<Vec<(u32, u32)>> = (0..chunk_count).map(|_| Vec::new()).collect();
     // Dirty overwrites and newly allocated writes: `(chunk, sblk, lblk)`.
     let mut dirty_writes: Vec<(usize, u32, u32)> = Vec::new();
     // Brand-new pages needing sequential `sblk` allocation per chunk: `(page, lblk)`.
@@ -3895,7 +4036,7 @@ fn sync_remap_data(
                 if lblk >= 1 && lblk <= local_info.block_count && is_block(sent) {
                     let sblk = block_index(sent);
                     if sblk >= 1 && sblk <= shared_info.block_count {
-                        bridgeable[chunk].insert(sblk, lblk);
+                        bridgeable[chunk].push((sblk, lblk));
                     }
                 }
             }
@@ -3959,8 +4100,10 @@ fn sync_remap_data(
     }
 
     // Allocate sequential `sblk`s for brand-new pages from `shared_map`'s live
-    // set. Sorting `new_pages` by `lblk` first makes both local reads and shared
-    // writes sequential.
+    // set, preferring to append after `max_used_sblk` so sequential new writes
+    // stay contiguous in shared storage (e.g. JuiceFS) instead of fragmenting
+    // across small historical holes. Sorting `new_pages` by `lblk` keeps both
+    // local reads and shared writes sequential.
     let mut dirty_alloc_chunks: Vec<(usize, Vec<u8>, std::collections::BTreeSet<usize>)> =
         Vec::new();
     let bitmap_len = bitmap_bytes(shared_info.nentries) as usize;
@@ -3969,6 +4112,7 @@ fn sync_remap_data(
             continue;
         }
         let mut used_bitmap = vec![0u8; bitmap_len];
+        let mut max_used_sblk = 0u32;
         let map_start = chunk * nentries;
         let map_end = (map_start + nentries).min(shared_map.len());
         for &sent in &shared_map[map_start..map_end] {
@@ -3981,10 +4125,17 @@ fn sync_remap_data(
                     );
                 }
                 alloc_set(&mut used_bitmap, sblk);
+                if sblk > max_used_sblk {
+                    max_used_sblk = sblk;
+                }
             }
         }
         new_pages.sort_unstable_by_key(|&(page, lblk)| (lblk, page));
-        let mut cursor = 0u32;
+        let mut cursor = if max_used_sblk < shared_info.block_count {
+            max_used_sblk
+        } else {
+            0
+        };
         let mut dirty_pages = std::collections::BTreeSet::new();
         for (page, lblk) in new_pages {
             let found = cubestor::backend::overlay::format::first_free_bit(
@@ -4046,7 +4197,7 @@ fn sync_remap_data(
     }
 
     // Publish dirty data blocks sorted by target `sblk`, coalescing up to 4 MiB
-    // (bridging small verified-identical gaps via `bridgeable`).
+    // (bridging small verified-identical gaps via sorted `bridgeable` vectors).
     if !dirty_writes.is_empty() {
         dirty_writes.sort_unstable_by_key(|&(chunk, sblk, _)| (chunk, sblk));
         for pair in dirty_writes.windows(2) {
@@ -4061,23 +4212,33 @@ fn sync_remap_data(
             }
         }
         let mut io_buf = vec![0u8; max_run_blocks * block_bytes];
+        let mut local_buf = Vec::new();
         let mut run_lblks = Vec::with_capacity(max_run_blocks);
         let mut run_is_dirty = Vec::with_capacity(max_run_blocks);
         let mut run_is_hole = Vec::with_capacity(max_run_blocks);
+        let mut read_plan: Vec<(u32, usize, bool)> = Vec::with_capacity(max_run_blocks);
 
-        for (chunk, chunk_bridge) in bridgeable.iter().enumerate().take(chunk_count) {
-            let chunk_items: Vec<(u32, u32)> = dirty_writes
-                .iter()
-                .filter_map(|&(c, sblk, lblk)| (c == chunk).then_some((sblk, lblk)))
-                .collect();
-            if chunk_items.is_empty() {
+        let mut write_pos = 0usize;
+        for (chunk, chunk_bridge) in bridgeable.iter_mut().enumerate().take(chunk_count) {
+            let start_pos = write_pos;
+            while write_pos < dirty_writes.len() && dirty_writes[write_pos].0 == chunk {
+                write_pos += 1;
+            }
+            let chunk_slice = &dirty_writes[start_pos..write_pos];
+            if chunk_slice.is_empty() {
                 continue;
             }
-            let sblks: Vec<u32> = chunk_items.iter().map(|&(s, _)| s).collect();
-            let dirty_lookup: std::collections::HashMap<u32, u32> =
-                chunk_items.into_iter().collect();
+            let sblks: Vec<u32> = chunk_slice.iter().map(|&(_, s, _)| s).collect();
+            let has_bridgeable_gap = !chunk_bridge.is_empty()
+                && sblks
+                    .windows(2)
+                    .any(|w| w[1] > w[0] + 1 && (w[1] - w[0] - 1) as usize <= max_gap_blocks);
+            if has_bridgeable_gap {
+                chunk_bridge.sort_unstable_by_key(|&(s, _)| s);
+                chunk_bridge.dedup_by_key(|entry| entry.0);
+            }
             let runs = coalesce_u32_runs_bridged(&sblks, max_run_blocks, max_gap_blocks, |b| {
-                chunk_bridge.contains_key(&b)
+                has_bridgeable_gap && chunk_bridge.binary_search_by_key(&b, |&(s, _)| s).is_ok()
             });
             let local_data_begin = chunk_data_begin(
                 local_info.chunk_meta_offset,
@@ -4094,6 +4255,7 @@ fn sync_remap_data(
                 chunk as u32,
             );
 
+            let mut dirty_idx = 0usize;
             for (start_sblk, run_blocks) in runs {
                 let byte_len = run_blocks * block_bytes;
                 limiter
@@ -4104,12 +4266,25 @@ fn sync_remap_data(
                 run_is_dirty.clear();
                 for k in 0..run_blocks {
                     let sblk = start_sblk + k as u32;
-                    if let Some(&lblk) = dirty_lookup.get(&sblk) {
-                        run_lblks.push(lblk);
+                    debug_assert!(
+                        dirty_idx >= chunk_slice.len() || chunk_slice[dirty_idx].1 >= sblk
+                    );
+                    if dirty_idx < chunk_slice.len() && chunk_slice[dirty_idx].1 == sblk {
+                        run_lblks.push(chunk_slice[dirty_idx].2);
                         run_is_dirty.push(true);
-                    } else if let Some(&lblk) = chunk_bridge.get(&sblk) {
-                        run_lblks.push(lblk);
-                        run_is_dirty.push(false);
+                        dirty_idx += 1;
+                    } else if has_bridgeable_gap {
+                        if let Ok(idx) = chunk_bridge.binary_search_by_key(&sblk, |&(s, _)| s) {
+                            run_lblks.push(chunk_bridge[idx].1);
+                            run_is_dirty.push(false);
+                        } else {
+                            die_errno(
+                                libc::EIO,
+                                format!(
+                                    "{shared_path}: missing local source for bridged block {sblk}"
+                                ),
+                            );
+                        }
                     } else {
                         die_errno(
                             libc::EIO,
@@ -4118,44 +4293,71 @@ fn sync_remap_data(
                     }
                 }
 
-                // Read local blocks into `io_buf`, coalescing contiguous `lblk` sub-runs.
-                let mut k = 0usize;
-                while k < run_blocks {
-                    let start_lblk = run_lblks[k];
-                    let mut sub = 1usize;
-                    while k + sub < run_blocks && run_lblks[k + sub] == start_lblk + sub as u32 {
-                        sub += 1;
-                    }
-                    let local_off =
-                        local_data_begin + u64::from(start_lblk - 1) * (block_bytes as u64);
-                    if let Err(e) = pread_full(
-                        local_fd,
-                        &mut io_buf[k * block_bytes..(k + sub) * block_bytes],
-                        local_off,
-                    ) {
-                        die_io(format!("read {local_path}"), e);
-                    }
-                    k += sub;
-                }
-
-                // Detect punched holes only on all-zero dirty blocks (zero lseek overhead
-                // for non-zero data). Bridged blocks are never discarded.
+                // Read local blocks into `io_buf` in ascending `lblk` order so
+                // contiguous `lblk` runs coalesce into large sequential `pread`s
+                // and batch `next_file_extent` hole probing for runs >= 64 KiB.
                 run_is_hole.clear();
+                run_is_hole.resize(run_blocks, false);
                 let mut any_hole = false;
-                for k in 0..run_blocks {
-                    let hole = if run_is_dirty[k]
-                        && io_buf[k * block_bytes..(k + 1) * block_bytes]
+
+                if run_blocks == 1 {
+                    let item = [(run_lblks[0], 0usize, run_is_dirty[0])];
+                    read_contiguous_local_lblk_run(
+                        local_fd,
+                        local_path,
+                        local_data_begin,
+                        block_bytes,
+                        run_lblks[0],
+                        &item,
+                        Some(0),
+                        &mut io_buf,
+                        &mut local_buf,
+                        &mut run_is_hole,
+                        &mut any_hole,
+                    );
+                } else {
+                    read_plan.clear();
+                    let mut already_contiguous = true;
+                    for k in 0..run_blocks {
+                        let lblk = run_lblks[k];
+                        if k > 0 && lblk != run_lblks[k - 1] + 1 {
+                            already_contiguous = false;
+                        }
+                        read_plan.push((lblk, k, run_is_dirty[k]));
+                    }
+                    if !already_contiguous {
+                        read_plan.sort_unstable_by_key(|&(lblk, _, _)| lblk);
+                    }
+                    let mut p = 0usize;
+                    while p < run_blocks {
+                        let start_lblk = read_plan[p].0;
+                        let mut sub = 1usize;
+                        while p + sub < run_blocks
+                            && read_plan[p + sub].0 == start_lblk + sub as u32
+                        {
+                            sub += 1;
+                        }
+                        let slice = &read_plan[p..p + sub];
+                        let first_dst = slice[0].1;
+                        let dst_contiguous = slice
                             .iter()
-                            .all(|&b| b == 0)
-                    {
-                        let local_off =
-                            local_data_begin + u64::from(run_lblks[k] - 1) * (block_bytes as u64);
-                        local_block_is_hole(local_fd, local_off, block_bytes as u64)
-                    } else {
-                        false
-                    };
-                    any_hole |= hole;
-                    run_is_hole.push(hole);
+                            .enumerate()
+                            .all(|(j, &(_, dst_k, _))| dst_k == first_dst + j);
+                        read_contiguous_local_lblk_run(
+                            local_fd,
+                            local_path,
+                            local_data_begin,
+                            block_bytes,
+                            start_lblk,
+                            slice,
+                            dst_contiguous.then_some(first_dst),
+                            &mut io_buf,
+                            &mut local_buf,
+                            &mut run_is_hole,
+                            &mut any_hole,
+                        );
+                        p += sub;
+                    }
                 }
 
                 let run_shared_off =
@@ -13789,6 +13991,322 @@ end
             "{err:?}"
         );
         unix_server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct RecordingSink {
+        data: std::sync::Mutex<Vec<u8>>,
+        writes: std::sync::Mutex<Vec<(u64, usize)>>,
+        discards: std::sync::Mutex<Vec<(u64, u64)>>,
+    }
+
+    impl RecordingSink {
+        fn new(len: usize) -> Self {
+            Self {
+                data: std::sync::Mutex::new(vec![0u8; len]),
+                writes: std::sync::Mutex::new(Vec::new()),
+                discards: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl SharedSink for RecordingSink {
+        fn read_exact(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            let data = self.data.lock().unwrap();
+            let start = offset as usize;
+            buf.copy_from_slice(&data[start..start + buf.len()]);
+            Ok(())
+        }
+        fn write_exact(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+            self.writes.lock().unwrap().push((offset, buf.len()));
+            let mut data = self.data.lock().unwrap();
+            let start = offset as usize;
+            if start + buf.len() > data.len() {
+                data.resize(start + buf.len(), 0);
+            }
+            data[start..start + buf.len()].copy_from_slice(buf);
+            Ok(())
+        }
+        fn file_len(&self) -> io::Result<u64> {
+            Ok(self.data.lock().unwrap().len() as u64)
+        }
+        fn datasync(&self) -> io::Result<()> {
+            Ok(())
+        }
+        fn discard(&self, offset: u64, len: u64) -> io::Result<()> {
+            self.discards.lock().unwrap().push((offset, len));
+            let mut data = self.data.lock().unwrap();
+            let start = offset as usize;
+            let end = (start + len as usize).min(data.len());
+            data[start..end].fill(0);
+            Ok(())
+        }
+        fn try_lock(&self) -> io::Result<bool> {
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn sync_remap_data_appends_new_blocks_after_max_used_sblk_and_wraps_when_tail_fills() {
+        let block_size = 4096u32;
+        let total_pages = 1024usize; // 4 MiB virtual volume
+        let virtual_size = (total_pages as u64) * u64::from(block_size);
+        let dir = std::env::temp_dir().join(format!(
+            "cubestorcli-sync-remap-tail-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let local_path = dir.join("local.img");
+        let local_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&local_path)
+            .unwrap();
+
+        let shared_info =
+            CubestorHeader::with_block_size(virtual_size, "vol", "", block_size).expect("header");
+        let mut local_info = shared_info.clone();
+        local_info.local_header_present = true;
+        local_info.local_incompat_features = CUBESTOR_L_INCOMPAT_BLOCK_REMAP;
+
+        let data_begin = chunk_data_begin(
+            local_info.chunk_meta_offset,
+            local_info.chunk_meta_bytes,
+            local_info.chunk_blocks,
+            local_info.block_size,
+            0,
+        );
+        let full_len = data_begin + virtual_size;
+        local_file.set_len(full_len).unwrap();
+
+        // Populate shared_map with 256 scattered holes (odd sblks 1,3,5..511 used;
+        // even sblks 2,4,6..512 free; max_used_sblk = 511).
+        let mut shared_map = vec![CUBESTOR_ABSENT; total_pages];
+        for (i, slot) in shared_map.iter_mut().enumerate().take(256usize) {
+            *slot = (2 * i + 1) as u32;
+        }
+        // Write 256 brand-new pages in local (lblks 1..=256).
+        let mut local_map = vec![CUBESTOR_ABSENT; total_pages];
+        for i in 0..256usize {
+            let page = 256 + i;
+            let lblk = (i + 1) as u32;
+            local_map[page] = lblk;
+            let off = data_begin + u64::from(lblk - 1) * u64::from(block_size);
+            let pattern = vec![(i as u8).wrapping_add(1); block_size as usize];
+            pwrite_full(local_file.as_raw_fd(), &pattern, off).unwrap();
+        }
+
+        let sink = RecordingSink::new(full_len as usize);
+        let limiter = DirectionLimit::off();
+        let mut dirty_crc = Vec::new();
+        let mut dirty_map = std::collections::BTreeSet::new();
+        let alloc_chunks = sync_remap_data(
+            local_file.as_raw_fd(),
+            local_path.to_str().unwrap(),
+            &local_info,
+            "shared.img",
+            &shared_info,
+            &sink,
+            &limiter,
+            &local_map,
+            &mut shared_map,
+            false,
+            &[],
+            &mut dirty_crc,
+            &mut dirty_map,
+        );
+
+        // All 256 new pages must append contiguously at sblk 512..=767 in ONE
+        // single 1 MiB write (instead of 256 scattered 4 KiB writes into holes).
+        let writes = sink.writes.lock().unwrap().clone();
+        assert_eq!(
+            writes.len(),
+            1,
+            "expected 1 contiguous 1 MiB write, got {writes:?}"
+        );
+        assert_eq!(writes[0].1, 256 * block_size as usize);
+        for i in 0..256usize {
+            assert_eq!(shared_map[256 + i], 512 + i as u32);
+        }
+        assert_eq!(alloc_chunks.len(), 1);
+        assert_eq!(alloc_chunks[0].2.len(), 1);
+
+        // Phase 2: write 512 more new pages (pages 512..1024). Tail only has
+        // 257 slots left (768..=1024), so the remaining 255 must wrap around
+        // cleanly into the earlier free holes (2, 4, 6, ...).
+        let mut local_map2 = vec![CUBESTOR_ABSENT; total_pages];
+        for i in 0..512usize {
+            let page = 512 + i;
+            let lblk = (i + 1) as u32;
+            local_map2[page] = lblk;
+            let off = data_begin + u64::from(lblk - 1) * u64::from(block_size);
+            let pattern = vec![((i & 0x7f) as u8).wrapping_add(0x80); block_size as usize];
+            pwrite_full(local_file.as_raw_fd(), &pattern, off).unwrap();
+        }
+        let sink2 = RecordingSink::new(full_len as usize);
+        let mut dirty_crc2 = Vec::new();
+        let mut dirty_map2 = std::collections::BTreeSet::new();
+        sync_remap_data(
+            local_file.as_raw_fd(),
+            local_path.to_str().unwrap(),
+            &local_info,
+            "shared.img",
+            &shared_info,
+            &sink2,
+            &limiter,
+            &local_map2,
+            &mut shared_map,
+            false,
+            &[],
+            &mut dirty_crc2,
+            &mut dirty_map2,
+        );
+        let mut seen = std::collections::HashSet::new();
+        for &entry in &shared_map {
+            assert!(is_block(entry));
+            assert!(seen.insert(block_index(entry)), "duplicate sblk {entry}");
+        }
+        assert_eq!(seen.len(), total_pages);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_remap_data_coalesces_out_of_order_lblk_reads_and_preserves_holes_and_bridges() {
+        let block_size = 4096u32;
+        let total_pages = 64usize;
+        let virtual_size = (total_pages as u64) * u64::from(block_size);
+        let dir =
+            std::env::temp_dir().join(format!("cubestorcli-sync-remap-ooo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let local_path = dir.join("local.img");
+        let local_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&local_path)
+            .unwrap();
+
+        let shared_info =
+            CubestorHeader::with_block_size(virtual_size, "vol", "", block_size).expect("header");
+        let mut local_info = shared_info.clone();
+        local_info.local_header_present = true;
+        local_info.local_incompat_features = CUBESTOR_L_INCOMPAT_BLOCK_REMAP;
+
+        let data_begin = chunk_data_begin(
+            local_info.chunk_meta_offset,
+            local_info.chunk_meta_bytes,
+            local_info.chunk_blocks,
+            local_info.block_size,
+            0,
+        );
+        let full_len = data_begin + virtual_size;
+        local_file.set_len(full_len).unwrap();
+
+        let mut shared_map = vec![CUBESTOR_ABSENT; total_pages];
+        let mut local_map = vec![CUBESTOR_ABSENT; total_pages];
+        let write_lblk = |lblk: u32, byte: u8| {
+            let off = data_begin + u64::from(lblk - 1) * u64::from(block_size);
+            pwrite_full(
+                local_file.as_raw_fd(),
+                &vec![byte; block_size as usize],
+                off,
+            )
+            .unwrap();
+        };
+
+        // Construct a single bridged sblk run 10..=17 with scrambled lblks:
+        // - sblk 10 (dirty, lblk 40): data 0x10
+        // - sblk 11 (dirty, lblk 20): data 0x11
+        // - sblk 12 (bridged cached, lblk 21): data 0x12 (never discarded)
+        // - sblk 13 (dirty, lblk 22): all-zero allocated data (must write zeros, NOT discard)
+        // - sblk 14 (dirty, lblk 23): punched hole (must discard!)
+        // - sblk 15 (dirty, lblk 24): punched hole (must coalesce discard with sblk 14!)
+        // - sblk 16 (dirty, lblk 41): data 0x16
+        // - sblk 17 (dirty, lblk 1): isolated lblk, data 0x17
+        for (page, (sblk, lblk, cached)) in [
+            (0usize, (10u32, 40u32, false)),
+            (1, (11, 20, false)),
+            (2, (12, 21, true)),
+            (3, (13, 22, false)),
+            (4, (14, 23, false)),
+            (5, (15, 24, false)),
+            (6, (16, 41, false)),
+            (7, (17, 1, false)),
+        ]
+        .into_iter()
+        {
+            shared_map[page] = sblk;
+            local_map[page] = if cached {
+                lblk | CUBESTOR_FROM_SHARED
+            } else {
+                lblk
+            };
+        }
+        write_lblk(40, 0x10);
+        write_lblk(20, 0x11);
+        write_lblk(21, 0x12);
+        write_lblk(22, 0x00); // allocated all-zero block
+                              // lblks 23 & 24 remain sparse holes (never written -> genuine filesystem hole)
+        write_lblk(41, 0x16);
+        write_lblk(1, 0x17);
+
+        let sink = RecordingSink::new(full_len as usize);
+        // Pre-fill shared sblks 14 & 15 with non-zero bytes to confirm discard zeroes them.
+        {
+            let mut buf = sink.data.lock().unwrap();
+            let off14 = (data_begin + 13 * u64::from(block_size)) as usize;
+            buf[off14..off14 + 2 * block_size as usize].fill(0xee);
+        }
+
+        let limiter = DirectionLimit::off();
+        let mut dirty_crc = Vec::new();
+        let mut dirty_map = std::collections::BTreeSet::new();
+        sync_remap_data(
+            local_file.as_raw_fd(),
+            local_path.to_str().unwrap(),
+            &local_info,
+            "shared.img",
+            &shared_info,
+            &sink,
+            &limiter,
+            &local_map,
+            &mut shared_map,
+            false,
+            &[],
+            &mut dirty_crc,
+            &mut dirty_map,
+        );
+
+        let discards = sink.discards.lock().unwrap().clone();
+        let expected_hole_off = data_begin + 13 * u64::from(block_size);
+        assert_eq!(
+            discards,
+            vec![(expected_hole_off, 2 * u64::from(block_size))],
+            "only punched dirty holes 14..=15 should be discarded"
+        );
+        let shared_bytes = sink.data.lock().unwrap();
+        let check_sblk = |sblk: u32, want: u8| {
+            let off = (data_begin + u64::from(sblk - 1) * u64::from(block_size)) as usize;
+            assert!(
+                shared_bytes[off..off + block_size as usize]
+                    .iter()
+                    .all(|&b| b == want),
+                "sblk {sblk} mismatch"
+            );
+        };
+        check_sblk(10, 0x10);
+        check_sblk(11, 0x11);
+        check_sblk(12, 0x12);
+        check_sblk(13, 0x00);
+        check_sblk(14, 0x00);
+        check_sblk(15, 0x00);
+        check_sblk(16, 0x16);
+        check_sblk(17, 0x17);
         let _ = fs::remove_dir_all(&dir);
     }
 }

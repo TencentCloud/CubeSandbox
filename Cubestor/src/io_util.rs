@@ -683,34 +683,6 @@ pub fn fallocate_keep_size(fd: RawFd, offset: u64, len: u64) -> io::Result<()> {
     }
 }
 
-/// Linux `FALLOC_FL_UNSHARE_RANGE` (kernel 4.9+, not always exported by older `libc`).
-const FALLOC_FL_UNSHARE_RANGE: libc::c_int = 0x40;
-
-/// Break reflink sharing across `[offset, offset + len)` without extending
-/// EOF, reserving private physical blocks up front so subsequent `MAP_SHARED`
-/// writes cannot fail with `SIGBUS` on `ENOSPC`.
-pub fn fallocate_unshare_keep_size(fd: RawFd, offset: u64, len: u64) -> io::Result<()> {
-    if len == 0 {
-        return Ok(());
-    }
-    let off =
-        libc::off_t::try_from(offset).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
-    let size =
-        libc::off_t::try_from(len).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
-    let mode = FALLOC_FL_UNSHARE_RANGE | libc::FALLOC_FL_KEEP_SIZE;
-    loop {
-        // SAFETY: Kernel validates `fd`, `mode`, `off`, and `size`.
-        let rc = unsafe { libc::fallocate(fd, mode, off, size) };
-        if rc == 0 {
-            return Ok(());
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted {
-            return Err(err);
-        }
-    }
-}
-
 /// Best-effort hole punch that never falls back to writing zeroes.
 pub fn punch_hole_best_effort(fd: RawFd, offset: u64, len: u64) {
     if len == 0 {
@@ -1379,9 +1351,9 @@ impl<T> BoundedQueue<T> {
 #[cfg(test)]
 mod tests {
     use super::{
-        fallocate_keep_size, fallocate_unshare_keep_size, fdatasync_fd, fstat_fd, next_file_extent,
-        pread_full, probe_range_extents, punch_hole_best_effort, pwrite_full,
-        range_is_private_written, FileExtentKind,
+        fallocate_keep_size, fdatasync_fd, fstat_fd, next_file_extent, pread_full,
+        probe_range_extents, punch_hole_best_effort, pwrite_full, range_is_private_written,
+        FileExtentKind,
     };
     use std::fs::OpenOptions;
     use std::os::fd::AsRawFd;
@@ -1541,15 +1513,6 @@ mod tests {
         assert!(written.is_private_written());
         assert!(written.is_private_allocated());
         assert!(range_is_private_written(fd, 0, band));
-
-        // Unshare keep-size succeeds or returns an expected unsupported error on
-        // filesystems without reflink support.
-        if let Err(err) = fallocate_unshare_keep_size(fd, 0, band) {
-            assert!(matches!(
-                err.raw_os_error(),
-                Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
-            ));
-        }
 
         let _ = std::fs::remove_file(&path);
     }
