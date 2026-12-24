@@ -2724,20 +2724,25 @@ func TestRunRedoTemplateImageJobBuildingExt4ChecksClusterWideInUseBeforeDestruct
 	require.Contains(t, job.ErrorMessage, ErrTemplateInUse.Error())
 }
 
-func TestTemplateInUseSeamsKeepDeleteFailOpenAndRedoFailClosed(t *testing.T) {
+func TestTemplateInUseSeamsFailClosedForDeleteAndRedo(t *testing.T) {
 	require.Equal(t,
 		reflect.ValueOf(sandbox.ListSandbox).Pointer(),
 		reflect.ValueOf(listTemplateSandboxes).Pointer(),
-		"delete/snapshot path must keep sandbox.ListSandbox",
+		"snapshot precheck keeps sandbox.ListSandbox",
 	)
 	require.Equal(t,
 		reflect.ValueOf(sandbox.ListSandboxWithFailOnError).Pointer(),
 		reflect.ValueOf(listRedoTemplateSandboxes).Pointer(),
-		"redo path must use sandbox.ListSandboxWithFailOnError",
+		"delete/redo path must use sandbox.ListSandboxWithFailOnError",
 	)
 	require.Equal(t,
 		reflect.ValueOf(isTemplateInUseFailClosed).Pointer(),
 		reflect.ValueOf(redoTemplateInUse).Pointer(),
+	)
+	require.Equal(t,
+		reflect.ValueOf(isTemplateInUseForDelete).Pointer(),
+		reflect.ValueOf(runInUseCheck).Pointer(),
+		"delete in-use guard must be the fail-closed variant",
 	)
 
 	nodeA := &node.Node{InsID: "node-a", IP: "10.0.0.1", Healthy: true}
@@ -2770,9 +2775,89 @@ func TestTemplateInUseSeamsKeepDeleteFailOpenAndRedoFailClosed(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, inUse)
 
-	_, err = redoTemplateInUse(context.Background(), "tpl-seam", "cubebox")
+	inUse, err = redoTemplateInUse(context.Background(), "tpl-seam", "cubebox")
 	require.Error(t, err)
+	require.False(t, inUse)
 	require.Contains(t, err.Error(), "cubelet unreachable")
+
+	inUse, err = runInUseCheck(context.Background(), "tpl-seam", "cubebox")
+	require.Error(t, err)
+	require.False(t, inUse)
+	require.Contains(t, err.Error(), "cubelet unreachable")
+}
+
+func TestDeleteTemplateWithTargetsStopsWhenInUseCheckCannotReachNodes(t *testing.T) {
+	nodeA := &node.Node{InsID: "node-a", IP: "10.0.0.1", Healthy: true}
+
+	runDelete := func(t *testing.T, nodes []*node.Node, list func(context.Context, *types.ListCubeSandboxReq) *types.ListCubeSandboxRes) (error, map[string]bool) {
+		t.Helper()
+		patches := gomonkey.NewPatches()
+		t.Cleanup(patches.Reset)
+		patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node { return nodes })
+
+		origList := listRedoTemplateSandboxes
+		t.Cleanup(func() { listRedoTemplateSandboxes = origList })
+		listRedoTemplateSandboxes = list
+
+		origReplica := runReplicaCleanup
+		origArtifact := runArtifactCleanup
+		origMetadata := runMetadataCleanup
+		origJob := runTemplateJobCleanup
+		t.Cleanup(func() {
+			runReplicaCleanup = origReplica
+			runArtifactCleanup = origArtifact
+			runMetadataCleanup = origMetadata
+			runTemplateJobCleanup = origJob
+		})
+		stages := map[string]bool{}
+		runReplicaCleanup = func(context.Context, string, []templateCleanupLocator, string) error {
+			stages["replica"] = true
+			return nil
+		}
+		runArtifactCleanup = func(context.Context, string, *templateCleanupTargets) error {
+			stages["artifact"] = true
+			return nil
+		}
+		runMetadataCleanup = func(context.Context, string) error {
+			stages["metadata"] = true
+			return nil
+		}
+		runTemplateJobCleanup = func(context.Context, string) error {
+			stages["job"] = true
+			return nil
+		}
+
+		err := deleteTemplateWithTargets(context.Background(), "tpl-guard", &templateCleanupTargets{
+			Definition:   &models.TemplateDefinition{TemplateID: "tpl-guard", Status: StatusReady},
+			InstanceType: cubeboxv1.InstanceType_cubebox.String(),
+		}, DeleteTemplateOptions{})
+		return err, stages
+	}
+
+	t.Run("unreachable cubelet", func(t *testing.T) {
+		err, stages := runDelete(t, []*node.Node{nodeA}, func(context.Context, *types.ListCubeSandboxReq) *types.ListCubeSandboxRes {
+			return &types.ListCubeSandboxRes{
+				Ret: &types.Ret{
+					RetCode: int(errorcode.ErrorCode_ReqCubeAPIFailed),
+					RetMsg:  "list sandbox failed: cubelet unreachable",
+				},
+			}
+		})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "cubelet unreachable")
+		require.Empty(t, stages, "a template whose in-use state is unknown must not be cleaned up")
+	})
+
+	t.Run("zero healthy nodes", func(t *testing.T) {
+		listCalled := false
+		err, stages := runDelete(t, nil, func(context.Context, *types.ListCubeSandboxReq) *types.ListCubeSandboxRes {
+			listCalled = true
+			return &types.ListCubeSandboxRes{Ret: &types.Ret{RetCode: int(errorcode.ErrorCode_Success)}}
+		})
+		require.ErrorIs(t, err, ErrTemplateInUseCheckUnavailable)
+		require.False(t, listCalled)
+		require.Empty(t, stages, "a template whose in-use state is unknown must not be cleaned up")
+	})
 }
 
 func TestIsTemplateInUseOnNodesQueriesPeersInParallel(t *testing.T) {

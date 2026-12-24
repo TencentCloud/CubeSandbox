@@ -28,6 +28,7 @@ import (
 )
 
 var ErrTemplateInUse = errors.New("template is still in use")
+var ErrTemplateInUseCheckUnavailable = errors.New("cannot verify template in-use state")
 var ErrTemplateCleanupLocatorMissing = errors.New("template cleanup locator is missing")
 var ErrSnapshotReplicaMetadataIncomplete = errors.New("snapshot replica metadata is incomplete")
 
@@ -43,9 +44,9 @@ var (
 	runTemplateJobCleanup     = cleanupTemplateJobs
 	// runInUseCheck and runFailActiveWork follow the same seam convention as the
 	// cleanup stages above so the force-delete ordering can be tested without a
-	// live node cache (isTemplateInUse short-circuits to false when no healthy
-	// node is registered, which would mask the in-use guard entirely).
-	runInUseCheck        = isTemplateInUse
+	// live node cache (isTemplateInUseForDelete returns an error when no healthy
+	// node is registered, which would otherwise abort every offline test).
+	runInUseCheck        = isTemplateInUseForDelete
 	runFailActiveWork    = failActiveTemplateWork
 	cubestorCleanupNodes = healthyTemplateNodes
 )
@@ -765,7 +766,7 @@ func listSandboxesForTemplateCheck(ctx context.Context, listFn sandboxListFunc, 
 	return false, nil
 }
 
-func isTemplateInUseClusterWide(ctx context.Context, listFn sandboxListFunc, templateID, instanceType string, skipEmptyTemplateID bool) (bool, error) {
+func isTemplateInUseClusterWide(ctx context.Context, listFn sandboxListFunc, templateID, instanceType string, skipEmptyTemplateID, errorOnNoNodes bool) (bool, error) {
 	if skipEmptyTemplateID && templateID == "" {
 		return false, nil
 	}
@@ -775,6 +776,9 @@ func isTemplateInUseClusterWide(ctx context.Context, listFn sandboxListFunc, tem
 	// is inlined into this package and a gomonkey patch on it does not run.
 	nodeCount := len(healthyTemplateNodes(instanceType))
 	if nodeCount == 0 {
+		if errorOnNoNodes {
+			return false, fmt.Errorf("%w: no healthy nodes for instance type %s", ErrTemplateInUseCheckUnavailable, instanceType)
+		}
 		return false, nil
 	}
 	return listSandboxesForTemplateCheck(ctx, listFn, &sandboxtypes.ListCubeSandboxReq{
@@ -786,11 +790,19 @@ func isTemplateInUseClusterWide(ctx context.Context, listFn sandboxListFunc, tem
 }
 
 func isTemplateInUse(ctx context.Context, templateID, instanceType string) (bool, error) {
-	return isTemplateInUseClusterWide(ctx, listTemplateSandboxes, templateID, instanceType, false)
+	return isTemplateInUseClusterWide(ctx, listTemplateSandboxes, templateID, instanceType, false, false)
 }
 
 func isTemplateInUseFailClosed(ctx context.Context, templateID, instanceType string) (bool, error) {
-	return isTemplateInUseClusterWide(ctx, listRedoTemplateSandboxes, templateID, instanceType, true)
+	return isTemplateInUseClusterWide(ctx, listRedoTemplateSandboxes, templateID, instanceType, true, false)
+}
+
+// isTemplateInUseForDelete is the delete guard: like redo it uses the
+// fail-on-error list call, and unlike redo it treats "no healthy node to ask"
+// as an error. A delete must not treat an unknown in-use state as unused,
+// because that is what lets it remove artifacts a live sandbox still runs on.
+func isTemplateInUseForDelete(ctx context.Context, templateID, instanceType string) (bool, error) {
+	return isTemplateInUseClusterWide(ctx, listRedoTemplateSandboxes, templateID, instanceType, false, true)
 }
 
 // isTemplateInUseOnNodes reports whether templateID is referenced by any
