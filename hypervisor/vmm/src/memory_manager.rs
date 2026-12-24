@@ -803,6 +803,12 @@ impl MemoryManager {
                         (range.length - offset) as usize,
                     )
                     .map_err(Error::SnapshotCopy)?;
+                if bytes_read == 0 && offset < range.length {
+                    return Err(Error::SnapshotOpen(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "short snapshot memory image",
+                    )));
+                }
                 offset += bytes_read as u64;
 
                 if offset == range.length {
@@ -2349,11 +2355,9 @@ impl MemoryManager {
         let guest_memory = self.guest_memory.memory();
         let mut offset: u64 = 0;
 
-        if file_offset != 0 {
-            memory_file
-                .seek(SeekFrom::Start(file_offset))
-                .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-        }
+        memory_file
+            .seek(SeekFrom::Start(file_offset))
+            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
         // Here we are manually handling the retry in case we can't read
         // the whole region at once because we can't use the implementation
         // from vm-memory::GuestMemory of write_all_to() as it is not
@@ -2367,6 +2371,11 @@ impl MemoryManager {
                     (range.length - offset) as usize,
                 )
                 .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+            if bytes_written == 0 && offset < range.length {
+                return Err(MigratableError::MigrateSend(anyhow!(
+                    "Snapshot write made no progress"
+                )));
+            }
             offset += bytes_written as u64;
 
             if offset == range.length {
