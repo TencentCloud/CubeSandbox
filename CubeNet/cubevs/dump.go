@@ -101,11 +101,12 @@ type EgressSessionDump struct {
 }
 
 type IngressSessionDump struct {
-	Key       SessionKeyDump `json:"key"`
-	Version   uint32         `json:"version"`
-	VMIP      string         `json:"vm_ip"`
-	VMIfindex uint32         `json:"vm_ifindex,omitempty"`
-	VMPort    uint16         `json:"vm_port"`
+	Key        SessionKeyDump `json:"key"`
+	Version    uint32         `json:"version"`
+	VMIP       string         `json:"vm_ip"`
+	VMIfindex  uint32         `json:"vm_ifindex,omitempty"`
+	VMPort     uint16         `json:"vm_port"`
+	L3Fallback uint8          `json:"l3_fallback"`
 }
 
 type PolicyMapDump struct {
@@ -481,11 +482,12 @@ func dumpIngressSessions(opts DumpOptions, _ uint64) (any, error) {
 			continue
 		}
 		entries = append(entries, IngressSessionDump{
-			Key:       dumpSessionKey(key),
-			Version:   value.Version,
-			VMIP:      uint32ToIP(value.VMIP).String(),
-			VMIfindex: vmIfindex,
-			VMPort:    ntohs(value.VMPort),
+			Key:        dumpSessionKey(key),
+			Version:    value.Version,
+			VMIP:       uint32ToIP(value.VMIP).String(),
+			VMIfindex:  vmIfindex,
+			VMPort:     ntohs(value.VMPort),
+			L3Fallback: value.L3Fallback,
 		})
 	}
 	return entries, wrapIterErr(iter.Err(), MapNameIngressSessions)

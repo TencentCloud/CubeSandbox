@@ -297,13 +297,22 @@
             privileged: {{ .Values.security.privileged }}
           env:
             {{- include "cube.timezoneEnv" . | nindent 12 }}
+            - name: HOST_ROOT
+              value: /host
             - name: STATE_DIR
               value: {{ .Values.hostPaths.bootstrapState | quote }}
             - name: CUBELET_SHARED_MNT_PATHS
               value: {{ include "cube.sharedMntPaths" . | quote }}
+            - name: CUBE_EGRESS_SECCOMP_SRC
+              value: /etc/cube-egress/cube-egress-seccomp.json
           volumeMounts:
             - name: bootstrap-state
               mountPath: {{ .Values.hostPaths.bootstrapState }}
+            - name: host-root
+              mountPath: /host
+            - name: cube-egress-seccomp
+              mountPath: /etc/cube-egress
+              readOnly: true
       containers:
         - name: write-node-prep-ready
           image: {{ include "cube.cubeImage" (dict "image" .Values.images.waitNodePrep "context" $) | quote }}

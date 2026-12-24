@@ -30,6 +30,8 @@ type fakeCubeVSAdapter struct {
 	updatedPolicies        []updatedPolicy
 	installedPolicies      []cubevs.MVMOptions
 	updateTAPPolicyErr     error
+	convergedAndBumped     []uint32
+	convergeAndBumpErr     error
 	recorder               *createOrderRecorder
 	attachFilterMu         sync.Mutex
 	attachFilterCalls      []uint32
@@ -74,6 +76,11 @@ func (f *fakeCubeVSAdapter) UpsertTAPDeviceMetadata(_ uint32, _ net.IP, _ string
 func (f *fakeCubeVSAdapter) UpdateTAPPolicy(ifindex uint32, opts cubevs.MVMOptions) error {
 	f.updatedPolicies = append(f.updatedPolicies, updatedPolicy{ifindex: ifindex, opts: opts})
 	return f.updateTAPPolicyErr
+}
+
+func (f *fakeCubeVSAdapter) ConvergeAndBumpPolicy(ifindex uint32) error {
+	f.convergedAndBumped = append(f.convergedAndBumped, ifindex)
+	return f.convergeAndBumpErr
 }
 
 func (f *fakeCubeVSAdapter) GetTAPDevice(ifindex uint32) (*cubevs.TAPDevice, error) {

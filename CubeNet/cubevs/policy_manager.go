@@ -149,7 +149,7 @@ type allowMirrorEntry struct {
 	IP        string `json:"ip"`
 	Prefixlen uint32 `json:"prefixlen"`
 	Port      uint16 `json:"port,omitempty"`
-	// Proto is the IPPROTO_* of an exact (ip, port, proto)/56 row; 0 for
+	// Proto is the IPPROTO_* of an exact (ip, port, proto) /58 or /56 row; 0 for
 	// every shorter row. Part of the row's identity, like Port.
 	Proto       uint8  `json:"proto,omitempty"`
 	Flags       uint8  `json:"flags,omitempty"`
@@ -199,7 +199,9 @@ type PolicySnapshot struct {
 	// applyUpdate leaves them in place. adoptLiveLocked caps a remaining
 	// lifetime past dnsMaxTTL, because the BPF learner only enforced a floor.
 	// Addresses learned after recovery go into DynamicLearned and merge with
-	// these rows on the same key.
+	// these rows on the same key. A leftover learned L7 row from a previous
+	// release is rewritten to /58 on load and on every converge so that merge
+	// still happens, including when the snapshot already persisted the leftover.
 	AdoptedDynamic []allowMirrorEntry `json:"adopted_dynamic,omitempty"`
 
 	// AllowOutPorts and DomainPortRules are the port-scoped allow_out
@@ -516,6 +518,7 @@ func (m *NetPolicyManager) convergeLocked() error {
 	}
 	rematchDynamic(m.snap, m.domainRules, nowNs)
 	dropExpiredAdopted(m.snap, nowNs)
+	rewriteAdoptedDynamicL7(m.snap)
 
 	desired := computeEffective(m.snap, m.domainRules, nowNs)
 
@@ -934,8 +937,8 @@ func diffDNSAllow(prev, next []dnsMirrorEntry) dnsAllowDiff {
 //
 //  1. dns_allow_v2 — stop matching revoked domains before anything else, so
 //     no new query is tracked under a rule that is going away
-//  2. allow_out_v3 deletions — strictly narrowing. A (ip, port, TCP)/56 L7
-//     row replacing a deleted legacy (ip, port)/48 L7 row is written just
+//  2. allow_out_v3 deletions — strictly narrowing. A (ip, port, TCP)/58 L7
+//     row replacing a deleted previous /56 or legacy /48 L7 row is written just
 //     before them when the trie has room (otherwise after them, with the
 //     other upserts): it authorizes TCP to that (ip, port), a subset of
 //     what the /48 row did, so writing it first never widens access
@@ -972,7 +975,7 @@ func (m *NetPolicyManager) applyDiffs(a allowOutDiff, d denyOutDiff, n dnsAllowD
 		if err != nil {
 			return err
 		}
-		// A /56 L7 row replacing a legacy /48 row goes in before the /48 row
+		// A /58 L7 row replacing a previous /56 or legacy /48 row goes in before that row
 		// is deleted, so the TCP flow it carries never loses its match. Both
 		// rows are briefly present, so a full trie can refuse the write; such
 		// a row falls back to the normal order and is written after the
@@ -1159,6 +1162,7 @@ func (m *NetPolicyManager) load() error {
 	if snap.DynamicLearned == nil {
 		snap.DynamicLearned = map[string]*DNSEntry{}
 	}
+	rewriteAdoptedDynamicL7(snap)
 	snap.Ifindex = m.ifindex
 	if hasPortRules(snap) && snap.PortRulesGeneration != snap.Generation {
 		// Written before a run of a binary that does not know port rules:
@@ -1213,6 +1217,9 @@ func (m *NetPolicyManager) reconcile() error {
 	}
 
 	if snapshotHasInputs(m.snap) {
+		// Present snapshots still carry leftover learned L7 rows from a
+		// previous release. convergeLocked rewrites those AdoptedDynamic
+		// rows to /58 before writing the live maps.
 		return m.convergeLocked()
 	}
 	if allowErr != nil || denyErr != nil || dnsErr != nil {
@@ -1224,7 +1231,10 @@ func (m *NetPolicyManager) reconcile() error {
 	if err := m.adoptLiveLocked(); err != nil {
 		return err
 	}
-	return m.persist()
+	// Adoption rewrites leftover learned L7 rows to /58, so the live maps
+	// are no longer the desired set. Converge writes the rewritten rows
+	// and drops the previous /56 or /48 keys.
+	return m.convergeLocked()
 }
 
 // snapshotHasInputs reports whether the snapshot carries the inputs desired
@@ -1244,8 +1254,10 @@ func hasPortRules(s *PolicySnapshot) bool {
 }
 
 // adoptLiveLocked rebuilds DomainRules, AllowOut, DenyOut and AdoptedDynamic
-// from the mirrors just copied out of the live maps. Caller holds m.mu. The
-// maps are already the desired rows, so this does not converge.
+// from the mirrors just copied out of the live maps. Caller holds m.mu.
+// Learned L7 rows left by a previous release are rewritten to /58 here; the
+// caller converges so the live maps follow that rewrite. A present snapshot
+// takes the same rewrite on load and converge.
 func (m *NetPolicyManager) adoptLiveLocked() error {
 	nowNs, err := currentNS()
 	if err != nil {
@@ -1339,10 +1351,12 @@ func denyOutFromMirror(entries []denyMirrorEntry) []DenyOutRule {
 // adoptAllowInputs splits a live allow_out_v3 mirror into static rules and
 // rows whose QName cannot be recovered. Static rows are the ones
 // expandAllowOutEntry would have written with a zero expiry: a plain CIDR
-// (prefix <= 32, port 0) or an L7 port row ((ip, port, TCP)/56 or the legacy
-// (ip, port)/48). Anything else, and every
-// row with a TTL, is kept byte-for-byte in AdoptedDynamic so the next diff
-// does not delete it.
+// (prefix <= 32, port 0) or an L7 port row ((ip, port, TCP)/58, the previous
+// /56 form, or the legacy (ip, port)/48). Anything else, and every
+// row with a TTL, is kept in AdoptedDynamic so the next diff does not delete
+// it. A learned leftover L7 row is rewritten to /58 on the way in: the
+// prefix change does not need a QName, and keeping the old /56 key would
+// hide shorter L3 rows from the fallback lookup.
 func adoptAllowInputs(rows []allowMirrorEntry) ([]AllowOutRule, []allowMirrorEntry) {
 	static := make([]allowMirrorEntry, 0, len(rows))
 	var adopted []allowMirrorEntry
@@ -1351,7 +1365,7 @@ func adoptAllowInputs(rows []allowMirrorEntry) ([]AllowOutRule, []allowMirrorEnt
 			static = append(static, e)
 			continue
 		}
-		adopted = append(adopted, e)
+		adopted = append(adopted, rewriteAdoptedL7Row(e))
 	}
 	return allowOutFromStaticMirror(static), adopted
 }
@@ -1393,7 +1407,7 @@ func allowOutFromStaticMirror(rows []allowMirrorEntry) []AllowOutRule {
 				seenPort[e.IP] = map[uint16]struct{}{}
 			}
 			g.flags |= e.Flags
-			// A port can have a /56 row and a legacy /48 row written by an
+			// A port can have a /58 row, a previous /56 row, and a legacy /48 row written by an
 			// older release; they describe one tuple.
 			if _, dup := seenPort[e.IP][e.Port]; dup {
 				continue

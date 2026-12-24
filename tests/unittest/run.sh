@@ -136,8 +136,9 @@ WITH_TESTS=(
 	# The root package command does not execute workspace member tests, so run
 	# block_util explicitly. Runtime-KVM tests run in `hypervisor-kvm` below.
 	"hypervisor|Rust|1|make builder-run BUILDER_CMD='cd /workspace/hypervisor && cargo test --features kvm --lib --bins && cargo test -p block_util --lib'"
-	# Shell-only test; no builder or KVM needed.
-	"cubeegress|Shell|0|bash CubeEgress/tests/cube-egress-iptables-init_test.sh"
+	# Host-side CubeEgress unit tests: iptables-init, start.sh pin wait, and Lua.
+	# Needs luajit or lua on PATH, matching `make cubeegress-test`.
+	"cubeegress|Shell|0|make cubeegress-test"
 )
 
 GATED_TESTS=(

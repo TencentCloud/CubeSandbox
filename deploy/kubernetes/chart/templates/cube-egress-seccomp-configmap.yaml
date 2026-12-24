@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "cube.egressSeccompConfigMapName" . }}
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: cube-egress
+data:
+  cube-egress-seccomp.json: |
+    {{- .Files.Get "files/cube-egress-seccomp.json" | nindent 4 }}

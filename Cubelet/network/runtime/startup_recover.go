@@ -565,6 +565,9 @@ func (s *NetworkController) restoreLegacyActiveTap(tap *tapDevice, record *State
 	if err := s.restoreRecoveredTap(managed); err != nil {
 		return creatingRecord, true, err
 	}
+	if err := s.convergeAndBumpRecoveredTapPolicy(managed); err != nil {
+		return creatingRecord, true, err
+	}
 	if err := s.store.CommitSuccess(managed.SandboxID); err != nil {
 		// Rename may have committed even when the directory fsync failed. Inspect
 		// the exact current phase before deciding whether cleanup is still legal.
@@ -646,6 +649,9 @@ func (s *NetworkController) recoverActiveTap(tap *tapDevice, record *StateRecord
 	}
 	if err := s.restoreRecoveredTap(managed); err != nil {
 		return fmt.Errorf("restore active TAP for sandbox %s: %w", managed.SandboxID, err)
+	}
+	if err := s.convergeAndBumpRecoveredTapPolicy(managed); err != nil {
+		return err
 	}
 	if managed.PersistMetadata == nil {
 		managed.PersistMetadata = s.persistMetadata(nil, managed.TapName, managed.SandboxIP)
@@ -734,6 +740,19 @@ func (s *NetworkController) restoreRecoveredTap(state *managedState) error {
 	state.TapIfIndex = tap.Index
 	state.TapName = tap.Name
 	state.SandboxIP = tap.IP.String()
+	return nil
+}
+
+// convergeAndBumpRecoveredTapPolicy rewrites leftover L7 rows to /58 and then
+// advances policy_version. The new TAP program must already be attached so
+// the restamp runs against the converged maps.
+func (s *NetworkController) convergeAndBumpRecoveredTapPolicy(state *managedState) error {
+	if state == nil {
+		return nil
+	}
+	if err := s.cubevsAdapter.ConvergeAndBumpPolicy(uint32(state.TapIfIndex)); err != nil {
+		return fmt.Errorf("converge and bump recovered policy for sandbox %s: %w", state.SandboxID, err)
+	}
 	return nil
 }
 

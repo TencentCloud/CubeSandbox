@@ -117,12 +117,13 @@ type netPolicyValueV2 struct {
 }
 
 // lpmKeyV3 mirrors struct lpm_key_v3 on the BPF side. IP and port are
-// in network byte order; the datapath looks up at /56, so a single
-// longest-prefix lookup resolves exact (ip, port, proto) (prefixlen 56; L7
-// and port-scoped rows), legacy exact (ip, port) (prefixlen 48; L7 rows from
-// older releases), ip-only (prefixlen 32), or ip/mask
-// (prefixlen < 32) rules. Proto is an IPPROTO_* value and is 0 for rows
-// shorter than /56. Pad keeps the LPM data payload 4-byte aligned.
+// in network byte order; the datapath looks up L7 at /58 and L3 at /56, so a
+// longest-prefix lookup resolves exact L7 (ip, port, proto) (prefixlen 58),
+// port-scoped rows and previous-release L7 rows (prefixlen 56), legacy exact
+// (ip, port) (prefixlen 48; L7 rows from older releases), ip-only
+// (prefixlen 32), or ip/mask (prefixlen < 32) rules. Proto is an IPPROTO_*
+// value and is 0 for rows shorter than /56. Pad keeps the LPM data payload
+// 4-byte aligned.
 type lpmKeyV3 struct {
 	Prefixlen uint32
 	IP        uint32
@@ -214,7 +215,7 @@ const (
 	netPolicyFlagL7Required = 1 << 0
 	// netPolicyFlagL3Allowed marks a domain present in both plain allow_out
 	// and an L7 rule, so the datapath learns the plain /32 any-port entry
-	// alongside the L7 /56 entries. Must match src/cubevs.h.
+	// alongside the L7 /58 entries. Must match src/cubevs.h.
 	netPolicyFlagL3Allowed = 1 << 1
 	// L7 scheme values in dns_allow_value / net_policy_value_v3 per-port
 	// entries. Must match L7_SCHEME_* in src/cubevs.h.

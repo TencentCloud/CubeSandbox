@@ -128,7 +128,7 @@ CubeVS maintains stateful connection tracking so that reply packets can be corre
 Two maps work in tandem:
 
 - **`egress_sessions`** is the primary session table. The key is the original 5-tuple as seen from the sandbox side. The value holds the full NAT state: SNAT IP and port, TAP ifindex, timestamps, TCP state, and a flag for active-close handling.
-- **`ingress_sessions`** is the reverse-lookup table. The key is the 5-tuple as seen from the external side. The value stores just enough information to reconstruct the `egress_sessions` key and perform the reverse NAT.
+- **`ingress_sessions`** is the reverse-lookup table. The key is the 5-tuple as seen from the external side. The value stores just enough information to reconstruct the `egress_sessions` key and perform the reverse NAT. L7 entries also carry `l3_fallback`, which CubeEgress reads when an intercepted request is not itself an L7 target. Fallback applies only that L3 allow or deny.
 
 This dual-map approach avoids duplicating the full session state in both directions while still enabling efficient O(1) lookups from either side of the connection.
 
@@ -186,7 +186,7 @@ CubeVS enforces per-sandbox outbound network policies entirely in kernel space, 
 
 Each sandbox can have two LPM tries associated with its TAP device:
 
-- **`allow_out_v3`** -- An allow list keyed by `(destination IP, destination port, protocol)` with longest-prefix match. A row is an IP/CIDR (`/32` or shorter, any port and protocol), or an exact `(ip, port, proto)/56` row: an L7 rule's port (TCP, carrying `L7_REQUIRED`) or a port-scoped `allow_out` entry such as `203.0.113.10:993:tcp`. Older releases wrote L7 rows as `(ip, port)/48`; the datapath still honours them until a sandbox's policy is next converged. If the destination matches, the packet is allowed regardless of the deny list. Entries can carry an expiration, which is how DNS-learned rules (§6) coexist with static ones in the same map.
+- **`allow_out_v3`** -- An allow list keyed by `(destination IP, destination port, protocol)` with longest-prefix match. A row is an IP/CIDR (`/32` or shorter, any port and protocol), an exact `(ip, port, TCP)/58` L7 row carrying `L7_REQUIRED`, or an exact `(ip, port, proto)/56` port-scoped `allow_out` entry such as `203.0.113.10:993:tcp`. The previous release wrote L7 rows as `/56`, and older releases wrote `(ip, port)/48`; the datapath still honours those until a sandbox's policy is next converged. If the destination matches, the packet is allowed regardless of the deny list. Entries can carry an expiration, which is how DNS-learned rules (§6) coexist with static ones in the same map.
 - **`deny_out`** -- A deny list of destination CIDRs. If the destination matches (and it was not in the allow list), the packet is dropped.
 
 Both are implemented as hash-of-maps keyed by TAP ifindex, so policy updates for one sandbox never touch the maps belonging to other sandboxes.

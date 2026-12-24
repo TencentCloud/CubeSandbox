@@ -33,11 +33,15 @@ test-lua:
 		test -n "$$LUA_BIN" || { echo "error: lua or luajit not installed"; exit 1; }; \
 		$$LUA_BIN tests/port_scheme_test.lua && \
 		$$LUA_BIN tests/port_scheme_extra_test.lua && \
-		$$LUA_BIN tests/metrics_test.lua
+		$$LUA_BIN tests/metrics_test.lua && \
+		$$LUA_BIN tests/bpf_session_test.lua && \
+		$$LUA_BIN tests/bpf_session_map_test.lua && \
+		$$LUA_BIN tests/l3_fallback_test.lua
 
 .PHONY: test-websocket
 test-websocket: build
 	$(Q)docker run --rm --entrypoint bash \
+		--cap-add=SYS_ADMIN \
 		-v "$(CURDIR):/workspace:ro" -w /workspace \
 		$(IMAGE_LOCAL):$(IMAGE_TAG)-$(ARCH) tests/websocket_test.sh
 
