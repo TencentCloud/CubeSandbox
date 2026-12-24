@@ -657,6 +657,15 @@ func (s *service) updateWithPauseCow(
 		s.idle.Disarm(sb)
 	}
 	stageTimings.VMMPauseWriteSyncMS = durationMS(time.Since(vmmPauseStarted))
+	// The memory volume's bytes are final (PauseToSnapshot syncs before it
+	// returns): record the integrity fingerprint for the pause catalog now,
+	// while the staging path is still live. Restore attach (G2) verifies it;
+	// a failure here only downgrades that check to legacy skip, never the
+	// pause itself.
+	memoryFingerprint, fpErr := fingerprintMemoryObject(memoryObject)
+	if fpErr != nil {
+		stepLog.Warnf("pause memory fingerprint unavailable for %s (%v); resume will skip the publish-time memory check", snapID, fpErr)
+	}
 	// Disk after memory freeze: live rootfs volume is still present until
 	// keep_tombstone Destroy. If this fails the MicroVM is already gone —
 	// Pause fails and the sandbox is not Resume-able (delete only).
@@ -734,7 +743,7 @@ func (s *service) updateWithPauseCow(
 	}
 
 	if err := storage.WriteSnapshotCatalogFor(backend, buildPauseSnapshotCatalogEntry(
-		sb, backend, snapID, specDir, layout, rootfsObject, memoryObject,
+		sb, backend, snapID, specDir, layout, rootfsObject, memoryObject, memoryFingerprint,
 	)); err != nil {
 		// catalog.json is required for Resume / List / cross-node; do not mark
 		// PAUSED without it (sandbox_spec already fails hard above).
@@ -1138,6 +1147,7 @@ func buildPauseSnapshotCatalogEntry(
 	backend, snapID, specDir string,
 	layout snapshotWorkLayout,
 	rootfsObject, memoryObject *storage.CowSnapshotObject,
+	memoryFingerprint string,
 ) *storage.SnapshotCatalogEntry {
 	// Preserve component versions captured when the sandbox was created so
 	// cross-node or post-restart resume can re-resolve pinned local paths
@@ -1159,6 +1169,7 @@ func buildPauseSnapshotCatalogEntry(
 		MemoryKind:        memoryObject.Kind,
 		RootfsSizeBytes:   rootfsObject.SizeBytes,
 		ComponentVersions: frozenVersions,
+		MemoryFingerprint: memoryFingerprint,
 		Kind:              storage.CatalogKindPauseSnapshot,
 		Backend:           backend,
 	}
