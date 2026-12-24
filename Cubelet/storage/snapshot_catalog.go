@@ -59,6 +59,15 @@ type SnapshotCatalogEntry struct {
 	BuildRootfsVol  string `json:"build_rootfs_vol,omitempty"`
 	BuildRootfsKind string `json:"build_rootfs_kind,omitempty"`
 	RootfsSizeBytes uint64 `json:"rootfs_size_bytes,omitempty"`
+	// MemoryFingerprint is the memfp integrity fingerprint of the memory
+	// volume, recorded by the producer at publish time when the volume's
+	// bytes are final. A restore attach verifies it before the volume is
+	// mapped and refuses to restore a volume that no longer matches —
+	// overlay restore (XFS MAP_PRIVATE attach) serves every non-dirty page
+	// from this file, so silent drift means silently corrupting guest RAM.
+	// Empty on legacy entries and on backends where the volume cannot be
+	// fingerprinted at publish; the check is skipped in both cases.
+	MemoryFingerprint string `json:"memory_fingerprint,omitempty"`
 	// ComponentVersions: inventory dir name → version string (no absolute paths).
 	ComponentVersions map[string]string `json:"component_versions,omitempty"`
 	// EnvdInitHash proves which default env was initialized before memory capture.
