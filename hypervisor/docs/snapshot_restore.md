@@ -107,8 +107,35 @@ subcommands selects how guest RAM is captured. The other snapshot artifacts
 |------|------------------------------------|-------------|
 | `full` | Every byte of guest RAM. | First snapshot after VM start, or any time you need a legacy full sequential write. |
 | `sparse-full` | Non-zero guest RAM chunks; unallocated pages and `>= 64 KiB` all-zero chunks are skipped on freshly zero-initialized targets (preserving `SEEK_DATA` baseline regions on restored `MAP_PRIVATE` VMs). | Standalone full snapshots without a reflink base (e.g. cold-booted / `fs-only` VMs) to avoid full-quota zero allocation. |
-| `incremental` | Only **CoW anonymous** pages (pages the guest has written to since the original `MAP_PRIVATE` mmap was set up). Detected from `/proc/self/pagemap` bit 61 (`PM_FILE`). | Cheap "second" snapshot when a base file already exists. The set of saved pages monotonically grows over the VM's lifetime — every page ever touched is in the delta. |
+| `incremental` | Anonymous CoW and swapped pages identified via `/proc/self/pagemap`. Pause can optionally issue working-set read ahead. | Capture changes relative to an existing base image. Pages made private since the original restore can appear in each subsequent incremental snapshot. |
 | `soft-dirty` | Only the pages written **since the previous `soft-dirty` snapshot** (a true delta). Detected via `/proc/self/clear_refs` + pagemap bit 55. | Repeated incremental snapshots on a long-running VM, where most pages are not touched between cycles. |
+
+### Working-set read ahead
+
+Set `/etc/cube/snapshot-resident-pages` to `read` on the Pause host and
+on each potential restore host. Missing files and other values disable
+the feature.
+
+During incremental Pause of a privately restored VM without dirty logging,
+one frozen pagemap scan identifies required anonymous and swapped pages
+and records resident file-backed pages. The VMM writes the required
+snapshot data as usual. It then issues `MADV_WILLNEED` for resident
+file-backed ranges on a read-only mapping of the destination image.
+Ordinary snapshot requests do not collect these hints.
+
+The optional `memory-prefault` section records resident ranges in `read`,
+required ranges in `write`, and a hash of the source boot ID. Only the hints travel
+with the snapshot. The restore host still needs access to the complete
+memory image. On fast restore, a matching boot tag skips duplicate advice.
+A different or unknown tag (including older hints) triggers read ahead
+before guest mappings are built. Both lists are read-only hints on restore,
+with `read` ranges first. Whole-memory `prefault=on` takes precedence.
+
+Each phase advises at most 256 MiB across 8,192 ranges. More than 65,536
+combined hint ranges disables hints without truncating required writes.
+Missing or invalid hints and advice failures leave normal restore available.
+The `advised` log field counts bytes accepted by the kernel. Cache residency
+and I/O completion depend on the backing store and memory pressure.
 
 ### Soft-dirty details
 
