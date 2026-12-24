@@ -115,3 +115,41 @@ func TestResolveL7Marks(t *testing.T) {
 		t.Fatal("mark with bits outside the mask was not rejected")
 	}
 }
+
+func TestResolveProbeMark(t *testing.T) {
+	h, s, m, err := resolveL7Marks(Params{})
+	if err != nil {
+		t.Fatalf("defaults: %v", err)
+	}
+	mark, mask, err := resolveProbeMark(h, s, m)
+	if err != nil || mark != DefaultProbeMark || mask != m {
+		t.Fatalf("defaults: got mark=%#x mask=%#x err=%v, want mark=%#x mask=%#x",
+			mark, mask, err, DefaultProbeMark, m)
+	}
+
+	// 0xCE030000 is taken by HTTP: the next readable default is chosen.
+	mark, mask, err = resolveProbeMark(0xCE030000, 0xCE020000, 0xFFFF0000)
+	if err != nil || mark != 0xCE040000 || mask != 0xFFFF0000 {
+		t.Fatalf("http conflict: got mark=%#x mask=%#x err=%v", mark, mask, err)
+	}
+
+	// Masked collision law: mask 0xFF000000 makes 0xCE030000 both out of mask
+	// and equal to HTTP after masking; the fallback must pick a legal slot.
+	h, s, m = 0xCE000000, 0xCF000000, 0xFF000000
+	mark, mask, err = resolveProbeMark(h, s, m)
+	if err != nil || mark != 0x01000000 || mask != m ||
+		mark == 0 || mark&^mask != 0 ||
+		mark&mask == h&mask || mark&mask == s&mask {
+		t.Fatalf("custom mask: got mark=%#x mask=%#x err=%v", mark, mask, err)
+	}
+
+	// Two bits fit exactly three non-zero values; HTTP/HTTPS take two.
+	mark, mask, err = resolveProbeMark(0x00010000, 0x00020000, 0x00030000)
+	if err != nil || mark != 0x00030000 || mask != 0x00030000 {
+		t.Fatalf("two-bit mask: got mark=%#x mask=%#x err=%v", mark, mask, err)
+	}
+
+	if _, _, err := resolveProbeMark(0x00010000, 0x00020000, 0x00010000); err == nil {
+		t.Fatal("one-bit mask should fail fast")
+	}
+}
