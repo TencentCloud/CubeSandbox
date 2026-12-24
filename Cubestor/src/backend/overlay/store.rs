@@ -67,10 +67,10 @@ pub const DEFAULT_LOCAL_PREALLOC_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
 /// below this threshold and pay zero `fallocate`, `FIEMAP`, or close-time
 /// `PUNCH_HOLE` overhead.
 const PREALLOC_RAMP_START_BYTES: u64 = 256 * 1024;
-/// Initial preallocation window (`1 MiB`) once `PREALLOC_RAMP_START_BYTES` of
-/// sequential allocation is observed; subsequent windows step up (`1 -> 2 -> 4
-/// MiB -> configured window`) as sustained sequential allocation continues.
-const PREALLOC_RAMP_INITIAL_WINDOW_BYTES: u64 = 1024 * 1024;
+/// Initial preallocation window (`2 MiB`) once `PREALLOC_RAMP_START_BYTES` of
+/// sequential allocation is observed; once `2 MiB` of sequential allocation has
+/// been reached, the window steps straight to the configured `local-prealloc-window`.
+const PREALLOC_RAMP_INITIAL_WINDOW_BYTES: u64 = 2 * 1024 * 1024;
 /// Maximum forward physical-block gap still treated as a sequential frontier
 /// advance in `plan_prealloc_for_alloc` (so non-remap overlays skipping small
 /// islands of shared-reserved blocks do not keep resetting the ramp-up run).
@@ -850,6 +850,11 @@ pub struct Image {
     /// Gates lazy metadata-band materialization so small Resume/Pause sessions
     /// avoid upfront `FIEMAP` + 512 KiB metadata `fallocate` bursts.
     session_fresh_blks: u64,
+    /// When `true` (scoped to a single `write_aligned_batch`/`copyup_batch`
+    /// write lock), `touch_alloc` coalesces `alloc_bitmap` metadata mirroring
+    /// into `deferred_alloc_range` instead of issuing per-block `mirror_bytes`.
+    defer_alloc_mirror: bool,
+    deferred_alloc_range: Option<(usize, usize, usize)>,
     /// Preallocated `(chunk, start_blk, end_blk)` windows (1-based inclusive)
     /// whose unused tail blocks are reclaimed via `FALLOC_FL_PUNCH_HOLE` on
     /// close, drain, or shared-fallback entry.
@@ -1068,10 +1073,6 @@ impl Image {
         }
         let eff_window = if run_bytes < PREALLOC_RAMP_INITIAL_WINDOW_BYTES {
             PREALLOC_RAMP_INITIAL_WINDOW_BYTES.min(max_window_bytes)
-        } else if run_bytes < 2 * PREALLOC_RAMP_INITIAL_WINDOW_BYTES {
-            (2 * PREALLOC_RAMP_INITIAL_WINDOW_BYTES).min(max_window_bytes)
-        } else if run_bytes < 4 * PREALLOC_RAMP_INITIAL_WINDOW_BYTES {
-            (4 * PREALLOC_RAMP_INITIAL_WINDOW_BYTES).min(max_window_bytes)
         } else {
             max_window_bytes
         };
@@ -1777,7 +1778,38 @@ impl Image {
             page_bit_set(&mut self.alloc_resident, page);
             self.advance_alloc_loaded()?;
         }
+        if self.defer_alloc_mirror {
+            let rel_byte = (blk as usize - 1) / 8;
+            if let Some((cur_chunk, first, last)) = self.deferred_alloc_range {
+                if cur_chunk == chunk
+                    && rel_byte + 64 >= first
+                    && rel_byte <= last.saturating_add(64)
+                {
+                    self.deferred_alloc_range =
+                        Some((cur_chunk, first.min(rel_byte), last.max(rel_byte)));
+                    return Ok(());
+                }
+                self.deferred_alloc_range = Some((chunk, rel_byte, rel_byte));
+                return self.mirror_alloc_span(cur_chunk, first, last);
+            }
+            self.deferred_alloc_range = Some((chunk, rel_byte, rel_byte));
+            return Ok(());
+        }
         self.mirror_alloc_blk(chunk, blk)
+    }
+
+    fn begin_alloc_mirror_batch(&mut self) {
+        debug_assert!(!self.defer_alloc_mirror);
+        self.defer_alloc_mirror = true;
+        self.deferred_alloc_range = None;
+    }
+
+    fn finish_alloc_mirror_batch(&mut self) -> Result<()> {
+        self.defer_alloc_mirror = false;
+        if let Some((chunk, first, last)) = self.deferred_alloc_range.take() {
+            self.mirror_alloc_span(chunk, first, last)?;
+        }
+        Ok(())
     }
 
     fn local_map_get<P: Into<u64>>(&self, page: P) -> Result<u32> {
@@ -2186,17 +2218,31 @@ impl Image {
         if blk == 0 {
             return Ok(());
         }
-        let bit = self.chunk_alloc_offset(chunk) * 8 + (blk - 1) as usize;
-        let index = bit / 8;
-        if index < self.alloc.len() {
-            let off = chunk_alloc_bitmap_begin(
-                self.chunk_meta_at(chunk),
-                self.chunk_blocks,
-                self.block_size,
-            ) + (index - self.chunk_alloc_offset(chunk)) as u64;
-            self.mirror_bytes(off, &[self.alloc[index]])?;
+        let rel_byte = (blk as usize - 1) / 8;
+        self.mirror_alloc_span(chunk, rel_byte, rel_byte)
+    }
+
+    fn mirror_alloc_span(&mut self, chunk: usize, first_rel: usize, last_rel: usize) -> Result<()> {
+        let base = self.chunk_alloc_offset(chunk);
+        let start = base + first_rel;
+        let end = (base + last_rel + 1).min(self.alloc.len());
+        if start >= end {
+            return Ok(());
         }
-        Ok(())
+        let off = chunk_alloc_bitmap_begin(
+            self.chunk_meta_at(chunk),
+            self.chunk_blocks,
+            self.block_size,
+        ) + first_rel as u64;
+        let len = end - start;
+        if len <= 64 {
+            let mut tmp = [0u8; 64];
+            tmp[..len].copy_from_slice(&self.alloc[start..end]);
+            self.mirror_bytes(off, &tmp[..len])
+        } else {
+            let tmp = self.alloc[start..end].to_vec();
+            self.mirror_bytes(off, &tmp)
+        }
     }
 
     fn shared_meta_region_begin(&self, chunk: usize, kind: u8) -> u64 {
@@ -4430,6 +4476,8 @@ impl CubestorState {
             prealloc_seq_last: vec![0; linfo.chunk_count as usize],
             prealloc_seq_run: vec![0; linfo.chunk_count as usize],
             session_fresh_blks: 0,
+            defer_alloc_mirror: false,
+            deferred_alloc_range: None,
             prealloc_windows: Vec::new(),
             meta_band_bytes,
             meta_materializable_len,
@@ -4660,6 +4708,8 @@ impl CubestorState {
             prealloc_seq_last: vec![0; linfo.chunk_count as usize],
             prealloc_seq_run: vec![0; linfo.chunk_count as usize],
             session_fresh_blks: 0,
+            defer_alloc_mirror: false,
+            deferred_alloc_range: None,
             prealloc_windows: Vec::new(),
             meta_band_bytes,
             meta_materializable_len,
@@ -5459,26 +5509,47 @@ impl ExportSession {
             let prealloc_window = self.prealloc_window_bytes();
             let prealloc_epoch = img.prealloc_epoch.load(Ordering::Acquire);
             let mut prealloc_ranges: Vec<PlannedPrealloc> = Vec::new();
+            img.begin_alloc_mirror_batch();
+            let mut claimed_upto = 0usize;
+            let mut claim_err: Option<Error> = None;
             for i in 0..count {
                 let page = first_page + i as u64;
-                if img.local_map_get(page)? != CUBESTOR_ABSENT {
-                    continue;
+                match img.local_map_get(page) {
+                    Ok(ent) if ent != CUBESTOR_ABSENT => {
+                        claimed_upto = i + 1;
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        claim_err = Some(err);
+                        break;
+                    }
                 }
                 match img.block_for_unmapped(page) {
                     Ok(claimed) => {
                         claims[i] = claimed;
                         present[i] = true;
                         any_claimed = true;
+                        claimed_upto = i + 1;
                     }
                     Err(err) => {
-                        for k in 0..i {
-                            if present[k] {
-                                img.release_claim(first_page + k as u64, claims[k].0, claims[k].1);
-                            }
-                        }
-                        return Err(err);
+                        claim_err = Some(err);
+                        break;
                     }
                 }
+            }
+            if let Err(err) = img.finish_alloc_mirror_batch() {
+                if claim_err.is_none() {
+                    claim_err = Some(err);
+                }
+            }
+            if let Some(err) = claim_err {
+                for k in 0..claimed_upto {
+                    if present[k] {
+                        img.release_claim(first_page + k as u64, claims[k].0, claims[k].1);
+                    }
+                }
+                return Err(err);
             }
             if prealloc_window > 0 && any_claimed {
                 for i in 0..count {
@@ -5976,19 +6047,26 @@ impl ExportSession {
             let prealloc_window = self.prealloc_window_bytes();
             let prealloc_epoch = img.prealloc_epoch.load(Ordering::Acquire);
             let mut prealloc_ranges: Vec<PlannedPrealloc> = Vec::new();
+            img.begin_alloc_mirror_batch();
+            let mut claimed_upto = 0usize;
+            let mut claim_err: Option<Error> = None;
             for i in 0..count {
                 let page = start_page + i as u64;
-                let ent = img.local_map_get(page)?;
+                let ent = match img.local_map_get(page) {
+                    Ok(ent) => ent,
+                    Err(err) => {
+                        claim_err = Some(err);
+                        break;
+                    }
+                };
                 if img.can_overwrite_mapped(ent) {
                     let b = cubestor_block(ent);
                     if b == 0 || b > img.block_count {
-                        for (k, &(blk_no, is_new)) in claims.iter().enumerate().take(i) {
-                            img.release_claim(start_page + k as u64, blk_no, is_new);
-                        }
-                        return Err(Error::eio(format!(
+                        claim_err = Some(Error::eio(format!(
                             "{}: map entry {b} is out of range",
                             img.name
                         )));
+                        break;
                     }
                     claims[i] = (b, false);
                 } else {
@@ -5997,14 +6075,24 @@ impl ExportSession {
                             claims[i] = claimed;
                         }
                         Err(err) => {
-                            for (k, &(blk_no, is_new)) in claims.iter().enumerate().take(i) {
-                                img.release_claim(start_page + k as u64, blk_no, is_new);
-                            }
-                            return Err(err);
+                            claim_err = Some(err);
+                            break;
                         }
                     }
                 }
                 blks[i] = claims[i].0;
+                claimed_upto = i + 1;
+            }
+            if let Err(err) = img.finish_alloc_mirror_batch() {
+                if claim_err.is_none() {
+                    claim_err = Some(err);
+                }
+            }
+            if let Some(err) = claim_err {
+                for (k, &(blk_no, is_new)) in claims.iter().enumerate().take(claimed_upto) {
+                    img.release_claim(start_page + k as u64, blk_no, is_new);
+                }
+                return Err(err);
             }
             // Plan preallocation windows only after all claims succeed so a
             // partial-batch error rollback never leaves prealloc state ahead
@@ -9375,33 +9463,18 @@ mod tests {
         }
         assert!(img.prealloc_windows.is_empty());
 
-        // Block 64 (256 KiB): initial 1 MiB window [64..=319].
+        // Block 64 (256 KiB): initial 2 MiB window [64..=575].
         let p1 = img.plan_prealloc_for_alloc(0, 64, max_win).unwrap();
-        assert_eq!(p1.len, 1024 * 1024);
-        assert_eq!((p1.start_blk, p1.end_blk), (64, 319));
+        assert_eq!(p1.len, 2 * 1024 * 1024);
+        assert_eq!((p1.start_blk, p1.end_blk), (64, 575));
 
-        // Blocks 65..=319 stay covered by p1; block 320 (1.25 MiB run) ramps to 2 MiB.
-        for blk in 65..=319u32 {
+        // Blocks 65..=575 stay covered by p1; block 576 (>= 2 MiB run) reaches
+        // the full 8 MiB configured window immediately.
+        for blk in 65..=575u32 {
             assert!(img.plan_prealloc_for_alloc(0, blk, max_win).is_none());
         }
-        let p2 = img.plan_prealloc_for_alloc(0, 320, max_win).unwrap();
-        assert_eq!(p2.len, 2 * 1024 * 1024);
-        assert_eq!((p2.start_blk, p2.end_blk), (320, 831));
-
-        // Block 832 (3.25 MiB run) ramps to 4 MiB.
-        for blk in 321..=831u32 {
-            assert!(img.plan_prealloc_for_alloc(0, blk, max_win).is_none());
-        }
-        let p3 = img.plan_prealloc_for_alloc(0, 832, max_win).unwrap();
-        assert_eq!(p3.len, 4 * 1024 * 1024);
-        assert_eq!((p3.start_blk, p3.end_blk), (832, 1855));
-
-        // Block 1856 (>= 4 MiB run) reaches full 8 MiB window.
-        for blk in 833..=1855u32 {
-            assert!(img.plan_prealloc_for_alloc(0, blk, max_win).is_none());
-        }
-        let p4 = img.plan_prealloc_for_alloc(0, 1856, max_win).unwrap();
-        assert_eq!(p4.len, max_win);
+        let p2 = img.plan_prealloc_for_alloc(0, 576, max_win).unwrap();
+        assert_eq!(p2.len, max_win);
 
         // Non-sequential jump (> PREALLOC_SEQ_MAX_GAP_BLOCKS) resets the run so
         // isolated random allocations do not immediately fire an 8 MiB fallocate.
@@ -9419,7 +9492,7 @@ mod tests {
         assert_eq!(img.prealloc_seq_run[0], 63);
         blk += 3;
         let p_gap = img.plan_prealloc_for_alloc(0, blk, max_win).unwrap();
-        assert_eq!(p_gap.len, 1024 * 1024);
+        assert_eq!(p_gap.len, 2 * 1024 * 1024);
 
         // Before the 256 KiB ramp-up threshold, unmaterialized metadata bands
         // return `false` so `mirror_bytes` falls back to `pwrite_full` for
