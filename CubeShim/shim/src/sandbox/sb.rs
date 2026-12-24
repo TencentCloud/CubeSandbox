@@ -57,14 +57,13 @@ const IVSHMEM_DEFAULT_SIZE: usize = 1 * 1024 * 1024; // 1MB
 /// Bounded reconnects for the restore-thaw window: a freshly restored guest
 /// transiently refuses or resets the first connections until its runtime
 /// settles. Both steps are safe to repeat (fresh channel; idempotent RPCs).
-const RECONNECT_ATTEMPTS: u32 = 5;
+const RECONNECT_ATTEMPTS: u32 = 8;
 const RECONNECT_BACKOFF_MS: u64 = 200;
 /// Overall deadline for the retry loop: bounds the sequence even when a
 /// single attempt parks (connect_agent has no internal timeout). With the
-/// 3 s RPC timeout, a hung agent gets ~3 attempts rather than all 5.
-/// Fast-failing attempts exhaust RECONNECT_ATTEMPTS in ~1 s; this deadline
-/// only binds when an attempt hangs.
-const RECONNECT_DEADLINE: Duration = Duration::from_secs(10);
+/// 3 s RPC timeout, a hung agent gets all 8 attempts (~25 s) before this
+/// deadline binds.
+const RECONNECT_DEADLINE: Duration = Duration::from_secs(30);
 
 /// How often the snapshot recovery task re-checks the lease and retries a
 /// release that failed.
