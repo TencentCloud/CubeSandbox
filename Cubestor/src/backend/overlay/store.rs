@@ -1789,8 +1789,10 @@ impl Image {
                         Some((cur_chunk, first.min(rel_byte), last.max(rel_byte)));
                     return Ok(());
                 }
+                self.deferred_alloc_range = None;
+                self.mirror_alloc_span(cur_chunk, first, last)?;
                 self.deferred_alloc_range = Some((chunk, rel_byte, rel_byte));
-                return self.mirror_alloc_span(cur_chunk, first, last);
+                return Ok(());
             }
             self.deferred_alloc_range = Some((chunk, rel_byte, rel_byte));
             return Ok(());
@@ -9603,6 +9605,117 @@ mod tests {
         let mut child_readback = vec![0u8; 64 * block];
         s2.pread(&mut child_readback, new_off).unwrap();
         assert_eq!(child_readback, vec![0x22u8; 64 * block]);
+    }
+
+    #[test]
+    fn batched_alloc_mirror_handles_contiguous_gapped_and_error_rollback() {
+        let dir = TempDir::new("batched-alloc-mirror");
+        let block = 4096usize;
+        let vol_size = 8 * 1024 * 1024u64; // 2048 blocks -> 256-byte alloc bitmap
+        crate::backend::local::create_with_verify(
+            dir.path(),
+            "vol",
+            vol_size,
+            0,
+            block as u32,
+            false,
+        )
+        .unwrap();
+        let dirfd = crate::io_util::open_path(
+            dir.path(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let state = Arc::new(
+            CubestorState::open_local(dir.path().to_string_lossy().into_owned(), dirfd, false)
+                .unwrap(),
+        );
+        state.set_local_prealloc_window_bytes(DEFAULT_LOCAL_PREALLOC_WINDOW_BYTES);
+
+        // 1. Contiguous + gapped (> 64 bytes apart in alloc_bitmap) deferred spans
+        //    must both persist to disk and reset `defer_alloc_mirror` cleanly.
+        {
+            let s = state.open_session("vol", false).unwrap();
+            {
+                let mut img = write_unpoison(&s.img.inner);
+                img.ensure_alloc_blk(0, 1).unwrap();
+                img.begin_alloc_mirror_batch();
+                let base = img.chunk_alloc_offset(0);
+                // First contiguous cluster: blocks 1..=16 (bytes 0..=1)
+                for blk in 1..=16u32 {
+                    let bit = base * 8 + (blk - 1) as usize;
+                    img.alloc[bit / 8] |= 1u8 << (bit % 8);
+                    img.touch_alloc(0, blk).unwrap();
+                }
+                // Jump > 64 bytes away in alloc_bitmap (block 1000 -> byte 124)
+                // to force a mid-batch span flush of bytes 0..=1.
+                let far_blk = 1000u32;
+                let far_bit = base * 8 + (far_blk - 1) as usize;
+                img.alloc[far_bit / 8] |= 1u8 << (far_bit % 8);
+                img.touch_alloc(0, far_blk).unwrap();
+                assert_eq!(img.deferred_alloc_range, Some((0, 124, 124)));
+                img.finish_alloc_mirror_batch().unwrap();
+                assert!(!img.defer_alloc_mirror);
+                assert!(img.deferred_alloc_range.is_none());
+            }
+
+            // 2. Write a 512 KiB batch (128 pages) via write_aligned_batch and
+            //    verify all 128 bits + the far bit survive reopen without flush.
+            s.pwrite(&vec![0x5Du8; 128 * block], 0).unwrap();
+            s.flush().unwrap();
+        }
+
+        // Reopen and verify on-disk alloc_bitmap has both clusters and data intact.
+        {
+            let s2 = state.open_session("vol", false).unwrap();
+            {
+                let mut img = write_unpoison(&s2.img.inner);
+                img.ensure_alloc_blk(0, 1).unwrap();
+                let base = img.chunk_alloc_offset(0);
+                for blk in 1..=144u32 {
+                    let bit = base * 8 + (blk - 1) as usize;
+                    assert_ne!(
+                        img.alloc[bit / 8] & (1u8 << (bit % 8)),
+                        0,
+                        "expected blk {blk} allocated on disk"
+                    );
+                }
+                let far_bit = base * 8 + (1000 - 1);
+                assert_ne!(
+                    img.alloc[far_bit / 8] & (1u8 << (far_bit % 8)),
+                    0,
+                    "expected gapped blk 1000 allocated on disk"
+                );
+
+                // 3. Error during finish_alloc_mirror_batch must still clear
+                //    `defer_alloc_mirror` and propagate the I/O error.
+                let poisoned = crate::io_util::open_path(
+                    &dir.path().join("vol"),
+                    libc::O_PATH | libc::O_CLOEXEC,
+                    0,
+                )
+                .unwrap();
+                let real_fd = std::mem::replace(&mut img.local_fd, Arc::new(poisoned));
+                img.meta = None;
+                img.chunk_metas.clear();
+                img.begin_alloc_mirror_batch();
+                let err_blk = 1500u32;
+                let err_bit = base * 8 + (err_blk - 1) as usize;
+                img.alloc[err_bit / 8] |= 1u8 << (err_bit % 8);
+                img.touch_alloc(0, err_blk).unwrap();
+                assert!(img.finish_alloc_mirror_batch().is_err());
+                assert!(!img.defer_alloc_mirror);
+                assert!(img.deferred_alloc_range.is_none());
+                // Restore fd & clear test bit cleanly.
+                img.alloc[err_bit / 8] &= !(1u8 << (err_bit % 8));
+                img.local_fd = real_fd;
+                img.attach_local_meta().unwrap();
+            }
+            let mut rb = vec![0u8; 128 * block];
+            s2.pread(&mut rb, 0).unwrap();
+            assert_eq!(rb, vec![0x5Du8; 128 * block]);
+        }
     }
 
     #[test]
