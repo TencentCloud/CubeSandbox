@@ -86,7 +86,7 @@ type CreateCubeSandboxReq struct {
 	// exposes it (constructCreateReq clears any client value).
 	SnapshotMode string `json:"snapshot_mode,omitempty"`
 
-	// RestartPolicy is Never, OnFailure or Always. Empty means Never.
+	// RestartPolicy is Never, OnFailure or Always. Empty inherits the template policy or defaults to Never.
 	RestartPolicy  string                          `json:"restart_policy,omitempty"`
 	RestartBackoff *cubeboxv1.RestartBackoffConfig `json:"restart_backoff,omitempty"`
 	// LivenessProbe is applied to the first container when that container

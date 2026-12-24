@@ -36,6 +36,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler/affinity"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/scheduler/selctx"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/createoperation"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/task"
 	volrefcount "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/volume/refcount"
@@ -216,6 +217,7 @@ func IsEvacuationReplay(ctx context.Context) bool {
 
 func CreateSandbox(ctx context.Context, req *types.CreateCubeSandboxReq) (rsp *types.CreateCubeSandboxRes) {
 	ctx = withCreateOriginRequest(ctx, req)
+	keyed := createoperation.FromContext(ctx) != nil
 	rsp = &types.CreateCubeSandboxRes{
 		RequestID: req.RequestID,
 		ExtInfo:   map[string]string{},
@@ -241,6 +243,9 @@ func CreateSandbox(ctx context.Context, req *types.CreateCubeSandboxReq) (rsp *t
 	// back to now. The profile label reflects the pipeline that actually
 	// served the request once scheduling ran.
 	defer func() {
+		if rsp != createCtx.masterRsp {
+			return
+		}
 		scheduler.ObserveSandboxCreate(scheduler.ProfileNameOf(createCtx.selctx),
 			rsp.Ret.RetCode == int(errorcode.ErrorCode_Success), startTime, createCtx.endTime)
 	}()
@@ -251,6 +256,9 @@ func CreateSandbox(ctx context.Context, req *types.CreateCubeSandboxReq) (rsp *t
 	}
 
 	defer func() {
+		if rsp != createCtx.masterRsp {
+			return
+		}
 		createCtx.setProbeInfo()
 		if rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
 			msg := ""
@@ -266,6 +274,10 @@ func CreateSandbox(ctx context.Context, req *types.CreateCubeSandboxReq) (rsp *t
 	}()
 
 	if config.GetConfig().Common.MockCreateDirect {
+		if keyed {
+			createCtx.setMasterRsp(createoperation.Unavailable, "idempotent create requires node dispatch")
+			return
+		}
 		createCtx.setMasterRsp(int(errorcode.ErrorCode_Success), "")
 		time.Sleep(time.Duration(1+rand.Intn(5)) * time.Millisecond)
 		return
@@ -285,7 +297,25 @@ func CreateSandbox(ctx context.Context, req *types.CreateCubeSandboxReq) (rsp *t
 		defer createCtx.endQueueSpan()
 		scheduler.AddBufferTask(createCtx, req.InstanceType)
 	}
-	createCtx.Wait()
+	if keyed {
+		defer createCtx.cancel()
+		select {
+		case <-createCtx.done:
+		case <-createCtx.ctx.Done():
+			select {
+			case <-createCtx.done:
+				// Prefer a result that completed at the deadline.
+			default:
+				// The worker can still be unwinding. Return a separate response
+				// so it can finish without racing the HTTP result.
+				return &types.CreateCubeSandboxRes{RequestID: req.RequestID, Ret: &types.Ret{
+					RetCode: int(errorcode.ErrorCode_ReqCubeAPIFailed), RetMsg: "sandbox create deadline exceeded",
+				}}
+			}
+		}
+	} else {
+		createCtx.Wait()
+	}
 	createCtx.endTime = time.Now()
 
 	go createCtx.dealMetric()
@@ -541,7 +571,8 @@ func (c *createSandboxContext) beginCreateDispatch() bool {
 }
 
 func (c *createSandboxContext) callCubelet() bool {
-	if !c.beginCreateDispatch() {
+	operation := createoperation.FromContext(c.ctx)
+	if operation == nil && !c.beginCreateDispatch() {
 		return false
 	}
 
@@ -568,11 +599,57 @@ func (c *createSandboxContext) callCubelet() bool {
 		telemetry.Str(telemetry.AttrNodeID, c.selectHost.ID()),
 	)
 	c.cubeletStartTime = time.Now()
-	result, err := createWithVolumeAdmission(rpcCtx, calleeEndpoint, c.cubeletReq, nil)
+	var beforeDispatch func() error
+	if operation != nil {
+		beforeDispatch = func() error {
+			if err := rpcCtx.Err(); err != nil {
+				return err
+			}
+			if err := operation.Dispatch(rpcCtx, c.selectHost.ID(), c.selectHost.HostIP()); err != nil {
+				log.G(rpcCtx).Warnf("record sandbox create dispatch: %v", err)
+				return ret.Err(createoperation.Unavailable, "idempotent create dispatch unavailable")
+			}
+			// A timeout can seal this worker while the SQL update is in
+			// flight. In that case the committed record stays ambiguous
+			// and the sealed worker still cannot send a Create RPC.
+			if !c.beginCreateDispatch() {
+				return context.Canceled
+			}
+			return nil
+		}
+	}
+	result, err := createWithDispatchGuard(rpcCtx, calleeEndpoint, c.cubeletReq, nil, beforeDispatch)
 	c.cubeletRsp, c.volumeGuarded = result.rsp, result.guarded
 	reportFailed := volumeCreateReportFailed(c.cubeletRsp)
 	if result.createdSandboxID != "" && (err != nil || reportFailed) {
 		c.failoverTask = c.newCreateFailoverTask(calleeEndpoint, result.createdSandboxID)
+	}
+	if operation != nil {
+		switch {
+		case err != nil:
+			rpcSpan.End(err)
+			// Volume admission can join a dispatch rejection with a cleanup error.
+			var dispatchErr *ret.Error
+			if errors.As(err, &dispatchErr) {
+				err = dispatchErr
+			}
+			status, _ := ret.FromError(err)
+			c.setMasterRsp(int(status.Code()), status.Message())
+			c.cubeletRsp = nil
+			return false
+		case c.cubeletRsp.GetRet() == nil ||
+			(c.cubeletRsp.GetRet().GetRetCode() == cubeleterrorcode.ErrorCode_Success &&
+				c.cubeletRsp.GetSandboxID() != operation.SandboxID()) ||
+			!matchesCreateResponse(c.cubeletReq, c.cubeletRsp):
+			rpcSpan.EndCode(createoperation.Unknown)
+			c.setMasterRsp(createoperation.Unknown, "missing or mismatched sandbox create response")
+			c.cubeletRsp = nil
+			return false
+		}
+		rpcSpan.EndCode(int(c.cubeletRsp.GetRet().GetRetCode()))
+		// No scheduler retry is permitted after a keyed RPC. Even a node
+		// application error does not generally certify that no VM started.
+		return false
 	}
 	if reportFailed || (c.volumeGuarded && !result.failureSettled &&
 		(err != nil || c.cubeletRsp.GetRet() == nil || c.cubeletRsp.GetRet().GetRetCode() != cubeleterrorcode.ErrorCode_Success)) {

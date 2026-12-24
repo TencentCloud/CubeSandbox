@@ -34,6 +34,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/server"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/httpservice/cube"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/createoperation"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/task"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
 	volumeplugin "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/volume/plugin"
@@ -182,6 +183,7 @@ func coreInit(ctx context.Context, cfg *config.Config) error {
 	if err := checkRemovedS3BackendRows(ctx, dao.Default()); err != nil {
 		return fmt.Errorf("removed CubeS3lvol backend rows: %w", err)
 	}
+	go pruneCreateOperations(ctx)
 
 	// Launch the scheduled tombstone purger (issue #973): hard-purges
 	// soft-deleted rows older than the configured retention. Registered
@@ -256,6 +258,24 @@ func coreInit(ctx context.Context, cfg *config.Config) error {
 	}
 
 	return nil
+}
+
+func pruneCreateOperations(ctx context.Context) {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			pruneCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			err := createoperation.Prune(pruneCtx, dao.Default())
+			cancel()
+			if err != nil && ctx.Err() == nil {
+				stdlog.Printf("prune expired sandbox creates: %v", err)
+			}
+		}
+	}
 }
 
 // initDatabaseSchema opens the canonical dao handle and runs every

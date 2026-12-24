@@ -20,6 +20,7 @@ import "github.com/gin-gonic/gin"
 func RegisterCubeRoutes(g *gin.RouterGroup) {
 	// Sandbox CRUD
 	g.POST(SandboxAction, createSandboxGinHandler)
+	g.POST(SandboxAction+"/idempotent", createIdempotentSandboxGinHandler)
 	g.DELETE(SandboxAction, deleteSandboxGinHandler)
 	// DELETE /cube/sandbox/:sandbox_id
 	g.DELETE(SandboxAction+"/:sandbox_id", deleteSandboxByIDGinHandler)

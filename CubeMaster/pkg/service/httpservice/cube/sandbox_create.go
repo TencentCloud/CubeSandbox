@@ -16,6 +16,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/httpservice/common"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/createoperation"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/webhook"
@@ -73,7 +74,14 @@ func createSandbox(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 	rsp.RequestID = req.RequestID
 	rt.RequestID = req.RequestID
 	rt.InstanceType = req.InstanceType
-	ctx := log.WithLogger(r.Context(), log.G(r.Context()).WithFields(map[string]any{
+	if r.Header.Get("Idempotency-Key") != "" {
+		return keyedSandboxCreate(r, rt, req, rsp)
+	}
+	return executeSandboxCreate(r.Context(), rt, req, rsp)
+}
+
+func executeSandboxCreate(ctx context.Context, rt *CubeLog.RequestTrace, req *types.CreateCubeSandboxReq, rsp *types.Res) interface{} {
+	ctx = log.WithLogger(ctx, log.G(ctx).WithFields(map[string]any{
 		"RequestId":    req.RequestID,
 		"InstanceType": req.InstanceType,
 	}))
@@ -106,13 +114,29 @@ func createSandbox(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 		return rsp
 	}
 
-	ctx, err = runInsReq2Affinity(ctx, req)
+	ctx, err := runInsReq2Affinity(ctx, req)
 	if err != nil {
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_MasterParamsError)
 		rsp.Ret.RetMsg = err.Error()
 		rt.RetCode = int64(errorcode.ErrorCode_MasterParamsError)
 		log.G(ctx).Error(err)
 		return rsp
+	}
+	if operation := createoperation.FromContext(ctx); operation != nil {
+		// Only the Cube runtime honors the reserved ID for every restart policy.
+		// Pin it even when the template leaves the node's default unspecified.
+		if req.RuntimeHandler != "" && req.RuntimeHandler != constants.RuntimeHandlerCube {
+			rt.RetCode = int64(errorcode.ErrorCode_MasterParamsError)
+			rsp.Ret = &types.Ret{RetCode: int(rt.RetCode), RetMsg: "idempotent sandbox creation requires the cube runtime"}
+			return rsp
+		}
+		req.RuntimeHandler = constants.RuntimeHandlerCube
+		if requiresPrivateRoute(req) && !operation.AllowsPrivateRoute() {
+			rt.RetCode = int64(errorcode.ErrorCode_MasterParamsError)
+			rsp.Ret = &types.Ret{RetCode: int(rt.RetCode), RetMsg: "idempotent private create requires authenticated CubeAPI"}
+			return rsp
+		}
+		req.Annotations[constants.CubeAnnotationDesiredSandboxID] = operation.SandboxID()
 	}
 	if err := reserveCreatedSandboxRuntimeRef(ctx, req); err != nil {
 		rsp.Ret.RetCode = snapshotErrorCode(err)
