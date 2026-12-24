@@ -226,6 +226,7 @@ export default withMermaid(defineConfig({
                 { text: 'Sandbox QoS', link: '/guide/qos' },
                 { text: 'Sandbox Memory Optimization & Reclaim', link: '/guide/memory-reclaim' },
                 { text: 'Snapshot, Rollback & Clone', link: '/guide/snapshot-rollback-clone' },
+                { text: 'Memory Base Fingerprint Guard', link: '/guide/memory-fingerprint-guard' },
                 {
                   text: 'Cross-Node Migration',
                   collapsed: true,
@@ -490,6 +491,7 @@ export default withMermaid(defineConfig({
                 { text: '沙箱 QoS', link: '/zh/guide/qos' },
                 { text: '沙箱内存节省与回收', link: '/zh/guide/memory-reclaim' },
                 { text: '快照、回滚与克隆', link: '/zh/guide/snapshot-rollback-clone' },
+                { text: '内存基线指纹守护', link: '/zh/guide/memory-fingerprint-guard' },
                 {
                   text: '跨机迁移',
                   collapsed: true,
