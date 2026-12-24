@@ -2052,11 +2052,11 @@ impl Vmm {
                                 ApiRequest::VmmPing => {
                                     if self.pinglog != 0 {
                                         self.pinglog -= 1;
-                                        info!("API request event: {:?}", api_request);
+                                        debug!("API request event: {:?}", api_request);
                                     }
                                 }
                                 _ => {
-                                    info!("API request event: {:?}", api_request);
+                                    debug!("API request event: {:?}", api_request);
                                 }
                             }
 
