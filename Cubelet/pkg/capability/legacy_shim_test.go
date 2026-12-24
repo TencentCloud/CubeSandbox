@@ -52,7 +52,7 @@ func TestLegacyTableCoversReleasedVersions(t *testing.T) {
 	}
 }
 
-// Pre-mechanism releases must not claim errors.coded or check_pause_allowed.
+// Pre-mechanism releases must not claim capabilities added after the frozen table.
 func TestLegacyTableNeverClaimsPostMechanismCapabilities(t *testing.T) {
 	for _, version := range []string{
 		"v0.5.0", "v0.6.0", "v0.7.0", "v0.7.1", "v0.7.2-rc2", "v0.7.3", "v0.8.0", "v0.9.0",
@@ -60,6 +60,7 @@ func TestLegacyTableNeverClaimsPostMechanismCapabilities(t *testing.T) {
 		resolved := FromLegacyVersion(version)
 		require.False(t, resolved.Capabilities.Declared(CapErrorsCoded), "%s: errors.coded", version)
 		require.False(t, resolved.Capabilities.Declared(CapUpdateCheckPauseAllowed), "%s: check_pause_allowed", version)
+		require.False(t, resolved.Capabilities.Declared(CapUpdatePauseToSnapshotContentRebase), "%s: content_rebase", version)
 		require.False(t, resolved.Capabilities.Declared(CapGuestFSFreeze),
 			"%s: freeze support is declared by the agent artifact, not the shim", version)
 	}

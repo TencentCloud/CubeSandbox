@@ -16,11 +16,13 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/capability"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/controller/runtemplate/components"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/controller/runtemplate/templatetypes"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
@@ -518,6 +520,52 @@ func TestSandboxShimSelectedPathUsesOnlyRecordedAbsolutePaths(t *testing.T) {
 		require.Equal(t, "/ociruntime/v0.8.0/bin/containerd-shim-cube-rs", sandboxShimSelectedPath(cb),
 			"OciRuntime.Path is the base the other two override, not something to skip")
 	})
+}
+
+func TestPauseContentRebaseRequiresOptInAndPinnedShimArtifact(t *testing.T) {
+	ctx := context.Background()
+	const version = "v0.9.0"
+	capName := capability.CapUpdatePauseToSnapshotContentRebase
+	base := t.TempDir()
+	artifact := templatetypes.VersionedComponentDir(base, templatetypes.CubeComponentCubeShim, version)
+	require.NoError(t, os.MkdirAll(artifact, 0o755))
+	writeCapabilityFile(t, artifact, capability.ArtifactFileName, version, map[string]uint32{capName: 1})
+	prev := componentManagerInst
+	SetComponentManagerForTest(components.NewComponentManager(&components.ComponentManagerConfig{VersionedBaseDir: base}))
+	t.Cleanup(func() { SetComponentManagerForTest(prev) })
+	cb := &cubeboxstore.CubeBox{}
+	pinShimArtifactForTest(cb, artifact, version)
+	resolved := resolveShimCapabilitiesFor(ctx, cb)
+	require.Equal(t, capability.SourceArtifact, resolved.Source)
+
+	t.Setenv(pauseContentRebaseEnv, "")
+	cb.Annotations = map[string]string{pauseContentRebaseEnv: "1"}
+	require.False(t, pauseContentRebaseEnabled(cb, cow.BackendXFS, resolved), "request annotations are not a node opt-in")
+	t.Setenv(pauseContentRebaseEnv, "true")
+	require.False(t, pauseContentRebaseEnabled(cb, cow.BackendXFS, resolved))
+	t.Setenv(pauseContentRebaseEnv, "1")
+	require.True(t, pauseContentRebaseEnabled(cb, cow.BackendXFS, resolved))
+	for _, backend := range []string{cow.BackendJFS, cow.BackendCubestor} {
+		require.False(t, pauseContentRebaseEnabled(cb, backend, resolved))
+	}
+	for _, answer := range []capability.Resolved{
+		resolvedShim(capability.SourceNone, capability.Set{capName: 1}),
+		resolvedShim(capability.SourceLegacyTable, capability.Set{capName: 1}),
+		resolvedShim(capability.SourceArtifact, capability.Set{capName: 0}),
+		resolvedShim(capability.SourceArtifact, capability.Set{capability.CapUpdatePauseToSnapshot: 1}),
+	} {
+		require.False(t, pauseContentRebaseEnabled(cb, cow.BackendXFS, answer))
+	}
+
+	liveToolbox := installShimArtifactForTest(t, version, map[string]uint32{capName: 1})
+	cb.Annotations[constants.AnnotationCubeletInternalRuntimePath] = filepath.Join(liveToolbox, "bin", "containerd-shim-cube-rs")
+	require.False(t, pauseContentRebaseEnabled(cb, cow.BackendXFS, resolveShimCapabilitiesFor(ctx, cb)), "a capable live override is not the pinned artifact")
+	cb.Annotations[constants.AnnotationCubeletInternalRuntimePath] = ""
+	require.False(t, pauseContentRebaseEnabled(cb, cow.BackendXFS, resolveShimCapabilitiesFor(ctx, cb)), "an empty runtime override hides the pinned path at task creation")
+	delete(cb.Annotations, constants.AnnotationCubeletInternalRuntimePath)
+
+	pinShimArtifactForTest(cb, liveToolbox, version)
+	require.False(t, pauseContentRebaseEnabled(cb, cow.BackendXFS, resolveShimCapabilitiesFor(ctx, cb)), "a version string does not pin a toolbox path")
 }
 
 func TestRootfsResizeRefusalRequiresBothShimAndAgentCapabilities(t *testing.T) {

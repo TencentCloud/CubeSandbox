@@ -38,6 +38,8 @@ const (
 	CapUpdateRollbackSnapshot = "update.rollback_snapshot"
 	// CapUpdatePauseToSnapshot is `PauseToSnapshot`.
 	CapUpdatePauseToSnapshot = "update.pause_to_snapshot"
+	// CapUpdatePauseToSnapshotContentRebase supports the content-rebase-v1 capture strategy.
+	CapUpdatePauseToSnapshotContentRebase = "update.pause_to_snapshot.content_rebase"
 	// CapErrorsCoded means failures carry a stable `code: message` prefix.
 	CapErrorsCoded = "errors.coded"
 	// CapExtHotplugVirtioFS is the shim extension socket HotplugVirtioFs.

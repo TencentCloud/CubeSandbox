@@ -98,15 +98,15 @@ func TestPauseFailureCleansPackage(t *testing.T) {
 				objectsCleaned = true
 				return true
 			}
-			pauseSnapshotMemory = func(_ context.Context, _ *log.CubeWrapperLogEntry, _ *cubeboxstore.CubeBox, _, _ string, size uint64, _ string) (*storage.CowSnapshotObject, string, error) {
+			pauseSnapshotMemory = func(_ context.Context, _ *log.CubeWrapperLogEntry, _ *cubeboxstore.CubeBox, _, _ string, size uint64, _ string, _ bool) (*storage.CowSnapshotObject, pauseMemoryCapture, error) {
 				if stage == "memory-prepare" {
-					return nil, "", errors.New("injected ENOSPC")
+					return nil, pauseMemoryCapture{}, errors.New("injected ENOSPC")
 				}
 				object := &storage.CowSnapshotObject{Name: "tpl-" + id + "-memory", Kind: "volume", DevPath: "/dev/fake-memory", SizeBytes: size}
 				if stage == "memory-validation" {
 					object.DevPath = ""
 				}
-				return object, "full", nil
+				return object, pauseMemoryCapture{snapshotType: snapshotTypeFull}, nil
 			}
 			pauseCommitRootfs = func(context.Context, string, *storage.CowSnapshotObject, string) (*storage.CowSnapshotObject, error) {
 				return &storage.CowSnapshotObject{Name: "tpl-" + id + "-rootfs", Kind: "snapshot"}, nil
