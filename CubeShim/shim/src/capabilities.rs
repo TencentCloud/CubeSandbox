@@ -35,6 +35,9 @@ pub const CAP_UPDATE_CHECK_PAUSE_ALLOWED: &str = "update.check_pause_allowed";
 pub const CAP_UPDATE_ROLLBACK_SNAPSHOT: &str = "update.rollback_snapshot";
 /// `PauseToSnapshot`: pause into a Cubelet-provided destination.
 pub const CAP_UPDATE_PAUSE_TO_SNAPSHOT: &str = "update.pause_to_snapshot";
+/// `PauseToSnapshot` with the `content-rebase-v1` memory capture strategy.
+pub const CAP_UPDATE_PAUSE_TO_SNAPSHOT_CONTENT_REBASE: &str =
+    "update.pause_to_snapshot.content_rebase";
 /// Failures carry a stable `code: message` prefix.
 pub const CAP_ERRORS_CODED: &str = "errors.coded";
 /// Hotplug one virtiofs volume into a running sandbox.
@@ -77,6 +80,7 @@ pub const STATIC_CAPABILITIES: &[(&str, u32)] = &[
     (CAP_UPDATE_CHECK_PAUSE_ALLOWED, 1),
     (CAP_UPDATE_ROLLBACK_SNAPSHOT, 1),
     (CAP_UPDATE_PAUSE_TO_SNAPSHOT, 1),
+    (CAP_UPDATE_PAUSE_TO_SNAPSHOT_CONTENT_REBASE, 1),
     (CAP_ERRORS_CODED, 1),
     (CAP_EXT_HOTPLUG_VIRTIOFS, 1),
     (CAP_ROOTFS_RESIZE, 1),
@@ -102,10 +106,16 @@ pub const UPDATE_ACTIONS: &[(&str, &str)] = &[
 
 /// Capabilities that refine an action rather than naming one: a shim can
 /// implement `SnapshotCapture` without implementing `fs-only`.
-pub const UPDATE_ACTION_REFINEMENTS: &[(&str, &str)] = &[(
-    CAP_UPDATE_SNAPSHOT_CAPTURE_FS_ONLY,
-    CAP_UPDATE_SNAPSHOT_CAPTURE,
-)];
+pub const UPDATE_ACTION_REFINEMENTS: &[(&str, &str)] = &[
+    (
+        CAP_UPDATE_SNAPSHOT_CAPTURE_FS_ONLY,
+        CAP_UPDATE_SNAPSHOT_CAPTURE,
+    ),
+    (
+        CAP_UPDATE_PAUSE_TO_SNAPSHOT_CONTENT_REBASE,
+        CAP_UPDATE_PAUSE_TO_SNAPSHOT,
+    ),
+];
 
 // ── document ─────────────────────────────────────────────────────────────────
 
@@ -237,6 +247,11 @@ mod tests {
         assert_eq!(doc.schema, 1);
         assert_eq!(doc.component, "cube-shim");
         assert_eq!(doc.version, SHIM_VERSION);
+        assert_eq!(
+            doc.capabilities
+                .get("update.pause_to_snapshot.content_rebase"),
+            Some(&1)
+        );
         let parsed: CapabilityDocument =
             serde_json::from_str(&artifact_json().expect("render")).expect("parse");
         assert_eq!(parsed, doc);
