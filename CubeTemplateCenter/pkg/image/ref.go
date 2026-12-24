@@ -33,6 +33,23 @@ func stripImageTransport(imageRef string) (raw string, plainHTTP bool) {
 	}
 }
 
+// normalizeDockerImageRef returns the bare reference the Docker Engine API
+// and the docker CLI understand, with any docker:// / http(s):// transport
+// prefix stripped. Docker-boundary callers must normalize once, up front, so
+// inspect, pull, login, PreparedSource.LocalRef, and cleanup (image rm) all
+// agree on the same reference; normalizing only the pull leaves the
+// post-pull inspect looking up a prefixed ref that was never stored, which
+// 404s before Cleanup is registered and leaks the pulled image.
+//
+// plainHTTP reports an explicit http:// prefix. Unlike the native and
+// dockerless paths, the Docker path cannot honour it per request: the
+// Engine API has no plaintext switch, so whether the registry is contacted
+// over HTTP is decided by the daemon's insecure-registries configuration.
+// Callers should warn instead of silently dropping the intent.
+func normalizeDockerImageRef(imageRef string) (normalized string, plainHTTP bool) {
+	return stripImageTransport(imageRef)
+}
+
 func parseImageReference(imageRef string) (name.Reference, error) {
 	raw, plainHTTP := stripImageTransport(imageRef)
 	if plainHTTP {
