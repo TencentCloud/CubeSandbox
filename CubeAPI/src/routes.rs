@@ -395,12 +395,16 @@ mod tests {
     #[tokio::test]
     async fn delete_sandbox_rejects_invalid_sync_before_calling_cubemaster() {
         let (server, calls) = sandbox_delete_server().await;
-        for value in ["", "invalid"] {
+        for value in ["", "invalid", "TRUE", "1", "0", "False"] {
             let response = server
                 .delete("/sandboxes/sb-ready")
                 .add_query_param("sync", value)
                 .await;
-            assert_eq!(response.status_code(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                response.status_code(),
+                StatusCode::BAD_REQUEST,
+                "sync={value:?}"
+            );
             assert_eq!(response.json::<crate::models::ApiError>().code, 400);
         }
         assert!(calls.lock().unwrap().is_empty());

@@ -25,7 +25,7 @@
 
 除了上述 4 个查询枚举外，沙箱在实际流转中还会经历两个重要阶段：
 
-- **恢复中（Resuming）**：从快照重建并恢复运行态的瞬时过程（不是 `state` 枚举值）。期间若并发调用连接、查询或同步删除，可能返回 `HTTP 503` 并带 `Retry-After: 2`，等待后重试即可。
+- **恢复中（Resuming）**：从快照重建并恢复运行态的瞬时过程（不是 `state` 枚举值）。期间若并发调用连接、查询或同步删除，可能返回 `HTTP 503`。请按 `Retry-After` 响应头指定的时间等待后再重试。
 - **已销毁（Terminated）**：被显式删除或超时回收后的最终状态。沙箱与快照会被彻底清理，**不可恢复**，之后查询将返回 `404 Not Found`。
 
 ### 3. 如何判断 `unknown` 的真实原因
@@ -146,12 +146,23 @@ sandbox.kill()
 - **不可逆**：即使配置了 `on_timeout="pause"`，调用 `kill()` 也会立即终止沙箱并删除快照。
 - **删除 `paused` 沙箱不唤醒 VM**：控制面直接清理快照和元数据，不触发 `resumed` 事件，也不占用节点恢复配额。
 
-`DELETE /sandboxes/{sandboxID}` 支持可选的布尔查询参数 `sync`。参数值无效时，CubeAPI 返回 `400 Bad Request`，不会发起删除。
+`DELETE /sandboxes/{sandboxID}` 支持可选的查询参数 `sync`，仅接受小写的 `true` 和 `false`。传入其他值时，CubeAPI 返回 `400 Bad Request`，不会发起删除。
 
-- 省略 `sync` 或传入 `sync=true` 时，CubeAPI 会等待删除完成，成功后返回 `204 No Content`。若沙箱正处于 `pausing` 或被其他生命周期操作加锁，可能返回 `503 Service Unavailable` 和 `Retry-After: 2`。
+- 省略 `sync` 或传入 `sync=true` 时，CubeAPI 会等待删除完成，成功后返回 `204 No Content`。
 - 使用 `DELETE /sandboxes/{sandboxID}?sync=false` 请求异步删除。CubeMaster 受理后，CubeAPI 返回 `202 Accepted`，响应体为空。此时资源可能仍在清理，后续清理也可能失败。受理前发生的错误（如 `404 Not Found`）仍会返回给调用方。
 
-如果上一次恢复失败且仍在清理残留资源，重试恢复会返回 HTTP 503 和 `Retry-After: 2`。同步 `DELETE` 会等待清理。如果清理在请求时限内完成，则继续删除沙箱，否则返回 HTTP 503 和 `Retry-After: 2`。清理会在后台自动继续。收到 503 后，请至少等待 `Retry-After` 指定的秒数再重试原请求。
+收到 `202` 后，`GET /sandboxes/{sandboxID}` 仍可能短暂返回 `200`。要**确认删除完成**，可设置超时时间，轮询同一沙箱 ID 直至返回 `404 Not Found`。如果已订阅 [`sandbox.lifecycle.killed` Webhook](./webhooks.md)，也可通过该事件确认删除完成。
+
+CubeAPI 在同步删除完成时记录 `sandbox.deleted`，在 CubeMaster 受理异步删除请求时记录 `sandbox.delete_accepted`。跟踪删除请求的告警规则应覆盖这两种审计事件。
+
+#### 重试同步删除
+
+如果上一次恢复仍在回滚，重试恢复会返回 `503` 和 `Retry-After: 2`。同步 `DELETE` 会等待清理，若在请求时限内清理完成，则继续删除沙箱。否则，清理会在后台继续。
+
+若 `DELETE` 返回 `503 Service Unavailable`，请至少等待 `Retry-After` 响应头指定的秒数再重试。等待时间取决于 CubeMaster 返回的错误。
+
+- 生命周期冲突（`130490`）或回滚尚未完成（`130600`）时，返回 `Retry-After: 2`。
+- 恢复失败（`130589`）时，返回 `Retry-After: 5`。
 
 ### 4. 超时管理、自动暂停与自动恢复
 
