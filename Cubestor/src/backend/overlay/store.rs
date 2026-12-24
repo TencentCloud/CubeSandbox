@@ -9487,13 +9487,16 @@ mod tests {
             let f = fs::File::open(&child_path).unwrap();
             read_header(f.as_raw_fd()).unwrap()
         };
-        // Write 256 KiB into child (crossing the ramp-up threshold) at pages 0..64.
-        // Band 0 starts reflink-shared; untouched tail of band 0 must stay shared
-        // (proving maybe_materialize_meta_bands did NOT synchronously UNSHARE 512 KiB)
-        // and the band is recorded in meta_band_shared_bits for pwrite_full fallback.
+        // Write 256 KiB of newly allocated pages (pages 64..128, still inside
+        // band 0 of local_map) so `child` crosses the 256 KiB ramp-up threshold
+        // and updates band 0 metadata. Band 0 starts reflink-shared; untouched
+        // tail of band 0 must stay shared (proving maybe_materialize_meta_bands
+        // did NOT synchronously UNSHARE 512 KiB) and the band is recorded in
+        // meta_band_shared_bits for pwrite_full fallback.
+        let new_off = (64 * block) as u64;
         {
             let s = state.open_session("child", false).unwrap();
-            s.pwrite(&vec![0x22u8; 64 * block], 0).unwrap();
+            s.pwrite(&vec![0x22u8; 64 * block], new_off).unwrap();
             {
                 let mut img = write_unpoison(&s.img.inner);
                 assert_ne!(
@@ -9521,9 +9524,12 @@ mod tests {
         );
 
         let s2 = state.open_session("child", true).unwrap();
-        let mut readback = vec![0u8; 64 * block];
-        s2.pread(&mut readback, 0).unwrap();
-        assert_eq!(readback, vec![0x22u8; 64 * block]);
+        let mut parent_readback = vec![0u8; 64 * block];
+        s2.pread(&mut parent_readback, 0).unwrap();
+        assert_eq!(parent_readback, vec![0x11u8; 64 * block]);
+        let mut child_readback = vec![0u8; 64 * block];
+        s2.pread(&mut child_readback, new_off).unwrap();
+        assert_eq!(child_readback, vec![0x22u8; 64 * block]);
     }
 
     #[test]
