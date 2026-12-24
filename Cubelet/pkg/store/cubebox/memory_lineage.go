@@ -11,10 +11,19 @@ import (
 
 // MemoryBase is one memory-lineage binding. SnapshotID is never empty;
 // a nil *MemoryBase means "no base".
+//
+// Fingerprint (memfp-v1:...) is the integrity fingerprint of the base's
+// memory volume, recorded at the trusted moment the VM was restored from it
+// (create/rollback attach, or trust-on-first-use at capture for legacy
+// rows). Overlay-based capture (incremental, content rebase) and restore
+// are only correct while the base volume still matches it.
 type MemoryBase struct {
 	SnapshotID string `json:"snapshot_id"`
 	// Master-allocated rollback generation. Zero for legacy and launch bases.
 	SandboxGen uint32 `json:"sandbox_gen,omitempty"`
+	// Fingerprint (memfp-v1:...) is the integrity fingerprint of the base's
+	// memory volume, recorded at the trusted moment the binding was made.
+	Fingerprint string `json:"fingerprint,omitempty"`
 }
 
 // MemoryLineage is the sandbox's memory-snapshot ancestry. It is the only
@@ -139,10 +148,55 @@ func memoryBaseID(cb *CubeBox, pick func(*MemoryLineage) *MemoryBase) string {
 	return strings.TrimSpace(base.SnapshotID)
 }
 
+// memoryBaseFingerprint returns the recorded fingerprint of a binding.
+// Empty means unrecorded: legacy rows, or a binding whose base volume was
+// never fingerprinted at a trusted moment.
+func memoryBaseFingerprint(cb *CubeBox, pick func(*MemoryLineage) *MemoryBase) string {
+	if cb == nil || pick == nil {
+		return ""
+	}
+	cb.memoryLineageLock.RLock()
+	defer cb.memoryLineageLock.RUnlock()
+	if cb.MemoryLineage == nil {
+		return ""
+	}
+	base := pick(cb.MemoryLineage)
+	if base == nil {
+		return ""
+	}
+	return strings.TrimSpace(base.Fingerprint)
+}
+
+// RestoreBaseFingerprint is the recorded fingerprint of the last-restore
+// base's memory volume.
+func (cb *CubeBox) RestoreBaseFingerprint() string {
+	return memoryBaseFingerprint(cb, func(l *MemoryLineage) *MemoryBase { return l.Restore })
+}
+
+// RuntimeBaseFingerprint is the recorded fingerprint of the runtime
+// (next-commit) base's memory volume.
+func (cb *CubeBox) RuntimeBaseFingerprint() string {
+	return memoryBaseFingerprint(cb, func(l *MemoryLineage) *MemoryBase { return l.Runtime })
+}
+
+// LaunchAncestorFingerprint is the recorded fingerprint of the launch
+// ancestor's memory volume.
+func (cb *CubeBox) LaunchAncestorFingerprint() string {
+	return memoryBaseFingerprint(cb, func(l *MemoryLineage) *MemoryBase { return l.Ancestor })
+}
+
 // BindRuntimeBase records the snapshot the next incremental commit clones.
 // An empty id is a no-op; clearing is ClearRuntimeBase.
 func (cb *CubeBox) BindRuntimeBase(snapshotID string) {
-	cb.bindMemoryBase(snapshotID, func(l *MemoryLineage, base *MemoryBase) {
+	cb.bindMemoryBase(snapshotID, "", func(l *MemoryLineage, base *MemoryBase) {
+		l.Runtime = base
+	})
+}
+
+// BindRuntimeBaseWithFingerprint also records the base volume's memfp
+// fingerprint alongside the binding.
+func (cb *CubeBox) BindRuntimeBaseWithFingerprint(snapshotID, fingerprint string) {
+	cb.bindMemoryBase(snapshotID, fingerprint, func(l *MemoryLineage, base *MemoryBase) {
 		l.Runtime = base
 	})
 }
@@ -150,7 +204,15 @@ func (cb *CubeBox) BindRuntimeBase(snapshotID string) {
 // BindRestoreBase records the snapshot the VM was last restored from.
 // An empty id is a no-op.
 func (cb *CubeBox) BindRestoreBase(snapshotID string) {
-	cb.bindMemoryBase(snapshotID, func(l *MemoryLineage, base *MemoryBase) {
+	cb.bindMemoryBase(snapshotID, "", func(l *MemoryLineage, base *MemoryBase) {
+		l.Restore = base
+	})
+}
+
+// BindRestoreBaseWithFingerprint also records the base volume's memfp
+// fingerprint alongside the binding.
+func (cb *CubeBox) BindRestoreBaseWithFingerprint(snapshotID, fingerprint string) {
+	cb.bindMemoryBase(snapshotID, fingerprint, func(l *MemoryLineage, base *MemoryBase) {
 		l.Restore = base
 		l.RollbackGuards = nil
 	})
@@ -190,7 +252,7 @@ func (cb *CubeBox) MayUseMemorySnapshot(snapshotID string) bool {
 // BindRollbackBase advances both bases when the VM actually changes.
 // Later commits advance only Runtime, never Restore or its generation.
 func (cb *CubeBox) BindRollbackBase(snapshotID string, sandboxGen uint32) {
-	cb.bindMemoryBase(snapshotID, func(l *MemoryLineage, base *MemoryBase) {
+	cb.bindMemoryBase(snapshotID, "", func(l *MemoryLineage, base *MemoryBase) {
 		l.Runtime = base
 		l.Restore = &MemoryBase{SnapshotID: base.SnapshotID, SandboxGen: sandboxGen}
 		l.RollbackGuards = nil
@@ -201,6 +263,13 @@ func (cb *CubeBox) BindRollbackBase(snapshotID string, sandboxGen uint32) {
 // Later calls do not overwrite it, so Resume cannot replace a customer
 // snapshot with the pause package.
 func (cb *CubeBox) BindLaunchAncestorOnce(snapshotID string) {
+	cb.BindLaunchAncestorOnceWithFingerprint(snapshotID, "")
+}
+
+// BindLaunchAncestorOnceWithFingerprint is BindLaunchAncestorOnce with the
+// ancestor volume's memfp fingerprint; like the id, the fingerprint is only
+// stamped while the binding is still empty.
+func (cb *CubeBox) BindLaunchAncestorOnceWithFingerprint(snapshotID, fingerprint string) {
 	snapshotID = strings.TrimSpace(snapshotID)
 	if cb == nil || snapshotID == "" {
 		return
@@ -211,7 +280,45 @@ func (cb *CubeBox) BindLaunchAncestorOnce(snapshotID string) {
 	if l.Ancestor != nil && strings.TrimSpace(l.Ancestor.SnapshotID) != "" {
 		return
 	}
-	l.Ancestor = &MemoryBase{SnapshotID: snapshotID}
+	l.Ancestor = &MemoryBase{SnapshotID: snapshotID, Fingerprint: strings.TrimSpace(fingerprint)}
+}
+
+// RefreshRestoreBaseFingerprint fills the fingerprint of an existing restore
+// binding without re-binding the id. Used by the capture tiers'
+// trust-on-first-use path so a legacy row without a fingerprint is guarded
+// from the first verified capture onward. No-op when the binding is missing
+// or already carries a fingerprint.
+func (cb *CubeBox) RefreshRestoreBaseFingerprint(fingerprint string) {
+	cb.refreshMemoryBaseFingerprint(fingerprint, func(l *MemoryLineage) *MemoryBase { return l.Restore })
+}
+
+// RefreshRuntimeBaseFingerprint is RefreshRestoreBaseFingerprint for the
+// runtime binding.
+func (cb *CubeBox) RefreshRuntimeBaseFingerprint(fingerprint string) {
+	cb.refreshMemoryBaseFingerprint(fingerprint, func(l *MemoryLineage) *MemoryBase { return l.Runtime })
+}
+
+// RefreshLaunchAncestorFingerprint is RefreshRestoreBaseFingerprint for the
+// launch-ancestor binding.
+func (cb *CubeBox) RefreshLaunchAncestorFingerprint(fingerprint string) {
+	cb.refreshMemoryBaseFingerprint(fingerprint, func(l *MemoryLineage) *MemoryBase { return l.Ancestor })
+}
+
+func (cb *CubeBox) refreshMemoryBaseFingerprint(fingerprint string, pick func(*MemoryLineage) *MemoryBase) {
+	fingerprint = strings.TrimSpace(fingerprint)
+	if cb == nil || fingerprint == "" {
+		return
+	}
+	cb.memoryLineageLock.Lock()
+	defer cb.memoryLineageLock.Unlock()
+	if cb.MemoryLineage == nil {
+		return
+	}
+	base := pick(cb.MemoryLineage)
+	if base == nil || base.Fingerprint != "" {
+		return
+	}
+	base.Fingerprint = fingerprint
 }
 
 // ClearRuntimeBase disables soft-dirty commits without losing the last
@@ -304,7 +411,7 @@ func (cb *CubeBox) ClearRuntimeLineage() {
 	l.RollbackGuards = nil
 }
 
-func (cb *CubeBox) bindMemoryBase(snapshotID string, assign func(*MemoryLineage, *MemoryBase)) {
+func (cb *CubeBox) bindMemoryBase(snapshotID string, fingerprint string, assign func(*MemoryLineage, *MemoryBase)) {
 	snapshotID = strings.TrimSpace(snapshotID)
 	if cb == nil || assign == nil || snapshotID == "" {
 		return
@@ -312,7 +419,7 @@ func (cb *CubeBox) bindMemoryBase(snapshotID string, assign func(*MemoryLineage,
 	cb.memoryLineageLock.Lock()
 	defer cb.memoryLineageLock.Unlock()
 	l := cb.ensureMemoryLineageLocked()
-	assign(l, &MemoryBase{SnapshotID: snapshotID})
+	assign(l, &MemoryBase{SnapshotID: snapshotID, Fingerprint: strings.TrimSpace(fingerprint)})
 }
 
 func (cb *CubeBox) ensureMemoryLineageLocked() *MemoryLineage {
