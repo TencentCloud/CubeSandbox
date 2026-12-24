@@ -2,7 +2,7 @@
 
 `tests/perf` 包含三组测试：
 
-- `cubebench.sh`：通用性能测试，覆盖冷启动、部署密度、快照、回滚、克隆、暂停和恢复，生成 Markdown 报告。
+- `cubebench.sh`：通用性能测试，覆盖冷启动、部署密度、快照、回滚、克隆、暂停/恢复以及第 5 章逐操作生命周期耗时，生成 Markdown 报告（5.x 同时在报告旁输出原始样本 JSON）。
 - `cubebench_jfs_local.py` / `cubebench_jfs_cross_node.py` / `cubebench_jfs_report.py`：在控制节点本机执行 JuiceFS 本地与跨节点生命周期测试，并将 JSON 渲染为 Markdown 表格。
 - `cubebench_cubestor_local.py` / `cubebench_cubestor_cross_node.py` / `cubebench_cubestor_report.py`：在控制节点本机执行 Cubestor 本地与跨节点生命周期测试，并将 JSON 渲染为 Markdown 表格。
 
@@ -18,7 +18,7 @@
 make -C examples/cube-bench
 ```
 
-4.x 测试需要 `python3-venv`，脚本会在临时虚拟环境中安装本仓库的 Python SDK。运行机还需要能访问 CubeAPI、CubeProxy 和 CubeMaster，并安装 `cubemastercli`。
+4.x 和 5.x 测试需要 `python3-venv`（4.x 按示例 `requirements.txt` 安装 Python SDK，选中 5.x 时直接安装本仓库的 `sdk/python`）。运行机还需要能访问 CubeAPI、CubeProxy 和 CubeMaster，并安装 `cubemastercli` 和 `cubeopscli`。
 
 测试会创建大量沙箱。应按 `cubebench.sh` 文件开头的说明提高各 Cubelet 节点的 `host.quota`，否则结果可能受调度配额限制。
 
@@ -55,6 +55,24 @@ CUBE_PROXY_NODE_IP=21.130.247.183 \
 ```
 
 3.3 会读取运行机的内存数据，因此只适用于运行机本身就是 Cubelet 的单节点部署；多节点环境会跳过该项。完整环境变量和故障排查说明可执行 `help` 或查看 `cubebench.sh` 文件头部。
+
+### 第 5 章：逐操作生命周期耗时
+
+5.1–5.11 由 `cubebench_lifecycle.py` 采集，每个样本只计一次操作，并在校验通过后才计入统计（运行/恢复类操作校验客户机命令及操作前数据，5.1 校验无镜像下载且状态为 READY，5.6 校验 CubeMaster 已移除且节点无残留，5.11 校验进入 paused 状态）；失败样本按原因列在 Excluded 列。Markdown 报告使用脱敏标签（`node A`、`node B`、`direct guest port`）且不输出节点地址、主机自定义路径或原始异常文本；具体节点 ID/IP、直连地址与失败详情保留在报告旁权限为 `0600` 的 `<report-stem>.<section>.json`（例如 `cubebench_<timestamp>.5.4.json`）供排障。选中第 5 章时，虚拟环境直接安装本仓库的 `sdk/python`。
+
+```bash
+# 全部第 5 章
+bash tests/perf/cubebench.sh run -y 5
+
+# 跨机行需要第二个节点和 jfs/cubestor 模板；节点本地数据经 ssh 读取
+CUBE_BENCH_NODE_A=10.0.0.12 CUBE_BENCH_NODE_B=10.0.0.13 \
+CUBE_BENCH_SHARED_TEMPLATE=<cubestor-template-id> \
+CUBE_BENCH_NODE_EXEC='ssh -o BatchMode=yes root@{host}' \
+CUBE_BENCH_PAUSE_TIMING_DIR=/data/log/Cubelet/pause-timing \
+  bash tests/perf/cubebench.sh run -y 5.3 5.4 5.5 5.11
+```
+
+以下指标需要读取 Cubelet 节点本地文件：模板探针等待（`Cubelet-stat` 日志）、Pause 写出字节与增量比例（`VMM_LOG`）、Cubelet Pause 分阶段耗时及 5.11 并行导出判定（Cubelet 需以 `CUBE_PAUSE_TIMING_DIR` 启动，并把同一路径设给 `CUBE_BENCH_PAUSE_TIMING_DIR`）以及销毁后的可写盘残留检查。运行机就是该节点时直接读取，否则通过 `CUBE_BENCH_NODE_EXEC`；两者都不满足时表格会省略对应指标行并在表下注明“未测量/未检查”。5.9 的直连路径需要运行机能访问沙箱端口，通常在 Cubelet 节点上执行。
 
 ## JuiceFS 生命周期性能测试
 
@@ -262,7 +280,7 @@ python3 tests/perf/cubebench_cubestor_cross_node.py --help
 
 ## 结果说明
 
-`cubebench.sh` 生成 Markdown 报告。JuiceFS 与 Cubestor 生命周期脚本均生成 JSON，其中：
+`cubebench.sh` 生成 Markdown 报告（5.x 的 Markdown 报告已脱敏，同时在报告旁生成权限为 `0600` 的 `<report-stem>.<section>.json` 保存节点/端点元数据、原始样本与失败详情）。JuiceFS 与 Cubestor 生命周期脚本均生成 JSON，其中：
 
 - `rows` 保存正式样本，`warmups` 保存预热数据；
 - `summary.valid=true` 表示样本数完整，且测试与清理均未报错；
@@ -279,5 +297,6 @@ python3 tests/perf/cubebench_cubestor_cross_node.py --help
 离线单元测试不会连接真实集群：
 
 ```bash
-python3 -m unittest discover -s tests/perf -p 'test_*_bench.py'
+bash tests/perf/cubebench_test.sh
+python3 -m unittest discover -s tests/perf -p 'test_*.py'
 ```

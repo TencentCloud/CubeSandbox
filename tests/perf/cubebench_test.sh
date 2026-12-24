@@ -193,3 +193,141 @@ CPU_SYSFS_DIR="${tmp_root}/does-not-exist"
 run_print_test_env
 assert_report_line '| CPU Config | 8 logical CPUs (1 socket, 4 cores/socket, 2 threads/core); On-line CPU(s) list: 0-7 |' "$report"
 printf 'PASS: missing sysfs lscpu fallback report\n'
+
+assert_sections() {
+	local expected="$1" actual
+	shift
+	actual="$(parse_sections "$@")"
+	if [ "$actual" != "$expected" ]; then
+		printf 'FAIL: parse_sections %s\nexpected: %s\nactual:   %s\n' "$*" "$expected" "$actual" >&2
+		return 1
+	fi
+}
+assert_sections "5.1 5.2 5.3 5.4 5.5 5.6 5.7 5.8 5.9 5.10 5.11" 5
+assert_sections "4.6 5.1 5.10" 5.10,4.6 5.1
+if bad_out="$(parse_sections 5.12 2>&1)"; then
+	printf 'FAIL: parse_sections accepted invalid section 5.12\n' >&2
+	exit 1
+fi
+case "$bad_out" in
+*"chapter 3 / 4 / 5"*) ;;
+*) printf 'FAIL: unexpected invalid section error: %s\n' "$bad_out" >&2; exit 1 ;;
+esac
+for sec in $ALL_SECTIONS; do
+	[ -n "$(section_title "$sec")" ] || { printf 'FAIL: empty title for %s\n' "$sec" >&2; exit 1; }
+	[ -n "$(section_summary "$sec")" ] || { printf 'FAIL: empty summary for %s\n' "$sec" >&2; exit 1; }
+done
+printf 'PASS: chapter 5 section selection\n'
+
+# prepare_snapshot_bench installs repo sdk/python directly when NEED_REPO_SDK=1
+# and examples/requirements.txt otherwise.
+test_prepare_snapshot_bench() {
+	local need_repo="$1" want_arg="$2" fail_pip="${3:-0}"
+	local pdir="${tmp_root}/prep_${need_repo}_${fail_pip}"
+	local pip_log="${pdir}/pip.calls"
+	mkdir -p "${pdir}/work" "${pdir}/examples" "${pdir}/repo/sdk/python"
+	(
+		# shellcheck disable=SC2034
+		WORK_DIR="${pdir}/work"
+		# shellcheck disable=SC2034
+		EXAMPLES_DIR="${pdir}/examples"
+		# shellcheck disable=SC2034
+		REPO_ROOT="${pdir}/repo"
+		# shellcheck disable=SC2034
+		NEED_REPO_SDK="$need_repo"
+		SNAPSHOT_BENCH_STATE=""
+		SECTION_FAIL_REASON=""
+		# shellcheck disable=SC2034
+		PYTHON_BIN="fake_python"
+		# shellcheck disable=SC2317 # Invoked indirectly by prepare_snapshot_bench.
+		fake_python() {
+			mkdir -p "${pdir}/work/.venv/bin"
+			printf ': # fake activate\n' >"${pdir}/work/.venv/bin/activate"
+		}
+		# shellcheck disable=SC2317 # Invoked indirectly by prepare_snapshot_bench.
+		pip() {
+			printf '%s\n' "$*" >>"$pip_log"
+			[ "$fail_pip" -eq 0 ]
+		}
+		# shellcheck disable=SC2317 # Invoked indirectly by prepare_snapshot_bench.
+		read_installed_sdk_version() { printf '0.9.0-test\n'; }
+		if [ "$fail_pip" -eq 1 ]; then
+			if prepare_snapshot_bench 2>/dev/null; then
+				printf 'FAIL: prepare_snapshot_bench succeeded despite pip failure\n' >&2
+				exit 1
+			fi
+			[ "$SNAPSHOT_BENCH_STATE" = "failed" ] || { printf 'FAIL: state=%s\n' "$SNAPSHOT_BENCH_STATE" >&2; exit 1; }
+			[ -n "$SECTION_FAIL_REASON" ] || { printf 'FAIL: empty SECTION_FAIL_REASON\n' >&2; exit 1; }
+			exit 0
+		fi
+		prepare_snapshot_bench
+		grep -Fq -- "$want_arg" "$pip_log" || {
+			printf 'FAIL: expected pip arg %s, got:\n' "$want_arg" >&2
+			cat "$pip_log" >&2
+			exit 1
+		}
+		[ "$(wc -l <"$pip_log")" -eq 1 ] || {
+			printf 'FAIL: expected single pip install call, got:\n' >&2
+			cat "$pip_log" >&2
+			exit 1
+		}
+	)
+}
+test_prepare_snapshot_bench 1 "${tmp_root}/prep_1_0/repo/sdk/python" 0
+test_prepare_snapshot_bench 0 "${tmp_root}/prep_0_0/examples/requirements.txt" 0
+test_prepare_snapshot_bench 1 "${tmp_root}/prep_1_1/repo/sdk/python" 1
+printf 'PASS: prepare_snapshot_bench SDK selection\n'
+
+# section_lifecycle hands the collector's markdown to the report and keeps the
+# raw samples next to it; a collector that leaves no markdown fails the section,
+# while one that writes a skip message and exits 1 appends that message and warns.
+prepare_snapshot_bench() { return 0; }
+env_reset() { return 0; }
+python() { python3 "$@"; }
+# shellcheck disable=SC2034 # Read by section_lifecycle from the sourced script.
+WORK_DIR="${tmp_root}/work"
+# shellcheck disable=SC2034 # Read by section_lifecycle from the sourced script.
+REPO_ROOT="${tmp_root}/repo"
+mkdir -p "$WORK_DIR" "${REPO_ROOT}/tests/perf"
+cat >"${REPO_ROOT}/tests/perf/cubebench_lifecycle.py" <<'EOF'
+import sys
+args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+if args["--section"] == "5.9":
+    sys.exit(1)
+if args["--section"] == "5.8":
+    open(args["--md"], "w").write("> Section skipped: collector error.\n")
+    open(args["--json"], "w").write('{"skipped":"collector error"}')
+    sys.exit(1)
+open(args["--md"], "w").write("**fake %s table**\n" % args["--section"])
+open(args["--json"], "w").write("{}")
+EOF
+: >"$report"
+run_section 5.4 >/dev/null
+assert_report_line '**fake 5.4 table**' "$report"
+[ -s "${report%.md}.5.4.json" ] || { printf 'FAIL: raw samples not written\n' >&2; exit 1; }
+SECTION_FAIL_REASON=""
+if section_lifecycle 5.9 >/dev/null; then
+	printf 'FAIL: section_lifecycle accepted a collector without a report\n' >&2
+	exit 1
+fi
+case "$SECTION_FAIL_REASON" in
+*"without a report"*) ;;
+*) printf 'FAIL: unexpected reason: %s\n' "$SECTION_FAIL_REASON" >&2; exit 1 ;;
+esac
+SECTION_FAIL_REASON=""
+warn_err="$(section_lifecycle 5.8 2>&1 >/dev/null)"
+assert_report_line '> Section skipped: collector error.' "$report"
+[ -z "$SECTION_FAIL_REASON" ] || { printf 'FAIL: unexpected SECTION_FAIL_REASON: %s\n' "$SECTION_FAIL_REASON" >&2; exit 1; }
+case "$warn_err" in
+*"exited 1"*) ;;
+*) printf 'FAIL: expected warning on non-zero collector exit, got: %s\n' "$warn_err" >&2; exit 1 ;;
+esac
+# shellcheck disable=SC2317 # Invoked indirectly by section_lifecycle.
+if (env_reset() { return 1; }; section_lifecycle 5.4 >/dev/null); then
+	printf 'FAIL: section_lifecycle ignored env_reset failure\n' >&2
+	exit 1
+fi
+printf 'PASS: lifecycle section report wiring\n'
+
+(cd "$SCRIPT_DIR" && python3 -m unittest -q test_cubebench_lifecycle)
+printf 'PASS: lifecycle collector unit tests\n'
