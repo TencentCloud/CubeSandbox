@@ -367,18 +367,30 @@ func installCommitMemoryTestHooks(t *testing.T) {
 	origCommit := commitMemoryFromBaseFor
 	origCreate := createMemoryVolumeFor
 	origImport := getImportedSandboxMemoryFor
+	origFingerprint := fingerprintMemoryObjectFn
 	t.Cleanup(func() {
 		resolveBaseMemoryObjectFn = origBase
 		resolveRestoreBaseMemoryObjectFn = origRestore
 		commitMemoryFromBaseFor = origCommit
 		createMemoryVolumeFor = origCreate
 		getImportedSandboxMemoryFor = origImport
+		fingerprintMemoryObjectFn = origFingerprint
 	})
 	resolveBaseMemoryObjectFn = func(context.Context, *cubeboxstore.CubeBox, string) (*storage.CowSnapshotObject, error) {
 		return nil, ErrNoBaseMemoryForIncremental
 	}
 	resolveRestoreBaseMemoryObjectFn = func(context.Context, *cubeboxstore.CubeBox, string) (*storage.CowSnapshotObject, error) {
 		return nil, ErrNoBaseMemoryForIncremental
+	}
+	// Stubbed CowSnapshotObjects carry no DevPath, so the real fingerprint
+	// helper would fail and (correctly) skip every tier. Tests that exercise
+	// the gate itself override this with their own stub; everything else
+	// gets a stable name-derived fingerprint so TOFU passes through.
+	fingerprintMemoryObjectFn = func(obj *storage.CowSnapshotObject) (string, error) {
+		if obj == nil {
+			return "", errors.New("nil memory object")
+		}
+		return "memfp-test:" + obj.Name, nil
 	}
 }
 
@@ -680,4 +692,240 @@ func TestCubestorMissingBaseDegradesToSparseFull(t *testing.T) {
 		assert.True(t, created)
 		require.NotNil(t, obj)
 	})
+}
+
+// ─── Memory base fingerprint gate (G1) ─────────────────────────────────────
+//
+// The gate's contract: any base whose current fingerprint does not match the
+// lineage record is skipped exactly like a disappeared base, so the capture
+// ladder lands on the default safe path (sparse-full) or the next tier. A
+// missing record is trust-on-first-use and must be stamped into the lineage
+// so the *second* capture compares against it.
+
+// installFingerprintGateHooks is installCommitMemoryTestHooks plus a
+// controllable fingerprint stub: fingerprintFor lets a test decide the
+// current fingerprint per object name (empty string means "cannot
+// fingerprint" → unverifiable → skip).
+func installFingerprintGateHooks(t *testing.T, fingerprintFor map[string]string) {
+	t.Helper()
+	installCommitMemoryTestHooks(t)
+	fingerprintMemoryObjectFn = func(obj *storage.CowSnapshotObject) (string, error) {
+		if obj == nil {
+			return "", errors.New("nil memory object")
+		}
+		fp, ok := fingerprintFor[obj.Name]
+		if !ok {
+			return "", fmt.Errorf("no fingerprint stub for %s", obj.Name)
+		}
+		if fp == "" {
+			return "", errors.New("unverifiable object")
+		}
+		return fp, nil
+	}
+}
+
+func TestPauseTamperedRestoreBaseFallsToSparseFull(t *testing.T) {
+	const restore, dest = "snap-restored", "snap-next"
+	installFingerprintGateHooks(t, map[string]string{
+		restore: "memfp-v1:restore-CURRENT",
+	})
+	cb := &cubeboxstore.CubeBox{Metadata: cubeboxstore.Metadata{ID: "sb-fp-restore"}}
+	cb.BindLaunchAncestorOnce(restore) // ancestor == restore: single-tier shape
+	cb.BindRestoreBaseWithFingerprint(restore, "memfp-v1:restore-RECORDED")
+	getImportedSandboxMemoryFor = func(context.Context, string, string) (*storage.CowSnapshotObject, error) {
+		return nil, nil
+	}
+
+	commitMemoryFromBaseFor = func(context.Context, string, *storage.CowSnapshotObject, string, uint64) (*storage.CowSnapshotObject, error) {
+		t.Fatal("a tampered restore base must not be cloned")
+		return nil, errors.New("unexpected clone")
+	}
+	createMemoryVolumeFor = func(_ context.Context, _, id string, _ uint64) (*storage.CowSnapshotObject, error) {
+		return &storage.CowSnapshotObject{Name: "empty-" + id, Kind: storage.CowKindVolume}, nil
+	}
+	origPauseLookup := resolvePauseMemoryObjectFn
+	t.Cleanup(func() { resolvePauseMemoryObjectFn = origPauseLookup })
+	resolvePauseMemoryObjectFn = func(_ context.Context, _, id string) (*storage.CowSnapshotObject, error) {
+		return &storage.CowSnapshotObject{Name: id, Kind: storage.CowKindSnapshot, SizeBytes: 4096, DevPath: "/local/" + id}, nil
+	}
+
+	obj, capture, err := preparePauseMemoryArtifact(
+		context.Background(), log.G(context.Background()), cb,
+		dest, restore, 4096, cow.BackendXFS,
+	)
+	require.NoError(t, err)
+	assert.Equal(t, snapshotTypeSparseFull, capture)
+	assert.Equal(t, "empty-"+dest, obj.Name)
+}
+
+// The pause own-volume tier is guarded by the restore binding's fingerprint:
+// a mismatched import (the resumed disk changed out from under the VM) must
+// be skipped, not cloned.
+func TestPauseOwnVolumeSkippedOnFingerprintMismatch(t *testing.T) {
+	const pauseID = "snap-pause-live"
+	installFingerprintGateHooks(t, map[string]string{
+		"sb-live-memory": "memfp-v1:own-CURRENT",
+	})
+	live := &cubeboxstore.CubeBox{Metadata: cubeboxstore.Metadata{ID: "sb-live"}}
+	live.BindRestoreBaseWithFingerprint(pauseID, "memfp-v1:own-RECORDED")
+	stampPauseSnapshotID(live, "snap-pause-next")
+
+	getImportedSandboxMemoryFor = func(context.Context, string, string) (*storage.CowSnapshotObject, error) {
+		return &storage.CowSnapshotObject{Name: "sb-live-memory", Kind: storage.CowKindVolume}, nil
+	}
+	commitMemoryFromBaseFor = func(context.Context, string, *storage.CowSnapshotObject, string, uint64) (*storage.CowSnapshotObject, error) {
+		t.Fatal("a tampered own volume must not be cloned")
+		return nil, errors.New("unexpected clone")
+	}
+	createMemoryVolumeFor = func(_ context.Context, _, id string, _ uint64) (*storage.CowSnapshotObject, error) {
+		return &storage.CowSnapshotObject{Name: "full-" + id, Kind: storage.CowKindVolume}, nil
+	}
+	// No catalog entry exists for pauseID, so after the own-volume tier is
+	// refused the ladder has nothing left but sparse-full.
+	origPauseLookup := resolvePauseMemoryObjectFn
+	t.Cleanup(func() { resolvePauseMemoryObjectFn = origPauseLookup })
+	resolvePauseMemoryObjectFn = func(_ context.Context, _, id string) (*storage.CowSnapshotObject, error) {
+		return nil, ErrNoBaseMemoryForIncremental
+	}
+
+	obj, capture, err := preparePauseMemoryArtifact(
+		context.Background(), log.G(context.Background()), live,
+		"snap-pause-next", pauseID, 4096, "s3",
+	)
+	require.NoError(t, err)
+	assert.Equal(t, snapshotTypeSparseFull, capture)
+	assert.Equal(t, "full-snap-pause-next", obj.Name)
+}
+
+// An unverifiable base (fingerprint read failure) is treated exactly like a
+// mismatch: skip the tier rather than clone blind.
+func TestPauseSkipsUnverifiableBase(t *testing.T) {
+	const restore, dest = "snap-restored", "snap-next"
+	installFingerprintGateHooks(t, map[string]string{
+		restore: "", // cannot fingerprint
+	})
+	cb := &cubeboxstore.CubeBox{Metadata: cubeboxstore.Metadata{ID: "sb-fp-unverifiable"}}
+	cb.BindLaunchAncestorOnce(restore)
+	cb.BindRestoreBase(restore)
+	getImportedSandboxMemoryFor = func(context.Context, string, string) (*storage.CowSnapshotObject, error) {
+		return nil, nil
+	}
+
+	commitMemoryFromBaseFor = func(context.Context, string, *storage.CowSnapshotObject, string, uint64) (*storage.CowSnapshotObject, error) {
+		t.Fatal("an unverifiable base must not be cloned")
+		return nil, errors.New("unexpected clone")
+	}
+	createMemoryVolumeFor = func(_ context.Context, _, id string, _ uint64) (*storage.CowSnapshotObject, error) {
+		return &storage.CowSnapshotObject{Name: "empty-" + id, Kind: storage.CowKindVolume}, nil
+	}
+	origPauseLookup := resolvePauseMemoryObjectFn
+	t.Cleanup(func() { resolvePauseMemoryObjectFn = origPauseLookup })
+	resolvePauseMemoryObjectFn = func(_ context.Context, _, id string) (*storage.CowSnapshotObject, error) {
+		return &storage.CowSnapshotObject{Name: id, Kind: storage.CowKindSnapshot, SizeBytes: 4096, DevPath: "/local/" + id}, nil
+	}
+
+	obj, capture, err := preparePauseMemoryArtifact(
+		context.Background(), log.G(context.Background()), cb,
+		dest, restore, 4096, cow.BackendXFS,
+	)
+	require.NoError(t, err)
+	assert.Equal(t, snapshotTypeSparseFull, capture)
+	assert.Equal(t, "empty-"+dest, obj.Name)
+}
+
+// Trust-on-first-use: a legacy row without a fingerprint must capture
+// normally AND stamp the computed fingerprint so the next capture compares
+// against it.
+func TestPauseTrustOnFirstUseStampsLineage(t *testing.T) {
+	const restore, dest = "snap-restored", "snap-next"
+	installFingerprintGateHooks(t, map[string]string{
+		restore: "memfp-v1:restore-CURRENT",
+	})
+	cb := &cubeboxstore.CubeBox{Metadata: cubeboxstore.Metadata{ID: "sb-fp-tofu"}}
+	cb.BindLaunchAncestorOnce(restore)
+	cb.BindRestoreBase(restore) // legacy bind: no fingerprint
+	getImportedSandboxMemoryFor = func(context.Context, string, string) (*storage.CowSnapshotObject, error) {
+		return nil, nil
+	}
+	require.Empty(t, cb.RestoreBaseFingerprint())
+
+	origPauseLookup := resolvePauseMemoryObjectFn
+	t.Cleanup(func() { resolvePauseMemoryObjectFn = origPauseLookup })
+	resolvePauseMemoryObjectFn = func(_ context.Context, _, id string) (*storage.CowSnapshotObject, error) {
+		return &storage.CowSnapshotObject{Name: id, Kind: storage.CowKindSnapshot, SizeBytes: 4096, DevPath: "/local/" + id}, nil
+	}
+	commitMemoryFromBaseFor = func(_ context.Context, _ string, base *storage.CowSnapshotObject, _ string, _ uint64) (*storage.CowSnapshotObject, error) {
+		return &storage.CowSnapshotObject{Name: "clone-" + base.Name}, nil
+	}
+
+	_, capture, err := preparePauseMemoryArtifact(
+		context.Background(), log.G(context.Background()), cb,
+		dest, restore, 4096, cow.BackendXFS,
+	)
+	require.NoError(t, err)
+	assert.Equal(t, snapshotTypeIncremental, capture)
+	assert.Equal(t, "memfp-v1:restore-CURRENT", cb.RestoreBaseFingerprint(),
+		"TOFU must persist the freshly computed fingerprint into the restore binding")
+	assert.Equal(t, "memfp-v1:restore-CURRENT", cb.LaunchAncestorFingerprint(),
+		"the ancestor binding shares the volume and must be stamped too")
+}
+
+// Commit's Tier 1 gate: a runtime base that no longer matches its record is
+// skipped and the ladder continues (here: all the way to sparse-full).
+func TestCommitSkipsTamperedRuntimeBase(t *testing.T) {
+	installFingerprintGateHooks(t, map[string]string{
+		"previous-snapshot": "memfp-v1:runtime-CURRENT",
+	})
+	cb := &cubeboxstore.CubeBox{Metadata: cubeboxstore.Metadata{ID: "sb-commit-fp"}}
+	cb.BindRuntimeBaseWithFingerprint("snap-x", "memfp-v1:runtime-RECORDED")
+	getImportedSandboxMemoryFor = func(context.Context, string, string) (*storage.CowSnapshotObject, error) {
+		return nil, nil
+	}
+
+	resolveBaseMemoryObjectFn = func(context.Context, *cubeboxstore.CubeBox, string) (*storage.CowSnapshotObject, error) {
+		return &storage.CowSnapshotObject{Name: "previous-snapshot", Kind: storage.CowKindSnapshot, SizeBytes: 4096, DevPath: "/local/previous"}, nil
+	}
+	commitMemoryFromBaseFor = func(context.Context, string, *storage.CowSnapshotObject, string, uint64) (*storage.CowSnapshotObject, error) {
+		t.Fatal("a tampered runtime base must not be cloned")
+		return nil, errors.New("unexpected clone")
+	}
+	createMemoryVolumeFor = func(_ context.Context, _, id string, _ uint64) (*storage.CowSnapshotObject, error) {
+		return &storage.CowSnapshotObject{Name: "empty-" + id, Kind: storage.CowKindVolume}, nil
+	}
+
+	obj, snapType, err := prepareCommitMemoryArtifact(
+		context.Background(), log.G(context.Background()), cb, "snap-new", 4096, "s3",
+	)
+	require.NoError(t, err)
+	assert.Equal(t, snapshotTypeSparseFull, snapType)
+	assert.Equal(t, "empty-snap-new", obj.Name)
+}
+
+// Commit's Tier 1 trust-on-first-use stamps the runtime binding so the next
+// commit's clone is guarded.
+func TestCommitTrustOnFirstUseStampsRuntimeBase(t *testing.T) {
+	installFingerprintGateHooks(t, map[string]string{
+		"previous-snapshot": "memfp-v1:runtime-CURRENT",
+	})
+	cb := &cubeboxstore.CubeBox{Metadata: cubeboxstore.Metadata{ID: "sb-commit-tofu"}}
+	cb.BindRuntimeBase("snap-x")
+	getImportedSandboxMemoryFor = func(context.Context, string, string) (*storage.CowSnapshotObject, error) {
+		return nil, nil
+	}
+	require.Empty(t, cb.RuntimeBaseFingerprint())
+
+	resolveBaseMemoryObjectFn = func(context.Context, *cubeboxstore.CubeBox, string) (*storage.CowSnapshotObject, error) {
+		return &storage.CowSnapshotObject{Name: "previous-snapshot", Kind: storage.CowKindSnapshot, SizeBytes: 4096, DevPath: "/local/previous"}, nil
+	}
+	commitMemoryFromBaseFor = func(_ context.Context, _ string, _ *storage.CowSnapshotObject, _ string, _ uint64) (*storage.CowSnapshotObject, error) {
+		return &storage.CowSnapshotObject{Name: "clone-new"}, nil
+	}
+
+	obj, snapType, err := prepareCommitMemoryArtifact(
+		context.Background(), log.G(context.Background()), cb, "snap-new", 4096, "s3",
+	)
+	require.NoError(t, err)
+	assert.Equal(t, snapshotTypeSoftDirty, snapType)
+	assert.Equal(t, "clone-new", obj.Name)
+	assert.Equal(t, "memfp-v1:runtime-CURRENT", cb.RuntimeBaseFingerprint())
 }

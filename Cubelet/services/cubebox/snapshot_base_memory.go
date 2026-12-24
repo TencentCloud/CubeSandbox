@@ -18,10 +18,11 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 )
 
-// Test hooks so prepareCommitMemoryArtifact's ladder can be driven without cubecow.
+// Test hooks so the memory artifact ladders can be driven without cubecow.
 var (
 	resolveBaseMemoryObjectFn        = resolveBaseMemoryObject
 	resolveRestoreBaseMemoryObjectFn = resolveRestoreBaseMemoryObject
+	resolvePauseMemoryObjectFn       = resolveMemoryObjectFromSnapshotID
 	commitMemoryFromBaseFor          = storage.CommitMemoryFromBaseFor
 	createMemoryVolumeFor            = storage.CreateMemoryVolumeFor
 	getImportedSandboxMemoryFor      = storage.GetImportedSandboxMemoryFor
@@ -216,13 +217,23 @@ func snapshotBaseFallbackError(err error) bool {
 	return snapshotBaseDisappeared(err) || errors.Is(err, storage.ErrMemorySnapshotTooSmall)
 }
 
+// tryClonePauseCatalogBase clones a catalog base for the pause destination.
+// recordedFingerprint is the lineage fingerprint of the base (G1 gate): a
+// base whose volume no longer matches it — or one that cannot be verified —
+// is skipped like any other unusable base so the capture ladder falls through
+// to a self-contained destination. A missing record is trust-on-first-use;
+// refreshFingerprint persists the freshly computed value into the lineage
+// binding so every later capture compares against it. A nil refresh keeps
+// the check read-only (commit path callers that only warn).
 func tryClonePauseCatalogBase(
 	ctx context.Context,
 	stepLog *log.CubeWrapperLogEntry,
 	backend, label, snapshotID, templateID string,
 	memorySizeBytes uint64,
+	recordedFingerprint string,
+	refreshFingerprint func(string),
 ) (*storage.CowSnapshotObject, error) {
-	base, err := resolveMemoryObjectFromSnapshotID(ctx, backend, snapshotID)
+	base, err := resolvePauseMemoryObjectFn(ctx, backend, snapshotID)
 	if err != nil {
 		if errors.Is(err, ErrNoBaseMemoryForIncremental) {
 			stepLog.Warnf("pause memory artifact: %s %s unavailable (%v); falling back to sparse-full snapshot", label, snapshotID, err)
@@ -233,6 +244,13 @@ func tryClonePauseCatalogBase(
 	if !canUseIncrementalMemoryBase(base, memorySizeBytes) {
 		stepLog.Warnf("pause memory artifact: %s %s size %d < %d; falling back to sparse-full snapshot", label, snapshotID, base.SizeBytes, memorySizeBytes)
 		return nil, nil
+	}
+	currentFingerprint, fingerprintOK := checkMemoryBaseFingerprint(stepLog, label+" "+snapshotID, base, recordedFingerprint)
+	if !fingerprintOK {
+		return nil, nil
+	}
+	if strings.TrimSpace(recordedFingerprint) == "" && currentFingerprint != "" && refreshFingerprint != nil {
+		refreshFingerprint(currentFingerprint)
 	}
 	memoryObject, cloneErr := commitMemoryFromBaseFor(ctx, backend, base, templateID, memorySizeBytes)
 	if cloneErr != nil {
@@ -299,18 +317,43 @@ func preparePauseMemoryArtifact(
 		case !canUseIncrementalMemoryBase(live, memorySizeBytes):
 			stepLog.Warnf("pause memory artifact: own volume %s size %d < %d; skipping incremental base", live.Name, live.SizeBytes, memorySizeBytes)
 		default:
-			memoryObject, cloneErr := commitMemoryFromBaseFor(ctx, backend, live, templateID, memorySizeBytes)
-			if cloneErr == nil {
-				stepLog.Infof("pause memory artifact: cloned own volume %s/%s -> %s, snapshot type=%s",
-					live.Name, live.Kind, memoryObject.Name, snapshotTypeIncremental)
-				return memoryObject, snapshotTypeIncremental, nil
+			// The imported/cloned disk is a single-writer volume the VM maps
+			// MAP_PRIVATE (never writes back), so a mismatch here means the
+			// disk changed out from under the running VM — same skip-tier
+			// contract as the catalog bases. Lineage restore binding holds
+			// this disk's own fingerprint because create stamps the path
+			// actually attached, not the package it was cloned from.
+			currentFingerprint, fingerprintOK := checkMemoryBaseFingerprint(stepLog, "own volume "+live.Name, live, cb.RestoreBaseFingerprint())
+			if !fingerprintOK {
+				stepLog.Warnf("pause memory artifact: own volume %s skipped after fingerprint check; trying a catalog base", live.Name)
+			} else {
+				if strings.TrimSpace(cb.RestoreBaseFingerprint()) == "" && currentFingerprint != "" {
+					cb.RefreshRestoreBaseFingerprint(currentFingerprint)
+				}
+				memoryObject, cloneErr := commitMemoryFromBaseFor(ctx, backend, live, templateID, memorySizeBytes)
+				if cloneErr == nil {
+					stepLog.Infof("pause memory artifact: cloned own volume %s/%s -> %s, snapshot type=%s",
+						live.Name, live.Kind, memoryObject.Name, snapshotTypeIncremental)
+					return memoryObject, snapshotTypeIncremental, nil
+				}
+				stepLog.Warnf("pause memory artifact: own volume %s clone failed (%v); trying a catalog base", live.Name, cloneErr)
 			}
-			stepLog.Warnf("pause memory artifact: own volume %s clone failed (%v); trying a catalog base", live.Name, cloneErr)
 		}
 	}
 
+	// The ancestor tier runs only in the first-cycle shape (ancestor == last
+	// restore), so both tiers clone the same volume and share the restore
+	// binding's fingerprint. Trust-on-first-use stamps both bindings: the
+	// restore base for the next capture, and the ancestor for its binding.
+	refreshRestoreFingerprint := func(fp string) {
+		cb.RefreshRestoreBaseFingerprint(fp)
+		if ancestorID == restoreID {
+			cb.RefreshLaunchAncestorFingerprint(fp)
+		}
+	}
 	if launchAncestorIsLastRestore(restoreID, ancestorID) {
-		memoryObject, err := tryClonePauseCatalogBase(ctx, stepLog, backend, "launch ancestor", ancestorID, templateID, memorySizeBytes)
+		memoryObject, err := tryClonePauseCatalogBase(ctx, stepLog, backend, "launch ancestor", ancestorID, templateID, memorySizeBytes,
+			cb.RestoreBaseFingerprint(), refreshRestoreFingerprint)
 		if err != nil {
 			return nil, "", err
 		}
@@ -321,7 +364,8 @@ func preparePauseMemoryArtifact(
 		stepLog.Warnf("pause memory artifact: launch ancestor %s is not last restore %s; skipping ancestor incremental",
 			ancestorID, restoreID)
 		if restoreID != "" {
-			memoryObject, err := tryClonePauseCatalogBase(ctx, stepLog, backend, "last restore", restoreID, templateID, memorySizeBytes)
+			memoryObject, err := tryClonePauseCatalogBase(ctx, stepLog, backend, "last restore", restoreID, templateID, memorySizeBytes,
+				cb.RestoreBaseFingerprint(), refreshRestoreFingerprint)
 			if err != nil {
 				return nil, "", err
 			}
@@ -411,7 +455,13 @@ func prepareCommitMemoryArtifact(
 	if baseErr == nil {
 		if !canUseIncrementalMemoryBase(baseMemoryObject, memorySizeBytes) {
 			baseErr = fmt.Errorf("%w: base size %d < %d", ErrNoBaseMemoryForIncremental, baseMemoryObject.SizeBytes, memorySizeBytes)
+		} else if currentFingerprint, fingerprintOK := checkMemoryBaseFingerprint(stepLog,
+			"previous snapshot base "+baseMemoryObject.Name, baseMemoryObject, cb.RuntimeBaseFingerprint()); !fingerprintOK {
+			baseErr = fmt.Errorf("%w: base fingerprint mismatch", ErrNoBaseMemoryForIncremental)
 		} else {
+			if strings.TrimSpace(cb.RuntimeBaseFingerprint()) == "" && currentFingerprint != "" {
+				cb.RefreshRuntimeBaseFingerprint(currentFingerprint)
+			}
 			memoryObject, err := commitMemoryFromBaseFor(ctx, backend, baseMemoryObject, templateID, memorySizeBytes)
 			if err == nil {
 				stepLog.Infof("memory artifact: cloned previous snapshot %s -> %s", baseMemoryObject.Name, memoryObject.Name)
@@ -438,7 +488,13 @@ func prepareCommitMemoryArtifact(
 	if restoreErr == nil {
 		if !canUseIncrementalMemoryBase(restoreBase, memorySizeBytes) {
 			restoreErr = fmt.Errorf("%w: restore base size %d < %d", ErrNoBaseMemoryForIncremental, restoreBase.SizeBytes, memorySizeBytes)
+		} else if currentFingerprint, fingerprintOK := checkMemoryBaseFingerprint(stepLog,
+			"last-restore base "+restoreBase.Name, restoreBase, cb.RestoreBaseFingerprint()); !fingerprintOK {
+			restoreErr = fmt.Errorf("%w: restore base fingerprint mismatch", ErrNoBaseMemoryForIncremental)
 		} else {
+			if strings.TrimSpace(cb.RestoreBaseFingerprint()) == "" && currentFingerprint != "" {
+				cb.RefreshRestoreBaseFingerprint(currentFingerprint)
+			}
 			memoryObject, err := commitMemoryFromBaseFor(ctx, backend, restoreBase, templateID, memorySizeBytes)
 			if err == nil {
 				stepLog.Warnf("memory artifact: using last-restore base %s -> %s", restoreBase.Name, memoryObject.Name)
