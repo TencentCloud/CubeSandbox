@@ -24,6 +24,38 @@ for arg in "$@"; do
   esac
 done
 
+# Map the host CPU architecture to the bundle architecture suffix used by
+# the release pipeline (cube-sandbox-one-click-<version>-{amd64,arm64}.tar.gz).
+# This must run before any download decision, including explicit --url /
+# CUBE_SANDBOX_DOWNLOAD_URL (a wrong-architecture bundle fails later with
+# cryptic "exec format" errors inside install.sh).
+detect_bundle_arch() {
+  local machine
+  machine="$(uname -m)"
+  case "${machine}" in
+    x86_64|amd64) BUNDLE_ARCH="amd64" ;;
+    aarch64|arm64) BUNDLE_ARCH="arm64" ;;
+    *)
+      echo "[online-install] ERROR: unsupported CPU architecture '${machine}'." >&2
+      echo "[online-install] Cube Sandbox publishes bundles for x86_64 (amd64) and aarch64 (arm64) only." >&2
+      exit 3
+      ;;
+  esac
+  echo "[online-install] host architecture: ${machine} -> ${BUNDLE_ARCH} bundle" >&2
+}
+detect_bundle_arch
+
+# PVM is x86_64-only (see docs/guide/pvm-deploy.md and the v0.5.0 changelog):
+# the arm64 bundle ships no vmlinux-pvm guest kernel, so CUBE_PVM_ENABLE=1 on
+# an aarch64 host would install a bundle that cannot create VM templates.
+if [[ "${CUBE_PVM_ENABLE:-0}" == "1" && "${BUNDLE_ARCH}" != "amd64" ]]; then
+  echo "[online-install] ERROR: PVM mode (CUBE_PVM_ENABLE=1) is only available on x86_64 hosts." >&2
+  echo "[online-install] This host is aarch64 (arm64): PVM is not supported there. ARM64 hosts" >&2
+  echo "[online-install] require bare metal with native KVM (/dev/kvm) instead." >&2
+  echo "[online-install] Re-run without CUBE_PVM_ENABLE, or see: https://cubesandbox.com/guide/pvm-deploy.html" >&2
+  exit 3
+fi
+
 # Avoid `ldd --version | head -1` here: under `set -euo pipefail`, `head`
 # can exit early and SIGPIPE `ldd`, causing a silent false failure.
 detect_glibc_version() {
@@ -392,13 +424,131 @@ http_get() {
   fi
 }
 
+# Pick the newest non-draft, non-prerelease release that carries a one-click
+# bundle for the requested architecture, from a /releases list JSON (newest
+# first) piped on stdin. Prints the browser_download_url on stdout; on no
+# match, prints a diagnostic to stderr and exits 1.
+#
+# The JSON travels on stdin rather than argv: the full release list payload
+# can exceed the kernel's per-argument size limit (MAX_ARG_STRLEN, 128 KiB),
+# which a single-release JSON (the previous implementation) only avoided by
+# accident.
+select_github_asset_url() {
+  local arch="$1"
+  python3 -c '
+import json, re, sys
+
+arch = sys.argv[1]
+try:
+    releases = json.load(sys.stdin)
+except ValueError:
+    sys.stderr.write("[online-install] ERROR: GitHub releases response is not valid JSON.\n")
+    sys.exit(2)
+
+version = r"(?:[0-9a-f]+|v[0-9A-Za-z][0-9A-Za-z._-]*)"
+any_re = re.compile(r"^cube-sandbox-one-click-" + version + r"-([A-Za-z0-9]+)\.tar\.gz$")
+
+seen_arches = set()
+scanned = 0
+for release in releases:
+    if release.get("draft") or release.get("prerelease"):
+        continue
+    scanned += 1
+    for asset in release.get("assets", []):
+        m = any_re.match(asset.get("name", ""))
+        if not m:
+            continue
+        if m.group(1) == arch:
+            print(asset.get("browser_download_url", ""))
+            sys.exit(0)
+        seen_arches.add(m.group(1))
+
+if seen_arches:
+    sys.stderr.write("[online-install] The recent CubeSandbox releases publish one-click bundles only for: "
+                     + ", ".join(sorted(seen_arches)) + " (this host needs: " + arch + ").\n")
+else:
+    sys.stderr.write("[online-install] No cube-sandbox-one-click-*.tar.gz asset in the " + str(scanned)
+                     + " recent stable releases scanned (the newest release may be a kernel or\n")
+    sys.stderr.write("[online-install] guest-image release, which carries no one-click bundle).\n")
+sys.exit(1)
+' "${arch}"
+}
+
+# Resolve the bundle URL from the CN mirror latest.json. The mirror is
+# migrating to a per-architecture schema; until it does, a legacy single
+# "url" entry is accepted as follows:
+#   - a basename whose suffix does not name a known arch is the historically
+#     documented shape (version, SHA or date basenames from the amd64-only
+#     era), so it keeps working on amd64 and is refused elsewhere (today it
+#     points at the amd64 bundle, which must not be installed on an aarch64
+#     host);
+#   - a basename that names a known arch (amd64/arm64) is accepted only on
+#     that arch.
+#   new:      {"amd64": {"url": "...-amd64.tar.gz"}, "arm64": {"url": "...-arm64.tar.gz"}}
+#   legacy:   {"url": "...-amd64.tar.gz"}  (or the older "...-<version-or-sha>.tar.gz")
+select_cn_mirror_url() {
+  local arch="$1" latest_json="$2"
+  python3 - "${arch}" "${latest_json}" <<'PY'
+import json, re, sys
+
+arch = sys.argv[1]
+try:
+    data = json.loads(sys.argv[2])
+except ValueError:
+    sys.stderr.write("[online-install] ERROR: the CN mirror latest.json response is not valid JSON"
+                     " (a maintenance page or CDN error page is a common cause).\n")
+    sys.stderr.write("[online-install] Install from GitHub instead (drop MIRROR=cn), or pass the "
+                     + arch + " bundle URL directly with --url=<...>.\n")
+    sys.exit(2)
+
+entry = data.get(arch)
+if isinstance(entry, dict) and entry.get("url"):
+    print(entry["url"])
+    sys.exit(0)
+if isinstance(entry, str) and entry:
+    print(entry)
+    sys.exit(0)
+
+url = data.get("url", "")
+basename = url.rsplit("/", 1)[-1] if url else ""
+suffix_re = re.compile(r"-(amd64|arm64)\.tar\.gz$")
+named = suffix_re.search(basename) if url else None
+if url and ((named and named.group(1) == arch) or (not named and arch == "amd64")):
+    print(url)
+    sys.exit(0)
+
+if url:
+    if named:
+        sys.stderr.write("[online-install] The CN mirror latest.json carries only '" + basename
+                         + "', which is not a " + arch + " bundle.\n")
+    else:
+        sys.stderr.write("[online-install] The CN mirror latest.json carries only the legacy '" + basename
+                         + "' (no arch suffix in the name; the legacy entry predates multi-arch\n")
+        sys.stderr.write("[online-install] bundles and is amd64-only), which cannot be installed on a "
+                         + arch + " host.\n")
+    sys.stderr.write("[online-install] Install from GitHub instead (drop MIRROR=cn), or pass the "
+                     + arch + " bundle URL directly with --url=<...>.\n")
+else:
+    sys.stderr.write("[online-install] latest.json has no usable url entry for architecture '" + arch + "'.\n")
+sys.exit(1)
+PY
+}
+
 # ---------------------------------------------------------------------------
 # Auto-detect download URL if --url / CUBE_SANDBOX_DOWNLOAD_URL was not given.
 #
 # Discovery order:
 #   1. MIRROR=cn   -> https://download.cubesandbox.com/release/latest.json
-#                     (JSON body: {"url": "https://.../cube-sandbox-one-click-<version-or-sha>.tar.gz"})
-#   2. default     -> GitHub API latest release asset
+#                     (JSON body: per-arch entries, or a legacy single
+#                      "url" pointing at one cube-sandbox-one-click-<v>-<arch>.tar.gz)
+#   2. default     -> GitHub API releases list; pick the newest stable release
+#                     that carries a one-click bundle for THIS host architecture
+#
+# Why walk the release list instead of /releases/latest: kernel and
+# guest-image releases are published through the same GitHub releases page,
+# so /releases/latest often points at a release that contains no one-click
+# bundle at all (e.g. kernel-release-20261216-1), which made every
+# non-mirror install fail until the next product release.
 # ---------------------------------------------------------------------------
 if [[ -z "${DOWNLOAD_URL}" ]]; then
   if [[ "${MIRROR}" == "cn" ]]; then
@@ -411,50 +561,24 @@ if [[ -z "${DOWNLOAD_URL}" ]]; then
       exit 1
     }
 
-    DOWNLOAD_URL="$(python3 - "${LATEST_JSON}" <<'PY'
-import json, sys
-
-data = json.loads(sys.argv[1])
-url = data.get("url", "")
-if not url:
-    sys.exit(1)
-print(url)
-PY
-    )" || {
-      echo "[online-install] ERROR: could not parse 'url' from ${CN_MIRROR_LATEST_URL}." >&2
+    DOWNLOAD_URL="$(select_cn_mirror_url "${BUNDLE_ARCH}" "${LATEST_JSON}")" || {
       echo "[online-install] You can specify the URL manually:" >&2
       echo "[online-install]   online-install.sh --url=<download-url> [install.sh options...]" >&2
       exit 1
     }
 
-    echo "[online-install] CN mirror latest asset: ${DOWNLOAD_URL}" >&2
+    echo "[online-install] CN mirror ${BUNDLE_ARCH} asset: ${DOWNLOAD_URL}" >&2
   else
-    echo "[online-install] no --url provided, fetching latest release from github.com/${GITHUB_REPO}..." >&2
+    echo "[online-install] no --url provided, fetching release list from github.com/${GITHUB_REPO}..." >&2
 
-    RELEASE_JSON="$(http_get "${GITHUB_API_BASE}/releases/latest")"
-
-    # Extract the first browser_download_url that matches our tarball pattern.
-    # We use Python (already required by the build scripts) for reliable JSON
-    # parsing without needing jq.
-    DOWNLOAD_URL="$(python3 - "${RELEASE_JSON}" <<'PY'
-import json, sys, re
-
-data = json.loads(sys.argv[1])
-pattern = re.compile(r'^cube-sandbox-one-click-(?:[0-9a-f]+|v[0-9A-Za-z][0-9A-Za-z._-]*)\.tar\.gz$')
-for asset in data.get("assets", []):
-    if pattern.match(asset.get("name", "")):
-        print(asset["browser_download_url"])
-        sys.exit(0)
-sys.exit(1)
-PY
-    )" || {
-      echo "[online-install] ERROR: could not find a cube-sandbox-one-click-<version-or-sha>.tar.gz asset in the latest release." >&2
-      echo "[online-install] You can specify the URL manually:" >&2
+    DOWNLOAD_URL="$(http_get "${GITHUB_API_BASE}/releases?per_page=100" | select_github_asset_url "${BUNDLE_ARCH}")" || {
+      echo "[online-install] You can browse release assets at: https://github.com/${GITHUB_REPO}/releases" >&2
+      echo "[online-install] and install a specific bundle manually:" >&2
       echo "[online-install]   online-install.sh --url=<download-url> [install.sh options...]" >&2
       exit 1
     }
 
-    echo "[online-install] latest release asset: ${DOWNLOAD_URL}" >&2
+    echo "[online-install] latest ${BUNDLE_ARCH} release asset: ${DOWNLOAD_URL}" >&2
   fi
 fi
 
@@ -469,7 +593,15 @@ BUNDLE_DIRNAME="${TARBALL_FILENAME%.tar.gz}"
 
 if [[ "${BUNDLE_DIRNAME}" != cube-sandbox-one-click-* ]]; then
   echo "[online-install] ERROR: unexpected tarball filename '${TARBALL_FILENAME}'." >&2
-  echo "[online-install] Expected: cube-sandbox-one-click-<version-or-sha>.tar.gz" >&2
+  echo "[online-install] Expected: cube-sandbox-one-click-<version-or-sha>-<amd64|arm64>.tar.gz" >&2
+  exit 1
+fi
+
+# A bundle for the wrong architecture downloads fine but fails later inside
+# install.sh with cryptic "exec format" errors -- fail here instead.
+if [[ "${BUNDLE_DIRNAME}" =~ -(amd64|arm64)$ && "${BASH_REMATCH[1]}" != "${BUNDLE_ARCH}" ]]; then
+  echo "[online-install] ERROR: bundle '${TARBALL_FILENAME}' is for ${BASH_REMATCH[1]}, but this host needs the ${BUNDLE_ARCH} bundle." >&2
+  echo "[online-install] Fetch the cube-sandbox-one-click-<version-or-sha>-${BUNDLE_ARCH}.tar.gz asset instead." >&2
   exit 1
 fi
 

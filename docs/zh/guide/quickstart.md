@@ -181,6 +181,10 @@ PVM（Pagetable-based Virtual Machine）是一种**基于页表的嵌套虚拟�
 curl -sL https://cnb.cool/CubeSandbox/CubeSandbox/-/git/raw/master/deploy/one-click/online-install.sh | CUBE_PVM_ENABLE=1 MIRROR=cn bash
 ```
 
+::: tip ARM64（aarch64）主机
+安装脚本会自动检测主机架构并下载对应的发布包（x86_64 → `amd64`，aarch64 → `arm64`）。在 ARM64 主机上请去掉 `CUBE_PVM_ENABLE`，同时去掉 `MIRROR=cn`（国内镜像 `latest.json` 暂未提供 `arm64` 包，脚本会拒绝该条目）：PVM 仅支持 x86_64，ARM64 主机需要自带原生 KVM（`/dev/kvm`）的裸机，详见[裸机部署](./bare-metal-deploy.md)。
+:::
+
 ::: tip 跳过下载前环境检测（Precheck）
 在线安装脚本默认会在下载庞大的发布包前对系统环境（操作系统、内存、KVM 支持、`/data/cubelet` 文件系统为 XFS 等）进行轻量前置检测，以防下载大包后因环境不满足而安装失败。
 如需在特定测试环境跳过该下载前检测，可通过设置环境变量 `ONE_CLICK_SKIP_PRECHECK=1` 或传递参数 `--skip-precheck` 绕过：
