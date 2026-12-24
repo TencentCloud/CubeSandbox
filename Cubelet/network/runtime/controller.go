@@ -20,6 +20,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeNet/cubevs"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/network/runtime/systemnet"
 	cubeletconfig "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telnet"
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 )
 
@@ -318,6 +319,10 @@ func initCubeVS(cfg Config, device *systemnet.HostDevice, cubeDev *systemnet.Cub
 	}
 	if err := cubevs.Init(params); err != nil {
 		return nil, err
+	}
+	telnet.SetProbeSocketMark(cubevs.ActiveProbeMark())
+	if err := telnet.CheckProbeSocketMark(); err != nil {
+		CubeLog.WithContext(context.Background()).Errorf("probe SO_MARK preflight failed; internal probes will not be isolated from idle activity: %v", err)
 	}
 	if err := cubevs.SetSNATIPs([]*cubevs.SNATIP{{
 		Ifindex: snatIfindex,

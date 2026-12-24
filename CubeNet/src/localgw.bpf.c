@@ -14,6 +14,11 @@
 #include "tcp.h"
 #include "tcp_reset.h"
 
+/* Internal Cubelet probe sockets set this mark (see cubevs.h); probes must not
+ * refresh sandbox idle activity. Defined here so only localgw embeds it. */
+const volatile __u32 cube_probe_mark_mask = 0xFFFF0000u;
+const volatile __u32 cube_probe_mark = 0xCE030000u;
+
 /* Update a cube-dev TCP reply before DNAT rewrites the sandbox-assigned
  * destination to mvm_inner_ip.
  *
@@ -127,7 +132,9 @@ int from_envoy(struct __sk_buff *skb)
 	if (!ifindex)
 		return TC_ACT_SHOT;
 	target = *ifindex;
-	if (port.listen_port) {
+	if (port.listen_port &&
+	    !(cube_probe_mark != 0 &&
+	      (skb->mark & cube_probe_mark_mask) == cube_probe_mark)) {
 		port.ifindex = target;
 		meta = bpf_map_lookup_elem(&ifindex_to_mvmmeta, &target);
 		/* The reverse mapping can already describe a re-IP'd TAP. */

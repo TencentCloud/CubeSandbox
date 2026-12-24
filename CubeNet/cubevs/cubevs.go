@@ -304,6 +304,8 @@ const (
 	globalNameCubeL7MarkHTTP       = "cube_l7_mark_http"
 	globalNameCubeL7MarkHTTPS      = "cube_l7_mark_https"
 	globalNameCubeL7MarkMask       = "cube_l7_mark_mask"
+	globalNameCubeProbeMark        = "cube_probe_mark"
+	globalNameCubeProbeMarkMask    = "cube_probe_mark_mask"
 	// for TC.
 	tcFlagDirectAction        = 1
 	tcFilterHandle            = 1
