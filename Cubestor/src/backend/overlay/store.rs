@@ -640,8 +640,8 @@ impl LocalMeta {
 
     /// Fault and dirty every 4 KiB page covering `[off, off + len)` via a
     /// lossless read-modify-write so XFS delayed allocation materializes sparse
-    /// holes or reflink-shared metadata ranges into one contiguous written extent
-    /// without altering any existing metadata bytes.
+    /// metadata ranges into one contiguous written extent without altering any
+    /// existing metadata bytes.
     fn touch_range_in_place(&self, off: usize, len: usize) -> bool {
         if !self.writable || len == 0 {
             return false;
@@ -844,12 +844,10 @@ pub struct Image {
     /// 8 MiB `fallocate` on the first 4 KiB write).
     prealloc_seq_last: Vec<u32>,
     /// Per-chunk consecutive freshly allocated block count in the current
-    /// sequential allocation run.
+    /// sequential allocation run. Also gates lazy metadata-band materialization
+    /// so short-lived or purely random sessions avoid upfront `FIEMAP` +
+    /// 512 KiB metadata `fallocate` bursts.
     prealloc_seq_run: Vec<u32>,
-    /// Total freshly allocated local data blocks in this open session.
-    /// Gates lazy metadata-band materialization so small Resume/Pause sessions
-    /// avoid upfront `FIEMAP` + 512 KiB metadata `fallocate` bursts.
-    session_fresh_blks: u64,
     /// When `true` (scoped to a single `write_aligned_batch`/`copyup_batch`
     /// write lock), `touch_alloc` coalesces `alloc_bitmap` metadata mirroring
     /// into `deferred_alloc_range` instead of issuing per-block `mirror_bytes`.
@@ -1038,11 +1036,13 @@ impl Image {
     /// Adaptive wrapper over `plan_prealloc` used by live write/copyup paths.
     ///
     /// Delays preallocation until at least `PREALLOC_RAMP_START_BYTES`
-    /// (`256 KiB`) of consecutive sequential blocks have been allocated in
-    /// `chunk`, then ramps the window progressively (`1 -> 2 -> 4 MiB ->
-    /// max_window_bytes`). Short-lived / small-write sandboxes therefore pay
-    /// zero `fallocate` and zero close-time `PUNCH_HOLE` overhead while
-    /// sustained sequential writes still converge quickly to the full window.
+    /// (`256 KiB`) of sequential blocks (tolerating small forward gaps up to
+    /// `PREALLOC_SEQ_MAX_GAP_BLOCKS`) have been allocated in `chunk`, then
+    /// steps from `PREALLOC_RAMP_INITIAL_WINDOW_BYTES` (`2 MiB`) straight to
+    /// `max_window_bytes` once the run reaches `2 MiB`. Short-lived /
+    /// small-write sandboxes therefore pay zero `fallocate` and zero
+    /// close-time `PUNCH_HOLE` overhead while sustained sequential writes
+    /// still converge quickly to the full window.
     fn plan_prealloc_for_alloc(
         &mut self,
         chunk: usize,
@@ -1180,6 +1180,11 @@ impl Image {
                     .map(|&(_, _, end)| end)
                     .max()
                     .unwrap_or(0);
+                // Reset sequential ramp tracking so a transient ENOSPC/EDQUOT
+                // backs off for at least another `PREALLOC_RAMP_START_BYTES`
+                // instead of retrying `fallocate` on every 4 KiB allocation.
+                self.prealloc_seq_last[f.chunk] = 0;
+                self.prealloc_seq_run[f.chunk] = 0;
             }
         }
     }
@@ -1943,8 +1948,9 @@ impl Image {
             .min(self.meta_materializable_len);
         let first_band = (in_chunk / self.meta_band_bytes) as usize;
         let last_band = ((end_in_chunk - 1) / self.meta_band_bytes) as usize;
-        let start_blks = (PREALLOC_RAMP_START_BYTES / u64::from(self.block_size)).max(1);
-        let before_ramp = self.session_fresh_blks < start_blks;
+        let start_blks = (PREALLOC_RAMP_START_BYTES / u64::from(self.block_size)).max(1) as u32;
+        let before_ramp = self.prealloc_seq_run.get(chunk).copied().unwrap_or(0) < start_blks
+            && self.prealloc_end.get(chunk).copied().unwrap_or(0) == 0;
         let meta_at = self.chunk_meta_at(chunk);
         let fd = self.local_fd.as_raw_fd();
         let mut all_ready = true;
@@ -2477,7 +2483,6 @@ impl Image {
                         return Err(err);
                     }
                 } else {
-                    self.session_fresh_blks = self.session_fresh_blks.saturating_add(1);
                     self.note_alloc_change(chunk, blk)?;
                 }
                 let (_, _, cursor) = self.alloc_track_mut(for_shared);
@@ -4477,7 +4482,6 @@ impl CubestorState {
             prealloc_end: vec![0; linfo.chunk_count as usize],
             prealloc_seq_last: vec![0; linfo.chunk_count as usize],
             prealloc_seq_run: vec![0; linfo.chunk_count as usize],
-            session_fresh_blks: 0,
             defer_alloc_mirror: false,
             deferred_alloc_range: None,
             prealloc_windows: Vec::new(),
@@ -4709,7 +4713,6 @@ impl CubestorState {
             prealloc_end: vec![0; linfo.chunk_count as usize],
             prealloc_seq_last: vec![0; linfo.chunk_count as usize],
             prealloc_seq_run: vec![0; linfo.chunk_count as usize],
-            session_fresh_blks: 0,
             defer_alloc_mirror: false,
             deferred_alloc_range: None,
             prealloc_windows: Vec::new(),
@@ -8624,8 +8627,8 @@ mod tests {
                 "short write below ramp-up threshold should not preallocate"
             );
         }
-        // Continuing sequentially past 256 KiB (pages 4..64) triggers a 1 MiB
-        // initial fallocate window covering [64..=319] (crossing shared blk 200).
+        // Continuing sequentially past 256 KiB (pages 4..64) triggers a 2 MiB
+        // initial fallocate window covering [64..=575] (crossing shared blk 200).
         session
             .pwrite(&vec![0xAAu8; 60 * 4096], 4 * u64::from(block_size))
             .unwrap();
@@ -9496,10 +9499,20 @@ mod tests {
         let p_gap = img.plan_prealloc_for_alloc(0, blk, max_win).unwrap();
         assert_eq!(p_gap.len, 2 * 1024 * 1024);
 
-        // Before the 256 KiB ramp-up threshold, unmaterialized metadata bands
-        // return `false` so `mirror_bytes` falls back to `pwrite_full` for
-        // ENOSPC/SIGBUS safety instead of faulting unreserved MAP_SHARED pages.
-        img.session_fresh_blks = 0;
+        // Rolling back a failed fallocate resets sequential ramp tracking so
+        // transient ENOSPC/EDQUOT backs off for another 256 KiB instead of
+        // retrying fallocate on every single 4 KiB block.
+        img.rollback_prealloc_windows(&[p_gap]);
+        assert_eq!(img.prealloc_seq_run[0], 0);
+        assert_eq!(img.prealloc_seq_last[0], 0);
+        assert!(img.plan_prealloc_for_alloc(0, blk + 1, max_win).is_none());
+
+        // Before the 256 KiB sequential ramp-up threshold (with no active
+        // prealloc window), unmaterialized metadata bands return `false` so
+        // `mirror_bytes` falls back to `pwrite_full` for ENOSPC/SIGBUS safety
+        // instead of faulting unreserved MAP_SHARED pages.
+        img.prealloc_seq_run[0] = 0;
+        img.prealloc_end[0] = 0;
         let meta_off = img.chunk_meta_at(0);
         assert!(
             !img.maybe_materialize_meta_bands(meta_off, 4),
@@ -9560,7 +9573,18 @@ mod tests {
 
         let info = {
             let f = fs::File::open(&child_path).unwrap();
-            read_header(f.as_raw_fd()).unwrap()
+            let info = read_header(f.as_raw_fd()).unwrap();
+            if !probe_range_extents(
+                f.as_raw_fd(),
+                info.chunk_meta_offset,
+                META_MATERIALIZE_BAND_BYTES,
+            )
+            .has_shared
+            {
+                // Filesystem supports FICLONE but does not report FIEMAP_EXTENT_SHARED.
+                return;
+            }
+            info
         };
         // Write 256 KiB of newly allocated pages (pages 64..128, still inside
         // band 0 of local_map) so `child` crosses the 256 KiB ramp-up threshold

@@ -3847,13 +3847,23 @@ fn local_block_is_hole(local_fd: RawFd, off: u64, block_bytes: u64) -> bool {
     }
 }
 
-/// Read a contiguous `lblk` run `[start_lblk, start_lblk + sub)` from `local_fd`
-/// using extent probing (`next_file_extent`) so punched holes skip `pread` and
-/// non-hole data skips per-block `lseek` checks.
+/// Minimum contiguous `lblk` sub-run length (`16` blocks = `64 KiB` at 4 KiB
+/// blocks) before `read_contiguous_local_lblk_run` probes extents up front via
+/// `next_file_extent` (`SEEK_DATA`/`SEEK_HOLE`). Shorter dense runs read
+/// directly with `pread_full` and only issue `lseek` for all-zero dirty blocks.
+const REMAP_EXTENT_SEEK_MIN_BLOCKS: usize = 16;
+
+/// Read a contiguous `lblk` run `[start_lblk, start_lblk + sub)` from `local_fd`.
 ///
-/// `items` maps each position `j in 0..sub` to `(dst_k, is_dirty)`. When `dst_k`
-/// is contiguous (`direct_dst = Some(first_dst)`), data is read straight into
-/// `io_buf` without touching `local_buf`.
+/// For runs `>= REMAP_EXTENT_SEEK_MIN_BLOCKS`, probes extents up front via
+/// `next_file_extent` so punched holes skip `pread` and non-hole data skips
+/// per-block `lseek` checks. Shorter runs read directly via `pread_full` and
+/// only probe holes on all-zero dirty blocks (zero `lseek` overhead on dense
+/// non-zero data).
+///
+/// `items` maps each position `j in 0..sub` to `(lblk, dst_k, is_dirty)`. When
+/// `dst_k` is contiguous (`direct_dst = Some(first_dst)`), data is read
+/// straight into `io_buf` without touching `local_buf`.
 #[allow(clippy::too_many_arguments)]
 fn read_contiguous_local_lblk_run(
     local_fd: RawFd,
@@ -3904,28 +3914,34 @@ fn read_contiguous_local_lblk_run(
         }
     };
 
+    if sub < REMAP_EXTENT_SEEK_MIN_BLOCKS {
+        read_direct_span(run_off, run_bytes, io_buf);
+        for &(lblk, dst_k, is_dirty) in items {
+            if is_dirty
+                && is_all_zero(&io_buf[dst_k * block_bytes..(dst_k + 1) * block_bytes])
+                && local_block_is_hole(
+                    local_fd,
+                    local_data_begin + u64::from(lblk - 1) * (block_bytes as u64),
+                    block_bytes as u64,
+                )
+            {
+                run_is_hole[dst_k] = true;
+                *any_hole = true;
+            }
+        }
+        return;
+    }
+
     let mut pos = run_off;
     while pos < run_end {
         match next_file_extent(local_fd, pos, run_end) {
-            Ok(None) => break,
             Ok(Some((FileExtentKind::Data, n))) => {
-                if n == 0 {
-                    die_errno(
-                        libc::EIO,
-                        format!("{local_path}: data extent did not advance"),
-                    );
-                }
-                let span_len = n as usize;
-                read_direct_span(pos, span_len, io_buf);
+                debug_assert!(n > 0);
+                read_direct_span(pos, n as usize, io_buf);
                 pos += n;
             }
             Ok(Some((FileExtentKind::Hole, n))) => {
-                if n == 0 {
-                    die_errno(
-                        libc::EIO,
-                        format!("{local_path}: hole extent did not advance"),
-                    );
-                }
+                debug_assert!(n > 0);
                 let hole_start = (pos - run_off) as usize;
                 let hole_end = hole_start + n as usize;
                 let first_j = hole_start / block_bytes;
@@ -3951,6 +3967,7 @@ fn read_contiguous_local_lblk_run(
                 }
                 pos += n;
             }
+            Ok(None) => unreachable!("next_file_extent only returns Ok(None) when pos >= run_end"),
             Err(e) if extent_seek_unsupported(&e) => {
                 read_direct_span(pos, (run_end - pos) as usize, io_buf);
                 break;
@@ -4249,9 +4266,9 @@ fn sync_remap_data(
                 run_is_dirty.clear();
                 for k in 0..run_blocks {
                     let sblk = start_sblk + k as u32;
-                    while dirty_idx < chunk_slice.len() && chunk_slice[dirty_idx].1 < sblk {
-                        dirty_idx += 1;
-                    }
+                    debug_assert!(
+                        dirty_idx >= chunk_slice.len() || chunk_slice[dirty_idx].1 >= sblk
+                    );
                     if dirty_idx < chunk_slice.len() && chunk_slice[dirty_idx].1 == sblk {
                         run_lblks.push(chunk_slice[dirty_idx].2);
                         run_is_dirty.push(true);
@@ -4278,25 +4295,26 @@ fn sync_remap_data(
 
                 // Read local blocks into `io_buf` in ascending `lblk` order so
                 // contiguous `lblk` runs coalesce into large sequential `pread`s
-                // and batch `next_file_extent` hole probing instead of issuing
-                // per-4KiB `lseek` calls.
+                // and batch `next_file_extent` hole probing for runs >= 64 KiB.
                 run_is_hole.clear();
                 run_is_hole.resize(run_blocks, false);
                 let mut any_hole = false;
 
                 if run_blocks == 1 {
-                    let local_off =
-                        local_data_begin + u64::from(run_lblks[0] - 1) * (block_bytes as u64);
-                    if let Err(e) = pread_full(local_fd, &mut io_buf[..block_bytes], local_off) {
-                        die_io(format!("read {local_path}"), e);
-                    }
-                    if run_is_dirty[0]
-                        && is_all_zero(&io_buf[..block_bytes])
-                        && local_block_is_hole(local_fd, local_off, block_bytes as u64)
-                    {
-                        run_is_hole[0] = true;
-                        any_hole = true;
-                    }
+                    let item = [(run_lblks[0], 0usize, run_is_dirty[0])];
+                    read_contiguous_local_lblk_run(
+                        local_fd,
+                        local_path,
+                        local_data_begin,
+                        block_bytes,
+                        run_lblks[0],
+                        &item,
+                        Some(0),
+                        &mut io_buf,
+                        &mut local_buf,
+                        &mut run_is_hole,
+                        &mut any_hole,
+                    );
                 } else {
                     read_plan.clear();
                     let mut already_contiguous = true;
@@ -4307,70 +4325,38 @@ fn sync_remap_data(
                         }
                         read_plan.push((lblk, k, run_is_dirty[k]));
                     }
-                    if already_contiguous {
+                    if !already_contiguous {
+                        read_plan.sort_unstable_by_key(|&(lblk, _, _)| lblk);
+                    }
+                    let mut p = 0usize;
+                    while p < run_blocks {
+                        let start_lblk = read_plan[p].0;
+                        let mut sub = 1usize;
+                        while p + sub < run_blocks
+                            && read_plan[p + sub].0 == start_lblk + sub as u32
+                        {
+                            sub += 1;
+                        }
+                        let slice = &read_plan[p..p + sub];
+                        let first_dst = slice[0].1;
+                        let dst_contiguous = slice
+                            .iter()
+                            .enumerate()
+                            .all(|(j, &(_, dst_k, _))| dst_k == first_dst + j);
                         read_contiguous_local_lblk_run(
                             local_fd,
                             local_path,
                             local_data_begin,
                             block_bytes,
-                            read_plan[0].0,
-                            &read_plan,
-                            Some(0),
+                            start_lblk,
+                            slice,
+                            dst_contiguous.then_some(first_dst),
                             &mut io_buf,
                             &mut local_buf,
                             &mut run_is_hole,
                             &mut any_hole,
                         );
-                    } else {
-                        read_plan.sort_unstable_by_key(|&(lblk, _, _)| lblk);
-                        let mut p = 0usize;
-                        while p < run_blocks {
-                            let start_lblk = read_plan[p].0;
-                            let mut sub = 1usize;
-                            while p + sub < run_blocks
-                                && read_plan[p + sub].0 == start_lblk + sub as u32
-                            {
-                                sub += 1;
-                            }
-                            if sub == 1 {
-                                let (_, dst_k, is_dirty) = read_plan[p];
-                                let local_off = local_data_begin
-                                    + u64::from(start_lblk - 1) * (block_bytes as u64);
-                                let dst_slice =
-                                    &mut io_buf[dst_k * block_bytes..(dst_k + 1) * block_bytes];
-                                if let Err(e) = pread_full(local_fd, dst_slice, local_off) {
-                                    die_io(format!("read {local_path}"), e);
-                                }
-                                if is_dirty
-                                    && is_all_zero(dst_slice)
-                                    && local_block_is_hole(local_fd, local_off, block_bytes as u64)
-                                {
-                                    run_is_hole[dst_k] = true;
-                                    any_hole = true;
-                                }
-                            } else {
-                                let slice = &read_plan[p..p + sub];
-                                let first_dst = slice[0].1;
-                                let dst_contiguous = slice
-                                    .iter()
-                                    .enumerate()
-                                    .all(|(j, &(_, dst_k, _))| dst_k == first_dst + j);
-                                read_contiguous_local_lblk_run(
-                                    local_fd,
-                                    local_path,
-                                    local_data_begin,
-                                    block_bytes,
-                                    start_lblk,
-                                    slice,
-                                    dst_contiguous.then_some(first_dst),
-                                    &mut io_buf,
-                                    &mut local_buf,
-                                    &mut run_is_hole,
-                                    &mut any_hole,
-                                );
-                            }
-                            p += sub;
-                        }
+                        p += sub;
                     }
                 }
 
