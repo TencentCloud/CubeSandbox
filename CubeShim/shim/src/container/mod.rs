@@ -22,7 +22,7 @@ use tokio::sync::mpsc::Sender;
 use tokio::sync::Mutex;
 use ttrpc::context::{self, Context};
 
-use crate::common::utils::{AsyncUtils, CPath};
+use crate::common::utils::{AsyncUtils, CPath, PassfdStdin, PassfdStreams};
 use crate::common::{
     self, CResult, CUBE_BIND_SHARE_GUEST_BASE_DIR, CUBE_BIND_SHARE_TYPE, MOUNT_TYPE_BIND,
     MOUNT_TYPE_RBIND,
@@ -218,6 +218,7 @@ pub struct Container {
     state: Option<ContainerState>,
     tx_containerd: Sender<(String, Box<dyn MessageDyn>)>,
     execs: Arc<Mutex<HashMap<String, Exec>>>,
+    passfd_stdin: PassfdStdin,
     app_snapshot: bool,
     /// Background task forwarding container stdout/stderr to log files.
     /// Template creation: /data/log/template/<id>/stdout|stderr.
@@ -264,6 +265,7 @@ impl Container {
             ctx: context::with_timeout(1000 * 1000 * 1000 * 10),
             state: None,
             execs: Arc::new(Mutex::new(HashMap::new())),
+            passfd_stdin: PassfdStdin::default(),
             tx_containerd,
             app_snapshot,
             log_forward: LogForwardHandle::new(),
@@ -291,6 +293,9 @@ impl Container {
     ) -> CResult<()> {
         self.client = Some(client.clone());
         self.state = Some(ContainerState::new(self.log.clone()));
+        if self.passfd_io_enabled() {
+            self.reconnect_passfd_io().await?;
+        }
         let cli = self.client.as_ref().unwrap().lock().await;
 
         let state = self.state.as_mut().unwrap();
@@ -300,15 +305,20 @@ impl Container {
         let tx_containerd = self.tx_containerd.clone();
 
         state
-            .wait_process(client_wait, cid, real_id, String::new(), tx_containerd)
+            .wait_process(
+                client_wait,
+                cid,
+                real_id,
+                String::new(),
+                tx_containerd,
+                self.passfd_stdin.clone(),
+            )
             .await;
 
-        // Drop the client lock before attempting the async vsock connection.
+        // Drop the client lock before starting log forwarding.
         drop(cli);
 
-        if self.passfd_io_enabled() {
-            self.reconnect_passfd_io().await?;
-        } else {
+        if !self.passfd_io_enabled() {
             // Restart legacy log forwarding after resume. Errors are non-fatal:
             // the container keeps running; we just lose log streaming for this session.
             if let Err(e) = self.start_log_forward().await {
@@ -342,12 +352,14 @@ impl Container {
             self.state.as_ref().unwrap().notify_vm_pause().await;
             self.state = None;
         }
+        self.passfd_stdin.detach();
         self.client = None;
     }
 
     /// unset_client without the wait / log-forwarder teardown (the pause path
     /// has already handled both).
     pub fn clear_client(&mut self) {
+        self.passfd_stdin.detach();
         self.client = None;
     }
 
@@ -628,14 +640,15 @@ impl Container {
     pub async fn create_container(&mut self, trace: &Trace) -> CResult<()> {
         let mut stat = self.new_stat(stat_defer::CALLEE_ACT_CREATE_CONTAINER.to_string());
 
-        let (stdin_port, stdout_port, stderr_port) = if self.passfd_io_enabled() {
-            let (i, o, e) = crate::common::utils::AsyncUtils::setup_passfd_streams(
+        let passfd = if self.passfd_io_enabled() {
+            let passfd = AsyncUtils::setup_passfd_streams(
                 &self.sandbox_id,
                 &self.info.stdin,
                 &self.info.stdout,
                 &self.info.stderr,
             )
             .await?;
+            let (i, o, e) = passfd.ports;
             infof!(
                 self.log,
                 "passfd streams ready for create, id:{}, stdin_port:{}, stdout_port:{}, stderr_port:{}",
@@ -644,10 +657,11 @@ impl Container {
                 o,
                 e
             );
-            (i, o, e)
+            passfd
         } else {
-            (0, 0, 0)
+            PassfdStreams::default()
         };
+        let (stdin_port, stdout_port, stderr_port) = passfd.ports;
 
         let req = agent::CreateContainerRequest {
             container_id: self.id.clone(),
@@ -671,19 +685,28 @@ impl Container {
             .await
             .map_err(|e: ttrpc::Error| format!("create container failed:{}", e))?;
 
+        if let Some(writer) = passfd.stdin_writer {
+            self.passfd_stdin.attach(writer);
+        }
         self.state = Some(ContainerState::new(self.log.clone()));
         stat.set_ok();
         Ok(())
     }
 
     async fn reconnect_passfd_io(&mut self) -> CResult<()> {
-        let (stdin_port, stdout_port, stderr_port) = AsyncUtils::setup_passfd_streams(
+        let stdin = if self.passfd_stdin.is_closed() {
+            ""
+        } else {
+            self.info.stdin.as_str()
+        };
+        let passfd = AsyncUtils::setup_passfd_streams(
             &self.sandbox_id,
-            &self.info.stdin,
+            stdin,
             &self.info.stdout,
             &self.info.stderr,
         )
         .await?;
+        let (stdin_port, stdout_port, stderr_port) = passfd.ports;
 
         if stdin_port == 0 && stdout_port == 0 && stderr_port == 0 {
             return Ok(());
@@ -712,6 +735,9 @@ impl Container {
             .await
             .map_err(|e| format!("reconnect container io failed:{}", e))?;
 
+        if let Some(writer) = passfd.stdin_writer {
+            self.passfd_stdin.attach(writer);
+        }
         Ok(())
     }
 
@@ -744,7 +770,14 @@ impl Container {
             let real_id = self.real_id.clone();
             let tx_containerd = self.tx_containerd.clone();
             state
-                .wait_process(client_wait, cid, real_id, String::new(), tx_containerd)
+                .wait_process(
+                    client_wait,
+                    cid,
+                    real_id,
+                    String::new(),
+                    tx_containerd,
+                    self.passfd_stdin.clone(),
+                )
                 .await;
         }
 
@@ -888,12 +921,41 @@ impl Container {
     }
 
     pub async fn close_io(&self, exec_id: &String) -> Result<()> {
-        let req = agent::CloseStdinRequest {
-            container_id: self.id.clone(),
-            exec_id: exec_id.clone(),
-            ..Default::default()
+        let passfd_stdin = if exec_id.is_empty() {
+            (self.passfd_io_enabled() && !self.info.stdin.is_empty())
+                .then(|| (self.passfd_stdin.clone(), self.info.terminal))
+        } else {
+            let execs = self.execs.lock().await;
+            execs.get(exec_id).and_then(|exec| {
+                (self.exec_passfd_io_enabled(exec.tty.terminal) && !exec.tty.stdin.is_empty())
+                    .then(|| (exec.passfd_stdin.clone(), exec.tty.terminal))
+            })
+        };
+        let drain = match passfd_stdin {
+            Some((stdin, terminal)) => {
+                if !stdin.close() {
+                    return Ok(());
+                }
+                !terminal
+            }
+            None => false,
         };
         let client = self.client.as_ref().unwrap().lock().await;
+        self.close_agent_stdin(&client, exec_id, drain).await
+    }
+
+    async fn close_agent_stdin(
+        &self,
+        client: &agent_ttrpc::AgentServiceClient,
+        exec_id: &str,
+        drain_passfd_stdin: bool,
+    ) -> Result<()> {
+        let req = agent::CloseStdinRequest {
+            container_id: self.id.clone(),
+            exec_id: exec_id.to_string(),
+            drain_passfd_stdin,
+            ..Default::default()
+        };
 
         if let Err(err) = client.close_stdin(self.ctx.clone(), &req).await {
             let err_msg = err.to_string();
@@ -1158,6 +1220,7 @@ impl Container {
             tty,
             proc,
             state: Some(ContainerState::new(self.log.clone())),
+            passfd_stdin: PassfdStdin::default(),
         };
         execs.insert(exec.id.clone(), exec);
         Ok(())
@@ -1220,8 +1283,8 @@ impl Container {
         }
 
         let exec_passfd = self.exec_passfd_io_enabled(exec.tty.terminal);
-        let (stdin_port, stdout_port, stderr_port) = if exec_passfd {
-            let (i, o, e) = crate::common::utils::AsyncUtils::setup_passfd_streams(
+        let passfd = if exec_passfd {
+            let passfd = AsyncUtils::setup_passfd_streams(
                 &self.sandbox_id,
                 &exec.tty.stdin,
                 &exec.tty.stdout,
@@ -1229,6 +1292,7 @@ impl Container {
             )
             .await
             .map_err(Error::Other)?;
+            let (i, o, e) = passfd.ports;
             infof!(
                 self.log,
                 "passfd streams ready for exec, id:{}, execid:{}, stdin_port:{}, stdout_port:{}, stderr_port:{}",
@@ -1238,10 +1302,11 @@ impl Container {
                 o,
                 e
             );
-            (i, o, e)
+            passfd
         } else {
-            (0, 0, 0)
+            PassfdStreams::default()
         };
+        let (stdin_port, stdout_port, stderr_port) = passfd.ports;
 
         let mut req = agent::ExecProcessRequest {
             container_id: self.id.clone(),
@@ -1268,6 +1333,23 @@ impl Container {
             .exec_process(self.ctx.clone(), &req)
             .await
             .map_err(|e| Error::Other(format!("start execid:{} failed:{}", exec_id, e)))?;
+        if let Some(writer) = passfd.stdin_writer {
+            if exec.passfd_stdin.attach(writer) {
+                if let Err(err) = self
+                    .close_agent_stdin(&client, exec_id, !exec.tty.terminal)
+                    .await
+                {
+                    // Start already succeeded. Preserve the normal wait and
+                    // cleanup path even if replaying a deferred CloseIO fails.
+                    warnf!(
+                        self.log,
+                        "deferred CloseIO failed, execid:{}: {}",
+                        exec_id,
+                        err
+                    );
+                }
+            }
+        }
         if let Some((height, width)) = {
             let execs = self.execs.lock().await;
             execs
@@ -1295,7 +1377,14 @@ impl Container {
         let tx_containerd = self.tx_containerd.clone();
 
         state
-            .wait_process(client_wait, cid, real_id, exec_id, tx_containerd)
+            .wait_process(
+                client_wait,
+                cid,
+                real_id,
+                exec_id,
+                tx_containerd,
+                exec.passfd_stdin.clone(),
+            )
             .await;
 
         if !exec_passfd {
@@ -1434,6 +1523,7 @@ mod pb_spec_tests {
             state: None,
             tx_containerd,
             execs: Arc::new(Mutex::new(HashMap::new())),
+            passfd_stdin: PassfdStdin::default(),
             app_snapshot: false,
             log_forward: LogForwardHandle::new(),
         }
