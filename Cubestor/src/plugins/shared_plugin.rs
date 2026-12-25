@@ -23,6 +23,7 @@ use std::os::raw::{c_char, c_int, c_void};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use crate::backend::overlay::format::{valid_export_name, valid_storage_name};
 use crate::backend::overlay::shared::{SharedCapabilities, SharedStore, SharedVolume};
 use crate::core::{Error, Result};
 
@@ -75,6 +76,16 @@ struct CloneV1 {
 
 type CloneExportFn = unsafe extern "C" fn(*mut *const CloneV1) -> c_int;
 
+type RenameFn = unsafe extern "C" fn(*const c_char, *const c_char, *mut c_char, usize) -> c_int;
+
+#[repr(C)]
+struct RenameV1 {
+    abi_version: u32,
+    rename_volume_noreplace: Option<RenameFn>,
+}
+
+type RenameExportFn = unsafe extern "C" fn(*mut *const RenameV1) -> c_int;
+
 static LOADED: Mutex<Option<String>> = Mutex::new(None);
 
 struct PluginStore {
@@ -87,6 +98,7 @@ struct PluginLifetime {
     vtable: *const PluginV1,
     control: *const ControlV1,
     clone: *const CloneV1,
+    rename: Option<RenameFn>,
 }
 
 struct PluginVolume {
@@ -218,12 +230,20 @@ unsafe fn load_vtable(library: *mut c_void, config: &str) -> Result<PluginStore>
             return Err(err);
         }
     };
+    let rename = match load_rename(library) {
+        Ok(rename) => rename,
+        Err(err) => {
+            (*vtable).shutdown.unwrap()();
+            return Err(err);
+        }
+    };
     Ok(PluginStore {
         lifetime: Arc::new(PluginLifetime {
             library,
             vtable,
             control,
             clone,
+            rename,
         }),
         caps,
     })
@@ -299,6 +319,35 @@ unsafe fn load_clone(library: *mut c_void) -> Result<*const CloneV1> {
     Ok(vtable)
 }
 
+/// # Safety
+/// `library` must be a live `dlopen` handle and remain loaded while the function is used.
+unsafe fn load_rename(library: *mut c_void) -> Result<Option<RenameFn>> {
+    libc::dlerror();
+    let export = libc::dlsym(library, c"cubestor_shared_plugin_rename_v1".as_ptr());
+    if !dl_error_clear() || export.is_null() {
+        return Ok(None);
+    }
+    let export: RenameExportFn = std::mem::transmute(export);
+    let mut vtable: *const RenameV1 = std::ptr::null();
+    let rc = export(&mut vtable);
+    if rc != 0 || vtable.is_null() {
+        return Err(Error::new(
+            if rc == 0 { libc::EINVAL } else { rc },
+            "shared plugin did not return a rename vtable",
+        ));
+    }
+    if (*vtable).abi_version != 1 {
+        return Err(Error::einval(format!(
+            "shared plugin rename abi {} is not supported",
+            (*vtable).abi_version
+        )));
+    }
+    let rename = (*vtable)
+        .rename_volume_noreplace
+        .ok_or_else(|| Error::einval("shared plugin rename vtable is incomplete"))?;
+    Ok(Some(rename))
+}
+
 fn dl_error_clear() -> bool {
     // SAFETY: `dlerror` returns a thread-local C string pointer or NULL.
     unsafe { libc::dlerror().is_null() }
@@ -325,6 +374,14 @@ fn plugin_message(buf: &[u8], context: &str) -> String {
     }
 }
 
+fn rename_component(name: &str) -> Result<CString> {
+    // Unlike exports, either storage name may be an internal import stage.
+    if !valid_storage_name(name) {
+        return Err(Error::einval("invalid shared volume name"));
+    }
+    CString::new(name).map_err(|_| Error::einval("invalid shared volume name"))
+}
+
 /// # Safety
 /// `name` must be a valid NUL-terminated C string when non-null, and
 /// `user_data` must be a valid `*mut Vec<String>` passed by `PluginStore::list_volumes`.
@@ -335,7 +392,7 @@ unsafe extern "C" fn collect_volume_name(name: *const c_char, user_data: *mut c_
     let Ok(name) = CStr::from_ptr(name).to_str() else {
         return 0;
     };
-    if !crate::backend::overlay::format::valid_export_name(name) {
+    if !valid_export_name(name) {
         return 0;
     }
     let names = &mut *(user_data as *mut Vec<String>);
@@ -475,6 +532,37 @@ impl SharedStore for PluginStore {
             return Err(Error::new(
                 rc,
                 plugin_message(&err, &format!("clone shared {src} -> {dst}")),
+            ));
+        }
+        Ok(())
+    }
+
+    fn supports_rename_noreplace(&self) -> bool {
+        self.lifetime.rename.is_some()
+    }
+
+    fn rename_volume_noreplace(&self, src: &str, dst: &str) -> Result<()> {
+        let rename = self
+            .lifetime
+            .rename
+            .ok_or_else(|| Error::enotsup("shared plugin cannot atomically rename volumes"))?;
+        let c_src = rename_component(src)?;
+        let c_dst = rename_component(dst)?;
+        let mut err = [0u8; 256];
+        // SAFETY: `self.lifetime` keeps the validated function mapped; both
+        // names and the writable error buffer are valid until the call returns.
+        let rc = unsafe {
+            rename(
+                c_src.as_ptr(),
+                c_dst.as_ptr(),
+                err.as_mut_ptr() as *mut c_char,
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(Error::new(
+                rc,
+                plugin_message(&err, &format!("rename shared {src} -> {dst}")),
             ));
         }
         Ok(())
@@ -622,11 +710,17 @@ mod tests {
     static TEST_LOCK: TestMutex<()> = TestMutex::new(());
 
     fn plugin_library() -> std::path::PathBuf {
+        build_plugin_library(false)
+    }
+
+    fn build_plugin_library(legacy: bool) -> std::path::PathBuf {
+        use std::io::Write;
+
         let target = std::env::var_os("CARGO_TARGET_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
         let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".to_string());
-        let deps = target.join(profile).join("deps");
+        let deps = target.join(profile).join("deps").canonicalize().unwrap();
         let libc_rlib = fs::read_dir(&deps)
             .unwrap_or_else(|error| panic!("read {}: {error}", deps.display()))
             .filter_map(|entry| entry.ok())
@@ -644,10 +738,15 @@ mod tests {
                     .unwrap_or(std::time::UNIX_EPOCH)
             })
             .unwrap_or_else(|| panic!("libc rlib not found in {}", deps.display()));
-        let output = deps.join("libcubestor_shared_fs_so.so");
+        let output = deps.join(if legacy {
+            "libcubestor_shared_fs_so_legacy.so"
+        } else {
+            "libcubestor_shared_fs_so.so"
+        });
         let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("plugins/shared-fs-so/src/lib.rs");
-        let status = std::process::Command::new("rustc")
+        let mut rustc = std::process::Command::new("rustc");
+        rustc
             .arg("--edition=2021")
             .arg("--crate-name=cubestor_shared_fs_so")
             .arg("--crate-type=cdylib")
@@ -655,13 +754,90 @@ mod tests {
             .arg("opt-level=0")
             .arg("--extern")
             .arg(format!("libc={}", libc_rlib.display()))
-            .arg(&source)
             .arg("-o")
-            .arg(&output)
-            .status()
-            .expect("run rustc for the shared storage plugin");
+            .arg(&output);
+        let status = if legacy {
+            // Build a real SO without the optional symbol or stage filtering,
+            // leaving the reference plugin's production build unchanged.
+            let code = fs::read_to_string(&source)
+                .unwrap()
+                .replace("cubestor_shared_plugin_rename_v1", "unused_rename_v1")
+                .replace(".import.", ".unused.");
+            let mut child = rustc
+                .current_dir(source.parent().unwrap())
+                .arg("-")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(code.as_bytes())
+                .unwrap();
+            child.wait().unwrap()
+        } else {
+            rustc
+                .arg(&source)
+                .status()
+                .expect("run rustc for the shared storage plugin")
+        };
         assert!(status.success(), "shared storage plugin failed to build");
         output
+    }
+
+    #[test]
+    fn rename_noreplace_publishes_stages_and_preserves_existing_targets() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let library = plugin_library();
+        let dir = make_fixture("rename");
+        let store = load_shared_plugin(&library, &dir.to_string_lossy()).unwrap();
+        assert!(store.supports_rename_noreplace());
+        let stage = ".import.stage";
+        let volume = store.create_volume(stage, 4).unwrap();
+        volume.write_at(0, b"data").unwrap();
+        drop(volume);
+        assert!(!store.list_volumes().unwrap().iter().any(|n| n == stage));
+        for invalid in ["", ".", "..", "a/b", "a\0b", &"x".repeat(256)] {
+            for (src, dst) in [(invalid, "published"), (stage, invalid)] {
+                let err = store.rename_volume_noreplace(src, dst).unwrap_err();
+                assert_eq!(err.errno, libc::EINVAL);
+            }
+        }
+        let before = fs::read(dir.join("vol")).unwrap();
+        let err = store.rename_volume_noreplace(stage, "vol").unwrap_err();
+        assert_eq!(err.errno, libc::EEXIST);
+        assert_eq!(fs::read(dir.join("vol")).unwrap(), before);
+        assert_eq!(fs::read(dir.join(stage)).unwrap(), b"data");
+        store.rename_volume_noreplace(stage, "published").unwrap();
+        assert!(!dir.join(stage).exists());
+        assert_eq!(fs::read(dir.join("published")).unwrap(), b"data");
+        store.rename_volume_noreplace("published", stage).unwrap();
+        assert!(store.remove_volume(stage).unwrap());
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_plugin_without_rename_still_loads_and_hides_stages() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let library = build_plugin_library(true);
+        let dir = make_fixture("legacy");
+        let store = load_shared_plugin(&library, &dir.to_string_lossy()).unwrap();
+        assert!(!store.supports_rename_noreplace());
+        let stage = ".import.stage";
+        drop(store.create_volume(stage, 4).unwrap());
+        let names = store.list_volumes().unwrap();
+        assert!(names.iter().any(|n| n == "vol"));
+        assert!(!names.iter().any(|n| n == stage));
+        let err = store
+            .rename_volume_noreplace(stage, "published")
+            .unwrap_err();
+        assert_eq!(err.errno, libc::ENOTSUP);
+        assert!(!dir.join("published").exists());
+        assert!(store.remove_volume(stage).unwrap());
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

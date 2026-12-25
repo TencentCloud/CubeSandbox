@@ -48,7 +48,7 @@ use cubestor::backend::overlay::format::{
     CUBESTOR_L_F_RECLAIMABLE, CUBESTOR_L_INCOMPAT_BLOCK_REMAP, CUBESTOR_MAGIC,
     CUBESTOR_MAX_BLOCK_SIZE, CUBESTOR_MIN_BLOCK_SIZE, CUBESTOR_OFF_CACHE_POLICY,
     CUBESTOR_OFF_LAST_SYNC_TIME, CUBESTOR_OFF_MAGIC, CUBESTOR_OFF_PRIORITY, CUBESTOR_SYNC_SYNCED,
-    CUBESTOR_SYNC_UNSYNCED, CUBESTOR_ZERO,
+    CUBESTOR_SYNC_UNSYNCED, CUBESTOR_ZERO, IMPORT_PREFIX,
 };
 use cubestor::backend::overlay::shared::{
     read_volume_header, volume_read, volume_write, DirectoryShared, SharedStore, SharedVolume,
@@ -2291,11 +2291,97 @@ fn mark_alloc_loaded(info: &mut CubestorHeader) {
         (alloc_page_count(info.nentries, info.block_size) as u32).saturating_mul(info.chunk_count);
 }
 
+fn import_temp_name(uuid: [u8; 16], node_id: &str) -> cubestor::Result<String> {
+    let tmp = format!(
+        "{IMPORT_PREFIX}{:032x}.{node_id}",
+        u128::from_be_bytes(uuid)
+    );
+    if node_id.is_empty()
+        || matches!(node_id, "." | "..")
+        || !node_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        || tmp.len() > 255
+    {
+        return Err(Error::einval(
+            "invalid --node-id: expected 1-214 ASCII letters, digits, '.', '_' or '-'",
+        ));
+    }
+    Ok(tmp)
+}
+
 struct ImportTarget<'a> {
     store: &'a dyn SharedStore,
-    volume: Box<dyn SharedVolume>,
     path: String,
-    write_local: bool,
+    // Only a primary destination conflict means the requested volume exists.
+    // A local cache collision must not tell Cubelet to reuse a shared image.
+    secondary: bool,
+}
+
+impl ImportTarget<'_> {
+    fn conflict(&self) -> Error {
+        Error::eexist(format!("{} already exists", self.path)).with_code(if self.secondary {
+            ErrorCode::AlreadyExists
+        } else {
+            ErrorCode::VolumeAlreadyExists
+        })
+    }
+
+    fn preflight(&self, name: &str) -> cubestor::Result<()> {
+        if !self.store.supports_rename_noreplace() {
+            return Err(Error::enotsup(format!(
+                "{}: import requires atomic no-replace rename",
+                self.path
+            )));
+        }
+        // This is only a fast path. The atomic rename arbitrates concurrent imports.
+        match self.store.open_volume(name, false) {
+            Ok(_) => Err(self.conflict()),
+            Err(e) if e.errno == libc::ENOENT => Ok(()),
+            Err(e) => Err(context(e, format!("lookup {}", self.path))),
+        }
+    }
+}
+
+struct StagedImport<'a> {
+    target: &'a ImportTarget<'a>,
+    volume: Box<dyn SharedVolume>,
+    temporary: Option<&'a str>,
+}
+
+impl StagedImport<'_> {
+    fn publish(&mut self, name: &str) -> cubestor::Result<()> {
+        let target = self.target;
+        let tmp = self.temporary.expect("import published only once");
+        target
+            .store
+            .rename_volume_noreplace(tmp, name)
+            .map_err(|e| {
+                if e.errno == libc::EEXIST {
+                    target.conflict()
+                } else {
+                    context(e, format!("publish {}", target.path))
+                }
+            })?;
+        // The rename is irreversible, even if fsync or the next target fails.
+        self.temporary = None;
+        target
+            .store
+            .sync_namespace()
+            .map_err(|e| context(e, format!("fsync {}", target.path)))
+    }
+}
+
+impl Drop for StagedImport<'_> {
+    fn drop(&mut self) {
+        // On an ambiguous RPC failure the rename may already have committed.
+        // Never remove the final name, only our own exclusively created stage.
+        if let Some(tmp) = self.temporary {
+            if let Ok(true) = self.target.store.remove_volume(tmp) {
+                let _ = self.target.store.sync_namespace();
+            }
+        }
+    }
 }
 
 fn write_imported_images(
@@ -2303,6 +2389,7 @@ fn write_imported_images(
     local_dir: Option<&str>,
     overlay: bool,
     name: &str,
+    tmp: &str,
     info: &CubestorHeader,
     source: &ImageSource,
 ) -> cubestor::Result<u64> {
@@ -2317,93 +2404,84 @@ fn write_imported_images(
     let local = local_dir
         .map(|dir| DirectoryShared::open(Path::new(dir)))
         .transpose()?;
-    let mut targets = vec![(first, shared_label(shared), !overlay)];
-    if let (Some(store), Some(dir)) = (&local, local_dir) {
-        targets.push((store, dir, true));
-    }
+    let primary = ImportTarget {
+        store: first,
+        path: path_join_str(shared_label(shared), name),
+        secondary: false,
+    };
+    let secondary = local
+        .as_ref()
+        .zip(local_dir)
+        .map(|(store, dir)| ImportTarget {
+            store,
+            path: path_join_str(dir, name),
+            secondary: true,
+        });
 
-    // Reserve shared first so concurrent importers cannot acquire each other's
-    // local file. Only successfully created volumes belong to this rollback.
-    let mut created = Vec::new();
-    let result = (|| {
-        for (store, dir, write_local) in targets {
-            let path = path_join_str(dir, name);
-            let volume = store
-                .create_volume(name, image_len(info))
-                .map_err(|e| store_error(&path, e))?;
-            let lock = volume.lock_exclusive(false);
-            created.push(ImportTarget {
-                store,
-                volume,
-                path,
-                write_local,
-            });
-            match lock {
-                Ok(true) => {}
-                // Older plugins support exclusive creation but not advisory locks.
-                Err(e)
-                    if !write_local
-                        && matches!(shared, SharedEnd::Store(..))
-                        && e.raw_os_error() == Some(libc::ENOTSUP) => {}
-                Ok(false) => return Err(Error::ebusy(format!("flock {dir}/{name}"))),
-                Err(e) => return Err(context(e, format!("flock {dir}/{name}"))),
+    // Check in reverse publication order, but report shared conflicts first.
+    // A peer that already published its local copy also published shared.
+    let local_check = secondary.as_ref().map_or(Ok(()), |t| t.preflight(name));
+    primary.preflight(name)?;
+    local_check?;
+    let mut staged = Vec::new();
+    for target in std::iter::once(&primary).chain(&secondary) {
+        let volume = target
+            .store
+            .create_volume(tmp, image_len(info))
+            .map_err(|e| context(e, format!("stage {} as {tmp}", target.path)))?;
+        staged.push(StagedImport {
+            target,
+            volume,
+            temporary: Some(tmp),
+        });
+    }
+    crash_at("import-after-create");
+    let filled = populate_cubestor_image(
+        info,
+        |offset, buf| source.read_at(offset, buf),
+        |offset, buf| {
+            for stage in &staged {
+                stage
+                    .volume
+                    .write_at(offset, buf)
+                    .map_err(|e| context(e, format!("write {}", stage.target.path)))?;
             }
-        }
-        let filled = populate_cubestor_image(
-            info,
-            |offset, buf| source.read_at(offset, buf),
-            |offset, buf| {
-                for target in &created {
-                    target
-                        .volume
-                        .write_at(offset, buf)
-                        .map_err(|e| context(e, format!("write {}", target.path)))?;
-                }
-                Ok(())
-            },
-        )?;
-        for target in &created {
-            target
+            Ok(())
+        },
+    )?;
+    for stage in &staged {
+        let path = &stage.target.path;
+        let sync = || {
+            stage
                 .volume
                 .sync_data()
-                .map_err(|e| context(e, format!("fdatasync {}", target.path)))?;
-        }
-        for target in &created {
-            let mut header = info.clone();
-            if target.write_local {
-                mark_alloc_loaded(&mut header);
-                if overlay {
-                    header.local_flags |= CUBESTOR_L_F_RECLAIMABLE | CUBESTOR_L_F_READONLY;
-                }
+                .map_err(|e| context(e, format!("fdatasync {path}")))
+        };
+        sync()?;
+        let mut header = info.clone();
+        let write_local = !overlay || stage.target.secondary;
+        if write_local {
+            mark_alloc_loaded(&mut header);
+            if overlay {
+                header.local_flags |= CUBESTOR_L_F_RECLAIMABLE | CUBESTOR_L_F_READONLY;
             }
-            write_volume_headers(
-                target.volume.as_ref(),
-                &header,
-                &target.path,
-                target.write_local,
-            )?;
-            target
-                .volume
-                .sync_data()
-                .map_err(|e| context(e, format!("fdatasync {}", target.path)))?;
-            target
-                .store
-                .sync_namespace()
-                .map_err(|e| context(e, format!("fsync {}", target.path)))?;
         }
-        Ok(filled)
-    })();
-    if result.is_err() {
-        for target in created.into_iter().rev() {
-            let _ = target.store.remove_volume(name);
-            let _ = target.store.sync_namespace();
+        write_volume_headers(stage.volume.as_ref(), &header, path, write_local)?;
+        sync()?;
+    }
+    crash_at("import-before-publish");
+    for stage in &mut staged {
+        stage.publish(name)?;
+        if overlay && !stage.target.secondary {
+            crash_at("import-after-shared");
         }
     }
-    result
+    Ok(filled)
 }
 
 fn cmd_import(args: &[String], overlay: bool) {
     let mut file: Option<&str> = None;
+    let mut node_id = "unknown";
     let mut dir: Option<&str> = None;
     let mut local_dir: Option<&str> = None;
     let mut name: Option<&str> = None;
@@ -2417,6 +2495,7 @@ fn cmd_import(args: &[String], overlay: bool) {
     while i < args.len() {
         match args[i].as_str() {
             "--file" => file = Some(need(args, &mut i)),
+            "--node-id" => node_id = need(args, &mut i),
             "--dir" => dir = Some(need(args, &mut i)),
             "--shared-dir" if overlay => dir = Some(need(args, &mut i)),
             "--local-dir" => local_dir = Some(need(args, &mut i)),
@@ -2463,6 +2542,8 @@ fn cmd_import(args: &[String], overlay: bool) {
     }
     let shared_name = shared_label(&shared).to_string();
 
+    let uuid = new_volume_uuid().unwrap_or_else(|e| die_io("uuid", e));
+    let tmp = import_temp_name(uuid, node_id).unwrap_or_else(|e| die_error(e));
     let source = open_import_source(file);
     let block_size = block_size_arg.unwrap_or_else(|| source.default_block_size());
     cache
@@ -2488,7 +2569,7 @@ fn cmd_import(args: &[String], overlay: bool) {
         Ok(h) => h,
         Err(e) => die_error(context(e, "size")),
     };
-    info.uuid = new_volume_uuid().unwrap_or_else(|e| die_io("uuid", e));
+    info.uuid = uuid;
     // Import publishes a complete image immediately, so its shared copy must
     // carry the priority that a later prepare should recover.
     info.priority = priority;
@@ -2501,7 +2582,7 @@ fn cmd_import(args: &[String], overlay: bool) {
     // An import is a new volume even for a FULL Cubestor source.
     cache.resolve(&info).initialize_volume(&mut info);
 
-    let blocks = write_imported_images(&shared, local_dir, overlay, name, &info, &source)
+    let blocks = write_imported_images(&shared, local_dir, overlay, name, &tmp, &info, &source)
         .unwrap_or_else(|e| die_error(e));
     if let Some(local) = local_dir {
         say!(
@@ -8124,6 +8205,8 @@ fn prepare_store_export(
     cache: LocalCacheOptions,
     extra_local_flags: u64,
 ) {
+    // Attach also enters here without going through cmd_prepare.
+    check_valid_name(name);
     if advise_ready_local(local_dir, name, cache, extra_local_flags) {
         match store.open_volume(name, false) {
             Ok(_) => {}
@@ -8210,6 +8293,9 @@ fn cmd_prepare(args: &[String], overlay: bool) {
     };
     if names.is_empty() {
         die("prepare needs --local-dir, --shared-dir, and --name");
+    }
+    for &name in &names {
+        check_valid_name(name);
     }
     if (extra_local_flags & CUBESTOR_L_F_RECLAIMABLE) != 0
         && (extra_local_flags & CUBESTOR_L_F_READONLY) == 0
@@ -10985,7 +11071,7 @@ positions remain unchanged; growth beyond the current capacity appends chunks.
 ";
 
 const IMPORT_HELP: &str = "\
-Usage: cubestorcli import --file FILE --name NAME
+Usage: cubestorcli import --file FILE --name NAME [--node-id ID]
 
 Import a raw file or a complete Cubestor volume as a new volume. Cubestor
 sources are detected by magic and must have the FULL flag set. Cache options
@@ -10994,6 +11080,8 @@ creates a local image if a local directory is supplied or configured.
 
   --file FILE           Source raw file or Cubestor volume.
   --name NAME           Volume name.
+  --node-id ID          Temporary file suffix only (default unknown; 1-214 bytes,
+                        ASCII letters, digits, dots, underscores and hyphens).
   --dir DIR             Shared directory, or the local-backend directory.
   --local-dir DIR       Overlay local directory.
   --priority N          Priority stored in the image. Default 0.
@@ -13769,6 +13857,140 @@ end
         }
         fn try_lock(&self) -> io::Result<bool> {
             Ok(true)
+        }
+    }
+
+    #[test]
+    fn import_never_rolls_back_a_published_name() {
+        use cubestor::backend::overlay::shared::SharedCapabilities;
+
+        #[derive(Debug, PartialEq, Clone, Copy)]
+        enum Fault {
+            Legacy,
+            StageCollision,
+            UnsupportedFs,
+            LostReply,
+            NamespaceSync,
+            LocalCollision,
+        }
+        struct Store {
+            shared: DirectoryShared,
+            local: PathBuf,
+            fault: Fault,
+        }
+        impl SharedStore for Store {
+            fn capabilities(&self) -> SharedCapabilities {
+                self.shared.capabilities()
+            }
+            fn supports_rename_noreplace(&self) -> bool {
+                self.fault != Fault::Legacy
+            }
+            fn list_volumes(&self) -> cubestor::Result<Vec<String>> {
+                unreachable!()
+            }
+            fn open_volume(
+                &self,
+                name: &str,
+                writable: bool,
+            ) -> cubestor::Result<Box<dyn SharedVolume>> {
+                self.shared.open_volume(name, writable)
+            }
+            fn create_volume(
+                &self,
+                name: &str,
+                len: u64,
+            ) -> cubestor::Result<Box<dyn SharedVolume>> {
+                assert_ne!(self.fault, Fault::Legacy);
+                assert!(name.starts_with(IMPORT_PREFIX));
+                self.shared.create_volume(name, len)
+            }
+            fn remove_volume(&self, name: &str) -> cubestor::Result<bool> {
+                assert!(name.starts_with(IMPORT_PREFIX));
+                self.shared.remove_volume(name)
+            }
+            fn rename_volume_noreplace(&self, src: &str, dst: &str) -> cubestor::Result<()> {
+                if self.fault == Fault::UnsupportedFs {
+                    return Err(Error::enotsup("no atomic rename"));
+                }
+                self.shared.rename_volume_noreplace(src, dst)?;
+                if self.fault == Fault::LostReply {
+                    return Err(Error::new(libc::ETIMEDOUT, "response lost"));
+                }
+                if self.fault == Fault::LocalCollision {
+                    fs::write(self.local.join(dst), b"peer")?;
+                }
+                Ok(())
+            }
+            fn sync_namespace(&self) -> cubestor::Result<()> {
+                if self.fault == Fault::NamespaceSync {
+                    return Err(Error::eio("namespace sync failed"));
+                }
+                self.shared.sync_namespace()
+            }
+        }
+        for (fault, errno) in [
+            (Fault::Legacy, libc::ENOTSUP),
+            (Fault::StageCollision, libc::EEXIST),
+            (Fault::UnsupportedFs, libc::ENOTSUP),
+            (Fault::LostReply, libc::ETIMEDOUT),
+            (Fault::NamespaceSync, libc::EIO),
+            (Fault::LocalCollision, libc::EEXIST),
+        ] {
+            let uuid = new_volume_uuid().unwrap();
+            let tmp = import_temp_name(uuid, "test").unwrap();
+            let root = StagedShared {
+                dir: env::temp_dir().join(&tmp),
+            };
+            let local = root.dir.join("local");
+            let shared = root.dir.join("shared");
+            fs::create_dir_all(&local).unwrap();
+            fs::create_dir(&shared).unwrap();
+            let source = root.dir.join("image.raw");
+            fs::write(&source, [42; 4096]).unwrap();
+            let store = Store {
+                shared: DirectoryShared::open(&shared).unwrap(),
+                local: local.clone(),
+                fault,
+            };
+            let end = SharedEnd::Store(Arc::new(store), "test".into());
+            if fault == Fault::StageCollision {
+                fs::write(local.join(&tmp), b"peer").unwrap();
+            }
+            let mut info = CubestorHeader::new_empty(4096, "vol", "").unwrap();
+            info.global_flags |= CUBESTOR_G_F_FULL;
+            info.uuid = uuid;
+            let err = write_imported_images(
+                &end,
+                local.to_str(),
+                true,
+                "vol",
+                &tmp,
+                &info,
+                &open_import_source(source.to_str().unwrap()),
+            )
+            .unwrap_err();
+            assert_eq!(err.errno, errno, "{fault:?}: {err}");
+            assert_ne!(err.code, Some(ErrorCode::VolumeAlreadyExists));
+            assert!(!shared.join(&tmp).exists());
+            if matches!(
+                fault,
+                Fault::Legacy | Fault::StageCollision | Fault::UnsupportedFs
+            ) {
+                assert!(!shared.join("vol").exists());
+            } else {
+                let published = fs::read(shared.join("vol")).unwrap();
+                assert_eq!(&published[info.data_begin as usize..][..4096], &[42; 4096]);
+            }
+            assert_eq!(local.join(&tmp).exists(), fault == Fault::StageCollision);
+            assert_eq!(local.join("vol").exists(), fault == Fault::LocalCollision);
+            if matches!(fault, Fault::LocalCollision | Fault::StageCollision) {
+                let name = if fault == Fault::LocalCollision {
+                    "vol"
+                } else {
+                    &tmp
+                };
+                assert_eq!(fs::read(local.join(name)).unwrap(), b"peer");
+            }
         }
     }
 

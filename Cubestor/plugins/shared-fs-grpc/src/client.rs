@@ -26,10 +26,10 @@ use crate::proto::shared_fs_client::SharedFsClient;
 use crate::proto::shared_fs_server::SharedFsServer;
 use crate::proto::{
     CreateVolumeRequest, Empty, GetSizeRequest, LockVolumeRequest, OpenVolumeRequest,
-    ReadAtRequest, RemoveVolumeRequest, SetSizeRequest, VolumeRequest, WriteAtRequest,
-    ZeroRangeRequest,
+    ReadAtRequest, RemoveVolumeRequest, RenameVolumeNoReplaceRequest, SetSizeRequest,
+    VolumeRequest, WriteAtRequest, ZeroRangeRequest,
 };
-use crate::service::FsService;
+use crate::service::{FsService, IMPORT_PREFIX};
 
 const CHUNK: usize = 1024 * 1024;
 
@@ -66,8 +66,12 @@ impl BlockingClient {
 
     pub fn list_volumes(&self) -> io::Result<Vec<String>> {
         let mut client = self.client.clone();
-        let response = self.call(async move { client.list_volumes(Empty {}).await })?;
+        let mut response = self.call(async move { client.list_volumes(Empty {}).await })?;
         check(response.errno, &response.message)?;
+        // Older servers may expose staging files left by a newer server.
+        response
+            .names
+            .retain(|name| !name.starts_with(IMPORT_PREFIX));
         Ok(response.names)
     }
 
@@ -167,6 +171,17 @@ impl BlockingClient {
             self.call(async move { client.remove_volume(RemoveVolumeRequest { name }).await })?;
         check(response.errno, &response.message)?;
         Ok(response.removed)
+    }
+
+    /// Send once: a transport error does not establish whether the move committed.
+    pub fn rename_volume_noreplace(&self, src: &str, dst: &str) -> io::Result<()> {
+        let mut client = self.client.clone();
+        let request = RenameVolumeNoReplaceRequest {
+            src: src.to_string(),
+            dst: dst.to_string(),
+        };
+        let response = self.call(async move { client.rename_volume_no_replace(request).await })?;
+        check(response.errno, &response.message)
     }
 
     pub fn set_size(&self, volume: u64, size_bytes: u64) -> io::Result<()> {
@@ -320,6 +335,41 @@ fn status_io(status: impl ToString) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publishes_hidden_import_without_overwriting_an_existing_volume() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("cubestor-grpc-import-{stamp}"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("existing"), b"original").unwrap();
+        let client = BlockingClient::connect(&spawn(&dir).unwrap()).unwrap();
+        let caps = client.capabilities().unwrap();
+        assert_ne!(caps & crate::CAP_RENAME_NOREPLACE, 0);
+
+        let stage = ".import.pending";
+        let id = client.create_volume(stage, 3).unwrap();
+        client.write_at(id, 0, b"new").unwrap();
+        client.close_volume(id).unwrap();
+        assert_eq!(client.list_volumes().unwrap(), ["existing"]);
+        let err = client
+            .rename_volume_noreplace(stage, "existing")
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EEXIST));
+        assert_eq!(std::fs::read(dir.join("existing")).unwrap(), b"original");
+        assert_eq!(std::fs::read(dir.join(stage)).unwrap(), b"new");
+
+        client.rename_volume_noreplace(stage, "published").unwrap();
+        assert!(!dir.join(stage).exists());
+        assert_eq!(std::fs::read(dir.join("published")).unwrap(), b"new");
+        assert_eq!(client.list_volumes().unwrap(), ["existing", "published"]);
+        let id = client.create_volume(stage, 0).unwrap();
+        client.close_volume(id).unwrap();
+        assert!(client.remove_volume(stage).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn forwards_read_write_sync_and_namespace_operations() {

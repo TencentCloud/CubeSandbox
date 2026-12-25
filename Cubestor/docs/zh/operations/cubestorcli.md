@@ -79,7 +79,7 @@ cubestorcli --config cubestord.conf local list volume
 
 **兼容性约定**：已定义的特定 `code` 在其对应失败场景下语义冻结，后续版本不会更改。后续版本可在不升级 `version` 的前提下新增可选字段，或将通用兜底码（`IO_ERROR`、`NOT_FOUND`、`ALREADY_EXISTS`、`BUSY`）细化为更具体的 `code`。控制面解析时可忽略未知 JSON 字段，但对**未知的 `code` 或不支持的 `version` 必须按通用失败向上传播**，不得回退到 `errno` 来触发幂等成功、错误吞并或特定重试（例如未来新增携带 `ENOENT` 的 `SHARED_DIRECTORY_NOT_FOUND` 时，绝不能在 `delete` 路径被误判为目标卷已不存在而返回成功）。只有当前命令显式识别的 `code` 才应触发幂等成功、错误忽略或特定重试策略。
 
-**并发 `import` 限制说明**：仅凭空文件或读不到完整镜像头，无法可靠区分“另一个进程正在 `import` 写入”与“真实 I/O 错误或文件损坏”。因此 `cubestorcli` 不会根据空读/短读猜测并返回 `VOLUME_INITIALIZING`；依赖并发 `import` 等待的控制面逻辑（如 Cubelet 的共享镜像卷初始化）应保持独立，待存储层实现原子发布或显式写入者归属跟踪后再迁移。
+**并发 `import`**：共享基线或独立本地卷同名时返回 `VOLUME_ALREADY_EXISTS`（`EEXIST`），仅 overlay 的本地副本冲突时返回 `ALREADY_EXISTS`。已有文件不一定是有效镜像；`import` 不修复或覆盖旧版本留下的文件。
 
 ## 1. 卷命令
 
@@ -139,11 +139,15 @@ cubestorcli -c "$cfg" info --name cache-child
 
 ### import
 
-`cubestorcli import --file FILE --name NAME`
+`cubestorcli import --file FILE --name NAME [--node-id ID]`
 
 把裸文件或完整的 Cubestor 卷导入成新的 v1 卷。源若是 Cubestor 卷，按魔数识别，且必须带 FULL。其余参数与 create 相同。虚拟大小必须对齐块大小；裸文件默认块大小 4096，Cubestor 源默认沿用源卷块大小。
 
 在 `overlay` 后端，未传 `--local-dir` 且配置中也没有本地目录时，`import` 只写共享基线，包括全局头中的缓存模板。首次 `prepare` 或 `attach` 时再用模板初始化本地副本。指定或配置了本地目录时，同时创建两层。
+
+`import` 先写完并同步 `.import.<uuid>.<node-id>` 临时文件，再通过不覆盖目标的原子重命名逐层发布。`.import.` 为保留前缀。`--node-id` 仅用于标识临时文件，默认 `unknown`，允许 1–214 个 ASCII 字母、数字、点、下划线或连字符，不能是 `.` 或 `..`。导入不依赖卷锁；多个节点可以同时上传，但同名卷只能有一个发布成功。异常退出可能留下隐藏的临时文件；重试使用新名称，不删除其他导入留下的文件。
+
+共享卷先发布。若后续目录同步或本地发布失败，命令报错但不删除已发布的共享基线。RPC 失败时也可能无法确定改名是否已生效。重试前请检查共享卷，缺少本地副本时可用 `prepare` 补建。不支持[原子重命名](../design/storage-plugin.md#原子导入)的后端返回 `UNSUPPORTED`，不会退回非原子实现。
 
 ```bash
 cubestorcli import --file disk.raw --dir /mnt/shared --name disk \

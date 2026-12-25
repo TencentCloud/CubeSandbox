@@ -840,15 +840,6 @@ const SYS_COPY_FILE_RANGE: libc::c_long = 285;
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 const SYS_COPY_FILE_RANGE: libc::c_long = -1;
 
-#[cfg(target_arch = "x86_64")]
-const SYS_RENAMEAT2: libc::c_long = 316;
-#[cfg(target_arch = "aarch64")]
-const SYS_RENAMEAT2: libc::c_long = 276;
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-const SYS_RENAMEAT2: libc::c_long = -1;
-
-const RENAME_NOREPLACE: libc::c_uint = 1;
-
 /// Copy `len` bytes from `in_fd` at `offset` to the same offset of `out_fd`.
 pub fn copy_file_at(in_fd: RawFd, out_fd: RawFd, offset: u64, len: u64) -> io::Result<bool> {
     let mut in_off: libc::loff_t = offset as libc::loff_t;
@@ -910,41 +901,35 @@ pub fn copy_file_at(in_fd: RawFd, out_fd: RawFd, offset: u64, len: u64) -> io::R
 
 /// Atomically rename `old` to `new` without replacing an existing destination.
 pub fn rename_noreplace(old: &Path, new: &Path) -> io::Result<()> {
-    let cold = CString::new(old.to_string_lossy().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid path"))?;
-    let cnew = CString::new(new.to_string_lossy().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid path"))?;
+    renameat_noreplace(libc::AT_FDCWD, old, new)
+}
 
-    if SYS_RENAMEAT2 >= 0 {
-        // SAFETY: `cold` and `cnew` are valid NUL-terminated path strings.
-        let rc = unsafe {
-            libc::syscall(
-                SYS_RENAMEAT2,
-                libc::AT_FDCWD,
-                cold.as_ptr(),
-                libc::AT_FDCWD,
-                cnew.as_ptr(),
-                RENAME_NOREPLACE,
-            )
-        };
-        if rc == 0 {
-            return Ok(());
-        }
-        let err = io::Error::last_os_error();
-        if !matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) {
-            return Err(err);
-        }
-    }
-
-    // SAFETY: `cnew` and `cold` are valid NUL-terminated path strings.
-    if unsafe { libc::access(cnew.as_ptr(), libc::F_OK) } == 0 {
-        return Err(io::Error::from_raw_os_error(libc::EEXIST));
-    }
+pub(crate) fn renameat_noreplace(dirfd: RawFd, old: &Path, new: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let cold = CString::new(old.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid path"))?;
+    let cnew = CString::new(new.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid path"))?;
     // SAFETY: `cold` and `cnew` are valid NUL-terminated path strings.
-    if unsafe { libc::rename(cold.as_ptr(), cnew.as_ptr()) } < 0 {
-        return Err(io::Error::last_os_error());
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            dirfd,
+            cold.as_ptr(),
+            dirfd,
+            cnew.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
     }
-    Ok(())
+    // A separate existence check and plain rename could overwrite a concurrent winner.
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EINVAL | libc::ENOSYS) => Err(io::Error::from_raw_os_error(libc::ENOTSUP)),
+        _ => Err(err),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
