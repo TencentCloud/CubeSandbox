@@ -4460,6 +4460,36 @@ fn test_import_preflight_preserves_existing_files_and_rejects_reserved_names() {
 }
 
 #[test]
+fn test_diff_and_export_reject_unaligned_shared_size() {
+    for backend in ["overlay", "grpc"] {
+        let env = TestEnv::new("unaligned-shared");
+        let conf = local_cache_config(&env, backend);
+        let conf = conf.to_str().unwrap();
+        cache_cli_ok(conf, &["create", "--size", "4K", "--name", "vol"]);
+        let shared = env.shared.join("vol");
+        let mut info = image_header(&shared);
+        info.virtual_size += 1;
+        let mut bytes = fs::read(&shared).unwrap();
+        info.store((&mut bytes[..CUBESTOR_HEADER_SIZE]).try_into().unwrap());
+        fs::write(&shared, bytes).unwrap();
+
+        let dest = env.root.join("out.raw");
+        for args in [
+            ["diff", "--layer", "vol"],
+            ["export", "vol", dest.to_str().unwrap()],
+        ] {
+            let mut cmd = vec!["-c", conf, "--error-format=json"];
+            cmd.extend(args);
+            let (rc, _, err) = run_cli(&cmd);
+            assert_eq!(rc, libc::EIO, "{backend} {args:?}: {err}");
+            assert!(err.contains("\"code\":\"VOLUME_CORRUPT\""), "{err}");
+            assert!(err.contains("virtual size is not block aligned"), "{err}");
+        }
+        assert!(!dest.exists());
+    }
+}
+
+#[test]
 fn test_import_and_export_rollback_only_new_files() {
     for backend in ["overlay", "grpc"] {
         let env = TestEnv::new("import-rollback");

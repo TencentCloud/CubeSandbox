@@ -2345,11 +2345,15 @@ impl ImportTarget<'_> {
 
 struct StagedImport<'a> {
     target: &'a ImportTarget<'a>,
-    volume: Box<dyn SharedVolume>,
+    volume: Option<Box<dyn SharedVolume>>,
     temporary: Option<&'a str>,
 }
 
 impl StagedImport<'_> {
+    fn volume(&self) -> &dyn SharedVolume {
+        self.volume.as_deref().expect("import stage is open")
+    }
+
     fn publish(&mut self, name: &str) -> cubestor::Result<()> {
         let target = self.target;
         let tmp = self.temporary.expect("import published only once");
@@ -2374,6 +2378,8 @@ impl StagedImport<'_> {
 
 impl Drop for StagedImport<'_> {
     fn drop(&mut self) {
+        // Drop runs before the fields, and some stores reject unlink while open.
+        drop(self.volume.take());
         // On an ambiguous RPC failure the rename may already have committed.
         // Never remove the final name, only our own exclusively created stage.
         if let Some(tmp) = self.temporary {
@@ -2431,7 +2437,7 @@ fn write_imported_images(
             .map_err(|e| context(e, format!("stage {} as {tmp}", target.path)))?;
         staged.push(StagedImport {
             target,
-            volume,
+            volume: Some(volume),
             temporary: Some(tmp),
         });
     }
@@ -2442,18 +2448,18 @@ fn write_imported_images(
         |offset, buf| {
             for stage in &staged {
                 stage
-                    .volume
+                    .volume()
                     .write_at(offset, buf)
                     .map_err(|e| context(e, format!("write {}", stage.target.path)))?;
             }
             Ok(())
         },
     )?;
-    for stage in &staged {
+    for stage in &mut staged {
         let path = &stage.target.path;
+        let volume = stage.volume();
         let sync = || {
-            stage
-                .volume
+            volume
                 .sync_data()
                 .map_err(|e| context(e, format!("fdatasync {path}")))
         };
@@ -2466,8 +2472,10 @@ fn write_imported_images(
                 header.local_flags |= CUBESTOR_L_F_RECLAIMABLE | CUBESTOR_L_F_READONLY;
             }
         }
-        write_volume_headers(stage.volume.as_ref(), &header, path, write_local)?;
+        write_volume_headers(volume, &header, path, write_local)?;
         sync()?;
+        // Close both layers before publishing either name.
+        drop(stage.volume.take());
     }
     crash_at("import-before-publish");
     for stage in &mut staged {
@@ -6655,17 +6663,26 @@ struct ExportImage {
 
 impl ExportImage {
     fn from_file(fd: OwnedFd, info: CubestorHeader, path: &str) -> Self {
+        Self::new(ImageData::File(fd), info, path)
+    }
+
+    fn new(data: ImageData, info: CubestorHeader, path: &str) -> Self {
         // A partial trailing page would exceed the map or the final batch.
         if !info.virtual_size.is_multiple_of(u64::from(info.block_size)) {
+            // die_coded exits without running the plugin's close callback.
+            drop(data);
             die_coded(
                 ErrorCode::VolumeCorrupt,
                 libc::EIO,
                 format!("{path}: virtual size is not block aligned"),
             );
         }
-        let map = load_map_or_die(fd.as_raw_fd(), &info, path);
+        let map = match &data {
+            ImageData::File(fd) => load_map_or_die(fd.as_raw_fd(), &info, path),
+            ImageData::Volume(volume) => load_map_sink(&VolSink(volume.as_ref()), &info, path),
+        };
         Self {
-            data: ImageData::File(fd),
+            data,
             info,
             map,
             path: path.to_string(),
@@ -6695,15 +6712,8 @@ fn open_shared_image(end: &SharedEnd, name: &str) -> ExportImage {
             let volume = store
                 .open_volume(name, false)
                 .unwrap_or_else(|e| die_error(store_open_error(&format!("open shared {name}"), e)));
-            let sink = VolSink(volume.as_ref());
-            let info = load_info_sink(&sink, &path);
-            let map = load_map_sink(&sink, &info, &path);
-            ExportImage {
-                data: ImageData::Volume(volume),
-                info,
-                map,
-                path,
-            }
+            let info = load_info_sink(&VolSink(volume.as_ref()), &path);
+            ExportImage::new(ImageData::Volume(volume), info, &path)
         }
     }
 }
@@ -6986,6 +6996,7 @@ fn finish_export(format: ExportFormat, src: &ExportSources<'_>, name: &str, dest
         Ok(count) => count,
         Err(e) => {
             // die_error exits without running destructors.
+            drop(out_fd);
             drop(unlink_guard);
             die_error(e);
         }
@@ -13873,10 +13884,38 @@ end
             NamespaceSync,
             LocalCollision,
         }
+        // Model a backend that rejects namespace changes on open volumes.
+        struct OpenStage {
+            volume: Box<dyn SharedVolume>,
+            _lease: Arc<()>,
+        }
+        impl SharedVolume for OpenStage {
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+                self.volume.read_at(offset, buf)
+            }
+            fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+                self.volume.write_at(offset, buf)
+            }
+            fn get_size(&self) -> io::Result<u64> {
+                self.volume.get_size()
+            }
+            fn sync_data(&self) -> io::Result<()> {
+                self.volume.sync_data()
+            }
+        }
         struct Store {
             shared: DirectoryShared,
             local: PathBuf,
             fault: Fault,
+            lease: Arc<()>,
+        }
+        impl Store {
+            fn require_closed(&self) -> cubestor::Result<()> {
+                if Arc::strong_count(&self.lease) != 1 {
+                    return Err(Error::ebusy("stage is still open"));
+                }
+                Ok(())
+            }
         }
         impl SharedStore for Store {
             fn capabilities(&self) -> SharedCapabilities {
@@ -13902,13 +13941,18 @@ end
             ) -> cubestor::Result<Box<dyn SharedVolume>> {
                 assert_ne!(self.fault, Fault::Legacy);
                 assert!(name.starts_with(IMPORT_PREFIX));
-                self.shared.create_volume(name, len)
+                Ok(Box::new(OpenStage {
+                    volume: self.shared.create_volume(name, len)?,
+                    _lease: Arc::clone(&self.lease),
+                }))
             }
             fn remove_volume(&self, name: &str) -> cubestor::Result<bool> {
+                self.require_closed()?;
                 assert!(name.starts_with(IMPORT_PREFIX));
                 self.shared.remove_volume(name)
             }
             fn rename_volume_noreplace(&self, src: &str, dst: &str) -> cubestor::Result<()> {
+                self.require_closed()?;
                 if self.fault == Fault::UnsupportedFs {
                     return Err(Error::enotsup("no atomic rename"));
                 }
@@ -13951,6 +13995,7 @@ end
                 shared: DirectoryShared::open(&shared).unwrap(),
                 local: local.clone(),
                 fault,
+                lease: Arc::new(()),
             };
             let end = SharedEnd::Store(Arc::new(store), "test".into());
             if fault == Fault::StageCollision {
