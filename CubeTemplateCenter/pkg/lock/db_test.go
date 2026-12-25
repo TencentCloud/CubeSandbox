@@ -58,8 +58,14 @@ func (c *fakeLockConn) QueryContext(ctx context.Context, query string, args []dr
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if len(args) != 1 {
+		return nil, fmt.Errorf("query %q: expected one lock name, got %d arguments", query, len(args))
+	}
+	name, valid := args[0].Value.(string)
+	if !valid {
+		return nil, fmt.Errorf("query %q: expected string lock name, got %T", query, args[0].Value)
+	}
 	s := c.server
-	name := args[0].Value.(string)
 	var ok bool
 	switch {
 	case strings.Contains(query, "GET_LOCK") || strings.Contains(query, "pg_try_advisory_lock"):

@@ -15,6 +15,10 @@ import (
 
 const sessionLockReleaseTimeout = 5 * time.Second
 
+// withSessionLock runs fn while holding a lock on a pinned database session.
+// On contention it skips fn and returns busyErr; nil means a successful skip.
+// Unlock has its own timeout independent of caller cancellation. If lock
+// ownership is uncertain after acquisition or release, the session is discarded.
 func withSessionLock(
 	ctx context.Context,
 	db *gorm.DB,
