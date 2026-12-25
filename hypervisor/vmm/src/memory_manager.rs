@@ -312,6 +312,7 @@ pub struct MemoryManager {
     sgx_epc_region: Option<SgxEpcRegion>,
     user_provided_zones: bool,
     snapshot_memory_ranges: MemoryRangeTable,
+    training_restore_ranges: Option<MemoryRangeTable>,
     /// Whether the soft-dirty tracker is currently armed (i.e. the previous
     /// snapshot cycle ended with a successful `clear_soft_dirty()`, so the
     /// pagemap bit-55 set this cycle reflects only writes that happened
@@ -705,6 +706,24 @@ impl MemoryManager {
     ) -> Result<(Vec<Arc<GuestRegionMmap>>, MemoryZones), Error> {
         let mut memory_regions = Vec::new();
         let mut memory_zones = HashMap::new();
+        let ranges: Vec<(u64, u64)> = saved_regions
+            .regions()
+            .iter()
+            .map(|range| (range.gpa, range.length))
+            .collect();
+        let cow_plan = saved_file
+            .as_ref()
+            .and_then(crate::cow_pages::CowPagePlan::load)
+            .filter(|plan| {
+                let valid = plan.fits_ranges(&ranges);
+                if !valid {
+                    warn!("COW_PREPARE skipped profile outside snapshot ranges");
+                }
+                valid
+            });
+        let mut fault_sample = crate::cow_pages::CowFaultSample::default();
+        let mut prepared_pages = 0;
+        let mut preparation_us = 0;
 
         for zone_config in zones_config {
             memory_zones.insert(zone_config.id.clone(), MemoryZone::default());
@@ -726,6 +745,7 @@ impl MemoryManager {
                             offset += range.length;
                         }
                     }
+                    let snapshot_backed = file.is_some();
                     let region = MemoryManager::create_ram_region(
                         &zone_config.file,
                         guest_ram_mapping.file_offset,
@@ -744,6 +764,17 @@ impl MemoryManager {
                         offset,
                         thp,
                     )?;
+                    if snapshot_backed {
+                        if let Some(plan) = &cow_plan {
+                            let started = std::time::Instant::now();
+                            let single_mapping =
+                                guest_ram_mappings.len() == 1 && saved_regions.regions().len() == 1;
+                            prepared_pages += plan
+                                .prepare(&region, single_mapping, &mut fault_sample)
+                                .len();
+                            preparation_us += started.elapsed().as_micros();
+                        }
+                    }
                     memory_regions.push(Arc::clone(&region));
                     if let Some(memory_zone) = memory_zones.get_mut(&guest_ram_mapping.zone_id) {
                         if guest_ram_mapping.virtio_mem {
@@ -764,6 +795,16 @@ impl MemoryManager {
             }
         }
 
+        if cow_plan.is_some() {
+            info!(
+                "COW_PREPARE pages={} us={} host_page_size={} source=profile prefix_majflt={} singleton_touches={}",
+                prepared_pages,
+                preparation_us,
+                host_page_size(),
+                fault_sample.major_faults.unwrap_or(-1),
+                fault_sample.singleton_pages
+            );
+        }
         memory_regions.sort_by_key(|x| x.start_addr());
 
         Ok((memory_regions, memory_zones))
@@ -1299,6 +1340,7 @@ impl MemoryManager {
             sgx_epc_region: None,
             user_provided_zones,
             snapshot_memory_ranges: MemoryRangeTable::default(),
+            training_restore_ranges: None,
             soft_dirty_armed: AtomicBool::new(false),
             memory_zones,
             guest_ram_mappings: Vec::new(),
@@ -1372,7 +1414,9 @@ impl MemoryManager {
                 None,
             )?;
 
-            if !fast_restore {
+            if fast_restore {
+                mm.lock().unwrap().training_restore_ranges = Some(mem_snapshot.memory_ranges);
+            } else {
                 info!("restore shared map, fall back to slow restore");
                 mm.lock()
                     .unwrap()
@@ -1383,6 +1427,26 @@ impl MemoryManager {
         } else {
             Err(Error::RestoreMissingSourceUrl)
         }
+    }
+
+    pub(crate) fn sample_training_pagemap(
+        &self,
+    ) -> anyhow::Result<crate::api::TrainingPagemapSample> {
+        let ranges = self
+            .training_restore_ranges
+            .as_ref()
+            .filter(|ranges| !ranges.is_empty())
+            .ok_or_else(|| anyhow!("pagemap training requires an enabled private file restore"))?;
+        let start = std::time::Instant::now();
+        let (ranges, stats) =
+            filter_memory_ranges_by_pagemap_anon(&self.guest_memory.memory(), ranges)?;
+        Ok(crate::api::TrainingPagemapSample {
+            host_page_size: host_page_size(),
+            scan_us: start.elapsed().as_micros() as u64,
+            scanned_pages: stats.total_pages,
+            swapped_pages: stats.swapped_pages,
+            ranges,
+        })
     }
 
     fn support_fast_restore_check(config: &MemoryConfig) -> bool {

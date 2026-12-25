@@ -193,3 +193,9 @@ CPU_SYSFS_DIR="${tmp_root}/does-not-exist"
 run_print_test_env
 assert_report_line '| CPU Config | 8 logical CPUs (1 socket, 4 cores/socket, 2 threads/core); On-line CPU(s) list: 0-7 |' "$report"
 printf 'PASS: missing sysfs lscpu fallback report\n'
+
+# Exercise source training with local fixtures.
+python3 -B -m unittest discover -s "${SCRIPT_DIR}" -p 'test_training*.py'
+python3 -B -m unittest discover -s "${SCRIPT_DIR}" -p 'test_source_training.py'
+python3 -B "${SCRIPT_DIR}/../../scripts/test_cow_pages.py"
+bash "${SCRIPT_DIR}/../../deploy/one-click/tests/test_source_training_install.sh"
