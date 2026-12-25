@@ -1318,6 +1318,62 @@ supervise_cubelet() {
   fail "cubelet exited unexpectedly (status ${status})"
 }
 
+# Replace only the managed section. Staging starts with the image config, but
+# keeping this rewrite idempotent also lets it recover an already patched file.
+patch_extra_volume_plugins() (
+  local cfg="$1" raw="$2"
+  local begin='# BEGIN helm volumePlugins.extra' end='# END helm volumePlugins.extra'
+  local table='[[plugins."io.cubelet.internal.v1.storage".volume_plugins]]'
+  local record='^([A-Za-z0-9_-]+)\|(rpc|binary)\|([^|]+)$'
+  local unsafe_path='["\\]|^ | $'
+  local LC_ALL=C
+  local entry name type path key tmp
+  local seen='|' body=''
+  local -a entries
+
+  if [[ -n "${raw}" ]]; then
+    [[ ! "${raw}" =~ [[:cntrl:]] && "${raw}" != *';' ]] ||
+      fail "invalid CUBE_EXTRA_VOLUME_PLUGINS list"
+    IFS=';' read -r -a entries <<< "${raw}" || fail "cannot read CUBE_EXTRA_VOLUME_PLUGINS"
+    for entry in "${entries[@]}"; do
+      [[ "${entry}" =~ ${record} ]] || fail "invalid extra volume plugin entry (expected name|rpc or binary|path)"
+      name="${BASH_REMATCH[1]}"
+      type="${BASH_REMATCH[2]}"
+      path="${BASH_REMATCH[3]}"
+      case "${name}" in
+        s3|cos|juicefs) fail "reserved volume plugin name: ${name}" ;;
+      esac
+      [[ "${seen}" != *"|${name}|"* ]] || fail "duplicate extra volume plugin name: ${name}"
+      seen+="${name}|"
+      [[ ! "${path}" =~ ${unsafe_path} ]] || fail "invalid path for extra volume plugin ${name}"
+      key=socket_path
+      [[ "${type}" != binary ]] || key=binary_path
+      printf -v body '%s%s\n  name = "%s"\n  type = "%s"\n  %s = "%s"\n' \
+        "${body}" "${table}" "${name}" "${type}" "${key}" "${path}"
+    done
+  elif ! grep -Fxq -e "${begin}" -e "${end}" "${cfg}"; then
+    return 0
+  fi
+
+  tmp="$(mktemp "${cfg}.XXXXXX")" || fail "cannot make temporary Cubelet config"
+  trap 'rm -f -- "${tmp}"' EXIT
+  cp -p -- "${cfg}" "${tmp}" || fail "cannot copy Cubelet config attributes"
+  awk -v begin="${begin}" -v end="${end}" '
+    $0 == begin { if (managed) exit 1; managed = 1; next }
+    $0 == end { if (!managed) exit 1; managed = 0; next }
+    !managed { print }
+    END { if (managed) exit 1 }
+  ' "${cfg}" >"${tmp}" || fail "cannot remove old extra volume plugins from Cubelet config"
+  if [[ -n "${body}" ]]; then
+    printf '%s\n%s%s\n' "${begin}" "${body}" "${end}" >>"${tmp}" ||
+      fail "cannot write extra volume plugins to Cubelet config"
+  fi
+  mv -f -- "${tmp}" "${cfg}" || fail "cannot replace Cubelet config"
+  if [[ -n "${body}" ]]; then
+    log "registered ${#entries[@]} extra volume plugin(s) in Cubelet config"
+  fi
+)
+
 run_cubelet() {
   local bin="${TOOLBOX_ROOT}/Cubelet/bin/cubelet"
   local cfg="${TOOLBOX_ROOT}/Cubelet/config/config.toml"
@@ -1443,6 +1499,8 @@ run_cubelet() {
     [[ "${CUBE_WORKFLOW_CONCURRENT}" =~ ^[0-9]+$ ]] || fail "CUBE_WORKFLOW_CONCURRENT must be a non-negative integer"
     sed -i "s/concurrent = [0-9]\+/concurrent = ${CUBE_WORKFLOW_CONCURRENT}/g" "${cfg}"
   fi
+
+  patch_extra_volume_plugins "${cfg}" "${CUBE_EXTRA_VOLUME_PLUGINS:-}" || exit 1
 
   mkdir -p \
     /tmp/cube \
