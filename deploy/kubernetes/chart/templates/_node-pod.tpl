@@ -242,6 +242,7 @@
             capabilities:
               drop: ["ALL"]
               add:
+                - SYS_ADMIN
                 - NET_ADMIN
                 - NET_RAW
                 - NET_BIND_SERVICE
@@ -249,9 +250,6 @@
                 - SETUID
                 - SETGID
                 - DAC_READ_SEARCH
-            seccompProfile:
-              type: Localhost
-              localhostProfile: cube-egress.json
           env:
             {{- include "cube.timezoneEnv" . | nindent 12 }}
             - name: CUBE_EGRESS_BOOTSTRAP_URL

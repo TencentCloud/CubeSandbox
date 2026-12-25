@@ -980,7 +980,7 @@ cubeNodeBootstrap:
   # Bump only when intentionally invalidating all nodes' prep fingerprint
   # (forces wait-node-prep to re-block until bootstrap rewrites sentinel). Bump it
   # too whenever a new node-init check must run on nodes that are already ready.
-  prepGeneration: "3"
+  prepGeneration: "2"
   # How long wait-pvm-host polls pvm-host-ready on PVM-labeled nodes.
   pvmWaitTimeoutSeconds: "900"
   # Resources for Big Pod wait-node-prep initContainer.
