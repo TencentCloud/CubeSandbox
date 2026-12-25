@@ -552,20 +552,19 @@ impl AsyncUtils {
     pub const AGENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
     pub async fn connect_agent(sandbox_id: &String) -> CResult<Client> {
-        tokio::time::timeout(
-            Self::AGENT_CONNECT_TIMEOUT,
-            Self::connect_agent_inner(sandbox_id),
-        )
-        .await
-        .map_err(|_| {
-            format!(
-                "connect agent timed out after {}s",
-                Self::AGENT_CONNECT_TIMEOUT.as_secs()
-            )
-        })?
+        Self::connect_agent_with_timeout(sandbox_id, Self::AGENT_CONNECT_TIMEOUT).await
     }
 
-    async fn connect_agent_inner(sandbox_id: &String) -> CResult<Client> {
+    pub(crate) async fn connect_agent_with_timeout(
+        sandbox_id: &str,
+        timeout: Duration,
+    ) -> CResult<Client> {
+        tokio::time::timeout(timeout, Self::connect_agent_inner(sandbox_id))
+            .await
+            .map_err(|_| format!("connect agent timed out after {}s", timeout.as_secs()))?
+    }
+
+    async fn connect_agent_inner(sandbox_id: &str) -> CResult<Client> {
         let addr = Utils::vsock_path(sandbox_id);
 
         let mut stream = UnixStream::connect(&addr)

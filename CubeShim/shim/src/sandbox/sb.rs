@@ -59,12 +59,23 @@ const IVSHMEM_DEFAULT_SIZE: usize = 1 * 1024 * 1024; // 1MB
 /// settles. Both steps are safe to repeat (fresh channel; idempotent RPCs).
 const RECONNECT_ATTEMPTS: u32 = 5;
 const RECONNECT_BACKOFF_MS: u64 = 200;
-/// Overall deadline for the retry loop: bounds the sequence even when a
-/// single attempt parks (connect_agent has no internal timeout). With the
-/// 3 s RPC timeout, a hung agent gets ~3 attempts rather than all 5.
-/// Fast-failing attempts exhaust RECONNECT_ATTEMPTS in ~1 s; this deadline
-/// only binds when an attempt hangs.
-const RECONNECT_DEADLINE: Duration = Duration::from_secs(10);
+const RECONNECT_TIMEOUT_ENV: &str = "CUBE_SHIM_AGENT_RECONNECT_TIMEOUT_SECS";
+const DEFAULT_RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn reconnect_timeout(setting: &str) -> Duration {
+    match setting.trim().parse::<u32>() {
+        Ok(seconds) if seconds > 0 => Duration::from_secs(u64::from(seconds)),
+        _ => {
+            if !setting.trim().is_empty() {
+                log::warn!(
+                    "Invalid {RECONNECT_TIMEOUT_ENV}, expected positive seconds, using {}s",
+                    DEFAULT_RECONNECT_TIMEOUT.as_secs()
+                );
+            }
+            DEFAULT_RECONNECT_TIMEOUT
+        }
+    }
+}
 
 /// How often the snapshot recovery task re-checks the lease and retries a
 /// release that failed.
@@ -361,9 +372,9 @@ impl SandBox {
     /// transient surfaces both at the connect handshake and at the first
     /// RPC. What follows the first RPC is not retried: it is not idempotent,
     /// and reset_guest passing is the signal that the guest can serve again.
-    /// A restored guest whose agent is dead pays the full 10 s deadline
-    /// before the create or resume fails.
+    /// One deadline covers all handshakes, reset RPCs and retry backoffs.
     async fn connect_agent_with_retry(&mut self, restore: bool) -> CResult<()> {
+        let timeout = reconnect_timeout(&std::env::var(RECONNECT_TIMEOUT_ENV).unwrap_or_default());
         // One stat for the whole sequence: a failed attempt that a later one
         // supersedes must not record an Err.
         let mut stat =
@@ -375,7 +386,7 @@ impl SandBox {
             loop {
                 attempt += 1;
                 let res: CResult<()> = async {
-                    self.connect_agent().await?;
+                    self.connect_agent(timeout).await?;
                     if restore {
                         self.reset_guest().await?;
                     }
@@ -399,10 +410,11 @@ impl SandBox {
                 }
             }
         };
-        let res = match tokio::time::timeout(RECONNECT_DEADLINE, retry).await {
+        let res = match tokio::time::timeout(timeout, retry).await {
             Ok(res) => res,
             Err(_) => Err(format!(
-                "agent reconnect exceeded the deadline (last attempt: {})",
+                "agent reconnect exceeded the deadline (timeout: {}s, last attempt: {})",
+                timeout.as_secs(),
                 last_err.unwrap_or_else(|| "still in flight".to_string())
             )),
         };
@@ -414,8 +426,9 @@ impl SandBox {
         res
     }
 
-    async fn connect_agent(&mut self) -> CResult<()> {
-        let conn = AsyncUtils::connect_agent(&self.id).await?;
+    async fn connect_agent(&mut self, timeout: Duration) -> CResult<()> {
+        // The standalone handshake limit must not cut a longer startup short.
+        let conn = AsyncUtils::connect_agent_with_timeout(&self.id, timeout).await?;
         let client = Arc::new(Mutex::new(agent_ttrpc::AgentServiceClient::new(
             conn.clone(),
         )));
@@ -3026,6 +3039,19 @@ mod tests {
     use crate::sandbox::net::Interface;
     use cube_hypervisor::config::BackendFsConfig;
     use cube_hypervisor::vm_config::{DiskConfig, NetConfig};
+
+    #[test]
+    fn reconnect_timeout_defaults_to_ten_seconds() {
+        for value in ["", " ", "0", "-1", "30s", "1.5", "4294967296"] {
+            assert_eq!(super::reconnect_timeout(value).as_secs(), 10, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn reconnect_timeout_accepts_shorter_and_longer_budgets() {
+        assert_eq!(super::reconnect_timeout("1").as_secs(), 1);
+        assert_eq!(super::reconnect_timeout(" 30 ").as_secs(), 30);
+    }
 
     fn new_ut_sandbox() -> SandBox {
         let (tx, _) = channel::<(String, Box<dyn MessageDyn>)>(128);

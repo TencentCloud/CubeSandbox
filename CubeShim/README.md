@@ -89,6 +89,34 @@ After installation, containerd must be configured to route `cube` runtime reques
 
 The shim binary must be on `$PATH` or explicitly configured so containerd can locate it.
 
+### Guest agent reconnect timeout
+
+Set `CUBE_SHIM_AGENT_RECONNECT_TIMEOUT_SECS` in the worker environment to
+change the total time CubeShim allows for connecting to the guest agent.
+Use a positive integer in seconds. Missing, empty or invalid settings use
+the default of 10 seconds.
+
+For one-click installations, set `CUBE_SHIM_AGENT_RECONNECT_TIMEOUT_SECS=30`
+in the worker's install environment file. For Helm, add this entry to the
+existing `cubeNode.env` list.
+
+```yaml
+cubeNode:
+  env:
+    - name: CUBE_SHIM_AGENT_RECONNECT_TIMEOUT_SECS
+      value: "30"
+```
+
+Roll out the updated worker environment and shim binary. Existing shim
+processes retain their previous environment. With a standalone containerd,
+set the variable on the service that launches the shim.
+
+A cold boot gets one connection attempt. Template restores, resumes and
+rollbacks share one budget across up to five attempts, including the
+vsock handshake, guest reset RPCs and the 200 ms retry delays. Fast
+failures can exhaust the attempts sooner. Per-RPC timeouts, separate
+monitor connections and caller deadlines remain unchanged.
+
 ## Third-party Protocol Definitions
 
 The `.proto` files under `protoc/protos/` are derived from the
