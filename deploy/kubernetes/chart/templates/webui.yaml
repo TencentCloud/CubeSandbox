@@ -44,6 +44,36 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- include "cube.controlPlanePlacement" . | nindent 6 }}
+      # The ConfigMap is mounted read-only at /webui-staging; an emptyDir at
+      # /etc/cube-webui receives the processed config. The init container
+      # copies nginx.conf and substitutes __RESOLVER__ with the nameserver
+      # from /etc/resolv.conf (injected by Kubernetes at pod creation time).
+      # This replaces the previous Helm-lookup approach because lookup returns
+      # empty under `helm template` / offline renderers, and the hardcoded
+      # 10.96.0.10 fallback only matches kubeadm default service CIDR.
+      initContainers:
+        - name: init-webui-config
+          image: {{ include "cube.cubeImage" (dict "image" .Values.images.webui "context" $) | quote }}
+          imagePullPolicy: {{ .Values.images.webui.pullPolicy }}
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -eu
+              cp /webui-staging/nginx.conf /etc/cube-webui/nginx.conf
+              RESOLVER=$(awk '/^nameserver[[:space:]]+/ { printf "%s ", $2 }' /etc/resolv.conf | sed 's/[[:space:]]*$//')
+              [ -n "${RESOLVER}" ] || { echo "no nameserver in /etc/resolv.conf" >&2; exit 1; }
+              case "${RESOLVER}" in
+                *[\;\{\}\$\`]*)
+                  echo "invalid resolver in /etc/resolv.conf: ${RESOLVER}" >&2; exit 1 ;;
+              esac
+              sed -i "s/__RESOLVER__/${RESOLVER}/" /etc/cube-webui/nginx.conf
+          volumeMounts:
+            - name: webui-config-staging
+              mountPath: /webui-staging
+              readOnly: true
+            - name: webui-config
+              mountPath: /etc/cube-webui
       containers:
         - name: webui
           image: {{ include "cube.cubeImage" (dict "image" .Values.images.webui "context" $) | quote }}
