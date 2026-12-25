@@ -336,14 +336,11 @@ func newLayerCacheTeeWriter(ctx context.Context, c *layerCache, digest string) *
 // (prefetch) writer in io.MultiWriter can proceed; Commit returns the stored
 // error without publishing a partial blob.
 func (w *layerCacheTeeWriter) Write(p []byte) (int, error) {
-	if w.err != nil || w.tmp == nil {
+	if w.tmp == nil {
 		return len(p), nil // swallow: let the primary (prefetch) writer proceed
 	}
 	n, err := w.tmp.Write(p)
-	if err != nil || n != len(p) {
-		if err == nil {
-			err = io.ErrShortWrite
-		}
+	if err != nil {
 		w.err = err
 		w.discardTmp()
 		return len(p), nil
