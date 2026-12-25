@@ -381,10 +381,6 @@ func (w *layerCacheTeeWriter) Commit() error {
 		_ = os.Remove(w.tmpPath)
 		return err
 	}
-	if w.err != nil {
-		_ = os.Remove(w.tmpPath)
-		return w.err
-	}
 	gotHex := hex.EncodeToString(w.hash.Sum(nil))
 	wantHex := strings.TrimPrefix(w.digest, "sha256:")
 	if gotHex != wantHex {
