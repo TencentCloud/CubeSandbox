@@ -38,6 +38,9 @@ const (
 	CapUpdateRollbackSnapshot = "update.rollback_snapshot"
 	// CapUpdatePauseToSnapshot is `PauseToSnapshot`.
 	CapUpdatePauseToSnapshot = "update.pause_to_snapshot"
+	// CapUpdatePauseTwoPhase is `PauseCapture` / `PauseCommit`: two-phase pause
+	// that keeps the VM paused and resumable until Cubelet commits rootfs/catalog.
+	CapUpdatePauseTwoPhase = "update.pause_two_phase"
 	// CapErrorsCoded means failures carry a stable `code: message` prefix.
 	CapErrorsCoded = "errors.coded"
 	// CapExtHotplugVirtioFS is the shim extension socket HotplugVirtioFs.

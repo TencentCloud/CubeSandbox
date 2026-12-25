@@ -35,6 +35,8 @@ const (
 	shimUpdateRollbackAction            = "RollbackSnapshot"
 	shimUpdatePauseSnapshotAnnotation   = "cube.shimapi.update.pause.snapshot_config"
 	shimUpdatePauseToSnapshotAction     = "PauseToSnapshot"
+	shimUpdatePauseCaptureAction        = "PauseCapture"
+	shimUpdatePauseCommitAction         = "PauseCommit"
 	// shimUpdateCheckPauseAllowedAction is a cheap Pause preflight: the shim
 	// only runs pause_vm_forbidding (open exec check) and returns the same
 	// busy wording as PauseToSnapshot, without freezing the VM or writing a
