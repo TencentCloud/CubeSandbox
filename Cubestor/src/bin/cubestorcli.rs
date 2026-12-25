@@ -1827,7 +1827,7 @@ fn cmd_resize(args: &[String]) {
 
 fn copy_volume_span(
     src: &dyn SharedVolume,
-    dst: &dyn SharedVolume,
+    dst: &dyn SharedSink,
     offset: u64,
     len: u64,
     buf: &mut [u8],
@@ -1837,8 +1837,8 @@ fn copy_volume_span(
         let n = ((len - done) as usize).min(buf.len());
         src.read_at(offset + done, &mut buf[..n])
             .map_err(|error| context(error, format!("read shared at {}", offset + done)))?;
-        dst.write_at(offset + done, &buf[..n])
-            .map_err(|error| context(error, format!("write shared at {}", offset + done)))?;
+        dst.write_exact(offset + done, &buf[..n])
+            .map_err(|error| context(error, format!("write image at {}", offset + done)))?;
         done += n as u64;
     }
     Ok(())
@@ -1867,16 +1867,19 @@ fn volume_blocks_to_copy(info: &CubestorHeader, map: &[u32], bitmap: &[u8]) -> V
     blocks
 }
 
-fn copy_volume_image(src: &dyn SharedVolume, dst: &dyn SharedVolume) -> cubestor::Result<()> {
-    let len = src
-        .get_size()
-        .map_err(|error| context(error, "stat shared source"))?;
-    let info = read_volume_header(src)?;
-    let mut buf = vec![0u8; 4 * 1024 * 1024];
+// Plugin clone fallback and check staging both need the exact physical
+// layout, including allocated blocks not referenced by the map.
+fn copy_volume_image(
+    src: &dyn SharedVolume,
+    dst: &dyn SharedSink,
+    info: &CubestorHeader,
+    len: u64,
+) -> cubestor::Result<()> {
+    let mut buf = vec![0u8; IMAGE_BATCH];
     let prefix = info.chunk_meta_offset.min(len);
     copy_volume_span(src, dst, 0, prefix, &mut buf)?;
     let bitmap_len = bitmap_bytes(info.nentries) as usize;
-    let map = load_map_sink(&VolSink(src), &info, "shared");
+    let map = load_map_sink(&VolSink(src), info, "shared");
     let block_bytes = info.block_size as u64;
     let mut bitmap = vec![0u8; bitmap_len];
     for chunk in 0..info.chunk_count.max(1) as usize {
@@ -1907,7 +1910,7 @@ fn copy_volume_image(src: &dyn SharedVolume, dst: &dyn SharedVolume) -> cubestor
             info.block_size,
             chunk as u32,
         );
-        let blocks = volume_blocks_to_copy(&info, &map[start..end], &bitmap);
+        let blocks = volume_blocks_to_copy(info, &map[start..end], &bitmap);
         let mut idx = 0usize;
         while idx < blocks.len() {
             let first_blk = blocks[idx];
@@ -1947,7 +1950,7 @@ fn copy_store_volume(
             let dst = store
                 .create_volume(dst_name, len)
                 .map_err(|error| store_error(&format!("create shared {dst_name}"), error))?;
-            (Ok(dst), Some(src))
+            (Ok(dst), Some((src, len)))
         }
         Err(error) => {
             return Err(store_source_error(
@@ -1961,8 +1964,9 @@ fn copy_store_volume(
     let result = (|| {
         let dst =
             dst.map_err(|error| store_open_error(&format!("open shared {dst_name}"), error))?;
-        if let Some(src) = source {
-            copy_volume_image(src.as_ref(), dst.as_ref())?;
+        if let Some((src, len)) = source {
+            let info = read_volume_header(src.as_ref())?;
+            copy_volume_image(src.as_ref(), &VolSink(dst.as_ref()), &info, len)?;
         }
         if let Some(template) = patch {
             volume_write(
@@ -1993,23 +1997,6 @@ impl Drop for StagedShared {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.dir);
     }
-}
-
-fn copy_volume_to_fd(
-    volume: &dyn SharedVolume,
-    fd: RawFd,
-    offset: u64,
-    len: u64,
-) -> io::Result<()> {
-    let mut buf = vec![0u8; 1024 * 1024];
-    let mut done = 0u64;
-    while done < len {
-        let n = ((len - done) as usize).min(buf.len());
-        volume.read_at(offset + done, &mut buf[..n])?;
-        pwrite_full(fd, &buf[..n], offset + done)?;
-        done += n as u64;
-    }
-    Ok(())
 }
 
 fn stage_shared_volume(
@@ -2062,58 +2049,15 @@ fn try_stage_shared_volume(
             io::Error::last_os_error(),
         );
     }
-    let prefix = info.chunk_meta_offset.min(len);
-    copy_volume_to_fd(volume.as_ref(), fd.as_raw_fd(), 0, prefix)
-        .unwrap_or_else(|error| die_io(format!("read shared {name}"), error));
-    if prepare_cache.is_none() {
-        let map = load_map_sink(&VolSink(volume.as_ref()), &info, &format!("shared {name}"));
-        let block_bytes = info.block_size as u64;
-        let bitmap_len = bitmap_bytes(info.nentries) as usize;
-        for chunk in 0..info.chunk_count.max(1) as usize {
-            let meta = chunk_meta_begin(
-                info.chunk_meta_offset,
-                info.chunk_meta_bytes,
-                info.chunk_blocks,
-                info.block_size,
-                chunk as u32,
-            );
-            let chunk_end = (meta + info.chunk_meta_bytes).min(len);
-            if chunk_end > meta {
-                copy_volume_to_fd(volume.as_ref(), fd.as_raw_fd(), meta, chunk_end - meta)
-                    .unwrap_or_else(|error| die_io(format!("read shared {name}"), error));
-            }
-            let mut bitmap = vec![0u8; bitmap_len];
-            volume
-                .read_at(
-                    chunk_alloc_bitmap_begin(meta, info.nentries, info.block_size),
-                    &mut bitmap,
-                )
-                .unwrap_or_else(|error| {
-                    die_io(format!("read shared allocation bitmap {name}"), error)
-                });
-            let start = chunk * info.nentries as usize;
-            let end = start + info.nentries as usize;
-            for blk in volume_blocks_to_copy(&info, &map[start..end], &bitmap) {
-                let off = chunk_data_begin(
-                    info.chunk_meta_offset,
-                    info.chunk_meta_bytes,
-                    info.chunk_blocks,
-                    info.block_size,
-                    chunk as u32,
-                ) + (u64::from(blk) - 1) * block_bytes;
-                if off >= len {
-                    break;
-                }
-                copy_volume_to_fd(
-                    volume.as_ref(),
-                    fd.as_raw_fd(),
-                    off,
-                    block_bytes.min(len - off),
-                )
-                .unwrap_or_else(|error| die_io(format!("read shared {name}"), error));
-            }
-        }
+    let dst = FdSink(fd.as_raw_fd());
+    if prepare_cache.is_some() {
+        let prefix = info.chunk_meta_offset.min(len);
+        let mut buf = vec![0; prefix.min(IMAGE_BATCH as u64) as usize];
+        copy_volume_span(volume.as_ref(), &dst, 0, prefix, &mut buf)
+    } else {
+        copy_volume_image(volume.as_ref(), &dst, &info, len)
     }
+    .unwrap_or_else(|error| die_error(context(error, format!("stage shared {name}"))));
     fsync_fd_timed(fd.as_raw_fd(), &path.display().to_string());
     Ok(StagedShared { dir })
 }
@@ -2186,47 +2130,12 @@ fn copy_fd_extents_to_volume(
     }
 }
 
-fn copy_fd_extents_to_new_volume(
-    fd: RawFd,
-    volume: &dyn SharedVolume,
-    len: u64,
-    name: &str,
-) -> cubestor::Result<()> {
-    let mut pos = 0u64;
-    let mut buf = vec![0u8; 1024 * 1024];
-    while pos < len {
-        let extent = match next_file_extent(fd, pos, len) {
-            Ok(None) => break,
-            Ok(Some(extent)) => extent,
-            Err(error) if extent_seek_unsupported(&error) => (FileExtentKind::Data, len - pos),
-            Err(error) => return Err(context(error, format!("seek staged {name}"))),
-        };
-        match extent {
-            (FileExtentKind::Hole, n) => {
-                // A newly created, truncated volume already reads as zero.
-                pos += n;
-            }
-            (FileExtentKind::Data, n) => {
-                let mut left = n;
-                while left > 0 {
-                    let chunk = (left as usize).min(buf.len());
-                    pread_full(fd, &mut buf[..chunk], pos)
-                        .map_err(|error| context(error, format!("read staged {name}")))?;
-                    volume
-                        .write_at(pos, &buf[..chunk])
-                        .map_err(|error| context(error, format!("write shared {name}")))?;
-                    pos += chunk as u64;
-                    left -= chunk as u64;
-                }
-            }
-        }
-    }
-    Ok(())
-}
+// A multiple of every supported block size. Bound both data and metadata I/O.
+const IMAGE_BATCH: usize = 4 * 1024 * 1024;
 
-enum ImportSource {
+enum ImageSource {
     Raw { fd: OwnedFd, size: u64 },
-    Cubestor { image: Box<ExportImage> },
+    Cubestor(Box<ExportImage>),
 }
 
 fn peek_cubestor_magic(fd: RawFd) -> bool {
@@ -2234,7 +2143,7 @@ fn peek_cubestor_magic(fd: RawFd) -> bool {
     pread_full(fd, &mut magic, CUBESTOR_OFF_MAGIC as u64).is_ok() && magic == *CUBESTOR_MAGIC
 }
 
-fn open_import_source(path: &str) -> ImportSource {
+fn open_import_source(path: &str) -> ImageSource {
     let fd = open_path(Path::new(path), libc::O_RDONLY | libc::O_CLOEXEC, 0).unwrap_or_else(|e| {
         if e.raw_os_error() == Some(libc::ENOENT) {
             die_io_coded(ErrorCode::SourceNotFound, format!("open {path}"), e);
@@ -2246,7 +2155,7 @@ fn open_import_source(path: &str) -> ImportSource {
         die(format!("{path} is not a regular file"));
     }
     if !peek_cubestor_magic(fd.as_raw_fd()) {
-        return ImportSource::Raw {
+        return ImageSource::Raw {
             fd,
             size: st.st_size as u64,
         };
@@ -2260,288 +2169,237 @@ fn open_import_source(path: &str) -> ImportSource {
     if info.virtual_size == 0 {
         die(format!("{path}: Cubestor volume virtual size is 0"));
     }
-    let map = load_map_or_die(fd.as_raw_fd(), &info, path);
-    ImportSource::Cubestor {
-        image: Box::new(ExportImage {
-            fd,
-            info,
-            map,
-            path: path.to_string(),
-        }),
-    }
+    ImageSource::Cubestor(Box::new(ExportImage::from_file(fd, info, path)))
 }
 
-fn import_source_virtual_size(source: &ImportSource) -> u64 {
-    match source {
-        ImportSource::Raw { size, .. } => *size,
-        ImportSource::Cubestor { image } => image.info.virtual_size,
-    }
-}
-
-fn import_source_default_block_size(source: &ImportSource) -> u32 {
-    match source {
-        ImportSource::Raw { .. } => CUBESTOR_BLOCK_SIZE,
-        ImportSource::Cubestor { image } => image.info.block_size,
-    }
-}
-
-fn read_import_source_page(
-    source: &ImportSource,
-    offset: u64,
-    buf: &mut [u8],
-) -> cubestor::Result<()> {
-    match source {
-        ImportSource::Raw { fd, .. } => {
-            pread_full(fd.as_raw_fd(), buf, offset).map_err(|e| context(e, "read source"))
+impl ImageSource {
+    fn virtual_size(&self) -> u64 {
+        match self {
+            Self::Raw { size, .. } => *size,
+            Self::Cubestor(image) => image.info.virtual_size,
         }
-        ImportSource::Cubestor { image } => {
-            read_cubestor_virtual_range(image, offset, buf);
-            Ok(())
+    }
+
+    fn default_block_size(&self) -> u32 {
+        match self {
+            Self::Raw { .. } => CUBESTOR_BLOCK_SIZE,
+            Self::Cubestor(image) => image.info.block_size,
+        }
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> cubestor::Result<()> {
+        match self {
+            Self::Raw { fd, .. } => {
+                pread_full(fd.as_raw_fd(), buf, offset).map_err(|e| context(e, "read source"))
+            }
+            Self::Cubestor(image) => ExportSources::single(image).read_at(offset, buf),
         }
     }
 }
 
-fn read_cubestor_virtual_range(image: &ExportImage, offset: u64, buf: &mut [u8]) {
-    let bs = image.info.block_size as u64;
-    let empty_delta: &[u8] = &[];
-    let mut page_buf = vec![0u8; image.info.block_size as usize];
-    let mut done = 0usize;
-    while done < buf.len() {
-        let virt = offset + done as u64;
-        if virt >= image.info.virtual_size {
-            buf[done..].fill(0);
-            break;
-        }
-        let page = (virt / bs) as usize;
-        let page_off = (virt % bs) as usize;
-        read_export_page(page, image, empty_delta, None, None, false, &mut page_buf);
-        let n = ((buf.len() - done) as u64).min(bs - page_off as u64) as usize;
-        buf[done..done + n].copy_from_slice(&page_buf[page_off..page_off + n]);
-        done += n;
-    }
-}
-
-fn write_imported_store_image(
-    store: &dyn SharedStore,
-    label: &str,
-    name: &str,
-    info: &CubestorHeader,
-    source: &ImportSource,
-) -> cubestor::Result<(u32, Box<dyn SharedVolume>)> {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|time| time.as_nanos())
-        .unwrap_or(0);
-    let staged_dir =
-        std::env::temp_dir().join(format!("cubestor-import-{}-{name}-{stamp}", process::id()));
-    fs::create_dir_all(&staged_dir)
-        .map_err(|error| context(error, format!("create {}", staged_dir.display())))?;
-    let staged = staged_dir.join(name);
-    let result = (|| {
-        let (blocks, staged_fd) = write_imported_image(
-            staged_dir.to_str().ok_or_else(|| {
-                Error::einval(format!(
-                    "temporary import path is not valid UTF-8: {}",
-                    staged_dir.display()
-                ))
-            })?,
-            name,
-            info,
-            source,
-            false,
-        )?;
-        let end = volume_image_len(
-            info.chunk_meta_offset,
-            info.chunk_meta_bytes,
-            info.chunk_blocks,
-            info.block_size,
-            info.chunk_count,
-        );
-        let volume = store
-            .create_volume(name, end)
-            .map_err(|error| store_error(&format!("create shared {label}/{name}"), error))?;
-        if let Err(error) =
-            copy_fd_extents_to_new_volume(staged_fd.as_raw_fd(), volume.as_ref(), end, name)
-        {
-            drop(volume);
-            let _ = store.remove_volume(name);
-            let _ = store.sync_namespace();
-            return Err(error);
-        }
-        if let Err(error) = volume.sync_data() {
-            drop(volume);
-            let _ = store.remove_volume(name);
-            let _ = store.sync_namespace();
-            return Err(context(error, format!("fdatasync shared {label}/{name}")));
-        }
-        if let Err(error) = store.sync_namespace() {
-            drop(volume);
-            let _ = store.remove_volume(name);
-            let _ = store.sync_namespace();
-            return Err(context(error, "fsync shared"));
-        }
-        Ok((blocks, volume))
-    })();
-    let _ = fs::remove_dir_all(&staged_dir);
-    let _ = staged;
-    result
-}
-
-fn populate_cubestor_image<R>(
-    fd: RawFd,
-    dest: &str,
-    info: &CubestorHeader,
-    write_local: bool,
-    mut read_page: R,
-) -> cubestor::Result<u32>
-where
-    R: FnMut(u64, &mut [u8]) -> cubestor::Result<()>,
-{
-    let end = volume_image_len(
+fn image_len(info: &CubestorHeader) -> u64 {
+    volume_image_len(
         info.chunk_meta_offset,
         info.chunk_meta_bytes,
         info.chunk_blocks,
         info.block_size,
         info.chunk_count,
-    );
-    // SAFETY: `fd` is a valid open writable image descriptor passed by caller.
-    if unsafe { libc::ftruncate(fd, end as libc::off_t) } < 0 {
-        return Err(context(
-            io::Error::last_os_error(),
-            format!("ftruncate {dest}"),
-        ));
-    }
+    )
+}
 
-    let pages = (info.virtual_size / u64::from(info.block_size)) as usize;
-    let per_chunk = info.nentries as usize;
-    let mut map = vec![0u32; per_chunk * info.chunk_count.max(1) as usize];
-    let bitmap_len = bitmap_bytes(info.nentries) as usize;
-    let mut alloc = vec![0u8; bitmap_len * info.chunk_count.max(1) as usize];
-    let mut page_buf = vec![0u8; info.block_size as usize];
-    let zero_crc = crc32c_zero_page(info.block_size);
-    let mut crcs = info
-        .data_verify()
-        .then(|| vec![zero_crc; per_chunk * info.chunk_count.max(1) as usize]);
-    let mut filled = 0u32;
-    for page in 0..pages {
-        let src_off = (page as u64) * (info.block_size as u64);
-        read_page(src_off, &mut page_buf)?;
-        if page_buf.iter().all(|&b| b == 0) {
-            continue;
-        }
-        let chunk = page / per_chunk;
-        let local_page = page % per_chunk;
-        let chunk_start = chunk * per_chunk;
-        if let Some(crcs) = crcs.as_mut() {
-            crcs[chunk_start + local_page] = crc32c(&page_buf);
-        }
-        let next = map[chunk_start..chunk_start + local_page]
-            .iter()
-            .filter(|&&entry| is_block(entry))
-            .count() as u32
-            + 1;
-        let blk = next;
-        map[chunk_start + local_page] = blk;
-        filled += 1;
-        alloc_set(
-            &mut alloc[chunk * bitmap_len..(chunk + 1) * bitmap_len],
-            blk,
-        );
-        let data_off = chunk_data_begin(
-            info.chunk_meta_offset,
-            info.chunk_meta_bytes,
-            info.chunk_blocks,
-            info.block_size,
-            chunk as u32,
-        ) + ((blk - 1) as u64) * (info.block_size as u64);
-        pwrite_full(fd, &page_buf, data_off).map_err(|e| context(e, format!("write {dest}")))?;
-    }
-    for chunk in 0..info.chunk_count.max(1) as usize {
-        let start = chunk * per_chunk;
+// Build the body once. All destinations have identical data and metadata;
+// the caller publishes their distinct headers only after syncing the body.
+fn populate_cubestor_image(
+    info: &CubestorHeader,
+    mut read: impl FnMut(u64, &mut [u8]) -> cubestor::Result<()>,
+    mut write: impl FnMut(u64, &[u8]) -> cubestor::Result<()>,
+) -> cubestor::Result<u64> {
+    let bs = info.block_size as usize;
+    let mut buf = vec![0u8; info.virtual_size.min(IMAGE_BATCH as u64) as usize];
+    let mut offset = 0u64;
+    let mut filled = 0u64;
+    for chunk in 0..info.chunk_count {
         let meta = chunk_meta_begin(
             info.chunk_meta_offset,
             info.chunk_meta_bytes,
             info.chunk_blocks,
             info.block_size,
-            chunk as u32,
+            chunk,
         );
-        store_map_at(fd, &map[start..start + per_chunk], info.block_size, meta)
-            .map_err(|e| context(e, format!("write map {dest}")))?;
-        pwrite_full(
-            fd,
-            &alloc[chunk * bitmap_len..(chunk + 1) * bitmap_len],
-            chunk_alloc_bitmap_begin(meta, info.nentries, info.block_size),
-        )
-        .map_err(|e| context(e, format!("write allocation bitmap {dest}")))?;
-        if let Some(crcs) = crcs.as_ref() {
-            let mut raw = vec![0u8; crc_bytes(info.chunk_blocks) as usize];
-            for (dst, &crc) in raw.chunks_exact_mut(4).zip(&crcs[start..start + per_chunk]) {
-                store_crc32c(dst, crc);
+        let mut map = vec![0u8; map_bytes(info.nentries) as usize];
+        let mut alloc = vec![0u8; bitmap_bytes(info.nentries) as usize];
+        let mut crcs = info.data_verify().then(|| zero_crc_table(info));
+        let mut data_off = meta + info.chunk_meta_bytes;
+        let mut blk = 0u32;
+        let mut page = 0usize;
+        while page < info.nentries as usize && offset < info.virtual_size {
+            let n = buf
+                .len()
+                .min((info.nentries as usize - page) * bs)
+                .min((info.virtual_size - offset) as usize);
+            read(offset, &mut buf[..n])?;
+            // Logical holes consume no physical blocks. Compact in place so even
+            // interspersed nonzero pages form a single write within this chunk.
+            let mut packed = 0;
+            for start in (0..n).step_by(bs) {
+                let bytes = &buf[start..start + bs];
+                if !is_all_zero(bytes) {
+                    blk += 1;
+                    patch_u32(&mut map, page * 4, blk);
+                    alloc_set(&mut alloc, blk);
+                    if let Some(crcs) = &mut crcs {
+                        store_crc32c(&mut crcs[page * 4..], crc32c(bytes));
+                    }
+                    if packed != start {
+                        buf.copy_within(start..start + bs, packed);
+                    }
+                    packed += bs;
+                }
+                page += 1;
             }
-            pwrite_full(
-                fd,
-                &raw,
+            if packed != 0 {
+                write(data_off, &buf[..packed])?;
+                data_off += packed as u64;
+            }
+            offset += n as u64;
+        }
+        filled += u64::from(blk);
+        let mut write_meta = |base: u64, bytes: &[u8]| -> cubestor::Result<()> {
+            for (i, batch) in bytes.chunks(IMAGE_BATCH).enumerate() {
+                write(base + (i * IMAGE_BATCH) as u64, batch)?;
+            }
+            Ok(())
+        };
+        write_meta(meta, &map)?;
+        write_meta(
+            chunk_alloc_bitmap_begin(meta, info.nentries, info.block_size),
+            &alloc,
+        )?;
+        if let Some(crcs) = crcs {
+            write_meta(
                 chunk_crc_begin(meta, info.chunk_blocks, info.block_size),
-            )
-            .map_err(|e| context(e, format!("write CRC table {dest}")))?;
+                &crcs,
+            )?;
         }
     }
-    fdatasync_fd(fd).map_err(|e| context(e, format!("fdatasync {dest}")))?;
-    // The bitmap just written is complete. A local header must record that,
-    // otherwise later checks treat every block as outside an empty prefix.
-    let mut stored = info.clone();
-    if write_local {
-        stored.alloc_loaded_pages = (alloc_page_count(info.nentries, info.block_size) as u32)
-            .saturating_mul(info.chunk_count.max(1));
-    }
-    write_headers(fd, &stored, dest, write_local)?;
-    fdatasync_fd(fd).map_err(|e| context(e, format!("fdatasync {dest}")))?;
     Ok(filled)
 }
 
-fn write_imported_image(
-    dir: &str,
+// The whole allocation bitmap is initialized, including its zero tail.
+fn mark_alloc_loaded(info: &mut CubestorHeader) {
+    info.alloc_loaded_pages =
+        (alloc_page_count(info.nentries, info.block_size) as u32).saturating_mul(info.chunk_count);
+}
+
+struct ImportTarget<'a> {
+    store: &'a dyn SharedStore,
+    volume: Box<dyn SharedVolume>,
+    path: String,
+    write_local: bool,
+}
+
+fn write_imported_images(
+    shared: &SharedEnd,
+    local_dir: Option<&str>,
+    overlay: bool,
     name: &str,
     info: &CubestorHeader,
-    source: &ImportSource,
-    write_local: bool,
-) -> cubestor::Result<(u32, OwnedFd)> {
-    let dest = path_join_str(dir, name);
-    let fd = match open_directory_volume(
-        dir,
-        name,
-        libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
-        0o644,
-    ) {
-        Ok(fd) => fd,
-        Err(e) if e.errno == libc::EEXIST => {
-            return Err(Error::eexist(format!("{dest} already exists"))
-                .with_code(ErrorCode::VolumeAlreadyExists));
+    source: &ImageSource,
+) -> cubestor::Result<u64> {
+    let directory;
+    let first: &dyn SharedStore = match shared {
+        SharedEnd::Directory(dir) => {
+            directory = DirectoryShared::open(Path::new(dir))?;
+            &directory
         }
-        Err(e) => return Err(context(e, format!("create {dest}"))),
+        SharedEnd::Store(store, _) => store.as_ref(),
     };
-    if let Err(e) = lock_file_ex(fd.as_raw_fd()) {
-        let _ = fs::remove_file(&dest);
-        return Err(context(e, format!("flock {dest}")));
+    let local = local_dir
+        .map(|dir| DirectoryShared::open(Path::new(dir)))
+        .transpose()?;
+    let mut targets = vec![(first, shared_label(shared), !overlay)];
+    if let (Some(store), Some(dir)) = (&local, local_dir) {
+        targets.push((store, dir, true));
     }
-    let fail = |msg: Error| -> cubestor::Result<(u32, OwnedFd)> {
-        let _ = fs::remove_file(&dest);
-        let _ = fsync_dir(Path::new(dir));
-        Err(msg)
-    };
-    let filled =
-        match populate_cubestor_image(fd.as_raw_fd(), &dest, info, write_local, |offset, buf| {
-            read_import_source_page(source, offset, buf)
-        }) {
-            Ok(filled) => filled,
-            Err(e) => return fail(e),
-        };
-    if let Err(e) = fsync_dir(Path::new(dir)) {
-        let _ = fs::remove_file(&dest);
-        let _ = fsync_dir(Path::new(dir));
-        return Err(context(e, format!("fsync {dir}")));
+
+    // Reserve shared first so concurrent importers cannot acquire each other's
+    // local file. Only successfully created volumes belong to this rollback.
+    let mut created = Vec::new();
+    let result = (|| {
+        for (store, dir, write_local) in targets {
+            let path = path_join_str(dir, name);
+            let volume = store
+                .create_volume(name, image_len(info))
+                .map_err(|e| store_error(&path, e))?;
+            let lock = volume.lock_exclusive(false);
+            created.push(ImportTarget {
+                store,
+                volume,
+                path,
+                write_local,
+            });
+            match lock {
+                Ok(true) => {}
+                // Older plugins support exclusive creation but not advisory locks.
+                Err(e)
+                    if !write_local
+                        && matches!(shared, SharedEnd::Store(..))
+                        && e.raw_os_error() == Some(libc::ENOTSUP) => {}
+                Ok(false) => return Err(Error::ebusy(format!("flock {dir}/{name}"))),
+                Err(e) => return Err(context(e, format!("flock {dir}/{name}"))),
+            }
+        }
+        let filled = populate_cubestor_image(
+            info,
+            |offset, buf| source.read_at(offset, buf),
+            |offset, buf| {
+                for target in &created {
+                    target
+                        .volume
+                        .write_at(offset, buf)
+                        .map_err(|e| context(e, format!("write {}", target.path)))?;
+                }
+                Ok(())
+            },
+        )?;
+        for target in &created {
+            target
+                .volume
+                .sync_data()
+                .map_err(|e| context(e, format!("fdatasync {}", target.path)))?;
+        }
+        for target in &created {
+            let mut header = info.clone();
+            if target.write_local {
+                mark_alloc_loaded(&mut header);
+                if overlay {
+                    header.local_flags |= CUBESTOR_L_F_RECLAIMABLE | CUBESTOR_L_F_READONLY;
+                }
+            }
+            write_volume_headers(
+                target.volume.as_ref(),
+                &header,
+                &target.path,
+                target.write_local,
+            )?;
+            target
+                .volume
+                .sync_data()
+                .map_err(|e| context(e, format!("fdatasync {}", target.path)))?;
+            target
+                .store
+                .sync_namespace()
+                .map_err(|e| context(e, format!("fsync {}", target.path)))?;
+        }
+        Ok(filled)
+    })();
+    if result.is_err() {
+        for target in created.into_iter().rev() {
+            let _ = target.store.remove_volume(name);
+            let _ = target.store.sync_namespace();
+        }
     }
-    Ok((filled, fd))
+    result
 }
 
 fn cmd_import(args: &[String], overlay: bool) {
@@ -2606,11 +2464,11 @@ fn cmd_import(args: &[String], overlay: bool) {
     let shared_name = shared_label(&shared).to_string();
 
     let source = open_import_source(file);
-    let block_size = block_size_arg.unwrap_or_else(|| import_source_default_block_size(&source));
+    let block_size = block_size_arg.unwrap_or_else(|| source.default_block_size());
     cache
         .validate_block_size(block_size, 0)
         .unwrap_or_else(|e| die_error(e));
-    let virtual_size = import_source_virtual_size(&source);
+    let virtual_size = source.virtual_size();
     if virtual_size == 0 || virtual_size % (block_size as u64) != 0 {
         die(format!(
             "virtual size must be a positive multiple of {block_size}"
@@ -2643,41 +2501,9 @@ fn cmd_import(args: &[String], overlay: bool) {
     // An import is a new volume even for a FULL Cubestor source.
     cache.resolve(&info).initialize_volume(&mut info);
 
-    let (blocks, _shared_guard) = match &shared {
-        SharedEnd::Directory(dir) => {
-            match write_imported_image(dir, name, &info, &source, !overlay) {
-                Ok((imported, fd)) => (imported, CreatedShared::Fd(fd)),
-                Err(e) => die_error(e),
-            }
-        }
-        SharedEnd::Store(store, label) => {
-            match write_imported_store_image(store.as_ref(), label, name, &info, &source) {
-                Ok((imported, volume)) => (imported, CreatedShared::Volume(volume)),
-                Err(e) => die_error(e),
-            }
-        }
-    };
+    let blocks = write_imported_images(&shared, local_dir, overlay, name, &info, &source)
+        .unwrap_or_else(|e| die_error(e));
     if let Some(local) = local_dir {
-        let mut local_info = info.clone();
-        local_info.local_flags |= CUBESTOR_L_F_RECLAIMABLE | CUBESTOR_L_F_READONLY;
-        let _local_guard = match write_imported_image(local, name, &local_info, &source, true) {
-            Ok(result) => result.1,
-            Err(e) => {
-                drop(_shared_guard);
-                match &shared {
-                    SharedEnd::Directory(dir) => {
-                        let shared_path = path_join_str(dir, name);
-                        let _ = fs::remove_file(&shared_path);
-                        let _ = fsync_dir(Path::new(dir));
-                    }
-                    SharedEnd::Store(store, _) => {
-                        let _ = store.remove_volume(name);
-                        let _ = store.sync_namespace();
-                    }
-                }
-                die_error(e);
-            }
-        };
         say!(
             "imported {file} -> {shared_name}/{name} and {local}/{name} bytes {virtual_size} blocks {blocks}"
         );
@@ -3325,35 +3151,6 @@ fn cmd_clone(args: &[String]) {
 fn crash_at(point: &str) {
     if env::var("CUBESTOR_CRASH_AT").ok().as_deref() == Some(point) {
         process::exit(99);
-    }
-}
-
-fn read_block_or_die(
-    fd: RawFd,
-    info: &CubestorHeader,
-    page: u64,
-    ent: u32,
-    buf: &mut [u8],
-    path: &str,
-) {
-    let blk = block_index(ent);
-    if blk == 0 || blk > info.block_count {
-        die_errno(
-            libc::EIO,
-            format!("{path}: block {blk} is outside the file"),
-        );
-    }
-    let chunk = page / u64::from(info.chunk_blocks);
-    let data = chunk_data_begin(
-        info.chunk_meta_offset,
-        info.chunk_meta_bytes,
-        info.chunk_blocks,
-        info.block_size,
-        chunk as u32,
-    );
-    let off = data + ((blk - 1) as u64) * (info.block_size as u64);
-    if let Err(e) = pread_full(fd, buf, off) {
-        die_io(format!("read {path}"), e);
     }
 }
 
@@ -5944,143 +5741,93 @@ struct DiffSpan {
     kind: Option<&'static str>,
 }
 
-fn push_diff_span(spans: &mut Vec<DiffSpan>, offset: u64, length: u64, kind: Option<&'static str>) {
-    if length == 0 {
-        return;
-    }
-    if let Some(last) = spans.last_mut() {
-        if last.kind == kind && last.offset + last.length == offset {
-            last.length += length;
+// Only the first 32 spans are printed. Keep the last hidden span to merge
+// adjacent changes across batches without retaining every differing byte.
+#[derive(Default)]
+struct DiffSpans {
+    shown: Vec<DiffSpan>,
+    last_hidden: Option<DiffSpan>,
+    truncated: u64,
+}
+
+impl DiffSpans {
+    fn push(&mut self, offset: u64, length: u64, kind: Option<&'static str>) {
+        if length == 0 {
             return;
         }
+        if let Some(last) = self.last_hidden.as_mut().or(self.shown.last_mut()) {
+            if last.kind == kind && last.offset + last.length == offset {
+                last.length += length;
+                return;
+            }
+        }
+        let span = DiffSpan {
+            offset,
+            length,
+            kind,
+        };
+        if self.shown.len() < 32 {
+            self.shown.push(span);
+        } else {
+            self.truncated += 1;
+            self.last_hidden = Some(span);
+        }
     }
-    spans.push(DiffSpan {
-        offset,
-        length,
-        kind,
-    });
 }
 
 fn diff_bytes(
-    spans: &mut Vec<DiffSpan>,
+    spans: &mut DiffSpans,
     base: u64,
     left: &[u8],
     right: &[u8],
     kind: Option<&'static str>,
 ) {
-    let n = left.len().min(right.len());
-    let mut i = 0;
-    while i < n {
-        if left[i] == right[i] {
-            i += 1;
+    // A single differing byte should not force a byte scan of a whole batch.
+    const STEP: usize = 4096;
+    for (page, (a, b)) in left.chunks(STEP).zip(right.chunks(STEP)).enumerate() {
+        if a == b {
             continue;
         }
-        let start = i;
-        while i < n && left[i] != right[i] {
-            i += 1;
+        let mut i = 0;
+        while i < a.len() {
+            if a[i] == b[i] {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < a.len() && a[i] != b[i] {
+                i += 1;
+            }
+            spans.push(
+                base + (page * STEP + start) as u64,
+                (i - start) as u64,
+                kind,
+            );
         }
-        push_diff_span(spans, base + start as u64, (i - start) as u64, kind);
     }
 }
 
-fn finish_diff(label: &str, spans: &[DiffSpan]) {
-    if spans.is_empty() {
+fn finish_diff(label: &str, spans: &DiffSpans) {
+    if spans.shown.is_empty() {
         println!("same {label}");
         return;
     }
     println!("differ {label}");
-    const SHOWN: usize = 32;
-    for span in spans.iter().take(SHOWN) {
+    for span in &spans.shown {
         match span.kind {
             Some(kind) => println!("offset {} length {} {kind}", span.offset, span.length),
             None => println!("offset {} length {}", span.offset, span.length),
         }
     }
-    if spans.len() > SHOWN {
-        println!("truncated {}", spans.len() - SHOWN);
+    if spans.truncated != 0 {
+        println!("truncated {}", spans.truncated);
     }
-    println!("different {}", spans.len());
+    println!("different {}", spans.shown.len() as u64 + spans.truncated);
     debug_report();
     process::exit(1);
 }
 
-enum DiffSide {
-    Raw {
-        path: String,
-        fd: OwnedFd,
-        size: u64,
-    },
-    Image {
-        path: String,
-        fd: OwnedFd,
-        info: Box<CubestorHeader>,
-        map: Vec<u32>,
-    },
-}
-
-fn diff_side_size(side: &DiffSide) -> u64 {
-    match side {
-        DiffSide::Raw { size, .. } => *size,
-        DiffSide::Image { info, .. } => info.virtual_size,
-    }
-}
-
-fn diff_side_path(side: &DiffSide) -> &str {
-    match side {
-        DiffSide::Raw { path, .. } | DiffSide::Image { path, .. } => path,
-    }
-}
-
-fn read_diff_side(side: &DiffSide, offset: u64, buf: &mut [u8]) {
-    buf.fill(0);
-    match side {
-        DiffSide::Raw { fd, size, path } => {
-            if offset >= *size || buf.is_empty() {
-                return;
-            }
-            let n = ((*size - offset) as usize).min(buf.len());
-            if let Err(e) = pread_full(fd.as_raw_fd(), &mut buf[..n], offset) {
-                die_io(format!("read {path}"), e);
-            }
-        }
-        DiffSide::Image {
-            fd,
-            info,
-            map,
-            path,
-            ..
-        } => {
-            let bs = info.block_size as u64;
-            let mut done = 0usize;
-            let mut block = vec![0u8; info.block_size as usize];
-            while done < buf.len() {
-                let at = offset + done as u64;
-                if at >= info.virtual_size {
-                    break;
-                }
-                let page = (at / bs) as usize;
-                let page_off = (at % bs) as usize;
-                let take = (buf.len() - done)
-                    .min(info.block_size as usize - page_off)
-                    .min((info.virtual_size - at) as usize);
-                if page < map.len() && is_block(map[page]) {
-                    read_block_or_die(
-                        fd.as_raw_fd(),
-                        info,
-                        page as u64,
-                        map[page],
-                        &mut block,
-                        path,
-                    );
-                    buf[done..done + take].copy_from_slice(&block[page_off..page_off + take]);
-                }
-                done += take;
-            }
-        }
-    }
-}
-
-fn open_diff_side(path: &str) -> DiffSide {
+fn open_diff_side(path: &str) -> ImageSource {
     let fd = open_path(Path::new(path), libc::O_RDONLY | libc::O_CLOEXEC, 0)
         .unwrap_or_else(|e| die_io(format!("open {path}"), e));
     let meta = fs::metadata(path).unwrap_or_else(|e| die_io(format!("stat {path}"), e));
@@ -6088,18 +5835,9 @@ fn open_diff_side(path: &str) -> DiffSide {
         die(format!("{path} is not a regular file"));
     }
     match read_header(fd.as_raw_fd()) {
-        Ok(info) => {
-            let map = load_map_or_die(fd.as_raw_fd(), &info, path);
-            DiffSide::Image {
-                path: path.to_string(),
-                fd,
-                info: Box::new(info),
-                map,
-            }
-        }
+        Ok(info) => ImageSource::Cubestor(Box::new(ExportImage::from_file(fd, info, path))),
         Err(e) if peek_cubestor_magic(fd.as_raw_fd()) => die_error(context(e, path)),
-        Err(_) => DiffSide::Raw {
-            path: path.to_string(),
+        Err(_) => ImageSource::Raw {
             fd,
             size: meta.len(),
         },
@@ -6142,25 +5880,29 @@ fn resolve_diff_path(token: &str) -> String {
     }
 }
 
-fn compare_diff_sides(label: &str, left: &DiffSide, right: &DiffSide) {
-    let left_size = diff_side_size(left);
-    let right_size = diff_side_size(right);
+fn compare_diff_sides(label: &str, left: &ImageSource, right: &ImageSource) {
+    let left_size = left.virtual_size();
+    let right_size = right.virtual_size();
     let overlap = left_size.min(right_size);
-    let mut spans = Vec::new();
+    let mut spans = DiffSpans::default();
     let mut offset = 0u64;
-    let mut left_buf = vec![0u8; 65536];
-    let mut right_buf = vec![0u8; 65536];
+    let batch = overlap.min(IMAGE_BATCH as u64) as usize;
+    let mut left_buf = vec![0u8; batch];
+    let mut right_buf = vec![0u8; batch];
     while offset < overlap {
         let n = ((overlap - offset) as usize).min(left_buf.len());
-        read_diff_side(left, offset, &mut left_buf[..n]);
-        read_diff_side(right, offset, &mut right_buf[..n]);
+        left.read_at(offset, &mut left_buf[..n])
+            .unwrap_or_else(|e| die_error(e));
+        right
+            .read_at(offset, &mut right_buf[..n])
+            .unwrap_or_else(|e| die_error(e));
         if left_buf[..n] != right_buf[..n] {
             diff_bytes(&mut spans, offset, &left_buf[..n], &right_buf[..n], None);
         }
         offset += n as u64;
     }
     if left_size != right_size {
-        push_diff_span(&mut spans, overlap, left_size.abs_diff(right_size), None);
+        spans.push(overlap, left_size.abs_diff(right_size), None);
     }
     finish_diff(label, &spans);
 }
@@ -6171,91 +5913,78 @@ fn diff_two_files(left: &str, right: &str) {
     let left_side = open_diff_side(&left_path);
     let right_side = open_diff_side(&right_path);
     compare_diff_sides(
-        &format!(
-            "{} {}",
-            diff_side_path(&left_side),
-            diff_side_path(&right_side)
-        ),
+        &format!("{left_path} {right_path}"),
         &left_side,
         &right_side,
     );
 }
 
-fn diff_overlay_layer(name: &str, local_dir: &str, shared_dir: &str) {
+fn diff_overlay_layer(name: &str, local_dir: &str, end: &SharedEnd) {
     check_valid_name(name);
     let local_path = path_join_str(local_dir, name);
-    let shared_path = path_join_str(shared_dir, name);
-    let local_fd = open_path(Path::new(&local_path), libc::O_RDONLY | libc::O_CLOEXEC, 0)
-        .unwrap_or_else(|e| die_io_volume(Path::new(local_dir), format!("open {local_path}"), e));
-    let shared_fd =
-        open_directory_volume_or_die(shared_dir, name, libc::O_RDONLY | libc::O_CLOEXEC);
-    let local_info = load_info(local_fd.as_raw_fd(), &local_path);
-    let shared_info = load_info(shared_fd.as_raw_fd(), &shared_path);
-    let local_map = load_map_or_die(local_fd.as_raw_fd(), &local_info, &local_path);
-    let shared_map = load_map_or_die(shared_fd.as_raw_fd(), &shared_info, &shared_path);
-    let shared_side = DiffSide::Image {
-        path: shared_path,
-        fd: shared_fd,
-        info: Box::new(shared_info.clone()),
-        map: shared_map,
-    };
-
+    let local = open_export_image(&local_path);
+    let shared = open_shared_image(end, name);
+    let local_info = &local.info;
+    let shared_info = &shared.info;
     let overlap = local_info.virtual_size.min(shared_info.virtual_size);
-    let block = local_info.block_size as u64;
-    let mut spans = Vec::new();
-    let mut local_block = vec![0u8; local_info.block_size as usize];
-    let mut shared_bytes = vec![0u8; local_info.block_size as usize];
-    for page in 0..(local_info.virtual_size / u64::from(local_info.block_size)) {
-        let off = page * block;
-        if off >= overlap {
-            break;
-        }
-        let ent = local_map[page as usize];
-        if ent == CUBESTOR_ABSENT {
+    let bs = local_info.block_size as usize;
+    let mut spans = DiffSpans::default();
+    let batch = overlap.min(IMAGE_BATCH as u64) as usize;
+    let mut left = vec![0u8; batch];
+    let mut right = vec![0u8; batch];
+    let mut page = 0;
+    let pages = overlap.div_ceil(bs as u64) as usize;
+    while page < pages {
+        if local.map[page] == CUBESTOR_ABSENT {
+            page += 1;
             continue;
         }
-        let len = block.min(overlap - off) as usize;
-        let kind = if ent == CUBESTOR_ZERO {
-            "local-zero"
-        } else if is_block(ent) {
-            read_block_or_die(
-                local_fd.as_raw_fd(),
-                &local_info,
-                page,
-                ent,
-                &mut local_block,
-                &local_path,
-            );
-            if is_cached(ent) {
+        // Skip inherited pages entirely, including their remote reads.
+        let first = page;
+        while page < pages && page - first < IMAGE_BATCH / bs && local.map[page] != CUBESTOR_ABSENT
+        {
+            let ent = local.map[page];
+            if ent != CUBESTOR_ZERO && !is_block(ent) {
+                die_coded(
+                    ErrorCode::VolumeCorrupt,
+                    libc::EIO,
+                    format!("{local_path}: invalid map entry {ent}"),
+                );
+            }
+            page += 1;
+        }
+        let offset = (first * bs) as u64;
+        let len = ((page - first) * bs).min((overlap - offset) as usize);
+        ExportSources::single(&local)
+            .read_at(offset, &mut left[..len])
+            .unwrap_or_else(|e| die_error(e));
+        ExportSources::single(&shared)
+            .read_at(offset, &mut right[..len])
+            .unwrap_or_else(|e| die_error(e));
+        if left[..len] == right[..len] {
+            continue;
+        }
+        for start in (0..len).step_by(bs) {
+            let ent = local.map[first + start / bs];
+            let kind = if ent == CUBESTOR_ZERO {
+                "local-zero"
+            } else if is_cached(ent) {
                 "cache"
             } else {
                 "local-data"
-            }
-        } else {
-            die_coded(
-                ErrorCode::VolumeCorrupt,
-                libc::EIO,
-                format!("{local_path}: invalid map entry {ent}"),
+            };
+            let end = len.min(start + bs);
+            diff_bytes(
+                &mut spans,
+                offset + start as u64,
+                &left[start..end],
+                &right[start..end],
+                Some(kind),
             );
-        };
-        let local_bytes = if ent == CUBESTOR_ZERO {
-            local_block[..len].fill(0);
-            &local_block[..len]
-        } else {
-            &local_block[..len]
-        };
-        read_diff_side(&shared_side, off, &mut shared_bytes[..len]);
-        diff_bytes(
-            &mut spans,
-            off,
-            local_bytes,
-            &shared_bytes[..len],
-            Some(kind),
-        );
+        }
     }
     if local_info.virtual_size != shared_info.virtual_size {
-        push_diff_span(
-            &mut spans,
+        spans.push(
             overlap,
             local_info.virtual_size.abs_diff(shared_info.virtual_size),
             None,
@@ -6298,17 +6027,7 @@ fn cmd_diff(args: &[String]) {
             die("diff --layer needs --local-dir, --shared-dir, and one name");
         };
         match resolve_shared(shared_dir) {
-            Some(SharedEnd::Directory(shared_dir)) => {
-                diff_overlay_layer(name, local_dir, &shared_dir)
-            }
-            Some(SharedEnd::Store(store, _)) => {
-                let staged = stage_shared_volume(store.as_ref(), name, None);
-                let shared_dir = staged
-                    .dir
-                    .to_str()
-                    .unwrap_or_else(|| die("temporary path is not utf-8"));
-                diff_overlay_layer(name, local_dir, shared_dir);
-            }
+            Some(end) => diff_overlay_layer(name, local_dir, &end),
             None => die("diff --layer needs --local-dir, --shared-dir, and one name"),
         }
         return;
@@ -6841,11 +6560,36 @@ impl Drop for UnlinkOnDrop {
     }
 }
 
+enum ImageData {
+    File(OwnedFd),
+    Volume(Box<dyn SharedVolume>),
+}
+
 struct ExportImage {
-    fd: OwnedFd,
+    data: ImageData,
     info: CubestorHeader,
     map: Vec<u32>,
     path: String,
+}
+
+impl ExportImage {
+    fn from_file(fd: OwnedFd, info: CubestorHeader, path: &str) -> Self {
+        // A partial trailing page would exceed the map or the final batch.
+        if !info.virtual_size.is_multiple_of(u64::from(info.block_size)) {
+            die_coded(
+                ErrorCode::VolumeCorrupt,
+                libc::EIO,
+                format!("{path}: virtual size is not block aligned"),
+            );
+        }
+        let map = load_map_or_die(fd.as_raw_fd(), &info, path);
+        Self {
+            data: ImageData::File(fd),
+            info,
+            map,
+            path: path.to_string(),
+        }
+    }
 }
 
 fn open_export_image(path: &str) -> ExportImage {
@@ -6858,12 +6602,28 @@ fn open_export_image(path: &str) -> ExportImage {
         )
     });
     let info = load_info(fd.as_raw_fd(), path);
-    let map = load_map_or_die(fd.as_raw_fd(), &info, path);
-    ExportImage {
-        fd,
-        info,
-        map,
-        path: path.to_string(),
+    ExportImage::from_file(fd, info, path)
+}
+
+fn open_shared_image(end: &SharedEnd, name: &str) -> ExportImage {
+    let path = path_join_str(shared_label(end), name);
+    match end {
+        SharedEnd::Directory(_) => open_export_image(&path),
+        SharedEnd::Store(store, _) => {
+            // Read only selected ranges, without staging a full remote image.
+            let volume = store
+                .open_volume(name, false)
+                .unwrap_or_else(|e| die_error(store_open_error(&format!("open shared {name}"), e)));
+            let sink = VolSink(volume.as_ref());
+            let info = load_info_sink(&sink, &path);
+            let map = load_map_sink(&sink, &info, &path);
+            ExportImage {
+                data: ImageData::Volume(volume),
+                info,
+                map,
+                path,
+            }
+        }
     }
 }
 
@@ -6918,86 +6678,122 @@ fn open_follow_parent(dir: &str, child: &ExportImage, follow_enabled: bool) -> O
         }
     }
     Some(ExportImage {
-        fd,
+        data: ImageData::File(fd),
         info,
         map,
         path,
     })
 }
 
-fn read_mapped_page(image: &ExportImage, page: usize, ent: u32, buf: &mut [u8]) {
-    read_block_or_die(
-        image.fd.as_raw_fd(),
-        &image.info,
-        page as u64,
-        ent,
-        buf,
-        &image.path,
-    );
+struct ExportSources<'a> {
+    local: &'a ExportImage,
+    shared: Option<&'a ExportImage>,
+    // Only set when follow is enabled and the parent passed identity checks.
+    parent: Option<&'a ExportImage>,
+    delta: &'a [u8],
 }
 
-fn read_export_page(
-    page: usize,
-    local: &ExportImage,
-    delta: &[u8],
-    shared: Option<&ExportImage>,
-    parent: Option<&ExportImage>,
-    follow_enabled: bool,
-    buf: &mut [u8],
-) {
-    buf.fill(0);
-    let ent = local.map.get(page).copied().unwrap_or(CUBESTOR_ABSENT);
-    if ent == CUBESTOR_ZERO {
-        return;
-    }
-    if is_block(ent) {
-        let blk = block_index(ent);
-        if blk == 0 || blk > local.info.block_count {
-            die_errno(
-                libc::EIO,
-                format!("{}: block {blk} is outside the file", local.path),
-            );
+impl<'a> ExportSources<'a> {
+    fn single(local: &'a ExportImage) -> Self {
+        Self {
+            local,
+            shared: None,
+            parent: None,
+            delta: &[],
         }
-        let follow = follow_enabled
-            && (local.info.local_flags & CUBESTOR_L_F_FOLLOW) != 0
-            && !delta_bit(delta, page, local.info.nentries);
-        if follow {
-            if let Some(parent) = parent {
-                if let Some(parent_ent) = parent.map.get(page).copied() {
-                    if is_block(parent_ent) && block_index(parent_ent) == blk {
-                        read_mapped_page(parent, page, parent_ent, buf);
-                        return;
-                    }
+    }
+
+    fn resolve(&self, page: usize) -> cubestor::Result<Option<(&'a ExportImage, u64)>> {
+        let local = self.local;
+        let ent = local.map.get(page).copied().unwrap_or(CUBESTOR_ABSENT);
+        let (image, blk) = match ent {
+            CUBESTOR_ZERO => return Ok(None),
+            CUBESTOR_ABSENT => {
+                if local.info.global_flags & CUBESTOR_G_F_FULL != 0 {
+                    return Ok(None);
                 }
+                let Some(shared) = self.shared else {
+                    return Ok(None);
+                };
+                let sent = shared.map.get(page).copied().unwrap_or(CUBESTOR_ABSENT);
+                if !is_block(sent) {
+                    return Ok(None);
+                }
+                (shared, block_index(sent))
             }
+            ent if is_block(ent) => {
+                let blk = block_index(ent);
+                let parent = self.parent.filter(|parent| {
+                    !delta_bit(self.delta, page, local.info.nentries)
+                        && parent
+                            .map
+                            .get(page)
+                            .is_some_and(|&p| is_block(p) && block_index(p) == blk)
+                });
+                (parent.unwrap_or(local), blk)
+            }
+            _ => {
+                return Err(Error::eio(format!(
+                    "{}: invalid map entry {ent}",
+                    local.path
+                )))
+            }
+        };
+        let info = &image.info;
+        if blk > info.block_count {
+            return Err(Error::eio(format!(
+                "{}: block {blk} is outside the file",
+                image.path
+            )));
         }
-        read_mapped_page(local, page, ent, buf);
-        return;
-    }
-    if ent != CUBESTOR_ABSENT {
-        die_errno(
-            libc::EIO,
-            format!("{}: invalid map entry {ent}", local.path),
+        let base = chunk_data_begin(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            (page / info.chunk_blocks as usize) as u32,
         );
+        Ok(Some((
+            image,
+            base + u64::from(blk - 1) * u64::from(info.block_size),
+        )))
     }
-    if (local.info.global_flags & CUBESTOR_G_F_FULL) != 0 {
-        return;
+
+    // Resolve each logical page before merging: adjacent pages can switch
+    // layers, cross chunk metadata, or point to remapped physical blocks.
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> cubestor::Result<()> {
+        let bs = self.local.info.block_size as u64;
+        let mut done = 0;
+        while done < buf.len() {
+            let at = offset + done as u64;
+            let mut page = (at / bs) as usize;
+            let within = at % bs;
+            let mut len = (buf.len() - done).min((bs - within) as usize);
+            if let Some((image, base)) = self.resolve(page)? {
+                let off = base + within;
+                while done + len < buf.len() {
+                    page += 1;
+                    let Some((next, addr)) = self.resolve(page)? else {
+                        break;
+                    };
+                    if !std::ptr::eq(image, next) || addr != off + len as u64 {
+                        break;
+                    }
+                    len += (buf.len() - done - len).min(bs as usize);
+                }
+                let bytes = &mut buf[done..done + len];
+                match &image.data {
+                    ImageData::File(fd) => pread_full(fd.as_raw_fd(), bytes, off),
+                    ImageData::Volume(volume) => volume.read_at(off, bytes),
+                }
+                .map_err(|e| context(e, format!("read {}", image.path)))?;
+            } else {
+                buf[done..done + len].fill(0);
+            }
+            done += len;
+        }
+        Ok(())
     }
-    let Some(shared) = shared else {
-        return;
-    };
-    let sent = shared.map.get(page).copied().unwrap_or(CUBESTOR_ABSENT);
-    if !is_block(sent) {
-        return;
-    }
-    let blk = block_index(sent);
-    if blk == 0 || blk > shared.info.block_count {
-        die_errno(
-            libc::EIO,
-            format!("{}: block {blk} is outside the file", shared.path),
-        );
-    }
-    read_mapped_page(shared, page, sent, buf);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -7016,81 +6812,50 @@ fn parse_export_format(raw: &str) -> ExportFormat {
     }
 }
 
-fn write_exported_raw(
-    local: &ExportImage,
-    shared: Option<&ExportImage>,
-    parent: Option<&ExportImage>,
-    delta: &[u8],
-    follow_enabled: bool,
-    dest: &str,
-) -> u64 {
-    let size = local.info.virtual_size;
-    let out_fd = match open_path(
-        Path::new(dest),
-        libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
-        0o666,
-    ) {
-        Ok(fd) => fd,
-        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
-            die_errno(libc::EEXIST, format!("{dest} already exists"))
-        }
-        Err(e) => die_io(format!("open {dest}"), e),
-    };
-    let mut unlink_guard = UnlinkOnDrop(Some(PathBuf::from(dest)));
-    // SAFETY: `out_fd` is a valid open writable destination descriptor.
-    if unsafe { libc::ftruncate(out_fd.as_raw_fd(), size as libc::off_t) } < 0 {
-        die_io(format!("ftruncate {dest}"), io::Error::last_os_error());
-    }
-    let bs = local.info.block_size as usize;
-    let mut page_buf = vec![0u8; bs];
+fn write_exported_raw(src: &ExportSources<'_>, fd: RawFd, dest: &str) -> cubestor::Result<u64> {
+    let size = src.local.info.virtual_size;
+    ftruncate_fd(fd, size).map_err(|e| context(e, format!("ftruncate {dest}")))?;
+    let bs = src.local.info.block_size as usize;
+    let mut buf = vec![0u8; size.min(IMAGE_BATCH as u64) as usize];
     let mut written = 0u64;
-    let pages = (local.info.virtual_size / u64::from(local.info.block_size)) as usize;
-    for page in 0..pages {
-        read_export_page(
-            page,
-            local,
-            delta,
-            shared,
-            parent,
-            follow_enabled,
-            &mut page_buf,
-        );
-        if page_buf.iter().all(|&b| b == 0) {
-            continue;
+    let mut offset = 0;
+    while offset < size {
+        let n = buf.len().min((size - offset) as usize);
+        src.read_at(offset, &mut buf[..n])?;
+        // RAW offsets are logical: never write across a zero page.
+        let mut start = 0;
+        for end in (0..=n).step_by(bs) {
+            if end == n || is_all_zero(&buf[end..end + bs]) {
+                if start < end {
+                    pwrite_full(fd, &buf[start..end], offset + start as u64)
+                        .map_err(|e| context(e, format!("write {dest}")))?;
+                    written += (end - start) as u64;
+                }
+                start = end + bs;
+            }
         }
-        let at = (page as u64) * (bs as u64);
-        if let Err(e) = pwrite_full(out_fd.as_raw_fd(), &page_buf, at) {
-            die_io(format!("write {dest}"), e);
-        }
-        written += bs as u64;
+        offset += n as u64;
     }
-    fsync_fd_timed(out_fd.as_raw_fd(), dest);
-    drop(out_fd);
-    unlink_guard.0 = None;
-    written
+    Ok(written)
 }
 
 fn write_exported_cubestor(
-    local: &ExportImage,
-    shared: Option<&ExportImage>,
-    parent: Option<&ExportImage>,
-    delta: &[u8],
-    follow_enabled: bool,
+    src: &ExportSources<'_>,
+    fd: RawFd,
     name: &str,
     dest: &str,
-) -> u32 {
-    let mut info = match CubestorHeader::with_journal_verify(
+) -> cubestor::Result<u64> {
+    let local = src.local;
+    let mut info = CubestorHeader::with_journal_verify(
         local.info.virtual_size,
         name,
         "",
         local.info.block_size,
         0,
         local.info.data_verify(),
-    ) {
-        Ok(h) => h,
-        Err(e) => die_errno(e.errno, format!("size: {e}")),
-    };
-    info.uuid = new_volume_uuid().unwrap_or_else(|e| die_io("uuid", e));
+    )
+    .map_err(|e| context(e, "size"))?;
+    info.uuid = new_volume_uuid().map_err(|e| context(e, "uuid"))?;
     info.priority = 0;
     info.block_count = info.nentries;
     info.global_flags |= CUBESTOR_G_F_FULL;
@@ -7099,6 +6864,21 @@ fn write_exported_cubestor(
     info.last_sync_time = now;
     info.last_meta_write_time = now;
 
+    lock_file_ex(fd).map_err(|e| context(e, format!("flock {dest}")))?;
+    ftruncate_fd(fd, image_len(&info)).map_err(|e| context(e, format!("ftruncate {dest}")))?;
+    let blocks = populate_cubestor_image(
+        &info,
+        |offset, buf| src.read_at(offset, buf),
+        |offset, buf| pwrite_full(fd, buf, offset).map_err(|e| context(e, format!("write {dest}"))),
+    )?;
+    fdatasync_fd(fd).map_err(|e| context(e, format!("fdatasync {dest}")))?;
+    mark_alloc_loaded(&mut info);
+    write_headers(fd, &info, dest, true)?;
+    Ok(blocks)
+}
+
+fn finish_export(format: ExportFormat, src: &ExportSources<'_>, name: &str, dest: &str) {
+    let size = src.local.info.virtual_size;
     let out_fd = match open_path(
         Path::new(dest),
         libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
@@ -7111,66 +6891,34 @@ fn write_exported_cubestor(
         Err(e) => die_io(format!("open {dest}"), e),
     };
     let mut unlink_guard = UnlinkOnDrop(Some(PathBuf::from(dest)));
-    if let Err(e) = lock_file_ex(out_fd.as_raw_fd()) {
-        die_error(context(e, format!("flock {dest}")));
-    }
-    let blocks = populate_cubestor_image(out_fd.as_raw_fd(), dest, &info, true, |offset, buf| {
-        let bs = info.block_size as u64;
-        if offset % bs != 0 || buf.len() as u64 != bs {
-            return Err(Error::eio(format!(
-                "export page size mismatch at offset {offset}"
-            )));
+    let fd = out_fd.as_raw_fd();
+    let (unit, result) = match format {
+        ExportFormat::Raw => ("data", write_exported_raw(src, fd, dest)),
+        ExportFormat::Cubestor => ("blocks", write_exported_cubestor(src, fd, name, dest)),
+    };
+    let count = match result.and_then(|count| {
+        let t = debug_start();
+        fdatasync_fd(fd).map_err(|e| context(e, format!("fdatasync {dest}")))?;
+        account(OP_FSYNC, t);
+        Ok(count)
+    }) {
+        Ok(count) => count,
+        Err(e) => {
+            // die_error exits without running destructors.
+            drop(unlink_guard);
+            die_error(e);
         }
-        let page = (offset / bs) as usize;
-        read_export_page(page, local, delta, shared, parent, follow_enabled, buf);
-        Ok(())
-    })
-    .unwrap_or_else(|e| die_error(e));
-    if let Some(parent) = Path::new(dest).parent() {
-        if !parent.as_os_str().is_empty() {
+    };
+    if format == ExportFormat::Cubestor {
+        if let Some(parent) = Path::new(dest)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
             let _ = fsync_dir(parent);
         }
     }
-    drop(out_fd);
     unlink_guard.0 = None;
-    blocks
-}
-
-struct ExportSources<'a> {
-    local: &'a ExportImage,
-    shared: Option<&'a ExportImage>,
-    parent: Option<&'a ExportImage>,
-    delta: &'a [u8],
-    follow_enabled: bool,
-}
-
-fn finish_export(format: ExportFormat, src: &ExportSources<'_>, name: &str, dest: &str) {
-    let size = src.local.info.virtual_size;
-    match format {
-        ExportFormat::Raw => {
-            let written = write_exported_raw(
-                src.local,
-                src.shared,
-                src.parent,
-                src.delta,
-                src.follow_enabled,
-                dest,
-            );
-            say!("exported {name} -> {dest} size {size} data {written}");
-        }
-        ExportFormat::Cubestor => {
-            let blocks = write_exported_cubestor(
-                src.local,
-                src.shared,
-                src.parent,
-                src.delta,
-                src.follow_enabled,
-                name,
-                dest,
-            );
-            say!("exported {name} -> {dest} size {size} blocks {blocks}");
-        }
-    }
+    say!("exported {name} -> {dest} size {size} {unit} {count}");
 }
 
 fn cmd_export(args: &[String], overlay: bool) {
@@ -7212,35 +6960,30 @@ fn cmd_export(args: &[String], overlay: bool) {
     };
     check_valid_name(name);
 
-    if overlay {
+    let (local_dir, shared_end) = if overlay {
         if dir.is_some() && shared_dir.is_some() {
             die("export takes either --dir or --shared-dir");
         }
         let local_dir =
             pick(local_dir, default_local()).unwrap_or_else(|| die("export needs --local-dir"));
-        let mut staged_shared = None;
-        let shared_dir = match resolve_shared(shared_dir.or(dir)) {
-            Some(SharedEnd::Directory(path)) => path,
-            Some(SharedEnd::Store(store, _)) => {
-                let held = stage_shared_volume(store.as_ref(), name, None);
-                let path = held
-                    .dir
-                    .to_str()
-                    .unwrap_or_else(|| die("temporary path is not utf-8"))
-                    .to_string();
-                staged_shared = Some(held);
-                path
-            }
-            None => die("export needs --shared-dir"),
-        };
-        let _keep_staged = staged_shared;
-        if same_directory(local_dir, &shared_dir) {
+        let shared =
+            resolve_shared(shared_dir.or(dir)).unwrap_or_else(|| die("export needs --shared-dir"));
+        if shared_same_as_local(local_dir, &shared) {
             die("local-dir and shared-dir must be different directories");
         }
-        let local_path = path_join_str(local_dir, name);
-        let shared_path = path_join_str(&shared_dir, name);
-        let local = open_export_image(&local_path);
-        let shared = open_export_image(&shared_path);
+        (local_dir, Some(shared))
+    } else {
+        if local_dir.is_some() || shared_dir.is_some() {
+            die("local export does not use --local-dir or --shared-dir");
+        }
+        let dir =
+            pick(dir, default_local_backend_dir()).unwrap_or_else(|| die("export needs --dir"));
+        (dir, None)
+    };
+    let local_path = path_join_str(local_dir, name);
+    let local = open_export_image(&local_path);
+    let shared = shared_end.as_ref().map(|end| {
+        let shared = open_shared_image(end, name);
         if local.info.virtual_size != shared.info.virtual_size
             || local.info.block_size != shared.info.block_size
             || local.info.nentries != shared.info.nentries
@@ -7248,46 +6991,29 @@ fn cmd_export(args: &[String], overlay: bool) {
             die_coded(
                 ErrorCode::MetadataMismatch,
                 libc::EIO,
-                format!("{local_path} and {shared_path} metadata differs"),
+                format!("{local_path} and {} metadata differs", shared.path),
             );
         }
-        let delta = load_delta_or_die(local.fd.as_raw_fd(), &local.info, &local_path);
-        let parent = open_follow_parent(local_dir, &local, follow_enabled);
-        finish_export(
-            format,
-            &ExportSources {
-                local: &local,
-                shared: Some(&shared),
-                parent: parent.as_ref(),
-                delta: &delta,
-                follow_enabled,
-            },
-            name,
-            dest,
-        );
-    } else {
-        if local_dir.is_some() || shared_dir.is_some() {
-            die("local export does not use --local-dir or --shared-dir");
+        shared
+    });
+    let parent = open_follow_parent(local_dir, &local, follow_enabled);
+    let delta = match &local.data {
+        ImageData::File(fd) if parent.is_some() => {
+            load_delta_or_die(fd.as_raw_fd(), &local.info, &local_path)
         }
-        let dir =
-            pick(dir, default_local_backend_dir()).unwrap_or_else(|| die("export needs --dir"));
-        let path = path_join_str(dir, name);
-        let local = open_export_image(&path);
-        let delta = load_delta_or_die(local.fd.as_raw_fd(), &local.info, &path);
-        let parent = open_follow_parent(dir, &local, follow_enabled);
-        finish_export(
-            format,
-            &ExportSources {
-                local: &local,
-                shared: None,
-                parent: parent.as_ref(),
-                delta: &delta,
-                follow_enabled,
-            },
-            name,
-            dest,
-        );
-    }
+        _ => Vec::new(),
+    };
+    finish_export(
+        format,
+        &ExportSources {
+            local: &local,
+            shared: shared.as_ref(),
+            parent: parent.as_ref(),
+            delta: &delta,
+        },
+        name,
+        dest,
+    );
 }
 
 // ============================================================================
@@ -14044,6 +13770,136 @@ end
         fn try_lock(&self) -> io::Result<bool> {
             Ok(true)
         }
+    }
+
+    #[test]
+    fn diff_merges_across_boundaries_and_limits_fragmented_output() {
+        let mut spans = DiffSpans::default();
+        let mut data = [0u8; 8192];
+        data[4095..4097].fill(1);
+        for i in (4099..8192).step_by(2) {
+            data[i] = 1;
+        }
+        diff_bytes(&mut spans, 0, &data, &[0; 8192], None);
+        assert_eq!(spans.shown[0].offset, 4095);
+        assert_eq!(spans.shown[0].length, 2);
+        assert_eq!(spans.shown.len(), 32);
+        assert_eq!(spans.truncated, 2048 - 32);
+        diff_bytes(&mut spans, 8192, &[1], &[0], None);
+        assert_eq!(spans.truncated, 2048 - 32);
+        spans.push(8193, 1, Some("cache"));
+        assert_eq!(spans.truncated, 2049 - 32);
+    }
+
+    #[test]
+    fn populate_packs_sparse_batches_and_restarts_block_numbers_per_chunk() {
+        let bs = 4096usize;
+        let info = CubestorHeader::new_empty(IMAGE_BATCH as u64, "vol", "")
+            .unwrap()
+            .grown_to((IMAGE_BATCH + 3 * bs) as u64)
+            .unwrap();
+        assert_eq!(info.chunk_count, 2);
+        let mut reads = Vec::new();
+        let sink = RecordingSink::new(0);
+        let filled = populate_cubestor_image(
+            &info,
+            |offset, buf| {
+                reads.push((offset, buf.len()));
+                buf.fill(0);
+                buf[0] = 1;
+                buf[2 * bs] = 2;
+                Ok(())
+            },
+            |offset, buf| Ok(sink.write_exact(offset, buf)?),
+        )
+        .unwrap();
+        assert_eq!(filled, 4);
+        assert_eq!(reads, [(0, IMAGE_BATCH), (IMAGE_BATCH as u64, 3 * bs)]);
+        let data = sink.data.lock().unwrap();
+        let writes = sink.writes.lock().unwrap();
+        for chunk in 0..2 {
+            let meta = chunk_meta_begin(
+                info.chunk_meta_offset,
+                info.chunk_meta_bytes,
+                info.chunk_blocks,
+                info.block_size,
+                chunk,
+            );
+            let start = meta + info.chunk_meta_bytes;
+            assert!(writes.contains(&(start, 2 * bs)));
+            assert_eq!(data[start as usize], 1);
+            assert_eq!(data[start as usize + bs], 2);
+            let mut entries = [0; 3];
+            decode_u32s(&data[meta as usize..], &mut entries);
+            assert_eq!(entries, [1, 0, 2]);
+            let bitmap = chunk_alloc_bitmap_begin(meta, info.nentries, info.block_size);
+            assert_eq!(data[bitmap as usize], 0b11);
+        }
+    }
+
+    #[test]
+    fn export_batches_only_adjacent_blocks_in_the_same_layer() {
+        use std::sync::Mutex;
+        struct Reader {
+            tag: u8,
+            reads: Arc<Mutex<Vec<(u8, u64, usize)>>>,
+        }
+        impl SharedVolume for Reader {
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+                self.reads
+                    .lock()
+                    .unwrap()
+                    .push((self.tag, offset, buf.len()));
+                buf.fill(self.tag);
+                Ok(())
+            }
+            fn write_at(&self, _: u64, _: &[u8]) -> io::Result<()> {
+                unreachable!()
+            }
+            fn get_size(&self) -> io::Result<u64> {
+                unreachable!()
+            }
+            fn sync_data(&self) -> io::Result<()> {
+                unreachable!()
+            }
+        }
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let bs = 4096usize;
+        let info = CubestorHeader::new_empty(8 * bs as u64, "vol", "").unwrap();
+        let image = |tag, map| ExportImage {
+            info: info.clone(),
+            path: format!("layer{tag}"),
+            map,
+            data: ImageData::Volume(Box::new(Reader {
+                tag,
+                reads: reads.clone(),
+            })),
+        };
+        let local = image(1, vec![1, 2, 3, 4, 0, 0, CUBESTOR_ZERO, 7]);
+        let parent = image(2, vec![1, 2, 3, 4]);
+        let shared = image(3, vec![0, 0, 0, 0, 6, 5, 8, 0]);
+        let sources = ExportSources {
+            local: &local,
+            parent: Some(&parent),
+            shared: Some(&shared),
+            delta: &[0b1100],
+        };
+        let mut buf = vec![0xff; 8 * bs];
+        sources.read_at(0, &mut buf).unwrap();
+        for (block, tag) in buf.chunks_exact(bs).zip([2, 2, 1, 1, 3, 3, 0, 1]) {
+            assert!(block.iter().all(|&b| b == tag));
+        }
+        let base = info.data_begin;
+        assert_eq!(
+            *reads.lock().unwrap(),
+            [
+                (2, base, 2 * bs),
+                (1, base + 8192, 2 * bs),
+                (3, base + 5 * 4096, bs),
+                (3, base + 4 * 4096, bs),
+                (1, base + 6 * 4096, bs),
+            ]
+        );
     }
 
     #[test]
