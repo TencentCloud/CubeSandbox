@@ -1,9 +1,8 @@
 -- CubeSandbox cube-egress — read CubeVS ingress sessions for L3 fallback.
 --
--- Master opens the pinned ingress_sessions map read-only in init_by_lua,
--- before workers drop to uid 8049. Workers inherit the fd and look up the
--- L3 fallback bit CubeVS stamped on the L7 ingress session.
--- Pins stay root:root 0600; workers never need CAP_BPF.
+-- Master opens the pinned ingress_sessions map read-only in init_by_lua.
+-- Workers stay root, inherit the fd, and look up the L3 fallback bit
+-- CubeVS stamped on the L7 ingress session. Pins stay root:root 0600.
 
 local ffi = require "ffi"
 local bit = require "bit"

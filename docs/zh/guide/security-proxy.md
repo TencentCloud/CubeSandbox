@@ -545,8 +545,9 @@ server {
 **3) 重新构建并重启：**
 
 lua 文件是烘进 cube-egress 容器镜像的。节点已经升到本版本后，
-重新构建镜像并重启服务即可。已安装的 systemd 启动路径会带上
-CubeEgress 的 seccomp profile 和只读 bpffs 挂载。CubeEgress 最多等待
+重新构建镜像并重启服务即可。已安装的 systemd 启动路径会只读挂载
+`/sys/fs/bpf`，并授予 `CAP_SYS_ADMIN`，这样保持 root 的 worker
+才能查找 `ingress_sessions`。CubeEgress 最多等待
 60 秒，直到 `/sys/fs/bpf/ingress_sessions` 出现。超时后仍找不到这张表时，
 启动失败，CubeEgress 不再处理 L7 流量。Cubelet recover 重新挂上 TAP
 程序后，会把 L7 行收敛到 `/58`，并递增 `policy_version`，让已建立的

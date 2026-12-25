@@ -628,8 +628,9 @@ server {
 
 The lua files are baked into the cube-egress container image.
 After the node is already on this release, rebuild the image and
-restart the unit. The installed systemd start path already applies
-the CubeEgress seccomp profile and the read-only bpffs mount.
+restart the unit. The installed systemd start path already mounts
+`/sys/fs/bpf` read-only and grants `CAP_SYS_ADMIN` so workers that
+stay root can look up `ingress_sessions`.
 CubeEgress waits up to 60 seconds for `/sys/fs/bpf/ingress_sessions`.
 If that pin is still missing, startup fails and CubeEgress does not
 serve L7 traffic. After Cubelet recover re-attaches the TAP program,

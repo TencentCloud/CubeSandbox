@@ -109,21 +109,18 @@ docker_rm_if_exists "${CUBE_EGRESS_CONTAINER}"
 # tmpfs for /var/run/openresty: nginx master mkdir's its temp dirs
 # there at startup with CAP_CHOWN; image-time ownership is irrelevant.
 # Capability set is a tight subset:
+#   SYS_ADMIN          bpf() lookup of ingress_sessions; workers stay root
 #   NET_ADMIN          IP_TRANSPARENT setsockopt
 #   NET_RAW            raw sockets (TPROXY listener path)
 #   NET_BIND_SERVICE   bind <1024 not actually needed but harmless;
 #                      kept to match the operator-pasted command
-#   CHOWN/SETUID/SETGID  master->worker uid 8049 transition
+#   CHOWN/SETUID/SETGID  startup chown and nginx master setup
 #   DAC_READ_SEARCH    read CA key under root:8049 mode 0640 from
 #                      uid 0 (DAC_OVERRIDE would be simpler but
 #                      DAC_READ_SEARCH is the principled minimum)
-# Docker RuntimeDefault blocks bpf() unless the container has
-# CAP_BPF or CAP_SYS_ADMIN. CubeEgress needs BPF_OBJ_GET and
-# BPF_MAP_LOOKUP_ELEM without those capabilities. The custom
-# profile is RuntimeDefault plus those two commands, matched on
-# the low 32 bits of the bpf cmd. Pins stay 0600; no CAP_BPF.
-SECCOMP_PROFILE="${SCRIPT_DIR}/cube-egress-seccomp.json"
-ensure_file "${SECCOMP_PROFILE}"
+# RuntimeDefault allows bpf() when the container has CAP_SYS_ADMIN.
+# Pins stay 0600; workers stay root so lookup still works on kernels
+# that disable unprivileged bpf.
 docker create \
   --name "${CUBE_EGRESS_CONTAINER}" \
   --network=host \
@@ -132,7 +129,7 @@ docker create \
   -v "${AUDIT_DIR}:/data/log/cube-egress" \
   -v /sys/fs/bpf:/sys/fs/bpf:ro \
   --cap-drop=ALL \
-  --security-opt "seccomp=${SECCOMP_PROFILE}" \
+  --cap-add=SYS_ADMIN \
   --cap-add=NET_ADMIN \
   --cap-add=NET_RAW \
   --cap-add=NET_BIND_SERVICE \

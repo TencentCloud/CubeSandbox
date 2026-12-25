@@ -961,7 +961,7 @@ sudo cp /tmp/cubelet-conf.yaml.bak /usr/local/services/cubetoolbox/Cubelet/dynam
 ### 升级兼容性
 
 - **节点本地 `operator_allow_out` 与 L7 规则**：一键升级（`--mode=upgrade`）会在覆盖前备份旧 `Cubelet/dynamicconf/conf.yaml` 并自动保留 `common.global_egress_policy`、`common.default_dns_servers`、`common.operator_allow_out` 和 `common.dns_learn_server_ip_check_enabled`（`--mode=install` 会重置为安装包默认值）；Helm 升级请在 values 中保留 `cubeNode.operatorAllowOut`。更精确的 L7 规则仍走 CubeEgress。可按需将原有宽 CIDR 收窄为 `<ip>:<port>:tcp|udp` 或 `<ip>:icmp`。
-- **Cubelet 与 CubeEgress 一起升级：** 本版本把 L3 回落结论写在 `ingress_sessions` 上，CubeEgress 只读这张表。这张表由 CubeVS 写入，CubeEgress 只做查找。同一节点上的 Cubelet 和 CubeEgress 要在同一次变更里升级。只升级其中一个时，共享 IP 的 L3 回落不会按新路径生效。CubeEgress 最多等待 60 秒，直到 `/sys/fs/bpf/ingress_sessions` 出现。超时后仍找不到这张表时，CubeEgress 会退出，不再处理 L7 流量。Cubelet recover 重新挂上 TAP 程序后，会把 L7 行收敛到 `/58`，并递增 `policy_version`，让已建立的 L7 连接重新打标。一键升级（`--mode=upgrade`）会随节点安装包一起替换 CubeEgress 启动脚本和 seccomp profile，不需要手工安装这些文件。
+- **Cubelet 与 CubeEgress 一起升级：** 本版本把 L3 回落结论写在 `ingress_sessions` 上，CubeEgress 只读这张表。这张表由 CubeVS 写入，CubeEgress 只做查找。同一节点上的 Cubelet 和 CubeEgress 要在同一次变更里升级。只升级其中一个时，共享 IP 的 L3 回落不会按新路径生效。CubeEgress 最多等待 60 秒，直到 `/sys/fs/bpf/ingress_sessions` 出现。超时后仍找不到这张表时，CubeEgress 会退出，不再处理 L7 流量。Cubelet recover 重新挂上 TAP 程序后，会把 L7 行收敛到 `/58`，并递增 `policy_version`，让已建立的 L7 连接重新打标。一键升级（`--mode=upgrade`）会随节点安装包一起替换 CubeEgress 启动脚本，不需要手工安装这个文件。
 - **存量沙箱的 DNS 放行**：普通重启保留已安装的策略。后续动态替换包含域名规则的策略时，Cubelet 为状态文件 `dnsAllowOutCIDRs` 记录的解析器保留 UDP/TCP 53 放行项（对尚未记录 `dnsAllowOutCIDRs` 的更旧版本沙箱回退使用节点默认 DNS）。
 - **HostPort 长连接**：`v0.9.0` 及之前版本可以在收到后续流量时重建已超时回收的端口映射会话。新版要求客户端重新建立 TCP 连接，即使 `global_deny_out` 为空也一样。需要长时间保持空闲连接时，请将 TCP keepalive 的首次探测时间和探测间隔设为小于 3 小时，并确保客户端能够断线重连。
 

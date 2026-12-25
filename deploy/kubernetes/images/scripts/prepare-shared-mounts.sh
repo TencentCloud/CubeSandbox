@@ -43,13 +43,3 @@ EOF
 
 write_shared_mounts_ready "$normalized" || fail "failed to record shared-mounts-ready"
 log "recorded shared-mounts-ready"
-
-# kubelet reads Localhost seccomp profiles from the node filesystem.
-HOST_ROOT="${HOST_ROOT:-/host}"
-SECCOMP_SRC="${CUBE_EGRESS_SECCOMP_SRC:-/etc/cube-egress/cube-egress-seccomp.json}"
-SECCOMP_DST="${HOST_ROOT}/var/lib/kubelet/seccomp/cube-egress.json"
-[ -f "$SECCOMP_SRC" ] || fail "missing CubeEgress seccomp profile: ${SECCOMP_SRC}"
-mkdir -p "$(dirname "$SECCOMP_DST")"
-cp "$SECCOMP_SRC" "$SECCOMP_DST"
-chmod 644 "$SECCOMP_DST"
-log "installed CubeEgress seccomp profile at ${SECCOMP_DST}"
