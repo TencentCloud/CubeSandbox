@@ -332,23 +332,38 @@ func newLayerCacheTeeWriter(ctx context.Context, c *layerCache, digest string) *
 	return w
 }
 
-// Write implements io.Writer. Errors are sticky: once the tmp write fails,
-// subsequent writes are no-ops and Commit returns the stored error.
+// Write implements io.Writer. Errors are sticky and swallowed so the primary
+// (prefetch) writer in io.MultiWriter can proceed; Commit returns the stored
+// error without publishing a partial blob.
 func (w *layerCacheTeeWriter) Write(p []byte) (int, error) {
-	if w.err != nil {
+	if w.err != nil || w.tmp == nil {
 		return len(p), nil // swallow: let the primary (prefetch) writer proceed
 	}
-	if w.tmp == nil {
-		return len(p), nil
-	}
 	n, err := w.tmp.Write(p)
-	if err != nil {
+	if err != nil || n != len(p) {
+		if err == nil {
+			err = io.ErrShortWrite
+		}
 		w.err = err
-		return n, err
+		w.discardTmp()
+		return len(p), nil
 	}
 	w.hash.Write(p[:n])
 	w.size += int64(n)
 	return n, nil
+}
+
+// discardTmp closes and removes the in-flight cache temp file, freeing disk
+// space immediately when a write fails (e.g. ENOSPC on the cache volume).
+func (w *layerCacheTeeWriter) discardTmp() {
+	if w.tmp != nil {
+		_ = w.tmp.Close()
+		w.tmp = nil
+	}
+	if w.tmpPath != "" {
+		_ = os.Remove(w.tmpPath)
+		w.tmpPath = ""
+	}
 }
 
 // Commit finalizes the cache entry: close, verify digest, rename into place.
@@ -398,12 +413,7 @@ func (w *layerCacheTeeWriter) Abort() {
 		return
 	}
 	w.closed = true
-	if w.tmp != nil {
-		_ = w.tmp.Close()
-	}
-	if w.tmpPath != "" {
-		_ = os.Remove(w.tmpPath)
-	}
+	w.discardTmp()
 }
 
 type blobEntry struct {
