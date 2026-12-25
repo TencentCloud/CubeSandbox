@@ -106,9 +106,9 @@ func TestRecoveryMemorySourcesNormalizesAndDeduplicates(t *testing.T) {
 // its JSON blob (Cubelet restart) must keep guarding the same bases.
 func TestMemoryFingerprintSurvivesJSONRoundTrip(t *testing.T) {
 	cb := &CubeBox{}
-	cb.BindRuntimeBaseWithFingerprint("snap-1", "memfp-v1:runtime")
-	cb.BindRestoreBaseWithFingerprint("snap-1", "memfp-v1:restore")
-	cb.BindLaunchAncestorOnceWithFingerprint("tpl-T", "memfp-v1:ancestor")
+	cb.BindRuntimeBaseWithFingerprint("snap-1", "memfp-v2:runtime")
+	cb.BindRestoreBaseWithFingerprint("snap-1", "memfp-v2:restore")
+	cb.BindLaunchAncestorOnceWithFingerprint("tpl-T", "memfp-v2:ancestor")
 
 	body, err := json.Marshal(cb.MemoryLineage)
 	if err != nil {
@@ -121,13 +121,13 @@ func TestMemoryFingerprintSurvivesJSONRoundTrip(t *testing.T) {
 	// The accessors live on CubeBox; wrap the reloaded lineage like the
 	// row loader does after a restart.
 	reloaded := &CubeBox{MemoryLineage: loaded}
-	if got := reloaded.RuntimeBaseFingerprint(); got != "memfp-v1:runtime" {
+	if got := reloaded.RuntimeBaseFingerprint(); got != "memfp-v2:runtime" {
 		t.Fatalf("runtime fp = %q", got)
 	}
-	if got := reloaded.RestoreBaseFingerprint(); got != "memfp-v1:restore" {
+	if got := reloaded.RestoreBaseFingerprint(); got != "memfp-v2:restore" {
 		t.Fatalf("restore fp = %q", got)
 	}
-	if got := reloaded.LaunchAncestorFingerprint(); got != "memfp-v1:ancestor" {
+	if got := reloaded.LaunchAncestorFingerprint(); got != "memfp-v2:ancestor" {
 		t.Fatalf("ancestor fp = %q", got)
 	}
 
@@ -152,9 +152,9 @@ func TestBindWithFingerprintSemantics(t *testing.T) {
 		t.Fatal("legacy bind must not invent a fingerprint")
 	}
 	// Rebinding with a fingerprint upgrades the same binding.
-	cb.BindRuntimeBaseWithFingerprint("snap-a", "memfp-v1:a")
-	cb.BindRestoreBaseWithFingerprint("snap-a", "memfp-v1:a")
-	if cb.RuntimeBaseFingerprint() != "memfp-v1:a" || cb.RestoreBaseFingerprint() != "memfp-v1:a" {
+	cb.BindRuntimeBaseWithFingerprint("snap-a", "memfp-v2:a")
+	cb.BindRestoreBaseWithFingerprint("snap-a", "memfp-v2:a")
+	if cb.RuntimeBaseFingerprint() != "memfp-v2:a" || cb.RestoreBaseFingerprint() != "memfp-v2:a" {
 		t.Fatal("fingerprint bind failed")
 	}
 	// Rebinding to a different id resets the fingerprint with it.
@@ -164,22 +164,22 @@ func TestBindWithFingerprintSemantics(t *testing.T) {
 	}
 	// Ancestor stamping is once-only, fingerprint included: a later
 	// fingerprinted stamp must not overwrite an earlier one (or empty it).
-	cb.BindLaunchAncestorOnceWithFingerprint("tpl-T", "memfp-v1:t")
-	cb.BindLaunchAncestorOnceWithFingerprint("tpl-T", "memfp-v1:tampered")
-	if got := cb.LaunchAncestorFingerprint(); got != "memfp-v1:t" {
+	cb.BindLaunchAncestorOnceWithFingerprint("tpl-T", "memfp-v2:t")
+	cb.BindLaunchAncestorOnceWithFingerprint("tpl-T", "memfp-v2:tampered")
+	if got := cb.LaunchAncestorFingerprint(); got != "memfp-v2:t" {
 		t.Fatalf("ancestor fp = %q, want the first stamp", got)
 	}
 
 	// Refresh fills only an empty slot and never overwrites a record.
 	fresh := &CubeBox{}
-	fresh.RefreshRuntimeBaseFingerprint("memfp-v1:new")
+	fresh.RefreshRuntimeBaseFingerprint("memfp-v2:new")
 	if got := fresh.RuntimeBaseFingerprint(); got != "" {
 		t.Fatalf("refresh over missing binding must be a no-op, got %q", got)
 	}
 	fresh.BindRuntimeBase("snap-c")
-	fresh.RefreshRuntimeBaseFingerprint("memfp-v1:c")
-	fresh.RefreshRuntimeBaseFingerprint("memfp-v1:other")
-	if got := fresh.RuntimeBaseFingerprint(); got != "memfp-v1:c" {
+	fresh.RefreshRuntimeBaseFingerprint("memfp-v2:c")
+	fresh.RefreshRuntimeBaseFingerprint("memfp-v2:other")
+	if got := fresh.RuntimeBaseFingerprint(); got != "memfp-v2:c" {
 		t.Fatalf("refresh = %q, want first value only", got)
 	}
 }

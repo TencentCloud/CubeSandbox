@@ -311,3 +311,92 @@ func TestFingerprintV2ExcludesBlocks(t *testing.T) {
 		t.Fatalf("v2 fingerprint has %d separators, want 7 (no blocks field): %s", got, fpa)
 	}
 }
+
+// EquivalentContent accepts a re-materialized copy of the same bytes — a new
+// inode and fresh timestamps, which is what a cubestord device attach or an
+// s3 cache build produces — while rejecting any content or shape change.
+func TestEquivalentContentRematerializedCopy(t *testing.T) {
+	path := writeScratch(t, 4*64*1024, nil)
+	recorded, err := FingerprintPath(path)
+	if err != nil {
+		t.Fatalf("fingerprint: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read scratch: %v", err)
+	}
+	copyPath := filepath.Join(t.TempDir(), "memfp-copy")
+	if err := os.WriteFile(copyPath, data, 0o600); err != nil {
+		t.Fatalf("write copy: %v", err)
+	}
+	current, err := FingerprintPath(copyPath)
+	if err != nil {
+		t.Fatalf("fingerprint copy: %v", err)
+	}
+	if current == recorded {
+		t.Fatal("a fresh copy must differ in metadata fields (inode, timestamps)")
+	}
+	equal, err := EquivalentContent(recorded, current)
+	if err != nil {
+		t.Fatalf("EquivalentContent: %v", err)
+	}
+	if !equal {
+		t.Fatal("a re-materialized copy of the same bytes must be content-equivalent")
+	}
+}
+
+func TestEquivalentContentRejectsContentChange(t *testing.T) {
+	path := writeScratch(t, 4*64*1024, nil)
+	recorded, err := FingerprintPath(path)
+	if err != nil {
+		t.Fatalf("fingerprint: %v", err)
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	// Offset 0 is always sampled.
+	if _, err := f.WriteAt([]byte{0xAA}, 0); err != nil {
+		t.Fatalf("tamper: %v", err)
+	}
+	f.Close()
+	current, err := FingerprintPath(path)
+	if err != nil {
+		t.Fatalf("refingerprint: %v", err)
+	}
+	equal, err := EquivalentContent(recorded, current)
+	if err != nil {
+		t.Fatalf("EquivalentContent: %v", err)
+	}
+	if equal {
+		t.Fatal("a sampled byte change must not be content-equivalent")
+	}
+}
+
+func TestEquivalentContentRejectsSizeChange(t *testing.T) {
+	path := writeScratch(t, 4*64*1024, nil)
+	recorded, err := FingerprintPath(path)
+	if err != nil {
+		t.Fatalf("fingerprint: %v", err)
+	}
+	if err := os.Truncate(path, 2*64*1024); err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+	current, err := FingerprintPath(path)
+	if err != nil {
+		t.Fatalf("refingerprint: %v", err)
+	}
+	equal, err := EquivalentContent(recorded, current)
+	if err != nil {
+		t.Fatalf("EquivalentContent: %v", err)
+	}
+	if equal {
+		t.Fatal("a size change must not be content-equivalent")
+	}
+}
+
+func TestEquivalentContentMalformed(t *testing.T) {
+	if _, err := EquivalentContent("garbage", "memfp-v2:1:2:3:4:5:6:07:ff"); err == nil {
+		t.Fatal("a malformed fingerprint must be an error, never a silent match")
+	}
+}

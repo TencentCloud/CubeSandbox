@@ -12,7 +12,7 @@ import (
 // MemoryBase is one memory-lineage binding. SnapshotID is never empty;
 // a nil *MemoryBase means "no base".
 //
-// Fingerprint (memfp-v1:...) is the integrity fingerprint of the base's
+// Fingerprint (memfp-v2:...) is the integrity fingerprint of the base's
 // memory volume, recorded at the trusted moment the VM was restored from it
 // (create/rollback attach, or trust-on-first-use at capture for legacy
 // rows). Overlay-based capture (incremental, content rebase) and restore
@@ -21,7 +21,7 @@ type MemoryBase struct {
 	SnapshotID string `json:"snapshot_id"`
 	// Master-allocated rollback generation. Zero for legacy and launch bases.
 	SandboxGen uint32 `json:"sandbox_gen,omitempty"`
-	// Fingerprint (memfp-v1:...) is the integrity fingerprint of the base's
+	// Fingerprint (memfp-v2:...) is the integrity fingerprint of the base's
 	// memory volume, recorded at the trusted moment the binding was made.
 	Fingerprint string `json:"fingerprint,omitempty"`
 }

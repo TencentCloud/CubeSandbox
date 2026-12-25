@@ -45,11 +45,23 @@ volumes.
 - **G2 — restore attach**: before the memory volume is mapped `MAP_PRIVATE`, the current volume
   must match the publish-time record. A mismatch fails the create with
   `ErrMemoryFingerprintMismatch` (recorded and current fingerprints in the error) instead of
-  silently restoring tampered bytes as guest RAM. This is the only hard gate.
-- **G1 — capture tiers**: every pause/commit tier that clones a base re-verifies it against the
-  lineage record first — including the content-rebase tier's launch-ancestor clone when that
-  tier is enabled. A confirmed mismatch — or a base that cannot be verified — skips the tier
-  like any other unusable base and the ladder falls back to a self-contained full capture.
+  silently restoring tampered bytes as guest RAM. This is the only hard gate. The comparison is
+  two-level: a stable file is compared on the full fingerprint, while a volume that was
+  re-materialized since publish — a cubestor object re-hydrated from the object store to a
+  fresh local file, so `ino`/`mtime`/`ctime` legitimately changed while the bytes did not — is
+  verified content-only (size + sampled content hash) and the fallback is logged as a warning.
+  Altered content fails both levels.
+- **G1 — capture tiers**: every pause/commit tier that clones or overlays a base re-verifies it
+  against the lineage record first — including the commit tier that overlays guest RAM onto the
+  imported disk, and the content-rebase tier's launch-ancestor clone when that tier is enabled.
+  The outcome is tri-state:
+  - a confirmed mismatch, or a fingerprint error, skips the tier like any other unusable base
+    and the ladder falls back to a self-contained full capture;
+  - a base that merely has no device path — cubestor resolves bases by name from the catalog and
+    never stages one just to fingerprint it — keeps its tier without verification: "cannot
+    verify" is not proof of change, and skipping here would have disabled every cubestor base
+    tier;
+  - a lineage row with no record is trust-on-first-use (see below).
 
 ## Legacy compatibility
 

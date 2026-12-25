@@ -38,6 +38,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"golang.org/x/sys/unix"
 )
@@ -108,6 +109,53 @@ func FingerprintPath(path string) (string, error) {
 		st.Ctim.Sec*1_000_000_000+st.Ctim.Nsec,
 		st.Mode&unix.S_IFMT, hex.EncodeToString(h.Sum(nil)),
 	), nil
+}
+
+// fingerprintFieldCount is the number of fields in a fingerprint string:
+// version, dev, ino, size, mtime_ns, ctime_ns, ifmt, sha256.
+const fingerprintFieldCount = 8
+
+// contentFieldIndices bind the bytes and shape of the volume: any difference
+// there means the content changed. The remaining fields — dev, ino, mtime,
+// ctime — record which on-disk instance carries that content.
+var contentFieldIndices = []int{0, 3, 6, 7}
+
+// parseFingerprint splits a fingerprint into its fields without interpreting
+// them; comparison semantics live in EquivalentContent.
+func parseFingerprint(s string) ([]string, error) {
+	parts := strings.Split(s, ":")
+	if len(parts) != fingerprintFieldCount || parts[0] != fingerprintVersion {
+		return nil, fmt.Errorf("malformed fingerprint %q", s)
+	}
+	return parts, nil
+}
+
+// EquivalentContent reports whether two fingerprints bind the same bytes and
+// shape: same version, size, file type, and sampled content hash. Metadata
+// fields — device and inode identity, timestamps — may differ.
+//
+// Dynamic backends re-materialize a volume on every attach: cubestord
+// assigns a fresh device node, and an s3 restore builds a fresh local cache
+// file, so those fields legitimately drift between the publish that recorded
+// the fingerprint and the attach that verifies it. A caller verifying a
+// freshly materialized volume compares content only; a caller verifying a
+// stable, pre-existing volume must not, because there an out-of-sample write
+// that only advances ctime is the primary tamper signal.
+func EquivalentContent(recorded, current string) (bool, error) {
+	rec, err := parseFingerprint(recorded)
+	if err != nil {
+		return false, fmt.Errorf("recorded: %w", err)
+	}
+	cur, err := parseFingerprint(current)
+	if err != nil {
+		return false, fmt.Errorf("current: %w", err)
+	}
+	for _, i := range contentFieldIndices {
+		if rec[i] != cur[i] {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // sampleOffsets returns sampleCount read offsets for a file of the given

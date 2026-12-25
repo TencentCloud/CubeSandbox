@@ -5,6 +5,7 @@
 package cubebox
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -18,16 +19,22 @@ import (
 // reads out with a name-derived value while still exercising the gate logic.
 var fingerprintMemoryObjectFn = fingerprintMemoryObject
 
+// errNoMemoryDevicePath marks a memory object that has no local device path
+// to fingerprint — a catalog-only object. It is deliberately distinct from a
+// fingerprint failure: "cannot verify" must not be conflated with "changed".
+var errNoMemoryDevicePath = errors.New("no device path for memory object")
+
 // fingerprintMemoryObject fingerprints a memory base object's device path.
-// The object must carry a resolvable DevPath; catalog-only objects without a
-// local path are an error, which callers treat as "cannot verify".
+// Catalog-only objects without a local path return an error wrapping
+// errNoMemoryDevicePath; callers decide per gate what an unverifiable object
+// means.
 func fingerprintMemoryObject(obj *storage.CowSnapshotObject) (string, error) {
 	if obj == nil || strings.TrimSpace(obj.DevPath) == "" {
 		name := "<nil>"
 		if obj != nil {
 			name = obj.Name
 		}
-		return "", fmt.Errorf("no device path for memory object %s", name)
+		return "", fmt.Errorf("%w %s", errNoMemoryDevicePath, name)
 	}
 	return memfp.FingerprintPath(obj.DevPath)
 }
@@ -35,14 +42,24 @@ func fingerprintMemoryObject(obj *storage.CowSnapshotObject) (string, error) {
 // checkMemoryBaseFingerprint verifies a capture base against the fingerprint
 // recorded in the sandbox's memory lineage (G1, the pause/commit tier gate).
 //
-// ok=false only on a confirmed mismatch or an unverifiable object; both must
-// skip the base tier so the capture ladder falls through to a
-// self-contained sparse-full destination — the "base changed, fall back to
-// the default safe path" contract. A missing record is trust-on-first-use:
-// the returned current fingerprint lets the caller persist it into the
-// lineage binding so every later capture compares against it. Legacy rows
-// (created before fingerprints existed) are therefore guarded from their
-// first verified capture onward.
+// Three outcomes, deliberately distinct:
+//
+//   - no local device path: the object is catalog-only (cubestor resolves
+//     bases by name, because attaching a device just to fingerprint it would
+//     create an attachment with no VM owner). "Cannot verify" is not proof
+//     of change, so the tier is kept and the clone attempt itself validates
+//     the base. Treating unverifiable as mismatch here would permanently
+//     disable the incremental ladder on backends that never expose device
+//     paths.
+//   - a fingerprint failure on an existing path, or a confirmed mismatch
+//     against the recorded value: skip the base tier so the capture ladder
+//     falls through to a self-contained sparse-full destination — the
+//     "base changed, fall back to the default safe path" contract.
+//   - a missing record: trust-on-first-use. The returned current fingerprint
+//     lets the caller persist it into the lineage binding so every later
+//     capture compares against it. Legacy rows (created before fingerprints
+//     existed) are therefore guarded from their first verified capture
+//     onward.
 func checkMemoryBaseFingerprint(
 	stepLog *log.CubeWrapperLogEntry,
 	label string,
@@ -51,6 +68,10 @@ func checkMemoryBaseFingerprint(
 ) (current string, ok bool) {
 	current, err := fingerprintMemoryObjectFn(obj)
 	if err != nil {
+		if errors.Is(err, errNoMemoryDevicePath) {
+			stepLog.Infof("pause memory artifact: %s has no local device path; keeping tier without fingerprint verification", label)
+			return "", true
+		}
 		stepLog.Warnf("pause memory artifact: cannot fingerprint %s (%v); treating as mismatch and skipping base tier", label, err)
 		return "", false
 	}

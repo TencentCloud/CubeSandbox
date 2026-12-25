@@ -134,12 +134,12 @@ func TestActivateAndPersistRollbackGuestMetricsEpochAdvancesBindings(t *testing.
 	require.NoError(t, cb.PrepareRollbackGuestMetricsEpoch(startedAt))
 	syncer := &guestMetricsEpochSyncerFake{}
 
-	require.NoError(t, activateAndPersistRollbackGuestMetricsEpoch(context.Background(), syncer, cb, "snapshot", 42, "memfp-v1:rollback-fp"))
+	require.NoError(t, activateAndPersistRollbackGuestMetricsEpoch(context.Background(), syncer, cb, "snapshot", 42, "memfp-v2:rollback-fp"))
 	require.Equal(t, cubeboxstore.GuestMetricsEpochPending, cb.GuestMetricsEpoch.State)
 	require.Equal(t, "snapshot", cb.RuntimeBaseID())
 	require.Equal(t, "snapshot", cb.RestoreBaseID())
 	require.Equal(t, uint32(42), cb.RestoreBase().SandboxGen)
-	require.Equal(t, "memfp-v1:rollback-fp", cb.RestoreBaseFingerprint())
+	require.Equal(t, "memfp-v2:rollback-fp", cb.RestoreBaseFingerprint())
 	require.Equal(t, []string{"sandbox"}, syncer.syncIDs)
 }
 

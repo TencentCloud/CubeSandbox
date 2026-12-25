@@ -517,15 +517,30 @@ func prepareCommitMemoryArtifact(
 	if live, liveErr := importedSandboxMemoryForCommit(ctx, cb, backend); liveErr != nil {
 		stepLog.Warnf("memory artifact: own volume lookup failed (%v); falling back to sparse-full snapshot", liveErr)
 	} else if live != nil && canUseIncrementalMemoryBase(live, memorySizeBytes) {
-		memoryObject, err := commitMemoryFromBaseFor(ctx, backend, live, templateID, memorySizeBytes)
-		if err == nil {
-			stepLog.Warnf("memory artifact: catalog bases unavailable (%v; %v); "+
-				"falling back to incremental(pagemap_anon) over own volume %s/%s -> %s",
-				baseErr, restoreErr, live.Name, live.Kind, memoryObject.Name)
-			return memoryObject, snapshotTypeIncremental, nil
+		// Tier 2b takes the same G1 gate as the other tiers: the imported
+		// disk is only a valid pagemap_anon base while it is still the
+		// volume this VM was restored from, and its bytes are what the
+		// restore-base fingerprint bound. Without this gate Tier 2b would be
+		// the one commit tier that overlays guest RAM onto an unverified
+		// base.
+		currentFingerprint, fingerprintOK := checkMemoryBaseFingerprint(stepLog,
+			"own volume "+live.Name, live, cb.RestoreBaseFingerprint())
+		if !fingerprintOK {
+			stepLog.Warnf("memory artifact: own volume %s skipped after fingerprint check; falling back to sparse-full snapshot", live.Name)
+		} else {
+			if strings.TrimSpace(cb.RestoreBaseFingerprint()) == "" && currentFingerprint != "" {
+				cb.RefreshRestoreBaseFingerprint(currentFingerprint)
+			}
+			memoryObject, err := commitMemoryFromBaseFor(ctx, backend, live, templateID, memorySizeBytes)
+			if err == nil {
+				stepLog.Warnf("memory artifact: catalog bases unavailable (%v; %v); "+
+					"falling back to incremental(pagemap_anon) over own volume %s/%s -> %s",
+					baseErr, restoreErr, live.Name, live.Kind, memoryObject.Name)
+				return memoryObject, snapshotTypeIncremental, nil
+			}
+			stepLog.Warnf("memory artifact: own volume %s clone failed (%v); falling back to sparse-full snapshot",
+				live.Name, err)
 		}
-		stepLog.Warnf("memory artifact: own volume %s clone failed (%v); falling back to sparse-full snapshot",
-			live.Name, err)
 	}
 
 	// ─── Tier 3: sparse-full + fresh empty volume ─────────────────────
