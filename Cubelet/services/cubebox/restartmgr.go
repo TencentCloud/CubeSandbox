@@ -33,7 +33,7 @@ import (
 type restartMgr struct {
 	store     cubes.CubeboxAPI
 	restarter interface {
-		restartClassified(ctx context.Context, req *cubebox.RunCubeSandboxRequest) (*cubebox.RunCubeSandboxResponse, restartClass, error)
+		restartClassified(ctx context.Context, sandboxID string) (*cubebox.RunCubeSandboxResponse, restartClass, error)
 	}
 
 	mu        sync.Mutex
@@ -58,7 +58,8 @@ type queuedExit struct {
 
 type restartRun struct {
 	cancel     context.CancelFunc
-	req        *cubebox.RunCubeSandboxRequest
+	policy     string
+	probes     []*cubebox.LivenessProbe
 	backoff    restartpolicy.Backoff
 	restarting bool
 	suspended  bool
@@ -136,73 +137,41 @@ func restartDisabled() bool {
 	return config.GetCommon().DisableRestartPolicy
 }
 
-// noteHotplug replaces the request a later restart will rebuild from.
-// The copy taken at create stays in memory until this process exits, so a
-// hotplug has to refresh it. A restart that has already begun keeps the
-// request it captured.
-func (m *restartMgr) noteHotplug(sandboxID string, req *cubebox.RunCubeSandboxRequest) {
-	if m == nil || sandboxID == "" || req == nil || !restartpolicy.KeepsRequest(req.GetRestartPolicy()) {
-		return
-	}
-	stored := proto.Clone(req).(*cubebox.RunCubeSandboxRequest)
-	if stored.Annotations == nil {
-		stored.Annotations = map[string]string{}
-	}
-	stored.Annotations[constants.MasterAnnotationDesiredSandboxID] = sandboxID
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	run := m.runs[sandboxID]
-	if run == nil {
-		return
-	}
-	run.req = stored
-}
-
-// Start begins probes for a sandbox whose policy keeps a request.
+// Start begins probes for a sandbox whose policy allows restarts.
 func (m *restartMgr) Start(sandboxID string, req *cubebox.RunCubeSandboxRequest) {
-	if m == nil || restartDisabled() || sandboxID == "" || req == nil {
-		return
-	}
-	if !restartpolicy.KeepsRequest(req.GetRestartPolicy()) {
-		return
-	}
-	stored := proto.Clone(req).(*cubebox.RunCubeSandboxRequest)
-	if stored.Annotations == nil {
-		stored.Annotations = map[string]string{}
-	}
-	stored.Annotations[constants.MasterAnnotationDesiredSandboxID] = sandboxID
-	m.mu.Lock()
-	m.startLocked(sandboxID, stored)
-	m.mu.Unlock()
-	m.observe(sandboxID)
+	m.registerRun(sandboxID, req, false)
 }
 
 // armCreate registers a run before engine.Create so an exit in that window
 // is queued. It does not start probes.
 func (m *restartMgr) armCreate(sandboxID string, req *cubebox.RunCubeSandboxRequest) {
-	if m == nil || restartDisabled() || sandboxID == "" || req == nil {
+	m.registerRun(sandboxID, req, true)
+}
+
+// Only scheduling settings are fixed at create time. The rebuild request
+// lives in the CubeBox and may change while the manager waits.
+func (m *restartMgr) registerRun(sandboxID string, req *cubebox.RunCubeSandboxRequest, pending bool) {
+	if m == nil || restartDisabled() || sandboxID == "" || !restartpolicy.KeepsRequest(req.GetRestartPolicy()) {
 		return
 	}
-	if !restartpolicy.KeepsRequest(req.GetRestartPolicy()) {
-		return
+	run := &restartRun{
+		policy:  req.GetRestartPolicy(),
+		backoff: restartpolicy.FromProto(req.GetRestartBackoff()),
+		probes:  probeSpecs(req),
+		pending: pending,
 	}
-	stored := proto.Clone(req).(*cubebox.RunCubeSandboxRequest)
-	if stored.Annotations == nil {
-		stored.Annotations = map[string]string{}
-	}
-	stored.Annotations[constants.MasterAnnotationDesiredSandboxID] = sandboxID
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	delete(m.abandoned, sandboxID)
 	if prev := m.runs[sandboxID]; prev != nil && prev.cancel != nil {
 		prev.cancel()
 	}
-	_, cancel := context.WithCancel(context.Background())
-	m.runs[sandboxID] = &restartRun{
-		cancel:  cancel,
-		req:     stored,
-		backoff: restartpolicy.FromProto(stored.GetRestartBackoff()),
-		pending: true,
+	m.runs[sandboxID] = run
+	if !pending {
+		m.startProbesLocked(sandboxID, run)
+	}
+	m.mu.Unlock()
+	if !pending {
+		m.observe(sandboxID)
 	}
 }
 
@@ -237,57 +206,41 @@ func (m *restartMgr) finishCreate(sandboxID string, ok bool) {
 	m.mu.Lock()
 	run := m.runs[sandboxID]
 	delete(m.abandoned, sandboxID)
-	if run == nil || run.req == nil {
+	if run == nil {
 		m.mu.Unlock()
 		return
 	}
 	queued := run.queued
 	run.queued = nil
-	policy := run.req.GetRestartPolicy()
-	if queued != nil && !restartpolicy.ShouldRestart(policy, queued.reason) {
+	if queued != nil && !restartpolicy.ShouldRestart(run.policy, queued.reason) {
 		m.mu.Unlock()
 		m.noteTerminal(sandboxID, queued.code, queued.reason)
 		m.Stop(sandboxID)
 		return
 	}
+	run.pending = false
 	if queued != nil {
-		if run.cancel != nil {
-			run.cancel()
-		}
-		ctx, cancel := context.WithCancel(context.Background())
-		run.cancel = cancel
-		run.pending = false
-		run.restarting = true
-		req := run.req
-		backoff := run.backoff
+		m.startRestartLoopLocked(sandboxID, run, queued.code, queued.reason)
 		m.mu.Unlock()
-		go m.restartLoop(ctx, sandboxID, req, backoff, queued.code, queued.reason)
 		return
 	}
-	req := run.req
+	m.startProbesLocked(sandboxID, run)
 	m.mu.Unlock()
-	m.Start(sandboxID, req)
+	m.observe(sandboxID)
 }
 
-func (m *restartMgr) startLocked(sandboxID string, req *cubebox.RunCubeSandboxRequest) {
-	delete(m.abandoned, sandboxID)
-	if prev := m.runs[sandboxID]; prev != nil && prev.cancel != nil {
-		prev.cancel()
+func (m *restartMgr) startProbesLocked(sandboxID string, run *restartRun) {
+	if run.cancel != nil {
+		run.cancel()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	run := &restartRun{
-		cancel:  cancel,
-		req:     req,
-		backoff: restartpolicy.FromProto(req.GetRestartBackoff()),
-	}
-	m.runs[sandboxID] = run
-	specs := probeSpecs(req)
-	if len(specs) == 0 {
+	run.cancel = cancel
+	run.restarting = false
+	if len(run.probes) == 0 {
 		return
 	}
-	agg := newProbeAgg(len(specs))
-	for i, spec := range specs {
-		spec := spec
+	agg := newProbeAgg(len(run.probes))
+	for i, spec := range run.probes {
 		go m.probeLoop(ctx, sandboxID, i, spec, agg)
 	}
 }
@@ -306,7 +259,7 @@ func (m *restartMgr) Stop(sandboxID string) {
 	}
 }
 
-// Suspend pauses probes but remembers the request, so a failed pause can resume them.
+// Suspend pauses probes so a failed pause can resume them.
 // It returns false when there is nothing to pause, including a restart already
 // in progress: that loop must not be cancelled by commit, rollback or pause.
 func (m *restartMgr) Suspend(sandboxID string) bool {
@@ -326,7 +279,7 @@ func (m *restartMgr) Suspend(sandboxID string) bool {
 	return true
 }
 
-// Resume restarts probes from the remembered request.
+// Resume restarts the suspended probes.
 func (m *restartMgr) Resume(sandboxID string) {
 	if m == nil {
 		return
@@ -334,11 +287,11 @@ func (m *restartMgr) Resume(sandboxID string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	run := m.runs[sandboxID]
-	if run == nil || run.req == nil {
+	if run == nil {
 		return
 	}
 	run.suspended = false
-	m.startLocked(sandboxID, run.req)
+	m.startProbesLocked(sandboxID, run)
 }
 
 // noteDestroyPID marks exits from this restart's own destroy so they are not
@@ -435,11 +388,7 @@ func (m *restartMgr) OnExit(sandboxID string, exitCode int32, reason restartpoli
 		}
 		return
 	}
-	policy := ""
-	if run.req != nil {
-		policy = run.req.GetRestartPolicy()
-	}
-	if !restartpolicy.ShouldRestart(policy, reason) {
+	if !restartpolicy.ShouldRestart(run.policy, reason) {
 		delete(m.runs, sandboxID)
 		cancel := run.cancel
 		m.mu.Unlock()
@@ -449,17 +398,18 @@ func (m *restartMgr) OnExit(sandboxID string, exitCode int32, reason restartpoli
 		m.noteTerminal(sandboxID, exitCode, reason)
 		return
 	}
+	m.startRestartLoopLocked(sandboxID, run, exitCode, reason)
+	m.mu.Unlock()
+}
+
+func (m *restartMgr) startRestartLoopLocked(sandboxID string, run *restartRun, exitCode int32, reason restartpolicy.Reason) {
 	run.restarting = true
 	if run.cancel != nil {
 		run.cancel()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	run.cancel = cancel
-	req := run.req
-	backoff := run.backoff
-	m.mu.Unlock()
-
-	go m.restartLoop(ctx, sandboxID, req, backoff, exitCode, reason)
+	go m.restartLoop(ctx, sandboxID, run, exitCode, reason)
 }
 
 // Recover reattaches probes after this process restarts. Sandboxes already
@@ -551,10 +501,12 @@ func recoveredExit(cb *cubeboxstore.CubeBox) (int32, restartpolicy.Reason) {
 	return 0, restartpolicy.ReasonSandboxCrashed
 }
 
-func (m *restartMgr) restartLoop(ctx context.Context, sandboxID string, req *cubebox.RunCubeSandboxRequest, backoff restartpolicy.Backoff, exitCode int32, reason restartpolicy.Reason) {
+func (m *restartMgr) restartLoop(ctx context.Context, sandboxID string, run *restartRun, exitCode int32, reason restartpolicy.Reason) {
 	defer func() {
 		m.mu.Lock()
-		if run := m.runs[sandboxID]; run != nil {
+		// Re-arming probes cancels this loop. A later exit may already
+		// have started another loop on the same run.
+		if ctx.Err() == nil {
 			run.restarting = false
 		}
 		m.mu.Unlock()
@@ -573,7 +525,7 @@ func (m *restartMgr) restartLoop(ctx context.Context, sandboxID string, req *cub
 		if cb.IsPaused() {
 			return
 		}
-		delay, count, allowed, err := m.setBackoff(sandboxID, backoff, time.Now())
+		delay, count, allowed, err := m.setBackoff(sandboxID, run.backoff, time.Now())
 		if err != nil {
 			log.G(ctx).Errorf("restart: set backoff for sandbox %s: %v", sandboxID, err)
 			m.Stop(sandboxID)
@@ -601,7 +553,7 @@ func (m *restartMgr) restartLoop(ctx context.Context, sandboxID string, req *cub
 		if !m.acquireRestartSlot(ctx) {
 			return
 		}
-		result := m.runOneRestart(ctx, sandboxID, req)
+		result := m.runOneRestart(ctx, sandboxID, run)
 		m.releaseRestartSlot()
 		if result == restartLoopDone {
 			return
@@ -618,7 +570,7 @@ const (
 )
 
 // runOneRestart runs a single rebuild attempt. Caller must hold a restart slot.
-func (m *restartMgr) runOneRestart(ctx context.Context, sandboxID string, req *cubebox.RunCubeSandboxRequest) restartLoopStep {
+func (m *restartMgr) runOneRestart(ctx context.Context, sandboxID string, run *restartRun) restartLoopStep {
 	// Re-check pause/delete state after waiting for a slot.
 	if cb, err := m.store.Get(ctx, sandboxID); err == nil && cb != nil {
 		if cb.IsPaused() || cb.UserMarkDeletedTime != nil {
@@ -630,7 +582,7 @@ func (m *restartMgr) runOneRestart(ctx context.Context, sandboxID string, req *c
 		log.G(ctx).Errorf("restart: sandbox %s has no restarter", sandboxID)
 		return restartLoopDone
 	}
-	rsp, class, err := m.restarter.restartClassified(ctx, req)
+	rsp, class, err := m.restarter.restartClassified(ctx, sandboxID)
 	if err != nil {
 		m.dropQueued(sandboxID)
 		log.G(ctx).Errorf("restart: sandbox %s failed: %v", sandboxID, err)
@@ -643,8 +595,9 @@ func (m *restartMgr) runOneRestart(ctx context.Context, sandboxID string, req *c
 		// Busy or concurrency-limited; retry without spending retry budgets.
 		m.dropQueued(sandboxID)
 		return restartLoopAgain
-	case restartDestroyUnrecoverable:
+	case restartDestroyUnrecoverable, restartStoredRequestInvalid:
 		m.dropQueued(sandboxID)
+		log.G(ctx).Errorf("restart: sandbox %s cannot restart: %s", sandboxID, rsp.GetRet().GetRetMsg())
 		m.setState(sandboxID, restartpolicy.StateGaveUp, 0)
 		m.Stop(sandboxID)
 		return restartLoopDone
@@ -662,8 +615,8 @@ func (m *restartMgr) runOneRestart(ctx context.Context, sandboxID string, req *c
 		log.G(ctx).Errorf("restart: sandbox %s destroy failed: %s", sandboxID, msg)
 		return restartLoopAgain
 	case restartOK:
-		if q := m.takeQueued(sandboxID); q != nil {
-			if !restartpolicy.ShouldRestart(req.GetRestartPolicy(), q.reason) {
+		if q := m.rearmAfterRestart(sandboxID, run); q != nil {
+			if !restartpolicy.ShouldRestart(run.policy, q.reason) {
 				m.clearDestroySuppress(sandboxID)
 				m.writeTerminal(sandboxID, q.code, q.reason, true)
 				m.Stop(sandboxID)
@@ -673,9 +626,6 @@ func (m *restartMgr) runOneRestart(ctx context.Context, sandboxID string, req *c
 			m.noteExit(sandboxID, q.code, q.reason)
 			return restartLoopAgain
 		}
-		m.clearDestroySuppress(sandboxID)
-		m.setState(sandboxID, restartpolicy.StateRunning, 0)
-		m.Start(sandboxID, req)
 		return restartLoopDone
 	default:
 		m.dropQueued(sandboxID)
@@ -707,19 +657,30 @@ func (m *restartMgr) addDestroyFail(sandboxID string) int32 {
 	return n
 }
 
-func (m *restartMgr) takeQueued(sandboxID string) *queuedExit {
-	if m == nil {
-		return nil
-	}
+// rearmAfterRestart starts probes unless an exit was queued during the
+// rebuild. The caller handles that exit under the original restart policy.
+func (m *restartMgr) rearmAfterRestart(sandboxID string, run *restartRun) *queuedExit {
 	m.mu.Lock()
+	if run.queued == nil && m.runs[sandboxID] == run {
+		m.mu.Unlock()
+		m.setState(sandboxID, restartpolicy.StateRunning, 0)
+		m.mu.Lock()
+	}
 	defer m.mu.Unlock()
-	run := m.runs[sandboxID]
-	if run == nil || run.queued == nil {
+
+	// Stop or a new exit can arrive while the status write is in flight.
+	// Check the queue and re-arm probes in the same critical section.
+	if m.runs[sandboxID] != run {
 		return nil
 	}
-	q := run.queued
-	run.queued = nil
-	return q
+	if q := run.queued; q != nil {
+		run.queued = nil
+		return q
+	}
+	run.suppressArmed = false
+	run.suppressPID = 0
+	m.startProbesLocked(sandboxID, run)
+	return nil
 }
 
 func (m *restartMgr) dropQueued(sandboxID string) {
@@ -868,7 +829,7 @@ func probeSpecs(req *cubebox.RunCubeSandboxRequest) []*cubebox.LivenessProbe {
 	}
 	for _, c := range req.GetContainers() {
 		if c.GetLivenessProbe() != nil && c.GetLivenessProbe().GetProbeHandler() != nil {
-			specs = append(specs, c.GetLivenessProbe())
+			specs = append(specs, proto.Clone(c.GetLivenessProbe()).(*cubebox.LivenessProbe))
 		}
 	}
 	if len(specs) > 0 || !config.DefaultLivenessProbeEnabled() || !requestHasEnvd(req) {

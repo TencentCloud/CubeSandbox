@@ -41,4 +41,8 @@ func TestProbeSpecsDefaultOnlyWhenEnvdPresent(t *testing.T) {
 	if len(specs) != 1 || specs[0].GetProbeHandler().GetHttpGet().GetPort() != 8080 {
 		t.Fatalf("user probe replaced: %+v", specs)
 	}
+	path = "/mutated"
+	if specs[0].GetProbeHandler().GetHttpGet().GetPath() != "/ready" {
+		t.Fatal("restart probes must not alias the create request")
+	}
 }

@@ -328,7 +328,7 @@ type blockingRestarter struct {
 	code     errorcode.ErrorCode
 }
 
-func (b *blockingRestarter) restartClassified(_ context.Context, req *cubebox.RunCubeSandboxRequest) (*cubebox.RunCubeSandboxResponse, restartClass, error) {
+func (b *blockingRestarter) restartClassified(_ context.Context, sandboxID string) (*cubebox.RunCubeSandboxResponse, restartClass, error) {
 	b.mu.Lock()
 	b.inFlight++
 	b.calls++
@@ -345,7 +345,7 @@ func (b *blockingRestarter) restartClassified(_ context.Context, req *cubebox.Ru
 		<-b.release
 	}
 	return &cubebox.RunCubeSandboxResponse{
-		SandboxID: req.GetAnnotations()["cube.master.desired.sandbox.id"],
+		SandboxID: sandboxID,
 		Ret:       &errorcode.Ret{RetCode: b.code, RetMsg: "test"},
 	}, b.class, nil
 }
@@ -369,7 +369,7 @@ func armRestartRun(m *restartMgr, cb *cubeboxstore.CubeBox, backoff restartpolic
 		panic("armRestartRun: sandbox has no stored original request")
 	}
 	m.mu.Lock()
-	m.runs[cb.ID] = &restartRun{req: req, backoff: backoff}
+	m.runs[cb.ID] = &restartRun{policy: req.GetRestartPolicy(), probes: probeSpecs(req), backoff: backoff}
 	m.mu.Unlock()
 }
 
