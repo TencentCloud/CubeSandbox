@@ -647,6 +647,25 @@ sudo $P --op destroy --volume-id test-vol \
 
 ### Step 4: Register with CubeMaster & Cubelet and Verify End-to-End
 
+For a Kubernetes Helm install, include the demo executable in a custom
+CubeMaster image and make the node executable available on each compute node
+under `hostPaths.dataCubeShared`. Use a Cubelet image that supports
+`CUBE_EXTRA_VOLUME_PLUGINS`. Apply these chart values with your release.
+[Chart options and RPC example](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/kubernetes/chart/README.md#third-party-volume-plugins)
+
+```yaml
+volumePlugins:
+  extra:
+    - name: demo
+      type: binary
+      master:
+        binaryPath: /opt/cube-plugins/cube-volume-demo
+      node:
+        binaryPath: /data/cube-shared/plugins/cube-volume-demo
+```
+
+For a standalone install, configure both components directly.
+
 Append the driver to **CubeMaster** (`conf.yaml`), keeping your existing default driver first:
 
 ```yaml
@@ -666,7 +685,7 @@ Append the matching `name` to **Cubelet** (`config.toml`):
   binary_path = "/opt/cube-plugins/cube-volume-demo"
 ```
 
-Restart CubeMaster and Cubelet, then verify end-to-end with the Python SDK:
+Once CubeMaster and Cubelet are running with the new configuration, verify end-to-end with the Python SDK:
 
 ```python
 from cubesandbox import Sandbox, Volume

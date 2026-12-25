@@ -118,6 +118,13 @@ Implementation: [internal/grpcsrv/server.go](internal/grpcsrv/server.go)
 
 ## 4. Configure CubeMaster and Cubelet
 
+For a Helm deployment, use `volumePlugins.extra` with driver name `cos-rpc`
+and type `rpc`. Point `master.socketPath` to the controller Service and
+`node.socketPath` to the local daemon socket under the shared host mount.
+[Chart options and deployment requirements](../../../../deploy/kubernetes/chart/README.md#third-party-volume-plugins)
+
+On standalone installations, configure both components directly.
+
 **CubeMaster** `conf.yaml`:
 
 ```yaml

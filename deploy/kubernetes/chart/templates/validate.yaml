@@ -1,3 +1,51 @@
+{{- if not (kindIs "map" .Values.volumePlugins) }}
+{{- fail "volumePlugins must be a map" }}
+{{- end }}
+{{- if not (kindIs "slice" .Values.volumePlugins.extra) }}
+{{- fail "volumePlugins.extra must be a list" }}
+{{- end }}
+{{- $reservedVolumePluginNames := dict "s3" true "cos" true "juicefs" true }}
+{{- $seenVolumePluginNames := dict }}
+{{- range $i, $plugin := .Values.volumePlugins.extra }}
+{{- $entry := printf "volumePlugins.extra[%d]" $i }}
+{{- if not (kindIs "map" $plugin) }}
+{{- fail (printf "%s must be a map" $entry) }}
+{{- end }}
+{{- if not (and (kindIs "string" $plugin.name) (regexMatch "^[A-Za-z0-9_-]+$" $plugin.name)) }}
+{{- fail (printf "%s.name must match [A-Za-z0-9_-]+" $entry) }}
+{{- end }}
+{{- $entry = printf "%s (%s)" $entry $plugin.name }}
+{{- if hasKey $reservedVolumePluginNames $plugin.name }}
+{{- fail (printf "%s uses a reserved volume plugin name" $entry) }}
+{{- end }}
+{{- if hasKey $seenVolumePluginNames $plugin.name }}
+{{- fail (printf "%s uses a duplicate volume plugin name" $entry) }}
+{{- end }}
+{{- $_ := set $seenVolumePluginNames $plugin.name true }}
+{{- if not (and (kindIs "string" $plugin.type) (has $plugin.type (list "rpc" "binary"))) }}
+{{- fail (printf "%s.type must be rpc or binary" $entry) }}
+{{- end }}
+{{- $pathField := ternary "socketPath" "binaryPath" (eq $plugin.type "rpc") }}
+{{- $otherField := ternary "binaryPath" "socketPath" (eq $plugin.type "rpc") }}
+{{- range $role := list "master" "node" }}
+{{- $config := index $plugin $role }}
+{{- if not (kindIs "map" $config) }}
+{{- fail (printf "%s.%s must be a map with %s" $entry $role $pathField) }}
+{{- end }}
+{{- $path := index $config $pathField }}
+{{- if not (and (kindIs "string" $path) $path (not (regexMatch `[[:cntrl:]"\\|;]|^ | $` $path))) }}
+{{- fail (printf "%s.%s.%s must be a nonempty string without surrounding spaces, control characters, quotes, backslashes, pipes or semicolons" $entry $role $pathField) }}
+{{- end }}
+{{- if hasKey $config $otherField }}
+{{- fail (printf "%s.%s.%s is incompatible with type %s" $entry $role $otherField $plugin.type) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- range .Values.cubeNode.env }}
+{{- if eq .name "CUBE_EXTRA_VOLUME_PLUGINS" }}
+{{- fail "cubeNode.env must not override CUBE_EXTRA_VOLUME_PLUGINS; use volumePlugins.extra" }}
+{{- end }}
+{{- end }}
 {{- $legacyS3lvol := .Values.cubeS3lvol | default dict }}
 {{- if $legacyS3lvol.enabled }}
 {{- fail "cubeS3lvol.enabled=true: CubeS3lvol (backend=s3) was removed in v1.0.0. Use cubeCubestor.enabled=true (backend=cubestor) or cubeJuiceFS.enabled=true (backend=jfs) for cross-node workloads" }}

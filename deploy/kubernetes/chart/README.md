@@ -388,6 +388,60 @@ Notes:
 - The controller runs unprivileged without FUSE; `cube-master` requires no extra privileges.
 - `controller.networkPolicy` takes effect only on clusters whose CNI enforces `NetworkPolicy`.
 
+## Third-party volume plugins
+
+Set `volumePlugins.extra` to register drivers supplied by your deployment in
+CubeMaster and Cubelet. Entries are appended in values order after the packaged
+drivers. `s3` remains the default when a Volume is created without a driver.
+
+```yaml
+volumePlugins:
+  extra:
+    - name: myfs
+      type: rpc
+      master:
+        socketPath: myfs-controller.myfs.svc:9200
+      node:
+        socketPath: /data/cube-shared/run/myfs/node.sock
+    - name: archive
+      type: binary
+      master:
+        binaryPath: /opt/cube-plugins/archive-controller
+      node:
+        binaryPath: /data/cube-shared/plugins/archive-node
+```
+
+| Field | Required value |
+| --- | --- |
+| `name` | A unique, case-sensitive driver name matching `[A-Za-z0-9_-]+`. The names `s3`, `cos`, and `juicefs` are reserved. |
+| `type` | `rpc` or `binary`, shared by both roles. |
+| `master.socketPath`, `node.socketPath` | For `rpc`, a gRPC address reachable from the corresponding container. |
+| `master.binaryPath`, `node.binaryPath` | For `binary`, an executable available in the corresponding container. |
+
+Specify the path for the selected type on both roles, including when the
+release manages the control plane or compute nodes separately. Use matching
+driver names on the two releases. Each path must be a nonempty string without
+surrounding spaces, ASCII control characters, double quotes, backslashes,
+pipes, or semicolons. The default `extra: []` registers no additional drivers.
+
+- Deploy and configure the plugin separately. For a master RPC plugin, use a
+  reachable TCP Service. For a master binary, supply a custom `images.master`
+  image containing the executable.
+- Place node sockets and binaries where Cubelet can access them, such as under
+  the shared host mount `hostPaths.dataCubeShared` (default `/data/cube-shared`).
+  Run node RPC services on each compute node where the driver is used. Their
+  mounts must propagate to Cubelet, and `Attach` must return a `host_path`
+  inside `volume_plugin_base_dir` (default `/data/cube-shared/volume`).
+- Use `images.cubelet` built with support for `CUBE_EXTRA_VOLUME_PLUGINS` in
+  `component-entrypoint.sh`. Older images ignore the setting. Check the Cubelet
+  startup log for the number of extra drivers registered after upgrading.
+- Install only trusted binaries and RPC services. A node binary runs with
+  Cubelet's privileges and access to its mounted files and service account
+  token. Keep plugin credentials in Secrets managed with the plugin deployment.
+- Detach and clean up volumes while their driver is still installed. Removing
+  an entry removes its registration from the next CubeMaster and Cubelet
+  configurations, including when setting `extra: []`.
+
 ## Private-CA registry trust (trustedCACerts)
 
 If the image registries the TemplateCenter pod pulls from sit behind a
