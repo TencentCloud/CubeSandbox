@@ -494,7 +494,7 @@ func TestContinueRemoteBuildPublishesFailedOnce(t *testing.T) {
 
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
-	patches.ApplyFunc(distributeRootfsArtifact, func(context.Context, *types.CreateTemplateFromImageReq, *types.CreateCubeSandboxReq, *models.RootfsArtifact, string, string) ([]*node.Node, int32, int32, int32, error) {
+	patches.ApplyFunc(distributeForBuild, func(context.Context, *types.CreateTemplateFromImageReq, *types.CreateCubeSandboxReq, *models.RootfsArtifact, string, string, *replicaPipeline) ([]*node.Node, int32, int32, int32, error) {
 		return nil, 2, 0, 2, errors.New("all cubelets unreachable")
 	})
 
@@ -544,7 +544,7 @@ func TestContinueRemoteBuildKeepsBuildDiagnosticsOnFailure(t *testing.T) {
 
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
-	patches.ApplyFunc(distributeRootfsArtifact, func(context.Context, *types.CreateTemplateFromImageReq, *types.CreateCubeSandboxReq, *models.RootfsArtifact, string, string) ([]*node.Node, int32, int32, int32, error) {
+	patches.ApplyFunc(distributeForBuild, func(context.Context, *types.CreateTemplateFromImageReq, *types.CreateCubeSandboxReq, *models.RootfsArtifact, string, string, *replicaPipeline) ([]*node.Node, int32, int32, int32, error) {
 		return []*node.Node{{InsID: "node-a", IP: "10.0.0.1", Healthy: true}}, 1, 1, 0, nil
 	})
 	patches.ApplyFunc(normalizeStoredTemplateRequest, func(req *types.CreateCubeSandboxReq, _ bool) (*types.CreateCubeSandboxReq, error) {

@@ -61,6 +61,51 @@ CubeSandbox supports two approaches:
 
 In either case, template creation consists of preparing the root filesystem, booting a MicroVM and waiting for the environment to become ready, taking a snapshot, and registering the resulting template. Once ready, the template can be used to create new sandboxes quickly. For historical image-based templates whose artifacts still live on CubeMaster local disk, keep the runbook wording consistent: **`tpl merge` solves historical artifact storage convergence, while `tpl redo` solves node-side redistribution / rebuild when needed.** The typical case is enabling `s3Backed=true` later and migrating those historical artifacts from local disk into S3-backed storage; run `tpl redo` afterward only if you also need to repopulate nodes.
 
+### Publishing a template before every node finishes
+
+On the first build of an image-based template with node-local XFS storage, each
+worker downloads the artifact, takes the snapshot and records the replica on
+one node before moving to the next. A slow download on one node does not block
+snapshots on other workers. CubeMaster's `common.distribution_workers` limits
+concurrent downloads per build (default 4). A lower download limit preserves
+up to four concurrent snapshots. The worker pool is capped at the
+larger of four and the configured download limit.
+
+By default, publication waits for all workers. To allow earlier use, set
+`common.template_ready_replicas` in CubeMaster's `conf.yaml` on every master.
+For example, with `template_ready_replicas: 2`, CubeMaster can publish `READY`
+after two distinct nodes have durable, schedulable replicas. The same workers
+continue downloading and taking snapshots on the remaining nodes. Only nodes
+with ready replicas can serve the template, so initial capacity may be lower.
+Job counts track persisted, schedulable replicas. A successful download
+alone does not count. Counts update when the workers finish.
+The `template.lifecycle.build.completed` webhook reports the ready node count
+at first publication. Later replicas do not trigger a second completion event.
+Use the replica list for current coverage after repairs.
+
+During this interval, CubeMaster holds one database session per early build
+to exclude concurrent repair, deletion and redo. Retry a busy operation after
+the workers finish. Each master reserves at most eight sessions for this
+purpose, capped at a quarter of the configured connection pool. If no slot
+or lock is available, publication waits for the workers.
+CubeMaster commits the alias, template status and job completion together.
+If a master exits during publication, the next reconciliation pass resumes
+from the persisted replicas. Losing the session cancels outstanding requests.
+Late replica results cannot overwrite repairs made by another master. A
+repair may repeat a request that was in flight when the connection dropped.
+
+If replicas are still missing after the workers finish, CubeMaster queues a
+repair. The reconciler handles up to 64 missing nodes per turn and returns
+unfinished work to the queue after making progress. On lock contention or
+a stalled batch, it retries after 1, 2 and 4 seconds. A periodic scan
+(normally every five minutes) covers queue overflow, restarts and exhausted
+retries.
+
+This is an early publication threshold. If the threshold cannot be reached,
+the normal completion and failure rules apply. Set it to 0 to wait for all
+workers again. Early publication is disabled when image-job reconciliation is
+disabled. Retries, redo and shared storage builds keep their existing behavior.
+
 ## Templates and Images
 
 An OCI image is one possible input for building a template; it is not itself a directly bootable CubeSandbox template. The key differences are:

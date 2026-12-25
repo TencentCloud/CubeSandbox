@@ -100,6 +100,8 @@ func startImageJobReconciler(ctx context.Context) {
 				select {
 				case <-ctx.Done():
 					return
+				case hint := <-replicaBackfills.ready:
+					replicaBackfills.run(ctx, hint)
 				case <-ticker.C:
 					runImageJobReconcilePass(detachTemplateImageJobContext(ctx, "image_job_reconcile", nil))
 				}
@@ -145,6 +147,9 @@ func runImageJobReconcilePass(ctx context.Context) {
 		if err := reconcileOrphanReplicaCleanups(ctx); err != nil {
 			logger.Errorf("orphan replica cleanup sweep: %v", err)
 		}
+		if err := resumeReplicaPublications(ctx); err != nil {
+			logger.Errorf("resume interrupted template publications: %v", err)
+		}
 		if err := reconcileTemplateReplicaBackfill(ctx); err != nil {
 			logger.Errorf("template replica backfill sweep: %v", err)
 		}
@@ -159,45 +164,51 @@ func runImageJobReconcilePass(ctx context.Context) {
 // locking discipline, including discarding the pinned connection whenever the
 // lock state becomes unknown.
 func withImageJobReconcileLock(ctx context.Context, fn func() error) (retErr error) {
-	conn, err := store.db.WithContext(ctx).DB()
-	if err != nil {
-		return fmt.Errorf("resolve sql db: %w", err)
+	lock, err := tryPinnedLock(ctx, imageJobReconcileLock)
+	if err != nil || lock == nil {
+		return err
 	}
-	sqlConn, err := conn.Conn(ctx)
+	defer func() { retErr = errors.Join(retErr, lock.release()) }()
+	return fn()
+}
+
+type pinnedLock struct {
+	db      *gorm.DB
+	ping    func(context.Context) error
+	release func() error
+}
+
+// tryPinnedLock keeps the session, never a transaction, until release.
+// Contention returns (nil, nil). Discard connections of uncertain ownership.
+func tryPinnedLock(ctx context.Context, name string) (*pinnedLock, error) {
+	db, err := store.db.DB()
 	if err != nil {
-		return fmt.Errorf("pin connection: %w", err)
+		return nil, err
 	}
-	defer func() {
-		if closeErr := sqlConn.Close(); closeErr != nil {
-			retErr = errors.Join(retErr, fmt.Errorf("close pinned connection: %w", closeErr))
-		}
-	}()
-
-	sess := store.db.Session(&gorm.Session{NewDB: true})
-	sess.Error = nil
-	sess = sess.WithContext(ctx)
-	sess.Statement.ConnPool = sqlConn
-
-	locked, err := trySessionLock(sess, imageJobReconcileLock)
+	conn, err := db.Conn(ctx)
 	if err != nil {
-		return errors.Join(fmt.Errorf("acquire lock: %w", err), discardPinnedSession(sess))
+		return nil, fmt.Errorf("pin connection: %w", err)
+	}
+	sess := store.db.Session(&gorm.Session{NewDB: true}).WithContext(ctx)
+	sess.Statement.ConnPool = conn
+	locked, err := trySessionLock(sess, name)
+	if err != nil {
+		return nil, errors.Join(err, discardPinnedSession(sess), conn.Close())
 	}
 	if !locked {
-		// Another replica is sweeping; nothing to do this tick.
+		return nil, conn.Close()
+	}
+	release := func() error {
+		defer conn.Close()
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		released, err := releaseSessionLock(sess.WithContext(cleanup), name)
+		if err != nil || !released {
+			return errors.Join(fmt.Errorf("release session lock %q failed", name), err, discardPinnedSession(sess))
+		}
 		return nil
 	}
-	defer func() {
-		released, releaseErr := releaseSessionLock(sess, imageJobReconcileLock)
-		if releaseErr != nil {
-			retErr = errors.Join(retErr, fmt.Errorf("release lock: %w", releaseErr), discardPinnedSession(sess))
-			return
-		}
-		if !released {
-			log.G(ctx).Warnf("image job reconcile lock %q was not held at release time", imageJobReconcileLock)
-		}
-	}()
-
-	return fn()
+	return &pinnedLock{db: sess, ping: conn.PingContext, release: release}, nil
 }
 
 // stuckImageJob is the projection the sweep needs.

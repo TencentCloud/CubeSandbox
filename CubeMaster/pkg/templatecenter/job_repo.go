@@ -328,6 +328,14 @@ func transitionTemplateImageJob(ctx context.Context, jobID, status string, value
 	return result.RowsAffected > 0, nil
 }
 
+// Refresh coverage without repeating a terminal transition or touching a
+// failed job. Keep this write on the session that owns the replica build.
+func updateReadyJobCoverage(ctx context.Context, jobID string, values map[string]any) error {
+	return withReplicaWriter(ctx, func(db *gorm.DB) error {
+		return updateTemplateImageJobTx(db.Where("status = ?", JobStatusReady), jobID, values)
+	})
+}
+
 // UpdateTemplateImageJob exports updateTemplateImageJob for the internal
 // status-callback handler used by the remote build mode (CubeTemplateCenter
 // reports job progress back to CubeMaster).

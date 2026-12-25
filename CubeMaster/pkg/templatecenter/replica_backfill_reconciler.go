@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
@@ -44,6 +45,7 @@ import (
 
 // backfillDefinition is the definition projection the sweep needs.
 type backfillDefinition struct {
+	ID               uint64
 	TemplateID       string `gorm:"column:template_id"`
 	InstanceType     string `gorm:"column:instance_type"`
 	StorageBackend   string `gorm:"column:storage_backend"`
@@ -51,17 +53,31 @@ type backfillDefinition struct {
 	RequestJSON      string `gorm:"column:request_json"`
 }
 
+// A fixed LIMIT would permanently skip newer templates. The reconcile lock
+// serializes sweeps. Each master can safely restart from the first page since
+// repair is idempotent. Only read one extra row to detect the last page.
+var backfillAfterID atomic.Uint64
+
 // Seams so the orchestration is testable without a database or live nodes.
 var (
 	listBackfillDefinitions = func(ctx context.Context, limit int) ([]backfillDefinition, error) {
 		var defs []backfillDefinition
 		err := store.db.WithContext(ctx).
-			Table(constants.TemplateDefinitionTableName).
-			Select("template_id, instance_type, storage_backend, rootfs_artifact_id, request_json").
-			Where("status = ? AND (origin_sandbox_id = '' OR origin_sandbox_id IS NULL)", StatusReady).
-			Limit(limit).
+			Model(&models.TemplateDefinition{}).
+			Select("id, template_id, instance_type, storage_backend, rootfs_artifact_id, request_json").
+			Where("id > ? AND status = ? AND (origin_sandbox_id = '' OR origin_sandbox_id IS NULL)", backfillAfterID.Load(), StatusReady).
+			Order("id ASC").Limit(limit + 1).
 			Find(&defs).Error
-		return defs, err
+		if err != nil {
+			return nil, err
+		}
+		var after uint64
+		if limit > 0 && len(defs) > limit {
+			defs = defs[:limit]
+			after = defs[limit-1].ID
+		}
+		backfillAfterID.Store(after)
+		return defs, nil
 	}
 	backfillLatestJob = func(ctx context.Context, templateID string) (*models.TemplateImageJob, error) {
 		return getLatestCreateRedoImageJobByTemplateIDTx(store.db.WithContext(ctx), templateID)
@@ -180,6 +196,16 @@ func reconcileTemplateReplicaBackfill(ctx context.Context) error {
 // backfillTemplateReplicas distributes one template's artifact to the
 // healthy in-scope nodes that do not already hold a READY replica.
 func backfillTemplateReplicas(ctx context.Context, def backfillDefinition) error {
+	var batch backfillBatch
+	return batch.run(ctx, def)
+}
+
+type backfillBatch struct {
+	jobID             string
+	missing, prepared int
+}
+
+func (b *backfillBatch) run(ctx context.Context, def backfillDefinition) error {
 	// Cubestor templates tagged with a shared image volume store the ext4
 	// image inside Cubestor's shared baseline rather than per-node local
 	// ext4 files, so non-builder nodes need no CreateImage backfill.
@@ -198,6 +224,20 @@ func backfillTemplateReplicas(ctx context.Context, def backfillDefinition) error
 		// job rows were cleaned. Nothing to derive the original request from,
 		// so there is no safe way to reconstruct the distribution input.
 		return fmt.Errorf("load latest create/redo job: %w", err)
+	}
+	// The definition can be visible just before its job is published.
+	if job.Operation == JobOperationCreate && job.Status == JobStatusRunning {
+		return nil
+	}
+	if err := checkReplicaOwner(ctx, job); err != nil {
+		if errors.Is(err, ErrTemplateAttemptInProgress) {
+			return nil
+		}
+		return err
+	}
+	// Never replay a hint against a later redo, even if the artifact is shared.
+	if b.jobID != "" && (job.JobID != b.jobID || job.Status != JobStatusReady || job.Operation != JobOperationCreate) {
+		return nil
 	}
 	artifactID := strings.TrimSpace(def.RootfsArtifactID)
 	if artifactID == "" {
@@ -346,6 +386,7 @@ func backfillTemplateReplicas(ctx context.Context, def backfillDefinition) error
 		logger.Infof("template replica backfill: definition switched artifact (%s -> %s), skipping this pass", artifact.ArtifactID, want)
 		return nil
 	}
+	b.missing = len(missing)
 	if len(missing) > backfillMaxTargetsPerSweep {
 		missing = backfillPrioritizeFresh(replicas, missing)
 		logger.Infof("template replica backfill: %d node(s) missing, capping this sweep at %d", len(missing), backfillMaxTargetsPerSweep)
@@ -408,6 +449,14 @@ func backfillTemplateReplicas(ctx context.Context, def backfillDefinition) error
 		}()
 	}
 	wg.Wait()
+	b.prepared = len(prepared)
+	// After a restart the ordinary sweep rediscovers unfinished early builds.
+	// Continue in bounded turns rather than paying a full interval per batch.
+	if b.jobID == "" && b.prepared > 0 && b.missing > backfillMaxTargetsPerSweep &&
+		job.Operation == JobOperationCreate && job.Status == JobStatusReady && job.AttemptNo == 1 &&
+		job.ReadyNodeCount < job.ExpectedNodeCount && earlyReplicaTarget() > 0 {
+		replicaBackfills.enqueue(backfillHint{templateID: def.TemplateID, jobID: job.JobID})
+	}
 	// Publish once for all rows: InvalidateImageState wipes the whole
 	// template's registrations, so per-goroutine publish would stomp.
 	if len(prepared) > 0 {
