@@ -68,6 +68,15 @@ local policy = {
 }
 
 assert(access._domain_match("*", "10.99.1.1") == true)
+assert(access._domain_match("a.vip.com", "a.vip.com.") == true)
+assert(access._domain_match("*.vip.com", "b.vip.com.") == true)
+assert(access._domain_match("a.vip.com", "b.vip.com.") == false)
+assert(access._domain_match("*.vip.com", "vip.com.") == false)
+assert(access._identity_is_l7_target({
+    rules = { { id = "a", match = { sni = "a.vip.com" }, action = { allow = true } } },
+}, {
+    sni = "a.vip.com.", host = "a.vip.com.", dst_ip = "10.99.1.1",
+}) == true)
 assert(access._identity_is_l7_target(policy, {
     sni = "a.vip.com", host = "a.vip.com", dst_ip = "10.99.1.1",
 }) == true)
@@ -168,6 +177,77 @@ access.decide()
 assert(exit_code == 403)
 assert(ngx.ctx.cube_decision.allow == false)
 assert(denied_reason == "no_rule_match")
+assert(ngx.ctx.cube_decision.reason ~= "l3_fallback")
+
+-- Trailing-dot Host/SNI still names the L7 target: deny, path, wildcard.
+fallback_allowed = true
+current_policy = {
+    policy_id = "shared",
+    rules = {
+        { id = "deny-a", match = { sni = "a.vip.com", host = "a.vip.com" }, action = { allow = false } },
+    },
+}
+reset_request({ sni = "a.vip.com.", host = "a.vip.com." })
+access.decide()
+assert(exit_code == 403)
+assert(ngx.ctx.cube_decision.allow == false)
+assert(denied_reason == "rule_deny")
+assert(ngx.ctx.cube_decision.reason ~= "l3_fallback")
+
+current_policy = {
+    policy_id = "shared",
+    rules = {
+        {
+            id = "a-headers",
+            match = { sni = "a.vip.com", host = "a.vip.com", path = "/headers" },
+            action = { allow = true },
+        },
+    },
+}
+reset_request({ sni = "a.vip.com.", host = "a.vip.com.", path = "/headers" })
+access.decide()
+assert(exit_code == nil)
+assert(ngx.ctx.cube_decision.allow == true)
+assert(ngx.ctx.cube_decision.rule_id == "a-headers")
+assert(ngx.ctx.cube_decision.reason ~= "l3_fallback")
+
+reset_request({ sni = "a.vip.com.", host = "a.vip.com.", path = "/get" })
+access.decide()
+assert(exit_code == 403)
+assert(ngx.ctx.cube_decision.allow == false)
+assert(denied_reason == "no_rule_match")
+assert(ngx.ctx.cube_decision.reason ~= "l3_fallback")
+
+current_policy = {
+    policy_id = "shared",
+    rules = {
+        { id = "wild", match = { sni = "*.vip.com", host = "*.vip.com" }, action = { allow = true } },
+    },
+}
+reset_request({ sni = "b.vip.com.", host = "b.vip.com." })
+access.decide()
+assert(exit_code == nil)
+assert(ngx.ctx.cube_decision.allow == true)
+assert(ngx.ctx.cube_decision.rule_id == "wild")
+assert(ngx.ctx.cube_decision.reason ~= "l3_fallback")
+
+reset_request({ sni = "vip.com.", host = "vip.com." })
+access.decide()
+assert(exit_code == nil)
+assert(ngx.ctx.cube_decision.allow == true)
+assert(ngx.ctx.cube_decision.reason == "l3_fallback")
+
+current_policy = {
+    policy_id = "shared",
+    rules = {
+        { id = "deny-wild", match = { sni = "*.vip.com", host = "*.vip.com" }, action = { allow = false } },
+    },
+}
+reset_request({ sni = "b.vip.com.", host = "b.vip.com." })
+access.decide()
+assert(exit_code == 403)
+assert(ngx.ctx.cube_decision.allow == false)
+assert(denied_reason == "rule_deny")
 assert(ngx.ctx.cube_decision.reason ~= "l3_fallback")
 
 print("cube-egress l3_fallback_test.lua PASS")

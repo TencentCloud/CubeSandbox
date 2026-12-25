@@ -228,8 +228,16 @@ when another domain such as `a.vip.com` has already made the shared IP an
 L7 intercept. Fallback only applies that L3 allow or deny. It does not
 run L7 `inject`, `method`, `path`, or per-rule audit. A request is an
 L7 target when its SNI, Host, or destination IP matches any rule `host`
-or `sni`, including deny rules. An IP literal in a rule closes fallback
-for that destination IP. A `*` rule closes fallback for every request.
+or `sni`, including deny rules. CubeEgress ignores one trailing DNS dot
+on the request Host and SNI, so `a.vip.com.` is the same L7 identity as
+`a.vip.com`. A rule that omits both `host` and `sni` does not make any
+request an L7 target; if that traffic still reaches CubeEgress because
+another name learned the shared IP, an unmatched request follows L3.
+Connecting to a literal IP such as `https://10.99.1.1` is not an L7
+target unless a rule names that IP, so those requests also follow L3.
+An IP literal in a rule closes fallback
+for that destination IP. A `*` rule closes fallback for every request,
+including IP literals.
 The fallback bit is cached on the TCP connection: DNS learning or TTL
 expiry does not change an already established connection until CubeVS
 restamps the session. After Cubelet recover re-attaches the TAP program,
