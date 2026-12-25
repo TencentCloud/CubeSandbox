@@ -6,13 +6,66 @@ package lock
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"time"
 
 	"gorm.io/gorm"
 )
 
-// Example usage patterns for the session locks. These are placeholder
-// callers for PR 5 — the real builder/reconciler code moves over then.
+const sessionLockReleaseTimeout = 5 * time.Second
+
+func withSessionLock(
+	ctx context.Context,
+	db *gorm.DB,
+	label, lockName string,
+	busyErr error,
+	fn func() error,
+) (retErr error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	conn, sess, err := pinConnContext(ctx, db)
+	if err != nil {
+		return fmt.Errorf("%s: %w", label, err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	ok, err := TrySessionLock(sess, lockName)
+	if err != nil {
+		// Lock state uncertain — discard the conn so MySQL/PG release anything held.
+		if discardErr := DiscardPinnedSession(sess); discardErr != nil {
+			return errors.Join(fmt.Errorf("%s: %w", label, err), discardErr)
+		}
+		return fmt.Errorf("%s: %w", label, err)
+	}
+	if !ok {
+		return busyErr
+	}
+
+	defer func() {
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionLockReleaseTimeout)
+		defer cancel()
+		releaseSess := PinnedSessionWithContext(sess, releaseCtx)
+		released, releaseErr := ReleaseSessionLock(releaseSess, lockName)
+		if releaseErr != nil {
+			// Lock state unknown after a release failure: discard the physical
+			// session so a still-held lock cannot re-enter the connection pool.
+			if discardErr := DiscardPinnedSession(sess); discardErr != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("%s: release lock: %w", label, releaseErr), discardErr)
+				return
+			}
+			// The callback may already have reported BUILT. Once the session
+			// is discarded, warn without turning completed work into a failure.
+			sess.Logger.Warn(releaseCtx, "%s: unlock failed, discarded pinned session: %v", label, releaseErr)
+		} else if !released {
+			sess.Logger.Warn(releaseCtx, "%s: session no longer held the lock at release", label)
+		}
+	}()
+
+	return fn()
+}
 
 // WithBuildLock serializes ext4 builds for a given artifactID across
 // multiple template center replicas.
@@ -29,29 +82,7 @@ import (
 // or FAILED (then return), per design §9.2.
 func WithBuildLock(ctx context.Context, db *gorm.DB, artifactID string, fn func() error) error {
 	lockName := "tc_build_" + artifactID
-
-	conn, sess, err := PinConn(db)
-	if err != nil {
-		return fmt.Errorf("build lock %q: %w", lockName, err)
-	}
-	defer func() { _ = conn.Close() }()
-
-	ok, err := TrySessionLock(sess, lockName)
-	if err != nil {
-		// Lock state uncertain — discard the conn so MySQL/PG release anything held.
-		_ = DiscardPinnedSession(sess)
-		return fmt.Errorf("build lock %q: %w", lockName, err)
-	}
-	if !ok {
-		return ErrBuildInProgress
-	}
-
-	releaseSess := PinnedSessionWithContext(sess, ctx)
-	defer func() {
-		_, _ = ReleaseSessionLock(releaseSess, lockName)
-	}()
-
-	return fn()
+	return withSessionLock(ctx, db, fmt.Sprintf("build lock %q", lockName), lockName, ErrBuildInProgress, fn)
 }
 
 // ErrBuildInProgress means another replica holds the build lock for this
@@ -62,27 +93,5 @@ var ErrBuildInProgress = fmt.Errorf("another template center replica is building
 // replicas. Global lock name — only one replica reconciles at a time.
 func WithReconcileLock(ctx context.Context, db *gorm.DB, fn func() error) error {
 	const lockName = "tc_reconcile_v1"
-
-	conn, sess, err := PinConn(db)
-	if err != nil {
-		return fmt.Errorf("reconcile lock: %w", err)
-	}
-	defer func() { _ = conn.Close() }()
-
-	ok, err := TrySessionLock(sess, lockName)
-	if err != nil {
-		_ = DiscardPinnedSession(sess)
-		return fmt.Errorf("reconcile lock: %w", err)
-	}
-	if !ok {
-		// Another replica is reconciling; skip this tick silently.
-		return nil
-	}
-
-	releaseSess := PinnedSessionWithContext(sess, ctx)
-	defer func() {
-		_, _ = ReleaseSessionLock(releaseSess, lockName)
-	}()
-
-	return fn()
+	return withSessionLock(ctx, db, "reconcile lock", lockName, nil, fn)
 }
