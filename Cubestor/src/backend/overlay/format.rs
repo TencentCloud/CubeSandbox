@@ -604,7 +604,14 @@ pub const fn cubestor_is_cached(ent: u32) -> bool {
     cubestor_is_block(ent) && (ent & CUBESTOR_FROM_SHARED) != 0
 }
 
+/// Private import objects are storage names, never exports.
+pub const IMPORT_PREFIX: &str = ".import.";
+
 pub fn valid_export_name(name: &str) -> bool {
+    !name.starts_with(IMPORT_PREFIX) && valid_storage_name(name)
+}
+
+pub(crate) fn valid_storage_name(name: &str) -> bool {
     if name.is_empty() || name == "." || name == ".." {
         return false;
     }

@@ -16,6 +16,7 @@
 //! Forwards shared-volume file operations onto one local directory.
 
 use std::collections::HashMap;
+use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
@@ -31,11 +32,14 @@ use crate::proto::shared_fs_server::SharedFs;
 use crate::proto::{
     CapabilitiesResponse, CreateVolumeRequest, Empty, Errno, GetSizeRequest, GetSizeResponse,
     ListVolumesResponse, LockVolumeRequest, OpenVolumeRequest, OpenVolumeResponse, ReadAtRequest,
-    ReadAtResponse, RemoveVolumeRequest, RemoveVolumeResponse, SetSizeRequest, VolumeRequest,
-    WriteAtRequest, WriteAtResponse, ZeroRangeRequest,
+    ReadAtResponse, RemoveVolumeRequest, RemoveVolumeResponse, RenameVolumeNoReplaceRequest,
+    SetSizeRequest, VolumeRequest, WriteAtRequest, WriteAtResponse, ZeroRangeRequest,
 };
 
 pub const CAP_FALLBACK: u32 = 1;
+/// The server implements atomic rename; the filesystem may still return ENOTSUP.
+pub const CAP_RENAME_NOREPLACE: u32 = 1 << 1;
+pub(crate) const IMPORT_PREFIX: &str = ".import.";
 const NAME_MAX: usize = 256;
 const MAX_READ_LEN: u32 = 4 * 1024 * 1024;
 
@@ -126,7 +130,7 @@ impl SharedFs for FsService {
         Ok(Response::new(CapabilitiesResponse {
             errno: 0,
             message: String::new(),
-            caps: CAP_FALLBACK,
+            caps: CAP_FALLBACK | CAP_RENAME_NOREPLACE,
         }))
     }
 
@@ -144,7 +148,7 @@ impl SharedFs for FsService {
                 let Some(name) = name.to_str() else {
                     continue;
                 };
-                if valid_name(name) {
+                if valid_name(name) && !name.starts_with(IMPORT_PREFIX) {
                     names.push(name.to_string());
                 }
             }
@@ -436,6 +440,26 @@ impl SharedFs for FsService {
         reply(res.0, res.1)
     }
 
+    async fn rename_volume_no_replace(
+        &self,
+        request: Request<RenameVolumeNoReplaceRequest>,
+    ) -> Result<Response<Errno>, Status> {
+        let RenameVolumeNoReplaceRequest { src, dst } = request.into_inner();
+        if !valid_name(&src) || !valid_name(&dst) {
+            return Ok(Response::new(errno(libc::EINVAL, "invalid volume name")));
+        }
+        let dir = Arc::clone(&self.dir);
+        let src = CString::new(src).expect("valid_name excludes NUL");
+        let dst = CString::new(dst).expect("valid_name excludes NUL");
+        let result = tokio::task::spawn_blocking(move || dir.rename_noreplace(&src, &dst))
+            .await
+            .map_err(|err| Status::internal(format!("blocking task failed: {err}")))?;
+        Ok(Response::new(match result {
+            Ok(()) => ok_errno(),
+            Err(error) => io_errno(error),
+        }))
+    }
+
     async fn set_size(&self, request: Request<SetSizeRequest>) -> Result<Response<Errno>, Status> {
         let request = request.into_inner();
         let size_bytes = request.size_bytes;
@@ -684,6 +708,45 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[tokio::test]
+    async fn rename_validates_both_names_before_the_syscall() {
+        let dir = temp_dir("rename");
+        let svc = FsService::open(&dir).unwrap();
+        let long = "x".repeat(NAME_MAX);
+        for invalid in ["", ".", "..", "../escape", "a/b", "nul\0byte", &long] {
+            for (src, dst) in [(invalid, "vol"), ("vol", invalid)] {
+                let request = RenameVolumeNoReplaceRequest {
+                    src: src.into(),
+                    dst: dst.into(),
+                };
+                let response = svc
+                    .rename_volume_no_replace(Request::new(request))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(response.errno, libc::EINVAL, "{src:?} -> {dst:?}");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn server_listing_hides_only_the_import_prefix() {
+        let dir = temp_dir("list");
+        for name in [".import.", ".import.pending", ".import", "vol.import.1"] {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+        let svc = FsService::open(&dir).unwrap();
+        let response = svc
+            .list_volumes(Request::new(Empty {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.errno, 0);
+        assert_eq!(response.names, [".import", "vol.import.1"]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

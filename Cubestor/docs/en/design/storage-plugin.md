@@ -59,9 +59,15 @@ Control operations are also v1 and optional. Older plugins may provide data oper
 - `set_size`: grow or shrink an open volume; extended tail reads as zeroes.
 - `lock_exclusive` / `unlock`: acquire and release advisory locks (`nonblock` returns `EAGAIN` when contended).
 - `zero_range`: zero a byte range without changing volume length (hole punching is optional).
-- `sync_namespace`: persist volume creation/removal metadata (may be a no-op on object stores without directories).
+- `sync_namespace`: persist creation, rename and removal metadata (may be a no-op on object stores without directories).
 
 gRPC exposes the same operation set with per-call error codes in responses. Future RPCs can be added incrementally, whereas an in-process `.so` plugin either omits the entire control table or implements all v1 entries.
+
+## Atomic import
+
+`import` additionally requires `rename_volume_noreplace(src, dst)`. Implement it via the optional `.so` symbol `cubestor_shared_plugin_rename_v1` or advertise `CAP_RENAME_NOREPLACE` and implement the gRPC `RenameVolumeNoReplace` RPC. Older plugins still load; missing support fails import before staging.
+
+Create staging names under the reserved `.import.` prefix, omit them from listings and allow their removal. Rename must atomically move the source to a previously absent target, returning `EEXIST` without changing either name on collision. Never use a pre-check followed by ordinary rename. A filesystem that cannot perform the operation must return `ENOTSUP`. The CLI syncs the data and header before rename and the namespace afterwards.
 
 ## Lock ownership
 

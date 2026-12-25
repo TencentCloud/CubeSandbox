@@ -15,6 +15,8 @@ service SharedFs {
   rpc CloseVolume(VolumeRequest) returns (Errno);
   rpc CreateVolume(CreateVolumeRequest) returns (OpenVolumeResponse);
   rpc RemoveVolume(RemoveVolumeRequest) returns (RemoveVolumeResponse);
+  // Optional (caps bit 1). Atomically publish src, returning EEXIST if dst exists.
+  rpc RenameVolumeNoReplace(RenameVolumeNoReplaceRequest) returns (Errno);
   rpc SetSize(SetSizeRequest) returns (Errno);
   rpc LockVolume(LockVolumeRequest) returns (Errno);
   rpc UnlockVolume(VolumeRequest) returns (Errno);
@@ -102,6 +104,11 @@ message RemoveVolumeResponse {
   int32 errno = 1;
   string message = 2;
   bool removed = 3;
+}
+
+message RenameVolumeNoReplaceRequest {
+  string src = 1;
+  string dst = 2;
 }
 
 message SetSizeRequest {

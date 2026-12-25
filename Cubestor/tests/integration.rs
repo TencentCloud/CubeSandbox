@@ -4176,6 +4176,384 @@ fn test_regression_second_daemon_refuses_live_instance() {
 }
 
 #[test]
+fn test_import_sparse_batches_verify_reblock_and_export() {
+    use cubestor::backend::overlay::format::{
+        chunk_crc_begin, crc32c, load_crc32c, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE,
+    };
+    let bs = 4096;
+    let mut raw = vec![0; 1030 * bs];
+    // A leading hole, a dense run crossing 4 MiB, and holes in the short tail.
+    for page in 1..1026 {
+        raw[page * bs..(page + 1) * bs].fill((page % 251 + 1) as u8);
+    }
+    raw[1028 * bs + 17] = 42;
+    for backend in ["overlay", "grpc"] {
+        let env = TestEnv::new("import-batches");
+        let conf = local_cache_config(&env, backend);
+        let ok = |args: &[&str]| cache_cli_ok(conf.to_str().unwrap(), args);
+        let source = env.root.join("source.raw");
+        fs::write(&source, &raw).unwrap();
+        let out = ok(&[
+            "import",
+            "--file",
+            source.to_str().unwrap(),
+            "--name",
+            "vol",
+            "--verify",
+        ]);
+        assert!(out.contains("blocks 1026"), "{out}");
+        let local = env.local.join("vol");
+        let shared = env.shared.join("vol");
+        let info = image_header(&local);
+        let flags = CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE;
+        assert_eq!(info.local_flags & flags, flags);
+        assert!(info.data_verify());
+        assert!(!image_header(&shared).local_header_present);
+        let bytes = fs::read(&local).unwrap();
+        let start = info.chunk_meta_offset as usize;
+        assert_eq!(&bytes[start..], &fs::read(&shared).unwrap()[start..]);
+        assert_eq!(map_entry(&bytes, &info, 1024), 1024);
+        assert_eq!(map_entry(&bytes, &info, 1027), CUBESTOR_ABSENT);
+        assert_eq!(map_entry(&bytes, &info, 1028), 1026);
+        let crc =
+            chunk_crc_begin(info.chunk_meta_offset, info.chunk_blocks, info.block_size) as usize;
+        for page in [0, 1, 1023, 1024, 1027, 1028, 1029] {
+            assert_eq!(
+                load_crc32c(&bytes[crc + page * 4..]),
+                crc32c(&raw[page * bs..(page + 1) * bs])
+            );
+        }
+        ok(&["check", "--name", "vol"]);
+        ok(&["diff", "--layer", "vol"]);
+        // Force reads from the shared baseline, including through gRPC.
+        fs::remove_file(&local).unwrap();
+        ok(&["prepare", "--name", "vol"]);
+        let exported = env.root.join("exported.raw");
+        let out = ok(&["export", "vol", exported.to_str().unwrap()]);
+        assert!(out.contains(&format!("data {}", 1026 * bs)), "{out}");
+        assert!(fs::read(exported).unwrap() == raw);
+        let flat = env.root.join("flat");
+        ok(&[
+            "export",
+            "--format",
+            "cubestor",
+            "vol",
+            flat.to_str().unwrap(),
+        ]);
+        assert!(image_header(&flat).data_verify());
+        ok(&[
+            "import",
+            "--file",
+            flat.to_str().unwrap(),
+            "--block-size",
+            "8192",
+            "--name",
+            "wide",
+        ]);
+        ok(&[
+            "diff",
+            source.to_str().unwrap(),
+            env.local.join("wide").to_str().unwrap(),
+        ]);
+        let wide = env.root.join("wide.raw");
+        ok(&["export", "wide", wide.to_str().unwrap()]);
+        assert!(fs::read(wide).unwrap() == raw);
+    }
+}
+
+#[test]
+fn test_import_concurrent_nodes_publish_one_complete_image() {
+    for backend in ["overlay", "grpc"] {
+        let env = TestEnv::new("import-race");
+        let conf = local_cache_config(&env, backend);
+        let mut children = Vec::new();
+        let mut locals = Vec::new();
+        let size = 5 * 1024 * 1024;
+        // Independent node-local directories, one shared namespace, distinct data.
+        for node in 1..=4u8 {
+            let local = env.root.join(format!("node-{node}"));
+            fs::create_dir(&local).unwrap();
+            let raw = env.root.join(format!("{node}.raw"));
+            fs::write(&raw, vec![node; size]).unwrap();
+            locals.push((local, raw));
+        }
+        for (local, raw) in &locals {
+            children.push(
+                Command::new(cli_bin())
+                    .arg("-c")
+                    .arg(&conf)
+                    .args([
+                        "--quiet",
+                        "--error-format=json",
+                        "import",
+                        "--name",
+                        "vol",
+                        "--file",
+                    ])
+                    .arg(raw)
+                    .arg("--local-dir")
+                    .arg(local)
+                    .arg("--node-id")
+                    .arg(local.file_name().unwrap())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+        }
+        let mut winners = Vec::new();
+        for (i, child) in children.into_iter().enumerate() {
+            let output = child.wait_with_output().unwrap();
+            if output.status.success() {
+                winners.push(i);
+            } else {
+                let msg = String::from_utf8(output.stderr).unwrap();
+                assert_eq!(output.status.code(), Some(libc::EEXIST), "{msg}");
+                assert_eq!(msg.lines().count(), 1);
+                assert!(msg.contains("\"code\":\"VOLUME_ALREADY_EXISTS\""), "{msg}");
+                assert!(msg.contains("\"command\":\"import\""), "{msg}");
+            }
+        }
+        assert_eq!(winners.len(), 1, "{backend}: {winners:?}");
+        let winner = winners[0];
+        let shared = env.shared.join("vol");
+        assert_eq!(fs::read_dir(&env.shared).unwrap().count(), 1);
+        assert_ne!(image_header(&shared).global_flags & CUBESTOR_G_F_FULL, 0);
+        for (i, (local, _)) in locals.iter().enumerate() {
+            assert_eq!(
+                fs::read_dir(local).unwrap().count(),
+                usize::from(i == winner)
+            );
+        }
+        let (local, raw) = &locals[winner];
+        let local = local.join("vol");
+        assert_eq!(image_header(&local).name_str(), "vol");
+        for path in [&local, &shared] {
+            let (rc, _, err) = run_cli(&["diff", raw.to_str().unwrap(), path.to_str().unwrap()]);
+            assert_eq!(rc, 0, "{backend}: {err}");
+        }
+    }
+}
+
+#[test]
+fn test_import_crash_leaves_only_private_stages_until_published() {
+    for backend in ["overlay", "grpc"] {
+        for point in [
+            "import-after-create",
+            "import-before-publish",
+            "import-after-shared",
+        ] {
+            let env = TestEnv::new("import-crash");
+            let conf = local_cache_config(&env, backend);
+            let conf = conf.to_str().unwrap();
+            let raw = env.root.join("input");
+            fs::write(&raw, [42u8; 4096]).unwrap();
+            let args = ["import", "--name", "vol", "--file", raw.to_str().unwrap()];
+            let mut cmd = Command::new(cli_bin());
+            cmd.args(["-c", conf])
+                .args(args)
+                .env("CUBESTOR_CRASH_AT", point);
+            let node = if point == "import-after-create" {
+                "unknown"
+            } else {
+                cmd.args(["--node-id", "worker-01"]);
+                "worker-01"
+            };
+            let out = cmd.output().unwrap();
+            assert_eq!(out.status.code(), Some(99), "{out:?}");
+            let names = |dir: &Path| {
+                fs::read_dir(dir)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .collect::<Vec<_>>()
+            };
+            let stages = names(&env.local);
+            assert_eq!(stages.len(), 1);
+            let tmp = &stages[0];
+            let uuid = tmp
+                .strip_prefix(".import.")
+                .unwrap()
+                .strip_suffix(&format!(".{node}"))
+                .unwrap();
+            assert_eq!(uuid.len(), 32);
+            assert!(uuid.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert!(!cache_cli_ok(conf, &["list", "volume"]).contains(".import."));
+            cache_cli_err(conf, &["check", "--name", tmp], "invalid file name");
+            if point == "import-after-shared" {
+                assert_eq!(names(&env.shared), ["vol"]);
+                assert_eq!(image_page(&env.shared.join("vol"), 0), [42; 4096]);
+                cache_cli_err(conf, &args, "already exists");
+                cache_cli_err(
+                    conf,
+                    &["prepare", "--name", "vol", "--name", tmp],
+                    "invalid file name",
+                );
+                assert!(!env.local.join("vol").exists());
+                cache_cli_ok(conf, &["prepare", "--name", "vol"]);
+            } else {
+                assert_eq!(names(&env.shared), stages);
+                if point == "import-before-publish" {
+                    assert_eq!(image_header(&env.local.join(tmp)).name_str(), "vol");
+                    // A complete private image must be rejected before plugin staging.
+                    let scratch = env.root.join("scratch");
+                    fs::create_dir(&scratch).unwrap();
+                    let out = Command::new(cli_bin())
+                        .args(["-c", conf, "prepare", "--name", tmp])
+                        .env("TMPDIR", &scratch)
+                        .output()
+                        .unwrap();
+                    assert_eq!(out.status.code(), Some(libc::EINVAL), "{out:?}");
+                    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid file name"));
+                    assert!(names(&scratch).is_empty(), "{backend} left staging files");
+                }
+                // A crashed upload cannot block a retry or be removed by it.
+                cache_cli_ok(conf, &args);
+                assert!(env.shared.join(tmp).exists());
+            }
+            assert!(env.local.join(tmp).exists());
+            assert_eq!(image_header(&env.local.join("vol")).name_str(), "vol");
+        }
+    }
+}
+
+#[test]
+fn test_import_preflight_preserves_existing_files_and_rejects_reserved_names() {
+    let env = TestEnv::new("import-preflight");
+    let raw = env.root.join("input");
+    fs::write(&raw, [1; 4096]).unwrap();
+    let import = |name: &str, node: &str| {
+        Command::new(cli_bin())
+            .args(["--quiet", "--error-format=json", "import", "--file"])
+            .arg(&raw)
+            .arg("--shared-dir")
+            .arg(&env.shared)
+            .arg("--local-dir")
+            .arg(&env.local)
+            .args(["--name", name, "--node-id", node])
+            // Any attempt to stage before preflight would exit with code 99.
+            .env("CUBESTOR_CRASH_AT", "import-after-create")
+            .output()
+            .unwrap()
+    };
+    for (name, node) in [
+        (".import.private", "ok"),
+        ("vol", ""),
+        ("vol", "../node"),
+        ("vol", &"a".repeat(215)),
+    ] {
+        let out = import(name, node);
+        assert_eq!(out.status.code(), Some(libc::EINVAL), "{out:?}");
+    }
+    assert_eq!(fs::read_dir(&env.local).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&env.shared).unwrap().count(), 0);
+    for (dir, code) in [
+        (&env.local, "ALREADY_EXISTS"),
+        (&env.shared, "VOLUME_ALREADY_EXISTS"),
+    ] {
+        let path = dir.join("vol");
+        fs::write(&path, b"partial").unwrap();
+        let out = import("vol", "a.b_c-1");
+        assert_eq!(out.status.code(), Some(libc::EEXIST), "{out:?}");
+        let msg = String::from_utf8(out.stderr).unwrap();
+        assert!(msg.contains(&format!("\"code\":\"{code}\"")), "{msg}");
+        assert_eq!(fs::read(&path).unwrap(), b"partial");
+    }
+}
+
+#[test]
+fn test_diff_and_export_reject_unaligned_shared_size() {
+    for backend in ["overlay", "grpc"] {
+        let env = TestEnv::new("unaligned-shared");
+        let conf = local_cache_config(&env, backend);
+        let conf = conf.to_str().unwrap();
+        cache_cli_ok(conf, &["create", "--size", "4K", "--name", "vol"]);
+        let shared = env.shared.join("vol");
+        let mut info = image_header(&shared);
+        info.virtual_size += 1;
+        let mut bytes = fs::read(&shared).unwrap();
+        info.store((&mut bytes[..CUBESTOR_HEADER_SIZE]).try_into().unwrap());
+        fs::write(&shared, bytes).unwrap();
+
+        let dest = env.root.join("out.raw");
+        for args in [
+            ["diff", "--layer", "vol"],
+            ["export", "vol", dest.to_str().unwrap()],
+        ] {
+            let mut cmd = vec!["-c", conf, "--error-format=json"];
+            cmd.extend(args);
+            let (rc, _, err) = run_cli(&cmd);
+            assert_eq!(rc, libc::EIO, "{backend} {args:?}: {err}");
+            assert!(err.contains("\"code\":\"VOLUME_CORRUPT\""), "{err}");
+            assert!(err.contains("virtual size is not block aligned"), "{err}");
+        }
+        assert!(!dest.exists());
+    }
+}
+
+#[test]
+fn test_import_and_export_rollback_only_new_files() {
+    for backend in ["overlay", "grpc"] {
+        let env = TestEnv::new("import-rollback");
+        let conf = local_cache_config(&env, backend);
+        let conf = conf.to_str().unwrap();
+        let source = env.root.join("source.raw");
+        fs::write(&source, [42u8; 4096]).unwrap();
+        let import = [
+            "import",
+            "--file",
+            source.to_str().unwrap(),
+            "--name",
+            "vol",
+        ];
+        let local = env.local.join("vol");
+        let shared = env.shared.join("vol");
+        fs::write(&local, b"keep").unwrap();
+        cache_cli_err(conf, &import, "already exists");
+        assert_eq!(fs::read(&local).unwrap(), b"keep");
+        assert!(!shared.exists());
+        fs::remove_file(&local).unwrap();
+        cache_cli_ok(conf, &import);
+        cache_cli_err(conf, &import, "already exists");
+        assert!(shared.exists() && local.exists());
+        // Keep a valid FULL header but point the first entry past the chunk.
+        let mut bytes = fs::read(&local).unwrap();
+        let info = image_header(&local);
+        let pos = info.chunk_meta_offset as usize;
+        bytes[pos..pos + 4].copy_from_slice(&(info.block_count + 1).to_ne_bytes());
+        fs::write(&local, bytes).unwrap();
+        cache_cli_err(
+            conf,
+            &["import", "--file", local.to_str().unwrap(), "--name", "bad"],
+            "outside the file",
+        );
+        assert!(!env.local.join("bad").exists());
+        assert!(!env.shared.join("bad").exists());
+        assert_eq!(fs::read_dir(&env.local).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&env.shared).unwrap().count(), 1);
+        let dest = env.root.join("bad.out");
+        for format in ["raw", "cubestor"] {
+            cache_cli_err(
+                conf,
+                &["export", "--format", format, "vol", dest.to_str().unwrap()],
+                "outside the file",
+            );
+            assert!(!dest.exists());
+        }
+        // A partial final page must not panic or leave a truncated output.
+        let mut bytes = fs::read(&local).unwrap();
+        let mut corrupt = info;
+        corrupt.virtual_size -= 1;
+        corrupt.store((&mut bytes[..CUBESTOR_HEADER_SIZE]).try_into().unwrap());
+        fs::write(&local, bytes).unwrap();
+        cache_cli_err(
+            conf,
+            &["export", "vol", dest.to_str().unwrap()],
+            "not block aligned",
+        );
+        assert!(!dest.exists());
+    }
+}
+
+#[test]
 fn test_import_plain_file_round_trips_through_export() {
     let env = TestEnv::new("import-plain");
     let local = env.local.to_str().unwrap();
