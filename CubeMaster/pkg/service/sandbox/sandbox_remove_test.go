@@ -20,6 +20,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/task"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	cubeleterrorcode "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
@@ -162,6 +163,27 @@ func TestStampDestroyStorageBackendFromSpec(t *testing.T) {
 	req := &cubebox.DestroyCubeSandboxRequest{SandboxID: "sb-s3"}
 	stampDestroyStorageBackend(context.Background(), "sb-s3", req)
 	assert.Equal(t, constants.SnapshotBackendJFS, req.Annotations[constants.CubeAnnotationStorageBackend])
+}
+
+// Async deletes outlive the HTTP request that queued them. The queued task must
+// not carry the request context, or a later lock wait observes context.Canceled
+// and the delete is dropped without deleting the sandbox.
+func TestAsyncDestroySandboxDetachesRequestContext(t *testing.T) {
+	type contextKey struct{}
+	ctx := context.WithValue(context.Background(), contextKey{}, "trace-value")
+	requestCtx, cancel := context.WithCancel(ctx)
+	cancel()
+
+	job := newDestroyTask(requestCtx, &types.DeleteCubeSandboxReq{
+		RequestID:    "req-async-delete",
+		SandboxID:    "sb-async-delete",
+		InstanceType: cubebox.InstanceType_cubebox.String(),
+	}, &cubebox.DestroyCubeSandboxRequest{SandboxID: "sb-async-delete"})
+
+	require.NoError(t, job.Ctx.Err(), "queued async destroy must not inherit request cancellation")
+	assert.Equal(t, "trace-value", job.Ctx.Value(contextKey{}), "queued task should retain request context values")
+	assert.Equal(t, "req-async-delete", job.RequestId)
+	assert.Equal(t, task.DestroySandbox, job.TaskType)
 }
 
 func TestStampDestroyStorageBackendKeepsExistingAnnotation(t *testing.T) {

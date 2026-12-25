@@ -90,16 +90,7 @@ func DestroySandbox(ctx context.Context, req *types.DeleteCubeSandboxReq) (rsp *
 		}
 		ctx = webhook.WithKillReason(ctx, reason)
 	}
-	t := &task.Task{
-		BaseInfo: task.BaseInfo{
-			InstanceType: req.InstanceType,
-			SandboxID:    req.SandboxID,
-		},
-		Ctx:       ctx,
-		RequestId: req.RequestID,
-		TaskType:  task.DestroySandbox,
-		Request:   destroyReq,
-	}
+	t := newDestroyTask(ctx, req, destroyReq)
 	log.G(ctx).Warnf("async DestroySandbox:%+v", SafePrintDeleteCubeSandboxReq(req))
 	defer func() {
 		if rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
@@ -133,12 +124,27 @@ func DestroySandbox(ctx context.Context, req *types.DeleteCubeSandboxReq) (rsp *
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_MasterParamsError)
 		return
 	}
-	t.Ctx = log.WithLogger(ctx, log.G(ctx).WithFields(map[string]interface{}{"CalleeEndpoint": t.CallEp}))
+	t.Ctx = log.WithLogger(t.Ctx, log.G(t.Ctx).WithFields(map[string]interface{}{"CalleeEndpoint": t.CallEp}))
 	if err := task.AddAsyncTask(t); err != nil {
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_MasterInternalError)
 		rsp.Ret.RetMsg = err.Error()
 	}
 	return
+}
+
+func newDestroyTask(ctx context.Context, req *types.DeleteCubeSandboxReq, destroyReq *cubebox.DestroyCubeSandboxRequest) *task.Task {
+	return &task.Task{
+		BaseInfo: task.BaseInfo{
+			InstanceType: req.InstanceType,
+			SandboxID:    req.SandboxID,
+		},
+		// The task runs on the async worker after the HTTP request completes.
+		// Keep its trace/webhook values, but not the request cancellation.
+		Ctx:       context.WithoutCancel(ctx),
+		RequestId: req.RequestID,
+		TaskType:  task.DestroySandbox,
+		Request:   destroyReq,
+	}
 }
 
 func setSyncDestroyFailure(rsp *types.DeleteCubeSandboxRes, err error) {
