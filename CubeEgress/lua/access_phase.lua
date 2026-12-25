@@ -81,6 +81,17 @@ local function lower(s)
     return string.lower(s)
 end
 
+-- Rules are stored without a trailing DNS dot. Strip one from the request
+-- Host/SNI so a.vip.com. matches the same L7 identity as a.vip.com.
+local function strip_trailing_dot(s)
+    if type(s) ~= "string" or s == "" then return s end
+    if string.sub(s, -1) == "." then
+        s = string.sub(s, 1, -2)
+    end
+    if s == "" then return nil end
+    return s
+end
+
 -- Strip an optional ":port" off an HTTP Host header for comparison.
 local function host_without_port(h)
     if type(h) ~= "string" then return nil end
@@ -100,15 +111,12 @@ local function suffix_match(s, suffix)
 end
 
 local function domain_match(pattern, value)
-    pattern = lower(pattern)
-    value = lower(value)
+    pattern = strip_trailing_dot(lower(pattern))
+    value = strip_trailing_dot(lower(value))
     if not pattern or not value or value == "" then return false end
     -- Standalone "*" matches any non-empty identity, including IP literals.
-    -- One trailing dot is ignored so "*." is the same token. This is not the
-    -- leading "*." wildcard, which still excludes the apex.
-    local star = pattern
-    if string.sub(star, -1) == "." then star = string.sub(star, 1, -2) end
-    if star == "*" then return true end
+    -- This is not the leading "*." wildcard, which still excludes the apex.
+    if pattern == "*" then return true end
     -- Match cubevs DNS allow semantics: only leading "*." is a wildcard,
     -- and it matches subdomains only, not the apex domain.
     if string.sub(pattern, 1, 2) == "*." and #pattern > 2 then
@@ -258,7 +266,7 @@ local function inject_gates(ctx)
         if not ctx.sni or not ctx.host then
             return false, "g4_missing_sni_or_host", true
         end
-        if string.lower(ctx.sni) ~= string.lower(ctx.host) then
+        if strip_trailing_dot(string.lower(ctx.sni)) ~= strip_trailing_dot(string.lower(ctx.host)) then
             return false, "g4_host_sni_mismatch", true
         end
     else  -- ctx.scheme == "http"
@@ -339,8 +347,8 @@ local function build_ctx()
     return {
         sandbox_ip   = ngx.var.remote_addr,
         sandbox_port = tonumber(ngx.var.remote_port),
-        sni          = ngx.var.ssl_server_name,    -- nil for :8080 plain HTTP
-        host         = host_without_port(ngx.var.http_host),
+        sni          = strip_trailing_dot(ngx.var.ssl_server_name),    -- nil for :8080 plain HTTP
+        host         = strip_trailing_dot(host_without_port(ngx.var.http_host)),
         method       = ngx.var.request_method,
         path         = ngx.var.uri,
         dst_ip       = dst_ip,
