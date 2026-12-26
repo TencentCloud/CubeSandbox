@@ -7,6 +7,8 @@ import json
 import struct
 from typing import TYPE_CHECKING, Any, Iterator, Literal, Union, overload
 
+import httpx
+
 from ._commands import (
     CONNECT_COMPRESSED_FLAG,
     DEFAULT_ENVD_USER,
@@ -20,8 +22,6 @@ from ._commands import (
 from ._exceptions import FilesystemNotFoundError, PartialWriteError, SandboxNotFoundError
 
 if TYPE_CHECKING:
-    import httpx
-
     from .sandbox import Sandbox
 
 CONNECT_PROTOCOL_VERSION = "1"
@@ -203,12 +203,14 @@ class Filesystem:
     ) -> int:
         """Write multiple files. Returns the number of files written.
 
-        Stops at the first error.
+        On an I/O or transport error, stop and raise ``PartialWriteError``.
+        Its ``written`` count includes only confirmed writes. If the response
+        was lost, the server may have saved the current file.
         """
         for i, (path, data) in enumerate(files):
             try:
                 self.write(path, data, user=user)
-            except IOError as e:
+            except (OSError, httpx.TransportError) as e:
                 raise PartialWriteError(
                     f"write_files failed at {path} ({i+1}/{len(files)}): {e}",
                     written=i,
