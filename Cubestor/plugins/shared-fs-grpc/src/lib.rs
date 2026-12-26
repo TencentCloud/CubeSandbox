@@ -26,5 +26,5 @@ pub mod proto {
 }
 mod service;
 
-pub use client::{spawn, BlockingClient};
-pub use service::{CAP_FALLBACK, CAP_RENAME_NOREPLACE};
+pub use client::{spawn, spawn_with_options, BlockingClient};
+pub use service::{CAP_FALLBACK, CAP_FAST_CLONE, CAP_RENAME_NOREPLACE};

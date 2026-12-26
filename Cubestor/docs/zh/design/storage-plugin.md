@@ -61,6 +61,11 @@ cubestord / cubestorcli
 - 让一段字节读回全 0，同时保持卷长度不变。是否释放后端物理空间，不做要求。
 - 把卷的创建、重命名和删除持久化。没有目录概念的后端，可以把这一步当成一次已经完成的持久化。
 
+可选的克隆与硬链接扩展：
+
+- `cubestor_shared_plugin_clone_v1`（gRPC `CloneVolume`）：服务端快速复制（优先 `FICLONE` / `copy_file_range`，回退读写复制）。
+- `cubestor_shared_plugin_link_v1`（gRPC `LinkVolume` / `MaterializeVolume`）：面向 `shared-fast-clone` 的 O(1) 硬链接克隆（`link_volume`）与写前解链接独立化（`materialize_volume`）。插件与 gRPC 服务端通过 `capabilities()` 中的 `CUBESTOR_SHARED_CAP_FAST_CLONE`（`1 << 2`）能力位声明支持；旧 `.so`、旧 gRPC 服务端或以 `cubestor-shared-fs-grpc --fast-clone=false` 启动的服务端不宣称该能力位，客户端 `clone` 直接跳过 `link_volume` 退化为常规复制（且存量硬链接卷仍可正常独立化）。三种后端均在可写打开时强制检查 `st_nlink > 1 -> EMLINK`，防止任何写路径原地破坏共享硬链接基线。
+
 gRPC 使用同一组操作，但错误和结果放在每次调用的响应里。以后可以追加操作；旧服务没有新操作时，这一次调用失败。这和进程内插件不同：进程内插件可以只有数据操作、没有整组控制操作。
 
 ## 原子导入

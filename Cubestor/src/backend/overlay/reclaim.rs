@@ -983,6 +983,16 @@ pub fn run_reclaim(
             shared_dir_owned.as_ref().expect("shared directory"),
         )
     };
+    if !request.dry_run {
+        if let SharedView::Directory(_, shared_dir) = shared {
+            // Best-effort sweep of crashed materialize staging files older than
+            // 1 hour; in-flight materializations use unique names and recent mtimes.
+            let _ = crate::backend::overlay::shared::cleanup_stale_materialize_temps(
+                shared_dir,
+                Duration::from_secs(3600),
+            );
+        }
+    }
 
     let mut report = ReclaimReport {
         available_before: filesystem_available_bytes(&local_dir).ok(),
@@ -1610,6 +1620,7 @@ mod tests {
             fn capabilities(&self) -> SharedCapabilities {
                 SharedCapabilities {
                     shared_fallback: false,
+                    fast_clone: false,
                 }
             }
             fn open_volume(

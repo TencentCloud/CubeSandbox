@@ -25,9 +25,10 @@ use tonic::transport::Channel;
 use crate::proto::shared_fs_client::SharedFsClient;
 use crate::proto::shared_fs_server::SharedFsServer;
 use crate::proto::{
-    CreateVolumeRequest, Empty, GetSizeRequest, LockVolumeRequest, OpenVolumeRequest,
-    ReadAtRequest, RemoveVolumeRequest, RenameVolumeNoReplaceRequest, SetSizeRequest,
-    VolumeRequest, WriteAtRequest, ZeroRangeRequest,
+    CloneVolumeRequest, CreateVolumeRequest, Empty, GetSizeRequest, LinkVolumeRequest,
+    LockVolumeRequest, MaterializeVolumeRequest, OpenVolumeRequest, ReadAtRequest,
+    RemoveVolumeRequest, RenameVolumeNoReplaceRequest, SetSizeRequest, VolumeRequest,
+    WriteAtRequest, ZeroRangeRequest,
 };
 use crate::service::{FsService, IMPORT_PREFIX};
 
@@ -228,6 +229,35 @@ impl BlockingClient {
         check(response.errno, &response.message)
     }
 
+    pub fn clone_volume(&self, src: &str, dst: &str) -> io::Result<()> {
+        let mut client = self.client.clone();
+        let src = src.to_string();
+        let dst = dst.to_string();
+        let response =
+            self.call(async move { client.clone_volume(CloneVolumeRequest { src, dst }).await })?;
+        check(response.errno, &response.message)
+    }
+
+    pub fn link_volume(&self, src: &str, dst: &str) -> io::Result<()> {
+        let mut client = self.client.clone();
+        let src = src.to_string();
+        let dst = dst.to_string();
+        let response =
+            self.call(async move { client.link_volume(LinkVolumeRequest { src, dst }).await })?;
+        check(response.errno, &response.message)
+    }
+
+    pub fn materialize_volume(&self, name: &str) -> io::Result<()> {
+        let mut client = self.client.clone();
+        let name = name.to_string();
+        let response = self.call(async move {
+            client
+                .materialize_volume(MaterializeVolumeRequest { name })
+                .await
+        })?;
+        check(response.errno, &response.message)
+    }
+
     pub fn close_volume(&self, volume: u64) -> io::Result<()> {
         let mut client = self.client.clone();
         let response =
@@ -239,12 +269,20 @@ impl BlockingClient {
     where
         F: std::future::Future<Output = Result<tonic::Response<T>, tonic::Status>>,
     {
-        let response = self.inner.runtime.block_on(future).map_err(status_io)?;
+        let response = self
+            .inner
+            .runtime
+            .block_on(future)
+            .map_err(grpc_status_io)?;
         Ok(response.into_inner())
     }
 }
 
 pub fn spawn(dir: &std::path::Path) -> io::Result<String> {
+    spawn_with_options(dir, true)
+}
+
+pub fn spawn_with_options(dir: &std::path::Path, fast_clone: bool) -> io::Result<String> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
     let addr = listener.local_addr()?;
@@ -258,7 +296,7 @@ pub fn spawn(dir: &std::path::Path) -> io::Result<String> {
                 .expect("shared-fs grpc runtime");
             runtime.block_on(async move {
                 let incoming = TcpListener::from_std(listener).expect("shared-fs grpc listener");
-                serve_listener(dir, incoming)
+                serve_listener_with_options(dir, incoming, fast_clone)
                     .await
                     .expect("shared-fs grpc server");
             });
@@ -267,9 +305,17 @@ pub fn spawn(dir: &std::path::Path) -> io::Result<String> {
 }
 
 pub async fn serve_listener(dir: std::path::PathBuf, incoming: TcpListener) -> io::Result<()> {
+    serve_listener_with_options(dir, incoming, true).await
+}
+
+pub async fn serve_listener_with_options(
+    dir: std::path::PathBuf,
+    incoming: TcpListener,
+    fast_clone: bool,
+) -> io::Result<()> {
     use tokio_stream::StreamExt;
 
-    let service = FsService::open(&dir)?;
+    let service = FsService::open_with_options(&dir, fast_clone)?;
     let nodelay_incoming = tokio_stream::wrappers::TcpListenerStream::new(incoming).map(|res| {
         let stream = res?;
         let _ = stream.set_nodelay(true);
@@ -326,6 +372,13 @@ fn check(code: i32, message: &str) -> io::Result<()> {
         let _ = message;
         Err(io::Error::from_raw_os_error(code))
     }
+}
+
+fn grpc_status_io(status: tonic::Status) -> io::Error {
+    if status.code() == tonic::Code::Unimplemented {
+        return io::Error::from_raw_os_error(libc::ENOTSUP);
+    }
+    status_io(status)
 }
 
 fn status_io(status: impl ToString) -> io::Error {
@@ -387,6 +440,7 @@ mod tests {
         let client = BlockingClient::connect(&endpoint).unwrap();
         let caps = client.capabilities().unwrap();
         assert_eq!(caps & crate::CAP_FALLBACK, crate::CAP_FALLBACK);
+        assert_eq!(caps & crate::CAP_FAST_CLONE, crate::CAP_FAST_CLONE);
         assert_eq!(client.list_volumes().unwrap(), vec!["vol".to_string()]);
 
         let id = client.open_volume("vol", true).unwrap();
@@ -474,6 +528,54 @@ mod tests {
         client_a.close_volume(id_a).unwrap();
         client_b.close_volume(id_b).unwrap();
         let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grpc_unimplemented_status_maps_to_enotsup() {
+        let err = grpc_status_io(tonic::Status::unimplemented("old server"));
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTSUP));
+    }
+
+    #[test]
+    fn fast_clone_disabled_omits_capability_rejects_link_but_still_materializes() {
+        use std::os::unix::fs::MetadataExt;
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("cubestor-grpc-nofc-{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("parent"), vec![0x42u8; 4096]).unwrap();
+        // Pre-existing hard-linked volume created before fast-clone was disabled.
+        std::fs::hard_link(dir.join("parent"), dir.join("prelinked")).unwrap();
+
+        let endpoint = spawn_with_options(&dir, false).unwrap();
+        let client = BlockingClient::connect(&endpoint).unwrap();
+        let caps = client.capabilities().unwrap();
+        assert_eq!(caps & crate::CAP_FALLBACK, crate::CAP_FALLBACK);
+        assert_eq!(caps & crate::CAP_FAST_CLONE, 0);
+
+        // New link_volume RPCs are rejected with ENOTSUP.
+        let err = client.link_volume("parent", "child").unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTSUP));
+        assert!(!dir.join("child").exists());
+
+        // Pre-existing hard-linked volume is still protected by EMLINK and can be materialized.
+        let err = client.open_volume("prelinked", true).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EMLINK));
+        client.materialize_volume("prelinked").unwrap();
+        assert_eq!(std::fs::metadata(dir.join("prelinked")).unwrap().nlink(), 1);
+        let id = client.open_volume("prelinked", true).unwrap();
+        client.write_at(id, 0, b"DRAINED").unwrap();
+        client.sync_data(id).unwrap();
+        client.close_volume(id).unwrap();
+        assert_eq!(
+            &std::fs::read(dir.join("parent")).unwrap()[..7],
+            &[0x42u8; 7]
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

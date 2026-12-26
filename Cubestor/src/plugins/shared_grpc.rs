@@ -18,7 +18,7 @@
 use std::io;
 use std::sync::Arc;
 
-use cubestor_shared_fs_grpc::{BlockingClient, CAP_FALLBACK, CAP_RENAME_NOREPLACE};
+use cubestor_shared_fs_grpc::{BlockingClient, CAP_FALLBACK, CAP_FAST_CLONE, CAP_RENAME_NOREPLACE};
 
 use crate::backend::overlay::shared::{SharedCapabilities, SharedStore, SharedVolume};
 use crate::core::{Error, Result};
@@ -46,6 +46,7 @@ impl SharedStore for GrpcStore {
     fn capabilities(&self) -> SharedCapabilities {
         SharedCapabilities {
             shared_fallback: self.caps & CAP_FALLBACK != 0,
+            fast_clone: self.caps & CAP_FAST_CLONE != 0,
         }
     }
 
@@ -96,6 +97,24 @@ impl SharedStore for GrpcStore {
         self.client
             .remove_volume(name)
             .map_err(|error| Error::from_io(&format!("remove shared {name}"), error))
+    }
+
+    fn clone_volume(&self, src: &str, dst: &str) -> Result<()> {
+        self.client
+            .clone_volume(src, dst)
+            .map_err(|error| Error::from_io(&format!("clone shared {src} -> {dst}"), error))
+    }
+
+    fn link_volume(&self, src: &str, dst: &str) -> Result<()> {
+        self.client
+            .link_volume(src, dst)
+            .map_err(|error| Error::from_io(&format!("link shared {src} -> {dst}"), error))
+    }
+
+    fn materialize_volume(&self, name: &str) -> Result<()> {
+        self.client
+            .materialize_volume(name)
+            .map_err(|error| Error::from_io(&format!("materialize shared {name}"), error))
     }
 
     fn sync_namespace(&self) -> Result<()> {

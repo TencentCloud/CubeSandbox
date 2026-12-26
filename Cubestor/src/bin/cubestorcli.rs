@@ -45,10 +45,11 @@ use cubestor::backend::overlay::format::{
     CubestorInfo as CubestorHeader, CUBESTOR_ABSENT, CUBESTOR_BLOCK_SIZE, CUBESTOR_FROM_SHARED,
     CUBESTOR_G_F_FULL, CUBESTOR_G_F_JOURNAL, CUBESTOR_HEADER_SIZE, CUBESTOR_ID_HASH_LEN,
     CUBESTOR_L_F_DELTA, CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_L_F_READONLY,
-    CUBESTOR_L_F_RECLAIMABLE, CUBESTOR_L_INCOMPAT_BLOCK_REMAP, CUBESTOR_MAGIC,
-    CUBESTOR_MAX_BLOCK_SIZE, CUBESTOR_MIN_BLOCK_SIZE, CUBESTOR_OFF_CACHE_POLICY,
-    CUBESTOR_OFF_LAST_SYNC_TIME, CUBESTOR_OFF_MAGIC, CUBESTOR_OFF_PRIORITY, CUBESTOR_SYNC_SYNCED,
-    CUBESTOR_SYNC_UNSYNCED, CUBESTOR_ZERO, IMPORT_PREFIX,
+    CUBESTOR_L_F_RECLAIMABLE, CUBESTOR_L_INCOMPAT_BLOCK_REMAP,
+    CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE, CUBESTOR_MAGIC, CUBESTOR_MAX_BLOCK_SIZE,
+    CUBESTOR_MIN_BLOCK_SIZE, CUBESTOR_OFF_CACHE_POLICY, CUBESTOR_OFF_LAST_SYNC_TIME,
+    CUBESTOR_OFF_MAGIC, CUBESTOR_OFF_PRIORITY, CUBESTOR_SYNC_SYNCED, CUBESTOR_SYNC_UNSYNCED,
+    CUBESTOR_ZERO, IMPORT_PREFIX,
 };
 use cubestor::backend::overlay::shared::{
     read_volume_header, volume_read, volume_write, DirectoryShared, SharedStore, SharedVolume,
@@ -136,6 +137,7 @@ struct ToolConfig {
     fallback_high_bytes: u64,
     follow_enabled: bool,
     local_block_remap: bool,
+    shared_fast_clone: bool,
 }
 
 static TOOL_CONFIG: OnceLock<ToolConfig> = OnceLock::new();
@@ -258,6 +260,10 @@ fn default_shared() -> Option<&'static str> {
 
 fn default_local_block_remap() -> bool {
     tool_config().is_none_or(|cfg| cfg.local_block_remap)
+}
+
+fn default_shared_fast_clone() -> bool {
+    tool_config().is_none_or(|cfg| cfg.shared_fast_clone)
 }
 
 fn configured_shared_plugin() -> Option<(&'static str, &'static str)> {
@@ -1280,21 +1286,6 @@ fn open_directory_volume(
     Ok(store.open_file(name, flags, mode)?.into_fd())
 }
 
-fn open_directory_volume_or_die(dir: &str, name: &str, flags: i32) -> OwnedFd {
-    let store = DirectoryShared::open(Path::new(dir))
-        .unwrap_or_else(|error| die_error(context(error, format!("open {dir}/{name}"))));
-    store
-        .open_file(name, flags, 0)
-        .unwrap_or_else(|error| {
-            let mut err = context(error, format!("open {dir}/{name}"));
-            if err.errno == libc::ENOENT && err.code.is_none() {
-                err.code = Some(ErrorCode::VolumeNotFound);
-            }
-            die_error(err)
-        })
-        .into_fd()
-}
-
 fn create_sparse_image(
     dir: &str,
     name: &str,
@@ -1620,6 +1611,135 @@ fn create_store_image(
     Ok(volume)
 }
 
+fn clear_local_shared_fast_clone(
+    local_fd: RawFd,
+    local_info: &mut CubestorHeader,
+    local_path: &str,
+) -> cubestor::Result<()> {
+    if !local_info.local_header_present || !local_info.shared_fast_clone() {
+        return Ok(());
+    }
+    let mut local_raw = [0u8; CUBESTOR_HEADER_SIZE];
+    pread_full(local_fd, &mut local_raw, local_info.local_header_begin)
+        .map_err(|e| context(e, format!("read local header {local_path}")))?;
+    let mut on_disk =
+        read_header(local_fd).map_err(|e| context(e, format!("read local header {local_path}")))?;
+    if !on_disk.shared_fast_clone() {
+        local_info.local_incompat_features &= !CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE;
+        return Ok(());
+    }
+    on_disk.local_incompat_features &= !CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE;
+    on_disk.last_meta_write_time = unix_time();
+    local_header_update(&mut local_raw, &on_disk);
+    pwrite_full(local_fd, &local_raw, on_disk.local_header_begin)
+        .map_err(|e| context(e, format!("write local header {local_path}")))?;
+    fdatasync_fd(local_fd).map_err(|e| context(e, format!("fdatasync local {local_path}")))?;
+    local_info.local_incompat_features &= !CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE;
+    Ok(())
+}
+
+fn clear_local_shared_fast_clone_at_path(local_path: &Path) -> cubestor::Result<()> {
+    let local_fd = match open_path(local_path, libc::O_RDWR | libc::O_CLOEXEC, 0) {
+        Ok(fd) => fd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(context(e, format!("open local {}", local_path.display()))),
+    };
+    let mut info = match read_header(local_fd.as_raw_fd()) {
+        Ok(info) => info,
+        Err(_) => return Ok(()),
+    };
+    clear_local_shared_fast_clone(
+        local_fd.as_raw_fd(),
+        &mut info,
+        &local_path.display().to_string(),
+    )
+}
+
+/// Ensure `name` in `store` is materialized into a private regular file
+/// (`st_nlink == 1`) and opened writable. Callers clear
+/// `CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE` on the local header only after
+/// their own publish / repair step commits durably.
+fn open_shared_for_write(
+    store: &dyn SharedStore,
+    name: &str,
+    shared_path: &str,
+    local_flagged: bool,
+) -> cubestor::Result<Box<dyn SharedVolume>> {
+    if local_flagged {
+        store
+            .materialize_volume(name)
+            .map_err(|e| store_open_error(&format!("materialize {shared_path}"), e))?;
+    }
+    let volume = match store.open_volume(name, true) {
+        Ok(vol) => vol,
+        Err(err) if err.errno == libc::EMLINK => {
+            // Hard-linked shared file without the local incompat bit (e.g.
+            // cross-node prepared volume or an unsynced parent later cloned
+            // into a child): materialize before taking writable access.
+            store
+                .materialize_volume(name)
+                .map_err(|e| store_open_error(&format!("materialize {shared_path}"), e))?;
+            store
+                .open_volume(name, true)
+                .map_err(|e| store_open_error(&format!("open {shared_path}"), e))?
+        }
+        Err(err) => return Err(store_open_error(&format!("open {shared_path}"), err)),
+    };
+    Ok(volume)
+}
+
+fn can_shared_fast_clone_with_local(
+    shared_fast_clone: bool,
+    patch: Option<CacheTemplate>,
+    parent_local: &CubestorHeader,
+) -> bool {
+    shared_fast_clone && patch.is_none() && (parent_local.local_flags & CUBESTOR_L_F_FALLBACK) == 0
+}
+
+fn can_shared_fast_clone_shared_only(
+    shared_fast_clone: bool,
+    patch: Option<CacheTemplate>,
+    parent_shared: &CubestorHeader,
+) -> bool {
+    shared_fast_clone && patch.is_none() && (parent_shared.global_flags & CUBESTOR_G_F_FULL) != 0
+}
+
+fn should_fallback_from_link_errno(errno: i32) -> bool {
+    matches!(
+        errno,
+        libc::ENOTSUP | libc::ENOSYS | libc::EXDEV | libc::EPERM | libc::EACCES | libc::EMLINK
+    )
+}
+
+fn try_link_shared_volume(
+    store: &dyn SharedStore,
+    src_name: &str,
+    dst_name: &str,
+) -> cubestor::Result<bool> {
+    if !store.capabilities().fast_clone {
+        return Ok(false);
+    }
+    match store.link_volume(src_name, dst_name) {
+        Ok(()) => Ok(true),
+        Err(err) if should_fallback_from_link_errno(err.errno) => {
+            if DEBUG_ON.load(Ordering::Relaxed) || err.errno == libc::EMLINK {
+                eprintln!(
+                    "cubestorcli: shared hard link {src_name} -> {dst_name} returned errno {}, falling back to regular clone",
+                    err.errno
+                );
+            }
+            Ok(false)
+        }
+        Err(err) => {
+            let mut out = store_source_error(&format!("link shared {src_name} -> {dst_name}"), err);
+            if out.errno == libc::EEXIST && out.code.is_none() {
+                out.code = Some(ErrorCode::VolumeAlreadyExists);
+            }
+            Err(out)
+        }
+    }
+}
+
 fn resize_overlay_image(
     local_dir: &str,
     shared: &SharedEnd,
@@ -1658,23 +1778,18 @@ fn resize_overlay_image(
     let shared_volume: Box<dyn SharedVolume> = match shared {
         SharedEnd::Directory(dir) => {
             let store = DirectoryShared::open(Path::new(dir))?;
-            store.open_volume(name, true).map_err(|e| {
-                let err = context(e, format!("open shared {name}"));
-                if err.errno == libc::ENOENT && err.code.is_none() {
-                    err.with_code(ErrorCode::VolumeNotFound)
-                } else {
-                    err
-                }
-            })?
+            let shared_path = path_join_str(dir, name);
+            open_shared_for_write(&store, name, &shared_path, local_info.shared_fast_clone())?
         }
-        SharedEnd::Store(store, _) => store.open_volume(name, true).map_err(|e| {
-            let err = context(e, format!("open shared {name}"));
-            if err.errno == libc::ENOENT && err.code.is_none() {
-                err.with_code(ErrorCode::VolumeNotFound)
-            } else {
-                err
-            }
-        })?,
+        SharedEnd::Store(store, label) => {
+            let shared_path = format!("{label}/{name}");
+            open_shared_for_write(
+                store.as_ref(),
+                name,
+                &shared_path,
+                local_info.shared_fast_clone(),
+            )?
+        }
     };
     let shared_info = read_volume_header(shared_volume.as_ref())?;
     shared_volume
@@ -1776,9 +1891,13 @@ fn resize_overlay_image(
     );
     pwrite_full(local_fd.as_raw_fd(), &raw, 0)
         .map_err(|e| context(e, format!("write local header {name}")))?;
-    if local_info.local_header_present && (local_info.local_flags & CUBESTOR_L_F_RECLAIMABLE) != 0 {
+    if local_info.local_header_present
+        && ((local_info.local_flags & CUBESTOR_L_F_RECLAIMABLE) != 0
+            || local_info.shared_fast_clone())
+    {
         let mut updated = local_info;
         updated.local_flags &= !CUBESTOR_L_F_RECLAIMABLE;
+        updated.local_incompat_features &= !CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE;
         updated.last_meta_write_time = unix_time();
         let mut local_raw = [0u8; CUBESTOR_HEADER_SIZE];
         pread_full(
@@ -2062,10 +2181,19 @@ fn try_stage_shared_volume(
     Ok(StagedShared { dir })
 }
 
-fn publish_staged_volume(store: &dyn SharedStore, name: &str, staged: &Path) {
-    let volume = store
-        .open_volume(name, true)
-        .unwrap_or_else(|error| die_error(store_open_error(&format!("open shared {name}"), error)));
+fn publish_staged_volume(
+    store: &dyn SharedStore,
+    name: &str,
+    staged: &Path,
+    local_path: Option<&Path>,
+) {
+    let shared_path = format!("shared/{name}");
+    let local_flagged = local_path
+        .and_then(|local| open_path(local, libc::O_RDONLY | libc::O_CLOEXEC, 0).ok())
+        .and_then(|fd| read_header(fd.as_raw_fd()).ok())
+        .is_some_and(|info| info.shared_fast_clone());
+    let volume = open_shared_for_write(store, name, &shared_path, local_flagged)
+        .unwrap_or_else(|error| die_error(error));
     let len = fs::metadata(staged)
         .unwrap_or_else(|error| die_io(format!("stat {}", staged.display()), error))
         .len();
@@ -2085,6 +2213,9 @@ fn publish_staged_volume(store: &dyn SharedStore, name: &str, staged: &Path) {
     store
         .sync_namespace()
         .unwrap_or_else(|error| die_error(context(error, "fsync shared")));
+    if let Some(local) = local_path {
+        clear_local_shared_fast_clone_at_path(local).unwrap_or_else(|error| die_error(error));
+    }
 }
 
 fn copy_fd_extents_to_volume(
@@ -2689,6 +2820,7 @@ struct CloneSide {
     /// non-delta so its next sync republishes the whole local image.
     delta: bool,
     extra_local_flags: u64,
+    shared_fast_clone: bool,
     dst_fd: Option<OwnedFd>,
 }
 
@@ -2770,6 +2902,7 @@ impl CloneSide {
             follow,
             delta,
             extra_local_flags,
+            shared_fast_clone: false,
             dst_fd: Some(dst_fd),
         }
     }
@@ -2837,6 +2970,12 @@ impl CloneSide {
         }
         local_flags |= self.extra_local_flags;
         info.local_flags = local_flags;
+        // Never inherit `SHARED_FAST_CLONE` from the parent on a regular copy;
+        // set it explicitly only when THIS clone hard-linked the shared file.
+        info.local_incompat_features &= !CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE;
+        if self.shared_fast_clone {
+            info.local_incompat_features |= CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE;
+        }
         info.local_header_present = true;
         let cloned_at = unix_time();
         info.last_dev_write_time = 0;
@@ -2897,6 +3036,7 @@ fn clone_through_store(
     follow: bool,
     cache: LocalCacheOptions,
     extra_local_flags: u64,
+    shared_fast_clone: bool,
 ) {
     if shared_same_as_local(
         local_dir,
@@ -2936,8 +3076,18 @@ fn clone_through_store(
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => die_io(format!("stat {local_dst}"), error),
         }
-        if let Err(error) = copy_store_volume(store, src_name, dst_name, patch) {
-            die_error(context(error, "clone failed"));
+        let linked = if can_shared_fast_clone_shared_only(shared_fast_clone, patch, &src_info) {
+            match try_link_shared_volume(store.as_ref(), src_name, dst_name) {
+                Ok(v) => v,
+                Err(error) => die_error(context(error, "clone failed")),
+            }
+        } else {
+            false
+        };
+        if !linked {
+            if let Err(error) = copy_store_volume(store, src_name, dst_name, patch) {
+                die_error(context(error, "clone failed"));
+            }
         }
         say!("cloned {label}/{src_name} -> {label}/{dst_name}");
         return;
@@ -2961,7 +3111,7 @@ fn clone_through_store(
     let delta = parent.sync_state == CUBESTOR_SYNC_SYNCED
         && (src_info.global_flags & CUBESTOR_G_F_FULL) != 0;
     let uuid = new_volume_uuid().unwrap_or_else(|error| die_io("uuid", error));
-    let local = CloneSide::prepare(
+    let mut local = CloneSide::prepare(
         local_dir,
         src_name,
         dst_name,
@@ -2978,6 +3128,27 @@ fn clone_through_store(
         extra_local_flags,
         None,
     );
+    if can_shared_fast_clone_with_local(shared_fast_clone, patch, &parent) {
+        match try_link_shared_volume(store.as_ref(), src_name, dst_name) {
+            Ok(true) => {
+                local.shared_fast_clone = true;
+                if let Err(error) = local.copy_in_place(Some(template)) {
+                    local.cleanup();
+                    let _ = store.remove_volume(dst_name);
+                    let _ = store.sync_namespace();
+                    die_error(context(error, "clone failed"));
+                }
+                say!("cloned {} -> {}", local.src_path, local.dst_path);
+                say!("cloned {label}/{src_name} -> {label}/{dst_name}");
+                return;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                local.cleanup();
+                die_error(context(error, "clone failed"));
+            }
+        }
+    }
     let (lres, sres) = thread::scope(|s| {
         let lh = s.spawn(|| local.copy_in_place(Some(template)));
         let sh = s.spawn(|| copy_store_volume(store, src_name, dst_name, patch));
@@ -3011,6 +3182,7 @@ fn cmd_clone(args: &[String]) {
     let mut follow = false;
     let mut cache = LocalCacheOptions::default();
     let mut extra_local_flags: u64 = 0;
+    let mut shared_fast_clone: Option<bool> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -3023,6 +3195,23 @@ fn cmd_clone(args: &[String]) {
             "--type" => type_arg = Some(need(args, &mut i)),
             "--follow" => follow = parse_follow(need(args, &mut i)),
             "--readonly" => extra_local_flags |= CUBESTOR_L_F_READONLY,
+            "--shared-fast-clone" => {
+                let value = if let Some(Ok(v)) = args
+                    .get(i + 1)
+                    .map(|next| cubestor::config::parse_bool(next))
+                {
+                    i += 1;
+                    v
+                } else {
+                    true
+                };
+                shared_fast_clone = Some(value);
+            }
+            other if other.starts_with("--shared-fast-clone=") => {
+                let raw = &other["--shared-fast-clone=".len()..];
+                let value = cubestor::config::parse_bool(raw).unwrap_or_else(|e| die(e));
+                shared_fast_clone = Some(value);
+            }
             _ if parse_cache_option(args, &mut i, &mut cache) => {}
             s if !s.starts_with('-') => {
                 if src_name.is_none() {
@@ -3039,6 +3228,7 @@ fn cmd_clone(args: &[String]) {
     }
 
     let priority = resolve_volume_priority(priority_arg, type_arg);
+    let shared_fast_clone = shared_fast_clone.unwrap_or_else(default_shared_fast_clone);
     let local_dir = pick(local_dir, default_local());
     let shared = match resolve_shared(shared_dir) {
         Some(shared) => shared,
@@ -3064,6 +3254,7 @@ fn cmd_clone(args: &[String]) {
             follow,
             cache,
             extra_local_flags,
+            shared_fast_clone,
         );
         return;
     }
@@ -3122,6 +3313,23 @@ fn cmd_clone(args: &[String]) {
             ),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => die_io(format!("stat {local_dst}"), e),
+        }
+
+        if can_shared_fast_clone_shared_only(shared_fast_clone, patch, &src_info) {
+            let store = DirectoryShared::open(Path::new(shared_dir))
+                .unwrap_or_else(|e| die_error(context(e, format!("open {shared_dir}"))));
+            match try_link_shared_volume(&store, src_name, dst_name) {
+                Ok(true) => {
+                    say!(
+                        "cloned {} -> {}",
+                        shared_src,
+                        path_join_str(shared_dir, dst_name)
+                    );
+                    return;
+                }
+                Ok(false) => {}
+                Err(error) => die_error(context(error, "clone failed")),
+            }
         }
 
         let shared = CloneSide::prepare(
@@ -3194,6 +3402,38 @@ fn cmd_clone(args: &[String]) {
         extra_local_flags,
         None,
     );
+    if can_shared_fast_clone_with_local(shared_fast_clone, patch, &parent) {
+        let store = match DirectoryShared::open(Path::new(shared_dir)) {
+            Ok(store) => store,
+            Err(error) => {
+                local.cleanup();
+                die_error(context(error, format!("open {shared_dir}")));
+            }
+        };
+        match try_link_shared_volume(&store, src_name, dst_name) {
+            Ok(true) => {
+                local.shared_fast_clone = true;
+                if let Err(error) = local.copy_in_place(Some(template)) {
+                    local.cleanup();
+                    let _ = store.remove_volume(dst_name);
+                    let _ = store.sync_namespace();
+                    die_error(context(error, "clone failed"));
+                }
+                say!("cloned {} -> {}", local.src_path, local.dst_path);
+                say!(
+                    "cloned {} -> {}",
+                    shared_src,
+                    path_join_str(shared_dir, dst_name)
+                );
+                return;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                local.cleanup();
+                die_error(context(error, "clone failed"));
+            }
+        }
+    }
     let shared = CloneSide::prepare(
         shared_dir,
         src_name,
@@ -4324,22 +4564,12 @@ fn publish_remap_shared_alloc(
 
 fn sync_one(local_dir: &str, shared_dir: &str, name: &str, limiter: &DirectionLimit) {
     check_valid_name(name);
-    let local_path = path_join_str(local_dir, name);
     let shared_path = path_join_str(shared_dir, name);
-
-    let local_fd = open_path(Path::new(&local_path), libc::O_RDWR | libc::O_CLOEXEC, 0)
-        .unwrap_or_else(|e| die_io_volume(Path::new(local_dir), format!("open {local_path}"), e));
-    let shared_fd = open_directory_volume_or_die(shared_dir, name, libc::O_RDWR | libc::O_CLOEXEC);
-    let shared_io = FdSink(shared_fd.as_raw_fd());
-    sync_images(
-        local_dir,
-        &local_fd,
-        &local_path,
-        &shared_path,
-        limiter,
-        &shared_io,
-        &mut || fsync_dir_timed(shared_dir),
-    );
+    let store = DirectoryShared::open(Path::new(shared_dir))
+        .unwrap_or_else(|error| die_error(context(error, format!("open {shared_path}"))));
+    sync_one_with_store(local_dir, &store, &shared_path, name, limiter, &mut || {
+        fsync_dir_timed(shared_dir)
+    });
 }
 
 fn sync_one_store(
@@ -4350,21 +4580,13 @@ fn sync_one_store(
     limiter: &DirectionLimit,
 ) {
     check_valid_name(name);
-    let local_path = path_join_str(local_dir, name);
     let shared_path = format!("{label}/{name}");
-    let local_fd = open_path(Path::new(&local_path), libc::O_RDWR | libc::O_CLOEXEC, 0)
-        .unwrap_or_else(|e| die_io_volume(Path::new(local_dir), format!("open {local_path}"), e));
-    let volume = store
-        .open_volume(name, true)
-        .unwrap_or_else(|error| die_error(store_open_error(&format!("open {shared_path}"), error)));
-    let shared_io = VolSink(volume.as_ref());
-    sync_images(
+    sync_one_with_store(
         local_dir,
-        &local_fd,
-        &local_path,
+        store.as_ref(),
         &shared_path,
+        name,
         limiter,
-        &shared_io,
         &mut || {
             store.sync_namespace().unwrap_or_else(|error| {
                 die_error(context(error, format!("sync namespace {label}")))
@@ -4373,23 +4595,106 @@ fn sync_one_store(
     );
 }
 
+fn sync_one_with_store(
+    local_dir: &str,
+    store: &dyn SharedStore,
+    shared_path: &str,
+    name: &str,
+    limiter: &DirectionLimit,
+    finish_shared: &mut dyn FnMut(),
+) {
+    let local_path = path_join_str(local_dir, name);
+    let local_fd = open_path(Path::new(&local_path), libc::O_RDWR | libc::O_CLOEXEC, 0)
+        .unwrap_or_else(|e| die_io_volume(Path::new(local_dir), format!("open {local_path}"), e));
+
+    // cmd_sync holds the reclaim lock, so reclaim cannot be validating or
+    // unlinking either file here. Offline, take the local lock FIRST before
+    // reading `local_info` or materializing shared. A busy local lock means a
+    // live daemon session is the holder; that session itself excludes reclaim,
+    // and live sync is an established workflow.
+    let local_locked = match lock_file_try(local_fd.as_raw_fd()) {
+        Ok(locked) => locked,
+        Err(e) => die_io(format!("flock {local_path}"), e),
+    };
+    let local_info = load_info(local_fd.as_raw_fd(), &local_path);
+    if local_info.sync_state == CUBESTOR_SYNC_SYNCED {
+        // Never materialize an already-synced volume; validate via read-only open.
+        let volume = store.open_volume(name, false).unwrap_or_else(|error| {
+            die_error(store_open_error(&format!("open {shared_path}"), error))
+        });
+        let shared_io = VolSink(volume.as_ref());
+        if local_locked {
+            match shared_io.try_lock() {
+                Ok(true) => {}
+                Ok(false) => die_coded(
+                    ErrorCode::VolumeBusy,
+                    libc::EBUSY,
+                    format!("{shared_path} is in use"),
+                ),
+                Err(error) => die_io(format!("flock {shared_path}"), error),
+            }
+        }
+        let shared_info = load_info_sink(&shared_io, shared_path);
+        check_sync_metadata(&local_info, &shared_info, &local_path, shared_path);
+        check_sync_file_length(local_fd.as_raw_fd(), &shared_io, &local_path, shared_path);
+        if (shared_info.global_flags & CUBESTOR_G_F_FULL) == 0 {
+            die_coded(
+                ErrorCode::MetadataMismatch,
+                libc::EIO,
+                format!("{local_path} is marked synced, but {shared_path} is not full"),
+            );
+        }
+        if shared_info.local_header_present {
+            die_coded(
+                ErrorCode::MetadataMismatch,
+                libc::EIO,
+                format!("{local_path} is marked synced, but {shared_path} has a local header"),
+            );
+        }
+        die_coded(
+            ErrorCode::VolumeAlreadySynced,
+            libc::EALREADY,
+            format!("{local_path} is already synced"),
+        );
+    }
+    if local_info.sync_state != CUBESTOR_SYNC_UNSYNCED {
+        die_errno(
+            libc::ENOTSUP,
+            format!(
+                "{local_path} sync state {} is not unpublished",
+                local_info.sync_state
+            ),
+        );
+    }
+
+    let volume = open_shared_for_write(store, name, shared_path, local_info.shared_fast_clone())
+        .unwrap_or_else(|error| die_error(error));
+    let shared_io = VolSink(volume.as_ref());
+    sync_images(
+        local_dir,
+        &local_fd,
+        local_locked,
+        &local_info,
+        &local_path,
+        shared_path,
+        limiter,
+        &shared_io,
+        finish_shared,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn sync_images(
     local_dir: &str,
     local_fd: &OwnedFd,
+    local_locked: bool,
+    local_info: &CubestorHeader,
     local_path: &str,
     shared_path: &str,
     limiter: &DirectionLimit,
     shared_io: &dyn SharedSink,
     finish_shared: &mut dyn FnMut(),
 ) {
-    // cmd_sync holds the reclaim lock, so reclaim cannot be validating or
-    // unlinking either file here. Offline, take the local lock too. A busy
-    // local lock means a live daemon session is the holder; that session
-    // itself excludes reclaim, and live sync is an established workflow.
-    let local_locked = match lock_file_try(local_fd.as_raw_fd()) {
-        Ok(locked) => locked,
-        Err(e) => die_io(format!("flock {local_path}"), e),
-    };
     if local_locked {
         match shared_io.try_lock() {
             Ok(true) => {}
@@ -4401,46 +4706,15 @@ fn sync_images(
             Err(error) => die_io(format!("flock {shared_path}"), error),
         }
     }
-    let local_info = load_info(local_fd.as_raw_fd(), local_path);
     let shared_info = load_info_sink(shared_io, shared_path);
 
-    check_sync_metadata(&local_info, &shared_info, local_path, shared_path);
+    check_sync_metadata(local_info, &shared_info, local_path, shared_path);
     check_sync_file_length(local_fd.as_raw_fd(), shared_io, local_path, shared_path);
-    if local_info.sync_state != CUBESTOR_SYNC_UNSYNCED {
-        if local_info.sync_state == CUBESTOR_SYNC_SYNCED {
-            if (shared_info.global_flags & CUBESTOR_G_F_FULL) == 0 {
-                die_coded(
-                    ErrorCode::MetadataMismatch,
-                    libc::EIO,
-                    format!("{local_path} is marked synced, but {shared_path} is not full"),
-                );
-            }
-            if shared_info.local_header_present {
-                die_coded(
-                    ErrorCode::MetadataMismatch,
-                    libc::EIO,
-                    format!("{local_path} is marked synced, but {shared_path} has a local header"),
-                );
-            }
-            die_coded(
-                ErrorCode::VolumeAlreadySynced,
-                libc::EALREADY,
-                format!("{local_path} is already synced"),
-            );
-        }
-        die_errno(
-            libc::ENOTSUP,
-            format!(
-                "{local_path} sync state {} is not unpublished",
-                local_info.sync_state
-            ),
-        );
-    }
 
     // Persist local data and metadata before any byte is published to shared.
     fsync_fd_timed(local_fd.as_raw_fd(), local_path);
 
-    let local_map = load_map_or_die(local_fd.as_raw_fd(), &local_info, local_path);
+    let local_map = load_map_or_die(local_fd.as_raw_fd(), local_info, local_path);
     let mut shared_map = load_map_sink(shared_io, &shared_info, shared_path);
     let mut dirty_map_pages = std::collections::BTreeSet::new();
     let block_bytes = local_info.block_size as usize;
@@ -4450,7 +4724,7 @@ fn sync_images(
     // to be published.
     let delta = (local_info.local_flags & CUBESTOR_L_F_DELTA) != 0;
     let delta_bitmap = if delta {
-        load_delta_or_die(local_fd.as_raw_fd(), &local_info, local_path)
+        load_delta_or_die(local_fd.as_raw_fd(), local_info, local_path)
     } else {
         Vec::new()
     };
@@ -4460,7 +4734,7 @@ fn sync_images(
         Some(sync_remap_data(
             local_fd.as_raw_fd(),
             local_path,
-            &local_info,
+            local_info,
             shared_path,
             &shared_info,
             shared_io,
@@ -4737,6 +5011,7 @@ fn sync_images(
     synced_local.sync_state = CUBESTOR_SYNC_SYNCED;
     synced_local.local_flags &= !CUBESTOR_L_F_FALLBACK;
     synced_local.local_flags |= CUBESTOR_L_F_RECLAIMABLE | CUBESTOR_L_F_READONLY;
+    synced_local.local_incompat_features &= !CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE;
     synced_local.last_meta_write_time = published_at;
     let mut local_raw = [0u8; CUBESTOR_HEADER_SIZE];
     if let Err(e) = pread_full(
@@ -5658,7 +5933,10 @@ fn delete_through_store(
             None => None,
         };
         let shared_guard = if local_dir.is_none() {
-            match store.open_volume(name, true) {
+            // Open read-only so deleting a hard-linked (`shared-fast-clone`)
+            // volume never trips the `st_nlink > 1` write guard; Linux `flock`
+            // supports `LOCK_EX` on `O_RDONLY` descriptors.
+            match store.open_volume(name, false) {
                 Ok(volume) => {
                     match volume.lock_exclusive(true) {
                         Ok(true) => {}
@@ -6226,7 +6504,7 @@ fn check_overlay_store(local_dir: &str, store: &dyn SharedStore, name: &str, fix
     )
     .unwrap_or_else(|error| die_error(error));
     if fix && result.status_code() == 0 {
-        publish_staged_volume(store, name, &shared);
+        publish_staged_volume(store, name, &shared, Some(&local));
     }
     drop(staged);
     print!("{}", result.render());
@@ -6360,6 +6638,86 @@ fn cmd_check(args: &[String], backend: Option<&str>) {
             }
         }
     }
+    let mut clear_local_fc_after_check: Option<&Path> = None;
+    if fix {
+        match &selected {
+            Selected::Overlay { local, shared } => {
+                // Verify the local image is not busy BEFORE materializing the
+                // shared hard link so a rejected `check --fix` on a live volume
+                // never breaks the hard link unnecessarily.
+                let local_guard = match open_path(local, libc::O_RDWR | libc::O_CLOEXEC, 0) {
+                    Ok(fd) => match lock_file_try(fd.as_raw_fd()) {
+                        Ok(true) => Some(fd),
+                        Ok(false) => die_coded(
+                            ErrorCode::VolumeBusy,
+                            libc::EBUSY,
+                            format!("{} is in use", local.display()),
+                        ),
+                        Err(e) => die_io(format!("flock {}", local.display()), e),
+                    },
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                    Err(e) => die_io(format!("open {}", local.display()), e),
+                };
+                if let (Some(parent), Some(vol_name)) =
+                    (shared.parent(), shared.file_name().and_then(|n| n.to_str()))
+                {
+                    let local_flagged = local_guard
+                        .as_ref()
+                        .and_then(|fd| read_header(fd.as_raw_fd()).ok())
+                        .is_some_and(|info| info.shared_fast_clone());
+                    let needs_materialize =
+                        fs::metadata(shared).map(|m| m.nlink() > 1).unwrap_or(false)
+                            || local_flagged;
+                    if needs_materialize {
+                        let store = DirectoryShared::open(parent).unwrap_or_else(|err| {
+                            die_error(context(err, format!("open {}", parent.display())))
+                        });
+                        store.materialize_volume(vol_name).unwrap_or_else(|err| {
+                            die_error(store_open_error(
+                                &format!("materialize {}", shared.display()),
+                                err,
+                            ))
+                        });
+                        if local_flagged {
+                            clear_local_fc_after_check = Some(local.as_path());
+                        }
+                    }
+                }
+                drop(local_guard);
+            }
+            Selected::Image { path, .. } => {
+                if fs::metadata(path).map(|m| m.nlink() > 1).unwrap_or(false) {
+                    let img_guard = match open_path(path, libc::O_RDONLY | libc::O_CLOEXEC, 0) {
+                        Ok(fd) => match lock_file_try(fd.as_raw_fd()) {
+                            Ok(true) => Some(fd),
+                            Ok(false) => die_coded(
+                                ErrorCode::VolumeBusy,
+                                libc::EBUSY,
+                                format!("{} is in use", path.display()),
+                            ),
+                            Err(e) => die_io(format!("flock {}", path.display()), e),
+                        },
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                        Err(e) => die_io(format!("open {}", path.display()), e),
+                    };
+                    if let (Some(parent), Some(vol_name)) =
+                        (path.parent(), path.file_name().and_then(|n| n.to_str()))
+                    {
+                        let store = DirectoryShared::open(parent).unwrap_or_else(|err| {
+                            die_error(context(err, format!("open {}", parent.display())))
+                        });
+                        store.materialize_volume(vol_name).unwrap_or_else(|err| {
+                            die_error(store_open_error(
+                                &format!("materialize {}", path.display()),
+                                err,
+                            ))
+                        });
+                    }
+                    drop(img_guard);
+                }
+            }
+        }
+    }
     let result = match &selected {
         Selected::Image { path, role } => {
             cubestor::check::check(cubestor::check::Target::Image { path, role: *role }, fix)
@@ -6369,6 +6727,11 @@ fn cmd_check(args: &[String], backend: Option<&str>) {
         }
     }
     .unwrap_or_else(|err| die_error(err));
+    if result.status_code() == 0 {
+        if let Some(local) = clear_local_fc_after_check {
+            clear_local_shared_fast_clone_at_path(local).unwrap_or_else(|err| die_error(err));
+        }
+    }
     print!("{}", result.render());
     let code = result.status_code();
     if code != 0 {
@@ -8155,6 +8518,9 @@ fn materialize_local(
     local_info.local_flags |= extra_local_flags;
     if local_block_remap {
         local_info.local_incompat_features |= CUBESTOR_L_INCOMPAT_BLOCK_REMAP;
+    }
+    if shared_stat.st_nlink > 1 {
+        local_info.local_incompat_features |= CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE;
     }
     local_info.local_header_present = true;
     local_info.last_sync_time = 0;
@@ -11128,6 +11494,12 @@ Explicit options set the child's template, including on shared-only clones.
   --local-cache-writebehind-threshold 0|SIZE    Use 0 to inherit.
   --readonly            Mark the cloned local image read-only (rejects device writes,
                         keeps shared-cache read copy-up active).
+  --shared-fast-clone[=BOOL]
+                        Create an O(1) hard link in the shared store when the cache
+                        template is unchanged and the parent is not in FALLBACK
+                        (shared-only clones still require a FULL baseline), deferring
+                        real shared cloning until sync, shared-fallback, resize, or
+                        check --fix. Default true.
 ";
 
 const RECLAIM_HELP: &str = "Usage: cubestorcli reclaim [--level 0|1|2]
@@ -12799,6 +13171,7 @@ fn main() {
             fallback_high_bytes,
             follow_enabled,
             local_block_remap,
+            shared_fast_clone,
         ) = match cfg.backend {
             cubestor::config::BackendConfig::Overlay {
                 local_dir,
@@ -12811,6 +13184,7 @@ fn main() {
                 reclaim,
                 follow_enabled,
                 local_block_remap,
+                shared_fast_clone,
                 ..
             } => (
                 StoredBackend::Overlay {
@@ -12828,6 +13202,7 @@ fn main() {
                 fallback_high_bytes,
                 follow_enabled,
                 local_block_remap,
+                shared_fast_clone,
             ),
             cubestor::config::BackendConfig::Local {
                 dir,
@@ -12841,6 +13216,7 @@ fn main() {
                 0,
                 0,
                 follow_enabled,
+                false,
                 false,
             ),
         };
@@ -12863,6 +13239,7 @@ fn main() {
             fallback_high_bytes,
             follow_enabled,
             local_block_remap,
+            shared_fast_clone,
         });
     }
 
@@ -14431,5 +14808,36 @@ end
         check_sblk(16, 0x16);
         check_sblk(17, 0x17);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn should_fallback_from_link_errno_classifies_fallback_vs_fatal() {
+        for errno in [
+            libc::ENOTSUP,
+            libc::ENOSYS,
+            libc::EXDEV,
+            libc::EPERM,
+            libc::EACCES,
+            libc::EMLINK,
+        ] {
+            assert!(
+                should_fallback_from_link_errno(errno),
+                "errno {errno} should fall back to regular clone"
+            );
+        }
+        for errno in [
+            libc::EEXIST,
+            libc::ENOENT,
+            libc::EINVAL,
+            libc::ENOSPC,
+            libc::EDQUOT,
+            libc::EROFS,
+            libc::EIO,
+        ] {
+            assert!(
+                !should_fallback_from_link_errno(errno),
+                "errno {errno} must propagate rather than falling back"
+            );
+        }
     }
 }

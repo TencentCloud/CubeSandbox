@@ -139,6 +139,21 @@
 
 同机有源 local 时，`clone` 整份复制 local 和 shared，再改目标 local 身份与 `FOLLOW` / `DELTA` 等字段。本机只有 shared 源时，只复制共享基线，不建目标 local。两种路径都按父卷全局头和显式参数生成[子卷缓存模板](../operations/cubestorcli.md#clone)，忽略父卷的本地覆盖值。立即或稍后创建的本地副本都以子卷模板为初始值。跟随见上一节；细则见 [control-plane.md](control-plane.md)。
 
+#### 共享层延迟快速克隆（`shared-fast-clone`）
+
+`[backend] shared-fast-clone`（**默认开启 `true`**，可通过 `shared-fast-clone = false` 或 `cubestorcli clone --shared-fast-clone=false` 关闭）在未修改全局缓存模板且源卷不处于 `FALLBACK` 时，将共享基线的物理复制推迟到真正需要写共享层时再执行（同时支持已 `sync` 基线、运行中未 `sync` 沙箱以及多层硬链接快照链；无本地源的 shared-only `clone` 仍要求共享基线已带 `FULL`）：
+
+- **O(1) 克隆**：`clone` 在共享存储中调用 `link_volume` 创建硬链接，不再整文件拷贝共享基线；存在本地层时在本地头 `local_incompat_features` 记录 `CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE`（`0x2`）。用完即删、从未 `sync` 就删除的临时子卷全程零共享数据拷贝。
+- **存储层写保护（`st_nlink > 1 -> EMLINK`）与本地 `incompat` 防降级保护**：内置目录、C ABI `.so` 与 gRPC 三套共享后端在每次可写打开及句柄重开（`StableFd::adopt` / `StableFd::reopen`）时统一检查 `fstat().st_nlink`，只要 `st_nlink > 1` 就拒绝可写打开并返回 `EMLINK`。`cubestord` 平时一律只读打开共享层，只有先落盘 `CUBESTOR_L_F_FALLBACK` 后才升级可写，保证运行中的未 `sync` 卷不提前持有 `O_RDWR` 共享句柄。同时 `CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE`（`0x2`）确保本机降级或同机版本错配时老版本直接以 `ENOTSUP` 安全拒绝打开未独立化卷，独立化落盘完成后再原子清回 `0`。只读打开和 `delete`（对只读 fd 加 `flock`）不受影响，不触发独立化。
+- **写前独立化（`materialize_volume`）**：所有需要写共享基线的路径（`sync`、`shared-fallback`、`resize`、`check --fix`）都会先将硬链接独立成私有文件（`st_nlink == 1`）。优先通过 reflink / 服务端零拷贝（`FICLONE` 或 `copy_file_range`，如 JuiceFS 走服务端元数据克隆，底层均不支持时才回退到 1 MiB `pread`/`pwrite`）+ `fdatasync` 写入唯一临时文件 `.cubestor.materialize.<name>.<pid>.<seq>`（在 `list_volumes()` 中隐藏，保留源文件权限），再在进程内发布锁（与 `remove_volume` 共用，不对共享基线 inode 加远程 `flock`，避免同基线子卷争抢远端锁）保护下复核 `(st_dev, st_ino)` 和 `st_nlink > 1` 后原子 `renameat` + 目录 `fsync`。对已经独立的卷（`st_nlink <= 1`）走 O(1) 幂等快速路径。
+- **能力探测与自动降级**：`.so` 与 gRPC 服务端通过 `capabilities()` 的 `CUBESTOR_SHARED_CAP_FAST_CLONE`（`1 << 2`）能力位声明支持；老 `.so`、老 gRPC 服务端或以 `cubestor-shared-fs-grpc --fast-clone=false` 启动的服务端不宣称该位，客户端 `clone` 直接跳过 `link_volume` 退化为常规复制（同时服务端继续保留 `MaterializeVolume` 与 `EMLINK` 写保护，保证存量硬链接卷平稳独立化）。运行时若遇到 `ENOTSUP` / `ENOSYS` / `EXDEV` / `EPERM` / `EACCES` / `EMLINK`（文件系统 `LINK_MAX` 上限），同样透明回退为常规复制。
+
+**并发约束与运维注意事项**：
+
+- **单写者归属约束**：POSIX 的 `renameat(tmp, name)` 是无条件覆盖语义，没有原子 CAS 替换。`materialize_volume` 与 `remove_volume` 通过进程内互斥锁把 `fstatat` 校验和 `renameat`/`unlinkat` 包裹在临界区内（覆盖同进程多线程与单点 gRPC 服务端 `cubestor-shared-fs-grpc`），并刻意不对共享基线 inode 加远程 `flock`（避免同一基线硬链接出的不同子卷互相串行抢远端锁）。同机离线操作由本地 `local/<name>` 的 `flock` 互斥；多机直挂共享目录时务必遵循 Cubestor「单卷单写者」原则，避免两台不同主机同时对同一个硬链接卷并发执行写/删。
+- **无 CoW 共享存储 + `shared-fallback` 延迟**：若共享后端既不支持 `FICLONE` 也不支持服务端 `copy_file_range`，本地盘满触发 `shared-fallback` 时会对大卷同步整文件拷贝（`cubestord` 会记录独立化耗时并在 `>= 1000 ms` 时打 `warn`）。在此类存储上若依赖 `shared-fallback`，建议在服务端传 `cubestor-shared-fs-grpc --fast-clone=false` 或配置 `shared-fast-clone = false`。
+- **新旧版本混部升级**：老版本 `cubestord`/`cubestorcli` 没有 `st_nlink > 1 -> EMLINK` 检查，滚动升级要求见 [upgrade.md](../operations/upgrade.md#卷格式兼容性)。
+
 ### sync
 
 把本地层需要发布的块写入共享基线；`DELTA` 与「来自共享」块可跳过。基线上分配位图先于块映射落稳。成功后 shared 置 `FULL`，local 标已发布，不能再 sync，除非先 clone 新层。`mark-shared` 只改映射标记。local 后端的 `sync` 接受限速、不复制数据。

@@ -28,10 +28,15 @@ use std::sync::{Arc, Mutex};
 
 #[path = "../../fd_reopen.rs"]
 mod fd_reopen;
-use fd_reopen::{open_at, StableFd};
+use fd_reopen::{
+    cleanup_stale_materialize_temps, clone_volume_in_dir, is_materialize_tmp, link_volume_in_dir,
+    materialize_volume_in_dir, open_at, remove_volume_in_dir, StableFd,
+    STALE_MATERIALIZE_TMP_MAX_AGE,
+};
 
 const ABI: u32 = 1;
 const CAP_FALLBACK: u32 = 1;
+const CAP_FAST_CLONE: u32 = 1 << 2;
 
 struct Volume {
     io: StableFd,
@@ -142,6 +147,7 @@ unsafe extern "C" fn plugin_init(config: *const c_char, err: *mut c_char, err_le
         true,
     ) {
         Ok(io) => {
+            let _ = cleanup_stale_materialize_temps(io.path(), STALE_MATERIALIZE_TMP_MAX_AGE);
             *state = Some(Arc::new(io));
             0
         }
@@ -160,7 +166,7 @@ unsafe extern "C" fn plugin_capabilities(caps: *mut u32) -> c_int {
     if caps.is_null() {
         return libc::EINVAL;
     }
-    *caps = CAP_FALLBACK;
+    *caps = CAP_FALLBACK | CAP_FAST_CLONE;
     0
 }
 
@@ -203,7 +209,7 @@ unsafe extern "C" fn plugin_list_volumes(callback: ListCallback, user_data: *mut
         let Ok(name) = name.to_str() else {
             continue;
         };
-        if !valid_volume_name(name) || name.starts_with(".import.") {
+        if !valid_volume_name(name) || name.starts_with(".import.") || is_materialize_tmp(name) {
             continue;
         }
         let rc = callback((*entry).d_name.as_ptr(), user_data);
@@ -548,7 +554,7 @@ unsafe extern "C" fn control_remove_volume(
             return libc::EINVAL;
         }
     };
-    match dir.with_fd(|dirfd| stat_and_unlink(dirfd, text)) {
+    match remove_volume_in_dir(&dir, text) {
         Ok(true) => {
             *removed = 1;
             0
@@ -637,36 +643,6 @@ fn unlink_name(dirfd: RawFd, name: &str) -> io::Result<()> {
     }
 }
 
-fn stat_and_unlink(dirfd: RawFd, name: &str) -> io::Result<bool> {
-    let c_name = CString::new(name)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid volume name"))?;
-    // SAFETY: `libc::stat` is a plain C struct initialized by `fstatat` below.
-    let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
-    // SAFETY: `c_name` is NUL-terminated. The kernel validates `dirfd`.
-    if unsafe { libc::fstatat(dirfd, c_name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ENOENT) {
-            return Ok(false);
-        }
-        return Err(error);
-    }
-    if (stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("shared {name} is not a regular file"),
-        ));
-    }
-    // SAFETY: `c_name` is NUL-terminated. The kernel validates `dirfd`.
-    if unsafe { libc::unlinkat(dirfd, c_name.as_ptr(), 0) } != 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ENOENT) {
-            return Ok(false);
-        }
-        return Err(error);
-    }
-    Ok(true)
-}
-
 fn punch_or_zero(fd: RawFd, mut offset: u64, mut len: u64) -> io::Result<()> {
     if len == 0 {
         return Ok(());
@@ -695,14 +671,12 @@ fn punch_or_zero(fd: RawFd, mut offset: u64, mut len: u64) -> io::Result<()> {
 }
 
 const CLONE_ABI: u32 = 1;
-const FICLONE: libc::c_ulong = 0x4004_9409;
 
 #[repr(C)]
 pub struct CloneV1 {
     abi_version: u32,
-    clone_volume: Option<
-        unsafe extern "C" fn(*const c_char, *const c_char, *mut c_char, usize) -> c_int,
-    >,
+    clone_volume:
+        Option<unsafe extern "C" fn(*const c_char, *const c_char, *mut c_char, usize) -> c_int>,
 }
 
 static CLONE: CloneV1 = CloneV1 {
@@ -721,66 +695,6 @@ pub unsafe extern "C" fn cubestor_shared_plugin_clone_v1(out: *mut *const CloneV
     }
     *out = &CLONE;
     0
-}
-
-fn try_ficlone(src_fd: RawFd, dst_fd: RawFd) -> io::Result<bool> {
-    // SAFETY: `FICLONE` takes `src_fd` by value as an `int` argument on `dst_fd`.
-    let rc = unsafe { libc::ioctl(dst_fd, FICLONE as _, src_fd as c_int) };
-    if rc == 0 {
-        return Ok(true);
-    }
-    let err = io::Error::last_os_error();
-    if matches!(
-        err.raw_os_error(),
-        Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EXDEV | libc::EINVAL | libc::ENOTTY)
-    ) {
-        return Ok(false);
-    }
-    Err(err)
-}
-
-fn try_copy_file_range(src_fd: RawFd, dst_fd: RawFd, len: u64) -> io::Result<bool> {
-    let mut off_in: libc::loff_t = 0;
-    let mut off_out: libc::loff_t = 0;
-    let mut rem = len;
-    let mut copied_any = false;
-    while rem > 0 {
-        let chunk = rem.min(1 << 30) as usize;
-        // SAFETY: Valid fds and valid mutable offset pointers for `copy_file_range`.
-        let n = unsafe {
-            libc::syscall(
-                libc::SYS_copy_file_range,
-                src_fd,
-                &mut off_in as *mut libc::loff_t,
-                dst_fd,
-                &mut off_out as *mut libc::loff_t,
-                chunk,
-                0 as libc::c_uint,
-            )
-        };
-        if n > 0 {
-            copied_any = true;
-            rem -= n as u64;
-            continue;
-        }
-        if n == 0 {
-            break;
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        if !copied_any
-            && matches!(
-                err.raw_os_error(),
-                Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EXDEV | libc::EINVAL)
-            )
-        {
-            return Ok(false);
-        }
-        return Err(err);
-    }
-    Ok(true)
 }
 
 unsafe extern "C" fn plugin_clone_volume(
@@ -818,76 +732,126 @@ unsafe extern "C" fn plugin_clone_volume(
             return libc::EINVAL;
         }
     };
-
-    let src_file = match dir.with_fd(|dirfd| {
-        open_at(dirfd, src_name, libc::O_RDONLY | libc::O_CLOEXEC, 0)
-    }) {
-        Ok(fd) => std::fs::File::from(fd),
+    match clone_volume_in_dir(&dir, src_name, dst_name) {
+        Ok(()) => 0,
         Err(error) => {
-            write_err(err, err_len, &format!("open {src_name}: {error}"));
-            return error.raw_os_error().unwrap_or(libc::EIO);
-        }
-    };
-    let src_len = match src_file.metadata() {
-        Ok(meta) => meta.len(),
-        Err(error) => {
-            write_err(err, err_len, &format!("stat {src_name}: {error}"));
-            return error.raw_os_error().unwrap_or(libc::EIO);
-        }
-    };
-
-    let dst_flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC;
-    let dst_file = match dir.with_fd(|dirfd| open_at(dirfd, dst_name, dst_flags, 0o644)) {
-        Ok(fd) => std::fs::File::from(fd),
-        Err(error) => {
-            write_err(err, err_len, &format!("create {dst_name}: {error}"));
-            return error.raw_os_error().unwrap_or(libc::EIO);
-        }
-    };
-
-    let cleanup = |dst_file: std::fs::File| {
-        drop(dst_file);
-        let _ = dir.with_fd(|dirfd| unlink_name(dirfd, dst_name));
-    };
-
-    if src_len > 0 {
-        let cloned = match try_ficlone(src_file.as_raw_fd(), dst_file.as_raw_fd()) {
-            Ok(true) => true,
-            Ok(false) => match try_copy_file_range(src_file.as_raw_fd(), dst_file.as_raw_fd(), src_len) {
-                Ok(ok) => ok,
-                Err(error) => {
-                    cleanup(dst_file);
-                    write_err(err, err_len, &format!("copy_file_range {src_name} -> {dst_name}: {error}"));
-                    return error.raw_os_error().unwrap_or(libc::EIO);
-                }
-            },
-            Err(error) => {
-                cleanup(dst_file);
-                write_err(err, err_len, &format!("ficlone {src_name} -> {dst_name}: {error}"));
-                return error.raw_os_error().unwrap_or(libc::EIO);
-            }
-        };
-        if !cloned {
-            cleanup(dst_file);
-            write_err(err, err_len, "fast clone unsupported on filesystem");
-            return libc::ENOTSUP;
+            write_err(
+                err,
+                err_len,
+                &format!("clone {src_name} -> {dst_name}: {error}"),
+            );
+            error.raw_os_error().unwrap_or(libc::EIO)
         }
     }
+}
 
-    if let Err(error) = dst_file.sync_data() {
-        cleanup(dst_file);
-        write_err(err, err_len, &format!("fdatasync {dst_name}: {error}"));
-        return error.raw_os_error().unwrap_or(libc::EIO);
-    }
-    drop(dst_file);
+const LINK_ABI: u32 = 1;
 
-    let rc = control_sync_namespace();
-    if rc != 0 {
-        let _ = dir.with_fd(|dirfd| unlink_name(dirfd, dst_name));
-        write_err(err, err_len, "sync namespace failed");
-        return rc;
+#[repr(C)]
+pub struct LinkV1 {
+    abi_version: u32,
+    link_volume:
+        Option<unsafe extern "C" fn(*const c_char, *const c_char, *mut c_char, usize) -> c_int>,
+    materialize_volume: Option<unsafe extern "C" fn(*const c_char, *mut c_char, usize) -> c_int>,
+}
+
+static LINK: LinkV1 = LinkV1 {
+    abi_version: LINK_ABI,
+    link_volume: Some(plugin_link_volume),
+    materialize_volume: Some(plugin_materialize_volume),
+};
+
+/// Export the v1 deferred-link plugin vtable.
+///
+/// # Safety
+/// If `out` is non-null, it must be valid for writing a `*const LinkV1` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn cubestor_shared_plugin_link_v1(out: *mut *const LinkV1) -> c_int {
+    if out.is_null() {
+        return libc::EINVAL;
     }
+    *out = &LINK;
     0
+}
+
+unsafe extern "C" fn plugin_link_volume(
+    src: *const c_char,
+    dst: *const c_char,
+    err: *mut c_char,
+    err_len: usize,
+) -> c_int {
+    if src.is_null() || dst.is_null() {
+        write_err(err, err_len, "missing volume name");
+        return libc::EINVAL;
+    }
+    let src_name = match CStr::from_ptr(src).to_str() {
+        Ok(text) if valid_volume_name(text) => text,
+        _ => {
+            write_err(err, err_len, "invalid source volume name");
+            return libc::EINVAL;
+        }
+    };
+    let dst_name = match CStr::from_ptr(dst).to_str() {
+        Ok(text) if valid_volume_name(text) => text,
+        _ => {
+            write_err(err, err_len, "invalid destination volume name");
+            return libc::EINVAL;
+        }
+    };
+    if src_name == dst_name {
+        write_err(err, err_len, "link source and destination must differ");
+        return libc::EINVAL;
+    }
+    let dir = match shared_dir() {
+        Ok(dir) => dir,
+        Err(_) => {
+            write_err(err, err_len, "shared plugin is not initialized");
+            return libc::EINVAL;
+        }
+    };
+    match link_volume_in_dir(&dir, src_name, dst_name) {
+        Ok(()) => 0,
+        Err(error) => {
+            write_err(
+                err,
+                err_len,
+                &format!("link {src_name} -> {dst_name}: {error}"),
+            );
+            error.raw_os_error().unwrap_or(libc::EIO)
+        }
+    }
+}
+
+unsafe extern "C" fn plugin_materialize_volume(
+    name: *const c_char,
+    err: *mut c_char,
+    err_len: usize,
+) -> c_int {
+    if name.is_null() {
+        write_err(err, err_len, "missing volume name");
+        return libc::EINVAL;
+    }
+    let vol_name = match CStr::from_ptr(name).to_str() {
+        Ok(text) if valid_volume_name(text) => text,
+        _ => {
+            write_err(err, err_len, "invalid volume name");
+            return libc::EINVAL;
+        }
+    };
+    let dir = match shared_dir() {
+        Ok(dir) => dir,
+        Err(_) => {
+            write_err(err, err_len, "shared plugin is not initialized");
+            return libc::EINVAL;
+        }
+    };
+    match materialize_volume_in_dir(&dir, vol_name) {
+        Ok(()) => 0,
+        Err(error) => {
+            write_err(err, err_len, &format!("materialize {vol_name}: {error}"));
+            error.raw_os_error().unwrap_or(libc::EIO)
+        }
+    }
 }
 
 const RENAME_ABI: u32 = 1;

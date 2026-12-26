@@ -156,6 +156,7 @@ fn print_usage() {
          \x20        [--shared-meta-cache SIZE]    (default 256M, 0 = disabled)\n\
          \x20        [--local-prealloc-window SIZE] (default 8M, 0 = disabled)\n\
          \x20        [--local-block-remap[=BOOL]]   (default true)\n\
+         \x20        [--shared-fast-clone[=BOOL]]   (default true)\n\
          \x20        [--reclaim 0|1|2] [--reclaim-low MB] [--reclaim-high MB] [--reclaim-interval SEC]\n\
          Backend local: --dir DIR [--follow[=BOOL]] [--local-prealloc-window SIZE]\n\
          Local cache (overlay and local):\n\

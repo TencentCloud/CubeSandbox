@@ -37,10 +37,11 @@ use super::format::{
     CUBESTOR_G_F_DATA_VERIFY, CUBESTOR_G_F_FULL, CUBESTOR_G_F_JOURNAL, CUBESTOR_HEADER_SIZE,
     CUBESTOR_ID_HASH_LEN, CUBESTOR_LOCAL_FLAG_MASK, CUBESTOR_LOCAL_OFF_ALLOC_LOADED,
     CUBESTOR_LOCAL_OFF_COPYUP_TIME, CUBESTOR_LOCAL_OFF_DEV_WRITE_TIME, CUBESTOR_LOCAL_OFF_FLAGS,
-    CUBESTOR_LOCAL_OFF_META_WRITE_TIME, CUBESTOR_LOCAL_OFF_SYNC_STATE, CUBESTOR_L_F_DELTA,
-    CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE,
-    CUBESTOR_OFF_FLAGS, CUBESTOR_SYNC_SYNCED, CUBESTOR_SYNC_UNSYNCED, CUBESTOR_UUID_SIZE,
-    CUBESTOR_ZERO, EXTENT_HOLE, EXTENT_ZERO,
+    CUBESTOR_LOCAL_OFF_INCOMPAT, CUBESTOR_LOCAL_OFF_META_WRITE_TIME, CUBESTOR_LOCAL_OFF_SYNC_STATE,
+    CUBESTOR_L_F_DELTA, CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_L_F_READONLY,
+    CUBESTOR_L_F_RECLAIMABLE, CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE, CUBESTOR_OFF_FLAGS,
+    CUBESTOR_SYNC_SYNCED, CUBESTOR_SYNC_UNSYNCED, CUBESTOR_UUID_SIZE, CUBESTOR_ZERO, EXTENT_HOLE,
+    EXTENT_ZERO,
 };
 use super::shared::{
     read_volume_header, volume_read, volume_sync, volume_write, SharedStore, SharedVolume,
@@ -805,6 +806,9 @@ pub struct Image {
     /// Lazily mapped metadata regions for chunks `1..chunk_count`.
     chunk_metas: Vec<OnceLock<Option<LocalMeta>>>,
     pub shared: Option<Box<dyn SharedVolume>>,
+    shared_store: Option<Arc<dyn SharedStore>>,
+    /// True once `self.shared` has been opened with write access.
+    shared_opened_writable: bool,
 
     pub virtual_size: u64,
     pub block_size: u32,
@@ -904,6 +908,9 @@ pub struct Image {
     /// Local-only read-only policy marker: rejects device writes while keeping
     /// shared-cache read copy-ups active.
     pub readonly: bool,
+    /// Local-only marker: shared volume is still a deferred hard link that must
+    /// be materialized before any shared write.
+    pub shared_fast_clone: bool,
     /// Local incompatible feature: local physical block numbers and
     /// `alloc_bitmap` are decoupled from the shared layer.
     pub block_remap: bool,
@@ -2576,6 +2583,22 @@ impl Image {
         self.mirror_u64(off as u64, flags)
     }
 
+    fn clear_local_incompat_shared_fast_clone(&mut self) -> Result<()> {
+        let off = self.local_header_begin as usize + CUBESTOR_LOCAL_OFF_INCOMPAT;
+        let prev = self
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.load_u64(off))
+            .unwrap_or(0);
+        if (prev & CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE) != 0 {
+            self.mirror_u64(off as u64, prev & !CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE)?;
+            fdatasync_fd(self.local_fd.as_raw_fd())
+                .map_err(|e| Error::from_io(&format!("fdatasync {}", self.name), e))?;
+        }
+        self.shared_fast_clone = false;
+        Ok(())
+    }
+
     fn mirror_global_flags(&mut self) -> Result<()> {
         let mut flags = self
             .meta
@@ -2669,15 +2692,93 @@ impl Image {
         }
     }
 
+    fn ensure_shared_writable(&mut self) -> Result<()> {
+        if self.shared_opened_writable && !self.shared_fast_clone {
+            return Ok(());
+        }
+        let store = self
+            .shared_store
+            .as_ref()
+            .ok_or_else(|| {
+                Error::einval(format!(
+                    "{}: shared fallback needs a shared store",
+                    self.name
+                ))
+            })?
+            .clone();
+        // Keep the existing read-only handle alive in `self.shared` until the
+        // new writable handle is open and `0x2` is cleared, so any failure
+        // leaves `self.shared` intact and never degrades reads into silent zeros.
+        let t0 = std::time::Instant::now();
+        let mut materialized = false;
+        if self.shared_fast_clone {
+            store.materialize_volume(&self.name)?;
+            materialized = true;
+        }
+        let vol = match store.open_volume(&self.name, true) {
+            Ok(vol) => vol,
+            Err(err) if err.errno == libc::EMLINK => {
+                // Cross-node prepared volume or previously unflagged parent
+                // whose shared file is hard-linked: materialize before opening.
+                store.materialize_volume(&self.name)?;
+                materialized = true;
+                store.open_volume(&self.name, true)?
+            }
+            Err(err) => return Err(err),
+        };
+        if materialized {
+            let elapsed_ms = t0.elapsed().as_millis();
+            if elapsed_ms >= 1000 {
+                observe::warn(format_args!(
+                    "materialized shared volume {} for fallback in {} ms",
+                    self.name, elapsed_ms
+                ));
+            } else {
+                observe::info(format_args!(
+                    "materialized shared volume {} for fallback in {} ms",
+                    self.name, elapsed_ms
+                ));
+            }
+        }
+        if self.shared_fast_clone || materialized {
+            // Clear `0x2` before exposing `shared_opened_writable = true`; if
+            // clearing fails, `vol` is dropped and `self.shared` keeps its
+            // original read-only handle so rollback stays consistent.
+            self.clear_local_incompat_shared_fast_clone()?;
+        }
+        self.shared = Some(vol);
+        self.shared_opened_writable = true;
+        Ok(())
+    }
+
     fn enter_shared_fallback(&mut self) -> Result<()> {
-        self.data_io.writebehind.expedite();
-        self.reclaim_unused_prealloc();
+        // Persist `CUBESTOR_L_F_FALLBACK` BEFORE materializing shared so no
+        // concurrent `clone` can slip in and hard-link this volume after
+        // materialization while we are taking writable shared access.
+        let prev_full = self.full;
+        let prev_reclaimable = self.reclaimable;
+        let prev_fallback = self.shared_fallback;
         self.full = false;
         self.mirror_global_flags()?;
         self.reclaimable = false;
         self.shared_fallback = true;
         self.flags_dirty = true;
         self.mirror_local_flags()?;
+        fdatasync_fd(self.local_fd.as_raw_fd())
+            .map_err(|e| Error::from_io(&format!("fdatasync {}", self.name), e))?;
+        if let Err(err) = self.ensure_shared_writable() {
+            // Roll back in-memory/on-disk fallback marker best-effort while
+            // keeping `CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE` intact.
+            self.full = prev_full;
+            let _ = self.mirror_global_flags();
+            self.reclaimable = prev_reclaimable;
+            self.shared_fallback = prev_fallback;
+            self.flags_dirty = true;
+            let _ = self.mirror_local_flags();
+            return Err(err);
+        }
+        self.data_io.writebehind.expedite();
+        self.reclaim_unused_prealloc();
         if !self.block_remap && self.alloc_loaded > 0 {
             self.publish_alloc_prefix()?;
             self.fdatasync_shared()?;
@@ -2705,9 +2806,34 @@ impl Image {
         if !self.shared_fallback {
             return Ok(());
         }
+        if self.shared_data_dirty {
+            self.fdatasync_shared()?;
+            self.shared_data_dirty = false;
+        }
+        // Release writable shared descriptor BEFORE clearing `CUBESTOR_L_F_FALLBACK`
+        // on disk so a concurrent `clone` can never observe `FALLBACK == 0` while
+        // this session still retains a writable `O_RDWR` shared descriptor.
+        if self.shared_opened_writable {
+            let store = self.shared_store.as_ref().ok_or_else(|| {
+                Error::einval(format!(
+                    "{}: shared fallback needs a shared store",
+                    self.name
+                ))
+            })?;
+            let ro = store.open_volume(&self.name, false)?;
+            self.shared = Some(ro);
+            self.shared_opened_writable = false;
+        }
         self.shared_fallback = false;
         self.flags_dirty = true;
-        self.mirror_local_flags()?;
+        if let Err(err) = self.mirror_local_flags() {
+            // Keep in-memory state consistent with disk; `shared_opened_writable`
+            // is now `false`, so the next fallback write/reconcile will re-run
+            // `ensure_shared_writable()`.
+            self.shared_fallback = true;
+            return Err(err);
+        }
+        let _ = fdatasync_fd(self.local_fd.as_raw_fd());
         self.shared_alloc = None;
         if !self.block_remap {
             self.alloc.fill(0);
@@ -2731,7 +2857,11 @@ impl Image {
             return Ok(());
         }
         let want = shared_fallback_active(self.shared_fallback, available, low, high);
-        if want && (!self.shared_fallback || (!self.block_remap && self.alloc_loaded > 0)) {
+        if want
+            && (!self.shared_fallback
+                || !self.shared_opened_writable
+                || (!self.block_remap && self.alloc_loaded > 0))
+        {
             self.enter_shared_fallback()?;
         } else if !want && self.shared_fallback {
             self.exit_shared_fallback()?;
@@ -2750,6 +2880,7 @@ impl Image {
         if !self.writable || self.device_writes_closed() {
             return Ok(());
         }
+        self.ensure_shared_writable()?;
         if !self.block_remap && self.alloc_loaded > 0 {
             self.enter_shared_fallback()?;
         }
@@ -4451,6 +4582,8 @@ impl CubestorState {
             meta: None,
             chunk_metas: Vec::new(),
             shared: None,
+            shared_store: None,
+            shared_opened_writable: false,
             virtual_size: linfo.virtual_size,
             block_size: linfo.block_size,
             virtual_entries: linfo.virtual_size / u64::from(linfo.block_size),
@@ -4511,6 +4644,7 @@ impl CubestorState {
             delta: (linfo.local_flags & CUBESTOR_L_F_DELTA) != 0,
             reclaimable: (linfo.local_flags & CUBESTOR_L_F_RECLAIMABLE) != 0,
             readonly: (linfo.local_flags & CUBESTOR_L_F_READONLY) != 0,
+            shared_fast_clone: false,
             block_remap: false,
             flags_dirty: false,
             shared_fallback: false,
@@ -4568,8 +4702,19 @@ impl CubestorState {
         let ldfd = self.local_dirfd.as_raw_fd();
         let store = self.shared_store.as_ref().expect("overlay shared store");
 
-        let initial_shared_writable = writable && self.fallback_low_bytes != 0;
-        let shared = store.open_volume(name, initial_shared_writable)?;
+        let linfo = read_header(local_fd.as_raw_fd())?;
+        if !linfo.local_header_present {
+            return Err(Error::einval(format!("{name}: local header is missing")));
+        }
+        let mut shared_fast_clone = linfo.shared_fast_clone();
+        let local_readonly = (linfo.local_flags & CUBESTOR_L_F_READONLY) != 0;
+        // Always open shared read-only initially so normal running volumes
+        // (even unsynced writable sandboxes) never hold a speculative `O_RDWR`
+        // shared descriptor and can be safely hard-linked by `shared-fast-clone`.
+        // Writable access is upgraded lazily only when `CUBESTOR_L_F_FALLBACK`
+        // is set or `enter_shared_fallback` triggers.
+        let shared = store.open_volume(name, false)?;
+        let mut shared_opened_writable = false;
         let sinfo = read_volume_header(shared.as_ref())?;
         let shared_len = shared
             .get_size()
@@ -4597,7 +4742,6 @@ impl CubestorState {
             )));
         }
         let sblocks = sinfo.block_count;
-        let linfo = read_header(local_fd.as_raw_fd())?;
         if linfo.virtual_size != sinfo.virtual_size {
             return Err(Error::einval(format!(
                 "{name}: local and shared virtual sizes differ"
@@ -4626,9 +4770,6 @@ impl CubestorState {
                 "{name}: local and shared journal flags differ"
             )));
         }
-        if !linfo.local_header_present {
-            return Err(Error::einval(format!("{name}: local header is missing")));
-        }
         let effective_writable = writable;
         let cache_policy = self.image_cache_policy(&linfo);
         let local_write_fd = open_local_write_fd(
@@ -4642,15 +4783,32 @@ impl CubestorState {
         )?;
         let track = Self::load_alloc_track(&linfo, name)?;
         let data_dirty = ensure_data_len(name, local_fd.as_raw_fd(), &linfo, effective_writable)?;
-        // Shared stays read-only unless this export may write it. When
-        // `fallback_low_bytes != 0`, the initial open above already requested
-        // writable access so only one shared `open_volume` round trip runs.
+        // Shared stays read-only unless `CUBESTOR_L_F_FALLBACK` is already
+        // persisted on this writable non-readonly local image.
+        let mut clear_shared_fc_on_attach = false;
         let shared = if writable
-            && !initial_shared_writable
+            && !shared_opened_writable
+            && !local_readonly
             && (linfo.local_flags & CUBESTOR_L_F_FALLBACK) != 0
         {
             drop(shared);
-            store.open_volume(name, true)?
+            if shared_fast_clone {
+                store.materialize_volume(name)?;
+            }
+            let vol = match store.open_volume(name, true) {
+                Ok(vol) => vol,
+                Err(err) if err.errno == libc::EMLINK => {
+                    store.materialize_volume(name)?;
+                    store.open_volume(name, true)?
+                }
+                Err(err) => return Err(err),
+            };
+            shared_opened_writable = true;
+            if shared_fast_clone {
+                shared_fast_clone = false;
+                clear_shared_fc_on_attach = linfo.shared_fast_clone();
+            }
+            vol
         } else {
             shared
         };
@@ -4682,6 +4840,8 @@ impl CubestorState {
             meta: None,
             chunk_metas: Vec::new(),
             shared: Some(shared),
+            shared_store: Some(Arc::clone(store)),
+            shared_opened_writable,
             virtual_size: linfo.virtual_size,
             block_size: linfo.block_size,
             virtual_entries: linfo.virtual_size / u64::from(linfo.block_size),
@@ -4742,6 +4902,7 @@ impl CubestorState {
             delta: (linfo.local_flags & CUBESTOR_L_F_DELTA) != 0,
             reclaimable: (linfo.local_flags & CUBESTOR_L_F_RECLAIMABLE) != 0,
             readonly: (linfo.local_flags & CUBESTOR_L_F_READONLY) != 0,
+            shared_fast_clone,
             block_remap: linfo.block_remap(),
             flags_dirty: false,
             shared_fallback: (linfo.local_flags & CUBESTOR_L_F_FALLBACK) != 0,
@@ -4761,6 +4922,9 @@ impl CubestorState {
         };
         img.prepare_tracking();
         img.attach_local_meta()?;
+        if clear_shared_fc_on_attach {
+            img.clear_local_incompat_shared_fast_clone()?;
+        }
         img.resume_shared_fallback(
             self.fallback_low_bytes,
             self.fallback_high_bytes,
@@ -11247,5 +11411,213 @@ mod tests {
                 .unwrap();
             drop(rw);
         }
+    }
+
+    #[test]
+    fn shared_fallback_upgrade_and_downgrade_failures_preserve_handle_and_link_isolation() {
+        use crate::backend::overlay::shared::{
+            DirectoryShared, SharedCapabilities, SharedStore, SharedVolume,
+        };
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::atomic::AtomicBool;
+
+        struct FaultyStore {
+            inner: DirectoryShared,
+            fail_open_ro: AtomicBool,
+            fail_open_rw: AtomicBool,
+            fail_materialize: AtomicBool,
+        }
+
+        impl SharedStore for FaultyStore {
+            fn capabilities(&self) -> SharedCapabilities {
+                self.inner.capabilities()
+            }
+            fn open_volume(&self, name: &str, writable: bool) -> Result<Box<dyn SharedVolume>> {
+                if writable && self.fail_open_rw.load(Ordering::Acquire) {
+                    return Err(Error::eio("injected rw open failure"));
+                }
+                if !writable && self.fail_open_ro.load(Ordering::Acquire) {
+                    return Err(Error::eio("injected ro open failure"));
+                }
+                self.inner.open_volume(name, writable)
+            }
+            fn list_volumes(&self) -> Result<Vec<String>> {
+                self.inner.list_volumes()
+            }
+            fn create_volume(&self, name: &str, len: u64) -> Result<Box<dyn SharedVolume>> {
+                self.inner.create_volume(name, len)
+            }
+            fn remove_volume(&self, name: &str) -> Result<bool> {
+                self.inner.remove_volume(name)
+            }
+            fn clone_volume(&self, src: &str, dst: &str) -> Result<()> {
+                self.inner.clone_volume(src, dst)
+            }
+            fn link_volume(&self, src: &str, dst: &str) -> Result<()> {
+                self.inner.link_volume(src, dst)
+            }
+            fn materialize_volume(&self, name: &str) -> Result<()> {
+                if self.fail_materialize.load(Ordering::Acquire) {
+                    return Err(Error::eio("injected materialize failure"));
+                }
+                self.inner.materialize_volume(name)
+            }
+            fn sync_namespace(&self) -> Result<()> {
+                self.inner.sync_namespace()
+            }
+        }
+
+        let dir = TempDir::new("fallback-handle-faults");
+        let block = 4096usize;
+        let size = 4 * 1024 * 1024u64;
+        let (local, shared) = make_overlay_pair_for_test(dir.path(), "vol", size, block as u32);
+
+        // Seed block 0 in shared/vol directly so reads must hit the shared layer.
+        {
+            let local_fd = crate::io_util::open_path(
+                &local,
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                0,
+            )
+            .unwrap();
+            let seed_store = Arc::new(DirectoryShared::open(&shared).unwrap());
+            let seed_state = Arc::new(
+                CubestorState::new(
+                    local.to_string_lossy().into_owned(),
+                    shared.to_string_lossy().into_owned(),
+                    false,
+                    local_fd,
+                    seed_store,
+                    true,
+                    1,
+                    2,
+                    false,
+                    0,
+                )
+                .unwrap(),
+            );
+            let sess = seed_state.open_session("vol", false).unwrap();
+            {
+                let mut img = write_unpoison(&sess.img.inner);
+                img.enter_shared_fallback().unwrap();
+            }
+            sess.pwrite(&vec![0x5Au8; block], 0).unwrap();
+            sess.flush().unwrap();
+            {
+                let mut img = write_unpoison(&sess.img.inner);
+                img.exit_shared_fallback().unwrap();
+            }
+        }
+
+        let faulty = Arc::new(FaultyStore {
+            inner: DirectoryShared::open(&shared).unwrap(),
+            fail_open_ro: AtomicBool::new(false),
+            fail_open_rw: AtomicBool::new(false),
+            fail_materialize: AtomicBool::new(false),
+        });
+        let local_fd = crate::io_util::open_path(
+            &local,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let shared_dyn: Arc<dyn SharedStore> = faulty.clone();
+        let state = Arc::new(
+            CubestorState::new(
+                local.to_string_lossy().into_owned(),
+                shared.to_string_lossy().into_owned(),
+                false,
+                local_fd,
+                shared_dyn,
+                true,
+                1,
+                2,
+                false,
+                0,
+            )
+            .unwrap(),
+        );
+        let session = state.open_session("vol", false).unwrap();
+        let mut buf = vec![0u8; block];
+        session.pread(&mut buf, 0).unwrap();
+        assert_eq!(buf, vec![0x5Au8; block]);
+
+        // 1) Inject failure on BOTH rw open and ro reopen during enter_shared_fallback.
+        //    The original read-only shared handle MUST stay intact (never drop to None
+        //    and silently return zeros on subsequent reads).
+        faulty.fail_open_rw.store(true, Ordering::Release);
+        faulty.fail_open_ro.store(true, Ordering::Release);
+        {
+            let mut img = write_unpoison(&session.img.inner);
+            assert!(img.enter_shared_fallback().is_err());
+            assert!(img.shared.is_some());
+            assert!(!img.shared_opened_writable);
+            assert!(!img.shared_fallback);
+        }
+        buf.fill(0);
+        session.pread(&mut buf, 0).unwrap();
+        assert_eq!(
+            buf,
+            vec![0x5Au8; block],
+            "failed enter_shared_fallback must not drop shared handle or serve zeros"
+        );
+        faulty.fail_open_rw.store(false, Ordering::Release);
+        faulty.fail_open_ro.store(false, Ordering::Release);
+
+        // 2) Enter fallback cleanly, then fail ro reopen during exit_shared_fallback:
+        //    exit MUST return Err and keep CUBESTOR_L_F_FALLBACK set on disk and in memory.
+        {
+            let mut img = write_unpoison(&session.img.inner);
+            img.enter_shared_fallback().unwrap();
+            assert!(img.shared_opened_writable);
+            assert!(img.shared_fallback);
+        }
+        faulty.fail_open_ro.store(true, Ordering::Release);
+        {
+            let mut img = write_unpoison(&session.img.inner);
+            assert!(img.exit_shared_fallback().is_err());
+            assert!(
+                img.shared_fallback,
+                "exit_shared_fallback failure must keep FALLBACK set"
+            );
+            assert!(img.shared_opened_writable);
+            let on_disk = read_header(img.local_fd.as_raw_fd()).unwrap();
+            assert_ne!(on_disk.local_flags & CUBESTOR_L_F_FALLBACK, 0);
+        }
+
+        // 3) Clear fault, exit fallback cleanly (releasing O_RDWR), hard-link shared/vol
+        //    to shared/child, then re-enter fallback: MUST auto-materialize via EMLINK
+        //    and keep shared/child untouched.
+        faulty.fail_open_ro.store(false, Ordering::Release);
+        {
+            let mut img = write_unpoison(&session.img.inner);
+            img.exit_shared_fallback().unwrap();
+            assert!(!img.shared_fallback);
+            assert!(!img.shared_opened_writable);
+            let on_disk = read_header(img.local_fd.as_raw_fd()).unwrap();
+            assert_eq!(on_disk.local_flags & CUBESTOR_L_F_FALLBACK, 0);
+        }
+        let child_bytes_before = fs::read(shared.join("vol")).unwrap();
+        let orig_ino = fs::metadata(shared.join("vol")).unwrap().ino();
+        faulty.link_volume("vol", "child").unwrap();
+        assert_eq!(fs::metadata(shared.join("child")).unwrap().ino(), orig_ino);
+        {
+            let mut img = write_unpoison(&session.img.inner);
+            img.enter_shared_fallback().unwrap();
+            assert!(img.shared_fallback);
+            assert!(img.shared_opened_writable);
+        }
+        assert_ne!(
+            fs::metadata(shared.join("vol")).unwrap().ino(),
+            orig_ino,
+            "second fallback after hard-link must materialize shared/vol"
+        );
+        session.pwrite(&vec![0x99u8; block], 0).unwrap();
+        session.flush().unwrap();
+        assert_eq!(
+            fs::read(shared.join("child")).unwrap(),
+            child_bytes_before,
+            "hard-linked child must remain untouched after second fallback write"
+        );
     }
 }

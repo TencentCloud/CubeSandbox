@@ -11336,3 +11336,1578 @@ fn test_concurrent_cross_node_attach_reclaimable_control_burst() {
     srv.shutdown();
     ctl.shutdown();
 }
+
+#[test]
+fn test_shared_fast_clone_sync_offline_live_and_delete() {
+    use cubestor::backend::overlay::format::CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE;
+    use std::os::unix::fs::MetadataExt;
+
+    let env = TestEnv::new("shared-fc-sync");
+    let local = env.local.to_str().unwrap();
+    let shared = env.shared.to_str().unwrap();
+
+    // 1. Create `base`, write baseline blocks, and sync it so it becomes FULL + READONLY + SYNCED.
+    let (rc, _, err) = run_cli(&[
+        "create",
+        "--size",
+        "1M",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "base",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    {
+        let srv = env.start_server(false, false);
+        let mut client = NbdTestClient::connect(&env.listen(), "base", false);
+        assert_eq!(client.pwrite(0, &[0x11u8; 4096], 0), 0);
+        assert_eq!(client.pwrite(4096, &[0x22u8; 4096], 0), 0);
+        assert_eq!(client.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        client.disconnect();
+        srv.shutdown();
+        wait_local_released(&env.local.join("base"));
+    }
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "base",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    let base_shared_ino = fs::metadata(env.shared.join("base")).unwrap().ino();
+    let base_shared_bytes = fs::read(env.shared.join("base")).unwrap();
+
+    // 2. Clone `child_live` with `--shared-fast-clone` -> O(1) hard link in shared + local flag set.
+    let (rc, _, err) = run_cli(&[
+        "clone",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--shared-fast-clone",
+        "base",
+        "child_live",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(
+        fs::metadata(env.shared.join("child_live")).unwrap().ino(),
+        base_shared_ino,
+        "child_live must share inode with base before materialization"
+    );
+    assert_eq!(fs::metadata(env.shared.join("base")).unwrap().nlink(), 2);
+    assert_ne!(
+        image_header(&env.local.join("child_live")).local_incompat_features
+            & CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE,
+        0
+    );
+    let (rc, info_out, err) = run_cli(&["info", "--dir", local, "--name", "child_live"]);
+    assert_eq!(rc, 0, "{err}");
+    assert!(
+        info_out.contains("shared-fast-clone"),
+        "info must report shared-fast-clone flag: {info_out}"
+    );
+
+    // 3. Open `child_live` in live daemon, read baseline, overwrite block 0, then LIVE sync!
+    {
+        let srv = env.start_server(false, false);
+        let mut client = NbdTestClient::connect(&env.listen(), "child_live", false);
+        assert_eq!(client.pread(0, 4096).unwrap(), vec![0x11u8; 4096]);
+        assert_eq!(client.pread(4096, 4096).unwrap(), vec![0x22u8; 4096]);
+        assert_eq!(client.pwrite(0, &[0xAAu8; 4096], 0), 0);
+        assert_eq!(client.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+
+        let (rc, _, err) = run_cli(&[
+            "sync",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--name",
+            "child_live",
+        ]);
+        assert_eq!(rc, 0, "live sync on shared-fast-clone child failed: {err}");
+
+        // Shared file was materialized to a new inode; base untouched!
+        assert_ne!(
+            fs::metadata(env.shared.join("child_live")).unwrap().ino(),
+            base_shared_ino
+        );
+        assert_eq!(
+            fs::metadata(env.shared.join("child_live")).unwrap().nlink(),
+            1
+        );
+        assert_eq!(fs::metadata(env.shared.join("base")).unwrap().nlink(), 1);
+        assert_eq!(
+            fs::read(env.shared.join("base")).unwrap(),
+            base_shared_bytes
+        );
+        assert_eq!(
+            image_header(&env.local.join("child_live")).local_incompat_features
+                & CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE,
+            0,
+            "sync must clear CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE"
+        );
+
+        // Daemon flush after live sync must NOT resurrect CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE.
+        assert_eq!(client.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        client.disconnect();
+        srv.shutdown();
+        wait_local_released(&env.local.join("child_live"));
+    }
+    assert_eq!(
+        image_header(&env.local.join("child_live")).local_incompat_features
+            & CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE,
+        0,
+        "daemon shutdown must not resurrect CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE"
+    );
+
+    // Re-running sync on already-synced child returns already synced (EALREADY).
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "child_live",
+    ]);
+    assert_ne!(rc, 0);
+    assert!(err.contains("already synced"), "{err}");
+
+    // 4. Offline sync after writing to a second shared-fast-clone child.
+    let (rc, _, err) = run_cli(&[
+        "clone",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--shared-fast-clone=true",
+        "base",
+        "child_off",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(
+        fs::metadata(env.shared.join("child_off")).unwrap().ino(),
+        base_shared_ino
+    );
+    {
+        let srv = env.start_server(false, false);
+        let mut client = NbdTestClient::connect(&env.listen(), "child_off", false);
+        assert_eq!(client.pwrite(4096, &[0xBBu8; 4096], 0), 0);
+        assert_eq!(client.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        client.disconnect();
+        srv.shutdown();
+        wait_local_released(&env.local.join("child_off"));
+    }
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "child_off",
+    ]);
+    assert_eq!(rc, 0, "offline sync failed: {err}");
+    assert_ne!(
+        fs::metadata(env.shared.join("child_off")).unwrap().ino(),
+        base_shared_ino
+    );
+    assert_eq!(
+        fs::read(env.shared.join("base")).unwrap(),
+        base_shared_bytes
+    );
+    assert_eq!(
+        image_header(&env.local.join("child_off")).local_incompat_features
+            & CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE,
+        0
+    );
+
+    // Verify synced child_live and child_off read back their distinct writes after fresh prepare.
+    fs::remove_file(env.local.join("child_live")).unwrap();
+    fs::remove_file(env.local.join("child_off")).unwrap();
+    for name in ["child_live", "child_off"] {
+        let (rc, _, err) = run_cli(&[
+            "prepare",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--name",
+            name,
+        ]);
+        assert_eq!(rc, 0, "{err}");
+    }
+    {
+        let srv = env.start_server(false, true);
+        let mut c1 = NbdTestClient::connect(&env.listen(), "child_live", true);
+        assert_eq!(c1.pread(0, 4096).unwrap(), vec![0xAAu8; 4096]);
+        assert_eq!(c1.pread(4096, 4096).unwrap(), vec![0x22u8; 4096]);
+        c1.disconnect();
+        let mut c2 = NbdTestClient::connect(&env.listen(), "child_off", true);
+        assert_eq!(c2.pread(0, 4096).unwrap(), vec![0x11u8; 4096]);
+        assert_eq!(c2.pread(4096, 4096).unwrap(), vec![0xBBu8; 4096]);
+        c2.disconnect();
+        let mut cb = NbdTestClient::connect(&env.listen(), "base", true);
+        assert_eq!(cb.pread(0, 4096).unwrap(), vec![0x11u8; 4096]);
+        assert_eq!(cb.pread(4096, 4096).unwrap(), vec![0x22u8; 4096]);
+        cb.disconnect();
+        srv.shutdown();
+    }
+
+    // 5. Deleting an unmaterialized hard-linked clone must succeed without hitting EMLINK.
+    let (rc, _, err) = run_cli(&[
+        "clone",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--shared-fast-clone",
+        "base",
+        "child_del",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(fs::metadata(env.shared.join("base")).unwrap().nlink(), 2);
+    let (rc, _, err) = run_cli(&[
+        "delete",
+        "--local-dir",
+        local,
+        "--dir",
+        shared,
+        "--name",
+        "child_del",
+    ]);
+    assert_eq!(rc, 0, "delete unmaterialized fast-clone failed: {err}");
+    assert!(!env.shared.join("child_del").exists());
+    assert!(!env.local.join("child_del").exists());
+    assert_eq!(fs::metadata(env.shared.join("base")).unwrap().nlink(), 1);
+}
+
+#[test]
+fn test_shared_fast_clone_fallback_resize_check_fix_and_cross_node_prepare() {
+    use cubestor::backend::overlay::format::CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE;
+    use std::os::unix::fs::MetadataExt;
+
+    let env = TestEnv::new("shared-fc-edges");
+    let shm = PathBuf::from(format!(
+        "/dev/shm/cubestor-shared-fc-edges-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&shm);
+    fs::create_dir_all(&shm).unwrap();
+    struct ShmGuard(PathBuf);
+    impl Drop for ShmGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _shm_guard = ShmGuard(shm.clone());
+    let local = env.local.to_str().unwrap();
+    let shared = shm.to_str().unwrap();
+    assert_ne!(
+        fs::metadata(local).unwrap().dev(),
+        fs::metadata(shared).unwrap().dev(),
+        "fallback test needs local and shared on different filesystems"
+    );
+
+    // Seed an immutable synced FULL baseline `base`.
+    let (rc, _, err) = run_cli(&[
+        "create",
+        "--size",
+        "1M",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "base",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    {
+        let backend = OverlayBackend::open(&env.local, &shm, false).expect("open base overlay");
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: env.listen().parse().unwrap(),
+                threads: Some(2),
+                conn_batch: 1,
+                readonly: false,
+                max_io_size: None,
+            },
+            Arc::new(backend),
+        )
+        .expect("start base server");
+        let mut client = NbdTestClient::connect(&env.listen(), "base", false);
+        assert_eq!(client.pwrite(0, &[0x44u8; 4096], 0), 0);
+        assert_eq!(client.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        client.disconnect();
+        srv.shutdown();
+        wait_local_released(&env.local.join("base"));
+    }
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "base",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    let base_ino = fs::metadata(shm.join("base")).unwrap().ino();
+    let base_bytes = fs::read(shm.join("base")).unwrap();
+
+    // 1. shared-fallback auto-materializes before writing shared and leaves base untouched.
+    let (rc, _, err) = run_cli(&[
+        "clone",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--shared-fast-clone",
+        "base",
+        "fb_child",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(fs::metadata(shm.join("fb_child")).unwrap().ino(), base_ino);
+    {
+        let backend =
+            OverlayBackend::open_with_fallback(&env.local, &shm, false, u64::MAX / 4, 0, false)
+                .expect("open fallback overlay");
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: env.listen().parse().unwrap(),
+                threads: Some(2),
+                conn_batch: 1,
+                readonly: false,
+                max_io_size: None,
+            },
+            Arc::new(backend),
+        )
+        .expect("start fallback server");
+        let mut client = NbdTestClient::connect(&env.listen(), "fb_child", false);
+        // Reads succeed before fallback triggers.
+        assert_eq!(client.pread(0, 4096).unwrap(), vec![0x44u8; 4096]);
+        // First write enters shared-fallback -> auto-materializes shared/fb_child!
+        assert_eq!(client.pwrite(0, &[0x55u8; 4096], 0), 0);
+        assert_eq!(client.pwrite(8192, &[0x66u8; 4096], 0), 0);
+        assert_eq!(client.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        assert_eq!(client.pread(0, 4096).unwrap(), vec![0x55u8; 4096]);
+        assert_eq!(client.pread(8192, 4096).unwrap(), vec![0x66u8; 4096]);
+        client.disconnect();
+        srv.shutdown();
+        wait_local_released(&env.local.join("fb_child"));
+    }
+    assert_ne!(
+        fs::metadata(shm.join("fb_child")).unwrap().ino(),
+        base_ino,
+        "shared-fallback must materialize fb_child before writing"
+    );
+    assert_eq!(fs::read(shm.join("base")).unwrap(), base_bytes);
+    assert_eq!(
+        image_header(&env.local.join("fb_child")).local_incompat_features
+            & CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE,
+        0
+    );
+
+    // 2. resize auto-materializes before growing shared and keeps base original size/bytes.
+    let (rc, _, err) = run_cli(&[
+        "clone",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--shared-fast-clone",
+        "base",
+        "rz_child",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(fs::metadata(shm.join("rz_child")).unwrap().ino(), base_ino);
+    let (rc, _, err) = run_cli(&[
+        "resize",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "rz_child",
+        "--size",
+        "2M",
+    ]);
+    assert_eq!(rc, 0, "resize on shared-fast-clone child failed: {err}");
+    assert_ne!(
+        fs::metadata(shm.join("rz_child")).unwrap().ino(),
+        base_ino,
+        "resize must materialize shared file"
+    );
+    assert_eq!(
+        image_header(&shm.join("rz_child")).virtual_size,
+        2 * 1024 * 1024
+    );
+    assert_eq!(image_header(&shm.join("base")).virtual_size, 1024 * 1024);
+    assert_eq!(fs::read(shm.join("base")).unwrap(), base_bytes);
+    assert_eq!(
+        image_header(&env.local.join("rz_child")).local_incompat_features
+            & CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE,
+        0
+    );
+
+    // 3. check --fix auto-materializes hard-linked shared volume and keeps base untouched.
+    let (rc, _, err) = run_cli(&[
+        "clone",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--shared-fast-clone",
+        "base",
+        "ck_child",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(fs::metadata(shm.join("ck_child")).unwrap().ino(), base_ino);
+    // `check --fix` on a busy live volume MUST fail with VolumeBusy BEFORE
+    // materializing the shared hard link or clearing 0x2.
+    {
+        let backend = OverlayBackend::open(&env.local, &shm, false).expect("open busy check");
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: env.listen().parse().unwrap(),
+                threads: Some(2),
+                conn_batch: 1,
+                readonly: false,
+                max_io_size: None,
+            },
+            Arc::new(backend),
+        )
+        .expect("start busy check server");
+        let client = NbdTestClient::connect(&env.listen(), "ck_child", false);
+        let (rc, _, err) = run_cli(&[
+            "check",
+            "--fix",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--name",
+            "ck_child",
+        ]);
+        assert_ne!(rc, 0, "check --fix on busy volume must fail");
+        assert!(err.contains("in use"), "expected busy error, got: {err}");
+        assert_eq!(
+            fs::metadata(shm.join("ck_child")).unwrap().ino(),
+            base_ino,
+            "rejected busy check --fix must not break shared hard link"
+        );
+        assert_ne!(
+            image_header(&env.local.join("ck_child")).local_incompat_features
+                & CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE,
+            0
+        );
+        client.disconnect();
+        srv.shutdown();
+        wait_local_released(&env.local.join("ck_child"));
+    }
+    let (rc, out, err) = run_cli(&[
+        "check",
+        "--fix",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "ck_child",
+    ]);
+    assert_eq!(rc, 0, "check --fix failed: out={out} err={err}");
+    assert_ne!(
+        fs::metadata(shm.join("ck_child")).unwrap().ino(),
+        base_ino,
+        "check --fix must materialize hard-linked shared file"
+    );
+    assert_eq!(fs::read(shm.join("base")).unwrap(), base_bytes);
+    assert_eq!(
+        image_header(&env.local.join("ck_child")).local_incompat_features
+            & CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE,
+        0
+    );
+
+    // 4. Shared-only `--shared-fast-clone` + cross-node `prepare`:
+    // Node 2 has no local `base`, clones shared-only, prepares locally (no local
+    // CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE flag!), writes, and syncs -> EMLINK guard
+    // triggers automatic materialization!
+    let local2 = env.root.join("local2");
+    fs::create_dir_all(&local2).unwrap();
+    let local2_str = local2.to_str().unwrap();
+    let (rc, _, err) = run_cli(&[
+        "clone",
+        "--local-dir",
+        local2_str,
+        "--shared-dir",
+        shared,
+        "--shared-fast-clone",
+        "base",
+        "remote_child",
+    ]);
+    assert_eq!(rc, 0, "shared-only fast clone failed: {err}");
+    assert!(!local2.join("remote_child").exists());
+    assert_eq!(
+        fs::metadata(shm.join("remote_child")).unwrap().ino(),
+        base_ino,
+        "shared-only fast clone must hard-link base"
+    );
+    let (rc, _, err) = run_cli(&[
+        "prepare",
+        "--local-dir",
+        local2_str,
+        "--shared-dir",
+        shared,
+        "--name",
+        "remote_child",
+    ]);
+    assert_eq!(rc, 0, "prepare on node2 failed: {err}");
+    // Directory `prepare` sees `st_nlink > 1` on shared/remote_child and stamps
+    // `CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE` on the local header immediately,
+    // protecting local downgrades and avoiding an extra EMLINK round-trip.
+    assert_ne!(
+        image_header(&local2.join("remote_child")).local_incompat_features
+            & CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE,
+        0
+    );
+    {
+        let backend = OverlayBackend::open(&local2, &shm, false).expect("open node2");
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: env.listen().parse().unwrap(),
+                threads: Some(2),
+                conn_batch: 1,
+                readonly: false,
+                max_io_size: None,
+            },
+            Arc::new(backend),
+        )
+        .expect("start node2 server");
+        let mut client = NbdTestClient::connect(&env.listen(), "remote_child", false);
+        assert_eq!(client.pread(0, 4096).unwrap(), vec![0x44u8; 4096]);
+        assert_eq!(client.pwrite(0, &[0x77u8; 4096], 0), 0);
+        assert_eq!(client.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        client.disconnect();
+        srv.shutdown();
+        wait_local_released(&local2.join("remote_child"));
+    }
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local2_str,
+        "--shared-dir",
+        shared,
+        "--name",
+        "remote_child",
+    ]);
+    assert_eq!(
+        rc, 0,
+        "cross-node sync on prepared hard-linked child failed: {err}"
+    );
+    assert_eq!(
+        image_header(&local2.join("remote_child")).local_incompat_features
+            & CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE,
+        0,
+        "sync must clear 0x2 after materializing prepared child"
+    );
+    assert_ne!(
+        fs::metadata(shm.join("remote_child")).unwrap().ino(),
+        base_ino
+    );
+    assert_eq!(fs::read(shm.join("base")).unwrap(), base_bytes);
+}
+
+#[test]
+fn test_shared_fast_clone_through_so_and_grpc_plugins() {
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::OnceLock;
+
+    static SO_PATH: OnceLock<PathBuf> = OnceLock::new();
+    let so_path = SO_PATH.get_or_init(|| {
+        let manifest =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins/shared-fs-so/Cargo.toml");
+        let target_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+        let status = std::process::Command::new("cargo")
+            .arg("build")
+            .arg("--manifest-path")
+            .arg(&manifest)
+            .arg("--target-dir")
+            .arg(&target_dir)
+            .status()
+            .expect("build shared-fs-so plugin");
+        assert!(status.success(), "shared-fs-so build failed");
+        target_dir.join("debug/libcubestor_shared_fs_so.so")
+    });
+
+    for mode in ["so", "grpc"] {
+        let env = TestEnv::new(&format!("shared-fc-{mode}"));
+        let conf_path = env.root.join("cubestord.conf");
+        let backend_lines = match mode {
+            "so" => format!(
+                "local-dir = {}\nshared-plugin-so = {}\nshared-plugin-so-config = {}\n",
+                env.local.display(),
+                so_path.display(),
+                env.shared.display(),
+            ),
+            "grpc" => format!(
+                "local-dir = {}\nshared-plugin-grpc = {}\n",
+                env.local.display(),
+                cubestor_shared_fs_grpc::spawn(&env.shared).unwrap(),
+            ),
+            _ => unreachable!(),
+        };
+        fs::write(
+            &conf_path,
+            format!("[backend]\ntype = overlay\n{backend_lines}"),
+        )
+        .unwrap();
+        let conf = conf_path.to_str().unwrap();
+
+        // Create and sync baseline `base`.
+        cache_cli_ok(conf, &["create", "--size", "1M", "--name", "base"]);
+        cache_cli_ok(conf, &["sync", "--name", "base"]);
+        let base_ino = fs::metadata(env.shared.join("base")).unwrap().ino();
+        let base_bytes = fs::read(env.shared.join("base")).unwrap();
+
+        // Default is `shared-fast-clone = true` (no config key or CLI flag needed!).
+        cache_cli_ok(conf, &["clone", "base", "child"]);
+        assert_eq!(
+            fs::metadata(env.shared.join("child")).unwrap().ino(),
+            base_ino,
+            "{mode}: default clone must hard-link base"
+        );
+        assert_eq!(fs::metadata(env.shared.join("base")).unwrap().nlink(), 2);
+
+        // Explicit `--shared-fast-clone=false` forces an independent shared copy.
+        cache_cli_ok(
+            conf,
+            &["clone", "--shared-fast-clone=false", "base", "child_full"],
+        );
+        assert_ne!(
+            fs::metadata(env.shared.join("child_full")).unwrap().ino(),
+            base_ino,
+            "{mode}: --shared-fast-clone=false must allocate distinct inode"
+        );
+        assert_eq!(
+            fs::metadata(env.shared.join("child_full")).unwrap().nlink(),
+            1
+        );
+        cache_cli_ok(conf, &["delete", "--name", "child_full"]);
+
+        // Sync child -> materializes via plugin/gRPC and leaves base untouched.
+        cache_cli_ok(conf, &["sync", "--name", "child"]);
+        assert_ne!(
+            fs::metadata(env.shared.join("child")).unwrap().ino(),
+            base_ino,
+            "{mode}: sync must materialize child"
+        );
+        assert_eq!(fs::metadata(env.shared.join("base")).unwrap().nlink(), 1);
+        assert_eq!(fs::read(env.shared.join("base")).unwrap(), base_bytes);
+
+        // Resize hard-linked clone through plugin/gRPC -> materializes cleanly.
+        cache_cli_ok(conf, &["clone", "base", "child_rz"]);
+        assert_eq!(
+            fs::metadata(env.shared.join("child_rz")).unwrap().ino(),
+            base_ino
+        );
+        cache_cli_ok(conf, &["resize", "--name", "child_rz", "--size", "2M"]);
+        assert_ne!(
+            fs::metadata(env.shared.join("child_rz")).unwrap().ino(),
+            base_ino,
+            "{mode}: resize must materialize child_rz"
+        );
+        assert_eq!(
+            image_header(&env.shared.join("base")).virtual_size,
+            1024 * 1024
+        );
+
+        // Check --fix on hard-linked clone through plugin/gRPC -> materializes cleanly.
+        cache_cli_ok(conf, &["clone", "base", "child_ck"]);
+        assert_eq!(
+            fs::metadata(env.shared.join("child_ck")).unwrap().ino(),
+            base_ino
+        );
+        cache_cli_ok(conf, &["check", "--fix", "--name", "child_ck"]);
+        assert_ne!(
+            fs::metadata(env.shared.join("child_ck")).unwrap().ino(),
+            base_ino,
+            "{mode}: check --fix must materialize child_ck"
+        );
+        assert_eq!(fs::read(env.shared.join("base")).unwrap(), base_bytes);
+
+        // Shared-only delete on hard-linked clone through plugin/gRPC succeeds without EMLINK.
+        cache_cli_ok(conf, &["clone", "base", "child_del"]);
+        assert_eq!(
+            fs::metadata(env.shared.join("child_del")).unwrap().ino(),
+            base_ino
+        );
+        fs::remove_file(env.local.join("child_del")).unwrap();
+        cache_cli_ok(conf, &["delete", "--name", "child_del"]);
+        assert!(!env.shared.join("child_del").exists());
+        assert_eq!(fs::metadata(env.shared.join("base")).unwrap().nlink(), 1);
+    }
+}
+
+#[test]
+fn test_grpc_server_without_fast_clone_capability_degrades_cleanly_and_drains_existing_links() {
+    use cubestor::backend::overlay::format::CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE;
+    use std::os::unix::fs::MetadataExt;
+
+    let env = TestEnv::new("shared-fc-grpc-nocap");
+    // Phase 1: server with fast-clone enabled creates baseline + one hard-linked clone.
+    let endpoint_on = cubestor_shared_fs_grpc::spawn_with_options(&env.shared, true).unwrap();
+    let conf_on_path = env.root.join("cubestord-on.conf");
+    fs::write(
+        &conf_on_path,
+        format!(
+            "[backend]\ntype = overlay\nlocal-dir = {}\nshared-plugin-grpc = {endpoint_on}\n",
+            env.local.display(),
+        ),
+    )
+    .unwrap();
+    let conf_on = conf_on_path.to_str().unwrap();
+
+    cache_cli_ok(conf_on, &["create", "--size", "1M", "--name", "base"]);
+    cache_cli_ok(conf_on, &["sync", "--name", "base"]);
+    let base_ino = fs::metadata(env.shared.join("base")).unwrap().ino();
+    let base_bytes = fs::read(env.shared.join("base")).unwrap();
+
+    cache_cli_ok(conf_on, &["clone", "base", "prelinked"]);
+    assert_eq!(
+        fs::metadata(env.shared.join("prelinked")).unwrap().ino(),
+        base_ino
+    );
+
+    // Phase 2: server restarted with `--fast-clone=false` (omits CAP_FAST_CLONE).
+    let endpoint_off = cubestor_shared_fs_grpc::spawn_with_options(&env.shared, false).unwrap();
+    let conf_off_path = env.root.join("cubestord-off.conf");
+    fs::write(
+        &conf_off_path,
+        format!(
+            "[backend]\ntype = overlay\nlocal-dir = {}\nshared-plugin-grpc = {endpoint_off}\n",
+            env.local.display(),
+        ),
+    )
+    .unwrap();
+    let conf_off = conf_off_path.to_str().unwrap();
+
+    // New clone degrades transparently to regular copy without sending LinkVolume.
+    cache_cli_ok(conf_off, &["clone", "base", "regular_child"]);
+    assert_ne!(
+        fs::metadata(env.shared.join("regular_child"))
+            .unwrap()
+            .ino(),
+        base_ino,
+        "server without CAP_FAST_CLONE must fall back to regular clone"
+    );
+    assert_eq!(
+        fs::metadata(env.shared.join("regular_child"))
+            .unwrap()
+            .nlink(),
+        1
+    );
+    assert_eq!(
+        image_header(&env.local.join("regular_child")).local_incompat_features
+            & CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE,
+        0
+    );
+
+    // Pre-existing hard-linked clone still materializes cleanly on sync!
+    cache_cli_ok(conf_off, &["sync", "--name", "prelinked"]);
+    assert_ne!(
+        fs::metadata(env.shared.join("prelinked")).unwrap().ino(),
+        base_ino,
+        "pre-existing hard-linked volume must still materialize after fast-clone is disabled"
+    );
+    assert_eq!(fs::metadata(env.shared.join("base")).unwrap().nlink(), 1);
+    assert_eq!(fs::read(env.shared.join("base")).unwrap(), base_bytes);
+}
+
+#[test]
+fn test_shared_fast_clone_unsynced_multilevel_chain_and_create_parent() {
+    use cubestor::backend::overlay::format::CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE;
+    use std::os::unix::fs::MetadataExt;
+
+    let env = TestEnv::new("shared-fc-chain");
+    let shm = PathBuf::from(format!(
+        "/dev/shm/cubestor-shared-fc-chain-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&shm);
+    fs::create_dir_all(&shm).unwrap();
+    struct ShmGuard(PathBuf);
+    impl Drop for ShmGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _shm_guard = ShmGuard(shm.clone());
+    let local = env.local.to_str().unwrap();
+    let shared = shm.to_str().unwrap();
+
+    // 1. Seed synced `base` (block 0 = 0x11).
+    let (rc, _, err) = run_cli(&[
+        "create",
+        "--size",
+        "1M",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "base",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    {
+        let backend = OverlayBackend::open(&env.local, &shm, false).unwrap();
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: env.listen().parse().unwrap(),
+                threads: Some(2),
+                conn_batch: 1,
+                readonly: false,
+                max_io_size: None,
+            },
+            Arc::new(backend),
+        )
+        .unwrap();
+        let mut client = NbdTestClient::connect(&env.listen(), "base", false);
+        assert_eq!(client.pwrite(0, &[0x11u8; 4096], 0), 0);
+        assert_eq!(client.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        client.disconnect();
+        srv.shutdown();
+        wait_local_released(&env.local.join("base"));
+    }
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "base",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    let base_ino = fs::metadata(shm.join("base")).unwrap().ino();
+    let base_bytes = fs::read(shm.join("base")).unwrap();
+
+    // 2. Multi-level chain: base -> vol1 (live, unsynced) -> snap1 (live, unsynced) -> snap2.
+    // All four share inode `base_ino` with O(1) hard links!
+    let (rc, _, err) = run_cli(&[
+        "clone",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "base",
+        "vol1",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(fs::metadata(shm.join("vol1")).unwrap().ino(), base_ino);
+    assert_ne!(
+        image_header(&env.local.join("vol1")).local_incompat_features
+            & CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE,
+        0
+    );
+
+    // Keep vol1 LIVE and UNSYNCED while writing block 1 = 0x22, then clone vol1 -> snap1!
+    {
+        let backend = OverlayBackend::open(&env.local, &shm, false).unwrap();
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: env.listen().parse().unwrap(),
+                threads: Some(2),
+                conn_batch: 1,
+                readonly: false,
+                max_io_size: None,
+            },
+            Arc::new(backend),
+        )
+        .unwrap();
+        let mut c1 = NbdTestClient::connect(&env.listen(), "vol1", false);
+        assert_eq!(c1.pwrite(4096, &[0x22u8; 4096], 0), 0);
+        assert_eq!(c1.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+
+        let (rc, _, err) = run_cli(&[
+            "clone",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "vol1",
+            "snap1",
+        ]);
+        assert_eq!(rc, 0, "live clone from unsynced vol1 failed: {err}");
+        assert_eq!(
+            fs::metadata(shm.join("snap1")).unwrap().ino(),
+            base_ino,
+            "snap1 must hard-link the same shared inode as vol1/base"
+        );
+        assert_eq!(fs::metadata(shm.join("base")).unwrap().nlink(), 3);
+        assert_ne!(
+            image_header(&env.local.join("snap1")).local_incompat_features
+                & CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE,
+            0
+        );
+
+        // Attach snap1 too, verify vol1's write is visible, write block 2 = 0x33, then clone snap1 -> snap2!
+        let mut c2 = NbdTestClient::connect(&env.listen(), "snap1", false);
+        assert_eq!(c2.pread(0, 4096).unwrap(), vec![0x11u8; 4096]);
+        assert_eq!(c2.pread(4096, 4096).unwrap(), vec![0x22u8; 4096]);
+        assert_eq!(c2.pwrite(8192, &[0x33u8; 4096], 0), 0);
+        assert_eq!(c2.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+
+        let (rc, _, err) = run_cli(&[
+            "clone",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "snap1",
+            "snap2",
+        ]);
+        assert_eq!(rc, 0, "live clone from unsynced snap1 failed: {err}");
+        assert_eq!(fs::metadata(shm.join("snap2")).unwrap().ino(), base_ino);
+        assert_eq!(fs::metadata(shm.join("base")).unwrap().nlink(), 4);
+
+        // Live sync vol1 while snap1 & snap2 remain hard-linked on base_ino!
+        let (rc, _, err) = run_cli(&[
+            "sync",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--name",
+            "vol1",
+        ]);
+        assert_eq!(rc, 0, "live sync vol1 failed: {err}");
+        assert_ne!(fs::metadata(shm.join("vol1")).unwrap().ino(), base_ino);
+        assert_eq!(fs::metadata(shm.join("base")).unwrap().nlink(), 3);
+        assert_eq!(
+            image_header(&env.local.join("vol1")).local_incompat_features
+                & CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE,
+            0
+        );
+
+        c2.disconnect();
+        c1.disconnect();
+        srv.shutdown();
+        wait_local_released(&env.local.join("snap1"));
+    }
+
+    // 3. snap1 enters shared-fallback -> persists FALLBACK first, materializes, clears 0x2.
+    // While snap1 is in FALLBACK, cloning snap1 -> fb_snap MUST fall back to regular copy!
+    {
+        let backend =
+            OverlayBackend::open_with_fallback(&env.local, &shm, false, u64::MAX / 4, 0, false)
+                .unwrap();
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: env.listen().parse().unwrap(),
+                threads: Some(2),
+                conn_batch: 1,
+                readonly: false,
+                max_io_size: None,
+            },
+            Arc::new(backend),
+        )
+        .unwrap();
+        let mut c = NbdTestClient::connect(&env.listen(), "snap1", false);
+        assert_eq!(c.pwrite(12288, &[0x44u8; 4096], 0), 0);
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        assert_ne!(fs::metadata(shm.join("snap1")).unwrap().ino(), base_ino);
+        assert_eq!(fs::metadata(shm.join("base")).unwrap().nlink(), 2);
+        assert_eq!(
+            image_header(&env.local.join("snap1")).local_incompat_features
+                & CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE,
+            0
+        );
+
+        let snap1_ino = fs::metadata(shm.join("snap1")).unwrap().ino();
+        let (rc, _, err) = run_cli(&[
+            "clone",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "snap1",
+            "fb_snap",
+        ]);
+        assert_eq!(rc, 0, "clone from FALLBACK snap1 failed: {err}");
+        assert_ne!(
+            fs::metadata(shm.join("fb_snap")).unwrap().ino(),
+            snap1_ino,
+            "clone from FALLBACK volume must fall back to regular copy"
+        );
+        assert_eq!(
+            image_header(&env.local.join("fb_snap")).local_incompat_features
+                & CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE,
+            0
+        );
+
+        c.disconnect();
+        srv.shutdown();
+        wait_local_released(&env.local.join("snap1"));
+    }
+
+    // 4. snap2 resizes to 2M + syncs -> materializes cleanly, base untouched!
+    let (rc, _, err) = run_cli(&[
+        "resize",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "snap2",
+        "--size",
+        "2M",
+    ]);
+    assert_eq!(rc, 0, "resize snap2 failed: {err}");
+    assert_ne!(fs::metadata(shm.join("snap2")).unwrap().ino(), base_ino);
+    assert_eq!(fs::metadata(shm.join("base")).unwrap().nlink(), 1);
+    assert_eq!(fs::read(shm.join("base")).unwrap(), base_bytes);
+    assert_eq!(
+        image_header(&env.local.join("snap2")).local_incompat_features
+            & CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE,
+        0
+    );
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "snap2",
+    ]);
+    assert_eq!(rc, 0, "sync snap2 failed: {err}");
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "snap1",
+    ]);
+    assert_eq!(rc, 0, "sync snap1 failed: {err}");
+
+    // Verify all 4 volumes read back exact isolated data after fresh prepare.
+    for name in ["vol1", "snap1", "snap2"] {
+        fs::remove_file(env.local.join(name)).unwrap();
+        let (rc, _, err) = run_cli(&[
+            "prepare",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--name",
+            name,
+        ]);
+        assert_eq!(rc, 0, "prepare {name}: {err}");
+    }
+    {
+        let backend = OverlayBackend::open(&env.local, &shm, false).unwrap();
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: env.listen().parse().unwrap(),
+                threads: Some(2),
+                conn_batch: 1,
+                readonly: true,
+                max_io_size: None,
+            },
+            Arc::new(backend),
+        )
+        .unwrap();
+        let mut cb = NbdTestClient::connect(&env.listen(), "base", true);
+        assert_eq!(cb.pread(0, 4096).unwrap(), vec![0x11u8; 4096]);
+        assert_eq!(cb.pread(4096, 4096).unwrap(), vec![0u8; 4096]);
+        cb.disconnect();
+        let mut c1 = NbdTestClient::connect(&env.listen(), "vol1", true);
+        assert_eq!(c1.pread(0, 4096).unwrap(), vec![0x11u8; 4096]);
+        assert_eq!(c1.pread(4096, 4096).unwrap(), vec![0x22u8; 4096]);
+        assert_eq!(c1.pread(8192, 4096).unwrap(), vec![0u8; 4096]);
+        c1.disconnect();
+        let mut cs1 = NbdTestClient::connect(&env.listen(), "snap1", true);
+        assert_eq!(cs1.pread(0, 4096).unwrap(), vec![0x11u8; 4096]);
+        assert_eq!(cs1.pread(4096, 4096).unwrap(), vec![0x22u8; 4096]);
+        assert_eq!(cs1.pread(8192, 4096).unwrap(), vec![0x33u8; 4096]);
+        assert_eq!(cs1.pread(12288, 4096).unwrap(), vec![0x44u8; 4096]);
+        cs1.disconnect();
+        let mut cs2 = NbdTestClient::connect(&env.listen(), "snap2", true);
+        assert_eq!(cs2.pread(0, 4096).unwrap(), vec![0x11u8; 4096]);
+        assert_eq!(cs2.pread(4096, 4096).unwrap(), vec![0x22u8; 4096]);
+        assert_eq!(cs2.pread(8192, 4096).unwrap(), vec![0x33u8; 4096]);
+        assert_eq!(cs2.pread(12288, 4096).unwrap(), vec![0u8; 4096]);
+        cs2.disconnect();
+        srv.shutdown();
+    }
+
+    // 5. Fresh `create`d UNSYNCED parent (shared NOT FULL, local has NO 0x2) -> clone O(1) hard link!
+    let (rc, _, err) = run_cli(&[
+        "create",
+        "--size",
+        "1M",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "raw_vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    {
+        let backend = OverlayBackend::open(&env.local, &shm, false).unwrap();
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: env.listen().parse().unwrap(),
+                threads: Some(2),
+                conn_batch: 1,
+                readonly: false,
+                max_io_size: None,
+            },
+            Arc::new(backend),
+        )
+        .unwrap();
+        let mut c = NbdTestClient::connect(&env.listen(), "raw_vol", false);
+        assert_eq!(c.pwrite(0, &[0xAAu8; 4096], 0), 0);
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        c.disconnect();
+        srv.shutdown();
+        wait_local_released(&env.local.join("raw_vol"));
+    }
+    let raw_ino = fs::metadata(shm.join("raw_vol")).unwrap().ino();
+    let (rc, _, err) = run_cli(&[
+        "clone",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "raw_vol",
+        "raw_snap",
+    ]);
+    assert_eq!(rc, 0, "clone unsynced raw_vol failed: {err}");
+    assert_eq!(fs::metadata(shm.join("raw_snap")).unwrap().ino(), raw_ino);
+    assert_ne!(
+        image_header(&env.local.join("raw_snap")).local_incompat_features
+            & CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE,
+        0
+    );
+    // Write distinct block 1 to each, then sync raw_vol (symmetric EMLINK materialize!) and raw_snap.
+    {
+        let backend = OverlayBackend::open(&env.local, &shm, false).unwrap();
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: env.listen().parse().unwrap(),
+                threads: Some(2),
+                conn_batch: 1,
+                readonly: false,
+                max_io_size: None,
+            },
+            Arc::new(backend),
+        )
+        .unwrap();
+        let mut c1 = NbdTestClient::connect(&env.listen(), "raw_vol", false);
+        assert_eq!(c1.pwrite(4096, &[0xBBu8; 4096], 0), 0);
+        assert_eq!(c1.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        c1.disconnect();
+        let mut c2 = NbdTestClient::connect(&env.listen(), "raw_snap", false);
+        assert_eq!(c2.pwrite(4096, &[0xCCu8; 4096], 0), 0);
+        assert_eq!(c2.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        c2.disconnect();
+        srv.shutdown();
+        wait_local_released(&env.local.join("raw_vol"));
+        wait_local_released(&env.local.join("raw_snap"));
+    }
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "raw_vol",
+    ]);
+    assert_eq!(rc, 0, "sync raw_vol via EMLINK failed: {err}");
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "raw_snap",
+    ]);
+    assert_eq!(rc, 0, "sync raw_snap failed: {err}");
+    assert_ne!(
+        fs::metadata(shm.join("raw_vol")).unwrap().ino(),
+        fs::metadata(shm.join("raw_snap")).unwrap().ino()
+    );
+    for (name, expected_b1) in [("raw_vol", 0xBBu8), ("raw_snap", 0xCCu8)] {
+        fs::remove_file(env.local.join(name)).unwrap();
+        let (rc, _, err) = run_cli(&[
+            "prepare",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--name",
+            name,
+        ]);
+        assert_eq!(rc, 0, "{err}");
+        let backend = OverlayBackend::open(&env.local, &shm, false).unwrap();
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: env.listen().parse().unwrap(),
+                threads: Some(2),
+                conn_batch: 1,
+                readonly: true,
+                max_io_size: None,
+            },
+            Arc::new(backend),
+        )
+        .unwrap();
+        let mut c = NbdTestClient::connect(&env.listen(), name, true);
+        assert_eq!(c.pread(0, 4096).unwrap(), vec![0xAAu8; 4096]);
+        assert_eq!(c.pread(4096, 4096).unwrap(), vec![expected_b1; 4096]);
+        c.disconnect();
+        srv.shutdown();
+    }
+}
+
+#[test]
+fn test_shared_fast_clone_incompat_crash_recovery_and_no_leak_on_regular_clone() {
+    use cubestor::backend::overlay::format::{
+        CUBESTOR_L_INCOMPAT_BLOCK_REMAP, CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE,
+    };
+    use std::os::unix::fs::MetadataExt;
+
+    let env = TestEnv::new("shared-fc-incompat");
+    let local = env.local.to_str().unwrap();
+    let shared = env.shared.to_str().unwrap();
+
+    // Seed synced base and prepare a local-block-remap local copy of base so
+    // cloned children carry BOTH `BLOCK_REMAP` (0x1) and `SHARED_FAST_CLONE` (0x2).
+    let (rc, _, err) = run_cli(&[
+        "create",
+        "--size",
+        "1M",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "base",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "base",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    fs::remove_file(env.local.join("base")).unwrap();
+    let (rc, _, err) = run_cli(&[
+        "prepare",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--local-block-remap=true",
+        "--name",
+        "base",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    let base_ino = fs::metadata(env.shared.join("base")).unwrap().ino();
+
+    // Clone base -> vol1 (fast-clone): local/vol1 carries BLOCK_REMAP | SHARED_FAST_CLONE.
+    let (rc, _, err) = run_cli(&[
+        "clone",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "base",
+        "vol1",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(
+        fs::metadata(env.shared.join("vol1")).unwrap().ino(),
+        base_ino
+    );
+    assert_eq!(
+        image_header(&env.local.join("vol1")).local_incompat_features,
+        CUBESTOR_L_INCOMPAT_BLOCK_REMAP | CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE
+    );
+
+    // Case 1: Regular clones from vol1 (--shared-fast-clone=false and template override)
+    // must NOT inherit SHARED_FAST_CLONE (0x2) while preserving BLOCK_REMAP (0x1).
+    let (rc, _, err) = run_cli(&[
+        "clone",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--shared-fast-clone=false",
+        "vol1",
+        "reg_child",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert_ne!(
+        fs::metadata(env.shared.join("reg_child")).unwrap().ino(),
+        base_ino
+    );
+    assert_eq!(
+        image_header(&env.local.join("reg_child")).local_incompat_features,
+        CUBESTOR_L_INCOMPAT_BLOCK_REMAP,
+        "regular clone must preserve BLOCK_REMAP and clear SHARED_FAST_CLONE"
+    );
+
+    let (rc, _, err) = run_cli(&[
+        "clone",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--local-cache-policy=writeback",
+        "vol1",
+        "patched_child",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert_ne!(
+        fs::metadata(env.shared.join("patched_child"))
+            .unwrap()
+            .ino(),
+        base_ino
+    );
+    assert_eq!(
+        image_header(&env.local.join("patched_child")).local_incompat_features,
+        CUBESTOR_L_INCOMPAT_BLOCK_REMAP,
+        "template-patched clone must preserve BLOCK_REMAP and clear SHARED_FAST_CLONE"
+    );
+
+    // Case 2: Sync crash at `sync-after-shared-header` must NOT clear SHARED_FAST_CLONE
+    // before the atomic final local header write!
+    {
+        let srv = env.start_server(false, false);
+        let mut c = NbdTestClient::connect(&env.listen(), "vol1", false);
+        assert_eq!(c.pwrite(0, &[0x99u8; 4096], 0), 0);
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        c.disconnect();
+        srv.shutdown();
+        wait_local_released(&env.local.join("vol1"));
+    }
+    let crashed = Command::new(cli_bin())
+        .env("CUBESTOR_CRASH_AT", "sync-after-shared-header")
+        .args([
+            "sync",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--name",
+            "vol1",
+        ])
+        .output()
+        .expect("spawn crashed sync");
+    assert_eq!(crashed.status.code(), Some(99));
+    // Still unsynced -> 0x2 MUST still be present!
+    assert_eq!(
+        image_header(&env.local.join("vol1")).local_incompat_features,
+        CUBESTOR_L_INCOMPAT_BLOCK_REMAP | CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE,
+        "crashed sync must retain CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE until SYNCED commits"
+    );
+
+    // Retry sync -> idempotent materialize + atomic SYNCED + clears 0x2 while keeping BLOCK_REMAP.
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol1",
+    ]);
+    assert_eq!(rc, 0, "retry sync after crash failed: {err}");
+    assert_eq!(
+        image_header(&env.local.join("vol1")).local_incompat_features,
+        CUBESTOR_L_INCOMPAT_BLOCK_REMAP,
+        "completed sync must clear SHARED_FAST_CLONE while keeping BLOCK_REMAP"
+    );
+}
+
+#[test]
+fn test_shared_fast_clone_concurrent_sync_and_clone_preserves_incompat_and_data() {
+    use cubestor::backend::overlay::format::CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::Barrier;
+
+    let env = TestEnv::new("shared-fc-race-sync-clone");
+    let local = env.local.to_str().unwrap();
+    let shared = env.shared.to_str().unwrap();
+
+    // Seed base with 2 baseline blocks.
+    let (rc, _, err) = run_cli(&[
+        "create",
+        "--size",
+        "1M",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "base",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    {
+        let srv = env.start_server(false, false);
+        let mut c = NbdTestClient::connect(&env.listen(), "base", false);
+        assert_eq!(c.pwrite(0, &[0x11u8; 4096], 0), 0);
+        assert_eq!(c.pwrite(4096, &[0x22u8; 4096], 0), 0);
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        c.disconnect();
+        srv.shutdown();
+        wait_local_released(&env.local.join("base"));
+    }
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "base",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    let base_bytes = fs::read(env.shared.join("base")).unwrap();
+
+    for round in 0..4u8 {
+        let src_name = format!("src_{round}");
+        let dst_name = format!("dst_{round}");
+        let (rc, _, err) = run_cli(&[
+            "clone",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "base",
+            &src_name,
+        ]);
+        assert_eq!(rc, 0, "{err}");
+        // Write 64 distinct blocks (pages 2..66) to src_name.
+        {
+            let srv = env.start_server(false, false);
+            let mut c = NbdTestClient::connect(&env.listen(), &src_name, false);
+            for blk in 2..66u64 {
+                let pat = (blk as u8).wrapping_add(round.wrapping_mul(17));
+                assert_eq!(c.pwrite(blk * 4096, &[pat; 4096], 0), 0);
+            }
+            assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+            c.disconnect();
+            srv.shutdown();
+            wait_local_released(&env.local.join(&src_name));
+        }
+
+        // Race `sync src_name` against `clone src_name dst_name`!
+        let barrier = Arc::new(Barrier::new(2));
+        let (sync_res, clone_res) = thread::scope(|s| {
+            let b1 = Arc::clone(&barrier);
+            let sn1 = src_name.clone();
+            let h1 = s.spawn(move || {
+                b1.wait();
+                run_cli(&[
+                    "sync",
+                    "--local-dir",
+                    local,
+                    "--shared-dir",
+                    shared,
+                    "--name",
+                    &sn1,
+                ])
+            });
+            let b2 = Arc::clone(&barrier);
+            let sn2 = src_name.clone();
+            let dn2 = dst_name.clone();
+            let h2 = s.spawn(move || {
+                b2.wait();
+                run_cli(&[
+                    "clone",
+                    "--local-dir",
+                    local,
+                    "--shared-dir",
+                    shared,
+                    &sn2,
+                    &dn2,
+                ])
+            });
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+        assert_eq!(sync_res.0, 0, "round {round} sync failed: {}", sync_res.2);
+        assert_eq!(
+            clone_res.0, 0,
+            "round {round} clone failed: {}",
+            clone_res.2
+        );
+
+        // Invariant 1: src is SYNCED with 0x2 cleared.
+        assert_eq!(
+            image_header(&env.local.join(&src_name)).local_incompat_features
+                & CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE,
+            0
+        );
+        // Invariant 2: if shared/dst is hard-linked (nlink > 1), local/dst MUST carry 0x2!
+        let dst_nlink = fs::metadata(env.shared.join(&dst_name)).unwrap().nlink();
+        let dst_incompat = image_header(&env.local.join(&dst_name)).local_incompat_features
+            & CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE;
+        if dst_nlink > 1 {
+            assert_ne!(
+                dst_incompat, 0,
+                "round {round}: hard-linked shared/{dst_name} MUST keep local 0x2 incompat bit"
+            );
+        }
+
+        // Invariant 3: dst reads back 100% intact (baseline + all 64 blocks), and syncs cleanly!
+        {
+            let srv = env.start_server(false, true);
+            let mut c = NbdTestClient::connect(&env.listen(), &dst_name, true);
+            assert_eq!(c.pread(0, 4096).unwrap(), vec![0x11u8; 4096]);
+            assert_eq!(c.pread(4096, 4096).unwrap(), vec![0x22u8; 4096]);
+            for blk in 2..66u64 {
+                let pat = (blk as u8).wrapping_add(round.wrapping_mul(17));
+                assert_eq!(
+                    c.pread(blk * 4096, 4096).unwrap(),
+                    vec![pat; 4096],
+                    "round {round} block {blk} mismatch on dst"
+                );
+            }
+            c.disconnect();
+            srv.shutdown();
+        }
+        let (rc, _, err) = run_cli(&[
+            "sync",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--name",
+            &dst_name,
+        ]);
+        assert_eq!(rc, 0, "round {round} sync dst failed: {err}");
+        assert_eq!(
+            image_header(&env.local.join(&dst_name)).local_incompat_features
+                & CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE,
+            0
+        );
+    }
+    assert_eq!(fs::read(env.shared.join("base")).unwrap(), base_bytes);
+}

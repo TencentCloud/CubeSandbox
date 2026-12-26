@@ -20,14 +20,15 @@ use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use super::format::{
-    apply_local_header, header_load, local_header_written, valid_export_name, valid_storage_name,
-    CubestorInfo, CUBESTOR_HEADER_SIZE,
+    apply_local_header, header_load, is_shared_materialize_tmp, local_header_written,
+    shared_materialize_tmp_name, valid_export_name, valid_storage_name, CubestorInfo,
+    CUBESTOR_HEADER_SIZE,
 };
 use crate::core::{Error, Result};
 use crate::io_util::{
@@ -40,6 +41,10 @@ use crate::io_util::{
 pub struct SharedCapabilities {
     /// Device writes may land in the shared store when the local disk is full.
     pub shared_fallback: bool,
+    /// Store supports O(1) hard-link clones (`link_volume`) and deferred
+    /// copy-on-write materialization (`materialize_volume`) with `EMLINK`
+    /// write protection.
+    pub fast_clone: bool,
 }
 
 /// One shared volume. The directory implementation also exposes its file
@@ -115,6 +120,19 @@ pub trait SharedStore: Send + Sync {
         Err(Error::enotsup(
             "shared store cannot atomically rename volumes",
         ))
+    }
+    /// Create an O(1) metadata-level hard link `dst -> src` for deferred shared
+    /// cloning. Returns `ENOTSUP` or `EXDEV` when hard links are unsupported.
+    fn link_volume(&self, src: &str, dst: &str) -> Result<()> {
+        let _ = (src, dst);
+        Err(Error::enotsup("shared store cannot hard-link volumes"))
+    }
+    /// Ensure `name` is backed by a private (unshared) backend object before
+    /// any write. Must be idempotent: when `name` is already private (e.g.,
+    /// `st_nlink == 1`), return `Ok(())` without copying.
+    fn materialize_volume(&self, name: &str) -> Result<()> {
+        let _ = name;
+        Err(Error::enotsup("shared store cannot materialize volumes"))
     }
     /// Persist a create, rename or remove. Stores without a namespace succeed.
     fn sync_namespace(&self) -> Result<()> {
@@ -228,6 +246,13 @@ fn check_fd_type(st: &libc::stat, expect_dir: bool) -> io::Result<()> {
     Ok(())
 }
 
+fn check_fd_writable_nlink(st: &libc::stat, flags: i32, expect_dir: bool) -> io::Result<()> {
+    if !expect_dir && (flags & libc::O_ACCMODE) != libc::O_RDONLY && st.st_nlink > 1 {
+        return Err(io::Error::from_raw_os_error(libc::EMLINK));
+    }
+    Ok(())
+}
+
 impl StableFd {
     fn open(path: PathBuf, flags: i32, mode: u32, expect_dir: bool) -> io::Result<Self> {
         let fd = open_path(&path, flags, mode)?;
@@ -237,6 +262,7 @@ impl StableFd {
     fn adopt(fd: OwnedFd, path: PathBuf, flags: i32, expect_dir: bool) -> io::Result<Self> {
         let st = fstat_fd(fd.as_raw_fd())?;
         check_fd_type(&st, expect_dir)?;
+        check_fd_writable_nlink(&st, flags, expect_dir)?;
         Ok(Self {
             slot: RwLock::new(FdSlot {
                 fd: Arc::new(fd),
@@ -302,6 +328,7 @@ impl StableFd {
         let opened = open_path(&self.path, self.reopen_flags, 0)?;
         let st = fstat_fd(opened.as_raw_fd())?;
         check_fd_type(&st, self.expect_dir)?;
+        check_fd_writable_nlink(&st, self.reopen_flags, self.expect_dir)?;
         if st.st_dev as u64 != self.dev || st.st_ino as u64 != self.ino {
             return Err(io::Error::new(
                 io::ErrorKind::Other,
@@ -370,6 +397,191 @@ impl StableFd {
     }
 }
 
+static MATERIALIZE_PUBLISH_LOCK: Mutex<()> = Mutex::new(());
+static MATERIALIZE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+const FICLONE: libc::c_ulong = 0x4004_9409;
+
+fn try_ficlone(src_fd: RawFd, dst_fd: RawFd) -> io::Result<bool> {
+    // SAFETY: `FICLONE` takes `src_fd` by value as an `int` argument on `dst_fd`.
+    let rc = unsafe { libc::ioctl(dst_fd, FICLONE as _, src_fd as libc::c_int) };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let err = io::Error::last_os_error();
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EXDEV | libc::EINVAL | libc::ENOTTY)
+    ) {
+        return Ok(false);
+    }
+    Err(err)
+}
+
+fn fast_clone_fd(src_fd: RawFd, dst_fd: RawFd, len: u64) -> io::Result<bool> {
+    if try_ficlone(src_fd, dst_fd)? {
+        return Ok(true);
+    }
+    let mut off_in: libc::loff_t = 0;
+    let mut off_out: libc::loff_t = 0;
+    let mut rem = len;
+    let mut copied_any = false;
+    while rem > 0 {
+        let chunk = rem.min(0x7fff_f000) as usize;
+        // SAFETY: valid open fds and valid mutable offset pointers.
+        let n = unsafe {
+            libc::syscall(
+                libc::SYS_copy_file_range,
+                src_fd,
+                &mut off_in as *mut libc::loff_t,
+                dst_fd,
+                &mut off_out as *mut libc::loff_t,
+                chunk,
+                0 as libc::c_uint,
+            )
+        };
+        if n > 0 {
+            copied_any = true;
+            rem -= n as u64;
+            continue;
+        }
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "short copy_file_range",
+            ));
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if !copied_any
+            && matches!(
+                err.raw_os_error(),
+                Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EXDEV | libc::EINVAL)
+            )
+        {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    Ok(true)
+}
+
+fn copy_file_contents(src_fd: RawFd, dst_fd: RawFd, len: u64) -> io::Result<()> {
+    if try_ficlone(src_fd, dst_fd)? {
+        return Ok(());
+    }
+    let mut in_off: libc::loff_t = 0;
+    let mut out_off: libc::loff_t = 0;
+    let mut left = len;
+    let mut fallback = false;
+    let mut buf = Vec::new();
+    const CHUNK: u64 = 0x7fff_f000;
+    while left > 0 {
+        let step = left.min(CHUNK) as usize;
+        if !fallback {
+            // SAFETY: valid open fds and valid mutable offset pointers.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_copy_file_range,
+                    src_fd,
+                    &mut in_off as *mut libc::loff_t,
+                    dst_fd,
+                    &mut out_off as *mut libc::loff_t,
+                    step,
+                    0 as libc::c_uint,
+                )
+            };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(libc::EINTR) => continue,
+                    Some(libc::EXDEV | libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP) => {
+                        fallback = true;
+                        buf = vec![0u8; 1024 * 1024];
+                        continue;
+                    }
+                    _ => return Err(err),
+                }
+            }
+            if rc == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "short copy_file_range",
+                ));
+            }
+            left -= rc as u64;
+        } else {
+            let n = step.min(buf.len());
+            pread_full(src_fd, &mut buf[..n], in_off as u64)?;
+            pwrite_full(dst_fd, &buf[..n], out_off as u64)?;
+            in_off += n as libc::loff_t;
+            out_off += n as libc::loff_t;
+            left -= n as u64;
+        }
+    }
+    Ok(())
+}
+
+/// Remove crashed staging files (`.cubestor.materialize.*`) in `dir` whose
+/// modification time is older than `max_age`. Active recent staging files are
+/// left untouched.
+pub fn cleanup_stale_materialize_temps(dir: &Path, max_age: Duration) -> usize {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return 0,
+    };
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !is_shared_materialize_tmp(name_str) {
+            continue;
+        }
+        let meta = match std::fs::symlink_metadata(entry.path()) {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let stale = match meta.modified() {
+            Ok(mtime) => now
+                .duration_since(mtime)
+                .map(|age| age >= max_age)
+                .unwrap_or(false),
+            Err(_) => false,
+        };
+        if stale && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+static LAST_STALE_TMP_SWEEP_SEC: AtomicU64 = AtomicU64::new(0);
+
+/// Rate-limited periodic sweep for long-running processes even when `reclaim = 0`.
+fn maybe_cleanup_stale_materialize_temps(dir: &Path, max_age: Duration, min_interval: Duration) {
+    let now = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let last = LAST_STALE_TMP_SWEEP_SEC.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < min_interval.as_secs() {
+        return;
+    }
+    if LAST_STALE_TMP_SWEEP_SEC
+        .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+    {
+        let _ = cleanup_stale_materialize_temps(dir, max_age);
+    }
+}
+
 /// In-process shared directory. This is the production path for a POSIX
 /// directory, including one backed by JuiceFS.
 pub struct DirectoryShared {
@@ -391,6 +603,55 @@ impl DirectoryShared {
         )
         .map_err(|e| Error::from_io(&format!("open {}", dir.display()), e))?;
         Ok(Self { dir })
+    }
+
+    fn create_unique_materialize_tmp(
+        &self,
+        volume: &str,
+        mode: u32,
+    ) -> io::Result<(String, OwnedFd)> {
+        let mode = if mode == 0 { 0o644 } else { mode & 0o777 };
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let seq = MATERIALIZE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_name = shared_materialize_tmp_name(volume, pid, seq);
+            match self.dir.with_fd(|dirfd| {
+                openat_fd(
+                    dirfd,
+                    &tmp_name,
+                    libc::O_RDWR
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_CLOEXEC
+                        | libc::O_NOFOLLOW,
+                    mode,
+                )
+            }) {
+                Ok(fd) => {
+                    // Preserve source permissions independent of process umask.
+                    // SAFETY: `fd` is a valid open file descriptor.
+                    let _ = unsafe { libc::fchmod(fd.as_raw_fd(), mode as libc::mode_t) };
+                    return Ok((tmp_name, fd));
+                }
+                Err(err) if err.raw_os_error() == Some(libc::EEXIST) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::Error::from_raw_os_error(libc::EEXIST))
+    }
+
+    fn unlink_raw(&self, c_name: &CString) -> io::Result<()> {
+        self.dir.with_fd(|dirfd| {
+            // SAFETY: `dirfd` is live and `c_name` is NUL-terminated.
+            if unsafe { libc::unlinkat(dirfd, c_name.as_ptr(), 0) } != 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ENOENT) {
+                    return Ok(());
+                }
+                return Err(err);
+            }
+            Ok(())
+        })
     }
 
     /// Open `name` inside this directory. `flags` are passed to `openat`.
@@ -427,6 +688,7 @@ impl SharedStore for DirectoryShared {
     fn capabilities(&self) -> SharedCapabilities {
         SharedCapabilities {
             shared_fallback: true,
+            fast_clone: true,
         }
     }
 
@@ -497,7 +759,7 @@ impl SharedStore for DirectoryShared {
             let Ok(name) = c_name.to_str() else {
                 continue;
             };
-            if !valid_export_name(name) {
+            if !valid_export_name(name) || is_shared_materialize_tmp(name) {
                 continue;
             }
             names.push(name.to_string());
@@ -528,6 +790,12 @@ impl SharedStore for DirectoryShared {
             return Err(Error::einval("invalid shared volume name"));
         }
         let c_name = CString::new(name).map_err(|_| Error::einval("volume name contains NUL"))?;
+        // Serialize against in-process `materialize_volume` publish critical
+        // sections (`fstatat` + `renameat`) so an unlink can never interleave
+        // and get resurrected by a concurrent materializer.
+        let _guard = MATERIALIZE_PUBLISH_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         // SAFETY: `libc::stat` is a plain C struct initialized by `fstatat` below.
         let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
         let stat_result = self.dir.with_fd(|dirfd| {
@@ -567,6 +835,211 @@ impl SharedStore for DirectoryShared {
             return Err(Error::from_io(&format!("unlink shared {name}"), error));
         }
         Ok(true)
+    }
+
+    fn clone_volume(&self, src: &str, dst: &str) -> Result<()> {
+        if !valid_export_name(src) || is_shared_materialize_tmp(src) {
+            return Err(Error::einval(format!("invalid shared volume name '{src}'")));
+        }
+        if !valid_export_name(dst) || is_shared_materialize_tmp(dst) {
+            return Err(Error::einval(format!("invalid shared volume name '{dst}'")));
+        }
+        if src == dst {
+            return Err(Error::einval("clone source and destination must differ"));
+        }
+        let (src_fd, src_len) = self
+            .dir
+            .with_fd(|dirfd| {
+                let sfd = openat_fd(
+                    dirfd,
+                    src,
+                    libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOCTTY | libc::O_NOFOLLOW,
+                    0,
+                )?;
+                let st = fstat_fd(sfd.as_raw_fd())?;
+                check_fd_type(&st, false)?;
+                Ok((sfd, st.st_size.max(0) as u64))
+            })
+            .map_err(|e| Error::from_io(&format!("open shared {src}"), e))?;
+        let dst_fd = self
+            .dir
+            .with_fd(|dirfd| {
+                openat_fd(
+                    dirfd,
+                    dst,
+                    libc::O_RDWR
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_CLOEXEC
+                        | libc::O_NOFOLLOW,
+                    0o644,
+                )
+            })
+            .map_err(|e| Error::from_io(&format!("create shared {dst}"), e))?;
+        let res = (|| -> io::Result<()> {
+            if src_len > 0 && !fast_clone_fd(src_fd.as_raw_fd(), dst_fd.as_raw_fd(), src_len)? {
+                return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
+            }
+            fdatasync_fd(dst_fd.as_raw_fd())
+        })();
+        drop(dst_fd);
+        drop(src_fd);
+        if let Err(err) = res {
+            let _ = self.remove_volume(dst);
+            return Err(Error::from_io(&format!("clone shared {src} -> {dst}"), err));
+        }
+        if let Err(err) = self.sync_namespace() {
+            let _ = self.remove_volume(dst);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn link_volume(&self, src: &str, dst: &str) -> Result<()> {
+        if !valid_export_name(src) || is_shared_materialize_tmp(src) {
+            return Err(Error::einval(format!("invalid shared volume name '{src}'")));
+        }
+        if !valid_export_name(dst) || is_shared_materialize_tmp(dst) {
+            return Err(Error::einval(format!("invalid shared volume name '{dst}'")));
+        }
+        if src == dst {
+            return Err(Error::einval("link source and destination must differ"));
+        }
+        let c_src = CString::new(src).map_err(|_| Error::einval("source name contains NUL"))?;
+        let c_dst =
+            CString::new(dst).map_err(|_| Error::einval("destination name contains NUL"))?;
+        self.dir
+            .with_fd(|dirfd| {
+                // Reject symlinks (`ELOOP`) and non-regular files (`EINVAL`) before linking.
+                let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+                // SAFETY: `dirfd` is live and `c_src` is NUL-terminated.
+                if unsafe {
+                    libc::fstatat(dirfd, c_src.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+                } != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                let kind = st.st_mode & libc::S_IFMT;
+                if kind == libc::S_IFLNK {
+                    return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                }
+                if kind != libc::S_IFREG {
+                    return Err(io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                // SAFETY: `dirfd` is live and `c_src`/`c_dst` are NUL-terminated.
+                if unsafe { libc::linkat(dirfd, c_src.as_ptr(), dirfd, c_dst.as_ptr(), 0) } != 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            })
+            .map_err(|e| Error::from_io(&format!("link shared {src} -> {dst}"), e))?;
+        self.sync_namespace()
+    }
+
+    fn materialize_volume(&self, name: &str) -> Result<()> {
+        if !valid_export_name(name) || is_shared_materialize_tmp(name) {
+            return Err(Error::einval(format!(
+                "invalid shared volume name '{name}'"
+            )));
+        }
+        let c_name = CString::new(name).map_err(|_| Error::einval("volume name contains NUL"))?;
+        let (src_fd, st0) = self
+            .dir
+            .with_fd(|dirfd| {
+                let sfd = openat_fd(
+                    dirfd,
+                    name,
+                    libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOCTTY | libc::O_NOFOLLOW,
+                    0,
+                )?;
+                let st = fstat_fd(sfd.as_raw_fd())?;
+                check_fd_type(&st, false)?;
+                Ok((sfd, st))
+            })
+            .map_err(|e| Error::from_io(&format!("open shared materialize {name}"), e))?;
+        // Fast idempotent path: already private (e.g. crash retry after renameat
+        // or parent already unlinked).
+        if st0.st_nlink <= 1 {
+            return Ok(());
+        }
+        let src_len = st0.st_size.max(0) as u64;
+        let src_mode = st0.st_mode & 0o777;
+        let (tmp_name, tmp_fd) = self
+            .create_unique_materialize_tmp(name, src_mode)
+            .map_err(|e| Error::from_io(&format!("create shared materialize tmp {name}"), e))?;
+        let c_tmp =
+            CString::new(tmp_name.as_str()).map_err(|_| Error::einval("tmp name contains NUL"))?;
+
+        let copy_res = (|| -> io::Result<()> {
+            if src_len > 0 {
+                copy_file_contents(src_fd.as_raw_fd(), tmp_fd.as_raw_fd(), src_len)?;
+            }
+            fdatasync_fd(tmp_fd.as_raw_fd())
+        })();
+        drop(tmp_fd);
+        if let Err(err) = copy_res {
+            let _ = self.unlink_raw(&c_tmp);
+            return Err(Error::from_io(&format!("materialize shared {name}"), err));
+        }
+
+        // Atomic publish critical section: serialize in-process materializers
+        // and deletes without taking a remote `flock` on the shared baseline
+        // inode (which is shared across all hard-linked siblings). Cross-process
+        // / cross-host ownership is enforced by Cubestor's single-writer model
+        // and local volume locks.
+        let publish_res = {
+            let _guard = MATERIALIZE_PUBLISH_LOCK
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let res = self.dir.with_fd(|dirfd| {
+                let mut st_now = unsafe { std::mem::zeroed::<libc::stat>() };
+                // SAFETY: `dirfd` is live and `c_name` is NUL-terminated.
+                if unsafe {
+                    libc::fstatat(
+                        dirfd,
+                        c_name.as_ptr(),
+                        &mut st_now,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                } != 0
+                {
+                    let err = io::Error::last_os_error();
+                    let _ = unsafe { libc::unlinkat(dirfd, c_tmp.as_ptr(), 0) };
+                    return Err(err);
+                }
+                if st_now.st_dev == st0.st_dev && st_now.st_ino == st0.st_ino && st_now.st_nlink > 1
+                {
+                    // SAFETY: `dirfd`, `c_tmp`, and `c_name` are valid.
+                    if unsafe { libc::renameat(dirfd, c_tmp.as_ptr(), dirfd, c_name.as_ptr()) } != 0
+                    {
+                        let err = io::Error::last_os_error();
+                        let _ = unsafe { libc::unlinkat(dirfd, c_tmp.as_ptr(), 0) };
+                        return Err(err);
+                    }
+                    Ok(true)
+                } else {
+                    // Already materialized concurrently or parent unlinked;
+                    // discard our staging copy without touching `name`.
+                    let _ = unsafe { libc::unlinkat(dirfd, c_tmp.as_ptr(), 0) };
+                    Ok(false)
+                }
+            });
+            drop(_guard);
+            drop(src_fd);
+            res
+        }
+        .map_err(|e| Error::from_io(&format!("publish materialized shared {name}"), e))?;
+
+        if publish_res {
+            self.sync_namespace()?;
+        }
+        maybe_cleanup_stale_materialize_temps(
+            self.dir.path(),
+            Duration::from_secs(3600),
+            Duration::from_secs(3600),
+        );
+        Ok(())
     }
 
     fn sync_namespace(&self) -> Result<()> {
@@ -853,6 +1326,110 @@ mod tests {
         for thread in threads {
             thread.join().unwrap();
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_stale_materialize_temps_sweeps_only_old_temp_files() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::time::UNIX_EPOCH;
+
+        let dir = temp_dir("stale-materialize");
+        let old_tmp = dir.join(".cubestor.materialize.old.1.1");
+        let fresh_tmp = dir.join(".cubestor.materialize.fresh.1.2");
+        let normal = dir.join("vol");
+        std::fs::write(&old_tmp, b"old").unwrap();
+        std::fs::write(&fresh_tmp, b"fresh").unwrap();
+        std::fs::write(&normal, b"vol").unwrap();
+
+        // Backdate `old_tmp` mtime by 2 hours using utimensat.
+        let c_old = CString::new(old_tmp.as_os_str().as_bytes()).unwrap();
+        let past = libc::timespec {
+            tv_sec: (SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                .saturating_sub(7200)) as libc::time_t,
+            tv_nsec: 0,
+        };
+        let times = [past, past];
+        // SAFETY: `c_old` is NUL-terminated and `times` is a valid 2-element array.
+        assert_eq!(
+            unsafe { libc::utimensat(libc::AT_FDCWD, c_old.as_ptr(), times.as_ptr(), 0) },
+            0
+        );
+
+        let removed = cleanup_stale_materialize_temps(&dir, std::time::Duration::from_secs(3600));
+        assert_eq!(removed, 1);
+        assert!(!old_tmp.exists());
+        assert!(fresh_tmp.exists());
+        assert!(normal.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reopen_refuses_writable_fd_if_hard_linked_after_open() {
+        let dir = temp_dir("reopen-emlink");
+        std::fs::write(dir.join("vol"), b"01234567").unwrap();
+        let store = DirectoryShared::open(&dir).unwrap();
+        let volume = store
+            .open_file("vol", libc::O_RDWR | libc::O_CLOEXEC, 0)
+            .unwrap();
+        store.link_volume("vol", "linked").unwrap();
+        volume.io.poison().unwrap();
+        let err = volume.write_at(0, b"ABCDEFGH").unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EMLINK));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_volume_with_or_without_flock_never_deadlocks_or_resurrects_during_materialize() {
+        use std::sync::Barrier;
+
+        let dir = temp_dir("remove-vs-materialize");
+        std::fs::write(dir.join("parent"), vec![0xABu8; 64 * 1024]).unwrap();
+        let store = Arc::new(DirectoryShared::open(&dir).unwrap());
+
+        for round in 0..16u32 {
+            let name = format!("vol_{round}");
+            store.link_volume("parent", &name).unwrap();
+            let hold_flock = round % 2 == 0;
+            let barrier = Arc::new(Barrier::new(2));
+            let (mres, dres) = thread::scope(|s| {
+                let st1 = Arc::clone(&store);
+                let b1 = Arc::clone(&barrier);
+                let n1 = name.clone();
+                let h1 = s.spawn(move || {
+                    b1.wait();
+                    st1.materialize_volume(&n1)
+                });
+                let st2 = Arc::clone(&store);
+                let b2 = Arc::clone(&barrier);
+                let n2 = name.clone();
+                let h2 = s.spawn(move || {
+                    b2.wait();
+                    let _guard = if hold_flock {
+                        let vol = st2.open_volume(&n2, false).unwrap();
+                        assert!(vol.lock_exclusive(false).unwrap());
+                        Some(vol)
+                    } else {
+                        None
+                    };
+                    st2.remove_volume(&n2)
+                });
+                (h1.join().unwrap(), h2.join().unwrap())
+            });
+            assert!(dres.unwrap(), "round {round}: remove_volume returned false");
+            match mres {
+                Ok(()) => {}
+                Err(err) => assert_eq!(err.errno, libc::ENOENT, "round {round}: {err}"),
+            }
+            assert!(
+                !dir.join(&name).exists(),
+                "round {round} (hold_flock={hold_flock}): deleted volume resurrected"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -57,9 +57,16 @@ pub const CUBESTOR_KNOWN_LOCAL_COMPAT_FEATURES: u64 = 0;
 /// are decoupled from the shared layer. `sync` maps logical pages back to
 /// shared block indices.
 pub const CUBESTOR_L_INCOMPAT_BLOCK_REMAP: u64 = 0x1;
+/// Local incompatible feature: shared volume is still a deferred hard link
+/// (`shared-fast-clone`) and must be materialized into a private volume before
+/// any shared write (`sync`, `shared-fallback`, `resize`, `check --fix`).
+/// Cleared once materialization completes so older binaries never write through
+/// an unmaterialized hard link on local downgrade or daemon/CLI mismatch.
+pub const CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE: u64 = 0x2;
 /// Local header. Unknown bits refuse the open. v1 always demand-loads the
 /// allocation bitmap, so that behavior is not a feature bit.
-pub const CUBESTOR_KNOWN_LOCAL_INCOMPAT_FEATURES: u64 = CUBESTOR_L_INCOMPAT_BLOCK_REMAP;
+pub const CUBESTOR_KNOWN_LOCAL_INCOMPAT_FEATURES: u64 =
+    CUBESTOR_L_INCOMPAT_BLOCK_REMAP | CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE;
 
 pub const CUBESTOR_ABSENT: u32 = 0x0000_0000;
 pub const CUBESTOR_ZERO: u32 = 0xffff_ffff;
@@ -104,6 +111,27 @@ pub(crate) const CUBESTOR_LOCAL_FLAG_MASK: u64 = CUBESTOR_L_F_FOLLOW
     | CUBESTOR_L_F_FALLBACK
     | CUBESTOR_L_F_RECLAIMABLE
     | CUBESTOR_L_F_READONLY;
+
+/// Prefix for unique staging files created in the shared store while
+/// materializing a hard-linked volume into a private copy. Filtered out of
+/// `list_volumes()` and ignored as normal exports.
+pub const SHARED_MATERIALIZE_TMP_PREFIX: &str = ".cubestor.materialize.";
+
+pub fn is_shared_materialize_tmp(name: &str) -> bool {
+    name.starts_with(SHARED_MATERIALIZE_TMP_PREFIX)
+}
+
+/// Build a unique staging filename (`< 255` bytes) inside the shared directory
+/// for materializing `volume`.
+pub fn shared_materialize_tmp_name(volume: &str, pid: u32, seq: u64) -> String {
+    let suffix = format!(".{pid}.{seq}");
+    let max_vol = 250usize.saturating_sub(SHARED_MATERIALIZE_TMP_PREFIX.len() + suffix.len());
+    let mut cut = volume.len().min(max_vol);
+    while cut > 0 && !volume.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{SHARED_MATERIALIZE_TMP_PREFIX}{}{suffix}", &volume[..cut])
+}
 
 pub const EXTENT_HOLE: u32 = 1 << 0;
 pub const EXTENT_ZERO: u32 = 1 << 1;
@@ -586,6 +614,11 @@ impl CubestorInfo {
     #[inline]
     pub fn base_name_str(&self) -> &str {
         name_str(&self.base_name)
+    }
+
+    #[inline]
+    pub fn shared_fast_clone(&self) -> bool {
+        (self.local_incompat_features & CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE) != 0
     }
 }
 
@@ -1348,7 +1381,10 @@ pub fn stored_info_lines(info: &CubestorInfo) -> Vec<(&'static str, String)> {
         ("reclaimable", CUBESTOR_L_F_RECLAIMABLE),
         ("readonly", CUBESTOR_L_F_READONLY),
     ];
-    let local_incompat_names: &[(&str, u64)] = &[("block-remap", CUBESTOR_L_INCOMPAT_BLOCK_REMAP)];
+    let local_incompat_names: &[(&str, u64)] = &[
+        ("block-remap", CUBESTOR_L_INCOMPAT_BLOCK_REMAP),
+        ("shared-fast-clone", CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE),
+    ];
     let global_flags = named_flags(info.global_flags, global_names);
     let local_flags = named_flags(info.local_flags, local_names);
     let local_incompat_features = named_flags(info.local_incompat_features, local_incompat_names);
@@ -2346,19 +2382,21 @@ mod tests {
 
         store_u64(
             &mut local[CUBESTOR_LOCAL_OFF_INCOMPAT..],
-            CUBESTOR_L_INCOMPAT_BLOCK_REMAP,
+            CUBESTOR_L_INCOMPAT_BLOCK_REMAP | CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE,
         );
         assert!(apply_local_header(&mut loaded, &local).is_ok());
         assert!(loaded.block_remap());
+        assert!(loaded.shared_fast_clone());
         assert_eq!(
             loaded.local_incompat_features,
-            CUBESTOR_L_INCOMPAT_BLOCK_REMAP
+            CUBESTOR_L_INCOMPAT_BLOCK_REMAP | CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE
         );
         let mut updated = [0u8; CUBESTOR_HEADER_SIZE];
         loaded.store_local(&mut updated);
         let mut reloaded = header_load(&raw).unwrap();
         apply_local_header(&mut reloaded, &updated).unwrap();
         assert!(reloaded.block_remap());
+        assert!(reloaded.shared_fast_clone());
 
         store_u64(&mut local[CUBESTOR_LOCAL_OFF_INCOMPAT..], 1u64 << 42);
         assert!(apply_local_header(&mut loaded, &local).is_err());
@@ -2702,7 +2740,8 @@ mod tests {
         info.alloc_loaded_pages = 3;
         info.compat_features = 4;
         info.local_compat_features = 5;
-        info.local_incompat_features = CUBESTOR_L_INCOMPAT_BLOCK_REMAP;
+        info.local_incompat_features =
+            CUBESTOR_L_INCOMPAT_BLOCK_REMAP | CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE;
         info.last_sync_time = 86_400;
         let lines = stored_info_lines(&info);
         let keys: Vec<_> = lines.iter().map(|(key, _)| *key).collect();
@@ -2732,7 +2771,10 @@ mod tests {
         assert_eq!(value("base_name"), "base");
         assert_eq!(value("compat_features"), "4");
         assert_eq!(value("local_compat_features"), "5");
-        assert_eq!(value("local_incompat_features"), "block-remap");
+        assert_eq!(
+            value("local_incompat_features"),
+            "block-remap shared-fast-clone"
+        );
         assert_eq!(value("last_sync_time"), "1970-01-02 00:00:00 UTC");
 
         info.local_header_present = false;

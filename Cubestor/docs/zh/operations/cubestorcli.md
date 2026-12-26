@@ -188,6 +188,7 @@ cubestorcli -c "$cfg" info --name remote-child
 | `SRC DST`（overlay 也支持 `--src` / `--dst`） | 源和目标名字 |
 | `--follow true\|false` | 未改写的页是否读不可变父卷（默认 `false`） |
 | `--readonly` | 将克隆出的本地镜像设为只读，不会将其标记为可回收 |
+| `--shared-fast-clone[=BOOL]` | 仅 overlay（默认 `true`）。覆盖 `[backend] shared-fast-clone`：当全局缓存模板未变且父卷不处于 `FALLBACK` 时在共享存储中创建 O(1) 硬链接（支持已 `sync` 基线、运行中未 `sync` 卷及多层链；无本地源的 shared-only 克隆仍要求 `FULL` 基线），将真正的共享层复制推迟到 `sync`、`shared-fallback`、`resize` 或 `check --fix`。若共享后端不支持硬链接或触达硬链接上限（`ENOTSUP` / `ENOSYS` / `EXDEV` / `EPERM` / `EACCES` / `EMLINK`）则自动回退为常规复制 |
 | `--priority` / `--type` | 与 create 相同，默认 priority 0 |
 | `--local-cache-policy` / `--local-cache-writebehind-threshold` | 分别覆盖[子卷模板](#按卷设置本地缓存)的对应字段，并按新值初始化本地副本（如有） |
 | `--dir` `--local-dir` `--shared-dir` | 覆盖配置目录 |
