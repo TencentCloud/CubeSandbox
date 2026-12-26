@@ -3831,9 +3831,10 @@ class TestControlPlaneTimeout:
     def test_instance_calls_pass_request_timeout(self):
         cfg = self._cfg()
         sb = Sandbox(SANDBOX_DATA, config=cfg)
+        get_body = {**SANDBOX_DATA, "endpoint": "127.0.0.1:20006"}
         patches = [
             patch("requests.Session.post", return_value=mock_response(SANDBOX_DATA)),
-            patch("requests.Session.get", return_value=mock_response(SANDBOX_DATA)),
+            patch("requests.Session.get", return_value=mock_response(get_body)),
             patch("requests.Session.put", return_value=mock_response(SANDBOX_DATA)),
             patch("requests.Session.delete", return_value=mock_response(SANDBOX_DATA)),
         ]
@@ -3845,6 +3846,7 @@ class TestControlPlaneTimeout:
             sb.update_network(None)
             sb.kill()
             sb.get_info()
+            sb.get_exposed_port_endpoint(8080)
             sb.create_snapshot()
             sb.rollback("snap-1")
         finally:
