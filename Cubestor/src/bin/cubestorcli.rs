@@ -39,16 +39,16 @@ use cubestor::backend::overlay::format::{
     chunk_delta_bitmap_begin, chunk_map_begin, chunk_meta_begin, crc32c, crc32c_zero_page,
     crc_bytes, cubestor_block as block_index, cubestor_is_block as is_block,
     cubestor_is_cached as is_cached, data_alignment, decode_u32s, encode_u32s, header_load,
-    local_header_update, local_header_written, map_bytes, new_volume_uuid, parse_size, patch_u32,
-    patch_u64, set_global_flag, set_name, store_crc32c, unix_time, valid_block_size,
-    valid_export_name as valid_name, volume_image_len, CacheTemplate,
+    local_header_update, local_header_written, map_bytes, new_volume_uuid, overlay_pair_mismatch,
+    parse_size, patch_u32, patch_u64, set_global_flag, set_name, store_crc32c, unix_time,
+    valid_block_size, valid_export_name as valid_name, volume_image_len, CacheTemplate,
     CubestorInfo as CubestorHeader, CUBESTOR_ABSENT, CUBESTOR_BLOCK_SIZE, CUBESTOR_FROM_SHARED,
-    CUBESTOR_G_F_FULL, CUBESTOR_G_F_JOURNAL, CUBESTOR_HEADER_SIZE, CUBESTOR_ID_HASH_LEN,
-    CUBESTOR_L_F_DELTA, CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_L_F_READONLY,
-    CUBESTOR_L_F_RECLAIMABLE, CUBESTOR_L_INCOMPAT_BLOCK_REMAP, CUBESTOR_MAGIC,
-    CUBESTOR_MAX_BLOCK_SIZE, CUBESTOR_MIN_BLOCK_SIZE, CUBESTOR_OFF_CACHE_POLICY,
-    CUBESTOR_OFF_LAST_SYNC_TIME, CUBESTOR_OFF_MAGIC, CUBESTOR_OFF_PRIORITY, CUBESTOR_SYNC_SYNCED,
-    CUBESTOR_SYNC_UNSYNCED, CUBESTOR_ZERO, IMPORT_PREFIX,
+    CUBESTOR_G_F_FULL, CUBESTOR_HEADER_SIZE, CUBESTOR_ID_HASH_LEN, CUBESTOR_L_F_DELTA,
+    CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE,
+    CUBESTOR_L_INCOMPAT_BLOCK_REMAP, CUBESTOR_MAGIC, CUBESTOR_MAX_BLOCK_SIZE,
+    CUBESTOR_MIN_BLOCK_SIZE, CUBESTOR_OFF_CACHE_POLICY, CUBESTOR_OFF_LAST_SYNC_TIME,
+    CUBESTOR_OFF_MAGIC, CUBESTOR_OFF_PRIORITY, CUBESTOR_SYNC_SYNCED, CUBESTOR_SYNC_UNSYNCED,
+    CUBESTOR_ZERO, IMPORT_PREFIX,
 };
 use cubestor::backend::overlay::shared::{
     read_volume_header, volume_read, volume_write, DirectoryShared, SharedStore, SharedVolume,
@@ -1680,17 +1680,11 @@ fn resize_overlay_image(
     shared_volume
         .lock_exclusive(false)
         .map_err(|e| context(e, format!("flock shared {name}")))?;
-    if shared_info.virtual_size != local_info.virtual_size
-        || shared_info.block_size != local_info.block_size
-        || shared_info.chunk_blocks != local_info.chunk_blocks
-        || shared_info.chunk_count != local_info.chunk_count
-        || shared_info.chunk_meta_offset != local_info.chunk_meta_offset
-        || shared_info.chunk_meta_bytes != local_info.chunk_meta_bytes
-    {
-        return Err(
-            Error::eio(format!("{name}: local and shared layouts differ"))
-                .with_code(ErrorCode::MetadataMismatch),
-        );
+    if let Some(field) = overlay_pair_mismatch(&local_info, &shared_info) {
+        return Err(Error::eio(format!(
+            "{name}: local and shared metadata field {field} differs"
+        ))
+        .with_code(ErrorCode::MetadataMismatch));
     }
     let end = volume_image_len(
         next.chunk_meta_offset,
@@ -3249,79 +3243,12 @@ fn check_sync_metadata(
     local_path: &str,
     shared_path: &str,
 ) {
-    let checks = [
-        ("version", local_info.version == shared_info.version),
-        (
-            "block_size",
-            local_info.block_size == shared_info.block_size,
-        ),
-        (
-            "virtual_size",
-            local_info.virtual_size == shared_info.virtual_size,
-        ),
-        (
-            "data_begin",
-            local_info.data_begin == shared_info.data_begin,
-        ),
-        (
-            "local_header_begin",
-            local_info.local_header_begin == shared_info.local_header_begin,
-        ),
-        (
-            "bitmap_begin",
-            local_info.bitmap_begin == shared_info.bitmap_begin,
-        ),
-        (
-            "alloc_bitmap_begin",
-            local_info.alloc_bitmap_begin == shared_info.alloc_bitmap_begin,
-        ),
-        (
-            "block_count",
-            local_info.block_count == shared_info.block_count,
-        ),
-        (
-            "journal_enabled",
-            (local_info.global_flags & CUBESTOR_G_F_JOURNAL)
-                == (shared_info.global_flags & CUBESTOR_G_F_JOURNAL),
-        ),
-        (
-            "header_size",
-            local_info.header_size == shared_info.header_size,
-        ),
-        (
-            "compat_features",
-            local_info.compat_features == shared_info.compat_features,
-        ),
-        (
-            "incompat_features",
-            local_info.incompat_features == shared_info.incompat_features,
-        ),
-        ("entry_count", local_info.nentries == shared_info.nentries),
-        (
-            "chunk_blocks",
-            local_info.chunk_blocks == shared_info.chunk_blocks,
-        ),
-        (
-            "chunk_count",
-            local_info.chunk_count == shared_info.chunk_count,
-        ),
-        (
-            "chunk_meta_offset",
-            local_info.chunk_meta_offset == shared_info.chunk_meta_offset,
-        ),
-        (
-            "chunk_meta_bytes",
-            local_info.chunk_meta_bytes == shared_info.chunk_meta_bytes,
-        ),
-    ];
-    for (field, matches) in checks {
-        if !matches {
-            die_coded(
-                ErrorCode::MetadataMismatch,
-                libc::EIO,
-                format!("{local_path} and {shared_path} metadata field {field} differs"),
-            );
-        }
+    if let Some(field) = overlay_pair_mismatch(local_info, shared_info) {
+        die_coded(
+            ErrorCode::MetadataMismatch,
+            libc::EIO,
+            format!("{local_path} and {shared_path} metadata field {field} differs"),
+        );
     }
 }
 
@@ -8063,17 +7990,6 @@ fn materialize_local(
         }
         copied_prefix = true;
     }
-    if shared_info.global_meta_bytes > 0 {
-        if let Err(e) = copy_range_timed(
-            shared_fd.as_raw_fd(),
-            local_fd.as_raw_fd(),
-            shared_info.global_meta_offset,
-            shared_info.global_meta_bytes,
-        ) {
-            abandon(e);
-        }
-        copied_prefix = true;
-    }
     let prefix_from = shared_info
         .local_header_begin
         .saturating_add(CUBESTOR_HEADER_SIZE as u64);
@@ -8094,6 +8010,22 @@ fn materialize_local(
             abandon(e);
         }
         copied_prefix = true;
+    }
+    if shared_info.global_meta_bytes > 0 {
+        let gm_start = shared_info.global_meta_offset;
+        let gm_end = gm_start.saturating_add(shared_info.global_meta_bytes);
+        let already_covered = gm_start >= prefix_from && gm_end <= copy_until;
+        if !already_covered {
+            if let Err(e) = copy_range_timed(
+                shared_fd.as_raw_fd(),
+                local_fd.as_raw_fd(),
+                gm_start,
+                shared_info.global_meta_bytes,
+            ) {
+                abandon(e);
+            }
+            copied_prefix = true;
+        }
     }
     if shared_info.data_verify() {
         for chunk in 0..shared_info.chunk_count.max(1) {

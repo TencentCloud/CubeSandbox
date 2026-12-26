@@ -97,9 +97,9 @@ pub const CUBESTOR_L_F_READONLY: u64 = 0x10;
 /// options (`--readonly`, `--reclaimable`, `set-local-flags`, `clear-local-flags`).
 pub const CUBESTOR_USER_LOCAL_FLAG_MASK: u64 = CUBESTOR_L_F_RECLAIMABLE | CUBESTOR_L_F_READONLY;
 
-pub(crate) const CUBESTOR_GLOBAL_FLAG_MASK: u64 =
+pub const CUBESTOR_GLOBAL_FLAG_MASK: u64 =
     CUBESTOR_G_F_FULL | CUBESTOR_G_F_JOURNAL | CUBESTOR_G_F_DATA_VERIFY;
-pub(crate) const CUBESTOR_LOCAL_FLAG_MASK: u64 = CUBESTOR_L_F_FOLLOW
+pub const CUBESTOR_LOCAL_FLAG_MASK: u64 = CUBESTOR_L_F_FOLLOW
     | CUBESTOR_L_F_DELTA
     | CUBESTOR_L_F_FALLBACK
     | CUBESTOR_L_F_RECLAIMABLE
@@ -1296,13 +1296,22 @@ pub fn header_span_supported(header_size: u32) -> bool {
 
 fn named_flags(bits: u64, names: &[(&str, u64)]) -> String {
     let mut text = String::new();
+    let mut known = 0u64;
     for (name, bit) in names {
+        known |= *bit;
         if bits & *bit != 0 {
             if !text.is_empty() {
                 text.push(' ');
             }
             text.push_str(name);
         }
+    }
+    let unknown = bits & !known;
+    if unknown != 0 {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(&format!("0x{unknown:x}"));
     }
     if text.is_empty() {
         "0".to_string()
@@ -1517,10 +1526,7 @@ pub fn header_store(raw: &mut [u8; CUBESTOR_HEADER_SIZE], info: &CubestorInfo) {
     store_u32(&mut raw[CUBESTOR_OFF_CHUNK_BLOCKS..], info.chunk_blocks);
     store_u32(&mut raw[CUBESTOR_OFF_CHUNK_COUNT..], info.chunk_count);
     store_u32(&mut raw[CUBESTOR_OFF_RESERVED..], 0);
-    store_u64(
-        &mut raw[CUBESTOR_OFF_FLAGS..],
-        info.global_flags & CUBESTOR_GLOBAL_FLAG_MASK,
-    );
+    store_u64(&mut raw[CUBESTOR_OFF_FLAGS..], info.global_flags);
     store_u32(&mut raw[CUBESTOR_OFF_HEADER_SIZE..], info.header_size);
     store_u32(
         &mut raw[CUBESTOR_OFF_JOURNAL_SIZE..],
@@ -1600,10 +1606,7 @@ pub fn local_header_store(raw: &mut [u8; CUBESTOR_HEADER_SIZE], info: &CubestorI
         CUBESTOR_HEADER_SIZE as u32,
     );
     store_u32(&mut raw[CUBESTOR_LOCAL_OFF_SYNC_STATE..], info.sync_state);
-    store_u64(
-        &mut raw[CUBESTOR_LOCAL_OFF_FLAGS..],
-        info.local_flags & CUBESTOR_LOCAL_FLAG_MASK,
-    );
+    store_u64(&mut raw[CUBESTOR_LOCAL_OFF_FLAGS..], info.local_flags);
     store_u32(
         &mut raw[CUBESTOR_LOCAL_OFF_ALLOC_LOADED..],
         info.alloc_loaded_pages,
@@ -1727,7 +1730,7 @@ pub fn header_load(raw: &[u8; CUBESTOR_HEADER_SIZE]) -> Result<CubestorInfo> {
     let virtual_size = load_u64(&raw[CUBESTOR_OFF_VIRTUAL_SIZE..]);
     let chunk_blocks = load_u32(&raw[CUBESTOR_OFF_CHUNK_BLOCKS..]);
     let chunk_count = load_u32(&raw[CUBESTOR_OFF_CHUNK_COUNT..]);
-    let global_flags = load_u64(&raw[CUBESTOR_OFF_FLAGS..]) & CUBESTOR_GLOBAL_FLAG_MASK;
+    let global_flags = load_u64(&raw[CUBESTOR_OFF_FLAGS..]);
     let compat_features = load_u64(&raw[CUBESTOR_OFF_COMPAT_FEATURES..]);
     let incompat_features = load_u64(&raw[CUBESTOR_OFF_INCOMPAT_FEATURES..]);
 
@@ -1762,11 +1765,29 @@ pub fn header_load(raw: &[u8; CUBESTOR_HEADER_SIZE]) -> Result<CubestorInfo> {
     if chunk_blocks == 0
         || chunk_blocks > CUBESTOR_MAX_INDEX
         || chunk_count == 0
+        || local_header_at < CUBESTOR_HEADER_SIZE as u64
         || local_header_at % CUBESTOR_METADATA_ALIGNMENT != 0
         || chunk_meta_offset % data_alignment(block_size) != 0
         || chunk_meta_bytes % data_alignment(block_size) != 0
     {
         return Err(corrupt_error("invalid chunk layout"));
+    }
+    let local_prefix_end = local_header_at
+        .checked_add(CUBESTOR_HEADER_SIZE as u64)
+        .and_then(|v| v.checked_add(journal_size))
+        .ok_or_else(|| corrupt_error("local metadata overflows"))?;
+    if global_meta_bytes > 0 {
+        let global_meta_end = global_meta_offset
+            .checked_add(global_meta_bytes)
+            .ok_or_else(|| corrupt_error("global metadata range overflows"))?;
+        if global_meta_offset < local_prefix_end {
+            return Err(corrupt_error("global metadata overlaps header or journal"));
+        }
+        if global_meta_end > chunk_meta_offset {
+            return Err(corrupt_error(
+                "global metadata extends past the chunk metadata",
+            ));
+        }
     }
     let virtual_entries = virtual_size / u64::from(block_size);
     let capacity = u64::from(chunk_blocks)
@@ -1807,14 +1828,8 @@ pub fn header_load(raw: &[u8; CUBESTOR_HEADER_SIZE]) -> Result<CubestorInfo> {
     // A larger on-disk header still has to leave the chunk meta at or after
     // that prefix. Extra bytes inside `chunk_meta_bytes` are the same kind of
     // tail: map and bitmaps stay at the start, and data follows the stored size.
-    let expected_local_info_end = round_up_multiple(
-        local_header_at
-            .checked_add(CUBESTOR_HEADER_SIZE as u64)
-            .and_then(|v| v.checked_add(journal_size))
-            .ok_or_else(|| corrupt_error("local metadata overflows"))?,
-        alignment,
-    )
-    .map_err(|e| corrupt_error(e.message))?;
+    let expected_local_info_end =
+        round_up_multiple(local_prefix_end, alignment).map_err(|e| corrupt_error(e.message))?;
     let required_chunk_meta = min_chunk_meta
         .checked_sub(chunk_meta_offset)
         .ok_or_else(|| corrupt_error("chunk offsets do not match the stored layout"))?;
@@ -1903,6 +1918,11 @@ pub(crate) fn validate_local_header_layout(
             "local header extends past the chunk metadata",
         ));
     }
+    if info.global_meta_bytes > 0 && local_end > info.global_meta_offset {
+        return Err(corrupt_error(
+            "local header extends past the global metadata",
+        ));
+    }
     let version = load_u32(&raw[CUBESTOR_LOCAL_OFF_VERSION..]);
     if version < CUBESTOR_MIN_VERSION {
         return Err(Error::enotsup("unsupported cubestor local header version"));
@@ -1927,7 +1947,7 @@ pub fn apply_local_header(info: &mut CubestorInfo, raw: &[u8; CUBESTOR_HEADER_SI
         ));
     }
     let sync_state = load_u32(&raw[CUBESTOR_LOCAL_OFF_SYNC_STATE..]);
-    let local_flags = load_u64(&raw[CUBESTOR_LOCAL_OFF_FLAGS..]) & CUBESTOR_LOCAL_FLAG_MASK;
+    let local_flags = load_u64(&raw[CUBESTOR_LOCAL_OFF_FLAGS..]);
     let alloc_loaded_pages = load_u32(&raw[CUBESTOR_LOCAL_OFF_ALLOC_LOADED..]);
     let alloc_pages = alloc_page_count(info.nentries, info.block_size)
         .saturating_mul(info.chunk_count.max(1) as usize);
@@ -1970,6 +1990,75 @@ pub fn apply_local_header(info: &mut CubestorInfo, raw: &[u8; CUBESTOR_HEADER_SI
     info.sync_state = sync_state;
     info.local_header_present = true;
     Ok(())
+}
+
+/// Return the first structural or feature metadata field that differs between a
+/// local overlay image and its shared baseline, or `None` when the pair matches.
+///
+/// Only `CUBESTOR_G_F_FULL` is allowed to differ in `global_flags` (e.g. a
+/// prepared or locally modified overlay paired with a `FULL` shared baseline).
+pub fn overlay_pair_mismatch(local: &CubestorInfo, shared: &CubestorInfo) -> Option<&'static str> {
+    let checks = [
+        ("version", local.version == shared.version),
+        ("block_size", local.block_size == shared.block_size),
+        ("virtual_size", local.virtual_size == shared.virtual_size),
+        ("data_begin", local.data_begin == shared.data_begin),
+        (
+            "local_header_begin",
+            local.local_header_begin == shared.local_header_begin,
+        ),
+        ("bitmap_begin", local.bitmap_begin == shared.bitmap_begin),
+        (
+            "alloc_bitmap_begin",
+            local.alloc_bitmap_begin == shared.alloc_bitmap_begin,
+        ),
+        ("block_count", local.block_count == shared.block_count),
+        ("entry_count", local.nentries == shared.nentries),
+        ("header_size", local.header_size == shared.header_size),
+        ("journal_size", local.journal_size == shared.journal_size),
+        (
+            "journal_enabled",
+            (local.global_flags & CUBESTOR_G_F_JOURNAL)
+                == (shared.global_flags & CUBESTOR_G_F_JOURNAL),
+        ),
+        ("data_verify", local.data_verify() == shared.data_verify()),
+        (
+            "global_flags",
+            (local.global_flags & !CUBESTOR_G_F_FULL) == (shared.global_flags & !CUBESTOR_G_F_FULL),
+        ),
+        (
+            "compat_features",
+            local.compat_features == shared.compat_features,
+        ),
+        (
+            "incompat_features",
+            local.incompat_features == shared.incompat_features,
+        ),
+        (
+            "global_meta_offset",
+            local.global_meta_offset == shared.global_meta_offset,
+        ),
+        (
+            "global_meta_bytes",
+            local.global_meta_bytes == shared.global_meta_bytes,
+        ),
+        ("chunk_blocks", local.chunk_blocks == shared.chunk_blocks),
+        ("chunk_count", local.chunk_count == shared.chunk_count),
+        (
+            "chunk_meta_offset",
+            local.chunk_meta_offset == shared.chunk_meta_offset,
+        ),
+        (
+            "chunk_meta_bytes",
+            local.chunk_meta_bytes == shared.chunk_meta_bytes,
+        ),
+    ];
+    for (field, matches) in checks {
+        if !matches {
+            return Some(field);
+        }
+    }
+    None
 }
 
 /// Decode both header pages. Only a complete zero page denotes a shared image.
@@ -2757,5 +2846,166 @@ mod tests {
         assert_eq!(value("local_incompat_features"), "0");
         assert_eq!(value("sync_state"), "unsynced");
         assert_eq!(value("last_sync_time"), "never");
+    }
+
+    #[test]
+    fn unknown_global_and_local_flags_round_trip_and_display_in_info() {
+        let mut info = CubestorInfo::new_empty(CUBESTOR_BLOCK_SIZE as u64, "vol", "").unwrap();
+        let unknown_global = 1u64 << 40;
+        let unknown_local = 1u64 << 41;
+        info.global_flags = CUBESTOR_G_F_FULL | unknown_global;
+        info.local_flags = CUBESTOR_L_F_DELTA | unknown_local;
+
+        let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+        let mut local = [0u8; CUBESTOR_HEADER_SIZE];
+        info.store(&mut raw);
+        info.store_local(&mut local);
+
+        let mut loaded = header_load(&raw).unwrap();
+        assert_eq!(loaded.global_flags, CUBESTOR_G_F_FULL | unknown_global);
+        apply_local_header(&mut loaded, &local).unwrap();
+        assert_eq!(loaded.local_flags, CUBESTOR_L_F_DELTA | unknown_local);
+
+        // Re-storing must keep unknown bits intact instead of masking them off.
+        let mut raw2 = [0u8; CUBESTOR_HEADER_SIZE];
+        let mut local2 = [0u8; CUBESTOR_HEADER_SIZE];
+        loaded.store(&mut raw2);
+        loaded.store_local(&mut local2);
+        assert_eq!(
+            load_u64(&raw2[CUBESTOR_OFF_FLAGS..]),
+            CUBESTOR_G_F_FULL | unknown_global
+        );
+        assert_eq!(
+            load_u64(&local2[CUBESTOR_LOCAL_OFF_FLAGS..]),
+            CUBESTOR_L_F_DELTA | unknown_local
+        );
+
+        let lines = stored_info_lines(&loaded);
+        let value = |key| {
+            lines
+                .iter()
+                .find(|(name, _)| *name == key)
+                .unwrap()
+                .1
+                .as_str()
+        };
+        assert_eq!(value("global_flags"), "full 0x10000000000");
+        assert_eq!(value("local_flags"), "delta 0x20000000000");
+        assert_eq!(value("flags"), "full 0x10000000000 delta 0x20000000000");
+    }
+
+    #[test]
+    fn global_meta_bounds_and_local_header_offset_are_validated() {
+        let info = CubestorInfo::new_empty(1024 * CUBESTOR_BLOCK_SIZE as u64, "vol", "").unwrap();
+        let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+        info.store(&mut raw);
+
+        // local_header_begin == 0 overlaps global header and must be rejected.
+        store_u64(&mut raw[CUBESTOR_OFF_LOCAL_HEADER_OFFSET..], 0);
+        assert!(header_load(&raw).is_err());
+
+        // Valid global_meta inside [8192, chunk_meta_offset (65536)).
+        info.store(&mut raw);
+        store_u64(&mut raw[CUBESTOR_OFF_GLOBAL_META_OFFSET..], 8192);
+        store_u64(&mut raw[CUBESTOR_OFF_GLOBAL_META_BYTES..], 16384);
+        let mut loaded = header_load(&raw).unwrap();
+        assert_eq!(loaded.global_meta_offset, 8192);
+        assert_eq!(loaded.global_meta_bytes, 16384);
+
+        // Local header with larger header_size overlapping global_meta must be rejected.
+        let mut local = [0u8; CUBESTOR_HEADER_SIZE];
+        info.store_local(&mut local);
+        apply_local_header(&mut loaded, &local).unwrap();
+        store_u32(&mut local[CUBESTOR_LOCAL_OFF_HEADER_SIZE..], 8192);
+        assert!(apply_local_header(&mut loaded, &local).is_err());
+
+        // Overlapping local header (offset 4096).
+        info.store(&mut raw);
+        store_u64(&mut raw[CUBESTOR_OFF_GLOBAL_META_OFFSET..], 4096);
+        store_u64(&mut raw[CUBESTOR_OFF_GLOBAL_META_BYTES..], 4096);
+        assert!(header_load(&raw).is_err());
+
+        // Extending past chunk_meta_offset.
+        info.store(&mut raw);
+        store_u64(&mut raw[CUBESTOR_OFF_GLOBAL_META_OFFSET..], 8192);
+        store_u64(
+            &mut raw[CUBESTOR_OFF_GLOBAL_META_BYTES..],
+            info.chunk_meta_offset - 8192 + 4096,
+        );
+        assert!(header_load(&raw).is_err());
+
+        // u64 overflow in global_meta_offset + global_meta_bytes.
+        info.store(&mut raw);
+        store_u64(&mut raw[CUBESTOR_OFF_GLOBAL_META_OFFSET..], u64::MAX - 4095);
+        store_u64(&mut raw[CUBESTOR_OFF_GLOBAL_META_BYTES..], 8192);
+        assert!(header_load(&raw).is_err());
+
+        // Overlapping reserved journal space.
+        let jinfo =
+            CubestorInfo::with_journal(1024 * CUBESTOR_BLOCK_SIZE as u64, "vol", "", 4096, 8192)
+                .unwrap();
+        jinfo.store(&mut raw);
+        store_u64(&mut raw[CUBESTOR_OFF_GLOBAL_META_OFFSET..], 8192);
+        store_u64(&mut raw[CUBESTOR_OFF_GLOBAL_META_BYTES..], 4096);
+        assert!(header_load(&raw).is_err());
+        store_u64(&mut raw[CUBESTOR_OFF_GLOBAL_META_OFFSET..], 16384);
+        store_u64(&mut raw[CUBESTOR_OFF_GLOBAL_META_BYTES..], 4096);
+        assert!(header_load(&raw).is_ok());
+    }
+
+    #[test]
+    fn overlay_pair_mismatch_catches_all_layout_and_feature_differences() {
+        let base =
+            CubestorInfo::with_journal_verify(1024 * 4096, "vol", "", 4096, 0, false).unwrap();
+        let mut shared = base.clone();
+        shared.global_flags |= CUBESTOR_G_F_FULL;
+        // FULL is the only global flag allowed to differ between local and shared.
+        assert_eq!(overlay_pair_mismatch(&base, &shared), None);
+
+        // Small 4 MiB volume: DATA_VERIFY fits inside the same 64 KiB chunk_meta_bytes,
+        // so layout offsets alone would not catch the mismatch without checking data_verify.
+        let verify_base =
+            CubestorInfo::with_journal_verify(1024 * 4096, "vol", "", 4096, 0, true).unwrap();
+        assert_eq!(verify_base.chunk_meta_bytes, base.chunk_meta_bytes);
+        assert_eq!(
+            overlay_pair_mismatch(&base, &verify_base),
+            Some("data_verify")
+        );
+
+        let mut compat_diff = shared.clone();
+        compat_diff.compat_features = 0x1;
+        assert_eq!(
+            overlay_pair_mismatch(&base, &compat_diff),
+            Some("compat_features")
+        );
+
+        let mut incompat_diff = shared.clone();
+        incompat_diff.incompat_features = 0x1;
+        assert_eq!(
+            overlay_pair_mismatch(&base, &incompat_diff),
+            Some("incompat_features")
+        );
+
+        let mut flag_diff = shared.clone();
+        flag_diff.global_flags |= 1u64 << 40;
+        assert_eq!(
+            overlay_pair_mismatch(&base, &flag_diff),
+            Some("global_flags")
+        );
+
+        let mut gm_off_diff = shared.clone();
+        gm_off_diff.global_meta_offset = 8192;
+        gm_off_diff.global_meta_bytes = 4096;
+        assert_eq!(
+            overlay_pair_mismatch(&base, &gm_off_diff),
+            Some("global_meta_offset")
+        );
+
+        let mut gm_len_diff = gm_off_diff.clone();
+        gm_len_diff.global_meta_bytes = 8192;
+        assert_eq!(
+            overlay_pair_mismatch(&gm_off_diff, &gm_len_diff),
+            Some("global_meta_bytes")
+        );
     }
 }
