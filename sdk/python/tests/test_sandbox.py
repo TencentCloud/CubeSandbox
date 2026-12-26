@@ -1662,6 +1662,37 @@ class TestExecutionModel:
         assert msg.error is True
 
 
+# ── POST /execute (ndjson stream) ─────────────────────────────────────────────
+
+class TestRunCode:
+    @pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\u0085"])
+    def test_preserves_unicode_separators_in_ndjson(self, separator):
+        sb = make_sandbox()
+        text = f"before{separator}after"
+        event = json.dumps({"type": "stdout", "text": text}, ensure_ascii=False).encode()
+        split = event.index(separator.encode()) + 1
+        calls = []
+
+        def chunks():
+            # Split both the UTF-8 separator and the CRLF across reads.
+            yield event[:split]
+            yield event[split:] + b"\r"
+            yield b'\n{"type":"stderr","text":"warn"}\n'
+            assert calls == [text]  # callbacks must not wait for EOF
+            yield b'{"type":"result","text":"done","is_main_result":true}'
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=chunks())
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            sb._client = client
+            execution = sb.run_code("print(x)", on_stdout=lambda m: calls.append(m.text))
+
+        assert execution.logs.stdout == [text]
+        assert execution.logs.stderr == ["warn"]
+        assert execution.text == "done"
+
+
 # ── _parse_line (ndjson stream) ───────────────────────────────────────────────
 
 class TestParseStream:
