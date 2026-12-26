@@ -11,11 +11,21 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gomodule/redigo/redis"
 	"github.com/mna/redisc"
 )
+
+const defaultBatchConcurrency = 8
+
+// BatchHashResult holds the HGETALL reply for a single key in a batch call.
+type BatchHashResult struct {
+	Values []interface{}
+	Err    error
+}
 
 type Cluster struct{ cluster *redisc.Cluster }
 
@@ -189,6 +199,61 @@ func (c *Cluster) split(command string, args []interface{}) (interface{}, error)
 		total += n
 	}
 	return total, nil
+}
+
+// BatchHGetAll fetches multiple hashes in parallel with bounded concurrency,
+// routing each key through Cluster.Do so MOVED/ASK/TRYAGAIN/READONLY handling
+// is preserved. Per-key deterministic Redis errors (such as WRONGTYPE) are
+// stored on the corresponding BatchHashResult.Err without failing healthy keys;
+// transport failures are also returned as the top-level error.
+func (c *Cluster) BatchHGetAll(keys []string) ([]BatchHashResult, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	results := make([]BatchHashResult, len(keys))
+	workers := defaultBatchConcurrency
+	if len(keys) < workers {
+		workers = len(keys)
+	}
+	var (
+		nextIdx           atomic.Int64
+		wg                sync.WaitGroup
+		errMu             sync.Mutex
+		firstTransportErr error
+	)
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for {
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(keys) {
+					return
+				}
+				reply, err := c.Do("HGETALL", keys[idx])
+				if err != nil {
+					results[idx].Err = err
+					var serverErr redis.Error
+					if !errors.As(err, &serverErr) {
+						errMu.Lock()
+						if firstTransportErr == nil {
+							firstTransportErr = err
+						}
+						errMu.Unlock()
+					}
+					continue
+				}
+				vals, convErr := redis.Values(reply, nil)
+				if convErr != nil {
+					results[idx].Err = convErr
+					continue
+				}
+				results[idx].Values = vals
+			}
+		}()
+	}
+	wg.Wait()
+	return results, firstTransportErr
 }
 
 // ScanKeys visits every current primary and de-duplicates keys. Like SCAN on a
