@@ -19,6 +19,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/hostcompat"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var ErrRedoTemplateScopeChanged = errors.New("redo target scope changed concurrently, please retry")
@@ -29,11 +30,27 @@ var (
 		if !isReady() {
 			return false, ErrTemplateStoreNotInitialized
 		}
+		artifactID = strings.TrimSpace(artifactID)
+		if artifactID == "" {
+			return false, nil
+		}
 		var refs int64
-		err := store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			var err error
-			refs, err = countArtifactReferencesTx(ctx, tx, artifactID, excludeTemplateID)
-			return err
+		err := retryTransientLockError(ctx, func() error {
+			refs = 0
+			return store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+				// Acquire FOR UPDATE on the artifact row as the first statement so
+				// InnoDB assigns its REPEATABLE READ view only after any concurrent
+				// createSnapshotTx / convert (which holds FOR SHARE) has committed.
+				var artifact models.RootfsArtifact
+				if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+					Table(constants.RootfsArtifactTableName).
+					Where("artifact_id = ?", artifactID).First(&artifact).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+					return err
+				}
+				var err error
+				refs, err = countArtifactReferencesTx(ctx, tx, artifactID, excludeTemplateID)
+				return err
+			})
 		})
 		return refs > 0, err
 	}

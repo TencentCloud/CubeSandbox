@@ -49,6 +49,11 @@ var requestTemplateCenterArtifactDelete = func(ctx context.Context, artifactID s
 // in-flight jobs (PENDING/RUNNING/BUILT), definitions, and snapshots. Rows of
 // excludeTemplateID are ignored. BUILT counts because registration and
 // distribution are still pending.
+//
+// Callers that make destructive decisions from this count MUST acquire FOR
+// UPDATE on the t_cube_rootfs_artifact row as the first statement of tx before
+// calling countArtifactReferencesTx so InnoDB assigns its REPEATABLE READ view
+// only after concurrent FOR SHARE creators have committed.
 func countArtifactReferencesTx(ctx context.Context, tx *gorm.DB, artifactID, excludeTemplateID string) (int64, error) {
 	_ = ctx
 	artifactID = strings.TrimSpace(artifactID)
@@ -97,17 +102,23 @@ func countArtifactReferencesTx(ctx context.Context, tx *gorm.DB, artifactID, exc
 
 	// Keep tombstones and failed/deleting snapshots referenced until their
 	// physical cleanup finishes and metadata is removed. Tombstones can
-	// still have live runtime bindings. A locking read also avoids a stale
-	// MySQL repeatable-read snapshot when a creator committed while we waited
-	// for the artifact row lock.
-	var snapshots []struct{ SnapshotID string }
-	sq := tx.Table(constants.SnapshotTableName).
-		Select("snapshot_id").Where("rootfs_artifact_id = ? AND deleted_at IS NULL", artifactID).
-		Clauses(clause.Locking{Strength: "UPDATE"})
-	if err := sq.Find(&snapshots).Error; err != nil {
+	// still have live runtime bindings.
+	//
+	// Do not lock t_cube_snapshot rows here: callers guarding last-owner
+	// cleanup acquire FOR UPDATE on t_cube_rootfs_artifact as the first
+	// statement of the transaction, before InnoDB assigns a REPEATABLE READ
+	// view, so this plain COUNT sees every createSnapshotTx (which holds
+	// FOR SHARE on the artifact) that committed while we waited. Locking
+	// via idx_cube_snapshot_rootfs_artifact would invert the PRIMARY ->
+	// secondary-index lock order of releaseSnapshotArtifactReferences and
+	// deadlock under concurrent snapshot deletion.
+	var snapshotCount int64
+	if err := tx.Table(constants.SnapshotTableName).
+		Where("rootfs_artifact_id = ? AND deleted_at IS NULL", artifactID).
+		Count(&snapshotCount).Error; err != nil {
 		return 0, err
 	}
-	return replicaCount + jobCount + defCount + int64(len(snapshots)), nil
+	return replicaCount + jobCount + defCount + snapshotCount, nil
 }
 
 // cleanupArtifactFully implements the three-phase last-owner-cleanup for one
@@ -144,53 +155,62 @@ func cleanupArtifactFully(ctx context.Context, artifactID, instanceType, exclude
 		cubestorSharedImage  bool
 		cubestorInstanceType string
 	)
-	if err := store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var artifact models.RootfsArtifact
-		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-			Table(constants.RootfsArtifactTableName).
-			Where("artifact_id = ?", artifactID).First(&artifact).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil // already gone
-		}
-		if err != nil {
-			return err
-		}
-		if excludeTemplateID != "" {
-			// Flagged rows are kept: they are the only record that a node may
-			// still hold this template's data awaiting confirmed cleanup.
-			if err := tx.Unscoped().Table(constants.TemplateReplicaTableName).
-				Where("template_id = ? AND artifact_id = ? AND cleanup_required = ?", excludeTemplateID, artifactID, false).
-				Delete(&models.TemplateReplica{}).Error; err != nil {
+	if err := retryTransientLockError(ctx, func() error {
+		proceed = false
+		nodes = nil
+		cubestorSharedImage = false
+		cubestorInstanceType = ""
+		return store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			// Keep this locking read as the first statement of the transaction so
+			// InnoDB assigns its REPEATABLE READ view only after acquiring the
+			// artifact row lock (after any concurrent FOR SHARE creator commits).
+			var artifact models.RootfsArtifact
+			err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+				Table(constants.RootfsArtifactTableName).
+				Where("artifact_id = ?", artifactID).First(&artifact).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil // already gone
+			}
+			if err != nil {
 				return err
 			}
-		}
-		remaining, err := countArtifactReferencesTx(ctx, tx, artifactID, excludeTemplateID)
-		if err != nil {
-			return err
-		}
-		if remaining > 0 {
-			// Still referenced by another template/job: keep it, renew the GC
-			// TTL, and revert a stale CLEANUP_PENDING back to READY so a
-			// re-referenced artifact becomes reusable again.
-			updates := map[string]any{"gc_deadline": time.Now().Add(defaultTemplateArtifactTTL).Unix()}
-			if artifact.Status == ArtifactStatusCleanupPending {
-				updates["status"] = ArtifactStatusReady
+			if excludeTemplateID != "" {
+				// Flagged rows are kept: they are the only record that a node may
+				// still hold this template's data awaiting confirmed cleanup.
+				if err := tx.Unscoped().Table(constants.TemplateReplicaTableName).
+					Where("template_id = ? AND artifact_id = ? AND cleanup_required = ?", excludeTemplateID, artifactID, false).
+					Delete(&models.TemplateReplica{}).Error; err != nil {
+					return err
+				}
 			}
-			return tx.Table(constants.RootfsArtifactTableName).
-				Where("artifact_id = ?", artifactID).Updates(updates).Error
-		}
-		nodes, err = listArtifactNodePlacementsTx(tx, artifactID)
-		if err != nil {
-			return err
-		}
-		cubestorSharedImage, cubestorInstanceType = sharedImageCleanupInfo(artifact.GeneratedRequestJSON)
-		if err := tx.Table(constants.RootfsArtifactTableName).
-			Where("artifact_id = ?", artifactID).
-			Update("status", ArtifactStatusCleanupPending).Error; err != nil {
-			return err
-		}
-		proceed = true
-		return nil
+			remaining, err := countArtifactReferencesTx(ctx, tx, artifactID, excludeTemplateID)
+			if err != nil {
+				return err
+			}
+			if remaining > 0 {
+				// Still referenced by another template/job: keep it, renew the GC
+				// TTL, and revert a stale CLEANUP_PENDING back to READY so a
+				// re-referenced artifact becomes reusable again.
+				updates := map[string]any{"gc_deadline": time.Now().Add(defaultTemplateArtifactTTL).Unix()}
+				if artifact.Status == ArtifactStatusCleanupPending {
+					updates["status"] = ArtifactStatusReady
+				}
+				return tx.Table(constants.RootfsArtifactTableName).
+					Where("artifact_id = ?", artifactID).Updates(updates).Error
+			}
+			nodes, err = listArtifactNodePlacementsTx(tx, artifactID)
+			if err != nil {
+				return err
+			}
+			cubestorSharedImage, cubestorInstanceType = sharedImageCleanupInfo(artifact.GeneratedRequestJSON)
+			if err := tx.Table(constants.RootfsArtifactTableName).
+				Where("artifact_id = ?", artifactID).
+				Update("status", ArtifactStatusCleanupPending).Error; err != nil {
+				return err
+			}
+			proceed = true
+			return nil
+		})
 	}); err != nil {
 		return err
 	}
@@ -277,50 +297,56 @@ func cleanupArtifactFully(ctx context.Context, artifactID, instanceType, exclude
 	// Master's own bookkeeping (placement rows) and leaves the artifact row
 	// as CLEANUP_PENDING for the notify-then-backstop flow below.
 	var finalized bool
-	if err := store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var artifact models.RootfsArtifact
-		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-			Table(constants.RootfsArtifactTableName).
-			Where("artifact_id = ?", artifactID).First(&artifact).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		// Re-check with the SAME exclusion as phase 1. The deleted template's own
-		// definition/replica rows are still present here (metadata cleanup runs
-		// after artifact cleanup), so a phase-1-consistent exclusion is required
-		// to avoid counting the very template we are deleting as a live owner.
-		remaining, err := countArtifactReferencesTx(ctx, tx, artifactID, excludeTemplateID)
-		if err != nil {
-			return err
-		}
-		// Only finalise deletion when (a) nothing else references the artifact
-		// and (b) no concurrent build resurrected the row. Any re-reference that
-		// appeared during the lock-free physical phase necessarily went through
-		// claimRootfsArtifactForBuild, which flips the status to BUILDING and
-		// rebuilds the physical files; in that case we must NOT delete and must
-		// NOT clobber that build's status (reverting to READY would expose a row
-		// pointing at the files we just deleted). Back off and let the build /
-		// GC converge.
-		if remaining > 0 || artifact.Status != ArtifactStatusCleanupPending {
-			return nil
-		}
-		nowUnix := time.Now().Unix()
-		if deferCubestorShared {
-			if err := ensureDeferredCubestorPlacementTx(tx, artifactID, cleanupInstType, nowUnix); err != nil {
+	if err := retryTransientLockError(ctx, func() error {
+		finalized = false
+		return store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			// Keep this locking read as the first statement of the transaction so
+			// InnoDB assigns its REPEATABLE READ view only after acquiring the
+			// artifact row lock.
+			var artifact models.RootfsArtifact
+			err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+				Table(constants.RootfsArtifactTableName).
+				Where("artifact_id = ?", artifactID).First(&artifact).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			if err != nil {
 				return err
 			}
-		}
-		if err := markArtifactNodePlacementsDeferredTx(tx, artifactID, deferredNodeIDs, nowUnix); err != nil {
-			return err
-		}
-		if err := deleteArtifactNodePlacementsTx(tx, artifactID, deferredNodeIDs); err != nil {
-			return err
-		}
-		finalized = true
-		return nil
+			// Re-check with the SAME exclusion as phase 1. The deleted template's own
+			// definition/replica rows are still present here (metadata cleanup runs
+			// after artifact cleanup), so a phase-1-consistent exclusion is required
+			// to avoid counting the very template we are deleting as a live owner.
+			remaining, err := countArtifactReferencesTx(ctx, tx, artifactID, excludeTemplateID)
+			if err != nil {
+				return err
+			}
+			// Only finalise deletion when (a) nothing else references the artifact
+			// and (b) no concurrent build resurrected the row. Any re-reference that
+			// appeared during the lock-free physical phase necessarily went through
+			// claimRootfsArtifactForBuild, which flips the status to BUILDING and
+			// rebuilds the physical files; in that case we must NOT delete and must
+			// NOT clobber that build's status (reverting to READY would expose a row
+			// pointing at the files we just deleted). Back off and let the build /
+			// GC converge.
+			if remaining > 0 || artifact.Status != ArtifactStatusCleanupPending {
+				return nil
+			}
+			nowUnix := time.Now().Unix()
+			if deferCubestorShared {
+				if err := ensureDeferredCubestorPlacementTx(tx, artifactID, cleanupInstType, nowUnix); err != nil {
+					return err
+				}
+			}
+			if err := markArtifactNodePlacementsDeferredTx(tx, artifactID, deferredNodeIDs, nowUnix); err != nil {
+				return err
+			}
+			if err := deleteArtifactNodePlacementsTx(tx, artifactID, deferredNodeIDs); err != nil {
+				return err
+			}
+			finalized = true
+			return nil
+		})
 	}); err != nil {
 		return err
 	}
