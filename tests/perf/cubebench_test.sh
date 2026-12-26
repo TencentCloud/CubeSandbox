@@ -25,6 +25,15 @@ assert_report_line() {
 	fi
 }
 
+# This path must work without the SDK or a running deployment.
+preview="$(main delete-bench --preview --population 50 --rounds 1)"
+if [[ "$preview" != *"timed deletes 86"* ]]; then
+	printf 'FAIL: SDK deletion preview expected 86 timed deletes, got: %s\n' "$preview" >&2
+	exit 1
+fi
+printf 'PASS: SDK deletion preview\n'
+"$PYTHON_BIN" -B -m unittest discover -s "$SCRIPT_DIR" -p 'test_sdk_delete_bench.py'
+
 tmp_root="$(mktemp -d)"
 trap 'rm -rf "$tmp_root"' EXIT
 
