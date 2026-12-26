@@ -213,7 +213,7 @@ help:
 # toolchain layers stay cached.
 builder-image:
 	@need_build=0; \
-	if [ -n "$(BUILDER_FORCE_REBUILD)" ]; then \
+	if [ -n "$(filter-out 0,$(BUILDER_FORCE_REBUILD))" ]; then \
 		need_build=1; \
 	elif ! docker image inspect $(BUILDER_IMAGE) >/dev/null 2>&1; then \
 		need_build=1; \
