@@ -1,0 +1,28 @@
+name: Skill Sync Check
+
+on:
+  pull_request:
+    paths:
+      - '.claude/skills/**'
+      - 'plugins/cubesandbox/skills/**'
+      - 'scripts/check-skill-sync.sh'
+      - '.github/workflows/skill-sync-check.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: skill-sync-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  skill-sync-check:
+    name: run-dev skill sync
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Check .claude and plugin run-dev skills match
+        run: bash scripts/check-skill-sync.sh
