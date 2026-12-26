@@ -176,8 +176,9 @@ func UpsertTAPDeviceMetadata(ifindex uint32, ip net.IP, id string, version uint3
 		mvmID.DNSPolicyFlags = oldMVMID.DNSPolicyFlags
 		mvmID.Reserved = oldMVMID.Reserved
 		// Carry the policy generation across metadata rewrites (recovery bumps
-		// Version on every restart). Resetting it would make every live session
-		// look stale and force a re-check storm on a dense node.
+		// Version on every restart). Resetting it here would make every live
+		// session look stale before recover has attached the new program and
+		// converged maps. Recover bumps the generation after that work.
 		mvmID.PolicyVersion = oldMVMID.PolicyVersion
 	} else if !errors.Is(err, ebpf.ErrKeyNotExist) {
 		return fmt.Errorf("map.Lookup failed: %w, name: %s", err, MapNameIfindexToMVMMetadata)

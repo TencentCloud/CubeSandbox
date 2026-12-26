@@ -531,7 +531,7 @@ func TestMigrateDNSFailureKeepsAllowOutLegacyPin(t *testing.T) {
 // TestMigrateAllowOutMapOuterWithBpffs covers the allow_out success path the
 // rollback tests miss: a legacy allow_out_v2 outer (16-byte
 // net_policy_value_v2 inner, flags+expires but no ports) is migrated into a
-// fresh allow_out_v3 outer. An L7 entry expands to the default {80,443} /48
+// fresh allow_out_v3 outer. An L7 entry expands to the default {80,443} /58
 // set — keeping the L7 flag, the per-port scheme, and the expiry — while a
 // plain entry becomes a /32 any-port entry.
 func TestMigrateAllowOutMapOuterWithBpffs(t *testing.T) {
@@ -583,7 +583,7 @@ func TestMigrateAllowOutMapOuterWithBpffs(t *testing.T) {
 		t.Fatalf("lookupInnerMap: %v", err)
 	}
 
-	// The L7 entry expands to the default {80/http, 443/https} /48 set.
+	// The L7 entry expands to the default {80/http, 443/https} /58 set.
 	for _, tc := range []struct {
 		port   uint16
 		scheme uint8
@@ -591,10 +591,10 @@ func TestMigrateAllowOutMapOuterWithBpffs(t *testing.T) {
 		{htonsPort(80), L7SchemeHTTP},
 		{htonsPort(443), L7SchemeHTTPS},
 	} {
-		key := lpmKeyV3{Prefixlen: 48, IP: l7IP, Port: tc.port}
+		key := lpmKeyV3{Prefixlen: 58, IP: l7IP, Port: tc.port, Proto: ipprotoTCP}
 		var got netPolicyValueV3
 		if err := dest.Lookup(&key, &got); err != nil {
-			t.Fatalf("migrated L7 /48 entry for port %d missing: %v", ntohsPort(tc.port), err)
+			t.Fatalf("migrated L7 /58 entry for port %d missing: %v", ntohsPort(tc.port), err)
 		}
 		if got.Flags&uint8(netPolicyFlagL7Required) == 0 {
 			t.Fatalf("port %d lost L7 flag: %#x", ntohsPort(tc.port), got.Flags)

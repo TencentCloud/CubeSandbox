@@ -89,8 +89,9 @@ rewrite request/response data legitimately.
 
 Each rule has a `match` object listing the conditions it applies to,
 and an `action` saying what to do when the conditions all match.
-First-match-wins; anything that matches no rule is denied by
-default.
+First-match-wins. A request that matches no L7 rule is denied,
+unless the request identity is not an L7 target and CubeVS recorded
+an L3 allow on the ingress session.
 
 ```python
 from cubesandbox import Sandbox, Rule, Match, Action
@@ -218,6 +219,30 @@ nested cases you don't want.
 
 A deny action returns HTTP 403 from CubeEgress without contacting the
 upstream. The sandbox may already have resolved the destination via DNS.
+
+If no L7 rule matches and the request identity is not an L7 target,
+CubeEgress falls back to the L3 verdict CubeVS stored on the ingress session.
+That verdict is the sandbox L3 result: `allow_out`, then `deny_out`, then
+default allow. That is what lets `b.vip.com` keep the sandbox L3 verdict
+when another domain such as `a.vip.com` has already made the shared IP an
+L7 intercept. Fallback only applies that L3 allow or deny. It does not
+run L7 `inject`, `method`, `path`, or per-rule audit. A request is an
+L7 target when its SNI, Host, or destination IP matches any rule `host`
+or `sni`, including deny rules. CubeEgress ignores one trailing DNS dot
+on the request Host and SNI, so `a.vip.com.` is the same L7 identity as
+`a.vip.com`. A rule that omits both `host` and `sni` does not make any
+request an L7 target; if that traffic still reaches CubeEgress because
+another name learned the shared IP, an unmatched request follows L3.
+Connecting to a literal IP such as `https://10.99.1.1` is not an L7
+target unless a rule names that IP, so those requests also follow L3.
+An IP literal in a rule closes fallback
+for that destination IP. A `*` rule closes fallback for every request,
+including IP literals.
+The fallback bit is cached on the TCP connection: DNS learning or TTL
+expiry does not change an already established connection until CubeVS
+restamps the session. After Cubelet recover re-attaches the TAP program,
+it converges L7 rows to `/58` and bumps `policy_version` so established
+L7 sessions restamp. See [Egress Network Policy](./network-policy.md).
 
 ## Credential injection
 
@@ -609,24 +634,31 @@ server {
 
 **3) Rebuild + redeploy:**
 
-The lua files are baked into the cube-egress container image:
+The lua files are baked into the cube-egress container image.
+After the node is already on this release, rebuild the image and
+restart the unit. The installed systemd start path already mounts
+`/sys/fs/bpf` read-only and grants `CAP_SYS_ADMIN` so workers that
+stay root can look up `ingress_sessions`.
+CubeEgress waits up to 60 seconds for `/sys/fs/bpf/ingress_sessions`.
+If that pin is still missing, startup fails and CubeEgress does not
+serve L7 traffic. After Cubelet recover re-attaches the TAP program,
+it converges L7 rows to `/58` and bumps `policy_version` so established
+L7 sessions restamp `l3_fallback`:
 
 ```bash
 cd CubeEgress && make build         # rebuilds the image
 sudo systemctl restart cube-sandbox-cube-egress
 ```
 
-Or, for live iteration without a full image rebuild, bind-mount
-the local `lua/` dir into the running container and reload:
+A node that has not been upgraded still launches CubeEgress with
+the previous start path. Use the official one-click upgrade
+(`install.sh --mode=upgrade` or `install-compute.sh --mode=upgrade`)
+to replace that encapsulation. Restarting the unit alone is not
+enough on an older node.
 
-```bash
-sudo docker run -d --name cube-egress \
-  --network=host \
-  -v $PWD/CubeEgress/lua:/usr/local/openresty/nginx/lua:ro \
-  -v $PWD/CubeEgress/nginx.conf:/usr/local/openresty/nginx/conf/nginx.conf:ro \
-  ...other flags...
-sudo docker exec cube-egress nginx -s reload
-```
+For live iteration without a full image rebuild, bind-mount the
+local `lua/` dir into a container started with the same flags as
+the installed start script, then reload.
 
 ### What you can reach from a custom phase
 

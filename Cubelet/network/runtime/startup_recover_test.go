@@ -139,6 +139,43 @@ func TestActiveTapRecoveryDoesNotRestoreLinkWhenFilterFails(t *testing.T) {
 	if tapAdapter.restoreCount != 0 || cubeVS.attachFilterCount() != 1 {
 		t.Fatalf("restored before filter attached: restore=%d attach=%d", tapAdapter.restoreCount, cubeVS.attachFilterCount())
 	}
+	if len(cubeVS.convergedAndBumped) != 0 {
+		t.Fatalf("bumped before filter attached: %#v", cubeVS.convergedAndBumped)
+	}
+}
+
+func TestStartupRecoverConvergesAndBumpsActiveSandbox(t *testing.T) {
+	controller := newRecoverTestController(t)
+	state := recoverState("sandbox-bump", "10.30.0.31", 31, nil)
+	writeStateAs(t, controller.store, state, StateFileSuccess)
+	controller.tapAdapter.(*fakeTapDeviceAdapter).listResult = map[string]*tapDevice{state.TapName: recoverTap(state)}
+
+	if err := controller.recover(); err != nil {
+		t.Fatal(err)
+	}
+	adapter := controller.cubevsAdapter.(*fakeCubeVSAdapter)
+	if len(adapter.updatedPolicies) != 0 {
+		t.Fatalf("ordinary restart rewrote sandbox policy: %#v", adapter.updatedPolicies)
+	}
+	if len(adapter.convergedAndBumped) != 1 || adapter.convergedAndBumped[0] != uint32(state.TapIfIndex) {
+		t.Fatalf("convergedAndBumped = %#v, want [%d]", adapter.convergedAndBumped, state.TapIfIndex)
+	}
+	if adapter.attachFilterCount() != 1 {
+		t.Fatalf("attachFilterCount = %d, want 1", adapter.attachFilterCount())
+	}
+}
+
+func TestStartupRecoverFailsWhenConvergeAndBumpFails(t *testing.T) {
+	controller := newRecoverTestController(t)
+	state := recoverState("sandbox-bump-fail", "10.30.0.32", 32, nil)
+	writeStateAs(t, controller.store, state, StateFileSuccess)
+	controller.tapAdapter.(*fakeTapDeviceAdapter).listResult = map[string]*tapDevice{state.TapName: recoverTap(state)}
+	bumpErr := errors.New("bump failed")
+	controller.cubevsAdapter.(*fakeCubeVSAdapter).convergeAndBumpErr = bumpErr
+
+	if err := controller.recover(); !errors.Is(err, bumpErr) {
+		t.Fatalf("recover() = %v, want %v", err, bumpErr)
+	}
 }
 
 func TestStartupRecoverStagesNoStateTapForCleanupBeforeReady(t *testing.T) {
@@ -702,6 +739,9 @@ func TestStartupRecoverRestoresLegacyStateAfterReplayAndDeletesLegacyFile(t *tes
 	adapter := controller.cubevsAdapter.(*fakeCubeVSAdapter)
 	if len(adapter.upsertTAPDeviceCalls) != 1 || adapter.upsertTAPDeviceCalls[0] != uint32(state.TapIfIndex) {
 		t.Fatalf("upsertTAPDeviceCalls = %#v", adapter.upsertTAPDeviceCalls)
+	}
+	if len(adapter.convergedAndBumped) != 1 || adapter.convergedAndBumped[0] != uint32(state.TapIfIndex) {
+		t.Fatalf("legacy restore convergedAndBumped = %#v, want [%d]", adapter.convergedAndBumped, state.TapIfIndex)
 	}
 	// Unlike ordinary startup, legacy migration reinstalls the entire policy.
 	if allow := adapter.installedPolicies[0].AllowOut; allow == nil || !slices.Contains(*allow, controller.cfg.OperatorAllowOut[0]) {

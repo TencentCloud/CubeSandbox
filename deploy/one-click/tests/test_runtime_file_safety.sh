@@ -1192,6 +1192,19 @@ test_cube_runtime_images_prefer_local_cache() {
   assert_not_contains "${egress}" 'log "pulling image ${CUBE_EGRESS_IMAGE}"'
 }
 
+test_cube_egress_keeps_sys_admin_for_map_lookup() {
+  local start="${ONE_CLICK_DIR}/scripts/systemd/cube-egress-start.sh"
+  local nginx="${ONE_CLICK_DIR}/../../CubeEgress/nginx.conf"
+
+  assert_contains "${start}" '--cap-add=SYS_ADMIN'
+  assert_contains "${start}" '/sys/fs/bpf:/sys/fs/bpf:ro'
+  assert_contains "${start}" 'wait_for_ingress_sessions'
+  assert_contains "${start}" '/sys/fs/bpf/ingress_sessions'
+  assert_not_contains "${start}" 'seccomp='
+  assert_not_contains "${start}" 'cube-egress-seccomp.json'
+  assert_contains "${nginx}" 'user root;'
+}
+
 test_mask_external_dep_services_remove_then_mask() {
   local path="${ONE_CLICK_DIR}/install.sh"
 
@@ -1521,6 +1534,7 @@ test_cube_proxy_postcheck_fails_when_grpc_port_not_ready
 test_postcheck_skips_when_external_host_set
 test_webui_postcheck_skips_when_disabled
 test_cube_runtime_images_prefer_local_cache
+test_cube_egress_keeps_sys_admin_for_map_lookup
 test_external_redis_sentinel_wiring
 test_mask_external_dep_services_remove_then_mask
 test_cubestor_release_and_runtime_wiring

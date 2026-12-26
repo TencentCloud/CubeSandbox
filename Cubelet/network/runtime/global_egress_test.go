@@ -110,7 +110,8 @@ func TestOperatorAllowlistLifecycle(t *testing.T) {
 		t.Fatalf("initial policy missing operator grants: %+v", installed)
 	}
 
-	// Normal startup restores TAP metadata, not the installed sandbox policy.
+	// Normal startup restores TAP metadata and converges leftover L7 rows,
+	// but it does not rewrite the installed sandbox policy from config.
 	state := original.states[id]
 	original.tapAdapter.Close(state.tap.File)
 	c := newRecoverTestController(t)
@@ -123,6 +124,9 @@ func TestOperatorAllowlistLifecycle(t *testing.T) {
 	adapter := c.cubevsAdapter.(*fakeCubeVSAdapter)
 	if len(adapter.installedPolicies) != 0 || len(adapter.updatedPolicies) != 0 {
 		t.Fatal("ordinary restart rewrote an existing sandbox policy")
+	}
+	if len(adapter.convergedAndBumped) != 1 {
+		t.Fatalf("ordinary restart converge-and-bump calls = %#v, want 1", adapter.convergedAndBumped)
 	}
 	for i, targets := range [][]string{{"203.0.113.0/24"}, {"api.example.com"}, nil} {
 		if err := c.UpdateNetworkPolicy(context.Background(), &UpdateNetworkPolicyRequest{SandboxID: id, CubeNetworkConfig: &CubeNetworkConfig{AllowInternetAccess: &block, AllowOut: targets}}); err != nil {

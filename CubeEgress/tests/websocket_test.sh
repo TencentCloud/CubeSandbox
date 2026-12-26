@@ -4,6 +4,42 @@ set -euo pipefail
 
 [[ -f /.dockerenv ]] || { echo "Run make test-websocket instead" >&2; exit 1; }
 
+# Production nginx opens the CubeVS ingress_sessions pin during init.
+# This disposable container has no Cubelet, so mount a private bpffs and
+# pin a dummy map with the same name. CAP_SYS_ADMIN is required for both.
+if ! grep -qs ' /sys/fs/bpf bpf' /proc/mounts; then
+    mkdir -p /sys/fs/bpf
+    mount -t bpf bpffs /sys/fs/bpf
+fi
+if [[ ! -e /sys/fs/bpf/ingress_sessions ]]; then
+    /usr/local/openresty/luajit/bin/luajit -e '
+local ffi = require "ffi"
+ffi.cdef[[ long syscall(long n, ...); ]]
+local nr = (ffi.arch == "arm64") and 280 or 321
+local function bpf(cmd, attr, size)
+    return tonumber(ffi.C.syscall(ffi.cast("long", nr), ffi.cast("long", cmd), attr, ffi.cast("unsigned int", size)))
+end
+local attr = ffi.new("uint8_t[128]")
+ffi.fill(attr, 128)
+local u32 = ffi.cast("uint32_t *", attr)
+u32[0] = 1  -- BPF_MAP_TYPE_HASH
+u32[1] = 20
+u32[2] = 16
+u32[3] = 16
+local fd = bpf(0, attr, 128)  -- BPF_MAP_CREATE
+assert(fd >= 0, "BPF_MAP_CREATE failed")
+local path = "/sys/fs/bpf/ingress_sessions"
+local pathname = ffi.new("char[?]", #path + 1)
+ffi.copy(pathname, path)
+local pin = ffi.new("uint8_t[16]")
+ffi.fill(pin, 16)
+ffi.cast("uint64_t *", pin)[0] = tonumber(ffi.cast("intptr_t", pathname))
+ffi.cast("uint32_t *", pin + 8)[0] = fd
+assert(bpf(6, pin, 16) == 0, "BPF_OBJ_PIN failed")  -- BPF_OBJ_PIN
+'
+fi
+[[ -e /sys/fs/bpf/ingress_sessions ]] || { echo "failed to pin dummy ingress_sessions" >&2; exit 1; }
+
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
     -addext 'subjectAltName=DNS:localhost' \
     -keyout /etc/cube/ca/cube-root-ca.key \

@@ -237,9 +237,12 @@
           image: {{ include "cube.cubeImage" (dict "image" .Values.images.cubeEgress "context" $) | quote }}
           imagePullPolicy: {{ .Values.images.cubeEgress.pullPolicy }}
           securityContext:
-            privileged: {{ .Values.security.privileged }}
+            privileged: false
+            allowPrivilegeEscalation: false
             capabilities:
+              drop: ["ALL"]
               add:
+                - SYS_ADMIN
                 - NET_ADMIN
                 - NET_RAW
                 - NET_BIND_SERVICE
@@ -306,6 +309,9 @@
               mountPath: {{ .Values.hostPaths.dataLog }}
             - name: cube-egress-run
               mountPath: /var/run/openresty
+            - name: cube-bpf
+              mountPath: /sys/fs/bpf
+              readOnly: true
             - name: toolbox
               mountPath: /usr/local/services/cubetoolbox
           {{- with .Values.cubeEgress.resources }}
@@ -473,6 +479,10 @@
           emptyDir:
             medium: Memory
             sizeLimit: 64Mi
+        - name: cube-bpf
+          hostPath:
+            path: /sys/fs/bpf
+            type: Directory
       {{- if (eq (include "cube.cubestorEnabled" .) "true") }}
         - name: cubestor-conf
           configMap:

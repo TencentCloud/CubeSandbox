@@ -1250,7 +1250,9 @@ cubeEgress:
       enabled: true
       path: /admin/v1/health
       port: 9091
-      initialDelaySeconds: 30
+      # CubeEgress waits up to 60s for the ingress_sessions pin before nginx
+      # listens. Keep the first liveness check after that window.
+      initialDelaySeconds: 90
       periodSeconds: 20
       failureThreshold: 6
   # Sidecar resource defaults. Guarantees each cube-egress instance gets a

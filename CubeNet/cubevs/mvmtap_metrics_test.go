@@ -97,8 +97,8 @@ func (env *mvmtapMetricsTestEnv) allowL7(t testing.TB, targetIP uint32, targetPo
 	}
 	t.Cleanup(func() { _ = inner.Close() })
 
-	key := lpmKeyV3{Prefixlen: 48, IP: targetIP, Port: targetPort}
-	value := netPolicyValueV3{Flags: netPolicyFlagL7Required, Scheme: L7SchemeHTTPS}
+	key := lpmKeyV3{Prefixlen: 58, IP: targetIP, Port: targetPort, Proto: ipprotoTCP}
+	value := netPolicyValueV3{Flags: netPolicyFlagL7Required, Scheme: L7SchemeHTTPS, KeyPrefixlen: 58}
 	if err := inner.Put(&key, &value); err != nil {
 		t.Fatalf("insert L7 policy: %v", err)
 	}

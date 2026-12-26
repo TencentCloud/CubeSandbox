@@ -64,6 +64,36 @@ ensure_file "${CA_DIR}/cube-root-ca.key"
 ensure_file "${CA_DIR}/placeholder.crt"
 ensure_file "${CA_DIR}/placeholder.key"
 
+# Cubelet pins ingress_sessions after CubeVS attach. Wait here so the
+# container is not started into a guaranteed open() failure. Timeout
+# matches CubeEgress start.sh; a missing pin after 60s is fatal.
+wait_for_ingress_sessions() {
+  local pin="${CUBE_EGRESS_INGRESS_PIN:-/sys/fs/bpf/ingress_sessions}"
+  local timeout_s="${CUBE_EGRESS_INGRESS_WAIT_SECONDS:-60}"
+  local waited_ms=0
+  local timeout_ms
+
+  case "${timeout_s}" in
+    *[!0-9]*|"")
+      die "invalid CUBE_EGRESS_INGRESS_WAIT_SECONDS: ${timeout_s}"
+      ;;
+  esac
+  timeout_ms=$((10#${timeout_s} * 1000))
+
+  while [[ ! -e "${pin}" ]]; do
+    if (( waited_ms >= timeout_ms )); then
+      die "ingress_sessions pin missing after ${timeout_s}s: ${pin}"
+    fi
+    if (( waited_ms == 0 )); then
+      log "waiting for ingress_sessions pin: ${pin}"
+    fi
+    sleep 0.2
+    waited_ms=$((waited_ms + 200))
+  done
+  log "ingress_sessions pin ready: ${pin}"
+}
+wait_for_ingress_sessions
+
 # Prefer an exact local image reference. This supports preloaded/offline images
 # and avoids unnecessary registry access for CUBE_SANDBOX_CUBE_EGRESS_IMAGE.
 if docker_image_exists "${CUBE_EGRESS_IMAGE}"; then
@@ -79,21 +109,27 @@ docker_rm_if_exists "${CUBE_EGRESS_CONTAINER}"
 # tmpfs for /var/run/openresty: nginx master mkdir's its temp dirs
 # there at startup with CAP_CHOWN; image-time ownership is irrelevant.
 # Capability set is a tight subset:
+#   SYS_ADMIN          bpf() lookup of ingress_sessions; workers stay root
 #   NET_ADMIN          IP_TRANSPARENT setsockopt
 #   NET_RAW            raw sockets (TPROXY listener path)
 #   NET_BIND_SERVICE   bind <1024 not actually needed but harmless;
 #                      kept to match the operator-pasted command
-#   CHOWN/SETUID/SETGID  master->worker uid 8049 transition
+#   CHOWN/SETUID/SETGID  startup chown and nginx master setup
 #   DAC_READ_SEARCH    read CA key under root:8049 mode 0640 from
 #                      uid 0 (DAC_OVERRIDE would be simpler but
 #                      DAC_READ_SEARCH is the principled minimum)
+# RuntimeDefault allows bpf() when the container has CAP_SYS_ADMIN.
+# Pins stay 0600; workers stay root so lookup still works on kernels
+# that disable unprivileged bpf.
 docker create \
   --name "${CUBE_EGRESS_CONTAINER}" \
   --network=host \
   --tmpfs /var/run/openresty:rw,nosuid,nodev,size=64m \
   -v "${CA_DIR}:/etc/cube/ca:ro" \
   -v "${AUDIT_DIR}:/data/log/cube-egress" \
+  -v /sys/fs/bpf:/sys/fs/bpf:ro \
   --cap-drop=ALL \
+  --cap-add=SYS_ADMIN \
   --cap-add=NET_ADMIN \
   --cap-add=NET_RAW \
   --cap-add=NET_BIND_SERVICE \
