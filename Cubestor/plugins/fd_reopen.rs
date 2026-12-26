@@ -512,52 +512,114 @@ fn try_ficlone(src_fd: RawFd, dst_fd: RawFd) -> io::Result<bool> {
     Err(err)
 }
 
+fn lseek_fd(fd: RawFd, off: u64, whence: libc::c_int) -> io::Result<u64> {
+    // SAFETY: `fd` is a live open regular file descriptor.
+    let rc = unsafe { libc::lseek(fd, off as libc::off_t, whence) };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(rc as u64)
+    }
+}
+
+/// Return the next allocated data span `[start, end)` at or after `pos` within
+/// `[0, len)`. Returns `Ok(None)` when the remainder of the file is a hole.
+/// Falls back to `Ok(Some((pos, len)))` when `SEEK_DATA`/`SEEK_HOLE` is
+/// unsupported by the filesystem.
+fn next_data_span(fd: RawFd, pos: u64, len: u64) -> io::Result<Option<(u64, u64)>> {
+    if pos >= len {
+        return Ok(None);
+    }
+    let data_start = match lseek_fd(fd, pos, libc::SEEK_DATA) {
+        Ok(off) if off >= len => return Ok(None),
+        Ok(off) => off.max(pos),
+        Err(err) if err.raw_os_error() == Some(libc::ENXIO) => return Ok(None),
+        Err(err)
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
+            ) =>
+        {
+            return Ok(Some((pos, len)));
+        }
+        Err(err) => return Err(err),
+    };
+    let data_end = match lseek_fd(fd, data_start, libc::SEEK_HOLE) {
+        Ok(off) if off > data_start => off.min(len),
+        Ok(_) => len,
+        Err(err)
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::ENXIO | libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
+            ) =>
+        {
+            len
+        }
+        Err(err) => return Err(err),
+    };
+    Ok(Some((data_start, data_end)))
+}
+
+fn ftruncate_raw(fd: RawFd, len: u64) -> io::Result<()> {
+    // SAFETY: `fd` is an open writable regular file descriptor.
+    if unsafe { libc::ftruncate(fd, len as libc::off_t) } != 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 fn fast_clone_fd(src_fd: RawFd, dst_fd: RawFd, len: u64) -> io::Result<bool> {
     if try_ficlone(src_fd, dst_fd)? {
         return Ok(true);
     }
-    let mut off_in: libc::loff_t = 0;
-    let mut off_out: libc::loff_t = 0;
-    let mut rem = len;
+    ftruncate_raw(dst_fd, len)?;
+    let mut pos = 0u64;
     let mut copied_any = false;
-    while rem > 0 {
-        let chunk = rem.min(0x7fff_f000) as usize;
-        // SAFETY: Valid fds and valid mutable offset pointers for `copy_file_range`.
-        let n = unsafe {
-            libc::syscall(
-                libc::SYS_copy_file_range,
-                src_fd,
-                &mut off_in as *mut libc::loff_t,
-                dst_fd,
-                &mut off_out as *mut libc::loff_t,
-                chunk,
-                0 as libc::c_uint,
-            )
-        };
-        if n > 0 {
-            copied_any = true;
-            rem -= n as u64;
-            continue;
+    while let Some((start, end)) = next_data_span(src_fd, pos, len)? {
+        let mut off_in = start as libc::loff_t;
+        let mut off_out = start as libc::loff_t;
+        let mut rem = end - start;
+        while rem > 0 {
+            let chunk = rem.min(0x7fff_f000) as usize;
+            // SAFETY: Valid fds and valid mutable offset pointers for `copy_file_range`.
+            let n = unsafe {
+                libc::syscall(
+                    libc::SYS_copy_file_range,
+                    src_fd,
+                    &mut off_in as *mut libc::loff_t,
+                    dst_fd,
+                    &mut off_out as *mut libc::loff_t,
+                    chunk,
+                    0 as libc::c_uint,
+                )
+            };
+            if n > 0 {
+                copied_any = true;
+                rem -= n as u64;
+                continue;
+            }
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "short copy_file_range",
+                ));
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if !copied_any
+                && matches!(
+                    err.raw_os_error(),
+                    Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EXDEV | libc::EINVAL)
+                )
+            {
+                return Ok(false);
+            }
+            return Err(err);
         }
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "short copy_file_range",
-            ));
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        if !copied_any
-            && matches!(
-                err.raw_os_error(),
-                Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EXDEV | libc::EINVAL)
-            )
-        {
-            return Ok(false);
-        }
-        return Err(err);
+        pos = end;
     }
     Ok(true)
 }
@@ -566,54 +628,63 @@ fn copy_file_contents(src_fd: RawFd, dst_fd: RawFd, len: u64) -> io::Result<()> 
     if try_ficlone(src_fd, dst_fd)? {
         return Ok(());
     }
-    let mut in_off: libc::loff_t = 0;
-    let mut out_off: libc::loff_t = 0;
-    let mut left = len;
+    ftruncate_raw(dst_fd, len)?;
+    let mut pos = 0u64;
     let mut fallback = false;
     let mut buf = Vec::new();
     const CHUNK: u64 = 0x7fff_f000;
-    while left > 0 {
-        let step = left.min(CHUNK) as usize;
-        if !fallback {
-            // SAFETY: Valid fds and valid mutable offset pointers for `copy_file_range`.
-            let rc = unsafe {
-                libc::syscall(
-                    libc::SYS_copy_file_range,
-                    src_fd,
-                    &mut in_off as *mut libc::loff_t,
-                    dst_fd,
-                    &mut out_off as *mut libc::loff_t,
-                    step,
-                    0 as libc::c_uint,
-                )
-            };
-            if rc < 0 {
-                let err = io::Error::last_os_error();
-                match err.raw_os_error() {
-                    Some(libc::EINTR) => continue,
-                    Some(libc::EXDEV | libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP) => {
-                        fallback = true;
-                        buf = vec![0u8; 1024 * 1024];
-                        continue;
+    while let Some((start, end)) = next_data_span(src_fd, pos, len)? {
+        let mut in_off = start as libc::loff_t;
+        let mut out_off = start as libc::loff_t;
+        let mut left = end - start;
+        while left > 0 {
+            let step = left.min(CHUNK) as usize;
+            if !fallback {
+                // SAFETY: Valid fds and valid mutable offset pointers for `copy_file_range`.
+                let rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_copy_file_range,
+                        src_fd,
+                        &mut in_off as *mut libc::loff_t,
+                        dst_fd,
+                        &mut out_off as *mut libc::loff_t,
+                        step,
+                        0 as libc::c_uint,
+                    )
+                };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    match err.raw_os_error() {
+                        Some(libc::EINTR) => continue,
+                        Some(libc::EXDEV | libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP) => {
+                            fallback = true;
+                            if buf.is_empty() {
+                                buf = vec![0u8; 1024 * 1024];
+                            }
+                            continue;
+                        }
+                        _ => return Err(err),
                     }
-                    _ => return Err(err),
                 }
+                if rc == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "short copy_file_range",
+                    ));
+                }
+                left -= rc as u64;
+            } else {
+                let n = step.min(buf.len());
+                pread_exact_raw(src_fd, &mut buf[..n], in_off as u64)?;
+                if buf[..n].iter().any(|&b| b != 0) {
+                    pwrite_exact_raw(dst_fd, &buf[..n], out_off as u64)?;
+                }
+                in_off += n as libc::loff_t;
+                out_off += n as libc::loff_t;
+                left -= n as u64;
             }
-            if rc == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "short copy_file_range",
-                ));
-            }
-            left -= rc as u64;
-        } else {
-            let n = step.min(buf.len());
-            pread_exact_raw(src_fd, &mut buf[..n], in_off as u64)?;
-            pwrite_exact_raw(dst_fd, &buf[..n], out_off as u64)?;
-            in_off += n as libc::loff_t;
-            out_off += n as libc::loff_t;
-            left -= n as u64;
         }
+        pos = end;
     }
     Ok(())
 }
@@ -1109,6 +1180,57 @@ mod tests {
         assert!(fresh_tmp.exists());
         assert!(std::fs::symlink_metadata(&symlink_tmp).is_ok());
         assert!(normal.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn materialize_volume_in_dir_preserves_sparse_holes() {
+        use std::os::unix::fs::{FileExt, MetadataExt};
+
+        let dir = temp_dir("sparse-materialize");
+        let len: u64 = 64 * 1024 * 1024;
+        let parent_path = dir.join("parent");
+        {
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .read(true)
+                .open(&parent_path)
+                .unwrap();
+            f.set_len(len).unwrap();
+            f.write_all_at(&[0x3Cu8; 4096], 0).unwrap();
+            f.write_all_at(&[0xC3u8; 4096], 32 * 1024 * 1024).unwrap();
+            f.sync_data().unwrap();
+        }
+        let src_blocks = std::fs::metadata(&parent_path).unwrap().blocks();
+        let dir_fd = StableFd::open(
+            dir.clone(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+            true,
+        )
+        .unwrap();
+        link_volume_in_dir(&dir_fd, "parent", "child").unwrap();
+        materialize_volume_in_dir(&dir_fd, "child").unwrap();
+
+        let child_meta = std::fs::metadata(dir.join("child")).unwrap();
+        assert_eq!(child_meta.nlink(), 1);
+        assert_eq!(child_meta.len(), len);
+        assert!(
+            child_meta.blocks() <= src_blocks.saturating_add(64),
+            "materialized sparse volume densified: src_blocks={src_blocks}, child_blocks={}",
+            child_meta.blocks()
+        );
+
+        let cf = std::fs::File::open(dir.join("child")).unwrap();
+        let mut buf = [0u8; 4096];
+        cf.read_exact_at(&mut buf, 0).unwrap();
+        assert_eq!(buf, [0x3Cu8; 4096]);
+        cf.read_exact_at(&mut buf, 16 * 1024 * 1024).unwrap();
+        assert_eq!(buf, [0u8; 4096]);
+        cf.read_exact_at(&mut buf, 32 * 1024 * 1024).unwrap();
+        assert_eq!(buf, [0xC3u8; 4096]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

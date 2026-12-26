@@ -1696,6 +1696,16 @@ fn can_shared_fast_clone_with_local(
     shared_fast_clone && patch.is_none() && (parent_local.local_flags & CUBESTOR_L_F_FALLBACK) == 0
 }
 
+fn parent_entered_fallback(parent_fd: RawFd, local_src: &str) -> bool {
+    // Re-read the parent's local header after `link_volume` succeeded.
+    // `enter_shared_fallback` persists `CUBESTOR_L_F_FALLBACK` + `fdatasync`
+    // before materializing and opening shared writable, so any `linkat` that
+    // landed after the daemon's writable open is guaranteed to observe
+    // `FALLBACK != 0` here and demote cleanly to a regular copy.
+    let rechecked = load_info(parent_fd, local_src);
+    (rechecked.local_flags & CUBESTOR_L_F_FALLBACK) != 0
+}
+
 fn can_shared_fast_clone_shared_only(
     shared_fast_clone: bool,
     patch: Option<CacheTemplate>,
@@ -3131,16 +3141,21 @@ fn clone_through_store(
     if can_shared_fast_clone_with_local(shared_fast_clone, patch, &parent) {
         match try_link_shared_volume(store.as_ref(), src_name, dst_name) {
             Ok(true) => {
-                local.shared_fast_clone = true;
-                if let Err(error) = local.copy_in_place(Some(template)) {
-                    local.cleanup();
+                if parent_entered_fallback(local.src_fd.as_raw_fd(), &local.src_path) {
                     let _ = store.remove_volume(dst_name);
                     let _ = store.sync_namespace();
-                    die_error(context(error, "clone failed"));
+                } else {
+                    local.shared_fast_clone = true;
+                    if let Err(error) = local.copy_in_place(Some(template)) {
+                        local.cleanup();
+                        let _ = store.remove_volume(dst_name);
+                        let _ = store.sync_namespace();
+                        die_error(context(error, "clone failed"));
+                    }
+                    say!("cloned {} -> {}", local.src_path, local.dst_path);
+                    say!("cloned {label}/{src_name} -> {label}/{dst_name}");
+                    return;
                 }
-                say!("cloned {} -> {}", local.src_path, local.dst_path);
-                say!("cloned {label}/{src_name} -> {label}/{dst_name}");
-                return;
             }
             Ok(false) => {}
             Err(error) => {
@@ -3271,7 +3286,7 @@ fn cmd_clone(args: &[String]) {
     }
 
     let shared_src = path_join_str(shared_dir, src_name);
-    let sfd = open_path(Path::new(&shared_src), libc::O_RDONLY | libc::O_CLOEXEC, 0)
+    let mut sfd = open_path(Path::new(&shared_src), libc::O_RDONLY | libc::O_CLOEXEC, 0)
         .unwrap_or_else(|e| {
             if e.raw_os_error() == Some(libc::ENOENT) {
                 die_io_coded(ErrorCode::SourceNotFound, format!("open {shared_src}"), e);
@@ -3283,7 +3298,7 @@ fn cmd_clone(args: &[String]) {
     if (shared_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
         die(format!("{shared_src} is not a regular file"));
     }
-    let shared_size = shared_st.st_size.max(0) as u64;
+    let mut shared_size = shared_st.st_size.max(0) as u64;
     let src_info = load_info(sfd.as_raw_fd(), &shared_src);
 
     let local_src = path_join_str(local_dir, src_name);
@@ -3412,20 +3427,37 @@ fn cmd_clone(args: &[String]) {
         };
         match try_link_shared_volume(&store, src_name, dst_name) {
             Ok(true) => {
-                local.shared_fast_clone = true;
-                if let Err(error) = local.copy_in_place(Some(template)) {
-                    local.cleanup();
+                if parent_entered_fallback(local.src_fd.as_raw_fd(), &local.src_path) {
                     let _ = store.remove_volume(dst_name);
                     let _ = store.sync_namespace();
-                    die_error(context(error, "clone failed"));
+                    // Reopen `shared_src` by path so the regular copy reads the
+                    // current post-materialization inode rather than the pre-fallback fd.
+                    sfd = open_path(Path::new(&shared_src), libc::O_RDONLY | libc::O_CLOEXEC, 0)
+                        .unwrap_or_else(|e| {
+                            local.cleanup();
+                            die_io(format!("open {shared_src}"), e)
+                        });
+                    let st = fstat_fd(sfd.as_raw_fd()).unwrap_or_else(|e| {
+                        local.cleanup();
+                        die_io(format!("fstat {shared_src}"), e)
+                    });
+                    shared_size = st.st_size.max(0) as u64;
+                } else {
+                    local.shared_fast_clone = true;
+                    if let Err(error) = local.copy_in_place(Some(template)) {
+                        local.cleanup();
+                        let _ = store.remove_volume(dst_name);
+                        let _ = store.sync_namespace();
+                        die_error(context(error, "clone failed"));
+                    }
+                    say!("cloned {} -> {}", local.src_path, local.dst_path);
+                    say!(
+                        "cloned {} -> {}",
+                        shared_src,
+                        path_join_str(shared_dir, dst_name)
+                    );
+                    return;
                 }
-                say!("cloned {} -> {}", local.src_path, local.dst_path);
-                say!(
-                    "cloned {} -> {}",
-                    shared_src,
-                    path_join_str(shared_dir, dst_name)
-                );
-                return;
             }
             Ok(false) => {}
             Err(error) => {
@@ -14839,5 +14871,44 @@ end
                 "errno {errno} must propagate rather than falling back"
             );
         }
+    }
+
+    #[test]
+    fn parent_entered_fallback_observes_live_flag_flip_on_open_fd() {
+        let dir = env::temp_dir().join(format!(
+            "cubestor-cli-parent-fb-recheck-{}-{}",
+            process::id(),
+            unix_time()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("parent");
+        let mut info = CubestorHeader::new_empty(1 << 20, "parent", "").unwrap();
+        info.local_header_present = true;
+        let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+        info.store(&mut raw);
+        let mut local_raw = [0u8; CUBESTOR_HEADER_SIZE];
+        info.store_local(&mut local_raw);
+        let wfd = open_path(
+            &path,
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+            0o644,
+        )
+        .unwrap();
+        pwrite_full(wfd.as_raw_fd(), &raw, 0).unwrap();
+        pwrite_full(wfd.as_raw_fd(), &local_raw, info.local_header_begin).unwrap();
+
+        let rfd = open_path(&path, libc::O_RDONLY | libc::O_CLOEXEC, 0).unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+        assert!(!parent_entered_fallback(rfd.as_raw_fd(), &path_str));
+
+        // Simulate `enter_shared_fallback` persisting `CUBESTOR_L_F_FALLBACK`
+        // while `clone` already holds `rfd`.
+        info.local_flags |= CUBESTOR_L_F_FALLBACK;
+        local_header_update(&mut local_raw, &info);
+        pwrite_full(wfd.as_raw_fd(), &local_raw, info.local_header_begin).unwrap();
+        fdatasync_fd(wfd.as_raw_fd()).unwrap();
+
+        assert!(parent_entered_fallback(rfd.as_raw_fd(), &path_str));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

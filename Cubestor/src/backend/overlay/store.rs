@@ -2752,9 +2752,12 @@ impl Image {
     }
 
     fn enter_shared_fallback(&mut self) -> Result<()> {
-        // Persist `CUBESTOR_L_F_FALLBACK` BEFORE materializing shared so no
-        // concurrent `clone` can slip in and hard-link this volume after
-        // materialization while we are taking writable shared access.
+        // Persist `CUBESTOR_L_F_FALLBACK` BEFORE materializing and opening
+        // shared writable. Paired with `clone`'s post-link re-check of the
+        // parent's `FALLBACK` bit, any link created before `open_volume(true)`
+        // is isolated on the old inode by `materialize_volume`, while any link
+        // created after `open_volume(true)` is guaranteed to observe
+        // `FALLBACK != 0`, unlink `dst`, and fall back to a regular copy.
         let prev_full = self.full;
         let prev_reclaimable = self.reclaimable;
         let prev_fallback = self.shared_fallback;

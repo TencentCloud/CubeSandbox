@@ -133,6 +133,7 @@ fn valid_name(name: &str) -> bool {
         && name.len() < NAME_MAX
         && !name.contains('/')
         && !name.as_bytes().contains(&0)
+        && !is_materialize_tmp(name)
 }
 
 #[tonic::async_trait]

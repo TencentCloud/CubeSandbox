@@ -472,7 +472,12 @@ pub unsafe extern "C" fn cubestor_shared_plugin_control_v1(out: *mut *const Cont
 }
 
 fn valid_volume_name(text: &str) -> bool {
-    !text.is_empty() && text.len() < 256 && !text.contains('/') && text != "." && text != ".."
+    !text.is_empty()
+        && text.len() < 256
+        && !text.contains('/')
+        && text != "."
+        && text != ".."
+        && !is_materialize_tmp(text)
 }
 
 unsafe extern "C" fn control_create_volume(

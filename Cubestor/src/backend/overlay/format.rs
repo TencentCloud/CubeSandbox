@@ -645,7 +645,7 @@ pub fn valid_export_name(name: &str) -> bool {
 }
 
 pub(crate) fn valid_storage_name(name: &str) -> bool {
-    if name.is_empty() || name == "." || name == ".." {
+    if name.is_empty() || name == "." || name == ".." || is_shared_materialize_tmp(name) {
         return false;
     }
     if name.contains('/') || name.as_bytes().contains(&0) {
@@ -2799,5 +2799,14 @@ mod tests {
         assert_eq!(value("local_incompat_features"), "0");
         assert_eq!(value("sync_state"), "unsynced");
         assert_eq!(value("last_sync_time"), "never");
+    }
+
+    #[test]
+    fn valid_names_reject_materialize_staging_prefix() {
+        assert!(!valid_export_name(".cubestor.materialize.vol.1.1"));
+        assert!(!valid_storage_name(".cubestor.materialize.vol.1.1"));
+        assert!(!valid_export_name(".import.stage"));
+        assert!(valid_storage_name(".import.stage"));
+        assert!(valid_export_name("normal-vol"));
     }
 }
