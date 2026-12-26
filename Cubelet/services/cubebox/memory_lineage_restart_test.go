@@ -7,6 +7,8 @@ package cubebox
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/memfp"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
@@ -159,7 +162,7 @@ func TestApplyCreateMemoryLineage(t *testing.T) {
 			Annotations:  restartRequest.Annotations,
 		},
 	}
-	applyCreateMemoryLineage(restartRequest, restart)
+	applyCreateMemoryLineage(context.Background(), restartRequest, restart)
 	require.NotNil(t, restartRequest.MemoryLineage)
 	assert.Equal(t, "", restartRequest.RuntimeBaseID(), "restart must not inherit pre-restart memory")
 	assert.Equal(t, "", restartRequest.RestoreBaseID())
@@ -180,14 +183,14 @@ func TestApplyCreateMemoryLineage(t *testing.T) {
 			Annotations:  fromTemplate.Annotations,
 		},
 	}
-	applyCreateMemoryLineage(fromTemplate, createOpts)
+	applyCreateMemoryLineage(context.Background(), fromTemplate, createOpts)
 	assert.Equal(t, "tpl-T", fromTemplate.RuntimeBaseID())
 	assert.Equal(t, "tpl-T", fromTemplate.RestoreBaseID())
 	assert.Equal(t, "tpl-T", fromTemplate.LaunchAncestorID())
 
 	// A plain image-based create has no lineage at all.
 	plain := &cubeboxstore.CubeBox{}
-	applyCreateMemoryLineage(plain, &workflow.CreateContext{
+	applyCreateMemoryLineage(context.Background(), plain, &workflow.CreateContext{
 		ReqInfo: &cubebox.RunCubeSandboxRequest{
 			InstanceType: cubebox.InstanceType_cubebox.String(),
 		},
@@ -414,4 +417,62 @@ func TestRollbackGuardScopeMatchesImportLifetime(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, snapshotTypeIncremental, snapType,
 		"the resumed import is the live restore image for the new incarnation")
+}
+
+// R1: a restore create stamps the *attach path's* fingerprint into every
+// lineage role, so the next capture tier verifies the exact volume the VM
+// actually mapped — not whatever the package later resolves to.
+func TestApplyCreateMemoryLineageStampsRestoreFingerprint(t *testing.T) {
+	dir := t.TempDir()
+	memoryPath := filepath.Join(dir, "template-memory")
+	require.NoError(t, os.WriteFile(memoryPath, []byte("0123456789abcdef0123456789abcdef"), 0o644))
+	recorded := "file://" + memoryPath
+
+	fromTemplate := &cubeboxstore.CubeBox{
+		Metadata: cubeboxstore.Metadata{
+			Annotations: map[string]string{
+				constants.MasterAnnotationAppSnapshotTemplateID: "tpl-T",
+			},
+		},
+	}
+	createOpts := &workflow.CreateContext{
+		ReqInfo: &cubebox.RunCubeSandboxRequest{
+			InstanceType: cubebox.InstanceType_cubebox.String(),
+			Annotations:  fromTemplate.Annotations,
+		},
+		StorageInfo: &storage.StorageInfo{RestoreMemoryVolURL: recorded},
+	}
+	applyCreateMemoryLineage(context.Background(), fromTemplate, createOpts)
+
+	want, err := memfp.FingerprintPath(memoryPath)
+	require.NoError(t, err)
+	assert.Equal(t, "tpl-T", fromTemplate.RuntimeBaseID())
+	assert.Equal(t, want, fromTemplate.RuntimeBaseFingerprint())
+	assert.Equal(t, want, fromTemplate.RestoreBaseFingerprint())
+	assert.Equal(t, want, fromTemplate.LaunchAncestorFingerprint())
+}
+
+// A restore whose storage layer produced no memory path (rootfs-only
+// template, cold boot) binds without a fingerprint: the guard degrades to
+// trust-on-first-use instead of failing the create.
+func TestApplyCreateMemoryLineageWithoutMemoryPathBindsWithoutFingerprint(t *testing.T) {
+	fromTemplate := &cubeboxstore.CubeBox{
+		Metadata: cubeboxstore.Metadata{
+			Annotations: map[string]string{
+				constants.MasterAnnotationAppSnapshotTemplateID: "tpl-T",
+			},
+		},
+	}
+	createOpts := &workflow.CreateContext{
+		ReqInfo: &cubebox.RunCubeSandboxRequest{
+			InstanceType: cubebox.InstanceType_cubebox.String(),
+			Annotations:  fromTemplate.Annotations,
+		},
+		StorageInfo: &storage.StorageInfo{},
+	}
+	applyCreateMemoryLineage(context.Background(), fromTemplate, createOpts)
+	assert.Equal(t, "tpl-T", fromTemplate.RuntimeBaseID())
+	assert.Empty(t, fromTemplate.RuntimeBaseFingerprint())
+	assert.Empty(t, fromTemplate.RestoreBaseFingerprint())
+	assert.Empty(t, fromTemplate.LaunchAncestorFingerprint())
 }

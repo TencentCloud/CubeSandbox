@@ -79,10 +79,18 @@ func persistRuntimeSnapshotBinding(
 // last restored from. Commit does not call this. An empty snapshot id is a
 // no-op.
 func setRuntimeRestoreBase(cb *cubeboxstore.CubeBox, snapshotID string) {
+	setRuntimeRestoreBaseWithFingerprint(cb, snapshotID, "")
+}
+
+// setRuntimeRestoreBaseWithFingerprint is the fingerprint-carrying variant:
+// an empty fingerprint still records the binding (legacy callers, or a
+// rollback whose memory volume could not be fingerprinted) and the capture
+// gate degrades to trust-on-first-use for it.
+func setRuntimeRestoreBaseWithFingerprint(cb *cubeboxstore.CubeBox, snapshotID string, memoryFingerprint string) {
 	if cb == nil {
 		return
 	}
-	cb.BindRestoreBase(snapshotID)
+	cb.BindRestoreBaseWithFingerprint(snapshotID, memoryFingerprint)
 }
 
 // invalidateRuntimeSnapshotBindingsAfterOpaqueRestore drops both memory

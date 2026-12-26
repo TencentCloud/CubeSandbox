@@ -39,6 +39,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/disk"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/memfp"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/recov"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
@@ -1093,7 +1094,7 @@ func (l *local) prefetchRestoreMemoryVolURL(ctx context.Context, opts *workflow.
 	// file:///dev/nvmeXn1 from a previous activate on this or another node.
 	// Always resolve the catalog vol name and Activate for the live path.
 	backend := createContextStorageBackend(opts)
-	volumeName, volumeKind, err := l.resolveSnapshotMemoryVolFromCatalog(ctx, backend, annotations)
+	volumeName, volumeKind, memoryFingerprint, err := l.resolveSnapshotMemoryVolFromCatalog(ctx, backend, annotations)
 	if err != nil {
 		return "", nil, err
 	}
@@ -1122,6 +1123,13 @@ func (l *local) prefetchRestoreMemoryVolURL(ctx context.Context, opts *workflow.
 		return "", nil, err
 	}
 	var devPath string
+	// materialized records whether this attach freshly materialized the
+	// volume (a cubestord device attachment, a runtime-snapshot preparation,
+	// or an s3 local cache build) rather than mapping a stable, pre-existing
+	// file (xfs). The G2 gate below compares a freshly materialized volume
+	// on content only: cubestord reassigns the device node on every attach,
+	// so metadata identity legitimately drifts.
+	materialized := false
 	// A runtime snapshot may still be publishing. Hybrid seals its completed
 	// memory before sharing it, allowing background upload during restore reads.
 	// Other read-only restores (such as published templates) use the read-only
@@ -1132,16 +1140,29 @@ func (l *local) prefetchRestoreMemoryVolURL(ctx context.Context, opts *workflow.
 		if err == nil && refID != "" {
 			release = func() { hybrid.releaseMemory(volumeName, refID) }
 		}
+		materialized = err == nil
 	} else if resolver, ok := store.(snapshotMemoryResolver); ok &&
 		strings.TrimSpace(annotations[constants.MasterAnnotationRuntimeSnapshotID]) != "" {
 		devPath, err = resolver.ResolveSnapshotMemory(ctx, volumeName, normalizedKind)
+		materialized = err == nil
 	} else if roResolver, ok := store.(readOnlyVolumeResolver); ok {
 		devPath, err = roResolver.ResolveReadOnlyDevPath(ctx, volumeName, normalizedKind)
+		materialized = err == nil
 	} else {
 		devPath, err = store.ResolveDevPath(ctx, volumeName, normalizedKind)
 	}
 	if err != nil {
 		return "", nil, fmt.Errorf("resolve snapshot memory volume %s: %w", volumeName, err)
+	}
+	// The volume about to be mapped MAP_PRIVATE - directly (XFS) or through a
+	// runtime-snapshot resolver - must still match what the catalog recorded
+	// at publish; an empty record (legacy entry, or a producer that could not
+	// fingerprint) skips the check.
+	if err := verifyRestoreMemoryFingerprint(devPath, memoryFingerprint, volumeName, materialized); err != nil {
+		if release != nil {
+			release()
+		}
+		return "", nil, err
 	}
 	return cowFileURLFromPath(devPath), release, nil
 }
@@ -1185,16 +1206,40 @@ func (l *local) releaseImportedMemoryVol(ctx context.Context, backend string, in
 // in cubelet's local catalog.
 //
 // Semantics:
-//   - No logical id annotation -> ("", "", nil): non-snapshot create path,
+//   - No logical id annotation -> ("", "", "", nil): non-snapshot create path,
 //     caller skips memory prefetch entirely.
 //   - Logical id present, catalog miss -> error: deliberately fails the
 //     surrounding create flow rather than silently degrading to a cold start
 //     for what was meant to be a memory-snapshot restore.
-//   - Logical id present, catalog hit with empty memory_vol -> ("", "", nil):
+//   - Logical id present, catalog hit with empty memory_vol -> ("", "", "", nil):
 //     the snapshot/template legitimately has no memory image (e.g. rootfs-only
 //     template), so memory prefetch is correctly a no-op.
 //   - Logical id present, catalog hit with memory_vol -> normal restore.
-func (l *local) resolveSnapshotMemoryVolFromCatalog(ctx context.Context, backend string, annotations map[string]string) (string, string, error) {
+func (l *local) resolveSnapshotMemoryVolFromCatalog(ctx context.Context, backend string, annotations map[string]string) (string, string, string, error) {
+	entry, err := l.resolveSnapshotMemoryCatalogEntry(ctx, backend, annotations)
+	if err != nil {
+		return "", "", "", err
+	}
+	if entry == nil {
+		// No logical id annotation resolves: non-snapshot create path, caller
+		// skips memory prefetch entirely.
+		return "", "", "", nil
+	}
+	volumeName := strings.TrimSpace(entry.MemoryVol)
+	if volumeName == "" {
+		return "", "", "", nil
+	}
+	volumeKind := strings.TrimSpace(entry.MemoryKind)
+	if volumeKind == "" {
+		volumeKind = CowKindVolume
+	}
+	return volumeName, volumeKind, strings.TrimSpace(entry.MemoryFingerprint), nil
+}
+
+// resolveSnapshotMemoryCatalogEntry resolves the restore snapshot's local
+// catalog entry from the create/resume request annotations. Returned errors
+// match resolveSnapshotMemoryVolFromCatalog's historical contract.
+func (l *local) resolveSnapshotMemoryCatalogEntry(ctx context.Context, backend string, annotations map[string]string) (*SnapshotCatalogEntry, error) {
 	storageID := strings.TrimSpace(annotations[constants.MasterAnnotationRuntimeSnapshotID])
 	if storageID == "" &&
 		annotations[constants.MasterAnnotationJFSTemplateVariantPolicy] == constants.MasterJFSTemplateVariantPolicyV1 {
@@ -1204,27 +1249,67 @@ func (l *local) resolveSnapshotMemoryVolFromCatalog(ctx context.Context, backend
 		storageID = strings.TrimSpace(annotations[constants.MasterAnnotationAppSnapshotTemplateID])
 	}
 	if storageID == "" {
-		return "", "", nil
+		return nil, nil
 	}
 	if strings.TrimSpace(backend) == "" {
 		backend = annotations[constants.MasterAnnotationStorageBackend]
 	}
 	entry, err := GetLocalSnapshotFor(ctx, backend, storageID)
 	if err != nil {
-		return "", "", fmt.Errorf("resolve snapshot %s from local catalog: %w", storageID, err)
+		return nil, fmt.Errorf("resolve snapshot %s from local catalog: %w", storageID, err)
 	}
 	if entry == nil {
-		return "", "", fmt.Errorf("snapshot %s missing from local catalog", storageID)
+		return nil, fmt.Errorf("snapshot %s missing from local catalog", storageID)
 	}
-	volumeName := strings.TrimSpace(entry.MemoryVol)
-	if volumeName == "" {
-		return "", "", nil
+	return entry, nil
+}
+
+// ErrMemoryFingerprintMismatch is returned by restore attach when the memory
+// volume no longer matches the fingerprint the snapshot catalog recorded at
+// publish time. The snapshot chain is untrusted at that point: restoring
+// anyway would silently serve tampered bytes as guest RAM, so the create
+// fails with this error instead.
+var ErrMemoryFingerprintMismatch = errors.New("memory volume fingerprint mismatch")
+
+// verifyRestoreMemoryFingerprint is the restore-attach gate (G2). The
+// volume about to be mapped must still match what the catalog recorded at
+// publish; an empty record (legacy entry, or a producer that could not
+// fingerprint) skips the check.
+//
+// Two comparison levels. A stable, pre-existing volume (attached directly
+// from xfs) must match the recorded fingerprint exactly: any metadata or
+// content drift means the file changed, and there an out-of-sample write
+// that only advances ctime is the primary tamper signal. A freshly
+// materialized volume — a cubestord device attachment, which reassigns
+// the device node on every attach, a runtime-snapshot preparation, or an
+// s3 local cache build — carries new metadata identity by construction,
+// so only its content is compared; the materialization itself is done by
+// trusted local code from the recorded snapshot chain.
+func verifyRestoreMemoryFingerprint(path, recorded, volumeName string, materialized bool) error {
+	recorded = strings.TrimSpace(recorded)
+	if recorded == "" || strings.TrimSpace(path) == "" {
+		return nil
 	}
-	volumeKind := strings.TrimSpace(entry.MemoryKind)
-	if volumeKind == "" {
-		volumeKind = CowKindVolume
+	current, err := memfp.FingerprintPath(path)
+	if err != nil {
+		return fmt.Errorf("fingerprint memory volume %s: %w", volumeName, err)
 	}
-	return volumeName, volumeKind, nil
+	if current == recorded {
+		return nil
+	}
+	if materialized {
+		// A freshly materialized volume — a cubestord device attachment,
+		// a runtime-snapshot preparation, an s3 local cache build —
+		// carries new metadata identity by construction; what must not
+		// change is the bytes it was materialized from.
+		if equivalent, eqErr := memfp.EquivalentContent(recorded, current); eqErr == nil && equivalent {
+			CubeLog.Warnf("memory volume %s re-materialized since publish; content verified (recorded %s, current %s)",
+				volumeName, recorded, current)
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: memory volume %s changed since publish (recorded %s, current %s)",
+		ErrMemoryFingerprintMismatch, volumeName, recorded, current)
 }
 
 func cowFileURLFromPath(value string) string {

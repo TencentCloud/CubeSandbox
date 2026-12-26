@@ -335,7 +335,7 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 	}
 
 	l.storeNumaQueues(ctx, sandBox, flowOpts)
-	applyCreateMemoryLineage(sandBox, flowOpts)
+	applyCreateMemoryLineage(ctx, sandBox, flowOpts)
 	if _, ok := flowOpts.GetSnapshotTemplateID(); ok && flowOpts.IsRetoreSnapshot() {
 		// Resume-from-pause stamps pause snapshot id. Master strips this
 		// key from user Create; only the thin Resume request carries it.
@@ -2155,7 +2155,15 @@ func (l *local) genHooksOpts(ctx context.Context, flowOpts *workflow.CreateConte
 // Every row gets a non-nil lineage so "no base" is explicit and recovery never
 // re-derives one from labels or annotations. A restart is a cold boot: it gets
 // the empty lineage and therefore cannot inherit the pre-restart memory image.
-func applyCreateMemoryLineage(cb *cubeboxstore.CubeBox, flowOpts *workflow.CreateContext) {
+//
+// For restores, this is also the trusted moment for memory-base fingerprints
+// (R1): the volume the VM is about to map is fingerprinted and the value is
+// bound into the lineage, so every later incremental capture or overlay that
+// reuses a base must match it (G1, see snapshot_base_memory.go). The volume
+// itself was already verified against the snapshot catalog's publish-time
+// fingerprint by the storage layer; a tampered package fails Create there
+// instead of reaching this point.
+func applyCreateMemoryLineage(ctx context.Context, cb *cubeboxstore.CubeBox, flowOpts *workflow.CreateContext) {
 	if cb == nil {
 		return
 	}
@@ -2167,9 +2175,66 @@ func applyCreateMemoryLineage(cb *cubeboxstore.CubeBox, flowOpts *workflow.Creat
 	if !ok || !flowOpts.IsRetoreSnapshot() {
 		return
 	}
-	cb.BindLaunchAncestorOnce(launchAncestorFromRequest(cb))
+	// The attached memory volume is the truth this VM starts from.
+	restoredFP := createRestoreMemoryFingerprint(createRestoreMemoryVolURL(flowOpts))
+	if restoredFP == "" {
+		log.G(ctx).Warnf("memory lineage: restore of %s has no attachable memory fingerprint; capture tiers fall back to trust-on-first-use", snapshotID)
+	} else {
+		log.G(ctx).Infof("memory lineage: restore of %s fingerprinted at attach (%s)", snapshotID, restoredFP)
+	}
+	ancestorID := launchAncestorFromRequest(cb)
+	if strings.TrimSpace(ancestorID) == strings.TrimSpace(snapshotID) {
+		// Common shape (create-from-template, or a resume whose ancestor is
+		// the restored package): one volume, one fingerprint.
+		cb.BindLaunchAncestorOnceWithFingerprint(ancestorID, restoredFP)
+	} else {
+		// The ancestor is a different snapshot (e.g. resume of a
+		// template-launched sandbox: ancestor = template, restore = pause
+		// package). Its own volume must be fingerprinted separately; a
+		// failure leaves the binding unrecorded and the capture gate falls
+		// back to trust-on-first-use.
+		cb.BindLaunchAncestorOnceWithFingerprint(ancestorID, resolveMemoryBaseFingerprintByID(ctx, cb, ancestorID))
+	}
 	// Runtime is what the next soft-dirty commit clones; restore stays pinned
 	// to the image this VM was actually restored from.
-	cb.BindRuntimeBase(snapshotID)
-	cb.BindRestoreBase(snapshotID)
+	cb.BindRuntimeBaseWithFingerprint(snapshotID, restoredFP)
+	cb.BindRestoreBaseWithFingerprint(snapshotID, restoredFP)
+}
+
+// createRestoreMemoryVolURL extracts the memory volume path the storage
+// layer resolved for this restore. Empty for creates that restore no memory
+// (rootfs-only templates, non-cow backends, cold boots).
+func createRestoreMemoryVolURL(flowOpts *workflow.CreateContext) string {
+	if flowOpts == nil || flowOpts.StorageInfo == nil {
+		return ""
+	}
+	info, ok := flowOpts.StorageInfo.(*storage.StorageInfo)
+	if !ok || info == nil {
+		return ""
+	}
+	return strings.TrimSpace(info.RestoreMemoryVolURL)
+}
+
+// resolveMemoryBaseFingerprintByID fingerprints a snapshot's memory volume
+// resolved from the local catalog. Empty on any failure: the caller binds
+// without a fingerprint and the capture gate degrades to trust-on-first-use
+// rather than failing the create.
+func resolveMemoryBaseFingerprintByID(ctx context.Context, cb *cubeboxstore.CubeBox, snapshotID string) string {
+	snapshotID = strings.TrimSpace(snapshotID)
+	if snapshotID == "" || cb == nil {
+		return ""
+	}
+	backend, err := storageBackendFromAnnotations(cb.Annotations)
+	if err != nil {
+		return ""
+	}
+	obj, err := resolveMemoryObjectFromSnapshotID(ctx, backend, snapshotID)
+	if err != nil {
+		return ""
+	}
+	fp, err := fingerprintMemoryObject(obj)
+	if err != nil {
+		return ""
+	}
+	return fp
 }
