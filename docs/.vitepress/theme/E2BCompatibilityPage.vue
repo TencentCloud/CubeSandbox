@@ -213,8 +213,8 @@ const rows = [
   { category: 'lifecycle', api: 'sandbox.update_network()', status: 'partial', cube: 'sandbox.update_network()', en: 'Replaces the whole policy. Not supported: egress_proxy, https_ports, and IAM transforms; Cube adds ordered L7 rules instead.', zh: '可以整包替换策略。不支持：egress_proxy、https_ports 和 IAM transform；Cube 另提供有序 L7 规则。' },
   { category: 'lifecycle', api: 'sandbox.get_metrics()', status: 'missing', cube: 'Cubelet Prometheus metrics', en: 'Not implemented; Cube exports its own metrics through Cubelet.', zh: '未实现该接口；Cube 通过 Cubelet 导出自己的指标。' },
   { category: 'runtime', api: 'sandbox.commands.run()', status: 'compatible', cube: 'sandbox.commands.run()', en: 'Command, cwd, environment, user, stdout/stderr, exit code, and execution timeout work through the compatible envd process protocol.', zh: '命令、cwd、环境变量、用户、stdout/stderr、退出码和执行超时通过兼容的 envd process 协议工作。' },
-  { category: 'runtime', api: 'commands.connect()', status: 'partial', cube: 'sandbox.pty.connect()', en: 'Commands work normally. Not supported: reconnecting to a background command — Cube Commands exposes run only; reconnect through PTY instead.', zh: '执行命令正常。不支持：重连后台命令——Cube Commands 只有 run，重连请改用 PTY。' },
-  { category: 'runtime', api: 'commands.list / kill / send_stdin', status: 'missing', cube: 'sandbox.pty.*', en: 'Not exposed; use PTY control or commands.run instead.', zh: '未暴露这些方法；可用 PTY 控制交互进程，或用 commands.run 执行系统工具。' },
+  { category: 'runtime', api: 'commands.connect()', status: 'compatible', cube: 'sandbox.commands.connect()', en: 'Background commands (background=True) and reconnecting via commands.connect(pid) work across Python, Node.js, and Go SDKs through the envd process protocol. Reconnect targets live processes within the same sandbox instance (without snapshot rollback).', zh: '后台命令（background=True）以及通过 commands.connect(pid) 重连后台进程均已通过 envd process 协议在 Python、Node.js 和 Go SDK 中支持；重连针对同一沙箱实例内仍在运行的进程（不含快照回滚）。' },
+  { category: 'runtime', api: 'commands.list / kill / send_stdin', status: 'compatible', cube: 'sandbox.commands.*', en: 'Listing running processes, sending stdin, closing stdin, and killing processes by PID are supported across Python, Node.js, and Go SDKs.', zh: 'Python、Node.js 和 Go SDK 均支持列出运行进程、写入 stdin、关闭 stdin 以及按 PID 终止进程。' },
   { category: 'runtime', api: 'files.read / write / write_files', status: 'compatible', cube: 'sandbox.files.*', en: 'Common text/binary transfer and batch-write shapes are supported over the compatible filesystem protocol.', zh: '常用文本/二进制传输和批量写入通过兼容的文件系统协议提供。' },
   { category: 'runtime', api: 'files.list / exists / remove / rename / make_dir', status: 'compatible', cube: 'sandbox.files.*', en: 'The common directory and file-management workflow is aligned and covered by dual-backend tests.', zh: '常用目录和文件管理工作流已经对齐，并由双后端测试覆盖。' },
   { category: 'runtime', api: 'files.get_info()', status: 'mapped', cube: 'files.stat()', en: 'The capability exists under a different Cube Python name and returns a dict rather than E2B\'s typed object.', zh: 'Cube Python 以不同的方法名提供该能力，返回 dict，而不是 E2B 的类型化对象。' },
@@ -444,14 +444,14 @@ with Sandbox.create() as sandbox:
     process.disconnect()  # The process keeps running in the sandbox.
     result = sandbox.commands.connect(pid).wait()
     print(result.stdout)`,
-    cube: `from cubesandbox import PtySize, Sandbox
+    cube: `from cubesandbox import Sandbox
 
 with Sandbox.create() as sandbox:
-    handle = sandbox.pty.create(PtySize(rows=24, cols=80))
-    handle.disconnect()  # The process keeps running in the sandbox.
-    reconnected = sandbox.pty.connect(handle.pid)
-    print(reconnected.pid)
-    reconnected.kill()`
+    process = sandbox.commands.run("sleep 2; echo done", background=True)
+    pid = process.pid
+    process.disconnect()  # The process keeps running in the sandbox.
+    result = sandbox.commands.connect(pid).wait()
+    print(result.stdout)`
   },
   'commands.list / kill / send_stdin': {
     e2b: `from e2b import Sandbox
@@ -461,13 +461,13 @@ with Sandbox.create() as sandbox:
     sandbox.commands.send_stdin(process.pid, "hello\\n")
     print([item.pid for item in sandbox.commands.list()])
     sandbox.commands.kill(process.pid)`,
-    cube: `from cubesandbox import PtySize, Sandbox
+    cube: `from cubesandbox import Sandbox
 
 with Sandbox.create() as sandbox:
-    handle = sandbox.pty.create(PtySize(rows=24, cols=80))
-    handle.send_stdin(b"echo hello from PTY\\n")
-    print(handle.pid)
-    handle.kill()`
+    process = sandbox.commands.run("cat", background=True, stdin=True)
+    sandbox.commands.send_stdin(process.pid, "hello\\n")
+    print([item.pid for item in sandbox.commands.list()])
+    sandbox.commands.kill(process.pid)`
   },
   'files.read / write / write_files': {
     e2b: `from e2b import Sandbox
