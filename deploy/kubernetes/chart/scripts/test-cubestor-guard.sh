@@ -679,4 +679,56 @@ grep -q '/data/cubelet/storage/cubestor/share' "$TMP_DIR/on.yaml" \
 awk '/name: cs-on-cube-node-runtime-test/,/^---$/' "$TMP_DIR/on.yaml" | grep -q 'test -S "/run/cubestor/cubestord.ctl"' \
   || { echo "node-runtime-test must check Cubestor control socket" >&2; exit 1; }
 
+# cubestord derives worker threads automatically by default (threads commented out
+# in values.yaml and omitted from cubestor.conf), while explicit positive integer
+# overrides are still validated and written to cubestor.conf.
+if grep -Eq '^[[:space:]]*threads[[:space:]]*=' "$TMP_DIR/on.yaml"; then
+  echo "default cubestor.conf must omit threads so cubestord derives worker threads automatically" >&2
+  exit 1
+fi
+helm template cs-threads-explicit "$CHART_DIR" $COMMON_SETS \
+  --set cubeCubestor.enabled=true \
+  --set cubeCubestor.daemon.threads=32 > "$TMP_DIR/threads-32.yaml"
+grep -Eq '^[[:space:]]*threads = 32$' "$TMP_DIR/threads-32.yaml" \
+  || { echo "explicit cubeCubestor.daemon.threads=32 must emit threads = 32 in cubestor.conf" >&2; exit 1; }
+helm template cs-threads-null "$CHART_DIR" $COMMON_SETS \
+  --set cubeCubestor.enabled=true \
+  --set cubeCubestor.daemon.threads=null > "$TMP_DIR/threads-null.yaml"
+if grep -Eq '^[[:space:]]*threads[[:space:]]*=' "$TMP_DIR/threads-null.yaml"; then
+  echo "cubeCubestor.daemon.threads=null must omit threads from cubestor.conf" >&2
+  exit 1
+fi
+expect_fail cs-threads-zero "must be >= 1" \
+  --set cubeCubestor.enabled=true \
+  --set cubeCubestor.daemon.threads=0
+expect_fail cs-threads-non-numeric "must be a non-negative integer" \
+  --set cubeCubestor.enabled=true \
+  --set-string cubeCubestor.daemon.threads=abc
+
+cp -a "$CHART_DIR" "$TMP_DIR/notes-chart"
+{ printf 'notes: |\n'; sed 's/^/  /' "$TMP_DIR/notes-chart/templates/NOTES.txt"; } \
+  > "$TMP_DIR/notes-chart/templates/notes-render.yaml"
+render_notes() {
+  helm template cs-notes "$TMP_DIR/notes-chart" $COMMON_SETS \
+    --show-only templates/notes-render.yaml "$@"
+}
+render_notes > "$TMP_DIR/notes-install.txt"
+if grep -Fq 'NOTE (Cubestor worker threads):' "$TMP_DIR/notes-install.txt"; then
+  echo "fresh install NOTES.txt must not emit the upgrade threads note" >&2
+  exit 1
+fi
+render_notes --is-upgrade > "$TMP_DIR/notes-upgrade-auto.txt"
+grep -Fq 'NOTE (Cubestor worker threads):' "$TMP_DIR/notes-upgrade-auto.txt" \
+  || { echo "upgrade NOTES.txt must explain auto-derived worker threads" >&2; exit 1; }
+grep -Fq 'auto-derives worker threads from online CPUs' "$TMP_DIR/notes-upgrade-auto.txt" \
+  || { echo "upgrade NOTES.txt must mention CPU auto-derivation" >&2; exit 1; }
+render_notes --is-upgrade --set cubeCubestor.daemon.threads=16 > "$TMP_DIR/notes-upgrade-16.txt"
+grep -Fq 'cubeCubestor.daemon.threads=16 (previous default) is still set' "$TMP_DIR/notes-upgrade-16.txt" \
+  || { echo "upgrade NOTES.txt with legacy threads=16 must hint how to switch to auto" >&2; exit 1; }
+render_notes --is-upgrade --set cubeCubestor.daemon.threads=32 > "$TMP_DIR/notes-upgrade-32.txt"
+if grep -Fq 'NOTE (Cubestor worker threads):' "$TMP_DIR/notes-upgrade-32.txt"; then
+  echo "custom threads=32 on upgrade must not nag about default 16 or auto-derivation" >&2
+  exit 1
+fi
+
 echo "cubestor chart guard passed"

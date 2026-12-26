@@ -2634,6 +2634,21 @@ if (legacy_proxy_image_tag
         "CUBE_SANDBOX_CUBE_PROXY_IMAGE=%s" % legacy_proxy_image_tag,
     ))
 
+# Comment out untouched legacy CUBE_CUBESTOR_THREADS=16 on upgrade so cubestord
+# auto-derives worker threads; preserve explicit overrides and post-migration values.
+_new_t = new_overrides.get("CUBE_CUBESTOR_THREADS", "").strip().strip("\"'")
+_old_t = old_values.get("CUBE_CUBESTOR_THREADS", "").strip().strip("\"'")
+_base_t = old_baseline_vals.get("CUBE_CUBESTOR_THREADS", "").strip().strip("\"'")
+if _new_t:
+    old_values["CUBE_CUBESTOR_THREADS"] = new_overrides["CUBE_CUBESTOR_THREADS"]
+    explicit.append("CUBE_CUBESTOR_THREADS")
+elif "CUBE_CUBESTOR_THREADS" in old_values and (
+    not _old_t or (_old_t == "16" and (not has_baseline or _base_t == "16"))
+):
+    old_values.pop("CUBE_CUBESTOR_THREADS")
+    if _old_t:
+        migrated_legacy.append(("CUBE_CUBESTOR_THREADS", _old_t, "auto"))
+
 # Old-only keys (present in old runtime, absent from the new template) are
 # host/user specific (NODE_IP, ROLE, control-plane addr, custom vars). Never
 # drop them: append verbatim so the running system keeps working.

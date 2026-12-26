@@ -622,6 +622,10 @@ if [[ "${INSTALL_MODE}" == "upgrade" ]]; then
   if [[ -z "${MERGE_OLD_BASELINE}" ]]; then
     log "note: no env.example baseline from the previous install; used two-way merge. Future upgrades will use a full three-way merge."
   fi
+  if grep -Fq '  ^ CUBE_CUBESTOR_THREADS:' "${ENV_DIFF_FILE}"; then
+    unset CUBE_CUBESTOR_THREADS
+    log "NOTE: CUBE_CUBESTOR_THREADS=16 was commented out on upgrade; cubestord now auto-derives worker threads from online CPUs (4x, clamped to 16..=256). Uncomment it in ${INSTALL_PREFIX}/.one-click.env to set a custom value."
+  fi
 
   # Override bundle/default values with the merged (old-priority) env so the
   # rest of the installer keeps the user's existing configuration.
@@ -2384,7 +2388,11 @@ CUBE_CUBESTOR_NVME_IO_QUEUES="${CUBE_CUBESTOR_NVME_IO_QUEUES:-4}"
 CUBE_CUBESTOR_NVME_PORT="${CUBE_CUBESTOR_NVME_PORT:-4420}"
 CUBE_CUBESTOR_NBD_PORT="${CUBE_CUBESTOR_NBD_PORT:-10809}"
 CUBE_CUBESTOR_UBLK_PORT="${CUBE_CUBESTOR_UBLK_PORT:-10810}"
-CUBE_CUBESTOR_THREADS="${CUBE_CUBESTOR_THREADS:-16}"
+CUBE_CUBESTOR_THREADS="${CUBE_CUBESTOR_THREADS:-}"
+if [[ -n "${CUBE_CUBESTOR_THREADS}" ]]; then
+  [[ "${CUBE_CUBESTOR_THREADS}" =~ ^[1-9][0-9]*$ ]] \
+    || die "CUBE_CUBESTOR_THREADS must be a positive integer (got: '${CUBE_CUBESTOR_THREADS}')"
+fi
 CUBE_CUBESTOR_LOG_LEVEL="${CUBE_CUBESTOR_LOG_LEVEL:-info}"
 CUBE_CUBESTOR_CONTROL_SOCKET="${CUBE_CUBESTOR_CONTROL_SOCKET:-/run/cubestor/cubestord.ctl}"
 CUBE_CUBESTOR_CUBESTORCLI_PATH="${CUBE_CUBESTOR_CUBESTORCLI_PATH:-/usr/local/bin/cubestorcli}"
@@ -2878,7 +2886,11 @@ upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_NVME_IO_QUEUES" "${CUBE_CUBES
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_NVME_PORT" "${CUBE_CUBESTOR_NVME_PORT}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_NBD_PORT" "${CUBE_CUBESTOR_NBD_PORT}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_UBLK_PORT" "${CUBE_CUBESTOR_UBLK_PORT}"
-upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_THREADS" "${CUBE_CUBESTOR_THREADS}"
+if [[ -n "${CUBE_CUBESTOR_THREADS}" ]]; then
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_THREADS" "${CUBE_CUBESTOR_THREADS}"
+else
+  remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_THREADS"
+fi
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_LOG_LEVEL" "${CUBE_CUBESTOR_LOG_LEVEL}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_CONTROL_SOCKET" "${CUBE_CUBESTOR_CONTROL_SOCKET}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_CUBESTORCLI_PATH" "${CUBE_CUBESTOR_CUBESTORCLI_PATH}"

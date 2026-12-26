@@ -51,7 +51,8 @@ setup() {
   UBLK_PORT=10810
   NVME_IO_QUEUES=4
   unset CUBE_CUBESTOR_RECLAIM CUBE_CUBESTOR_RECLAIM_LOW CUBE_CUBESTOR_RECLAIM_HIGH \
-    CUBE_CUBESTOR_RECLAIM_INTERVAL CUBE_CUBESTOR_SYNC_IOPS CUBE_CUBESTOR_SYNC_BANDWIDTH
+    CUBE_CUBESTOR_RECLAIM_INTERVAL CUBE_CUBESTOR_SYNC_IOPS CUBE_CUBESTOR_SYNC_BANDWIDTH \
+    CUBE_CUBESTOR_THREADS
   write_cubestor_conf >/dev/null
 }
 
@@ -127,6 +128,31 @@ write_cubestor_conf >/dev/null
 [[ -f "${CUBESTOR_CONF}" ]] || fail "cubestor.conf not written"
 grep -q 'Shared by cubestord and cubestorcli' "${CUBESTOR_CONF}" \
   || fail "generated header missing"
+
+echo "== threads is omitted by default (auto-derived) and emitted when CUBE_CUBESTOR_THREADS is explicitly set"
+setup
+if grep -Eq '^[[:space:]]*threads[[:space:]]*=' "${CUBESTOR_CONF}"; then
+  fail "cubestor.conf must not emit threads when CUBE_CUBESTOR_THREADS is unset"
+fi
+export CUBE_CUBESTOR_THREADS=32
+write_cubestor_conf >/dev/null
+grep -qx 'threads = 32' "${CUBESTOR_CONF}" \
+  || fail "explicit CUBE_CUBESTOR_THREADS=32 must be written to cubestor.conf"
+awk '
+  /^\[common\]/   { cm = NR }
+  /^\[frontend\]/ { fe = NR }
+  /^threads = 32$/ { seen = NR }
+  END { if (!(seen && cm && fe && seen > cm && seen < fe)) exit 1 }
+' "${CUBESTOR_CONF}" || fail "threads must stay inside [common]"
+for bad_threads in 0 -4 abc 1.5; do
+  export CUBE_CUBESTOR_THREADS="${bad_threads}"
+  if ( write_cubestor_conf ) >"${TMP_DIR}/bad-threads.out" 2>&1; then
+    fail "invalid CUBE_CUBESTOR_THREADS='${bad_threads}' must be rejected"
+  fi
+  grep -Fq 'CUBE_CUBESTOR_THREADS must be a positive integer' "${TMP_DIR}/bad-threads.out" \
+    || fail "invalid CUBE_CUBESTOR_THREADS='${bad_threads}' error must explain positive integer requirement"
+done
+unset CUBE_CUBESTOR_THREADS
 
 echo "== ublk emits default port 10810 and unsupported frontends fail fast"
 setup

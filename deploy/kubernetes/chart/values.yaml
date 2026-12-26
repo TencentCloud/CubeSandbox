@@ -1405,7 +1405,8 @@ cubeCubestor:
     # Kernel module parameter for ublk mode (applied on first modprobe ublk_drv).
     ublksMax: 10240
   daemon:
-    threads: 16
+    # Leave commented out to let cubestord auto-derive worker threads from online CPUs (4x, clamped to 16..=256).
+    # threads: 16
     logLevel: info
     verifyCrc: false
     verifyPolicy: abort
