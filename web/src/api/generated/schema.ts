@@ -659,7 +659,10 @@ export interface components {
         };
         /** @description Request body for POST /sandboxes/{id}/snapshots. */
         CreateSnapshotRequest: {
-            /** @description CoW backend (xfs | jfs | cubestor). Empty means xfs. */
+            /**
+             * @description Compatibility field. Snapshots use the sandbox's stored CoW backend
+             *     (xfs | jfs | cubestor).
+             */
             backend?: string | null;
             /** @description Deprecated E2B alias for `memory`; false means fs-only. */
             keepMemory?: boolean | null;
@@ -713,6 +716,12 @@ export interface components {
             env?: string[] | null;
             /** @description Ports the container listens on. */
             exposedPorts?: number[] | null;
+            /**
+             * @description Extra /etc/hosts entries for sandboxes created from this template.
+             *     Each entry is an address plus the names that resolve to it. Cubelet
+             *     writes them at start; they are not stored in the rootfs image.
+             */
+            hosts?: components["schemas"]["TemplateHost"][] | null;
             /** @description Container image reference, e.g. `registry.example.com/code:latest`. */
             image: string;
             instanceType?: string | null;
@@ -1288,7 +1297,11 @@ export interface components {
         };
         /** @description Request body for POST /sandboxes/{id}/rollback. */
         RollbackRequest: {
-            /** @description CoW backend (xfs | jfs | cubestor). Empty means Cubelet uses the snapshot catalog. */
+            /**
+             * @description Compatibility field. Rollback uses the snapshot's stored CoW backend,
+             *     falling back to the saved sandbox spec if the snapshot has none
+             *     (xfs | jfs | cubestor).
+             */
             backend?: string | null;
             snapshotID: string;
         };
@@ -1572,6 +1585,7 @@ export interface components {
         /** @description Response for GET /templates/:id/builds/:bid/status */
         TemplateBuildStatus: {
             buildID: string;
+            diagnostics?: Record<string, never>;
             message: string;
             /** Format: int32 */
             progress: number;
@@ -1627,6 +1641,13 @@ export interface components {
             status: string;
             templateID: string;
             version?: string | null;
+        };
+        /** @description One extra /etc/hosts entry supplied when creating a template. */
+        TemplateHost: {
+            /** @description Names that resolve to `ip`. */
+            hostnames: string[];
+            /** @description Address written into /etc/hosts. */
+            ip: string;
         };
         TemplateLifecycle: {
             postStart?: null | components["schemas"]["TemplateLifecycleHook"];
@@ -2758,7 +2779,12 @@ export interface operations {
                 nextToken?: string;
                 /** @description Filter by snapshot name or ID. (E2B SDK `list_snapshots` gained `name` in v2.33.0) */
                 name?: string;
-                /** @description Filter by CoW backend (xfs | jfs | cubestor). */
+                /**
+                 * @description Filter by CoW backend (xfs | jfs | cubestor).
+                 *     Blank means no filter. Historical snapshots without a backend match xfs.
+                 *     Aliases: cow, cubecow, reflink and xfscow match xfs; juicefs matches jfs.
+                 *     Filtering happens before pagination. Keep the same backend when following nextToken.
+                 */
                 backend?: string;
             };
             header?: never;
@@ -2774,6 +2800,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SnapshotListItem"][];
+                };
+            };
+            /** @description Unsupported snapshot backend filter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
             /** @description Unexpected backend error */
@@ -3285,7 +3320,19 @@ export interface operations {
     };
     get_template_build_logs: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Exclusive event cursor */
+                since?: number;
+                /** @description Page size, 1 to 500 */
+                limit?: number;
+                /** @description Initial offset, mutually exclusive with since */
+                offset?: number;
+                component?: string;
+                node?: string;
+                level?: string;
+                /** @description 1 streams pages as server-sent events for up to 2 minutes */
+                follow?: number;
+            };
             header?: never;
             path: {
                 /** @description Template identifier */
@@ -3297,7 +3344,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Build logs (JSON) */
+            /** @description Build logs (JSON or SSE) */
             200: {
                 headers: {
                     [name: string]: unknown;

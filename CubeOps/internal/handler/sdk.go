@@ -574,13 +574,22 @@ func (h *SDKHandler) ListSnapshots(c *gin.Context) {
 	params := map[string]string{
 		"instance_type": sdkInstanceType,
 	}
-	for _, k := range []string{"sandbox_id", "name", "status", "limit", "next_token"} {
+	for _, k := range []string{"sandbox_id", "name", "backend", "status", "limit", "next_token"} {
 		if v := c.Query(k); v != "" {
 			params[k] = v
 		}
 	}
 	raw, err := h.cm.ListSnapshots(c.Request.Context(), params)
 	if err != nil {
+		// CubeMaster also uses 130400 for storage errors. Only the backend
+		// filter rejection is a client error.
+		var cmErr *cubemaster.CMError
+		if errors.As(err, &cmErr) && cmErr.RetCode == 130400 && strings.HasPrefix(cmErr.RetMsg, "snapshot_backend_invalid:") {
+			ctx := updateTraceAndLogger(c.Request.Context(), cubelog.GetTraceInfo(c.Request.Context()), "", sdkInstanceType, cmErr.RetCode)
+			logging.G(ctx).Errorf("sdk: invalid snapshot backend: %s", cmErr.RetMsg)
+			httputil.WriteError(c, http.StatusBadRequest, cmErr.RetMsg)
+			return
+		}
 		writeCMError(c, err)
 		return
 	}

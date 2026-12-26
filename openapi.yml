@@ -801,7 +801,11 @@ paths:
           type: string
       - name: backend
         in: query
-        description: Filter by CoW backend (xfs | jfs | cubestor).
+        description: |-
+          Filter by CoW backend (xfs | jfs | cubestor).
+          Blank means no filter. Historical snapshots without a backend match xfs.
+          Aliases: cow, cubecow, reflink and xfscow match xfs; juicefs matches jfs.
+          Filtering happens before pagination. Keep the same backend when following nextToken.
         required: false
         schema:
           type: string
@@ -814,6 +818,12 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/SnapshotListItem'
+        '400':
+          description: Unsupported snapshot backend filter
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
         '500':
           description: Unexpected backend error
           content:
@@ -1228,9 +1238,56 @@ paths:
         required: true
         schema:
           type: string
+      - name: since
+        in: query
+        description: Exclusive event cursor
+        required: false
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+      - name: limit
+        in: query
+        description: Page size, 1 to 500
+        required: false
+        schema:
+          type: integer
+          format: int32
+          minimum: 0
+      - name: offset
+        in: query
+        description: Initial offset, mutually exclusive with since
+        required: false
+        schema:
+          type: integer
+          format: int32
+          minimum: 0
+      - name: component
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: node
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: level
+        in: query
+        required: false
+        schema:
+          type: string
+      - name: follow
+        in: query
+        description: 1 streams pages as server-sent events for up to 2 minutes
+        required: false
+        schema:
+          type: integer
+          format: int32
+          minimum: 0
       responses:
         '200':
-          description: Build logs (JSON)
+          description: Build logs (JSON or SSE)
         '404':
           description: Build not found
           content:
@@ -1965,7 +2022,9 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend (xfs | jfs | cubestor). Empty means xfs.
+          description: |-
+            Compatibility field. Snapshots use the sandbox's stored CoW backend
+            (xfs | jfs | cubestor).
         keepMemory:
           type:
           - boolean
@@ -2083,6 +2142,16 @@ components:
             format: int32
             minimum: 0
           description: Ports the container listens on.
+        hosts:
+          type:
+          - array
+          - 'null'
+          items:
+            $ref: '#/components/schemas/TemplateHost'
+          description: |-
+            Extra /etc/hosts entries for sandboxes created from this template.
+            Each entry is an address plus the names that resolve to it. Cubelet
+            writes them at start; they are not stored in the rootfs image.
         image:
           type: string
           description: Container image reference, e.g. `registry.example.com/code:latest`.
@@ -3131,7 +3200,10 @@ components:
           type:
           - string
           - 'null'
-          description: CoW backend (xfs | jfs | cubestor). Empty means Cubelet uses the snapshot catalog.
+          description: |-
+            Compatibility field. Rollback uses the snapshot's stored CoW backend,
+            falling back to the saved sandbox spec if the snapshot has none
+            (xfs | jfs | cubestor).
         snapshotID:
           type: string
     RollbackResponse:
@@ -3708,6 +3780,8 @@ components:
       properties:
         buildID:
           type: string
+        diagnostics:
+          type: object
         message:
           type: string
         progress:
@@ -3842,6 +3916,21 @@ components:
           type:
           - string
           - 'null'
+    TemplateHost:
+      type: object
+      description: One extra /etc/hosts entry supplied when creating a template.
+      required:
+      - ip
+      - hostnames
+      properties:
+        hostnames:
+          type: array
+          items:
+            type: string
+          description: Names that resolve to `ip`.
+        ip:
+          type: string
+          description: Address written into /etc/hosts.
     TemplateLifecycle:
       type: object
       properties:

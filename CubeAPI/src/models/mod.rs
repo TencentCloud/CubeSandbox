@@ -1126,7 +1126,8 @@ pub struct CreateSnapshotRequest {
     /// Lifetime from READY in seconds; omitted or zero means no expiration.
     #[serde(default, rename = "ttlSeconds", alias = "ttl_seconds")]
     pub ttl_seconds: Option<i64>,
-    /// CoW backend (xfs | jfs | cubestor). Empty means xfs.
+    /// Compatibility field. Snapshots use the sandbox's stored CoW backend
+    /// (xfs | jfs | cubestor).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
     /// Snapshot artifact mode: full | fs-only | filesystem (E2B alias).
@@ -1177,6 +1178,9 @@ pub struct ListSnapshotsQuery {
     /// Filter by snapshot name or ID. (E2B SDK `list_snapshots` gained `name` in v2.33.0)
     pub name: Option<String>,
     /// Filter by CoW backend (xfs | jfs | cubestor).
+    /// Blank means no filter. Historical snapshots without a backend match xfs.
+    /// Aliases: cow, cubecow, reflink and xfscow match xfs; juicefs matches jfs.
+    /// Filtering happens before pagination. Keep the same backend when following nextToken.
     pub backend: Option<String>,
 }
 
@@ -1210,7 +1214,9 @@ pub struct SnapshotListItem {
 pub struct RollbackRequest {
     #[serde(rename = "snapshotID")]
     pub snapshot_id: String,
-    /// CoW backend (xfs | jfs | cubestor). Empty means Cubelet uses the snapshot catalog.
+    /// Compatibility field. Rollback uses the snapshot's stored CoW backend,
+    /// falling back to the saved sandbox spec if the snapshot has none
+    /// (xfs | jfs | cubestor).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
 }

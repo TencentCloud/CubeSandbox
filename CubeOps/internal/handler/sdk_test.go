@@ -378,6 +378,55 @@ func TestSDK_ListSnapshots_ForwardsName(t *testing.T) {
 	}
 }
 
+func TestSDK_ListSnapshots_ForwardsBackend(t *testing.T) {
+	master := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/cube/snapshot" {
+			t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL)
+		}
+		q := r.URL.Query()
+		for key, want := range map[string]string{
+			"backend": "cubestor", "name": "prod", "sandbox_id": "sb-1", "status": "READY",
+			"limit": "2", "next_token": "4", "instance_type": "cubebox",
+		} {
+			if got := q.Get(key); got != want {
+				t.Errorf("CubeMaster %s = %q, want %q", key, got, want)
+			}
+		}
+		if q.Has("other") {
+			t.Error("unexpected query parameter forwarded to CubeMaster")
+		}
+		fmt.Fprint(w, `{"ret":{"ret_code":0},"data":[],"next_token":"6"}`)
+	}))
+	defer master.Close()
+	r := newSDKRouter(t, cubemaster.New(master.URL))
+	w := httptestRecorder(t, r, "GET", "/api/v1/sdk/snapshots?backend=cubestor&name=prod&sandbox_id=sb-1"+
+		"&status=READY&limit=2&next_token=4&instance_type=other&other=ignored")
+	if w.Code != http.StatusOK || w.Header().Get("X-Next-Token") != "6" {
+		t.Fatalf("status = %d, headers = %v, body = %s", w.Code, w.Header(), w.Body.String())
+	}
+}
+
+func TestSDK_ListSnapshots_InvalidBackend(t *testing.T) {
+	const invalid = "snapshot_backend_invalid: unsupported backend nfs"
+	for _, tc := range []struct {
+		message string
+		status  int
+	}{
+		{invalid, http.StatusBadRequest},
+		{"database is locked", http.StatusBadGateway},
+	} {
+		r := newSDKRouter(t, &fakeCM{
+			listSnapshots: func(_ context.Context, _ map[string]string) (json.RawMessage, error) {
+				return nil, &cubemaster.CMError{RetCode: 130400, RetMsg: tc.message}
+			},
+		})
+		code, body := doJSON(t, r, "GET", "/api/v1/sdk/snapshots?backend=nfs", "")
+		if code != tc.status || (code == http.StatusBadRequest && body["error"] != invalid) {
+			t.Errorf("%q: status = %d, want %d; body = %v", tc.message, code, tc.status, body)
+		}
+	}
+}
+
 // TestSDK_ListSnapshots_Empty verifies the SDK returns [] (not a {requestID}
 // object) when CubeMaster omits `data` for an empty list.
 func TestSDK_ListSnapshots_Empty(t *testing.T) {
