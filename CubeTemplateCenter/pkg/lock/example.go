@@ -10,15 +10,22 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"gorm.io/gorm"
 )
 
 const sessionLockReleaseTimeout = 5 * time.Second
 
+var errSessionLockNotHeld = errors.New("release lock: current session did not hold lock")
+
 // withSessionLock runs fn while holding a lock on a pinned database session.
 // On contention it skips fn and returns busyErr; nil means a successful skip.
-// Unlock has its own timeout independent of caller cancellation. If lock
-// ownership is uncertain after acquisition or release, the session is discarded.
+// The label identifies the lock in errors and warnings.
+//
+// Unlock has its own timeout independent of caller cancellation. If unlock
+// fails but discarding the session succeeds, warn and preserve fn's result:
+// a build may already have reported BUILT. A failed discard or unexpected
+// loss of lock ownership is returned alongside any callback error.
 func withSessionLock(
 	ctx context.Context,
 	db *gorm.DB,
@@ -60,11 +67,9 @@ func withSessionLock(
 				retErr = errors.Join(retErr, fmt.Errorf("%s: release lock: %w", label, releaseErr), discardErr)
 				return
 			}
-			// The callback may already have reported BUILT. Once the session
-			// is discarded, warn without turning completed work into a failure.
-			sess.Logger.Warn(releaseCtx, "%s: unlock failed, discarded pinned session: %v", label, releaseErr)
+			log.G(releaseCtx).Warnf("%s: unlock failed, discarded pinned session: %v", label, releaseErr)
 		} else if !released {
-			sess.Logger.Warn(releaseCtx, "%s: session no longer held the lock at release", label)
+			retErr = errors.Join(retErr, fmt.Errorf("%s: %w", label, errSessionLockNotHeld))
 		}
 	}()
 

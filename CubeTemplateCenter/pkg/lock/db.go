@@ -170,20 +170,15 @@ func ReleaseSessionLock(sess *gorm.DB, name string) (bool, error) {
 }
 
 // PinConn returns a *gorm.DB pinned to a single *sql.Conn so that
-// TrySessionLock / ReleaseSessionLock share the same session. The caller
-// must close the connection and discard it first if lock ownership is uncertain.
+// TrySessionLock and ReleaseSessionLock share the same session. It uses
+// context.Background() for both the pool wait and the returned session.
+// Prefer WithBuildLock or WithReconcileLock for cancellation-aware acquisition
+// and automatic cleanup.
 //
-// PinConn uses context.Background() for both the pool wait and the returned
-// session. Prefer WithBuildLock or WithReconcileLock when acquisition should
-// respect caller cancellation and unlock needs an independent timeout.
-//
-// Typical usage:
-//
-//	conn, sess, err := lock.PinConn(db)
-//	if err != nil { return err }
-//	defer conn.Close()
-//	ok, err := lock.TrySessionLock(sess, name)
-//	...
+// Before closing the connection, release any acquired lock on the same session
+// using PinnedSessionWithContext with a timeout independent of caller cancellation.
+// If acquisition or release leaves ownership uncertain, call DiscardPinnedSession
+// before closing so the connection cannot return to the pool holding a lock.
 func PinConn(db *gorm.DB) (*sql.Conn, *gorm.DB, error) {
 	return pinConnContext(context.Background(), db)
 }

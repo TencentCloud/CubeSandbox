@@ -16,6 +16,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
+	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -131,13 +133,6 @@ func openFakeLockDB(t *testing.T, dialect string) (*gorm.DB, *fakeLockServer) {
 	return db, srv
 }
 
-type warningRecorder struct {
-	logger.Interface
-	warned bool
-}
-
-func (r *warningRecorder) Warn(context.Context, string, ...any) { r.warned = true }
-
 type lockFunc func(context.Context, *gorm.DB, func() error) error
 
 func TestSessionLock(t *testing.T) {
@@ -214,12 +209,16 @@ func testSessionLock(t *testing.T, dialect string, run lockFunc, name string, bu
 		{"unlock_error", true, nil},
 		{"both_errors", true, errors.New("callback failed")},
 		{"not_owner", false, nil},
+		{"not_owner_with_callback_error", false, errors.New("callback failed")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, srv := openFakeLockDB(t, dialect)
-			logs := &warningRecorder{Interface: db.Logger}
-			db.Logger = logs
-			err := run(t.Context(), db, func() error {
+			var logs strings.Builder
+			testLog := CubeLog.GetLogger(t.Name())
+			testLog.SetOutput(&logs)
+			defer testLog.SetConsole()
+			ctx := log.WithLogger(t.Context(), CubeLog.NewEntry(testLog))
+			err := run(ctx, db, func() error {
 				if tc.unlockError {
 					srv.failRelease = true
 				} else {
@@ -231,8 +230,20 @@ func testSessionLock(t *testing.T, dialect string, run lockFunc, name string, bu
 			if discarded != tc.unlockError || srv.owner != nil {
 				t.Fatalf("discarded=%v, lock held=%v", discarded, srv.owner != nil)
 			}
-			if !errors.Is(err, tc.callbackErr) || !logs.warned {
-				t.Fatalf("err=%v warned=%v, want err=%v warned=true", err, logs.warned, tc.callbackErr)
+			if tc.callbackErr != nil && !errors.Is(err, tc.callbackErr) {
+				t.Fatalf("lost callback error: %v", err)
+			}
+			if !tc.unlockError {
+				if !errors.Is(err, errSessionLockNotHeld) {
+					t.Fatalf("expected ownership error, got %v", err)
+				}
+				return
+			}
+			if err != tc.callbackErr {
+				t.Fatalf("discard changed callback result: got %v, want %v", err, tc.callbackErr)
+			}
+			if !strings.Contains(logs.String(), "WARN") || !strings.Contains(logs.String(), "unlock read timeout") {
+				t.Fatalf("expected unlock warning in %q", logs.String())
 			}
 		})
 	}
