@@ -844,6 +844,14 @@ const snapshotTypeIncremental = "incremental"
 // unconditionally.
 const snapshotTypeSoftDirty = "soft-dirty"
 
+// snapshotTypeCompressedDirty asks that only the guest-modified (pagemap_anon)
+// pages be compressed where they lie, while the VM is stopped, into a separate
+// stream file while keeping the reflink-cloned base memory image untouched
+// (Sabre, OSDI 2024): the hypervisor names those pages to a process beside
+// Cubelet (see storage/memory_snapshot.go) and writes nothing itself. Only the
+// shim can take such a snapshot, see captureSnapshotWithShim.
+const snapshotTypeCompressedDirty = "compressed-dirty"
+
 // normalizeSnapshotType defaults to snapshotTypeFull when an empty value is
 // supplied so callers that don't care (legacy code paths) keep producing full
 // snapshots.
@@ -855,6 +863,8 @@ func normalizeSnapshotType(snapshotType string) string {
 		return snapshotTypeIncremental
 	case snapshotTypeSoftDirty:
 		return snapshotTypeSoftDirty
+	case snapshotTypeCompressedDirty:
+		return snapshotTypeCompressedDirty
 	case "", snapshotTypeFull:
 		return snapshotTypeFull
 	default:

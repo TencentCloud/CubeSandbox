@@ -425,6 +425,10 @@ func (l *local) init(ic *plugin.InitContext) error {
 				return fmt.Errorf("%v  MkdirAll failed:%v", d, err.Error())
 			}
 		}
+		if DirtySnapshotsOn() {
+			removeWhatTheProcessesLeft(l.config.DataPath)
+			removeWhatTheSnappersLeft()
+		}
 		if err := l.initDb(); err != nil {
 			return err
 		}
@@ -956,6 +960,8 @@ func (l *local) Create(ctx context.Context, opts *workflow.CreateContext) (retEr
 		if releaseMemory != nil {
 			releaseMemory()
 		}
+		// The VM will not start: nobody comes for the memory the prefetcher holds.
+		stopPrefetchOf(opts.SandboxID)
 		if cleanupErr := l.cleanupCreateResult(ctx, result, opts); cleanupErr != nil {
 			retErr = ret.Errorf(errorcode.ErrorCode_CreateStorageFailed, "%v (cleanup failed: %v)", retErr, cleanupErr)
 		}
@@ -964,7 +970,7 @@ func (l *local) Create(ctx context.Context, opts *workflow.CreateContext) (retEr
 		log.G(ctx).Fatalf("Create panic info:%s, stack:%s", panicError, string(debug.Stack()))
 		retErr = ret.Errorf(errorcode.ErrorCode_CreateStorageFailed, "%s", panicError)
 	})
-	var restoreMemoryVolURL string
+	var restoreMemoryVolURL, importedMemoryVol string
 	eg, groupCtx := errgroup.WithContext(ctx)
 	eg.Go(func() error {
 		var err error
@@ -983,12 +989,13 @@ func (l *local) Create(ctx context.Context, opts *workflow.CreateContext) (retEr
 		return err
 	})
 	eg.Go(func() error {
-		url, release, err := l.prefetchRestoreMemoryVolURL(groupCtx, opts)
+		url, release, imported, err := l.prefetchRestoreMemoryVolURL(groupCtx, opts)
 		if err != nil {
 			return err
 		}
 		restoreMemoryVolURL = url
 		releaseMemory = release
+		importedMemoryVol = imported
 		return nil
 	})
 	err = eg.Wait()
@@ -996,6 +1003,13 @@ func (l *local) Create(ctx context.Context, opts *workflow.CreateContext) (retEr
 		return ret.WrapWithDefaultError(err, errorcode.ErrorCode_CreateStorageFailed)
 	}
 	result.RestoreMemoryVolURL = restoreMemoryVolURL
+	result.ImportedMemoryVol = importedMemoryVol
+	if f := prefetcherFor(opts.SandboxID); f != nil {
+		// The snapshot is restored by mapping its base image and having the
+		// modified pages written over it before the VM starts: the hypervisor
+		// hands the memory to the prefetcher on this socket.
+		result.RestoreMemoryPrefetchSock = f.Sock
+	}
 
 	start := time.Now()
 	err = l.writeBackendFileInfo(ctx, opts.SandboxID, result)
@@ -1069,33 +1083,37 @@ func (l *local) cleanupCreateResult(ctx context.Context, result *StorageInfo, cr
 }
 
 // prefetchRestoreMemoryVolURL resolves the memory image the shim restores from.
-func (l *local) prefetchRestoreMemoryVolURL(ctx context.Context, opts *workflow.CreateContext) (string, func(), error) {
+// With it come what Create undoes when the VM does not start after all (nil
+// when there is nothing), and the memory volume the sandbox was given of its
+// own, if any: a sandbox resumed from an encoded pause package runs on a
+// decoded copy, which Destroy deletes.
+func (l *local) prefetchRestoreMemoryVolURL(ctx context.Context, opts *workflow.CreateContext) (string, func(), string, error) {
 	var release func()
 	if opts == nil || opts.ReqInfo == nil || opts.IsCreateSnapshot() {
-		return "", nil, nil
+		return "", nil, "", nil
 	}
 	// A cold boot starts a fresh VM without guest memory: there is no memory
 	// artifact to resolve, and looking one up would either fail on a node that
 	// never had the package or attach the pre-restart image to a new VM.
 	if opts.IsColdBoot() {
-		return "", nil, nil
+		return "", nil, "", nil
 	}
 	// Emptydir / file pools do not use the cubecow snapshot catalog.
 	if !l.useCowStorage() {
-		return "", nil, nil
+		return "", nil, "", nil
 	}
 	snapshotID, ok := opts.GetSnapshotTemplateID()
 	if !ok {
-		return "", nil, nil
+		return "", nil, "", nil
 	}
 	annotations := opts.ReqInfo.GetAnnotations()
 	// Do not trust AnnotationVMSnapshotMemoryVolURL: it may be a stale
 	// file:///dev/nvmeXn1 from a previous activate on this or another node.
 	// Always resolve the catalog vol name and Activate for the live path.
 	backend := createContextStorageBackend(opts)
-	volumeName, volumeKind, err := l.resolveSnapshotMemoryVolFromCatalog(ctx, backend, annotations)
+	volumeName, volumeKind, entry, err := l.resolveSnapshotMemoryVolFromCatalog(ctx, backend, annotations)
 	if err != nil {
-		return "", nil, err
+		return "", nil, "", err
 	}
 	if volumeName == "" {
 		// Only a runtime snapshot or a pause package must carry memory: both
@@ -1108,18 +1126,22 @@ func (l *local) prefetchRestoreMemoryVolURL(ctx context.Context, opts *workflow.
 			if reference == "" {
 				reference = opts.GetSandboxID()
 			}
-			return "", nil, fmt.Errorf("%s: snapshot %s has no memory volume for memory restore",
+			return "", nil, "", fmt.Errorf("%s: snapshot %s has no memory volume for memory restore",
 				snapshotmode.ErrSnapshotMemoryMissing, reference)
 		}
-		return "", nil, nil
+		return "", nil, "", nil
+	}
+	if MemoryImageEncoded(entry) {
+		url, imported, err := l.materializeEncodedMemory(ctx, backend, opts, volumeName, volumeKind, entry)
+		return url, nil, imported, err
 	}
 	normalizedKind, err := normalizeCowKind(volumeKind)
 	if err != nil {
-		return "", nil, fmt.Errorf("invalid snapshot memory volume kind %q: %w", volumeKind, err)
+		return "", nil, "", fmt.Errorf("invalid snapshot memory volume kind %q: %w", volumeKind, err)
 	}
 	store, err := l.storeForBackend(backend)
 	if err != nil {
-		return "", nil, err
+		return "", nil, "", err
 	}
 	var devPath string
 	// A runtime snapshot may still be publishing. Hybrid seals its completed
@@ -1141,9 +1163,9 @@ func (l *local) prefetchRestoreMemoryVolURL(ctx context.Context, opts *workflow.
 		devPath, err = store.ResolveDevPath(ctx, volumeName, normalizedKind)
 	}
 	if err != nil {
-		return "", nil, fmt.Errorf("resolve snapshot memory volume %s: %w", volumeName, err)
+		return "", nil, "", fmt.Errorf("resolve snapshot memory volume %s: %w", volumeName, err)
 	}
-	return cowFileURLFromPath(devPath), release, nil
+	return cowFileURLFromPath(devPath), release, "", nil
 }
 
 // snapshotMemoryResolver prepares an immutable runtime snapshot before its
@@ -1157,6 +1179,99 @@ type snapshotMemoryResolver interface {
 // supported by the backend. Capture/writable paths must use ResolveDevPath.
 type readOnlyVolumeResolver interface {
 	ResolveReadOnlyDevPath(context.Context, string, string) (string, error)
+}
+
+// materializeEncodedMemory decodes an encoded memory image into a volume the
+// sandbox owns and returns that volume for the hypervisor to map. The
+// package keeps its encoded image; the sandbox's copy is raw and is what the
+// next pause or commit overlays on. It is the sandbox's imported memory disk
+// (StorageInfo.ImportedMemoryVol), which Destroy deletes.
+func (l *local) materializeEncodedMemory(
+	ctx context.Context,
+	backend string,
+	opts *workflow.CreateContext,
+	volumeName, volumeKind string,
+	entry *SnapshotCatalogEntry,
+) (string, string, error) {
+	// The id of the create context is also what the prefetcher of the sandbox
+	// is found by again (prefetcherFor), so nothing else may stand in for it.
+	owner := strings.TrimSpace(opts.GetSandboxID())
+	if owner == "" {
+		return "", "", fmt.Errorf("decoding memory volume %s needs the id of the sandbox that will own the copy", volumeName)
+	}
+	store, err := l.storeForBackend(backend)
+	if err != nil {
+		return "", "", err
+	}
+	encodedPath, err := store.ResolveDevPath(ctx, volumeName, volumeKind)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve snapshot memory volume %s: %w", volumeName, err)
+	}
+	if strings.TrimSpace(entry.MemoryEncoding) == MemoryEncodingCubeIAADirty {
+		// For a dirty-page snapshot, MemoryVol holds the raw base image
+		// (MAP_PRIVATE mapped by the hypervisor), and MemoryStream holds the
+		// compressed modified pages written over it before the VM starts.
+		if !PrefetchMemoryImage(entry.MemoryEncoding) {
+			return "", "", fmt.Errorf("snapshot memory volume %s is %s-encoded and this node has no cubeiaa codec",
+				volumeName, entry.MemoryEncoding)
+		}
+		return l.materializeDirtyMemory(ctx, owner, encodedPath, entry.ResolveMemoryStreamPath())
+	}
+	if !MemoryImageLooksEncoded(encodedPath, entry.MemoryEncoding) {
+		// Encoding replaces an image only once the encoded form is
+		// complete, so an image without the signature is guest RAM as it
+		// was written.
+		log.G(ctx).Warnf("snapshot memory volume %s is recorded as %s-encoded but is raw; mapping it as it is",
+			volumeName, entry.MemoryEncoding)
+		return cowFileURLFromPath(encodedPath), "", nil
+	}
+	cloned, err := cloneSandboxMemory(ctx, store, owner, volumeName)
+	if err != nil {
+		return "", "", fmt.Errorf("clone encoded memory %s for sandbox %s: %w", volumeName, owner, err)
+	}
+	if cloned == nil || strings.TrimSpace(cloned.FilePath) == "" {
+		return "", "", fmt.Errorf("clone encoded memory %s for sandbox %s: empty device path", volumeName, owner)
+	}
+	started := time.Now()
+	if err := DecodeMemoryImage(ctx, entry.MemoryEncoding, encodedPath, cloned.FilePath); err != nil {
+		_ = store.DeactivateByKind(ctx, cloned.VolumeName, cowKindVolume)
+		if deleteErr := store.DeleteByKind(ctx, cloned.VolumeName, cowKindVolume); deleteErr != nil {
+			log.G(ctx).Warnf("decode memory volume %s for sandbox %s failed (%v) and its clone %s was not removed: %v",
+				volumeName, owner, err, cloned.VolumeName, deleteErr)
+		}
+		return "", "", fmt.Errorf("decode memory volume %s for sandbox %s: %w", volumeName, owner, err)
+	}
+	log.G(ctx).Infof("decoded %s memory volume %s into %s for sandbox %s in %s",
+		entry.MemoryEncoding, volumeName, cloned.FilePath, owner, time.Since(started))
+	return cowFileURLFromPath(cloned.FilePath), cloned.VolumeName, nil
+}
+
+// sandboxMemoryCloner is what a Store needs to copy a memory object into the
+// memory volume a sandbox owns (sb-<id>-memory). The reflink Stores (XFS and
+// jfs, both *XfsCow) have it; the block device backend (cubestor) does not,
+// and its packages are never encoded.
+type sandboxMemoryCloner interface {
+	createOrResolveVolumeFromSnapshot(ctx context.Context, sourceSnapshot, volumeName string) (string, error)
+	ResolveDevPath(ctx context.Context, name, kind string) (string, error)
+}
+
+// cloneSandboxMemory copies the memory object sourceName into the memory
+// volume of sandboxID and returns that volume. A copy an earlier attempt of
+// the same restore left behind is reused.
+func cloneSandboxMemory(ctx context.Context, store cow.Store, sandboxID, sourceName string) (*cowVolume, error) {
+	cloner, ok := store.(sandboxMemoryCloner)
+	if !ok {
+		return nil, fmt.Errorf("store %s cannot copy a memory image into a sandbox volume", store.Name())
+	}
+	volumeName := SandboxMemoryName(sandboxID)
+	devPath, err := cloner.createOrResolveVolumeFromSnapshot(ctx, sourceName, volumeName)
+	if err != nil {
+		return nil, err
+	}
+	if resolved, err := cloner.ResolveDevPath(ctx, volumeName, cowKindVolume); err == nil && resolved != "" {
+		devPath = resolved
+	}
+	return newCowVolume(volumeName, cowKindVolume, 0, devPath), nil
 }
 
 // releaseImportedMemoryVol deletes the memory disk this sandbox cloned or
@@ -1181,20 +1296,21 @@ func (l *local) releaseImportedMemoryVol(ctx context.Context, backend string, in
 }
 
 // resolveSnapshotMemoryVolFromCatalog returns the (memory_vol, memory_kind)
-// pair for the snapshot or template referenced by annotations, looking it up
-// in cubelet's local catalog.
+// pair and the catalog entry for the snapshot or template referenced by
+// annotations, looking it up in cubelet's local catalog.
 //
 // Semantics:
-//   - No logical id annotation -> ("", "", nil): non-snapshot create path,
-//     caller skips memory prefetch entirely.
+//   - No logical id annotation -> ("", "", nil, nil): non-snapshot create
+//     path, caller skips memory prefetch entirely.
 //   - Logical id present, catalog miss -> error: deliberately fails the
 //     surrounding create flow rather than silently degrading to a cold start
 //     for what was meant to be a memory-snapshot restore.
-//   - Logical id present, catalog hit with empty memory_vol -> ("", "", nil):
-//     the snapshot/template legitimately has no memory image (e.g. rootfs-only
-//     template), so memory prefetch is correctly a no-op.
+//   - Logical id present, catalog hit with empty memory_vol ->
+//     ("", "", entry, nil): the snapshot/template legitimately has no memory
+//     image (e.g. rootfs-only template), so memory prefetch is correctly a
+//     no-op.
 //   - Logical id present, catalog hit with memory_vol -> normal restore.
-func (l *local) resolveSnapshotMemoryVolFromCatalog(ctx context.Context, backend string, annotations map[string]string) (string, string, error) {
+func (l *local) resolveSnapshotMemoryVolFromCatalog(ctx context.Context, backend string, annotations map[string]string) (string, string, *SnapshotCatalogEntry, error) {
 	storageID := strings.TrimSpace(annotations[constants.MasterAnnotationRuntimeSnapshotID])
 	if storageID == "" &&
 		annotations[constants.MasterAnnotationJFSTemplateVariantPolicy] == constants.MasterJFSTemplateVariantPolicyV1 {
@@ -1204,27 +1320,27 @@ func (l *local) resolveSnapshotMemoryVolFromCatalog(ctx context.Context, backend
 		storageID = strings.TrimSpace(annotations[constants.MasterAnnotationAppSnapshotTemplateID])
 	}
 	if storageID == "" {
-		return "", "", nil
+		return "", "", nil, nil
 	}
 	if strings.TrimSpace(backend) == "" {
 		backend = annotations[constants.MasterAnnotationStorageBackend]
 	}
 	entry, err := GetLocalSnapshotFor(ctx, backend, storageID)
 	if err != nil {
-		return "", "", fmt.Errorf("resolve snapshot %s from local catalog: %w", storageID, err)
+		return "", "", nil, fmt.Errorf("resolve snapshot %s from local catalog: %w", storageID, err)
 	}
 	if entry == nil {
-		return "", "", fmt.Errorf("snapshot %s missing from local catalog", storageID)
+		return "", "", nil, fmt.Errorf("snapshot %s missing from local catalog", storageID)
 	}
 	volumeName := strings.TrimSpace(entry.MemoryVol)
 	if volumeName == "" {
-		return "", "", nil
+		return "", "", entry, nil
 	}
 	volumeKind := strings.TrimSpace(entry.MemoryKind)
 	if volumeKind == "" {
 		volumeKind = CowKindVolume
 	}
-	return volumeName, volumeKind, nil
+	return volumeName, volumeKind, entry, nil
 }
 
 func cowFileURLFromPath(value string) string {
@@ -2187,6 +2303,13 @@ type StorageInfo struct {
 	HostDirBackendInfos map[string]*HostDirBackendInfo `json:"hostDirBackendInfos,omitempty"`
 
 	RestoreMemoryVolURL string `json:"-"`
+
+	// RestoreMemoryPrefetchSock is the Unix socket the hypervisor hands the
+	// memory to before the VM starts when the snapshot it is restored from
+	// keeps a stream of its modified pages (EnvCubeIAASnapshot=dirty): the
+	// prefetcher on it writes the decoded pages over the mapped base image.
+	// Empty when the VM maps its image itself and nothing is written over it.
+	RestoreMemoryPrefetchSock string `json:"-"`
 
 	// ImportedMemoryVol is a sandbox-private memory disk recorded by older
 	// releases. Destroy deletes it. New creates leave it empty and read the
