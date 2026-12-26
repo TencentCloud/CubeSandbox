@@ -107,6 +107,26 @@ type Node struct {
 
 	MemUsage int64 `json:"MemUsage,omitempty"`
 
+	// HasLoadMetrics marks that CpuUtil / MemUsage carry a fresh
+	// physical-load reading from the cubelet's sampler (issue #1939).
+	// When false the values are meaningless placeholders and the
+	// scheduler's physical-resource filters must fail closed instead of
+	// reading them as a zero (idle) load.
+	HasLoadMetrics bool `json:"HasLoadMetrics,omitempty"`
+
+	// LoadMetricUpdate is the cubelet-side sampling instant of the load
+	// group, and LoadMetricLocalUpdateAt is this replica's clock at the
+	// moment a *new* reading (a changed load_update_at) actually arrived.
+	// Freshness is judged with the local clock via LoadMetricLocalUpdateAt,
+	// never by comparing the cubelet clock against the master clock.
+	LoadMetricUpdate        time.Time `json:"LoadMetricUpdate,omitempty"`
+	LoadMetricLocalUpdateAt time.Time `json:"LoadMetricLocalUpdateAt,omitempty"`
+
+	// LoadUpdateRaw mirrors the load_update_at value last seen in Redis so
+	// the arrival of a new reading can be detected without cross-host clock
+	// comparisons. Internal to this process; not persisted or exported.
+	LoadUpdateRaw string `json:"-"`
+
 	DataDiskUsagePer    float64 `json:"DataDiskUsagePer,omitempty"`
 	StorageDiskUsagePer float64 `json:"StorageDiskUsagePer,omitempty"`
 	SysDiskUsagePer     float64 `json:"SysDiskUsagePer,omitempty"`
