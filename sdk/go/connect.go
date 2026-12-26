@@ -144,9 +144,7 @@ func isRoutingPage(statusCode int, mediaType string, body []byte) bool {
 	if len(trimmed) > 0 && trimmed[0] == '{' && !json.Valid(trimmed) {
 		return false
 	}
-	prefix := bytes.ToLower(trimmed[:min(len(trimmed), len("<!doctype"))])
-	bodyLooksHTML := bytes.HasPrefix(prefix, []byte("<!doctype")) || bytes.HasPrefix(prefix, []byte("<html"))
-	if mediaType == "text/html" || bodyLooksHTML {
+	if mediaType == "text/html" || hasHTMLPrefix(trimmed) {
 		return !looksLikeJSONErrorDocument(trimmed)
 	}
 	if statusCode != http.StatusNotFound || !strings.HasPrefix(mediaType, "text/") {
@@ -158,6 +156,13 @@ func isRoutingPage(statusCode int, mediaType string, body []byte) bool {
 	// A body starting with '{' is either invalid JSON or a truncated document:
 	// not positive evidence of a routing page.
 	return trimmed[0] != '{'
+}
+
+// hasHTMLPrefix reports whether a whitespace-trimmed body starts like an HTML
+// document.
+func hasHTMLPrefix(trimmed []byte) bool {
+	prefix := bytes.ToLower(trimmed[:min(len(trimmed), len("<!doctype"))])
+	return bytes.HasPrefix(prefix, []byte("<!doctype")) || bytes.HasPrefix(prefix, []byte("<html"))
 }
 
 // misroutedHTMLDiagnostic reports an HTTP 200 text/html response as a routing
