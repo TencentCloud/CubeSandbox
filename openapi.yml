@@ -159,9 +159,24 @@ paths:
         required: true
         schema:
           type: string
+      - name: sync
+        in: query
+        description: Wait for deletion to complete. Set to false to return once CubeMaster accepts the request.
+        required: false
+        schema:
+          type: boolean
+          default: true
       responses:
+        '202':
+          description: Asynchronous deletion accepted (sync=false). Cleanup may still be in progress.
         '204':
           description: Sandbox deleted
+        '400':
+          description: Invalid sandbox ID or sync parameter
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
         '404':
           description: Sandbox not found
           content:
@@ -169,7 +184,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '408':
-          description: The existing standard API request timeout expired before the synchronous delete completed
+          description: The delete request timed out
         '409':
           description: Sandbox state conflicts with deletion
           content:

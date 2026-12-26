@@ -313,11 +313,21 @@ mod tests {
         TestServer::new(build_router(state)).expect("router should build")
     }
 
-    #[tokio::test]
-    async fn delete_paused_sandbox_maps_business_errors_from_cubemaster() {
-        async fn delete_handler(Json(request): Json<Value>) -> Json<Value> {
+    type SandboxDeletes = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
+
+    async fn sandbox_delete_server() -> (TestServer, SandboxDeletes) {
+        use axum::extract::State;
+
+        async fn delete_handler(
+            State(calls): State<SandboxDeletes>,
+            Json(request): Json<Value>,
+        ) -> Json<Value> {
+            calls.lock().unwrap().push(request.clone());
             let sandbox_id = request["sandbox_id"].as_str().unwrap_or_default();
             let (ret_code, ret_msg) = match sandbox_id {
+                "sb-ready" => (200, "ok"),
+                "sb-missing" => (130404, "no such sandbox"),
+                "sb-queue-full" => (130593, "queue full"),
                 "sb-pausing" => (130490, "sandbox is pausing; retry DELETE after 2 seconds"),
                 "sb-resume-failed" => (
                     130589,
@@ -342,19 +352,82 @@ mod tests {
             .await
             .expect("mock CubeMaster listener should bind");
         let address = listener.local_addr().expect("mock CubeMaster address");
+        let calls = SandboxDeletes::default();
+        let router = Router::new()
+            .route("/cube/sandbox", delete(delete_handler))
+            .with_state(calls.clone());
         tokio::spawn(async move {
-            axum::serve(
-                listener,
-                Router::new().route("/cube/sandbox", delete(delete_handler)),
-            )
-            .await
-            .expect("mock CubeMaster server should run");
+            axum::serve(listener, router)
+                .await
+                .expect("mock CubeMaster server should run");
         });
 
-        let mut config = ServerConfig::default();
-        config.cubemaster_url = format!("http://{address}");
+        let config = ServerConfig {
+            cubemaster_url: format!("http://{address}"),
+            ..Default::default()
+        };
         let state = AppState::new(config, arc(NoopLogger)).await;
         let server = TestServer::new(build_router(state)).expect("router should build");
+        (server, calls)
+    }
+
+    #[tokio::test]
+    async fn delete_sandbox_defaults_to_sync_and_forwards_explicit_modes() {
+        let (server, calls) = sandbox_delete_server().await;
+        for (query, sync, status) in [
+            (None, true, StatusCode::NO_CONTENT),
+            (Some("true"), true, StatusCode::NO_CONTENT),
+            (Some("false"), false, StatusCode::ACCEPTED),
+        ] {
+            let mut request = server.delete("/sandboxes/sb-ready");
+            if let Some(value) = query {
+                request = request.add_query_param("sync", value);
+            }
+            let response = request.await;
+            assert_eq!(response.status_code(), status, "sync={query:?}");
+            assert!(response.as_bytes().is_empty());
+            let mut calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls.pop().unwrap()["sync"], sync);
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_sandbox_rejects_invalid_sync_before_calling_cubemaster() {
+        let (server, calls) = sandbox_delete_server().await;
+        for value in ["", "invalid", "TRUE", "1", "0", "False"] {
+            let response = server
+                .delete("/sandboxes/sb-ready")
+                .add_query_param("sync", value)
+                .await;
+            assert_eq!(
+                response.status_code(),
+                StatusCode::BAD_REQUEST,
+                "sync={value:?}"
+            );
+            assert_eq!(response.json::<crate::models::ApiError>().code, 400);
+        }
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_sandbox_async_requires_cubemaster_acceptance() {
+        let (server, _) = sandbox_delete_server().await;
+        for (id, status) in [
+            ("sb-missing", StatusCode::NOT_FOUND),
+            ("sb-queue-full", StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            let response = server
+                .delete(&format!("/sandboxes/{id}"))
+                .add_query_param("sync", "false")
+                .await;
+            assert_eq!(response.status_code(), status);
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_paused_sandbox_maps_business_errors_from_cubemaster() {
+        let (server, _) = sandbox_delete_server().await;
 
         for (sandbox_id, retry_after, message) in [
             (

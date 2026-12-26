@@ -197,6 +197,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sandbox_delete_modes_match_checked_in_contract() {
+        let generated = serde_json::to_value(build_openapi()).expect("serialize OpenAPI document");
+        let checked_in: serde_json::Value =
+            serde_norway::from_str(include_str!("../../openapi.yml"))
+                .expect("parse checked-in spec");
+        let path = "/sandboxes/{sandboxID}";
+        let delete = &generated["paths"][path]["delete"];
+        assert_eq!(delete, &checked_in["paths"][path]["delete"]);
+        let sync = delete["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["in"] == "query" && p["name"] == "sync")
+            .expect("sync query parameter");
+        assert_eq!(sync["required"], false);
+        assert_eq!(sync["schema"]["type"], "boolean");
+        assert_eq!(sync["schema"]["default"], true);
+        for status in ["202", "204", "400"] {
+            assert!(delete["responses"][status].is_object());
+        }
+    }
+
+    #[test]
     fn runtime_ca_option_matches_checked_in_contract() {
         let generated = serde_json::to_value(build_openapi()).expect("serialize OpenAPI document");
         let checked_in: serde_json::Value =

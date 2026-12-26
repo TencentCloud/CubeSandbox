@@ -1480,6 +1480,17 @@ pub struct RefreshRequest {
     pub duration: Option<i32>,
 }
 
+/// Query params for DELETE /sandboxes/{sandboxID}.
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct DeleteSandboxQuery {
+    // kill_sandbox maps every query error to "sync must be true or false"
+    // because sync is the only field. Revisit that mapping before adding fields.
+    /// Wait for deletion to complete. Set to false to return once CubeMaster accepts the request.
+    #[param(default = true)]
+    pub sync: Option<bool>,
+}
+
 // ─── Sandbox — list query ──────────────────────────────────────────────────
 
 /// Query params for GET /sandboxes.

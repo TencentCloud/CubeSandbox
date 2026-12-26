@@ -3,7 +3,7 @@
 //
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{rejection::QueryRejection, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode},
     response::IntoResponse,
     Json,
@@ -15,10 +15,10 @@ use crate::{
     logging::{LogEvent, LogLevel},
     models::{
         validate_attach_volume, ApiError, AttachVolumeRequest, ConnectSandbox, ConnectSandboxV2,
-        ExposedPortEndpoint, ForkRequest, ForkResult, ListSandboxesQuery, ListSandboxesV2Query,
-        NewSandbox, NewSandboxV2, RefreshRequest, ResumedSandbox, Sandbox, SandboxDetail,
-        SandboxLogsQuery, SandboxLogsV2Query, SandboxLogsV2Response, SetTimeoutRequest,
-        UpdateSandboxNetworkRequest,
+        DeleteSandboxQuery, ExposedPortEndpoint, ForkRequest, ForkResult, ListSandboxesQuery,
+        ListSandboxesV2Query, NewSandbox, NewSandboxV2, RefreshRequest, ResumedSandbox, Sandbox,
+        SandboxDetail, SandboxLogsQuery, SandboxLogsV2Query, SandboxLogsV2Response,
+        SetTimeoutRequest, UpdateSandboxNetworkRequest,
     },
     state::AppState,
 };
@@ -360,12 +360,15 @@ pub async fn fork_sandbox(
     delete,
     path = "/sandboxes/{sandboxID}",
     params(
-        ("sandboxID" = String, Path, description = "Sandbox identifier")
+        ("sandboxID" = String, Path, description = "Sandbox identifier"),
+        DeleteSandboxQuery
     ),
     responses(
+        (status = 202, description = "Asynchronous deletion accepted (sync=false). Cleanup may still be in progress."),
         (status = 204, description = "Sandbox deleted"),
+        (status = 400, description = "Invalid sandbox ID or sync parameter", body = ApiError),
         (status = 404, description = "Sandbox not found", body = ApiError),
-        (status = 408, description = "The existing standard API request timeout expired before the synchronous delete completed"),
+        (status = 408, description = "The delete request timed out"),
         (status = 409, description = "Sandbox state conflicts with deletion", body = ApiError),
         (status = 503, description = "Sandbox is pausing, another lifecycle operation is in progress, or the Cubelet RPC has too little remaining time", body = ApiError,
             headers(
@@ -378,24 +381,38 @@ pub async fn fork_sandbox(
 pub async fn kill_sandbox(
     State(state): State<AppState>,
     Path(sandbox_id): Path<String>,
+    query: Result<Query<DeleteSandboxQuery>, QueryRejection>,
 ) -> AppResult<impl IntoResponse> {
+    let Query(params) =
+        query.map_err(|_| AppError::BadRequest("sync must be true or false".into()))?;
+    let sync = params.sync.unwrap_or(true);
     state
         .logger
         .log(
             LogEvent::new(LogLevel::Debug, "api.request")
                 .field("handler", "kill_sandbox")
-                .field("sandbox_id", &sandbox_id),
+                .field("sandbox_id", &sandbox_id)
+                .field_value("sync", sync),
         )
         .await;
 
-    state.services.sandboxes.kill_sandbox(&sandbox_id).await?;
+    state
+        .services
+        .sandboxes
+        .kill_sandbox(&sandbox_id, sync)
+        .await?;
 
-    tracing::info!(sandbox_id = %sandbox_id, "kill_sandbox: success");
+    let (status, event) = if sync {
+        (StatusCode::NO_CONTENT, "sandbox.deleted")
+    } else {
+        (StatusCode::ACCEPTED, "sandbox.delete_accepted")
+    };
+    tracing::info!(sandbox_id = %sandbox_id, sync, "kill_sandbox: success");
     state
         .logger
-        .log(LogEvent::new(LogLevel::Info, "sandbox.deleted").field("sandbox_id", &sandbox_id))
+        .log(LogEvent::new(LogLevel::Info, event).field("sandbox_id", &sandbox_id))
         .await;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(status)
 }
 
 // ─── POST /sandboxes/:sandboxID/pause ─────────────────────────────────────────

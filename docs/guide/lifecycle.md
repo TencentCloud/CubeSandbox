@@ -25,7 +25,7 @@ A sandbox is the core runtime unit in CubeSandbox. This page explains the lifecy
 
 Beyond the four `state` enum values above, a sandbox also goes through two key phases:
 
-- **Resuming**: Transient phase while restoring a paused snapshot back to `running` (not a `state` enum value). Concurrent connect, inspect, or delete requests during this phase receive `HTTP 503` with `Retry-After: 2`.
+- **Resuming**: Transient phase while restoring a paused snapshot back to `running` (not a `state` enum value). Concurrent connect, inspect, or synchronous delete requests may receive `HTTP 503`. Wait for the interval in the `Retry-After` header before retrying.
 - **Terminated**: Final state after explicit deletion or `on_timeout="kill"` reclamation. The sandbox and its snapshot are permanently removed and cannot be restored; subsequent lookups return `404 Not Found`.
 
 ### 3. Telling what `unknown` actually means
@@ -142,9 +142,25 @@ sandbox.kill()
 ```
 
 - **Irreversible**: Even with `on_timeout="pause"`, `kill()` immediately terminates the sandbox and discards its snapshot.
-- **Deleting a `paused` sandbox does not wake the VM**: The control plane removes the snapshot and metadata directly without emitting a `resumed` event or consuming node resume capacity. It returns `204 No Content` synchronously once cleanup finishes, or `503 Service Unavailable` + `Retry-After: 2` if another lifecycle operation holds the lock (the client must retry).
+- **Deleting a `paused` sandbox does not wake the VM**: The control plane removes the snapshot and metadata directly without emitting a `resumed` event or consuming node resume capacity.
 
-If a previous resume failed and is still cleaning up, retrying Resume returns HTTP 503 with `Retry-After: 2`. `DELETE` waits for cleanup and continues deleting the sandbox if cleanup finishes within the request budget; otherwise, it returns HTTP 503 with `Retry-After: 2`. Cleanup continues in the background. After a 503 response, wait at least `Retry-After` seconds and retry the request.
+`DELETE /sandboxes/{sandboxID}` accepts an optional `sync` query parameter. Only lowercase `true` and `false` are valid. Other values return `400 Bad Request` without starting deletion.
+
+- Omit `sync` or pass `sync=true` to wait for deletion. CubeAPI returns `204 No Content` on success.
+- Use `DELETE /sandboxes/{sandboxID}?sync=false` to request asynchronous deletion. CubeAPI returns `202 Accepted` with an empty body once CubeMaster accepts the request. Cleanup may still be in progress or fail later. Errors before acceptance, such as `404 Not Found`, still reach the caller.
+
+After a `202`, `GET /sandboxes/{sandboxID}` may briefly return `200`. To **confirm deletion**, set a timeout and poll the same sandbox ID until you receive `404 Not Found`. If you subscribe to the [`sandbox.lifecycle.killed` webhook](./webhooks.md), you can also use that event to confirm deletion.
+
+CubeAPI logs `sandbox.deleted` when synchronous deletion completes and `sandbox.delete_accepted` when CubeMaster accepts an asynchronous request. Include both events in alerts that track delete requests.
+
+#### Retrying a synchronous delete
+
+While a previous resume is rolling back, retrying Resume returns `503` with `Retry-After: 2`. A synchronous `DELETE` waits for cleanup and proceeds if it finishes within the request budget. Otherwise, cleanup continues in the background.
+
+If `DELETE` returns `503 Service Unavailable`, wait at least the number of seconds in the `Retry-After` header before retrying. The delay depends on the CubeMaster error.
+
+- `Retry-After: 2` for a lifecycle conflict (`130490`) or pending rollback (`130600`).
+- `Retry-After: 5` for a resume failure (`130589`).
 
 ### 4. Timeouts, auto-pause, and auto-resume
 
