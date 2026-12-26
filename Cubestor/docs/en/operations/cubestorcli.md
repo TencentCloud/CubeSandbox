@@ -254,6 +254,21 @@ To set `--reclaimable`, identify the overlay backend with `--local-dir DIR --nam
 
 Clearing both flags does **not** undo publication. On a `SYNCED` overlay, device writes still fail with `EROFS`, and level-2 reclaim can still select the image (`reason=synced`) if the other safety checks pass. Offline `resize` checks `READONLY` independently, so clearing it removes that restriction.
 
+### hotpages
+
+`cubestorcli hotpages set --name NAME --file FILE [--unit bytes|blocks]`
+`cubestorcli hotpages clear --name NAME`
+`cubestorcli hotpages show --name NAME`
+`cubestorcli hotpages preload --name NAME [--max-tier N] [--wait] [--control PATH]`
+`cubestorcli hotpages status --name NAME [--control PATH]`
+`cubestorcli hotpages cancel --name NAME [--control PATH]`
+
+Manages the V1 header `hotpages` table on overlay volumes and drives background preloading:
+- Reserve a 4 KiB-aligned `hotpages` region at creation time via `create` / `import --hotpages-size SIZE` (`import` also accepts `--hotpages-file FILE`); `clone` inherits the parent's layout and `hotpages` entries verbatim.
+- `set` imports ranges from plain text (`start len [tier] [flags]`, supporting `no-local-write`) or JSON (`{"extents": [[off, len], ...]}`), stably sorts by `tier` ascending (preserving access order within each tier), writes the flat 8-byte entry table, and enables `HOTPAGES`; `clear` zeroes the table and clears `HOTPAGES`; `show` inspects stored entries.
+- `preload` prepares the local layer on a cold node if absent and triggers `cubestord` over the Unix control socket to preload hot pages in the background without attaching a kernel block device; `status` reports progress; `cancel` stops preloading and releases any temporary preload session lock immediately. `delete` automatically cancels an in-flight pure-preload session on the target volume before acquiring the delete lock.
+- **`FOLLOW` children note**: while `clone --follow true` inherits the parent's layout and `hotpages` entries, `hotpages-preload-auto = true` automatically skips `FOLLOW` children so each sandbox clone does not duplicate parent copy-ups or defeat `FOLLOW` page-cache sharing. Explicit `hotpages preload` remains available if needed.
+
 ### prepare
 
 `cubestorcli prepare --name NAME [--readonly] [--reclaimable] [--local-block-remap[=BOOL]] [--local-cache-policy POLICY] [--local-cache-writebehind-threshold 0|SIZE]`

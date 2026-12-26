@@ -26,8 +26,9 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use crate::backend::overlay::{
-    LocalCachePolicy, VerifyPolicy, WriteBehindConfig, DEFAULT_LOCAL_PREALLOC_WINDOW_BYTES,
-    DEFAULT_SHARED_CACHE_MAX_IO_BYTES, DEFAULT_SHARED_META_CACHE_BYTES,
+    HotpagesPreloadConfig, LocalCachePolicy, VerifyPolicy, WriteBehindConfig,
+    DEFAULT_LOCAL_PREALLOC_WINDOW_BYTES, DEFAULT_PRELOAD_THREADS,
+    DEFAULT_SHARED_CACHE_MAX_IO_BYTES, DEFAULT_SHARED_META_CACHE_BYTES, MAX_PRELOAD_THREADS,
 };
 use crate::control::{self, ListenAddr};
 use crate::core::{Backend, Error, Frontend, Result};
@@ -154,6 +155,7 @@ pub enum BackendConfig {
         /// Default policy for newly prepared sparse local overlay images:
         /// decouple local physical block numbers and `alloc_bitmap` from shared.
         local_block_remap: bool,
+        hotpages_preload: HotpagesPreloadConfig,
         local_ratelimit: RateSpec,
         shared_ratelimit: RateSpec,
         reclaim: crate::backend::overlay::reclaim::ReclaimSettings,
@@ -248,6 +250,9 @@ const OVERLAY_KEYS: &[&str] = &[
     "local-cache-writebehind-max-age-ms",
     "local-cache-writebehind-max-dirty",
     "local-block-remap",
+    "hotpages-preload-auto",
+    "hotpages-preload-threads",
+    "hotpages-preload-max-tier",
     "reclaim",
     "reclaim-low",
     "reclaim-high",
@@ -683,6 +688,23 @@ fn apply_flag(
             };
             insert(sections, "backend", name, v, "command line")?;
         }
+        "hotpages-preload-auto" => {
+            let v = match inline {
+                Some(v) => v,
+                None => match args.get(*i + 1) {
+                    Some(next) if parse_bool(next).is_ok() => {
+                        *i += 1;
+                        next.clone()
+                    }
+                    _ => "true".into(),
+                },
+            };
+            insert(sections, "backend", name, v, "command line")?;
+        }
+        "hotpages-preload-threads" | "hotpages-preload-max-tier" => {
+            let v = take_val(args, i, inline, &format!("--{name}"))?;
+            insert(sections, "backend", name, v, "command line")?;
+        }
         "reclaim" | "reclaim-low" | "reclaim-high" | "reclaim-interval" => {
             let v = take_val(args, i, inline, &format!("--{name}"))?;
             insert(sections, "backend", name, v, "command line")?;
@@ -1017,6 +1039,32 @@ fn assemble(
                 Some(v) => parse_bool(v)?,
                 None => true,
             };
+            let hotpages_preload = HotpagesPreloadConfig {
+                auto: match sections.backend.get("hotpages-preload-auto") {
+                    Some(v) => parse_bool(v)?,
+                    None => false,
+                },
+                threads: match sections.backend.get("hotpages-preload-threads") {
+                    Some(v) => {
+                        let n: usize = v.trim().parse().map_err(|_| {
+                            format!("invalid hotpages-preload-threads '{v}': expected integer 1..={MAX_PRELOAD_THREADS}")
+                        })?;
+                        if !(1..=MAX_PRELOAD_THREADS).contains(&n) {
+                            return Err(format!(
+                                "hotpages-preload-threads must be between 1 and {MAX_PRELOAD_THREADS} (got {n})"
+                            ));
+                        }
+                        n
+                    }
+                    None => DEFAULT_PRELOAD_THREADS,
+                },
+                max_tier: match sections.backend.get("hotpages-preload-max-tier") {
+                    Some(v) => v.trim().parse::<u8>().map_err(|_| {
+                        format!("invalid hotpages-preload-max-tier '{v}': expected integer 0..=255")
+                    })?,
+                    None => 0,
+                },
+            };
             let reclaim = parse_reclaim_settings(&sections.backend)?;
             let local_ratelimit = parse_rw_limit(&sections.backend, "local")?;
             let shared_ratelimit = parse_rw_limit(&sections.backend, "shared")?;
@@ -1036,6 +1084,7 @@ fn assemble(
                 local_cache_policy,
                 writebehind,
                 local_block_remap,
+                hotpages_preload,
                 local_ratelimit,
                 shared_ratelimit,
                 reclaim,
@@ -1056,6 +1105,9 @@ fn assemble(
                     "shared-cache-max-io",
                     "shared-meta-cache",
                     "local-block-remap",
+                    "hotpages-preload-auto",
+                    "hotpages-preload-threads",
+                    "hotpages-preload-max-tier",
                     "reclaim",
                     "reclaim-low",
                     "reclaim-high",
@@ -1452,6 +1504,7 @@ pub fn build_backend_with_verify(
             local_cache_policy,
             writebehind,
             local_block_remap: _,
+            hotpages_preload,
             local_ratelimit,
             shared_ratelimit,
             reclaim,
@@ -1507,6 +1560,7 @@ pub fn build_backend_with_verify(
             backend.set_shared_meta_cache_bytes(*shared_meta_cache_bytes);
             backend.set_local_prealloc_window_bytes(*local_prealloc_window_bytes);
             backend.configure_local_cache(*local_cache_policy, *writebehind)?;
+            backend.set_hotpages_preload_config(*hotpages_preload);
             backend.set_verify_policy(verify_policy);
             Ok(std::sync::Arc::new(backend))
         }

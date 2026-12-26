@@ -254,6 +254,21 @@ overlay 删除 local 和 shared。`--name` 可以重复。正在被打开或映�
 
 清除两个标记**不会撤销发布**。对于 `SYNCED` 的 overlay 卷，设备写入仍返回 `EROFS`；满足其他安全条件时，级别 2 回收仍可选中该卷（`reason=synced`）。离线 `resize` 单独检查 `READONLY`，清除此标记后即解除这项扩容限制。
 
+### hotpages
+
+`cubestorcli hotpages set --name NAME --file FILE [--unit bytes|blocks]`
+`cubestorcli hotpages clear --name NAME`
+`cubestorcli hotpages show --name NAME`
+`cubestorcli hotpages preload --name NAME [--max-tier N] [--wait] [--control PATH]`
+`cubestorcli hotpages status --name NAME [--control PATH]`
+`cubestorcli hotpages cancel --name NAME [--control PATH]`
+
+管理 overlay 卷头部的 `hotpages` 热页表并触发节点预加载：
+- 建卷时通过 `create` / `import --hotpages-size SIZE` 预留 4 KiB 对齐的 `hotpages` 区域（`import` 另支持 `--hotpages-file FILE` 一步写入）；`clone` 原样继承父卷布局与热页表。
+- `set` 从纯文本（每行 `start len [tier] [flags]`，支持 `no-local-write`）或 JSON（`{"extents": [[off, len], ...]}`）导入，按 `tier` 升序稳定排序（组内保留访问顺序）写入并置位 `HOTPAGES`；`clear` 清空热页表并关闭使能位；`show` 打印当前条目。
+- `preload` 在冷节点上自动补齐 `prepare` 后，通过 Unix 控制套接字通知 `cubestord` 后台并发预加载热页（无需挂载内核块设备）；`status` 查询进度；`cancel` 立即中止预读并释放临时会话锁。执行 `delete` 时若卷仅被纯预读会话占用，CLI 会自动先取消预读再删除。
+- **关于 `FOLLOW` 子卷**：`clone --follow true` 继承父卷布局与热页数据，但开启 `hotpages-preload-auto = true` 时，守护进程会自动跳过 `FOLLOW` 子卷的自动预读，避免子卷重复 copy-up 破坏父卷页缓存共享；若确需对某个子卷显式预热，仍可手动执行 `hotpages preload`。
+
 ### prepare
 
 `cubestorcli prepare --name NAME [--readonly] [--reclaimable] [--local-block-remap[=BOOL]] [--local-cache-policy POLICY] [--local-cache-writebehind-threshold 0|SIZE]`

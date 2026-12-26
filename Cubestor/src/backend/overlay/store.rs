@@ -42,6 +42,8 @@ use super::format::{
     CUBESTOR_OFF_FLAGS, CUBESTOR_SYNC_SYNCED, CUBESTOR_SYNC_UNSYNCED, CUBESTOR_UUID_SIZE,
     CUBESTOR_ZERO, EXTENT_HOLE, EXTENT_ZERO,
 };
+use super::hotpages::{decode_hotpages, CUBESTOR_HOTPAGE_F_NO_LOCAL_WRITE};
+use super::preload::{HotpagesPreloadConfig, PreloadChunk, PreloadPool, PreloadStatus};
 use super::shared::{
     read_volume_header, volume_read, volume_sync, volume_write, SharedStore, SharedVolume,
 };
@@ -804,7 +806,7 @@ pub struct Image {
     meta: Option<LocalMeta>,
     /// Lazily mapped metadata regions for chunks `1..chunk_count`.
     chunk_metas: Vec<OnceLock<Option<LocalMeta>>>,
-    pub shared: Option<Box<dyn SharedVolume>>,
+    pub shared: Option<Arc<dyn SharedVolume>>,
 
     pub virtual_size: u64,
     pub block_size: u32,
@@ -888,6 +890,9 @@ pub struct Image {
     pub any_delta_dirty: bool,
 
     pub data_verify: bool,
+    pub hotpages_size: u64,
+    pub hotpages_begin: u64,
+    pub hotpages_enabled: bool,
     pub crc_dirty: Vec<u8>,
     pub crc_pages: usize,
     pub any_crc_dirty: bool,
@@ -3887,6 +3892,67 @@ pub struct ImageEntry {
     prealloc_disabled: Arc<AtomicBool>,
     /// Incremented whenever `reclaim_unused_prealloc` runs on `inner`.
     prealloc_epoch: Arc<AtomicU64>,
+    /// Set when the last frontend session releases this image so background
+    /// preload skips local writes without waiting for in-flight remote reads.
+    closing: AtomicBool,
+    /// 0 = Idle, 1 = Running, 2 = Done (deduplicates auto-preload on shared opens).
+    preload_state: AtomicU8,
+    preload_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    preload_local_mu: Mutex<()>,
+    preload_local_cv: Condvar,
+    inflight_local_preload: AtomicUsize,
+}
+
+impl ImageEntry {
+    pub(super) fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
+    }
+
+    pub(super) fn finish_preload(&self, done: bool) {
+        self.preload_state
+            .store(if done { 2 } else { 0 }, Ordering::Release);
+    }
+
+    fn begin_local_preload(&self) -> Option<LocalPreloadGuard<'_>> {
+        let _g = lock_unpoison(&self.preload_local_mu);
+        if self.closing.load(Ordering::Acquire) {
+            return None;
+        }
+        self.inflight_local_preload.fetch_add(1, Ordering::AcqRel);
+        Some(LocalPreloadGuard { entry: self })
+    }
+
+    fn cancel_and_drain_local_preload(&self) {
+        if let Some(cancel) = lock_unpoison(&self.preload_cancel).take() {
+            cancel.store(true, Ordering::Release);
+        }
+        let mut guard = lock_unpoison(&self.preload_local_mu);
+        self.closing.store(true, Ordering::Release);
+        while self.inflight_local_preload.load(Ordering::Acquire) > 0 {
+            guard = self
+                .preload_local_cv
+                .wait(guard)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct LocalPreloadGuard<'a> {
+    entry: &'a ImageEntry,
+}
+
+impl Drop for LocalPreloadGuard<'_> {
+    fn drop(&mut self) {
+        if self
+            .entry
+            .inflight_local_preload
+            .fetch_sub(1, Ordering::AcqRel)
+            == 1
+        {
+            let _g = lock_unpoison(&self.entry.preload_local_mu);
+            self.entry.preload_local_cv.notify_all();
+        }
+    }
 }
 
 fn new_entry(name: String, writable: bool, img: Image, ratelimit: RwLimit) -> Arc<ImageEntry> {
@@ -3911,6 +3977,12 @@ fn new_entry(name: String, writable: bool, img: Image, ratelimit: RwLimit) -> Ar
         flush_cv: Condvar::new(),
         prealloc_disabled,
         prealloc_epoch,
+        closing: AtomicBool::new(false),
+        preload_state: AtomicU8::new(0),
+        preload_cancel: Mutex::new(None),
+        preload_local_mu: Mutex::new(()),
+        preload_local_cv: Condvar::new(),
+        inflight_local_preload: AtomicUsize::new(0),
     })
 }
 
@@ -3998,6 +4070,7 @@ pub struct CubestorState {
     pub local_cache_policy: AtomicU8,
     // Only configuration and writable writebehind opens take this lock.
     writebehind_pool: Mutex<writebehind::Pool>,
+    preload_pool: Mutex<PreloadPool>,
     /// Sliding `fallocate(FALLOC_FL_KEEP_SIZE)` window in bytes for sequential
     /// local block allocation (`0` disables preallocation).
     pub local_prealloc_window_bytes: AtomicU64,
@@ -4072,6 +4145,7 @@ impl CubestorState {
             verify_policy: AtomicU8::new(VerifyPolicy::Off as u8),
             local_cache_policy: AtomicU8::new(LocalCachePolicy::WriteBack as u8),
             writebehind_pool: Mutex::new(writebehind::Pool::new(Default::default())),
+            preload_pool: Mutex::new(PreloadPool::new(HotpagesPreloadConfig::default())),
             local_prealloc_window_bytes: AtomicU64::new(DEFAULT_LOCAL_PREALLOC_WINDOW_BYTES),
             local_available: AtomicU64::new(u64::MAX),
             volume_limits: RwLimit::unlimited(),
@@ -4254,6 +4328,7 @@ impl CubestorState {
             verify_policy: AtomicU8::new(VerifyPolicy::Off as u8),
             local_cache_policy: AtomicU8::new(LocalCachePolicy::WriteBack as u8),
             writebehind_pool: Mutex::new(writebehind::Pool::new(Default::default())),
+            preload_pool: Mutex::new(PreloadPool::new(HotpagesPreloadConfig::default())),
             local_prealloc_window_bytes: AtomicU64::new(DEFAULT_LOCAL_PREALLOC_WINDOW_BYTES),
             local_available: AtomicU64::new(u64::MAX),
             volume_limits: RwLimit::unlimited(),
@@ -4363,16 +4438,18 @@ impl CubestorState {
                 inner.data_verify || inner.shared_data_verify,
             )
         };
-        Ok(ExportSession {
+        let session = ExportSession {
             state: Arc::clone(self),
-            img,
+            img: Arc::clone(&img),
             stats,
             virtual_size,
             writable: !readonly && img_writable,
             limit_read: self.volume_limits.read.is_enabled(),
             limit_write: self.volume_limits.write.is_enabled(),
             needs_verify,
-        })
+        };
+        self.maybe_auto_preload(&img);
+        Ok(session)
     }
 
     fn load_alloc_track(info: &CubestorInfo, name: &str) -> Result<AllocTrack> {
@@ -4500,6 +4577,9 @@ impl CubestorState {
             delta_pages: 0,
             any_delta_dirty: false,
             data_verify: (linfo.global_flags & CUBESTOR_G_F_DATA_VERIFY) != 0,
+            hotpages_size: linfo.hotpages_size,
+            hotpages_begin: linfo.hotpages_begin(),
+            hotpages_enabled: linfo.hotpages_enabled(),
             crc_dirty: Vec::new(),
             crc_pages: 0,
             any_crc_dirty: false,
@@ -4681,7 +4761,7 @@ impl CubestorState {
             local_write_fd,
             meta: None,
             chunk_metas: Vec::new(),
-            shared: Some(shared),
+            shared: Some(Arc::from(shared)),
             virtual_size: linfo.virtual_size,
             block_size: linfo.block_size,
             virtual_entries: linfo.virtual_size / u64::from(linfo.block_size),
@@ -4731,6 +4811,9 @@ impl CubestorState {
             delta_pages: 0,
             any_delta_dirty: false,
             data_verify: (linfo.global_flags & CUBESTOR_G_F_DATA_VERIFY) != 0,
+            hotpages_size: linfo.hotpages_size,
+            hotpages_begin: linfo.hotpages_begin(),
+            hotpages_enabled: linfo.hotpages_enabled(),
             crc_dirty: Vec::new(),
             crc_pages: 0,
             any_crc_dirty: false,
@@ -5009,6 +5092,7 @@ impl CubestorState {
         if !removed {
             return;
         }
+        entry.cancel_and_drain_local_preload();
         let mut img = write_unpoison(&entry.inner);
         if img.writable {
             img.reclaim_unused_prealloc();
@@ -5017,12 +5101,14 @@ impl CubestorState {
     }
 
     pub fn flush_all_and_drain(&self) {
+        lock_unpoison(&self.preload_pool).stop();
         let drained = {
             let mut cache = lock_unpoison(&self.cache);
             std::mem::take(&mut cache.images)
         };
         if drained.len() <= 1 {
             for c in drained {
+                c.entry.cancel_and_drain_local_preload();
                 let mut img = write_unpoison(&c.entry.inner);
                 if img.writable {
                     img.reclaim_unused_prealloc();
@@ -5044,6 +5130,7 @@ impl CubestorState {
                     let Some(c) = drained.get(idx) else {
                         break;
                     };
+                    c.entry.cancel_and_drain_local_preload();
                     let mut img = write_unpoison(&c.entry.inner);
                     if img.writable {
                         img.reclaim_unused_prealloc();
@@ -5052,6 +5139,631 @@ impl CubestorState {
                 });
             }
         });
+    }
+
+    pub fn set_hotpages_preload_config(&self, config: HotpagesPreloadConfig) {
+        lock_unpoison(&self.preload_pool).set_config(config);
+    }
+
+    pub fn hotpages_preload_config(&self) -> HotpagesPreloadConfig {
+        lock_unpoison(&self.preload_pool).config()
+    }
+
+    pub fn preload_status(&self, export_name: &str) -> PreloadStatus {
+        lock_unpoison(&self.preload_pool).status(export_name)
+    }
+
+    pub fn preload_cancel(&self, export_name: &str) -> bool {
+        lock_unpoison(&self.preload_pool).cancel(export_name)
+    }
+
+    pub fn cancel_all_preloads(&self) {
+        lock_unpoison(&self.preload_pool).cancel_all();
+    }
+
+    fn read_hotpages_entries(
+        entry: &Arc<ImageEntry>,
+    ) -> Result<Vec<super::hotpages::HotpageEntry>> {
+        let (fd, begin, size, virtual_entries) = {
+            let img = read_unpoison(&entry.inner);
+            if !img.hotpages_enabled || img.hotpages_size == 0 {
+                return Ok(Vec::new());
+            }
+            (
+                img.local_fd.as_raw_fd(),
+                img.hotpages_begin,
+                img.hotpages_size as usize,
+                img.virtual_entries,
+            )
+        };
+        let mut raw = vec![0u8; size];
+        pread_full(fd, &mut raw, begin)
+            .map_err(|e| Error::from_io(&format!("read hotpages {}", entry.name), e))?;
+        Ok(decode_hotpages(&raw, virtual_entries))
+    }
+
+    fn maybe_auto_preload(self: &Arc<Self>, entry: &Arc<ImageEntry>) {
+        let cfg = self.hotpages_preload_config();
+        if !cfg.auto {
+            return;
+        }
+        let eligible = {
+            let img = read_unpoison(&entry.inner);
+            img.shared.is_some()
+                && !img.full
+                && !img.follow
+                && img.hotpages_enabled
+                && img.hotpages_size > 0
+        };
+        if !eligible {
+            return;
+        }
+        if entry
+            .preload_state
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let entries = match Self::read_hotpages_entries(entry) {
+            Ok(e) if !e.is_empty() => e,
+            Ok(_) => {
+                entry.preload_state.store(2, Ordering::Release);
+                return;
+            }
+            Err(err) => {
+                observe::warn(format_args!(
+                    "hotpages auto-preload {}: {}",
+                    entry.name, err.message
+                ));
+                entry.preload_state.store(0, Ordering::Release);
+                return;
+            }
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        *lock_unpoison(&entry.preload_cancel) = Some(Arc::clone(&cancel));
+        let res = lock_unpoison(&self.preload_pool).submit(
+            entry.name.clone(),
+            Arc::downgrade(self),
+            Arc::downgrade(entry),
+            None,
+            &entries,
+            cfg.max_tier,
+            cancel,
+        );
+        if let Err(err) = res {
+            observe::warn(format_args!(
+                "hotpages auto-preload {} submit failed: {}",
+                entry.name, err.message
+            ));
+            entry.preload_state.store(0, Ordering::Release);
+        }
+    }
+
+    pub fn preload_volume(
+        self: &Arc<Self>,
+        export_name: &str,
+        max_tier: Option<u8>,
+        wait: bool,
+    ) -> Result<PreloadStatus> {
+        if !valid_export_name(export_name) {
+            return Err(Error::einval("invalid export name"));
+        }
+        if self.shared_store.is_none() {
+            return Err(Error::enotsup("preload requires overlay backend"));
+        }
+        // Check if already open in cache; if not, open an internal writable
+        // session (so local copy-up works even on CUBESTOR_L_F_READONLY images)
+        // without creating any kernel block device.
+        let existing_entry = {
+            let cache = lock_unpoison(&self.cache);
+            cache
+                .images
+                .iter()
+                .find(|c| c.entry.name == export_name)
+                .map(|c| Arc::clone(&c.entry))
+        };
+        let (entry, owned_session) = match existing_entry {
+            Some(e) => (e, None),
+            None => {
+                let sess = self.open_session(export_name, false)?;
+                let e = Arc::clone(&sess.img);
+                (e, Some(sess))
+            }
+        };
+        let cfg = self.hotpages_preload_config();
+        let tier_limit = max_tier.unwrap_or(cfg.max_tier);
+        let (has_shared, is_full, has_region, enabled) = {
+            let img = read_unpoison(&entry.inner);
+            (
+                img.shared.is_some(),
+                img.full,
+                img.hotpages_size > 0,
+                img.hotpages_enabled,
+            )
+        };
+        if !has_shared {
+            drop(owned_session);
+            return Err(Error::enotsup("preload requires overlay backend"));
+        }
+        if !has_region {
+            drop(owned_session);
+            return Err(Error::einval(format!(
+                "{export_name}: volume has no hotpages region"
+            )));
+        }
+        if !enabled {
+            drop(owned_session);
+            return Err(Error::einval(format!(
+                "{export_name}: hotpages is not enabled on this volume"
+            )));
+        }
+        if is_full {
+            drop(owned_session);
+            return Ok(PreloadStatus {
+                export: export_name.to_string(),
+                state: super::preload::PreloadState::Done,
+                total_blocks: 0,
+                done_blocks: 0,
+                loaded_blocks: 0,
+                skipped_blocks: 0,
+                elapsed_ms: 0,
+                error: None,
+            });
+        }
+        let entries = Self::read_hotpages_entries(&entry)?;
+        entry.preload_state.store(1, Ordering::Release);
+        let cancel = Arc::new(AtomicBool::new(false));
+        *lock_unpoison(&entry.preload_cancel) = Some(Arc::clone(&cancel));
+        let job = lock_unpoison(&self.preload_pool).submit(
+            export_name.to_string(),
+            Arc::downgrade(self),
+            Arc::downgrade(&entry),
+            owned_session,
+            &entries,
+            tier_limit,
+            cancel,
+        )?;
+        if wait {
+            Ok(job.wait(None))
+        } else {
+            Ok(job.status())
+        }
+    }
+
+    pub(super) fn under_preload_watermark(&self) -> bool {
+        if self.fallback_low_bytes == 0 {
+            return false;
+        }
+        let avail = self.local_available.load(Ordering::Acquire);
+        avail != u64::MAX && avail <= self.fallback_low_bytes
+    }
+
+    pub(super) fn preload_chunk(
+        &self,
+        entry_weak: &std::sync::Weak<ImageEntry>,
+        chunk: PreloadChunk,
+        cancel: &AtomicBool,
+        scratch: &mut Vec<u8>,
+    ) -> Result<(u64, u64, bool)> {
+        if cancel.load(Ordering::Acquire) {
+            return Ok((0, 0, false));
+        }
+        let no_local_write = (chunk.flags & CUBESTOR_HOTPAGE_F_NO_LOCAL_WRITE) != 0;
+        if !no_local_write && self.under_preload_watermark() {
+            return Ok((0, 0, true));
+        }
+
+        struct PlannedSharedRun {
+            phys_off: u64,
+            /// `(logical_page, expected_crc)` in ascending physical order.
+            pages: Vec<(u64, Option<u32>)>,
+        }
+
+        let mut skipped = 0u64;
+        let mut runs: Vec<PlannedSharedRun> = Vec::new();
+        // Hold `Arc<ImageEntry>` only briefly during planning and DROP it
+        // before blocking remote `volume_read` so `detach` / `cancel` releases
+        // `local_fd`'s `flock` immediately without waiting for slow remote I/O.
+        let (export_name, shared_arc, blk, chunk_blocks, data_verify, can_copy_local) = {
+            let Some(entry) = entry_weak.upgrade() else {
+                return Ok((0, 0, false));
+            };
+            if entry.is_closing() {
+                return Ok((0, 0, false));
+            }
+            let img = read_unpoison(&entry.inner);
+            if img.full || img.shared.is_none() {
+                return Ok((0, u64::from(chunk.block_count), false));
+            }
+            if !no_local_write && img.shared_fallback {
+                return Ok((0, 0, true));
+            }
+            let blk = img.block_size as usize;
+            let blk_u64 = blk as u64;
+            let data_verify = img.data_verify;
+            let can_copy_local = !no_local_write
+                && entry.writable.load(Ordering::Acquire)
+                && img.shared_cache_active();
+            let start = u64::from(chunk.start_block);
+            let end = start
+                .saturating_add(u64::from(chunk.block_count))
+                .min(img.virtual_entries);
+
+            for page in start..end {
+                if img.local_map_get(page)? != CUBESTOR_ABSENT {
+                    skipped += 1;
+                    continue;
+                }
+                let ent = img.shared_map_get(page)?;
+                if !cubestor_is_block(ent) {
+                    skipped += 1;
+                    continue;
+                }
+                let (cidx, _) = img.split_page(page)?;
+                let sblk = cubestor_block(ent);
+                let data_base = chunk_data_begin(
+                    img.chunk_meta_offset,
+                    img.chunk_meta_bytes,
+                    img.chunk_blocks,
+                    img.block_size,
+                    cidx as u32,
+                );
+                let phys_off = data_base + (u64::from(sblk) - 1) * blk_u64;
+                let expected_crc = if data_verify {
+                    Some(img.shared_crc_get(page)?)
+                } else {
+                    None
+                };
+                if let Some(last) = runs.last_mut() {
+                    let last_end = last.phys_off + (last.pages.len() as u64) * blk_u64;
+                    if phys_off == last_end && last.pages.len() < MAX_BATCH_PAGES {
+                        last.pages.push((page, expected_crc));
+                        continue;
+                    }
+                }
+                runs.push(PlannedSharedRun {
+                    phys_off,
+                    pages: vec![(page, expected_crc)],
+                });
+            }
+            (
+                entry.name.clone(),
+                Arc::clone(img.shared.as_ref().unwrap()),
+                blk,
+                img.chunk_blocks.max(1),
+                data_verify,
+                can_copy_local,
+            )
+        };
+
+        if runs.is_empty() {
+            return Ok((0, skipped, false));
+        }
+
+        let mut loaded = 0u64;
+        for run in runs {
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
+            let bytes = run.pages.len() * blk;
+            if scratch.len() < bytes {
+                scratch.resize(bytes, 0);
+            }
+            let buf = &mut scratch[..bytes];
+            volume_read(shared_arc.as_ref(), run.phys_off, buf)
+                .map_err(|e| Error::from_io(&format!("preload read shared {export_name}"), e))?;
+
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
+
+            // Validate CRCs if data_verify is enabled; keep only verified pages.
+            let mut valid_indices: Vec<usize> = Vec::with_capacity(run.pages.len());
+            for (idx, &(page, expected_crc)) in run.pages.iter().enumerate() {
+                let page_bytes = &buf[idx * blk..(idx + 1) * blk];
+                if data_verify {
+                    if let Some(exp) = expected_crc {
+                        let actual = crc32c(page_bytes);
+                        if actual != exp {
+                            observe::warn(format_args!(
+                                "hotpages preload {export_name}: crc mismatch at page {page} (expected 0x{exp:08x}, got 0x{actual:08x}); skipping",
+                            ));
+                            continue;
+                        }
+                    }
+                }
+                valid_indices.push(idx);
+            }
+            loaded += valid_indices.len() as u64;
+
+            if !can_copy_local || valid_indices.is_empty() {
+                continue;
+            }
+            if self.under_preload_watermark() {
+                return Ok((loaded, skipped, true));
+            }
+            let Some(entry) = entry_weak.upgrade() else {
+                break;
+            };
+            let Some(_local_guard) = entry.begin_local_preload() else {
+                break;
+            };
+            // Coalesce contiguous logical pages within the same chunk and write
+            // them to local via the shared copy-up helper.
+            let cblk = u64::from(chunk_blocks);
+            let mut vi = 0usize;
+            while vi < valid_indices.len() {
+                if cancel.load(Ordering::Acquire) || entry.is_closing() {
+                    break;
+                }
+                let start_idx = valid_indices[vi];
+                let first_page = run.pages[start_idx].0;
+                let chunk_end = (first_page / cblk + 1) * cblk;
+                let mut count = 1usize;
+                while vi + count < valid_indices.len()
+                    && count < MAX_BATCH_PAGES
+                    && valid_indices[vi + count] == start_idx + count
+                    && run.pages[start_idx + count].0 == first_page + count as u64
+                    && run.pages[start_idx + count].0 < chunk_end
+                {
+                    count += 1;
+                }
+                self.cache_shared_run_on(&entry, first_page, count, buf, start_idx * blk, blk)?;
+                vi += count;
+            }
+        }
+        Ok((loaded, skipped, false))
+    }
+
+    fn finish_prealloc_ranges_on(
+        &self,
+        entry: &Arc<ImageEntry>,
+        fd: RawFd,
+        ranges: &[PlannedPrealloc],
+        planned_epoch: u64,
+    ) {
+        if ranges.is_empty() {
+            return;
+        }
+        let mut succeeded: Vec<PlannedPrealloc> = Vec::new();
+        let mut failed: Vec<PlannedPrealloc> = Vec::new();
+        for &r in ranges {
+            if entry.prealloc_disabled.load(Ordering::Relaxed) {
+                failed.push(r);
+                continue;
+            }
+            match fallocate_keep_size(fd, r.off, r.len) {
+                Ok(()) => succeeded.push(r),
+                Err(err)
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS)
+                    ) =>
+                {
+                    entry.prealloc_disabled.store(true, Ordering::Relaxed);
+                    failed.push(r);
+                }
+                Err(_) => failed.push(r),
+            }
+        }
+        if failed.is_empty() && entry.prealloc_epoch.load(Ordering::Acquire) == planned_epoch {
+            return;
+        }
+        let mut img = write_unpoison(&entry.inner);
+        if img.prealloc_epoch.load(Ordering::Acquire) == planned_epoch {
+            if !failed.is_empty() {
+                img.rollback_prealloc_windows(&failed);
+            }
+            return;
+        }
+        if succeeded.is_empty() {
+            return;
+        }
+        if img.shared_fallback && !img.block_remap {
+            for r in succeeded {
+                img.reclaim_prealloc_range_from_shared(r);
+            }
+            img.reclaim_unused_prealloc();
+            return;
+        }
+        for r in succeeded {
+            img.record_prealloc_window(r.chunk, r.start_blk, r.end_blk);
+        }
+        img.reclaim_unused_prealloc();
+    }
+
+    fn cache_shared_run_on(
+        &self,
+        entry: &Arc<ImageEntry>,
+        first_page: u64,
+        count: usize,
+        buf: &[u8],
+        slice_start: usize,
+        blk: usize,
+    ) -> Result<()> {
+        let _guards = lock_page_range(&entry.page_locks, first_page, count, write_unpoison);
+        let mut claims = [(0u32, false); MAX_BATCH_PAGES];
+        let mut present = [false; MAX_BATCH_PAGES];
+        let mut any_claimed = false;
+        let prealloc_window = self.local_prealloc_window_bytes();
+        let (meta_fd, data_fd, data_begin, chunk, start_local, prealloc_ranges, prealloc_epoch) = {
+            let mut img = write_unpoison(&entry.inner);
+            if !img.shared_cache_active() {
+                return Ok(());
+            }
+            let (chunk, start_local) = img.split_page(first_page)?;
+            let meta_fd = img.local_fd.as_raw_fd();
+            let data_fd = img.data_write_fd();
+            let data_begin = img.data_begin_for_page(first_page)?;
+            let prealloc_epoch = img.prealloc_epoch.load(Ordering::Acquire);
+            let mut prealloc_ranges: Vec<PlannedPrealloc> = Vec::new();
+            img.begin_alloc_mirror_batch();
+            let mut claimed_upto = 0usize;
+            let mut claim_err: Option<Error> = None;
+            for i in 0..count {
+                let page = first_page + i as u64;
+                match img.local_map_get(page) {
+                    Ok(ent) if ent != CUBESTOR_ABSENT => {
+                        claimed_upto = i + 1;
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        claim_err = Some(err);
+                        break;
+                    }
+                }
+                match img.block_for_unmapped(page) {
+                    Ok(claimed) => {
+                        claims[i] = claimed;
+                        present[i] = true;
+                        any_claimed = true;
+                        claimed_upto = i + 1;
+                    }
+                    Err(err) => {
+                        claim_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            if let Err(err) = img.finish_alloc_mirror_batch() {
+                if claim_err.is_none() {
+                    claim_err = Some(err);
+                }
+            }
+            if let Some(err) = claim_err {
+                for k in 0..claimed_upto {
+                    if present[k] {
+                        img.release_claim(first_page + k as u64, claims[k].0, claims[k].1);
+                    }
+                }
+                return Err(err);
+            }
+            if prealloc_window > 0 && any_claimed {
+                for i in 0..count {
+                    if present[i] && claims[i].1 {
+                        if let Some(range) =
+                            img.plan_prealloc_for_alloc(chunk, claims[i].0, prealloc_window)
+                        {
+                            push_prealloc_range(&mut prealloc_ranges, range);
+                        }
+                    }
+                }
+            }
+            (
+                meta_fd,
+                data_fd,
+                data_begin,
+                chunk,
+                start_local,
+                prealloc_ranges,
+                prealloc_epoch,
+            )
+        };
+        if !any_claimed {
+            return Ok(());
+        }
+        self.finish_prealloc_ranges_on(entry, meta_fd, &prealloc_ranges, prealloc_epoch);
+
+        let mut written = [false; MAX_BATCH_PAGES];
+        let mut write_err: Option<Error> = None;
+        let mut i = 0usize;
+        while i < count {
+            if !present[i] {
+                i += 1;
+                continue;
+            }
+            let start_blk = claims[i].0;
+            let mut sub_len = 1usize;
+            while i + sub_len < count
+                && present[i + sub_len]
+                && claims[i + sub_len].0 == start_blk + sub_len as u32
+            {
+                sub_len += 1;
+            }
+            let sub_bytes = sub_len * blk;
+            let sub_off = slice_start + i * blk;
+            if let Err(err) = entry.storage.local.write.try_reserve(1, sub_bytes as u64) {
+                if !err.is_throttle() {
+                    write_err = Some(err);
+                }
+                break;
+            }
+            if let Err(err) = entry.data_io.write(
+                data_fd,
+                data_begin,
+                start_blk,
+                &buf[sub_off..sub_off + sub_bytes],
+            ) {
+                write_err = Some(Error::from_io(&format!("pwrite {}", entry.name), err));
+                break;
+            }
+            for flag in &mut written[i..i + sub_len] {
+                *flag = true;
+            }
+            i += sub_len;
+        }
+
+        let mut img = write_unpoison(&entry.inner);
+        for k in 0..count {
+            if present[k] && !written[k] {
+                img.release_claim(first_page + k as u64, claims[k].0, claims[k].1);
+            }
+        }
+        if let Some(err) = write_err {
+            for k in 0..count {
+                if written[k] {
+                    img.release_claim(first_page + k as u64, claims[k].0, claims[k].1);
+                }
+            }
+            return Err(err);
+        }
+
+        let mut all_ready = true;
+        for (k, &is_written) in written.iter().enumerate().take(count) {
+            if !is_written || img.local_map_get(first_page + k as u64)? != CUBESTOR_ABSENT {
+                all_ready = false;
+                break;
+            }
+        }
+        if all_ready {
+            let mut blks = [0u32; MAX_BATCH_PAGES];
+            for k in 0..count {
+                blks[k] = claims[k].0;
+                let off = slice_start + k * blk;
+                img.crc_set_page(first_page + k as u64, &buf[off..off + blk])?;
+            }
+            img.commit_local_run(
+                chunk,
+                start_local,
+                &blks[..count],
+                CUBESTOR_FROM_SHARED,
+                true,
+            )?;
+            return Ok(());
+        }
+
+        for k in 0..count {
+            if !written[k] {
+                continue;
+            }
+            let page = first_page + k as u64;
+            if img.local_map_get(page)? != CUBESTOR_ABSENT {
+                img.release_claim(page, claims[k].0, claims[k].1);
+                continue;
+            }
+            let off = slice_start + k * blk;
+            img.crc_set_page(page, &buf[off..off + blk])?;
+            img.commit_local_run(
+                chunk,
+                start_local + k as u32,
+                &[claims[k].0],
+                CUBESTOR_FROM_SHARED,
+                true,
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -10350,7 +11062,7 @@ mod tests {
         let s = flush_test_session(&dir);
         {
             let mut img = write_unpoison(&s.img.inner);
-            img.shared = Some(Box::new(FailFirstSync(AtomicBool::new(true))));
+            img.shared = Some(Arc::new(FailFirstSync(AtomicBool::new(true))));
             img.shared_data_dirty = true;
         }
         let (tx, rx) = std::sync::mpsc::channel();
@@ -10368,7 +11080,7 @@ mod tests {
         assert!(!img.dirty());
 
         // The exclusive close/drain path must retain the same retry state.
-        img.shared = Some(Box::new(FailFirstSync(AtomicBool::new(true))));
+        img.shared = Some(Arc::new(FailFirstSync(AtomicBool::new(true))));
         img.shared_data_dirty = true;
         assert_eq!(img.flush_locked().unwrap_err().errno, libc::EIO);
         assert!(img.shared_data_dirty);

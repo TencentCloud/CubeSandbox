@@ -43,12 +43,17 @@ use cubestor::backend::overlay::format::{
     patch_u64, set_global_flag, set_name, store_crc32c, unix_time, valid_block_size,
     valid_export_name as valid_name, volume_image_len, CacheTemplate,
     CubestorInfo as CubestorHeader, CUBESTOR_ABSENT, CUBESTOR_BLOCK_SIZE, CUBESTOR_FROM_SHARED,
-    CUBESTOR_G_F_FULL, CUBESTOR_G_F_JOURNAL, CUBESTOR_HEADER_SIZE, CUBESTOR_ID_HASH_LEN,
-    CUBESTOR_L_F_DELTA, CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_L_F_READONLY,
-    CUBESTOR_L_F_RECLAIMABLE, CUBESTOR_L_INCOMPAT_BLOCK_REMAP, CUBESTOR_MAGIC,
-    CUBESTOR_MAX_BLOCK_SIZE, CUBESTOR_MIN_BLOCK_SIZE, CUBESTOR_OFF_CACHE_POLICY,
-    CUBESTOR_OFF_LAST_SYNC_TIME, CUBESTOR_OFF_MAGIC, CUBESTOR_OFF_PRIORITY, CUBESTOR_SYNC_SYNCED,
-    CUBESTOR_SYNC_UNSYNCED, CUBESTOR_ZERO, IMPORT_PREFIX,
+    CUBESTOR_G_F_FULL, CUBESTOR_G_F_HOTPAGES, CUBESTOR_G_F_JOURNAL, CUBESTOR_HEADER_SIZE,
+    CUBESTOR_ID_HASH_LEN, CUBESTOR_L_F_DELTA, CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW,
+    CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE, CUBESTOR_L_INCOMPAT_BLOCK_REMAP,
+    CUBESTOR_MAGIC, CUBESTOR_MAX_BLOCK_SIZE, CUBESTOR_MAX_HOTPAGES_SIZE, CUBESTOR_MIN_BLOCK_SIZE,
+    CUBESTOR_OFF_CACHE_POLICY, CUBESTOR_OFF_LAST_SYNC_TIME, CUBESTOR_OFF_MAGIC,
+    CUBESTOR_OFF_PRIORITY, CUBESTOR_SYNC_SYNCED, CUBESTOR_SYNC_UNSYNCED, CUBESTOR_ZERO,
+    IMPORT_PREFIX,
+};
+use cubestor::backend::overlay::hotpages::{
+    count_distinct_blocks, decode_hotpages, distinct_tiers, encode_hotpages, format_hotpage_flags,
+    normalize_hotpages, parse_hotpages_input, CUBESTOR_HOTPAGE_ENTRY_SIZE,
 };
 use cubestor::backend::overlay::shared::{
     read_volume_header, volume_read, volume_write, DirectoryShared, SharedStore, SharedVolume,
@@ -864,6 +869,16 @@ fn parse_journal_size(raw: &str) -> u64 {
     }
 }
 
+fn parse_hotpages_size(raw: &str) -> u64 {
+    match parse_size(raw) {
+        Ok(v) if v <= CUBESTOR_MAX_HOTPAGES_SIZE && v % 4096 == 0 => v,
+        _ => die(format!(
+            "hotpages size must be a multiple of 4096 and at most {} bytes",
+            CUBESTOR_MAX_HOTPAGES_SIZE
+        )),
+    }
+}
+
 fn parse_follow(raw: &str) -> bool {
     match raw {
         "true" => true,
@@ -1422,6 +1437,7 @@ fn cmd_create(args: &[String]) {
     let mut type_arg: Option<&str> = None;
     let mut block_size = CUBESTOR_BLOCK_SIZE;
     let mut journal_size = 0u64;
+    let mut hotpages_size = 0u64;
     let mut verify = false;
     let mut cache = LocalCacheOptions::default();
 
@@ -1436,6 +1452,7 @@ fn cmd_create(args: &[String]) {
             "--type" => type_arg = Some(need(args, &mut i)),
             "--block-size" => block_size = parse_block_size(need(args, &mut i)),
             "--journal-size" => journal_size = parse_journal_size(need(args, &mut i)),
+            "--hotpages-size" => hotpages_size = parse_hotpages_size(need(args, &mut i)),
             "--verify" => verify = true,
             _ if parse_cache_option(args, &mut i, &mut cache) => {}
             other => die(format!("unknown option '{other}'")),
@@ -1472,12 +1489,13 @@ fn cmd_create(args: &[String]) {
         }
     }
 
-    let mut info = match CubestorHeader::with_journal_verify(
+    let mut info = match CubestorHeader::with_journal_verify_hotpages(
         virtual_size,
         name,
         "",
         block_size,
         journal_size,
+        hotpages_size,
         verify,
     ) {
         Ok(h) => h,
@@ -2497,6 +2515,8 @@ fn cmd_import(args: &[String], overlay: bool) {
     let mut type_arg: Option<&str> = None;
     let mut block_size_arg: Option<u32> = None;
     let mut journal_size = 0u64;
+    let mut hotpages_size = 0u64;
+    let mut hotpages_file: Option<&str> = None;
     let mut verify = false;
     let mut cache = LocalCacheOptions::default();
     let mut i = 0;
@@ -2512,6 +2532,8 @@ fn cmd_import(args: &[String], overlay: bool) {
             "--type" => type_arg = Some(need(args, &mut i)),
             "--block-size" => block_size_arg = Some(parse_block_size(need(args, &mut i))),
             "--journal-size" => journal_size = parse_journal_size(need(args, &mut i)),
+            "--hotpages-size" => hotpages_size = parse_hotpages_size(need(args, &mut i)),
+            "--hotpages-file" => hotpages_file = Some(need(args, &mut i)),
             "--verify" => verify = true,
             _ if parse_cache_option(args, &mut i, &mut cache) => {}
             other => die(format!("unknown option '{other}'")),
@@ -2566,12 +2588,19 @@ fn cmd_import(args: &[String], overlay: bool) {
     if !overlay && journal_size != 0 {
         die("local import does not use --journal-size");
     }
-    let mut info = match CubestorHeader::with_journal_verify(
+    if !overlay && (hotpages_size != 0 || hotpages_file.is_some()) {
+        die("local import does not use --hotpages-size or --hotpages-file");
+    }
+    if hotpages_file.is_some() && hotpages_size == 0 {
+        hotpages_size = 64 * 1024;
+    }
+    let mut info = match CubestorHeader::with_journal_verify_hotpages(
         virtual_size,
         name,
         "",
         block_size,
         journal_size,
+        hotpages_size,
         verify,
     ) {
         Ok(h) => h,
@@ -2592,6 +2621,9 @@ fn cmd_import(args: &[String], overlay: bool) {
 
     let blocks = write_imported_images(&shared, local_dir, overlay, name, &tmp, &info, &source)
         .unwrap_or_else(|e| die_error(e));
+    if let Some(hp_file) = hotpages_file {
+        apply_hotpages_file_to_volume(local_dir, Some(&shared), name, hp_file, false);
+    }
     if let Some(local) = local_dir {
         say!(
             "imported {file} -> {shared_name}/{name} and {local}/{name} bytes {virtual_size} blocks {blocks}"
@@ -4718,12 +4750,32 @@ fn sync_images(
         }
     }
     crash_at("sync-after-map");
+    if local_info.hotpages_size > 0 {
+        let mut hp_buf = vec![0u8; local_info.hotpages_size as usize];
+        if let Err(e) = pread_full(
+            local_fd.as_raw_fd(),
+            &mut hp_buf,
+            local_info.hotpages_begin(),
+        ) {
+            die_io(format!("read hotpages {local_path}"), e);
+        }
+        if let Err(e) = shared_io.write_exact(shared_info.hotpages_begin(), &hp_buf) {
+            die_io(format!("write hotpages {shared_path}"), e);
+        }
+    }
     let published_at = unix_time();
     let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
     if let Err(e) = shared_io.read_exact(0, &mut raw) {
         die_io(format!("read header {shared_path}"), e);
     }
     set_global_flag(&mut raw, CUBESTOR_G_F_FULL, true);
+    if local_info.hotpages_size > 0 {
+        set_global_flag(
+            &mut raw,
+            CUBESTOR_G_F_HOTPAGES,
+            local_info.hotpages_enabled(),
+        );
+    }
     patch_u64(&mut raw, CUBESTOR_OFF_LAST_SYNC_TIME, published_at);
     patch_u32(&mut raw, CUBESTOR_OFF_PRIORITY, local_info.priority);
     if let Err(e) = shared_io.write_exact(0, &raw) {
@@ -5619,6 +5671,27 @@ fn lock_volume_file_for_delete(dir: &str, name: &str) -> cubestor::Result<Option
     match lock_file_try(fd.as_raw_fd()) {
         Ok(true) => Ok(Some(fd)),
         Ok(false) => {
+            if let Some(ctl) = default_control() {
+                if matches!(
+                    cubestor::control::parse_endpoint(ctl),
+                    Ok(cubestor::control::ListenAddr::Unix(_))
+                ) {
+                    if let Ok(reply) = try_fetch_control(ctl, &format!("PRELOAD_CANCEL {name}\n")) {
+                        if reply.contains("cancelled 1") {
+                            for attempt in 0..25 {
+                                match lock_file_try(fd.as_raw_fd()) {
+                                    Ok(true) => return Ok(Some(fd)),
+                                    Ok(false) if attempt + 1 < 25 => {
+                                        thread::sleep(Duration::from_millis(2));
+                                    }
+                                    Ok(false) => break,
+                                    Err(e) => return Err(context(e, format!("flock {path}"))),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             Err(Error::ebusy(format!("{path} is in use")).with_code(ErrorCode::VolumeBusy))
         }
         Err(e) => Err(context(e, format!("flock {path}"))),
@@ -8082,7 +8155,9 @@ fn materialize_local(
     let copy_until = if shared_info.chunk_meta_offset > standard_meta_end {
         shared_info.chunk_meta_offset
     } else {
-        prefix_from.saturating_add(shared_info.journal_size)
+        prefix_from
+            .saturating_add(shared_info.journal_size)
+            .saturating_add(shared_info.hotpages_size)
     };
     if copy_until > prefix_from {
         if let Err(e) = copy_range_timed(
@@ -12547,6 +12622,594 @@ fn configured_backend() -> Option<&'static str> {
     }
 }
 
+// ============================================================================
+// hotpages
+// ============================================================================
+
+fn write_hotpages_region_fd(
+    fd: RawFd,
+    path: &str,
+    info: &CubestorHeader,
+    bytes: &[u8],
+    enable: bool,
+) {
+    if let Err(e) = pwrite_full(fd, bytes, info.hotpages_begin()) {
+        die_io(format!("write hotpages {path}"), e);
+    }
+    let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+    if let Err(e) = pread_full(fd, &mut raw, 0) {
+        die_io(format!("read header {path}"), e);
+    }
+    set_global_flag(&mut raw, CUBESTOR_G_F_HOTPAGES, enable);
+    if let Err(e) = pwrite_full(fd, &raw, 0) {
+        die_io(format!("write header {path}"), e);
+    }
+    if let Err(e) = fdatasync_fd(fd) {
+        die_io(format!("fdatasync {path}"), e);
+    }
+}
+
+fn write_hotpages_region_shared(shared: &SharedEnd, name: &str, bytes: &[u8], enable: bool) {
+    match shared {
+        SharedEnd::Directory(dir) => {
+            let path = path_join_str(dir, name);
+            let fd = match open_path(Path::new(&path), libc::O_RDWR | libc::O_CLOEXEC, 0) {
+                Ok(fd) => fd,
+                Err(e) => die_io(format!("open shared {path}"), e),
+            };
+            lock_nb_or_die(fd.as_raw_fd(), &path);
+            let info = load_info(fd.as_raw_fd(), &path);
+            if !info.has_hotpages_region() {
+                die(format!("{path}: volume has no hotpages region"));
+            }
+            if bytes.len() != info.hotpages_size as usize {
+                die(format!("{path}: hotpages size mismatch"));
+            }
+            write_hotpages_region_fd(fd.as_raw_fd(), &path, &info, bytes, enable);
+        }
+        SharedEnd::Store(store, label) => {
+            let path = format!("{label}/{name}");
+            let volume = store
+                .open_volume(name, true)
+                .unwrap_or_else(|e| die_error(context(e, format!("open shared {path}"))));
+            volume
+                .lock_exclusive(false)
+                .unwrap_or_else(|e| die_error(context(e, format!("flock shared {path}"))));
+            let info = read_volume_header(volume.as_ref())
+                .unwrap_or_else(|e| die_error(context(e, format!("read header {path}"))));
+            if !info.has_hotpages_region() {
+                die(format!("{path}: volume has no hotpages region"));
+            }
+            if bytes.len() != info.hotpages_size as usize {
+                die(format!("{path}: hotpages size mismatch"));
+            }
+            volume_write(volume.as_ref(), info.hotpages_begin(), bytes)
+                .unwrap_or_else(|e| die_error(context(e, format!("write hotpages {path}"))));
+            let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+            volume_read(volume.as_ref(), 0, &mut raw)
+                .unwrap_or_else(|e| die_error(context(e, format!("read header {path}"))));
+            set_global_flag(&mut raw, CUBESTOR_G_F_HOTPAGES, enable);
+            volume_write(volume.as_ref(), 0, &raw)
+                .unwrap_or_else(|e| die_error(context(e, format!("write header {path}"))));
+            volume
+                .sync_data()
+                .unwrap_or_else(|e| die_error(context(e, format!("fdatasync {path}"))));
+        }
+    }
+}
+
+fn apply_hotpages_file_to_volume(
+    local_dir: Option<&str>,
+    shared: Option<&SharedEnd>,
+    name: &str,
+    file: &str,
+    unit_blocks: bool,
+) {
+    let text = fs::read_to_string(file).unwrap_or_else(|e| die_io(format!("read {file}"), e));
+
+    // Open local if present; otherwise operate on shared directly.
+    let local_opened: Option<(OwnedFd, String, CubestorHeader)> = local_dir.and_then(|dir| {
+        let path = path_join_str(dir, name);
+        match open_path(Path::new(&path), libc::O_RDWR | libc::O_CLOEXEC, 0) {
+            Ok(fd) => {
+                lock_nb_or_die(fd.as_raw_fd(), &path);
+                let info = load_info(fd.as_raw_fd(), &path);
+                Some((fd, path, info))
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => None,
+            Err(e) => die_io(format!("open {path}"), e),
+        }
+    });
+
+    let ref_info = match &local_opened {
+        Some((_, _, info)) => info.clone(),
+        None => {
+            let Some(sh) = shared else {
+                die(format!("{name}: volume not found"));
+            };
+            match sh {
+                SharedEnd::Directory(dir) => {
+                    let path = path_join_str(dir, name);
+                    let fd = open_path(Path::new(&path), libc::O_RDONLY | libc::O_CLOEXEC, 0)
+                        .unwrap_or_else(|e| die_io(format!("open {path}"), e));
+                    load_info(fd.as_raw_fd(), &path)
+                }
+                SharedEnd::Store(store, label) => {
+                    let path = format!("{label}/{name}");
+                    let vol = store
+                        .open_volume(name, false)
+                        .unwrap_or_else(|e| die_error(context(e, format!("open {path}"))));
+                    read_volume_header(vol.as_ref())
+                        .unwrap_or_else(|e| die_error(context(e, format!("read header {path}"))))
+                }
+            }
+        }
+    };
+
+    if !ref_info.has_hotpages_region() {
+        die(format!(
+            "{name}: volume has no hotpages region (create or import with --hotpages-size)"
+        ));
+    }
+    let raw_spans = parse_hotpages_input(&text, ref_info.block_size, unit_blocks)
+        .unwrap_or_else(|e| die_error(e));
+    let virtual_blocks = ref_info.virtual_size / u64::from(ref_info.block_size);
+    let max_entries = (ref_info.hotpages_size as usize) / CUBESTOR_HOTPAGE_ENTRY_SIZE;
+    let norm = normalize_hotpages(&raw_spans, virtual_blocks, max_entries);
+    if norm.dropped_oob > 0 {
+        eprintln!(
+            "warning: hotpages set {name}: clamped or dropped {} out-of-bounds range(s)",
+            norm.dropped_oob
+        );
+    }
+    if norm.truncated > 0 {
+        eprintln!(
+            "warning: hotpages set {name}: truncated {} entry/entries exceeding hotpages_size ({} bytes, max {} entries)",
+            norm.truncated, ref_info.hotpages_size, max_entries
+        );
+    }
+    let encoded = encode_hotpages(&norm.entries, ref_info.hotpages_size as usize)
+        .unwrap_or_else(|e| die_error(e));
+    let enable = !norm.entries.is_empty();
+
+    let mut update_shared = local_opened.is_none();
+    if let Some((fd, path, info)) = local_opened {
+        write_hotpages_region_fd(fd.as_raw_fd(), &path, &info, &encoded, enable);
+        if info.sync_state == CUBESTOR_SYNC_SYNCED || (info.global_flags & CUBESTOR_G_F_FULL) != 0 {
+            update_shared = true;
+        }
+    }
+    if update_shared {
+        if let Some(sh) = shared {
+            // Check if shared actually exists before updating.
+            let shared_exists = match sh {
+                SharedEnd::Directory(dir) => Path::new(&path_join_str(dir, name)).exists(),
+                SharedEnd::Store(store, _) => store.open_volume(name, false).is_ok(),
+            };
+            if shared_exists {
+                write_hotpages_region_shared(sh, name, &encoded, enable);
+            }
+        }
+    }
+
+    let tiers: Vec<String> = distinct_tiers(&norm.entries)
+        .into_iter()
+        .map(|t| t.to_string())
+        .collect();
+    say!(
+        "hotpages set {name} entries {} blocks {} bytes {} enabled {} tiers {}",
+        norm.entries.len(),
+        norm.total_blocks,
+        norm.total_blocks * u64::from(ref_info.block_size),
+        if enable { 1 } else { 0 },
+        if tiers.is_empty() {
+            "none".to_string()
+        } else {
+            tiers.join(",")
+        }
+    );
+}
+
+fn cmd_hotpages_set(args: &[String]) {
+    let mut name: Option<&str> = None;
+    let mut file: Option<&str> = None;
+    let mut local_dir: Option<&str> = None;
+    let mut shared_dir: Option<&str> = None;
+    let mut unit_blocks = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--name" => name = Some(need(args, &mut i)),
+            "--file" => file = Some(need(args, &mut i)),
+            "--local-dir" => local_dir = Some(need(args, &mut i)),
+            "--shared-dir" | "--dir" => shared_dir = Some(need(args, &mut i)),
+            "--unit" => match need(args, &mut i) {
+                "bytes" => unit_blocks = false,
+                "blocks" => unit_blocks = true,
+                other => die(format!("--unit must be bytes or blocks (got '{other}')")),
+            },
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    let (Some(name), Some(file)) = (name, file) else {
+        die("hotpages set needs --name and --file");
+    };
+    check_valid_name(name);
+    let local = pick(local_dir, default_local());
+    let shared = resolve_shared(shared_dir);
+    apply_hotpages_file_to_volume(local, shared.as_ref(), name, file, unit_blocks);
+}
+
+fn cmd_hotpages_clear(args: &[String]) {
+    let mut name: Option<&str> = None;
+    let mut local_dir: Option<&str> = None;
+    let mut shared_dir: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--name" => name = Some(need(args, &mut i)),
+            "--local-dir" => local_dir = Some(need(args, &mut i)),
+            "--shared-dir" | "--dir" => shared_dir = Some(need(args, &mut i)),
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    let Some(name) = name else {
+        die("hotpages clear needs --name");
+    };
+    check_valid_name(name);
+    let local = pick(local_dir, default_local());
+    let shared = resolve_shared(shared_dir);
+    let mut cleared_any = false;
+    let mut region_size = 0usize;
+
+    if let Some(dir) = local {
+        let path = path_join_str(dir, name);
+        match open_path(Path::new(&path), libc::O_RDWR | libc::O_CLOEXEC, 0) {
+            Ok(fd) => {
+                lock_nb_or_die(fd.as_raw_fd(), &path);
+                let info = load_info(fd.as_raw_fd(), &path);
+                if !info.has_hotpages_region() {
+                    die(format!("{path}: volume has no hotpages region"));
+                }
+                region_size = info.hotpages_size as usize;
+                let zeros = vec![0u8; region_size];
+                write_hotpages_region_fd(fd.as_raw_fd(), &path, &info, &zeros, false);
+                cleared_any = true;
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
+            Err(e) => die_io(format!("open {path}"), e),
+        }
+    }
+    if let Some(ref sh) = shared {
+        let shared_exists = match sh {
+            SharedEnd::Directory(dir) => Path::new(&path_join_str(dir, name)).exists(),
+            SharedEnd::Store(store, _) => store.open_volume(name, false).is_ok(),
+        };
+        if shared_exists {
+            if region_size == 0 {
+                region_size = match sh {
+                    SharedEnd::Directory(dir) => {
+                        let path = path_join_str(dir, name);
+                        let fd = open_path(Path::new(&path), libc::O_RDONLY | libc::O_CLOEXEC, 0)
+                            .unwrap_or_else(|e| die_io(format!("open {path}"), e));
+                        let info = load_info(fd.as_raw_fd(), &path);
+                        if !info.has_hotpages_region() {
+                            die(format!("{path}: volume has no hotpages region"));
+                        }
+                        info.hotpages_size as usize
+                    }
+                    SharedEnd::Store(store, label) => {
+                        let path = format!("{label}/{name}");
+                        let vol = store
+                            .open_volume(name, false)
+                            .unwrap_or_else(|e| die_error(context(e, format!("open {path}"))));
+                        let info = read_volume_header(vol.as_ref()).unwrap_or_else(|e| {
+                            die_error(context(e, format!("read header {path}")))
+                        });
+                        if !info.has_hotpages_region() {
+                            die(format!("{path}: volume has no hotpages region"));
+                        }
+                        info.hotpages_size as usize
+                    }
+                };
+            }
+            let zeros = vec![0u8; region_size];
+            write_hotpages_region_shared(sh, name, &zeros, false);
+            cleared_any = true;
+        }
+    }
+    if !cleared_any {
+        die(format!("{name}: volume not found"));
+    }
+    say!("hotpages cleared {name}");
+}
+
+fn cmd_hotpages_show(args: &[String]) {
+    let mut name: Option<&str> = None;
+    let mut local_dir: Option<&str> = None;
+    let mut shared_dir: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--name" => name = Some(need(args, &mut i)),
+            "--local-dir" => local_dir = Some(need(args, &mut i)),
+            "--shared-dir" | "--dir" => shared_dir = Some(need(args, &mut i)),
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    let Some(name) = name else {
+        die("hotpages show needs --name");
+    };
+    check_valid_name(name);
+    let local = pick(local_dir, default_local());
+    let shared = resolve_shared(shared_dir);
+
+    let (info, raw): (CubestorHeader, Vec<u8>) = if let Some(dir) = local {
+        let path = path_join_str(dir, name);
+        match open_path(Path::new(&path), libc::O_RDONLY | libc::O_CLOEXEC, 0) {
+            Ok(fd) => {
+                let info = load_info(fd.as_raw_fd(), &path);
+                let mut raw = vec![0u8; info.hotpages_size as usize];
+                if info.hotpages_size > 0 {
+                    pread_full(fd.as_raw_fd(), &mut raw, info.hotpages_begin())
+                        .unwrap_or_else(|e| die_io(format!("read hotpages {path}"), e));
+                }
+                (info, raw)
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                read_hotpages_from_shared(shared.as_ref(), name)
+            }
+            Err(e) => die_io(format!("open {path}"), e),
+        }
+    } else {
+        read_hotpages_from_shared(shared.as_ref(), name)
+    };
+
+    let virtual_blocks = info.virtual_size / u64::from(info.block_size);
+    let entries = decode_hotpages(&raw, virtual_blocks);
+    let total_blocks = count_distinct_blocks(&entries);
+    println!("name {name}");
+    println!("hotpages_size {}", info.hotpages_size);
+    println!("enabled {}", if info.hotpages_enabled() { 1 } else { 0 });
+    println!("entries {}", entries.len());
+    println!("total_blocks {total_blocks}");
+    println!("total_bytes {}", total_blocks * u64::from(info.block_size));
+    for (idx, e) in entries.iter().enumerate() {
+        let off = u64::from(e.start_block) * u64::from(info.block_size);
+        let len = u64::from(e.block_count) * u64::from(info.block_size);
+        println!(
+            "entry[{idx}] start_block {} count {} offset {} len {} tier {} flags {}",
+            e.start_block,
+            e.block_count,
+            off,
+            len,
+            e.tier,
+            format_hotpage_flags(e.flags)
+        );
+    }
+}
+
+fn read_hotpages_from_shared(shared: Option<&SharedEnd>, name: &str) -> (CubestorHeader, Vec<u8>) {
+    let Some(sh) = shared else {
+        die(format!("{name}: volume not found"));
+    };
+    match sh {
+        SharedEnd::Directory(dir) => {
+            let path = path_join_str(dir, name);
+            let fd = open_path(Path::new(&path), libc::O_RDONLY | libc::O_CLOEXEC, 0)
+                .unwrap_or_else(|e| die_io(format!("open {path}"), e));
+            let info = load_info(fd.as_raw_fd(), &path);
+            let mut raw = vec![0u8; info.hotpages_size as usize];
+            if info.hotpages_size > 0 {
+                pread_full(fd.as_raw_fd(), &mut raw, info.hotpages_begin())
+                    .unwrap_or_else(|e| die_io(format!("read hotpages {path}"), e));
+            }
+            (info, raw)
+        }
+        SharedEnd::Store(store, label) => {
+            let path = format!("{label}/{name}");
+            let vol = store
+                .open_volume(name, false)
+                .unwrap_or_else(|e| die_error(context(e, format!("open {path}"))));
+            let info = read_volume_header(vol.as_ref())
+                .unwrap_or_else(|e| die_error(context(e, format!("read header {path}"))));
+            let mut raw = vec![0u8; info.hotpages_size as usize];
+            if info.hotpages_size > 0 {
+                volume_read(vol.as_ref(), info.hotpages_begin(), &mut raw)
+                    .unwrap_or_else(|e| die_error(context(e, format!("read hotpages {path}"))));
+            }
+            (info, raw)
+        }
+    }
+}
+
+fn resolve_hotpages_control(control: Option<&str>) -> String {
+    control
+        .map(str::to_string)
+        .or_else(|| default_control().map(str::to_string))
+        .unwrap_or_else(|| {
+            die("hotpages control command requires --control or [common] control-socket in config")
+        })
+}
+
+fn parse_control_kv(text: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line == "ok" || line == "end" {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(' ') {
+            map.insert(k.to_string(), v.to_string());
+        }
+    }
+    map
+}
+
+fn print_control_body(text: &str) {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line == "ok" || line == "end" {
+            continue;
+        }
+        println!("{line}");
+    }
+}
+
+fn cmd_hotpages_preload(args: &[String]) {
+    let mut name: Option<&str> = None;
+    let mut control: Option<&str> = None;
+    let mut max_tier: Option<u8> = None;
+    let mut wait = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--name" => name = Some(need(args, &mut i)),
+            "--control" => control = Some(need(args, &mut i)),
+            "--max-tier" => {
+                let raw = need(args, &mut i);
+                max_tier = Some(raw.parse::<u8>().unwrap_or_else(|_| {
+                    die(format!(
+                        "invalid --max-tier '{raw}': expected integer 0..=255"
+                    ))
+                }));
+            }
+            "--wait" => wait = true,
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    let Some(name) = name else {
+        die("hotpages preload needs --name");
+    };
+    check_valid_name(name);
+
+    // Ensure local overlay is prepared on a cold node when config directories are known.
+    if let Some(local) = default_local() {
+        let local_path = path_join_str(local, name);
+        if !Path::new(&local_path).exists() {
+            if let Some(shared) = resolve_shared(None) {
+                let remap = default_local_block_remap();
+                match shared {
+                    SharedEnd::Directory(ref sh_dir) => {
+                        materialize_local(
+                            local,
+                            sh_dir,
+                            name,
+                            remap,
+                            LocalCacheOptions::default(),
+                            0,
+                        );
+                    }
+                    SharedEnd::Store(ref store, ref label) => {
+                        prepare_store_export(
+                            local,
+                            store.as_ref(),
+                            label,
+                            name,
+                            remap,
+                            LocalCacheOptions::default(),
+                            0,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let ep = resolve_hotpages_control(control);
+    let mut cmd = format!("PRELOAD {name}");
+    if let Some(tier) = max_tier {
+        cmd.push_str(&format!(" max_tier={tier}"));
+    }
+    cmd.push('\n');
+    let mut reply = fetch_control(&ep, &cmd);
+    if wait {
+        let status_cmd = format!("PRELOAD_STATUS {name}\n");
+        loop {
+            let kv = parse_control_kv(&reply);
+            match kv.get("state").map(String::as_str) {
+                Some("done") => break,
+                Some("cancelled") => break,
+                Some("failed") => {
+                    let msg = kv
+                        .get("error")
+                        .cloned()
+                        .unwrap_or_else(|| "preload failed".to_string());
+                    die(format!("hotpages preload {name} failed: {msg}"));
+                }
+                _ => {
+                    thread::sleep(Duration::from_millis(25));
+                    reply = fetch_control(&ep, &status_cmd);
+                }
+            }
+        }
+    }
+    print_control_body(&reply);
+}
+
+fn cmd_hotpages_status(args: &[String]) {
+    let mut name: Option<&str> = None;
+    let mut control: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--name" => name = Some(need(args, &mut i)),
+            "--control" => control = Some(need(args, &mut i)),
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    let Some(name) = name else {
+        die("hotpages status needs --name");
+    };
+    check_valid_name(name);
+    let ep = resolve_hotpages_control(control);
+    let reply = fetch_control(&ep, &format!("PRELOAD_STATUS {name}\n"));
+    print_control_body(&reply);
+}
+
+fn cmd_hotpages_cancel(args: &[String]) {
+    let mut name: Option<&str> = None;
+    let mut control: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--name" => name = Some(need(args, &mut i)),
+            "--control" => control = Some(need(args, &mut i)),
+            other => die(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    let Some(name) = name else {
+        die("hotpages cancel needs --name");
+    };
+    check_valid_name(name);
+    let ep = resolve_hotpages_control(control);
+    let reply = fetch_control(&ep, &format!("PRELOAD_CANCEL {name}\n"));
+    print_control_body(&reply);
+}
+
+fn cmd_hotpages(args: &[String]) {
+    let Some((sub, rest)) = args.split_first() else {
+        die("hotpages requires a subcommand: set, clear, show, preload, status, cancel");
+    };
+    match sub.as_str() {
+        "set" => cmd_hotpages_set(rest),
+        "clear" => cmd_hotpages_clear(rest),
+        "show" => cmd_hotpages_show(rest),
+        "preload" => cmd_hotpages_preload(rest),
+        "status" => cmd_hotpages_status(rest),
+        "cancel" => cmd_hotpages_cancel(rest),
+        other => die(format!(
+            "unknown hotpages subcommand '{other}' (expected set, clear, show, preload, status, cancel)"
+        )),
+    }
+}
+
 /// Top-level volume commands follow `[backend] type`. Without a config file
 /// they stay on the overlay path. `overlay` and `local` prefixes are unchanged.
 fn dispatch_volume(cmd: &str, args: &[String]) {
@@ -12615,6 +13278,7 @@ fn dispatch(cmd: &str, args: &[String]) {
         "diff" => cmd_diff(args),
         "check" => cmd_check(args, Some("overlay")),
         "prepare" => cmd_prepare(args, true),
+        "hotpages" => cmd_hotpages(args),
         "list" => dispatch_list(args),
         "export" => cmd_export(args, true),
         other => die(format!("unknown command '{other}'")),
@@ -12920,6 +13584,7 @@ fn main() {
         "diff" => dispatch(cmd, sub_args),
         "check" => cmd_check(sub_args, configured_backend()),
         "prepare" => cmd_prepare(sub_args, configured_backend() != Some("local")),
+        "hotpages" => cmd_hotpages(sub_args),
         "list" => dispatch_list(sub_args),
         "export" => {
             if configured_backend() == Some("local") {

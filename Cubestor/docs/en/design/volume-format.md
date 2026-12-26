@@ -121,6 +121,7 @@ Multi-byte fields use the creator's native byte order. The `u32` at offset 0 mus
 | 116 | u64 | `local_header_begin` |
 | 124 | u32 | `global_cache_policy`: template policy, 0 `inherit`, 1 `writeback`, 2 `writebehind`, 3 `writearound` |
 | 128 | u32 | `global_cache_writebehind_threshold`: template threshold in bytes, 0 to inherit, otherwise 4 KiB–8 MiB in 4 KiB steps |
+| 132 | u32 | `hotpages_size`: bytes reserved for the flat `hotpages` table, multiple of 4096 (up to 16 MiB), 0 means absent. Starts immediately at `local_header_begin + 4096 + journal_size`; non-zero requires `compat_features` bit `HOTPAGES` (`0x1`) |
 
 Both backends use these eight bytes for the v1 cache template. No version bump or feature bit is required. Older writers may clear the template when rewriting the header; see [upgrade and rollback](../operations/upgrade.md).
 
@@ -137,6 +138,7 @@ Global flags:
 | `0x1` | `FULL` | Complete shared baseline. A clone may carry `DELTA`; sync then publishes only blocks whose delta bit is set |
 | `0x2` | `JOURNAL` | Journal space reserved; write/replay not implemented. Cannot be set when `journal_size` is zero |
 | `0x4` | `DATA_VERIFY` | Each chunk meta includes a per-virtual-block CRC32C table. Set by `create` / `import --verify`, which also reserves the table. Runtime `--verify-policy` only chooses what happens on mismatch; it does not change on-disk layout |
+| `0x8` | `HOTPAGES` | Per-volume enable switch for `hotpages` preloading. Allowed only when `hotpages_size > 0` and `compat_features` carries `HOTPAGES` (`0x1`). The region stores a flat array of 8-byte `HotpageEntry` records (`start_block: u32`, `block_count: u16`, `tier: u8`, `flags: u8`), zero-padded and terminated at the first `block_count == 0` |
 
 A non-zero journal size reserves space and sets `JOURNAL` at create or import.
 
