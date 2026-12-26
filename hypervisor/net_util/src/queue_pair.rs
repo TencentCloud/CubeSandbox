@@ -12,8 +12,25 @@ use std::sync::Arc;
 use thiserror::Error;
 use virtio_queue::{Queue, QueueOwnedT, QueueT};
 use vm_memory::bitmap::Bitmap;
-use vm_memory::{Bytes, GuestMemory};
+use vm_memory::{Bytes, GuestAddress, GuestMemory};
 use vm_virtio::{AccessPlatform, Translatable};
+
+fn mark_ranges_dirty<B: Bitmap + 'static>(
+    mem: &vm_memory::GuestMemoryMmap<B>,
+    ranges: &[(GuestAddress, usize)],
+    mut written: usize,
+) {
+    for &(addr, len) in ranges {
+        if written == 0 {
+            break;
+        }
+        let n = written.min(len);
+        if let Ok(slice) = mem.get_slice(addr, n) {
+            slice.bitmap().mark_dirty(0, n);
+        }
+        written -= n;
+    }
+}
 
 /// Whether an EIO-drop log line should be emitted after the cumulative dropped
 /// count moved from `before` to `after`. Log the first drop, then once per
@@ -193,6 +210,7 @@ pub struct RxVirtio {
     pub counter_frames: Wrapping<u64>,
     pub limit_bytes: Wrapping<u64>,
     pub limit_frames: Wrapping<u64>,
+    dirty_ranges: Vec<(GuestAddress, usize)>,
 }
 
 impl Default for RxVirtio {
@@ -208,6 +226,7 @@ impl RxVirtio {
             counter_frames: Wrapping(0),
             limit_bytes: Wrapping(0),
             limit_frames: Wrapping(0),
+            dirty_ranges: Vec::new(),
         }
     }
 
@@ -222,6 +241,11 @@ impl RxVirtio {
     ) -> Result<bool, NetQueuePairError> {
         let mut exhausted_descs = true;
         let mut rate_limit_reached = BucketReduction::Success;
+        let mut stack_iovecs = [libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 0,
+        }; 8];
+        let mut overflow_iovecs = Vec::new();
 
         while let Some(mut desc_chain) = queue.pop_descriptor_chain(mem) {
             match rate_limit_reached {
@@ -250,22 +274,33 @@ impl RxVirtio {
                 .unwrap();
             let mut next_desc = Some(desc);
 
-            let mut iovecs = Vec::new();
+            let mut iovec_count = 0usize;
+            overflow_iovecs.clear();
+            self.dirty_ranges.clear();
             while let Some(desc) = next_desc {
                 let desc_addr = desc
                     .addr()
                     .translate_gva(access_platform, desc.len() as usize);
                 if desc.is_write_only() && desc.len() > 0 {
-                    let buf = desc_chain
-                        .memory()
-                        .get_slice(desc_addr, desc.len() as usize)
+                    let len = desc.len() as usize;
+                    let buf = mem
+                        .get_slice(desc_addr, len)
                         .map_err(NetQueuePairError::GuestMemory)?
                         .ptr_guard_mut();
                     let iovec = libc::iovec {
                         iov_base: buf.as_ptr() as *mut libc::c_void,
-                        iov_len: desc.len() as libc::size_t,
+                        iov_len: len as libc::size_t,
                     };
-                    iovecs.push(iovec);
+                    if overflow_iovecs.is_empty() && iovec_count < stack_iovecs.len() {
+                        stack_iovecs[iovec_count] = iovec;
+                    } else {
+                        if overflow_iovecs.is_empty() {
+                            overflow_iovecs.extend_from_slice(&stack_iovecs[..iovec_count]);
+                        }
+                        overflow_iovecs.push(iovec);
+                    }
+                    iovec_count += 1;
+                    self.dirty_ranges.push((desc_addr, len));
                 } else {
                     error!(
                         "Invalid descriptor chain: address = 0x{:x} length = {} write_only = {}",
@@ -278,6 +313,11 @@ impl RxVirtio {
                 next_desc = desc_chain.next();
             }
 
+            let iovecs = if overflow_iovecs.is_empty() {
+                &stack_iovecs[..iovec_count]
+            } else {
+                &overflow_iovecs[..]
+            };
             let len = if !iovecs.is_empty() {
                 let result = unsafe {
                     libc::readv(
@@ -299,6 +339,8 @@ impl RxVirtio {
                     error!("net: rx: failed reading from tap: {}", e);
                     return Err(NetQueuePairError::ReadTap(e));
                 }
+
+                mark_ranges_dirty(mem, &self.dirty_ranges, result as usize);
 
                 // Write num_buffers to guest memory. We simply write 1 as we
                 // never spread the frame over more than one descriptor chain.
@@ -550,10 +592,14 @@ impl NetQueuePair {
 
 #[cfg(test)]
 mod tests {
-    use super::{should_log_dropped, NetCounters, TxVirtio};
+    use super::{should_log_dropped, NetCounters, RxVirtio, TxVirtio};
+    use std::io::Write;
     use std::num::Wrapping;
+    use std::os::unix::io::FromRawFd;
     use std::sync::atomic::Ordering;
-    use vm_memory::{GuestAddress, GuestMemoryMmap};
+    use virtio_bindings::bindings::virtio_ring::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
+    use vm_memory::bitmap::{AtomicBitmap, Bitmap};
+    use vm_memory::{GuestAddress, GuestMemory, GuestMemoryMmap};
     use vm_virtio::queue::testing::VirtQueue as GuestQ;
 
     #[test]
@@ -623,5 +669,63 @@ mod tests {
     fn no_log_when_nothing_was_dropped() {
         assert!(!should_log_dropped(0, 0));
         assert!(!should_log_dropped(42, 42));
+    }
+
+    #[test]
+    fn rx_marks_dirty_bitmap_across_multi_page_payload() {
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let queue_addr = GuestAddress(page_size as u64);
+        let buf_base = page_size * 4;
+        let mem_size = buf_base + page_size * 4;
+
+        let memory =
+            GuestMemoryMmap::<AtomicBitmap>::from_ranges(&[(GuestAddress(0), mem_size)]).unwrap();
+        let guest_queue = GuestQ::new(queue_addr, &memory, 4);
+        let write_flag = VRING_DESC_F_WRITE as u16;
+        let next_flag = VRING_DESC_F_NEXT as u16;
+        guest_queue.dtable[0].set(buf_base as u64, page_size as u32, write_flag | next_flag, 1);
+        guest_queue.dtable[1].set(
+            (buf_base + page_size) as u64,
+            (page_size * 2) as u32,
+            write_flag,
+            0,
+        );
+        guest_queue.avail.ring[0].set(0);
+        guest_queue.avail.idx.set(1);
+        let mut queue = guest_queue.create_queue();
+
+        let mut fds = [0i32; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK) },
+            0
+        );
+        let (rx_file, mut tx_file) = unsafe {
+            (
+                std::fs::File::from_raw_fd(fds[0]),
+                std::fs::File::from_raw_fd(fds[1]),
+            )
+        };
+        let payload = vec![0xABu8; page_size + 512];
+        tx_file.write_all(&payload).unwrap();
+
+        let region = memory.find_region(GuestAddress(0)).unwrap();
+        region.bitmap().reset();
+
+        let mut tap = super::Tap::from_file_for_test(rx_file);
+        let mut rx = RxVirtio::new();
+        rx.process_desc_chain(
+            &memory,
+            &mut tap,
+            &mut queue,
+            &mut None,
+            None,
+            &mut std::sync::Once::new(),
+        )
+        .unwrap();
+
+        assert_eq!(guest_queue.used.idx.get(), 1);
+        assert!(region.bitmap().dirty_at(buf_base));
+        assert!(region.bitmap().dirty_at(buf_base + page_size));
+        assert!(!region.bitmap().dirty_at(buf_base + page_size * 2));
     }
 }
