@@ -47,6 +47,9 @@ func RenderReport(results []IterResult, cfg *Config) {
 
 	if len(okResults) == 0 {
 		fmt.Println(T.Error.Bold(true).Render("\n  No successful results to report."))
+		if errorCount > 0 {
+			renderErrors(results, errorCount)
+		}
 		return
 	}
 
