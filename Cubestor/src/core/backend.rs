@@ -94,6 +94,24 @@ pub trait Backend: Send + Sync + 'static {
     fn set_local_flags(&self, _export_name: &str, _flags: u64) -> Result<()> {
         Err(unsupported("set-local-flags"))
     }
+    /// Trigger background or synchronous `hotpages` preloading for an export.
+    fn preload_hotpages(
+        &self,
+        _export_name: &str,
+        _max_tier: Option<u8>,
+        _wait: bool,
+    ) -> Result<crate::backend::overlay::PreloadStatus> {
+        Err(unsupported("preload"))
+    }
+    /// Query the current `hotpages` preload status for an export.
+    fn preload_status(&self, _export_name: &str) -> Result<crate::backend::overlay::PreloadStatus> {
+        Err(unsupported("preload-status"))
+    }
+    /// Cancel an active `hotpages` preload job for an export. Returns whether
+    /// an active or tracked job was cancelled.
+    fn preload_cancel(&self, _export_name: &str) -> Result<bool> {
+        Err(unsupported("preload-cancel"))
+    }
     fn shutdown(&self);
 
     /// How often the daemon main thread should call `maintain`. `None` means never.

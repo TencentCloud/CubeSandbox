@@ -72,6 +72,9 @@ Notes on `max-io-size`:
 | `local-cache-writebehind-max-age-ms` | `1000` | Maximum age in milliseconds before a dirty 8 MiB region becomes eligible for background writeback, 1–3600000 |
 | `local-cache-writebehind-max-dirty` | `256M` | Daemon-wide budget for queued and in-flight writebehind hints across shards (`8M`–`64G` in `4K` steps); divided across shards with a per-shard floor of 8 MiB |
 | `local-block-remap` | `true` | Default policy for newly prepared sparse local images: decouple local physical block numbers and `alloc_bitmap` from shared (`CUBESTOR_L_INCOMPAT_BLOCK_REMAP = 0x1`). **Compatibility**: shared format is unchanged (nodes with remap on/off can share the same baseline), but older `cubestord`/`cubestorcli` binaries that do not know bit `0x1` refuse to open, `sync`, or `check --fix` remap local images — set `local-block-remap = false` during mixed-version rollouts or before downgrading |
+| `hotpages-preload-auto` | `false` | Automatically start background `hotpages` preloading on `attach` / open when the volume carries `HOTPAGES` and its local layer is not `FULL`. **Note**: `FOLLOW` child clones (such as sandbox writable layers created via `clone --follow true`) automatically skip auto-preload so they continue sharing the parent's page cache instead of duplicating copy-ups per child |
+| `hotpages-preload-threads` | `4` | Fixed upper bound on lazily-started `cubestor-preload-*` worker threads (1–64) |
+| `hotpages-preload-max-tier` | `0` | Highest `tier` included in preloading (0–255; entries are sorted by `tier` ascending at write time, so `0` preloads only the highest-priority tier) |
 | `shared-fallback-low` | 2048 MiB | Start fallback writes at or below this free space |
 | `shared-fallback-high` | 4096 MiB | Resume local writes at this free space |
 | `reclaim` | 2 | Reclaim level 0, 1, or 2 |

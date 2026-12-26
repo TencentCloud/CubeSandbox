@@ -544,6 +544,92 @@ pub(crate) fn reject_busy<S: AsRawFd>(stream: S, msg: &[u8]) {
     drop(stream);
 }
 
+fn format_preload_status_reply(st: &crate::backend::overlay::PreloadStatus) -> String {
+    let mut out = format!(
+        "ok\nexport {}\nstate {}\ntotal_blocks {}\ndone_blocks {}\nloaded_blocks {}\nskipped_blocks {}\nelapsed_ms {}\n",
+        st.export,
+        st.state.as_str(),
+        st.total_blocks,
+        st.done_blocks,
+        st.loaded_blocks,
+        st.skipped_blocks,
+        st.elapsed_ms,
+    );
+    if let Some(ref err) = st.error {
+        let clean = err.replace(['\r', '\n'], " ");
+        out.push_str(&format!("error {clean}\n"));
+    }
+    out.push_str("end\n");
+    out
+}
+
+fn handle_preload(rest: &str, backend: Option<&dyn Backend>) -> String {
+    let mut parts = rest.split_whitespace();
+    let Some(export_name) = parts.next() else {
+        return "error PRELOAD requires export name\n".to_string();
+    };
+    let mut max_tier: Option<u8> = None;
+    let mut wait = false;
+    for token in parts {
+        if let Some(v) = token.strip_prefix("max_tier=") {
+            match v.parse::<u8>() {
+                Ok(t) => max_tier = Some(t),
+                Err(_) => return format!("error invalid max_tier '{v}'\n"),
+            }
+        } else if token == "wait=1" || token == "wait=true" || token == "wait" {
+            wait = true;
+        } else if token == "wait=0" || token == "wait=false" {
+            wait = false;
+        } else {
+            return format!("error unknown PRELOAD argument '{token}'\n");
+        }
+    }
+    let Some(backend) = backend else {
+        return "error backend does not support PRELOAD\n".to_string();
+    };
+    match backend.preload_hotpages(export_name, max_tier, wait) {
+        Ok(st) => format_preload_status_reply(&st),
+        Err(err) => {
+            let msg = err.message.replace(['\r', '\n'], " ");
+            format!("error errno={} {msg}\n", err.errno)
+        }
+    }
+}
+
+fn handle_preload_status(rest: &str, backend: Option<&dyn Backend>) -> String {
+    let export_name = rest.trim();
+    if export_name.is_empty() || export_name.contains(char::is_whitespace) {
+        return "error PRELOAD_STATUS requires export name\n".to_string();
+    }
+    let Some(backend) = backend else {
+        return "error backend does not support PRELOAD_STATUS\n".to_string();
+    };
+    match backend.preload_status(export_name) {
+        Ok(st) => format_preload_status_reply(&st),
+        Err(err) => {
+            let msg = err.message.replace(['\r', '\n'], " ");
+            format!("error errno={} {msg}\n", err.errno)
+        }
+    }
+}
+
+fn handle_preload_cancel(rest: &str, backend: Option<&dyn Backend>) -> String {
+    let export_name = rest.trim();
+    if export_name.is_empty() || export_name.contains(char::is_whitespace) {
+        return "error PRELOAD_CANCEL requires export name\n".to_string();
+    }
+    let Some(backend) = backend else {
+        return "error backend does not support PRELOAD_CANCEL\n".to_string();
+    };
+    match backend.preload_cancel(export_name) {
+        Ok(cancelled) => format!("ok\ncancelled {}\nend\n", if cancelled { 1 } else { 0 }),
+        Err(err) => {
+            let msg = err.message.replace(['\r', '\n'], " ");
+            format!("error errno={} {msg}\n", err.errno)
+        }
+    }
+}
+
 fn handle_set_local_flags(rest: &str, backend: Option<&dyn Backend>) -> String {
     let mut parts = rest.split_whitespace();
     let Some(export_name) = parts.next() else {
@@ -645,6 +731,34 @@ fn serve(
             handle_set_local_flags(rest, backend)
         } else {
             "error SET_LOCAL_FLAGS requires export name and flags\n".to_string()
+        }
+    } else if line == "PRELOAD" || line.starts_with("PRELOAD ") {
+        if !allow_mutate {
+            format!(
+                "error errno={} PRELOAD requires a Unix control socket\n",
+                libc::EACCES
+            )
+        } else if let Some(rest) = line.strip_prefix("PRELOAD ") {
+            handle_preload(rest, backend)
+        } else {
+            "error PRELOAD requires export name\n".to_string()
+        }
+    } else if line == "PRELOAD_STATUS" || line.starts_with("PRELOAD_STATUS ") {
+        if let Some(rest) = line.strip_prefix("PRELOAD_STATUS ") {
+            handle_preload_status(rest, backend)
+        } else {
+            "error PRELOAD_STATUS requires export name\n".to_string()
+        }
+    } else if line == "PRELOAD_CANCEL" || line.starts_with("PRELOAD_CANCEL ") {
+        if !allow_mutate {
+            format!(
+                "error errno={} PRELOAD_CANCEL requires a Unix control socket\n",
+                libc::EACCES
+            )
+        } else if let Some(rest) = line.strip_prefix("PRELOAD_CANCEL ") {
+            handle_preload_cancel(rest, backend)
+        } else {
+            "error PRELOAD_CANCEL requires export name\n".to_string()
         }
     } else {
         "error unknown command\n".to_string()

@@ -33,6 +33,7 @@ Keep these paths distinct:
 - **Follow parent**: see the next section.
 - **Shared baseline**: used when the local map entry is `ABSENT` (for example after `prepare`, where headers exist locally without data blocks).
 - **Shared cache**: optional action after a baseline read, enabled by default (`shared-cache = all`). Controlled by `shared-cache-max-io` (default `0` = unlimited; set a positive cap such as `256K` if you want large sequential scans to bypass the local disk). Cached pages become "local block + `FROM_SHARED`": future reads stay local and `sync` skips them. If local write quota is exhausted, caching is skipped while the read itself still succeeds.
+- **Hotpages preloading**: for cold volumes carrying a `HOTPAGES` table, critical hot pages can be preloaded from the shared baseline ahead of time via explicit `PRELOAD` control commands or automatic `attach`-time async preloading (`FOLLOW` children are skipped automatically); see [hotpages.md](hotpages.md).
 
 Extent queries (`base:allocation`) use the same classification to tell NBD which ranges hold allocated data and which read as zero.
 

@@ -66,6 +66,9 @@ Backend flags:
 --local-cache-writebehind-max-age-ms MS     (1..=3600000, default 1000)
 --local-cache-writebehind-max-dirty SIZE    (8M to 64G in 4K steps, default 256M)
 --local-block-remap[=BOOL]
+--hotpages-preload-auto[=BOOL]              (default false)
+--hotpages-preload-threads N                (1..=64, default 4)
+--hotpages-preload-max-tier N               (0..=255, default 0)
 --reclaim 0|1|2 --reclaim-low MB --reclaim-high MB --reclaim-interval SEC
 ```
 

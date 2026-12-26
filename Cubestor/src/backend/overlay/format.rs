@@ -45,10 +45,15 @@ pub const CUBESTOR_METADATA_ALIGNMENT: u64 = 4096;
 /// The metadata mapping ends on this boundary so it can be mapped as one
 /// region on hosts with 64 KiB pages.
 pub const CUBESTOR_DATA_ALIGNMENT: u64 = 64 * 1024;
+/// Global compatible feature: the volume reserves a fixed `hotpages` region
+/// immediately after the local header and optional journal reservation.
+pub const CUBESTOR_COMPAT_HOTPAGES: u64 = 0x1;
 /// Unknown bits here may be ignored without changing how data is decoded.
 /// The mask is 64 bits so a later feature does not need a version bump just to
-/// widen the field. No compatible feature is defined yet.
-pub const CUBESTOR_KNOWN_COMPAT_FEATURES: u64 = 0;
+/// widen the field.
+pub const CUBESTOR_KNOWN_COMPAT_FEATURES: u64 = CUBESTOR_COMPAT_HOTPAGES;
+/// Upper bound on reserved `hotpages_size` (16 MiB, 4 KiB-aligned).
+pub const CUBESTOR_MAX_HOTPAGES_SIZE: u64 = 16 * 1024 * 1024;
 /// Unknown bits here refuse the open. No global incompatible feature is defined yet.
 pub const CUBESTOR_KNOWN_INCOMPAT_FEATURES: u64 = 0;
 /// Local header. Unknown bits may be ignored. No local compatible feature is defined yet.
@@ -76,6 +81,9 @@ pub const CUBESTOR_G_F_JOURNAL: u64 = 0x2;
 /// Chunk meta includes a per-virtual-page CRC32C table. Create/import with
 /// `--verify` sets this. Runtime `--verify-policy` only controls mismatch action.
 pub const CUBESTOR_G_F_DATA_VERIFY: u64 = 0x4;
+/// Hotpages preloading is enabled on this volume. Requires `hotpages_size > 0`
+/// and `CUBESTOR_COMPAT_HOTPAGES`.
+pub const CUBESTOR_G_F_HOTPAGES: u64 = 0x8;
 /// Local header flags. The same bit values may be reused; they are not reserved
 /// in the global header.
 pub const CUBESTOR_L_F_FOLLOW: u64 = 0x1;
@@ -98,7 +106,7 @@ pub const CUBESTOR_L_F_READONLY: u64 = 0x10;
 pub const CUBESTOR_USER_LOCAL_FLAG_MASK: u64 = CUBESTOR_L_F_RECLAIMABLE | CUBESTOR_L_F_READONLY;
 
 pub(crate) const CUBESTOR_GLOBAL_FLAG_MASK: u64 =
-    CUBESTOR_G_F_FULL | CUBESTOR_G_F_JOURNAL | CUBESTOR_G_F_DATA_VERIFY;
+    CUBESTOR_G_F_FULL | CUBESTOR_G_F_JOURNAL | CUBESTOR_G_F_DATA_VERIFY | CUBESTOR_G_F_HOTPAGES;
 pub(crate) const CUBESTOR_LOCAL_FLAG_MASK: u64 = CUBESTOR_L_F_FOLLOW
     | CUBESTOR_L_F_DELTA
     | CUBESTOR_L_F_FALLBACK
@@ -153,6 +161,8 @@ pub const CUBESTOR_OFF_LOCAL_HEADER_BEGIN: usize = CUBESTOR_OFF_LOCAL_HEADER_OFF
 /// Volume template, copied into a new local header, never consulted by the I/O path.
 pub const CUBESTOR_OFF_CACHE_POLICY: usize = CUBESTOR_OFF_LOCAL_HEADER_OFFSET + 8;
 pub const CUBESTOR_OFF_WRITEBEHIND_THRESHOLD: usize = CUBESTOR_OFF_CACHE_POLICY + 4;
+/// Reserved bytes for the flat `hotpages` region (4 KiB-aligned, 0 = absent).
+pub const CUBESTOR_OFF_HOTPAGES_SIZE: usize = CUBESTOR_OFF_WRITEBEHIND_THRESHOLD + 4;
 /// Local header page. Byte order and image identity come from the global header.
 /// A page of all zeros means this image has no local header yet.
 pub const CUBESTOR_LOCAL_OFF_VERSION: usize = 0;
@@ -346,6 +356,10 @@ pub struct CubestorInfo {
     /// A multiple of 4096. Zero means there is no reserved journal space.
     /// Local and shared store the same value.
     pub journal_size: u64,
+    /// Global header. Bytes reserved for the flat `hotpages` entry table,
+    /// stored as a u32 (multiple of 4096, 0 = absent). Immediately follows
+    /// `local_header_begin + CUBESTOR_HEADER_SIZE + journal_size`.
+    pub hotpages_size: u64,
     /// Shared global header. Unix seconds of the last successful publish. `0` means never.
     pub last_sync_time: u64,
     /// Local header. Unix seconds of the last device write. `0` means never.
@@ -405,6 +419,7 @@ impl Default for CubestorInfo {
             local_compat_features: 0,
             local_incompat_features: 0,
             journal_size: 0,
+            hotpages_size: 0,
             last_sync_time: 0,
             last_dev_write_time: 0,
             last_meta_write_time: 0,
@@ -467,16 +482,46 @@ impl CubestorInfo {
         journal_size: u64,
         data_verify: bool,
     ) -> Result<Self> {
+        Self::with_journal_verify_hotpages(
+            virtual_size,
+            uuid_s,
+            base_uuid_s,
+            block_size,
+            journal_size,
+            0,
+            data_verify,
+        )
+    }
+
+    pub fn with_journal_verify_hotpages(
+        virtual_size: u64,
+        uuid_s: &str,
+        base_uuid_s: &str,
+        block_size: u32,
+        journal_size: u64,
+        hotpages_size: u64,
+        data_verify: bool,
+    ) -> Result<Self> {
         if !valid_block_size(block_size) {
             return Err(Error::einval("unsupported block size"));
         }
-        let layout = chunked_layout_verify(virtual_size, block_size, journal_size, data_verify)?;
+        let layout = chunked_layout_with_hotpages(
+            virtual_size,
+            block_size,
+            journal_size,
+            hotpages_size,
+            data_verify,
+        )?;
         let mut flags = 0u64;
+        let mut compat = 0u64;
         if journal_size != 0 {
             flags |= CUBESTOR_G_F_JOURNAL;
         }
         if data_verify {
             flags |= CUBESTOR_G_F_DATA_VERIFY;
+        }
+        if hotpages_size != 0 {
+            compat |= CUBESTOR_COMPAT_HOTPAGES;
         }
         let mut info = Self {
             version: CUBESTOR_VERSION,
@@ -502,11 +547,12 @@ impl CubestorInfo {
             local_flags: 0,
             generation: 0,
             header_size: CUBESTOR_HEADER_SIZE as u32,
-            compat_features: 0,
+            compat_features: compat,
             incompat_features: 0,
             local_compat_features: 0,
             local_incompat_features: 0,
             journal_size,
+            hotpages_size,
             last_sync_time: 0,
             last_dev_write_time: 0,
             last_meta_write_time: 0,
@@ -529,6 +575,23 @@ impl CubestorInfo {
     #[inline]
     pub fn data_verify(&self) -> bool {
         (self.global_flags & CUBESTOR_G_F_DATA_VERIFY) != 0
+    }
+
+    #[inline]
+    pub fn hotpages_begin(&self) -> u64 {
+        self.local_header_begin
+            .saturating_add(CUBESTOR_HEADER_SIZE as u64)
+            .saturating_add(self.journal_size)
+    }
+
+    #[inline]
+    pub fn has_hotpages_region(&self) -> bool {
+        self.hotpages_size > 0 && (self.compat_features & CUBESTOR_COMPAT_HOTPAGES) != 0
+    }
+
+    #[inline]
+    pub fn hotpages_enabled(&self) -> bool {
+        self.has_hotpages_region() && (self.global_flags & CUBESTOR_G_F_HOTPAGES) != 0
     }
 
     #[inline]
@@ -887,6 +950,16 @@ pub fn chunked_layout_verify(
     journal_size: u64,
     data_verify: bool,
 ) -> Result<ChunkLayout> {
+    chunked_layout_with_hotpages(virtual_size, block_size, journal_size, 0, data_verify)
+}
+
+pub fn chunked_layout_with_hotpages(
+    virtual_size: u64,
+    block_size: u32,
+    journal_size: u64,
+    hotpages_size: u64,
+    data_verify: bool,
+) -> Result<ChunkLayout> {
     if !valid_block_size(block_size) {
         return Err(Error::einval("unsupported block size"));
     }
@@ -907,6 +980,13 @@ pub fn chunked_layout_verify(
     }
     if journal_size > u32::MAX as u64 || journal_size % CUBESTOR_METADATA_ALIGNMENT != 0 {
         return Err(Error::einval("journal size must be a multiple of 4096"));
+    }
+    if hotpages_size > CUBESTOR_MAX_HOTPAGES_SIZE
+        || hotpages_size % CUBESTOR_METADATA_ALIGNMENT != 0
+    {
+        return Err(Error::einval(
+            "hotpages size must be a multiple of 4096 and at most 16 MiB",
+        ));
     }
 
     let virtual_entries = virtual_size / blk;
@@ -947,6 +1027,7 @@ pub fn chunked_layout_verify(
         local_header_offset
             .checked_add(CUBESTOR_HEADER_SIZE as u64)
             .and_then(|v| v.checked_add(journal_size))
+            .and_then(|v| v.checked_add(hotpages_size))
             .ok_or_else(|| Error::einval("volume layout overflows"))?,
         alignment,
     )?;
@@ -1270,6 +1351,7 @@ pub const STORED_INFO_KEYS: &[&str] = &[
     "priority",
     "alloc_loaded_pages",
     "journal_size",
+    "hotpages_size",
     "local_compat_features",
     "local_incompat_features",
     "last_dev_write_time",
@@ -1340,6 +1422,7 @@ pub fn stored_info_lines(info: &CubestorInfo) -> Vec<(&'static str, String)> {
         ("full", CUBESTOR_G_F_FULL),
         ("journal", CUBESTOR_G_F_JOURNAL),
         ("data-verify", CUBESTOR_G_F_DATA_VERIFY),
+        ("hotpages", CUBESTOR_G_F_HOTPAGES),
     ];
     let local_names: &[(&str, u64)] = &[
         ("follow", CUBESTOR_L_F_FOLLOW),
@@ -1418,6 +1501,7 @@ pub fn stored_info_lines(info: &CubestorInfo) -> Vec<(&'static str, String)> {
         ("priority", info.priority.to_string()),
         ("alloc_loaded_pages", info.alloc_loaded_pages.to_string()),
         ("journal_size", info.journal_size.to_string()),
+        ("hotpages_size", info.hotpages_size.to_string()),
         (
             "local_compat_features",
             info.local_compat_features.to_string(),
@@ -1557,6 +1641,10 @@ pub fn header_store(raw: &mut [u8; CUBESTOR_HEADER_SIZE], info: &CubestorInfo) {
         info.local_header_begin,
     );
     info.cache_template().patch_global(raw);
+    store_u32(
+        &mut raw[CUBESTOR_OFF_HOTPAGES_SIZE..],
+        info.hotpages_size as u32,
+    );
 }
 
 /// Change one global flag bit and leave every other bit in that word alone.
@@ -1748,6 +1836,22 @@ pub fn header_load(raw: &[u8; CUBESTOR_HEADER_SIZE]) -> Result<CubestorInfo> {
             "journal flag is set without reserved journal space",
         ));
     }
+    let hotpages_size = load_u32(&raw[CUBESTOR_OFF_HOTPAGES_SIZE..]) as u64;
+    if hotpages_size % CUBESTOR_METADATA_ALIGNMENT != 0
+        || hotpages_size > CUBESTOR_MAX_HOTPAGES_SIZE
+    {
+        return Err(corrupt_error("invalid hotpages size"));
+    }
+    if (hotpages_size != 0) != ((compat_features & CUBESTOR_COMPAT_HOTPAGES) != 0) {
+        return Err(corrupt_error(
+            "hotpages compat feature does not match hotpages_size",
+        ));
+    }
+    if (global_flags & CUBESTOR_G_F_HOTPAGES) != 0 && hotpages_size == 0 {
+        return Err(corrupt_error(
+            "hotpages flag is set without reserved hotpages space",
+        ));
+    }
     let chunk_meta_offset = load_u64(&raw[CUBESTOR_OFF_CHUNK_META_OFFSET..]);
     let chunk_meta_bytes = load_u64(&raw[CUBESTOR_OFF_CHUNK_META_BYTES..]);
     let local_header_at = load_u64(&raw[CUBESTOR_OFF_LOCAL_HEADER_OFFSET..]);
@@ -1811,6 +1915,7 @@ pub fn header_load(raw: &[u8; CUBESTOR_HEADER_SIZE]) -> Result<CubestorInfo> {
         local_header_at
             .checked_add(CUBESTOR_HEADER_SIZE as u64)
             .and_then(|v| v.checked_add(journal_size))
+            .and_then(|v| v.checked_add(hotpages_size))
             .ok_or_else(|| corrupt_error("local metadata overflows"))?,
         alignment,
     )
@@ -1866,6 +1971,7 @@ pub fn header_load(raw: &[u8; CUBESTOR_HEADER_SIZE]) -> Result<CubestorInfo> {
         local_compat_features: 0,
         local_incompat_features: 0,
         journal_size,
+        hotpages_size,
         last_sync_time: load_u64(&raw[CUBESTOR_OFF_LAST_SYNC_TIME..]),
         last_dev_write_time: 0,
         last_meta_write_time: 0,
@@ -1897,6 +2003,7 @@ pub(crate) fn validate_local_header_layout(
         .local_header_begin
         .checked_add(u64::from(header_size))
         .and_then(|end| end.checked_add(info.journal_size))
+        .and_then(|end| end.checked_add(info.hotpages_size))
         .ok_or_else(|| corrupt_error("local header extends past the chunk metadata"))?;
     if local_end > info.chunk_meta_offset {
         return Err(corrupt_error(
@@ -2261,7 +2368,7 @@ mod tests {
         info.uuid = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         info.base_uuid = [16u8, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
         info.priority = 7;
-        info.compat_features = 0x1;
+        info.compat_features = 0x2;
         info.local_compat_features = 0x4;
         info.alloc_loaded_pages = 1;
         assert_ne!(info.uuid, [0u8; CUBESTOR_ID_HASH_LEN]);
@@ -2277,7 +2384,7 @@ mod tests {
         assert_eq!(loaded.priority, 7);
         assert_eq!(load_u32(&local[CUBESTOR_LOCAL_OFF_ALLOC_LOADED..]), 1);
         assert_eq!(loaded.alloc_loaded_pages, 1);
-        assert_eq!(loaded.compat_features, 0x1);
+        assert_eq!(loaded.compat_features, 0x2);
         assert_eq!(loaded.incompat_features, 0);
         assert_eq!(loaded.local_compat_features, 0x4);
         assert_eq!(loaded.local_incompat_features, 0);
@@ -2287,6 +2394,50 @@ mod tests {
             format_uuid(&loaded.uuid),
             "01020304-0506-0708-090a-0b0c0d0e0f10"
         );
+    }
+
+    #[test]
+    fn hotpages_reservation_layout_and_validation() {
+        // 64 KiB hotpages region advances chunk_meta_offset from 64 KiB to 128 KiB.
+        let mut info = CubestorInfo::with_journal_verify_hotpages(
+            16 * 1024 * 1024,
+            "hp",
+            "",
+            CUBESTOR_BLOCK_SIZE,
+            0,
+            64 * 1024,
+            false,
+        )
+        .unwrap();
+        assert_eq!(info.hotpages_size, 64 * 1024);
+        assert_eq!(info.hotpages_begin(), 8192);
+        assert_eq!(info.chunk_meta_offset, 128 * 1024);
+        assert!(info.has_hotpages_region());
+        assert!(!info.hotpages_enabled());
+        assert_eq!(
+            info.compat_features & CUBESTOR_COMPAT_HOTPAGES,
+            CUBESTOR_COMPAT_HOTPAGES
+        );
+
+        info.global_flags |= CUBESTOR_G_F_HOTPAGES;
+        let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+        info.store(&mut raw);
+        let loaded = header_load(&raw).unwrap();
+        assert_eq!(loaded.hotpages_size, 64 * 1024);
+        assert_eq!(loaded.chunk_meta_offset, 128 * 1024);
+        assert!(loaded.hotpages_enabled());
+
+        // Clearing compat bit while hotpages_size > 0 must be rejected.
+        let mut bad = raw;
+        patch_u64(&mut bad, CUBESTOR_OFF_COMPAT_FEATURES, 0);
+        assert!(header_load(&bad).is_err());
+
+        // Setting global hotpages flag with hotpages_size == 0 must be rejected.
+        let mut plain = CubestorInfo::new_empty(1024 * 1024, "plain", "").unwrap();
+        plain.global_flags |= CUBESTOR_G_F_HOTPAGES;
+        let mut plain_raw = [0u8; CUBESTOR_HEADER_SIZE];
+        plain.store(&mut plain_raw);
+        assert!(header_load(&plain_raw).is_err());
     }
 
     #[test]

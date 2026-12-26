@@ -156,6 +156,9 @@ fn print_usage() {
          \x20        [--shared-meta-cache SIZE]    (default 256M, 0 = disabled)\n\
          \x20        [--local-prealloc-window SIZE] (default 8M, 0 = disabled)\n\
          \x20        [--local-block-remap[=BOOL]]   (default true)\n\
+         \x20        [--hotpages-preload-auto[=BOOL]] (default false)\n\
+         \x20        [--hotpages-preload-threads N] (1 to 64, default 4)\n\
+         \x20        [--hotpages-preload-max-tier N] (0 to 255, default 0)\n\
          \x20        [--reclaim 0|1|2] [--reclaim-low MB] [--reclaim-high MB] [--reclaim-interval SEC]\n\
          Backend local: --dir DIR [--follow[=BOOL]] [--local-prealloc-window SIZE]\n\
          Local cache (overlay and local):\n\

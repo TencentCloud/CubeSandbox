@@ -16,6 +16,8 @@
 //! Overlay backend: local files stacked on shared baselines.
 
 pub mod format;
+pub mod hotpages;
+pub mod preload;
 pub mod reclaim;
 pub mod shared;
 mod store;
@@ -27,6 +29,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub use format::*;
+pub use hotpages::*;
+pub use preload::{
+    HotpagesPreloadConfig, PreloadState, PreloadStatus, DEFAULT_PRELOAD_THREADS,
+    MAX_PRELOAD_THREADS,
+};
 pub use store::{
     CubestorState, ExportSession, VerifyPolicy, DEFAULT_LOCAL_PREALLOC_WINDOW_BYTES,
     DEFAULT_SHARED_META_CACHE_BYTES,
@@ -66,6 +73,10 @@ impl OverlayBackend {
 
     pub fn set_local_cache_policy(&self, policy: LocalCachePolicy) {
         self.state.set_local_cache_policy(policy);
+    }
+
+    pub fn set_hotpages_preload_config(&self, config: HotpagesPreloadConfig) {
+        self.state.set_hotpages_preload_config(config);
     }
 
     pub(crate) fn configure_local_cache(
@@ -397,6 +408,9 @@ impl OverlayBackend {
             shared,
             Arc::new(move || {
                 state.refresh_local_available_sample();
+                if state.under_preload_watermark() {
+                    state.cancel_all_preloads();
+                }
             }),
         );
         *self
@@ -484,6 +498,23 @@ impl Backend for OverlayBackend {
 
     fn set_local_flags(&self, export_name: &str, flags: u64) -> Result<()> {
         self.state.set_local_flags(export_name, flags)
+    }
+
+    fn preload_hotpages(
+        &self,
+        export_name: &str,
+        max_tier: Option<u8>,
+        wait: bool,
+    ) -> Result<PreloadStatus> {
+        self.state.preload_volume(export_name, max_tier, wait)
+    }
+
+    fn preload_status(&self, export_name: &str) -> Result<PreloadStatus> {
+        Ok(self.state.preload_status(export_name))
+    }
+
+    fn preload_cancel(&self, export_name: &str) -> Result<bool> {
+        Ok(self.state.preload_cancel(export_name))
     }
 
     fn shutdown(&self) {

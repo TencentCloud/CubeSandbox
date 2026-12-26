@@ -135,6 +135,7 @@ overlay 的本地层、共享基线，以及 local 后端的卷，共用同一�
 | 116 | u64 | local_header_begin；本地头绝对偏移 |
 | 124 | u32 | `global_cache_policy`：模板策略，0 `inherit`，1 `writeback`，2 `writebehind`，3 `writearound` |
 | 128 | u32 | `global_cache_writebehind_threshold`：模板阈值，单位为字节，0 表示继承，否则为 4 KiB–8 MiB，须为 4 KiB 的倍数 |
+| 132 | u32 | `hotpages_size`：`hotpages` 区域预留字节数，4096 的倍数（最大 16 MiB），0 表示无预留。紧接 `local_header_begin + 4096 + journal_size`，非零时须置 `compat_features` 的 `HOTPAGES`（`0x1`） |
 
 两个后端都用 v1 全局头中的这 8 个字节保存缓存模板，不升级版本号，也不增加特性位。旧版工具重写全局头时可能将模板清零，详见[升级与回滚](../operations/upgrade.md)。
 
@@ -151,6 +152,7 @@ compat 未知位可忽略；incompat 未知位拒绝打开。两套掩码当前�
 | 0x1 | `FULL` | 共享基线已是完整发布；从它克隆的子卷可带 `DELTA`，之后只发布变更位为 1 的块 |
 | 0x2 | `JOURNAL` | 日志区已预留；读写与回放未实现。`journal_size == 0` 时不能置位 |
 | 0x4 | `DATA_VERIFY` | 每段元数据含按虚拟块索引的 CRC32C 表。`create` / `import --verify` 时置位并预留表空间；运行时 `--verify-policy` 只决定校验失败怎么处理，不改变盘上布局 |
+| 0x8 | `HOTPAGES` | 卷级 `hotpages` 预读使能开关。仅在 `hotpages_size > 0` 且 `compat_features` 含 `HOTPAGES`（`0x1`）时允许置位。`hotpages` 区域直接平铺 8 字节 `HotpageEntry`（`start_block: u32`, `block_count: u16`, `tier: u8`, `flags: u8`），末尾全 0 填充、遇 `block_count == 0` 结束 |
 
 写回已有卷只改已知字段：标志先读出再改已知位；扩容只修补 `virtual_size` 与 `chunk_count`。不清整页，也不把已大于 4096 的 `header_size` 改回 4096。只有新建才先清零整页再写已知字段。
 
