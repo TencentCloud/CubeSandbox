@@ -114,6 +114,7 @@ impl DiskFile for RawFileDiskSync {
 
 pub struct RawFileSync {
     fd: RawFd,
+    direct: bool,
     eventfd: EventFd,
     completion_list: Vec<(u64, i32)>,
 }
@@ -122,6 +123,7 @@ impl RawFileSync {
     pub fn new(fd: RawFd) -> Self {
         RawFileSync {
             fd,
+            direct: crate::async_io::direct_io(fd),
             eventfd: EventFd::new(libc::EFD_NONBLOCK).expect("Failed creating EventFd for RawFile"),
             completion_list: Vec::new(),
         }
@@ -129,6 +131,10 @@ impl RawFileSync {
 }
 
 impl AsyncIo for RawFileSync {
+    fn requires_aligned_segments(&self) -> bool {
+        self.direct
+    }
+
     fn notifier(&self) -> &EventFd {
         &self.eventfd
     }
@@ -224,8 +230,89 @@ impl AsyncIo for RawFileSync {
 
 #[cfg(test)]
 mod tests {
-    use super::run_vectored_io;
+    use super::{run_vectored_io, RawFileSync};
+    use crate::{async_io::AsyncIo, Request, RequestType};
+    use std::fs::File;
     use std::io;
+    use std::os::unix::io::AsRawFd;
+    use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+    use vmm_sys_util::tempfile::TempFile;
+
+    #[test]
+    fn sector_split_across_descriptors() {
+        let file = TempFile::new().unwrap().into_file();
+        let mut io = RawFileSync::new(file.as_raw_fd());
+        // Exercise the same request path on filesystems without O_DIRECT.
+        io.direct = true;
+        check_split_sector(&file, &mut io);
+    }
+
+    #[test]
+    #[ignore = "requires a filesystem supporting O_DIRECT with 512-byte alignment"]
+    fn direct_raw_sector_split_across_descriptors() {
+        let file = TempFile::new().unwrap().into_file();
+        let fd = file.as_raw_fd();
+        // SAFETY: the file is live and F_SETFL accepts these flags.
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_DIRECT) }, 0);
+        check_split_sector(&file, &mut RawFileSync::new(fd));
+    }
+
+    fn check_split_sector(file: &File, io: &mut dyn AsyncIo) {
+        assert!(io.requires_aligned_segments());
+        let mem = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+        let mut req = Request {
+            request_type: RequestType::Out,
+            sector: 0,
+            status_addr: GuestAddress(0),
+            data_descriptors: vec![
+                (GuestAddress(512), 512),
+                (GuestAddress(1024), 256),
+                (GuestAddress(2049), 0),
+                (GuestAddress(4097), 256),
+                (GuestAddress(8192), 512),
+            ],
+            writeback: true,
+            aligned_operations: Vec::new(),
+        };
+        for &(addr, len) in &req.data_descriptors {
+            mem.write_slice(
+                &vec![if addr == GuestAddress(1024) { 1 } else { 2 }; len as usize],
+                addr,
+            )
+            .unwrap();
+        }
+        // The split group fits in two sectors with the prefix, but the
+        // trailing whole sector would run past the end of a two-sector disk.
+        assert!(matches!(
+            req.execute_async(&mem, 2, io, &[], 1),
+            Err(crate::ExecuteError::BadRequest(crate::Error::InvalidOffset))
+        ));
+        assert_eq!(file.metadata().unwrap().len(), 0);
+        assert!(req.aligned_operations.is_empty());
+        req.execute_async(&mem, 3, io, &[], 1).unwrap();
+        // Both fragments must share one aligned allocation, owned by the first.
+        let ops = &req.aligned_operations;
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0].layout.unwrap().size(), 512);
+        assert_eq!(ops[1].aligned_ptr, ops[0].aligned_ptr + 256);
+        assert!(ops[1].layout.is_none());
+        assert_eq!(io.complete(), vec![(1, 1536)]);
+        req.complete_async(1536).unwrap();
+        req.request_type = RequestType::In;
+        for &addr in &[GuestAddress(1024), GuestAddress(4097)] {
+            mem.write_slice(&[0; 256], addr).unwrap();
+        }
+        req.execute_async(&mem, 3, io, &[], 2).unwrap();
+        assert_eq!(io.complete(), vec![(2, 1536)]);
+        req.complete_async(512 + 256 + 8).unwrap();
+        let mut read = [0u8; 256];
+        mem.read_slice(&mut read, GuestAddress(1024)).unwrap();
+        assert_eq!(read, [1; 256]);
+        mem.read_slice(&mut read, GuestAddress(4097)).unwrap();
+        assert_eq!(read[..8], [2; 8]);
+        assert_eq!(read[8..], [0; 248]);
+        assert!(req.aligned_operations.is_empty());
+    }
 
     fn iovec(buf: &mut [u8]) -> libc::iovec {
         libc::iovec {
