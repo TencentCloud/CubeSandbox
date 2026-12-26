@@ -19,6 +19,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
 	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"golang.org/x/sys/unix"
+	"google.golang.org/protobuf/proto"
 )
 
 // PluginVolumeBackendInfo is persisted inside StorageInfo.PluginVolumeBackendInfos
@@ -129,9 +130,14 @@ func (l *local) attachPluginVolume(
 
 	// Fallback: VolumeSource.plugin_volume (proto field 11).
 	if driver == "" {
-		pv := v.GetVolumeSource().GetPluginVolume()
+		source := v.GetVolumeSource()
+		// CubeMaster sends an empty source for annotation-only plugin volumes.
+		// Count unknown fields too, so a newer source type isn't mistaken for one.
+		if source != nil && proto.Size(source) == 0 {
+			return fmt.Errorf("plugin_volume %q: empty volume_source and no driver in %s", volumeName, cubebox.AnnotationPluginVolumeSources)
+		}
+		pv := source.GetPluginVolume()
 		if pv == nil {
-			// Not a plugin volume — nothing to do.
 			return nil
 		}
 		driver = pv.GetDriver()
