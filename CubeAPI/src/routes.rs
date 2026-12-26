@@ -1867,6 +1867,136 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn list_sandboxes_v2_supports_template_started_after_order_and_rejects_invalid_queries() {
+        async fn list_handler(Json(_request): Json<Value>) -> Json<Value> {
+            Json(serde_json::json!({
+                "requestID": "req-list",
+                "ret": { "ret_code": 0, "ret_msg": "ok" },
+                "size": 1,
+                "data": [
+                    {
+                        "sandbox_id": "sb-1",
+                        "host_id": "h",
+                        "status": 1,
+                        "template_id": "tpl-py",
+                        "started_at": "2026-05-01T09:00:00Z",
+                        "annotations": { "cube.master.appsnapshot.template.alias": "python" }
+                    },
+                    {
+                        "sandbox_id": "sb-2",
+                        "host_id": "h",
+                        "status": 1,
+                        "template_id": "tpl-py",
+                        "started_at": "2026-05-01T10:00:00Z",
+                        "annotations": { "cube.master.appsnapshot.template.alias": "python" }
+                    },
+                    {
+                        "sandbox_id": "sb-3",
+                        "host_id": "h",
+                        "status": 1,
+                        "template_id": "tpl-py",
+                        "started_at": "2026-05-01T11:00:00Z",
+                        "annotations": { "cube.master.appsnapshot.template.alias": "python" }
+                    },
+                    {
+                        "sandbox_id": "sb-4",
+                        "host_id": "h",
+                        "status": 1,
+                        "template_id": "tpl-py",
+                        "started_at": "2026-05-01T12:00:00Z",
+                        "annotations": { "cube.master.appsnapshot.template.alias": "python" }
+                    },
+                    {
+                        "sandbox_id": "sb-other",
+                        "host_id": "h",
+                        "status": 1,
+                        "template_id": "tpl-node",
+                        "started_at": "2026-05-01T13:00:00Z",
+                        "annotations": { "cube.master.appsnapshot.template.alias": "node" }
+                    }
+                ]
+            }))
+        }
+
+        let server = sandbox_list_server(list_handler).await;
+
+        let page1 = server
+            .get("/v2/sandboxes")
+            .add_query_param("template", "python")
+            .add_query_param("startedAfter", "2026-05-01T10:00:00+00:00")
+            .add_query_param("order", "desc")
+            .add_query_param("limit", "2")
+            .await;
+        assert_eq!(page1.status_code(), StatusCode::OK, "{}", page1.text());
+        let cursor = page1
+            .headers()
+            .get("x-next-token")
+            .expect("page 1 must emit x-next-token")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let body1: Vec<Value> = page1.json();
+        let ids1: Vec<&str> = body1
+            .iter()
+            .map(|sb| sb["sandboxID"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids1, vec!["sb-4", "sb-3"]);
+
+        let page2 = server
+            .get("/v2/sandboxes")
+            .add_query_param("template", "python")
+            .add_query_param("startedAfter", "2026-05-01T10:00:00Z")
+            .add_query_param("order", "desc")
+            .add_query_param("nextToken", &cursor)
+            .add_query_param("limit", "2")
+            .await;
+        assert_eq!(page2.status_code(), StatusCode::OK, "{}", page2.text());
+        assert!(page2.headers().get("x-next-token").is_none());
+        let body2: Vec<Value> = page2.json();
+        let ids2: Vec<&str> = body2
+            .iter()
+            .map(|sb| sb["sandboxID"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids2, vec!["sb-2"]);
+
+        // Reusing a desc cursor with asc or omitted order must return 400.
+        for bad_order in [Some("asc"), None] {
+            let mut req = server
+                .get("/v2/sandboxes")
+                .add_query_param("nextToken", &cursor);
+            if let Some(o) = bad_order {
+                req = req.add_query_param("order", o);
+            }
+            let resp = req.await;
+            assert_eq!(resp.status_code(), StatusCode::BAD_REQUEST);
+            let err: crate::models::ApiError = resp.json();
+            assert_eq!(err.code, 400);
+        }
+
+        // snake_case alias started_after works too.
+        let snake = server
+            .get("/v2/sandboxes")
+            .add_query_param("template", "tpl-node")
+            .add_query_param("started_after", "2026-05-01T13:00:00Z")
+            .await;
+        assert_eq!(snake.status_code(), StatusCode::OK);
+        let snake_body: Vec<Value> = snake.json();
+        assert_eq!(snake_body.len(), 1);
+        assert_eq!(snake_body[0]["sandboxID"], "sb-other");
+
+        // Invalid order or startedAfter returns 400.
+        for (key, value) in [("order", "sideways"), ("startedAfter", "not-a-timestamp")] {
+            let resp = server
+                .get("/v2/sandboxes")
+                .add_query_param(key, value)
+                .await;
+            assert_eq!(resp.status_code(), StatusCode::BAD_REQUEST, "{key}={value}");
+            let err: crate::models::ApiError = resp.json();
+            assert_eq!(err.code, 400);
+        }
+    }
+
     async fn sandbox_list_server<F, Fut>(list_handler: F) -> TestServer
     where
         F: Fn(Json<Value>) -> Fut + Clone + Send + 'static,

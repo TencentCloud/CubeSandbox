@@ -182,18 +182,16 @@ impl SandboxService {
     /// exactly the sandboxes the `state=paused` filter exists to find. The
     /// window stays bounded because each one costs a cubelet `List` RPC per
     /// node; the loop stops as soon as the backend reports the last node.
-    pub async fn list_v2(
-        &self,
-        metadata_filter: Option<&str>,
-        state_filter: Option<&str>,
-        next_token: Option<&str>,
-        limit: i32,
-    ) -> AppResult<SandboxListPage> {
-        let after_id = parse_sandbox_list_cursor(next_token)?;
-        // Parsed before the node walk so a bad `state` or `metadata` costs no cluster sweep.
+    pub async fn list_v2(&self, options: ListSandboxesV2Options<'_>) -> AppResult<SandboxListPage> {
+        // Parse and validate every filter, order, and cursor before the node walk
+        // so a malformed query costs no cluster sweep.
+        let order = parse_list_order(options.order)?;
+        let cursor = parse_sandbox_list_cursor(options.next_token, order)?;
         let state_filter =
-            parse_state_filter(state_filter)?.unwrap_or_else(StateFilter::listed_by_default);
-        let metadata_filter = parse_metadata_filter(metadata_filter)?;
+            parse_state_filter(options.state)?.unwrap_or_else(StateFilter::listed_by_default);
+        let metadata_filter = parse_metadata_filter(options.metadata)?;
+        let started_after = parse_started_after(options.started_after)?;
+        let template_filter = parse_template_filter(options.template);
 
         let mut matching: Vec<crate::models::ListedSandbox> = Vec::new();
         // CubeMaster's own all-pages walker dedups by `sandbox_id`
@@ -250,6 +248,12 @@ impl SandboxService {
                             .is_none_or(|filter| filter.matches(sb.metadata.as_ref()))
                     })
                     .filter(|sb| state_filter.matches(&sb.state))
+                    .filter(|sb| {
+                        template_filter.is_none_or(|target| {
+                            sb.template_id == target || sb.alias.as_deref() == Some(target)
+                        })
+                    })
+                    .filter(|sb| started_after.is_none_or(|cutoff| sb.started_at >= cutoff))
                     .filter(|sb| seen_ids.insert(sb.sandbox_id.clone()))
                     .map(|sb| {
                         if state_filter.fold_pausing {
@@ -310,20 +314,17 @@ impl SandboxService {
         }
 
         // The page boundary is keyed, not positional. Sorting gives the walk a
-        // stable order, and the cursor below names the last `sandbox_id` the
-        // client has seen rather than an offset. A positional offset is
-        // recomputed against a fresh snapshot on every call, so a sandbox
-        // created or deleted before the boundary shifts it and a later page
-        // silently repeats or skips an item. A keyed cursor has no such shift:
-        // the next page resumes after an id, and membership changes on either
-        // side of that id only add or remove what the client would have seen
-        // anyway.
-        matching.sort_by(|a, b| a.sandbox_id.cmp(&b.sandbox_id));
+        // stable order, and the cursor below names the last item the client has
+        // seen (by `sandbox_id` in legacy default mode, or `(started_at, sandbox_id)`
+        // when `order=asc|desc` is requested) rather than an offset. A positional
+        // offset shifts under concurrent creates/deletes, whereas a keyed cursor
+        // resumes strictly after the boundary item in the active sort order.
+        matching.sort_by(|a, b| compare_listed_sandboxes(a, b, order));
 
         // `partition_point` finds the first sandbox strictly after the cursor
-        // id, so the next page never re-serves the boundary item itself.
-        let start = match after_id.as_deref() {
-            Some(after) => matching.partition_point(|sb| sb.sandbox_id.as_str() <= after),
+        // in the active sort order, so the next page never re-serves the boundary item.
+        let start = match cursor.as_ref() {
+            Some(cursor) => matching.partition_point(|sb| is_at_or_before_cursor(sb, cursor)),
             None => 0,
         };
 
@@ -331,13 +332,13 @@ impl SandboxService {
         let page: Vec<crate::models::ListedSandbox> = matching
             .into_iter()
             .skip(start)
-            .take(limit.max(1) as usize)
+            .take(options.limit.max(1) as usize)
             .collect();
 
         let next_token = match start + page.len() {
-            consumed if consumed < total => page
-                .last()
-                .map(|sb| encode_sandbox_list_cursor(&sb.sandbox_id)),
+            consumed if consumed < total => {
+                page.last().map(|sb| encode_sandbox_list_cursor(sb, order))
+            }
             _ => None,
         };
 
@@ -1732,18 +1733,20 @@ fn config_echo(
 pub(crate) fn from_cubemaster_info(s: SandboxInfo) -> crate::models::ListedSandbox {
     use crate::models::ListedSandbox;
 
-    let now = chrono::Utc::now();
     let template_id = extract_template_id(&s.template_id, &s.annotations, &s.labels);
     let envd_version = envd_version_from_annotations(&s.annotations);
     let alias = template_alias_from_annotations(&s.annotations);
     let (lifecycle, allow_internet_access, network) =
         config_echo(s.auto_pause, s.auto_resume, s.cube_network_config.as_ref());
 
-    // Prefer explicit started_at; fall back to create_at (Unix nanos from Cubelet); last resort: now
+    // Prefer explicit started_at; fall back to create_at (Unix nanos from Cubelet).
+    // When both are absent, use a deterministic sentinel (UNIX_EPOCH) instead of Utc::now()
+    // so started_at sorting and keyed cursors stay stable across pages and missing timestamps
+    // do not falsely match startedAfter filters.
     let started_at = s
         .started_at
         .or_else(|| datetime_from_unix_nanos(s.create_at))
-        .unwrap_or(now);
+        .unwrap_or(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH);
 
     let non_empty = |v: String| {
         let trimmed = v.trim();
@@ -1965,11 +1968,51 @@ pub(crate) struct SandboxListPage {
     pub(crate) next_token: Option<String>,
 }
 
-/// Prefix that marks a well-formed sandbox-list cursor. Kept opaque to clients:
-/// only the `sandbox_id` inside is meaningful, and the prefix lets a truncated
-/// or foreign token be rejected instead of being read as "start over", which
-/// would silently restart pagination — the exact bug this replaces.
+/// Query options for `SandboxService::list_v2`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ListSandboxesV2Options<'a> {
+    pub metadata: Option<&'a str>,
+    pub state: Option<&'a str>,
+    pub order: Option<&'a str>,
+    pub started_after: Option<&'a str>,
+    pub template: Option<&'a str>,
+    pub next_token: Option<&'a str>,
+    pub limit: i32,
+}
+
+/// Active sort order for `GET /v2/sandboxes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SandboxListOrder {
+    /// Legacy default when `order` is omitted: ascending by `sandbox_id`.
+    Default,
+    /// Ascending by `(started_at, sandbox_id)`.
+    StartedAtAsc,
+    /// Descending by `(started_at, sandbox_id)`.
+    StartedAtDesc,
+}
+
+/// Parsed continuation cursor for `GET /v2/sandboxes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SandboxListCursor {
+    /// Legacy cursor (`sbx-after-<sandbox_id>`), valid when `order` is omitted.
+    ById(String),
+    /// Start-time keyed cursor (`sbx-v2-<asc|desc>:<secs>:<nanos>:<sandbox_id>`),
+    /// valid only for the matching `order`.
+    ByStartTime {
+        order: SandboxListOrder,
+        started_at: chrono::DateTime<chrono::Utc>,
+        sandbox_id: String,
+    },
+}
+
+/// Prefix that marks a legacy default-order sandbox-list cursor. Kept opaque to
+/// clients: only the `sandbox_id` inside is meaningful, and the prefix lets a
+/// truncated or foreign token be rejected instead of silently restarting pagination.
 const SANDBOX_LIST_CURSOR_PREFIX: &str = "sbx-after-";
+
+/// Disjoint prefix for ordered (`order=asc|desc`) sandbox-list cursors so an
+/// ordered cursor can never be misread as a legacy `sandbox_id` cursor.
+const SANDBOX_LIST_ORDERED_CURSOR_PREFIX: &str = "sbx-v2-";
 
 /// Node window requested from CubeMaster per round while collecting sandboxes
 /// for v2 pagination. CubeMaster's `start_idx`/`size` window selects *nodes*
@@ -1987,30 +2030,197 @@ const SANDBOX_LIST_NODE_WINDOW: i32 = 100;
 /// rather than paging through an ever-growing cluster.
 const SANDBOX_LIST_MAX_NODES: usize = 10_000;
 
-/// Encode the cursor that continues after `sandbox_id`. The token names the
-/// last item the client has seen; the next page starts at the first sandbox
-/// strictly after it.
-pub(crate) fn encode_sandbox_list_cursor(sandbox_id: &str) -> String {
-    format!("{SANDBOX_LIST_CURSOR_PREFIX}{sandbox_id}")
+fn truncate_echo(raw: &str) -> String {
+    raw.chars().take(STATE_TOKEN_ECHO_MAX).collect()
 }
 
-/// Decode a client-supplied cursor into the `sandbox_id` it resumes after.
+fn parse_list_order(raw: Option<&str>) -> AppResult<SandboxListOrder> {
+    let Some(token) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(SandboxListOrder::Default);
+    };
+    if token.eq_ignore_ascii_case("asc") {
+        Ok(SandboxListOrder::StartedAtAsc)
+    } else if token.eq_ignore_ascii_case("desc") {
+        Ok(SandboxListOrder::StartedAtDesc)
+    } else {
+        Err(AppError::BadRequest(format!(
+            "invalid order {:?}; expected \"asc\" or \"desc\"",
+            truncate_echo(token)
+        )))
+    }
+}
+
+fn parse_started_after(raw: Option<&str>) -> AppResult<Option<chrono::DateTime<chrono::Utc>>> {
+    let Some(token) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    chrono::DateTime::parse_from_rfc3339(token)
+        .map(|dt| Some(dt.with_timezone(&chrono::Utc)))
+        .map_err(|_| {
+            AppError::BadRequest(format!(
+                "startedAfter must be a valid RFC 3339 timestamp, got {:?}",
+                truncate_echo(token)
+            ))
+        })
+}
+
+fn parse_template_filter(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn compare_listed_sandboxes(
+    a: &crate::models::ListedSandbox,
+    b: &crate::models::ListedSandbox,
+    order: SandboxListOrder,
+) -> std::cmp::Ordering {
+    match order {
+        SandboxListOrder::Default => a.sandbox_id.cmp(&b.sandbox_id),
+        SandboxListOrder::StartedAtAsc => {
+            (a.started_at, a.sandbox_id.as_str()).cmp(&(b.started_at, b.sandbox_id.as_str()))
+        }
+        SandboxListOrder::StartedAtDesc => {
+            (b.started_at, b.sandbox_id.as_str()).cmp(&(a.started_at, a.sandbox_id.as_str()))
+        }
+    }
+}
+
+fn is_at_or_before_cursor(sb: &crate::models::ListedSandbox, cursor: &SandboxListCursor) -> bool {
+    match cursor {
+        SandboxListCursor::ById(after_id) => sb.sandbox_id.as_str() <= after_id.as_str(),
+        SandboxListCursor::ByStartTime {
+            order: SandboxListOrder::StartedAtAsc,
+            started_at,
+            sandbox_id,
+        } => (sb.started_at, sb.sandbox_id.as_str()) <= (*started_at, sandbox_id.as_str()),
+        SandboxListCursor::ByStartTime {
+            order: SandboxListOrder::StartedAtDesc,
+            started_at,
+            sandbox_id,
+        } => (sb.started_at, sb.sandbox_id.as_str()) >= (*started_at, sandbox_id.as_str()),
+        SandboxListCursor::ByStartTime {
+            order: SandboxListOrder::Default,
+            ..
+        } => unreachable!("ByStartTime cursor is only built for asc/desc orders"),
+    }
+}
+
+/// Encode the continuation cursor after `sb` for the active `order`.
+pub(crate) fn encode_sandbox_list_cursor(
+    sb: &crate::models::ListedSandbox,
+    order: SandboxListOrder,
+) -> String {
+    match order {
+        SandboxListOrder::Default => format!("{SANDBOX_LIST_CURSOR_PREFIX}{}", sb.sandbox_id),
+        SandboxListOrder::StartedAtAsc => format!(
+            "{SANDBOX_LIST_ORDERED_CURSOR_PREFIX}asc:{}:{}:{}",
+            sb.started_at.timestamp(),
+            sb.started_at.timestamp_subsec_nanos(),
+            sb.sandbox_id
+        ),
+        SandboxListOrder::StartedAtDesc => format!(
+            "{SANDBOX_LIST_ORDERED_CURSOR_PREFIX}desc:{}:{}:{}",
+            sb.started_at.timestamp(),
+            sb.started_at.timestamp_subsec_nanos(),
+            sb.sandbox_id
+        ),
+    }
+}
+
+/// Decode a client-supplied cursor and verify it matches `expected_order`.
 ///
 /// An empty or whitespace-only token means "start from the beginning", matching
-/// how `nextToken=` is treated elsewhere in the API. Anything that carries the
-/// prefix but no id, or no prefix at all, is a client error rather than a
-/// silent restart.
-pub(crate) fn parse_sandbox_list_cursor(token: Option<&str>) -> AppResult<Option<String>> {
+/// how `nextToken=` is treated elsewhere in the API. Any malformed token or
+/// cursor generated under a different `order` is rejected with 400.
+pub(crate) fn parse_sandbox_list_cursor(
+    token: Option<&str>,
+    expected_order: SandboxListOrder,
+) -> AppResult<Option<SandboxListCursor>> {
     let Some(token) = token.map(str::trim).filter(|t| !t.is_empty()) else {
         return Ok(None);
     };
 
-    match token.strip_prefix(SANDBOX_LIST_CURSOR_PREFIX) {
-        Some(after_id) if !after_id.is_empty() => Ok(Some(after_id.to_string())),
-        _ => Err(AppError::BadRequest(format!(
-            "nextToken is malformed: {token:?} is not a pagination cursor"
-        ))),
+    if let Some(after_id) = token.strip_prefix(SANDBOX_LIST_CURSOR_PREFIX) {
+        if after_id.is_empty() {
+            return Err(AppError::BadRequest(format!(
+                "nextToken is malformed: {:?} is not a pagination cursor",
+                truncate_echo(token)
+            )));
+        }
+        if expected_order != SandboxListOrder::Default {
+            return Err(AppError::BadRequest(
+                "nextToken does not match the requested order".to_string(),
+            ));
+        }
+        return Ok(Some(SandboxListCursor::ById(after_id.to_string())));
     }
+
+    if let Some(rest) = token.strip_prefix(SANDBOX_LIST_ORDERED_CURSOR_PREFIX) {
+        let (cursor_order, payload) = if let Some(p) = rest.strip_prefix("asc:") {
+            (SandboxListOrder::StartedAtAsc, p)
+        } else if let Some(p) = rest.strip_prefix("desc:") {
+            (SandboxListOrder::StartedAtDesc, p)
+        } else {
+            return Err(AppError::BadRequest(format!(
+                "nextToken is malformed: {:?} is not a pagination cursor",
+                truncate_echo(token)
+            )));
+        };
+
+        let mut parts = payload.splitn(3, ':');
+        let (Some(secs_str), Some(nanos_str), Some(sandbox_id)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(AppError::BadRequest(format!(
+                "nextToken is malformed: {:?} is not a pagination cursor",
+                truncate_echo(token)
+            )));
+        };
+        let Ok(secs) = secs_str.parse::<i64>() else {
+            return Err(AppError::BadRequest(format!(
+                "nextToken is malformed: {:?} is not a pagination cursor",
+                truncate_echo(token)
+            )));
+        };
+        let Ok(nanos) = nanos_str.parse::<u32>() else {
+            return Err(AppError::BadRequest(format!(
+                "nextToken is malformed: {:?} is not a pagination cursor",
+                truncate_echo(token)
+            )));
+        };
+        if nanos >= 1_000_000_000 {
+            return Err(AppError::BadRequest(format!(
+                "nextToken is malformed: {:?} is not a pagination cursor",
+                truncate_echo(token)
+            )));
+        }
+        let Some(started_at) = chrono::DateTime::from_timestamp(secs, nanos) else {
+            return Err(AppError::BadRequest(format!(
+                "nextToken is malformed: {:?} is not a pagination cursor",
+                truncate_echo(token)
+            )));
+        };
+        if sandbox_id.is_empty() {
+            return Err(AppError::BadRequest(format!(
+                "nextToken is malformed: {:?} is not a pagination cursor",
+                truncate_echo(token)
+            )));
+        }
+        if cursor_order != expected_order {
+            return Err(AppError::BadRequest(
+                "nextToken does not match the requested order".to_string(),
+            ));
+        }
+        return Ok(Some(SandboxListCursor::ByStartTime {
+            order: cursor_order,
+            started_at,
+            sandbox_id: sandbox_id.to_string(),
+        }));
+    }
+
+    Err(AppError::BadRequest(format!(
+        "nextToken is malformed: {:?} is not a pagination cursor",
+        truncate_echo(token)
+    )))
 }
 
 /// Sandboxes selected by a `metadata` query, under every reading the value allows.
@@ -7021,7 +7231,10 @@ mod tests {
         .await;
 
         let page = service
-            .list_v2(None, None, None, 10)
+            .list_v2(super::ListSandboxesV2Options {
+                limit: 10,
+                ..Default::default()
+            })
             .await
             .expect("a single page should hold every sandbox");
 
@@ -7086,7 +7299,10 @@ mod tests {
         .await;
 
         let page = service
-            .list_v2(None, None, None, 10)
+            .list_v2(super::ListSandboxesV2Options {
+                limit: 10,
+                ..Default::default()
+            })
             .await
             .expect("both windows must be collected");
 
@@ -7163,7 +7379,10 @@ mod tests {
         .await;
 
         let page = service
-            .list_v2(None, None, None, 500)
+            .list_v2(super::ListSandboxesV2Options {
+                limit: 500,
+                ..Default::default()
+            })
             .await
             .expect("every sandbox should be reachable");
 
@@ -7238,7 +7457,10 @@ mod tests {
         .await;
 
         service
-            .list_v2(None, None, None, 500)
+            .list_v2(super::ListSandboxesV2Options {
+                limit: 500,
+                ..Default::default()
+            })
             .await
             .expect("every sandbox should be reachable");
 
@@ -7298,7 +7520,10 @@ mod tests {
         .await;
 
         let err = service
-            .list_v2(None, None, None, 10)
+            .list_v2(super::ListSandboxesV2Options {
+                limit: 10,
+                ..Default::default()
+            })
             .await
             .expect_err("a walk past the node budget must not return a page");
 
@@ -7319,7 +7544,10 @@ mod tests {
         let service = list_service().await;
 
         let page = service
-            .list_v2(None, None, None, 2)
+            .list_v2(super::ListSandboxesV2Options {
+                limit: 2,
+                ..Default::default()
+            })
             .await
             .expect("first page should list");
 
@@ -7336,10 +7564,20 @@ mod tests {
     async fn list_v2_second_page_differs_from_the_first() {
         let service = list_service().await;
 
-        let first = service.list_v2(None, None, None, 2).await.expect("page 1");
+        let first = service
+            .list_v2(super::ListSandboxesV2Options {
+                limit: 2,
+                ..Default::default()
+            })
+            .await
+            .expect("page 1");
         let cursor = first.next_token.expect("page 1 must hand back a cursor");
         let second = service
-            .list_v2(None, None, Some(&cursor), 2)
+            .list_v2(super::ListSandboxesV2Options {
+                next_token: Some(&cursor),
+                limit: 2,
+                ..Default::default()
+            })
             .await
             .expect("page 2");
 
@@ -7357,7 +7595,10 @@ mod tests {
         let service = list_service().await;
 
         let page = service
-            .list_v2(None, None, None, 10)
+            .list_v2(super::ListSandboxesV2Options {
+                limit: 10,
+                ..Default::default()
+            })
             .await
             .expect("single page covering every sandbox");
 
@@ -7373,7 +7614,11 @@ mod tests {
         let service = list_service().await;
 
         let err = service
-            .list_v2(None, None, Some("not-a-cursor"), 2)
+            .list_v2(super::ListSandboxesV2Options {
+                next_token: Some("not-a-cursor"),
+                limit: 2,
+                ..Default::default()
+            })
             .await
             .expect_err("a malformed cursor must not be silently ignored");
 
@@ -7424,7 +7669,13 @@ mod tests {
         ))
         .await;
 
-        let first = service.list_v2(None, None, None, 2).await.expect("page 1");
+        let first = service
+            .list_v2(super::ListSandboxesV2Options {
+                limit: 2,
+                ..Default::default()
+            })
+            .await
+            .expect("page 1");
         assert_eq!(
             first
                 .items
@@ -7436,7 +7687,11 @@ mod tests {
         let cursor = first.next_token.expect("sb-2 and sb-3 remain");
 
         let second = service
-            .list_v2(None, None, Some(&cursor), 2)
+            .list_v2(super::ListSandboxesV2Options {
+                next_token: Some(&cursor),
+                limit: 2,
+                ..Default::default()
+            })
             .await
             .expect("page 2");
         assert_eq!(
@@ -7459,7 +7714,11 @@ mod tests {
         let service = list_service().await;
 
         let first = service
-            .list_v2(Some("team=alpha"), None, None, 2)
+            .list_v2(super::ListSandboxesV2Options {
+                metadata: Some("team=alpha"),
+                limit: 2,
+                ..Default::default()
+            })
             .await
             .expect("filtered page 1");
 
@@ -7471,7 +7730,12 @@ mod tests {
 
         let cursor = first.next_token.expect("a third match remains");
         let second = service
-            .list_v2(Some("team=alpha"), None, Some(&cursor), 2)
+            .list_v2(super::ListSandboxesV2Options {
+                metadata: Some("team=alpha"),
+                next_token: Some(&cursor),
+                limit: 2,
+                ..Default::default()
+            })
             .await
             .expect("filtered page 2");
 
@@ -7506,7 +7770,11 @@ mod tests {
 
         for query in ["owner=a%2520b%2Fc", "owner=a b/c"] {
             let page = service
-                .list_v2(Some(query), None, None, 10)
+                .list_v2(super::ListSandboxesV2Options {
+                    metadata: Some(query),
+                    limit: 10,
+                    ..Default::default()
+                })
                 .await
                 .expect("filtered page");
             let ids: Vec<_> = page.items.iter().map(|sb| sb.sandbox_id.as_str()).collect();
@@ -7527,7 +7795,14 @@ mod tests {
         ))
         .await;
 
-        match service.list_v2(Some("env"), None, None, 10).await {
+        match service
+            .list_v2(super::ListSandboxesV2Options {
+                metadata: Some("env"),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+        {
             Err(AppError::BadRequest(message)) => assert!(message.contains("key=value")),
             other => panic!("expected a bad request, got {other:?}"),
         }
@@ -7555,7 +7830,11 @@ mod tests {
         .await;
 
         let first = service
-            .list_v2(None, Some("paused"), None, 1)
+            .list_v2(super::ListSandboxesV2Options {
+                state: Some("paused"),
+                limit: 1,
+                ..Default::default()
+            })
             .await
             .expect("paused page 1");
 
@@ -7564,7 +7843,12 @@ mod tests {
 
         let cursor = first.next_token.expect("a second paused sandbox remains");
         let second = service
-            .list_v2(None, Some("paused"), Some(&cursor), 1)
+            .list_v2(super::ListSandboxesV2Options {
+                state: Some("paused"),
+                next_token: Some(&cursor),
+                limit: 1,
+                ..Default::default()
+            })
             .await
             .expect("paused page 2");
 
@@ -7603,7 +7887,11 @@ mod tests {
         state: Option<&str>,
     ) -> Vec<(String, SandboxState)> {
         service
-            .list_v2(None, state, None, 100)
+            .list_v2(super::ListSandboxesV2Options {
+                state,
+                limit: 100,
+                ..Default::default()
+            })
             .await
             .expect("list_v2")
             .items
@@ -7724,7 +8012,14 @@ mod tests {
         ))
         .await;
 
-        match service.list_v2(None, Some("running,pause"), None, 10).await {
+        match service
+            .list_v2(super::ListSandboxesV2Options {
+                state: Some("running,pause"),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+        {
             Err(AppError::BadRequest(message)) => assert!(message.contains("pause")),
             other => panic!("expected a bad request, got {other:?}"),
         }
@@ -7794,6 +8089,562 @@ mod tests {
         assert_bad_request(
             super::resolve_sandbox_memory_mib(None, Some(0)).unwrap_err(),
             "memoryMB must be a positive integer",
+        );
+    }
+
+    #[test]
+    fn parse_list_order_and_started_after_validate_and_truncate_errors() {
+        assert_eq!(
+            super::parse_list_order(None).unwrap(),
+            super::SandboxListOrder::Default
+        );
+        assert_eq!(
+            super::parse_list_order(Some("")).unwrap(),
+            super::SandboxListOrder::Default
+        );
+        assert_eq!(
+            super::parse_list_order(Some("   ")).unwrap(),
+            super::SandboxListOrder::Default
+        );
+        assert_eq!(
+            super::parse_list_order(Some("asc")).unwrap(),
+            super::SandboxListOrder::StartedAtAsc
+        );
+        assert_eq!(
+            super::parse_list_order(Some(" DESC ")).unwrap(),
+            super::SandboxListOrder::StartedAtDesc
+        );
+        let long_order = "z".repeat(500);
+        match super::parse_list_order(Some(&long_order)) {
+            Err(AppError::BadRequest(msg)) => {
+                assert!(msg.contains("invalid order"));
+                assert!(msg.len() < 200, "echo must be truncated: {msg}");
+            }
+            other => panic!("expected bad request, got {other:?}"),
+        }
+
+        assert_eq!(super::parse_started_after(None).unwrap(), None);
+        assert_eq!(super::parse_started_after(Some("  ")).unwrap(), None);
+        let z = super::parse_started_after(Some("2026-05-01T10:00:00Z"))
+            .unwrap()
+            .unwrap();
+        let offset = super::parse_started_after(Some("2026-05-01T18:00:00+08:00"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(z, offset);
+        let long_ts = "9".repeat(500);
+        match super::parse_started_after(Some(&long_ts)) {
+            Err(AppError::BadRequest(msg)) => {
+                assert!(msg.contains("startedAfter"));
+                assert!(msg.len() < 200, "echo must be truncated: {msg}");
+            }
+            other => panic!("expected bad request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sandbox_list_cursor_round_trips_and_enforces_order_parity() {
+        let ts = chrono::DateTime::parse_from_rfc3339("2026-05-01T10:00:00.123456789Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let sb = crate::models::ListedSandbox {
+            template_id: "tpl-1".to_string(),
+            alias: None,
+            sandbox_id: "sb:with:colon".to_string(),
+            client_id: "h".to_string(),
+            started_at: ts,
+            end_at: None,
+            envd_version: "0.0.1".to_string(),
+            cpu_count: 1,
+            cpu_milli: None,
+            memory_mb: 512,
+            disk_size_mb: None,
+            metadata: None,
+            state: SandboxState::Running,
+            volume_mounts: None,
+            restart_status: None,
+            lifecycle: None,
+            allow_internet_access: None,
+            network: None,
+            end_at_status: None,
+            backend: None,
+            pause_snapshot_id: None,
+            pause_remote_status: None,
+            paused_retention_seconds: None,
+            expires_at: None,
+        };
+
+        let legacy = super::encode_sandbox_list_cursor(&sb, super::SandboxListOrder::Default);
+        assert_eq!(legacy, "sbx-after-sb:with:colon");
+        assert_eq!(
+            super::parse_sandbox_list_cursor(Some(&legacy), super::SandboxListOrder::Default)
+                .unwrap(),
+            Some(super::SandboxListCursor::ById("sb:with:colon".to_string()))
+        );
+        assert_bad_request(
+            super::parse_sandbox_list_cursor(Some(&legacy), super::SandboxListOrder::StartedAtAsc)
+                .unwrap_err(),
+            "does not match the requested order",
+        );
+
+        for order in [
+            super::SandboxListOrder::StartedAtAsc,
+            super::SandboxListOrder::StartedAtDesc,
+        ] {
+            let encoded = super::encode_sandbox_list_cursor(&sb, order);
+            let parsed = super::parse_sandbox_list_cursor(Some(&encoded), order)
+                .unwrap()
+                .expect("parsed cursor");
+            assert_eq!(
+                parsed,
+                super::SandboxListCursor::ByStartTime {
+                    order,
+                    started_at: ts,
+                    sandbox_id: "sb:with:colon".to_string(),
+                }
+            );
+            let other_order = match order {
+                super::SandboxListOrder::StartedAtAsc => super::SandboxListOrder::StartedAtDesc,
+                _ => super::SandboxListOrder::StartedAtAsc,
+            };
+            assert_bad_request(
+                super::parse_sandbox_list_cursor(Some(&encoded), other_order).unwrap_err(),
+                "does not match the requested order",
+            );
+            assert_bad_request(
+                super::parse_sandbox_list_cursor(Some(&encoded), super::SandboxListOrder::Default)
+                    .unwrap_err(),
+                "does not match the requested order",
+            );
+        }
+
+        for malformed in [
+            "sbx-after-",
+            "sbx-v2-sideways:1:0:sb-1",
+            "sbx-v2-asc:notanint:0:sb-1",
+            "sbx-v2-asc:100:1000000000:sb-1",
+            "sbx-v2-desc:100:0:",
+            "sbx-v2-desc:100",
+        ] {
+            assert_bad_request(
+                super::parse_sandbox_list_cursor(
+                    Some(malformed),
+                    super::SandboxListOrder::StartedAtAsc,
+                )
+                .unwrap_err(),
+                "nextToken is malformed",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn list_v2_filters_by_template_and_started_after_and_orders_with_stable_cursor() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        let service = spawn_fake_cubemaster(Router::new().route(
+            "/cube/sandbox/list",
+            post(move || {
+                let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    let mut rows = vec![
+                        serde_json::json!({
+                            "sandbox_id": "sb-old",
+                            "host_id": "h",
+                            "status": 1,
+                            "template_id": "tpl-a",
+                            "started_at": "2026-05-01T09:59:59.999999999Z",
+                            "annotations": { TEMPLATE_ALIAS_ANNOTATION: "py-base" }
+                        }),
+                        serde_json::json!({
+                            "sandbox_id": "sb-t1-a",
+                            "host_id": "h",
+                            "status": 1,
+                            "template_id": "tpl-a",
+                            "started_at": "2026-05-01T10:00:00Z",
+                            "annotations": { TEMPLATE_ALIAS_ANNOTATION: "py-base" }
+                        }),
+                        serde_json::json!({
+                            "sandbox_id": "sb-t1-b",
+                            "host_id": "h",
+                            "status": 1,
+                            "template_id": "tpl-a",
+                            "started_at": "2026-05-01T10:00:00Z",
+                            "annotations": { TEMPLATE_ALIAS_ANNOTATION: "py-base" }
+                        }),
+                        serde_json::json!({
+                            "sandbox_id": "sb-t2",
+                            "host_id": "h",
+                            "status": 1,
+                            "template_id": "tpl-a",
+                            "started_at": "2026-05-01T11:00:00Z",
+                            "annotations": { TEMPLATE_ALIAS_ANNOTATION: "py-base" }
+                        }),
+                        serde_json::json!({
+                            "sandbox_id": "sb-other-tpl",
+                            "host_id": "h",
+                            "status": 1,
+                            "template_id": "tpl-b",
+                            "started_at": "2026-05-01T12:00:00Z",
+                            "annotations": { TEMPLATE_ALIAS_ANNOTATION: "node-base" }
+                        }),
+                    ];
+                    // On call index 5 (desc page 2), simulate live churn after page 1:
+                    // delete sb-t2 (already seen on page 1) and insert a newer sb-brand-new.
+                    if n == 5 {
+                        rows.retain(|r| r["sandbox_id"] != "sb-t2");
+                        rows.push(serde_json::json!({
+                            "sandbox_id": "sb-brand-new",
+                            "host_id": "h",
+                            "status": 1,
+                            "template_id": "tpl-a",
+                            "started_at": "2026-05-01T13:00:00Z",
+                            "annotations": { TEMPLATE_ALIAS_ANNOTATION: "py-base" }
+                        }));
+                    }
+                    Json(serde_json::json!({
+                        "requestID": "req-list",
+                        "ret": { "ret_code": 0, "ret_msg": "ok" },
+                        "size": 1,
+                        "data": rows
+                    }))
+                }
+            }),
+        ))
+        .await;
+
+        // Call 0: filter by template alias + startedAfter (inclusive boundary at 10:00:00Z) + asc
+        let by_alias_asc = service
+            .list_v2(super::ListSandboxesV2Options {
+                template: Some("py-base"),
+                started_after: Some("2026-05-01T10:00:00Z"),
+                order: Some("asc"),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .expect("asc list by alias");
+        let ids: Vec<&str> = by_alias_asc
+            .items
+            .iter()
+            .map(|s| s.sandbox_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["sb-t1-a", "sb-t1-b", "sb-t2"]);
+        assert!(by_alias_asc.next_token.is_none());
+
+        // Call 1: filter by template ID + startedAfter with +08:00 offset
+        let by_id = service
+            .list_v2(super::ListSandboxesV2Options {
+                template: Some("tpl-b"),
+                started_after: Some("2026-05-01T18:00:00+08:00"),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .expect("list by template id");
+        assert_eq!(
+            by_id
+                .items
+                .iter()
+                .map(|s| s.sandbox_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["sb-other-tpl"]
+        );
+
+        // Calls 2 & 3: asc pagination across equal-timestamp tie-breaker (limit=2)
+        let asc_p1 = service
+            .list_v2(super::ListSandboxesV2Options {
+                template: Some("tpl-a"),
+                started_after: Some("2026-05-01T10:00:00Z"),
+                order: Some("asc"),
+                limit: 2,
+                ..Default::default()
+            })
+            .await
+            .expect("asc page 1");
+        assert_eq!(
+            asc_p1
+                .items
+                .iter()
+                .map(|s| s.sandbox_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["sb-t1-a", "sb-t1-b"]
+        );
+        let asc_cursor = asc_p1.next_token.expect("asc cursor");
+        let asc_p2 = service
+            .list_v2(super::ListSandboxesV2Options {
+                template: Some("tpl-a"),
+                started_after: Some("2026-05-01T10:00:00Z"),
+                order: Some("asc"),
+                next_token: Some(&asc_cursor),
+                limit: 2,
+                ..Default::default()
+            })
+            .await
+            .expect("asc page 2");
+        assert_eq!(
+            asc_p2
+                .items
+                .iter()
+                .map(|s| s.sandbox_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["sb-t2"]
+        );
+        assert!(asc_p2.next_token.is_none());
+
+        // Call 4: desc page 1 returns newest first: sb-t2 (11:00), sb-t1-b (10:00 tie-break desc)
+        let desc_p1 = service
+            .list_v2(super::ListSandboxesV2Options {
+                template: Some("tpl-a"),
+                started_after: Some("2026-05-01T10:00:00Z"),
+                order: Some("desc"),
+                limit: 2,
+                ..Default::default()
+            })
+            .await
+            .expect("desc page 1");
+        assert_eq!(
+            desc_p1
+                .items
+                .iter()
+                .map(|s| s.sandbox_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["sb-t2", "sb-t1-b"]
+        );
+        let desc_cursor = desc_p1.next_token.expect("desc cursor");
+
+        // Call 5: sb-t2 disappeared and sb-brand-new arrived newer than page 1;
+        // the keyed cursor after (10:00:00Z, sb-t1-b) resumes cleanly at sb-t1-a.
+        let desc_p2 = service
+            .list_v2(super::ListSandboxesV2Options {
+                template: Some("tpl-a"),
+                started_after: Some("2026-05-01T10:00:00Z"),
+                order: Some("desc"),
+                next_token: Some(&desc_cursor),
+                limit: 2,
+                ..Default::default()
+            })
+            .await
+            .expect("desc page 2");
+        assert_eq!(
+            desc_p2
+                .items
+                .iter()
+                .map(|s| s.sandbox_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["sb-t1-a"]
+        );
+        assert!(desc_p2.next_token.is_none());
+    }
+
+    #[tokio::test]
+    async fn list_v2_rejects_bad_order_started_after_and_cursor_mismatch_before_cubemaster() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        let service = spawn_fake_cubemaster(Router::new().route(
+            "/cube/sandbox/list",
+            post(move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { ret_envelope(0, "ok") }
+            }),
+        ))
+        .await;
+
+        assert_bad_request(
+            service
+                .list_v2(super::ListSandboxesV2Options {
+                    order: Some("newest"),
+                    limit: 10,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err(),
+            "invalid order",
+        );
+        assert_bad_request(
+            service
+                .list_v2(super::ListSandboxesV2Options {
+                    started_after: Some("2026-05-01"),
+                    limit: 10,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err(),
+            "startedAfter",
+        );
+        assert_bad_request(
+            service
+                .list_v2(super::ListSandboxesV2Options {
+                    order: Some("desc"),
+                    next_token: Some("sbx-after-sb-1"),
+                    limit: 10,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err(),
+            "does not match the requested order",
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn from_cubemaster_info_falls_back_to_unix_epoch_when_timestamps_missing() {
+        let missing = from_cubemaster_info(SandboxInfo {
+            sandbox_id: "sb-no-ts".to_string(),
+            host_id: "host-1".to_string(),
+            status: "running".to_string(),
+            started_at: None,
+            create_at: 0,
+            end_at: None,
+            cpu_count: 1,
+            memory_mb: 512,
+            cpu_milli: 0,
+            memory_mib: 0,
+            disk_size_mb: 0,
+            template_id: "tpl-1".to_string(),
+            backend: String::new(),
+            pause_snapshot_id: String::new(),
+            remote_status: String::new(),
+            annotations: HashMap::new(),
+            labels: HashMap::new(),
+            volume_mounts: vec![],
+            restart_status: None,
+            auto_pause: None,
+            auto_resume: None,
+            cube_network_config: None,
+            end_at_status: None,
+        });
+        assert_eq!(
+            missing.started_at,
+            chrono::DateTime::<chrono::Utc>::UNIX_EPOCH
+        );
+
+        let from_create_at = from_cubemaster_info(SandboxInfo {
+            sandbox_id: "sb-create-at".to_string(),
+            host_id: "host-1".to_string(),
+            status: "running".to_string(),
+            started_at: None,
+            create_at: 1_700_000_000_000_000_000,
+            end_at: None,
+            cpu_count: 1,
+            memory_mb: 512,
+            cpu_milli: 0,
+            memory_mib: 0,
+            disk_size_mb: 0,
+            template_id: "tpl-1".to_string(),
+            backend: String::new(),
+            pause_snapshot_id: String::new(),
+            remote_status: String::new(),
+            annotations: HashMap::new(),
+            labels: HashMap::new(),
+            volume_mounts: vec![],
+            restart_status: None,
+            auto_pause: None,
+            auto_resume: None,
+            cube_network_config: None,
+            end_at_status: None,
+        });
+        assert_eq!(
+            from_create_at.started_at,
+            chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn list_v2_missing_started_at_uses_stable_sentinel_across_pages_and_started_after() {
+        let service = spawn_fake_cubemaster(Router::new().route(
+            "/cube/sandbox/list",
+            post(|| async {
+                Json(serde_json::json!({
+                    "requestID": "req-list-missing-ts",
+                    "ret": { "ret_code": 0, "ret_msg": "ok" },
+                    "size": 1,
+                    "data": [
+                        {
+                            "sandbox_id": "sb-missing-b",
+                            "host_id": "h",
+                            "status": 1,
+                            "template_id": "tpl-a"
+                        },
+                        {
+                            "sandbox_id": "sb-missing-a",
+                            "host_id": "h",
+                            "status": 1,
+                            "template_id": "tpl-a"
+                        },
+                        {
+                            "sandbox_id": "sb-dated",
+                            "host_id": "h",
+                            "status": 1,
+                            "template_id": "tpl-a",
+                            "started_at": "2026-05-01T10:00:00Z"
+                        }
+                    ]
+                }))
+            }),
+        ))
+        .await;
+
+        // Asc pagination across two pages: missing-ts sandboxes stay pinned at UNIX_EPOCH,
+        // tie-broken deterministically by sandbox_id without duplicates or skips.
+        let p1 = service
+            .list_v2(super::ListSandboxesV2Options {
+                order: Some("asc"),
+                limit: 1,
+                ..Default::default()
+            })
+            .await
+            .expect("asc page 1");
+        assert_eq!(p1.items.len(), 1);
+        assert_eq!(p1.items[0].sandbox_id, "sb-missing-a");
+        assert_eq!(
+            p1.items[0].started_at,
+            chrono::DateTime::<chrono::Utc>::UNIX_EPOCH
+        );
+        let c1 = p1.next_token.expect("cursor 1");
+
+        let p2 = service
+            .list_v2(super::ListSandboxesV2Options {
+                order: Some("asc"),
+                next_token: Some(&c1),
+                limit: 1,
+                ..Default::default()
+            })
+            .await
+            .expect("asc page 2");
+        assert_eq!(p2.items.len(), 1);
+        assert_eq!(p2.items[0].sandbox_id, "sb-missing-b");
+        let c2 = p2.next_token.expect("cursor 2");
+
+        let p3 = service
+            .list_v2(super::ListSandboxesV2Options {
+                order: Some("asc"),
+                next_token: Some(&c2),
+                limit: 1,
+                ..Default::default()
+            })
+            .await
+            .expect("asc page 3");
+        assert_eq!(p3.items.len(), 1);
+        assert_eq!(p3.items[0].sandbox_id, "sb-dated");
+        assert!(p3.next_token.is_none());
+
+        // Missing-timestamp sandboxes must not falsely match a real startedAfter cutoff.
+        let filtered = service
+            .list_v2(super::ListSandboxesV2Options {
+                started_after: Some("2026-05-01T00:00:00Z"),
+                order: Some("desc"),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .expect("startedAfter filter");
+        assert_eq!(
+            filtered
+                .items
+                .iter()
+                .map(|s| s.sandbox_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["sb-dated"]
         );
     }
 
