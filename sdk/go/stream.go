@@ -5,17 +5,27 @@ package cubesandbox
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"io"
 )
 
 func parseStream(r io.Reader, execution *Execution, opts RunCodeOptions) error {
+	return parseStreamContext(context.Background(), r, execution, opts)
+}
+
+func parseStreamContext(ctx context.Context, r io.Reader, execution *Execution, opts RunCodeOptions) error {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
-	for scanner.Scan() {
+	// Scan can return buffered lines or a final fragment after a failed read.
+	// Do not dispatch them once cancellation has won.
+	for scanner.Scan() && ctx.Err() == nil {
 		parseLine(execution, scanner.Bytes(), opts)
 	}
-	return scanner.Err()
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
 func parseLine(execution *Execution, line []byte, opts RunCodeOptions) {
