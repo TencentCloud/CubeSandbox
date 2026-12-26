@@ -14,25 +14,188 @@
 --
 -- Double-write strategy:
 --   - stdout: via nginx access_log directive (we do nothing).
---   - file:   open-append-close per request to FILE_PATH.
---     O_APPEND writes < PIPE_BUF (4096B on Linux) are atomic.
---     Most records are well under that. Records over the
---     PIPE_BUF limit (large redacted_request_body) are still atomic
---     on ext4/xfs because nginx workers don't share fd's between
---     processes here (we open per-request); concurrent multi-record
---     writes from the SAME worker are inherently serialised.
+--   - file:   buffered in worker-local memory and flushed in batches on
+--     OpenResty background timers (ngx.timer.every + coalesced
+--     ngx.timer.at(0, ...)) using one open-append-close per non-empty
+--     batch. Opening FILE_PATH with "a" per flush preserves external log
+--     rotation without leaking deleted file descriptors, while removing
+--     blocking file I/O from request and TLS handshake phases.
+--
+-- Durability trade-off:
+--   Buffered records (up to flush_interval_sec, plus any batch lost to a
+--   post-init disk I/O error) may be lost if a worker terminates abnormally
+--   (SIGKILL, OOM killer, crash, or a container stop that escalates to
+--   SIGKILL before timers run). Only graceful shutdown/reload (SIGQUIT,
+--   where OpenResty invokes timer callbacks with premature == true) drains
+--   remaining buffered lines.
 
 local cjson    = require "cjson.safe"
 local redactor = require "redactor"
 
 local _M = {}
 
-local FILE_PATH
+local DEFAULT_FILE_PATH             = "/data/log/cube-egress/access.jsonl"
+local DEFAULT_FLUSH_INTERVAL_SEC    = 0.2              -- 200 ms
+local DEFAULT_BATCH_MAX_LINES       = 128
+local DEFAULT_BATCH_MAX_BYTES       = 64 * 1024        -- 64 KiB
+local DEFAULT_MAX_BUFFER_LINES      = 4096
+local DEFAULT_MAX_BUFFER_BYTES      = 4 * 1024 * 1024  -- 4 MiB
+local DEFAULT_DROP_LOG_INTERVAL_SEC = 5.0
+
+local FILE_PATH             = DEFAULT_FILE_PATH
+local FLUSH_INTERVAL_SEC    = DEFAULT_FLUSH_INTERVAL_SEC
+local BATCH_MAX_LINES       = DEFAULT_BATCH_MAX_LINES
+local BATCH_MAX_BYTES       = DEFAULT_BATCH_MAX_BYTES
+local MAX_BUFFER_LINES      = DEFAULT_MAX_BUFFER_LINES
+local MAX_BUFFER_BYTES      = DEFAULT_MAX_BUFFER_BYTES
+local DROP_LOG_INTERVAL_SEC = DEFAULT_DROP_LOG_INTERVAL_SEC
+
+local buffer            = {}
+local buf_count         = 0
+local buf_bytes         = 0
+local flush_scheduled   = false
+local dropped_total     = 0
+local dropped_since_log = 0
+local last_drop_log_at  = nil
+
+local function positive_number(v, default)
+    if type(v) == "number" and v > 0 then
+        return v
+    end
+    return default
+end
+
+local function now_sec()
+    if ngx and ngx.now then
+        return ngx.now()
+    end
+    return os.time()
+end
+
+local function maybe_log_drops(force)
+    if dropped_since_log <= 0 then return end
+    local now = now_sec()
+    if force or last_drop_log_at == nil
+       or (now - last_drop_log_at) >= DROP_LOG_INTERVAL_SEC then
+        ngx.log(ngx.ERR,
+            "audit buffer full, dropped ", dropped_since_log,
+            " lines (total dropped=", dropped_total,
+            ", buffered_lines=", buf_count,
+            ", buffered_bytes=", buf_bytes, ")")
+        dropped_since_log = 0
+        last_drop_log_at = now
+    end
+end
+
+local function record_flush_failure(detail, batch_count, is_shutdown)
+    dropped_total = dropped_total + batch_count
+    ngx.log(ngx.ERR,
+        "audit flush failed: ", detail,
+        " (dropped_lines=", batch_count,
+        ", total_dropped=", dropped_total, ")")
+    maybe_log_drops(is_shutdown == true)
+end
+
+-- Flush all currently buffered lines in a single open/write/close cycle.
+-- Swaps the buffer table before I/O so newly enqueued lines accumulate
+-- cleanly in a fresh table.
+local function flush_buffer(is_shutdown)
+    if buf_count == 0 then
+        if is_shutdown then
+            maybe_log_drops(true)
+        end
+        return true
+    end
+
+    local batch = buffer
+    local batch_count = buf_count
+    buffer = {}
+    buf_count = 0
+    buf_bytes = 0
+
+    if not FILE_PATH then
+        record_flush_failure("file_path not configured", batch_count, is_shutdown)
+        return false, "uninitialized"
+    end
+
+    local payload = table.concat(batch, "\n") .. "\n"
+    local f, oerr = io.open(FILE_PATH, "a")
+    if not f then
+        -- audit-not-writable is fatal at init_worker time,
+        -- but post-init we degrade to ERR rather than os.exit (a
+        -- worker exiting mid-request would corrupt other in-flight
+        -- requests). The worker process supervisor will notice the
+        -- repeated ERR and may restart it.
+        record_flush_failure("open:" .. tostring(oerr), batch_count, is_shutdown)
+        return false, "open:" .. tostring(oerr)
+    end
+
+    local ok, werr = f:write(payload)
+    local cok, cerr = f:close()
+    if not ok then
+        record_flush_failure("write:" .. tostring(werr), batch_count, is_shutdown)
+        return false, "write:" .. tostring(werr)
+    end
+    if cok == nil then
+        record_flush_failure("close:" .. tostring(cerr), batch_count, is_shutdown)
+        return false, "close:" .. tostring(cerr)
+    end
+
+    maybe_log_drops(is_shutdown == true)
+    return true
+end
+
+local function run_flush_safely(is_shutdown)
+    local ok, err = pcall(flush_buffer, is_shutdown)
+    if not ok then
+        ngx.log(ngx.ERR, "audit flush unexpected error: ", tostring(err))
+    end
+end
+
+local function immediate_flush(premature)
+    flush_scheduled = false
+    run_flush_safely(premature == true)
+end
+
+local function periodic_flush(premature)
+    -- Flush remaining buffered lines on both regular timer ticks
+    -- (premature == false) and graceful worker shutdown / reload
+    -- (premature == true, e.g. SIGQUIT). Wrapped in pcall so an
+    -- unexpected Lua error cannot cancel the recurring timer.
+    run_flush_safely(premature == true)
+end
+
+local function schedule_immediate_flush()
+    if flush_scheduled then return end
+    if not (ngx and ngx.timer and ngx.timer.at) then return end
+    flush_scheduled = true
+    local ok = ngx.timer.at(0, immediate_flush)
+    if not ok then
+        -- Pending timers full or worker exiting; keep lines queued for
+        -- the next periodic timer tick.
+        flush_scheduled = false
+    end
+end
 
 -- ---------- bootstrap / init_worker ----------
 
 function _M.bootstrap(opts)
-    FILE_PATH = opts.file_path or "/data/log/cube-egress/access.jsonl"
+    opts = opts or {}
+    FILE_PATH             = opts.file_path or DEFAULT_FILE_PATH
+    FLUSH_INTERVAL_SEC    = positive_number(opts.flush_interval_sec, DEFAULT_FLUSH_INTERVAL_SEC)
+    BATCH_MAX_LINES       = positive_number(opts.batch_max_lines, DEFAULT_BATCH_MAX_LINES)
+    BATCH_MAX_BYTES       = positive_number(opts.batch_max_bytes, DEFAULT_BATCH_MAX_BYTES)
+    MAX_BUFFER_LINES      = positive_number(opts.max_buffer_lines, DEFAULT_MAX_BUFFER_LINES)
+    MAX_BUFFER_BYTES      = positive_number(opts.max_buffer_bytes, DEFAULT_MAX_BUFFER_BYTES)
+    DROP_LOG_INTERVAL_SEC = positive_number(opts.drop_log_interval_sec, DEFAULT_DROP_LOG_INTERVAL_SEC)
+
+    buffer            = {}
+    buf_count         = 0
+    buf_bytes         = 0
+    flush_scheduled   = false
+    dropped_total     = 0
+    dropped_since_log = 0
+    last_drop_log_at  = nil
 end
 
 function _M.init_worker()
@@ -42,6 +205,13 @@ function _M.init_worker()
         os.exit(1)
     end
     f:close()
+
+    if ngx and ngx.timer and ngx.timer.every then
+        local ok, terr = ngx.timer.every(FLUSH_INTERVAL_SEC, periodic_flush)
+        if not ok then
+            ngx.log(ngx.ERR, "audit periodic flush timer failed: ", tostring(terr))
+        end
+    end
 end
 
 -- ---------- record assembly ----------
@@ -204,16 +374,31 @@ local function build_record(event)
     }
 end
 
--- ---------- IO ----------
+-- ---------- Buffering ----------
 
--- Append one JSONL line to FILE_PATH. Returns true on success,
--- false + reason on failure. Caller decides severity.
-local function append_line(line)
-    local f, oerr = io.open(FILE_PATH, "a")
-    if not f then return false, "open:" .. tostring(oerr) end
-    local ok, werr = f:write(line, "\n")
-    f:close()
-    if not ok then return false, "write:" .. tostring(werr) end
+-- Enqueue one encoded JSONL line into the bounded worker-local buffer.
+-- Never performs synchronous file I/O; triggers a coalesced timer.at(0)
+-- flush when batch thresholds are reached, and drops excess lines with
+-- rate-limited ngx.ERR logging if the buffer cap is exceeded.
+local function enqueue_line(line)
+    local line_bytes = #line + 1 -- account for trailing newline
+    local oversized_lone = (buf_count == 0 and line_bytes > MAX_BUFFER_BYTES)
+    if not oversized_lone and ((buf_count + 1) > MAX_BUFFER_LINES
+       or (buf_bytes + line_bytes) > MAX_BUFFER_BYTES) then
+        dropped_total = dropped_total + 1
+        dropped_since_log = dropped_since_log + 1
+        maybe_log_drops(false)
+        schedule_immediate_flush()
+        return false, "buffer_full"
+    end
+
+    buf_count = buf_count + 1
+    buffer[buf_count] = line
+    buf_bytes = buf_bytes + line_bytes
+
+    if oversized_lone or buf_count >= BATCH_MAX_LINES or buf_bytes >= BATCH_MAX_BYTES then
+        schedule_immediate_flush()
+    end
     return true
 end
 
@@ -252,15 +437,7 @@ function _M.write_one()
         ngx.log(ngx.ERR, "audit encode failed: ", err)
         return
     end
-    local ok, ferr = append_line(line)
-    if not ok then
-        -- audit-not-writable is fatal at init_worker time,
-        -- but post-init we degrade to ERR rather than os.exit (a
-        -- worker exiting mid-request would corrupt other in-flight
-        -- requests). The worker process supervisor will notice the
-        -- repeated ERR and may restart it.
-        ngx.log(ngx.ERR, "audit write failed: ", ferr)
-    end
+    enqueue_line(line)
     -- Dedicated security_event line for upstream failures on the allow path.
     -- We don't mutate ngx.ctx.cube_decision here — it's already been written
     -- and the http_request line we emitted above already carries the
@@ -326,10 +503,7 @@ function _M.write_security_event(reason, decision)
         ngx.log(ngx.ERR, "security_event encode failed: ", err)
         return
     end
-    local ok, ferr = append_line(line)
-    if not ok then
-        ngx.log(ngx.ERR, "security_event write failed: ", ferr)
-    end
+    enqueue_line(line)
 end
 
 -- ---------- public: TLS handshake failure (called from
@@ -382,10 +556,30 @@ function _M.write_tls_handshake_event(sni, dst_ip, reason)
         ngx.log(ngx.ERR, "tls_handshake encode failed: ", err)
         return
     end
-    local ok, ferr = append_line(line)
-    if not ok then
-        ngx.log(ngx.ERR, "tls_handshake write failed: ", ferr)
-    end
+    enqueue_line(line)
+end
+
+-- ---------- public / test helpers ----------
+
+function _M.flush()
+    return flush_buffer(false)
+end
+
+function _M._stats()
+    return {
+        buffered_lines        = buf_count,
+        buffered_bytes        = buf_bytes,
+        flush_scheduled       = flush_scheduled,
+        dropped_total         = dropped_total,
+        dropped_since_log     = dropped_since_log,
+        file_path             = FILE_PATH,
+        flush_interval_sec    = FLUSH_INTERVAL_SEC,
+        batch_max_lines       = BATCH_MAX_LINES,
+        batch_max_bytes       = BATCH_MAX_BYTES,
+        max_buffer_lines      = MAX_BUFFER_LINES,
+        max_buffer_bytes      = MAX_BUFFER_BYTES,
+        drop_log_interval_sec = DROP_LOG_INTERVAL_SEC,
+    }
 end
 
 return _M
