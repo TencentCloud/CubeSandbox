@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -549,6 +550,70 @@ func TestParseLineReadsResultJSON(t *testing.T) {
 				t.Fatalf("OnResult JSONData=%#v, want a=%v", fromCallback.JSONData, tc.want)
 			}
 		})
+	}
+}
+
+func TestParseStreamResultDataAndChart(t *testing.T) {
+	const stream = `{"type":"result","text":"ok","is_main_result":true,"json":{"a":1},"json_data":{"a":0},"data":{"b":2},"chart":{"type":"bar"}}
+{"type":"result","png":"cG5n","data":null,"chart":{}}
+{"type":"result","json":[1,2],"json_data":{"a":2},"data":[9007199254740993],"chart":"custom"}
+{"type":"result","data":"custom","chart":null}
+{"type":"result","text":"plain"}`
+
+	var execution Execution
+	var callbacks []Result
+	err := parseStream(strings.NewReader(stream), &execution, RunCodeOptions{
+		OnResult: func(r Result) { callbacks = append(callbacks, r) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if execution.Text != "ok" {
+		t.Fatalf("main result text=%q, want ok", execution.Text)
+	}
+
+	want := []Result{
+		{
+			Text: "ok", IsMainResult: true, JSONData: map[string]any{"a": float64(1)},
+			Data: json.RawMessage(`{"b":2}`), Chart: json.RawMessage(`{"type":"bar"}`),
+		},
+		{PNG: "cG5n", Data: json.RawMessage(`null`), Chart: json.RawMessage(`{}`)},
+		{
+			JSONData: map[string]any{"a": float64(2)},
+			Data:     json.RawMessage(`[9007199254740993]`), Chart: json.RawMessage(`"custom"`),
+		},
+		{Data: json.RawMessage(`"custom"`), Chart: json.RawMessage(`null`)},
+		{Text: "plain"},
+	}
+	for name, got := range map[string][]Result{"Results": execution.Results, "OnResult": callbacks} {
+		if len(got) != len(want) {
+			t.Fatalf("%s count=%d, want %d", name, len(got), len(want))
+		}
+		for i := range want {
+			if !reflect.DeepEqual(got[i], want[i]) {
+				t.Errorf("%s[%d]=%#v, want %#v", name, i, got[i], want[i])
+			}
+		}
+	}
+}
+
+func TestResultDataAndChartRoundTrip(t *testing.T) {
+	for _, input := range []string{
+		`{"text":"plain"}`, `{"data":null}`, `{"chart":null}`,
+		`{"data":false}`, `{"chart":0}`, `{"data":[]}`, `{"chart":{}}`,
+		`{"chart":{"value":9007199254740993}}`,
+	} {
+		var result Result
+		if err := json.Unmarshal([]byte(input), &result); err != nil {
+			t.Fatal(err)
+		}
+		got, err := json.Marshal(result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != input {
+			t.Errorf("round trip of %s gave %s", input, got)
+		}
 	}
 }
 
