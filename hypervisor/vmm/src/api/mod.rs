@@ -32,6 +32,7 @@ pub use self::http::start_http_fd_thread;
 pub use self::http::start_http_path_thread;
 use core::fmt;
 use std::fmt::Display;
+pub use vm_migration::SnapshotCaptureStrategy;
 
 pub mod http;
 pub mod service;

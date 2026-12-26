@@ -8831,6 +8831,7 @@ mod vmm_instance {
 
         let snapshot_config = SnapshotConfig {
             destination_url: format!("file://{snapshot_dir}"),
+            capture_strategy: None,
             ..Default::default()
         };
         assert!(vmm.send_request(ApiRequest::VmSnapshot(Arc::new(snapshot_config))));

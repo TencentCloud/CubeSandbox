@@ -226,6 +226,7 @@ export default withMermaid(defineConfig({
                 { text: 'Sandbox QoS', link: '/guide/qos' },
                 { text: 'Sandbox Memory Optimization & Reclaim', link: '/guide/memory-reclaim' },
                 { text: 'Snapshot, Rollback & Clone', link: '/guide/snapshot-rollback-clone' },
+                { text: 'Pause Memory Content Rebase (P6b)', link: '/guide/pause-content-rebase' },
                 {
                   text: 'Cross-Node Migration',
                   collapsed: true,
@@ -490,6 +491,7 @@ export default withMermaid(defineConfig({
                 { text: '沙箱 QoS', link: '/zh/guide/qos' },
                 { text: '沙箱内存节省与回收', link: '/zh/guide/memory-reclaim' },
                 { text: '快照、回滚与克隆', link: '/zh/guide/snapshot-rollback-clone' },
+                { text: '暂停内存 Content-Rebase（P6b）', link: '/zh/guide/pause-content-rebase' },
                 {
                   text: '跨机迁移',
                   collapsed: true,

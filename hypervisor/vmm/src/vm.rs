@@ -2996,6 +2996,7 @@ impl Transportable for Vm {
             let mm_config = SnapshotConfig {
                 destination_url: destination_url.clone(),
                 snapshot_type: config.snapshot_type,
+                capture_strategy: config.capture_strategy,
                 memory_vol_url: config.memory_vol_url.clone(),
                 include_memory: true,
             };

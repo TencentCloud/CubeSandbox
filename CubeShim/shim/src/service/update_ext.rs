@@ -8,8 +8,9 @@ use crate::sandbox::snapshot_mode::SnapshotMode;
 use crate::telemetry::{self, Trace};
 use crate::{common::CResult, errf, infof, sandbox::sb::SandBox};
 use cube_hypervisor::config::RestoreConfig;
-use cube_hypervisor::SnapshotType;
-use serde::{Deserialize, Serialize};
+use cube_hypervisor::{SnapshotCaptureStrategy, SnapshotType};
+use serde::de::IntoDeserializer;
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -113,10 +114,47 @@ struct PauseSnapshotConfig {
     pub memory_vol_url: Option<String>,
 
     /// Same values as cube-runtime `--snapshot-type`: `full`, `sparse-full`,
-    /// `incremental`, `soft-dirty`. Missing / empty / unknown defaults to Full
-    /// so older Cubelets keep the historical full dump.
+    /// `incremental`, `soft-dirty`. Without a strategy, empty / unknown values
+    /// fall back to Full so older Cubelets keep the historical full dump.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_type: Option<String>,
+
+    /// Opt-in for Full snapshots only. Omit this field for the legacy writer.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_capture_strategy",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub capture_strategy: Option<SnapshotCaptureStrategy>,
+}
+
+fn deserialize_capture_strategy<'de, D>(
+    deserializer: D,
+) -> Result<Option<SnapshotCaptureStrategy>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    // Only absence opts out. Require a JSON string, not serde's alternate
+    // externally tagged representation of a unit variant.
+    let value = String::deserialize(deserializer)?;
+    SnapshotCaptureStrategy::deserialize(value.into_deserializer()).map(Some)
+}
+
+impl PauseSnapshotConfig {
+    fn resolved_snapshot_type(&self) -> CResult<SnapshotType> {
+        let raw = self.snapshot_type.as_deref();
+        if self.capture_strategy.is_none() {
+            return Ok(parse_pause_snapshot_type(raw));
+        }
+
+        // Do not let the legacy fallback turn an invalid type into an opt-in.
+        match raw.map(|s| s.trim().parse::<SnapshotType>()) {
+            None | Some(Ok(SnapshotType::Full)) => Ok(SnapshotType::Full),
+            _ => Err(format!(
+                "{ANNO_PAUSE_SNAPSHOT_CONFIG}: capture_strategy requires snapshot_type=full"
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -295,21 +333,27 @@ async fn do_pause_to_snapshot(
                 .into());
             }
 
-            let snapshot_type = parse_pause_snapshot_type(pause_cfg.snapshot_type.as_deref());
+            let snapshot_type = pause_cfg.resolved_snapshot_type()?;
             infof!(
                 log,
-                "pause to snapshot: destination={} memory_vol_url={:?} snapshot_type={}",
+                "pause to snapshot: destination={} memory_vol_url={:?} snapshot_type={} capture_strategy={:?}",
                 destination_path,
                 pause_cfg.memory_vol_url,
-                snapshot_type
+                snapshot_type,
+                pause_cfg.capture_strategy
             );
 
-            sb.pause_vm_to_snapshot(&destination_path, pause_cfg.memory_vol_url, snapshot_type)
-                .await
-                .map_err(|e| {
-                    errf!(log, "pause to snapshot failed: {}", e);
-                    e
-                })?;
+            sb.pause_vm_to_snapshot(
+                &destination_path,
+                pause_cfg.memory_vol_url,
+                snapshot_type,
+                pause_cfg.capture_strategy,
+            )
+            .await
+            .map_err(|e| {
+                errf!(log, "pause to snapshot failed: {}", e);
+                e
+            })?;
 
             infof!(
                 log,
@@ -485,10 +529,73 @@ mod tests {
             Some("file:///dev/cubecow/mem1")
         );
         assert_eq!(cfg.snapshot_type, None);
+        assert_eq!(cfg.capture_strategy, None);
+        assert_eq!(cfg.resolved_snapshot_type().unwrap(), SnapshotType::Full);
+        assert!(serde_json::to_value(&cfg)
+            .unwrap()
+            .get("capture_strategy")
+            .is_none());
+    }
+
+    #[test]
+    fn pause_snapshot_config_accepts_content_rebase_with_full() {
+        let raw = r#"{"destination_url":"/data/snap/pause-1","snapshot_type":"full","capture_strategy":"content-rebase-v1"}"#;
+        let cfg: PauseSnapshotConfig = serde_json::from_str(raw).unwrap();
+        assert_eq!(cfg.resolved_snapshot_type().unwrap(), SnapshotType::Full);
         assert_eq!(
-            parse_pause_snapshot_type(cfg.snapshot_type.as_deref()),
-            SnapshotType::Full
+            cfg.capture_strategy,
+            Some(SnapshotCaptureStrategy::ContentRebaseV1)
         );
+    }
+
+    #[test]
+    fn pause_snapshot_config_preserves_full_default_for_content_rebase() {
+        let raw =
+            r#"{"destination_url":"/data/snap/pause-1","capture_strategy":"content-rebase-v1"}"#;
+        let cfg: PauseSnapshotConfig = serde_json::from_str(raw).unwrap();
+        assert_eq!(cfg.resolved_snapshot_type().unwrap(), SnapshotType::Full);
+    }
+
+    #[test]
+    fn pause_snapshot_config_rejects_invalid_capture_strategy() {
+        for strategy in [
+            r#""content-rebase-v2""#,
+            r#""CONTENT-REBASE-V1""#,
+            r#"" content-rebase-v1""#,
+            r#""""#,
+            "null",
+            "1",
+            "true",
+            "{}",
+            r#"{"content-rebase-v1":null}"#,
+        ] {
+            let raw = format!(
+                r#"{{"destination_url":"/data/snap/pause-1","snapshot_type":"full","capture_strategy":{strategy}}}"#
+            );
+            assert!(
+                serde_json::from_str::<PauseSnapshotConfig>(&raw).is_err(),
+                "accepted {strategy}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pause_to_snapshot_rejects_content_rebase_without_full() {
+        let mut sb = sandbox();
+        let trace = Trace::extract(&HashMap::new(), SANDBOX_ID);
+        for snapshot_type in ["soft-dirty", "incremental", "sparse-full", "weird", ""] {
+            let raw = format!(
+                r#"{{"destination_url":"/data/snap/pause-1","snapshot_type":"{snapshot_type}","capture_strategy":"content-rebase-v1"}}"#
+            );
+            let annos = pause_annotations(&raw);
+            let err = do_pause_to_snapshot(&mut sb, &annos, &Log::default(), &trace)
+                .await
+                .expect_err("invalid type must be rejected before trying to pause");
+            assert!(
+                err.contains("capture_strategy requires snapshot_type=full"),
+                "{err}"
+            );
+        }
     }
 
     #[test]
