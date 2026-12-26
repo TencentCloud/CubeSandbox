@@ -35,6 +35,9 @@ pub const CAP_UPDATE_CHECK_PAUSE_ALLOWED: &str = "update.check_pause_allowed";
 pub const CAP_UPDATE_ROLLBACK_SNAPSHOT: &str = "update.rollback_snapshot";
 /// `PauseToSnapshot`: pause into a Cubelet-provided destination.
 pub const CAP_UPDATE_PAUSE_TO_SNAPSHOT: &str = "update.pause_to_snapshot";
+/// `PauseCapture` / `PauseCommit`: two-phase pause that keeps the VM paused
+/// (and resumable via `SnapshotResume`) until Cubelet commits rootfs/catalog.
+pub const CAP_UPDATE_PAUSE_TWO_PHASE: &str = "update.pause_two_phase";
 /// Failures carry a stable `code: message` prefix.
 pub const CAP_ERRORS_CODED: &str = "errors.coded";
 /// Hotplug one virtiofs volume into a running sandbox.
@@ -77,6 +80,7 @@ pub const STATIC_CAPABILITIES: &[(&str, u32)] = &[
     (CAP_UPDATE_CHECK_PAUSE_ALLOWED, 1),
     (CAP_UPDATE_ROLLBACK_SNAPSHOT, 1),
     (CAP_UPDATE_PAUSE_TO_SNAPSHOT, 1),
+    (CAP_UPDATE_PAUSE_TWO_PHASE, 1),
     (CAP_ERRORS_CODED, 1),
     (CAP_EXT_HOTPLUG_VIRTIOFS, 1),
     (CAP_ROOTFS_RESIZE, 1),
@@ -86,6 +90,8 @@ pub const STATIC_CAPABILITIES: &[(&str, u32)] = &[
 
 pub const ACTION_ROLLBACK_SNAPSHOT: &str = "RollbackSnapshot";
 pub const ACTION_PAUSE_TO_SNAPSHOT: &str = "PauseToSnapshot";
+pub const ACTION_PAUSE_CAPTURE: &str = "PauseCapture";
+pub const ACTION_PAUSE_COMMIT: &str = "PauseCommit";
 pub const ACTION_CHECK_PAUSE_ALLOWED: &str = "CheckPauseAllowed";
 pub const ACTION_SNAPSHOT_CAPTURE: &str = "SnapshotCapture";
 pub const ACTION_SNAPSHOT_RESUME: &str = "SnapshotResume";
@@ -95,6 +101,8 @@ pub const ACTION_SNAPSHOT_RESUME: &str = "SnapshotResume";
 pub const UPDATE_ACTIONS: &[(&str, &str)] = &[
     (ACTION_ROLLBACK_SNAPSHOT, CAP_UPDATE_ROLLBACK_SNAPSHOT),
     (ACTION_PAUSE_TO_SNAPSHOT, CAP_UPDATE_PAUSE_TO_SNAPSHOT),
+    (ACTION_PAUSE_CAPTURE, CAP_UPDATE_PAUSE_TWO_PHASE),
+    (ACTION_PAUSE_COMMIT, CAP_UPDATE_PAUSE_TWO_PHASE),
     (ACTION_CHECK_PAUSE_ALLOWED, CAP_UPDATE_CHECK_PAUSE_ALLOWED),
     (ACTION_SNAPSHOT_CAPTURE, CAP_UPDATE_SNAPSHOT_CAPTURE),
     (ACTION_SNAPSHOT_RESUME, CAP_UPDATE_SNAPSHOT_CAPTURE),

@@ -481,7 +481,7 @@ func TestFinalizePauseCubeletFailureBusyAborts(t *testing.T) {
 	})
 
 	finalizePauseCubeletFailure(context.Background(), "sb-1", "snap-1",
-		`Others("Other: update sandbox failed:sandbox pause forbidding, terminate exec tasks first")`)
+		`Others("Other: update sandbox failed:sandbox pause forbidding, terminate exec tasks first")`, false)
 	require.Equal(t, []string{"sb-1/snap-1"}, aborted)
 	require.Empty(t, failed)
 }
@@ -496,9 +496,26 @@ func TestFinalizePauseCubeletFailureOtherMarksFailed(t *testing.T) {
 		failed = append(failed, sandboxID+"/"+snapshotID)
 	})
 
-	finalizePauseCubeletFailure(context.Background(), "sb-2", "snap-2", "rootfs commit failed")
+	finalizePauseCubeletFailure(context.Background(), "sb-2", "snap-2", "rootfs commit failed", false)
 	require.Empty(t, aborted)
 	require.Equal(t, []string{"sb-2/snap-2"}, failed)
+}
+
+func TestFinalizePauseCubeletFailureRolledBackAborts(t *testing.T) {
+	var aborted, failed []string
+	patches := gomonkey.ApplyFunc(pausesnap.Abort, func(_ context.Context, sandboxID, snapshotID string) {
+		aborted = append(aborted, sandboxID+"/"+snapshotID)
+	})
+	defer patches.Reset()
+	patches.ApplyFunc(pausesnap.MarkFailed, func(_ context.Context, sandboxID, snapshotID, _ string) {
+		failed = append(failed, sandboxID+"/"+snapshotID)
+	})
+
+	finalizePauseCubeletFailure(context.Background(), "sb-3", "snap-3", "failed to create pause rootfs snapshot", true)
+	require.Equal(t, []string{"sb-3/snap-3"}, aborted)
+	require.Empty(t, failed)
+	require.True(t, isPauseRolledBack(map[string][]byte{cubebox.ExtPauseRolledBack: []byte("true")}))
+	require.False(t, isPauseRolledBack(nil))
 }
 
 func TestValidatePauseResumeVolumesEmptyOK(t *testing.T) {

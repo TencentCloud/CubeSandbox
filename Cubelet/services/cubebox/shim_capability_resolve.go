@@ -405,6 +405,17 @@ func shimSupportsCheckPauseAllowed(resolved capability.Resolved) bool {
 	return resolved.Capabilities.Has(capability.CapUpdateCheckPauseAllowed, 1)
 }
 
+// shimSupportsPauseTwoPhase reports whether the shim supports two-phase pause
+// (`PauseCapture` + `PauseCommit` with `SnapshotResume` rollback). When no
+// capability document is loaded (`SourceNone`), Cubelet attempts `PauseCapture`
+// and falls back to `PauseToSnapshot` on an unknown-action reply.
+func shimSupportsPauseTwoPhase(resolved capability.Resolved) bool {
+	if resolved.Source == capability.SourceNone {
+		return true
+	}
+	return resolved.Capabilities.Has(capability.CapUpdatePauseTwoPhase, 1)
+}
+
 // classifyShimError reports how err should be classified. With `errors.coded` the
 // code decides; an unrecognised code falls through to the prose match, so a build
 // that misses a code on one path still gets the retry it triggers.

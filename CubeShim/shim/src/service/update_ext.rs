@@ -320,6 +320,67 @@ async fn do_pause_to_snapshot(
         .await
 }
 
+async fn do_pause_capture(
+    sb: &mut SandBox,
+    annos: &HashMap<String, String>,
+    log: &Log,
+    trace: &Trace,
+) -> CResult<UpdateOutcome> {
+    let raw = annos
+        .get(ANNO_SNAPSHOT_CAPTURE_CONFIG)
+        .ok_or_else(|| format!("missing annotation: {ANNO_SNAPSHOT_CAPTURE_CONFIG}"))?;
+    let config: FrozenSnapshotConfig =
+        serde_json::from_str(raw).map_err(|e| format!("invalid pause capture config: {e}"))?;
+    if config.renew_only {
+        sb.renew_snapshot_frozen(&config.snapshot_id).await?;
+        return Ok(UpdateOutcome::default());
+    }
+    let destination = strip_file_url(&config.destination_url);
+    let snapshot_type = parse_pause_snapshot_type(config.snapshot_type.as_deref());
+    infof!(
+        log,
+        "pause capture (two-phase): snapshot_id={} destination={} memory_vol_url={:?} snapshot_type={}",
+        config.snapshot_id,
+        destination,
+        config.memory_vol_url,
+        snapshot_type
+    );
+    trace
+        .start(telemetry::SPAN_PAUSE_CAPTURE)
+        .run(sb.capture_pause_frozen(
+            &config.snapshot_id,
+            &destination,
+            config.memory_vol_url,
+            snapshot_type,
+        ))
+        .await
+        .map_err(|e| {
+            errf!(log, "pause capture failed: {}", e);
+            e
+        })?;
+    Ok(UpdateOutcome { exit_shim: false })
+}
+
+async fn do_pause_commit(
+    sb: &mut SandBox,
+    annos: &HashMap<String, String>,
+    log: &Log,
+) -> CResult<UpdateOutcome> {
+    let snapshot_id = annos
+        .get(ANNO_SNAPSHOT_ID)
+        .ok_or_else(|| format!("missing annotation: {ANNO_SNAPSHOT_ID}"))?;
+    infof!(log, "pause commit (two-phase): snapshot_id={}", snapshot_id);
+    sb.commit_pause_frozen(snapshot_id).await.map_err(|e| {
+        errf!(log, "pause commit failed: {}", e);
+        e
+    })?;
+    infof!(
+        log,
+        "pause commit: finished; wait for Cubelet Delete to reap shim"
+    );
+    Ok(UpdateOutcome { exit_shim: false })
+}
+
 fn strip_file_url(url: &str) -> String {
     let trimmed = url.trim();
     if let Some(rest) = trimmed.strip_prefix("file://") {
@@ -345,6 +406,8 @@ pub async fn update_route(
     match action {
         capabilities::ACTION_ROLLBACK_SNAPSHOT => do_rollback_snapshot(sb, annos, log, trace).await,
         capabilities::ACTION_PAUSE_TO_SNAPSHOT => do_pause_to_snapshot(sb, annos, log, trace).await,
+        capabilities::ACTION_PAUSE_CAPTURE => do_pause_capture(sb, annos, log, trace).await,
+        capabilities::ACTION_PAUSE_COMMIT => do_pause_commit(sb, annos, log).await,
         capabilities::ACTION_CHECK_PAUSE_ALLOWED => do_check_pause_allowed(sb, log).await,
         capabilities::ACTION_SNAPSHOT_CAPTURE => do_snapshot_capture(sb, annos, trace).await,
         capabilities::ACTION_SNAPSHOT_RESUME => do_snapshot_resume(sb, annos, trace).await,
