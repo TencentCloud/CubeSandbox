@@ -216,6 +216,16 @@ impl Default for VhostMode {
     }
 }
 
+/// Requested VMM policy for a writable layer. The effective mode depends on
+/// the destination device and host capabilities each time it is opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VmmCacheMode {
+    #[default]
+    Buffered,
+    WriteBehind,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct DiskConfig {
     pub path: Option<PathBuf>,
@@ -223,6 +233,10 @@ pub struct DiskConfig {
     pub readonly: bool,
     #[serde(default)]
     pub direct: bool,
+    // A hint from this host's open request. Never export it into a
+    // snapshot or migration config for a different host to interpret.
+    #[serde(default, skip_serializing)]
+    pub vmm_cache_mode: VmmCacheMode,
     #[serde(default)]
     pub iommu: bool,
     #[serde(default = "default_diskconfig_num_queues")]
@@ -261,6 +275,7 @@ impl Default for DiskConfig {
             path: None,
             readonly: false,
             direct: false,
+            vmm_cache_mode: VmmCacheMode::Buffered,
             iommu: false,
             num_queues: default_diskconfig_num_queues(),
             queue_size: default_diskconfig_queue_size(),

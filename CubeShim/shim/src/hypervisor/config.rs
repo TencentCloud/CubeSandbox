@@ -344,6 +344,7 @@ impl VmConfig {
             let disk_conf = DiskConfig {
                 id: Some(format!("{}-{}", utils::DISK_DEVICE_ID_PRE, ds.len())),
                 path: Some(d.path.clone().into()),
+                vmm_cache_mode: d.vmm_cache_mode,
                 rate_limiter_config: d.rate_limiter_config,
                 ..Default::default()
             };
@@ -619,6 +620,7 @@ mod tests {
             source_dir: "/".to_string(),
             fs_type: "ext4".to_string(),
             size: 88,
+            vmm_cache_mode: cube_hypervisor::vm_config::VmmCacheMode::WriteBehind,
             fs_quota: 88,
             rate_limiter_config: None,
             need_resize: false,
@@ -628,6 +630,11 @@ mod tests {
 
         let disks = config.disks.clone().unwrap();
         let disk = disks[disks.len() - 1].clone();
+        assert_eq!(
+            disk.vmm_cache_mode,
+            cube_hypervisor::vm_config::VmmCacheMode::WriteBehind
+        );
+        assert!(!disk.direct);
         assert_eq!(disk.path, Some("ut_test".to_string().into()));
         assert_eq!(
             disk.id,

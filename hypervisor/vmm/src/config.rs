@@ -136,6 +136,8 @@ pub enum ValidationError {
     CpusMaxLowerThanBoot,
     /// Both socket and path specified
     DiskSocketAndPath,
+    /// Strict direct I/O cannot be combined with an optional cache mode.
+    ConflictingDiskCachePolicy,
     /// Using vhost user requires shared memory
     VhostUserRequiresSharedMemory,
     /// No socket provided for vhost_use
@@ -208,6 +210,12 @@ impl fmt::Display for ValidationError {
             KernelMissing => write!(f, "No kernel specified"),
             ConsoleFileMissing => write!(f, "Path missing when using file console mode"),
             CpusMaxLowerThanBoot => write!(f, "Max CPUs lower than boot CPUs"),
+            ConflictingDiskCachePolicy => {
+                write!(
+                    f,
+                    "Strict direct I/O conflicts with a non-default vmm_cache_mode"
+                )
+            }
             DiskSocketAndPath => write!(f, "Disk path and vhost socket both provided"),
             VhostUserRequiresSharedMemory => {
                 write!(
@@ -1062,6 +1070,7 @@ impl DiskConfig {
             path,
             readonly,
             direct,
+            vmm_cache_mode: VmmCacheMode::Buffered,
             iommu,
             num_queues,
             queue_size,
@@ -1074,7 +1083,16 @@ impl DiskConfig {
         })
     }
 
+    fn validate_cache_policy(&self) -> ValidationResult<()> {
+        if self.direct && self.vmm_cache_mode != VmmCacheMode::Buffered {
+            return Err(ValidationError::ConflictingDiskCachePolicy);
+        }
+        Ok(())
+    }
+
     pub fn validate(&self, vm_config: &VmConfig) -> ValidationResult<()> {
+        self.validate_cache_policy()?;
+
         if self.num_queues > vm_config.cpus.boot_vcpus as usize {
             return Err(ValidationError::TooManyQueues);
         }
@@ -2263,18 +2281,23 @@ impl VmConfig {
         }
     }
 
-    pub fn update_disks(&mut self, disk_cfgs: &Vec<DiskConfig>) {
+    pub fn update_disks(&mut self, disk_cfgs: &[DiskConfig]) -> ValidationResult<()> {
+        // Restore keeps the snapshot's strict flag. Reject conflicting requests
+        // before matching disks, even if the snapshot contains no disks.
+        disk_cfgs
+            .iter()
+            .try_for_each(DiskConfig::validate_cache_policy)?;
         if let Some(disks) = &mut self.disks {
-            let mut devices: HashMap<String, PathBuf> = HashMap::default();
+            let mut devices: HashMap<String, (&PathBuf, VmmCacheMode)> = HashMap::default();
             let mut rate_limiter: HashMap<String, RateLimiterConfig> = HashMap::default();
-            for disk_cfg in disk_cfgs.iter() {
+            for disk_cfg in disk_cfgs {
                 if disk_cfg.id.is_none() {
                     continue;
                 }
                 if disk_cfg.path.is_some() {
                     devices.insert(
                         disk_cfg.id.as_ref().unwrap().clone(),
-                        disk_cfg.path.as_ref().unwrap().clone(),
+                        (disk_cfg.path.as_ref().unwrap(), disk_cfg.vmm_cache_mode),
                     );
                 }
                 if disk_cfg.rate_limiter_config.is_some() {
@@ -2287,8 +2310,9 @@ impl VmConfig {
 
             for disk in disks.iter_mut() {
                 if let Some(id) = &disk.id {
-                    if let Some(path) = devices.get(&id.clone()) {
-                        disk.path = Some(PathBuf::from(path));
+                    if let Some(&(path, mode)) = devices.get(id) {
+                        disk.path = Some(path.clone());
+                        disk.vmm_cache_mode = mode;
                     }
                     if let Some(rate_limit) = rate_limiter.get(&id.clone()) {
                         disk.rate_limiter_config = Some(*rate_limit);
@@ -2296,6 +2320,7 @@ impl VmConfig {
                 }
             }
         }
+        Ok(())
     }
 
     pub fn update_nets(&mut self, net_cfgs: &Vec<NetConfig>) {
@@ -2829,6 +2854,137 @@ impl VmConfig {
 mod tests {
     use super::*;
     use net_util::MacAddr;
+
+    #[test]
+    fn disk_cache_request_is_host_local() {
+        for mode in ["writebehind"] {
+            let input = serde_json::json!({"path":"/root","id":"disk-0","vmm_cache_mode":mode});
+            let disk: DiskConfig = serde_json::from_value(input).unwrap();
+            let config = VmConfig {
+                disks: Some(vec![disk]),
+                ..Default::default()
+            };
+            let snapshot = serde_json::to_value(&config).unwrap();
+            assert!(snapshot["disks"][0].get("vmm_cache_mode").is_none());
+            assert_ne!(
+                config.disks.as_ref().unwrap()[0].vmm_cache_mode,
+                VmmCacheMode::Buffered
+            );
+            let decoded: VmConfig = serde_json::from_value(snapshot).unwrap();
+            let root = &decoded.disks.as_ref().unwrap()[0];
+            assert_eq!(root.id.as_deref(), Some("disk-0"));
+            assert_eq!(root.vmm_cache_mode, VmmCacheMode::Buffered);
+        }
+        let strict = DiskConfig {
+            direct: true,
+            ..Default::default()
+        };
+        assert_eq!(serde_json::to_value(strict).unwrap()["direct"], true);
+    }
+
+    #[test]
+    fn disk_cache_policy_validated_after_restore_override() {
+        let old: DiskConfig =
+            serde_json::from_str(r#"{"id":"rootfs","path":"/old.img","direct":true}"#).unwrap();
+        assert_eq!(old.vmm_cache_mode, VmmCacheMode::Buffered);
+        assert!(serde_json::from_str::<DiskConfig>(r#"{"vmm_cache_mode":"unknown"}"#).is_err());
+        let mut config = VmConfig {
+            disks: Some(vec![old]),
+            ..Default::default()
+        };
+        let invalid: DiskConfig = serde_json::from_str(
+            r#"{"id":"rootfs","path":"/new.img","direct":true,"vmm_cache_mode":"writebehind"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            invalid.validate(&config),
+            Err(ValidationError::ConflictingDiskCachePolicy)
+        ));
+        // A valid override can still conflict with a strict snapshot disk.
+        let mut requested = invalid;
+        requested.direct = false;
+        config.update_disks(&[requested]).unwrap();
+        assert!(matches!(
+            config.disks.as_ref().unwrap()[0].validate(&config),
+            Err(ValidationError::ConflictingDiskCachePolicy)
+        ));
+    }
+
+    #[test]
+    fn restore_rejects_conflicting_cache_override_before_merging() {
+        let root = DiskConfig {
+            id: Some("root".into()),
+            path: Some("/old".into()),
+            ..Default::default()
+        };
+        let mut config = VmConfig {
+            disks: Some(vec![root.clone()]),
+            ..Default::default()
+        };
+        let invalid = DiskConfig {
+            direct: true,
+            vmm_cache_mode: VmmCacheMode::WriteBehind,
+            path: Some("/new".into()),
+            ..root.clone()
+        };
+        let mut diskless = VmConfig {
+            disks: None,
+            ..Default::default()
+        };
+        assert!(matches!(
+            diskless.update_disks(std::slice::from_ref(&invalid)),
+            Err(ValidationError::ConflictingDiskCachePolicy)
+        ));
+        assert!(matches!(
+            config.update_disks(&[invalid]),
+            Err(ValidationError::ConflictingDiskCachePolicy)
+        ));
+        assert_eq!(config.disks.unwrap(), vec![root]);
+    }
+
+    #[test]
+    fn restore_disk_uses_destination_writeback_policy_by_id() {
+        let root = DiskConfig {
+            id: Some("root".into()),
+            path: Some("/old.img".into()),
+            ..Default::default()
+        };
+        let data = DiskConfig {
+            id: Some("data".into()),
+            direct: true,
+            ..Default::default()
+        };
+        let mut config = VmConfig {
+            disks: Some(vec![root.clone(), data]),
+            ..Default::default()
+        };
+        let replacement = DiskConfig {
+            path: Some("/new.img".into()),
+            vmm_cache_mode: VmmCacheMode::WriteBehind,
+            ..root.clone()
+        };
+        config.update_disks(&[replacement]).unwrap();
+        let disks = config.disks.as_ref().unwrap();
+        assert_eq!(disks[0].vmm_cache_mode, VmmCacheMode::WriteBehind);
+        assert_eq!(disks[0].path, Some("/new.img".into()));
+        assert_eq!(disks[1].vmm_cache_mode, VmmCacheMode::Buffered);
+        assert!(disks[1].direct);
+        config
+            .update_disks(&[DiskConfig {
+                id: Some("root".into()),
+                ..Default::default()
+            }])
+            .unwrap();
+        assert_eq!(
+            config.disks.as_ref().unwrap()[0].vmm_cache_mode,
+            VmmCacheMode::WriteBehind
+        );
+        config.update_disks(&[root]).unwrap();
+        assert_eq!(
+            config.disks.as_ref().unwrap()[0].vmm_cache_mode,
+            VmmCacheMode::Buffered
+        );
+    }
 
     fn fs_with_pool(id: &str, thread_pool_size: usize) -> FsConfig {
         FsConfig {

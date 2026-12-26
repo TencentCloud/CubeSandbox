@@ -62,6 +62,22 @@ with Sandbox.create(template=TEMPLATE_ID) as sb:
 
 快照的生命周期独立于沙箱：源沙箱被 `kill()` 之后，快照仍然可用。不再需要时，调用 `Sandbox.delete_snapshot(snapshot_id_or_name)` 手动清理。它既接受快照 ID，也接受创建快照时指定的名称，删除成功返回 `True`、快照不存在返回 `False`。SDK 只匹配快照、不会匹配模板：名称没有对应快照时返回 `False`，即使存在同名模板别名，模板也不会被删除；名称匹配多个快照时返回 HTTP 409 且不删除任何对象，请改用 `snap-` ID。该行为要求 CubeAPI 支持 `snapshot_only`，旧版服务端会忽略该参数，名称没有对应快照时仍会路由到同名模板。
 
+### XFS 根文件系统可写层的异步回写
+
+大块顺序写后立即创建快照时，宿主机排空脏页可能延长虚机暂停时间。可在工作节点的 Cubelet 配置中显式开启提前回写。
+
+```toml
+[plugins."io.cubelet.internal.v1.storage".vmm_writable_layer_cache]
+xfs = "writebehind"
+```
+
+默认的 `buffered` 和 `writebehind` 都保留宿主页缓存。`writebehind` 根据已完成的写请求跟踪连续区间，异步提示内核提前回写较早写入的部分。每块符合条件的盘最多有一个在途提示。交错写入可能减少覆盖范围，反复覆盖也可能增加设备写入量。提示不限制脏页总量，不提供额外持久化保证。Guest 刷盘和快照同步语义保持不变。
+
+- **适用范围**　仅限 XFS 后端根文件系统的私有可写层，要求普通 RAW 文件和单个异步队列。数据盘、只读层和 JFS 不参与。该配置独立于 cubestord 的 `local-cache-policy`。
+- **运行依赖**　需要内核支持 io_uring、`IORING_REGISTER_PROBE`（上游 Linux 5.6 起，发行版可能回移）和 `IORING_OP_SYNC_FILE_RANGE`。请检查 `kernel.io_uring_disabled` 和 seccomp 限制。每块启用的盘额外创建一个深度为 1 的 ring 并注册文件。高密度部署请核对文件描述符和内存额度，包括适用内核上的 `RLIMIT_MEMLOCK`。
+- **确认生效**　在 VMM 日志中按 `disk_id` 查找 `requested=writebehind effective=writebehind`。同步 RAW、多队列、提示 ring 初始化失败或提示永久出错时，普通缓冲 I/O 继续运行。告警中的 `effective=buffered` 和 `reason` 说明回退结果和原因。普通队列的创建和读写错误仍按原路径处理。 已选根盘遇到重复卷标识或路径时，Cubelet 记录 `aliased_root_volume`。回滚命中多个磁盘或显式卷名冲突时，分别记录 `multiple_root_matches` 或 `root_volume_mismatch`。这些情况均跳过可选策略。
+- **升级与关闭**　Cubelet 仅在模板绑定的 Shim 声明 `disk.cache.writebehind` 时下发请求。缺少声明时保留原有行为，日志包含 `reason=shim_capability_missing`。创建、克隆、恢复和回滚时按目标节点当前配置选取策略，VMM 文件快照不保存该偏好。移除 `xfs` 或设为 `"buffered"` 后重启 Cubelet。已有磁盘下次打开时生效。降级到不支持此表的 Cubelet 前先移除该表。
+
 ### 快照有效期
 
 临时检查点、实验快照和短期恢复备份建议设置有效期，让系统在不再需要时自动清理。

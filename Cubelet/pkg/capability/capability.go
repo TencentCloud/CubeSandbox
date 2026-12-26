@@ -46,6 +46,8 @@ const (
 	// CapRootfsResize means the shim supports explicit per-disk create-time online
 	// rootfs resize (`need_resize`) on both snapshot restore and cold boot.
 	CapRootfsResize = "rootfs.resize"
+	// CapDiskCacheWriteBehind permits optional writeback hints for RAW roots.
+	CapDiskCacheWriteBehind = "disk.cache.writebehind"
 )
 
 // ── guest-agent capabilities (`guest.*`) ────────────────────────────────────

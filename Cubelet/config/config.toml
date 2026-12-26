@@ -171,6 +171,12 @@ dynamic_config_path = "/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.
     file = "/data/log/cubecow/cubecow.log"
     rotation = "daily"
 
+    # VMM cache mode for the writable layer of the root filesystem only.
+    # Uncomment the table header and the desired backend setting together.
+    # [plugins."io.cubelet.internal.v1.storage".vmm_writable_layer_cache]
+    # "writebehind" requests asynchronous writeback of completed RAW ranges.
+    # xfs = "writebehind"
+
     [plugins."io.cubelet.internal.v1.storage".cow.jfs]
     # backend=jfs: the reflink Store on a JuiceFS mount (cube-sandbox-jfs.service).
     # Every node shares <mount_path>/{objects,snapshots,pause-snapshots}.

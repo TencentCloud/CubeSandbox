@@ -15,6 +15,7 @@ import (
 	jsoniter "github.com/json-iterator/go"
 	"github.com/opencontainers/runtime-spec/specs-go"
 	cubeconfig "github.com/tencentcloud/CubeSandbox/Cubelet/internal/cube/config"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/capability"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/disk"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/virtiofs"
@@ -126,16 +127,73 @@ func (l *local) genVirtFsAnnotationOpt(ctx context.Context,
 func (l *local) genStorageMediumDefaultAnnotationOpt(ctx context.Context,
 	opts *workflow.CreateContext,
 	sandBox *cubeboxstore.CubeBox) ([]oci.SpecOpts, error) {
+	return storageMediumAnnotations(ctx, opts, sandBox, storage.WritableLayerCacheFor)
+}
+
+// Creation and rollback both have the saved mounts and the pinned shim.
+// Match prepareWritableRootfs: only the first "/" per container is the
+// writable layer. A disk shared with another mount is never eligible.
+func rootCacheMode(ctx context.Context, cb *cubeboxstore.CubeBox, ctrs map[string]*cubeboxstore.Container, name string, mode disk.VMMCacheMode) disk.VMMCacheMode {
+	if name == "" {
+		return disk.CacheBuffered
+	}
+	root := false
+	for _, c := range ctrs {
+		if c == nil {
+			continue
+		}
+		seenRoot := false
+		for _, m := range c.Config.GetVolumeMounts() {
+			isRoot := m.GetContainerPath() == "/"
+			if m.GetName() == name {
+				if root || !isRoot || seenRoot || m.GetReadonly() || c.Config.GetSecurityContext().GetReadonlyRootfs() {
+					return disk.CacheBuffered
+				}
+				root = true
+			}
+			seenRoot = seenRoot || isRoot
+		}
+	}
+	if !root {
+		return disk.CacheBuffered
+	}
+	caps := resolveShimCapabilitiesFor(ctx, cb)
+	required := capability.CapDiskCacheWriteBehind
+	if !caps.Capabilities.Has(required, capability.LevelInitial) {
+		log.G(ctx).Warnf("volume=%s configured=%s requested=buffered reason=shim_capability_missing shim=%q", name, mode, caps.Version)
+		return disk.CacheBuffered
+	}
+	return mode
+}
+
+func storageMediumAnnotations(ctx context.Context, opts *workflow.CreateContext,
+	sandBox *cubeboxstore.CubeBox, lookup func(string) disk.VMMCacheMode) ([]oci.SpecOpts, error) {
 	var tmpSpecs []oci.SpecOpts
 	var annotationInfo []disk.CubeDiskConfig
 	limit, err := opts.GetQos(constants.MasterAnnotationsBlkQos)
 	if err != nil {
 		return tmpSpecs, err
 	}
+	ctrs := sandBox.AllContainers()
 	if opts.StorageInfo != nil {
 		tmpInfo, ok := opts.StorageInfo.(*storage.StorageInfo)
 		if ok && len(tmpInfo.Volumes) > 0 {
+			mode := lookup(tmpInfo.Backend)
 			for _, v := range tmpInfo.Volumes {
+				cache := disk.CacheBuffered
+				// VolumeName is the CoW object's identity, absent on file pools.
+				if mode != disk.CacheBuffered && v.VolumeName != "" && v.FilePath != "" {
+					cache = rootCacheMode(ctx, sandBox, ctrs, v.Name, mode)
+				}
+				if cache != disk.CacheBuffered {
+					for _, other := range tmpInfo.Volumes {
+						if other != v && (other.VolumeName == v.VolumeName || other.FilePath == v.FilePath) {
+							log.G(ctx).Warnf("volume=%s configured=%s requested=buffered reason=aliased_root_volume", v.Name, mode)
+							cache = disk.CacheBuffered
+							break
+						}
+					}
+				}
 				annotationInfo = append(annotationInfo, disk.CubeDiskConfig{
 					HostPath:         v.FilePath,
 					Type:             v.Type,
@@ -144,12 +202,13 @@ func (l *local) genStorageMediumDefaultAnnotationOpt(ctx context.Context,
 					FSQuota:          v.FSQuota,
 					RateLimiter:      limit,
 					VolumeSourceName: v.Name,
+					VMMCacheMode:     cache,
 					NeedResize:       v.NeedResize,
 				})
 			}
 		}
 	}
-	for key := range sandBox.AllContainers() {
+	for key := range ctrs {
 		ci, err := sandBox.Get(key)
 		if err != nil {
 			log.G(ctx).Errorf("get container fail:%+v", err)
