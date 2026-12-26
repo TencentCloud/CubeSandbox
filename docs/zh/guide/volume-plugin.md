@@ -646,6 +646,24 @@ sudo $P --op destroy --volume-id test-vol \
 
 ### 第 4 步：注册到集群并端到端验证
 
+使用 Helm 部署时，将示例二进制文件加入自定义 CubeMaster 镜像，并在每个计算节点的
+`hostPaths.dataCubeShared` 下放置节点侧二进制文件。Cubelet 镜像须支持
+`CUBE_EXTRA_VOLUME_PLUGINS`。升级 release 时应用以下配置。
+[Chart 参数和 RPC 示例](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/kubernetes/chart/README.md#third-party-volume-plugins)
+
+```yaml
+volumePlugins:
+  extra:
+    - name: demo
+      type: binary
+      master:
+        binaryPath: /opt/cube-plugins/cube-volume-demo
+      node:
+        binaryPath: /data/cube-shared/plugins/cube-volume-demo
+```
+
+独立部署时，直接配置两个组件。
+
 在 **CubeMaster** 的 `conf.yaml` 中追加（保留原有默认插件在首位）：
 
 ```yaml
@@ -665,7 +683,7 @@ volume_plugins:
   binary_path = "/opt/cube-plugins/cube-volume-demo"
 ```
 
-重启 CubeMaster 与 Cubelet 后，使用 Python SDK 进行端到端验证：
+CubeMaster 与 Cubelet 加载新配置后，使用 Python SDK 进行端到端验证：
 
 ```python
 from cubesandbox import Sandbox, Volume

@@ -132,6 +132,15 @@ The script archives whichever path exists on that ref so a default
 This guarantees the images match the release tag even when the current worktree
 is ahead of it.
 
+### Third-party volume plugin registration
+
+The Helm chart's `volumePlugins.extra` setting requires a Cubelet image built
+with the `CUBE_EXTRA_VOLUME_PLUGINS` hook in `component-entrypoint.sh`. Cubelet
+stages its packaged configuration at startup, then appends the configured
+drivers. Build a custom master image if the controller runs as a binary. An
+RPC controller can run as a separate service with the standard master image.
+[Chart configuration and examples](../chart/README.md#third-party-volume-plugins)
+
 ### COS volume plugin (image vs Secret)
 
 | Content | Delivery |

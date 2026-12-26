@@ -102,6 +102,16 @@
                   name: {{ .Values.volumeJuicefs.metaPasswordSecretName | quote }}
                   key: meta-password
             {{- end }}
+            {{- with .Values.volumePlugins.extra }}
+            {{- $entries := list }}
+            {{- range . }}
+            {{- $pathField := ternary "socketPath" "binaryPath" (eq .type "rpc") }}
+            {{- $entries = append $entries (printf "%s|%s|%s" .name .type (index .node $pathField)) }}
+            {{- end }}
+            - name: CUBE_EXTRA_VOLUME_PLUGINS
+              {{- /* Escape literal dollar signs for Kubernetes env substitution. */}}
+              value: {{ join ";" $entries | replace "$" "$$" | quote }}
+            {{- end }}
             {{- with (include "cube.observability.tracesEnv" (dict "root" . "env" .Values.cubeNode.env "collector" "node")) }}
             {{- . | nindent 12 }}
             {{- end }}

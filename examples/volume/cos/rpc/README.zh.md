@@ -116,6 +116,12 @@ sudo systemctl enable --now cube-volume-cos-rpc
 
 ## 4. 配置 CubeMaster 与 Cubelet
 
+使用 Helm 部署时，在 `volumePlugins.extra` 中添加名为 `cos-rpc`、类型为 `rpc` 的插件。
+`master.socketPath` 指向控制端 Service，`node.socketPath` 指向共享主机挂载目录下的节点端 socket。
+[Chart 参数和部署要求](../../../../deploy/kubernetes/chart/README.md#third-party-volume-plugins)
+
+独立部署时，直接配置两个组件。
+
 **CubeMaster** `conf.yaml`：
 
 ```yaml

@@ -127,3 +127,12 @@ volume_plugins:
     type: rpc
     socket_path: {{ include "cube.volumeJuicefsControllerEndpoint" . | quote }}
   {{- end }}
+  {{- range .Values.volumePlugins.extra }}
+  - name: {{ .name | quote }}
+    type: {{ .type | quote }}
+    {{- if eq .type "rpc" }}
+    socket_path: {{ .master.socketPath | quote }}
+    {{- else }}
+    binary_path: {{ .master.binaryPath | quote }}
+    {{- end }}
+  {{- end }}

@@ -1642,6 +1642,17 @@ hostPaths:
   # remain on a filesystem that is not torn down with the Pod overlay.
   runVc: /data/cubelet/run/vc
 
+# Register externally deployed drivers on CubeMaster and Cubelet. The packaged
+# drivers are registered first. Names s3, cos and juicefs are reserved.
+volumePlugins:
+  extra: []
+  # - name: myfs
+  #   type: rpc             # rpc uses socketPath; binary uses binaryPath
+  #   master:
+  #     socketPath: myfs-controller.myfs.svc:9200
+  #   node:
+  #     socketPath: /data/cube-shared/run/myfs/node.sock
+
 # COS volume plugin credentials (volume-cos.conf). Plugin binaries ship in
 # cube-master / cubelet images; this Secret mounts the conf next to them.
 # Leave enabled=false to install a cluster without COS volume support.
