@@ -21,6 +21,7 @@ import (
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/internal/tomlext"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/disk"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/cubecow"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/cubes"
 	volpkg "github.com/tencentcloud/CubeSandbox/Cubelet/plugins/volume"
@@ -93,8 +94,9 @@ type Config struct {
 	FreeInodesThreshold int32            `toml:"free_inodes_threshold"`
 	ReconcileInterval   tomlext.Duration `toml:"reconcile_interval"`
 
-	StorageBackend string          `toml:"storage_backend"`
-	Cow            CowInlineConfig `toml:"cow"`
+	StorageBackend        string                       `toml:"storage_backend"`
+	VMMWritableLayerCache map[string]disk.VMMCacheMode `toml:"vmm_writable_layer_cache"`
+	Cow                   CowInlineConfig              `toml:"cow"`
 
 	// CmdTimeout overrides the per-command timeout for utils.ExecV
 	// invocations in shell.go (cp / truncate / e2fsck / resize2fs /
@@ -204,6 +206,52 @@ type CowInlineConfig struct {
 	// LegacyS3 only detects a stale `[cow.s3]` block left by a pre-v1.0.0
 	// config so startup can reject the removed backend explicitly.
 	LegacyS3 LegacyCowS3Config `toml:"s3"`
+}
+
+// Parse once during plugin initialization. VMM policy is independent of the
+// storage engine's configuration and is never included in its init payload.
+func (c *Config) validateWritableLayerCache() error {
+	for backend, value := range c.VMMWritableLayerCache {
+		var allowed disk.VMMCacheMode
+		switch backend {
+		case cow.BackendXFS:
+			allowed = disk.CacheWriteBehind
+		case cow.BackendCubestor:
+			allowed = disk.CacheDirect
+		default:
+			return fmt.Errorf("vmm_writable_layer_cache: unsupported backend %q", backend)
+		}
+		mode := disk.VMMCacheMode(strings.ToLower(strings.TrimSpace(string(value))))
+		switch mode {
+		case "buffered":
+			mode = disk.CacheBuffered
+		case allowed:
+		default:
+			return fmt.Errorf("vmm_writable_layer_cache.%s: expected buffered or %s, got %q", backend, allowed, value)
+		}
+		c.VMMWritableLayerCache[backend] = mode
+	}
+	return nil
+}
+
+// WritableLayerCacheFor returns the node policy for a resolved storage backend.
+func WritableLayerCacheFor(backend string) disk.VMMCacheMode {
+	if !localStorage.useCowStorage() {
+		return disk.CacheBuffered
+	}
+	cfg := localStorage.config
+	if len(cfg.VMMWritableLayerCache) == 0 {
+		return disk.CacheBuffered
+	}
+	// Same routing as the CoW store, including the default XFS backend.
+	backend, err := cow.NormalizeBackend(backend)
+	if err != nil {
+		return disk.CacheBuffered
+	}
+	if backend == cow.BackendCubestor && !cfg.Cow.Cubestor.Enable {
+		return disk.CacheBuffered
+	}
+	return cfg.VMMWritableLayerCache[backend]
 }
 
 // LegacyCowS3Config detects the removed CubeS3lvol opt-in.
@@ -404,6 +452,9 @@ func init() {
 		InitFn: func(ic *plugin.InitContext) (interface{}, error) {
 
 			localStorage.config = ic.Config.(*Config)
+			if err := localStorage.config.validateWritableLayerCache(); err != nil {
+				return nil, err
+			}
 			if localStorage.config.RootPath == "" {
 				localStorage.config.RootPath = ic.Properties[plugins.PropertyStateDir]
 			}

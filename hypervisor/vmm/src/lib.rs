@@ -798,7 +798,9 @@ impl Vmm {
         let vm_config = Arc::new(Mutex::new({
             let mut vm_config = recv_vm_config(source_url).map_err(VmError::Restore)?;
             if let Some(disks) = &restore_cfg.disks {
-                vm_config.update_disks(disks);
+                vm_config
+                    .update_disks(disks)
+                    .map_err(VmError::ConfigValidation)?;
             }
             if let Some(nets) = &restore_cfg.net {
                 vm_config.update_nets(nets);

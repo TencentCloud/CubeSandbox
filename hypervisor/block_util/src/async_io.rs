@@ -127,7 +127,19 @@ pub enum AsyncIoError {
 
 pub type AsyncIoResult<T> = std::result::Result<T, AsyncIoError>;
 
+// Cache the open mode when building the queue, before entering the
+// sandboxed block worker. Its seccomp filter does not permit fcntl.
+pub(crate) fn direct_io(fd: libc::c_int) -> bool {
+    // SAFETY: F_GETFL takes no pointer and only reads descriptor flags.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    flags >= 0 && flags & libc::O_DIRECT != 0
+}
+
 pub trait AsyncIo: Send {
+    fn requires_aligned_segments(&self) -> bool {
+        false
+    }
+
     fn notifier(&self) -> &EventFd;
     fn read_vectored(
         &mut self,
