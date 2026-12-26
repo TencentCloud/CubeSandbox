@@ -47,11 +47,8 @@ const (
 	cubestorErrVolumeBusy          = "VOLUME_BUSY"
 	cubestorErrVolumeMapped        = "VOLUME_MAPPED"
 	cubestorErrVolumeAlreadySynced = "VOLUME_ALREADY_SYNCED"
-	cubestorErrVolumeCorrupt       = "VOLUME_CORRUPT"
 	cubestorErrDeviceNotAttached   = "DEVICE_NOT_ATTACHED"
 	cubestorErrBusy                = "BUSY"
-	cubestorErrUnsupported         = "UNSUPPORTED"
-	cubestorErrIOError             = "IO_ERROR"
 )
 
 var (
@@ -70,9 +67,6 @@ var (
 	// image right now because an export still holds its overlay lock. It is not
 	// a failure: the publisher retries while remote_status stays in progress.
 	errCubestorPublishBusy = errors.New("cubestor object is busy")
-	// errCubestorInfoIncomplete marks `info` output whose header fields are not
-	// yet populated (missing or zero virtual_size) during concurrent import.
-	errCubestorInfoIncomplete = errors.New("incomplete cubestor info")
 )
 
 // cubestorCLIError represents the structured JSON error object written to
@@ -567,13 +561,7 @@ func (s *HybridStore) ImportVolume(ctx context.Context, srcPath, name, volumeTyp
 	}
 	unlock := s.nameLocks.lock(name)
 	defer unlock()
-	importArgs := []string{"import", "--file", srcPath, "--name", name, "--type", volumeType}
-	if s.verifyCRC {
-		importArgs = append(importArgs, "--verify")
-	}
-	if s.configPath == "" {
-		importArgs = append(importArgs, "--dir", s.sharedDir, "--local-dir", s.localDir)
-	}
+	importArgs := s.buildImportArgs(srcPath, name, volumeType)
 	if _, err := s.command(ctx, importArgs...); err != nil {
 		if isCubestorErrorCode(err, cubestorErrVolumeAlreadyExists) {
 			return fmt.Errorf("%w: name=%s kind=%s", ErrCowObjectAlreadyExists, name, cowKindVolume)
@@ -1424,11 +1412,7 @@ func (s *HybridStore) publishVolumeLocked(ctx context.Context, name string) erro
 // isSharedVolumeFull reports whether name already exists as a complete (FULL)
 // image in the shared layer.
 func (s *HybridStore) isSharedVolumeFull(ctx context.Context, name string) (bool, error) {
-	dir := s.sharedDir
-	if s.configPath != "" {
-		dir = ""
-	}
-	info, err := s.infoOverlay(ctx, dir, name)
+	info, err := s.infoOverlay(ctx, s.sharedImageInfoDir(), name)
 	if err != nil {
 		if errors.Is(err, ErrCowObjectMissing) {
 			return false, nil
@@ -1688,7 +1672,7 @@ func parseCubestorInfo(out []byte) (cubestorInfo, error) {
 				return info, fmt.Errorf("invalid virtual_size %q: %w", fields[1], err)
 			}
 			if size == 0 {
-				return info, fmt.Errorf("%w: zero virtual_size", errCubestorInfoIncomplete)
+				return info, errors.New("incomplete cubestor info: zero virtual_size")
 			}
 			info.virtualSize = size
 			hasSize = true
@@ -1705,7 +1689,7 @@ func parseCubestorInfo(out []byte) (cubestorInfo, error) {
 		}
 	}
 	if !hasSize {
-		return info, fmt.Errorf("%w: virtual_size missing from cubestorcli info output", errCubestorInfoIncomplete)
+		return info, errors.New("incomplete cubestor info: virtual_size missing from cubestorcli info output")
 	}
 	return info, nil
 }

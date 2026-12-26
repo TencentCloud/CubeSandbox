@@ -341,7 +341,7 @@ func importObject(ctx context.Context, srcBackend, srcName, srcKind, dstName, vo
 		return 0, fmt.Errorf("object %s is empty", srcName)
 	}
 	err = packageConvertOps.importVolume(ctx, srcPath, dstName, volumeType)
-	if err == nil || (ctx.Err() != nil && !isCubestorImportConflictError(err)) {
+	if err == nil || (ctx.Err() != nil && !errors.Is(err, ErrCowObjectAlreadyExists)) {
 		*imported = append(*imported, dstName)
 	}
 	if err != nil {
