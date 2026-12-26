@@ -37,7 +37,7 @@ Following the same explicit layout discipline as `journal_size` and `DATA_VERIFY
 | offset 132 (`u32`) | `hotpages_size` | Reserved bytes for `hotpages` (4 KiB-aligned, max 16 MiB, 0 = absent). Starts immediately at `local_header_begin + 4096 + journal_size` |
 | `global_flags` (offset 40) | `0x8` `CUBESTOR_G_F_HOTPAGES` | Per-volume preload enable switch; allowed only when `hotpages_size > 0` and `CUBESTOR_COMPAT_HOTPAGES` is set |
 
-`overlay_pair_mismatch` enforces identical `hotpages_size` and `CUBESTOR_COMPAT_HOTPAGES` between local and shared, while intentionally allowing `CUBESTOR_G_F_HOTPAGES` to differ so operators can enable or disable preloading on the shared baseline without breaking already-prepared local copies on other nodes.
+Overlay pair validation (`open`, `sync`, `resize`, and `reclaim`) enforces identical `hotpages_size` and `CUBESTOR_COMPAT_HOTPAGES` between local and shared, while intentionally allowing `CUBESTOR_G_F_HOTPAGES` to differ so operators can enable or disable preloading on the shared baseline without breaking already-prepared local copies on other nodes.
 
 ### Flat Entry Table (`HotpageEntry`)
 

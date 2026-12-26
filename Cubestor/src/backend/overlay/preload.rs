@@ -276,6 +276,18 @@ impl PreloadJob {
     }
 
     fn finish_if_terminal(&self, target_state: PreloadState, err: Option<String>) {
+        if self
+            .state
+            .compare_exchange(
+                PreloadState::Running as u8,
+                target_state as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
         if let Some(msg) = err {
             let mut slot = lock_unpoison(&self.error);
             if slot.is_none() {
@@ -284,12 +296,6 @@ impl PreloadJob {
         }
         let elapsed = self.started.elapsed().as_millis() as u64;
         self.finished_ms.store(elapsed, Ordering::Release);
-        let _ = self.state.compare_exchange(
-            PreloadState::Running as u8,
-            target_state as u8,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
         // Release any temporary owned session before notifying waiters so the
         // file lock is already released when `wait()` returns.
         let session = lock_unpoison(&self.owned_session).take();
@@ -377,7 +383,12 @@ impl PreloadPool {
         }
         if let Some(existing) = guard.jobs.get(&export) {
             if !PreloadState::from_u8(existing.state.load(Ordering::Acquire)).is_terminal() {
-                drop(owned_session);
+                if let Some(sess) = owned_session {
+                    let mut slot = lock_unpoison(&existing.owned_session);
+                    if slot.is_none() {
+                        *slot = Some(sess);
+                    }
+                }
                 return Ok(Arc::clone(existing));
             }
         }
@@ -416,7 +427,11 @@ impl PreloadPool {
     pub fn cancel(&self, export: &str) -> bool {
         let job = {
             let mut guard = lock_unpoison(&self.shared.inner);
-            let job = guard.jobs.get(export).cloned();
+            let job = guard
+                .jobs
+                .get(export)
+                .filter(|j| !PreloadState::from_u8(j.state.load(Ordering::Acquire)).is_terminal())
+                .cloned();
             if let Some(ref j) = job {
                 j.cancel.store(true, Ordering::Release);
                 guard.active.retain(|a| !Arc::ptr_eq(a, j));
@@ -443,7 +458,12 @@ impl PreloadPool {
         let jobs: Vec<Arc<PreloadJob>> = {
             let mut guard = lock_unpoison(&self.shared.inner);
             guard.active.clear();
-            let list: Vec<Arc<PreloadJob>> = guard.jobs.values().cloned().collect();
+            let list: Vec<Arc<PreloadJob>> = guard
+                .jobs
+                .values()
+                .filter(|j| !PreloadState::from_u8(j.state.load(Ordering::Acquire)).is_terminal())
+                .cloned()
+                .collect();
             for j in &list {
                 j.cancel.store(true, Ordering::Release);
             }

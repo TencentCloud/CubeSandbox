@@ -37,7 +37,7 @@
 | 偏移 132（`u32`） | `hotpages_size` | `hotpages` 区域预留字节数（4 KiB 倍数，最大 16 MiB，0 表示无）；起点固定为 `local_header_begin + 4096 + journal_size` |
 | `global_flags`（偏移 40） | `0x8` `CUBESTOR_G_F_HOTPAGES` | 卷级预读使能开关；仅在 `hotpages_size > 0` 且置有 `CUBESTOR_COMPAT_HOTPAGES` 时允许置位 |
 
-双端一致性校验（`overlay_pair_mismatch`）强制校验 `hotpages_size` 和 `CUBESTOR_COMPAT_HOTPAGES` 一致，但不强制要求两端 `CUBESTOR_G_F_HOTPAGES` 相同，以支持对共享基线独立启停预读而不影响已 `prepare` 的旧节点。
+双端一致性校验（`open`、`sync`、`resize`、`reclaim`）强制校验 `hotpages_size` 和 `CUBESTOR_COMPAT_HOTPAGES` 一致，但不强制要求两端 `CUBESTOR_G_F_HOTPAGES` 相同，以支持对共享基线独立启停预读而不影响已 `prepare` 的旧节点。
 
 ### 平铺条目格式（`HotpageEntry`）
 

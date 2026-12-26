@@ -1704,6 +1704,8 @@ fn resize_overlay_image(
         || shared_info.chunk_count != local_info.chunk_count
         || shared_info.chunk_meta_offset != local_info.chunk_meta_offset
         || shared_info.chunk_meta_bytes != local_info.chunk_meta_bytes
+        || shared_info.hotpages_size != local_info.hotpages_size
+        || shared_info.compat_features != local_info.compat_features
     {
         return Err(
             Error::eio(format!("{name}: local and shared layouts differ"))
@@ -3315,6 +3317,10 @@ fn check_sync_metadata(
             "journal_enabled",
             (local_info.global_flags & CUBESTOR_G_F_JOURNAL)
                 == (shared_info.global_flags & CUBESTOR_G_F_JOURNAL),
+        ),
+        (
+            "hotpages_size",
+            local_info.hotpages_size == shared_info.hotpages_size,
         ),
         (
             "header_size",
@@ -13064,6 +13070,7 @@ fn cmd_hotpages_preload(args: &[String]) {
     let mut control: Option<&str> = None;
     let mut max_tier: Option<u8> = None;
     let mut wait = false;
+    let mut timeout_secs: u64 = 300;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -13078,6 +13085,18 @@ fn cmd_hotpages_preload(args: &[String]) {
                 }));
             }
             "--wait" => wait = true,
+            "--timeout" => {
+                let raw = need(args, &mut i);
+                timeout_secs = raw
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .unwrap_or_else(|| {
+                        die(format!(
+                            "invalid --timeout '{raw}': expected positive integer seconds"
+                        ))
+                    });
+            }
             other => die(format!("unknown option '{other}'")),
         }
         i += 1;
@@ -13129,6 +13148,7 @@ fn cmd_hotpages_preload(args: &[String]) {
     let mut reply = fetch_control(&ep, &cmd);
     if wait {
         let status_cmd = format!("PRELOAD_STATUS {name}\n");
+        let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
         loop {
             let kv = parse_control_kv(&reply);
             match kv.get("state").map(String::as_str) {
@@ -13141,9 +13161,26 @@ fn cmd_hotpages_preload(args: &[String]) {
                         .unwrap_or_else(|| "preload failed".to_string());
                     die(format!("hotpages preload {name} failed: {msg}"));
                 }
-                _ => {
+                Some("idle") => {
+                    die(format!(
+                        "hotpages preload {name} lost (daemon restarted or job absent)"
+                    ));
+                }
+                Some("running") => {
+                    if std::time::Instant::now() >= deadline {
+                        die_errno(
+                            libc::ETIMEDOUT,
+                            format!("hotpages preload {name} timed out after {timeout_secs}s"),
+                        );
+                    }
                     thread::sleep(Duration::from_millis(25));
                     reply = fetch_control(&ep, &status_cmd);
+                }
+                other => {
+                    die(format!(
+                        "hotpages preload {name} returned unexpected state {:?}",
+                        other
+                    ));
                 }
             }
         }

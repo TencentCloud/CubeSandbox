@@ -35,8 +35,9 @@ use super::format::{
     shared_fallback_active, store_crc32c, unix_time, valid_export_name, volume_image_len,
     CubestorInfo, LocalCachePolicy, CUBESTOR_ABSENT, CUBESTOR_FROM_SHARED,
     CUBESTOR_G_F_DATA_VERIFY, CUBESTOR_G_F_FULL, CUBESTOR_G_F_JOURNAL, CUBESTOR_HEADER_SIZE,
-    CUBESTOR_ID_HASH_LEN, CUBESTOR_LOCAL_FLAG_MASK, CUBESTOR_LOCAL_OFF_ALLOC_LOADED,
-    CUBESTOR_LOCAL_OFF_COPYUP_TIME, CUBESTOR_LOCAL_OFF_DEV_WRITE_TIME, CUBESTOR_LOCAL_OFF_FLAGS,
+    CUBESTOR_ID_HASH_LEN, CUBESTOR_KNOWN_COMPAT_FEATURES, CUBESTOR_LOCAL_FLAG_MASK,
+    CUBESTOR_LOCAL_OFF_ALLOC_LOADED, CUBESTOR_LOCAL_OFF_COPYUP_TIME,
+    CUBESTOR_LOCAL_OFF_DEV_WRITE_TIME, CUBESTOR_LOCAL_OFF_FLAGS,
     CUBESTOR_LOCAL_OFF_META_WRITE_TIME, CUBESTOR_LOCAL_OFF_SYNC_STATE, CUBESTOR_L_F_DELTA,
     CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE,
     CUBESTOR_OFF_FLAGS, CUBESTOR_SYNC_SYNCED, CUBESTOR_SYNC_UNSYNCED, CUBESTOR_UUID_SIZE,
@@ -2279,6 +2280,70 @@ impl Image {
         }
     }
 
+    /// Non-blocking cache lookup for shared metadata used by `preload_chunk`.
+    /// Returns `Ok(Some(word))` on cache hit, or `Ok(None)` together with an
+    /// out-of-lock fetch plan so remote `volume_read` never runs under `inner`.
+    fn shared_meta_try_get_or_plan(
+        &self,
+        chunk: usize,
+        local: u32,
+        kind: u8,
+    ) -> Result<std::result::Result<u32, SharedMetaFetchPlan>> {
+        let Some(shared) = self.shared.as_ref() else {
+            return Ok(Ok(CUBESTOR_ABSENT));
+        };
+        if local >= self.chunk_blocks {
+            return Err(Error::einval("shared metadata index out of range"));
+        }
+        let block = self.block_size as usize;
+        let entries_per_page = block / 4;
+        let total_pages = (self.chunk_blocks as usize).div_ceil(entries_per_page);
+        let pi = (local as usize) / entries_per_page;
+        let slot = (local as usize) % entries_per_page;
+        let key = SharedMetaKey {
+            vol_id: self.vol_id,
+            kind,
+            chunk: chunk as u32,
+            page: pi as u32,
+        };
+        if let Some(val) = self.shared_meta_cache.get_word(key, slot) {
+            return Ok(Ok(val));
+        }
+        let region_begin = self.shared_meta_region_begin(chunk, kind);
+        let max_bytes = self.shared_meta_cache.max_bytes();
+        if max_bytes < block {
+            // Cache disabled: caller will read directly outside the lock.
+            return Ok(Err(SharedMetaFetchPlan::Direct {
+                region_begin,
+                chunk: chunk as u32,
+                kind,
+                shared: Arc::clone(shared),
+            }));
+        }
+        let max_chunk_pages = (SHARED_MAP_CHUNK_BYTES / block)
+            .min(max_bytes / block)
+            .max(1);
+        let first_page = (pi / max_chunk_pages) * max_chunk_pages;
+        let end_page = (first_page + max_chunk_pages).min(total_pages);
+        let start_entry = first_page * entries_per_page;
+        let end_entry = (end_page * entries_per_page).min(self.chunk_blocks as usize);
+        let byte_len = (end_entry - start_entry) * 4;
+        Ok(Err(SharedMetaFetchPlan::CacheBand {
+            vol_id: self.vol_id,
+            kind,
+            chunk: chunk as u32,
+            first_page,
+            end_page,
+            entries_per_page,
+            chunk_blocks: self.chunk_blocks as usize,
+            region_begin,
+            start_entry,
+            byte_len,
+            meta_cache: Arc::clone(&self.shared_meta_cache),
+            shared: Arc::clone(shared),
+        }))
+    }
+
     fn shared_meta_get_u32(&self, chunk: usize, local: u32, kind: u8) -> io::Result<u32> {
         let Some(volume) = self.shared.as_deref() else {
             return Ok(CUBESTOR_ABSENT);
@@ -4117,6 +4182,78 @@ fn directory_available_bytes(path: &str) -> io::Result<u64> {
     Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
 }
 
+enum SharedMetaFetchPlan {
+    CacheBand {
+        vol_id: u64,
+        kind: u8,
+        chunk: u32,
+        first_page: usize,
+        end_page: usize,
+        entries_per_page: usize,
+        chunk_blocks: usize,
+        region_begin: u64,
+        start_entry: usize,
+        byte_len: usize,
+        meta_cache: Arc<SharedMetaCache>,
+        shared: Arc<dyn SharedVolume>,
+    },
+    Direct {
+        region_begin: u64,
+        chunk: u32,
+        kind: u8,
+        shared: Arc<dyn SharedVolume>,
+    },
+}
+
+impl SharedMetaFetchPlan {
+    fn execute_cache_band(self, export_name: &str) -> Result<()> {
+        let SharedMetaFetchPlan::CacheBand {
+            vol_id,
+            kind,
+            chunk,
+            first_page,
+            end_page,
+            entries_per_page,
+            chunk_blocks,
+            region_begin,
+            start_entry,
+            byte_len,
+            meta_cache,
+            shared,
+        } = self
+        else {
+            return Ok(());
+        };
+        let mut raw = vec![0u8; byte_len];
+        volume_read(
+            shared.as_ref(),
+            region_begin + (start_entry as u64) * 4,
+            &mut raw,
+        )
+        .map_err(|e| Error::from_io(&format!("preload read shared meta {export_name}"), e))?;
+        for p in first_page..end_page {
+            let page_start = p * entries_per_page;
+            let n = entries_per_page.min(chunk_blocks.saturating_sub(page_start));
+            let rel = (page_start - start_entry) * 4;
+            let page_raw = if n > 0 { &raw[rel..rel + n * 4] } else { &[] };
+            let page_key = SharedMetaKey {
+                vol_id,
+                kind,
+                chunk,
+                page: p as u32,
+            };
+            if page_raw.iter().all(|&b| b == 0) {
+                meta_cache.insert_zero_page(page_key, entries_per_page);
+            } else {
+                let mut words = vec![0u32; entries_per_page];
+                Image::decode_shared_meta_words(kind, page_raw, &mut words[..n]);
+                meta_cache.insert_page(page_key, words.into_boxed_slice());
+            }
+        }
+        Ok(())
+    }
+}
+
 impl CubestorState {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -4417,6 +4554,15 @@ impl CubestorState {
         export_name: &str,
         readonly: bool,
     ) -> Result<ExportSession> {
+        self.open_session_internal(export_name, readonly, true)
+    }
+
+    fn open_session_internal(
+        self: &Arc<Self>,
+        export_name: &str,
+        readonly: bool,
+        allow_auto_preload: bool,
+    ) -> Result<ExportSession> {
         if !valid_export_name(export_name) {
             return Err(Error::einval("invalid export name"));
         }
@@ -4448,7 +4594,9 @@ impl CubestorState {
             limit_write: self.volume_limits.write.is_enabled(),
             needs_verify,
         };
-        self.maybe_auto_preload(&img);
+        if allow_auto_preload {
+            self.maybe_auto_preload(&img);
+        }
         Ok(session)
     }
 
@@ -4689,6 +4837,9 @@ impl CubestorState {
             )));
         }
         if linfo.journal_size != sinfo.journal_size
+            || linfo.hotpages_size != sinfo.hotpages_size
+            || (linfo.compat_features & CUBESTOR_KNOWN_COMPAT_FEATURES)
+                != (sinfo.compat_features & CUBESTOR_KNOWN_COMPAT_FEATURES)
             || linfo.local_header_begin != sinfo.local_header_begin
             || linfo.chunk_blocks != sinfo.chunk_blocks
             || linfo.chunk_count != sinfo.chunk_count
@@ -5266,7 +5417,7 @@ impl CubestorState {
         let (entry, owned_session) = match existing_entry {
             Some(e) => (e, None),
             None => {
-                let sess = self.open_session(export_name, false)?;
+                let sess = self.open_session_internal(export_name, false, false)?;
                 let e = Arc::clone(&sess.img);
                 (e, Some(sess))
             }
@@ -5360,81 +5511,162 @@ impl CubestorState {
             pages: Vec<(u64, Option<u32>)>,
         }
 
-        let mut skipped = 0u64;
         let mut runs: Vec<PlannedSharedRun> = Vec::new();
-        // Hold `Arc<ImageEntry>` only briefly during planning and DROP it
-        // before blocking remote `volume_read` so `detach` / `cancel` releases
+        // Hold `Arc<ImageEntry>` and `entry.inner` only briefly during planning
+        // and DROP both before ANY blocking remote `volume_read` (both shared
+        // metadata fills and shared data reads) so `detach` / `cancel` releases
         // `local_fd`'s `flock` immediately without waiting for slow remote I/O.
-        let (export_name, shared_arc, blk, chunk_blocks, data_verify, can_copy_local) = {
-            let Some(entry) = entry_weak.upgrade() else {
-                return Ok((0, 0, false));
-            };
-            if entry.is_closing() {
+        let mut direct_meta_cache: HashMap<(u8, u32, u32), u32> = HashMap::new();
+        let (export_name, shared_arc, blk, chunk_blocks, data_verify, can_copy_local, skipped) = loop {
+            if cancel.load(Ordering::Acquire) {
                 return Ok((0, 0, false));
             }
-            let img = read_unpoison(&entry.inner);
-            if img.full || img.shared.is_none() {
-                return Ok((0, u64::from(chunk.block_count), false));
-            }
-            if !no_local_write && img.shared_fallback {
-                return Ok((0, 0, true));
-            }
-            let blk = img.block_size as usize;
-            let blk_u64 = blk as u64;
-            let data_verify = img.data_verify;
-            let can_copy_local = !no_local_write
-                && entry.writable.load(Ordering::Acquire)
-                && img.shared_cache_active();
-            let start = u64::from(chunk.start_block);
-            let end = start
-                .saturating_add(u64::from(chunk.block_count))
-                .min(img.virtual_entries);
-
-            for page in start..end {
-                if img.local_map_get(page)? != CUBESTOR_ABSENT {
-                    skipped += 1;
-                    continue;
-                }
-                let ent = img.shared_map_get(page)?;
-                if !cubestor_is_block(ent) {
-                    skipped += 1;
-                    continue;
-                }
-                let (cidx, _) = img.split_page(page)?;
-                let sblk = cubestor_block(ent);
-                let data_base = chunk_data_begin(
-                    img.chunk_meta_offset,
-                    img.chunk_meta_bytes,
-                    img.chunk_blocks,
-                    img.block_size,
-                    cidx as u32,
-                );
-                let phys_off = data_base + (u64::from(sblk) - 1) * blk_u64;
-                let expected_crc = if data_verify {
-                    Some(img.shared_crc_get(page)?)
-                } else {
-                    None
+            let mut skipped = 0u64;
+            runs.clear();
+            let mut meta_miss: Option<(String, SharedMetaFetchPlan, u32)> = None;
+            let planned = {
+                let Some(entry) = entry_weak.upgrade() else {
+                    return Ok((0, 0, false));
                 };
-                if let Some(last) = runs.last_mut() {
-                    let last_end = last.phys_off + (last.pages.len() as u64) * blk_u64;
-                    if phys_off == last_end && last.pages.len() < MAX_BATCH_PAGES {
-                        last.pages.push((page, expected_crc));
+                if entry.is_closing() {
+                    return Ok((0, 0, false));
+                }
+                let img = read_unpoison(&entry.inner);
+                if img.full || img.shared.is_none() {
+                    return Ok((0, u64::from(chunk.block_count), false));
+                }
+                if !no_local_write && img.shared_fallback {
+                    return Ok((0, 0, true));
+                }
+                let blk = img.block_size as usize;
+                let blk_u64 = blk as u64;
+                let data_verify = img.data_verify;
+                let can_copy_local = !no_local_write
+                    && entry.writable.load(Ordering::Acquire)
+                    && img.shared_cache_active();
+                let start = u64::from(chunk.start_block);
+                let end = start
+                    .saturating_add(u64::from(chunk.block_count))
+                    .min(img.virtual_entries);
+
+                for page in start..end {
+                    if img.local_map_get(page)? != CUBESTOR_ABSENT {
+                        skipped += 1;
                         continue;
                     }
+                    let (cidx, local_idx) = img.split_page(page)?;
+                    let ent = if let Some(&cached) =
+                        direct_meta_cache.get(&(META_KIND_SHARED_MAP, cidx as u32, local_idx))
+                    {
+                        cached
+                    } else {
+                        match img.shared_meta_try_get_or_plan(
+                            cidx,
+                            local_idx,
+                            META_KIND_SHARED_MAP,
+                        )? {
+                            Ok(v) => v,
+                            Err(plan) => {
+                                meta_miss = Some((entry.name.clone(), plan, local_idx));
+                                break;
+                            }
+                        }
+                    };
+                    if !cubestor_is_block(ent) {
+                        skipped += 1;
+                        continue;
+                    }
+                    let expected_crc = if data_verify {
+                        let crc_val = if let Some(&cached) =
+                            direct_meta_cache.get(&(META_KIND_SHARED_CRC, cidx as u32, local_idx))
+                        {
+                            cached
+                        } else {
+                            match img.shared_meta_try_get_or_plan(
+                                cidx,
+                                local_idx,
+                                META_KIND_SHARED_CRC,
+                            )? {
+                                Ok(v) => v,
+                                Err(plan) => {
+                                    meta_miss = Some((entry.name.clone(), plan, local_idx));
+                                    break;
+                                }
+                            }
+                        };
+                        Some(crc_val)
+                    } else {
+                        None
+                    };
+                    let sblk = cubestor_block(ent);
+                    let data_base = chunk_data_begin(
+                        img.chunk_meta_offset,
+                        img.chunk_meta_bytes,
+                        img.chunk_blocks,
+                        img.block_size,
+                        cidx as u32,
+                    );
+                    let phys_off = data_base + (u64::from(sblk) - 1) * blk_u64;
+                    if let Some(last) = runs.last_mut() {
+                        let last_end = last.phys_off + (last.pages.len() as u64) * blk_u64;
+                        if phys_off == last_end && last.pages.len() < MAX_BATCH_PAGES {
+                            last.pages.push((page, expected_crc));
+                            continue;
+                        }
+                    }
+                    runs.push(PlannedSharedRun {
+                        phys_off,
+                        pages: vec![(page, expected_crc)],
+                    });
                 }
-                runs.push(PlannedSharedRun {
-                    phys_off,
-                    pages: vec![(page, expected_crc)],
-                });
+                if meta_miss.is_none() {
+                    Some((
+                        entry.name.clone(),
+                        Arc::clone(img.shared.as_ref().unwrap()),
+                        blk,
+                        img.chunk_blocks.max(1),
+                        data_verify,
+                        can_copy_local,
+                        skipped,
+                    ))
+                } else {
+                    None
+                }
+            };
+            if let Some(done) = planned {
+                break done;
             }
-            (
-                entry.name.clone(),
-                Arc::clone(img.shared.as_ref().unwrap()),
-                blk,
-                img.chunk_blocks.max(1),
-                data_verify,
-                can_copy_local,
-            )
+            if let Some((name, plan, local_idx)) = meta_miss {
+                if cancel.load(Ordering::Acquire) {
+                    return Ok((0, 0, false));
+                }
+                match plan {
+                    SharedMetaFetchPlan::CacheBand { .. } => {
+                        plan.execute_cache_band(&name)?;
+                    }
+                    SharedMetaFetchPlan::Direct {
+                        region_begin,
+                        chunk: c,
+                        kind,
+                        shared,
+                    } => {
+                        // Cache disabled: read the contiguous metadata span for
+                        // the remaining pages in this preload chunk in one I/O.
+                        let mut raw = [0u8; 4];
+                        volume_read(
+                            shared.as_ref(),
+                            region_begin + u64::from(local_idx) * 4,
+                            &mut raw,
+                        )
+                        .map_err(|e| {
+                            Error::from_io(&format!("preload read shared meta {name}"), e)
+                        })?;
+                        let mut word = [0u32; 1];
+                        Image::decode_shared_meta_words(kind, &raw, &mut word);
+                        direct_meta_cache.insert((kind, c, local_idx), word[0]);
+                    }
+                }
+            }
         };
 
         if runs.is_empty() {

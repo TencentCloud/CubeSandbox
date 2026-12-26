@@ -760,7 +760,9 @@ fn detach_cancels_slow_preload_without_blocking_flock_or_delete() {
     });
 
     let sess = state.open_session("slow_vol", false).unwrap();
-    // Wait briefly until at least 1 slow shared read is in flight.
+    // Reset read_calls after open_session so we wait for an actual preload
+    // remote read (metadata or data), not the open-time header read.
+    read_calls.store(0, Ordering::SeqCst);
     let deadline = Instant::now() + Duration::from_secs(2);
     while read_calls.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
@@ -1068,4 +1070,146 @@ fn config_parses_hotpages_preload_keys_and_rejects_on_local() {
         CUBESTOR_G_F_HOTPAGES,
         CUBESTOR_HOTPAGE_F_NO_LOCAL_WRITE,
     );
+}
+
+#[test]
+fn explicit_preload_succeeds_with_auto_preload_enabled_and_cancel_all_preserves_done_state() {
+    let env = TestEnv::new("explicit-with-auto");
+    let local = env.local.to_str().unwrap();
+    let shared = env.shared.to_str().unwrap();
+
+    let raw_src = env.root.join("src.raw");
+    write_pattern_raw_file(&raw_src, 1024);
+    let hp_file = env.root.join("hp.txt");
+    fs::write(&hp_file, "0 262144 0\n").unwrap(); // 64 blocks
+
+    cli_ok(&[
+        "import",
+        "--file",
+        raw_src.to_str().unwrap(),
+        "--shared-dir",
+        shared,
+        "--name",
+        "auto_and_exp",
+        "--hotpages-size",
+        "64K",
+        "--hotpages-file",
+        hp_file.to_str().unwrap(),
+    ]);
+    cli_ok(&[
+        "prepare",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "auto_and_exp",
+    ]);
+
+    let shared_store: Arc<dyn SharedStore> = Arc::new(DirectoryShared::open(&env.shared).unwrap());
+    let local_dirfd = cubestor::io_util::open_path(
+        &env.local,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        0,
+    )
+    .unwrap();
+    let state = Arc::new(
+        cubestor::backend::overlay::CubestorState::new(
+            local.to_string(),
+            shared.to_string(),
+            false,
+            local_dirfd,
+            shared_store,
+            false,
+            0,
+            0,
+            true,
+            0,
+        )
+        .unwrap(),
+    );
+    // Enable auto-preload AND run explicit preload on an unattached volume:
+    // must NOT drop owned_session prematurely or finish with loaded_blocks 0!
+    state.set_hotpages_preload_config(HotpagesPreloadConfig {
+        auto: true,
+        threads: 4,
+        max_tier: 0,
+    });
+    let st = state.preload_volume("auto_and_exp", Some(0), true).unwrap();
+    assert_eq!(st.state, PreloadState::Done);
+    assert_eq!(st.loaded_blocks, 64);
+
+    // Calling cancel_all() after completion must NOT overwrite Done state or elapsed_ms.
+    let done_elapsed = st.elapsed_ms;
+    thread::sleep(Duration::from_millis(30));
+    state.cancel_all_preloads();
+    let after = state.preload_status("auto_and_exp");
+    assert_eq!(after.state, PreloadState::Done);
+    assert_eq!(after.elapsed_ms, done_elapsed);
+
+    let info = cli_ok(&["info", "--dir", local, "--name", "auto_and_exp"]);
+    assert!(info.contains("map_cached 64"), "{info}");
+    state.flush_all_and_drain();
+}
+
+#[test]
+fn hotpages_size_mismatch_in_same_64k_bucket_is_rejected_on_open_and_sync() {
+    let env = TestEnv::new("hp-size-mismatch");
+    let local = env.local.to_str().unwrap();
+    let shared = env.shared.to_str().unwrap();
+
+    // Create volume A with hotpages_size=4096 and volume B with hotpages_size=8192
+    // (both keep chunk_meta_offset=65536 on a 4 MiB volume!).
+    cli_ok(&[
+        "create",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol_a",
+        "--size",
+        "4M",
+        "--hotpages-size",
+        "4K",
+    ]);
+    cli_ok(&[
+        "create",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol_b",
+        "--size",
+        "4M",
+        "--hotpages-size",
+        "8K",
+    ]);
+    // Swap shared/vol_a with shared/vol_b so local (4K) and shared (8K) disagree on hotpages_size.
+    fs::copy(env.shared.join("vol_b"), env.shared.join("vol_a")).unwrap();
+
+    // OverlayBackend::open must reject the mismatched pair.
+    let backend =
+        OverlayBackend::open_with_fallback(&env.local, &env.shared, false, 0, 0, true).unwrap();
+    let open_err = backend.open("vol_a", false).err().expect("open must fail");
+    assert!(
+        open_err.message.contains("layouts differ"),
+        "unexpected open error: {}",
+        open_err.message
+    );
+    backend.shutdown();
+
+    // `cubestorcli sync` must also reject the mismatched hotpages_size.
+    let (rc, _, stderr) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol_a",
+    ]);
+    assert_ne!(rc, 0, "sync must fail on hotpages_size mismatch");
+    assert!(stderr.contains("hotpages_size"), "stderr: {stderr}");
 }

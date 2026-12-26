@@ -447,6 +447,7 @@ fn compatible(local: &CubestorInfo, shared: &CubestorInfo, shared_len: u64) -> b
         || local.nentries != shared.nentries
         || local.header_size != shared.header_size
         || local.journal_size != shared.journal_size
+        || local.hotpages_size != shared.hotpages_size
         || (local.global_flags & CUBESTOR_G_F_JOURNAL)
             != (shared.global_flags & CUBESTOR_G_F_JOURNAL)
         || local.compat_features != shared.compat_features
