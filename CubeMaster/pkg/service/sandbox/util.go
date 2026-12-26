@@ -104,7 +104,17 @@ func checkParam(req *types.CreateCubeSandboxReq) error {
 		return ret.Err(errorcode.ErrorCode_MasterParamsError, "containers param is nil")
 	}
 
-	return validateCubeNetworkConfig(req.CubeNetworkConfig)
+	if err := validateCubeNetworkConfig(req.CubeNetworkConfig); err != nil {
+		return err
+	}
+	if cfg := req.CubeNetworkConfig; cfg != nil {
+		for _, c := range cfg.Credentials {
+			if c.Placeholder == "" || req.CreateTimeEnvVars[c.Name] != c.Placeholder {
+				return ret.Err(errorcode.ErrorCode_MasterParamsError, "credential must match its environment placeholder")
+			}
+		}
+	}
+	return nil
 }
 
 // validateCubeNetworkConfig runs the server-side egress policy checks shared by
@@ -116,6 +126,11 @@ func validateCubeNetworkConfig(cfg *types.CubeNetworkConfig) error {
 	}
 	if cfg.MaskRequestHost != nil {
 		if err := validateMaskRequestHost(*cfg.MaskRequestHost); err != nil {
+			return ret.Err(errorcode.ErrorCode_MasterParamsError, err.Error())
+		}
+	}
+	if len(cfg.Credentials) > 0 {
+		if err := validateAgentCredentials(cfg); err != nil {
 			return ret.Err(errorcode.ErrorCode_MasterParamsError, err.Error())
 		}
 	}
@@ -469,9 +484,10 @@ func mapCubeNetworkConfig(in *types.CubeNetworkConfig) *cubebox.CubeNetworkConfi
 		return nil
 	}
 	out := &cubebox.CubeNetworkConfig{
-		AllowOut: append([]string(nil), in.AllowOut...),
-		DenyOut:  append([]string(nil), in.DenyOut...),
-		Rules:    mapEgressRules(in.Rules),
+		AllowOut:    append([]string(nil), in.AllowOut...),
+		DenyOut:     append([]string(nil), in.DenyOut...),
+		Rules:       mapEgressRules(in.Rules),
+		Credentials: cubebox.CloneCredentials(in.Credentials),
 	}
 	if in.AllowInternetAccess != nil {
 		allowInternetAccess := *in.AllowInternetAccess
@@ -1237,6 +1253,7 @@ func SafePrintCreateCubeSandboxReq(req *types.CreateCubeSandboxReq) string {
 	}
 
 	if tmpReq.CubeNetworkConfig != nil {
+		tmpReq.CubeNetworkConfig.Credentials = nil
 		for _, r := range tmpReq.CubeNetworkConfig.Rules {
 			if r == nil || r.Action == nil {
 				continue

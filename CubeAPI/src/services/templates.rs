@@ -864,18 +864,49 @@ fn build_template_qos(body: &CreateTemplateRequest) -> AppResult<Option<CubeQosC
 const TEMPLATE_MANAGED_QOS_ANNOTATIONS: [&str; 2] = ["cube.master.net", "cube.master.blk.qos"];
 
 fn sanitize_template_create_request(
-    mut create_request: Option<serde_json::Value>,
+    create_request: Option<serde_json::Value>,
 ) -> Option<serde_json::Value> {
-    if let Some(annotations) = create_request
-        .as_mut()
-        .and_then(|value| value.get_mut("annotations"))
-        .and_then(serde_json::Value::as_object_mut)
+    // Own the response value so redaction also works with older CubeMasters.
+    let mut request = create_request?;
+    let fields = request.as_object_mut()?;
+    fields.remove("credential_revocation_pending");
+    if let Some(annotations) = fields
+        .get_mut("annotations")
+        .and_then(|v| v.as_object_mut())
     {
         for key in TEMPLATE_MANAGED_QOS_ANNOTATIONS {
             annotations.remove(key);
         }
+        annotations.remove("cube.master.internal.create_time_env_vars");
     }
-    create_request
+    let mut credentials = None;
+    if let Some(network) = fields
+        .get_mut("cube_network_config")
+        .and_then(|v| v.as_object_mut())
+    {
+        credentials = network.remove("credentials");
+        if let Some(rules) = network.get_mut("rules").and_then(|v| v.as_array_mut()) {
+            for rule in rules {
+                if let Some(action) = rule.get_mut("action").and_then(|v| v.as_object_mut()) {
+                    action.remove("inject");
+                }
+            }
+        }
+    }
+    if let Some(env) = fields
+        .get_mut("create_time_env_vars")
+        .and_then(|v| v.as_object_mut())
+    {
+        env.retain(|_, v| !v.as_str().is_some_and(|s| s.starts_with("cube_ph_")));
+        if let Some(bindings) = credentials.as_ref().and_then(|v| v.as_array()) {
+            for binding in bindings {
+                if let Some(name) = binding.get("name").and_then(|v| v.as_str()) {
+                    env.remove(name);
+                }
+            }
+        }
+    }
+    Some(request)
 }
 
 #[cfg(test)]
@@ -939,6 +970,34 @@ mod tests {
             serde_json::from_str(r#"{"image":"python:3.11-slim","with_cube_ca_env":false}"#)
                 .unwrap();
         assert_eq!(disabled.with_cube_ca_env, Some(false));
+    }
+
+    #[test]
+    fn template_detail_redacts_legacy_master_credentials() {
+        let original = serde_json::json!({
+            "annotations": {"cube.master.internal.create_time_env_vars": "cube_ph_serialized"},
+            "create_time_env_vars": {"LIVE": "opaque", "OLD": "cube_ph_revoked", "KEEP": "demo"},
+            "cube_network_config": {
+                "credentials": [{"name":"LIVE", "placeholder":"opaque", "secret":"dynamic-marker"}],
+                "rules": [{"action":{"allow":true, "inject":[{"secret":"static-marker"}]}}]
+            }
+        });
+        let clean = sanitize_template_create_request(Some(original.clone())).unwrap();
+        assert_eq!(
+            clean["create_time_env_vars"],
+            serde_json::json!({"KEEP":"demo"})
+        );
+        assert_eq!(
+            clean["cube_network_config"]["rules"][0]["action"],
+            serde_json::json!({"allow":true})
+        );
+        for key in ["cube_ph_", "marker", "opaque"] {
+            assert!(!clean.to_string().contains(key));
+        }
+        assert_eq!(
+            original["cube_network_config"]["credentials"][0]["secret"],
+            "dynamic-marker"
+        );
     }
 
     #[test]

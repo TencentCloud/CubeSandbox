@@ -581,6 +581,7 @@ cubeegress-test:
 	bash CubeEgress/tests/cube-egress-iptables-init_test.sh
 	bash CubeEgress/tests/test_start.sh
 	$(MAKE) -C CubeEgress test-lua
+	bash CubeEgress/tests/agent_credentials_test.sh
 
 # cubevs-test runs the CubeNet/cubevs module's own unit tests (dataplane policy,
 # DNS learning, migration, dump, classify), which the cubelet targets never

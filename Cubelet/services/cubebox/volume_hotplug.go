@@ -648,6 +648,8 @@ func redactUpdateRequest(req *cubebox.UpdateCubeSandboxRequest) string {
 		return ""
 	}
 	cubebox.RedactPluginVolumeAnnotations(cloned.Annotations)
+	cubebox.RedactNetworkCredentials(cloned.CubeNetworkConfig)
+	delete(cloned.Annotations, constants.MasterAnnotationCreateTimeEnvVars)
 	return utils.InterfaceToString(cloned)
 }
 

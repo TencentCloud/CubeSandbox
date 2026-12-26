@@ -666,6 +666,30 @@ func TestNetworkRuntimeConfigFromPluginConfigAllowsCubeEgressDisable(t *testing.
 	}
 }
 
+func TestExplicitDNSPreservesIndependentCredentialBindings(t *testing.T) {
+	binding := &cubebox.AgentCredential{
+		Name: "API_KEY", Placeholder: "cube_ph_" + strings.Repeat("a", 64),
+		AllowedHosts: []string{"api.example.com"}, Secret: "fixture", Header: true,
+	}
+	want := proto.CloneOf(binding)
+	mapped := mapRunRequestCubeNetworkConfig(&cubebox.CubeNetworkConfig{
+		AllowOut:    []string{"api.example.com:443:tcp"},
+		Credentials: []*cubebox.AgentCredential{binding},
+	})
+	binding.Secret = "caller-change"
+	merged, _ := mergeDNSAllowOutCIDRs(context.Background(), mapped, []string{"192.0.2.53"})
+	if !slices.Equal(merged.AllowOut, []string{"api.example.com:443:tcp", "192.0.2.53:53:udp", "192.0.2.53:53:tcp"}) {
+		t.Fatalf("unexpected resolver grants: %v", merged.AllowOut)
+	}
+	if len(mapped.Credentials) != 1 || len(merged.Credentials) != 1 {
+		t.Fatal("lost credential while mapping the request or adding DNS")
+	}
+	mapped.Credentials[0].AllowedHosts[0] = "changed.example.com"
+	if !proto.Equal(merged.Credentials[0], want) {
+		t.Fatal("DNS policy lost or shared a credential binding")
+	}
+}
+
 func TestTapCreateDNSAllowOutUsesEffectiveServers(t *testing.T) {
 	block, allow := false, true
 	host, wildcard, sni, catchAll := "api.example.com", "*.example.org", "*.example.com", "*"

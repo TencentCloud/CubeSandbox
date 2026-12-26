@@ -31,6 +31,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/webhook"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
 )
 
 var (
@@ -88,7 +89,9 @@ func dealCubeboxReqTemplateByLocalConfig(ctx context.Context, reqInOut *types.Cr
 	}
 
 	applyTemplateAnnotationsAndLabels(templateReq, reqInOut)
-	reqInOut.CubeNetworkConfig = mergeCubeNetworkConfigs(templateReq.CubeNetworkConfig, reqInOut.CubeNetworkConfig)
+	if err := mergeTemplateNetwork(templateReq, reqInOut); err != nil {
+		return err
+	}
 
 	if templateReq.NetworkType != "" {
 		reqInOut.NetworkType = templateReq.NetworkType
@@ -257,6 +260,34 @@ func applyTemplateImageSpec(imageSpecIn *types.ImageSpec, imageSpecOut *types.Im
 	}
 }
 
+// Snapshot environments are defaults, never authority to restore credentials.
+// For a memory restore, envd merges /init into its existing environment:
+// omitting a key would silently retain the captured placeholder. Explicit
+// overrides (including verified live fork bindings) are applied afterwards.
+func snapshotEnvironment(tpl *types.CreateCubeSandboxReq, restoreMemory bool) map[string]string {
+	env := maps.Clone(tpl.CreateTimeEnvVars)
+	clearPlaceholder := func(name string) {
+		if restoreMemory {
+			env[name] = ""
+		} else {
+			delete(env, name)
+		}
+	}
+	for name, value := range env {
+		if sandbox.IsCredentialPlaceholder(value) {
+			clearPlaceholder(name)
+		}
+	}
+	if cfg := tpl.CubeNetworkConfig; cfg != nil {
+		for _, c := range cfg.Credentials {
+			if c.GetPlaceholder() != "" && env[c.Name] == c.Placeholder {
+				clearPlaceholder(c.Name)
+			}
+		}
+	}
+	return env
+}
+
 // applySnapshotTemplateAnnotationsAndLabels preserves the placement-selected
 // shim while copying the saved snapshot request. Static operator configuration
 // uses the ordinary merge and keeps its component override precedence.
@@ -275,11 +306,13 @@ func applySnapshotTemplateAnnotationsAndLabels(reqIn, reqOut *types.CreateCubeSa
 	// for matching memory restores and later cold starts, while explicit new
 	// values (including empty strings) take precedence. Never mutate the source.
 	if len(reqIn.CreateTimeEnvVars) > 0 {
-		envs := maps.Clone(reqIn.CreateTimeEnvVars)
+		envs := snapshotEnvironment(reqIn, snapshotmode.Normalize(reqOut.SnapshotMode).HasMemory())
 		maps.Copy(envs, reqOut.CreateTimeEnvVars)
 		reqOut.CreateTimeEnvVars = envs
 	}
 	applyTemplateAnnotationsAndLabels(reqIn, reqOut)
+	// The node annotation is rebuilt from the merged environment.
+	delete(reqOut.Annotations, constants.CubeAnnotationCreateTimeEnvVars)
 	delete(reqOut.Annotations, key)
 	if bound {
 		reqOut.Annotations[key] = selected
@@ -329,15 +362,34 @@ func applyTemplateAnnotationsAndLabels(reqIn *types.CreateCubeSandboxReq, reqOut
 	}
 }
 
+// Validate after combining the two policies: static injection can come
+// from a template even when the request contains only dynamic credentials.
+func mergeTemplateNetwork(template, req *types.CreateCubeSandboxReq) error {
+	cfg := mergeCubeNetworkConfigs(template.CubeNetworkConfig, req.CubeNetworkConfig)
+	if cfg != nil && len(cfg.Credentials) > 0 {
+		for _, rule := range cfg.Rules {
+			if rule != nil && rule.Action != nil && len(rule.Action.Inject) != 0 {
+				return errors.New("network credentials cannot be combined with static injection after template merge")
+			}
+		}
+	}
+	req.CubeNetworkConfig = cfg
+	return nil
+}
+
 func mergeCubeNetworkConfigs(templateCfg *types.CubeNetworkConfig, requestCfg *types.CubeNetworkConfig) *types.CubeNetworkConfig {
 	switch {
 	case templateCfg == nil:
 		return cloneCubeNetworkConfig(requestCfg)
 	case requestCfg == nil:
-		return cloneCubeNetworkConfig(templateCfg)
+		out := cloneCubeNetworkConfig(templateCfg)
+		out.Credentials = nil
+		return out
 	}
 
 	out := cloneCubeNetworkConfig(templateCfg)
+	// A template cannot lend its bindings to a new sandbox.
+	out.Credentials = cubebox.CloneCredentials(requestCfg.Credentials)
 	if requestCfg.AllowInternetAccess != nil {
 		allowInternetAccess := *requestCfg.AllowInternetAccess
 		out.AllowInternetAccess = &allowInternetAccess
@@ -639,7 +691,9 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 			return err
 		}
 	}
-	reqInOut.CubeNetworkConfig = mergeCubeNetworkConfigs(templateReq.CubeNetworkConfig, reqInOut.CubeNetworkConfig)
+	if err := mergeTemplateNetwork(templateReq, reqInOut); err != nil {
+		return err
+	}
 
 	reqInOut.Volumes = append(reqInOut.Volumes, templateReq.Volumes...)
 

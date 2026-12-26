@@ -295,6 +295,39 @@ describe("Sandbox.create", () => {
     sb.close();
   });
 
+  it("defaults credential shorthand to headers and preserves an explicit body grant", async () => {
+    setHandler(() => ({ status: 201, json: SANDBOX_DATA }));
+    const sb = await Sandbox.create({
+      config: makeConfig(),
+      network: { rules: { "api.example.org": [{ transform: { credentials: {
+        SHORT: "one", OBJECT: { value: "two" }, FORM: { value: "three", injectionLocation: { body: true } },
+      } } }] } },
+    });
+    const [short, object, form] = JSON.parse(requests[0].body.toString()).network.credentials;
+    expect(short.injection_location).toEqual({ header: true });
+    expect(object.injection_location).toEqual({ header: true });
+    expect(form.injection_location).toEqual({ body: true });
+    sb.close();
+  });
+
+  it("binds E2B-style credential transforms once per sandbox and rotates in place", async () => {
+    setHandler(() => ({ status: 201, json: SANDBOX_DATA }));
+    const network = (value: string) => ({ rules: { "api.example.org": [{ transform: {
+      credentials: { TOKEN: value },
+    } }] } });
+    const sb = await Sandbox.create({ envs: { LANG: "C" }, network: network("first"), config: makeConfig() });
+    const body = JSON.parse(requests[0].body.toString());
+    const [binding] = body.network.credentials;
+    expect(body.envVars).toEqual({ LANG: "C" });
+    expect(binding.placeholder).toBeUndefined();
+    expect(binding.allowed_hosts).toEqual(["api.example.org"]);
+    expect(binding.injection_location).toEqual({ header: true });
+    expect(body.network.rules[0].action).toEqual({ allow: true });
+    await sb.updateNetwork(network("second"));
+    expect(JSON.parse(requests[1].body.toString()).credentials).toEqual([{ ...binding, secret: "second" }]);
+    sb.close();
+  });
+
   it("serializes typed L7 rules under network.rules", async () => {
     setHandler(() => ({ status: 201, json: SANDBOX_DATA }));
     const sb = await Sandbox.create({

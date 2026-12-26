@@ -34,6 +34,7 @@ from ._models import (
 from ._policy import (
     Rule,
     _build_network_payload,
+    _credential_policy,
     _build_network_update_body,
 )
 from ._pty import Pty
@@ -444,7 +445,10 @@ class Sandbox:
         if not allow_internet_access:
             payload["allow_internet_access"] = False
         if network:
+            network, credentials = _credential_policy(network)
             net = _build_network_payload(network, allow_internet_access=allow_internet_access)
+            if credentials:
+                net["credentials"] = credentials
             if net:
                 payload["network"] = net
         # Lifecycle: opt-in. Wire shape mirrors e2b
@@ -903,9 +907,13 @@ class Sandbox:
             ApiError: If the policy is invalid (HTTP 400), the sandbox is not
                 running (HTTP 409), or on unexpected backend error.
         """
+        policy, credentials = _credential_policy(network or {})
+        body = _build_network_update_body(policy)
+        if credentials:
+            body["credentials"] = credentials
         resp = self._session.put(
             f"{self._config.api_url}/sandboxes/{self.sandbox_id}/network",
-            json=_build_network_update_body(network or {}),
+            json=body,
             timeout=self._config.request_timeout,
         )
         _check_response(resp)
