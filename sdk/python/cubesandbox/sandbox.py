@@ -244,6 +244,7 @@ class Sandbox:
         """
         resp = self._session.get(
             f"{self._config.api_url}/sandboxes/{self.sandbox_id}/exposed-ports/{port}",
+            timeout=self._config.request_timeout,
         )
         _check_response(resp)
         return resp.json()["endpoint"]
