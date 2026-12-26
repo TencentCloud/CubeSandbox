@@ -75,7 +75,7 @@ overlay 的本地层、共享基线，以及 local 后端的卷，共用同一�
 
 没有 `DATA_VERIFY` 时，变更位图之后直接补到数据对齐，没有 CRC 区。打开时按同样关系复核，对不上就拒绝。位图有效字节数 = 块数 / 8 向上取整。`chunk_blocks` 是「数据对齐 / 块大小」的整数倍，所以数据区长度自然落在数据对齐边界上。
 
-`global_meta_offset` 与 `global_meta_bytes` 要么都是 0，要么都是 4096 的倍数。新建卷写成 0；当前实现不往这段放内容。
+`global_meta_offset` 与 `global_meta_bytes` 要么都是 0，要么都是 4096 的倍数；非 0 时，区间 `[global_meta_offset, global_meta_offset + global_meta_bytes]` 必须落在 `[local_header_begin + 4096 + journal_size, chunk_meta_offset]` 内（且不得与扩展本地头重叠）。新建卷写成 0；当前实现不往这段放内容。
 
 ## 容量怎么切成段
 
@@ -132,7 +132,7 @@ overlay 的本地层、共享基线，以及 local 后端的卷，共用同一�
 | 92 | u64 | global_meta_bytes；与上一字段同为 0，或同为 4096 倍数 |
 | 100 | u64 | chunk_meta_offset；第一段元数据绝对偏移 |
 | 108 | u64 | chunk_meta_bytes；一段元数据长度（含对齐） |
-| 116 | u64 | local_header_begin；本地头绝对偏移 |
+| 116 | u64 | local_header_begin；本地头绝对偏移（至少 4096，4096 的倍数） |
 | 124 | u32 | `global_cache_policy`：模板策略，0 `inherit`，1 `writeback`，2 `writebehind`，3 `writearound` |
 | 128 | u32 | `global_cache_writebehind_threshold`：模板阈值，单位为字节，0 表示继承，否则为 4 KiB–8 MiB，须为 4 KiB 的倍数 |
 
@@ -154,7 +154,7 @@ compat 未知位可忽略；incompat 未知位拒绝打开。两套掩码当前�
 
 写回已有卷只改已知字段：标志先读出再改已知位；扩容只修补 `virtual_size` 与 `chunk_count`。不清整页，也不把已大于 4096 的 `header_size` 改回 4096。只有新建才先清零整页再写已知字段。
 
-本地层与共享基线同时打开时，这些必须一致，否则拒绝：`block_size`、`chunk_blocks`、`chunk_count`、`chunk_meta_offset`、`chunk_meta_bytes`、`journal_size`、`local_header_begin`，以及分段 0 的数据起点。布局不一致时，段内块号无法对应同一文件偏移。
+本地层与共享基线同时打开（以及 `sync`、`resize`、`reclaim`）时，这些必须一致，否则拒绝：`version`、`header_size`、`virtual_size`、`block_size`、`chunk_blocks`、`chunk_count`、`chunk_meta_offset`、`chunk_meta_bytes`、`journal_size`、`local_header_begin`、`global_meta_offset`、`global_meta_bytes`、已知 `compat_features`、`incompat_features`、`JOURNAL`、`DATA_VERIFY`，以及分段 0 的数据起点（`FULL`、未知 `compat_features` 和未知 `global_flags` 位仍忽略以保持前向兼容）。布局不一致时，段内块号无法对应同一文件偏移。
 
 ## 本地头
 

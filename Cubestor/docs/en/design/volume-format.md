@@ -59,7 +59,7 @@ chunk metadata
 └── CRC table          optional; 4-byte CRC32C per virtual block, then pad to data alignment
 ```
 
-Without `DATA_VERIFY`, there is no CRC region: the delta bitmap is followed by padding straight to data alignment. The valid bitmap length is the block count divided by 8 and rounded up. `chunk_blocks` is a multiple of data alignment divided by block size, so the data region is naturally data-aligned. `global_meta_offset` and `global_meta_bytes` are both zero or both multiples of 4096. Create writes zero and does not store anything in that region.
+Without `DATA_VERIFY`, there is no CRC region: the delta bitmap is followed by padding straight to data alignment. The valid bitmap length is the block count divided by 8 and rounded up. `chunk_blocks` is a multiple of data alignment divided by block size, so the data region is naturally data-aligned. `global_meta_offset` and `global_meta_bytes` are both zero or both multiples of 4096; when non-zero, the span `[global_meta_offset, global_meta_offset + global_meta_bytes]` must fall within `[local_header_begin + 4096 + journal_size, chunk_meta_offset]` (and after any extended local header). Create writes zero and does not store anything in that region.
 
 ## Capacity and chunk count
 
@@ -118,7 +118,7 @@ Multi-byte fields use the creator's native byte order. The `u32` at offset 0 mus
 | 92 | u64 | `global_meta_bytes` |
 | 100 | u64 | `chunk_meta_offset` |
 | 108 | u64 | `chunk_meta_bytes` |
-| 116 | u64 | `local_header_begin` |
+| 116 | u64 | `local_header_begin` (at least 4096, multiple of 4096) |
 | 124 | u32 | `global_cache_policy`: template policy, 0 `inherit`, 1 `writeback`, 2 `writebehind`, 3 `writearound` |
 | 128 | u32 | `global_cache_writebehind_threshold`: template threshold in bytes, 0 to inherit, otherwise 4 KiB–8 MiB in 4 KiB steps |
 
@@ -142,7 +142,7 @@ A non-zero journal size reserves space and sets `JOURNAL` at create or import.
 
 Updates of an existing image change known fields in place. Flag bits are read and only the known bits change. Resize patches `virtual_size` and `chunk_count`. The page is not rewritten from scratch, and a `header_size` larger than 4096 is left as stored. Only a new image zeroes the whole header page before writing the known fields.
 
-When both layers are open, `block_size`, `chunk_blocks`, `chunk_count`, `chunk_meta_offset`, `chunk_meta_bytes`, `journal_size`, `local_header_begin`, and chunk 0 `data_begin` must match.
+When both layers are open (and during `sync`, `resize`, and `reclaim`), `version`, `header_size`, `virtual_size`, `block_size`, `chunk_blocks`, `chunk_count`, `chunk_meta_offset`, `chunk_meta_bytes`, `journal_size`, `local_header_begin`, `global_meta_offset`, `global_meta_bytes`, known `compat_features`, `incompat_features`, `JOURNAL`, `DATA_VERIFY`, and chunk 0 `data_begin` must match. `FULL`, unknown `compat_features`, and unknown `global_flags` bits are ignored for forward compatibility.
 
 ## Local header
 

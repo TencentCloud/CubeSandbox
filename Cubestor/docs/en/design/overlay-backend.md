@@ -143,14 +143,18 @@ Publishes dirty local blocks to the shared baseline, skipping unchanged `DELTA` 
 
 ## Open-time validation
 
-When both local and shared exist, open rejects mismatches in:
+When both local and shared exist, open (as well as `sync`, `resize`, and `reclaim`) rejects mismatches in:
 
+- `version`, `header_size`, `virtual_size`
 - `block_size`, `chunk_blocks`, `chunk_count`
 - `chunk_meta_offset`, `chunk_meta_bytes`
 - `journal_size`, `local_header_begin`
+- `global_meta_offset`, `global_meta_bytes`
+- known `compat_features`, `incompat_features`
+- `JOURNAL` and `DATA_VERIFY` global flags (while `FULL`, unknown `compat_features`, and unknown `global_flags` bits remain ignorable for forward compatibility)
 - chunk 0 `data_begin`
 
-Wrong byte-order mark, version > 1, unrecognized `incompat_features`, or invalid geometry are also rejected.
+Wrong byte-order mark, version < 1, unrecognized `incompat_features`, or invalid geometry are also rejected.
 
 Each chunk has its own map cache loaded lazily in block-sized pages; allocation bitmaps load by page with `alloc_loaded_pages` tracked contiguously from chunk 0. Chunk 0 metadata is memory-mapped while later chunk metadata is written directly to the file.
 

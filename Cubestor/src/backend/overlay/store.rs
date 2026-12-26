@@ -31,10 +31,10 @@ use super::format::{
     alloc_page_count, alloc_page_for_block, bitmap_bytes, chunk_alloc_bitmap_begin,
     chunk_crc_begin, chunk_data_begin, chunk_delta_bitmap_begin, chunk_map_begin, chunk_meta_begin,
     chunk_stride, crc32c, crc32c_zero_page, crc_bytes, cubestor_block, cubestor_is_block,
-    decode_u32s, first_free_bit, header_load, load_crc32c, map_bytes, name_str, page_count,
-    shared_fallback_active, store_crc32c, unix_time, valid_export_name, volume_image_len,
-    CubestorInfo, LocalCachePolicy, CUBESTOR_ABSENT, CUBESTOR_FROM_SHARED,
-    CUBESTOR_G_F_DATA_VERIFY, CUBESTOR_G_F_FULL, CUBESTOR_G_F_JOURNAL, CUBESTOR_HEADER_SIZE,
+    decode_u32s, first_free_bit, header_load, load_crc32c, map_bytes, name_str,
+    overlay_pair_mismatch, page_count, shared_fallback_active, store_crc32c, unix_time,
+    valid_export_name, volume_image_len, CubestorInfo, LocalCachePolicy, CUBESTOR_ABSENT,
+    CUBESTOR_FROM_SHARED, CUBESTOR_G_F_DATA_VERIFY, CUBESTOR_G_F_FULL, CUBESTOR_HEADER_SIZE,
     CUBESTOR_ID_HASH_LEN, CUBESTOR_LOCAL_FLAG_MASK, CUBESTOR_LOCAL_OFF_ALLOC_LOADED,
     CUBESTOR_LOCAL_OFF_COPYUP_TIME, CUBESTOR_LOCAL_OFF_DEV_WRITE_TIME, CUBESTOR_LOCAL_OFF_FLAGS,
     CUBESTOR_LOCAL_OFF_META_WRITE_TIME, CUBESTOR_LOCAL_OFF_SYNC_STATE, CUBESTOR_L_F_DELTA,
@@ -891,7 +891,6 @@ pub struct Image {
     pub crc_dirty: Vec<u8>,
     pub crc_pages: usize,
     pub any_crc_dirty: bool,
-    pub shared_data_verify: bool,
     pub verify_fenced: AtomicBool,
 
     pub data_dirty: bool,
@@ -1502,7 +1501,7 @@ impl Image {
     }
 
     fn verify_shared_page(&self, page: u64, data: &[u8], policy: VerifyPolicy) -> Result<()> {
-        if !self.shared_data_verify || policy == VerifyPolicy::Off {
+        if !self.data_verify || policy == VerifyPolicy::Off {
             return Ok(());
         }
         let expected = self.shared_crc_get(page)?;
@@ -1510,7 +1509,7 @@ impl Image {
     }
 
     fn store_shared_crc(&mut self, page: u64, value: u32) -> Result<()> {
-        if !self.shared_data_verify {
+        if !self.data_verify {
             return Ok(());
         }
         let (chunk, local) = self.split_page(page)?;
@@ -2950,7 +2949,7 @@ impl Image {
             }
             return Err(err);
         }
-        if self.shared_data_verify {
+        if self.data_verify {
             let crc = buf
                 .map(crc32c)
                 .unwrap_or_else(|| crc32c_zero_page(self.block_size));
@@ -4358,10 +4357,7 @@ impl CubestorState {
         let img_writable = img.writable.load(Ordering::Acquire);
         let (virtual_size, needs_verify) = {
             let inner = read_unpoison(&img.inner);
-            (
-                inner.virtual_size,
-                inner.data_verify || inner.shared_data_verify,
-            )
+            (inner.virtual_size, inner.data_verify)
         };
         Ok(ExportSession {
             state: Arc::clone(self),
@@ -4503,7 +4499,6 @@ impl CubestorState {
             crc_dirty: Vec::new(),
             crc_pages: 0,
             any_crc_dirty: false,
-            shared_data_verify: false,
             verify_fenced: AtomicBool::new(false),
             data_dirty,
             full: (linfo.global_flags & CUBESTOR_G_F_FULL) != 0,
@@ -4598,32 +4593,9 @@ impl CubestorState {
         }
         let sblocks = sinfo.block_count;
         let linfo = read_header(local_fd.as_raw_fd())?;
-        if linfo.virtual_size != sinfo.virtual_size {
+        if let Some(field) = overlay_pair_mismatch(&linfo, &sinfo) {
             return Err(Error::einval(format!(
-                "{name}: local and shared virtual sizes differ"
-            )));
-        }
-        if linfo.block_size != sinfo.block_size {
-            return Err(Error::einval(format!(
-                "{name}: local and shared block sizes differ"
-            )));
-        }
-        if linfo.journal_size != sinfo.journal_size
-            || linfo.local_header_begin != sinfo.local_header_begin
-            || linfo.chunk_blocks != sinfo.chunk_blocks
-            || linfo.chunk_count != sinfo.chunk_count
-            || linfo.chunk_meta_offset != sinfo.chunk_meta_offset
-            || linfo.chunk_meta_bytes != sinfo.chunk_meta_bytes
-        {
-            return Err(Error::einval(format!(
-                "{name}: local and shared layouts differ"
-            )));
-        }
-        if (linfo.global_flags & CUBESTOR_G_F_JOURNAL)
-            != (sinfo.global_flags & CUBESTOR_G_F_JOURNAL)
-        {
-            return Err(Error::einval(format!(
-                "{name}: local and shared journal flags differ"
+                "{name}: local and shared metadata field {field} differs"
             )));
         }
         if !linfo.local_header_present {
@@ -4734,7 +4706,6 @@ impl CubestorState {
             crc_dirty: Vec::new(),
             crc_pages: 0,
             any_crc_dirty: false,
-            shared_data_verify: (sinfo.global_flags & CUBESTOR_G_F_DATA_VERIFY) != 0,
             verify_fenced: AtomicBool::new(false),
             data_dirty,
             full: (linfo.global_flags & CUBESTOR_G_F_FULL) != 0,
@@ -11247,5 +11218,102 @@ mod tests {
                 .unwrap();
             drop(rw);
         }
+    }
+
+    #[test]
+    fn overlay_open_rejects_data_verify_compat_and_global_meta_mismatches() {
+        use super::super::format::{
+            CUBESTOR_OFF_COMPAT_FEATURES, CUBESTOR_OFF_FLAGS, CUBESTOR_OFF_GLOBAL_META_BYTES,
+            CUBESTOR_OFF_GLOBAL_META_OFFSET,
+        };
+        let dir = TempDir::new("overlay-pair-mismatch");
+        let (local, shared) = make_overlay_pair_for_test(dir.path(), "vol", 4 << 20, 4096);
+        let local_fd = crate::io_util::open_path(
+            &local,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let shared_store =
+            Arc::new(crate::backend::overlay::shared::DirectoryShared::open(&shared).unwrap());
+        let state = Arc::new(
+            CubestorState::new(
+                local.to_string_lossy().into_owned(),
+                shared.to_string_lossy().into_owned(),
+                false,
+                local_fd,
+                shared_store,
+                false,
+                0,
+                0,
+                false,
+                0,
+            )
+            .unwrap(),
+        );
+
+        let shared_path = shared.join("vol");
+        let orig_hdr = {
+            let mut f = fs::File::open(&shared_path).unwrap();
+            let mut buf = [0u8; CUBESTOR_HEADER_SIZE];
+            std::io::Read::read_exact(&mut f, &mut buf).unwrap();
+            buf
+        };
+        let write_shared_hdr = |buf: &[u8; CUBESTOR_HEADER_SIZE]| {
+            let f = fs::OpenOptions::new()
+                .write(true)
+                .open(&shared_path)
+                .unwrap();
+            pwrite_full(f.as_raw_fd(), buf, 0).unwrap();
+        };
+
+        // 1) DATA_VERIFY mismatch on a 4 MiB volume (same 64 KiB chunk_meta_bytes).
+        let mut hdr = orig_hdr;
+        let flags = u64::from_ne_bytes(
+            hdr[CUBESTOR_OFF_FLAGS..CUBESTOR_OFF_FLAGS + 8]
+                .try_into()
+                .unwrap(),
+        ) | CUBESTOR_G_F_DATA_VERIFY;
+        hdr[CUBESTOR_OFF_FLAGS..CUBESTOR_OFF_FLAGS + 8].copy_from_slice(&flags.to_ne_bytes());
+        write_shared_hdr(&hdr);
+        let err = state.open_session("vol", false).err().unwrap();
+        assert_eq!(err.errno, libc::EINVAL);
+        assert!(err.message.contains("data_verify"), "{}", err.message);
+
+        // 2) Unknown compat_features and unknown global_flags bits on shared stay
+        //    forward-compatible and still open cleanly.
+        let mut hdr = orig_hdr;
+        hdr[CUBESTOR_OFF_COMPAT_FEATURES..CUBESTOR_OFF_COMPAT_FEATURES + 8]
+            .copy_from_slice(&(1u64 << 40).to_ne_bytes());
+        let unknown_flag = u64::from_ne_bytes(
+            hdr[CUBESTOR_OFF_FLAGS..CUBESTOR_OFF_FLAGS + 8]
+                .try_into()
+                .unwrap(),
+        ) | (1u64 << 40);
+        hdr[CUBESTOR_OFF_FLAGS..CUBESTOR_OFF_FLAGS + 8]
+            .copy_from_slice(&unknown_flag.to_ne_bytes());
+        write_shared_hdr(&hdr);
+        let sess = state.open_session("vol", false).unwrap();
+        drop(sess);
+
+        // 3) global_meta_offset / global_meta_bytes mismatch.
+        let mut hdr = orig_hdr;
+        hdr[CUBESTOR_OFF_GLOBAL_META_OFFSET..CUBESTOR_OFF_GLOBAL_META_OFFSET + 8]
+            .copy_from_slice(&8192u64.to_ne_bytes());
+        hdr[CUBESTOR_OFF_GLOBAL_META_BYTES..CUBESTOR_OFF_GLOBAL_META_BYTES + 8]
+            .copy_from_slice(&4096u64.to_ne_bytes());
+        write_shared_hdr(&hdr);
+        let err = state.open_session("vol", false).err().unwrap();
+        assert_eq!(err.errno, libc::EINVAL);
+        assert!(
+            err.message.contains("global_meta_offset"),
+            "{}",
+            err.message
+        );
+
+        // 4) Restoring matching header succeeds.
+        write_shared_hdr(&orig_hdr);
+        let sess = state.open_session("vol", false).unwrap();
+        drop(sess);
     }
 }

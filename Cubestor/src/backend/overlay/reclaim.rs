@@ -33,7 +33,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::format::{
-    valid_export_name, volume_image_len, CubestorInfo, CUBESTOR_G_F_FULL, CUBESTOR_G_F_JOURNAL,
+    overlay_pair_mismatch, valid_export_name, volume_image_len, CubestorInfo, CUBESTOR_G_F_FULL,
     CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE,
     CUBESTOR_SYNC_SYNCED,
 };
@@ -434,24 +434,7 @@ fn expected_file_len(info: &CubestorInfo) -> Option<u64> {
 }
 
 fn compatible(local: &CubestorInfo, shared: &CubestorInfo, shared_len: u64) -> bool {
-    if local.version != shared.version
-        || local.block_size != shared.block_size
-        || local.virtual_size != shared.virtual_size
-        || local.data_begin != shared.data_begin
-        || local.local_header_begin != shared.local_header_begin
-        || local.chunk_blocks != shared.chunk_blocks
-        || local.chunk_count != shared.chunk_count
-        || local.chunk_meta_offset != shared.chunk_meta_offset
-        || local.chunk_meta_bytes != shared.chunk_meta_bytes
-        || local.block_count != shared.block_count
-        || local.nentries != shared.nentries
-        || local.header_size != shared.header_size
-        || local.journal_size != shared.journal_size
-        || (local.global_flags & CUBESTOR_G_F_JOURNAL)
-            != (shared.global_flags & CUBESTOR_G_F_JOURNAL)
-        || local.compat_features != shared.compat_features
-        || local.incompat_features != shared.incompat_features
-    {
+    if overlay_pair_mismatch(local, shared).is_some() {
         return false;
     }
     match expected_file_len(shared) {
@@ -1347,7 +1330,9 @@ fn run_reclaim_thread(
 
 #[cfg(test)]
 mod tests {
-    use super::super::format::{set_name, CUBESTOR_ID_HASH_LEN};
+    use super::super::format::{
+        set_name, CUBESTOR_G_F_DATA_VERIFY, CUBESTOR_G_F_JOURNAL, CUBESTOR_ID_HASH_LEN,
+    };
     use super::*;
 
     const MIB: u64 = 1024 * 1024;
@@ -2330,5 +2315,14 @@ mod tests {
         let mut bad_journal_flag = shared.clone();
         bad_journal_flag.global_flags |= CUBESTOR_G_F_JOURNAL;
         assert!(!compatible(&local, &bad_journal_flag, len));
+
+        let mut bad_verify_flag = shared.clone();
+        bad_verify_flag.global_flags |= CUBESTOR_G_F_DATA_VERIFY;
+        assert!(!compatible(&local, &bad_verify_flag, len));
+
+        let mut bad_global_meta = shared.clone();
+        bad_global_meta.global_meta_offset = 8192;
+        bad_global_meta.global_meta_bytes = 4096;
+        assert!(!compatible(&local, &bad_global_meta, len));
     }
 }
