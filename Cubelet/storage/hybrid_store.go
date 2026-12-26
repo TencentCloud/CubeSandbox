@@ -182,6 +182,11 @@ type HybridStore struct {
 
 	memory *memoryDevices
 
+	imagePinMu      sync.Mutex
+	imagePins       map[string]imagePin
+	imagePinsClosed bool
+	imageOpenFn     func(string) (*os.File, error)
+
 	devMu         sync.Mutex
 	devEpoch      uint64
 	ownedDevice   map[string]string
@@ -360,6 +365,7 @@ func newCubestorStore(cfg *Config) (*HybridStore, error) {
 		unattached:      make(map[string]bool),
 		bindings:        make(map[string]cubestorDeviceIdentity),
 		bindingEpoch:    make(map[string]uint64),
+		imagePins:       make(map[string]imagePin),
 	}
 	store.publisher = newCubestorPublisher(store)
 	return store, nil
@@ -1484,6 +1490,9 @@ func (s *HybridStore) deactivateLocked(ctx context.Context, name string) error {
 			return s.detachMemory(ctx, name, d)
 		}
 	}
+	// Release any pinned read-only FD for a shared image volume before detaching
+	// so the kernel block device can cleanly tear down (e.g. ublk DEL_DEV).
+	s.unpinImage(name)
 	// Let Cubestor locate and flush the export even when its binding is stale.
 	// A fresh clone is known to be unattached until the first attach attempt.
 	s.devMu.Lock()
@@ -1745,6 +1754,9 @@ func (s *HybridStore) GetMetrics(ctx context.Context) (map[string]uint64, error)
 		}
 		s.memory.mu.Unlock()
 	}
+	s.imagePinMu.Lock()
+	metrics["image_pins"] = uint64(len(s.imagePins))
+	s.imagePinMu.Unlock()
 	// Scan only the node-local XFS overlay directory; sharedDir holds objects
 	// across the entire cluster on JuiceFS, where O(N) FUSE stats stall metrics.
 	entries, err := os.ReadDir(s.localDir)
@@ -1780,6 +1792,7 @@ func (s *HybridStore) Close(_ context.Context) error {
 	if s.memory != nil {
 		s.memory.stop()
 	}
+	s.closeImagePins()
 	s.devMu.Lock()
 	clear(s.ownedDevice)
 	clear(s.unattached)
