@@ -891,7 +891,6 @@ pub struct Image {
     pub crc_dirty: Vec<u8>,
     pub crc_pages: usize,
     pub any_crc_dirty: bool,
-    pub shared_data_verify: bool,
     pub verify_fenced: AtomicBool,
 
     pub data_dirty: bool,
@@ -1502,7 +1501,7 @@ impl Image {
     }
 
     fn verify_shared_page(&self, page: u64, data: &[u8], policy: VerifyPolicy) -> Result<()> {
-        if !self.shared_data_verify || policy == VerifyPolicy::Off {
+        if !self.data_verify || policy == VerifyPolicy::Off {
             return Ok(());
         }
         let expected = self.shared_crc_get(page)?;
@@ -1510,7 +1509,7 @@ impl Image {
     }
 
     fn store_shared_crc(&mut self, page: u64, value: u32) -> Result<()> {
-        if !self.shared_data_verify {
+        if !self.data_verify {
             return Ok(());
         }
         let (chunk, local) = self.split_page(page)?;
@@ -2950,7 +2949,7 @@ impl Image {
             }
             return Err(err);
         }
-        if self.shared_data_verify {
+        if self.data_verify {
             let crc = buf
                 .map(crc32c)
                 .unwrap_or_else(|| crc32c_zero_page(self.block_size));
@@ -4358,10 +4357,7 @@ impl CubestorState {
         let img_writable = img.writable.load(Ordering::Acquire);
         let (virtual_size, needs_verify) = {
             let inner = read_unpoison(&img.inner);
-            (
-                inner.virtual_size,
-                inner.data_verify || inner.shared_data_verify,
-            )
+            (inner.virtual_size, inner.data_verify)
         };
         Ok(ExportSession {
             state: Arc::clone(self),
@@ -4503,7 +4499,6 @@ impl CubestorState {
             crc_dirty: Vec::new(),
             crc_pages: 0,
             any_crc_dirty: false,
-            shared_data_verify: false,
             verify_fenced: AtomicBool::new(false),
             data_dirty,
             full: (linfo.global_flags & CUBESTOR_G_F_FULL) != 0,
@@ -4711,7 +4706,6 @@ impl CubestorState {
             crc_dirty: Vec::new(),
             crc_pages: 0,
             any_crc_dirty: false,
-            shared_data_verify: (sinfo.global_flags & CUBESTOR_G_F_DATA_VERIFY) != 0,
             verify_fenced: AtomicBool::new(false),
             data_dirty,
             full: (linfo.global_flags & CUBESTOR_G_F_FULL) != 0,
@@ -11286,14 +11280,21 @@ mod tests {
         assert_eq!(err.errno, libc::EINVAL);
         assert!(err.message.contains("data_verify"), "{}", err.message);
 
-        // 2) compat_features mismatch.
+        // 2) Unknown compat_features and unknown global_flags bits on shared stay
+        //    forward-compatible and still open cleanly.
         let mut hdr = orig_hdr;
         hdr[CUBESTOR_OFF_COMPAT_FEATURES..CUBESTOR_OFF_COMPAT_FEATURES + 8]
-            .copy_from_slice(&1u64.to_ne_bytes());
+            .copy_from_slice(&(1u64 << 40).to_ne_bytes());
+        let unknown_flag = u64::from_ne_bytes(
+            hdr[CUBESTOR_OFF_FLAGS..CUBESTOR_OFF_FLAGS + 8]
+                .try_into()
+                .unwrap(),
+        ) | (1u64 << 40);
+        hdr[CUBESTOR_OFF_FLAGS..CUBESTOR_OFF_FLAGS + 8]
+            .copy_from_slice(&unknown_flag.to_ne_bytes());
         write_shared_hdr(&hdr);
-        let err = state.open_session("vol", false).err().unwrap();
-        assert_eq!(err.errno, libc::EINVAL);
-        assert!(err.message.contains("compat_features"), "{}", err.message);
+        let sess = state.open_session("vol", false).unwrap();
+        drop(sess);
 
         // 3) global_meta_offset / global_meta_bytes mismatch.
         let mut hdr = orig_hdr;

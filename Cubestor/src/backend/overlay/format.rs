@@ -1996,29 +1996,34 @@ pub fn apply_local_header(info: &mut CubestorInfo, raw: &[u8; CUBESTOR_HEADER_SI
     Ok(())
 }
 
-/// Return the first structural or feature metadata field that differs between a
-/// local overlay image and its shared baseline, or `None` when the pair matches.
+/// Return the first structural or known-feature metadata field that differs
+/// between a local overlay image and its shared baseline, or `None` when the
+/// pair matches.
 ///
-/// Only `CUBESTOR_G_F_FULL` is allowed to differ in `global_flags` (e.g. a
-/// prepared or locally modified overlay paired with a `FULL` shared baseline).
+/// `CUBESTOR_G_F_FULL`, unknown `compat_features`, and unknown `global_flags`
+/// bits are ignored here so a prepared local layer remains usable alongside a
+/// shared baseline carrying forward-compatible metadata written by a newer
+/// binary.
 pub fn overlay_pair_mismatch(local: &CubestorInfo, shared: &CubestorInfo) -> Option<&'static str> {
     let checks = [
         ("version", local.version == shared.version),
+        ("header_size", local.header_size == shared.header_size),
         ("block_size", local.block_size == shared.block_size),
         ("virtual_size", local.virtual_size == shared.virtual_size),
-        ("data_begin", local.data_begin == shared.data_begin),
+        ("chunk_blocks", local.chunk_blocks == shared.chunk_blocks),
+        ("chunk_count", local.chunk_count == shared.chunk_count),
+        (
+            "chunk_meta_offset",
+            local.chunk_meta_offset == shared.chunk_meta_offset,
+        ),
+        (
+            "chunk_meta_bytes",
+            local.chunk_meta_bytes == shared.chunk_meta_bytes,
+        ),
         (
             "local_header_begin",
             local.local_header_begin == shared.local_header_begin,
         ),
-        ("bitmap_begin", local.bitmap_begin == shared.bitmap_begin),
-        (
-            "alloc_bitmap_begin",
-            local.alloc_bitmap_begin == shared.alloc_bitmap_begin,
-        ),
-        ("block_count", local.block_count == shared.block_count),
-        ("entry_count", local.nentries == shared.nentries),
-        ("header_size", local.header_size == shared.header_size),
         ("journal_size", local.journal_size == shared.journal_size),
         (
             "journal_enabled",
@@ -2027,12 +2032,9 @@ pub fn overlay_pair_mismatch(local: &CubestorInfo, shared: &CubestorInfo) -> Opt
         ),
         ("data_verify", local.data_verify() == shared.data_verify()),
         (
-            "global_flags",
-            (local.global_flags & !CUBESTOR_G_F_FULL) == (shared.global_flags & !CUBESTOR_G_F_FULL),
-        ),
-        (
             "compat_features",
-            local.compat_features == shared.compat_features,
+            (local.compat_features & CUBESTOR_KNOWN_COMPAT_FEATURES)
+                == (shared.compat_features & CUBESTOR_KNOWN_COMPAT_FEATURES),
         ),
         (
             "incompat_features",
@@ -2046,16 +2048,17 @@ pub fn overlay_pair_mismatch(local: &CubestorInfo, shared: &CubestorInfo) -> Opt
             "global_meta_bytes",
             local.global_meta_bytes == shared.global_meta_bytes,
         ),
-        ("chunk_blocks", local.chunk_blocks == shared.chunk_blocks),
-        ("chunk_count", local.chunk_count == shared.chunk_count),
+        // Derived geometry fields checked after canonical on-disk fields so
+        // real header mismatches report the canonical field name while still
+        // catching hand-constructed `CubestorInfo` structs.
+        ("data_begin", local.data_begin == shared.data_begin),
+        ("bitmap_begin", local.bitmap_begin == shared.bitmap_begin),
         (
-            "chunk_meta_offset",
-            local.chunk_meta_offset == shared.chunk_meta_offset,
+            "alloc_bitmap_begin",
+            local.alloc_bitmap_begin == shared.alloc_bitmap_begin,
         ),
-        (
-            "chunk_meta_bytes",
-            local.chunk_meta_bytes == shared.chunk_meta_bytes,
-        ),
+        ("block_count", local.block_count == shared.block_count),
+        ("entry_count", local.nentries == shared.nentries),
     ];
     for (field, matches) in checks {
         if !matches {
@@ -2976,25 +2979,21 @@ mod tests {
             Some("data_verify")
         );
 
+        // Unknown compat_features and unknown global_flags bits are ignored for
+        // forward compatibility with newer peers.
         let mut compat_diff = shared.clone();
-        compat_diff.compat_features = 0x1;
-        assert_eq!(
-            overlay_pair_mismatch(&base, &compat_diff),
-            Some("compat_features")
-        );
+        compat_diff.compat_features = 1u64 << 40;
+        assert_eq!(overlay_pair_mismatch(&base, &compat_diff), None);
+
+        let mut flag_diff = shared.clone();
+        flag_diff.global_flags |= 1u64 << 40;
+        assert_eq!(overlay_pair_mismatch(&base, &flag_diff), None);
 
         let mut incompat_diff = shared.clone();
         incompat_diff.incompat_features = 0x1;
         assert_eq!(
             overlay_pair_mismatch(&base, &incompat_diff),
             Some("incompat_features")
-        );
-
-        let mut flag_diff = shared.clone();
-        flag_diff.global_flags |= 1u64 << 40;
-        assert_eq!(
-            overlay_pair_mismatch(&base, &flag_diff),
-            Some("global_flags")
         );
 
         let mut gm_off_diff = shared.clone();

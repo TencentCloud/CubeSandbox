@@ -152,11 +152,11 @@
 - 第一段元数据偏移与一段元数据长度
 - 日志预留长度、本地头位置
 - `global_meta_offset`、`global_meta_bytes`
-- `compat_features`、`incompat_features`
-- 除 `FULL` 外的全部 `global_flags`（包括 `JOURNAL`、`DATA_VERIFY` 及未知位）
+- 已知 `compat_features`、`incompat_features`
+- `JOURNAL` 与 `DATA_VERIFY` 全局标志（`FULL`、未知 `compat_features` 及未知 `global_flags` 位仍可安全忽略以保持前向兼容）
 - 分段 0 的数据起点
 
-字节序标记不符、版本超出 1、incompat 位不认识、块大小或分段布局非法，同样拒绝。
+字节序标记不符、版本低于 1、incompat 位不认识、块大小或分段布局非法，同样拒绝。
 
 每个分段有自己的映射缓存，按块大小一页懒加载。分配位图按页装入。`alloc_loaded_pages` 从分段 0 起连续计数。第一段元数据映射在内存里，后面各段元数据直接写回文件。
 

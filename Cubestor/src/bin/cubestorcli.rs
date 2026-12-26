@@ -2950,6 +2950,12 @@ fn clone_through_store(
         Err(error) => die_io(format!("flock {local_src}"), error),
     }
     let parent = load_info(parent_fd.as_raw_fd(), &local_src);
+    check_overlay_pair_metadata(
+        &parent,
+        &src_info,
+        &local_src,
+        &format!("{label}/{src_name}"),
+    );
     let template = clone_template(cache, &parent);
     let patch = (template != src_info.cache_template()).then_some(template);
     let delta = parent.sync_state == CUBESTOR_SYNC_SYNCED
@@ -3158,6 +3164,7 @@ fn cmd_clone(args: &[String]) {
         Err(e) => die_io(format!("flock {local_src}"), e),
     }
     let parent = load_info(parent_fd.as_raw_fd(), &local_src);
+    check_overlay_pair_metadata(&parent, &src_info, &local_src, &shared_src);
     let template = clone_template(cache, &parent);
     let patch = (template != src_info.cache_template()).then_some(template);
     let base_uuid = parent.uuid;
@@ -3237,7 +3244,7 @@ fn crash_at(point: &str) {
     }
 }
 
-fn check_sync_metadata(
+fn check_overlay_pair_metadata(
     local_info: &CubestorHeader,
     shared_info: &CubestorHeader,
     local_path: &str,
@@ -4331,7 +4338,7 @@ fn sync_images(
     let local_info = load_info(local_fd.as_raw_fd(), local_path);
     let shared_info = load_info_sink(shared_io, shared_path);
 
-    check_sync_metadata(&local_info, &shared_info, local_path, shared_path);
+    check_overlay_pair_metadata(&local_info, &shared_info, local_path, shared_path);
     check_sync_file_length(local_fd.as_raw_fd(), shared_io, local_path, shared_path);
     if local_info.sync_state != CUBESTOR_SYNC_UNSYNCED {
         if local_info.sync_state == CUBESTOR_SYNC_SYNCED {
@@ -6983,16 +6990,7 @@ fn cmd_export(args: &[String], overlay: bool) {
     let local = open_export_image(&local_path);
     let shared = shared_end.as_ref().map(|end| {
         let shared = open_shared_image(end, name);
-        if local.info.virtual_size != shared.info.virtual_size
-            || local.info.block_size != shared.info.block_size
-            || local.info.nentries != shared.info.nentries
-        {
-            die_coded(
-                ErrorCode::MetadataMismatch,
-                libc::EIO,
-                format!("{local_path} and {} metadata differs", shared.path),
-            );
-        }
+        check_overlay_pair_metadata(&local.info, &shared.info, &local_path, &shared.path);
         shared
     });
     let parent = open_follow_parent(local_dir, &local, follow_enabled);
@@ -7970,36 +7968,36 @@ fn materialize_local(
         }
         copied_prefix = true;
     }
-    let prefix_from = shared_info
-        .local_header_begin
-        .saturating_add(CUBESTOR_HEADER_SIZE as u64);
+    let prefix_from = shared_info.local_header_begin + CUBESTOR_HEADER_SIZE as u64;
     let align = data_alignment(shared_info.block_size);
     let standard_meta_end = (prefix_from + shared_info.journal_size).div_ceil(align) * align;
-    let copy_until = if shared_info.chunk_meta_offset > standard_meta_end {
-        shared_info.chunk_meta_offset
-    } else {
-        prefix_from.saturating_add(shared_info.journal_size)
-    };
-    if copy_until > prefix_from {
+    if shared_info.chunk_meta_offset > standard_meta_end {
         if let Err(e) = copy_range_timed(
             shared_fd.as_raw_fd(),
             local_fd.as_raw_fd(),
             prefix_from,
-            copy_until - prefix_from,
+            shared_info.chunk_meta_offset - prefix_from,
         ) {
             abandon(e);
         }
         copied_prefix = true;
-    }
-    if shared_info.global_meta_bytes > 0 {
-        let gm_start = shared_info.global_meta_offset;
-        let gm_end = gm_start.saturating_add(shared_info.global_meta_bytes);
-        let already_covered = gm_start >= prefix_from && gm_end <= copy_until;
-        if !already_covered {
+    } else {
+        if shared_info.journal_size > 0 {
             if let Err(e) = copy_range_timed(
                 shared_fd.as_raw_fd(),
                 local_fd.as_raw_fd(),
-                gm_start,
+                prefix_from,
+                shared_info.journal_size,
+            ) {
+                abandon(e);
+            }
+            copied_prefix = true;
+        }
+        if shared_info.global_meta_bytes > 0 {
+            if let Err(e) = copy_range_timed(
+                shared_fd.as_raw_fd(),
+                local_fd.as_raw_fd(),
+                shared_info.global_meta_offset,
                 shared_info.global_meta_bytes,
             ) {
                 abandon(e);
@@ -14348,5 +14346,85 @@ end
         check_sblk(16, 0x16);
         check_sblk(17, 0x17);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn materialize_local_copies_global_meta_in_both_prefix_layouts() {
+        use cubestor::backend::overlay::format::{
+            CUBESTOR_OFF_CHUNK_META_OFFSET, CUBESTOR_OFF_GLOBAL_META_BYTES,
+            CUBESTOR_OFF_GLOBAL_META_OFFSET,
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cubestor-prepare-global-meta-{}-{stamp}",
+            process::id()
+        ));
+        let local_dir = root.join("local");
+        let shared_dir = root.join("shared");
+        fs::create_dir_all(&local_dir).unwrap();
+        fs::create_dir_all(&shared_dir).unwrap();
+
+        let run_case = |name: &str, chunk_meta_offset: u64, gm_off: u64, gm_len: u64, fill: u8| {
+            let mut info =
+                CubestorHeader::with_block_size(4 << 20, name, "", CUBESTOR_BLOCK_SIZE).unwrap();
+            info.global_flags |= CUBESTOR_G_F_FULL;
+            info.global_meta_offset = gm_off;
+            info.global_meta_bytes = gm_len;
+            info.chunk_meta_offset = chunk_meta_offset;
+            let end = volume_image_len(
+                info.chunk_meta_offset,
+                info.chunk_meta_bytes,
+                info.chunk_blocks,
+                info.block_size,
+                info.chunk_count,
+            );
+            let shared_path = shared_dir.join(name);
+            let f = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&shared_path)
+                .unwrap();
+            f.set_len(end).unwrap();
+            let mut hdr = [0u8; CUBESTOR_HEADER_SIZE];
+            info.store(&mut hdr);
+            patch_u64(&mut hdr, CUBESTOR_OFF_GLOBAL_META_OFFSET, gm_off);
+            patch_u64(&mut hdr, CUBESTOR_OFF_GLOBAL_META_BYTES, gm_len);
+            patch_u64(&mut hdr, CUBESTOR_OFF_CHUNK_META_OFFSET, chunk_meta_offset);
+            pwrite_full(f.as_raw_fd(), &hdr, 0).unwrap();
+            let payload = vec![fill; gm_len as usize];
+            pwrite_full(f.as_raw_fd(), &payload, gm_off).unwrap();
+            drop(f);
+
+            materialize_local(
+                local_dir.to_str().unwrap(),
+                shared_dir.to_str().unwrap(),
+                name,
+                false,
+                LocalCacheOptions::default(),
+                0,
+            );
+
+            let local_path = local_dir.join(name);
+            let lf = fs::File::open(&local_path).unwrap();
+            let mut got = vec![0u8; gm_len as usize];
+            pread_full(lf.as_raw_fd(), &mut got, gm_off).unwrap();
+            assert_eq!(got, payload, "global_meta bytes must be copied for {name}");
+            let local_info = load_info(lf.as_raw_fd(), local_path.to_str().unwrap());
+            assert_eq!(local_info.global_meta_offset, gm_off);
+            assert_eq!(local_info.global_meta_bytes, gm_len);
+            assert_eq!(local_info.chunk_meta_offset, chunk_meta_offset);
+        };
+
+        // 1) global_meta inside standard 64 KiB prefix (chunk_meta_offset == standard_meta_end).
+        run_case("gm_standard", 65536, 8192, 8192, 0x5a);
+        // 2) global_meta inside extended prefix (chunk_meta_offset > standard_meta_end; covered by prefix copy).
+        run_case("gm_extended", 131072, 8192, 65536, 0xa5);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
