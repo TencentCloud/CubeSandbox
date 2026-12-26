@@ -38,17 +38,17 @@ use cubestor::backend::overlay::format::{
     bitmap_bytes, cache_policy_name, chunk_alloc_bitmap_begin, chunk_crc_begin, chunk_data_begin,
     chunk_delta_bitmap_begin, chunk_map_begin, chunk_meta_begin, crc32c, crc32c_zero_page,
     crc_bytes, cubestor_block as block_index, cubestor_is_block as is_block,
-    cubestor_is_cached as is_cached, data_alignment, decode_u32s, encode_u32s, header_load,
-    local_header_update, local_header_written, map_bytes, new_volume_uuid, overlay_pair_mismatch,
-    parse_size, patch_u32, patch_u64, set_global_flag, set_name, store_crc32c, unix_time,
-    valid_block_size, valid_export_name as valid_name, volume_image_len, CacheTemplate,
-    CubestorInfo as CubestorHeader, CUBESTOR_ABSENT, CUBESTOR_BLOCK_SIZE, CUBESTOR_FROM_SHARED,
-    CUBESTOR_G_F_FULL, CUBESTOR_HEADER_SIZE, CUBESTOR_ID_HASH_LEN, CUBESTOR_L_F_DELTA,
-    CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE,
-    CUBESTOR_L_INCOMPAT_BLOCK_REMAP, CUBESTOR_MAGIC, CUBESTOR_MAX_BLOCK_SIZE,
-    CUBESTOR_MIN_BLOCK_SIZE, CUBESTOR_OFF_CACHE_POLICY, CUBESTOR_OFF_LAST_SYNC_TIME,
-    CUBESTOR_OFF_MAGIC, CUBESTOR_OFF_PRIORITY, CUBESTOR_SYNC_SYNCED, CUBESTOR_SYNC_UNSYNCED,
-    CUBESTOR_ZERO, IMPORT_PREFIX,
+    cubestor_is_cached as is_cached, data_alignment, decode_u32s, encode_u32s, format_local_flags,
+    header_load, local_header_update, local_header_written, map_bytes, new_volume_uuid,
+    overlay_pair_mismatch, parse_size, patch_u32, patch_u64, set_global_flag, set_name,
+    store_crc32c, unix_time, valid_block_size, valid_export_name as valid_name, volume_image_len,
+    CacheTemplate, CubestorInfo as CubestorHeader, CUBESTOR_ABSENT, CUBESTOR_BLOCK_SIZE,
+    CUBESTOR_FROM_SHARED, CUBESTOR_G_F_FULL, CUBESTOR_HEADER_SIZE, CUBESTOR_ID_HASH_LEN,
+    CUBESTOR_L_F_DELTA, CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_L_F_READONLY,
+    CUBESTOR_L_F_RECLAIMABLE, CUBESTOR_L_INCOMPAT_BLOCK_REMAP, CUBESTOR_MAGIC,
+    CUBESTOR_MAX_BLOCK_SIZE, CUBESTOR_MIN_BLOCK_SIZE, CUBESTOR_OFF_CACHE_POLICY,
+    CUBESTOR_OFF_LAST_SYNC_TIME, CUBESTOR_OFF_MAGIC, CUBESTOR_OFF_PRIORITY, CUBESTOR_SYNC_SYNCED,
+    CUBESTOR_SYNC_UNSYNCED, CUBESTOR_ZERO, IMPORT_PREFIX,
 };
 use cubestor::backend::overlay::shared::{
     read_volume_header, volume_read, volume_write, DirectoryShared, SharedStore, SharedVolume,
@@ -5207,26 +5207,6 @@ fn cmd_mark_shared(args: &[String], family: DirFamily) {
 // ============================================================================
 // set-local-flags / clear-local-flags
 // ============================================================================
-
-fn format_local_flags(flags: u64) -> String {
-    let mut names = Vec::new();
-    for (name, bit) in [
-        ("follow", CUBESTOR_L_F_FOLLOW),
-        ("delta", CUBESTOR_L_F_DELTA),
-        ("fallback", CUBESTOR_L_F_FALLBACK),
-        ("reclaimable", CUBESTOR_L_F_RECLAIMABLE),
-        ("readonly", CUBESTOR_L_F_READONLY),
-    ] {
-        if (flags & bit) != 0 {
-            names.push(name);
-        }
-    }
-    if names.is_empty() {
-        "0".to_string()
-    } else {
-        names.join(" ")
-    }
-}
 
 fn set_local_flags_one(path: &str, mask: u64, clear: bool) {
     let p = Path::new(path);
@@ -13258,6 +13238,11 @@ mod tests {
                     | CUBESTOR_L_F_READONLY
             ),
             "follow delta fallback reclaimable readonly"
+        );
+        assert_eq!(format_local_flags(1u64 << 40), "0x10000000000");
+        assert_eq!(
+            format_local_flags(CUBESTOR_L_F_READONLY | (1u64 << 40)),
+            "readonly 0x10000000000"
         );
     }
 

@@ -145,11 +145,15 @@
 
 ## 打开时核对什么
 
-本地层与共享基线同时存在时，这些必须相等，否则拒绝：
+本地层与共享基线同时存在时，打开（以及 `sync`、`resize`、`reclaim`）要求以下字段必须相等，否则拒绝：
 
+- `version`、`header_size`、`virtual_size`
 - 块大小、每段块数、段数
 - 第一段元数据偏移与一段元数据长度
 - 日志预留长度、本地头位置
+- `global_meta_offset`、`global_meta_bytes`
+- `compat_features`、`incompat_features`
+- 除 `FULL` 外的全部 `global_flags`（包括 `JOURNAL`、`DATA_VERIFY` 及未知位）
 - 分段 0 的数据起点
 
 字节序标记不符、版本超出 1、incompat 位不认识、块大小或分段布局非法，同样拒绝。

@@ -97,9 +97,7 @@ pub const CUBESTOR_L_F_READONLY: u64 = 0x10;
 /// options (`--readonly`, `--reclaimable`, `set-local-flags`, `clear-local-flags`).
 pub const CUBESTOR_USER_LOCAL_FLAG_MASK: u64 = CUBESTOR_L_F_RECLAIMABLE | CUBESTOR_L_F_READONLY;
 
-pub const CUBESTOR_GLOBAL_FLAG_MASK: u64 =
-    CUBESTOR_G_F_FULL | CUBESTOR_G_F_JOURNAL | CUBESTOR_G_F_DATA_VERIFY;
-pub const CUBESTOR_LOCAL_FLAG_MASK: u64 = CUBESTOR_L_F_FOLLOW
+pub(crate) const CUBESTOR_LOCAL_FLAG_MASK: u64 = CUBESTOR_L_F_FOLLOW
     | CUBESTOR_L_F_DELTA
     | CUBESTOR_L_F_FALLBACK
     | CUBESTOR_L_F_RECLAIMABLE
@@ -1343,6 +1341,19 @@ pub fn cache_policy_name(code: u32) -> String {
     }
 }
 
+const LOCAL_FLAG_NAMES: &[(&str, u64)] = &[
+    ("follow", CUBESTOR_L_F_FOLLOW),
+    ("delta", CUBESTOR_L_F_DELTA),
+    ("fallback", CUBESTOR_L_F_FALLBACK),
+    ("reclaimable", CUBESTOR_L_F_RECLAIMABLE),
+    ("readonly", CUBESTOR_L_F_READONLY),
+];
+
+/// Format local-header flags as space-separated names plus hex for any unknown bits.
+pub fn format_local_flags(bits: u64) -> String {
+    named_flags(bits, LOCAL_FLAG_NAMES)
+}
+
 /// One image's stored metadata, in [`STORED_INFO_KEYS`] order.
 pub fn stored_info_lines(info: &CubestorInfo) -> Vec<(&'static str, String)> {
     let global_names: &[(&str, u64)] = &[
@@ -1350,16 +1361,9 @@ pub fn stored_info_lines(info: &CubestorInfo) -> Vec<(&'static str, String)> {
         ("journal", CUBESTOR_G_F_JOURNAL),
         ("data-verify", CUBESTOR_G_F_DATA_VERIFY),
     ];
-    let local_names: &[(&str, u64)] = &[
-        ("follow", CUBESTOR_L_F_FOLLOW),
-        ("delta", CUBESTOR_L_F_DELTA),
-        ("fallback", CUBESTOR_L_F_FALLBACK),
-        ("reclaimable", CUBESTOR_L_F_RECLAIMABLE),
-        ("readonly", CUBESTOR_L_F_READONLY),
-    ];
     let local_incompat_names: &[(&str, u64)] = &[("block-remap", CUBESTOR_L_INCOMPAT_BLOCK_REMAP)];
     let global_flags = named_flags(info.global_flags, global_names);
-    let local_flags = named_flags(info.local_flags, local_names);
+    let local_flags = format_local_flags(info.local_flags);
     let local_incompat_features = named_flags(info.local_incompat_features, local_incompat_names);
     // Global and local flags reuse the same bit numbers, so they cannot be ORed.
     let flags = [global_flags.as_str(), local_flags.as_str()]

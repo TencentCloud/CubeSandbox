@@ -143,11 +143,15 @@ Publishes dirty local blocks to the shared baseline, skipping unchanged `DELTA` 
 
 ## Open-time validation
 
-When both local and shared exist, open rejects mismatches in:
+When both local and shared exist, open (as well as `sync`, `resize`, and `reclaim`) rejects mismatches in:
 
+- `version`, `header_size`, `virtual_size`
 - `block_size`, `chunk_blocks`, `chunk_count`
 - `chunk_meta_offset`, `chunk_meta_bytes`
 - `journal_size`, `local_header_begin`
+- `global_meta_offset`, `global_meta_bytes`
+- `compat_features`, `incompat_features`
+- `global_flags` other than `FULL` (including `JOURNAL`, `DATA_VERIFY`, and unknown bits)
 - chunk 0 `data_begin`
 
 Wrong byte-order mark, version > 1, unrecognized `incompat_features`, or invalid geometry are also rejected.
