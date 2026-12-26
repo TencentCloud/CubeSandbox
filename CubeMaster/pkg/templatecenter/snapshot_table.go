@@ -238,46 +238,48 @@ func GetSnapshotRestoreSource(ctx context.Context, snapshotID string) (*RestoreS
 // outside this transaction and may fail; discovery can recover the plan on
 // a subsequent DELETE or tombstone reconciliation, even after replicas vanish.
 func releaseSnapshotArtifactReferences(ctx context.Context, snapshotID string, targets *templateCleanupTargets) error {
-	return store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var rec models.SnapshotRecord
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-			Where("snapshot_id = ?", snapshotID).First(&rec).Error; err != nil {
-			return err
-		}
-		ids := make(map[string]struct{})
-		if strings.TrimSpace(rec.CleanupArtifactIDsJSON) != "" {
-			var saved []string
-			if err := json.Unmarshal([]byte(rec.CleanupArtifactIDsJSON), &saved); err != nil {
+	return retryTransientLockError(ctx, func() error {
+		return store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			var rec models.SnapshotRecord
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+				Where("snapshot_id = ?", snapshotID).First(&rec).Error; err != nil {
 				return err
 			}
-			for _, id := range saved {
+			ids := make(map[string]struct{})
+			if strings.TrimSpace(rec.CleanupArtifactIDsJSON) != "" {
+				var saved []string
+				if err := json.Unmarshal([]byte(rec.CleanupArtifactIDsJSON), &saved); err != nil {
+					return err
+				}
+				for _, id := range saved {
+					ids[id] = struct{}{}
+				}
+			}
+			if rec.RootfsArtifactID != "" {
+				ids[rec.RootfsArtifactID] = struct{}{}
+			}
+			for id := range targets.ArtifactIDs {
 				ids[id] = struct{}{}
 			}
-		}
-		if rec.RootfsArtifactID != "" {
-			ids[rec.RootfsArtifactID] = struct{}{}
-		}
-		for id := range targets.ArtifactIDs {
-			ids[id] = struct{}{}
-		}
-		ordered := make([]string, 0, len(ids))
-		for id := range ids {
-			ordered = append(ordered, id)
-		}
-		sort.Strings(ordered)
-		payload, err := json.Marshal(ordered)
-		if err != nil {
-			return err
-		}
-		if err := updateSnapshotFieldsTx(tx, snapshotID, map[string]any{
-			"rootfs_artifact_id": "", "cleanup_artifact_ids_json": string(payload),
-		}); err != nil {
-			return err
-		}
-		// Flagged rows are unconfirmed node-side cleanup the orphan sweep must finish.
-		if err := tx.Unscoped().Where("template_id = ? AND cleanup_required = ?", snapshotID, false).Delete(&models.TemplateReplica{}).Error; err != nil {
-			return err
-		}
-		return tx.Unscoped().Where("template_id = ?", snapshotID).Delete(&models.TemplateDefinition{}).Error
+			ordered := make([]string, 0, len(ids))
+			for id := range ids {
+				ordered = append(ordered, id)
+			}
+			sort.Strings(ordered)
+			payload, err := json.Marshal(ordered)
+			if err != nil {
+				return err
+			}
+			if err := updateSnapshotFieldsTx(tx, snapshotID, map[string]any{
+				"rootfs_artifact_id": "", "cleanup_artifact_ids_json": string(payload),
+			}); err != nil {
+				return err
+			}
+			// Flagged rows are unconfirmed node-side cleanup the orphan sweep must finish.
+			if err := tx.Unscoped().Where("template_id = ? AND cleanup_required = ?", snapshotID, false).Delete(&models.TemplateReplica{}).Error; err != nil {
+				return err
+			}
+			return tx.Unscoped().Where("template_id = ?", snapshotID).Delete(&models.TemplateDefinition{}).Error
+		})
 	})
 }
