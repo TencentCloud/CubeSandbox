@@ -1237,6 +1237,12 @@ test_cubestor_release_and_runtime_wiring() {
   assert_contains "${env_example}" 'CUBE_CUBESTOR_CONTROL_SOCKET=/run/cubestor/cubestord.ctl'
   assert_contains "${env_example}" 'CUBE_CUBESTOR_CUBESTORD_IMAGE=cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:'
   assert_not_contains "${env_example}" 'CUBE_CUBESTOR_CUBESTORD_PATH='
+  assert_contains "${env_example}" '# CUBE_CUBESTOR_THREADS=16'
+  if grep -Eq '^CUBE_CUBESTOR_THREADS=' "${env_example}"; then
+    fail "env.example must keep CUBE_CUBESTOR_THREADS commented out so cubestord auto-derives threads"
+  fi
+  assert_contains "${install_sh}" 'NOTE: CUBE_CUBESTOR_THREADS=16 was commented out on upgrade'
+  assert_contains "${install_sh}" 'remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_THREADS"'
   assert_contains "${install_sh}" 'CUBE_CUBESTOR_CUBESTORD_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:'
   assert_contains "${install_sh}" 'CUBE_CUBESTOR_CUBESTORD_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cubestord:'
   assert_contains "${install_sh}" 'systemctl restart cube-sandbox-cubestor.service'
@@ -1270,12 +1276,30 @@ test_cubestor_release_and_runtime_wiring() {
   cat > "${old_env}" <<'EOF'
 CUBE_CUBESTOR_CONTROL_SOCKET=/run/cubestord.ctl
 CUBE_CUBESTOR_CUBESTORD_PATH=/usr/local/bin/cubestord
+CUBE_CUBESTOR_THREADS=16
 CUBE_CUBESTOR_CUBESTORD_IMAGE=
 EOF
   merge_env_three_way "${env_example}" "${old_env}" "" "" "${merged_env}" "${merged_diff}" 2>/dev/null
   assert_contains "${merged_env}" 'CUBE_CUBESTOR_CONTROL_SOCKET=/run/cubestor/cubestord.ctl'
   assert_contains "${merged_env}" 'CUBE_CUBESTOR_CUBESTORD_IMAGE=cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:'
   assert_not_contains "${merged_env}" 'CUBE_CUBESTOR_CUBESTORD_PATH'
+  if grep -Eq '^CUBE_CUBESTOR_THREADS=' "${merged_env}"; then
+    fail "legacy default CUBE_CUBESTOR_THREADS=16 must be commented out on upgrade"
+  fi
+  assert_contains "${merged_env}" '# CUBE_CUBESTOR_THREADS=16'
+  assert_contains "${merged_diff}" '  ^ CUBE_CUBESTOR_THREADS: 16 -> auto'
+  # Custom thread count is preserved across upgrades, and uncommenting 16 after
+  # upgrading to a baseline where it is commented out is also preserved.
+  cat > "${old_env}" <<'EOF'
+CUBE_CUBESTOR_THREADS=64
+EOF
+  merge_env_three_way "${env_example}" "${old_env}" "" "" "${merged_env}" "${merged_diff}" 2>/dev/null
+  assert_contains "${merged_env}" 'CUBE_CUBESTOR_THREADS=64'
+  cat > "${old_env}" <<'EOF'
+CUBE_CUBESTOR_THREADS=16
+EOF
+  merge_env_three_way "${env_example}" "${old_env}" "${env_example}" "" "${merged_env}" "${merged_diff}" 2>/dev/null
+  assert_contains "${merged_env}" 'CUBE_CUBESTOR_THREADS=16'
   cat > "${old_env}" <<'EOF'
 CUBE_CUBESTOR_CUBESTORD_IMAGE=my-registry.internal/cubestord:custom
 EOF
