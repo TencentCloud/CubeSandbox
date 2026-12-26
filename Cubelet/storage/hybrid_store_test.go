@@ -3741,7 +3741,7 @@ func TestCubestorStructuredJSONErrorMatching(t *testing.T) {
 				if isCubestorObjectBusy(err) || errors.Is(err, ErrCubestorBusy) {
 					t.Fatalf("unexpected busy match for %v", err)
 				}
-				if isCubestorAlreadyPublished(err) || isCubestorImportConflictError(err) {
+				if isCubestorAlreadyPublished(err) || isCubestorErrorCode(err, cubestorErrVolumeAlreadyExists) {
 					t.Fatalf("unexpected code match for %v", err)
 				}
 			})
