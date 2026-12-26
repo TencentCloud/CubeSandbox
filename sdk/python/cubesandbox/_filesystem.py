@@ -59,7 +59,7 @@ class Filesystem:
         headers.update(_user_headers(user))
 
         resp = self._sandbox._client.post(
-            f"http://{self._sandbox.get_host(ENVD_PORT)}/filesystem.Filesystem/{method}",
+            self._sandbox._data_url(ENVD_PORT, f"/filesystem.Filesystem/{method}"),
             json=req_payload,
             headers=headers,
         )
@@ -129,7 +129,7 @@ class Filesystem:
         headers = self._base_headers()
 
         resp = self._sandbox._client.get(
-            f"http://{self._sandbox.get_host(ENVD_PORT)}/files",
+            self._sandbox._data_url(ENVD_PORT, "/files"),
             params={"path": path, "username": effective_user},
             headers=headers,
         )
@@ -172,8 +172,9 @@ class Filesystem:
 
         body = data.encode("utf-8") if isinstance(data, str) else data
         params = {"path": path, "username": effective_user}
+        url = self._sandbox._data_url(ENVD_PORT, "/files")
         resp = self._sandbox._client.post(
-            f"http://{self._sandbox.get_host(ENVD_PORT)}/files",
+            url,
             params=params,
             headers=headers,
             content=body,
@@ -181,7 +182,7 @@ class Filesystem:
         if resp.status_code >= 400:
             multipart_headers = self._base_headers()
             resp = self._sandbox._client.post(
-                f"http://{self._sandbox.get_host(ENVD_PORT)}/files",
+                url,
                 params=params,
                 headers=multipart_headers,
                 files={"file": (path, body)},
@@ -268,7 +269,7 @@ class Filesystem:
         resp = self._sandbox._client.send(
             self._sandbox._client.build_request(
                 "POST",
-                f"http://{self._sandbox.get_host(ENVD_PORT)}/filesystem.Filesystem/WatchDir",
+                self._sandbox._data_url(ENVD_PORT, "/filesystem.Filesystem/WatchDir"),
                 content=envelope,
                 headers=headers,
             ),

@@ -15,6 +15,9 @@ class IPOverrideTransport(httpx.HTTPTransport):
 
     Equivalent to ``curl --resolve host:port:ip``.
     Used when ``CUBE_PROXY_NODE_IP`` is set to bypass DNS resolution of ``*.cube.app``.
+    For HTTPS requests, the virtual hostname is also forwarded as ``sni_hostname``
+    so TLS SNI and certificate verification match the sandbox host rather than the
+    proxy IP.
     """
 
     def __init__(self, ip: str, port: int, ssl_context: ssl.SSLContext | None = None, **kw):
@@ -23,22 +26,28 @@ class IPOverrideTransport(httpx.HTTPTransport):
         self._port = port
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
-        original_host = request.url.host
+        original_raw_host = request.url.raw_host
         url = request.url.copy_with(host=self._ip, port=self._port)
         # Buffer streaming request bodies before copying, otherwise
         # request.content may raise RequestNotRead for multipart uploads.
         request.read()
+        extensions = dict(request.extensions)
+        if request.url.scheme == "https" and original_raw_host and "sni_hostname" not in extensions:
+            # Pin TLS SNI and certificate hostname verification to the virtual
+            # sandbox host rather than self._ip (mirrors Node/Go SDKs).
+            extensions["sni_hostname"] = original_raw_host.decode("ascii")
+        raw_headers = list(request.headers.raw)
+        if original_raw_host and not any(k.lower() == b"host" for k, _ in raw_headers):
+            raw_headers.append((b"Host", original_raw_host))
         proxied = httpx.Request(
             method=request.method,
             url=url,
-            headers=[
-                (k, original_host if k.lower() == "host" else v)
-                for k, v in request.headers.raw
-            ],
+            headers=raw_headers,
             content=request.content,
-            # httpx carries per-request timeouts in extensions; without this
-            # the rebuilt request has none and proxied calls can block forever.
-            extensions=request.extensions,
+            # httpx carries per-request timeouts (and TLS SNI) in extensions;
+            # without this the rebuilt request has none and proxied calls can
+            # block forever or fail TLS verification against the proxy IP.
+            extensions=extensions,
         )
         return super().handle_request(proxied)
 

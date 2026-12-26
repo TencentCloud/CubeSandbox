@@ -319,6 +319,7 @@ print(Sandbox.list_v2())    # v2 API（支持过滤）
 | `CUBE_TEMPLATE_ID` | ✅ | — | 沙箱创建所用模板 ID |
 | `CUBE_PROXY_NODE_IP` | 远程时必填 | — | CubeProxy 节点 IP，绕过 DNS 解析 `*.cube.app` |
 | `CUBE_PROXY_PORT_HTTP` | | `80` | CubeProxy HTTP 端口 |
+| `CUBE_PROXY_SCHEME` | | `http` | 数据面协议（`http` / `https`）；端口为 `443` 时默认 `https`，其余默认 `http` |
 | `CUBE_SANDBOX_DOMAIN` | | `cube.app` | 沙箱域名后缀 |
 
 也可以通过 `Config` 对象显式传入：
@@ -419,6 +420,8 @@ with Sandbox.create(config=cfg) as sb:
 在 CubeSandbox 节点之外运行时，操作系统 DNS 无法解析 `*.cube.app`。
 设置 `CUBE_PROXY_NODE_IP` 以启用 `IPOverrideTransport`：所有数据面
 连接直接路由到该 IP，并保留虚拟 `Host` 请求头供 CubeProxy 路由。
+当 `CUBE_PROXY_SCHEME=https`（或 `CUBE_PROXY_PORT_HTTP=443`）时，TLS SNI
+与证书主机名校验也会绑定到虚拟沙箱域名而非代理节点 IP。
 
 ```
 不使用 CUBE_PROXY_NODE_IP：

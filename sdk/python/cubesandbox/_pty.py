@@ -242,7 +242,7 @@ class Pty:
         return headers
 
     def _url(self, method: str) -> str:
-        return f"http://{self._sandbox.get_host(ENVD_PORT)}/process.Process/{method}"
+        return self._sandbox._data_url(ENVD_PORT, f"/process.Process/{method}")
 
     def _unary(
         self,

@@ -1760,11 +1760,12 @@ class TestParseStream:
 class TestConfig:
     def test_defaults(self, monkeypatch):
         for k in ("CUBE_API_URL", "CUBE_TEMPLATE_ID", "CUBE_PROXY_NODE_IP",
-                  "CUBE_PROXY_PORT_HTTP", "CUBE_SANDBOX_DOMAIN"):
+                  "CUBE_PROXY_PORT_HTTP", "CUBE_PROXY_SCHEME", "CUBE_SANDBOX_DOMAIN"):
             monkeypatch.delenv(k, raising=False)
         cfg = Config()
         assert cfg.api_url == "http://127.0.0.1:3000"
         assert cfg.proxy_port == 80
+        assert cfg.proxy_scheme == "http"
         assert cfg.sandbox_domain == "cube.app"
         assert cfg.template_id is None
         assert cfg.proxy_node_ip is None
@@ -1778,13 +1779,40 @@ class TestConfig:
         monkeypatch.setenv("CUBE_TEMPLATE_ID",     "tpl-env")
         monkeypatch.setenv("CUBE_PROXY_NODE_IP",   "1.2.3.4")
         monkeypatch.setenv("CUBE_PROXY_PORT_HTTP", "9090")
+        monkeypatch.setenv("CUBE_PROXY_SCHEME",    "https")
         monkeypatch.setenv("CUBE_SANDBOX_DOMAIN",  "mybox.io")
         cfg = Config()
         assert cfg.api_url        == "http://1.2.3.4:3000"
         assert cfg.template_id    == "tpl-env"
         assert cfg.proxy_node_ip  == "1.2.3.4"
         assert cfg.proxy_port     == 9090
+        assert cfg.proxy_scheme   == "https"
         assert cfg.sandbox_domain == "mybox.io"
+
+    def test_proxy_scheme_normalization(self, monkeypatch):
+        monkeypatch.delenv("CUBE_PROXY_SCHEME", raising=False)
+        monkeypatch.delenv("CUBE_PROXY_PORT_HTTP", raising=False)
+
+        assert Config(proxy_scheme="HTTPS").proxy_scheme == "https"
+        assert Config(proxy_scheme=" http ").proxy_scheme == "http"
+        # Port 443 defaults to https; other ports default to http.
+        assert Config(proxy_port=443).proxy_scheme == "https"
+        assert Config(proxy_port=8443).proxy_scheme == "http"
+        # Explicit scheme wins over port-based fallback.
+        assert Config(proxy_scheme="http", proxy_port=443).proxy_scheme == "http"
+        assert Config(proxy_scheme="https", proxy_port=80).proxy_scheme == "https"
+        # Unrecognized or empty values fall back by port.
+        assert Config(proxy_scheme="ftp").proxy_scheme == "http"
+        assert Config(proxy_scheme="ftp", proxy_port=443).proxy_scheme == "https"
+        assert Config(proxy_scheme="   ", proxy_port=443).proxy_scheme == "https"
+        assert Config(proxy_scheme=None, proxy_port=443).proxy_scheme == "https"  # type: ignore[arg-type]
+
+        monkeypatch.setenv("CUBE_PROXY_PORT_HTTP", "443")
+        assert Config().proxy_scheme == "https"
+        monkeypatch.setenv("CUBE_PROXY_SCHEME", "http")
+        assert Config().proxy_scheme == "http"
+
+        assert "proxy_scheme='https'" in repr(Config(proxy_scheme="https"))
 
 
 # ── Commands submodule ────────────────────────────────────────────────────────
@@ -2666,6 +2694,313 @@ class TestIPOverrideTransport:
         ):
             transport.handle_request(req)
         assert captured["req"].extensions["timeout"] == timeout["timeout"]
+
+    def test_https_sets_sni_hostname_and_preserves_host(self):
+        from cubesandbox._transport import IPOverrideTransport
+
+        orig_ext = {"timeout": httpx.Timeout(5.0)}
+        req = httpx.Request(
+            "POST",
+            "https://49999-sb-tls.cube.app/execute",
+            content=b'{"code":"1+1"}',
+            extensions=orig_ext,
+        )
+        transport = IPOverrideTransport("127.0.0.1", 8443)
+        captured: dict[str, httpx.Request] = {}
+        with patch.object(
+            httpx.HTTPTransport,
+            "handle_request",
+            lambda self, request: captured.setdefault("req", request),
+        ):
+            transport.handle_request(req)
+
+        proxied = captured["req"]
+        assert proxied.url == httpx.URL("https://127.0.0.1:8443/execute")
+        assert proxied.headers["host"] == "49999-sb-tls.cube.app"
+        assert proxied.extensions["sni_hostname"] == "49999-sb-tls.cube.app"
+        assert proxied.extensions["timeout"] == orig_ext["timeout"]
+        # Original request.extensions must not be mutated in place.
+        assert "sni_hostname" not in orig_ext
+
+    def test_http_does_not_set_sni_hostname(self):
+        from cubesandbox._transport import IPOverrideTransport
+
+        req = httpx.Request("GET", "http://49983-sb-test.cube.app/health")
+        transport = IPOverrideTransport("127.0.0.1", 8080)
+        captured: dict[str, httpx.Request] = {}
+        with patch.object(
+            httpx.HTTPTransport,
+            "handle_request",
+            lambda self, request: captured.setdefault("req", request),
+        ):
+            transport.handle_request(req)
+
+        proxied = captured["req"]
+        assert proxied.url == httpx.URL("http://127.0.0.1:8080/health")
+        assert proxied.headers["host"] == "49983-sb-test.cube.app"
+        assert "sni_hostname" not in proxied.extensions
+
+    def test_preserves_explicit_sni_hostname(self):
+        from cubesandbox._transport import IPOverrideTransport
+
+        req = httpx.Request(
+            "GET",
+            "https://49999-sb-tls.cube.app/health",
+            extensions={"sni_hostname": "override.cube.app"},
+        )
+        transport = IPOverrideTransport("127.0.0.1", 8443)
+        captured: dict[str, httpx.Request] = {}
+        with patch.object(
+            httpx.HTTPTransport,
+            "handle_request",
+            lambda self, request: captured.setdefault("req", request),
+        ):
+            transport.handle_request(req)
+
+        assert captured["req"].extensions["sni_hostname"] == "override.cube.app"
+
+    def test_missing_host_header_filled_from_original_url(self):
+        from cubesandbox._transport import IPOverrideTransport
+
+        req = httpx.Request("GET", "https://49983-sb-test.cube.app/health")
+        del req.headers["host"]
+        transport = IPOverrideTransport("127.0.0.1", 8443)
+        captured: dict[str, httpx.Request] = {}
+        with patch.object(
+            httpx.HTTPTransport,
+            "handle_request",
+            lambda self, request: captured.setdefault("req", request),
+        ):
+            transport.handle_request(req)
+
+        assert captured["req"].headers["host"] == "49983-sb-test.cube.app"
+
+    def test_https_real_tls_sni_and_cert_verification(self, tmp_path):
+        """Real TLS handshake through IPOverrideTransport sends virtual SNI
+        and passes X.509 hostname verification against the virtual host SAN."""
+        import shutil
+        import ssl
+        import subprocess
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        from cubesandbox._transport import IPOverrideTransport
+
+        if shutil.which("openssl") is None:
+            pytest.skip("openssl binary not available")
+
+        virtual_host = "49999-sb-tls.cube.app"
+        key_path = tmp_path / "key.pem"
+        cert_path = tmp_path / "cert.pem"
+        # Cert SAN names ONLY the virtual host (not 127.0.0.1), so verification
+        # succeeds if and only if sni_hostname is forwarded to start_tls.
+        subprocess.run(
+            [
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-keyout", str(key_path), "-out", str(cert_path), "-days", "1",
+                "-subj", "/CN=cube-test",
+                "-addext", f"subjectAltName=DNS:{virtual_host}",
+            ],
+            check=True,
+            capture_output=True,
+        )
+
+        captured: dict[str, str | None] = {"sni": None, "host": None}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                captured["host"] = self.headers.get("Host")
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+
+        def _sni_cb(ssl_sock, server_name, ctx):
+            captured["sni"] = server_name
+
+        server_ctx.sni_callback = _sni_cb
+        server.socket = server_ctx.wrap_socket(server.socket, server_side=True)
+        port = server.server_address[1]
+
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client_ctx = ssl.create_default_context(cafile=str(cert_path))
+            transport = IPOverrideTransport("127.0.0.1", port, ssl_context=client_ctx)
+            with httpx.Client(transport=transport) as client:
+                resp = client.get(f"https://{virtual_host}/health")
+            assert resp.status_code == 200
+            assert resp.text == "ok"
+            assert captured["sni"] == virtual_host
+            assert captured["host"] == virtual_host
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+
+# ── proxy_scheme across all data-plane URLs ───────────────────────────────────
+
+class TestProxySchemeDataPlane:
+    """Every data-plane call must honor Config.proxy_scheme (CUBE_PROXY_SCHEME)."""
+
+    @staticmethod
+    def _https_sandbox(**cfg_overrides) -> Sandbox:
+        cfg = make_config(proxy_scheme="https", **cfg_overrides)
+        return Sandbox(dict(SANDBOX_DATA), config=cfg)
+
+    def test_get_mcp_url_uses_proxy_scheme(self, monkeypatch):
+        monkeypatch.delenv("CUBE_PROXY_SCHEME", raising=False)
+        assert self._https_sandbox().get_mcp_url() == f"https://50005-{SANDBOX_ID}.{DOMAIN}/mcp"
+        port443_sb = Sandbox(dict(SANDBOX_DATA), config=make_config(proxy_port=443))
+        assert port443_sb.get_mcp_url() == f"https://50005-{SANDBOX_ID}.{DOMAIN}/mcp"
+        http_sb = Sandbox(dict(SANDBOX_DATA), config=make_config(proxy_scheme="http", proxy_port=443))
+        assert http_sb.get_mcp_url() == f"http://50005-{SANDBOX_ID}.{DOMAIN}/mcp"
+
+    def test_run_code_uses_https(self):
+        sb = self._https_sandbox()
+        seen: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(str(request.url))
+            body = b'{"type":"result","text":"2","is_main_result":true}\n'
+            return httpx.Response(200, content=body)
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        with patch.object(sb, "_build_data_client", return_value=client):
+            ex = sb.run_code("1 + 1")
+
+        assert ex.text == "2"
+        assert seen == [f"https://49999-{SANDBOX_ID}.{DOMAIN}/execute"]
+
+    def test_is_running_uses_https(self):
+        sb = self._https_sandbox()
+        seen: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(str(request.url))
+            return httpx.Response(200)
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        with patch.object(sb, "get_info", return_value=SimpleNamespace(state="running")), \
+                patch.object(sb, "_build_data_client", return_value=client):
+            assert sb.is_running() is True
+
+        assert seen == [f"https://49983-{SANDBOX_ID}.{DOMAIN}/health"]
+
+    def test_commands_run_uses_https(self):
+        sb = self._https_sandbox()
+        seen: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(str(request.url))
+            body = b"".join([
+                connect_envelope(0, '{"event":{"end":{"exitCode":0,"exited":true}}}'),
+                connect_envelope(0x02, "{}"),
+            ])
+            return httpx.Response(200, stream=httpx.ByteStream(body))
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        with patch.object(sb, "_build_data_client", return_value=client):
+            res = sb.commands.run("echo hi")
+
+        assert res.exit_code == 0
+        assert seen == [f"https://49983-{SANDBOX_ID}.{DOMAIN}/process.Process/Start"]
+
+    def test_filesystem_operations_use_https(self):
+        sb = self._https_sandbox()
+        seen: list[tuple[str, str]] = []
+        write_attempts = {"n": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append((request.method, f"{request.url.scheme}://{request.url.host}{request.url.path}"))
+            if request.url.path == "/filesystem.Filesystem/Stat":
+                return httpx.Response(200, json={"entry": {"name": "a"}})
+            if request.url.path == "/files" and request.method == "GET":
+                return httpx.Response(200, text="hello")
+            if request.url.path == "/files" and request.method == "POST":
+                write_attempts["n"] += 1
+                # Fail first attempt to exercise multipart fallback URL as well.
+                return httpx.Response(415 if write_attempts["n"] == 1 else 200)
+            if request.url.path == "/filesystem.Filesystem/WatchDir":
+                return httpx.Response(200, stream=httpx.ByteStream(connect_envelope(0x02, "{}")))
+            raise AssertionError(f"unexpected request: {request.method} {request.url}")
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        with patch.object(sb, "_build_data_client", return_value=client):
+            assert sb.files.stat("/a") == {"name": "a"}
+            assert sb.files.read("/a") == "hello"
+            sb.files.write("/a", "hi")
+            with sb.files.watch_dir("/tmp") as watcher:
+                assert list(watcher) == []
+
+        base = f"https://49983-{SANDBOX_ID}.{DOMAIN}"
+        assert seen == [
+            ("POST", f"{base}/filesystem.Filesystem/Stat"),
+            ("GET", f"{base}/files"),
+            ("POST", f"{base}/files"),
+            ("POST", f"{base}/files"),
+            ("POST", f"{base}/filesystem.Filesystem/WatchDir"),
+        ]
+
+    def test_pty_operations_use_https(self):
+        from cubesandbox._pty import PtySize
+
+        sb = self._https_sandbox()
+        seen: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(str(request.url))
+            if request.url.path == "/process.Process/Start":
+                body = b"".join([
+                    connect_envelope(0, '{"event":{"start":{"pid":42}}}'),
+                    connect_envelope(0, '{"event":{"end":{"exitCode":0,"exited":true}}}'),
+                    connect_envelope(0x02, "{}"),
+                ])
+                return httpx.Response(200, stream=httpx.ByteStream(body))
+            if request.url.path == "/process.Process/SendSignal":
+                return httpx.Response(200, json={})
+            raise AssertionError(f"unexpected request: {request.url}")
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        with patch.object(sb, "_build_data_client", return_value=client):
+            handle = sb.pty.create(PtySize(rows=24, cols=80))
+            assert handle.pid == 42
+            assert handle.wait() == 0
+            assert sb.pty.kill(42) is True
+
+        base = f"https://49983-{SANDBOX_ID}.{DOMAIN}"
+        assert seen == [
+            f"{base}/process.Process/Start",
+            f"{base}/process.Process/SendSignal",
+        ]
+
+    def test_env_proxy_scheme_flows_through_create_and_connect(self, monkeypatch):
+        monkeypatch.setenv("CUBE_PROXY_SCHEME", "https")
+        monkeypatch.setenv("CUBE_TEMPLATE_ID", "tpl-test")
+        monkeypatch.delenv("CUBE_PROXY_PORT_HTTP", raising=False)
+
+        with patch("cubesandbox.sandbox.requests.Session.post", return_value=mock_response(SANDBOX_DATA)):
+            created = Sandbox.create()
+            connected = Sandbox.connect(SANDBOX_ID)
+
+        assert created.get_mcp_url() == f"https://50005-{SANDBOX_ID}.{DOMAIN}/mcp"
+        assert connected.get_mcp_url() == f"https://50005-{SANDBOX_ID}.{DOMAIN}/mcp"
+
+    def test_mutated_config_proxy_scheme_is_normalized(self, monkeypatch):
+        monkeypatch.delenv("CUBE_PROXY_SCHEME", raising=False)
+        cfg = make_config(proxy_port=443)
+        sb = Sandbox(dict(SANDBOX_DATA), config=cfg)
+        cfg.proxy_scheme = "  HTTPS  "
+        assert sb.get_mcp_url() == f"https://50005-{SANDBOX_ID}.{DOMAIN}/mcp"
+        cfg.proxy_scheme = ""
+        assert sb.get_mcp_url() == f"https://50005-{SANDBOX_ID}.{DOMAIN}/mcp"
 
 
 # ── close / __del__ ───────────────────────────────────────────────────────────
