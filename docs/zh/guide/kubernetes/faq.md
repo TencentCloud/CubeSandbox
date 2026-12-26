@@ -441,16 +441,15 @@ kubectl -n cube-system logs <cube-node-pod> -c cube-egress-net --tail=100
 
 ### `helm uninstall` 后节点上数据还在
 
-设计如此。卸载只删 Chart 管理的对象。计算节点上常见残留：
+设计如此。卸载只删 Chart 管理的对象。由于节点 bootstrap 和 Big Pod 会在宿主机创建挂载（例如 `/data/cubelet` 的 loopback XFS 挂载、`prepare-shared-mounts` 绑定挂载、`/run/cube-node-mntns/anchor` 以及 `/data/cubelet/storage/` 下的 Cubestor/JuiceFS `Bidirectional` 挂载），直接执行 `rm -rf /data/cubelet` 会报 `Device or resource busy`。推荐在各计算节点运行 Chart 附带的清理脚本，先卸载相关挂载再删除残留目录：
 
 ```bash
-sudo rm -rf /data/cubelet /data/cube-shim /data/cube-shared /data/snapshot_pack \
-  /data/log/Cubelet /data/log/CubeShim /data/log/CubeVmm \
-  /usr/local/services/cubetoolbox /var/lib/cube-node-bootstrap /tmp/cube \
-  /data/cubelet-xfs.img
+sudo ./deploy/kubernetes/chart/scripts/cleanup-node-host.sh
 ```
 
-PVM 内核还需卸包、改 GRUB、reboot。也可用 Chart 附带的 `deploy/kubernetes/chart/scripts/cleanup-node-host.sh`。
+如改为手动清理，请先卸载 `/data/cubelet` 下的 Cubestor/JuiceFS 子挂载（`/data/cubelet/storage/cubestor/share`、`/data/cubelet/storage/jfs`；旧版 `Bidirectional` 节点还需卸载 `/data/cubelet/state`），再卸载宿主机挂载（`/data/cubelet`、`/data/cube-shim`、`/data/cube-shared`、`/tmp/cube`、`/run/cube-node-mntns/anchor`、`/run/cube-node-mntns`；若 `/data/shared` 是 Big Pod 自绑定挂载而非运维独立磁盘/NFS，也一并卸载），随后再删除 `/data/cubelet`、`/data/cube-shim`、`/data/cube-shared`、`/data/snapshot_pack`、`/data/log/Cubelet`、`/data/log/CubeShim`、`/data/log/CubeVmm`、`/usr/local/services/cubetoolbox`、`/var/lib/cube-node-bootstrap`、`/tmp/cube` 和 `/data/cubelet-xfs.img`。
+
+PVM 内核还需卸包、改 GRUB、reboot。
 
 PVC/PV 是否删除取决于实际 StorageClass 的 `reclaimPolicy`（TKE 的 `cube-cbs-wffc` 常见为 `Delete`；`Retain` 则会留下）。
 
