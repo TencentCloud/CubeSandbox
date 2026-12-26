@@ -7,7 +7,8 @@ import (
 	"github.com/cilium/ebpf"
 )
 
-// reapDNSState expires DNS-related state. Called from the session reaper tick.
+// reapDNSState expires DNS-related state on its own periodic ticker goroutine
+// started by StartSessionReaper.
 func reapDNSState() {
 	// eBPF stores expiration timestamps against CLOCK_MONOTONIC nanoseconds.
 	now, err := currentNS()

@@ -213,9 +213,8 @@ func TestRecordSessionUsageCountsClassesAndDistinctSNATPorts(t *testing.T) {
 		sandboxIP1 = uint32(2)
 		sandboxIP2 = uint32(3)
 	)
-	snatPortUsageByNodeIP := make(map[uint32]snatPortUsage)
-	sessionsBySandboxIPAndPacketClass := make(map[sessionUsageKey]uint64)
-	portsInUse := make(map[snatPort]struct{})
+	var reaper sessionReaper
+	snatPortUsageByNodeIP, sessionsBySandboxIPAndPacketClass := reaper.newUsageMaps()
 	sessions := []natSession{
 		{NodeIP: nodeIP, NodePort: 30000, VMIP: sandboxIP1, PacketClass: packetClassSNAT},
 		{NodeIP: nodeIP, NodePort: 30001, VMIP: sandboxIP1, PacketClass: packetClassSNAT},
@@ -226,7 +225,7 @@ func TestRecordSessionUsageCountsClassesAndDistinctSNATPorts(t *testing.T) {
 		{NodeIP: nodeIP, NodePort: 30004, VMIP: sandboxIP2, PacketClass: packetClassPortMapping},
 	}
 	for i := range sessions {
-		recordSessionUsage(snatPortUsageByNodeIP, sessionsBySandboxIPAndPacketClass, portsInUse, &sessions[i])
+		reaper.recordUsage(snatPortUsageByNodeIP, sessionsBySandboxIPAndPacketClass, &sessions[i])
 	}
 
 	want := snatPortUsage{portsInUse: 3}
@@ -243,6 +242,31 @@ func TestRecordSessionUsageCountsClassesAndDistinctSNATPorts(t *testing.T) {
 	}
 	if !reflect.DeepEqual(sessionsBySandboxIPAndPacketClass, wantSessions) {
 		t.Fatalf("sessions by sandbox IP and packet class=%v, want=%v", sessionsBySandboxIPAndPacketClass, wantSessions)
+	}
+
+	// Second tick: newUsageMaps calls resetPortBitsets() so previously seen ports
+	// are cleared and counted fresh without retaining ports from the prior tick.
+	snatPortUsageByNodeIP, sessionsBySandboxIPAndPacketClass = reaper.newUsageMaps()
+	secondTickSessions := []natSession{
+		{NodeIP: nodeIP, NodePort: 30000, VMIP: sandboxIP1, PacketClass: packetClassSNAT},
+		{NodeIP: nodeIP, NodePort: 30000, VMIP: sandboxIP2, PacketClass: packetClassSNAT},
+		{NodeIP: nodeIP, NodePort: 30005, VMIP: sandboxIP1, PacketClass: packetClassHairpin},
+	}
+	for i := range secondTickSessions {
+		reaper.recordUsage(snatPortUsageByNodeIP, sessionsBySandboxIPAndPacketClass, &secondTickSessions[i])
+	}
+
+	wantSecondTick := snatPortUsage{portsInUse: 2}
+	if got := snatPortUsageByNodeIP[nodeIP]; got != wantSecondTick {
+		t.Fatalf("second tick usage=%+v, want=%+v", got, wantSecondTick)
+	}
+	wantSecondTickSessions := map[sessionUsageKey]uint64{
+		{sandboxIP: sandboxIP1, packetClass: packetClassSNAT}:    1,
+		{sandboxIP: sandboxIP2, packetClass: packetClassSNAT}:    1,
+		{sandboxIP: sandboxIP1, packetClass: packetClassHairpin}: 1,
+	}
+	if !reflect.DeepEqual(sessionsBySandboxIPAndPacketClass, wantSecondTickSessions) {
+		t.Fatalf("second tick sessions=%v, want=%v", sessionsBySandboxIPAndPacketClass, wantSecondTickSessions)
 	}
 }
 
@@ -288,8 +312,6 @@ func TestSessionUsageSnapshotIsImmutable(t *testing.T) {
 	sessionKey := sessionUsageKey{sandboxIP: 2, packetClass: packetClassSNAT}
 	sessionSource := map[sessionUsageKey]uint64{sessionKey: 7}
 	publishSessionUsage(source, sessionSource, now)
-	source[1] = snatPortUsage{portsInUse: 99}
-	sessionSource[sessionKey] = 99
 
 	first, err := readCachedSNATPortUsage(now)
 	if err != nil {
@@ -314,6 +336,14 @@ func TestSessionUsageSnapshotIsImmutable(t *testing.T) {
 	}
 	if sessions[sessionKey] != 7 {
 		t.Fatalf("cached sessions=%v, want snat=7", sessions)
+	}
+	sessions[sessionKey] = 99
+	sessionsAgain, err := readCachedSessionUsage(now)
+	if err != nil {
+		t.Fatalf("second readCachedSessionUsage returned error: %v", err)
+	}
+	if sessionsAgain[sessionKey] != 7 {
+		t.Fatalf("cached sessions after caller mutation=%v, want snat=7", sessionsAgain)
 	}
 }
 
