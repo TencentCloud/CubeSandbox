@@ -97,6 +97,16 @@ class Config:
 PAUSE_RESUME_REQUEST_TIMEOUT_S = 160.0
 SNAPSHOT_REQUEST_TIMEOUT_S = 280.0
 
+# How long Sandbox.connect and Sandbox.resume keep calling while CubeAPI
+# answers 503 + Retry-After (or 202 for resume), for example because the
+# resume of a paused sandbox continues on the server after the request budget
+# ran out. It outlasts the server's resume budget (create_timeout_insec, 600s
+# by default, starting once the per-sandbox lock is acquired) plus a lock
+# wait (one in-flight resume or pause, at most that same budget) and
+# bookkeeping. An operator who raises create_timeout_insec above ~600s should
+# pass their own deadline of about twice that value; no request runs past it.
+RESUME_RETRY_BUDGET_S = 720.0
+
 
 def _auth_headers(cfg: "Config") -> dict[str, str]:
     """Return the ``X-API-Key`` header when an API key is configured.
