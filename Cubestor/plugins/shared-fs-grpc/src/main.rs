@@ -37,6 +37,15 @@ struct CliArgs {
     listen: String,
     dir: PathBuf,
     allow_non_loopback: bool,
+    fast_clone: bool,
+}
+
+fn parse_bool(value: &str) -> Result<bool, String> {
+    match value {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => Err(format!("invalid boolean '{other}'")),
+    }
 }
 
 fn parse_args<I>(mut args: I) -> Result<Option<CliArgs>, String>
@@ -46,6 +55,7 @@ where
     let mut listen = "127.0.0.1:50051".to_string();
     let mut dir: Option<String> = None;
     let mut allow_non_loopback = false;
+    let mut fast_clone = true;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--listen" => {
@@ -62,16 +72,31 @@ where
             "--allow-non-loopback" => {
                 allow_non_loopback = true;
             }
+            "--fast-clone" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--fast-clone requires true|false".to_string())?;
+                fast_clone = parse_bool(&raw)?;
+            }
+            other if other.starts_with("--fast-clone=") => {
+                let raw = &other["--fast-clone=".len()..];
+                fast_clone = parse_bool(raw)?;
+            }
+            "--no-fast-clone" => {
+                fast_clone = false;
+            }
             "-h" | "--help" => {
                 println!(
-                    "Usage: cubestor-shared-fs-grpc --dir PATH [--listen ADDR:PORT] [--allow-non-loopback]\n\
+                    "Usage: cubestor-shared-fs-grpc --dir PATH [--listen ADDR:PORT] [--allow-non-loopback] [--fast-clone=BOOL | --no-fast-clone]\n\
                      \n\
                      Forwards shared volume listing, open/read/write/sync, and namespace calls \
                      to files in PATH.\n\
                      \n\
                      By default --listen only accepts loopback addresses because this reference \
                      gRPC service has no built-in TLS or authentication. Pass --allow-non-loopback \
-                     to bind a non-loopback address inside a trusted isolated network."
+                     to bind a non-loopback address inside a trusted isolated network.\n\
+                     Pass --fast-clone=false (or --no-fast-clone) to omit CAP_FAST_CLONE and \
+                     disable new hard-link clones on backing stores without fast CoW copy."
                 );
                 return Ok(None);
             }
@@ -83,6 +108,7 @@ where
         listen,
         dir: PathBuf::from(dir),
         allow_non_loopback,
+        fast_clone,
     }))
 }
 
@@ -124,10 +150,11 @@ async fn run() -> Result<(), String> {
         );
     }
     eprintln!(
-        "cubestor-shared-fs-grpc listening on {bound} dir {}",
-        cfg.dir.display()
+        "cubestor-shared-fs-grpc listening on {bound} dir {} fast-clone {}",
+        cfg.dir.display(),
+        cfg.fast_clone
     );
-    cubestor_shared_fs_grpc::client::serve_listener(cfg.dir, listener)
+    cubestor_shared_fs_grpc::client::serve_listener_with_options(cfg.dir, listener, cfg.fast_clone)
         .await
         .map_err(|error| error.to_string())
 }
@@ -176,5 +203,36 @@ mod tests {
         assert_eq!(cfg.listen, "0.0.0.0:50051");
         assert_eq!(cfg.dir, PathBuf::from("/tmp"));
         assert!(cfg.allow_non_loopback);
+        assert!(cfg.fast_clone);
+    }
+
+    #[test]
+    fn parse_args_handles_fast_clone_flags() {
+        let off_eq = parse_args(
+            ["--dir", "/tmp", "--fast-clone=false"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!off_eq.fast_clone);
+
+        let off_no = parse_args(
+            ["--dir", "/tmp", "--no-fast-clone"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!off_no.fast_clone);
+
+        let on = parse_args(
+            ["--dir", "/tmp", "--fast-clone", "true"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(on.fast_clone);
     }
 }

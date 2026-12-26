@@ -112,6 +112,10 @@ follow = true
 # refuse to open, sync, or check --fix local images carrying bit 0x1. Set
 # local-block-remap = false if you need to roll back to an older binary.
 # local-block-remap = true
+# Create an O(1) hard link in the shared store on overlay `clone` when the
+# cache template is unchanged and the parent is not in `FALLBACK`, deferring
+# real shared cloning until `sync`, `shared-fallback`, `resize`, or `check --fix`.
+# shared-fast-clone = true
 # shared-fallback-low = 0
 # shared-fallback-high = 0
 # Process-wide storage limits for this daemon. 0, the default, does not limit.

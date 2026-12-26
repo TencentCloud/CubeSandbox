@@ -61,6 +61,11 @@ Control operations are also v1 and optional. Older plugins may provide data oper
 - `zero_range`: zero a byte range without changing volume length (hole punching is optional).
 - `sync_namespace`: persist creation, rename and removal metadata (may be a no-op on object stores without directories).
 
+Optional clone/link extensions:
+
+- `cubestor_shared_plugin_clone_v1` (gRPC `CloneVolume`): fast server-side copy (`FICLONE` / `copy_file_range` / read-write fallback).
+- `cubestor_shared_plugin_link_v1` (gRPC `LinkVolume` / `MaterializeVolume`): O(1) hard-link clone (`link_volume`) and copy-on-write break-link (`materialize_volume`) for `shared-fast-clone`. Plugins and gRPC servers advertise support via `CUBESTOR_SHARED_CAP_FAST_CLONE` (`1 << 2`) in `capabilities()`; older `.so` plugins, older gRPC servers, or servers started with `cubestor-shared-fs-grpc --fast-clone=false` omit that capability bit so `clone` skips `link_volume` and degrades directly to regular copy (while existing hard-linked volumes can still materialize cleanly). All three backends enforce an `st_nlink > 1 -> EMLINK` guard on writable opens so hard-linked baselines cannot be corrupted in place.
+
 gRPC exposes the same operation set with per-call error codes in responses. Future RPCs can be added incrementally, whereas an in-process `.so` plugin either omits the entire control table or implements all v1 entries.
 
 ## Atomic import

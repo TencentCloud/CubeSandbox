@@ -154,6 +154,10 @@ pub enum BackendConfig {
         /// Default policy for newly prepared sparse local overlay images:
         /// decouple local physical block numbers and `alloc_bitmap` from shared.
         local_block_remap: bool,
+        /// Default policy for overlay `clone`: create an O(1) hard link in the
+        /// shared store and defer real shared cloning until `sync`,
+        /// `shared-fallback`, `resize`, or `check --fix`.
+        shared_fast_clone: bool,
         local_ratelimit: RateSpec,
         shared_ratelimit: RateSpec,
         reclaim: crate::backend::overlay::reclaim::ReclaimSettings,
@@ -248,6 +252,7 @@ const OVERLAY_KEYS: &[&str] = &[
     "local-cache-writebehind-max-age-ms",
     "local-cache-writebehind-max-dirty",
     "local-block-remap",
+    "shared-fast-clone",
     "reclaim",
     "reclaim-low",
     "reclaim-high",
@@ -670,7 +675,7 @@ fn apply_flag(
             let v = take_val(args, i, inline, &format!("--{name}"))?;
             insert(sections, "backend", name, v, "command line")?;
         }
-        "local-block-remap" => {
+        "local-block-remap" | "shared-fast-clone" => {
             let v = match inline {
                 Some(v) => v,
                 None => match args.get(*i + 1) {
@@ -1017,6 +1022,10 @@ fn assemble(
                 Some(v) => parse_bool(v)?,
                 None => true,
             };
+            let shared_fast_clone = match sections.backend.get("shared-fast-clone") {
+                Some(v) => parse_bool(v)?,
+                None => true,
+            };
             let reclaim = parse_reclaim_settings(&sections.backend)?;
             let local_ratelimit = parse_rw_limit(&sections.backend, "local")?;
             let shared_ratelimit = parse_rw_limit(&sections.backend, "shared")?;
@@ -1036,6 +1045,7 @@ fn assemble(
                 local_cache_policy,
                 writebehind,
                 local_block_remap,
+                shared_fast_clone,
                 local_ratelimit,
                 shared_ratelimit,
                 reclaim,
@@ -1056,6 +1066,7 @@ fn assemble(
                     "shared-cache-max-io",
                     "shared-meta-cache",
                     "local-block-remap",
+                    "shared-fast-clone",
                     "reclaim",
                     "reclaim-low",
                     "reclaim-high",
@@ -1452,6 +1463,7 @@ pub fn build_backend_with_verify(
             local_cache_policy,
             writebehind,
             local_block_remap: _,
+            shared_fast_clone: _,
             local_ratelimit,
             shared_ratelimit,
             reclaim,
@@ -2281,6 +2293,76 @@ sync-bandwidth = 100M
         ];
         let err = super::load(&local).unwrap_err();
         assert!(err.contains("local-block-remap"), "{err}");
+    }
+
+    #[test]
+    fn shared_fast_clone_parses_overlay_and_rejects_local_backend() {
+        let base = vec![
+            "cubestord".to_string(),
+            "--backend".to_string(),
+            "overlay".to_string(),
+            "--frontend".to_string(),
+            "nbd".to_string(),
+            "--listen".to_string(),
+            "127.0.0.1:10809".to_string(),
+            "--local-dir".to_string(),
+            "/tmp/local".to_string(),
+            "--shared-dir".to_string(),
+            "/tmp/shared".to_string(),
+        ];
+        let (cfg, _) = super::load(&base).unwrap();
+        match cfg.backend {
+            super::BackendConfig::Overlay {
+                shared_fast_clone, ..
+            } => assert!(shared_fast_clone),
+            other => panic!("expected overlay backend, got {other:?}"),
+        }
+
+        let mut on = base.clone();
+        on.push("--shared-fast-clone=true".to_string());
+        let (cfg, _) = super::load(&on).unwrap();
+        match cfg.backend {
+            super::BackendConfig::Overlay {
+                shared_fast_clone, ..
+            } => assert!(shared_fast_clone),
+            other => panic!("expected overlay backend, got {other:?}"),
+        }
+
+        let mut off = base.clone();
+        off.push("--shared-fast-clone".to_string());
+        off.push("false".to_string());
+        let (cfg, _) = super::load(&off).unwrap();
+        match cfg.backend {
+            super::BackendConfig::Overlay {
+                shared_fast_clone, ..
+            } => assert!(!shared_fast_clone),
+            other => panic!("expected overlay backend, got {other:?}"),
+        }
+
+        let mut flag_only = base;
+        flag_only.push("--shared-fast-clone".to_string());
+        let (cfg, _) = super::load(&flag_only).unwrap();
+        match cfg.backend {
+            super::BackendConfig::Overlay {
+                shared_fast_clone, ..
+            } => assert!(shared_fast_clone),
+            other => panic!("expected overlay backend, got {other:?}"),
+        }
+
+        let local = vec![
+            "cubestord".to_string(),
+            "--backend".to_string(),
+            "local".to_string(),
+            "--frontend".to_string(),
+            "nbd".to_string(),
+            "--listen".to_string(),
+            "127.0.0.1:10809".to_string(),
+            "--dir".to_string(),
+            "/tmp/local".to_string(),
+            "--shared-fast-clone=true".to_string(),
+        ];
+        let err = super::load(&local).unwrap_err();
+        assert!(err.contains("shared-fast-clone"), "{err}");
     }
 
     fn local_cache_settings(args: &[String]) -> (super::LocalCachePolicy, usize, u64, u64, u64) {

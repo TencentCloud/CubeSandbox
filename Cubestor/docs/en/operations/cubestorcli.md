@@ -188,6 +188,7 @@ Both policies are `writebehind`. The global threshold is `2097152` bytes and the
 | `SRC DST` (`--src` / `--dst` on overlay) | Source and destination volume names |
 | `--follow true\|false` | Whether unchanged pages may read from the immutable local parent (default `false`) |
 | `--readonly` | Make the cloned local image read-only. This does not make it reclaimable. |
+| `--shared-fast-clone[=BOOL]` | Overlay only (default `true`). Override `[backend] shared-fast-clone`: create an O(1) hard link in shared when the cache template is unchanged and the parent is not in `FALLBACK` (supporting synced baselines, live unsynced volumes, and multi-level chains; shared-only clones without a local source still require a `FULL` baseline), deferring real shared copy until `sync`, `shared-fallback`, `resize`, or `check --fix`. Degrades to full copy if hard-linking is unsupported or hits `LINK_MAX` (`ENOTSUP`, `ENOSYS`, `EXDEV`, `EPERM`, `EACCES`, `EMLINK`). |
 | `--priority` / `--type` | Same as `create`; default priority 0 |
 | `--local-cache-policy` / `--local-cache-writebehind-threshold` | Replace the corresponding [child template field](#per-volume-cache-settings) and initialize it in any local copy |
 | `--dir` / `--shared-dir` / `--local-dir` | Override configured directories |

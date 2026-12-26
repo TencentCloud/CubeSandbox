@@ -47,4 +47,9 @@ After upgrading again, compare `info` with the saved values. If the template was
 - Always upgrade `cubestord` and `cubestorcli` together on a node; older binaries safely refuse to open, `sync`, or `check --fix` a local image carrying `0x1` instead of mis-parsing or rebuilding it;
 - If newly prepared local layers must remain directly openable by an older binary during a rollout, explicitly set `local-block-remap = false`; to roll back a node after remap local files exist, first `sync` any unsynced remap local images, remove those local files, downgrade the binaries, and re-`prepare` from shared.
 
+**Shared fast clone** (`shared-fast-clone = true` by default) creates POSIX hard links in the shared store, sets `CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE` (`0x2`) in `local_incompat_features` until materialization completes, and relies on the `st_nlink > 1 -> EMLINK` write guard in `cubestord`, `cubestorcli`, `.so` plugins, and `cubestor-shared-fs-grpc`:
+
+- Local downgrade or daemon/CLI version mismatch on an unmaterialized local clone is safely refused by older binaries via `local_incompat_features` (`ENOTSUP`);
+- However, older binaries on another node opening a cross-node `prepare`d volume (or an unflagged unsynced parent that was hard-linked) lack the `st_nlink > 1 -> EMLINK` guard; during a rolling upgrade of an existing cluster with mixed old/new nodes, explicitly set `shared-fast-clone = false` (or `cubestor-shared-fs-grpc --fast-clone=false`) until **every** node and shared-store plugin/server that may write shared volumes has been upgraded, then re-enable it.
+
 Field-level detail lives in [volume format](../design/volume-format.md) and [data plane](../design/data-plane.md).

@@ -29,6 +29,7 @@ use crate::core::{Error, Result};
 
 pub const SHARED_PLUGIN_ABI: u32 = 1;
 pub const SHARED_CAP_FALLBACK: u32 = 1;
+pub const SHARED_CAP_FAST_CLONE: u32 = 1 << 2;
 
 #[repr(C)]
 struct PluginV1 {
@@ -86,6 +87,16 @@ struct RenameV1 {
 
 type RenameExportFn = unsafe extern "C" fn(*mut *const RenameV1) -> c_int;
 
+#[repr(C)]
+struct LinkV1 {
+    abi_version: u32,
+    link_volume:
+        Option<unsafe extern "C" fn(*const c_char, *const c_char, *mut c_char, usize) -> c_int>,
+    materialize_volume: Option<unsafe extern "C" fn(*const c_char, *mut c_char, usize) -> c_int>,
+}
+
+type LinkExportFn = unsafe extern "C" fn(*mut *const LinkV1) -> c_int;
+
 static LOADED: Mutex<Option<String>> = Mutex::new(None);
 
 struct PluginStore {
@@ -99,6 +110,7 @@ struct PluginLifetime {
     control: *const ControlV1,
     clone: *const CloneV1,
     rename: Option<RenameFn>,
+    link: *const LinkV1,
 }
 
 struct PluginVolume {
@@ -237,6 +249,13 @@ unsafe fn load_vtable(library: *mut c_void, config: &str) -> Result<PluginStore>
             return Err(err);
         }
     };
+    let link = match load_link(library) {
+        Ok(link) => link,
+        Err(err) => {
+            (*vtable).shutdown.unwrap()();
+            return Err(err);
+        }
+    };
     Ok(PluginStore {
         lifetime: Arc::new(PluginLifetime {
             library,
@@ -244,6 +263,7 @@ unsafe fn load_vtable(library: *mut c_void, config: &str) -> Result<PluginStore>
             control,
             clone,
             rename,
+            link,
         }),
         caps,
     })
@@ -348,6 +368,36 @@ unsafe fn load_rename(library: *mut c_void) -> Result<Option<RenameFn>> {
     Ok(Some(rename))
 }
 
+/// # Safety
+/// `library` must be a valid non-null handle returned by `libc::dlopen`.
+unsafe fn load_link(library: *mut c_void) -> Result<*const LinkV1> {
+    let symbol = CString::new("cubestor_shared_plugin_link_v1").unwrap();
+    libc::dlerror();
+    let export = libc::dlsym(library, symbol.as_ptr());
+    if export.is_null() || !dl_error_clear() {
+        return Ok(std::ptr::null());
+    }
+    let export: LinkExportFn = std::mem::transmute(export);
+    let mut vtable: *const LinkV1 = std::ptr::null();
+    let rc = export(&mut vtable);
+    if rc != 0 || vtable.is_null() {
+        return Err(Error::new(
+            if rc == 0 { libc::EINVAL } else { rc },
+            "shared plugin did not return a link vtable",
+        ));
+    }
+    if (*vtable).abi_version != 1 {
+        return Err(Error::einval(format!(
+            "shared plugin link abi {} is not supported",
+            (*vtable).abi_version
+        )));
+    }
+    if (*vtable).link_volume.is_none() || (*vtable).materialize_volume.is_none() {
+        return Err(Error::einval("shared plugin link vtable is incomplete"));
+    }
+    Ok(vtable)
+}
+
 fn dl_error_clear() -> bool {
     // SAFETY: `dlerror` returns a thread-local C string pointer or NULL.
     unsafe { libc::dlerror().is_null() }
@@ -419,6 +469,7 @@ impl SharedStore for PluginStore {
     fn capabilities(&self) -> SharedCapabilities {
         SharedCapabilities {
             shared_fallback: self.caps & SHARED_CAP_FALLBACK != 0,
+            fast_clone: (self.caps & SHARED_CAP_FAST_CLONE != 0) && !self.lifetime.link.is_null(),
         }
     }
 
@@ -563,6 +614,59 @@ impl SharedStore for PluginStore {
             return Err(Error::new(
                 rc,
                 plugin_message(&err, &format!("rename shared {src} -> {dst}")),
+            ));
+        }
+        Ok(())
+    }
+
+    fn link_volume(&self, src: &str, dst: &str) -> Result<()> {
+        if self.lifetime.link.is_null() {
+            return Err(Error::enotsup("shared plugin cannot hard-link volumes"));
+        }
+        // SAFETY: `link` was validated at load time and stays alive via `self.lifetime`.
+        let link_fn = unsafe { (*self.lifetime.link).link_volume }
+            .ok_or_else(|| Error::enotsup("shared plugin cannot hard-link volumes"))?;
+        let c_src = CString::new(src.as_bytes())
+            .map_err(|_| Error::einval(format!("invalid shared volume name {src}")))?;
+        let c_dst = CString::new(dst.as_bytes())
+            .map_err(|_| Error::einval(format!("invalid shared volume name {dst}")))?;
+        let mut err = [0u8; 256];
+        // SAFETY: `link_fn` came from the validated link vtable backed by
+        // `self.lifetime`; pointer arguments remain valid for the call.
+        let rc = unsafe {
+            link_fn(
+                c_src.as_ptr(),
+                c_dst.as_ptr(),
+                err.as_mut_ptr() as *mut c_char,
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(Error::new(
+                rc,
+                plugin_message(&err, &format!("link shared {src} -> {dst}")),
+            ));
+        }
+        Ok(())
+    }
+
+    fn materialize_volume(&self, name: &str) -> Result<()> {
+        if self.lifetime.link.is_null() {
+            return Err(Error::enotsup("shared plugin cannot materialize volumes"));
+        }
+        // SAFETY: `link` was validated at load time and stays alive via `self.lifetime`.
+        let mat_fn = unsafe { (*self.lifetime.link).materialize_volume }
+            .ok_or_else(|| Error::enotsup("shared plugin cannot materialize volumes"))?;
+        let c_name = CString::new(name.as_bytes())
+            .map_err(|_| Error::einval(format!("invalid shared volume name {name}")))?;
+        let mut err = [0u8; 256];
+        // SAFETY: `mat_fn` came from the validated link vtable backed by
+        // `self.lifetime`; pointer arguments remain valid for the call.
+        let rc = unsafe { mat_fn(c_name.as_ptr(), err.as_mut_ptr() as *mut c_char, err.len()) };
+        if rc != 0 {
+            return Err(Error::new(
+                rc,
+                plugin_message(&err, &format!("materialize shared {name}")),
             ));
         }
         Ok(())
@@ -1142,5 +1246,416 @@ mod tests {
             Err(error) => format!("errno {}", error.errno),
         };
         (problems, backslash)
+    }
+
+    #[test]
+    fn clone_link_materialize_and_races_across_all_backends() {
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Barrier;
+
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let library = plugin_library();
+        for (label, kind) in [
+            ("builtin", StoreKind::Builtin),
+            ("so", StoreKind::So),
+            ("grpc", StoreKind::Grpc),
+        ] {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!("cubestor-link-{label}-{stamp}"));
+            fs::create_dir_all(&dir).unwrap();
+            let store: std::sync::Arc<dyn SharedStore> = match kind {
+                StoreKind::Builtin => std::sync::Arc::new(
+                    crate::backend::overlay::shared::DirectoryShared::open(&dir).unwrap(),
+                ),
+                StoreKind::So => load_shared_plugin(&library, &dir.to_string_lossy()).unwrap(),
+                StoreKind::Grpc => {
+                    let endpoint = cubestor_shared_fs_grpc::spawn(&dir).unwrap();
+                    crate::plugins::shared_grpc::connect_shared_grpc(&endpoint).unwrap()
+                }
+            };
+
+            // Seed a parent baseline file.
+            assert!(
+                store.capabilities().fast_clone,
+                "{label}: store must advertise CAP_FAST_CLONE"
+            );
+            let payload = vec![0x5Au8; 256 * 1024];
+            fs::write(dir.join("parent"), &payload).unwrap();
+
+            // 1. clone_volume creates an independent copy on all 3 backends.
+            store.clone_volume("parent", "cloned").unwrap();
+            assert_eq!(fs::metadata(dir.join("cloned")).unwrap().nlink(), 1);
+            assert_ne!(
+                fs::metadata(dir.join("parent")).unwrap().ino(),
+                fs::metadata(dir.join("cloned")).unwrap().ino(),
+                "{label}: clone_volume must allocate a distinct inode"
+            );
+            assert_eq!(fs::read(dir.join("cloned")).unwrap(), payload);
+            assert_eq!(
+                store.clone_volume("parent", "cloned").unwrap_err().errno,
+                libc::EEXIST
+            );
+            assert_eq!(
+                store.clone_volume("missing", "x").unwrap_err().errno,
+                libc::ENOENT
+            );
+            assert!(store.remove_volume("cloned").unwrap());
+
+            // 2. link_volume creates an O(1) hard link and enforces EMLINK on writable opens.
+            store.link_volume("parent", "child").unwrap();
+            let parent_meta = fs::metadata(dir.join("parent")).unwrap();
+            let child_meta = fs::metadata(dir.join("child")).unwrap();
+            assert_eq!(
+                parent_meta.ino(),
+                child_meta.ino(),
+                "{label}: hard link inode"
+            );
+            assert_eq!(parent_meta.nlink(), 2, "{label}: nlink == 2");
+            assert_eq!(
+                store.link_volume("parent", "child").unwrap_err().errno,
+                libc::EEXIST
+            );
+            assert_eq!(
+                store.link_volume("missing", "y").unwrap_err().errno,
+                libc::ENOENT
+            );
+
+            // Writable open on either link must be rejected with EMLINK.
+            assert_eq!(
+                store.open_volume("child", true).err().unwrap().errno,
+                libc::EMLINK,
+                "{label}: child writable open must return EMLINK"
+            );
+            assert_eq!(
+                store.open_volume("parent", true).err().unwrap().errno,
+                libc::EMLINK,
+                "{label}: parent writable open must return EMLINK"
+            );
+
+            // Read-only open + flock succeeds on hard-linked volume.
+            let ro = store.open_volume("child", false).unwrap();
+            assert!(ro.lock_exclusive(true).unwrap());
+            ro.unlock().unwrap();
+            let mut buf = vec![0u8; 4096];
+            ro.read_at(0, &mut buf).unwrap();
+            assert_eq!(buf, vec![0x5Au8; 4096]);
+            drop(ro);
+
+            // Temp files are hidden from list_volumes on all 3 backends.
+            fs::write(dir.join(".cubestor.materialize.child.99.1"), b"tmp").unwrap();
+            let listed = store.list_volumes().unwrap();
+            assert!(
+                !listed
+                    .iter()
+                    .any(|n| n.starts_with(".cubestor.materialize.")),
+                "{label}: temp file leaked into list_volumes: {listed:?}"
+            );
+            let _ = fs::remove_file(dir.join(".cubestor.materialize.child.99.1"));
+
+            // 3. materialize_volume breaks link cleanly, isolates writes, and is idempotent.
+            store.materialize_volume("child").unwrap();
+            let child_after = fs::metadata(dir.join("child")).unwrap();
+            assert_eq!(child_after.nlink(), 1, "{label}: child nlink == 1");
+            assert_eq!(
+                fs::metadata(dir.join("parent")).unwrap().nlink(),
+                1,
+                "{label}: parent nlink == 1"
+            );
+            assert_ne!(child_after.ino(), parent_meta.ino(), "{label}: new inode");
+            assert_eq!(fs::read(dir.join("child")).unwrap(), payload);
+
+            // Mutate child and confirm parent is untouched.
+            let rw = store.open_volume("child", true).unwrap();
+            rw.write_at(0, b"CHILD-MUTATED!").unwrap();
+            rw.sync_data().unwrap();
+            drop(rw);
+            assert_eq!(&fs::read(dir.join("parent")).unwrap()[..14], &[0x5Au8; 14]);
+            assert_eq!(
+                &fs::read(dir.join("child")).unwrap()[..14],
+                b"CHILD-MUTATED!"
+            );
+
+            // Second materialize_volume is an O(1) idempotent no-op preserving writes and inode.
+            store.materialize_volume("child").unwrap();
+            assert_eq!(
+                fs::metadata(dir.join("child")).unwrap().ino(),
+                child_after.ino(),
+                "{label}: idempotent materialize must not replace inode"
+            );
+            assert_eq!(
+                &fs::read(dir.join("child")).unwrap()[..14],
+                b"CHILD-MUTATED!"
+            );
+            assert_eq!(
+                store.materialize_volume("no-such-vol").unwrap_err().errno,
+                libc::ENOENT
+            );
+
+            // 4. Parent unlinked before materialize -> child already nlink == 1 -> no-op.
+            store.link_volume("parent", "orphan_src").unwrap();
+            store.link_volume("orphan_src", "orphan_dst").unwrap();
+            assert!(store.remove_volume("orphan_src").unwrap());
+            assert!(store.remove_volume("parent").unwrap());
+            let orphan_ino = fs::metadata(dir.join("orphan_dst")).unwrap().ino();
+            assert_eq!(fs::metadata(dir.join("orphan_dst")).unwrap().nlink(), 1);
+            store.materialize_volume("orphan_dst").unwrap();
+            assert_eq!(
+                fs::metadata(dir.join("orphan_dst")).unwrap().ino(),
+                orphan_ino,
+                "{label}: already-sole-link materialize must keep inode"
+            );
+            let rw = store.open_volume("orphan_dst", true).unwrap();
+            drop(rw);
+
+            // Restore parent for race tests.
+            fs::write(dir.join("parent"), vec![0x33u8; 2 * 1024 * 1024]).unwrap();
+
+            // 5. Race test: concurrent materialize_volume + immediate winner write.
+            // A slower concurrent materializer must NEVER overwrite the winner's write.
+            for round in 0..4 {
+                let cname = format!("race_mat_{round}");
+                store.link_volume("parent", &cname).unwrap();
+                let threads = 6usize;
+                let barrier = std::sync::Arc::new(Barrier::new(threads));
+                let wrote = std::sync::Arc::new(AtomicBool::new(false));
+                let marker = format!("WIN-ROUND-{round:04}").into_bytes();
+                std::thread::scope(|s| {
+                    for _ in 0..threads {
+                        let store = std::sync::Arc::clone(&store);
+                        let barrier = std::sync::Arc::clone(&barrier);
+                        let wrote = std::sync::Arc::clone(&wrote);
+                        let cname = cname.clone();
+                        let marker = marker.clone();
+                        s.spawn(move || {
+                            barrier.wait();
+                            store.materialize_volume(&cname).unwrap();
+                            if !wrote.swap(true, Ordering::AcqRel) {
+                                let vol = store.open_volume(&cname, true).unwrap();
+                                vol.write_at(0, &marker).unwrap();
+                                vol.sync_data().unwrap();
+                            }
+                        });
+                    }
+                });
+                assert!(wrote.load(Ordering::Acquire));
+                assert_eq!(fs::metadata(dir.join(&cname)).unwrap().nlink(), 1);
+                let got = fs::read(dir.join(&cname)).unwrap();
+                assert_eq!(
+                    &got[..marker.len()],
+                    marker.as_slice(),
+                    "{label}: slower materializer clobbered winner write in round {round}"
+                );
+                assert_eq!(
+                    &fs::read(dir.join("parent")).unwrap()[..marker.len()],
+                    vec![0x33u8; marker.len()].as_slice(),
+                    "{label}: parent corrupted in round {round}"
+                );
+                assert!(store.remove_volume(&cname).unwrap());
+            }
+
+            // 6. Race test: delete vs materialize must never resurrect a deleted volume
+            // and must leave no stray staging files behind.
+            for round in 0..4 {
+                let cname = format!("race_del_{round}");
+                store.link_volume("parent", &cname).unwrap();
+                let barrier = std::sync::Arc::new(Barrier::new(2));
+                let (mres, dres) = std::thread::scope(|s| {
+                    let st1 = std::sync::Arc::clone(&store);
+                    let b1 = std::sync::Arc::clone(&barrier);
+                    let n1 = cname.clone();
+                    let h1 = s.spawn(move || {
+                        b1.wait();
+                        st1.materialize_volume(&n1)
+                    });
+                    let st2 = std::sync::Arc::clone(&store);
+                    let b2 = std::sync::Arc::clone(&barrier);
+                    let n2 = cname.clone();
+                    let h2 = s.spawn(move || {
+                        b2.wait();
+                        st2.remove_volume(&n2)
+                    });
+                    (h1.join().unwrap(), h2.join().unwrap())
+                });
+                assert!(dres.unwrap(), "{label}: remove_volume returned false");
+                match mres {
+                    Ok(()) => {
+                        // Either materialize finished before delete (volume now gone),
+                        // or materialize saw ENOENT after delete. Either way, if delete
+                        // ran after materialize, volume is gone!
+                        assert!(
+                            !dir.join(&cname).exists(),
+                            "{label}: deleted volume resurrected in round {round}"
+                        );
+                    }
+                    Err(err) => {
+                        assert_eq!(err.errno, libc::ENOENT, "{label}: unexpected err {err}");
+                        assert!(
+                            !dir.join(&cname).exists(),
+                            "{label}: deleted volume resurrected after ENOENT in round {round}"
+                        );
+                    }
+                }
+            }
+
+            // Verify zero leftover `.cubestor.materialize.*` files.
+            for entry in fs::read_dir(&dir).unwrap() {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                assert!(
+                    !name.starts_with(".cubestor.materialize."),
+                    "{label}: leaked temp file {name}"
+                );
+            }
+
+            drop(store);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn old_so_plugin_without_link_v1_degrades_with_enotsup() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("cubestor-old-so-{stamp}"));
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("old_plugin.rs");
+        let so_path = dir.join("libold_plugin.so");
+        fs::write(
+            &src,
+            r#"
+use std::ffi::{c_char, c_int, c_void};
+
+#[repr(C)]
+pub struct V1 {
+    abi_version: u32,
+    init: Option<unsafe extern "C" fn(*const c_char, *mut c_char, usize) -> c_int>,
+    deinit: Option<unsafe extern "C" fn()>,
+    capabilities: Option<unsafe extern "C" fn() -> u32>,
+    list_volumes: Option<unsafe extern "C" fn(*mut *mut *mut c_char, *mut usize, *mut c_char, usize) -> c_int>,
+    free_list: Option<unsafe extern "C" fn(*mut *mut c_char, usize)>,
+    open_volume: Option<unsafe extern "C" fn(*const c_char, c_int, *mut *mut c_void, *mut c_char, usize) -> c_int>,
+    close_volume: Option<unsafe extern "C" fn(*mut c_void)>,
+    read_at: Option<unsafe extern "C" fn(*mut c_void, u64, *mut u8, usize, *mut c_char, usize) -> c_int>,
+    write_at: Option<unsafe extern "C" fn(*mut c_void, u64, *const u8, usize, *mut c_char, usize) -> c_int>,
+    get_size: Option<unsafe extern "C" fn(*mut c_void, *mut u64, *mut c_char, usize) -> c_int>,
+    sync_data: Option<unsafe extern "C" fn(*mut c_void, *mut c_char, usize) -> c_int>,
+}
+
+unsafe extern "C" fn init(_: *const c_char, _: *mut c_char, _: usize) -> c_int { 0 }
+unsafe extern "C" fn deinit() {}
+unsafe extern "C" fn caps() -> u32 { 0 }
+unsafe extern "C" fn list(_: *mut *mut *mut c_char, count: *mut usize, _: *mut c_char, _: usize) -> c_int { *count = 0; 0 }
+unsafe extern "C" fn free_list(_: *mut *mut c_char, _: usize) {}
+unsafe extern "C" fn open_vol(_: *const c_char, _: c_int, _: *mut *mut c_void, _: *mut c_char, _: usize) -> c_int { 2 }
+unsafe extern "C" fn close_vol(_: *mut c_void) {}
+unsafe extern "C" fn read_at(_: *mut c_void, _: u64, _: *mut u8, _: usize, _: *mut c_char, _: usize) -> c_int { 5 }
+unsafe extern "C" fn write_at(_: *mut c_void, _: u64, _: *const u8, _: usize, _: *mut c_char, _: usize) -> c_int { 5 }
+unsafe extern "C" fn get_size(_: *mut c_void, _: *mut u64, _: *mut c_char, _: usize) -> c_int { 5 }
+unsafe extern "C" fn sync_data(_: *mut c_void, _: *mut c_char, _: usize) -> c_int { 0 }
+
+static TABLE: V1 = V1 {
+    abi_version: 1,
+    init: Some(init),
+    deinit: Some(deinit),
+    capabilities: Some(caps),
+    list_volumes: Some(list),
+    free_list: Some(free_list),
+    open_volume: Some(open_vol),
+    close_volume: Some(close_vol),
+    read_at: Some(read_at),
+    write_at: Some(write_at),
+    get_size: Some(get_size),
+    sync_data: Some(sync_data),
+};
+
+#[no_mangle]
+pub unsafe extern "C" fn cubestor_shared_plugin_v1(out: *mut *const V1) -> c_int {
+    if out.is_null() {
+        return 22;
+    }
+    *out = &TABLE;
+    0
+}
+"#,
+        )
+        .unwrap();
+        let status = std::process::Command::new("rustc")
+            .arg("--edition=2021")
+            .arg("--crate-type=cdylib")
+            .arg(&src)
+            .arg("-o")
+            .arg(&so_path)
+            .status()
+            .expect("compile old .so plugin");
+        assert!(status.success());
+
+        let store = load_shared_plugin(&so_path, &dir.to_string_lossy()).unwrap();
+        assert!(
+            !store.capabilities().fast_clone,
+            "plugin without link_v1 must not advertise fast_clone"
+        );
+        assert_eq!(
+            store.clone_volume("a", "b").unwrap_err().errno,
+            libc::ENOTSUP
+        );
+        assert_eq!(
+            store.link_volume("a", "b").unwrap_err().errno,
+            libc::ENOTSUP
+        );
+        assert_eq!(
+            store.materialize_volume("a").unwrap_err().errno,
+            libc::ENOTSUP
+        );
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn so_plugin_init_sweeps_stale_materialize_temps_only() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let library = plugin_library();
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("cubestor-so-stale-tmp-{stamp}"));
+        fs::create_dir_all(&dir).unwrap();
+        let old_tmp = dir.join(".cubestor.materialize.old.1.1");
+        let fresh_tmp = dir.join(".cubestor.materialize.fresh.1.2");
+        let vol = dir.join("vol");
+        fs::write(&old_tmp, b"old").unwrap();
+        fs::write(&fresh_tmp, b"fresh").unwrap();
+        fs::write(&vol, b"vol").unwrap();
+
+        let c_old = CString::new(old_tmp.as_os_str().as_bytes()).unwrap();
+        let past = libc::timespec {
+            tv_sec: (SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                .saturating_sub(7200)) as libc::time_t,
+            tv_nsec: 0,
+        };
+        let times = [past, past];
+        // SAFETY: `c_old` is NUL-terminated and `times` is a valid 2-element array.
+        assert_eq!(
+            unsafe { libc::utimensat(libc::AT_FDCWD, c_old.as_ptr(), times.as_ptr(), 0) },
+            0
+        );
+
+        let store = load_shared_plugin(&library, &dir.to_string_lossy()).unwrap();
+        assert!(!old_tmp.exists());
+        assert!(fresh_tmp.exists());
+        assert!(vol.exists());
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

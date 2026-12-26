@@ -47,4 +47,9 @@
 - 本节点的 `cubestord` 与 `cubestorcli` 须成对升级到支持 `0x1` 的版本；旧版本遇到带 `0x1` 的本地层会安全拒绝打开、`sync` 或 `check --fix`（不会误将其重建为普通卷）；
 - 若灰度期间希望新建的本地层仍可被旧版本直接打开，可临时配置 `local-block-remap = false`；若已生成 remap 本地层后需要回滚到旧版本，先对本机未发布的 remap 卷执行 `sync`，再清理本机带 `block-remap` 的本地层，切回旧版本后重新 `prepare` 即可。
 
+**共享层延迟快速克隆**（`shared-fast-clone = true` 默认开启）在共享存储中创建 POSIX 硬链接、在未独立化期间于本地头 `local_incompat_features` 置 `CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE`（`0x2`，独立化后自动清零），并依赖 `cubestord`、`cubestorcli`、`.so` 插件与 `cubestor-shared-fs-grpc` 中的 `st_nlink > 1 -> EMLINK` 写保护：
+
+- 本机降级或同机 `cubestord`/`cubestorcli` 版本错配时，老版本会在解析本地头时因未知 `local_incompat_features (0x2)` 直接返回 `ENOTSUP` 安全拒绝，不会误写共享硬链接；
+- 但其他节点上的旧版本若跨节点 `prepare` 一个 shared-only 硬链接卷（或操作被硬链接的未 `sync` 源卷）仍缺少 `EMLINK` 保护，因此存量集群滚动升级期间（新旧版本混跑），仍建议显式配置 `shared-fast-clone = false`（或在 gRPC 服务端传 `--fast-clone=false`），直到**所有**可能写共享层的节点与存储插件/服务端全部升级完毕后，再恢复默认开启。
+
 更细的字段与刷盘语义见[卷格式](../design/volume-format.md)和[数据面流程](../design/data-plane.md)。

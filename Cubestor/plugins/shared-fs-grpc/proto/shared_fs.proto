@@ -22,6 +22,9 @@ service SharedFs {
   rpc UnlockVolume(VolumeRequest) returns (Errno);
   rpc ZeroRange(ZeroRangeRequest) returns (Errno);
   rpc SyncNamespace(Empty) returns (Errno);
+  rpc CloneVolume(CloneVolumeRequest) returns (Errno);
+  rpc LinkVolume(LinkVolumeRequest) returns (Errno);
+  rpc MaterializeVolume(MaterializeVolumeRequest) returns (Errno);
 }
 
 message Empty {}
@@ -125,4 +128,18 @@ message ZeroRangeRequest {
   uint64 volume = 1;
   uint64 offset = 2;
   uint64 length = 3;
+}
+
+message CloneVolumeRequest {
+  string src = 1;
+  string dst = 2;
+}
+
+message LinkVolumeRequest {
+  string src = 1;
+  string dst = 2;
+}
+
+message MaterializeVolumeRequest {
+  string name = 1;
 }

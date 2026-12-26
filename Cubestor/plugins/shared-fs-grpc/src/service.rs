@@ -24,21 +24,27 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use crate::fd_reopen::{open_at, StableFd};
+use crate::fd_reopen::{
+    cleanup_stale_materialize_temps, clone_volume_in_dir, is_materialize_tmp, link_volume_in_dir,
+    materialize_volume_in_dir, open_at, remove_volume_in_dir, StableFd,
+    STALE_MATERIALIZE_TMP_MAX_AGE,
+};
 
 use tonic::{Request, Response, Status};
 
 use crate::proto::shared_fs_server::SharedFs;
 use crate::proto::{
-    CapabilitiesResponse, CreateVolumeRequest, Empty, Errno, GetSizeRequest, GetSizeResponse,
-    ListVolumesResponse, LockVolumeRequest, OpenVolumeRequest, OpenVolumeResponse, ReadAtRequest,
-    ReadAtResponse, RemoveVolumeRequest, RemoveVolumeResponse, RenameVolumeNoReplaceRequest,
-    SetSizeRequest, VolumeRequest, WriteAtRequest, WriteAtResponse, ZeroRangeRequest,
+    CapabilitiesResponse, CloneVolumeRequest, CreateVolumeRequest, Empty, Errno, GetSizeRequest,
+    GetSizeResponse, LinkVolumeRequest, ListVolumesResponse, LockVolumeRequest,
+    MaterializeVolumeRequest, OpenVolumeRequest, OpenVolumeResponse, ReadAtRequest, ReadAtResponse,
+    RemoveVolumeRequest, RemoveVolumeResponse, RenameVolumeNoReplaceRequest, SetSizeRequest,
+    VolumeRequest, WriteAtRequest, WriteAtResponse, ZeroRangeRequest,
 };
 
 pub const CAP_FALLBACK: u32 = 1;
 /// The server implements atomic rename; the filesystem may still return ENOTSUP.
 pub const CAP_RENAME_NOREPLACE: u32 = 1 << 1;
+pub const CAP_FAST_CLONE: u32 = 1 << 2;
 pub(crate) const IMPORT_PREFIX: &str = ".import.";
 const NAME_MAX: usize = 256;
 const MAX_READ_LEN: u32 = 4 * 1024 * 1024;
@@ -47,10 +53,16 @@ pub struct FsService {
     dir: Arc<StableFd>,
     next: AtomicU64,
     volumes: RwLock<HashMap<u64, Arc<StableFd>>>,
+    fast_clone: bool,
 }
 
 impl FsService {
+    #[cfg(test)]
     pub fn open(dir: &Path) -> io::Result<Self> {
+        Self::open_with_options(dir, true)
+    }
+
+    pub fn open_with_options(dir: &Path, fast_clone: bool) -> io::Result<Self> {
         let dir = fs::canonicalize(dir)?;
         if !dir.is_dir() {
             return Err(io::Error::new(
@@ -64,10 +76,12 @@ impl FsService {
             0,
             true,
         )?;
+        let _ = cleanup_stale_materialize_temps(io.path(), STALE_MATERIALIZE_TMP_MAX_AGE);
         Ok(Self {
             dir: Arc::new(io),
             next: AtomicU64::new(1),
             volumes: RwLock::new(HashMap::new()),
+            fast_clone,
         })
     }
 
@@ -119,6 +133,7 @@ fn valid_name(name: &str) -> bool {
         && name.len() < NAME_MAX
         && !name.contains('/')
         && !name.as_bytes().contains(&0)
+        && !is_materialize_tmp(name)
 }
 
 #[tonic::async_trait]
@@ -127,10 +142,14 @@ impl SharedFs for FsService {
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<CapabilitiesResponse>, Status> {
+        let mut caps = CAP_FALLBACK | CAP_RENAME_NOREPLACE;
+        if self.fast_clone {
+            caps |= CAP_FAST_CLONE;
+        }
         Ok(Response::new(CapabilitiesResponse {
             errno: 0,
             message: String::new(),
-            caps: CAP_FALLBACK | CAP_RENAME_NOREPLACE,
+            caps,
         }))
     }
 
@@ -148,7 +167,8 @@ impl SharedFs for FsService {
                 let Some(name) = name.to_str() else {
                     continue;
                 };
-                if valid_name(name) && !name.starts_with(IMPORT_PREFIX) {
+                if valid_name(name) && !name.starts_with(IMPORT_PREFIX) && !is_materialize_tmp(name)
+                {
                     names.push(name.to_string());
                 }
             }
@@ -422,7 +442,7 @@ impl SharedFs for FsService {
         let dir = Arc::clone(&self.dir);
         let name = request.name;
         let res = tokio::task::spawn_blocking(move || -> (Errno, bool) {
-            match dir.with_fd(|dirfd| stat_and_unlink(dirfd, &name)) {
+            match remove_volume_in_dir(&dir, &name) {
                 Ok(true) => (ok_errno(), true),
                 Ok(false) => (ok_errno(), false),
                 Err(error) => {
@@ -554,6 +574,71 @@ impl SharedFs for FsService {
             Err(error) => io_errno(error),
         }))
     }
+
+    async fn clone_volume(
+        &self,
+        request: Request<CloneVolumeRequest>,
+    ) -> Result<Response<Errno>, Status> {
+        let request = request.into_inner();
+        if !valid_name(&request.src) || !valid_name(&request.dst) || request.src == request.dst {
+            return Ok(Response::new(errno(libc::EINVAL, "invalid clone names")));
+        }
+        let dir = Arc::clone(&self.dir);
+        let src = request.src;
+        let dst = request.dst;
+        let res = tokio::task::spawn_blocking(move || clone_volume_in_dir(&dir, &src, &dst))
+            .await
+            .map_err(|err| Status::internal(format!("blocking task failed: {err}")))?;
+        Ok(Response::new(match res {
+            Ok(()) => ok_errno(),
+            Err(error) => io_errno(error),
+        }))
+    }
+
+    async fn link_volume(
+        &self,
+        request: Request<LinkVolumeRequest>,
+    ) -> Result<Response<Errno>, Status> {
+        if !self.fast_clone {
+            return Ok(Response::new(errno(
+                libc::ENOTSUP,
+                "fast-clone is disabled on this server",
+            )));
+        }
+        let request = request.into_inner();
+        if !valid_name(&request.src) || !valid_name(&request.dst) || request.src == request.dst {
+            return Ok(Response::new(errno(libc::EINVAL, "invalid link names")));
+        }
+        let dir = Arc::clone(&self.dir);
+        let src = request.src;
+        let dst = request.dst;
+        let res = tokio::task::spawn_blocking(move || link_volume_in_dir(&dir, &src, &dst))
+            .await
+            .map_err(|err| Status::internal(format!("blocking task failed: {err}")))?;
+        Ok(Response::new(match res {
+            Ok(()) => ok_errno(),
+            Err(error) => io_errno(error),
+        }))
+    }
+
+    async fn materialize_volume(
+        &self,
+        request: Request<MaterializeVolumeRequest>,
+    ) -> Result<Response<Errno>, Status> {
+        let request = request.into_inner();
+        if !valid_name(&request.name) {
+            return Ok(Response::new(errno(libc::EINVAL, "invalid volume name")));
+        }
+        let dir = Arc::clone(&self.dir);
+        let name = request.name;
+        let res = tokio::task::spawn_blocking(move || materialize_volume_in_dir(&dir, &name))
+            .await
+            .map_err(|err| Status::internal(format!("blocking task failed: {err}")))?;
+        Ok(Response::new(match res {
+            Ok(()) => ok_errno(),
+            Err(error) => io_errno(error),
+        }))
+    }
 }
 
 /// # Safety
@@ -635,32 +720,6 @@ fn unlink_name(dirfd: RawFd, name: &str) -> io::Result<()> {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
-    }
-}
-
-fn stat_and_unlink(dirfd: RawFd, name: &str) -> io::Result<bool> {
-    let c_name = std::ffi::CString::new(name)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid volume name"))?;
-    // SAFETY: `libc::stat` is a plain C struct initialized by `fstatat` below.
-    let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
-    // SAFETY: `c_name` is NUL-terminated. The kernel validates `dirfd`.
-    if unsafe { libc::fstatat(dirfd, c_name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ENOENT) {
-            return Ok(false);
-        }
-        return Err(error);
-    }
-    if (stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("shared {name} is not a regular file"),
-        ));
-    }
-    match unlink_name(dirfd, name) {
-        Ok(()) => Ok(true),
-        Err(error) if error.raw_os_error() == Some(libc::ENOENT) => Ok(false),
-        Err(error) => Err(error),
     }
 }
 
@@ -804,5 +863,47 @@ mod tests {
         .into_inner();
         assert_eq!(again.errno, 0, "{}", again.message);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_sweeps_stale_materialize_temps_only() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("cubestor-grpc-stale-tmp-{stamp}"));
+        fs::create_dir_all(&dir).unwrap();
+        let old_tmp = dir.join(".cubestor.materialize.old.1.1");
+        let fresh_tmp = dir.join(".cubestor.materialize.fresh.1.2");
+        let vol = dir.join("vol");
+        fs::write(&old_tmp, b"old").unwrap();
+        fs::write(&fresh_tmp, b"fresh").unwrap();
+        fs::write(&vol, b"vol").unwrap();
+
+        let c_old = CString::new(old_tmp.as_os_str().as_bytes()).unwrap();
+        let past = libc::timespec {
+            tv_sec: (SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                .saturating_sub(7200)) as libc::time_t,
+            tv_nsec: 0,
+        };
+        let times = [past, past];
+        // SAFETY: `c_old` is NUL-terminated and `times` is a valid 2-element array.
+        assert_eq!(
+            unsafe { libc::utimensat(libc::AT_FDCWD, c_old.as_ptr(), times.as_ptr(), 0) },
+            0
+        );
+
+        let _svc = FsService::open(&dir).unwrap();
+        assert!(!old_tmp.exists());
+        assert!(fresh_tmp.exists());
+        assert!(vol.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

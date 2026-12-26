@@ -94,6 +94,7 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | `local-cache-writebehind-max-age-ms` | `1000` | 脏区域自首次写入起等待触发后台回写的最大时间（毫秒），范围 1–3600000 |
 | `local-cache-writebehind-max-dirty` | `256M` | 守护进程级排队及在途回写提示总脏页额度，范围 `8M`–`64G`，须为 `4K` 的倍数；按分片均分且每分片最低 8 MiB |
 | `local-block-remap` | `true` | 新建稀疏本地 overlay 卷（`prepare`/`attach`）的默认策略：将本地物理块号及 `alloc_bitmap` 与共享层解耦（写 `CUBESTOR_L_INCOMPAT_BLOCK_REMAP = 0x1`），使随机覆盖写和读缓存均顺序分配。**兼容性提示**：共享基线格式零变化（集群内开/关节点可混用同一共享存储），但旧版本 `cubestord`/`cubestorcli` 不认识本地 incompat 位 `0x1`，会直接拒绝打开、`sync` 或 `check --fix`；如需兼容旧版本或准备回滚，显式配置 `local-block-remap = false`（并在回滚前 `sync` 并清理本机已生成的 remap 本地文件） |
+| `shared-fast-clone` | `true` | overlay `clone` 的默认策略：当未修改全局缓存模板且父卷不处于 `FALLBACK` 时，在共享存储中创建 O(1) 硬链接（在本地头 `local_incompat_features` 置 `CUBESTOR_L_INCOMPAT_SHARED_FAST_CLONE = 0x2`，独立化完成后清零），将真正的共享层复制推迟到 `sync`、`shared-fallback`、`resize` 或 `check --fix`。内置 `shared-dir`、C ABI `.so`（`cubestor_shared_plugin_link_v1`）与 gRPC（`LinkVolume`/`MaterializeVolume`）统一支持；后端不支持硬链接或触达硬链接上限（`ENOTSUP` / `ENOSYS` / `EXDEV` / `EPERM` / `EACCES` / `EMLINK`）时自动回退为常规复制 |
 | `shared-fallback-low` | 2048 | MiB。可用空间降到这里及以下时，新的设备写入改到共享基线 |
 | `shared-fallback-high` | 4096 | MiB。要涨回这里才恢复写 local。0 表示一超过 low 就恢复。low 显式为 0 且 high 省略或也为 0 时关闭。low 为 0 同时把 high 写成正数会被拒绝 |
 | `reclaim` | 2 | 0 关闭，1 只删失去 shared 的 local，2 再按水位删已 sync 的 local |

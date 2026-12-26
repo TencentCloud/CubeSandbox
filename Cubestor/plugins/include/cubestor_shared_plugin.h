@@ -34,6 +34,7 @@
 
 #define CUBESTOR_SHARED_PLUGIN_ABI 1
 #define CUBESTOR_SHARED_CAP_FALLBACK 1u
+#define CUBESTOR_SHARED_CAP_FAST_CLONE (1u << 2)
 struct cubestor_shared_plugin_v1 {
     uint32_t abi_version;
     /* config is plugin-defined text. Return 0 or an errno. A second init
@@ -101,5 +102,21 @@ struct cubestor_shared_plugin_rename_v1 {
 };
 
 int cubestor_shared_plugin_rename_v1(const struct cubestor_shared_plugin_rename_v1 **out);
+
+#define CUBESTOR_SHARED_PLUGIN_LINK_ABI 1
+
+struct cubestor_shared_plugin_link_v1 {
+    uint32_t abi_version;
+    /* Create an O(1) metadata hard link dst -> src for deferred shared clone.
+     * Return 0 on success, EEXIST if dst exists, ENOENT if src is absent,
+     * ENOTSUP/EXDEV if hard links are unsupported, or another errno. */
+    int (*link_volume)(const char *src, const char *dst, char *err, size_t err_len);
+    /* Ensure `name` is backed by a private (unshared) object before any write.
+     * Must be idempotent: if `name` is already private (e.g. st_nlink == 1),
+     * return 0 without copying. Return 0 on success or an errno. */
+    int (*materialize_volume)(const char *name, char *err, size_t err_len);
+};
+
+int cubestor_shared_plugin_link_v1(const struct cubestor_shared_plugin_link_v1 **out);
 
 #endif
