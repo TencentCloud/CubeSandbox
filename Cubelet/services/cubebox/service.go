@@ -872,9 +872,13 @@ func getAllocatedPort(createInfo *workflow.CreateContext) []*cubebox.PortMapping
 }
 
 func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRequest) (*cubebox.DestroyCubeSandboxResponse, error) {
+	return s.destroy(ctx, req, false)
+}
+
+func (s *service) destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRequest, guardedIdle bool) (*cubebox.DestroyCubeSandboxResponse, error) {
 	ctx, span := telemetry.StartGRPCIfTraced(ctx, telemetry.SpanDelete,
 		telemetry.Str(telemetry.AttrSandboxID, req.GetSandboxID()))
-	if s.restarts != nil {
+	if !guardedIdle && s.restarts != nil {
 		s.restarts.Stop(req.GetSandboxID())
 	}
 	rsp := &cubebox.DestroyCubeSandboxResponse{
@@ -970,7 +974,7 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 		if set := req.GetAnnotations()[constants.AnnotationCollectMemOnExit]; set == "true" {
 			ctx = constants.WithCollectMemory(ctx)
 		}
-		if set := req.GetAnnotations()["cube.debug.cleanup"]; set == "true" {
+		if set := req.GetAnnotations()["cube.debug.cleanup"]; set == "true" && !guardedIdle {
 			if s.rejectIfResumeRollbackPending(rsp.Ret, req.SandboxID) {
 				return rsp, nil
 			}
@@ -1044,6 +1048,23 @@ func (s *service) Destroy(ctx context.Context, req *cubebox.DestroyCubeSandboxRe
 		ctx = log.WithLogger(ctx, stepLog)
 	}
 
+	if guardedIdle {
+		var guardErr error
+		if ctx.Err() != nil || getErr != nil || !constants.IsCubeRuntime(ctx) {
+			guardErr = fmt.Errorf("idle runtime unavailable")
+		} else {
+			guardErr = s.idle.checkIdleAction(sb, req.Annotations, true)
+		}
+		if guardErr != nil {
+			rsp.Ret.RetCode = errorcode.ErrorCode_PreConditionFailed
+			rsp.Ret.RetMsg = guardErr.Error()
+			rsp.ExtInfo[cubebox.ExtIdleActionNotStarted] = []byte("1")
+			return rsp, nil
+		}
+		if s.restarts != nil {
+			s.restarts.Stop(req.GetSandboxID())
+		}
+	}
 	if getErr == nil {
 		// Marker-before-destroy for storage CDP hooks. Pause keep-tombstone
 		// clears it after wipe so the PAUSED row is not treated as user-deleted.
