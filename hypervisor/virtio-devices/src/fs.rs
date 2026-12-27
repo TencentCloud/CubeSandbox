@@ -30,7 +30,7 @@ use std::result;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Barrier, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use virtio_queue::{DescriptorChain, Queue, QueueOwnedT, QueueT};
 use virtiofsd::{
@@ -509,11 +509,20 @@ impl<T: Send + 'static> WorkerPool<T> {
         self.state.work_cv.notify_one();
     }
 
-    fn drain(&self) {
+    fn drain(&self, timeout: Duration) -> result::Result<(), usize> {
+        let deadline = Instant::now() + timeout;
         let mut st = self.state.mu.lock().unwrap();
         while st.inflight > 0 {
-            st = self.state.idle_cv.wait(st).unwrap();
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(st.inflight);
+            };
+            let (guard, wait_res) = self.state.idle_cv.wait_timeout(st, remaining).unwrap();
+            st = guard;
+            if wait_res.timed_out() && st.inflight > 0 {
+                return Err(st.inflight);
+            }
         }
+        Ok(())
     }
 }
 
@@ -571,7 +580,16 @@ struct FsEpollHandler {
     thread_pool_size: usize,
     ctx: FsWorkContext,
     pool: Option<FsWorkerPool>,
+    drain_failed: Arc<AtomicBool>,
 }
+
+// Maximum time we wait for inflight worker-pool requests to drain per device
+// when paused. Aligned with virtio-blk's PAUSE_DRAIN_TIMEOUT (20s) and below
+// Cubelet's 30s taskPauseTimeout (leaving headroom for other devices and
+// teardown/snapshot steps). If this expires we mark drain as failed so pause()
+// aborts instead of hanging indefinitely or capturing a snapshot with
+// inconsistent queue state.
+const PAUSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
 
 // New descriptors are pending on the virtio queue.
 const QUEUE_AVAIL_EVENT: u16 = EPOLL_HELPER_EVENT_LAST + 1;
@@ -773,9 +791,19 @@ impl FsEpollHandler {
 }
 
 impl EpollHelperHandler for FsEpollHandler {
+    // Drain inflight worker-pool requests before the pause barrier. Any
+    // timeout is reported via `drain_failed` rather than `Err`, because
+    // returning Err here would skip `paused_sync.wait()` and deadlock the
+    // pausing thread.
     fn before_pause(&mut self, _helper: &mut EpollHelper) -> result::Result<(), EpollHelperError> {
         if let Some(pool) = &self.pool {
-            pool.drain();
+            if let Err(remaining) = pool.drain(PAUSE_DRAIN_TIMEOUT) {
+                error!(
+                    "virtio-fs {} (queue {}): pause drain timed out after {:?}, {} request(s) still inflight",
+                    self.id, self.ctx.queue_index, PAUSE_DRAIN_TIMEOUT, remaining
+                );
+                self.drain_failed.store(true, Ordering::SeqCst);
+            }
         }
         Ok(())
     }
@@ -1027,6 +1055,10 @@ pub struct Fs {
     restore: bool,
     #[allow(dead_code)] // Used by virtiofsd migration (not yet enabled in open branch)
     pre_serialization: AtomicBool,
+    /// Set by an epoll thread's `before_pause` if draining the worker pool
+    /// timed out within `PAUSE_DRAIN_TIMEOUT`; checked by `pause()` after the
+    /// pause barrier returns.
+    drain_failed: Arc<AtomicBool>,
 }
 
 impl Fs {
@@ -1114,6 +1146,7 @@ impl Fs {
             back_state,
             restore: paused,
             pre_serialization: AtomicBool::new(false),
+            drain_failed: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -1343,6 +1376,7 @@ impl VirtioDevice for Fs {
                     counters: self.counters.clone(),
                 },
                 pool: None,
+                drain_failed: self.drain_failed.clone(),
             };
 
             let paused = self.common.paused.clone();
@@ -1457,7 +1491,23 @@ impl VirtioDevice for Fs {
 
 impl Pausable for Fs {
     fn pause(&mut self) -> result::Result<(), MigratableError> {
-        self.common.pause()
+        self.common.pause()?;
+
+        // After common.pause() returns, every per-queue epoll thread has
+        // executed its `before_pause` hook and crossed the barrier. Any
+        // queue that failed to drain its worker pool within
+        // `PAUSE_DRAIN_TIMEOUT` will have set this flag. Aborting pause here
+        // propagates upward and prevents a snapshot from being captured in an
+        // inconsistent state.
+        if self.drain_failed.swap(false, Ordering::SeqCst) {
+            return Err(MigratableError::Pause(anyhow!(
+                "Failed to drain inflight requests for fs device {} within {:?}",
+                self.id,
+                PAUSE_DRAIN_TIMEOUT
+            )));
+        }
+
+        Ok(())
     }
 
     fn resume(&mut self) -> result::Result<(), MigratableError> {
@@ -1662,6 +1712,7 @@ mod tests {
                 counters: fs.counters.clone(),
             },
             pool: None,
+            drain_failed: Arc::new(AtomicBool::new(false)),
         };
 
         assert!(matches!(
@@ -1732,13 +1783,58 @@ mod tests {
 
         pool.submit(true);
         pool.submit(false);
-        pool.drain();
+        pool.drain(Duration::from_secs(2)).unwrap();
         assert_eq!(completed.load(Ordering::Acquire), 1);
 
         // Surviving worker continues processing subsequent jobs cleanly.
         pool.submit(false);
-        pool.drain();
+        pool.drain(Duration::from_secs(2)).unwrap();
         assert_eq!(completed.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn worker_pool_drain_timeout_returns_remaining_inflight() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_worker = gate.clone();
+        let pool = WorkerPool::new_with(
+            "test_drain_timeout",
+            1,
+            || Ok(()),
+            move |(): ()| {
+                let (mu, cv) = &*gate_worker;
+                let mut released = mu.lock().unwrap();
+                while !*released {
+                    released = cv.wait(released).unwrap();
+                }
+            },
+        )
+        .unwrap();
+
+        pool.submit(());
+        pool.submit(());
+
+        let err = pool.drain(Duration::from_millis(50)).unwrap_err();
+        assert!(err >= 1 && err <= 2, "expected 1..=2 inflight, got {err}");
+
+        {
+            let (mu, cv) = &*gate;
+            *mu.lock().unwrap() = true;
+            cv.notify_all();
+        }
+
+        assert!(pool.drain(Duration::from_secs(2)).is_ok());
+    }
+
+    #[test]
+    fn fs_pause_returns_error_when_drain_failed_and_clears_flag() {
+        let root = TestDir::new("pause-drain-failed");
+        let mut fs = new_test_fs(root.path());
+
+        fs.drain_failed.store(true, Ordering::SeqCst);
+        assert!(matches!(fs.pause(), Err(MigratableError::Pause(_))));
+        // Post-barrier swap(false) clears the flag so a subsequent pause succeeds.
+        assert!(!fs.drain_failed.load(Ordering::SeqCst));
+        assert!(fs.pause().is_ok());
     }
 
     #[test]
