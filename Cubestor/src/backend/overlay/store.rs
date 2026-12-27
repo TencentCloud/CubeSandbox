@@ -3406,7 +3406,6 @@ impl ExportSession {
                     }
                 }
                 PageReadSource::Shared(start_blk) => {
-                    img.charge_shared_read(bytes)?;
                     let off = img.data_begin_for_page(first_page)?
                         + (u64::from(start_blk) - 1) * u64::from(img.block_size);
                     let volume = img
@@ -3414,11 +3413,15 @@ impl ExportSession {
                         .as_ref()
                         .expect("PageReadSource::Shared requires a shared volume");
                     let result = if img.shared_fallback || img.fallback_epoch != epoch {
+                        img.charge_shared_read(bytes)?;
                         volume_read(volume.as_ref(), off, dst)
                     } else {
                         let volume = Arc::clone(volume);
                         drop(img);
+                        // Rate limiting can sleep outside deferred I/O workers.
+                        self.img.storage.shared.read.charge_request(1, bytes)?;
                         let result = volume_read(volume.as_ref(), off, dst);
+                        drop(volume);
                         img = read_unpoison(&self.img.inner);
                         // Even the next run's first mapping may have changed.
                         pending = None;
@@ -9396,6 +9399,7 @@ mod tests {
             inner: Arc<dyn SharedVolume>,
             offset: u64,
             gate: Mutex<Option<(mpsc::Sender<usize>, mpsc::Receiver<()>)>>,
+            punch: Option<mpsc::Sender<(u64, u64)>>,
         }
 
         impl SharedVolume for PausedVolume {
@@ -9427,8 +9431,13 @@ mod tests {
                 true
             }
 
-            fn zero_range(&self, _: u64, _: u64) -> io::Result<()> {
-                panic!("must not punch through an unlocked read")
+            fn zero_range(&self, offset: u64, len: u64) -> io::Result<()> {
+                self.punch
+                    .as_ref()
+                    .expect("must not punch through an unlocked read")
+                    .send((offset, len))
+                    .unwrap();
+                self.inner.zero_range(offset, len)
             }
         }
 
@@ -9452,6 +9461,7 @@ mod tests {
                 .unwrap(),
             );
             state.set_verify_policy(VerifyPolicy::Error);
+            state.set_local_cache_policy(LocalCachePolicy::WriteBack);
             let s = state.open_session("vol", false).unwrap();
             // Seed two shared runs separated by a hole, then resume normal local I/O.
             state.local_available.store(0, Ordering::Relaxed);
@@ -9478,6 +9488,7 @@ mod tests {
                     inner: img.shared.take().unwrap(),
                     offset: img.data_begin + u64::from(block - 1) * BS as u64,
                     gate: Mutex::new(Some((started, paused))),
+                    punch: None,
                 }));
             }
             std::thread::scope(|scope| {
@@ -9571,6 +9582,28 @@ mod tests {
             let img = read_unpoison(&s.img.inner);
             assert!(img.shared_fallback);
             assert_eq!(img.local_map_get(0u64).unwrap(), CUBESTOR_ABSENT);
+        }
+
+        #[test]
+        fn fallback_discard_without_readers_punches_shared_block() {
+            let tmp = TempDir::new("cold-read-idle-discard");
+            let s = session(&tmp, true);
+            let (punch, punched) = mpsc::channel();
+            let offset = {
+                let mut img = write_unpoison(&s.img.inner);
+                let block = cubestor_block(img.shared_map_get(0u64).unwrap());
+                let offset = img.data_begin + u64::from(block - 1) * BS as u64;
+                img.shared = Some(Arc::new(PausedVolume {
+                    inner: img.shared.take().unwrap(),
+                    offset,
+                    gate: Mutex::new(None),
+                    punch: Some(punch),
+                }));
+                offset
+            };
+            s.state.local_available.store(0, Ordering::Relaxed);
+            s.write_zeroes(BS as u32, 0, false, false).unwrap();
+            assert_eq!(punched.try_recv().unwrap(), (offset, BS as u64));
         }
 
         #[test]

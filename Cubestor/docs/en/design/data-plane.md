@@ -42,7 +42,9 @@ write / write-zeroes
   page lock → volume metadata write lock → parent lock when needed
 
 read / extent query
-  volume metadata read lock → parent read lock
+  volume metadata read lock → parent read lock when needed
+  aligned shared read outside fallback, epoch unchanged:
+    release metadata read lock → rate limit and read → reacquire lock and check epoch
 
 flush
   record the round and release the gate
@@ -65,7 +67,10 @@ take volume metadata read lock; load the chunk map page as needed
   │     └── otherwise → read local file
   │           (CRC check under DATA_VERIFY / verify-policy)
   └── hole (does not follow parent)
-        ├── shared has a block → read shared
+        ├── shared has a block
+        │     ├── aligned, no fallback since read start → read outside the volume lock
+        │     │     └── reacquire lock; if epoch changed, resolve and retry under lock
+        │     ├── partial page or fallback → read under lock
         │     └── optional: drop read lock, page-lock cache fill, mark FROM_SHARED
         └── none → zeroes
 ```
