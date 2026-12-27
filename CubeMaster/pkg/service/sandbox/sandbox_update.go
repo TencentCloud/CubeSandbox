@@ -78,8 +78,12 @@ func Update(ctx context.Context, req *types.UpdateRequest) (rsp *types.Res) {
 		lockOpts.TTL = sandboxlock.PauseTTL
 	case "resume":
 		lockOpts.TTL = sandboxlock.ResumeTTL
+		// A resume that must fetch the rootfs on a new node can outlive the
+		// TTL; the whole callback is bounded by resumeCallbackBudget instead.
+		lockOpts.KeepAlive = true
 	}
 	err := sandboxlock.WithLock(ctx, req.SandboxID, lockOpts, func(ctx context.Context) error {
+		callerCtx := ctx
 		// Client/HTTP cancel must not abort bookkeeping or release the lock
 		// while SAVE/Create/Destroy is still in flight on Cubelet.
 		ctx = context.WithoutCancel(ctx)
@@ -99,7 +103,24 @@ func Update(ctx context.Context, req *types.UpdateRequest) (rsp *types.Res) {
 		case "pause":
 			*rsp = *pauseSandbox(ctx, req, hostID, hostIP)
 		case "resume":
-			*rsp = *resumeFromPauseSnapshot(ctx, req, hostIP)
+			// KeepAlive renews the lock for the whole callback, so bound the
+			// whole resume -- placement, dispatch, reverts and bookkeeping --
+			// not just the Create dispatch. The context still ignores the
+			// caller's cancellation; only a deadline is added. Reverts
+			// detach from it, so a spent budget cannot strand a RESUMING
+			// binding.
+			rctx, cancelResume := context.WithTimeout(ctx, resumeCallbackBudget())
+			defer cancelResume()
+			*rsp = *resumeFromPauseSnapshot(rctx, req, hostIP)
+		}
+		if rsp.Ret.RetCode == int(errorcode.ErrorCode_Success) {
+			if req.Action == "resume" && callerCtx.Err() != nil {
+				// CubeAPI answered 202 and dropped this request; leave the
+				// result for the caller's next resume call.
+				markResumeBackgroundDoneFn(ctx, req.SandboxID, req.RequestID)
+			} else {
+				clearResumeBackgroundDoneFn(ctx, req.SandboxID)
+			}
 		}
 		return nil
 	})

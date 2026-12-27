@@ -1489,6 +1489,19 @@ export interface components {
         /** @enum {string} */
         SandboxOnTimeout: "kill" | "pause";
         /**
+         * @description Body of `202 Accepted` from POST /sandboxes/{id}/resume: the resume did
+         *     not finish within the request budget. It may still be running on the
+         *     server or may not have started yet, so call resume or connect again; a
+         *     resume still running is waited for, not repeated. Success is 201, or 409
+         *     while GET /sandboxes/{id} shows the sandbox running.
+         */
+        SandboxResumeAccepted: {
+            message: string;
+            sandboxID: string;
+            /** @description Always `resuming`. */
+            state: string;
+        };
+        /**
          * @description State of the sandbox (running | paused | pausing | unknown)
          * @enum {string}
          */
@@ -2083,7 +2096,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
-            /** @description The sandbox state or requested minimum idle window could not be confirmed; retry */
+            /** @description The sandbox state or requested minimum idle window could not be confirmed, or the request did not finish within the request budget (a resume of a paused sandbox continues on the server); retry */
             503: {
                 headers: {
                     /** @description Seconds a client should wait before retrying connect */
@@ -2457,6 +2470,17 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Sandbox"];
+                };
+            };
+            /** @description The resume did not finish within the request budget. It may still be running on the server, or may not have started yet (for example while it waits for another lifecycle operation on the sandbox). Call resume or connect again: a resume still running is waited for, not repeated. Success is 201, or 409 while GET /sandboxes/{sandboxID} shows the sandbox running. A paused sandbox after a 202 does not mean the resume failed; call resume again */
+            202: {
+                headers: {
+                    /** @description Seconds a client should wait before calling resume again */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SandboxResumeAccepted"];
                 };
             };
             /** @description Invalid timeout value */
@@ -3526,7 +3550,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
-            /** @description The sandbox state or requested minimum idle window could not be confirmed; retry */
+            /** @description The sandbox state or requested minimum idle window could not be confirmed, or the request did not finish within the request budget (a resume of a paused sandbox continues on the server); retry */
             503: {
                 headers: {
                     /** @description Seconds a client should wait before retrying connect */

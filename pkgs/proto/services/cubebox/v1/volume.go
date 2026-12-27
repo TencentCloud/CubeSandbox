@@ -44,3 +44,8 @@ const ExtResumeCapacityRejected = "cube.resume.capacity_rejected"
 // ExtResumeRollbackPending preserves the original Create error while telling
 // Master to reconcile this target before dispatching another resume.
 const ExtResumeRollbackPending = "cube.resume.rollback_pending"
+
+// ExtResumeRootfsUnavailable is set to "true" on a failed Create whose rootfs
+// this node could not prepare (ret code RootfsUnavailable). Another node may
+// still succeed. Despite the name it is set for every Create, not only resume.
+const ExtResumeRootfsUnavailable = "cube.resume.rootfs_unavailable"

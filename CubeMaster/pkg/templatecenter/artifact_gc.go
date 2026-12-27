@@ -162,6 +162,11 @@ func runArtifactGCPass(ctx context.Context) {
 	if !isReady() {
 		return
 	}
+	// A pause binding written before rootfs_artifact_id existed may pin an
+	// artifact without saying so: reclaim nothing until it is backfilled.
+	if !ensurePauseRootfsBackfill(ctx) {
+		return
+	}
 	logger := log.G(ctx).WithFields(map[string]any{"component": "artifact_gc"})
 
 	candidates, ok := listArtifactGCCandidatesLocked(ctx)
@@ -235,42 +240,8 @@ func listArtifactGCCandidatesLockedWithError(ctx context.Context) ([]models.Root
 	selectionCtx, cancel := context.WithTimeout(ctx, artifactGCSelectionTimeout)
 	defer cancel()
 
-	// Connection pins one physical session without opening a transaction.
-	// A transaction is insufficient here: cancellation/abort can make it
-	// unusable before unlock, while rollback does not release session locks.
-	var (
-		candidates []models.RootfsArtifact
-		acquired   bool
-	)
-	err := store.db.WithContext(selectionCtx).Connection(func(sess *gorm.DB) (retErr error) {
-		locked, err := trySessionLock(sess, artifactGCLockName)
-		if err != nil {
-			return errors.Join(fmt.Errorf("acquire lock: %w", err), discardPinnedSession(sess))
-		}
-		if !locked {
-			return nil
-		}
-		acquired = true
-		defer func() {
-			releaseCtx, releaseCancel := context.WithTimeout(
-				context.WithoutCancel(selectionCtx), artifactGCLockReleaseTimeout)
-			defer releaseCancel()
-
-			releaseSess := pinnedSessionWithContext(sess, releaseCtx)
-			released, releaseErr := releaseSessionLock(releaseSess, artifactGCLockName)
-			if releaseErr != nil {
-				// Lock state unknown after a SQL/scan failure: discard so the
-				// physical session (and any held advisory lock) cannot re-enter the pool.
-				retErr = errors.Join(retErr, fmt.Errorf("release lock: %w", releaseErr), discardPinnedSession(sess))
-				return
-			}
-			if !released {
-				// Known non-owner/no-lock result: do not discard. The session is
-				// healthy; only the expected lock ownership invariant failed.
-				retErr = errors.Join(retErr, errors.New("release lock: current session did not hold lock"))
-			}
-		}()
-
+	var candidates []models.RootfsArtifact
+	acquired, err := withSessionLock(selectionCtx, artifactGCLockName, func(sess *gorm.DB) error {
 		now := time.Now().Unix()
 		if err := sess.Select("artifact_id").Table(constants.RootfsArtifactTableName).
 			Where("status IN ? OR (gc_deadline > 0 AND gc_deadline < ?)",
@@ -284,4 +255,46 @@ func listArtifactGCCandidatesLockedWithError(ctx context.Context) ([]models.Root
 		return nil, false, err
 	}
 	return candidates, acquired, nil
+}
+
+// withSessionLock try-acquires the cross-instance session lock name on one
+// pinned connection and, only when acquired, runs fn with that connection
+// before releasing the lock on the same session. It reports whether the lock
+// was acquired; fn does not run otherwise.
+func withSessionLock(ctx context.Context, name string, fn func(sess *gorm.DB) error) (bool, error) {
+	// Connection pins one physical session without opening a transaction.
+	// A transaction is insufficient here: cancellation/abort can make it
+	// unusable before unlock, while rollback does not release session locks.
+	var acquired bool
+	err := store.db.WithContext(ctx).Connection(func(sess *gorm.DB) (retErr error) {
+		locked, err := trySessionLock(sess, name)
+		if err != nil {
+			return errors.Join(fmt.Errorf("acquire lock: %w", err), discardPinnedSession(sess))
+		}
+		if !locked {
+			return nil
+		}
+		acquired = true
+		defer func() {
+			releaseCtx, releaseCancel := context.WithTimeout(
+				context.WithoutCancel(ctx), artifactGCLockReleaseTimeout)
+			defer releaseCancel()
+
+			releaseSess := pinnedSessionWithContext(sess, releaseCtx)
+			released, releaseErr := releaseSessionLock(releaseSess, name)
+			if releaseErr != nil {
+				// Lock state unknown after a SQL/scan failure: discard so the
+				// physical session (and any held advisory lock) cannot re-enter the pool.
+				retErr = errors.Join(retErr, fmt.Errorf("release lock: %w", releaseErr), discardPinnedSession(sess))
+				return
+			}
+			if !released {
+				// Known non-owner/no-lock result: do not discard. The session is
+				// healthy; only the expected lock ownership invariant failed.
+				retErr = errors.Join(retErr, errors.New("release lock: current session did not hold lock"))
+			}
+		}()
+		return fn(sess)
+	})
+	return acquired, err
 }

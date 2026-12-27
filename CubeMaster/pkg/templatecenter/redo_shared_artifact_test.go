@@ -17,7 +17,7 @@ import (
 
 func TestRedoArtifactSharedChecksPeerReferences(t *testing.T) {
 	db := newMigrateSharedStoreTestDB(t)
-	require.NoError(t, db.AutoMigrate(&models.SnapshotRecord{}, &models.TemplateReplica{}, &models.TemplateImageJob{}))
+	require.NoError(t, db.AutoMigrate(&models.SnapshotRecord{}, &models.TemplateReplica{}, &models.TemplateImageJob{}, &models.PauseSnapshotRecord{}))
 
 	const artifactID = "rfs-shared-redo-test"
 	require.NoError(t, db.Create(&models.TemplateDefinition{

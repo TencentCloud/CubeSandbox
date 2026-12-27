@@ -85,9 +85,11 @@ func createWithDispatchGuard(ctx context.Context, endpoint string, req *cubebox.
 	if len(ids) == 0 {
 		if beforeDispatch != nil {
 			rsp, err := cubelet.CreatePrepared(ctx, endpoint, req, beforeDispatch)
+			err = withDispatchCause(ctx, err)
 			return createResultFromRPC(req, rsp, err), err
 		}
 		rsp, err := cubelet.Create(ctx, endpoint, req)
+		err = withDispatchCause(ctx, err)
 		return createResultFromRPC(req, rsp, err), err
 	}
 
@@ -126,6 +128,7 @@ func createWithDispatchGuard(ctx context.Context, endpoint string, req *cubebox.
 		}
 		return nil
 	})
+	err = withDispatchCause(ctx, err)
 	result := createResultFromRPC(req, rsp, err)
 	result.guarded = admissionAttempted
 	// A connection failure before the admission hook leaves nothing to settle

@@ -114,6 +114,11 @@ func (c *Client) Create(ctx context.Context, opts CreateOptions) (*Sandbox, erro
 	return &sandbox, nil
 }
 
+// Connect connects to an existing sandbox, resuming it if it is paused.
+//
+// A resume that takes longer than one request continues on the server, and
+// Connect keeps calling until it settles: up to ctx's deadline, or about 12
+// minutes when ctx has none.
 func (c *Client) Connect(ctx context.Context, sandboxID string, opts ...ConnectOptions) (*Sandbox, error) {
 	if len(opts) > 1 {
 		return nil, errors.New("at most one ConnectOptions value is allowed")
@@ -131,7 +136,9 @@ func (c *Client) Connect(ctx context.Context, sandboxID string, opts ...ConnectO
 		}
 	}
 	var sandbox Sandbox
-	if err := c.doJSON(ctx, http.MethodPost, "/sandboxes/"+url.PathEscape(sandboxID)+"/connect", payload, &sandbox, http.StatusOK); err != nil {
+	// Resuming a paused sandbox can outlast one request: CubeAPI then answers
+	// 503 + Retry-After while the server keeps resuming, so call again.
+	if _, err := c.postUntilSettled(ctx, "/sandboxes/"+url.PathEscape(sandboxID)+"/connect", payload, &sandbox, false, http.StatusOK); err != nil {
 		return nil, err
 	}
 	c.attachSandbox(&sandbox)
@@ -304,19 +311,7 @@ func (c *Client) doJSONWith(httpClient *http.Client, ctx context.Context, method
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-
-	if !statusOK(resp.StatusCode, okStatuses) {
-		return apiErrorFromResponse(resp)
-	}
-	if out == nil || resp.StatusCode == http.StatusNoContent {
-		io.Copy(io.Discard, resp.Body)
-		return nil
-	}
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-		return err
-	}
-	return nil
+	return decodeJSONResponse(resp, out, okStatuses)
 }
 
 func (c *Client) newRequest(ctx context.Context, method, path string, body any) (*http.Request, error) {

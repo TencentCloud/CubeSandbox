@@ -229,6 +229,9 @@ func (s *Sandbox) WaitPauseRemoteReady(ctx context.Context, timeout, interval ti
 // Deprecated: use Client.Connect instead, which auto-resumes paused sandboxes
 // and returns a fresh Sandbox instance.
 // The timeout is optional; nil omits it. See docs/guide/lifecycle.md.
+// A resume that takes longer than one request continues on the server, and
+// Resume keeps calling until it settles: up to ctx's deadline, or about 12
+// minutes when ctx has none.
 func (s *Sandbox) Resume(ctx context.Context, timeout *time.Duration) error {
 	if err := s.ensureClient(); err != nil {
 		return err
@@ -239,7 +242,22 @@ func (s *Sandbox) Resume(ctx context.Context, timeout *time.Duration) error {
 	if timeout != nil {
 		payload["timeout"] = timeoutPayloadSeconds(*timeout)
 	}
-	return s.client.doJSON(ctx, http.MethodPost, path, payload, nil, http.StatusOK, http.StatusCreated, http.StatusNoContent)
+	// A resume that outlasts one request is answered 202 and keeps running on
+	// the server; calling again waits for it and returns its result.
+	sawAccepted, err := s.client.postUntilSettled(ctx, path, payload, nil, true, http.StatusOK, http.StatusCreated, http.StatusNoContent)
+	if err == nil || !sawAccepted {
+		return err
+	}
+	// After a 202, another caller may have collected the background result
+	// first, so this call sees "already running". 409 also means no
+	// capacity, so it only counts when the sandbox is running.
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusConflict {
+		if info, infoErr := s.GetInfo(ctx); infoErr == nil && info.State == "running" {
+			return nil
+		}
+	}
+	return err
 }
 
 // AttachVolume mounts an existing plugin volume into this running sandbox

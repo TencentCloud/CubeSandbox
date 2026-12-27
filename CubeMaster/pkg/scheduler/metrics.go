@@ -98,6 +98,8 @@ const (
 	rescheduleReasonAdmission    = "admission"
 	rescheduleReasonOther        = "other"
 	rescheduleReasonNodeCapacity = "node_capacity"
+	// The node could not prepare the sandbox rootfs.
+	rescheduleReasonRootfsUnavailable = "rootfs_unavailable"
 )
 
 const (
@@ -285,6 +287,8 @@ func rescheduleReason(code errorcode.ErrorCode) string {
 		return rescheduleReasonRPCError
 	case code == errorcode.MasterCode(cubeleterrorcode.ErrorCode_HostResourcesNotEnough):
 		return rescheduleReasonNodeCapacity
+	case code == errorcode.MasterCode(cubeleterrorcode.ErrorCode_RootfsUnavailable):
+		return rescheduleReasonRootfsUnavailable
 	case errorcode.IsCircutBreakCode(code):
 		return rescheduleReasonCircuitBreak
 	case errorcode.IsReuseCode(code):

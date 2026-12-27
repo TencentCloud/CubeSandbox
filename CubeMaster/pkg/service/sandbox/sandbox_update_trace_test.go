@@ -111,12 +111,16 @@ func TestUpdateResumeSuccessEmitsSiblingStagesWithRealWorker(t *testing.T) {
 	patches.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP + ":50051" })
 
 	var createCtx context.Context
+	var createCtxErr error
 	patches.ApplyFunc(cubelet.CreatePrepared, func(ctx context.Context, ep string,
 		req *cubebox.RunCubeSandboxRequest, reserve func() error) (*cubebox.RunCubeSandboxResponse, error) {
 		if err := reserve(); err != nil {
 			return nil, err
 		}
 		createCtx = ctx
+		// The dispatch context is released once the RPC returns; check it
+		// while the RPC is still in flight.
+		createCtxErr = ctx.Err()
 		return &cubebox.RunCubeSandboxResponse{
 			RequestID: req.RequestID,
 			SandboxID: sandboxID,
@@ -153,8 +157,8 @@ func TestUpdateResumeSuccessEmitsSiblingStagesWithRealWorker(t *testing.T) {
 	if createCtx == nil {
 		t.Fatal("cubelet.Create was never called")
 	}
-	if createCtx.Err() != nil {
-		t.Fatalf("the resume RPC ctx was cancelled by the caller: %v", createCtx.Err())
+	if createCtxErr != nil {
+		t.Fatalf("the resume RPC ctx was cancelled by the caller: %v", createCtxErr)
 	}
 	if updateStagesFrom(createCtx) == nil {
 		t.Fatal("the stage tracker must survive into the RPC context")

@@ -268,6 +268,9 @@ func newTestCleanupDB(t *testing.T) *gorm.DB {
 		&models.TemplateImageJob{},
 		&models.TemplateReplica{},
 		&models.SnapshotRecord{},
+		// countArtifactReferences also counts pause bindings that pin the
+		// artifact until their sandbox resumes or is deleted.
+		&models.PauseSnapshotRecord{},
 	); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}

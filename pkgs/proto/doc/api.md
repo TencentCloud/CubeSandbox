@@ -2252,6 +2252,7 @@ Service for handling cubesandbox
 | HostDiskNotEnough | 130567 |  |
 | PreConditionFailed | 130568 |  |
 | DestroyImageFailed | 130569 |  |
+| RootfsUnavailable | 130570 | The node could not prepare the sandbox rootfs (download, verification or disk space failed). Another node may succeed, so schedulers try the next. |
 | TaskPauseFailed | 130588 |  |
 | TaskResumeFailed | 130589 |  |
 | UpdateNetworkFailed | 130590 |  |
