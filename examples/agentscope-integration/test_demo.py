@@ -53,6 +53,26 @@ class ToolTest(unittest.TestCase):
             asyncio.run(demo.report("east", deepseek=True))
         create.assert_not_called()
 
+    def test_model_returns_tool_result(self, create):
+        sandbox = create.return_value.__enter__.return_value
+        expected = {"region": "east", "units": 9, "revenue_cents": 4321}
+        result = sandbox.commands.run.return_value
+        result.exit_code, result.stdout = 0, json.dumps(expected)
+        with patch.object(demo, "deepseek_flash", return_value=demo.FixedCallModel("east")):
+            reply = asyncio.run(demo.report("east", deepseek=True))
+        self.assertEqual(json.loads(reply), expected)
+        create.return_value.__exit__.assert_called_once()
+
+    def test_model_selects_wrong_region(self, create):
+        sandbox = create.return_value.__enter__.return_value
+        result = sandbox.commands.run.return_value
+        result.exit_code = 0
+        result.stdout = '{"region":"west","units":4,"revenue_cents":1400}'
+        with patch.object(demo, "deepseek_flash", return_value=demo.FixedCallModel("west")):
+            with self.assertRaisesRegex(RuntimeError, "different region"):
+                asyncio.run(demo.report("east", deepseek=True))
+        create.return_value.__exit__.assert_called_once()
+
     def test_model_must_use_the_tool(self, create):
         class NoToolModel(demo.FixedCallModel):
             async def _call_api(self, model_name, messages, **kwargs):

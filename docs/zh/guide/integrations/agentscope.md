@@ -143,7 +143,8 @@ agent = Agent(
 python demo.py --region east --deepseek
 ```
 
-这个参数会切换传给 `build_agent` 的模型。工具、执行命令和沙箱网络策略保持不变。
+上面的命令可运行完整示例。以下片段展示了该参数如何切换传给 `build_agent` 的模型。
+工具、执行命令和沙箱网络策略保持不变。
 
 ```python
 import os

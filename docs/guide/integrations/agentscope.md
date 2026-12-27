@@ -54,8 +54,8 @@ See [creating templates](../tutorials/template-from-image.md) for other images.
 
 ## 2. Run the agent
 
-From the repository root, install the host dependencies. The unit tests
-use test doubles and need no cluster or model key.
+From the repository root, enter the example directory and install the host
+dependencies. The unit tests use test doubles and need no cluster or model key.
 
 ```bash
 cd examples/agentscope-integration
@@ -152,8 +152,9 @@ description and the resulting totals. The key stays out of the guest.
 python demo.py --region east --deepseek
 ```
 
-The flag switches the model passed to `build_agent`. The tool, command
-and sandbox network policy stay the same.
+The command above runs the full example. This excerpt shows how the flag
+switches the model passed to `build_agent`. The tool, command and sandbox
+network policy stay the same.
 
 ```python
 import os
