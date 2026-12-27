@@ -682,3 +682,73 @@ fn c_str(raw: &[u8]) -> String {
     let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
     String::from_utf8_lossy(&raw[..end]).into_owned()
 }
+
+#[test]
+fn nvme_set_queues_caps_to_min_online_cpus_and_worker_threads() {
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = PathBuf::from(format!(
+        "/tmp/cubestor-nvme-qcap-{}-{id}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    local::create(&root, "disk", 1024 * 1024, 0, 4096).unwrap();
+    let backend = LocalBackend::open(&root, false).unwrap();
+    let threads = 2usize;
+    let server = NvmeServer::start(
+        NvmeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            threads: Some(threads),
+            conn_batch: 4,
+            readonly: false,
+            // Configured default is 1, while runtime cap is min(online_cpus, threads).
+            io_queues: 1,
+            max_io_size: None,
+        },
+        std::sync::Arc::new(backend),
+    )
+    .unwrap();
+    let addr = server.bound_addr();
+    let nqn = nqn_for_export("disk").unwrap();
+
+    let admin = TcpStream::connect(addr).unwrap();
+    arm(&admin);
+    let cntlid = connect_queue(&admin, &nqn, 0, 0xffff, 1);
+    enable(&admin, 2);
+
+    let expected_max =
+        crate::frontend::max_io_queues_for(crate::frontend::online_cpus(), threads) as u32;
+    // Requesting far more queues than worker threads is capped to min(online_cpus, threads).
+    let granted_hi = set_feature(&admin, 3, 0x07, 15);
+    assert_eq!((granted_hi & 0xffff) + 1, expected_max);
+    // Requesting 1 queue succeeds and is returned by Get Features.
+    let granted_lo = set_feature(&admin, 4, 0x07, 0);
+    assert_eq!(granted_lo & 0xffff, 0);
+    // Re-raise up to expected_max (exceeding cfg.io_queues=1 when online_cpus >= 2) and connect.
+    let granted_again = set_feature(&admin, 5, 0x07, expected_max - 1);
+    assert_eq!((granted_again & 0xffff) + 1, expected_max);
+
+    let mut io_conns = Vec::new();
+    for qid in 1..=(expected_max as u16) {
+        let io = TcpStream::connect(addr).unwrap();
+        arm(&io);
+        connect_queue(&io, &nqn, qid, cntlid, 10 + qid);
+        io_conns.push(io);
+    }
+    // Connecting beyond the granted queue count must fail.
+    let extra = TcpStream::connect(addr).unwrap();
+    arm(&extra);
+    wire::send_icreq(extra.as_raw_fd(), 0).unwrap();
+    assert!(matches!(
+        wire::read_pdu(extra.as_raw_fd()).unwrap(),
+        Pdu::IcResp { .. }
+    ));
+    let reply = connect_raw(&extra, &nqn, (expected_max as u16) + 1, cntlid, 99, 0);
+    assert_ne!(reply.status, 0);
+
+    drop(extra);
+    drop(io_conns);
+    drop(admin);
+    drop(server);
+    let _ = fs::remove_dir_all(&root);
+}

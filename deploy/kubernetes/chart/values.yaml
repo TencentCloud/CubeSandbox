@@ -1396,8 +1396,9 @@ cubeCubestor:
     # 4420 (nvme), 10809 (nbd), or 10810 (ublk). Override if it collides with
     # another host service.
     port: ""
-    # I/O queues per device for nvme (defaults to 4 when empty) and ublk
-    # (defaults to daemon default 8 when empty); ignored for nbd.
+    # Default per-volume I/O queues/connections for nvme, nbd, and ublk
+    # (1..=128; defaults to 4 when empty; runtime upper bound is
+    # min(online CPUs, worker threads)).
     ioQueues: ""
     # Kernel module parameters for NBD mode (applied on first modprobe nbd).
     nbdsMax: 1000

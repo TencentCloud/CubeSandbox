@@ -160,8 +160,11 @@ impl UblkServer {
                 cfg.listen
             )));
         }
-        if cfg.io_queues == 0 {
-            return Err(Error::einval("ublk io-queues must be >= 1"));
+        if cfg.io_queues == 0 || cfg.io_queues > crate::frontend::MAX_FRONTEND_IO_QUEUES {
+            return Err(Error::einval(format!(
+                "ublk io-queues must be in 1..={}",
+                crate::frontend::MAX_FRONTEND_IO_QUEUES
+            )));
         }
         if cfg.queue_depth == 0 || cfg.queue_depth > MAX_QUEUE_DEPTH {
             return Err(Error::einval(format!(
@@ -585,7 +588,9 @@ fn handle_attach_cmd<'a>(
             },
             "readonly" => readonly = v == "1" || v == "true",
             "io_queues" => match v.parse::<u16>() {
-                Ok(n) if n >= 1 => io_queues = n,
+                Ok(n) if (1..=crate::frontend::MAX_FRONTEND_IO_QUEUES).contains(&n) => {
+                    io_queues = n
+                }
                 _ => return format!("error invalid io_queues '{v}'\n"),
             },
             "queue_depth" => match v.parse::<u16>() {
@@ -884,10 +889,8 @@ fn attach_device(
     .map_err(|err| err.message)?;
     let info = session.info();
 
-    let max_queues = shared
-        .online_cpus
-        .min(shared.pool.worker_count())
-        .clamp(1, u16::MAX as usize) as u16;
+    let max_queues =
+        crate::frontend::max_io_queues_for(shared.online_cpus, shared.pool.worker_count());
     let nr_hw_queues = requested_queues.clamp(1, max_queues);
     let max_io_bytes = info
         .max_block

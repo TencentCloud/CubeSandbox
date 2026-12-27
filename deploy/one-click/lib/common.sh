@@ -2474,6 +2474,8 @@ DEPRECATED_KEYS = {
     # cubestord now runs as a Docker container image (CUBE_CUBESTOR_CUBESTORD_IMAGE);
     # the old host binary path knob is obsolete.
     "CUBE_CUBESTOR_CUBESTORD_PATH",
+    # Renamed to frontend-agnostic CUBE_CUBESTOR_IO_QUEUES (migrated below).
+    "CUBE_CUBESTOR_NVME_IO_QUEUES",
     # Build-machine knobs used to live in env.example and could leak into
     # .one-click.env. They now live in build.env.example and are unused at
     # install/runtime, so drop them on upgrade instead of keeping them extra.
@@ -2565,6 +2567,23 @@ preserved = []
 explicit = []
 migrated_legacy = []
 dropped = []
+
+# Migrate legacy CUBE_CUBESTOR_NVME_IO_QUEUES into the unified
+# CUBE_CUBESTOR_IO_QUEUES before iterating the new template so operator-tuned
+# values are preserved while the deprecated NVMe-specific key is dropped.
+legacy_nvme_io_queues = old_values.get("CUBE_CUBESTOR_NVME_IO_QUEUES", "").strip()
+if legacy_nvme_io_queues and "CUBE_CUBESTOR_IO_QUEUES" not in old_values:
+    old_values["CUBE_CUBESTOR_IO_QUEUES"] = legacy_nvme_io_queues
+    if (has_baseline and "CUBE_CUBESTOR_NVME_IO_QUEUES" in old_baseline_vals
+            and "CUBE_CUBESTOR_IO_QUEUES" not in old_baseline_vals):
+        old_baseline_vals["CUBE_CUBESTOR_IO_QUEUES"] = old_baseline_vals[
+            "CUBE_CUBESTOR_NVME_IO_QUEUES"
+        ]
+    migrated_legacy.append((
+        "CUBE_CUBESTOR_NVME_IO_QUEUES",
+        legacy_nvme_io_queues,
+        "CUBE_CUBESTOR_IO_QUEUES=%s" % legacy_nvme_io_queues,
+    ))
 
 out_lines = []
 template = read_lines(new_example)

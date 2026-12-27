@@ -36,7 +36,7 @@ Omitting `type` selects `nvme` with listen `127.0.0.1:4420`.
 | --- | --- | --- |
 | `type` | `nvme` | `nvme`, `nbd`, or `ublk` |
 | `listen` | `127.0.0.1:4420` for NVMe; `127.0.0.1:10809` for NBD; `127.0.0.1:10810` for ublk | Loopback TCP listener (data plane for NBD/NVMe; control endpoint for ublk) |
-| `io-queues` | 4 for NVMe; 8 for ublk | Maximum I/O queues (NVMe) or default hardware queues per device (ublk); invalid for NBD |
+| `io-queues` | 4 | Default per-volume I/O queues (NVMe/ublk) or connections (NBD), static range `1..=128`; overridable via `cubestorcli attach --io-queues` and capped at runtime to `min(online CPUs, threads)` |
 | `queue-depth` | 16 for ublk | Default queue depth per hardware queue (`1..=1024`); ublk only |
 | `max-io-size` | protocol default (`128K` NVMe, `512K` ublk, `64M` NBD) | Optional maximum single I/O transfer size shared across all frontends (CLI flag: `--max-io-size`, power of two in `64K..=1M`, e.g. `256K`, `512K`, `1M`). Sets NVMe `MDTS`/`MAXH2CDATA`, ublk `max_io_buf_bytes`/`max_sectors`, and NBD `NBD_INFO_BLOCK_SIZE` max block size |
 | `vol-read-iops` | 0 | Per-volume read IOPS limit |

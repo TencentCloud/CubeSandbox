@@ -237,7 +237,7 @@ grep -q -- '--block-size 1M' "$TMP_DIR/on.yaml" \
 grep -q -- '--compress lz4' "$TMP_DIR/on.yaml" \
   || { echo "format Job must pin lz4 compression" >&2; exit 1; }
 
-# NBD mode defaults port to 10809 and omits io-queues.
+# NBD mode defaults port to 10809 and unified io-queues = 4.
 helm template cs-nbd "$CHART_DIR" $COMMON_SETS \
   --set cubeCubestor.enabled=true \
   --set-string cubeCubestor.frontend.type=nbd > "$TMP_DIR/nbd.yaml"
@@ -245,10 +245,14 @@ grep -q 'type = nbd' "$TMP_DIR/nbd.yaml" \
   || { echo "nbd mode must write type = nbd" >&2; exit 1; }
 grep -q 'listen = 127.0.0.1:10809' "$TMP_DIR/nbd.yaml" \
   || { echo "nbd mode must default to port 10809" >&2; exit 1; }
-if grep -q 'io-queues =' "$TMP_DIR/nbd.yaml"; then
-  echo "nbd mode must not write io-queues to cubestor.conf" >&2
-  exit 1
-fi
+grep -q 'io-queues = 4' "$TMP_DIR/nbd.yaml" \
+  || { echo "nbd mode must default io-queues = 4" >&2; exit 1; }
+helm template cs-nbd-tuned "$CHART_DIR" $COMMON_SETS \
+  --set cubeCubestor.enabled=true \
+  --set-string cubeCubestor.frontend.type=nbd \
+  --set cubeCubestor.frontend.ioQueues=8 > "$TMP_DIR/nbd-tuned.yaml"
+grep -q 'io-queues = 8' "$TMP_DIR/nbd-tuned.yaml" \
+  || { echo "nbd mode with explicit ioQueues must write io-queues = 8" >&2; exit 1; }
 
 # External metadata and object storage.
 helm template cs-external "$CHART_DIR" $COMMON_SETS \
@@ -389,10 +393,8 @@ grep -q '\[ ! -c /dev/ublk-control \]' "$TMP_DIR/ublk.yaml" \
   || { echo "ublk mode prepare-cubestor must fail fast when /dev/ublk-control is missing" >&2; exit 1; }
 awk '/name: UBLKS_MAX/{getline; if ($0 ~ /value: "10240"/) found=1} END{exit !found}' "$TMP_DIR/ublk.yaml" \
   || { echo "ublk mode prepare-cubestor must set default UBLKS_MAX=10240" >&2; exit 1; }
-if grep -q 'io-queues =' "$TMP_DIR/ublk.yaml"; then
-  echo "ublk mode without explicit ioQueues must omit io-queues so daemon default (8) applies" >&2
-  exit 1
-fi
+grep -q 'io-queues = 4' "$TMP_DIR/ublk.yaml" \
+  || { echo "ublk mode without explicit ioQueues must default to io-queues = 4" >&2; exit 1; }
 helm template cs-ublk-tuned "$CHART_DIR" $COMMON_SETS \
   --set cubeCubestor.enabled=true \
   --set-string cubeCubestor.frontend.type=ublk \
@@ -458,6 +460,12 @@ expect_fail cs-space-frontend "must be nvme, nbd, or ublk" \
 expect_fail cs-newline-frontend "must be nvme, nbd, or ublk" \
   --set cubeCubestor.enabled=true \
   --set-string cubeCubestor.frontend.type=$'nvme\n[backend]\ntype = local'
+expect_fail cs-bad-io-queues-zero "cubeCubestor.frontend.ioQueues must be >= 1" \
+  --set cubeCubestor.enabled=true \
+  --set cubeCubestor.frontend.ioQueues=0
+expect_fail cs-bad-io-queues-high "cubeCubestor.frontend.ioQueues must be <= 128" \
+  --set cubeCubestor.enabled=true \
+  --set cubeCubestor.frontend.ioQueues=129
 expect_fail cs-bad-ublks-max "cubeCubestor.frontend.ublksMax must be >= 1" \
   --set cubeCubestor.enabled=true \
   --set cubeCubestor.frontend.ublksMax=0

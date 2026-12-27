@@ -45,7 +45,7 @@ Frontend flags:
 ```
 --frontend nbd|nvme|ublk
 --listen ADDR:PORT
---io-queues N          NVMe and ublk
+--io-queues N          NBD, NVMe, and ublk (default 4, 1..=128; runtime cap min(online CPUs, threads))
 --queue-depth N        ublk only (1..=1024, default 16)
 ```
 
