@@ -15,6 +15,7 @@ Runnable examples demonstrating CubeSandbox features and integrations. Follow ea
 
 | Example | Description |
 | --- | --- |
+| [AgentScope](https://github.com/TencentCloud/CubeSandbox/tree/master/examples/agentscope-integration) | Run a regional sales report in a CubeSandbox MicroVM with an AgentScope tool. |
 | [Claude Code](https://github.com/TencentCloud/CubeSandbox/tree/master/examples/claude-code-integration) | Redirect Claude Code Bash tool calls into isolated CubeSandbox MicroVMs. |
 | [LangChain](https://github.com/TencentCloud/CubeSandbox/tree/master/examples/langchain-integration) | Use CubeSandbox as a command-execution tool with both LangChain 0.x and 1.x agents. |
 | [LangGraph](https://github.com/TencentCloud/CubeSandbox/tree/master/examples/langgraph-integration) | Build an explicit `StateGraph` agent (generate → execute → review → retry) that executes Python in a MicroVM, with checkpointing across `pause()` / `connect()`. |

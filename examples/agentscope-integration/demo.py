@@ -34,7 +34,11 @@ def run_in_cube(region: str) -> str:
         if result.exit_code != 0:
             raise RuntimeError(f"sales.py exited with code {result.exit_code}")
         summary = json.loads(result.stdout)
-        if summary.keys() != {"region", "units", "revenue_cents"}:
+        if not isinstance(summary, dict) or summary.keys() != {
+            "region",
+            "units",
+            "revenue_cents",
+        }:
             raise ValueError("Unexpected sales fields")
         if summary["region"] != region or not all(
             type(summary[key]) is int for key in ("units", "revenue_cents")

@@ -96,6 +96,17 @@ class ToolTest(unittest.TestCase):
         self.assertNotIn("private", chunk.content[0].text)
         create.return_value.__exit__.assert_called_once()
 
+    def test_non_object_response(self, create):
+        result = create.return_value.__enter__.return_value.commands.run.return_value
+        result.exit_code = 0
+        payloads = ("null", "[]", "42", '"east"')
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                result.stdout = payload
+                with self.assertRaisesRegex(ValueError, "Unexpected sales fields"):
+                    demo.run_in_cube("east")
+        self.assertEqual(create.return_value.__exit__.call_count, len(payloads))
+
     def test_wrong_region_in_response(self, create):
         sandbox = create.return_value.__enter__.return_value
         result = sandbox.commands.run.return_value
