@@ -280,8 +280,15 @@ pub fn pread_full(fd: RawFd, mut buf: &mut [u8], mut offset: u64) -> io::Result<
     Ok(())
 }
 
+/// Write all of `buf` at `offset`, returning `Err((written_bytes, err))` if a
+/// `pwrite` fails after writing `written_bytes` prefix bytes.
 #[inline]
-pub fn pwrite_full(fd: RawFd, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
+pub fn pwrite_full_counted(
+    fd: RawFd,
+    mut buf: &[u8],
+    mut offset: u64,
+) -> std::result::Result<(), (usize, io::Error)> {
+    let mut written = 0usize;
     while !buf.is_empty() {
         // SAFETY: `buf` is a valid byte slice for `buf.len()` bytes; kernel validates `fd`.
         let rc = unsafe {
@@ -297,16 +304,22 @@ pub fn pwrite_full(fd: RawFd, mut buf: &[u8], mut offset: u64) -> io::Result<()>
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            return Err(err);
+            return Err((written, err));
         }
         if rc == 0 {
-            return Err(io::Error::from_raw_os_error(libc::EIO));
+            return Err((written, io::Error::from_raw_os_error(libc::EIO)));
         }
         let n = rc as usize;
+        written += n;
         buf = &buf[n..];
         offset += n as u64;
     }
     Ok(())
+}
+
+#[inline]
+pub fn pwrite_full(fd: RawFd, buf: &[u8], offset: u64) -> io::Result<()> {
+    pwrite_full_counted(fd, buf, offset).map_err(|(_, err)| err)
 }
 
 #[inline]
@@ -369,25 +382,34 @@ pub fn pwrite_blocks(
     pwrite_full(fd, buf, off)
 }
 
-/// Write `buf` at `off` to an `O_DIRECT` file descriptor.
+/// Write `buf` at `off` on an `O_DIRECT`-opened file descriptor, returning
+/// `Err((written_bytes, err))` if a write fails after writing `written_bytes`
+/// prefix bytes.
 ///
-/// Both `off` and `buf.len()` must be 4 KiB-aligned (guaranteed for block-aligned
-/// writes on volumes with `block_size >= 4096`). If `buf.as_ptr()` is already
-/// 4 KiB-aligned (e.g., an [`AlignedBuf`]), this issues `pwrite` directly with
-/// zero copies; otherwise it copies through a thread-local 4 KiB-aligned bounce
-/// buffer in chunks of up to 512 KiB.
-pub fn pwrite_full_direct(fd: RawFd, buf: &[u8], off: u64) -> io::Result<()> {
+/// Both `off` and `buf.len()` must be multiples of `DIRECT_IO_ALIGN` (guaranteed
+/// for block writes on volumes with `block_size >= 4096`). If `buf.as_ptr()` is
+/// already 4 KiB-aligned (e.g., an [`AlignedBuf`]), this issues `pwrite` directly
+/// with zero copies; otherwise it copies through a thread-local 4 KiB-aligned
+/// bounce buffer in chunks of up to 512 KiB.
+pub fn pwrite_full_direct_counted(
+    fd: RawFd,
+    buf: &[u8],
+    off: u64,
+) -> std::result::Result<(), (usize, io::Error)> {
     if buf.is_empty() {
         return Ok(());
     }
     if !off.is_multiple_of(DIRECT_IO_ALIGN as u64) || !buf.len().is_multiple_of(DIRECT_IO_ALIGN) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "direct write offset and length must be multiples of 4 KiB",
+        return Err((
+            0,
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "direct write offset and length must be multiples of 4 KiB",
+            ),
         ));
     }
     if (buf.as_ptr() as usize).is_multiple_of(DIRECT_IO_ALIGN) {
-        return pwrite_full(fd, buf, off);
+        return pwrite_full_counted(fd, buf, off);
     }
     DIRECT_BOUNCE.with(|cell| {
         let mut bounce = cell.borrow_mut();
@@ -399,11 +421,19 @@ pub fn pwrite_full_direct(fd: RawFd, buf: &[u8], off: u64) -> io::Result<()> {
         while written < buf.len() {
             let chunk = (buf.len() - written).min(DIRECT_BOUNCE_MAX);
             bounce[..chunk].copy_from_slice(&buf[written..written + chunk]);
-            pwrite_full(fd, &bounce[..chunk], off + written as u64)?;
+            if let Err((chunk_written, err)) =
+                pwrite_full_counted(fd, &bounce[..chunk], off + written as u64)
+            {
+                return Err((written + chunk_written, err));
+            }
             written += chunk;
         }
         Ok(())
     })
+}
+
+pub fn pwrite_full_direct(fd: RawFd, buf: &[u8], off: u64) -> io::Result<()> {
+    pwrite_full_direct_counted(fd, buf, off).map_err(|(_, err)| err)
 }
 
 /// Zero-fill `block_count` contiguous blocks starting at `start_blk` on an
@@ -1612,6 +1642,14 @@ mod tests {
             .expect("direct zero fill");
         pread_full(fd, &mut readback, 0).expect("pread zeros");
         assert!(readback.iter().all(|&b| b == 0));
+
+        // 4) Counted variants report 0 bytes written on immediate error.
+        let (written, err) = super::pwrite_full_counted(-1, &aligned, 0).unwrap_err();
+        assert_eq!(written, 0);
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+        let (written, err) = super::pwrite_full_direct_counted(-1, unaligned, 0).unwrap_err();
+        assert_eq!(written, 0);
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
 
         drop(direct_file);
         drop(file);

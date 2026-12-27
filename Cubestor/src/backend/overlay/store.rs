@@ -49,8 +49,8 @@ use super::writebehind;
 use crate::io_util::{
     fadvise_random, fallocate_keep_size, fdatasync_fd, fstat_fd, ftruncate_fd, lock_file_ex,
     lock_unpoison, openat_fd, pread_block, pread_blocks, pread_full, probe_range_extents,
-    punch_hole_best_effort, pwrite_full, pwrite_full_direct, pwrite_zero_blocks_direct,
-    read_header, read_unpoison, try_punch_hole, write_unpoison,
+    punch_hole_best_effort, pwrite_full, pwrite_full_counted, pwrite_full_direct_counted,
+    pwrite_zero_blocks_direct, read_header, read_unpoison, try_punch_hole, write_unpoison,
 };
 
 const PAGE_LOCKS: usize = 1024;
@@ -748,25 +748,94 @@ impl SharedAllocTrack {
     }
 }
 
+#[cfg(test)]
+struct WriteFault {
+    remaining_ok: usize,
+    partial_bytes: usize,
+    errno: i32,
+}
+
 /// Resolved once at open. ImageEntry shares this with Image so the fast
 /// path can issue I/O without reacquiring the image lock under page locks.
 struct LocalDataIo {
     block_size: u32,
     policy: LocalCachePolicy,
     writebehind: writebehind::Tracker,
+    #[cfg(test)]
+    write_fault: Mutex<Option<WriteFault>>,
 }
 
 impl LocalDataIo {
+    #[cfg(test)]
+    fn fail_after_writes(&self, ok_writes: usize, errno: i32) {
+        self.fail_after_writes_partial(ok_writes, 0, errno);
+    }
+
+    #[cfg(test)]
+    fn fail_after_writes_partial(&self, ok_writes: usize, partial_bytes: usize, errno: i32) {
+        *lock_unpoison(&self.write_fault) = Some(WriteFault {
+            remaining_ok: ok_writes,
+            partial_bytes,
+            errno,
+        });
+    }
+
     #[inline]
     fn write(&self, fd: RawFd, data_begin: u64, blk: u32, buf: &[u8]) -> io::Result<()> {
+        self.write_counted(fd, data_begin, blk, buf)
+            .map_err(|(_, err)| err)
+    }
+
+    #[inline]
+    fn write_counted(
+        &self,
+        fd: RawFd,
+        data_begin: u64,
+        blk: u32,
+        buf: &[u8],
+    ) -> std::result::Result<(), (usize, io::Error)> {
         debug_assert!(blk >= 1);
         debug_assert!(buf.len().is_multiple_of(self.block_size as usize));
+        #[cfg(test)]
+        {
+            let triggered = {
+                let mut fault = lock_unpoison(&self.write_fault);
+                if let Some(f) = fault.as_mut() {
+                    if f.remaining_ok == 0 {
+                        let res = (f.partial_bytes, f.errno);
+                        *fault = None;
+                        Some(res)
+                    } else {
+                        f.remaining_ok -= 1;
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((partial_bytes, errno)) = triggered {
+                let partial = partial_bytes.min(buf.len());
+                if partial > 0 {
+                    let off = data_begin + u64::from(blk - 1) * u64::from(self.block_size);
+                    let _ = pwrite_full_counted(fd, &buf[..partial], off);
+                    if self.policy != LocalCachePolicy::WriteAround {
+                        self.writebehind.record(data_begin, off, partial as u64);
+                    }
+                }
+                return Err((partial, io::Error::from_raw_os_error(errno)));
+            }
+        }
         let _local = crate::perf::enter_stage(crate::perf::Stage::Local);
         let off = data_begin + u64::from(blk - 1) * u64::from(self.block_size);
         if self.policy == LocalCachePolicy::WriteAround {
-            return pwrite_full_direct(fd, buf, off);
+            return pwrite_full_direct_counted(fd, buf, off);
         }
-        pwrite_full(fd, buf, off)?;
+        if let Err((written, err)) = pwrite_full_counted(fd, buf, off) {
+            if written > 0 {
+                self.writebehind.record(data_begin, off, written as u64);
+            }
+            return Err((written, err));
+        }
         self.writebehind.record(data_begin, off, buf.len() as u64);
         Ok(())
     }
@@ -2168,6 +2237,48 @@ impl Image {
             self.stamp_device_write();
         }
         Ok(())
+    }
+
+    /// Update CRCs for `0..blks.len()` pages starting at `(chunk, start_local)` and
+    /// commit the contiguous `local_map` + `delta_bitmap` run.
+    fn commit_written_local_run(
+        &mut self,
+        chunk: usize,
+        start_local: u32,
+        blks: &[u32],
+        buf: &[u8],
+    ) -> Result<()> {
+        if blks.is_empty() {
+            return Ok(());
+        }
+        if self.data_verify {
+            let start_page = (chunk as u64) * u64::from(self.chunk_blocks) + u64::from(start_local);
+            let blk = self.block_size as usize;
+            for i in 0..blks.len() {
+                self.crc_set_page(start_page + i as u64, &buf[i * blk..(i + 1) * blk])?;
+            }
+        }
+        self.commit_local_run(chunk, start_local, blks, 0, false)
+    }
+
+    /// Release any freshly claimed (`is_new`) blocks in `claims` whose
+    /// `local_map` entry does not point to the claimed block number.
+    fn release_uncommitted_claims(&mut self, start_page: u64, claims: &[(u32, bool)]) {
+        for (k, &(blk_no, is_new)) in claims.iter().enumerate() {
+            if !is_new {
+                continue;
+            }
+            let page = start_page + k as u64;
+            let Ok(ent) = self.local_map_get(page) else {
+                continue;
+            };
+            if !cubestor_is_block(ent) || cubestor_block(ent) != blk_no {
+                self.release_claim(page, blk_no, true);
+                if !cubestor_is_block(ent) {
+                    let _ = self.crc_set_zero_page(page);
+                }
+            }
+        }
     }
 
     /// `cubestorcli sync` publishes this header through the same `MAP_SHARED`
@@ -4182,6 +4293,8 @@ impl CubestorState {
             block_size: info.block_size,
             policy,
             writebehind,
+            #[cfg(test)]
+            write_fault: Mutex::new(None),
         }))
     }
 
@@ -5937,7 +6050,53 @@ impl ExportSession {
         };
 
         if let Some((fd, data_begin, chunk, start_local)) = fast_mapped {
-            self.write_physical_runs(fd, data_begin, blk, &blks[..count], buf)?;
+            if let Err((written, err)) =
+                self.write_physical_runs(fd, data_begin, blk, &blks[..count], buf)
+            {
+                if written > 0 {
+                    let mut img = write_unpoison(&self.img.inner);
+                    let mut still_same = true;
+                    for (i, &expected_blk) in blks.iter().enumerate().take(written) {
+                        match img.local_map_get(start_page + i as u64) {
+                            Ok(ent)
+                                if cubestor_is_block(ent)
+                                    && cubestor_block(ent) == expected_blk => {}
+                            _ => {
+                                still_same = false;
+                                break;
+                            }
+                        }
+                    }
+                    if still_same {
+                        let _ =
+                            img.commit_written_local_run(chunk, start_local, &blks[..written], buf);
+                    } else {
+                        let mut any_committed = false;
+                        for (i, &expected_blk) in blks.iter().enumerate().take(written) {
+                            let page = start_page + i as u64;
+                            let Ok(ent) = img.local_map_get(page) else {
+                                continue;
+                            };
+                            if cubestor_is_block(ent) && cubestor_block(ent) == expected_blk {
+                                let slice = &buf[i * blk..(i + 1) * blk];
+                                let _ = img.crc_set_page(page, slice);
+                                if (ent & CUBESTOR_FROM_SHARED) != 0
+                                    && img.local_map_set(page, expected_blk).is_ok()
+                                {
+                                    img.mark_map(page);
+                                }
+                                let _ = img.delta_set(page);
+                                any_committed = true;
+                            }
+                        }
+                        if any_committed {
+                            img.data_dirty = true;
+                            img.stamp_device_write();
+                        }
+                    }
+                }
+                return Err(err);
+            }
             if !meta_needed {
                 let now = unix_time();
                 let img = read_unpoison(&self.img.inner);
@@ -5974,10 +6133,7 @@ impl ExportSession {
                 }
             }
             if still_same {
-                for i in 0..count {
-                    img.crc_set_page(start_page + i as u64, &buf[i * blk..(i + 1) * blk])?;
-                }
-                return img.commit_local_run(chunk, start_local, &blks[..count], 0, false);
+                return img.commit_written_local_run(chunk, start_local, &blks[..count], buf);
             }
             for i in 0..count {
                 let page = start_page + i as u64;
@@ -6096,11 +6252,44 @@ impl ExportSession {
         };
         self.finish_prealloc_ranges(meta_fd, &prealloc_ranges, prealloc_epoch);
 
+        if let Err((written, err)) =
+            self.write_physical_runs(data_fd, data_begin, blk, &blks[..count], buf)
+        {
+            let mut img = write_unpoison(&self.img.inner);
+            if written > 0
+                && img
+                    .commit_written_local_run(chunk, start_local, &blks[..written], buf)
+                    .is_err()
+            {
+                img.release_uncommitted_claims(start_page, &claims[..written]);
+            }
+            for (k, &(blk_no, is_new)) in claims.iter().enumerate().take(count).skip(written) {
+                img.release_claim(start_page + k as u64, blk_no, is_new);
+            }
+            return Err(err);
+        }
+
+        let mut img = write_unpoison(&self.img.inner);
+        let res = img.commit_written_local_run(chunk, start_local, &blks[..count], buf);
+        if res.is_err() {
+            img.release_uncommitted_claims(start_page, &claims[..count]);
+        }
+        res
+    }
+
+    fn write_physical_runs(
+        &self,
+        data_fd: RawFd,
+        data_begin: u64,
+        blk: usize,
+        blks: &[u32],
+        buf: &[u8],
+    ) -> std::result::Result<(), (usize, Error)> {
         let mut i = 0usize;
-        while i < count {
+        while i < blks.len() {
             let start_blk = blks[i];
             let mut sub_len = 1usize;
-            while i + sub_len < count && blks[i + sub_len] == start_blk + sub_len as u32 {
+            while i + sub_len < blks.len() && blks[i + sub_len] == start_blk + sub_len as u32 {
                 sub_len += 1;
             }
             let sub_bytes = sub_len * blk;
@@ -6112,71 +6301,20 @@ impl ExportSession {
                 .write
                 .charge_request(1, sub_bytes as u64)
             {
-                let mut img = write_unpoison(&self.img.inner);
-                if i > 0 {
-                    let _ = img.commit_local_run(chunk, start_local, &blks[..i], 0, false);
-                }
-                for (k, &(blk_no, is_new)) in claims.iter().enumerate().take(count).skip(i) {
-                    img.release_claim(start_page + k as u64, blk_no, is_new);
-                }
-                return Err(err);
+                return Err((i, err));
             }
-            if let Err(err) = self.img.data_io.write(
+            if let Err((written_bytes, err)) = self.img.data_io.write_counted(
                 data_fd,
                 data_begin,
                 start_blk,
                 &buf[sub_off..sub_off + sub_bytes],
             ) {
-                let mut img = write_unpoison(&self.img.inner);
-                if i > 0 {
-                    let _ = img.commit_local_run(chunk, start_local, &blks[..i], 0, false);
-                }
-                for (k, &(blk_no, is_new)) in claims.iter().enumerate().take(count).skip(i) {
-                    img.release_claim(start_page + k as u64, blk_no, is_new);
-                }
-                return Err(Error::from_io(&format!("pwrite {}", img.name), err));
+                let full_blocks = (written_bytes / blk).min(sub_len);
+                return Err((
+                    i + full_blocks,
+                    Error::from_io(&format!("pwrite {}", self.img.name), err),
+                ));
             }
-            i += sub_len;
-        }
-
-        let mut img = write_unpoison(&self.img.inner);
-        for i in 0..count {
-            img.crc_set_page(start_page + i as u64, &buf[i * blk..(i + 1) * blk])?;
-        }
-        img.commit_local_run(chunk, start_local, &blks[..count], 0, false)
-    }
-
-    fn write_physical_runs(
-        &self,
-        data_fd: RawFd,
-        data_begin: u64,
-        blk: usize,
-        blks: &[u32],
-        buf: &[u8],
-    ) -> Result<()> {
-        let mut i = 0usize;
-        while i < blks.len() {
-            let start_blk = blks[i];
-            let mut sub_len = 1usize;
-            while i + sub_len < blks.len() && blks[i + sub_len] == start_blk + sub_len as u32 {
-                sub_len += 1;
-            }
-            let sub_bytes = sub_len * blk;
-            let sub_off = i * blk;
-            self.img
-                .storage
-                .local
-                .write
-                .charge_request(1, sub_bytes as u64)?;
-            self.img
-                .data_io
-                .write(
-                    data_fd,
-                    data_begin,
-                    start_blk,
-                    &buf[sub_off..sub_off + sub_bytes],
-                )
-                .map_err(|e| Error::from_io(&format!("pwrite {}", self.img.name), e))?;
             i += sub_len;
         }
         Ok(())
@@ -11315,5 +11453,350 @@ mod tests {
         write_shared_hdr(&orig_hdr);
         let sess = state.open_session("vol", false).unwrap();
         drop(sess);
+    }
+
+    fn open_verified_test_vol(
+        prefix: &str,
+        block: usize,
+        pages: u64,
+    ) -> (TempDir, Arc<CubestorState>, ExportSession) {
+        let dir = TempDir::new(prefix);
+        crate::backend::local::create_with_verify(
+            dir.path(),
+            "vol",
+            pages * block as u64,
+            0,
+            block as u32,
+            true,
+        )
+        .unwrap();
+        let dirfd = crate::io_util::open_path(
+            dir.path(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let state = Arc::new(
+            CubestorState::open_local(dir.path().to_string_lossy().into_owned(), dirfd, false)
+                .unwrap(),
+        );
+        state.set_local_prealloc_window_bytes(0);
+        state.set_verify_policy(VerifyPolicy::Fence);
+        let session = state.open_session("vol", false).unwrap();
+        (dir, state, session)
+    }
+
+    fn fragment_allocator_first_two_pages(session: &ExportSession, block: usize) {
+        // Pages 0,1 -> blks 1,2; page 10 -> blk 3; then unmap/free pages 0,1
+        // so blks 1,2 and 4,5 are free while blk 3 stays pinned by page 10.
+        session.pwrite(&vec![0x10u8; 2 * block], 0).unwrap();
+        session
+            .pwrite(&vec![0x99u8; block], (10 * block) as u64)
+            .unwrap();
+        let mut img = write_unpoison(&session.img.inner);
+        img.local_map_set(0u64, CUBESTOR_ABSENT).unwrap();
+        img.local_map_set(1u64, CUBESTOR_ABSENT).unwrap();
+        img.release_claim(0u64, 1, true);
+        img.release_claim(1u64, 2, true);
+        img.alloc_cursor[0] = 0;
+    }
+
+    #[test]
+    fn write_aligned_batch_alloc_path_partial_write_error_updates_prefix_crc_and_releases_suffix() {
+        let block = 4096usize;
+        let (_dir, _state, session) = open_verified_test_vol("batch-alloc-partial-crc", block, 16);
+        fragment_allocator_first_two_pages(&session, block);
+
+        // Edge case: i == 0 failure leaves all pages unmapped and releases all claims.
+        session.img.data_io.fail_after_writes(0, libc::EIO);
+        let mut first_fail_buf = vec![0xAAu8; 4 * block];
+        let err = session.pwrite(&first_fail_buf, 0).unwrap_err();
+        assert_eq!(err.errno, libc::EIO);
+        {
+            let img = read_unpoison(&session.img.inner);
+            for p in 0..4u64 {
+                assert!(!cubestor_is_block(img.local_map_get(p).unwrap()));
+            }
+            for blk_no in [1u32, 2, 4, 5] {
+                let bit = (blk_no - 1) as usize;
+                assert_eq!(
+                    img.alloc[bit / 8] & (1u8 << (bit % 8)),
+                    0,
+                    "block {blk_no} should be released on i == 0 failure"
+                );
+            }
+            assert!(!img.verify_fenced.load(Ordering::Acquire));
+        }
+
+        // Partial failure after first physical run ([1, 2]) succeeds and second ([4, 5]) fails.
+        for p in 0..4usize {
+            first_fail_buf[p * block..(p + 1) * block].fill(0x50 + p as u8);
+        }
+        {
+            let mut img = write_unpoison(&session.img.inner);
+            img.alloc_cursor[0] = 0;
+        }
+        session.img.data_io.fail_after_writes(1, libc::ENOSPC);
+        let err = session.pwrite(&first_fail_buf, 0).unwrap_err();
+        assert_eq!(err.errno, libc::ENOSPC);
+
+        // Prefix pages 0..2 must verify cleanly under VerifyPolicy::Fence without fencing.
+        let mut got = vec![0u8; 2 * block];
+        session.pread(&mut got, 0).unwrap();
+        assert_eq!(got, first_fail_buf[..2 * block]);
+
+        // Suffix pages 2..4 must remain unmapped, blocks 4..=5 released, and volume unfenced.
+        {
+            let img = read_unpoison(&session.img.inner);
+            assert!(!img.verify_fenced.load(Ordering::Acquire));
+            for p in 2..4u64 {
+                assert!(
+                    !cubestor_is_block(img.local_map_get(p).unwrap()),
+                    "suffix page {p} should remain unmapped"
+                );
+            }
+            for blk_no in [4u32, 5] {
+                let bit = (blk_no - 1) as usize;
+                assert_eq!(
+                    img.alloc[bit / 8] & (1u8 << (bit % 8)),
+                    0,
+                    "suffix block {blk_no} should be released"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn write_aligned_batch_fast_mapped_partial_write_error_updates_prefix_crc() {
+        let block = 4096usize;
+        let (_dir, _state, session) =
+            open_verified_test_vol("batch-fast-mapped-partial-crc", block, 16);
+
+        // Map pages 2..4 to blks [1, 2] and pages 0..2 to blks [3, 4] so pages 0..4
+        // hit fast_mapped with two physical runs: [3, 4] and [1, 2].
+        let old_tail = vec![0x11u8; 2 * block];
+        let old_head = vec![0x22u8; 2 * block];
+        session.pwrite(&old_tail, (2 * block) as u64).unwrap();
+        session.pwrite(&old_head, 0).unwrap();
+
+        // Edge case: i == 0 failure must not alter any CRC or existing data.
+        session.img.data_io.fail_after_writes(0, libc::EIO);
+        let err = session.pwrite(&vec![0x33u8; 4 * block], 0).unwrap_err();
+        assert_eq!(err.errno, libc::EIO);
+        let mut got = vec![0u8; 4 * block];
+        session.pread(&mut got, 0).unwrap();
+        assert_eq!(&got[..2 * block], &old_head[..]);
+        assert_eq!(&got[2 * block..], &old_tail[..]);
+        assert!(!read_unpoison(&session.img.inner)
+            .verify_fenced
+            .load(Ordering::Acquire));
+
+        // Partial failure: run 1 ([3, 4]) succeeds, run 2 ([1, 2]) fails with EIO.
+        let mut new_buf = vec![0u8; 4 * block];
+        for p in 0..4usize {
+            new_buf[p * block..(p + 1) * block].fill(0x70 + p as u8);
+        }
+        session.img.data_io.fail_after_writes(1, libc::EIO);
+        let err = session.pwrite(&new_buf, 0).unwrap_err();
+        assert_eq!(err.errno, libc::EIO);
+
+        // Prefix pages 0..2 must read new data and suffix pages 2..4 must read old data,
+        // both passing CRC verification under VerifyPolicy::Fence without fencing.
+        let mut got = vec![0u8; 4 * block];
+        session.pread(&mut got, 0).unwrap();
+        assert_eq!(&got[..2 * block], &new_buf[..2 * block]);
+        assert_eq!(&got[2 * block..], &old_tail[..]);
+        assert!(!read_unpoison(&session.img.inner)
+            .verify_fenced
+            .load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn write_aligned_batch_alloc_path_charge_request_throttle_updates_prefix_crc_and_releases_suffix(
+    ) {
+        let block = 4096usize;
+        let (dir, state, setup) = open_verified_test_vol("batch-alloc-throttle-crc", block, 16);
+        fragment_allocator_first_two_pages(&setup, block);
+        setup.flush().unwrap();
+        drop(setup);
+        drop(state);
+
+        // Reopen with a 1-IOPS local storage write limit so the 2nd sub-run throttles
+        // when write_aligned_batch is called outside RequestBudget.
+        let dirfd2 = crate::io_util::open_path(
+            dir.path(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let mut state2 =
+            CubestorState::open_local(dir.path().to_string_lossy().into_owned(), dirfd2, false)
+                .unwrap();
+        state2.set_local_prealloc_window_bytes(0);
+        state2.set_verify_policy(VerifyPolicy::Fence);
+        state2.install_limits(
+            RwLimit::unlimited(),
+            StorageRateLimit {
+                local: RwLimit::new(0, 0, 1, 0),
+                shared: RwLimit::unlimited(),
+            },
+        );
+        let state2 = Arc::new(state2);
+        let session = state2.open_session("vol", false).unwrap();
+        {
+            let mut img = write_unpoison(&session.img.inner);
+            img.alloc_cursor[0] = 0;
+        }
+
+        let mut new_buf = vec![0u8; 4 * block];
+        for p in 0..4usize {
+            new_buf[p * block..(p + 1) * block].fill(0x80 + p as u8);
+        }
+
+        let err = {
+            let _defer = crate::ratelimit::DeferGuard::enter();
+            session
+                .write_aligned_batch(0, &new_buf, 4, block)
+                .unwrap_err()
+        };
+        assert!(err.is_throttle(), "expected throttle error, got: {err:?}");
+
+        // Prefix pages 0..2 must verify cleanly under VerifyPolicy::Fence without fencing.
+        let mut got = vec![0u8; 2 * block];
+        session.pread(&mut got, 0).unwrap();
+        assert_eq!(got, new_buf[..2 * block]);
+
+        // Suffix pages 2..4 must remain unmapped, blocks 4..=5 released, and volume unfenced.
+        {
+            let img = read_unpoison(&session.img.inner);
+            assert!(!img.verify_fenced.load(Ordering::Acquire));
+            for p in 2..4u64 {
+                assert!(
+                    !cubestor_is_block(img.local_map_get(p).unwrap()),
+                    "suffix page {p} should remain unmapped"
+                );
+            }
+            for blk_no in [4u32, 5] {
+                let bit = (blk_no - 1) as usize;
+                assert_eq!(
+                    img.alloc[bit / 8] & (1u8 << (bit % 8)),
+                    0,
+                    "suffix block {blk_no} should be released"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn release_uncommitted_claims_frees_only_unmapped_fresh_blocks() {
+        let block = 4096usize;
+        let (_dir, _state, session) =
+            open_verified_test_vol("release-uncommitted-claims", block, 16);
+
+        // Pre-map page 0 -> blk 1 so it represents an existing (!is_new) block.
+        session.pwrite(&vec![0x11u8; block], 0).unwrap();
+
+        let mut img = write_unpoison(&session.img.inner);
+        let (blk_committed, new_committed) = img.block_for_unmapped(1u64).unwrap();
+        let (blk_uncommitted, new_uncommitted) = img.block_for_unmapped(2u64).unwrap();
+        assert!(new_committed && new_uncommitted);
+
+        // Simulate page 1 already committed in local_map while page 2 had its CRC
+        // written before commit_written_local_run failed prior to updating local_map.
+        img.local_map_set(1u64, blk_committed).unwrap();
+        img.crc_set_page(2u64, &vec![0x55u8; block]).unwrap();
+
+        img.release_uncommitted_claims(
+            0,
+            &[(1, false), (blk_committed, true), (blk_uncommitted, true)],
+        );
+
+        let is_alloc = |blk_no: u32| -> bool {
+            let bit = (blk_no - 1) as usize;
+            (img.alloc[bit / 8] & (1u8 << (bit % 8))) != 0
+        };
+        assert!(is_alloc(1), "existing !is_new block must stay allocated");
+        assert!(
+            is_alloc(blk_committed),
+            "committed fresh block must stay allocated"
+        );
+        assert!(
+            !is_alloc(blk_uncommitted),
+            "uncommitted fresh block must be released"
+        );
+        drop(img);
+
+        // Page 2 remains ABSENT and its CRC must be restored to the zero-page CRC so
+        // reading it under VerifyPolicy::Fence returns zeros without fencing.
+        let mut got = vec![0xFFu8; block];
+        session.pread(&mut got, (2 * block) as u64).unwrap();
+        assert_eq!(got, vec![0u8; block]);
+        assert!(!read_unpoison(&session.img.inner)
+            .verify_fenced
+            .load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn write_aligned_batch_single_run_partial_pwrite_updates_completed_prefix_crc() {
+        let block = 4096usize;
+
+        // 1) Fast-mapped single contiguous 4-block run: first 2 blocks written before ENOSPC.
+        let (_dir1, _state1, fast_sess) =
+            open_verified_test_vol("single-run-fast-partial-crc", block, 16);
+        let old_buf = vec![0x11u8; 4 * block];
+        fast_sess.pwrite(&old_buf, 0).unwrap();
+
+        let mut new_buf = vec![0u8; 4 * block];
+        for p in 0..4usize {
+            new_buf[p * block..(p + 1) * block].fill(0x60 + p as u8);
+        }
+        fast_sess
+            .img
+            .data_io
+            .fail_after_writes_partial(0, 2 * block, libc::ENOSPC);
+        let err = fast_sess.pwrite(&new_buf, 0).unwrap_err();
+        assert_eq!(err.errno, libc::ENOSPC);
+
+        let mut got = vec![0u8; 4 * block];
+        fast_sess.pread(&mut got, 0).unwrap();
+        assert_eq!(&got[..2 * block], &new_buf[..2 * block]);
+        assert_eq!(&got[2 * block..], &old_buf[2 * block..]);
+        assert!(!read_unpoison(&fast_sess.img.inner)
+            .verify_fenced
+            .load(Ordering::Acquire));
+
+        // 2) Allocation path single contiguous 4-block run: 2 full blocks + 512 trailing bytes
+        // written before ENOSPC. Full prefix blocks 0..2 commit with updated CRCs; partial block 2
+        // and unwritten block 3 stay unmapped and their claims are released.
+        let (_dir2, _state2, alloc_sess) =
+            open_verified_test_vol("single-run-alloc-partial-crc", block, 16);
+        alloc_sess
+            .img
+            .data_io
+            .fail_after_writes_partial(0, 2 * block + 512, libc::ENOSPC);
+        let err = alloc_sess.pwrite(&new_buf, 0).unwrap_err();
+        assert_eq!(err.errno, libc::ENOSPC);
+
+        let mut got_prefix = vec![0u8; 2 * block];
+        alloc_sess.pread(&mut got_prefix, 0).unwrap();
+        assert_eq!(got_prefix, new_buf[..2 * block]);
+        {
+            let img = read_unpoison(&alloc_sess.img.inner);
+            assert!(!img.verify_fenced.load(Ordering::Acquire));
+            for p in 2..4u64 {
+                assert!(
+                    !cubestor_is_block(img.local_map_get(p).unwrap()),
+                    "suffix page {p} should remain unmapped"
+                );
+            }
+            for blk_no in [3u32, 4] {
+                let bit = (blk_no - 1) as usize;
+                assert_eq!(
+                    img.alloc[bit / 8] & (1u8 << (bit % 8)),
+                    0,
+                    "suffix block {blk_no} should be released"
+                );
+            }
+        }
     }
 }
