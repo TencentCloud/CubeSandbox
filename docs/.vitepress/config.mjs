@@ -337,6 +337,7 @@ export default withMermaid(defineConfig({
                   link: '/guide/integrations/',
                   collapsed: true,
                   items: [
+                    { text: 'AgentScope', link: '/guide/integrations/agentscope' },
                     { text: 'Claude Code', link: '/guide/integrations/claude-code' },
                     { text: 'LangChain', link: '/guide/integrations/langchain' },
                     { text: 'Pi Agent', link: '/guide/integrations/pi-agent' },
@@ -601,6 +602,7 @@ export default withMermaid(defineConfig({
                   link: '/zh/guide/integrations/',
                   collapsed: true,
                   items: [
+                    { text: 'AgentScope', link: '/zh/guide/integrations/agentscope' },
                     { text: 'Claude Code', link: '/zh/guide/integrations/claude-code' },
                     { text: 'LangChain', link: '/zh/guide/integrations/langchain' },
                     { text: 'Pi Agent', link: '/zh/guide/integrations/pi-agent' },

@@ -1,0 +1,2 @@
+agentscope==2.0.13
+cubesandbox==0.9.1
