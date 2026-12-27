@@ -549,6 +549,8 @@ pub fn record_backend(
     }
 }
 
+const FAILURE_LOG_CAP: usize = 256;
+
 struct FailureLogSlot {
     export: String,
     op: &'static str,
@@ -557,41 +559,78 @@ struct FailureLogSlot {
     suppressed: u64,
 }
 
-/// `Some(n)` means log this failure and `n` earlier copies were dropped.
-/// `None` means this copy is inside the throttle window.
-fn backend_warn_suppressed(
+fn check_failure_slot(
+    slots: &mut Vec<FailureLogSlot>,
+    cap: usize,
     export: &str,
     op: &'static str,
     errno: i32,
     interval: Duration,
+    now: Instant,
 ) -> Option<u64> {
-    const CAP: usize = 64;
-    static SLOTS: Mutex<Vec<FailureLogSlot>> = Mutex::new(Vec::new());
-    let mut slots = SLOTS.lock().unwrap_or_else(|err| err.into_inner());
     if let Some(slot) = slots
         .iter_mut()
-        .find(|slot| slot.export == export && slot.op == op && slot.errno == errno)
+        .find(|slot| slot.errno == errno && slot.op == op && slot.export == export)
     {
-        if slot.last.elapsed() < interval {
+        if now.saturating_duration_since(slot.last) < interval {
             slot.suppressed = slot.suppressed.saturating_add(1);
             return None;
         }
         let suppressed = slot.suppressed;
         slot.suppressed = 0;
-        slot.last = Instant::now();
+        slot.last = now;
         return Some(suppressed);
     }
-    if slots.len() >= CAP {
-        slots.clear();
+    if slots.len() >= cap {
+        slots.retain(|slot| now.saturating_duration_since(slot.last) < interval);
+        if slots.len() >= cap {
+            if let Some((oldest_idx, _)) =
+                slots.iter().enumerate().min_by_key(|(_, slot)| slot.last)
+            {
+                slots.swap_remove(oldest_idx);
+            }
+        }
     }
     slots.push(FailureLogSlot {
         export: export.to_string(),
         op,
         errno,
-        last: Instant::now(),
+        last: now,
         suppressed: 0,
     });
     Some(0)
+}
+
+/// `Some(n)` means log this failure and `n` earlier copies were dropped.
+/// `None` means this copy is inside the throttle window.
+fn backend_failure_suppressed(
+    export: &str,
+    op: &'static str,
+    errno: i32,
+    interval: Duration,
+) -> Option<u64> {
+    static SLOTS: Mutex<Vec<FailureLogSlot>> = Mutex::new(Vec::new());
+    let mut slots = SLOTS.lock().unwrap_or_else(|err| err.into_inner());
+    check_failure_slot(
+        &mut slots,
+        FAILURE_LOG_CAP,
+        export,
+        op,
+        errno,
+        interval,
+        Instant::now(),
+    )
+}
+
+fn backend_failure_level(errno: i32) -> Level {
+    if matches!(
+        errno,
+        libc::EINVAL | libc::EROFS | libc::ENOSPC | libc::EPERM | libc::EBUSY | libc::ENOTSUP
+    ) {
+        Level::Info
+    } else {
+        Level::Warn
+    }
 }
 
 fn log_backend_failure(
@@ -602,21 +641,14 @@ fn log_backend_failure(
     err: &crate::core::Error,
 ) {
     let export = volume.name.as_str();
-    let level = if matches!(
-        err.errno,
-        libc::EINVAL | libc::EROFS | libc::ENOSPC | libc::EPERM | libc::EBUSY | libc::ENOTSUP
-    ) {
-        Level::Info
-    } else {
-        Level::Warn
-    };
-    let suppressed = if level == Level::Warn {
-        match backend_warn_suppressed(export, op.name(), err.errno, Duration::from_secs(1)) {
-            Some(n) => n,
-            None => return,
-        }
-    } else {
-        0
+    let level = backend_failure_level(err.errno);
+    if !enabled(level) {
+        return;
+    }
+    let Some(suppressed) =
+        backend_failure_suppressed(export, op.name(), err.errno, Duration::from_secs(1))
+    else {
+        return;
     };
     if suppressed == 0 {
         log(
@@ -1205,14 +1237,113 @@ mod tests {
         let export = format!("throttle-{}", std::process::id());
         let interval = Duration::from_secs(60);
         assert_eq!(
-            backend_warn_suppressed(&export, "read", 9, interval),
+            backend_failure_suppressed(&export, "read", 9, interval),
             Some(0)
         );
-        assert_eq!(backend_warn_suppressed(&export, "read", 9, interval), None);
-        assert_eq!(backend_warn_suppressed(&export, "read", 9, interval), None);
         assert_eq!(
-            backend_warn_suppressed(&export, "write", 9, interval),
+            backend_failure_suppressed(&export, "read", 9, interval),
+            None
+        );
+        assert_eq!(
+            backend_failure_suppressed(&export, "read", 9, interval),
+            None
+        );
+        assert_eq!(
+            backend_failure_suppressed(&export, "write", 9, interval),
             Some(0)
         );
+    }
+
+    #[test]
+    fn backend_failure_levels_and_suppressed_counts() {
+        for errno in [
+            libc::EINVAL,
+            libc::EROFS,
+            libc::ENOSPC,
+            libc::EPERM,
+            libc::EBUSY,
+            libc::ENOTSUP,
+        ] {
+            assert_eq!(backend_failure_level(errno), Level::Info);
+        }
+        assert_eq!(backend_failure_level(libc::EIO), Level::Warn);
+
+        let mut slots = Vec::new();
+        let interval = Duration::from_secs(1);
+        let t0 = Instant::now();
+        let mut hit = |export, op, errno, ms| {
+            check_failure_slot(
+                &mut slots,
+                FAILURE_LOG_CAP,
+                export,
+                op,
+                errno,
+                interval,
+                t0 + Duration::from_millis(ms),
+            )
+        };
+
+        assert_eq!(hit("vol-a", "write", libc::ENOSPC, 0), Some(0));
+        assert_eq!(hit("vol-a", "write", libc::ENOSPC, 200), None);
+        assert_eq!(hit("vol-a", "write", libc::ENOSPC, 500), None);
+        assert_eq!(hit("vol-a", "write", libc::EROFS, 500), Some(0));
+        assert_eq!(hit("vol-a", "write", libc::EROFS, 800), None);
+        assert_eq!(hit("vol-a", "write", libc::ENOSPC, 1000), Some(2));
+        assert_eq!(hit("vol-a", "write", libc::EROFS, 1500), Some(1));
+    }
+
+    #[test]
+    fn failure_slot_eviction_and_expiry_preserve_active_windows() {
+        let interval = Duration::from_secs(1);
+        let t0 = Instant::now();
+
+        // Full of active slots: evict only the oldest (vol-a); keep vol-b..vol-d intact.
+        let mut slots = Vec::new();
+        let mut hit = |exp, ms| {
+            check_failure_slot(
+                &mut slots,
+                3,
+                exp,
+                "write",
+                libc::ENOSPC,
+                interval,
+                t0 + Duration::from_millis(ms),
+            )
+        };
+        assert_eq!(hit("vol-a", 0), Some(0));
+        assert_eq!(hit("vol-b", 100), Some(0));
+        assert_eq!(hit("vol-c", 200), Some(0));
+        assert_eq!(hit("vol-b", 250), None);
+        assert_eq!(hit("vol-d", 300), Some(0));
+        assert_eq!(hit("vol-b", 350), None);
+        assert_eq!(hit("vol-c", 360), None);
+        assert_eq!(hit("vol-d", 370), None);
+        assert_eq!(hit("vol-b", 1100), Some(2));
+        assert_eq!(slots.len(), 3);
+        assert!(!slots.iter().any(|slot| slot.export == "vol-a"));
+
+        // Expired slots are purged before evicting any active slot.
+        let mut slots = Vec::new();
+        let mut hit = |exp, ms| {
+            check_failure_slot(
+                &mut slots,
+                3,
+                exp,
+                "read",
+                libc::EIO,
+                interval,
+                t0 + Duration::from_millis(ms),
+            )
+        };
+        assert_eq!(hit("exp-1", 0), Some(0));
+        assert_eq!(hit("exp-2", 50), Some(0));
+        assert_eq!(hit("active", 700), Some(0));
+        assert_eq!(hit("active", 800), None);
+        assert_eq!(hit("fresh", 1100), Some(0));
+        assert_eq!(hit("active", 1200), None);
+        assert_eq!(hit("active", 1700), Some(2));
+        assert_eq!(slots.len(), 2);
+        assert!(slots.iter().any(|slot| slot.export == "active"));
+        assert!(slots.iter().any(|slot| slot.export == "fresh"));
     }
 }
