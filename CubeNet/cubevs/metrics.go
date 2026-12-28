@@ -182,7 +182,9 @@ func readSNATAllocationMetrics() ([]SNATAllocationMetrics, error) {
 	snatPath := pinPath(mapNameSNATIPList)
 	snatPortUsageByNodeIP, err := readCachedSNATPortUsage(time.Now())
 	if err != nil {
-		log.Printf("cubevs metrics: SNAT allocation prerequisite failed: session_cache=%s err=%v", MapNameEgressSessions, err)
+		if !errors.Is(err, errSessionUsageInitializing) {
+			log.Printf("cubevs metrics: SNAT allocation prerequisite failed: session_cache=%s err=%v", MapNameEgressSessions, err)
+		}
 		return nil, err
 	}
 
@@ -216,7 +218,9 @@ func readSNATAllocationMetrics() ([]SNATAllocationMetrics, error) {
 func readSessionMetrics() ([]SessionMetrics, error) {
 	sessionsBySandboxIPAndPacketClass, err := readCachedSessionUsage(time.Now())
 	if err != nil {
-		log.Printf("cubevs metrics: session usage cache read failed: map=%s err=%v", MapNameEgressSessions, err)
+		if !errors.Is(err, errSessionUsageInitializing) {
+			log.Printf("cubevs metrics: session usage cache read failed: map=%s err=%v", MapNameEgressSessions, err)
+		}
 		return nil, err
 	}
 

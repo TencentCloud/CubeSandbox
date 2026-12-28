@@ -447,10 +447,13 @@ func startDNSPollerStatsDrain(poller *cubevs.DNSPoller) {
 }
 
 func startCubeVSSessionLogDrain() {
-	sessionEvents := cubevs.StartSessionReaper()
+	sessionEvents := cubevs.SessionEvents()
+	started := make(chan struct{})
 	go func() {
-		// StartSessionReaper owns its own lifecycle; the controller only drains the
-		// event channel so warnings remain visible in Cubelet logs.
+		// StartSessionReaper kicks off the initial scan in the background.
+		// Drain first; the bounded event channel absorbs warnings emitted while
+		// this goroutine enters the receive loop.
+		close(started)
 		logger := CubeLog.WithContext(context.Background())
 		for event := range sessionEvents {
 			if event.Error != nil {
@@ -458,6 +461,8 @@ func startCubeVSSessionLogDrain() {
 			}
 		}
 	}()
+	<-started
+	cubevs.StartSessionReaper()
 }
 
 func (s *NetworkController) startControllerRuntime() error {

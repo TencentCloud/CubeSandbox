@@ -228,6 +228,8 @@ entry，这个被恢复的沙箱从零重新计数；ensure 失败则留下原�
 Session 与 SNAT Gauge 复用已有 session reaper 的扫描结果，不会在每次
 Prometheus 抓取时重新遍历 session map：
 
+启动时 reaper 会先把缓存标记为 initializing。后台首轮 `egress_sessions` 扫描发布第一份真实快照前，抓取会将 `exporter_up{source="session"}` 和 `exporter_up{source="snat"}` 上报为 0，不导出 Session/SNAT Gauge，也不打印启动期缓存错误日志。首轮扫描和每 5 秒周期循环都在后台执行。
+
 1. reaper 每 5 秒扫描一次 `egress_sessions`。
 2. 使用已有的安全延迟删除遍历方式移除过期 session。
 3. 所有存活 session 按 `(sandbox_ip, packet_class)` 统计。
@@ -235,7 +237,7 @@ Prometheus 抓取时重新遍历 session map：
 5. 使用 `(snat_ip, source_port)` 对源端口去重。
 6. 完成整个扫描后，原子发布一份不可变快照供抓取读取。
 
-任意一次 5 秒扫描失败时，上一份快照会立即失效。下一次抓取不再导出 Session
+首轮或任意一次 5 秒扫描失败时，缓存会立即失效。下一次抓取不再导出 Session
 和 SNAT Gauge，并返回 `exporter_up{source="session"} == 0` 与
 `exporter_up{source="snat"} == 0`，而不是继续展示陈旧状态。超过 10 秒的快照
 也会被判定为过期并拒绝导出。后续扫描成功后指标恢复。
@@ -271,7 +273,7 @@ Prometheus 抓取不会扫描运行中的沙箱，不会调用 CubeShim 或 gues
 | 保持同一网络分配的沙箱回滚 | 计数继续，不跟随快照回滚 | 陈旧 session 被删除，后续快照收敛 |
 | 删除沙箱 | TAP 清理后移除时间序列 | session 删除或回收后消失 |
 | 沙箱 IP 复用 | 注册前用全零 value 覆盖 entry；失败时残留 Counter 可能进入新生命周期 | session 使用独立生命周期 |
-| CubeVS/Cubelet 网络初始化 | pinned map 和其中的 Counter 在 `Init` 之后仍然保留。恢复 ensure 成功时把该沙箱清零，失败时留下原来的 Counter | 进程内 cache 初始为空，再由 reaper 发布 |
+| CubeVS/Cubelet 网络初始化 | pinned map 和其中的 Counter 在 `Init` 之后仍然保留。恢复 ensure 成功时把该沙箱清零，失败时留下原来的 Counter | 启动时处于 initializing 状态，后台 reaper 首扫成功后发布首份真实快照 |
 
 这些 Counter 的范围是 pinned `sandbox_metrics` 和当前沙箱 IP 分配。CubeVS
 进程重启本身不会把它们清零。Prometheus 应把一次成功的恢复 ensure、metadata
