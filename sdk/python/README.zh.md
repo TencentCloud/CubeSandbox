@@ -240,6 +240,10 @@ with Sandbox.create() as sb:
             print(event.name, event.type)  # 如 "a.txt" "EVENT_TYPE_CREATE"
 ```
 
+上传遇到 I/O 或传输错误时，`write_files()` 会停止并抛出 `PartialWriteError`。
+其 `written` 属性只统计服务端已确认写入成功的文件。若响应丢失，服务端
+可能已经保存了当前文件，重试前请先检查该文件。
+
 如果监听消息被截断或格式错误，迭代会抛出 `OSError`。网络读取失败时，
 调用方会收到原始异常，例如 `httpx.ReadError`。建议像上例一样使用上下文
 管理器（或手动调用 `close()`），在提前停止迭代时释放响应连接。
