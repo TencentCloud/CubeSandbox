@@ -2853,6 +2853,8 @@ fn _test_snapshot_restore_from_different_binary(
 mod common_parallel {
     use std::{fs::OpenOptions, io::SeekFrom};
 
+    use block_util::ImageType;
+
     use crate::*;
 
     #[test]
@@ -3464,7 +3466,7 @@ mod common_parallel {
                     guest.disk_config.disk(DiskType::CloudInit).unwrap()
                 )
                 .as_str(),
-                format!("path={},pci_segment=15", test_disk_path).as_str(),
+                format!("path={},pci_segment=15,image_type=raw", test_disk_path).as_str(),
             ])
             .capture_output()
             .default_net();
@@ -3574,7 +3576,7 @@ mod common_parallel {
         handle_child_output(r, &output);
     }
 
-    fn _test_virtio_block(image_name: &str, disable_io_uring: bool) {
+    fn _test_virtio_block(image_name: &str, disable_io_uring: bool, image_type: ImageType) {
         let focal = UbuntuDiskConfig::new(image_name.to_string());
         let guest = Guest::new(Box::new(focal));
 
@@ -3594,7 +3596,7 @@ mod common_parallel {
             .args([
                 "--disk",
                 format!(
-                    "path={}",
+                    "path={},image_type={image_type}",
                     guest.disk_config.disk(DiskType::OperatingSystem).unwrap()
                 )
                 .as_str(),
@@ -3660,17 +3662,17 @@ mod common_parallel {
 
     #[test]
     fn test_virtio_block() {
-        _test_virtio_block(FOCAL_IMAGE_NAME, false)
+        _test_virtio_block(FOCAL_IMAGE_NAME, false, ImageType::Raw)
     }
 
     #[test]
     fn test_virtio_block_disable_io_uring() {
-        _test_virtio_block(FOCAL_IMAGE_NAME, true)
+        _test_virtio_block(FOCAL_IMAGE_NAME, true, ImageType::Raw)
     }
 
     #[test]
     fn test_virtio_block_qcow2() {
-        _test_virtio_block(FOCAL_IMAGE_NAME_QCOW2, false)
+        _test_virtio_block(FOCAL_IMAGE_NAME_QCOW2, false, ImageType::Qcow2)
     }
 
     #[test]
@@ -3695,7 +3697,7 @@ mod common_parallel {
             .output()
             .expect("Expect generating VHD image from RAW image");
 
-        _test_virtio_block(FOCAL_IMAGE_NAME_VHD, false)
+        _test_virtio_block(FOCAL_IMAGE_NAME_VHD, false, ImageType::FixedVhd)
     }
 
     #[test]
@@ -3720,7 +3722,7 @@ mod common_parallel {
             .output()
             .expect("Expect generating dynamic VHDx image from RAW image");
 
-        _test_virtio_block(FOCAL_IMAGE_NAME_VHDX, false)
+        _test_virtio_block(FOCAL_IMAGE_NAME_VHDX, false, ImageType::Vhdx)
     }
 
     #[test]
@@ -4785,7 +4787,7 @@ mod common_parallel {
                     guest.disk_config.disk(DiskType::CloudInit).unwrap()
                 )
                 .as_str(),
-                format!("path={}", vfio_disk_path.to_str().unwrap()).as_str(),
+                format!("path={},image_type=raw", vfio_disk_path.to_str().unwrap()).as_str(),
                 format!("path={},iommu=on", blk_file_path.to_str().unwrap()).as_str(),
             ])
             .args([
@@ -11855,7 +11857,7 @@ mod vfio {
                     guest.disk_config.disk(DiskType::CloudInit).unwrap()
                 )
                 .as_str(),
-                format!("path={}", vfio_disk_path.to_str().unwrap()).as_str(),
+                format!("path={},image_type=raw", vfio_disk_path.to_str().unwrap()).as_str(),
                 format!("path={},iommu=on", blk_file_path.to_str().unwrap()).as_str(),
             ])
             .args([

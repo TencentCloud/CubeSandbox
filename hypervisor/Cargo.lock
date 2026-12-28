@@ -363,6 +363,7 @@ dependencies = [
  "anyhow",
  "api_client",
  "arc-swap",
+ "block_util",
  "chrono",
  "clap",
  "dirs",

@@ -865,6 +865,10 @@ components:
           format: int16
         id:
           type: string
+        image_type:
+          type: string
+          enum: ["FixedVhd", "Qcow2", "Raw", "Vhdx", "Unknown"]
+          default: "Unknown"
 
     NetConfig:
       type: object
