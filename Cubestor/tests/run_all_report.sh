@@ -18,8 +18,8 @@
 #   --resize-spec SPEC      Override quick resize SIZES_SPEC (quoted)
 #   --no-perf               Skip verify_perf_compare even if baseline exists
 #   --no-cargo              Skip all cargo unit/integration suites
-#   --no-e2e                Skip shell e2e tortures (resize/fallback/reclaim/…)
-#   --related-only          Narrow cargo filters (verify/reclaim/fallback only)
+#   --no-e2e                Skip shell e2e tortures (resize/reclaim/…)
+#   --related-only          Narrow cargo filters (verify/reclaim/legacy compatibility)
 #   --keep-workdir          Keep per-case workdirs under the run directory
 #   --no-latest             Do not update outdir/latest symlink
 #   --retain N              Keep only the newest N run dirs under outdir/runs (0=all)
@@ -137,7 +137,6 @@ declare -a CASE_IDS=(
   cargo_integration_related
   verify_selftest
   journal_verify_combo
-  fallback_correctness
   reclaim_correctness
   resize_ext4_smoke
   resize_ext4
@@ -168,7 +167,7 @@ should_run() {
         [[ "$id" == cargo_lib_related || "$id" == cargo_integration_related ]] && return 1
       fi
       ;;
-    verify_selftest|journal_verify_combo|fallback_correctness|reclaim_correctness|\
+    verify_selftest|journal_verify_combo|reclaim_correctness|\
     resize_ext4_smoke|resize_ext4|resize_large_1g_10g|\
     verify_clone_torture_smoke|verify_clone_torture|verify_perf_compare)
       [[ "$NO_E2E" == 1 ]] && return 1
@@ -425,7 +424,7 @@ if [[ "$STOP_RUN" != 1 ]]; then
 run_cargo_suite \
   "cargo_lib" \
   "库单测（全量 --lib）" \
-  "展开 cargo test -p cubestor --lib 全部单元测试（format/store/reclaim/fallback/verify/ratelimit 等）。" \
+  "展开 cargo test -p cubestor --lib 全部单元测试（format/store/reclaim/verify/ratelimit 等）。" \
   "-p cubestor --lib"
 fi
 
@@ -482,7 +481,7 @@ if [[ "$STOP_RUN" != 1 ]]; then
   if should_run "cargo_lib_related"; then
     if [[ "$DRY_RUN" == 1 ]]; then
       log "dry-run cargo_lib_related"
-      record "cargo_lib_related" "库单测（related）" "data_verify/reclaim/fallback" \
+      record "cargo_lib_related" "库单测（related）" "data_verify/reclaim/旧配置兼容" \
         "cargo test --lib filters" "skip" "0" "" "dry-run" "cargo" "cargo_lib_related"
     else
       rel_logf="$LOG_DIR/cargo_lib_related.log"
@@ -491,9 +490,7 @@ if [[ "$STOP_RUN" != 1 ]]; then
       set +e
       (
         cd "$ROOT"
-        cargo test --release -p cubestor --lib data_verify -- --nocapture
-        cargo test --release -p cubestor --lib reclaim:: -- --nocapture
-        cargo test --release -p cubestor --lib fallback -- --nocapture
+        cargo test --release -p cubestor --lib -- --nocapture data_verify reclaim:: legacy_shared_fallback
       ) >"$rel_logf" 2>&1
       rel_rc=$?
       set -e
@@ -502,9 +499,9 @@ if [[ "$STOP_RUN" != 1 ]]; then
       set +e
       python3 "$ROOT/tests/scripts/expand_cargo_log.py" \
         --suite cargo_lib_related \
-        --title "库单测（related：verify/reclaim/fallback）" \
-        --purpose "仅跑 data_verify / reclaim:: / fallback 相关 lib 测试。" \
-        --description "cargo test --lib data_verify|reclaim::|fallback" \
+        --title "库单测（related：verify/reclaim/旧配置兼容）" \
+        --purpose "验证数据校验、回收和旧 shared-fallback 配置兼容。" \
+        --description "cargo test --lib -- data_verify reclaim:: legacy_shared_fallback" \
         --log "$rel_logf" --duration "$rel_dur" --rc "$rel_rc" \
         --jsonl "$RESULTS_JSONL" --root "$ROOT"
       rel_er=$?
@@ -526,7 +523,7 @@ if [[ "$STOP_RUN" != 1 ]]; then
   if should_run "cargo_integration_related"; then
     if [[ "$DRY_RUN" == 1 ]]; then
       log "dry-run cargo_integration_related"
-      record "cargo_integration_related" "集成测（related）" "reclaim/fallback" \
+      record "cargo_integration_related" "集成测（related）" "reclaim/旧卷兼容" \
         "cargo test --test integration filters" "skip" "0" "" "dry-run" "cargo" "cargo_integration_related"
     else
       rel_logf="$LOG_DIR/cargo_integration_related.log"
@@ -535,8 +532,7 @@ if [[ "$STOP_RUN" != 1 ]]; then
       set +e
       (
         cd "$ROOT"
-        cargo test --release --test integration reclaim -- --nocapture
-        cargo test --release --test integration fallback -- --nocapture
+        cargo test --release --test integration -- --nocapture reclaim legacy_fallback
       ) >"$rel_logf" 2>&1
       rel_rc=$?
       set -e
@@ -545,9 +541,9 @@ if [[ "$STOP_RUN" != 1 ]]; then
       set +e
       python3 "$ROOT/tests/scripts/expand_cargo_log.py" \
         --suite cargo_integration_related \
-        --title "集成测（related：reclaim/fallback）" \
-        --purpose "仅跑 integration 中名含 reclaim 或 fallback 的用例。" \
-        --description "cargo test --test integration reclaim|fallback" \
+        --title "集成测（related：reclaim/旧卷兼容）" \
+        --purpose "验证回收和旧 FALLBACK 卷的读写、退出及同步。" \
+        --description "cargo test --test integration -- reclaim legacy_fallback" \
         --log "$rel_logf" --duration "$rel_dur" --rc "$rel_rc" \
         --jsonl "$RESULTS_JSONL" --root "$ROOT"
       rel_er=$?
@@ -587,19 +583,9 @@ fi
 
 if [[ "$STOP_RUN" != 1 ]]; then
 run_case \
-  "fallback_correctness" \
-  "shared-fallback 正确性" \
-  "用小 loop 本地盘控制水位，验证进入/滞后保持/退出 fallback、映射落点、反复进出、sync/clone/check。" \
-  "tests/scripts/fallback_correctness.sh（verify-policy=error）。" \
-  "WORKDIR='$WORKDIR_ROOT/fallback' bash '$ROOT/tests/scripts/fallback_correctness.sh'" \
-  "FALLBACK_CORRECTNESS_OK"
-fi
-
-if [[ "$STOP_RUN" != 1 ]]; then
-run_case \
   "reclaim_correctness" \
   "reclaim 正确性" \
-  "验证 L0 dry-run、L1 只删 orphan、L2 水位与 priority、打开卷跳过、unsynced 不删、锁 busy、daemon reclaim、prepare 恢复可读。" \
+  "验证 L0/L1/L2 回收、优先级、打开卷和未同步卷保护、锁冲突、后台回收、prepare 恢复，以及低空间写入只落 local，sync 后克隆可读。" \
   "tests/scripts/reclaim_correctness.sh。" \
   "WORKDIR='$WORKDIR_ROOT/reclaim' bash '$ROOT/tests/scripts/reclaim_correctness.sh'" \
   "RECLAIM_CORRECTNESS_OK"

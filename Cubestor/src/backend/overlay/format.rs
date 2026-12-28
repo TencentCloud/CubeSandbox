@@ -82,7 +82,8 @@ pub const CUBESTOR_L_F_FOLLOW: u64 = 0x1;
 /// Local image cloned from a synced `FULL` baseline. `sync` publishes only
 /// blocks whose delta bit was set after that clone.
 pub const CUBESTOR_L_F_DELTA: u64 = 0x2;
-/// Local header. Device writes are going to the shared file until space recovers.
+/// Legacy local header marker for writes redirected to shared by older daemons.
+/// Reclaim skips marked volumes until a writable open or `sync` clears it.
 pub const CUBESTOR_L_F_FALLBACK: u64 = 0x4;
 /// Local header. Local file is eligible for level-2 reclaim when its shared
 /// baseline is `FULL` (automatically set on `sync` and overlay `import`, or
@@ -1119,23 +1120,6 @@ pub fn first_free_bit(bitmap: &[u8], start: u32, end: u32) -> Option<u32> {
         bit += 1;
     }
     None
-}
-
-/// Whether device writes should use the shared file.
-/// `low == 0` keeps the caller off this function. `high == 0` exits once
-/// available bytes are above `low`. A positive `high` must be greater than `low`
-/// and holds the mode until available bytes reach it.
-pub fn shared_fallback_active(active: bool, available: u64, low: u64, high: u64) -> bool {
-    if low == 0 {
-        return false;
-    }
-    if !active {
-        return available <= low;
-    }
-    if high == 0 {
-        return available <= low;
-    }
-    available < high
 }
 
 pub fn parse_size(s: &str) -> Result<u64> {
@@ -2766,20 +2750,6 @@ mod tests {
             format_unix_time(loaded.local_clone_time),
             "1970-01-02 00:00:04 UTC"
         );
-    }
-
-    #[test]
-    fn shared_fallback_watermarks_enter_and_leave() {
-        assert!(!shared_fallback_active(false, 0, 0, 0));
-        assert!(!shared_fallback_active(true, 0, 0, 0));
-        assert!(shared_fallback_active(false, 10, 10, 0));
-        assert!(!shared_fallback_active(false, 11, 10, 0));
-        assert!(shared_fallback_active(true, 10, 10, 0));
-        assert!(!shared_fallback_active(true, 11, 10, 0));
-        assert!(shared_fallback_active(true, 11, 10, 20));
-        assert!(shared_fallback_active(true, 19, 10, 20));
-        assert!(!shared_fallback_active(true, 20, 10, 20));
-        assert!(!shared_fallback_active(false, 15, 10, 20));
     }
 
     #[test]

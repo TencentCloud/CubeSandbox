@@ -40,9 +40,6 @@ use crate::frontend::ublk::{
 use crate::io_util::{ACCEPT_QUEUE_CAPACITY, MAX_ACCEPT_QUEUE_CAPACITY};
 use crate::ratelimit::RateSpec;
 
-const DEFAULT_SHARED_FALLBACK_LOW_MB: u64 = 2 * 1024;
-const DEFAULT_SHARED_FALLBACK_HIGH_MB: u64 = 4 * 1024;
-
 #[derive(Clone, Debug)]
 pub struct CommonConfig {
     pub threads: Option<usize>,
@@ -133,10 +130,6 @@ pub enum BackendConfig {
         shared_plugin_so_config: String,
         shared_plugin_grpc: String,
         follow_enabled: bool,
-        /// Available-byte threshold. `0` disables shared fallback.
-        fallback_low_bytes: u64,
-        /// Exit threshold. `0` exits when available bytes rise above `fallback_low_bytes`.
-        fallback_high_bytes: u64,
         /// Copy shared data pages into local on read. `false` is `off`.
         cache_shared: bool,
         /// Maximum read request size eligible for shared-to-local cache fill.
@@ -988,10 +981,18 @@ fn assemble(
                 Some(v) => parse_bool(v)?,
                 None => true,
             };
-            let (fallback_low_bytes, fallback_high_bytes) = resolve_shared_fallback(
-                sections.backend.get("shared-fallback-low"),
-                sections.backend.get("shared-fallback-high"),
-            )?;
+            // Accept old configs and launch scripts without applying their watermarks.
+            let mut legacy_fallback = false;
+            for key in ["shared-fallback-low", "shared-fallback-high"] {
+                if let Some(value) = sections.backend.get(key) {
+                    legacy_fallback |= parse_u64_key(key, value)? != 0;
+                }
+            }
+            if legacy_fallback {
+                crate::observe::warn(format_args!(
+                    "shared fallback has been removed; shared-fallback-low and shared-fallback-high are deprecated and ignored. Device writes stay local even when disk space is low"
+                ));
+            }
             let cache_shared = match sections.backend.get("shared-cache") {
                 Some(v) => parse_shared_cache(v)?,
                 None => DEFAULT_SHARED_CACHE,
@@ -1027,8 +1028,6 @@ fn assemble(
                 shared_plugin_so_config,
                 shared_plugin_grpc,
                 follow_enabled: follow,
-                fallback_low_bytes,
-                fallback_high_bytes,
                 cache_shared,
                 cache_shared_max_io_bytes,
                 shared_meta_cache_bytes,
@@ -1252,52 +1251,6 @@ fn parse_size_key(name: &str, value: &str) -> std::result::Result<u64, String> {
     crate::backend::overlay::parse_size(value).map_err(|_| format!("invalid {name} '{value}'"))
 }
 
-/// Resolve fallback watermarks in mebibytes.
-///
-/// Both keys omitted keeps the defaults. `low = 0` with `high` omitted, or both
-/// explicit zeros, disables fallback. An explicit positive high with low 0 is
-/// rejected, because that pair has no band to enter.
-fn resolve_shared_fallback(
-    low_raw: Option<&String>,
-    high_raw: Option<&String>,
-) -> std::result::Result<(u64, u64), String> {
-    let low_mb = match low_raw {
-        Some(v) => parse_u64_key("shared-fallback-low", v)?,
-        None => DEFAULT_SHARED_FALLBACK_LOW_MB,
-    };
-    let high_mb = match high_raw {
-        Some(v) => parse_u64_key("shared-fallback-high", v)?,
-        None if low_raw.is_some() && low_mb == 0 => 0,
-        None => DEFAULT_SHARED_FALLBACK_HIGH_MB,
-    };
-    shared_fallback_bytes(low_mb, high_mb)
-}
-
-/// `low_mb` and `high_mb` are mebibytes (`1024 * 1024` bytes). Both zero disables
-/// the feature. A non-zero high must be strictly above low. The product must fit
-/// in `u64`.
-fn shared_fallback_bytes(low_mb: u64, high_mb: u64) -> std::result::Result<(u64, u64), String> {
-    if low_mb == 0 && high_mb == 0 {
-        return Ok((0, 0));
-    }
-    if low_mb == 0 {
-        return Err(
-            "shared-fallback-low must be greater than 0 when shared-fallback-high is set"
-                .to_string(),
-        );
-    }
-    if high_mb != 0 && high_mb <= low_mb {
-        return Err("shared-fallback-high must be greater than shared-fallback-low".to_string());
-    }
-    let low_bytes = low_mb
-        .checked_mul(1024 * 1024)
-        .ok_or_else(|| "shared-fallback-low overflows".to_string())?;
-    let high_bytes = high_mb
-        .checked_mul(1024 * 1024)
-        .ok_or_else(|| "shared-fallback-high overflows".to_string())?;
-    Ok((low_bytes, high_bytes))
-}
-
 fn parse_reclaim_settings(
     map: &Map,
 ) -> std::result::Result<crate::backend::overlay::reclaim::ReclaimSettings, String> {
@@ -1443,8 +1396,6 @@ pub fn build_backend_with_verify(
             shared_plugin_so_config,
             shared_plugin_grpc,
             follow_enabled,
-            fallback_low_bytes,
-            fallback_high_bytes,
             cache_shared,
             cache_shared_max_io_bytes,
             shared_meta_cache_bytes,
@@ -1462,8 +1413,6 @@ pub fn build_backend_with_verify(
                     plugin,
                     shared_plugin_so_config,
                     *follow_enabled,
-                    *fallback_low_bytes,
-                    *fallback_high_bytes,
                     *cache_shared,
                     *cache_shared_max_io_bytes,
                 )?
@@ -1478,8 +1427,6 @@ pub fn build_backend_with_verify(
                     local_dir,
                     shared_plugin_grpc,
                     *follow_enabled,
-                    *fallback_low_bytes,
-                    *fallback_high_bytes,
                     *cache_shared,
                     *cache_shared_max_io_bytes,
                 )?
@@ -1494,8 +1441,6 @@ pub fn build_backend_with_verify(
                     local_dir,
                     shared_dir,
                     *follow_enabled,
-                    *fallback_low_bytes,
-                    *fallback_high_bytes,
                     *cache_shared,
                     *cache_shared_max_io_bytes,
                     volume.to_limit(),
@@ -1535,32 +1480,29 @@ pub fn build_backend_with_verify(
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_shared_cache, shared_fallback_bytes, DEFAULT_LOCAL_PREALLOC_WINDOW_BYTES,
-        DEFAULT_SHARED_CACHE_MAX_IO_BYTES, DEFAULT_SHARED_FALLBACK_HIGH_MB,
-        DEFAULT_SHARED_FALLBACK_LOW_MB, DEFAULT_SHARED_META_CACHE_BYTES,
+        parse_shared_cache, DEFAULT_LOCAL_PREALLOC_WINDOW_BYTES, DEFAULT_SHARED_CACHE_MAX_IO_BYTES,
+        DEFAULT_SHARED_META_CACHE_BYTES,
     };
     use crate::ratelimit::RateSpec;
 
     #[test]
-    fn shared_fallback_mb_conversion() {
-        assert_eq!(shared_fallback_bytes(0, 0).unwrap(), (0, 0));
-        assert_eq!(
-            shared_fallback_bytes(
-                DEFAULT_SHARED_FALLBACK_LOW_MB,
-                DEFAULT_SHARED_FALLBACK_HIGH_MB
-            )
-            .unwrap(),
-            (2 * 1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024)
-        );
-        assert!(shared_fallback_bytes(0, 1).is_err());
-        assert!(shared_fallback_bytes(4, 4).is_err());
-        assert!(shared_fallback_bytes(8, 4).is_err());
-        assert_eq!(shared_fallback_bytes(1, 0).unwrap(), (1024 * 1024, 0));
-        assert_eq!(
-            shared_fallback_bytes(1, 2).unwrap(),
-            (1024 * 1024, 2 * 1024 * 1024)
-        );
-        assert!(shared_fallback_bytes(u64::MAX, 0).is_err());
+    fn legacy_shared_fallback_config_does_not_affect_reclaim() {
+        let mut sections = super::Sections::default();
+        super::parse_file(
+            std::path::Path::new("cubestord.conf"),
+            "[backend]\nlocal-dir = /tmp/local\nshared-dir = /tmp/shared\n\
+             shared-fallback-low = 2048\nshared-fallback-high = 4096\n\
+             reclaim-low = 1\nreclaim-high = 2\n",
+            &mut sections,
+        )
+        .unwrap();
+        let (cfg, _) = super::assemble(sections, super::RuntimeFlags::default()).unwrap();
+        let super::BackendConfig::Overlay { reclaim, .. } = cfg.backend else {
+            panic!("expected overlay backend");
+        };
+        let effective = reclaim.resolve(10 << 30).unwrap();
+        assert_eq!(effective.low_bytes, 1 << 20);
+        assert_eq!(effective.high_bytes, 2 << 20);
     }
 
     #[test]
@@ -1587,59 +1529,27 @@ mod tests {
     }
 
     #[test]
-    fn shared_fallback_low_zero_disables_when_high_is_omitted() {
-        let base = vec![
-            "cubestord".to_string(),
-            "--backend".to_string(),
-            "overlay".to_string(),
-            "--local-dir".to_string(),
-            "/tmp/local".to_string(),
-            "--shared-dir".to_string(),
-            "/tmp/shared".to_string(),
-        ];
-        let mut low_only = base.clone();
-        low_only.push("--shared-fallback-low".into());
-        low_only.push("0".into());
-        let (cfg, _) = super::load(&low_only).unwrap();
-        match cfg.backend {
-            super::BackendConfig::Overlay {
-                fallback_low_bytes,
-                fallback_high_bytes,
-                ..
-            } => {
-                assert_eq!(fallback_low_bytes, 0);
-                assert_eq!(fallback_high_bytes, 0);
-            }
-            other => panic!("expected overlay backend, got {other:?}"),
-        }
-
-        let mut explicit = base.clone();
-        explicit.extend([
-            "--shared-fallback-low=0".into(),
-            "--shared-fallback-high=4096".into(),
-        ]);
-        let err = super::load(&explicit).unwrap_err();
-        assert!(err.contains("shared-fallback-low"), "{err}");
-
-        let mut both = base;
-        both.extend([
-            "--shared-fallback-low".into(),
-            "0".into(),
-            "--shared-fallback-high".into(),
-            "0".into(),
-        ]);
-        let (cfg, _) = super::load(&both).unwrap();
-        match cfg.backend {
-            super::BackendConfig::Overlay {
-                fallback_low_bytes,
-                fallback_high_bytes,
-                ..
-            } => {
-                assert_eq!(fallback_low_bytes, 0);
-                assert_eq!(fallback_high_bytes, 0);
-            }
-            other => panic!("expected overlay backend, got {other:?}"),
-        }
+    fn legacy_shared_fallback_arguments_only_require_unsigned_numbers() {
+        let load = |args: &[&str]| {
+            let mut argv = vec![
+                "cubestord".to_string(),
+                "--local-dir=/tmp/local".into(),
+                "--shared-plugin-grpc=localhost:9000".into(),
+            ];
+            argv.extend(args.iter().map(|arg| arg.to_string()));
+            super::load(&argv)
+        };
+        load(&["--shared-fallback-low", "0"]).unwrap();
+        load(&["--shared-fallback-low=0", "--shared-fallback-high=4096"]).unwrap();
+        load(&[
+            "shared-fallback-low=18446744073709551615",
+            "shared-fallback-high=1",
+        ])
+        .unwrap();
+        let err = load(&["--shared-fallback-low=-1"]).unwrap_err();
+        assert!(err.contains("invalid shared-fallback-low"), "{err}");
+        let err = load(&["--shared-fallback-low=1", "--shared-fallback-high=bad"]).unwrap_err();
+        assert!(err.contains("invalid shared-fallback-high"), "{err}");
     }
 
     #[test]

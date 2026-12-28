@@ -206,8 +206,6 @@ fn shared_read_iops_counts_cold_overlay_reads() {
         &local,
         &shared,
         false,
-        0,
-        0,
         false,
         RwLimit::unlimited(),
         RwLimit::unlimited(),

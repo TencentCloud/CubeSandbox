@@ -73,26 +73,16 @@ impl ReclaimSettings {
         }
     }
 
-    pub fn resolve(
-        &self,
-        filesystem_total_bytes: u64,
-        fallback_low_bytes: u64,
-        fallback_high_bytes: u64,
-    ) -> Result<EffectiveReclaimSettings, String> {
+    pub fn resolve(&self, filesystem_total_bytes: u64) -> Result<EffectiveReclaimSettings, String> {
         if self.level > 2 {
             return Err(format!("reclaim level {} is not supported", self.level));
         }
         if self.interval_secs == 0 {
             return Err("reclaim-interval must be greater than 0".to_string());
         }
-        resolve_watermarks(
-            filesystem_total_bytes,
-            self.low_bytes,
-            self.high_bytes,
-            fallback_low_bytes,
-            fallback_high_bytes,
-        )
-        .map(|(low_bytes, high_bytes)| EffectiveReclaimSettings {
+        let (low_bytes, high_bytes) =
+            resolve_watermarks(filesystem_total_bytes, self.low_bytes, self.high_bytes)?;
+        Ok(EffectiveReclaimSettings {
             level: self.level,
             low_bytes,
             high_bytes,
@@ -132,45 +122,13 @@ pub fn resolve_watermarks(
     filesystem_total_bytes: u64,
     explicit_low: Option<u64>,
     explicit_high: Option<u64>,
-    fallback_low_bytes: u64,
-    fallback_high_bytes: u64,
 ) -> Result<(u64, u64), String> {
     validate_watermark_pair(explicit_low, explicit_high)?;
     if filesystem_total_bytes == 0 {
         return Err("could not determine the local filesystem size".to_string());
     }
 
-    let mut low = explicit_low.unwrap_or_else(|| default_low_bytes(filesystem_total_bytes));
-    if explicit_low.is_none() {
-        // Keep reclaim's low watermark safely above the shared-fallback band.
-        let fallback_floor = fallback_low_bytes
-            .checked_mul(2)
-            .ok_or_else(|| "shared-fallback-low is too large".to_string())?;
-        low = low.max(fallback_floor);
-        if fallback_high_bytes > 0 {
-            low = low.max(
-                fallback_high_bytes
-                    .checked_add(1)
-                    .ok_or_else(|| "shared-fallback-high is too large".to_string())?,
-            );
-        }
-        if low == 0 {
-            low = GIB;
-        }
-    } else {
-        if fallback_low_bytes > 0
-            && low
-                < fallback_low_bytes
-                    .checked_mul(2)
-                    .ok_or_else(|| "shared-fallback-low is too large".to_string())?
-        {
-            return Err("reclaim-low must be at least twice shared-fallback-low".to_string());
-        }
-        if fallback_high_bytes > 0 && low <= fallback_high_bytes {
-            return Err("reclaim-low must be greater than shared-fallback-high".to_string());
-        }
-    }
-
+    let low = explicit_low.unwrap_or_else(|| default_low_bytes(filesystem_total_bytes));
     let high = match explicit_high {
         Some(high) => high,
         None => low
@@ -448,7 +406,7 @@ fn local_ineligible_reason(info: &CubestorInfo) -> Option<&'static str> {
         return Some("local-header-missing");
     }
     if info.local_flags & CUBESTOR_L_F_FALLBACK != 0 {
-        return Some("fallback-active");
+        return Some("legacy-fallback");
     }
     if info.journal_size != 0 {
         return Some("journal-present");
@@ -1197,7 +1155,6 @@ impl ReclaimThread {
         settings: EffectiveReclaimSettings,
         local_dir: PathBuf,
         shared: ReclaimTarget,
-        after_pass: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let wake = Arc::new((Mutex::new(()), Condvar::new()));
@@ -1206,14 +1163,7 @@ impl ReclaimThread {
         let handle = thread::Builder::new()
             .name("cubestor-reclaim".to_string())
             .spawn(move || {
-                run_reclaim_thread(
-                    settings,
-                    local_dir,
-                    shared,
-                    thread_stop,
-                    thread_wake,
-                    after_pass,
-                );
+                run_reclaim_thread(settings, local_dir, shared, thread_stop, thread_wake);
             })
             .ok();
         Self { stop, wake, handle }
@@ -1241,7 +1191,6 @@ fn run_reclaim_thread(
     shared: ReclaimTarget,
     stop: Arc<AtomicBool>,
     wake: Arc<(Mutex<()>, Condvar)>,
-    after_pass: Arc<dyn Fn() + Send + Sync>,
 ) {
     let shared_label = match &shared {
         ReclaimTarget::Directory(path) => path.display().to_string(),
@@ -1298,7 +1247,7 @@ fn run_reclaim_thread(
             mapped: &never_mapped,
         };
         match run_reclaim(&request, &mut |line| observe::info(format_args!("{line}"))) {
-            Ok(_) => after_pass(),
+            Ok(_) => {}
             Err(ReclaimError::Busy(holder)) => {
                 observe::info(format_args!(
                     "reclaim action=skip level={} reason=already-running holder={}",
@@ -1309,7 +1258,6 @@ fn run_reclaim_thread(
                         holder.replace(' ', "_")
                     }
                 ));
-                after_pass();
             }
             Err(error) => {
                 observe::warn(format_args!("reclaim pass failed: {error}"));
@@ -1343,28 +1291,30 @@ mod tests {
         assert_eq!(default_low_bytes(40 * GIB), 4 * GIB);
         assert_eq!(default_low_bytes(100 * GIB), 5 * GIB);
         assert_eq!(
-            resolve_watermarks(40 * GIB, None, None, 0, 0).unwrap(),
+            resolve_watermarks(40 * GIB, None, None).unwrap(),
             (4 * GIB, 8 * GIB)
         );
     }
 
     #[test]
-    fn explicit_watermarks_are_validated_against_fallback() {
+    fn explicit_watermarks_override_defaults() {
         assert_eq!(
-            resolve_watermarks(100 * GIB, Some(2 * GIB), None, 512 * MIB, MIB * 1024).unwrap(),
-            (2 * GIB, 4 * GIB)
+            resolve_watermarks(100 * GIB, Some(MIB), None).unwrap(),
+            (MIB, 2 * MIB)
         );
-        assert!(resolve_watermarks(100 * GIB, Some(GIB), None, 600 * MIB, 0).is_err());
-        assert!(resolve_watermarks(100 * GIB, Some(GIB), None, 0, GIB).is_err());
-        assert!(resolve_watermarks(100 * GIB, Some(2 * GIB), Some(2 * GIB), 0, 0).is_err());
+        assert_eq!(
+            resolve_watermarks(100 * GIB, Some(MIB), Some(3 * MIB)).unwrap(),
+            (MIB, 3 * MIB)
+        );
     }
 
     #[test]
-    fn automatic_watermark_rises_above_fallback() {
-        assert_eq!(
-            resolve_watermarks(100 * GIB, None, None, 4 * GIB, 6 * GIB).unwrap(),
-            (8 * GIB, 16 * GIB)
-        );
+    fn watermarks_reject_invalid_ranges_and_overflow() {
+        assert!(resolve_watermarks(0, None, None).is_err());
+        assert!(resolve_watermarks(100 * GIB, Some(0), None).is_err());
+        assert!(resolve_watermarks(100 * GIB, Some(GIB), Some(GIB)).is_err());
+        assert!(resolve_watermarks(100 * GIB, None, Some(GIB)).is_err());
+        assert!(resolve_watermarks(100 * GIB, Some(u64::MAX), None).is_err());
     }
 
     struct TestDirs {
@@ -2267,10 +2217,10 @@ mod tests {
             level: 3,
             ..ReclaimSettings::default()
         };
-        assert!(settings.resolve(100 * GIB, 0, 0).is_err());
+        assert!(settings.resolve(100 * GIB).is_err());
         settings.level = 1;
         settings.interval_secs = 0;
-        assert!(settings.resolve(100 * GIB, 0, 0).is_err());
+        assert!(settings.resolve(100 * GIB).is_err());
     }
 
     #[test]

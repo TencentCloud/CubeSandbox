@@ -69,7 +69,8 @@ shared-dir = /var/lib/cubestor/shared
 # shared-dir, cubestorcli create/sync/clone/delete/info/check use the configured
 # .so or gRPC endpoint. Reclaim still deletes only local files; with a plugin it
 # checks shared presence through that store.
-# Set shared-fallback-low = 0 unless the store advertises shared fallback.
+# Device writes stay local and may fail with ENOSPC or EDQUOT. Use
+# cubestorcli sync to publish local changes to the shared baseline.
 # shared-plugin-so = /usr/lib/cubestor/libcubestor_shared_fs_so.so
 # shared-plugin-so-config = /var/lib/cubestor/shared
 # shared-plugin-grpc = 127.0.0.1:50051
@@ -112,8 +113,11 @@ follow = true
 # refuse to open, sync, or check --fix local images carrying bit 0x1. Set
 # local-block-remap = false if you need to roll back to an older binary.
 # local-block-remap = true
-# shared-fallback-low = 0
-# shared-fallback-high = 0
+# Reclaim only evicts eligible local copies. Optional reclaim-low and
+# reclaim-high are positive MiB values, with high greater than low.
+# Defaults: low = clamp(local filesystem size / 10, 1 GiB, 5 GiB), high = 2 * low.
+# reclaim = 2
+# reclaim-interval = 60
 # Process-wide storage limits for this daemon. 0, the default, does not limit.
 # local-* covers every volume's local-dir I/O. shared-* covers shared-dir I/O.
 # A local backend accepts local-* only.

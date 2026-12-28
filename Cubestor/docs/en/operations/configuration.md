@@ -72,16 +72,16 @@ Notes on `max-io-size`:
 | `local-cache-writebehind-max-age-ms` | `1000` | Maximum age in milliseconds before a dirty 8 MiB region becomes eligible for background writeback, 1–3600000 |
 | `local-cache-writebehind-max-dirty` | `256M` | Daemon-wide budget for queued and in-flight writebehind hints across shards (`8M`–`64G` in `4K` steps); divided across shards with a per-shard floor of 8 MiB |
 | `local-block-remap` | `true` | Default policy for newly prepared sparse local images: decouple local physical block numbers and `alloc_bitmap` from shared (`CUBESTOR_L_INCOMPAT_BLOCK_REMAP = 0x1`). **Compatibility**: shared format is unchanged (nodes with remap on/off can share the same baseline), but older `cubestord`/`cubestorcli` binaries that do not know bit `0x1` refuse to open, `sync`, or `check --fix` remap local images — set `local-block-remap = false` during mixed-version rollouts or before downgrading |
-| `shared-fallback-low` | 2048 MiB | Start fallback writes at or below this free space |
-| `shared-fallback-high` | 4096 MiB | Resume local writes at this free space |
 | `reclaim` | 2 | Reclaim level 0, 1, or 2 |
-| `reclaim-low` | capacity-derived | Level-2 reclaim low watermark |
-| `reclaim-high` | twice low | Level-2 reclaim high watermark |
+| `reclaim-low` | 10% of local filesystem capacity, clamped to 1–5 GiB | Level-2 [reclaim](../design/reclaim-and-fallback.md) low watermark in MiB |
+| `reclaim-high` | twice low | High watermark in MiB; must exceed low |
 | `reclaim-interval` | 60 seconds | Daemon reclaim interval |
 | `local-*` limits | 0 | Process-wide local IOPS and bandwidth limits |
 | `shared-*` limits | 0 | Process-wide shared IOPS and bandwidth limits |
 
-`shared-dir`, `shared-plugin-so`, and `shared-plugin-grpc` are mutually exclusive. Set `shared-fallback-low` to 0 and omit `shared-fallback-high`, or set both to 0, to disable fallback. A positive high with low 0 is rejected. A `.so` or gRPC store that does not support fallback needs that disabled setting; leaving the 2048/4096 defaults makes startup fail.
+`shared-dir`, `shared-plugin-so`, and `shared-plugin-grpc` are mutually exclusive. Device writes stay local with all three stores and can fail with `ENOSPC` or `EDQUOT`. `cubestorcli sync` publishes local changes to the shared baseline.
+
+**Upgrades:** The legacy overlay keys `shared-fallback-low` and `shared-fallback-high` and their `cubestord` flags `--shared-fallback-low` and `--shared-fallback-high` still parse unsigned integers. Their values are ignored; nonzero settings produce a warning. They do not affect reclaim watermarks. Helm and one-click no longer emit these keys.
 
 ### `type = local`
 
@@ -97,7 +97,7 @@ Notes on `max-io-size`:
 | `local-cache-writebehind-max-dirty` | `256M` | Daemon-wide writebehind dirty hint budget, `8M`–`64G` in `4K` steps (same semantics as overlay) |
 | `local-*` limits | 0 | Process-wide limits for all images in `dir` |
 
-Shared storage, shared cache, fallback, and reclaim keys are invalid for the local backend. When `type` is omitted, `local-dir` plus shared storage selects overlay, while `dir` selects local.
+Shared storage, shared cache, and reclaim keys are invalid for the local backend. When `type` is omitted, `local-dir` plus shared storage selects overlay, while `dir` selects local.
 
 ### Local cache defaults
 

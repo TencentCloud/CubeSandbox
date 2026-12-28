@@ -583,7 +583,8 @@ impl Tracker {
         }
     }
 
-    pub fn expedite(&self) {
+    #[cfg(test)]
+    fn expedite(&self) {
         let Some(reg) = &self.0 else { return };
         let mut state = lock_unpoison(&reg.queue.state);
         let State {

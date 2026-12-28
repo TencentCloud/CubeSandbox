@@ -1,6 +1,6 @@
 # Local backend
 
-Each volume is a file in the directory, using the same layout as [volume format](volume-format.md). The local backend has no shared directory, shared fallback, or reclaim thread.
+Each volume is a file in the directory, using the same layout as [volume format](volume-format.md). The local backend has no shared directory or reclaim thread.
 
 | Capability | `local` | `overlay` |
 | --- | --- | --- |
@@ -9,7 +9,7 @@ Each volume is a file in the directory, using the same layout as [volume format]
 | `sync` | Accepts rate limits and copies nothing | Publishes local changes |
 | `reclaim` | Rejected | Levels 0, 1, and 2 |
 | `follow` | Parent in the same directory | Parent in `local-dir` |
-| Shared rate limits / cache / fallback | Invalid configuration | Supported where configured |
+| Shared rate limits / cache | Invalid configuration | Supported where configured |
 | `diff --name` | Requires two explicit paths | Compares local and shared layers of the same name |
 | `info` | Prints the single volume | Prints both local and shared layers |
 | `list volume` | Scans `--dir` | Merges names from both directories (prefers local size) |
