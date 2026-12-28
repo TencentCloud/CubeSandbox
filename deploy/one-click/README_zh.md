@@ -24,7 +24,7 @@
 
 ## 生命周期安装前提（控制和计算节点）
 
-CubeMaster 管理生命周期变更，Cubelet 观察节点流量，Proxy 直接向 Master 申请唤醒；没有模式开关。首次安装或升级前，在控制主机的 `.env` 中用 `CUBE_SANDBOX_CUBE_PROXY_IMAGE` 指定与当前版本匹配的 Proxy 镜像（建议用镜像摘要），并按下表配置凭据。systemd 与 pidfile 启动均使用这些文件，安装器不会生成用于兜底的共享令牌。
+CubeMaster 管理生命周期变更，Cubelet 观察节点流量，Proxy 直接向 Master 申请唤醒；没有模式开关。控制节点默认按 `MIRROR` 自动选择与当前版本匹配的 Proxy 镜像；如需覆盖（如私仓或严格固定版本），可在控制主机的 `.env` 中设置 `CUBE_SANDBOX_CUBE_PROXY_IMAGE`（建议用镜像摘要）。首次安装或升级前，请按下表配置凭据。systemd 与 pidfile 启动均使用这些文件，安装器不会生成用于兜底的共享令牌。
 
 保留 Proxy 的服务注册和可达的 `CUBE_PROXY_ADMIN_URL`：Master 恢复后仍调用 `/admin/backend_cache/delete` 清理路由。在 `cubemaster.env` 和 `cube-proxy.env` 中配置**同一 `CUBE_PROXY_ADMIN_TOKEN`**。升级时把原有 `CUBE_ADMIN_TOKEN` 迁入这两个角色文件（或在排空期间同时轮换），从共享环境中删除。仅向可信控制面开放管理监听。
 

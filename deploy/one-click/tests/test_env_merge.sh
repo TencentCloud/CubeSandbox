@@ -858,8 +858,51 @@ test_explicit_dotenv_paused_ratio_overrides_upgrade_zero() {
   assert_value "${out}" CUBE_OPS_DEFAULT_PAUSED_RELEASE_RATIO 0.8
 }
 
+test_releases_official_tcr_cube_proxy_tag_on_upgrade() {
+  local new="${TMP_DIR}/new_proxy_tcr.example" old="${TMP_DIR}/old_proxy_tcr.env"
+  local out="${TMP_DIR}/out_proxy_tcr.env" diff="${TMP_DIR}/diff_proxy_tcr.txt"
+  write_new_example "${new}"
+  cat > "${old}" <<'EOF'
+CUBE_SANDBOX_CUBE_PROXY_IMAGE=cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-proxy:v0.9.1
+CUBE_SANDBOX_MYSQL_PORT=3306
+EOF
+
+  merge_env_three_way "${new}" "${old}" "" "" "${out}" "${diff}" 2>/dev/null
+
+  if grep -q "^CUBE_SANDBOX_CUBE_PROXY_IMAGE=" "${out}"; then
+    fail "stale official TCR cube-proxy tag must be released on upgrade"
+  fi
+  assert_contains "${diff}" "[migrated-legacy]"
+  assert_contains "${diff}" "CUBE_SANDBOX_CUBE_PROXY_IMAGE: cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-proxy:v0.9.1 -> auto (release default via MIRROR)"
+}
+
+test_preserves_custom_and_digest_cube_proxy_image_on_upgrade() {
+  local new="${TMP_DIR}/new_proxy_keep2.example" old="${TMP_DIR}/old_proxy_keep2.env"
+  local out="${TMP_DIR}/out_proxy_keep2.env" diff="${TMP_DIR}/diff_proxy_keep2.txt"
+  write_new_example "${new}"
+
+  # Custom registry tag is preserved verbatim.
+  printf 'CUBE_SANDBOX_CUBE_PROXY_IMAGE=harbor.internal/cube/cube-proxy:v0.9.1\n' > "${old}"
+  merge_env_three_way "${new}" "${old}" "" "" "${out}" "${diff}" 2>/dev/null
+  assert_value "${out}" CUBE_SANDBOX_CUBE_PROXY_IMAGE "harbor.internal/cube/cube-proxy:v0.9.1"
+
+  # Official TCR digest pin is preserved verbatim.
+  printf 'CUBE_SANDBOX_CUBE_PROXY_IMAGE=cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-proxy@sha256:0123456789abcdef\n' > "${old}"
+  merge_env_three_way "${new}" "${old}" "" "" "${out}" "${diff}" 2>/dev/null
+  assert_value "${out}" CUBE_SANDBOX_CUBE_PROXY_IMAGE "cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-proxy@sha256:0123456789abcdef"
+
+  # Explicit this-run dotenv override preserves an official TCR tag.
+  local dotenv="${TMP_DIR}/dotenv_proxy_pin.env"
+  printf 'CUBE_SANDBOX_CUBE_PROXY_IMAGE=cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-proxy:v0.9.1\n' > "${old}"
+  printf 'CUBE_SANDBOX_CUBE_PROXY_IMAGE=cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-proxy:v0.9.1\n' > "${dotenv}"
+  merge_env_three_way "${new}" "${old}" "" "${dotenv}" "${out}" "${diff}" 2>/dev/null
+  assert_value "${out}" CUBE_SANDBOX_CUBE_PROXY_IMAGE "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-proxy:v0.9.1"
+}
+
 test_legacy_missing_paused_ratio_stays_zero
 test_stored_paused_ratio_one_preserved_on_upgrade
 test_explicit_dotenv_paused_ratio_overrides_upgrade_zero
+test_releases_official_tcr_cube_proxy_tag_on_upgrade
+test_preserves_custom_and_digest_cube_proxy_image_on_upgrade
 
 echo "env merge tests OK"

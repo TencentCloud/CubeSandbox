@@ -186,9 +186,9 @@ cp env.example .env
 
 2. **按离线环境编辑 `.env`：**
 
-按需配置节点 IP、外部数据库/Redis 和 PVM 开关。在目标主机上准备[一键部署所需的生命周期凭据](./quickstart.md#前置条件)，不要将凭据打入镜像包或共享 `.env`。
+按需配置节点 IP、外部数据库/Redis 和 PVM 开关。如需预置生命周期凭据（如多机或升级场景），详见[一键部署说明](https://github.com/tencentcloud/CubeSandbox/blob/master/deploy/one-click/README_zh.md#生命周期安装前提控制和计算节点)，不要将凭据打入镜像包或共享 `.env`。
 
-- **使用 `docker load` 预载镜像时**：显式将 `CUBE_SANDBOX_CUBE_PROXY_IMAGE` 设为与发布包匹配的本地镜像引用。其他默认 `-int` 镜像无需覆盖；若导入对应的 `-cn` 镜像，在 `.env` 中设置 `MIRROR=cn`。
+- **使用 `docker load` 预载镜像时**：默认 `-int` 镜像（含 `cube-proxy`）无需额外覆盖；若导入对应的 `-cn` 镜像，在 `.env` 中设置 `MIRROR=cn`。如需固定本地引用或镜像摘要，可按需设置 `CUBE_SANDBOX_CUBE_PROXY_IMAGE`。
 - **使用内网镜像仓库时**：在 `.env` 中配置对应镜像覆盖变量（示例）：
 
 ```bash

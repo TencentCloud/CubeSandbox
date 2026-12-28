@@ -24,7 +24,7 @@ This directory is used to build and deliver the single-machine one-click release
 
 ## Lifecycle prerequisites (control and compute hosts)
 
-CubeMaster handles lifecycle transitions, Cubelet observes node traffic, and Proxy sends wake requests directly to Master. There is no mode switch. Before installing or upgrading, select a Proxy image built for the same release using `CUBE_SANDBOX_CUBE_PROXY_IMAGE` (prefer a digest) on control hosts and provision the files below. Both systemd and pidfile starts require them; the installer does not generate shared fallback tokens.
+CubeMaster handles lifecycle transitions, Cubelet observes node traffic, and Proxy sends wake requests directly to Master. There is no mode switch. On control hosts, `cube-proxy` defaults to the release-matched image selected by `MIRROR`; optionally override it via `CUBE_SANDBOX_CUBE_PROXY_IMAGE` (prefer a digest for strict pinning). Provision the files below before installing or upgrading. Both systemd and pidfile starts require them; the installer does not generate shared fallback tokens.
 
 Keep Proxy registration and a reachable `CUBE_PROXY_ADMIN_URL`: Master calls `/admin/backend_cache/delete` after resume. Provision **the same `CUBE_PROXY_ADMIN_TOKEN`** in `cubemaster.env` and `cube-proxy.env`. For upgrades, migrate the previous `CUBE_ADMIN_TOKEN` there (or rotate both ends while drained) and remove it from shared environments. Restrict the admin listener to the trusted control plane.
 
