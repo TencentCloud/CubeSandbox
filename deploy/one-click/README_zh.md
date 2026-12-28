@@ -180,6 +180,7 @@ one-click 不会在目标机额外创建一层全局 `configs/`，而是直接�
 
 - `configs/single-node/cubemaster.yaml` -> `CubeMaster/conf.yaml`
   - `cubelet_conf.default_timeout_insec`: cluster default sandbox idle TTL when the client omits `timeout`; unset or `<= 0` means **no cluster-wide idle timeout** (shipped default `-1`). See [lifecycle — 设计与运维要点](../../docs/zh/guide/lifecycle.md#集群默认空闲超时default_timeout_insec)。
+  - `cubelet_conf.default_restart_policy`：客户端未传 `restartPolicy` 时的集群默认重启策略（`OnFailure` / `Never` / `Always`），未配置时默认为 **`OnFailure`**。详见[生命周期 — 进程退出后的自动重启](../../docs/zh/guide/lifecycle.md#四、进程退出后的自动重启)。
 - `Cubelet/config/` -> `Cubelet/config/`
 - `Cubelet/dynamicconf/` -> `Cubelet/dynamicconf/`
 - `CUBE_L7_MARK_{HTTP,HTTPS,MASK}`（环境变量） -> `/etc/cubeegress/l7-marks.conf` —— L7 egress 的 skb->mark 值，由 Cubelet 内置 network runtime 的 eBPF 数据面（负责打标）与 `cube-egress-iptables-init` 的 TPROXY 规则（负责匹配）共用。两侧读取同一文件并各自校验（`HTTP != HTTPS`、取值只能落在 mask 位内）。默认值与覆盖方式见 `env.example`。

@@ -378,16 +378,13 @@ sandbox = Sandbox.create(
 
 ### 沙箱异常自动重启
 
-沙箱可能因为某些原因异常退出（比如OOM），沙箱内部的服务也可能因为某些异常原因突然崩溃。
+沙箱默认开启异常自动重启（`restartPolicy="OnFailure"`），以保障业务稳定性：
 
-Cube 支持配置沙箱异常自动重启策略以保证业务的稳定性。
-
-- **沙箱异常退出**。如果沙箱崩溃、主进程以非零退出码结束，或内存不足（OOM）导致沙箱退出，Cube 会尝试重启沙箱。
-- **业务服务异常**。如果只有沙箱内的 Web 服务崩溃或无响应，主进程仍在运行，单靠重启策略无法发现。可以用探针定期检查业务服务，连续失败达到阈值后触发沙箱重启。
+- **沙箱异常退出**：沙箱崩溃、主进程异常退出或内存不足（OOM）时会自动重启，无需额外配置。
+- **业务服务异常**：如果只有沙箱内的 Web 服务崩溃或无响应而主进程仍在运行，可按需配置 `livenessProbe` 定期探活，连续失败达到阈值后触发重启。
 
 ```python
 with Sandbox.create(
-    restartPolicy="OnFailure",
     restartBackoff={"maxRestarts": 3},
     livenessProbe={
         "httpGet": {"port": 8080, "path": "/health"},

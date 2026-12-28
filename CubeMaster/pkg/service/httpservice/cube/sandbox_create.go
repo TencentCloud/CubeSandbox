@@ -218,6 +218,7 @@ func constructCreateReq(r *http.Request) (*types.CreateCubeSandboxReq, error) {
 	delete(req.Annotations, constants.CubeAnnotationRuntimeSnapshotID)
 	delete(req.Annotations, constants.CubeAnnotationRuntimeSnapshotAttachedAt)
 	delete(req.Annotations, constants.CubeAnnotationDesiredSandboxID)
+	delete(req.Annotations, constants.CubeAnnotationsAppSnapshotCreate)
 	delete(req.Annotations, constants.CubeAnnotationVMMaxCPU)
 	delete(req.Annotations, constants.CubeAnnotationVMMaxMemoryMB)
 	delete(req.Annotations, constants.CubeAnnotationVMSnapshotCPU)

@@ -141,7 +141,7 @@ type CommonConf struct {
 	DisableRecoverLivenessProbes bool `yaml:"disable_recover_liveness_probes"`
 
 	// DefaultLivenessProbe injects GET :49983/health only when the sandbox
-	// has envd and the user did not set a probe. Nil means enabled.
+	// has envd and the user did not set a probe. Nil means disabled.
 	DefaultLivenessProbe *DefaultLivenessProbeConf `yaml:"default_liveness_probe"`
 
 	// SandboxStatusReport posts restart status to CubeMaster. Nil means
@@ -443,11 +443,12 @@ func GetDNSLearnServerIPCheckEnabled() bool {
 	return false
 }
 
-// DefaultLivenessProbeEnabled is true unless config turns the envd probe off.
+// DefaultLivenessProbeEnabled reports whether the implicit envd HTTP probe is
+// enabled. It is off unless a cluster explicitly opts in.
 func DefaultLivenessProbeEnabled() bool {
 	c := GetConfig()
 	if c == nil || c.Common == nil || c.Common.DefaultLivenessProbe == nil || c.Common.DefaultLivenessProbe.Enabled == nil {
-		return true
+		return false
 	}
 	return *c.Common.DefaultLivenessProbe.Enabled
 }

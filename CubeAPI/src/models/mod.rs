@@ -543,7 +543,7 @@ pub struct NewSandbox {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
 
-    /// Never, OnFailure or Always. Omitted means Never.
+    /// Never, OnFailure or Always. Omitted defaults to OnFailure.
     #[serde(
         rename = "restartPolicy",
         alias = "restart_policy",
@@ -561,7 +561,8 @@ pub struct NewSandbox {
     )]
     pub restart_backoff: Option<RestartBackoff>,
 
-    /// Runtime health check applied to the sandbox. Times are seconds.
+    /// Optional runtime health check applied to the sandbox. Times are seconds.
+    /// Omitted means no liveness probe.
     #[serde(
         rename = "livenessProbe",
         alias = "liveness_probe",
