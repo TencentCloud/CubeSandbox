@@ -72,6 +72,19 @@ var OnGuestAgentVersionChanged func(nodeID string)
 // storage state and template caches. Called outside localcache locks.
 var OnNodeRemoved func(nodeID, nodeIP string)
 
+// OnNodeSchedulable is registered by templatecenter to wake the template
+// replica backfill. It is called when a node enters the view healthy and
+// schedulable, or becomes so on a metadata sync. Called outside localcache
+// locks, on the sync goroutine: it must not block.
+var OnNodeSchedulable func(nodeID string)
+
+// notifyNodeSchedulable reports a not-schedulable to schedulable transition.
+func notifyNodeSchedulable(nodeID string, before, after bool) {
+	if !before && after && OnNodeSchedulable != nil {
+		OnNodeSchedulable(nodeID)
+	}
+}
+
 // compatVersionsChanged reports whether guest-image or cube-agent versions
 // changed between two heartbeats. Only these two components participate in
 // template compatibility; kernel/shim are stored but do not trigger a rescan.
@@ -245,6 +258,7 @@ func (l *local) addNodeCache(n *node.Node) {
 	if n.HeartbeatObservedAt.IsZero() {
 		n.HeartbeatObservedAt = time.Now()
 	}
+	schedulable := n.Healthy && n.SchedulingAllowed()
 	// Same lock as AbsentSince, so no concurrent reader sees "not present"
 	// mid-transition and records a bogus absence start for a present node.
 	l.absence.withLock(func() {
@@ -252,6 +266,7 @@ func (l *local) addNodeCache(n *node.Node) {
 		l.absence.clearLocked(n.ID())
 	})
 	l.appendSortedNodes(n)
+	notifyNodeSchedulable(n.ID(), false, schedulable)
 }
 
 func (l *local) delNodeCache(ctx context.Context, n *node.Node) {
@@ -428,6 +443,7 @@ func (l *local) updateNodeFromMetaData(n *node.Node) error {
 		l.lockMetaData.Lock()
 		old := v.(*node.Node)
 		prevIP := old.IP
+		prevSchedulable := old.Healthy && old.SchedulingAllowed()
 		old.IP = n.IP
 		old.UUID = n.UUID
 		old.CpuTotal = n.CpuTotal
@@ -488,6 +504,7 @@ func (l *local) updateNodeFromMetaData(n *node.Node) error {
 		}
 
 		l.updateSortedNodes(old)
+		notifyNodeSchedulable(n.ID(), prevSchedulable, n.Healthy && n.SchedulingAllowed())
 
 		// Notify template compatibility management when guest-image or
 		// cube-agent versions change. Runs outside the metadata lock so the

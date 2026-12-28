@@ -38,9 +38,9 @@ import (
 // instance type but without the template's rootfs artifact, and nothing
 // pushed it again — the only escape was a manual redo. The sweep closes the
 // gap by re-pushing the artifact to in-scope nodes that lack a READY
-// replica and converging the row. The sweep runs inside the image-job
-// reconcile pass (advisory lock already held), so a multi-master deployment
-// sweeps once per tick, not once per master.
+// replica and converging the row. It runs on its own loop and under its own
+// advisory lock (see replica_backfill_loop.go), so a multi-master deployment
+// never runs two sweeps at once.
 
 // backfillDefinition is the definition projection the sweep needs.
 type backfillDefinition struct {
@@ -156,8 +156,14 @@ func reverseScopes(scopes [][]string) [][]string {
 	return out
 }
 
+// errBackfillIncomplete reports that a sweep ran but left templates behind,
+// each already logged.
+var errBackfillIncomplete = errors.New("template replica backfill incomplete")
+
 // reconcileTemplateReplicaBackfill pushes READY templates to healthy nodes
-// that lack a READY replica. Runs inside the image-job reconcile pass.
+// that lack a READY replica. The caller holds the backfill lock. The error
+// covers templates it could not push, so the loop can retry early; a failed
+// prepare is recorded as a FAILED row and left to the next sweep.
 func reconcileTemplateReplicaBackfill(ctx context.Context) error {
 	if !isReady() {
 		return nil
@@ -167,12 +173,20 @@ func reconcileTemplateReplicaBackfill(ctx context.Context) error {
 		return fmt.Errorf("scan ready definitions: %w", err)
 	}
 	logger := log.G(ctx).WithFields(map[string]any{"component": "image_job_reconcile"})
+	failed := 0
 	for _, def := range defs {
 		if err := backfillTemplateReplicas(ctx, def); err != nil {
 			// Per-template failures must not stop the pass; the next tick
 			// retries this template anyway.
 			logger.Warnf("template replica backfill: template=%s err=%v", def.TemplateID, err)
+			// No healthy node in scope is nothing to retry early.
+			if !errors.Is(err, ErrNoTemplateNodes) {
+				failed++
+			}
 		}
+	}
+	if failed > 0 {
+		return fmt.Errorf("%w: %d template(s)", errBackfillIncomplete, failed)
 	}
 	return nil
 }
@@ -438,11 +452,11 @@ func backfillTemplateReplicas(ctx context.Context, def backfillDefinition) error
 const backfillCleanupTimeout = 60 * time.Second
 
 // backfillPrepareConcurrency bounds parallel AppSnapshot prepares so a
-// scale-out does not hold the cluster-wide reconcile lock serially.
+// scale-out does not hold the cluster-wide backfill lock serially.
 const backfillPrepareConcurrency = 4
 
 // backfillMaxTargetsPerSweep caps the nodes one sweep pushes + prepares: at
-// minutes per node an unbounded sweep would hold the cluster-wide reconcile
+// minutes per node an unbounded sweep would hold the cluster-wide backfill
 // lock for hours. The remainder retries next tick.
 const backfillMaxTargetsPerSweep = 64
 
