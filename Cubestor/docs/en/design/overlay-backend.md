@@ -32,7 +32,7 @@ Keep these paths distinct:
 - **Local block**: data written on this node or cached earlier from the shared baseline. When `FROM_SHARED` (high bit) is set, the content still matches the baseline and reads come from the local file; a later full-block overwrite clears the high bit, keeps the block number, and turns it into dirty local data to publish.
 - **Follow parent**: see the next section.
 - **Shared baseline**: used when the local map entry is `ABSENT` (for example after `prepare`, where headers exist locally without data blocks).
-- **Shared cache**: optional action after a baseline read, enabled by default (`shared-cache = all`). Only reads up to `shared-cache-max-io` (default 256 KiB) are cached so large scans do not fill the local disk. Cached pages become "local block + `FROM_SHARED`": future reads stay local and `sync` skips them. If local write quota is exhausted, caching is skipped while the read itself still succeeds.
+- **Shared cache**: optional action after a baseline read, enabled by default (`shared-cache = all`). Controlled by `shared-cache-max-io` (default `0` = unlimited; set a positive cap such as `256K` if you want large sequential scans to bypass the local disk). Cached pages become "local block + `FROM_SHARED`": future reads stay local and `sync` skips them. If local write quota is exhausted, caching is skipped while the read itself still succeeds.
 
 Extent queries (`base:allocation`) use the same classification to tell NBD which ranges hold allocated data and which read as zero.
 
@@ -143,14 +143,18 @@ Publishes dirty local blocks to the shared baseline, skipping unchanged `DELTA` 
 
 ## Open-time validation
 
-When both local and shared exist, open rejects mismatches in:
+When both local and shared exist, open (as well as `sync`, `resize`, and `reclaim`) rejects mismatches in:
 
+- `version`, `header_size`, `virtual_size`
 - `block_size`, `chunk_blocks`, `chunk_count`
 - `chunk_meta_offset`, `chunk_meta_bytes`
 - `journal_size`, `local_header_begin`
+- `global_meta_offset`, `global_meta_bytes`
+- known `compat_features`, `incompat_features`
+- `JOURNAL` and `DATA_VERIFY` global flags (while `FULL`, unknown `compat_features`, and unknown `global_flags` bits remain ignorable for forward compatibility)
 - chunk 0 `data_begin`
 
-Wrong byte-order mark, version > 1, unrecognized `incompat_features`, or invalid geometry are also rejected.
+Wrong byte-order mark, version < 1, unrecognized `incompat_features`, or invalid geometry are also rejected.
 
 Each chunk has its own map cache loaded lazily in block-sized pages; allocation bitmaps load by page with `alloc_loaded_pages` tracked contiguously from chunk 0. Chunk 0 metadata is memory-mapped while later chunk metadata is written directly to the file.
 

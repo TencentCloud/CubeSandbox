@@ -1237,6 +1237,12 @@ test_cubestor_release_and_runtime_wiring() {
   assert_contains "${env_example}" 'CUBE_CUBESTOR_CONTROL_SOCKET=/run/cubestor/cubestord.ctl'
   assert_contains "${env_example}" 'CUBE_CUBESTOR_CUBESTORD_IMAGE=cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:'
   assert_not_contains "${env_example}" 'CUBE_CUBESTOR_CUBESTORD_PATH='
+  assert_contains "${env_example}" '# CUBE_CUBESTOR_THREADS=16'
+  if grep -Eq '^CUBE_CUBESTOR_THREADS=' "${env_example}"; then
+    fail "env.example must keep CUBE_CUBESTOR_THREADS commented out so cubestord auto-derives threads"
+  fi
+  assert_contains "${install_sh}" 'NOTE: CUBE_CUBESTOR_THREADS=16 was commented out on upgrade'
+  assert_contains "${install_sh}" 'remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_THREADS"'
   assert_contains "${install_sh}" 'CUBE_CUBESTOR_CUBESTORD_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:'
   assert_contains "${install_sh}" 'CUBE_CUBESTOR_CUBESTORD_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cubestord:'
   assert_contains "${install_sh}" 'systemctl restart cube-sandbox-cubestor.service'
@@ -1270,12 +1276,33 @@ test_cubestor_release_and_runtime_wiring() {
   cat > "${old_env}" <<'EOF'
 CUBE_CUBESTOR_CONTROL_SOCKET=/run/cubestord.ctl
 CUBE_CUBESTOR_CUBESTORD_PATH=/usr/local/bin/cubestord
+CUBE_CUBESTOR_THREADS=16
+CUBE_CUBESTOR_NVME_IO_QUEUES=8
 CUBE_CUBESTOR_CUBESTORD_IMAGE=
 EOF
   merge_env_three_way "${env_example}" "${old_env}" "" "" "${merged_env}" "${merged_diff}" 2>/dev/null
   assert_contains "${merged_env}" 'CUBE_CUBESTOR_CONTROL_SOCKET=/run/cubestor/cubestord.ctl'
   assert_contains "${merged_env}" 'CUBE_CUBESTOR_CUBESTORD_IMAGE=cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:'
   assert_not_contains "${merged_env}" 'CUBE_CUBESTOR_CUBESTORD_PATH'
+  assert_contains "${merged_env}" 'CUBE_CUBESTOR_IO_QUEUES=8'
+  assert_not_contains "${merged_env}" 'CUBE_CUBESTOR_NVME_IO_QUEUES'
+  if grep -Eq '^CUBE_CUBESTOR_THREADS=' "${merged_env}"; then
+    fail "legacy default CUBE_CUBESTOR_THREADS=16 must be commented out on upgrade"
+  fi
+  assert_contains "${merged_env}" '# CUBE_CUBESTOR_THREADS=16'
+  assert_contains "${merged_diff}" '  ^ CUBE_CUBESTOR_THREADS: 16 -> auto'
+  # Custom thread count is preserved across upgrades, and uncommenting 16 after
+  # upgrading to a baseline where it is commented out is also preserved.
+  cat > "${old_env}" <<'EOF'
+CUBE_CUBESTOR_THREADS=64
+EOF
+  merge_env_three_way "${env_example}" "${old_env}" "" "" "${merged_env}" "${merged_diff}" 2>/dev/null
+  assert_contains "${merged_env}" 'CUBE_CUBESTOR_THREADS=64'
+  cat > "${old_env}" <<'EOF'
+CUBE_CUBESTOR_THREADS=16
+EOF
+  merge_env_three_way "${env_example}" "${old_env}" "${env_example}" "" "${merged_env}" "${merged_diff}" 2>/dev/null
+  assert_contains "${merged_env}" 'CUBE_CUBESTOR_THREADS=16'
   cat > "${old_env}" <<'EOF'
 CUBE_CUBESTOR_CUBESTORD_IMAGE=my-registry.internal/cubestord:custom
 EOF
@@ -1353,6 +1380,13 @@ EOF
   assert_contains "${cubelet_config}" 'sync_timeout_ms'
   assert_contains "${ONE_CLICK_DIR}/../../Cubelet/config/config.toml" 'sync_timeout_ms = 300000'
   assert_contains "${ONE_CLICK_DIR}/../../Cubelet/config/config.toml" 'command_timeout_ms = 30000'
+  assert_contains "${env_example}" 'CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL=60'
+  assert_contains "${install_sh}" 'CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL="${CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL:-60}"'
+  assert_contains "${install_sh}" 'upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL"'
+  assert_contains "${cubelet_start}" 'CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL'
+  assert_contains "${ONE_CLICK_DIR}/scripts/cubestor/mount.sh" 'CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL'
+  assert_contains "${cubelet_config}" 'memory_device_idle_ttl'
+  assert_contains "${ONE_CLICK_DIR}/../../Cubelet/config/config.toml" 'memory_device_idle_ttl = 60'
   # The helper ships with scripts/common, which the bundle already copies; a
   # dedicated copy step would drift from that single source.
   assert_contains "${bundle}" 'copy_dir_contents "${SCRIPT_DIR}/scripts/common" "${PACKAGE_ROOT}/scripts/common"'
@@ -1529,7 +1563,7 @@ test_ops_default_paused_ratio_wiring() {
 
 test_ops_default_paused_ratio_wiring
 
-test_cubelet_network_wiring() {
+test_cubelet_config_staging_wiring() {
   local install_sh="${ONE_CLICK_DIR}/install.sh"
   local common_sh="${ONE_CLICK_DIR}/lib/common.sh"
   local env_example="${ONE_CLICK_DIR}/env.example"
@@ -1540,13 +1574,13 @@ test_cubelet_network_wiring() {
   assert_not_contains "${common_sh}" "CUBE_SANDBOX_DNS_SERVERS"
   assert_not_contains "${common_sh}" "CUBE_SANDBOX_OPERATOR_ALLOW_OUT"
   assert_not_contains "${common_sh}" "--inherit-dns-and-allow"
-  assert_contains "${install_sh}" 'configure_cubelet_network "${INSTALL_MODE}" "${INSTALL_PREFIX}" "${PKG_ROOT}"'
+  assert_contains "${install_sh}" 'stage_cubelet_config "${INSTALL_MODE}" "${INSTALL_PREFIX}" "${PKG_ROOT}"'
 }
 
-# The command's Go tests exercise the real packaged YAML. Here verify that
+# The config package tests exercise the real packaged YAML. Here verify that
 # one-click passes --installed only on upgrade (when an existing conf.yaml is
 # present), while install resets to the packaged defaults.
-test_cubelet_network_staging() (
+test_cubelet_config_staging() (
   local package="${TMP_DIR}/gep-pkg" old="${TMP_DIR}/gep-old"
   local config=Cubelet/dynamicconf/conf.yaml
   mkdir -p "${package}/Cubelet/bin" "${old}/Cubelet/dynamicconf"
@@ -1554,7 +1588,7 @@ test_cubelet_network_staging() (
   cat > "${package}/Cubelet/bin/cubecli" <<'EOF'
 #!/usr/bin/env bash
 set -eu
-[[ "$1 $2" == "network stage-config" && "$3" == "--staged=${EXPECTED_STAGE}" ]] || exit 1
+[[ "$1 $2" == "config stage" && "$3" == "--staged=${EXPECTED_STAGE}" ]] || exit 1
 shift 3
 case "$#" in
   0) [[ "${EXPECT_INSTALLED}" == "0" ]] || exit 1 ;;
@@ -1565,12 +1599,12 @@ EOF
   chmod -x "${package}/Cubelet/bin/cubecli"
   export EXPECTED_STAGE="${package}/${config}" EXPECTED_OLD="${old}/${config}"
 
-  EXPECT_INSTALLED=0 configure_cubelet_network install "${TMP_DIR}/new" "${package}"
-  EXPECT_INSTALLED=0 configure_cubelet_network install "${old}" "${package}"
-  EXPECT_INSTALLED=0 configure_cubelet_network upgrade "${TMP_DIR}/new" "${package}"
-  EXPECT_INSTALLED=1 configure_cubelet_network upgrade "${old}" "${package}"
+  EXPECT_INSTALLED=0 stage_cubelet_config install "${TMP_DIR}/new" "${package}"
+  EXPECT_INSTALLED=0 stage_cubelet_config install "${old}" "${package}"
+  EXPECT_INSTALLED=0 stage_cubelet_config upgrade "${TMP_DIR}/new" "${package}"
+  EXPECT_INSTALLED=1 stage_cubelet_config upgrade "${old}" "${package}"
 
-  if EXPECT_INSTALLED=1 configure_cubelet_network install "${old}" "${package}"; then
+  if EXPECT_INSTALLED=1 stage_cubelet_config install "${old}" "${package}"; then
     fail "cubecli failure did not propagate"
   fi
 
@@ -1579,7 +1613,41 @@ EOF
   assert_contains "${backup}/${config}" "deny_enabled: true"
 )
 
-test_cubelet_network_wiring
-test_cubelet_network_staging
+test_cube_proxy_default_image_and_capability_check() (
+  local proxy="${ONE_CLICK_DIR}/scripts/one-click/up-cube-proxy.sh"
+  local install_sh="${ONE_CLICK_DIR}/install.sh"
+  local bump_sh="${ONE_CLICK_DIR}/../../scripts/bump-image.sh"
+
+  assert_contains "${proxy}" 'CUBE_PROXY_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-proxy:'
+  assert_contains "${proxy}" 'CUBE_PROXY_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-proxy:'
+  assert_contains "${proxy}" 'elif [[ "${MIRROR:-}" == "cn" ]]; then'
+  assert_contains "${proxy}" 'verify_cube_proxy_master_wake_support "${CUBE_PROXY_IMAGE}"'
+  assert_contains "${proxy}" 'master_wake.inc'
+  assert_not_contains "${proxy}" 'CUBE_PROXY_IMAGE="${CUBE_SANDBOX_CUBE_PROXY_IMAGE:?'
+  assert_not_contains "${install_sh}" 'set CUBE_SANDBOX_CUBE_PROXY_IMAGE to a matching Master-wake capable Proxy image'
+  assert_contains "${install_sh}" 'remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_CUBE_PROXY_IMAGE"'
+  assert_contains "${bump_sh}" 'deploy/one-click/scripts/one-click/up-cube-proxy.sh'
+
+  local fn_src
+  fn_src="$(sed -n '/^verify_cube_proxy_master_wake_support() {/,/^}/p' "${proxy}")"
+  [[ -n "${fn_src}" ]] || fail "verify_cube_proxy_master_wake_support not found in ${proxy}"
+  eval "${fn_src}"
+  die() { printf '[die] %s\n' "$*" >&2; exit 42; }
+  docker() {
+    [[ "$1" == "run" && "$2" == "--rm" && "$3" == "--entrypoint" && "$4" == "test" ]] || return 2
+    [[ "$6" == "-f" && "$7" == "/usr/local/openresty/nginx/conf/includes/master_wake.inc" ]] || return 2
+    [[ "${FAKE_HAS_MASTER_WAKE}" == "1" ]]
+  }
+  FAKE_HAS_MASTER_WAKE=1 verify_cube_proxy_master_wake_support "cube-proxy:good"
+  local err="${TMP_DIR}/proxy-cap.err"
+  if ( FAKE_HAS_MASTER_WAKE=0 verify_cube_proxy_master_wake_support "cube-proxy:old" ) 2>"${err}"; then
+    fail "verify_cube_proxy_master_wake_support must reject incompatible image"
+  fi
+  assert_contains "${err}" "cube-proxy image cube-proxy:old is incompatible"
+)
+
+test_cubelet_config_staging_wiring
+test_cubelet_config_staging
+test_cube_proxy_default_image_and_capability_check
 
 echo "runtime file safety tests OK"

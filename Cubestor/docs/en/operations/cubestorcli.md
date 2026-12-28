@@ -79,7 +79,7 @@ Because a single Linux `errno` can arise from distinct failure causes (for examp
 
 **Compatibility contract**: Existing specific `code` values are frozen for their documented failure modes. New optional fields may be added, and generic fallback codes (`IO_ERROR`, `NOT_FOUND`, `ALREADY_EXISTS`, `BUSY`) may be refined into more specific `code` values in future releases without bumping `version`. Control-plane consumers may ignore unknown JSON fields, but **must propagate unknown `code` values and unsupported `version` values as generic failures** rather than falling back to `errno` for idempotent success, error suppression, or operation-specific retries (for example, a future `SHARED_DIRECTORY_NOT_FOUND` carrying `ENOENT` must not be treated as a missing volume during `delete`). Only explicitly recognized `code` values for the relevant command should trigger idempotent success, error suppression, or operation-specific retries.
 
-**Concurrent `import` limitation**: An empty file or short/unreadable header cannot reliably distinguish an active `import` writer from genuine I/O failure or corruption. `cubestorcli` therefore does not synthesize a `VOLUME_INITIALIZING` code from empty or truncated reads; control-plane callers that wait on concurrent `import` (for example, Cubelet's shared image volume initialization) should keep that migration separate until atomic publication or explicit writer-ownership tracking is implemented in the storage layer.
+**Concurrent `import`**: A collision on the shared baseline or a standalone local volume returns `VOLUME_ALREADY_EXISTS` (`EEXIST`). A collision on the optional overlay local copy returns `ALREADY_EXISTS` instead. An existing name does not guarantee valid contents: `import` neither repairs nor replaces files left by older versions.
 
 ## 1. Volume commands
 
@@ -113,7 +113,7 @@ cubestorcli -c "$cfg" clone cache-base cache-child --local-cache-writebehind-thr
 cubestorcli -c "$cfg" info --name cache-child
 ```
 
-The child's template and local copy both store `writebehind` and `0`. With daemon defaults, a region becomes eligible for a writeback hint after writes touch 1024 distinct 4 KiB units (`4M`) or 100 ms after the first write, whichever comes first.
+The child's template and local copy both store `writebehind` and `0`. With daemon defaults, a region becomes eligible for a writeback hint after writes touch 1024 distinct 4 KiB units (`4M`) or `local-cache-writebehind-max-age-ms` (default `1000` ms) after the first write, whichever comes first.
 
 ### create
 
@@ -139,11 +139,15 @@ Creates a volume according to the active backend. `overlay` creates both the sha
 
 ### import
 
-`cubestorcli import --file FILE --name NAME`
+`cubestorcli import --file FILE --name NAME [--node-id ID]`
 
 Imports a raw image or a complete (`FULL`) Cubestor volume into a new v1 volume. Cubestor sources are detected by magic and must have `FULL` set. Other options match `create`. Virtual size must align to block size (default 4096 for raw sources, or the source block size for Cubestor sources).
 
 On `overlay`, if `--local-dir` is neither supplied nor configured, `import` writes only the shared baseline, including the cache template. The first `prepare` or `attach` initializes a local copy from that template. With a local directory, `import` creates both layers.
+
+`import` writes and syncs private `.import.<uuid>.<node-id>` files before publishing each with an atomic no-replace rename. The `.import.` prefix is reserved. `--node-id` labels temporary files only; it defaults to `unknown` and accepts 1–214 ASCII letters, digits, dots, underscores or hyphens (except `.` and `..`). No volume lock is required. Concurrent writers can upload in parallel, but only one can publish a given name. A crash may leave hidden staging files; retries use fresh names and do not delete other attempts.
+
+The shared rename commits first. If directory sync or local publication fails, the command reports the error without removing the published baseline. Check the shared volume before retrying; use `prepare` for a missing local copy. An RPC failure can leave the rename outcome unknown. Backends without [atomic rename support](../design/storage-plugin.md#atomic-import) return `UNSUPPORTED`; there is no non-atomic fallback.
 
 ```bash
 cubestorcli import --file disk.raw --dir /mnt/shared --name disk \
@@ -326,6 +330,7 @@ NBD options:
 | `--blocksize` | volume block size | Kernel logical block size |
 | `--readonly` | writable | Attach read-only |
 | `--reclaimable` | false | Mark the attached overlay volume `READONLY \| RECLAIMABLE` via the daemon control socket while the daemon holds the file lock (requires `--readonly`) |
+| `--io-queues` | configured `io-queues` (default 4) | Number of NBD connections per device (`1..=128`, capped at runtime to `min(online CPUs, threads)`); `--nr-io-queues` is an alias |
 
 NVMe options:
 
@@ -338,7 +343,7 @@ NVMe options:
 | `--reconnect-delay` | kernel default | `reconnect_delay` (seconds) |
 | `--ctrl-loss-tmo` | kernel default | `ctrl_loss_tmo` (seconds, `-1` = unlimited) |
 | `--keep-alive-tmo` | kernel default | `keep_alive_tmo` (seconds) |
-| `--io-queues` | kernel default | `nr_io_queues` (`--nr-io-queues` is an alias) |
+| `--io-queues` | configured `io-queues` (default 4) | `nr_io_queues` (`1..=128`, capped at runtime to `min(online CPUs, threads)`); `--nr-io-queues` is an alias |
 
 NVMe connects and disconnects directly via `/dev/nvme-fabrics` and `/sys/class/nvme` (requires `nvme_tcp` / `nvme_fabrics` kernel modules; does not depend on external `nvme-cli`). NBD's `--device` is rejected for NVMe.
 
@@ -351,7 +356,7 @@ ublk options:
 | `--device` | kernel-chosen free `/dev/ublkbN` | Explicit `/dev/ublkbN` device |
 | `--readonly` | writable | Attach read-only |
 | `--reclaimable` | false | Mark the attached overlay volume `READONLY \| RECLAIMABLE` via the daemon control socket while the daemon holds the file lock (requires `--readonly`) |
-| `--io-queues` | configured `io-queues` (default 8) | Number of hardware queues |
+| `--io-queues` | configured `io-queues` (default 4) | Number of hardware queues (`1..=128`, capped at runtime to `min(online CPUs, threads)`); `--nr-io-queues` is an alias |
 | `--queue-depth` | configured `queue-depth` (default 16) | Queue depth per hardware queue (`1..=1024`) |
 
 `attach` takes no cache options. On `overlay`, if both directories are configured, it runs `prepare` first (without setting `RECLAIMABLE` ahead of time). An existing layer keeps its stored settings; a new layer copies both fields from the shared template. Passing `--readonly --reclaimable` to `attach` defers marking `READONLY | RECLAIMABLE` until the daemon holds the volume's exclusive file lock, avoiding any race with the background reclaim thread between `prepare` and `attach`.
@@ -406,7 +411,7 @@ For the `local` backend, use `local export` (or `export` when configured as `loc
 
 `cubestorcli stats {--unix PATH | --listen ADDR:PORT}`
 
-Queries the control channel (`control-socket`), not the data-plane listener. Uses the configured `control-socket` or the frontend default `/run/cubestor/control/<ip>-<port>.ctl` when omitted. Counters are zero when `metrics` is disabled.
+Queries the control channel (`control-socket`), not the data-plane listener. Uses the configured `control-socket` or the frontend default `/run/cubestor/control/<ip>-<port>.ctl` when omitted. I/O counters are zero when `metrics` is disabled, while accept-queue rejection counters (`control_rejected`, `ublk_control_rejected`, `handshake_rejected`, `nvme_handshake_rejected`) still increment.
 
 | Option | Default | Meaning |
 | --- | --- | --- |

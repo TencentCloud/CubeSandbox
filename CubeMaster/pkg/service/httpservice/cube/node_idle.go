@@ -75,5 +75,9 @@ func idleWake(c *gin.Context) {
 	if token == "" {
 		token = c.GetHeader("Cube-Traffic-Access-Token")
 	}
-	c.Status(sandbox.WakeIdleSandbox(c.Request.Context(), body.SandboxID, token))
+	ctx, finish := traceIdleWake(c.Request.Context(), c.Request.Header, body.SandboxID)
+	status := http.StatusInternalServerError
+	defer func() { finish(status) }()
+	status = sandbox.WakeIdleSandbox(ctx, body.SandboxID, token)
+	c.Status(status)
 }

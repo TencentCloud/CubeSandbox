@@ -31,7 +31,7 @@
 ```
 
 - **控制节点**运行完整技术栈：编排调度（CubeMaster）、节点管理（CubeOps）、API 网关（cube-api）、代理（CubeProxy + CoreDNS）、数据库（MySQL + Redis）、内置 MinIO S3 存储（供 volume 使用），同时自身也作为计算节点。
-- 每个**计算节点**上的 `Cubelet` 向 `CubeOps` 注册并接收 `CubeMaster` 的调度请求。它从本机 `Cubelet/dynamicconf/conf.yaml` 热加载[全局出网黑名单](./network-policy.md#平台全局出网策略)（`common.global_egress_policy`），仅在启动时读取 `common.operator_allow_out`。`CubeEgress` 处理需要 L7 代理的流量。
+- 每个**计算节点**上的 `Cubelet` 向 `CubeOps` 注册并接收 `CubeMaster` 的调度请求。它从本机 `Cubelet/dynamicconf/conf.yaml` 热加载[全局出网黑名单](./network-policy.md#平台全局出网策略)（`common.global_egress_policy`）和 `common.dns_learn_server_ip_check_enabled`，仅在启动时读取 `common.operator_allow_out`。`CubeEgress` 处理需要 L7 代理的流量。
 
 ## 前置条件
 

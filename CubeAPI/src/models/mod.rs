@@ -546,7 +546,7 @@ pub struct NewSandbox {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
 
-    /// Never, OnFailure or Always. If omitted, inherits the template policy or defaults to Never.
+    /// Never, OnFailure or Always. If omitted, inherits the template policy or uses the configured default (OnFailure).
     #[serde(
         rename = "restartPolicy",
         alias = "restart_policy",
@@ -564,7 +564,8 @@ pub struct NewSandbox {
     )]
     pub restart_backoff: Option<RestartBackoff>,
 
-    /// Runtime health check applied to the sandbox. Times are seconds.
+    /// Optional runtime health check applied to the sandbox. Times are seconds.
+    /// Omitted means no liveness probe.
     #[serde(
         rename = "livenessProbe",
         alias = "liveness_probe",
@@ -578,10 +579,33 @@ pub struct NewSandbox {
     #[schema(minimum = 1)]
     pub cpu: Option<u32>,
 
+    /// E2B SDK compatibility: optional requested CPU in whole vCPUs (e.g. 4 = 4000 millicores,
+    /// within template [cpu, maxCpu]). Validated against `cpu` when both are provided.
+    #[serde(
+        rename = "cpuCount",
+        alias = "cpu_count",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(minimum = 1)]
+    pub cpu_count: Option<u32>,
+
     /// Optional requested memory in MiB (within template [memory, maxMemory], 128 MiB step).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(minimum = 1)]
     pub memory: Option<u32>,
+
+    /// E2B SDK compatibility: optional requested memory in MiB (alias for `memory`, within
+    /// template [memory, maxMemory], 128 MiB step). Validated against `memory` when both are
+    /// provided.
+    #[serde(
+        rename = "memoryMB",
+        alias = "memory_mb",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(minimum = 1)]
+    pub memory_mb: Option<u32>,
 
     /// Optional writable rootfs target size in Kubernetes quantity syntax (e.g. "2560Mi", "4Gi").
     /// Must be >= the template/snapshot baseline rootfs size (scale-up only), a multiple of 512Mi,
@@ -957,6 +981,18 @@ pub struct ListedSandbox {
     /// Shared-backend sync status of the pause package (pending|inprogress|ready|failed).
     #[serde(rename = "pauseRemoteStatus", skip_serializing_if = "Option::is_none")]
     pub pause_remote_status: Option<String>,
+    /// Optional paused-state retention period in seconds. Always serialized
+    /// (explicit `null` when unset) because E2B Python SDK >= 2.67.0 requires
+    /// the key on every `ListedSandbox` response.
+    #[serde(rename = "pausedRetentionSeconds", default)]
+    #[schema(required = true, nullable = true)]
+    pub paused_retention_seconds: Option<i64>,
+    /// When a paused sandbox will be deleted under its paused retention policy.
+    /// Always serialized (explicit `null` while running or when no paused
+    /// retention is configured) for E2B Python SDK >= 2.67.0 compatibility.
+    #[serde(rename = "expiresAt", default)]
+    #[schema(required = true, nullable = true)]
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 /// Detailed sandbox info returned by GET /sandboxes/{sandboxID}.
@@ -1035,6 +1071,18 @@ pub struct SandboxDetail {
     /// Shared-backend sync status of the pause package (pending|inprogress|ready|failed).
     #[serde(rename = "pauseRemoteStatus", skip_serializing_if = "Option::is_none")]
     pub pause_remote_status: Option<String>,
+    /// Optional paused-state retention period in seconds. Always serialized
+    /// (explicit `null` when unset) because E2B Python SDK >= 2.67.0 requires
+    /// the key on every `SandboxDetail` response.
+    #[serde(rename = "pausedRetentionSeconds", default)]
+    #[schema(required = true, nullable = true)]
+    pub paused_retention_seconds: Option<i64>,
+    /// When a paused sandbox will be deleted under its paused retention policy.
+    /// Always serialized (explicit `null` while running or when no paused
+    /// retention is configured) for E2B Python SDK >= 2.67.0 compatibility.
+    #[serde(rename = "expiresAt", default)]
+    #[schema(required = true, nullable = true)]
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 // ─── Sandbox — pause/resume/connect/snapshot ──────────────────────────────
@@ -1432,8 +1480,37 @@ fn validate_connect_timeout_value(timeout: i32) -> Result<(), validator::Validat
 /// Request body for POST /sandboxes/{id}/refreshes
 #[derive(Debug, Deserialize, Validate, ToSchema)]
 pub struct RefreshRequest {
-    #[validate(range(min = 0, max = 3600))]
+    #[validate(custom(function = "validate_refresh_duration"))]
+    #[schema(minimum = 1)]
     pub duration: Option<i32>,
+}
+
+/// Refresh extends the idle window by `duration` seconds, so the value must be
+/// positive. Zero means "extend by nothing", which CubeMaster rejects with
+/// `MasterParamsError`, so rejecting it here only saves the round trip and
+/// still answers 400.
+///
+/// An omitted duration is not covered: `custom` validators are wrapped in
+/// `if let Some(..)`, so `None` never reaches this function. The handler turns
+/// it into 0 and CubeMaster rejects that instead, so the caller gets the same
+/// 400 one hop later. Rejecting `None` at the edge would need a `required`
+/// rule, which would also change what an omitted duration means - left alone
+/// deliberately.
+///
+/// There is deliberately no upper bound. CubeMaster accepts any positive
+/// duration - `Refresh` only checks `Duration <= 0` - and `SetTimeoutRequest`,
+/// which CubeMaster documents as semantically identical, has no upper bound
+/// either. An earlier `range(min = 0, max = 3600)` annotation was never
+/// enforced because this handler did not validate at all; turning it on as-is
+/// would have started rejecting durations that used to succeed.
+fn validate_refresh_duration(duration: i32) -> Result<(), validator::ValidationError> {
+    if duration > 0 {
+        Ok(())
+    } else {
+        Err(validator::ValidationError::new(
+            "refresh_duration_must_be_positive",
+        ))
+    }
 }
 
 // ─── Sandbox — list query ──────────────────────────────────────────────────
@@ -1467,7 +1544,20 @@ pub struct ListSandboxesV2Query {
     /// `pausing` is a Cube-native state: asking for it returns `pausing`; otherwise a pausing sandbox reads `paused`.
     /// Defaults to running and paused sandboxes; any unrecognised or empty value is a 400.
     pub state: Option<String>,
+    /// Sort direction by start time (`startedAt`) across the full filtered set before pagination: `asc` or `desc`.
+    /// Omitting `order` (or passing an empty value) preserves the legacy `sandboxID`-ascending order. Any other value is a 400.
+    pub order: Option<String>,
+    /// RFC 3339 timestamp; keeps sandboxes started at or after this instant (`startedAt >= startedAfter`).
+    /// An empty value is treated as omitted; malformed timestamps return 400.
+    #[serde(rename = "startedAfter", alias = "started_after")]
+    pub started_after: Option<String>,
+    /// Filter sandboxes by template ID or template alias (exact match).
+    /// Sandboxes created without a template alias have no `alias` field and can only be matched by `templateID`.
+    /// An empty value is treated as omitted.
+    pub template: Option<String>,
     /// Continuation cursor from the previous response's `x-next-token` header.
+    /// Must be replayed with the same `order` and filter parameters (`state`, `metadata`, `template`, `startedAfter`);
+    /// a mismatched `order` returns 400 and changing filters mid-pagination can cause duplicates or skipped items.
     #[serde(rename = "nextToken")]
     pub next_token: Option<String>,
     #[serde(default = "default_page_limit")]
@@ -1520,6 +1610,8 @@ mod tests {
             backend: None,
             pause_snapshot_id: None,
             pause_remote_status: None,
+            paused_retention_seconds: None,
+            expires_at: None,
         }
     }
 
@@ -1551,6 +1643,8 @@ mod tests {
             backend: None,
             pause_snapshot_id: None,
             pause_remote_status: None,
+            paused_retention_seconds: None,
+            expires_at: None,
         }
     }
 
@@ -1584,6 +1678,49 @@ mod tests {
         }"#;
         let parsed: ListedSandbox = serde_json::from_str(body).unwrap();
         assert!(parsed.end_at.is_none());
+        assert!(parsed.paused_retention_seconds.is_none());
+        assert!(parsed.expires_at.is_none());
+    }
+
+    #[test]
+    fn paused_retention_fields_always_serialize_when_unset() {
+        for value in [
+            serde_json::to_value(listed(None)).unwrap(),
+            serde_json::to_value(detail(None)).unwrap(),
+        ] {
+            let obj = value
+                .as_object()
+                .expect("sandbox serializes as JSON object");
+            assert_eq!(
+                obj.get("pausedRetentionSeconds"),
+                Some(&serde_json::Value::Null)
+            );
+            assert_eq!(obj.get("expiresAt"), Some(&serde_json::Value::Null));
+        }
+    }
+
+    #[test]
+    fn paused_retention_fields_round_trip_when_set() {
+        let expiry = ts(1_800_000_000);
+        let mut l = listed(None);
+        l.paused_retention_seconds = Some(3600);
+        l.expires_at = Some(expiry);
+        let lv = serde_json::to_value(&l).unwrap();
+        assert_eq!(lv["pausedRetentionSeconds"], 3600);
+        assert_eq!(lv["expiresAt"], "2027-01-15T08:00:00Z");
+        let l_parsed: ListedSandbox = serde_json::from_value(lv).unwrap();
+        assert_eq!(l_parsed.paused_retention_seconds, Some(3600));
+        assert_eq!(l_parsed.expires_at, Some(expiry));
+
+        let mut d = detail(None);
+        d.paused_retention_seconds = Some(86_400);
+        d.expires_at = Some(expiry);
+        let dv = serde_json::to_value(&d).unwrap();
+        assert_eq!(dv["pausedRetentionSeconds"], 86_400);
+        assert_eq!(dv["expiresAt"], "2027-01-15T08:00:00Z");
+        let d_parsed: SandboxDetail = serde_json::from_value(dv).unwrap();
+        assert_eq!(d_parsed.paused_retention_seconds, Some(86_400));
+        assert_eq!(d_parsed.expires_at, Some(expiry));
     }
 
     #[test]
@@ -2073,6 +2210,40 @@ mod tests {
                 .map(String::as_str),
             Some("value")
         );
+    }
+
+    #[test]
+    fn new_sandbox_and_v2_accept_e2b_cpu_count_and_memory_mb() {
+        let v1: NewSandbox = serde_json::from_value(serde_json::json!({
+            "templateID": "tpl-1",
+            "cpuCount": 4,
+            "memoryMB": 4096
+        }))
+        .expect("v1 request with cpuCount/memoryMB should deserialize");
+        assert_eq!(v1.cpu, None);
+        assert_eq!(v1.cpu_count, Some(4));
+        assert_eq!(v1.memory, None);
+        assert_eq!(v1.memory_mb, Some(4096));
+
+        let v2: NewSandboxV2 = serde_json::from_value(serde_json::json!({
+            "templateID": "tpl-1",
+            "cpuCount": 8,
+            "memoryMB": 8192,
+            "autoPauseMemory": true
+        }))
+        .expect("v2 request with cpuCount/memoryMB should deserialize through flatten");
+        assert_eq!(v2.base.cpu_count, Some(8));
+        assert_eq!(v2.base.memory_mb, Some(8192));
+        assert_eq!(v2.auto_pause_memory, Some(true));
+
+        let snake: NewSandboxV2 = serde_json::from_value(serde_json::json!({
+            "templateID": "tpl-1",
+            "cpu_count": 2,
+            "memory_mb": 2048
+        }))
+        .expect("v2 request with snake_case cpu_count/memory_mb should deserialize");
+        assert_eq!(snake.base.cpu_count, Some(2));
+        assert_eq!(snake.base.memory_mb, Some(2048));
     }
 
     #[test]

@@ -52,6 +52,7 @@ fn tcp_discovery_and_read_write() {
             conn_batch: 4,
             readonly: false,
             io_queues: 2,
+            max_io_size: None,
         },
         std::sync::Arc::new(backend),
     )
@@ -89,8 +90,10 @@ fn tcp_discovery_and_read_write() {
     );
     assert_eq!(id_ns[130], 9);
 
+    let expected_max = crate::frontend::max_io_queues_for(crate::frontend::online_cpus(), 2);
+    let expected_zero_based = 1u32.min(u32::from(expected_max.saturating_sub(1)));
     let queues = set_feature(&admin, 7, 0x07, 1);
-    assert_eq!(queues & 0xffff, 1);
+    assert_eq!(queues & 0xffff, expected_zero_based);
 
     let io = TcpStream::connect(addr).unwrap();
     arm(&io);
@@ -141,6 +144,7 @@ fn unknown_subsystem_is_rejected() {
             conn_batch: 1,
             readonly: false,
             io_queues: 1,
+            max_io_size: None,
         },
         std::sync::Arc::new(backend),
     )
@@ -176,6 +180,7 @@ fn icreq_digest_is_rejected() {
             conn_batch: 1,
             readonly: false,
             io_queues: 1,
+            max_io_size: None,
         },
         std::sync::Arc::new(backend),
     )
@@ -210,6 +215,7 @@ fn keep_alive_timeout_releases_the_volume() {
             conn_batch: 1,
             readonly: false,
             io_queues: 1,
+            max_io_size: None,
         },
         std::sync::Arc::new(backend),
     )
@@ -249,6 +255,185 @@ fn keep_alive_timeout_releases_the_volume() {
     assert!(released, "volume lock released after keep-alive timeout");
     drop(server);
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn max_io_size_updates_mdts_icresp_and_allows_large_transfers() {
+    let make_dir = |tag: &str| {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = PathBuf::from(format!("/tmp/cubestor-{tag}-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    };
+
+    // Reject non-power-of-two / out-of-range max_io_size at server start.
+    let bad_root = make_dir("nvme-max-io-bad");
+    local::create(&bad_root, "disk", 64 * 1024, 0, 4096).unwrap();
+    let bad_backend = LocalBackend::open(&bad_root, false).unwrap();
+    assert!(NvmeServer::start(
+        NvmeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            threads: Some(1),
+            conn_batch: 1,
+            readonly: false,
+            io_queues: 1,
+            max_io_size: Some(192 * 1024),
+        },
+        std::sync::Arc::new(bad_backend),
+    )
+    .is_err());
+    let _ = fs::remove_dir_all(&bad_root);
+
+    for (max_io, want_mdts) in [(512 * 1024u32, 7u8), (1024 * 1024u32, 8u8)] {
+        let root = make_dir(&format!("nvme-max-io-{max_io}"));
+        local::create(&root, "disk", 4 * 1024 * 1024, 0, 4096).unwrap();
+        let backend = LocalBackend::open(&root, false).unwrap();
+        let server = NvmeServer::start(
+            NvmeConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                threads: Some(2),
+                conn_batch: 2,
+                readonly: false,
+                io_queues: 2,
+                max_io_size: Some(max_io),
+            },
+            std::sync::Arc::new(backend),
+        )
+        .unwrap();
+        let addr = server.bound_addr();
+        let nqn = nqn_for_export("disk").unwrap();
+
+        let admin = TcpStream::connect(addr).unwrap();
+        arm(&admin);
+        wire::send_icreq(admin.as_raw_fd(), 0).unwrap();
+        match wire::read_pdu_with_max(admin.as_raw_fd(), max_io as usize).unwrap() {
+            Pdu::IcResp { digest, maxdata } => {
+                assert_eq!(digest, 0);
+                assert_eq!(maxdata, max_io);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let reply = connect_raw(&admin, &nqn, 0, 0xffff, 1, 0);
+        assert_eq!(reply.status, 0);
+        let cntlid = reply.dw0 as u16;
+        enable(&admin, 2);
+        let ctrl_id = identify(&admin, 4, 1, 0);
+        assert_eq!(ctrl_id[77], want_mdts, "MDTS for max_io={max_io}");
+
+        let io = TcpStream::connect(addr).unwrap();
+        arm(&io);
+        let _ = connect_queue(&io, &nqn, 1, cntlid, 5);
+
+        // Full max_io_size R2T write + C2H read roundtrip (> 128 KiB default).
+        let payload: Vec<u8> = (0..max_io as usize)
+            .map(|i| ((i / 4096) as u8).wrapping_mul(31).wrapping_add(7))
+            .collect();
+        let nlb = (max_io / 512) - 1;
+        let mut sqe = [0u8; 64];
+        sqe[0] = 0x01;
+        sqe[1] = 0x40;
+        sqe[2..4].copy_from_slice(&10u16.to_le_bytes());
+        sqe[4..8].copy_from_slice(&1u32.to_le_bytes());
+        sqe[32..36].copy_from_slice(&max_io.to_le_bytes());
+        sqe[39] = wire::SGL_TRANSPORT;
+        sqe[48..52].copy_from_slice(&nlb.to_le_bytes());
+        wire::send_capsule_cmd(io.as_raw_fd(), &sqe, &[]).unwrap();
+        match wire::read_pdu_with_max(io.as_raw_fd(), max_io as usize).unwrap() {
+            Pdu::R2t {
+                cid: 10,
+                ttag,
+                offset: 0,
+                length,
+            } => {
+                assert_eq!(length, max_io);
+                wire::send_h2c(io.as_raw_fd(), 10, ttag, 0, &payload, true).unwrap();
+            }
+            other => panic!("expected R2T, got {other:?}"),
+        }
+        let wreply = recv_with_max(&io, max_io as usize);
+        assert_eq!(wreply.status, 0, "large write status {:#x}", wreply.status);
+
+        // Read back the full max_io_size in one NVMe Read command.
+        let mut rsqe = [0u8; 64];
+        rsqe[0] = 0x02;
+        rsqe[1] = 0x40;
+        rsqe[2..4].copy_from_slice(&11u16.to_le_bytes());
+        rsqe[4..8].copy_from_slice(&1u32.to_le_bytes());
+        rsqe[32..36].copy_from_slice(&max_io.to_le_bytes());
+        rsqe[39] = wire::SGL_TRANSPORT;
+        rsqe[48..52].copy_from_slice(&nlb.to_le_bytes());
+        wire::send_capsule_cmd(io.as_raw_fd(), &rsqe, &[]).unwrap();
+        let rreply = recv_with_max(&io, max_io as usize);
+        assert_eq!(rreply.status, 0, "large read status {:#x}", rreply.status);
+        assert_eq!(rreply.data, payload);
+
+        drop(io);
+        drop(admin);
+        drop(server);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // Verify a request larger than configured max_io_size (64 KiB) is rejected,
+    // while discovery Get Log Page (> 64 KiB) still succeeds.
+    let small_root = make_dir("nvme-max-io-64k");
+    local::create(&small_root, "disk", 512 * 1024, 0, 4096).unwrap();
+    let small_backend = LocalBackend::open(&small_root, false).unwrap();
+    let server = NvmeServer::start(
+        NvmeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            threads: Some(1),
+            conn_batch: 1,
+            readonly: false,
+            io_queues: 1,
+            max_io_size: Some(64 * 1024),
+        },
+        std::sync::Arc::new(small_backend),
+    )
+    .unwrap();
+    let addr = server.bound_addr();
+    let nqn = nqn_for_export("disk").unwrap();
+    let admin = TcpStream::connect(addr).unwrap();
+    arm(&admin);
+    let cntlid = connect_queue(&admin, &nqn, 0, 0xffff, 1);
+    enable(&admin, 2);
+    assert_eq!(identify(&admin, 3, 1, 0)[77], 4); // 2^4 * 4 KiB = 64 KiB
+    let io = TcpStream::connect(addr).unwrap();
+    arm(&io);
+    let _ = connect_queue(&io, &nqn, 1, cntlid, 4);
+    let over = rw(&io, 5, 0x02, 0, &vec![0u8; 128 * 1024], false);
+    assert_ne!(
+        over.status, 0,
+        "128 KiB read must fail when max_io_size=64 KiB"
+    );
+    // Discovery log > 64 KiB (e.g. 96 KiB request) must still succeed.
+    let disc = TcpStream::connect(addr).unwrap();
+    arm(&disc);
+    let _ = connect_queue(&disc, DISCOVERY_NQN, 0, 0xffff, 1);
+    enable(&disc, 2);
+    let mut gsqe = [0u8; 64];
+    gsqe[0] = 0x02; // Get Log Page
+    gsqe[1] = 0x40;
+    gsqe[2..4].copy_from_slice(&3u16.to_le_bytes());
+    let log_len = 96 * 1024u32;
+    gsqe[32..36].copy_from_slice(&log_len.to_le_bytes());
+    gsqe[39] = wire::SGL_TRANSPORT;
+    let numd = (log_len / 4) - 1;
+    let cdw10 = 0x70u32 | ((numd & 0xffff) << 16);
+    let cdw11 = numd >> 16;
+    gsqe[40..44].copy_from_slice(&cdw10.to_le_bytes());
+    gsqe[44..48].copy_from_slice(&cdw11.to_le_bytes());
+    wire::send_capsule_cmd(disc.as_raw_fd(), &gsqe, &[]).unwrap();
+    let greply = recv(&disc);
+    assert_eq!(
+        greply.status, 0,
+        "96 KiB discovery Get Log Page must succeed even when max_io_size=64 KiB"
+    );
+    drop(disc);
+    drop(io);
+    drop(admin);
+    drop(server);
+    let _ = fs::remove_dir_all(&small_root);
 }
 
 fn connection_closed(stream: &mut TcpStream) -> bool {
@@ -468,9 +653,13 @@ fn command(
 }
 
 fn recv(stream: &TcpStream) -> Reply {
+    recv_with_max(stream, wire::MAX_TRANSFER)
+}
+
+fn recv_with_max(stream: &TcpStream, max_transfer: usize) -> Reply {
     let mut data = Vec::new();
     loop {
-        match wire::read_pdu(stream.as_raw_fd()) {
+        match wire::read_pdu_with_max(stream.as_raw_fd(), max_transfer) {
             Ok(Pdu::C2h { data: chunk, .. }) => data.extend_from_slice(&chunk),
             Ok(Pdu::CapsuleResp { cqe }) => {
                 return Reply {
@@ -494,4 +683,74 @@ fn put_str(dst: &mut [u8], src: &str) {
 fn c_str(raw: &[u8]) -> String {
     let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
     String::from_utf8_lossy(&raw[..end]).into_owned()
+}
+
+#[test]
+fn nvme_set_queues_caps_to_min_online_cpus_and_worker_threads() {
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = PathBuf::from(format!(
+        "/tmp/cubestor-nvme-qcap-{}-{id}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    local::create(&root, "disk", 1024 * 1024, 0, 4096).unwrap();
+    let backend = LocalBackend::open(&root, false).unwrap();
+    let threads = 2usize;
+    let server = NvmeServer::start(
+        NvmeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            threads: Some(threads),
+            conn_batch: 4,
+            readonly: false,
+            // Configured default is 1, while runtime cap is min(online_cpus, threads).
+            io_queues: 1,
+            max_io_size: None,
+        },
+        std::sync::Arc::new(backend),
+    )
+    .unwrap();
+    let addr = server.bound_addr();
+    let nqn = nqn_for_export("disk").unwrap();
+
+    let admin = TcpStream::connect(addr).unwrap();
+    arm(&admin);
+    let cntlid = connect_queue(&admin, &nqn, 0, 0xffff, 1);
+    enable(&admin, 2);
+
+    let expected_max =
+        crate::frontend::max_io_queues_for(crate::frontend::online_cpus(), threads) as u32;
+    // Requesting far more queues than worker threads is capped to min(online_cpus, threads).
+    let granted_hi = set_feature(&admin, 3, 0x07, 15);
+    assert_eq!((granted_hi & 0xffff) + 1, expected_max);
+    // Requesting 1 queue succeeds and is returned by Get Features.
+    let granted_lo = set_feature(&admin, 4, 0x07, 0);
+    assert_eq!(granted_lo & 0xffff, 0);
+    // Re-raise up to expected_max (exceeding cfg.io_queues=1 when online_cpus >= 2) and connect.
+    let granted_again = set_feature(&admin, 5, 0x07, expected_max - 1);
+    assert_eq!((granted_again & 0xffff) + 1, expected_max);
+
+    let mut io_conns = Vec::new();
+    for qid in 1..=(expected_max as u16) {
+        let io = TcpStream::connect(addr).unwrap();
+        arm(&io);
+        connect_queue(&io, &nqn, qid, cntlid, 10 + qid);
+        io_conns.push(io);
+    }
+    // Connecting beyond the granted queue count must fail.
+    let extra = TcpStream::connect(addr).unwrap();
+    arm(&extra);
+    wire::send_icreq(extra.as_raw_fd(), 0).unwrap();
+    assert!(matches!(
+        wire::read_pdu(extra.as_raw_fd()).unwrap(),
+        Pdu::IcResp { .. }
+    ));
+    let reply = connect_raw(&extra, &nqn, (expected_max as u16) + 1, cntlid, 99, 0);
+    assert_ne!(reply.status, 0);
+
+    drop(extra);
+    drop(io_conns);
+    drop(admin);
+    drop(server);
+    let _ = fs::remove_dir_all(&root);
 }

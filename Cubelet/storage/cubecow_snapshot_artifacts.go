@@ -37,8 +37,16 @@ type CowSnapshotObject struct {
 }
 
 type CowRollbackSnapshotRefs struct {
-	Rootfs *CowSnapshotObject
-	Memory *CowSnapshotObject
+	Rootfs       *CowSnapshotObject
+	Memory       *CowSnapshotObject
+	finishMemory func(dispatched, restored bool)
+}
+
+// FinishMemory retains both candidates on ambiguous shim failures.
+func (r *CowRollbackSnapshotRefs) FinishMemory(dispatched, restored bool) {
+	if r.finishMemory != nil {
+		r.finishMemory(dispatched, restored)
+	}
 }
 
 type CowObjectRef struct {

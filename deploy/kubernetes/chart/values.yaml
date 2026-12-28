@@ -19,66 +19,66 @@ global:
 images:
   cubeNodeOperator:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-node-operator
-    tag: v0.9.0
+    tag: v0.9.1
     pullPolicy: IfNotPresent
   # PVM host workload init: installs/configures the PVM kernel and may reboot the host.
   pvmHostBootstrap:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-pvm-host-bootstrap
-    tag: v0.9.0
+    tag: v0.9.1
     pullPolicy: IfNotPresent
 
   # Node bootstrap init: validates KVM/XFS, prepares host directories, checks CubeMaster reachability.
   nodeInit:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-node-init
-    tag: v0.9.0
+    tag: v0.9.1
     pullPolicy: IfNotPresent
 
   # Big Pod wait-node-prep initContainer + bootstrap write-ready/hold.
   waitNodePrep:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-wait-node-prep
-    tag: v0.9.0
+    tag: v0.9.1
     pullPolicy: IfNotPresent
 
   # Big Pod per-component runtime images.
   cubelet:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubelet
-    tag: v0.9.0
+    tag: v0.9.1
     pullPolicy: IfNotPresent
 
   # Node-local ops-agent: applies CubeOps-desired config to dynamicconf.
   opsAgent:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-ops-agent
-    tag: v0.9.0
+    tag: v0.9.1
     pullPolicy: IfNotPresent
 
   cubeShim:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-shim
-    tag: v0.9.0
+    tag: v0.9.1
     pullPolicy: IfNotPresent
 
   cubeKernel:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-kernel
-    tag: v0.9.0
+    tag: v0.9.1
     pullPolicy: IfNotPresent
 
   cubeGuest:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-guest
-    tag: v0.9.0
+    tag: v0.9.1
     pullPolicy: IfNotPresent
 
   cubeAgent:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-agent
-    tag: v0.9.0
+    tag: v0.9.1
     pullPolicy: IfNotPresent
 
   master:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-master
-    tag: v0.9.0
+    tag: v0.9.1
     pullPolicy: IfNotPresent
 
   api:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-api
-    tag: v0.9.0
+    tag: v0.9.1
     pullPolicy: IfNotPresent
 
   # Standalone template build service. Built from
@@ -86,39 +86,39 @@ images:
   # because it is the process that pulls images and makes the ext4.
   templateCenter:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-templatecenter
-    tag: v0.9.0
+    tag: v0.9.1
     pullPolicy: IfNotPresent
 
   ops:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-ops
-    tag: v0.9.0
+    tag: v0.9.1
     pullPolicy: IfNotPresent
 
   cubemastercli:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubemastercli
-    tag: v0.9.0
+    tag: v0.9.1
     pullPolicy: IfNotPresent
 
   proxy:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-proxy
-    tag: v0.9.0
+    tag: v0.9.1
     pullPolicy: IfNotPresent
 
   cubeEgress:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress
-    tag: v0.9.0
+    tag: v0.9.1
     pullPolicy: IfNotPresent
 
   cubeEgressNet:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-egress-net
-    tag: v0.9.0
+    tag: v0.9.1
     pullPolicy: IfNotPresent
 
   # Cubestor data-plane daemon (cubestord) and CLI (cubestorcli) image used by
   # the per-node Cubestor StatefulSet.
   cubestord:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord
-    tag: v0.9.0
+    tag: v0.9.1
     pullPolicy: IfNotPresent
 
   # JuiceFS client image used by the format Job and per-node mount StatefulSet.
@@ -130,12 +130,12 @@ images:
   # JuiceFS volume controller (derived from images.juicefs + gRPC bridge).
   volumeJuicefsController:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-volume-juicefs-controller
-    tag: v0.9.0
+    tag: v0.9.1
     pullPolicy: IfNotPresent
 
   webui:
     repository: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-webui
-    tag: v0.9.0
+    tag: v0.9.1
     pullPolicy: IfNotPresent
 
   # Used by the post-install Job that merges *.cubeProxy.domain into cluster CoreDNS.
@@ -377,6 +377,13 @@ controlPlane:
     # existing CUBEMASTER_ROOTFS_ARTIFACT_STORE_DIR mount.
     fsRoot: ""
 
+  # Shared by CubeMaster and CubeTemplateCenter for build-status callbacks.
+  # Leave existingSecret empty to keep the chart-managed token. For offline
+  # rendering, provision a Secret in the release namespace before deployment.
+  templateCallback:
+    existingSecret: ""
+    existingSecretKey: token
+
   # Standalone template build service (CubeTemplateCenter). REQUIRED.
   #
   # CubeTemplateCenter is the ONLY component that builds template ext4 images
@@ -416,13 +423,17 @@ controlPlane:
       # default. Point this at another claim only if that claim is mounted by the
       # CubeMaster replica serving downloads as well.
       existingClaim: ""
-    # Per-Pod generic ephemeral volume (PVC created with each Pod and deleted
-    # automatically when the Pod terminates) for template build scratch
-    # (rootfs unpack and ext4 creation). Keeps large builds off the node's root
-    # disk while allowing multiple replicas and RollingUpdate without RWO
-    # multi-attach conflicts. Set enabled=false to fall back to emptyDir.
+    # Per-Pod scratch for rootfs unpack and ext4 creation. By default the
+    # ephemeral PVC follows the Pod's lifetime, including during rolling updates.
+    # With master persistence off, disabling scratch falls back to emptyDir.
     scratch:
       enabled: true
+      # Optional node-local directory (DirectoryOrCreate). Mount the SSD on
+      # every eligible node first. Each Pod mounts its own UID subdirectory.
+      # Monitor space and remove abandoned directories after Pod deletion.
+      # Leave empty to use the ephemeral PVC.
+      hostPath: ""
+      # The following three settings apply only to the ephemeral PVC.
       size: 50Gi
       # Empty falls back to persistence.storageClassName, then the cluster
       # default StorageClass.
@@ -1181,6 +1192,10 @@ cubeEgress:
   # colliding with CubeProxy plaintext gRPC on 9090. Keep cubeNode / Cubelet
   # cube_egress_admin_url in sync (chart sets CUBE_EGRESS_ADMIN_PORT on both).
   adminPort: 9091
+  # Dedicated Prometheus /metrics port bound to status.podIP in Pod-network
+  # mode (cubeNode.hostNetwork=false) so node-otelcol can scrape CubeEgress
+  # while adminPort (:9091) stays loopback-only. Ignored when hostNetwork=true.
+  metricsPort: 19091
   bootstrapURL: http://127.0.0.1:9998/v1/policies/dump
   debugDump: false
   ca:
@@ -1381,8 +1396,9 @@ cubeCubestor:
     # 4420 (nvme), 10809 (nbd), or 10810 (ublk). Override if it collides with
     # another host service.
     port: ""
-    # I/O queues per device for nvme (defaults to 4 when empty) and ublk
-    # (defaults to daemon default 8 when empty); ignored for nbd.
+    # Default per-volume I/O queues/connections for nvme, nbd, and ublk
+    # (1..=128; defaults to 4 when empty; runtime upper bound is
+    # min(online CPUs, worker threads)).
     ioQueues: ""
     # Kernel module parameters for NBD mode (applied on first modprobe nbd).
     nbdsMax: 1000
@@ -1390,7 +1406,8 @@ cubeCubestor:
     # Kernel module parameter for ublk mode (applied on first modprobe ublk_drv).
     ublksMax: 10240
   daemon:
-    threads: 16
+    # Leave commented out to let cubestord auto-derive worker threads from online CPUs (4x, clamped to 16..=256).
+    # threads: 16
     logLevel: info
     verifyCrc: false
     verifyPolicy: abort
@@ -1410,6 +1427,9 @@ cubeCubestor:
     # Cubelet cubestorcli timeouts (milliseconds).
     commandTimeoutMs: 30000
     syncTimeoutMs: 300000
+    # Idle TTL (seconds) for Cubelet's pinned Cubestor memory device and cache
+    # fd before detaching so cubestord can reclaim its local file (0 uses 60).
+    memoryDeviceIdleTTL: 60
   metadata:
     # Empty deploys a dedicated Redis StatefulSet for Cubestor's JuiceFS volume.
     # It never shares Cube's application Redis or cubeJuiceFS's Redis.

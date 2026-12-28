@@ -89,6 +89,10 @@ const (
 	SpanSandboxResumeRuntime  = "cubemaster.sandbox.resume.runtime"
 	SpanSandboxResumeFinalize = "cubemaster.sandbox.resume.finalize"
 
+	SpanIdleEvaluate = "cubemaster.idle.evaluate"
+	SpanIdlePause    = "cubemaster.idle.pause"
+	SpanIdleKill     = "cubemaster.idle.kill"
+
 	SpanTemplateImageBuild            = "cubetemplatecenter.template.image.build"
 	SpanTemplateImagePrepareSource    = "cubetemplatecenter.template.image.prepare_source"
 	SpanTemplateImageBuildLockWait    = "cubetemplatecenter.template.image.build_lock.wait"

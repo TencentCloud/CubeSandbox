@@ -203,7 +203,7 @@ unsafe extern "C" fn plugin_list_volumes(callback: ListCallback, user_data: *mut
         let Ok(name) = name.to_str() else {
             continue;
         };
-        if !valid_volume_name(name) {
+        if !valid_volume_name(name) || name.starts_with(".import.") {
             continue;
         }
         let rc = callback((*entry).d_name.as_ptr(), user_data);
@@ -890,6 +890,64 @@ unsafe extern "C" fn plugin_clone_volume(
     0
 }
 
+const RENAME_ABI: u32 = 1;
+
+#[repr(C)]
+pub struct RenameV1 {
+    abi_version: u32,
+    rename_volume_noreplace:
+        Option<unsafe extern "C" fn(*const c_char, *const c_char, *mut c_char, usize) -> c_int>,
+}
+
+static RENAME: RenameV1 = RenameV1 {
+    abi_version: RENAME_ABI,
+    rename_volume_noreplace: Some(plugin_rename_volume_noreplace),
+};
+
+/// Export the optional v1 atomic no-replace rename vtable.
+///
+/// # Safety
+/// If `out` is non-null, it must be valid for writing a `*const RenameV1` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn cubestor_shared_plugin_rename_v1(out: *mut *const RenameV1) -> c_int {
+    if out.is_null() {
+        return libc::EINVAL;
+    }
+    *out = &RENAME;
+    0
+}
+
+unsafe extern "C" fn plugin_rename_volume_noreplace(
+    src: *const c_char,
+    dst: *const c_char,
+    err: *mut c_char,
+    err_len: usize,
+) -> c_int {
+    if src.is_null() || dst.is_null() {
+        write_err(err, err_len, "missing volume name");
+        return libc::EINVAL;
+    }
+    let (src, dst) = (CStr::from_ptr(src), CStr::from_ptr(dst));
+    if !src.to_str().is_ok_and(valid_volume_name) || !dst.to_str().is_ok_and(valid_volume_name) {
+        write_err(err, err_len, "invalid volume name");
+        return libc::EINVAL;
+    }
+    let dir = match shared_dir() {
+        Ok(dir) => dir,
+        Err(_) => {
+            write_err(err, err_len, "shared plugin is not initialized");
+            return libc::EINVAL;
+        }
+    };
+    match dir.rename_noreplace(src, dst) {
+        Ok(()) => 0,
+        Err(error) => {
+            write_err(err, err_len, &format!("renameat2: {error}"));
+            error.raw_os_error().unwrap_or(libc::EIO)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -924,6 +982,35 @@ mod tests {
             unsafe { plugin_init(config.as_ptr(), err.as_mut_ptr() as *mut c_char, err.len()) };
         assert_eq!(rc, 0, "{}", String::from_utf8_lossy(&err));
         Guard { dir }
+    }
+
+    #[test]
+    fn plugin_filters_stages_and_validates_rename_before_the_syscall() {
+        unsafe extern "C" fn collect(name: *const c_char, data: *mut c_void) -> c_int {
+            let names = &mut *data.cast::<Vec<CString>>();
+            names.push(CStr::from_ptr(name).to_owned());
+            0
+        }
+
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let guard = init_dir("rename");
+        std::fs::write(guard.dir.join(".import.stage"), b"stage").unwrap();
+        std::fs::write(guard.dir.join(".imported"), b"visible").unwrap();
+        let mut names = Vec::<CString>::new();
+        // SAFETY: The callback receives a live Vec for this synchronous listing.
+        let rc = unsafe { plugin_list_volumes(collect, std::ptr::addr_of_mut!(names).cast()) };
+        assert_eq!(rc, 0);
+        assert_eq!(names, [c".imported".to_owned()]);
+
+        let stage = c".import.stage".as_ptr();
+        for invalid in [std::ptr::null(), c".".as_ptr(), c"sub/vol".as_ptr()] {
+            for (src, dst) in [(invalid, stage), (stage, invalid)] {
+                // SAFETY: Inputs are null or static C strings; no error buffer is requested.
+                let rc =
+                    unsafe { plugin_rename_volume_noreplace(src, dst, std::ptr::null_mut(), 0) };
+                assert_eq!(rc, libc::EINVAL);
+            }
+        }
     }
 
     #[test]

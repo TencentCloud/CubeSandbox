@@ -1684,6 +1684,126 @@ func TestNormalizeRedoTemplateImageRequest(t *testing.T) {
 	if !got.FailedOnly {
 		t.Fatal("expected failed_only to be preserved")
 	}
+
+	allNodes, err := normalizeRedoTemplateImageRequest(&types.RedoTemplateFromImageReq{
+		Request:    &types.Request{RequestID: "req-2"},
+		TemplateID: "tpl-1",
+		AllNodes:   true,
+	})
+	if err != nil {
+		t.Fatalf("normalizeRedoTemplateImageRequest(all_nodes) failed: %v", err)
+	}
+	if !allNodes.AllNodes {
+		t.Fatal("expected all_nodes to be preserved")
+	}
+	if _, err := normalizeRedoTemplateImageRequest(&types.RedoTemplateFromImageReq{
+		Request:           &types.Request{RequestID: "req-3"},
+		TemplateID:        "tpl-1",
+		DistributionScope: []string{"node-a"},
+		AllNodes:          true,
+	}); err == nil {
+		t.Fatal("expected error when combining all_nodes with distribution_scope")
+	}
+	if _, err := normalizeRedoTemplateImageRequest(&types.RedoTemplateFromImageReq{
+		Request:    &types.Request{RequestID: "req-4"},
+		TemplateID: "tpl-1",
+		FailedOnly: true,
+		AllNodes:   true,
+	}); err == nil {
+		t.Fatal("expected error when combining all_nodes with failed_only")
+	}
+}
+
+func TestBuildRedoSubmissionPlanAllNodesClearsPersistedScope(t *testing.T) {
+	db := newBuiltCallbackTestDB(t)
+	if err := db.AutoMigrate(&models.TemplateReplica{}); err != nil {
+		t.Fatalf("migrate replicas: %v", err)
+	}
+
+	createReqRaw, err := marshalTemplateImageJobRequest(&types.CreateTemplateFromImageReq{
+		Request:           &types.Request{RequestID: "req-create"},
+		TemplateID:        "tpl-all-nodes",
+		SourceImageRef:    "docker.io/library/nginx:latest",
+		WritableLayerSize: "4Gi",
+		InstanceType:      "cubebox",
+		DistributionScope: []string{"node-a"},
+	})
+	if err != nil {
+		t.Fatalf("marshal create request: %v", err)
+	}
+	if err := db.Create(&models.TemplateImageJob{
+		JobID:          "job-create-1",
+		TemplateID:     "tpl-all-nodes",
+		Operation:      JobOperationCreate,
+		AttemptNo:      1,
+		Status:         JobStatusReady,
+		Phase:          JobPhaseReady,
+		ArtifactID:     "art-1",
+		SourceImageRef: "docker.io/library/nginx:latest",
+		InstanceType:   "cubebox",
+		RequestJSON:    createReqRaw,
+	}).Error; err != nil {
+		t.Fatalf("insert create job: %v", err)
+	}
+
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(healthyTemplateNodes, func(string) []*node.Node {
+		return []*node.Node{
+			{InsID: "node-a", IP: "10.0.0.1", Healthy: true},
+			{InsID: "node-b", IP: "10.0.0.2", Healthy: true},
+		}
+	})
+	patches.ApplyFunc(redoJobRecordNeedsFullRebuild, func(context.Context, *models.TemplateImageJob) bool {
+		return false
+	})
+
+	def := &models.TemplateDefinition{
+		TemplateID:     "tpl-all-nodes",
+		InstanceType:   "cubebox",
+		StorageBackend: constants.SnapshotBackendXFS,
+		Status:         StatusReady,
+	}
+
+	// Default redo (AllNodes=false) preserves concrete targetScope in RequestJSON.
+	defaultPlan, err := buildRedoSubmissionPlan(context.Background(), db, def, "job-redo-default", &types.RedoTemplateFromImageReq{
+		Request:    &types.Request{RequestID: "req-redo-1"},
+		TemplateID: "tpl-all-nodes",
+	})
+	if err != nil {
+		t.Fatalf("buildRedoSubmissionPlan(default) failed: %v", err)
+	}
+	defaultSnap, err := unmarshalTemplateImageJobRequest(defaultPlan.redoJob.RequestJSON)
+	if err != nil {
+		t.Fatalf("unmarshal default redo snapshot: %v", err)
+	}
+	if !reflect.DeepEqual(defaultSnap.DistributionScope, []string{"node-a", "node-b"}) {
+		t.Fatalf("default redo RequestJSON.DistributionScope = %v, want [node-a node-b]", defaultSnap.DistributionScope)
+	}
+
+	// Explicit --all-nodes redo clears RequestJSON.DistributionScope to nil while
+	// keeping RedoScopeJSON populated with the resolved targets and RedoMode=ALL.
+	allNodesPlan, err := buildRedoSubmissionPlan(context.Background(), db, def, "job-redo-all", &types.RedoTemplateFromImageReq{
+		Request:    &types.Request{RequestID: "req-redo-2"},
+		TemplateID: "tpl-all-nodes",
+		AllNodes:   true,
+	})
+	if err != nil {
+		t.Fatalf("buildRedoSubmissionPlan(all_nodes) failed: %v", err)
+	}
+	if allNodesPlan.redoJob.RedoMode != RedoModeAll {
+		t.Fatalf("all_nodes RedoMode = %q, want %q", allNodesPlan.redoJob.RedoMode, RedoModeAll)
+	}
+	if allNodesPlan.redoJob.RedoScopeJSON != `["node-a","node-b"]` {
+		t.Fatalf("all_nodes RedoScopeJSON = %q, want [\"node-a\",\"node-b\"]", allNodesPlan.redoJob.RedoScopeJSON)
+	}
+	allNodesSnap, err := unmarshalTemplateImageJobRequest(allNodesPlan.redoJob.RequestJSON)
+	if err != nil {
+		t.Fatalf("unmarshal all_nodes redo snapshot: %v", err)
+	}
+	if len(allNodesSnap.DistributionScope) != 0 {
+		t.Fatalf("all_nodes RequestJSON.DistributionScope = %v, want empty", allNodesSnap.DistributionScope)
+	}
 }
 
 func TestDetermineRedoModeSupportsScopedFailures(t *testing.T) {
@@ -3672,4 +3792,20 @@ func TestResolveRedoTargetsFailedOnlyFallbackWhenOriginalGroupGone(t *testing.T)
 		require.ErrorIs(t, err, ErrNoFailedTemplateReplicas)
 		require.Empty(t, jfsRedoCleanupLocators("tpl", rows, []*node.Node{reboundBuilder}))
 	})
+}
+
+func TestBuildCommitRedoSubmissionPlanRejectsAllNodes(t *testing.T) {
+	def := &models.TemplateDefinition{
+		TemplateID:      "tpl-commit-all-nodes",
+		OriginSandboxID: "sbx-origin",
+		InstanceType:    "cubebox",
+		StorageBackend:  constants.SnapshotBackendJFS,
+	}
+	latestJob := &models.TemplateImageJob{AttemptNo: 1}
+	_, err := buildCommitRedoSubmissionPlan(context.Background(), def, latestJob, "job-1", &types.RedoTemplateFromImageReq{
+		TemplateID: def.TemplateID,
+		AllNodes:   true,
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "only supported for image-based templates")
 }

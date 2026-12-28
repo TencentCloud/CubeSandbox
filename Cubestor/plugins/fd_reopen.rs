@@ -169,6 +169,31 @@ impl StableFd {
         (Arc::clone(&slot.fd), slot.epoch)
     }
 
+    /// Pin one directory for both validated names. Unlike a read, a rename
+    /// may already have committed when FUSE reports an error; never replay it.
+    pub fn rename_noreplace(&self, src: &std::ffi::CStr, dst: &std::ffi::CStr) -> io::Result<()> {
+        let (dir, _) = self.current();
+        // SAFETY: Both strings are NUL-terminated and `dir` stays open for the call.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                dir.as_raw_fd(),
+                src.as_ptr(),
+                dir.as_raw_fd(),
+                dst.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINVAL | libc::ENOSYS) => Err(io::Error::from_raw_os_error(libc::ENOTSUP)),
+            _ => Err(err),
+        }
+    }
+
     /// Run `op` on the current descriptor. A stale error reopens `path` and
     /// retries until the budget passes. Any other error is returned as-is, so a
     /// short read (`EIO`) does not wait.

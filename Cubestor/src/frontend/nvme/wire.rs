@@ -18,6 +18,10 @@
 
 use std::io;
 use std::os::fd::RawFd;
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
+
+use crate::io_util::poll_readable_until;
 
 pub const ICREQ: u8 = 0x0;
 pub const ICRESP: u8 = 0x1;
@@ -38,7 +42,6 @@ pub const SGL_TRANSPORT: u8 = 0x5A;
 
 /// One in-capsule command or one H2C payload. Also the MDTS we advertise.
 pub const MAX_TRANSFER: usize = 128 * 1024;
-const MAX_PLEN: usize = 1024 * 1024;
 
 #[derive(Debug)]
 pub enum Pdu {
@@ -82,8 +85,32 @@ pub enum Pdu {
 }
 
 pub fn read_pdu(fd: RawFd) -> io::Result<Pdu> {
+    read_pdu_with_max(fd, MAX_TRANSFER)
+}
+
+pub fn read_pdu_with_max(fd: RawFd, max_transfer: usize) -> io::Result<Pdu> {
+    read_pdu_with(max_transfer, |buf| recv_exact(fd, buf))
+}
+
+/// Read one NVMe/TCP PDU while checking `stop` and `deadline` before every
+/// underlying `recv(2)` call so partial-PDU stalls cannot block shutdown.
+pub fn read_pdu_with_max_until(
+    fd: RawFd,
+    max_transfer: usize,
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> io::Result<Pdu> {
+    read_pdu_with(max_transfer, |buf| {
+        recv_exact_until(fd, buf, deadline, stop)
+    })
+}
+
+fn read_pdu_with<F>(max_transfer: usize, mut read_exact: F) -> io::Result<Pdu>
+where
+    F: FnMut(&mut [u8]) -> io::Result<()>,
+{
     let mut common = [0u8; 8];
-    recv_exact(fd, &mut common)?;
+    read_exact(&mut common)?;
     let pdu_type = common[0];
     let flags = common[1];
     let hlen = common[2] as usize;
@@ -91,17 +118,18 @@ pub fn read_pdu(fd: RawFd) -> io::Result<Pdu> {
     if flags & 0x3 != 0 {
         return Err(proto("digest flag set"));
     }
-    if !(8..=128).contains(&hlen) || plen < hlen || plen > MAX_PLEN {
+    let max_plen = max_transfer.max(MAX_TRANSFER).saturating_add(128);
+    if !(8..=128).contains(&hlen) || plen < hlen || plen > max_plen {
         return Err(proto("bad PDU lengths"));
     }
     let mut header = vec![0u8; hlen];
     header[..8].copy_from_slice(&common);
     if hlen > 8 {
-        recv_exact(fd, &mut header[8..])?;
+        read_exact(&mut header[8..])?;
     }
     let mut data = vec![0u8; plen - hlen];
     if !data.is_empty() {
-        recv_exact(fd, &mut data)?;
+        read_exact(&mut data)?;
     }
     parse_pdu(pdu_type, flags, &header, data)
 }
@@ -306,9 +334,39 @@ pub fn send_completion(
     status: u16,
     data: &[u8],
 ) -> io::Result<()> {
+    send_completion_with_max(
+        fd,
+        qid,
+        sqhd,
+        depth,
+        disabled,
+        cid,
+        dw0,
+        dw1,
+        status,
+        data,
+        MAX_TRANSFER,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn send_completion_with_max(
+    fd: RawFd,
+    qid: u16,
+    sqhd: &mut u16,
+    depth: u16,
+    disabled: bool,
+    cid: u16,
+    dw0: u32,
+    dw1: u32,
+    status: u16,
+    data: &[u8],
+    max_transfer: usize,
+) -> io::Result<()> {
+    let chunk = max_transfer.max(4096);
     let mut offset = 0usize;
     while offset < data.len() {
-        let n = (data.len() - offset).min(MAX_TRANSFER);
+        let n = (data.len() - offset).min(chunk);
         let last = offset + n == data.len();
         send_c2h(fd, cid, offset as u32, &data[offset..offset + n], last)?;
         offset += n;
@@ -348,6 +406,47 @@ pub fn recv_exact(fd: RawFd, buf: &mut [u8]) -> io::Result<()> {
         if n < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        off += n as usize;
+    }
+    Ok(())
+}
+
+fn recv_exact_until(
+    fd: RawFd,
+    buf: &mut [u8],
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    let mut off = 0;
+    while off < buf.len() {
+        if !poll_readable_until(fd, deadline, stop)? {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "nvme handshake timed out or server stopping",
+            ));
+        }
+        // SAFETY: `buf[off..]` is a valid mutable byte slice; kernel validates `fd`.
+        let n = unsafe {
+            libc::recv(
+                fd,
+                buf[off..].as_mut_ptr().cast(),
+                buf.len() - off,
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+            )
+        };
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed",
+            ));
+        }
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted || err.kind() == io::ErrorKind::WouldBlock {
                 continue;
             }
             return Err(err);

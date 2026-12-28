@@ -81,6 +81,10 @@
  * with unrelated mark bits users may set elsewhere. iptables uses
  * `-m mark --mark VAL/MASK` to match on cube-owned bits only.
  *
+ * Namespace allocation: 0xCE010000 HTTP, 0xCE020000 HTTPS, 0xCE030000
+ * reserved for localgw internal Cubelet probe sockets (SO_MARK). The probe
+ * mark globals live in localgw.bpf.c so mvmtap/nodenic objects stay unchanged.
+ *
  * These are const volatile globals (not macros) so a deployment can override
  * them at load time from userspace (rewriteConstants, sourced from the same
  * install-time config the iptables init script reads), keeping the dataplane

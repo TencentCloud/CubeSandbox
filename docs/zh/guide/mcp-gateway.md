@@ -1,9 +1,5 @@
 # 在沙箱中使用 MCP
 
-::: warning 预览
-MCP 支持目前处于预览阶段，`mcp` 参数和示例网关都可能调整。
-:::
-
 [MCP](https://modelcontextprotocol.io/)（Model Context Protocol）是 AI Agent 发现和调用工具的协议，工具可以是网页搜索、文件读写、论文检索等。每类工具由一个 **MCP 服务**（MCP server）提供，它通常是一个通过 stdio 通信的小程序。
 
 与 E2B 兼容的 `mcp` 参数用于在创建沙箱时声明需要哪些 MCP 服务。这些服务运行在沙箱**内部**，与你自己的机器隔离。创建后你会拿到一个 URL 和一个 Token，Agent 连上这个 URL，就能看到并调用所有已声明服务提供的工具：

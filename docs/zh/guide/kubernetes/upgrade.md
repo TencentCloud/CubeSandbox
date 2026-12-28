@@ -11,13 +11,14 @@ CubeSandbox 的控制面为无状态 Deployment，可直接通过 `helm upgrade`
 | 仅升级 shim / kernel / guest 等工具链产物 | 更新对应 Installer 镜像 tag（可配合 `nodeRollout` 分批灰度） | **无影响**（不重建 Big Pod，仅作用于后续新创建的沙箱） |
 
 ::: tip 升级前确认
-- **保留出网配置**：备份各节点 `Cubelet/dynamicconf/conf.yaml`。升级和 Pod 重建时，复用同一节点的 toolbox hostPath 会完整保留 `common.global_egress_policy`，缺少整个策略块时默认关闭并预填 14 条网段。Helm 不管理黑名单。每次升级仍需通过 `-f runtime-values.yaml` 指定 DNS 和 `cubeNode.operatorAllowOut`，使用 `[]` 清空放行列表。
-- **从 `v0.9.0` 及更早版本升级**：引入由各计算节点本地 `Cubelet/dynamicconf/conf.yaml`（`common.global_egress_policy`，Cubelet 自动热重载；`deny_enabled` 默认 `false`）管理的 `global_deny_out` 全局黑名单。计算节点级 `cubeNode.operatorAllowOut`（`common.operator_allow_out`）在全新安装与升级时均继续支持（并扩展支持 IPv4 CIDR 及 `<ip>[/32]:<port>:tcp|udp`、`<ip>[/32]:icmp`），合入沙箱级 `allow_out_v3` 且保留 L7 优先级。与 `v0.9.0` 一致，仅在沙箱配置域名或 L7 域名规则时为生效 IPv4 解析器（默认或自定义）按需放行 UDP/TCP 53。开启节点黑名单（`deny_enabled: true`）前，请确保 `deny_out` 不覆盖节点必需访问的 DNS 服务器及 `operatorAllowOut` 目标。详见[升级方案](../network-policy.md#upgrade-from-v0-9-0)。
+- **保留出网配置**：备份各节点 `Cubelet/dynamicconf/conf.yaml`。同节点升级会保留节点本地网络配置，含 `common.dns_learn_server_ip_check_enabled`（缺键写入 `false`）。升级后节点继续按旧路径学习，直到运维把该键改成 `true`。详见[平台全局出网策略](../network-policy.md#平台全局出网策略)。每次升级仍需通过 `-f runtime-values.yaml` 指定 DNS 和 `cubeNode.operatorAllowOut`，使用 `[]` 清空放行列表。
+- **从 `v0.9.0` 及更早版本升级**：引入由各计算节点本地 `Cubelet/dynamicconf/conf.yaml`（`common.global_egress_policy`，Cubelet 自动热重载；`deny_enabled` 默认 `false`）管理的 `global_deny_out` 全局黑名单，以及 DNS 学习服务器 IP 校验（`common.dns_learn_server_ip_check_enabled`；升级缺键写入 `false`）。计算节点级 `cubeNode.operatorAllowOut`（`common.operator_allow_out`）在全新安装与升级时均继续支持（并扩展支持 IPv4 CIDR 及 `<ip>[/32]:<port>:tcp|udp`、`<ip>[/32]:icmp`），合入沙箱级 `allow_out_v3` 且保留 L7 优先级。与 `v0.9.0` 一致，仅在沙箱配置域名或 L7 域名规则时为生效 IPv4 解析器（默认或自定义）按需放行 UDP/TCP 53。开启节点黑名单（`deny_enabled: true`）前，请确保 `deny_out` 不覆盖节点必需访问的 DNS 服务器及 `operatorAllowOut` 目标。升级后先在金丝雀节点将 `dns_learn_server_ip_check_enabled` 设为 `true` 并核对 `dns_learn_ipchk`，再推广该校验。详见[升级方案](../network-policy.md#upgrade-from-v0-9-0)。
 - **从 `v0.8.0` 及更早版本升级到 `v0.9.0`**：计算节点工作负载已由旧 DaemonSet 改为每节点 StatefulSet，无法保留旧节点存量沙箱，请先阅读[从旧 DaemonSet 迁移（v0.8.0 → v0.9.0）](#从旧-daemonset-迁移)。
 - 若本次跨版本升级涉及数据库表结构变更（尤其是从 `v0.8.0` 及更早版本升级且使用 PostgreSQL），请先阅读文末[数据库与版本迁移注意事项](#数据库与版本迁移注意事项)。
 - 建议每次升级只修改 `runtime-values.yaml` 中需要变更的镜像 `tag`，各镜像对应哪条工作负载见[工作负载分工与重建边界](#工作负载分工与重建边界)。
 - 本版本默认开启 Cubestor。原本关闭的集群若要保持关闭，升级时设置 `cubeCubestor.enabled: false`。
 - 本版本默认将控制面业务日志输出到容器标准输出（`stdout`/`stderr`）。若需保持原有文件日志行为，升级时设置 `controlPlane.logs.console.enabled=false`，详见文末[数据库与版本迁移注意事项](#数据库与版本迁移注意事项)。
+- 本版本新建沙箱默认启用 `restartPolicy: OnFailure`，并默认关闭隐式 `envd` 存活探针。如需保持原有行为，可在 `CubeMaster/conf.yaml` 设置 `cubelet_conf.default_restart_policy: Never`，或在 `Cubelet/dynamicconf/conf.yaml` 设置 `common.default_liveness_probe.enabled: true`。
 :::
 
 **从使用旧生命周期服务的版本升级时，不能直接滚动更新。** 先暂停生命周期写入和入口唤醒，排空旧服务已受理的操作，并暂停可能重建旧服务的自动化。再以前台级联方式删除旧 Deployment，等其 ReplicaSet 和 Pod 全部消失。仅将 Deployment 缩容到零不够。
@@ -76,12 +77,12 @@ kubectl label nodes <worker-03> <worker-04> cube.tencent.com/upgrade-group=blue 
 ```yaml
 images:
   cubelet:
-    tag: v0.9.0
+    tag: v0.9.1
   # 需要一起升级控制面或工具链时再补上对应键，例如：
   # master:
-  #   tag: v0.9.0
+  #   tag: v0.9.1
   # cubeShim:
-  #   tag: v0.9.0
+  #   tag: v0.9.1
 ```
 
 基础 `runtime-values.yaml` 不保存批次筛选条件。把当次范围放到单独的文件，例如 `rollout-green.yaml`：

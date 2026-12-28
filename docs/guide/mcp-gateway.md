@@ -1,9 +1,5 @@
 # MCP in Sandboxes
 
-::: warning Preview
-MCP support is in preview. The `mcp` option and the example gateway may change.
-:::
-
 [MCP](https://modelcontextprotocol.io/) (Model Context Protocol) is how AI agents discover and call tools such as web search, file access, or a paper index. Each tool is provided by an **MCP server**, usually a small program that talks over stdio.
 
 The E2B-compatible `mcp` option lets you ask for a set of MCP servers when you create a sandbox. The servers run **inside** the sandbox, isolated from your own machine. You get back one URL and one token, and your agent connects to that URL to see and call the tools of every server you asked for:

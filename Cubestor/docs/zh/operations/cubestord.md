@@ -45,7 +45,7 @@ cubestord --config /etc/cubestor/cubestord.conf --daemon
 ```
 --frontend nbd|nvme|ublk
 --listen ADDR:PORT
---io-queues N          nvme 和 ublk
+--io-queues N          nbd、nvme 和 ublk（默认 4，1..=128；ublk 作为默认 nr_hw_queues，nbd/nvme 通过共享配置文件供 cubestorcli attach 作为默认值而非服务端硬上限；运行时上限为 min(在线 CPU 数, threads)）
 --queue-depth N        仅 ublk（1..=1024，默认 16）
 ```
 
@@ -63,6 +63,8 @@ cubestord --config /etc/cubestor/cubestord.conf --daemon
 --local-cache-policy writeback|writebehind|writearound
 --local-cache-writebehind-threads-max N     （1..=64，默认 4）
 --local-cache-writebehind-threshold SIZE    （4K 到 8M，须为 4K 的倍数，默认 4M）
+--local-cache-writebehind-max-age-ms MS     （1..=3600000，默认 1000）
+--local-cache-writebehind-max-dirty SIZE    （8M 到 64G，须为 4K 的倍数，默认 256M）
 --local-block-remap[=BOOL]
 --reclaim 0|1|2 --reclaim-low MB --reclaim-high MB --reclaim-interval SEC
 ```

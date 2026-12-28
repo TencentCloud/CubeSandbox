@@ -19,7 +19,7 @@
 
 ## 参数单位与约束规则
 
-> **单位注意**：REST API、CLI、Go SDK 中的 `cpu` / `maxCpu`，Python SDK 中的 `cpu_count` / `max_cpu_count`，以及 Node.js SDK 中的 `cpuCount` / `maxCpuCount`，单位均为**毫核（millicores）**而非 vCPU 核数——例如 **2 核传 `2000`**、**4 核传 `4000`**、**8 核传 `8000`**。内存参数单位为 **MiB**。`rootfsSize` 使用与 `writableLayerSize` 相同的 **Kubernetes 容量字符串**（例如 `"2560Mi"`、`"4Gi"`、`"20Gi"`）。
+> **单位注意**：REST API、CLI、Go SDK 中的 `cpu` / `maxCpu`，Python SDK 中的 `cpu_count` / `max_cpu_count`，以及 Node.js SDK 中的 `cpuCount` / `maxCpuCount`，单位均为**毫核（millicores）**而非 vCPU 核数——例如 **2 核传 `2000`**、**4 核传 `4000`**、**8 核传 `8000`**。为兼容官方 E2B SDK，`POST /sandboxes` 与 `POST /v2/sandboxes` 同时也支持传入 `cpuCount`（**整核 vCPU**，按 `cpuCount * 1000` 换算为毫核）与 `memoryMB`（**MiB**）；同时传入冲突的 `cpu`/`cpuCount` 或 `memory`/`memoryMB` 会返回 `400`。内存参数单位为 **MiB**。`rootfsSize` 使用与 `writableLayerSize` 相同的 **Kubernetes 容量字符串**（例如 `"2560Mi"`、`"4Gi"`、`"20Gi"`）。
 
 ### CPU 与内存
 
@@ -59,8 +59,8 @@
 | 模板最大 CPU | `maxCpu` | `--max-cpu` | `max_cpu_count` | `maxCpuCount` | `MaxCPU` | 毫核（`1000` 整数倍） |
 | 模板最大内存 | `maxMemory` | `--max-memory` | `max_memory_mb` | `maxMemoryMb` | `MaxMemory` | MiB（相对基础增量需为 `128` 整数倍） |
 | 模板基础 rootfs | `writableLayerSize` | `--writable-layer-size` | `writable_layer_size` | `writableLayerSize` | `WritableLayerSize` | Kubernetes 容量字符串（如 `"2Gi"`） |
-| 沙箱扩容 CPU | `cpu` | — | `cpu_count` | `cpuCount` | `CPU` | 毫核（`1000` 整数倍） |
-| 沙箱扩容内存 | `memory` | — | `memory_mb` | `memoryMb` | `Memory` | MiB（相对基础增量需为 `128` 整数倍） |
+| 沙箱扩容 CPU | `cpu`（E2B 兼容别名 `cpuCount`） | — | `cpu_count` | `cpuCount` | `CPU` | 毫核（`1000` 整数倍）；REST `cpuCount` 为整核 vCPU |
+| 沙箱扩容内存 | `memory`（E2B 兼容别名 `memoryMB`） | — | `memory_mb` | `memoryMb` | `Memory` | MiB（相对基础增量需为 `128` 整数倍） |
 | 沙箱扩容 rootfs | `rootfsSize` | — | `rootfs_size` | `rootfsSize` | `RootfsSize` | Kubernetes 容量字符串（`512Mi` 步进，最大 `1Pi`） |
 
 ## 第一步：制作声明最大 CPU 与内存的模板

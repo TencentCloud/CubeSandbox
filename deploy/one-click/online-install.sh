@@ -76,6 +76,42 @@ check_bpf_fs_preflight() {
   fi
 }
 
+check_selinux_preflight() {
+  local skip="${ONE_CLICK_SKIP_SELINUX_CHECK:-0}"
+  case "${skip}" in
+    0|1) ;;
+    *)
+      echo "[online-install] ERROR: ONE_CLICK_SKIP_SELINUX_CHECK must be 0 or 1 (got: '${skip}')." >&2
+      exit 2
+      ;;
+  esac
+  if [[ "${skip}" == "1" ]]; then
+    echo "[online-install] ONE_CLICK_SKIP_SELINUX_CHECK=1 — skipping host SELinux preflight check." >&2
+    return 0
+  fi
+
+  local selinux_path="${ONE_CLICK_SELINUX_ENFORCE_PATH:-/sys/fs/selinux/enforce}"
+  local enforcing=0 enforce=""
+
+  if [[ -r "${selinux_path}" ]]; then
+    read -r enforce < "${selinux_path}" 2>/dev/null || true
+    [[ "${enforce}" == "1" ]] && enforcing=1
+  elif [[ -z "${ONE_CLICK_SELINUX_ENFORCE_PATH:-}" ]] && command -v getenforce >/dev/null 2>&1; then
+    [[ "$(getenforce 2>/dev/null || true)" == "Enforcing" ]] && enforcing=1
+  fi
+
+  if [[ "${enforcing}" == "1" ]]; then
+    echo "[online-install] WARNING: SELinux is in enforcing mode and may block CubeSandbox container bind-mounts or services." >&2
+    echo "[online-install] ERROR: Host SELinux preflight check failed (SELinux is enforcing)." >&2
+    echo "[online-install] Switch SELinux to permissive mode before deploying:" >&2
+    echo "[online-install]   sudo setenforce 0" >&2
+    echo "[online-install]   sudo sed -i 's/^SELINUX=enforcing/SELINUX=permissive/' /etc/selinux/config" >&2
+    echo "[online-install] Or set ONE_CLICK_SKIP_SELINUX_CHECK=1 to skip this check:" >&2
+    echo "[online-install]   curl .../online-install.sh | sudo env ONE_CLICK_SKIP_SELINUX_CHECK=1 bash" >&2
+    exit 3
+  fi
+}
+
 check_early_preflight() {
   if [[ "${SKIP_PRECHECK:-0}" == "1" ]]; then
     echo "[online-install] Skipping pre-download preflight checks." >&2
@@ -192,6 +228,9 @@ EOF
       echo "[online-install] PVM host detected (kvm_pvm loaded) and CUBE_PVM_ENABLE=1 -- proceeding with PVM guest kernel." >&2
     fi
   fi
+
+  # 5b. Host SELinux check (mirrors check_selinux_preflight in install.sh)
+  check_selinux_preflight
 
   # 6. Memory check (>= 8GB or configurable threshold)
   local mem_total_kb
@@ -354,83 +393,195 @@ http_get() {
 }
 
 # ---------------------------------------------------------------------------
+# Host architecture and release asset selection
+# ---------------------------------------------------------------------------
+normalize_host_arch() {
+  local machine="$1"
+  case "${machine}" in
+    x86_64|amd64) printf 'amd64\n' ;;
+    aarch64|arm64) printf 'arm64\n' ;;
+    *) return 1 ;;
+  esac
+}
+
+detect_host_arch() {
+  local machine
+  machine="$(uname -m 2>/dev/null || true)"
+  normalize_host_arch "${machine}"
+}
+
+# Select from the CN mirror metadata. The per-architecture "urls" map is
+# authoritative when present; the legacy top-level "url" is AMD64-only.
+select_mirror_url() {
+  local release_json="$1" arch="$2"
+  python3 - "${release_json}" "${arch}" <<'PY'
+import json
+import sys
+
+try:
+    data = json.loads(sys.argv[1])
+except ValueError:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+
+arch = sys.argv[2]
+if "urls" in data:
+    urls = data["urls"]
+    if not isinstance(urls, dict):
+        sys.exit(1)
+    url = urls.get(arch, "")
+else:
+    url = data.get("url", "") if arch == "amd64" else ""
+
+if not isinstance(url, str) or not url:
+    sys.exit(1)
+print(url)
+PY
+}
+
+# Select a GitHub release asset for the requested architecture. Unsuffixed
+# assets are a legacy AMD64 format and must never match a different architecture.
+select_github_asset_url() {
+  local release_json="$1" arch="$2"
+  python3 - "${release_json}" "${arch}" <<'PY'
+import json
+import re
+import sys
+
+try:
+    data = json.loads(sys.argv[1])
+except ValueError:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+assets = data.get("assets", [])
+if not isinstance(assets, list):
+    sys.exit(1)
+
+arch = sys.argv[2]
+arch_pattern = re.compile(
+    r'^cube-sandbox-one-click-(?:[0-9a-f]+|v[0-9A-Za-z][0-9A-Za-z._-]*)-'
+    + re.escape(arch)
+    + r'\.tar\.gz$'
+)
+legacy_pattern = re.compile(
+    r'^cube-sandbox-one-click-(?:[0-9a-f]+|v[0-9]+(?:\.[0-9]+)+(?:-rc[0-9]+)?)\.tar\.gz$'
+)
+
+
+def asset_url(asset):
+    if not isinstance(asset, dict):
+        return None
+    name = asset.get("name", "")
+    url = asset.get("browser_download_url", "")
+    if not isinstance(name, str) or not isinstance(url, str) or not url:
+        return None
+    return name, url
+
+
+for asset in assets:
+    entry = asset_url(asset)
+    if entry and arch_pattern.match(entry[0]):
+        print(entry[1])
+        sys.exit(0)
+
+if arch == "amd64":
+    for asset in assets:
+        entry = asset_url(asset)
+        if not entry:
+            continue
+        name, url = entry
+        if legacy_pattern.match(name):
+            print(url)
+            sys.exit(0)
+
+sys.exit(1)
+PY
+}
+
+# ---------------------------------------------------------------------------
 # Auto-detect download URL if --url / CUBE_SANDBOX_DOWNLOAD_URL was not given.
 #
 # Discovery order:
 #   1. MIRROR=cn   -> https://download.cubesandbox.com/release/latest.json
-#                     (JSON body: {"url": "https://.../cube-sandbox-one-click-<version-or-sha>.tar.gz"})
+#                     (JSON body: {"urls": {"amd64": "...", "arm64": "..."}})
 #   2. default     -> GitHub API latest release asset
 # ---------------------------------------------------------------------------
-if [[ -z "${DOWNLOAD_URL}" ]]; then
+resolve_download_url() {
+  local host_arch host_machine latest_json release_json
+
+  if [[ -n "${DOWNLOAD_URL}" ]]; then
+    return 0
+  fi
+
+  if ! host_arch="$(detect_host_arch)"; then
+    host_machine="$(uname -m 2>/dev/null || true)"
+    echo "[online-install] ERROR: unsupported host architecture '${host_machine:-unknown}'." >&2
+    echo "[online-install] Supported architectures: amd64 (x86_64), arm64 (aarch64)." >&2
+    echo "[online-install] You can specify a package URL manually with --url=<url>." >&2
+    exit 3
+  fi
+  echo "[online-install] detected host architecture: ${host_arch}" >&2
+
   if [[ "${MIRROR}" == "cn" ]]; then
     echo "[online-install] MIRROR=cn, fetching latest release info from ${CN_MIRROR_LATEST_URL}..." >&2
 
-    LATEST_JSON="$(http_get "${CN_MIRROR_LATEST_URL}")" || {
+    latest_json="$(http_get "${CN_MIRROR_LATEST_URL}")" || {
       echo "[online-install] ERROR: failed to fetch ${CN_MIRROR_LATEST_URL}." >&2
       echo "[online-install] You can specify the URL manually:" >&2
       echo "[online-install]   online-install.sh --url=<download-url> [install.sh options...]" >&2
       exit 1
     }
 
-    DOWNLOAD_URL="$(python3 - "${LATEST_JSON}" <<'PY'
-import json, sys
-
-data = json.loads(sys.argv[1])
-url = data.get("url", "")
-if not url:
-    sys.exit(1)
-print(url)
-PY
-    )" || {
-      echo "[online-install] ERROR: could not parse 'url' from ${CN_MIRROR_LATEST_URL}." >&2
+    if ! DOWNLOAD_URL="$(select_mirror_url "${latest_json}" "${host_arch}")"; then
+      echo "[online-install] ERROR: could not select a package for host architecture '${host_arch}' from ${CN_MIRROR_LATEST_URL}." >&2
+      echo "[online-install] The response was malformed or does not contain a download URL for '${host_arch}'." >&2
       echo "[online-install] You can specify the URL manually:" >&2
       echo "[online-install]   online-install.sh --url=<download-url> [install.sh options...]" >&2
       exit 1
-    }
+    fi
 
-    echo "[online-install] CN mirror latest asset: ${DOWNLOAD_URL}" >&2
+    echo "[online-install] CN mirror ${host_arch} asset: ${DOWNLOAD_URL}" >&2
   else
     echo "[online-install] no --url provided, fetching latest release from github.com/${GITHUB_REPO}..." >&2
 
-    RELEASE_JSON="$(http_get "${GITHUB_API_BASE}/releases/latest")"
+    release_json="$(http_get "${GITHUB_API_BASE}/releases/latest")"
 
-    # Extract the first browser_download_url that matches our tarball pattern.
-    # We use Python (already required by the build scripts) for reliable JSON
+    # Use Python (already required by the build scripts) for reliable JSON
     # parsing without needing jq.
-    DOWNLOAD_URL="$(python3 - "${RELEASE_JSON}" <<'PY'
-import json, sys, re
-
-data = json.loads(sys.argv[1])
-pattern = re.compile(r'^cube-sandbox-one-click-(?:[0-9a-f]+|v[0-9A-Za-z][0-9A-Za-z._-]*)\.tar\.gz$')
-for asset in data.get("assets", []):
-    if pattern.match(asset.get("name", "")):
-        print(asset["browser_download_url"])
-        sys.exit(0)
-sys.exit(1)
-PY
-    )" || {
-      echo "[online-install] ERROR: could not find a cube-sandbox-one-click-<version-or-sha>.tar.gz asset in the latest release." >&2
+    if ! DOWNLOAD_URL="$(select_github_asset_url "${release_json}" "${host_arch}")"; then
+      echo "[online-install] ERROR: could not find a cube-sandbox-one-click-<version-or-sha>-${host_arch}.tar.gz asset in the latest release." >&2
       echo "[online-install] You can specify the URL manually:" >&2
       echo "[online-install]   online-install.sh --url=<download-url> [install.sh options...]" >&2
       exit 1
-    }
+    fi
 
-    echo "[online-install] latest release asset: ${DOWNLOAD_URL}" >&2
+    echo "[online-install] latest release ${host_arch} asset: ${DOWNLOAD_URL}" >&2
   fi
-fi
+}
+
+resolve_download_url
 
 # ---------------------------------------------------------------------------
 # Derive the expected directory name from the tarball filename.
-# The tarball produced by build-release-bundle.sh is always named
-#   cube-sandbox-one-click-<version-or-sha>.tar.gz
-# and extracts to a single top-level directory with the same stem.
+# The tarball produced by build-release-bundle.sh is named
+#   cube-sandbox-one-click-<version-or-sha>-<arch>.tar.gz
+# (older AMD64 bundles omit -<arch>) and extracts to a single top-level
+# directory with the same stem.
 # ---------------------------------------------------------------------------
-TARBALL_FILENAME="${DOWNLOAD_URL##*/}"   # basename of URL
+tarball_filename_from_url() {
+  local url="$1"
+  url="${url%%[?#]*}"
+  printf '%s\n' "${url##*/}"
+}
+
+TARBALL_FILENAME="$(tarball_filename_from_url "${DOWNLOAD_URL}")"
 BUNDLE_DIRNAME="${TARBALL_FILENAME%.tar.gz}"
 
 if [[ "${BUNDLE_DIRNAME}" != cube-sandbox-one-click-* ]]; then
   echo "[online-install] ERROR: unexpected tarball filename '${TARBALL_FILENAME}'." >&2
-  echo "[online-install] Expected: cube-sandbox-one-click-<version-or-sha>.tar.gz" >&2
+  echo "[online-install] Expected: cube-sandbox-one-click-<version-or-sha>[-<arch>].tar.gz" >&2
   exit 1
 fi
 

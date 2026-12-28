@@ -6,7 +6,7 @@
   <a href="https://github.com/TencentCloud/CubeSandbox"><img src="https://img.shields.io/badge/CubeSandbox-GitHub-blue" alt="CubeSandbox" /></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-green" alt="Apache 2.0" /></a>
   <img src="https://img.shields.io/badge/Python-3.9%2B-blue" alt="Python 3.9+" />
-  <img src="https://img.shields.io/badge/version-0.9.0-orange" alt="v0.9.0" />
+  <img src="https://img.shields.io/badge/version-0.9.1-orange" alt="v0.9.1" />
 </p>
 
 ---
@@ -240,6 +240,10 @@ with Sandbox.create() as sb:
             print(event.name, event.type)  # 如 "a.txt" "EVENT_TYPE_CREATE"
 ```
 
+上传遇到 I/O 或传输错误时，`write_files()` 会停止并抛出 `PartialWriteError`。
+其 `written` 属性只统计服务端已确认写入成功的文件。若响应丢失，服务端
+可能已经保存了当前文件，重试前请先检查该文件。
+
 如果监听消息被截断或格式错误，迭代会抛出 `OSError`。网络读取失败时，
 调用方会收到原始异常，例如 `httpx.ReadError`。建议像上例一样使用上下文
 管理器（或手动调用 `close()`），在提前停止迭代时释放响应连接。
@@ -396,6 +400,11 @@ with Sandbox.create(config=cfg) as sb:
 | `.logs.stderr` | `list[str]` | 全部 stderr 行 |
 | `.error` | `ExecutionError \| None` | 执行失败的异常信息 |
 | `.results` | `list[Result]` | 全部结果事件 |
+
+`Execution.to_json()` 返回 JSON 字符串。`Result.extra` 中的额外 MIME 格式
+（如 `application/vnd.plotly.v1+json`）与内置格式位于每个结果对象的同一层，
+不会放在嵌套的 `extra` 键下。键名冲突时，非 `None` 的内置值优先。
+`text` 始终取 `Result.text` 的值，即使它是 `None`（JSON 中的 `null`）。
 
 ## 示例
 

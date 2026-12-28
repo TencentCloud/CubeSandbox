@@ -45,7 +45,8 @@ patch_cubelet_cubestor() {
     "${cubestor_conf}" \
     "${CUBE_CUBESTOR_COMMAND_TIMEOUT_MS:-}" \
     "${CUBE_CUBESTOR_SYNC_TIMEOUT_MS:-}" \
-    "${CUBE_CUBESTOR_VERIFY_CRC:-false}"
+    "${CUBE_CUBESTOR_VERIFY_CRC:-false}" \
+    "${CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL:-}"
 }
 
 if [[ "${action}" == "unmount" ]]; then

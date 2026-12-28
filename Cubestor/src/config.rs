@@ -34,9 +34,11 @@ use crate::core::{Backend, Error, Frontend, Result};
 use crate::frontend::nbd::{NbdConfig as NbdListenConfig, NbdServer, DEFAULT_CONN_BATCH};
 use crate::frontend::nvme::{NvmeConfig as NvmeListenConfig, NvmeServer};
 use crate::frontend::ublk::{
-    UblkConfig as UblkListenConfig, UblkServer, BIND_DIR as UBLK_BIND_DIR, DEFAULT_UBLK_IO_QUEUES,
-    DEFAULT_UBLK_LISTEN, DEFAULT_UBLK_QUEUE_DEPTH,
+    UblkConfig as UblkListenConfig, UblkServer, BIND_DIR as UBLK_BIND_DIR, DEFAULT_UBLK_LISTEN,
+    DEFAULT_UBLK_QUEUE_DEPTH,
 };
+use crate::frontend::{DEFAULT_FRONTEND_IO_QUEUES, MAX_FRONTEND_IO_QUEUES};
+use crate::io_util::{ACCEPT_QUEUE_CAPACITY, MAX_ACCEPT_QUEUE_CAPACITY};
 use crate::ratelimit::RateSpec;
 
 const DEFAULT_SHARED_FALLBACK_LOW_MB: u64 = 2 * 1024;
@@ -46,6 +48,9 @@ const DEFAULT_SHARED_FALLBACK_HIGH_MB: u64 = 4 * 1024;
 pub struct CommonConfig {
     pub threads: Option<usize>,
     pub conn_batch: usize,
+    /// Bounded pending-connection queue depth for control/frontend accept loops
+    /// and matching socket `listen(2)` backlog (default 512).
+    pub accept_queue: usize,
     pub readonly: bool,
     pub pidfile: Option<PathBuf>,
     pub log_level: Option<String>,
@@ -72,15 +77,43 @@ impl CommonConfig {
     }
 }
 
+pub const MIN_FRONTEND_MAX_IO_SIZE: u32 = 64 * 1024;
+pub const MAX_FRONTEND_MAX_IO_SIZE: u32 = 1024 * 1024;
+
+/// Validate a frontend-neutral `max-io-size` setting shared across NBD, NVMe,
+/// and ublk. Must be a power of two in `64 KiB..=1 MiB` (which guarantees
+/// compatibility with both 4 KiB and 64 KiB Linux host page sizes, exact NVMe
+/// MDTS power-of-two encoding, ublk `max_io_buf_bytes` alignment, and fitting
+/// within the overlay backend's single-batch page cap).
+pub fn validate_frontend_max_io_size(bytes: u32) -> std::result::Result<u32, String> {
+    if !(MIN_FRONTEND_MAX_IO_SIZE..=MAX_FRONTEND_MAX_IO_SIZE).contains(&bytes)
+        || !bytes.is_power_of_two()
+    {
+        return Err(format!(
+            "max-io-size must be a power of two between 64K and 1M (got {bytes})"
+        ));
+    }
+    Ok(bytes)
+}
+
 #[derive(Clone, Debug)]
 pub struct NbdConfig {
     pub listen: SocketAddr,
+    /// Default per-volume connection count for `cubestorcli attach` when
+    /// `--io-queues` is omitted. Not enforced by `cubestord` because NBD
+    /// connection count is client-driven.
+    pub io_queues: u16,
+    pub max_io_size: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
 pub struct NvmeConfig {
     pub listen: String,
+    /// Default per-volume queue count for `cubestorcli attach` when
+    /// `--io-queues` is omitted. The NVMe target enforces the runtime cap
+    /// `min(online CPUs, threads)` rather than using this value as a ceiling.
     pub io_queues: u16,
+    pub max_io_size: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -88,6 +121,7 @@ pub struct UblkConfig {
     pub listen: SocketAddr,
     pub io_queues: u16,
     pub queue_depth: u16,
+    pub max_io_size: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -177,6 +211,7 @@ struct Sections {
 const COMMON_KEYS: &[&str] = &[
     "threads",
     "conn-batch",
+    "accept-queue",
     "readonly",
     "pidfile",
     "log-level",
@@ -195,6 +230,7 @@ const FRONTEND_KEYS: &[&str] = &[
     "listen",
     "io-queues",
     "queue-depth",
+    "max-io-size",
     "vol-read-iops",
     "vol-read-bandwidth",
     "vol-write-iops",
@@ -217,6 +253,8 @@ const OVERLAY_KEYS: &[&str] = &[
     "local-cache-policy",
     "local-cache-writebehind-threads-max",
     "local-cache-writebehind-threshold",
+    "local-cache-writebehind-max-age-ms",
+    "local-cache-writebehind-max-dirty",
     "local-block-remap",
     "reclaim",
     "reclaim-low",
@@ -239,6 +277,8 @@ const FILE_KEYS: &[&str] = &[
     "local-cache-policy",
     "local-cache-writebehind-threads-max",
     "local-cache-writebehind-threshold",
+    "local-cache-writebehind-max-age-ms",
+    "local-cache-writebehind-max-dirty",
     "local-read-iops",
     "local-read-bandwidth",
     "local-write-iops",
@@ -534,6 +574,10 @@ fn apply_flag(
             let v = take_val(args, i, inline, "--conn-batch")?;
             insert(sections, "common", "conn-batch".into(), v, "command line")?;
         }
+        "accept-queue" => {
+            let v = take_val(args, i, inline, "--accept-queue")?;
+            insert(sections, "common", "accept-queue".into(), v, "command line")?;
+        }
         "-P" | "pidfile" => {
             let v = take_val(args, i, inline, "--pidfile")?;
             insert(sections, "common", "pidfile".into(), v, "command line")?;
@@ -583,6 +627,16 @@ fn apply_flag(
                 "command line",
             )?;
         }
+        "max-io-size" => {
+            let v = take_val(args, i, inline, "--max-io-size")?;
+            insert(
+                sections,
+                "frontend",
+                "max-io-size".into(),
+                v,
+                "command line",
+            )?;
+        }
         "frontend" => {
             let v = take_val(args, i, inline, "--frontend")?;
             insert(sections, "frontend", "type".into(), v, "command line")?;
@@ -618,7 +672,9 @@ fn apply_flag(
         }
         "local-cache-policy"
         | "local-cache-writebehind-threads-max"
-        | "local-cache-writebehind-threshold" => {
+        | "local-cache-writebehind-threshold"
+        | "local-cache-writebehind-max-age-ms"
+        | "local-cache-writebehind-max-dirty" => {
             let v = take_val(args, i, inline, &format!("--{name}"))?;
             insert(sections, "backend", name, v, "command line")?;
         }
@@ -706,6 +762,20 @@ fn assemble(
         }
         None => DEFAULT_CONN_BATCH,
     };
+    let accept_queue = match sections.common.get("accept-queue") {
+        Some(v) => {
+            let n: usize = v
+                .parse()
+                .map_err(|_| format!("invalid accept-queue '{v}'"))?;
+            if !(1..=MAX_ACCEPT_QUEUE_CAPACITY).contains(&n) {
+                return Err(format!(
+                    "accept-queue must be in 1..={MAX_ACCEPT_QUEUE_CAPACITY}"
+                ));
+            }
+            n
+        }
+        None => ACCEPT_QUEUE_CAPACITY,
+    };
     let readonly = match sections.common.get("readonly") {
         Some(v) => parse_bool(v)?,
         None => false,
@@ -770,18 +840,35 @@ fn assemble(
     }
 
     let volume_ratelimit = parse_rw_limit(&sections.frontend, "vol")?;
+    let max_io_size = match sections.frontend.get("max-io-size") {
+        Some(v) => {
+            let bytes = parse_size_key("max-io-size", v)?;
+            let bytes = u32::try_from(bytes)
+                .map_err(|_| format!("max-io-size '{v}' exceeds 1M maximum"))?;
+            Some(validate_frontend_max_io_size(bytes)?)
+        }
+        None => None,
+    };
     let frontend_type = sections
         .frontend
         .get("type")
         .map(|s| s.as_str())
         .unwrap_or("nvme");
+    let parse_io_queues = |raw: Option<&String>| -> std::result::Result<u16, String> {
+        match raw {
+            Some(v) => {
+                let n: u16 = v.parse().map_err(|_| format!("invalid io-queues '{v}'"))?;
+                if !(1..=MAX_FRONTEND_IO_QUEUES).contains(&n) {
+                    return Err(format!("io-queues must be in 1..={MAX_FRONTEND_IO_QUEUES}"));
+                }
+                Ok(n)
+            }
+            None => Ok(DEFAULT_FRONTEND_IO_QUEUES),
+        }
+    };
     let frontend = match frontend_type {
         "nbd" => {
-            reject_frontend_keys(
-                &sections.frontend,
-                &["io-queues", "queue-depth", "socket"],
-                "nbd",
-            )?;
+            reject_frontend_keys(&sections.frontend, &["queue-depth", "socket"], "nbd")?;
             let listen = match sections.frontend.get("listen") {
                 Some(v) => parse_tcp_loopback(v)?,
                 None => parse_tcp_loopback(DEFAULT_NBD_LISTEN)?,
@@ -789,7 +876,12 @@ fn assemble(
             if !listen.ip().is_loopback() {
                 return Err(format!("nbd listen {listen} must be loopback"));
             }
-            FrontendConfig::Nbd(NbdConfig { listen })
+            let io_queues = parse_io_queues(sections.frontend.get("io-queues"))?;
+            FrontendConfig::Nbd(NbdConfig {
+                listen,
+                io_queues,
+                max_io_size,
+            })
         }
         "nvme" => {
             reject_frontend_keys(&sections.frontend, &["queue-depth", "socket"], "nvme")?;
@@ -801,17 +893,12 @@ fn assemble(
                 return Err(format!("nvme listen {listen_addr} must be loopback"));
             }
             let listen = listen_addr.to_string();
-            let io_queues = match sections.frontend.get("io-queues") {
-                Some(v) => {
-                    let n: u16 = v.parse().map_err(|_| format!("invalid io-queues '{v}'"))?;
-                    if n < 1 {
-                        return Err("io-queues must be >= 1".into());
-                    }
-                    n
-                }
-                None => 4,
-            };
-            FrontendConfig::Nvme(NvmeConfig { listen, io_queues })
+            let io_queues = parse_io_queues(sections.frontend.get("io-queues"))?;
+            FrontendConfig::Nvme(NvmeConfig {
+                listen,
+                io_queues,
+                max_io_size,
+            })
         }
         "ublk" => {
             reject_frontend_keys(&sections.frontend, &["socket"], "ublk")?;
@@ -822,16 +909,7 @@ fn assemble(
             if !listen.ip().is_loopback() {
                 return Err(format!("ublk listen {listen} must be loopback"));
             }
-            let io_queues = match sections.frontend.get("io-queues") {
-                Some(v) => {
-                    let n: u16 = v.parse().map_err(|_| format!("invalid io-queues '{v}'"))?;
-                    if n < 1 {
-                        return Err("io-queues must be >= 1".into());
-                    }
-                    n
-                }
-                None => DEFAULT_UBLK_IO_QUEUES,
-            };
+            let io_queues = parse_io_queues(sections.frontend.get("io-queues"))?;
             let queue_depth = match sections.frontend.get("queue-depth") {
                 Some(v) => {
                     let n: u16 = v
@@ -848,6 +926,7 @@ fn assemble(
                 listen,
                 io_queues,
                 queue_depth,
+                max_io_size,
             })
         }
         other => return Err(format!("unknown frontend '{other}'")),
@@ -1021,6 +1100,7 @@ fn assemble(
             common: CommonConfig {
                 threads,
                 conn_batch,
+                accept_queue,
                 readonly,
                 pidfile,
                 log_level,
@@ -1151,9 +1231,17 @@ fn parse_local_cache(
         Some(value) => parse_size_key("local-cache-writebehind-threshold", value)?,
         None => defaults.threshold_bytes,
     };
+    let max_age_ms = match map.get("local-cache-writebehind-max-age-ms") {
+        Some(value) => parse_u64_key("local-cache-writebehind-max-age-ms", value)?,
+        None => defaults.max_age_ms,
+    };
+    let max_dirty_bytes = match map.get("local-cache-writebehind-max-dirty") {
+        Some(value) => parse_size_key("local-cache-writebehind-max-dirty", value)?,
+        None => defaults.max_dirty_bytes,
+    };
     Ok((
         policy,
-        WriteBehindConfig::new(max_threads, threshold_bytes)?,
+        WriteBehindConfig::with_limits(max_threads, threshold_bytes, max_age_ms, max_dirty_bytes)?,
     ))
 }
 
@@ -1277,14 +1365,16 @@ pub fn start_frontend(
 ) -> Result<Box<dyn Frontend>> {
     match cfg {
         FrontendConfig::Nbd(nbd) => {
-            let server = NbdServer::start(
+            let server = NbdServer::start_with_accept_queue(
                 NbdListenConfig {
                     listen: nbd.listen,
                     threads: common.threads,
                     conn_batch: common.conn_batch,
                     readonly: common.readonly,
+                    max_io_size: nbd.max_io_size,
                 },
                 backend,
+                common.accept_queue,
             )?;
             Ok(Box::new(server))
         }
@@ -1293,15 +1383,17 @@ pub fn start_frontend(
                 .listen
                 .parse()
                 .map_err(|_| Error::einval(format!("invalid nvme listen '{}'", nvme.listen)))?;
-            let server = NvmeServer::start(
+            let server = NvmeServer::start_with_accept_queue(
                 NvmeListenConfig {
                     listen,
                     threads: common.threads,
                     conn_batch: common.conn_batch,
                     readonly: common.readonly,
                     io_queues: nvme.io_queues,
+                    max_io_size: nvme.max_io_size,
                 },
                 backend,
+                common.accept_queue,
             )?;
             Ok(Box::new(server))
         }
@@ -1311,18 +1403,20 @@ pub fn start_frontend(
                 .as_ref()
                 .map(|addr| addr.to_string_lossy())
                 .unwrap_or_default();
-            let server = UblkServer::start(
+            let server = UblkServer::start_with_accept_queue(
                 UblkListenConfig {
                     listen: ublk.listen,
                     threads: common.threads,
                     readonly: common.readonly,
                     io_queues: ublk.io_queues,
                     queue_depth: ublk.queue_depth,
+                    max_io_size: ublk.max_io_size,
                     bind_dir: PathBuf::from(UBLK_BIND_DIR),
                     bindings_dir: PathBuf::from(crate::bindings::BINDINGS_DIR),
                     control_endpoint,
                 },
                 backend,
+                common.accept_queue,
             )?;
             Ok(Box::new(server))
         }
@@ -1644,6 +1738,7 @@ mod tests {
                 ..
             } => {
                 assert!(cache_shared);
+                assert_eq!(cache_shared_max_io_bytes, 0);
                 assert_eq!(cache_shared_max_io_bytes, DEFAULT_SHARED_CACHE_MAX_IO_BYTES);
                 assert_eq!(shared_meta_cache_bytes, DEFAULT_SHARED_META_CACHE_BYTES);
             }
@@ -1960,9 +2055,23 @@ mod tests {
         match cfg.frontend {
             super::FrontendConfig::Nbd(nbd) => {
                 assert_eq!(nbd.listen.to_string(), "127.0.0.1:10809");
+                assert_eq!(nbd.io_queues, 4);
             }
             other => panic!("expected nbd frontend, got {other:?}"),
         }
+        let mut custom = args.clone();
+        custom.extend(["--io-queues".into(), "6".into()]);
+        let (cfg, _) = super::load(&custom).unwrap();
+        match cfg.frontend {
+            super::FrontendConfig::Nbd(nbd) => assert_eq!(nbd.io_queues, 6),
+            other => panic!("expected nbd frontend, got {other:?}"),
+        }
+        let mut bad_zero = args.clone();
+        bad_zero.extend(["--io-queues".into(), "0".into()]);
+        assert!(super::load(&bad_zero).is_err());
+        let mut bad_high = args;
+        bad_high.extend(["--io-queues".into(), "129".into()]);
+        assert!(super::load(&bad_high).is_err());
         assert_eq!(cfg.volume_ratelimit, RateSpec::default());
     }
 
@@ -2069,7 +2178,7 @@ sync-bandwidth = 100M
         match cfg.frontend {
             super::FrontendConfig::Ublk(ublk) => {
                 assert_eq!(ublk.listen.to_string(), "127.0.0.1:10810");
-                assert_eq!(ublk.io_queues, 8);
+                assert_eq!(ublk.io_queues, 4);
                 assert_eq!(ublk.queue_depth, 16);
             }
             other => panic!("expected ublk frontend, got {other:?}"),
@@ -2080,7 +2189,7 @@ sync-bandwidth = 100M
             "--listen".into(),
             "127.0.0.1:10820".into(),
             "--io-queues".into(),
-            "4".into(),
+            "8".into(),
             "--queue-depth".into(),
             "32".into(),
         ]);
@@ -2088,7 +2197,7 @@ sync-bandwidth = 100M
         match cfg.frontend {
             super::FrontendConfig::Ublk(ublk) => {
                 assert_eq!(ublk.listen.to_string(), "127.0.0.1:10820");
-                assert_eq!(ublk.io_queues, 4);
+                assert_eq!(ublk.io_queues, 8);
                 assert_eq!(ublk.queue_depth, 32);
             }
             other => panic!("expected ublk frontend, got {other:?}"),
@@ -2188,7 +2297,7 @@ sync-bandwidth = 100M
         assert!(err.contains("local-block-remap"), "{err}");
     }
 
-    fn local_cache_settings(args: &[String]) -> (super::LocalCachePolicy, usize, u64) {
+    fn local_cache_settings(args: &[String]) -> (super::LocalCachePolicy, usize, u64, u64, u64) {
         let (cfg, _) = super::load(args).unwrap();
         match cfg.backend {
             super::BackendConfig::Local {
@@ -2204,6 +2313,8 @@ sync-bandwidth = 100M
                 local_cache_policy,
                 writebehind.max_threads,
                 writebehind.threshold_bytes,
+                writebehind.max_age_ms,
+                writebehind.max_dirty_bytes,
             ),
         }
     }
@@ -2226,7 +2337,10 @@ sync-bandwidth = 100M
         ] {
             let mut base = vec!["cubestord".to_string()];
             base.extend(backend.into_iter().map(str::to_string));
-            assert_eq!(local_cache_settings(&base), (WriteBack, 4, 4 << 20));
+            assert_eq!(
+                local_cache_settings(&base),
+                (WriteBack, 4, 4 << 20, 1000, 256 << 20)
+            );
             for (raw, expected) in [
                 ("writeback", WriteBack),
                 ("writebehind", WriteBehind),
@@ -2238,8 +2352,13 @@ sync-bandwidth = 100M
                     raw.into(),
                     "--local-cache-writebehind-threads-max=1".into(),
                     "--local-cache-writebehind-threshold=4K".into(),
+                    "--local-cache-writebehind-max-age-ms=250".into(),
+                    "--local-cache-writebehind-max-dirty=128M".into(),
                 ]);
-                assert_eq!(local_cache_settings(&args), (expected, 1, 4096));
+                assert_eq!(
+                    local_cache_settings(&args),
+                    (expected, 1, 4096, 250, 128 << 20)
+                );
             }
         }
     }
@@ -2255,7 +2374,9 @@ sync-bandwidth = 100M
             "[backend]\ntype = local\ndir = /tmp/local\n\
              local-cache-policy = writearound\n\
              local-cache-writebehind-threads-max = 2\n\
-             local-cache-writebehind-threshold = 12K\n",
+             local-cache-writebehind-threshold = 12K\n\
+             local-cache-writebehind-max-age-ms = 500\n\
+             local-cache-writebehind-max-dirty = 96M\n",
         )
         .unwrap();
         let mut args = vec![
@@ -2263,15 +2384,25 @@ sync-bandwidth = 100M
             "--config".into(),
             path.display().to_string(),
         ];
-        assert_eq!(local_cache_settings(&args), (WriteAround, 2, 12 << 10));
+        assert_eq!(
+            local_cache_settings(&args),
+            (WriteAround, 2, 12 << 10, 500, 96 << 20)
+        );
         args.extend([
             "--local-cache-policy=writebehind".into(),
             "--local-cache-writebehind-threads-max".into(),
             "64".into(),
             "--local-cache-writebehind-threshold".into(),
             "8M".into(),
+            "--local-cache-writebehind-max-age-ms".into(),
+            "50".into(),
+            "--local-cache-writebehind-max-dirty".into(),
+            "256M".into(),
         ]);
-        assert_eq!(local_cache_settings(&args), (WriteBehind, 64, 8 << 20));
+        assert_eq!(
+            local_cache_settings(&args),
+            (WriteBehind, 64, 8 << 20, 50, 256 << 20)
+        );
         std::fs::remove_file(path).unwrap();
     }
 
@@ -2289,6 +2420,14 @@ sync-bandwidth = 100M
             (
                 "local-cache-writebehind-threshold",
                 &["0", "2K", "4097", "9M", "-4K", "bad"][..],
+            ),
+            (
+                "local-cache-writebehind-max-age-ms",
+                &["0", "3600001", "-1", "bad"][..],
+            ),
+            (
+                "local-cache-writebehind-max-dirty",
+                &["0", "4M", "8388609", "65G", "-8M", "bad"][..],
             ),
         ] {
             for value in values {
@@ -2316,5 +2455,120 @@ sync-bandwidth = 100M
         let err = super::load_with_errno(&args).unwrap_err();
         let _ = std::fs::remove_file(&path);
         assert_eq!(err.errno, libc::EINVAL, "{err}");
+    }
+
+    #[test]
+    fn frontend_max_io_size_defaults_parsing_and_validation() {
+        let max_io = |args: &[String]| match super::load(args).unwrap().0.frontend {
+            super::FrontendConfig::Nbd(c) => c.max_io_size,
+            super::FrontendConfig::Nvme(c) => c.max_io_size,
+            super::FrontendConfig::Ublk(c) => c.max_io_size,
+        };
+
+        // Omitting max-io-size yields None across all three frontends so each
+        // keeps its own protocol default.
+        for frontend in ["nvme", "nbd", "ublk"] {
+            let base = vec![
+                "cubestord".to_string(),
+                "--frontend".to_string(),
+                frontend.to_string(),
+                "--backend".to_string(),
+                "local".to_string(),
+                "--dir".to_string(),
+                "/tmp/cubestor".to_string(),
+            ];
+            assert_eq!(max_io(&base), None, "default for {frontend}");
+
+            for (raw, want) in [
+                ("64K", 64 * 1024),
+                ("128K", 128 * 1024),
+                ("256K", 256 * 1024),
+                ("512K", 512 * 1024),
+                ("1M", 1024 * 1024),
+                ("262144", 262_144),
+            ] {
+                let mut args = base.clone();
+                args.extend(["--max-io-size".to_string(), raw.to_string()]);
+                assert_eq!(max_io(&args), Some(want), "{frontend} --max-io-size {raw}");
+            }
+
+            for bad in [
+                "0", "4K", "8K", "16K", "32K", "192K", "300K", "2M", "-64K", "bogus",
+            ] {
+                let mut args = base.clone();
+                args.extend(["--max-io-size".to_string(), bad.to_string()]);
+                assert!(
+                    super::load(&args).is_err(),
+                    "{frontend} should reject --max-io-size {bad}"
+                );
+            }
+        }
+
+        // Config file + CLI override.
+        let path =
+            std::env::temp_dir().join(format!("cubestor-max-io-{}.conf", std::process::id()));
+        std::fs::write(
+            &path,
+            "[frontend]\ntype = nvme\nmax-io-size = 256K\n\n\
+             [backend]\ntype = local\ndir = /tmp/cubestor\n",
+        )
+        .unwrap();
+        let mut args = vec![
+            "cubestord".to_string(),
+            "--config".to_string(),
+            path.display().to_string(),
+        ];
+        assert_eq!(max_io(&args), Some(256 * 1024));
+        args.extend(["--max-io-size=1M".to_string()]);
+        assert_eq!(max_io(&args), Some(1024 * 1024));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn accept_queue_defaults_to_512_overrides_and_validates() {
+        let base = vec![
+            "cubestord".to_string(),
+            "--frontend".to_string(),
+            "nvme".to_string(),
+            "--backend".to_string(),
+            "local".to_string(),
+            "--dir".to_string(),
+            "/tmp/cubestor".to_string(),
+        ];
+        let (cfg, _) = super::load(&base).unwrap();
+        assert_eq!(cfg.common.accept_queue, 512);
+
+        let mut custom = base.clone();
+        custom.extend(["--accept-queue".to_string(), "1024".to_string()]);
+        let (cfg, _) = super::load(&custom).unwrap();
+        assert_eq!(cfg.common.accept_queue, 1024);
+
+        for bad in ["0", "65537", "-1", "abc"] {
+            let mut args = base.clone();
+            args.extend(["--accept-queue".to_string(), bad.to_string()]);
+            assert!(
+                super::load(&args).is_err(),
+                "expected --accept-queue {bad} to fail validation"
+            );
+        }
+
+        let path =
+            std::env::temp_dir().join(format!("cubestor-accept-queue-{}.conf", std::process::id()));
+        std::fs::write(
+            &path,
+            "[common]\naccept-queue = 256\n\n\
+             [frontend]\ntype = ublk\n\n\
+             [backend]\ntype = local\ndir = /tmp/cubestor\n",
+        )
+        .unwrap();
+        let mut args = vec![
+            "cubestord".to_string(),
+            "--config".to_string(),
+            path.display().to_string(),
+        ];
+        assert_eq!(super::load(&args).unwrap().0.common.accept_queue, 256);
+        args.push("--accept-queue=2048".to_string());
+        assert_eq!(super::load(&args).unwrap().0.common.accept_queue, 2048);
+        let _ = std::fs::remove_file(path);
     }
 }

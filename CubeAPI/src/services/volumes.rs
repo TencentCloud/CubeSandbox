@@ -21,6 +21,13 @@ fn cm_err_to_app(e: CubeMasterError) -> AppError {
     // Map CubeMaster's standard error codes to HTTP semantics:
     //   NotFound (130404) → 404, Conflict (130409) → 409,
     //   MasterParamsError (130400) → 400; everything else → 500.
+    //
+    // InvalidPathParameter carries no ret_code, so none of the arms below can
+    // match it — it always landed in the catch-all and answered 500. The same
+    // variant is already a 400 in sandboxes.rs and templates.rs.
+    if e.is_invalid_path_parameter() {
+        return AppError::BadRequest(e.to_string());
+    }
     match &e {
         CubeMasterError::Api { ret_code, .. } if *ret_code == 404 || *ret_code == 130404 => {
             AppError::NotFound(e.to_string())

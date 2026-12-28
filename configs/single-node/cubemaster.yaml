@@ -55,6 +55,9 @@ cubelet_conf:
   create_timeout_insec: 600
   create_concurrent_limit: 100
   destroy_concurent_limit: 100
+  # Restart policy for creates that omit restartPolicy: OnFailure, Never or Always.
+  # Unset means OnFailure.
+  # default_restart_policy: OnFailure
   enable_exposed_port: true
   exposed_port_list:
     - "80"

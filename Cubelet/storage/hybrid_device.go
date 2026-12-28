@@ -23,6 +23,9 @@ const cubestorBindingsDir = "/run/cubestor/bindings"
 // across an online NVMe upgrade from a pre-binding cubestord/cubestorcli).
 var errCubestorBindingNotFound = errors.New("cubestor unified binding not found")
 
+var errCubestorDeviceNotAttached = errors.New("not attached")
+var errCubestorStaleBinding = errors.New("stale cubestor binding")
+
 // cubestorDeviceIdentity captures the frontend-neutral binding identity read
 // from /dev/... (<major>:<minor>), /sys/dev/block/<major>:<minor> (sysfs_ino
 // and size), and /run/cubestor/bindings/<major>:<minor> (export, instance,
@@ -269,14 +272,18 @@ func readCubestorDeviceIdentityWith(ops cubestorSysOps, device string) (cubestor
 		return id, err
 	}
 	sectors, err := strconv.ParseUint(strings.TrimSpace(string(rawSize)), 10, 64)
-	if err != nil || sectors == 0 {
-		return id, fmt.Errorf("cubestor block device %s is not attached", cleanDev)
+	if err != nil {
+		return id, fmt.Errorf("parse block device %s size: %w", cleanDev, err)
+	}
+	if sectors == 0 {
+		return id, fmt.Errorf("cubestor block device %s is %w", cleanDev, errCubestorDeviceNotAttached)
 	}
 
 	bindPath := filepath.Join(ops.bindingsDir, mm)
 	rawBinding, err := ops.readFile(bindPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			id.SysfsIno = liveIno
 			return id, fmt.Errorf("%w: %s", errCubestorBindingNotFound, bindPath)
 		}
 		return id, err
@@ -286,7 +293,8 @@ func readCubestorDeviceIdentityWith(ops cubestorSysOps, device string) (cubestor
 		return id, fmt.Errorf("%s: %w", bindPath, err)
 	}
 	if parsed.SysfsIno != liveIno {
-		return id, fmt.Errorf("stale cubestor binding %s: sysfs_ino=%d live=%d", bindPath, parsed.SysfsIno, liveIno)
+		id.SysfsIno = liveIno
+		return id, fmt.Errorf("%w %s: sysfs_ino=%d live=%d", errCubestorStaleBinding, bindPath, parsed.SysfsIno, liveIno)
 	}
 	// Direct /dev/<name> paths must match the binding's dev basename;
 	// subdirectory alias paths (e.g. /dev/cubestor/<alias>, /dev/mapper/<name>)

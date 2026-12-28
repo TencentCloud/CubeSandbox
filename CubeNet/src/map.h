@@ -154,6 +154,19 @@ struct {
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } global_deny_out SEC(".maps");
 
+/* Node-level DNS learn server-IP check (managed by Cubelet). A single ARRAY
+ * entry: 0 keeps the previous learning path; 1 requires the DNS query
+ * destination to hit a static allow_out_v3 /56 row for (daddr, 53, UDP)
+ * before from_cube tracks the query. Name is 15 chars to fit BPF_OBJ_NAME.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u8);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} dns_learn_ipchk SEC(".maps");
+
 /* Egress deny list (hash of maps)
  *
  * key:   ifindex of the TAP device

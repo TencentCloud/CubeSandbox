@@ -7,6 +7,8 @@
 ::: tip 为什么选择混合部署？
 - **控制面云原生运维**：`cube-master`、`cube-templatecenter`、`cube-api`、`cube-ops`、`cube-proxy`、`cube-webui` 等控制面与入口组件运行在 Kubernetes 中，天然获得多副本、滚动升级、自愈、监控与标准 Ingress/LB 接入能力。
 - **数据面零 K8s 耦合**：计算节点直接运行在物理机或虚拟机上，无需向 K8s 引入特权 `cube-node` StatefulSet，避免宿主机网络与 CNI（如 Cilium eBPF）或 Pod Security Admission 的冲突，也不受 kubelet 驱逐或 Pod 重建影响存量沙箱。
+
+如果更看重打标签自动部署，见[生产部署选型指南](./deployment-selection.md)与[Kubernetes 部署](./kubernetes/)。
 :::
 
 ::: warning 生产环境注意
@@ -1081,7 +1083,7 @@ kubectl exec -n cube-system deploy/cube-cubemastercli -- \
 5. **规划宿主机内核变更（仅涉及升级宿主机内核时需要）**：
    - 如果本次同步升级物理机/虚拟机内核（包括 PVM 宿主内核），先通过 `cubeopscli machine-type` 将同 CPU 的计算节点绑定到同一机型，防止跨机恢复因内核小版本不同被拦截。
 6. **从 `v0.9.0` 及之前版本升级时核对节点本地 `global_egress_policy` 与 `operator_allow_out`**：
-   - 计算节点升级脚本（`--mode=upgrade`）会在覆盖前备份旧 `Cubelet/dynamicconf/conf.yaml`，并自动保留 `common.global_egress_policy`（默认 `deny_enabled: false`）、`common.default_dns_servers` 和 `common.operator_allow_out`（`--mode=install` 会重置为安装包默认值）。开启节点级 `global_deny_out` 前，请先核对 `deny_out` 未覆盖本机必需访问的 DNS 服务器及 `operator_allow_out` 目标，详见[从 v0.9.0 及之前版本升级](./network-policy.md#upgrade-from-v0-9-0)。
+   - 计算节点 `--mode=upgrade` 会保留节点本地 `conf.yaml` 网络配置，含 `common.dns_learn_server_ip_check_enabled`（缺键写入 `false`）。升级后节点继续按旧路径学习，直到运维把该键改成 `true`。详见[平台全局出网策略](./network-policy.md#平台全局出网策略)和[从 v0.9.0 及之前版本升级](./network-policy.md#upgrade-from-v0-9-0)。
 
 <a id="option-a-in-cluster-blue-green"></a>
 

@@ -41,6 +41,9 @@ type fakeCubeVSAdapter struct {
 	syncGlobalPolicyErr    error
 	syncedGlobalPolicies   []cubevs.GlobalEgressPolicyOptions
 	globalPolicySynced     chan struct{}
+	syncDNSLearnErr        error
+	syncedDNSLearnChecks   []bool
+	dnsLearnSynced         chan struct{}
 }
 
 // updatedPolicy records one UpdateTAPPolicy call so tests can assert both that
@@ -252,6 +255,15 @@ func (f *fakeCubeVSAdapter) SyncGlobalEgressPolicy(opts cubevs.GlobalEgressPolic
 	default:
 	}
 	return f.syncGlobalPolicyErr
+}
+
+func (f *fakeCubeVSAdapter) SyncDNSLearnServerIPCheck(enabled bool) error {
+	f.syncedDNSLearnChecks = append(f.syncedDNSLearnChecks, enabled)
+	select {
+	case f.dnsLearnSynced <- struct{}{}:
+	default:
+	}
+	return f.syncDNSLearnErr
 }
 
 func TestApplyAndClearPortMappingsUseCubeVSAdapter(t *testing.T) {

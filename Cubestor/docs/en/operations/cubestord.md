@@ -45,7 +45,7 @@ Frontend flags:
 ```
 --frontend nbd|nvme|ublk
 --listen ADDR:PORT
---io-queues N          NVMe and ublk
+--io-queues N          NBD, NVMe, and ublk (default 4, 1..=128; sets ublk default nr_hw_queues and cubestorcli attach default via shared config, not a daemon hard ceiling for NBD/NVMe; runtime cap min(online CPUs, threads))
 --queue-depth N        ublk only (1..=1024, default 16)
 ```
 
@@ -63,6 +63,8 @@ Backend flags:
 --local-cache-policy writeback|writebehind|writearound
 --local-cache-writebehind-threads-max N     (1..=64, default 4)
 --local-cache-writebehind-threshold SIZE    (4K to 8M in 4K steps, default 4M)
+--local-cache-writebehind-max-age-ms MS     (1..=3600000, default 1000)
+--local-cache-writebehind-max-dirty SIZE    (8M to 64G in 4K steps, default 256M)
 --local-block-remap[=BOOL]
 --reclaim 0|1|2 --reclaim-low MB --reclaim-high MB --reclaim-interval SEC
 ```

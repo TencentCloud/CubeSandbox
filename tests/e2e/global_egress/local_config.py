@@ -38,7 +38,7 @@ def _common_span(lines: list[str]) -> tuple[int, int, str]:
     return start, end, indent or "  "
 
 
-def patch_common_yaml(content: str, key: str, value: dict | list | None) -> str:
+def patch_common_yaml(content: str, key: str, value: dict | list | bool | None) -> str:
     """Edit only the target field. None removes the field, not its parent."""
     lines = content.splitlines(keepends=True)
     if lines and not lines[-1].endswith("\n"):
@@ -85,6 +85,20 @@ def _expected_deny(policy: dict | None) -> set[str]:
     return {str(ipaddress.IPv4Network(cidr.strip(), strict=False)) for cidr in policy.get("deny_out") or []}
 
 
+def _active_dns_learn() -> bool:
+    output = subprocess.check_output(
+        ["cubevsmapdump", "--map", "dns_learn_ipchk", "--compact"], timeout=5
+    )
+    dump = json.loads(output)
+    if dump.get("errors"):
+        raise RuntimeError(f"cannot read dns_learn_ipchk: {dump['errors']}")
+    return bool(dump["maps"]["dns_learn_ipchk"]["dns_learn_server_ip_check_enabled"])
+
+
+def _expected_dns_learn(common: dict | None) -> bool:
+    return bool((common or {}).get("dns_learn_server_ip_check_enabled"))
+
+
 class LocalGlobalEgressConfig:
     """Atomically edits Cubelet's dynamicconf/conf.yaml and waits for hot-reload."""
 
@@ -94,7 +108,9 @@ class LocalGlobalEgressConfig:
 
     def snapshot(self) -> bytes:
         raw = self.path.read_bytes()
-        self.wait_for_policy(yaml.safe_load(raw)["common"].get("global_egress_policy"))
+        common = yaml.safe_load(raw)["common"]
+        self.wait_for_policy(common.get("global_egress_policy"))
+        self.wait_for_dns_learn(_expected_dns_learn(common))
         return raw
 
     def wait_for_policy(self, policy: dict | None) -> None:
@@ -103,6 +119,13 @@ class LocalGlobalEgressConfig:
         while (actual := _active_deny()) != expected:
             if time.monotonic() >= deadline:
                 raise AssertionError(f"global_deny_out: expected {sorted(expected)}, got {sorted(actual)}")
+            time.sleep(0.25)
+
+    def wait_for_dns_learn(self, enabled: bool) -> None:
+        deadline = time.monotonic() + self.reload_timeout
+        while (actual := _active_dns_learn()) != enabled:
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"dns_learn_ipchk: expected {enabled}, got {actual}")
             time.sleep(0.25)
 
     def write_bytes_atomic(self, data: bytes) -> None:
@@ -117,7 +140,7 @@ class LocalGlobalEgressConfig:
             finally:
                 Path(tmp.name).unlink(missing_ok=True)
 
-    def set_field(self, key: str, value: dict | list | None) -> None:
+    def set_field(self, key: str, value: dict | list | bool | None) -> None:
         updated = patch_common_yaml(self.path.read_text(encoding="utf-8"), key, value)
         self.write_bytes_atomic(updated.encode("utf-8"))
 
@@ -125,6 +148,12 @@ class LocalGlobalEgressConfig:
         self.set_field("global_egress_policy", policy)
         self.wait_for_policy(policy)
 
+    def apply_dns_learn_check(self, enabled: bool) -> None:
+        self.set_field("dns_learn_server_ip_check_enabled", enabled)
+        self.wait_for_dns_learn(enabled)
+
     def restore(self, raw: bytes) -> None:
         self.write_bytes_atomic(raw)
-        self.wait_for_policy(yaml.safe_load(raw)["common"].get("global_egress_policy"))
+        common = yaml.safe_load(raw)["common"]
+        self.wait_for_policy(common.get("global_egress_policy"))
+        self.wait_for_dns_learn(_expected_dns_learn(common))

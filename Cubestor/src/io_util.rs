@@ -17,6 +17,7 @@
 
 use std::alloc::{alloc, alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::ffi::CString;
 use std::io;
 use std::ops::{Deref, DerefMut};
@@ -24,7 +25,31 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::slice;
-use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Instant;
+
+/// Default bounded pending-connection queue shared by control and frontend
+/// accept loops (`control`, `ublk`, `nbd`, `nvme`).
+pub const ACCEPT_QUEUE_CAPACITY: usize = 512;
+
+/// Upper bound for configurable `accept-queue` capacity.
+pub const MAX_ACCEPT_QUEUE_CAPACITY: usize = 65536;
+
+/// Fixed worker pool bounds for control/handshake queues (`threads.clamp(MIN, MAX)`).
+pub const ACCEPT_WORKERS_MIN: usize = 4;
+pub const ACCEPT_WORKERS_MAX: usize = 16;
+
+/// Compute the socket `listen(2)` backlog from the configured accept queue size.
+///
+/// Rust's `TcpListener::bind` and `UnixListener::bind` default to `listen(fd, 128)`.
+/// Raising the backlog to match `queue_capacity` (clamped to `128..=65535`, and
+/// further clamped by Linux `net.core.somaxconn`) keeps bursty control and
+/// frontend connections from overflowing the kernel accept queue before the
+/// accept loop drains them into `BoundedQueue`.
+pub fn listen_backlog_for_queue(queue_capacity: usize) -> libc::c_int {
+    queue_capacity.clamp(128, 65535) as libc::c_int
+}
 
 /// Alignment (bytes) required for Linux `O_DIRECT` data buffers and offsets.
 pub const DIRECT_IO_ALIGN: usize = 4096;
@@ -418,18 +443,23 @@ pub fn pwrite_zero_blocks_direct(
 /// Start asynchronous writeback of dirty pages in `[offset, offset + len)`
 /// without waiting for completion and without evicting the pages from cache.
 pub fn sync_file_range_write(fd: RawFd, offset: u64, len: u64) -> io::Result<()> {
+    sync_file_range_flags(fd, offset, len, libc::SYNC_FILE_RANGE_WRITE)
+}
+
+/// Wait for any in-flight writeback on `[offset, offset + len)` to finish
+/// without initiating new writeback or waiting on later writes.
+pub fn sync_file_range_wait_before(fd: RawFd, offset: u64, len: u64) -> io::Result<()> {
+    sync_file_range_flags(fd, offset, len, libc::SYNC_FILE_RANGE_WAIT_BEFORE)
+}
+
+fn sync_file_range_flags(fd: RawFd, offset: u64, len: u64, flags: u32) -> io::Result<()> {
     if len == 0 {
         return Ok(());
     }
     loop {
         // SAFETY: Kernel validates `fd`, `offset`, `len`, and flags.
         let rc = unsafe {
-            libc::sync_file_range(
-                fd,
-                offset as libc::off64_t,
-                len as libc::off64_t,
-                libc::SYNC_FILE_RANGE_WRITE,
-            )
+            libc::sync_file_range(fd, offset as libc::off64_t, len as libc::off64_t, flags)
         };
         if rc == 0 {
             return Ok(());
@@ -653,34 +683,6 @@ pub fn fallocate_keep_size(fd: RawFd, offset: u64, len: u64) -> io::Result<()> {
     }
 }
 
-/// Linux `FALLOC_FL_UNSHARE_RANGE` (kernel 4.9+, not always exported by older `libc`).
-const FALLOC_FL_UNSHARE_RANGE: libc::c_int = 0x40;
-
-/// Break reflink sharing across `[offset, offset + len)` without extending
-/// EOF, reserving private physical blocks up front so subsequent `MAP_SHARED`
-/// writes cannot fail with `SIGBUS` on `ENOSPC`.
-pub fn fallocate_unshare_keep_size(fd: RawFd, offset: u64, len: u64) -> io::Result<()> {
-    if len == 0 {
-        return Ok(());
-    }
-    let off =
-        libc::off_t::try_from(offset).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
-    let size =
-        libc::off_t::try_from(len).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
-    let mode = FALLOC_FL_UNSHARE_RANGE | libc::FALLOC_FL_KEEP_SIZE;
-    loop {
-        // SAFETY: Kernel validates `fd`, `mode`, `off`, and `size`.
-        let rc = unsafe { libc::fallocate(fd, mode, off, size) };
-        if rc == 0 {
-            return Ok(());
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted {
-            return Err(err);
-        }
-    }
-}
-
 /// Best-effort hole punch that never falls back to writing zeroes.
 pub fn punch_hole_best_effort(fd: RawFd, offset: u64, len: u64) {
     if len == 0 {
@@ -838,15 +840,6 @@ const SYS_COPY_FILE_RANGE: libc::c_long = 285;
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 const SYS_COPY_FILE_RANGE: libc::c_long = -1;
 
-#[cfg(target_arch = "x86_64")]
-const SYS_RENAMEAT2: libc::c_long = 316;
-#[cfg(target_arch = "aarch64")]
-const SYS_RENAMEAT2: libc::c_long = 276;
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-const SYS_RENAMEAT2: libc::c_long = -1;
-
-const RENAME_NOREPLACE: libc::c_uint = 1;
-
 /// Copy `len` bytes from `in_fd` at `offset` to the same offset of `out_fd`.
 pub fn copy_file_at(in_fd: RawFd, out_fd: RawFd, offset: u64, len: u64) -> io::Result<bool> {
     let mut in_off: libc::loff_t = offset as libc::loff_t;
@@ -908,41 +901,35 @@ pub fn copy_file_at(in_fd: RawFd, out_fd: RawFd, offset: u64, len: u64) -> io::R
 
 /// Atomically rename `old` to `new` without replacing an existing destination.
 pub fn rename_noreplace(old: &Path, new: &Path) -> io::Result<()> {
-    let cold = CString::new(old.to_string_lossy().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid path"))?;
-    let cnew = CString::new(new.to_string_lossy().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid path"))?;
+    renameat_noreplace(libc::AT_FDCWD, old, new)
+}
 
-    if SYS_RENAMEAT2 >= 0 {
-        // SAFETY: `cold` and `cnew` are valid NUL-terminated path strings.
-        let rc = unsafe {
-            libc::syscall(
-                SYS_RENAMEAT2,
-                libc::AT_FDCWD,
-                cold.as_ptr(),
-                libc::AT_FDCWD,
-                cnew.as_ptr(),
-                RENAME_NOREPLACE,
-            )
-        };
-        if rc == 0 {
-            return Ok(());
-        }
-        let err = io::Error::last_os_error();
-        if !matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) {
-            return Err(err);
-        }
-    }
-
-    // SAFETY: `cnew` and `cold` are valid NUL-terminated path strings.
-    if unsafe { libc::access(cnew.as_ptr(), libc::F_OK) } == 0 {
-        return Err(io::Error::from_raw_os_error(libc::EEXIST));
-    }
+pub(crate) fn renameat_noreplace(dirfd: RawFd, old: &Path, new: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let cold = CString::new(old.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid path"))?;
+    let cnew = CString::new(new.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid path"))?;
     // SAFETY: `cold` and `cnew` are valid NUL-terminated path strings.
-    if unsafe { libc::rename(cold.as_ptr(), cnew.as_ptr()) } < 0 {
-        return Err(io::Error::last_os_error());
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            dirfd,
+            cold.as_ptr(),
+            dirfd,
+            cnew.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
     }
-    Ok(())
+    // A separate existence check and plain rename could overwrite a concurrent winner.
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EINVAL | libc::ENOSYS) => Err(io::Error::from_raw_os_error(libc::ENOTSUP)),
+        _ => Err(err),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1153,12 +1140,205 @@ pub fn range_is_private_written(fd: RawFd, offset: u64, len: u64) -> bool {
     probe_range_extents(fd, offset, len).is_private_written()
 }
 
+/// Raise the kernel accept backlog on an already-listening TCP or Unix socket.
+///
+/// Rust's `TcpListener::bind` and `UnixListener::bind` hardcode `listen(fd, 128)`.
+/// On Linux, calling `listen(2)` again on a listening socket updates
+/// `sk_max_ack_backlog` in place (clamped to `net.core.somaxconn`).
+pub fn raise_listen_backlog(fd: RawFd, backlog: libc::c_int) -> io::Result<()> {
+    // SAFETY: `fd` is an open listening socket descriptor.
+    if unsafe { libc::listen(fd, backlog) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Rate-limit repeated warnings (powers of two and every 100th occurrence).
+pub fn should_log_rate_limited(total: u64) -> bool {
+    total > 0 && (total.is_power_of_two() || total % 100 == 0)
+}
+
+/// Action an accept loop should take after `accept(2)` returns an `io::Error`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcceptErrorAction {
+    /// Non-blocking accept queue drained (`EAGAIN`/`EWOULDBLOCK`); return to `poll()`.
+    Break,
+    /// Interrupted or transient per-connection error (`EINTR`/`ECONNABORTED`/`EPROTO`/`ECONNRESET`); retry immediately.
+    Retry,
+    /// Process/system descriptor or buffer exhaustion (`EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`); warn and back off briefly.
+    Backoff,
+    /// Fatal listener error (e.g. `EBADF`/`EINVAL`); terminate the accept loop.
+    Fatal,
+}
+
+/// Classify an `accept(2)` error so accept loops handle transient errors and
+/// `EMFILE`/`ENFILE` backoff uniformly without spinning or dying.
+pub fn classify_accept_error(err: &io::Error) -> AcceptErrorAction {
+    match err.kind() {
+        io::ErrorKind::WouldBlock => return AcceptErrorAction::Break,
+        io::ErrorKind::Interrupted => return AcceptErrorAction::Retry,
+        _ => {}
+    }
+    match err.raw_os_error() {
+        Some(
+            libc::ECONNABORTED
+            | libc::ECONNRESET
+            | libc::EPROTO
+            | libc::ENETDOWN
+            | libc::ENOPROTOOPT
+            | libc::EHOSTDOWN
+            | libc::ENONET
+            | libc::EHOSTUNREACH
+            | libc::EOPNOTSUPP
+            | libc::ENETUNREACH,
+        ) => AcceptErrorAction::Retry,
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM) => {
+            AcceptErrorAction::Backoff
+        }
+        _ => AcceptErrorAction::Fatal,
+    }
+}
+
+/// Wait up to `timeout_ms` while backing off an accept loop on `EMFILE`/`ENFILE`,
+/// waking immediately if the shutdown wake pipe becomes readable or `stop` is set.
+pub fn wait_accept_backoff(wake_fd: RawFd, stop: &AtomicBool, timeout_ms: libc::c_int) {
+    if stop.load(Ordering::Acquire) {
+        return;
+    }
+    let mut pfd = libc::pollfd {
+        fd: wake_fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `&mut pfd` points to a single valid `libc::pollfd`.
+    let _ = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+}
+
+/// Wait until `fd` becomes readable (or the peer closes/errors), waking early
+/// if `stop` is set or `deadline` expires.
+///
+/// Returns `Ok(true)` when `fd` is ready for `read()`, and `Ok(false)` when
+/// `stop` was set or `deadline` elapsed.
+pub fn poll_readable_until(fd: RawFd, deadline: Instant, stop: &AtomicBool) -> io::Result<bool> {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(false);
+        }
+        let wait_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .clamp(1, 50) as libc::c_int;
+        pfd.revents = 0;
+        // SAFETY: `&mut pfd` points to a single valid `libc::pollfd`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+        if rc > 0 {
+            return Ok(true);
+        }
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+}
+
+/// Bounded FIFO queue shared between an accept loop and a fixed pool of worker
+/// threads (`control`, `ublk`, `nbd`, `nvme`).
+pub struct BoundedQueue<T> {
+    capacity: usize,
+    state: Mutex<BoundedQueueState<T>>,
+    cv: Condvar,
+}
+
+struct BoundedQueueState<T> {
+    pending: VecDeque<T>,
+    closed: bool,
+}
+
+impl<T> BoundedQueue<T> {
+    pub fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            capacity,
+            state: Mutex::new(BoundedQueueState {
+                pending: VecDeque::with_capacity(capacity.min(64)),
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        lock_unpoison(&self.state).pending.len()
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Enqueue `item` without blocking. Returns `Err(item)` if the queue is
+    /// closed or already at capacity so the caller can reject the connection.
+    pub fn push(&self, item: T) -> std::result::Result<(), T> {
+        let mut guard = lock_unpoison(&self.state);
+        if guard.closed || guard.pending.len() >= self.capacity {
+            return Err(item);
+        }
+        guard.pending.push_back(item);
+        drop(guard);
+        self.cv.notify_one();
+        Ok(())
+    }
+
+    /// Block until an item is available or the queue is closed and drained.
+    pub fn pop(&self) -> Option<T> {
+        let mut guard = lock_unpoison(&self.state);
+        loop {
+            if let Some(item) = guard.pending.pop_front() {
+                return Some(item);
+            }
+            if guard.closed {
+                return None;
+            }
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Close the queue, drop all unstarted pending items outside the lock, and
+    /// wake every waiting worker thread.
+    pub fn close(&self) {
+        let drained = {
+            let mut guard = lock_unpoison(&self.state);
+            guard.closed = true;
+            std::mem::take(&mut guard.pending)
+        };
+        drop(drained);
+        self.cv.notify_all();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        fallocate_keep_size, fallocate_unshare_keep_size, fdatasync_fd, fstat_fd, next_file_extent,
-        pread_full, probe_range_extents, punch_hole_best_effort, pwrite_full,
-        range_is_private_written, FileExtentKind,
+        fallocate_keep_size, fdatasync_fd, fstat_fd, next_file_extent, pread_full,
+        probe_range_extents, punch_hole_best_effort, pwrite_full, range_is_private_written,
+        FileExtentKind,
     };
     use std::fs::OpenOptions;
     use std::os::fd::AsRawFd;
@@ -1319,15 +1499,6 @@ mod tests {
         assert!(written.is_private_allocated());
         assert!(range_is_private_written(fd, 0, band));
 
-        // Unshare keep-size succeeds or returns an expected unsupported error on
-        // filesystems without reflink support.
-        if let Err(err) = fallocate_unshare_keep_size(fd, 0, band) {
-            assert!(matches!(
-                err.raw_os_error(),
-                Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
-            ));
-        }
-
         let _ = std::fs::remove_file(&path);
     }
 
@@ -1402,10 +1573,12 @@ mod tests {
         let total = 600 * 1024usize; // > DIRECT_BOUNCE_MAX (512 KiB) to test multi-chunk loop
         file.set_len(total as u64).expect("set_len");
 
-        // Test sync_file_range_write + fadvise_random on regular file.
+        // Test sync_file_range_write + sync_file_range_wait_before + fadvise_random on regular file.
         super::fadvise_random(fd).expect("fadvise_random");
         super::sync_file_range_write(fd, 0, 0).expect("empty sync_file_range");
+        super::sync_file_range_wait_before(fd, 0, 0).expect("empty sync_file_range wait");
         let _ = super::sync_file_range_write(fd, 0, 4096);
+        let _ = super::sync_file_range_wait_before(fd, 0, 4096);
 
         // Open O_DIRECT write fd when the temp filesystem supports it; otherwise
         // still exercise pwrite_full_direct/pwrite_zero_blocks_direct on `fd`.
@@ -1443,5 +1616,91 @@ mod tests {
         drop(direct_file);
         drop(file);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn raise_listen_backlog_succeeds_on_tcp_and_unix_listeners() {
+        let backlog = super::listen_backlog_for_queue(super::ACCEPT_QUEUE_CAPACITY);
+        assert_eq!(backlog, 512);
+        assert_eq!(super::listen_backlog_for_queue(4), 128);
+        assert_eq!(super::listen_backlog_for_queue(2048), 2048);
+
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").expect("bind tcp");
+        super::raise_listen_backlog(tcp.as_raw_fd(), backlog).expect("raise tcp backlog");
+
+        let dir = std::env::temp_dir().join(format!(
+            "cubestor-backlog-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let sock_path = dir.join("test.sock");
+        let unix = std::os::unix::net::UnixListener::bind(&sock_path).expect("bind unix");
+        super::raise_listen_backlog(unix.as_raw_fd(), backlog).expect("raise unix backlog");
+        drop(unix);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_queue_enforces_capacity_fifo_and_close() {
+        let q = super::BoundedQueue::new(3);
+        assert_eq!(q.capacity(), 3);
+        assert!(q.push(10).is_ok());
+        assert!(q.push(20).is_ok());
+        assert!(q.push(30).is_ok());
+        assert_eq!(q.len(), 3);
+        assert_eq!(q.push(40), Err(40));
+
+        assert_eq!(q.pop(), Some(10));
+        assert_eq!(q.pop(), Some(20));
+        assert_eq!(q.len(), 1);
+        assert!(q.push(40).is_ok());
+
+        q.close();
+        assert_eq!(q.len(), 0);
+        assert_eq!(q.push(50), Err(50));
+        assert_eq!(q.pop(), None);
+    }
+
+    #[test]
+    fn accept_error_classification_and_rate_limit_cover_key_cases() {
+        use super::{classify_accept_error, should_log_rate_limited, AcceptErrorAction};
+
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from_raw_os_error(libc::EAGAIN)),
+            AcceptErrorAction::Break
+        );
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from_raw_os_error(libc::EINTR)),
+            AcceptErrorAction::Retry
+        );
+        for errno in [libc::ECONNABORTED, libc::ECONNRESET, libc::EPROTO] {
+            assert_eq!(
+                classify_accept_error(&std::io::Error::from_raw_os_error(errno)),
+                AcceptErrorAction::Retry
+            );
+        }
+        for errno in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+            assert_eq!(
+                classify_accept_error(&std::io::Error::from_raw_os_error(errno)),
+                AcceptErrorAction::Backoff
+            );
+        }
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from_raw_os_error(libc::EBADF)),
+            AcceptErrorAction::Fatal
+        );
+
+        assert!(!should_log_rate_limited(0));
+        assert!(should_log_rate_limited(1));
+        assert!(should_log_rate_limited(2));
+        assert!(!should_log_rate_limited(3));
+        assert!(should_log_rate_limited(4));
+        assert!(should_log_rate_limited(100));
+        assert!(!should_log_rate_limited(101));
+        assert!(should_log_rate_limited(200));
     }
 }

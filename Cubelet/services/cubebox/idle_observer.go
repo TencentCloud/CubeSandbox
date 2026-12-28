@@ -634,7 +634,7 @@ func (r *idleObserver) onFire(cb *cubeboxstore.CubeBox, t *idleTimer, gen uint64
 		PolicyID:  policyID,
 		Exited:    exited,
 	}
-	res, err := r.master.ReportIdle(ctx, candidate)
+	res, err := r.reportIdle(ctx, candidate, timeoutSeconds, elapsed)
 	if err == nil {
 		r.reschedule(cb, t, gen, r.recheckDelay(), true)
 		return

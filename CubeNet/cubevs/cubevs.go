@@ -272,6 +272,7 @@ const (
 	MapNameAllowOutV3    = "allow_out_v3" // current 16-byte policy value
 	MapNameDenyOut       = "deny_out"
 	MapNameGlobalDenyOut = "global_deny_out"
+	MapNameDNSLearnIPChk = "dns_learn_ipchk"
 	MapNameDNSAllow      = "dns_allow"    // legacy 8-byte DNS value
 	MapNameDNSAllowV2    = "dns_allow_v2" // current 40-byte DNS value
 	MapNameDNSQueryTrack = "dns_query_track"
@@ -303,6 +304,8 @@ const (
 	globalNameCubeL7MarkHTTP       = "cube_l7_mark_http"
 	globalNameCubeL7MarkHTTPS      = "cube_l7_mark_https"
 	globalNameCubeL7MarkMask       = "cube_l7_mark_mask"
+	globalNameCubeProbeMark        = "cube_probe_mark"
+	globalNameCubeProbeMarkMask    = "cube_probe_mark_mask"
 	// for TC.
 	tcFlagDirectAction        = 1
 	tcFilterHandle            = 1

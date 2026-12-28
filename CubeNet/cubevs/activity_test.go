@@ -154,6 +154,15 @@ func TestPortMappingActivity(t *testing.T) {
 	}
 }
 
+type skbTestCtx struct {
+	Len     uint32
+	PktType uint32
+	Mark    uint32
+	// Pad to sizeof(struct __sk_buff) (192 bytes on this 64-bit kernel);
+	// mark lives at offset 8.
+	Pad [180]byte
+}
+
 func readActivityForTest(t *testing.T) uint64 {
 	t.Helper()
 	ts, err := ReadPortMappingActivity(hairpinBTapIfidx)
@@ -195,6 +204,17 @@ func TestLocalProxyActivity(t *testing.T) {
 		}
 	}
 	initial := readActivityForTest(t)
+	sendMarked := func(packet []byte, mark uint32, want uint32) {
+		t.Helper()
+		ret, err := coll.Programs["from_envoy"].Run(&ebpf.RunOptions{
+			Data:    packet,
+			Context: skbTestCtx{Mark: mark},
+			Repeat:  1,
+		})
+		if err != nil || ret != want {
+			t.Fatalf("marked action=%d want=%d mark=%#x: %v", ret, want, mark, err)
+		}
+	}
 	// Age timestamp past the 1s throttle so we verify unmapped traffic does not
 	// update it while mapped traffic does.
 	baseline := initial - 2*uint64(time.Second)
@@ -217,6 +237,24 @@ func TestLocalProxyActivity(t *testing.T) {
 	if after < initial {
 		t.Fatalf("traffic to mapped port did not renew activity: %d -> %d", baseline, after)
 	}
+
+	// Probe-marked traffic to the same mapped port must not renew activity.
+	// The mask ignores low 16 bits; a low-bit-only mark is still user traffic.
+	probeBase := after - 2*uint64(time.Second)
+	setActivityForTest(t, metaMap, hairpinBTapIfidx, probeBase)
+	sendMarked(packet(hairpinVmBIP, hairpinListenPort), DefaultProbeMark, tcActRedirectRet)
+	if got := readActivityForTest(t); got != probeBase {
+		t.Fatalf("probe-marked mapped traffic moved timestamp: %d -> %d", probeBase, got)
+	}
+	sendMarked(packet(hairpinVmBIP, hairpinListenPort), DefaultProbeMark|0x1234, tcActRedirectRet)
+	if got := readActivityForTest(t); got != probeBase {
+		t.Fatalf("probe-marked traffic with low bits moved timestamp: %d -> %d", probeBase, got)
+	}
+	sendMarked(packet(hairpinVmBIP, hairpinListenPort), 0x00001234, tcActRedirectRet)
+	if got := readActivityForTest(t); got <= probeBase {
+		t.Fatalf("non-probe marked traffic did not renew activity: %d -> %d", probeBase, got)
+	}
+	after = readActivityForTest(t)
 
 	// Age again past 1s and verify an outbound reply still does not renew it.
 	replyBase := after - 2*uint64(time.Second)

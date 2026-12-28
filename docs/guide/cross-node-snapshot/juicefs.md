@@ -4,10 +4,6 @@
 
 CubeSandbox builds its cross-node storage on JuiceFS. See [JuiceFS cross-node storage architecture](/architecture/juicefs-storage) for the design and the [JuiceFS performance benchmark](/blog/posts/2026-11-04-cubesandbox-juicefs-perf-benchmark) for performance results.
 
-::: warning Preview
-The JuiceFS storage backend is currently in preview and intended for quick trials and early validation. Configuration options, deployment scripts, and runtime behavior may still change in later releases. The default control-node Redis/MinIO pairing is for trials only; validate in a non-production environment first, and switch to more reliable metadata and object stores as described in [Storage migration](#storage-migration) before production use.
-:::
-
 ## Prerequisites
 
 - Every node's kernel must support FUSE.

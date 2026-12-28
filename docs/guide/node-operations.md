@@ -184,7 +184,7 @@ Adding a compute node means installing the compute-plane components and register
    cubeopscli node list
    ```
 
-7. Distribute the templates required on the new node. Depending on the template state and deployment workflow, use template redo with the target node or rebuild the template.
+7. Verify template availability on the new node. Unscoped `READY` image templates are backfilled automatically (compatible `cubestor` nodes can serve them immediately); run `tpl redo --node <new-node>` if you need immediate readiness on `xfs`/`jfs` or want to add the node to a `--node`-scoped template. See [Template redo after scale-out](./cubemaster-scheduler-config.md#template-redo-after-scale-out).
 
 For complete environment variables, installation behavior, scheduler configuration, and troubleshooting, see [Multi-Node Cluster Deployment](./multi-node-deploy.md).
 

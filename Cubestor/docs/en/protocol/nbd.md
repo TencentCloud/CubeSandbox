@@ -17,7 +17,7 @@ Limits:
 | Item | Limit |
 | --- | --- |
 | Handshake read/write timeout | 30 s |
-| Concurrent handshakes | max 64 (overflow increments `cubestor_nbd_handshake_rejected_total`) |
+| Pending handshake queue | default 512 (configured via `[common] accept-queue`, served by a fixed pool of 4–16 handshake workers with matching TCP `listen` backlog; overflow increments `cubestor_nbd_handshake_rejected_total`) |
 | Options per connection | max 32 |
 | Option string length | max 4096 bytes |
 | Max request payload | 64 MiB |
@@ -52,7 +52,7 @@ Read-only volumes set `NBD_FLAG_READ_ONLY`. Writable volumes advertise capabilit
 - `NBD_FLAG_SEND_FAST_ZERO`
 - `NBD_FLAG_SEND_DF` (only after structured replies are negotiated)
 
-`attach` hands one socket fd per `/dev/nbdN`; although `MULTI_CONN` is advertised when safe, the kernel attach path opens a single connection per device.
+`attach` opens multiple TCP connections per `/dev/nbdN` according to `[frontend] io-queues` (default 4, static range `1..=128`, overridable with `--io-queues`, capped at runtime to `min(online CPUs, threads)`) and passes all socket fds to the kernel via `NBD_ATTR_SOCKETS`. When a server does not advertise `NBD_FLAG_CAN_MULTI_CONN`, default attaches fall back to 1 connection (explicit `--io-queues > 1` fails).
 
 ## Supported commands
 

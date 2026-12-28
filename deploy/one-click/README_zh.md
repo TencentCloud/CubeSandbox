@@ -24,7 +24,7 @@
 
 ## 生命周期安装前提（控制和计算节点）
 
-CubeMaster 管理生命周期变更，Cubelet 观察节点流量，Proxy 直接向 Master 申请唤醒；没有模式开关。首次安装或升级前，在控制主机的 `.env` 中用 `CUBE_SANDBOX_CUBE_PROXY_IMAGE` 指定与当前版本匹配的 Proxy 镜像（建议用镜像摘要），并按下表配置凭据。systemd 与 pidfile 启动均使用这些文件，安装器不会生成用于兜底的共享令牌。
+CubeMaster 管理生命周期变更，Cubelet 观察节点流量，Proxy 直接向 Master 申请唤醒；没有模式开关。控制节点默认按 `MIRROR` 自动选择与当前版本匹配的 Proxy 镜像；如需覆盖（如私仓或严格固定版本），可在控制主机的 `.env` 中设置 `CUBE_SANDBOX_CUBE_PROXY_IMAGE`（建议用镜像摘要）。首次安装或升级前，请按下表配置凭据。systemd 与 pidfile 启动均使用这些文件，安装器不会生成用于兜底的共享令牌。
 
 保留 Proxy 的服务注册和可达的 `CUBE_PROXY_ADMIN_URL`：Master 恢复后仍调用 `/admin/backend_cache/delete` 清理路由。在 `cubemaster.env` 和 `cube-proxy.env` 中配置**同一 `CUBE_PROXY_ADMIN_TOKEN`**。升级时把原有 `CUBE_ADMIN_TOKEN` 迁入这两个角色文件（或在排空期间同时轮换），从共享环境中删除。仅向可信控制面开放管理监听。
 
@@ -180,6 +180,7 @@ one-click 不会在目标机额外创建一层全局 `configs/`，而是直接�
 
 - `configs/single-node/cubemaster.yaml` -> `CubeMaster/conf.yaml`
   - `cubelet_conf.default_timeout_insec`: cluster default sandbox idle TTL when the client omits `timeout`; unset or `<= 0` means **no cluster-wide idle timeout** (shipped default `-1`). See [lifecycle — 设计与运维要点](../../docs/zh/guide/lifecycle.md#集群默认空闲超时default_timeout_insec)。
+  - `cubelet_conf.default_restart_policy`：客户端未传 `restartPolicy` 时的集群默认重启策略（`OnFailure` / `Never` / `Always`），未配置时默认为 **`OnFailure`**。详见[生命周期 — 进程退出后的自动重启](../../docs/zh/guide/lifecycle.md#四、进程退出后的自动重启)。
 - `Cubelet/config/` -> `Cubelet/config/`
 - `Cubelet/dynamicconf/` -> `Cubelet/dynamicconf/`
 - `CUBE_L7_MARK_{HTTP,HTTPS,MASK}`（环境变量） -> `/etc/cubeegress/l7-marks.conf` —— L7 egress 的 skb->mark 值，由 Cubelet 内置 network runtime 的 eBPF 数据面（负责打标）与 `cube-egress-iptables-init` 的 TPROXY 规则（负责匹配）共用。两侧读取同一文件并各自校验（`HTTP != HTTPS`、取值只能落在 mask 位内）。默认值与覆盖方式见 `env.example`。
@@ -331,13 +332,13 @@ http://<target-host>:12088
 
 ### 平台全局出网黑名单
 
-全局黑名单只在各计算节点的 `Cubelet/dynamicconf/conf.yaml` 中修改。`install.sh` 和 `install-compute.sh` 均不接受黑名单参数。`--mode=install` 会将 `Cubelet/dynamicconf/conf.yaml` 重置为安装包默认值（`deny_enabled: false`，预填 14 条 IPv4 网段）；`--mode=upgrade` 会原样保留已有的 `common.global_egress_policy`、`common.default_dns_servers` 与 `common.operator_allow_out`，仅对缺失字段采用安装包默认值。已有策略中省略 `deny_out`、设为 `null` 或 `[]` 均不拦截任何网段。要关闭黑名单但保留列表，只将 `deny_enabled` 改为 `false`。
+全局黑名单只在各计算节点的 `Cubelet/dynamicconf/conf.yaml` 中修改。`install.sh` 和 `install-compute.sh` 均不接受黑名单参数。`--mode=install` 会将 `Cubelet/dynamicconf/conf.yaml` 重置为安装包默认值（`deny_enabled: false`，预填 14 条 IPv4 网段）；`--mode=upgrade` 会保留已有的 `common.global_egress_policy`、`common.default_dns_servers`、`common.operator_allow_out`、`common.dns_learn_server_ip_check_enabled`（旧文件缺少 DNS 学习开关时写入 `false`）以及节点本地 `host` 配置（调度标签、配额与 GC）。其余缺失字段采用安装包默认值。已有策略中省略 `deny_out`、设为 `null` 或 `[]` 均不拦截任何网段。要关闭黑名单但保留列表，只将 `deny_enabled` 改为 `false`。
 
-升级请使用 `--mode=upgrade`。安装脚本在停服前使用新包中的 `cubecli` 校验暂存的 `common.global_egress_policy` 与 `common.operator_allow_out`（包括继承的配置），无效配置会中止升级。旧配置在覆盖前备份到 `<安装目录>/.backup/upgrade-<时间戳>/Cubelet/dynamicconf/conf.yaml`。
+升级请使用 `--mode=upgrade`。安装脚本在停服前使用新包中的 `cubecli` 校验暂存的 `common.global_egress_policy`、`common.operator_allow_out` 与 `common.dns_learn_server_ip_check_enabled`（包括继承的配置），无效配置会中止升级。旧配置在覆盖前备份到 `<安装目录>/.backup/upgrade-<时间戳>/Cubelet/dynamicconf/conf.yaml`。
 
-请确认 `deny_out` 覆盖宿主机、云元数据与管控服务，同时排除沙箱必需访问的 DNS 与共享服务 IP。核对并验证必需服务可达后，建议逐台将 `deny_enabled` 设为 `true`。新节点如需从首个业务沙箱起就执行黑名单，请在允许调度前用 `sudo cubevsmapdump --map global_deny_out` 核对生效网段。Cubelet 自动热加载 `Cubelet/dynamicconf/conf.yaml` 中的 `common.global_egress_policy`。修改 `common.operator_allow_out` 后需重启 Cubelet 读取新列表；新建沙箱使用新列表，存量沙箱保留原放行项，直到其网络策略更新或重新安装。
+请确认 `deny_out` 覆盖宿主机、云元数据与管控服务，同时排除沙箱必需访问的 DNS 与共享服务 IP。核对并验证必需服务可达后，建议逐台将 `deny_enabled` 设为 `true`。新节点如需从首个业务沙箱起就执行黑名单，请在允许调度前用 `sudo cubevsmapdump --map global_deny_out` 核对生效网段。Cubelet 自动热加载 `Cubelet/dynamicconf/conf.yaml` 中的 `common.global_egress_policy` 与 `common.dns_learn_server_ip_check_enabled`。全新安装时 DNS 学习校验默认为 `true`。修改 `common.operator_allow_out` 后需重启 Cubelet 读取新列表；新建沙箱使用新列表，存量沙箱保留原放行项，直到其网络策略更新或重新安装。
 
-完整配置示例和回滚步骤见[平台全局出网策略](../../docs/zh/guide/network-policy.md#平台全局出网策略)。从 `v0.9.0` 及之前版本升级前，请核对[存量沙箱的 DNS 放行和 HostPort 会话超时后的重连要求](../../docs/zh/guide/network-policy.md#升级兼容性)。
+DNS 学习语义、完整配置示例和回滚步骤见[平台全局出网策略](../../docs/zh/guide/network-policy.md#平台全局出网策略)。从 `v0.9.0` 及之前版本升级前，请核对[存量沙箱的 DNS 放行和 HostPort 会话超时后的重连要求](../../docs/zh/guide/network-policy.md#升级兼容性)。
 
 安装前可以在 `.env` 里显式设置当前节点内网 IP；如果不设置，`install.sh` 会尝试自动探测 `eth0` 的 IPv4：
 
@@ -719,6 +720,8 @@ sudo yum install -y e2fsprogs util-linux
 - `cube-snapshot/spec.json` 在当前 one-click 首版中不是强制产物；缺失时相关插件会退化为告警，而不是阻塞基础启动。
 - 默认的 `NetworkManager + dnsmasq` 回退路径依赖 NetworkManager 拉起 `dnsmasq` 子进程。在 NetworkManager 会初始化插件但从不真正拉起它的目标机上（例如通过 `ifcfg` + `assume` 管理的 bond 网卡），可设置 `CUBE_PROXY_DNSMASQ_MODE=standalone`，让 DNS 脚本自己拉起并管理 `dnsmasq`。standalone 模式不需要可重启的 `NetworkManager`，但在完全没有任何解析器管理器的目标机上，你必须确保之后没有其它组件覆盖 `/etc/resolv.conf`。该模式下 `dnsmasq` 作为一个不受 systemd 托管的裸子进程运行，若之后崩溃不会自动重启；可通过 `systemctl restart cube-sandbox-dns` 恢复。
 - **不支持 snap Docker。** Ubuntu Server 安装器（Subiquity）在装系统时会将 Docker 列为 "Featured Snap" 可勾选项；勾选后或后续执行 `snap install docker` 装的都是带 AppArmor 沙箱限制的 snap 版 Docker daemon，无法访问 `/usr/local/services` 等受限路径。安装脚本会自动检测并中止，同时给出修复步骤。修复：`sudo snap remove docker`，再按 <https://docs.docker.com/engine/install/ubuntu/> 安装 docker-ce。
+- **宿主机 SELinux enforcing 模式默认会拦截安装。** `online-install.sh`、`install.sh` 和 `install-compute.sh` 检测到宿主机 SELinux 处于 `enforcing` 模式时会提前中止，避免后续容器 bind-mount 或服务因权限被拒失败。部署前请切换为 permissive 模式（执行 `sudo setenforce 0` 并将 `/etc/selinux/config` 中改为 `SELINUX=permissive`）；若已配置兼容的 SELinux 策略，可通过设置 `ONE_CLICK_SKIP_SELINUX_CHECK=1`（在 `.env` 或环境变量中）跳过该检查。
+- **宿主机 AppArmor（Ubuntu / Debian）。** 使用官方 `docker-ce` 部署时无需禁用宿主机 AppArmor。当 Docker 启用 `name=apparmor` 时，Cubestor / JuiceFS 挂载脚本会自动且仅对 JuiceFS FUSE 挂载容器追加 `--security-opt apparmor=unconfined`（绕过 `docker-default` 对 `mount(2)` 的限制），其余容器保持默认安全隔离。
 
 ## DNS 排障
 

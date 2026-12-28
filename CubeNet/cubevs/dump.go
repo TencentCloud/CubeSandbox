@@ -203,6 +203,7 @@ var businessMapDumpOrder = []string{
 	MapNameIngressSessions,
 	mapNameSNATIPList,
 	MapNameGlobalDenyOut,
+	MapNameDNSLearnIPChk,
 	MapNameAllowOutV3,
 	MapNameDenyOut,
 	MapNameDNSAllowV2,
@@ -220,6 +221,7 @@ var businessMapDumpers = map[string]businessMapDumper{
 	MapNameIngressSessions:      dumpIngressSessions,
 	mapNameSNATIPList:           dumpSNATIPList,
 	MapNameGlobalDenyOut:        dumpGlobalDenyOut,
+	MapNameDNSLearnIPChk:        dumpDNSLearnIPChkMap,
 	MapNameAllowOutV3:           dumpAllowOutV3,
 	MapNameDenyOut:              dumpDenyOut,
 	MapNameDNSAllowV2:           dumpDNSAllow,
@@ -573,6 +575,10 @@ func dumpLPMCIDRV3(key lpmKeyV3) string {
 		return fmt.Sprintf("%s/%d:%d", uint32ToIP(key.IP).String(), key.Prefixlen, ntohsPort(key.Port))
 	}
 	return fmt.Sprintf("%s/%d", uint32ToIP(key.IP).String(), key.Prefixlen)
+}
+
+func dumpDNSLearnIPChkMap(_ DumpOptions, _ uint64) (any, error) {
+	return dumpDNSLearnIPChk()
 }
 
 func dumpGlobalDenyOut(_ DumpOptions, _ uint64) (any, error) {

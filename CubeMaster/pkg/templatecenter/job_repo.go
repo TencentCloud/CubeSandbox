@@ -137,7 +137,7 @@ func getNewestCreateRedoImageJobByTemplateIDTx(tx *gorm.DB, templateID string) (
 func listCreateRedoImageJobsByTemplateIDTx(tx *gorm.DB, templateID string) ([]models.TemplateImageJob, error) {
 	var records []models.TemplateImageJob
 	err := tx.Table(constants.TemplateImageJobTableName).
-		Select("job_id, operation, request_json").
+		Select("job_id, operation, status, request_json").
 		Where("template_id = ? AND operation IN ?", templateID, createRedoJobOperations).
 		Order("attempt_no desc, id desc").Find(&records).Error
 	return records, err

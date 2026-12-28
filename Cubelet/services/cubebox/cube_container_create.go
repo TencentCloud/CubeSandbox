@@ -294,7 +294,7 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 		if flowOpts.IsPauseResume() {
 			markResumedAfterPause(sandBox)
 		}
-	} else if restartpolicy.KeepsRequest(realReq.GetRestartPolicy()) {
+	} else if !flowOpts.IsCreateSnapshot() && restartpolicy.KeepsRequest(realReq.GetRestartPolicy()) {
 		if err := sandBox.SetOriginalRequest(realReq); err != nil {
 			return err
 		}

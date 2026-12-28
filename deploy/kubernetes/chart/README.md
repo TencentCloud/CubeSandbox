@@ -59,8 +59,9 @@ and (when `observability.logs.enabled=true`) sandbox `stdout`/`stderr` logs. The
 `observability.metrics.components.targets` (on by default: CubeMaster `:8089`,
 CubeTemplateCenter `:8090`, CubeAPI `:13000`, CubeOps `:3010`, plus CubeProxy
 when `cubeProxy.metrics` is enabled on a non-loopback listen). `node-otelcol`
-also scrapes node-local CubeEgress (`127.0.0.1:9091`, when
-`cubeNode.hostNetwork=true`) and, when Cubestor is
+also scrapes CubeEgress (`127.0.0.1:9091` when `cubeNode.hostNetwork=true`, or
+the same-node `cube-node` Pod's dedicated `egress-metrics` port `:19091` bound
+to `status.podIP` when `cubeNode.hostNetwork=false`) and, when Cubestor is
 enabled, Cubestor (`127.0.0.1:19092`). Setting both `observability.logs.enabled=true` and
 `observability.logs.components.enabled=true` adds component logs:
 `component-otelcol` tails allowlisted control-plane containers under
@@ -233,7 +234,7 @@ Host kernel dev packages (`kernel-devel`, `kernel-headers`) are not installed by
 ## Build and push images
 
 ```bash
-PUSH=1 REGISTRY=cube-sandbox-int.tencentcloudcr.com/cube-sandbox IMAGE_TAG=v0.9.0 ./deploy/kubernetes/images/build-cube-images.sh
+PUSH=1 REGISTRY=cube-sandbox-int.tencentcloudcr.com/cube-sandbox IMAGE_TAG=v0.9.1 ./deploy/kubernetes/images/build-cube-images.sh
 ```
 
 Cube-owned images default to `imagePullPolicy: IfNotPresent`. To pick up a
@@ -461,7 +462,7 @@ Set `persistence.storageClassName` (or a component-level
 `premium-rwo` on GKE, `managed-csi` on AKS, `local-path`, or `cube-cbs-wffc`
 via `values-tke.yaml`) if you need to pin PVCs. Empty falls back to the
 cluster's default StorageClass, which works out of the box for most
-self-hosted / EKS / GKE / AKS clusters. Use `hostPath` only for
+self-hosted / EKS / GKE / AKS clusters. For persistent data, use `hostPath` only for
 single-node throwaway environments; multi-control-node deployments must
 use PVCs or external MySQL / Redis / S3. `existingClaim` overrides both
 `storageClassName` and `hostPath`. Warehouse blobs live in S3 (chart MinIO
@@ -477,6 +478,73 @@ bind to).
 Built-in MySQL and Redis use StatefulSet `volumeClaimTemplates` by default.
 For a release named `cube`, the generated claims are owned by the StatefulSet
 Pod, such as `mysql-data-cube-mysql-0` and `redis-data-cube-redis-0`.
+
+### Template build callback token
+
+CubeTemplateCenter authenticates build-status callbacks to CubeMaster with
+`CUBE_TEMPLATE_CALLBACK_TOKEN`. By default both Deployments read
+`cube-template-callback-token` from the release Secret. Helm reuses that token
+when `lookup` can read it. Offline renders such as `helm template` generate a
+fresh token each time. Applying a changed Secret and restarting only one
+consumer can leave the two processes using different tokens.
+
+For GitOps or CI pipelines that render manifests offline, provision a separate
+Secret in the release namespace with a non-empty token, then set these values.
+
+```yaml
+controlPlane:
+  templateCallback:
+    existingSecret: cube-template-callback
+    existingSecretKey: token  # optional, defaults to token
+```
+
+Both Deployments reference this key directly via `secretKeyRef`. The chart
+omits the callback key from the release Secret and never reads or writes the
+external token. Remove any `CUBE_TEMPLATE_CALLBACK_TOKEN` overrides from
+`global.env`, `controlPlane.master.env` and `controlPlane.templateCenter.env`.
+If using an external CubeMaster, configure it with the same token.
+
+To migrate, first copy the verified active token into the new Secret and
+confirm the key is available before upgrading. Drain in-flight builds before
+restarting CubeTemplateCenter. For later rotations, coordinate a restart of
+both Deployments while builds are paused. Running containers keep the value
+they read at startup.
+
+### TemplateCenter build scratch on a local SSD
+
+TemplateCenter uses a 50 GiB generic ephemeral PVC per Pod by default.
+If your StorageClass uses network storage and the nodes have dedicated SSDs,
+you can put rootfs unpacking and ext4 creation on local disk while keeping
+the durable artifacts in S3. With the default S3 settings, use this override:
+
+```yaml
+controlPlane:
+  templateCenter:
+    scratch:
+      enabled: true
+      hostPath: /mnt/ssd/template-builds
+```
+
+Choose a dedicated, trusted path on the SSD. Use a clean absolute path
+other than `/`. The volume uses `DirectoryOrCreate`, so kubelet creates the
+base directory if it is missing. Verify that the SSD is mounted on every
+eligible node before scheduling TemplateCenter. Otherwise, kubelet may
+create the directory on the node's root filesystem and builds can fill it.
+
+Each Pod mounts its own `<hostPath>/<pod-uid>` subdirectory, including during
+rolling updates. The chart reserves `CUBE_TEMPLATE_CENTER_SCRATCH_POD_UID`
+for this purpose. Monitor free space and inodes across concurrent builds.
+The PVC settings `size`, `accessModes` and `storageClassName` do not apply.
+Host directories survive Pod deletion and uninstall. Remove abandoned
+directories only after confirming their Pods have terminated.
+
+With `controlPlane.master.persistence.enabled=false`, scratch covers
+`/data/CubeMaster/storage` and its default work directory `.work`. With master
+persistence enabled, the artifact mount stays in place and scratch mounts
+separately at `/var/tmp/cube-templatecenter-scratch`. Explicit work directory
+overrides still take precedence. Leave `hostPath` empty for the ephemeral PVC.
+Setting `scratch.enabled=false` ignores `hostPath` and uses the master storage
+settings (an `emptyDir` when master persistence is disabled).
 
 ### Tencent Cloud TKE preset
 
@@ -868,7 +936,7 @@ durations, see [Distributed Tracing](https://cubesandbox.com/guide/tracing) /
 
 CubeEgress always runs inside the Cube Node Big Pod:
 
-- `cube-egress` mounts `/etc/cube/ca` and exposes the loopback admin API on `127.0.0.1:9091` by default (`cubeEgress.adminPort` / `CUBE_EGRESS_ADMIN_PORT`);
+- `cube-egress` mounts `/etc/cube/ca` and exposes the loopback admin API on `127.0.0.1:9091` by default (`cubeEgress.adminPort` / `CUBE_EGRESS_ADMIN_PORT`). In Pod-network mode (`cubeNode.hostNetwork=false`), it also opens a dedicated read-only `/metrics` listener on `status.podIP:19091` (`cubeEgress.metricsPort` / `CUBE_EGRESS_METRICS_LISTEN`) for `node-otelcol` Pod discovery while `:9091` remains loopback-only;
 - `cube-egress-net` waits for the `cube-dev` interface, applies the upstream `CubeEgress/scripts/cube-egress-iptables-init.sh` rules, periodically reapplies them, and removes them on Pod termination;
 - CubeMaster and CubeAPI both mount the same CA Secret at `/etc/cube/ca` so template CA bake and AgentHub/OpenClaw CA injection use the same trust root.
 
@@ -1019,12 +1087,15 @@ Clean those items using the platform runbook for the target environment.
 
 Manage `common.global_egress_policy` only in `Cubelet/dynamicconf/conf.yaml`
 on each compute node. Helm does not set the denylist. Upgrades and Pod
-recreation on the same toolbox hostPath preserve the entire policy. A new
-node or a file without the policy block uses the packaged default: enforcement
-off with 14 prefilled IPv4 CIDRs. An omitted, `null` or empty `deny_out` in an
-existing policy stays empty.
+recreation on the same toolbox hostPath preserve the entire policy, including
+`common.dns_learn_server_ip_check_enabled`. A new node uses packaged defaults
+(`dns_learn_server_ip_check_enabled: true`). An upgraded file that lacks the
+DNS-learn key is staged as `false`. A new node or a file without the policy
+block uses the packaged default: enforcement off with 14 prefilled IPv4 CIDRs.
+An omitted, `null` or empty `deny_out` in an existing policy stays empty.
+DNS-learn semantics are in [network policy](../../../docs/guide/network-policy.md#platform-global-egress-policy).
 
-Cubelet hot-reloads the policy. Before setting `deny_enabled: true`, check
+Cubelet hot-reloads `common.global_egress_policy` and `common.dns_learn_server_ip_check_enabled`. Before setting `deny_enabled: true`, check
 that `deny_out` excludes required DNS and shared services: `global_deny_out`
 takes precedence over sandbox grants and CubeEgress L7. If enforcement is
 required on new nodes, verify `sudo cubevsmapdump --map global_deny_out`
@@ -1033,9 +1104,9 @@ before allowing scheduling.
 Keep DNS and operator grants in `runtime-values.yaml` on each upgrade.
 Use `operatorAllowOut: []` to clear grants. Helm validates both lists.
 
-仅在各计算节点的 `Cubelet/dynamicconf/conf.yaml` 中修改 `common.global_egress_policy`，Helm 不下发黑名单。升级和 Pod 重建时，复用原节点的 toolbox hostPath 即可完整保留策略。新节点或旧文件缺少整个策略块时使用打包默认值（关闭，预填 14 条 IPv4 网段）。已有策略中省略 `deny_out`、设为 `null` 或 `[]` 均不会补入默认网段。
+仅在各计算节点的 `Cubelet/dynamicconf/conf.yaml` 中修改 `common.global_egress_policy`，Helm 不下发黑名单。升级和 Pod 重建时，复用原节点的 toolbox hostPath 即可完整保留策略，含 `common.dns_learn_server_ip_check_enabled`。新节点使用打包默认值（DNS 学习校验为 `true`）；升级时旧文件缺少该键则写入 `false`。新节点或旧文件缺少整个策略块时使用打包默认值（关闭，预填 14 条 IPv4 网段）。已有策略中省略 `deny_out`、设为 `null` 或 `[]` 均不会补入默认网段。DNS 学习语义见[平台全局出网策略](../../../docs/zh/guide/network-policy.md#平台全局出网策略)。
 
-Cubelet 自动热加载黑名单。`global_deny_out` 优先于沙箱放行和 CubeEgress L7，将 `deny_enabled` 设为 `true` 前请排除必需的 DNS 和共享服务。新节点如需启用黑名单，请在允许调度前用 `sudo cubevsmapdump --map global_deny_out` 核对。每次升级仍需在 `runtime-values.yaml` 中保留 DNS 和运维放行配置，使用 `operatorAllowOut: []` 清空放行列表。Helm 校验这两项配置。
+Cubelet 自动热加载 `common.global_egress_policy` 与 `common.dns_learn_server_ip_check_enabled`。`global_deny_out` 优先于沙箱放行和 CubeEgress L7，将 `deny_enabled` 设为 `true` 前请排除必需的 DNS 和共享服务。新节点如需启用黑名单，请在允许调度前用 `sudo cubevsmapdump --map global_deny_out` 核对。每次升级仍需在 `runtime-values.yaml` 中保留 DNS 和运维放行配置，使用 `operatorAllowOut: []` 清空放行列表。Helm 校验这两项配置。
 
 ```yaml
 cubeNode:

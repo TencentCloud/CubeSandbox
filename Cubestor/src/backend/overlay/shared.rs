@@ -26,13 +26,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::format::{
-    apply_local_header, header_load, local_header_written, valid_export_name, CubestorInfo,
-    CUBESTOR_HEADER_SIZE,
+    apply_local_header, header_load, local_header_written, valid_export_name, valid_storage_name,
+    CubestorInfo, CUBESTOR_HEADER_SIZE,
 };
 use crate::core::{Error, Result};
 use crate::io_util::{
     fdatasync_fd, fstat_fd, open_path, openat_fd, pread_full, punch_hole_or_zero, pwrite_full,
-    read_unpoison, write_unpoison,
+    read_unpoison, renameat_noreplace, write_unpoison,
 };
 
 /// What a shared store can do beyond ranged reads.
@@ -104,7 +104,19 @@ pub trait SharedStore: Send + Sync {
         let _ = (src, dst);
         Err(Error::enotsup("shared store cannot clone volumes"))
     }
-    /// Persist a create or remove. Stores without a namespace succeed.
+    /// Whether this store implements the no-replace operation. The underlying
+    /// filesystem may still reject it at runtime.
+    fn supports_rename_noreplace(&self) -> bool {
+        false
+    }
+    /// Atomically move src to dst. Never replace an existing destination
+    /// (EEXIST), or emulate this with a separate lookup and rename.
+    fn rename_volume_noreplace(&self, _src: &str, _dst: &str) -> Result<()> {
+        Err(Error::enotsup(
+            "shared store cannot atomically rename volumes",
+        ))
+    }
+    /// Persist a create, rename or remove. Stores without a namespace succeed.
     fn sync_namespace(&self) -> Result<()> {
         Ok(())
     }
@@ -383,7 +395,7 @@ impl DirectoryShared {
 
     /// Open `name` inside this directory. `flags` are passed to `openat`.
     pub fn open_file(&self, name: &str, flags: i32, mode: u32) -> io::Result<DirectoryVolume> {
-        if !valid_export_name(name) {
+        if !valid_storage_name(name) {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
         let path = self.dir.path().join(name);
@@ -397,6 +409,21 @@ impl DirectoryShared {
 }
 
 impl SharedStore for DirectoryShared {
+    fn supports_rename_noreplace(&self) -> bool {
+        true
+    }
+
+    fn rename_volume_noreplace(&self, src: &str, dst: &str) -> Result<()> {
+        if !valid_storage_name(src) || !valid_storage_name(dst) {
+            return Err(Error::einval("invalid shared volume name"));
+        }
+        // Pin the directory for both names. A failed RPC to a mounted
+        // filesystem may have committed; do not replay a namespace change.
+        let (fd, _) = self.dir.current();
+        renameat_noreplace(fd.as_raw_fd(), Path::new(src), Path::new(dst))
+            .map_err(|e| Error::from_io(&format!("rename shared {src} to {dst}"), e))
+    }
+
     fn capabilities(&self) -> SharedCapabilities {
         SharedCapabilities {
             shared_fallback: true,
@@ -497,7 +524,7 @@ impl SharedStore for DirectoryShared {
     }
 
     fn remove_volume(&self, name: &str) -> Result<bool> {
-        if !valid_export_name(name) {
+        if !valid_storage_name(name) {
             return Err(Error::einval("invalid shared volume name"));
         }
         let c_name = CString::new(name).map_err(|_| Error::einval("volume name contains NUL"))?;

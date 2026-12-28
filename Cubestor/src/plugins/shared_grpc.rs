@@ -18,7 +18,7 @@
 use std::io;
 use std::sync::Arc;
 
-use cubestor_shared_fs_grpc::{BlockingClient, CAP_FALLBACK};
+use cubestor_shared_fs_grpc::{BlockingClient, CAP_FALLBACK, CAP_RENAME_NOREPLACE};
 
 use crate::backend::overlay::shared::{SharedCapabilities, SharedStore, SharedVolume};
 use crate::core::{Error, Result};
@@ -29,17 +29,12 @@ pub fn connect_shared_grpc(endpoint: &str) -> Result<Arc<dyn SharedStore>> {
     let caps = client
         .capabilities()
         .map_err(|error| Error::from_io("shared grpc capabilities", error))?;
-    Ok(Arc::new(GrpcStore {
-        client,
-        caps: SharedCapabilities {
-            shared_fallback: caps & CAP_FALLBACK != 0,
-        },
-    }))
+    Ok(Arc::new(GrpcStore { client, caps }))
 }
 
 struct GrpcStore {
     client: BlockingClient,
-    caps: SharedCapabilities,
+    caps: u32,
 }
 
 struct GrpcVolume {
@@ -49,7 +44,24 @@ struct GrpcVolume {
 
 impl SharedStore for GrpcStore {
     fn capabilities(&self) -> SharedCapabilities {
-        self.caps
+        SharedCapabilities {
+            shared_fallback: self.caps & CAP_FALLBACK != 0,
+        }
+    }
+
+    fn supports_rename_noreplace(&self) -> bool {
+        self.caps & CAP_RENAME_NOREPLACE != 0
+    }
+
+    fn rename_volume_noreplace(&self, src: &str, dst: &str) -> Result<()> {
+        if !self.supports_rename_noreplace() {
+            return Err(Error::enotsup(
+                "shared grpc server cannot atomically rename volumes",
+            ));
+        }
+        self.client
+            .rename_volume_noreplace(src, dst)
+            .map_err(|error| Error::from_io(&format!("rename shared {src} to {dst}"), error))
     }
 
     fn open_volume(&self, name: &str, writable: bool) -> Result<Box<dyn SharedVolume>> {
@@ -134,5 +146,35 @@ impl SharedVolume for GrpcVolume {
 impl Drop for GrpcVolume {
     fn drop(&mut self) {
         let _ = self.client.close_volume(self.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_only_server_does_not_enable_import_rename() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("cubestor-grpc-legacy-{stamp}"));
+        std::fs::create_dir(&dir).unwrap();
+        let endpoint = cubestor_shared_fs_grpc::spawn(&dir).unwrap();
+        let store = GrpcStore {
+            client: BlockingClient::connect(&endpoint).unwrap(),
+            caps: CAP_FALLBACK,
+        };
+        assert!(store.capabilities().shared_fallback);
+        assert!(!store.supports_rename_noreplace());
+        let err = store
+            .rename_volume_noreplace(".import.pending", "vol")
+            .unwrap_err();
+        assert_eq!(err.errno, libc::ENOTSUP);
+        assert!(connect_shared_grpc(&endpoint)
+            .unwrap()
+            .supports_rename_noreplace());
+        std::fs::remove_dir(dir).unwrap();
     }
 }

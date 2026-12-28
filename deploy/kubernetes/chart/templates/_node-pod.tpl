@@ -139,6 +139,8 @@
               value: {{ ((.Values.cubeCubestor.daemon).syncTimeoutMs) | default 300000 | quote }}
             - name: CUBE_CUBESTOR_VERIFY_CRC
               value: {{ ternary "true" "false" (((.Values.cubeCubestor.daemon).verifyCrc) | default false) | quote }}
+            - name: CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL
+              value: {{ include "cube.cubestorMemoryDeviceIdleTTL" . | quote }}
             {{- end }}
           ports:
             - name: cubelet-grpc
@@ -253,9 +255,21 @@
               value: {{ ternary "1" "0" .Values.cubeEgress.debugDump | quote }}
             - name: CUBE_EGRESS_ADMIN_PORT
               value: {{ .Values.cubeEgress.adminPort | quote }}
+{{- if not $hostNetwork }}
+            - name: CUBE_EGRESS_POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: CUBE_EGRESS_METRICS_LISTEN
+              value: {{ printf "$(CUBE_EGRESS_POD_IP):%d" (int (.Values.cubeEgress.metricsPort | default 19091)) | quote }}
+{{- end }}
           ports:
             - name: egress-admin
               containerPort: {{ .Values.cubeEgress.adminPort }}
+{{- if not $hostNetwork }}
+            - name: egress-metrics
+              containerPort: {{ int (.Values.cubeEgress.metricsPort | default 19091) }}
+{{- end }}
             - name: egress-http
               containerPort: 8080
             - name: egress-https

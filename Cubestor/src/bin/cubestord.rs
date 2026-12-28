@@ -142,17 +142,18 @@ fn print_usage() {
          \x20 cubestord --frontend nvme --listen ADDR:PORT --backend local --dir DIR\n\
          \x20 cubestord --frontend nbd --listen ADDR:PORT --backend local --dir DIR\n\
          \x20 cubestord --frontend ublk --listen ADDR:PORT --backend local --dir DIR\n\n\
-         Common: --threads N --conn-batch N --metrics --perf --metrics-listen ADDR:PORT|off --multi-instance --debug --readonly --pidfile FILE --daemon --run CMD\n\
+         Common: --threads N --conn-batch N --accept-queue N --metrics --perf --metrics-listen ADDR:PORT|off --multi-instance --debug --readonly --pidfile FILE --daemon --run CMD\n\
          \x20        --log-level error|warn|info|debug --log-file FILE --stats-file FILE\n\
          \x20        --control PATH|ADDR:PORT --verify-policy off|warn|error|abort|fence\n\
-         Frontend nvme: --listen ADDR:PORT (default 127.0.0.1:4420) [--io-queues N]\n\
-         Frontend nbd: --listen ADDR:PORT (default 127.0.0.1:10809)\n\
-         Frontend ublk: --listen ADDR:PORT (default 127.0.0.1:10810) [--io-queues N] [--queue-depth N]\n\
+         Frontend nvme: --listen ADDR:PORT (default 127.0.0.1:4420) [--io-queues N] [--max-io-size SIZE]\n\
+         Frontend nbd: --listen ADDR:PORT (default 127.0.0.1:10809) [--io-queues N] [--max-io-size SIZE]\n\
+         Frontend ublk: --listen ADDR:PORT (default 127.0.0.1:10810) [--io-queues N] [--queue-depth N] [--max-io-size SIZE]\n\
+         \x20        (--io-queues: default 4, 1..=128; sets ublk default nr_hw_queues and cubestorcli attach default via shared config, capped at runtime to min(online CPUs, threads))\n\
          Backend overlay: --local-dir DIR [--follow[=BOOL]] and one of:\n\
          \x20        --shared-dir DIR | --shared-plugin-so FILE [--shared-plugin-so-config CONFIG] | --shared-plugin-grpc ENDPOINT\n\
          \x20        [--shared-fallback-low MB] [--shared-fallback-high MB]\n\
          \x20        [--shared-cache off|all]  (default all)\n\
-         \x20        [--shared-cache-max-io SIZE]  (default 256K, 0 = unlimited)\n\
+         \x20        [--shared-cache-max-io SIZE]  (default 0 = unlimited)\n\
          \x20        [--shared-meta-cache SIZE]    (default 256M, 0 = disabled)\n\
          \x20        [--local-prealloc-window SIZE] (default 8M, 0 = disabled)\n\
          \x20        [--local-block-remap[=BOOL]]   (default true)\n\
@@ -163,6 +164,8 @@ fn print_usage() {
          \x20        writebehind requests asynchronous writeback, not durability on write.\n\
          \x20        [--local-cache-writebehind-threads-max N] (1 to 64, default 4)\n\
          \x20        [--local-cache-writebehind-threshold SIZE] (4K to 8M in multiples of 4K, default 4M)\n\
+         \x20        [--local-cache-writebehind-max-age-ms MS] (1 to 3600000, default 1000)\n\
+         \x20        [--local-cache-writebehind-max-dirty SIZE] (8M to 64G in multiples of 4K, default 256M)\n\
          Rate limit 0 = unlimited. Bandwidth accepts K/M/G (1024-based).\n\
          \x20        --vol-read-iops N --vol-read-bandwidth BYTES\n\
          \x20        --vol-write-iops N --vol-write-bandwidth BYTES\n\
@@ -497,9 +500,10 @@ fn run() -> Result<i32, String> {
         None
     };
     observe::info(format_args!(
-        "cubestord starting threads {:?} conn-batch {} metrics {} perf {} debug {} readonly {}",
+        "cubestord starting threads {:?} conn-batch {} accept-queue {} metrics {} perf {} debug {} readonly {}",
         common.threads,
         common.conn_batch,
+        common.accept_queue,
         common.collect_metrics(runtime.debug),
         common.perf,
         runtime.debug,
@@ -546,9 +550,10 @@ fn run() -> Result<i32, String> {
             }
         }
     }
-    let control = match control::ControlServer::start_with_backend(
+    let control = match control::ControlServer::start_with_accept_queue(
         control_addr,
         Some(std::sync::Arc::clone(&backend)),
+        common.accept_queue,
     ) {
         Ok(control) => control,
         Err(err) => {

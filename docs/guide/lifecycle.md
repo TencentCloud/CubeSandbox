@@ -42,7 +42,7 @@ Beyond the four `state` enum values above, a sandbox also goes through two key p
    | `SandboxCrashed` | Sandbox runtime terminated unexpectedly |
    | `PauseFailed` | Pause failed (the sandbox may still be running) |
 
-   If auto-restart is enabled, also inspect `restartStatus` (see [Section 4](#_4-restart-after-exit)).
+   Also inspect `restartStatus` to check the restart state machine (see [Section 4](#_4-restart-after-exit)).
 2. **Call `POST /sandboxes/<id>/connect`**: If the main container has exited, connect fails immediately with **`HTTP 409`** (`... is not connectable in state 'stopped'`), meaning it cannot be recovered. Sandboxes that are still booting or temporarily unreadable can still connect normally.
 
 ---
@@ -80,7 +80,7 @@ stateDiagram-v2
 | **Platform auto** | Idle timeout + `on_timeout="kill"` (default) | `running → terminated` | Applies **only while `running`**; paused sandboxes are never auto-deleted by timeout |
 | **Platform auto** | Idle timeout + `on_timeout="pause"` | `running → pausing → paused` | Automatically snapshots and suspends an idle sandbox |
 | **Platform auto** | Incoming request + `auto_resume=True` | `paused → (resuming) → running` | Transparently wakes the sandbox on authorized traffic and resets the idle timer |
-| **Internal fault** | Process exit / OOM / liveness probe failure | `running → unknown` | Stays stopped by default; with `OnFailure` / `Always`, cold-restarts back to `running` with backoff |
+| **Internal fault** | Process exit / OOM / liveness probe failure | `running → unknown` | Cold-restarts back to `running` with backoff under the default `OnFailure` (clean `exit 0` or explicit `Never` stays stopped) |
 
 ---
 
@@ -161,22 +161,50 @@ sandbox = Sandbox.create(
 )
 ```
 
-**`timeout` values** (in **seconds** — note E2B uses `timeoutMs` in milliseconds):
+`timeout` sets the sandbox idle timeout in seconds. E2B uses milliseconds for `timeoutMs`.
 
-| `timeout` value | Behavior |
+- If omitted, the cluster's default idle timeout applies. The default is `-1`.
+- A positive integer `N` triggers `on_timeout` after `N` idle seconds.
+- `-1` (`NEVER_TIMEOUT`) disables idle timeouts.
+- `0` starts the timeout check immediately. The sandbox is not destroyed synchronously.
+
+> You can change the cluster default in the CubeMaster configuration file. See [Cluster default idle timeout](#cluster-default-idle-timeout-default-timeout-insec).
+
+### Resetting the idle timer
+
+Cube updates the sandbox's last activity time based on **inbound TCP traffic forwarded to mapped sandbox ports**.
+
+| Operation | Resets the idle timer? |
 | --- | --- |
-| Omitted | Uses CubeMaster's `cubelet_conf.default_timeout_insec` (defaults to `-1`, meaning **never** times out; if set to a positive integer `N`, times out after `N` idle seconds — see [Cluster default idle timeout](#cluster-default-idle-timeout-default-timeout-insec)) |
-| `NEVER_TIMEOUT` (`-1`) | **Never** times out (Python: `from cubesandbox import NEVER_TIMEOUT`; Go: `cubesandbox.NeverTimeout`) |
-| `0` | Immediately eligible for timeout (still goes through normal policy checks; not synchronous destroy) |
-| Positive integer `N` | Fires `on_timeout` after **N seconds** of idle time |
+| Run a command with `commands.run()` | ✅ |
+| Execute code with `run_code()` | ✅ |
+| Upload or download files | ✅ |
+| Access a web service exposed by the sandbox | ✅ |
+| Query sandbox information with `get_info()` | ❌ |
+| Perform continuous CPU computations inside the sandbox | ❌ |
+| Call an external API from inside the sandbox | ❌ |
 
-**What counts as activity?**
-The compute node tracks **inbound TCP packets forwarded to mapped sandbox ports** (including SDK traffic and probes over those ports) to renew the idle timer. Pure CPU computation, unmapped traffic, egress replies, and control-plane queries (like `get_info`) do **not** renew it. Raise `timeout` beforehand for long-running tasks with no inbound traffic.
+**CPU activity inside the sandbox does not reset the idle timer** because Cube cannot tell whether the CPU is idle or performing useful work.
 
-**`on_timeout` and `auto_resume` behavior**:
-- **`on_timeout="kill"` (default)**: Applies only while `running`. A paused sandbox is never automatically deleted by timeout.
-- **`on_timeout="pause"` + `auto_resume=True`**: Auto-pauses when idle; when an authorized request arrives, CubeProxy asks CubeMaster to wake it, forwards the request once ready, and **resets the idle timer** — enabling endless "run → idle pause → wake" cycles. On the wake path, unauthorized requests receive `403`, non-restorable sandboxes receive `502`, and a busy Master returns `503` + `Retry-After: 2`.
-- **`auto_resume=False`** (default): The sandbox stays `paused` until you explicitly call `Sandbox.connect()`.
+> For long-running tasks like these, call `sb.set_timeout()` to adjust the timeout before submitting the task.
+
+### What happens when a sandbox times out?
+
+**By default, Cube destroys a running sandbox when its idle timeout expires.** `on_timeout` determines what happens when the sandbox times out.
+
+- **`"kill"` (default)** destroys the sandbox and releases its resources.
+- **`"pause"`** saves a snapshot and pauses the sandbox.
+
+Idle timeouts apply only to running sandboxes. Whether paused manually or automatically, a paused sandbox will never be destroyed by an idle timeout.
+
+#### How does a paused sandbox resume?
+
+`auto_resume` controls whether a new request can wake a paused sandbox. It cannot restore a destroyed sandbox.
+
+- With **`False` (default)**, ordinary requests leave the sandbox paused. You must resume it manually.
+- With **`True`**, an authorized request automatically resumes the sandbox and resets the idle timer.
+
+> During automatic resume, CubeProxy returns `403` for unauthorized requests and `502` if CubeMaster confirms it cannot restore the sandbox. If CubeMaster is busy, CubeProxy returns `503` with `Retry-After: 2`. Retry after two seconds.
 
 End-to-end examples in the repository:
 - Auto-pause + auto-resume: [`examples/code-sandbox-quickstart/auto-resume.py`](https://github.com/tencentcloud/CubeSandbox/blob/master/examples/code-sandbox-quickstart/auto-resume.py)
@@ -187,23 +215,22 @@ End-to-end examples in the repository:
 
 ## 4. Restart after exit
 
-You can set `restartPolicy` on create to automatically restart a sandbox when its main process exits or a liveness probe fails (matching Kubernetes semantics). Restarts operate on the **entire microVM**: disk, network, volume mounts, and sandbox ID are preserved, while memory is cold-started fresh.
+Automatic restart on failure is enabled by default (`restartPolicy: "OnFailure"`): a sandbox restarts when its main process exits abnormally, runs out of memory, or crashes, while a clean exit (`0`) stays stopped. Restarts operate on the **entire microVM**: disk, network, volume mounts, and sandbox ID are preserved, while memory is cold-started fresh.
 
 | `restartPolicy` | When it restarts |
 | --- | --- |
-| `Never` (default) | Never restarts (combining `Never` with a liveness probe is rejected with `400`) |
-| `OnFailure` | Non-zero exit, OOM, sandbox crash, or failed liveness probe |
+| `OnFailure` (default) | Non-zero exit, OOM, sandbox crash, or failed liveness probe |
 | `Always` | Any exit (including exit code `0`) or failed liveness probe |
+| `Never` | Never restarts (cannot be combined with a liveness probe) |
 
 ### Backoff and liveness probes
 
-Repeated failures back off exponentially starting at `10s` (doubling up to `300s`). Running stably for **10 minutes** resets the restart counter. Restarts stop once `maxRestarts` is reached (`0` = unlimited by default, subject to the cluster-wide `cubelet_conf.max_restarts_cap`).
+Repeated failures back off exponentially starting at `10s` (doubling up to `300s`). Running stably for **10 minutes** resets the restart counter. Restarts stop once `maxRestarts` is reached (`0` = unlimited by default).
 
-If no probe is specified and the image exposes `envd` (port `49983`), the node probes `GET /health` automatically. Custom probes support either `httpGet` or `tcpSocket`:
+By default, restarts are triggered solely by the container main process state — no liveness probe runs unless you configure one. If an application inside the sandbox can hang while the main process stays alive, add an optional `livenessProbe` (`httpGet` or `tcpSocket`, choose one):
 
 ```json
 {
-  "restartPolicy": "OnFailure",
   "restartBackoff": {
     "initialIntervalSecond": 10,
     "multiplier": 2,

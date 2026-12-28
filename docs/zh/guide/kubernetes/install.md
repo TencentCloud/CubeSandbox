@@ -399,7 +399,7 @@ cubeCubestor:
 
 ## 下一步
 
-- **核对[平台全局出网策略](../network-policy.md#平台全局出网策略)**：核对各节点 `deny_out` 覆盖宿主机和管控服务，且不阻断所需 DNS 和共享服务。先在灰度节点将 `deny_enabled` 设为 `true`。新节点如需执行黑名单，请在允许调度前用 `sudo cubevsmapdump --map global_deny_out` 核对生效网段。
+- **核对[平台全局出网策略](../network-policy.md#平台全局出网策略)**：核对各节点 `deny_out` 覆盖宿主机和管控服务，且不阻断所需 DNS 和共享服务。先在灰度节点将 `deny_enabled` 设为 `true`。新节点如需执行黑名单，请在允许调度前用 `sudo cubevsmapdump --map global_deny_out` 核对生效网段。新节点使用打包默认值 `dns_learn_server_ip_check_enabled: true`；DNS 学习语义见同一页。
 - [Kubernetes 部署概览](./index.md)
 - [架构说明](./architecture.md)
 - [升级](./upgrade.md)

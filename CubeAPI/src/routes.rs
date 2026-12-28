@@ -499,7 +499,11 @@ mod tests {
                 return StatusCode::GATEWAY_TIMEOUT.into_response();
             }
             let code = match (key, path) {
-                ("valid-key", "/sandboxes" | "/v2/sandboxes") => 200,
+                ("valid-key", "/sandboxes" | "/v2/sandboxes") => {
+                    assert_eq!(body["resources"]["cpu"], "4000m");
+                    assert_eq!(body["resources"]["mem"], "4096Mi");
+                    200
+                }
                 ("unsupported-runtime", "/sandboxes") => 130400,
                 ("different", "/v2/sandboxes") => 130650,
                 ("active", "/sandboxes") => 130651,
@@ -558,7 +562,9 @@ mod tests {
                 .json(&json!({"templateID": "base"}))
         };
         for path in ["/sandboxes", "/v2/sandboxes"] {
-            let resp = create(path, "valid-key").await;
+            let resp = create(path, "valid-key")
+                .json(&json!({"templateID": "base", "cpuCount": 4, "memoryMB": 4096}))
+                .await;
             assert_eq!(resp.status_code(), StatusCode::CREATED);
             assert_eq!(resp.json::<Value>()["sandboxID"], "sb-original");
             assert_eq!(resp.json::<Value>()["trafficAccessToken"], "live-token");
@@ -619,6 +625,8 @@ mod tests {
         for body in [
             json!({"templateID": "base", "mcp": {"arxiv": {}}}),
             json!({"templateID": "base", "secure": false}),
+            json!({"templateID": "base", "cpu": 4000, "cpuCount": 2}),
+            json!({"templateID": "base", "memory": 2048, "memoryMB": 4096}),
         ] {
             let response = create("/sandboxes", "invalid-options").json(&body).await;
             assert_eq!(response.status_code(), StatusCode::BAD_REQUEST);
@@ -790,6 +798,7 @@ mod tests {
     ) -> (TestServer, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use axum::{
             extract::{Path, State},
+            response::IntoResponse,
             routing::get,
         };
 
@@ -828,18 +837,40 @@ mod tests {
             }
         }
 
-        async fn delete_snapshot(State(m): Mock, Path(id): Path<String>) -> Json<Value> {
+        async fn delete_snapshot(State(m): Mock, Path(id): Path<String>) -> impl IntoResponse {
             m.calls
                 .lock()
                 .unwrap()
                 .push(format!("delete_snapshot:{id}"));
-            Json(serde_json::json!({
-                "RequestID": "req-1",
-                "ret": { "ret_code": 0, "ret_msg": "success" },
-                "snapshot_id": id,
-                "operation_id": "op-1",
-                "status": "READY"
-            }))
+            // CubeMaster sends business errors in an HTTP 200 envelope without an operation.
+            let rejection = |code, message: &str| {
+                Json(serde_json::json!({
+                    "RequestID": "req-1",
+                    "ret": { "ret_code": code, "ret_msg": message }
+                }))
+                .into_response()
+            };
+            match id.as_str() {
+                "snap-busy" => rejection(130409, "snapshot snap-busy is already deleting"),
+                "snap-unavailable" => rejection(130503, "snapshot store unavailable"),
+                "snap-missing" => rejection(130404, "snapshot not found"),
+                "snap-failed" => rejection(130593, "context deadline exceeded"),
+                "snap-http-error" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                "snap-ready" => Json(serde_json::json!({
+                    "RequestID": "req-1",
+                    "ret": { "ret_code": 200, "ret_msg": "success" },
+                    "operation": { "snapshot_id": id, "operation_id": "op-ready", "status": "READY" }
+                }))
+                .into_response(),
+                _ => Json(serde_json::json!({
+                    "RequestID": "req-1",
+                    "ret": { "ret_code": 0, "ret_msg": "success" },
+                    "snapshot_id": id,
+                    "operation_id": "op-1",
+                    "status": "READY"
+                }))
+                .into_response(),
+            }
         }
 
         async fn delete_template(State(m): Mock, Json(body): Json<Value>) -> Json<Value> {
@@ -970,6 +1001,79 @@ mod tests {
         assert_eq!(resp.status_code(), StatusCode::NO_CONTENT);
         assert_eq!(resp.header("x-operation-id"), "op-1");
         assert_eq!(*calls.lock().unwrap(), vec!["delete_snapshot:snap-abc"]);
+    }
+
+    #[tokio::test]
+    async fn delete_by_snap_id_preserves_conflict_with_or_without_snapshot_only() {
+        for snapshot_only in [false, true] {
+            let (server, calls) = delete_routing_server(vec![], false).await;
+            let mut request = server.delete("/templates/snap-busy");
+            if snapshot_only {
+                request = request.add_query_param("snapshot_only", "true");
+            }
+            let resp = request.await;
+
+            assert_eq!(*calls.lock().unwrap(), vec!["delete_snapshot:snap-busy"]);
+            assert_eq!(resp.status_code(), StatusCode::CONFLICT, "{}", resp.text());
+            let error: crate::models::ApiError = resp.json();
+            assert_eq!(error.code, 409);
+            assert_eq!(error.message, "snapshot snap-busy is already deleting");
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_only_delete_maps_master_unavailable_to_retryable_503() {
+        let (server, calls) = delete_routing_server(vec![], false).await;
+        let resp = server
+            .delete("/templates/snap-unavailable")
+            .add_query_param("snapshot_only", "true")
+            .await;
+
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["delete_snapshot:snap-unavailable"]
+        );
+        assert_eq!(resp.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.header(RETRY_AFTER), "1");
+        let error: crate::models::ApiError = resp.json();
+        assert_eq!(error.code, 503);
+        assert_eq!(error.message, "snapshot store unavailable");
+    }
+
+    #[tokio::test]
+    async fn snapshot_only_delete_preserves_not_found_and_server_errors() {
+        for (id, status) in [
+            ("snap-missing", StatusCode::NOT_FOUND),
+            ("snap-failed", StatusCode::INTERNAL_SERVER_ERROR),
+            ("snap-http-error", StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            let (server, calls) = delete_routing_server(vec![], false).await;
+            let resp = server
+                .delete(&format!("/templates/{id}"))
+                .add_query_param("snapshot_only", "true")
+                .await;
+            assert_eq!(resp.status_code(), status, "{id}: {}", resp.text());
+            let error: crate::models::ApiError = resp.json();
+            assert_eq!(error.code, i32::from(status.as_u16()));
+            assert_eq!(
+                *calls.lock().unwrap(),
+                vec![format!("delete_snapshot:{id}")]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_only_delete_returns_operation_id_on_success() {
+        let (server, calls) = delete_routing_server(vec![], false).await;
+        let resp = server
+            .delete("/templates/snap-ready")
+            .add_query_param("snapshot_only", "true")
+            .await;
+
+        assert_eq!(*calls.lock().unwrap(), vec!["delete_snapshot:snap-ready"]);
+        assert_eq!(resp.status_code(), StatusCode::NO_CONTENT);
+        assert_eq!(resp.header("x-operation-id"), "op-ready");
+        assert!(resp.text().is_empty());
     }
 
     #[tokio::test]
@@ -1916,6 +2020,371 @@ mod tests {
         let body: Vec<Value> = response.json();
         let states: Vec<_> = body.iter().filter_map(|sb| sb["state"].as_str()).collect();
         assert_eq!(states, ["pausing"]);
+    }
+
+    /// E2B Python SDK >= 2.67.0 unconditionally reads `pausedRetentionSeconds`
+    /// and `expiresAt` from both `ListedSandbox` and `SandboxDetail`, raising
+    /// `KeyError` when either key is omitted. Both keys must stay present as
+    /// explicit JSON `null` on all list and detail routes when no paused
+    /// retention policy is configured.
+    #[tokio::test]
+    async fn sandbox_list_and_detail_routes_include_nullable_paused_retention_fields() {
+        async fn list_handler(Json(_request): Json<Value>) -> Json<Value> {
+            Json(serde_json::json!({
+                "requestID": "req-list",
+                "ret": { "ret_code": 0, "ret_msg": "ok" },
+                "size": 1,
+                "data": [{
+                    "sandbox_id": "sb-e2b",
+                    "host_id": "h1",
+                    "status": 1,
+                    "template_id": "tpl-1"
+                }]
+            }))
+        }
+
+        async fn info_handler() -> Json<Value> {
+            Json(serde_json::json!({
+                "requestID": "req-info",
+                "ret": { "ret_code": 0, "ret_msg": "ok" },
+                "data": [{
+                    "sandbox_id": "sb-e2b",
+                    "host_id": "h1",
+                    "status": 1,
+                    "template_id": "tpl-1",
+                    "cpu_count": 2,
+                    "memory_mb": 1024,
+                    "disk_size_mb": 2048
+                }]
+            }))
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock CubeMaster listener should bind");
+        let address = listener.local_addr().expect("mock CubeMaster address");
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/cube/sandbox/list", post(list_handler))
+                    .route("/cube/sandbox/info", axum::routing::get(info_handler)),
+            )
+            .await
+            .expect("mock CubeMaster server should run");
+        });
+
+        let config = ServerConfig {
+            cubemaster_url: format!("http://{address}"),
+            ..Default::default()
+        };
+        let state = AppState::new(config, arc(NoopLogger)).await;
+        let server = TestServer::new(build_router(state)).expect("router should build");
+
+        for path in ["/sandboxes", "/v2/sandboxes"] {
+            let response = server.get(path).await;
+            assert_eq!(response.status_code(), StatusCode::OK, "{path}");
+            let body: Vec<Value> = response.json();
+            assert_eq!(body.len(), 1, "{path}");
+            let obj = body[0].as_object().expect("list item should be object");
+            assert_eq!(
+                obj.get("pausedRetentionSeconds"),
+                Some(&Value::Null),
+                "{path} must serialize explicit null pausedRetentionSeconds"
+            );
+            assert_eq!(
+                obj.get("expiresAt"),
+                Some(&Value::Null),
+                "{path} must serialize explicit null expiresAt"
+            );
+        }
+
+        let detail_resp = server.get("/sandboxes/sb-e2b").await;
+        assert_eq!(detail_resp.status_code(), StatusCode::OK);
+        let detail_body: Value = detail_resp.json();
+        let detail_obj = detail_body
+            .as_object()
+            .expect("detail response should be object");
+        assert_eq!(
+            detail_obj.get("pausedRetentionSeconds"),
+            Some(&Value::Null),
+            "GET /sandboxes/{{id}} must serialize explicit null pausedRetentionSeconds"
+        );
+        assert_eq!(
+            detail_obj.get("expiresAt"),
+            Some(&Value::Null),
+            "GET /sandboxes/{{id}} must serialize explicit null expiresAt"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_routes_accept_e2b_cpu_count_and_memory_mb_and_reject_conflicts() {
+        use axum::{extract::State, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Capture {
+            bodies: Arc<Mutex<Vec<Value>>>,
+        }
+
+        async fn create_handler(
+            State(capture): State<Capture>,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            capture.bodies.lock().unwrap().push(body);
+            Json(serde_json::json!({
+                "requestID": "req-create",
+                "sandbox_id": "sb-e2b-size",
+                "ret": { "ret_code": 0, "ret_msg": "ok" }
+            }))
+        }
+
+        let captured = Capture::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock CubeMaster listener should bind");
+        let address = listener.local_addr().expect("mock CubeMaster address");
+        let server_capture = captured.clone();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/cube/sandbox", post(create_handler))
+                    .with_state(server_capture),
+            )
+            .await
+            .expect("mock CubeMaster server should run");
+        });
+
+        let config = ServerConfig {
+            cubemaster_url: format!("http://{address}"),
+            ..Default::default()
+        };
+        let state = AppState::new(config, arc(NoopLogger)).await;
+        let server = TestServer::new(build_router(state)).expect("router should build");
+
+        for path in ["/sandboxes", "/v2/sandboxes"] {
+            let resp = server
+                .post(path)
+                .json(&serde_json::json!({
+                    "templateID": "tpl-1",
+                    "cpuCount": 4,
+                    "memoryMB": 4096
+                }))
+                .await;
+            assert_eq!(
+                resp.status_code(),
+                StatusCode::CREATED,
+                "{path}: {}",
+                resp.text()
+            );
+        }
+
+        let matching = server
+            .post("/v2/sandboxes")
+            .json(&serde_json::json!({
+                "templateID": "tpl-1",
+                "cpu": 4000,
+                "cpuCount": 4,
+                "memory": 2048,
+                "memoryMB": 2048
+            }))
+            .await;
+        assert_eq!(
+            matching.status_code(),
+            StatusCode::CREATED,
+            "{}",
+            matching.text()
+        );
+
+        for (path, payload, expected_msg) in [
+            (
+                "/sandboxes",
+                serde_json::json!({"templateID": "tpl-1", "cpu": 4000, "cpuCount": 2}),
+                "conflicting cpu",
+            ),
+            (
+                "/v2/sandboxes",
+                serde_json::json!({"templateID": "tpl-1", "memory": 2048, "memoryMB": 4096}),
+                "conflicting memory",
+            ),
+            (
+                "/v2/sandboxes",
+                serde_json::json!({"templateID": "tpl-1", "cpuCount": 0}),
+                "cpuCount must be a positive integer",
+            ),
+            (
+                "/sandboxes",
+                serde_json::json!({"templateID": "tpl-1", "memoryMB": 0}),
+                "memoryMB must be a positive integer",
+            ),
+            (
+                "/v2/sandboxes",
+                serde_json::json!({"templateID": "tpl-1", "cpuCount": u32::MAX}),
+                "overflows millicores",
+            ),
+        ] {
+            let resp = server.post(path).json(&payload).await;
+            assert_eq!(
+                resp.status_code(),
+                StatusCode::BAD_REQUEST,
+                "{path}: {}",
+                resp.text()
+            );
+            let err: crate::models::ApiError = resp.json();
+            assert_eq!(err.code, 400);
+            assert!(
+                err.message.contains(expected_msg),
+                "{path} expected '{expected_msg}' in '{}'",
+                err.message
+            );
+        }
+
+        let bodies = captured.bodies.lock().unwrap();
+        assert_eq!(
+            bodies.len(),
+            3,
+            "only the 3 valid create requests should reach CubeMaster"
+        );
+        for (idx, expected_mem) in [(0, "4096Mi"), (1, "4096Mi"), (2, "2048Mi")] {
+            assert_eq!(bodies[idx]["resources"]["cpu"], serde_json::json!("4000m"));
+            assert_eq!(
+                bodies[idx]["resources"]["mem"],
+                serde_json::json!(expected_mem)
+            );
+            assert!(bodies[idx].get("cpuCount").is_none());
+            assert!(bodies[idx].get("memoryMB").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn list_sandboxes_v2_supports_template_started_after_order_and_rejects_invalid_queries() {
+        async fn list_handler(Json(_request): Json<Value>) -> Json<Value> {
+            Json(serde_json::json!({
+                "requestID": "req-list",
+                "ret": { "ret_code": 0, "ret_msg": "ok" },
+                "size": 1,
+                "data": [
+                    {
+                        "sandbox_id": "sb-1",
+                        "host_id": "h",
+                        "status": 1,
+                        "template_id": "tpl-py",
+                        "started_at": "2026-05-01T09:00:00Z",
+                        "annotations": { "cube.master.appsnapshot.template.alias": "python" }
+                    },
+                    {
+                        "sandbox_id": "sb-2",
+                        "host_id": "h",
+                        "status": 1,
+                        "template_id": "tpl-py",
+                        "started_at": "2026-05-01T10:00:00Z",
+                        "annotations": { "cube.master.appsnapshot.template.alias": "python" }
+                    },
+                    {
+                        "sandbox_id": "sb-3",
+                        "host_id": "h",
+                        "status": 1,
+                        "template_id": "tpl-py",
+                        "started_at": "2026-05-01T11:00:00Z",
+                        "annotations": { "cube.master.appsnapshot.template.alias": "python" }
+                    },
+                    {
+                        "sandbox_id": "sb-4",
+                        "host_id": "h",
+                        "status": 1,
+                        "template_id": "tpl-py",
+                        "started_at": "2026-05-01T12:00:00Z",
+                        "annotations": { "cube.master.appsnapshot.template.alias": "python" }
+                    },
+                    {
+                        "sandbox_id": "sb-other",
+                        "host_id": "h",
+                        "status": 1,
+                        "template_id": "tpl-node",
+                        "started_at": "2026-05-01T13:00:00Z",
+                        "annotations": { "cube.master.appsnapshot.template.alias": "node" }
+                    }
+                ]
+            }))
+        }
+
+        let server = sandbox_list_server(list_handler).await;
+
+        let page1 = server
+            .get("/v2/sandboxes")
+            .add_query_param("template", "python")
+            .add_query_param("startedAfter", "2026-05-01T10:00:00+00:00")
+            .add_query_param("order", "desc")
+            .add_query_param("limit", "2")
+            .await;
+        assert_eq!(page1.status_code(), StatusCode::OK, "{}", page1.text());
+        let cursor = page1
+            .headers()
+            .get("x-next-token")
+            .expect("page 1 must emit x-next-token")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let body1: Vec<Value> = page1.json();
+        let ids1: Vec<&str> = body1
+            .iter()
+            .map(|sb| sb["sandboxID"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids1, vec!["sb-4", "sb-3"]);
+
+        let page2 = server
+            .get("/v2/sandboxes")
+            .add_query_param("template", "python")
+            .add_query_param("startedAfter", "2026-05-01T10:00:00Z")
+            .add_query_param("order", "desc")
+            .add_query_param("nextToken", &cursor)
+            .add_query_param("limit", "2")
+            .await;
+        assert_eq!(page2.status_code(), StatusCode::OK, "{}", page2.text());
+        assert!(page2.headers().get("x-next-token").is_none());
+        let body2: Vec<Value> = page2.json();
+        let ids2: Vec<&str> = body2
+            .iter()
+            .map(|sb| sb["sandboxID"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids2, vec!["sb-2"]);
+
+        // Reusing a desc cursor with asc or omitted order must return 400.
+        for bad_order in [Some("asc"), None] {
+            let mut req = server
+                .get("/v2/sandboxes")
+                .add_query_param("nextToken", &cursor);
+            if let Some(o) = bad_order {
+                req = req.add_query_param("order", o);
+            }
+            let resp = req.await;
+            assert_eq!(resp.status_code(), StatusCode::BAD_REQUEST);
+            let err: crate::models::ApiError = resp.json();
+            assert_eq!(err.code, 400);
+        }
+
+        // snake_case alias started_after works too.
+        let snake = server
+            .get("/v2/sandboxes")
+            .add_query_param("template", "tpl-node")
+            .add_query_param("started_after", "2026-05-01T13:00:00Z")
+            .await;
+        assert_eq!(snake.status_code(), StatusCode::OK);
+        let snake_body: Vec<Value> = snake.json();
+        assert_eq!(snake_body.len(), 1);
+        assert_eq!(snake_body[0]["sandboxID"], "sb-other");
+
+        // Invalid order or startedAfter returns 400.
+        for (key, value) in [("order", "sideways"), ("startedAfter", "not-a-timestamp")] {
+            let resp = server
+                .get("/v2/sandboxes")
+                .add_query_param(key, value)
+                .await;
+            assert_eq!(resp.status_code(), StatusCode::BAD_REQUEST, "{key}={value}");
+            let err: crate::models::ApiError = resp.json();
+            assert_eq!(err.code, 400);
+        }
     }
 
     async fn sandbox_list_server<F, Fut>(list_handler: F) -> TestServer

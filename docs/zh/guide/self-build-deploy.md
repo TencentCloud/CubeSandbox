@@ -365,7 +365,7 @@ sudo rm -rf /usr/local/services/cubetoolbox
 | `ONE_CLICK_RUNTIME_DIR` | `/var/run/cube-sandbox-one-click` | PID 和运行时文件目录 |
 | `ONE_CLICK_LOG_DIR` | `/var/log/cube-sandbox-one-click` | 进程标准输出/错误日志目录 |
 
-全局黑名单只在各计算节点的 `Cubelet/dynamicconf/conf.yaml` 中修改。升级（`--mode=upgrade`）会完整保留 `common.global_egress_policy`、`common.default_dns_servers` 和 `common.operator_allow_out`（`--mode=install` 会重置为打包默认值）；缺少整个策略块时默认关闭并预填 14 条 IPv4 网段（详见[平台全局出网策略](./network-policy.md#平台全局出网策略)）。Cubelet 热加载 `common.global_egress_policy`，重启后读取新的 `common.operator_allow_out`。存量沙箱保留原放行项，直到其网络策略更新或重新安装。
+节点本地出网配置只在各计算节点的 `Cubelet/dynamicconf/conf.yaml` 中修改。黑名单、运维放行和 DNS 学习开关（含升级保留与全新安装默认 `true`）见[平台全局出网策略](./network-policy.md#平台全局出网策略)。
 
 ### 数据库与缓存
 

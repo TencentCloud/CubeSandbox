@@ -24,7 +24,7 @@ After a successful commit, CubeMaster generates a new `tpl-...` template ID and 
 
 Multi-node availability and `tpl redo` behavior depend on the source sandbox's storage backend:
 
-- **Shared backends (`cubestor`, `jfs`)**: Committed templates are usable across all host-compatible nodes directly from shared storage without copying snapshot data. Scheduling automatically filters to compatible nodes, and `tpl redo` is supported for preparing peer nodes (such as verifying publish state or pre-caching read-only base artifacts where needed) without rebuilding the snapshot.
+- **Shared backends (`cubestor`, `jfs`)**: Committed templates can be used directly from shared storage on any compatible node without copying snapshot data, and remain usable on compatible nodes even after the source node is removed. Scheduling automatically limits placement to compatible nodes (see [Machine types](../node-operations.md#machine-types)), and `tpl redo` prepares peer nodes without rebuilding the snapshot.
 - **Local backend (`xfs`)**: Committed templates remain pinned to their origin node as a single-node `READY` template with no cross-node snapshot distribution. Cross-node `tpl redo` is rejected.
 
 > **Upgrade note:** Committed templates created before cross-node commit metadata (`origin_sandbox_id` and frozen host facts) was persisted do not support cross-node `tpl redo`; re-commit the sandbox if cross-node reuse is needed.

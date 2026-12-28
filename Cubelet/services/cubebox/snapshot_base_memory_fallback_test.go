@@ -615,3 +615,69 @@ func TestCommitCubestorVolumeType(t *testing.T) {
 		assert.Equal(t, tc.want, commitCubestorVolumeType(tc.templateID), "templateID=%q", tc.templateID)
 	}
 }
+
+func TestCubestorMissingBaseDegradesToSparseFull(t *testing.T) {
+	t.Run("commit_fallback_on_cow_object_missing", func(t *testing.T) {
+		installCommitMemoryTestHooks(t)
+		cb := &cubeboxstore.CubeBox{Metadata: cubeboxstore.Metadata{ID: "sb-cubestor-commit-missing"}}
+		cb.BindRestoreBase("snap-missing")
+		base := &storage.CowSnapshotObject{Name: "tpl-snap-missing-memory", Kind: storage.CowKindSnapshot, SizeBytes: 4096}
+		resolveBaseMemoryObjectFn = func(context.Context, *cubeboxstore.CubeBox, string) (*storage.CowSnapshotObject, error) {
+			return base, nil
+		}
+		resolveRestoreBaseMemoryObjectFn = func(context.Context, *cubeboxstore.CubeBox, string) (*storage.CowSnapshotObject, error) {
+			return nil, ErrNoBaseMemoryForIncremental
+		}
+		getImportedSandboxMemoryFor = func(context.Context, string, string) (*storage.CowSnapshotObject, error) {
+			return nil, nil
+		}
+		commitMemoryFromBaseFor = func(context.Context, string, *storage.CowSnapshotObject, string, uint64) (*storage.CowSnapshotObject, error) {
+			return nil, &storage.CowObjectMissingError{VolumeName: base.Name, Kind: storage.CowKindSnapshot, Cause: errors.New("not found")}
+		}
+		created := false
+		createMemoryVolumeFor = func(_ context.Context, gotBackend, id string, _ uint64) (*storage.CowSnapshotObject, error) {
+			created = true
+			assert.Equal(t, cow.BackendCubestor, gotBackend)
+			return &storage.CowSnapshotObject{Name: "full-" + id, Kind: storage.CowKindVolume}, nil
+		}
+
+		obj, snapType, err := prepareCommitMemoryArtifact(
+			storage.WithCubestorVolumeType(context.Background(), storage.CubestorVolumeTypeSnapshot),
+			log.G(context.Background()), cb, "snap-new", 4096, cow.BackendCubestor,
+		)
+		require.NoError(t, err)
+		assert.Equal(t, snapshotTypeSparseFull, snapType)
+		assert.True(t, created)
+		require.NotNil(t, obj)
+	})
+
+	t.Run("pause_fallback_on_cow_object_missing", func(t *testing.T) {
+		installCommitMemoryTestHooks(t)
+		cb := &cubeboxstore.CubeBox{Metadata: cubeboxstore.Metadata{ID: "sb-cubestor-pause-missing"}}
+		cb.BindRestoreBase("snap-missing")
+		base := &storage.CowSnapshotObject{Name: "tpl-snap-missing-memory", Kind: storage.CowKindSnapshot, SizeBytes: 4096}
+		resolveBaseMemoryObjectFn = func(context.Context, *cubeboxstore.CubeBox, string) (*storage.CowSnapshotObject, error) {
+			return base, nil
+		}
+		getImportedSandboxMemoryFor = func(context.Context, string, string) (*storage.CowSnapshotObject, error) {
+			return nil, nil
+		}
+		commitMemoryFromBaseFor = func(context.Context, string, *storage.CowSnapshotObject, string, uint64) (*storage.CowSnapshotObject, error) {
+			return nil, &storage.CowObjectMissingError{VolumeName: base.Name, Kind: storage.CowKindSnapshot, Cause: errors.New("not found")}
+		}
+		created := false
+		createMemoryVolumeFor = func(_ context.Context, gotBackend, id string, _ uint64) (*storage.CowSnapshotObject, error) {
+			created = true
+			assert.Equal(t, cow.BackendCubestor, gotBackend)
+			return &storage.CowSnapshotObject{Name: "full-" + id, Kind: storage.CowKindVolume}, nil
+		}
+
+		obj, snapType, err := preparePauseMemoryArtifact(
+			context.Background(), log.G(context.Background()), cb, "snap-pause-new", "snap-missing", 4096, cow.BackendCubestor,
+		)
+		require.NoError(t, err)
+		assert.Equal(t, snapshotTypeSparseFull, snapType)
+		assert.True(t, created)
+		require.NotNil(t, obj)
+	})
+}

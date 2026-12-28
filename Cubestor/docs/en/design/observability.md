@@ -10,7 +10,7 @@ Frontend startup logs include the bound address, for example `listening nbd tcp 
 
 Metrics are enabled by default (`metrics = true`) and exposed over HTTP at `/metrics` on `metrics-listen` (default `127.0.0.1:19092`; set `metrics-listen = off` or `CUBESTOR_METRICS_LISTEN=off` to disable). `--debug` also enables collection. `--stats-file` is atomically replaced with Prometheus text roughly every ten seconds and after `SIGUSR1`.
 
-The output includes frontend and backend request counts, bytes, errors, latency buckets, and NBD connection counts. With metrics disabled, counters remain zero.
+The output includes frontend and backend request counts, bytes, errors, latency buckets, NBD connection counts, and accept-queue rejection counters (`cubestor_control_rejected_total`, `cubestor_ublk_control_rejected_total`, `cubestor_nbd_handshake_rejected_total`, and `cubestor_nvme_handshake_rejected_total`). With metrics disabled (`metrics = false`), I/O and connection counters remain zero, while accept-queue rejection counters still increment so queue overflows remain visible in `/metrics` and `STATS`.
 
 ## Stats channel
 

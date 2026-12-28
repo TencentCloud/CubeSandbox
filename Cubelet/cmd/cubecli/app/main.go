@@ -12,6 +12,7 @@ import (
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/urfave/cli/v2"
 
+	configcmd "github.com/tencentcloud/CubeSandbox/Cubelet/cmd/cubecli/commands/config"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/cmd/cubecli/commands/container"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/cmd/cubecli/commands/ctrcommands"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/cmd/cubecli/commands/cubebox"
@@ -87,6 +88,7 @@ func New() *cli.App {
 	}
 	app.Commands = append([]*cli.Command{
 		version.Command,
+		configcmd.Command,
 		container.Command,
 		container.ExecCommand,
 		cubebox.Command,

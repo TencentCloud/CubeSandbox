@@ -11,13 +11,14 @@ CubeSandbox control-plane services run as stateless Deployments and roll with st
 | Toolchain artifacts only (shim / kernel / guest) | Bump only the matching Installer image tags (can also be batched via `nodeRollout`) | **None** (Big Pod is not recreated; affects newly created sandboxes only) |
 
 ::: tip Before you upgrade
-- **Preserve egress settings:** Back up each node's `Cubelet/dynamicconf/conf.yaml`. Upgrades and Pod recreation using the same toolbox hostPath preserve the entire `common.global_egress_policy` block. A missing block defaults to enforcement off with 14 prefilled CIDRs. Helm does not manage this policy. Keep DNS and `cubeNode.operatorAllowOut` in `-f runtime-values.yaml` on every upgrade; use `[]` to clear operator grants.
-- **Upgrading from `v0.9.0` or earlier:** Introduces node-local `global_deny_out` configured in `Cubelet/dynamicconf/conf.yaml` (`common.global_egress_policy`, hot-reloaded by Cubelet; `deny_enabled` defaults to `false`). Node-local `cubeNode.operatorAllowOut` (`common.operator_allow_out`) remains supported for both fresh installs and upgrades (supporting IPv4 CIDRs as well as `<ip>[/32]:<port>:tcp|udp` and `<ip>[/32]:icmp`), layered into sandbox-level `allow_out_v3` while preserving L7 interception. As in `v0.9.0`, effective IPv4 resolvers (default or custom) receive sandbox UDP/TCP 53 grants on demand when domain or L7 domain rules are configured. Before enabling per-node denies (`deny_enabled: true`), ensure `deny_out` does not cover required DNS resolvers or `operatorAllowOut` targets. See the [upgrade plan](../network-policy.md#upgrade-from-v0-9-0).
+- **Preserve egress settings:** Back up each node's `Cubelet/dynamicconf/conf.yaml`. Same-node upgrades preserve node-local network settings, including `common.dns_learn_server_ip_check_enabled` (missing key staged as `false`). After upgrade the node keeps the previous DNS learning path until an operator sets that key to `true`. See [platform global egress policy](../network-policy.md#platform-global-egress-policy). Keep DNS and `cubeNode.operatorAllowOut` in `-f runtime-values.yaml` on every upgrade; use `[]` to clear operator grants.
+- **Upgrading from `v0.9.0` or earlier:** Introduces node-local `global_deny_out` configured in `Cubelet/dynamicconf/conf.yaml` (`common.global_egress_policy`, hot-reloaded by Cubelet; `deny_enabled` defaults to `false`) and the DNS learning server IP check (`common.dns_learn_server_ip_check_enabled`; missing key staged as `false` on upgrade). Node-local `cubeNode.operatorAllowOut` (`common.operator_allow_out`) remains supported for both fresh installs and upgrades (supporting IPv4 CIDRs as well as `<ip>[/32]:<port>:tcp|udp` and `<ip>[/32]:icmp`), layered into sandbox-level `allow_out_v3` while preserving L7 interception. As in `v0.9.0`, effective IPv4 resolvers (default or custom) receive sandbox UDP/TCP 53 grants on demand when domain or L7 domain rules are configured. Before enabling per-node denies (`deny_enabled: true`), ensure `deny_out` does not cover required DNS resolvers or `operatorAllowOut` targets. After the upgrade, set `dns_learn_server_ip_check_enabled: true` on a canary node and verify `dns_learn_ipchk` before rolling the check out. See the [upgrade plan](../network-policy.md#upgrade-from-v0-9-0).
 - **Upgrading from `v0.8.0` or earlier to `v0.9.0`**: Compute workloads moved from legacy DaemonSets to per-node StatefulSets, so existing sandboxes on old nodes cannot be preserved across the upgrade. See [Migrating from legacy DaemonSets (`v0.8.0` to `v0.9.0`)](#migrating-from-legacy-daemonsets) first.
 - If your upgrade includes database schema changes (especially upgrading PostgreSQL from `v0.8.0` or earlier), review [Database and version migration notes](#database-and-version-migration-notes) first.
 - Change only the image `tag` keys you intend to bump in `runtime-values.yaml`. See [Workload boundaries and recreate rules](#workload-boundaries-and-recreate-rules) to check which workload each image targets.
 - This release enables Cubestor by default. A cluster that had it off must set `cubeCubestor.enabled: false` to upgrade without turning it on.
 - This release emits control-plane business logs to `stdout`/`stderr` by default. Set `controlPlane.logs.console.enabled=false` to keep file logging; see [Database and version migration notes](#database-and-version-migration-notes) for upgrade details.
+- This release defaults new sandboxes to `restartPolicy: OnFailure` and disables the implicit `envd` liveness probe by default. To keep the previous behavior, set `cubelet_conf.default_restart_policy: Never` in `CubeMaster/conf.yaml` and/or `common.default_liveness_probe.enabled: true` in `Cubelet/dynamicconf/conf.yaml`.
 :::
 
 **Crossing the lifecycle coordinator change is not a rolling upgrade.** Fence lifecycle writes and ingress wake requests. Drain work accepted by the old coordinator and suspend any automation that could recreate it. Then delete its Deployment using foreground propagation and wait for all of its ReplicaSets and Pods to disappear. Scaling the Deployment to zero is not enough.
@@ -76,12 +77,12 @@ Update the target image `tag` values in your local `runtime-values.yaml` (the sa
 ```yaml
 images:
   cubelet:
-    tag: v0.9.0
+    tag: v0.9.1
   # Add control-plane or toolchain tags only if upgrading them together, e.g.:
   # master:
-  #   tag: v0.9.0
+  #   tag: v0.9.1
   # cubeShim:
-  #   tag: v0.9.0
+  #   tag: v0.9.1
 ```
 
 Keep batch filters out of `runtime-values.yaml`. Put this release's scope in a separate file, for example `rollout-green.yaml`:

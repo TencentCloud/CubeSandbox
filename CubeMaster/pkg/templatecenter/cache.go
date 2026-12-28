@@ -27,6 +27,7 @@ type templateCommitCompatMeta struct {
 	committed           bool
 	originNodeID        string
 	originHostFactsJSON string
+	originMachineType   string
 	instanceType        string
 }
 

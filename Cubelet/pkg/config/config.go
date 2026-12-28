@@ -141,7 +141,7 @@ type CommonConf struct {
 	DisableRecoverLivenessProbes bool `yaml:"disable_recover_liveness_probes"`
 
 	// DefaultLivenessProbe injects GET :49983/health only when the sandbox
-	// has envd and the user did not set a probe. Nil means enabled.
+	// has envd and the user did not set a probe. Nil means disabled.
 	DefaultLivenessProbe *DefaultLivenessProbeConf `yaml:"default_liveness_probe"`
 
 	// SandboxStatusReport posts restart status to CubeMaster. Nil means
@@ -174,6 +174,11 @@ type CommonConf struct {
 	DefaultDNSServers  []string `yaml:"default_dns_servers"`
 	DefaultDNSSearches []string `yaml:"default_dns_searches"`
 	DefaultDNSOptions  []string `yaml:"default_dns_options"`
+	// DNSLearnServerIPCheckEnabled requires DNS learning to see a matching
+	// allow_out_v3 /56 row for the query's resolver. Missing key is false so
+	// upgrades from older releases keep the previous learning path. Fresh
+	// installs ship this as true in dynamicconf/conf.yaml.
+	DNSLearnServerIPCheckEnabled bool `yaml:"dns_learn_server_ip_check_enabled"`
 	// GlobalEgressPolicy configures the node-local global egress denylist
 	// enforced by CubeVS eBPF map global_deny_out.
 	GlobalEgressPolicy *GlobalEgressPolicyConf `yaml:"global_egress_policy"`
@@ -221,63 +226,89 @@ func validateHostOvercommitFactor(name string, f, max float64) error {
 	return nil
 }
 
-func validate(cfg *Config) error {
-	if cfg == nil {
-		return fmt.Errorf("config is nil")
+// ValidateHostConfig validates the node-local host section shared by Cubelet
+// startup and config staging.
+func ValidateHostConfig(h *HostConf) error {
+	if h == nil {
+		return nil
 	}
-	if cfg.HostConf != nil {
-		if cfg.HostConf.Quota.Mem != "" {
-			if _, err := resource.ParseQuantity(cfg.HostConf.Quota.Mem); err != nil {
-				return fmt.Errorf("invalid host.quota.mem_limit: %w", err)
-			}
-		}
-		if cfg.HostConf.Quota.CreationConcurrentNum < 0 {
-			return fmt.Errorf("invalid host.quota.creation_concurrent_num: must be >= 0")
-		}
-		if err := validateHostOvercommitFactor(
-			"cpu_overcommit_factor", cfg.HostConf.Quota.CpuOvercommitFactor, maxHostCPUOvercommitFactor,
-		); err != nil {
-			return err
-		}
-		if err := validateHostOvercommitFactor(
-			"mem_overcommit_factor", cfg.HostConf.Quota.MemOvercommitFactor, maxHostMemOvercommitFactor,
-		); err != nil {
-			return err
-		}
-		if cfg.HostConf.GC.CodeExpirationTime != "" {
-			t, err := time.ParseDuration(cfg.HostConf.GC.CodeExpirationTime)
-			if err != nil || t <= 0 {
-				return fmt.Errorf("invalid host.gc.code_expiration_time")
-			}
-		}
-		if cfg.HostConf.GC.ImageExpirationTime != "" {
-			t, err := time.ParseDuration(cfg.HostConf.GC.ImageExpirationTime)
-			if err != nil || t <= 0 {
-				return fmt.Errorf("invalid host.gc.image_expiration_time")
-			}
+	if h.Quota.Mem != "" {
+		if _, err := resource.ParseQuantity(h.Quota.Mem); err != nil {
+			return fmt.Errorf("invalid host.quota.mem_limit: %w", err)
 		}
 	}
-	if cfg.Common != nil {
-		for _, dns := range cfg.Common.DefaultDNSServers {
-			if net.ParseIP(dns) == nil {
-				return fmt.Errorf("invalid common.default_dns_servers entry: %q", dns)
-			}
+	if h.Quota.CreationConcurrentNum < 0 {
+		return fmt.Errorf("invalid host.quota.creation_concurrent_num: must be >= 0")
+	}
+	if err := validateHostOvercommitFactor(
+		"cpu_overcommit_factor", h.Quota.CpuOvercommitFactor, maxHostCPUOvercommitFactor,
+	); err != nil {
+		return err
+	}
+	if err := validateHostOvercommitFactor(
+		"mem_overcommit_factor", h.Quota.MemOvercommitFactor, maxHostMemOvercommitFactor,
+	); err != nil {
+		return err
+	}
+	if h.GC.CodeExpirationTime != "" {
+		t, err := time.ParseDuration(h.GC.CodeExpirationTime)
+		if err != nil || t <= 0 {
+			return fmt.Errorf("invalid host.gc.code_expiration_time")
 		}
-		for _, search := range cfg.Common.DefaultDNSSearches {
-			if !validDNSConfigToken(search) {
-				return fmt.Errorf("invalid common.default_dns_searches entry: %q", search)
-			}
-		}
-		for _, option := range cfg.Common.DefaultDNSOptions {
-			if !validDNSConfigToken(option) {
-				return fmt.Errorf("invalid common.default_dns_options entry: %q", option)
-			}
-		}
-		if _, err := ResolveGlobalEgressPolicy(cfg.Common.GlobalEgressPolicy); err != nil {
-			return err
+	}
+	if h.GC.ImageExpirationTime != "" {
+		t, err := time.ParseDuration(h.GC.ImageExpirationTime)
+		if err != nil || t <= 0 {
+			return fmt.Errorf("invalid host.gc.image_expiration_time")
 		}
 	}
 	return nil
+}
+
+// ValidateCommonConfig validates the shared common section. List fields are
+// normalized the same way preHandle normalizes them before Cubelet startup
+// validation, so raw YAML can be validated independently.
+func ValidateCommonConfig(c *CommonConf) error {
+	if c == nil {
+		return nil
+	}
+	for _, dns := range normalizeStringList(c.DefaultDNSServers) {
+		if net.ParseIP(dns) == nil {
+			return fmt.Errorf("invalid common.default_dns_servers entry: %q", dns)
+		}
+	}
+	for _, search := range normalizeStringList(c.DefaultDNSSearches) {
+		if !validDNSConfigToken(search) {
+			return fmt.Errorf("invalid common.default_dns_searches entry: %q", search)
+		}
+	}
+	for _, option := range normalizeStringList(c.DefaultDNSOptions) {
+		if !validDNSConfigToken(option) {
+			return fmt.Errorf("invalid common.default_dns_options entry: %q", option)
+		}
+	}
+	if _, err := globalegress.NormalizeOperatorAllowOut(normalizeStringList(c.OperatorAllowOut)); err != nil {
+		return fmt.Errorf("invalid common.operator_allow_out: %w", err)
+	}
+	if _, err := ResolveGlobalEgressPolicy(c.GlobalEgressPolicy); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ValidateConfig is the single validation entry point for Cubelet configuration.
+func ValidateConfig(cfg *Config) error {
+	if cfg == nil {
+		return fmt.Errorf("config is nil")
+	}
+	if err := ValidateHostConfig(cfg.HostConf); err != nil {
+		return err
+	}
+	return ValidateCommonConfig(cfg.Common)
+}
+
+func validate(cfg *Config) error {
+	return ValidateConfig(cfg)
 }
 
 // validDNSConfigToken mirrors netfile token rules for search/options config entries.
@@ -402,11 +433,22 @@ func GetCommon() *CommonConf {
 	return GetConfig().Common
 }
 
-// DefaultLivenessProbeEnabled is true unless config turns the envd probe off.
+// GetDNSLearnServerIPCheckEnabled reports whether DNS learning on this node
+// requires the query destination to match an allow_out_v3 /56 row. A missing
+// config or key is false.
+func GetDNSLearnServerIPCheckEnabled() bool {
+	if c := GetConfig(); c != nil && c.Common != nil {
+		return c.Common.DNSLearnServerIPCheckEnabled
+	}
+	return false
+}
+
+// DefaultLivenessProbeEnabled reports whether the implicit envd HTTP probe is
+// enabled. It is off unless a cluster explicitly opts in.
 func DefaultLivenessProbeEnabled() bool {
 	c := GetConfig()
 	if c == nil || c.Common == nil || c.Common.DefaultLivenessProbe == nil || c.Common.DefaultLivenessProbe.Enabled == nil {
-		return true
+		return false
 	}
 	return *c.Common.DefaultLivenessProbe.Enabled
 }

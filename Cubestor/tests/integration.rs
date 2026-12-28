@@ -91,6 +91,7 @@ impl TestEnv {
                     threads: Some(8),
                     conn_batch: 4,
                     readonly,
+                    max_io_size: None,
                 },
                 Arc::new(backend),
             ) {
@@ -4175,6 +4176,384 @@ fn test_regression_second_daemon_refuses_live_instance() {
 }
 
 #[test]
+fn test_import_sparse_batches_verify_reblock_and_export() {
+    use cubestor::backend::overlay::format::{
+        chunk_crc_begin, crc32c, load_crc32c, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE,
+    };
+    let bs = 4096;
+    let mut raw = vec![0; 1030 * bs];
+    // A leading hole, a dense run crossing 4 MiB, and holes in the short tail.
+    for page in 1..1026 {
+        raw[page * bs..(page + 1) * bs].fill((page % 251 + 1) as u8);
+    }
+    raw[1028 * bs + 17] = 42;
+    for backend in ["overlay", "grpc"] {
+        let env = TestEnv::new("import-batches");
+        let conf = local_cache_config(&env, backend);
+        let ok = |args: &[&str]| cache_cli_ok(conf.to_str().unwrap(), args);
+        let source = env.root.join("source.raw");
+        fs::write(&source, &raw).unwrap();
+        let out = ok(&[
+            "import",
+            "--file",
+            source.to_str().unwrap(),
+            "--name",
+            "vol",
+            "--verify",
+        ]);
+        assert!(out.contains("blocks 1026"), "{out}");
+        let local = env.local.join("vol");
+        let shared = env.shared.join("vol");
+        let info = image_header(&local);
+        let flags = CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE;
+        assert_eq!(info.local_flags & flags, flags);
+        assert!(info.data_verify());
+        assert!(!image_header(&shared).local_header_present);
+        let bytes = fs::read(&local).unwrap();
+        let start = info.chunk_meta_offset as usize;
+        assert_eq!(&bytes[start..], &fs::read(&shared).unwrap()[start..]);
+        assert_eq!(map_entry(&bytes, &info, 1024), 1024);
+        assert_eq!(map_entry(&bytes, &info, 1027), CUBESTOR_ABSENT);
+        assert_eq!(map_entry(&bytes, &info, 1028), 1026);
+        let crc =
+            chunk_crc_begin(info.chunk_meta_offset, info.chunk_blocks, info.block_size) as usize;
+        for page in [0, 1, 1023, 1024, 1027, 1028, 1029] {
+            assert_eq!(
+                load_crc32c(&bytes[crc + page * 4..]),
+                crc32c(&raw[page * bs..(page + 1) * bs])
+            );
+        }
+        ok(&["check", "--name", "vol"]);
+        ok(&["diff", "--layer", "vol"]);
+        // Force reads from the shared baseline, including through gRPC.
+        fs::remove_file(&local).unwrap();
+        ok(&["prepare", "--name", "vol"]);
+        let exported = env.root.join("exported.raw");
+        let out = ok(&["export", "vol", exported.to_str().unwrap()]);
+        assert!(out.contains(&format!("data {}", 1026 * bs)), "{out}");
+        assert!(fs::read(exported).unwrap() == raw);
+        let flat = env.root.join("flat");
+        ok(&[
+            "export",
+            "--format",
+            "cubestor",
+            "vol",
+            flat.to_str().unwrap(),
+        ]);
+        assert!(image_header(&flat).data_verify());
+        ok(&[
+            "import",
+            "--file",
+            flat.to_str().unwrap(),
+            "--block-size",
+            "8192",
+            "--name",
+            "wide",
+        ]);
+        ok(&[
+            "diff",
+            source.to_str().unwrap(),
+            env.local.join("wide").to_str().unwrap(),
+        ]);
+        let wide = env.root.join("wide.raw");
+        ok(&["export", "wide", wide.to_str().unwrap()]);
+        assert!(fs::read(wide).unwrap() == raw);
+    }
+}
+
+#[test]
+fn test_import_concurrent_nodes_publish_one_complete_image() {
+    for backend in ["overlay", "grpc"] {
+        let env = TestEnv::new("import-race");
+        let conf = local_cache_config(&env, backend);
+        let mut children = Vec::new();
+        let mut locals = Vec::new();
+        let size = 5 * 1024 * 1024;
+        // Independent node-local directories, one shared namespace, distinct data.
+        for node in 1..=4u8 {
+            let local = env.root.join(format!("node-{node}"));
+            fs::create_dir(&local).unwrap();
+            let raw = env.root.join(format!("{node}.raw"));
+            fs::write(&raw, vec![node; size]).unwrap();
+            locals.push((local, raw));
+        }
+        for (local, raw) in &locals {
+            children.push(
+                Command::new(cli_bin())
+                    .arg("-c")
+                    .arg(&conf)
+                    .args([
+                        "--quiet",
+                        "--error-format=json",
+                        "import",
+                        "--name",
+                        "vol",
+                        "--file",
+                    ])
+                    .arg(raw)
+                    .arg("--local-dir")
+                    .arg(local)
+                    .arg("--node-id")
+                    .arg(local.file_name().unwrap())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+        }
+        let mut winners = Vec::new();
+        for (i, child) in children.into_iter().enumerate() {
+            let output = child.wait_with_output().unwrap();
+            if output.status.success() {
+                winners.push(i);
+            } else {
+                let msg = String::from_utf8(output.stderr).unwrap();
+                assert_eq!(output.status.code(), Some(libc::EEXIST), "{msg}");
+                assert_eq!(msg.lines().count(), 1);
+                assert!(msg.contains("\"code\":\"VOLUME_ALREADY_EXISTS\""), "{msg}");
+                assert!(msg.contains("\"command\":\"import\""), "{msg}");
+            }
+        }
+        assert_eq!(winners.len(), 1, "{backend}: {winners:?}");
+        let winner = winners[0];
+        let shared = env.shared.join("vol");
+        assert_eq!(fs::read_dir(&env.shared).unwrap().count(), 1);
+        assert_ne!(image_header(&shared).global_flags & CUBESTOR_G_F_FULL, 0);
+        for (i, (local, _)) in locals.iter().enumerate() {
+            assert_eq!(
+                fs::read_dir(local).unwrap().count(),
+                usize::from(i == winner)
+            );
+        }
+        let (local, raw) = &locals[winner];
+        let local = local.join("vol");
+        assert_eq!(image_header(&local).name_str(), "vol");
+        for path in [&local, &shared] {
+            let (rc, _, err) = run_cli(&["diff", raw.to_str().unwrap(), path.to_str().unwrap()]);
+            assert_eq!(rc, 0, "{backend}: {err}");
+        }
+    }
+}
+
+#[test]
+fn test_import_crash_leaves_only_private_stages_until_published() {
+    for backend in ["overlay", "grpc"] {
+        for point in [
+            "import-after-create",
+            "import-before-publish",
+            "import-after-shared",
+        ] {
+            let env = TestEnv::new("import-crash");
+            let conf = local_cache_config(&env, backend);
+            let conf = conf.to_str().unwrap();
+            let raw = env.root.join("input");
+            fs::write(&raw, [42u8; 4096]).unwrap();
+            let args = ["import", "--name", "vol", "--file", raw.to_str().unwrap()];
+            let mut cmd = Command::new(cli_bin());
+            cmd.args(["-c", conf])
+                .args(args)
+                .env("CUBESTOR_CRASH_AT", point);
+            let node = if point == "import-after-create" {
+                "unknown"
+            } else {
+                cmd.args(["--node-id", "worker-01"]);
+                "worker-01"
+            };
+            let out = cmd.output().unwrap();
+            assert_eq!(out.status.code(), Some(99), "{out:?}");
+            let names = |dir: &Path| {
+                fs::read_dir(dir)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .collect::<Vec<_>>()
+            };
+            let stages = names(&env.local);
+            assert_eq!(stages.len(), 1);
+            let tmp = &stages[0];
+            let uuid = tmp
+                .strip_prefix(".import.")
+                .unwrap()
+                .strip_suffix(&format!(".{node}"))
+                .unwrap();
+            assert_eq!(uuid.len(), 32);
+            assert!(uuid.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert!(!cache_cli_ok(conf, &["list", "volume"]).contains(".import."));
+            cache_cli_err(conf, &["check", "--name", tmp], "invalid file name");
+            if point == "import-after-shared" {
+                assert_eq!(names(&env.shared), ["vol"]);
+                assert_eq!(image_page(&env.shared.join("vol"), 0), [42; 4096]);
+                cache_cli_err(conf, &args, "already exists");
+                cache_cli_err(
+                    conf,
+                    &["prepare", "--name", "vol", "--name", tmp],
+                    "invalid file name",
+                );
+                assert!(!env.local.join("vol").exists());
+                cache_cli_ok(conf, &["prepare", "--name", "vol"]);
+            } else {
+                assert_eq!(names(&env.shared), stages);
+                if point == "import-before-publish" {
+                    assert_eq!(image_header(&env.local.join(tmp)).name_str(), "vol");
+                    // A complete private image must be rejected before plugin staging.
+                    let scratch = env.root.join("scratch");
+                    fs::create_dir(&scratch).unwrap();
+                    let out = Command::new(cli_bin())
+                        .args(["-c", conf, "prepare", "--name", tmp])
+                        .env("TMPDIR", &scratch)
+                        .output()
+                        .unwrap();
+                    assert_eq!(out.status.code(), Some(libc::EINVAL), "{out:?}");
+                    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid file name"));
+                    assert!(names(&scratch).is_empty(), "{backend} left staging files");
+                }
+                // A crashed upload cannot block a retry or be removed by it.
+                cache_cli_ok(conf, &args);
+                assert!(env.shared.join(tmp).exists());
+            }
+            assert!(env.local.join(tmp).exists());
+            assert_eq!(image_header(&env.local.join("vol")).name_str(), "vol");
+        }
+    }
+}
+
+#[test]
+fn test_import_preflight_preserves_existing_files_and_rejects_reserved_names() {
+    let env = TestEnv::new("import-preflight");
+    let raw = env.root.join("input");
+    fs::write(&raw, [1; 4096]).unwrap();
+    let import = |name: &str, node: &str| {
+        Command::new(cli_bin())
+            .args(["--quiet", "--error-format=json", "import", "--file"])
+            .arg(&raw)
+            .arg("--shared-dir")
+            .arg(&env.shared)
+            .arg("--local-dir")
+            .arg(&env.local)
+            .args(["--name", name, "--node-id", node])
+            // Any attempt to stage before preflight would exit with code 99.
+            .env("CUBESTOR_CRASH_AT", "import-after-create")
+            .output()
+            .unwrap()
+    };
+    for (name, node) in [
+        (".import.private", "ok"),
+        ("vol", ""),
+        ("vol", "../node"),
+        ("vol", &"a".repeat(215)),
+    ] {
+        let out = import(name, node);
+        assert_eq!(out.status.code(), Some(libc::EINVAL), "{out:?}");
+    }
+    assert_eq!(fs::read_dir(&env.local).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&env.shared).unwrap().count(), 0);
+    for (dir, code) in [
+        (&env.local, "ALREADY_EXISTS"),
+        (&env.shared, "VOLUME_ALREADY_EXISTS"),
+    ] {
+        let path = dir.join("vol");
+        fs::write(&path, b"partial").unwrap();
+        let out = import("vol", "a.b_c-1");
+        assert_eq!(out.status.code(), Some(libc::EEXIST), "{out:?}");
+        let msg = String::from_utf8(out.stderr).unwrap();
+        assert!(msg.contains(&format!("\"code\":\"{code}\"")), "{msg}");
+        assert_eq!(fs::read(&path).unwrap(), b"partial");
+    }
+}
+
+#[test]
+fn test_diff_and_export_reject_unaligned_shared_size() {
+    for backend in ["overlay", "grpc"] {
+        let env = TestEnv::new("unaligned-shared");
+        let conf = local_cache_config(&env, backend);
+        let conf = conf.to_str().unwrap();
+        cache_cli_ok(conf, &["create", "--size", "4K", "--name", "vol"]);
+        let shared = env.shared.join("vol");
+        let mut info = image_header(&shared);
+        info.virtual_size += 1;
+        let mut bytes = fs::read(&shared).unwrap();
+        info.store((&mut bytes[..CUBESTOR_HEADER_SIZE]).try_into().unwrap());
+        fs::write(&shared, bytes).unwrap();
+
+        let dest = env.root.join("out.raw");
+        for args in [
+            ["diff", "--layer", "vol"],
+            ["export", "vol", dest.to_str().unwrap()],
+        ] {
+            let mut cmd = vec!["-c", conf, "--error-format=json"];
+            cmd.extend(args);
+            let (rc, _, err) = run_cli(&cmd);
+            assert_eq!(rc, libc::EIO, "{backend} {args:?}: {err}");
+            assert!(err.contains("\"code\":\"VOLUME_CORRUPT\""), "{err}");
+            assert!(err.contains("virtual size is not block aligned"), "{err}");
+        }
+        assert!(!dest.exists());
+    }
+}
+
+#[test]
+fn test_import_and_export_rollback_only_new_files() {
+    for backend in ["overlay", "grpc"] {
+        let env = TestEnv::new("import-rollback");
+        let conf = local_cache_config(&env, backend);
+        let conf = conf.to_str().unwrap();
+        let source = env.root.join("source.raw");
+        fs::write(&source, [42u8; 4096]).unwrap();
+        let import = [
+            "import",
+            "--file",
+            source.to_str().unwrap(),
+            "--name",
+            "vol",
+        ];
+        let local = env.local.join("vol");
+        let shared = env.shared.join("vol");
+        fs::write(&local, b"keep").unwrap();
+        cache_cli_err(conf, &import, "already exists");
+        assert_eq!(fs::read(&local).unwrap(), b"keep");
+        assert!(!shared.exists());
+        fs::remove_file(&local).unwrap();
+        cache_cli_ok(conf, &import);
+        cache_cli_err(conf, &import, "already exists");
+        assert!(shared.exists() && local.exists());
+        // Keep a valid FULL header but point the first entry past the chunk.
+        let mut bytes = fs::read(&local).unwrap();
+        let info = image_header(&local);
+        let pos = info.chunk_meta_offset as usize;
+        bytes[pos..pos + 4].copy_from_slice(&(info.block_count + 1).to_ne_bytes());
+        fs::write(&local, bytes).unwrap();
+        cache_cli_err(
+            conf,
+            &["import", "--file", local.to_str().unwrap(), "--name", "bad"],
+            "outside the file",
+        );
+        assert!(!env.local.join("bad").exists());
+        assert!(!env.shared.join("bad").exists());
+        assert_eq!(fs::read_dir(&env.local).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&env.shared).unwrap().count(), 1);
+        let dest = env.root.join("bad.out");
+        for format in ["raw", "cubestor"] {
+            cache_cli_err(
+                conf,
+                &["export", "--format", format, "vol", dest.to_str().unwrap()],
+                "outside the file",
+            );
+            assert!(!dest.exists());
+        }
+        // A partial final page must not panic or leave a truncated output.
+        let mut bytes = fs::read(&local).unwrap();
+        let mut corrupt = info;
+        corrupt.virtual_size -= 1;
+        corrupt.store((&mut bytes[..CUBESTOR_HEADER_SIZE]).try_into().unwrap());
+        fs::write(&local, bytes).unwrap();
+        cache_cli_err(
+            conf,
+            &["export", "vol", dest.to_str().unwrap()],
+            "not block aligned",
+        );
+        assert!(!dest.exists());
+    }
+}
+
+#[test]
 fn test_import_plain_file_round_trips_through_export() {
     let env = TestEnv::new("import-plain");
     let local = env.local.to_str().unwrap();
@@ -6383,6 +6762,7 @@ fn test_concurrent_multiconn_and_local_clone_data_integrity() {
             threads: Some(4),
             conn_batch: 4,
             readonly: false,
+            max_io_size: None,
         },
         Arc::new(fbackend),
     )
@@ -7204,6 +7584,7 @@ fn test_shared_fallback_writes_shared_until_sync() {
             threads: Some(2),
             conn_batch: 1,
             readonly: false,
+            max_io_size: None,
         },
         Arc::new(backend),
     )
@@ -7230,6 +7611,7 @@ fn test_shared_fallback_writes_shared_until_sync() {
             threads: Some(2),
             conn_batch: 1,
             readonly: false,
+            max_io_size: None,
         },
         Arc::new(backend),
     )
@@ -7303,6 +7685,7 @@ fn test_shared_fallback_writes_shared_until_sync() {
             threads: Some(2),
             conn_batch: 1,
             readonly: false,
+            max_io_size: None,
         },
         Arc::new(backend),
     )
@@ -7380,7 +7763,7 @@ fn test_shared_cache_off_and_all() {
     let srv = env.start_server(false, false);
     {
         let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
-        for page in 0..4u64 {
+        for page in 0..5u64 {
             assert_eq!(c.pwrite(page * 4096, &[0x40 + page as u8; 4096], 0), 0);
         }
         assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
@@ -7410,16 +7793,34 @@ fn test_shared_cache_off_and_all() {
     ]);
     assert_eq!(rc, 0, "{err}");
 
-    let serve = |cache_shared: bool| {
-        let backend =
-            OverlayBackend::open_with_fallback(&env.local, &env.shared, false, 0, 0, cache_shared)
-                .expect("open overlay");
+    let serve = |cache_shared: bool, max_io: Option<u64>| {
+        let backend = match max_io {
+            Some(limit) => OverlayBackend::open_with_fallback_and_cache_limit(
+                &env.local,
+                &env.shared,
+                false,
+                0,
+                0,
+                cache_shared,
+                limit,
+            ),
+            None => OverlayBackend::open_with_fallback(
+                &env.local,
+                &env.shared,
+                false,
+                0,
+                0,
+                cache_shared,
+            ),
+        }
+        .expect("open overlay");
         NbdServer::start(
             NbdConfig {
                 listen: env.listen().parse().unwrap(),
                 threads: Some(2),
                 conn_batch: 1,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -7431,7 +7832,7 @@ fn test_shared_cache_off_and_all() {
         map_entry(&raw, &info, page)
     };
 
-    let srv = serve(false);
+    let srv = serve(false, None);
     {
         let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
         assert_eq!(c.pread(0, 4096).unwrap(), vec![0x40u8; 4096]);
@@ -7440,7 +7841,20 @@ fn test_shared_cache_off_and_all() {
     srv.shutdown();
     assert_eq!(map(0), CUBESTOR_ABSENT);
 
-    let srv = serve(true);
+    // Explicit 256 KiB cap skips copy-up for a 512 KiB read.
+    let srv = serve(true, Some(256 * 1024));
+    {
+        let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
+        let large = c.pread(4 * 4096, 512 * 1024).unwrap();
+        assert_eq!(&large[..4096], &[0x44u8; 4096]);
+        assert!(large[4096..].iter().all(|byte| *byte == 0));
+        c.disconnect();
+    }
+    srv.shutdown();
+    assert_eq!(map(4), CUBESTOR_ABSENT);
+
+    // Default shared-cache-max-io = 0 (unlimited) caches small and large reads alike.
+    let srv = serve(true, None);
     {
         let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
         assert_eq!(c.pread(7 * 4096, 4096).unwrap(), vec![0u8; 4096]);
@@ -7450,7 +7864,8 @@ fn test_shared_cache_off_and_all() {
         assert_eq!(c.pread(4096, 8192).unwrap(), two_pages);
         let large = c.pread(3 * 4096, 512 * 1024).unwrap();
         assert_eq!(&large[..4096], &[0x43u8; 4096]);
-        assert!(large[4096..].iter().all(|byte| *byte == 0));
+        assert_eq!(&large[4096..8192], &[0x44u8; 4096]);
+        assert!(large[8192..].iter().all(|byte| *byte == 0));
         c.disconnect();
     }
     assert_eq!(map(7), CUBESTOR_ABSENT);
@@ -7458,8 +7873,115 @@ fn test_shared_cache_off_and_all() {
     assert_eq!(image_page(&env.local.join("vol"), 0), vec![0x40u8; 4096]);
     assert_eq!(map(1) & CUBESTOR_FROM_SHARED, CUBESTOR_FROM_SHARED);
     assert_eq!(map(2) & CUBESTOR_FROM_SHARED, CUBESTOR_FROM_SHARED);
-    assert_eq!(map(3), CUBESTOR_ABSENT);
+    assert_eq!(map(3) & CUBESTOR_FROM_SHARED, CUBESTOR_FROM_SHARED);
+    assert_eq!(image_page(&env.local.join("vol"), 3), vec![0x43u8; 4096]);
+    assert_eq!(map(4) & CUBESTOR_FROM_SHARED, CUBESTOR_FROM_SHARED);
+    assert_eq!(image_page(&env.local.join("vol"), 4), vec![0x44u8; 4096]);
     srv.shutdown();
+}
+
+#[test]
+fn test_writebehind_custom_max_age_and_max_dirty_dataplane() {
+    let env = TestEnv::new("wb-custom-limits");
+    let local = env.local.to_str().unwrap();
+    let shared = env.shared.to_str().unwrap();
+    let (rc, _, err) = run_cli(&[
+        "create",
+        "--size",
+        "16M",
+        "--dir",
+        shared,
+        "--local-dir",
+        local,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    let conf = env.root.join("cubestord.conf");
+    let ctl = env.root.join("cubestord.ctl");
+    fs::write(
+        &conf,
+        format!(
+            "[common]\nthreads = 2\ncontrol-socket = {}\n\n\
+             [frontend]\ntype = nbd\nlisten = {}\n\n\
+             [backend]\ntype = overlay\nlocal-dir = {}\nshared-dir = {}\n\
+             local-cache-policy = writebehind\n\
+             local-cache-writebehind-threads-max = 2\n\
+             local-cache-writebehind-threshold = 64K\n\
+             local-cache-writebehind-max-age-ms = 25\n\
+             local-cache-writebehind-max-dirty = 32M\n",
+            ctl.display(),
+            env.listen(),
+            env.local.display(),
+            env.shared.display()
+        ),
+    )
+    .unwrap();
+
+    struct DaemonGuard(Option<Child>);
+    impl Drop for DaemonGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                unsafe {
+                    libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+                }
+                let _ = child.wait();
+            }
+        }
+    }
+
+    let mut daemon = DaemonGuard(Some(
+        Command::new(srv_bin())
+            .args([
+                "--multi-instance",
+                "--config",
+                conf.to_str().unwrap(),
+                "--local-cache-writebehind-max-age-ms=20",
+                "--local-cache-writebehind-max-dirty=24M",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn cubestord"),
+    ));
+
+    for _ in 0..100 {
+        if ctl.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ctl.exists(), "control socket did not appear");
+
+    {
+        let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
+        // Small write (< 64K threshold) exercises the custom 20ms max-age timer path.
+        assert_eq!(c.pwrite(0, &[0x11u8; 4096], 0), 0);
+        // Larger write (>= 64K threshold) across second 8 MiB region exercises threshold path.
+        let region2_off = 8 * 1024 * 1024;
+        assert_eq!(c.pwrite(region2_off, &[0x22u8; 128 * 1024], 0), 0);
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        assert_eq!(c.pread(0, 4096).unwrap(), vec![0x11u8; 4096]);
+        assert_eq!(
+            c.pread(region2_off, 128 * 1024).unwrap(),
+            vec![0x22u8; 128 * 1024]
+        );
+        c.disconnect();
+    }
+
+    let child = daemon.0.take().unwrap();
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let output = child.wait_with_output().expect("wait cubestord");
+    assert!(
+        output.status.success(),
+        "cubestord failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -8138,6 +8660,7 @@ fn test_local_block_remap_lifecycle_overwrites_cache_zeroes_clone_and_sync() {
                 threads: Some(4),
                 conn_batch: 4,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -8494,6 +9017,7 @@ fn test_local_block_remap_shared_fallback_sync_and_check() {
                 threads: Some(2),
                 conn_batch: 1,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -8543,6 +9067,7 @@ fn test_local_block_remap_shared_fallback_sync_and_check() {
                 threads: Some(2),
                 conn_batch: 1,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -8575,6 +9100,7 @@ fn test_local_block_remap_shared_fallback_sync_and_check() {
                 threads: Some(2),
                 conn_batch: 1,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -8615,6 +9141,7 @@ fn test_local_block_remap_shared_fallback_sync_and_check() {
                 threads: Some(2),
                 conn_batch: 1,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -8686,6 +9213,7 @@ fn test_local_block_remap_shared_fallback_sync_and_check() {
                 threads: Some(2),
                 conn_batch: 1,
                 readonly: true,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -8748,6 +9276,7 @@ fn test_local_block_remap_multichunk_and_verify() {
                 threads: Some(4),
                 conn_batch: 4,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -8794,6 +9323,7 @@ fn test_local_block_remap_multichunk_and_verify() {
                 threads: Some(4),
                 conn_batch: 4,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -8858,6 +9388,7 @@ fn test_local_block_remap_multichunk_and_verify() {
                 threads: Some(4),
                 conn_batch: 4,
                 readonly: true,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -8984,6 +9515,7 @@ fn test_local_block_remap_randomized_matrix_clone_export_diff_and_reclaim() {
                 threads: Some(4),
                 conn_batch: 4,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -9786,6 +10318,7 @@ fn test_local_block_remap_fallback_crash_recovery_multi_cycle_verify_and_reclaim
                 threads: Some(2),
                 conn_batch: 1,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -9835,6 +10368,7 @@ fn test_local_block_remap_fallback_crash_recovery_multi_cycle_verify_and_reclaim
                 threads: Some(2),
                 conn_batch: 1,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -9866,6 +10400,7 @@ fn test_local_block_remap_fallback_crash_recovery_multi_cycle_verify_and_reclaim
                     threads: Some(2),
                     conn_batch: 1,
                     readonly: false,
+                    max_io_size: None,
                 },
                 Arc::new(backend),
             )
@@ -9917,6 +10452,7 @@ fn test_local_block_remap_fallback_crash_recovery_multi_cycle_verify_and_reclaim
                     threads: Some(2),
                     conn_batch: 1,
                     readonly: false,
+                    max_io_size: None,
                 },
                 Arc::new(backend),
             )
@@ -9962,6 +10498,7 @@ fn test_local_block_remap_fallback_crash_recovery_multi_cycle_verify_and_reclaim
                     threads: Some(2),
                     conn_batch: 1,
                     readonly: false,
+                    max_io_size: None,
                 },
                 Arc::new(backend),
             )
@@ -10071,6 +10608,7 @@ fn test_local_block_remap_fallback_crash_recovery_multi_cycle_verify_and_reclaim
                 threads: Some(2),
                 conn_batch: 1,
                 readonly: true,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -10157,6 +10695,7 @@ fn test_local_block_remap_concurrent_clients_follow_chain_and_resize() {
                 threads: Some(8),
                 conn_batch: 4,
                 readonly: false,
+                max_io_size: None,
             },
             Arc::new(backend),
         )
@@ -10457,6 +10996,7 @@ fn test_control_set_local_flags_attach_reclaim_and_cli_validation() {
             readonly: false,
             threads: Some(2),
             conn_batch: 8,
+            max_io_size: None,
         },
         backend,
     )
@@ -10650,4 +11190,149 @@ fn test_control_set_local_flags_attach_reclaim_and_cli_validation() {
         !expected_ctl.exists(),
         "default control socket should be removed on graceful shutdown"
     );
+}
+
+#[test]
+fn test_concurrent_cross_node_attach_reclaimable_control_burst() {
+    use cubestor::backend::overlay::format::{CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE};
+    use cubestor::backend::overlay::reclaim::{run_reclaim, ReclaimRequest, ReclaimRole};
+    use cubestor::control::{ControlServer, ListenAddr};
+    use std::io::{Read as _, Write as _};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Barrier;
+
+    const CONCURRENCY: usize = 32;
+    let env = TestEnv::new("concurrent-attach-reclaimable");
+    let local = env.local.to_str().unwrap();
+    let shared = env.shared.to_str().unwrap();
+
+    // Prepare CONCURRENCY distinct FULL shared snapshots and materialize them
+    // locally without --reclaimable, mirroring cross-node concurrent resume.
+    for i in 0..CONCURRENCY {
+        let name = format!("snap-{i:02}");
+        let raw = env.root.join(format!("{name}.raw"));
+        fs::write(&raw, vec![(0x30 + i) as u8; 4 * 4096]).unwrap();
+        let (rc, _, err) = run_cli(&[
+            "import",
+            "--shared-dir",
+            shared,
+            "--name",
+            &name,
+            "--file",
+            raw.to_str().unwrap(),
+        ]);
+        assert_eq!(rc, 0, "import {name}: {err}");
+        let (rc, _, err) = run_cli(&[
+            "prepare",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--name",
+            &name,
+        ]);
+        assert_eq!(rc, 0, "prepare {name}: {err}");
+    }
+
+    let backend = Arc::new(
+        OverlayBackend::open(&env.local, &env.shared, false).expect("open overlay backend"),
+    );
+    let ctl_path = env.root.join("cubestord.ctl");
+    let ctl = ControlServer::start_with_backend(
+        ListenAddr::Unix(ctl_path.clone()),
+        Some(Arc::clone(&backend) as Arc<dyn cubestor::core::Backend>),
+    )
+    .expect("start control server");
+    let srv = NbdServer::start(
+        NbdConfig {
+            listen: env.listen().parse().unwrap(),
+            readonly: false,
+            threads: Some(4),
+            conn_batch: 8,
+            max_io_size: None,
+        },
+        backend,
+    )
+    .expect("start nbd server");
+
+    let barrier = Arc::new(Barrier::new(CONCURRENCY));
+    let listen = env.listen();
+    let mut handles = Vec::with_capacity(CONCURRENCY);
+    for i in 0..CONCURRENCY {
+        let barrier = Arc::clone(&barrier);
+        let listen = listen.clone();
+        let ctl_path = ctl_path.clone();
+        handles.push(thread::spawn(move || {
+            let name = format!("snap-{i:02}");
+            let expected_byte = (0x30 + i) as u8;
+            // Synchronize right before attach + SET_LOCAL_FLAGS so all 32
+            // distinct snapshots hit the daemon and control socket together.
+            barrier.wait();
+            let mut client = NbdTestClient::connect(&listen, &name, true);
+            let mut stream = std::os::unix::net::UnixStream::connect(&ctl_path)
+                .expect("connect unix control socket");
+            stream
+                .write_all(format!("SET_LOCAL_FLAGS {name} readonly reclaimable\n").as_bytes())
+                .expect("write SET_LOCAL_FLAGS");
+            let mut reply = String::new();
+            stream
+                .read_to_string(&mut reply)
+                .expect("read SET_LOCAL_FLAGS reply");
+            assert_eq!(
+                reply, "ok\nupdated 1\nend\n",
+                "unexpected control reply for {name}: {reply}"
+            );
+            assert_eq!(
+                client.pread(0, 4096).expect("pread after attach"),
+                vec![expected_byte; 4096]
+            );
+            client.disconnect();
+        }));
+    }
+    for h in handles {
+        h.join().expect("worker thread panicked");
+    }
+
+    // All 32 distinct snapshots must now have READONLY | RECLAIMABLE persisted.
+    for i in 0..CONCURRENCY {
+        let name = format!("snap-{i:02}");
+        let hdr = image_header(&env.local.join(&name));
+        assert_eq!(
+            hdr.local_flags & (CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE),
+            CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE,
+            "{name} missing READONLY | RECLAIMABLE"
+        );
+    }
+
+    // After all sessions disconnect, L2 reclaim should be able to clean all 32.
+    let stop = AtomicBool::new(false);
+    let never_mapped = |_: &str| false;
+    let mut total_deleted = 0usize;
+    for _ in 0..40 {
+        let req = ReclaimRequest {
+            local_dir: &env.local,
+            shared_dir: &env.shared,
+            shared_store: None,
+            level: 2,
+            dry_run: false,
+            low_bytes: u64::MAX - 1,
+            high_bytes: u64::MAX,
+            role: ReclaimRole::Daemon,
+            stop: &stop,
+            mapped: &never_mapped,
+        };
+        let report = run_reclaim(&req, &mut |_| {}).unwrap();
+        total_deleted += report.deleted;
+        if total_deleted == CONCURRENCY {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        total_deleted, CONCURRENCY,
+        "all {CONCURRENCY} detached reclaimable snapshots must be reclaimed"
+    );
+
+    srv.shutdown();
+    ctl.shutdown();
 }

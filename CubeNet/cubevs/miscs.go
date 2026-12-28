@@ -4,8 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/bits"
 	"os"
 	"strings"
+	"sync/atomic"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/btf"
@@ -38,7 +40,48 @@ const (
 	defaultL7MarkHTTP  = 0xCE010000
 	defaultL7MarkHTTPS = 0xCE020000
 	defaultL7MarkMask  = 0xFFFF0000
+	// DefaultProbeMark is reserved for Cubelet's internal probe sockets.
+	DefaultProbeMark = 0xCE030000
 )
+
+var activeProbeMark atomic.Uint32
+
+// ActiveProbeMark returns the probe SO_MARK resolved by Init so Cubelet stamps
+// the same value the dataplane matches. Before Init it reports the default.
+func ActiveProbeMark() uint32 {
+	if mark := activeProbeMark.Load(); mark != 0 {
+		return mark
+	}
+	return DefaultProbeMark
+}
+
+// resolveProbeMark picks a non-zero mark for Cubelet's internal probe sockets
+// inside l7Mask that does not collide with either L7 mark under iptables/ip-rule
+// masked matching. A zero mask or a mask with fewer than two bits has no room.
+func resolveProbeMark(l7HTTP, l7HTTPS, l7Mask uint32) (mark, mask uint32, err error) {
+	if bits.OnesCount32(l7Mask) < 2 {
+		return 0, 0, fmt.Errorf("l7 mask %#x has no spare bits for internal probe mark", l7Mask) //nolint:err113
+	}
+	valid := func(cand uint32) bool {
+		return cand != 0 && cand&^l7Mask == 0 &&
+			cand&l7Mask != l7HTTP&l7Mask &&
+			cand&l7Mask != l7HTTPS&l7Mask
+	}
+	for _, cand := range []uint32{DefaultProbeMark, 0xCE040000, 0xCE050000} {
+		if valid(cand) {
+			return cand, l7Mask, nil
+		}
+	}
+	b0 := l7Mask & -l7Mask
+	rest := l7Mask ^ b0
+	b1 := rest & -rest
+	for _, cand := range []uint32{b0, b1, b0 | b1} {
+		if valid(cand) {
+			return cand, l7Mask, nil
+		}
+	}
+	return 0, 0, fmt.Errorf("no spare probe mark inside l7 mask %#x (http=%#x https=%#x)", l7Mask, l7HTTP, l7HTTPS) //nolint:err113
+}
 
 // resolveL7Marks returns the effective L7 mark values shared by the dataplane
 // and iptables, applying shipped defaults for any field left at zero and
@@ -64,11 +107,15 @@ func resolveL7Marks(p Params) (http, https, mask uint32, err error) {
 	return http, https, mask, nil
 }
 
-func rewriteConstants(vars map[string]*ebpf.VariableSpec, params Params) error {
+func rewriteConstants(vars map[string]*ebpf.VariableSpec, params Params) (uint32, error) {
 	var err error
 	l7HTTP, l7HTTPS, l7Mask, l7Err := resolveL7Marks(params)
 	if l7Err != nil {
-		return l7Err
+		return 0, l7Err
+	}
+	probeMark, probeMask, probeErr := resolveProbeMark(l7HTTP, l7HTTPS, l7Mask)
+	if probeErr != nil {
+		return 0, probeErr
 	}
 	if v := vars[globalNameCubeL7MarkHTTP]; v != nil {
 		err = errors.Join(err, v.Set(l7HTTP))
@@ -78,6 +125,12 @@ func rewriteConstants(vars map[string]*ebpf.VariableSpec, params Params) error {
 	}
 	if v := vars[globalNameCubeL7MarkMask]; v != nil {
 		err = errors.Join(err, v.Set(l7Mask))
+	}
+	if v := vars[globalNameCubeProbeMark]; v != nil {
+		err = errors.Join(err, v.Set(probeMark))
+	}
+	if v := vars[globalNameCubeProbeMarkMask]; v != nil {
+		err = errors.Join(err, v.Set(probeMask))
 	}
 	err = errors.Join(err, vars[globalNameMVMInnerIP].Set(ipToUint32(params.MVMInnerIP)))
 	err = errors.Join(err, vars[globalNameMVMMacaddrP1].Set(hardwareAddrToUint32(params.MVMMacAddr)))
@@ -112,7 +165,7 @@ func rewriteConstants(vars map[string]*ebpf.VariableSpec, params Params) error {
 	err = errors.Join(err, vars[globalNameNodeMacaddrP2].Set(hardwareAddrToUint16(params.NodeMacAddr)))
 	err = errors.Join(err, vars[globalNameNodeGatewayMacaddrP1].Set(hardwareAddrToUint32(params.NodeGatewayMacAddr)))
 	err = errors.Join(err, vars[globalNameNodeGatewayMacaddrP2].Set(hardwareAddrToUint16(params.NodeGatewayMacAddr)))
-	return err
+	return probeMark, err
 }
 
 func pinProgs(obj *ebpf.Collection) error {
@@ -206,7 +259,7 @@ func refreshDNSTailCalls() error {
 	return nil
 }
 
-func loadObject(params Params, loader func() (*ebpf.CollectionSpec, error), name string) error {
+func loadObject(params Params, loader func() (*ebpf.CollectionSpec, error), name string) (uint32, error) {
 	opts := ebpf.CollectionOptions{
 		Maps: ebpf.MapOptions{
 			PinPath: bpfFSPath,
@@ -215,7 +268,7 @@ func loadObject(params Params, loader func() (*ebpf.CollectionSpec, error), name
 
 	spec, err := loader()
 	if err != nil {
-		return fmt.Errorf("%s failed: %w", name, err)
+		return 0, fmt.Errorf("%s failed: %w", name, err)
 	}
 
 	btfSpec := spec.Types
@@ -240,21 +293,24 @@ func loadObject(params Params, loader func() (*ebpf.CollectionSpec, error), name
 
 	err = populateDNSTailCalls(spec)
 	if err != nil {
-		return fmt.Errorf("%s populateDNSTailCalls failed: %w", name, err)
+		return 0, fmt.Errorf("%s populateDNSTailCalls failed: %w", name, err)
 	}
 
-	err = rewriteConstants(spec.Variables, params)
+	probeMark, err := rewriteConstants(spec.Variables, params)
 	if err != nil {
-		return fmt.Errorf("%s rewriteConstants failed: %w", name, err)
+		return 0, fmt.Errorf("%s rewriteConstants failed: %w", name, err)
 	}
 
 	obj, err := ebpf.NewCollectionWithOptions(spec, opts)
 	if err != nil {
-		return fmt.Errorf("ebpf.NewCollectionWithOptions: %w", err)
+		return 0, fmt.Errorf("ebpf.NewCollectionWithOptions: %w", err)
 	}
 	defer obj.Close()
 
-	return pinProgs(obj)
+	if err := pinProgs(obj); err != nil {
+		return 0, err
+	}
+	return probeMark, nil
 }
 
 func attachTCFilter(progName string, ifindex uint32, direction TCDirection) error {
@@ -325,12 +381,12 @@ func Init(params Params) (retErr error) {
 		}()
 	}
 
-	err = loadObject(params, loadLocalgw, "loadLocalgw")
+	probeMark, err := loadObject(params, loadLocalgw, "loadLocalgw")
 	if err != nil {
 		return err
 	}
 
-	err = loadObject(params, loadMvmtap, "loadMvmtap")
+	_, err = loadObject(params, loadMvmtap, "loadMvmtap")
 	if err != nil {
 		return err
 	}
@@ -338,7 +394,7 @@ func Init(params Params) (retErr error) {
 		return err
 	}
 
-	err = loadObject(params, loadNodenic, "loadNodenic")
+	_, err = loadObject(params, loadNodenic, "loadNodenic")
 	if err != nil {
 		return err
 	}
@@ -376,6 +432,7 @@ func Init(params Params) (retErr error) {
 		return err
 	}
 
+	activeProbeMark.Store(probeMark)
 	return nil
 }
 

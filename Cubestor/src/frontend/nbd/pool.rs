@@ -807,6 +807,7 @@ mod tests {
             eflags: 0,
             structured_replies: false,
             meta_context_base_allocation: false,
+            max_io_size: None,
         });
         let mut header = [0; 28];
         header[..4].copy_from_slice(&NBD_REQUEST_MAGIC.to_be_bytes());

@@ -60,6 +60,17 @@ func (l *jobWriteLog) finalErrorMessage() string {
 	return ""
 }
 
+func (l *jobWriteLog) finalValue(key string) any {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i := len(l.writes) - 1; i >= 0; i-- {
+		if value, ok := l.writes[i][key]; ok {
+			return value
+		}
+	}
+	return nil
+}
+
 type commitJobStubs struct {
 	commit    func(nodeIP string) (*cubeboxv1.CommitSandboxResponse, error)
 	status    func(context.Context, string, *snapshotv1.StatusRequest) (*snapshotv1.StatusResponse, error)

@@ -61,6 +61,7 @@ local response_body
 local logs = {}
 
 ngx = {
+    ctx = {},
     ERR = "ERR",
     WARN = "WARN",
     var = {
@@ -247,6 +248,12 @@ ngx.HTTP_POST = 8
 ngx.location = { capture = function(path, opts)
     assert(path == "/_master_wake" and opts.method == ngx.HTTP_POST)
     assert(opts.body == '{"sandbox_id":"' .. sid .. '"}')
+    if wakes == 0 then
+        assert(opts.ctx == nil, "no wake context without a proxy span")
+    else
+        assert(opts.ctx ~= ngx.ctx and not opts.ctx.cube_trace)
+        assert(opts.ctx.wake_traceparent == "00-" .. string.rep("b", 32) .. "-" .. string.rep("c", 16) .. "-01")
+    end
     wakes = wakes + 1
     if resumed then routes[sid] = resumed end
     return { status = wake_status }
@@ -259,6 +266,7 @@ assert(status == 403 and wakes == 0, "unauthorized wake")
 ngx.var.http_e2b_traffic_access_token = "tok"
 host, port, status = resolve(sid)
 assert(status == 503 and wakes == 1 and ngx.header["Retry-After"] == "2")
+ngx.ctx.cube_trace = { trace_id = string.rep("b", 32), span_id = string.rep("c", 16) }
 wake_status = 502
 expect_sandbox_gone(sid, "8080")
 assert(wakes == 2)

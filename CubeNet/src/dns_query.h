@@ -300,6 +300,42 @@ static __always_inline void dns_init_query_state(struct dns_query_state *state,
  * ifindex_to_mvmmeta enable DNS policy processing. The DNS allow trie stores
  * only reversed lower-case domain rules and their rule-specific flags.
  */
+/**
+ * dns_learn_query_allowed - decide whether from_cube may enter DNS learning
+ * @ifindex: TAP ifindex of the originating sandbox
+ * @daddr:   DNS server IP in network byte order
+ *
+ * When the node-level dns_learn_ipchk switch is off (missing or 0), keep the
+ * previous learning path. When the switch is on, require a static
+ * allow_out_v3 hit (expires_at_ns == 0) whose stored key_prefixlen is 56
+ * for (daddr, 53, UDP). An LPM lookup at /56 can fall back to a /48 or /32
+ * row; those broader grants must not authorize learning. DNS-learned rows
+ * carry a non-zero expires_at_ns and must not authorize learning either.
+ */
+static __always_inline bool dns_learn_query_allowed(__u32 ifindex, __u32 daddr)
+{
+	__u32 cfg_key = 0;
+	__u8 *enabled;
+	struct lpm_key_v3 key = {};
+	struct net_policy_value_v3 *value;
+	void *inner_map;
+
+	enabled = bpf_map_lookup_elem(&dns_learn_ipchk, &cfg_key);
+	if (!enabled || !*enabled)
+		return true;
+
+	inner_map = bpf_map_lookup_elem(&allow_out_v3, &ifindex);
+	if (!inner_map)
+		return false;
+
+	key.prefixlen = 56;
+	key.ip = daddr;
+	key.port = DNS_PORT;
+	key.proto = IPPROTO_UDP;
+	value = bpf_map_lookup_elem(inner_map, &key);
+	return value && value->key_prefixlen == 56 && value->expires_at_ns == 0;
+}
+
 static __always_inline int dns_handle_query(struct __sk_buff *skb, __u32 dns_off,
 					    __u32 ifindex)
 {

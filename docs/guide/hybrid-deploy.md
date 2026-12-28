@@ -7,6 +7,8 @@ This guide explains how to deploy CubeSandbox in a **hybrid topology**: the **co
 ::: tip Why Choose Hybrid Deployment?
 - **Cloud-native control plane operations**: `cube-master`, `cube-templatecenter`, `cube-api`, `cube-ops`, `cube-proxy`, and `cube-webui` run on Kubernetes, giving you multi-replica high availability, rolling upgrades, self-healing, observability, and standard Ingress / LoadBalancer integration out of the box.
 - **Zero Kubernetes coupling on the data plane**: Compute nodes run directly on physical machines or VMs without deploying privileged `cube-node` StatefulSets into Kubernetes. This avoids `hostNetwork` conflicts with CNI plugins (such as Cilium eBPF) or Pod Security Admission policies, and protects running sandboxes from kubelet eviction or Pod recreation.
+
+If you prefer simpler label-based deployment, see the [Production Deployment Selection Guide](./deployment-selection.md) and [Kubernetes Deployment](./kubernetes/).
 :::
 
 ::: warning Production Security Notice
@@ -1080,7 +1082,7 @@ Complete these six checks before upgrading:
 5. **Plan host kernel changes (only if upgrading the host kernel)**:
    - If you also upgrade the host kernel (including PVM host kernels), bind nodes with the same CPU to a shared machine type via `cubeopscli machine-type` beforehand so minor kernel version differences do not block cross-node snapshot restore.
 6. **Review node-local `global_egress_policy` and `operator_allow_out` when upgrading from `v0.9.0` or earlier**:
-   - The compute-node `--mode=upgrade` script backs up the old `Cubelet/dynamicconf/conf.yaml` and automatically preserves `common.global_egress_policy` (default `deny_enabled: false`), `common.default_dns_servers`, and `common.operator_allow_out` (`--mode=install` resets `conf.yaml` to packaged defaults). Before enabling per-node `global_deny_out`, confirm that `deny_out` does not cover required DNS servers or `operator_allow_out` targets; see [Upgrading from v0.9.0 and earlier](./network-policy.md#upgrade-from-v0-9-0).
+   - The compute-node `--mode=upgrade` script preserves node-local `conf.yaml` network settings, including `common.dns_learn_server_ip_check_enabled` (missing key staged as `false`). After upgrade the node keeps the previous DNS learning path until an operator sets that key to `true`. See [platform global egress policy](./network-policy.md#platform-global-egress-policy) and [Upgrading from v0.9.0 and earlier](./network-policy.md#upgrade-from-v0-9-0).
 
 <a id="option-a-in-cluster-blue-green"></a>
 

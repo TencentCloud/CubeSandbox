@@ -118,6 +118,21 @@ WARNING (host change; helm rollback does NOT undo kernel/GRUB):
   With bootstrap.pvmHostKernel.enabled=true, this release may install a host kernel
   and reboot nodes labeled allow-pvm-bootstrap (via cube-node-pvm).
 {{- end }}
+{{- if and .Release.IsUpgrade (eq (include "cube.cubestorEnabled" .) "true") }}
+{{- $csThreads := (((.Values.cubeCubestor).daemon).threads) }}
+{{- if or (kindIs "invalid" $csThreads) (eq (toString $csThreads) "") }}
+
+NOTE (Cubestor worker threads):
+  cubestord now auto-derives worker threads from online CPUs (4x, clamped to
+  16..=256). Set cubeCubestor.daemon.threads in values.yaml to override.
+{{- else if eq ($csThreads | int) 16 }}
+
+NOTE (Cubestor worker threads):
+  cubeCubestor.daemon.threads=16 (previous default) is still set and overrides
+  auto-derivation. Remove/comment it out (or pass --set cubeCubestor.daemon.threads=null)
+  to let cubestord auto-derive worker threads from online CPUs (4x, clamped to 16..=256).
+{{- end }}
+{{- end }}
 {{- $obsNotes := .Values.observability | default dict -}}
 {{- $obsTracesNotes := $obsNotes.traces | default dict -}}
 {{- if and (not ($obsNotes.enabled | default false)) (or ($obsTracesNotes.enabled | default false) (($obsTracesNotes.guest | default dict).enabled | default false)) }}

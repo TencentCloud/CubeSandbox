@@ -31,7 +31,11 @@ const (
 var (
 	defaultDialTimeOut = 100 * time.Millisecond
 	defaultMaxTTL      = 5 * time.Millisecond
-	transport          = &http.Transport{}
+	// Probes must not leave an idle connection open to the guest: its TCP
+	// keepalive counts as inbound activity and delays idle auto-pause. They
+	// also carry SO_MARK so CubeNet can exclude internal probe traffic from
+	// idle-activity accounting.
+	transport = NewProbeTransport()
 )
 
 type ProbeConfig struct {
@@ -242,13 +246,14 @@ func Telnet(ctx context.Context, p *ProbeConfig) chan error {
 	return retCh
 }
 
-// DoTCPDetect dials address once. address is host:port.
+// DoTCPDetect dials address once as an internal Cubelet probe (marked with
+// SO_MARK on Linux so it does not refresh sandbox idle activity).
 func DoTCPDetect(address string, dialTimeout time.Duration) error {
 	return doTCPDetect(address, dialTimeout)
 }
 
 func doTCPDetect(address string, dialTimeout time.Duration) error {
-	conn, err := net.DialTimeout("tcp", address, dialTimeout)
+	conn, err := NewProbeDialer(dialTimeout).Dial("tcp", address)
 	if err != nil {
 		return logError(err)
 	}

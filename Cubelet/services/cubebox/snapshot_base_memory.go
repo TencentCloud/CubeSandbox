@@ -177,6 +177,11 @@ func resolveMemoryObjectFromSnapshotID(ctx context.Context, backend, snapshotID 
 	if memoryKind == "" {
 		memoryKind = storage.CowKindVolume
 	}
+	// Cubestor clones by name under the source lifecycle lock. Resolving a
+	// transient device here would create an attachment with no VM owner.
+	if storage.IsCubestorBackend(backend) {
+		return &storage.CowSnapshotObject{Name: memoryVol, Kind: memoryKind}, nil
+	}
 	devPath, err := storage.ResolveObjectPathFor(ctx, backend, memoryVol, memoryKind)
 	if err != nil {
 		return nil, fmt.Errorf("%w: resolve %s/%s: %v", ErrNoBaseMemoryForIncremental, memoryVol, memoryKind, err)
@@ -231,8 +236,8 @@ func tryClonePauseCatalogBase(
 	}
 	memoryObject, cloneErr := commitMemoryFromBaseFor(ctx, backend, base, templateID, memorySizeBytes)
 	if cloneErr != nil {
-		if errors.Is(cloneErr, storage.ErrMemorySnapshotTooSmall) {
-			stepLog.Warnf("pause memory artifact: %s %s too small (%v); falling back to sparse-full snapshot", label, snapshotID, cloneErr)
+		if snapshotBaseFallbackError(cloneErr) {
+			stepLog.Warnf("pause memory artifact: %s %s unusable (%v); falling back to sparse-full snapshot", label, snapshotID, cloneErr)
 			return nil, nil
 		}
 		return nil, cloneErr
@@ -481,7 +486,9 @@ func prepareCommitMemoryArtifact(
 
 func snapshotBaseDisappeared(err error) bool {
 	var cowErr *cubecow.CowError
-	return errors.Is(err, os.ErrNotExist) || (errors.As(err, &cowErr) && cowErr.Code == cubecow.SemNotFound)
+	return errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, storage.ErrCowObjectMissing) ||
+		(errors.As(err, &cowErr) && cowErr.Code == cubecow.SemNotFound)
 }
 
 func importedSandboxMemoryForCommit(

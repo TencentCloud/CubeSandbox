@@ -369,7 +369,7 @@ Build-performance knobs (all optional):
 | `ONE_CLICK_RUNTIME_DIR` | `/var/run/cube-sandbox-one-click` | PID and runtime files directory |
 | `ONE_CLICK_LOG_DIR` | `/var/log/cube-sandbox-one-click` | Process stdout/stderr log directory |
 
-Manage the denylist only in each node's `Cubelet/dynamicconf/conf.yaml`. Upgrades (`--mode=upgrade`) preserve `common.global_egress_policy`, `common.default_dns_servers`, and `common.operator_allow_out` (`--mode=install` resets `conf.yaml` to packaged defaults). A missing block defaults to enforcement off with 14 prefilled IPv4 CIDRs (see [platform global egress policy](./network-policy.md#platform-global-egress-policy)). Cubelet hot-reloads `common.global_egress_policy` and reads changes to `common.operator_allow_out` on restart. Existing sandboxes retain their grants until their network policy is updated or reinstalled.
+Manage node-local egress settings only in each compute node's `Cubelet/dynamicconf/conf.yaml`. See [platform global egress policy](./network-policy.md#platform-global-egress-policy) for denylist, operator grants, and DNS-learn switch semantics, including upgrade preserve and the fresh-install default `true`.
 
 ### Database and Cache
 

@@ -119,7 +119,11 @@ The suite still requires a ready `CUBE_TEMPLATE_ID` for preflight.
 
 - For domain tests, the guest must reach its resolver on TCP/UDP 53 even
   under default deny. Both default and custom IPv4 resolvers get sandbox
-  exceptions for both protocols, subject to global policy.
+  exceptions for both protocols, subject to global policy. When
+  `common.dns_learn_server_ip_check_enabled` is on, DNS learning also
+  requires that static `(resolver, 53, UDP)` `/56` grant; a `/32` allow
+  restores UDP/53 without authorizing learning. See
+  [network policy](../../../docs/guide/network-policy.md#platform-global-egress-policy).
 - Choose probe destinations (including resolved IPs) outside node-local
   `operator_allow_out` and any enabled `global_deny_out` ranges so node policy
   does not override the expected sandbox verdict. Enabled `global_deny_out`
@@ -665,6 +669,9 @@ Capability markers:
 - `volume_plugin` is available only to CubeSandbox Volume Plugin cases.
 - `restart_policy` is available only to CubeSandbox. The cluster needs a
   template that exposes envd on port 49983 and root sysrq in the guest.
+  Cases that commit a template need a local `cubemastercli` and
+  `CUBE_MASTER_ADDR`/`CUBE_MASTER_PORT` (default `127.0.0.1:8089`); they skip
+  when that control-plane access is unavailable.
   Run with `pytest --run-e2e -m restart_policy`.
 
 ## Cleanup
