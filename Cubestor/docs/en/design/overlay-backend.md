@@ -13,7 +13,7 @@ Plugins and gRPC provide the same volume operation contract; see [storage-plugin
 
 ## Reads: where data comes from
 
-Written blocks always live on the local layer; only unwritten blocks fall through further.
+Reads follow the local map. A hole can refer to data on the shared baseline, including blocks written there by an older daemon.
 
 ```
 virtual offset → chunk + map entry
@@ -71,30 +71,17 @@ When `FOLLOW` is not enabled (`clone` defaults to `--follow false`, or daemon `f
 
 Full-block writes allocate or overwrite a physical block in the target chunk and set its delta bit. Sub-block writes perform read-modify-write (reading the existing page from local / parent / shared baseline) and write back a full block.
 
-If a write fails, uncommitted map changes are rolled back and the delta bit is not set prematurely, so an incomplete request never publishes nonexistent data.
+New mappings are published only after data, optional CRC and delta updates succeed. In-place writes set delta and clear `FROM_SHARED` before changing data. A failed request may leave extra dirty bits or some completed pages; it is not an atomic transaction.
 
 `write_zeroes` marks the page as explicit zero (`NO_HOLE` preserves existing block allocation). `FAST_ZERO` requires block-aligned ranges and returns `ENOTSUP` otherwise.
 
-`FUA` and `flush` share the same flush path: data writes complete first, then bitmaps and maps persist in the strict order described in [data-plane.md](data-plane.md). Concurrent flushes on the same volume coalesce into one round.
+`FUA` and `flush` use the same `fdatasync` path for local data and metadata, as described in [data-plane.md](data-plane.md). Concurrent flushes on the same volume coalesce into one round.
 
 Once a local layer is marked `SYNCED`, device writes are rejected. Clone a new layer to continue writing.
 
-## Local disk pressure fallback
+## Local disk pressure
 
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `shared-fallback-low` | 2048 MiB | At or below this free space, new device writes redirect to the shared baseline and set `FALLBACK` |
-| `shared-fallback-high` | 4096 MiB | Free space must recover to this level before writes return to local |
-
-Two watermarks provide hysteresis so writes do not flap at one threshold:
-
-- `high > low`: writes return to local once free space reaches `high`.
-- `high = 0`: writes return to local as soon as free space rises above `low`.
-- `low = 0` with `high` omitted or `0`: disables fallback. Setting `low = 0` with a positive `high` is rejected.
-
-During fallback, new writes go directly to the target block on the shared baseline, while the local map entry clears back to `ABSENT` and its delta bit clears. On non-remap volumes, entering fallback first merges the loaded local `alloc_bitmap` prefix into shared so shared never allocates a block already claimed locally. On `local-block-remap` volumes, a lazily allocated `SharedAllocTrack` isolates the shared bitmap from `local.alloc` (never merging local bits into shared) and frees the old local `lblk` slot whenever a page moves to shared. Hot-path latency and stability degrade significantly, and concurrent fallback writes from multiple nodes to the same baseline would overwrite each other — this is a single-node disk-emergency escape hatch, not a multi-writer protocol. Monitor local capacity in production to avoid entering fallback.
-
-Default reclaim watermarks sit above the fallback band; see [reclaim-and-fallback.md](reclaim-and-fallback.md).
+Device writes always target the local layer. If local space or quota runs out, a write can fail with `ENOSPC` or `EDQUOT` without writing to the shared baseline. [Reclaim](reclaim.md) can free eligible local copies, but it does not change the write path. Use `cubestorcli sync` to publish changes.
 
 ## Local Block Remap (`local-block-remap`)
 

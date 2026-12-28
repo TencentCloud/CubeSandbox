@@ -56,7 +56,6 @@ cubestord --config /etc/cubestor/cubestord.conf --daemon
 --local-dir DIR --shared-dir DIR
 --dir DIR
 --follow[=BOOL]
---shared-fallback-low MB --shared-fallback-high MB
 --shared-cache off|all
 --shared-cache-max-io SIZE
 --local-prealloc-window SIZE

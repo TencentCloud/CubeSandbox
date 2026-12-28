@@ -138,8 +138,6 @@ struct ToolConfig {
     sync_iops: u64,
     sync_bandwidth: u64,
     reclaim: cubestor::backend::overlay::reclaim::ReclaimSettings,
-    fallback_low_bytes: u64,
-    fallback_high_bytes: u64,
     follow_enabled: bool,
     local_block_remap: bool,
 }
@@ -5493,8 +5491,9 @@ fn cmd_reclaim(args: &[String]) {
     let Some(local_dir) = local_dir else {
         die("reclaim needs --local-dir");
     };
-    let cfg = tool_config();
-    let mut settings = cfg.map(|config| config.reclaim.clone()).unwrap_or_default();
+    let mut settings = tool_config()
+        .map(|config| config.reclaim.clone())
+        .unwrap_or_default();
     settings.level = level;
     if low_override.is_some() {
         settings.low_bytes = low_override;
@@ -5502,17 +5501,9 @@ fn cmd_reclaim(args: &[String]) {
     if high_override.is_some() {
         settings.high_bytes = high_override;
     }
-    let (fallback_low, fallback_high) = match cfg {
-        Some(config) if matches!(config.backend, StoredBackend::Overlay { .. }) => {
-            (config.fallback_low_bytes, config.fallback_high_bytes)
-        }
-        _ => (0, 0),
-    };
     let total = cubestor::backend::overlay::reclaim::filesystem_total_bytes(Path::new(local_dir))
         .unwrap_or_else(|e| die_io(format!("statvfs {local_dir}"), e));
-    let effective = settings
-        .resolve(total, fallback_low, fallback_high)
-        .unwrap_or_else(|e| die(e));
+    let effective = settings.resolve(total).unwrap_or_else(|e| die(e));
     let plugin = if shared_from_flag.is_none() {
         configured_shared_plugin()
     } else {
@@ -12240,7 +12231,7 @@ fn stage_legend_line(stage: cubestor::perf::Stage) -> &'static str {
         Stage::Lock => "  lock     waiting for page_locks / volume RwLock\n",
         Stage::Meta => "  meta     local map/alloc/delta lookup, block allocation, CRC\n",
         Stage::Local => "  local    local image data pread/pwrite/fallocate\n",
-        Stage::Shared => "  shared   shared store/plugin read, fallback write, shared meta load\n",
+        Stage::Shared => "  shared   shared store/plugin read, shared meta load\n",
         Stage::Copyup => "  copyup   shared-cache write-back into local image on read miss\n",
         Stage::Flush => "  flush    metadata persist + local fdatasync (FLUSH / FUA)\n",
         Stage::Throttle => {
@@ -12848,22 +12839,13 @@ fn main() {
                 },
             ),
         };
-        let (
-            backend,
-            reclaim,
-            fallback_low_bytes,
-            fallback_high_bytes,
-            follow_enabled,
-            local_block_remap,
-        ) = match cfg.backend {
+        let (backend, reclaim, follow_enabled, local_block_remap) = match cfg.backend {
             cubestor::config::BackendConfig::Overlay {
                 local_dir,
                 shared_dir,
                 shared_plugin_so,
                 shared_plugin_so_config,
                 shared_plugin_grpc,
-                fallback_low_bytes,
-                fallback_high_bytes,
                 reclaim,
                 follow_enabled,
                 local_block_remap,
@@ -12880,8 +12862,6 @@ fn main() {
                     grpc: shared_plugin_grpc.clone(),
                 },
                 reclaim,
-                fallback_low_bytes,
-                fallback_high_bytes,
                 follow_enabled,
                 local_block_remap,
             ),
@@ -12894,8 +12874,6 @@ fn main() {
                     dir: dir.to_string_lossy().into_owned(),
                 },
                 cubestor::backend::overlay::reclaim::ReclaimSettings::disabled(),
-                0,
-                0,
                 follow_enabled,
                 false,
             ),
@@ -12921,8 +12899,6 @@ fn main() {
             sync_iops: cfg.sync_iops,
             sync_bandwidth: cfg.sync_bandwidth,
             reclaim,
-            fallback_low_bytes,
-            fallback_high_bytes,
             follow_enabled,
             local_block_remap,
         });

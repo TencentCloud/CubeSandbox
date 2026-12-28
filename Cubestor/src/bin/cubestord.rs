@@ -75,11 +75,7 @@ fn install_signal_handlers() -> Result<OwnedFd, String> {
     Ok(read_fd)
 }
 
-fn wait_for_signal(sig_read: &OwnedFd, backend: &dyn cubestor::core::Backend) {
-    let timeout = backend
-        .maintenance_interval_ms()
-        .and_then(|ms| i32::try_from(ms).ok())
-        .unwrap_or(-1);
+fn wait_for_signal(sig_read: &OwnedFd) {
     let mut pfd = libc::pollfd {
         fd: sig_read.as_raw_fd(),
         events: libc::POLLIN,
@@ -88,11 +84,7 @@ fn wait_for_signal(sig_read: &OwnedFd, backend: &dyn cubestor::core::Backend) {
     loop {
         pfd.revents = 0;
         // SAFETY: `&mut pfd` points to 1 valid `pollfd` struct.
-        let rc = unsafe { libc::poll(&mut pfd, 1, timeout) };
-        if rc == 0 {
-            backend.maintain();
-            continue;
-        }
+        let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
@@ -151,7 +143,6 @@ fn print_usage() {
          \x20        (--io-queues: default 4, 1..=128; sets ublk default nr_hw_queues and cubestorcli attach default via shared config, capped at runtime to min(online CPUs, threads))\n\
          Backend overlay: --local-dir DIR [--follow[=BOOL]] and one of:\n\
          \x20        --shared-dir DIR | --shared-plugin-so FILE [--shared-plugin-so-config CONFIG] | --shared-plugin-grpc ENDPOINT\n\
-         \x20        [--shared-fallback-low MB] [--shared-fallback-high MB]\n\
          \x20        [--shared-cache off|all]  (default all)\n\
          \x20        [--shared-cache-max-io SIZE]  (default 0 = unlimited)\n\
          \x20        [--shared-meta-cache SIZE]    (default 256M, 0 = disabled)\n\
@@ -620,9 +611,9 @@ fn run() -> Result<i32, String> {
     }
 
     let exit_code = if let Some(ref cmd) = runtime.run_cmd {
-        run_command(cmd, &server.run_env(), &sig_read, backend.as_ref())?
+        run_command(cmd, &server.run_env(), &sig_read)?
     } else {
-        wait_for_signal(&sig_read, backend.as_ref());
+        wait_for_signal(&sig_read);
         0
     };
 
@@ -642,7 +633,6 @@ fn run_command(
     cmd: &str,
     env_vars: &[(&'static str, String)],
     sig_read: &OwnedFd,
-    backend: &dyn cubestor::core::Backend,
 ) -> Result<i32, String> {
     let mut command = Command::new("/bin/sh");
     command.arg("-c").arg(cmd);
@@ -666,10 +656,8 @@ fn run_command(
         .spawn()
         .map_err(|e| format!("failed to run '{cmd}': {e}"))?;
     let pidfd = open_pidfd(child.id());
-    let maintain_ms = backend
-        .maintenance_interval_ms()
-        .and_then(|ms| i32::try_from(ms).ok())
-        .unwrap_or(-1);
+    // Without pidfd support, periodically check whether the child has exited.
+    let (nfds, timeout) = if pidfd.is_some() { (2, -1) } else { (1, 200) };
     loop {
         let mut pfds = [
             libc::pollfd {
@@ -683,20 +671,11 @@ fn run_command(
                 revents: 0,
             },
         ];
-        let nfds = if pidfd.is_some() { 2 } else { 1 };
-        let timeout = if pidfd.is_some() {
-            maintain_ms
-        } else {
-            capped_timeout(maintain_ms, 200)
-        };
         // SAFETY: `pfds` contains `nfds` (1 or 2) valid `pollfd` entries.
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout) };
         if rc == 0 {
-            backend.maintain();
-            if pidfd.is_none() {
-                if let Some(code) = reap_if_exited(&mut child)? {
-                    return Ok(code);
-                }
+            if let Some(code) = reap_if_exited(&mut child)? {
+                return Ok(code);
             }
             continue;
         }
@@ -735,14 +714,6 @@ fn open_pidfd(pid: u32) -> Option<OwnedFd> {
     } else {
         // SAFETY: `fd >= 0` is a freshly opened pidfd owned exclusively here.
         Some(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
-    }
-}
-
-fn capped_timeout(maintain_ms: i32, cap_ms: i32) -> i32 {
-    if maintain_ms < 0 {
-        cap_ms
-    } else {
-        maintain_ms.min(cap_ms)
     }
 }
 

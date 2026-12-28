@@ -38,7 +38,7 @@ use crate::io_util::{
 /// What a shared store can do beyond ranged reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SharedCapabilities {
-    /// Device writes may land in the shared store when the local disk is full.
+    /// Legacy plugin capability bit. Never used to route device writes.
     pub shared_fallback: bool,
 }
 
@@ -52,11 +52,6 @@ pub trait SharedVolume: Send + Sync {
     fn sync_data(&self) -> io::Result<()>;
     fn raw_fd(&self) -> Option<RawFd> {
         None
-    }
-    /// Directory files release shared blocks with a hole punch. Plugin
-    /// volumes keep the zero-fill discard path.
-    fn can_punch_hole(&self) -> bool {
-        false
     }
     /// `(st_dev, st_ino)` when this volume is a local file. Plugins return `None`.
     fn file_id(&self) -> io::Result<Option<(u64, u64)>> {
@@ -128,16 +123,10 @@ pub fn volume_read(volume: &dyn SharedVolume, offset: u64, buf: &mut [u8]) -> io
     volume.read_at(offset, buf)
 }
 
-/// Write a shared volume. NBD and NVMe both enter through here.
+/// Write a shared volume from a management operation, e.g. CLI sync.
 pub fn volume_write(volume: &dyn SharedVolume, offset: u64, buf: &[u8]) -> io::Result<()> {
     let _shared = crate::perf::enter_stage(crate::perf::Stage::Shared);
     volume.write_at(offset, buf)
-}
-
-/// Flush a shared volume.
-pub fn volume_sync(volume: &dyn SharedVolume) -> io::Result<()> {
-    let _shared = crate::perf::enter_stage(crate::perf::Stage::Shared);
-    volume.sync_data()
 }
 
 /// Same header decode as [`crate::io_util::read_header`], using ranged reads.
@@ -631,10 +620,6 @@ impl SharedVolume for DirectoryVolume {
 
     fn sync_data(&self) -> io::Result<()> {
         self.io.with_fd(fdatasync_fd)
-    }
-
-    fn can_punch_hole(&self) -> bool {
-        true
     }
 
     fn file_id(&self) -> io::Result<Option<(u64, u64)>> {

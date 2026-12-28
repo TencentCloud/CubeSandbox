@@ -43,8 +43,8 @@
 
 读 / 区间查询
   卷信息读锁 →（需要时）父卷读锁
-  非回退且 epoch 未变时的对齐共享读：
-    释放卷信息读锁 → 限速等待并读取数据 → 重新加读锁并检查 epoch
+  对齐共享读：
+    保留共享卷句柄 → 释放卷信息读锁 → 限速等待并读取数据 → 重新加读锁
 
 刷盘
   记录轮次并释放闸门
@@ -68,9 +68,9 @@
   │           （若带 DATA_VERIFY，按策略核对 CRC）
   └── 映射空缺（不跟随父卷）
         ├── 共享基线有块
-        │     ├── 整块对齐且从读取开始未发生回退 → 在卷锁外读取
-        │     │     └── 重新加锁；若 epoch 变化，持锁重新解析映射并重试
-        │     ├── 不足一块或处于回退模式 → 持锁读取
+        │     ├── 整块对齐 → 在卷锁外读取
+        │     │     └── 重新加锁，丢弃预先查到的下一段映射
+        │     ├── 不足一块 → 持锁读取
         │     └── 可选：放下读锁，页锁下缓存到本地，标「来自共享」
         └── 没有 → 填零
 ```
@@ -79,8 +79,8 @@
 
 1. 一次合并读不跨段。
 2. 空缺页**不**跟随父卷，直接走共享基线或返回零。
-3. 非 `shared_fallback` 模式下，对齐的共享数据读在 I/O 期间释放卷读锁。映射查询、CRC 校验、非对齐的首尾页和 fallback 读仍持锁。若 I/O 期间进入过 fallback，读请求会重新解析当前合并段，并持锁完成剩余读取。
-4. 共享数据仍同步回填到本地。回填时持有页条带锁，只在申请块和提交映射时短暂拿卷写锁，跳过其他写入者已填入映射的页。一旦进入 fallback，尚未提交的回填就会失效，即使提交前已退出 fallback 也一样。
+3. 对齐的共享数据读保留共享卷句柄，在限速等待和 I/O 期间释放卷读锁。映射查询、CRC 校验和非对齐的首尾页读取仍持锁。由于并发写入可能改变本地映射，重新加锁后需要重新查询下一段的映射。
+4. 共享数据仍同步回填到本地。回填时持有页条带锁，只在申请块和提交映射时短暂拿卷写锁，跳过其他写入者已填入映射的页。如果读取期间因空间不足暂停回填，则跳过尚未申请块的批次。
 5. 区间查询用同样分类，告诉前端哪些范围是已分配数据、哪些读出来是零。
 
 跟随的启用条件与脱离规则见 [overlay-backend.md](overlay-backend.md)。
@@ -92,31 +92,29 @@
 ```
 按页拿页锁
   ├── 对齐整块
-  │     ├── 已有可覆盖的物理块 → 在卷信息锁外写出数据
-  │     └── 没有 → 在段内分配新块，再写出数据
-  │     → 卷信息写锁下：更新映射、置变更位
-  │       （来自共享标记若存在则清掉；DATA_VERIFY 时更新 CRC）
+  │     ├── 已有映射 → 置变更位、清除 FROM_SHARED → 写数据 → 按需更新 CRC
+  │     └── 新映射 → 获取物理块 → 写数据 → 按需更新 CRC → 置变更位 → 发布映射
   └── 不足一块
-        → 卷信息写锁里走读路径拼出旧页
-        → 写入整块并更新映射 / 变更位（同上）
+        → 卷信息读锁里走读路径拼出旧页
+        → 修改对应字节，再按上述整块写流程处理
 ```
 
 要点：
 
-1. 数据 `pwrite` 成功之后，才在内存里发布新的映射项。写失败时，还没提交的映射改动退回，变更位不提前置上。
-2. 覆盖「来自共享」的块：清掉该标记，块号不变；这块从此与基线不同，下次发布要带上它。
+1. 数据写入在卷信息锁外完成。新映射要等数据、可选 CRC 和变更位都写成功后才发布。映射短写时，后端回读确认哪些项已生效，尝试恢复写了一半的映射项和未发布页的 CRC，只释放确认未映射的新分配块。
+2. 原地覆盖保留块号，先置变更位并清除 `FROM_SHARED`，避免 `sync` 跳过已改写的数据。请求失败时可能多标记脏页，或已有部分页写入成功。原地覆盖的 CRC 更新若重试一次仍失败，当前打开的卷会拒绝后续写入和缓存回填。该顺序不保证断电原子性。
 3. 带 `FUA` 的写，在这一页完成后走刷盘。
 4. `write_zeroes` 同样先拿页锁，范围变成显式零。在 `!NO_HOLE` 模式下，对齐的多块写零会把相邻物理块合并为一次 `FALLOC_FL_PUNCH_HOLE` 打洞；孤立的单块写零仅在目标偏移已是本地私有已写实 extent 时改为原地写零（避免把连续 extent 切成 4 KiB 碎洞），而稀疏洞或 reflink 共享块仍走打洞以保持稀疏并避免 CoW 拆分。`NO_HOLE` 保留分配位并原地写零。`FAST_ZERO` 要求偏移与长度都对齐到块大小，否则返回不支持。
 5. 本地层已标记为已发布时，拒绝设备写；要继续改，先克隆新层。
-6. 空间不足回退时，新数据改写共享基线，本地映射改回空缺（见 [reclaim-and-fallback.md](reclaim-and-fallback.md)）。
+6. 设备写入始终落在本地层。若[回收](reclaim.md)无法腾出足够的本地空间，写入可能返回 `ENOSPC` 或 `EDQUOT`。
 
-### 本地 extent 预分配与元数据按段惰性写实
+### 本地数据预分配与元数据读写
 
-为了在频繁刷盘和随机逻辑写下压低 XFS extent 碎片，同时避免对稀疏克隆或 overlay 覆写造成空间放大，可写本地卷在 `local-prealloc-window > 0`（默认 `8M`，设为 `0` 同时关闭以下两项）时启用两套配合机制：
+`local-prealloc-window`（默认 `8M`，设为 `0` 关闭预分配）仅作用于本地数据块。
 
-1. **数据区顺序前沿预分配**：只有当顺序新分配块（`fresh == true`）推进超过该段当前预分配水位时，`cubestord` 才在卷写锁外调用 `fallocate(FALLOC_FL_KEEP_SIZE)` 预留最多 `local-prealloc-window` 字节（上限截断在当前分配位图页末尾，4 KiB 块下为 128 MiB）。覆写已有块以及复用共享块号的 overlay 覆写不触发预分配。在卷关闭、优雅退出排空或进入共享回退时，按常驻分配位图回收已预分配窗口内未使用的末尾块（`FALLOC_FL_PUNCH_HOLE`），确保不误伤已分配块。
-2. **元数据区按段惰性写实**：`local_map`、`alloc_bitmap`、`delta_bitmap` 通过 `MAP_SHARED` `mmap` 按随机偏移更新，若仅做 unwritten `fallocate` 反而会在每个 4 KiB 页写入时切分 extent。因此当写入首次命中某个 512 KiB 段（不超过 `local-prealloc-window`）时，`cubestord` 先用 `FS_IOC_FIEMAP`（不支持时回退 `SEEK_DATA`/`SEEK_HOLE`）探测：老卷重启重新打开时已写实的私有连续段直接跳过、零写放大；稀疏洞或 reflink 共享段则先调用 `fallocate(FALLOC_FL_KEEP_SIZE)` 预留底层块（遇到 `ENOSPC` 时优雅跳过，避免 `mmap` 缺页触发 `SIGBUS`），再逐 4 KiB 页做无损原子原地 touch，让 XFS 在刷盘时将整段合并为单条连续 written extent。未写到的段保持稀疏；同时 `clone` 将 `delta_bitmap` 按 4 KiB 对齐打洞清零，保证克隆极速且零额外占盘。
-3. **Local Block Remap（`local-block-remap`）**：当 `overlay` 后端以 `local-block-remap = true` 执行 `prepare` / `attach` 创建稀疏本地层时，本地头写入 `local_incompat_features` 特性位 `CUBESTOR_L_INCOMPAT_BLOCK_REMAP`（`0x1`）。本地物理块号空间及 `alloc_bitmap` 与共享基线彻底解耦（从全 0 独立位图顺序分配），使随机覆盖写已有共享块与 `shared-cache` 读缓存 copy-up 均按顺序分配（`fresh == true`）并复用滑动预分配窗口，即使共享基线 100% 满盘也不会退化或 `ENOSPC`。未映射共享页的 `WRITE_ZEROES` 直接记本地 `CUBESTOR_ZERO`、不占本地物理块。`cubestorcli sync` 按逻辑页回源：覆盖写直接原地写回 `shared[sblk]`（不改 `shared_map` 和 `shared_alloc`），新增页基于 `shared_map` 存活集顺序分配新 `sblk`（先按 `lblk` 排序实现本地读与远端写双向顺序化），`CUBESTOR_FROM_SHARED` 干净缓存跳过，`CUBESTOR_ZERO` 对已有 `shared[sblk]` 原位打洞。`shared_fallback` 期间通过独立懒加载的 `SharedAllocTrack` 隔离两套位图，并在直写 `shared` 后同步回收本地旧槽位，避免反复进出 fallback 泄漏本地块号。
+1. **数据区顺序前沿预分配**：只有当顺序新分配块（`fresh == true`）推进超过该段当前预分配水位时，`cubestord` 才在卷写锁外调用 `fallocate(FALLOC_FL_KEEP_SIZE)` 预留最多 `local-prealloc-window` 字节（上限截断在当前分配位图页末尾，4 KiB 块下为 128 MiB）。覆写已有块以及复用共享块号的 overlay 覆写不触发预分配。在卷关闭或优雅退出排空时，按常驻分配位图回收已预分配窗口内未使用的末尾块（`FALLOC_FL_PUNCH_HOLE`），确保不误伤已分配块。
+2. **元数据**：`cubestord` 使用只读 `MAP_SHARED` 映射读取本地元数据，通过 buffered `pwrite` 更新。当稀疏页或 reflink 共享页需要分配空间时，写入可以返回 `ENOSPC` 或 `EDQUOT`，避免因写映射缺页触发 `SIGBUS`。多次更新不具备原子性。
+3. **Local Block Remap（`local-block-remap`）**：当 `overlay` 后端以 `local-block-remap = true` 执行 `prepare` / `attach` 创建稀疏本地层时，本地头写入 `local_incompat_features` 特性位 `CUBESTOR_L_INCOMPAT_BLOCK_REMAP`（`0x1`）。本地物理块号空间及 `alloc_bitmap` 与共享基线彻底解耦（从全 0 独立位图顺序分配），使随机覆盖写已有共享块与 `shared-cache` 读缓存 copy-up 均按顺序分配（`fresh == true`）并复用滑动预分配窗口，不受共享基线块号占用情况影响。未映射共享页的 `WRITE_ZEROES` 直接记本地 `CUBESTOR_ZERO`、不占本地物理块。`cubestorcli sync` 按逻辑页回源：覆盖写直接原地写回 `shared[sblk]`（不改 `shared_map` 和 `shared_alloc`），新增页基于 `shared_map` 存活集顺序分配新 `sblk`（先按 `lblk` 排序实现本地读与远端写双向顺序化），`CUBESTOR_FROM_SHARED` 干净缓存跳过，`CUBESTOR_ZERO` 对已有 `shared[sblk]` 原位打洞。
 
 ### 本地页缓存策略（`local-cache-policy`）
 
@@ -125,7 +123,7 @@
 策略只影响本地数据区（`>= data_begin`）的写入，所有模式下元数据 `MAP_SHARED` 映射与数据读均保持 buffered：
 
 - **`writeback`**（默认）：标准 buffered `pread`/`pwrite`，由内核调度回写。
-- **`writebehind`**：前台写入缓存，后台主动请求回写，保留干净页，不保证写返回时已持久化。各卷独立统计，从每个 chunk 的数据区起点按 8 MiB 划分区域。同一批次内，写入涉及的每个 4 KiB 单元只计一次，部分写入也算一个完整单元。区域内累计达到该卷生效的 `local-cache-writebehind-threshold`（默认 `4M`，即 1024 个单元），或从首次写入算起经过 `local-cache-writebehind-max-age-ms`（默认 `1000` ms），即可提交回写。重复覆写不延长时限。进入共享回退时提前调度待回写区域。
+- **`writebehind`**：前台写入缓存，后台主动请求回写，保留干净页，不保证写返回时已持久化。各卷独立统计，从每个 chunk 的数据区起点按 8 MiB 划分区域。同一批次内，写入涉及的每个 4 KiB 单元只计一次，部分写入也算一个完整单元。区域内累计达到该卷生效的 `local-cache-writebehind-threshold`（默认 `4M`，即 1024 个单元），或从首次写入算起经过 `local-cache-writebehind-max-age-ms`（默认 `1000` ms），即可提交回写。重复覆写不延长时限。
 
   以可写方式打开的 `writebehind` 卷共用最多 `local-cache-writebehind-threads-max` 个分片（默认 4 个）。用本次打开分配的 ID 对分片数取模，同一镜像的连接使用同一个分片。分片首次使用时启动一个独立于前端 I/O worker 的后台线程。一个卷只用一个线程；多个卷可能共用线程，但阈值、计时和批次各自独立。线程空闲时休眠，最后一个卷关闭后仍可复用，销毁后端时才退出。
 
@@ -145,7 +143,7 @@
 
 同一卷一次只执行一轮显式 flush。并发 flush 等待本轮结束，若卷没有新的脏数据即可返回，否则再次刷盘。FUA 写和 FUA 写零完成后也走这条同步路径，不等待后台回写提示来保证持久化。
 
-本地写路径先写数据块，再在镜像锁内更新 `MAP_SHARED` 映射的元数据（分配位图、变更位图、可选 CRC 表、块映射和头字段）。之后的读可立即看到更新。flush 在锁内取出脏状态，释放锁后用一次 `fdatasync` 同步本地文件的数据和元数据，不把旧快照写回去覆盖并发更新。同步失败时恢复脏状态并返回错误。共享回退产生的共享脏数据另行同步。
+本地写路径在镜像锁内更新元数据（分配位图、变更位图、可选 CRC 表、块映射和头字段）。只读映射通过页缓存立即看到 buffered 写入。flush 在锁内取出脏状态，释放锁后用一次 `fdatasync` 同步本地文件的数据和元数据，不把旧快照写回去覆盖并发更新。同步失败时恢复脏状态并返回错误。flush 不会将数据发布到共享基线。
 
 **可见不等于持久。** 在 flush/FUA 成功前掉电，不能假定数据、位图和映射按程序更新顺序落盘，也不能假定整笔更新原子生效。`check --fix` 可以修复能从现有元数据推断的错误，例如映射与位图不一致，但不能重建用户数据。
 

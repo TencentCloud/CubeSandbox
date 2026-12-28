@@ -89,21 +89,19 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | `shared-plugin-so-config` | 空 | 原样传给 `.so` 的 `init`。目录参考插件把它当作目录路径 |
 | `shared-plugin-grpc` | 与 `shared-dir`、`shared-plugin-so` 三选一 | gRPC 转发进程地址，`HOST:PORT` 或 URL |
 | `follow` | true | 未改写的页是否读本地父卷 |
-| `shared-cache` | `all` | `all` 把读到的共享数据写入本地层，并标成来自共享。`off` 不缓存 |
+| `shared-cache` | `all` | `all` 把读到的共享数据写入本地层，并标成来自共享。`off` 不缓存。`reclaim = 2` 时，剩余空间低于 `reclaim-low` 暂停新增缓存，达到 `reclaim-high` 后恢复。 |
 | `shared-cache-max-io` | `0` | 只有不超过这个长度的读才缓存到本地。0 表示不限长度 |
-| `local-prealloc-window` | `8M` | 本地顺序新分配块的 `fallocate(FALLOC_FL_KEEP_SIZE)` 滑动预分配窗口，同时启用元数据区 512 KiB 按段惰性写实；0（或小于 `2 * block_size` 的值）表示全部关闭，卷关闭时自动回收数据区末尾未用块 |
+| `local-prealloc-window` | `8M` | 本地数据块顺序分配时的 `fallocate(FALLOC_FL_KEEP_SIZE)` 滑动预分配窗口。小于 `2 * block_size` 时关闭预分配，卷关闭时回收窗口末尾的未用块。元数据始终通过 buffered `pwrite` 写入。 |
 | `local-cache-policy` | `writeback` | 本地数据区写入策略：`writeback`（内核回写）、`writebehind`（后台请求回写）、`writearound`（`O_DIRECT` 写）。所有模式下数据读和元数据均保持 buffered |
 | `local-cache-writebehind-threads-max` | `4` | 整个守护进程的回写线程上限，范围 1–64。每个分片按需启动一个线程 |
 | `local-cache-writebehind-threshold` | `4M` | 每个 8 MiB 区域按写入涉及的 4 KiB 单元去重计数，部分写入也算一个完整单元。范围为 `4K`–`8M`，须为 `4K` 的倍数。区域首次写入后经过 `local-cache-writebehind-max-age-ms` 也可触发回写 |
 | `local-cache-writebehind-max-age-ms` | `1000` | 脏区域自首次写入起等待触发后台回写的最大时间（毫秒），范围 1–3600000 |
 | `local-cache-writebehind-max-dirty` | `256M` | 守护进程级排队及在途回写提示总脏页额度，范围 `8M`–`64G`，须为 `4K` 的倍数；按分片均分且每分片最低 8 MiB |
 | `local-block-remap` | `true` | 新建稀疏本地 overlay 卷（`prepare`/`attach`）的默认策略：将本地物理块号及 `alloc_bitmap` 与共享层解耦（写 `CUBESTOR_L_INCOMPAT_BLOCK_REMAP = 0x1`），使随机覆盖写和读缓存均顺序分配。**兼容性提示**：共享基线格式零变化（集群内开/关节点可混用同一共享存储），但旧版本 `cubestord`/`cubestorcli` 不认识本地 incompat 位 `0x1`，会直接拒绝打开、`sync` 或 `check --fix`；如需兼容旧版本或准备回滚，显式配置 `local-block-remap = false`（并在回滚前 `sync` 并清理本机已生成的 remap 本地文件） |
-| `shared-fallback-low` | 2048 | MiB。可用空间降到这里及以下时，新的设备写入改到共享基线 |
-| `shared-fallback-high` | 4096 | MiB。要涨回这里才恢复写 local。0 表示一超过 low 就恢复。low 显式为 0 且 high 省略或也为 0 时关闭。low 为 0 同时把 high 写成正数会被拒绝 |
-| `reclaim` | 2 | 0 关闭，1 只删失去 shared 的 local，2 再按水位删已 sync 的 local |
-| `reclaim-low` | 按磁盘算 | MiB。见 [回收与回退](../design/reclaim-and-fallback.md) |
-| `reclaim-high` | low 的两倍 | MiB，必须大于 low |
-| `reclaim-interval` | 60 | 守护进程两轮回收的间隔秒数 |
+| `reclaim` | 2 | 0 关闭，1 只删失去 shared 的 local，2 再按水位淘汰符合条件的本地副本 |
+| `reclaim-low` | 本地文件系统容量的 10%，最低 1 GiB（小于 4 GiB 时上限为 25%） | 级别 2 的[回收](../design/reclaim.md)低水位。可显式指定正数（MiB），不受默认值上下限限制。 |
+| `reclaim-high` | 实际生效的 low 的两倍 | MiB，必须大于 low |
+| `reclaim-interval` | 60 | 定期回收扫描间隔（秒）。级别 2 在扫描之间每秒检查一次本地剩余空间。 |
 | `local-read-iops` / `local-read-bandwidth` | 0 | 本进程全部 local 卷合计 |
 | `local-write-iops` / `local-write-bandwidth` | 0 | 同上，写 |
 | `shared-read-iops` / `shared-read-bandwidth` | 0 | 本进程全部 shared 卷合计 |
@@ -111,13 +109,17 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 
 没有 `shared-dir` 时，`cubestorcli` 的 create、sync、clone、delete、info、check、list、prepare、diff、export 走已配置的 `.so` 或 gRPC。离线 sync 从打开 shared 卷到发布结束持有独占锁；只读命令不加这把锁。
 
+无论使用哪种共享后端，设备写入始终落在本地层，空间或配额不足时可能返回 `ENOSPC` 或 `EDQUOT`。`cubestorcli sync` 将本地变更发布到共享基线。`reclaim` 通过对应的共享后端检查卷是否存在并读取卷头，只删除本地文件。
+
+**升级兼容**：旧版 overlay 配置项 `shared-fallback-low`、`shared-fallback-high` 及对应的 `cubestord` 参数 `--shared-fallback-low`、`--shared-fallback-high` 仍按无符号整数解析。解析后忽略，非零设置会触发告警，不影响回收水位。Helm 和 one-click 不再生成这两项配置。
+
 ### `type = local`
 
 | 键 | 默认 | 作用 |
 | --- | --- | --- |
 | `dir` | 必填 | 镜像目录 |
 | `follow` | true | 同目录父卷 |
-| `local-prealloc-window` | `8M` | 顺序新分配块的 `fallocate(FALLOC_FL_KEEP_SIZE)` 滑动预分配窗口，同时启用元数据区 512 KiB 按段惰性写实；0（或小于 `2 * block_size` 的值）表示全部关闭 |
+| `local-prealloc-window` | `8M` | 本地数据块顺序分配时的 `fallocate(FALLOC_FL_KEEP_SIZE)` 滑动预分配窗口。小于 `2 * block_size` 时关闭预分配。元数据始终通过 buffered `pwrite` 写入。 |
 | `local-cache-policy` | `writeback` | `writeback`、`writebehind` 或 `writearound`（语义与 overlay 后端一致） |
 | `local-cache-writebehind-threads-max` | `4` | 整个守护进程的回写线程上限，范围 1–64 |
 | `local-cache-writebehind-threshold` | `4M` | 区域回写阈值，语义与 overlay 一致，`4K`–`8M`，须为 `4K` 的倍数 |
@@ -125,9 +127,7 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | `local-cache-writebehind-max-dirty` | `256M` | 守护进程级回写提示总脏页额度，`8M`–`64G`，须为 `4K` 的倍数（语义与 overlay 一致） |
 | `local-read-*` / `local-write-*` | 0 | 这个目录上全部卷合计 |
 
-`reclaim` 只删除 local 文件。插件或 gRPC 模式下，它通过对应的 shared store 检查卷是否存在并读取 header，不删除 shared 数据。store 如果没有声明 shared fallback，把 `shared-fallback-low` 设为 0，并且不要把 `shared-fallback-high` 写成正数。省略 high 会和 low 一起关掉。
-
-local 段里不能写 `local-dir`、`shared-dir`、`shared-plugin-so`、`shared-plugin-so-config`、`shared-plugin-grpc`、`shared-fallback-*`、`shared-cache*`、`reclaim*`、`shared-read-*`、`shared-write-*`。
+local 段里不能写 `local-dir`、`shared-dir`、`shared-plugin-so`、`shared-plugin-so-config`、`shared-plugin-grpc`、`shared-cache*`、`reclaim*`、`shared-read-*`、`shared-write-*`。
 
 ### 本地缓存默认值
 

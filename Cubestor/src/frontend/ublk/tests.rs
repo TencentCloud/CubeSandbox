@@ -211,7 +211,7 @@ fn open_backend_session_keeps_overlay_copy_up_for_readonly_attach_and_recovery()
     //    must keep overlay `shared-cache` copy-up active while marking the device read-only.
     {
         let overlay =
-            OverlayBackend::open_with_fallback(&local_dir, &shared_dir, false, 0, 0, true).unwrap();
+            OverlayBackend::open_with_cache(&local_dir, &shared_dir, false, true).unwrap();
         let (session, effective_ro) = open_backend_session(&overlay, "vol", false, true).unwrap();
         assert!(effective_ro);
         let mut buf = vec![0u8; 4096];
@@ -234,7 +234,7 @@ fn open_backend_session_keeps_overlay_copy_up_for_readonly_attach_and_recovery()
     //    must still open backend writable so `shared-cache` copy-up keeps working.
     {
         let overlay =
-            OverlayBackend::open_with_fallback(&local_dir, &shared_dir, false, 0, 0, true).unwrap();
+            OverlayBackend::open_with_cache(&local_dir, &shared_dir, false, true).unwrap();
         let (session, effective_ro) = open_backend_session(&overlay, "vol", false, true).unwrap();
         assert!(effective_ro);
         assert_eq!(
@@ -259,7 +259,7 @@ fn open_backend_session_keeps_overlay_copy_up_for_readonly_attach_and_recovery()
     // 3) Daemon-level `--readonly` (`daemon_readonly = true`): must NOT copy-up.
     {
         let overlay =
-            OverlayBackend::open_with_fallback(&local_dir, &shared_dir, false, 0, 0, true).unwrap();
+            OverlayBackend::open_with_cache(&local_dir, &shared_dir, false, true).unwrap();
         let (session, effective_ro) = open_backend_session(&overlay, "vol", true, true).unwrap();
         assert!(effective_ro);
         let mut buf = vec![0u8; 4096];
@@ -1168,9 +1168,8 @@ fn ublk_kernel_readonly_overlay_copy_up_and_user_recovery() {
 
     // 1) Start ublk server with overlay `shared-cache = all`, attach read-only,
     //    verify write rejection + READONLY|RECLAIMABLE tagging + copy-up of OFF_BEFORE.
-    let overlay1 = Arc::new(
-        OverlayBackend::open_with_fallback(&local_dir, &shared_dir, false, 0, 0, true).unwrap(),
-    );
+    let overlay1 =
+        Arc::new(OverlayBackend::open_with_cache(&local_dir, &shared_dir, false, true).unwrap());
     let server1 = UblkServer::start(
         UblkConfig {
             listen,
@@ -1246,9 +1245,8 @@ fn ublk_kernel_readonly_overlay_copy_up_and_user_recovery() {
 
     // 2) Restart ublk server to trigger real kernel USER_RECOVERY on the read-only binding,
     //    then read OFF_AFTER through the recovered /dev/ublkbN and verify copy-up still works.
-    let overlay2 = Arc::new(
-        OverlayBackend::open_with_fallback(&local_dir, &shared_dir, false, 0, 0, true).unwrap(),
-    );
+    let overlay2 =
+        Arc::new(OverlayBackend::open_with_cache(&local_dir, &shared_dir, false, true).unwrap());
     let server2 = UblkServer::start(
         UblkConfig {
             listen,

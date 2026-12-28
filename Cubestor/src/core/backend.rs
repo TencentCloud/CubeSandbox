@@ -95,14 +95,6 @@ pub trait Backend: Send + Sync + 'static {
         Err(unsupported("set-local-flags"))
     }
     fn shutdown(&self);
-
-    /// How often the daemon main thread should call `maintain`. `None` means never.
-    fn maintenance_interval_ms(&self) -> Option<u64> {
-        None
-    }
-
-    /// Periodic work for the daemon main thread. Not called from the data path.
-    fn maintain(&self) {}
 }
 
 pub fn unsupported(op: &str) -> Error {

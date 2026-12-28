@@ -43,6 +43,7 @@ use crate::observe;
 
 pub const GIB: u64 = 1024 * 1024 * 1024;
 pub const RECLAIM_LOCK_NAME: &str = ".reclaim.lock";
+const WATERMARK_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReclaimSettings {
@@ -67,32 +68,20 @@ impl ReclaimSettings {
     pub fn disabled() -> Self {
         Self {
             level: 0,
-            low_bytes: None,
-            high_bytes: None,
-            interval_secs: 60,
+            ..Self::default()
         }
     }
 
-    pub fn resolve(
-        &self,
-        filesystem_total_bytes: u64,
-        fallback_low_bytes: u64,
-        fallback_high_bytes: u64,
-    ) -> Result<EffectiveReclaimSettings, String> {
+    pub fn resolve(&self, filesystem_total_bytes: u64) -> Result<EffectiveReclaimSettings, String> {
         if self.level > 2 {
             return Err(format!("reclaim level {} is not supported", self.level));
         }
         if self.interval_secs == 0 {
             return Err("reclaim-interval must be greater than 0".to_string());
         }
-        resolve_watermarks(
-            filesystem_total_bytes,
-            self.low_bytes,
-            self.high_bytes,
-            fallback_low_bytes,
-            fallback_high_bytes,
-        )
-        .map(|(low_bytes, high_bytes)| EffectiveReclaimSettings {
+        let (low_bytes, high_bytes) =
+            resolve_watermarks(filesystem_total_bytes, self.low_bytes, self.high_bytes)?;
+        Ok(EffectiveReclaimSettings {
             level: self.level,
             low_bytes,
             high_bytes,
@@ -125,52 +114,24 @@ pub fn validate_watermark_pair(
 }
 
 pub fn default_low_bytes(filesystem_total_bytes: u64) -> u64 {
-    (filesystem_total_bytes / 10).clamp(GIB, 5 * GIB)
+    // Keep the default 2*low high watermark at or below half the filesystem so
+    // small local volumes (< 4 GiB) can still reach high and resume cache fills.
+    let target = (filesystem_total_bytes / 10).max(GIB);
+    let max_low = (filesystem_total_bytes / 4).max(1);
+    target.min(max_low)
 }
 
 pub fn resolve_watermarks(
     filesystem_total_bytes: u64,
     explicit_low: Option<u64>,
     explicit_high: Option<u64>,
-    fallback_low_bytes: u64,
-    fallback_high_bytes: u64,
 ) -> Result<(u64, u64), String> {
     validate_watermark_pair(explicit_low, explicit_high)?;
     if filesystem_total_bytes == 0 {
         return Err("could not determine the local filesystem size".to_string());
     }
 
-    let mut low = explicit_low.unwrap_or_else(|| default_low_bytes(filesystem_total_bytes));
-    if explicit_low.is_none() {
-        // Keep reclaim's low watermark safely above the shared-fallback band.
-        let fallback_floor = fallback_low_bytes
-            .checked_mul(2)
-            .ok_or_else(|| "shared-fallback-low is too large".to_string())?;
-        low = low.max(fallback_floor);
-        if fallback_high_bytes > 0 {
-            low = low.max(
-                fallback_high_bytes
-                    .checked_add(1)
-                    .ok_or_else(|| "shared-fallback-high is too large".to_string())?,
-            );
-        }
-        if low == 0 {
-            low = GIB;
-        }
-    } else {
-        if fallback_low_bytes > 0
-            && low
-                < fallback_low_bytes
-                    .checked_mul(2)
-                    .ok_or_else(|| "shared-fallback-low is too large".to_string())?
-        {
-            return Err("reclaim-low must be at least twice shared-fallback-low".to_string());
-        }
-        if fallback_high_bytes > 0 && low <= fallback_high_bytes {
-            return Err("reclaim-low must be greater than shared-fallback-high".to_string());
-        }
-    }
-
+    let low = explicit_low.unwrap_or_else(|| default_low_bytes(filesystem_total_bytes));
     let high = match explicit_high {
         Some(high) => high,
         None => low
@@ -448,7 +409,7 @@ fn local_ineligible_reason(info: &CubestorInfo) -> Option<&'static str> {
         return Some("local-header-missing");
     }
     if info.local_flags & CUBESTOR_L_F_FALLBACK != 0 {
-        return Some("fallback-active");
+        return Some("legacy-fallback");
     }
     if info.journal_size != 0 {
         return Some("journal-present");
@@ -1190,6 +1151,7 @@ pub struct ReclaimThread {
     stop: Arc<AtomicBool>,
     wake: Arc<(Mutex<()>, Condvar)>,
     handle: Option<JoinHandle<()>>,
+    pub(super) cache_fill_paused: Option<Arc<AtomicBool>>,
 }
 
 impl ReclaimThread {
@@ -1197,12 +1159,18 @@ impl ReclaimThread {
         settings: EffectiveReclaimSettings,
         local_dir: PathBuf,
         shared: ReclaimTarget,
-        after_pass: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let wake = Arc::new((Mutex::new(()), Condvar::new()));
         let thread_stop = Arc::clone(&stop);
         let thread_wake = Arc::clone(&wake);
+        // Gate fills before the first read, without starting a reclaim pass
+        // until the first poll. Only level 2 has a poller to resume fills.
+        let mut watermark = WatermarkPoll::default();
+        let cache_fill_paused = (settings.level == 2).then(|| {
+            watermark.observe_space(&settings, filesystem_available_bytes(&local_dir).ok());
+            Arc::clone(&watermark.cache_fill_paused)
+        });
         let handle = thread::Builder::new()
             .name("cubestor-reclaim".to_string())
             .spawn(move || {
@@ -1212,11 +1180,16 @@ impl ReclaimThread {
                     shared,
                     thread_stop,
                     thread_wake,
-                    after_pass,
+                    watermark,
                 );
             })
             .ok();
-        Self { stop, wake, handle }
+        Self {
+            stop,
+            wake,
+            cache_fill_paused: cache_fill_paused.filter(|_| handle.is_some()),
+            handle,
+        }
     }
 
     pub fn stop(&mut self) {
@@ -1235,13 +1208,61 @@ impl Drop for ReclaimThread {
     }
 }
 
+// Poll local space between passes without scanning volumes or touching shared
+// storage. One early pass per low-space episode; periodic scans still run.
+#[derive(Default)]
+struct WatermarkPoll {
+    // A busy reclaim lock can rearm the scan, but must not resume cache fills.
+    early_pass_started: bool,
+    // Suppress repeated 1-second early-pass Busy logs while the same holder
+    // keeps `.reclaim.lock` (e.g. a long `cubestorcli sync`).
+    early_busy_holder: Option<String>,
+    cache_fill_paused: Arc<AtomicBool>,
+}
+
+impl WatermarkPoll {
+    fn observe_space(&mut self, settings: &EffectiveReclaimSettings, available: Option<u64>) {
+        match available {
+            Some(bytes) if bytes >= settings.high_bytes => {
+                self.early_pass_started = false;
+                self.early_busy_holder = None;
+                self.cache_fill_paused.store(false, Ordering::Relaxed);
+            }
+            Some(bytes) if bytes >= settings.low_bytes => {}
+            _ => self.cache_fill_paused.store(true, Ordering::Relaxed),
+        }
+    }
+
+    fn update(&mut self, settings: &EffectiveReclaimSettings, available: Option<u64>) -> bool {
+        self.observe_space(settings, available);
+        if !self.early_pass_started && available.is_some_and(|bytes| bytes < settings.low_bytes) {
+            self.early_pass_started = true;
+            return true;
+        }
+        false
+    }
+
+    fn note_early_busy(&mut self, holder: &str, scheduled_due: bool) -> bool {
+        self.early_pass_started = false;
+        let holder_changed = self.early_busy_holder.as_deref() != Some(holder);
+        if holder_changed {
+            self.early_busy_holder = Some(holder.to_string());
+        }
+        holder_changed || scheduled_due
+    }
+
+    fn note_pass_finished(&mut self) {
+        self.early_busy_holder = None;
+    }
+}
+
 fn run_reclaim_thread(
     settings: EffectiveReclaimSettings,
     local_dir: PathBuf,
     shared: ReclaimTarget,
     stop: Arc<AtomicBool>,
     wake: Arc<(Mutex<()>, Condvar)>,
-    after_pass: Arc<dyn Fn() + Send + Sync>,
+    mut watermark: WatermarkPoll,
 ) {
     let shared_label = match &shared {
         ReclaimTarget::Directory(path) => path.display().to_string(),
@@ -1259,6 +1280,11 @@ fn run_reclaim_thread(
     let never_mapped = |_: &str| false;
     let mut next_tick = Instant::now() + settings.interval;
     loop {
+        let wake_at = if settings.level == 2 {
+            next_tick.min(Instant::now() + WATERMARK_POLL_INTERVAL)
+        } else {
+            next_tick
+        };
         {
             let (mutex, condvar) = &*wake;
             let mut guard = mutex.lock().unwrap_or_else(|error| error.into_inner());
@@ -1268,17 +1294,22 @@ fn run_reclaim_thread(
                     return;
                 }
                 let now = Instant::now();
-                if now >= next_tick {
+                if now >= wake_at {
                     break;
                 }
                 let (new_guard, _) = condvar
-                    .wait_timeout(guard, next_tick - now)
+                    .wait_timeout(guard, wake_at - now)
                     .unwrap_or_else(|error| error.into_inner());
                 guard = new_guard;
             }
         }
         if stop.load(Ordering::Relaxed) {
             break;
+        }
+        let entered_low = settings.level == 2
+            && watermark.update(&settings, filesystem_available_bytes(&local_dir).ok());
+        if !entered_low && Instant::now() < next_tick {
+            continue;
         }
         let plugin_dir = Path::new("plugin");
         let (shared_dir, shared_store) = match &shared {
@@ -1298,20 +1329,34 @@ fn run_reclaim_thread(
             mapped: &never_mapped,
         };
         match run_reclaim(&request, &mut |line| observe::info(format_args!("{line}"))) {
-            Ok(_) => after_pass(),
+            Ok(report) => {
+                watermark.note_pass_finished();
+                watermark.observe_space(&settings, report.available_after);
+            }
             Err(ReclaimError::Busy(holder)) => {
-                observe::info(format_args!(
-                    "reclaim action=skip level={} reason=already-running holder={}",
-                    settings.level,
-                    if holder.is_empty() {
-                        "unknown".to_string()
-                    } else {
-                        holder.replace(' ', "_")
-                    }
-                ));
-                after_pass();
+                // A concurrent sync prevented the early pass. Retry on the next poll,
+                // but avoid spamming the same holder every second until a scheduled tick.
+                let scheduled_due = Instant::now() >= next_tick;
+                let should_log = if entered_low {
+                    watermark.note_early_busy(&holder, scheduled_due)
+                } else {
+                    watermark.note_pass_finished();
+                    true
+                };
+                if should_log {
+                    observe::info(format_args!(
+                        "reclaim action=skip level={} reason=already-running holder={}",
+                        settings.level,
+                        if holder.is_empty() {
+                            "unknown".to_string()
+                        } else {
+                            holder.replace(' ', "_")
+                        }
+                    ));
+                }
             }
             Err(error) => {
+                watermark.note_pass_finished();
                 observe::warn(format_args!("reclaim pass failed: {error}"));
             }
         }
@@ -1338,33 +1383,97 @@ mod tests {
     const MIB: u64 = 1024 * 1024;
 
     #[test]
-    fn default_watermarks_clamp_and_double() {
-        assert_eq!(default_low_bytes(5 * GIB), GIB);
-        assert_eq!(default_low_bytes(40 * GIB), 4 * GIB);
-        assert_eq!(default_low_bytes(100 * GIB), 5 * GIB);
+    fn reclaim_poll_triggers_once_until_space_recovers() {
+        let settings = ReclaimSettings::default().resolve(40 * GIB).unwrap();
+        assert_eq!(WATERMARK_POLL_INTERVAL, Duration::from_secs(1));
+        assert_eq!(settings.interval, Duration::from_secs(60));
+        let mut poll = WatermarkPoll::default();
+        assert!(!poll.update(&settings, Some(settings.low_bytes)));
+        assert!(!poll.cache_fill_paused.load(Ordering::Relaxed));
+        assert!(!poll.update(&settings, None));
+        assert!(poll.cache_fill_paused.load(Ordering::Relaxed));
+        assert!(!poll.update(&settings, Some(settings.high_bytes)));
+        assert!(!poll.cache_fill_paused.load(Ordering::Relaxed));
+        assert!(!poll.update(&settings, Some(settings.low_bytes)));
+        assert!(poll.update(&settings, Some(settings.low_bytes - 1)));
+        assert!(poll.cache_fill_paused.load(Ordering::Relaxed));
+        assert!(!poll.update(&settings, None));
+        assert!(!poll.update(&settings, Some(0)));
+        assert!(!poll.update(&settings, Some(settings.high_bytes - 1)));
+        assert!(poll.cache_fill_paused.load(Ordering::Relaxed));
+        assert!(!poll.update(&settings, Some(0)));
+        assert!(!poll.update(&settings, Some(settings.high_bytes)));
+        assert!(!poll.cache_fill_paused.load(Ordering::Relaxed));
+        assert!(poll.update(&settings, Some(0)));
+    }
+
+    #[test]
+    fn reclaim_poll_deduplicates_early_busy_logs_per_holder_and_tick() {
+        let settings = ReclaimSettings::default().resolve(40 * GIB).unwrap();
+        let mut poll = WatermarkPoll::default();
+        assert!(poll.update(&settings, Some(settings.low_bytes - 1)));
+        assert!(poll.note_early_busy("pid=100 sync", false));
+        assert!(poll.cache_fill_paused.load(Ordering::Relaxed));
+        // Rearmed so the next 1-second poll retries, but the same holder stays silent.
+        assert!(poll.update(&settings, Some(settings.low_bytes - 1)));
+        assert!(!poll.note_early_busy("pid=100 sync", false));
+        // A scheduled tick or a new holder logs again.
+        assert!(poll.update(&settings, Some(settings.low_bytes - 1)));
+        assert!(poll.note_early_busy("pid=100 sync", true));
+        assert!(poll.update(&settings, Some(settings.low_bytes - 1)));
+        assert!(poll.note_early_busy("pid=200 sync", false));
+        assert!(poll.update(&settings, Some(settings.low_bytes - 1)));
+        assert!(!poll.note_early_busy("pid=200 sync", false));
+        // A completed pass resets busy tracking, and recovery clears early_pass_started.
+        poll.note_pass_finished();
+        poll.observe_space(&settings, Some(settings.high_bytes));
+        assert!(!poll.cache_fill_paused.load(Ordering::Relaxed));
+        assert!(poll.update(&settings, Some(settings.low_bytes - 1)));
+        assert!(poll.note_early_busy("pid=200 sync", false));
+    }
+
+    #[test]
+    fn default_watermarks_use_ten_percent_with_floor_and_small_fs_cap() {
+        for (total, low) in [
+            (256 * MIB, 64 * MIB),
+            (GIB, 256 * MIB),
+            (2 * GIB, 512 * MIB),
+            (4 * GIB, GIB),
+            (5 * GIB, GIB),
+            (10 * GIB, GIB),
+            (40 * GIB, 4 * GIB),
+            (100 * GIB, 10 * GIB),
+            (1024 * GIB, 1024 * GIB / 10),
+        ] {
+            let (got_low, got_high) = resolve_watermarks(total, None, None).unwrap();
+            assert_eq!((got_low, got_high), (low, 2 * low));
+            assert!(got_high <= total / 2);
+        }
+    }
+
+    #[test]
+    fn explicit_watermarks_override_defaults() {
         assert_eq!(
-            resolve_watermarks(40 * GIB, None, None, 0, 0).unwrap(),
-            (4 * GIB, 8 * GIB)
+            resolve_watermarks(100 * GIB, None, Some(15 * GIB)).unwrap(),
+            (10 * GIB, 15 * GIB)
+        );
+        assert_eq!(
+            resolve_watermarks(100 * GIB, Some(MIB), None).unwrap(),
+            (MIB, 2 * MIB)
+        );
+        assert_eq!(
+            resolve_watermarks(100 * GIB, Some(MIB), Some(3 * MIB)).unwrap(),
+            (MIB, 3 * MIB)
         );
     }
 
     #[test]
-    fn explicit_watermarks_are_validated_against_fallback() {
-        assert_eq!(
-            resolve_watermarks(100 * GIB, Some(2 * GIB), None, 512 * MIB, MIB * 1024).unwrap(),
-            (2 * GIB, 4 * GIB)
-        );
-        assert!(resolve_watermarks(100 * GIB, Some(GIB), None, 600 * MIB, 0).is_err());
-        assert!(resolve_watermarks(100 * GIB, Some(GIB), None, 0, GIB).is_err());
-        assert!(resolve_watermarks(100 * GIB, Some(2 * GIB), Some(2 * GIB), 0, 0).is_err());
-    }
-
-    #[test]
-    fn automatic_watermark_rises_above_fallback() {
-        assert_eq!(
-            resolve_watermarks(100 * GIB, None, None, 4 * GIB, 6 * GIB).unwrap(),
-            (8 * GIB, 16 * GIB)
-        );
+    fn watermarks_reject_invalid_ranges_and_overflow() {
+        assert!(resolve_watermarks(0, None, None).is_err());
+        assert!(resolve_watermarks(100 * GIB, Some(0), None).is_err());
+        assert!(resolve_watermarks(100 * GIB, Some(GIB), Some(GIB)).is_err());
+        assert!(resolve_watermarks(100 * GIB, None, Some(GIB)).is_err());
+        assert!(resolve_watermarks(100 * GIB, Some(u64::MAX), None).is_err());
     }
 
     struct TestDirs {
@@ -2267,10 +2376,10 @@ mod tests {
             level: 3,
             ..ReclaimSettings::default()
         };
-        assert!(settings.resolve(100 * GIB, 0, 0).is_err());
+        assert!(settings.resolve(100 * GIB).is_err());
         settings.level = 1;
         settings.interval_secs = 0;
-        assert!(settings.resolve(100 * GIB, 0, 0).is_err());
+        assert!(settings.resolve(100 * GIB).is_err());
     }
 
     #[test]
