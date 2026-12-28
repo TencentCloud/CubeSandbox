@@ -350,6 +350,22 @@ func TestNormalizeRequestGeneratesTemplateIDWhenMissing(t *testing.T) {
 	}
 }
 
+func TestNormalizeRequestMaterializesEmbeddedRequest(t *testing.T) {
+	req, _, err := NormalizeRequest(&types.CreateCubeSandboxReq{
+		Annotations: map[string]string{
+			constants.CubeAnnotationAppSnapshotTemplateVersion: DefaultTemplateVersion,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NormalizeRequest failed: %v", err)
+	}
+	if req.Request == nil {
+		t.Fatal("NormalizeRequest returned a nil embedded Request")
+	}
+	// The promoted field must be readable without a nil-pointer panic.
+	_ = req.RequestID
+}
+
 func TestNormalizeRequestRejectsDomainAllowOutWithoutDenyAll(t *testing.T) {
 	_, _, err := NormalizeRequest(&types.CreateCubeSandboxReq{
 		Request: &types.Request{RequestID: "req-1"},

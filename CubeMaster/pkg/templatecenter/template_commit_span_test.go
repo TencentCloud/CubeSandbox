@@ -123,7 +123,7 @@ func stubCommitJob(t *testing.T, stubs commitJobStubs) *jobWriteLog {
 	patches.ApplyFunc(createDefinitionWithOptions, func(ctx context.Context, tplID string, req *sandboxtypes.CreateCubeSandboxReq, status, msg string, _ definitionCreateOptions) error {
 		return stubs.create(ctx, tplID, req, status, msg)
 	})
-	patches.ApplyFunc(setTemplateRequestCache, func(string, *sandboxtypes.CreateCubeSandboxReq) error { return nil })
+	patches.ApplyFunc(setTemplateRequestCache, func(string, *sandboxtypes.CreateCubeSandboxReq) {})
 	patches.ApplyFunc(setTemplateLocalityCache, func(string, []ReplicaStatus) {})
 	patches.ApplyFunc(UpsertReplica, func(context.Context, string, string, ReplicaStatus) error { return nil })
 	patches.ApplyFunc(UpdateDefinitionStatus, func(context.Context, string, string, string) error { return nil })
