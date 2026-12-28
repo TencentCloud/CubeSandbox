@@ -13,6 +13,7 @@ use crate::pagemap_anon::{
 };
 #[cfg(test)]
 use crate::pagemap_anon::{scan_pagemap_residency, PageResidency};
+use crate::reflink_overlay;
 use crate::soft_dirty::{
     clear_soft_dirty, filter_memory_ranges_by_anon_and_soft_dirty, probe_soft_dirty_support,
 };
@@ -1343,13 +1344,43 @@ impl MemoryManager {
                     .map_err(Error::Restore)?;
 
             let fast_restore = Self::support_fast_restore_check(config);
+            // Reflink-overlay restore: when the snapshot is a reflink clone of
+            // the shared template base volume, map the warm base instead and
+            // copy the clone's dirty set on top of it (below, before the
+            // vCPUs restart). Any doubt about the clone/base relationship
+            // falls back to mapping the snapshot volume directly.
+            let mut overlay: Option<reflink_overlay::OverlayRestoreSources> = None;
             let memory_file = if fast_restore {
-                info!("restore non-shared map, speed up restore by share map memory file");
-                Some(
-                    memory_file_target
-                        .open_read()
-                        .map_err(Error::SnapshotOpen)?,
-                )
+                match reflink_overlay::prepare(memory_file_target.path()) {
+                    Ok(Some(reflink_overlay::OverlayRestore { base_file, sources })) => {
+                        info!(
+                            "reflink-overlay restore from shared base, {} dirty bytes in {} ranges",
+                            sources.dirty_bytes,
+                            sources.dirty.len()
+                        );
+                        overlay = Some(sources);
+                        Some(base_file)
+                    }
+                    Ok(None) => {
+                        info!("restore non-shared map, speed up restore by share map memory file");
+                        Some(
+                            memory_file_target
+                                .open_read()
+                                .map_err(Error::SnapshotOpen)?,
+                        )
+                    }
+                    Err(reason) => {
+                        info!(
+                            "reflink-overlay restore not applicable ({}), falling back to share map",
+                            reason
+                        );
+                        Some(
+                            memory_file_target
+                                .open_read()
+                                .map_err(Error::SnapshotOpen)?,
+                        )
+                    }
+                }
             } else {
                 None
             };
@@ -1372,7 +1403,17 @@ impl MemoryManager {
                 None,
             )?;
 
-            if !fast_restore {
+            if fast_restore {
+                if let Some(sources) = overlay.as_mut() {
+                    let copied = {
+                        let mm = mm.lock().unwrap();
+                        sources
+                            .overlay_onto(&mm.guest_memory.memory(), &mem_snapshot.memory_ranges)
+                            .map_err(|e| Error::Restore(MigratableError::Restore(e)))?
+                    };
+                    info!("reflink-overlay restore replayed {} dirty bytes", copied);
+                }
+            } else {
                 info!("restore shared map, fall back to slow restore");
                 mm.lock()
                     .unwrap()

@@ -56,6 +56,12 @@ const TIOCGTPEER: u64 = 0x5441;
 const FIOCLEX: u64 = 0x5451;
 const FIONBIO: u64 = 0x5421;
 
+// P5-A: FS_IOC_FIEMAP, _IOWR('f', 11, struct fiemap) - used by the
+// reflink-overlay fast restore to locate the clone's unshared (dirty)
+// extents. Without this whitelist entry the restore-side seccomp filter
+// traps the ioctl and every restore silently falls back to the slow path.
+const FIEMAP: u64 = 0xC020_660B;
+
 // See include/uapi/linux/fs.h in the kernel code.
 const BLKSSZGET: u64 = 0x1268;
 const BLKPBSZGET: u64 = 0x127b;
@@ -259,6 +265,7 @@ fn create_vmm_ioctl_seccomp_rule_common(
 ) -> Result<Vec<SeccompRule>, BackendError> {
     let mut common_rules = or![
         and![Cond::new(1, ArgLen::Dword, Eq, BLKSSZGET)?],
+        and![Cond::new(1, ArgLen::Dword, Eq, FIEMAP)?],
         and![Cond::new(1, ArgLen::Dword, Eq, BLKPBSZGET)?],
         and![Cond::new(1, ArgLen::Dword, Eq, BLKIOMIN)?],
         and![Cond::new(1, ArgLen::Dword, Eq, BLKIOOPT)?],
@@ -524,6 +531,9 @@ fn vmm_thread_rules(
         (libc::SYS_fstat, vec![]),
         (libc::SYS_fsync, vec![]),
         (libc::SYS_ftruncate, vec![]),
+        // P5-A: mincore() locates the clone's page-cache-resident dirty
+        // pages during the reflink-overlay restore.
+        (libc::SYS_mincore, vec![]),
         #[cfg(target_arch = "aarch64")]
         (libc::SYS_faccessat, vec![]),
         #[cfg(target_arch = "aarch64")]
