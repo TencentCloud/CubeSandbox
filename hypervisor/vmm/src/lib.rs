@@ -85,6 +85,7 @@ mod pci_segment;
 pub mod seccomp_filters;
 mod serial_manager;
 mod sigwinch_listener;
+mod snapshot_image;
 pub mod soft_dirty;
 pub mod vm;
 pub mod vm_config;
@@ -769,6 +770,11 @@ impl Vmm {
         // configuration is serialized. `Vm::snapshot()` requires a paused VM
         // and would also produce state and memory, so it must not be entered.
         if !snapshot_config.include_memory {
+            if snapshot_config.capture_strategy.is_some() {
+                return Err(VmError::SnapshotSend(MigratableError::MigrateSend(
+                    anyhow!("A memory capture strategy is not valid for a config-only snapshot"),
+                )));
+            }
             let vm_config = self.vm_config.as_ref().ok_or(VmError::VmNotRunning)?;
             return write_vm_config_only(snapshot_config, vm_config).map_err(VmError::SnapshotSend);
         }
@@ -2046,11 +2052,11 @@ impl Vmm {
                                 ApiRequest::VmmPing => {
                                     if self.pinglog != 0 {
                                         self.pinglog -= 1;
-                                        info!("API request event: {:?}", api_request);
+                                        debug!("API request event: {:?}", api_request);
                                     }
                                 }
                                 _ => {
-                                    info!("API request event: {:?}", api_request);
+                                    debug!("API request event: {:?}", api_request);
                                 }
                             }
 

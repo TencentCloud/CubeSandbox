@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
+	"golang.org/x/sys/unix"
 )
 
 // TestErrNoBaseMemoryForIncrementalIsSentinel locks in that
@@ -452,6 +454,162 @@ func TestPrepareCommitMemoryArtifact2bCloneFailFallsToFull(t *testing.T) {
 	assert.Equal(t, "empty-snap-new", obj.Name)
 }
 
+func TestPreparePauseMemoryArtifactContentRebase(t *testing.T) {
+	const ancestor, restore, dest = "tpl-start", "snap-restored", "snap-next"
+	for _, tc := range []struct {
+		name, backend, ancestorID, restoreID string
+		allowed                              bool
+		ancestorSize                         uint64
+		ancestorLookupErr, ancestorCloneErr  error
+		ancestorStatfsErr                    error
+		ancestorNotXFS, lastRestoreMissing   bool
+		wantMountCheck                       bool
+		wantLookups, wantClones              []string
+		wantCapture                          pauseMemoryCapture
+		wantErr                              error
+	}{
+		{
+			name: "disabled", backend: cow.BackendXFS, ancestorID: ancestor, restoreID: restore,
+			wantLookups: []string{restore}, wantClones: []string{restore},
+			wantCapture: pauseMemoryCapture{snapshotType: snapshotTypeIncremental},
+		}, {
+			name: "enabled", backend: cow.BackendXFS, ancestorID: ancestor, restoreID: restore, allowed: true,
+			wantMountCheck: true,
+			wantLookups:    []string{ancestor}, wantClones: []string{ancestor},
+			wantCapture: pauseMemoryCapture{contentRebase: true},
+		}, {
+			name: "XFS backend on non-XFS mount", backend: cow.BackendXFS, ancestorID: ancestor, restoreID: restore, allowed: true,
+			ancestorNotXFS: true, wantMountCheck: true,
+			wantLookups: []string{ancestor, restore}, wantClones: []string{restore},
+			wantCapture: pauseMemoryCapture{snapshotType: snapshotTypeIncremental},
+		}, {
+			name: "ancestor mount cannot be verified", backend: cow.BackendXFS, ancestorID: ancestor, restoreID: restore, allowed: true,
+			ancestorStatfsErr: os.ErrPermission, wantMountCheck: true,
+			wantLookups: []string{ancestor, restore}, wantClones: []string{restore},
+			wantCapture: pauseMemoryCapture{snapshotType: snapshotTypeIncremental},
+		}, {
+			name: "non-XFS backend", backend: cow.BackendJFS, ancestorID: ancestor, restoreID: restore, allowed: true,
+			wantLookups: []string{restore}, wantClones: []string{restore},
+			wantCapture: pauseMemoryCapture{snapshotType: snapshotTypeIncremental},
+		}, {
+			name: "no restore lineage", backend: cow.BackendXFS, ancestorID: ancestor, allowed: true,
+			wantCapture: pauseMemoryCapture{snapshotType: snapshotTypeSparseFull},
+		}, {
+			name: "ancestor is restore", backend: cow.BackendXFS, ancestorID: restore, restoreID: restore, allowed: true,
+			wantLookups: []string{restore}, wantClones: []string{restore},
+			wantCapture: pauseMemoryCapture{snapshotType: snapshotTypeIncremental},
+		}, {
+			name: "unsafe ancestor ID", backend: cow.BackendXFS, ancestorID: "../other", restoreID: restore, allowed: true,
+			wantLookups: []string{restore}, wantClones: []string{restore},
+			wantCapture: pauseMemoryCapture{snapshotType: snapshotTypeIncremental},
+		}, {
+			name: "ancestor is destination", backend: cow.BackendXFS, ancestorID: dest, restoreID: restore, allowed: true,
+			wantLookups: []string{restore}, wantClones: []string{restore},
+			wantCapture: pauseMemoryCapture{snapshotType: snapshotTypeIncremental},
+		}, {
+			name: "ancestor missing", backend: cow.BackendXFS, ancestorID: ancestor, restoreID: restore, allowed: true,
+			ancestorLookupErr: ErrNoBaseMemoryForIncremental,
+			wantLookups:       []string{ancestor, restore}, wantClones: []string{restore},
+			wantCapture: pauseMemoryCapture{snapshotType: snapshotTypeIncremental},
+		}, {
+			name: "ancestor undersized", backend: cow.BackendXFS, ancestorID: ancestor, restoreID: restore, allowed: true,
+			ancestorSize: 2048,
+			wantLookups:  []string{ancestor, restore}, wantClones: []string{restore},
+			wantCapture: pauseMemoryCapture{snapshotType: snapshotTypeIncremental},
+		}, {
+			name: "ancestor disappears during clone", backend: cow.BackendXFS, ancestorID: ancestor, restoreID: restore, allowed: true,
+			ancestorCloneErr: os.ErrNotExist, wantMountCheck: true,
+			wantLookups: []string{ancestor, restore}, wantClones: []string{ancestor, restore},
+			wantCapture: pauseMemoryCapture{snapshotType: snapshotTypeIncremental},
+		}, {
+			name: "no usable base", backend: cow.BackendXFS, ancestorID: ancestor, restoreID: restore, allowed: true,
+			ancestorLookupErr: ErrNoBaseMemoryForIncremental, lastRestoreMissing: true,
+			wantLookups: []string{ancestor, restore},
+			wantCapture: pauseMemoryCapture{snapshotType: snapshotTypeSparseFull},
+		}, {
+			name: "destination exists", backend: cow.BackendXFS, ancestorID: ancestor, restoreID: restore, allowed: true,
+			ancestorCloneErr: storage.ErrCowObjectAlreadyExists, wantMountCheck: true,
+			wantLookups: []string{ancestor}, wantClones: []string{ancestor},
+			wantErr: storage.ErrCowObjectAlreadyExists,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			installCommitMemoryTestHooks(t)
+			originalLookup, originalStatfs := resolvePauseMemoryObjectFn, pauseMemoryStatfs
+			t.Cleanup(func() {
+				resolvePauseMemoryObjectFn, pauseMemoryStatfs = originalLookup, originalStatfs
+			})
+			const ancestorPath = "/local/tpl-start-memory"
+			var mountChecks int
+			pauseMemoryStatfs = func(path string, fs *unix.Statfs_t) error {
+				mountChecks++
+				require.Equal(t, ancestorPath, path)
+				if tc.ancestorNotXFS {
+					fs.Type = unix.EXT4_SUPER_MAGIC
+				} else {
+					fs.Type = unix.XFS_SUPER_MAGIC
+				}
+				return tc.ancestorStatfsErr
+			}
+			cb := &cubeboxstore.CubeBox{Metadata: cubeboxstore.Metadata{ID: "sb-rebase"}}
+			cb.BindLaunchAncestorOnce(tc.ancestorID)
+			cb.BindRestoreBase(tc.restoreID)
+			cb.BindRuntimeBase("snap-commit") // the commit base is not a pause base
+			getImportedSandboxMemoryFor = func(context.Context, string, string) (*storage.CowSnapshotObject, error) {
+				return nil, nil
+			}
+			const size = 4096
+			var lookups, clones []string
+			resolvePauseMemoryObjectFn = func(_ context.Context, backend, id string) (*storage.CowSnapshotObject, error) {
+				require.Equal(t, tc.backend, backend)
+				lookups = append(lookups, id)
+				base := &storage.CowSnapshotObject{Name: id, Kind: storage.CowKindSnapshot, SizeBytes: size}
+				if id == ancestor {
+					if tc.ancestorLookupErr != nil {
+						return nil, tc.ancestorLookupErr
+					}
+					base.DevPath = ancestorPath
+					if tc.ancestorSize != 0 {
+						base.SizeBytes = tc.ancestorSize
+					}
+				}
+				if id == restore && tc.lastRestoreMissing {
+					return nil, ErrNoBaseMemoryForIncremental
+				}
+				return base, nil
+			}
+			commitMemoryFromBaseFor = func(_ context.Context, _ string, base *storage.CowSnapshotObject, _ string, _ uint64) (*storage.CowSnapshotObject, error) {
+				clones = append(clones, base.Name)
+				if base.Name == ancestor && tc.ancestorCloneErr != nil {
+					return nil, tc.ancestorCloneErr
+				}
+				return &storage.CowSnapshotObject{Name: "clone"}, nil
+			}
+			createMemoryVolumeFor = func(context.Context, string, string, uint64) (*storage.CowSnapshotObject, error) {
+				require.Equal(t, snapshotTypeSparseFull, tc.wantCapture.snapshotType)
+				return &storage.CowSnapshotObject{Name: "empty"}, nil
+			}
+			ctx := context.Background()
+			obj, capture, err := preparePauseMemoryArtifact(ctx, log.G(ctx), cb, dest, restore, size, tc.backend, tc.allowed)
+			if tc.wantMountCheck {
+				require.Equal(t, 1, mountChecks)
+			} else {
+				require.Zero(t, mountChecks)
+			}
+			require.Equal(t, tc.wantLookups, lookups)
+			require.Equal(t, tc.wantClones, clones)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				require.Nil(t, obj)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, obj)
+			require.Equal(t, tc.wantCapture, capture)
+		})
+	}
+}
+
 func TestPrepareCommitAndPauseFallbackUseSparseFullAcrossBackends(t *testing.T) {
 	for _, backend := range []string{cow.BackendXFS, cow.BackendJFS} {
 		t.Run(backend, func(t *testing.T) {
@@ -483,11 +641,11 @@ func TestPrepareCommitAndPauseFallbackUseSparseFullAcrossBackends(t *testing.T) 
 			assert.Equal(t, snapshotTypeSparseFull, commitType)
 			assert.Equal(t, "sparse-snap-commit-"+backend, commitObj.Name)
 
-			pauseObj, pauseType, err := preparePauseMemoryArtifact(
-				context.Background(), log.G(context.Background()), cb, "snap-pause-"+backend, "", 4096, backend,
+			pauseObj, capture, err := preparePauseMemoryArtifact(
+				context.Background(), log.G(context.Background()), cb, "snap-pause-"+backend, "", 4096, backend, false,
 			)
 			require.NoError(t, err)
-			assert.Equal(t, snapshotTypeSparseFull, pauseType)
+			assert.Equal(t, pauseMemoryCapture{snapshotType: snapshotTypeSparseFull}, capture)
 			assert.Equal(t, "sparse-snap-pause-"+backend, pauseObj.Name)
 			assert.Equal(t, []string{backend, backend}, backendsSeen)
 		})
@@ -534,7 +692,7 @@ func TestPrepareMemoryArtifactCubestorVolumeTypes(t *testing.T) {
 		require.NoError(t, err)
 
 		_, _, err = preparePauseMemoryArtifact(
-			context.Background(), log.G(context.Background()), cb, "snap-pause", "", 4096, cow.BackendCubestor,
+			context.Background(), log.G(context.Background()), cb, "snap-pause", "", 4096, cow.BackendCubestor, false,
 		)
 		require.NoError(t, err)
 
@@ -589,7 +747,7 @@ func TestPrepareMemoryArtifactCubestorVolumeTypes(t *testing.T) {
 		require.NoError(t, err)
 
 		_, _, err = preparePauseMemoryArtifact(
-			context.Background(), log.G(context.Background()), cb, "snap-pause-inc", "snap-prev", 4096, cow.BackendCubestor,
+			context.Background(), log.G(context.Background()), cb, "snap-pause-inc", "snap-prev", 4096, cow.BackendCubestor, false,
 		)
 		require.NoError(t, err)
 
@@ -672,11 +830,11 @@ func TestCubestorMissingBaseDegradesToSparseFull(t *testing.T) {
 			return &storage.CowSnapshotObject{Name: "full-" + id, Kind: storage.CowKindVolume}, nil
 		}
 
-		obj, snapType, err := preparePauseMemoryArtifact(
-			context.Background(), log.G(context.Background()), cb, "snap-pause-new", "snap-missing", 4096, cow.BackendCubestor,
+		obj, capture, err := preparePauseMemoryArtifact(
+			context.Background(), log.G(context.Background()), cb, "snap-pause-new", "snap-missing", 4096, cow.BackendCubestor, false,
 		)
 		require.NoError(t, err)
-		assert.Equal(t, snapshotTypeSparseFull, snapType)
+		assert.Equal(t, snapshotTypeSparseFull, capture.snapshotType)
 		assert.True(t, created)
 		require.NotNil(t, obj)
 	})

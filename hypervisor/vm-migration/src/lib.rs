@@ -159,6 +159,14 @@ impl std::str::FromStr for SnapshotType {
     }
 }
 
+/// A memory capture strategy, independent of the snapshot's restore format.
+#[derive(Clone, Copy, Deserialize, Serialize, Debug, PartialEq, Eq)]
+pub enum SnapshotCaptureStrategy {
+    /// Capture a full memory image by updating a pre-seeded destination.
+    #[serde(rename = "content-rebase-v1")]
+    ContentRebaseV1,
+}
+
 /// Metadata associated with a snapshot
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub struct SnapshotMetadata {
@@ -175,6 +183,10 @@ pub struct SnapshotConfig {
     /// The type of snapshot to create (full or incremental)
     #[serde(default)]
     pub snapshot_type: SnapshotType,
+    /// Optional writer strategy for a full memory capture; not persisted in
+    /// `SnapshotMetadata` or needed on restore.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_strategy: Option<SnapshotCaptureStrategy>,
     /// Optional existing memory blob path for storing memory range data on a
     /// separate volume.
     /// Accepts either an absolute path like `/dev/vdb` or a `file:///dev/vdb`
@@ -201,6 +213,7 @@ impl Default for SnapshotConfig {
         Self {
             destination_url: String::new(),
             snapshot_type: SnapshotType::default(),
+            capture_strategy: None,
             memory_vol_url: None,
             include_memory: true,
         }
@@ -379,6 +392,31 @@ mod snapshot_config_tests {
         // Deriving Default would make every `..Default::default()` literal a
         // config-only snapshot, silently dropping guest memory.
         assert!(SnapshotConfig::default().include_memory);
+        assert_eq!(SnapshotConfig::default().capture_strategy, None);
+    }
+
+    #[test]
+    fn snapshot_capture_strategy_roundtrips_and_defaults_to_absent() {
+        let mut config: SnapshotConfig =
+            serde_json::from_str(r#"{"destination_url":"file:///tmp/snap"}"#).unwrap();
+        assert_eq!(config.capture_strategy, None);
+        let legacy = serde_json::to_value(&config).unwrap();
+        assert!(legacy.get("capture_strategy").is_none());
+
+        config.capture_strategy = Some(SnapshotCaptureStrategy::ContentRebaseV1);
+        let wire = serde_json::to_value(&config).unwrap();
+        assert_eq!(wire["capture_strategy"], "content-rebase-v1");
+        assert_eq!(wire["snapshot_type"], "full");
+        let decoded: SnapshotConfig = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded.capture_strategy, config.capture_strategy);
+        assert_eq!(decoded.snapshot_type, SnapshotType::Full);
+    }
+
+    #[test]
+    fn snapshot_config_rejects_unknown_capture_strategy() {
+        let raw =
+            r#"{"destination_url":"file:///tmp/snap","capture_strategy":"content-rebase-v2"}"#;
+        assert!(serde_json::from_str::<SnapshotConfig>(raw).is_err());
     }
 
     #[test]

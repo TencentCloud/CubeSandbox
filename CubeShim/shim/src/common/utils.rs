@@ -549,7 +549,7 @@ impl AsyncUtils {
 
     /// Bound for the vsock CONNECT/OK handshake; bounds the handshake only,
     /// not how long a guest takes to boot.
-    pub const AGENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+    pub const AGENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
     pub async fn connect_agent(sandbox_id: &String) -> CResult<Client> {
         tokio::time::timeout(

@@ -469,7 +469,7 @@ func TestPauseCatalogBackendPrefersAnnotationThenLabel(t *testing.T) {
 
 func TestNewPauseSnapshotConfigCarriesSnapshotType(t *testing.T) {
 	t.Parallel()
-	cfg := newPauseSnapshotConfig("/data/snap/pause-1", "file:///dev/cubecow/mem1", snapshotTypeSoftDirty)
+	cfg := (pauseMemoryCapture{snapshotType: snapshotTypeSoftDirty}).config("/data/snap/pause-1", "file:///dev/cubecow/mem1")
 	if cfg.DestinationURL != "/data/snap/pause-1" {
 		t.Fatalf("dest=%q", cfg.DestinationURL)
 	}
@@ -491,18 +491,39 @@ func TestNewPauseSnapshotConfigCarriesSnapshotType(t *testing.T) {
 		t.Fatalf("roundtrip snapshot_type=%q", got.SnapshotType)
 	}
 
-	sparse := newPauseSnapshotConfig("/data/snap/pause-1", "file:///dev/cubecow/mem1", snapshotTypeSparseFull)
+	require.NotContains(t, string(raw), `"capture_strategy"`)
+
+	sparse := (pauseMemoryCapture{snapshotType: snapshotTypeSparseFull}).config("/data/snap/pause-1", "file:///dev/cubecow/mem1")
 	if sparse.SnapshotType != snapshotTypeSparseFull {
 		t.Fatalf("sparse snapshot_type=%q", sparse.SnapshotType)
 	}
 
-	empty := newPauseSnapshotConfig("/data/snap/pause-1", "", "")
+	empty := (pauseMemoryCapture{}).config("/data/snap/pause-1", "")
 	if empty.MemoryVolURL != nil {
 		t.Fatalf("empty mem url should omit pointer, got %v", empty.MemoryVolURL)
 	}
 	if empty.SnapshotType != snapshotTypeFull {
 		t.Fatalf("empty type must default to full, got %q", empty.SnapshotType)
 	}
+}
+
+func TestPauseContentRebaseConfigKeepsLegacyFullCapture(t *testing.T) {
+	t.Parallel()
+	// The strategy must be safe even if the receiver ignores this extra key.
+	cfg := (pauseMemoryCapture{contentRebase: true}).config("/snap", "file:///mem")
+	raw, err := json.Marshal(cfg)
+	require.NoError(t, err)
+	require.JSONEq(t, `{
+		"destination_url":"/snap", "memory_vol_url":"file:///mem",
+		"snapshot_type":"full", "capture_strategy":"content-rebase-v1"
+	}`, string(raw))
+	var legacy struct {
+		MemoryVolURL string `json:"memory_vol_url"`
+		SnapshotType string `json:"snapshot_type"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &legacy))
+	require.Equal(t, snapshotTypeFull, legacy.SnapshotType)
+	require.Equal(t, "file:///mem", legacy.MemoryVolURL)
 }
 
 func TestKeepLivePausePackage(t *testing.T) {

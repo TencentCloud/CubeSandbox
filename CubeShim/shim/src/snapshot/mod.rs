@@ -167,6 +167,7 @@ impl Snapshot {
         let config = SnapshotConfig {
             destination_url: format!("file://{}", snapshot_path.to_str().unwrap()),
             snapshot_type: self.snapshot_type,
+            capture_strategy: None,
             memory_vol_url: self.memory_vol_url.clone(),
             ..Default::default()
         };
@@ -385,6 +386,7 @@ impl Snapshot {
         let config = SnapshotConfig {
             destination_url: format!("file://{}", snapshot_path.to_str().unwrap()),
             snapshot_type: self.snapshot_type,
+            capture_strategy: None,
             memory_vol_url: self.memory_vol_url.clone(),
             ..Default::default()
         };

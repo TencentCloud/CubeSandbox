@@ -6,6 +6,8 @@ package cubebox
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/docker/go-metrics"
@@ -18,6 +20,7 @@ import (
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
 )
@@ -223,6 +226,34 @@ func resolveGuestCapabilitiesFor(ctx context.Context, cb *cubeboxstore.CubeBox) 
 // node-wide cache answers, so no per-sandbox record is read or written.
 func (s *service) shimCapabilitiesForPause(ctx context.Context, cb *cubeboxstore.CubeBox) capability.Resolved {
 	return s.resolveSandboxShimCapabilities(ctx, cb)
+}
+
+// pauseContentRebaseEnabled requires a positive declaration for the actual
+// versioned shim path. A default toolbox path (even with a recorded version),
+// a runtime override pointing elsewhere, and the frozen table cannot opt in.
+func pauseContentRebaseEnabled(cb *cubeboxstore.CubeBox, backend string, resolved capability.Resolved) bool {
+	if os.Getenv(pauseContentRebaseEnv) != "1" || backend != cow.BackendXFS ||
+		resolved.Source != capability.SourceArtifact ||
+		!resolved.Capabilities.Has(capability.CapUpdatePauseToSnapshotContentRebase, capability.LevelInitial) {
+		return false
+	}
+	version, _ := pinnedShimVersion(cb)
+	if version == "" || cb.LocalRunTemplate == nil {
+		return false
+	}
+	name := templatetypes.CubeComponentCubeShim
+	shim := cb.LocalRunTemplate.Componts[name].Component
+	selected := sandboxShimSelectedPath(cb)
+	if selected == "" || selected != shim.Path || templatetypes.InventoryVersionKey(shim.Version) != version {
+		return false
+	}
+	// Unlike the capability resolver, task creation honors even an empty
+	// runtime override. In that case the artifact above is not the live shim.
+	if override, ok := cb.Annotations[constants.AnnotationCubeletInternalRuntimePath]; ok && override != selected {
+		return false
+	}
+	root := templatetypes.VersionedComponentDir(getComponentManager().Config().VersionedBaseDir, name, version)
+	return filepath.Clean(root) == capability.ArtifactDirFor(selected)
 }
 
 // capturePathDecision reports which capture path a full snapshot will take, and

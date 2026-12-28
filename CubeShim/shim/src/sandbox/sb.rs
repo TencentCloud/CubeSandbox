@@ -16,7 +16,7 @@ use containerd_shim::protos::protobuf::MessageDyn;
 use containerd_shim::{Error, Result};
 use cube_hypervisor::config::{BackendFsConfig, RestoreConfig};
 use cube_hypervisor::vm_config::{DeviceConfig, DiskConfig, FsConfig, IvshmemConfig};
-use cube_hypervisor::{SnapshotType, VmRemoveDeviceData};
+use cube_hypervisor::{SnapshotCaptureStrategy, SnapshotType, VmRemoveDeviceData};
 use oci_spec::runtime::{LinuxResources, Process, Spec};
 use protoc::{agent, agent_ttrpc, health, health_ttrpc};
 use tokio::sync::mpsc::{channel, Sender};
@@ -57,14 +57,13 @@ const IVSHMEM_DEFAULT_SIZE: usize = 1 * 1024 * 1024; // 1MB
 /// Bounded reconnects for the restore-thaw window: a freshly restored guest
 /// transiently refuses or resets the first connections until its runtime
 /// settles. Both steps are safe to repeat (fresh channel; idempotent RPCs).
-const RECONNECT_ATTEMPTS: u32 = 5;
+const RECONNECT_ATTEMPTS: u32 = 8;
 const RECONNECT_BACKOFF_MS: u64 = 200;
 /// Overall deadline for the retry loop: bounds the sequence even when a
 /// single attempt parks (connect_agent has no internal timeout). With the
-/// 3 s RPC timeout, a hung agent gets ~3 attempts rather than all 5.
-/// Fast-failing attempts exhaust RECONNECT_ATTEMPTS in ~1 s; this deadline
-/// only binds when an attempt hangs.
-const RECONNECT_DEADLINE: Duration = Duration::from_secs(10);
+/// 3 s RPC timeout, a hung agent gets all 8 attempts (~25 s) before this
+/// deadline binds.
+const RECONNECT_DEADLINE: Duration = Duration::from_secs(30);
 
 /// How often the snapshot recovery task re-checks the lease and retries a
 /// release that failed.
@@ -2430,8 +2429,8 @@ impl SandBox {
     ///   `metadata.json` is written beside it — same layout as CommitSandbox
     ///   so Resume can use `get_snapshot_dir(base, cpu, mem)`.
     /// * `memory_vol_url` – optional CubeCow (or device) URL for memory ranges.
-    /// * `snapshot_type` – same Full / Incremental / SoftDirty choice as
-    ///   CommitSandbox (`--snapshot-type`).
+    /// * `snapshot_type` – same choice as CommitSandbox (`--snapshot-type`).
+    /// * `capture_strategy` – optional writer strategy for a Full capture.
     ///
     /// On success the MicroVM is deleted (`pause2snapshot`) and state stays
     /// `Paused`. Cubelet then reaps this shim via task Delete. On failure after
@@ -2441,6 +2440,7 @@ impl SandBox {
         destination_path: &str,
         memory_vol_url: Option<String>,
         snapshot_type: SnapshotType,
+        capture_strategy: Option<SnapshotCaptureStrategy>,
     ) -> CResult<()> {
         {
             let mut state = self.state.lock().await;
@@ -2455,7 +2455,12 @@ impl SandBox {
         }
 
         if let Err(e) = self
-            .pause_vm_to_snapshot_inner(destination_path, memory_vol_url, snapshot_type)
+            .pause_vm_to_snapshot_inner(
+                destination_path,
+                memory_vol_url,
+                snapshot_type,
+                capture_strategy,
+            )
             .await
         {
             // A failed pause leaves the sandbox unusable (no resume will follow).
@@ -2480,6 +2485,7 @@ impl SandBox {
         destination_path: &str,
         memory_vol_url: Option<String>,
         snapshot_type: SnapshotType,
+        capture_strategy: Option<SnapshotCaptureStrategy>,
     ) -> CResult<()> {
         self.quiesce_agent_for_pause().await;
 
@@ -2501,8 +2507,13 @@ impl SandBox {
         })?;
 
         let destination_url = format!("file://{}", snapshot_dir.display());
-        ch.pause_vm_cube_with_config(&destination_url, memory_vol_url, snapshot_type)
-            .await?;
+        ch.pause_vm_cube_with_config(
+            &destination_url,
+            memory_vol_url,
+            snapshot_type,
+            capture_strategy,
+        )
+        .await?;
 
         // vmshutdown event after pause2snapshot deletes the MicroVM
         let _ = ch
@@ -4076,7 +4087,8 @@ mod tests {
             .pause_vm_to_snapshot(
                 file.join("spec").to_str().unwrap(),
                 None,
-                SnapshotType::Full
+                SnapshotType::Full,
+                None,
             )
             .await
             .is_err());

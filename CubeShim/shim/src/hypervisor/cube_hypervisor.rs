@@ -10,8 +10,8 @@ use crate::log::{stat_defer, Log};
 use cube_hypervisor::config::RestoreConfig;
 use cube_hypervisor::vm_config::{DeviceConfig, FsConfig};
 use cube_hypervisor::{
-    self, config, vmm_config, ApiRequest, ApiResponsePayload, SnapshotConfig, SnapshotType,
-    VmRemoveDeviceData, VmResizeData,
+    self, config, vmm_config, ApiRequest, ApiResponsePayload, SnapshotCaptureStrategy,
+    SnapshotConfig, SnapshotType, VmRemoveDeviceData, VmResizeData,
 };
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
@@ -154,8 +154,8 @@ impl CubeHypervisor {
             destination_url: path.to_string(),
             memory_vol_url,
             snapshot_type,
+            capture_strategy: None,
             include_memory,
-            ..Default::default()
         });
         let _ = ch
             .send_request(ApiRequest::VmSnapshot(snap_config))
@@ -374,24 +374,26 @@ impl CubeHypervisor {
     }
 
     pub async fn pause_vm_cube(&self, path: &str) -> CResult<()> {
-        self.pause_vm_cube_with_config(path, None, SnapshotType::Full)
+        self.pause_vm_cube_with_config(path, None, SnapshotType::Full, None)
             .await
     }
 
     /// Pause the VM and write a snapshot. When `memory_vol_url` is set, memory
     /// ranges are stored on that CubeCow (or other) volume while config/state
     /// still land under `destination_url` — the same layout CommitSandbox /
-    /// cube-runtime snapshot uses. `snapshot_type` is the same Full /
-    /// Incremental / SoftDirty choice CommitSandbox sends via `--snapshot-type`.
+    /// cube-runtime snapshot uses. `capture_strategy` selects an optional
+    /// writer for Full snapshots without changing `snapshot_type`.
     pub async fn pause_vm_cube_with_config(
         &self,
         destination_url: &str,
         memory_vol_url: Option<String>,
         snapshot_type: SnapshotType,
+        capture_strategy: Option<SnapshotCaptureStrategy>,
     ) -> CResult<()> {
         let snap_config = Arc::new(SnapshotConfig {
             destination_url: destination_url.to_string(),
             snapshot_type,
+            capture_strategy,
             memory_vol_url,
             ..Default::default()
         });

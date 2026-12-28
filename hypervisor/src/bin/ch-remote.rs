@@ -271,6 +271,7 @@ fn snapshot_command(
     let snapshot_config = SnapshotConfig {
         destination_url: String::from(url),
         snapshot_type,
+        capture_strategy: None,
         memory_vol_url,
         include_memory: true,
     };

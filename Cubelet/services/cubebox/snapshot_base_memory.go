@@ -14,17 +14,22 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/cubecow"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/pathutil"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
+	"golang.org/x/sys/unix"
 )
 
-// Test hooks so prepareCommitMemoryArtifact's ladder can be driven without cubecow.
+// Test hooks so the memory artifact ladders can be driven without cubecow.
 var (
 	resolveBaseMemoryObjectFn        = resolveBaseMemoryObject
 	resolveRestoreBaseMemoryObjectFn = resolveRestoreBaseMemoryObject
+	resolvePauseMemoryObjectFn       = resolveMemoryObjectFromSnapshotID
 	commitMemoryFromBaseFor          = storage.CommitMemoryFromBaseFor
 	createMemoryVolumeFor            = storage.CreateMemoryVolumeFor
 	getImportedSandboxMemoryFor      = storage.GetImportedSandboxMemoryFor
+	pauseMemoryStatfs                = unix.Statfs
 )
 
 // ErrNoBaseMemoryForIncremental is returned when CommitSandbox cannot
@@ -221,43 +226,58 @@ func tryClonePauseCatalogBase(
 	stepLog *log.CubeWrapperLogEntry,
 	backend, label, snapshotID, templateID string,
 	memorySizeBytes uint64,
+	requireXFS bool,
 ) (*storage.CowSnapshotObject, error) {
-	base, err := resolveMemoryObjectFromSnapshotID(ctx, backend, snapshotID)
+	base, err := resolvePauseMemoryObjectFn(ctx, backend, snapshotID)
 	if err != nil {
 		if errors.Is(err, ErrNoBaseMemoryForIncremental) {
-			stepLog.Warnf("pause memory artifact: %s %s unavailable (%v); falling back to sparse-full snapshot", label, snapshotID, err)
+			stepLog.Warnf("pause memory artifact: %s %s unavailable (%v); trying next capture tier", label, snapshotID, err)
 			return nil, nil
 		}
 		return nil, err
 	}
 	if !canUseIncrementalMemoryBase(base, memorySizeBytes) {
-		stepLog.Warnf("pause memory artifact: %s %s size %d < %d; falling back to sparse-full snapshot", label, snapshotID, base.SizeBytes, memorySizeBytes)
+		stepLog.Warnf("pause memory artifact: %s %s has no usable memory object of size %d; trying next capture tier", label, snapshotID, memorySizeBytes)
 		return nil, nil
+	}
+	if requireXFS {
+		// The backend name does not establish the filesystem of the source.
+		// The VMM separately checks the staged destination before capture.
+		var fs unix.Statfs_t
+		if err := pauseMemoryStatfs(base.DevPath, &fs); err != nil {
+			stepLog.Warnf("pause memory artifact: cannot verify XFS for %s %s (%v); trying next capture tier", label, snapshotID, err)
+			return nil, nil
+		}
+		if fs.Type != unix.XFS_SUPER_MAGIC {
+			stepLog.Warnf("pause memory artifact: %s %s is not on XFS (filesystem type %#x); trying next capture tier", label, snapshotID, fs.Type)
+			return nil, nil
+		}
 	}
 	memoryObject, cloneErr := commitMemoryFromBaseFor(ctx, backend, base, templateID, memorySizeBytes)
 	if cloneErr != nil {
 		if snapshotBaseFallbackError(cloneErr) {
-			stepLog.Warnf("pause memory artifact: %s %s unusable (%v); falling back to sparse-full snapshot", label, snapshotID, cloneErr)
+			stepLog.Warnf("pause memory artifact: %s %s unusable (%v); trying next capture tier", label, snapshotID, cloneErr)
 			return nil, nil
 		}
 		return nil, cloneErr
 	}
-	stepLog.Infof("pause memory artifact: cloned %s %s (%s/%s) -> %s, snapshot type=%s",
-		label, snapshotID, base.Name, base.Kind, memoryObject.Name, snapshotTypeIncremental)
+	stepLog.Infof("pause memory artifact: cloned %s %s (%s/%s) -> %s",
+		label, snapshotID, base.Name, base.Kind, memoryObject.Name)
 	return memoryObject, nil
 }
 
-// preparePauseMemoryArtifact builds the dest the VMM writes an incremental
-// overlay into.
+// preparePauseMemoryArtifact builds the memory destination and selects the
+// capture mode that is safe for its initial contents.
 //
 //  1. Own memory volume recorded by an older release. Resume keeps the pause
 //     catalog; this volume is the live clone of that image when no local
 //     catalog exists.
-//  2. Launch ancestor, but only when that image is the VM's last restore
-//     (first Pause after Create-from-template). See
-//     [launchAncestorIsLastRestore].
-//  3. Last-restore catalog. Resume keeps the pause package so this Pause
-//     can incremental-overlay onto that image; Cubelet GCs the old
+//  2. With content rebase enabled, try a distinct launch ancestor on XFS
+//     to avoid reflinking the fragmented last-restore image. This must not
+//     use an incremental overlay: even clean pages can differ from the clone.
+//  3. Last-restore catalog (also the launch ancestor on the first Pause
+//     after Create-from-template). Resume keeps the pause package so this
+//     Pause can incremental-overlay onto that image; Cubelet GCs the old
 //     package after this Pause succeeds (or on Destroy).
 //  4. Sparse-full dump into an empty volume when no catalog/volume base is
 //     left (template gone, cold boot, restart, memory resize, or an
@@ -269,7 +289,8 @@ func preparePauseMemoryArtifact(
 	templateID, priorPauseID string,
 	memorySizeBytes uint64,
 	backend string,
-) (*storage.CowSnapshotObject, string, error) {
+	allowContentRebase bool,
+) (*storage.CowSnapshotObject, pauseMemoryCapture, error) {
 	ctx = storage.WithCubestorVolumeType(ctx, storage.CubestorVolumeTypeCheckpoint)
 	stampLaunchMemoryAncestorOnce(cb, resolveLaunchAncestorSnapshotID(cb))
 	sandboxID := ""
@@ -303,41 +324,46 @@ func preparePauseMemoryArtifact(
 			if cloneErr == nil {
 				stepLog.Infof("pause memory artifact: cloned own volume %s/%s -> %s, snapshot type=%s",
 					live.Name, live.Kind, memoryObject.Name, snapshotTypeIncremental)
-				return memoryObject, snapshotTypeIncremental, nil
+				return memoryObject, pauseMemoryCapture{snapshotType: snapshotTypeIncremental}, nil
 			}
 			stepLog.Warnf("pause memory artifact: own volume %s clone failed (%v); trying a catalog base", live.Name, cloneErr)
 		}
 	}
 
-	if launchAncestorIsLastRestore(restoreID, ancestorID) {
-		memoryObject, err := tryClonePauseCatalogBase(ctx, stepLog, backend, "launch ancestor", ancestorID, templateID, memorySizeBytes)
+	if allowContentRebase && backend == cow.BackendXFS && ancestorID != restoreID &&
+		ancestorID != templateID && restoreID != templateID &&
+		pathutil.ValidateSafeID(restoreID) == nil && pathutil.ValidateSafeID(ancestorID) == nil {
+		memoryObject, err := tryClonePauseCatalogBase(ctx, stepLog, backend, "launch ancestor (content rebase)", ancestorID, templateID, memorySizeBytes, true)
+		switch {
+		case snapshotBaseDisappeared(err):
+			stepLog.Warnf("pause memory artifact: ancestor %s disappeared before clone (%v); trying last restore", ancestorID, err)
+		case err != nil:
+			return nil, pauseMemoryCapture{}, err
+		case memoryObject != nil:
+			return memoryObject, pauseMemoryCapture{contentRebase: true}, nil
+		}
+	}
+	if restoreID != "" {
+		label := "last restore"
+		if launchAncestorIsLastRestore(restoreID, ancestorID) {
+			label = "launch ancestor"
+		}
+		memoryObject, err := tryClonePauseCatalogBase(ctx, stepLog, backend, label, restoreID, templateID, memorySizeBytes, false)
 		if err != nil {
-			return nil, "", err
+			return nil, pauseMemoryCapture{}, err
 		}
 		if memoryObject != nil {
-			return memoryObject, snapshotTypeIncremental, nil
-		}
-	} else {
-		stepLog.Warnf("pause memory artifact: launch ancestor %s is not last restore %s; skipping ancestor incremental",
-			ancestorID, restoreID)
-		if restoreID != "" {
-			memoryObject, err := tryClonePauseCatalogBase(ctx, stepLog, backend, "last restore", restoreID, templateID, memorySizeBytes)
-			if err != nil {
-				return nil, "", err
-			}
-			if memoryObject != nil {
-				return memoryObject, snapshotTypeIncremental, nil
-			}
+			return memoryObject, pauseMemoryCapture{snapshotType: snapshotTypeIncremental}, nil
 		}
 	}
 
 	memoryObject, createErr := createMemoryVolumeFor(ctx, backend, templateID, memorySizeBytes)
 	if createErr != nil {
-		return nil, "", createErr
+		return nil, pauseMemoryCapture{}, createErr
 	}
 	stepLog.Infof("pause memory artifact: created empty memory volume %s/%s, snapshot type=%s",
 		memoryObject.Name, memoryObject.Kind, snapshotTypeSparseFull)
-	return memoryObject, snapshotTypeSparseFull, nil
+	return memoryObject, pauseMemoryCapture{snapshotType: snapshotTypeSparseFull}, nil
 }
 
 // commitCubestorVolumeType maps a CommitSandbox target ID to its Cubestor
@@ -375,9 +401,8 @@ func commitCubestorVolumeType(templateID string) string {
 // restore*, which is exactly the delta we need to overlay onto that base to
 // produce a self-contained image. If the VM is later restored from an
 // opaque source that Cubelet cannot reflink from, that restore path clears
-// this binding so this tier is skipped. Pause uses
-// preparePauseMemoryArtifact: own vol, then ancestor only when it is
-// the last restore, otherwise last-restore catalog or sparse-full.
+// this binding so this tier is skipped. Pause has its own selection order;
+// see [preparePauseMemoryArtifact].
 //
 // Tier 2b — incremental(pagemap_anon) + clone of a legacy own memory volume.
 // A same-node Resume keeps the pause catalog (tier 1/2); 2b is the fallback

@@ -104,12 +104,12 @@ func TestRestartThenPauseDoesNotClonePreRestartOwnVolume(t *testing.T) {
 		return &storage.CowSnapshotObject{Name: "full-" + id, Kind: storage.CowKindVolume}, nil
 	}
 
-	obj, snapType, err := preparePauseMemoryArtifact(
+	obj, capture, err := preparePauseMemoryArtifact(
 		context.Background(), log.G(context.Background()), restarted,
-		"snap-pause-after-restart", priorPause, 4096, "s3",
+		"snap-pause-after-restart", priorPause, 4096, "s3", false,
 	)
 	require.NoError(t, err)
-	assert.Equal(t, snapshotTypeSparseFull, snapType)
+	assert.Equal(t, snapshotTypeSparseFull, capture.snapshotType)
 	assert.Equal(t, "full-snap-pause-after-restart", obj.Name)
 }
 
@@ -131,12 +131,12 @@ func TestPauseUsesOwnVolumeWhileItIsCurrentRestore(t *testing.T) {
 		return &storage.CowSnapshotObject{Name: "clone-" + src.Name + "-" + id, Kind: storage.CowKindVolume}, nil
 	}
 
-	obj, snapType, err := preparePauseMemoryArtifact(
+	obj, capture, err := preparePauseMemoryArtifact(
 		context.Background(), log.G(context.Background()), live,
-		"snap-pause-next", priorPause, 4096, "s3",
+		"snap-pause-next", priorPause, 4096, "s3", false,
 	)
 	require.NoError(t, err)
-	assert.Equal(t, snapshotTypeIncremental, snapType)
+	assert.Equal(t, snapshotTypeIncremental, capture.snapshotType)
 	assert.Equal(t, "clone-sb-live-memory-snap-pause-next", obj.Name)
 }
 
@@ -233,12 +233,12 @@ func TestPauseAfterCrossNodeFromSnapStaysIncremental(t *testing.T) {
 		return nil, errors.New("unexpected full")
 	}
 
-	obj, snapType, err := preparePauseMemoryArtifact(
+	obj, capture, err := preparePauseMemoryArtifact(
 		context.Background(), log.G(context.Background()), cb,
-		"snap-pause-new-00000000000001", "", 4096, "s3",
+		"snap-pause-new-00000000000001", "", 4096, "s3", false,
 	)
 	require.NoError(t, err)
-	assert.Equal(t, snapshotTypeIncremental, snapType)
+	assert.Equal(t, snapshotTypeIncremental, capture.snapshotType)
 	assert.Equal(t, "sb-crossnode-memory", clonedFrom)
 	assert.Equal(t, "clone-snap-pause-new-00000000000001", obj.Name)
 }
@@ -257,12 +257,12 @@ func TestPauseAfterCrossNodeFromSnapAndCommitStaysIncremental(t *testing.T) {
 		return &storage.CowSnapshotObject{Name: "clone-" + id, Kind: storage.CowKindVolume}, nil
 	}
 
-	_, snapType, err := preparePauseMemoryArtifact(
+	_, capture, err := preparePauseMemoryArtifact(
 		context.Background(), log.G(context.Background()), cb,
-		"snap-pause-new-00000000000002", "", 4096, "s3",
+		"snap-pause-new-00000000000002", "", 4096, "s3", false,
 	)
 	require.NoError(t, err)
-	assert.Equal(t, snapshotTypeIncremental, snapType)
+	assert.Equal(t, snapshotTypeIncremental, capture.snapshotType)
 }
 
 // Every shape that replaced guest memory while leaving the imported disk behind
@@ -341,12 +341,12 @@ func TestPauseRejectsImportedVolumeWhenRestoreBaseIsNotLiveBase(t *testing.T) {
 				return &storage.CowSnapshotObject{Name: "full-" + id, Kind: storage.CowKindVolume}, nil
 			}
 
-			obj, snapType, err := preparePauseMemoryArtifact(
+			obj, capture, err := preparePauseMemoryArtifact(
 				context.Background(), log.G(context.Background()), cb,
-				"snap-pause-reject", tc.priorPause, 4096, "s3",
+				"snap-pause-reject", tc.priorPause, 4096, "s3", false,
 			)
 			require.NoError(t, err)
-			assert.Equal(t, snapshotTypeSparseFull, snapType, tc.description)
+			assert.Equal(t, snapshotTypeSparseFull, capture.snapshotType, tc.description)
 			assert.Equal(t, "full-snap-pause-reject", obj.Name)
 		})
 	}
@@ -375,12 +375,12 @@ func TestPauseRejectsRolledBackSandboxEvenWhenRestoreMatchesPause(t *testing.T) 
 		return &storage.CowSnapshotObject{Name: "full-" + id, Kind: storage.CowKindVolume}, nil
 	}
 
-	obj, snapType, err := preparePauseMemoryArtifact(
+	obj, capture, err := preparePauseMemoryArtifact(
 		context.Background(), log.G(context.Background()), cb,
-		target, target, 4096, "s3",
+		target, target, 4096, "s3", false,
 	)
 	require.NoError(t, err)
-	assert.Equal(t, snapshotTypeSparseFull, snapType)
+	assert.Equal(t, snapshotTypeSparseFull, capture.snapshotType)
 	assert.Equal(t, "full-"+target, obj.Name)
 }
 
@@ -407,11 +407,11 @@ func TestRollbackGuardScopeMatchesImportLifetime(t *testing.T) {
 		return &storage.CowSnapshotObject{Name: "clone-" + id, Kind: storage.CowKindVolume}, nil
 	}
 
-	_, snapType, err := preparePauseMemoryArtifact(
+	_, capture, err := preparePauseMemoryArtifact(
 		context.Background(), log.G(context.Background()), cb,
-		"snap-pause-after-resume", "", 4096, "s3",
+		"snap-pause-after-resume", "", 4096, "s3", false,
 	)
 	require.NoError(t, err)
-	assert.Equal(t, snapshotTypeIncremental, snapType,
+	assert.Equal(t, snapshotTypeIncremental, capture.snapshotType,
 		"the resumed import is the live restore image for the new incarnation")
 }

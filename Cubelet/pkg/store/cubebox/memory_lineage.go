@@ -117,8 +117,8 @@ func (cb *CubeBox) RestoreBase() MemoryBase {
 }
 
 // LaunchAncestorID is the template or customer snapshot this sandbox was
-// first started from. Pause may clone it only when it is still the last
-// restore.
+// first started from. Pause can overlay an incremental capture onto its clone
+// only while the ancestor is also the last restore.
 func (cb *CubeBox) LaunchAncestorID() string {
 	return memoryBaseID(cb, func(l *MemoryLineage) *MemoryBase { return l.Ancestor })
 }

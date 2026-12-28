@@ -31,12 +31,23 @@ import (
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
 
+const (
+	pauseCaptureContentRebaseV1 = "content-rebase-v1"
+	pauseContentRebaseEnv       = "CUBE_P6B_PAUSE_REBASE"
+)
+
+type pauseMemoryCapture struct {
+	snapshotType  string
+	contentRebase bool
+}
+
 type pauseSnapshotConfig struct {
 	DestinationURL string  `json:"destination_url"`
 	MemoryVolURL   *string `json:"memory_vol_url,omitempty"`
 	// SnapshotType is the same wire value CommitSandbox passes to
 	// cube-runtime (--snapshot-type): soft-dirty, incremental, sparse-full, or full.
-	SnapshotType string `json:"snapshot_type,omitempty"`
+	SnapshotType    string `json:"snapshot_type,omitempty"`
+	CaptureStrategy string `json:"capture_strategy,omitempty"`
 }
 
 type pauseStageTimings struct {
@@ -86,10 +97,17 @@ func persistPauseStageTimings(timingDir string, timings *pauseStageTimings) erro
 	return os.Rename(tmp, path)
 }
 
-func newPauseSnapshotConfig(dest, memURL, snapshotType string) pauseSnapshotConfig {
+func (capture pauseMemoryCapture) config(dest, memURL string) pauseSnapshotConfig {
 	cfg := pauseSnapshotConfig{
 		DestinationURL: dest,
-		SnapshotType:   normalizeSnapshotType(snapshotType),
+		SnapshotType:   normalizeSnapshotType(capture.snapshotType),
+	}
+	if capture.contentRebase {
+		// A shim that ignores the optional strategy must still overwrite every
+		// guest page, including zeros. The ancestor clone is not the restore
+		// image (incremental is unsafe), nor empty (sparse-full is unsafe).
+		cfg.SnapshotType = snapshotTypeFull
+		cfg.CaptureStrategy = pauseCaptureContentRebaseV1
 	}
 	if memURL != "" {
 		cfg.MemoryVolURL = &memURL
@@ -440,7 +458,8 @@ func (s *service) updateWithPauseCow(
 	// sessions make PauseToSnapshot fail with the same busy wording. Avoid
 	// redoing JuiceFS clone work on each retry while a session is still open.
 	// Skip the preflight when the shim declares it does not route the action.
-	if shimSupportsCheckPauseAllowed(s.shimCapabilitiesForPause(ctx, sb)) {
+	shimCaps := s.shimCapabilitiesForPause(ctx, sb)
+	if shimSupportsCheckPauseAllowed(shimCaps) {
 		if busyErr := s.preflightPauseNotBusy(ctx, sb); busyErr != nil {
 			if isPauseBusyReject(busyErr.Error()) {
 				restorePauseSnapshotStamp(sb, prevLiveSnap)
@@ -509,9 +528,11 @@ func (s *service) updateWithPauseCow(
 		layoutReady <- layoutPrepareResult{err: pausePrepareMetadata(layout, ctx), duration: time.Since(start)}
 	}()
 
-	// Own volume if this sandbox has one; otherwise the start template/snapshot.
+	// Follow the existing memory ladder unless this node and the pinned shim
+	// both opt in to rebasing the memory capture onto a distinct ancestor.
 	memoryCloneStarted := time.Now()
-	memoryObject, snapshotType, err := pauseSnapshotMemory(ctx, stepLog, sb, snapID, prevLiveSnap, memorySizeBytes, backend)
+	memoryObject, capture, err := pauseSnapshotMemory(ctx, stepLog, sb, snapID, prevLiveSnap, memorySizeBytes, backend,
+		pauseContentRebaseEnabled(sb, backend, shimCaps))
 	stageTimings.MemoryCloneMS = durationMS(time.Since(memoryCloneStarted))
 	layoutResult := <-layoutReady
 	layoutErr := layoutResult.err
@@ -611,24 +632,18 @@ func (s *service) updateWithPauseCow(
 	}
 	stageTimings.PreStopTaskMS = durationMS(time.Since(preStopTaskStarted))
 
-	// memoryObject is already a clone of the restore base for incremental
-	// snapshots. Write the dirty memory ranges directly into that complete
-	// destination on JuiceFS. The VMM coalesces FUSE writes into aligned
-	// windows, and the file sync drains them to JuiceFS staging before Update
-	// returns. Object-store upload remains asynchronous.
+	// The capture mode is decided with the prepared memory object: incremental
+	// needs the last restore, content rebase uses a distinct ancestor, and
+	// sparse-full needs an empty destination.
 	memURL := snapshotMemoryVolURL(memoryObject.DevPath)
-	pauseCfg := newPauseSnapshotConfig(
-		layout.MetaWork,
-		memURL,
-		snapshotType,
-	)
+	pauseCfg := capture.config(layout.MetaWork, memURL)
 	cfgJSON, err := json.Marshal(pauseCfg)
 	if err != nil {
 		return failPause(errorcode.ErrorCode_Unknown, fmt.Sprintf("marshal pause snapshot config: %v", err))
 	}
 
-	stepLog.Infof("PauseToSnapshot destination=%s memory_vol=%s snapID=%s snapshot_type=%s",
-		layout.MetaWork, memURL, snapID, pauseCfg.SnapshotType)
+	stepLog.Infof("PauseToSnapshot destination=%s memory_vol=%s snapID=%s snapshot_type=%s capture_strategy=%q",
+		layout.MetaWork, memURL, snapID, pauseCfg.SnapshotType, pauseCfg.CaptureStrategy)
 	captureCtx := pt.enterCapture(workCtx)
 	// Shim returns Update OK and stays alive (Paused). Any error is Pause
 	// failure — do not treat ttrpc closed as success (shim no longer self-exits
