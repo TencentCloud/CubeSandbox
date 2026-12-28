@@ -498,25 +498,28 @@ mod tests {
             if key == "proxy-timeout" {
                 return StatusCode::GATEWAY_TIMEOUT.into_response();
             }
-            let code = match (key, path) {
+            let (code, message) = match (key, path) {
                 ("valid-key", "/sandboxes" | "/v2/sandboxes") => {
                     assert_eq!(body["resources"]["cpu"], "4000m");
                     assert_eq!(body["resources"]["mem"], "4096Mi");
-                    200
+                    (200, "")
                 }
-                ("unsupported-runtime", "/sandboxes") => 130400,
-                ("different", "/v2/sandboxes") => 130650,
-                ("active", "/sandboxes") => 130651,
-                ("unknown", "/sandboxes") => 130652,
-                ("unavailable", "/sandboxes") => 130653,
-                ("route-missing", "/sandboxes") => 130654,
+                ("unsupported-runtime", "/sandboxes") => (130400, "unsupported runtime"),
+                ("different", "/v2/sandboxes") => (130650, ""),
+                ("active", "/sandboxes") => (130651, ""),
+                ("unknown", "/sandboxes") => (130652, "sandbox create idempotency result"),
+                ("failed", "/sandboxes") => (130652, "create_ret_code=130595"),
+                ("malformed", "/sandboxes") => (130652, "create_ret_code=130595 token=secret"),
+                ("unavailable", "/sandboxes") => (130653, ""),
+                ("route-missing", "/sandboxes") => (130654, ""),
+                ("mock-direct", "/sandboxes") => (130655, ""),
                 _ => panic!("unexpected key/path {key} {path}"),
             };
             Json(json!({
                 "requestID": "original",
                 "sandbox_id": "sb-original",
                 "traffic_access_token": "live-token",
-                "ret": {"ret_code": code, "ret_msg": "mock create result"}
+                "ret": {"ret_code": code, "ret_msg": message}
             }))
             .into_response()
         }
@@ -586,9 +589,9 @@ mod tests {
             ),
             (
                 "/sandboxes",
-                "unknown",
-                422,
-                "idempotency_outcome_unknown",
+                "mock-direct",
+                503,
+                "idempotency_unavailable",
                 "false",
             ),
             (
@@ -617,6 +620,19 @@ mod tests {
             assert_eq!(resp.status_code().as_u16(), status);
             assert_eq!(resp.json::<Value>()["error_code"], code);
             assert_eq!(resp.header("should-retry"), retry);
+        }
+        let unknown = "The original sandbox create result could not be confirmed";
+        for (key, suffix) in [
+            ("failed", " (create error code 130595)"),
+            ("unknown", ""),
+            ("malformed", ""),
+        ] {
+            let resp = create("/sandboxes", key).await;
+            assert_eq!(resp.status_code(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(resp.header("should-retry"), "false");
+            let body = resp.json::<Value>();
+            assert_eq!(body["error_code"], "idempotency_outcome_unknown");
+            assert_eq!(body["message"], format!("{unknown}{suffix}"));
         }
         let invalid = create("/sandboxes", "Invalid").await;
         assert_eq!(invalid.status_code(), StatusCode::BAD_REQUEST);

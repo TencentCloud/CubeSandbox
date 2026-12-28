@@ -1529,14 +1529,25 @@ fn map_idempotent_create_error(e: CubeMasterError, template_id: &str) -> AppErro
             ret_code: 130651, ..
         } => InProgress,
         CubeMasterError::Api {
-            ret_code: 130652, ..
-        } => Unknown,
+            ret_code: 130652,
+            ret_msg,
+        } => {
+            // Never forward arbitrary Master or node text in a 422.
+            let cause = ret_msg
+                .strip_prefix("create_ret_code=")
+                .and_then(|s| s.parse::<i32>().ok())
+                .filter(|&code| code > 0 && !is_success_ret_code(code) && code != 130652);
+            Unknown(cause)
+        }
         CubeMasterError::Api {
             ret_code: 130653, ..
         } => Unavailable,
         CubeMasterError::Api {
             ret_code: 130654, ..
         } => RouteMissing,
+        CubeMasterError::Api {
+            ret_code: 130655, ..
+        } => Unsupported,
         _ if e.is_endpoint_missing() => Unsupported,
         CubeMasterError::Http(_) | CubeMasterError::Deserialize(_) => Unavailable,
         // A fresh lookup with the same key can still recover the outcome.

@@ -46,7 +46,7 @@ pub enum AppError {
 pub enum CreateIdempotencyError {
     Mismatch,
     InProgress,
-    Unknown,
+    Unknown(Option<i32>),
     Unavailable,
     Unsupported,
     RouteMissing,
@@ -70,7 +70,7 @@ impl IntoResponse for AppError {
                         "The original sandbox create is in progress",
                         true,
                     ),
-                    Unknown => (
+                    Unknown(_) => (
                         StatusCode::UNPROCESSABLE_ENTITY,
                         "idempotency_outcome_unknown",
                         "The original sandbox create result could not be confirmed",
@@ -96,6 +96,9 @@ impl IntoResponse for AppError {
                     ),
                 };
                 let mut error = ApiError::new(i32::from(status.as_u16()), message);
+                if let Unknown(Some(cause)) = kind {
+                    error.message = format!("{message} (create error code {cause})");
+                }
                 error.error_code = Some(code.into());
                 let mut response = (status, Json(error)).into_response();
                 response.headers_mut().insert(
