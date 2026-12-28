@@ -7,6 +7,8 @@ This guide explains how to deploy CubeSandbox in a **hybrid topology**: the **co
 ::: tip Why Choose Hybrid Deployment?
 - **Cloud-native control plane operations**: `cube-master`, `cube-templatecenter`, `cube-api`, `cube-ops`, `cube-proxy`, and `cube-webui` run on Kubernetes, giving you multi-replica high availability, rolling upgrades, self-healing, observability, and standard Ingress / LoadBalancer integration out of the box.
 - **Zero Kubernetes coupling on the data plane**: Compute nodes run directly on physical machines or VMs without deploying privileged `cube-node` StatefulSets into Kubernetes. This avoids `hostNetwork` conflicts with CNI plugins (such as Cilium eBPF) or Pod Security Admission policies, and protects running sandboxes from kubelet eviction or Pod recreation.
+
+If you prefer simpler label-based deployment, see the [Production Deployment Selection Guide](./deployment-selection.md) and [Kubernetes Deployment](./kubernetes/).
 :::
 
 ::: warning Production Security Notice
