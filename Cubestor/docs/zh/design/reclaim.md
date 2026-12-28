@@ -32,6 +32,8 @@
 
 回收锁是本地目录里的 `.reclaim.lock`。发布与回收共用这把锁，避免一边发布一边把源文件删掉。
 
+在获取 `.reclaim.lock` 之前以及将任何 `ENOENT` 判定为 orphan 之前，守护进程回收会按启动时记录的挂载指纹（文件系统类型与挂载点状态）校验 `shared-dir`。若共享挂载故障或卸载（露出底层空目录），回收会立刻暂停级别 1 与级别 2、不占用 `.reclaim.lock`（不阻塞 `sync`），并重置 orphan 计时。共享挂载健康时，守护进程级别 1 删除 orphan 还会要求其持续缺席满 `reclaim-orphan-grace` 秒（默认 `600`，`0` 关闭观察期）；级别 2 淘汰已同步或可回收卷不受此延迟影响。手动执行 `cubestorcli reclaim` 默认不等待观察期。
+
 priority 越大越晚被级别 2 选中。`temporary` / `snapshot` / `checkpoint` / `template` / `image` 只是创建时把 priority 写成 0 / 10 / 20 / 30 / 40。
 
 ## `RECLAIMABLE` 与 `READONLY` 本地策略标记

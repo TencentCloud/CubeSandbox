@@ -20,26 +20,349 @@ use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use super::format::{
-    apply_local_header, header_load, local_header_written, valid_export_name, valid_storage_name,
-    CubestorInfo, CUBESTOR_HEADER_SIZE,
+    apply_local_header, header_load, local_header_written, overlay_pair_mismatch,
+    valid_export_name, valid_storage_name, CubestorInfo, CUBESTOR_HEADER_SIZE,
 };
 use crate::core::{Error, Result};
 use crate::io_util::{
-    fdatasync_fd, fstat_fd, open_path, openat_fd, pread_full, punch_hole_or_zero, pwrite_full,
-    read_unpoison, renameat_noreplace, write_unpoison,
+    fdatasync_fd, fstat_fd, lock_unpoison, open_path, openat_fd, punch_hole_or_zero, pwrite_full,
+    read_header, read_unpoison, renameat_noreplace, write_unpoison,
 };
+use crate::observe;
+
+const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
+const REOPEN_BACKOFF: Duration = Duration::from_millis(20);
+const REOPEN_BACKOFF_MAX: Duration = Duration::from_millis(200);
+const HEALTHY_ENOENT_CONFIRMATIONS: u32 = 2;
 
 /// What a shared store can do beyond ranged reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SharedCapabilities {
     /// Legacy plugin capability bit. Never used to route device writes.
     pub shared_fallback: bool,
+}
+
+/// Broadcast shutdown signal used to wake blocking shared-storage retries
+/// before frontend worker pools are joined.
+#[derive(Default)]
+pub struct ShutdownSignal {
+    stopped: AtomicBool,
+    lock: Mutex<()>,
+    cond: Condvar,
+}
+
+impl ShutdownSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn trigger(&self) {
+        let _guard = lock_unpoison(&self.lock);
+        self.stopped.store(true, Ordering::Release);
+        self.cond.notify_all();
+    }
+
+    #[inline]
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    /// Sleep up to `dur`, returning `true` immediately when shutdown is triggered.
+    pub fn wait_timeout(&self, dur: Duration) -> bool {
+        if self.is_stopped() {
+            return true;
+        }
+        let guard = lock_unpoison(&self.lock);
+        if self.is_stopped() {
+            return true;
+        }
+        if !dur.is_zero() {
+            let _ = self.cond.wait_timeout(guard, dur);
+        }
+        self.is_stopped()
+    }
+}
+
+/// Retry policy for shared-directory operations.
+///
+/// - [`SharedRetryPolicy::fast_fail`] performs at most one immediate reopen on
+///   a stale descriptor (`EBADF`/`ENOTCONN`/`ESTALE`) and never sleeps waiting
+///   for a down mount. Used by `cubestorcli` and `reclaim`.
+/// - [`SharedRetryPolicy::daemon`] waits for transient shared outages and
+///   remounts. `timeout == None` waits indefinitely until recovery or daemon
+///   shutdown; `timeout == Some(d)` returns `EIO` after `d`.
+#[derive(Clone)]
+pub struct SharedRetryPolicy {
+    fast_fail: bool,
+    timeout: Option<Duration>,
+    shutdown: Option<Arc<ShutdownSignal>>,
+}
+
+impl SharedRetryPolicy {
+    pub fn fast_fail() -> Self {
+        Self {
+            fast_fail: true,
+            timeout: Some(Duration::ZERO),
+            shutdown: None,
+        }
+    }
+
+    pub fn daemon(timeout: Option<Duration>, shutdown: Arc<ShutdownSignal>) -> Self {
+        Self {
+            fast_fail: false,
+            timeout,
+            shutdown: Some(shutdown),
+        }
+    }
+
+    #[inline]
+    pub fn is_fast_fail(&self) -> bool {
+        self.fast_fail
+    }
+
+    #[inline]
+    fn is_stopped(&self) -> bool {
+        self.shutdown.as_ref().is_some_and(|s| s.is_stopped())
+    }
+
+    /// Wait up to `backoff`, capped by `deadline`. Returns `Err(EIO)` if
+    /// shutdown was triggered or the timeout budget expired.
+    fn sleep_or_abort(&self, backoff: Duration, deadline: Option<Instant>) -> io::Result<()> {
+        if self.is_stopped() {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        let sleep_dur = match deadline {
+            Some(limit) => {
+                let now = Instant::now();
+                if now >= limit {
+                    return Err(io::Error::from_raw_os_error(libc::EIO));
+                }
+                backoff.min(limit.saturating_duration_since(now))
+            }
+            None => backoff,
+        };
+        if let Some(shutdown) = &self.shutdown {
+            if shutdown.wait_timeout(sleep_dur) {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+        } else if !sleep_dur.is_zero() {
+            thread::sleep(sleep_dur);
+        }
+        if let Some(limit) = deadline {
+            if Instant::now() >= limit {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Classification of a reopened `shared_dir` descriptor against its startup
+/// [`MountFingerprint`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MountHealth {
+    /// Same mount instance as the previous descriptor.
+    SameMount { mnt_id: Option<u64>, dev: u64 },
+    /// A new valid mount of the expected filesystem (detected remount).
+    Remounted { mnt_id: Option<u64>, dev: u64 },
+    /// Not on the expected filesystem/mount (e.g. unmounted, exposing the
+    /// underlying local directory).
+    Unmounted,
+}
+
+/// Initial filesystem and mount identity recorded when `shared_dir` is first
+/// opened at startup. Used by both `DirectoryShared` recovery and `reclaim`
+/// health checks to distinguish a live JuiceFS mount from an unmounted
+/// underlying directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountFingerprint {
+    pub f_type: i64,
+    pub fstype: Option<String>,
+    pub expect_fuse: bool,
+    pub expect_mountpoint: bool,
+    pub initial_mnt_id: Option<u64>,
+    pub initial_dev: u64,
+    pub initial_ino: u64,
+}
+
+impl MountFingerprint {
+    pub fn from_dirfd(fd: RawFd) -> io::Result<Self> {
+        let st = fstat_fd(fd)?;
+        check_fd_type(&st, true)?;
+        let f_type = fstatfs_fd(fd)?;
+        let initial_mnt_id = mount_id_of_fd(fd);
+        let fstype = initial_mnt_id.and_then(mount_fstype_for_id);
+        let expect_fuse = f_type == FUSE_SUPER_MAGIC
+            || fstype
+                .as_deref()
+                .is_some_and(|t| t == "fuse" || t.starts_with("fuse."));
+        let expect_mountpoint = is_mountpoint_fd(fd).unwrap_or(false);
+        Ok(Self {
+            f_type,
+            fstype,
+            expect_fuse,
+            expect_mountpoint,
+            initial_mnt_id,
+            initial_dev: st.st_dev as u64,
+            initial_ino: st.st_ino as u64,
+        })
+    }
+
+    pub fn classify_dirfd(
+        &self,
+        fd: RawFd,
+        prev_mnt_id: Option<u64>,
+        prev_dev: u64,
+    ) -> io::Result<MountHealth> {
+        let st = fstat_fd(fd)?;
+        check_fd_type(&st, true)?;
+        let cur_f_type = fstatfs_fd(fd)?;
+        let cur_mnt_id = mount_id_of_fd(fd);
+        let cur_dev = st.st_dev as u64;
+
+        if self.expect_fuse {
+            if cur_f_type != FUSE_SUPER_MAGIC {
+                return Ok(MountHealth::Unmounted);
+            }
+            if let Some(expected_fs) = &self.fstype {
+                if let Some(cur_fs) = cur_mnt_id.and_then(mount_fstype_for_id) {
+                    if cur_fs != *expected_fs {
+                        return Ok(MountHealth::Unmounted);
+                    }
+                }
+            }
+        } else if cur_f_type != self.f_type {
+            return Ok(MountHealth::Unmounted);
+        }
+
+        if self.expect_mountpoint && !is_mountpoint_fd(fd)? {
+            return Ok(MountHealth::Unmounted);
+        }
+
+        let remounted = match (prev_mnt_id, cur_mnt_id) {
+            (Some(a), Some(b)) => a != b || cur_dev != prev_dev,
+            _ => cur_dev != prev_dev,
+        };
+        if remounted {
+            Ok(MountHealth::Remounted {
+                mnt_id: cur_mnt_id,
+                dev: cur_dev,
+            })
+        } else {
+            Ok(MountHealth::SameMount {
+                mnt_id: cur_mnt_id,
+                dev: cur_dev,
+            })
+        }
+    }
+
+    /// Returns `Ok(true)` when `fd` still sits on a healthy mount matching
+    /// this startup fingerprint (whether the original mount or a valid remount),
+    /// and `Ok(false)` when it resolves to an unmounted underlying directory.
+    pub fn is_healthy_dirfd(&self, fd: RawFd) -> io::Result<bool> {
+        Ok(!matches!(
+            self.classify_dirfd(fd, self.initial_mnt_id, self.initial_dev)?,
+            MountHealth::Unmounted
+        ))
+    }
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn fstatfs_fd(fd: RawFd) -> io::Result<i64> {
+    // SAFETY: `libc::statfs` is a plain C struct initialized by `fstatfs` below.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is a valid open descriptor and `st` is valid for writes.
+    if unsafe { libc::fstatfs(fd, &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(st.f_type as i64)
+}
+
+fn mount_id_of_fd(fd: RawFd) -> Option<u64> {
+    // SAFETY: `libc::statx` is a plain C struct initialized by `SYS_statx` below.
+    let mut stx: libc::statx = unsafe { std::mem::zeroed() };
+    // Invoke `SYS_statx` directly instead of the glibc wrapper so builds keep
+    // linking cleanly against older glibc (e.g. Ubuntu 20.04 / < 2.28).
+    // SAFETY: `fd` is a valid open descriptor, `c""` is NUL-terminated, and
+    // `stx` is valid for writes.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_statx,
+            fd,
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            libc::STATX_MNT_ID,
+            &mut stx as *mut libc::statx,
+        )
+    };
+    if rc == 0 && (stx.stx_mask & libc::STATX_MNT_ID) != 0 {
+        return Some(stx.stx_mnt_id);
+    }
+    mount_id_from_fdinfo(fd)
+}
+
+fn mount_id_from_fdinfo(fd: RawFd) -> Option<u64> {
+    let text = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).ok()?;
+    parse_fdinfo_mnt_id(&text)
+}
+
+fn parse_fdinfo_mnt_id(text: &str) -> Option<u64> {
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("mnt_id:") {
+            if let Ok(id) = rest.trim().parse::<u64>() {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn mount_fstype_for_id(mnt_id: u64) -> Option<String> {
+    let text = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    parse_mountinfo_fstype(&text, mnt_id)
+}
+
+fn parse_mountinfo_fstype(text: &str, mnt_id: u64) -> Option<String> {
+    for line in text.lines() {
+        let Some(id_str) = line.split_ascii_whitespace().next() else {
+            continue;
+        };
+        if id_str.parse::<u64>().ok() != Some(mnt_id) {
+            continue;
+        }
+        let Some((_, tail)) = line.split_once(" - ") else {
+            continue;
+        };
+        let Some(fstype) = tail.split_ascii_whitespace().next() else {
+            continue;
+        };
+        return Some(fstype.to_string());
+    }
+    None
+}
+
+fn is_mountpoint_fd(fd: RawFd) -> io::Result<bool> {
+    let st = fstat_fd(fd)?;
+    let parent = openat_fd(
+        fd,
+        "..",
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        0,
+    )?;
+    let parent_st = fstat_fd(parent.as_raw_fd())?;
+    if st.st_dev == parent_st.st_dev && st.st_ino == parent_st.st_ino {
+        return Ok(true);
+    }
+    if let (Some(a), Some(b)) = (mount_id_of_fd(fd), mount_id_of_fd(parent.as_raw_fd())) {
+        return Ok(a != b);
+    }
+    Ok(st.st_dev != parent_st.st_dev)
 }
 
 /// One shared volume. The directory implementation also exposes its file
@@ -56,6 +379,15 @@ pub trait SharedVolume: Send + Sync {
     /// `(st_dev, st_ino)` when this volume is a local file. Plugins return `None`.
     fn file_id(&self) -> io::Result<Option<(u64, u64)>> {
         Ok(None)
+    }
+    /// Pin the expected Cubestor volume header and minimum byte length so a
+    /// reopen after a detected filesystem remount verifies volume identity.
+    fn pin_header_identity(&self, _info: &CubestorInfo, _min_len: u64) {}
+    /// Monotonically increasing mount generation for this volume. Bumps when
+    /// the volume reopens across a detected remount so callers can invalidate
+    /// cached shared metadata.
+    fn mount_generation(&self) -> u64 {
+        0
     }
     /// Grow or shrink the volume. Bytes added at the end read as zeros.
     fn set_size(&self, size_bytes: u64) -> io::Result<()> {
@@ -155,34 +487,41 @@ pub fn blocks_in_file(len: u64, data_begin: u64, block_size: u32) -> Result<u32>
     u32::try_from(blocks).map_err(|_| Error::eio("shared file is too large"))
 }
 
-/// How long a stale descriptor may wait for the FUSE mount to accept a new
-/// open. NBD's default kernel timeout and the NVMe default I/O timeout are
-/// also 30s, so an outage that lasts this long can still be aborted by the
-/// guest. Raise `attach --timeout` above this budget when that matters.
-const REOPEN_BUDGET: Duration = Duration::from_secs(30);
-const REOPEN_BACKOFF: Duration = Duration::from_millis(20);
-const REOPEN_BACKOFF_MAX: Duration = Duration::from_millis(200);
-
-struct FdSlot {
-    fd: Arc<OwnedFd>,
-    epoch: u64,
+enum PreadError {
+    Eof,
+    Io(io::Error),
 }
 
-/// An open shared file that can be replaced when a FUSE daemon restarts.
-///
-/// JuiceFS keeps the mount and starts a new process on the same `/dev/fuse`
-/// connection. Descriptors opened by the old process then fail `pread` with
-/// `EBADF` or `ENOTCONN`, while the path and `(st_dev, st_ino)` stay valid.
-/// The next I/O opens that path and retries. The fast path only clones an
-/// `Arc` under a read lock; it does not `dup` or hold the lock across `pread`.
-struct StableFd {
-    slot: RwLock<FdSlot>,
-    path: PathBuf,
-    reopen_flags: i32,
-    expect_dir: bool,
-    dev: u64,
-    ino: u64,
-    exclusive: AtomicBool,
+fn pread_full_checked(
+    fd: RawFd,
+    mut buf: &mut [u8],
+    mut offset: u64,
+) -> std::result::Result<(), PreadError> {
+    while !buf.is_empty() {
+        // SAFETY: `buf` is a valid mutable byte slice for `buf.len()` bytes; kernel validates `fd`.
+        let rc = unsafe {
+            libc::pread(
+                fd,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+                offset as libc::off_t,
+            )
+        };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(PreadError::Io(err));
+        }
+        if rc == 0 {
+            return Err(PreadError::Eof);
+        }
+        let n = rc as usize;
+        buf = &mut buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
 }
 
 fn is_stale_io(err: &io::Error) -> bool {
@@ -192,16 +531,22 @@ fn is_stale_io(err: &io::Error) -> bool {
     )
 }
 
-fn is_reopen_wait(err: &io::Error) -> bool {
+fn is_transient_io(err: &io::Error) -> bool {
     matches!(
         err.raw_os_error(),
-        Some(libc::ENOTCONN)
+        Some(libc::EBADF)
+            | Some(libc::ENOTCONN)
+            | Some(libc::ESTALE)
             | Some(libc::ENODEV)
             | Some(libc::EIO)
             | Some(libc::EAGAIN)
             | Some(libc::EINTR)
             | Some(libc::ETIMEDOUT)
     )
+}
+
+fn is_dir_open_wait(err: &io::Error) -> bool {
+    is_transient_io(err) || err.raw_os_error() == Some(libc::ENOENT)
 }
 
 fn check_fd_type(st: &libc::stat, expect_dir: bool) -> io::Result<()> {
@@ -217,169 +562,340 @@ fn check_fd_type(st: &libc::stat, expect_dir: bool) -> io::Result<()> {
     Ok(())
 }
 
-impl StableFd {
-    fn open(path: PathBuf, flags: i32, mode: u32, expect_dir: bool) -> io::Result<Self> {
-        let fd = open_path(&path, flags, mode)?;
-        Self::adopt(fd, path, flags, expect_dir)
-    }
+#[derive(Clone)]
+struct DirSlot {
+    fd: Arc<OwnedFd>,
+    epoch: u64,
+    mount_gen: u64,
+    mnt_id: Option<u64>,
+    dev: u64,
+    ino: u64,
+}
 
-    fn adopt(fd: OwnedFd, path: PathBuf, flags: i32, expect_dir: bool) -> io::Result<Self> {
+enum RefreshError {
+    Unmounted,
+    Transient(io::Error),
+    Fatal(io::Error),
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestMountOverride {
+    unmounted: bool,
+    remount_id: Option<(u64, u64)>,
+}
+
+struct SharedMountState {
+    path: PathBuf,
+    fingerprint: MountFingerprint,
+    policy: SharedRetryPolicy,
+    mount_gen: AtomicU64,
+    dir_slot: RwLock<DirSlot>,
+    reopen_lock: Mutex<()>,
+    #[cfg(test)]
+    test_override: Mutex<TestMountOverride>,
+}
+
+impl SharedMountState {
+    fn open(path: PathBuf, policy: SharedRetryPolicy) -> io::Result<Self> {
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        let fd = open_path(&path, flags, 0)?;
         let st = fstat_fd(fd.as_raw_fd())?;
-        check_fd_type(&st, expect_dir)?;
+        check_fd_type(&st, true)?;
+        let fingerprint = MountFingerprint::from_dirfd(fd.as_raw_fd())?;
+        let mnt_id = fingerprint.initial_mnt_id;
         Ok(Self {
-            slot: RwLock::new(FdSlot {
+            path,
+            fingerprint,
+            policy,
+            mount_gen: AtomicU64::new(1),
+            dir_slot: RwLock::new(DirSlot {
                 fd: Arc::new(fd),
                 epoch: 1,
+                mount_gen: 1,
+                mnt_id,
+                dev: st.st_dev as u64,
+                ino: st.st_ino as u64,
             }),
-            path,
-            reopen_flags: flags & !(libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC),
-            expect_dir,
-            dev: st.st_dev as u64,
-            ino: st.st_ino as u64,
-            exclusive: AtomicBool::new(false),
+            reopen_lock: Mutex::new(()),
+            #[cfg(test)]
+            test_override: Mutex::new(TestMountOverride::default()),
         })
     }
 
-    fn path(&self) -> &Path {
-        &self.path
+    #[inline]
+    fn current_mount_gen(&self) -> u64 {
+        self.mount_gen.load(Ordering::Acquire)
     }
 
-    fn current(&self) -> (Arc<OwnedFd>, u64) {
-        let slot = read_unpoison(&self.slot);
-        (Arc::clone(&slot.fd), slot.epoch)
+    fn current_dir(&self) -> DirSlot {
+        read_unpoison(&self.dir_slot).clone()
     }
 
-    fn with_fd<T>(&self, mut op: impl FnMut(RawFd) -> io::Result<T>) -> io::Result<T> {
-        let deadline = Instant::now() + REOPEN_BUDGET;
-        let mut backoff = REOPEN_BACKOFF;
-        let mut last;
-        let mut spins = 0u32;
-        loop {
-            let (fd, epoch) = self.current();
-            match op(fd.as_raw_fd()) {
-                Ok(value) => return Ok(value),
-                Err(err) if is_stale_io(&err) => last = err,
-                Err(err) => return Err(err),
+    fn classify_opened_dir(
+        &self,
+        fd: RawFd,
+        prev_mnt_id: Option<u64>,
+        prev_dev: u64,
+    ) -> io::Result<MountHealth> {
+        #[cfg(test)]
+        {
+            let ov = lock_unpoison(&self.test_override);
+            if ov.unmounted {
+                return Ok(MountHealth::Unmounted);
             }
-            if Instant::now() >= deadline {
-                return Err(last);
-            }
-            match self.reopen(epoch) {
-                Ok(()) => {
-                    spins += 1;
-                    if spins > 1 {
-                        thread::sleep(backoff);
-                        backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
+            if let Some((fake_mnt_id, fake_dev)) = ov.remount_id {
+                let remounted = prev_mnt_id != Some(fake_mnt_id) || prev_dev != fake_dev;
+                return Ok(if remounted {
+                    MountHealth::Remounted {
+                        mnt_id: Some(fake_mnt_id),
+                        dev: fake_dev,
                     }
-                }
-                Err(err) if is_reopen_wait(&err) => {
-                    last = err;
-                    if Instant::now() >= deadline {
-                        return Err(last);
+                } else {
+                    MountHealth::SameMount {
+                        mnt_id: Some(fake_mnt_id),
+                        dev: fake_dev,
                     }
-                    thread::sleep(backoff);
-                    backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
-                }
-                Err(err) => return Err(err),
+                });
             }
         }
+        self.fingerprint.classify_dirfd(fd, prev_mnt_id, prev_dev)
     }
 
-    /// Open `path` again. `seen` is the epoch observed by the failed I/O, so a
-    /// thread that already replaced the descriptor is not opened a second time.
-    fn reopen(&self, seen: u64) -> io::Result<()> {
-        let opened = open_path(&self.path, self.reopen_flags, 0)?;
-        let st = fstat_fd(opened.as_raw_fd())?;
-        check_fd_type(&st, self.expect_dir)?;
-        if st.st_dev as u64 != self.dev || st.st_ino as u64 != self.ino {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                "shared path identity changed",
-            ));
+    /// Re-open `self.path` by path (never via the cached `dirfd`, which stays
+    /// pinned to a detached mount after `umount -l`), verify mount health, and
+    /// update `dir_slot` on recovery or remount.
+    fn refresh_dir(
+        &self,
+        seen_epoch: u64,
+        force_probe: bool,
+    ) -> std::result::Result<DirSlot, RefreshError> {
+        let _reopen_guard = lock_unpoison(&self.reopen_lock);
+        let cur = read_unpoison(&self.dir_slot).clone();
+        if !force_probe && cur.epoch != seen_epoch {
+            return Ok(cur);
         }
-        let mut slot = write_unpoison(&self.slot);
-        if slot.epoch != seen {
-            return Ok(());
-        }
-        if self.exclusive.load(Ordering::Acquire) {
-            let old = slot.fd.as_raw_fd();
-            // flock is per open file description and does not follow the new fd.
-            let _ = unsafe { libc::flock(old, libc::LOCK_UN) };
-            if unsafe { libc::flock(opened.as_raw_fd(), libc::LOCK_EX) } != 0 {
-                let err = io::Error::last_os_error();
-                let _ = unsafe { libc::flock(old, libc::LOCK_EX) };
-                return Err(err);
+
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        let opened = match open_path(&self.path, flags, 0) {
+            Ok(fd) => fd,
+            Err(err) if is_dir_open_wait(&err) => return Err(RefreshError::Transient(err)),
+            Err(err) => return Err(RefreshError::Fatal(err)),
+        };
+        let st = match fstat_fd(opened.as_raw_fd()) {
+            Ok(st) => st,
+            Err(err) if is_transient_io(&err) => return Err(RefreshError::Transient(err)),
+            Err(err) => return Err(RefreshError::Fatal(err)),
+        };
+        let health = match self.classify_opened_dir(opened.as_raw_fd(), cur.mnt_id, cur.dev) {
+            Ok(h) => h,
+            Err(err) if is_transient_io(&err) => return Err(RefreshError::Transient(err)),
+            Err(err) => return Err(RefreshError::Fatal(err)),
+        };
+
+        let (new_mnt_id, new_dev, new_mount_gen) = match health {
+            MountHealth::Unmounted => return Err(RefreshError::Unmounted),
+            MountHealth::SameMount { mnt_id, dev } => {
+                if st.st_ino as u64 != cur.ino {
+                    return Err(RefreshError::Fatal(io::Error::other(
+                        "shared path identity changed",
+                    )));
+                }
+                (mnt_id, dev, cur.mount_gen)
             }
-        }
+            MountHealth::Remounted { mnt_id, dev } => {
+                let next_gen = cur.mount_gen.wrapping_add(1).max(1);
+                observe::warn(format_args!(
+                    "shared directory {} remount detected (mount_gen {} -> {}, dev {} -> {}, mnt_id {:?} -> {:?})",
+                    self.path.display(),
+                    cur.mount_gen,
+                    next_gen,
+                    cur.dev,
+                    dev,
+                    cur.mnt_id,
+                    mnt_id
+                ));
+                (mnt_id, dev, next_gen)
+            }
+        };
+
+        let mut slot = write_unpoison(&self.dir_slot);
         slot.fd = Arc::new(opened);
         slot.epoch = slot.epoch.wrapping_add(1);
-        Ok(())
+        slot.mount_gen = new_mount_gen;
+        slot.mnt_id = new_mnt_id;
+        slot.dev = new_dev;
+        slot.ino = st.st_ino as u64;
+        self.mount_gen.store(new_mount_gen, Ordering::Release);
+        Ok(slot.clone())
     }
 
-    fn lock_exclusive(&self, nonblock: bool) -> io::Result<bool> {
-        let flags = if nonblock {
-            libc::LOCK_EX | libc::LOCK_NB
-        } else {
-            libc::LOCK_EX
+    /// Check whether `self.path` currently resolves to a healthy mount.
+    fn is_mount_currently_healthy(&self) -> bool {
+        let cur = self.current_dir();
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        let Ok(opened) = open_path(&self.path, flags, 0) else {
+            return false;
         };
-        let acquired = self.with_fd(|fd| {
-            if unsafe { libc::flock(fd, flags) } == 0 {
-                return Ok(true);
-            }
-            let err = io::Error::last_os_error();
-            if nonblock && err.raw_os_error() == Some(libc::EAGAIN) {
-                return Ok(false);
-            }
-            Err(err)
-        })?;
-        if acquired {
-            self.exclusive.store(true, Ordering::Release);
-        }
-        Ok(acquired)
+        matches!(
+            self.classify_opened_dir(opened.as_raw_fd(), cur.mnt_id, cur.dev),
+            Ok(MountHealth::SameMount { .. } | MountHealth::Remounted { .. })
+        )
     }
 
-    fn unlock(&self) -> io::Result<()> {
-        self.exclusive.store(false, Ordering::Release);
-        self.with_fd(|fd| {
-            if unsafe { libc::flock(fd, libc::LOCK_UN) } != 0 {
-                return Err(io::Error::last_os_error());
+    fn with_dir_fd<T>(
+        &self,
+        retry_enoent_if_unhealthy: bool,
+        mut op: impl FnMut(RawFd) -> io::Result<T>,
+    ) -> io::Result<(T, DirSlot)> {
+        let deadline = self.policy.timeout.map(|d| Instant::now() + d);
+        let mut backoff = REOPEN_BACKOFF;
+        let mut fast_reopened = false;
+        let mut spins = 0u32;
+
+        loop {
+            let dir = self.current_dir();
+            match op(dir.fd.as_raw_fd()) {
+                Ok(val) => return Ok((val, dir)),
+                Err(err) => {
+                    if self.policy.is_fast_fail() {
+                        if !fast_reopened && is_stale_io(&err) {
+                            fast_reopened = true;
+                            if self.refresh_dir(dir.epoch, false).is_ok() {
+                                continue;
+                            }
+                        }
+                        return Err(err);
+                    }
+
+                    let is_enoent = err.raw_os_error() == Some(libc::ENOENT);
+                    if is_enoent {
+                        if !retry_enoent_if_unhealthy {
+                            return Err(err);
+                        }
+                        // Confirm whether the directory is actually unmounted or remounted.
+                        match self.refresh_dir(dir.epoch, true) {
+                            Ok(refreshed) if refreshed.mount_gen != dir.mount_gen => {
+                                // Remounted right before our openat; retry immediately on new mount.
+                                continue;
+                            }
+                            Ok(_) => {
+                                // Mount is confirmed healthy and unchanged; ENOENT is real.
+                                return Err(err);
+                            }
+                            Err(RefreshError::Unmounted | RefreshError::Transient(_)) => {
+                                self.policy.sleep_or_abort(backoff, deadline)?;
+                                backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
+                                continue;
+                            }
+                            Err(RefreshError::Fatal(fatal)) => return Err(fatal),
+                        }
+                    }
+
+                    if !is_transient_io(&err) {
+                        return Err(err);
+                    }
+
+                    if self.policy.is_stopped() {
+                        return Err(io::Error::from_raw_os_error(libc::EIO));
+                    }
+                    if let Some(limit) = deadline {
+                        if Instant::now() >= limit {
+                            return Err(io::Error::from_raw_os_error(libc::EIO));
+                        }
+                    }
+
+                    match self.refresh_dir(dir.epoch, spins > 0) {
+                        Ok(_) => {
+                            spins += 1;
+                            if spins > 1 {
+                                self.policy.sleep_or_abort(backoff, deadline)?;
+                                backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
+                            }
+                        }
+                        Err(RefreshError::Unmounted | RefreshError::Transient(_)) => {
+                            self.policy.sleep_or_abort(backoff, deadline)?;
+                            backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
+                        }
+                        Err(RefreshError::Fatal(fatal)) => return Err(fatal),
+                    }
+                }
             }
-            Ok(())
-        })
+        }
     }
 
     #[cfg(test)]
-    fn poison(&self) -> io::Result<()> {
-        // `O_PATH` is a live descriptor whose `pread` returns `EBADF`.
+    fn poison_dir(&self) -> io::Result<()> {
         let fd = open_path(&self.path, libc::O_PATH | libc::O_CLOEXEC, 0)?;
-        let mut slot = write_unpoison(&self.slot);
+        let mut slot = write_unpoison(&self.dir_slot);
         slot.fd = Arc::new(fd);
         slot.epoch = slot.epoch.wrapping_add(1);
         Ok(())
     }
+
+    #[cfg(test)]
+    fn set_test_unmounted(&self, unmounted: bool) {
+        lock_unpoison(&self.test_override).unmounted = unmounted;
+    }
+
+    #[cfg(test)]
+    fn set_test_remount(&self, fake_mnt_id: u64, fake_dev: u64) {
+        let mut ov = lock_unpoison(&self.test_override);
+        ov.unmounted = false;
+        ov.remount_id = Some((fake_mnt_id, fake_dev));
+    }
+}
+
+#[derive(Clone)]
+struct VolumeHeaderIdentity {
+    info: CubestorInfo,
+    min_len: u64,
+}
+
+struct VolSlot {
+    fd: Arc<OwnedFd>,
+    epoch: u64,
+    mount_gen: u64,
+    dev: u64,
+    ino: u64,
 }
 
 /// In-process shared directory. This is the production path for a POSIX
 /// directory, including one backed by JuiceFS.
 pub struct DirectoryShared {
-    dir: StableFd,
+    mount: Arc<SharedMountState>,
 }
 
 /// One file in a [`DirectoryShared`] directory.
 pub struct DirectoryVolume {
-    io: StableFd,
+    mount: Arc<SharedMountState>,
+    name: String,
+    reopen_flags: i32,
+    slot: RwLock<VolSlot>,
+    mount_gen: AtomicU64,
+    exclusive: AtomicBool,
+    identity: RwLock<Option<VolumeHeaderIdentity>>,
 }
 
 impl DirectoryShared {
+    /// Open `dir` with the fast-fail retry policy (used by `cubestorcli` and
+    /// `reclaim`).
     pub fn open(dir: &Path) -> Result<Self> {
-        let dir = StableFd::open(
-            dir.to_path_buf(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            0,
-            true,
-        )
-        .map_err(|e| Error::from_io(&format!("open {}", dir.display()), e))?;
-        Ok(Self { dir })
+        Self::open_with_policy(dir, SharedRetryPolicy::fast_fail())
+    }
+
+    /// Open `dir` with an explicit retry policy (e.g. daemon infinite wait or
+    /// bounded timeout with shutdown cancellation).
+    pub fn open_with_policy(dir: &Path, policy: SharedRetryPolicy) -> Result<Self> {
+        let mount = SharedMountState::open(dir.to_path_buf(), policy)
+            .map_err(|e| Error::from_io(&format!("open {}", dir.display()), e))?;
+        Ok(Self {
+            mount: Arc::new(mount),
+        })
+    }
+
+    pub fn mount_fingerprint(&self) -> &MountFingerprint {
+        &self.mount.fingerprint
     }
 
     /// Open `name` inside this directory. `flags` are passed to `openat`.
@@ -387,12 +903,27 @@ impl DirectoryShared {
         if !valid_storage_name(name) {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
-        let path = self.dir.path().join(name);
-        let fd = self
-            .dir
-            .with_fd(|dirfd| openat_fd(dirfd, name, flags, mode))?;
+        let is_create = (flags & libc::O_CREAT) != 0;
+        let (fd, dir_snap) = self
+            .mount
+            .with_dir_fd(!is_create, |dirfd| openat_fd(dirfd, name, flags, mode))?;
+        let st = fstat_fd(fd.as_raw_fd())?;
+        check_fd_type(&st, false)?;
+        let reopen_flags = flags & !(libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC);
         Ok(DirectoryVolume {
-            io: StableFd::adopt(fd, path, flags, false)?,
+            mount: Arc::clone(&self.mount),
+            name: name.to_string(),
+            reopen_flags,
+            slot: RwLock::new(VolSlot {
+                fd: Arc::new(fd),
+                epoch: 1,
+                mount_gen: dir_snap.mount_gen,
+                dev: st.st_dev as u64,
+                ino: st.st_ino as u64,
+            }),
+            mount_gen: AtomicU64::new(dir_snap.mount_gen),
+            exclusive: AtomicBool::new(false),
+            identity: RwLock::new(None),
         })
     }
 }
@@ -408,8 +939,8 @@ impl SharedStore for DirectoryShared {
         }
         // Pin the directory for both names. A failed RPC to a mounted
         // filesystem may have committed; do not replay a namespace change.
-        let (fd, _) = self.dir.current();
-        renameat_noreplace(fd.as_raw_fd(), Path::new(src), Path::new(dst))
+        let dir = self.mount.current_dir();
+        renameat_noreplace(dir.fd.as_raw_fd(), Path::new(src), Path::new(dst))
             .map_err(|e| Error::from_io(&format!("rename shared {src} to {dst}"), e))
     }
 
@@ -444,9 +975,9 @@ impl SharedStore for DirectoryShared {
         let mut names = Vec::new();
         // Opening "." via `openat` creates an independent directory fd with its
         // own cursor so repeated or concurrent listings do not interfere.
-        let owned = self
-            .dir
-            .with_fd(|dirfd| {
+        let (owned, _) = self
+            .mount
+            .with_dir_fd(false, |dirfd| {
                 openat_fd(
                     dirfd,
                     ".",
@@ -519,7 +1050,7 @@ impl SharedStore for DirectoryShared {
         let c_name = CString::new(name).map_err(|_| Error::einval("volume name contains NUL"))?;
         // SAFETY: `libc::stat` is a plain C struct initialized by `fstatat` below.
         let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
-        let stat_result = self.dir.with_fd(|dirfd| {
+        let stat_result = self.mount.with_dir_fd(false, |dirfd| {
             // SAFETY: `dirfd` is a live directory fd and `c_name` is NUL-terminated.
             let rc = unsafe {
                 libc::fstatat(dirfd, c_name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW)
@@ -541,7 +1072,7 @@ impl SharedStore for DirectoryShared {
                 "shared {name} is not a regular file"
             )));
         }
-        let unlink_result = self.dir.with_fd(|dirfd| {
+        let unlink_result = self.mount.with_dir_fd(false, |dirfd| {
             // SAFETY: `dirfd` is a live directory fd and `c_name` is NUL-terminated.
             if unsafe { libc::unlinkat(dirfd, c_name.as_ptr(), 0) } != 0 {
                 Err(io::Error::last_os_error())
@@ -559,8 +1090,8 @@ impl SharedStore for DirectoryShared {
     }
 
     fn sync_namespace(&self) -> Result<()> {
-        self.dir
-            .with_fd(|dirfd| loop {
+        self.mount
+            .with_dir_fd(false, |dirfd| loop {
                 // SAFETY: `dirfd` is a live open directory descriptor.
                 if unsafe { libc::fsync(dirfd) } == 0 {
                     return Ok(());
@@ -571,20 +1102,33 @@ impl SharedStore for DirectoryShared {
                 }
                 return Err(error);
             })
+            .map(|_| ())
             .map_err(|e| Error::from_io("fsync shared directory", e))
     }
 }
 
+enum VolumeReopenResult {
+    Reopened,
+    WaitUnhealthy,
+    WaitTransient(io::Error),
+    HealthyMissing,
+    Fatal(io::Error),
+}
+
 impl DirectoryVolume {
+    fn current(&self) -> (Arc<OwnedFd>, u64, u64) {
+        let slot = read_unpoison(&self.slot);
+        (Arc::clone(&slot.fd), slot.epoch, slot.mount_gen)
+    }
+
     pub fn as_raw_fd(&self) -> RawFd {
-        self.io.current().0.as_raw_fd()
+        self.current().0.as_raw_fd()
     }
 
     pub fn into_fd(self) -> OwnedFd {
-        let path = self.io.path.clone();
-        let flags = self.io.reopen_flags;
+        let path = self.mount.path.join(&self.name);
+        let flags = self.reopen_flags;
         let slot = self
-            .io
             .slot
             .into_inner()
             .unwrap_or_else(|err| err.into_inner());
@@ -603,34 +1147,316 @@ impl DirectoryVolume {
             }
         }
     }
+
+    fn verify_remount_header(
+        &self,
+        fd: RawFd,
+        st: &libc::stat,
+    ) -> std::result::Result<(), VolumeReopenResult> {
+        let expected = read_unpoison(&self.identity).clone();
+        let Some(expected) = expected else {
+            return Ok(());
+        };
+        if (st.st_size as u64) < expected.min_len {
+            return Err(VolumeReopenResult::Fatal(io::Error::other(
+                "shared path identity changed",
+            )));
+        }
+        let reopened = match read_header(fd) {
+            Ok(info) => info,
+            Err(err) => {
+                let io_err = io::Error::from_raw_os_error(err.errno);
+                if matches!(err.code, Some(crate::ErrorCode::VolumeCorrupt)) {
+                    return Err(VolumeReopenResult::Fatal(io::Error::other(
+                        "shared path identity changed",
+                    )));
+                }
+                if is_transient_io(&io_err) {
+                    return Err(VolumeReopenResult::WaitTransient(io_err));
+                }
+                return Err(VolumeReopenResult::Fatal(io::Error::other(
+                    "shared path identity changed",
+                )));
+            }
+        };
+        if overlay_pair_mismatch(&expected.info, &reopened).is_some()
+            || reopened.name != expected.info.name
+            || reopened.uuid != expected.info.uuid
+        {
+            return Err(VolumeReopenResult::Fatal(io::Error::other(
+                "shared path identity changed",
+            )));
+        }
+        Ok(())
+    }
+
+    fn try_reopen(&self, seen_epoch: u64, force_dir_probe: bool) -> VolumeReopenResult {
+        let cur_dir = self.mount.current_dir();
+        let dir_snap = match self.mount.refresh_dir(cur_dir.epoch, force_dir_probe) {
+            Ok(snap) => snap,
+            Err(RefreshError::Unmounted) => return VolumeReopenResult::WaitUnhealthy,
+            Err(RefreshError::Transient(err)) => return VolumeReopenResult::WaitTransient(err),
+            Err(RefreshError::Fatal(err)) => return VolumeReopenResult::Fatal(err),
+        };
+
+        let opened = match openat_fd(dir_snap.fd.as_raw_fd(), &self.name, self.reopen_flags, 0) {
+            Ok(fd) => fd,
+            Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {
+                // Re-verify mount health immediately after ENOENT to avoid
+                // mistaking a mid-unmount empty directory for volume deletion.
+                if !self.mount.is_mount_currently_healthy() {
+                    return VolumeReopenResult::WaitUnhealthy;
+                }
+                return VolumeReopenResult::HealthyMissing;
+            }
+            Err(err) if is_transient_io(&err) => return VolumeReopenResult::WaitTransient(err),
+            Err(err) => return VolumeReopenResult::Fatal(err),
+        };
+
+        let st = match fstat_fd(opened.as_raw_fd()) {
+            Ok(st) => st,
+            Err(err) if is_transient_io(&err) => return VolumeReopenResult::WaitTransient(err),
+            Err(err) => return VolumeReopenResult::Fatal(err),
+        };
+        if let Err(err) = check_fd_type(&st, false) {
+            return VolumeReopenResult::Fatal(err);
+        }
+
+        let (expected_dev, expected_ino, prev_mount_gen) = {
+            let slot = read_unpoison(&self.slot);
+            (slot.dev, slot.ino, slot.mount_gen)
+        };
+        let remounted = dir_snap.mount_gen != prev_mount_gen;
+        if remounted {
+            if st.st_ino as u64 != expected_ino {
+                return VolumeReopenResult::Fatal(io::Error::other("shared path identity changed"));
+            }
+            if let Err(res) = self.verify_remount_header(opened.as_raw_fd(), &st) {
+                return res;
+            }
+        } else if st.st_dev as u64 != expected_dev || st.st_ino as u64 != expected_ino {
+            return VolumeReopenResult::Fatal(io::Error::other("shared path identity changed"));
+        }
+
+        let mut slot = write_unpoison(&self.slot);
+        if slot.epoch != seen_epoch {
+            return VolumeReopenResult::Reopened;
+        }
+        if self.exclusive.load(Ordering::Acquire) {
+            let old = slot.fd.as_raw_fd();
+            // flock is per open file description and does not follow the new fd.
+            let _ = unsafe { libc::flock(old, libc::LOCK_UN) };
+            if unsafe { libc::flock(opened.as_raw_fd(), libc::LOCK_EX) } != 0 {
+                let err = io::Error::last_os_error();
+                let _ = unsafe { libc::flock(old, libc::LOCK_EX) };
+                if is_transient_io(&err) {
+                    return VolumeReopenResult::WaitTransient(err);
+                }
+                return VolumeReopenResult::Fatal(err);
+            }
+        }
+        slot.fd = Arc::new(opened);
+        slot.epoch = slot.epoch.wrapping_add(1);
+        slot.mount_gen = dir_snap.mount_gen;
+        slot.dev = st.st_dev as u64;
+        self.mount_gen.store(dir_snap.mount_gen, Ordering::Release);
+        VolumeReopenResult::Reopened
+    }
+
+    fn with_vol_fd<T>(&self, mut op: impl FnMut(RawFd) -> io::Result<T>) -> io::Result<T> {
+        let policy = &self.mount.policy;
+        let deadline = policy.timeout.map(|d| Instant::now() + d);
+        let mut backoff = REOPEN_BACKOFF;
+        let mut fast_reopened = false;
+        let mut spins = 0u32;
+        let mut healthy_enoent = 0u32;
+
+        loop {
+            let (fd, epoch, vol_mount_gen) = self.current();
+            // If another volume or directory operation already detected a
+            // remount, switch this descriptor proactively before issuing I/O.
+            if vol_mount_gen != self.mount.current_mount_gen() && !policy.is_fast_fail() {
+                match self.try_reopen(epoch, false) {
+                    VolumeReopenResult::Reopened => continue,
+                    VolumeReopenResult::WaitUnhealthy | VolumeReopenResult::WaitTransient(_) => {
+                        policy.sleep_or_abort(backoff, deadline)?;
+                        backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
+                        continue;
+                    }
+                    VolumeReopenResult::HealthyMissing => {
+                        healthy_enoent += 1;
+                        if healthy_enoent >= HEALTHY_ENOENT_CONFIRMATIONS {
+                            return Err(io::Error::from_raw_os_error(libc::EIO));
+                        }
+                        policy.sleep_or_abort(backoff, deadline)?;
+                        backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
+                        continue;
+                    }
+                    VolumeReopenResult::Fatal(err) => return Err(err),
+                }
+            }
+
+            match op(fd.as_raw_fd()) {
+                Ok(value) => return Ok(value),
+                Err(err) => {
+                    if policy.is_fast_fail() {
+                        if !fast_reopened && is_stale_io(&err) {
+                            fast_reopened = true;
+                            match self.try_reopen(epoch, true) {
+                                VolumeReopenResult::Reopened => continue,
+                                VolumeReopenResult::Fatal(fatal) => return Err(fatal),
+                                VolumeReopenResult::HealthyMissing => {
+                                    return Err(io::Error::from_raw_os_error(libc::ENOENT));
+                                }
+                                VolumeReopenResult::WaitTransient(reopen_err) => {
+                                    return Err(reopen_err);
+                                }
+                                VolumeReopenResult::WaitUnhealthy => return Err(err),
+                            }
+                        }
+                        return Err(err);
+                    }
+
+                    if !is_transient_io(&err) {
+                        return Err(err);
+                    }
+                    if policy.is_stopped() {
+                        return Err(io::Error::from_raw_os_error(libc::EIO));
+                    }
+                    if let Some(limit) = deadline {
+                        if Instant::now() >= limit {
+                            return Err(io::Error::from_raw_os_error(libc::EIO));
+                        }
+                    }
+
+                    match self.try_reopen(epoch, true) {
+                        VolumeReopenResult::Reopened => {
+                            healthy_enoent = 0;
+                            spins += 1;
+                            if spins > 1 {
+                                policy.sleep_or_abort(backoff, deadline)?;
+                                backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
+                            }
+                        }
+                        VolumeReopenResult::WaitUnhealthy
+                        | VolumeReopenResult::WaitTransient(_) => {
+                            healthy_enoent = 0;
+                            policy.sleep_or_abort(backoff, deadline)?;
+                            backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
+                        }
+                        VolumeReopenResult::HealthyMissing => {
+                            healthy_enoent += 1;
+                            if healthy_enoent >= HEALTHY_ENOENT_CONFIRMATIONS {
+                                return Err(io::Error::from_raw_os_error(libc::EIO));
+                            }
+                            policy.sleep_or_abort(backoff, deadline)?;
+                            backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
+                        }
+                        VolumeReopenResult::Fatal(fatal) => return Err(fatal),
+                    }
+                }
+            }
+        }
+    }
+
+    fn lock_exclusive_inner(&self, nonblock: bool) -> io::Result<bool> {
+        let flags = if nonblock {
+            libc::LOCK_EX | libc::LOCK_NB
+        } else {
+            libc::LOCK_EX
+        };
+        let acquired = self.with_vol_fd(|fd| {
+            if unsafe { libc::flock(fd, flags) } == 0 {
+                return Ok(true);
+            }
+            let err = io::Error::last_os_error();
+            if nonblock && err.raw_os_error() == Some(libc::EAGAIN) {
+                return Ok(false);
+            }
+            Err(err)
+        })?;
+        if acquired {
+            self.exclusive.store(true, Ordering::Release);
+        }
+        Ok(acquired)
+    }
+
+    fn unlock_inner(&self) -> io::Result<()> {
+        self.exclusive.store(false, Ordering::Release);
+        self.with_vol_fd(|fd| {
+            if unsafe { libc::flock(fd, libc::LOCK_UN) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })
+    }
+
+    #[cfg(test)]
+    fn poison(&self) -> io::Result<()> {
+        // `O_PATH` is a live descriptor whose `pread` returns `EBADF`.
+        let path = self.mount.path.join(&self.name);
+        let fd = open_path(&path, libc::O_PATH | libc::O_CLOEXEC, 0)?;
+        let mut slot = write_unpoison(&self.slot);
+        slot.fd = Arc::new(fd);
+        slot.epoch = slot.epoch.wrapping_add(1);
+        Ok(())
+    }
 }
 
 impl SharedVolume for DirectoryVolume {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        self.io.with_fd(|fd| pread_full(fd, buf, offset))
+        let mut hit_eof = false;
+        let res = self.with_vol_fd(|fd| match pread_full_checked(fd, buf, offset) {
+            Ok(()) => Ok(()),
+            Err(PreadError::Eof) => {
+                hit_eof = true;
+                // Stop retrying immediately via a sentinel non-retryable error,
+                // then translate back to `EIO` below to match `pread_full`.
+                Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF reading shared volume",
+                ))
+            }
+            Err(PreadError::Io(err)) => Err(err),
+        });
+        if hit_eof {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        res
     }
 
     fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
-        self.io.with_fd(|fd| pwrite_full(fd, buf, offset))
+        self.with_vol_fd(|fd| pwrite_full(fd, buf, offset))
     }
 
     fn get_size(&self) -> io::Result<u64> {
-        self.io.with_fd(|fd| Ok(fstat_fd(fd)?.st_size as u64))
+        self.with_vol_fd(|fd| Ok(fstat_fd(fd)?.st_size as u64))
     }
 
     fn sync_data(&self) -> io::Result<()> {
-        self.io.with_fd(fdatasync_fd)
+        self.with_vol_fd(fdatasync_fd)
     }
 
     fn file_id(&self) -> io::Result<Option<(u64, u64)>> {
-        self.io.with_fd(|fd| {
+        self.with_vol_fd(|fd| {
             let stat = fstat_fd(fd)?;
             Ok(Some((stat.st_dev as u64, stat.st_ino as u64)))
         })
     }
 
+    fn pin_header_identity(&self, info: &CubestorInfo, min_len: u64) {
+        *write_unpoison(&self.identity) = Some(VolumeHeaderIdentity {
+            info: info.clone(),
+            min_len,
+        });
+    }
+
+    fn mount_generation(&self) -> u64 {
+        self.mount_gen.load(Ordering::Acquire)
+    }
+
     fn set_size(&self, size_bytes: u64) -> io::Result<()> {
-        self.io.with_fd(|fd| {
+        self.with_vol_fd(|fd| {
             // SAFETY: `fd` is a live open regular file descriptor for this call.
             if unsafe { libc::ftruncate(fd, size_bytes as libc::off_t) } != 0 {
                 return Err(io::Error::last_os_error());
@@ -640,21 +1466,22 @@ impl SharedVolume for DirectoryVolume {
     }
 
     fn lock_exclusive(&self, nonblock: bool) -> io::Result<bool> {
-        self.io.lock_exclusive(nonblock)
+        self.lock_exclusive_inner(nonblock)
     }
 
     fn unlock(&self) -> io::Result<()> {
-        self.io.unlock()
+        self.unlock_inner()
     }
 
     fn zero_range(&self, offset: u64, len: u64) -> io::Result<()> {
-        self.io.with_fd(|fd| punch_hole_or_zero(fd, offset, len))
+        self.with_vol_fd(|fd| punch_hole_or_zero(fd, offset, len))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::overlay::format::{volume_image_len, CUBESTOR_G_F_FULL};
 
     #[test]
     fn plugin_local_header_error_preserves_errno() {
@@ -687,15 +1514,7 @@ mod tests {
 
     #[test]
     fn directory_shared_list_volumes_is_repeatable() {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "cubestor-shared-list-{}-{stamp}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_dir("shared-list");
         std::fs::write(dir.join("vol-a"), b"a").unwrap();
         std::fs::write(dir.join("vol-b"), b"b").unwrap();
 
@@ -718,6 +1537,54 @@ mod tests {
         dir
     }
 
+    fn write_cubestor_shared_file(
+        path: &Path,
+        name: &str,
+        virtual_size: u64,
+    ) -> (CubestorInfo, u64) {
+        let mut info = CubestorInfo::new_empty(virtual_size, name, "").unwrap();
+        info.global_flags |= CUBESTOR_G_F_FULL;
+        let required = volume_image_len(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            info.chunk_count,
+        );
+        let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+        info.store(&mut raw);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        file.set_len(required).unwrap();
+        pwrite_full(file.as_raw_fd(), &raw, 0).unwrap();
+        let on_disk = read_header(file.as_raw_fd()).unwrap();
+        (on_disk, required)
+    }
+
+    #[test]
+    fn parse_mountinfo_and_fdinfo_helpers() {
+        let fdinfo = "pos:\t0\nflags:\t02100000\nmnt_id:\t2353\nino:\t1\n";
+        assert_eq!(parse_fdinfo_mnt_id(fdinfo), Some(2353));
+
+        let mountinfo = "\
+880 30 259:1 / /data rw,relatime shared:399 - xfs /dev/nvme0n1 rw\n\
+2353 880 0:306 / /data/cubelet/storage/cubestor/share rw,nosuid,nodev shared:632 - fuse.juicefs JuiceFS:cubestor rw\n";
+        assert_eq!(
+            parse_mountinfo_fstype(mountinfo, 2353).as_deref(),
+            Some("fuse.juicefs")
+        );
+        assert_eq!(
+            parse_mountinfo_fstype(mountinfo, 880).as_deref(),
+            Some("xfs")
+        );
+        assert_eq!(parse_mountinfo_fstype(mountinfo, 9999), None);
+    }
+
     #[test]
     fn stale_shared_read_reopens_and_keeps_bytes() {
         let dir = temp_dir("reopen");
@@ -727,7 +1594,7 @@ mod tests {
         let volume = store
             .open_file("vol", libc::O_RDWR | libc::O_CLOEXEC, 0)
             .unwrap();
-        volume.io.poison().unwrap();
+        volume.poison().unwrap();
         let mut buf = [0u8; 12];
         volume_read(&volume, 0, &mut buf).unwrap();
         assert_eq!(&buf, b"hello-shared");
@@ -745,7 +1612,7 @@ mod tests {
             .unwrap();
         std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, b"replaced-bytes").unwrap();
-        volume.io.poison().unwrap();
+        volume.poison().unwrap();
         let mut buf = [0u8; 15];
         let err = volume.read_at(0, &mut buf).unwrap_err();
         assert!(
@@ -780,7 +1647,7 @@ mod tests {
         let dir = temp_dir("dirstale");
         std::fs::write(dir.join("vol"), b"dir-ok").unwrap();
         let store = DirectoryShared::open(&dir).unwrap();
-        store.dir.poison().unwrap();
+        store.mount.poison_dir().unwrap();
         store.sync_namespace().unwrap();
         let volume = store
             .open_file("vol", libc::O_RDONLY | libc::O_CLOEXEC, 0)
@@ -801,7 +1668,7 @@ mod tests {
             .open_file("vol", libc::O_RDWR | libc::O_CLOEXEC, 0)
             .unwrap();
         assert!(volume.lock_exclusive(true).unwrap());
-        volume.io.poison().unwrap();
+        volume.poison().unwrap();
         volume.write_at(0, b"ABCDEFGH").unwrap();
         let other = open_path(&path, libc::O_RDWR | libc::O_CLOEXEC, 0).unwrap();
         let rc = unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -834,10 +1701,189 @@ mod tests {
                 }
             }));
         }
-        volume.io.poison().unwrap();
+        volume.poison().unwrap();
         for thread in threads {
             thread.join().unwrap();
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_waits_for_remount_and_verifies_header_identity() {
+        let dir = temp_dir("daemon-remount");
+        let path = dir.join("vol");
+        let (info, required) = write_cubestor_shared_file(&path, "vol", 4096);
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let store =
+            DirectoryShared::open_with_policy(&dir, SharedRetryPolicy::daemon(None, shutdown))
+                .unwrap();
+        let volume = Arc::new(
+            store
+                .open_file("vol", libc::O_RDONLY | libc::O_CLOEXEC, 0)
+                .unwrap(),
+        );
+        volume.pin_header_identity(&info, required);
+        assert_eq!(volume.mount_generation(), 1);
+
+        // Simulate unmount transition window + poisoned old fd.
+        store.mount.set_test_unmounted(true);
+        volume.poison().unwrap();
+
+        let mount_ref = Arc::clone(&store.mount);
+        let remounter = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            mount_ref.set_test_remount(999_001, 777_001);
+        });
+
+        let mut hdr = [0u8; 8];
+        volume
+            .read_at(
+                crate::backend::overlay::format::CUBESTOR_OFF_MAGIC as u64,
+                &mut hdr,
+            )
+            .unwrap();
+        remounter.join().unwrap();
+        assert_eq!(&hdr, crate::backend::overlay::format::CUBESTOR_MAGIC);
+        assert_eq!(volume.mount_generation(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_remount_rejects_mismatched_header() {
+        let dir = temp_dir("daemon-remount-mismatch");
+        let path = dir.join("vol");
+        let (info, required) = write_cubestor_shared_file(&path, "vol", 4096);
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let store = DirectoryShared::open_with_policy(
+            &dir,
+            SharedRetryPolicy::daemon(Some(Duration::from_secs(2)), shutdown),
+        )
+        .unwrap();
+        let volume = store
+            .open_file("vol", libc::O_RDONLY | libc::O_CLOEXEC, 0)
+            .unwrap();
+        volume.pin_header_identity(&info, required);
+
+        // Corrupt the global header geometry in-place (keeping same inode) and simulate remount.
+        let mut wrong = CubestorInfo::new_empty(8192, "vol", "").unwrap();
+        wrong.global_flags |= CUBESTOR_G_F_FULL;
+        let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+        wrong.store(&mut raw);
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        pwrite_full(f.as_raw_fd(), &raw, 0).unwrap();
+
+        store.mount.set_test_remount(999_002, 777_002);
+        volume.poison().unwrap();
+
+        let started = Instant::now();
+        let err = volume.read_at(0, &mut [0u8; 8]).unwrap_err();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(
+            err.to_string().contains("identity"),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_timeout_returns_eio_when_unmounted() {
+        let dir = temp_dir("daemon-timeout");
+        std::fs::write(dir.join("vol"), b"payload").unwrap();
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let store = DirectoryShared::open_with_policy(
+            &dir,
+            SharedRetryPolicy::daemon(Some(Duration::from_millis(120)), shutdown),
+        )
+        .unwrap();
+        let volume = store
+            .open_file("vol", libc::O_RDONLY | libc::O_CLOEXEC, 0)
+            .unwrap();
+        store.mount.set_test_unmounted(true);
+        volume.poison().unwrap();
+
+        let started = Instant::now();
+        let err = volume.read_at(0, &mut [0u8; 7]).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_infinite_retry_wakes_immediately_on_shutdown() {
+        let dir = temp_dir("daemon-shutdown");
+        std::fs::write(dir.join("vol"), b"payload").unwrap();
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let store = DirectoryShared::open_with_policy(
+            &dir,
+            SharedRetryPolicy::daemon(None, Arc::clone(&shutdown)),
+        )
+        .unwrap();
+        let volume = Arc::new(
+            store
+                .open_file("vol", libc::O_RDONLY | libc::O_CLOEXEC, 0)
+                .unwrap(),
+        );
+        store.mount.set_test_unmounted(true);
+        volume.poison().unwrap();
+
+        let vol_clone = Arc::clone(&volume);
+        let reader = thread::spawn(move || vol_clone.read_at(0, &mut [0u8; 7]));
+        thread::sleep(Duration::from_millis(60));
+        let stop_started = Instant::now();
+        shutdown.trigger();
+        let err = reader.join().unwrap().unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+        assert!(
+            stop_started.elapsed() < Duration::from_millis(200),
+            "shutdown wakeup took {:?}",
+            stop_started.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_does_not_hang_forever_when_volume_deleted_on_healthy_mount() {
+        let dir = temp_dir("daemon-enoent");
+        let path = dir.join("vol");
+        std::fs::write(&path, b"payload").unwrap();
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let store =
+            DirectoryShared::open_with_policy(&dir, SharedRetryPolicy::daemon(None, shutdown))
+                .unwrap();
+        let volume = store
+            .open_file("vol", libc::O_RDONLY | libc::O_CLOEXEC, 0)
+            .unwrap();
+        volume.poison().unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let started = Instant::now();
+        let err = volume.read_at(0, &mut [0u8; 7]).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "elapsed {:?}",
+            started.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fast_fail_policy_does_not_wait_when_unmounted() {
+        let dir = temp_dir("fast-fail");
+        std::fs::write(dir.join("vol"), b"payload").unwrap();
+        let store = DirectoryShared::open(&dir).unwrap();
+        let volume = store
+            .open_file("vol", libc::O_RDONLY | libc::O_CLOEXEC, 0)
+            .unwrap();
+        store.mount.set_test_unmounted(true);
+        volume.poison().unwrap();
+
+        let started = Instant::now();
+        let err = volume.read_at(0, &mut [0u8; 7]).unwrap_err();
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

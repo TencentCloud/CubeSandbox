@@ -289,6 +289,7 @@ impl UblkServer {
 
     fn shutdown_inner(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
+        self.shared.backend.begin_shutdown();
         if let Some(wake) = self.wake_write.take() {
             let one = 1u8;
             // SAFETY: `wake` is a valid open pipe fd and `&one` points to 1 byte.

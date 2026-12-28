@@ -895,6 +895,7 @@ pub struct Image {
 
     shared_meta_cache: Arc<SharedMetaCache>,
     shared_meta_fill_lock: Mutex<()>,
+    shared_mount_gen: AtomicU64,
     pub shared_block_count: u32,
     pub shared_data_begin: u64,
     pub shared_name: [u8; CUBESTOR_UUID_SIZE],
@@ -2227,6 +2228,18 @@ impl Image {
         }
     }
 
+    #[inline]
+    fn sync_shared_mount_gen(&self, volume: &dyn SharedVolume) {
+        let gen = volume.mount_generation();
+        if self.shared_mount_gen.load(Ordering::Acquire) != gen {
+            let _guard = lock_unpoison(&self.shared_meta_fill_lock);
+            if self.shared_mount_gen.load(Ordering::Acquire) != gen {
+                self.shared_meta_cache.remove_volume(self.vol_id);
+                self.shared_mount_gen.store(gen, Ordering::Release);
+            }
+        }
+    }
+
     fn shared_meta_get_u32(&self, chunk: usize, local: u32, kind: u8) -> io::Result<u32> {
         let Some(volume) = self.shared.as_deref() else {
             return Ok(CUBESTOR_ABSENT);
@@ -2234,6 +2247,7 @@ impl Image {
         if local >= self.chunk_blocks {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
+        self.sync_shared_mount_gen(volume);
         let block = self.block_size as usize;
         let entries_per_page = block / 4;
         let total_pages = (self.chunk_blocks as usize).div_ceil(entries_per_page);
@@ -2255,12 +2269,18 @@ impl Image {
             // Cache disabled (or smaller than one page): read just the target word.
             let mut raw = [0u8; 4];
             volume_read(volume, region_begin + u64::from(local) * 4, &mut raw)?;
+            self.sync_shared_mount_gen(volume);
             let mut word = [0u32; 1];
             Self::decode_shared_meta_words(kind, &raw, &mut word);
             return Ok(word[0]);
         }
 
         let _guard = lock_unpoison(&self.shared_meta_fill_lock);
+        let gen_before = volume.mount_generation();
+        if self.shared_mount_gen.load(Ordering::Acquire) != gen_before {
+            self.shared_meta_cache.remove_volume(self.vol_id);
+            self.shared_mount_gen.store(gen_before, Ordering::Release);
+        }
         if let Some(val) = self.shared_meta_cache.get_word(key, slot) {
             return Ok(val);
         }
@@ -2274,6 +2294,11 @@ impl Image {
         let byte_len = (end_entry - start_entry) * 4;
         let mut raw = vec![0u8; byte_len];
         volume_read(volume, region_begin + (start_entry as u64) * 4, &mut raw)?;
+        let gen_after = volume.mount_generation();
+        if self.shared_mount_gen.load(Ordering::Acquire) != gen_after {
+            self.shared_meta_cache.remove_volume(self.vol_id);
+            self.shared_mount_gen.store(gen_after, Ordering::Release);
+        }
 
         let mut target_val = 0u32;
         for p in first_page..end_page {
@@ -2825,6 +2850,7 @@ impl ExportSession {
                     }
                     img = read_unpoison(&self.img.inner);
                     img.check_reads_allowed()?;
+                    img.sync_shared_mount_gen(volume.as_ref());
                     // A concurrent local write may have changed the next run's mapping.
                     pending = None;
                     if let Some(pages) = shared_pages.as_deref_mut() {
@@ -3645,6 +3671,7 @@ impl CubestorState {
             base_reads: AtomicU32::new(0),
             shared_meta_cache: Arc::clone(&self.shared_meta_cache),
             shared_meta_fill_lock: Mutex::new(()),
+            shared_mount_gen: AtomicU64::new(0),
             shared_block_count: 0,
             shared_data_begin: 0,
             shared_name: [0u8; CUBESTOR_UUID_SIZE],
@@ -3718,6 +3745,8 @@ impl CubestorState {
                 "{name}: shared image layout is past EOF"
             )));
         }
+        shared.pin_header_identity(&sinfo, shared_required);
+        let shared_mount_gen = shared.mount_generation();
         let sblocks = sinfo.block_count;
         let linfo = read_header(local_fd.as_raw_fd())?;
         if let Some(field) = overlay_pair_mismatch(&linfo, &sinfo) {
@@ -3822,6 +3851,7 @@ impl CubestorState {
             base_reads: AtomicU32::new(0),
             shared_meta_cache: Arc::clone(&self.shared_meta_cache),
             shared_meta_fill_lock: Mutex::new(()),
+            shared_mount_gen: AtomicU64::new(shared_mount_gen),
             shared_block_count: sblocks,
             shared_data_begin: sinfo.data_begin,
             shared_name: sinfo.name,
@@ -10667,5 +10697,142 @@ mod tests {
         write_shared_hdr(&orig_hdr);
         let sess = state.open_session("vol", false).unwrap();
         drop(sess);
+    }
+
+    #[test]
+    fn remount_generation_bump_evicts_shared_meta_cache() {
+        struct BumpingVolume {
+            inner: Box<dyn SharedVolume>,
+            gen: Arc<AtomicU64>,
+        }
+        impl SharedVolume for BumpingVolume {
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+                self.inner.read_at(offset, buf)
+            }
+            fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+                self.inner.write_at(offset, buf)
+            }
+            fn get_size(&self) -> io::Result<u64> {
+                self.inner.get_size()
+            }
+            fn sync_data(&self) -> io::Result<()> {
+                self.inner.sync_data()
+            }
+            fn file_id(&self) -> io::Result<Option<(u64, u64)>> {
+                self.inner.file_id()
+            }
+            fn mount_generation(&self) -> u64 {
+                self.gen.load(Ordering::Acquire)
+            }
+        }
+        struct BumpingStore {
+            inner: crate::backend::overlay::shared::DirectoryShared,
+            gen: Arc<AtomicU64>,
+        }
+        impl SharedStore for BumpingStore {
+            fn capabilities(&self) -> crate::backend::overlay::shared::SharedCapabilities {
+                self.inner.capabilities()
+            }
+            fn open_volume(&self, name: &str, writable: bool) -> Result<Box<dyn SharedVolume>> {
+                Ok(Box::new(BumpingVolume {
+                    inner: self.inner.open_volume(name, writable)?,
+                    gen: Arc::clone(&self.gen),
+                }))
+            }
+            fn list_volumes(&self) -> Result<Vec<String>> {
+                self.inner.list_volumes()
+            }
+        }
+
+        let dir = TempDir::new("remount-cache-evict");
+        let local = dir.path().join("local");
+        let shared = dir.path().join("shared");
+        fs::create_dir_all(&local).unwrap();
+        fs::create_dir_all(&shared).unwrap();
+
+        let virtual_size = 8 * 4096;
+        let mut sinfo = CubestorInfo::new_empty(virtual_size, "vol", "").unwrap();
+        sinfo.global_flags |= CUBESTOR_G_F_FULL;
+        let mut sraw = [0u8; CUBESTOR_HEADER_SIZE];
+        sinfo.store(&mut sraw);
+        let shared_len = volume_image_len(
+            sinfo.chunk_meta_offset,
+            sinfo.chunk_meta_bytes,
+            sinfo.chunk_blocks,
+            sinfo.block_size,
+            sinfo.chunk_count,
+        );
+        let sf = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(shared.join("vol"))
+            .unwrap();
+        sf.set_len(shared_len).unwrap();
+        pwrite_full(sf.as_raw_fd(), &sraw, 0).unwrap();
+
+        let mut linfo = CubestorInfo::new_empty(virtual_size, "vol", "").unwrap();
+        linfo.local_header_present = true;
+        let mut lraw = [0u8; CUBESTOR_HEADER_SIZE];
+        linfo.store(&mut lraw);
+        let mut llraw = [0u8; CUBESTOR_HEADER_SIZE];
+        local_header_store(&mut llraw, &linfo);
+        let lf = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(local.join("vol"))
+            .unwrap();
+        lf.set_len(shared_len).unwrap();
+        pwrite_full(lf.as_raw_fd(), &lraw, 0).unwrap();
+        pwrite_full(lf.as_raw_fd(), &llraw, linfo.local_header_begin).unwrap();
+
+        let gen = Arc::new(AtomicU64::new(1));
+        let store = Arc::new(BumpingStore {
+            inner: crate::backend::overlay::shared::DirectoryShared::open(&shared).unwrap(),
+            gen: Arc::clone(&gen),
+        });
+        let local_dirfd = crate::io_util::open_path(
+            &local,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let state = Arc::new(
+            CubestorState::new(
+                local.to_string_lossy().into_owned(),
+                shared.to_string_lossy().into_owned(),
+                false,
+                local_dirfd,
+                store,
+                false,
+                false,
+                0,
+            )
+            .unwrap(),
+        );
+        let sess = state.open_session("vol", false).unwrap();
+        let vol_id = read_unpoison(&sess.img.inner).vol_id;
+        let key = SharedMetaKey {
+            vol_id,
+            kind: META_KIND_SHARED_MAP,
+            chunk: 0,
+            page: 0,
+        };
+        let mut buf = [0u8; 4096];
+        sess.pread(&mut buf, 0).unwrap();
+        assert!(state.shared_meta_cache.has_page(key));
+
+        // Simulate a remount generation bump and verify cached entries are dropped.
+        gen.store(2, Ordering::Release);
+        {
+            let img = read_unpoison(&sess.img.inner);
+            let vol = img.shared.as_deref().unwrap();
+            img.sync_shared_mount_gen(vol);
+        }
+        assert!(!state.shared_meta_cache.has_page(key));
+        assert_eq!(state.shared_meta_cache_used_bytes(), 0);
     }
 }

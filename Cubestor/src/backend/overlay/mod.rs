@@ -24,6 +24,7 @@ mod writebehind;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 pub use format::*;
 pub use store::{
@@ -43,11 +44,13 @@ use crate::plugins::shared_grpc::connect_shared_grpc;
 use crate::plugins::shared_plugin::load_shared_plugin;
 use crate::ratelimit::{RwLimit, StorageRateLimit};
 
-use shared::{DirectoryShared, SharedStore};
+use shared::{DirectoryShared, MountFingerprint, SharedRetryPolicy, SharedStore, ShutdownSignal};
 
 pub struct OverlayBackend {
     state: Arc<CubestorState>,
     reclaim_thread: Mutex<Option<reclaim::ReclaimThread>>,
+    shutdown: Arc<ShutdownSignal>,
+    shared_mount: Option<MountFingerprint>,
 }
 
 impl OverlayBackend {
@@ -157,16 +160,42 @@ impl OverlayBackend {
         shared: RwLimit,
         reclaim: reclaim::ReclaimSettings,
     ) -> Result<Self> {
-        Self::open_with_limits_and_cache_limit(
+        Self::open_with_reclaim_and_options(
             local_dir,
             shared_dir,
             follow_enabled,
             cache_shared,
             cache_shared_max_io_bytes,
+            None,
             volume,
             local,
             shared,
+            reclaim,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_reclaim_and_options(
+        local_dir: &Path,
+        shared_dir: &Path,
+        follow_enabled: bool,
+        cache_shared: bool,
+        cache_shared_max_io_bytes: u64,
+        shared_io_timeout: Option<Duration>,
+        volume: RwLimit,
+        local: RwLimit,
+        shared: RwLimit,
+        reclaim: reclaim::ReclaimSettings,
+    ) -> Result<Self> {
+        Self::open_with_cache_limit_and_shared_timeout(
+            local_dir,
+            shared_dir,
+            follow_enabled,
+            cache_shared,
+            cache_shared_max_io_bytes,
+            shared_io_timeout,
         )?
+        .install_limits(volume, local, shared)?
         .enable_reclaim(reclaim)
     }
 
@@ -195,6 +224,24 @@ impl OverlayBackend {
         cache_shared: bool,
         cache_shared_max_io_bytes: u64,
     ) -> Result<Self> {
+        Self::open_with_cache_limit_and_shared_timeout(
+            local_dir,
+            shared_dir,
+            follow_enabled,
+            cache_shared,
+            cache_shared_max_io_bytes,
+            None,
+        )
+    }
+
+    pub fn open_with_cache_limit_and_shared_timeout(
+        local_dir: &Path,
+        shared_dir: &Path,
+        follow_enabled: bool,
+        cache_shared: bool,
+        cache_shared_max_io_bytes: u64,
+        shared_io_timeout: Option<Duration>,
+    ) -> Result<Self> {
         let local_abs = fs::canonicalize(local_dir).map_err(|e| Error::from_io("local-dir", e))?;
         let shared_abs =
             fs::canonicalize(shared_dir).map_err(|e| Error::from_io("shared-dir", e))?;
@@ -208,7 +255,11 @@ impl OverlayBackend {
                 "local-dir and shared-dir must be directories",
             ));
         }
-        let shared_store = Arc::new(DirectoryShared::open(&shared_abs)?);
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let policy = SharedRetryPolicy::daemon(shared_io_timeout, Arc::clone(&shutdown));
+        let dir_store = DirectoryShared::open_with_policy(&shared_abs, policy)?;
+        let shared_mount = Some(dir_store.mount_fingerprint().clone());
+        let shared_store = Arc::new(dir_store);
         finish_open(
             local_abs,
             shared_abs.to_string_lossy().into_owned(),
@@ -217,6 +268,8 @@ impl OverlayBackend {
             follow_enabled,
             cache_shared,
             cache_shared_max_io_bytes,
+            shutdown,
+            shared_mount,
         )
     }
 
@@ -248,6 +301,8 @@ impl OverlayBackend {
             follow_enabled,
             cache_shared,
             cache_shared_max_io_bytes,
+            Arc::new(ShutdownSignal::new()),
+            None,
         )
     }
 
@@ -274,6 +329,8 @@ impl OverlayBackend {
             follow_enabled,
             cache_shared,
             cache_shared_max_io_bytes,
+            Arc::new(ShutdownSignal::new()),
+            None,
         )
     }
 
@@ -304,7 +361,10 @@ impl OverlayBackend {
         let shared = if self.state.uses_shared_plugin() {
             reclaim::ReclaimTarget::Store(self.state.shared_store_arc())
         } else {
-            reclaim::ReclaimTarget::Directory(PathBuf::from(&self.state.shared_dir))
+            reclaim::ReclaimTarget::Directory {
+                path: PathBuf::from(&self.state.shared_dir),
+                expected_mount: self.shared_mount.clone(),
+            }
         };
         let thread = reclaim::ReclaimThread::start(effective, local_path, shared);
         if let Some(paused) = &thread.cache_fill_paused {
@@ -321,6 +381,7 @@ impl OverlayBackend {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_open(
     local_abs: std::path::PathBuf,
     shared_label: String,
@@ -329,6 +390,8 @@ fn finish_open(
     follow_enabled: bool,
     cache_shared: bool,
     cache_shared_max_io_bytes: u64,
+    shutdown: Arc<ShutdownSignal>,
+    shared_mount: Option<MountFingerprint>,
 ) -> Result<OverlayBackend> {
     let local_dirfd = open_path(
         &local_abs,
@@ -355,6 +418,8 @@ fn finish_open(
     Ok(OverlayBackend {
         state,
         reclaim_thread: Mutex::new(None),
+        shutdown,
+        shared_mount,
     })
 }
 
@@ -380,7 +445,12 @@ impl Backend for OverlayBackend {
         self.state.set_local_flags(export_name, flags)
     }
 
+    fn begin_shutdown(&self) {
+        self.shutdown.trigger();
+    }
+
     fn shutdown(&self) {
+        self.shutdown.trigger();
         if let Some(mut thread) = self
             .reclaim_thread
             .lock()

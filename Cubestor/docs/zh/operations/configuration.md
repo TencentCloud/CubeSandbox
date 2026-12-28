@@ -102,6 +102,8 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | `reclaim-low` | 本地文件系统容量的 10%，最低 1 GiB（小于 4 GiB 时上限为 25%） | 级别 2 的[回收](../design/reclaim.md)低水位。可显式指定正数（MiB），不受默认值上下限限制。 |
 | `reclaim-high` | 实际生效的 low 的两倍 | MiB，必须大于 low |
 | `reclaim-interval` | 60 | 定期回收扫描间隔（秒）。级别 2 在扫描之间每秒检查一次本地剩余空间。 |
+| `reclaim-orphan-grace` | 600 | 守护进程级别 1 回收删除 orphan 前，本地卷必须在健康共享挂载上持续缺席的最短时间（秒，`0` 关闭观察期；不影响级别 2 已同步卷的即时淘汰）。 |
+| `shared-io-timeout` | 0（不限） | `cubestord` 在共享目录 FUSE 重启或重新挂载期间重试共享 I/O 的最大等待时间（秒），超时返回 `EIO`。`0` 表示一直等待直至恢复或守护进程退出。 |
 | `local-read-iops` / `local-read-bandwidth` | 0 | 本进程全部 local 卷合计 |
 | `local-write-iops` / `local-write-bandwidth` | 0 | 同上，写 |
 | `shared-read-iops` / `shared-read-bandwidth` | 0 | 本进程全部 shared 卷合计 |

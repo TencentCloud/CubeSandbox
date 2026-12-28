@@ -32,6 +32,8 @@ If local block allocation or a cache data write fails with `ENOSPC` or `EDQUOT` 
 
 `local-dir/.reclaim.lock` serializes `sync` and `reclaim` so reclaim never deletes a volume while `sync` is publishing it.
 
+Before acquiring `.reclaim.lock` and before treating any `ENOENT` as an orphan, daemon reclaim verifies `shared-dir` against its startup mount fingerprint (filesystem type and mountpoint state). If the shared mount is down or unmounted (exposing an empty underlying directory), reclaim pauses both level 1 and level 2 without blocking `sync` and resets orphan timers. On a healthy mount, daemon level-1 orphan deletion additionally requires continuous absence for `reclaim-orphan-grace` seconds (default `600`, `0` disables); level-2 eviction of synced or reclaimable volumes is never delayed. Manual `cubestorcli reclaim` does not apply the daemon grace window.
+
 Higher `priority` values are evicted later at level 2. `--type temporary|snapshot|checkpoint|template|image` simply sets priority to 0 / 10 / 20 / 30 / 40 at creation time.
 
 ## `RECLAIMABLE` and `READONLY` local policy flags

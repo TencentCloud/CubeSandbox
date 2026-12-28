@@ -94,6 +94,10 @@ pub trait Backend: Send + Sync + 'static {
     fn set_local_flags(&self, _export_name: &str, _flags: u64) -> Result<()> {
         Err(unsupported("set-local-flags"))
     }
+    /// Signal the backend that daemon shutdown has started, before frontend
+    /// worker pools are joined. Backends with blocking retry loops use this to
+    /// wake and abort in-flight waits so `pool.shutdown()` cannot deadlock.
+    fn begin_shutdown(&self) {}
     fn shutdown(&self);
 }
 

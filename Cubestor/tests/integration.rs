@@ -2613,6 +2613,7 @@ fn test_daemon_reclaim_thread_waits_for_lock_and_stops() {
         low_bytes: None,
         high_bytes: None,
         interval_secs: 1,
+        orphan_grace_secs: 0,
     };
     let backend = OverlayBackend::open_with_reclaim(
         &env.local,
@@ -10316,6 +10317,8 @@ fn test_control_set_local_flags_attach_reclaim_and_cli_validation() {
             local_dir: &env.local,
             shared_dir: &env.shared,
             shared_store: None,
+            expected_mount: None,
+            orphan_grace: Duration::ZERO,
             level: 2,
             dry_run: false,
             low_bytes: u64::MAX - 1,
@@ -10667,6 +10670,8 @@ fn test_concurrent_cross_node_attach_reclaimable_control_burst() {
             local_dir: &env.local,
             shared_dir: &env.shared,
             shared_store: None,
+            expected_mount: None,
+            orphan_grace: Duration::ZERO,
             level: 2,
             dry_run: false,
             low_bytes: u64::MAX - 1,

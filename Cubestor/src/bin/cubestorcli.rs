@@ -5548,6 +5548,8 @@ fn cmd_reclaim(args: &[String]) {
         local_dir: Path::new(local_dir),
         shared_dir: Path::new(shared_dir),
         shared_store,
+        expected_mount: None,
+        orphan_grace: std::time::Duration::ZERO,
         level,
         dry_run: level == 0,
         low_bytes: effective.low_bytes,
