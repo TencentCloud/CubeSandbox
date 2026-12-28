@@ -2737,7 +2737,9 @@ components:
           oneOf:
           - type: 'null'
           - $ref: '#/components/schemas/LivenessProbe'
-            description: Runtime health check applied to the sandbox. Times are seconds.
+            description: |-
+              Optional runtime health check applied to the sandbox. Times are seconds.
+              Omitted means no liveness probe.
         mcp:
           type:
           - object
@@ -2786,7 +2788,7 @@ components:
           type:
           - string
           - 'null'
-          description: Never, OnFailure or Always. Omitted means Never.
+          description: Never, OnFailure or Always. Omitted defaults to OnFailure.
         rootfsSize:
           type:
           - string

@@ -669,6 +669,9 @@ Capability markers:
 - `volume_plugin` is available only to CubeSandbox Volume Plugin cases.
 - `restart_policy` is available only to CubeSandbox. The cluster needs a
   template that exposes envd on port 49983 and root sysrq in the guest.
+  Cases that commit a template need a local `cubemastercli` and
+  `CUBE_MASTER_ADDR`/`CUBE_MASTER_PORT` (default `127.0.0.1:8089`); they skip
+  when that control-plane access is unavailable.
   Run with `pytest --run-e2e -m restart_policy`.
 
 ## Cleanup

@@ -514,3 +514,16 @@ scheduler:
 		assert.Equal(t, "spread", profile.Selection.Method)
 	}
 }
+
+func TestPreHandleCubeletConfDefaultRestartPolicy(t *testing.T) {
+	for _, valid := range []string{"", "OnFailure", "never", "RESTART_POLICY_ALWAYS"} {
+		cfg := &Config{CubeletConf: &CubeletConf{DefaultRestartPolicy: valid}}
+		if err := preHandleCubeletConf(cfg); err != nil {
+			t.Fatalf("valid %q rejected: %v", valid, err)
+		}
+	}
+	cfg := &Config{CubeletConf: &CubeletConf{DefaultRestartPolicy: "Sometimes"}}
+	if err := preHandleCubeletConf(cfg); err == nil {
+		t.Fatal("expected invalid default_restart_policy to be rejected")
+	}
+}

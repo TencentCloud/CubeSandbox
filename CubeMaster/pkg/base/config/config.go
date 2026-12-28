@@ -25,6 +25,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	volumeplugin "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/volume/plugin"
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
+	"github.com/tencentcloud/CubeSandbox/pkgs/sandboxrestart"
 	"gopkg.in/yaml.v3"
 	"k8s.io/apimachinery/pkg/api/resource"
 )
@@ -664,7 +665,10 @@ type CubeletConf struct {
 	ExposedPortList       []string             `yaml:"exposed_port_list"`
 	EnableExposedPort     bool                 `yaml:"enable_exposed_port"`
 	// MaxRestartsCap clamps restart_backoff.max_restarts. 0 means no cap.
-	MaxRestartsCap        int32         `yaml:"max_restarts_cap"`
+	MaxRestartsCap int32 `yaml:"max_restarts_cap"`
+	// DefaultRestartPolicy is materialized for creates that omit restartPolicy.
+	// Empty means OnFailure.
+	DefaultRestartPolicy  string        `yaml:"default_restart_policy"`
 	DisableRedisProxyPort bool          `yaml:"disable_redis_proxy_port"`
 	MaxDelayInSecond      int64         `yaml:"max_delay_in_second"`
 	BackoffRetryDelay     time.Duration `yaml:"backoff_retry_delay"`
@@ -1050,6 +1054,11 @@ func preHandleAuthConf(config *Config) error {
 func preHandleCubeletConf(config *Config) error {
 	if config.CubeletConf == nil {
 		config.CubeletConf = &CubeletConf{}
+	}
+	if raw := strings.TrimSpace(config.CubeletConf.DefaultRestartPolicy); raw != "" {
+		if _, ok := sandboxrestart.Normalize(raw); !ok {
+			return fmt.Errorf("cubelet_conf.default_restart_policy: invalid restart policy %q", raw)
+		}
 	}
 	if config.CubeletConf.CreateImageTimeoutInSec == 0 {
 		config.CubeletConf.CreateImageTimeoutInSec = 300

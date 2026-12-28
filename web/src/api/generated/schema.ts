@@ -1079,7 +1079,7 @@ export interface components {
             metadata?: null | components["schemas"]["HashMap"];
             network?: null | components["schemas"]["SandboxNetworkConfig"];
             restartBackoff?: null | components["schemas"]["RestartBackoff"];
-            /** @description Never, OnFailure or Always. Omitted means Never. */
+            /** @description Never, OnFailure or Always. Omitted defaults to OnFailure. */
             restartPolicy?: string | null;
             /**
              * @description Optional writable rootfs target size in Kubernetes quantity syntax (e.g. "2560Mi", "4Gi").

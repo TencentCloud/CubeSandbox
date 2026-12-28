@@ -11,8 +11,9 @@ the count because a pause is not a restart. Host-side scenarios (killing the
 hypervisor, restarting cubelet, CubeMaster down) are not driven from this
 suite.
 
-The template must expose envd on port 49983 so the default liveness probe
-can see a guest crash.
+Restarts are driven by container init (PID 1) exit, OOM, guest panic, and
+VM/shim crashes. No liveness probe is injected by default; cases that exercise
+probe-driven restarts opt in explicitly.
 """
 
 from __future__ import annotations
@@ -47,6 +48,11 @@ from framework.restart_policy import (
     stop_liveness_endpoint,
     wait_for_restart_status,
     write_durable_marker,
+)
+from framework.template_commit import (
+    commit_sandbox_to_template,
+    delete_template,
+    require_template_commit,
 )
 
 pytestmark = [
@@ -127,8 +133,8 @@ _TERMINAL_HOLD_SECONDS = 15
 # number and then hold, so a further attempt queued right after a successful
 # rebuild cannot be mistaken for a sandbox that settled.
 _RESTART_HOLD_SECONDS = 10
-# Past the default probe window (30s initial delay + 3 * 10s period) so the run
-# covers a full detection cycle with the default probe.
+# Long enough to outlast the former implicit probe window (30s + 3 * 10s) and
+# prove a healthy sandbox with no configured probe stays up.
 _HEALTHY_WINDOW_SECONDS = 62
 _KILL_WINDOW_SECONDS = 20
 _MARKER = "cube-e2e-restart-marker"
@@ -297,20 +303,19 @@ def test_restart_policy_visible_in_info(sdk_sandbox, sdk_e2e_config, policy, exp
 
 
 @pytest.mark.p1
-def test_default_restart_policy_is_never(sdk_sandbox):
-    deadline = time.monotonic() + 15
-    while True:
-        status = restart_status(sdk_sandbox.info().raw)
-        if status is not None:
-            assert status.get("restartPolicy") in (None, "", "Never"), (
-                f"sandbox={sdk_sandbox.sandbox_id} status={status!r}"
-            )
-            assert _count(status) == 0, (
-                f"sandbox={sdk_sandbox.sandbox_id} status={status!r}"
-            )
-        if time.monotonic() >= deadline:
-            return
-        time.sleep(2)
+def test_default_restart_policy_is_on_failure(sdk_sandbox, sdk_e2e_config):
+    status = wait_for_restart_status(
+        sdk_sandbox,
+        lambda item: bool(item) and item.get("restartPolicy") == "OnFailure",
+        timeout=min(90, sdk_e2e_config.restart_policy_wait),
+    )
+    assert status is not None, f"sandbox={sdk_sandbox.sandbox_id} has no restartStatus"
+    assert status.get("restartState") == "Running", (
+        f"sandbox={sdk_sandbox.sandbox_id} status={status!r}"
+    )
+    assert _count(status) == 0, (
+        f"sandbox={sdk_sandbox.sandbox_id} status={status!r}"
+    )
 
 
 @pytest.mark.p1
@@ -343,10 +348,7 @@ def test_never_with_liveness_probe_rejected(sdk_backend, sdk_e2e_config):
 @pytest.mark.requires_capability(COMMANDS)
 @pytest.mark.sandbox_create_options(restartPolicy="OnFailure", timeout=600)
 def test_healthy_sandbox_not_restarted(sdk_sandbox, sdk_e2e_config):
-    """A healthy sandbox with the default probe never restarts.
-
-    The window covers the default 30s initial delay plus three 10s failures.
-    """
+    """A healthy sandbox with no configured probe never restarts."""
     deadline = time.monotonic() + _HEALTHY_WINDOW_SECONDS
     while time.monotonic() < deadline:
         status = restart_status(sdk_sandbox.info().raw)
@@ -374,7 +376,6 @@ def test_healthy_sandbox_not_restarted(sdk_sandbox, sdk_e2e_config):
             marks=pytest.mark.sandbox_create_options(
                 restartPolicy="OnFailure",
                 restartBackoff=_FAST_BACKOFF,
-                livenessProbe=_FAST_PROBE,
                 timeout=1800,
             ),
         ),
@@ -383,7 +384,6 @@ def test_healthy_sandbox_not_restarted(sdk_sandbox, sdk_e2e_config):
             marks=pytest.mark.sandbox_create_options(
                 restartPolicy="Always",
                 restartBackoff=_FAST_BACKOFF,
-                livenessProbe=_FAST_PROBE,
                 timeout=1800,
             ),
         ),
@@ -1022,6 +1022,7 @@ def test_delete_during_backoff_does_not_restart(sdk_sandbox, sdk_backend, sdk_e2
             marks=pytest.mark.sandbox_create_options(
                 restartPolicy="OnFailure",
                 restartBackoff=_FAST_BACKOFF,
+                livenessProbe=_FAST_PROBE,
                 timeout=1800,
             ),
         ),
@@ -1030,17 +1031,16 @@ def test_delete_during_backoff_does_not_restart(sdk_sandbox, sdk_backend, sdk_e2
             marks=pytest.mark.sandbox_create_options(
                 restartPolicy="Always",
                 restartBackoff=_FAST_BACKOFF,
+                livenessProbe=_FAST_PROBE,
                 timeout=1800,
             ),
         ),
     ],
 )
 def test_liveness_probe_failure_recovers_in_one_restart(sdk_sandbox, sdk_e2e_config, policy):
-    """Stop envd and let the default probe restart the sandbox.
+    """Stop envd and let an explicitly configured probe restart the sandbox.
 
-    This case intentionally keeps the default liveness probe so it covers the
-    30s initial delay + 3 * 10s detection window. A probe failure has no
-    process exit code, so lastExitCode stays unset.
+    A probe failure has no process exit code, so lastExitCode stays unset.
     """
     sandbox_id = sdk_sandbox.sandbox_id
     wait_until_data_plane_ready(
@@ -1062,3 +1062,184 @@ def test_liveness_probe_failure_recovers_in_one_restart(sdk_sandbox, sdk_e2e_con
         code=None,
     )
     assert _count(status) == 1, f"sandbox={sandbox_id} status={status!r}"
+
+
+@pytest.mark.p2
+@pytest.mark.slow
+@pytest.mark.requires_capability(COMMANDS)
+@pytest.mark.sandbox_create_options(
+    livenessProbe=_FAST_PROBE,
+    restartBackoff=_FAST_BACKOFF,
+    timeout=1800,
+)
+def test_liveness_probe_without_restart_policy_uses_default(sdk_sandbox, sdk_e2e_config):
+    """Passing only livenessProbe succeeds and materializes OnFailure."""
+    wait_until_data_plane_ready(
+        sdk_sandbox,
+        timeout=sdk_e2e_config.default_timeout,
+        command_timeout=sdk_e2e_config.command_timeout,
+    )
+    status = wait_for_restart_status(
+        sdk_sandbox,
+        lambda item: bool(item) and item.get("restartPolicy") == "OnFailure",
+        timeout=min(90, sdk_e2e_config.restart_policy_wait),
+    )
+    assert status is not None
+    write_durable_marker(sdk_sandbox, _MARKER, timeout=sdk_e2e_config.command_timeout)
+    stop_liveness_endpoint(sdk_sandbox, timeout=sdk_e2e_config.command_timeout)
+    restarted = wait_for_restart_status(
+        sdk_sandbox,
+        lambda item: bool(item)
+        and item.get("restartState") == "Running"
+        and _count(item) >= 1
+        and item.get("lastExitReason") == "LivenessProbeFailed",
+        timeout=sdk_e2e_config.restart_policy_wait,
+    )
+    assert restarted is not None
+    assert read_marker(sdk_sandbox, timeout=sdk_e2e_config.command_timeout) == _MARKER
+
+
+@pytest.mark.p2
+@pytest.mark.slow
+@pytest.mark.requires_capability(COMMANDS)
+@pytest.mark.sandbox_create_options(restartBackoff=_FAST_BACKOFF, timeout=1800)
+def test_default_policy_restarts_on_nonzero_exit(sdk_sandbox, sdk_e2e_config):
+    """With no restart fields at all, a non-zero exit restarts the sandbox."""
+    sandbox_id = sdk_sandbox.sandbox_id
+    wait_until_data_plane_ready(
+        sdk_sandbox,
+        timeout=sdk_e2e_config.default_timeout,
+        command_timeout=sdk_e2e_config.command_timeout,
+    )
+    address = guest_ipv4(sdk_sandbox, timeout=sdk_e2e_config.command_timeout)
+    write_durable_marker(sdk_sandbox, _MARKER, timeout=sdk_e2e_config.command_timeout)
+    exit_main_error(sdk_sandbox, timeout=sdk_e2e_config.command_timeout)
+    status = _assert_restarted(
+        sdk_sandbox,
+        sdk_e2e_config,
+        sandbox_id,
+        address,
+        reason="Error",
+        code=1,
+    )
+    assert status is not None
+
+
+@pytest.mark.p2
+@pytest.mark.slow
+@pytest.mark.requires_capability(COMMANDS)
+@pytest.mark.sandbox_create_options(restartBackoff=_FAST_BACKOFF, timeout=1800)
+def test_default_policy_restarts_after_guest_crash(sdk_sandbox, sdk_e2e_config):
+    """Guest panic restarts a default-policy sandbox without any probe."""
+    sandbox_id = sdk_sandbox.sandbox_id
+    wait_until_data_plane_ready(
+        sdk_sandbox,
+        timeout=sdk_e2e_config.default_timeout,
+        command_timeout=sdk_e2e_config.command_timeout,
+    )
+    address = guest_ipv4(sdk_sandbox, timeout=sdk_e2e_config.command_timeout)
+    write_durable_marker(sdk_sandbox, _MARKER, timeout=sdk_e2e_config.command_timeout)
+    crash_guest(sdk_sandbox, timeout=sdk_e2e_config.command_timeout)
+    _assert_restarted(
+        sdk_sandbox,
+        sdk_e2e_config,
+        sandbox_id,
+        address,
+        reason="Error",
+        code=-1,
+    )
+
+
+@pytest.mark.p2
+@pytest.mark.slow
+@pytest.mark.requires_capability(COMMANDS)
+@pytest.mark.sandbox_create_options(
+    restartPolicy="OnFailure",
+    restartBackoff=_FAST_BACKOFF,
+    livenessProbe=_FAST_PROBE,
+    timeout=1800,
+)
+def test_template_inherited_probe_and_caller_never(sdk_sandbox, sdk_backend, sdk_e2e_config):
+    """Template probes are inherited, but an explicit caller Never drops them."""
+    require_template_commit()
+    wait_until_data_plane_ready(
+        sdk_sandbox,
+        timeout=sdk_e2e_config.default_timeout,
+        command_timeout=sdk_e2e_config.command_timeout,
+    )
+    template_id = commit_sandbox_to_template(sdk_sandbox.sandbox_id)
+    child_never = None
+    child_default = None
+    try:
+        child_never = create_with_capacity_retry(
+            lambda: create_adapter(
+                sdk_backend,
+                sdk_e2e_config,
+                create_options={"template": template_id, "restartPolicy": "Never", "timeout": 1800},
+            ),
+            retries=sdk_e2e_config.create_capacity_retries,
+            backoff=sdk_e2e_config.create_capacity_backoff,
+            backoff_max=sdk_e2e_config.create_capacity_backoff_max,
+            total_budget=sdk_e2e_config.create_capacity_budget,
+        )
+        wait_until_data_plane_ready(
+            child_never,
+            timeout=sdk_e2e_config.default_timeout,
+            command_timeout=sdk_e2e_config.command_timeout,
+        )
+        write_durable_marker(child_never, _MARKER, timeout=sdk_e2e_config.command_timeout)
+        stop_liveness_endpoint(child_never, timeout=sdk_e2e_config.command_timeout)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            assert fetch_state(child_never) == "running", (
+                f"sandbox={child_never.sandbox_id} template probe was not cleared under Never"
+            )
+            time.sleep(3)
+        child_never.kill()
+        child_never.close()
+        child_never = None
+
+        child_default = create_with_capacity_retry(
+            lambda: create_adapter(
+                sdk_backend,
+                sdk_e2e_config,
+                create_options={"template": template_id, "timeout": 1800},
+            ),
+            retries=sdk_e2e_config.create_capacity_retries,
+            backoff=sdk_e2e_config.create_capacity_backoff,
+            backoff_max=sdk_e2e_config.create_capacity_backoff_max,
+            total_budget=sdk_e2e_config.create_capacity_budget,
+        )
+        wait_until_data_plane_ready(
+            child_default,
+            timeout=sdk_e2e_config.default_timeout,
+            command_timeout=sdk_e2e_config.command_timeout,
+        )
+        status = wait_for_restart_status(
+            child_default,
+            lambda item: bool(item) and item.get("restartPolicy") == "OnFailure",
+            timeout=min(90, sdk_e2e_config.restart_policy_wait),
+        )
+        assert status is not None
+        stop_liveness_endpoint(child_default, timeout=sdk_e2e_config.command_timeout)
+        restarted = wait_for_restart_status(
+            child_default,
+            lambda item: bool(item)
+            and item.get("restartState") == "Running"
+            and _count(item) >= 1
+            and item.get("lastExitReason") == "LivenessProbeFailed",
+            timeout=sdk_e2e_config.restart_policy_wait,
+        )
+        assert restarted is not None
+    finally:
+        for adapter in (child_default, child_never):
+            if adapter is not None:
+                try:
+                    adapter.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    adapter.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        delete_template(template_id)
