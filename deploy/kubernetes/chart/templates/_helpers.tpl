@@ -697,6 +697,123 @@ host-backed, persistent directory.
 {{- printf "%s.%s.svc.%s:%s" (include "cube.volumeJuicefsControllerFullname" .) .Release.Namespace (include "cube.clusterDomain" .) (include "cube.volumeJuicefsControllerPort" .) -}}
 {{- end -}}
 
+{{- define "cube.extraVolumePluginsConfigMapName" -}}
+{{- printf "%s-volume-plugins-extra" (include "cube.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "cube.extraVolumePluginsNodeEnabled" -}}
+{{- $_ := include "cube.validateExtraVolumePlugins" . -}}
+{{- $extra := ((.Values.volumePlugins).extra) | default list -}}
+{{- if and .Values.cubeNode.enabled (gt (len $extra) 0) -}}true{{- else -}}false{{- end -}}
+{{- end -}}
+
+{{- define "cube.validateExtraVolumePlugins" -}}
+{{- if not (kindIs "map" .Values.volumePlugins) -}}
+{{- fail "volumePlugins must be a map" -}}
+{{- end -}}
+{{- if not (kindIs "slice" .Values.volumePlugins.extra) -}}
+{{- fail "volumePlugins.extra must be a list" -}}
+{{- end -}}
+{{- $masterEnabled := and .Values.controlPlane.enabled .Values.controlPlane.master.enabled -}}
+{{- $nodeEnabled := .Values.cubeNode.enabled -}}
+{{- $reserved := dict "s3" true "cos" true "juicefs" true -}}
+{{- $seen := dict -}}
+{{- range $i, $plugin := .Values.volumePlugins.extra -}}
+{{- $entry := printf "volumePlugins.extra[%d]" $i -}}
+{{- if not (kindIs "map" $plugin) -}}
+{{- fail (printf "%s must be a map" $entry) -}}
+{{- end -}}
+{{- range $k, $_ := $plugin -}}
+{{- if eq $k "type" -}}
+{{- fail (printf "%s.type is not supported; set socketPath (rpc) or binaryPath (binary) under master and node instead" $entry) -}}
+{{- else if not (has $k (list "name" "master" "node")) -}}
+{{- fail (printf "%s.%s is not a supported field (allowed: name, master, node)" $entry $k) -}}
+{{- end -}}
+{{- end -}}
+{{- if not (and (kindIs "string" $plugin.name) (regexMatch "^[A-Za-z0-9_-]+$" $plugin.name)) -}}
+{{- fail (printf "%s.name must match [A-Za-z0-9_-]+" $entry) -}}
+{{- end -}}
+{{- $entry = printf "%s (%s)" $entry $plugin.name -}}
+{{- if hasKey $reserved $plugin.name -}}
+{{- fail (printf "%s uses a reserved volume plugin name" $entry) -}}
+{{- end -}}
+{{- if hasKey $seen $plugin.name -}}
+{{- fail (printf "%s uses a duplicate volume plugin name" $entry) -}}
+{{- end -}}
+{{- $_ := set $seen $plugin.name true -}}
+{{- range $roleSpec := list (dict "name" "master" "required" $masterEnabled "allowExtra" false) (dict "name" "node" "required" $nodeEnabled "allowExtra" true) -}}
+{{- $role := $roleSpec.name -}}
+{{- $present := hasKey $plugin $role -}}
+{{- $cfg := index $plugin $role -}}
+{{- if and $roleSpec.required (or (not $present) (kindIs "invalid" $cfg)) -}}
+{{- fail (printf "%s.%s is required when %s is enabled" $entry $role (ternary "controlPlane.master" "cubeNode" (eq $role "master"))) -}}
+{{- end -}}
+{{- if and $present (not (kindIs "invalid" $cfg)) -}}
+{{- if not (kindIs "map" $cfg) -}}
+{{- fail (printf "%s.%s must be a map with socketPath or binaryPath" $entry $role) -}}
+{{- end -}}
+{{- $allowedKeys := ternary (list "socketPath" "binaryPath" "extra") (list "socketPath" "binaryPath") $roleSpec.allowExtra -}}
+{{- range $k, $_ := $cfg -}}
+{{- if not (has $k $allowedKeys) -}}
+{{- fail (printf "%s.%s.%s is not a supported field (allowed: %s)" $entry $role $k (join ", " $allowedKeys)) -}}
+{{- end -}}
+{{- end -}}
+{{- $hasSocket := hasKey $cfg "socketPath" -}}
+{{- $hasBinary := hasKey $cfg "binaryPath" -}}
+{{- if and $hasSocket $hasBinary -}}
+{{- fail (printf "%s.%s cannot set both socketPath and binaryPath" $entry $role) -}}
+{{- end -}}
+{{- if and (not $hasSocket) (not $hasBinary) -}}
+{{- fail (printf "%s.%s must set either socketPath or binaryPath" $entry $role) -}}
+{{- end -}}
+{{- $pathField := ternary "socketPath" "binaryPath" $hasSocket -}}
+{{- $path := index $cfg $pathField -}}
+{{- if not (and (kindIs "string" $path) $path (not (regexMatch `[[:cntrl:]]|^ | $` $path))) -}}
+{{- fail (printf "%s.%s.%s must be a nonempty string without control characters or surrounding spaces" $entry $role $pathField) -}}
+{{- end -}}
+{{- if and $hasSocket (regexMatch `^[A-Za-z][A-Za-z0-9+.-]*://$` $path) -}}
+{{- fail (printf "%s.%s.socketPath must include an address after the scheme" $entry $role) -}}
+{{- end -}}
+{{- if and $roleSpec.allowExtra (hasKey $cfg "extra") (not (kindIs "invalid" $cfg.extra)) -}}
+{{- if not (kindIs "map" $cfg.extra) -}}
+{{- fail (printf "%s.%s.extra must be a map of string keys and string values" $entry $role) -}}
+{{- end -}}
+{{- range $ek, $ev := $cfg.extra -}}
+{{- if or (not (kindIs "string" $ek)) (eq $ek "") (not (kindIs "string" $ev)) -}}
+{{- fail (printf "%s.%s.extra[%v] must use a nonempty string key and string value" $entry $role $ek) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- range .Values.cubeNode.env -}}
+{{- if eq .name "CUBE_EXTRA_VOLUME_PLUGINS_FILE" -}}
+{{- fail "cubeNode.env must not override CUBE_EXTRA_VOLUME_PLUGINS_FILE; use volumePlugins.extra" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "cube.extraVolumePluginsNodeYAML" -}}
+volume_plugins:
+{{- range .Values.volumePlugins.extra -}}
+{{- if and (hasKey . "node") (kindIs "map" .node) }}
+  - name: {{ .name | quote }}
+    {{- if hasKey .node "socketPath" }}
+    type: "rpc"
+    socket_path: {{ .node.socketPath | quote }}
+    {{- else }}
+    type: "binary"
+    binary_path: {{ .node.binaryPath | quote }}
+    {{- end }}
+    {{- if and (hasKey .node "extra") (kindIs "map" .node.extra) (gt (len .node.extra) 0) }}
+    extra:
+      {{- toYaml .node.extra | nindent 6 }}
+    {{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{/* Chart MinIO is explicit: minio.enabled. Only deploys MinIO. */}}
 {{- define "cube.minioBuiltinEnabled" -}}
 {{- $minio := default dict .Values.minio -}}
