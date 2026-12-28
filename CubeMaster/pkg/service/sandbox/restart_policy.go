@@ -17,8 +17,7 @@ import (
 
 var errLivenessRequiresRestartPolicy = errors.New("liveness_probe requires restart policy OnFailure or Always")
 
-// applyRestartPolicy maps restart fields onto the Cubelet request. Restart
-// fields are ordinary create fields; there is no feature gate.
+// applyRestartPolicy maps restart fields onto the Cubelet request.
 func applyRestartPolicy(req *types.CreateCubeSandboxReq, out *cubebox.RunCubeSandboxRequest) error {
 	if req == nil || out == nil {
 		return nil
@@ -103,10 +102,8 @@ func CaptureRestartIntent(req *types.CreateCubeSandboxReq) RestartIntent {
 
 func defaultRestartPolicy() string {
 	if c := config.GetConfig(); c != nil && c.CubeletConf != nil {
-		if raw := strings.TrimSpace(c.CubeletConf.DefaultRestartPolicy); raw != "" {
-			if policy, ok := sandboxrestart.Normalize(raw); ok {
-				return sandboxrestart.Display(policy)
-			}
+		if policy := strings.TrimSpace(c.CubeletConf.DefaultRestartPolicy); policy != "" {
+			return policy
 		}
 	}
 	return sandboxrestart.DisplayOnFailure
@@ -118,6 +115,7 @@ func ForceRestartNever(req *types.CreateCubeSandboxReq) {
 		return
 	}
 	req.RestartPolicy = sandboxrestart.DisplayNever
+	req.RestartBackoff = nil
 	clearRestartProbes(req)
 }
 
@@ -147,6 +145,7 @@ func FinalizeRestartFields(req *types.CreateCubeSandboxReq, intent RestartIntent
 				return errLivenessRequiresRestartPolicy
 			}
 			clearRestartProbes(req)
+			req.RestartBackoff = nil
 			req.RestartPolicy = sandboxrestart.DisplayNever
 			return nil
 		}
@@ -159,8 +158,11 @@ func FinalizeRestartFields(req *types.CreateCubeSandboxReq, intent RestartIntent
 		return err
 	}
 	req.RestartPolicy = sandboxrestart.Display(policy)
-	if policy == sandboxrestart.WireNever && (req.LivenessProbe != nil || containerHasLiveness(req)) {
-		return errLivenessRequiresRestartPolicy
+	if policy == sandboxrestart.WireNever {
+		if req.LivenessProbe != nil || containerHasLiveness(req) {
+			return errLivenessRequiresRestartPolicy
+		}
+		req.RestartBackoff = nil
 	}
 	return nil
 }

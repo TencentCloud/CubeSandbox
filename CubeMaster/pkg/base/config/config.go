@@ -1056,9 +1056,13 @@ func preHandleCubeletConf(config *Config) error {
 		config.CubeletConf = &CubeletConf{}
 	}
 	if raw := strings.TrimSpace(config.CubeletConf.DefaultRestartPolicy); raw != "" {
-		if _, ok := sandboxrestart.Normalize(raw); !ok {
+		p, ok := sandboxrestart.Normalize(raw)
+		if !ok {
 			return fmt.Errorf("cubelet_conf.default_restart_policy: invalid restart policy %q", raw)
 		}
+		config.CubeletConf.DefaultRestartPolicy = sandboxrestart.Display(p)
+	} else {
+		config.CubeletConf.DefaultRestartPolicy = sandboxrestart.DisplayOnFailure
 	}
 	if config.CubeletConf.CreateImageTimeoutInSec == 0 {
 		config.CubeletConf.CreateImageTimeoutInSec = 300

@@ -104,10 +104,7 @@ func handleSandboxStatusBatch(c *gin.Context) {
 			log.G(ctx).Warnf("sandbox status upsert %s: %v", item.SandboxID, err)
 			continue
 		}
-		// A fresh create already published its route, so only a sandbox that has
-		// restarted can have a different endpoint to refresh.
-		restarted := rec.RestartCount > 0 || rec.LastSuccessfulRestartAt != nil
-		if restarted && strings.EqualFold(strings.TrimSpace(item.RestartState), "Running") && strings.TrimSpace(item.SandboxIP) != "" {
+		if strings.EqualFold(strings.TrimSpace(item.RestartState), "Running") && strings.TrimSpace(item.SandboxIP) != "" {
 			shouldRefresh := applied
 			if !shouldRefresh {
 				cur, getErr := sandboxstatus.Get(ctx, item.SandboxID)

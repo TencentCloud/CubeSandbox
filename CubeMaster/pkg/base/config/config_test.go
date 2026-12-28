@@ -516,10 +516,18 @@ scheduler:
 }
 
 func TestPreHandleCubeletConfDefaultRestartPolicy(t *testing.T) {
-	for _, valid := range []string{"", "OnFailure", "never", "RESTART_POLICY_ALWAYS"} {
-		cfg := &Config{CubeletConf: &CubeletConf{DefaultRestartPolicy: valid}}
+	for _, tc := range []struct{ in, want string }{
+		{"", "OnFailure"},
+		{"OnFailure", "OnFailure"},
+		{"never", "Never"},
+		{"RESTART_POLICY_ALWAYS", "Always"},
+	} {
+		cfg := &Config{CubeletConf: &CubeletConf{DefaultRestartPolicy: tc.in}}
 		if err := preHandleCubeletConf(cfg); err != nil {
-			t.Fatalf("valid %q rejected: %v", valid, err)
+			t.Fatalf("valid %q rejected: %v", tc.in, err)
+		}
+		if cfg.CubeletConf.DefaultRestartPolicy != tc.want {
+			t.Fatalf("default_restart_policy %q normalized to %q, want %q", tc.in, cfg.CubeletConf.DefaultRestartPolicy, tc.want)
 		}
 	}
 	cfg := &Config{CubeletConf: &CubeletConf{DefaultRestartPolicy: "Sometimes"}}

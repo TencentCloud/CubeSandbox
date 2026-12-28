@@ -257,8 +257,12 @@ func TestFinalizeRestartFields(t *testing.T) {
 			wantProbeCount: 0,
 		},
 		{
-			name:           "caller Never drops a template probe",
-			template:       &types.CreateCubeSandboxReq{RestartPolicy: "OnFailure", LivenessProbe: probe},
+			name: "caller Never drops a template probe and backoff",
+			template: &types.CreateCubeSandboxReq{
+				RestartPolicy:  "OnFailure",
+				RestartBackoff: &cubebox.RestartBackoffConfig{MaxRestarts: 2},
+				LivenessProbe:  probe,
+			},
 			caller:         &types.CreateCubeSandboxReq{RestartPolicy: "Never"},
 			wantPolicy:     "Never",
 			wantProbeCount: 0,
@@ -302,6 +306,9 @@ func TestFinalizeRestartFields(t *testing.T) {
 			}
 			assert.NoError(t, err)
 			assert.Equal(t, tc.wantPolicy, tc.caller.RestartPolicy)
+			if tc.wantPolicy == "Never" {
+				assert.Nil(t, tc.caller.RestartBackoff)
+			}
 			got := 0
 			if tc.caller.LivenessProbe != nil {
 				got++
@@ -320,22 +327,30 @@ func TestFinalizeRestartFieldsDefaultOverride(t *testing.T) {
 	patches := gomonkey.NewPatches()
 	defer patches.Reset()
 	patches.ApplyFunc(config.GetConfig, func() *config.Config {
-		return &config.Config{CubeletConf: &config.CubeletConf{DefaultRestartPolicy: "never"}}
+		return &config.Config{CubeletConf: &config.CubeletConf{DefaultRestartPolicy: "Never"}}
 	})
 
-	req := &types.CreateCubeSandboxReq{}
+	req := &types.CreateCubeSandboxReq{RestartBackoff: &cubebox.RestartBackoffConfig{MaxRestarts: 2}}
 	assert.NoError(t, FinalizeRestartFields(req, CaptureRestartIntent(req)))
 	assert.Equal(t, "Never", req.RestartPolicy)
+	assert.Nil(t, req.RestartBackoff)
+
+	probeOnly := &types.CreateCubeSandboxReq{LivenessProbe: restartTestProbe()}
+	err := FinalizeRestartFields(probeOnly, CaptureRestartIntent(probeOnly))
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "liveness_probe requires restart policy")
 }
 
 func TestForceRestartNever(t *testing.T) {
 	req := &types.CreateCubeSandboxReq{
-		RestartPolicy: "OnFailure",
-		LivenessProbe: restartTestProbe(),
-		Containers:    []*types.Container{{Name: "ctr-0", LivenessProbe: restartTestProbe()}},
+		RestartPolicy:  "OnFailure",
+		RestartBackoff: &cubebox.RestartBackoffConfig{MaxRestarts: 2},
+		LivenessProbe:  restartTestProbe(),
+		Containers:     []*types.Container{{Name: "ctr-0", LivenessProbe: restartTestProbe()}},
 	}
 	ForceRestartNever(req)
 	assert.Equal(t, "Never", req.RestartPolicy)
+	assert.Nil(t, req.RestartBackoff)
 	assert.Nil(t, req.LivenessProbe)
 	assert.Nil(t, req.Containers[0].LivenessProbe)
 }

@@ -345,6 +345,30 @@ func TestCreateSandboxPreservesCallerSuppliedFilesystemQosAnnotation(t *testing.
 // A Never policy combined with a caller-supplied liveness probe must come back
 // as MasterParamsError (130400), which CubeAPI maps to HTTP 400. The probe
 // could never restart the sandbox, so it would only kill it.
+// Internal snapshot-build requests must not be forgeable through the public
+// create handler; stripping the annotation keeps restart policy finalization active.
+func TestConstructCreateReqStripsAppSnapshotCreate(t *testing.T) {
+	req := httptest.NewRequest("POST", "/cube/sandbox", strings.NewReader(`{
+		"requestID":"req-appsnapshot-create",
+		"annotations":{
+			"`+constants.CubeAnnotationsAppSnapshotCreate+`":"true",
+			"`+constants.CubeAnnotationAppSnapshotTemplateID+`":"tpl-1",
+			"`+constants.CubeAnnotationAppSnapshotTemplateVersion+`":"v2"
+		}
+	}`))
+	got, err := constructCreateReq(req)
+	if err != nil {
+		t.Fatalf("constructCreateReq: %v", err)
+	}
+	if _, ok := got.Annotations[constants.CubeAnnotationsAppSnapshotCreate]; ok {
+		t.Fatalf("annotation %q was not stripped", constants.CubeAnnotationsAppSnapshotCreate)
+	}
+	if err := sandbox.FinalizeRestartFields(got, sandbox.CaptureRestartIntent(got)); err != nil {
+		t.Fatalf("FinalizeRestartFields: %v", err)
+	}
+	assert.Equal(t, "OnFailure", got.RestartPolicy)
+}
+
 func TestCreateSandboxRejectsNeverWithLivenessProbe(t *testing.T) {
 	origDealFn := createSandboxDealCubeboxCreateReqWithTemplateFn
 	origCreateFn := createSandboxRunFn

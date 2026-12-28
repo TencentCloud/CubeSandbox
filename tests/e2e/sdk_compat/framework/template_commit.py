@@ -68,6 +68,13 @@ def _cli(cli: str, addr: str, port: str, *args: str, timeout: int) -> subprocess
 
 
 def commit_sandbox_to_template(sandbox_id: str, *, timeout: int = 900) -> str:
+    """Commit a live sandbox into a template via CubeMaster's Commit path.
+
+    The SDK snapshot API takes a full AppSnapshot image and does not preserve
+    the restart policy/probe request fields under test here; ``tpl commit``
+    drives CubeMaster Commit instead. ``--json`` returns before the async build
+    finishes, so follow the reported build ID with ``tpl build-watch``.
+    """
     cli, addr, port = require_template_commit()
     proc = _cli(cli, addr, port, "tpl", "commit", "--sandbox-id", sandbox_id, "--json", timeout=timeout)
     output = (proc.stdout or "") + (proc.stderr or "")

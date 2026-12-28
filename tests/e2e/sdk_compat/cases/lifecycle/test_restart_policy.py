@@ -1104,7 +1104,7 @@ def test_liveness_probe_without_restart_policy_uses_default(sdk_sandbox, sdk_e2e
 @pytest.mark.requires_capability(COMMANDS)
 @pytest.mark.sandbox_create_options(restartBackoff=_FAST_BACKOFF, timeout=1800)
 def test_default_policy_restarts_on_nonzero_exit(sdk_sandbox, sdk_e2e_config):
-    """With no restart fields at all, a non-zero exit restarts the sandbox."""
+    """With no restartPolicy, a non-zero exit restarts the sandbox under the default policy."""
     sandbox_id = sdk_sandbox.sandbox_id
     wait_until_data_plane_ready(
         sdk_sandbox,
@@ -1150,6 +1150,11 @@ def test_default_policy_restarts_after_guest_crash(sdk_sandbox, sdk_e2e_config):
     )
 
 
+@pytest.fixture
+def _require_template_commit():
+    require_template_commit()
+
+
 @pytest.mark.p2
 @pytest.mark.slow
 @pytest.mark.requires_capability(COMMANDS)
@@ -1159,18 +1164,20 @@ def test_default_policy_restarts_after_guest_crash(sdk_sandbox, sdk_e2e_config):
     livenessProbe=_FAST_PROBE,
     timeout=1800,
 )
-def test_template_inherited_probe_and_caller_never(sdk_sandbox, sdk_backend, sdk_e2e_config):
+def test_template_inherited_probe_and_caller_never(
+    _require_template_commit, sdk_sandbox, sdk_backend, sdk_e2e_config
+):
     """Template probes are inherited, but an explicit caller Never drops them."""
-    require_template_commit()
     wait_until_data_plane_ready(
         sdk_sandbox,
         timeout=sdk_e2e_config.default_timeout,
         command_timeout=sdk_e2e_config.command_timeout,
     )
-    template_id = commit_sandbox_to_template(sdk_sandbox.sandbox_id)
+    template_id = None
     child_never = None
     child_default = None
     try:
+        template_id = commit_sandbox_to_template(sdk_sandbox.sandbox_id)
         child_never = create_with_capacity_retry(
             lambda: create_adapter(
                 sdk_backend,
@@ -1187,12 +1194,14 @@ def test_template_inherited_probe_and_caller_never(sdk_sandbox, sdk_backend, sdk
             timeout=sdk_e2e_config.default_timeout,
             command_timeout=sdk_e2e_config.command_timeout,
         )
-        write_durable_marker(child_never, _MARKER, timeout=sdk_e2e_config.command_timeout)
         stop_liveness_endpoint(child_never, timeout=sdk_e2e_config.command_timeout)
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             assert fetch_state(child_never) == "running", (
                 f"sandbox={child_never.sandbox_id} template probe was not cleared under Never"
+            )
+            assert _count(restart_status(child_never.info().raw)) == 0, (
+                f"sandbox={child_never.sandbox_id} was restarted under Never"
             )
             time.sleep(3)
         child_never.kill()

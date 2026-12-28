@@ -516,29 +516,18 @@ func TestSandboxStatusBatchRefreshesRouteAndRetriesSameSeq(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Equal(t, 0, calls)
 
-	// A fresh create has no restart history and its route was already published.
-	rec = post(`{"host_id":"host-a","items":[{"sandbox_id":"sb-new","restart_state":"Running","status_seq":1,"sandbox_ip":"172.16.0.3"}]}`)
-	require.Equal(t, http.StatusOK, rec.Code)
-	require.Equal(t, 0, calls)
-
-	// A sandbox whose restart counter was reset by the stabilizer keeps
-	// last_successful_restart_at; its Running report still refreshes the route.
-	rec = post(`{"host_id":"host-a","items":[{"sandbox_id":"sb-last","restart_state":"Running","status_seq":1,"sandbox_ip":"172.16.0.4","last_successful_restart_at":"2026-12-28T00:00:00Z"}]}`)
-	require.Equal(t, http.StatusOK, rec.Code)
-	require.Equal(t, 1, calls)
-
-	// Running report after a restart hits transient Redis error -> batch returns 500 even though status_seq=2 landed.
+	// Running report hits transient Redis error -> batch returns 500 even though status_seq=2 landed.
 	failNext = true
-	runningBody := `{"host_id":"host-a","items":[{"sandbox_id":"sb-r","restart_state":"Running","status_seq":2,"restart_count":1,"sandbox_ip":"172.16.0.2","container_to_host_ports":{"49983":"20002"}}]}`
+	runningBody := `{"host_id":"host-a","items":[{"sandbox_id":"sb-r","restart_state":"Running","status_seq":2,"sandbox_ip":"172.16.0.2","container_to_host_ports":{"49983":"20002"}}]}`
 	rec = post(runningBody)
 	require.Equal(t, http.StatusInternalServerError, rec.Code)
-	require.Equal(t, 2, calls)
+	require.Equal(t, 1, calls)
 
 	// Retry of the exact same status_seq=2 (applied=false) still refreshes and returns 200.
 	failNext = false
 	rec = post(runningBody)
 	require.Equal(t, http.StatusOK, rec.Code)
-	require.Equal(t, 3, calls)
+	require.Equal(t, 2, calls)
 	require.Equal(t, "sb-r", gotID)
 	require.Equal(t, "host-a", gotHost)
 	require.Equal(t, "172.16.0.2", gotIP)
@@ -547,15 +536,15 @@ func TestSandboxStatusBatchRefreshesRouteAndRetriesSameSeq(t *testing.T) {
 	// Stale seq or different host must NOT trigger route refresh.
 	rec = post(`{"host_id":"host-a","items":[{"sandbox_id":"sb-r","restart_state":"Running","status_seq":1,"sandbox_ip":"172.16.0.9"}]}`)
 	require.Equal(t, http.StatusOK, rec.Code)
-	require.Equal(t, 3, calls)
+	require.Equal(t, 2, calls)
 
 	rec = post(`{"host_id":"host-other","items":[{"sandbox_id":"sb-r","restart_state":"Running","status_seq":3,"sandbox_ip":"172.16.0.9"}]}`)
 	require.Equal(t, http.StatusOK, rec.Code)
-	require.Equal(t, 3, calls)
+	require.Equal(t, 2, calls)
 
 	// Soft-deleted tombstone must return 200 and skip route refresh.
 	require.NoError(t, sandboxstatus.SoftDelete(context.Background(), "sb-r"))
 	rec = post(`{"host_id":"host-a","items":[{"sandbox_id":"sb-r","restart_state":"Running","status_seq":5,"sandbox_ip":"172.16.0.9"}]}`)
 	require.Equal(t, http.StatusOK, rec.Code)
-	require.Equal(t, 3, calls)
+	require.Equal(t, 2, calls)
 }
