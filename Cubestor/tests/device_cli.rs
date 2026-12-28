@@ -963,6 +963,52 @@ fn read_prom_gauge(metrics_addr: &str, metric: &str) -> u64 {
     panic!("metric {metric} not found in:\n{resp}");
 }
 
+fn wait_prom_gauge(metrics_addr: &str, metric: &str, want: u64, timeout: Duration) -> u64 {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let cur = read_prom_gauge(metrics_addr, metric);
+        if cur == want || Instant::now() >= deadline {
+            return cur;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_nvme_queue_count(vol: &str, want: u16, timeout: Duration) -> u16 {
+    let target_nqn = nqn_for_export(vol).expect("valid nvme nqn");
+    let deadline = Instant::now() + timeout;
+    let mut last = None;
+    loop {
+        let cur = fs::read_dir("/sys/class/nvme")
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .find_map(|entry| {
+                let dir = entry.path();
+                let subsys = fs::read_to_string(dir.join("subsysnqn")).ok()?;
+                if subsys.trim() != target_nqn {
+                    return None;
+                }
+                fs::read_to_string(dir.join("queue_count"))
+                    .ok()?
+                    .trim()
+                    .parse::<u16>()
+                    .ok()
+            });
+        if cur == Some(want) {
+            return want;
+        }
+        if cur.is_some() {
+            last = cur;
+        }
+        if Instant::now() >= deadline {
+            return last.expect("find nvme controller queue_count by subsysnqn");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 struct TestAttachCleanup {
     conf: PathBuf,
     vol: String,
@@ -1047,7 +1093,12 @@ fn unified_io_queues_default_override_and_thread_cap_across_nbd_nvme_and_ublk() 
         guard.attached = true;
         let dev = parse_device(&String::from_utf8_lossy(&attach.stdout));
         let want_conns = want_raw.min(cubestor::frontend::max_io_queues_for(cpus, threads)) as u64;
-        let cur_conns = read_prom_gauge(&metrics, "cubestor_nbd_connections_current");
+        let cur_conns = wait_prom_gauge(
+            &metrics,
+            "cubestor_nbd_connections_current",
+            want_conns,
+            Duration::from_secs(2),
+        );
         assert_eq!(
             cur_conns, want_conns,
             "NBD ({label}) connection count mismatch"
@@ -1133,7 +1184,12 @@ fn unified_io_queues_default_override_and_thread_cap_across_nbd_nvme_and_ublk() 
         guard.ro_dev = Some(parse_device(&String::from_utf8_lossy(&attach.stdout)));
         let want_conns = 4u16.min(cubestor::frontend::max_io_queues_for(cpus, 8)) as u64;
         assert_eq!(
-            read_prom_gauge(&metrics, "cubestor_nbd_connections_current"),
+            wait_prom_gauge(
+                &metrics,
+                "cubestor_nbd_connections_current",
+                want_conns,
+                Duration::from_secs(2),
+            ),
             want_conns
         );
         let info = cubestorcli(&conf, &["info", "--name", "rovol"]);
@@ -1192,24 +1248,9 @@ fn unified_io_queues_default_override_and_thread_cap_across_nbd_nvme_and_ublk() 
             "nvme attach ({label}) failed: {}",
             String::from_utf8_lossy(&attach.stderr)
         );
-        let queue_count: u16 = fs::read_dir("/sys/class/nvme")
-            .unwrap()
-            .flatten()
-            .find_map(|entry| {
-                let dir = entry.path();
-                let subsys = fs::read_to_string(dir.join("subsysnqn")).ok()?;
-                if subsys.trim() != nqn_for_export(&vol)? {
-                    return None;
-                }
-                fs::read_to_string(dir.join("queue_count"))
-                    .ok()?
-                    .trim()
-                    .parse::<u16>()
-                    .ok()
-            })
-            .expect("find nvme controller queue_count by subsysnqn");
         let want_io_queues = want_raw.min(cubestor::frontend::max_io_queues_for(cpus, threads));
         // /sys/class/nvme/nvmeX/queue_count includes the 1 admin queue.
+        let queue_count = wait_nvme_queue_count(&vol, want_io_queues + 1, Duration::from_secs(2));
         assert_eq!(
             queue_count,
             want_io_queues + 1,

@@ -99,6 +99,9 @@ pub fn validate_frontend_max_io_size(bytes: u32) -> std::result::Result<u32, Str
 #[derive(Clone, Debug)]
 pub struct NbdConfig {
     pub listen: SocketAddr,
+    /// Default per-volume connection count for `cubestorcli attach` when
+    /// `--io-queues` is omitted. Not enforced by `cubestord` because NBD
+    /// connection count is client-driven.
     pub io_queues: u16,
     pub max_io_size: Option<u32>,
 }
@@ -106,6 +109,9 @@ pub struct NbdConfig {
 #[derive(Clone, Debug)]
 pub struct NvmeConfig {
     pub listen: String,
+    /// Default per-volume queue count for `cubestorcli attach` when
+    /// `--io-queues` is omitted. The NVMe target enforces the runtime cap
+    /// `min(online CPUs, threads)` rather than using this value as a ceiling.
     pub io_queues: u16,
     pub max_io_size: Option<u32>,
 }

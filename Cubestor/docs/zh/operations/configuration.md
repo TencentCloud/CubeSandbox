@@ -67,6 +67,9 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | `max-io-size` | 协议默认（`512K`） | 与 NVMe 相同，可选跨前端单次 I/O 上限（`64K`–`1M`，2 的幂），对应 `max_io_buf_bytes` / `max_sectors` |
 | `vol-*` | 0 | 与 NVMe 相同，按卷限流 |
 
+关于 `io-queues` 的使用说明：
+- **默认值而非服务端硬上限**：在 `nbd` 和 `nvme` 模式下，`[frontend] io-queues` 仅在 `cubestorcli attach` 读取同一配置文件时用作每卷默认连接/队列数，并非 `cubestord` 对第三方客户端的硬上限（NVMe 服务端按 `min(在线 CPU 数, threads)` 限制 `Set Features 0x07`，NBD 连接数由客户端决定）。在 `ublk` 模式下，`cubestord` 直接将其作为未指定 `io_queues` 的 `ATTACH` 请求的默认 `nr_hw_queues`，同样受 `min(在线 CPU 数, threads)` 约束。
+
 关于 `max-io-size` 的使用说明：
 - **仅对新挂载生效**：修改 `max-io-size` 并重启 `cubestord` 后，仅影响新 attach 的设备；ublk 经 `USER_RECOVERY` 恢复的存量设备仍保留创建时的 `max_io_buf_bytes`，存量 NVMe/NBD 连接也需重新挂载才会重新协商。
 - **NBD 内核队列同步**：使用 NBD 时，`cubestorcli attach` 会自动读取服务端通过 `NBD_INFO_BLOCK_SIZE` 通告的最大块大小并写入 `/sys/block/nbdN/queue/max_sectors_kb`。若使用旧版 CLI 或第三方 `nbd-client` 挂载，Linux 内核会停在默认 128 KiB（配置 `< 128K` 时可能触发 `EINVAL`，配置 `> 128K` 时不会放大）。

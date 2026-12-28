@@ -90,8 +90,10 @@ fn tcp_discovery_and_read_write() {
     );
     assert_eq!(id_ns[130], 9);
 
+    let expected_max = crate::frontend::max_io_queues_for(crate::frontend::online_cpus(), 2);
+    let expected_zero_based = 1u32.min(u32::from(expected_max.saturating_sub(1)));
     let queues = set_feature(&admin, 7, 0x07, 1);
-    assert_eq!(queues & 0xffff, 1);
+    assert_eq!(queues & 0xffff, expected_zero_based);
 
     let io = TcpStream::connect(addr).unwrap();
     arm(&io);

@@ -46,6 +46,9 @@ Omitting `type` selects `nvme` with listen `127.0.0.1:4420`.
 
 Zero disables a limit.
 
+Notes on `io-queues`:
+- **Default vs. hard ceiling**: For `nbd` and `nvme`, `[frontend] io-queues` seeds the default per-volume connection/queue count when `cubestorcli attach` reads the same config file; `cubestord` does not treat it as a hard ceiling for external initiators (NVMe caps `Set Features 0x07` grants to `min(online CPUs, threads)`, and NBD connection count is client-driven). For `ublk`, `cubestord` uses it directly as the default `nr_hw_queues` for `ATTACH` requests that omit `io_queues`, capped to `min(online CPUs, threads)`.
+
 Notes on `max-io-size`:
 - **Applies on new attachments**: Changing `max-io-size` and restarting `cubestord` only affects newly attached devices. Existing ublk devices recovered via `USER_RECOVERY` retain their original `max_io_buf_bytes`, and existing NVMe/NBD connections keep their previously negotiated limits until re-attached.
 - **NBD kernel sync**: For NBD, `cubestorcli attach` reads the advertised `NBD_INFO_BLOCK_SIZE` maximum and writes `/sys/block/nbdN/queue/max_sectors_kb` automatically. Older CLI binaries or third-party `nbd-client` tools do not update `max_sectors_kb` (Linux defaults to 128 KiB), so values `< 128K` may trigger `EINVAL` and values `> 128K` will not take effect unless attached with a matching `cubestorcli`.
