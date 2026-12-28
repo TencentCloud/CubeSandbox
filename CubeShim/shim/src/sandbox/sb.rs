@@ -59,14 +59,23 @@ const IVSHMEM_DEFAULT_SIZE: usize = 1 * 1024 * 1024; // 1MB
 /// settles. Both steps are safe to repeat (fresh channel; idempotent RPCs).
 const RECONNECT_ATTEMPTS: u32 = 5;
 const RECONNECT_BACKOFF_MS: u64 = 200;
+/// Used only when the incoming ttrpc request has no deadline.
 const DEFAULT_RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Limit how long an unresponsive agent can hold up sandbox lifecycle operations.
+const MAX_RECONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Leave room for another handshake on restores with a long RPC deadline.
+const MAX_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn reconnect_deadline(rpc_deadline: Option<Instant>, now: Instant) -> CResult<Instant> {
     match rpc_deadline {
         Some(deadline) if deadline <= now => Err("agent reconnect deadline already expired".into()),
-        Some(deadline) => Ok(deadline),
+        Some(deadline) => Ok(deadline.min(now + MAX_RECONNECT_TIMEOUT)),
         None => Ok(now + DEFAULT_RECONNECT_TIMEOUT),
     }
+}
+
+fn handshake_deadline(reconnect_deadline: Instant, now: Instant) -> Instant {
+    reconnect_deadline.min(now + MAX_HANDSHAKE_TIMEOUT)
 }
 
 /// How often the snapshot recovery task re-checks the lease and retries a
@@ -382,7 +391,7 @@ impl SandBox {
             loop {
                 attempt += 1;
                 let res: CResult<()> = async {
-                    self.connect_agent().await?;
+                    self.connect_agent(deadline).await?;
                     if restore {
                         self.reset_guest().await?;
                     }
@@ -391,7 +400,7 @@ impl SandBox {
                 .await;
                 match res {
                     Ok(()) => return Ok(()),
-                    Err(e) if attempt < max_attempts => {
+                    Err(e) if attempt < max_attempts && Instant::now() < deadline => {
                         last_err = Some(e.clone());
                         warnf!(
                             self.log,
@@ -421,9 +430,17 @@ impl SandBox {
         res
     }
 
-    async fn connect_agent(&mut self) -> CResult<()> {
-        // The retry loop already bounds this handshake by the caller's deadline.
-        let conn = AsyncUtils::connect_agent_inner(&self.id).await?;
+    async fn connect_agent(&mut self, deadline: Instant) -> CResult<()> {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("agent reconnect deadline already expired".into());
+        }
+        let conn = tokio::time::timeout_at(
+            handshake_deadline(deadline, now).into(),
+            AsyncUtils::connect_agent_inner(&self.id),
+        )
+        .await
+        .map_err(|_| "agent handshake timed out".to_string())??;
         let client = Arc::new(Mutex::new(agent_ttrpc::AgentServiceClient::new(
             conn.clone(),
         )));
@@ -3043,24 +3060,47 @@ mod tests {
     use cube_hypervisor::vm_config::{DiskConfig, NetConfig};
 
     #[test]
-    fn reconnect_uses_the_original_rpc_deadline() {
+    fn reconnect_respects_the_rpc_deadline_and_caps_long_requests() {
         use std::time::{Duration, Instant};
 
         let start = Instant::now();
         let now = start + Duration::from_secs(2);
-        for remaining in [Duration::from_millis(250), Duration::from_secs(30)] {
+        for remaining in [
+            Duration::from_millis(250),
+            Duration::from_secs(30),
+            Duration::from_secs(60),
+        ] {
             let deadline = now + remaining;
             assert_eq!(
                 super::reconnect_deadline(Some(deadline), now).unwrap(),
                 deadline
             );
         }
+        assert_eq!(
+            super::reconnect_deadline(Some(start + Duration::from_secs(600)), now).unwrap(),
+            now + Duration::from_secs(60)
+        );
         assert!(super::reconnect_deadline(Some(start), now).is_err());
         assert!(super::reconnect_deadline(Some(now), now).is_err());
         assert_eq!(
             super::reconnect_deadline(None, now).unwrap(),
             now + Duration::from_secs(10)
         );
+    }
+
+    #[test]
+    fn handshake_retries_share_the_reconnect_deadline() {
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let end = start + Duration::from_secs(60);
+        let first = super::handshake_deadline(end, start);
+        assert_eq!(first, start + Duration::from_secs(30));
+        let retry = first + Duration::from_millis(200);
+        assert_eq!(super::handshake_deadline(end, retry), end);
+
+        let short = start + Duration::from_millis(750);
+        assert_eq!(super::handshake_deadline(short, start), short);
     }
 
     fn new_ut_sandbox() -> SandBox {

@@ -91,12 +91,14 @@ The shim binary must be on `$PATH` or explicitly configured so containerd can lo
 
 ### Guest agent reconnect timeout
 
-When creating a sandbox or rolling back a snapshot, CubeShim uses the
-remaining time on the caller's ttrpc request to reconnect to the guest
-agent. Without an RPC deadline, the reconnect timeout is 10 seconds.
+When creating a sandbox or rolling back a snapshot, CubeShim allows up to
+60 seconds to reconnect to the guest agent, subject to the time left on
+the caller's ttrpc request. Without an RPC deadline, the total reconnect
+timeout remains 10 seconds.
 
-The handshake, guest reset RPCs and retry delays share this deadline.
-A fresh boot gets one attempt. Restores get up to five attempts with
+Each vsock handshake gets at most 30 seconds and cannot exceed the remaining
+reconnect time. Guest reset RPCs and retry delays count toward the same
+total. A fresh boot gets one attempt. Restores get up to five attempts with
 200 ms between attempts. Individual guest RPC timeouts are unchanged.
 
 ## Third-party Protocol Definitions
