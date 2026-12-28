@@ -6,7 +6,6 @@ package runtime
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -68,27 +67,15 @@ func (s *NetworkController) destroyTapIndex(ifindex int) error {
 	return nil
 }
 
-// rollbackUnattachedAcquire returns a reserved TAP to the free pool when the
-// compensatory AttachFilter fails. The device stays; the next acquire retries.
-func (s *NetworkController) rollbackUnattachedAcquire(owner string, tap *tapDevice, entry *TapPoolEntry, cause error) error {
+// releaseUnattachedTap keeps the device available for retry but lets other
+// Ready TAPs be selected first by subsequent requests.
+func (s *NetworkController) releaseUnattachedTap(owner string, tap *tapDevice, entry *TapPoolEntry, attachErr error) error {
 	if tap != nil && tap.File != nil {
 		file := tap.File
 		tap.File = nil
 		s.poolTapFD(tap.Name, file)
 	}
-	if entry != nil {
-		if err := s.tapPool.ReleaseReservation(entry, owner); err != nil {
-			return fmt.Errorf("attach filter for %s: %w", tapNameOf(tap), errors.Join(cause, err))
-		}
-	}
-	return fmt.Errorf("attach filter for %s: %w", tapNameOf(tap), cause)
-}
-
-func tapNameOf(tap *tapDevice) string {
-	if tap == nil {
-		return ""
-	}
-	return tap.Name
+	return s.tapPool.releaseReservation(entry, owner, attachErr)
 }
 
 // startAsyncAttachFilters snapshots pool ifindexes and attaches them off the

@@ -150,6 +150,91 @@ func TestAcquireCreatedTapDoesNotAttachTwiceUntilDestroy(t *testing.T) {
 	}
 }
 
+func TestAcquireTapUsesHealthyTAPAfterAttachFailure(t *testing.T) {
+	controller := newCreateTestController(t, nil)
+	adapter := controller.cubevsAdapter.(*fakeCubeVSAdapter)
+	failed := mustReadyEntry(t, tapName("10.30.0.9"), 9, "10.30.0.9")
+	healthy := mustReadyEntry(t, tapName("10.30.0.10"), 10, "10.30.0.10")
+	for _, entry := range []*TapPoolEntry{failed, healthy} {
+		if err := controller.tapPool.Add(entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	controller.markFilterAttached(healthy.TapIfIndex)
+	adapter.attachFilterErr = errors.New("attach failed")
+
+	for _, owner := range []string{"first", "second"} {
+		_, entry, err := controller.acquireTap(owner)
+		if err != nil || entry != healthy {
+			t.Fatalf("acquire for %s = %v, %v, want healthy TAP", owner, entry, err)
+		}
+		if err := controller.tapPool.ReleaseReservation(entry, owner); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := adapter.attachFilterCount(); got != 1 {
+		t.Fatalf("AttachFilter calls = %d, want 1", got)
+	}
+	if state, owner, ok := controller.tapPool.StateByName(failed.TapName); !ok || state != TapPoolReady || owner != "" {
+		t.Fatalf("failed TAP state=%s owner=%s exists=%v, want unowned Ready", state, owner, ok)
+	}
+	if failed.RetryCount != 1 || failed.LastError != "attach filter ifindex 9: attach failed" {
+		t.Fatalf("failed TAP diagnostics: retry count=%d, last error=%q", failed.RetryCount, failed.LastError)
+	}
+	// A later request can use the failed TAP once it supports attaching again.
+	busy, err := controller.tapPool.Acquire("keep-healthy-busy")
+	if err != nil || busy != healthy {
+		t.Fatalf("reserve healthy TAP = %v, %v", busy, err)
+	}
+	t.Cleanup(func() {
+		if err := controller.tapPool.ReleaseReservation(busy, "keep-healthy-busy"); err != nil {
+			t.Error(err)
+		}
+	})
+	adapter.attachFilterErr = nil
+	if _, entry, err := controller.acquireTap("after-repair"); err != nil || entry != failed {
+		t.Fatalf("acquire after repair = %v, %v, want recovered TAP", entry, err)
+	}
+	if failed.RetryCount != 1 || failed.LastError == "" {
+		t.Fatalf("a reservation cleared the diagnostics: retry count=%d, last error=%q", failed.RetryCount, failed.LastError)
+	}
+	if err := controller.tapPool.CommitActive(failed, "after-repair"); err != nil {
+		t.Fatal(err)
+	}
+	if failed.RetryCount != 0 || failed.LastError != "" {
+		t.Fatalf("active TAP diagnostics: retry count=%d, last error=%q", failed.RetryCount, failed.LastError)
+	}
+}
+
+func TestAcquireTapBoundsAttachFailures(t *testing.T) {
+	controller := newCreateTestController(t, nil)
+	adapter := controller.cubevsAdapter.(*fakeCubeVSAdapter)
+	entries := []*TapPoolEntry{
+		mustReadyEntry(t, tapName("10.30.0.9"), 9, "10.30.0.9"),
+		mustReadyEntry(t, tapName("10.30.0.10"), 10, "10.30.0.10"),
+		mustReadyEntry(t, tapName("10.30.0.11"), 11, "10.30.0.11"),
+		mustReadyEntry(t, tapName("10.30.0.12"), 12, "10.30.0.12"),
+	}
+	for _, entry := range entries {
+		if err := controller.tapPool.Add(entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	attachErr := errors.New("attach failed")
+	adapter.attachFilterErr = attachErr
+	if _, _, err := controller.acquireTap("all-fail"); !errors.Is(err, attachErr) {
+		t.Fatalf("acquire error = %v, want attach error", err)
+	}
+	if got := adapter.attachFilterCount(); got != 3 {
+		t.Fatalf("AttachFilter calls = %d, want 3", got)
+	}
+	for _, entry := range entries {
+		if state, owner, ok := controller.tapPool.StateByName(entry.TapName); !ok || state != TapPoolReady || owner != "" {
+			t.Fatalf("tap %s state=%s owner=%s exists=%v, want unowned Ready", entry.TapName, state, owner, ok)
+		}
+	}
+}
+
 func TestAsyncAttachFilterFailureDoesNotStick(t *testing.T) {
 	controller := newCreateTestController(t, nil)
 	cubevsAdapter := controller.cubevsAdapter.(*fakeCubeVSAdapter)
