@@ -253,7 +253,7 @@ Cube 会根据**转发到沙箱映射端口的入站 TCP 流量**来更新沙箱
 
 ### 查询重启状态（`restartStatus`）
 
-列表与详情接口会返回独立的 `restartStatus` 对象（不改变 `state`），其中的 `restartState` 取值如下：
+当策略为 `OnFailure`/`Always` 或沙箱发生过退出时，列表与详情接口会返回独立的 `restartStatus` 对象（不改变 `state`），其中的 `restartState` 取值如下：
 
 | `restartState` | 含义 |
 | --- | --- |

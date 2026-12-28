@@ -40,7 +40,7 @@ Data plane HA focuses on **shrinking blast radius and speeding up recovery** by 
 | --- | --- | --- | --- |
 | Runtime disk I/O | Local XFS speed | **Local XFS read/write (near-local speed)** | FUSE shared writes + local read cache |
 | Cross-node warm resume (memory + disk) | No | **Yes** (async background sync to shared tier) | **Yes** |
-| Down-node cold rebuild (`evacuate`) | No | **Yes** (no `host-mount`) | **Yes** (same) |
+| Down-node cold rebuild (`evacuate`) | No | **Yes** (on by default; excludes `Never` and `host-mount`) | **Yes** (same) |
 | Storage daemon restart impact | No daemon | **`nvme` reconnects in kernel; VMs stay alive** (`nbd` breaks VMs) | FUSE restart breaks active VMs |
 | External HA requirements | None | **Dedicated HA metadata engine** (never share business Redis) + **external S3/COS** | Same |
 

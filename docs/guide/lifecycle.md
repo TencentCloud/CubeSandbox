@@ -251,7 +251,7 @@ By default, restarts are triggered solely by the container main process state â€
 
 ### Restart status (`restartStatus`)
 
-List and detail endpoints include an independent `restartStatus` object (which does not alter `state`). Its `restartState` values are:
+When `restartPolicy` is `OnFailure`/`Always` or the sandbox has exited, list and detail endpoints include an independent `restartStatus` object (which does not alter `state`). Its `restartState` values are:
 
 | `restartState` | Meaning |
 | --- | --- |
