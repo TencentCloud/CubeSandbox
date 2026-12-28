@@ -21,15 +21,14 @@ export async function fetchContributors({ retryServerErrors = false } = {}) {
   if (!response.ok) throw new Error(`HTTP ${response.status}`)
 
   const data = normalizeContributors(await response.json())
-  if (!isUsableSnapshot(data)) {
+  if (!isDisplayableSnapshot(data)) {
     throw new Error('Invalid contributor snapshot')
   }
   return data
 }
 
-function isUsableSnapshot(data) {
+function isDisplayableSnapshot(data) {
   return (
-    data?.stats?.contributors > 0 &&
     hasContributors(data) &&
     typeof data.generatedAt === 'string' &&
     Number.isFinite(Date.parse(data.generatedAt))
@@ -37,12 +36,22 @@ function isUsableSnapshot(data) {
 }
 
 export function shouldReplaceSnapshot(current, fresh) {
-  if (!isUsableSnapshot(fresh)) return false
-  return !isUsableSnapshot(current) || Date.parse(fresh.generatedAt) > Date.parse(current.generatedAt)
+  if (!isDisplayableSnapshot(fresh)) return false
+  // Partial stats are useful on first load, but must not displace a saved snapshot.
+  if (!isDisplayableSnapshot(current)) return true
+  const stats = fresh.stats
+  return (
+    stats?.contributors > 0 &&
+    stats.commits != null &&
+    stats.stars != null &&
+    Date.parse(fresh.generatedAt) > Date.parse(current.generatedAt)
+  )
 }
 
 export function hasContributors(data) {
-  return data.contributors.length > 0 || data.activeContributors.length > 0
+  return [data?.contributors, data?.activeContributors].some(
+    (rows) => Array.isArray(rows) && rows.length > 0
+  )
 }
 
 export function emptyContributorsData() {
@@ -81,19 +90,19 @@ function normalizeRows(rows) {
 }
 
 export function normalizeContributors(payload) {
-  if (!Array.isArray(payload?.contributors) || !payload.stats) return null
-  const stats = {
-    contributors: parseCount(payload.stats.contributors),
-    commits: parseCount(payload.stats.commits),
-    stars: parseCount(payload.stats.stars)
-  }
-  if (Object.values(stats).includes(null)) return null
+  if (!Array.isArray(payload?.contributors)) return null
+  const stats = payload.stats
 
   return {
     generatedAt: payload.generatedAt || null,
     repo: payload.repo || CONTRIBUTORS_REPO,
     htmlUrl: safeHttpUrl(payload.htmlUrl) || CONTRIBUTORS_REPO_URL,
-    stats,
+    stats: {
+      // A zero total contradicts a non-empty wall.
+      contributors: parseCount(stats?.contributors) || null,
+      commits: parseCount(stats?.commits),
+      stars: parseCount(stats?.stars)
+    },
     activeContributors: normalizeRows(payload.activeContributors),
     contributors: normalizeRows(payload.contributors)
   }

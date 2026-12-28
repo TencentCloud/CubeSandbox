@@ -96,15 +96,15 @@ const i18n = computed(() =>
 const numberLocale = computed(() => (isZh.value ? 'zh-CN' : 'en-US'))
 
 function formatNumber(value) {
-  return Number(value || 0).toLocaleString(numberLocale.value)
+  return value == null ? '—' : value.toLocaleString(numberLocale.value)
 }
 
 const stats = computed(() => {
   const raw = liveData.value?.stats || {}
   return [
-    { key: 'contributors', label: i18n.value.contributors, value: raw.contributors || 0 },
-    { key: 'commits', label: i18n.value.commits, value: raw.commits || 0 },
-    { key: 'stars', label: i18n.value.stars, value: raw.stars || 0 }
+    { key: 'contributors', label: i18n.value.contributors, value: raw.contributors },
+    { key: 'commits', label: i18n.value.commits, value: raw.commits },
+    { key: 'stars', label: i18n.value.stars, value: raw.stars }
   ]
 })
 
@@ -236,7 +236,9 @@ function onGridWheel(event) {
 function runCountUp(reduce) {
   const targets = stats.value.map((s) => s.value)
   const initial = displayed.value
-  if (reduce || targets.every((value, i) => value === initial[i])) {
+  // Arithmetic would turn an unknown count into a misleading zero.
+  const missingCount = targets.some((value, i) => value == null || initial[i] == null)
+  if (reduce || missingCount || targets.every((value, i) => value === initial[i])) {
     displayed.value = targets
     return
   }
