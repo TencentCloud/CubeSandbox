@@ -100,8 +100,10 @@ An empty ID or a language override on `RunCodeInContext` returns an error
 before sending code. For the default kernel, continue to use `RunCode`.
 
 Management calls use `Config.RequestTimeout`. Execution uses the caller's
-context and `RunCodeOptions.Timeout`. A 404 can mean the kernel was removed
-or the image lacks the endpoint. The SDK never silently falls back to the default kernel.
+context and `RunCodeOptions.Timeout`. A 404 can mean the kernel was removed,
+the image lacks the endpoint, or the sandbox itself is gone. These calls do not
+report it as `ErrSandboxNotFound`. The SDK never silently falls back to the
+default kernel.
 
 ## Commands
 
