@@ -5,8 +5,8 @@
 
 When one domain rule learns an address, CubeVS redirects TCP/80 and TCP/443
 for that IP to CubeEgress. A request whose SNI, Host, and destination IP are
-not themselves L7 targets then follows the L3 verdict CubeVS stored on the
-ingress session.
+not themselves L7 targets then follows the live L3 verdict returned by the
+cgroup GETSOCKOPT hook.
 """
 
 from __future__ import annotations

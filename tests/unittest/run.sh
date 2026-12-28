@@ -137,7 +137,7 @@ WITH_TESTS=(
 	# block_util explicitly. Runtime-KVM tests run in `hypervisor-kvm` below.
 	"hypervisor|Rust|1|make builder-run BUILDER_CMD='cd /workspace/hypervisor && cargo test --features kvm --lib --bins && cargo test -p block_util --lib'"
 	# Host-side CubeEgress unit tests: iptables-init, start.sh pin wait, and Lua.
-	# Needs luajit or lua on PATH, matching `make cubeegress-test`.
+	# Needs luajit on PATH, matching `make cubeegress-test`.
 	"cubeegress|Shell|0|make cubeegress-test"
 )
 

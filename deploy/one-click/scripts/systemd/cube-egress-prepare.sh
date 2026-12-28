@@ -41,9 +41,8 @@ CA_KEY="${CA_DIR}/cube-root-ca.key"
 PH_CERT="${CA_DIR}/placeholder.crt"
 PH_KEY="${CA_DIR}/placeholder.key"
 
-# CA keys stay root:8049 mode 0640. CubeEgress workers stay root, so
-# uid 0 can read those keys. Keep the historical group so existing hosts
-# and CUBE_EGRESS_WORKER_GID overrides continue to install the same mode.
+# CA keys stay root:8049 mode 0640. CubeEgress workers run as cube-egress
+# (gid 8049) and read those keys through the group bit.
 WORKER_GID="${CUBE_EGRESS_WORKER_GID:-8049}"
 
 TEMP_FILES=()
@@ -199,7 +198,7 @@ else
   openssl req -x509 \
     -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
     -days 36500 -nodes -batch \
-    -subj '/CN=cube-proxy-placeholder' \
+    -subj '/CN=cube-egress-placeholder' \
     -keyout "${tmp_pkey}" \
     -out "${tmp_pcrt}"
   install -m 0644 -o root -g root "${tmp_pcrt}" "${PH_CERT}"
@@ -212,12 +211,12 @@ ls -la "${CA_DIR}" >&2
 
 # Also create the audit log dir so the container's start.sh chown step
 # is a no-op rather than a fresh chown (and CAP_CHOWN failure path).
-# Workers stay root, so the audit dir is owned by root.
+# Workers run as cube-egress, so the audit dir is owned by 8049.
 AUDIT_DIR="${CUBE_EGRESS_AUDIT_DIR:-/data/log/cube-egress}"
 mkdir -p "${AUDIT_DIR}"
-chown 0:0 "${AUDIT_DIR}"
+chown 8049:8049 "${AUDIT_DIR}"
 chmod 0755 "${AUDIT_DIR}"
-log "audit dir ${AUDIT_DIR} ready (owner 0:0)"
+log "audit dir ${AUDIT_DIR} ready (owner 8049:8049)"
 
 # Wait for Cubelet's embedded network runtime policy bootstrap endpoint before
 # letting cube-egress start. cube-egress's lua/init_worker_phase fires

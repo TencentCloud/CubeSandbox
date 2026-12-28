@@ -548,10 +548,11 @@ function _M.decide()
     end
 
     -- No L7 rule matched. If this request is not itself an L7 target,
-    -- honour the L3 verdict CubeVS stamped on the ingress session: a shared
-    -- destination IP learned by another domain must not narrow allow_out.
+    -- honour the live L3 verdict returned by the cgroup GETSOCKOPT hook:
+    -- a shared destination IP learned by another domain must not narrow
+    -- allow_out, and DNS learn / TTL expiry are visible on this request.
     if not identity_is_l7_target(p, ctx) and
-        bpf_session.l3_fallback_allowed(ctx.sandbox_ip, ctx.sandbox_port, ctx.dst_ip, ctx.dst_port) then
+        bpf_session.l3_fallback_allowed() then
         decision.reason = "l3_fallback"
         return allow(decision)
     end

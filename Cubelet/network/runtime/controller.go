@@ -324,6 +324,10 @@ func initCubeVS(cfg Config, device *systemnet.HostDevice, cubeDev *systemnet.Cub
 	if err := telnet.CheckProbeSocketMark(); err != nil {
 		CubeLog.WithContext(context.Background()).Errorf("probe SO_MARK preflight failed; internal probes will not be isolated from idle activity: %v", err)
 	}
+	// CubeEgress reads the live L3 fallback verdict through a cgroup
+	// GETSOCKOPT hook. Attach runs in the background so Cubelet startup
+	// does not wait for the CubeEgress container.
+	cubevs.StartL3FallbackSockopt(params.MVMGatewayIP)
 	if err := cubevs.SetSNATIPs([]*cubevs.SNATIP{{
 		Ifindex: snatIfindex,
 		IP:      snatIP,

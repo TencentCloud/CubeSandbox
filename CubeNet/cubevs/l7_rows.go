@@ -11,7 +11,7 @@ import (
 // Rows written by the previous release are (ip, port, TCP)/56, and older
 // releases wrote (ip, port)/48. They are not kept: recover converges each
 // restored sandbox to /58 after the new TAP program is attached, then bumps
-// policy_version so established L7 flows restamp. Snapshot load and every
+// policy_version so established L7 flows are rechecked. Snapshot load and every
 // converge rewrite leftover learned /56 and /48 L7 rows in AdoptedDynamic
 // to /58 as well, keeping the same IP, port, flags, scheme and TTL. Until
 // that rewrite the new program still honours leftover /56 and /48 L7 rows

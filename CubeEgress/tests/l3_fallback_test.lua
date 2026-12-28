@@ -138,7 +138,7 @@ assert(ngx.ctx.cube_decision.allow == true)
 assert(ngx.ctx.cube_decision.rule_id == "a")
 assert(ngx.ctx.cube_decision.reason ~= "l3_fallback")
 
--- Unnamed identity on the shared IP uses the ingress L3 verdict.
+-- Unnamed identity on the shared IP uses the live L3 fallback verdict.
 reset_request({ sni = "b.vip.com", host = "b.vip.com" })
 access.decide()
 assert(exit_code == nil)

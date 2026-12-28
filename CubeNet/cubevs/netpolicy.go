@@ -1332,14 +1332,14 @@ func UpdateTAPDevicePolicy(ifindex uint32, opts MVMOptions) error {
 
 // ConvergeAndBumpPolicyVersion rewrites this TAP's allow_out rows to the
 // current /58 L7 form, then advances policy_version so established flows
-// restamp on the next packet. Call only after the new TAP program is attached.
+// are rechecked on the next packet. Call only after the new TAP program is
+// attached.
 //
 // GetNetPolicyManager reconciles on first load. Snapshot-loss adoption
 // rewrites leftover learned L7 rows to /58 and converges, and a present
 // snapshot rewrites leftover AdoptedDynamic L7 rows on load and converge.
 // This still forces a converge before the bump so recover does not depend
-// on that first-load path. The bump is unconditional: old L7 sessions keep
-// l3_fallback=0 until a generation change restamps them.
+// on that first-load path.
 func ConvergeAndBumpPolicyVersion(ifindex uint32) error {
 	mgr, err := GetNetPolicyManager(ifindex)
 	if err != nil {

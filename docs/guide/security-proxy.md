@@ -90,8 +90,8 @@ rewrite request/response data legitimately.
 Each rule has a `match` object listing the conditions it applies to,
 and an `action` saying what to do when the conditions all match.
 First-match-wins. A request that matches no L7 rule is denied,
-unless the request identity is not an L7 target and CubeVS recorded
-an L3 allow on the ingress session.
+unless the request identity is not an L7 target and the live L3
+verdict allows that destination.
 
 ```python
 from cubesandbox import Sandbox, Rule, Match, Action
@@ -221,28 +221,27 @@ A deny action returns HTTP 403 from CubeEgress without contacting the
 upstream. The sandbox may already have resolved the destination via DNS.
 
 If no L7 rule matches and the request identity is not an L7 target,
-CubeEgress falls back to the L3 verdict CubeVS stored on the ingress session.
-That verdict is the sandbox L3 result: `allow_out`, then `deny_out`, then
-default allow. That is what lets `b.vip.com` keep the sandbox L3 verdict
-when another domain such as `a.vip.com` has already made the shared IP an
-L7 intercept. Fallback only applies that L3 allow or deny. It does not
-run L7 `inject`, `method`, `path`, or per-rule audit. A request is an
-L7 target when its SNI, Host, or destination IP matches any rule `host`
-or `sni`, including deny rules. CubeEgress ignores one trailing DNS dot
-on the request Host and SNI, so `a.vip.com.` is the same L7 identity as
-`a.vip.com`. A rule that omits both `host` and `sni` does not make any
-request an L7 target; if that traffic still reaches CubeEgress because
-another name learned the shared IP, an unmatched request follows L3.
-Connecting to a literal IP such as `https://10.99.1.1` is not an L7
-target unless a rule names that IP, so those requests also follow L3.
-An IP literal in a rule closes fallback
-for that destination IP. A `*` rule closes fallback for every request,
-including IP literals.
-The fallback bit is cached on the TCP connection: DNS learning or TTL
-expiry does not change an already established connection until CubeVS
-restamps the session. After Cubelet recover re-attaches the TAP program,
-it converges L7 rows to `/58` and bumps `policy_version` so established
-L7 sessions restamp. See [Egress Network Policy](./network-policy.md).
+CubeEgress falls back to the live L3 verdict. Cubelet's GETSOCKOPT
+program recomputes that verdict from the current maps: `allow_out`,
+then `deny_out`, then default allow. That is what lets `b.vip.com`
+keep the sandbox L3 verdict when another domain such as `a.vip.com`
+has already made the shared IP an L7 intercept. Fallback only applies
+that L3 allow or deny. It does not run L7 `inject`, `method`, `path`,
+or per-rule audit. A request is an L7 target when its SNI, Host, or
+destination IP matches any rule `host` or `sni`, including deny rules.
+CubeEgress ignores one trailing DNS dot on the request Host and SNI,
+so `a.vip.com.` is the same L7 identity as `a.vip.com`. A rule that
+omits both `host` and `sni` does not make any request an L7 target;
+if that traffic still reaches CubeEgress because another name learned
+the shared IP, an unmatched request follows L3. Connecting to a
+literal IP such as `https://10.99.1.1` is not an L7 target unless a
+rule names that IP, so those requests also follow L3. An IP literal
+in a rule closes fallback for that destination IP. A `*` rule closes
+fallback for every request, including IP literals. Each forwarded
+request sees the current maps, so DNS learning or TTL expiry takes
+effect on the next request. After Cubelet recover re-attaches the TAP
+program, it converges L7 rows to `/58` and bumps `policy_version` so
+established L7 sessions are rechecked. See [Egress Network Policy](./network-policy.md).
 
 ## Credential injection
 
@@ -636,14 +635,17 @@ server {
 
 The lua files are baked into the cube-egress container image.
 After the node is already on this release, rebuild the image and
-restart the unit. The installed systemd start path already mounts
-`/sys/fs/bpf` read-only and grants `CAP_SYS_ADMIN` so workers that
-stay root can look up `ingress_sessions`.
-CubeEgress waits up to 60 seconds for `/sys/fs/bpf/ingress_sessions`.
-If that pin is still missing, startup fails and CubeEgress does not
+restart the unit. Cubelet loads a cgroup GETSOCKOPT program onto the
+CubeEgress cgroup and pins the link, so a Cubelet restart leaves the
+hook in place. Each forwarded request calls `getsockopt(SO_MARK)`;
+the program recomputes the current L3 fallback from the live policy
+maps. CubeEgress workers run as `cube-egress` and do not mount bpffs.
+CubeEgress waits up to 60 seconds for
+`/data/log/cube-egress/.l3-fallback-ready`.
+If that file is still missing, startup fails and CubeEgress does not
 serve L7 traffic. After Cubelet recover re-attaches the TAP program,
 it converges L7 rows to `/58` and bumps `policy_version` so established
-L7 sessions restamp `l3_fallback`:
+L7 sessions are rechecked:
 
 ```bash
 cd CubeEgress && make build         # rebuilds the image

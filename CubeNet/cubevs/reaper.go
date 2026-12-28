@@ -249,11 +249,10 @@ func egressSession(key *sessionKey, value *natSession, now uint64) string {
 }
 
 type ingressSessionValue struct {
-	Version    uint32
-	VMIP       uint32
-	VMPort     uint16
-	L3Fallback uint8
-	Reserved   [5]uint8
+	Version  uint32
+	VMIP     uint32
+	VMPort   uint16
+	Reserved [6]uint8
 }
 
 // StartSessionReaper starts a goroutine that will periodically
