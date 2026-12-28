@@ -179,6 +179,9 @@ func TestCodeContextRejectsHTML(t *testing.T) {
 		{"labeled text/plain", "text/plain", page, 200},
 		{"no content type", "", page, 200},
 		{"html 404", "text/plain", page + strings.Repeat("x", 8<<10), 404},
+		{"html 502", "text/html", "<html>portal: upstream not found</html>", 502},
+		{"unlabeled html 502", "", page, 502},
+		{"html 403", "text/html", "<html>portal</html>", 403},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := NewClient(Config{}, WithHTTPClient(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -196,6 +199,9 @@ func TestCodeContextRejectsHTML(t *testing.T) {
 				var api *APIError
 				if !errors.As(err, &api) || !strings.Contains(api.Message, "received HTML instead of a code interpreter response") || strings.Contains(api.Message, "portal") {
 					t.Errorf("want a routing diagnostic, got %v", err)
+				}
+				if got, want := errors.Is(err, ErrAuthentication), tc.status == 403; got != want {
+					t.Errorf("ErrAuthentication = %v, want %v: %v", got, want, err)
 				}
 			}
 		})

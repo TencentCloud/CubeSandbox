@@ -159,18 +159,20 @@ func checkCodeContextResponse(resp *http.Response) error {
 		}
 		return nil
 	}
+	// An HTML error page came from a gateway or portal, not the interpreter.
+	// Report that instead of putting the page into the error message.
+	peek, _ := io.ReadAll(io.LimitReader(resp.Body, maxRoutingPagePeekBytes))
+	trimmed := bytes.TrimSpace(peek)
+	// As in isRoutingPage, a JSON error cut off by the peek limit is not
+	// evidence of HTML, whatever the Content-Type says.
+	truncatedJSON := len(trimmed) > 0 && trimmed[0] == '{' && !json.Valid(trimmed)
+	if !truncatedJSON && (responseMediaType(resp) == "text/html" || hasHTMLPrefix(trimmed)) && !looksLikeJSONErrorDocument(trimmed) {
+		return codeContextHTMLError(resp.StatusCode, resp)
+	}
+	resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(peek), resp.Body))
 	// An interpreter 404 can mean a removed kernel or an unsupported
 	// /contexts route. Neither proves that the sandbox has disappeared.
 	if resp.StatusCode == http.StatusNotFound {
-		peek, _ := io.ReadAll(io.LimitReader(resp.Body, maxRoutingPagePeekBytes))
-		trimmed := bytes.TrimSpace(peek)
-		// As in isRoutingPage, a JSON error cut off by the peek limit is not
-		// evidence of HTML, whatever the Content-Type says.
-		truncatedJSON := len(trimmed) > 0 && trimmed[0] == '{' && !json.Valid(trimmed)
-		if !truncatedJSON && (responseMediaType(resp) == "text/html" || hasHTMLPrefix(trimmed)) && !looksLikeJSONErrorDocument(trimmed) {
-			return codeContextHTMLError(resp.StatusCode, resp)
-		}
-		resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(peek), resp.Body))
 		msg := readErrorMessage(resp)
 		if msg == "" {
 			msg = "code context or interpreter endpoint not found"
@@ -203,9 +205,13 @@ func peekBodyStart(resp *http.Response) ([]byte, error) {
 }
 
 func codeContextHTMLError(statusCode int, resp *http.Response) *APIError {
+	kind := apiErrorKindAPI
+	if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
+		kind = apiErrorKindAuthentication
+	}
 	return &APIError{
 		StatusCode: statusCode,
-		Kind:       apiErrorKindAPI,
+		Kind:       kind,
 		Message: fmt.Sprintf("received HTML instead of a code interpreter response (content-type %q); check whether CUBE_PROXY_NODE_IP is configured or if the data-plane endpoint points to a web service",
 			resp.Header.Get("Content-Type")),
 	}
