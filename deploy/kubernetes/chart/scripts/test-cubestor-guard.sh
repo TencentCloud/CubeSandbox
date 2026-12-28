@@ -504,40 +504,25 @@ if printf '%s\n' "$cubestor_body" | awk '/containers:/,0' | grep -q 'limits:'; t
   exit 1
 fi
 
-# Zero integer overrides (sharedFallbackLow=0, reclaim=0) must be emitted rather than swallowed by default "".
+# Legacy fallback values must not affect reclaim validation or reach cubestor.conf.
 helm template cs-zero "$CHART_DIR" $COMMON_SETS \
   --set cubeCubestor.enabled=true \
   --set cubeCubestor.daemon.reclaim=0 \
+  --set cubeCubestor.daemon.sharedFallbackHigh=4096 \
   --set cubeCubestor.daemon.sharedFallbackLow=0 \
   --set cubeCubestor.daemon.reclaimLowMB=1024 \
   --set cubeCubestor.daemon.reclaimHighMB=2048 > "$TMP_DIR/zero.yaml"
 grep -q 'reclaim = 0' "$TMP_DIR/zero.yaml" \
   || { echo "reclaim=0 must be rendered in cubestor.conf" >&2; exit 1; }
-grep -q 'shared-fallback-low = 0' "$TMP_DIR/zero.yaml" \
-  || { echo "sharedFallbackLow=0 must be rendered in cubestor.conf" >&2; exit 1; }
+if grep -q 'shared-fallback-' "$TMP_DIR/zero.yaml"; then
+  echo "legacy shared fallback settings reached cubestor.conf" >&2
+  exit 1
+fi
 
-# Reclaim / shared-fallback watermark validation matches cubestord invariants.
-expect_fail cs-reclaim-below-default-fallback "at least twice effective sharedFallbackLow" \
-  --set cubeCubestor.enabled=true \
-  --set cubeCubestor.daemon.reclaimLowMB=1024 \
-  --set cubeCubestor.daemon.reclaimHighMB=2048
-expect_fail cs-reclaim-below-fallback-high "must be greater than effective sharedFallbackHigh" \
-  --set cubeCubestor.enabled=true \
-  --set cubeCubestor.daemon.sharedFallbackLow=512 \
-  --set cubeCubestor.daemon.sharedFallbackHigh=1536 \
-  --set cubeCubestor.daemon.reclaimLowMB=1536 \
-  --set cubeCubestor.daemon.reclaimHighMB=3072
 expect_fail cs-reclaim-inverted "must be greater than reclaimLowMB" \
   --set cubeCubestor.enabled=true \
   --set cubeCubestor.daemon.reclaimLowMB=10240 \
   --set cubeCubestor.daemon.reclaimHighMB=10240
-expect_fail cs-fallback-high-without-low "must be > 0 when sharedFallbackHigh is set" \
-  --set cubeCubestor.enabled=true \
-  --set cubeCubestor.daemon.sharedFallbackLow=0 \
-  --set cubeCubestor.daemon.sharedFallbackHigh=1024
-expect_fail cs-non-numeric-fallback "must be a non-negative integer" \
-  --set cubeCubestor.enabled=true \
-  --set-string cubeCubestor.daemon.sharedFallbackLow=abc
 expect_fail cs-non-numeric-reclaim-low "must be a non-negative integer" \
   --set cubeCubestor.enabled=true \
   --set-string cubeCubestor.daemon.reclaimLowMB=abc
@@ -730,6 +715,21 @@ grep -Fq 'NOTE (Cubestor worker threads):' "$TMP_DIR/notes-upgrade-auto.txt" \
   || { echo "upgrade NOTES.txt must explain auto-derived worker threads" >&2; exit 1; }
 grep -Fq 'auto-derives worker threads from online CPUs' "$TMP_DIR/notes-upgrade-auto.txt" \
   || { echo "upgrade NOTES.txt must mention CPU auto-derivation" >&2; exit 1; }
+if grep -Fq "NOTE (Cubestor shared write fallback)" "$TMP_DIR/notes-upgrade-auto.txt"; then
+  echo "upgrade without legacy shared fallback keys must not warn about fallback" >&2
+  exit 1
+fi
+render_notes --is-upgrade --set cubeCubestor.daemon.sharedFallbackLow=0 > "$TMP_DIR/notes-fallback.txt"
+grep -Fq "NOTE (Cubestor shared write fallback)" "$TMP_DIR/notes-fallback.txt" \
+  || { echo "upgrade must warn about legacy shared fallback settings" >&2; exit 1; }
+render_notes --is-upgrade --set-string cubeCubestor.daemon.sharedFallbackLow= > "$TMP_DIR/notes-fallback-empty.txt"
+grep -Fq "NOTE (Cubestor shared write fallback)" "$TMP_DIR/notes-fallback-empty.txt" \
+  || { echo "upgrade must warn when stale empty sharedFallbackLow key remains" >&2; exit 1; }
+render_notes --is-upgrade --set cubeCubestor.daemon.sharedFallbackLow=null --set cubeCubestor.daemon.sharedFallbackHigh=null > "$TMP_DIR/notes-fallback-null.txt"
+if grep -Fq "NOTE (Cubestor shared write fallback)" "$TMP_DIR/notes-fallback-null.txt"; then
+  echo "upgrade clearing legacy shared fallback keys with null must not warn" >&2
+  exit 1
+fi
 render_notes --is-upgrade --set cubeCubestor.daemon.threads=16 > "$TMP_DIR/notes-upgrade-16.txt"
 grep -Fq 'cubeCubestor.daemon.threads=16 (previous default) is still set' "$TMP_DIR/notes-upgrade-16.txt" \
   || { echo "upgrade NOTES.txt with legacy threads=16 must hint how to switch to auto" >&2; exit 1; }

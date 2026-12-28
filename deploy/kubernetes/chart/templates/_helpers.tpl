@@ -1883,12 +1883,6 @@ reclaim-high = {{ $dm.reclaimHighMB }}
 {{- if and (hasKey $dm "reclaimInterval") (not (kindIs "invalid" $dm.reclaimInterval)) (ne (toString $dm.reclaimInterval) "") }}
 reclaim-interval = {{ $dm.reclaimInterval }}
 {{- end }}
-{{- if and (hasKey $dm "sharedFallbackLow") (not (kindIs "invalid" $dm.sharedFallbackLow)) (ne (toString $dm.sharedFallbackLow) "") }}
-shared-fallback-low = {{ $dm.sharedFallbackLow }}
-{{- end }}
-{{- if and (hasKey $dm "sharedFallbackHigh") (not (kindIs "invalid" $dm.sharedFallbackHigh)) (ne (toString $dm.sharedFallbackHigh) "") }}
-shared-fallback-high = {{ $dm.sharedFallbackHigh }}
-{{- end }}
 {{- if ne (toString ($dm.sharedCache | default "")) "" }}
 shared-cache = {{ $dm.sharedCache }}
 {{- end }}
