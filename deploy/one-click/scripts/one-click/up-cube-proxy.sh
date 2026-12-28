@@ -28,7 +28,22 @@ GLOBAL_CONF="${PROXY_DIR}/global.conf"
 COMPOSE_TEMPLATE="${PROXY_DIR}/docker-compose.yaml.template"
 COMPOSE_FILE="${PROXY_DIR}/docker-compose.yaml"
 
-CUBE_PROXY_IMAGE="${CUBE_SANDBOX_CUBE_PROXY_IMAGE:?set a matching Master-wake capable Proxy image}"
+# Image resolution priority mirrors cube-egress / cubestord:
+#   1. CUBE_SANDBOX_CUBE_PROXY_IMAGE (explicit operator override)
+#   2. MIRROR=cn  -> cube-sandbox-cn.tencentcloudcr.com (China-region)
+#   3. default    -> cube-sandbox-int.tencentcloudcr.com (international)
+#
+# Published by CubeProxy/Makefile's `make push` / release workflow to both
+# registries under the release tag (kept in sync by scripts/bump-image.sh).
+CUBE_PROXY_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-proxy:v0.9.1"
+CUBE_PROXY_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-proxy:v0.9.1"
+if [[ -n "${CUBE_SANDBOX_CUBE_PROXY_IMAGE:-}" ]]; then
+  CUBE_PROXY_IMAGE="${CUBE_SANDBOX_CUBE_PROXY_IMAGE}"
+elif [[ "${MIRROR:-}" == "cn" ]]; then
+  CUBE_PROXY_IMAGE="${CUBE_PROXY_IMAGE_CN_DEFAULT}"
+else
+  CUBE_PROXY_IMAGE="${CUBE_PROXY_IMAGE_INT_DEFAULT}"
+fi
 CUBE_PROXY_CONTAINER_NAME="${CUBE_PROXY_CONTAINER_NAME:-cube-proxy}"
 CUBE_SANDBOX_NODE_IP="${CUBE_SANDBOX_NODE_IP:-}"
 CUBE_PROXY_REDIS_IP="${CUBE_PROXY_REDIS_IP:-127.0.0.1}"
@@ -348,6 +363,15 @@ for entry in "${proxy_ports[@]}"; do
   fi
 done
 
+# Verify the resolved image supports Master-wake before replacing the running
+# proxy so a stale custom override cannot silently break cold-route wakes.
+verify_cube_proxy_master_wake_support() {
+  local image="$1"
+  if ! docker run --rm --entrypoint test "${image}" -f /usr/local/openresty/nginx/conf/includes/master_wake.inc >/dev/null 2>&1; then
+    die "cube-proxy image ${image} is incompatible (missing Master-wake support); use a release-matched image or update CUBE_SANDBOX_CUBE_PROXY_IMAGE"
+  fi
+}
+
 # Prefer an exact local image reference. This supports preloaded/offline images
 # and avoids blocking startup on a registry lookup for operator overrides such
 # as CUBE_SANDBOX_CUBE_PROXY_IMAGE=cube-proxy:<local-tag>.
@@ -356,8 +380,9 @@ if docker_image_exists "${CUBE_PROXY_IMAGE}"; then
 else
   log "local image not found; pulling ${CUBE_PROXY_IMAGE}"
   docker pull "${CUBE_PROXY_IMAGE}" >/dev/null || \
-    die "pull failed for ${CUBE_PROXY_IMAGE} and no local copy is cached; check registry reachability, credentials and CUBE_SANDBOX_CUBE_PROXY_IMAGE"
+    die "pull failed for ${CUBE_PROXY_IMAGE} and no local copy is cached; check registry reachability and credentials (or set MIRROR=cn / CUBE_SANDBOX_CUBE_PROXY_IMAGE)"
 fi
+verify_cube_proxy_master_wake_support "${CUBE_PROXY_IMAGE}"
 
 if [[ "${COMPOSE_DETACH}" == "0" ]]; then
   compose_run up cube-proxy

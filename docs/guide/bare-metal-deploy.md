@@ -14,7 +14,6 @@ If you plan to use Cube Sandbox in a production environment, please refer to the
 - **Linux kernel ≥ 5.4** (`uname -r`)
 - `/dev/kvm` present and read/writable (`ls -la /dev/kvm`)
 - **Root access**
-- For one-click installation, provision the [lifecycle credentials](./quickstart.md#prerequisites) before running the installer, even on an all-in-one host.
 - **Docker** installed and running
 - Internet access (for downloading release packages and Docker images)
 - RAM ≥ 8 GB, free disk ≥ 50 GB
@@ -40,9 +39,13 @@ curl -sL https://cnb.cool/CubeSandbox/CubeSandbox/-/git/raw/master/deploy/one-cl
 
 ### ARM64 (aarch64) Hosts
 
-::: warning online-install.sh ARM64 support coming soon
-The `online-install.sh` one-command installer currently auto-discovers **x86_64** packages only. ARM64 support in `online-install.sh` will be available in an upcoming release. For now, ARM64 users should follow the manual steps below.
-:::
+Run as root (the script detects the host architecture and downloads the matching ARM64 package):
+
+```bash
+curl -sL https://cnb.cool/CubeSandbox/CubeSandbox/-/git/raw/master/deploy/one-click/online-install.sh | MIRROR=cn bash
+```
+
+Alternatively, download the ARM64 package manually:
 
 **Step 1:** Go to the release page for your region, find the latest release that includes ARM64 assets, and download the `cube-sandbox-one-click-*-arm64.tar.gz` package:
 

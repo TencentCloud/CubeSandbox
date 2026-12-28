@@ -186,9 +186,9 @@ cp env.example .env
 
 2. **Configure `.env` for your offline environment:**
 
-Adjust the node IP, external MySQL/Redis settings (if used) and PVM toggle. Provision the [one-click lifecycle credentials](./quickstart.md#prerequisites) on the target hosts, not in the image archive or shared `.env`.
+Adjust the node IP, external MySQL/Redis settings (if used) and PVM toggle. If pre-provisioning lifecycle credentials (e.g. for multi-node or upgrade setups), see [one-click setup](https://github.com/tencentcloud/CubeSandbox/blob/master/deploy/one-click/README.md#lifecycle-prerequisites-control-and-compute-hosts); never put credentials in the image archive or shared `.env`.
 
-- **If you pre-loaded images via `docker load`**: explicitly set `CUBE_SANDBOX_CUBE_PROXY_IMAGE` to the matching release's local image reference. Other default `-int` images do not need an override; set `MIRROR=cn` if you loaded the corresponding `-cn` images.
+- **If you pre-loaded images via `docker load`**: default `-int` images (including `cube-proxy`) work without an override; set `MIRROR=cn` if you loaded the corresponding `-cn` images. Optionally set `CUBE_SANDBOX_CUBE_PROXY_IMAGE` to pin a custom local reference or digest.
 - **If you use an internal registry**: set the override variables in `.env` (example):
 
 ```bash

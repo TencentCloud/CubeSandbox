@@ -49,10 +49,10 @@ setup() {
   NVME_PORT=4420
   NBD_PORT=10809
   UBLK_PORT=10810
-  NVME_IO_QUEUES=4
+  IO_QUEUES=""
   unset CUBE_CUBESTOR_RECLAIM CUBE_CUBESTOR_RECLAIM_LOW CUBE_CUBESTOR_RECLAIM_HIGH \
     CUBE_CUBESTOR_RECLAIM_INTERVAL CUBE_CUBESTOR_SYNC_IOPS CUBE_CUBESTOR_SYNC_BANDWIDTH \
-    CUBE_CUBESTOR_THREADS
+    CUBE_CUBESTOR_THREADS CUBE_CUBESTOR_IO_QUEUES CUBE_CUBESTOR_NVME_IO_QUEUES
   write_cubestor_conf >/dev/null
 }
 
@@ -153,6 +153,33 @@ for bad_threads in 0 -4 abc 1.5; do
     || fail "invalid CUBE_CUBESTOR_THREADS='${bad_threads}' error must explain positive integer requirement"
 done
 unset CUBE_CUBESTOR_THREADS
+
+echo "== all frontends emit default io-queues = 4 and honor CUBE_CUBESTOR_IO_QUEUES / legacy fallback"
+for fe in nvme nbd ublk; do
+  setup
+  FRONTEND_TYPE="${fe}"
+  write_cubestor_conf >/dev/null
+  grep -qx "type = ${fe}" "${CUBESTOR_CONF}" || fail "${fe} frontend type not written"
+  grep -qx 'io-queues = 4' "${CUBESTOR_CONF}" || fail "${fe} frontend must default to io-queues = 4"
+  export CUBE_CUBESTOR_IO_QUEUES=8
+  write_cubestor_conf >/dev/null
+  grep -qx 'io-queues = 8' "${CUBESTOR_CONF}" || fail "${fe} frontend must honor CUBE_CUBESTOR_IO_QUEUES=8"
+  unset CUBE_CUBESTOR_IO_QUEUES
+done
+setup
+export CUBE_CUBESTOR_NVME_IO_QUEUES=6
+write_cubestor_conf >/dev/null
+grep -qx 'io-queues = 6' "${CUBESTOR_CONF}" || fail "legacy CUBE_CUBESTOR_NVME_IO_QUEUES must still act as fallback"
+unset CUBE_CUBESTOR_NVME_IO_QUEUES
+for bad_q in 0 -2 129 abc; do
+  export CUBE_CUBESTOR_IO_QUEUES="${bad_q}"
+  if ( write_cubestor_conf ) >"${TMP_DIR}/bad-q.out" 2>&1; then
+    fail "invalid CUBE_CUBESTOR_IO_QUEUES='${bad_q}' must be rejected"
+  fi
+  grep -Fq 'CUBE_CUBESTOR_IO_QUEUES must be an integer in 1..=128' "${TMP_DIR}/bad-q.out" \
+    || fail "invalid CUBE_CUBESTOR_IO_QUEUES='${bad_q}' error must explain range"
+done
+unset CUBE_CUBESTOR_IO_QUEUES
 
 echo "== ublk emits default port 10810 and unsupported frontends fail fast"
 setup

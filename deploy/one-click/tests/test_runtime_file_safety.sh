@@ -1277,12 +1277,15 @@ test_cubestor_release_and_runtime_wiring() {
 CUBE_CUBESTOR_CONTROL_SOCKET=/run/cubestord.ctl
 CUBE_CUBESTOR_CUBESTORD_PATH=/usr/local/bin/cubestord
 CUBE_CUBESTOR_THREADS=16
+CUBE_CUBESTOR_NVME_IO_QUEUES=8
 CUBE_CUBESTOR_CUBESTORD_IMAGE=
 EOF
   merge_env_three_way "${env_example}" "${old_env}" "" "" "${merged_env}" "${merged_diff}" 2>/dev/null
   assert_contains "${merged_env}" 'CUBE_CUBESTOR_CONTROL_SOCKET=/run/cubestor/cubestord.ctl'
   assert_contains "${merged_env}" 'CUBE_CUBESTOR_CUBESTORD_IMAGE=cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:'
   assert_not_contains "${merged_env}" 'CUBE_CUBESTOR_CUBESTORD_PATH'
+  assert_contains "${merged_env}" 'CUBE_CUBESTOR_IO_QUEUES=8'
+  assert_not_contains "${merged_env}" 'CUBE_CUBESTOR_NVME_IO_QUEUES'
   if grep -Eq '^CUBE_CUBESTOR_THREADS=' "${merged_env}"; then
     fail "legacy default CUBE_CUBESTOR_THREADS=16 must be commented out on upgrade"
   fi
@@ -1610,7 +1613,41 @@ EOF
   assert_contains "${backup}/${config}" "deny_enabled: true"
 )
 
+test_cube_proxy_default_image_and_capability_check() (
+  local proxy="${ONE_CLICK_DIR}/scripts/one-click/up-cube-proxy.sh"
+  local install_sh="${ONE_CLICK_DIR}/install.sh"
+  local bump_sh="${ONE_CLICK_DIR}/../../scripts/bump-image.sh"
+
+  assert_contains "${proxy}" 'CUBE_PROXY_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-proxy:'
+  assert_contains "${proxy}" 'CUBE_PROXY_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-proxy:'
+  assert_contains "${proxy}" 'elif [[ "${MIRROR:-}" == "cn" ]]; then'
+  assert_contains "${proxy}" 'verify_cube_proxy_master_wake_support "${CUBE_PROXY_IMAGE}"'
+  assert_contains "${proxy}" 'master_wake.inc'
+  assert_not_contains "${proxy}" 'CUBE_PROXY_IMAGE="${CUBE_SANDBOX_CUBE_PROXY_IMAGE:?'
+  assert_not_contains "${install_sh}" 'set CUBE_SANDBOX_CUBE_PROXY_IMAGE to a matching Master-wake capable Proxy image'
+  assert_contains "${install_sh}" 'remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_CUBE_PROXY_IMAGE"'
+  assert_contains "${bump_sh}" 'deploy/one-click/scripts/one-click/up-cube-proxy.sh'
+
+  local fn_src
+  fn_src="$(sed -n '/^verify_cube_proxy_master_wake_support() {/,/^}/p' "${proxy}")"
+  [[ -n "${fn_src}" ]] || fail "verify_cube_proxy_master_wake_support not found in ${proxy}"
+  eval "${fn_src}"
+  die() { printf '[die] %s\n' "$*" >&2; exit 42; }
+  docker() {
+    [[ "$1" == "run" && "$2" == "--rm" && "$3" == "--entrypoint" && "$4" == "test" ]] || return 2
+    [[ "$6" == "-f" && "$7" == "/usr/local/openresty/nginx/conf/includes/master_wake.inc" ]] || return 2
+    [[ "${FAKE_HAS_MASTER_WAKE}" == "1" ]]
+  }
+  FAKE_HAS_MASTER_WAKE=1 verify_cube_proxy_master_wake_support "cube-proxy:good"
+  local err="${TMP_DIR}/proxy-cap.err"
+  if ( FAKE_HAS_MASTER_WAKE=0 verify_cube_proxy_master_wake_support "cube-proxy:old" ) 2>"${err}"; then
+    fail "verify_cube_proxy_master_wake_support must reject incompatible image"
+  fi
+  assert_contains "${err}" "cube-proxy image cube-proxy:old is incompatible"
+)
+
 test_cubelet_config_staging_wiring
 test_cubelet_config_staging
+test_cube_proxy_default_image_and_capability_check
 
 echo "runtime file safety tests OK"

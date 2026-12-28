@@ -330,6 +330,7 @@ NBD options:
 | `--blocksize` | volume block size | Kernel logical block size |
 | `--readonly` | writable | Attach read-only |
 | `--reclaimable` | false | Mark the attached overlay volume `READONLY \| RECLAIMABLE` via the daemon control socket while the daemon holds the file lock (requires `--readonly`) |
+| `--io-queues` | configured `io-queues` (default 4) | Number of NBD connections per device (`1..=128`, capped at runtime to `min(online CPUs, threads)`); `--nr-io-queues` is an alias |
 
 NVMe options:
 
@@ -342,7 +343,7 @@ NVMe options:
 | `--reconnect-delay` | kernel default | `reconnect_delay` (seconds) |
 | `--ctrl-loss-tmo` | kernel default | `ctrl_loss_tmo` (seconds, `-1` = unlimited) |
 | `--keep-alive-tmo` | kernel default | `keep_alive_tmo` (seconds) |
-| `--io-queues` | kernel default | `nr_io_queues` (`--nr-io-queues` is an alias) |
+| `--io-queues` | configured `io-queues` (default 4) | `nr_io_queues` (`1..=128`, capped at runtime to `min(online CPUs, threads)`); `--nr-io-queues` is an alias |
 
 NVMe connects and disconnects directly via `/dev/nvme-fabrics` and `/sys/class/nvme` (requires `nvme_tcp` / `nvme_fabrics` kernel modules; does not depend on external `nvme-cli`). NBD's `--device` is rejected for NVMe.
 
@@ -355,7 +356,7 @@ ublk options:
 | `--device` | kernel-chosen free `/dev/ublkbN` | Explicit `/dev/ublkbN` device |
 | `--readonly` | writable | Attach read-only |
 | `--reclaimable` | false | Mark the attached overlay volume `READONLY \| RECLAIMABLE` via the daemon control socket while the daemon holds the file lock (requires `--readonly`) |
-| `--io-queues` | configured `io-queues` (default 8) | Number of hardware queues |
+| `--io-queues` | configured `io-queues` (default 4) | Number of hardware queues (`1..=128`, capped at runtime to `min(online CPUs, threads)`); `--nr-io-queues` is an alias |
 | `--queue-depth` | configured `queue-depth` (default 16) | Queue depth per hardware queue (`1..=1024`) |
 
 `attach` takes no cache options. On `overlay`, if both directories are configured, it runs `prepare` first (without setting `RECLAIMABLE` ahead of time). An existing layer keeps its stored settings; a new layer copies both fields from the shared template. Passing `--readonly --reclaimable` to `attach` defers marking `READONLY | RECLAIMABLE` until the daemon holds the volume's exclusive file lock, avoiding any race with the background reclaim thread between `prepare` and `attach`.

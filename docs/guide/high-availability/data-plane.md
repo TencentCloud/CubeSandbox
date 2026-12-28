@@ -40,12 +40,12 @@ Data plane HA focuses on **shrinking blast radius and speeding up recovery** by 
 | --- | --- | --- | --- |
 | Runtime disk I/O | Local XFS speed | **Local XFS read/write (near-local speed)** | FUSE shared writes + local read cache |
 | Cross-node warm resume (memory + disk) | No | **Yes** (async background sync to shared tier) | **Yes** |
-| Down-node cold rebuild (`evacuate`) | No | **Yes** (`restartPolicy != Never`, no `host-mount`) | **Yes** (same) |
+| Down-node cold rebuild (`evacuate`) | No | **Yes** (on by default; excludes `Never` and `host-mount`) | **Yes** (same) |
 | Storage daemon restart impact | No daemon | **`nvme` reconnects in kernel; VMs stay alive** (`nbd` breaks VMs) | FUSE restart breaks active VMs |
 | External HA requirements | None | **Dedicated HA metadata engine** (never share business Redis) + **external S3/COS** | Same |
 
 4. **Self-Healing & Recovery Layer (Three Recovery Paths)**
-   - **Local auto-restart**: starting in v0.9.0, `Cubelet` persists state on disk. Restarting `Cubelet` alone does not interrupt running VMs. Even after an unexpected host reboot, sandboxes with `restartPolicy` (`OnFailure` / `Always`) cold-restart automatically on the host.
+   - **Local auto-restart**: starting in v0.9.0, `Cubelet` persists state on disk. Restarting `Cubelet` alone does not interrupt running VMs. Even after an unexpected host reboot, sandboxes cold-restart automatically on the host under the default `OnFailure` policy.
    - **Cross-node warm resume**: paused sandboxes synced to shared storage resume with full memory and disk on another compatible node when the origin host is unavailable or full.
    - **Down-node cold rebuild (`evacuate`)**: after an operator confirms a dead host is powered off, eligible sandboxes are cold-rebuilt on healthy nodes with the same `sandboxID` from their latest synced snapshot or original template.
 
@@ -240,8 +240,8 @@ cubeopscli machine-type create intel-prod-pool \
   --nodes node-1,node-2,node-3
 ```
 
-2. **Enable auto-restart and auto-pause/resume for HA workloads**
-   - Set `restartPolicy: "OnFailure"` (or `"Always"`) with `livenessProbe`: restarts crashed or host-rebooted sandboxes automatically and enables `node evacuate` on permanent host loss.
+2. **Configure auto-pause/resume and optional probes**
+   - Auto-restart on failure is enabled by default (`restartPolicy: "OnFailure"`): crashed or host-rebooted sandboxes recover automatically, and `node evacuate` can cold-rebuild them on permanent host loss. Add `livenessProbe` only if you need to detect application hangs.
    - Set `lifecycle: {"on_timeout": "pause", "auto_resume": true}`: snapshots idle sandboxes and wakes them transparently on demand (crossing to another compatible node if needed).
 
 ```python
@@ -254,8 +254,7 @@ sbx = Sandbox.create(
         "on_timeout": "pause",
         "auto_resume": True,
     },
-    # Configure auto-restart and liveness probe via REST / advanced create fields:
-    # restartPolicy="OnFailure",
+    # Auto-restart (OnFailure) is enabled by default; tune backoff or add a liveness probe as needed:
     # restartBackoff={"initialIntervalSecond": 10, "multiplier": 2, "maxIntervalSecond": 300, "maxRestarts": 5},
     # livenessProbe={"httpGet": {"path": "/health", "port": 8080}, "initialDelaySecond": 30, "periodSecond": 10, "failureThreshold": 3},
 )

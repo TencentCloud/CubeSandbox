@@ -78,6 +78,12 @@ impl NvmeServer {
                 cfg.listen
             )));
         }
+        if cfg.io_queues == 0 || cfg.io_queues > crate::frontend::MAX_FRONTEND_IO_QUEUES {
+            return Err(Error::einval(format!(
+                "nvme io-queues must be in 1..={}",
+                crate::frontend::MAX_FRONTEND_IO_QUEUES
+            )));
+        }
         let listener = TcpListener::bind(cfg.listen).map_err(|e| Error::from_io("bind nvme", e))?;
         raise_listen_backlog(listener.as_raw_fd(), listen_backlog_for_queue(accept_queue))
             .map_err(|e| Error::from_io("nvme listen backlog", e))?;
@@ -91,6 +97,8 @@ impl NvmeServer {
             .threads
             .unwrap_or_else(crate::frontend::default_worker_threads)
             .max(1);
+        let max_io_queues =
+            crate::frontend::max_io_queues_for(crate::frontend::online_cpus(), threads);
         let max_transfer = match cfg.max_io_size {
             Some(bytes) => {
                 crate::config::validate_frontend_max_io_size(bytes).map_err(Error::einval)? as usize
@@ -102,12 +110,12 @@ impl NvmeServer {
         let target = Target::new(
             Arc::clone(&backend),
             cfg.readonly,
-            cfg.io_queues,
+            max_io_queues,
             max_transfer,
             bound,
         );
         observe::info(format_args!(
-            "nvme listening {bound} threads {threads} accept-queue {accept_queue} io-queues {} max-io-size {max_transfer} readonly {}",
+            "nvme listening {bound} threads {threads} accept-queue {accept_queue} io-queues {} max-io-queues {max_io_queues} max-io-size {max_transfer} readonly {}",
             cfg.io_queues, cfg.readonly
         ));
 

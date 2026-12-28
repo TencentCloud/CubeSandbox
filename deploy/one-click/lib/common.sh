@@ -2474,6 +2474,8 @@ DEPRECATED_KEYS = {
     # cubestord now runs as a Docker container image (CUBE_CUBESTOR_CUBESTORD_IMAGE);
     # the old host binary path knob is obsolete.
     "CUBE_CUBESTOR_CUBESTORD_PATH",
+    # Renamed to frontend-agnostic CUBE_CUBESTOR_IO_QUEUES (migrated below).
+    "CUBE_CUBESTOR_NVME_IO_QUEUES",
     # Build-machine knobs used to live in env.example and could leak into
     # .one-click.env. They now live in build.env.example and are unused at
     # install/runtime, so drop them on upgrade instead of keeping them extra.
@@ -2531,6 +2533,11 @@ LEGACY_CUBE_PROXY_IMAGE_TAG_DEFAULT = "cube-proxy:one-click"
 LEGACY_CUBESTORD_TCR_IMAGE_RE = re.compile(
     r"^cube-sandbox-(?:int|cn)\.tencentcloudcr\.com/cube-sandbox/cubestord:v[0-9]+\.[0-9]+\.[0-9]+(?:[-.][0-9A-Za-z.]+)?$"
 )
+# Matches unpinned official TCR cube-proxy version tags (not @sha256 digests or
+# custom registries) so upgrades release stale pins persisted by earlier versions.
+LEGACY_CUBE_PROXY_TCR_IMAGE_RE = re.compile(
+    r"^cube-sandbox-(?:int|cn)\.tencentcloudcr\.com/cube-sandbox/cube-proxy:v[0-9]+\.[0-9]+\.[0-9]+(?:[-.][0-9A-Za-z.]+)?$"
+)
 
 # Missing or stored-off values stay off across upgrade.
 UPGRADE_KEEP_OFF_UNLESS_SET = {
@@ -2565,6 +2572,23 @@ preserved = []
 explicit = []
 migrated_legacy = []
 dropped = []
+
+# Migrate legacy CUBE_CUBESTOR_NVME_IO_QUEUES into the unified
+# CUBE_CUBESTOR_IO_QUEUES before iterating the new template so operator-tuned
+# values are preserved while the deprecated NVMe-specific key is dropped.
+legacy_nvme_io_queues = old_values.get("CUBE_CUBESTOR_NVME_IO_QUEUES", "").strip()
+if legacy_nvme_io_queues and "CUBE_CUBESTOR_IO_QUEUES" not in old_values:
+    old_values["CUBE_CUBESTOR_IO_QUEUES"] = legacy_nvme_io_queues
+    if (has_baseline and "CUBE_CUBESTOR_NVME_IO_QUEUES" in old_baseline_vals
+            and "CUBE_CUBESTOR_IO_QUEUES" not in old_baseline_vals):
+        old_baseline_vals["CUBE_CUBESTOR_IO_QUEUES"] = old_baseline_vals[
+            "CUBE_CUBESTOR_NVME_IO_QUEUES"
+        ]
+    migrated_legacy.append((
+        "CUBE_CUBESTOR_NVME_IO_QUEUES",
+        legacy_nvme_io_queues,
+        "CUBE_CUBESTOR_IO_QUEUES=%s" % legacy_nvme_io_queues,
+    ))
 
 out_lines = []
 template = read_lines(new_example)
@@ -2632,6 +2656,23 @@ if (legacy_proxy_image_tag
         "CUBE_PROXY_IMAGE_TAG",
         legacy_proxy_image_tag,
         "CUBE_SANDBOX_CUBE_PROXY_IMAGE=%s" % legacy_proxy_image_tag,
+    ))
+
+# Release official unpinned TCR cube-proxy version tags persisted in older
+# .one-click.env files so upgrades adopt the new release's default image via
+# MIRROR. Custom registries and @sha256 digest pins are preserved verbatim.
+old_proxy_image = old_values.get("CUBE_SANDBOX_CUBE_PROXY_IMAGE", "").strip().strip('"').strip("'")
+explicit_proxy_override = new_overrides.get("CUBE_SANDBOX_CUBE_PROXY_IMAGE", "").strip().strip('"').strip("'")
+if (
+    old_proxy_image
+    and not explicit_proxy_override
+    and LEGACY_CUBE_PROXY_TCR_IMAGE_RE.match(old_proxy_image)
+):
+    old_values.pop("CUBE_SANDBOX_CUBE_PROXY_IMAGE", None)
+    migrated_legacy.append((
+        "CUBE_SANDBOX_CUBE_PROXY_IMAGE",
+        old_proxy_image,
+        "auto (release default via MIRROR)",
     ))
 
 # Comment out untouched legacy CUBE_CUBESTOR_THREADS=16 on upgrade so cubestord

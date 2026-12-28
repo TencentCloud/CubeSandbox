@@ -42,7 +42,9 @@ write / write-zeroes
   page lock → volume metadata write lock → parent lock when needed
 
 read / extent query
-  volume metadata read lock → parent read lock
+  volume metadata read lock → parent read lock when needed
+  aligned shared read:
+    pin shared handle → release metadata read lock → rate limit and read → reacquire lock
 
 flush
   record the round and release the gate
@@ -50,7 +52,7 @@ flush
     → write and sync without holding that lock
 ```
 
-One write cycle takes one page lock. Aligned data is written outside the metadata lock; the map update enters the lock afterward. Reads do not take page locks. The page lock always surrounds the metadata lock; the flush gate does not wait while holding it.
+Aligned local writes hold page stripes across data I/O and reacquire the volume metadata lock to update the map. Reads on writable `writearound` images also take page stripes, in read mode. Page stripes always precede the metadata lock; the flush gate does not wait while holding it.
 
 ## Read path
 
@@ -65,7 +67,10 @@ take volume metadata read lock; load the chunk map page as needed
   │     └── otherwise → read local file
   │           (CRC check under DATA_VERIFY / verify-policy)
   └── hole (does not follow parent)
-        ├── shared has a block → read shared
+        ├── shared has a block
+        │     ├── aligned → read outside the volume lock
+        │     │     └── reacquire lock; discard the next run's cached mapping
+        │     ├── partial page → read under lock
         │     └── optional: drop read lock, page-lock cache fill, mark FROM_SHARED
         └── none → zeroes
 ```
@@ -74,8 +79,9 @@ Details:
 
 1. One coalesced read does not cross a chunk boundary.
 2. Holes (`ABSENT`) do **not** follow the parent; they go straight to the shared baseline or return zeroes.
-3. Copying shared data into local does not hold the volume write lock, so one shared read does not stall other readers on the volume. If another thread already filled the map, the cache fill is abandoned; the read itself still succeeds.
-4. Extent queries use the same classification for NBD block status.
+3. Aligned shared reads keep the shared handle alive and release the volume read lock during rate limiting and I/O. Map lookups, CRC checks and partial-page reads remain locked. The reader resolves the next run again because concurrent writes may have changed the local map.
+4. Copy-up remains synchronous. It takes page stripes and briefly locks the volume to claim blocks and publish mappings, skipping pages already mapped by another writer. If low space pauses cache fills during a read, batches that have not claimed blocks are skipped.
+5. Extent queries use the same classification for NBD block status.
 
 Follow enable and detach rules are in [overlay-backend.md](overlay-backend.md).
 

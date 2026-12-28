@@ -1128,6 +1128,11 @@ func createReplicaOnNode(ctx context.Context, target *node.Node, templateID stri
 		replica.OriginHostFactsJSON, replica.OriginMachineType = freezeReplicaOrigin(target.HostFacts, machineType(target))
 	}
 	ensureRuntimeTemplateRequest(nodeReq)
+	if strings.EqualFold(strings.TrimSpace(nodeReq.Annotations[constants.CubeAnnotationsAppSnapshotCreate]), "true") {
+		// Building a template/snapshot runs a short-lived sandbox; it must not
+		// enter restart management or start probes.
+		sandbox.ForceRestartNever(nodeReq)
+	}
 	cubeletReq, err := sandbox.ConstructCubeletReq(rpcCtx, nodeReq)
 	if err != nil {
 		rpcSpan.End(err)

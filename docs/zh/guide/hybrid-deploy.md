@@ -7,6 +7,8 @@
 ::: tip 为什么选择混合部署？
 - **控制面云原生运维**：`cube-master`、`cube-templatecenter`、`cube-api`、`cube-ops`、`cube-proxy`、`cube-webui` 等控制面与入口组件运行在 Kubernetes 中，天然获得多副本、滚动升级、自愈、监控与标准 Ingress/LB 接入能力。
 - **数据面零 K8s 耦合**：计算节点直接运行在物理机或虚拟机上，无需向 K8s 引入特权 `cube-node` StatefulSet，避免宿主机网络与 CNI（如 Cilium eBPF）或 Pod Security Admission 的冲突，也不受 kubelet 驱逐或 Pod 重建影响存量沙箱。
+
+如果更看重打标签自动部署，见[生产部署选型指南](./deployment-selection.md)与[Kubernetes 部署](./kubernetes/)。
 :::
 
 ::: warning 生产环境注意

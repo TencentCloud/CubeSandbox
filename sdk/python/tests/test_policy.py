@@ -9,6 +9,8 @@ import pytest
 from cubesandbox import Action, Inject, Match, Rule
 from cubesandbox._policy import (
     SECRET_MAX_BYTES,
+    _build_network_payload,
+    _build_network_update_body,
     _convert_e2b_per_host_rules,
     _normalize_inject_dict,
     _normalize_match_dict,
@@ -177,3 +179,70 @@ class TestE2BPerHostRulesCompat:
         # drop the host the caller keyed in — must raise, not no-op.
         with pytest.raises(ValueError, match="empty list"):
             _convert_e2b_per_host_rules({"api.example.com": []})
+
+
+class TestNetworkUnknownKeys:
+    # The create path used to silently drop unknown ``network`` keys, so a
+    # camelCase or misspelled key produced a sandbox without the egress
+    # policy the caller asked for. It must reject them like update does.
+
+    @pytest.mark.parametrize(
+        "network",
+        [
+            {"allowOut": ["8.8.8.8/32"]},
+            {"deny_outt": ["0.0.0.0/0"]},
+            {"allowPublicTraffic": False},
+            {"maskRequestHost": "localhost:${PORT}"},
+            {"allow_out": ["8.8.8.8/32"], "bogus": True},
+        ],
+    )
+    def test_create_payload_rejects_unknown_keys(self, network):
+        with pytest.raises(ValueError, match="unsupported keys"):
+            _build_network_payload(network)
+
+    def test_create_payload_rejects_nested_allow_internet_access(self):
+        # On create, ``allow_internet_access`` is a separate Sandbox.create
+        # argument (matching E2B); inside ``network`` it would be dropped,
+        # so reject it instead of silently leaving egress open.
+        with pytest.raises(ValueError, match="unsupported keys") as excinfo:
+            _build_network_payload({"allow_internet_access": False})
+        assert "supported keys are ['allow_out', 'allow_public_traffic', " \
+            "'deny_out', 'mask_request_host', 'rules']" in str(excinfo.value)
+
+    def test_create_payload_accepts_all_supported_keys(self):
+        payload = _build_network_payload({
+            "allow_out": ["api.example.com"],
+            "deny_out": ["0.0.0.0/0"],
+            "allow_public_traffic": False,
+            "mask_request_host": "localhost:${PORT}",
+            "rules": [{
+                "name": "r",
+                "match": {"host": "api.example.com"},
+                "action": {"allow": True},
+            }],
+        })
+        assert payload == {
+            "allowOut": ["api.example.com"],
+            "denyOut": ["0.0.0.0/0"],
+            "allowPublicTraffic": False,
+            "maskRequestHost": "localhost:${PORT}",
+            "rules": [{
+                "name": "r",
+                "match": {"host": "api.example.com"},
+                "action": {"allow": True},
+            }],
+        }
+
+    def test_update_body_still_accepts_allow_internet_access(self):
+        body = _build_network_update_body({
+            "allow_internet_access": False,
+            "allow_out": ["api.example.com"],
+        })
+        assert body == {
+            "allowOut": ["api.example.com"],
+            "allowInternetAccess": False,
+        }
+
+    def test_update_body_rejects_unknown_keys(self):
+        with pytest.raises(ValueError, match="unsupported keys"):
+            _build_network_update_body({"allowOut": ["8.8.8.8/32"]})

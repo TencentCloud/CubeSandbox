@@ -626,8 +626,9 @@ capability 集合中启用。
 `@pytest.mark.requires_capability("host_mount")` 跳过不支持宿主目录挂载的后端（如 e2b）。
 `volume_plugin` 仅用于 CubeSandbox Volume Plugin 用例。
 `restart_policy` 仅用于 CubeSandbox。模板需暴露 envd 49983，以及 guest 内
-root 可以触发 sysrq。运行：
-`pytest --run-e2e -m restart_policy`。
+root 可以触发 sysrq。需要提交模板的用例要求本机有 `cubemastercli` 且可访问
+`CUBE_MASTER_ADDR`/`CUBE_MASTER_PORT`（默认 `127.0.0.1:8089`），不可用时自动跳过。
+运行：`pytest --run-e2e -m restart_policy`。
 
 ## 清理
 

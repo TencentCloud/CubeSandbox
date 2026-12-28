@@ -5,11 +5,29 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Iterable, Iterator
 from typing import Callable, Optional
 
 from ._models import Execution, ExecutionError, OutputMessage, Result
 
 logger = logging.getLogger(__name__)
+
+
+def _iter_ndjson_lines(chunks: Iterable[str]) -> Iterator[str]:
+    # HTTPX iter_lines() also splits on Unicode separators inside JSON strings.
+    # Buffer only the unfinished line and join its fragments once.
+    pending: list[str] = []
+    for chunk in chunks:
+        lines = chunk.split("\n")
+        tail = lines.pop()
+        for line in lines:
+            pending.append(line)
+            yield "".join(pending).removesuffix("\r")
+            pending.clear()
+        if tail:
+            pending.append(tail)
+    if pending:
+        yield "".join(pending).removesuffix("\r")
 
 
 def _parse_line(

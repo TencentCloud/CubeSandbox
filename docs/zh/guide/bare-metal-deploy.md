@@ -14,7 +14,6 @@
 - **Linux 内核版本 ≥ 5.4**（`uname -r`）
 - `/dev/kvm` 存在且可读写（`ls -la /dev/kvm`）
 - 有 **root 权限**
-- 一键部署前按[快速开始的前置条件](./quickstart.md#前置条件)准备生命周期凭据，单机部署同样需要。
 - **Docker** 已安装并正常运行
 - 可访问互联网（用于下载发布包、拉取 Docker 镜像）
 - 内存 ≥ 8 GB，磁盘空余 ≥ 50 GB
@@ -40,9 +39,13 @@ curl -sL https://cnb.cool/CubeSandbox/CubeSandbox/-/git/raw/master/deploy/one-cl
 
 ### ARM64（aarch64）主机
 
-::: warning online-install.sh 即将支持 ARM64
-`online-install.sh` 一键安装脚本当前仅自动发现 **x86_64** 包。ARM64 的自动检测与一键安装支持将于近期版本补齐。目前 ARM64 用户请按照以下手动步骤操作。
-:::
+以 root 身份执行（脚本会自动识别主机架构并下载对应的 ARM64 安装包）：
+
+```bash
+curl -sL https://cnb.cool/CubeSandbox/CubeSandbox/-/git/raw/master/deploy/one-click/online-install.sh | MIRROR=cn bash
+```
+
+也可以手动下载 ARM64 安装包：
 
 **第一步：** 前往对应平台的发布页面，找到包含 ARM64 资产的最新 Release，下载 `cube-sandbox-one-click-*-arm64.tar.gz` 包：
 

@@ -42,7 +42,7 @@ Beyond the four `state` enum values above, a sandbox also goes through two key p
    | `SandboxCrashed` | Sandbox runtime terminated unexpectedly |
    | `PauseFailed` | Pause failed (the sandbox may still be running) |
 
-   If auto-restart is enabled, also inspect `restartStatus` (see [Section 4](#_4-restart-after-exit)).
+   Also inspect `restartStatus` to check the restart state machine (see [Section 4](#_4-restart-after-exit)).
 2. **Call `POST /sandboxes/<id>/connect`**: If the main container has exited, connect fails immediately with **`HTTP 409`** (`... is not connectable in state 'stopped'`), meaning it cannot be recovered. Sandboxes that are still booting or temporarily unreadable can still connect normally.
 
 ---
@@ -80,7 +80,7 @@ stateDiagram-v2
 | **Platform auto** | Idle timeout + `on_timeout="kill"` (default) | `running → terminated` | Applies **only while `running`**; paused sandboxes are never auto-deleted by timeout |
 | **Platform auto** | Idle timeout + `on_timeout="pause"` | `running → pausing → paused` | Automatically snapshots and suspends an idle sandbox |
 | **Platform auto** | Incoming request + `auto_resume=True` | `paused → (resuming) → running` | Transparently wakes the sandbox on authorized traffic and resets the idle timer |
-| **Internal fault** | Process exit / OOM / liveness probe failure | `running → unknown` | Stays stopped by default; with `OnFailure` / `Always`, cold-restarts back to `running` with backoff |
+| **Internal fault** | Process exit / OOM / liveness probe failure | `running → unknown` | Cold-restarts back to `running` with backoff under the default `OnFailure` (clean `exit 0` or explicit `Never` stays stopped) |
 
 ---
 
@@ -215,23 +215,22 @@ End-to-end examples in the repository:
 
 ## 4. Restart after exit
 
-You can set `restartPolicy` on create to automatically restart a sandbox when its main process exits or a liveness probe fails (matching Kubernetes semantics). Restarts operate on the **entire microVM**: disk, network, volume mounts, and sandbox ID are preserved, while memory is cold-started fresh.
+Automatic restart on failure is enabled by default (`restartPolicy: "OnFailure"`): a sandbox restarts when its main process exits abnormally, runs out of memory, or crashes, while a clean exit (`0`) stays stopped. Restarts operate on the **entire microVM**: disk, network, volume mounts, and sandbox ID are preserved, while memory is cold-started fresh.
 
 | `restartPolicy` | When it restarts |
 | --- | --- |
-| `Never` (default) | Never restarts (combining `Never` with a liveness probe is rejected with `400`) |
-| `OnFailure` | Non-zero exit, OOM, sandbox crash, or failed liveness probe |
+| `OnFailure` (default) | Non-zero exit, OOM, sandbox crash, or failed liveness probe |
 | `Always` | Any exit (including exit code `0`) or failed liveness probe |
+| `Never` | Never restarts (cannot be combined with a liveness probe) |
 
 ### Backoff and liveness probes
 
-Repeated failures back off exponentially starting at `10s` (doubling up to `300s`). Running stably for **10 minutes** resets the restart counter. Restarts stop once `maxRestarts` is reached (`0` = unlimited by default, subject to the cluster-wide `cubelet_conf.max_restarts_cap`).
+Repeated failures back off exponentially starting at `10s` (doubling up to `300s`). Running stably for **10 minutes** resets the restart counter. Restarts stop once `maxRestarts` is reached (`0` = unlimited by default).
 
-If no probe is specified and the image exposes `envd` (port `49983`), the node probes `GET /health` automatically. Custom probes support either `httpGet` or `tcpSocket`:
+By default, restarts are triggered solely by the container main process state — no liveness probe runs unless you configure one. If an application inside the sandbox can hang while the main process stays alive, add an optional `livenessProbe` (`httpGet` or `tcpSocket`, choose one):
 
 ```json
 {
-  "restartPolicy": "OnFailure",
   "restartBackoff": {
     "initialIntervalSecond": 10,
     "multiplier": 2,

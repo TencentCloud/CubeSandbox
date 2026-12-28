@@ -330,6 +330,7 @@ NBD：
 | `--blocksize` | 卷的块大小 | 内核逻辑块大小 |
 | `--readonly` | 可写 | 只读挂载 |
 | `--reclaimable` | false | 在守护进程持有文件锁后，通过控制套接字将已挂载的 overlay 卷标记为 `READONLY \| RECLAIMABLE`（须配合 `--readonly`） |
+| `--io-queues` | 配置里的 `io-queues`（默认 4） | 每块设备 NBD 连接数（`1..=128`，运行时上限为 `min(在线 CPU 数, threads)`）。`--nr-io-queues` 相同 |
 
 NVMe：
 
@@ -342,7 +343,7 @@ NVMe：
 | `--reconnect-delay` | 内核默认 | 写入 `reconnect_delay`（秒） |
 | `--ctrl-loss-tmo` | 内核默认 | 写入 `ctrl_loss_tmo`（秒，`-1` 不限） |
 | `--keep-alive-tmo` | 内核默认 | 写入 `keep_alive_tmo`（秒） |
-| `--io-queues` | 内核默认 | 写入 `nr_io_queues`。`--nr-io-queues` 相同 |
+| `--io-queues` | 配置里的 `io-queues`（默认 4） | 写入 `nr_io_queues`（`1..=128`，运行时上限为 `min(在线 CPU 数, threads)`）。`--nr-io-queues` 相同 |
 
 NVMe 直接通过内核 `/dev/nvme-fabrics` 和 `/sys/class/nvme` 连接与断开（需要加载 `nvme_tcp` / `nvme_fabrics` 内核模块，不依赖外部 `nvme-cli`）。NBD 的 `--device` 不能用在 NVMe 上。
 
@@ -355,7 +356,7 @@ ublk：
 | `--device` | 内核自选空闲 `/dev/ublkbN` | 指定 `/dev/ublkbN` 设备 |
 | `--readonly` | 可写 | 只读挂载 |
 | `--reclaimable` | false | 在守护进程持有文件锁后，通过控制套接字将已挂载的 overlay 卷标记为 `READONLY \| RECLAIMABLE`（须配合 `--readonly`） |
-| `--io-queues` | 配置里的 `io-queues`（默认 8） | 硬件队列数 |
+| `--io-queues` | 配置里的 `io-queues`（默认 4） | 硬件队列数（`1..=128`，运行时上限为 `min(在线 CPU 数, threads)`）。`--nr-io-queues` 相同 |
 | `--queue-depth` | 配置里的 `queue-depth`（默认 16） | 每个硬件队列深度（`1..=1024`） |
 
 `attach` 不接受缓存参数。overlay 上如果配置了两个目录，`attach` 会先做一次 `prepare`（不提前打 `RECLAIMABLE`）。已有本地层沿用盘上的缓存设置；自动新建的本地层从共享基线模板复制两个字段。给 `attach` 传入 `--readonly --reclaimable` 会把 `READONLY | RECLAIMABLE` 推迟到守护进程持锁打开卷之后再通过控制套接字落盘，避免 `prepare` 到 `attach` 之间与后台 `reclaim` 线程发生竞态。

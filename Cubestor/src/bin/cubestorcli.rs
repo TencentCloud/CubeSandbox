@@ -55,11 +55,16 @@ use cubestor::backend::overlay::shared::{
 };
 use cubestor::backend::overlay::{LocalCacheOptions, LocalCachePolicy, WriteBehindConfig};
 use cubestor::frontend::nbd::protocol::{
-    read_msg_or_eof, write_all_intr, NBD_CMD_DISC, NBD_CMD_FLUSH, NBD_FLAG_C_FIXED_NEWSTYLE,
-    NBD_FLAG_C_NO_ZEROES, NBD_FLAG_HAS_FLAGS, NBD_FLAG_READ_ONLY, NBD_FLAG_SEND_FLUSH,
-    NBD_INFO_BLOCK_SIZE, NBD_INFO_EXPORT, NBD_MAGIC, NBD_NEW_VERSION, NBD_OPT_GO, NBD_REP_ACK,
-    NBD_REP_ERR_INVALID, NBD_REP_ERR_PLATFORM, NBD_REP_ERR_POLICY, NBD_REP_ERR_UNKNOWN,
-    NBD_REP_ERR_UNSUP, NBD_REP_INFO, NBD_REP_MAGIC, NBD_REQUEST_MAGIC, NBD_SIMPLE_REPLY_MAGIC,
+    read_msg_or_eof, write_all_intr, NBD_CMD_DISC, NBD_CMD_FLUSH, NBD_FLAG_CAN_MULTI_CONN,
+    NBD_FLAG_C_FIXED_NEWSTYLE, NBD_FLAG_C_NO_ZEROES, NBD_FLAG_HAS_FLAGS, NBD_FLAG_READ_ONLY,
+    NBD_FLAG_SEND_FLUSH, NBD_INFO_BLOCK_SIZE, NBD_INFO_EXPORT, NBD_MAGIC, NBD_NEW_VERSION,
+    NBD_OPT_GO, NBD_REP_ACK, NBD_REP_ERR_INVALID, NBD_REP_ERR_PLATFORM, NBD_REP_ERR_POLICY,
+    NBD_REP_ERR_UNKNOWN, NBD_REP_ERR_UNSUP, NBD_REP_INFO, NBD_REP_MAGIC, NBD_REQUEST_MAGIC,
+    NBD_SIMPLE_REPLY_MAGIC,
+};
+use cubestor::frontend::{
+    default_worker_threads, max_io_queues_for, online_cpus, DEFAULT_FRONTEND_IO_QUEUES,
+    MAX_FRONTEND_IO_QUEUES,
 };
 use cubestor::io_util::{
     fdatasync_fd, fstat_fd, fsync_dir, ftruncate_fd, load_alloc_bitmap, load_delta, load_map_at,
@@ -117,9 +122,9 @@ enum StoredBackend {
 
 #[derive(Clone)]
 enum ConfiguredFrontend {
-    Nbd,
-    Nvme { listen: String },
-    Ublk { listen: String },
+    Nbd { io_queues: u16 },
+    Nvme { listen: String, io_queues: u16 },
+    Ublk { listen: String, io_queues: u16 },
 }
 
 struct ToolConfig {
@@ -129,6 +134,7 @@ struct ToolConfig {
     socket: String,
     control: String,
     frontend: ConfiguredFrontend,
+    threads: usize,
     sync_iops: u64,
     sync_bandwidth: u64,
     reclaim: cubestor::backend::overlay::reclaim::ReclaimSettings,
@@ -161,7 +167,7 @@ fn resolve_frontend() -> FrontendKind {
     }
     if let Some(cfg) = tool_config() {
         return match &cfg.frontend {
-            ConfiguredFrontend::Nbd => FrontendKind::Nbd,
+            ConfiguredFrontend::Nbd { .. } => FrontendKind::Nbd,
             ConfiguredFrontend::Nvme { .. } => FrontendKind::Nvme,
             ConfiguredFrontend::Ublk { .. } => FrontendKind::Ublk,
         };
@@ -178,7 +184,7 @@ fn include_nbd_kernel_devices(listen: Option<&str>) -> bool {
 
 fn default_nvme_listen() -> Option<String> {
     if let Some(cfg) = tool_config() {
-        if let ConfiguredFrontend::Nvme { listen } = &cfg.frontend {
+        if let ConfiguredFrontend::Nvme { listen, .. } = &cfg.frontend {
             if !listen.is_empty() {
                 return Some(listen.clone());
             }
@@ -194,7 +200,7 @@ fn default_nvme_listen() -> Option<String> {
 
 fn default_ublk_listen() -> Option<String> {
     if let Some(cfg) = tool_config() {
-        if let ConfiguredFrontend::Ublk { listen } = &cfg.frontend {
+        if let ConfiguredFrontend::Ublk { listen, .. } = &cfg.frontend {
             if !listen.is_empty() {
                 return Some(listen.clone());
             }
@@ -206,6 +212,67 @@ fn default_ublk_listen() -> Option<String> {
         }
         _ => None,
     }
+}
+
+fn default_io_queues(kind: FrontendKind) -> u16 {
+    if let Some(cfg) = tool_config() {
+        match (kind, &cfg.frontend) {
+            (FrontendKind::Nbd, ConfiguredFrontend::Nbd { io_queues })
+            | (FrontendKind::Nvme, ConfiguredFrontend::Nvme { io_queues, .. })
+            | (FrontendKind::Ublk, ConfiguredFrontend::Ublk { io_queues, .. }) => {
+                return *io_queues
+            }
+            _ => {}
+        }
+    }
+    DEFAULT_FRONTEND_IO_QUEUES
+}
+
+fn effective_worker_threads() -> usize {
+    tool_config()
+        .map(|cfg| cfg.threads)
+        .unwrap_or_else(default_worker_threads)
+}
+
+fn parse_io_queues_opt(flag: &str, raw: &str) -> u16 {
+    parse_ublk_u16_opt(flag, raw, 1, MAX_FRONTEND_IO_QUEUES)
+}
+
+fn resolve_effective_io_queues(
+    requested: Option<u16>,
+    default_queues: u16,
+    cpus: usize,
+    worker_threads: usize,
+) -> u16 {
+    let want = requested.unwrap_or(default_queues);
+    let max_queues = max_io_queues_for(cpus, worker_threads);
+    want.clamp(1, max_queues)
+}
+
+fn resolve_nbd_multi_conn_queues(
+    want_queues: u16,
+    explicit: bool,
+    eflags: u16,
+) -> Result<u16, &'static str> {
+    if want_queues <= 1 {
+        return Ok(1);
+    }
+    if (eflags & NBD_FLAG_CAN_MULTI_CONN) != 0 {
+        return Ok(want_queues);
+    }
+    if explicit {
+        return Err(
+            "nbd server does not advertise NBD_FLAG_CAN_MULTI_CONN; cannot attach with --io-queues > 1",
+        );
+    }
+    Ok(1)
+}
+
+fn nbd_multi_conn_metadata_matches(
+    first: (u64, u16, u32, Option<u32>),
+    extra: (u64, u16, u32, Option<u32>),
+) -> bool {
+    first == extra
 }
 
 #[derive(Clone, Copy)]
@@ -402,9 +469,9 @@ fn default_socket() -> Option<&'static str> {
 fn default_frontend_listen() -> Option<&'static str> {
     let cfg = tool_config()?;
     let listen = match &cfg.frontend {
-        ConfiguredFrontend::Nbd => cfg.socket.as_str(),
-        ConfiguredFrontend::Nvme { listen } => listen.as_str(),
-        ConfiguredFrontend::Ublk { listen } => listen.as_str(),
+        ConfiguredFrontend::Nbd { .. } => cfg.socket.as_str(),
+        ConfiguredFrontend::Nvme { listen, .. } => listen.as_str(),
+        ConfiguredFrontend::Ublk { listen, .. } => listen.as_str(),
     };
     if listen.is_empty() || listen == "-" {
         None
@@ -7644,18 +7711,15 @@ fn nbd_family_id(fd: RawFd, port: u32) -> io::Result<u16> {
     Ok(read_netlink(fd, true)? as u16)
 }
 
-fn nbd_netlink_connect(
+fn nbd_netlink_connect_payload(
     index: Option<u32>,
     size: u64,
     blocksize: u32,
     flags: u64,
     timeout: Option<u64>,
-    sock_fd: RawFd,
-) -> u32 {
-    let (fd, port) = netlink_socket();
-    let family = nbd_family_id(fd.as_raw_fd(), port)
-        .unwrap_or_else(|err| die_io("nbd netlink is unavailable; load the nbd module", err));
-    let payload = genl_payload(NBD_CMD_CONNECT, |buf| {
+    sock_fds: &[RawFd],
+) -> Vec<u8> {
+    genl_payload(NBD_CMD_CONNECT, |buf| {
         if let Some(index) = index {
             nla_u32(buf, NBD_ATTR_INDEX, index);
         }
@@ -7666,11 +7730,30 @@ fn nbd_netlink_connect(
         }
         nla_u64(buf, NBD_ATTR_SERVER_FLAGS, flags);
         nla_nest(buf, NBD_ATTR_SOCKETS, |buf| {
-            nla_nest(buf, NBD_SOCK_ITEM, |buf| {
-                nla_u32(buf, NBD_SOCK_FD, sock_fd as u32);
-            });
+            for &sock_fd in sock_fds {
+                nla_nest(buf, NBD_SOCK_ITEM, |buf| {
+                    nla_u32(buf, NBD_SOCK_FD, sock_fd as u32);
+                });
+            }
         });
-    });
+    })
+}
+
+fn nbd_netlink_connect(
+    index: Option<u32>,
+    size: u64,
+    blocksize: u32,
+    flags: u64,
+    timeout: Option<u64>,
+    sock_fds: &[RawFd],
+) -> u32 {
+    if sock_fds.is_empty() {
+        die("nbd attach requires at least one socket");
+    }
+    let (fd, port) = netlink_socket();
+    let family = nbd_family_id(fd.as_raw_fd(), port)
+        .unwrap_or_else(|err| die_io("nbd netlink is unavailable; load the nbd module", err));
+    let payload = nbd_netlink_connect_payload(index, size, blocksize, flags, timeout, sock_fds);
     let message = nlmsg(
         family,
         (libc::NLM_F_REQUEST | libc::NLM_F_ACK) as u16,
@@ -8976,6 +9059,13 @@ fn cmd_nvme_attach(args: &[String]) {
     let ip = addr.ip().to_string();
     let hostnqn = read_nvme_host_file("/etc/nvme/hostnqn");
     let hostid = read_nvme_host_file("/etc/nvme/hostid");
+    let requested_queues = io_queues.map(|v| parse_io_queues_opt("--io-queues", v));
+    let effective_queues = resolve_effective_io_queues(
+        requested_queues,
+        default_io_queues(FrontendKind::Nvme),
+        online_cpus(),
+        effective_worker_threads(),
+    );
     let opts = NvmeConnectOpts {
         traddr: &ip,
         trsvcid: addr.port(),
@@ -8985,7 +9075,7 @@ fn cmd_nvme_attach(args: &[String]) {
         reconnect_delay: reconnect_delay.map(|v| parse_nvme_u32_opt("--reconnect-delay", v, 1)),
         ctrl_loss_tmo: ctrl_loss_tmo.map(parse_nvme_ctrl_loss_tmo),
         keep_alive_tmo: keep_alive_tmo.map(|v| parse_nvme_u32_opt("--keep-alive-tmo", v, 0)),
-        nr_io_queues: io_queues.map(|v| parse_nvme_u32_opt("--io-queues", v, 1)),
+        nr_io_queues: Some(u32::from(effective_queues)),
     };
     let mut attempt = 0u8;
     let instance = loop {
@@ -9184,7 +9274,7 @@ fn cmd_ublk_attach(args: &[String]) {
         export: name,
         dev_id,
         readonly,
-        io_queues: io_queues.map(|v| parse_ublk_u16_opt("--io-queues", v, 1, 1024)),
+        io_queues: io_queues.map(|v| parse_io_queues_opt("--io-queues", v)),
         queue_depth: queue_depth.map(|v| parse_ublk_u16_opt("--queue-depth", v, 1, 1024)),
     };
     let mut attempt = 0u8;
@@ -9640,6 +9730,7 @@ fn cmd_attach(args: &[String]) {
     let mut export = "";
     let mut timeout_arg: Option<&str> = None;
     let mut block_arg: Option<&str> = None;
+    let mut io_queues_arg: Option<&str> = None;
     let mut readonly = false;
     let mut reclaimable = false;
 
@@ -9652,6 +9743,7 @@ fn cmd_attach(args: &[String]) {
             "--name" => export = need(args, &mut i),
             "--timeout" => timeout_arg = Some(need(args, &mut i)),
             "--blocksize" => block_arg = Some(need(args, &mut i)),
+            "--io-queues" | "--nr-io-queues" => io_queues_arg = Some(need(args, &mut i)),
             "--readonly" => readonly = true,
             "--reclaimable" => reclaimable = true,
             other => die(format!("unknown option '{other}'")),
@@ -9666,9 +9758,17 @@ fn cmd_attach(args: &[String]) {
         die("attach --reclaimable needs --name");
     }
     let reclaim_control = validate_attach_reclaimable(readonly, reclaimable, control_arg, listen);
+    let requested_queues = io_queues_arg.map(|v| parse_io_queues_opt("--io-queues", v));
+    let explicit_queues = requested_queues.is_some();
+    let want_queues = resolve_effective_io_queues(
+        requested_queues,
+        default_io_queues(FrontendKind::Nbd),
+        online_cpus(),
+        effective_worker_threads(),
+    );
 
     let mut attempt = 0u8;
-    let (sock, size, eflags, mut blocksize, max_block) = loop {
+    let (sock0, size, eflags, negotiated_blocksize, max_block) = loop {
         let materialized = prepare_attach_for_listen(listen, export).is_some();
         let mut sock = connect_endpoint(listen);
         match try_nbd_handshake_go(&mut sock, export) {
@@ -9683,25 +9783,64 @@ fn cmd_attach(args: &[String]) {
             Err((None, errno, msg)) => die_errno(errno, msg),
         }
     };
-    // The NBD session is now open and cubestord holds the exclusive flock on
+    let mut blocksize = negotiated_blocksize;
+    if let Some(barg) = block_arg {
+        let b = match parse_size(barg) {
+            Ok(v) if matches!(v, 512 | 1024 | 2048 | 4096) => v as u32,
+            _ => {
+                drop(sock0);
+                die("blocksize must be 512, 1024, 2048, or 4096");
+            }
+        };
+        blocksize = b;
+        if size % (blocksize as u64) != 0 {
+            drop(sock0);
+            die("export size is not a multiple of the block size");
+        }
+    }
+    let effective_queues = match resolve_nbd_multi_conn_queues(want_queues, explicit_queues, eflags)
+    {
+        Ok(n) => n,
+        Err(msg) => {
+            drop(sock0);
+            die(msg);
+        }
+    };
+    let mut socks = Vec::with_capacity(usize::from(effective_queues));
+    socks.push(sock0);
+    let first_meta = (size, eflags, negotiated_blocksize, max_block);
+    for _ in 1..effective_queues {
+        let mut extra = connect_endpoint(listen);
+        match try_nbd_handshake_go(&mut extra, export) {
+            Ok(extra_meta) => {
+                if !nbd_multi_conn_metadata_matches(first_meta, extra_meta) {
+                    drop(socks);
+                    drop(extra);
+                    die("nbd multi-connection handshake returned inconsistent export metadata");
+                }
+                socks.push(extra);
+            }
+            Err((Some(code), errno, msg)) => {
+                drop(socks);
+                drop(extra);
+                die_coded(code, errno, msg);
+            }
+            Err((None, errno, msg)) => {
+                drop(socks);
+                drop(extra);
+                die_errno(errno, msg);
+            }
+        }
+    }
+    // The NBD sessions are now open and cubestord holds the exclusive flock on
     // the local image; persist READONLY | RECLAIMABLE before exposing /dev/nbdN.
     if let Some(ref ctl) = reclaim_control {
         if let Err((code, errno, msg)) = try_set_attached_reclaimable(ctl, export) {
-            drop(sock);
+            drop(socks);
             match code {
                 Some(code) => die_coded(code, errno, msg),
                 None => die_errno(errno, msg),
             }
-        }
-    }
-    if let Some(barg) = block_arg {
-        let b = match parse_size(barg) {
-            Ok(v) if matches!(v, 512 | 1024 | 2048 | 4096) => v as u32,
-            _ => die("blocksize must be 512, 1024, 2048, or 4096"),
-        };
-        blocksize = b;
-        if size % (blocksize as u64) != 0 {
-            die("export size is not a multiple of the block size");
         }
     }
 
@@ -9711,8 +9850,9 @@ fn cmd_attach(args: &[String]) {
         flags |= NBD_FLAG_READ_ONLY as u64;
     }
     let timeout = timeout_arg.and_then(|value| value.parse::<u64>().ok());
-    let index = nbd_netlink_connect(requested, size, blocksize, flags, timeout, sock.as_raw_fd());
-    drop(sock);
+    let sock_fds: Vec<RawFd> = socks.iter().map(AsRawFd::as_raw_fd).collect();
+    let index = nbd_netlink_connect(requested, size, blocksize, flags, timeout, &sock_fds);
+    drop(socks);
     let nbd_name = format!("nbd{index}");
     let path = format!("/dev/{nbd_name}");
 
@@ -11217,6 +11357,7 @@ NBD:
   --blocksize BYTES     Kernel logical block size.
   --readonly            Attach read-only.
   --reclaimable         Mark the attached overlay volume READONLY | RECLAIMABLE via the daemon control socket (requires --readonly).
+  --io-queues N         Number of NBD connections per device (1..=128; default from config, else 4; capped at runtime to min(online CPUs, threads)). --nr-io-queues is the same flag.
 
 NVMe:
   --name NAME           Namespace name.
@@ -11227,7 +11368,7 @@ NVMe:
   --reconnect-delay SEC
   --ctrl-loss-tmo SEC
   --keep-alive-tmo SEC
-  --io-queues N         --nr-io-queues is the same flag.
+  --io-queues N         Number of I/O queues (1..=128; default from config, else 4; capped at runtime to min(online CPUs, threads)). --nr-io-queues is the same flag.
 
 ublk:
   --name NAME           Export name.
@@ -11236,7 +11377,7 @@ ublk:
   --device PATH         /dev/ublkbN. Omitted lets the kernel pick a free device id.
   --readonly            Attach read-only.
   --reclaimable         Mark the attached overlay volume READONLY | RECLAIMABLE via the daemon control socket (requires --readonly).
-  --io-queues N         Number of hardware queues (default 8).
+  --io-queues N         Number of hardware queues (1..=128; default from config, else 4; capped at runtime to min(online CPUs, threads)). --nr-io-queues is the same flag.
   --queue-depth N       Queue depth per hardware queue (default 16).
 ";
 
@@ -12677,19 +12818,24 @@ fn main() {
             die_coded(code, e.errno, e.message)
         });
         let (socket, frontend) = match cfg.frontend {
-            cubestor::config::FrontendConfig::Nbd(nbd) => {
-                (nbd_config_endpoint(&nbd), ConfiguredFrontend::Nbd)
-            }
+            cubestor::config::FrontendConfig::Nbd(nbd) => (
+                nbd_config_endpoint(&nbd),
+                ConfiguredFrontend::Nbd {
+                    io_queues: nbd.io_queues,
+                },
+            ),
             cubestor::config::FrontendConfig::Nvme(nvme) => (
                 String::new(),
                 ConfiguredFrontend::Nvme {
                     listen: nvme.listen,
+                    io_queues: nvme.io_queues,
                 },
             ),
             cubestor::config::FrontendConfig::Ublk(ublk) => (
                 String::new(),
                 ConfiguredFrontend::Ublk {
                     listen: ublk.listen.to_string(),
+                    io_queues: ublk.io_queues,
                 },
             ),
         };
@@ -12733,17 +12879,23 @@ fn main() {
             ),
         };
         let frontend_listen = match &frontend {
-            ConfiguredFrontend::Nbd => socket.as_str(),
-            ConfiguredFrontend::Nvme { listen } => listen.as_str(),
-            ConfiguredFrontend::Ublk { listen } => listen.as_str(),
+            ConfiguredFrontend::Nbd { .. } => socket.as_str(),
+            ConfiguredFrontend::Nvme { listen, .. } => listen.as_str(),
+            ConfiguredFrontend::Ublk { listen, .. } => listen.as_str(),
         };
         let control = control_config_endpoint(&cfg.common.control_socket, frontend_listen);
+        let threads = cfg
+            .common
+            .threads
+            .unwrap_or_else(default_worker_threads)
+            .max(1);
         let _ = TOOL_CONFIG.set(ToolConfig {
             config_path: path,
             backend,
             socket,
             control,
             frontend,
+            threads,
             sync_iops: cfg.sync_iops,
             sync_bandwidth: cfg.sync_bandwidth,
             reclaim,
@@ -13548,6 +13700,120 @@ end
         );
         assert_eq!(parse_nvme_fabrics_instance("instance=0\n"), Some(0));
         assert_eq!(parse_nvme_fabrics_instance("cntlid=1\n"), None);
+    }
+
+    #[test]
+    fn resolve_io_queues_honors_default_override_and_thread_cpu_caps() {
+        // Default 4 when neither CLI nor config overrides.
+        assert_eq!(resolve_effective_io_queues(None, 4, 16, 64), 4);
+        // CLI override can scale both down and up (A2 semantics).
+        assert_eq!(resolve_effective_io_queues(Some(2), 4, 16, 64), 2);
+        assert_eq!(resolve_effective_io_queues(Some(8), 4, 16, 64), 8);
+        // Runtime upper bound cannot exceed worker threads or online CPUs.
+        assert_eq!(resolve_effective_io_queues(Some(8), 4, 16, 3), 3);
+        assert_eq!(resolve_effective_io_queues(None, 4, 16, 2), 2);
+        assert_eq!(resolve_effective_io_queues(Some(8), 4, 2, 16), 2);
+        assert_eq!(resolve_effective_io_queues(Some(200), 4, 256, 256), 128);
+
+        // NBD multi-conn negotiation helper.
+        assert_eq!(
+            resolve_nbd_multi_conn_queues(4, false, NBD_FLAG_HAS_FLAGS | NBD_FLAG_CAN_MULTI_CONN),
+            Ok(4)
+        );
+        assert_eq!(
+            resolve_nbd_multi_conn_queues(4, false, NBD_FLAG_HAS_FLAGS),
+            Ok(1)
+        );
+        assert!(resolve_nbd_multi_conn_queues(4, true, NBD_FLAG_HAS_FLAGS).is_err());
+        assert_eq!(
+            resolve_nbd_multi_conn_queues(1, true, NBD_FLAG_HAS_FLAGS),
+            Ok(1)
+        );
+    }
+
+    #[test]
+    fn nbd_multi_conn_metadata_matches_validates_all_export_capabilities() {
+        let base_flags = NBD_FLAG_HAS_FLAGS | NBD_FLAG_CAN_MULTI_CONN | NBD_FLAG_SEND_FLUSH;
+        let first = (4 * 1024 * 1024, base_flags, 4096, Some(1024 * 1024));
+        assert!(nbd_multi_conn_metadata_matches(first, first));
+        // Size mismatch
+        assert!(!nbd_multi_conn_metadata_matches(
+            first,
+            (8 * 1024 * 1024, base_flags, 4096, Some(1024 * 1024))
+        ));
+        // Block size mismatch
+        assert!(!nbd_multi_conn_metadata_matches(
+            first,
+            (4 * 1024 * 1024, base_flags, 512, Some(1024 * 1024))
+        ));
+        // Second connection drops CAN_MULTI_CONN
+        assert!(!nbd_multi_conn_metadata_matches(
+            first,
+            (
+                4 * 1024 * 1024,
+                NBD_FLAG_HAS_FLAGS | NBD_FLAG_SEND_FLUSH,
+                4096,
+                Some(1024 * 1024),
+            )
+        ));
+        // Second connection drops SEND_FLUSH
+        assert!(!nbd_multi_conn_metadata_matches(
+            first,
+            (
+                4 * 1024 * 1024,
+                NBD_FLAG_HAS_FLAGS | NBD_FLAG_CAN_MULTI_CONN,
+                4096,
+                Some(1024 * 1024),
+            )
+        ));
+        // Second connection advertises a smaller max_block (128 KiB vs 1 MiB)
+        assert!(!nbd_multi_conn_metadata_matches(
+            first,
+            (4 * 1024 * 1024, base_flags, 4096, Some(128 * 1024))
+        ));
+        // Second connection omits max_block
+        assert!(!nbd_multi_conn_metadata_matches(
+            first,
+            (4 * 1024 * 1024, base_flags, 4096, None)
+        ));
+    }
+
+    #[test]
+    fn nbd_netlink_connect_payload_encodes_multiple_sockets() {
+        let payload = nbd_netlink_connect_payload(
+            Some(7),
+            1024 * 1024,
+            4096,
+            (NBD_FLAG_HAS_FLAGS | NBD_FLAG_CAN_MULTI_CONN) as u64,
+            Some(30),
+            &[11, 12, 13, 14],
+        );
+        // Skip 4-byte genlmsghdr header.
+        let mut rest = &payload[4..];
+        let mut sockets_payload = None;
+        while rest.len() >= 4 {
+            let len = u16::from_ne_bytes(rest[0..2].try_into().unwrap()) as usize;
+            let typ = u16::from_ne_bytes(rest[2..4].try_into().unwrap()) & !NLA_F_NESTED;
+            assert!(len >= 4 && len <= rest.len());
+            if typ == NBD_ATTR_SOCKETS {
+                sockets_payload = Some(&rest[4..len]);
+                break;
+            }
+            let aligned = (len + 3) & !3;
+            rest = &rest[aligned..];
+        }
+        let mut items = sockets_payload.expect("NBD_ATTR_SOCKETS must be present");
+        let mut fds = Vec::new();
+        while items.len() >= 4 {
+            let len = u16::from_ne_bytes(items[0..2].try_into().unwrap()) as usize;
+            let typ = u16::from_ne_bytes(items[2..4].try_into().unwrap()) & !NLA_F_NESTED;
+            assert_eq!(typ, NBD_SOCK_ITEM);
+            let fd = nla_u32_at(&items[4..len], NBD_SOCK_FD).expect("NBD_SOCK_FD");
+            fds.push(fd as RawFd);
+            let aligned = (len + 3) & !3;
+            items = &items[aligned..];
+        }
+        assert_eq!(fds, vec![11, 12, 13, 14]);
     }
 
     #[test]

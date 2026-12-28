@@ -38,6 +38,7 @@ var defaultPreserveRules = []preserveRule{
 	{path: []string{"common", "global_egress_policy"}, strategy: preserveVerbatim},
 	{path: []string{"common", "default_dns_servers"}, strategy: preserveVerbatim},
 	{path: []string{"common", "operator_allow_out"}, strategy: preserveVerbatim},
+	{path: []string{"common", "default_liveness_probe"}, strategy: preserveVerbatim},
 	{
 		path:     []string{"common", "dns_learn_server_ip_check_enabled"},
 		strategy: preserveVerbatim,

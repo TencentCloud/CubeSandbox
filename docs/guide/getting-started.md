@@ -378,16 +378,13 @@ sandbox = Sandbox.create(
 
 ### Restart a sandbox after a failure
 
-A sandbox may exit unexpectedly, for example when it runs out of memory. A service inside the sandbox can also crash.
+Automatic restart on failure is enabled by default (`restartPolicy="OnFailure"`):
 
-Cube lets you configure automatic restarts to help keep your services running.
-
-- **Sandbox failure.** Cube attempts to restart the sandbox if it crashes, its main process exits with a nonzero status, or it exits because it ran out of memory.
-- **Application failure.** If only the web service crashes or stops responding while the main process keeps running, the restart policy alone cannot detect the failure. Use a probe to check the service periodically and trigger a sandbox restart after a specified number of consecutive failures.
+- **Sandbox failure:** Cube automatically restarts the sandbox if it crashes, its main process exits abnormally, or it runs out of memory — no extra configuration required.
+- **Application failure:** If only a service inside the sandbox hangs or stops responding while the main process stays alive, add an optional `livenessProbe` to restart the sandbox after consecutive probe failures.
 
 ```python
 with Sandbox.create(
-    restartPolicy="OnFailure",
     restartBackoff={"maxRestarts": 3},
     livenessProbe={
         "httpGet": {"port": 8080, "path": "/health"},

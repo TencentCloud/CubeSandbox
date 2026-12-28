@@ -18,6 +18,7 @@ CubeSandbox control-plane services run as stateless Deployments and roll with st
 - Change only the image `tag` keys you intend to bump in `runtime-values.yaml`. See [Workload boundaries and recreate rules](#workload-boundaries-and-recreate-rules) to check which workload each image targets.
 - This release enables Cubestor by default. A cluster that had it off must set `cubeCubestor.enabled: false` to upgrade without turning it on.
 - This release emits control-plane business logs to `stdout`/`stderr` by default. Set `controlPlane.logs.console.enabled=false` to keep file logging; see [Database and version migration notes](#database-and-version-migration-notes) for upgrade details.
+- This release defaults new sandboxes to `restartPolicy: OnFailure` and disables the implicit `envd` liveness probe by default. To keep the previous behavior, set `cubelet_conf.default_restart_policy: Never` in `CubeMaster/conf.yaml` and/or `common.default_liveness_probe.enabled: true` in `Cubelet/dynamicconf/conf.yaml`.
 :::
 
 **Crossing the lifecycle coordinator change is not a rolling upgrade.** Fence lifecycle writes and ingress wake requests. Drain work accepted by the old coordinator and suspend any automation that could recreate it. Then delete its Deployment using foreground propagation and wait for all of its ReplicaSets and Pods to disappear. Scaling the Deployment to zero is not enough.
