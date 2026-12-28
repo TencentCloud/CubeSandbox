@@ -1304,9 +1304,37 @@ paths:
         required: false
         schema:
           type: string
+      - name: order
+        in: query
+        description: |-
+          Sort direction by start time (`startedAt`) across the full filtered set before pagination: `asc` or `desc`.
+          Omitting `order` (or passing an empty value) preserves the legacy `sandboxID`-ascending order. Any other value is a 400.
+        required: false
+        schema:
+          type: string
+      - name: startedAfter
+        in: query
+        description: |-
+          RFC 3339 timestamp; keeps sandboxes started at or after this instant (`startedAt >= startedAfter`).
+          An empty value is treated as omitted; malformed timestamps return 400.
+        required: false
+        schema:
+          type: string
+      - name: template
+        in: query
+        description: |-
+          Filter sandboxes by template ID or template alias (exact match).
+          Sandboxes created without a template alias have no `alias` field and can only be matched by `templateID`.
+          An empty value is treated as omitted.
+        required: false
+        schema:
+          type: string
       - name: nextToken
         in: query
-        description: Continuation cursor from the previous response's `x-next-token` header.
+        description: |-
+          Continuation cursor from the previous response's `x-next-token` header.
+          Must be replayed with the same `order` and filter parameters (`state`, `metadata`, `template`, `startedAfter`);
+          a mismatched `order` returns 400 and changing filters mid-pagination can cause duplicates or skipped items.
         required: false
         schema:
           type: string
@@ -1323,7 +1351,7 @@ paths:
             x-next-token:
               schema:
                 type: string
-              description: Continuation cursor for the next page. Omitted on the last page.
+              description: Continuation cursor for the next page. Omitted on the last page. Replay with the same order and filter query parameters.
           content:
             application/json:
               schema:
@@ -1331,7 +1359,7 @@ paths:
                 items:
                   $ref: '#/components/schemas/ListedSandbox'
         '400':
-          description: Malformed nextToken, invalid state or invalid metadata
+          description: Malformed nextToken, invalid state, metadata, order, or startedAfter
           content:
             application/json:
               schema:

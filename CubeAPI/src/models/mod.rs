@@ -1511,7 +1511,20 @@ pub struct ListSandboxesV2Query {
     /// `pausing` is a Cube-native state: asking for it returns `pausing`; otherwise a pausing sandbox reads `paused`.
     /// Defaults to running and paused sandboxes; any unrecognised or empty value is a 400.
     pub state: Option<String>,
+    /// Sort direction by start time (`startedAt`) across the full filtered set before pagination: `asc` or `desc`.
+    /// Omitting `order` (or passing an empty value) preserves the legacy `sandboxID`-ascending order. Any other value is a 400.
+    pub order: Option<String>,
+    /// RFC 3339 timestamp; keeps sandboxes started at or after this instant (`startedAt >= startedAfter`).
+    /// An empty value is treated as omitted; malformed timestamps return 400.
+    #[serde(rename = "startedAfter", alias = "started_after")]
+    pub started_after: Option<String>,
+    /// Filter sandboxes by template ID or template alias (exact match).
+    /// Sandboxes created without a template alias have no `alias` field and can only be matched by `templateID`.
+    /// An empty value is treated as omitted.
+    pub template: Option<String>,
     /// Continuation cursor from the previous response's `x-next-token` header.
+    /// Must be replayed with the same `order` and filter parameters (`state`, `metadata`, `template`, `startedAfter`);
+    /// a mismatched `order` returns 400 and changing filters mid-pagination can cause duplicates or skipped items.
     #[serde(rename = "nextToken")]
     pub next_token: Option<String>,
     #[serde(default = "default_page_limit")]

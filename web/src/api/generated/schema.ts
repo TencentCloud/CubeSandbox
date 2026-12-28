@@ -3382,7 +3382,27 @@ export interface operations {
                  *     Defaults to running and paused sandboxes; any unrecognised or empty value is a 400.
                  */
                 state?: string;
-                /** @description Continuation cursor from the previous response's `x-next-token` header. */
+                /**
+                 * @description Sort direction by start time (`startedAt`) across the full filtered set before pagination: `asc` or `desc`.
+                 *     Omitting `order` (or passing an empty value) preserves the legacy `sandboxID`-ascending order. Any other value is a 400.
+                 */
+                order?: string;
+                /**
+                 * @description RFC 3339 timestamp; keeps sandboxes started at or after this instant (`startedAt >= startedAfter`).
+                 *     An empty value is treated as omitted; malformed timestamps return 400.
+                 */
+                startedAfter?: string;
+                /**
+                 * @description Filter sandboxes by template ID or template alias (exact match).
+                 *     Sandboxes created without a template alias have no `alias` field and can only be matched by `templateID`.
+                 *     An empty value is treated as omitted.
+                 */
+                template?: string;
+                /**
+                 * @description Continuation cursor from the previous response's `x-next-token` header.
+                 *     Must be replayed with the same `order` and filter parameters (`state`, `metadata`, `template`, `startedAfter`);
+                 *     a mismatched `order` returns 400 and changing filters mid-pagination can cause duplicates or skipped items.
+                 */
                 nextToken?: string;
                 limit?: number;
             };
@@ -3395,7 +3415,7 @@ export interface operations {
             /** @description Sandbox list */
             200: {
                 headers: {
-                    /** @description Continuation cursor for the next page. Omitted on the last page. */
+                    /** @description Continuation cursor for the next page. Omitted on the last page. Replay with the same order and filter query parameters. */
                     "x-next-token"?: string;
                     [name: string]: unknown;
                 };
@@ -3403,7 +3423,7 @@ export interface operations {
                     "application/json": components["schemas"]["ListedSandbox"][];
                 };
             };
-            /** @description Malformed nextToken, invalid state or invalid metadata */
+            /** @description Malformed nextToken, invalid state, metadata, order, or startedAfter */
             400: {
                 headers: {
                     [name: string]: unknown;

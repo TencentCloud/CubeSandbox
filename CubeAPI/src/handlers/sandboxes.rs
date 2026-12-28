@@ -20,6 +20,7 @@ use crate::{
         SandboxLogsQuery, SandboxLogsV2Query, SandboxLogsV2Response, SetTimeoutRequest,
         UpdateSandboxNetworkRequest,
     },
+    services::sandboxes::ListSandboxesV2Options,
     state::AppState,
 };
 
@@ -123,10 +124,10 @@ pub async fn list_sandboxes(
     responses(
         (status = 200, description = "Sandbox list", body = [crate::models::ListedSandbox],
             headers(
-                ("x-next-token", description = "Continuation cursor for the next page. Omitted on the last page.")
+                ("x-next-token", description = "Continuation cursor for the next page. Omitted on the last page. Replay with the same order and filter query parameters.")
             )
         ),
-        (status = 400, description = "Malformed nextToken, invalid state or invalid metadata", body = ApiError),
+        (status = 400, description = "Malformed nextToken, invalid state, metadata, order, or startedAfter", body = ApiError),
         (status = 500, description = "Unexpected backend error", body = ApiError)
     )
 )]
@@ -144,6 +145,12 @@ pub async fn list_sandboxes_v2(
             LogEvent::new(LogLevel::Debug, "api.request")
                 .field("handler", "list_sandboxes_v2")
                 .field("state_filter", params.state.as_deref().unwrap_or(""))
+                .field("order", params.order.as_deref().unwrap_or(""))
+                .field(
+                    "started_after",
+                    params.started_after.as_deref().unwrap_or(""),
+                )
+                .field("template", params.template.as_deref().unwrap_or(""))
                 .field_value("limit", params.limit),
         )
         .await;
@@ -151,12 +158,15 @@ pub async fn list_sandboxes_v2(
     let page = state
         .services
         .sandboxes
-        .list_v2(
-            params.metadata.as_deref(),
-            params.state.as_deref(),
-            params.next_token.as_deref(),
-            params.limit,
-        )
+        .list_v2(ListSandboxesV2Options {
+            metadata: params.metadata.as_deref(),
+            state: params.state.as_deref(),
+            order: params.order.as_deref(),
+            started_after: params.started_after.as_deref(),
+            template: params.template.as_deref(),
+            next_token: params.next_token.as_deref(),
+            limit: params.limit,
+        })
         .await?;
 
     state
