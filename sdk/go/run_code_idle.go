@@ -63,7 +63,7 @@ func (r *runCodeIdleReader) finishWait() error {
 		// An AfterFunc callback may still be starting. Never reset a fired
 		// timer. Wait for cancellation and preserve whichever cause won.
 		<-r.ctx.Done()
-		if context.Cause(r.ctx) == ErrRunCodeIdleTimeout {
+		if errors.Is(context.Cause(r.ctx), ErrRunCodeIdleTimeout) {
 			return fmt.Errorf("%w after %s", ErrRunCodeIdleTimeout, r.timeout)
 		}
 	}
