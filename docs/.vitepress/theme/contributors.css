@@ -378,17 +378,15 @@ html[lang='zh-CN'] .vp-doc .ct-title {
   text-decoration: none;
   color: inherit;
   font-weight: 400;
-  opacity: 0;
-  transform: translateY(14px);
   transition:
     opacity 0.55s cubic-bezier(0.22, 1, 0.36, 1) var(--d, 0ms),
     transform 0.55s cubic-bezier(0.22, 1, 0.36, 1) var(--d, 0ms),
     filter 0.25s ease;
 }
 
-.vp-doc a.ct-card.ct-in {
-  opacity: 1;
-  transform: translateY(0);
+.vp-doc a.ct-card.ct-pending {
+  opacity: 0;
+  transform: translateY(14px);
 }
 
 .ct-grid.ct-plain .ct-card,
@@ -402,7 +400,7 @@ html[lang='zh-CN'] .vp-doc .ct-title {
    rested (.ct-focus is set by JS after ~600ms of stillness), so sweeping
    across the grid never flashes the dim state */
 @media (hover: hover) {
-  .ct-grid.ct-focus:hover a.ct-card.ct-in:not(:hover),
+  .ct-grid.ct-focus:hover a.ct-card:not(.ct-pending):not(:hover),
   .ct-grid.ct-plain.ct-focus:hover a.ct-card:not(:hover) {
     opacity: 0.32;
     filter: saturate(0.5);

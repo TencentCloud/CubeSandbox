@@ -1,11 +1,11 @@
 <script setup>
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { useData } from 'vitepress'
 import './contributors.css'
 import {
-  CONTRIBUTORS_JSON_URL,
   emptyContributorsData,
-  normalizeContributors
+  fetchContributors,
+  hasContributors
 } from '../contributors-source.js'
 
 const props = defineProps({
@@ -28,8 +28,8 @@ const px = ref(0)
 const py = ref(0)
 
 const liveData = ref(props.data || emptyContributorsData())
-const loading = ref(Boolean(props.data?.live))
-const loadFailed = ref(false)
+const hasData = computed(() => hasContributors(liveData.value))
+const loading = ref(props.data?.live && !hasData.value)
 
 const isZh = computed(() =>
   (props.locale || lang.value || 'en').startsWith('zh')
@@ -106,7 +106,7 @@ const stats = computed(() => {
   ]
 })
 
-const displayed = ref([0, 0, 0])
+const displayed = ref(stats.value.map((item) => item.value))
 
 const contributors = computed(() =>
   Array.isArray(liveData.value?.contributors) ? liveData.value.contributors : []
@@ -152,7 +152,8 @@ const updatedText = computed(() => {
   const formatted = date.toLocaleDateString(numberLocale.value, {
     year: 'numeric',
     month: 'short',
-    day: 'numeric'
+    day: 'numeric',
+    timeZone: 'UTC'
   })
   return `${i18n.value.updated} — ${formatted}`
 })
@@ -164,15 +165,12 @@ function avatarUrl(row) {
   return `${src}${joiner}s=128`
 }
 
-/* avatars fade in over a placeholder icon; loading="lazy" keeps offscreen
-   avatars from fetching until they approach the viewport */
-const loadedAvatars = ref(new Set())
-
-function markAvatarLoaded(login) {
-  const next = new Set(loadedAvatars.value)
-  next.add(login)
-  loadedAvatars.value = next
+// A prerendered image may finish loading before Vue attaches its load listener.
+function showAvatar(img) {
+  if (img.naturalWidth) img.classList.add('ct-avatar-on')
 }
+
+const vAvatar = { mounted: showAvatar }
 
 function stagger(index) {
   return `${(index % 9) * 40}ms`
@@ -235,7 +233,8 @@ function onGridWheel(event) {
 
 function runCountUp(reduce) {
   const targets = stats.value.map((s) => s.value)
-  if (reduce) {
+  const initial = displayed.value
+  if (reduce || targets.every((value, i) => value === initial[i])) {
     displayed.value = targets
     return
   }
@@ -244,11 +243,13 @@ function runCountUp(reduce) {
   const tick = (t) => {
     const p = Math.min(1, (t - start) / duration)
     const eased = 1 - Math.pow(1 - p, 3)
-    displayed.value = targets.map((v) => Math.round(v * eased))
+    displayed.value = targets.map((v, i) => Math.round(initial[i] + (v - initial[i]) * eased))
     if (p < 1) requestAnimationFrame(tick)
   }
   requestAnimationFrame(tick)
 }
+
+let observer
 
 function setupReveal(reduce) {
   const grids = [activeGridRef.value, gridRef.value].filter(Boolean)
@@ -257,12 +258,12 @@ function setupReveal(reduce) {
     grids.forEach((grid) => grid.classList.add('ct-plain'))
     return
   }
-  const io = new IntersectionObserver(
+  observer = new IntersectionObserver(
     (entries) => {
       for (const entry of entries) {
         if (entry.isIntersecting) {
-          entry.target.classList.add('ct-in')
-          io.unobserve(entry.target)
+          entry.target.classList.remove('ct-pending')
+          observer.unobserve(entry.target)
           // zero the stagger delay once revealed so hover/dim stays snappy
           setTimeout(() => entry.target.style.setProperty('--d', '0ms'), 700)
         }
@@ -271,48 +272,37 @@ function setupReveal(reduce) {
     { threshold: 0.05, rootMargin: '0px 0px -6% 0px' }
   )
   grids.forEach((grid) =>
-    grid.querySelectorAll('.ct-card').forEach((el) => io.observe(el))
-  )
-}
-
-async function fetchLive() {
-  loading.value = true
-  loadFailed.value = false
-  try {
-    const response = await fetch(CONTRIBUTORS_JSON_URL, {
-      headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(15000)
+    grid.querySelectorAll('.ct-card').forEach((el) => {
+      el.classList.add('ct-pending')
+      observer.observe(el)
     })
-    if (!response.ok) throw new Error(`HTTP ${response.status}`)
-    const normalized = normalizeContributors(await response.json())
-    if (!normalized) throw new Error('unexpected payload')
-    liveData.value = { ...normalized, live: false }
-  } catch (error) {
-    console.warn('[contributors] live fetch failed:', error)
-    loadFailed.value = true
-  } finally {
-    loading.value = false
-  }
+  )
 }
 
 onMounted(async () => {
   const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  const hadSnapshot = hasData.value
+  if (hadSnapshot) setupReveal(reduce)
+  if (!props.data?.live) return
 
-  if (props.data?.live) {
-    await fetchLive()
-    await nextTick()
+  try {
+    const fresh = await fetchContributors()
+    if (hadSnapshot && Date.parse(fresh.generatedAt) <= Date.parse(liveData.value.generatedAt)) return
+    liveData.value = fresh
+    runCountUp(reduce)
+  } catch (error) {
+    console.warn('[contributors] live fetch failed:', error)
+  } finally {
+    loading.value = false
   }
-  runCountUp(reduce)
-  setupReveal(reduce)
+
+  if (!hadSnapshot) {
+    await nextTick()
+    setupReveal(reduce)
+  }
 })
 
-watch(searching, async (active) => {
-  await nextTick()
-  if (!active) return
-  ;[activeGridRef.value, gridRef.value]
-    .filter(Boolean)
-    .forEach((grid) => grid.classList.add('ct-plain'))
-})
+onUnmounted(() => observer?.disconnect())
 </script>
 
 <template>
@@ -333,7 +323,7 @@ watch(searching, async (active) => {
 
       <dl class="ct-facts" aria-label="stats">
         <div v-for="(item, i) in stats" :key="item.key" class="ct-fact">
-          <dd class="ct-fact-value">{{ formatNumber(displayed[i]) }}</dd>
+          <dd class="ct-fact-value">{{ hasData ? formatNumber(displayed[i]) : '—' }}</dd>
           <dt class="ct-fact-label">{{ item.label }}</dt>
         </div>
       </dl>
@@ -382,16 +372,15 @@ watch(searching, async (active) => {
                 </svg>
               </span>
               <img
+                v-avatar
                 class="ct-avatar"
-                :class="{ 'ct-avatar-on': loadedAvatars.has(row.login) }"
                 :src="avatarUrl(row)"
                 :alt="row.login"
                 width="76"
                 height="76"
                 loading="lazy"
                 decoding="async"
-                @load="markAvatarLoaded(row.login)"
-                @error="markAvatarLoaded(row.login)"
+                @load="showAvatar($event.target)"
               >
             </span>
           </span>
@@ -450,16 +439,15 @@ watch(searching, async (active) => {
                 </svg>
               </span>
               <img
+                v-avatar
                 class="ct-avatar"
-                :class="{ 'ct-avatar-on': loadedAvatars.has(row.login) }"
                 :src="avatarUrl(row)"
                 :alt="row.login"
                 width="76"
                 height="76"
                 loading="lazy"
                 decoding="async"
-                @load="markAvatarLoaded(row.login)"
-                @error="markAvatarLoaded(row.login)"
+                @load="showAvatar($event.target)"
               >
             </span>
           </span>

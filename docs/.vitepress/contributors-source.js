@@ -4,6 +4,31 @@ export const CONTRIBUTORS_JSON_URL =
 export const CONTRIBUTORS_REPO = 'tencentcloud/CubeSandbox'
 export const CONTRIBUTORS_REPO_URL = 'https://github.com/tencentcloud/CubeSandbox'
 
+export async function fetchContributors() {
+  const response = await fetch(CONTRIBUTORS_JSON_URL, {
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(8000)
+  })
+  if (!response.ok) throw new Error(`HTTP ${response.status}`)
+
+  const payload = await response.json()
+  const data = normalizeContributors(payload)
+  if (!data || !hasContributors(data) || !Number.isFinite(Date.parse(data.generatedAt))) {
+    throw new Error('Invalid contributor snapshot')
+  }
+  // Check the source values before treating missing stats as zero.
+  const { contributors, commits, stars } = payload.stats
+  if (![contributors, commits, stars].every(Number.isSafeInteger) ||
+      contributors < 1 || commits < 0 || stars < 0) {
+    throw new Error('Invalid contributor stats')
+  }
+  return data
+}
+
+export function hasContributors(data) {
+  return data.contributors.length > 0 || data.activeContributors.length > 0
+}
+
 export function emptyContributorsData() {
   return {
     generatedAt: null,

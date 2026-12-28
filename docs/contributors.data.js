@@ -1,12 +1,10 @@
 import { readFile } from 'node:fs/promises'
 import {
   emptyContributorsData,
+  fetchContributors,
   normalizeContributors
 } from './.vitepress/contributors-source.js'
 
-// Build-time only handles the local dev override (CONTRIBUTORS_JSON_PATH).
-// Otherwise the page fetches the JSON at runtime in the browser — nothing
-// is baked into the static bundle.
 export default {
   async load() {
     const localPath = process.env.CONTRIBUTORS_JSON_PATH
@@ -19,6 +17,14 @@ export default {
         console.warn(`[contributors] ${localPath} returned an unexpected payload`)
       } catch (error) {
         console.warn(`[contributors] failed to read ${localPath}:`, error)
+      }
+    }
+    // Keep the wall usable when visitors cannot reach GitHub Raw.
+    if (process.env.NODE_ENV === 'production') {
+      try {
+        return { ...await fetchContributors(), live: true }
+      } catch (error) {
+        console.warn('[contributors] snapshot unavailable, using browser fetch:', error)
       }
     }
     return { ...emptyContributorsData(), live: true }
