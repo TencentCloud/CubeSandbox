@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 )
 
@@ -20,15 +21,16 @@ const (
 	// Cloud Hypervisor requires virtio-pmem backing sizes to be 2 MiB aligned
 	// (size % 0x20_0000 == 0); 2 MiB is also a multiple of Cubestor's 4 KiB
 	// block size.
-	cubestorPmemAlignBytes        = 2 << 20
-	cubestorImportWaitPollDelay   = 250 * time.Millisecond
-	cubestorImportWaitMaxDuration = 10 * time.Minute
+	cubestorPmemAlignBytes = 2 << 20
+	cubestorMaxNodeIDLen   = 214
 )
 
 // EnsureSharedImageVolume makes sure the shared read-only image volume exists
 // in Cubestor's shared baseline. If missing, it downloads the ext4 via fetch
 // into a deterministic per-volume staging file, aligns it to 2 MiB (for
-// virtio-pmem + DAX), runs `cubestorcli import`, and removes the staging file.
+// virtio-pmem + DAX), runs `cubestorcli import` (which stages under a private
+// temp name and publishes atomically via RENAME_NOREPLACE), and removes the
+// staging file.
 func (s *HybridStore) EnsureSharedImageVolume(ctx context.Context, name string, fetch func(ctx context.Context, dstPath string) error) error {
 	if err := validateCubestorName(name); err != nil {
 		return err
@@ -37,24 +39,14 @@ func (s *HybridStore) EnsureSharedImageVolume(ctx context.Context, name string, 
 	defer unlock()
 
 	info, err := s.infoOverlay(ctx, s.sharedImageInfoDir(), name)
-	if err == nil && info.full {
-		return nil
+	if err == nil {
+		if info.full {
+			return nil
+		}
+		return fmt.Errorf("shared cubestor image volume %s is not FULL", name)
 	}
-	if err != nil && !errors.Is(err, ErrCowObjectMissing) {
-		if !isCubestorHeaderInProgressError(err) {
-			return fmt.Errorf("check cubestor image volume %s: %w", name, err)
-		}
-		if waitErr := s.waitSharedVolumeFull(ctx, name); waitErr == nil {
-			return nil
-		} else if !errors.Is(waitErr, ErrCowObjectMissing) {
-			return fmt.Errorf("wait cubestor image volume %s: %w", name, waitErr)
-		}
-	} else if err == nil && !info.full {
-		if waitErr := s.waitSharedVolumeFull(ctx, name); waitErr == nil {
-			return nil
-		} else if !errors.Is(waitErr, ErrCowObjectMissing) {
-			return fmt.Errorf("wait cubestor image volume %s: %w", name, waitErr)
-		}
+	if !errors.Is(err, ErrCowObjectMissing) {
+		return fmt.Errorf("check cubestor image volume %s: %w", name, err)
 	}
 	if fetch == nil {
 		return fmt.Errorf("cubestor image volume %s missing and no fetcher provided", name)
@@ -83,24 +75,18 @@ func (s *HybridStore) importSharedImageLocked(ctx context.Context, name string, 
 	}
 
 	// Drop any stale unattached local overlay left by an interrupted prior run
-	// so `cubestorcli import` does not fail O_CREAT|O_EXCL on localDir/<name>.
+	// so `cubestorcli import` does not fail local preflight with EEXIST.
 	if s.localDir != "" {
 		if dev, devErr := s.findDevice(ctx, name); devErr == nil && dev == "" {
 			_ = os.Remove(filepath.Join(s.localDir, name))
 		}
 	}
 
-	importArgs := []string{"import", "--file", stagePath, "--name", name, "--type", CubestorVolumeTypeImage}
-	if s.verifyCRC {
-		importArgs = append(importArgs, "--verify")
-	}
-	if s.configPath == "" {
-		importArgs = append(importArgs, "--dir", s.sharedDir, "--local-dir", s.localDir)
-	}
+	importArgs := s.buildImportArgs(stagePath, name, CubestorVolumeTypeImage)
 	if _, err := s.command(ctx, importArgs...); err != nil {
-		// Another node may have started importing the same artifact concurrently.
-		if isCubestorImportConflictError(err) {
-			if waitErr := s.waitSharedVolumeFull(ctx, name); waitErr == nil {
+		// Another node published the volume atomically via RENAME_NOREPLACE.
+		if isCubestorErrorCode(err, cubestorErrVolumeAlreadyExists) {
+			if full, infoErr := s.isSharedVolumeFull(ctx, name); infoErr == nil && full {
 				return nil
 			}
 		}
@@ -109,81 +95,58 @@ func (s *HybridStore) importSharedImageLocked(ctx context.Context, name string, 
 	return nil
 }
 
+func (s *HybridStore) buildImportArgs(srcPath, name, volumeType string) []string {
+	args := []string{
+		"import",
+		"--file", srcPath,
+		"--name", name,
+		"--node-id", cubestorImportNodeID(),
+		"--type", volumeType,
+	}
+	if s.verifyCRC {
+		args = append(args, "--verify")
+	}
+	if s.configPath == "" {
+		args = append(args, "--dir", s.sharedDir, "--local-dir", s.localDir)
+	}
+	return args
+}
+
+func cubestorImportNodeID() string {
+	id, err := utils.GetInstanceID()
+	if err != nil {
+		return "unknown"
+	}
+	return sanitizeCubestorNodeID(id)
+}
+
+func sanitizeCubestorNodeID(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "unknown"
+	}
+	var b strings.Builder
+	for i := 0; i < len(raw) && b.Len() < cubestorMaxNodeIDLen; i++ {
+		c := raw[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	id := b.String()
+	if id == "." || id == ".." {
+		return "unknown"
+	}
+	return id
+}
+
 func (s *HybridStore) sharedImageInfoDir() string {
 	if s.configPath != "" {
 		return ""
 	}
 	return s.sharedDir
-}
-
-func isCubestorHeaderInProgressError(err error) bool {
-	if errors.Is(err, errCubestorInfoIncomplete) {
-		return true
-	}
-	var cliErr *cubestorCLIError
-	if !errors.As(err, &cliErr) {
-		return false
-	}
-	switch cliErr.Code {
-	case cubestorErrVolumeBusy:
-		return true
-	case cubestorErrVolumeCorrupt, cubestorErrIOError, cubestorErrUnsupported:
-	default:
-		return false
-	}
-	// Concurrent `import` does not yet have a dedicated structured code in
-	// cubestorcli (an active peer writer can surface as an incomplete/unwritten
-	// header), so check known header diagnostics on cliErr.Message only.
-	msg := strings.ToLower(cliErr.Message)
-	return strings.Contains(msg, "byte order does not match") ||
-		strings.Contains(msg, "not a cubestor image") ||
-		strings.Contains(msg, "unsupported cubestor header size") ||
-		(strings.Contains(msg, "read header") && strings.Contains(msg, "input/output error")) ||
-		strings.Contains(msg, "invalid header") ||
-		strings.Contains(msg, "bad magic") ||
-		strings.Contains(msg, "short read") ||
-		strings.Contains(msg, "truncated") ||
-		strings.Contains(msg, "eof")
-}
-
-func isCubestorImportConflictError(err error) bool {
-	return errors.Is(err, ErrCowObjectAlreadyExists) ||
-		isCubestorErrorCode(err, cubestorErrVolumeAlreadyExists, cubestorErrVolumeBusy)
-}
-
-// waitSharedVolumeFull polls infoOverlay while a concurrent peer import is
-// streaming the shared object. Returns nil once FULL, ErrCowObjectMissing if
-// the peer cleaned up a failed import, or the underlying hard/timeout error.
-func (s *HybridStore) waitSharedVolumeFull(ctx context.Context, name string) error {
-	waitLimit := s.syncTimeout
-	if waitLimit <= 0 {
-		waitLimit = cubestorImportWaitMaxDuration
-	}
-	deadline := time.Now().Add(waitLimit)
-	dir := s.sharedImageInfoDir()
-	for {
-		info, err := s.infoOverlay(ctx, dir, name)
-		if err == nil && info.full {
-			return nil
-		}
-		if errors.Is(err, ErrCowObjectMissing) {
-			return err
-		}
-		if err != nil && !isCubestorHeaderInProgressError(err) {
-			return err
-		}
-		if time.Now().After(deadline) {
-			if err != nil {
-				return err
-			}
-			return fmt.Errorf("timed out waiting for shared image %s", name)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(cubestorImportWaitPollDelay):
-		}
-	}
 }
 
 func alignFileToBlockSize(path string, blockSize int64) error {
