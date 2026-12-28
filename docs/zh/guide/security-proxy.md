@@ -195,7 +195,7 @@ deny 命中时 CubeEgress 直接返回 HTTP 403，不连接上游。沙箱可能
 
 如果没有命中任何 L7 规则，且请求身份本身不是 L7 目标，CubeEgress
 会按当前 L3 判定处理。Cubelet 挂上的 GETSOCKOPT 程序按当前策略表重算该结论：
-先看 `allow_out`，再看 `deny_out`，最后才是默认放行。这样当 `a.vip.com` 已经把共享
+先看 `allow_out_v3`，再看 `deny_out`，最后才是默认放行。这样当 `a.vip.com` 已经把共享
 IP 变成 L7 拦截时，`b.vip.com` 仍可沿用沙箱的 L3 判定。回落只执行这次
 L3 放行或拒绝，不会再跑 L7 的 `inject`、`method`、`path` 或按规则审计。SNI、Host
 或目的 IP 命中任意规则的 `host` 或 `sni`（包括 deny 规则）时，该请求就是 L7 目标。
@@ -204,7 +204,8 @@ CubeEgress 会忽略请求 Host 和 SNI 上的一个 DNS 尾点，因此 `a.vip.
 L7 目标；如果这段流量因为另一个名字学习了共享 IP 而进入 CubeEgress，未命中规则的请求会按 L3 回落。
 直连字面 IP，例如 `https://10.99.1.1`，在规则没有点名该 IP 时也不是 L7 目标，同样按 L3 回落。
 规则里写了 IP 字面量，会关掉该目的 IP 的回落。规则里写了 `*`，会关掉所有请求的回落，包括 IP 字面量。
-每次转发请求都看到当前策略表，因此 DNS 学习或 TTL 过期会在下一次请求生效。
+只有规则未命中且身份不是 L7 目标的请求会读取当前策略表，因此 DNS 学习或 TTL 过期会在下一次这类请求生效。
+hook 缺失或 `getsockopt` 失败时，回落拒绝。
 Cubelet recover 重新挂上 TAP 程序后，会把 L7 行收敛到 `/58`，并递增 `policy_version`，
 让已建立的 L7 连接重新判定。详见[出站网络策略](./network-policy.md)。
 
@@ -551,12 +552,13 @@ server {
 lua 文件是烘进 cube-egress 容器镜像的。节点已经升到本版本后，
 重新构建镜像并重启服务即可。Cubelet 把 cgroup GETSOCKOPT
 程序挂到 CubeEgress 的 cgroup 上，并 pin 住 link，Cubelet 重启后
-hook 仍留在原处。每次转发请求都会调用
+hook 仍留在原处。只有规则未命中且身份不是 L7 目标的请求会调用
 `getsockopt(SO_MARK)`，由该程序按当前策略表重算 L3 回落结论。
-CubeEgress worker 以 `cube-egress` 运行，不再挂载 bpffs。
+CubeEgress worker 以 `cube-egress` 运行，不挂载 bpffs。
 CubeEgress 最多等待 60 秒，直到
-`/data/log/cube-egress/.l3-fallback-ready` 出现。超时后仍找不到该文件时，
-启动失败，CubeEgress 不再处理 L7 流量。Cubelet recover 重新挂上 TAP
+`/data/cubelet/state/l3-fallback/ready` 出现。超时后仍找不到该文件时，
+启动失败，CubeEgress 不再处理 L7 流量。启动后如果 hook 丢失，未点名且不是
+L7 目标的身份会失败关闭。Cubelet recover 重新挂上 TAP
 程序后，会把 L7 行收敛到 `/58`，并递增 `policy_version`，让已建立的
 L7 连接重新判定：
 

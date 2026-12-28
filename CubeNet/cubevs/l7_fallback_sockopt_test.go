@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -69,7 +70,9 @@ func TestRecordedCgroupRoundTrip(t *testing.T) {
 		l3FallbackReadyPath = oldReady
 		l3FallbackCgroupPath = oldCgroup
 	})
-	writeCgroupRecord("/sys/fs/cgroup/cube-egress")
+	if err := writeCgroupRecord("/sys/fs/cgroup/cube-egress"); err != nil {
+		t.Fatal(err)
+	}
 	if got := recordedCgroup(); got != "/sys/fs/cgroup/cube-egress" {
 		t.Fatalf("recorded cgroup = %q", got)
 	}
@@ -110,6 +113,344 @@ func TestAttachLockedWritesReadyAfterCgroupExists(t *testing.T) {
 	}
 	if got := recordedCgroup(); got != cgroup {
 		t.Fatalf("recorded cgroup = %q, want %q", got, cgroup)
+	}
+}
+
+func TestAttachLockedDoesNotPinProgram(t *testing.T) {
+	mountBpffs(t)
+	cgroup := createSockoptTestCgroup(t)
+	env := loadL3FallbackSockoptTestEnv(t)
+	dir := t.TempDir()
+	oldReady := l3FallbackReadyPath
+	oldCgroup := l3FallbackCgroupPath
+	l3FallbackReadyPath = filepath.Join(dir, "ready")
+	l3FallbackCgroupPath = filepath.Join(dir, "cgroup")
+	t.Cleanup(func() {
+		l3FallbackReadyPath = oldReady
+		l3FallbackCgroupPath = oldCgroup
+	})
+	t.Setenv("CUBE_EGRESS_CGROUP", cgroup)
+
+	s := &l3FallbackSockopt{
+		gateway:      ipToUint32(net.ParseIP("169.254.68.5").To4()),
+		replacements: env.replacements,
+	}
+	t.Cleanup(func() {
+		s.releaseLinkLocked(true)
+		if s.coll != nil {
+			s.coll.Close()
+		}
+	})
+	if err := s.attachLocked(); err != nil {
+		if bpfTestUnavailable(err) {
+			t.Skipf("cgroup getsockopt attach unavailable: %v", err)
+		}
+		t.Fatalf("attachLocked: %v", err)
+	}
+	if _, err := os.Stat(pinPath(l3FallbackProgPin)); err == nil {
+		t.Fatal("unused program pin must not be written")
+	}
+}
+
+func TestAttachLockedFailsWhenReadyWriteFails(t *testing.T) {
+	cgroup := createSockoptTestCgroup(t)
+	env := loadL3FallbackSockoptTestEnv(t)
+	dir := t.TempDir()
+	blocker := filepath.Join(dir, "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	oldReady := l3FallbackReadyPath
+	oldCgroup := l3FallbackCgroupPath
+	l3FallbackReadyPath = filepath.Join(blocker, "ready")
+	l3FallbackCgroupPath = filepath.Join(dir, "cgroup")
+	t.Cleanup(func() {
+		l3FallbackReadyPath = oldReady
+		l3FallbackCgroupPath = oldCgroup
+	})
+	t.Setenv("CUBE_EGRESS_CGROUP", cgroup)
+
+	s := &l3FallbackSockopt{
+		gateway:      ipToUint32(net.ParseIP("169.254.68.5").To4()),
+		replacements: env.replacements,
+	}
+	t.Cleanup(func() {
+		s.releaseLinkLocked(true)
+		if s.coll != nil {
+			s.coll.Close()
+		}
+	})
+	err := s.attachLocked()
+	if err == nil {
+		t.Fatal("ready write failure must fail attach")
+	}
+	if bpfTestUnavailable(err) {
+		t.Skipf("cgroup getsockopt attach unavailable: %v", err)
+	}
+}
+
+func TestAttachLockedRetriesPin(t *testing.T) {
+	mountBpffs(t)
+	cgroup := createSockoptTestCgroup(t)
+	env := loadL3FallbackSockoptTestEnv(t)
+	dir := t.TempDir()
+	oldReady := l3FallbackReadyPath
+	oldCgroup := l3FallbackCgroupPath
+	l3FallbackReadyPath = filepath.Join(dir, "ready")
+	l3FallbackCgroupPath = filepath.Join(dir, "cgroup")
+	t.Cleanup(func() {
+		l3FallbackReadyPath = oldReady
+		l3FallbackCgroupPath = oldCgroup
+	})
+	t.Setenv("CUBE_EGRESS_CGROUP", cgroup)
+
+	s := &l3FallbackSockopt{
+		gateway:      ipToUint32(net.ParseIP("169.254.68.5").To4()),
+		replacements: env.replacements,
+	}
+	t.Cleanup(func() {
+		s.releaseLinkLocked(true)
+		if s.coll != nil {
+			s.coll.Close()
+		}
+	})
+	if err := s.attachLocked(); err != nil {
+		if bpfTestUnavailable(err) {
+			t.Skipf("cgroup getsockopt attach unavailable: %v", err)
+		}
+		t.Fatalf("attachLocked: %v", err)
+	}
+	pin := pinPath(l3FallbackLinkPin)
+	if _, err := os.Stat(pin); err != nil {
+		t.Fatalf("link pin missing after attach: %v", err)
+	}
+	if err := s.link.Unpin(); err != nil {
+		t.Fatalf("unpin link: %v", err)
+	}
+	if err := s.attachLocked(); err != nil {
+		t.Fatalf("pin retry attachLocked: %v", err)
+	}
+	if _, err := os.Stat(pin); err != nil {
+		t.Fatalf("link pin missing after retry: %v", err)
+	}
+}
+
+func TestAttachLockedPinFailureStillWritesReady(t *testing.T) {
+	cgroup := createSockoptTestCgroup(t)
+	env := loadL3FallbackSockoptTestEnv(t)
+	dir := t.TempDir()
+	oldReady := l3FallbackReadyPath
+	oldCgroup := l3FallbackCgroupPath
+	oldBPF := bpfFSPath
+	l3FallbackReadyPath = filepath.Join(dir, "ready")
+	l3FallbackCgroupPath = filepath.Join(dir, "cgroup")
+	bpfFSPath = dir
+	t.Cleanup(func() {
+		l3FallbackReadyPath = oldReady
+		l3FallbackCgroupPath = oldCgroup
+		bpfFSPath = oldBPF
+	})
+	t.Setenv("CUBE_EGRESS_CGROUP", cgroup)
+
+	s := &l3FallbackSockopt{
+		gateway:      ipToUint32(net.ParseIP("169.254.68.5").To4()),
+		replacements: env.replacements,
+	}
+	t.Cleanup(func() {
+		s.releaseLinkLocked(true)
+		if s.coll != nil {
+			s.coll.Close()
+		}
+	})
+	if err := s.attachLocked(); err != nil {
+		if bpfTestUnavailable(err) {
+			t.Skipf("cgroup getsockopt attach unavailable: %v", err)
+		}
+		t.Fatalf("attachLocked: %v", err)
+	}
+	if _, err := os.Stat(l3FallbackReadyPath); err != nil {
+		t.Fatalf("ready file missing after pin failure: %v", err)
+	}
+}
+
+func TestAttachLockedFromProcMarker(t *testing.T) {
+	if os.Getenv("CUBE_L3_FALLBACK_PROC_HELPER") == "1" {
+		os.Exit(runL3FallbackProcHelper())
+	}
+	if os.Geteuid() != 0 {
+		t.Skip("chroot marker helper requires root")
+	}
+
+	root := t.TempDir()
+	marker := filepath.Join(root, cubeEgressMarkerFile)
+	if err := os.MkdirAll(filepath.Dir(marker), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(marker, []byte("-- marker\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cgroup := createSockoptTestCgroup(t)
+	cmd := exec.Command(os.Args[0], "-test.run", "TestAttachLockedFromProcMarker")
+	cmd.Env = append(os.Environ(),
+		"CUBE_L3_FALLBACK_PROC_HELPER=1",
+		"CUBE_L3_FALLBACK_PROC_ROOT="+root,
+		"CUBE_L3_FALLBACK_SOCKOPT_CGROUP="+cgroup,
+	)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+
+	deadline := time.Now().Add(5 * time.Second)
+	pid := strconv.Itoa(cmd.Process.Pid)
+	for !processLooksLikeCubeEgress(pid) {
+		if time.Now().After(deadline) {
+			t.Fatal("chroot helper did not present the CubeEgress marker")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	got, err := cgroupDirFromProc(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != cgroup {
+		t.Fatalf("marker process cgroup = %s, want %s", got, cgroup)
+	}
+
+	env := loadL3FallbackSockoptTestEnv(t)
+	dir := t.TempDir()
+	oldReady := l3FallbackReadyPath
+	oldCgroup := l3FallbackCgroupPath
+	l3FallbackReadyPath = filepath.Join(dir, "ready")
+	l3FallbackCgroupPath = filepath.Join(dir, "cgroup")
+	t.Cleanup(func() {
+		l3FallbackReadyPath = oldReady
+		l3FallbackCgroupPath = oldCgroup
+	})
+	t.Setenv("CUBE_EGRESS_CGROUP", "")
+
+	s := &l3FallbackSockopt{
+		gateway:      ipToUint32(net.ParseIP("169.254.68.5").To4()),
+		replacements: env.replacements,
+	}
+	t.Cleanup(func() {
+		s.releaseLinkLocked(true)
+		if s.coll != nil {
+			s.coll.Close()
+		}
+	})
+	if err := s.attachToCgroupLocked(got); err != nil {
+		if bpfTestUnavailable(err) {
+			t.Skipf("cgroup getsockopt attach unavailable: %v", err)
+		}
+		t.Fatalf("attachToCgroupLocked: %v", err)
+	}
+	if _, err := os.Stat(l3FallbackReadyPath); err != nil {
+		t.Fatalf("ready file missing after marker attach: %v", err)
+	}
+}
+
+func runL3FallbackProcHelper() int {
+	cgroup := os.Getenv("CUBE_L3_FALLBACK_SOCKOPT_CGROUP")
+	root := os.Getenv("CUBE_L3_FALLBACK_PROC_ROOT")
+	if err := os.WriteFile(filepath.Join(cgroup, "cgroup.procs"), []byte(fmt.Sprintf("%d\n", os.Getpid())), 0644); err != nil {
+		fmt.Fprintf(os.Stderr, "join cgroup: %v\n", err)
+		return 1
+	}
+	if err := unix.Chroot(root); err != nil {
+		fmt.Fprintf(os.Stderr, "chroot: %v\n", err)
+		return 1
+	}
+	if err := os.Chdir("/"); err != nil {
+		fmt.Fprintf(os.Stderr, "chdir: %v\n", err)
+		return 1
+	}
+	time.Sleep(30 * time.Second)
+	return 0
+}
+
+func TestL3FallbackLuaObservesHookMark(t *testing.T) {
+	if _, err := exec.LookPath("luajit"); err != nil {
+		t.Skip("luajit is required for the Lua+hook test")
+	}
+	cgroup := createSockoptTestCgroup(t)
+	env := loadL3FallbackSockoptTestEnv(t)
+	prog := env.coll.Programs["cube_l3_fallback_getsockopt"]
+	if prog == nil {
+		t.Fatal("cube_l3_fallback_getsockopt program missing")
+	}
+	lnk, err := link.AttachCgroup(link.CgroupOptions{
+		Path:    cgroup,
+		Attach:  ebpf.AttachCGroupGetsockopt,
+		Program: prog,
+	})
+	if err != nil {
+		if bpfTestUnavailable(err) {
+			t.Skipf("cgroup getsockopt attach unavailable: %v", err)
+		}
+		t.Fatalf("attach getsockopt: %v", err)
+	}
+	t.Cleanup(func() { _ = lnk.Close() })
+
+	cmd := exec.Command("luajit", "tests/bpf_session_hook_test.lua")
+	cmd.Dir = filepath.Join("..", "..", "CubeEgress")
+	cmd.Env = append(os.Environ(), "CUBE_L3_FALLBACK_SOCKOPT_CGROUP="+cgroup)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = stdin.Close()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	reader := bufio.NewReader(stdout)
+	line, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("lua listen: %v", err)
+	}
+	var localIP, remoteIP string
+	var localPort, remotePort uint16
+	if _, err := fmt.Sscanf(strings.TrimSpace(line), "LISTEN %s %d PEER %s %d", &localIP, &localPort, &remoteIP, &remotePort); err != nil {
+		t.Fatalf("lua listen line %q: %v", line, err)
+	}
+
+	ifindex := uint32(4343)
+	sandboxIP := ipToUint32(net.ParseIP(remoteIP).To4())
+	destIP := ipToUint32(net.ParseIP(localIP).To4())
+	if err := env.mvmip.Put(sandboxIP, ifindex); err != nil {
+		t.Fatalf("insert mvmip_to_ifindex: %v", err)
+	}
+	ikey := sessionKey{
+		SourceIP:   destIP,
+		TargetIP:   sandboxIP,
+		SourcePort: htonsPort(localPort),
+		TargetPort: htonsPort(remotePort),
+		Protocol:   ipprotoTCP,
+	}
+	if err := env.ingress.Put(ikey, ingressSessionValue{Version: 1, VMIP: sandboxIP, VMPort: htonsPort(remotePort)}); err != nil {
+		t.Fatalf("insert ingress session: %v", err)
+	}
+	if _, err := io.WriteString(stdin, "CHECK\n"); err != nil {
+		t.Fatal(err)
+	}
+	result, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("lua result: %v", err)
+	}
+	if strings.TrimSpace(result) != "ALLOW" {
+		t.Fatalf("lua hook verdict %q, want ALLOW", strings.TrimSpace(result))
 	}
 }
 
@@ -215,8 +556,8 @@ func TestL3FallbackGetsockoptLiveVerdict(t *testing.T) {
 	if err := allowInner.Put(&l3Key, &netPolicyValueV3{KeyPrefixlen: 32}); err != nil {
 		t.Fatalf("insert /32 allow: %v", err)
 	}
-	if got := helper.mark(t); got != 1 {
-		t.Fatalf("/58 L7 row must stay invisible to /56 fallback, mark=%d, want 1", got)
+	if got := helper.mark(t); got != l3FallbackAllowMark {
+		t.Fatalf("/58 L7 row must stay invisible to /56 fallback, mark=%d, want %d", got, l3FallbackAllowMark)
 	}
 
 	if err := allowInner.Delete(&l3Key); err != nil {
@@ -224,6 +565,30 @@ func TestL3FallbackGetsockoptLiveVerdict(t *testing.T) {
 	}
 	if got := helper.mark(t); got != 0 {
 		t.Fatalf("L3 deny mark=%d, want 0", got)
+	}
+
+	if err := allowInner.Put(&l3Key, &netPolicyValueV3{KeyPrefixlen: 32, ExpiresAtNS: 1}); err != nil {
+		t.Fatalf("insert expired /32 allow: %v", err)
+	}
+	if got := helper.mark(t); got != 0 {
+		t.Fatalf("expired /32 allow must not grant L3, mark=%d, want 0", got)
+	}
+	if err := allowInner.Delete(&l3Key); err != nil {
+		t.Fatalf("delete expired /32 allow: %v", err)
+	}
+
+	if err := denyInner.Delete(&denyAll); err != nil {
+		t.Fatalf("delete deny-all: %v", err)
+	}
+	if got := helper.mark(t); got != l3FallbackAllowMark {
+		t.Fatalf("default allow mark=%d, want %d", got, l3FallbackAllowMark)
+	}
+
+	if err := env.mvmip.Delete(sandboxIP); err != nil {
+		t.Fatalf("delete mvmip_to_ifindex: %v", err)
+	}
+	if got := helper.mark(t); got != 0 {
+		t.Fatalf("missing mvmip_to_ifindex mark=%d, want 0", got)
 	}
 }
 

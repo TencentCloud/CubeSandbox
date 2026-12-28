@@ -49,6 +49,11 @@
  */
 #define L7_ROW_PREFIXLEN		58
 #define L3_PORT_ROW_PREFIXLEN		56
+/* GETSOCKOPT writes this value into SO_MARK optval when L3 would SNAT.
+ * It is not a live skb/sk mark on the TPROXY path, so a missing hook
+ * cannot be mistaken for an allow.
+ */
+#define L3_FALLBACK_ALLOW_MARK		0x63754245
 /* Set alongside NET_POLICY_FLAG_L7_REQUIRED when a domain is present in BOTH
  * a plain (L3) allow_out rule and an L7 rule. Tells the user-space DNS learner
  * to derive the plain /32 any-port row in addition to the L7 (ip, port, TCP)/58

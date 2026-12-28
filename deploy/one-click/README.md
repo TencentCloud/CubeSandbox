@@ -335,6 +335,8 @@ as `false`), and node-local `host` settings (`scheduler_label`, `quota`, and
 in an existing policy denies nothing. Set `deny_enabled: false` to disable
 enforcement without losing the list.
 
+`--mode=upgrade` replaces the Cubelet binary and the CubeEgress image together, then restarts the node target. Upgrade those two components in the same change.
+
 Use `--mode=upgrade` on both single-host and compute-only upgrades. Before
 replacing `Cubelet/dynamicconf/conf.yaml`, the installer saves it under
 `<install-root>/.backup/upgrade-<timestamp>/Cubelet/dynamicconf/conf.yaml`.

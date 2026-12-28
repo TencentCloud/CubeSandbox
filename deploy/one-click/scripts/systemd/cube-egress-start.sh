@@ -41,6 +41,7 @@ fi
 CUBE_EGRESS_CONTAINER="${CUBE_SANDBOX_CUBE_EGRESS_CONTAINER:-cube-egress}"
 CA_DIR="${CUBE_EGRESS_CA_DIR:-/etc/cube/ca}"
 AUDIT_DIR="${CUBE_EGRESS_AUDIT_DIR:-/data/log/cube-egress}"
+L3_FALLBACK_STATE_DIR="${CUBE_EGRESS_L3_FALLBACK_STATE_DIR:-/data/cubelet/state/l3-fallback}"
 
 # Bootstrap URL: where lua/bootstrap.lua reaches for an initial policy
 # dump on worker startup. Cubelet serves the embedded network runtime dump
@@ -59,6 +60,8 @@ esac
 
 ensure_dir "${CA_DIR}"
 ensure_dir "${AUDIT_DIR}"
+mkdir -p "${L3_FALLBACK_STATE_DIR}"
+chmod 0755 "${L3_FALLBACK_STATE_DIR}"
 ensure_file "${CA_DIR}/cube-root-ca.crt"
 ensure_file "${CA_DIR}/cube-root-ca.key"
 ensure_file "${CA_DIR}/placeholder.crt"
@@ -92,6 +95,7 @@ docker create \
   --tmpfs /var/run/openresty:rw,nosuid,nodev,size=64m \
   -v "${CA_DIR}:/etc/cube/ca:ro" \
   -v "${AUDIT_DIR}:/data/log/cube-egress" \
+  -v "${L3_FALLBACK_STATE_DIR}:/data/cubelet/state/l3-fallback" \
   --cap-drop=ALL \
   --cap-add=NET_ADMIN \
   --cap-add=NET_RAW \

@@ -147,6 +147,44 @@ pytest --run-e2e -m "lifecycle and slow"
 刻意持续向对端发包：被撤销的流是在 guest 下一次发包时才被重判的，光挂着一个
 空闲 socket 观察不到任何现象。
 
+`cases/network/test_sandbox_to_sandbox.py` 覆盖沙箱到沙箱的数据面访问
+（`network_sandbox_to_sandbox`，仅 CubeSandbox），对应
+`examples/code-sandbox-quickstart/sandbox-curl-sandbox.py` 和
+`sandbox-port-mapping.py`：
+
+- 沙箱 A 通过 CubeProxy Host 路由访问沙箱 B 里的 HTTP 服务
+  （`curl --resolve` 把 `<port>-<sandboxID>.<domain>` 钉到 proxy 节点 IP，
+  因此沙箱内不需要通配 DNS）；
+- B 以 `allow_public_traffic=False` 创建时走同一路径：不带 token 得到
+  HTTP 403，带上 B 的 traffic access token 得到 200；
+- 节点 host-port 映射：B 由模块预置、暴露服务端口的模板创建，通过 SDK 的
+  `get_exposed_port_endpoint` 发现 `hostIP:hostPort`（调用方 IP 覆盖会强制
+  `host_port` 模式），A 则为该节点 IP 配置 `allow_out`。全局策略必须把该
+  目标留给沙箱策略；
+- 发卡流量上的出站策略：deny-all 的 A 在 curl `nodeIP:hostPort` 时被拒绝；
+- 暂停中的 B 没有 host-port 端点：暴露端口 API 返回 404（SDK 抛出
+  not-found），B 从未暴露的端口保持 404，resume 后会发布新端点且 A 可达
+  （需要 `pause_resume`）；
+- 受限的 B（`allow_public_traffic=False`）在 pause/resume 之后经 CubeProxy
+  仍对无 token 返回 403、对原 token 返回 200，即 pause 只释放该路由的拨号
+  地址（需要 `pause_resume`）；
+- A 暂停后，若新的 B 拿到 A 释放的沙箱 IP 或 host port，经 CubeProxy 访问 A
+  的请求不会到达 B：关闭自动 resume 时返回 502 “The sandbox was not found”。
+  A 的暴露端口返回 404，resume 后 A 与 B 各自服务自己的流量（需要
+  `pause_resume`；若节点在四次创建内没有回收 A 的地址则跳过）。
+
+全部用例都用模块预置、声明了服务端口的模板创建 B（与
+`test_mask_request_host.py` 相同），因此与调度落点无关：CubeProxy 路由通过
+host-port 映射解析跨节点访问，同节点对走软件内发卡回环，跨节点对走真实链路，
+两组都满足同一套断言。两组都不需要公网。有五条用例需要部署设置
+`CUBE_API_ALLOW_GET_HOST_PORT=true`：三条 host-port 映射用例、pause/resume
+端点用例，以及暂停地址复用用例。后者用暴露端口查询判断新沙箱是否拿到了 A
+释放的地址。默认关闭时，模块 fixture 会先探测一次该查询，看到 CubeAPI 的门禁
+403 后，在构建模板或创建沙箱之前跳过这五条。**默认部署因此也会丢掉
+CubeProxy 跨租户路由回归（暂停地址复用）**，所以现场 E2E 部署应打开该开关。
+只有点名 `CUBE_API_ALLOW_GET_HOST_PORT` 的门禁 403 会跳过；其它 403 会使
+用例失败。
+
 `cases/lifecycle/test_pause_resume_network.py` 覆盖 SDK pause + connect resume
 后同一批创建时策略仍生效：
 

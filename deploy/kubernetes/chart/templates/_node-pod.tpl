@@ -305,6 +305,8 @@
               readOnly: true
             - name: data-log
               mountPath: {{ .Values.hostPaths.dataLog }}
+            - name: cubelet-l3-fallback
+              mountPath: /data/cubelet/state/l3-fallback
             - name: cube-egress-run
               mountPath: /var/run/openresty
             - name: toolbox
@@ -411,6 +413,10 @@
         - name: data-cubelet
           hostPath:
             path: {{ .Values.hostPaths.dataCubelet }}
+            type: DirectoryOrCreate
+        - name: cubelet-l3-fallback
+          hostPath:
+            path: {{ printf "%s/state/l3-fallback" .Values.hostPaths.dataCubelet }}
             type: DirectoryOrCreate
         - name: data-log
           hostPath:

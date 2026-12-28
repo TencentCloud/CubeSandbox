@@ -26,7 +26,7 @@ log()   { printf '[entrypoint] %s\n' "$*" >&2; }
 fatal() { log "FATAL: $*"; exit 1; }
 
 wait_for_l3_fallback_ready() {
-    local ready="${CUBE_EGRESS_L3_FALLBACK_READY:-/data/log/cube-egress/.l3-fallback-ready}"
+    local ready="${CUBE_EGRESS_L3_FALLBACK_READY:-/data/cubelet/state/l3-fallback/ready}"
     local timeout_s="${CUBE_EGRESS_L3_FALLBACK_WAIT_SECONDS:-60}"
     local waited_ms=0
     local timeout_ms
@@ -255,13 +255,10 @@ pre-generate on host: openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:pr
 [[ -f "${PLACEHOLDER_KEY}"  ]] || fatal "placeholder key missing: ${PLACEHOLDER_KEY}"
 
 # Drop a leftover ready file before waiting for the current attach.
-# The audit dir may already be owned by cube-egress from a previous
-# start, and this container has CAP_CHOWN without CAP_DAC_OVERRIDE.
-if [[ -d "${AUDIT_DIR}" ]]; then
-    chown 0:0 "${AUDIT_DIR}" \
-        || fatal "chown ${AUDIT_DIR} to root failed: need --cap-add=CHOWN"
-fi
-rm -f "${CUBE_EGRESS_L3_FALLBACK_READY:-/data/log/cube-egress/.l3-fallback-ready}"
+# The handshake directory is owned by root, so container root can unlink
+# the file even without CAP_DAC_OVERRIDE. Workers run as cube-egress and
+# cannot delete it.
+rm -f "${CUBE_EGRESS_L3_FALLBACK_READY:-/data/cubelet/state/l3-fallback/ready}"
 
 # -------- 4. Audit dir writable as cube-egress --------
 # Parent /data/log is typically bind-mounted from the host. Create the

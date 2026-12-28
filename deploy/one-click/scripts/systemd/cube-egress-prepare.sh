@@ -218,6 +218,13 @@ chown 8049:8049 "${AUDIT_DIR}"
 chmod 0755 "${AUDIT_DIR}"
 log "audit dir ${AUDIT_DIR} ready (owner 8049:8049)"
 
+# Root-owned handshake directory for Cubelet ready/cgroup files.
+# CubeEgress workers must not be able to delete these files.
+L3_FALLBACK_STATE_DIR="${CUBE_EGRESS_L3_FALLBACK_STATE_DIR:-/data/cubelet/state/l3-fallback}"
+mkdir -p "${L3_FALLBACK_STATE_DIR}"
+chmod 0755 "${L3_FALLBACK_STATE_DIR}"
+log "L3 fallback state dir ${L3_FALLBACK_STATE_DIR} ready"
+
 # Wait for Cubelet's embedded network runtime policy bootstrap endpoint before
 # letting cube-egress start. cube-egress's lua/init_worker_phase fires
 # CUBE_EGRESS_BOOTSTRAP_URL on worker-0 startup; if the Cubelet HTTP listener is

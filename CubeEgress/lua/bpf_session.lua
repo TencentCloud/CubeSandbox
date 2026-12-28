@@ -3,7 +3,9 @@
 -- Cubelet attaches a cgroup GETSOCKOPT program to the CubeEgress cgroup.
 -- Each request calls getsockopt(SO_MARK) on the downstream socket; the BPF
 -- program recomputes classify_l3_allowed() from the current policy maps and
--- returns 1 when L3 would SNAT this destination. CubeEgress never opens bpffs.
+-- returns L3_FALLBACK_ALLOW when L3 would SNAT this destination. A missing
+-- hook, a missing socket, or any other mark fails closed. CubeEgress never
+-- opens bpffs.
 
 local ffi = require "ffi"
 
@@ -11,7 +13,8 @@ local _M = {}
 
 local SOL_SOCKET = 1
 local SO_MARK = 36
-local L3_FALLBACK_ALLOW = 1
+-- Keep in sync with CubeNet/src/cubevs.h L3_FALLBACK_ALLOW_MARK.
+local L3_FALLBACK_ALLOW = 0x63754245
 
 ffi.cdef[[
 int getsockopt(int sockfd, int level, int optname, void *optval, unsigned int *optlen);

@@ -222,7 +222,7 @@ upstream. The sandbox may already have resolved the destination via DNS.
 
 If no L7 rule matches and the request identity is not an L7 target,
 CubeEgress falls back to the live L3 verdict. Cubelet's GETSOCKOPT
-program recomputes that verdict from the current maps: `allow_out`,
+program recomputes that verdict from the current maps: `allow_out_v3`,
 then `deny_out`, then default allow. That is what lets `b.vip.com`
 keep the sandbox L3 verdict when another domain such as `a.vip.com`
 has already made the shared IP an L7 intercept. Fallback only applies
@@ -237,11 +237,13 @@ the shared IP, an unmatched request follows L3. Connecting to a
 literal IP such as `https://10.99.1.1` is not an L7 target unless a
 rule names that IP, so those requests also follow L3. An IP literal
 in a rule closes fallback for that destination IP. A `*` rule closes
-fallback for every request, including IP literals. Each forwarded
-request sees the current maps, so DNS learning or TTL expiry takes
-effect on the next request. After Cubelet recover re-attaches the TAP
-program, it converges L7 rows to `/58` and bumps `policy_version` so
-established L7 sessions are rechecked. See [Egress Network Policy](./network-policy.md).
+fallback for every request, including IP literals. Only an unmatched
+request whose identity is not an L7 target reads the current maps, so
+DNS learning or TTL expiry takes effect on the next such request. If
+the hook is missing or `getsockopt` fails, fallback denies. After
+Cubelet recover re-attaches the TAP program, it converges L7 rows to
+`/58` and bumps `policy_version` so established L7 sessions are
+rechecked. See [Egress Network Policy](./network-policy.md).
 
 ## Credential injection
 
@@ -637,15 +639,16 @@ The lua files are baked into the cube-egress container image.
 After the node is already on this release, rebuild the image and
 restart the unit. Cubelet loads a cgroup GETSOCKOPT program onto the
 CubeEgress cgroup and pins the link, so a Cubelet restart leaves the
-hook in place. Each forwarded request calls `getsockopt(SO_MARK)`;
-the program recomputes the current L3 fallback from the live policy
-maps. CubeEgress workers run as `cube-egress` and do not mount bpffs.
-CubeEgress waits up to 60 seconds for
-`/data/log/cube-egress/.l3-fallback-ready`.
-If that file is still missing, startup fails and CubeEgress does not
-serve L7 traffic. After Cubelet recover re-attaches the TAP program,
-it converges L7 rows to `/58` and bumps `policy_version` so established
-L7 sessions are rechecked:
+hook in place. An unmatched request whose identity is not an L7 target
+calls `getsockopt(SO_MARK)`; the program recomputes the current L3
+fallback from the live policy maps. CubeEgress workers run as
+`cube-egress` and do not mount bpffs. CubeEgress waits up to 60 seconds
+for `/data/cubelet/state/l3-fallback/ready`. If that file is still
+missing, startup fails and CubeEgress does not serve L7 traffic. If
+the hook is lost after startup, unmatched identities that are not L7
+targets fail closed. After Cubelet recover re-attaches the TAP
+program, it converges L7 rows to `/58` and bumps `policy_version` so
+established L7 sessions are rechecked:
 
 ```bash
 cd CubeEgress && make build         # rebuilds the image

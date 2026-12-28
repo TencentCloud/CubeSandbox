@@ -308,8 +308,8 @@ test_cube_egress_unit_bounds_restart_loop() {
 
   [[ "${interval}" =~ ^[0-9]+$ && "${burst}" =~ ^[0-9]+$ && "${restart_sec}" =~ ^[0-9]+$ ]] \
     || fail "cube-sandbox-cube-egress.service must set numeric StartLimitIntervalSec/StartLimitBurst in [Unit]"
-  (( burst > 0 && interval > burst * (60 + restart_sec) )) \
-    || fail "StartLimitIntervalSec=${interval} too small for burst=${burst} with 60s prepare timeout"
+  (( burst > 0 && interval > burst * (60 + 60 + 60 + restart_sec) )) \
+    || fail "StartLimitIntervalSec=${interval} too small for burst=${burst} with 60s prepare, 60s ready wait, and 60s postcheck ready wait"
 }
 
 # Source quickcheck.sh for its helper functions (its probe sequence is guarded
@@ -1200,7 +1200,10 @@ test_cube_egress_drops_bpf_privileges() {
   assert_not_contains "${start}" '/sys/fs/bpf:/sys/fs/bpf:ro'
   assert_not_contains "${start}" 'wait_for_l3_fallback_ready'
   assert_contains "${ONE_CLICK_DIR}/../../CubeEgress/start.sh" 'wait_for_l3_fallback_ready'
-  assert_contains "${ONE_CLICK_DIR}/../../CubeEgress/start.sh" '/data/log/cube-egress/.l3-fallback-ready'
+  assert_contains "${ONE_CLICK_DIR}/../../CubeEgress/start.sh" '/data/cubelet/state/l3-fallback/ready'
+  assert_contains "${start}" '/data/cubelet/state/l3-fallback'
+  assert_contains "${ONE_CLICK_DIR}/scripts/systemd/cube-egress-postcheck.sh" 'wait_for_file'
+  assert_contains "${ONE_CLICK_DIR}/scripts/systemd/cube-egress-postcheck.sh" '/data/cubelet/state/l3-fallback/ready'
   assert_not_contains "${start}" 'seccomp='
   assert_not_contains "${start}" 'cube-egress-seccomp.json'
   assert_contains "${nginx}" 'user cube-egress;'

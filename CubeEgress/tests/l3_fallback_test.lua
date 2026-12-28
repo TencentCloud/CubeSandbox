@@ -103,6 +103,11 @@ assert(access._identity_is_l7_target({
 }, {
     host = "b.vip.com", dst_ip = "10.99.1.1",
 }) == true)
+assert(access._identity_is_l7_target({
+    rules = { { id = "omit", match = { path = "/headers" }, action = { allow = true } } },
+}, {
+    sni = "b.vip.com", host = "b.vip.com", dst_ip = "10.99.1.1",
+}) == false)
 
 local function reset_request(opts)
     exit_code = nil
@@ -248,6 +253,41 @@ access.decide()
 assert(exit_code == 403)
 assert(ngx.ctx.cube_decision.allow == false)
 assert(denied_reason == "rule_deny")
+assert(ngx.ctx.cube_decision.reason ~= "l3_fallback")
+
+-- A rule that omits both host and sni is not an L7 target. Unmatched
+-- identities follow the live L3 verdict.
+fallback_allowed = true
+current_policy = {
+    policy_id = "shared",
+    rules = {
+        { id = "omit", match = { path = "/headers" }, action = { allow = true } },
+    },
+}
+reset_request({ sni = "b.vip.com", host = "b.vip.com", path = "/get" })
+access.decide()
+assert(exit_code == nil)
+assert(ngx.ctx.cube_decision.allow == true)
+assert(ngx.ctx.cube_decision.reason == "l3_fallback")
+
+-- A deny rule that names the identity stays on the L7 path even when
+-- path/method do not match. L3 allow must not grant that request.
+fallback_allowed = true
+current_policy = {
+    policy_id = "shared",
+    rules = {
+        {
+            id = "deny-a-headers",
+            match = { sni = "a.vip.com", host = "a.vip.com", path = "/headers" },
+            action = { allow = false },
+        },
+    },
+}
+reset_request({ sni = "a.vip.com", host = "a.vip.com", path = "/get" })
+access.decide()
+assert(exit_code == 403)
+assert(ngx.ctx.cube_decision.allow == false)
+assert(denied_reason == "no_rule_match")
 assert(ngx.ctx.cube_decision.reason ~= "l3_fallback")
 
 print("cube-egress l3_fallback_test.lua PASS")

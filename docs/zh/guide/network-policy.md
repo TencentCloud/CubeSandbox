@@ -347,7 +347,7 @@ CubeVS 对**每个出站包**都检查 `global_deny_out`，包括已建立的连
 
 - **删掉一个域名会收回它教过的地址。** 更新生效时这些 IP 离开 allow map，除非另一个仍生效的名字还持有同一地址。这只在同时有 deny-all 或其它拒绝规则时才会阻断流量；默认放行时，删掉学习行并不会拒绝这个 IP。
 - **快照丢失后接管的行是例外。** 它们从现网 map 抄回，没有 QName，之后撤销域名不会删掉它们，会留到各自的到期时间。接管时把到期时间截到 24 小时，因为旧的内核学习器只限制了 TTL 下限，map 里的行可能带很长的过期时间。带 TTL 的 leftover `/56` 或 `/48` L7 学习行会在每次 load 和 converge 时改写成同 IP、同端口、同 TTL 的 `/58`，快照仍在时也一样，这样 L3 回落仍能看到更短的放行行。端口规则 `/56` 行不会被改写。
-- **已拦截 L7 连接上的 L3 回落按请求判定。** CubeEgress 每次转发请求都向 cgroup GETSOCKOPT 程序读取当前 L3 结论。DNS 学习和 DNS TTL 过期会在下一次请求生效，不必递增 `policy_version`。Cubelet recover 重新挂上 TAP 程序后，会把 L7 行收敛到 `/58`，并递增 `policy_version`，让已建立的 L7 连接重新判定。
+- **已拦截 L7 连接上的 L3 回落按请求判定。** 仅在规则未命中且请求身份不是 L7 目标时，CubeEgress 才向 cgroup GETSOCKOPT 程序读取当前 L3 结论。DNS 学习和 DNS TTL 过期会在下一次这类请求生效，不必递增 `policy_version`。hook 缺失或 `getsockopt` 失败时，回落拒绝。Cubelet recover 重新挂上 TAP 程序后，会把 L7 行收敛到 `/58`，并递增 `policy_version`，让已建立的 L7 连接重新判定。
 - **更新在多个平面之间不是事务性的。** 先更新 CubeEgress，再更新 CubeVS，最后才写持久化状态，因此中途失败时沙箱所处的状态不会比「新旧策略的并集」更宽松。重放同一个请求即可收敛。普通的 Cubelet 重启会保留当前数据面 Map，不会重放持久化状态文件，因此中途失败后需重试更新请求以收敛。
 
 ## `from_cube` 如何判断和转发
@@ -402,7 +402,7 @@ TCP SYN 和其他协议会被丢弃。允许的内部包会被 DNAT 到 `cubegw0
 
 未命中 `global_deny_out` 的流量进入沙箱级判断：
 
-1. 用 `(目的 IP, 目的端口, 协议)` 在 `allow_out_v3[ifindex]` 中做 LPM 查找，最长匹配优先：先是 `(ip, port, TCP)/58` L7 行，然后是 `(ip, port, proto)/56` 限定端口行或上一版本的 `/56` L7 行，再然后是更旧版本写入的 `(ip, port)/48` L7 行，最后是 `ip/32` 或网段行。
+1. 用 `(目的 IP, 目的端口, 协议)` 在 `allow_out_v3[ifindex]` 中做 LPM 查找，最长匹配优先：先是 `(ip, port, TCP)/58` L7 行，然后是 `(ip, port, proto)/56` 限定端口行或上一版本的 `/56` L7 行，再然后是更旧版本写入的 `(ip, port)/48` L7 行，最后是 `ip/32` 或网段行。`/57` 预留，当前不写入。
    - 命中且未过期：允许。
    - 如果 value 中有 `NET_POLICY_FLAG_L7_REQUIRED`，该 TCP 连接会进代理。
    - 限定端口的行只放行它的端口和协议；到该主机的其他端口和协议继续走下面的判断。
@@ -432,7 +432,7 @@ TCP SYN 和其他协议会被丢弃。允许的内部包会被 DNAT 到 `cubegw0
 
 随后宿主机 TPROXY 规则会按 `iif cube-dev + dport 80/443` 匹配，把连接交给 CubeEgress。CubeEgress 再根据完整 `rules` 判断 `scheme`、`sni`、`host`、`method`、`path`、`action`、`audit`、`inject`。
 
-L7 行写在 `/58`，因此不会挡住同一目的地址上更短的 L3 放行。若 CubeEgress 没有命中任何 L7 规则，且请求身份（SNI、Host 或目的 IP）本身不是 L7 目标，Cubelet 挂上的 GETSOCKOPT 程序会按当前 `allow_out_v3` 和 `deny_out` 重算 L3 结论：L3 会 SNAT 则放行，否则返回 `403`。每次转发请求都看到当前策略表，因此 DNS 学习或 TTL 过期会在下一次请求生效。回落只执行这次 L3 放行或拒绝，不会再跑 L7 的 `inject`、`method`、`path` 或按规则审计。这样两个解析到同一 IP 的域名互不影响：`rules` 只放通 `a.vip.com` 时，只要 `allow_out` 已覆盖该共享地址，`b.vip.com` 仍可访问。SNI、Host 或目的 IP 命中任意规则的 `host` 或 `sni`（包括 deny 规则）时，该请求就是 L7 目标。CubeEgress 会忽略请求 Host 和 SNI 上的一个 DNS 尾点，因此 `a.vip.com.` 与 `a.vip.com` 是同一个 L7 身份。规则同时省略 `host` 和 `sni` 时，不会把任何请求当成 L7 目标；如果这段流量因为另一个名字学习了共享 IP 而进入 CubeEgress，未命中规则的请求会按 L3 回落。直连字面 IP，例如 `https://10.99.1.1`，在规则没有点名该 IP 时也不是 L7 目标，同样按 L3 回落。规则里写了 IP 字面量，会关掉该目的 IP 的回落。规则里写了 `*`，会关掉所有请求的回落，包括 IP 字面量。这些请求继续走 L7 路径，不会靠 L3 回落放行。
+L7 行写在 `/58`，因此不会挡住同一目的地址上更短的 L3 放行。`/57` 预留，当前不写入。若 CubeEgress 没有命中任何 L7 规则，且请求身份（SNI、Host 或目的 IP）本身不是 L7 目标，Cubelet 挂上的 GETSOCKOPT 程序会按当前 `allow_out_v3` 和 `deny_out` 重算 L3 结论：L3 会 SNAT 则放行，否则返回 `403`。只有这类未命中且非 L7 目标的请求会读取该结论，因此 DNS 学习或 TTL 过期会在下一次这类请求生效。hook 缺失或 `getsockopt` 失败时，回落拒绝。回落只执行这次 L3 放行或拒绝，不会再跑 L7 的 `inject`、`method`、`path` 或按规则审计。这样两个解析到同一 IP 的域名互不影响：`rules` 只放通 `a.vip.com` 时，只要 `allow_out` 已覆盖该共享地址，`b.vip.com` 仍可访问。SNI、Host 或目的 IP 命中任意规则的 `host` 或 `sni`（包括 deny 规则）时，该请求就是 L7 目标。CubeEgress 会忽略请求 Host 和 SNI 上的一个 DNS 尾点，因此 `a.vip.com.` 与 `a.vip.com` 是同一个 L7 身份。规则同时省略 `host` 和 `sni` 时，不会把任何请求当成 L7 目标；如果这段流量因为另一个名字学习了共享 IP 而进入 CubeEgress，未命中规则的请求会按 L3 回落。直连字面 IP，例如 `https://10.99.1.1`，在规则没有点名该 IP 时也不是 L7 目标，同样按 L3 回落。规则里写了 IP 字面量，会关掉该目的 IP 的回落。规则里写了 `*`，会关掉所有请求的回落，包括 IP 字面量。这些请求继续走 L7 路径，不会靠 L3 回落放行。
 
 ### 6. 普通 NAT/session 路径
 
@@ -961,7 +961,7 @@ sudo cp /tmp/cubelet-conf.yaml.bak /usr/local/services/cubetoolbox/Cubelet/dynam
 ### 升级兼容性
 
 - **节点本地 `operator_allow_out` 与 L7 规则**：一键升级（`--mode=upgrade`）会在覆盖前备份旧 `Cubelet/dynamicconf/conf.yaml` 并自动保留 `common.global_egress_policy`、`common.default_dns_servers`、`common.operator_allow_out` 和 `common.dns_learn_server_ip_check_enabled`（`--mode=install` 会重置为安装包默认值）；Helm 升级请在 values 中保留 `cubeNode.operatorAllowOut`。更精确的 L7 规则仍走 CubeEgress。可按需将原有宽 CIDR 收窄为 `<ip>:<port>:tcp|udp` 或 `<ip>:icmp`。
-- **Cubelet 与 CubeEgress 一起升级：** CubeVS 仍把 L7 会话记在 `ingress_sessions` 上。Cubelet 加载 GETSOCKOPT 程序，按当前 `allow_out_v3` 和 `deny_out` 重算 L3 回落，并 pin 住 cgroup link，Cubelet 重启后 hook 仍留在原处。CubeEgress 用 `getsockopt(SO_MARK)` 读取该结论，不再打开 bpffs。同一节点上的 Cubelet 和 CubeEgress 要在同一次变更里升级。CubeEgress 最多等待 60 秒，直到 `/data/log/cube-egress/.l3-fallback-ready` 出现。超时后仍找不到该文件时，CubeEgress 会退出，不再处理 L7 流量。Cubelet recover 重新挂上 TAP 程序后，会把 L7 行收敛到 `/58`，并递增 `policy_version`，让已建立的 L7 连接重新判定。一键升级（`--mode=upgrade`）会随节点安装包一起替换 CubeEgress 启动脚本，不需要手工安装这个文件。
+- **Cubelet 与 CubeEgress 一起升级：** CubeVS 仍把 L7 会话记在 `ingress_sessions` 上。Cubelet 加载 GETSOCKOPT 程序，按当前 `allow_out_v3` 和 `deny_out` 重算 L3 回落，并 pin 住 cgroup link，Cubelet 重启后 hook 仍留在原处。CubeEgress 仅在规则未命中且身份不是 L7 目标时用 `getsockopt(SO_MARK)` 读取该结论，不再打开 bpffs。同一节点上的 Cubelet 和 CubeEgress 要在同一次变更里升级。CubeEgress 最多等待 60 秒，直到 `/data/cubelet/state/l3-fallback/ready` 出现。超时后仍找不到该文件时，CubeEgress 会退出，不再处理 L7 流量。启动后如果 hook 丢失，未点名且不是 L7 目标的身份会失败关闭。Cubelet recover 重新挂上 TAP 程序后，会把 L7 行收敛到 `/58`，并递增 `policy_version`，让已建立的 L7 连接重新判定。一键升级（`--mode=upgrade`）会随节点安装包一起替换 Cubelet 二进制、CubeEgress 镜像和 CubeEgress 启动脚本，并重启节点 target，不需要手工安装这些文件。
 - **存量沙箱的 DNS 放行**：普通重启保留已安装的策略。后续动态替换包含域名规则的策略时，Cubelet 为状态文件 `dnsAllowOutCIDRs` 记录的解析器保留 UDP/TCP 53 放行项（对尚未记录 `dnsAllowOutCIDRs` 的更旧版本沙箱回退使用节点默认 DNS）。
 - **HostPort 长连接**：`v0.9.0` 及之前版本可以在收到后续流量时重建已超时回收的端口映射会话。新版要求客户端重新建立 TCP 连接，即使 `global_deny_out` 为空也一样。需要长时间保持空闲连接时，请将 TCP keepalive 的首次探测时间和探测间隔设为小于 3 小时，并确保客户端能够断线重连。
 

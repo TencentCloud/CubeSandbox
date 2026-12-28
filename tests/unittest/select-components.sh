@@ -159,8 +159,9 @@ while IFS= read -r file || [[ -n "${file}" ]]; do
 	CubeShim/*)
 		add_component "CubeShim"
 		;;
-	CubeNet/cubevs/*)
+	CubeNet/cubevs/* | CubeNet/src/*)
 		# cubevs is its own Go module. Cubelet embeds that runtime.
+		# CubeNet/src holds the BPF programs cubevs-test loads.
 		add_component "cubevs"
 		add_component "cubelet"
 		;;
