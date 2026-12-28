@@ -20,6 +20,8 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+import requests
+from urllib3.exceptions import ReadTimeoutError
 
 from cubesandbox import NEVER_TIMEOUT, CommandResult, PartialWriteError, Template
 from cubesandbox._template import TemplateInfo
@@ -4028,6 +4030,19 @@ class TestRootfsResize:
             Sandbox.create(template="tpl-test", rootfs_size=20, config=cfg)  # type: ignore[arg-type]
 
 
+@pytest.fixture
+def advance_clock(monkeypatch):
+    now = 0.0
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    monkeypatch.setattr(time, "sleep", advance)
+    return advance
+
+
 class TestRemoteStatus:
     """Tests for snapshot and pause remote_status SDK helpers."""
 
@@ -4138,7 +4153,9 @@ class TestRemoteStatus:
             assert Sandbox.get_snapshot("   ", config=cfg) is None
             mock_get.assert_not_called()
 
-    def test_wait_pause_remote_ready_normalizes_state_and_reports_pausing_on_timeout(self):
+    def test_wait_pause_remote_ready_normalizes_state_and_reports_pausing_on_timeout(
+        self, advance_clock
+    ):
         cfg = make_config()
         sb = Sandbox(SANDBOX_DATA, config=cfg)
         with patch(
@@ -4162,3 +4179,98 @@ class TestRemoteStatus:
                 sb.wait_pause_remote_ready(timeout=0.02, interval=0.01)
 
 
+@pytest.mark.parametrize("kind", ["snapshot", "pause"])
+class TestRemoteReadyDeadline:
+    @staticmethod
+    def _wait(kind, cfg, timeout=1.0, interval=0.25):
+        if kind == "snapshot":
+            return Sandbox.wait_snapshot_remote_ready(
+                "snap-1", timeout=timeout, poll_interval=interval, config=cfg
+            )
+        sb = Sandbox(SANDBOX_DATA, config=cfg)
+        try:
+            return sb.wait_pause_remote_ready(timeout=timeout, interval=interval)
+        finally:
+            sb.close()
+
+    @staticmethod
+    def _response(kind, status):
+        if kind == "snapshot":
+            return mock_response([{"snapshotID": "snap-1", "remoteStatus": status}])
+        return mock_response({**SANDBOX_DATA, "state": "paused", "pauseRemoteStatus": status})
+
+    def test_no_poll_when_sleep_uses_remaining_budget(self, kind, advance_clock):
+        responses = [self._response(kind, status) for status in ("uploading", "ready")]
+        with patch("requests.Session.get", side_effect=responses) as get:
+            with pytest.raises(TimeoutError, match="last status: 'uploading'"):
+                self._wait(kind, make_config(), timeout=0.1, interval=1.0)
+        get.assert_called_once()
+        assert time.monotonic() == 0.1
+
+    @pytest.mark.parametrize("delay", [1.0, 1.25])
+    def test_rejects_ready_at_or_after_deadline(self, kind, advance_clock, delay):
+        def slow_get(*args, **kwargs):
+            advance_clock(delay)
+            return self._response(kind, "ready")
+
+        with patch("requests.Session.get", side_effect=slow_get) as get:
+            with pytest.raises(TimeoutError):
+                self._wait(kind, make_config())
+        get.assert_called_once()
+        assert get.call_args.kwargs["timeout"] == 1.0
+
+    def test_caps_each_get_without_changing_config(self, kind, advance_clock):
+        cfg = make_config(request_timeout=0.75)
+        statuses = iter(["uploading", "ready"])
+
+        def get_status(*args, **kwargs):
+            assert cfg.request_timeout == 0.75
+            advance_clock(0.25)
+            return self._response(kind, next(statuses))
+
+        with patch("requests.Session.get", side_effect=get_status) as get:
+            info = self._wait(kind, cfg)
+        assert [call.kwargs["timeout"] for call in get.call_args_list] == [0.75, 0.5]
+        assert cfg.request_timeout == 0.75
+        assert info.is_remote_ready if kind == "snapshot" else info.is_pause_remote_ready
+
+    @pytest.mark.parametrize("body", [False, True])
+    def test_request_exhausts_wait_budget(self, kind, advance_clock, body):
+        def slow_get(*args, **kwargs):
+            advance_clock(1.0)
+            if body:
+                raise requests.ConnectionError(ReadTimeoutError(None, "/", "slow body"))
+            raise requests.ReadTimeout("slow headers")
+
+        with patch("requests.Session.get", side_effect=slow_get):
+            with pytest.raises(TimeoutError):
+                self._wait(kind, make_config())
+
+    def test_preserves_shorter_request_timeout(self, kind, advance_clock):
+        def slow_get(*args, **kwargs):
+            advance_clock(0.125)
+            raise requests.ReadTimeout("short request timeout")
+
+        with patch("requests.Session.get", side_effect=slow_get):
+            with pytest.raises(requests.ReadTimeout, match="short request timeout"):
+                self._wait(kind, make_config(request_timeout=0.125))
+
+    def test_preserves_connection_failure_even_at_deadline(self, kind, advance_clock):
+        def disconnected(*args, **kwargs):
+            advance_clock(1.0)
+            raise requests.ConnectionError("connection reset")
+
+        with patch("requests.Session.get", side_effect=disconnected):
+            with pytest.raises(requests.ConnectionError, match="connection reset"):
+                self._wait(kind, make_config())
+
+    def test_non_positive_values_use_defaults(self, kind, advance_clock):
+        responses = [self._response(kind, status) for status in ("uploading", "ready")]
+        with patch("requests.Session.get", side_effect=responses) as get:
+            self._wait(kind, make_config(request_timeout=400.0), timeout=0, interval=-1)
+        assert [call.kwargs["timeout"] for call in get.call_args_list] == [300.0, 299.0]
+
+    def test_preserves_api_error(self, kind, advance_clock):
+        with patch("requests.Session.get", return_value=mock_response({"message": "denied"}, 403)):
+            with pytest.raises(AuthenticationError, match="denied"):
+                self._wait(kind, make_config())
