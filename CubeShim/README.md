@@ -91,35 +91,13 @@ The shim binary must be on `$PATH` or explicitly configured so containerd can lo
 
 ### Guest agent reconnect timeout
 
-Set `CUBE_SHIM_AGENT_RECONNECT_TIMEOUT_SECS` in the worker environment to
-change the total time CubeShim allows for connecting to the guest agent.
-Use a positive integer in seconds. Missing, empty or invalid settings use
-the default of 10 seconds.
+When creating a sandbox or rolling back a snapshot, CubeShim uses the
+remaining time on the caller's ttrpc request to reconnect to the guest
+agent. Without an RPC deadline, the reconnect timeout is 10 seconds.
 
-For one-click installations, set `CUBE_SHIM_AGENT_RECONNECT_TIMEOUT_SECS=30`
-in the worker's `.env` before installing or upgrading. The installer writes
-`.one-click.env`, which `cube-sandbox-cubelet.service` loads on startup.
-Cubelet runs containerd in-process, so newly launched shims inherit the
-setting from Cubelet.
-
-For Helm, add the setting to the existing `cubeNode.env` list.
-
-```yaml
-cubeNode:
-  env:
-    - name: CUBE_SHIM_AGENT_RECONNECT_TIMEOUT_SECS
-      value: "30"
-```
-
-Roll out the updated worker environment and shim binary. Existing shim
-processes retain their previous environment. If a standalone containerd
-launches the shim, set the variable on that service instead.
-
-A cold boot gets one connection attempt. Template restores, resumes and
-rollbacks share one budget across up to five attempts, including the
-vsock handshake, guest reset RPCs and the 200 ms retry delays. Fast
-failures can exhaust the attempts sooner. Per-RPC timeouts, separate
-monitor connections and caller deadlines remain unchanged.
+The handshake, guest reset RPCs and retry delays share this deadline.
+A fresh boot gets one attempt. Restores get up to five attempts with
+200 ms between attempts. Individual guest RPC timeouts are unchanged.
 
 ## Third-party Protocol Definitions
 

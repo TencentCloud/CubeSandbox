@@ -59,21 +59,13 @@ const IVSHMEM_DEFAULT_SIZE: usize = 1 * 1024 * 1024; // 1MB
 /// settles. Both steps are safe to repeat (fresh channel; idempotent RPCs).
 const RECONNECT_ATTEMPTS: u32 = 5;
 const RECONNECT_BACKOFF_MS: u64 = 200;
-const RECONNECT_TIMEOUT_ENV: &str = "CUBE_SHIM_AGENT_RECONNECT_TIMEOUT_SECS";
 const DEFAULT_RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn reconnect_timeout(setting: &str) -> Duration {
-    match setting.trim().parse::<u32>() {
-        Ok(seconds) if seconds > 0 => Duration::from_secs(u64::from(seconds)),
-        _ => {
-            if !setting.trim().is_empty() {
-                log::warn!(
-                    "Invalid {RECONNECT_TIMEOUT_ENV}, expected positive seconds, using {}s",
-                    DEFAULT_RECONNECT_TIMEOUT.as_secs()
-                );
-            }
-            DEFAULT_RECONNECT_TIMEOUT
-        }
+fn reconnect_deadline(rpc_deadline: Option<Instant>, now: Instant) -> CResult<Instant> {
+    match rpc_deadline {
+        Some(deadline) if deadline <= now => Err("agent reconnect deadline already expired".into()),
+        Some(deadline) => Ok(deadline),
+        None => Ok(now + DEFAULT_RECONNECT_TIMEOUT),
     }
 }
 
@@ -373,12 +365,16 @@ impl SandBox {
     /// RPC. What follows the first RPC is not retried: it is not idempotent,
     /// and reset_guest passing is the signal that the guest can serve again.
     /// One deadline covers all handshakes, reset RPCs and retry backoffs.
-    async fn connect_agent_with_retry(&mut self, restore: bool) -> CResult<()> {
-        let timeout = reconnect_timeout(&std::env::var(RECONNECT_TIMEOUT_ENV).unwrap_or_default());
+    async fn connect_agent_with_retry(
+        &mut self,
+        restore: bool,
+        rpc_deadline: Option<Instant>,
+    ) -> CResult<()> {
         // One stat for the whole sequence: a failed attempt that a later one
         // supersedes must not record an Err.
         let mut stat =
             restore.then(|| self.new_create_stat(stat_defer::CALLEE_ACT_RESET_VM.to_string()));
+        let deadline = reconnect_deadline(rpc_deadline, Instant::now())?;
         let mut last_err: Option<String> = None;
         let retry = async {
             let max_attempts = if restore { RECONNECT_ATTEMPTS } else { 1 };
@@ -386,7 +382,7 @@ impl SandBox {
             loop {
                 attempt += 1;
                 let res: CResult<()> = async {
-                    self.connect_agent(timeout).await?;
+                    self.connect_agent().await?;
                     if restore {
                         self.reset_guest().await?;
                     }
@@ -410,11 +406,10 @@ impl SandBox {
                 }
             }
         };
-        let res = match tokio::time::timeout(timeout, retry).await {
+        let res = match tokio::time::timeout_at(deadline.into(), retry).await {
             Ok(res) => res,
             Err(_) => Err(format!(
-                "agent reconnect exceeded the deadline (timeout: {}s, last attempt: {})",
-                timeout.as_secs(),
+                "agent reconnect exceeded the deadline (last attempt: {})",
                 last_err.unwrap_or_else(|| "still in flight".to_string())
             )),
         };
@@ -426,9 +421,9 @@ impl SandBox {
         res
     }
 
-    async fn connect_agent(&mut self, timeout: Duration) -> CResult<()> {
-        // The standalone handshake limit must not cut a longer startup short.
-        let conn = AsyncUtils::connect_agent_with_timeout(&self.id, timeout).await?;
+    async fn connect_agent(&mut self) -> CResult<()> {
+        // The retry loop already bounds this handshake by the caller's deadline.
+        let conn = AsyncUtils::connect_agent_inner(&self.id).await?;
         let client = Arc::new(Mutex::new(agent_ttrpc::AgentServiceClient::new(
             conn.clone(),
         )));
@@ -667,7 +662,11 @@ impl SandBox {
         Ok(())
     }
 
-    pub async fn create_sandbox(&mut self, trace: &Trace) -> CResult<()> {
+    pub async fn create_sandbox(
+        &mut self,
+        trace: &Trace,
+        deadline: Option<Instant>,
+    ) -> CResult<()> {
         self.conf.vm_res.validate_host_arch()?;
         let snapshot = self.start_vm(trace).await?;
 
@@ -680,7 +679,7 @@ impl SandBox {
 
         trace
             .start(telemetry::SPAN_AGENT_CONNECT)
-            .run(self.connect_agent_with_retry(snapshot))
+            .run(self.connect_agent_with_retry(snapshot, deadline))
             .await?;
 
         infof!(self.log, "agent is ready");
@@ -2753,6 +2752,7 @@ impl SandBox {
         &mut self,
         target_config: RestoreConfig,
         trace: &Trace,
+        deadline: Option<Instant>,
     ) -> CResult<()> {
         let merged_config = trace
             .start(telemetry::SPAN_ROLLBACK_TEARDOWN)
@@ -2819,7 +2819,8 @@ impl SandBox {
             })
             .await?;
 
-        self.resume_vm_with_config(merged_config, trace).await
+        self.resume_vm_with_config(merged_config, trace, deadline)
+            .await
     }
 
     async fn delete_vm(&mut self) -> CResult<()> {
@@ -2834,6 +2835,7 @@ impl SandBox {
         &mut self,
         restore_config: RestoreConfig,
         trace: &Trace,
+        deadline: Option<Instant>,
     ) -> CResult<()> {
         {
             let state = self.state.lock().await;
@@ -2861,7 +2863,7 @@ impl SandBox {
         let reconnect_result: CResult<()> = trace
             .start(telemetry::SPAN_ROLLBACK_RECONNECT)
             .run(async {
-                self.connect_agent_with_retry(true).await?;
+                self.connect_agent_with_retry(true, deadline).await?;
                 let client = self.client.as_ref().ok_or("client is None")?;
                 {
                     let mut containers = self.containers.lock().await;
@@ -3041,16 +3043,24 @@ mod tests {
     use cube_hypervisor::vm_config::{DiskConfig, NetConfig};
 
     #[test]
-    fn reconnect_timeout_defaults_to_ten_seconds() {
-        for value in ["", " ", "0", "-1", "30s", "1.5", "4294967296"] {
-            assert_eq!(super::reconnect_timeout(value).as_secs(), 10, "{value:?}");
-        }
-    }
+    fn reconnect_uses_the_original_rpc_deadline() {
+        use std::time::{Duration, Instant};
 
-    #[test]
-    fn reconnect_timeout_accepts_shorter_and_longer_budgets() {
-        assert_eq!(super::reconnect_timeout("1").as_secs(), 1);
-        assert_eq!(super::reconnect_timeout(" 30 ").as_secs(), 30);
+        let start = Instant::now();
+        let now = start + Duration::from_secs(2);
+        for remaining in [Duration::from_millis(250), Duration::from_secs(30)] {
+            let deadline = now + remaining;
+            assert_eq!(
+                super::reconnect_deadline(Some(deadline), now).unwrap(),
+                deadline
+            );
+        }
+        assert!(super::reconnect_deadline(Some(start), now).is_err());
+        assert!(super::reconnect_deadline(Some(now), now).is_err());
+        assert_eq!(
+            super::reconnect_deadline(None, now).unwrap(),
+            now + Duration::from_secs(10)
+        );
     }
 
     fn new_ut_sandbox() -> SandBox {
@@ -3224,7 +3234,7 @@ mod tests {
             source_url: std::path::PathBuf::from("/data/snap/1"),
             ..Default::default()
         };
-        assert!(sb.rollback_vm(cfg, &trace).await.is_err());
+        assert!(sb.rollback_vm(cfg, &trace, None).await.is_err());
 
         let spans = exporter.finished();
         assert_eq!(spans.len(), 1, "one teardown span: {spans:?}");
@@ -3254,7 +3264,7 @@ mod tests {
             source_url: std::path::PathBuf::from("/data/snap/1"),
             ..Default::default()
         };
-        assert!(sb.rollback_vm(cfg, &trace).await.is_err());
+        assert!(sb.rollback_vm(cfg, &trace, None).await.is_err());
         assert!(
             exporter.finished().is_empty(),
             "an untraced rollback must record nothing"
@@ -3276,7 +3286,7 @@ mod tests {
             crate::telemetry::testutil::SANDBOX_ID,
         );
         let cfg = RestoreConfig::default();
-        assert!(sb.rollback_vm(cfg, &trace).await.is_err());
+        assert!(sb.rollback_vm(cfg, &trace, None).await.is_err());
 
         let spans = exporter.finished();
         assert_eq!(spans.len(), 1, "one teardown span: {spans:?}");
@@ -3357,7 +3367,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        assert!(sb.rollback_vm(cfg, &trace).await.is_err());
+        assert!(sb.rollback_vm(cfg, &trace, None).await.is_err());
 
         assert_eq!(sb.conf.disk[0].path, "/dev/rootfs-gen1");
         assert_eq!(sb.conf.disk_path_map.get("/dev/rootfs-gen1"), Some(&0));
@@ -4061,7 +4071,7 @@ mod tests {
         for (config, state) in [(None, Some("{}")), (Some("{}"), None)] {
             let dir = snapshot_dir_for_test(config, state);
             let cfg = rollback_config_for_dir(&dir, vec![rollback_disk("disk-0", "/dev/gen1")]);
-            let err = sb.rollback_vm(cfg, &trace).await.unwrap_err();
+            let err = sb.rollback_vm(cfg, &trace, None).await.unwrap_err();
             assert!(err.contains("rollback snapshot file is missing"), "{err}");
             assert_eq!(*sb.state.lock().await, SandBoxState::Normal);
             assert!(sb.exit_info().await.is_none());
@@ -4069,11 +4079,11 @@ mod tests {
         }
         let dir = snapshot_dir_for_test(Some(r#"{"disks":[{"id":"disk-1"}]}"#), Some("{}"));
         let cfg = rollback_config_for_dir(&dir, vec![rollback_disk("disk-0", "/dev/gen1")]);
-        let err = sb.rollback_vm(cfg, &trace).await.unwrap_err();
+        let err = sb.rollback_vm(cfg, &trace, None).await.unwrap_err();
         assert!(err.contains("not present in snapshot config"), "{err}");
         std::fs::write(dir.join("config.json"), "not-json").unwrap();
         let cfg = rollback_config_for_dir(&dir, vec![rollback_disk("disk-0", "/dev/gen1")]);
-        let err = sb.rollback_vm(cfg, &trace).await.unwrap_err();
+        let err = sb.rollback_vm(cfg, &trace, None).await.unwrap_err();
         assert!(err.contains("parse rollback snapshot config"), "{err}");
         assert_eq!(*sb.state.lock().await, SandBoxState::Normal);
         let _ = std::fs::remove_dir_all(dir);
@@ -4085,7 +4095,7 @@ mod tests {
         let mut sb = host_device_sandbox();
         let trace = Trace::extract(&HashMap::new(), crate::telemetry::testutil::SANDBOX_ID);
         let cfg = rollback_config_for_dir(&dir, vec![rollback_disk("disk-0", "/dev/gen1")]);
-        let err = sb.rollback_vm(cfg, &trace).await.unwrap_err();
+        let err = sb.rollback_vm(cfg, &trace, None).await.unwrap_err();
         assert!(err.contains("resume vm from snapshot failed"), "{err}");
         assert_eq!(*sb.state.lock().await, SandBoxState::Exited);
         assert_eq!(sb.exit_info().await.map(|(code, _)| code), Some(255));

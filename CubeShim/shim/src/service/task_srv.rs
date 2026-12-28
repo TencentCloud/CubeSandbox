@@ -17,8 +17,7 @@ use containerd_shim::{
         cgroups::metrics::{CPUStat, CPUUsage, MemoryEntry, MemoryStat, Metrics, Throttle},
         protobuf::MessageDyn,
         shim_async::Task,
-        ttrpc::r#async::TtrpcContext,
-        ttrpc::Error::Others,
+        ttrpc::{error::get_rpc_status, r#async::TtrpcContext, Code, Error::Others},
         types::task,
     },
     Context, Error, TtrpcResult,
@@ -38,6 +37,17 @@ const MODULE: &str = "Shim";
 const INTERNAL_PROBE_EXEC_ID_PREFIX: &str = "cubesandbox-internal-probe-";
 const CGROUP_V1_METRICS_TYPE_URL: &str = "io.containerd.cgroups.v1.Metrics";
 const RESOURCE_METRICS_VERSION_V1: u32 = 1;
+
+// ttrpc supplies a relative duration, not a running countdown. Include lock
+// waits and VM startup in the caller's budget by anchoring it at RPC entry.
+fn rpc_deadline(start: Instant, timeout_nano: i64) -> TtrpcResult<Option<Instant>> {
+    if timeout_nano == 0 {
+        return Ok(None);
+    }
+    let nanos = u64::try_from(timeout_nano)
+        .map_err(|_| get_rpc_status(Code::DEADLINE_EXCEEDED, "RPC deadline already expired"))?;
+    Ok(Some(start + Duration::from_nanos(nanos)))
+}
 
 fn normalize_guest_stats(stats: &protoc::agent::StatsContainerResponse) -> Result<Metrics, String> {
     let version = stats.get_resource_metrics_version();
@@ -345,8 +355,9 @@ impl Task for TaskService {
         ctx: &TtrpcContext,
         req: api::CreateTaskRequest,
     ) -> TtrpcResult<api::CreateTaskResponse> {
-        infof!(self.log, "create req start");
         let start = Instant::now();
+        let deadline = rpc_deadline(start, ctx.timeout_nano)?;
+        infof!(self.log, "create req start");
         let trace = telemetry::Trace::extract(&ctx.metadata, self.id.as_str());
         let mut stat = stat_defer::StatDefer::new(
             req.id.clone(),
@@ -387,7 +398,7 @@ impl Task for TaskService {
                 Error::Other(format!("Init sandbox config failed:{}", e))
             })?;
 
-            sb.create_sandbox(&trace).await.map_err(|e| {
+            sb.create_sandbox(&trace, deadline).await.map_err(|e| {
                 errf!(self.log, "Create sandbox failed:{}", e.clone());
                 Error::Other(format!("Create sandbox failed:{}", e))
             })?;
@@ -722,6 +733,7 @@ impl Task for TaskService {
         ctx: &TtrpcContext,
         req: api::UpdateTaskRequest,
     ) -> TtrpcResult<api::Empty> {
+        let deadline = rpc_deadline(Instant::now(), ctx.timeout_nano)?;
         infof!(self.log, "update req start, id:{}", &req.id);
         let trace = telemetry::Trace::extract(&ctx.metadata, self.id.as_str());
         let outcome = {
@@ -756,7 +768,7 @@ impl Task for TaskService {
                 Error::Other(format!("update sandbox failed:{}", e))
             })?;
 
-            update_ext::update_route(&mut sb, &req.annotations, &self.log, &trace)
+            update_ext::update_route(&mut sb, &req.annotations, &self.log, &trace, deadline)
                 .await
                 .map_err(|e| {
                     errf!(self.log, "update sandbox failed:{}", e.clone());
@@ -1115,6 +1127,19 @@ fn is_internal_probe_exec_id(exec_id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rpc_deadline_preserves_the_callers_timeout() {
+        let start = Instant::now();
+        assert_eq!(rpc_deadline(start, 0).unwrap(), None);
+        for nanos in [1, 250_000_001, 30_000_000_000] {
+            assert_eq!(
+                rpc_deadline(start, nanos).unwrap(),
+                Some(start + Duration::from_nanos(nanos as u64))
+            );
+        }
+        assert!(rpc_deadline(start, -1).is_err());
+    }
 
     #[test]
     fn internal_probe_exec_requires_exec_id_prefix() {
