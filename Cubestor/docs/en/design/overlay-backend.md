@@ -71,11 +71,11 @@ When `FOLLOW` is not enabled (`clone` defaults to `--follow false`, or daemon `f
 
 Full-block writes allocate or overwrite a physical block in the target chunk and set its delta bit. Sub-block writes perform read-modify-write (reading the existing page from local / parent / shared baseline) and write back a full block.
 
-If a write fails, uncommitted map changes are rolled back and the delta bit is not set prematurely, so an incomplete request never publishes nonexistent data.
+New mappings are published only after data, optional CRC and delta updates succeed. In-place writes set delta and clear `FROM_SHARED` before changing data. A failed request may leave extra dirty bits or some completed pages; it is not an atomic transaction.
 
 `write_zeroes` marks the page as explicit zero (`NO_HOLE` preserves existing block allocation). `FAST_ZERO` requires block-aligned ranges and returns `ENOTSUP` otherwise.
 
-`FUA` and `flush` share the same flush path: data writes complete first, then bitmaps and maps persist in the strict order described in [data-plane.md](data-plane.md). Concurrent flushes on the same volume coalesce into one round.
+`FUA` and `flush` use the same `fdatasync` path for local data and metadata, as described in [data-plane.md](data-plane.md). Concurrent flushes on the same volume coalesce into one round.
 
 Once a local layer is marked `SYNCED`, device writes are rejected. Clone a new layer to continue writing.
 

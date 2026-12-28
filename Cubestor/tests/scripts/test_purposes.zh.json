@@ -49,6 +49,10 @@
   "chunk_exhaustion_does_not_pause_other_volumes": "单卷块号耗尽时回滚本批次分配，不暂停其他卷的共享读缓存填充",
   "extents_covers_full_request_past_max_chunk": "extents 查询能覆盖超出最大 chunk 的请求范围",
   "failed_alloc_mirror_preserves_free_blocks_on_retry": "分配位图写入失败后重试不泄漏物理块，也不影响已分配的相邻块",
+  "failed_copyup_crc_and_cached_promotion_leave_baseline_readable": "缓存回填 CRC 失败时释放新块，清除 FROM_SHARED 失败时保留基线数据",
+  "failed_delta_precedes_overwrite_and_zeroes": "变更位更新失败时不覆盖原块，也不发布新的零映射",
+  "failed_overwrite_crc_finishes_mixed_batch_without_publishing_new_blocks": "混合批次中覆盖页 CRC 写失败时修复已写页，并释放未发布的新块",
+  "failed_partial_delta_releases_unpublished_block": "非对齐写的变更位更新失败后不发布映射，重试可复用原块",
   "first_free_bit_scans_little_endian_words": "空闲位扫描按小端字序正确找第一位",
   "follow_refuses_mismatched_chunk_geometry": "chunk 几何不匹配时拒绝 follow",
   "follow_survives_growth_until_child_exceeds_parent": "子卷扩容未超过父卷前 follow 仍有效",
@@ -56,6 +60,7 @@
   "map_cache_preload_all_and_chunked_populate_non_page_multiple_entries": "映射缓存可全量预热，并按非页倍数填充条目",
   "overlay_open_preloads_shared_map_and_coalesces_mixed_reads": "打开 overlay 预加载 shared 映射并合并混合读",
   "resize_rejects_shrink_misaligned_and_busy_files": "缩小、未对齐或文件忙时 resize 失败",
+  "short_map_write_preserves_verified_prefix_and_releases_suffix": "映射短写后重开卷，已发布页通过校验，未发布页恢复原映射并释放新块",
   "second_chunk_io_keeps_chunk_local_block_numbers": "第二 chunk 的 I/O 使用正确的 chunk 内局部块号",
   "sparse_large_and_sequential_io_stay_within_budget": "稀疏大 I/O 与顺序 I/O 不超出预算",
 

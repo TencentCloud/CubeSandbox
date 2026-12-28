@@ -92,19 +92,17 @@ Split the byte range into virtual blocks. Full-block and partial writes differ:
 ```text
 take the page lock for that virtual page
   ├── aligned full block
-  │     ├── reusable physical block → pwrite data outside the metadata lock
-  │     └── else allocate in-chunk, then pwrite
-  │     → under metadata write lock: update map, set delta bit
-  │       (clear FROM_SHARED if set; update CRC when DATA_VERIFY)
+  │     ├── already mapped → set delta, clear FROM_SHARED → pwrite → update CRC if enabled
+  │     └── new mapping → claim block → pwrite → optional CRC → delta → map
   └── partial
-        → under metadata write lock, assemble the old page via the read path
-        → write the full block and update map / delta as above
+        → under metadata read lock, assemble the old page via the read path
+        → patch the bytes and write the full block as above
 ```
 
 Notes:
 
-1. The in-memory map entry is published only after `pwrite` succeeds. On write failure, uncommitted map changes and the delta bit roll back.
-2. Overwriting a `FROM_SHARED` block clears that bit and keeps the block number; the page now differs from the baseline and must be published later.
+1. Data I/O runs outside the metadata lock. A new mapping becomes visible only after data, optional CRC and delta updates succeed. After a short map write, the backend checks which entries became visible, attempts to restore torn entries and unpublished CRCs, and releases only fresh blocks known to be unmapped.
+2. In-place overwrites keep the block number. They set delta and clear `FROM_SHARED` before changing bytes so `sync` cannot skip modified data. A failed request may leave extra dirty bits or a completed prefix. If an overwrite CRC update fails twice, the open image rejects further writes and cache fills. This ordering does not provide power-loss atomicity.
 3. FUA runs a flush after that page completes.
 4. `write_zeroes` also takes the page lock and makes an explicit-zero entry. Aligned multi-block ranges coalesce contiguous physical blocks into a single `FALLOC_FL_PUNCH_HOLE` call when `!NO_HOLE`; isolated single-block discards zero-fill in place only when the offset is already a private written local extent (avoiding splitting contiguous extents with 4 KiB holes), while sparse holes and reflink-shared extents still punch to stay sparse and avoid CoW splits. `NO_HOLE` keeps allocation and zero-fills in place. `FAST_ZERO` requires block-aligned offset and length, or returns unsupported.
 5. A published local layer rejects device writes; clone a new layer to keep changing data.
