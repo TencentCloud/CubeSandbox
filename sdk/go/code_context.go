@@ -177,6 +177,9 @@ func checkCodeContextResponse(resp *http.Response) error {
 		if msg == "" {
 			msg = "code context or interpreter endpoint not found"
 		}
+		if isRoutingPage(resp.StatusCode, responseMediaType(resp), trimmed) {
+			msg += "; check whether CUBE_PROXY_NODE_IP is configured or if the data-plane endpoint points to a web service"
+		}
 		return &APIError{StatusCode: resp.StatusCode, Kind: apiErrorKindAPI, Message: msg}
 	}
 	return apiErrorFromResponse(resp)
@@ -189,8 +192,18 @@ func checkCodeContextResponse(resp *http.Response) error {
 func peekBodyStart(resp *http.Response) ([]byte, error) {
 	var buf []byte
 	chunk := make([]byte, 512)
+	emptyReads := 0
 	for len(buf) < maxRoutingPagePeekBytes {
 		n, err := resp.Body.Read(chunk)
+		if n == 0 && err == nil {
+			// As in bufio.Reader, tolerate a few empty reads but do not spin
+			// on a custom transport's body that never makes progress.
+			if emptyReads++; emptyReads >= 100 {
+				return nil, io.ErrNoProgress
+			}
+			continue
+		}
+		emptyReads = 0
 		buf = append(buf, chunk[:n]...)
 		if err != nil && err != io.EOF {
 			return nil, err

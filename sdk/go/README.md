@@ -605,7 +605,10 @@ RPCs read at most 64 KiB on HTTP errors. Larger error documents may be truncated
 before JSON decoding. Successful filesystem responses are read in full.
 This diagnostic
 does not cover `RunCode`, which uses the separate Jupyter endpoint, nor the
-plain-HTTP `Files.Read`/`Files.Write` paths.
+plain-HTTP `Files.Read`/`Files.Write` paths. The code context calls
+(`CreateCodeContext`, `ListCodeContexts`, `RunCodeInContext`,
+`RestartCodeContext`, `RemoveCodeContext`) also use the Jupyter endpoint, but
+give the same hint for HTML pages and plain-text 404s.
 
 ## Integration Tests
 

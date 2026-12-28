@@ -340,3 +340,83 @@ func TestCodeContextDeadlines(t *testing.T) {
 		t.Errorf("canceled restart: %v", err)
 	}
 }
+
+func TestCodeContextText404RoutingHint(t *testing.T) {
+	for _, tc := range []struct {
+		name, contentType, body, want string
+		hint                          bool
+	}{
+		{"text", "text/plain; charset=utf-8", "404 page not found\n", "404 page not found", true},
+		{"json", "application/json", `{"detail":"context k not found"}`, "context k not found", false},
+		{"json labeled text", "text/plain", `{"detail":"context k not found"}`, "context k not found", false},
+		{"empty text", "text/plain", "", "code context or interpreter endpoint not found", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewClient(Config{}, WithHTTPClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 404, Header: http.Header{"Content-Type": {tc.contentType}}, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+			})}))
+			defer c.Close()
+			ctx := context.Background()
+			sb := &Sandbox{client: c, SandboxID: "sb"}
+			_, runErr := sb.RunCodeInContext(ctx, "k", "1", RunCodeOptions{})
+			for _, err := range []error{runErr, sb.RemoveCodeContext(ctx, "k")} {
+				var api *APIError
+				if !errors.As(err, &api) || api.StatusCode != 404 || api.Kind != apiErrorKindAPI {
+					t.Fatalf("want a plain API 404, got %v", err)
+				}
+				if tc.hint {
+					if !strings.HasPrefix(api.Message, tc.want+"; ") || !strings.Contains(api.Message, "CUBE_PROXY_NODE_IP") {
+						t.Errorf("message = %q, want %q and a routing hint", api.Message, tc.want)
+					}
+				} else if api.Message != tc.want {
+					t.Errorf("message = %q, want %q", api.Message, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// emptyReadsBody returns (0, nil) for the first empty reads, or forever if
+// empty is negative, and then the data.
+type emptyReadsBody struct {
+	empty int
+	data  io.Reader
+}
+
+func (b *emptyReadsBody) Read(p []byte) (int, error) {
+	if b.empty != 0 {
+		b.empty--
+		return 0, nil
+	}
+	return b.data.Read(p)
+}
+
+func (*emptyReadsBody) Close() error { return nil }
+
+func TestCodeContextEmptyReads(t *testing.T) {
+	run := func(empty int) error {
+		c := NewClient(Config{}, WithHTTPClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			body := &emptyReadsBody{empty: empty, data: strings.NewReader(`{"type":"stdout","text":"ok"}` + "\n")}
+			return &http.Response{StatusCode: 200, Header: http.Header{}, Body: body}, nil
+		})}))
+		defer c.Close()
+		sb := &Sandbox{client: c, SandboxID: "sb"}
+		done := make(chan error, 1)
+		go func() {
+			_, err := sb.RunCodeInContext(context.Background(), "k", "1", RunCodeOptions{})
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(5 * time.Second):
+			return errors.New("RunCodeInContext did not return")
+		}
+	}
+	if err := run(-1); !errors.Is(err, io.ErrNoProgress) {
+		t.Errorf("endless empty reads: got %v, want io.ErrNoProgress", err)
+	}
+	if err := run(3); err != nil {
+		t.Errorf("a few empty reads: %v", err)
+	}
+}
