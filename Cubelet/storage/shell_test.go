@@ -5,6 +5,8 @@
 package storage
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
 )
 
@@ -152,4 +155,121 @@ func TestDescribeStorageFailure_Format(t *testing.T) {
 	assert.Contains(t, got, " free=")
 	assert.Truef(t, strings.HasSuffix(got, "B]"),
 		"suffix: %q", got)
+}
+
+func stubExecStorageCmd(t *testing.T, fn func(context.Context, []string) (string, string, error)) {
+	t.Helper()
+	prev := execStorageCmd
+	execStorageCmd = fn
+	t.Cleanup(func() { execStorageCmd = prev })
+}
+
+func TestDefaultCmdTimeoutIs30Seconds(t *testing.T) {
+	assert.Equal(t, 30*time.Second, defaultCmdTimeout)
+	assert.Equal(t, defaultCmdTimeout, cmdTimeout)
+}
+
+func TestInitExt4BlockDevice_UsesExt4MountType(t *testing.T) {
+	var cmds [][]string
+	stubExecStorageCmd(t, func(ctx context.Context, argv []string) (string, string, error) {
+		_, hasDeadline := ctx.Deadline()
+		assert.True(t, hasDeadline, "command %v must run with a deadline", argv)
+		cmds = append(cmds, append([]string(nil), argv...))
+		return "", "", nil
+	})
+
+	err := initExt4BlockDevice(context.Background(), "/dev/ublkb0")
+	require.NoError(t, err)
+	require.Len(t, cmds, 5)
+	assert.Equal(t, []string{"mkfs.ext4", "-F", "-O", "^has_journal", "/dev/ublkb0"}, cmds[0])
+	assert.Equal(t, "mount", cmds[1][0])
+	assert.Equal(t, []string{"-t", "ext4", "/dev/ublkb0"}, cmds[1][1:4])
+	assert.Equal(t, "mkdir", cmds[2][0])
+	assert.Equal(t, "mkdir", cmds[3][0])
+	assert.Equal(t, "umount", cmds[4][0])
+}
+
+func TestInitExt4BlockDevice_PreservesExecErrOnEmptyStderr(t *testing.T) {
+	sentinel := errors.New("signal: killed")
+	stubExecStorageCmd(t, func(_ context.Context, argv []string) (string, string, error) {
+		if argv[0] == "mkfs.ext4" {
+			return "", "", sentinel
+		}
+		return "", "", nil
+	})
+
+	err := initExt4BlockDevice(context.Background(), "/dev/ublkb1")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, sentinel)
+	assert.Contains(t, err.Error(), "initExt4BlockDevice failed:")
+	assert.Contains(t, err.Error(), `cmd="mkfs.ext4 -F -O ^has_journal /dev/ublkb1"`)
+	assert.Contains(t, err.Error(), "elapsed=")
+	assert.Contains(t, err.Error(), "timeout="+cmdTimeout.String())
+}
+
+func TestInitExt4BlockDevice_LazyUmountFallbackOnUmountFailure(t *testing.T) {
+	sentinel := errors.New("signal: killed")
+	var umountCalls [][]string
+	stubExecStorageCmd(t, func(ctx context.Context, argv []string) (string, string, error) {
+		if argv[0] == "umount" {
+			assert.NoError(t, ctx.Err(), "cleanup umount must use a live context")
+			umountCalls = append(umountCalls, append([]string(nil), argv...))
+			if len(argv) == 2 {
+				return "", "", sentinel
+			}
+		}
+		return "", "", nil
+	})
+
+	err := initExt4BlockDevice(context.Background(), "/dev/ublkb2")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, sentinel)
+	require.Len(t, umountCalls, 2)
+	assert.Equal(t, "umount", umountCalls[0][0])
+	assert.Len(t, umountCalls[0], 2)
+	assert.Equal(t, "umount", umountCalls[1][0])
+	assert.Equal(t, "-l", umountCalls[1][1])
+}
+
+func TestInitExt4BlockDevice_CleanupUsesDetachedContextOnCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var cleanupCalls [][]string
+	stubExecStorageCmd(t, func(callCtx context.Context, argv []string) (string, string, error) {
+		switch argv[0] {
+		case "mkdir":
+			cancel()
+			return "", "", callCtx.Err()
+		case "umount":
+			assert.NoError(t, callCtx.Err(), "cleanup umount must not inherit canceled caller ctx")
+			_, hasDeadline := callCtx.Deadline()
+			assert.True(t, hasDeadline, "cleanup umount must have its own deadline")
+			cleanupCalls = append(cleanupCalls, append([]string(nil), argv...))
+			if len(argv) == 2 {
+				return "", "target is busy", errors.New("exit status 32")
+			}
+			return "", "", nil
+		default:
+			return "", "", nil
+		}
+	})
+
+	err := initExt4BlockDevice(ctx, "/dev/ublkb3")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.Canceled)
+	require.Len(t, cleanupCalls, 2)
+	assert.Len(t, cleanupCalls[0], 2)
+	assert.Equal(t, "-l", cleanupCalls[1][1])
+}
+
+func TestRunStorageCmd_IncludesStderrAndStdout(t *testing.T) {
+	sentinel := errors.New("exit status 4")
+	stubExecStorageCmd(t, func(_ context.Context, _ []string) (string, string, error) {
+		return "fsck stdout details\n", "fsck stderr details\n", sentinel
+	})
+
+	_, err := runStorageCmd(context.Background(), 5*time.Second, "newExt4RawByCopy", []string{"e2fsck", "-fy", "/tmp/a.raw"})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, sentinel)
+	assert.Contains(t, err.Error(), "stderr=fsck stderr details")
+	assert.Contains(t, err.Error(), "stdout=fsck stdout details")
 }
