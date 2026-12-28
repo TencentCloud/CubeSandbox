@@ -2099,22 +2099,25 @@ func (l *local) storeNumaQueues(ctx context.Context, cubebox *cubeboxstore.CubeB
 }
 
 func withRuntimePathOpt(cubebox *cubeboxstore.CubeBox) containerd.NewTaskOpts {
-	var runtimePath string
-	if cubebox.OciRuntime != nil && cubebox.OciRuntime.Path != "" {
-		runtimePath = cubebox.OciRuntime.Path
-	}
+	return containerd.WithRuntimePath(sandboxShimRuntimePath(cubebox))
+}
 
-	if cubebox.LocalRunTemplate != nil {
-		if shim, ok := cubebox.LocalRunTemplate.Componts[templatetypes.CubeComponentCubeShim]; ok {
-			if shim.Component.Path != "" {
-				runtimePath = shim.Component.Path
-			}
+// Task creation and capability lookup must agree on the shim. Only the
+// resolved template binding and node runtime configuration can select it.
+func sandboxShimRuntimePath(cb *cubeboxstore.CubeBox) string {
+	if cb == nil {
+		return ""
+	}
+	if cb.LocalRunTemplate != nil {
+		shim := cb.LocalRunTemplate.Componts[templatetypes.CubeComponentCubeShim]
+		if shim.Component.Path != "" {
+			return shim.Component.Path
 		}
 	}
-	if p, ok := cubebox.Annotations[constants.AnnotationCubeletInternalRuntimePath]; ok {
-		runtimePath = p
+	if cb.OciRuntime != nil {
+		return cb.OciRuntime.Path
 	}
-	return containerd.WithRuntimePath(runtimePath)
+	return ""
 }
 
 func (l *local) genHooksOpts(ctx context.Context, flowOpts *workflow.CreateContext, containerReq *cubebox.ContainerConfig) (oci.SpecOpts, error) {
