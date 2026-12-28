@@ -67,7 +67,7 @@ _G.ngx = {
 bpf_session = require "bpf_session"
 
 -- A matching request socket is found. Without the cgroup hook the kernel
--- SO_MARK is not 1, so fallback stays closed.
+-- SO_MARK is not the GETSOCKOPT allow mark, so fallback stays closed.
 assert(bpf_session.l3_fallback_allowed() == false)
 
 ngx.var.remote_port = tostring(peer_port + 1)

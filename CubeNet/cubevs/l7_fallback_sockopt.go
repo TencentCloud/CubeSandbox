@@ -13,6 +13,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -24,8 +25,8 @@ const (
 )
 
 var (
-	l3FallbackReadyPath  = "/data/log/cube-egress/.l3-fallback-ready"
-	l3FallbackCgroupPath = "/data/log/cube-egress/.l3-fallback-cgroup"
+	l3FallbackReadyPath  = "/data/cubelet/state/l3-fallback/ready"
+	l3FallbackCgroupPath = "/data/cubelet/state/l3-fallback/cgroup"
 )
 
 type l3FallbackSockopt struct {
@@ -275,18 +276,33 @@ func findCubeEgressCgroup() (string, error) {
 	return findCubeEgressCgroupFromSiblings()
 }
 
-func writeReadyFile(ready bool) {
-	if ready {
-		_ = os.MkdirAll(filepath.Dir(l3FallbackReadyPath), 0755)
-		_ = os.WriteFile(l3FallbackReadyPath, []byte("ready\n"), 0644)
-		return
+func ensureL3FallbackStateDir() error {
+	dir := filepath.Dir(l3FallbackReadyPath)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
 	}
-	_ = os.Remove(l3FallbackReadyPath)
+	return os.Chmod(dir, 0755)
 }
 
-func writeCgroupRecord(cgroup string) {
-	_ = os.MkdirAll(filepath.Dir(l3FallbackCgroupPath), 0755)
-	_ = os.WriteFile(l3FallbackCgroupPath, []byte(cgroup+"\n"), 0644)
+func writeReadyFile(ready bool) error {
+	if ready {
+		if err := ensureL3FallbackStateDir(); err != nil {
+			return err
+		}
+		return os.WriteFile(l3FallbackReadyPath, []byte("ready\n"), 0644)
+	}
+	err := os.Remove(l3FallbackReadyPath)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+func writeCgroupRecord(cgroup string) error {
+	if err := ensureL3FallbackStateDir(); err != nil {
+		return err
+	}
+	return os.WriteFile(l3FallbackCgroupPath, []byte(cgroup+"\n"), 0644)
 }
 
 func recordedCgroup() string {
@@ -295,6 +311,54 @@ func recordedCgroup() string {
 		return ""
 	}
 	return strings.TrimSpace(string(data))
+}
+
+func cgroupID(path string) (uint64, error) {
+	var st unix.Stat_t
+	if err := unix.Stat(path, &st); err != nil {
+		return 0, err
+	}
+	return st.Ino, nil
+}
+
+func programTag(prog *ebpf.Program) (string, error) {
+	info, err := prog.Info()
+	if err != nil {
+		return "", err
+	}
+	if info.Tag == "" {
+		return "", fmt.Errorf("program tag missing")
+	}
+	return info.Tag, nil
+}
+
+func pinnedLinkMatchesCurrent(lnk link.Link, cgroup string, prog *ebpf.Program) bool {
+	info, err := lnk.Info()
+	if err != nil {
+		return false
+	}
+	cgroupInfo := info.Cgroup()
+	if cgroupInfo == nil {
+		return false
+	}
+	wantID, err := cgroupID(cgroup)
+	if err != nil || cgroupInfo.CgroupId != wantID {
+		return false
+	}
+	pinned, err := ebpf.NewProgramFromID(info.Program)
+	if err != nil {
+		return false
+	}
+	defer pinned.Close()
+	pinnedTag, err := programTag(pinned)
+	if err != nil {
+		return false
+	}
+	currentTag, err := programTag(prog)
+	if err != nil {
+		return false
+	}
+	return pinnedTag == currentTag
 }
 
 func (s *l3FallbackSockopt) releaseLinkLocked(unpin bool) {
@@ -309,23 +373,47 @@ func (s *l3FallbackSockopt) releaseLinkLocked(unpin bool) {
 	s.cgroup = ""
 }
 
-func (s *l3FallbackSockopt) adoptPinnedLocked(cgroup string) bool {
+func (s *l3FallbackSockopt) pinLinkLocked() error {
+	if s.link == nil {
+		return fmt.Errorf("no link to pin")
+	}
+	path := pinPath(l3FallbackLinkPin)
+	if _, err := os.Stat(path); err == nil {
+		return nil
+	}
+	if err := s.link.Pin(path); err != nil {
+		return fmt.Errorf("pin L3 fallback getsockopt link: %w", err)
+	}
+	return nil
+}
+
+func (s *l3FallbackSockopt) adoptPinnedLocked(cgroup string) (bool, error) {
 	if recordedCgroup() != cgroup {
-		return false
+		return false, nil
 	}
 	if !cgroupContainsCubeEgress(cgroup) && os.Getenv("CUBE_EGRESS_CGROUP") == "" {
-		return false
+		return false, nil
 	}
 	lnk, err := link.LoadPinnedLink(pinPath(l3FallbackLinkPin), nil)
 	if err != nil {
-		return false
+		return false, nil
+	}
+	if err := s.ensureProgramLocked(); err != nil {
+		_ = lnk.Close()
+		return false, err
+	}
+	if !pinnedLinkMatchesCurrent(lnk, cgroup, s.prog) {
+		_ = lnk.Close()
+		return false, nil
 	}
 	s.releaseLinkLocked(false)
 	s.link = lnk
 	s.cgroup = cgroup
-	writeReadyFile(true)
+	if err := writeReadyFile(true); err != nil {
+		return true, err
+	}
 	log.Printf("cubelet: adopted pinned L3 fallback getsockopt on %s", cgroup)
-	return true
+	return true, nil
 }
 
 func (s *l3FallbackSockopt) ensureProgramLocked() error {
@@ -345,44 +433,66 @@ func (s *l3FallbackSockopt) ensureProgramLocked() error {
 func (s *l3FallbackSockopt) attachLocked() error {
 	cgroup, err := findCubeEgressCgroup()
 	if err != nil {
-		writeReadyFile(false)
+		if readyErr := writeReadyFile(false); readyErr != nil {
+			log.Printf("cubelet: clear L3 fallback ready file: %v", readyErr)
+		}
 		return err
 	}
+	return s.attachToCgroupLocked(cgroup)
+}
+
+func (s *l3FallbackSockopt) attachToCgroupLocked(cgroup string) error {
 	if s.link != nil && s.cgroup == cgroup {
-		writeReadyFile(true)
-		return nil
+		if err := s.pinLinkLocked(); err != nil {
+			log.Printf("cubelet: %v", err)
+		}
+		if err := writeCgroupRecord(cgroup); err != nil {
+			return fmt.Errorf("write L3 fallback cgroup record: %w", err)
+		}
+		return writeReadyFile(true)
 	}
-	if s.link == nil && s.adoptPinnedLocked(cgroup) {
-		return nil
+	if s.link == nil {
+		adopted, err := s.adoptPinnedLocked(cgroup)
+		if err != nil {
+			return err
+		}
+		if adopted {
+			return nil
+		}
 	}
 	if err := s.ensureProgramLocked(); err != nil {
-		writeReadyFile(false)
+		if readyErr := writeReadyFile(false); readyErr != nil {
+			log.Printf("cubelet: clear L3 fallback ready file: %v", readyErr)
+		}
 		return err
 	}
 	s.releaseLinkLocked(true)
 	_ = os.Remove(pinPath(l3FallbackLinkPin))
+	_ = os.Remove(pinPath(l3FallbackProgPin))
 	lnk, err := link.AttachCgroup(link.CgroupOptions{
 		Path:    cgroup,
 		Attach:  ebpf.AttachCGroupGetsockopt,
 		Program: s.prog,
 	})
 	if err != nil {
-		writeReadyFile(false)
+		if readyErr := writeReadyFile(false); readyErr != nil {
+			log.Printf("cubelet: clear L3 fallback ready file: %v", readyErr)
+		}
 		return fmt.Errorf("attach getsockopt to %s: %w", cgroup, err)
-	}
-	if err := lnk.Pin(pinPath(l3FallbackLinkPin)); err != nil {
-		// Raw cgroup attach on older kernels survives process exit even
-		// without a pin. Keep the live attach and retry pin later.
-		log.Printf("cubelet: pin L3 fallback getsockopt link: %v", err)
-	}
-	_ = os.Remove(pinPath(l3FallbackProgPin))
-	if err := s.prog.Pin(pinPath(l3FallbackProgPin)); err != nil {
-		log.Printf("cubelet: pin L3 fallback getsockopt program: %v", err)
 	}
 	s.link = lnk
 	s.cgroup = cgroup
-	writeCgroupRecord(cgroup)
-	writeReadyFile(true)
+	if err := s.pinLinkLocked(); err != nil {
+		// Raw cgroup attach on older kernels survives process exit even
+		// without a pin. Keep the live attach and retry pin later.
+		log.Printf("cubelet: %v", err)
+	}
+	if err := writeCgroupRecord(cgroup); err != nil {
+		return fmt.Errorf("write L3 fallback cgroup record: %w", err)
+	}
+	if err := writeReadyFile(true); err != nil {
+		return fmt.Errorf("write L3 fallback ready file: %w", err)
+	}
 	log.Printf("cubelet: attached L3 fallback getsockopt to %s", cgroup)
 	return nil
 }
@@ -412,7 +522,9 @@ func StartL3FallbackSockopt(gatewayIP net.IP) {
 			ip = net.ParseIP("169.254.68.5").To4()
 		}
 		gw := ipToUint32(ip)
-		writeReadyFile(false)
+		if err := writeReadyFile(false); err != nil {
+			log.Printf("cubelet: clear L3 fallback ready file: %v", err)
+		}
 		l3FallbackHandle = &l3FallbackSockopt{gateway: gw}
 		go func() {
 			for !mapsReady() {

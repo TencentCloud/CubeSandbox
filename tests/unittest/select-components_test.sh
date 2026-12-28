@@ -158,7 +158,7 @@ files=(CubeNet/cubevs/policy.go)
 assert_set "cubevs and cubelet" cubevs cubelet
 
 files=(CubeNet/src/connect.bpf.c)
-assert_set "cubenet helpers" cubelet
+assert_set "cubenet helpers" cubevs cubelet
 
 files=(cubecow/src/lib.rs)
 assert_set "cubecow crate" cubecow

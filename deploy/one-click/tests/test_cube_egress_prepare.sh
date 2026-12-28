@@ -106,6 +106,7 @@ run_prepare() {
     ONE_CLICK_DEPLOY_ROLE="${role}" \
     CUBE_EGRESS_CA_DIR="${ca_dir}" \
     CUBE_EGRESS_AUDIT_DIR="${audit_dir}" \
+    CUBE_EGRESS_L3_FALLBACK_STATE_DIR="${TMP}/l3-fallback" \
     "$@" bash "${LAYOUT}/scripts/systemd/cube-egress-prepare.sh"
 }
 

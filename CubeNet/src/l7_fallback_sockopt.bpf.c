@@ -88,7 +88,8 @@ int cube_l3_fallback_getsockopt(struct bpf_sockopt *ctx)
 		return write_mark(ctx, 0);
 
 	return write_mark(ctx, classify_l3_allowed(*ifindex, daddr, dport,
-						   IPPROTO_TCP) ? 1 : 0);
+						   IPPROTO_TCP) ?
+			  L3_FALLBACK_ALLOW_MARK : 0);
 }
 
 char LICENSE[] SEC("license") = "GPL";
