@@ -96,12 +96,10 @@ type Config struct {
 	StorageBackend string          `toml:"storage_backend"`
 	Cow            CowInlineConfig `toml:"cow"`
 
-	// CmdTimeout overrides the per-command timeout for utils.ExecV
+	// CmdTimeout overrides the per-command timeout for utils.ExecVCtx
 	// invocations in shell.go (cp / truncate / e2fsck / resize2fs /
-	// mkfs.ext4). Defaults to defaultCmdTimeout when zero. The slow
-	// ext4-create path on multi-GiB images can need noticeably more
-	// than the 3s default; this knob lets operators bump it without
-	// recompiling.
+	// mkfs.ext4 / mount / umount). Defaults to defaultCmdTimeout (30s)
+	// when zero; this knob lets operators tune it without recompiling.
 	CmdTimeout tomlext.Duration `toml:"cmd_timeout"`
 
 	// VolumePlugins lists external volume plugin configurations.

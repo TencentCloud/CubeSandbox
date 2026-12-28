@@ -763,7 +763,7 @@ func (s *HybridStore) CreateDefaultMediumVolume(ctx context.Context, sandboxID, 
 	if err != nil {
 		return nil, err
 	}
-	if err := initDefaultMediumDevice(volume.FilePath); err != nil {
+	if err := initDefaultMediumDevice(ctx, volume.FilePath); err != nil {
 		cleanupErr := s.DeleteByKind(context.Background(), name, cowKindVolume)
 		return nil, fmt.Errorf("initialize cubestor default medium %s: %w", name, errors.Join(err, cleanupErr))
 	}
@@ -844,7 +844,7 @@ func (s *HybridStore) CreateTemplateBuildRootfs(ctx context.Context, templateID 
 	if err != nil {
 		return nil, err
 	}
-	if err := initDefaultMediumDevice(volume.FilePath); err != nil {
+	if err := initDefaultMediumDevice(ctx, volume.FilePath); err != nil {
 		cleanupErr := s.DeleteByKind(context.Background(), name, cowKindVolume)
 		return nil, fmt.Errorf("initialize cubestor template rootfs %s: %w", name, errors.Join(err, cleanupErr))
 	}
