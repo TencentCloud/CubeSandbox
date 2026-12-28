@@ -228,7 +228,8 @@ Cube Sandbox is a high-performance, out-of-the-box secure sandbox service built 
   <tr align="center" valign="top">
     <td width="33%">
       <strong>🚀 K8s Canary &amp; Hybrid Deploy</strong><br/><br/>
-      Batched blue-green K8s compute upgrades via Helm (<code>nodeRollout</code>) with automatic <code>pause-resume</code> protection &amp; Pod Network isolation, plus Hybrid deployment.<br/><br/>
+      Batched blue-green K8s compute upgrades via Helm (<code>nodeRollout</code>) with <code>pause-resume</code> protection &amp; Pod Network isolation, plus Hybrid deployment for lossless compute upgrades.<br/><br/>
+      <a href="./docs/guide/deployment-selection.md">Production selection →</a> ·
       <a href="./docs/guide/kubernetes/upgrade.md">K8s canary upgrade →</a> ·
       <a href="./docs/guide/hybrid-deploy.md">Hybrid deploy →</a>
     </td>

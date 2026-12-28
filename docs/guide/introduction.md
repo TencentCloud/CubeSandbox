@@ -41,7 +41,7 @@ CubeSandbox is an **open-source sandbox infrastructure purpose-built for AI Agen
 
 ### Simple Deployment, High Availability & Production Operations
 
-* **🚀 Ready Out of the Box & K8s Canary Upgrades**: A minimal one-click script brings up a complete environment in minutes. Deploy on standard cloud VMs without `/dev/kvm` via [PVM](./pvm-deploy.md), or run on [bare metal](./bare-metal-deploy.md), [multi-node clusters](./multi-node-deploy.md), [air-gapped offline environments](./offline-deploy.md), [Kubernetes (Helm)](./kubernetes/), and [hybrid deployments (K8s control plane + bare-metal/VM data plane, recommended)](./hybrid-deploy.md). Kubernetes compute nodes run in Pod Network isolation and support Helm-driven [batched blue-green canary upgrades and rollbacks](./kubernetes/upgrade.md) with automatic protection for running sandboxes and volume mounts.
+* **🚀 Ready Out of the Box & K8s Canary Upgrades**: A minimal one-click script brings up a complete environment in minutes. Deploy on standard cloud VMs without `/dev/kvm` via [PVM](./pvm-deploy.md), or run on [bare metal](./bare-metal-deploy.md), [multi-node clusters](./multi-node-deploy.md), [air-gapped offline environments](./offline-deploy.md), [Kubernetes (Helm)](./kubernetes/), and [hybrid deployments (K8s control plane + bare-metal/VM data plane)](./hybrid-deploy.md) (see the [Production Deployment Selection Guide](./deployment-selection.md)). Kubernetes compute nodes run in Pod Network isolation and support Helm-driven [batched blue-green canary upgrades and rollbacks](./kubernetes/upgrade.md) with automatic protection for running sandboxes and volume mounts.
 
 * **🩺 Production High Availability & Fault Recovery**: Supports stateless multi-replica [Control Plane HA](./high-availability/control-plane.md) and multi-replica proxy [Data Plane HA](./high-availability/data-plane.md) (2 replicas by default in Helm); on node failure or maintenance, operators can [evacuate and rebuild sandboxes across healthy nodes](./node-operations.md) in one command, local sandboxes auto-recover after host reboots, and `NodeID` dynamic routing plus machine-type grouping preserve service continuity.
 
@@ -105,7 +105,8 @@ Explore real-world production deployments in [Case Studies](./usecases/) and run
 * [PVM Deployment](./pvm-deploy.md) — deploy on standard cloud servers without `/dev/kvm`.
 * [Bare-Metal Deployment](./bare-metal-deploy.md) / [Self-Build Deployment](./self-build-deploy.md) — deploy on native KVM hosts or build from source.
 * [Multi-Node Cluster Deployment](./multi-node-deploy.md) / [Offline Deployment](./offline-deploy.md) — scale out to multi-node clusters or air-gapped environments.
-* [Hybrid Deployment (Recommended)](./hybrid-deploy.md) / [Kubernetes Deployment](./kubernetes/) / [K8s Upgrade](./kubernetes/upgrade.md) — hybrid K8s control plane + bare-metal/VM data plane, or automated Helm install and blue-green canary upgrades.
+* [Production Deployment Selection Guide](./deployment-selection.md) — compare full Kubernetes and hybrid deployment.
+* [Hybrid Deployment](./hybrid-deploy.md) / [Kubernetes Deployment](./kubernetes/) / [K8s Upgrade](./kubernetes/upgrade.md) — K8s control plane + bare-metal/VM data plane, or full Helm deployment and canary upgrades.
 
 ### Dive Deeper & Operate
 

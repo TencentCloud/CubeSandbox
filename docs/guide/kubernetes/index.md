@@ -6,14 +6,11 @@ Install CubeSandbox (control plane + compute plane) with a Helm Chart on an exis
 This is the **native K8s path**: components run in the cluster and are managed by Helm. If you only have a single physical machine and do not plan to use K8s, see [Bare-Metal Deployment](../bare-metal-deploy.md) or [Quick Start](../quickstart.md) instead.
 :::
 
-::: warning Preview version warning
-The current K8s deployment is a **preview** release. Known issues:
+::: tip Selection and upgrade notes
+Kubernetes deployment is generally available. See the [Production Deployment Selection Guide](../deployment-selection.md) to compare full Kubernetes with hybrid deployment.
 
-1. When compute nodes are under resource pressure, Pods may be incorrectly evicted by the K8s control plane, interrupting sandboxes. This is being fixed.
-2. Compute-node upgrades recreate the `cube-node` Big Pod, briefly pausing running sandboxes on that node and resetting existing network connections. For production compute-node upgrades, **batched blue-green / canary rolling upgrades** of existing nodes are recommended — see the [Upgrade guide](./upgrade.md).
-3. If you enable `cubeNode.hostNetwork: true`, host networking may interact with your CNI / Pod Security Admission (e.g. Cilium eBPF, `restricted` PSA). Test it in a non-production cluster first; see [Install · cube-node networking](./install.md#_8-3-cube-node-networking-and-pod-recreation).
-
-**These issues will be addressed in later versions. You are welcome to try the K8s deployment path and report issues and suggestions via Issues.**
+- **Upgrade impact**: Updating compute-node runtime images, the Big Pod template, or storage Pods defaults to `pause-resume` (active connections reset and clients must reconnect). Batched canary upgrades are recommended; see [Upgrade](./upgrade.md).
+- **Networking mode**: Pod networking (`cubeNode.hostNetwork: false`) is the default and recommended mode. Before enabling `hostNetwork: true`, validate compatibility with your CNI / PSA in a test cluster; see [cube-node networking](./install.md#_8-3-cube-node-networking-and-pod-recreation).
 :::
 
 ## Docs navigation
