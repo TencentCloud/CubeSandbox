@@ -68,7 +68,6 @@ struct Regs {
     cap: u64,
 }
 
-#[derive(Clone)]
 pub struct AttachedQueue {
     pub controller: Arc<Controller>,
     pub qid: u16,

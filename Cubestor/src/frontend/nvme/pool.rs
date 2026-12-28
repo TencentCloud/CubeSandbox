@@ -236,6 +236,12 @@ impl WorkerPool {
         for handle in self.threads.drain(..) {
             let _ = handle.join();
         }
+        let leftover: Vec<Arc<Conn>> = {
+            let mut tbl = write_table(&self.shared.table);
+            tbl.free_ids.clear();
+            tbl.slots.drain(..).filter_map(|s| s.entry).collect()
+        };
+        drop(leftover);
     }
 }
 
@@ -248,51 +254,42 @@ impl Drop for WorkerPool {
 }
 
 impl PoolShared {
+    fn registration_closed_error(&self, queue: &AttachedQueue) -> Option<io::Error> {
+        if self.stop.load(Ordering::Acquire) {
+            Some(io::Error::new(io::ErrorKind::BrokenPipe, "shutting down"))
+        } else if queue.qid != 0 && !queue.controller.alive.load(Ordering::Acquire) {
+            Some(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "controller closed",
+            ))
+        } else {
+            None
+        }
+    }
+
     pub fn register(
         self: &Arc<Self>,
         fd: OwnedFd,
         target: Arc<Target>,
         queue: AttachedQueue,
     ) -> io::Result<()> {
-        if self.stop.load(Ordering::Acquire) {
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "shutting down"));
+        if let Some(err) = self.registration_closed_error(&queue) {
+            self.release_unregistered(&target, queue);
+            return Err(err);
         }
         let raw = fd.as_raw_fd();
-        let token = {
-            let mut tbl = write_table(&self.table);
-            let (slot_id, generation) = if let Some(id) = tbl.free_ids.pop() {
-                let g = next_generation(tbl.slots[id].generation);
-                tbl.slots[id].generation = g;
-                (id, g)
-            } else {
-                let id = tbl.slots.len();
-                tbl.slots.push(Slot {
-                    generation: 1,
-                    entry: None,
-                });
-                (id, 1)
-            };
-            let token = event_token(slot_id, generation);
-            let conn = Arc::new(Conn {
-                slot_id,
-                generation,
-                token,
-                fd,
-                pool: Arc::downgrade(self),
-                target,
-                runtime: Mutex::new(Runtime {
-                    sqhd: queue.sqhd,
-                    pendings: (0..queue.depth as usize).map(|_| None).collect(),
-                    pending_perf: (0..queue.depth as usize).map(|_| None).collect(),
-                }),
-                queue,
-                closing: AtomicBool::new(false),
-                refs: AtomicUsize::new(1),
-                deferred: Mutex::new(None),
-            });
-            tbl.slots[slot_id].entry = Some(conn);
-            token
+        let mut tbl = write_table(&self.table);
+        if let Some(err) = self.registration_closed_error(&queue) {
+            drop(tbl);
+            self.release_unregistered(&target, queue);
+            return Err(err);
+        }
+        let (slot_id, generation, from_free) = if let Some(id) = tbl.free_ids.pop() {
+            (id, next_generation(tbl.slots[id].generation), true)
+        } else {
+            (tbl.slots.len(), 1, false)
         };
+        let token = event_token(slot_id, generation);
         let mut ev = libc::epoll_event {
             events: (libc::EPOLLIN | libc::EPOLLONESHOT) as u32,
             u64: token,
@@ -300,27 +297,57 @@ impl PoolShared {
         // SAFETY: `self.epfd` and `raw` are valid open descriptors and `&mut ev` is valid.
         if unsafe { libc::epoll_ctl(self.epfd, libc::EPOLL_CTL_ADD, raw, &mut ev) } < 0 {
             let err = io::Error::last_os_error();
-            let (slot_id, generation) = split_token(token);
-            let removed = {
-                let mut tbl = write_table(&self.table);
-                if let Some(slot) = tbl.slots.get_mut(slot_id) {
-                    if slot.generation == generation {
-                        let old = slot.entry.take();
-                        if old.is_some() {
-                            tbl.free_ids.push(slot_id);
-                        }
-                        old
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            };
-            drop(removed);
+            if from_free {
+                tbl.free_ids.push(slot_id);
+            }
+            drop(tbl);
+            self.release_unregistered(&target, queue);
             return Err(err);
         }
+        if from_free {
+            tbl.slots[slot_id].generation = generation;
+        } else {
+            tbl.slots.push(Slot {
+                generation,
+                entry: None,
+            });
+        }
+        let conn = Arc::new(Conn {
+            slot_id,
+            generation,
+            token,
+            fd,
+            pool: Arc::downgrade(self),
+            target,
+            runtime: Mutex::new(Runtime {
+                sqhd: queue.sqhd,
+                pendings: (0..queue.depth as usize).map(|_| None).collect(),
+                pending_perf: (0..queue.depth as usize).map(|_| None).collect(),
+            }),
+            queue,
+            closing: AtomicBool::new(false),
+            refs: AtomicUsize::new(1),
+            deferred: Mutex::new(None),
+        });
+        debug_assert!(tbl.slots[slot_id].entry.is_none());
+        tbl.slots[slot_id].entry = Some(conn);
+        drop(tbl);
         Ok(())
+    }
+
+    pub(super) fn release_unregistered(&self, target: &Target, queue: AttachedQueue) {
+        release_queue(target, Some(self), 0, &queue);
+    }
+}
+
+fn release_queue(target: &Target, pool: Option<&PoolShared>, except: u64, queue: &AttachedQueue) {
+    if queue.qid == 0 {
+        target.detach_admin(&queue.controller);
+        if let Some(pool) = pool {
+            pool.close_peers(queue.controller.cntlid, except);
+        }
+    } else {
+        queue.controller.release_io_qid(queue.qid);
     }
 }
 
@@ -749,14 +776,8 @@ impl Conn {
 
 impl Drop for Conn {
     fn drop(&mut self) {
-        if self.queue.qid == 0 {
-            self.target.detach_admin(&self.queue.controller);
-            if let Some(pool) = self.pool.upgrade() {
-                pool.close_peers(self.queue.controller.cntlid, self.token);
-            }
-        } else {
-            self.queue.controller.release_io_qid(self.queue.qid);
-        }
+        let pool = self.pool.upgrade();
+        release_queue(&self.target, pool.as_deref(), self.token, &self.queue);
     }
 }
 
@@ -780,14 +801,26 @@ fn expire_keep_alive(shared: &PoolShared) {
         .slots
         .iter()
         .filter_map(|s| s.entry.as_ref())
-        .filter(|conn| conn.queue.qid == 0 && conn.queue.controller.kato_expired())
+        .filter(|conn| {
+            // Backstop: `register` prevents publishing I/O queues for dead controllers,
+            // but sweeping orphans here guarantees a leaked queue cannot pin a volume lock forever.
+            (conn.queue.qid == 0 && conn.queue.controller.kato_expired())
+                || (conn.queue.qid != 0 && !conn.queue.controller.alive.load(Ordering::Acquire))
+        })
         .cloned()
         .collect();
     for conn in expired {
-        observe::info(format_args!(
-            "nvme controller {} keep-alive timeout",
-            conn.queue.controller.cntlid
-        ));
+        if conn.queue.qid == 0 {
+            observe::info(format_args!(
+                "nvme controller {} keep-alive timeout",
+                conn.queue.controller.cntlid
+            ));
+        } else {
+            observe::warn(format_args!(
+                "nvme controller {} orphan io queue {} closed",
+                conn.queue.controller.cntlid, conn.queue.qid
+            ));
+        }
         conn.initiate_close();
     }
 }
@@ -827,4 +860,388 @@ fn read_table(rw: &RwLock<SlotTable>) -> RwLockReadGuard<'_, SlotTable> {
 #[inline]
 fn write_table(rw: &RwLock<SlotTable>) -> RwLockWriteGuard<'_, SlotTable> {
     rw.write().unwrap_or_else(|err| err.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, File};
+    use std::io::ErrorKind;
+    use std::os::fd::FromRawFd;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Barrier;
+
+    use super::*;
+    use crate::backend::local::{self, LocalBackend};
+    use crate::frontend::nvme::controller::nqn_for_export;
+
+    static TEST_SEQ: AtomicU32 = AtomicU32::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = PathBuf::from(format!(
+            "/tmp/cubestor-nvme-pool-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn socket_pair() -> (OwnedFd, OwnedFd) {
+        let mut fds = [-1 as RawFd; 2];
+        // SAFETY: `fds` is a valid 2-element array for `socketpair`.
+        let rc = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0, "socketpair failed: {}", io::Error::last_os_error());
+        // SAFETY: `socketpair` succeeded and returned two newly opened unique fds.
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+    }
+
+    fn connect_sqe_and_data(nqn: &str, qid: u16, cntlid: u16) -> ([u8; 64], Vec<u8>) {
+        let mut sqe = [0u8; 64];
+        sqe[0] = 0x7f;
+        sqe[1] = 0x40;
+        sqe[2..4].copy_from_slice(&1u16.to_le_bytes());
+        sqe[4] = 0x01;
+        sqe[42..44].copy_from_slice(&qid.to_le_bytes());
+        sqe[44..46].copy_from_slice(&31u16.to_le_bytes());
+        let mut data = vec![0u8; 1024];
+        data[16..18].copy_from_slice(&cntlid.to_le_bytes());
+        let put = |dst: &mut [u8], s: &str| {
+            let n = s.len().min(dst.len() - 1);
+            dst[..n].copy_from_slice(&s.as_bytes()[..n]);
+        };
+        put(&mut data[256..512], nqn);
+        put(
+            &mut data[512..768],
+            "nqn.2014-08.org.nvmexpress:uuid:pool-test",
+        );
+        (sqe, data)
+    }
+
+    #[test]
+    fn epoll_add_failure_releases_qid_once_and_allows_reuse() {
+        let dir = temp_dir("epoll-fail");
+        local::create(&dir, "disk1", 1024 * 1024, 0, 4096).unwrap();
+        local::create(&dir, "disk2", 1024 * 1024, 0, 4096).unwrap();
+        let backend = Arc::new(LocalBackend::open(&dir, false).unwrap());
+        let target = Target::new(
+            backend,
+            false,
+            4,
+            wire::MAX_TRANSFER,
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        let mut pool = WorkerPool::start(2, 4).unwrap();
+        let hub = pool.hub();
+        let nqn1 = nqn_for_export("disk1").unwrap();
+        let nqn2 = nqn_for_export("disk2").unwrap();
+
+        // Register Admin queue for disk1.
+        let (admin_sqe, admin_data) = connect_sqe_and_data(&nqn1, 0, 0xffff);
+        let admin_res = target.connect(&admin_sqe, &admin_data);
+        assert_eq!(admin_res.status, 0);
+        let admin_queue = admin_res.queue.unwrap();
+        let cntlid = admin_queue.controller.cntlid;
+        let (admin_srv, _admin_cli) = socket_pair();
+        hub.register(admin_srv, Arc::clone(&target), admin_queue)
+            .unwrap();
+
+        // Connect I/O qid=1, then fail epoll_ctl(ADD) with a non-pollable /dev/null fd.
+        let (io_sqe, io_data) = connect_sqe_and_data(&nqn1, 1, cntlid);
+        let io_res = target.connect(&io_sqe, &io_data);
+        assert_eq!(io_res.status, 0);
+        let null_fd: OwnedFd = File::open("/dev/null").unwrap().into();
+        let err = hub
+            .register(null_fd, Arc::clone(&target), io_res.queue.unwrap())
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+
+        // Slot table must only hold the Admin entry (no leaked slot).
+        {
+            let tbl = read_table(&hub.table);
+            let live = tbl.slots.iter().filter(|s| s.entry.is_some()).count();
+            assert_eq!(live, 1);
+        }
+
+        // qid=1 must have been released once and be immediately reusable.
+        let io_res2 = target.connect(&io_sqe, &io_data);
+        assert_eq!(io_res2.status, 0, "qid=1 should be reusable after rollback");
+        let (io_srv, _io_cli) = socket_pair();
+        hub.register(io_srv, Arc::clone(&target), io_res2.queue.unwrap())
+            .unwrap();
+
+        // A duplicate connect for qid=1 must be rejected (proving qid=1 is still held).
+        let dup_res = target.connect(&io_sqe, &io_data);
+        assert_ne!(
+            dup_res.status, 0,
+            "duplicate qid=1 must fail while active connection owns it"
+        );
+
+        // Admin epoll_ctl(ADD) failure must detach controller and release disk2's lock.
+        let (admin2_sqe, admin2_data) = connect_sqe_and_data(&nqn2, 0, 0xffff);
+        let admin2_res = target.connect(&admin2_sqe, &admin2_data);
+        assert_eq!(admin2_res.status, 0);
+        let null_fd2: OwnedFd = File::open("/dev/null").unwrap().into();
+        let err2 = hub
+            .register(null_fd2, Arc::clone(&target), admin2_res.queue.unwrap())
+            .unwrap_err();
+        assert_eq!(err2.raw_os_error(), Some(libc::EPERM));
+        local::delete(&dir, "disk2").expect("disk2 lock must be released on admin register error");
+
+        pool.shutdown();
+        local::delete(&dir, "disk1").expect("disk1 lock must be released after shutdown");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expire_keep_alive_closes_orphan_io_queue_for_dead_controller() {
+        let dir = temp_dir("orphan-kato");
+        local::create(&dir, "disk", 1024 * 1024, 0, 4096).unwrap();
+        let backend = Arc::new(LocalBackend::open(&dir, false).unwrap());
+        let target = Target::new(
+            backend,
+            false,
+            4,
+            wire::MAX_TRANSFER,
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        let mut pool = WorkerPool::start(1, 4).unwrap();
+        let hub = pool.hub();
+        let nqn = nqn_for_export("disk").unwrap();
+
+        let (admin_sqe, admin_data) = connect_sqe_and_data(&nqn, 0, 0xffff);
+        let admin_queue = target.connect(&admin_sqe, &admin_data).queue.unwrap();
+        let controller = Arc::clone(&admin_queue.controller);
+        let cntlid = controller.cntlid;
+
+        let (io_sqe, io_data) = connect_sqe_and_data(&nqn, 1, cntlid);
+        let io_queue = target.connect(&io_sqe, &io_data).queue.unwrap();
+        let (io_srv, _io_cli) = socket_pair();
+        hub.register(io_srv, Arc::clone(&target), io_queue).unwrap();
+
+        // Simulate controller death without Admin going through Conn::drop/close_peers.
+        target.detach_admin(&controller);
+        drop(admin_queue);
+        drop(controller);
+
+        // Before expire_keep_alive, the orphan I/O queue is still in the slot table.
+        assert_eq!(
+            read_table(&hub.table)
+                .slots
+                .iter()
+                .filter(|s| s.entry.is_some())
+                .count(),
+            1
+        );
+
+        expire_keep_alive(&hub);
+
+        assert_eq!(
+            read_table(&hub.table)
+                .slots
+                .iter()
+                .filter(|s| s.entry.is_some())
+                .count(),
+            0
+        );
+        local::delete(&dir, "disk")
+            .expect("volume lock must be released after orphan io queue cleanup");
+
+        pool.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shutdown_drains_slots_and_releases_volume_lock() {
+        let dir = temp_dir("shutdown-drain");
+        local::create(&dir, "disk", 1024 * 1024, 0, 4096).unwrap();
+        let backend = Arc::new(LocalBackend::open(&dir, false).unwrap());
+        let target = Target::new(
+            backend,
+            false,
+            4,
+            wire::MAX_TRANSFER,
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        let mut pool = WorkerPool::start(2, 4).unwrap();
+        let hub = pool.hub();
+        let nqn = nqn_for_export("disk").unwrap();
+
+        let (admin_sqe, admin_data) = connect_sqe_and_data(&nqn, 0, 0xffff);
+        let admin_queue = target.connect(&admin_sqe, &admin_data).queue.unwrap();
+        let cntlid = admin_queue.controller.cntlid;
+        let (admin_srv, _admin_cli) = socket_pair();
+        hub.register(admin_srv, Arc::clone(&target), admin_queue)
+            .unwrap();
+
+        let mut clients = Vec::new();
+        for qid in 1..=3 {
+            let (io_sqe, io_data) = connect_sqe_and_data(&nqn, qid, cntlid);
+            let io_queue = target.connect(&io_sqe, &io_data).queue.unwrap();
+            let (io_srv, io_cli) = socket_pair();
+            hub.register(io_srv, Arc::clone(&target), io_queue).unwrap();
+            clients.push(io_cli);
+        }
+
+        pool.shutdown();
+        {
+            let tbl = read_table(&hub.table);
+            assert!(tbl.slots.is_empty(), "shutdown must drain all slots");
+            assert!(tbl.free_ids.is_empty(), "shutdown must clear free_ids");
+        }
+        local::delete(&dir, "disk")
+            .expect("volume lock must be released after WorkerPool::shutdown");
+        drop(clients);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn register_and_shutdown_concurrently_leave_no_slots_or_locks() {
+        for round in 0..16 {
+            let dir = temp_dir(&format!("race-shutdown-{round}"));
+            let workers = 6;
+            for i in 0..workers {
+                local::create(&dir, &format!("disk{i}"), 1024 * 1024, 0, 4096).unwrap();
+            }
+            let backend = Arc::new(LocalBackend::open(&dir, false).unwrap());
+            let target = Target::new(
+                backend,
+                false,
+                4,
+                wire::MAX_TRANSFER,
+                "127.0.0.1:0".parse().unwrap(),
+            );
+            let mut pool = WorkerPool::start(2, 4).unwrap();
+            let hub = pool.hub();
+            let barrier = Arc::new(Barrier::new(workers + 1));
+
+            let mut handles = Vec::with_capacity(workers);
+            for i in 0..workers {
+                let nqn = nqn_for_export(&format!("disk{i}")).unwrap();
+                let (sqe, data) = connect_sqe_and_data(&nqn, 0, 0xffff);
+                let queue = target.connect(&sqe, &data).queue.unwrap();
+                let (srv_fd, cli_fd) = socket_pair();
+                let hub_c = Arc::clone(&hub);
+                let target_c = Arc::clone(&target);
+                let barrier_c = Arc::clone(&barrier);
+                handles.push(thread::spawn(move || {
+                    barrier_c.wait();
+                    let res = hub_c.register(srv_fd, target_c, queue);
+                    if let Err(err) = res {
+                        assert_eq!(
+                            err.kind(),
+                            ErrorKind::BrokenPipe,
+                            "unexpected register error during shutdown: {err}"
+                        );
+                    }
+                    drop(cli_fd);
+                }));
+            }
+
+            barrier.wait();
+            pool.shutdown();
+            for h in handles {
+                h.join().unwrap();
+            }
+
+            {
+                let tbl = read_table(&hub.table);
+                assert!(tbl.slots.is_empty(), "slots must be empty after shutdown");
+                assert!(
+                    tbl.free_ids.is_empty(),
+                    "free_ids must be empty after shutdown"
+                );
+            }
+            for i in 0..workers {
+                local::delete(&dir, &format!("disk{i}")).expect("volume lock leaked after race");
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn io_register_and_admin_disconnect_concurrently_leave_no_orphans() {
+        for round in 0..16 {
+            let dir = temp_dir(&format!("race-admin-io-{round}"));
+            local::create(&dir, "disk", 1024 * 1024, 0, 4096).unwrap();
+            let backend = Arc::new(LocalBackend::open(&dir, false).unwrap());
+            let target = Target::new(
+                backend,
+                false,
+                8,
+                wire::MAX_TRANSFER,
+                "127.0.0.1:0".parse().unwrap(),
+            );
+            let mut pool = WorkerPool::start(2, 4).unwrap();
+            let hub = pool.hub();
+            let nqn = nqn_for_export("disk").unwrap();
+
+            let (admin_sqe, admin_data) = connect_sqe_and_data(&nqn, 0, 0xffff);
+            let admin_queue = target.connect(&admin_sqe, &admin_data).queue.unwrap();
+            let cntlid = admin_queue.controller.cntlid;
+            let (admin_srv, admin_cli) = socket_pair();
+            hub.register(admin_srv, Arc::clone(&target), admin_queue)
+                .unwrap();
+
+            let io_count = 6u16;
+            let barrier = Arc::new(Barrier::new(io_count as usize + 1));
+            let mut handles = Vec::with_capacity(io_count as usize);
+            for qid in 1..=io_count {
+                let (io_sqe, io_data) = connect_sqe_and_data(&nqn, qid, cntlid);
+                let io_queue = target.connect(&io_sqe, &io_data).queue.unwrap();
+                let (io_srv, io_cli) = socket_pair();
+                let hub_c = Arc::clone(&hub);
+                let target_c = Arc::clone(&target);
+                let barrier_c = Arc::clone(&barrier);
+                handles.push(thread::spawn(move || {
+                    barrier_c.wait();
+                    let res = hub_c.register(io_srv, target_c, io_queue);
+                    if let Err(err) = res {
+                        assert_eq!(
+                            err.kind(),
+                            ErrorKind::BrokenPipe,
+                            "unexpected io register error during admin disconnect: {err}"
+                        );
+                    }
+                    io_cli
+                }));
+            }
+
+            // Trigger Admin disconnect concurrently with I/O queue registrations.
+            barrier.wait();
+            drop(admin_cli);
+
+            let io_clients: Vec<OwnedFd> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+            // Wait for worker thread to process Admin EOF and close all registered peers.
+            let mut released = false;
+            for _ in 0..100 {
+                let live = read_table(&hub.table)
+                    .slots
+                    .iter()
+                    .filter(|s| s.entry.is_some())
+                    .count();
+                if live == 0 && local::delete(&dir, "disk").is_ok() {
+                    released = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                released,
+                "round {round}: orphan I/O queue or volume lock remained after Admin disconnect"
+            );
+            drop(io_clients);
+            pool.shutdown();
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
 }
