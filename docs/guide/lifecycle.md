@@ -322,7 +322,7 @@ Explicit restart policy aliases such as `Never` and `RESTART_POLICY_NEVER` are e
 | 201 | | A successful create or replay. The original `sandboxID` is returned for 24 hours after success. |
 | 409 | `idempotency_request_mismatch` | `false`. Use the original request. |
 | 409 | `idempotency_in_progress` | `true`. Retry with the same key and request. |
-| 422 | `idempotency_outcome_unknown` | `false`. The original dispatch may have started a VM. The key stays reserved. |
+| 422 | `idempotency_outcome_unknown` | `false`. The first response may include a numeric create error code for diagnosis. A VM may have started even in that case. The key stays reserved. |
 | 503 | `idempotency_unavailable` | `true` for a temporary outage or gateway timeout. Retry the original request with the same key. `false` when this deployment lacks support. |
 | 503 | `idempotency_replay_route_missing` | `false`. The private sandbox route is absent. The successful create record stays reserved for the rest of its replay window. |
 
@@ -331,6 +331,15 @@ CubeAPI authorizes every HTTP attempt. Static-key deployments share a scope amon
 Requests with a key reject MCP setup and `secure=false` before dispatch. Omitting `secure` and setting it to `true` use the same create semantics.
 
 The replay window starts when CubeMaster records success. Deleting a public sandbox does not invalidate its create record: a replay within the window still returns the original ID, not a replacement sandbox. Use `GET /sandboxes/{sandboxID}` to check whether it still exists. Once the window ends, a confirmed success can be replaced by a new operation. A dispatch with an unknown outcome stays reserved even after 24 hours. An empty node lookup and a missing route cannot establish that a VM never started. If the Master loses the create result before recording confirmed completion, a later retry can still return 422 even when the VM is running.
+
+Each unresolved dispatch can retain one row indefinitely, even after a node reports an error. To track growth, count dispatches past their response deadline. On PostgreSQL, replace MySQL's `UNIX_TIMESTAMP()` below with `FLOOR(EXTRACT(EPOCH FROM clock_timestamp()))::bigint`.
+
+```sql
+SELECT COUNT(*) FROM sandbox_create_operation
+WHERE state = 'dispatched' AND expires_at <= UNIX_TIMESTAMP();
+```
+
+For each case, match `request_id`, `sandbox_id` and `node_id` against Master and Cubelet logs. Deleting a row or switching keys based on age alone can create a second VM.
 
 Apply the database migration and upgrade CubeMaster and every CubeAPI instance serving keyed traffic before relying on retries. A new CubeAPI sends keyed requests to a dedicated Master route and returns 503 when the route is missing. An old CubeAPI ignores the header. Keep the Master endpoint inside the trusted control plane and retain the operation table when rolling back binaries.
 

@@ -324,7 +324,7 @@ cubeopscli -a <cubeops-ip> -p 3010 node quota set <node-id> --paused-ratio 0.5 -
 | 201 | | 创建成功。成功后 24 小时内可回放原 `sandboxID`。 |
 | 409 | `idempotency_request_mismatch` | `Should-Retry: false`。使用原请求。 |
 | 409 | `idempotency_in_progress` | `Should-Retry: true`。用原键和原请求重试。 |
-| 422 | `idempotency_outcome_unknown` | `Should-Retry: false`。原派发可能已启动 VM，键继续保留。 |
+| 422 | `idempotency_outcome_unknown` | `Should-Retry: false`。首次响应可能附带创建错误码，供排查使用。即使有错误码，VM 仍可能已启动，键继续保留。 |
 | 503 | `idempotency_unavailable` | 暂时不可用或网关超时时 `Should-Retry: true`，用原键和原请求重试。部署缺少支持时为 `false`。 |
 | 503 | `idempotency_replay_route_missing` | `Should-Retry: false`。私有沙箱路由缺失。已成功的键继续保留至回放期结束。 |
 
@@ -333,6 +333,15 @@ CubeAPI 对每次 HTTP 请求重新鉴权。配置同一个静态密钥的调用
 带键请求在派发前拒绝 MCP 配置和 `secure=false`。省略 `secure` 与设为 `true` 的创建行为相同。
 
 成功回放期从 CubeMaster 记录成功时起算。删除公有沙箱不会删除创建记录：窗口内使用原键重试仍返回原 ID，不会创建替代沙箱。可用 `GET /sandboxes/{sandboxID}` 检查沙箱是否仍存在。成功记录到期后可再次使用同键。已派发且结果未知的操作在 24 小时后仍保留，空节点查询和路由缺失均不足以证明 VM 从未启动。若 Master 在落库确认成功前丢失创建结果，即使 VM 仍在运行，重试也可能得到 422。
+
+每次结果不明的派发都可能永久保留一行记录，即使节点已返回错误。可定期统计超过响应期限的派发记录，观察增长趋势。使用 PostgreSQL 时，把以下 MySQL 查询中的 `UNIX_TIMESTAMP()` 换成 `FLOOR(EXTRACT(EPOCH FROM clock_timestamp()))::bigint`。
+
+```sql
+SELECT COUNT(*) FROM sandbox_create_operation
+WHERE state = 'dispatched' AND expires_at <= UNIX_TIMESTAMP();
+```
+
+排查时，用 `request_id`、`sandbox_id` 和 `node_id` 逐条核对 Master 与 Cubelet 日志。仅凭记录超时就删行或换键重试，可能重复创建 VM。
 
 依赖幂等重试前，先应用数据库迁移，再升级 CubeMaster 和所有处理带键流量的 CubeAPI。新版 CubeAPI 通过专用 Master 路由发送带键请求，路由缺失时返回 503。旧版 CubeAPI 会忽略该请求头。CubeMaster 端点应留在受信任的控制面网络中，回滚组件二进制时应保留操作表。
 
