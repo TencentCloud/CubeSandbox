@@ -45,7 +45,7 @@ cubestord --config /etc/cubestor/cubestord.conf --daemon
 ```
 --frontend nbd|nvme|ublk
 --listen ADDR:PORT
---io-queues N          nbd、nvme 和 ublk（默认 4，1..=128；运行时上限为 min(在线 CPU 数, threads)）
+--io-queues N          nbd、nvme 和 ublk（默认 4，1..=128；ublk 作为默认 nr_hw_queues，nbd/nvme 通过共享配置文件供 cubestorcli attach 作为默认值而非服务端硬上限；运行时上限为 min(在线 CPU 数, threads)）
 --queue-depth N        仅 ublk（1..=1024，默认 16）
 ```
 

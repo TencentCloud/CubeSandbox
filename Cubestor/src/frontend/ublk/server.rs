@@ -207,7 +207,7 @@ impl UblkServer {
             bindings_dir: cfg.bindings_dir,
             control_endpoint: Mutex::new(cfg.control_endpoint),
             dev_flags,
-            online_cpus: online_cpu_count(),
+            online_cpus: crate::frontend::online_cpus(),
             stop: AtomicBool::new(false),
             #[cfg(test)]
             clients: AtomicUsize::new(0),
@@ -357,16 +357,6 @@ impl Frontend for UblkServer {
         let dev_id = parse_ublk_dev_id(dev)?;
         let tbl = lock_unpoison(&self.shared.table);
         Some(tbl.devices.contains_key(&dev_id))
-    }
-}
-
-fn online_cpu_count() -> usize {
-    // SAFETY: `sysconf(_SC_NPROCESSORS_ONLN)` is a read-only POSIX query.
-    let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
-    if cpus < 1 {
-        1
-    } else {
-        cpus as usize
     }
 }
 
@@ -588,9 +578,9 @@ fn handle_attach_cmd<'a>(
             },
             "readonly" => readonly = v == "1" || v == "true",
             "io_queues" => match v.parse::<u16>() {
-                Ok(n) if (1..=crate::frontend::MAX_FRONTEND_IO_QUEUES).contains(&n) => {
-                    io_queues = n
-                }
+                // Accept any n >= 1 on the wire for mixed-version CLI compatibility;
+                // attach_device clamps to max_io_queues_for(online_cpus, worker_count) (<= 128).
+                Ok(n) if n >= 1 => io_queues = n,
                 _ => return format!("error invalid io_queues '{v}'\n"),
             },
             "queue_depth" => match v.parse::<u16>() {
