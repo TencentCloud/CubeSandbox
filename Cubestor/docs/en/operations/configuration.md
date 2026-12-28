@@ -63,9 +63,9 @@ Notes on `max-io-size`:
 | `shared-plugin-so-config` | empty | Text passed unchanged to `.so` `init` |
 | `shared-plugin-grpc` | unset | gRPC shared-store endpoint |
 | `follow` | `true` | Read unchanged pages from a local parent |
-| `shared-cache` | `all` | Cache shared reads locally; `off` disables it |
+| `shared-cache` | `all` | Cache shared reads locally; `off` disables it. With `reclaim = 2`, new fills pause below `reclaim-low` and resume at `reclaim-high`. |
 | `shared-cache-max-io` | `0` | Maximum read length eligible for cache fill; 0 means unlimited |
-| `local-prealloc-window` | `8M` | Sliding `fallocate(FALLOC_FL_KEEP_SIZE)` window for sequential local allocations plus lazy 512 KiB banded metadata materialization; 0 (or values `< 2 * block_size`) disables both |
+| `local-prealloc-window` | `8M` | Sliding `fallocate(FALLOC_FL_KEEP_SIZE)` window for sequential local data allocations. Values below `2 * block_size` disable preallocation. Metadata writes always use buffered `pwrite`. |
 | `local-cache-policy` | `writeback` | Local data writes: `writeback` (kernel writeback), `writebehind` (background writeback hints), or `writearound` (`O_DIRECT` writes). Reads and metadata stay buffered |
 | `local-cache-writebehind-threads-max` | `4` | Daemon-wide worker limit, 1–64. One worker per shard starts on demand |
 | `local-cache-writebehind-threshold` | `4M` | Per 8 MiB region, count each distinct 4 KiB unit touched once, even for partial writes. Range: `4K`–`8M` in `4K` steps. A region also becomes eligible after `local-cache-writebehind-max-age-ms` from its first write |
@@ -73,9 +73,9 @@ Notes on `max-io-size`:
 | `local-cache-writebehind-max-dirty` | `256M` | Daemon-wide budget for queued and in-flight writebehind hints across shards (`8M`–`64G` in `4K` steps); divided across shards with a per-shard floor of 8 MiB |
 | `local-block-remap` | `true` | Default policy for newly prepared sparse local images: decouple local physical block numbers and `alloc_bitmap` from shared (`CUBESTOR_L_INCOMPAT_BLOCK_REMAP = 0x1`). **Compatibility**: shared format is unchanged (nodes with remap on/off can share the same baseline), but older `cubestord`/`cubestorcli` binaries that do not know bit `0x1` refuse to open, `sync`, or `check --fix` remap local images — set `local-block-remap = false` during mixed-version rollouts or before downgrading |
 | `reclaim` | 2 | Reclaim level 0, 1, or 2 |
-| `reclaim-low` | 10% of local filesystem capacity, clamped to 1–5 GiB | Level-2 [reclaim](../design/reclaim-and-fallback.md) low watermark in MiB |
-| `reclaim-high` | twice low | High watermark in MiB; must exceed low |
-| `reclaim-interval` | 60 seconds | Daemon reclaim interval |
+| `reclaim-low` | 10% of local filesystem capacity, minimum 1 GiB | Level-2 [reclaim](../design/reclaim-and-fallback.md) low watermark. An explicit positive MiB value overrides the default, including its minimum. |
+| `reclaim-high` | twice the effective low watermark | High watermark in MiB; must exceed low |
+| `reclaim-interval` | 60 seconds | Scheduled reclaim scan interval. Level 2 also checks local free space every second between scans. |
 | `local-*` limits | 0 | Process-wide local IOPS and bandwidth limits |
 | `shared-*` limits | 0 | Process-wide shared IOPS and bandwidth limits |
 
@@ -89,7 +89,7 @@ Notes on `max-io-size`:
 | --- | --- | --- |
 | `dir` | required | Image directory |
 | `follow` | `true` | Read unchanged pages from a parent in the same directory |
-| `local-prealloc-window` | `8M` | Sliding `fallocate(FALLOC_FL_KEEP_SIZE)` window for sequential allocations plus lazy 512 KiB banded metadata materialization; 0 (or values `< 2 * block_size`) disables both |
+| `local-prealloc-window` | `8M` | Sliding `fallocate(FALLOC_FL_KEEP_SIZE)` window for sequential local data allocations. Values below `2 * block_size` disable preallocation. Metadata writes always use buffered `pwrite`. |
 | `local-cache-policy` | `writeback` | `writeback`, `writebehind`, or `writearound` (same semantics as overlay) |
 | `local-cache-writebehind-threads-max` | `4` | Daemon-wide worker limit, 1–64 |
 | `local-cache-writebehind-threshold` | `4M` | Same per-region threshold as overlay, `4K`–`8M` in `4K` steps |

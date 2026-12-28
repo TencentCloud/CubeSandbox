@@ -92,7 +92,7 @@ That is “fork a published baseline name in the shared store”, not a local Co
 
 Publishes what this host's **local** layer must submit into the **shared baseline** so other nodes can read it via shared:
 
-1. Locking: serializes with reclaim on the host; see [storage locks](storage-plugin.md) and [reclaim](reclaim-and-fallback.md).
+1. Locking: serializes with reclaim on the host; details in [storage-plugin.md](storage-plugin.md) / [reclaim-and-fallback.md](reclaim-and-fallback.md).
 2. Choose blocks: with `DELTA`, skip pages whose delta bit is still 0; also skip `FROM_SHARED` map entries; write explicit zeroes as explicit zeroes on the baseline.
 3. Claim physical block numbers in the shared allocation bitmap, then write data and maps. **Allocation bitmap before map** on the baseline so a concurrent clone never sees a map pointing at an unclaimed block. For volumes with `CUBESTOR_L_INCOMPAT_BLOCK_REMAP`, local `alloc_bitmap` is never merged into shared; instead `sync` translates by logical page — overwrites update `shared[sblk]` in place without modifying `shared_map` or `shared.alloc`, brand-new pages allocate sequential `sblk`s from `shared_map`'s live set (sorted by `lblk` for sequential local reads and shared writes), and `CUBESTOR_ZERO` discards existing `shared[sblk]` in place.
 4. On success: shared sets `FULL` and `last_sync_time`; local `sync_state` becomes published. Local cache overrides never replace the shared template.
@@ -112,7 +112,7 @@ On the local backend, `sync` accepts rate-limit flags and copies no data (there 
 - With plugin / gRPC shared: remove via the plugin control plane; local files are removed on this host.
 - **local backend**: deletes the single file under `--dir`.
 
-Unlike `delete`, [reclaim](reclaim-and-fallback.md) removes only eligible local layers, never the shared baseline.
+Unlike reclaim: `delete` is an explicit user remove; `reclaim` drops local layers by policy when synced, marked `RECLAIMABLE` (with a `FULL` shared baseline), or when shared is gone. See [reclaim-and-fallback.md](reclaim-and-fallback.md).
 
 ## Typical remote sequence
 

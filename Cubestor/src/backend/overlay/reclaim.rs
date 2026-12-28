@@ -43,6 +43,7 @@ use crate::observe;
 
 pub const GIB: u64 = 1024 * 1024 * 1024;
 pub const RECLAIM_LOCK_NAME: &str = ".reclaim.lock";
+const WATERMARK_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReclaimSettings {
@@ -67,9 +68,7 @@ impl ReclaimSettings {
     pub fn disabled() -> Self {
         Self {
             level: 0,
-            low_bytes: None,
-            high_bytes: None,
-            interval_secs: 60,
+            ..Self::default()
         }
     }
 
@@ -115,7 +114,7 @@ pub fn validate_watermark_pair(
 }
 
 pub fn default_low_bytes(filesystem_total_bytes: u64) -> u64 {
-    (filesystem_total_bytes / 10).clamp(GIB, 5 * GIB)
+    (filesystem_total_bytes / 10).max(GIB)
 }
 
 pub fn resolve_watermarks(
@@ -1148,6 +1147,7 @@ pub struct ReclaimThread {
     stop: Arc<AtomicBool>,
     wake: Arc<(Mutex<()>, Condvar)>,
     handle: Option<JoinHandle<()>>,
+    pub(super) cache_fill_paused: Option<Arc<AtomicBool>>,
 }
 
 impl ReclaimThread {
@@ -1160,13 +1160,32 @@ impl ReclaimThread {
         let wake = Arc::new((Mutex::new(()), Condvar::new()));
         let thread_stop = Arc::clone(&stop);
         let thread_wake = Arc::clone(&wake);
+        // Gate fills before the first read, without starting a reclaim pass
+        // until the first poll. Only level 2 has a poller to resume fills.
+        let mut watermark = WatermarkPoll::default();
+        let cache_fill_paused = (settings.level == 2).then(|| {
+            watermark.observe_space(&settings, filesystem_available_bytes(&local_dir).ok());
+            Arc::clone(&watermark.cache_fill_paused)
+        });
         let handle = thread::Builder::new()
             .name("cubestor-reclaim".to_string())
             .spawn(move || {
-                run_reclaim_thread(settings, local_dir, shared, thread_stop, thread_wake);
+                run_reclaim_thread(
+                    settings,
+                    local_dir,
+                    shared,
+                    thread_stop,
+                    thread_wake,
+                    watermark,
+                );
             })
             .ok();
-        Self { stop, wake, handle }
+        Self {
+            stop,
+            wake,
+            cache_fill_paused: cache_fill_paused.filter(|_| handle.is_some()),
+            handle,
+        }
     }
 
     pub fn stop(&mut self) {
@@ -1185,12 +1204,44 @@ impl Drop for ReclaimThread {
     }
 }
 
+// Poll local space between passes without scanning volumes or touching shared
+// storage. One early pass per low-space episode; periodic scans still run.
+#[derive(Default)]
+struct WatermarkPoll {
+    // A busy reclaim lock can rearm the scan, but must not resume cache fills.
+    early_pass_started: bool,
+    cache_fill_paused: Arc<AtomicBool>,
+}
+
+impl WatermarkPoll {
+    fn observe_space(&mut self, settings: &EffectiveReclaimSettings, available: Option<u64>) {
+        match available {
+            Some(bytes) if bytes >= settings.high_bytes => {
+                self.early_pass_started = false;
+                self.cache_fill_paused.store(false, Ordering::Relaxed);
+            }
+            Some(bytes) if bytes >= settings.low_bytes => {}
+            _ => self.cache_fill_paused.store(true, Ordering::Relaxed),
+        }
+    }
+
+    fn update(&mut self, settings: &EffectiveReclaimSettings, available: Option<u64>) -> bool {
+        self.observe_space(settings, available);
+        if !self.early_pass_started && available.is_some_and(|bytes| bytes < settings.low_bytes) {
+            self.early_pass_started = true;
+            return true;
+        }
+        false
+    }
+}
+
 fn run_reclaim_thread(
     settings: EffectiveReclaimSettings,
     local_dir: PathBuf,
     shared: ReclaimTarget,
     stop: Arc<AtomicBool>,
     wake: Arc<(Mutex<()>, Condvar)>,
+    mut watermark: WatermarkPoll,
 ) {
     let shared_label = match &shared {
         ReclaimTarget::Directory(path) => path.display().to_string(),
@@ -1208,6 +1259,11 @@ fn run_reclaim_thread(
     let never_mapped = |_: &str| false;
     let mut next_tick = Instant::now() + settings.interval;
     loop {
+        let wake_at = if settings.level == 2 {
+            next_tick.min(Instant::now() + WATERMARK_POLL_INTERVAL)
+        } else {
+            next_tick
+        };
         {
             let (mutex, condvar) = &*wake;
             let mut guard = mutex.lock().unwrap_or_else(|error| error.into_inner());
@@ -1217,17 +1273,22 @@ fn run_reclaim_thread(
                     return;
                 }
                 let now = Instant::now();
-                if now >= next_tick {
+                if now >= wake_at {
                     break;
                 }
                 let (new_guard, _) = condvar
-                    .wait_timeout(guard, next_tick - now)
+                    .wait_timeout(guard, wake_at - now)
                     .unwrap_or_else(|error| error.into_inner());
                 guard = new_guard;
             }
         }
         if stop.load(Ordering::Relaxed) {
             break;
+        }
+        let entered_low = settings.level == 2
+            && watermark.update(&settings, filesystem_available_bytes(&local_dir).ok());
+        if !entered_low && Instant::now() < next_tick {
+            continue;
         }
         let plugin_dir = Path::new("plugin");
         let (shared_dir, shared_store) = match &shared {
@@ -1247,8 +1308,12 @@ fn run_reclaim_thread(
             mapped: &never_mapped,
         };
         match run_reclaim(&request, &mut |line| observe::info(format_args!("{line}"))) {
-            Ok(_) => {}
+            Ok(report) => watermark.observe_space(&settings, report.available_after),
             Err(ReclaimError::Busy(holder)) => {
+                // A concurrent sync prevented the early pass. Retry on the next poll.
+                if entered_low {
+                    watermark.early_pass_started = false;
+                }
                 observe::info(format_args!(
                     "reclaim action=skip level={} reason=already-running holder={}",
                     settings.level,
@@ -1286,18 +1351,52 @@ mod tests {
     const MIB: u64 = 1024 * 1024;
 
     #[test]
-    fn default_watermarks_clamp_and_double() {
-        assert_eq!(default_low_bytes(5 * GIB), GIB);
-        assert_eq!(default_low_bytes(40 * GIB), 4 * GIB);
-        assert_eq!(default_low_bytes(100 * GIB), 5 * GIB);
-        assert_eq!(
-            resolve_watermarks(40 * GIB, None, None).unwrap(),
-            (4 * GIB, 8 * GIB)
-        );
+    fn reclaim_poll_triggers_once_until_space_recovers() {
+        let settings = ReclaimSettings::default().resolve(40 * GIB).unwrap();
+        assert_eq!(WATERMARK_POLL_INTERVAL, Duration::from_secs(1));
+        assert_eq!(settings.interval, Duration::from_secs(60));
+        let mut poll = WatermarkPoll::default();
+        assert!(!poll.update(&settings, Some(settings.low_bytes)));
+        assert!(!poll.cache_fill_paused.load(Ordering::Relaxed));
+        assert!(!poll.update(&settings, None));
+        assert!(poll.cache_fill_paused.load(Ordering::Relaxed));
+        assert!(!poll.update(&settings, Some(settings.high_bytes)));
+        assert!(!poll.cache_fill_paused.load(Ordering::Relaxed));
+        assert!(!poll.update(&settings, Some(settings.low_bytes)));
+        assert!(poll.update(&settings, Some(settings.low_bytes - 1)));
+        assert!(poll.cache_fill_paused.load(Ordering::Relaxed));
+        assert!(!poll.update(&settings, None));
+        assert!(!poll.update(&settings, Some(0)));
+        assert!(!poll.update(&settings, Some(settings.high_bytes - 1)));
+        assert!(poll.cache_fill_paused.load(Ordering::Relaxed));
+        assert!(!poll.update(&settings, Some(0)));
+        assert!(!poll.update(&settings, Some(settings.high_bytes)));
+        assert!(!poll.cache_fill_paused.load(Ordering::Relaxed));
+        assert!(poll.update(&settings, Some(0)));
+    }
+
+    #[test]
+    fn default_watermarks_use_ten_percent_with_a_floor_and_no_cap() {
+        for (total, low) in [
+            (5 * GIB, GIB),
+            (10 * GIB, GIB),
+            (40 * GIB, 4 * GIB),
+            (100 * GIB, 10 * GIB),
+            (1024 * GIB, 1024 * GIB / 10),
+        ] {
+            assert_eq!(
+                resolve_watermarks(total, None, None).unwrap(),
+                (low, 2 * low)
+            );
+        }
     }
 
     #[test]
     fn explicit_watermarks_override_defaults() {
+        assert_eq!(
+            resolve_watermarks(100 * GIB, None, Some(15 * GIB)).unwrap(),
+            (10 * GIB, 15 * GIB)
+        );
         assert_eq!(
             resolve_watermarks(100 * GIB, Some(MIB), None).unwrap(),
             (MIB, 2 * MIB)

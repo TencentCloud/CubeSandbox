@@ -307,6 +307,12 @@ impl OverlayBackend {
             reclaim::ReclaimTarget::Directory(PathBuf::from(&self.state.shared_dir))
         };
         let thread = reclaim::ReclaimThread::start(effective, local_path, shared);
+        if let Some(paused) = &thread.cache_fill_paused {
+            self.state
+                .cache_fill_paused
+                .set(Arc::clone(paused))
+                .map_err(|_| Error::einval("level-2 reclaim already enabled"))?;
+        }
         *self
             .reclaim_thread
             .lock()

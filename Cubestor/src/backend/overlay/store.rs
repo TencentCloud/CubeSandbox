@@ -60,10 +60,8 @@ const MAX_BATCH_PAGES: usize = 256;
 /// preallocation.
 pub const DEFAULT_LOCAL_PREALLOC_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
 /// Minimum contiguous sequential fresh allocation (`256 KiB`) before data
-/// preallocation and lazy metadata-band materialization engage. Short-lived /
-/// small-write sessions (such as sandbox Resume journal/timestamp updates) stay
-/// below this threshold and pay zero `fallocate`, `FIEMAP`, or close-time
-/// `PUNCH_HOLE` overhead.
+/// preallocation engages. Short-lived sessions stay below this threshold
+/// and avoid both `fallocate` and close-time `PUNCH_HOLE` overhead.
 const PREALLOC_RAMP_START_BYTES: u64 = 256 * 1024;
 /// Initial preallocation window (`2 MiB`) once `PREALLOC_RAMP_START_BYTES` of
 /// sequential allocation is observed; once `2 MiB` of sequential allocation has
@@ -73,10 +71,6 @@ const PREALLOC_RAMP_INITIAL_WINDOW_BYTES: u64 = 2 * 1024 * 1024;
 /// advance in `plan_prealloc_for_alloc` (so non-remap overlays skipping small
 /// islands of shared-reserved blocks do not keep resetting the ramp-up run).
 const PREALLOC_SEQ_MAX_GAP_BLOCKS: u32 = 8;
-/// Band size for lazy in-place materialization of local metadata (`local_map`,
-/// `alloc_bitmap`, `delta_bitmap`) when local preallocation is enabled.
-/// Each 512 KiB band of `local_map` spans 512 MiB of 4 KiB virtual address space.
-const META_MATERIALIZE_BAND_BYTES: u64 = 512 * 1024;
 /// Default process-wide memory cap for cached shared-layer metadata pages
 /// (`shared_map` and `shared_crc`). Local metadata is read directly through
 /// `MAP_SHARED` mappings and does not count against this budget.
@@ -422,13 +416,7 @@ impl BaseImage {
                 {
                     let mapped = self.chunk_metas[chunk - 1].get_or_init(|| {
                         let len = usize::try_from(self.chunk_meta_bytes).ok()?;
-                        LocalMeta::map_at(
-                            self.fd.as_raw_fd(),
-                            self.chunk_meta_at(chunk),
-                            len,
-                            false,
-                        )
-                        .ok()
+                        LocalMeta::map_at(self.fd.as_raw_fd(), self.chunk_meta_at(chunk), len).ok()
                     });
                     if let Some(meta) = mapped {
                         if let Ok(rel) = usize::try_from(in_chunk) {
@@ -485,11 +473,8 @@ fn or_bits(dst: &mut [u8], src: &[u8]) {
 
 impl FlushPlan {
     fn execute(&self, fd: RawFd) -> Result<()> {
-        // All writable metadata (`alloc`, `delta`, `crc`, `map`, and header
-        // fields) is mirrored into the `MAP_SHARED` page cache under
-        // `RwLock::write` before this plan is extracted. Rewriting a snapshotted
-        // copy with `pwrite` outside the lock would clobber concurrent updates;
-        // `fdatasync` persists both data blocks and dirty mapped metadata pages.
+        // Buffered metadata writes already reached the page cache under the
+        // image lock. Rewriting snapshots here would clobber concurrent writes.
         fdatasync_fd(fd).map_err(|e| Error::from_io(&format!("fdatasync {}", self.name), e))
     }
 
@@ -508,14 +493,11 @@ impl FlushPlan {
     }
 }
 
-/// Shared mapping of the local metadata region, including the header.
-/// Writable mappings push stores into the file page cache immediately and
-/// survive process death; read-only mappings avoid heap copies for local and
-/// follow-parent metadata. The shared file is never mapped.
+/// Read-only view of local metadata. MAP_SHARED observes buffered writes
+/// by both the daemon and cubestorcli without a userspace cache or remapping.
 struct LocalMeta {
     ptr: *mut u8,
     len: usize,
-    writable: bool,
 }
 
 // SAFETY: `LocalMeta` wraps a `MAP_SHARED` file mapping whose accesses are
@@ -553,75 +535,35 @@ impl Drop for Image {
 }
 
 impl LocalMeta {
-    fn map(fd: RawFd, len: usize, writable: bool) -> Result<Self> {
-        Self::map_at(fd, 0, len, writable)
+    fn map(fd: RawFd, len: usize) -> Result<Self> {
+        Self::map_at(fd, 0, len)
     }
 
-    fn map_at(fd: RawFd, offset: u64, len: usize, writable: bool) -> Result<Self> {
+    fn map_at(fd: RawFd, offset: u64, len: usize) -> Result<Self> {
         if len == 0 {
             return Err(Error::einval("metadata map is empty"));
         }
         let off = libc::off_t::try_from(offset)
             .map_err(|_| Error::einval("metadata offset overflows off_t"))?;
-        let prot = if writable {
-            libc::PROT_READ | libc::PROT_WRITE
-        } else {
-            libc::PROT_READ
-        };
         // SAFETY: `fd` is an open backing file whose size covers `offset..offset+len`,
         // `len > 0`, and `MAP_FAILED` is checked immediately below.
-        let ptr = unsafe { libc::mmap(std::ptr::null_mut(), len, prot, libc::MAP_SHARED, fd, off) };
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                fd,
+                off,
+            )
+        };
         if ptr == libc::MAP_FAILED {
             return Err(Error::from_io("mmap metadata", io::Error::last_os_error()));
         }
         Ok(Self {
             ptr: ptr.cast(),
             len,
-            writable,
         })
-    }
-
-    fn store(&self, off: usize, src: &[u8]) -> bool {
-        if !self.writable || src.is_empty() || off.saturating_add(src.len()) > self.len {
-            return false;
-        }
-        // SAFETY: Bounds check above guarantees `off..off+src.len()` is inside
-        // the `self.len`-byte writable mapping, and `src` is a distinct Rust slice.
-        unsafe {
-            std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr.add(off), src.len());
-        }
-        true
-    }
-
-    /// Fault and dirty every 4 KiB page covering `[off, off + len)` via a
-    /// lossless read-modify-write so XFS delayed allocation materializes sparse
-    /// metadata ranges into one contiguous written extent without altering any
-    /// existing metadata bytes.
-    fn touch_range_in_place(&self, off: usize, len: usize) -> bool {
-        if !self.writable || len == 0 {
-            return false;
-        }
-        let Some(end) = off.checked_add(len) else {
-            return false;
-        };
-        if end > self.len {
-            return false;
-        }
-        let mut pos = off & !(4096 - 1);
-        while pos < end {
-            // SAFETY: `pos < end <= self.len`, `self.ptr` is a valid writable
-            // `MAP_SHARED` mapping of length `self.len`, and `AtomicU8` has
-            // alignment 1. Passing `black_box(0)` prevents LLVM from folding
-            // `fetch_or(0)` into a read-only load in release builds, guaranteeing
-            // an atomic store that preserves every bit while triggering
-            // `page_mkwrite` on sparse or CoW pages.
-            unsafe {
-                let atom = &*(self.ptr.add(pos) as *const AtomicU8);
-                let _ = atom.fetch_or(std::hint::black_box(0u8), Ordering::Relaxed);
-            }
-            pos = pos.saturating_add(4096);
-        }
-        true
     }
 
     fn load_bytes(&self, off: usize, dst: &mut [u8]) -> bool {
@@ -779,9 +721,7 @@ pub struct Image {
     /// 8 MiB `fallocate` on the first 4 KiB write).
     prealloc_seq_last: Vec<u32>,
     /// Per-chunk consecutive freshly allocated block count in the current
-    /// sequential allocation run. Also gates lazy metadata-band materialization
-    /// so short-lived or purely random sessions avoid upfront `FIEMAP` +
-    /// 512 KiB metadata `fallocate` bursts.
+    /// sequential allocation run.
     prealloc_seq_run: Vec<u32>,
     /// When `true` (scoped to a single `write_aligned_batch`/`copyup_batch`
     /// write lock), `touch_alloc` coalesces `alloc_bitmap` metadata mirroring
@@ -792,17 +732,6 @@ pub struct Image {
     /// whose unused tail blocks are reclaimed via `FALLOC_FL_PUNCH_HOLE` on
     /// close or drain.
     prealloc_windows: Vec<(usize, u32, u32)>,
-    /// Lazy in-place banded materialization for `local_map`, `alloc_bitmap`,
-    /// and `delta_bitmap` (enabled when `local-prealloc-window >= 2 * block_size`
-    /// and `>= 8 KiB`).
-    meta_band_bytes: u64,
-    meta_materializable_len: u64,
-    meta_bands_per_chunk: usize,
-    meta_band_bits: Vec<u64>,
-    /// Bands already observed as reflink-shared (`FIEMAP_EXTENT_SHARED`);
-    /// writes to these bands bypass synchronous 512 KiB `UNSHARE_RANGE` and
-    /// route through `pwrite_full` for `ENOSPC` safety without repeating `FIEMAP`.
-    meta_band_shared_bits: Vec<u64>,
     /// Shared with `ImageEntry`: set when the underlying filesystem rejects
     /// `fallocate(FALLOC_FL_KEEP_SIZE)` with `EOPNOTSUPP`/`ENOSYS`/`EINVAL`.
     prealloc_disabled: Arc<AtomicBool>,
@@ -1378,8 +1307,8 @@ impl Image {
         self.alloc_page_full = vec![0u8; alloc_total.div_ceil(8)];
     }
 
-    /// Writable metadata is already mirrored into the `MAP_SHARED` file page
-    /// cache under `RwLock::write`. Nothing needs to be rewritten or `fdatasync`'d.
+    /// Metadata writes already reached the page cache under the image lock.
+    /// Nothing needs to be rewritten or `fdatasync`'d.
     fn publish_metadata_cache(&self) -> Result<()> {
         Ok(())
     }
@@ -1394,8 +1323,8 @@ impl Image {
             || self.flags_dirty
     }
 
-    /// Snapshot dirty tracking flags and clear them. Data writes and `MAP_SHARED`
-    /// metadata updates included here have already finished under `RwLock::write`.
+    /// Snapshot dirty tracking flags and clear them. The corresponding data
+    /// and buffered metadata writes have already finished.
     fn extract_flush_plan(&mut self) -> Result<Option<FlushPlan>> {
         if !self.writable || !self.dirty() {
             return Ok(None);
@@ -1648,11 +1577,7 @@ impl Image {
     fn attach_local_meta(&mut self) -> Result<()> {
         let len = usize::try_from(self.data_begin)
             .map_err(|_| Error::einval(format!("{}: metadata region is too large", self.name)))?;
-        self.meta = Some(LocalMeta::map(
-            self.local_fd.as_raw_fd(),
-            len,
-            self.writable,
-        )?);
+        self.meta = Some(LocalMeta::map(self.local_fd.as_raw_fd(), len)?);
         let extra = self.chunk_count.saturating_sub(1) as usize;
         self.chunk_metas = (0..extra).map(|_| OnceLock::new()).collect();
         Ok(())
@@ -1676,13 +1601,8 @@ impl Image {
                 {
                     let mapped = self.chunk_metas[chunk - 1].get_or_init(|| {
                         let len = usize::try_from(self.chunk_meta_bytes).ok()?;
-                        LocalMeta::map_at(
-                            self.local_fd.as_raw_fd(),
-                            self.chunk_meta_at(chunk),
-                            len,
-                            self.writable,
-                        )
-                        .ok()
+                        LocalMeta::map_at(self.local_fd.as_raw_fd(), self.chunk_meta_at(chunk), len)
+                            .ok()
                     });
                     if let Some(meta) = mapped {
                         if let Ok(rel) = usize::try_from(in_chunk) {
@@ -1731,126 +1651,15 @@ impl Image {
         Ok(raw[0])
     }
 
-    /// Returns `true` when it is safe to store into `MAP_SHARED` metadata, or
-    /// `false` when `fallocate` failed with a space/I/O error (e.g., `ENOSPC` /
-    /// `EDQUOT`), telling `mirror_bytes` to fall back to `pwrite_full` instead
-    /// of risking `SIGBUS` on a sparse `MAP_SHARED` fault.
-    fn maybe_materialize_meta_bands(&mut self, off: u64, len: usize) -> bool {
-        if self.meta_band_bytes == 0
-            || !self.writable
-            || len == 0
-            || off < self.chunk_meta_offset
-            || self.prealloc_disabled.load(Ordering::Relaxed)
-        {
-            return true;
-        }
-        let stride = chunk_stride(self.chunk_meta_bytes, self.chunk_blocks, self.block_size);
-        let rel_total = off - self.chunk_meta_offset;
-        let chunk = (rel_total / stride) as usize;
-        if chunk >= self.chunk_count as usize {
-            return true;
-        }
-        let in_chunk = rel_total % stride;
-        if in_chunk >= self.meta_materializable_len {
-            return true;
-        }
-        let end_in_chunk = in_chunk
-            .saturating_add(len as u64)
-            .min(self.meta_materializable_len);
-        let first_band = (in_chunk / self.meta_band_bytes) as usize;
-        let last_band = ((end_in_chunk - 1) / self.meta_band_bytes) as usize;
-        let start_blks = (PREALLOC_RAMP_START_BYTES / u64::from(self.block_size)).max(1) as u32;
-        let before_ramp = self.prealloc_seq_run.get(chunk).copied().unwrap_or(0) < start_blks
-            && self.prealloc_end.get(chunk).copied().unwrap_or(0) == 0;
-        let meta_at = self.chunk_meta_at(chunk);
-        let fd = self.local_fd.as_raw_fd();
-        let mut all_ready = true;
-        for band in first_band..=last_band {
-            let bit_idx = chunk * self.meta_bands_per_chunk + band;
-            let word = bit_idx / 64;
-            if word >= self.meta_band_bits.len() {
-                break;
-            }
-            let mask = 1u64 << (bit_idx % 64);
-            if (self.meta_band_bits[word] & mask) != 0 {
-                continue;
-            }
-            if (self.meta_band_shared_bits[word] & mask) != 0 || before_ramp {
-                // Before the 256 KiB ramp-up threshold (or on a reflink-shared
-                // band intentionally left un-unshared), route writes through
-                // `pwrite_full` instead of `MAP_SHARED` so ENOSPC/EDQUOT
-                // returns an I/O error rather than risking SIGBUS, while
-                // avoiding `FIEMAP`, `UNSHARE_RANGE`, and 512 KiB `fallocate`.
-                all_ready = false;
-                continue;
-            }
-            let band_rel_start = (band as u64) * self.meta_band_bytes;
-            let band_rel_end =
-                (band_rel_start + self.meta_band_bytes).min(self.meta_materializable_len);
-            let band_len = band_rel_end - band_rel_start;
-            let band_file_off = meta_at + band_rel_start;
-            let Ok(band_len_usize) = usize::try_from(band_len) else {
-                continue;
-            };
-            let Some((meta, rel)) = self.chunk_meta_mapping(band_file_off) else {
-                continue;
-            };
-            let extents = probe_range_extents(fd, band_file_off, band_len);
-            if extents.is_private_written() {
-                self.meta_band_bits[word] |= mask;
-                continue;
-            }
-            // A reflink-shared metadata band already has physical extents on
-            // disk from its cloned parent. Avoid synchronously calling
-            // `FALLOC_FL_UNSHARE_RANGE` on 512 KiB inside the image write lock
-            // (which stalls concurrent Resume/Pause on XFS AG locks); record
-            // the band and route writes via `pwrite_full` so XFS CoWs only the
-            // dirtied 4 KiB metadata pages without risking MAP_SHARED SIGBUS.
-            if extents.has_shared {
-                self.meta_band_shared_bits[word] |= mask;
-                all_ready = false;
-                continue;
-            }
-            // Reserve backing blocks via fallocate before faulting MAP_SHARED
-            // pages so ENOSPC/EDQUOT falls back to `pwrite_full` instead of
-            // risking SIGBUS, and XFS allocates one contiguous physical extent
-            // before `touch_range_in_place` converts the entire band to written.
-            if let Err(err) = fallocate_keep_size(fd, band_file_off, band_len) {
-                if matches!(
-                    err.raw_os_error(),
-                    Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
-                ) {
-                    self.prealloc_disabled.store(true, Ordering::Relaxed);
-                    break;
-                }
-                all_ready = false;
-                continue;
-            }
-            if meta.touch_range_in_place(rel, band_len_usize) {
-                self.meta_band_bits[word] |= mask;
-            } else {
-                all_ready = false;
-            }
-        }
-        all_ready
-    }
-
-    fn mirror_bytes(&mut self, off: u64, src: &[u8]) -> Result<()> {
-        if src.is_empty() {
+    /// Use the buffered descriptor even for direct data I/O. A write fault
+    /// on a sparse or reflinked MAP_SHARED page can kill the daemon with
+    /// SIGBUS on ENOSPC. pwrite returns the error to the request instead.
+    fn mirror_bytes(&self, off: u64, src: &[u8]) -> Result<()> {
+        if !self.writable || src.is_empty() {
             return Ok(());
         }
-        if self.maybe_materialize_meta_bands(off, src.len()) {
-            if let Some((meta, rel)) = self.chunk_meta_mapping(off) {
-                if meta.store(rel, src) {
-                    return Ok(());
-                }
-            }
-        }
-        if self.writable {
-            pwrite_full(self.local_fd.as_raw_fd(), src, off)
-                .map_err(|e| Error::from_io(&format!("write metadata {}", self.name), e))?;
-        }
-        Ok(())
+        pwrite_full(self.local_fd.as_raw_fd(), src, off)
+            .map_err(|e| Error::from_io(&format!("write metadata {}", self.name), e))
     }
 
     fn mirror_u32(&mut self, off: u64, value: u32) -> Result<()> {
@@ -1861,13 +1670,14 @@ impl Image {
         self.mirror_bytes(off, &value.to_ne_bytes())
     }
 
-    /// Diagnostic timestamps live in the mapped local header. Updating one does
-    /// not count as another metadata change.
+    /// Header timestamps have second resolution. Only skip a write when the
+    /// mapped header already contains this value, so a failed stamp is retried.
     fn stamp_local_time_at(&mut self, field: usize, now: u64) {
-        if now == 0 {
+        let off = self.local_header_begin as usize + field;
+        if now == 0 || self.meta.as_ref().and_then(|m| m.load_u64(off)) == Some(now) {
             return;
         }
-        let _ = self.mirror_u64(self.local_header_begin + field as u64, now);
+        let _ = self.mirror_u64(off as u64, now);
     }
 
     fn stamp_device_write(&mut self) {
@@ -1900,7 +1710,7 @@ impl Image {
 
     /// Commit a contiguous run of `blks.len()` pages inside `chunk` starting at
     /// `start_local`. Updates in-memory map + delta tracking and mirrors the
-    /// contiguous `local_map` slice and `delta_bitmap` byte span into `MAP_SHARED`.
+    /// contiguous `local_map` slice and `delta_bitmap` byte span with buffered writes.
     fn commit_local_run(
         &mut self,
         chunk: usize,
@@ -2983,7 +2793,7 @@ impl Image {
 
         let meta = usize::try_from(base_info.data_begin)
             .ok()
-            .and_then(|len| LocalMeta::map(fd.as_raw_fd(), len, false).ok());
+            .and_then(|len| LocalMeta::map(fd.as_raw_fd(), len).ok());
         let extra = base_info.chunk_count.saturating_sub(1) as usize;
         *write_unpoison(&self.base) = Some(Arc::new(BaseImage {
             fd,
@@ -3001,40 +2811,6 @@ impl Image {
         }));
         self.base_alive.store(true, Ordering::Release);
     }
-}
-
-/// Compute lazy metadata materialization band layout for a volume's non-CRC
-/// per-chunk metadata (`local_map` + `alloc_bitmap` + `delta_bitmap`).
-///
-/// Requires `window_bytes >= 2 * block_size` and a rounded band `>= 8 KiB`
-/// (matching `plan_prealloc`'s minimum multi-block window), because a single
-/// 4 KiB page cannot coalesce multiple metadata pages.
-fn meta_band_layout(
-    chunk_blocks: u32,
-    block_size: u32,
-    chunk_meta_bytes: u64,
-    chunk_count: u32,
-    writable: bool,
-    window_bytes: u64,
-) -> (u64, u64, usize, Vec<u64>) {
-    let min_window = u64::from(block_size).saturating_mul(2);
-    let band_bytes = if writable && window_bytes >= min_window {
-        window_bytes.min(META_MATERIALIZE_BAND_BYTES) & !(4096 - 1)
-    } else {
-        0
-    };
-    if band_bytes == 0 || chunk_blocks == 0 || chunk_count == 0 {
-        return (0, 0, 0, Vec::new());
-    }
-    let mat_len = chunk_crc_begin(0, chunk_blocks, block_size).min(chunk_meta_bytes);
-    if mat_len == 0 {
-        return (0, 0, 0, Vec::new());
-    }
-    let bands_per_chunk = mat_len.div_ceil(band_bytes) as usize;
-    let total_bands = (chunk_count as usize).saturating_mul(bands_per_chunk);
-    let words = total_bands.div_ceil(64);
-    let bits = vec![0u64; words];
-    (band_bytes, mat_len, bands_per_chunk, bits)
 }
 
 fn ensure_data_len(name: &str, fd: RawFd, info: &CubestorInfo, writable: bool) -> Result<bool> {
@@ -3177,6 +2953,8 @@ pub struct CubestorState {
     pub follow_enabled: bool,
     /// Copy every shared data page a read touches into the local file.
     pub cache_shared: bool,
+    /// Shared by all exports of a level-2 overlay. Never gates local hits.
+    pub(super) cache_fill_paused: OnceLock<Arc<AtomicBool>>,
     /// Maximum read size eligible for shared-to-local cache fill. Zero is
     /// unlimited.
     pub cache_shared_max_io_bytes: u64,
@@ -3236,6 +3014,7 @@ impl CubestorState {
             shared_store: Some(shared_store),
             follow_enabled,
             cache_shared,
+            cache_fill_paused: OnceLock::new(),
             cache_shared_max_io_bytes,
             verify_policy: AtomicU8::new(VerifyPolicy::Off as u8),
             local_cache_policy: AtomicU8::new(LocalCachePolicy::WriteBack as u8),
@@ -3386,6 +3165,7 @@ impl CubestorState {
             shared_store: None,
             follow_enabled,
             cache_shared: false,
+            cache_fill_paused: OnceLock::new(),
             cache_shared_max_io_bytes: 0,
             verify_policy: AtomicU8::new(VerifyPolicy::Off as u8),
             local_cache_policy: AtomicU8::new(LocalCachePolicy::WriteBack as u8),
@@ -3556,15 +3336,6 @@ impl CubestorState {
         let track = Self::load_alloc_track(&linfo, name)?;
         let data_dirty = ensure_data_len(name, local_fd.as_raw_fd(), &linfo, effective_writable)?;
         let vol_id = self.shared_meta_cache.alloc_vol_id();
-        let (meta_band_bytes, meta_materializable_len, meta_bands_per_chunk, meta_band_bits) =
-            meta_band_layout(
-                linfo.chunk_blocks,
-                linfo.block_size,
-                linfo.chunk_meta_bytes,
-                linfo.chunk_count,
-                effective_writable,
-                self.local_prealloc_window_bytes(),
-            );
 
         let local_fd = Arc::new(local_fd);
         let mut img = Image {
@@ -3617,11 +3388,6 @@ impl CubestorState {
             defer_alloc_mirror: false,
             deferred_alloc_range: None,
             prealloc_windows: Vec::new(),
-            meta_band_bytes,
-            meta_materializable_len,
-            meta_bands_per_chunk,
-            meta_band_shared_bits: vec![0; meta_band_bits.len()],
-            meta_band_bits,
             prealloc_disabled: Arc::new(AtomicBool::new(false)),
             prealloc_epoch: Arc::new(AtomicU64::new(0)),
             alloc_page_full: Vec::new(),
@@ -3747,15 +3513,6 @@ impl CubestorState {
         let track = Self::load_alloc_track(&linfo, name)?;
         let data_dirty = ensure_data_len(name, local_fd.as_raw_fd(), &linfo, effective_writable)?;
         let vol_id = self.shared_meta_cache.alloc_vol_id();
-        let (meta_band_bytes, meta_materializable_len, meta_bands_per_chunk, meta_band_bits) =
-            meta_band_layout(
-                linfo.chunk_blocks,
-                linfo.block_size,
-                linfo.chunk_meta_bytes,
-                linfo.chunk_count,
-                effective_writable,
-                self.local_prealloc_window_bytes(),
-            );
         let local_fd = Arc::new(local_fd);
         let mut img = Image {
             name: name.to_string(),
@@ -3807,11 +3564,6 @@ impl CubestorState {
             defer_alloc_mirror: false,
             deferred_alloc_range: None,
             prealloc_windows: Vec::new(),
-            meta_band_bytes,
-            meta_materializable_len,
-            meta_bands_per_chunk,
-            meta_band_shared_bits: vec![0; meta_band_bits.len()],
-            meta_band_bits,
             prealloc_disabled: Arc::new(AtomicBool::new(false)),
             prealloc_epoch: Arc::new(AtomicU64::new(0)),
             alloc_page_full: Vec::new(),
@@ -4424,6 +4176,25 @@ impl ExportSession {
         lock_page_range(&self.img.page_locks, first, count, read_unpoison)
     }
 
+    fn cache_fill_paused(&self) -> bool {
+        self.state
+            .cache_fill_paused
+            .get()
+            .is_some_and(|paused| paused.load(Ordering::Relaxed))
+    }
+
+    // The shared read already succeeded. Only suppress local capacity errors
+    // before publishing a map entry and after releasing the batch's claims.
+    fn cache_fill_aborted(&self, err: Error) -> Result<()> {
+        if !matches!(err.errno, libc::ENOSPC | libc::EDQUOT) {
+            return Err(err);
+        }
+        if let Some(paused) = self.state.cache_fill_paused.get() {
+            paused.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
     fn pread_inner(&self, buf: &mut [u8], mut offset: u64) -> Result<()> {
         let count_u32 = u32::try_from(buf.len()).map_err(|_| Error::einval("count overflow"))?;
         let follow_enabled = self.state.follow_enabled;
@@ -4445,6 +4216,7 @@ impl ExportSession {
             let chunk_blocks = img.chunk_blocks.max(1);
             let cache = self.writable
                 && img.shared_cache_active()
+                && !self.cache_fill_paused()
                 && (self.state.cache_shared_max_io_bytes == 0
                     || (buf.len() as u64) <= self.state.cache_shared_max_io_bytes);
             let mut pagebuf: Option<Vec<u8>> = None;
@@ -4581,7 +4353,9 @@ impl ExportSession {
         let mut any_claimed = false;
         let (meta_fd, data_fd, data_begin, chunk, start_local, prealloc_ranges, prealloc_epoch) = {
             let mut img = write_unpoison(&self.img.inner);
-            if !img.shared_cache_active() {
+            // Space may have fallen below low during the shared read or an
+            // earlier batch. Never abandon a batch after claiming blocks.
+            if !img.shared_cache_active() || self.cache_fill_paused() {
                 return Ok(());
             }
             let (chunk, start_local) = img.split_page(first_page)?;
@@ -4631,7 +4405,7 @@ impl ExportSession {
                         img.release_claim(first_page + k as u64, claims[k].0, claims[k].1);
                     }
                 }
-                return Err(err);
+                return self.cache_fill_aborted(err);
             }
             if prealloc_window > 0 && any_claimed {
                 for i in 0..count {
@@ -4716,7 +4490,7 @@ impl ExportSession {
                     img.release_claim(first_page + k as u64, claims[k].0, claims[k].1);
                 }
             }
-            return Err(err);
+            return self.cache_fill_aborted(err);
         }
 
         let mut all_ready = true;
@@ -7193,6 +6967,83 @@ mod tests {
     }
 
     #[test]
+    fn shared_cache_pressure_skips_new_fills_and_preserves_local_hits() {
+        let dir = TempDir::new("cache-pressure");
+        let local = dir.path().join("local");
+        let shared = dir.path().join("shared");
+        fs::create_dir_all(&local).unwrap();
+        fs::create_dir_all(&shared).unwrap();
+        write_test_image(
+            &shared.join("vol"),
+            "vol",
+            4096,
+            4,
+            4,
+            &[1, 2, 3, 4],
+            &[(1, 1), (2, 2), (3, 3), (4, 4)],
+            &[],
+            CUBESTOR_G_F_FULL,
+            false,
+        );
+        let path = local.join("vol");
+        write_test_image(&path, "vol", 4096, 4, 4, &[0; 4], &[], &[], 0, true);
+        let backend =
+            super::super::OverlayBackend::open_with_cache(&local, &shared, false, true).unwrap();
+        let state = &backend.state;
+        let paused = Arc::new(AtomicBool::new(false));
+        state.cache_fill_paused.set(Arc::clone(&paused)).unwrap();
+        let session = state.open_session("vol", false).unwrap();
+        write_unpoison(&session.img.inner).block_remap = true;
+        let mut page = [0u8; 4096];
+        session.pread(&mut page, 0).unwrap();
+        assert_eq!(map_word(&path, 0), 1 | CUBESTOR_FROM_SHARED);
+
+        paused.store(true, Ordering::Relaxed);
+        // Change the shared source so a local hit is distinguishable from a miss.
+        let file = OpenOptions::new()
+            .write(true)
+            .open(shared.join("vol"))
+            .unwrap();
+        let data_begin = read_unpoison(&session.img.inner).data_begin;
+        pwrite_block(file.as_raw_fd(), data_begin, 1, 4096, &[9; 4096]).unwrap();
+        session.pread(&mut page, 0).unwrap();
+        assert_eq!(page, [1; 4096]);
+        let mut mixed = [0u8; 8192];
+        session.pread(&mut mixed, 4097).unwrap();
+        assert_eq!(&mixed[..4095], &[2; 4095]);
+        assert_eq!(&mixed[4095..8191], &[3; 4096]);
+        assert_eq!(mixed[8191], 4);
+        for p in 1..4 {
+            assert_eq!(map_word(&path, p), CUBESTOR_ABSENT);
+        }
+
+        paused.store(false, Ordering::Relaxed);
+        // Inject a data-write ENOSPC after a successful shared read and claims.
+        let full = OpenOptions::new().write(true).open("/dev/full").unwrap();
+        write_unpoison(&session.img.inner).local_write_fd = Some(full.into());
+        session.pread(&mut mixed, 4096).unwrap();
+        assert_eq!(&mixed[..4096], &[2; 4096]);
+        assert_eq!(&mixed[4096..], &[3; 4096]);
+        assert!(paused.load(Ordering::Relaxed));
+        assert_eq!(map_word(&path, 1), CUBESTOR_ABSENT);
+        assert_eq!(map_word(&path, 2), CUBESTOR_ABSENT);
+        {
+            let mut img = write_unpoison(&session.img.inner);
+            assert_eq!(img.alloc[0], 1);
+            img.local_write_fd = None;
+        }
+        paused.store(false, Ordering::Relaxed);
+        session.pread(&mut page, 4096).unwrap();
+        assert_eq!(map_word(&path, 1), 2 | CUBESTOR_FROM_SHARED);
+        assert!(session.cache_fill_aborted(Error::eio("cache")).is_err());
+        assert!(!paused.load(Ordering::Relaxed));
+        session
+            .cache_fill_aborted(Error::new(libc::EDQUOT, "quota"))
+            .unwrap();
+        assert!(paused.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn batched_write_and_shared_cache_mirror_to_mmap_without_flush_and_stripes_do_not_deadlock() {
         // 1. Concurrent wraparound stripe locking (`PAGE_LOCKS`) never deadlocks.
         let locks = std::sync::Arc::new(
@@ -7323,21 +7174,20 @@ mod tests {
     }
 
     #[test]
-    fn local_meta_fallback_propagates_read_and_write_errors() {
+    fn local_meta_propagates_write_errors_even_with_a_live_mapping() {
         let dir = TempDir::new("meta-fallback-err");
         crate::backend::local::create(dir.path(), "vol", 1024 * 1024, 0, 4096).unwrap();
-        let backend = crate::backend::local::LocalBackend::open(dir.path(), false).unwrap();
         let ldfd = crate::io_util::open_path(
             dir.path(),
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
             0,
         )
         .unwrap();
-        drop(backend);
         let state = Arc::new(
             CubestorState::open_local(dir.path().to_string_lossy().into_owned(), ldfd, false)
                 .unwrap(),
         );
+        state.set_local_prealloc_window_bytes(0);
         let session = state.open_session("vol", false).unwrap();
         {
             let mut img = write_unpoison(&session.img.inner);
@@ -7345,20 +7195,33 @@ mod tests {
             img.delta_set(1u64).unwrap();
             assert!(img.delta_test(1u64).unwrap());
 
-            // Simulate mmap unavailable (as when a lazy chunk mmap fails) and
-            // replace local_fd with an O_PATH descriptor whose pread/pwrite fail with EBADF.
-            img.meta = None;
-            img.chunk_metas.clear();
+            // With preallocation off the old writable mapping bypassed the
+            // descriptor entirely. Keep it mapped and inject ENOSPC on writes.
+            let full = fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap();
+            let real_fd = std::mem::replace(&mut img.local_fd, Arc::new(full.into()));
+            assert_eq!(img.delta_set(2u64).unwrap_err().errno, libc::ENOSPC);
+            assert_eq!(
+                img.local_map_set(0u64, CUBESTOR_ZERO).unwrap_err().errno,
+                libc::ENOSPC
+            );
+            assert_eq!(img.local_map_get(0u64).unwrap(), CUBESTOR_ABSENT);
+            assert!(!img.delta_test(2u64).unwrap());
+            assert!(img.delta_test(1u64).unwrap());
+
+            // Without a mapping, a failed pread must not clobber sibling bits.
             let poisoned = crate::io_util::open_path(
                 &dir.path().join("vol"),
                 libc::O_PATH | libc::O_CLOEXEC,
                 0,
             )
             .unwrap();
-            let real_fd = std::mem::replace(&mut img.local_fd, Arc::new(poisoned));
-
-            let bitmap_begin = img.bitmap_begin;
-            assert!(img.mirror_bytes(bitmap_begin, &[0xFF]).is_err());
+            img.local_fd = Arc::new(poisoned);
+            img.meta = None;
+            img.chunk_metas.clear();
+            assert!(img.mirror_bytes(img.bitmap_begin, &[0xFF]).is_err());
             assert!(img.local_map_set(0u64, 1).is_err());
             assert!(img.delta_test(1u64).is_err());
             assert!(img.delta_set(2u64).is_err());
@@ -7613,10 +7476,9 @@ mod tests {
     }
 
     #[test]
-    fn lazy_meta_band_materialization_preserves_entries_and_leaves_untouched_bands_sparse() {
-        let dir = TempDir::new("meta-band-materialize");
+    fn data_preallocation_does_not_materialize_untouched_map_pages() {
+        let dir = TempDir::new("sparse-meta");
         let block = 4096usize;
-        // 1 GiB virtual volume -> 1 MiB local_map = two 512 KiB bands.
         let vol_size = 1024 * 1024 * 1024u64;
         crate::backend::local::create_with_verify(
             dir.path(),
@@ -7639,31 +7501,12 @@ mod tests {
                 .unwrap(),
         );
 
-        // Phase 1: with prealloc disabled, write one page in band 0.
-        // Band 0 remains sparse (not materialized as one 512 KiB written extent).
         state.set_local_prealloc_window_bytes(0);
         {
             let s = state.open_session("vol", false).unwrap();
             s.pwrite(&vec![0xAAu8; block], 0).unwrap();
             s.flush().unwrap();
         }
-        let info = {
-            let f = fs::File::open(&path).unwrap();
-            let info = read_header(f.as_raw_fd()).unwrap();
-            assert!(
-                !range_is_private_written(
-                    f.as_raw_fd(),
-                    info.chunk_meta_offset,
-                    META_MATERIALIZE_BAND_BYTES,
-                ),
-                "disabled prealloc must leave band 0 sparse"
-            );
-            info
-        };
-
-        // Phase 2: enable prealloc. A single 4 KiB scattered write stays below
-        // the 256 KiB ramp-up threshold so Resume/short-write sessions do not
-        // pay upfront 512 KiB metadata materialization.
         state.set_local_prealloc_window_bytes(DEFAULT_LOCAL_PREALLOC_WINDOW_BYTES);
         {
             let s = state.open_session("vol", false).unwrap();
@@ -7671,21 +7514,8 @@ mod tests {
                 .unwrap();
             s.flush().unwrap();
         }
-        {
-            let f = fs::File::open(&path).unwrap();
-            assert!(
-                !range_is_private_written(
-                    f.as_raw_fd(),
-                    info.chunk_meta_offset,
-                    META_MATERIALIZE_BAND_BYTES,
-                ),
-                "single 4 KiB write below ramp-up threshold must leave band 0 sparse"
-            );
-        }
-
-        // Phase 3: write >= 256 KiB (64 pages) in band 0. Band 0 materializes
-        // into one private written extent while preserving earlier entries and
-        // leaving band 1 sparse.
+        // Cross the data preallocation threshold. Untouched map pages
+        // should remain sparse and both earlier entries must survive.
         {
             let s = state.open_session("vol", false).unwrap();
             s.pwrite(&vec![0xCCu8; 64 * block], 100u64 * block as u64)
@@ -7694,11 +7524,7 @@ mod tests {
 
             let mut p0 = vec![0u8; block];
             s.pread(&mut p0, 0).unwrap();
-            assert_eq!(
-                p0,
-                vec![0xAAu8; block],
-                "existing band 0 entry must survive"
-            );
+            assert_eq!(p0, vec![0xAAu8; block]);
 
             let mut p60k = vec![0u8; block];
             s.pread(&mut p60k, 60_000u64 * block as u64).unwrap();
@@ -7706,22 +7532,12 @@ mod tests {
         }
 
         let f = fs::File::open(&path).unwrap();
-        assert!(
-            range_is_private_written(
-                f.as_raw_fd(),
-                info.chunk_meta_offset,
-                META_MATERIALIZE_BAND_BYTES,
-            ),
-            "touched band 0 should materialize as a single private written extent"
-        );
-        assert!(
-            !range_is_private_written(
-                f.as_raw_fd(),
-                info.chunk_meta_offset + META_MATERIALIZE_BAND_BYTES,
-                META_MATERIALIZE_BAND_BYTES,
-            ),
-            "untouched band 1 must remain sparse"
-        );
+        let info = read_header(f.as_raw_fd()).unwrap();
+        assert!(!range_is_private_written(
+            f.as_raw_fd(),
+            info.chunk_meta_offset + 128 * 1024,
+            block as u64
+        ));
     }
 
     #[test]
@@ -7973,19 +7789,7 @@ mod tests {
 
     #[test]
     fn prealloc_rollback_and_small_window_and_unaligned_write_consistency() {
-        // 1. Small window consistency: < 2 * block_size disables meta band layout
-        // just like plan_prealloc disables data preallocation.
-        for small in [0u64, 1, 4095, 4096] {
-            let (band, mat, per_chunk, bits) =
-                meta_band_layout(262_144, 4096, 2 * 1024 * 1024, 1, true, small);
-            assert_eq!((band, mat, per_chunk, bits.len()), (0, 0, 0, 0));
-        }
-        let (band8k, _, _, bits8k) =
-            meta_band_layout(262_144, 4096, 2 * 1024 * 1024, 1, true, 8192);
-        assert_eq!(band8k, 8192);
-        assert!(!bits8k.is_empty());
-
-        // 2. Rollback restores prealloc_end and trims prealloc_windows.
+        // Rollback restores prealloc_end and trims prealloc_windows.
         let dir = TempDir::new("prealloc-rollback-unaligned");
         let block = 4096usize;
         crate::backend::local::create_with_verify(
@@ -8014,6 +7818,9 @@ mod tests {
             let session = state.open_session("vol", false).unwrap();
             {
                 let mut img = write_unpoison(&session.img.inner);
+                for small in [0, 1, 4095, 4096] {
+                    assert!(img.plan_prealloc(0, 1, small).is_none());
+                }
                 let w1 = img.plan_prealloc(0, 1, 2 * 1024 * 1024).unwrap();
                 let w2 = img.plan_prealloc(0, 513, 2 * 1024 * 1024).unwrap();
                 assert_eq!(img.prealloc_end[0], 1024);
@@ -8031,7 +7838,7 @@ mod tests {
                 assert!(img.prealloc_windows.is_empty());
             }
 
-            // 3. Unaligned partial pwrite allocates, preallocates outside lock,
+            // Unaligned partial pwrite allocates, preallocates outside lock,
             // persists accurately, and reclaims unused tail on close.
             session.pwrite(&vec![0x3Cu8; 1024], 512).unwrap();
             session.flush().unwrap();
@@ -8292,25 +8099,13 @@ mod tests {
         assert_eq!(img.prealloc_seq_run[0], 0);
         assert_eq!(img.prealloc_seq_last[0], 0);
         assert!(img.plan_prealloc_for_alloc(0, blk + 1, max_win).is_none());
-
-        // Before the 256 KiB sequential ramp-up threshold (with no active
-        // prealloc window), unmaterialized metadata bands return `false` so
-        // `mirror_bytes` falls back to `pwrite_full` for ENOSPC/SIGBUS safety
-        // instead of faulting unreserved MAP_SHARED pages.
-        img.prealloc_seq_run[0] = 0;
-        img.prealloc_end[0] = 0;
-        let meta_off = img.chunk_meta_at(0);
-        assert!(
-            !img.maybe_materialize_meta_bands(meta_off, 4),
-            "below ramp-up threshold must route unmaterialized metadata through pwrite_full"
-        );
     }
 
     #[test]
-    fn reflink_shared_meta_band_skips_synchronous_unshare_on_writes() {
+    fn reflink_metadata_writes_leave_unmodified_pages_shared() {
         let dir = TempDir::new("reflink-meta-no-unshare");
         let block = 4096usize;
-        // 1 GiB virtual volume -> 1 MiB local_map (two 512 KiB bands).
+        let untouched_page = 127 * 4096u64;
         let vol_size = 1024 * 1024 * 1024u64;
         crate::backend::local::create_with_verify(
             dir.path(),
@@ -8335,10 +8130,12 @@ mod tests {
         );
         state.set_local_prealloc_window_bytes(DEFAULT_LOCAL_PREALLOC_WINDOW_BYTES);
 
-        // Populate band 0 on parent (>= 256 KiB) so band 0 is materialized on parent.
+        // Populate two distant map pages before cloning.
         {
             let s = state.open_session("parent", false).unwrap();
             s.pwrite(&vec![0x11u8; 64 * block], 0).unwrap();
+            s.pwrite(&vec![0x33u8; block], untouched_page / 4 * block as u64)
+                .unwrap();
             s.flush().unwrap();
         }
         // Try FICLONE parent -> child; skip assertion if temp fs does not support reflink.
@@ -8360,52 +8157,27 @@ mod tests {
         let info = {
             let f = fs::File::open(&child_path).unwrap();
             let info = read_header(f.as_raw_fd()).unwrap();
-            if !probe_range_extents(
-                f.as_raw_fd(),
-                info.chunk_meta_offset,
-                META_MATERIALIZE_BAND_BYTES,
-            )
-            .has_shared
+            if !probe_range_extents(f.as_raw_fd(), info.chunk_meta_offset + untouched_page, 4096)
+                .has_shared
             {
                 // Filesystem supports FICLONE but does not report FIEMAP_EXTENT_SHARED.
                 return;
             }
             info
         };
-        // Write 256 KiB of newly allocated pages (pages 64..128, still inside
-        // band 0 of local_map) so `child` crosses the 256 KiB ramp-up threshold
-        // and updates band 0 metadata. Band 0 starts reflink-shared; untouched
-        // tail of band 0 must stay shared (proving maybe_materialize_meta_bands
-        // did NOT synchronously UNSHARE 512 KiB) and the band is recorded in
-        // meta_band_shared_bits for pwrite_full fallback.
+        // Only the first map page needs to be copied on write.
         let new_off = (64 * block) as u64;
         {
             let s = state.open_session("child", false).unwrap();
             s.pwrite(&vec![0x22u8; 64 * block], new_off).unwrap();
-            {
-                let mut img = write_unpoison(&s.img.inner);
-                assert_ne!(
-                    img.meta_band_shared_bits[0] & 1,
-                    0,
-                    "reflink-shared band 0 should be tracked in meta_band_shared_bits"
-                );
-                let meta_off = img.chunk_meta_at(0);
-                assert!(
-                    !img.maybe_materialize_meta_bands(meta_off, 4),
-                    "reflink-shared band should route metadata writes through pwrite_full"
-                );
-            }
             s.flush().unwrap();
         }
         let f = fs::File::open(&child_path).unwrap();
-        let tail_extents = probe_range_extents(
-            f.as_raw_fd(),
-            info.chunk_meta_offset + META_MATERIALIZE_BAND_BYTES - 4096,
-            4096,
-        );
+        let tail_extents =
+            probe_range_extents(f.as_raw_fd(), info.chunk_meta_offset + untouched_page, 4096);
         assert!(
             tail_extents.has_shared,
-            "untouched tail of reflink-shared metadata band should stay shared (no synchronous 512 KiB UNSHARE)"
+            "untouched map page should stay shared"
         );
 
         let s2 = state.open_session("child", true).unwrap();

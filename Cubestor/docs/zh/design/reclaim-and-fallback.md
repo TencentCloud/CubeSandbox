@@ -24,6 +24,12 @@
 
 守护进程按 `reclaim-interval` 秒跑一轮，默认 60，且必须 > 0。级别 0 时不启回收线程。
 
+级别 2 下，回收线程在两轮扫描之间每秒调用一次 `statvfs()` 检查本地剩余空间，不遍历卷，也不访问共享存储。剩余空间低于 `reclaim-low` 时提前回收一次。定期回收照常执行，空间恢复到 `reclaim-high` 后才能再次触发提前回收。扫描耗时较长时，下一次检查会相应延后。
+
+级别 2 启动时也会检查剩余空间。低于 `reclaim-low` 或检查失败时，该后端所有卷暂停新增 `shared-cache` 读缓存，直到剩余空间达到 `reclaim-high`。已有本地缓存命中和设备写入不受影响，已分配块的缓存批次可以继续完成。
+
+如果在发布映射前，本地分配块或写入缓存数据遇到 `ENOSPC` 或 `EDQUOT`，Cubestor 放弃本次缓存，返回已从共享存储读到的数据。级别 2 下还会暂停新增缓存。提交元数据时发生的错误仍会返回给调用方。
+
 回收锁是本地目录里的 `.reclaim.lock`。发布与回收共用这把锁，避免一边发布一边把源文件删掉。
 
 priority 越大越晚被级别 2 选中。`temporary` / `snapshot` / `checkpoint` / `template` / `image` 只是创建时把 priority 写成 0 / 10 / 20 / 30 / 40。
@@ -51,10 +57,10 @@ priority 越大越晚被级别 2 选中。`temporary` / `snapshot` / `checkpoint
 
 级别 2 在可用空间低于 `reclaim-low` 时开始淘汰符合条件的本地副本，达到 `reclaim-high` 或没有候选卷时停止。水位以 MiB 为单位，须满足 `0 < low < high`。省略时，Cubestor 按以下规则计算：
 
-- `low = clamp(本地文件系统容量 / 10, 1 GiB, 5 GiB)`
+- `low = max(本地文件系统容量 / 10, 1 GiB)`
 - `high = 2 * low`
 
-Helm 和 one-click 默认显式设置 10 GiB 和 100 GiB。守护进程的配置项见[配置说明](../operations/configuration.md)。
+Helm 和 one-click 默认将两项留空。显式配置优先，升级时保留的旧值也会生效。要恢复按容量计算的默认值，请清空两项。只设置 `reclaim-low` 时，`reclaim-high` 默认为该值的两倍。详见[配置说明](../operations/configuration.md)。
 
 ## 升级带 `FALLBACK` 标记的旧卷
 

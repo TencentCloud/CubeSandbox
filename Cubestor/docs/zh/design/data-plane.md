@@ -104,12 +104,12 @@
 5. 本地层已标记为已发布时，拒绝设备写；要继续改，先克隆新层。
 6. 设备写入始终落在本地层。若[回收](reclaim-and-fallback.md)无法腾出足够的本地空间，写入可能返回 `ENOSPC` 或 `EDQUOT`。
 
-### 本地 extent 预分配与元数据按段惰性写实
+### 本地数据预分配与元数据读写
 
-为了在频繁刷盘和随机逻辑写下压低 XFS extent 碎片，同时避免对稀疏克隆或 overlay 覆写造成空间放大，可写本地卷在 `local-prealloc-window > 0`（默认 `8M`，设为 `0` 同时关闭以下两项）时启用两套配合机制：
+`local-prealloc-window`（默认 `8M`，设为 `0` 关闭预分配）仅作用于本地数据块。
 
 1. **数据区顺序前沿预分配**：只有当顺序新分配块（`fresh == true`）推进超过该段当前预分配水位时，`cubestord` 才在卷写锁外调用 `fallocate(FALLOC_FL_KEEP_SIZE)` 预留最多 `local-prealloc-window` 字节（上限截断在当前分配位图页末尾，4 KiB 块下为 128 MiB）。覆写已有块以及复用共享块号的 overlay 覆写不触发预分配。在卷关闭或优雅退出排空时，按常驻分配位图回收已预分配窗口内未使用的末尾块（`FALLOC_FL_PUNCH_HOLE`），确保不误伤已分配块。
-2. **元数据区按段惰性写实**：`local_map`、`alloc_bitmap`、`delta_bitmap` 通过 `MAP_SHARED` `mmap` 按随机偏移更新，若仅做 unwritten `fallocate` 反而会在每个 4 KiB 页写入时切分 extent。因此当写入首次命中某个 512 KiB 段（不超过 `local-prealloc-window`）时，`cubestord` 先用 `FS_IOC_FIEMAP`（不支持时回退 `SEEK_DATA`/`SEEK_HOLE`）探测：老卷重启重新打开时已写实的私有连续段直接跳过、零写放大；稀疏洞或 reflink 共享段则先调用 `fallocate(FALLOC_FL_KEEP_SIZE)` 预留底层块（遇到 `ENOSPC` 时优雅跳过，避免 `mmap` 缺页触发 `SIGBUS`），再逐 4 KiB 页做无损原子原地 touch，让 XFS 在刷盘时将整段合并为单条连续 written extent。未写到的段保持稀疏；同时 `clone` 将 `delta_bitmap` 按 4 KiB 对齐打洞清零，保证克隆极速且零额外占盘。
+2. **元数据**：`cubestord` 使用只读 `MAP_SHARED` 映射读取本地元数据，通过 buffered `pwrite` 更新。当稀疏页或 reflink 共享页需要分配空间时，写入可以返回 `ENOSPC` 或 `EDQUOT`，避免因写映射缺页触发 `SIGBUS`。多次更新不具备原子性。
 3. **Local Block Remap（`local-block-remap`）**：当 `overlay` 后端以 `local-block-remap = true` 执行 `prepare` / `attach` 创建稀疏本地层时，本地头写入 `local_incompat_features` 特性位 `CUBESTOR_L_INCOMPAT_BLOCK_REMAP`（`0x1`）。本地物理块号空间及 `alloc_bitmap` 与共享基线彻底解耦（从全 0 独立位图顺序分配），使随机覆盖写已有共享块与 `shared-cache` 读缓存 copy-up 均按顺序分配（`fresh == true`）并复用滑动预分配窗口，不受共享基线块号占用情况影响。未映射共享页的 `WRITE_ZEROES` 直接记本地 `CUBESTOR_ZERO`、不占本地物理块。`cubestorcli sync` 按逻辑页回源：覆盖写直接原地写回 `shared[sblk]`（不改 `shared_map` 和 `shared_alloc`），新增页基于 `shared_map` 存活集顺序分配新 `sblk`（先按 `lblk` 排序实现本地读与远端写双向顺序化），`CUBESTOR_FROM_SHARED` 干净缓存跳过，`CUBESTOR_ZERO` 对已有 `shared[sblk]` 原位打洞。
 
 ### 本地页缓存策略（`local-cache-policy`）
@@ -139,7 +139,7 @@
 
 同一卷一次只执行一轮显式 flush。并发 flush 等待本轮结束，若卷没有新的脏数据即可返回，否则再次刷盘。FUA 写和 FUA 写零完成后也走这条同步路径，不等待后台回写提示来保证持久化。
 
-本地写路径先写数据块，再在镜像锁内更新 `MAP_SHARED` 映射的元数据（分配位图、变更位图、可选 CRC 表、块映射和头字段）。之后的读可立即看到更新。flush 在锁内取出脏状态，释放锁后用一次 `fdatasync` 同步本地文件的数据和元数据，不把旧快照写回去覆盖并发更新。同步失败时恢复脏状态并返回错误。flush 不会将数据发布到共享基线。
+本地写路径在镜像锁内更新元数据（分配位图、变更位图、可选 CRC 表、块映射和头字段）。只读映射通过页缓存立即看到 buffered 写入。flush 在锁内取出脏状态，释放锁后用一次 `fdatasync` 同步本地文件的数据和元数据，不把旧快照写回去覆盖并发更新。同步失败时恢复脏状态并返回错误。flush 不会将数据发布到共享基线。
 
 **可见不等于持久。** 在 flush/FUA 成功前掉电，不能假定数据、位图和映射按程序更新顺序落盘，也不能假定整笔更新原子生效。`check --fix` 可以修复能从现有元数据推断的错误，例如映射与位图不一致，但不能重建用户数据。
 

@@ -22,7 +22,13 @@ Never deleted at level 2:
 - Volumes carrying the legacy `FALLBACK` flag (also skipped at level 1)
 - Volumes currently open by a daemon / device
 
-The daemon runs a pass every `reclaim-interval` seconds (default 60, must be > 0). Level 0 does not start a reclaim thread.
+The daemon schedules a pass every `reclaim-interval` seconds (default 60, must be > 0). Level 0 does not start a reclaim thread.
+
+At level 2, the same thread checks local free space with `statvfs()` once a second between passes. The check does not enumerate volumes or access shared storage. When free space falls below `reclaim-low`, the daemon runs an early pass. Periodic passes continue, but another early pass requires free space to recover to `reclaim-high` first. A long pass can delay the next check.
+
+Level 2 also checks free space at startup. Below `reclaim-low` or when a check fails, the daemon pauses new `shared-cache` fills across the backend until free space reaches `reclaim-high`. Existing local hits and device writes are unaffected. A batch that has already claimed blocks can finish.
+
+If local block allocation or a cache data write fails with `ENOSPC` or `EDQUOT` before publishing the mapping, Cubestor drops the fill and returns the data already read from shared storage. At level 2 this also pauses new fills. Errors during metadata commit still propagate to the caller.
 
 `local-dir/.reclaim.lock` serializes `sync` and `reclaim` so reclaim never deletes a volume while `sync` is publishing it.
 
@@ -51,10 +57,10 @@ Log reporting preserves backward compatibility: level-2 candidates report `reaso
 
 Level 2 starts evicting eligible local copies when free space drops below `reclaim-low`. It stops at `reclaim-high` or when no candidates remain. Configure both in MiB, with `0 < low < high`. When omitted, Cubestor computes:
 
-- `low = clamp(local_filesystem_size / 10, 1 GiB, 5 GiB)`
+- `low = max(local_filesystem_size / 10, 1 GiB)`
 - `high = 2 * low`
 
-Helm and one-click explicitly set 10 GiB and 100 GiB by default. See [configuration](../operations/configuration.md) for daemon settings.
+Helm and one-click leave both settings empty by default. Explicit values take precedence, including those retained on upgrade. To use the capacity-based defaults, clear both overrides. If only `reclaim-low` is set, `reclaim-high` defaults to twice that value. See [configuration](../operations/configuration.md).
 
 ## Upgrading volumes with `FALLBACK`
 
