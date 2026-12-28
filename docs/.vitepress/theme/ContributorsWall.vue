@@ -5,7 +5,8 @@ import './contributors.css'
 import {
   emptyContributorsData,
   fetchContributors,
-  hasContributors
+  hasContributors,
+  shouldReplaceSnapshot
 } from '../contributors-source.js'
 
 const props = defineProps({
@@ -29,7 +30,8 @@ const py = ref(0)
 
 const liveData = ref(props.data || emptyContributorsData())
 const hasData = computed(() => hasContributors(liveData.value))
-const loading = ref(props.data?.live && !hasData.value)
+const hadSnapshot = hasData.value
+const loading = ref(props.data?.live && !hadSnapshot)
 
 const isZh = computed(() =>
   (props.locale || lang.value || 'en').startsWith('zh')
@@ -173,7 +175,7 @@ function showAvatar(img) {
 const vAvatar = { mounted: showAvatar }
 
 function stagger(index) {
-  return `${(index % 9) * 40}ms`
+  return hadSnapshot ? '0ms' : `${(index % 9) * 40}ms`
 }
 
 const watermarkStyle = computed(() => ({
@@ -281,13 +283,11 @@ function setupReveal(reduce) {
 
 onMounted(async () => {
   const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches
-  const hadSnapshot = hasData.value
-  if (hadSnapshot) setupReveal(reduce)
   if (!props.data?.live) return
 
   try {
     const fresh = await fetchContributors()
-    if (hadSnapshot && Date.parse(fresh.generatedAt) <= Date.parse(liveData.value.generatedAt)) return
+    if (!shouldReplaceSnapshot(liveData.value, fresh)) return
     liveData.value = fresh
     runCountUp(reduce)
   } catch (error) {
@@ -296,7 +296,8 @@ onMounted(async () => {
     loading.value = false
   }
 
-  if (!hadSnapshot) {
+  // Hydration must not hide cards already visible in the static HTML.
+  if (!hadSnapshot && hasData.value) {
     await nextTick()
     setupReveal(reduce)
   }
@@ -372,6 +373,7 @@ onUnmounted(() => observer?.disconnect())
                 </svg>
               </span>
               <img
+                v-if="row.avatarUrl"
                 v-avatar
                 class="ct-avatar"
                 :src="avatarUrl(row)"
@@ -439,6 +441,7 @@ onUnmounted(() => observer?.disconnect())
                 </svg>
               </span>
               <img
+                v-if="row.avatarUrl"
                 v-avatar
                 class="ct-avatar"
                 :src="avatarUrl(row)"

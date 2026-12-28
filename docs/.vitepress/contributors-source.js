@@ -1,28 +1,44 @@
+import { safeHttpUrl } from './quality-status-source.js'
+
 export const CONTRIBUTORS_JSON_URL =
   'https://raw.githubusercontent.com/Cube-Operation/cube-automations/refs/heads/master/data/contributors.json'
 
 export const CONTRIBUTORS_REPO = 'tencentcloud/CubeSandbox'
 export const CONTRIBUTORS_REPO_URL = 'https://github.com/tencentcloud/CubeSandbox'
 
-export async function fetchContributors() {
-  const response = await fetch(CONTRIBUTORS_JSON_URL, {
+export async function fetchContributors({ retryServerErrors = false } = {}) {
+  const options = {
     headers: { Accept: 'application/json' },
     signal: AbortSignal.timeout(8000)
-  })
+  }
+  let response = await fetch(CONTRIBUTORS_JSON_URL, options)
+  if (retryServerErrors && response.status >= 500) {
+    // Keep the build retry within the original request deadline.
+    await response.body?.cancel()
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    response = await fetch(CONTRIBUTORS_JSON_URL, options)
+  }
   if (!response.ok) throw new Error(`HTTP ${response.status}`)
 
-  const payload = await response.json()
-  const data = normalizeContributors(payload)
-  if (!data || !hasContributors(data) || !Number.isFinite(Date.parse(data.generatedAt))) {
+  const data = normalizeContributors(await response.json())
+  if (!isUsableSnapshot(data)) {
     throw new Error('Invalid contributor snapshot')
   }
-  // Check the source values before treating missing stats as zero.
-  const { contributors, commits, stars } = payload.stats
-  if (![contributors, commits, stars].every(Number.isSafeInteger) ||
-      contributors < 1 || commits < 0 || stars < 0) {
-    throw new Error('Invalid contributor stats')
-  }
   return data
+}
+
+function isUsableSnapshot(data) {
+  return (
+    data?.stats?.contributors > 0 &&
+    hasContributors(data) &&
+    typeof data.generatedAt === 'string' &&
+    Number.isFinite(Date.parse(data.generatedAt))
+  )
+}
+
+export function shouldReplaceSnapshot(current, fresh) {
+  if (!isUsableSnapshot(fresh)) return false
+  return !isUsableSnapshot(current) || Date.parse(fresh.generatedAt) > Date.parse(current.generatedAt)
 }
 
 export function hasContributors(data) {
@@ -44,33 +60,41 @@ export function emptyContributorsData() {
   }
 }
 
-export function normalizeContributors(payload) {
-  if (!payload || !Array.isArray(payload.contributors) || !payload.stats) {
-    return null
+function parseCount(value) {
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) {
+    value = Number(value)
   }
-  const pick = (row) => ({
-    login: String(row.login),
-    htmlUrl: String(row.htmlUrl),
-    avatarUrl: String(row.avatarUrl || ''),
-    contributions: Number(row.contributions) || 0
-  })
+  return Number.isSafeInteger(value) && value >= 0 ? value : null
+}
+
+function normalizeRows(rows) {
+  if (!Array.isArray(rows)) return []
+  return rows
+    .filter((row) => row?.login)
+    .map((row) => ({
+      login: String(row.login),
+      htmlUrl: safeHttpUrl(row.htmlUrl),
+      avatarUrl: safeHttpUrl(row.avatarUrl),
+      contributions: parseCount(row.contributions) ?? 0
+    }))
+    .filter((row) => row.htmlUrl)
+}
+
+export function normalizeContributors(payload) {
+  if (!Array.isArray(payload?.contributors) || !payload.stats) return null
+  const stats = {
+    contributors: parseCount(payload.stats.contributors),
+    commits: parseCount(payload.stats.commits),
+    stars: parseCount(payload.stats.stars)
+  }
+  if (Object.values(stats).includes(null)) return null
+
   return {
     generatedAt: payload.generatedAt || null,
     repo: payload.repo || CONTRIBUTORS_REPO,
-    htmlUrl: payload.htmlUrl || CONTRIBUTORS_REPO_URL,
-    stats: {
-      contributors: Number(payload.stats.contributors) || 0,
-      commits: Number(payload.stats.commits) || 0,
-      stars: Number(payload.stats.stars) || 0
-    },
-    activeContributors: (Array.isArray(payload.activeContributors)
-      ? payload.activeContributors
-      : []
-    )
-      .filter((row) => row && row.login && row.htmlUrl)
-      .map(pick),
-    contributors: payload.contributors
-      .filter((row) => row && row.login && row.htmlUrl)
-      .map(pick)
+    htmlUrl: safeHttpUrl(payload.htmlUrl) || CONTRIBUTORS_REPO_URL,
+    stats,
+    activeContributors: normalizeRows(payload.activeContributors),
+    contributors: normalizeRows(payload.contributors)
   }
 }

@@ -4,7 +4,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import loader from '../contributors.data.js'
-import { emptyContributorsData, fetchContributors } from '../.vitepress/contributors-source.js'
+import {
+  CONTRIBUTORS_REPO_URL,
+  emptyContributorsData,
+  fetchContributors,
+  normalizeContributors,
+  shouldReplaceSnapshot
+} from '../.vitepress/contributors-source.js'
 
 const snapshot = {
   generatedAt: '2026-12-28T01:00:00Z',
@@ -28,8 +34,10 @@ function configureBuild(t, localPath) {
 
 test('production builds include both contributor groups and allow live updates', async (t) => {
   configureBuild(t)
+  const log = t.mock.method(console, 'info', () => {})
   t.mock.method(globalThis, 'fetch', async () => Response.json(snapshot))
   const data = await loader.load()
+  assert.deepEqual(log.mock.calls[0].arguments.slice(1), [snapshot.generatedAt, snapshot.stats])
   assert.equal(data.live, true)
   assert.deepEqual(data.stats, snapshot.stats)
   assert.equal(data.generatedAt, snapshot.generatedAt)
@@ -37,11 +45,30 @@ test('production builds include both contributor groups and allow live updates',
   assert.equal(data.contributors[0].login, 'bob')
 })
 
+test('a transient server error gets one build retry with the same deadline', async (t) => {
+  configureBuild(t)
+  t.mock.method(console, 'info', () => {})
+  const request = t.mock.method(globalThis, 'fetch', async () => Response.json(snapshot))
+  request.mock.mockImplementationOnce(async () => new Response(null, { status: 503 }))
+  const data = await loader.load()
+  assert.equal(data.generatedAt, snapshot.generatedAt)
+  const calls = request.mock.calls
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0].arguments[1].signal, calls[1].arguments[1].signal)
+})
+
 test('a failed build fetch leaves the browser able to retry', async (t) => {
   configureBuild(t)
   t.mock.method(console, 'warn', () => {})
-  t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 503 }))
+  const request = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 503 }))
   assert.deepEqual(await loader.load(), { ...emptyContributorsData(), live: true })
+  assert.equal(request.mock.callCount(), 2)
+})
+
+test('browser fetches do not retry server errors', async (t) => {
+  const request = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 503 }))
+  await assert.rejects(fetchContributors(), /HTTP 503/)
+  assert.equal(request.mock.callCount(), 1)
 })
 
 test('a local override skips both network requests', async (t) => {
@@ -69,4 +96,45 @@ test('empty or malformed responses cannot replace a valid snapshot', async (t) =
     payload = { ...snapshot, ...invalid }
     await assert.rejects(fetchContributors(), /Invalid contributor/)
   }
+})
+
+test('decimal count strings are accepted without turning missing values into zero', async (t) => {
+  const stats = { contributors: '2', commits: '10', stars: '0' }
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ ...snapshot, stats }))
+  assert.deepEqual((await fetchContributors()).stats, { contributors: 2, commits: 10, stars: 0 })
+
+  for (const stars of [undefined, null, '', ' ', false, -1, '-1', '1.5', '1e3', '9007199254740992']) {
+    assert.equal(normalizeContributors({ ...snapshot, stats: { ...stats, stars } }), null)
+  }
+})
+
+test('only a newer usable snapshot replaces the current one', () => {
+  const fresh = { ...snapshot, generatedAt: '2026-12-28T02:00:00Z' }
+  assert.equal(shouldReplaceSnapshot(emptyContributorsData(), snapshot), true)
+  assert.equal(shouldReplaceSnapshot(snapshot, fresh), true)
+  assert.equal(shouldReplaceSnapshot(fresh, snapshot), false)
+  assert.equal(shouldReplaceSnapshot(snapshot, snapshot), false)
+  assert.equal(shouldReplaceSnapshot(snapshot, { ...fresh, generatedAt: 'invalid' }), false)
+  assert.equal(shouldReplaceSnapshot(snapshot, {
+    ...fresh,
+    contributors: [],
+    activeContributors: []
+  }), false)
+})
+
+test('unsafe profile links are dropped and unsafe avatars use the placeholder', () => {
+  const data = normalizeContributors({
+    ...snapshot,
+    htmlUrl: 'javascript:void(0)',
+    activeContributors: [{ ...snapshot.activeContributors[0], htmlUrl: 'file:///tmp/profile' }],
+    contributors: [
+      { ...snapshot.contributors[0], avatarUrl: 'data:text/plain,avatar' },
+      { login: 'invalid', htmlUrl: 'javascript:void(0)' }
+    ]
+  })
+  assert.equal(data.htmlUrl, CONTRIBUTORS_REPO_URL)
+  assert.deepEqual(data.activeContributors, [])
+  assert.equal(data.contributors.length, 1)
+  assert.equal(data.contributors[0].htmlUrl, snapshot.contributors[0].htmlUrl)
+  assert.equal(data.contributors[0].avatarUrl, '')
 })

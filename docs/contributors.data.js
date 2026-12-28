@@ -22,7 +22,9 @@ export default {
     // Keep the wall usable when visitors cannot reach GitHub Raw.
     if (process.env.NODE_ENV === 'production') {
       try {
-        return { ...await fetchContributors(), live: true }
+        const snapshot = await fetchContributors({ retryServerErrors: true })
+        console.info('[contributors] prerendering snapshot', snapshot.generatedAt, snapshot.stats)
+        return { ...snapshot, live: true }
       } catch (error) {
         console.warn('[contributors] snapshot unavailable, using browser fetch:', error)
       }
