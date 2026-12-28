@@ -1323,3 +1323,138 @@ fn unified_io_queues_default_override_and_thread_cap_across_nbd_nvme_and_ublk() 
         let _ = fs::remove_dir_all(&root);
     }
 }
+
+fn serve_mock_nbd_go(
+    mut stream: std::net::TcpStream,
+    size: u64,
+    eflags: u16,
+    min_block: u32,
+    max_block: Option<u32>,
+) {
+    use cubestor::frontend::nbd::protocol::{
+        NBD_FLAG_FIXED_NEWSTYLE, NBD_FLAG_NO_ZEROES, NBD_INFO_BLOCK_SIZE, NBD_INFO_EXPORT,
+        NBD_MAGIC, NBD_NEW_VERSION, NBD_OPT_GO, NBD_REP_ACK, NBD_REP_INFO, NBD_REP_MAGIC,
+    };
+
+    let mut init = [0u8; 18];
+    init[0..8].copy_from_slice(&NBD_MAGIC.to_be_bytes());
+    init[8..16].copy_from_slice(&NBD_NEW_VERSION.to_be_bytes());
+    let gflags = NBD_FLAG_FIXED_NEWSTYLE | NBD_FLAG_NO_ZEROES;
+    init[16..18].copy_from_slice(&gflags.to_be_bytes());
+    stream.write_all(&init).unwrap();
+
+    let mut cflags = [0u8; 4];
+    stream.read_exact(&mut cflags).unwrap();
+
+    let mut opt_hdr = [0u8; 16];
+    stream.read_exact(&mut opt_hdr).unwrap();
+    let opt = u32::from_be_bytes(opt_hdr[8..12].try_into().unwrap());
+    let len = u32::from_be_bytes(opt_hdr[12..16].try_into().unwrap()) as usize;
+    assert_eq!(opt, NBD_OPT_GO);
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        stream.read_exact(&mut payload).unwrap();
+    }
+
+    let send_reply = |s: &mut std::net::TcpStream, reply: u32, body: &[u8]| {
+        let mut hdr = [0u8; 20];
+        hdr[0..8].copy_from_slice(&NBD_REP_MAGIC.to_be_bytes());
+        hdr[8..12].copy_from_slice(&NBD_OPT_GO.to_be_bytes());
+        hdr[12..16].copy_from_slice(&reply.to_be_bytes());
+        hdr[16..20].copy_from_slice(&(body.len() as u32).to_be_bytes());
+        s.write_all(&hdr).unwrap();
+        if !body.is_empty() {
+            s.write_all(body).unwrap();
+        }
+    };
+
+    let mut info_export = [0u8; 12];
+    info_export[0..2].copy_from_slice(&NBD_INFO_EXPORT.to_be_bytes());
+    info_export[2..10].copy_from_slice(&size.to_be_bytes());
+    info_export[10..12].copy_from_slice(&eflags.to_be_bytes());
+    send_reply(&mut stream, NBD_REP_INFO, &info_export);
+
+    if let Some(max_io) = max_block {
+        let mut info_bs = [0u8; 14];
+        info_bs[0..2].copy_from_slice(&NBD_INFO_BLOCK_SIZE.to_be_bytes());
+        info_bs[2..6].copy_from_slice(&min_block.to_be_bytes());
+        info_bs[6..10].copy_from_slice(&min_block.to_be_bytes());
+        info_bs[10..14].copy_from_slice(&max_io.to_be_bytes());
+        send_reply(&mut stream, NBD_REP_INFO, &info_bs);
+    }
+
+    send_reply(&mut stream, NBD_REP_ACK, &[]);
+}
+
+#[test]
+fn nbd_multi_conn_rejects_inconsistent_eflags_and_max_block() {
+    use cubestor::frontend::nbd::protocol::{
+        NBD_FLAG_CAN_MULTI_CONN, NBD_FLAG_HAS_FLAGS, NBD_FLAG_SEND_FLUSH,
+    };
+
+    if cubestor::frontend::online_cpus() < 2 {
+        eprintln!("skipping multi-conn inconsistency test on 1-CPU host");
+        return;
+    }
+
+    let base_flags = NBD_FLAG_HAS_FLAGS | NBD_FLAG_CAN_MULTI_CONN | NBD_FLAG_SEND_FLUSH;
+    let cases = [
+        (
+            "drop-multi-conn",
+            NBD_FLAG_HAS_FLAGS | NBD_FLAG_SEND_FLUSH,
+            Some(1024 * 1024u32),
+        ),
+        (
+            "drop-send-flush",
+            NBD_FLAG_HAS_FLAGS | NBD_FLAG_CAN_MULTI_CONN,
+            Some(1024 * 1024u32),
+        ),
+        ("smaller-max-block", base_flags, Some(128 * 1024u32)),
+        ("missing-max-block", base_flags, None),
+    ];
+
+    for (label, second_flags, second_max_block) in cases {
+        let root = PathBuf::from(format!(
+            "/tmp/cubestor-nbd-mismatch-{label}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (s1, _) = listener.accept().unwrap();
+            serve_mock_nbd_go(s1, 4 * 1024 * 1024, base_flags, 4096, Some(1024 * 1024));
+            let (s2, _) = listener.accept().unwrap();
+            serve_mock_nbd_go(s2, 4 * 1024 * 1024, second_flags, 4096, second_max_block);
+        });
+
+        let conf = root.join("cubestord.conf");
+        fs::write(
+            &conf,
+            format!(
+                "[common]\nthreads = 8\n\n\
+                 [frontend]\ntype = nbd\nlisten = {addr}\n\n\
+                 [backend]\ntype = local\ndir = {}\n",
+                root.display()
+            ),
+        )
+        .unwrap();
+
+        let out = cubestorcli(&conf, &["attach", "--name", "disk", "--io-queues", "2"]);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(
+            !out.status.success(),
+            "case '{label}' unexpectedly succeeded: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("nbd multi-connection handshake returned inconsistent export metadata"),
+            "case '{label}' unexpected stderr: {stderr}"
+        );
+    }
+}

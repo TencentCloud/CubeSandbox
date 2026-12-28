@@ -270,6 +270,13 @@ fn resolve_nbd_multi_conn_queues(
     Ok(1)
 }
 
+fn nbd_multi_conn_metadata_matches(
+    first: (u64, u16, u32, Option<u32>),
+    extra: (u64, u16, u32, Option<u32>),
+) -> bool {
+    first == extra
+}
+
 #[derive(Clone, Copy)]
 enum DirFamily {
     Image,
@@ -9810,14 +9817,12 @@ fn cmd_attach(args: &[String]) {
     };
     let mut socks = Vec::with_capacity(usize::from(effective_queues));
     socks.push(sock0);
+    let first_meta = (size, eflags, negotiated_blocksize, max_block);
     for _ in 1..effective_queues {
         let mut extra = connect_endpoint(listen);
         match try_nbd_handshake_go(&mut extra, export) {
-            Ok((s_size, s_eflags, s_blocksize, _)) => {
-                if s_size != size
-                    || s_blocksize != negotiated_blocksize
-                    || (s_eflags & NBD_FLAG_READ_ONLY) != (eflags & NBD_FLAG_READ_ONLY)
-                {
+            Ok(extra_meta) => {
+                if !nbd_multi_conn_metadata_matches(first_meta, extra_meta) {
                     drop(socks);
                     drop(extra);
                     die("nbd multi-connection handshake returned inconsistent export metadata");
@@ -9826,10 +9831,12 @@ fn cmd_attach(args: &[String]) {
             }
             Err((Some(code), errno, msg)) => {
                 drop(socks);
+                drop(extra);
                 die_coded(code, errno, msg);
             }
             Err((None, errno, msg)) => {
                 drop(socks);
+                drop(extra);
                 die_errno(errno, msg);
             }
         }
@@ -13746,6 +13753,53 @@ end
             resolve_nbd_multi_conn_queues(1, true, NBD_FLAG_HAS_FLAGS),
             Ok(1)
         );
+    }
+
+    #[test]
+    fn nbd_multi_conn_metadata_matches_validates_all_export_capabilities() {
+        let base_flags = NBD_FLAG_HAS_FLAGS | NBD_FLAG_CAN_MULTI_CONN | NBD_FLAG_SEND_FLUSH;
+        let first = (4 * 1024 * 1024, base_flags, 4096, Some(1024 * 1024));
+        assert!(nbd_multi_conn_metadata_matches(first, first));
+        // Size mismatch
+        assert!(!nbd_multi_conn_metadata_matches(
+            first,
+            (8 * 1024 * 1024, base_flags, 4096, Some(1024 * 1024))
+        ));
+        // Block size mismatch
+        assert!(!nbd_multi_conn_metadata_matches(
+            first,
+            (4 * 1024 * 1024, base_flags, 512, Some(1024 * 1024))
+        ));
+        // Second connection drops CAN_MULTI_CONN
+        assert!(!nbd_multi_conn_metadata_matches(
+            first,
+            (
+                4 * 1024 * 1024,
+                NBD_FLAG_HAS_FLAGS | NBD_FLAG_SEND_FLUSH,
+                4096,
+                Some(1024 * 1024),
+            )
+        ));
+        // Second connection drops SEND_FLUSH
+        assert!(!nbd_multi_conn_metadata_matches(
+            first,
+            (
+                4 * 1024 * 1024,
+                NBD_FLAG_HAS_FLAGS | NBD_FLAG_CAN_MULTI_CONN,
+                4096,
+                Some(1024 * 1024),
+            )
+        ));
+        // Second connection advertises a smaller max_block (128 KiB vs 1 MiB)
+        assert!(!nbd_multi_conn_metadata_matches(
+            first,
+            (4 * 1024 * 1024, base_flags, 4096, Some(128 * 1024))
+        ));
+        // Second connection omits max_block
+        assert!(!nbd_multi_conn_metadata_matches(
+            first,
+            (4 * 1024 * 1024, base_flags, 4096, None)
+        ));
     }
 
     #[test]
