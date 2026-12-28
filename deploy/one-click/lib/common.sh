@@ -2533,6 +2533,11 @@ LEGACY_CUBE_PROXY_IMAGE_TAG_DEFAULT = "cube-proxy:one-click"
 LEGACY_CUBESTORD_TCR_IMAGE_RE = re.compile(
     r"^cube-sandbox-(?:int|cn)\.tencentcloudcr\.com/cube-sandbox/cubestord:v[0-9]+\.[0-9]+\.[0-9]+(?:[-.][0-9A-Za-z.]+)?$"
 )
+# Matches unpinned official TCR cube-proxy version tags (not @sha256 digests or
+# custom registries) so upgrades release stale pins persisted by earlier versions.
+LEGACY_CUBE_PROXY_TCR_IMAGE_RE = re.compile(
+    r"^cube-sandbox-(?:int|cn)\.tencentcloudcr\.com/cube-sandbox/cube-proxy:v[0-9]+\.[0-9]+\.[0-9]+(?:[-.][0-9A-Za-z.]+)?$"
+)
 
 # Missing or stored-off values stay off across upgrade.
 UPGRADE_KEEP_OFF_UNLESS_SET = {
@@ -2651,6 +2656,23 @@ if (legacy_proxy_image_tag
         "CUBE_PROXY_IMAGE_TAG",
         legacy_proxy_image_tag,
         "CUBE_SANDBOX_CUBE_PROXY_IMAGE=%s" % legacy_proxy_image_tag,
+    ))
+
+# Release official unpinned TCR cube-proxy version tags persisted in older
+# .one-click.env files so upgrades adopt the new release's default image via
+# MIRROR. Custom registries and @sha256 digest pins are preserved verbatim.
+old_proxy_image = old_values.get("CUBE_SANDBOX_CUBE_PROXY_IMAGE", "").strip().strip('"').strip("'")
+explicit_proxy_override = new_overrides.get("CUBE_SANDBOX_CUBE_PROXY_IMAGE", "").strip().strip('"').strip("'")
+if (
+    old_proxy_image
+    and not explicit_proxy_override
+    and LEGACY_CUBE_PROXY_TCR_IMAGE_RE.match(old_proxy_image)
+):
+    old_values.pop("CUBE_SANDBOX_CUBE_PROXY_IMAGE", None)
+    migrated_legacy.append((
+        "CUBE_SANDBOX_CUBE_PROXY_IMAGE",
+        old_proxy_image,
+        "auto (release default via MIRROR)",
     ))
 
 # Comment out untouched legacy CUBE_CUBESTOR_THREADS=16 on upgrade so cubestord

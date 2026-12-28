@@ -190,25 +190,27 @@ curl -sL https://cnb.cool/CubeSandbox/CubeSandbox/-/git/raw/master/deploy/one-cl
 
 ### 方式二：手动下载发布包
 
-从 [CubeSandbox Releases](https://cnb.cool/CubeSandbox/CubeSandbox/-/releases) 下载 `cube-sandbox-one-click-<sha>.tar.gz`，解压后直接传入环境变量安装：
+从 [CubeSandbox Releases](https://cnb.cool/CubeSandbox/CubeSandbox/-/releases) 下载对应版本的 `cube-sandbox-one-click-<version>-amd64.tar.gz`（PVM 仅支持 x86_64），解压后直接传入环境变量安装：
 
 ```bash
-tar -xzf cube-sandbox-one-click-<sha>.tar.gz
-cd cube-sandbox-one-click-<sha>
+tar -xzf cube-sandbox-one-click-<version>-amd64.tar.gz
+cd cube-sandbox-one-click-<version>-amd64
 
 # 解压目录中不含 .env，环境变量可直接生效
-CUBE_PVM_ENABLE=1 ./install.sh
+CUBE_PVM_ENABLE=1 MIRROR=cn ./install.sh
 ```
 
 ::: warning env 文件覆盖陷阱
-若你按照开发文档执行了 `cp env.example .env`，目录中会存在 `.env` 文件（其中默认 `CUBE_PVM_ENABLE=0`）。安装脚本会 `source` 该文件，**覆盖**父 shell 传入的同名变量，导致 PVM 未被启用。
+若你按照开发文档执行了 `cp env.example .env`，目录中会存在 `.env` 文件（其中默认 `CUBE_PVM_ENABLE=0`）。安装脚本会 `source` 该文件，**覆盖**父 shell 传入的同名变量，导致 PVM 未被启用；同时 `env.example` 中的 `# MIRROR=cn` 默认处于注释状态。
 
-此时需要在运行安装脚本前修改 `.env`：
+此时需要在运行安装脚本前直接修改 `.env`：
 
 ```bash
 sed -i 's/^CUBE_PVM_ENABLE=0/CUBE_PVM_ENABLE=1/' .env
+sed -i 's/^# MIRROR=cn$/MIRROR=cn/' .env
+
 # 验证
-grep CUBE_PVM_ENABLE .env   # 期望：CUBE_PVM_ENABLE=1
+grep -E '^(CUBE_PVM_ENABLE|MIRROR)=' .env
 
 ./install.sh
 ```
