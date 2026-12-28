@@ -70,8 +70,8 @@ sandbox ──→ cube-dev (主机网卡)
 
 每条规则有一个 `match`（描述命中条件）和一个 `action`（描述命中后
 做什么）。**先到先得**：第一条命中的规则决定结果。没有命中任何 L7
-规则的请求会被拒绝，除非该请求身份本身不是 L7 目标，并且 CubeVS
-在 ingress session 上记下了 L3 放行。
+规则的请求会被拒绝，除非该请求身份本身不是 L7 目标，并且当前
+L3 判定放行该目的地址。
 
 ```python
 from cubesandbox import Sandbox, Rule, Match, Action
@@ -194,7 +194,7 @@ deny 命中时 CubeEgress 直接返回 HTTP 403，不连接上游。沙箱可能
 通过 DNS 解析了目标域名。
 
 如果没有命中任何 L7 规则，且请求身份本身不是 L7 目标，CubeEgress
-会按 CubeVS 写在 ingress session 上的 L3 结果处理。这个结果是沙箱的 L3 判定：
+会按当前 L3 判定处理。Cubelet 挂上的 GETSOCKOPT 程序按当前策略表重算该结论：
 先看 `allow_out`，再看 `deny_out`，最后才是默认放行。这样当 `a.vip.com` 已经把共享
 IP 变成 L7 拦截时，`b.vip.com` 仍可沿用沙箱的 L3 判定。回落只执行这次
 L3 放行或拒绝，不会再跑 L7 的 `inject`、`method`、`path` 或按规则审计。SNI、Host
@@ -204,9 +204,9 @@ CubeEgress 会忽略请求 Host 和 SNI 上的一个 DNS 尾点，因此 `a.vip.
 L7 目标；如果这段流量因为另一个名字学习了共享 IP 而进入 CubeEgress，未命中规则的请求会按 L3 回落。
 直连字面 IP，例如 `https://10.99.1.1`，在规则没有点名该 IP 时也不是 L7 目标，同样按 L3 回落。
 规则里写了 IP 字面量，会关掉该目的 IP 的回落。规则里写了 `*`，会关掉所有请求的回落，包括 IP 字面量。
-回落位缓存在这条 TCP 连接上：DNS 学习或 TTL 过期不会改变已建立连接的结果，直到
-CubeVS 重新给 session 打标。Cubelet recover 重新挂上 TAP 程序后，会把 L7 行收敛到
-`/58`，并递增 `policy_version`，让已建立的 L7 连接重新打标。详见[出站网络策略](./network-policy.md)。
+每次转发请求都看到当前策略表，因此 DNS 学习或 TTL 过期会在下一次请求生效。
+Cubelet recover 重新挂上 TAP 程序后，会把 L7 行收敛到 `/58`，并递增 `policy_version`，
+让已建立的 L7 连接重新判定。详见[出站网络策略](./network-policy.md)。
 
 ## 凭证注入
 
@@ -549,13 +549,16 @@ server {
 **3) 重新构建并重启：**
 
 lua 文件是烘进 cube-egress 容器镜像的。节点已经升到本版本后，
-重新构建镜像并重启服务即可。已安装的 systemd 启动路径会只读挂载
-`/sys/fs/bpf`，并授予 `CAP_SYS_ADMIN`，这样保持 root 的 worker
-才能查找 `ingress_sessions`。CubeEgress 最多等待
-60 秒，直到 `/sys/fs/bpf/ingress_sessions` 出现。超时后仍找不到这张表时，
+重新构建镜像并重启服务即可。Cubelet 把 cgroup GETSOCKOPT
+程序挂到 CubeEgress 的 cgroup 上，并 pin 住 link，Cubelet 重启后
+hook 仍留在原处。每次转发请求都会调用
+`getsockopt(SO_MARK)`，由该程序按当前策略表重算 L3 回落结论。
+CubeEgress worker 以 `cube-egress` 运行，不再挂载 bpffs。
+CubeEgress 最多等待 60 秒，直到
+`/data/log/cube-egress/.l3-fallback-ready` 出现。超时后仍找不到该文件时，
 启动失败，CubeEgress 不再处理 L7 流量。Cubelet recover 重新挂上 TAP
 程序后，会把 L7 行收敛到 `/58`，并递增 `policy_version`，让已建立的
-L7 连接重新写入 `l3_fallback`：
+L7 连接重新判定：
 
 ```bash
 cd CubeEgress && make build        # 重新构建镜像

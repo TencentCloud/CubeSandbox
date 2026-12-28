@@ -626,7 +626,6 @@ type sessionRecheckCase struct {
 type sessionRecheckResult struct {
 	revoked           bool
 	sessPolicyVersion uint32
-	l3Fallback        uint8
 }
 
 func runSessionRecheckCase(t *testing.T, prog *ebpf.Program, tc sessionRecheckCase) sessionRecheckResult {
@@ -658,7 +657,6 @@ func runSessionRecheckCase(t *testing.T, prog *ebpf.Program, tc sessionRecheckCa
 	return sessionRecheckResult{
 		revoked:           out[24] != 0,
 		sessPolicyVersion: binary.LittleEndian.Uint32(out[16:20]),
-		l3Fallback:        out[26],
 	}
 }
 
@@ -722,11 +720,10 @@ func TestSessionPolicyRevoked(t *testing.T) {
 	}
 
 	tests := []struct {
-		name         string
-		tc           sessionRecheckCase
-		wantRevoked  bool
-		wantVersion  uint32
-		wantFallback *uint8
+		name        string
+		tc          sessionRecheckCase
+		wantRevoked bool
+		wantVersion uint32
 	}{
 		{
 			// Denied by the current policy, but the generation matches, so the
@@ -740,7 +737,7 @@ func TestSessionPolicyRevoked(t *testing.T) {
 			wantVersion: 5,
 		},
 		{
-			name: "still allowed under the new generation is restamped",
+			name: "still allowed under the new generation is kept",
 			tc: sessionRecheckCase{
 				ifindex: ifindex, daddr: allowed.IP, dport: snatPort,
 				sessPolicyVersion: 5, metaPolicyVersion: 6,
@@ -780,18 +777,17 @@ func TestSessionPolicyRevoked(t *testing.T) {
 			wantVersion: 5,
 		},
 		{
-			name: "unchanged L7 verdict is restamped",
+			name: "unchanged L7 verdict is kept",
 			tc: sessionRecheckCase{
 				ifindex: ifindex, daddr: l7Host.IP, dport: otherPort,
 				packetClass: packetL7, l7Scheme: schemeHTTPS, protocol: protoTCP,
 				sessPolicyVersion: 5, metaPolicyVersion: 6,
 			},
-			wantRevoked:  false,
-			wantVersion:  6,
-			wantFallback: uint8Ptr(1),
+			wantRevoked: false,
+			wantVersion: 6,
 		},
 		{
-			name: "UDP SNAT against an L7 dest is restamped",
+			name: "UDP SNAT against an L7 dest is kept",
 			tc: sessionRecheckCase{
 				ifindex: ifindex, daddr: l7Host.IP, dport: otherPort,
 				packetClass: packetSNAT, l7Scheme: schemeNone, protocol: protoUDP,
@@ -811,18 +807,17 @@ func TestSessionPolicyRevoked(t *testing.T) {
 			wantVersion: 5,
 		},
 		{
-			name: "TCP L7 against a denied L7-only dest is restamped",
+			name: "TCP L7 against a denied L7-only dest is kept",
 			tc: sessionRecheckCase{
 				ifindex: ifindex, daddr: l7Denied.IP, dport: otherPort,
 				packetClass: packetL7, l7Scheme: schemeHTTPS, protocol: protoTCP,
 				sessPolicyVersion: 5, metaPolicyVersion: 6,
 			},
-			wantRevoked:  false,
-			wantVersion:  6,
-			wantFallback: uint8Ptr(0),
+			wantRevoked: false,
+			wantVersion: 6,
 		},
 		{
-			name: "ICMP SNAT against an L7 dest is restamped",
+			name: "ICMP SNAT against an L7 dest is kept",
 			tc: sessionRecheckCase{
 				ifindex: ifindex, daddr: l7Host.IP, dport: otherPort,
 				packetClass: packetSNAT, l7Scheme: schemeNone, protocol: protoICMP,
@@ -864,14 +859,9 @@ func TestSessionPolicyRevoked(t *testing.T) {
 			if got.sessPolicyVersion != tt.wantVersion {
 				t.Errorf("session policy_version=%d, want %d", got.sessPolicyVersion, tt.wantVersion)
 			}
-			if tt.wantFallback != nil && got.l3Fallback != *tt.wantFallback {
-				t.Errorf("l3_fallback=%d, want %d", got.l3Fallback, *tt.wantFallback)
-			}
 		})
 	}
 }
-
-func uint8Ptr(v uint8) *uint8 { return &v }
 
 func runL3AllowedCase(t *testing.T, prog *ebpf.Program, ifindex, daddr uint32, dport uint16, protocol uint8) bool {
 	t.Helper()

@@ -319,6 +319,10 @@ func initCubeVS(cfg Config, device *systemnet.HostDevice, cubeDev *systemnet.Cub
 	if err := cubevs.Init(params); err != nil {
 		return nil, err
 	}
+	// CubeEgress reads the live L3 fallback verdict through a cgroup
+	// GETSOCKOPT hook. Attach runs in the background so Cubelet startup
+	// does not wait for the CubeEgress container.
+	cubevs.StartL3FallbackSockopt(params.MVMGatewayIP)
 	if err := cubevs.SetSNATIPs([]*cubevs.SNATIP{{
 		Ifindex: snatIfindex,
 		IP:      snatIP,

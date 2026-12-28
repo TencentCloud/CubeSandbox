@@ -29,19 +29,17 @@ endif
 
 .PHONY: test-lua
 test-lua:
-	$(Q)LUA_BIN=$$(command -v luajit || command -v lua); \
-		test -n "$$LUA_BIN" || { echo "error: lua or luajit not installed"; exit 1; }; \
-		$$LUA_BIN tests/port_scheme_test.lua && \
-		$$LUA_BIN tests/port_scheme_extra_test.lua && \
-		$$LUA_BIN tests/metrics_test.lua && \
-		$$LUA_BIN tests/bpf_session_test.lua && \
-		$$LUA_BIN tests/bpf_session_map_test.lua && \
-		$$LUA_BIN tests/l3_fallback_test.lua
+	$(Q)command -v luajit >/dev/null || { echo "error: luajit is required; CubeEgress Lua uses LuaJIT FFI"; exit 1; }; \
+		luajit tests/port_scheme_test.lua && \
+		luajit tests/port_scheme_extra_test.lua && \
+		luajit tests/metrics_test.lua && \
+		luajit tests/bpf_session_test.lua && \
+		luajit tests/bpf_session_socket_test.lua && \
+		luajit tests/l3_fallback_test.lua
 
 .PHONY: test-websocket
 test-websocket: build
 	$(Q)docker run --rm --entrypoint bash \
-		--cap-add=SYS_ADMIN \
 		-v "$(CURDIR):/workspace:ro" -w /workspace \
 		$(IMAGE_LOCAL):$(IMAGE_TAG)-$(ARCH) tests/websocket_test.sh
 

@@ -285,7 +285,7 @@ main() {
             install_chain
             install_routing
             remove_legacy_dport_routing
-            log "cube-proxy iptables/route rules installed"
+            log "cube-egress iptables/route rules installed"
             show_status
             ;;
         down)
@@ -293,7 +293,7 @@ main() {
             remove_chain
             remove_routing
             remove_legacy_dport_routing
-            log "cube-proxy iptables/route rules removed"
+            log "cube-egress iptables/route rules removed"
             ;;
         status)
             show_status
