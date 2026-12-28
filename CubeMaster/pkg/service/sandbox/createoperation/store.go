@@ -28,6 +28,7 @@ const (
 	Unknown      = 130652
 	Unavailable  = 130653
 	RouteMissing = 130654
+	Unsupported  = 130655
 
 	pending      = "pending"
 	dispatched   = "dispatched"

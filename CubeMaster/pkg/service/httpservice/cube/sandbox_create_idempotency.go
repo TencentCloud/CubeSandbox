@@ -96,6 +96,14 @@ func keyedSandboxCreate(r *http.Request, rt *CubeLog.RequestTrace, req *types.Cr
 	if err != nil {
 		log.G(ctx).Warnf("finish sandbox create operation: %v", err)
 	}
+	// Preserve only the numeric cause on the first response. Node messages
+	// can contain internal details, and a failed RPC does not rule out a VM.
+	if code == createoperation.Unknown && created != nil && created.Ret != nil {
+		cause := created.Ret.RetCode
+		if cause > 0 && cause != int(errorcode.ErrorCode_Success) && cause != createoperation.Unknown {
+			return reply(code, "create_ret_code="+strconv.Itoa(cause))
+		}
+	}
 	if code != 0 {
 		return reply(code, "sandbox create idempotency result")
 	}

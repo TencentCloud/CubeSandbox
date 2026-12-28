@@ -343,16 +343,44 @@ func TestKeyedCreateChecksResolvedRuntimeBeforeDispatch(t *testing.T) {
 		require.Contains(t, rejected.Ret.RetMsg, "cube")
 	}
 	require.Empty(t, dispatched)
-	var records int64
-	require.NoError(t, db.Model(&createoperation.Record{}).Count(&records).Error)
-	require.Zero(t, records)
+	requireNoCreateOperations(t, db)
 	created := sendKeyedCreate(t, router, keyedCreateRequest("supported", constants.RuntimeHandlerCube, "runtime-key"))
 	require.NotEmpty(t, created.SandboxID)
-	unkeyed := keyedCreateRequest("unkeyed", constants.RuntimeHandlerRunc, "unused")
-	unkeyed.URL.Path = "/cube/sandbox"
-	unkeyed.Header = make(http.Header)
+	unkeyed := unkeyedCreateRequest(constants.RuntimeHandlerRunc)
 	require.Equal(t, "unkeyed", sendKeyedCreate(t, router, unkeyed).SandboxID)
 	require.Equal(t, []string{constants.RuntimeHandlerCube, constants.RuntimeHandlerRunc}, dispatched)
+}
+
+func TestKeyedCreateMissingKeyEnvelope(t *testing.T) {
+	req := keyedCreateRequest("missing", "template", "unused")
+	req.Header.Del("Idempotency-Key")
+	res := httptest.NewRecorder()
+	keyedCreateRouter().ServeHTTP(res, req)
+	require.Equal(t, http.StatusBadRequest, res.Code)
+	var out types.Res
+	require.NoError(t, json.Unmarshal(res.Body.Bytes(), &out))
+	require.NotNil(t, out.Ret)
+	require.Equal(t, int(errorcode.ErrorCode_MasterParamsError), out.Ret.RetCode)
+	require.Equal(t, "Idempotency-Key is required", out.Ret.RetMsg)
+}
+
+func TestKeyedCreateMockDirectUnsupported(t *testing.T) {
+	db := openCreateOperationTestDB(t)
+	installKeyedCreateRunner(t, sandbox.CreateSandbox)
+	cfg := *config.GetConfig()
+	common := *cfg.Common
+	common.MockCreateDirect = true
+	cfg.Common = &common
+	patch := gomonkey.ApplyFunc(config.GetConfig, func() *config.Config { return &cfg })
+	t.Cleanup(patch.Reset)
+
+	router := keyedCreateRouter()
+	rejected := sendKeyedCreate(t, router, keyedCreateRequest("mock", "template", "mock-key"))
+	require.Equal(t, 130655, rejected.Ret.RetCode)
+	requireNoCreateOperations(t, db)
+
+	unkeyed := unkeyedCreateRequest("template")
+	require.Equal(t, int(errorcode.ErrorCode_Success), sendKeyedCreate(t, router, unkeyed).Ret.RetCode)
 }
 
 func TestKeyedCreateValidationFailureReleasesKey(t *testing.T) {
@@ -539,11 +567,13 @@ func TestKeyedCreateKeepsUnconfirmedDispatchAfterTimeout(t *testing.T) {
 	})
 	first := sendKeyedCreate(t, keyedCreateRouter(), keyedCreateRequest("first", "template", "timeout-key"))
 	require.Equal(t, createoperation.Unknown, first.Ret.RetCode)
+	require.Equal(t, "create_ret_code=130595", first.Ret.RetMsg)
 	// Move beyond every finite replay or response window without sleeping.
 	require.NoError(t, db.Model(&createoperation.Record{}).Where("request_id = ?", "first").Update("expires_at", 1).Error)
 	require.NoError(t, createoperation.Prune(t.Context(), db))
 	retry := sendKeyedCreate(t, keyedCreateRouter(), keyedCreateRequest("retry", "template", "timeout-key"))
 	require.Equal(t, createoperation.Unknown, retry.Ret.RetCode)
+	require.Equal(t, "sandbox create idempotency result", retry.Ret.RetMsg)
 	require.Equal(t, 1, creates)
 }
 
@@ -573,6 +603,7 @@ func TestKeyedCreateLostResultWrite(t *testing.T) {
 			}))
 			first := sendKeyedCreate(t, keyedCreateRouter(), keyedCreateRequest("original", "base", "result-key"))
 			require.Equal(t, createoperation.Unknown, first.Ret.RetCode)
+			require.Equal(t, "sandbox create idempotency result", first.Ret.RetMsg)
 			require.NoError(t, updates.Remove(fault))
 			retry := sendKeyedCreate(t, keyedCreateRouter(), keyedCreateRequest("retry", "base", "result-key"))
 			if committed {
@@ -788,10 +819,24 @@ func openCreateOperationTestDB(t *testing.T) *gorm.DB {
 	return db
 }
 
+func requireNoCreateOperations(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	var records int64
+	require.NoError(t, db.Model(&createoperation.Record{}).Count(&records).Error)
+	require.Zero(t, records)
+}
+
 func keyedCreateRouter() *gin.Engine {
 	router := gin.New()
 	RegisterCubeRoutes(router.Group("/cube"))
 	return router
+}
+
+func unkeyedCreateRequest(template string) *http.Request {
+	req := keyedCreateRequest("unkeyed", template, "unused")
+	req.URL.Path = "/cube/sandbox"
+	req.Header = make(http.Header)
+	return req
 }
 
 func keyedCreateRequest(requestID, template, key string) *http.Request {

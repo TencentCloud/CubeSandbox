@@ -275,7 +275,7 @@ func CreateSandbox(ctx context.Context, req *types.CreateCubeSandboxReq) (rsp *t
 
 	if config.GetConfig().Common.MockCreateDirect {
 		if keyed {
-			createCtx.setMasterRsp(createoperation.Unavailable, "idempotent create requires node dispatch")
+			createCtx.setMasterRsp(createoperation.Unsupported, "idempotent create requires node dispatch")
 			return
 		}
 		createCtx.setMasterRsp(int(errorcode.ErrorCode_Success), "")
