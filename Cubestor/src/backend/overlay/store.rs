@@ -866,7 +866,7 @@ pub struct Image {
     /// Bitmask of `FENCE_VERIFY` (CRC mismatch under `VerifyPolicy::Fence`)
     /// and `FENCE_META` (unrecoverable in-place metadata repair failure, which
     /// also blocks reads and extent queries).
-    fence_flags: AtomicU8,
+    fence_flags: Arc<AtomicU8>,
 
     pub data_dirty: bool,
     /// Set once this open image has committed a device write, independent of
@@ -894,8 +894,8 @@ pub struct Image {
     pub base_reads: AtomicU32,
 
     shared_meta_cache: Arc<SharedMetaCache>,
-    shared_meta_fill_lock: Mutex<()>,
-    shared_mount_gen: AtomicU64,
+    shared_meta_fill_lock: Arc<Mutex<()>>,
+    shared_mount_gen: Arc<AtomicU64>,
     pub shared_block_count: u32,
     pub shared_data_begin: u64,
     pub shared_name: [u8; CUBESTOR_UUID_SIZE],
@@ -903,6 +903,333 @@ pub struct Image {
     /// `META_WRITE_TIME` via `stamp_device_write` (`0` when stale or unset).
     stamped_dev_write_sec: AtomicU64,
     storage: Arc<StorageRateLimit>,
+}
+
+fn verify_crc_value_with(
+    name: &str,
+    fence_flags: &AtomicU8,
+    page: u64,
+    data: &[u8],
+    expected: u32,
+    policy: VerifyPolicy,
+    source: &str,
+) -> Result<()> {
+    if policy == VerifyPolicy::Off {
+        return Ok(());
+    }
+    let actual = crc32c(data);
+    if actual == expected {
+        return Ok(());
+    }
+    let message = format!(
+        "{name}: CRC mismatch on page {page} from {source}: expected {expected:#010x}, got {actual:#010x}",
+    );
+    match policy {
+        VerifyPolicy::Off => Ok(()),
+        VerifyPolicy::Warn => {
+            observe::warn(format_args!("{message}"));
+            Ok(())
+        }
+        VerifyPolicy::Error => Err(Error::eio(message)),
+        VerifyPolicy::Abort => {
+            observe::error(format_args!("{message}"));
+            std::process::abort()
+        }
+        VerifyPolicy::Fence => {
+            fence_flags.fetch_or(FENCE_VERIFY, Ordering::AcqRel);
+            observe::error(format_args!("{message}; volume fenced"));
+            Err(Error::eio(message))
+        }
+    }
+}
+
+/// Lock-free handle for reading shared baseline data, metadata, and allocation
+/// bitmaps without holding `ImageEntry::inner`.
+///
+/// Never acquires `ImageEntry::inner`, so locking `shared_meta_fill_lock` or
+/// waiting inside `volume_read` cannot block local-only I/O or deadlock with
+/// volume locks.
+#[derive(Clone)]
+struct SharedReader {
+    vol_id: u64,
+    name: String,
+    volume: Arc<dyn SharedVolume>,
+    block_size: u32,
+    chunk_blocks: u32,
+    chunk_count: u32,
+    chunk_meta_offset: u64,
+    chunk_meta_bytes: u64,
+    data_begin: u64,
+    nentries: u32,
+    shared_block_count: u32,
+    virtual_entries: u64,
+    data_verify: bool,
+    fence_flags: Arc<AtomicU8>,
+    shared_meta_cache: Arc<SharedMetaCache>,
+    shared_meta_fill_lock: Arc<Mutex<()>>,
+    shared_mount_gen: Arc<AtomicU64>,
+    storage: Arc<StorageRateLimit>,
+}
+
+impl SharedReader {
+    fn from_image(img: &Image) -> Option<Self> {
+        let volume = Arc::clone(img.shared.as_ref()?);
+        Some(Self {
+            vol_id: img.vol_id,
+            name: img.name.clone(),
+            volume,
+            block_size: img.block_size,
+            chunk_blocks: img.chunk_blocks,
+            chunk_count: img.chunk_count,
+            chunk_meta_offset: img.chunk_meta_offset,
+            chunk_meta_bytes: img.chunk_meta_bytes,
+            data_begin: img.data_begin,
+            nentries: img.nentries,
+            shared_block_count: img.shared_block_count,
+            virtual_entries: img.virtual_entries,
+            data_verify: img.data_verify,
+            fence_flags: Arc::clone(&img.fence_flags),
+            shared_meta_cache: Arc::clone(&img.shared_meta_cache),
+            shared_meta_fill_lock: Arc::clone(&img.shared_meta_fill_lock),
+            shared_mount_gen: Arc::clone(&img.shared_mount_gen),
+            storage: Arc::clone(&img.storage),
+        })
+    }
+
+    #[inline]
+    fn chunk_meta_at(&self, chunk: usize) -> u64 {
+        self.chunk_meta_offset + (chunk as u64) * self.chunk_meta_bytes
+    }
+
+    #[inline]
+    fn split_page(&self, page: u64) -> Result<(usize, u32)> {
+        if page >= self.virtual_entries {
+            return Err(Error::einval(format!(
+                "{}: page {page} is outside the virtual volume",
+                self.name
+            )));
+        }
+        if self.chunk_count == 1 && page < u64::from(self.chunk_blocks) {
+            return Ok((0, page as u32));
+        }
+        let chunk = (page / u64::from(self.chunk_blocks)) as usize;
+        if chunk >= self.chunk_count as usize {
+            return Err(Error::einval(format!(
+                "{}: page {page} exceeds chunk count",
+                self.name
+            )));
+        }
+        Ok((chunk, (page % u64::from(self.chunk_blocks)) as u32))
+    }
+
+    #[inline]
+    fn data_begin_for_page(&self, page: u64) -> Result<u64> {
+        let (chunk, _) = self.split_page(page)?;
+        if chunk == 0 {
+            Ok(self.data_begin)
+        } else {
+            Ok(chunk_data_begin(
+                self.chunk_meta_offset,
+                self.chunk_meta_bytes,
+                self.chunk_blocks,
+                self.block_size,
+                chunk as u32,
+            ))
+        }
+    }
+
+    #[inline]
+    fn meta_region_begin(&self, chunk: usize, kind: u8) -> u64 {
+        let meta = self.chunk_meta_at(chunk);
+        match kind {
+            META_KIND_SHARED_MAP => meta,
+            META_KIND_SHARED_CRC => chunk_crc_begin(meta, self.chunk_blocks, self.block_size),
+            _ => unreachable!("unknown shared metadata kind {kind}"),
+        }
+    }
+
+    #[inline]
+    fn sync_mount_gen(&self) {
+        let gen = self.volume.mount_generation();
+        if self.shared_mount_gen.load(Ordering::Acquire) != gen {
+            let _guard = lock_unpoison(&self.shared_meta_fill_lock);
+            if self.shared_mount_gen.load(Ordering::Acquire) != gen {
+                self.shared_meta_cache.remove_volume(self.vol_id);
+                self.shared_mount_gen.store(gen, Ordering::Release);
+            }
+        }
+    }
+
+    /// Must be called WITHOUT holding `ImageEntry::inner`.
+    fn meta_get_u32(&self, chunk: usize, local: u32, kind: u8) -> io::Result<u32> {
+        if local >= self.chunk_blocks {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        self.sync_mount_gen();
+        let block = self.block_size as usize;
+        let entries_per_page = block / 4;
+        let total_pages = (self.chunk_blocks as usize).div_ceil(entries_per_page);
+        let pi = (local as usize) / entries_per_page;
+        let slot = (local as usize) % entries_per_page;
+        let key = SharedMetaKey {
+            vol_id: self.vol_id,
+            kind,
+            chunk: chunk as u32,
+            page: pi as u32,
+        };
+        if let Some(val) = self.shared_meta_cache.get_word(key, slot) {
+            return Ok(val);
+        }
+
+        let region_begin = self.meta_region_begin(chunk, kind);
+        let max_bytes = self.shared_meta_cache.max_bytes();
+        if max_bytes < block {
+            let mut raw = [0u8; 4];
+            volume_read(
+                self.volume.as_ref(),
+                region_begin + u64::from(local) * 4,
+                &mut raw,
+            )?;
+            self.sync_mount_gen();
+            let mut word = [0u32; 1];
+            Image::decode_shared_meta_words(kind, &raw, &mut word);
+            return Ok(word[0]);
+        }
+
+        let _guard = lock_unpoison(&self.shared_meta_fill_lock);
+        let gen_before = self.volume.mount_generation();
+        if self.shared_mount_gen.load(Ordering::Acquire) != gen_before {
+            self.shared_meta_cache.remove_volume(self.vol_id);
+            self.shared_mount_gen.store(gen_before, Ordering::Release);
+        }
+        if let Some(val) = self.shared_meta_cache.get_word(key, slot) {
+            return Ok(val);
+        }
+        let max_chunk_pages = (SHARED_MAP_CHUNK_BYTES / block)
+            .min(max_bytes / block)
+            .max(1);
+        let first_page = (pi / max_chunk_pages) * max_chunk_pages;
+        let end_page = (first_page + max_chunk_pages).min(total_pages);
+        let start_entry = first_page * entries_per_page;
+        let end_entry = (end_page * entries_per_page).min(self.chunk_blocks as usize);
+        let byte_len = (end_entry - start_entry) * 4;
+        let mut raw = vec![0u8; byte_len];
+        volume_read(
+            self.volume.as_ref(),
+            region_begin + (start_entry as u64) * 4,
+            &mut raw,
+        )?;
+        let gen_after = self.volume.mount_generation();
+        if self.shared_mount_gen.load(Ordering::Acquire) != gen_after {
+            self.shared_meta_cache.remove_volume(self.vol_id);
+            self.shared_mount_gen.store(gen_after, Ordering::Release);
+        }
+
+        let mut target_val = 0u32;
+        for p in first_page..end_page {
+            let page_start = p * entries_per_page;
+            let n = entries_per_page.min((self.chunk_blocks as usize).saturating_sub(page_start));
+            let rel = (page_start - start_entry) * 4;
+            let page_raw = if n > 0 { &raw[rel..rel + n * 4] } else { &[] };
+            let page_key = SharedMetaKey {
+                vol_id: self.vol_id,
+                kind,
+                chunk: chunk as u32,
+                page: p as u32,
+            };
+            if page_raw.iter().all(|&b| b == 0) {
+                if p == pi {
+                    target_val = 0;
+                }
+                self.shared_meta_cache
+                    .insert_zero_page(page_key, entries_per_page);
+            } else {
+                let mut words = vec![0u32; entries_per_page];
+                Image::decode_shared_meta_words(kind, page_raw, &mut words[..n]);
+                if p == pi {
+                    target_val = words[slot];
+                }
+                self.shared_meta_cache
+                    .insert_page(page_key, words.into_boxed_slice());
+            }
+        }
+        Ok(target_val)
+    }
+
+    fn map_get(&self, page: u64) -> Result<u32> {
+        let (chunk, local) = self.split_page(page)?;
+        self.meta_get_u32(chunk, local, META_KIND_SHARED_MAP)
+            .map_err(|e| Error::from_io(&format!("read shared map {}", self.name), e))
+    }
+
+    fn crc_get(&self, page: u64) -> Result<u32> {
+        let (chunk, local) = self.split_page(page)?;
+        self.meta_get_u32(chunk, local, META_KIND_SHARED_CRC)
+            .map_err(|e| Error::from_io(&format!("read shared CRC {}", self.name), e))
+    }
+
+    fn classify_map_entry(&self, sent: u32) -> Result<PageReadSource> {
+        if !cubestor_is_block(sent) {
+            return Ok(PageReadSource::SharedZero);
+        }
+        let sblk = cubestor_block(sent);
+        if sblk == 0 || sblk > self.shared_block_count {
+            return Err(Error::eio(format!(
+                "{}: shared map entry {sblk} is out of range",
+                self.name
+            )));
+        }
+        Ok(PageReadSource::Shared(sblk))
+    }
+
+    fn read_data(&self, first_page: u64, start_blk: u32, dst: &mut [u8]) -> Result<()> {
+        let off = self.data_begin_for_page(first_page)?
+            + (u64::from(start_blk) - 1) * u64::from(self.block_size);
+        self.storage
+            .shared
+            .read
+            .charge_request(1, dst.len() as u64)?;
+        volume_read(self.volume.as_ref(), off, dst)
+            .map_err(|e| Error::from_io(&format!("pread shared {}", self.name), e))?;
+        self.sync_mount_gen();
+        Ok(())
+    }
+
+    fn verify_page_crc(&self, page: u64, data: &[u8], policy: VerifyPolicy) -> Result<()> {
+        if !self.data_verify || policy == VerifyPolicy::Off {
+            return Ok(());
+        }
+        let expected = self.crc_get(page)?;
+        verify_crc_value_with(
+            &self.name,
+            &self.fence_flags,
+            page,
+            data,
+            expected,
+            policy,
+            "shared",
+        )
+    }
+
+    fn read_alloc_page(&self, chunk: usize, local_page: usize) -> Result<Vec<u8>> {
+        let bitmap_len = bitmap_bytes(self.nentries) as usize;
+        let byte_start = local_page * (self.block_size as usize);
+        let byte_end = ((local_page + 1) * (self.block_size as usize)).min(bitmap_len);
+        if byte_start >= byte_end {
+            return Ok(Vec::new());
+        }
+        let mut shared = vec![0u8; byte_end - byte_start];
+        let off = chunk_alloc_bitmap_begin(
+            self.chunk_meta_at(chunk),
+            self.chunk_blocks,
+            self.block_size,
+        ) + (local_page as u64) * (self.block_size as u64);
+        volume_read(self.volume.as_ref(), off, &mut shared).map_err(|e| {
+            Error::from_io(&format!("read shared allocation bitmap {}", self.name), e)
+        })?;
+        self.sync_mount_gen();
+        Ok(shared)
+    }
 }
 
 impl Image {
@@ -1217,6 +1544,7 @@ impl Image {
     }
 
     #[inline(always)]
+    #[cfg(test)]
     fn charge_shared_read(&self, bytes: u64) -> Result<()> {
         self.storage.shared.read.charge_request(1, bytes)
     }
@@ -1333,34 +1661,15 @@ impl Image {
         policy: VerifyPolicy,
         source: &str,
     ) -> Result<()> {
-        if policy == VerifyPolicy::Off {
-            return Ok(());
-        }
-        let actual = crc32c(data);
-        if actual == expected {
-            return Ok(());
-        }
-        let message = format!(
-            "{}: CRC mismatch on page {page} from {source}: expected {expected:#010x}, got {actual:#010x}",
-            self.name
-        );
-        match policy {
-            VerifyPolicy::Off => Ok(()),
-            VerifyPolicy::Warn => {
-                observe::warn(format_args!("{message}"));
-                Ok(())
-            }
-            VerifyPolicy::Error => Err(Error::eio(message)),
-            VerifyPolicy::Abort => {
-                observe::error(format_args!("{message}"));
-                std::process::abort()
-            }
-            VerifyPolicy::Fence => {
-                self.fence_flags.fetch_or(FENCE_VERIFY, Ordering::AcqRel);
-                observe::error(format_args!("{message}; volume fenced"));
-                Err(Error::eio(message))
-            }
-        }
+        verify_crc_value_with(
+            &self.name,
+            &self.fence_flags,
+            page,
+            data,
+            expected,
+            policy,
+            source,
+        )
     }
 
     fn verify_logical_page(&self, page: u64, data: &[u8], policy: VerifyPolicy) -> Result<()> {
@@ -1380,6 +1689,7 @@ impl Image {
         self.verify_crc_value(page, data, self.crc_expected(page)?, policy, source)
     }
 
+    #[cfg(test)]
     fn verify_shared_page(&self, page: u64, data: &[u8], policy: VerifyPolicy) -> Result<()> {
         if !self.data_verify || policy == VerifyPolicy::Off {
             return Ok(());
@@ -1559,6 +1869,77 @@ impl Image {
             let bytes = self.alloc[byte_start..byte_end].to_vec();
             self.mirror_bytes(off, &bytes)?;
         }
+        Ok(())
+    }
+
+    /// Returns the first `(chunk, local_page)` allocation bitmap page that must
+    /// be loaded from shared storage (non-remap mode) before `blk` in `chunk`
+    /// can be ensured without holding `ImageEntry::inner` across shared I/O.
+    fn next_unloaded_shared_alloc_page(&self, chunk: usize, blk: u32) -> Option<(usize, usize)> {
+        if blk == 0 || self.block_remap || !self.has_shared() {
+            return None;
+        }
+        let local_page = alloc_page_for_block(blk, self.block_size);
+        let page = chunk * self.alloc_pages + local_page;
+        if local_page >= self.alloc_pages || page_bit_test(&self.alloc_resident, page) {
+            return None;
+        }
+        if (page as u32) < self.alloc_loaded {
+            return Some((chunk, local_page));
+        }
+        for earlier in (self.alloc_loaded as usize)..=page {
+            if !page_bit_test(&self.alloc_resident, earlier) {
+                return Some((earlier / self.alloc_pages, earlier % self.alloc_pages));
+            }
+        }
+        None
+    }
+
+    /// Merge one shared allocation bitmap page that was already fetched outside
+    /// `ImageEntry::inner`, read its local counterpart, and mark it resident.
+    fn apply_loaded_shared_alloc_page(
+        &mut self,
+        chunk: usize,
+        local_page: usize,
+        shared_bytes: &[u8],
+    ) -> Result<()> {
+        if local_page >= self.alloc_pages {
+            return Ok(());
+        }
+        let page = chunk * self.alloc_pages + local_page;
+        if page_bit_test(&self.alloc_resident, page) {
+            return Ok(());
+        }
+        let fd = self.local_fd.as_raw_fd();
+        self.read_alloc_pages(fd, chunk, local_page, local_page + 1)?;
+        let base = self.chunk_alloc_offset(chunk);
+        let byte_start = base + local_page * (self.block_size as usize);
+        let byte_end = (base + (local_page + 1) * (self.block_size as usize))
+            .min(base + bitmap_bytes(self.nentries) as usize);
+        if byte_start < byte_end {
+            let mut changed = false;
+            for (dst, &src) in self.alloc[byte_start..byte_end]
+                .iter_mut()
+                .zip(shared_bytes.iter())
+            {
+                let merged = *dst | src;
+                changed |= merged != *dst;
+                *dst = merged;
+            }
+            if changed {
+                self.alloc_dirty[page / 8] |= 1u8 << (page % 8);
+                self.any_alloc_dirty = true;
+                let off = chunk_alloc_bitmap_begin(
+                    self.chunk_meta_at(chunk),
+                    self.chunk_blocks,
+                    self.block_size,
+                ) + (byte_start - base) as u64;
+                let bytes = self.alloc[byte_start..byte_end].to_vec();
+                self.mirror_bytes(off, &bytes)?;
+            }
+        }
+        page_bit_set(&mut self.alloc_resident, page);
+        self.advance_alloc_loaded()?;
         Ok(())
     }
 
@@ -2240,6 +2621,47 @@ impl Image {
         }
     }
 
+    #[inline]
+    fn shared_reader(&self) -> Option<SharedReader> {
+        SharedReader::from_image(self)
+    }
+
+    /// Non-blocking cache lookup safe while holding `ImageEntry::inner`.
+    /// Never takes `shared_meta_fill_lock` or performs shared I/O.
+    #[inline]
+    fn try_cached_shared_meta_u32(&self, chunk: usize, local: u32, kind: u8) -> Option<u32> {
+        let volume = self.shared.as_deref()?;
+        if local >= self.chunk_blocks {
+            return None;
+        }
+        if self.shared_mount_gen.load(Ordering::Acquire) != volume.mount_generation() {
+            return None;
+        }
+        let entries_per_page = (self.block_size as usize) / 4;
+        let key = SharedMetaKey {
+            vol_id: self.vol_id,
+            kind,
+            chunk: chunk as u32,
+            page: ((local as usize) / entries_per_page) as u32,
+        };
+        self.shared_meta_cache
+            .get_word(key, (local as usize) % entries_per_page)
+    }
+
+    fn classify_shared_map_entry(&self, sent: u32) -> Result<PageReadSource> {
+        if !cubestor_is_block(sent) {
+            return Ok(PageReadSource::SharedZero);
+        }
+        let sblk = cubestor_block(sent);
+        if sblk == 0 || sblk > self.shared_block_count {
+            return Err(Error::eio(format!(
+                "{}: shared map entry {sblk} is out of range",
+                self.name
+            )));
+        }
+        Ok(PageReadSource::Shared(sblk))
+    }
+
     fn shared_meta_get_u32(&self, chunk: usize, local: u32, kind: u8) -> io::Result<u32> {
         let Some(volume) = self.shared.as_deref() else {
             return Ok(CUBESTOR_ABSENT);
@@ -2341,6 +2763,7 @@ impl Image {
             .map_err(|e| Error::from_io(&format!("read shared map {}", self.name), e))
     }
 
+    #[cfg(test)]
     fn shared_crc_get(&self, page: u64) -> Result<u32> {
         let (chunk, local) = self.split_page(page)?;
         self.shared_meta_get_u32(chunk, local, META_KIND_SHARED_CRC)
@@ -2372,14 +2795,16 @@ impl Image {
         page_bit_clear(&mut self.alloc_page_full, page);
     }
 
-    fn find_free(&mut self, chunk: usize) -> Result<Option<u32>> {
+    /// Like `find_free`, but returns `NeedSharedAlloc` instead of performing
+    /// shared I/O while `ImageEntry::inner` is write-locked.
+    fn try_find_free_loaded(&mut self, chunk: usize) -> Result<AllocClaim> {
         let n = self.block_count;
         if n == 0 {
-            return Ok(None);
+            return Ok(AllocClaim::Exhausted);
         }
         let bits_per_page = self.block_size.saturating_mul(8);
         if bits_per_page == 0 {
-            return Ok(None);
+            return Ok(AllocClaim::Exhausted);
         }
         let mut checked = 0u64;
         let mut at_page_start = self.alloc_cursor[chunk] % n % bits_per_page == 0;
@@ -2387,18 +2812,19 @@ impl Image {
             let bit = self.alloc_cursor[chunk] % n;
             let local_page = (u64::from(bit) / u64::from(bits_per_page)) as usize;
             let page = chunk * self.alloc_pages + local_page;
-            // `page` indexes the cross-chunk resident/full bitmap. The free-bit
-            // scan itself stays inside this chunk's allocation bitmap.
             let page_first = (local_page as u32).saturating_mul(bits_per_page);
             let page_end = page_first.saturating_add(bits_per_page).min(n);
             if page_end <= bit {
-                return Ok(None);
+                return Ok(AllocClaim::Exhausted);
             }
             if page_bit_test(&self.alloc_page_full, page) {
                 checked = checked.saturating_add(u64::from(page_end - bit));
                 self.alloc_cursor[chunk] = page_end % n;
                 at_page_start = true;
                 continue;
+            }
+            if let Some((need_c, need_lp)) = self.next_unloaded_shared_alloc_page(chunk, bit + 1) {
+                return Ok(AllocClaim::NeedSharedAlloc(need_c, need_lp));
             }
             self.ensure_alloc_blk(chunk, bit + 1)?;
             let start = if at_page_start { page_first } else { bit };
@@ -2409,7 +2835,7 @@ impl Image {
                 let blk = found_bit + 1;
                 self.mark_allocated(chunk, blk)?;
                 self.alloc_cursor[chunk] = blk % n;
-                return Ok(Some(blk));
+                return Ok(AllocClaim::Claimed(blk, true));
             }
             checked = checked.saturating_add(u64::from(page_end - start));
             if start == page_first {
@@ -2418,37 +2844,42 @@ impl Image {
             self.alloc_cursor[chunk] = page_end % n;
             at_page_start = true;
         }
-        Ok(None)
+        Ok(AllocClaim::Exhausted)
     }
 
-    fn block_for_unmapped(&mut self, page: u64) -> Result<(u32, bool)> {
-        self.try_block_for_unmapped(page)?
-            .ok_or_else(|| Error::new(libc::ENOSPC, format!("{}: no free block", self.name)))
-    }
-
-    /// None means this chunk ran out of block IDs, not filesystem space.
-    /// The boolean distinguishes fresh claims from reused shared block IDs.
-    fn try_block_for_unmapped(&mut self, page: u64) -> Result<Option<(u32, bool)>> {
+    /// Like `try_block_for_unmapped`, using a shared map entry pre-fetched
+    /// outside `ImageEntry::inner` and never calling `volume_read` under lock.
+    fn try_block_for_unmapped_loaded(
+        &mut self,
+        page: u64,
+        prefetched_shared_ent: Option<u32>,
+    ) -> Result<AllocClaim> {
         let (chunk, _) = self.split_page(page)?;
         let ent = self.local_map_get(page)?;
         if !self.block_remap && !self.full && self.has_shared() {
-            let sent = self.shared_map_get(page)?;
-            if cubestor_is_block(sent) {
-                let blk = cubestor_block(sent);
-                if blk == 0 || blk > self.block_count {
-                    return Err(Error::eio(format!(
-                        "{}: shared map entry {blk} is out of range",
-                        self.name
-                    )));
-                }
-                if ent == CUBESTOR_ABSENT {
-                    self.ensure_alloc_blk(chunk, blk)?;
-                    self.mark_allocated(chunk, blk)?;
-                    return Ok(Some((blk, false)));
+            if let Some(sent) = prefetched_shared_ent {
+                if cubestor_is_block(sent) {
+                    let blk = cubestor_block(sent);
+                    if blk == 0 || blk > self.block_count {
+                        return Err(Error::eio(format!(
+                            "{}: shared map entry {blk} is out of range",
+                            self.name
+                        )));
+                    }
+                    if ent == CUBESTOR_ABSENT {
+                        if let Some((need_c, need_lp)) =
+                            self.next_unloaded_shared_alloc_page(chunk, blk)
+                        {
+                            return Ok(AllocClaim::NeedSharedAlloc(need_c, need_lp));
+                        }
+                        self.ensure_alloc_blk(chunk, blk)?;
+                        self.mark_allocated(chunk, blk)?;
+                        return Ok(AllocClaim::Claimed(blk, false));
+                    }
                 }
             }
         }
-        Ok(self.find_free(chunk)?.map(|blk| (blk, true)))
+        self.try_find_free_loaded(chunk)
     }
 
     fn mirror_local_flags(&mut self) -> Result<()> {
@@ -2494,6 +2925,7 @@ impl Image {
         self.mirror_u64(CUBESTOR_OFF_FLAGS as u64, flags)
     }
 
+    #[cfg(test)]
     fn read_shared_page<P: Into<u64>>(
         &self,
         page: P,
@@ -2696,10 +3128,14 @@ impl Image {
     }
 
     #[inline]
-    fn resolve_read_source(&self, page: u64, follow_enabled: bool) -> Result<PageReadSource> {
+    fn resolve_read_source_cached(
+        &self,
+        page: u64,
+        follow_enabled: bool,
+    ) -> Result<Option<PageReadSource>> {
         let ent = self.local_map_get(page)?;
         if ent == CUBESTOR_ZERO {
-            return Ok(PageReadSource::Zero);
+            return Ok(Some(PageReadSource::Zero));
         }
         if cubestor_is_block(ent) {
             let blk = cubestor_block(ent);
@@ -2714,9 +3150,9 @@ impl Image {
                 && !self.delta_test(page)?
                 && self.base_alive.load(Ordering::Acquire)
             {
-                return Ok(PageReadSource::BaseOrLocal(blk));
+                return Ok(Some(PageReadSource::BaseOrLocal(blk)));
             }
-            return Ok(PageReadSource::Local(blk));
+            return Ok(Some(PageReadSource::Local(blk)));
         }
         if ent != CUBESTOR_ABSENT {
             return Err(Error::eio(format!(
@@ -2725,24 +3161,124 @@ impl Image {
             )));
         }
         if self.full || !self.has_shared() {
-            return Ok(PageReadSource::Zero);
+            return Ok(Some(PageReadSource::Zero));
         }
-        let sent = self.shared_map_get(page)?;
-        if !cubestor_is_block(sent) {
-            return Ok(PageReadSource::SharedZero);
-        }
-        let sblk = cubestor_block(sent);
-        if sblk == 0 || sblk > self.shared_block_count {
-            return Err(Error::eio(format!(
-                "{}: shared map entry {sblk} is out of range",
-                self.name
-            )));
-        }
-        Ok(PageReadSource::Shared(sblk))
+        let (chunk, local) = self.split_page(page)?;
+        let Some(sent) = self.try_cached_shared_meta_u32(chunk, local, META_KIND_SHARED_MAP) else {
+            return Ok(None);
+        };
+        Ok(Some(self.classify_shared_map_entry(sent)?))
     }
 }
 
+enum AllocClaim {
+    Claimed(u32, bool),
+    Exhausted,
+    NeedSharedAlloc(usize, usize),
+}
+
 impl ExportSession {
+    /// Resolve `page` without ever holding `ImageEntry::inner` across shared I/O.
+    /// Returns `(guard, source, lock_was_dropped)`.
+    fn resolve_read_source_unlocked<'a>(
+        &'a self,
+        mut img: RwLockReadGuard<'a, Image>,
+        page: u64,
+        follow_enabled: bool,
+    ) -> Result<(RwLockReadGuard<'a, Image>, PageReadSource, bool)> {
+        let mut dropped = false;
+        loop {
+            if let Some(src) = img.resolve_read_source_cached(page, follow_enabled)? {
+                return Ok((img, src, dropped));
+            }
+            let sr = img
+                .shared_reader()
+                .expect("shared reader required on cache miss");
+            drop(img);
+            let sent = sr.map_get(page)?;
+            img = read_unpoison(&self.img.inner);
+            img.check_reads_allowed()?;
+            dropped = true;
+            // Re-check local mapping after reacquiring the lock in case a
+            // concurrent writer published a local block while unlocked.
+            let ent = img.local_map_get(page)?;
+            if ent == CUBESTOR_ABSENT && !img.full && img.has_shared() {
+                return Ok((img, sr.classify_map_entry(sent)?, true));
+            }
+        }
+    }
+
+    /// Read one logical page without copying it into local cache, releasing
+    /// `ImageEntry::inner` before any shared map, data, or CRC I/O.
+    /// Returns `true` when the page came from a shared data block.
+    fn read_single_page(
+        &self,
+        page: u64,
+        buf: &mut [u8],
+        follow_enabled: bool,
+        policy: VerifyPolicy,
+    ) -> Result<bool> {
+        let img = read_unpoison(&self.img.inner);
+        img.check_reads_allowed()?;
+        let (img, src, _) = self.resolve_read_source_unlocked(img, page, follow_enabled)?;
+        let blk = img.block_size as usize;
+        match src {
+            PageReadSource::Zero => {
+                buf[..blk].fill(0);
+                img.verify_logical_page(page, &buf[..blk], policy)?;
+                Ok(false)
+            }
+            PageReadSource::Local(b) => {
+                img.charge_local_read(blk as u64)?;
+                pread_block(
+                    img.local_fd.as_raw_fd(),
+                    img.data_begin_for_page(page)?,
+                    b,
+                    img.block_size,
+                    &mut buf[..blk],
+                )
+                .map_err(|e| Error::from_io(&format!("pread {}", img.name), e))?;
+                img.verify_logical_page(page, &buf[..blk], policy)?;
+                Ok(false)
+            }
+            PageReadSource::BaseOrLocal(b) => {
+                if img.try_read_base(page, b, &mut buf[..blk], policy)? {
+                    img.verify_logical_page_from(page, &buf[..blk], policy, "parent")?;
+                } else {
+                    img.charge_local_read(blk as u64)?;
+                    pread_block(
+                        img.local_fd.as_raw_fd(),
+                        img.data_begin_for_page(page)?,
+                        b,
+                        img.block_size,
+                        &mut buf[..blk],
+                    )
+                    .map_err(|e| Error::from_io(&format!("pread {}", img.name), e))?;
+                    img.verify_logical_page(page, &buf[..blk], policy)?;
+                }
+                Ok(false)
+            }
+            PageReadSource::SharedZero => {
+                let sr = img.shared_reader();
+                drop(img);
+                buf[..blk].fill(0);
+                if let Some(sr) = sr {
+                    sr.verify_page_crc(page, &buf[..blk], policy)?;
+                }
+                Ok(false)
+            }
+            PageReadSource::Shared(sblk) => {
+                let sr = img
+                    .shared_reader()
+                    .expect("PageReadSource::Shared requires SharedReader");
+                drop(img);
+                sr.read_data(page, sblk, &mut buf[..blk])?;
+                sr.verify_page_crc(page, &buf[..blk], policy)?;
+                Ok(true)
+            }
+        }
+    }
+
     /// Reads an integral number of aligned pages starting at `start_page`, coalescing
     /// contiguous physical blocks per backing store into single `pread` syscalls.
     #[allow(clippy::too_many_arguments)]
@@ -2767,7 +3303,15 @@ impl ExportSession {
             let first_page = start_page + idx;
             let src = match pending.take() {
                 Some(s) => s,
-                None => img.resolve_read_source(first_page, follow_enabled)?,
+                None => {
+                    let (reacquired, s, dropped) =
+                        self.resolve_read_source_unlocked(img, first_page, follow_enabled)?;
+                    img = reacquired;
+                    if dropped {
+                        pending = None;
+                    }
+                    s
+                }
             };
             let mut run = 1u64;
             while idx + run < total_pages {
@@ -2776,7 +3320,13 @@ impl ExportSession {
                 {
                     break;
                 }
-                let next_src = img.resolve_read_source(first_page + run, follow_enabled)?;
+                let Some(next_src) =
+                    img.resolve_read_source_cached(first_page + run, follow_enabled)?
+                else {
+                    // Cache miss on the next page's shared map: finish the current
+                    // run first and resolve that page unlocked on the next iteration.
+                    break;
+                };
                 let contiguous = match (src, next_src) {
                     (PageReadSource::Zero, PageReadSource::Zero)
                     | (PageReadSource::SharedZero, PageReadSource::SharedZero) => true,
@@ -2799,7 +3349,63 @@ impl ExportSession {
             let bytes = run * u64::from(img.block_size);
             let mut from_parent = false;
             match src {
-                PageReadSource::Zero | PageReadSource::SharedZero => dst.fill(0),
+                PageReadSource::Zero => {
+                    dst.fill(0);
+                    for i in 0..run {
+                        let start = i as usize * blk;
+                        img.verify_logical_page(first_page + i, &dst[start..start + blk], policy)?;
+                    }
+                }
+                PageReadSource::SharedZero => {
+                    dst.fill(0);
+                    if img.data_verify && policy != VerifyPolicy::Off {
+                        let mut all_cached = true;
+                        for i in 0..run {
+                            let (c, l) = img.split_page(first_page + i)?;
+                            if let Some(expected) =
+                                img.try_cached_shared_meta_u32(c, l, META_KIND_SHARED_CRC)
+                            {
+                                let start = i as usize * blk;
+                                img.verify_crc_value(
+                                    first_page + i,
+                                    &dst[start..start + blk],
+                                    expected,
+                                    policy,
+                                    "shared",
+                                )?;
+                            } else {
+                                all_cached = false;
+                                break;
+                            }
+                        }
+                        if !all_cached {
+                            let sr = img
+                                .shared_reader()
+                                .expect("PageReadSource::SharedZero requires SharedReader");
+                            drop(img);
+                            *page_guards = PageGuards::None;
+                            for i in 0..run {
+                                let start = i as usize * blk;
+                                sr.verify_page_crc(
+                                    first_page + i,
+                                    &dst[start..start + blk],
+                                    policy,
+                                )?;
+                            }
+                            let next_off = (first_page + run) * blk as u64;
+                            if next_off < lock_end {
+                                *page_guards = self.lock_read_pages(
+                                    next_off,
+                                    (lock_end - next_off) as usize,
+                                    policy,
+                                );
+                            }
+                            img = read_unpoison(&self.img.inner);
+                            img.check_reads_allowed()?;
+                            pending = None;
+                        }
+                    }
+                }
                 PageReadSource::Local(start_blk) => {
                     img.charge_local_read(bytes)?;
                     pread_blocks(
@@ -2811,6 +3417,10 @@ impl ExportSession {
                         dst,
                     )
                     .map_err(|e| Error::from_io(&format!("pread {}", img.name), e))?;
+                    for i in 0..run {
+                        let start = i as usize * blk;
+                        img.verify_logical_page(first_page + i, &dst[start..start + blk], policy)?;
+                    }
                 }
                 PageReadSource::BaseOrLocal(start_blk) => {
                     if img.try_read_base_run(first_page, start_blk, run as u32, dst, policy)? {
@@ -2827,22 +3437,37 @@ impl ExportSession {
                         )
                         .map_err(|e| Error::from_io(&format!("pread {}", img.name), e))?;
                     }
+                    for i in 0..run {
+                        let start = i as usize * blk;
+                        if from_parent {
+                            img.verify_logical_page_from(
+                                first_page + i,
+                                &dst[start..start + blk],
+                                policy,
+                                "parent",
+                            )?;
+                        } else {
+                            img.verify_logical_page(
+                                first_page + i,
+                                &dst[start..start + blk],
+                                policy,
+                            )?;
+                        }
+                    }
                 }
                 PageReadSource::Shared(start_blk) => {
-                    let off = img.data_begin_for_page(first_page)?
-                        + (u64::from(start_blk) - 1) * u64::from(img.block_size);
-                    let volume = img
-                        .shared
-                        .as_ref()
-                        .expect("PageReadSource::Shared requires a shared volume");
-                    // Pin the read-only baseline while throttling and reading without the locks.
-                    let volume = Arc::clone(volume);
+                    let sr = img
+                        .shared_reader()
+                        .expect("PageReadSource::Shared requires SharedReader");
+                    // Release both locks across shared throttling, data read,
+                    // and shared CRC fetch/verification.
                     drop(img);
                     *page_guards = PageGuards::None;
-                    self.img.storage.shared.read.charge_request(1, bytes)?;
-                    volume_read(volume.as_ref(), off, dst).map_err(|e| {
-                        Error::from_io(&format!("pread shared {}", self.img.name), e)
-                    })?;
+                    sr.read_data(first_page, start_blk, dst)?;
+                    for i in 0..run {
+                        let start = i as usize * blk;
+                        sr.verify_page_crc(first_page + i, &dst[start..start + blk], policy)?;
+                    }
                     let next_off = (first_page + run) * blk as u64;
                     if next_off < lock_end {
                         *page_guards =
@@ -2850,7 +3475,6 @@ impl ExportSession {
                     }
                     img = read_unpoison(&self.img.inner);
                     img.check_reads_allowed()?;
-                    img.sync_shared_mount_gen(volume.as_ref());
                     // A concurrent local write may have changed the next run's mapping.
                     pending = None;
                     if let Some(pages) = shared_pages.as_deref_mut() {
@@ -2860,92 +3484,158 @@ impl ExportSession {
                     }
                 }
             }
-            for i in 0..run {
-                let start = i as usize * blk;
-                let page_data = &dst[start..start + blk];
-                match src {
-                    PageReadSource::Shared(_) | PageReadSource::SharedZero => {
-                        img.verify_shared_page(first_page + i, page_data, policy)?
-                    }
-                    PageReadSource::BaseOrLocal(_) if from_parent => {
-                        img.verify_logical_page_from(first_page + i, page_data, policy, "parent")?
-                    }
-                    PageReadSource::Zero
-                    | PageReadSource::Local(_)
-                    | PageReadSource::BaseOrLocal(_) => {
-                        img.verify_logical_page(first_page + i, page_data, policy)?
-                    }
-                }
-            }
             idx += run;
         }
         Ok(img)
     }
-}
 
-impl Image {
-    /// Read one logical page without copying it into the local cache.
-    /// Callers must have already checked `check_reads_allowed()` under the
-    /// current `inner` lock.
-    #[inline]
-    fn read_page(
-        &self,
-        page: u64,
-        buf: &mut [u8],
-        follow_enabled: bool,
-        policy: VerifyPolicy,
-    ) -> Result<()> {
-        let ent = self.local_map_get(page)?;
-        if ent == CUBESTOR_ZERO {
-            buf[..self.block_size as usize].fill(0);
-            return self.verify_logical_page(page, &buf[..self.block_size as usize], policy);
-        }
-        if cubestor_is_block(ent) {
-            let blk = cubestor_block(ent);
-            if blk == 0 || blk > self.block_count {
-                return Err(Error::eio(format!(
-                    "{}: map entry {blk} is out of range",
-                    self.name
-                )));
-            }
-            if follow_enabled
-                && self.follow
-                && !self.delta_test(page)?
-                && self.try_read_base(page, blk, buf, policy)?
-            {
-                return self.verify_logical_page_from(page, buf, policy, "parent");
-            }
-            self.charge_local_read(buf.len() as u64)?;
-            pread_block(
-                self.local_fd.as_raw_fd(),
-                self.data_begin_for_page(page)?,
-                blk,
-                self.block_size,
-                buf,
-            )
-            .map_err(|e| Error::from_io(&format!("pread {}", self.name), e))?;
-            return self.verify_logical_page(page, buf, policy);
-        }
-        if ent != CUBESTOR_ABSENT {
-            return Err(Error::eio(format!(
-                "{}: invalid map entry {ent}",
-                self.name
-            )));
-        }
-        if self.full || !self.has_shared() {
-            buf[..self.block_size as usize].fill(0);
-            return self.verify_logical_page(page, &buf[..self.block_size as usize], policy);
-        }
-        // A block device read does not allocate or copy up. The shared layer is
-        // authoritative until a write publishes a local block.
-        let is_data = self.read_shared_page(page, buf, policy)?;
-        if !is_data {
-            buf[..self.block_size as usize].fill(0);
-            self.verify_shared_page(page, &buf[..self.block_size as usize], policy)?;
+    fn preload_shared_alloc_page(&self, chunk: usize, local_page: usize) -> Result<()> {
+        let sr = {
+            let img = read_unpoison(&self.img.inner);
+            img.shared_reader()
+        };
+        let Some(sr) = sr else {
+            return Ok(());
+        };
+        let shared_bytes = sr.read_alloc_page(chunk, local_page)?;
+        let mut img = write_unpoison(&self.img.inner);
+        if !img.block_remap && img.has_shared() {
+            img.apply_loaded_shared_alloc_page(chunk, local_page, &shared_bytes)?;
         }
         Ok(())
     }
 
+    fn preload_shared_alloc_up_to(&self, chunk: usize, blk: u32) -> Result<()> {
+        if blk == 0 {
+            return Ok(());
+        }
+        loop {
+            let next = {
+                let img = read_unpoison(&self.img.inner);
+                img.next_unloaded_shared_alloc_page(chunk, blk)
+            };
+            let Some((c, lp)) = next else {
+                return Ok(());
+            };
+            self.preload_shared_alloc_page(c, lp)?;
+        }
+    }
+
+    /// Pre-fetch shared map words (and corresponding shared allocation bitmap
+    /// pages) for `CUBESTOR_ABSENT` pages in a non-remap overlay batch without
+    /// holding `ImageEntry::inner` across shared I/O.
+    fn fetch_shared_maps_for_batch(
+        &self,
+        start_page: u64,
+        count: usize,
+    ) -> Result<[Option<u32>; MAX_BATCH_PAGES]> {
+        let mut maps = [None; MAX_BATCH_PAGES];
+        let mut missing = [false; MAX_BATCH_PAGES];
+        let mut any_missing = false;
+        let mut reuse_blks: Vec<(usize, u32)> = Vec::new();
+        let (sr, shared_block_count) = {
+            let img = read_unpoison(&self.img.inner);
+            if img.block_remap || img.full || !img.has_shared() {
+                return Ok(maps);
+            }
+            for i in 0..count {
+                let page = start_page + i as u64;
+                if img.local_map_get(page)? != CUBESTOR_ABSENT {
+                    continue;
+                }
+                let (chunk, local) = img.split_page(page)?;
+                if let Some(sent) =
+                    img.try_cached_shared_meta_u32(chunk, local, META_KIND_SHARED_MAP)
+                {
+                    maps[i] = Some(sent);
+                    if cubestor_is_block(sent) {
+                        reuse_blks.push((chunk, cubestor_block(sent)));
+                    }
+                } else {
+                    missing[i] = true;
+                    any_missing = true;
+                }
+            }
+            (
+                if any_missing {
+                    img.shared_reader()
+                } else {
+                    None
+                },
+                img.shared_block_count,
+            )
+        };
+        if let Some(sr) = sr {
+            for i in 0..count {
+                if !missing[i] {
+                    continue;
+                }
+                let page = start_page + i as u64;
+                let (chunk, _) = sr.split_page(page)?;
+                let sent = sr.map_get(page)?;
+                maps[i] = Some(sent);
+                if cubestor_is_block(sent) {
+                    reuse_blks.push((chunk, cubestor_block(sent)));
+                }
+            }
+        }
+        for (chunk, blk) in reuse_blks {
+            if blk > 0 && blk <= shared_block_count {
+                self.preload_shared_alloc_up_to(chunk, blk)?;
+            }
+        }
+        Ok(maps)
+    }
+
+    fn page_kind_unlocked<'a>(
+        &'a self,
+        mut img: RwLockReadGuard<'a, Image>,
+        page: u64,
+    ) -> Result<(RwLockReadGuard<'a, Image>, u32)> {
+        loop {
+            let ent = img.local_map_get(page)?;
+            if ent == CUBESTOR_ZERO {
+                return Ok((img, EXTENT_HOLE | EXTENT_ZERO));
+            }
+            if cubestor_is_block(ent) {
+                return Ok((img, 0));
+            }
+            if ent != CUBESTOR_ABSENT {
+                return Err(Error::eio(format!("{}: invalid map entry {ent}", img.name)));
+            }
+            if img.full || !img.has_shared() {
+                return Ok((img, EXTENT_HOLE | EXTENT_ZERO));
+            }
+            let (chunk, local) = img.split_page(page)?;
+            if let Some(sent) = img.try_cached_shared_meta_u32(chunk, local, META_KIND_SHARED_MAP) {
+                let kind = if sent != CUBESTOR_ABSENT && sent != CUBESTOR_ZERO {
+                    0
+                } else {
+                    EXTENT_HOLE | EXTENT_ZERO
+                };
+                return Ok((img, kind));
+            }
+            let Some(sr) = img.shared_reader() else {
+                return Ok((img, EXTENT_HOLE | EXTENT_ZERO));
+            };
+            drop(img);
+            let sent = sr.map_get(page)?;
+            img = read_unpoison(&self.img.inner);
+            img.check_reads_allowed()?;
+            let recheck = img.local_map_get(page)?;
+            if recheck == CUBESTOR_ABSENT && !img.full && img.has_shared() {
+                let kind = if sent != CUBESTOR_ABSENT && sent != CUBESTOR_ZERO {
+                    0
+                } else {
+                    EXTENT_HOLE | EXTENT_ZERO
+                };
+                return Ok((img, kind));
+            }
+        }
+    }
+}
+
+impl Image {
     /// `true` when this read may copy a shared page into the local file.
     fn shared_cache_active(&self) -> bool {
         self.writable && !self.is_fenced() && self.cache_shared && !self.full && self.has_shared()
@@ -3655,7 +4345,7 @@ impl CubestorState {
             crc_dirty: Vec::new(),
             crc_pages: 0,
             any_crc_dirty: false,
-            fence_flags: AtomicU8::new(0),
+            fence_flags: Arc::new(AtomicU8::new(0)),
             data_dirty,
             dev_written: false,
             full: (linfo.global_flags & CUBESTOR_G_F_FULL) != 0,
@@ -3670,8 +4360,8 @@ impl CubestorState {
             base_alive: AtomicBool::new(false),
             base_reads: AtomicU32::new(0),
             shared_meta_cache: Arc::clone(&self.shared_meta_cache),
-            shared_meta_fill_lock: Mutex::new(()),
-            shared_mount_gen: AtomicU64::new(0),
+            shared_meta_fill_lock: Arc::new(Mutex::new(())),
+            shared_mount_gen: Arc::new(AtomicU64::new(0)),
             shared_block_count: 0,
             shared_data_begin: 0,
             shared_name: [0u8; CUBESTOR_UUID_SIZE],
@@ -3835,7 +4525,7 @@ impl CubestorState {
             crc_dirty: Vec::new(),
             crc_pages: 0,
             any_crc_dirty: false,
-            fence_flags: AtomicU8::new(0),
+            fence_flags: Arc::new(AtomicU8::new(0)),
             data_dirty,
             dev_written: false,
             full: (linfo.global_flags & CUBESTOR_G_F_FULL) != 0,
@@ -3850,8 +4540,8 @@ impl CubestorState {
             base_alive: AtomicBool::new(false),
             base_reads: AtomicU32::new(0),
             shared_meta_cache: Arc::clone(&self.shared_meta_cache),
-            shared_meta_fill_lock: Mutex::new(()),
-            shared_mount_gen: AtomicU64::new(shared_mount_gen),
+            shared_meta_fill_lock: Arc::new(Mutex::new(())),
+            shared_mount_gen: Arc::new(AtomicU64::new(shared_mount_gen)),
             shared_block_count: sblocks,
             shared_data_begin: sinfo.data_begin,
             shared_name: sinfo.name,
@@ -4486,16 +5176,19 @@ impl ExportSession {
             // both before I/O and reacquire in the same order, and the read
             // guards drop before `cache_shared_pages` acquires write stripes.
             let mut page_read_guards = self.lock_read_pages(read_offset, read_len, verify_policy);
-            let mut img = read_unpoison(&self.img.inner);
-            img.check_reads_allowed()?;
-            img.check_range(offset, count_u32)?;
-            let blk = img.block_size as usize;
-            let chunk_blocks = img.chunk_blocks.max(1);
-            let cache = self.writable
-                && img.shared_cache_active()
-                && !self.cache_fill_paused()
-                && (self.state.cache_shared_max_io_bytes == 0
-                    || (buf.len() as u64) <= self.state.cache_shared_max_io_bytes);
+            let (blk, chunk_blocks, cache) = {
+                let img = read_unpoison(&self.img.inner);
+                img.check_reads_allowed()?;
+                img.check_range(offset, count_u32)?;
+                let blk = img.block_size as usize;
+                let chunk_blocks = img.chunk_blocks.max(1);
+                let cache = self.writable
+                    && img.shared_cache_active()
+                    && !self.cache_fill_paused()
+                    && (self.state.cache_shared_max_io_bytes == 0
+                        || (buf.len() as u64) <= self.state.cache_shared_max_io_bytes);
+                (blk, chunk_blocks, cache)
+            };
             let mut pagebuf: Option<Vec<u8>> = None;
             let mut pos = 0usize;
             let mut rem = buf.len();
@@ -4505,14 +5198,10 @@ impl ExportSession {
                 let n = (blk - head_off).min(rem);
                 let page = offset / (blk as u64);
                 let scratch = pagebuf.get_or_insert_with(|| vec![0u8; blk]);
-                let from_shared = cache
-                    && matches!(
-                        img.resolve_read_source(page, follow_enabled)?,
-                        PageReadSource::Shared(_)
-                    );
-                img.read_page(page, scratch, follow_enabled, verify_policy)?;
+                let from_shared =
+                    self.read_single_page(page, scratch, follow_enabled, verify_policy)?;
                 buf[pos..pos + n].copy_from_slice(&scratch[head_off..head_off + n]);
-                if from_shared {
+                if cache && from_shared {
                     edge_pages.push((page, scratch.clone()));
                 }
                 pos += n;
@@ -4524,7 +5213,9 @@ impl ExportSession {
             if full_bytes > 0 {
                 let start_page = offset / (blk as u64);
                 aligned_at = Some((pos, start_page));
-                img = self.read_aligned_pages(
+                let img = read_unpoison(&self.img.inner);
+                img.check_reads_allowed()?;
+                let _img = self.read_aligned_pages(
                     img,
                     &mut page_read_guards,
                     read_offset + read_len as u64,
@@ -4541,14 +5232,10 @@ impl ExportSession {
             if rem > 0 {
                 let page = offset / (blk as u64);
                 let scratch = pagebuf.get_or_insert_with(|| vec![0u8; blk]);
-                let from_shared = cache
-                    && matches!(
-                        img.resolve_read_source(page, follow_enabled)?,
-                        PageReadSource::Shared(_)
-                    );
-                img.read_page(page, scratch, follow_enabled, verify_policy)?;
+                let from_shared =
+                    self.read_single_page(page, scratch, follow_enabled, verify_policy)?;
                 buf[pos..pos + rem].copy_from_slice(&scratch[..rem]);
-                if from_shared {
+                if cache && from_shared {
                     edge_pages.push((page, scratch.clone()));
                 }
             }
@@ -4615,88 +5302,118 @@ impl ExportSession {
         blk: usize,
     ) -> Result<()> {
         let _guards = lock_page_range(&self.img.page_locks, first_page, count, write_unpoison);
-        let mut claims = [(0u32, false); MAX_BATCH_PAGES];
-        let mut present = [false; MAX_BATCH_PAGES];
-        let mut any_claimed = false;
-        let (meta_fd, data_fd, data_begin, prealloc_ranges, prealloc_epoch) = {
-            let mut img = write_unpoison(&self.img.inner);
-            // Space may have fallen below low during the shared read or an
-            // earlier batch. Never abandon a batch after claiming blocks.
-            if !img.shared_cache_active() || self.cache_fill_paused() {
-                return Ok(());
-            }
-            let (chunk, _) = img.split_page(first_page)?;
-            let meta_fd = img.local_fd.as_raw_fd();
-            let data_fd = img.data_write_fd();
-            let data_begin = img.data_begin_for_page(first_page)?;
-            let prealloc_window = self.prealloc_window_bytes();
-            let prealloc_epoch = img.prealloc_epoch.load(Ordering::Acquire);
-            let mut prealloc_ranges: Vec<PlannedPrealloc> = Vec::new();
-            img.begin_alloc_mirror_batch();
-            let mut claimed_upto = 0usize;
-            let mut claim_err: Option<Error> = None;
-            for i in 0..count {
-                let page = first_page + i as u64;
-                match img.local_map_get(page) {
-                    Ok(ent) if ent != CUBESTOR_ABSENT => {
-                        claimed_upto = i + 1;
-                        continue;
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        claim_err = Some(err);
-                        break;
-                    }
+        let shared_maps = match self.fetch_shared_maps_for_batch(first_page, count) {
+            Ok(maps) => maps,
+            Err(err) => return self.cache_fill_aborted(err),
+        };
+        let mut claims;
+        let mut present;
+        let mut any_claimed;
+        let (meta_fd, data_fd, data_begin, prealloc_ranges, prealloc_epoch) = loop {
+            claims = [(0u32, false); MAX_BATCH_PAGES];
+            present = [false; MAX_BATCH_PAGES];
+            any_claimed = false;
+            let mut need_alloc: Option<(usize, usize)> = None;
+            let attempt = {
+                let mut img = write_unpoison(&self.img.inner);
+                // Space may have fallen below low during the shared read or an
+                // earlier batch. Never abandon a batch after claiming blocks.
+                if !img.shared_cache_active() || self.cache_fill_paused() {
+                    return Ok(());
                 }
-                match img.try_block_for_unmapped(page) {
-                    Ok(Some(claimed)) => {
-                        claims[i] = claimed;
-                        present[i] = true;
-                        any_claimed = true;
-                        claimed_upto = i + 1;
-                    }
-                    Ok(None) => break,
-                    Err(err) => {
-                        claim_err = Some(err);
-                        break;
-                    }
-                }
-            }
-            if let Err(err) = img.finish_alloc_mirror_batch() {
-                if claim_err.is_none() {
-                    claim_err = Some(err);
-                }
-            }
-            if claimed_upto < count || claim_err.is_some() {
-                for k in 0..claimed_upto {
-                    if present[k] {
-                        img.release_claim(first_page + k as u64, claims[k].0, claims[k].1);
-                    }
-                }
-                // A short batch without an I/O error is volume-local exhaustion.
-                return match claim_err {
-                    Some(err) => self.cache_fill_aborted(err),
-                    None => Ok(()),
-                };
-            }
-            if prealloc_window > 0 && any_claimed {
+                let (chunk, _) = img.split_page(first_page)?;
+                let meta_fd = img.local_fd.as_raw_fd();
+                let data_fd = img.data_write_fd();
+                let data_begin = img.data_begin_for_page(first_page)?;
+                let prealloc_window = self.prealloc_window_bytes();
+                let prealloc_epoch = img.prealloc_epoch.load(Ordering::Acquire);
+                let mut prealloc_ranges: Vec<PlannedPrealloc> = Vec::new();
+                img.begin_alloc_mirror_batch();
+                let mut claimed_upto = 0usize;
+                let mut claim_err: Option<Error> = None;
                 for i in 0..count {
-                    if present[i] && claims[i].1 {
-                        if let Some(range) =
-                            img.plan_prealloc_for_alloc(chunk, claims[i].0, prealloc_window)
-                        {
-                            push_prealloc_range(&mut prealloc_ranges, range);
+                    let page = first_page + i as u64;
+                    match img.local_map_get(page) {
+                        Ok(ent) if ent != CUBESTOR_ABSENT => {
+                            claimed_upto = i + 1;
+                            continue;
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            claim_err = Some(err);
+                            break;
+                        }
+                    }
+                    match img.try_block_for_unmapped_loaded(page, shared_maps[i]) {
+                        Ok(AllocClaim::Claimed(b, fresh)) => {
+                            claims[i] = (b, fresh);
+                            present[i] = true;
+                            any_claimed = true;
+                            claimed_upto = i + 1;
+                        }
+                        Ok(AllocClaim::Exhausted) => break,
+                        Ok(AllocClaim::NeedSharedAlloc(c, lp)) => {
+                            need_alloc = Some((c, lp));
+                            break;
+                        }
+                        Err(err) => {
+                            claim_err = Some(err);
+                            break;
                         }
                     }
                 }
+                if let Err(err) = img.finish_alloc_mirror_batch() {
+                    if claim_err.is_none() && need_alloc.is_none() {
+                        claim_err = Some(err);
+                    }
+                }
+                if need_alloc.is_some() {
+                    for k in 0..claimed_upto {
+                        if present[k] {
+                            img.release_claim(first_page + k as u64, claims[k].0, claims[k].1);
+                        }
+                    }
+                    None
+                } else if claimed_upto < count || claim_err.is_some() {
+                    for k in 0..claimed_upto {
+                        if present[k] {
+                            img.release_claim(first_page + k as u64, claims[k].0, claims[k].1);
+                        }
+                    }
+                    // A short batch without an I/O error is volume-local exhaustion.
+                    return match claim_err {
+                        Some(err) => self.cache_fill_aborted(err),
+                        None => Ok(()),
+                    };
+                } else {
+                    if prealloc_window > 0 && any_claimed {
+                        for i in 0..count {
+                            if present[i] && claims[i].1 {
+                                if let Some(range) =
+                                    img.plan_prealloc_for_alloc(chunk, claims[i].0, prealloc_window)
+                                {
+                                    push_prealloc_range(&mut prealloc_ranges, range);
+                                }
+                            }
+                        }
+                    }
+                    Some((
+                        meta_fd,
+                        data_fd,
+                        data_begin,
+                        prealloc_ranges,
+                        prealloc_epoch,
+                    ))
+                }
+            };
+            if let Some(done) = attempt {
+                break done;
             }
-            (
-                meta_fd,
-                data_fd,
-                data_begin,
-                prealloc_ranges,
-                prealloc_epoch,
-            )
+            if let Some((c, lp)) = need_alloc {
+                if let Err(err) = self.preload_shared_alloc_page(c, lp) {
+                    return self.cache_fill_aborted(err);
+                }
+            }
         };
         if !any_claimed {
             return Ok(());
@@ -4814,13 +5531,13 @@ impl ExportSession {
             if img.device_writes_closed() {
                 return Err(img.device_write_error());
             }
-            img.read_page(
-                page,
-                scratch,
-                self.state.follow_enabled,
-                self.io_verify_policy(),
-            )?;
         }
+        self.read_single_page(
+            page,
+            scratch,
+            self.state.follow_enabled,
+            self.io_verify_policy(),
+        )?;
         mutate(scratch);
         self.write_locked_batch(page, scratch, 1, scratch.len())
     }
@@ -4973,106 +5690,136 @@ impl ExportSession {
 
         // A reused shared block ID is not a fresh allocation, but still needs
         // a new local map entry. Track publication separately from ownership.
-        let mut claims = [(0u32, false); MAX_BATCH_PAGES];
-        let mut pending = [0u32; MAX_BATCH_PAGES];
-        let (meta_fd, data_fd, data_begin, prealloc_ranges, prealloc_epoch) = {
-            let mut img = write_unpoison(&self.img.inner);
-            if img.device_writes_closed() {
-                return Err(img.device_write_error());
-            }
-            let (chunk, _) = img.split_page(start_page)?;
-            let meta_fd = img.local_fd.as_raw_fd();
-            let data_fd = img.data_write_fd();
-            let data_begin = img.data_begin_for_page(start_page)?;
-            let prealloc_window = self.prealloc_window_bytes();
-            let prealloc_epoch = img.prealloc_epoch.load(Ordering::Acquire);
-            let mut prealloc_ranges: Vec<PlannedPrealloc> = Vec::new();
-            img.begin_alloc_mirror_batch();
-            let mut claimed_upto = 0usize;
-            let mut claim_err: Option<Error> = None;
-            for i in 0..count {
-                let page = start_page + i as u64;
-                let ent = match img.local_map_get(page) {
-                    Ok(ent) => ent,
-                    Err(err) => {
-                        claim_err = Some(err);
-                        break;
-                    }
-                };
-                if img.can_overwrite_mapped(ent) {
-                    let b = cubestor_block(ent);
-                    if b == 0 || b > img.block_count {
-                        claim_err = Some(Error::eio(format!(
-                            "{}: map entry {b} is out of range",
-                            img.name
-                        )));
-                        break;
-                    }
-                    blks[i] = ent;
-                    claims[i] = (b, false);
-                } else {
-                    match img.block_for_unmapped(page) {
-                        Ok(claimed) => {
-                            claims[i] = claimed;
-                            pending[i] = claimed.0;
-                        }
+        let shared_maps = self.fetch_shared_maps_for_batch(start_page, count)?;
+        let mut claims;
+        let mut pending;
+        let (meta_fd, data_fd, data_begin, prealloc_ranges, prealloc_epoch) = loop {
+            claims = [(0u32, false); MAX_BATCH_PAGES];
+            pending = [0u32; MAX_BATCH_PAGES];
+            let mut need_alloc: Option<(usize, usize)> = None;
+            let attempt = {
+                let mut img = write_unpoison(&self.img.inner);
+                if img.device_writes_closed() {
+                    return Err(img.device_write_error());
+                }
+                let (chunk, _) = img.split_page(start_page)?;
+                let meta_fd = img.local_fd.as_raw_fd();
+                let data_fd = img.data_write_fd();
+                let data_begin = img.data_begin_for_page(start_page)?;
+                let prealloc_window = self.prealloc_window_bytes();
+                let prealloc_epoch = img.prealloc_epoch.load(Ordering::Acquire);
+                let mut prealloc_ranges: Vec<PlannedPrealloc> = Vec::new();
+                img.begin_alloc_mirror_batch();
+                let mut claimed_upto = 0usize;
+                let mut claim_err: Option<Error> = None;
+                for i in 0..count {
+                    let page = start_page + i as u64;
+                    let ent = match img.local_map_get(page) {
+                        Ok(ent) => ent,
                         Err(err) => {
                             claim_err = Some(err);
                             break;
                         }
-                    }
-                }
-                claimed_upto = i + 1;
-            }
-            if let Err(err) = img.finish_alloc_mirror_batch() {
-                if claim_err.is_none() {
-                    claim_err = Some(err);
-                }
-            }
-            // Keep delta and FROM_SHARED updates batched on cloned/cached
-            // ranges. No overwrite is promoted if the allocation phase fails.
-            let mut i = 0;
-            while claim_err.is_none() && i < count {
-                if pending[i] != 0 {
-                    blks[i] = pending[i];
-                    i += 1;
-                    continue;
-                }
-                let start = i;
-                while i < count && pending[i] == 0 {
-                    i += 1;
-                }
-                claim_err = img
-                    .prepare_overwrite_run(start_page + start as u64, &mut blks[start..i])
-                    .err();
-            }
-            if let Some(err) = claim_err {
-                for (k, &(blk_no, is_new)) in claims.iter().enumerate().take(claimed_upto) {
-                    img.release_claim(start_page + k as u64, blk_no, is_new);
-                }
-                return Err(err);
-            }
-            // Plan preallocation windows only after all claims succeed so a
-            // partial-batch error rollback never leaves prealloc state ahead
-            // of on-disk allocations.
-            if prealloc_window > 0 {
-                for &(blk_no, is_new) in &claims[..count] {
-                    if is_new {
-                        if let Some(range) =
-                            img.plan_prealloc_for_alloc(chunk, blk_no, prealloc_window)
-                        {
-                            push_prealloc_range(&mut prealloc_ranges, range);
+                    };
+                    if img.can_overwrite_mapped(ent) {
+                        let b = cubestor_block(ent);
+                        if b == 0 || b > img.block_count {
+                            claim_err = Some(Error::eio(format!(
+                                "{}: map entry {b} is out of range",
+                                img.name
+                            )));
+                            break;
+                        }
+                        blks[i] = ent;
+                        claims[i] = (b, false);
+                    } else {
+                        match img.try_block_for_unmapped_loaded(page, shared_maps[i]) {
+                            Ok(AllocClaim::Claimed(b, fresh)) => {
+                                claims[i] = (b, fresh);
+                                pending[i] = b;
+                            }
+                            Ok(AllocClaim::Exhausted) => {
+                                claim_err = Some(Error::new(
+                                    libc::ENOSPC,
+                                    format!("{}: no free block", img.name),
+                                ));
+                                break;
+                            }
+                            Ok(AllocClaim::NeedSharedAlloc(c, lp)) => {
+                                need_alloc = Some((c, lp));
+                                break;
+                            }
+                            Err(err) => {
+                                claim_err = Some(err);
+                                break;
+                            }
                         }
                     }
+                    claimed_upto = i + 1;
                 }
+                if let Err(err) = img.finish_alloc_mirror_batch() {
+                    if claim_err.is_none() && need_alloc.is_none() {
+                        claim_err = Some(err);
+                    }
+                }
+                if need_alloc.is_some() {
+                    for (k, &(blk_no, is_new)) in claims.iter().enumerate().take(claimed_upto) {
+                        img.release_claim(start_page + k as u64, blk_no, is_new);
+                    }
+                    None
+                } else {
+                    // Keep delta and FROM_SHARED updates batched on cloned/cached
+                    // ranges. No overwrite is promoted if the allocation phase fails.
+                    let mut i = 0;
+                    while claim_err.is_none() && i < count {
+                        if pending[i] != 0 {
+                            blks[i] = pending[i];
+                            i += 1;
+                            continue;
+                        }
+                        let start = i;
+                        while i < count && pending[i] == 0 {
+                            i += 1;
+                        }
+                        claim_err = img
+                            .prepare_overwrite_run(start_page + start as u64, &mut blks[start..i])
+                            .err();
+                    }
+                    if let Some(err) = claim_err {
+                        for (k, &(blk_no, is_new)) in claims.iter().enumerate().take(claimed_upto) {
+                            img.release_claim(start_page + k as u64, blk_no, is_new);
+                        }
+                        return Err(err);
+                    }
+                    // Plan preallocation windows only after all claims succeed so a
+                    // partial-batch error rollback never leaves prealloc state ahead
+                    // of on-disk allocations.
+                    if prealloc_window > 0 {
+                        for &(blk_no, is_new) in &claims[..count] {
+                            if is_new {
+                                if let Some(range) =
+                                    img.plan_prealloc_for_alloc(chunk, blk_no, prealloc_window)
+                                {
+                                    push_prealloc_range(&mut prealloc_ranges, range);
+                                }
+                            }
+                        }
+                    }
+                    Some((
+                        meta_fd,
+                        data_fd,
+                        data_begin,
+                        prealloc_ranges,
+                        prealloc_epoch,
+                    ))
+                }
+            };
+            if let Some(done) = attempt {
+                break done;
             }
-            (
-                meta_fd,
-                data_fd,
-                data_begin,
-                prealloc_ranges,
-                prealloc_epoch,
-            )
+            if let Some((c, lp)) = need_alloc {
+                self.preload_shared_alloc_page(c, lp)?;
+            }
         };
         self.finish_prealloc_ranges(meta_fd, &prealloc_ranges, prealloc_epoch);
 
@@ -5404,6 +6151,22 @@ impl ExportSession {
         if owned.is_empty() {
             return Ok(());
         }
+        let sr = {
+            let img = read_unpoison(&self.img.inner);
+            if !img.block_remap && img.has_shared() {
+                img.shared_reader()
+            } else {
+                None
+            }
+        };
+        if let Some(sr) = sr {
+            for &(page, blk_no, from_absent_shared) in owned {
+                if from_absent_shared {
+                    let (chunk, _) = sr.split_page(page)?;
+                    self.preload_shared_alloc_up_to(chunk, blk_no)?;
+                }
+            }
+        }
         let mut img = write_unpoison(&self.img.inner);
         let mut stamped = owned
             .iter()
@@ -5476,6 +6239,7 @@ impl ExportSession {
         punch: bool,
     ) -> Result<()> {
         let _guards = lock_page_range(&self.img.page_locks, start_page, count, write_unpoison);
+        let shared_maps = self.fetch_shared_maps_for_batch(start_page, count)?;
         let mut owned: Vec<(u64, u32, bool)> = Vec::new();
         let (meta_fd, data_fd, data_begin, block_size) = {
             let mut img = write_unpoison(&self.img.inner);
@@ -5504,17 +6268,18 @@ impl ExportSession {
                 }
                 if ent == CUBESTOR_ABSENT {
                     if !img.block_remap && !img.full && img.has_shared() {
-                        let sent = img.shared_map_get(page)?;
-                        if cubestor_is_block(sent) {
-                            let b = cubestor_block(sent);
-                            if b == 0 || b > img.block_count {
-                                return Err(Error::eio(format!(
-                                    "{}: shared map entry {b} is out of range",
-                                    img.name
-                                )));
+                        if let Some(sent) = shared_maps[i] {
+                            if cubestor_is_block(sent) {
+                                let b = cubestor_block(sent);
+                                if b == 0 || b > img.block_count {
+                                    return Err(Error::eio(format!(
+                                        "{}: shared map entry {b} is out of range",
+                                        img.name
+                                    )));
+                                }
+                                owned.push((page, b, true));
+                                continue;
                             }
-                            owned.push((page, b, true));
-                            continue;
                         }
                     }
                     img.publish_new_run(page, &[CUBESTOR_ZERO], None)?;
@@ -5634,7 +6399,7 @@ impl ExportSession {
         req_one: bool,
         out: &mut Vec<(u32, u32)>,
     ) -> Result<()> {
-        let img = read_unpoison(&self.img.inner);
+        let mut img = read_unpoison(&self.img.inner);
         img.check_reads_allowed()?;
         img.check_range(offset, count)?;
         out.clear();
@@ -5644,7 +6409,9 @@ impl ExportSession {
 
         while count > 0 {
             let page = offset / blk;
-            let kind = img.page_kind(page)? & 3;
+            let (reacquired, kind_raw) = self.page_kind_unlocked(img, page)?;
+            img = reacquired;
+            let kind = kind_raw & 3;
             let end = offset + (count as u64);
             let mut run = ((page + 1) * blk).min(end);
             let mut next = page.checked_add(1);
@@ -5652,7 +6419,12 @@ impl ExportSession {
                 let Some(next_page) = next else {
                     break;
                 };
-                if next_page >= total_pages || (img.page_kind(next_page)? & 3) != kind {
+                if next_page >= total_pages {
+                    break;
+                }
+                let (reacquired, next_kind_raw) = self.page_kind_unlocked(img, next_page)?;
+                img = reacquired;
+                if (next_kind_raw & 3) != kind {
                     break;
                 }
                 run = ((next_page + 1) * blk).min(end);
@@ -5774,7 +6546,7 @@ impl Session for ExportSession {
     fn extents(&self, offset: u64, len: u32, flags: IoFlags, out: &mut Vec<Extent>) -> Result<()> {
         self.measured(observe::BackendOp::Extents, offset, len as u64, || {
             let _meta = crate::perf::enter_stage(crate::perf::Stage::Meta);
-            let img = read_unpoison(&self.img.inner);
+            let mut img = read_unpoison(&self.img.inner);
             img.check_reads_allowed()?;
             img.check_range(offset, len)?;
             out.clear();
@@ -5787,7 +6559,9 @@ impl Session for ExportSession {
 
             while rem > 0 {
                 let page = cur / blk;
-                let kind = img.page_kind(page)? & 3;
+                let (reacquired, kind_raw) = self.page_kind_unlocked(img, page)?;
+                img = reacquired;
+                let kind = kind_raw & 3;
                 let end = cur + (rem as u64);
                 let mut run = ((page + 1) * blk).min(end);
                 let mut next = page.checked_add(1);
@@ -5795,7 +6569,12 @@ impl Session for ExportSession {
                     let Some(next_page) = next else {
                         break;
                     };
-                    if next_page >= total_pages || (img.page_kind(next_page)? & 3) != kind {
+                    if next_page >= total_pages {
+                        break;
+                    }
+                    let (reacquired, next_kind_raw) = self.page_kind_unlocked(img, next_page)?;
+                    img = reacquired;
+                    if (next_kind_raw & 3) != kind {
                         break;
                     }
                     run = ((next_page + 1) * blk).min(end);
@@ -9196,6 +9975,208 @@ mod tests {
                 assert_ne!(img.local_map_get(page).unwrap() & CUBESTOR_FROM_SHARED, 0);
             }
             assert_eq!(img.local_map_get(2u64).unwrap(), CUBESTOR_ABSENT);
+        }
+
+        fn pause_shared_at(
+            s: &ExportSession,
+            offset: u64,
+        ) -> (mpsc::Receiver<usize>, mpsc::Sender<()>) {
+            let (started, ready) = mpsc::channel();
+            let (resume, paused) = mpsc::channel();
+            let mut img = write_unpoison(&s.img.inner);
+            img.shared = Some(Arc::new(PausedVolume {
+                inner: img.shared.take().unwrap(),
+                offset,
+                gate: Mutex::new(Some((started, paused))),
+            }));
+            (ready, resume)
+        }
+
+        #[test]
+        fn stalled_shared_map_and_crc_fetch_leave_image_unlocked() {
+            let tmp = TempDir::new("cold-meta-unlocked");
+            let s = session(&tmp, true);
+            // Seed a local page (page 6) so concurrent local reads/writes/flush
+            // can be exercised on the SAME volume while shared metadata stalls.
+            s.pwrite(&[0x66; BS], 6 * BS as u64).unwrap();
+            s.flush().unwrap();
+
+            // 1) Stall on cold shared map fetch (chunk 0 map begins at chunk_meta_offset).
+            let (map_off, crc_off) = {
+                let img = read_unpoison(&s.img.inner);
+                img.shared_meta_cache.remove_volume(img.vol_id);
+                let meta = img.chunk_meta_at(0);
+                (
+                    meta,
+                    chunk_crc_begin(meta, img.chunk_blocks, img.block_size),
+                )
+            };
+            let (ready, resume) = pause_shared_at(&s, map_off);
+            std::thread::scope(|scope| {
+                let reader = scope.spawn(|| {
+                    let mut buf = [0u8; BS];
+                    s.pread(&mut buf, 0).unwrap();
+                    buf
+                });
+                ready
+                    .recv_timeout(TIMEOUT)
+                    .expect("shared map read started");
+                assert!(
+                    s.img.inner.try_write().is_ok(),
+                    "shared map fetch held img.inner lock"
+                );
+                let mut local_buf = [0u8; BS];
+                s.pread(&mut local_buf, 6 * BS as u64).unwrap();
+                assert_eq!(local_buf, [0x66; BS]);
+                s.pwrite(&[0x77; BS], 6 * BS as u64).unwrap();
+                s.flush().unwrap();
+                resume.send(()).unwrap();
+                assert_eq!(reader.join().unwrap(), [0x11; BS]);
+            });
+
+            // 2) Stall on cold shared CRC fetch (page 3 is still absent locally).
+            {
+                let img = read_unpoison(&s.img.inner);
+                img.shared_meta_cache.remove_volume(img.vol_id);
+            }
+            let (ready, resume) = pause_shared_at(&s, crc_off);
+            std::thread::scope(|scope| {
+                let reader = scope.spawn(|| {
+                    let mut buf = [0u8; BS];
+                    s.pread(&mut buf, 3 * BS as u64).unwrap();
+                    buf
+                });
+                ready
+                    .recv_timeout(TIMEOUT)
+                    .expect("shared CRC read started");
+                assert!(
+                    s.img.inner.try_write().is_ok(),
+                    "shared CRC fetch held img.inner lock"
+                );
+                let mut local_buf = [0u8; BS];
+                s.pread(&mut local_buf, 6 * BS as u64).unwrap();
+                assert_eq!(local_buf, [0x77; BS]);
+                resume.send(()).unwrap();
+                assert_eq!(reader.join().unwrap(), [0x33; BS]);
+            });
+        }
+
+        #[test]
+        fn stalled_partial_write_rmw_and_unaligned_read_leave_image_unlocked() {
+            let tmp = TempDir::new("cold-rmw-unlocked");
+            let s = session(&tmp, false);
+            s.pwrite(&[0x44; BS], 5 * BS as u64).unwrap();
+            s.flush().unwrap();
+
+            // Stall on shared data read for page 0 during a partial-page RMW write.
+            let page0_data_off = {
+                let img = read_unpoison(&s.img.inner);
+                let blk = cubestor_block(img.shared_map_get(0u64).unwrap());
+                img.data_begin + u64::from(blk - 1) * BS as u64
+            };
+            let (ready, resume) = pause_shared_at(&s, page0_data_off);
+            std::thread::scope(|scope| {
+                let writer = scope.spawn(|| {
+                    s.pwrite(&[0x99; 512], 512).unwrap();
+                });
+                ready
+                    .recv_timeout(TIMEOUT)
+                    .expect("RMW shared read started");
+                assert!(
+                    s.img.inner.try_write().is_ok(),
+                    "write_partial_page RMW held img.inner lock across shared read"
+                );
+                let mut local_buf = [0u8; BS];
+                s.pread(&mut local_buf, 5 * BS as u64).unwrap();
+                assert_eq!(local_buf, [0x44; BS]);
+                s.pwrite(&[0x55; BS], 5 * BS as u64).unwrap();
+                s.flush().unwrap();
+                resume.send(()).unwrap();
+                writer.join().unwrap();
+            });
+
+            let mut page0 = [0u8; BS];
+            s.pread(&mut page0, 0).unwrap();
+            assert_eq!(&page0[..512], &[0x11; 512]);
+            assert_eq!(&page0[512..1024], &[0x99; 512]);
+            assert_eq!(&page0[1024..], &[0x11; BS - 1024]);
+        }
+
+        #[test]
+        fn stalled_non_remap_shared_alloc_and_zeroes_leave_image_unlocked() {
+            let tmp = TempDir::new("cold-nonremap-alloc");
+            let s = session(&tmp, false);
+            {
+                let img = read_unpoison(&s.img.inner);
+                assert!(!img.block_remap, "helper creates non-remap local image");
+                // Ensure chunk 0 alloc page 0 is not yet resident.
+                assert!(!page_bit_test(&img.alloc_resident, 0));
+                img.shared_meta_cache.remove_volume(img.vol_id);
+            }
+            let alloc_off = {
+                let img = read_unpoison(&s.img.inner);
+                chunk_alloc_bitmap_begin(img.chunk_meta_at(0), img.chunk_blocks, img.block_size)
+            };
+
+            // Stall write_zeroes on page 0 (absent locally, present on shared) while
+            // preloading the shared allocation bitmap.
+            let (ready, resume) = pause_shared_at(&s, alloc_off);
+            std::thread::scope(|scope| {
+                let zeroer = scope.spawn(|| {
+                    s.write_zeroes(BS as u32, 0, false, false).unwrap();
+                });
+                ready
+                    .recv_timeout(TIMEOUT)
+                    .expect("shared alloc read started");
+                assert!(
+                    s.img.inner.try_write().is_ok(),
+                    "non-remap shared alloc preload held img.inner lock"
+                );
+                // Another thread can read a different page without deadlocking.
+                let mut other = [0u8; BS];
+                s.pread(&mut other, 3 * BS as u64).unwrap();
+                assert_eq!(other, [0x33; BS]);
+                resume.send(()).unwrap();
+                zeroer.join().unwrap();
+            });
+
+            let mut page0 = [0xffu8; BS];
+            s.pread(&mut page0, 0).unwrap();
+            assert_eq!(page0, [0u8; BS]);
+        }
+
+        #[test]
+        fn stalled_extents_shared_map_leaves_image_unlocked() {
+            let tmp = TempDir::new("cold-extents-unlocked");
+            let s = session(&tmp, false);
+            s.pwrite(&[0x22; BS], 5 * BS as u64).unwrap();
+
+            let map_off = {
+                let img = read_unpoison(&s.img.inner);
+                img.shared_meta_cache.remove_volume(img.vol_id);
+                img.chunk_meta_at(0)
+            };
+            let (ready, resume) = pause_shared_at(&s, map_off);
+            std::thread::scope(|scope| {
+                let ext = scope.spawn(|| {
+                    let mut out = Vec::new();
+                    s.extents(0, (4 * BS) as u32, IoFlags::default(), &mut out)
+                        .unwrap();
+                    out
+                });
+                ready
+                    .recv_timeout(TIMEOUT)
+                    .expect("extents shared map read started");
+                assert!(
+                    s.img.inner.try_write().is_ok(),
+                    "extents held img.inner lock across shared map fetch"
+                );
+                s.pwrite(&[0x88; BS], 5 * BS as u64).unwrap();
+                s.flush().unwrap();
+                resume.send(()).unwrap();
+                let ranges = ext.join().unwrap();
+                assert!(!ranges.is_empty());
+            });
         }
     }
 
