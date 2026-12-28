@@ -81,7 +81,7 @@
 
 ## 本地磁盘空间不够时
 
-设备写入始终落在本地层。空间耗尽或超出配额时，写入可能返回 `ENOSPC` 或 `EDQUOT`，不会改写共享基线。[回收](reclaim-and-fallback.md)可以删除符合条件的本地副本，但不改变写入路径。要发布本地变更，请使用 `cubestorcli sync`。
+设备写入始终落在本地层。空间耗尽或超出配额时，写入可能返回 `ENOSPC` 或 `EDQUOT`，不会改写共享基线。[回收](reclaim.md)可以删除符合条件的本地副本，但不改变写入路径。要发布本地变更，请使用 `cubestorcli sync`。
 
 ## Local Block Remap（`local-block-remap`）
 

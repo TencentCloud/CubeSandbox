@@ -76,7 +76,7 @@ Notes on `max-io-size`:
 | `local-cache-writebehind-max-dirty` | `256M` | Daemon-wide budget for queued and in-flight writebehind hints across shards (`8M`–`64G` in `4K` steps); divided across shards with a per-shard floor of 8 MiB |
 | `local-block-remap` | `true` | Default policy for newly prepared sparse local images: decouple local physical block numbers and `alloc_bitmap` from shared (`CUBESTOR_L_INCOMPAT_BLOCK_REMAP = 0x1`). **Compatibility**: shared format is unchanged (nodes with remap on/off can share the same baseline), but older `cubestord`/`cubestorcli` binaries that do not know bit `0x1` refuse to open, `sync`, or `check --fix` remap local images — set `local-block-remap = false` during mixed-version rollouts or before downgrading |
 | `reclaim` | 2 | Reclaim level 0, 1, or 2 |
-| `reclaim-low` | 10% of local filesystem capacity, minimum 1 GiB | Level-2 [reclaim](../design/reclaim-and-fallback.md) low watermark. An explicit positive MiB value overrides the default, including its minimum. |
+| `reclaim-low` | 10% of local filesystem capacity, minimum 1 GiB (capped at 25% below 4 GiB) | Level-2 [reclaim](../design/reclaim.md) low watermark. An explicit positive MiB value overrides the default, including its floor/cap. |
 | `reclaim-high` | twice the effective low watermark | High watermark in MiB; must exceed low |
 | `reclaim-interval` | 60 seconds | Scheduled reclaim scan interval. Level 2 also checks local free space every second between scans. |
 | `local-*` limits | 0 | Process-wide local IOPS and bandwidth limits |

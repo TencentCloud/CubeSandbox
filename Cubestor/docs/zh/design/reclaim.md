@@ -57,8 +57,10 @@ priority 越大越晚被级别 2 选中。`temporary` / `snapshot` / `checkpoint
 
 级别 2 在可用空间低于 `reclaim-low` 时开始淘汰符合条件的本地副本，达到 `reclaim-high` 或没有候选卷时停止。水位以 MiB 为单位，须满足 `0 < low < high`。省略时，Cubestor 按以下规则计算：
 
-- `low = max(本地文件系统容量 / 10, 1 GiB)`
+- `low = min(max(本地文件系统容量 / 10, 1 GiB), 本地文件系统容量 / 4)`
 - `high = 2 * low`
+
+默认 `low` 上限为总容量的 25%（对应 `high` 不超过 50%），使容量小于 4 GiB 的本地卷也能回到 `reclaim-high` 并恢复 `shared-cache` 填充。如果 `local-dir` 受到小于底层文件系统容量的目录配额限制，请显式配置 `reclaim-low` 和 `reclaim-high`。
 
 Helm 和 one-click 默认将两项留空。显式配置优先，升级时保留的旧值也会生效。要恢复按容量计算的默认值，请清空两项。只设置 `reclaim-low` 时，`reclaim-high` 默认为该值的两倍。详见[配置说明](../operations/configuration.md)。
 

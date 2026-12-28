@@ -233,7 +233,7 @@ overlay 删除 local 和 shared。`--name` 可以重复。正在被打开或映�
 
 `cubestorcli reclaim [--level 0|1|2]`
 
-只对 overlay。默认 level 2。level 0 只列出候选。level 2 使用 `--reclaim-low` / `--reclaim-high`，未配置时按文件系统大小计算。回收会跳过仍带旧版 `FALLBACK` 标记的卷，详见[本地空间回收](../design/reclaim-and-fallback.md)。
+只对 overlay。默认 level 2。level 0 只列出候选。level 2 使用 `--reclaim-low` / `--reclaim-high`，未配置时按文件系统大小计算。回收会跳过仍带旧版 `FALLBACK` 标记的卷，详见[本地空间回收](../design/reclaim.md)。
 
 回收只会丢失本地覆盖值，共享基线上的模板仍保留。下次 `prepare` 或 `attach` 自动重建本地层时默认采用原模板。如需恢复本机特有的设置，在 `attach` 前显式传给 `prepare`。
 

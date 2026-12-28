@@ -81,7 +81,7 @@ Once a local layer is marked `SYNCED`, device writes are rejected. Clone a new l
 
 ## Local disk pressure
 
-Device writes always target the local layer. If local space or quota runs out, a write can fail with `ENOSPC` or `EDQUOT` without writing to the shared baseline. [Reclaim](reclaim-and-fallback.md) can free eligible local copies, but it does not change the write path. Use `cubestorcli sync` to publish changes.
+Device writes always target the local layer. If local space or quota runs out, a write can fail with `ENOSPC` or `EDQUOT` without writing to the shared baseline. [Reclaim](reclaim.md) can free eligible local copies, but it does not change the write path. Use `cubestorcli sync` to publish changes.
 
 ## Local Block Remap (`local-block-remap`)
 

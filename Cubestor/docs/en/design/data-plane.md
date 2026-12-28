@@ -108,7 +108,7 @@ Notes:
 3. FUA runs a flush after that page completes.
 4. `write_zeroes` also takes the page lock and makes an explicit-zero entry. Aligned multi-block ranges coalesce contiguous physical blocks into a single `FALLOC_FL_PUNCH_HOLE` call when `!NO_HOLE`; isolated single-block discards zero-fill in place only when the offset is already a private written local extent (avoiding splitting contiguous extents with 4 KiB holes), while sparse holes and reflink-shared extents still punch to stay sparse and avoid CoW splits. `NO_HOLE` keeps allocation and zero-fills in place. `FAST_ZERO` requires block-aligned offset and length, or returns unsupported.
 5. A published local layer rejects device writes; clone a new layer to keep changing data.
-6. Device writes stay local even under disk pressure. They may fail with `ENOSPC` or `EDQUOT` if [reclaim](reclaim-and-fallback.md) cannot free enough space.
+6. Device writes stay local even under disk pressure. They may fail with `ENOSPC` or `EDQUOT` if [reclaim](reclaim.md) cannot free enough space.
 
 ### Local data preallocation and metadata I/O
 

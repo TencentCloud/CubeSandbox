@@ -8,7 +8,7 @@
 
 卷格式、块映射含义、发布顺序与回收策略留在主程序里。如果这些规则放进接入层，三种实现就会各写一套，升级时对不齐。接入层只按字节偏移搬运数据，并完成创建、删除、调整长度与加锁。主程序自己读 Cubestor 头部，解释虚拟大小与映射。
 
-相关文档：[卷格式](volume-format.md)、[overlay](overlay-backend.md)、[控制面流程](control-plane.md)、[数据面流程](data-plane.md)、[回收](reclaim-and-fallback.md)、[配置](../operations/configuration.md)。
+相关文档：[卷格式](volume-format.md)、[overlay](overlay-backend.md)、[控制面流程](control-plane.md)、[数据面流程](data-plane.md)、[回收](reclaim.md)、[配置](../operations/configuration.md)。
 
 ## 三种接法
 

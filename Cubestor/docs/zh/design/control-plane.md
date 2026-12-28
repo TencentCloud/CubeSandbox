@@ -92,7 +92,7 @@ local 后端没有第二份文件，`prepare` 不接受缓存参数，未传入�
 
 把**本机 local** 上需要发布的内容写入**共享基线**，让其他节点能通过 shared 读到：
 
-1. 锁：挡住同机 reclaim；在线时守护进程已占 local 排他锁，则按在线发布路径，不再抢 shared 排他锁那一套细节见 [storage-plugin.md](storage-plugin.md) / [reclaim-and-fallback.md](reclaim-and-fallback.md)。
+1. 锁：挡住同机 reclaim；在线时守护进程已占 local 排他锁，则按在线发布路径，不再抢 shared 排他锁那一套细节见 [storage-plugin.md](storage-plugin.md) / [reclaim.md](reclaim.md)。
 2. 选出要交的块：带 `DELTA` 时跳过变更位仍为 0 的块；映射带「来自共享」的块也跳过；显式零写成基线显式零。
 3. 在基线分配位图里占住物理块号，再写数据与映射。**分配位图先于块映射**落到基线，避免别人克隆时看到「映射已指向、位图未占用」。对于带 `CUBESTOR_L_INCOMPAT_BLOCK_REMAP` 的卷，不再把本地 `alloc_bitmap` 合并给基线，而是按逻辑页转换回源：覆盖写原位写回 `shared[sblk]`（不改 `shared_map` / `shared.alloc`），新增页由 `shared_map` 存活集顺序分配新 `sblk`（先按 `lblk` 排序实现本地读与远端写双向顺序化），`CUBESTOR_ZERO` 对已有 `shared[sblk]` 原位打洞。
 4. 成功后：shared 置 `FULL`、更新 `last_sync_time`；local 的 `sync_state` 变为已发布。本地缓存覆盖值不会写入共享基线模板。
@@ -112,7 +112,7 @@ local 后端的 `sync` 只接受限速参数，不复制数据（没有 shared�
 - shared 走插件 / gRPC 时：经插件控制面删共享对象，并删本机 local 文件。
 - **local 后端**：只删目录里那一份。
 
-与 reclaim 不同：`delete` 是用户点名删除；`reclaim` 按水位与规则清已 `SYNCED`、带 `RECLAIMABLE` 标记（且 shared 为 `FULL`）或失去 shared 的 local。详见 [reclaim-and-fallback.md](reclaim-and-fallback.md)。
+与 reclaim 不同：`delete` 是用户点名删除；`reclaim` 按水位与规则清已 `SYNCED`、带 `RECLAIMABLE` 标记（且 shared 为 `FULL`）或失去 shared 的 local。详见 [reclaim.md](reclaim.md)。
 
 ## 典型跨机节奏
 

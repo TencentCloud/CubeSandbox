@@ -8,7 +8,7 @@ The local layer is always a local file. The shared baseline can be backed by thr
 
 Volume format, block-map semantics, publish ordering, and reclaim policy stay inside Cubestor itself so they never diverge across implementations. The shared store layer moves bytes by offset and handles create, remove, resize, sync, and locking while Cubestor parses volume headers, virtual sizes, and maps.
 
-Related docs: [volume-format.md](volume-format.md), [overlay-backend.md](overlay-backend.md), [control-plane.md](control-plane.md), [data-plane.md](data-plane.md), [reclaim](reclaim-and-fallback.md), [configuration.md](../operations/configuration.md).
+Related docs: [volume-format.md](volume-format.md), [overlay-backend.md](overlay-backend.md), [control-plane.md](control-plane.md), [data-plane.md](data-plane.md), [reclaim](reclaim.md), [configuration.md](../operations/configuration.md).
 
 ## Three implementations
 

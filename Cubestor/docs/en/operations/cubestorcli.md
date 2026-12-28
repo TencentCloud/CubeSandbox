@@ -233,7 +233,7 @@ On `overlay`, deletes both local and shared files. `--name` may be repeated. Det
 
 `cubestorcli reclaim [--level 0|1|2]`
 
-Overlay only. Default level is 2. Level 0 lists candidates without deleting. Level 2 uses `--reclaim-low` / `--reclaim-high`, computed from filesystem size when not configured. Reclaim skips volumes carrying the legacy `FALLBACK` flag. See [local space reclamation](../design/reclaim-and-fallback.md).
+Overlay only. Default level is 2. Level 0 lists candidates without deleting. Level 2 uses `--reclaim-low` / `--reclaim-high`, computed from filesystem size when not configured. Reclaim skips volumes carrying the legacy `FALLBACK` flag. See [local space reclamation](../design/reclaim.md).
 
 Reclaim removes local overrides but leaves the shared template intact. The next `prepare` or automatic `attach` uses that template by default. To restore host-specific overrides, pass them to `prepare` before `attach`.
 

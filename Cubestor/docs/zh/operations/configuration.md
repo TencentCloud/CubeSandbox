@@ -99,7 +99,7 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | `local-cache-writebehind-max-dirty` | `256M` | 守护进程级排队及在途回写提示总脏页额度，范围 `8M`–`64G`，须为 `4K` 的倍数；按分片均分且每分片最低 8 MiB |
 | `local-block-remap` | `true` | 新建稀疏本地 overlay 卷（`prepare`/`attach`）的默认策略：将本地物理块号及 `alloc_bitmap` 与共享层解耦（写 `CUBESTOR_L_INCOMPAT_BLOCK_REMAP = 0x1`），使随机覆盖写和读缓存均顺序分配。**兼容性提示**：共享基线格式零变化（集群内开/关节点可混用同一共享存储），但旧版本 `cubestord`/`cubestorcli` 不认识本地 incompat 位 `0x1`，会直接拒绝打开、`sync` 或 `check --fix`；如需兼容旧版本或准备回滚，显式配置 `local-block-remap = false`（并在回滚前 `sync` 并清理本机已生成的 remap 本地文件） |
 | `reclaim` | 2 | 0 关闭，1 只删失去 shared 的 local，2 再按水位淘汰符合条件的本地副本 |
-| `reclaim-low` | 本地文件系统容量的 10%，最低 1 GiB | 级别 2 的[回收](../design/reclaim-and-fallback.md)低水位。可显式指定正数（MiB），不受默认值下限限制。 |
+| `reclaim-low` | 本地文件系统容量的 10%，最低 1 GiB（小于 4 GiB 时上限为 25%） | 级别 2 的[回收](../design/reclaim.md)低水位。可显式指定正数（MiB），不受默认值上下限限制。 |
 | `reclaim-high` | 实际生效的 low 的两倍 | MiB，必须大于 low |
 | `reclaim-interval` | 60 | 定期回收扫描间隔（秒）。级别 2 在扫描之间每秒检查一次本地剩余空间。 |
 | `local-read-iops` / `local-read-bandwidth` | 0 | 本进程全部 local 卷合计 |

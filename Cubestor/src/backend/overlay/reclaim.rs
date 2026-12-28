@@ -114,7 +114,11 @@ pub fn validate_watermark_pair(
 }
 
 pub fn default_low_bytes(filesystem_total_bytes: u64) -> u64 {
-    (filesystem_total_bytes / 10).max(GIB)
+    // Keep the default 2*low high watermark at or below half the filesystem so
+    // small local volumes (< 4 GiB) can still reach high and resume cache fills.
+    let target = (filesystem_total_bytes / 10).max(GIB);
+    let max_low = (filesystem_total_bytes / 4).max(1);
+    target.min(max_low)
 }
 
 pub fn resolve_watermarks(
@@ -1210,6 +1214,9 @@ impl Drop for ReclaimThread {
 struct WatermarkPoll {
     // A busy reclaim lock can rearm the scan, but must not resume cache fills.
     early_pass_started: bool,
+    // Suppress repeated 1-second early-pass Busy logs while the same holder
+    // keeps `.reclaim.lock` (e.g. a long `cubestorcli sync`).
+    early_busy_holder: Option<String>,
     cache_fill_paused: Arc<AtomicBool>,
 }
 
@@ -1218,6 +1225,7 @@ impl WatermarkPoll {
         match available {
             Some(bytes) if bytes >= settings.high_bytes => {
                 self.early_pass_started = false;
+                self.early_busy_holder = None;
                 self.cache_fill_paused.store(false, Ordering::Relaxed);
             }
             Some(bytes) if bytes >= settings.low_bytes => {}
@@ -1232,6 +1240,19 @@ impl WatermarkPoll {
             return true;
         }
         false
+    }
+
+    fn note_early_busy(&mut self, holder: &str, scheduled_due: bool) -> bool {
+        self.early_pass_started = false;
+        let holder_changed = self.early_busy_holder.as_deref() != Some(holder);
+        if holder_changed {
+            self.early_busy_holder = Some(holder.to_string());
+        }
+        holder_changed || scheduled_due
+    }
+
+    fn note_pass_finished(&mut self) {
+        self.early_busy_holder = None;
     }
 }
 
@@ -1308,23 +1329,34 @@ fn run_reclaim_thread(
             mapped: &never_mapped,
         };
         match run_reclaim(&request, &mut |line| observe::info(format_args!("{line}"))) {
-            Ok(report) => watermark.observe_space(&settings, report.available_after),
+            Ok(report) => {
+                watermark.note_pass_finished();
+                watermark.observe_space(&settings, report.available_after);
+            }
             Err(ReclaimError::Busy(holder)) => {
-                // A concurrent sync prevented the early pass. Retry on the next poll.
-                if entered_low {
-                    watermark.early_pass_started = false;
+                // A concurrent sync prevented the early pass. Retry on the next poll,
+                // but avoid spamming the same holder every second until a scheduled tick.
+                let scheduled_due = Instant::now() >= next_tick;
+                let should_log = if entered_low {
+                    watermark.note_early_busy(&holder, scheduled_due)
+                } else {
+                    watermark.note_pass_finished();
+                    true
+                };
+                if should_log {
+                    observe::info(format_args!(
+                        "reclaim action=skip level={} reason=already-running holder={}",
+                        settings.level,
+                        if holder.is_empty() {
+                            "unknown".to_string()
+                        } else {
+                            holder.replace(' ', "_")
+                        }
+                    ));
                 }
-                observe::info(format_args!(
-                    "reclaim action=skip level={} reason=already-running holder={}",
-                    settings.level,
-                    if holder.is_empty() {
-                        "unknown".to_string()
-                    } else {
-                        holder.replace(' ', "_")
-                    }
-                ));
             }
             Err(error) => {
+                watermark.note_pass_finished();
                 observe::warn(format_args!("reclaim pass failed: {error}"));
             }
         }
@@ -1376,18 +1408,46 @@ mod tests {
     }
 
     #[test]
-    fn default_watermarks_use_ten_percent_with_a_floor_and_no_cap() {
+    fn reclaim_poll_deduplicates_early_busy_logs_per_holder_and_tick() {
+        let settings = ReclaimSettings::default().resolve(40 * GIB).unwrap();
+        let mut poll = WatermarkPoll::default();
+        assert!(poll.update(&settings, Some(settings.low_bytes - 1)));
+        assert!(poll.note_early_busy("pid=100 sync", false));
+        assert!(poll.cache_fill_paused.load(Ordering::Relaxed));
+        // Rearmed so the next 1-second poll retries, but the same holder stays silent.
+        assert!(poll.update(&settings, Some(settings.low_bytes - 1)));
+        assert!(!poll.note_early_busy("pid=100 sync", false));
+        // A scheduled tick or a new holder logs again.
+        assert!(poll.update(&settings, Some(settings.low_bytes - 1)));
+        assert!(poll.note_early_busy("pid=100 sync", true));
+        assert!(poll.update(&settings, Some(settings.low_bytes - 1)));
+        assert!(poll.note_early_busy("pid=200 sync", false));
+        assert!(poll.update(&settings, Some(settings.low_bytes - 1)));
+        assert!(!poll.note_early_busy("pid=200 sync", false));
+        // A completed pass resets busy tracking, and recovery clears early_pass_started.
+        poll.note_pass_finished();
+        poll.observe_space(&settings, Some(settings.high_bytes));
+        assert!(!poll.cache_fill_paused.load(Ordering::Relaxed));
+        assert!(poll.update(&settings, Some(settings.low_bytes - 1)));
+        assert!(poll.note_early_busy("pid=200 sync", false));
+    }
+
+    #[test]
+    fn default_watermarks_use_ten_percent_with_floor_and_small_fs_cap() {
         for (total, low) in [
+            (256 * MIB, 64 * MIB),
+            (GIB, 256 * MIB),
+            (2 * GIB, 512 * MIB),
+            (4 * GIB, GIB),
             (5 * GIB, GIB),
             (10 * GIB, GIB),
             (40 * GIB, 4 * GIB),
             (100 * GIB, 10 * GIB),
             (1024 * GIB, 1024 * GIB / 10),
         ] {
-            assert_eq!(
-                resolve_watermarks(total, None, None).unwrap(),
-                (low, 2 * low)
-            );
+            let (got_low, got_high) = resolve_watermarks(total, None, None).unwrap();
+            assert_eq!((got_low, got_high), (low, 2 * low));
+            assert!(got_high <= total / 2);
         }
     }
 
