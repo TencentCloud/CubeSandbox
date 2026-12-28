@@ -36,7 +36,7 @@ Omitting `type` selects `nvme` with listen `127.0.0.1:4420`.
 | --- | --- | --- |
 | `type` | `nvme` | `nvme`, `nbd`, or `ublk` |
 | `listen` | `127.0.0.1:4420` for NVMe; `127.0.0.1:10809` for NBD; `127.0.0.1:10810` for ublk | Loopback TCP listener (data plane for NBD/NVMe; control endpoint for ublk) |
-| `io-queues` | 4 for NVMe; 8 for ublk | Maximum I/O queues (NVMe) or default hardware queues per device (ublk); invalid for NBD |
+| `io-queues` | 4 | Default per-volume I/O queues (NVMe/ublk) or connections (NBD), static range `1..=128`; overridable via `cubestorcli attach --io-queues` and capped at runtime to `min(online CPUs, threads)` |
 | `queue-depth` | 16 for ublk | Default queue depth per hardware queue (`1..=1024`); ublk only |
 | `max-io-size` | protocol default (`128K` NVMe, `512K` ublk, `64M` NBD) | Optional maximum single I/O transfer size shared across all frontends (CLI flag: `--max-io-size`, power of two in `64K..=1M`, e.g. `256K`, `512K`, `1M`). Sets NVMe `MDTS`/`MAXH2CDATA`, ublk `max_io_buf_bytes`/`max_sectors`, and NBD `NBD_INFO_BLOCK_SIZE` max block size |
 | `vol-read-iops` | 0 | Per-volume read IOPS limit |
@@ -45,6 +45,9 @@ Omitting `type` selects `nvme` with listen `127.0.0.1:4420`.
 | `vol-write-bandwidth` | 0 | Per-volume write bytes/second limit |
 
 Zero disables a limit.
+
+Notes on `io-queues`:
+- **Default vs. hard ceiling**: For `nbd` and `nvme`, `[frontend] io-queues` seeds the default per-volume connection/queue count when `cubestorcli attach` reads the same config file; `cubestord` does not treat it as a hard ceiling for external initiators (NVMe caps `Set Features 0x07` grants to `min(online CPUs, threads)`, and NBD connection count is client-driven). For `ublk`, `cubestord` uses it directly as the default `nr_hw_queues` for `ATTACH` requests that omit `io_queues`, capped to `min(online CPUs, threads)`.
 
 Notes on `max-io-size`:
 - **Applies on new attachments**: Changing `max-io-size` and restarting `cubestord` only affects newly attached devices. Existing ublk devices recovered via `USER_RECOVERY` retain their original `max_io_buf_bytes`, and existing NVMe/NBD connections keep their previously negotiated limits until re-attached.

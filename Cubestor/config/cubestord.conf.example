@@ -31,6 +31,8 @@ stats-file = /run/cubestord.stats
 # Omitting type selects nvme. Default listen is 127.0.0.1:4420.
 type = nvme
 listen = 127.0.0.1:4420
+# Default per-volume I/O queues/connections (1..=128; capped at runtime to
+# min(online CPUs, threads)).
 io-queues = 4
 # Optional maximum single I/O transfer size shared across all frontends
 # (power of two in 64K..=1M, e.g. 64K, 128K, 256K, 512K, 1M). When omitted, each
@@ -43,11 +45,12 @@ io-queues = 4
 # NBD instead of NVMe:
 # type = nbd
 # listen = 127.0.0.1:10809
+# io-queues = 4
 
 # ublk instead of NVMe (requires Linux >= 6.6 with ublk_drv and CAP_SYS_ADMIN):
 # type = ublk
 # listen = 127.0.0.1:10810
-# io-queues = 8
+# io-queues = 4
 # queue-depth = 16
 
 # Per-volume limits. 0, the default, does not limit. Each open volume has

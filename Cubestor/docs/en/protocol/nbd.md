@@ -52,7 +52,7 @@ Read-only volumes set `NBD_FLAG_READ_ONLY`. Writable volumes advertise capabilit
 - `NBD_FLAG_SEND_FAST_ZERO`
 - `NBD_FLAG_SEND_DF` (only after structured replies are negotiated)
 
-`attach` hands one socket fd per `/dev/nbdN`; although `MULTI_CONN` is advertised when safe, the kernel attach path opens a single connection per device.
+`attach` opens multiple TCP connections per `/dev/nbdN` according to `[frontend] io-queues` (default 4, static range `1..=128`, overridable with `--io-queues`, capped at runtime to `min(online CPUs, threads)`) and passes all socket fds to the kernel via `NBD_ATTR_SOCKETS`. When a server does not advertise `NBD_FLAG_CAN_MULTI_CONN`, default attaches fall back to 1 connection (explicit `--io-queues > 1` fails).
 
 ## Supported commands
 

@@ -808,7 +808,7 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- fail (printf "cubeCubestor.daemon.verifyPolicy must be one of off, warn, error, abort, fence (got %q)" $verifyPolicy) }}
 {{- end }}
 {{- range $check := list
-  (dict "name" "cubeCubestor.frontend.ioQueues" "map" $fe "key" "ioQueues" "min" 1 "max" 0)
+  (dict "name" "cubeCubestor.frontend.ioQueues" "map" $fe "key" "ioQueues" "min" 1 "max" 128)
   (dict "name" "cubeCubestor.frontend.nbdsMax" "map" $fe "key" "nbdsMax" "min" 1 "max" 0)
   (dict "name" "cubeCubestor.frontend.nbdMaxPart" "map" $fe "key" "nbdMaxPart" "min" 0 "max" 0)
   (dict "name" "cubeCubestor.frontend.ublksMax" "map" $fe "key" "ublksMax" "min" 1 "max" 0)

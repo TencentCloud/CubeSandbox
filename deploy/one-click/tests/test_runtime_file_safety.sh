@@ -1277,12 +1277,15 @@ test_cubestor_release_and_runtime_wiring() {
 CUBE_CUBESTOR_CONTROL_SOCKET=/run/cubestord.ctl
 CUBE_CUBESTOR_CUBESTORD_PATH=/usr/local/bin/cubestord
 CUBE_CUBESTOR_THREADS=16
+CUBE_CUBESTOR_NVME_IO_QUEUES=8
 CUBE_CUBESTOR_CUBESTORD_IMAGE=
 EOF
   merge_env_three_way "${env_example}" "${old_env}" "" "" "${merged_env}" "${merged_diff}" 2>/dev/null
   assert_contains "${merged_env}" 'CUBE_CUBESTOR_CONTROL_SOCKET=/run/cubestor/cubestord.ctl'
   assert_contains "${merged_env}" 'CUBE_CUBESTOR_CUBESTORD_IMAGE=cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:'
   assert_not_contains "${merged_env}" 'CUBE_CUBESTOR_CUBESTORD_PATH'
+  assert_contains "${merged_env}" 'CUBE_CUBESTOR_IO_QUEUES=8'
+  assert_not_contains "${merged_env}" 'CUBE_CUBESTOR_NVME_IO_QUEUES'
   if grep -Eq '^CUBE_CUBESTOR_THREADS=' "${merged_env}"; then
     fail "legacy default CUBE_CUBESTOR_THREADS=16 must be commented out on upgrade"
   fi

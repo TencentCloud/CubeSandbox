@@ -1864,11 +1864,7 @@ type = {{ $feType }}
 {{- if ne $fePort "" }}
 listen = 127.0.0.1:{{ $fePort }}
 {{- end }}
-{{- if eq $feType "nvme" }}
 io-queues = {{ $fe.ioQueues | default 4 }}
-{{- else if and (eq $feType "ublk") (hasKey $fe "ioQueues") (not (kindIs "invalid" $fe.ioQueues)) (ne (toString $fe.ioQueues) "") }}
-io-queues = {{ $fe.ioQueues }}
-{{- end }}
 
 [backend]
 type = overlay
@@ -1946,7 +1942,7 @@ cannot smuggle out-of-range values past Helm into Cubelet startup. */}}
 {{- $fe := default dict ((.Values.cubeCubestor).frontend) -}}
 {{- $feType := ($fe.type) | default "nvme" -}}
 {{- $feIoQueues := $fe.ioQueues -}}
-{{- if and (ne $feType "ublk") (or (kindIs "invalid" $feIoQueues) (eq (toString $feIoQueues) "")) -}}
+{{- if or (kindIs "invalid" $feIoQueues) (eq (toString $feIoQueues) "") -}}
 {{- $feIoQueues = 4 -}}
 {{- end -}}
 {{- $hashFrontend := dict

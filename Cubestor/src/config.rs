@@ -34,9 +34,10 @@ use crate::core::{Backend, Error, Frontend, Result};
 use crate::frontend::nbd::{NbdConfig as NbdListenConfig, NbdServer, DEFAULT_CONN_BATCH};
 use crate::frontend::nvme::{NvmeConfig as NvmeListenConfig, NvmeServer};
 use crate::frontend::ublk::{
-    UblkConfig as UblkListenConfig, UblkServer, BIND_DIR as UBLK_BIND_DIR, DEFAULT_UBLK_IO_QUEUES,
-    DEFAULT_UBLK_LISTEN, DEFAULT_UBLK_QUEUE_DEPTH,
+    UblkConfig as UblkListenConfig, UblkServer, BIND_DIR as UBLK_BIND_DIR, DEFAULT_UBLK_LISTEN,
+    DEFAULT_UBLK_QUEUE_DEPTH,
 };
+use crate::frontend::{DEFAULT_FRONTEND_IO_QUEUES, MAX_FRONTEND_IO_QUEUES};
 use crate::io_util::{ACCEPT_QUEUE_CAPACITY, MAX_ACCEPT_QUEUE_CAPACITY};
 use crate::ratelimit::RateSpec;
 
@@ -98,12 +99,19 @@ pub fn validate_frontend_max_io_size(bytes: u32) -> std::result::Result<u32, Str
 #[derive(Clone, Debug)]
 pub struct NbdConfig {
     pub listen: SocketAddr,
+    /// Default per-volume connection count for `cubestorcli attach` when
+    /// `--io-queues` is omitted. Not enforced by `cubestord` because NBD
+    /// connection count is client-driven.
+    pub io_queues: u16,
     pub max_io_size: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
 pub struct NvmeConfig {
     pub listen: String,
+    /// Default per-volume queue count for `cubestorcli attach` when
+    /// `--io-queues` is omitted. The NVMe target enforces the runtime cap
+    /// `min(online CPUs, threads)` rather than using this value as a ceiling.
     pub io_queues: u16,
     pub max_io_size: Option<u32>,
 }
@@ -846,13 +854,21 @@ fn assemble(
         .get("type")
         .map(|s| s.as_str())
         .unwrap_or("nvme");
+    let parse_io_queues = |raw: Option<&String>| -> std::result::Result<u16, String> {
+        match raw {
+            Some(v) => {
+                let n: u16 = v.parse().map_err(|_| format!("invalid io-queues '{v}'"))?;
+                if !(1..=MAX_FRONTEND_IO_QUEUES).contains(&n) {
+                    return Err(format!("io-queues must be in 1..={MAX_FRONTEND_IO_QUEUES}"));
+                }
+                Ok(n)
+            }
+            None => Ok(DEFAULT_FRONTEND_IO_QUEUES),
+        }
+    };
     let frontend = match frontend_type {
         "nbd" => {
-            reject_frontend_keys(
-                &sections.frontend,
-                &["io-queues", "queue-depth", "socket"],
-                "nbd",
-            )?;
+            reject_frontend_keys(&sections.frontend, &["queue-depth", "socket"], "nbd")?;
             let listen = match sections.frontend.get("listen") {
                 Some(v) => parse_tcp_loopback(v)?,
                 None => parse_tcp_loopback(DEFAULT_NBD_LISTEN)?,
@@ -860,8 +876,10 @@ fn assemble(
             if !listen.ip().is_loopback() {
                 return Err(format!("nbd listen {listen} must be loopback"));
             }
+            let io_queues = parse_io_queues(sections.frontend.get("io-queues"))?;
             FrontendConfig::Nbd(NbdConfig {
                 listen,
+                io_queues,
                 max_io_size,
             })
         }
@@ -875,16 +893,7 @@ fn assemble(
                 return Err(format!("nvme listen {listen_addr} must be loopback"));
             }
             let listen = listen_addr.to_string();
-            let io_queues = match sections.frontend.get("io-queues") {
-                Some(v) => {
-                    let n: u16 = v.parse().map_err(|_| format!("invalid io-queues '{v}'"))?;
-                    if n < 1 {
-                        return Err("io-queues must be >= 1".into());
-                    }
-                    n
-                }
-                None => 4,
-            };
+            let io_queues = parse_io_queues(sections.frontend.get("io-queues"))?;
             FrontendConfig::Nvme(NvmeConfig {
                 listen,
                 io_queues,
@@ -900,16 +909,7 @@ fn assemble(
             if !listen.ip().is_loopback() {
                 return Err(format!("ublk listen {listen} must be loopback"));
             }
-            let io_queues = match sections.frontend.get("io-queues") {
-                Some(v) => {
-                    let n: u16 = v.parse().map_err(|_| format!("invalid io-queues '{v}'"))?;
-                    if n < 1 {
-                        return Err("io-queues must be >= 1".into());
-                    }
-                    n
-                }
-                None => DEFAULT_UBLK_IO_QUEUES,
-            };
+            let io_queues = parse_io_queues(sections.frontend.get("io-queues"))?;
             let queue_depth = match sections.frontend.get("queue-depth") {
                 Some(v) => {
                     let n: u16 = v
@@ -2055,9 +2055,23 @@ mod tests {
         match cfg.frontend {
             super::FrontendConfig::Nbd(nbd) => {
                 assert_eq!(nbd.listen.to_string(), "127.0.0.1:10809");
+                assert_eq!(nbd.io_queues, 4);
             }
             other => panic!("expected nbd frontend, got {other:?}"),
         }
+        let mut custom = args.clone();
+        custom.extend(["--io-queues".into(), "6".into()]);
+        let (cfg, _) = super::load(&custom).unwrap();
+        match cfg.frontend {
+            super::FrontendConfig::Nbd(nbd) => assert_eq!(nbd.io_queues, 6),
+            other => panic!("expected nbd frontend, got {other:?}"),
+        }
+        let mut bad_zero = args.clone();
+        bad_zero.extend(["--io-queues".into(), "0".into()]);
+        assert!(super::load(&bad_zero).is_err());
+        let mut bad_high = args;
+        bad_high.extend(["--io-queues".into(), "129".into()]);
+        assert!(super::load(&bad_high).is_err());
         assert_eq!(cfg.volume_ratelimit, RateSpec::default());
     }
 
@@ -2164,7 +2178,7 @@ sync-bandwidth = 100M
         match cfg.frontend {
             super::FrontendConfig::Ublk(ublk) => {
                 assert_eq!(ublk.listen.to_string(), "127.0.0.1:10810");
-                assert_eq!(ublk.io_queues, 8);
+                assert_eq!(ublk.io_queues, 4);
                 assert_eq!(ublk.queue_depth, 16);
             }
             other => panic!("expected ublk frontend, got {other:?}"),
@@ -2175,7 +2189,7 @@ sync-bandwidth = 100M
             "--listen".into(),
             "127.0.0.1:10820".into(),
             "--io-queues".into(),
-            "4".into(),
+            "8".into(),
             "--queue-depth".into(),
             "32".into(),
         ]);
@@ -2183,7 +2197,7 @@ sync-bandwidth = 100M
         match cfg.frontend {
             super::FrontendConfig::Ublk(ublk) => {
                 assert_eq!(ublk.listen.to_string(), "127.0.0.1:10820");
-                assert_eq!(ublk.io_queues, 4);
+                assert_eq!(ublk.io_queues, 8);
                 assert_eq!(ublk.queue_depth, 32);
             }
             other => panic!("expected ublk frontend, got {other:?}"),
