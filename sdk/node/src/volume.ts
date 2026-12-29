@@ -775,6 +775,7 @@ export class Volume extends VolumeInfo {
 
     if (format === "stream") {
       // Lazily opened when reading starts (matches e2b / Python).
+      const abort = new AbortController();
       const idleMs = options.streamIdleTimeoutMs ?? options.requestTimeoutMs ?? STREAM_IDLE_TIMEOUT_MS;
       let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
       let idle: IdleTimeout | undefined;
@@ -789,10 +790,12 @@ export class Volume extends VolumeInfo {
             try {
               if (!reader) {
                 const signed = await this.sign("read", path, { requestTimeoutMs: options.requestTimeoutMs });
+                if (abort.signal.aborted) return;
                 const url = signed.urls?.file ?? "";
                 host = safeHost(url);
-                idle = createIdleTimeout(idleMs);
+                idle = createIdleTimeout(idleMs, abort);
                 const resp = (await this.fetchStore("GET", url, path, { signal: idle.signal }))!;
+                abort.signal.throwIfAborted();
                 if (!resp.body) {
                   stop();
                   controller.close();
@@ -801,6 +804,7 @@ export class Volume extends VolumeInfo {
                 reader = (resp.body as unknown as ReadableStream<Uint8Array>).getReader();
               }
               const { done, value } = await reader.read();
+              abort.signal.throwIfAborted();
               if (done) {
                 stop();
                 controller.close();
@@ -809,6 +813,7 @@ export class Volume extends VolumeInfo {
                 controller.enqueue(value);
               }
             } catch (err) {
+              if (abort.signal.aborted && !idle?.firedRef.current) return;
               stop();
               await reader?.cancel().catch(() => undefined);
               controller.error(
@@ -819,6 +824,7 @@ export class Volume extends VolumeInfo {
             }
           },
           cancel: async () => {
+            abort.abort();
             stop();
             await reader?.cancel().catch(() => undefined);
           },
