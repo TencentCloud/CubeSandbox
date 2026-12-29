@@ -392,7 +392,7 @@ impl Snapshot {
             .ch
             .as_ref()
             .unwrap()
-            .send_request(ApiRequest::VmSnapshot(Arc::new(config)))
+            .send_request(ApiRequest::VmSnapshot(Arc::new(config), None))
             .map_err(|e| format!("Snapshot vm failed:{}", e))?
             .map_err(|e| format!("Snapshot vm failed:{}", e))?;
         Ok(())

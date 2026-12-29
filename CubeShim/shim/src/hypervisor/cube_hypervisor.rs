@@ -158,7 +158,7 @@ impl CubeHypervisor {
             ..Default::default()
         });
         let _ = ch
-            .send_request(ApiRequest::VmSnapshot(snap_config))
+            .send_request(ApiRequest::VmSnapshot(snap_config, None))
             .map_err(|e| self.status_err(format!("Snapshot vm failed:{}", e)))?
             .map_err(|e| self.status_err(format!("Snapshot vm failed:{}", e)))?;
 
