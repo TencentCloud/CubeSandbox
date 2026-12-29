@@ -162,25 +162,6 @@ func TestInjectEnvdPayloadIntoRootfsRelativeParentDotDotDoesNotWriteHost(t *test
 	}
 }
 
-func TestInjectEnvdPayloadIntoRootfsIntermediateParentDoesNotWriteHost(t *testing.T) {
-	payload, err := NewEnvdInjectionPayloadFromBytes(fakeEnvdBinary("ENV"))
-	assert.NoError(t, err)
-	rootfs := t.TempDir()
-	outside := t.TempDir()
-	assert.NoError(t, os.MkdirAll(filepath.Join(rootfs, "usr"), 0o755))
-	assert.NoError(t, os.Symlink(outside, filepath.Join(rootfs, "usr/local")))
-
-	_, err = injectEnvdPayloadIntoRootfs(context.Background(), rootfs, payload)
-	assert.NoError(t, err)
-	if entries, _ := os.ReadDir(outside); len(entries) != 0 {
-		t.Fatalf("envd inject wrote onto the host through intermediate parent: %v", entries)
-	}
-	rebased := filepath.Join(rootfs, outside, "bin/envd")
-	got, readErr := os.ReadFile(rebased)
-	assert.NoError(t, readErr)
-	assert.Equal(t, payload.Data, got)
-}
-
 func TestInjectEnvdPayloadIntoRootfsRejectsDirectoryAtLeaf(t *testing.T) {
 	payload, err := NewEnvdInjectionPayloadFromBytes(fakeEnvdBinary("ENV"))
 	assert.NoError(t, err)

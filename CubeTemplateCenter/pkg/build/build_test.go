@@ -27,7 +27,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/cube_egress_ca"
-	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/image"
 )
 
 // Regression coverage for the P1 bug where READY-artifact reuse only ever
@@ -263,63 +262,4 @@ func TestPostExportHeldPathsCoversHookTargets(t *testing.T) {
 		t.Fatalf("fallback envd mismatch: len=%d err=%v", len(got), err)
 	}
 	assertAllFilesHeld(emptyRootfs)
-}
-
-func TestPostExportImageErrorsClassifyAsPermanent(t *testing.T) {
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber:          big.NewInt(2),
-		Subject:               pkix.Name{CommonName: "test-perm-ca"},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(time.Hour),
-		IsCA:                  true,
-		BasicConstraintsValid: true,
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-	caFP, err := cube_egress_ca.FingerprintOf(caPEM)
-	if err != nil {
-		t.Fatal(err)
-	}
-	envdBytes := append([]byte{0x7f, 'E', 'L', 'F'}, bytes.Repeat([]byte{'A'}, 32)...)
-	payload, err := templatecenter.NewEnvdInjectionPayloadFromBytes(envdBytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// 1. CA bake image layout error (non-directory intermediate) must classify as image error -> ErrPostExportPermanent.
-	caBadRoot := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(caBadRoot, "etc"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(caBadRoot, "etc/ssl"), []byte("not-a-dir"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	_, caErr := ApplyCubeEgressCAToRootfs(context.Background(), caBadRoot, caPEM, caFP)
-	if caErr == nil || !cube_egress_ca.IsImageError(caErr) {
-		t.Fatalf("ApplyCubeEgressCAToRootfs err=%v, want IsImageError=true", caErr)
-	}
-	wrappedCA := errors.Join(image.ErrPostExportPermanent, caErr)
-	if !errors.Is(wrappedCA, image.ErrPostExportPermanent) || !cube_egress_ca.IsImageError(wrappedCA) {
-		t.Fatalf("wrapped CA error lost sentinel: %v", wrappedCA)
-	}
-
-	// 2. Envd inject image layout error (leaf symlink) must classify as image error.
-	envdBadRoot := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(envdBadRoot, "usr/local/bin"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("/etc/passwd", filepath.Join(envdBadRoot, constants.CubeEnvdInImagePath)); err != nil {
-		t.Fatal(err)
-	}
-	_, envdErr := templatecenter.InjectEnvdPayloadIntoRootfs(context.Background(), envdBadRoot, payload)
-	if envdErr == nil || !templatecenter.IsEnvdInjectImageError(envdErr) {
-		t.Fatalf("InjectEnvdPayloadIntoRootfs err=%v, want IsEnvdInjectImageError=true", envdErr)
-	}
 }

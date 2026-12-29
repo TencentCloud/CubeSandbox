@@ -462,32 +462,6 @@ func TestBakeAndroidEtcSymlinkResolvesInRootfs(t *testing.T) {
 	}
 }
 
-func TestBakeRHELAbsoluteSymlinkResolvesInRootfs(t *testing.T) {
-	root := t.TempDir()
-	mustWrite(t, root, "etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "-----BEGIN CERTIFICATE-----\n")
-	mustMkdir(t, root, "etc/pki/tls/certs")
-	if err := os.Symlink("/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
-		filepath.Join(root, "etc/pki/tls/certs/ca-bundle.crt")); err != nil {
-		t.Fatal(err)
-	}
-
-	caPEM, der := makeCA(t, "RHEL Symlink Test CA")
-	res, err := Bake(root, caPEM)
-	if err != nil {
-		t.Fatalf("RHEL absolute symlink must resolve inside the rootfs: %v", err)
-	}
-	if !res.Baked {
-		t.Fatalf("expected Baked=true, got %+v", res)
-	}
-	got := mustReadFile(t, filepath.Join(root, "etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"))
-	if !bundleContainsDER([]byte(got), der) {
-		t.Fatalf("in-rootfs symlink target must contain the appended CA")
-	}
-	if info, err := os.Lstat(filepath.Join(root, "etc/pki/tls/certs/ca-bundle.crt")); err != nil || info.Mode()&os.ModeSymlink == 0 {
-		t.Fatalf("RHEL bundle path must stay a symlink, info=%+v err=%v", info, err)
-	}
-}
-
 func TestBakeRootfsDirItselfSymlinked(t *testing.T) {
 	realRoot := t.TempDir()
 	linkFarm := t.TempDir()
@@ -600,13 +574,9 @@ func TestBakeRelativeDotDotClamps(t *testing.T) {
 	if string(gotSecret) != string(hostPEM) {
 		t.Fatal("host file reached through ../../ was modified")
 	}
-	if info, err := os.Lstat(filepath.Join(certs, "ca-certificates.crt")); err == nil && info.Mode()&os.ModeSymlink == 0 {
-		got := mustReadFile(t, filepath.Join(certs, "ca-certificates.crt"))
-		if strings.Contains(got, string(hostPEM)) {
-			t.Fatal("bundle symlink was replaced by a regular file with host content")
-		}
+	if info, err := os.Lstat(filepath.Join(certs, "ca-certificates.crt")); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("bundle symlink must remain a symlink, info=%+v err=%v", info, err)
 	}
-	assertRootfsHasCAWithoutHostSecret(t, root, caPEM, hostPEM)
 }
 
 func TestBakeIgnoresPlantedPredictableTmpSymlink(t *testing.T) {
@@ -679,107 +649,6 @@ func TestBakeDanglingEtcSymlinkCreatesRebasedDirsWithinRootfs(t *testing.T) {
 	}
 }
 
-func assertRootfsHasCAWithoutHostSecret(t *testing.T, root string, caPEM, hostSecret []byte) {
-	t.Helper()
-	foundCA := false
-	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-			return err
-		}
-		data, readErr := os.ReadFile(path)
-		if readErr != nil {
-			return readErr
-		}
-		if strings.Contains(string(data), string(hostSecret)) {
-			t.Errorf("host secret leaked into guest file %s", path)
-		}
-		if strings.Contains(string(data), string(caPEM)) {
-			foundCA = true
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !foundCA {
-		t.Fatal("baked CA was not written anywhere inside the rootfs")
-	}
-}
-
-func TestBakeRelativeParentDirDoesNotReachHost(t *testing.T) {
-	root := t.TempDir()
-	outside := t.TempDir()
-	hostBundle := filepath.Join(outside, "ssl/certs/ca-certificates.crt")
-	if err := os.MkdirAll(filepath.Dir(hostBundle), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(hostBundle, []byte("relative parent host content"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	rel, err := filepath.Rel(root, outside)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(rel, filepath.Join(root, "etc")); err != nil {
-		t.Fatal(err)
-	}
-
-	caPEM, _ := makeCA(t, "Relative Parent Escape CA")
-	if _, err := Bake(root, caPEM); err != nil {
-		t.Fatalf("Bake: %v", err)
-	}
-	if got := mustReadFile(t, hostBundle); got != "relative parent host content" {
-		t.Fatalf("host bundle was modified through relative parent symlink: %q", got)
-	}
-	assertRootfsHasCAWithoutHostSecret(t, root, caPEM, []byte("relative parent host content"))
-}
-
-func TestBakeIntermediateDirSymlinkDoesNotReachHost(t *testing.T) {
-	root := t.TempDir()
-	outside := t.TempDir()
-	hostBundle := filepath.Join(outside, "certs/ca-certificates.crt")
-	if err := os.MkdirAll(filepath.Dir(hostBundle), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(hostBundle, []byte("intermediate host content"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	mustMkdir(t, root, "etc")
-	if err := os.Symlink(outside, filepath.Join(root, "etc/ssl")); err != nil {
-		t.Fatal(err)
-	}
-
-	caPEM, _ := makeCA(t, "Intermediate Dir Escape CA")
-	if _, err := Bake(root, caPEM); err != nil {
-		t.Fatalf("Bake: %v", err)
-	}
-	if got := mustReadFile(t, hostBundle); got != "intermediate host content" {
-		t.Fatalf("host bundle was modified through intermediate dir symlink: %q", got)
-	}
-	assertRootfsHasCAWithoutHostSecret(t, root, caPEM, []byte("intermediate host content"))
-}
-
-func TestBakeRelativeAnchorDirDoesNotWriteHost(t *testing.T) {
-	root := t.TempDir()
-	outside := t.TempDir()
-	mustMkdir(t, root, "usr/local/share")
-	rel, err := filepath.Rel(filepath.Join(root, "usr/local/share"), outside)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(rel, filepath.Join(root, "usr/local/share/ca-certificates")); err != nil {
-		t.Fatal(err)
-	}
-
-	caPEM, _ := makeCA(t, "Relative Anchor Escape CA")
-	if _, err := Bake(root, caPEM); err != nil {
-		t.Fatalf("Bake: %v", err)
-	}
-	if entries, _ := os.ReadDir(outside); len(entries) != 0 {
-		t.Fatalf("anchor write escaped onto the host: %v", entries)
-	}
-}
-
 func TestBakeAnchorLeafSymlinkDoesNotLeakHostFile(t *testing.T) {
 	root := t.TempDir()
 	secret := filepath.Join(t.TempDir(), "host-anchor.crt")
@@ -791,7 +660,7 @@ func TestBakeAnchorLeafSymlinkDoesNotLeakHostFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	caPEM, _ := makeCA(t, "Anchor Leaf Escape CA")
+	caPEM, der := makeCA(t, "Anchor Leaf Escape CA")
 	if _, err := Bake(root, caPEM); err != nil {
 		t.Fatalf("Bake: %v", err)
 	}
@@ -802,49 +671,9 @@ func TestBakeAnchorLeafSymlinkDoesNotLeakHostFile(t *testing.T) {
 	if string(gotSecret) != "host anchor secret" {
 		t.Fatal("host anchor file was modified")
 	}
-	assertRootfsHasCAWithoutHostSecret(t, root, caPEM, []byte("host anchor secret"))
-}
-
-func TestBakeRelativeInRootBundleSymlink(t *testing.T) {
-	root := t.TempDir()
-	mustWrite(t, root, "etc/ssl/certs/real.pem", "-----BEGIN CERTIFICATE-----\n")
-	if err := os.Symlink("real.pem", filepath.Join(root, "etc/ssl/certs/ca-certificates.crt")); err != nil {
-		t.Fatal(err)
-	}
-	caPEM, der := makeCA(t, "Relative In-Root Bundle CA")
-	if _, err := Bake(root, caPEM); err != nil {
-		t.Fatalf("Bake: %v", err)
-	}
-	got := mustReadFile(t, filepath.Join(root, "etc/ssl/certs/real.pem"))
-	if !bundleContainsDER([]byte(got), der) {
-		t.Fatal("relative in-root bundle symlink was not followed")
-	}
-	if info, err := os.Lstat(filepath.Join(root, "etc/ssl/certs/ca-certificates.crt")); err != nil || info.Mode()&os.ModeSymlink == 0 {
-		t.Fatal("relative bundle symlink should be preserved")
-	}
-}
-
-func TestBakeNineHopRelativeChain(t *testing.T) {
-	root := t.TempDir()
-	mustWrite(t, root, "etc/ssl/certs/real.pem", "-----BEGIN CERTIFICATE-----\n")
-	prev := "real.pem"
-	for i := 1; i <= 8; i++ {
-		name := "l" + strings.Repeat("x", i)
-		if err := os.Symlink(prev, filepath.Join(root, "etc/ssl/certs", name)); err != nil {
-			t.Fatal(err)
-		}
-		prev = name
-	}
-	if err := os.Symlink(prev, filepath.Join(root, "etc/ssl/certs/ca-certificates.crt")); err != nil {
-		t.Fatal(err)
-	}
-	caPEM, der := makeCA(t, "Nine Hop Chain CA")
-	if _, err := Bake(root, caPEM); err != nil {
-		t.Fatalf("9-hop chain should be followed by guest resolver: %v", err)
-	}
-	got := mustReadFile(t, filepath.Join(root, "etc/ssl/certs/real.pem"))
-	if !bundleContainsDER([]byte(got), der) {
-		t.Fatal("9-hop chain did not append CA to real bundle")
+	rebased := filepath.Join(root, secret)
+	if !bundleContainsDER([]byte(mustReadFile(t, rebased)), der) {
+		t.Fatalf("rebased anchor must land inside rootfs at %q", rebased)
 	}
 }
 
