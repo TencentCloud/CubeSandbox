@@ -256,6 +256,8 @@ var plainSnapshotArg = regexp.MustCompile(`^[a-zA-Z0-9_.,:-]+$`)
 
 func snapshotNextPageCommand(c *cli.Context, wide bool, token string) string {
 	args := []string{"cubemastercli"}
+	// Keep this list in sync with the connection flags in cubemastercli/app/main.go.
+	// Only include values safe to print to stderr.
 	for _, name := range []string{"address", "port", "timeout"} {
 		if c.GlobalIsSet(name) {
 			args = append(args, "--"+name, c.GlobalString(name))
