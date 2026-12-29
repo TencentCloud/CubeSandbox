@@ -49,15 +49,15 @@
 --               policies. This lets local tests exercise the full
 --               admin → access_phase path without needing an
 --               external admin server.
---   "pending" — bootstrap fetch in flight (init_worker scheduled
---               a timer that hasn't completed). Fail CLOSED: return
---               403. CubeEgress is the outbound security boundary
---               for untrusted sandbox code, so serving traffic
---               without policies would let a sandbox bypass
---               host/SNI/method/path controls during every startup
---               or restart window. bootstrap.lua's own header says
---               cube-egress MUST NOT serve data-plane traffic
---               without policies; this gate enforces that invariant.
+--   "pending" — bootstrap fetch in flight on a cold start
+--               (init_worker scheduled a timer that hasn't
+--               completed). Fail CLOSED: return 403. CubeEgress is
+--               the outbound security boundary for untrusted
+--               sandbox code, so serving traffic without policies
+--               would let a sandbox bypass host/SNI/method/path
+--               controls during every startup window. An nginx
+--               reload keeps ready/skipped: policy_store already
+--               holds the last successful dump.
 --   "unknown" — meta_store unavailable (shouldn't happen). Same
 --               fail-closed as "pending"; a missing meta_store means
 --               we also can't safely look up policies.

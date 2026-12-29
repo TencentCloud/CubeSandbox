@@ -36,7 +36,8 @@ test-lua:
 		luajit tests/bpf_session_test.lua && \
 		luajit tests/bpf_seccomp_filter_test.lua && \
 		luajit tests/l3_fallback_test.lua && \
-		luajit tests/audit_reason_test.lua
+		luajit tests/audit_reason_test.lua && \
+		luajit tests/bootstrap_reload_test.lua
 
 .PHONY: test-lua-bpf
 test-lua-bpf:
