@@ -21,6 +21,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 const testSandboxID = "sb-test-001"
@@ -503,6 +505,23 @@ func TestParseLine(t *testing.T) {
 	if stdoutCalls != 1 || stderrCalls != 1 || resultCalls != 1 || errorCalls != 1 {
 		t.Fatalf("callback counts=%d/%d/%d/%d", stdoutCalls, stderrCalls, resultCalls, errorCalls)
 	}
+}
+
+func TestParseLineAcceptsNumericTimestamps(t *testing.T) {
+	execution := &Execution{}
+	var stdout, stderr []OutputMessage
+	opts := RunCodeOptions{
+		OnStdout: func(msg OutputMessage) { stdout = append(stdout, msg) },
+		OnStderr: func(msg OutputMessage) { stderr = append(stderr, msg) },
+	}
+	parseLine(execution, []byte(`{"type":"stdout","text":"hello\n","timestamp":123}`), opts)
+	parseLine(execution, []byte(`{"type":"stderr","text":"warn\n","timestamp":1735123456789123456}`), opts)
+	parseLine(execution, []byte(`{"type":"stdout","text":"control","timestamp":"t1"}`), opts)
+
+	require.Equal(t, []string{"hello\n", "control"}, execution.Logs.Stdout)
+	require.Equal(t, []string{"warn\n"}, execution.Logs.Stderr)
+	require.Equal(t, []OutputMessage{{Text: "hello\n", Timestamp: "123"}, {Text: "control", Timestamp: "t1"}}, stdout)
+	require.Equal(t, []OutputMessage{{Text: "warn\n", Timestamp: "1735123456789123456", IsStderr: true}}, stderr)
 }
 
 func TestParseLineAcceptsStringTraceback(t *testing.T) {

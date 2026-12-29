@@ -9,6 +9,21 @@ import (
 	"io"
 )
 
+type outputTimestamp string
+
+func (t *outputTimestamp) UnmarshalJSON(data []byte) error {
+	if data[0] == '"' {
+		return json.Unmarshal(data, (*string)(t))
+	}
+
+	var number json.Number
+	if err := json.Unmarshal(data, &number); err != nil {
+		return err
+	}
+	*t = outputTimestamp(number)
+	return nil
+}
+
 func parseStream(r io.Reader, execution *Execution, opts RunCodeOptions) error {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
@@ -48,27 +63,27 @@ func parseLine(execution *Execution, line []byte, opts RunCodeOptions) {
 		}
 	case "stdout":
 		var event struct {
-			Text      string `json:"text"`
-			Timestamp string `json:"timestamp"`
+			Text      string          `json:"text"`
+			Timestamp outputTimestamp `json:"timestamp"`
 		}
 		if err := json.Unmarshal(line, &event); err != nil {
 			return
 		}
 		execution.Logs.Stdout = append(execution.Logs.Stdout, event.Text)
 		if opts.OnStdout != nil {
-			opts.OnStdout(OutputMessage{Text: event.Text, Timestamp: event.Timestamp})
+			opts.OnStdout(OutputMessage{Text: event.Text, Timestamp: string(event.Timestamp)})
 		}
 	case "stderr":
 		var event struct {
-			Text      string `json:"text"`
-			Timestamp string `json:"timestamp"`
+			Text      string          `json:"text"`
+			Timestamp outputTimestamp `json:"timestamp"`
 		}
 		if err := json.Unmarshal(line, &event); err != nil {
 			return
 		}
 		execution.Logs.Stderr = append(execution.Logs.Stderr, event.Text)
 		if opts.OnStderr != nil {
-			opts.OnStderr(OutputMessage{Text: event.Text, Timestamp: event.Timestamp, IsStderr: true})
+			opts.OnStderr(OutputMessage{Text: event.Text, Timestamp: string(event.Timestamp), IsStderr: true})
 		}
 	case "error":
 		var event struct {
