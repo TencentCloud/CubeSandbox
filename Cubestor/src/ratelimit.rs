@@ -33,6 +33,7 @@ use crate::core::{Error, Result};
 thread_local! {
     static DEFER: Cell<bool> = const { Cell::new(false) };
     static FORCE_CHARGE: Cell<bool> = const { Cell::new(false) };
+    static NO_DEFER_DEPTH: Cell<u32> = const { Cell::new(0) };
     static BUDGET_DEPTH: Cell<u32> = const { Cell::new(0) };
     static IO_STARTED: Cell<bool> = const { Cell::new(false) };
 }
@@ -79,6 +80,37 @@ impl Drop for ForceChargeGuard {
 
 fn force_charging() -> bool {
     FORCE_CHARGE.with(|flag| flag.get())
+}
+
+/// Disables deferred shared-recovery retries for the remainder of a request
+/// once local mutations have already begun, preventing partial-write replays.
+pub(crate) struct NoDeferGuard;
+
+impl NoDeferGuard {
+    pub(crate) fn enter() -> Self {
+        NO_DEFER_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for NoDeferGuard {
+    fn drop(&mut self) {
+        NO_DEFER_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// Returns true when the current thread is inside a frontend worker's
+/// `DeferGuard` and has not entered a non-replayable write phase.
+#[inline]
+pub(crate) fn can_defer_shared() -> bool {
+    deferring() && !force_charging() && NO_DEFER_DEPTH.with(|depth| depth.get() == 0)
+}
+
+/// Returns true when draining a stopping device on a shared worker thread
+/// (`ForceChargeGuard`). Shared recovery must fail fast instead of blocking.
+#[inline]
+pub(crate) fn is_force_charging() -> bool {
+    force_charging()
 }
 
 /// One session request. The first storage charge may wait or return throttle.

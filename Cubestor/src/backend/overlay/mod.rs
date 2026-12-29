@@ -526,3 +526,342 @@ impl Backend for OverlayBackend {
         self.state.flush_all_and_drain();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::overlay::format::{
+        local_header_store, volume_image_len, CubestorInfo, CUBESTOR_HEADER_SIZE,
+    };
+    use crate::backend::overlay::shared::{SharedCapabilities, SharedVolume};
+    use crate::core::IoFlags;
+    use crate::frontend::nbd::protocol::{
+        NBD_CMD_DISC, NBD_CMD_READ, NBD_CMD_WRITE, NBD_FLAG_C_FIXED_NEWSTYLE, NBD_FLAG_C_NO_ZEROES,
+        NBD_MAGIC, NBD_OPT_GO, NBD_REP_ACK, NBD_REP_INFO, NBD_REQUEST_MAGIC,
+        NBD_SIMPLE_REPLY_MAGIC,
+    };
+    use crate::frontend::nbd::{NbdConfig, NbdServer};
+    use crate::io_util::{pwrite_full, read_header};
+    use std::io::{self, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    struct ToggleVol {
+        inner: Box<dyn SharedVolume>,
+        down: Arc<AtomicBool>,
+    }
+
+    impl SharedVolume for ToggleVol {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            if self.down.load(Ordering::Acquire) {
+                return Err(io::Error::from_raw_os_error(libc::ENOTCONN));
+            }
+            self.inner.read_at(offset, buf)
+        }
+        fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+            self.inner.write_at(offset, buf)
+        }
+        fn get_size(&self) -> io::Result<u64> {
+            self.inner.get_size()
+        }
+        fn sync_data(&self) -> io::Result<()> {
+            self.inner.sync_data()
+        }
+    }
+
+    struct ToggleStore {
+        inner: DirectoryShared,
+        down: Arc<AtomicBool>,
+    }
+
+    impl SharedStore for ToggleStore {
+        fn capabilities(&self) -> SharedCapabilities {
+            self.inner.capabilities()
+        }
+        fn open_volume(&self, name: &str, writable: bool) -> Result<Box<dyn SharedVolume>> {
+            if self.down.load(Ordering::Acquire) {
+                return Err(Error::new(libc::ENOTCONN, "shared outage"));
+            }
+            Ok(Box::new(ToggleVol {
+                inner: self.inner.open_volume(name, writable)?,
+                down: Arc::clone(&self.down),
+            }))
+        }
+        fn list_volumes(&self) -> Result<Vec<String>> {
+            self.inner.list_volumes()
+        }
+    }
+
+    fn nbd_connect(addr: std::net::SocketAddr, export: &str) -> TcpStream {
+        let mut sock = TcpStream::connect(addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sock.set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut init = [0u8; 18];
+        sock.read_exact(&mut init).unwrap();
+        assert_eq!(
+            u64::from_be_bytes(init[0..8].try_into().unwrap()),
+            NBD_MAGIC
+        );
+        let cflags = NBD_FLAG_C_FIXED_NEWSTYLE | NBD_FLAG_C_NO_ZEROES;
+        sock.write_all(&cflags.to_be_bytes()).unwrap();
+
+        let nb = export.as_bytes();
+        let mut body = Vec::with_capacity(6 + nb.len());
+        body.extend_from_slice(&(nb.len() as u32).to_be_bytes());
+        body.extend_from_slice(nb);
+        body.extend_from_slice(&0u16.to_be_bytes());
+        let mut opt = Vec::with_capacity(16 + body.len());
+        opt.extend_from_slice(&0x4948_4156_454F_5054u64.to_be_bytes());
+        opt.extend_from_slice(&NBD_OPT_GO.to_be_bytes());
+        opt.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        opt.extend_from_slice(&body);
+        sock.write_all(&opt).unwrap();
+
+        loop {
+            let mut hdr = [0u8; 20];
+            sock.read_exact(&mut hdr).unwrap();
+            let rep = u32::from_be_bytes(hdr[12..16].try_into().unwrap());
+            let len = u32::from_be_bytes(hdr[16..20].try_into().unwrap()) as usize;
+            let mut payload = vec![0u8; len];
+            if len > 0 {
+                sock.read_exact(&mut payload).unwrap();
+            }
+            if rep == NBD_REP_ACK {
+                break;
+            }
+            assert_eq!(rep, NBD_REP_INFO, "unexpected NBD option reply {rep:#x}");
+        }
+        sock
+    }
+
+    fn nbd_pread(sock: &mut TcpStream, handle: u64, offset: u64, len: u32) -> Vec<u8> {
+        let mut req = [0u8; 28];
+        req[0..4].copy_from_slice(&NBD_REQUEST_MAGIC.to_be_bytes());
+        req[6..8].copy_from_slice(&NBD_CMD_READ.to_be_bytes());
+        req[8..16].copy_from_slice(&handle.to_be_bytes());
+        req[16..24].copy_from_slice(&offset.to_be_bytes());
+        req[24..28].copy_from_slice(&len.to_be_bytes());
+        sock.write_all(&req).unwrap();
+
+        let mut rep = [0u8; 16];
+        sock.read_exact(&mut rep).unwrap();
+        assert_eq!(
+            u32::from_be_bytes(rep[0..4].try_into().unwrap()),
+            NBD_SIMPLE_REPLY_MAGIC
+        );
+        assert_eq!(u32::from_be_bytes(rep[4..8].try_into().unwrap()), 0);
+        let mut data = vec![0u8; len as usize];
+        sock.read_exact(&mut data).unwrap();
+        data
+    }
+
+    fn nbd_pwrite(sock: &mut TcpStream, handle: u64, offset: u64, data: &[u8]) {
+        let mut req = [0u8; 28];
+        req[0..4].copy_from_slice(&NBD_REQUEST_MAGIC.to_be_bytes());
+        req[6..8].copy_from_slice(&NBD_CMD_WRITE.to_be_bytes());
+        req[8..16].copy_from_slice(&handle.to_be_bytes());
+        req[16..24].copy_from_slice(&offset.to_be_bytes());
+        req[24..28].copy_from_slice(&(data.len() as u32).to_be_bytes());
+        sock.write_all(&req).unwrap();
+        sock.write_all(data).unwrap();
+
+        let mut rep = [0u8; 16];
+        sock.read_exact(&mut rep).unwrap();
+        assert_eq!(
+            u32::from_be_bytes(rep[0..4].try_into().unwrap()),
+            NBD_SIMPLE_REPLY_MAGIC
+        );
+        assert_eq!(u32::from_be_bytes(rep[4..8].try_into().unwrap()), 0);
+    }
+
+    fn nbd_disc(sock: &mut TcpStream) {
+        let mut req = [0u8; 28];
+        req[0..4].copy_from_slice(&NBD_REQUEST_MAGIC.to_be_bytes());
+        req[6..8].copy_from_slice(&NBD_CMD_DISC.to_be_bytes());
+        let _ = sock.write_all(&req);
+    }
+
+    fn write_empty_local_image(
+        dir: &Path,
+        name: &str,
+        virtual_size: u64,
+        uuid: Option<[u8; 16]>,
+        full: bool,
+    ) {
+        let mut info = CubestorInfo::new_empty(virtual_size, name, "").unwrap();
+        if let Some(u) = uuid {
+            info.uuid = u;
+        }
+        if full {
+            info.global_flags |= crate::backend::overlay::format::CUBESTOR_G_F_FULL;
+        }
+        info.local_header_present = true;
+        let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+        info.store(&mut raw);
+        let mut lraw = [0u8; CUBESTOR_HEADER_SIZE];
+        local_header_store(&mut lraw, &info);
+        let min_len = volume_image_len(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            info.chunk_count,
+        );
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(dir.join(name))
+            .unwrap();
+        f.set_len(min_len).unwrap();
+        pwrite_full(f.as_raw_fd(), &raw, 0).unwrap();
+        pwrite_full(f.as_raw_fd(), &lraw, info.local_header_begin).unwrap();
+    }
+
+    #[test]
+    fn nbd_dual_volume_local_hits_stay_responsive_during_shared_outage() {
+        let root = std::env::temp_dir().join(format!(
+            "cubestor-nbd-isolation-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let local = root.join("local");
+        let shared = root.join("shared");
+        let seed_local = root.join("seed");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&seed_local).unwrap();
+
+        let virtual_size = 64 * 1024;
+        // Volume A: overlay volume whose pages are written/read locally (100% local hits).
+        write_empty_local_image(&seed_local, "vol-a", virtual_size, None, true);
+        std::fs::copy(seed_local.join("vol-a"), shared.join("vol-a")).unwrap();
+        let shdr_a = read_header(
+            std::fs::File::open(shared.join("vol-a"))
+                .unwrap()
+                .as_raw_fd(),
+        )
+        .unwrap();
+        write_empty_local_image(&local, "vol-a", virtual_size, Some(shdr_a.uuid), false);
+
+        // Volume B: shared image seeded with 0xCC on page 0 + clean local overlay.
+        let shared_payload = vec![0xCCu8; 4096];
+        write_empty_local_image(&seed_local, "vol-b", virtual_size, None, true);
+        {
+            let seed = crate::backend::local::LocalBackend::open(&seed_local, false).unwrap();
+            let s = seed.open("vol-b", false).unwrap();
+            s.pwrite(&shared_payload, 0, IoFlags::default()).unwrap();
+            s.flush().unwrap();
+            drop(s);
+            seed.shutdown();
+        }
+        std::fs::copy(seed_local.join("vol-b"), shared.join("vol-b")).unwrap();
+        let shdr = read_header(
+            std::fs::File::open(shared.join("vol-b"))
+                .unwrap()
+                .as_raw_fd(),
+        )
+        .unwrap();
+        write_empty_local_image(&local, "vol-b", virtual_size, Some(shdr.uuid), false);
+
+        let down = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let raw_store = Arc::new(ToggleStore {
+            inner: DirectoryShared::open(&shared).unwrap(),
+            down: Arc::clone(&down),
+        });
+        let recovering: Arc<dyn SharedStore> = Arc::new(RecoveringSharedStore::new(
+            raw_store,
+            SharedRetryPolicy::daemon(None, Arc::clone(&shutdown)),
+        ));
+        let backend = Arc::new(
+            finish_open(
+                local.clone(),
+                String::new(),
+                true,
+                recovering,
+                false,
+                false,
+                0,
+                shutdown,
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        // Only 2 NBD workers while 4 concurrent clients stall on Volume B's
+        // shared outage -> proves workers are NOT blocked during recovery.
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: addr,
+                threads: Some(2),
+                conn_batch: 4,
+                readonly: false,
+                max_io_size: None,
+            },
+            backend,
+        )
+        .unwrap();
+
+        // Connect Volume A (already warm locally) and 4 Volume B clients while
+        // healthy, then inject the shared outage before issuing Volume B cold reads.
+        let mut a_sock = nbd_connect(addr, "vol-a");
+        nbd_pwrite(&mut a_sock, 99, 0, &vec![0xAAu8; 4096]);
+        let mut b_socks = Vec::new();
+        for _ in 0..4 {
+            b_socks.push(nbd_connect(addr, "vol-b"));
+        }
+        down.store(true, Ordering::Release);
+
+        let mut b_handles = Vec::new();
+        for (idx, mut sock) in b_socks.into_iter().enumerate() {
+            b_handles.push(thread::spawn(move || {
+                let got = nbd_pread(&mut sock, idx as u64 + 1, 0, 4096);
+                nbd_disc(&mut sock);
+                got
+            }));
+        }
+
+        // Give all 4 Volume B cold reads time to enter the outage and park.
+        thread::sleep(Duration::from_millis(60));
+
+        // Meanwhile Volume A (100% local hits) must stay completely responsive!
+        let a_started = Instant::now();
+        for i in 0..20u64 {
+            let pat = vec![(i as u8).wrapping_add(1); 4096];
+            nbd_pwrite(&mut a_sock, 100 + i, 0, &pat);
+            let got = nbd_pread(&mut a_sock, 200 + i, 0, 4096);
+            assert_eq!(got, pat);
+        }
+        nbd_disc(&mut a_sock);
+        assert!(
+            a_started.elapsed() < Duration::from_secs(1),
+            "Volume A local I/O was stalled during Volume B shared outage: {:?}",
+            a_started.elapsed()
+        );
+
+        // Heal shared storage: all 4 parked Volume B cold reads must recover
+        // transparently and return the exact shared payload.
+        down.store(false, Ordering::Release);
+        for h in b_handles {
+            let got = h.join().expect("Volume B reader panicked");
+            assert_eq!(got, shared_payload);
+        }
+
+        srv.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

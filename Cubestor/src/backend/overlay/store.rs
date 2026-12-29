@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize,
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::core::{Error, Extent, IoFlags, ReadCache, Result, Session, SessionInfo};
-use crate::ratelimit::{RequestBudget, RwLimit, StorageRateLimit};
+use crate::ratelimit::{NoDeferGuard, RequestBudget, RwLimit, StorageRateLimit};
 
 use super::format::{
     alloc_page_count, alloc_page_for_block, bitmap_bytes, chunk_alloc_bitmap_begin,
@@ -1195,12 +1195,15 @@ impl SharedReader {
     fn read_data(&self, first_page: u64, start_blk: u32, dst: &mut [u8]) -> Result<()> {
         let off = self.data_begin_for_page(first_page)?
             + (u64::from(start_blk) - 1) * u64::from(self.block_size);
-        self.storage
-            .shared
-            .read
-            .charge_request(1, dst.len() as u64)?;
-        volume_read(self.volume.as_ref(), off, dst)
-            .map_err(|e| Error::from_io(&format!("pread shared {}", self.name), e))?;
+        let bytes = dst.len() as u64;
+        self.storage.shared.read.charge_request(1, bytes)?;
+        if let Err(e) = volume_read(self.volume.as_ref(), off, dst) {
+            let err = Error::from_io(&format!("pread shared {}", self.name), e);
+            if err.is_throttle() {
+                self.storage.shared.read.refund(1, bytes);
+            }
+            return Err(err);
+        }
         self.sync_mount_gen();
         Ok(())
     }
@@ -2957,12 +2960,18 @@ impl Image {
                 self.name
             )));
         }
-        self.charge_shared_read(buf.len() as u64)?;
+        let bytes = buf.len() as u64;
+        self.charge_shared_read(bytes)?;
         let off =
             self.data_begin_for_page(page)? + (u64::from(blk) - 1) * u64::from(self.block_size);
         let volume = self.shared.as_deref().expect("shared volume");
-        volume_read(volume, off, buf)
-            .map_err(|e| Error::from_io(&format!("pread shared {}", self.name), e))?;
+        if let Err(e) = volume_read(volume, off, buf) {
+            let err = Error::from_io(&format!("pread shared {}", self.name), e);
+            if err.is_throttle() {
+                self.storage.shared.read.refund(1, bytes);
+            }
+            return Err(err);
+        }
         self.verify_shared_page(page, buf, policy)?;
         Ok(true)
     }
@@ -5599,6 +5608,7 @@ impl ExportSession {
         let mut pagebuf: Option<Vec<u8>> = None;
         let mut pos = 0usize;
         let mut rem = buf.len();
+        let mut _mutated_local: Option<NoDeferGuard> = None;
 
         let head_off = (offset % (blk as u64)) as usize;
         if rem > 0 && (head_off != 0 || rem < blk) {
@@ -5608,6 +5618,7 @@ impl ExportSession {
             self.write_partial_page(page, scratch, |s| {
                 s[head_off..head_off + n].copy_from_slice(&buf[pos..pos + n]);
             })?;
+            _mutated_local = Some(NoDeferGuard::enter());
             pos += n;
             offset += n as u64;
             rem -= n;
@@ -5618,6 +5629,9 @@ impl ExportSession {
             let full_bytes = full_pages * blk;
             let start_page = offset / (blk as u64);
             self.write_aligned_pages(start_page, &buf[pos..pos + full_bytes], blk, chunk_blocks)?;
+            if _mutated_local.is_none() {
+                _mutated_local = Some(NoDeferGuard::enter());
+            }
             pos += full_bytes;
             offset += full_bytes as u64;
             rem -= full_bytes;
@@ -5641,12 +5655,16 @@ impl ExportSession {
         chunk_blocks: u32,
     ) -> Result<()> {
         let cblk = u64::from(chunk_blocks.max(1));
+        let mut _mutated_local: Option<NoDeferGuard> = None;
         while !buf.is_empty() {
             let rem_pages = buf.len() / blk;
             let in_chunk_rem = (cblk - (start_page % cblk)) as usize;
             let count = rem_pages.min(MAX_BATCH_PAGES).min(in_chunk_rem);
             let batch_bytes = count * blk;
             self.write_aligned_batch(start_page, &buf[..batch_bytes], count, blk)?;
+            if _mutated_local.is_none() {
+                _mutated_local = Some(NoDeferGuard::enter());
+            }
             start_page += count as u64;
             buf = &buf[batch_bytes..];
         }
@@ -6126,6 +6144,7 @@ impl ExportSession {
         let blk = block_size as usize;
         let mut rem = count as usize;
         let mut pagebuf: Option<Vec<u8>> = None;
+        let mut _mutated_local: Option<NoDeferGuard> = None;
 
         let head_off = (offset % (block_size as u64)) as usize;
         if rem > 0 && (head_off != 0 || rem < blk) {
@@ -6135,6 +6154,7 @@ impl ExportSession {
             self.write_partial_page(page, scratch, |s| {
                 s[head_off..head_off + n].fill(0);
             })?;
+            _mutated_local = Some(NoDeferGuard::enter());
             offset += n as u64;
             rem -= n;
         }
@@ -6143,6 +6163,9 @@ impl ExportSession {
         if full_pages > 0 {
             let start_page = offset / (block_size as u64);
             self.write_zeroes_aligned_pages(start_page, full_pages, blk, chunk_blocks, !no_hole)?;
+            if _mutated_local.is_none() {
+                _mutated_local = Some(NoDeferGuard::enter());
+            }
             let full_bytes = full_pages * blk;
             offset += full_bytes as u64;
             rem -= full_bytes;
@@ -6167,6 +6190,7 @@ impl ExportSession {
         punch: bool,
     ) -> Result<()> {
         let cblk = u64::from(chunk_blocks.max(1));
+        let mut _mutated_local: Option<NoDeferGuard> = None;
         while remaining_pages > 0 {
             let in_chunk_rem = (cblk - (start_page % cblk)) as usize;
             let chunk_take = remaining_pages.min(in_chunk_rem);
@@ -6180,6 +6204,9 @@ impl ExportSession {
                 chunk_take.min(MAX_BATCH_PAGES)
             };
             self.write_zeroes_aligned_batch(start_page, count, blk, punch)?;
+            if _mutated_local.is_none() {
+                _mutated_local = Some(NoDeferGuard::enter());
+            }
             start_page += count as u64;
             remaining_pages -= count;
         }
@@ -6190,6 +6217,9 @@ impl ExportSession {
         if owned.is_empty() {
             return Ok(());
         }
+        // Local data blocks were already zeroed/punched; never defer this
+        // commit phase back to the frontend.
+        let _no_defer = NoDeferGuard::enter();
         let sr = {
             let img = read_unpoison(&self.img.inner);
             if !img.block_remap && img.has_shared() {
@@ -11951,5 +11981,185 @@ mod tests {
         }
         assert!(!state.shared_meta_cache.has_page(key));
         assert_eq!(state.shared_meta_cache_used_bytes(), 0);
+    }
+
+    #[test]
+    fn shared_outage_defer_refunds_ratelimit_tokens() {
+        use crate::backend::overlay::shared::{
+            DirectoryShared, RecoveringSharedStore, SharedCapabilities, SharedRetryPolicy,
+            SharedStore, SharedVolume, ShutdownSignal,
+        };
+        use crate::ratelimit::{DeferGuard, RwLimit, StorageRateLimit};
+        use std::time::Duration;
+
+        struct OutageVol {
+            inner: Box<dyn SharedVolume>,
+            outage: Arc<AtomicBool>,
+        }
+        impl SharedVolume for OutageVol {
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+                if self.outage.load(Ordering::Acquire) {
+                    return Err(io::Error::from_raw_os_error(libc::ENOTCONN));
+                }
+                self.inner.read_at(offset, buf)
+            }
+            fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+                self.inner.write_at(offset, buf)
+            }
+            fn get_size(&self) -> io::Result<u64> {
+                self.inner.get_size()
+            }
+            fn sync_data(&self) -> io::Result<()> {
+                self.inner.sync_data()
+            }
+        }
+        struct OutageStore {
+            inner: DirectoryShared,
+            outage: Arc<AtomicBool>,
+        }
+        impl SharedStore for OutageStore {
+            fn capabilities(&self) -> SharedCapabilities {
+                self.inner.capabilities()
+            }
+            fn open_volume(&self, name: &str, writable: bool) -> Result<Box<dyn SharedVolume>> {
+                if self.outage.load(Ordering::Acquire) {
+                    return Err(Error::new(libc::ENOTCONN, "injected outage"));
+                }
+                Ok(Box::new(OutageVol {
+                    inner: self.inner.open_volume(name, writable)?,
+                    outage: Arc::clone(&self.outage),
+                }))
+            }
+            fn list_volumes(&self) -> Result<Vec<String>> {
+                self.inner.list_volumes()
+            }
+        }
+
+        let dir = TempDir::new("defer-ratelimit-refund");
+        let local = dir.path().join("local");
+        let shared = dir.path().join("shared");
+        fs::create_dir_all(&local).unwrap();
+        fs::create_dir_all(&shared).unwrap();
+
+        let virtual_size = 64 * 1024;
+        let page_data = vec![0x5Au8; 4096];
+        // Build a valid shared image containing page 0 = 0x5A, then pair a clean local overlay.
+        {
+            let tmp_local = dir.path().join("seed-local");
+            fs::create_dir_all(&tmp_local).unwrap();
+            let mut sinfo = CubestorInfo::new_empty(virtual_size, "vol", "").unwrap();
+            sinfo.global_flags |= CUBESTOR_G_F_FULL;
+            sinfo.local_header_present = true;
+            let mut sraw = [0u8; CUBESTOR_HEADER_SIZE];
+            sinfo.store(&mut sraw);
+            let mut slraw = [0u8; CUBESTOR_HEADER_SIZE];
+            local_header_store(&mut slraw, &sinfo);
+            let min_len = volume_image_len(
+                sinfo.chunk_meta_offset,
+                sinfo.chunk_meta_bytes,
+                sinfo.chunk_blocks,
+                sinfo.block_size,
+                sinfo.chunk_count,
+            );
+            let sf = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(tmp_local.join("vol"))
+                .unwrap();
+            sf.set_len(min_len).unwrap();
+            pwrite_full(sf.as_raw_fd(), &sraw, 0).unwrap();
+            pwrite_full(sf.as_raw_fd(), &slraw, sinfo.local_header_begin).unwrap();
+            drop(sf);
+
+            let seed = crate::backend::local::LocalBackend::open(&tmp_local, false).unwrap();
+            let s = seed.open("vol", false).unwrap();
+            s.pwrite(&page_data, 0, IoFlags::default()).unwrap();
+            s.flush().unwrap();
+            drop(s);
+            seed.shutdown();
+            fs::copy(tmp_local.join("vol"), shared.join("vol")).unwrap();
+
+            let shdr = crate::io_util::read_header(
+                fs::File::open(shared.join("vol")).unwrap().as_raw_fd(),
+            )
+            .unwrap();
+            let mut linfo = CubestorInfo::new_empty(virtual_size, "vol", "").unwrap();
+            linfo.uuid = shdr.uuid;
+            linfo.local_header_present = true;
+            let mut lraw = [0u8; CUBESTOR_HEADER_SIZE];
+            linfo.store(&mut lraw);
+            let mut llraw = [0u8; CUBESTOR_HEADER_SIZE];
+            local_header_store(&mut llraw, &linfo);
+            let lf = fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(local.join("vol"))
+                .unwrap();
+            lf.set_len(min_len).unwrap();
+            pwrite_full(lf.as_raw_fd(), &lraw, 0).unwrap();
+            pwrite_full(lf.as_raw_fd(), &llraw, linfo.local_header_begin).unwrap();
+        }
+
+        let outage = Arc::new(AtomicBool::new(false));
+        let raw = Arc::new(OutageStore {
+            inner: DirectoryShared::open(&shared).unwrap(),
+            outage: Arc::clone(&outage),
+        });
+        let recovering: Arc<dyn SharedStore> = Arc::new(RecoveringSharedStore::new(
+            raw,
+            SharedRetryPolicy::daemon(None, Arc::new(ShutdownSignal::new())),
+        ));
+
+        let local_dirfd = crate::io_util::open_path(
+            &local,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        // Tight 1-IOPS limits on both volume read and storage shared read:
+        // if deferred shared-outage retries leaked tokens, the first read
+        // after recovery would be rate-limited.
+        let vol_limit = RwLimit::new(1, 0, 0, 0);
+        let storage_limit = StorageRateLimit {
+            local: RwLimit::unlimited(),
+            shared: RwLimit::new(1, 0, 0, 0),
+        };
+        let mut state_inner = CubestorState::new(
+            local.to_string_lossy().into_owned(),
+            shared.to_string_lossy().into_owned(),
+            false,
+            local_dirfd,
+            recovering,
+            false,
+            false,
+            0,
+        )
+        .unwrap();
+        state_inner.install_limits(vol_limit, storage_limit);
+        let state = Arc::new(state_inner);
+        let sess = state.open_session("vol", false).unwrap();
+
+        // Trigger shared outage under DeferGuard: repeated deferred reads must
+        // refund both volume and storage.shared read tokens.
+        outage.store(true, Ordering::Release);
+        let _defer = DeferGuard::enter();
+        for _ in 0..5 {
+            let mut buf = [0u8; 4096];
+            let err = sess.pread(&mut buf, 0).unwrap_err();
+            assert!(err.is_throttle(), "expected throttle during outage: {err}");
+        }
+
+        // Heal outage and wait for the 20ms recovery backoff window.
+        outage.store(false, Ordering::Release);
+        std::thread::sleep(Duration::from_millis(35));
+
+        let mut buf = [0u8; 4096];
+        sess.pread(&mut buf, 0)
+            .expect("read after outage recovery must not be starved by leaked tokens");
+        assert_eq!(buf, page_data.as_slice());
     }
 }
