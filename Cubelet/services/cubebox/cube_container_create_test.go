@@ -1577,6 +1577,7 @@ func TestRunContainerFailsBeforeSpawnWhenIntentSaveFails(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, ret.IsErrorCode(err, errorcode.ErrorCode_UpdateLocalMetaDataFailed))
 	assert.Contains(t, err.Error(), "record shim intent")
+	assert.False(t, sandboxMayHoldImageDevice(sb), "failed intent save must allow image release")
 	assert.Zero(t, newTaskCalls, "a shim must not be spawned when the intent never became durable")
 	assert.Equal(t, 1, mgr.saveCalls)
 }

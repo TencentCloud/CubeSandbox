@@ -235,6 +235,7 @@ type CowCubestorUserConfig struct {
 	// `cubestorcli create`. Defaults to false.
 	VerifyCRC           bool   `toml:"verify_crc"`
 	MemoryDeviceIdleTTL uint32 `toml:"memory_device_idle_ttl"`
+	ImageDeviceIdleTTL  uint32 `toml:"image_device_idle_ttl"`
 }
 
 // CowJFSUserConfig is the operator-facing `[cow.jfs]` block. backend=jfs

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 )
@@ -166,27 +167,143 @@ func alignFileToBlockSize(path string, blockSize int64) error {
 	return nil
 }
 
-// AttachSharedImageVolume attaches an already-published shared image volume on
-// this node (marking a missing local overlay with --readonly --reclaimable
-// during attach) and returns its block device path and 2 MiB-aligned virtual size.
-func (s *HybridStore) AttachSharedImageVolume(ctx context.Context, name string) (string, uint64, error) {
-	device, err := s.ResolveReadOnlyDevPath(ctx, name, cowKindVolume)
-	if err != nil {
-		return "", 0, err
+// AcquireSharedImageVolume attaches an already-published shared image volume on
+// this node, verifies its 2 MiB virtio-pmem alignment, and records a
+// sandbox-owned reference in the managed image pool (pinning one read-only FD
+// while referenced and detaching the device after the idle TTL once all
+// sandboxes release it).
+func (s *HybridStore) AcquireSharedImageVolume(ctx context.Context, name, sandbox string) (string, uint64, string, error) {
+	if err := validateCubestorName(name); err != nil {
+		return "", 0, "", err
 	}
-	size, err := s.GetSizeBytes(ctx, name)
+	sandbox = strings.TrimSpace(sandbox)
+	if sandbox == "" {
+		return "", 0, "", errors.New("missing image ref owner")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", 0, "", err
+	}
+
+	// Cleanup needs the name write lock, so run it after both unlocks.
+	var unaligned *cubestorAttachment
+	defer func() {
+		if unaligned != nil {
+			s.cleanupUnalignedImageAttachment(ctx, name, *unaligned)
+		}
+	}()
+	defer s.nameLocks.rlock(name)()
+	defer s.restoreLocks.lock(name)()
+	if s.image != nil && s.image.isClosed() {
+		return "", 0, "", errors.New("cubestor image pool closed")
+	}
+	att, err := s.attachWithPolicyAndIdentityLocked(ctx, name, true)
 	if err != nil {
-		// Do not detach on transient GetSizeBytes errors: ResolveReadOnlyDevPath may
-		// have reused an already-attached device shared by live sandboxes.
-		return "", 0, err
+		return "", 0, "", err
+	}
+	size, err := s.imageAttachmentSize(ctx, name, att)
+	if err != nil {
+		return "", 0, "", err
 	}
 	if size == 0 || size%cubestorPmemAlignBytes != 0 {
-		detachCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		_ = s.DeactivateByKind(detachCtx, name, cowKindVolume)
-		return "", 0, fmt.Errorf("cubestor image volume %s size %d is not 2 MiB aligned for virtio-pmem", name, size)
+		unaligned = &att
+		return "", 0, "", fmt.Errorf("cubestor image volume %s size %d is not 2 MiB aligned for virtio-pmem", name, size)
 	}
-	return device, size, nil
+	if s.image == nil {
+		return att.path, size, "", nil
+	}
+	refID := uuid.NewString()
+	tracked, _, err := s.trackDevice(ctx, s.image, name, att, refID, sandbox)
+	if err != nil {
+		return "", 0, "", err
+	}
+	if !tracked && !s.image.deferRef(name, refID, sandbox) {
+		return "", 0, "", errors.New("cubestor image pool closed")
+	}
+	return att.path, size, refID, nil
+}
+
+func (s *HybridStore) imageAttachmentSize(ctx context.Context, name string, att cubestorAttachment) (uint64, error) {
+	if att.identity != nil && att.identity.SizeBytes > 0 {
+		return att.identity.SizeBytes, nil
+	}
+	return s.infoSizeBytes(ctx, name)
+}
+
+func (s *HybridStore) cleanupUnalignedImageAttachment(ctx context.Context, name string, att cubestorAttachment) {
+	unlock := s.nameLocks.lock(name)
+	defer unlock()
+	detachCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	cur, err := s.findDeviceWithIdentity(detachCtx, name)
+	if err != nil || cur.path != att.path {
+		return
+	}
+	if att.identity != nil {
+		if cur.identity == nil || !cur.identity.matchesCached(*att.identity) {
+			return
+		}
+	} else if cur.identity != nil {
+		return
+	}
+	_ = s.deactivateLocked(detachCtx, name)
+}
+
+func (s *HybridStore) releaseSandboxImage(sandbox string) {
+	s.releaseSandboxDevices(s.image, sandbox, "")
+}
+
+// RecoverCubestorImage runs after RecoverAllCubebox, before admitting work,
+// mirroring RecoverCubestorMemory for shared ext4 OS image volumes.
+func RecoverCubestorImage() error {
+	if localStorage == nil {
+		return nil
+	}
+	return localStorage.startCubestorImage()
+}
+
+var cubestorImageDir = "/run/cubelet/cubestor-image"
+
+func (l *local) startCubestorImage() error {
+	s, ok := l.cubestorManager.(*HybridStore)
+	if !ok {
+		return nil
+	}
+	return l.startCubestorImageFor(s)
+}
+
+func (l *local) startCubestorImageFor(s *HybridStore) error {
+	return l.initCubestorImageFor(s, true)
+}
+
+func (l *local) initCubestorImageFor(s *HybridStore, recoverOwners bool) error {
+	if s == nil {
+		return nil
+	}
+	if l.config == nil {
+		return errors.New("storage config is not initialized")
+	}
+	ttl := time.Duration(l.config.Cow.Cubestor.ImageDeviceIdleTTL) * time.Second
+	if ttl == 0 {
+		ttl = time.Minute
+	}
+	owners := make(map[string][]string)
+	if recoverOwners && l.cubeboxAPI != nil {
+		for _, cb := range l.cubeboxAPI.List() {
+			if !isLiveCubeBoxForRecovery(cb) {
+				continue
+			}
+			for _, name := range cb.RecoverySharedImageVolumes() {
+				owners[name] = append(owners[name], cb.ID)
+			}
+		}
+	}
+	m, err := s.initManagedDevices(cubestorImageDir, ttl, "image", owners)
+	if err != nil {
+		return err
+	}
+	s.runDeviceSweep(m)
+	s.image = m
+	return nil
 }
 
 // DeactivateSharedImageVolume detaches the local block device for a shared
@@ -223,13 +340,30 @@ var EnsureCubestorImageVolume = func(ctx context.Context, volumeName string, fet
 	return hybrid.EnsureSharedImageVolume(ctx, volumeName, fetch)
 }
 
-// AttachCubestorImageVolume attaches a shared ext4 image volume on this node.
-var AttachCubestorImageVolume = func(ctx context.Context, volumeName string) (string, uint64, error) {
+// AcquireCubestorImageVolume attaches a shared ext4 image volume and records a
+// sandbox-owned reference so the block device and its pinned read-only FD stay
+// active while the sandbox runs and expire after the idle TTL once released.
+var AcquireCubestorImageVolume = func(ctx context.Context, volumeName, sandboxID string) (string, uint64, error) {
 	hybrid, err := requireHybridStore()
 	if err != nil {
 		return "", 0, err
 	}
-	return hybrid.AttachSharedImageVolume(ctx, volumeName)
+	dev, size, _, err := hybrid.AcquireSharedImageVolume(ctx, volumeName, sandboxID)
+	return dev, size, err
+}
+
+// ReleaseSandboxCubestorImages releases all shared image volume references held
+// by sandboxID. Create failures before shim startup release here. Normal teardown
+// releases through storage.Destroy.
+var ReleaseSandboxCubestorImages = func(sandboxID string) {
+	if sandboxID == "" {
+		return
+	}
+	hybrid, err := requireHybridStore()
+	if err != nil {
+		return
+	}
+	hybrid.releaseSandboxImage(sandboxID)
 }
 
 // DeactivateCubestorImageVolume detaches a shared ext4 image volume on this

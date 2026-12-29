@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"maps"
 	"runtime/debug"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -436,6 +438,41 @@ func (cb *CubeBox) AllContainers() map[string]*Container {
 		cb.ContainersMap = &ContainersMap{}
 	}
 	return cb.ContainersMap.All()
+}
+
+// RecoverySharedImageVolumes returns the deduplicated Cubestor shared ext4
+// image volume names referenced by this sandbox's containers.
+func (cb *CubeBox) RecoverySharedImageVolumes() []string {
+	if cb == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var volumes []string
+	addFromConfig := func(cfg *cubebox.ContainerConfig) {
+		if cfg == nil || cfg.GetImage() == nil {
+			return
+		}
+		if cfg.GetImage().GetStorageMedia() != images.ImageStorageMediaType_ext4.String() {
+			return
+		}
+		vol := strings.TrimSpace(cfg.GetImage().GetAnnotations()[constants.MasterAnnotationRootfsImageVolume])
+		if vol == "" {
+			return
+		}
+		if _, ok := seen[vol]; ok {
+			return
+		}
+		seen[vol] = struct{}{}
+		volumes = append(volumes, vol)
+	}
+	for _, ctr := range cb.AllContainers() {
+		if ctr != nil {
+			addFromConfig(ctr.Config)
+		}
+	}
+	addFromConfig(cb.Config)
+	slices.Sort(volumes)
+	return volumes
 }
 
 func (cb *CubeBox) Get(id string) (*Container, error) {
