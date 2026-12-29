@@ -286,6 +286,9 @@ func buildRedoSubmissionPlan(ctx context.Context, db *gorm.DB, definition *model
 		}
 		return nil, err
 	}
+	if err := checkReplicaOwner(ctx, latestJob); err != nil {
+		return nil, err
+	}
 	if err := allowRedoResumePhase(latestJob); err != nil {
 		return nil, err
 	}

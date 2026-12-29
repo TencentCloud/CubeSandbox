@@ -304,14 +304,24 @@ func List(ctx context.Context, calleeEp string,
 
 func CreateImage(ctx context.Context, calleeEp string,
 	req *imagesv1.CreateImageRequest) (*imagesv1.CreateImageRequestResponse, error) {
+	// Ordinary pulls have an independent deadline.
+	return createImage(ctx, context.Background(), calleeEp, req)
+}
+
+// CreateImageWithContext respects both the build owner and node deadlines.
+// Publishing the first replicas does not end the build context.
+func CreateImageWithContext(ctx context.Context, calleeEp string, req *imagesv1.CreateImageRequest) (*imagesv1.CreateImageRequestResponse, error) {
+	return createImage(ctx, ctx, calleeEp, req)
+}
+
+func createImage(ctx, parent context.Context, calleeEp string, req *imagesv1.CreateImageRequest) (*imagesv1.CreateImageRequestResponse, error) {
 	conn, err := grpcconn.GetWorkerConn(ctx, calleeEp)
 	if err != nil {
 		return nil, ret.Err(errorcode.ErrorCode_ConnHostFailed, err.Error())
 	}
 	defer conn.Close()
 	c := imagesv1.NewImagesClient(conn.Value())
-	// Node RPCs keep an independent deadline so caller cancellation does not interrupt a pull.
-	rpcCtx, cancel := context.WithTimeout(context.Background(),
+	rpcCtx, cancel := context.WithTimeout(parent,
 		time.Duration(config.GetConfig().CubeletConf.CreateImageTimeoutInSec)*time.Second)
 	defer cancel()
 

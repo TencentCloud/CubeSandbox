@@ -400,15 +400,16 @@ func ContinueTemplateImageJobAfterRemoteBuild(ctx context.Context, continuation 
 		continuation.artifact.Status, continuation.artifact.Ext4SizeBytes, continuation.adopted)
 	err := finishTemplateImageJobAfterArtifact(ctx, continuation.jobID, continuation.req, continuation.artifact, continuation.generatedReq, !continuation.adopted)
 	if err != nil {
-		// finishTemplateImageJobAfterArtifact owns build.failed: every failure
-		// path inside it publishes through the conditional FAILED write, so
-		// publishing again here would send the same failure twice under two
-		// different event ids.
-		logger.Errorf("resume step 3/3 failed: %v", err)
+		// The conditional job transitions own both terminal events. A late
+		// error after early READY must not announce a second outcome.
+		if errors.Is(err, errReplicaOwnershipLost) {
+			logger.Warnf("replica session lost after publication; remaining nodes need reconciliation: %v", err)
+		} else {
+			logger.Errorf("resume step 3/3 failed: %v", err)
+		}
 		return err
 	}
 	logger.Infof("resume step 3/3: template is READY")
-	publishTemplateBuildCompletionForJob(ctx, continuation.jobID, continuation.artifact.ArtifactID)
 	return nil
 }
 

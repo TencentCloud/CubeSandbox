@@ -40,6 +40,7 @@ func TestAliasStorePostgreSQL(t *testing.T) {
 
 func runAliasStoreCases(t *testing.T, db *gorm.DB) {
 	t.Helper()
+	t.Run("PublishedReplicaOwner", testPublishedReplicaOwner)
 	t.Run("GetByAliasExcludesSnapshots", func(t *testing.T) {
 		testGetByAliasExcludesSnapshots(t, db)
 	})
@@ -94,6 +95,30 @@ func runAliasStoreCases(t *testing.T, db *gorm.DB) {
 	t.Run("PublishStatusClaimFailureInvalidatesQueryCaches", func(t *testing.T) {
 		testPublishStatusClaimFailureInvalidatesQueryCaches(t, db)
 	})
+}
+
+// An early published alias can be resolved while the owner is still
+// filling replicas. Readers must detect the build without locking each other.
+func testPublishedReplicaOwner(t *testing.T) {
+	ctx := context.Background()
+	job := &models.TemplateImageJob{JobID: aliasCaseSuffix(), Operation: JobOperationCreate, Status: JobStatusReady, ReadyNodeCount: 1, ExpectedNodeCount: 2}
+	t.Run("active", func(t *testing.T) {
+		lock, err := tryReplicaLock(ctx, job.JobID)
+		require.NoError(t, err)
+		require.NotNil(t, lock)
+		defer func() { assert.NoError(t, lock.release()) }()
+		require.ErrorIs(t, checkReplicaOwner(ctx, job), ErrTemplateAttemptInProgress)
+	})
+	const probes = 8
+	start := make(chan struct{})
+	results := make(chan error, probes)
+	for range probes {
+		go func() { <-start; results <- checkReplicaOwner(ctx, job) }()
+	}
+	close(start)
+	for range probes {
+		assert.NoError(t, <-results)
+	}
 }
 
 func aliasCaseSuffix() string {

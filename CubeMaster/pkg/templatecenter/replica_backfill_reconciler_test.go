@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
@@ -204,6 +206,36 @@ func TestBackfillTemplateReplicasJFSSkipsFullyPlaced(t *testing.T) {
 	if len(recorder.calls) != 0 {
 		t.Fatalf("distribute calls = %d, want 0 (coverage is complete)", len(recorder.calls))
 	}
+}
+
+// A template published after a full page of READY definitions must get a turn.
+func TestBackfillDefinitionsAdvanceAcrossBatches(t *testing.T) {
+	saved := backfillAfterID.Swap(0)
+	t.Cleanup(func() { backfillAfterID.Store(saved) })
+	db := newMigrateSharedStoreTestDB(t)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { sqlDB.Close() })
+	defs := make([]models.TemplateDefinition, imageJobReconcileBatch+1)
+	for i := range defs {
+		defs[i] = models.TemplateDefinition{TemplateID: generateTemplateID(), Status: StatusReady}
+	}
+	defs[len(defs)-1].StorageBackend = "cubestor"
+	require.NoError(t, db.Create(&defs).Error)
+	ctx := context.Background()
+	first, err := listBackfillDefinitions(ctx, imageJobReconcileBatch)
+	require.NoError(t, err)
+	require.Len(t, first, imageJobReconcileBatch)
+	next, err := listBackfillDefinitions(ctx, imageJobReconcileBatch)
+	require.NoError(t, err)
+	require.Len(t, next, 1)
+	require.Equal(t, "cubestor", next[0].StorageBackend)
+	require.Equal(t, defs[len(defs)-1].TemplateID, next[0].TemplateID)
+	require.NoError(t, db.Delete(&defs[0]).Error)
+	again, err := listBackfillDefinitions(ctx, imageJobReconcileBatch)
+	require.NoError(t, err)
+	require.Len(t, again, imageJobReconcileBatch)
+	require.Equal(t, defs[1].TemplateID, again[0].TemplateID)
 }
 
 func TestBackfillTemplateReplicasConvertedCubestorWithoutJobSkips(t *testing.T) {
