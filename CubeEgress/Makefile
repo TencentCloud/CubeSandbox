@@ -35,6 +35,7 @@ test-lua:
 		luajit tests/metrics_test.lua && \
 		luajit tests/bpf_session_test.lua && \
 		luajit tests/bpf_session_map_test.lua && \
+		luajit tests/bpf_seccomp_test.lua && \
 		luajit tests/l3_fallback_test.lua
 
 .PHONY: test-websocket

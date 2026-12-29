@@ -195,6 +195,7 @@ main() {
 # Several downstream steps require uid 0:
 #   - chown the bind-mounted audit dir (CAP_CHOWN)
 #   - nginx master chown'ing temp dirs; workers stay root to look up BPF maps
+#     after master opens ingress_sessions and both processes install bpf seccomp
 # A `USER` directive in the base image can silently leak through and
 # make this container a non-root one; catch that here rather than
 # failing later with confusing "Operation not permitted" lines from

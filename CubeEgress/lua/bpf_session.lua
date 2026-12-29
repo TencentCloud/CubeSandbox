@@ -1,8 +1,9 @@
 -- CubeSandbox cube-egress — read CubeVS ingress sessions for L3 fallback.
 --
--- Master opens the pinned ingress_sessions map read-only in init_by_lua.
--- Workers stay root, inherit the fd, and look up the L3 fallback bit
--- CubeVS stamped on the L7 ingress session. Pins stay root:root 0600.
+-- Master opens the pinned ingress_sessions map read-only in init_by_lua,
+-- then installs a seccomp filter that allows only BPF_MAP_LOOKUP_ELEM and
+-- BPF_OBJ_GET. Workers inherit that filter, keep the fd, and tighten bpf()
+-- to lookup only. Pins stay root:root 0600.
 
 local ffi = require "ffi"
 local bit = require "bit"
@@ -27,6 +28,16 @@ struct timespec {
     long tv_nsec;
 };
 int nanosleep(const struct timespec *req, struct timespec *rem);
+struct sock_filter {
+    uint16_t code;
+    uint8_t jt;
+    uint8_t jf;
+    uint32_t k;
+};
+struct sock_fprog {
+    unsigned short len;
+    struct sock_filter *filter;
+};
 ]]
 
 local ingress_fd = -1
@@ -195,6 +206,165 @@ end
 function _M._set_open_retry(attempts, delay_ms)
     open_attempts = attempts or OPEN_ATTEMPTS
     open_retry_ms = delay_ms or OPEN_RETRY_MS
+end
+
+-- Classic BPF / seccomp constants. amd64 and arm64 are little-endian, so
+-- args[0] low/high 32-bit halves sit at offsets 16 and 20.
+local PR_SET_NO_NEW_PRIVS = 38
+local PR_SET_SECCOMP = 22
+local SECCOMP_MODE_FILTER = 2
+local SECCOMP_RET_KILL_PROCESS = 0x80000000
+local SECCOMP_RET_ERRNO_EPERM = 0x00050001
+local SECCOMP_RET_ALLOW = 0x7fff0000
+local AUDIT_ARCH_X86_64 = 0xC000003E
+local AUDIT_ARCH_AARCH64 = 0xC00000B7
+local BPF_LD_W_ABS = 0x20
+local BPF_JMP_JEQ_K = 0x15
+local BPF_RET_K = 0x06
+local SECCOMP_DATA_NR = 0
+local SECCOMP_DATA_ARCH = 4
+local SECCOMP_DATA_ARG0_LO = 16
+local SECCOMP_DATA_ARG0_HI = 20
+
+-- Keep the installed program alive for the process lifetime. The kernel
+-- copies the filter, but LuaJIT must not collect it during prctl.
+local installed_filters = nil
+local installed_prog = nil
+
+local function prctl_syscall_nr()
+    if ffi.arch == "x64" then
+        return 157
+    end
+    if ffi.arch == "arm64" then
+        return 167
+    end
+    return nil
+end
+
+local function audit_arch()
+    if ffi.arch == "x64" then
+        return AUDIT_ARCH_X86_64
+    end
+    if ffi.arch == "arm64" then
+        return AUDIT_ARCH_AARCH64
+    end
+    return nil
+end
+
+local function bpf_stmt(code, k)
+    return { code = code, jt = 0, jf = 0, k = k }
+end
+
+local function bpf_jump(code, k, jt, jf)
+    return { code = code, jt = jt, jf = jf, k = k }
+end
+
+-- allow_obj_get: master keeps LOOKUP and OBJ_GET so reload can reopen the pin.
+-- workers allow LOOKUP only.
+local function build_bpf_filter(allow_obj_get)
+    local nr_bpf = bpf_syscall_nr()
+    local arch = audit_arch()
+    if not nr_bpf or not arch then
+        return nil, "unsupported architecture for bpf seccomp"
+    end
+
+    local insn
+    if allow_obj_get then
+        -- 0 arch; 1 jeq; 2 kill; 3 nr; 4 jeq bpf; 5 ld hi; 6 jeq 0;
+        -- 7 ld lo; 8 jeq 1; 9 jeq 7; 10 errno; 11 allow
+        insn = {
+            bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARCH),
+            bpf_jump(BPF_JMP_JEQ_K, arch, 1, 0),
+            bpf_stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS),
+            bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_NR),
+            bpf_jump(BPF_JMP_JEQ_K, nr_bpf, 0, 6),
+            bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARG0_HI),
+            bpf_jump(BPF_JMP_JEQ_K, 0, 0, 3),
+            bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARG0_LO),
+            bpf_jump(BPF_JMP_JEQ_K, BPF_MAP_LOOKUP_ELEM, 2, 0),
+            bpf_jump(BPF_JMP_JEQ_K, BPF_OBJ_GET, 1, 0),
+            bpf_stmt(BPF_RET_K, SECCOMP_RET_ERRNO_EPERM),
+            bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW),
+        }
+    else
+        -- 0 arch; 1 jeq; 2 kill; 3 nr; 4 jeq bpf; 5 ld hi; 6 jeq 0;
+        -- 7 ld lo; 8 jeq 1; 9 errno; 10 allow
+        insn = {
+            bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARCH),
+            bpf_jump(BPF_JMP_JEQ_K, arch, 1, 0),
+            bpf_stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS),
+            bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_NR),
+            bpf_jump(BPF_JMP_JEQ_K, nr_bpf, 0, 5),
+            bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARG0_HI),
+            bpf_jump(BPF_JMP_JEQ_K, 0, 0, 2),
+            bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARG0_LO),
+            bpf_jump(BPF_JMP_JEQ_K, BPF_MAP_LOOKUP_ELEM, 1, 0),
+            bpf_stmt(BPF_RET_K, SECCOMP_RET_ERRNO_EPERM),
+            bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW),
+        }
+    end
+    return insn
+end
+
+local function prctl(option, arg2, arg3, arg4, arg5)
+    local nr = prctl_syscall_nr()
+    if not nr then
+        return -1
+    end
+    return tonumber(ffi.C.syscall(
+        ffi.cast("long", nr),
+        ffi.cast("long", option),
+        arg2,
+        arg3,
+        arg4 or ffi.cast("long", 0),
+        arg5 or ffi.cast("long", 0)))
+end
+
+local function install_bpf_filter(allow_obj_get)
+    local insn, err = build_bpf_filter(allow_obj_get)
+    if not insn then
+        error("[bpf_session] " .. err)
+    end
+
+    local filters = ffi.new("struct sock_filter[?]", #insn)
+    for i = 1, #insn do
+        filters[i - 1].code = insn[i].code
+        filters[i - 1].jt = insn[i].jt
+        filters[i - 1].jf = insn[i].jf
+        filters[i - 1].k = insn[i].k
+    end
+    local prog = ffi.new("struct sock_fprog")
+    prog.len = #insn
+    prog.filter = filters
+
+    if prctl(PR_SET_NO_NEW_PRIVS, ffi.cast("long", 1), ffi.cast("long", 0)) ~= 0 then
+        error("[bpf_session] PR_SET_NO_NEW_PRIVS failed errno=" .. tostring(ffi.errno()))
+    end
+    if prctl(PR_SET_SECCOMP, ffi.cast("long", SECCOMP_MODE_FILTER),
+            ffi.cast("intptr_t", ffi.cast("void *", prog))) ~= 0 then
+        error("[bpf_session] PR_SET_SECCOMP failed errno=" .. tostring(ffi.errno()))
+    end
+
+    installed_filters = filters
+    installed_prog = prog
+    if ngx and ngx.log then
+        if allow_obj_get then
+            ngx.log(ngx.INFO, "[bpf_session] master bpf seccomp allows lookup+obj_get")
+        else
+            ngx.log(ngx.INFO, "[bpf_session] worker bpf seccomp allows lookup only")
+        end
+    end
+    return true
+end
+
+-- Master filter: bpf() may LOOKUP or OBJ_GET. Install after open().
+function _M.restrict_master()
+    return install_bpf_filter(true)
+end
+
+-- Worker filter: bpf() may LOOKUP only. Install in init_worker_by_lua.
+function _M.restrict_worker()
+    return install_bpf_filter(false)
 end
 
 function _M.l3_fallback_allowed(sandbox_ip, sandbox_port, dst_ip, dst_port)
