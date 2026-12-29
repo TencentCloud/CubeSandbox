@@ -205,11 +205,12 @@ func testSessionLock(t *testing.T, dialect string, run lockFunc, name string, bu
 		name        string
 		unlockError bool
 		callbackErr error
+		wantLog     string
 	}{
-		{"unlock_error", true, nil},
-		{"both_errors", true, errors.New("callback failed")},
-		{"not_owner", false, nil},
-		{"not_owner_with_callback_error", false, errors.New("callback failed")},
+		{"unlock_error", true, nil, "unlock read timeout"},
+		{"both_errors", true, errors.New("callback failed"), "unlock read timeout"},
+		{"not_owner", false, nil, "session did not hold lock at release"},
+		{"not_owner_with_callback_error", false, errors.New("callback failed"), "session did not hold lock at release"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, srv := openFakeLockDB(t, dialect)
@@ -230,20 +231,11 @@ func testSessionLock(t *testing.T, dialect string, run lockFunc, name string, bu
 			if discarded != tc.unlockError || srv.owner != nil {
 				t.Fatalf("discarded=%v, lock held=%v", discarded, srv.owner != nil)
 			}
-			if tc.callbackErr != nil && !errors.Is(err, tc.callbackErr) {
-				t.Fatalf("lost callback error: %v", err)
-			}
-			if !tc.unlockError {
-				if !errors.Is(err, errSessionLockNotHeld) {
-					t.Fatalf("expected ownership error, got %v", err)
-				}
-				return
-			}
 			if err != tc.callbackErr {
-				t.Fatalf("discard changed callback result: got %v, want %v", err, tc.callbackErr)
+				t.Fatalf("release changed callback result: got %v, want %v", err, tc.callbackErr)
 			}
-			if !strings.Contains(logs.String(), "WARN") || !strings.Contains(logs.String(), "unlock read timeout") {
-				t.Fatalf("expected unlock warning in %q", logs.String())
+			if gotLogs := logs.String(); !strings.Contains(gotLogs, "WARN") || !strings.Contains(gotLogs, tc.wantLog) {
+				t.Fatalf("expected warning %q in %q", tc.wantLog, gotLogs)
 			}
 		})
 	}

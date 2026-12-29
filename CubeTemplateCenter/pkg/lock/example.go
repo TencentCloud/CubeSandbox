@@ -16,23 +16,21 @@ import (
 
 const sessionLockReleaseTimeout = 5 * time.Second
 
-var errSessionLockNotHeld = errors.New("release lock: current session did not hold lock")
-
 // withSessionLock runs fn while holding a lock on a pinned database session.
 // On contention it skips fn and returns busyErr; nil means a successful skip.
 // The label identifies the lock in errors and warnings.
 //
-// Unlock has its own timeout independent of caller cancellation. If unlock
-// fails but discarding the session succeeds, warn and preserve fn's result:
-// a build may already have reported BUILT. A failed discard or unexpected
-// loss of lock ownership is returned alongside any callback error.
+// Unlock has its own bounded timeout independent of caller cancellation.
+// Release-stage anomalies never change fn's result: they are logged as
+// warnings, and an unlock error discards the pinned session so a still-held
+// lock cannot re-enter the connection pool.
 func withSessionLock(
 	ctx context.Context,
 	db *gorm.DB,
 	label, lockName string,
 	busyErr error,
 	fn func() error,
-) (retErr error) {
+) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -64,12 +62,12 @@ func withSessionLock(
 			// Lock state unknown after a release failure: discard the physical
 			// session so a still-held lock cannot re-enter the connection pool.
 			if discardErr := DiscardPinnedSession(sess); discardErr != nil {
-				retErr = errors.Join(retErr, fmt.Errorf("%s: release lock: %w", label, releaseErr), discardErr)
+				log.G(releaseCtx).Warnf("%s: unlock failed (%v) and discarding pinned session failed: %v", label, releaseErr, discardErr)
 				return
 			}
 			log.G(releaseCtx).Warnf("%s: unlock failed, discarded pinned session: %v", label, releaseErr)
 		} else if !released {
-			retErr = errors.Join(retErr, fmt.Errorf("%s: %w", label, errSessionLockNotHeld))
+			log.G(releaseCtx).Warnf("%s: session did not hold lock at release", label)
 		}
 	}()
 
