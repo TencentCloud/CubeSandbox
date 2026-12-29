@@ -254,8 +254,6 @@ volumePlugins:
         socketPath: myfs-controller.myfs.svc:9200
       node:
         binaryPath: /data/cube-shared/plugins/myfs-node
-        extra:                 # 可选：透传给节点插件 Init 的键值参数
-          timeout: "30s"
 
     # 双端 RPC：控制面 TCP Service + 节点侧 Unix socket
     - name: cos-custom

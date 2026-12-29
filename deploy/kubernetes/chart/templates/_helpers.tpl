@@ -741,7 +741,7 @@ host-backed, persistent directory.
 {{- fail (printf "%s uses a duplicate volume plugin name" $entry) -}}
 {{- end -}}
 {{- $_ := set $seen $plugin.name true -}}
-{{- range $roleSpec := list (dict "name" "master" "required" $masterEnabled "allowExtra" false) (dict "name" "node" "required" $nodeEnabled "allowExtra" true) -}}
+{{- range $roleSpec := list (dict "name" "master" "required" $masterEnabled) (dict "name" "node" "required" $nodeEnabled) -}}
 {{- $role := $roleSpec.name -}}
 {{- $present := hasKey $plugin $role -}}
 {{- $cfg := index $plugin $role -}}
@@ -752,7 +752,7 @@ host-backed, persistent directory.
 {{- if not (kindIs "map" $cfg) -}}
 {{- fail (printf "%s.%s must be a map with socketPath or binaryPath" $entry $role) -}}
 {{- end -}}
-{{- $allowedKeys := ternary (list "socketPath" "binaryPath" "extra") (list "socketPath" "binaryPath") $roleSpec.allowExtra -}}
+{{- $allowedKeys := list "socketPath" "binaryPath" -}}
 {{- range $k, $_ := $cfg -}}
 {{- if not (has $k $allowedKeys) -}}
 {{- fail (printf "%s.%s.%s is not a supported field (allowed: %s)" $entry $role $k (join ", " $allowedKeys)) -}}
@@ -773,16 +773,6 @@ host-backed, persistent directory.
 {{- end -}}
 {{- if and $hasSocket (regexMatch `^[A-Za-z][A-Za-z0-9+.-]*://$` $path) -}}
 {{- fail (printf "%s.%s.socketPath must include an address after the scheme" $entry $role) -}}
-{{- end -}}
-{{- if and $roleSpec.allowExtra (hasKey $cfg "extra") (not (kindIs "invalid" $cfg.extra)) -}}
-{{- if not (kindIs "map" $cfg.extra) -}}
-{{- fail (printf "%s.%s.extra must be a map of string keys and string values" $entry $role) -}}
-{{- end -}}
-{{- range $ek, $ev := $cfg.extra -}}
-{{- if or (not (kindIs "string" $ek)) (eq $ek "") (not (kindIs "string" $ev)) -}}
-{{- fail (printf "%s.%s.extra[%v] must use a nonempty string key and string value" $entry $role $ek) -}}
-{{- end -}}
-{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -805,10 +795,6 @@ volume_plugins:
     {{- else }}
     type: "binary"
     binary_path: {{ .node.binaryPath | quote }}
-    {{- end }}
-    {{- if and (hasKey .node "extra") (kindIs "map" .node.extra) (gt (len .node.extra) 0) }}
-    extra:
-      {{- toYaml .node.extra | nindent 6 }}
     {{- end -}}
 {{- end -}}
 {{- end -}}

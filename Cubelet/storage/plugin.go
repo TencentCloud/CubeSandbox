@@ -550,8 +550,15 @@ const extraVolumePluginsFileEnv = "CUBE_EXTRA_VOLUME_PLUGINS_FILE"
 
 var validExtraVolumePluginName = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
+type extraVolumePluginSpec struct {
+	Name       string            `yaml:"name"`
+	Type       volpkg.PluginType `yaml:"type"`
+	BinaryPath string            `yaml:"binary_path"`
+	SocketPath string            `yaml:"socket_path"`
+}
+
 type extraVolumePluginsFile struct {
-	VolumePlugins []volpkg.PluginConfig `yaml:"volume_plugins"`
+	VolumePlugins []extraVolumePluginSpec `yaml:"volume_plugins"`
 }
 
 func hasControlChar(s string) bool {
@@ -593,6 +600,7 @@ func loadExtraVolumePlugins(path string) ([]volpkg.PluginConfig, error) {
 		return nil, fmt.Errorf("decode %s (%q): %w", extraVolumePluginsFileEnv, path, err)
 	}
 
+	out := make([]volpkg.PluginConfig, 0, len(doc.VolumePlugins))
 	for i, pc := range doc.VolumePlugins {
 		if pc.Name == "" || !validExtraVolumePluginName.MatchString(pc.Name) {
 			return nil, fmt.Errorf("extra volume plugin[%d]: invalid name %q (must match [A-Za-z0-9_-]+)", i, pc.Name)
@@ -605,15 +613,9 @@ func loadExtraVolumePlugins(path string) ([]volpkg.PluginConfig, error) {
 			if strings.TrimSpace(pc.BinaryPath) == "" || pc.BinaryPath != strings.TrimSpace(pc.BinaryPath) || hasControlChar(pc.BinaryPath) {
 				return nil, fmt.Errorf("extra volume plugin %q: binary_path must be a non-empty string without control characters or surrounding whitespace", pc.Name)
 			}
-			if pc.SocketPath != "" {
-				return nil, fmt.Errorf("extra volume plugin %q: socket_path is incompatible with type %q", pc.Name, pc.Type)
-			}
 		case volpkg.PluginTypeRPC:
 			if strings.TrimSpace(pc.SocketPath) == "" || pc.SocketPath != strings.TrimSpace(pc.SocketPath) || hasControlChar(pc.SocketPath) {
 				return nil, fmt.Errorf("extra volume plugin %q: socket_path must be a non-empty string without control characters or surrounding whitespace", pc.Name)
-			}
-			if pc.BinaryPath != "" {
-				return nil, fmt.Errorf("extra volume plugin %q: binary_path is incompatible with type %q", pc.Name, pc.Type)
 			}
 			target := grpctarget.Normalize(pc.SocketPath)
 			_, host := grpctarget.ParseListen(target)
@@ -625,9 +627,15 @@ func loadExtraVolumePlugins(path string) ([]volpkg.PluginConfig, error) {
 		default:
 			return nil, fmt.Errorf("extra volume plugin %q: unknown type %q (want binary|rpc)", pc.Name, pc.Type)
 		}
+		out = append(out, volpkg.PluginConfig{
+			Name:       pc.Name,
+			Type:       pc.Type,
+			BinaryPath: pc.BinaryPath,
+			SocketPath: pc.SocketPath,
+		})
 	}
 
-	return doc.VolumePlugins, nil
+	return out, nil
 }
 
 func mergeVolumePluginConfigs(base, extra []volpkg.PluginConfig) ([]volpkg.PluginConfig, error) {

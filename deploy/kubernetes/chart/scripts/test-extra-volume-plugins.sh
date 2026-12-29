@@ -32,7 +32,7 @@ if render -s templates/volume-plugins-extra-config.yaml >"${tmp}/default-cm" 2>/
   fi
 fi
 
-# 2. Mixed mode (master: rpc + node: binary + node.extra) and dual-RPC mode.
+# 2. Mixed mode (master: rpc + node: binary) and dual-RPC mode.
 cat >"${tmp}/extras.yaml" <<'YAML'
 volumePlugins:
   extra:
@@ -40,10 +40,7 @@ volumePlugins:
       master:
         socketPath: my-fs-controller.my-fs.svc:9200
       node:
-        binaryPath: /data/cube-shared/plugins/my-fs node $(POD_IP)
-        extra:
-          timeout: "30s"
-          mode: "ro"
+        binaryPath: /data/cube-shared/plugins/my-fs-node
     - name: archive_rpc
       master:
         binaryPath: /opt/cube-plugins/archive-controller
@@ -71,16 +68,27 @@ grep -Fq 'checksum/volume-plugins-extra:' "${tmp}/both"
 # Verify rendered ConfigMap data is pure, valid YAML matching Cubelet schema.
 render -f "${tmp}/extras.yaml" -s templates/volume-plugins-extra-config.yaml >"${tmp}/cm1.yaml"
 grep -Fq 'type: "binary"' "${tmp}/cm1.yaml"
-grep -Fq 'binary_path: "/data/cube-shared/plugins/my-fs node $(POD_IP)"' "${tmp}/cm1.yaml"
-grep -Fq 'timeout: 30s' "${tmp}/cm1.yaml"
-grep -Fq 'mode: ro' "${tmp}/cm1.yaml"
+grep -Fq 'binary_path: "/data/cube-shared/plugins/my-fs-node"' "${tmp}/cm1.yaml"
 grep -Fq 'type: "rpc"' "${tmp}/cm1.yaml"
 grep -Fq 'socket_path: "/data/cube-shared/run/archive/node.sock"' "${tmp}/cm1.yaml"
+
+# Verify YAML quoting preserves literal path characters without shell expansion.
+cat >"${tmp}/quoted-path.yaml" <<'YAML'
+volumePlugins:
+  extra:
+    - name: quoted-fs
+      master:
+        socketPath: quoted-fs-controller.svc:9200
+      node:
+        binaryPath: /data/cube-shared/plugins/my fs/driver-$literal
+YAML
+render -f "${tmp}/quoted-path.yaml" -s templates/volume-plugins-extra-config.yaml >"${tmp}/cm-quoted.yaml"
+grep -Fq 'binary_path: "/data/cube-shared/plugins/my fs/driver-$literal"' "${tmp}/cm-quoted.yaml"
 
 # 3. Updating node plugin config changes checksum/volume-plugins-extra.
 sum1="$(grep 'checksum/volume-plugins-extra:' "${tmp}/both" | awk '{print $2}')"
 render -f "${tmp}/extras.yaml" \
-  --set-string 'volumePlugins.extra[0].node.extra.timeout=60s' \
+  --set-string 'volumePlugins.extra[0].node.binaryPath=/data/cube-shared/plugins/my-fs-node-v2' \
   -s templates/node-operator.yaml >"${tmp}/both-updated"
 sum2="$(grep 'checksum/volume-plugins-extra:' "${tmp}/both-updated" | awk '{print $2}')"
 [[ -n "${sum1}" && -n "${sum2}" && "${sum1}" != "${sum2}" ]]
@@ -154,14 +162,19 @@ expect_failure '.master is required when controlPlane.master is enabled' -f "${t
 expect_failure '.node is required when cubeNode is enabled' -f "${tmp}/master-only.yaml"
 expect_failure '.master cannot set both socketPath and binaryPath' -f "${tmp}/extras.yaml" \
   --set-string 'volumePlugins.extra[0].master.binaryPath=/bin/x'
-expect_failure '.node must set either socketPath or binaryPath' \
-  --set-string 'volumePlugins.extra[0].name=empty_role' \
-  --set-string 'volumePlugins.extra[0].master.socketPath=ctrl:9200' \
-  --set 'volumePlugins.extra[0].node.extra.k=v'
+cat >"${tmp}/empty-role.yaml" <<'YAML'
+volumePlugins:
+  extra:
+    - name: empty_role
+      master:
+        socketPath: ctrl:9200
+      node: {}
+YAML
+expect_failure '.node must set either socketPath or binaryPath' -f "${tmp}/empty-role.yaml"
 expect_failure '.master.extra is not a supported field' -f "${tmp}/extras.yaml" \
   --set-string 'volumePlugins.extra[0].master.extra.k=v'
-expect_failure '.node.extra[num] must use a nonempty string key and string value' -f "${tmp}/extras.yaml" \
-  --set 'volumePlugins.extra[0].node.extra.num=42'
+expect_failure '.node.extra is not a supported field' -f "${tmp}/extras.yaml" \
+  --set-string 'volumePlugins.extra[0].node.extra.k=v'
 expect_failure '.node.socketPath must include an address after the scheme' \
   --set-string 'volumePlugins.extra[0].name=bare_scheme' \
   --set-string 'volumePlugins.extra[0].master.socketPath=ctrl:9200' \

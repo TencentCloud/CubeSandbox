@@ -26,18 +26,18 @@ package volume
 type PluginConfig struct {
 	// Name is the driver name; must be unique among all volume_plugins entries.
 	// The SDK/API routes volumes by driver only — type does not disambiguate.
-	Name string `toml:"name" yaml:"name"`
+	Name string `toml:"name"`
 	// Type selects the loading mechanism: "builtin", "binary", or "rpc".
-	Type PluginType `toml:"type" yaml:"type"`
+	Type PluginType `toml:"type"`
 	// BinaryPath is the filesystem path to the plugin executable.
 	// Required when Type == PluginTypeBinary.
-	BinaryPath string `toml:"binary_path" yaml:"binary_path"`
+	BinaryPath string `toml:"binary_path"`
 	// SocketPath is the Unix socket (or host:port) for the gRPC server.
 	// Required when Type == PluginTypeRPC.
-	SocketPath string `toml:"socket_path" yaml:"socket_path"`
+	SocketPath string `toml:"socket_path"`
 	// Extra is an opaque key-value map forwarded to the plugin on Init.
 	// Plugins may define their own keys; cubelet does not interpret them.
-	Extra map[string]string `toml:"extra" yaml:"extra,omitempty"`
+	Extra map[string]string `toml:"extra"`
 }
 
 // AttachRequest carries everything a plugin needs to attach a single volume

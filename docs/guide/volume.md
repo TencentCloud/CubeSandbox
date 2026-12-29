@@ -254,8 +254,6 @@ volumePlugins:
         socketPath: myfs-controller.myfs.svc:9200
       node:
         binaryPath: /data/cube-shared/plugins/myfs-node
-        extra:                 # optional map[string]string passed to node plugin Init
-          timeout: "30s"
 
     # Dual RPC: controller TCP Service + node Unix socket
     - name: cos-custom

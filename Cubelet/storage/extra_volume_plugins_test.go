@@ -56,16 +56,15 @@ func TestMergeExtraVolumePlugins_WithShippedConfig(t *testing.T) {
 	require.GreaterOrEqual(t, origLen, 3)
 
 	extraPath := filepath.Join(t.TempDir(), "extra-volume-plugins.yaml")
-	yamlContent := `volume_plugins:
+	yamlContent := `---
+volume_plugins:
   - name: my-fs
     type: binary
-    binary_path: /data/cube-shared/plugins/my-fs node $(POD_IP)
-    extra:
-      timeout: "30s"
-      mode: "ro"
+    binary_path: /data/cube-shared/plugins/my-fs-node
   - name: archive_rpc
     type: rpc
     socket_path: /data/cube-shared/run/archive/node.sock
+...
 `
 	require.NoError(t, os.WriteFile(extraPath, []byte(yamlContent), 0600))
 
@@ -81,8 +80,7 @@ func TestMergeExtraVolumePlugins_WithShippedConfig(t *testing.T) {
 	require.Equal(t, "s3", merged[0].Name)
 	require.Equal(t, "my-fs", merged[origLen].Name)
 	require.Equal(t, volpkg.PluginTypeBinary, merged[origLen].Type)
-	require.Equal(t, "/data/cube-shared/plugins/my-fs node $(POD_IP)", merged[origLen].BinaryPath)
-	require.Equal(t, map[string]string{"timeout": "30s", "mode": "ro"}, merged[origLen].Extra)
+	require.Equal(t, "/data/cube-shared/plugins/my-fs-node", merged[origLen].BinaryPath)
 
 	require.Equal(t, "archive_rpc", merged[origLen+1].Name)
 	require.Equal(t, volpkg.PluginTypeRPC, merged[origLen+1].Type)
@@ -98,6 +96,21 @@ func TestMergeExtraVolumePlugins_WithShippedConfig(t *testing.T) {
 		require.NoError(t, p.Init(context.Background(), pc))
 		require.NoError(t, p.Close())
 	}
+}
+
+func TestLoadExtraVolumePlugins_PreservesLiteralPathCharacters(t *testing.T) {
+	extraPath := filepath.Join(t.TempDir(), "literal-path.yaml")
+	yamlContent := `volume_plugins:
+  - name: quoted-fs
+    type: binary
+    binary_path: "/data/cube-shared/plugins/my fs/driver-$literal"
+`
+	require.NoError(t, os.WriteFile(extraPath, []byte(yamlContent), 0600))
+
+	extra, err := loadExtraVolumePlugins(extraPath)
+	require.NoError(t, err)
+	require.Len(t, extra, 1)
+	require.Equal(t, "/data/cube-shared/plugins/my fs/driver-$literal", extra[0].BinaryPath)
 }
 
 func TestMergeExtraVolumePlugins_DynamicDuplicateDetection(t *testing.T) {
@@ -156,6 +169,17 @@ volume_plugins: []
   - name: myfs
     type: rpc
     socketPath: /data/cube-shared/run/a.sock
+`,
+			wantErr: "not found",
+		},
+		{
+			name: "unsupported_extra_field",
+			content: `volume_plugins:
+  - name: myfs
+    type: binary
+    binary_path: /data/cube-shared/plugins/myfs-node
+    extra:
+      timeout: "30s"
 `,
 			wantErr: "not found",
 		},
