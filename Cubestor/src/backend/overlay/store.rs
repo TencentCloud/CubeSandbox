@@ -24,7 +24,7 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use crate::core::{Error, Extent, IoFlags, Result, Session, SessionInfo};
+use crate::core::{Error, Extent, IoFlags, ReadCache, Result, Session, SessionInfo};
 use crate::ratelimit::{RequestBudget, RwLimit, StorageRateLimit};
 
 use super::format::{
@@ -4997,6 +4997,16 @@ fn push_prealloc_range(ranges: &mut Vec<PlannedPrealloc>, range: PlannedPrealloc
     ranges.push(range);
 }
 
+/// Full pages stay in the worker's response buffer. Only unaligned edges
+/// need separate storage because the response contains just part of a page.
+struct CopyupPlan {
+    edge_pages: Vec<(u64, Vec<u8>)>,
+    shared_pages: Vec<u64>,
+    aligned_at: Option<(usize, u64)>,
+    blk: usize,
+    chunk_blocks: u32,
+}
+
 /// Concrete open connection session on one `cubestor` volume (zero vtable overhead).
 pub struct ExportSession {
     state: Arc<CubestorState>,
@@ -5100,11 +5110,18 @@ impl ExportSession {
     }
 
     pub fn pread(&self, buf: &mut [u8], offset: u64) -> Result<()> {
+        let _budget = RequestBudget::enter();
+        if let Some(plan) = self.read_for_reply(buf, offset)? {
+            self.fill_read_cache(buf, plan)?;
+        }
+        Ok(())
+    }
+
+    fn read_for_reply(&self, buf: &mut [u8], offset: u64) -> Result<Option<CopyupPlan>> {
         let bytes = buf.len() as u64;
         if self.limit_read {
             self.img.ratelimit.read.reserve(1, bytes)?;
         }
-        let _budget = RequestBudget::enter();
         let result = self.pread_inner(buf, offset);
         if self.limit_read {
             if let Err(err) = &result {
@@ -5146,8 +5163,9 @@ impl ExportSession {
             .is_some_and(|paused| paused.load(Ordering::Relaxed))
     }
 
-    // The shared read already succeeded. Suppress local capacity errors after
-    // releasing unpublished claims unless metadata recovery fenced the volume.
+    // Capacity failures pause future fills. The caller must first release
+    // outstanding claims or finish publication error handling (unless metadata
+    // recovery fenced the volume).
     fn cache_fill_aborted(&self, err: Error) -> Result<()> {
         if !matches!(err.errno, libc::ENOSPC | libc::EDQUOT) {
             return Err(err);
@@ -5158,7 +5176,7 @@ impl ExportSession {
         Ok(())
     }
 
-    fn pread_inner(&self, buf: &mut [u8], mut offset: u64) -> Result<()> {
+    fn pread_inner(&self, buf: &mut [u8], mut offset: u64) -> Result<Option<CopyupPlan>> {
         let count_u32 = u32::try_from(buf.len()).map_err(|_| Error::einval("count overflow"))?;
         let follow_enabled = self.state.follow_enabled;
         let verify_policy = self.io_verify_policy();
@@ -5241,21 +5259,32 @@ impl ExportSession {
             }
             (blk, chunk_blocks, cache)
         };
-        if cache && (!edge_pages.is_empty() || !shared_pages.is_empty()) {
-            let _copyup = crate::perf::enter_exclusive_stage(crate::perf::Stage::Copyup);
-            for (page, bytes) in &edge_pages {
-                self.cache_shared_pages(&[*page], bytes, *page, blk, chunk_blocks)?;
-            }
-            if let Some((buf_off, start_page)) = aligned_at {
-                if !shared_pages.is_empty() {
-                    self.cache_shared_pages(
-                        &shared_pages,
-                        &buf[buf_off..],
-                        start_page,
-                        blk,
-                        chunk_blocks,
-                    )?;
-                }
+        if !cache || (edge_pages.is_empty() && shared_pages.is_empty()) {
+            return Ok(None);
+        }
+        Ok(Some(CopyupPlan {
+            edge_pages,
+            shared_pages,
+            aligned_at,
+            blk,
+            chunk_blocks,
+        }))
+    }
+
+    fn fill_read_cache(&self, buf: &[u8], plan: CopyupPlan) -> Result<()> {
+        let _copyup = crate::perf::enter_exclusive_stage(crate::perf::Stage::Copyup);
+        for (page, bytes) in &plan.edge_pages {
+            self.cache_shared_pages(&[*page], bytes, *page, plan.blk, plan.chunk_blocks)?;
+        }
+        if let Some((buf_off, start_page)) = plan.aligned_at {
+            if !plan.shared_pages.is_empty() {
+                self.cache_shared_pages(
+                    &plan.shared_pages,
+                    &buf[buf_off..],
+                    start_page,
+                    plan.blk,
+                    plan.chunk_blocks,
+                )?;
             }
         }
         Ok(())
@@ -6499,6 +6528,40 @@ impl Session for ExportSession {
         self.measured(observe::BackendOp::Read, offset, n, || {
             ExportSession::pread(self, buf, offset)
         })
+    }
+
+    fn pread_for_reply(
+        &self,
+        buf: &mut [u8],
+        offset: u64,
+        _flags: IoFlags,
+    ) -> Result<Option<ReadCache>> {
+        let _budget = RequestBudget::enter();
+        let plan = self.measured(observe::BackendOp::Read, offset, buf.len() as u64, || {
+            self.read_for_reply(buf, offset)
+        })?;
+        Ok(plan.map(ReadCache::new))
+    }
+
+    fn finish_read_cache(&self, cache: ReadCache, buf: &[u8]) {
+        let Some(plan) = cache.take::<CopyupPlan>() else {
+            debug_assert!(false, "mismatched ReadCache for ExportSession");
+            return;
+        };
+        // The worker's defer guard still applies, but this optional
+        // work must never retry an already completed read.
+        let _budget = RequestBudget::enter();
+        if let Err(err) = self.fill_read_cache(buf, plan) {
+            if err.is_throttle() {
+                return;
+            }
+            if let Err(err) = self.cache_fill_aborted(err) {
+                observe::warn(format_args!(
+                    "{}: post-read cache fill: {err}",
+                    self.img.name
+                ));
+            }
+        }
     }
 
     fn check_write_throttle(&self, bytes: u64) -> Result<()> {
@@ -9948,11 +10011,74 @@ mod tests {
         }
 
         #[test]
+        fn reply_precedes_copyup_and_newer_local_writes_win() {
+            let tmp = TempDir::new("reply-before-copyup");
+            let s = session(&tmp, true);
+            let mut buf = [0; 2 * BS - 1];
+            let fill = s
+                .pread_for_reply(&mut buf, 1, IoFlags::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(buf, [0x11; 2 * BS - 1]);
+            {
+                let img = s.img.inner.try_write().expect("image locked during reply");
+                for page in 0..2u64 {
+                    assert_eq!(img.local_map_get(page).unwrap(), CUBESTOR_ABSENT);
+                }
+            }
+            s.pwrite(&[0x55; BS], 0).unwrap();
+            s.finish_read_cache(fill, &buf);
+            let img = read_unpoison(&s.img.inner);
+            assert_ne!(img.local_map_get(1u64).unwrap() & CUBESTOR_FROM_SHARED, 0);
+            drop(img);
+            assert!(s
+                .pread_for_reply(&mut buf, 1, IoFlags::default())
+                .unwrap()
+                .is_none());
+            assert_eq!(&buf[..BS - 1], &[0x55; BS - 1]);
+            assert_eq!(&buf[BS - 1..], &[0x11; BS]);
+        }
+
+        #[test]
+        fn failed_reply_skips_copyup_and_metadata_enospc_cannot_fail_a_reply() {
+            let tmp = TempDir::new("reply-copyup-enospc");
+            let s = session(&tmp, true);
+            let paused = Arc::new(AtomicBool::new(false));
+            s.state.cache_fill_paused.set(Arc::clone(&paused)).unwrap();
+            let mut buf = [0; 2 * BS];
+            let read = |buf: &mut [u8]| {
+                s.pread_for_reply(buf, 0, IoFlags::default())
+                    .unwrap()
+                    .unwrap()
+            };
+            drop(read(&mut buf));
+            let crc = {
+                let mut img = write_unpoison(&s.img.inner);
+                assert_eq!(img.local_map_get(0u64).unwrap(), CUBESTOR_ABSENT);
+                img.block_remap = true;
+                chunk_crc_begin(img.chunk_meta_at(0), img.chunk_blocks, img.block_size)
+            };
+            let fill = read(&mut buf);
+            assert_eq!(buf, [0x11; 2 * BS]);
+            inject_mirror_fault(crc + 4, 0);
+            s.finish_read_cache(fill, &buf);
+            assert!(paused.load(Ordering::Relaxed));
+            let img = read_unpoison(&s.img.inner);
+            assert_eq!(img.alloc[0], 0);
+            for page in 0..2u64 {
+                assert_eq!(img.local_map_get(page).unwrap(), CUBESTOR_ABSENT);
+            }
+        }
+
+        #[test]
         fn failed_shared_crc_does_not_publish_copyup() {
             let tmp = TempDir::new("cold-read-crc");
             let s = session(&tmp, true);
             poke_mapped_block(&tmp.path().join("shared/vol"), 1, 0xff);
-            let err = s.pread(&mut [0; 2 * BS], 0).unwrap_err();
+            let err = s
+                .pread_for_reply(&mut [0; 2 * BS], 0, IoFlags::default())
+                .err()
+                .expect("corrupt shared data must not be sent");
             assert_eq!(err.errno, libc::EIO);
             assert!(err.message.contains("CRC mismatch on page 1 from shared"));
             let img = read_unpoison(&s.img.inner);

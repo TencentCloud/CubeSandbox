@@ -7713,6 +7713,74 @@ fn test_legacy_fallback_block_remap() {
 }
 
 #[test]
+fn test_nbd_only_caches_fully_delivered_reads() {
+    use cubestor::core::Backend;
+
+    let env = TestEnv::new("cache-after-reply");
+    let raw = env.root.join("disk.raw");
+    fs::write(&raw, [0x45; 4 * 4096]).unwrap();
+    let (rc, _, err) = run_cli(&[
+        "import",
+        "--file",
+        raw.to_str().unwrap(),
+        "--dir",
+        env.shared.to_str().unwrap(),
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    let conf = local_cache_config(&env, "overlay");
+    cache_cli_ok(conf.to_str().unwrap(), &["prepare", "--name", "vol"]);
+    let backend = OverlayBackend::open_with_cache(&env.local, &env.shared, false, true).unwrap();
+    for page in 0..4 {
+        let structured = page >= 2;
+        let short = page % 2 == 0;
+        let state = TransmissionState::new(NegotiatedExport {
+            name: "vol".into(),
+            session: backend.open("vol", false).unwrap(),
+            size: 4 * 4096,
+            eflags: 0,
+            structured_replies: structured,
+            meta_context_base_allocation: false,
+            max_io_size: None,
+        });
+        let req = ParsedRequest {
+            cookie: [0; 8],
+            cmd: NBD_CMD_READ,
+            flags: 0,
+            offset: page * 4096,
+            count: 4096,
+            pre_error: 0,
+        };
+        // Fail after the header and all but the last byte of the payload.
+        let header = if structured { 28 } else { 16 };
+        let mut reply = vec![0; header + 4096 - usize::from(short)];
+        let outcome = finish_request(
+            &state,
+            &mut reply.as_mut_slice(),
+            &req,
+            &mut [0; 4096],
+            &mut Vec::new(),
+            false,
+        );
+        assert!(matches!(outcome, FinishStatus::Done(dead) if dead == short));
+        assert!(reply[header..].iter().all(|&b| b == 0x45));
+    }
+    drop(backend);
+    let path = env.local.join("vol");
+    let bytes = fs::read(&path).unwrap();
+    let info = image_header(&path);
+    for page in 0..4 {
+        let ent = map_entry(&bytes, &info, page);
+        if page % 2 == 0 {
+            assert_eq!(ent, CUBESTOR_ABSENT);
+        } else {
+            assert_ne!(ent & CUBESTOR_FROM_SHARED, 0);
+        }
+    }
+}
+
+#[test]
 fn test_shared_cache_off_and_all() {
     let env = TestEnv::new("cachewrites");
     let local = env.local.to_str().unwrap();
@@ -7829,6 +7897,8 @@ fn test_shared_cache_off_and_all() {
         assert!(large[8192..].iter().all(|byte| *byte == 0));
         c.disconnect();
     }
+    // Replies can precede copy-up. Join the workers before inspecting the map.
+    srv.shutdown();
     assert_eq!(map(7), CUBESTOR_ABSENT);
     assert_eq!(map(0) & CUBESTOR_FROM_SHARED, CUBESTOR_FROM_SHARED);
     assert_eq!(image_page(&env.local.join("vol"), 0), vec![0x40u8; 4096]);
@@ -7838,7 +7908,6 @@ fn test_shared_cache_off_and_all() {
     assert_eq!(image_page(&env.local.join("vol"), 3), vec![0x43u8; 4096]);
     assert_eq!(map(4) & CUBESTOR_FROM_SHARED, CUBESTOR_FROM_SHARED);
     assert_eq!(image_page(&env.local.join("vol"), 4), vec![0x44u8; 4096]);
-    srv.shutdown();
 }
 
 #[test]

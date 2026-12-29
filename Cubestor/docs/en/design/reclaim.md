@@ -28,7 +28,9 @@ At level 2, the same thread checks local free space with `statvfs()` once a seco
 
 Level 2 also checks free space at startup. Below `reclaim-low` or when a check fails, the daemon pauses new `shared-cache` fills across the backend until free space reaches `reclaim-high`. Existing local hits and device writes are unaffected. A batch that has already claimed blocks can finish.
 
-If local block allocation or a cache data write fails with `ENOSPC` or `EDQUOT` before publishing the mapping, Cubestor drops the fill and returns the data already read from shared storage. At level 2 this also pauses new fills. Errors during metadata commit still propagate to the caller.
+NBD, NVMe and ublk send the read reply after reading and verifying the data. The same worker then fills the local cache synchronously from the response buffer. ublk submits the current batch of completions to the kernel before filling the cache, without waiting for new requests to fill the batch. Cache writes still occupy the worker and can delay subsequent requests.
+
+`ENOSPC` or `EDQUOT` during block allocation, cache writes or cache metadata publication cannot change the reply. At level 2 these errors also pause new fills. Unrecoverable metadata errors still fence the volume. Source read and verification errors are handled before replying.
 
 `local-dir/.reclaim.lock` serializes `sync` and `reclaim` so reclaim never deletes a volume while `sync` is publishing it.
 
