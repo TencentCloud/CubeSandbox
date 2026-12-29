@@ -175,6 +175,33 @@ func TestInjectEnvdPayloadIntoRootfsIntermediateParentDoesNotWriteHost(t *testin
 	if entries, _ := os.ReadDir(outside); len(entries) != 0 {
 		t.Fatalf("envd inject wrote onto the host through intermediate parent: %v", entries)
 	}
+	rebased := filepath.Join(rootfs, outside, "bin/envd")
+	got, readErr := os.ReadFile(rebased)
+	assert.NoError(t, readErr)
+	assert.Equal(t, payload.Data, got)
+}
+
+func TestInjectEnvdPayloadIntoRootfsRejectsDirectoryAtLeaf(t *testing.T) {
+	payload, err := NewEnvdInjectionPayloadFromBytes(fakeEnvdBinary("ENV"))
+	assert.NoError(t, err)
+	rootfs := t.TempDir()
+	assert.NoError(t, os.MkdirAll(filepath.Join(rootfs, constants.CubeEnvdInImagePath), 0o755))
+
+	_, err = injectEnvdPayloadIntoRootfs(context.Background(), rootfs, payload)
+	assert.Error(t, err)
+	assert.True(t, IsEnvdInjectImageError(err), "got %v", err)
+}
+
+func TestInjectEnvdPayloadIntoRootfsRejectsNonDirectoryParentComponent(t *testing.T) {
+	payload, err := NewEnvdInjectionPayloadFromBytes(fakeEnvdBinary("ENV"))
+	assert.NoError(t, err)
+	rootfs := t.TempDir()
+	assert.NoError(t, os.MkdirAll(filepath.Join(rootfs, "usr"), 0o755))
+	assert.NoError(t, os.WriteFile(filepath.Join(rootfs, "usr/local"), []byte("regular"), 0o644))
+
+	_, err = injectEnvdPayloadIntoRootfs(context.Background(), rootfs, payload)
+	assert.Error(t, err)
+	assert.True(t, IsEnvdInjectImageError(err), "got %v", err)
 }
 
 func TestInjectEnvdPayloadIntoRootfsParentSymlinkLoopRejected(t *testing.T) {

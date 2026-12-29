@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -463,12 +464,6 @@ func TestBakeAndroidEtcSymlinkResolvesInRootfs(t *testing.T) {
 
 func TestBakeRHELAbsoluteSymlinkResolvesInRootfs(t *testing.T) {
 	root := t.TempDir()
-	host := t.TempDir()
-	mustMkdir(t, host, "etc/pki/ca-trust/extracted/pem")
-	hostBundle := filepath.Join(host, "etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem")
-	if err := os.WriteFile(hostBundle, []byte("host bundle"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	mustWrite(t, root, "etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "-----BEGIN CERTIFICATE-----\n")
 	mustMkdir(t, root, "etc/pki/tls/certs")
 	if err := os.Symlink("/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
@@ -490,9 +485,6 @@ func TestBakeRHELAbsoluteSymlinkResolvesInRootfs(t *testing.T) {
 	}
 	if info, err := os.Lstat(filepath.Join(root, "etc/pki/tls/certs/ca-bundle.crt")); err != nil || info.Mode()&os.ModeSymlink == 0 {
 		t.Fatalf("RHEL bundle path must stay a symlink, info=%+v err=%v", info, err)
-	}
-	if got := mustReadFile(t, hostBundle); got != "host bundle" {
-		t.Fatalf("build-host bundle must be untouched, got %q", got)
 	}
 }
 
@@ -558,11 +550,8 @@ func TestBakeBundleLeafSymlinkDoesNotLeakHostFile(t *testing.T) {
 	if _, err := Bake(root, caPEM); err != nil {
 		t.Fatalf("Bake: %v", err)
 	}
-	if info, err := os.Lstat(filepath.Join(root, "etc/ssl/certs/ca-certificates.crt")); err == nil && info.Mode()&os.ModeSymlink == 0 {
-		got := mustReadFile(t, filepath.Join(root, "etc/ssl/certs/ca-certificates.crt"))
-		if strings.Contains(got, string(hostPEM)) {
-			t.Fatal("bundle symlink was replaced by a regular file holding host content")
-		}
+	if info, err := os.Lstat(filepath.Join(root, "etc/ssl/certs/ca-certificates.crt")); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("bundle leaf symlink must remain a symlink, info=%+v err=%v", info, err)
 	}
 	gotSecret, err := os.ReadFile(secret)
 	if err != nil {
@@ -889,6 +878,76 @@ func TestBakeTencentOSDoubleSymlinkLayout(t *testing.T) {
 	}
 	if info, err := os.Lstat(filepath.Join(root, "etc/ssl/certs")); err != nil || info.Mode()&os.ModeSymlink == 0 {
 		t.Fatalf("etc/ssl/certs should remain a symlink, info=%+v err=%v", info, err)
+	}
+	// Re-baking the same double-symlink layout must be an idempotent no-op.
+	res2, err := Bake(root, caPEM)
+	if err != nil {
+		t.Fatalf("idempotent re-bake failed: %v", err)
+	}
+	if res2.TargetsWritten != 0 || res2.Baked {
+		t.Fatalf("re-bake must be no-op, got %+v", res2)
+	}
+}
+
+func TestBakeRejectsFIFOBundleWithoutBlocking(t *testing.T) {
+	root := t.TempDir()
+	mustMkdir(t, root, "etc/ssl/certs")
+	fifo := filepath.Join(root, "etc/ssl/certs/ca-certificates.crt")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+
+	caPEM, _ := makeCA(t, "FIFO Test CA")
+	_, err := Bake(root, caPEM)
+	if err == nil || !IsImageError(err) {
+		t.Fatalf("FIFO bundle must fail immediately as image error, got %v", err)
+	}
+}
+
+func TestBakeNonDirectoryIntermediateReturnsImageError(t *testing.T) {
+	root := t.TempDir()
+	mustWrite(t, root, "etc/ssl", "regular file blocking etc/ssl/certs")
+
+	caPEM, _ := makeCA(t, "ENOTDIR Test CA")
+	_, err := Bake(root, caPEM)
+	if err == nil || !IsImageError(err) {
+		t.Fatalf("non-directory intermediate must be an image error, got %v", err)
+	}
+}
+
+func TestBakeDirectoryAtBundlePathReturnsImageError(t *testing.T) {
+	root := t.TempDir()
+	mustMkdir(t, root, "etc/ssl/certs/ca-certificates.crt")
+
+	caPEM, _ := makeCA(t, "EISDIR Test CA")
+	_, err := Bake(root, caPEM)
+	if err == nil || !IsImageError(err) {
+		t.Fatalf("directory at bundle path must be an image error, got %v", err)
+	}
+}
+
+func TestBakeAnchorDirSymlinkToInRootfsDirWritesAnchorAndPreservesLink(t *testing.T) {
+	root := t.TempDir()
+	mustMkdir(t, root, "opt/custom-anchors")
+	mustMkdir(t, root, "usr/local/share")
+	if err := os.Symlink("/opt/custom-anchors", filepath.Join(root, "usr/local/share/ca-certificates")); err != nil {
+		t.Fatal(err)
+	}
+
+	caPEM, der := makeCA(t, "In-Rootfs Anchor Symlink CA")
+	res, err := Bake(root, caPEM)
+	if err != nil {
+		t.Fatalf("Bake: %v", err)
+	}
+	if !res.Baked {
+		t.Fatalf("expected Baked=true, got %+v", res)
+	}
+	anchor := mustReadFile(t, filepath.Join(root, "opt/custom-anchors", AnchorFileName))
+	if !bundleContainsDER([]byte(anchor), der) {
+		t.Fatalf("anchor must be written into resolved in-rootfs dir")
+	}
+	if info, err := os.Lstat(filepath.Join(root, "usr/local/share/ca-certificates")); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("anchor dir symlink must be preserved, info=%+v err=%v", info, err)
 	}
 }
 

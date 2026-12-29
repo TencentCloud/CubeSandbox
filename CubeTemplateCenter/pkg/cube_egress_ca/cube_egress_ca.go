@@ -3,8 +3,7 @@
 //
 
 // Package cube_egress_ca bakes the CubeEgress root CA into a sandbox
-// rootfs directory at template-build time. See
-// design/cube-egress-ca-bake.md for the rationale and contract.
+// rootfs directory at template-build time.
 //
 // What "bake" means here: append the CA to whichever ca-bundle files
 // already exist in the rootfs (Debian/Ubuntu, Alpine, RHEL/Fedora,
@@ -48,10 +47,21 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path"
+
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/guestfs"
 )
+
+// maxBundleReadBytes caps how much data Bake will read from an image-controlled
+// CA bundle or anchor file so a malformed/oversized file cannot OOM the builder.
+const maxBundleReadBytes = 64 << 20
+
+// IsImageError reports whether err from Bake is caused by the image rootfs
+// layout or content rather than a transient host I/O failure.
+func IsImageError(err error) bool {
+	return guestfs.IsImageLayoutError(err)
+}
 
 // Result describes the outcome of a bake. Callers persist these onto
 // the RootfsArtifact row for audit / debug.
@@ -171,9 +181,9 @@ func Bake(rootfsDir string, caPEM []byte) (Result, error) {
 		return Result{}, fmt.Errorf("cube_egress_ca: rootfsDir %q is not a directory", rootfsDir)
 	}
 
-	fsys, err := openBakeFS(rootfsDir)
+	fsys, err := guestfs.Open(rootfsDir)
 	if err != nil {
-		return Result{}, err
+		return Result{}, fmt.Errorf("cube_egress_ca: open rootfs %q: %w", rootfsDir, err)
 	}
 	defer fsys.Close()
 
@@ -276,7 +286,7 @@ func parseCA(caPEM []byte) (*pem.Block, string, error) {
 	return block, hex.EncodeToString(sum[:]), nil
 }
 
-// appendBundle appends `canonical` (PEM bytes) to the file at `full` if
+// appendBundle appends `canonical` (PEM bytes) to the file at `rel` if
 // the file exists AND doesn't already contain a PEM block whose DER
 // matches `derNeedle`. Returns:
 //
@@ -284,20 +294,17 @@ func parseCA(caPEM []byte) (*pem.Block, string, error) {
 //	written=false, reason="missing"   file does not exist; not our problem
 //	written=false, reason="present"   CA already in this bundle (idempotent)
 //	written=false, reason!=""         a recoverable skip with explanation
-//	written=false, err!=nil           write attempt failed mid-flight
-func appendBundle(fsys *bakeFS, rel string, canonical, derNeedle []byte) (bool, string, error) {
-	resolved, missing, err := fsys.resolve(rel)
+//	written=false, err!=nil           image-layout error or write attempt failed
+func appendBundle(fsys *guestfs.Root, rel string, canonical, derNeedle []byte) (bool, string, error) {
+	resolved, info, err := fsys.Resolve(rel)
 	if err != nil {
 		return false, "", err
 	}
-	if missing {
+	if info == nil {
 		return false, "missing", nil
 	}
-	existing, err := fsys.readFile(resolved)
+	existing, err := fsys.ReadRegularFile(resolved, maxBundleReadBytes)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return false, "missing", nil
-		}
 		return false, "", err
 	}
 	if bundleContainsDER(existing, derNeedle) {
@@ -315,7 +322,7 @@ func appendBundle(fsys *bakeFS, rel string, canonical, derNeedle []byte) (bool, 
 	merged = append(merged, existing...)
 	merged = append(merged, separator...)
 	merged = append(merged, canonical...)
-	if err := fsys.writeAtomic(resolved, merged, 0o644); err != nil {
+	if err := fsys.WriteFileAtomic(resolved, "cube-egress", merged, 0o644); err != nil {
 		return false, "", err
 	}
 	return true, "", nil
@@ -328,73 +335,72 @@ func appendBundle(fsys *bakeFS, rel string, canonical, derNeedle []byte) (bool, 
 // Idempotent: if the file already exists with identical content, we
 // don't bump its mtime (the result is the same as a re-write but it's
 // nicer for diff/debug to leave it alone).
-func dropAnchor(fsys *bakeFS, dir string, canonical []byte) (bool, string, error) {
-	resolvedDir, missing, err := fsys.resolve(dir)
+func dropAnchor(fsys *guestfs.Root, dir string, canonical []byte) (bool, string, error) {
+	resolvedDir, dirInfo, err := fsys.Resolve(dir)
 	if err != nil {
 		return false, "", err
 	}
-	if missing {
+	if dirInfo == nil {
 		return false, "dir missing", nil
 	}
-	info, err := fsys.stat(resolvedDir)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return false, "dir missing", nil
-		}
-		return false, "", err
-	}
-	if !info.IsDir() {
+	if !dirInfo.IsDir() {
 		return false, "not a directory", nil
 	}
-	anchorRel := path.Join(dir, AnchorFileName)
-	resolved, missing, err := fsys.resolve(anchorRel)
+	resolved, info, err := fsys.Resolve(path.Join(resolvedDir, AnchorFileName))
 	if err != nil {
 		return false, "", err
 	}
-	if !missing {
-		existing, readErr := fsys.readFile(resolved)
-		if readErr == nil && bytes.Equal(existing, canonical) {
-			return false, "present", nil
-		}
-		if readErr != nil && !errors.Is(readErr, fs.ErrNotExist) {
+	if info != nil {
+		existing, readErr := fsys.ReadRegularFile(resolved, maxBundleReadBytes)
+		if readErr != nil {
 			return false, "", readErr
 		}
+		if bytes.Equal(existing, canonical) {
+			return false, "present", nil
+		}
+	} else if parent := path.Dir(resolved); parent != "." {
+		if err := fsys.MkdirAll(parent, 0o755); err != nil {
+			return false, "", err
+		}
 	}
-	if err := fsys.writeAtomic(resolved, canonical, 0o644); err != nil {
+	if err := fsys.WriteFileAtomic(resolved, "cube-egress", canonical, 0o644); err != nil {
 		return false, "", err
 	}
 	return true, "", nil
 }
 
-// seedBundle creates a fresh ca-bundle at `full` containing only the
-// canonical CA, for distroless / scratch images that ship no trust
-// store of their own. It mkdir -p's the parent directory first and
+// seedBundle creates a fresh ca-bundle at `rel` containing only the
+// canonical CA, for distroless / scratch / anchor-only images that ship no
+// usable PEM bundle of their own. It mkdir -p's the parent directory first and
 // writes atomically (temp + rename) for the same crash-safety reason as
 // appendBundle.
 //
-// Callers only reach this when no existing bundle/anchor matched, so the
-// file normally does not exist. We still guard the rare "already there"
-// case (identical content) to keep redo paths a no-op.
+// Reached when no usable PEM bundle was found, including anchor-only images.
+// We still guard the rare "already there" case (identical content) to keep
+// redo paths a no-op.
 //
 //	written=true,  reason=""        bundle was created
 //	written=false, reason="present" identical bundle already exists
 //	written=false, err!=nil         mkdir / write attempt failed
-func seedBundle(fsys *bakeFS, rel string, canonical []byte) (bool, string, error) {
-	resolved, missing, err := fsys.resolve(rel)
+func seedBundle(fsys *guestfs.Root, rel string, canonical []byte) (bool, string, error) {
+	resolved, info, err := fsys.Resolve(rel)
 	if err != nil {
 		return false, "", err
 	}
-	if !missing {
-		existing, readErr := fsys.readFile(resolved)
-		if readErr == nil {
-			if bytes.Equal(existing, canonical) {
-				return false, "present", nil
-			}
-		} else if !errors.Is(readErr, fs.ErrNotExist) {
+	if info != nil {
+		existing, readErr := fsys.ReadRegularFile(resolved, maxBundleReadBytes)
+		if readErr != nil {
 			return false, "", readErr
 		}
+		if bytes.Equal(existing, canonical) {
+			return false, "present", nil
+		}
+	} else if parent := path.Dir(resolved); parent != "." {
+		if err := fsys.MkdirAll(parent, 0o755); err != nil {
+			return false, "", err
+		}
 	}
-	if err := fsys.writeAtomic(resolved, canonical, 0o644); err != nil {
+	if err := fsys.WriteFileAtomic(resolved, "cube-egress", canonical, 0o644); err != nil {
 		return false, "", err
 	}
 	return true, "", nil

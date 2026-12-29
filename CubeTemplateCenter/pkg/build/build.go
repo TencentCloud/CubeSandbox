@@ -386,13 +386,16 @@ func runBuildLocked(
 				if templatecenter.IsEnvdInjectImageError(err) {
 					return fmt.Errorf("%w: inject envd: %w", image.ErrPostExportPermanent, err)
 				}
-				return err
+				return fmt.Errorf("inject envd: %w", err)
 			}
 			caBakeResult, err = ApplyCubeEgressCAToRootfs(ctx, rootfsDir, caPEM, caFingerprint)
-			if err != nil && cube_egress_ca.IsImageError(err) {
-				return fmt.Errorf("%w: bake cube_egress CA: %w", image.ErrPostExportPermanent, err)
+			if err != nil {
+				if cube_egress_ca.IsImageError(err) {
+					return fmt.Errorf("%w: %w", image.ErrPostExportPermanent, err)
+				}
+				return err
 			}
-			return err
+			return nil
 		}
 	}
 	result, err := image.BuildExt4(ctx, source, opts)
@@ -893,10 +896,13 @@ func artifactDataExists(artifact *models.RootfsArtifact, statS3 func() (bool, er
 	return fmt.Sprintf("ext4: %s, %d bytes", artifact.Ext4Path, artifact.Ext4SizeBytes), true
 }
 
-// postExportHeldPaths returns the rootfs-relative files and directories read
-// or mutated by PostRootfsExport for this request. Every path the hook reads
-// or writes must be listed here; TestPostExportHeldPathsCoversHookTargets only
-// covers writes, so keep reads in mind when editing the hook.
+// postExportHeldPaths returns the rootfs-relative surface paths read or mutated
+// by PostRootfsExport for this request. Images whose held paths traverse
+// symlinks to non-held targets fall back from layer-stream to full rootfs
+// export, where PostRootfsExport resolves symlinks in guest space. Every surface
+// path the hook reads or writes must be listed here;
+// TestPostExportHeldPathsCoversHookTargets only covers writes, so keep reads in
+// mind when editing the hook.
 func postExportHeldPaths(req *types.CreateTemplateFromImageReq, envdPayload *templatecenter.EnvdInjectionPayload, caPEM []byte) (paths, dirs []string) {
 	if req != nil && req.ContainerOverrides != nil {
 		if sc := req.ContainerOverrides.SecurityContext; sc != nil && (sc.RunAsUser != nil || sc.RunAsUsername != "") {
