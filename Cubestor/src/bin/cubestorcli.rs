@@ -8892,7 +8892,7 @@ fn wait_nvme_gone(controller: &str, nqn: &str, device: &str) {
                 format!("{device} ({nqn}) did not disconnect"),
             );
         }
-        let step_ms = if polls < 20 { 1 } else { 5 };
+        let step_ms = if polls < 50 { 1 } else { 5 };
         polls = polls.saturating_add(1);
         thread::sleep(Duration::from_millis(step_ms));
     }
@@ -10956,6 +10956,14 @@ fn cmd_detach(args: &[String]) {
     }
 
     let want = name.unwrap();
+    let ublk_first = resolve_frontend() == FrontendKind::Ublk && should_handle_ublk_listen(unix);
+    if ublk_first && detach_ublk_by_name(want, unix, local_dir, light) {
+        return;
+    }
+    if try_detach_by_name_fast(want, unix, local_dir, light, &hints, ublk_first) {
+        return;
+    }
+
     let mut paths = Vec::new();
     if include_nbd_kernel_devices(unix) && resolve_frontend() != FrontendKind::Ublk {
         let owner = match hints.unix {
@@ -10975,13 +10983,13 @@ fn cmd_detach(args: &[String]) {
             }
         }
     }
-    let namespaces = cubestor_nvme_namespaces();
-    let selected: Vec<&NvmeNamespace> = if unix.is_none() {
-        namespaces.iter().filter(|ns| ns.name == want).collect()
+    let namespaces = if unix.is_none() {
+        cubestor_nvme_namespaces()
     } else {
         Vec::new()
     };
-    let ublk_detached = if should_handle_ublk_listen(unix) {
+    let selected: Vec<&NvmeNamespace> = namespaces.iter().filter(|ns| ns.name == want).collect();
+    let ublk_detached = if !ublk_first && should_handle_ublk_listen(unix) {
         detach_ublk_by_name(want, unix, local_dir, light)
     } else {
         false
@@ -10997,6 +11005,114 @@ fn cmd_detach(args: &[String]) {
     for p in paths {
         detach_path(&p, &hints);
     }
+}
+
+/// O(1) `detach --name` fast path using `/run/cubestor/bindings/by-export/<export>/`.
+///
+/// Verifies every candidate against live kernel sysfs before detaching, avoiding
+/// full `/sys/class/nvme`, `/proc/partitions`, and `/run/cubestor/ublk` scans on
+/// the hot path. Returns `false` if no verified binding matched so the caller
+/// falls back to the legacy full scan.
+fn try_detach_by_name_fast(
+    want: &str,
+    unix: Option<&str>,
+    local_dir: Option<&str>,
+    light: bool,
+    hints: &DetachHints<'_>,
+    ublk_already_checked: bool,
+) -> bool {
+    let bindings_dir = Path::new(cubestor::bindings::BINDINGS_DIR);
+    let indexed = cubestor::bindings::lookup_by_export(bindings_dir, want);
+    if indexed.is_empty() {
+        return false;
+    }
+
+    let nvme_listen = if unix.is_none() {
+        default_nvme_listen()
+    } else {
+        None
+    };
+    let check_nbd = include_nbd_kernel_devices(unix) && resolve_frontend() != FrontendKind::Ublk;
+    let nbd_owner = if check_nbd {
+        match hints.unix {
+            Some(u) => Some(u),
+            None => default_socket(),
+        }
+    } else {
+        None
+    };
+    let ublk_target = unix.map(str::to_string).or_else(default_ublk_listen);
+
+    let mut fast_nvme: Vec<NvmeNamespace> = Vec::new();
+    let mut fast_nbd: Vec<String> = Vec::new();
+    let mut fast_ublk: Vec<(String, String)> = Vec::new();
+    let mut seen_nbd = std::collections::HashSet::new();
+    let mut seen_ublk = std::collections::HashSet::new();
+
+    for b in &indexed {
+        match b.frontend.as_str() {
+            "nvme" if unix.is_none() => {
+                let dev_path = format!("/dev/{}", b.dev);
+                if let Some(ns) = nvme_namespace_by_device(&dev_path, nvme_listen.as_deref()) {
+                    if ns.name == want {
+                        fast_nvme.push(ns);
+                    }
+                }
+            }
+            "nbd" if check_nbd => {
+                if !nbd_owner.is_none_or(|o| endpoints_match(&b.instance, o)) {
+                    continue;
+                }
+                if !cubestor::bindings::verify_binding(b) {
+                    continue;
+                }
+                if let Some(info) = device_client_info(&b.dev) {
+                    if !info.name.is_empty()
+                        && (info.name != want
+                            || !nbd_owner.is_none_or(|o| endpoints_match(&info.socket, o)))
+                    {
+                        continue;
+                    }
+                }
+                let dev_path = format!("/dev/{}", b.dev);
+                if seen_nbd.insert(dev_path.clone()) {
+                    fast_nbd.push(dev_path);
+                }
+            }
+            "ublk" if !ublk_already_checked => {
+                if !ublk_target
+                    .as_deref()
+                    .is_none_or(|ep| endpoints_match(&b.instance, ep))
+                {
+                    continue;
+                }
+                if !cubestor::bindings::verify_binding(b) {
+                    continue;
+                }
+                let dev_path = format!("/dev/{}", b.dev);
+                if seen_ublk.insert(dev_path.clone()) {
+                    fast_ublk.push((dev_path, b.instance.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if fast_nvme.is_empty() && fast_nbd.is_empty() && fast_ublk.is_empty() {
+        return false;
+    }
+
+    if !fast_nvme.is_empty() {
+        let selected: Vec<&NvmeNamespace> = fast_nvme.iter().collect();
+        disconnect_nvme_namespaces(&selected, local_dir);
+    }
+    for (dev, inst) in fast_ublk {
+        detach_ublk_dev(&dev, Some(&inst), local_dir, light);
+    }
+    for p in fast_nbd {
+        detach_path(&p, hints);
+    }
+    true
 }
 
 fn usage() {
