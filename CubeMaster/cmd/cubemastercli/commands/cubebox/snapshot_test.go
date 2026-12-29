@@ -4,23 +4,28 @@
 package cubebox
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/cmd/cubemastercli/commands"
 	"github.com/urfave/cli"
 )
 
 func TestSnapshotListPagination(t *testing.T) {
+	const escapedQuery = "next_token=a+b%26c%3D%27d%27"
 	for _, tt := range []struct {
 		name     string
+		argv0    string
 		args     []string
 		query    string
 		wantID   string
@@ -42,6 +47,14 @@ func TestSnapshotListPagination(t *testing.T) {
 			wantHint: "Next page: cubemastercli --address 127.0.0.1 --port 9090 --timeout 5s snapshot list --next-token 20\n",
 		},
 		{name: "json", args: []string{"snapshot", "list", "--json"}, wantID: "snap-21"},
+		{
+			name:     "custom executable and escaped tokens",
+			argv0:    "./my cli",
+			args:     []string{"snapshot", "list", "--next-token", "a b&c='d'"},
+			query:    escapedQuery,
+			wantID:   "snap-11",
+			wantHint: "Next page: './my cli' snapshot list --next-token 'e f&g='\\''h'\\'''\n",
+		},
 		{
 			name: "last page", args: []string{"snapshot", "list", "--next-token", "20"},
 			query: "next_token=20", wantID: "snap-01",
@@ -66,6 +79,8 @@ func TestSnapshotListPagination(t *testing.T) {
 				require.Equal(t, tt.query, req.URL.RawQuery)
 				body := `{"ret":{"ret_code":200},"data":[{"snapshot_id":"snap-21"}],"next_token":"20"}`
 				switch tt.query {
+				case escapedQuery:
+					body = `{"ret":{"ret_code":200},"data":[{"snapshot_id":"snap-11"}],"next_token":"e f&g='h'"}`
 				case "next_token=20":
 					body = `{"ret":{"ret_code":200},"data":[{"snapshot_id":"snap-01"}]}`
 				case "next_token=bad":
@@ -74,16 +89,15 @@ func TestSnapshotListPagination(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 			})}
 
+			originalArgs := os.Args
+			defer func() { os.Args = originalArgs }()
+			os.Args = append([]string{cmp.Or(tt.argv0, "cubemastercli")}, tt.args...)
 			app := cli.NewApp()
 			app.Commands = cli.Commands{SnapshotCommand}
-			app.Flags = []cli.Flag{
-				cli.StringFlag{Name: "address, a", Value: "0.0.0.0"},
-				cli.StringFlag{Name: "port, p", Value: "8089"},
-				cli.DurationFlag{Name: "timeout"},
-			}
+			app.Flags = commands.PublicConnectionFlags()
 			var err error
 			out := captureStdout(t, func() {
-				err = app.Run(append([]string{"cubemastercli"}, tt.args...))
+				err = app.Run(os.Args)
 			})
 			require.Equal(t, tt.wantHint, hints.String())
 			if tt.wantErr != "" {

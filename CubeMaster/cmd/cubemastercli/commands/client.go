@@ -11,7 +11,31 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
+
+	"github.com/urfave/cli"
 )
+
+// PublicConnectionFlags returns connection flags safe to repeat in CLI hints.
+func PublicConnectionFlags() []cli.Flag {
+	return []cli.Flag{
+		cli.StringFlag{
+			Name:  "address, a",
+			Value: "0.0.0.0",
+			Usage: "addresses for cubemaster server, ip1,ip2,ip3,default 0.0.0.0",
+		},
+		cli.StringFlag{
+			Name:  "port, p",
+			Value: "8089",
+			Usage: "port for cubemaster server",
+		},
+		cli.DurationFlag{
+			Name:  "timeout",
+			Value: 35 * time.Second,
+			Usage: "total timeout for ctr commands",
+		},
+	}
+}
 
 func PrintAsJSON(x interface{}) {
 	b, err := json.MarshalIndent(x, "", "    ")

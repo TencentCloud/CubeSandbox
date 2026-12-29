@@ -255,10 +255,10 @@ var SnapshotListCommand = cli.Command{
 var plainSnapshotArg = regexp.MustCompile(`^[a-zA-Z0-9_.,:-]+$`)
 
 func snapshotNextPageCommand(c *cli.Context, wide bool, token string) string {
-	args := []string{"cubemastercli"}
-	// Keep this list in sync with the connection flags in cubemastercli/app/main.go.
-	// Only include values safe to print to stderr.
-	for _, name := range []string{"address", "port", "timeout"} {
+	// Nested cli.App names include subcommands and lose the invocation path.
+	args := []string{os.Args[0]}
+	for _, flag := range commands.PublicConnectionFlags() {
+		name, _, _ := strings.Cut(flag.GetName(), ",")
 		if c.GlobalIsSet(name) {
 			args = append(args, "--"+name, c.GlobalString(name))
 		}
