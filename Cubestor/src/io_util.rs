@@ -425,6 +425,7 @@ pub fn pwrite_full_direct_counted(
     })
 }
 
+#[cfg(test)]
 pub fn pwrite_full_direct(fd: RawFd, buf: &[u8], off: u64) -> io::Result<()> {
     pwrite_full_direct_counted(fd, buf, off).map_err(|(_, err)| err)
 }
@@ -469,6 +470,7 @@ pub fn pwrite_zero_blocks_direct_counted(
 
 /// Zero-fill `block_count` contiguous blocks starting at `start_blk` on an
 /// `O_DIRECT` file descriptor using a thread-local 4 KiB-aligned zero buffer.
+#[cfg(test)]
 pub fn pwrite_zero_blocks_direct(
     fd: RawFd,
     data_begin: u64,
