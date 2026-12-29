@@ -32,6 +32,12 @@ if render -s templates/volume-plugins-extra-config.yaml >"${tmp}/default-cm" 2>/
   fi
 fi
 
+# 1b. Missing/null volumePlugins (e.g. `helm upgrade --reuse-values` from older charts) renders identically to default.
+for null_flag in 'volumePlugins=null' 'volumePlugins.extra=null'; do
+  render --set "${null_flag}" -s templates/master-config-secret.yaml -s templates/node-operator.yaml >"${tmp}/null-case"
+  diff -u "${tmp}/default" "${tmp}/null-case"
+done
+
 # 2. Mixed mode (master: rpc + node: binary) and dual-RPC mode.
 cat >"${tmp}/extras.yaml" <<'YAML'
 volumePlugins:
@@ -145,6 +151,7 @@ expect_failure() {
   fi
 }
 
+expect_failure 'volumePlugins must be a map' --set-string volumePlugins=bad
 expect_failure 'volumePlugins.extra must be a list' --set volumePlugins.extra.name=bad
 expect_failure 'volumePlugins.extra[0].name must match' -f "${tmp}/extras.yaml" \
   --set-string 'volumePlugins.extra[0].name=bad.name'

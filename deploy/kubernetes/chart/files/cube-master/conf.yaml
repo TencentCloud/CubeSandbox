@@ -131,7 +131,8 @@ volume_plugins:
     socket_path: {{ include "cube.volumeJuicefsControllerEndpoint" . | quote }}
   {{- end }}
   {{- $_ := include "cube.validateExtraVolumePlugins" . -}}
-  {{- range .Values.volumePlugins.extra }}
+  {{- $extraVolumePlugins := default list (default dict .Values.volumePlugins).extra -}}
+  {{- range $extraVolumePlugins }}
   {{- if and (hasKey . "master") (kindIs "map" .master) }}
   - name: {{ .name | quote }}
     {{- if hasKey .master "socketPath" }}

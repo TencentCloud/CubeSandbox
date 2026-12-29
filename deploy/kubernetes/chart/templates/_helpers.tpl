@@ -703,22 +703,27 @@ host-backed, persistent directory.
 
 {{- define "cube.extraVolumePluginsNodeEnabled" -}}
 {{- $_ := include "cube.validateExtraVolumePlugins" . -}}
-{{- $extra := ((.Values.volumePlugins).extra) | default list -}}
+{{- $vp := default dict .Values.volumePlugins -}}
+{{- $extra := default list $vp.extra -}}
 {{- if and .Values.cubeNode.enabled (gt (len $extra) 0) -}}true{{- else -}}false{{- end -}}
 {{- end -}}
 
 {{- define "cube.validateExtraVolumePlugins" -}}
-{{- if not (kindIs "map" .Values.volumePlugins) -}}
+{{- $rawVP := .Values.volumePlugins -}}
+{{- if and (not (kindIs "invalid" $rawVP)) (not (kindIs "map" $rawVP)) -}}
 {{- fail "volumePlugins must be a map" -}}
 {{- end -}}
-{{- if not (kindIs "slice" .Values.volumePlugins.extra) -}}
+{{- $vp := default dict $rawVP -}}
+{{- $rawExtra := $vp.extra -}}
+{{- if and (not (kindIs "invalid" $rawExtra)) (not (kindIs "slice" $rawExtra)) -}}
 {{- fail "volumePlugins.extra must be a list" -}}
 {{- end -}}
+{{- $extra := default list $rawExtra -}}
 {{- $masterEnabled := and .Values.controlPlane.enabled .Values.controlPlane.master.enabled -}}
 {{- $nodeEnabled := .Values.cubeNode.enabled -}}
 {{- $reserved := dict "s3" true "cos" true "juicefs" true -}}
 {{- $seen := dict -}}
-{{- range $i, $plugin := .Values.volumePlugins.extra -}}
+{{- range $i, $plugin := $extra -}}
 {{- $entry := printf "volumePlugins.extra[%d]" $i -}}
 {{- if not (kindIs "map" $plugin) -}}
 {{- fail (printf "%s must be a map" $entry) -}}
@@ -785,8 +790,9 @@ host-backed, persistent directory.
 {{- end -}}
 
 {{- define "cube.extraVolumePluginsNodeYAML" -}}
+{{- $vp := default dict .Values.volumePlugins -}}
 volume_plugins:
-{{- range .Values.volumePlugins.extra -}}
+{{- range (default list $vp.extra) -}}
 {{- if and (hasKey . "node") (kindIs "map" .node) }}
   - name: {{ .name | quote }}
     {{- if hasKey .node "socketPath" }}
