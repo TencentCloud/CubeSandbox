@@ -181,7 +181,34 @@ func redactPreviewPluginVolumeSources(req *api.RunCubeSandboxRequest) *api.RunCu
 		return nil
 	}
 	api.RedactPluginVolumeAnnotations(cloned.Annotations)
+	stripTemplateResponseAnnotations(cloned.Annotations)
+	for _, container := range cloned.Containers {
+		if container == nil {
+			continue
+		}
+		stripTemplateResponseAnnotations(container.Annotations)
+		if container.Image != nil {
+			stripTemplateResponseAnnotations(container.Image.Annotations)
+		}
+	}
+	redactCubeletInjectSecrets(cloned.CubeNetworkConfig)
 	return cloned
+}
+
+func redactCubeletInjectSecrets(cfg *api.CubeNetworkConfig) {
+	if cfg == nil {
+		return
+	}
+	for _, rule := range cfg.Rules {
+		if rule == nil || rule.Action == nil {
+			continue
+		}
+		for _, inject := range rule.Action.Inject {
+			if inject != nil {
+				inject.Secret = ""
+			}
+		}
+	}
 }
 
 func cloneCreateReq(req *types.CreateCubeSandboxReq) (*types.CreateCubeSandboxReq, error) {

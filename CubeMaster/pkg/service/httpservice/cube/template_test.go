@@ -128,6 +128,44 @@ func TestFilesystemQosAnnotationRemainsCallerManaged(t *testing.T) {
 	assert.Equal(t, filesystemQos, req.Annotations[constants.CubeAnnotationsFSQos])
 }
 
+func TestSanitizeTemplateCreateRequestStripsArtifactTokenAndInjectSecrets(t *testing.T) {
+	req := &types.CreateCubeSandboxReq{
+		Containers: []*types.Container{{
+			Image: &types.ImageSpec{
+				Token: "image-token",
+				Annotations: map[string]string{
+					constants.CubeAnnotationRootfsArtifactID:        "rfs-1",
+					constants.CubeAnnotationRootfsArtifactToken:     "download-secret",
+					constants.CubeAnnotationRootfsArtifactURL:       "http://master:8089/cube/template/artifact/download?artifact_id=rfs-1&token=download-secret",
+					constants.CubeAnnotationRootfsArtifactDirectURL: "https://s3/presigned",
+				},
+			},
+		}},
+		CubeNetworkConfig: &types.CubeNetworkConfig{
+			Rules: []*types.EgressRule{{
+				Action: &types.EgressRuleAction{
+					Allow: true,
+					Inject: []*types.EgressRuleInject{{
+						Header: "Authorization",
+						Secret: "upstream-secret",
+					}},
+				},
+			}},
+		},
+	}
+
+	sanitized := sanitizeTemplateCreateRequest(req)
+	assert.Equal(t, "download-secret", req.Containers[0].Image.Annotations[constants.CubeAnnotationRootfsArtifactToken])
+	assert.Equal(t, "upstream-secret", req.CubeNetworkConfig.Rules[0].Action.Inject[0].Secret)
+	assert.Empty(t, sanitized.Containers[0].Image.Token)
+	assert.NotContains(t, sanitized.Containers[0].Image.Annotations, constants.CubeAnnotationRootfsArtifactToken)
+	assert.NotContains(t, sanitized.Containers[0].Image.Annotations, constants.CubeAnnotationRootfsArtifactDirectURL)
+	assert.Equal(t, "rfs-1", sanitized.Containers[0].Image.Annotations[constants.CubeAnnotationRootfsArtifactID])
+	assert.NotContains(t, sanitized.Containers[0].Image.Annotations[constants.CubeAnnotationRootfsArtifactURL], "download-secret")
+	assert.Contains(t, sanitized.Containers[0].Image.Annotations[constants.CubeAnnotationRootfsArtifactURL], "artifact_id=rfs-1")
+	assert.Empty(t, sanitized.CubeNetworkConfig.Rules[0].Action.Inject[0].Secret)
+}
+
 func TestDeleteTemplateMapsAttemptInProgressToConflict(t *testing.T) {
 	origDeleteTemplateFn := deleteTemplateFn
 	t.Cleanup(func() {

@@ -20,6 +20,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	imagesv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
 )
 
 func TestPreviewSandboxReturnsResolvedRequests(t *testing.T) {
@@ -94,6 +95,41 @@ func TestPreviewSandboxReturnsResolvedRequests(t *testing.T) {
 		assert.Contains(t, got.CubeletRequest.Annotations, constants.CubeAnnotationsFSQos)
 	}
 	assert.Equal(t, int64(errorcode.ErrorCode_Success), rt.RetCode)
+}
+
+func TestRedactPreviewCubeletRequestStripsInjectSecretsAndImageToken(t *testing.T) {
+	req := &cubeboxv1.RunCubeSandboxRequest{
+		Annotations: map[string]string{
+			constants.CubeAnnotationsImageToken: "registry-secret",
+		},
+		Containers: []*cubeboxv1.ContainerConfig{{
+			Name: "main",
+			Image: &imagesv1.ImageSpec{
+				Annotations: map[string]string{
+					constants.CubeAnnotationRootfsArtifactToken: "download-secret",
+					constants.CubeAnnotationsImageToken:         "registry-secret",
+				},
+			},
+		}},
+		CubeNetworkConfig: &cubeboxv1.CubeNetworkConfig{
+			Rules: []*cubeboxv1.EgressRule{{
+				Action: &cubeboxv1.EgressRuleAction{
+					Allow: true,
+					Inject: []*cubeboxv1.EgressRuleInject{{
+						Header: "Authorization",
+						Secret: "upstream-secret",
+					}},
+				},
+			}},
+		},
+	}
+	redacted := redactPreviewPluginVolumeSources(req)
+	require.NotNil(t, redacted)
+	assert.NotContains(t, redacted.Annotations, constants.CubeAnnotationsImageToken)
+	assert.NotContains(t, redacted.Containers[0].Image.Annotations, constants.CubeAnnotationRootfsArtifactToken)
+	assert.NotContains(t, redacted.Containers[0].Image.Annotations, constants.CubeAnnotationsImageToken)
+	assert.Empty(t, redacted.CubeNetworkConfig.Rules[0].Action.Inject[0].Secret)
+	assert.Equal(t, "upstream-secret", req.CubeNetworkConfig.Rules[0].Action.Inject[0].Secret)
 }
 
 func TestRedactPreviewPluginVolumeSources(t *testing.T) {
