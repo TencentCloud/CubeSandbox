@@ -35,6 +35,17 @@ func useForkSnapshotPath(resolved capability.Resolved, mode snapshotmode.Mode) b
 	return resolved.Capabilities.Has(capability.CapExtSnapshotFork, capability.LevelInitial)
 }
 
+// useForkSnapshotPathForType keeps snapshot types whose semantics the fork
+// path cannot preserve off it: VmFork writes every guest region for
+// SparseFull (no zero-page skipping), so sparse-full commits stay on the
+// coordinated inline capture path.
+func useForkSnapshotPathForType(resolved capability.Resolved, mode snapshotmode.Mode, snapshotType string) bool {
+	if normalizeSnapshotType(snapshotType) == snapshotTypeSparseFull {
+		return false
+	}
+	return useForkSnapshotPath(resolved, mode)
+}
+
 func shimExtSocketPath(sandboxID string) (string, error) {
 	if sandboxID == "" || sandboxID == "." || sandboxID == ".." || strings.ContainsAny(sandboxID, "/\\") {
 		return "", fmt.Errorf("invalid sandbox id %q for shim ext socket", sandboxID)

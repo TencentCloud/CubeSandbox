@@ -110,8 +110,7 @@ message SnapshotRequest {
 }
 
 message SnapshotResponse {
-	// Bytes of guest memory the forked dump child wrote into the image
-	// (0 when the shim completed the capture through its inline fallback).
+	// Bytes of guest memory the forked dump child wrote into the image.
 	uint64 written_bytes = 1;
 }
 

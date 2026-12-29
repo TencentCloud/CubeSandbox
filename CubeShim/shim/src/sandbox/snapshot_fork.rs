@@ -253,7 +253,7 @@ impl SandBox {
         spec_dir: &str,
         memory_vol_url: Option<String>,
         snapshot_type: SnapshotType,
-    ) -> CResult<Option<std::sync::mpsc::Receiver<CH::NotifyEvent>>> {
+    ) -> CResult<std::sync::mpsc::Receiver<CH::NotifyEvent>> {
         if snapshot_id.is_empty() || !std::path::Path::new(spec_dir).is_absolute() {
             return Err("snapshot id and absolute destination are required".into());
         }
@@ -321,12 +321,7 @@ impl SandBox {
         let result = ch
             .lock()
             .await
-            .snapshot_vm_fork(
-                &destination_url,
-                memory_vol_url.clone(),
-                snapshot_type,
-                true,
-            )
+            .snapshot_vm_fork(&destination_url, memory_vol_url, snapshot_type, true)
             .await;
         match result {
             Ok(rx) => {
@@ -350,58 +345,12 @@ impl SandBox {
                         return Err("snapshot state changed while starting the fork dump".into());
                     }
                 }
-                Ok(Some(rx))
+                Ok(rx)
             }
             Err(e) => {
-                // Some VM configurations (shared/hugepage memory, virtio-mem,
-                // dirty_log, ...) are refused by VmFork but supported by the
-                // inline path. The guest is already paused, so try the inline
-                // snapshot before releasing it.
-                warnf!(
-                    self.log,
-                    "fork snapshot refused ({}), falling back to inline snapshot",
-                    e
-                );
-                let inline = ch
-                    .lock()
-                    .await
-                    .snapshot_vm_with_memory(&destination_url, memory_vol_url, snapshot_type, true)
-                    .await;
-                let capture_result: CResult<()> = match inline {
-                    Ok(()) => self.store_pause_snapshot_metadata(spec_dir).await,
-                    Err(err) => Err(err),
-                };
-                let inline_err = match capture_result {
-                    Ok(()) => {
-                        let mut st = self.fork_snapshot.lock().await;
-                        let next = match &*st {
-                            ForkSnapshotState::Issuing { id, deadline } if id == snapshot_id => {
-                                Some(ForkSnapshotState::Paused {
-                                    id: id.clone(),
-                                    deadline: *deadline,
-                                    awaiting_snapshot: false,
-                                })
-                            }
-                            _ => None,
-                        };
-                        match next {
-                            Some(next) => {
-                                *st = next;
-                                bump_tick(&tick);
-                                return Ok(None);
-                            }
-                            None => {
-                                return Err(
-                                    "snapshot state changed while completing the inline fallback"
-                                        .into(),
-                                );
-                            }
-                        }
-                    }
-                    Err(err) => err,
-                };
-                // Inline fallback failed too: release the paused guest before
-                // reporting the combined error.
+                // VMM rejected the fork before creating a child (e.g. a VM
+                // configuration incompatible with fork(2)). SnapshotPause
+                // already paused the guest, so release it before reporting.
                 let resume = ch.lock().await.resume_vm().await;
                 match resume {
                     Ok(()) => {
@@ -411,10 +360,7 @@ impl SandBox {
                             *st = ForkSnapshotState::Idle;
                             bump_tick(&tick);
                         }
-                        Err(format!(
-                            "snapshot fork failed: {e}; inline fallback failed: {inline_err}"
-                        )
-                        .into())
+                        Err(e)
                     }
                     Err(re) => {
                         let mut st = self.fork_snapshot.lock().await;
@@ -427,10 +373,7 @@ impl SandBox {
                             };
                             bump_tick(&tick);
                         }
-                        Err(format!(
-                            "snapshot fork failed: {e}; inline fallback failed: {inline_err}; resume failed: {re}"
-                        )
-                        .into())
+                        Err(format!("snapshot fork failed: {e}; resume failed: {re}").into())
                     }
                 }
             }

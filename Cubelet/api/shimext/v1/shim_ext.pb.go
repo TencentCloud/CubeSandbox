@@ -361,8 +361,7 @@ func (x *SnapshotRequest) GetSnapshotType() string {
 
 type SnapshotResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Bytes of guest memory the forked dump child wrote into the image
-	// (0 when the shim completed the capture through its inline fallback).
+	// Bytes of guest memory the forked dump child wrote into the image.
 	WrittenBytes  uint64 `protobuf:"varint,1,opt,name=written_bytes,json=writtenBytes,proto3" json:"written_bytes,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

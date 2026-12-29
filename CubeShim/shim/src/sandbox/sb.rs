@@ -2616,6 +2616,7 @@ impl SandBox {
     /// destroying or resuming it (bounded lease, no renewal needed).
     fn arm_pause_keep_vm_recovery(&self, ch: Arc<Mutex<CH::CubeHypervisor>>) {
         let lease = self.pause_keep_vm.clone();
+        let state = self.state.clone();
         let log = self.log.clone();
         tokio::spawn(async move {
             let mut failures: u32 = 0;
@@ -2639,12 +2640,22 @@ impl SandBox {
                 };
                 match result {
                     Ok(()) => {
-                        let mut guard = lease.lock().await;
-                        if let Some(deadline) = *guard {
-                            if Instant::now() >= deadline {
-                                *guard = None;
-                                warnf!(log, "keep-vm pause lease expired; resumed paused VM");
+                        let resumed = {
+                            let mut guard = lease.lock().await;
+                            match *guard {
+                                Some(deadline) if Instant::now() >= deadline => {
+                                    *guard = None;
+                                    true
+                                }
+                                _ => false,
                             }
+                        };
+                        if resumed {
+                            let mut st = state.lock().await;
+                            if *st == SandBoxState::Paused {
+                                *st = SandBoxState::Normal;
+                            }
+                            warnf!(log, "keep-vm pause lease expired; resumed paused VM");
                         }
                         return;
                     }

@@ -25,6 +25,9 @@ func TestUseForkSnapshotPath(t *testing.T) {
 	require.False(t, useForkSnapshotPath(withFork, snapshotmode.FsOnly))
 	require.False(t, useForkSnapshotPath(withoutFork, snapshotmode.Full))
 	require.False(t, useForkSnapshotPath(capability.Resolved{}, snapshotmode.Full))
+	require.False(t, useForkSnapshotPathForType(withFork, snapshotmode.Full, snapshotTypeSparseFull))
+	require.True(t, useForkSnapshotPathForType(withFork, snapshotmode.Full, snapshotTypeSoftDirty))
+	require.True(t, useForkSnapshotPathForType(withFork, snapshotmode.Full, snapshotTypeIncremental))
 }
 
 func TestRunForkSnapshotWithRootfsResumesWhileSnapshotIsStillWaiting(t *testing.T) {

@@ -242,21 +242,7 @@ impl ShimExtService for ShimExt {
                 .fork_snapshot_begin(&snapshot_id, &destination, memory_vol_url, snapshot_type)
                 .await
             {
-                Ok(Some(rx)) => rx,
-                Ok(None) => {
-                    // VmFork refused the VM; the shim completed an inline
-                    // snapshot while paused. SnapshotResume still releases the
-                    // guest hold.
-                    infof!(
-                        self.log,
-                        "snapshot finished via inline fallback snapshot_id:{}",
-                        snapshot_id
-                    );
-                    return Ok(SnapshotResponse {
-                        written_bytes: 0,
-                        ..Default::default()
-                    });
-                }
+                Ok(rx) => rx,
                 Err(e) => {
                     sb.fork_snapshot_begin_failed(&snapshot_id).await;
                     errf!(self.log, "snapshot fork begin failed:{}", e);
