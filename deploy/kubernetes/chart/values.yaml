@@ -271,6 +271,9 @@ controlPlane:
     # CubeMaster -> Cubelet AppSnapshot RPC timeout. Increase for large
     # templates or slow networks/disks.
     appSnapshotTimeoutSeconds: 300
+    # Default restart policy for new sandboxes when not explicitly specified.
+    # Allowed: OnFailure, Never, Always.
+    defaultRestartPolicy: OnFailure
     # Empty picks automatically: inherits controlPlane.deploymentStrategy
     # (RollingUpdate) when not mounting a ReadWriteOnce PVC, and falls back to
     # Recreate when mounting an RWO PVC so a surge Pod never hangs on

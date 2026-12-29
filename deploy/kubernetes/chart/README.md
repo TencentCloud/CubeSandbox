@@ -460,6 +460,11 @@ RPC defaults to a 300-second deadline. Increase
 `controlPlane.master.appSnapshotTimeoutSeconds` for large templates or slow
 networks/disks. Non-positive values fall back to 300 seconds.
 
+New sandboxes default to `OnFailure` restart policy when not explicitly set.
+Set `controlPlane.master.defaultRestartPolicy` (`OnFailure`, `Never`, or
+`Always`) to change the cluster default; updating it rolls `cube-master` Pods
+automatically.
+
 CubeMaster artifact storage maps to `/data/CubeMaster/storage`, matching one-click.
 The chart uses PVC-backed persistence by default so state can survive
 rescheduling across dedicated control nodes:
