@@ -191,7 +191,14 @@ defer watcher.Close()
 for ev := range watcher.Events {
 	fmt.Println(ev.Name, ev.Type) // e.g. "hello.txt" "EVENT_TYPE_CREATE"
 }
+if err := <-watcher.Errors; err != nil {
+	fmt.Println("watch failed:", err)
+}
 ```
+
+If the stream ends mid-frame, `Watcher.Errors` reports `io.ErrUnexpectedEOF`
+once. Earlier events remain available. EOF between frames, a normal trailer,
+`Watcher.Close()`, and explicit context cancellation end the watch quietly.
 
 | Method | Description |
 |---|---|
