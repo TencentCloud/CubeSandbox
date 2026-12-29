@@ -249,6 +249,10 @@ type NetPolicyManager struct {
 	// decide the current flags / port set for a QName. Rebuilt on each
 	// applyUpdate from the plan, and from snap.DomainRules after a restart.
 	domainRules *domainRuleSet
+	// legacyL7Rewritten is set when first-load reconcile or a later converge
+	// rewrites leftover /56 or /48 L7 rows to /58. Recover consumes it so
+	// policy_version advances only when established sessions must restamp.
+	legacyL7Rewritten bool
 }
 
 // managerRegistry indexes NetPolicyManagers by ifindex. GetNetPolicyManager is
@@ -518,11 +522,19 @@ func (m *NetPolicyManager) convergeLocked() error {
 	}
 	rematchDynamic(m.snap, m.domainRules, nowNs)
 	dropExpiredAdopted(m.snap, nowNs)
-	rewriteAdoptedDynamicL7(m.snap)
+	if rewriteAdoptedDynamicL7(m.snap) {
+		m.legacyL7Rewritten = true
+	}
 
 	desired := computeEffective(m.snap, m.domainRules, nowNs)
 
 	allowDiff := diffAllowOut(m.snap.AllowMirror, desired.allowOut)
+	for _, k := range allowDiff.del {
+		if isLegacyL7Key(k) {
+			m.legacyL7Rewritten = true
+			break
+		}
+	}
 	denyDiff := diffDenyOut(m.snap.DenyMirror, desired.denyOut)
 	dnsDiff := diffDNSAllow(m.snap.DNSMirror, desired.dnsAllow)
 	if err := m.applyDiffs(allowDiff, denyDiff, dnsDiff); err != nil {
@@ -547,6 +559,14 @@ func (m *NetPolicyManager) convergeLocked() error {
 		return &snapshotError{err: err}
 	}
 	return nil
+}
+
+func (m *NetPolicyManager) takeLegacyL7Rewritten() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rewritten := m.legacyL7Rewritten
+	m.legacyL7Rewritten = false
+	return rewritten
 }
 
 // snapshotError is a failure to persist a policy snapshot after the BPF maps
@@ -1162,7 +1182,7 @@ func (m *NetPolicyManager) load() error {
 	if snap.DynamicLearned == nil {
 		snap.DynamicLearned = map[string]*DNSEntry{}
 	}
-	rewriteAdoptedDynamicL7(snap)
+	_ = rewriteAdoptedDynamicL7(snap)
 	snap.Ifindex = m.ifindex
 	if hasPortRules(snap) && snap.PortRulesGeneration != snap.Generation {
 		// Written before a run of a binary that does not know port rules:

@@ -285,8 +285,26 @@ func TestConvergeAndBumpPolicyVersionRewritesPreviousL7Rows(t *testing.T) {
 	if err := ConvergeAndBumpPolicyVersion(ifindex); err != nil {
 		t.Fatalf("second ConvergeAndBumpPolicyVersion: %v", err)
 	}
-	if got := readPolicyVersion(t, ifindex); got != before+2 {
-		t.Fatalf("policy_version after already-converged bump=%d, want %d", got, before+2)
+	if got := readPolicyVersion(t, ifindex); got != before+1 {
+		t.Fatalf("policy_version after already-converged recover=%d, want %d", got, before+1)
+	}
+}
+
+func TestConvergeAndBumpPolicyVersionSkipsAlreadyCurrentRows(t *testing.T) {
+	const ifindex = uint32(99)
+	newPolicyManagerTest(t, ifindex)
+
+	l7 := []L7Target{{Host: "198.51.100.15", Port: 443, Scheme: L7SchemeHTTPS}}
+	if err := applyPolicyPlan(ifindex, MVMOptions{L7AllowOut: &l7}); err != nil {
+		t.Fatalf("applyPolicyPlan: %v", err)
+	}
+
+	before := readPolicyVersion(t, ifindex)
+	if err := ConvergeAndBumpPolicyVersion(ifindex); err != nil {
+		t.Fatalf("ConvergeAndBumpPolicyVersion: %v", err)
+	}
+	if got := readPolicyVersion(t, ifindex); got != before {
+		t.Fatalf("policy_version=%d, want unchanged %d", got, before)
 	}
 }
 

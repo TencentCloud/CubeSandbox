@@ -1330,25 +1330,47 @@ func UpdateTAPDevicePolicy(ifindex uint32, opts MVMOptions) error {
 	return bumpPolicyVersion(ifindex)
 }
 
-// ConvergeAndBumpPolicyVersion rewrites this TAP's allow_out rows to the
-// current /58 L7 form, then advances policy_version so established flows
-// restamp on the next packet. Call only after the new TAP program is attached.
+// ConvergeAndBumpPolicyVersion rewrites leftover /56 and /48 L7 rows to /58
+// when they are still present, then advances policy_version so established
+// flows restamp. Call only after the new TAP program is attached.
 //
-// GetNetPolicyManager reconciles on first load. Snapshot-loss adoption
-// rewrites leftover learned L7 rows to /58 and converges, and a present
-// snapshot rewrites leftover AdoptedDynamic L7 rows on load and converge.
-// This still forces a converge before the bump so recover does not depend
-// on that first-load path. The bump is unconditional: old L7 sessions keep
-// l3_fallback=0 until a generation change restamps them.
+// GetNetPolicyManager already reconciles on first load. A second no-op
+// converge is skipped when the live maps are already on /58. The bump
+// itself runs only when that first-load path or this call rewrote leftover
+// L7 rows: already-current sandboxes keep their cached l3_fallback until
+// a later policy change.
 func ConvergeAndBumpPolicyVersion(ifindex uint32) error {
 	mgr, err := GetNetPolicyManager(ifindex)
 	if err != nil {
 		return err
 	}
-	if err := mgr.apply(func(*PolicySnapshot) error { return nil }); err != nil {
-		return fmt.Errorf("converge TAP policy: %w", err)
+	legacy, err := liveHasLegacyL7Rows(ifindex)
+	if err != nil {
+		return fmt.Errorf("inspect TAP L7 rows: %w", err)
 	}
-	return bumpPolicyVersion(ifindex)
+	if legacy {
+		if err := mgr.apply(func(*PolicySnapshot) error { return nil }); err != nil {
+			return fmt.Errorf("converge TAP policy: %w", err)
+		}
+	}
+	rewritten := mgr.takeLegacyL7Rewritten()
+	if legacy || rewritten {
+		return bumpPolicyVersion(ifindex)
+	}
+	return nil
+}
+
+func liveHasLegacyL7Rows(ifindex uint32) (bool, error) {
+	rows, err := dumpAllowOutMirror(ifindex)
+	if err != nil {
+		return false, err
+	}
+	for _, e := range rows {
+		if isL7AllowRow(e) && e.Prefixlen != l7RowPrefixlen {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // applyPolicyPlan validates opts and installs the resulting plan through the

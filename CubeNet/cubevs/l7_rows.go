@@ -11,11 +11,12 @@ import (
 // Rows written by the previous release are (ip, port, TCP)/56, and older
 // releases wrote (ip, port)/48. They are not kept: recover converges each
 // restored sandbox to /58 after the new TAP program is attached, then bumps
-// policy_version so established L7 flows restamp. Snapshot load and every
-// converge rewrite leftover learned /56 and /48 L7 rows in AdoptedDynamic
-// to /58 as well, keeping the same IP, port, flags, scheme and TTL. Until
-// that rewrite the new program still honours leftover /56 and /48 L7 rows
-// (see classify_egress_flow), and mirror adoption still recognises them.
+// policy_version only when leftover L7 rows were rewritten so established
+// L7 flows restamp. Snapshot load and every converge rewrite leftover
+// learned /56 and /48 L7 rows in AdoptedDynamic to /58 as well, keeping
+// the same IP, port, flags, scheme and TTL. Until that rewrite the new
+// program still honours leftover /56 and /48 L7 rows (see
+// classify_egress_flow), and mirror adoption still recognises them.
 const l7RowPrefixlen = 58
 
 // previousL7RowPrefixlen is the (ip, port, TCP)/56 L7 row the previous
@@ -69,14 +70,21 @@ func rewriteAdoptedL7Row(e allowMirrorEntry) allowMirrorEntry {
 // rewriteAdoptedDynamicL7 rewrites leftover learned L7 rows in AdoptedDynamic.
 // Snapshot-present converge copies those rows into the desired set as-is, so
 // a previous-release snapshot that already persisted leftover /56 or /48 L7
-// would otherwise keep writing the old keys after upgrade.
-func rewriteAdoptedDynamicL7(s *PolicySnapshot) {
+// would otherwise keep writing the old keys after upgrade. Returns true when
+// any row changed.
+func rewriteAdoptedDynamicL7(s *PolicySnapshot) bool {
 	if s == nil {
-		return
+		return false
 	}
+	changed := false
 	for i := range s.AdoptedDynamic {
-		s.AdoptedDynamic[i] = rewriteAdoptedL7Row(s.AdoptedDynamic[i])
+		next := rewriteAdoptedL7Row(s.AdoptedDynamic[i])
+		if next != s.AdoptedDynamic[i] {
+			changed = true
+		}
+		s.AdoptedDynamic[i] = next
 	}
+	return changed
 }
 
 func isLegacyL7Key(k lpmKeyV3) bool {
