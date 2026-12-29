@@ -10,6 +10,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { Link } from 'react-router-dom';
 import { Boxes, Cpu, HardDrive, Package, Server, TrendingUp } from 'lucide-react';
 import { formatRelative, short } from '@/lib/utils';
+import { sandboxStateBucket, type SandboxStateBucket } from '@/lib/sandboxStates';
 
 export default function OverviewPage() {
   const { t } = useTranslation('overview');
@@ -31,7 +32,9 @@ export default function OverviewPage() {
     refetchInterval: 30_000,
   });
 
-  const running = sandboxes.data?.length ?? 0;
+  const sandboxList = sandboxes.data ?? [];
+  const sandboxCount = (bucket: SandboxStateBucket) =>
+    sandboxList.filter((sb) => sandboxStateBucket(sb.state) === bucket).length;
   const totalCpuMilli = cluster.data?.totalCpuMilli ?? 0;
   const cpuUsedMilli = Math.max(totalCpuMilli - (cluster.data?.allocatableCpuMilli ?? 0), 0);
   const cpuUsedPct =
@@ -60,11 +63,19 @@ export default function OverviewPage() {
       {/* KPI grid */}
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
         <Kpi
-          label={t('kpi.runningSandboxes')}
+          label={t('kpi.sandboxes')}
           icon={<Boxes size={16} />}
           tone="info"
-          value={sandboxes.isLoading ? '—' : String(running)}
-          hint={t('kpi.templatesAvailable', { count: templates.data?.length ?? 0 })}
+          value={sandboxes.isLoading ? '—' : String(sandboxList.length)}
+          hint={
+            sandboxList.length > 0
+              ? t('kpi.sandboxBreakdown', {
+                  running: sandboxCount('running'),
+                  paused: sandboxCount('paused'),
+                  other: sandboxCount('other'),
+                })
+              : undefined
+          }
         />
         <Kpi
           label={t('kpi.cpuUtilization')}
@@ -137,7 +148,17 @@ export default function OverviewPage() {
                 to={`/sandboxes/${sb.sandboxID}`}
                 className="flex items-center gap-4 py-3 text-sm transition hover:bg-muted/50"
               >
-                <Badge tone="info">{sb.state ?? 'running'}</Badge>
+                <Badge
+                  tone={
+                    sandboxStateBucket(sb.state) === 'paused'
+                      ? 'warn'
+                      : sandboxStateBucket(sb.state) === 'running'
+                        ? 'ok'
+                        : 'mute'
+                  }
+                >
+                  {tCommon(`sandboxStates.${sb.state}`, { defaultValue: sb.state })}
+                </Badge>
                 <span className="font-mono text-xs text-foreground/80">{short(sb.sandboxID)}</span>
                 <span className="text-muted-foreground">{sb.templateID ?? sb.alias ?? '—'}</span>
                 {sb.clientID && <span className="chip-net">{sb.clientID}</span>}

@@ -1,14 +1,9 @@
 {
   "title": "沙箱",
-  "subtitle": "所有运行中微虚拟机的实时视图，无需离开键盘即可管理生命周期。",
+  "subtitle": "所有沙箱的实时视图，无需离开键盘即可管理生命周期。",
   "newSandbox": "新建沙箱",
   "filterPlaceholder": "按 ID、模板、客户端筛选…",
   "status": "状态",
-  "filter": {
-    "all": "全部",
-    "running": "运行中",
-    "paused": "已暂停"
-  },
   "col": {
     "state": "状态",
     "sandboxId": "沙箱 ID",

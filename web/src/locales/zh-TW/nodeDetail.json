@@ -9,13 +9,7 @@
     "localTemplatesDesc": "已快取到該節點的範本副本，點選可檢視範本詳細資料。",
     "sandboxes": "節點沙箱",
     "sandboxesDesc": "當前排程到該節點的沙箱執行個體。",
-    "total": "總數",
-    "states": {
-      "running": "執行中",
-      "paused": "已暫停",
-      "pausing": "暫停中",
-      "unknown": "未知"
-    }
+    "total": "總數"
   },
   "fields": {
     "cpu": "CPU",
@@ -49,7 +43,7 @@
     "isolationFailed": "操作失敗。"
   },
   "empty": {
-    "sandboxes": "該節點上暫無執行中的沙箱。"
+    "sandboxes": "該節點上暫無沙箱。"
   },
   "operations": {
     "title": "最近操作記錄",
