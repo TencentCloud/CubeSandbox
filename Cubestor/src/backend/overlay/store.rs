@@ -998,7 +998,17 @@ impl SharedReader {
 
     #[inline]
     fn chunk_meta_at(&self, chunk: usize) -> u64 {
-        self.chunk_meta_offset + (chunk as u64) * self.chunk_meta_bytes
+        if chunk == 0 {
+            self.chunk_meta_offset
+        } else {
+            chunk_meta_begin(
+                self.chunk_meta_offset,
+                self.chunk_meta_bytes,
+                self.chunk_blocks,
+                self.block_size,
+                chunk as u32,
+            )
+        }
     }
 
     #[inline]
