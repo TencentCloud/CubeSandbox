@@ -90,8 +90,8 @@ docker_rm_if_exists "${CUBE_EGRESS_CONTAINER}"
 #   NET_BIND_SERVICE   bind <1024 not actually needed but harmless;
 #                      kept to match the operator-pasted command
 #   CHOWN              chown the bind-mounted audit dir to root
-# Workers stay root, so SETUID/SETGID are unused. The CA key is
-# root:8049 mode 0640; uid 0 can read it as the owner, so
+#   SETGID             nginx calls initgroups even for root workers.
+# The CA key is root:8049 mode 0640. UID 0 can read it as the owner, so
 # DAC_READ_SEARCH is unused.
 # RuntimeDefault allows bpf() when the container has CAP_SYS_ADMIN.
 # Pins stay 0600; workers stay root so lookup still works on kernels
@@ -112,6 +112,7 @@ docker create \
   --cap-add=NET_ADMIN \
   --cap-add=NET_RAW \
   --cap-add=NET_BIND_SERVICE \
+  --cap-add=SETGID \
   --cap-add=CHOWN \
   -e "CUBE_EGRESS_BOOTSTRAP_URL=${BOOTSTRAP_URL}" \
   -e "CUBE_SANDBOX_NETWORK_CIDR=${SANDBOX_NETWORK_CIDR}" \

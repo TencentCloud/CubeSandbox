@@ -127,8 +127,12 @@ assert_no_temps() {
 CONTROL_CA="${TMP}/control-ca"
 : > "${INSTALL_LOG}"
 : > "${CHOWN_LOG}"
+mkdir -p "${TMP}/control-audit"
+echo legacy > "${TMP}/control-audit/access.jsonl"
 run_prepare control "${CONTROL_CA}" "${TMP}/control-audit" \
   2>"${TMP}/control.err" || fail "control prepare failed: $(<"${TMP}/control.err")"
+grep -Fq "chown -h 0:0 ${TMP}/control-audit/access.jsonl" "${CHOWN_LOG}" || fail "legacy audit log not migrated"
+[[ "$(<"${TMP}/control-audit/access.jsonl")" == legacy ]] || fail "audit log truncated"
 assert_pair "${CONTROL_CA}/cube-root-ca.crt" "${CONTROL_CA}/cube-root-ca.key"
 assert_pair "${CONTROL_CA}/placeholder.crt" "${CONTROL_CA}/placeholder.key"
 grep -Fq "chown 0:8049" "${CHOWN_LOG}" || fail "private keys were not chowned to numeric GID 8049"

@@ -261,6 +261,7 @@
                 - NET_RAW
                 - NET_BIND_SERVICE
                 - CHOWN
+                - SETGID
           env:
             {{- include "cube.timezoneEnv" . | nindent 12 }}
             - name: CUBE_EGRESS_BOOTSTRAP_URL

@@ -1210,7 +1210,7 @@ test_cube_egress_keeps_sys_admin_for_map_lookup() {
   assert_contains "${start}" '--cap-add=SYS_ADMIN'
   assert_contains "${start}" '--cap-add=CHOWN'
   assert_not_contains "${start}" '--cap-add=SETUID'
-  assert_not_contains "${start}" '--cap-add=SETGID'
+  assert_contains "${start}" '--cap-add=SETGID'
   assert_not_contains "${start}" '--cap-add=DAC_READ_SEARCH'
   assert_contains "${start}" '/sys/fs/bpf/cube-egress:/sys/fs/bpf:ro'
   assert_not_contains "${start}" 'wait_for_ingress_sessions'
