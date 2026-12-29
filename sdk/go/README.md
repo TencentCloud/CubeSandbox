@@ -59,6 +59,13 @@ func main() {
 }
 ```
 
+`Execution.Results` and the `RunCodeOptions.OnResult` callback expose the same
+`Result` values. `Result.JSONData` reads an object from `json` with `json_data` as
+a fallback. `Result.Data` and `Result.Chart` keep the separate top-level `data`
+and `chart` values as `json.RawMessage`. An omitted field is `nil`, while an
+explicit JSON `null` contains the bytes `null`. Use `json.Unmarshal` to decode
+a known payload into your own Go type.
+
 `Client.Close` releases local idle HTTP connections held by the SDK client. It does not pause or destroy remote sandboxes.
 Use `Sandbox.Kill` to destroy a sandbox, or `Sandbox.Pause` when you want to keep the sandbox for a later `Client.Connect`.
 When `WithHTTPClient` is used with a shared `*http.Client`, `Client.Close` also closes that shared client's idle connections.
