@@ -23,8 +23,8 @@ import (
 )
 
 const (
-	// routeEventsFieldSandboxID is required; origin is optional for rolling
-	// upgrades.
+	// Sandbox route events use sandbox_id; node_deleted uses node_id/node_ip;
+	// template_cache_invalidate uses template_id. origin is optional.
 	routeEventsFieldSandboxID  = "sandbox_id"
 	routeEventsFieldOrigin     = "origin"
 	routeEventsFieldEventType  = "event_type"

@@ -102,12 +102,11 @@ func RegisterCubeRoutes(g *gin.RouterGroup) {
 	// GET info/list and the alias write are also local, but for a different
 	// reason: the template query caches (templateInfoCache /
 	// templateListCache / templateDefinitionCache) are process-local
-	// in-memory maps, so a write on CubeMaster (delete/create/alias)
-	// invalidates only CubeMaster's own caches. If TC served these reads it
-	// would keep answering from its now-stale cache (default 1-minute TTL,
-	// refreshed at least every 30s) — e.g. a just-deleted template kept
-	// showing READY until the entry expired. Serving reads on the process
-	// that writes keeps read-your-writes coherent.
+	// in-memory maps. Deletion invalidations broadcast over the route-event
+	// stream to peer replicas (including TC); create/alias and other writes
+	// invalidate locally and converge by TTL. Only CubeMaster runs the
+	// backstop refresh (at most every 30s, default 1-minute TTL), so serving
+	// reads on the process that writes keeps read-your-writes coherent.
 	//
 	// Build-status / from-image polls are also local: they are plain DB reads
 	// against the job rows CubeMaster itself writes, and proxying them made a

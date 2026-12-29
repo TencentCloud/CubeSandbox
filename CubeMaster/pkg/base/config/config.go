@@ -123,10 +123,10 @@ type CommonConf struct {
 
 	// TemplateCacheTTL is how long template/snapshot metadata stays in the
 	// local caches (request, locality, kind, commit-compat, list, info)
-	// before expiring. Default 1 minute; peer invalidations clear caches via
-	// the route-event stream, and list/info are also refreshed at least every
-	// 30 seconds. Values below 1s are clamped to 1s; negative values fall
-	// back to the default.
+	// before expiring. Default 1 minute. Deletion invalidations propagate via
+	// the route-event stream; other writes converge by TTL. CubeMaster also
+	// refreshes list/info at least every 30 seconds. Values below 1s are
+	// clamped to 1s; negative values fall back to the default.
 	TemplateCacheTTL time.Duration `yaml:"template_cache_ttl"`
 	// TemplateCenterAddrValue is CubeTemplateCenter's HTTP base URL from conf.yaml.
 	// Named with a Value suffix to avoid colliding with the TemplateCenterAddr()

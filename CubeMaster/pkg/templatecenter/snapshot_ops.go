@@ -1128,12 +1128,9 @@ func DeleteSnapshot(ctx context.Context, requestID, snapshotID, instanceType str
 		return syntheticTombstoneJobInfo(requestID, snapshotID), nil
 	}
 	// The snapshot is now DELETING and must stop serving new use immediately,
-	// before the asynchronous physical cleanup completes.
-	if reusedExistingJob {
-		invalidateTemplateCaches(snapshotID)
-	} else {
-		invalidateTemplateCachesAndPublish(ctx, snapshotID)
-	}
+	// before the asynchronous physical cleanup completes. Broadcast even on
+	// idempotent retries so a lost first hint is compensated.
+	invalidateTemplateCachesAndPublish(ctx, snapshotID)
 	info, err := GetTemplateImageJobInfo(ctx, jobID)
 	if err != nil {
 		return nil, err

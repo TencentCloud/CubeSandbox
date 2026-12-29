@@ -258,6 +258,7 @@ func InvalidateCachesForDeletedNode(nodeID string) {
 }
 
 func invalidateTemplateCaches(templateID string) {
+	templateID = strings.TrimSpace(templateID)
 	if templateID == "" {
 		return
 	}
@@ -356,14 +357,9 @@ func setTemplateInfoCache(templateID string, info *TemplateInfo) {
 	templateInfoCache.Set(templateID, cloneTemplateInfo(info), templateCacheSetTTL())
 }
 
-// startTemplateQueryCacheRefresh periodically re-warms the template list and
-// per-template info caches from the DB. Write paths already invalidate
-// actively; this goroutine is the passive backstop so a missed invalidation
-// (or an out-of-band DB change, e.g. another Master replica's write that this
-// process did not observe) cannot leave stale data cached indefinitely.
-//
-// Runs at half the cache TTL so at most one refresh interval of staleness is
-// possible even if every write-path invalidation is somehow skipped.
+// templateCacheRefreshInterval returns the backstop refresh period:
+// clamp(TTL/2, 5s, 30s). The upper bound keeps list/info fresh even when an
+// operator raises template_cache_ttl.
 func templateCacheRefreshInterval() time.Duration {
 	interval := templateCacheTTL() / 2
 	if interval < 5*time.Second {
@@ -375,6 +371,12 @@ func templateCacheRefreshInterval() time.Duration {
 	return interval
 }
 
+// startTemplateQueryCacheRefresh periodically re-warms the template list and
+// per-template info caches from the DB. Write paths already invalidate
+// actively; this goroutine is the passive backstop so a missed invalidation
+// (or an out-of-band DB change, e.g. another Master replica's write that this
+// process did not observe) cannot leave stale data cached indefinitely. It
+// runs only on CubeMaster, not on standalone CubeTemplateCenter.
 func startTemplateQueryCacheRefresh(ctx context.Context) {
 	go func() {
 		for {
@@ -391,32 +393,29 @@ func startTemplateQueryCacheRefresh(ctx context.Context) {
 }
 
 // refreshTemplateQueryCaches re-loads the list and re-warms every cached
-// templateID's info entry. Errors are logged but never fatal — the next tick
-// retries, and reads fall through to the DB on a cache miss anyway.
+// templateID's info entry, dropping entries that no longer resolve (for
+// example, templates deleted by a peer replica). Errors are logged but never
+// fatal; the next tick retries and reads fall through to the DB on a miss.
 func refreshTemplateQueryCaches(ctx context.Context) {
 	if !isReady() {
 		return
 	}
 	// Re-load the full list by calling the underlying query directly (bypass
 	// the cache read in ListTemplates to avoid a self-hit), then re-cache it.
-	infos, err := listTemplatesFromDB(ctx)
-	if err != nil {
+	if _, err := listTemplatesFromDB(ctx); err != nil {
 		log.G(ctx).Warnf("template query cache refresh: list templates fail: %v", err)
 		return
 	}
-	// Re-warm per-template entries that are currently cached, so their TTL
-	// restarts and their content is up to date.
-	for _, info := range infos {
-		if _, ok := templateInfoCache.Get(info.TemplateID); !ok {
-			continue
-		}
-		full, err := getTemplateInfoFromDB(ctx, info.TemplateID)
+	// Re-warm every cached detail entry so TTL restarts with fresh content.
+	// Iterate cache keys rather than the live list so deleted templates are
+	// evicted instead of lingering until TTL expiry.
+	for templateID := range templateInfoCache.Items() {
+		full, err := getTemplateInfoFromDB(ctx, templateID)
 		if err != nil {
-			// Template may have been deleted by a peer replica; drop the stale entry.
-			templateInfoCache.Delete(info.TemplateID)
+			templateInfoCache.Delete(templateID)
 			continue
 		}
-		setTemplateInfoCache(info.TemplateID, full)
+		setTemplateInfoCache(templateID, full)
 	}
 }
 

@@ -1166,7 +1166,7 @@ func TestDeleteSnapshotZeroRefBroadcastsAtDeleting(t *testing.T) {
 	}
 }
 
-func TestDeleteSnapshotReusedRequestDoesNotRebroadcast(t *testing.T) {
+func TestDeleteSnapshotReusedRequestStillBroadcasts(t *testing.T) {
 	oldDB := store.db
 	store.db = &gorm.DB{}
 	defer func() { store.db = oldDB }()
@@ -1192,7 +1192,10 @@ func TestDeleteSnapshotReusedRequestDoesNotRebroadcast(t *testing.T) {
 	patches.ApplyFunc(resumeSnapshotDeleteJob, func(context.Context, *sandboxtypes.TemplateImageJobInfo, snapshotDeleteJobRequest) (*sandboxtypes.TemplateImageJobInfo, error) {
 		return &sandboxtypes.TemplateImageJobInfo{JobID: "job-existing"}, nil
 	})
-	patches.ApplyFunc(invalidateTemplateCaches, func(string) {})
+	var locallyInvalidated []string
+	patches.ApplyFunc(invalidateTemplateCaches, func(templateID string) {
+		locallyInvalidated = append(locallyInvalidated, templateID)
+	})
 
 	origPublish := publishTemplateCacheInvalidated
 	t.Cleanup(func() { publishTemplateCacheInvalidated = origPublish })
@@ -1205,8 +1208,11 @@ func TestDeleteSnapshotReusedRequestDoesNotRebroadcast(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DeleteSnapshot returned error: %v", err)
 	}
-	if len(published) != 0 {
-		t.Fatalf("reused delete request must not rebroadcast, got %v", published)
+	if len(locallyInvalidated) != 1 || locallyInvalidated[0] != "snap-reuse" {
+		t.Fatalf("local invalidation = %v, want [snap-reuse]", locallyInvalidated)
+	}
+	if len(published) != 1 || published[0] != "snap-reuse" {
+		t.Fatalf("reused delete request must still broadcast, got %v", published)
 	}
 }
 

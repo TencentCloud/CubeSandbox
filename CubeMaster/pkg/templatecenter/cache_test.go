@@ -320,3 +320,34 @@ func flushTemplateCachesForTest() {
 	templateInfoCache.Flush()
 	templateListCache.Flush()
 }
+
+func TestRefreshTemplateQueryCachesDropsDeletedInfo(t *testing.T) {
+	flushTemplateCachesForTest()
+	t.Cleanup(flushTemplateCachesForTest)
+
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(isReady, func() bool { return true })
+	patches.ApplyFunc(listTemplatesFromDB, func(context.Context) ([]TemplateInfo, error) {
+		return nil, nil
+	})
+	patches.ApplyFunc(getTemplateInfoFromDB, func(_ context.Context, id string) (*TemplateInfo, error) {
+		if id == "tpl-gone" {
+			return nil, ErrTemplateNotFound
+		}
+		return &TemplateInfo{TemplateID: id, Status: StatusReady, DisplayName: "refreshed"}, nil
+	})
+
+	setTemplateInfoCache("tpl-gone", &TemplateInfo{TemplateID: "tpl-gone", Status: StatusReady})
+	setTemplateInfoCache("tpl-alive", &TemplateInfo{TemplateID: "tpl-alive", Status: StatusReady, DisplayName: "old"})
+
+	refreshTemplateQueryCaches(context.Background())
+
+	if _, hit := getCachedTemplateInfo("tpl-gone"); hit {
+		t.Fatal("deleted template info cache entry must be dropped by refresh")
+	}
+	alive, hit := getCachedTemplateInfo("tpl-alive")
+	if !hit || alive.DisplayName != "refreshed" {
+		t.Fatalf("alive info entry hit=%v display=%q, want refreshed", hit, alive.DisplayName)
+	}
+}
