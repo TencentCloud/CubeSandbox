@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -245,10 +246,32 @@ var SnapshotListCommand = cli.Command{
 			return err
 		}
 		if rsp.NextToken != "" {
-			fmt.Fprintf(cli.ErrWriter, "Next page: --next-token %s\n", rsp.NextToken)
+			fmt.Fprintf(cli.ErrWriter, "Next page: %s\n", snapshotNextPageCommand(c, wideOutput, rsp.NextToken))
 		}
 		return nil
 	},
+}
+
+var plainSnapshotArg = regexp.MustCompile(`^[a-zA-Z0-9_.,:-]+$`)
+
+func snapshotNextPageCommand(c *cli.Context, wide bool, token string) string {
+	args := []string{"cubemastercli"}
+	for _, name := range []string{"address", "port", "timeout"} {
+		if c.GlobalIsSet(name) {
+			args = append(args, "--"+name, c.GlobalString(name))
+		}
+	}
+	args = append(args, "snapshot", "list")
+	if wide {
+		args = append(args, "--output", "wide")
+	}
+	args = append(args, "--next-token", token)
+	for i, arg := range args {
+		if !plainSnapshotArg.MatchString(arg) {
+			args[i] = "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
+		}
+	}
+	return strings.Join(args, " ")
 }
 
 var SnapshotInfoCommand = cli.Command{
@@ -505,8 +528,8 @@ func doSnapshotReq(c *cli.Context, method, endpoint, requestID string, body io.R
 	}
 	port = c.GlobalString("port")
 	host := serverList[rand.Int()%len(serverList)]
-	url := fmt.Sprintf("http://%s%s", net.JoinHostPort(host, port), endpoint)
-	return doHttpReq(c, url, method, requestID, body, rsp)
+	reqURL := fmt.Sprintf("http://%s%s", net.JoinHostPort(host, port), endpoint)
+	return doHttpReq(c, reqURL, method, requestID, body, rsp)
 }
 
 func fetchOperationStatus(c *cli.Context, operationID string) (*operationResponse, error) {

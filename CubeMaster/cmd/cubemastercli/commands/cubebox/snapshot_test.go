@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -18,19 +19,41 @@ import (
 )
 
 func TestSnapshotListPagination(t *testing.T) {
-	const hint = "Next page: --next-token 20\n"
 	for _, tt := range []struct {
 		name     string
 		args     []string
 		query    string
 		wantID   string
 		wantHint string
+		wantErr  string
 	}{
-		{"default", nil, "", "snap-21", hint},
-		{"wide", []string{"--output", "wide"}, "", "snap-21", hint},
-		{"json", []string{"--json"}, "", "snap-21", ""},
-		{"last page", []string{"--next-token", "20"}, "next_token=20", "snap-01", ""},
-		{"last page json", []string{"--next-token", "20", "--json"}, "next_token=20", "snap-01", ""},
+		{
+			name: "default", args: []string{"snapshot", "list"}, wantID: "snap-21",
+			wantHint: "Next page: cubemastercli snapshot list --next-token 20\n",
+		},
+		{
+			name: "wide", args: []string{"snapshot", "list", "--output", "wide"}, wantID: "snap-21",
+			wantHint: "Next page: cubemastercli snapshot list --output wide --next-token 20\n",
+		},
+		{
+			name:     "ls with server flags",
+			args:     []string{"-a", "127.0.0.1", "-p", "9090", "--timeout", "5s", "snapshot", "ls"},
+			wantID:   "snap-21",
+			wantHint: "Next page: cubemastercli --address 127.0.0.1 --port 9090 --timeout 5s snapshot list --next-token 20\n",
+		},
+		{name: "json", args: []string{"snapshot", "list", "--json"}, wantID: "snap-21"},
+		{
+			name: "last page", args: []string{"snapshot", "list", "--next-token", "20"},
+			query: "next_token=20", wantID: "snap-01",
+		},
+		{
+			name: "last page json", args: []string{"snapshot", "list", "--next-token", "20", "--json"},
+			query: "next_token=20", wantID: "snap-01",
+		},
+		{
+			name: "invalid token", args: []string{"snapshot", "ls", "--next-token", "bad"},
+			query: "next_token=bad", wantErr: "invalid next_token",
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			original, stderr := http.DefaultClient, cli.ErrWriter
@@ -42,21 +65,36 @@ func TestSnapshotListPagination(t *testing.T) {
 				require.Equal(t, "/cube/snapshot", req.URL.Path)
 				require.Equal(t, tt.query, req.URL.RawQuery)
 				body := `{"ret":{"ret_code":200},"data":[{"snapshot_id":"snap-21"}],"next_token":"20"}`
-				if tt.query != "" {
+				switch tt.query {
+				case "next_token=20":
 					body = `{"ret":{"ret_code":200},"data":[{"snapshot_id":"snap-01"}]}`
+				case "next_token=bad":
+					body = `{"ret":{"ret_code":400,"ret_msg":"invalid next_token"}}`
 				}
 				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 			})}
 
-			args := append([]string{"--address", "127.0.0.1", "--port", "8089"}, tt.args...)
-			ctx := newDeleteCommandContext(t, SnapshotListCommand, args)
+			app := cli.NewApp()
+			app.Commands = cli.Commands{SnapshotCommand}
+			app.Flags = []cli.Flag{
+				cli.StringFlag{Name: "address, a", Value: "0.0.0.0"},
+				cli.StringFlag{Name: "port, p", Value: "8089"},
+				cli.DurationFlag{Name: "timeout"},
+			}
+			var err error
 			out := captureStdout(t, func() {
-				require.NoError(t, SnapshotListCommand.Action.(func(*cli.Context) error)(ctx))
+				err = app.Run(append([]string{"cubemastercli"}, tt.args...))
 			})
 			require.Equal(t, tt.wantHint, hints.String())
+			if tt.wantErr != "" {
+				require.EqualError(t, err, tt.wantErr)
+				require.Empty(t, out)
+				return
+			}
+			require.NoError(t, err)
 			require.NotContains(t, out, "--next-token")
 			require.Contains(t, out, tt.wantID)
-			if ctx.Bool("json") {
+			if slices.Contains(tt.args, "--json") {
 				var rsp map[string]any
 				require.NoError(t, json.Unmarshal([]byte(out), &rsp))
 				if tt.query == "" {
