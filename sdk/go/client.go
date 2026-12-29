@@ -193,10 +193,16 @@ func (c *Client) ListV2(ctx context.Context) ([]SandboxInfo, error) {
 		collected = append(collected, page...)
 
 		// Absent (or blank) header means the last page has been returned.
-		nextToken = resp.Header.Get("x-next-token")
-		if nextToken == "" {
+		next := resp.Header.Get("x-next-token")
+		if next == "" {
 			return collected, nil
 		}
+		// The cursor this page was fetched with coming back again would
+		// refetch the same page forever.
+		if next == nextToken {
+			return nil, &APIError{Message: "server repeated a listing next token", Kind: apiErrorKindAPI}
+		}
+		nextToken = next
 	}
 }
 
