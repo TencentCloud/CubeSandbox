@@ -229,3 +229,46 @@ func TestBatchGetUnscopedKeepsTombstones(t *testing.T) {
 	require.False(t, got["sb-live"].DeletedAt.Valid)
 	require.True(t, got["sb-gone"].DeletedAt.Valid)
 }
+
+// TestUpdateHostAndSoftDeleteTargetPrimaryKey locks in the InnoDB index_merge
+// deadlock fix: UPDATE statements on t_cube_sandbox_status must target PRIMARY
+// (id = ?) instead of combining sandbox_id = ? with deleted_at IS NULL.
+func TestUpdateHostAndSoftDeleteTargetPrimaryKey(t *testing.T) {
+	newTestDB(t)
+	ctx := context.Background()
+	_, err := Upsert(ctx, &models.SandboxStatus{
+		SandboxID: "sb-pk", HostID: "host-a", StatusSeq: 1, ReportedAt: time.Now(),
+	})
+	require.NoError(t, err)
+
+	client := getDB()
+	var writeSQLs []string
+	const updateCB = "test:capture_status_updates"
+	const deleteCB = "test:capture_status_deletes"
+	require.NoError(t, client.Callback().Update().After("gorm:update").Register(updateCB, func(tx *gorm.DB) {
+		writeSQLs = append(writeSQLs, tx.Statement.SQL.String())
+	}))
+	require.NoError(t, client.Callback().Delete().After("gorm:delete").Register(deleteCB, func(tx *gorm.DB) {
+		writeSQLs = append(writeSQLs, tx.Statement.SQL.String())
+	}))
+	t.Cleanup(func() {
+		_ = client.Callback().Update().Remove(updateCB)
+		_ = client.Callback().Delete().Remove(deleteCB)
+	})
+
+	require.NoError(t, UpdateHost(ctx, "sb-pk", "host-b", "OnFailure"))
+	require.NoError(t, SoftDelete(ctx, "sb-pk"))
+	// Second SoftDelete on an already-tombstoned row should be a no-op without
+	// issuing another UPDATE.
+	require.NoError(t, SoftDelete(ctx, "sb-pk"))
+
+	require.Len(t, writeSQLs, 2, "expected one UPDATE for UpdateHost and one soft-delete UPDATE for SoftDelete")
+	for _, sql := range writeSQLs {
+		lower := strings.ToLower(sql)
+		whereIdx := strings.Index(lower, " where ")
+		require.Greater(t, whereIdx, 0, "expected WHERE clause in %q", sql)
+		where := lower[whereIdx:]
+		require.Contains(t, where, "id = ?", "UPDATE must filter by primary key: %s", sql)
+		require.NotContains(t, where, "sandbox_id", "UPDATE must not filter by sandbox_id alongside deleted_at IS NULL: %s", sql)
+	}
+}

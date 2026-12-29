@@ -401,8 +401,28 @@ func Delete(ctx context.Context, sandboxID string) error {
 	if sandboxID == "" {
 		return errors.New("sandboxspec.Delete: sandbox_id is required")
 	}
+	// Resolve primary key first so GORM's soft-delete UPDATE targets PRIMARY
+	// rather than WHERE sandbox_id = ? AND deleted_at IS NULL, avoiding MySQL
+	// index_merge deadlocks with idx_sandbox_spec_deleted_at.
+	var existing models.SandboxSpec
 	err := client.WithContext(ctx).Table(constants.SandboxSpecTableName).
+		Unscoped().
+		Select("id", "deleted_at").
 		Where("sandbox_id = ?", sandboxID).
+		First(&existing).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		createdAtCache.delete(sandboxID)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if existing.DeletedAt.Valid {
+		createdAtCache.delete(sandboxID)
+		return nil
+	}
+	err = client.WithContext(ctx).Table(constants.SandboxSpecTableName).
+		Where("id = ?", existing.ID).
 		Delete(&models.SandboxSpec{}).Error
 	if err == nil {
 		createdAtCache.delete(sandboxID)
