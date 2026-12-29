@@ -464,6 +464,40 @@ func TestSandboxShimSelectedPathUsesOnlyRecordedAbsolutePaths(t *testing.T) {
 			sandboxShimSelectedPath(cb))
 	})
 
+	t.Run("template path is trimmed and blank falls back to oci path", func(t *testing.T) {
+		cb := &cubeboxstore.CubeBox{
+			LocalRunTemplate: &templatetypes.LocalRunTemplate{
+				Componts: map[string]templatetypes.LocalComponent{
+					templatetypes.CubeComponentCubeShim: {Component: templatetypes.MachineComponent{
+						Path: "  /usr/local/services/cubetoolbox/cube-shim/bin/containerd-shim-cube-rs  ",
+					}},
+				},
+			},
+		}
+		require.Equal(t, "/usr/local/services/cubetoolbox/cube-shim/bin/containerd-shim-cube-rs",
+			sandboxShimSelectedPath(cb))
+
+		cb.LocalRunTemplate.Componts[templatetypes.CubeComponentCubeShim] = templatetypes.LocalComponent{
+			Component: templatetypes.MachineComponent{Path: "   "},
+		}
+		cb.OciRuntime = &cubeconfig.Runtime{Path: "  /ociruntime/v0.8.0/bin/containerd-shim-cube-rs  "}
+		require.Equal(t, "/ociruntime/v0.8.0/bin/containerd-shim-cube-rs", sandboxShimSelectedPath(cb))
+	})
+
+	t.Run("relative template path does not fall back to oci path", func(t *testing.T) {
+		cb := &cubeboxstore.CubeBox{
+			OciRuntime: &cubeconfig.Runtime{Path: "/ociruntime/v0.8.0/bin/containerd-shim-cube-rs"},
+			LocalRunTemplate: &templatetypes.LocalRunTemplate{
+				Componts: map[string]templatetypes.LocalComponent{
+					templatetypes.CubeComponentCubeShim: {Component: templatetypes.MachineComponent{
+						Path: "bin/containerd-shim-cube-rs",
+					}},
+				},
+			},
+		}
+		require.Empty(t, sandboxShimSelectedPath(cb))
+	})
+
 	t.Run("relative or missing path yields nothing", func(t *testing.T) {
 		// A relative path names nothing on this host.
 		require.Empty(t, sandboxShimSelectedPath(&cubeboxstore.CubeBox{LocalRunTemplate: &templatetypes.LocalRunTemplate{

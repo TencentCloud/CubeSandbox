@@ -2110,12 +2110,12 @@ func sandboxShimRuntimePath(cb *cubeboxstore.CubeBox) string {
 	}
 	if cb.LocalRunTemplate != nil {
 		shim := cb.LocalRunTemplate.Componts[templatetypes.CubeComponentCubeShim]
-		if shim.Component.Path != "" {
-			return shim.Component.Path
+		if path := strings.TrimSpace(shim.Component.Path); path != "" {
+			return path
 		}
 	}
 	if cb.OciRuntime != nil {
-		return cb.OciRuntime.Path
+		return strings.TrimSpace(cb.OciRuntime.Path)
 	}
 	return ""
 }

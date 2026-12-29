@@ -368,6 +368,75 @@ func TestWithRuntimePathOpt(t *testing.T) {
 			},
 		},
 		{
+			name: "template path is trimmed",
+			want: "/template/shim/path",
+			cubebox: &cubeboxstore.CubeBox{
+				LocalRunTemplate: &templatetypes.LocalRunTemplate{
+					Componts: map[string]templatetypes.LocalComponent{
+						templatetypes.CubeComponentCubeShim: {
+							Component: templatetypes.MachineComponent{
+								Path: "  /template/shim/path \t",
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "blank template path falls back to oci runtime path",
+			want: "/custom/runtime/path",
+			cubebox: &cubeboxstore.CubeBox{
+				OciRuntime: &cubeconfig.Runtime{
+					Path: "/custom/runtime/path",
+				},
+				LocalRunTemplate: &templatetypes.LocalRunTemplate{
+					Componts: map[string]templatetypes.LocalComponent{
+						templatetypes.CubeComponentCubeShim: {
+							Component: templatetypes.MachineComponent{
+								Path: "   ",
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "relative template path is passed through",
+			want: "bin/containerd-shim-cube-rs",
+			cubebox: &cubeboxstore.CubeBox{
+				OciRuntime: &cubeconfig.Runtime{
+					Path: "/custom/runtime/path",
+				},
+				LocalRunTemplate: &templatetypes.LocalRunTemplate{
+					Componts: map[string]templatetypes.LocalComponent{
+						templatetypes.CubeComponentCubeShim: {
+							Component: templatetypes.MachineComponent{
+								Path: "bin/containerd-shim-cube-rs",
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "oci runtime path is trimmed",
+			want: "/custom/runtime/path",
+			cubebox: &cubeboxstore.CubeBox{
+				OciRuntime: &cubeconfig.Runtime{
+					Path: "  /custom/runtime/path  ",
+				},
+			},
+		},
+		{
+			name: "relative oci runtime path is passed through",
+			want: "bin/containerd-shim-cube-rs",
+			cubebox: &cubeboxstore.CubeBox{
+				OciRuntime: &cubeconfig.Runtime{
+					Path: "bin/containerd-shim-cube-rs",
+				},
+			},
+		},
+		{
 			name: "legacy annotation cannot change the template binding",
 			want: "/template/shim/path",
 			cubebox: &cubeboxstore.CubeBox{
