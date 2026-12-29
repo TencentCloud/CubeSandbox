@@ -305,6 +305,7 @@ impl StableDir {
 
     /// Pin one directory for both validated names. Unlike a read, a rename
     /// may already have committed when FUSE reports an error; never replay it.
+    #[allow(dead_code)]
     pub fn rename_noreplace(&self, src: &CStr, dst: &CStr) -> io::Result<()> {
         let dir = self.current_dir();
         // SAFETY: Both strings are NUL-terminated and `dir.fd` stays open for the call.

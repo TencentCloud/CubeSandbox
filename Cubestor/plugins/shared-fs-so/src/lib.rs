@@ -191,7 +191,8 @@ unsafe extern "C" fn plugin_list_volumes(callback: ListCallback, user_data: *mut
         let Ok(name) = name.to_str() else {
             continue;
         };
-        if !valid_volume_name(name) || name.starts_with(".import.") {
+        if !valid_volume_name(name) || (cfg!(feature = "rename-v1") && name.starts_with(".import."))
+        {
             continue;
         }
         let rc = callback((*entry).d_name.as_ptr(), user_data);
@@ -891,8 +892,10 @@ unsafe extern "C" fn plugin_clone_volume(
     0
 }
 
+#[cfg(feature = "rename-v1")]
 const RENAME_ABI: u32 = 1;
 
+#[cfg(feature = "rename-v1")]
 #[repr(C)]
 pub struct RenameV1 {
     abi_version: u32,
@@ -900,6 +903,7 @@ pub struct RenameV1 {
         Option<unsafe extern "C" fn(*const c_char, *const c_char, *mut c_char, usize) -> c_int>,
 }
 
+#[cfg(feature = "rename-v1")]
 static RENAME: RenameV1 = RenameV1 {
     abi_version: RENAME_ABI,
     rename_volume_noreplace: Some(plugin_rename_volume_noreplace),
@@ -909,6 +913,7 @@ static RENAME: RenameV1 = RenameV1 {
 ///
 /// # Safety
 /// If `out` is non-null, it must be valid for writing a `*const RenameV1` pointer.
+#[cfg(feature = "rename-v1")]
 #[no_mangle]
 pub unsafe extern "C" fn cubestor_shared_plugin_rename_v1(out: *mut *const RenameV1) -> c_int {
     if out.is_null() {
@@ -918,6 +923,7 @@ pub unsafe extern "C" fn cubestor_shared_plugin_rename_v1(out: *mut *const Renam
     0
 }
 
+#[cfg(feature = "rename-v1")]
 unsafe extern "C" fn plugin_rename_volume_noreplace(
     src: *const c_char,
     dst: *const c_char,
@@ -985,6 +991,7 @@ mod tests {
         Guard { dir }
     }
 
+    #[cfg(feature = "rename-v1")]
     #[test]
     fn plugin_filters_stages_and_validates_rename_before_the_syscall() {
         unsafe extern "C" fn collect(name: *const c_char, data: *mut c_void) -> c_int {
