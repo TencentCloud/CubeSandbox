@@ -26,6 +26,7 @@ use protobuf::{Enum, Message};
 use tokio::sync::mpsc::{channel, Receiver, Sender};
 use tokio::sync::Mutex;
 
+use crate::capabilities;
 use crate::common::utils::Utils;
 use crate::container::{container_mgr::ContainerInfo, exec::Tty};
 use crate::log::{stat_defer, Log, LogLevel};
@@ -47,6 +48,16 @@ fn rpc_deadline(start: Instant, timeout_nano: i64) -> TtrpcResult<Option<Instant
     let nanos = u64::try_from(timeout_nano)
         .map_err(|_| get_rpc_status(Code::DEADLINE_EXCEEDED, "RPC deadline already expired"))?;
     Ok(Some(start + Duration::from_nanos(nanos)))
+}
+
+fn sandbox_rpc_error(context: &str, err: &str) -> Error {
+    let message = format!("{context}:{err}");
+    match err.split_once(": ") {
+        Some((capabilities::ERR_AGENT_RECONNECT_TIMEOUT, _)) => {
+            get_rpc_status(Code::DEADLINE_EXCEEDED, message).into()
+        }
+        _ => Error::Other(message),
+    }
 }
 
 fn normalize_guest_stats(stats: &protoc::agent::StatsContainerResponse) -> Result<Metrics, String> {
@@ -399,8 +410,8 @@ impl Task for TaskService {
             })?;
 
             sb.create_sandbox(&trace, deadline).await.map_err(|e| {
-                errf!(self.log, "Create sandbox failed:{}", e.clone());
-                Error::Other(format!("Create sandbox failed:{}", e))
+                errf!(self.log, "Create sandbox failed:{}", e);
+                sandbox_rpc_error("Create sandbox failed", &e)
             })?;
         }
 
@@ -771,8 +782,8 @@ impl Task for TaskService {
             update_ext::update_route(&mut sb, &req.annotations, &self.log, &trace, deadline)
                 .await
                 .map_err(|e| {
-                    errf!(self.log, "update sandbox failed:{}", e.clone());
-                    Error::Other(format!("update sandbox failed:{}", e))
+                    errf!(self.log, "update sandbox failed:{}", e);
+                    sandbox_rpc_error("update sandbox failed", &e)
                 })?
         };
 
@@ -1138,7 +1149,28 @@ mod tests {
                 Some(start + Duration::from_nanos(nanos as u64))
             );
         }
-        assert!(rpc_deadline(start, -1).is_err());
+        assert!(matches!(
+            rpc_deadline(start, -1),
+            Err(containerd_shim::protos::ttrpc::Error::RpcStatus(status))
+                if status.code() == Code::DEADLINE_EXCEEDED
+        ));
+    }
+
+    #[test]
+    fn sandbox_rpc_error_preserves_reconnect_timeouts_only() {
+        use containerd_shim::protos::ttrpc::Error as RpcError;
+
+        let timeout = capabilities::coded_reconnect_timeout("agent handshake timed out");
+        for context in ["Create sandbox failed", "update sandbox failed"] {
+            let error: RpcError = sandbox_rpc_error(context, &timeout).into();
+            assert!(matches!(
+                error,
+                RpcError::RpcStatus(status) if status.code() == Code::DEADLINE_EXCEEDED
+            ));
+            let other = format!("Connect failed rsp:{timeout}");
+            let error: RpcError = sandbox_rpc_error(context, &other).into();
+            assert!(matches!(error, RpcError::Others(_)));
+        }
     }
 
     #[test]

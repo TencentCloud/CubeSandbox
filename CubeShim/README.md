@@ -96,10 +96,13 @@ When creating a sandbox or rolling back a snapshot, CubeShim allows up to
 the caller's ttrpc request. Without an RPC deadline, the total reconnect
 timeout remains 10 seconds.
 
-Each vsock handshake gets at most 30 seconds and cannot exceed the remaining
-reconnect time. Guest reset RPCs and retry delays count toward the same
-total. A fresh boot gets one attempt. Restores get up to five attempts with
-200 ms between attempts. Individual guest RPC timeouts are unchanged.
+A fresh boot gets one vsock handshake and can use the full reconnect time.
+Snapshot restores, including creates from a template, get up to five attempts
+with a 30-second limit per handshake. Guest reset RPCs and the 200 ms between
+attempts share the same overall deadline. If there is no time for another
+attempt after the delay, the shim returns the current error immediately.
+Handshake and reconnect timeouts return `DEADLINE_EXCEEDED`. Individual guest
+RPC timeouts are unchanged.
 
 ## Third-party Protocol Definitions
 

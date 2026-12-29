@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs as stdfs;
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -58,24 +58,22 @@ const IVSHMEM_DEFAULT_SIZE: usize = 1 * 1024 * 1024; // 1MB
 /// transiently refuses or resets the first connections until its runtime
 /// settles. Both steps are safe to repeat (fresh channel; idempotent RPCs).
 const RECONNECT_ATTEMPTS: u32 = 5;
-const RECONNECT_BACKOFF_MS: u64 = 200;
+const RECONNECT_BACKOFF: Duration = Duration::from_millis(200);
 /// Used only when the incoming ttrpc request has no deadline.
 const DEFAULT_RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Limit how long an unresponsive agent can hold up sandbox lifecycle operations.
 const MAX_RECONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Leave room for another handshake on restores with a long RPC deadline.
-const MAX_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const RESTORE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn reconnect_deadline(rpc_deadline: Option<Instant>, now: Instant) -> CResult<Instant> {
     match rpc_deadline {
-        Some(deadline) if deadline <= now => Err("agent reconnect deadline already expired".into()),
+        Some(deadline) if deadline <= now => Err(capabilities::coded_reconnect_timeout(
+            "agent reconnect deadline already expired",
+        )),
         Some(deadline) => Ok(deadline.min(now + MAX_RECONNECT_TIMEOUT)),
         None => Ok(now + DEFAULT_RECONNECT_TIMEOUT),
     }
-}
-
-fn handshake_deadline(reconnect_deadline: Instant, now: Instant) -> Instant {
-    reconnect_deadline.min(now + MAX_HANDSHAKE_TIMEOUT)
 }
 
 /// How often the snapshot recovery task re-checks the lease and retries a
@@ -378,69 +376,67 @@ impl SandBox {
         &mut self,
         restore: bool,
         rpc_deadline: Option<Instant>,
+        vsock_path: &Path,
     ) -> CResult<()> {
         // One stat for the whole sequence: a failed attempt that a later one
         // supersedes must not record an Err.
         let mut stat =
             restore.then(|| self.new_create_stat(stat_defer::CALLEE_ACT_RESET_VM.to_string()));
-        let deadline = reconnect_deadline(rpc_deadline, Instant::now())?;
-        let mut last_err: Option<String> = None;
+        let deadline =
+            tokio::time::Instant::from_std(reconnect_deadline(rpc_deadline, Instant::now())?);
+        let max_attempts = if restore { RECONNECT_ATTEMPTS } else { 1 };
+        let mut attempt = 0;
         let retry = async {
-            let max_attempts = if restore { RECONNECT_ATTEMPTS } else { 1 };
-            let mut attempt = 0;
             loop {
                 attempt += 1;
                 let res: CResult<()> = async {
-                    self.connect_agent(deadline).await?;
+                    self.connect_agent(vsock_path, restore).await?;
                     if restore {
                         self.reset_guest().await?;
                     }
                     Ok(())
                 }
                 .await;
-                match res {
-                    Ok(()) => return Ok(()),
-                    Err(e) if attempt < max_attempts && Instant::now() < deadline => {
-                        last_err = Some(e.clone());
-                        warnf!(
-                            self.log,
-                            "reconnect attempt {}/{} failed: {}, retrying",
-                            attempt,
-                            max_attempts,
-                            e
-                        );
-                        tokio::time::sleep(Duration::from_millis(RECONNECT_BACKOFF_MS)).await;
-                    }
-                    Err(e) => return Err(e),
+                let Err(e) = res else {
+                    return Ok(());
+                };
+                let retry_at = tokio::time::Instant::now() + RECONNECT_BACKOFF;
+                if attempt == max_attempts || retry_at >= deadline {
+                    return Err(e);
                 }
+                warnf!(
+                    self.log,
+                    "reconnect attempt {}/{} failed: {}, retrying",
+                    attempt,
+                    max_attempts,
+                    e
+                );
+                tokio::time::sleep_until(retry_at).await;
             }
         };
-        let res = match tokio::time::timeout_at(deadline.into(), retry).await {
-            Ok(res) => res,
-            Err(_) => Err(format!(
-                "agent reconnect exceeded the deadline (last attempt: {})",
-                last_err.unwrap_or_else(|| "still in flight".to_string())
-            )),
-        };
-        if res.is_ok() {
-            if let Some(stat) = stat.as_mut() {
-                stat.set_ok();
-            }
+        tokio::time::timeout_at(deadline, retry)
+            .await
+            .map_err(|_| {
+                capabilities::coded_reconnect_timeout(format_args!(
+                    "agent reconnect exceeded the deadline (attempt {attempt})"
+                ))
+            })??;
+        if let Some(stat) = stat.as_mut() {
+            stat.set_ok();
         }
-        res
+        Ok(())
     }
 
-    async fn connect_agent(&mut self, deadline: Instant) -> CResult<()> {
-        let now = Instant::now();
-        if now >= deadline {
-            return Err("agent reconnect deadline already expired".into());
-        }
-        let conn = tokio::time::timeout_at(
-            handshake_deadline(deadline, now).into(),
-            AsyncUtils::connect_agent_inner(&self.id),
-        )
-        .await
-        .map_err(|_| "agent handshake timed out".to_string())??;
+    async fn connect_agent(&mut self, vsock_path: &Path, restore: bool) -> CResult<()> {
+        let handshake = AsyncUtils::connect_agent_at(vsock_path);
+        let conn = if restore {
+            tokio::time::timeout(RESTORE_HANDSHAKE_TIMEOUT, handshake)
+                .await
+                .map_err(|_| capabilities::coded_reconnect_timeout("agent handshake timed out"))??
+        } else {
+            // Fresh boots have a single attempt bounded by the reconnect deadline.
+            handshake.await?
+        };
         let client = Arc::new(Mutex::new(agent_ttrpc::AgentServiceClient::new(
             conn.clone(),
         )));
@@ -696,7 +692,7 @@ impl SandBox {
 
         trace
             .start(telemetry::SPAN_AGENT_CONNECT)
-            .run(self.connect_agent_with_retry(snapshot, deadline))
+            .run(self.connect_agent_with_retry(snapshot, deadline, &Utils::vsock_path(&self.id)))
             .await?;
 
         infof!(self.log, "agent is ready");
@@ -2880,7 +2876,8 @@ impl SandBox {
         let reconnect_result: CResult<()> = trace
             .start(telemetry::SPAN_ROLLBACK_RECONNECT)
             .run(async {
-                self.connect_agent_with_retry(true, deadline).await?;
+                self.connect_agent_with_retry(true, deadline, &Utils::vsock_path(&self.id))
+                    .await?;
                 let client = self.client.as_ref().ok_or("client is None")?;
                 {
                     let mut containers = self.containers.lock().await;
@@ -3088,19 +3085,114 @@ mod tests {
         );
     }
 
-    #[test]
-    fn handshake_retries_share_the_reconnect_deadline() {
-        use std::time::{Duration, Instant};
+    mod reconnect {
+        use super::{new_ut_sandbox, PathBuf};
+        use crate::capabilities::coded_reconnect_timeout;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{UnixListener, UnixStream};
+        use tokio::time::{sleep, timeout, Duration, Instant};
 
-        let start = Instant::now();
-        let end = start + Duration::from_secs(60);
-        let first = super::handshake_deadline(end, start);
-        assert_eq!(first, start + Duration::from_secs(30));
-        let retry = first + Duration::from_millis(200);
-        assert_eq!(super::handshake_deadline(end, retry), end);
+        struct Vsock {
+            path: PathBuf,
+            listener: UnixListener,
+        }
 
-        let short = start + Duration::from_millis(750);
-        assert_eq!(super::handshake_deadline(short, start), short);
+        impl Vsock {
+            fn new() -> Self {
+                let path = std::env::temp_dir().join(format!("vsock-{}", uuid::Uuid::new_v4()));
+                let listener = UnixListener::bind(&path).unwrap();
+                Self { path, listener }
+            }
+
+            async fn handshake(&self) -> UnixStream {
+                let (mut peer, _) = timeout(Duration::from_secs(65), self.listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut command = [0; 13];
+                peer.read_exact(&mut command).await.unwrap();
+                assert_eq!(&command, b"CONNECT 1024\n");
+                peer
+            }
+        }
+
+        impl Drop for Vsock {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn fresh_boot_can_use_more_than_30_seconds() {
+            let mut sb = new_ut_sandbox();
+            let socket = Vsock::new();
+            let deadline = Instant::now() + Duration::from_secs(45);
+            let (result, _peer) = tokio::join!(
+                sb.connect_agent_with_retry(false, Some(deadline.into_std()), &socket.path),
+                async {
+                    let mut peer = socket.handshake().await;
+                    sleep(Duration::from_secs(31)).await;
+                    peer.write_all(b"OK 1024\n").await.unwrap();
+                    peer
+                }
+            );
+            result.unwrap();
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn stalled_restore_retries_within_one_deadline() {
+            let mut sb = new_ut_sandbox();
+            let socket = Vsock::new();
+            let start = Instant::now();
+            let deadline = start + Duration::from_secs(45);
+            let (result, _peers) = tokio::join!(
+                sb.connect_agent_with_retry(true, Some(deadline.into_std()), &socket.path),
+                async {
+                    let first = socket.handshake().await;
+                    let second = socket.handshake().await;
+                    assert!((30_200..30_210).contains(&start.elapsed().as_millis()));
+                    (first, second)
+                }
+            );
+            assert_eq!(Instant::now(), deadline);
+            assert_eq!(
+                result.unwrap_err(),
+                coded_reconnect_timeout("agent reconnect exceeded the deadline (attempt 2)")
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn skips_backoff_when_no_retry_fits() {
+            let mut sb = new_ut_sandbox();
+            let socket = Vsock::new();
+            let deadline = Instant::now() + Duration::from_millis(30_100);
+            let (result, _peer) = tokio::join!(
+                sb.connect_agent_with_retry(true, Some(deadline.into_std()), &socket.path),
+                socket.handshake()
+            );
+            assert!(Instant::now() < deadline);
+            assert_eq!(
+                result.unwrap_err(),
+                coded_reconnect_timeout("agent handshake timed out")
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn expired_deadline_does_not_open_a_socket() {
+            let mut sb = new_ut_sandbox();
+            let socket = Vsock::new();
+            let deadline = Instant::now().into_std();
+            let result = sb
+                .connect_agent_with_retry(true, Some(deadline), &socket.path)
+                .await;
+            assert_eq!(
+                result.unwrap_err(),
+                coded_reconnect_timeout("agent reconnect deadline already expired")
+            );
+            assert!(timeout(Duration::from_secs(1), socket.listener.accept())
+                .await
+                .is_err());
+        }
     }
 
     fn new_ut_sandbox() -> SandBox {

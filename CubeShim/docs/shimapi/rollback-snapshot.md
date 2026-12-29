@@ -287,4 +287,5 @@ cube-runtime snapshot \
 | `rollback restore_config.disks entry requires non-empty id and path` | A disk entry has no id or path |
 | `rollback snapshot file is missing: ...` / `parse rollback snapshot config ...` | Preflight could not find or parse the snapshot metadata directory's `config.json`/`state.json`; VM is untouched |
 | `rollback disk id ... is not present in snapshot config` | A requested disk id does not exist in the snapshot's `config.json`; VM is untouched |
+| `shim_error_agent_reconnect_timeout` | The shim returns ttrpc `DEADLINE_EXCEEDED` if the restored agent's handshake times out with no retry left or the [reconnect deadline](../../README.md#guest-agent-reconnect-timeout) expires. |
 | `rollback snapshot failed: ...` | Shim log line for any error returned by `rollback_vm`; the caller-visible ttrpc error is `update sandbox failed:<e>`. Preflight errors leave the VM running; failures after `VmDelete` leave the sandbox `Exited` |

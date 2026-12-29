@@ -554,7 +554,7 @@ impl AsyncUtils {
     pub async fn connect_agent(sandbox_id: &String) -> CResult<Client> {
         tokio::time::timeout(
             Self::AGENT_CONNECT_TIMEOUT,
-            Self::connect_agent_inner(sandbox_id),
+            Self::connect_agent_at(&Utils::vsock_path(sandbox_id)),
         )
         .await
         .map_err(|_| {
@@ -567,10 +567,8 @@ impl AsyncUtils {
 
     /// The caller must bound the handshake, either on its own or as part of
     /// the sandbox's reconnect loop.
-    pub(crate) async fn connect_agent_inner(sandbox_id: &str) -> CResult<Client> {
-        let addr = Utils::vsock_path(sandbox_id);
-
-        let mut stream = UnixStream::connect(&addr)
+    pub(crate) async fn connect_agent_at(addr: &Path) -> CResult<Client> {
+        let mut stream = UnixStream::connect(addr)
             .await
             .map_err(|e| format!("Connect agent failed at {:?}: {}", addr, e))?;
         let req = "CONNECT 1024\n";
