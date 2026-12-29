@@ -157,7 +157,7 @@ func (c *Client) List(ctx context.Context) ([]SandboxInfo, error) {
 // follows that cursor until it is absent, so the result is every matching
 // sandbox rather than only the first page.
 func (c *Client) ListV2(ctx context.Context) ([]SandboxInfo, error) {
-	var collected []SandboxInfo
+	collected := make([]SandboxInfo, 0)
 	// `nextToken` is the query parameter the endpoint declares; the first
 	// request carries none, which is what fetches page one.
 	nextToken := ""

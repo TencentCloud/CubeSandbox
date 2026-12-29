@@ -13,6 +13,26 @@ import (
 	"time"
 )
 
+func TestListV2ReturnsEmptySlice(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]SandboxInfo{})
+	}))
+	defer server.Close()
+
+	client := NewClient(Config{APIURL: server.URL})
+	sandboxes, err := client.ListV2(context.Background())
+	if err != nil {
+		t.Fatalf("ListV2: %v", err)
+	}
+	if sandboxes == nil {
+		t.Fatal("ListV2 returned nil slice")
+	}
+	if len(sandboxes) != 0 {
+		t.Fatalf("ListV2 returned %d sandboxes, want 0", len(sandboxes))
+	}
+}
+
 // ListV2 promises every sandbox, so it has to follow the pagination cursor
 // `GET /v2/sandboxes` returns in `x-next-token`. Dropping that header — which
 // is what the method used to do — silently truncates the result for any caller
