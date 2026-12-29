@@ -101,6 +101,18 @@ impl CubeHypervisor {
         Ok(())
     }
 
+    pub async fn sample_training_pagemap(&self) -> CResult<cube_hypervisor::TrainingPagemapSample> {
+        let ch = self.ch.as_ref().ok_or("VMM unavailable")?.lock().await;
+        let result = ch
+            .send_request(ApiRequest::TrainingPagemap)
+            .map_err(|err| format!("sample VMM pagemap: {err}"))?
+            .map_err(|err| format!("sample VMM pagemap: {err}"))?;
+        match result {
+            ApiResponsePayload::TrainingPagemap(sample) => Ok(sample),
+            _ => Err("unexpected VMM pagemap response".into()),
+        }
+    }
+
     pub async fn ping_vmm(&self, _timeout_ms: u64) -> CResult<()> {
         let ch = self.ch.as_ref().unwrap().lock().await;
         let _ = ch
