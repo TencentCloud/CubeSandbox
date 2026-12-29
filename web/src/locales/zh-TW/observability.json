@@ -5,8 +5,6 @@
     "title": "沙箱健康總覽",
     "desc": "當前叢集中沙箱的執行狀態分佈",
     "total": "沙箱總數",
-    "running": "執行中",
-    "paused": "已暫停",
     "distribution": "狀態分佈",
     "recent": "最近建立",
     "empty": "暫無沙箱",

@@ -20,6 +20,7 @@ import {
 import { clusterApi, sandboxApi, templateApi } from '@/api/client';
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn, formatRelative } from '@/lib/utils';
+import { sandboxStateBucket } from '@/lib/sandboxStates';
 
 // ── Shared primitives ─────────────────────────────────────────────────────────
 
@@ -70,6 +71,7 @@ function KpiCard({
 
 function SandboxSection() {
   const { t } = useTranslation('observability');
+  const { t: tCommon } = useTranslation('common');
 
   const { data: all, isLoading: loading } = useQuery({
     queryKey: ['sandboxes-obs'],
@@ -78,26 +80,29 @@ function SandboxSection() {
     refetchInterval: 10_000,
   });
 
-  const running = all?.filter((s) => s.state === 'running') ?? [];
-  const paused = all?.filter((s) => s.state === 'paused') ?? [];
+  const running = all?.filter((s) => sandboxStateBucket(s.state) === 'running') ?? [];
+  const paused = all?.filter((s) => sandboxStateBucket(s.state) === 'paused') ?? [];
+  const other = all?.filter((s) => sandboxStateBucket(s.state) === 'other') ?? [];
 
   const totalCount = all?.length ?? 0;
   const runningCount = running.length;
   const pausedCount = paused.length;
+  const otherCount = other.length;
   const recent = [...(all ?? [])].slice(0, 5);
 
   // distribution bar widths
   const runningPct = totalCount > 0 ? Math.round((runningCount / totalCount) * 100) : 0;
   const pausedPct = totalCount > 0 ? Math.round((pausedCount / totalCount) * 100) : 0;
+  const otherPct = totalCount > 0 ? Math.round((otherCount / totalCount) * 100) : 0;
 
   return (
     <div>
       <SectionHeader icon={Activity} title={t('sandboxes.title')} desc={t('sandboxes.desc')} />
 
       {/* KPI row */}
-      <div className="grid grid-cols-3 gap-3 mb-5">
+      <div className="grid grid-cols-2 gap-3 mb-5 lg:grid-cols-4">
         {loading ? (
-          Array.from({ length: 3 }).map((_, i) => (
+          Array.from({ length: 4 }).map((_, i) => (
             <div key={i} className="rounded-xl border border-border/60 bg-card/40 px-5 py-4">
               <Skeleton className="h-3 w-16 mb-2" />
               <Skeleton className="h-8 w-10" />
@@ -106,8 +111,21 @@ function SandboxSection() {
         ) : (
           <>
             <KpiCard label={t('sandboxes.total')} value={totalCount} />
-            <KpiCard label={t('sandboxes.running')} value={runningCount} color="text-cube-ok" />
-            <KpiCard label={t('sandboxes.paused')} value={pausedCount} color="text-cube-warn" />
+            <KpiCard
+              label={tCommon('sandboxStates.running')}
+              value={runningCount}
+              color="text-cube-ok"
+            />
+            <KpiCard
+              label={tCommon('sandboxStates.paused')}
+              value={pausedCount}
+              color="text-cube-warn"
+            />
+            <KpiCard
+              label={tCommon('sandboxStates.other')}
+              value={otherCount}
+              color="text-muted-foreground"
+            />
           </>
         )}
       </div>
@@ -121,15 +139,23 @@ function SandboxSection() {
           <div className="flex h-2 w-full overflow-hidden rounded-full bg-muted">
             <div className="bg-cube-ok transition-all" style={{ width: `${runningPct}%` }} />
             <div className="bg-cube-warn transition-all" style={{ width: `${pausedPct}%` }} />
+            <div
+              className="bg-muted-foreground/60 transition-all"
+              style={{ width: `${otherPct}%` }}
+            />
           </div>
           <div className="mt-2 flex items-center gap-4 text-xs text-muted-foreground">
             <span className="flex items-center gap-1.5">
               <span className="h-2 w-2 rounded-full bg-cube-ok" />
-              {t('sandboxes.running')} <span className="text-num">{runningPct}%</span>
+              {tCommon('sandboxStates.running')} <span className="text-num">{runningPct}%</span>
             </span>
             <span className="flex items-center gap-1.5">
               <span className="h-2 w-2 rounded-full bg-cube-warn" />
-              {t('sandboxes.paused')} <span className="text-num">{pausedPct}%</span>
+              {tCommon('sandboxStates.paused')} <span className="text-num">{pausedPct}%</span>
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="h-2 w-2 rounded-full bg-muted-foreground" />
+              {tCommon('sandboxStates.other')} <span className="text-num">{otherPct}%</span>
             </span>
           </div>
         </div>
@@ -175,34 +201,41 @@ function SandboxSection() {
                 </td>
               </tr>
             ) : (
-              recent.map((s) => (
-                <tr key={s.sandboxID} className="hover:bg-muted/30 transition-colors">
-                  <td className="px-5 py-3">
-                    <Link
-                      to={`/sandboxes/${s.sandboxID}`}
-                      className="inline-flex items-center gap-1.5 font-mono text-xs text-foreground/80 hover:text-primary transition-colors"
-                    >
-                      {s.sandboxID.slice(0, 8)}…<ExternalLink size={10} className="opacity-50" />
-                    </Link>
-                  </td>
-                  <td className="px-5 py-3 font-mono text-xs text-muted-foreground">
-                    {s.templateID ?? '—'}
-                  </td>
-                  <td className="px-5 py-3">
-                    <span
-                      className={cn(
-                        'text-xs font-medium',
-                        s.state === 'running' ? 'text-cube-ok' : 'text-cube-warn',
-                      )}
-                    >
-                      {s.state}
-                    </span>
-                  </td>
-                  <td className="px-5 py-3 text-xs text-muted-foreground">
-                    {formatRelative(s.startedAt)}
-                  </td>
-                </tr>
-              ))
+              recent.map((s) => {
+                const bucket = sandboxStateBucket(s.state);
+                return (
+                  <tr key={s.sandboxID} className="hover:bg-muted/30 transition-colors">
+                    <td className="px-5 py-3">
+                      <Link
+                        to={`/sandboxes/${s.sandboxID}`}
+                        className="inline-flex items-center gap-1.5 font-mono text-xs text-foreground/80 hover:text-primary transition-colors"
+                      >
+                        {s.sandboxID.slice(0, 8)}…<ExternalLink size={10} className="opacity-50" />
+                      </Link>
+                    </td>
+                    <td className="px-5 py-3 font-mono text-xs text-muted-foreground">
+                      {s.templateID ?? '—'}
+                    </td>
+                    <td className="px-5 py-3">
+                      <span
+                        className={cn(
+                          'text-xs font-medium',
+                          bucket === 'running'
+                            ? 'text-cube-ok'
+                            : bucket === 'paused'
+                              ? 'text-cube-warn'
+                              : 'text-muted-foreground',
+                        )}
+                      >
+                        {tCommon(`sandboxStates.${s.state}`, { defaultValue: s.state })}
+                      </span>
+                    </td>
+                    <td className="px-5 py-3 text-xs text-muted-foreground">
+                      {formatRelative(s.startedAt)}
+                    </td>
+                  </tr>
+                );
+              })
             )}
           </tbody>
         </table>

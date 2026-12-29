@@ -9,13 +9,7 @@
     "localTemplatesDesc": "Template replicas cached on this node. Click to view template details.",
     "sandboxes": "Node Sandboxes",
     "sandboxesDesc": "Sandbox instances currently scheduled on this node.",
-    "total": "Total",
-    "states": {
-      "running": "Running",
-      "paused": "Paused",
-      "pausing": "Pausing",
-      "unknown": "Unknown"
-    }
+    "total": "Total"
   },
   "fields": {
     "cpu": "CPU",
@@ -49,7 +43,7 @@
     "isolationFailed": "Operation failed."
   },
   "empty": {
-    "sandboxes": "No sandboxes running on this node."
+    "sandboxes": "No sandboxes on this node."
   },
   "operations": {
     "title": "Recent Operations",
