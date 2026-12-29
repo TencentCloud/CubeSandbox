@@ -2,10 +2,10 @@
 
 CubeSandbox offers two generally available Kubernetes-based topologies for production: **Full Kubernetes** and **Hybrid**.
 
-The choice comes down to one question: **do you prioritize easier setup, or lossless compute-node upgrades?**
+**Hybrid is the production deployment we recommend.**
 
-- **Easier setup, and brief pauses are acceptable** (label a node to add it, but compute-node upgrades pause/resume sandboxes and reset active connections) → choose **[Full Kubernetes Deployment](#full-kubernetes-deployment)**.
-- **Keep running sandboxes untouched during upgrades** (no pause needed and faster upgrades, in exchange for more upfront host and network setup) → choose **[Hybrid Deployment](#hybrid-deployment)**.
+- **Large-scale production deployments** should use **[Hybrid Deployment](#hybrid-deployment)**.
+- **Small clusters** are easier to operate with **[Full Kubernetes Deployment](#full-kubernetes-deployment)**.
 
 ::: info Non-Kubernetes or testing setups?
 This page only compares the two production Kubernetes topologies. For single-node trials or clusters without Kubernetes, see [Quick Start](./quickstart.md), [PVM Deployment](./pvm-deploy.md), [Bare-Metal Deployment](./bare-metal-deploy.md), or [Multi-Node Cluster Deployment](./multi-node-deploy.md).
@@ -15,6 +15,7 @@ This page only compares the two production Kubernetes topologies. For single-nod
 
 | Dimension | Full Kubernetes Deployment | Hybrid Deployment |
 | --- | --- | --- |
+| **Recommended scenario** | Small clusters, easier operations | **Recommended production deployment**; preferred for large-scale production |
 | **Architecture** | Control plane + compute nodes in K8s (Helm) | K8s control plane + bare-metal / VM compute nodes (systemd) |
 | **Setup complexity** | **Low**: centralized in Helm `values.yaml` | **Higher**: requires Service exposure, L3 reachability, CA pull, and per-host `.env` |
 | **Adding compute nodes** | **Simple**: label a node to auto-deploy | **Manual**: run `install-compute.sh` on each host |
@@ -24,7 +25,7 @@ This page only compares the two production Kubernetes topologies. For single-nod
 
 ## Full Kubernetes Deployment
 
-**Why choose it**: It is the easiest path to deploy and scale. Label a machine with `cube.tencent.com/cube-node=true` and the Operator deploys and manages the node components automatically; configuration and rollouts stay centralized in Helm.
+**Why choose it**: It is more convenient to operate for small clusters. Label a machine with `cube.tencent.com/cube-node=true` and the Operator deploys and manages the node components automatically; configuration and rollouts stay centralized in Helm.
 
 **What to keep in mind**:
 
@@ -34,7 +35,7 @@ This page only compares the two production Kubernetes topologies. For single-nod
 
 ## Hybrid Deployment
 
-**Why choose it**: Compute nodes run directly on Linux hosts via systemd, with no Kubernetes Pod recreation constraint. Upgrading **does not require pausing or stopping running sandboxes** — sandbox state stays intact and upgrades finish faster. It also avoids privileged Pod / `hostNetwork` conflicts with CNIs and Pod Security Admission, as well as kubelet resource-pressure evictions.
+**Why choose it**: Hybrid is the production deployment we recommend, and large-scale production deployments should use it. Compute nodes run directly on Linux hosts via systemd, with no Kubernetes Pod recreation constraint. Upgrading **does not require pausing or stopping running sandboxes** — sandbox state stays intact and upgrades finish faster. It also avoids privileged Pod / `hostNetwork` conflicts with CNIs and Pod Security Admission, as well as kubelet resource-pressure evictions.
 
 **What to keep in mind**:
 
