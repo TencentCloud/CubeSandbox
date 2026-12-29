@@ -26,16 +26,34 @@
 //!   stays resident until both writeback and reclaim, so residency identifies
 //!   it. Over-copying is always safe, under-copying would corrupt the guest.
 //!
-//! When nearly the whole clone is resident, residency says nothing (a capture
-//! that reads the clone back makes every page resident, and so does a pause
-//! that wrote a large part of it). The two cannot be told apart without
-//! syncing the clone, which is a real writeback on the resume path (the
-//! incremental pause never syncs), so in that case [`prepare`] rejects the
-//! overlay and the restore falls back to the legacy path.
+//! When more than a quarter of the clone is resident, residency says nothing
+//! (a capture that reads the clone back makes every page resident, and so
+//! does a pause that wrote a large part of it). The two cannot be told apart
+//! without syncing the clone, which is a real writeback on the resume path
+//! (the incremental pause never syncs), so in that case [`prepare`] rejects
+//! the overlay and the restore falls back to the legacy path.
+//!
+//! # Base quiescence
+//!
+//! The overlay is only correct while the base volume is immutable: a clone
+//! shares the base's physical blocks, so a write to the base after the clone
+//! was taken changes what the guest would read for every untouched page. XFS
+//! performs the reflink CoW remap of a buffered write only at writeback, so
+//! during that window the base's extents still look identical to the clone's
+//! while its page cache already holds the newer bytes. The template base
+//! memory volume is written only when the template is captured, never
+//! afterwards; [`prepare`] narrows the window of a violated invariant by
+//! querying the base's extents with `FIEMAP_FLAG_SYNC`, which forces that
+//! writeback (a no-op for a clean base) and turns the shared blocks into a
+//! detectable physical mismatch. It is a check, not a lock: the base must not
+//! be written while sandboxes derived from it exist.
 //!
 //! Any doubt about the clone/base relationship makes [`prepare`] return
 //! `Ok(None)` / `Err`, and the caller falls back to the legacy single-file
-//! restore. The whole path is gated by the `CUBE_VMM_REFLINK_OVERLAY_RESTORE`
+//! restore. Once the base is mapped, a failure while replaying the dirty set
+//! aborts the restore: the guest memory would have to be rebuilt to fall
+//! back, so the sandbox fails to resume instead of starting with stale pages.
+//! The whole path is gated by the `CUBE_VMM_REFLINK_OVERLAY_RESTORE`
 //! environment switch ([`enabled`]).
 
 use std::fs::File;
@@ -71,10 +89,12 @@ fn parse_switch(value: Option<&str>) -> bool {
 
 // _IOWR('f', 11, struct fiemap)
 const FIEMAP_IOCTL: libc::c_ulong = 0xC020_660B;
-// NOTE: deliberately NOT passing FIEMAP_FLAG_SYNC - it forces writeback of
-// the pause-side dirty pages, whose XFS reflink CoW remap serializes on the
-// journal under concurrency. Their residency identifies them instead (see
-// `resident_ranges`).
+const FIEMAP_FLAG_SYNC: u32 = 0x0001;
+// NOTE: the clone's extents are queried deliberately WITHOUT
+// FIEMAP_FLAG_SYNC - it forces writeback of the pause-side dirty pages, whose
+// XFS reflink CoW remap serializes on the journal under concurrency. Their
+// residency identifies them instead (see `resident_ranges`). The base is
+// queried WITH the flag (see "Base quiescence" in the module docs).
 const FIEMAP_EXTENT_LAST: u32 = 0x0001;
 // One ioctl per 2048 extents: a clone carries a few thousand extents, and
 // under a concurrent restore wave each ioctl costs far more than the copy of
@@ -183,9 +203,14 @@ pub fn prepare(snap_path: &Path) -> Result<Option<OverlayRestore>, String> {
             resident_bytes, snap_len
         ));
     }
-    let snap_extents = fiemap_extents(&snap_file).map_err(|e| format!("fiemap clone: {}", e))?;
+    let snap_extents = fiemap_extents(&snap_file, 0).map_err(|e| format!("fiemap clone: {}", e))?;
     let base_file = File::open(&base_path).map_err(|e| format!("open base: {}", e))?;
-    let base_extents = fiemap_extents(&base_file).map_err(|e| format!("fiemap base: {}", e))?;
+    // With FIEMAP_FLAG_SYNC: flushes a base that is being written (which
+    // must not happen, see "Base quiescence") so that the write's CoW remap
+    // shows up as a physical mismatch below instead of hiding behind shared
+    // blocks. A clean base - the only supported state - has nothing to flush.
+    let base_extents =
+        fiemap_extents(&base_file, FIEMAP_FLAG_SYNC).map_err(|e| format!("fiemap base: {}", e))?;
 
     let classified = classify_extents(&snap_extents, &base_extents);
     if !classified.any_base {
@@ -202,7 +227,7 @@ pub fn prepare(snap_path: &Path) -> Result<Option<OverlayRestore>, String> {
         ));
     }
 
-    info!(
+    debug!(
         "reflink-overlay restore: clone {} shares extents with base {}, dirty set {} bytes in {} ranges",
         snap_path.display(),
         base_path.display(),
@@ -225,6 +250,10 @@ impl OverlayRestoreSources {
     ///
     /// `saved_regions` carries the gpa -> file offset layout used when the
     /// snapshot was written. Returns the number of bytes copied.
+    ///
+    /// An error means the guest memory may hold a partially overlaid image;
+    /// the caller must fail the restore rather than resume the VM (see the
+    /// module docs).
     pub fn overlay_onto<B: vm_memory::bitmap::Bitmap + 'static>(
         &mut self,
         guest_memory: &GuestMemoryMmap<B>,
@@ -402,7 +431,8 @@ pub fn clamp_ranges(ranges: &[(u64, u64)], total: u64) -> Ranges {
 }
 
 /// File offsets of `file` that are resident in the host page cache, as
-/// `(offset, length)` ranges aligned to the host page size.
+/// `(offset, length)` ranges aligned to the host page size, the last one
+/// trimmed to `len`.
 pub fn resident_ranges(file: &File, len: u64) -> io::Result<Ranges> {
     if len == 0 {
         return Ok(Vec::new());
@@ -447,13 +477,14 @@ pub fn resident_ranges(file: &File, len: u64) -> io::Result<Ranges> {
         }
     }
     if let Some(first) = start {
-        ranges.push((first as u64 * page, (pages - first) as u64 * page));
+        let end = (pages as u64 * page).min(len);
+        ranges.push((first as u64 * page, end - first as u64 * page));
     }
     Ok(ranges)
 }
 
-/// All extents of `file` in logical order.
-fn fiemap_extents(file: &File) -> io::Result<Vec<Extent>> {
+/// All extents of `file` in logical order, obtained with `flags`.
+fn fiemap_extents(file: &File, flags: u32) -> io::Result<Vec<Extent>> {
     let zero_extent = FiemapExtent {
         fe_logical: 0,
         fe_physical: 0,
@@ -468,7 +499,7 @@ fn fiemap_extents(file: &File) -> io::Result<Vec<Extent>> {
         let mut fm = Box::new(Fiemap {
             fm_start: start,
             fm_length: u64::MAX - start,
-            fm_flags: 0,
+            fm_flags: flags,
             fm_mapped_extents: 0,
             fm_extent_count: FIEMAP_QUERY_EXTENTS as u32,
             fm_reserved: 0,
@@ -494,7 +525,8 @@ fn fiemap_extents(file: &File) -> io::Result<Vec<Extent>> {
             });
         }
         let last = fm.fm_extents[mapped - 1];
-        if last.fe_flags & FIEMAP_EXTENT_LAST != 0 {
+        if last.fe_flags & FIEMAP_EXTENT_LAST != 0 || last.fe_length == 0 {
+            // LAST, or an extent that would not advance the next query.
             break;
         }
         start = last.fe_logical + last.fe_length;
@@ -646,14 +678,26 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    fn host_page() -> u64 {
+        (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }) as u64
+    }
+
     #[test]
     fn resident_ranges_reports_written_pages() {
+        // mincore is granular at the host page size (4 KiB x86, 64 KiB on
+        // some arm64 hosts): the file must be sized accordingly.
+        let page = host_page();
         let path =
             std::env::temp_dir().join(format!("reflink-overlay-resident-{}", std::process::id()));
-        std::fs::write(&path, vec![7u8; 3 * 4096]).unwrap();
+        // Not a page multiple: the reported range is trimmed to the length.
+        let len = 3 * page + page / 2;
+        std::fs::write(&path, vec![7u8; len as usize]).unwrap();
         let file = File::open(&path).unwrap();
-        let resident = resident_ranges(&file, 3 * 4096).unwrap();
-        assert_eq!(resident, vec![(0, 3 * 4096)]);
+        assert_eq!(resident_ranges(&file, len).unwrap(), vec![(0, len)]);
+        assert_eq!(
+            resident_ranges(&file, 2 * page).unwrap(),
+            vec![(0, 2 * page)]
+        );
         assert_eq!(resident_ranges(&file, 0).unwrap(), vec![]);
         std::fs::remove_file(&path).unwrap();
     }
@@ -667,7 +711,7 @@ mod tests {
         // Deterministic extent map: delalloc handling differs across filesystems.
         file.sync_all().unwrap();
         // FIEMAP is not implemented by every filesystem (tmpfs, for one).
-        let extents = match fiemap_extents(&file) {
+        let extents = match fiemap_extents(&file, 0) {
             Err(e)
                 if matches!(
                     e.raw_os_error(),
@@ -683,6 +727,101 @@ mod tests {
         assert_eq!(extents.first().map(|e| e.logical), Some(0));
         assert_eq!(covered, 1 << 20);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn prepare_detects_dirty_pages_of_a_real_clone() {
+        use std::os::unix::io::AsRawFd;
+        // FICLONE needs a reflink-capable filesystem (XFS with reflink, btrfs);
+        // REFLINK_TEST_DIR overrides the directory for hosts whose temp dir
+        // is tmpfs.
+        let root = std::env::var("REFLINK_TEST_DIR")
+            .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
+        let page = host_page();
+        let dir = PathBuf::from(&root)
+            .join(format!("reflink-overlay-prepare-{}", std::process::id()))
+            .join("obj");
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("obj");
+        let snap = dir.join("obj-snap-memory");
+
+        // The base: 128 host pages, distinct content per page, synced so that
+        // its extent map is deterministic. A synced page write CoWs at least
+        // one filesystem block; 128 pages keep that below the quarter-of-the-
+        // clone limit even on 64 KiB-block filesystems.
+        let pages = 128u64;
+        let mut bytes = Vec::new();
+        for i in 0..pages {
+            bytes.extend(std::iter::repeat(i as u8).take(page as usize));
+        }
+        {
+            let mut f = File::create(&base).unwrap();
+            f.write_all(&bytes).unwrap();
+            f.sync_all().unwrap();
+        }
+        {
+            let src = File::open(&base).unwrap();
+            let dst = File::create(&snap).unwrap();
+            let ret = unsafe { libc::ioctl(dst.as_raw_fd(), libc::FICLONE, src.as_raw_fd()) };
+            // A filesystem without reflink (ext4, tmpfs) or one that accepts
+            // the ioctl but copies nothing (some stacked filesystems).
+            let unsupported = ret != 0
+                || dst
+                    .metadata()
+                    .map(|m| m.len() != pages * page)
+                    .unwrap_or(true);
+            if unsupported {
+                eprintln!("skipping: {} does not support FICLONE", root);
+                std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+                return;
+            }
+            dst.sync_all().unwrap();
+        }
+
+        // Page 96: written through a second fd and written back - FIEMAP must
+        // report it as no longer shared with the base.
+        {
+            let mut w = std::fs::OpenOptions::new().write(true).open(&snap).unwrap();
+            w.seek(SeekFrom::Start(96 * page)).unwrap();
+            w.write_all(&vec![0x80u8; page as usize]).unwrap();
+            w.sync_all().unwrap();
+        }
+        // Page 32: written and left dirty in the page cache - still shared as
+        // far as FIEMAP is concerned, so only residency can catch it.
+        // (Written last: a sync of this file would write it back too.)
+        {
+            let mut w = std::fs::OpenOptions::new().write(true).open(&snap).unwrap();
+            w.seek(SeekFrom::Start(32 * page)).unwrap();
+            w.write_all(&vec![0x40u8; page as usize]).unwrap();
+        }
+
+        let overlay = prepare(&snap).unwrap_or_else(|reason| {
+            panic!("prepare rejected a clone of an intact base: {}", reason)
+        });
+        let overlay = overlay.expect("a reflink clone of the base takes the overlay path");
+        assert_eq!(overlay.sources.base_path, base);
+        let dirty = &overlay.sources.dirty;
+        let covers = |off: u64| dirty.iter().any(|&(o, l)| o <= off && off < o + l);
+        assert!(
+            covers(32 * page),
+            "still-dirty page missing from {:?}",
+            dirty
+        );
+        assert!(
+            covers(96 * page),
+            "written-back page missing from {:?}",
+            dirty
+        );
+        assert!(
+            !covers(64 * page),
+            "untouched page in the dirty set {:?}",
+            dirty
+        );
+        assert_eq!(
+            overlay.sources.dirty_bytes,
+            dirty.iter().map(|(_, l)| *l).sum::<u64>()
+        );
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
     #[test]

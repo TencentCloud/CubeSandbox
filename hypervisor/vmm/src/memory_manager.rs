@@ -1362,6 +1362,14 @@ impl MemoryManager {
                             sources.dirty.len()
                         );
                         overlay = Some(sources);
+                        // The mapped file is the base, not the sandbox's
+                        // image: the sandbox's own pages exist only as the
+                        // anonymous overlay copied below. Nothing may hand
+                        // this fd's contents to another process as the
+                        // complete guest image (local fd-passing migration,
+                        // `send_memory_fds`); today it cannot, since that
+                        // migration needs shared memory and this path needs
+                        // its absence.
                         Some(base_file)
                     }
                     Ok(None) => {
