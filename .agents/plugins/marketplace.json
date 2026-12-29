@@ -1,0 +1,20 @@
+{
+  "name": "cubesandbox",
+  "interface": {
+    "displayName": "CubeSandbox"
+  },
+  "plugins": [
+    {
+      "name": "cubesandbox",
+      "source": {
+        "source": "local",
+        "path": "./plugins/cubesandbox"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

@@ -1,0 +1,43 @@
+{
+  "name": "cubesandbox",
+  "version": "0.1.0",
+  "description": "Agent skills for building CubeSandbox from source, deploying a cluster, and driving sandboxes with the official SDK.",
+  "author": {
+    "name": "TencentCloud",
+    "url": "https://github.com/TencentCloud/CubeSandbox"
+  },
+  "homepage": "https://github.com/TencentCloud/CubeSandbox",
+  "repository": "https://github.com/TencentCloud/CubeSandbox",
+  "license": "Apache-2.0",
+  "keywords": [
+    "cubesandbox",
+    "sandbox",
+    "microvm",
+    "e2b",
+    "kvm",
+    "ai-agents",
+    "agent-skills"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "CubeSandbox",
+    "shortDescription": "Build, deploy, and drive CubeSandbox sandboxes",
+    "longDescription": "Skills for Tencent CubeSandbox, the KVM MicroVM sandbox service with an E2B-compatible API. Covers Docker-based monorepo builds and tests via make, one-click and bare-metal deployment plus template creation, and the official cubesandbox Python SDK for code execution, files, pause/resume, volumes, and network policy.",
+    "developerName": "TencentCloud",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://github.com/TencentCloud/CubeSandbox",
+    "supportURL": "https://github.com/TencentCloud/CubeSandbox/issues",
+    "defaultPrompt": [
+      "Build and test a CubeSandbox component with make",
+      "Deploy CubeSandbox and create a sandbox-code template",
+      "Run Python code in a CubeSandbox with the SDK"
+    ],
+    "brandColor": "#4573B0",
+    "composerIcon": "./assets/logo.png",
+    "logo": "./assets/logo.png"
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "name": "cubesandbox",
+  "version": "0.1.0",
+  "description": "Agent skills for building CubeSandbox from source, deploying a cluster, and driving sandboxes with the official SDK.",
+  "author": {
+    "name": "TencentCloud",
+    "url": "https://github.com/TencentCloud/CubeSandbox"
+  },
+  "homepage": "https://github.com/TencentCloud/CubeSandbox",
+  "repository": "https://github.com/TencentCloud/CubeSandbox",
+  "license": "Apache-2.0",
+  "keywords": [
+    "cubesandbox",
+    "sandbox",
+    "microvm",
+    "e2b",
+    "kvm",
+    "ai-agents",
+    "agent-skills"
+  ],
+  "skills": "./skills/"
+}
