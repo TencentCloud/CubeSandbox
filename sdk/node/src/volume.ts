@@ -777,6 +777,7 @@ export class Volume extends VolumeInfo {
       // Lazily opened when reading starts (matches e2b / Python).
       const abort = new AbortController();
       const idleMs = options.streamIdleTimeoutMs ?? options.requestTimeoutMs ?? STREAM_IDLE_TIMEOUT_MS;
+      let cancelled = false;
       let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
       let idle: IdleTimeout | undefined;
       let host = "";
@@ -790,7 +791,7 @@ export class Volume extends VolumeInfo {
             try {
               if (!reader) {
                 const signed = await this.sign("read", path, { requestTimeoutMs: options.requestTimeoutMs });
-                if (abort.signal.aborted) return;
+                if (cancelled) return;
                 const url = signed.urls?.file ?? "";
                 host = safeHost(url);
                 idle = createIdleTimeout(idleMs, abort);
@@ -813,7 +814,7 @@ export class Volume extends VolumeInfo {
                 controller.enqueue(value);
               }
             } catch (err) {
-              if (abort.signal.aborted && !idle?.firedRef.current) return;
+              if (cancelled) return;
               stop();
               await reader?.cancel().catch(() => undefined);
               controller.error(
@@ -824,6 +825,7 @@ export class Volume extends VolumeInfo {
             }
           },
           cancel: async () => {
+            cancelled = true;
             abort.abort();
             stop();
             await reader?.cancel().catch(() => undefined);

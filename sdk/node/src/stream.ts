@@ -31,8 +31,9 @@ export interface IdleTimeout {
 }
 
 /**
- * Create an {@link IdleTimeout}. When ``timeoutMs`` is falsy or non-positive the
- * timer stays disabled. Callers may supply a controller to also abort on cancellation.
+ * Create an {@link IdleTimeout}. A falsy or non-positive `timeoutMs` disables the timer.
+ * The returned `signal` is always `controller.signal`, so callers can share a
+ * controller to cancel an in-flight request even when the timer is disabled.
  */
 export function createIdleTimeout(timeoutMs?: number, controller = new AbortController()): IdleTimeout {
   const firedRef = { current: false };
