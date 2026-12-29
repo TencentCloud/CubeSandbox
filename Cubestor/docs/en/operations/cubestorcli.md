@@ -223,6 +223,10 @@ On `overlay`, publishes local modifications to the shared baseline. `sync` never
 
 A local layer that is already `SYNCED` cannot be synced again; clone a new layer first.
 
+**Consistency requirements**:
+- **No active writers**: Callers must ensure all writes to the volume have stopped and been flushed before running `sync` (for example, publish from a frozen/read-only snapshot clone). Live `sync` alongside active read-only sessions is supported—once `sync` writes `SYNCED` to the local header, `cubestord` immediately observes it through the shared mapping and rejects subsequent device writes with `EROFS`—but concurrent writing during `sync` is not supported.
+- **Immutable baselines and unique volume names**: Once published (`FULL`), a shared baseline is immutable across all nodes. Do not overwrite or reuse a published volume name via delete-and-recreate; remote nodes hold open descriptors and cached shared metadata bound to the original volume identity (UUID and layout) and reject replaced files.
+
 ### delete
 
 `cubestorcli delete --name NAME`

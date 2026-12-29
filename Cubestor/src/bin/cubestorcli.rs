@@ -4544,15 +4544,19 @@ fn sync_images(
             dirty_blocks.dedup();
             let max_run_blocks = (SYNC_IO_CHUNK_BYTES / block_bytes).max(1);
             let max_gap_blocks = (SYNC_MAX_BRIDGE_BYTES / block_bytes).max(1);
+            let chunk_count = local_info.chunk_count.max(1) as usize;
+            let mut dirty_by_chunk: Vec<Vec<u32>> = vec![Vec::new(); chunk_count];
+            for &(c, b) in &dirty_blocks {
+                dirty_by_chunk[c].push(b);
+            }
             let mut runs = Vec::new();
-            for chunk in 0..local_info.chunk_count.max(1) as usize {
-                let blocks: Vec<u32> = dirty_blocks
-                    .iter()
-                    .filter_map(|&(c, b)| (c == chunk).then_some(b))
-                    .collect();
+            for (chunk, blocks) in dirty_by_chunk.iter().enumerate() {
+                if blocks.is_empty() {
+                    continue;
+                }
                 let base = chunk * (local_info.block_count as usize).div_ceil(8);
                 let chunk_runs =
-                    coalesce_u32_runs_bridged(&blocks, max_run_blocks, max_gap_blocks, |b| {
+                    coalesce_u32_runs_bridged(blocks, max_run_blocks, max_gap_blocks, |b| {
                         let bit = base + (b - 1) as usize / 8;
                         bit < bridgeable.len() && (bridgeable[bit] & (1u8 << ((b - 1) % 8))) != 0
                     });
@@ -4578,17 +4582,13 @@ fn sync_images(
                     chunk as u32,
                 );
                 let off = data + ((start_blk - 1) as u64) * (block_bytes as u64);
-                let chunk_dirty_blocks: Vec<u32> = dirty_blocks
-                    .iter()
-                    .filter_map(|&(c, b)| (c == chunk).then_some(b))
-                    .collect();
                 let ctx = PublishCtx {
                     local_fd: local_fd.as_raw_fd(),
                     shared_fd: shared_io,
                     local_path,
                     shared_path,
                     block_bytes: block_bytes as u64,
-                    dirty_blocks: &chunk_dirty_blocks,
+                    dirty_blocks: &dirty_by_chunk[chunk],
                 };
                 publish_local_run(&ctx, off, byte_len, start_blk, &mut io_buf);
             }
