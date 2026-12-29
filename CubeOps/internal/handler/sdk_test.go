@@ -1570,3 +1570,27 @@ func TestR12_LongOpHandlerUsesLongContext(t *testing.T) {
 		t.Errorf("CreateSnapshot context deadline remaining = %v, want >=14m (15m budget)", remaining)
 	}
 }
+
+func TestRedoTemplateBodyFromPathDropsIdentityAliases(t *testing.T) {
+	got := redoTemplateBodyFromPath("tpl-path", map[string]interface{}{
+		"template_id":         "tpl-victim",
+		"template_İd":         "tpl-victim",
+		"Template_id":         "tpl-victim",
+		"distribution_scope":  []interface{}{"n1"},
+		"failed_only":         true,
+		"wait":                true,
+		"writable_layer_size": "1Gi",
+	})
+	if got["template_id"] != "tpl-path" {
+		t.Fatalf("template_id=%v, want tpl-path", got["template_id"])
+	}
+	if _, ok := got["template_İd"]; ok {
+		t.Fatal("unicode template_id alias must not be forwarded")
+	}
+	if _, ok := got["writable_layer_size"]; ok {
+		t.Fatal("non-redo field must not be forwarded")
+	}
+	if got["failed_only"] != true || got["wait"] != true {
+		t.Fatalf("redo controls dropped: %#v", got)
+	}
+}

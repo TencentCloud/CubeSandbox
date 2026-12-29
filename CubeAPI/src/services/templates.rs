@@ -186,10 +186,11 @@ impl TemplateService {
         template_id: String,
         body: RebuildTemplateRequest,
     ) -> AppResult<TemplateBuildJob> {
+        let extra = allow_rebuild_extra_fields(body.extra);
         let req = RedoTemplateReq {
             request_id: new_request_id(),
             template_id,
-            extra: body.extra,
+            extra,
         };
 
         let resp = self.cubemaster.redo_template(&req).await.map_err(map_err)?;
@@ -863,6 +864,28 @@ fn build_template_qos(body: &CreateTemplateRequest) -> AppResult<Option<CubeQosC
 /// from public template responses; keep this list in sync with the Go side.
 const TEMPLATE_MANAGED_QOS_ANNOTATIONS: [&str; 2] = ["cube.master.net", "cube.master.blk.qos"];
 
+fn jsoniter_field_name(key: &str) -> String {
+    // CubeMaster jsoniter binds with Go strings.ToLower, which maps U+0130 İ to i.
+    key.replace('\u{0130}', "i")
+        .to_ascii_lowercase()
+        .replace('-', "_")
+}
+
+fn allow_rebuild_extra_fields(
+    extra: serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut kept = serde_json::Map::new();
+    for (key, value) in extra {
+        match jsoniter_field_name(&key).as_str() {
+            "distribution_scope" | "failed_only" | "all_nodes" | "wait" => {
+                kept.insert(jsoniter_field_name(&key), value);
+            }
+            _ => {}
+        }
+    }
+    kept
+}
+
 fn sanitize_template_create_request(
     mut create_request: Option<serde_json::Value>,
 ) -> Option<serde_json::Value> {
@@ -939,6 +962,27 @@ mod tests {
             serde_json::from_str(r#"{"image":"python:3.11-slim","with_cube_ca_env":false}"#)
                 .unwrap();
         assert_eq!(disabled.with_cube_ca_env, Some(false));
+    }
+
+    #[test]
+    fn allow_rebuild_extra_fields_keeps_redo_controls_only() {
+        let mut extra = serde_json::Map::new();
+        extra.insert("template_id".to_string(), serde_json::json!("tpl-victim"));
+        extra.insert("template_İd".to_string(), serde_json::json!("tpl-victim"));
+        extra.insert("TEMPLATE_ID".to_string(), serde_json::json!("tpl-victim"));
+        extra.insert("requestID".to_string(), serde_json::json!("attacker"));
+        extra.insert("distribution_scope".to_string(), serde_json::json!(["n1"]));
+        extra.insert("failed_only".to_string(), serde_json::json!(true));
+        extra.insert("wait".to_string(), serde_json::json!(true));
+        let kept = allow_rebuild_extra_fields(extra);
+        assert!(!kept.contains_key("template_id"));
+        assert!(!kept.contains_key("template_İd"));
+        assert_eq!(
+            kept.get("distribution_scope"),
+            Some(&serde_json::json!(["n1"]))
+        );
+        assert_eq!(kept.get("failed_only"), Some(&serde_json::json!(true)));
+        assert_eq!(kept.get("wait"), Some(&serde_json::json!(true)));
     }
 
     #[test]

@@ -830,6 +830,17 @@ func (h *SDKHandler) CreateTemplate(c *gin.Context) {
 	writeSDKJobResponse(c, raw)
 }
 
+func redoTemplateBodyFromPath(templateID string, body map[string]interface{}) map[string]interface{} {
+	out := map[string]interface{}{"template_id": templateID}
+	for key, value := range body {
+		switch strings.ToLower(strings.ReplaceAll(key, "-", "_")) {
+		case "distribution_scope", "failed_only", "all_nodes", "wait":
+			out[strings.ToLower(strings.ReplaceAll(key, "-", "_"))] = value
+		}
+	}
+	return out
+}
+
 // RebuildTemplate — POST /api/v1/sdk/templates/{id}
 func (h *SDKHandler) RebuildTemplate(c *gin.Context) {
 	ctx := c.Request.Context()
@@ -844,8 +855,7 @@ func (h *SDKHandler) RebuildTemplate(c *gin.Context) {
 		httputil.WriteError(c, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	req["template_id"] = templateID
-	raw, err := h.cm.RedoTemplate(ctx, req)
+	raw, err := h.cm.RedoTemplate(ctx, redoTemplateBodyFromPath(templateID, req))
 	if err != nil {
 		writeCMError(c, err)
 		return
