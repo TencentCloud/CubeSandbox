@@ -459,6 +459,16 @@ pub enum Error {
     /// Error opening snapshot file
     SnapshotOpen(io::Error),
 
+    /// The pages the VM modified were to be written over the base memory
+    /// image before the VM starts, and the process that does it could not be
+    /// reached or answered that it did not.
+    FilledBeforeStart(crate::memory_compression::Error),
+    /// The pages the VM modified were to be written over the base memory
+    /// image before the VM starts, but that image cannot be mapped the way
+    /// this VM's memory is set up (shared, or with a virtio-mem device), or
+    /// no region of it is mapped from the memory file
+    FilledBeforeStartUnsupported,
+
     // Error copying snapshot into region
     SnapshotCopy(GuestMemoryError),
 
@@ -1336,6 +1346,7 @@ impl MemoryManager {
         prefault: bool,
         phys_bits: u8,
         memory_vol_url: Option<&str>,
+        filled_before_start: Option<&str>,
     ) -> Result<Arc<Mutex<MemoryManager>>, Error> {
         if let Some(source_url) = source_url {
             let memory_file_target =
@@ -1343,6 +1354,9 @@ impl MemoryManager {
                     .map_err(Error::Restore)?;
 
             let fast_restore = Self::support_fast_restore_check(config);
+            if filled_before_start.is_some() && !fast_restore {
+                return Err(Error::FilledBeforeStartUnsupported);
+            }
             let memory_file = if fast_restore {
                 info!("restore non-shared map, speed up restore by share map memory file");
                 Some(
@@ -1358,6 +1372,11 @@ impl MemoryManager {
                 .to_state(MEMORY_MANAGER_SNAPSHOT_ID)
                 .map_err(Error::Restore)?;
 
+            let prefault = if filled_before_start.is_some() {
+                false
+            } else {
+                prefault
+            };
             let mm = MemoryManager::new(
                 vm,
                 config,
@@ -1372,6 +1391,37 @@ impl MemoryManager {
                 None,
             )?;
 
+            if let Some(socket) = filled_before_start {
+                // The base image is already mapped MAP_PRIVATE above. Have
+                // the helper write the compressed modified pages over it
+                // before the VM starts; written pages become private anon
+                // pages so subsequent dirty snapshots include them too.
+                let (image_bytes, ranges) = {
+                    let mm = mm.lock().unwrap();
+                    let (file, ranges) = mm
+                        .ranges_mapped_from_file()
+                        .ok_or(Error::FilledBeforeStartUnsupported)?;
+                    let file_len = file.file().metadata().map_err(Error::SnapshotOpen)?.len();
+                    let mapped_end = ranges
+                        .iter()
+                        .map(|&(_, len, off)| off + len)
+                        .max()
+                        .unwrap_or(0);
+                    (file_len.max(mapped_end), ranges)
+                };
+                crate::memory_compression::fill_what_changed(
+                    Path::new(socket),
+                    &ranges,
+                    image_bytes,
+                )
+                .map_err(Error::FilledBeforeStart)?;
+                info!(
+                    "restore with modified pages written into the memory before the VM starts, \
+                     by the process on {}",
+                    socket
+                );
+            }
+
             if !fast_restore {
                 info!("restore shared map, fall back to slow restore");
                 mm.lock()
@@ -1383,6 +1433,29 @@ impl MemoryManager {
         } else {
             Err(Error::RestoreMissingSourceUrl)
         }
+    }
+
+    /// On a restore, the file the RAM is mapped from and where each range
+    /// mapped from it lies: `(address in this process, length, offset in the
+    /// file)`. The file is the one the most memory is mapped from.
+    fn ranges_mapped_from_file(&self) -> Option<(FileOffset, Vec<(u64, u64, u64)>)> {
+        let mut files: std::collections::BTreeMap<RawFd, (FileOffset, Vec<(u64, u64, u64)>)> =
+            std::collections::BTreeMap::new();
+        for region in self.guest_memory.memory().iter() {
+            if let Some(file_offset) = region.file_offset() {
+                let entry = files
+                    .entry(file_offset.file().as_raw_fd())
+                    .or_insert_with(|| (file_offset.clone(), Vec::new()));
+                entry.1.push((
+                    region.as_ptr() as u64,
+                    region.len() as u64,
+                    file_offset.start(),
+                ));
+            }
+        }
+        files
+            .into_values()
+            .max_by_key(|(_, ranges)| ranges.iter().map(|range| range.1).sum::<u64>())
     }
 
     fn support_fast_restore_check(config: &MemoryConfig) -> bool {
@@ -2644,6 +2717,10 @@ impl MemoryManager {
     }
 }
 
+/// What `memory_vol_url` of a compressed-dirty snapshot starts with; the rest
+/// is the path of the socket of the process that compresses the memory.
+const COMPRESS_URL_PREFIX: &str = "compress://";
+
 const FUSE_SNAPSHOT_WRITE_ALIGN: u64 = 1 << 20;
 const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
 
@@ -3208,6 +3285,91 @@ impl Transportable for MemoryManager {
             return Ok(());
         }
 
+        if config.snapshot_type == SnapshotType::CompressedDirty {
+            // Only the guest-modified (pagemap_anon) pages are compressed where
+            // they lie by `cubeiaa snap`. The base memory file is not opened
+            // or written.
+            let socket = config
+                .memory_vol_url
+                .as_deref()
+                .and_then(|url| url.strip_prefix(COMPRESS_URL_PREFIX))
+                .ok_or_else(|| {
+                    MigratableError::MigrateSend(anyhow!(
+                        "a compressed-dirty snapshot names no socket: memory_vol_url has to be {} followed by its path",
+                        COMPRESS_URL_PREFIX
+                    ))
+                })?;
+            let guest_memory = self.guest_memory.memory();
+            let mut region_map: Vec<(u64, u64, u64, u64)> =
+                Vec::with_capacity(self.snapshot_memory_ranges.regions().len());
+            let mut image_bytes = 0u64;
+            for range in self.snapshot_memory_ranges.regions() {
+                let region = guest_memory
+                    .find_region(GuestAddress(range.gpa))
+                    .ok_or_else(|| {
+                        MigratableError::MigrateSend(anyhow!(
+                            "Error finding 'guest memory region' with address {:x}",
+                            range.gpa
+                        ))
+                    })?;
+                if region.start_addr().raw_value() != range.gpa || region.len() != range.length {
+                    return Err(MigratableError::MigrateSend(anyhow!(
+                        "the guest memory region at {:x} is not mapped as one piece of {:x} bytes",
+                        range.gpa,
+                        range.length
+                    )));
+                }
+                region_map.push((range.gpa, range.length, image_bytes, region.as_ptr() as u64));
+                image_bytes += range.length;
+            }
+            let (filtered_ranges, stats) =
+                filter_memory_ranges_by_pagemap_anon(&guest_memory, &self.snapshot_memory_ranges)
+                    .map_err(|e| {
+                    MigratableError::MigrateSend(anyhow!(
+                        "Failed to filter memory with pagemap_anon: {}",
+                        e
+                    ))
+                })?;
+            let mut spans: Vec<(u64, u64, u64)> =
+                Vec::with_capacity(filtered_ranges.regions().len());
+            for r in filtered_ranges.regions() {
+                let &(gpa, _, base_off, base_hva) = region_map
+                    .iter()
+                    .find(|&&(gpa, len, _, _)| r.gpa >= gpa && r.gpa + r.length <= gpa + len)
+                    .ok_or_else(|| {
+                        MigratableError::MigrateSend(anyhow!(
+                            "dirty range gpa={:x} len={:x} does not lie in any snapshot memory region",
+                            r.gpa,
+                            r.length
+                        ))
+                    })?;
+                let delta = r.gpa - gpa;
+                spans.push((base_hva + delta, r.length, base_off + delta));
+            }
+            let anon_ranges = spans.len();
+            let spans = crate::memory_compression::coalesce_dirty_spans(
+                spans,
+                crate::memory_compression::DIRTY_MAX_REGIONS,
+            );
+            let sent_bytes: u64 = spans.iter().map(|&(_, len, _)| len).sum();
+            info!(
+                "CompressedDirty snapshot: total={} bytes, anon={} bytes ({} ranges), sent={} bytes ({} ranges), savings={:.1}%",
+                stats.total_bytes,
+                stats.saved_bytes,
+                anon_ranges,
+                sent_bytes,
+                spans.len(),
+                stats.savings_percentage()
+            );
+            crate::memory_compression::compress_what_changed(
+                Path::new(socket),
+                &spans,
+                image_bytes,
+            )
+            .map_err(|e| MigratableError::MigrateSend(anyhow!("{e}")))?;
+            return Ok(());
+        }
+
         let destination_url = &config.destination_url;
         let memory_file_target = MemorySnapshotFile::from_snapshot_url(
             destination_url,
@@ -3288,6 +3450,9 @@ impl Transportable for MemoryManager {
         }
 
         match config.snapshot_type {
+            SnapshotType::CompressedDirty => {
+                unreachable!("handled above, before the memory file is opened")
+            }
             SnapshotType::Incremental => {
                 self.send_pagemap_anon_memory(destination_url, &config.memory_vol_url)?;
             }

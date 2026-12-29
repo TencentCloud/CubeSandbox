@@ -29,7 +29,7 @@ func pauseResumeCreateContext(sandboxID string, ann map[string]string) *workflow
 
 func TestPrefetchRestoreMemoryVolURLXFSPauseResumeDoesNotRequireSandboxID(t *testing.T) {
 	l := &local{config: &Config{StorageBackend: "cubecow"}}
-	_, imported, err := l.prefetchRestoreMemoryVolURL(context.Background(), pauseResumeCreateContext("", map[string]string{
+	_, imported, _, err := l.prefetchRestoreMemoryVolURL(context.Background(), pauseResumeCreateContext("", map[string]string{
 		constants.MasterAnnotationPauseSnapshotID:   "snap-pause1",
 		constants.MasterAnnotationRuntimeSnapshotID: "snap-pause1",
 	}))
@@ -43,7 +43,7 @@ func TestPrefetchRestoreMemoryVolURLXFSPauseResumeDoesNotRequireSandboxID(t *tes
 
 func TestPrefetchRestoreMemoryVolURLFromSnapDoesNotClone(t *testing.T) {
 	l := &local{config: &Config{StorageBackend: "cubecow"}}
-	_, imported, err := l.prefetchRestoreMemoryVolURL(context.Background(), pauseResumeCreateContext("sb-1", map[string]string{
+	_, imported, _, err := l.prefetchRestoreMemoryVolURL(context.Background(), pauseResumeCreateContext("sb-1", map[string]string{
 		constants.MasterAnnotationRuntimeSnapshotID: "snap-customer",
 	}))
 	// Catalog miss is expected; the point is FromSnap must not fail closed
@@ -64,7 +64,7 @@ func TestPrefetchRestoreMemoryVolURLXFSPauseResumeUsesOriginalSnapshot(t *testin
 	require.NoError(t, l.init(&plugin.InitContext{Context: context.Background()}))
 	seedTestSnapshotCatalog(t, "snap-pause1", "tpl-snap-pause1-memory", CowKindSnapshot)
 
-	url, imported, err := l.prefetchRestoreMemoryVolURL(context.Background(), pauseResumeCreateContext("sb-1", map[string]string{
+	url, imported, _, err := l.prefetchRestoreMemoryVolURL(context.Background(), pauseResumeCreateContext("sb-1", map[string]string{
 		constants.MasterAnnotationPauseSnapshotID:   "snap-pause1",
 		constants.MasterAnnotationRuntimeSnapshotID: "snap-pause1",
 	}))
@@ -96,7 +96,7 @@ func TestPrefetchHybridRuntimeSnapshotPreparesSharedMemory(t *testing.T) {
 	l := &local{config: cfg, cowManager: &fakeCowVolumeManager{}, cubestorManager: cubestor}
 	require.NoError(t, l.init(&plugin.InitContext{Context: context.Background()}))
 	seedTestSnapshotCatalogFor(t, cow.BackendCubestor, "snap-publishing", "tpl-snap-publishing-memory", CowKindSnapshot)
-	url, owned, err := l.prefetchRestoreMemoryVolURL(context.Background(), pauseResumeCreateContext("restore-1", map[string]string{
+	url, owned, _, err := l.prefetchRestoreMemoryVolURL(context.Background(), pauseResumeCreateContext("restore-1", map[string]string{
 		constants.MasterAnnotationRuntimeSnapshotID: "snap-publishing",
 		constants.MasterAnnotationStorageBackend:    cow.BackendCubestor,
 	}))
@@ -114,7 +114,7 @@ func TestPrefetchHybridPauseResumeReusesSnapshotMemory(t *testing.T) {
 	l := &local{config: cfg, cowManager: &fakeCowVolumeManager{}, cubestorManager: cubestor}
 	require.NoError(t, l.init(&plugin.InitContext{Context: context.Background()}))
 	seedTestSnapshotCatalogFor(t, cow.BackendCubestor, "snap-pause1", "tpl-snap-pause1-memory", CowKindSnapshot)
-	url, owned, err := l.prefetchRestoreMemoryVolURL(context.Background(), pauseResumeCreateContext("sb-1", map[string]string{
+	url, owned, _, err := l.prefetchRestoreMemoryVolURL(context.Background(), pauseResumeCreateContext("sb-1", map[string]string{
 		constants.MasterAnnotationPauseSnapshotID:   "snap-pause1",
 		constants.MasterAnnotationRuntimeSnapshotID: "snap-pause1",
 		constants.MasterAnnotationStorageBackend:    cow.BackendCubestor,
@@ -134,7 +134,7 @@ func TestPrefetchHybridTemplateMemoryUsesReadOnlyResolver(t *testing.T) {
 	require.NoError(t, l.init(&plugin.InitContext{Context: context.Background()}))
 	seedTestSnapshotCatalogFor(t, cow.BackendCubestor, "tpl-app1", "tpl-app1-memory", CowKindVolume)
 
-	url, owned, err := l.prefetchRestoreMemoryVolURL(context.Background(), pauseResumeCreateContext("sb-tpl-1", map[string]string{
+	url, owned, _, err := l.prefetchRestoreMemoryVolURL(context.Background(), pauseResumeCreateContext("sb-tpl-1", map[string]string{
 		constants.MasterAnnotationAppSnapshotTemplateID: "tpl-app1",
 		constants.MasterAnnotationStorageBackend:        cow.BackendCubestor,
 	}))

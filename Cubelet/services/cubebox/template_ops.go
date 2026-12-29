@@ -246,6 +246,7 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		cleanupCowSnapshotObjectsOn(c, stepLog, backend, payload.memory, rootfsObject)
 	}
 	cleanupArtifacts := func() {
+		forgetSnapshotSync(rsp.TemplateID)
 		cleanupCtx, cleanupCancel := detachedSnapshotWorkContext(ctx)
 		defer cleanupCancel()
 		cleanupArtifactsOn(cleanupCtx)
@@ -263,6 +264,15 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 	// a base, or sparse-full when degrading because no base could be
 	// resolved. AppSnapshot keeps using the default full type via its own
 	// call site.
+	//
+	// The modified pages are compressed only on the path through the shim,
+	// which hands them to the process that compresses them; cube-runtime has
+	// no way to. The clone prepared as the base is then written as a raw
+	// incremental snapshot.
+	if snapshotTypeForCmd == snapshotTypeCompressedDirty && !useCoordinatedSnapshotPath(shimCapability, mode) {
+		stepLog.Warnf("memory artifact: this snapshot does not go through the shim, so dirty pages are written raw into the base clone")
+		snapshotTypeForCmd = snapshotTypeIncremental
+	}
 	stepLog = stepLog.WithFields(CubeLog.Fields{"snapshotType": snapshotTypeForCmd, "snapshotMode": mode})
 	ct.setSnapshotType(snapshotTypeForCmd)
 	ct.endPhase()
@@ -338,8 +348,8 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 				}
 			}
 			captureStarted = true
-			captureErr := s.captureSnapshotWithShim(
-				captureCtx, cb, rsp.TemplateID, layout.MetaWork,
+			captureErr := s.captureSnapshotWithShimForBackend(
+				captureCtx, cb, backend, rsp.TemplateID, layout.MetaWork,
 				payload.MemoryDevPath(), snapshotTypeForCmd, sourceRootfs.DevPath, mode,
 			)
 			if captureErr == nil {
@@ -408,7 +418,9 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		// The declaration was wrong for this shim: it rejected the action before
 		// freezing the VM, so the transaction can be redone on the legacy path,
 		// which keeps this entry point's rootfs-then-memory order. Retries happen once.
-		if shouldRetryWithLegacy(snapshotErr, rootfsErr, mode, shimCapability) {
+		// Not for a snapshot whose modified pages are compressed: the legacy path
+		// has no way to compress them.
+		if shouldRetryWithLegacy(snapshotErr, rootfsErr, mode, shimCapability) && snapshotTypeForCmd != snapshotTypeCompressedDirty {
 			logShimDegradedToLegacy(stepLog, shimCapability)
 			capture = snapshotmode.CaptureLive
 			snapshotErr, rootfsErr = runLegacy()
@@ -459,6 +471,17 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 	rsp.RootfsCapture = capture.String()
 	publishPhaseCtx := ct.startPublish(ctx)
 	markPublishIncomplete := ct.markPublishIncomplete
+	// Wait for the stream of modified pages (inside layout.MetaWork) to be
+	// put in place BEFORE deactivating objects and publishing the package
+	// (layout.publish renames the staged directory), so that PutAway never
+	// races with that rename. Only on XFS is it then left to the kernel to
+	// write back (storage.SnapshotLeftToWriteback).
+	if syncErr := waitSnapshotSynced(rsp.TemplateID); syncErr != nil {
+		cleanupArtifacts()
+		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
+		rsp.Ret.RetMsg = fmt.Sprintf("failed to put the compressed memory of the snapshot in place: %v", syncErr)
+		return rsp, nil
+	}
 	// Finalize snapshot volumes before returning. Cubestor keeps the captured
 	// memory device attached for warm local snapshot starts, and only pushes
 	// dirty block-device pages down to cubestord via flush --light; the
@@ -518,6 +541,15 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 	// guest after every snapshot; legacy templates without the annotation keep
 	// the previous best-effort behavior of returning an empty version.
 	rsp.EnvdVersion = envdVersionFromCubeBox(cb)
+	// A snapshot whose modified pages were compressed as it was taken records
+	// that: restore maps the base volume and overlays memory_stream. One whose
+	// memory was written whole is raw, as snapshots always were.
+	memoryEncoding := storage.MemoryEncodingRaw
+	memoryStream := ""
+	if snapshotTypeForCmd == snapshotTypeCompressedDirty {
+		memoryEncoding = storage.MemoryEncodingCubeIAADirty
+		memoryStream = storage.DirtyMemoryStreamFile
+	}
 	catalogErr := storage.WriteSnapshotCatalogFor(backend, &storage.SnapshotCatalogEntry{
 		SnapshotID:        rsp.TemplateID,
 		InstanceType:      "cubebox",
@@ -528,6 +560,8 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		RootfsKind:        rootfsObject.Kind,
 		MemoryVol:         payload.MemoryVol(),
 		MemoryKind:        payload.MemoryKind(),
+		MemoryEncoding:    memoryEncoding,
+		MemoryStream:      memoryStream,
 		RootfsSizeBytes:   rootfsObject.SizeBytes,
 		ComponentVersions: cloneStringMap(cb.ComponentVersions),
 		Kind:              storage.CatalogKindRuntimeSnapshot,

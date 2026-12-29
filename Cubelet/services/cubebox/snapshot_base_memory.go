@@ -16,6 +16,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 )
 
 // Test hooks so prepareCommitMemoryArtifact's ladder can be driven without cubecow.
@@ -62,7 +63,11 @@ func resolveBaseSnapshotID(cb *cubeboxstore.CubeBox) string {
 // soft-dirty path live we prefer "produce a slightly larger but correct
 // snapshot" over "fail the user-facing commit when the lineage breaks".
 func resolveBaseMemoryObject(ctx context.Context, cb *cubeboxstore.CubeBox, backend string) (*storage.CowSnapshotObject, error) {
-	return resolveMemoryObjectFromSnapshotID(ctx, backend, resolveBaseSnapshotID(cb))
+	// Soft-dirty assumes the cloned file already holds every page modified up
+	// to the previous commit. A MemoryEncodingCubeIAADirty snapshot only keeps
+	// the raw base in MemoryVol (its dirty pages live in memory.stream), so it
+	// cannot serve as a soft-dirty base; Tier 2 (pagemap_anon) handles it.
+	return resolveMemoryObjectFromSnapshotIDFor(ctx, backend, resolveBaseSnapshotID(cb), false)
 }
 
 // resolveRestoreBaseSnapshotID returns the snapshot whose memory image the
@@ -162,6 +167,10 @@ func stampLaunchMemoryAncestorOnce(cb *cubeboxstore.CubeBox, id string) {
 }
 
 func resolveMemoryObjectFromSnapshotID(ctx context.Context, backend, snapshotID string) (*storage.CowSnapshotObject, error) {
+	return resolveMemoryObjectFromSnapshotIDFor(ctx, backend, snapshotID, true)
+}
+
+func resolveMemoryObjectFromSnapshotIDFor(ctx context.Context, backend, snapshotID string, allowDirtyBase bool) (*storage.CowSnapshotObject, error) {
 	if snapshotID == "" {
 		return nil, fmt.Errorf("%w: sandbox is not bound to any snapshot or template", ErrNoBaseMemoryForIncremental)
 	}
@@ -172,6 +181,16 @@ func resolveMemoryObjectFromSnapshotID(ctx context.Context, backend, snapshotID 
 	memoryVol := strings.TrimSpace(entry.MemoryVol)
 	if memoryVol == "" {
 		return nil, fmt.Errorf("%w: catalog entry for %s has no memory_vol", ErrNoBaseMemoryForIncremental, snapshotID)
+	}
+	// An encoded image is not guest RAM. A MemoryEncodingCubeIAADirty entry
+	// still stores the raw base image in MemoryVol (the modified pages live in
+	// memory.stream), so pagemap_anon callers (allowDirtyBase=true) can reuse
+	// it as their base; soft-dirty (allowDirtyBase=false) cannot.
+	if storage.MemoryImageEncoded(entry) {
+		if !(allowDirtyBase && strings.TrimSpace(entry.MemoryEncoding) == storage.MemoryEncodingCubeIAADirty) {
+			return nil, fmt.Errorf("%w: memory of %s is %s-encoded and cannot be an overlay base",
+				ErrNoBaseMemoryForIncremental, snapshotID, entry.MemoryEncoding)
+		}
 	}
 	memoryKind := strings.TrimSpace(entry.MemoryKind)
 	if memoryKind == "" {
@@ -216,35 +235,47 @@ func snapshotBaseFallbackError(err error) bool {
 	return snapshotBaseDisappeared(err) || errors.Is(err, storage.ErrMemorySnapshotTooSmall)
 }
 
+// tryClonePauseCatalogBase clones the memory image of snapshotID as the memory
+// artifact of a pause package and returns it with the snapshot type to take:
+// snapshotTypeCompressedDirty when dirtyMode is on (the modified pages are then
+// compressed over the clone, which stays untouched) and snapshotTypeIncremental
+// otherwise. A base that cannot be used yields (nil, "", nil) and the caller
+// falls back to a sparse-full snapshot.
 func tryClonePauseCatalogBase(
 	ctx context.Context,
 	stepLog *log.CubeWrapperLogEntry,
 	backend, label, snapshotID, templateID string,
 	memorySizeBytes uint64,
-) (*storage.CowSnapshotObject, error) {
+	dirtyMode bool,
+) (*storage.CowSnapshotObject, string, error) {
 	base, err := resolveMemoryObjectFromSnapshotID(ctx, backend, snapshotID)
 	if err != nil {
 		if errors.Is(err, ErrNoBaseMemoryForIncremental) {
 			stepLog.Warnf("pause memory artifact: %s %s unavailable (%v); falling back to sparse-full snapshot", label, snapshotID, err)
-			return nil, nil
+			return nil, "", nil
 		}
-		return nil, err
+		return nil, "", err
 	}
 	if !canUseIncrementalMemoryBase(base, memorySizeBytes) {
 		stepLog.Warnf("pause memory artifact: %s %s size %d < %d; falling back to sparse-full snapshot", label, snapshotID, base.SizeBytes, memorySizeBytes)
-		return nil, nil
+		return nil, "", nil
 	}
 	memoryObject, cloneErr := commitMemoryFromBaseFor(ctx, backend, base, templateID, memorySizeBytes)
 	if cloneErr != nil {
 		if snapshotBaseFallbackError(cloneErr) {
 			stepLog.Warnf("pause memory artifact: %s %s unusable (%v); falling back to sparse-full snapshot", label, snapshotID, cloneErr)
-			return nil, nil
+			return nil, "", nil
 		}
-		return nil, cloneErr
+		return nil, "", cloneErr
+	}
+	if dirtyMode {
+		stepLog.Infof("pause memory artifact: cloned %s %s (%s/%s) -> %s as dirty base, snapshot type=%s",
+			label, snapshotID, base.Name, base.Kind, memoryObject.Name, snapshotTypeCompressedDirty)
+		return memoryObject, snapshotTypeCompressedDirty, nil
 	}
 	stepLog.Infof("pause memory artifact: cloned %s %s (%s/%s) -> %s, snapshot type=%s",
 		label, snapshotID, base.Name, base.Kind, memoryObject.Name, snapshotTypeIncremental)
-	return memoryObject, nil
+	return memoryObject, snapshotTypeIncremental, nil
 }
 
 // preparePauseMemoryArtifact builds the dest the VMM writes an incremental
@@ -271,6 +302,10 @@ func preparePauseMemoryArtifact(
 	backend string,
 ) (*storage.CowSnapshotObject, string, error) {
 	ctx = storage.WithCubestorVolumeType(ctx, storage.CubestorVolumeTypeCheckpoint)
+	// The modified pages can only be compressed over a reflink clone of a base
+	// image, so a backend that does not share extents pauses as it would with
+	// the setting off.
+	dirtyMode := storage.DirtySnapshotsOn() && cow.IsReflinkBackend(backend)
 	stampLaunchMemoryAncestorOnce(cb, resolveLaunchAncestorSnapshotID(cb))
 	sandboxID := ""
 	if cb != nil {
@@ -301,6 +336,11 @@ func preparePauseMemoryArtifact(
 		default:
 			memoryObject, cloneErr := commitMemoryFromBaseFor(ctx, backend, live, templateID, memorySizeBytes)
 			if cloneErr == nil {
+				if dirtyMode {
+					stepLog.Infof("pause memory artifact: cloned own volume %s/%s -> %s as dirty base, snapshot type=%s",
+						live.Name, live.Kind, memoryObject.Name, snapshotTypeCompressedDirty)
+					return memoryObject, snapshotTypeCompressedDirty, nil
+				}
 				stepLog.Infof("pause memory artifact: cloned own volume %s/%s -> %s, snapshot type=%s",
 					live.Name, live.Kind, memoryObject.Name, snapshotTypeIncremental)
 				return memoryObject, snapshotTypeIncremental, nil
@@ -310,23 +350,23 @@ func preparePauseMemoryArtifact(
 	}
 
 	if launchAncestorIsLastRestore(restoreID, ancestorID) {
-		memoryObject, err := tryClonePauseCatalogBase(ctx, stepLog, backend, "launch ancestor", ancestorID, templateID, memorySizeBytes)
+		memoryObject, snapshotType, err := tryClonePauseCatalogBase(ctx, stepLog, backend, "launch ancestor", ancestorID, templateID, memorySizeBytes, dirtyMode)
 		if err != nil {
 			return nil, "", err
 		}
 		if memoryObject != nil {
-			return memoryObject, snapshotTypeIncremental, nil
+			return memoryObject, snapshotType, nil
 		}
 	} else {
 		stepLog.Warnf("pause memory artifact: launch ancestor %s is not last restore %s; skipping ancestor incremental",
 			ancestorID, restoreID)
 		if restoreID != "" {
-			memoryObject, err := tryClonePauseCatalogBase(ctx, stepLog, backend, "last restore", restoreID, templateID, memorySizeBytes)
+			memoryObject, snapshotType, err := tryClonePauseCatalogBase(ctx, stepLog, backend, "last restore", restoreID, templateID, memorySizeBytes, dirtyMode)
 			if err != nil {
 				return nil, "", err
 			}
 			if memoryObject != nil {
-				return memoryObject, snapshotTypeIncremental, nil
+				return memoryObject, snapshotType, nil
 			}
 		}
 	}
@@ -406,6 +446,48 @@ func prepareCommitMemoryArtifact(
 	memorySizeBytes uint64,
 	backend string,
 ) (*storage.CowSnapshotObject, string, error) {
+	if storage.DirtySnapshotsOn() && cow.IsReflinkBackend(backend) {
+		// Dirty-page compression (Sabre, OSDI 2024) pairs pagemap_anon with a
+		// reflink clone of the VM's last-restore base image: the clone stays
+		// untouched and only the anonymous pages are compressed into
+		// memory.stream. Without a base to clone the snapshot goes through the
+		// tiers below, as with the setting off. A base is unusable by the same
+		// rules as there: smaller than the VM's memory, or gone while cloning.
+		restoreBase, restoreErr := resolveRestoreBaseMemoryObjectFn(ctx, cb, backend)
+		if restoreErr == nil {
+			if !canUseIncrementalMemoryBase(restoreBase, memorySizeBytes) {
+				restoreErr = fmt.Errorf("%w: restore base size %d < %d", ErrNoBaseMemoryForIncremental, restoreBase.SizeBytes, memorySizeBytes)
+			} else {
+				memoryObject, err := commitMemoryFromBaseFor(ctx, backend, restoreBase, templateID, memorySizeBytes)
+				if err == nil {
+					stepLog.Infof("memory artifact: reflink-cloned last-restore base %s/%s -> %s as dirty base, snapshot type=%s",
+						restoreBase.Name, restoreBase.Kind, memoryObject.Name, snapshotTypeCompressedDirty)
+					return memoryObject, snapshotTypeCompressedDirty, nil
+				}
+				if !snapshotBaseFallbackError(err) {
+					return nil, "", err
+				}
+				restoreErr = fmt.Errorf("%w: restore base unusable before clone: %v", ErrNoBaseMemoryForIncremental, err)
+			}
+		}
+		if !errors.Is(restoreErr, ErrNoBaseMemoryForIncremental) {
+			return nil, "", restoreErr
+		}
+		if live, liveErr := importedSandboxMemoryForCommit(ctx, cb, backend); liveErr != nil {
+			stepLog.Warnf("memory artifact: own volume lookup failed (%v); the snapshot is not compressed", liveErr)
+		} else if live != nil && canUseIncrementalMemoryBase(live, memorySizeBytes) {
+			memoryObject, err := commitMemoryFromBaseFor(ctx, backend, live, templateID, memorySizeBytes)
+			if err == nil {
+				stepLog.Infof("memory artifact: reflink-cloned own volume %s/%s -> %s as dirty base, snapshot type=%s",
+					live.Name, live.Kind, memoryObject.Name, snapshotTypeCompressedDirty)
+				return memoryObject, snapshotTypeCompressedDirty, nil
+			}
+			stepLog.Warnf("memory artifact: own volume %s clone failed (%v); the snapshot is not compressed",
+				live.Name, err)
+		}
+		stepLog.Warnf("memory artifact: last-restore base unavailable (%v); the snapshot is not compressed", restoreErr)
+	}
+
 	// ─── Tier 1: soft-dirty over previous-snapshot base ───────────────
 	baseMemoryObject, baseErr := resolveBaseMemoryObjectFn(ctx, cb, backend)
 	if baseErr == nil {

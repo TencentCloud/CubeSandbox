@@ -33,6 +33,11 @@ pub const ANNO_VM_AGENT: &str = "cube.vm.agent.path";
 pub const ANNO_VM_OS_IMAGE: &str = "cube.vm.os-image.path";
 pub const ANNO_SNAPSHOT_BASE: &str = "cube.vm.snapshot.base.path";
 pub const ANNO_SNAPSHOT_MEMORY_VOL_URL: &str = "cube.vm.snapshot.memory_vol_url";
+/// Unix socket of the process that decodes the compressed stream of the pages
+/// the VM modified and writes them over the base memory image of a restored
+/// VM before the VM starts. Set with the memory volume when the snapshot is
+/// such a base image and stream.
+pub const ANNO_SNAPSHOT_MEMORY_PREFETCH_SOCK: &str = "cube.vm.snapshot.memory_prefetch_sock";
 pub const ANNO_APP_SNAPSHOT_CREATE: &str = "cube.appsnapshot.create";
 pub const ANNO_APP_SNAPSHOT_RESTORE: &str = "cube.appsnapshot.restore";
 /// Present on CoW pause/resume recreates. Guest virtiofs mounts are already
@@ -63,6 +68,7 @@ pub struct Config {
     pub os_image_path: String,
     pub snapshot_base: String,
     pub snapshot_memory_vol_url: Option<String>,
+    pub snapshot_memory_prefetch_sock: Option<String>,
     pub fs: Option<Fs>,
     pub virtiofs: Vec<VirtioFs>,
     pub vips: String,
@@ -93,6 +99,7 @@ impl Default for Config {
             os_image_path: IMAGE_PATH.to_string(),
             snapshot_base: String::new(),
             snapshot_memory_vol_url: None,
+            snapshot_memory_prefetch_sock: None,
             fs: None,
             virtiofs: Vec::new(),
             vips: String::new(),
@@ -173,6 +180,10 @@ impl Config {
         );
         let snapshot_memory_vol_url = anno
             .get(ANNO_SNAPSHOT_MEMORY_VOL_URL)
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty());
+        let snapshot_memory_prefetch_sock = anno
+            .get(ANNO_SNAPSHOT_MEMORY_PREFETCH_SOCK)
             .map(|x| x.trim().to_string())
             .filter(|x| !x.is_empty());
 
@@ -271,6 +282,7 @@ impl Config {
             os_image_path,
             snapshot_base,
             snapshot_memory_vol_url,
+            snapshot_memory_prefetch_sock,
             fs,
             virtiofs,
             vips: cube_vips,

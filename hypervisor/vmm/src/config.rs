@@ -2126,6 +2126,13 @@ pub struct RestoreConfig {
     /// source_url/<SNAPSHOT_FILENAME>.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_vol_url: Option<String>,
+    /// Have the pages the VM modified, as a `compressed-dirty` snapshot keeps
+    /// them, written over the base memory image before the VM starts: the
+    /// image is mapped as usual from `memory_vol_url`, and the process that
+    /// waits on this Unix socket decodes those pages into the mapping. The VM
+    /// then starts with every page in place. `prefault` has no effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_prefetch_sock: Option<String>,
     /// Optional ivshmem shared memory device configuration.
     /// When present, the VM will have an ivshmem device for host-guest communication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2138,13 +2145,15 @@ impl RestoreConfig {
         \n`source_url` should be a valid URL (e.g file:///foo/bar or tcp://192.168.1.10/foo) \
         \n`prefault` brings memory pages in when enabled (disabled by default) \
         \n`memory_vol_url` optional existing memory blob path (for example /dev/vdb or file:///dev/vdb) \
-        \nfor reading memory range data from a separate volume";
+        \nfor reading memory range data from a separate volume \
+        \n`memory_prefetch_sock` optional Unix socket of the process that writes the pages modified by the VM into the memory before the VM starts";
     pub fn parse(restore: &str) -> Result<Self> {
         let mut parser = OptionParser::new();
         parser
             .add("source_url")
             .add("prefault")
-            .add("memory_vol_url");
+            .add("memory_vol_url")
+            .add("memory_prefetch_sock");
         parser.parse(restore).map_err(Error::ParseRestore)?;
 
         let source_url = parser
@@ -2163,6 +2172,7 @@ impl RestoreConfig {
             .0;
 
         let memory_vol_url = parser.get("memory_vol_url");
+        let memory_prefetch_sock = parser.get("memory_prefetch_sock");
 
         Ok(RestoreConfig {
             source_url,
@@ -2174,6 +2184,7 @@ impl RestoreConfig {
             pmem: None,
             dirty_log,
             memory_vol_url,
+            memory_prefetch_sock,
             ivshmem: None,
         })
     }

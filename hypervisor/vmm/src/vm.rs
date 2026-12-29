@@ -911,6 +911,7 @@ impl Vm {
         sandbox_id: String,
         vcpu_started: Arc<AtomicBool>,
         memory_vol_url: Option<&str>,
+        filled_before_start: Option<&str>,
         guest_reset_shutdown: bool,
     ) -> Result<Self> {
         let timestamp = Instant::now();
@@ -936,6 +937,7 @@ impl Vm {
                 prefault,
                 phys_bits,
                 memory_vol_url,
+                filled_before_start,
             )
             .map_err(Error::MemoryManager)?
         } else {

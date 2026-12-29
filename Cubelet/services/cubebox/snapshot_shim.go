@@ -20,6 +20,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/capability"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
 )
 
@@ -137,6 +138,40 @@ func (s *service) captureSnapshotWithShim(
 	snapshotID, path, memoryDevPath, snapshotType, rootfsHostPath string,
 	mode snapshotmode.Mode,
 ) error {
+	return s.captureSnapshotWithShimForBackend(ctx, cb, "", snapshotID, path, memoryDevPath, snapshotType, rootfsHostPath, mode)
+}
+
+func (s *service) captureSnapshotWithShimForBackend(
+	ctx context.Context,
+	cb *cubeboxstore.CubeBox,
+	backend, snapshotID, path, memoryDevPath, snapshotType, rootfsHostPath string,
+	mode snapshotmode.Mode,
+) error {
+	// A snapshot whose modified pages are compressed (storage/memory_snapshot.go):
+	// while the VM is stopped the hypervisor names the pages the guest modified
+	// to a process beside Cubelet on a socket, which compresses them into the
+	// stream of the snapshot. The hypervisor writes no memory page into the
+	// reflink clone that is the memory volume of the snapshot.
+	var snapper *storage.MemorySnapper
+	if snapshotType == snapshotTypeCompressedDirty {
+		if cb == nil {
+			return fmt.Errorf("a snapshot with its modified pages compressed needs the sandbox it is taken of")
+		}
+		streamTarget := filepath.Join(path, storage.DirtyMemoryStreamFile)
+		started, snapErr := storage.StartDirtySnapshotSnapper(ctx, cb.ID, streamTarget)
+		if snapErr != nil {
+			return fmt.Errorf("start compressing the memory of the snapshot: %w", snapErr)
+		}
+		snapper = started
+		// On XFS the stream is left to the kernel to write back, as the pages
+		// of a raw snapshot are; elsewhere the snapshot waits for the disk.
+		snapper.LeaveToWriteback(backend)
+		// Does nothing once the hypervisor has been served and the stream is whole.
+		defer snapper.Abort()
+		// Where another snapshot names its memory volume, this one names the
+		// socket: the hypervisor maps no file then and leaves the clone untouched.
+		memoryDevPath = snapper.URL
+	}
 	config, err := buildFrozenSnapshotConfig(snapshotID, path, memoryDevPath, snapshotType, rootfsHostPath, mode)
 	if err != nil {
 		return err
@@ -145,6 +180,20 @@ func (s *service) captureSnapshotWithShim(
 		shimUpdateActionAnnotation: shimSnapshotCaptureAction,
 		shimSnapshotCaptureConfig:  string(config),
 	})
+	if snapper != nil && err == nil {
+		// The hypervisor waited for the snapper, so the stream is whole by now,
+		// or it is not a stream to restore from.
+		if _, snapErr := snapper.Finish(); snapErr != nil {
+			return fmt.Errorf("memory of the snapshot was not compressed: %w", snapErr)
+		}
+		// The stream is put in place, beside the catalog of the snapshot, now.
+		// The VM is still frozen for its rootfs only; waitSnapshotSynced is
+		// called before the snapshot is recorded. Only on XFS is it then left
+		// to the kernel to write back, as for a snapshot that is not compressed.
+		synced := make(chan error, 1)
+		snapshotSyncs.Store(snapshotID, synced)
+		go func() { synced <- snapper.PutAway() }()
+	}
 	if mode.IsFsOnly() {
 		// The artifact, not the reply, proves which capture path ran.
 		captured, inspectErr := capturedGuestMemory(path)
@@ -161,6 +210,27 @@ func (s *service) captureSnapshotWithShim(
 		return err
 	}
 	return err
+}
+
+// snapshotSyncs holds, by snapshot id, the end of the sync of the stream of
+// modified pages of a snapshot that was stored compressed.
+var snapshotSyncs sync.Map
+
+// waitSnapshotSynced waits until the image of snapshotID is put in place,
+// and on the disk on every backend but XFS. It is for a snapshot stored
+// compressed, and is nothing for any other.
+func waitSnapshotSynced(snapshotID string) error {
+	v, ok := snapshotSyncs.LoadAndDelete(snapshotID)
+	if !ok {
+		return nil
+	}
+	return <-v.(chan error)
+}
+
+// forgetSnapshotSync gives up on a snapshot that failed after its image was
+// written: nobody will wait for its sync.
+func forgetSnapshotSync(snapshotID string) {
+	snapshotSyncs.Delete(snapshotID)
 }
 
 func (s *service) resumeSnapshotWithShim(ctx context.Context, cb *cubeboxstore.CubeBox, snapshotID string) error {

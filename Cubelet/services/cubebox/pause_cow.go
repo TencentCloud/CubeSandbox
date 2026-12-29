@@ -616,7 +616,33 @@ func (s *service) updateWithPauseCow(
 	// destination on JuiceFS. The VMM coalesces FUSE writes into aligned
 	// windows, and the file sync drains them to JuiceFS staging before Update
 	// returns. Object-store upload remains asynchronous.
+	// A pause package whose modified pages are compressed
+	// (storage/memory_snapshot.go): while the VM is stopped the hypervisor
+	// names the pages the guest modified to a process beside Cubelet on a
+	// socket, which compresses them into the stream of the package. The
+	// hypervisor writes no memory page into the clone that is the memory
+	// volume of the package.
+	var snapper *storage.MemorySnapper
+	if snapshotType == snapshotTypeCompressedDirty {
+		streamTarget := filepath.Join(layout.MetaWork, storage.DirtyMemoryStreamFile)
+		started, snapErr := storage.StartDirtySnapshotSnapper(workCtx, sb.ID, streamTarget)
+		if snapErr != nil {
+			return failPause(errorcode.ErrorCode_Unknown,
+				fmt.Sprintf("failed to start compressing the dirty pause memory: %v", snapErr))
+		}
+		snapper = started
+		// On XFS the stream is left to the kernel to write back, as the pages
+		// of a raw pause are; elsewhere the pause waits for the disk.
+		snapper.LeaveToWriteback(backend)
+		// Does nothing once the hypervisor has been served and the stream is whole.
+		defer snapper.Abort()
+	}
 	memURL := snapshotMemoryVolURL(memoryObject.DevPath)
+	if snapper != nil {
+		// Where another pause names its memory volume, this one names the
+		// socket: the hypervisor maps no file then and leaves the clone untouched.
+		memURL = snapper.URL
+	}
 	pauseCfg := newPauseSnapshotConfig(
 		layout.MetaWork,
 		memURL,
@@ -657,6 +683,38 @@ func (s *service) updateWithPauseCow(
 		s.idle.Disarm(sb)
 	}
 	stageTimings.VMMPauseWriteSyncMS = durationMS(time.Since(vmmPauseStarted))
+	// The hypervisor waited for the snapper, so the stream is whole by now.
+	compressed, snapErr := snapper.Finish()
+	if snapErr != nil {
+		// The stream is damaged: this package must not be left behind.
+		return failPause(errorcode.ErrorCode_Unknown,
+			fmt.Sprintf("failed to compress the pause memory %s: %v", memoryObject.Name, snapErr))
+	}
+	// Encoding reads the finished image and writes a temporary file next to
+	// it while the rootfs is committed; neither step waits for the other.
+	// Nothing may map the image as guest RAM after this point unless the
+	// catalog says it is raw. The pages the guest modified were compressed as
+	// they were taken; the clone they would have been written into is not
+	// encoded.
+	var memoryEncode *pauseMemoryEncode
+	if snapper == nil {
+		memoryEncode = startPauseMemoryEncode(workCtx, backend, memoryObject.DevPath)
+	} else {
+		stepLog.Infof("pause memory %s dirty pages compressed where they lie with %s: %d of %d dirty bytes (image %d bytes) in %.2f s",
+			memoryObject.Name, storage.MemoryEncodingCubeIAADirty, compressed.Stored, compressed.DirtyRaw, compressed.Raw,
+			compressed.Seconds)
+	}
+	defer memoryEncode.abort()
+	// The stream has been whole since the hypervisor was served. It is put
+	// in place beside the catalog of the package now, beside the rootfs
+	// commit, and is there before the package is recorded. Only on XFS is it
+	// then left to the kernel to write back (storage.SnapshotLeftToWriteback).
+	memorySynced := make(chan error, 1)
+	if snapper == nil {
+		memorySynced <- nil
+	} else {
+		go func() { memorySynced <- snapper.PutAway() }()
+	}
 	// Disk after memory freeze: live rootfs volume is still present until
 	// keep_tombstone Destroy. If this fails the MicroVM is already gone —
 	// Pause fails and the sandbox is not Resume-able (delete only).
@@ -716,6 +774,25 @@ func (s *service) updateWithPauseCow(
 	if specErr != nil {
 		return failPause(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to write pause sandbox_spec: %v", specErr))
 	}
+	syncErr := <-memorySynced
+	if syncErr != nil {
+		return failPause(errorcode.ErrorCode_Unknown,
+			fmt.Sprintf("failed to put the compressed pause memory %s in place: %v", memoryObject.Name, syncErr))
+	}
+	memoryEncoding, err := memoryEncode.finish(stepLog, memoryObject.DevPath)
+	if err != nil {
+		// The image is damaged: this package must not be left behind.
+		return failPause(errorcode.ErrorCode_Unknown,
+			fmt.Sprintf("failed to encode pause memory %s: %v", memoryObject.Name, err))
+	}
+	memoryStream := ""
+	if snapper != nil {
+		// The modified pages were compressed as they were taken, not the
+		// image encoded afterwards.
+		memoryEncoding = storage.MemoryEncodingCubeIAADirty
+		memoryStream = storage.DirtyMemoryStreamFile
+	}
+
 	packageFinalizeStarted := time.Now()
 	// Do not write memory.dev — restore uses catalog vol name + ResolveDevPath.
 	memoryToDeactivate := memoryObject
@@ -733,9 +810,13 @@ func (s *service) updateWithPauseCow(
 		return failPause(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to expose shim spec dir: %v", err))
 	}
 
-	if err := storage.WriteSnapshotCatalogFor(backend, buildPauseSnapshotCatalogEntry(
-		sb, backend, snapID, specDir, layout, rootfsObject, memoryObject,
-	)); err != nil {
+	catalogEntry := buildPauseSnapshotCatalogEntry(sb, backend, snapID, specDir, layout, rootfsObject, memoryObject)
+	// How the memory of the package is stored (storage/memory_snapshot.go):
+	// raw, as it always was, unless the image was encoded or the pages the
+	// guest modified were compressed as they were taken.
+	catalogEntry.MemoryEncoding = memoryEncoding
+	catalogEntry.MemoryStream = memoryStream
+	if err := storage.WriteSnapshotCatalogFor(backend, catalogEntry); err != nil {
 		// catalog.json is required for Resume / List / cross-node; do not mark
 		// PAUSED without it (sandbox_spec already fails hard above).
 		_ = os.RemoveAll(snapshotPath) // NOCC:Path Traversal()

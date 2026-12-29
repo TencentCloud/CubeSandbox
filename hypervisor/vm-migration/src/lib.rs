@@ -129,6 +129,11 @@ pub enum SnapshotType {
     /// `Incremental` (pagemap_anon) path.
     #[serde(rename = "soft-dirty")]
     SoftDirty,
+    /// Compressed dirty-page snapshot - only the anonymous (guest-modified)
+    /// pages classified by `pagemap_anon` are compressed where they lie by the
+    /// process waiting on `memory_vol_url`; the base memory image is untouched.
+    #[serde(rename = "compressed-dirty")]
+    CompressedDirty,
 }
 
 impl std::fmt::Display for SnapshotType {
@@ -138,6 +143,7 @@ impl std::fmt::Display for SnapshotType {
             SnapshotType::SparseFull => write!(f, "sparse-full"),
             SnapshotType::Incremental => write!(f, "incremental"),
             SnapshotType::SoftDirty => write!(f, "soft-dirty"),
+            SnapshotType::CompressedDirty => write!(f, "compressed-dirty"),
         }
     }
 }
@@ -151,8 +157,9 @@ impl std::str::FromStr for SnapshotType {
             "sparse-full" => Ok(SnapshotType::SparseFull),
             "incremental" => Ok(SnapshotType::Incremental),
             "soft-dirty" => Ok(SnapshotType::SoftDirty),
+            "compressed-dirty" => Ok(SnapshotType::CompressedDirty),
             _ => Err(format!(
-                "Invalid snapshot type: '{}'. Valid values are 'full', 'sparse-full', 'incremental' or 'soft-dirty'",
+                "Invalid snapshot type: '{}'. Valid values are 'full', 'sparse-full', 'incremental', 'soft-dirty' or 'compressed-dirty'",
                 s
             )),
         }
@@ -179,6 +186,11 @@ pub struct SnapshotConfig {
     /// separate volume.
     /// Accepts either an absolute path like `/dev/vdb` or a `file:///dev/vdb`
     /// URL. Other JSON data (config, state) is still saved to destination_url.
+    /// For a snapshot of type `compressed-dirty` it is `compress://` followed by
+    /// the path of the Unix socket where the process that compresses the guest
+    /// memory waits. That process reads the memory of the VMM through
+    /// `/proc/<pid>/mem`, so it has to run as the same user or with
+    /// CAP_SYS_PTRACE.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_vol_url: Option<String>,
     /// When false the snapshot is config-only: the VM configuration is

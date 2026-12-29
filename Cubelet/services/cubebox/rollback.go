@@ -50,6 +50,11 @@ type rollbackRestoreConfig struct {
 	MemoryVolURL string               `json:"memory_vol_url,omitempty"`
 	Disks        []rollbackDiskConfig `json:"disks,omitempty"`
 	Pmem         []rollbackPmemConfig `json:"pmem,omitempty"`
+	// MemoryPrefetchSock is set when the memory of the snapshot is a base
+	// image with a stream of modified pages: the Unix socket of the process
+	// that writes the decoded pages over the mapped base image in MemoryVolURL
+	// before the VM starts.
+	MemoryPrefetchSock string `json:"memory_prefetch_sock,omitempty"`
 }
 
 type rollbackDiskConfig struct {
@@ -145,6 +150,11 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 		rsp.Ret.RetMsg = err.Error()
 		return rsp, nil
 	}
+	// The memory of a snapshot whose modified pages are compressed
+	// (storage/memory_snapshot.go) is mapped as a raw base with the decoded
+	// pages written over it before the VM starts. A raw one is mapped as it
+	// is, as it always was.
+	memoryEncoding, memoryStream := rollbackMemoryEncoding(prepareCtx, backend, req.GetSnapshotID())
 
 	currentRootfs, err := storage.GetSandboxRootfsFor(prepareCtx, backend, req.GetSandboxID(), rootVolumeName)
 	if err != nil {
@@ -194,12 +204,16 @@ func (s *service) RollbackSandbox(ctx context.Context, req *cubebox.RollbackSand
 		}
 	}()
 
-	restoreConfig, err := s.buildRollbackRestoreConfig(prepareCtx, req.GetSandboxID(), metaDir, currentRootfs, newRootfs, refs.Memory)
+	restoreConfig, prefetcher, err := s.buildRollbackRestoreConfig(prepareCtx, cb, metaDir, currentRootfs,
+		newRootfs, refs.Memory, memoryEncoding, memoryStream)
 	if err != nil {
 		rsp.Ret.RetCode = errorcode.ErrorCode_Unknown
 		rsp.Ret.RetMsg = fmt.Sprintf("failed to build restore config: %v", err)
 		return rsp, nil
 	}
+	// One that served the VM it was started for has left by itself; one whose
+	// rollback did not reach the hypervisor is ended here.
+	defer prefetcher.Stop()
 
 	restoreCtx := rt.startRestore(ctx, backend)
 
@@ -466,6 +480,15 @@ func resolveRollbackTargets(ctx context.Context, backend string, req *cubebox.Ro
 	if err != nil {
 		return "", "", "", "", fmt.Errorf("rollback: local snapshot catalog lookup for %s failed: %w", req.GetSnapshotID(), err)
 	}
+	// A runtime snapshot whose memory is raw is mapped as it is. One whose
+	// modified pages are compressed is restored by writing them over the mapped
+	// base image before the VM starts, where the node can
+	// (storage/memory_snapshot.go); refuse one it cannot, instead of mapping
+	// encoded bytes as guest RAM.
+	if storage.MemoryImageEncoded(entry) && !storage.PrefetchMemoryImage(entry.MemoryEncoding) {
+		return "", "", "", "", fmt.Errorf("rollback: memory of snapshot %s is %s-encoded and cannot be restored in place",
+			req.GetSnapshotID(), entry.MemoryEncoding)
+	}
 	return entry.RootfsVol, entry.MemoryVol, entry.MemoryKind, entry.MetaDir, nil
 }
 
@@ -486,28 +509,62 @@ func bumpRollbackNetworkGeneration(sandboxIP string) error {
 	return cubevs.BumpMvmVersion(ifindex)
 }
 
-func (s *service) buildRollbackRestoreConfig(ctx context.Context, sandboxID, metaDir string, currentRootfs, newRootfs, memory *storage.CowSnapshotObject) (string, error) {
+// rollbackMemoryEncoding returns how the memory of snapshotID is stored and
+// its dirty-page stream name (if any), as the catalog of the node says.
+func rollbackMemoryEncoding(ctx context.Context, backend, snapshotID string) (string, string) {
+	entry, err := storage.GetLocalSnapshotFor(ctx, backend, snapshotID)
+	if err != nil || entry == nil {
+		return storage.MemoryEncodingRaw, ""
+	}
+	return strings.TrimSpace(entry.MemoryEncoding), strings.TrimSpace(entry.MemoryStream)
+}
+
+func resolveRollbackMemoryStream(metaDir, memoryStream string) string {
+	stream := strings.TrimSpace(memoryStream)
+	if stream == "" {
+		return ""
+	}
+	if filepath.IsAbs(stream) {
+		return stream
+	}
+	if strings.TrimSpace(metaDir) == "" {
+		return stream
+	}
+	return filepath.Join(metaDir, stream)
+}
+
+// buildRollbackRestoreConfig renders the annotation the shim restores from. A
+// snapshot whose modified pages are compressed names the socket of the
+// prefetcher it returns, which writes the decoded pages over the mapped base
+// before the VM starts and which the caller ends when the rollback is over; a
+// raw one is mapped and no prefetcher is returned. cb is the sandbox being
+// rolled back: its spec is read and, if any, its prefetcher is started under
+// its id, never under the id of the snapshot.
+func (s *service) buildRollbackRestoreConfig(ctx context.Context, cb *cubeboxstore.CubeBox, metaDir string, currentRootfs, newRootfs, memory *storage.CowSnapshotObject, memoryEncoding, memoryStream string) (string, *storage.MemoryPrefetcher, error) {
+	if cb == nil || cb.ID == "" {
+		return "", nil, fmt.Errorf("the sandbox being rolled back is required")
+	}
 	if currentRootfs == nil || currentRootfs.DevPath == "" {
-		return "", fmt.Errorf("current rootfs dev path is required")
+		return "", nil, fmt.Errorf("current rootfs dev path is required")
 	}
 	if newRootfs == nil || newRootfs.DevPath == "" {
-		return "", fmt.Errorf("new rootfs dev path is required")
+		return "", nil, fmt.Errorf("new rootfs dev path is required")
 	}
 	if memory == nil || memory.DevPath == "" {
-		return "", fmt.Errorf("snapshot memory dev path is required")
+		return "", nil, fmt.Errorf("snapshot memory dev path is required")
 	}
 
-	spec, err := s.getCubeboxSnapshotSpec(ctx, sandboxID)
+	spec, err := s.getCubeboxSnapshotSpec(ctx, cb.ID)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	disks, err := rollbackDisksFromSnapshotSpec(spec, currentRootfs.MountName, currentRootfs.DevPath, newRootfs.DevPath)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	pmems, err := rollbackPmemsFromSnapshotSpec(spec)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	cfg := rollbackRestoreConfig{
 		SourceURL:    fileURL(snapshotStateDir(metaDir)),
@@ -515,11 +572,33 @@ func (s *service) buildRollbackRestoreConfig(ctx context.Context, sandboxID, met
 		Disks:        disks,
 		Pmem:         pmems,
 	}
+	var prefetcher *storage.MemoryPrefetcher
+	if strings.TrimSpace(memoryEncoding) == storage.MemoryEncodingCubeIAADirty {
+		if !storage.PrefetchMemoryImage(memoryEncoding) {
+			return "", nil, fmt.Errorf("rollback: memory of snapshot is %s-encoded and this node has no cubeiaa codec", memoryEncoding)
+		}
+		streamPath := resolveRollbackMemoryStream(metaDir, memoryStream)
+		if streamPath == "" || !storage.MemoryImageLooksEncoded(streamPath, storage.MemoryEncodingCubeIAADirty) {
+			return "", nil, fmt.Errorf("rollback: dirty memory stream %q is missing or not a cubeiaa stream", streamPath)
+		}
+		prefetcher, err = storage.StartDirtyRestorePrefetcher(ctx, cb.ID, streamPath)
+		if err != nil {
+			return "", nil, fmt.Errorf("start the dirty prefetcher of sandbox %s: %w", cb.ID, err)
+		}
+		// The VM maps the base image, and the prefetcher writes the decoded
+		// modified pages over that mapping before the VM starts.
+		cfg.MemoryPrefetchSock = prefetcher.Sock
+	} else if storage.MemoryImageLooksEncoded(memory.DevPath, storage.MemoryEncodingCubeIAA) {
+		// However the catalog describes it, these are not the bytes of guest RAM.
+		return "", nil, fmt.Errorf("memory of the snapshot in %s is compressed and cannot be restored by a rollback",
+			memory.DevPath)
+	}
 	body, err := json.Marshal(cfg)
 	if err != nil {
-		return "", err
+		prefetcher.Stop()
+		return "", nil, err
 	}
-	return string(body), nil
+	return string(body), prefetcher, nil
 }
 
 func rollbackPmemsFromSnapshotSpec(spec *CubeboxSnapshotSpec) ([]rollbackPmemConfig, error) {

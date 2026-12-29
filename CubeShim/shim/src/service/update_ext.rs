@@ -30,7 +30,8 @@ const ANNO_SNAPSHOT_ID: &str = "cube.shimapi.update.snapshot.id";
 ///   `disks`       — replacement disks carrying the derived rootfs generation
 ///
 /// Optional fields (override current host bindings after restore):
-///   `net`, `fs`, `vsock`, `pmem`, `prefault`, `dirty_log`, `memory_vol_url`
+///   `net`, `fs`, `vsock`, `pmem`, `prefault`, `dirty_log`, `memory_vol_url`,
+///   `memory_prefetch_sock`
 const ANNO_ROLLBACK_RESTORE_CONFIG: &str = "cube.shimapi.update.rollback.restore_config";
 
 /// (PauseToSnapshot) **Required.** JSON-encoded `PauseSnapshotConfig`.
@@ -81,6 +82,13 @@ struct RollbackRestoreConfig {
     /// from this path instead of source_url/<memory-ranges>.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_vol_url: Option<String>,
+
+    /// Set when `memory_vol_url` is the base image of a snapshot whose
+    /// modified pages are kept as a compressed stream: the Unix socket of the
+    /// process that decodes the stream and writes the pages over the base
+    /// image mapped in the VM before the VM starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_prefetch_sock: Option<String>,
 }
 
 impl From<RollbackRestoreConfig> for RestoreConfig {
@@ -95,6 +103,7 @@ impl From<RollbackRestoreConfig> for RestoreConfig {
             prefault: r.prefault,
             dirty_log: r.dirty_log,
             memory_vol_url: r.memory_vol_url,
+            memory_prefetch_sock: r.memory_prefetch_sock,
             ivshmem: None,
         }
     }
@@ -108,13 +117,16 @@ struct PauseSnapshotConfig {
     pub destination_url: String,
 
     /// Optional CubeCow / device URL for memory ranges. When set, matches the
-    /// CommitSandbox layout (`--memory-vol`).
+    /// CommitSandbox layout (`--memory-vol`). For a snapshot of type
+    /// `compressed-dirty` it is `compress://` and the path of the Unix socket
+    /// of the process that compresses the pages the VM modified where they
+    /// lie.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_vol_url: Option<String>,
 
     /// Same values as cube-runtime `--snapshot-type`: `full`, `sparse-full`,
-    /// `incremental`, `soft-dirty`. Missing / empty / unknown defaults to Full
-    /// so older Cubelets keep the historical full dump.
+    /// `incremental`, `soft-dirty`, `compressed-dirty`. Missing / empty / unknown
+    /// defaults to Full so older Cubelets keep the historical full dump.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_type: Option<String>,
 }
@@ -507,6 +519,10 @@ mod tests {
         assert_eq!(
             parse_pause_snapshot_type(Some("incremental")),
             SnapshotType::Incremental
+        );
+        assert_eq!(
+            parse_pause_snapshot_type(Some("compressed-dirty")),
+            SnapshotType::CompressedDirty
         );
         assert_eq!(parse_pause_snapshot_type(Some("weird")), SnapshotType::Full);
         assert_eq!(parse_pause_snapshot_type(Some("")), SnapshotType::Full);

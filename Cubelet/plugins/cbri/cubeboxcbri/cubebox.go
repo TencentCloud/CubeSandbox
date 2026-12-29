@@ -258,6 +258,9 @@ func (e *cubeboxInstancePlugin) CreateSandbox(ctx context.Context, flowOpts *wor
 		if memoryVolURL != "" {
 			annotations[constants.AnnotationVMSnapshotMemoryVolURL] = memoryVolURL
 			logEntry.WithField("memory_vol_url", memoryVolURL).Warnf("resolved snapshot restore memory volume")
+			if prefetchSock := snapshotRestoreMemoryPrefetchSockFromStorageInfo(flowOpts); prefetchSock != "" {
+				annotations[constants.AnnotationVMSnapshotMemoryPrefetchSock] = prefetchSock
+			}
 		} else {
 			// v4: physical refs live in cubelet's snapshot catalog keyed by
 			// logical id (runtime snapshot id / appsnapshot template id).
@@ -817,6 +820,21 @@ func snapshotRestoreMemoryVolURLFromStorageInfo(flowOpts *workflow.CreateContext
 		return ""
 	}
 	return strings.TrimSpace(info.RestoreMemoryVolURL)
+}
+
+// snapshotRestoreMemoryPrefetchSockFromStorageInfo is the socket the
+// hypervisor hands the memory to before the VM starts when the snapshot keeps
+// a stream of its modified pages, which are written over the mapped base
+// image; empty when the VM maps the image itself.
+func snapshotRestoreMemoryPrefetchSockFromStorageInfo(flowOpts *workflow.CreateContext) string {
+	if flowOpts == nil || flowOpts.StorageInfo == nil {
+		return ""
+	}
+	info, ok := flowOpts.StorageInfo.(*storage.StorageInfo)
+	if !ok || info == nil {
+		return ""
+	}
+	return strings.TrimSpace(info.RestoreMemoryPrefetchSock)
 }
 
 // snapshotMetadata is the part of the shim-written metadata.json this package

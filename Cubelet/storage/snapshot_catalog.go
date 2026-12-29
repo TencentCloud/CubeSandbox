@@ -52,6 +52,16 @@ type SnapshotCatalogEntry struct {
 	RootfsKind              string `json:"rootfs_kind"`
 	MemoryVol               string `json:"memory_vol"`
 	MemoryKind              string `json:"memory_kind"`
+	// MemoryEncoding is how the memory image is stored: empty for guest RAM
+	// as the hypervisor maps it, otherwise the name of the codec that has to
+	// decode it before anything maps, clones or overlays it (see
+	// MemoryEncodingCubeIAA, MemoryEncodingCubeIAADirty).
+	MemoryEncoding string `json:"memory_encoding,omitempty"`
+	// MemoryStream names the compressed stream of modified pages stored beside
+	// catalog.json (relative to MetaDir, or an absolute path) when
+	// MemoryEncoding is MemoryEncodingCubeIAADirty. MemoryVol then holds the
+	// raw base memory image cloned before capture.
+	MemoryStream string `json:"memory_stream,omitempty"`
 	// BuildRootfsVol/Kind track the temporary writable working layer created
 	// during template build (AppSnapshot path). They must be cleaned up at
 	// template delete time. Empty for runtime snapshots (CommitSandbox), which
@@ -74,6 +84,25 @@ type SnapshotCatalogEntry struct {
 	Backend string `json:"backend,omitempty"`
 	// No remote_uuids here: remote ids are published after the package is
 	// sealed and live in ext_info (ExtInfoRemoteUUIDs) instead.
+}
+
+// ResolveMemoryStreamPath returns the host path of the dirty-page compressed
+// stream for a MemoryEncodingCubeIAADirty entry, or "" when none is recorded.
+func (e *SnapshotCatalogEntry) ResolveMemoryStreamPath() string {
+	if e == nil {
+		return ""
+	}
+	stream := strings.TrimSpace(e.MemoryStream)
+	if stream == "" {
+		return ""
+	}
+	if filepath.IsAbs(stream) {
+		return stream
+	}
+	if strings.TrimSpace(e.MetaDir) == "" {
+		return stream
+	}
+	return filepath.Join(e.MetaDir, stream)
 }
 
 // ExtInfoRemoteUUIDs is the Update/Pause ext_info key carrying remote_uuids JSON.

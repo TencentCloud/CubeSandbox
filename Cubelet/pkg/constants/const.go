@@ -317,11 +317,16 @@ const (
 	AnnotationsCubeMsgKey         = "cube.msg.dev.path"
 	AnnotationsProduct            = "cube.product"
 
-	AnnotationVMSnapshotPath           = "cube.vm.snapshot.base.path"
-	AnnotationVMSnapshotMemoryVolURL   = "cube.vm.snapshot.memory_vol_url"
-	AnnotationPmemContainerPrefix      = "pmem-cntr"
-	AnnotationPmemLangPrefix           = "pmem-lang"
-	AnnotationPmemCubeBoxImageIDPrefix = "pmem-cubebox-image"
+	AnnotationVMSnapshotPath         = "cube.vm.snapshot.base.path"
+	AnnotationVMSnapshotMemoryVolURL = "cube.vm.snapshot.memory_vol_url"
+	// AnnotationVMSnapshotMemoryPrefetchSock is the Unix socket the hypervisor
+	// hands the memory to before the VM starts when the snapshot it is restored
+	// from keeps a stream of its modified pages: the process on it writes the
+	// decoded pages over the mapped base image.
+	AnnotationVMSnapshotMemoryPrefetchSock = "cube.vm.snapshot.memory_prefetch_sock"
+	AnnotationPmemContainerPrefix          = "pmem-cntr"
+	AnnotationPmemLangPrefix               = "pmem-lang"
+	AnnotationPmemCubeBoxImageIDPrefix     = "pmem-cubebox-image"
 	// AnnotationPmemOSImageID matches CubeShim's HYP_OS_IMAGE_ID for the built-in guest OS PMEM device.
 	AnnotationPmemOSImageID          = "pmem-cube-os-image"
 	AnnotationAppSnapshotCreate      = "cube.appsnapshot.create"
