@@ -1,0 +1,74 @@
+{{- if and .Values.helmTest.enabled .Values.webui.enabled .Values.controlPlane.enabled (eq (include "cube.opsEnabled" .) "true") }}
+{{- /*
+WebUI deferred DNS resolution test.
+
+Verifies the init container + placeholder substitution mechanism that
+prevents CrashLoopBackOff during cluster bootstrap when CoreDNS is slow.
+
+Mechanism:
+  - nginx.conf ships a __RESOLVER__ placeholder
+  - Init container reads the nameserver from /etc/resolv.conf at pod startup
+  - Init container substitutes __RESOLVER__ via sed before openresty starts
+
+This test locks in:
+  1. The init container exists in the Deployment spec
+  2. The WebUI Deployment has available replicas (init container succeeded)
+  3. The WebUI responds to HTTP requests (nginx config is valid after substitution)
+*/ -}}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "cube.fullname" . }}-webui-deferred-resolver-test
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: test
+  annotations:
+    "helm.sh/hook": test
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  {{- with .Values.imagePullSecrets }}
+  imagePullSecrets:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- include "cube.testPlacement" . | nindent 2 }}
+  serviceAccountName: {{ include "cube.fullname" . }}-test
+  containers:
+    - name: webui-deferred-resolver
+      image: {{ include "cube.image" .Values.helmTest.image | quote }}
+      imagePullPolicy: {{ .Values.helmTest.image.pullPolicy }}
+      command:
+        - sh
+        - -ec
+        - |
+          set -eu
+          ns={{ .Release.Namespace | quote }}
+          webui_name={{ include "cube.webuiName" . | quote }}
+          token_path=/var/run/secrets/kubernetes.io/serviceaccount/token
+          ca_path=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+          kube_api="https://kubernetes.default.svc"
+          curl() { command curl -4 "$@"; }
+          kget() {
+            curl --connect-timeout 5 --max-time 20 --cacert "${ca_path}" \
+              -H "Authorization: Bearer $(cat "${token_path}")" \
+              -fsS "${kube_api}$1"
+          }
+
+          echo '[webui-deferred-resolver-test] check init container exists in Deployment spec'
+          # Deployment belongs to apps/v1 API group, not core v1
+          deployment_json="$(kget "/apis/apps/v1/namespaces/${ns}/deployments/${webui_name}")"
+          printf '%s\n' "${deployment_json}" | grep -q '"name"[[:space:]]*:[[:space:]]*"init-webui-config"' \
+            || { echo 'init container "init-webui-config" not found in Deployment spec'; exit 1; }
+
+          echo '[webui-deferred-resolver-test] check WebUI Deployment is available'
+          printf '%s\n' "${deployment_json}" | grep -qE '"availableReplicas"[[:space:]]*:[[:space:]]*[1-9]' \
+            || { echo 'WebUI Deployment has no available replicas'; exit 1; }
+
+          echo '[webui-deferred-resolver-test] check WebUI responds to HTTP requests'
+          curl --connect-timeout 5 --max-time 15 -fsS \
+            "http://${webui_name}.${ns}.svc.{{ include "cube.clusterDomain" . }}:{{ .Values.webui.service.port }}/" \
+            -o /dev/null \
+            || { echo 'WebUI did not respond to HTTP request'; exit 1; }
+
+          echo '[webui-deferred-resolver-test] PASSED'
+{{- end }}
