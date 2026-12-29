@@ -5,7 +5,7 @@
 #   1. Assert CA cert+key exist, are readable, and match each other
 #   2. Warn if CA expires within 30 days; fail if already expired
 #   3. Assert placeholder cert/key exist (host pre-generates them)
-#   4. Assert audit log dir is writable as cube-egress
+#   4. Assert audit log dir is writable as root
 #   5. nginx -t (config validity)
 #   5b. Optional: write cube-egress/version.json for inventory (best-effort)
 #   6. exec openresty as PID 1
@@ -25,30 +25,30 @@ METRICS_INCLUDE_PATH="${CUBE_EGRESS_METRICS_INCLUDE_PATH:-/usr/local/openresty/n
 log()   { printf '[entrypoint] %s\n' "$*" >&2; }
 fatal() { log "FATAL: $*"; exit 1; }
 
-wait_for_l3_fallback_ready() {
-    local ready="${CUBE_EGRESS_L3_FALLBACK_READY:-/data/cubelet/state/l3-fallback/ready}"
-    local timeout_s="${CUBE_EGRESS_L3_FALLBACK_WAIT_SECONDS:-60}"
+wait_for_ingress_sessions() {
+    local pin="${CUBE_EGRESS_INGRESS_PIN:-/sys/fs/bpf/ingress_sessions}"
+    local timeout_s="${CUBE_EGRESS_INGRESS_WAIT_SECONDS:-60}"
     local waited_ms=0
     local timeout_ms
 
     case "${timeout_s}" in
         *[!0-9]*|"")
-            fatal "invalid CUBE_EGRESS_L3_FALLBACK_WAIT_SECONDS: ${timeout_s}"
+            fatal "invalid CUBE_EGRESS_INGRESS_WAIT_SECONDS: ${timeout_s}"
             ;;
     esac
     timeout_ms=$((10#${timeout_s} * 1000))
 
-    while [[ ! -e "${ready}" ]]; do
+    while [[ ! -e "${pin}" ]]; do
         if (( waited_ms >= timeout_ms )); then
-            fatal "L3 fallback sockopt not ready after ${timeout_s}s: ${ready}"
+            fatal "ingress_sessions pin missing after ${timeout_s}s: ${pin}"
         fi
         if (( waited_ms == 0 )); then
-            log "waiting for L3 fallback sockopt: ${ready}"
+            log "waiting for ingress_sessions pin: ${pin}"
         fi
         sleep 0.2
         waited_ms=$((waited_ms + 200))
     done
-    log "L3 fallback sockopt ready: ${ready}"
+    log "ingress_sessions pin ready: ${pin}"
 }
 
 validate_ipv4_literal() {
@@ -194,7 +194,7 @@ main() {
 # -------- 0. Must run as root --------
 # Several downstream steps require uid 0:
 #   - chown the bind-mounted audit dir (CAP_CHOWN)
-#   - nginx master chown'ing temp dirs; workers drop to cube-egress
+#   - nginx master chown'ing temp dirs; workers stay root to look up BPF maps
 # A `USER` directive in the base image can silently leak through and
 # make this container a non-root one; catch that here rather than
 # failing later with confusing "Operation not permitted" lines from
@@ -251,20 +251,16 @@ fi
 # placeholder is replaced at every TLS handshake by ssl_certificate_by_lua_block.
 [[ -f "${PLACEHOLDER_CERT}" ]] || fatal "placeholder cert missing: ${PLACEHOLDER_CERT}; \
 pre-generate on host: openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
--days 36500 -nodes -batch -subj /CN=cube-egress-placeholder -keyout placeholder.key -out placeholder.crt"
+-days 36500 -nodes -batch -subj /CN=cube-proxy-placeholder -keyout placeholder.key -out placeholder.crt"
 [[ -f "${PLACEHOLDER_KEY}"  ]] || fatal "placeholder key missing: ${PLACEHOLDER_KEY}"
 
-# Drop a leftover ready file before waiting for the current attach.
-# The handshake directory is owned by root, so container root can unlink
-# the file even without CAP_DAC_OVERRIDE. Workers run as cube-egress and
-# cannot delete it.
-rm -f "${CUBE_EGRESS_L3_FALLBACK_READY:-/data/cubelet/state/l3-fallback/ready}"
-
-# -------- 4. Audit dir writable as cube-egress --------
+# -------- 4. Audit dir writable as root --------
 # Parent /data/log is typically bind-mounted from the host. Create the
 # cube-egress subdirectory if node init has not already done so (K8s path
-# only mkdir's /data/log). Workers run as cube-egress (uid 8049) and write
-# access.jsonl in init_worker_by_lua (audit.lua: open with O_APPEND|O_CREAT).
+# only mkdir's /data/log). Workers stay root so they can look up
+# ingress_sessions; the audit dir is therefore owned by root. The worker
+# creates access.jsonl itself in init_worker_by_lua (audit.lua: open
+# with O_APPEND|O_CREAT).
 if [[ ! -d "${AUDIT_DIR}" ]]; then
     log "audit dir missing: ${AUDIT_DIR}; creating"
     mkdir -p "${AUDIT_DIR}" \
@@ -272,10 +268,10 @@ if [[ ! -d "${AUDIT_DIR}" ]]; then
 fi
 
 audit_uid="$(stat -c '%u' "${AUDIT_DIR}")"
-if [[ "${audit_uid}" != "8049" ]]; then
-    log "audit dir owner is uid ${audit_uid}, expected 8049; chowning"
-    chown 8049:8049 "${AUDIT_DIR}" \
-        || fatal "chown ${AUDIT_DIR} failed: need --cap-add=CHOWN, or chown 8049:8049 on host"
+if [[ "${audit_uid}" != "0" ]]; then
+    log "audit dir owner is uid ${audit_uid}, expected 0; chowning"
+    chown 0:0 "${AUDIT_DIR}" \
+        || fatal "chown ${AUDIT_DIR} failed: need --cap-add=CHOWN, or chown 0:0 on host"
 fi
 
 # Confirm owner has write+exec via mode bits (stat %a → octal like 755 or
@@ -293,11 +289,10 @@ configure_metrics_listener
 log "Running nginx -t"
 "${NGINX_BIN}" -t
 
-# Cubelet attaches the GETSOCKOPT program to this container's cgroup
-# while start.sh is still PID 1. Wait for that attach before nginx
-# starts; a missing hook after the timeout is fatal because unnamed L7
-# identities would otherwise have no live L3 fallback verdict.
-wait_for_l3_fallback_ready
+# Cubelet and CubeEgress start independently in Kubernetes, so the
+# ingress_sessions pin may appear after this container. Wait before
+# nginx opens the map; a missing pin after the timeout is fatal.
+wait_for_ingress_sessions
 
 # -------- 5b. Version marker for inventory (optional) --------
 # Write TOOLBOX/cube-egress/version.json when toolbox is mounted and writable.

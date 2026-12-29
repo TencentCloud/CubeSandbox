@@ -593,7 +593,7 @@ cubeegress-test:
 # Use plain `go test ./...` (no -coverprofile): the builder lacks covdata.
 .PHONY: cubevs-test
 cubevs-test: builder-image
-	$(MAKE) builder-run BUILDER_USER=0:0 BUILDER_RUN_EXTRA_MOUNTS='--privileged' BUILDER_CMD='command -v luajit >/dev/null || (apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends luajit); cd /workspace/CubeNet/cubevs && make gen && go test ./...'
+	$(MAKE) builder-run BUILDER_USER=0:0 BUILDER_RUN_EXTRA_MOUNTS='--privileged' BUILDER_CMD='cd /workspace/CubeNet/cubevs && make gen && go test ./...'
 
 .PHONY: agent-test
 agent-test: builder-image

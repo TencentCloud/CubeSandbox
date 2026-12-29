@@ -128,7 +128,7 @@ CubeVS 维护有状态的连接跟踪，以确保回复报文能被正确反向 
 两个 Map 协同工作：
 
 - **`egress_sessions`** 是主会话表。Key 为沙箱侧的原始五元组。Value 保存完整的 NAT 状态：SNAT IP 和端口、TAP ifindex、时间戳、TCP 状态以及主动关闭标志。
-- **`ingress_sessions`** 是反向查找表。Key 为外部侧的五元组。Value 存储足以重建 `egress_sessions` Key 并完成反向 NAT 的信息。Cubelet 挂上 GETSOCKOPT 程序，查找对应的 ingress session，并重算当前 L3 结论。是否为 L7 目标由 CubeEgress Lua 判断；只有规则未命中且身份不是 L7 目标的请求才会读取该结论。
+- **`ingress_sessions`** 是反向查找表。Key 为外部侧的五元组。Value 存储足以重建 `egress_sessions` Key 并完成反向 NAT 的信息。L7 条目还带有 `l3_fallback`，供 CubeEgress 在拦截到的请求本身不是 L7 目标时读取。回落只执行这次 L3 放行或拒绝。
 
 这种双 Map 方案避免了在两个方向上重复存储完整的会话状态，同时仍能从连接的任意一端实现 O(1) 查找。
 

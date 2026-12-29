@@ -443,22 +443,6 @@ wait_for_udp_port() {
   return 1
 }
 
-wait_for_file() {
-  local path="$1"
-  local retries="${2:-30}"
-  local delay="${3:-2}"
-  local i
-
-  for ((i = 1; i <= retries; i++)); do
-    if [[ -e "${path}" ]]; then
-      return 0
-    fi
-    sleep "${delay}"
-  done
-  log "ERROR wait_for_file timeout: path=${path} waited=$((retries * delay))s"
-  return 1
-}
-
 wait_for_container_health() {
   local container="$1"
   local retries="${2:-40}"

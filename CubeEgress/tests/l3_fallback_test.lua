@@ -143,7 +143,7 @@ assert(ngx.ctx.cube_decision.allow == true)
 assert(ngx.ctx.cube_decision.rule_id == "a")
 assert(ngx.ctx.cube_decision.reason ~= "l3_fallback")
 
--- Unnamed identity on the shared IP uses the live L3 fallback verdict.
+-- Unnamed identity on the shared IP uses the ingress L3 verdict.
 reset_request({ sni = "b.vip.com", host = "b.vip.com" })
 access.decide()
 assert(exit_code == nil)
@@ -256,7 +256,7 @@ assert(denied_reason == "rule_deny")
 assert(ngx.ctx.cube_decision.reason ~= "l3_fallback")
 
 -- A rule that omits both host and sni is not an L7 target. Unmatched
--- identities follow the live L3 verdict.
+-- identities follow the ingress L3 verdict.
 fallback_allowed = true
 current_policy = {
     policy_id = "shared",

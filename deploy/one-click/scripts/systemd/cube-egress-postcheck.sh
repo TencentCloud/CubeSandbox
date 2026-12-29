@@ -17,12 +17,6 @@ CUBE_EGRESS_CONTAINER="${CUBE_SANDBOX_CUBE_EGRESS_CONTAINER:-cube-egress}"
 wait_for_container_health "${CUBE_EGRESS_CONTAINER}" 40 2 \
   || die "cube-egress container not running"
 
-# CubeEgress waits up to 60s for Cubelet to attach GETSOCKOPT and write
-# the ready file. Probe that handshake before the admin listener.
-READY_FILE="${CUBE_EGRESS_L3_FALLBACK_READY:-/data/cubelet/state/l3-fallback/ready}"
-wait_for_file "${READY_FILE}" 30 2 \
-  || die "cube-egress L3 fallback ready file not present: ${READY_FILE}"
-
 # Admin API on loopback (always reachable in --network=host mode).
 ADMIN_PORT="${CUBE_EGRESS_ADMIN_PORT:-9091}"
 wait_for_tcp_port "${ADMIN_PORT}" 30 2 \

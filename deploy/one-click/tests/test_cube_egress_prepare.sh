@@ -106,7 +106,6 @@ run_prepare() {
     ONE_CLICK_DEPLOY_ROLE="${role}" \
     CUBE_EGRESS_CA_DIR="${ca_dir}" \
     CUBE_EGRESS_AUDIT_DIR="${audit_dir}" \
-    CUBE_EGRESS_L3_FALLBACK_STATE_DIR="${TMP}/l3-fallback" \
     "$@" bash "${LAYOUT}/scripts/systemd/cube-egress-prepare.sh"
 }
 
@@ -133,7 +132,7 @@ run_prepare control "${CONTROL_CA}" "${TMP}/control-audit" \
 assert_pair "${CONTROL_CA}/cube-root-ca.crt" "${CONTROL_CA}/cube-root-ca.key"
 assert_pair "${CONTROL_CA}/placeholder.crt" "${CONTROL_CA}/placeholder.key"
 grep -Fq "chown 0:8049" "${CHOWN_LOG}" || fail "private keys were not chowned to numeric GID 8049"
-grep -Fq "chown 8049:8049 ${TMP}/control-audit" "${CHOWN_LOG}" || fail "audit dir was not chowned to cube-egress"
+grep -Fq "chown 0:0 ${TMP}/control-audit" "${CHOWN_LOG}" || fail "audit dir was not chowned to root"
 if grep -Eq 'install .* -(g|o) [0-9]+' "${INSTALL_LOG}"; then
   fail "numeric identity was passed to install"
 fi
@@ -149,7 +148,7 @@ run_prepare compute "${COMPUTE_CA}" "${TMP}/compute-audit" \
 cmp -s "${MASTER_CA_DIR}/cube-root-ca.crt" "${COMPUTE_CA}/cube-root-ca.crt" || fail "downloaded certificate changed"
 cmp -s "${MASTER_CA_DIR}/cube-root-ca.key" "${COMPUTE_CA}/cube-root-ca.key" || fail "downloaded key changed"
 grep -Fq "chown 0:9002" "${CHOWN_LOG}" || fail "custom worker GID was not applied"
-grep -Fq "chown 8049:8049 ${TMP}/compute-audit" "${CHOWN_LOG}" || fail "compute audit dir was not chowned to cube-egress"
+grep -Fq "chown 0:0 ${TMP}/compute-audit" "${CHOWN_LOG}" || fail "compute audit dir was not chowned to root"
 assert_pair "${COMPUTE_CA}/cube-root-ca.crt" "${COMPUTE_CA}/cube-root-ca.key"
 assert_no_temps "${COMPUTE_CA}"
 

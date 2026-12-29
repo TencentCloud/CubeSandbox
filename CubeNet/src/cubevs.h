@@ -49,11 +49,7 @@
  */
 #define L7_ROW_PREFIXLEN		58
 #define L3_PORT_ROW_PREFIXLEN		56
-/* GETSOCKOPT writes this value into SO_MARK optval when L3 would SNAT.
- * It is not a live skb/sk mark on the TPROXY path, so a missing hook
- * cannot be mistaken for an allow.
- */
-#define L3_FALLBACK_ALLOW_MARK		0x63754245
+#define L3_FALLBACK_ALLOW		1
 /* Set alongside NET_POLICY_FLAG_L7_REQUIRED when a domain is present in BOTH
  * a plain (L3) allow_out rule and an L7 rule. Tells the user-space DNS learner
  * to derive the plain /32 any-port row in addition to the L7 (ip, port, TCP)/58
@@ -218,7 +214,7 @@ const volatile __u16 nodegw_macaddr_p2  = 0x936b;
  * TAP starts at 0, which is also what metadata and sessions written before this
  * field existed carry, so introducing the field itself re-checks nothing.
  * Recover after a datapath upgrade that changes session meaning converges the
- * sandbox first, then bumps this generation so established flows are rechecked.
+ * sandbox first, then bumps this generation so established flows restamp.
  * Wrapping takes 2^32 updates to one sandbox and would at worst let a session
  * that outlived all of them skip one re-check, so it is not special-cased.
  *
@@ -452,7 +448,8 @@ struct ingress_session {
 	__u32 version;
 	__u32 vm_ip;
 	__u16 vm_port;
-	__u8 reserved[6];
+	__u8 l3_fallback;	/* L3_FALLBACK_ALLOW when L3 would SNAT this L7 flow */
+	__u8 reserved[5];
 };
 
 struct snat_ip {

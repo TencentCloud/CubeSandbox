@@ -12,7 +12,6 @@ import (
 //go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target $GOARCH localgw ../src/localgw.bpf.c -- -I../vmlinux/$GOARCH
 //go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target $GOARCH mvmtap  ../src/mvmtap.bpf.c  -- -I../vmlinux/$GOARCH
 //go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target $GOARCH nodenic ../src/nodenic.bpf.c -- -I../vmlinux/$GOARCH
-//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -target $GOARCH l7fallback ../src/l7_fallback_sockopt.bpf.c -- -I../vmlinux/$GOARCH
 
 // Params is used to initialize CubeVS.
 type Params struct {
@@ -214,9 +213,6 @@ const (
 	dnsPolicyFlagLearningEnabled = 1 << 0
 	// Network policy flags. Must match src/cubevs.h.
 	netPolicyFlagL7Required = 1 << 0
-	// l3FallbackAllowMark is the GETSOCKOPT SO_MARK optval for an L3 allow.
-	// Keep in sync with CubeNet/src/cubevs.h L3_FALLBACK_ALLOW_MARK.
-	l3FallbackAllowMark = 0x63754245
 	// netPolicyFlagL3Allowed marks a domain present in both plain allow_out
 	// and an L7 rule, so the datapath learns the plain /32 any-port entry
 	// alongside the L7 /58 entries. Must match src/cubevs.h.

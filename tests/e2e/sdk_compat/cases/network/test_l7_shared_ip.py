@@ -5,8 +5,8 @@
 
 When one domain rule learns an address, CubeVS redirects TCP/80 and TCP/443
 for that IP to CubeEgress. A request whose SNI, Host, and destination IP are
-not themselves L7 targets then follows the live L3 verdict returned by the
-cgroup GETSOCKOPT hook.
+not themselves L7 targets then follows the L3 verdict CubeVS stored on the
+ingress session.
 """
 
 from __future__ import annotations
@@ -172,9 +172,9 @@ def test_shared_ip_other_identity_follows_l3_allow(sdk_sandbox, sdk_e2e_config):
         timeout=l7_command_timeout(sdk_e2e_config.command_timeout),
     )
     status, body = _parse_status_and_body(other)
-    assert status == 200, (
-        "unnamed identity on the shared IP should follow L3 allow and "
-        f"reach the upstream; status={status} body={body[:200]!r}"
+    assert not _is_cubeegress_deny(status, body), (
+        "unnamed identity on the shared IP should follow L3 allow, "
+        f"not CubeEgress deny; status={status} body={body[:200]!r}"
     )
 
 

@@ -24,10 +24,10 @@ RUN mkdir -p /data/log/cube-egress /var/run/openresty /etc/cube/ca
 RUN echo "{\"version\":\"${CUBE_VERSION}\",\"commit\":\"${CUBE_COMMIT}\",\"build_time\":\"${CUBE_BUILD_TIME}\"}" \
     > /etc/cube/version.json
 
-RUN groupadd --system --gid 8049 cube-egress && \
-	useradd --system --uid 8049 --gid cube-egress --no-create-home \
-		--shell /usr/sbin/nologin cube-egress && \
-	chown -R cube-egress:cube-egress /data/log/cube-egress
+RUN groupadd --system --gid 8049 cube-proxy && \
+	useradd --system --uid 8049 --gid cube-proxy --no-create-home \
+		--shell /usr/sbin/nologin cube-proxy && \
+	chown -R root:root /data/log/cube-egress
 
 WORKDIR /usr/local/openresty/nginx/
 COPY lua/ /usr/local/openresty/nginx/lua/

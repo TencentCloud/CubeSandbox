@@ -135,7 +135,6 @@ done
 
 for pin in from_world from_cube from_envoy mvmip_to_ifindex ifindex_to_mvmmeta \
   remote_port_mapping local_port_mapping egress_sessions ingress_sessions snat_iplist direct_neigh \
-  cube_l3_fallback_getsockopt cube_l3_fallback_getsockopt_link \
   allow_out allow_out_v2 allow_out_v3 deny_out dns_allow dns_allow_v2 dns_query_track dns_query_scratch \
   dns_query_state dns_response_state sandbox_metrics dns_tail_calls dns_track_rl dns_events \
   dns_parse_chunk dns_rev_chunk dns_finish dns_handle_response_prog dns_response_finish_prog; do

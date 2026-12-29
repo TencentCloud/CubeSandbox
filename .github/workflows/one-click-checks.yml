@@ -13,7 +13,6 @@ on:
       # change instead of curating a subset list that drifts every time a new
       # guard lands.
       - 'deploy/one-click/**'
-      - 'CubeEgress/start.sh'
       - 'deploy/scripts/docker-install-volume-deps.sh'
       - 'examples/volume/juicefs/**'
       - 'CubeProxy/nginx.conf'

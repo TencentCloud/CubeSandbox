@@ -287,6 +287,75 @@ static __always_inline __u8 classify_egress_flow(__u32 ifindex, __u32 daddr,
 }
 
 /**
+ * classify_l3_allowed - L3 verdict used when CubeEgress falls back
+ *
+ * Looks up allow_out_v3 at /56 so L7 /58 rows are invisible. A non-expired
+ * non-L7 allow hit is L3 allow. Otherwise deny_out, then default allow.
+ * L7_REQUIRED hits at /56 are previous-release L7 rows and do not count as
+ * an L3 grant.
+ */
+static __always_inline bool classify_l3_allowed(__u32 ifindex, __u32 daddr,
+						__u16 dport, __u8 protocol)
+{
+	struct lpm_key_v3 key = {};
+	struct net_policy_value_v3 *value;
+	void *inner_map;
+	__u64 now = bpf_ktime_get_ns();
+
+	if (daddr == mvm_gateway_ip)
+		return true;
+
+	inner_map = bpf_map_lookup_elem(&allow_out_v3, &ifindex);
+	if (inner_map) {
+		key.prefixlen = L3_PORT_ROW_PREFIXLEN;
+		key.ip = daddr;
+		key.port = dport;
+		key.proto = protocol;
+		value = bpf_map_lookup_elem(inner_map, &key);
+		if (value && (value->expires_at_ns == 0 ||
+			      value->expires_at_ns > now) &&
+		    !(value->flags & NET_POLICY_FLAG_L7_REQUIRED))
+			return true;
+	}
+
+	inner_map = bpf_map_lookup_elem(&deny_out, &ifindex);
+	if (inner_map) {
+		struct lpm_key deny_key = { .prefixlen = 32, .ip = daddr };
+		if (bpf_map_lookup_elem(inner_map, &deny_key))
+			return false;
+	}
+
+	return true;
+}
+
+static __always_inline void session_stamp_l3_fallback(struct nat_session *sess,
+						     __u32 ifindex, __u32 daddr,
+						     __u16 dport, __u8 protocol)
+{
+	struct session_key ikey = {};
+	struct ingress_session *isess;
+
+	if (!sess || sess->packet_class != L7PROXY_PACKET)
+		return;
+
+	/* L7 is not SNATed, so the reverse tuple is dest ↔ sandbox. CubeEgress
+	 * rebuilds this key from the TPROXY 5-tuple and reads l3_fallback here.
+	 */
+	ikey.src_ip = daddr;
+	ikey.dst_ip = sess->vm_ip;
+	ikey.src_port = dport;
+	ikey.dst_port = sess->vm_port;
+	ikey.version = 0;
+	ikey.protocol = protocol;
+
+	isess = bpf_map_lookup_elem(&ingress_sessions, &ikey);
+	if (!isess)
+		return;
+	isess->l3_fallback = classify_l3_allowed(ifindex, daddr, dport, protocol) ?
+			     L3_FALLBACK_ALLOW : 0;
+}
+
+/**
  * session_verdict - the flow verdict this session was created under
  * @sess: pointer to the NAT session
  *
@@ -356,6 +425,7 @@ static __always_inline bool session_policy_revoked(struct nat_session *sess,
 	if (verdict == FLOW_REJECT || verdict != session_verdict(sess))
 		return true;
 	sess->policy_version = policy_version;
+	session_stamp_l3_fallback(sess, ifindex, daddr, dport, protocol);
 	return false;
 }
 
