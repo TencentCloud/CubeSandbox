@@ -12,7 +12,7 @@ import (
 type outputTimestamp string
 
 func (t *outputTimestamp) UnmarshalJSON(data []byte) error {
-	if data[0] == '"' {
+	if len(data) > 0 && data[0] == '"' {
 		return json.Unmarshal(data, (*string)(t))
 	}
 
