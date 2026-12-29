@@ -268,11 +268,16 @@ if [ "$quick_mode" = "true" ]; then
     if [ $RES -eq 0 ]; then
         echo ""
         echo ">>> [Step 4/5] Priority 4: Snapshot & Live Migration"
-        time cargo test $features -- --exact --test-threads=1 ${test_binary_args[*]} "common_sequential::test_snapshot_restore_basic"
+        time cargo test $features -- --exact --test-threads=1 ${test_binary_args[*]} \
+            "common_parallel::test_snapshot_restore_basic" \
+            "common_parallel::test_snapshot_restore_incremental_net_and_vsock_rx" \
+            "common_parallel::test_failed_live_migration_then_incremental_snapshot"
         RES=$?
     fi
     if [ $RES -eq 0 ]; then
-        time cargo test $features -- --exact --test-threads=1 ${test_binary_args[*]} "live_migration::test_live_migration_basic"
+        time cargo test $features -- --exact --test-threads=1 ${test_binary_args[*]} \
+            "live_migration::live_migration_parallel::test_live_migration_basic" \
+            "live_migration::live_migration_parallel::test_live_migration_dirty_memory_converges"
         RES=$?
     fi
 

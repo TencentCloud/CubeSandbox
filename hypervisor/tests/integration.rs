@@ -6933,6 +6933,361 @@ mod common_parallel {
         handle_child_output(r, &output);
     }
 
+    // Verifies virtio-net RX and virtio-vsock RX writes sitting in unread guest
+    // socket buffers are captured in incremental snapshots (no dropped RX pages).
+    #[test]
+    fn test_snapshot_restore_incremental_net_and_vsock_rx() {
+        const PAYLOAD_LEN: usize = 32 * 1024;
+        const TCP_PORT: u16 = 19001;
+        const VSOCK_PORT: u32 = 19002;
+
+        let make_payload = |seed_init: u32, len: usize| -> Vec<u8> {
+            let mut s = seed_init;
+            (0..len)
+                .map(|_| {
+                    s ^= s << 13;
+                    s ^= s >> 17;
+                    s ^= s << 5;
+                    s as u8
+                })
+                .collect()
+        };
+        let sha256_of = |path: &std::path::Path, data: &[u8]| -> String {
+            std::fs::write(path, data).unwrap();
+            let out = Command::new("sha256sum").arg(path).output().unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_string()
+        };
+
+        let focal = UbuntuDiskConfig::new(FOCAL_IMAGE_NAME.to_string());
+        let guest = Guest::new(Box::new(focal));
+        let kernel_path = direct_kernel_boot_path();
+        let net_params = format!(
+            "id=net123,tap=,mac={},ip={},mask=255.255.255.0",
+            guest.network.guest_mac, guest.network.host_ip
+        );
+        let socket = temp_vsock_path(&guest.tmp_dir);
+        let base_dir = guest.tmp_dir.as_path().join("snapshot_base");
+        let inc_dir = guest.tmp_dir.as_path().join("snapshot_inc");
+        let fs_dir = guest.tmp_dir.as_path().join("shared_fs");
+        let blk_path = guest.tmp_dir.as_path().join("blk_data.img");
+        std::fs::create_dir(&base_dir).unwrap();
+        std::fs::create_dir(&inc_dir).unwrap();
+        std::fs::create_dir(&fs_dir).unwrap();
+
+        let net_payload = make_payload(0x1357_9BDF, PAYLOAD_LEN);
+        let vsock_payload = make_payload(0x2468_ACE1, PAYLOAD_LEN);
+        let blk_payload = make_payload(0x55AA_1234, 4 * 1024 * 1024);
+        let fs_payload = make_payload(0xCAFE_BABE, 2 * 1024 * 1024);
+        let expected_net = sha256_of(&guest.tmp_dir.as_path().join("net.bin"), &net_payload);
+        let expected_vsock = sha256_of(&guest.tmp_dir.as_path().join("vsock.bin"), &vsock_payload);
+        let expected_blk = sha256_of(&blk_path, &blk_payload);
+        let expected_fs = sha256_of(&fs_dir.join("fs_data.bin"), &fs_payload);
+        let fs_params = format!(
+            "id=myfs0,tag=myfs,native=true,shared_dir={},cache=always,num_queues=1,queue_size=1024",
+            fs_dir.display()
+        );
+
+        // 1. Boot source VM (with net, vsock, virtio-blk, native virtio-fs) and capture base snapshot.
+        let api1 = format!("{}.1", temp_api_path(&guest.tmp_dir));
+        let ev1 = format!("{}.1", temp_event_monitor_path(&guest.tmp_dir));
+        let mut child = GuestCommand::new(&guest)
+            .args(["--api-socket", &api1])
+            .args(["--event-monitor", &format!("path={ev1}")])
+            .args(["--cpus", "boot=2"])
+            .args(["--memory", "size=512M"])
+            .args(["--kernel", kernel_path.to_str().unwrap()])
+            .args([
+                "--disk",
+                &format!(
+                    "path={}",
+                    guest.disk_config.disk(DiskType::OperatingSystem).unwrap()
+                ),
+                &format!(
+                    "path={}",
+                    guest.disk_config.disk(DiskType::CloudInit).unwrap()
+                ),
+                &format!("path={},readonly=on", blk_path.display()),
+            ])
+            .args(["--fs", &fs_params])
+            .args(["--net", &net_params])
+            .args(["--vsock", &format!("cid=3,socket={socket}")])
+            .args(["--cmdline", DIRECT_KERNEL_BOOT_CMDLINE])
+            .capture_output()
+            .spawn()
+            .unwrap();
+        let r = std::panic::catch_unwind(|| {
+            guest.wait_vm_boot(None).unwrap();
+            snapshot_and_check_events(&api1, base_dir.to_str().unwrap(), &ev1);
+        });
+        kill_child(&mut child);
+        handle_child_output(r, &child.wait_with_output().unwrap());
+        let _ = std::fs::remove_file(&socket);
+
+        // 2. Restore base with dirty-log cross-check enabled, exercise blk/fs/net/vsock RX,
+        //    then snapshot incrementally and assert pagemap_anon ⊆ manual dirty-log union.
+        let api2 = format!("{}.2", temp_api_path(&guest.tmp_dir));
+        let ev2 = format!("{}.2", temp_event_monitor_path(&guest.tmp_dir));
+        let mut child = GuestCommand::new(&guest)
+            .env("CUBE_VERIFY_DIRTY_LOG", "1")
+            .args(["--log-stderr"])
+            .args(["--api-socket", &api2])
+            .args(["--event-monitor", &format!("path={ev2}")])
+            .args([
+                "--restore",
+                &format!("source_url=file://{}", base_dir.display()),
+            ])
+            .capture_output()
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_secs(10));
+        let r = std::panic::catch_unwind(|| {
+            // Exercise virtio-blk direct read + native virtio-fs read into guest RAM.
+            let io_hashes = guest
+                .ssh_command(
+                    "sudo dd if=/dev/vdc of=/dev/shm/blk_read.bin bs=1M count=4 iflag=direct status=none && \
+                     mkdir -p /tmp/myfs && sudo mount -t virtiofs myfs /tmp/myfs && \
+                     cp /tmp/myfs/fs_data.bin /dev/shm/fs_read.bin && \
+                     sha256sum /dev/shm/blk_read.bin /dev/shm/fs_read.bin | awk '{print $1}' | paste -sd' '",
+                )
+                .unwrap();
+            assert_eq!(
+                io_hashes.split_whitespace().collect::<Vec<_>>(),
+                vec![expected_blk.as_str(), expected_fs.as_str()],
+                "blk/virtiofs read data mismatch before incremental snapshot"
+            );
+
+            // Guest script accepts TCP + vsock connections, holds buffers unread until /dev/shm/drain.
+            let script = format!(
+                "\
+cat <<'EOF' > /dev/shm/rx_hold.py
+import hashlib, os, socket, time
+def recv_exact(c, n):
+    b = bytearray()
+    while len(b) < n:
+        chunk = c.recv(n - len(b))
+        if not chunk:
+            break
+        b.extend(chunk)
+    return bytes(b)
+ts = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+ts.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+ts.bind(('0.0.0.0', {TCP_PORT}))
+ts.listen(1)
+vs = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+vs.bind((socket.VMADDR_CID_ANY, {VSOCK_PORT}))
+vs.listen(1)
+open('/dev/shm/rx_listen', 'w').close()
+tc, _ = ts.accept()
+vc, _ = vs.accept()
+while not os.path.exists('/dev/shm/drain'):
+    time.sleep(0.05)
+nh = hashlib.sha256(recv_exact(tc, {PAYLOAD_LEN})).hexdigest()
+vh = hashlib.sha256(recv_exact(vc, {PAYLOAD_LEN})).hexdigest()
+open('/dev/shm/rx_hashes', 'w').write(nh + ' ' + vh + '\\n')
+EOF
+nohup python3 /dev/shm/rx_hold.py >/dev/shm/rx_hold.log 2>&1 </dev/null &
+for i in $(seq 1 50); do [ -f /dev/shm/rx_listen ] && exit 0; sleep 0.1; done
+ls -la /dev/shm; cat /dev/shm/rx_hold.log; exit 1"
+            );
+            guest.ssh_command(&script).unwrap();
+
+            let mut tcp = std::net::TcpStream::connect((guest.network.guest_ip.as_str(), TCP_PORT))
+                .expect("connect guest TCP RX listener");
+            tcp.write_all(&net_payload).unwrap();
+            tcp.flush().unwrap();
+
+            let mut vsock =
+                vsock_connect_port(&socket, VSOCK_PORT).expect("connect guest vsock RX listener");
+            vsock.write_all(&vsock_payload).unwrap();
+            vsock.flush().unwrap();
+
+            // Wait briefly for virtio-net/vsock RX handlers to deliver frames into guest RAM.
+            thread::sleep(Duration::from_secs(1));
+
+            std::fs::copy(
+                base_dir.join("memory-ranges"),
+                inc_dir.join("memory-ranges"),
+            )
+            .unwrap();
+            incremental_snapshot_and_check_events(&api2, inc_dir.to_str().unwrap(), &ev2);
+        });
+        kill_child(&mut child);
+        let output = child.wait_with_output().unwrap();
+        handle_child_output(r, &output);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("Enabled KVM manual dirty-log tracking"),
+            "expected KVM manual dirty-log to activate, stderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("Dirty-log cross-check passed"),
+            "expected pagemap_anon subset cross-check to pass, stderr:\n{stderr}"
+        );
+        let _ = std::fs::remove_file(&socket);
+
+        // 3. Restore from incremental snapshot, drain held buffers, and verify SHA-256.
+        let api3 = format!("{}.3", temp_api_path(&guest.tmp_dir));
+        let ev3 = format!("{}.3", temp_event_monitor_path(&guest.tmp_dir));
+        let mut child = GuestCommand::new(&guest)
+            .args(["--api-socket", &api3])
+            .args(["--event-monitor", &format!("path={ev3}")])
+            .args([
+                "--restore",
+                &format!("source_url=file://{}", inc_dir.display()),
+            ])
+            .capture_output()
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_secs(10));
+        let r = std::panic::catch_unwind(|| {
+            guest.ssh_command("touch /dev/shm/drain").unwrap();
+            let hashes = guest
+                .ssh_command(
+                    "for i in $(seq 1 100); do [ -f /dev/shm/rx_hashes ] && cat /dev/shm/rx_hashes && exit 0; sleep 0.1; done; cat /dev/shm/rx_hold.log; exit 1",
+                )
+                .unwrap();
+            let parts: Vec<&str> = hashes.split_whitespace().collect();
+            assert_eq!(
+                parts,
+                vec![expected_net.as_str(), expected_vsock.as_str()],
+                "unread net/vsock RX buffers corrupted after incremental restore"
+            );
+            let io_after = guest
+                .ssh_command(
+                    "sha256sum /dev/shm/blk_read.bin /dev/shm/fs_read.bin | awk '{print $1}' | paste -sd' '",
+                )
+                .unwrap();
+            assert_eq!(
+                io_after.split_whitespace().collect::<Vec<_>>(),
+                vec![expected_blk.as_str(), expected_fs.as_str()],
+                "blk/virtiofs read buffers corrupted after incremental restore"
+            );
+        });
+        kill_child(&mut child);
+        handle_child_output(r, &child.wait_with_output().unwrap());
+    }
+
+    #[test]
+    fn test_failed_live_migration_then_incremental_snapshot() {
+        let focal = UbuntuDiskConfig::new(FOCAL_IMAGE_NAME.to_string());
+        let guest = Guest::new(Box::new(focal));
+        let base_dir = guest.tmp_dir.as_path().join("snapshot_base");
+        let inc_dir = guest.tmp_dir.as_path().join("snapshot_inc");
+        std::fs::create_dir(&base_dir).unwrap();
+        std::fs::create_dir(&inc_dir).unwrap();
+        let net_params = guest.default_net_string();
+
+        // 1. Boot and capture base snapshot.
+        let api1 = format!("{}.1", temp_api_path(&guest.tmp_dir));
+        let ev1 = format!("{}.1", temp_event_monitor_path(&guest.tmp_dir));
+        let mut child = GuestCommand::new(&guest)
+            .args(["--cpus", "boot=1"])
+            .args(["--memory", "size=512M"])
+            .args(["--kernel", direct_kernel_boot_path().to_str().unwrap()])
+            .args(["--cmdline", DIRECT_KERNEL_BOOT_CMDLINE])
+            .default_disks()
+            .args(["--net", &net_params])
+            .args(["--api-socket", &api1])
+            .args(["--event-monitor", &format!("path={ev1}")])
+            .capture_output()
+            .spawn()
+            .unwrap();
+        let r = std::panic::catch_unwind(|| {
+            guest.wait_vm_boot(None).unwrap();
+            snapshot_and_check_events(&api1, base_dir.to_str().unwrap(), &ev1);
+        });
+        kill_child(&mut child);
+        handle_child_output(r, &child.wait_with_output().unwrap());
+
+        // 2. Restore base VM, trigger a failed live migration (which stops KVM dirty-log),
+        //    keep dirtying RAM, then take an incremental snapshot.
+        let api2 = format!("{}.2", temp_api_path(&guest.tmp_dir));
+        let ev2 = format!("{}.2", temp_event_monitor_path(&guest.tmp_dir));
+        let mut child = GuestCommand::new(&guest)
+            .args(["--log-stderr"])
+            .args(["--api-socket", &api2])
+            .args(["--event-monitor", &format!("path={ev2}")])
+            .args([
+                "--restore",
+                &format!("source_url=file://{}", base_dir.display()),
+            ])
+            .capture_output()
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_secs(10));
+        let mut expected = String::new();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            guest
+                .ssh_command("dd if=/dev/urandom of=/dev/shm/before.bin bs=1M count=2 status=none")
+                .unwrap();
+
+            let missing_sock = guest.tmp_dir.as_path().join("no-receiver.sock");
+            assert!(
+                !remote_command(
+                    &api2,
+                    "send-migration",
+                    Some(&format!("unix:{}", missing_sock.display())),
+                ),
+                "send-migration to missing socket must fail"
+            );
+
+            // Dirty new pages after migration failure stopped KVM dirty-log.
+            expected = guest
+                .ssh_command(
+                    "dd if=/dev/urandom of=/dev/shm/after.bin bs=1M count=2 status=none && \
+                     sha256sum /dev/shm/before.bin /dev/shm/after.bin",
+                )
+                .unwrap();
+
+            std::fs::copy(
+                base_dir.join("memory-ranges"),
+                inc_dir.join("memory-ranges"),
+            )
+            .unwrap();
+            incremental_snapshot_and_check_events(&api2, inc_dir.to_str().unwrap(), &ev2);
+        }));
+        kill_child(&mut child);
+        let output = child.wait_with_output().unwrap();
+        handle_child_output(r, &output);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("Enabled KVM manual dirty-log tracking"),
+            "expected KVM manual dirty-log to activate, stderr:\n{stderr}"
+        );
+
+        // 3. Restore incremental snapshot and verify all pre/post-failure dirty pages survived.
+        let api3 = format!("{}.3", temp_api_path(&guest.tmp_dir));
+        let ev3 = format!("{}.3", temp_event_monitor_path(&guest.tmp_dir));
+        let mut child = GuestCommand::new(&guest)
+            .args(["--api-socket", &api3])
+            .args(["--event-monitor", &format!("path={ev3}")])
+            .args([
+                "--restore",
+                &format!("source_url=file://{}", inc_dir.display()),
+            ])
+            .capture_output()
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_secs(10));
+        let r = std::panic::catch_unwind(|| {
+            let actual = guest
+                .ssh_command("sha256sum /dev/shm/before.bin /dev/shm/after.bin")
+                .unwrap();
+            assert_eq!(
+                actual.trim(),
+                expected.trim(),
+                "dirty pages lost after failed live migration followed by incremental snapshot"
+            );
+        });
+        kill_child(&mut child);
+        handle_child_output(r, &child.wait_with_output().unwrap());
+    }
+
     #[test]
     fn test_counters() {
         let focal = UbuntuDiskConfig::new(FOCAL_IMAGE_NAME.to_string());
@@ -11443,6 +11798,124 @@ mod live_migration {
         #[test]
         fn test_live_migration_basic() {
             _test_live_migration(false, false)
+        }
+
+        #[test]
+        fn test_live_migration_dirty_memory_converges() {
+            let focal = UbuntuDiskConfig::new(FOCAL_IMAGE_NAME.to_string());
+            let guest = Guest::new(Box::new(focal));
+            let src_api_socket = temp_api_path(&guest.tmp_dir);
+            let dest_api_socket = format!("{src_api_socket}.dest");
+            let migration_socket = guest
+                .tmp_dir
+                .as_path()
+                .join("live-migration-dirty.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+
+            let mut src_child = GuestCommand::new(&guest)
+                .args(["--log-stderr"])
+                .args(["--cpus", "boot=1"])
+                .args(["--memory", "size=512M"])
+                .args(["--kernel", direct_kernel_boot_path().to_str().unwrap()])
+                .args(["--cmdline", DIRECT_KERNEL_BOOT_CMDLINE])
+                .default_disks()
+                .args(["--net", guest.default_net_string().as_str()])
+                .args(["--api-socket", &src_api_socket])
+                .capture_output()
+                .spawn()
+                .unwrap();
+            let mut dest_child = GuestCommand::new(&guest)
+                .args(["--api-socket", &dest_api_socket])
+                .capture_output()
+                .spawn()
+                .unwrap();
+
+            let mut expected_static = String::new();
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                guest.wait_vm_boot(None).unwrap();
+                expected_static = guest
+                    .ssh_command(
+                        "dd if=/dev/urandom of=/dev/shm/mig_static.bin bs=1M count=4 status=none && \
+                         sha256sum /dev/shm/mig_static.bin",
+                    )
+                    .unwrap();
+
+                // Actively dirty new tmpfs pages *during* live migration (2s spans the 1s
+                // setup sleep plus bulk copy and initial dirty rounds) so multiple dirty-log
+                // passes run and must clear dirty bits to converge.
+                let writer = "\
+cat <<'EOF' > /dev/shm/dirty_writer.py
+import hashlib, time
+open('/dev/shm/mig_started', 'w').close()
+lines = []
+for i in range(25):
+    p = f'/dev/shm/chunk_{i}.bin'
+    data = bytes([(i * 37 + j) & 0xff for j in range(1024)]) * 1024
+    with open(p, 'wb') as f:
+        f.write(data)
+    lines.append(f'{hashlib.sha256(data).hexdigest()}  {p}\\n')
+    time.sleep(0.08)
+with open('/dev/shm/chunks.sha256', 'w') as f:
+    f.writelines(lines)
+open('/dev/shm/mig_done', 'w').close()
+EOF
+nohup python3 /dev/shm/dirty_writer.py >/dev/shm/dirty_writer.log 2>&1 </dev/null &";
+                guest.ssh_command(writer).unwrap();
+                guest
+                    .ssh_command(
+                        "for i in $(seq 1 50); do [ -f /dev/shm/mig_started ] && exit 0; sleep 0.1; done; exit 1",
+                    )
+                    .unwrap();
+
+                assert!(
+                    start_live_migration(
+                        &migration_socket,
+                        &src_api_socket,
+                        &dest_api_socket,
+                        false,
+                    ),
+                    "live migration failed to converge under active guest writes"
+                );
+            }));
+            if r.is_err() {
+                print_and_panic(src_child, dest_child, None, "Error during live migration");
+            }
+
+            thread::sleep(std::time::Duration::from_secs(3));
+            if !src_child.try_wait().unwrap().map_or(false, |s| s.success()) {
+                print_and_panic(
+                    src_child,
+                    dest_child,
+                    None,
+                    "source VM did not exit cleanly",
+                );
+            }
+            let src_output = src_child.wait_with_output().unwrap();
+            let src_stderr = String::from_utf8_lossy(&src_output.stderr);
+            assert!(
+                src_stderr.contains("Enabled KVM manual dirty-log tracking"),
+                "expected KVM manual dirty-log to activate, stderr:\n{src_stderr}"
+            );
+            assert!(
+                src_stderr.contains("Dirty memory migration 0 of 5"),
+                "expected dirty memory migration rounds to execute, stderr:\n{src_stderr}"
+            );
+
+            let r = std::panic::catch_unwind(|| {
+                let actual_static = guest
+                    .ssh_command("sha256sum /dev/shm/mig_static.bin")
+                    .unwrap();
+                assert_eq!(actual_static.trim(), expected_static.trim());
+                guest
+                    .ssh_command(
+                        "for i in $(seq 1 100); do [ -f /dev/shm/mig_done ] && sha256sum -c /dev/shm/chunks.sha256 && exit 0; sleep 0.1; done; cat /dev/shm/dirty_writer.log; exit 1",
+                    )
+                    .unwrap();
+            });
+            kill_child(&mut dest_child);
+            handle_child_output(r, &dest_child.wait_with_output().unwrap());
         }
 
         #[test]

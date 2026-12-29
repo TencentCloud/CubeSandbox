@@ -152,10 +152,6 @@ impl Default for HotplugMethod {
     }
 }
 
-fn default_memoryconfig_thp() -> bool {
-    true
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct MemoryConfig {
     pub size: u64,
@@ -177,7 +173,7 @@ pub struct MemoryConfig {
     pub prefault: bool,
     #[serde(default)]
     pub zones: Option<Vec<MemoryZoneConfig>>,
-    #[serde(default = "default_memoryconfig_thp")]
+    #[serde(default)]
     pub thp: bool,
     #[serde(default)]
     pub dirty_log: bool,
@@ -198,7 +194,7 @@ impl Default for MemoryConfig {
             hugepage_size: None,
             prefault: false,
             zones: None,
-            thp: true,
+            thp: false,
             dirty_log: false,
         }
     }

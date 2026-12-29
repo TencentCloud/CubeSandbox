@@ -26,7 +26,8 @@ use super::{Result, VsockError};
 use crate::get_host_address_range;
 use crate::vsock::defs::uapi;
 use virtio_queue::DescriptorChain;
-use vm_memory::{Address, GuestMemory};
+use vm_memory::bitmap::Bitmap;
+use vm_memory::{Address, GuestAddress, GuestMemory};
 use vm_virtio::{AccessPlatform, Translatable};
 // The vsock packet header is defined by the C struct:
 //
@@ -175,6 +176,8 @@ pub struct VsockPacket {
     hdr: *mut u8,
     buf: Option<*mut u8>,
     buf_size: usize,
+    hdr_gpa: GuestAddress,
+    buf_gpa: Option<GuestAddress>,
 }
 
 impl VsockPacket {
@@ -205,16 +208,16 @@ impl VsockPacket {
             return Err(VsockError::HdrDescTooSmall(head.len()));
         }
 
+        let hdr_gpa = head
+            .addr()
+            .translate_gva(access_platform, VSOCK_PKT_HDR_SIZE);
         let mut pkt = Self {
-            hdr: get_host_address_range(
-                desc_chain.memory(),
-                head.addr()
-                    .translate_gva(access_platform, VSOCK_PKT_HDR_SIZE),
-                VSOCK_PKT_HDR_SIZE,
-            )
-            .ok_or(VsockError::GuestMemory)?,
+            hdr: get_host_address_range(desc_chain.memory(), hdr_gpa, VSOCK_PKT_HDR_SIZE)
+                .ok_or(VsockError::GuestMemory)?,
             buf: None,
             buf_size: 0,
+            hdr_gpa,
+            buf_gpa: None,
         };
 
         // No point looking for a data/buffer descriptor, if the packet is zero-lengthed.
@@ -243,28 +246,25 @@ impl VsockPacket {
                 return Err(VsockError::BufDescTooSmall);
             }
             let buf_size = buf_desc.len() as usize;
+            let buf_gpa = buf_desc.addr().translate_gva(access_platform, buf_size);
             pkt.buf_size = buf_size;
+            pkt.buf_gpa = Some(buf_gpa);
             pkt.buf = Some(
-                get_host_address_range(
-                    desc_chain.memory(),
-                    buf_desc.addr().translate_gva(access_platform, buf_size),
-                    pkt.buf_size,
-                )
-                .ok_or(VsockError::GuestMemory)?,
+                get_host_address_range(desc_chain.memory(), buf_gpa, pkt.buf_size)
+                    .ok_or(VsockError::GuestMemory)?,
             );
         } else {
             let buf_size: usize = head.len() as usize - VSOCK_PKT_HDR_SIZE;
+            let buf_gpa = head
+                .addr()
+                .checked_add(VSOCK_PKT_HDR_SIZE as u64)
+                .unwrap()
+                .translate_gva(access_platform, buf_size);
             pkt.buf_size = buf_size;
+            pkt.buf_gpa = Some(buf_gpa);
             pkt.buf = Some(
-                get_host_address_range(
-                    desc_chain.memory(),
-                    head.addr()
-                        .checked_add(VSOCK_PKT_HDR_SIZE as u64)
-                        .unwrap()
-                        .translate_gva(access_platform, buf_size),
-                    buf_size,
-                )
-                .ok_or(VsockError::GuestMemory)?,
+                get_host_address_range(desc_chain.memory(), buf_gpa, buf_size)
+                    .ok_or(VsockError::GuestMemory)?,
             );
         }
 
@@ -297,52 +297,51 @@ impl VsockPacket {
             return Err(VsockError::HdrDescTooSmall(head.len()));
         }
 
-        // Prior to Linux v6.3 there are two descriptors
-        if head.has_next() {
+        let hdr_gpa = head
+            .addr()
+            .translate_gva(access_platform, VSOCK_PKT_HDR_SIZE);
+        let (buf_gpa, buf_size) = if head.has_next() {
+            // Prior to Linux v6.3 there are two descriptors
             let buf_desc = desc_chain.next().ok_or(VsockError::BufDescMissing)?;
             let buf_size = buf_desc.len() as usize;
-
-            Ok(Self {
-                hdr: get_host_address_range(
-                    desc_chain.memory(),
-                    head.addr()
-                        .translate_gva(access_platform, VSOCK_PKT_HDR_SIZE),
-                    VSOCK_PKT_HDR_SIZE,
-                )
-                .ok_or(VsockError::GuestMemory)?,
-                buf: Some(
-                    get_host_address_range(
-                        desc_chain.memory(),
-                        buf_desc.addr().translate_gva(access_platform, buf_size),
-                        buf_size,
-                    )
-                    .ok_or(VsockError::GuestMemory)?,
-                ),
+            (
+                buf_desc.addr().translate_gva(access_platform, buf_size),
                 buf_size,
-            })
+            )
         } else {
-            let buf_size: usize = head.len() as usize - VSOCK_PKT_HDR_SIZE;
-            Ok(Self {
-                hdr: get_host_address_range(
-                    desc_chain.memory(),
-                    head.addr()
-                        .translate_gva(access_platform, VSOCK_PKT_HDR_SIZE),
-                    VSOCK_PKT_HDR_SIZE,
-                )
-                .ok_or(VsockError::GuestMemory)?,
-                buf: Some(
-                    get_host_address_range(
-                        desc_chain.memory(),
-                        head.addr()
-                            .checked_add(VSOCK_PKT_HDR_SIZE as u64)
-                            .unwrap()
-                            .translate_gva(access_platform, buf_size),
-                        buf_size,
-                    )
-                    .ok_or(VsockError::GuestMemory)?,
-                ),
+            let buf_size = head.len() as usize - VSOCK_PKT_HDR_SIZE;
+            (
+                head.addr()
+                    .checked_add(VSOCK_PKT_HDR_SIZE as u64)
+                    .unwrap()
+                    .translate_gva(access_platform, buf_size),
                 buf_size,
-            })
+            )
+        };
+
+        Ok(Self {
+            hdr: get_host_address_range(desc_chain.memory(), hdr_gpa, VSOCK_PKT_HDR_SIZE)
+                .ok_or(VsockError::GuestMemory)?,
+            buf: Some(
+                get_host_address_range(desc_chain.memory(), buf_gpa, buf_size)
+                    .ok_or(VsockError::GuestMemory)?,
+            ),
+            buf_size,
+            hdr_gpa,
+            buf_gpa: Some(buf_gpa),
+        })
+    }
+
+    /// Marks the written RX header and payload ranges dirty in `mem`'s bitmap.
+    pub fn mark_dirty<M: GuestMemory>(&self, mem: &M) {
+        if let Ok(slice) = mem.get_slice(self.hdr_gpa, VSOCK_PKT_HDR_SIZE) {
+            slice.bitmap().mark_dirty(0, VSOCK_PKT_HDR_SIZE);
+        }
+        let payload_len = (self.len() as usize).min(self.buf_size);
+        if let (Some(buf_gpa), true) = (self.buf_gpa, payload_len > 0) {
+            if let Ok(slice) = mem.get_slice(buf_gpa, payload_len) {
+                slice.bitmap().mark_dirty(0, payload_len);
+            }
         }
     }
 
@@ -498,9 +497,8 @@ mod tests {
     use super::*;
     use crate::vsock::defs::MAX_PKT_BUF_SIZE;
     use crate::GuestMemoryMmap;
-    use virtio_bindings::bindings::virtio_ring::VRING_DESC_F_WRITE;
+    use virtio_bindings::bindings::virtio_ring::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
     use virtio_queue::QueueOwnedT;
-    use vm_memory::GuestAddress;
     use vm_virtio::queue::testing::VirtqDesc as GuestQDesc;
 
     macro_rules! create_context {
@@ -798,6 +796,84 @@ mod tests {
         for i in 0..pkt.buf().unwrap().len() {
             pkt.buf_mut().unwrap()[i] = (i % 0x100) as u8;
             assert_eq!(pkt.buf().unwrap()[i], (i % 0x100) as u8);
+        }
+    }
+
+    #[test]
+    fn test_rx_packet_mark_dirty() {
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let hdr_gpa = 0x0040_0000usize;
+        let buf_gpa = hdr_gpa + page_size;
+
+        // Two-descriptor RX layout (pre-Linux 6.3).
+        {
+            create_context!(test_ctx, handler_ctx);
+            handler_ctx.guest_rxvq.dtable[0].set(
+                hdr_gpa as u64,
+                VSOCK_PKT_HDR_SIZE as u32,
+                (VRING_DESC_F_WRITE | VRING_DESC_F_NEXT) as u16,
+                1,
+            );
+            handler_ctx.guest_rxvq.dtable[1].set(
+                buf_gpa as u64,
+                (page_size * 3) as u32,
+                VRING_DESC_F_WRITE as u16,
+                0,
+            );
+
+            let mut pkt = VsockPacket::from_rx_virtq_head(
+                &mut handler_ctx.handler.queues[0]
+                    .iter(&test_ctx.mem)
+                    .unwrap()
+                    .next()
+                    .unwrap(),
+                None,
+            )
+            .unwrap();
+            let region = test_ctx.mem.find_region(GuestAddress(0)).unwrap();
+            region.bitmap().reset();
+
+            let written = page_size + 128;
+            pkt.set_len(written as u32);
+            pkt.buf_mut().unwrap()[..written].fill(0x5A);
+            pkt.mark_dirty(&test_ctx.mem);
+
+            assert!(region.bitmap().dirty_at(hdr_gpa));
+            assert!(region.bitmap().dirty_at(buf_gpa));
+            assert!(region.bitmap().dirty_at(buf_gpa + page_size));
+            assert!(!region.bitmap().dirty_at(buf_gpa + page_size * 2));
+        }
+
+        // Single-descriptor RX layout (Linux 6.3+).
+        {
+            create_context!(test_ctx, handler_ctx);
+            handler_ctx.guest_rxvq.dtable[0].set(
+                hdr_gpa as u64,
+                (VSOCK_PKT_HDR_SIZE + page_size * 3) as u32,
+                VRING_DESC_F_WRITE as u16,
+                0,
+            );
+
+            let mut pkt = VsockPacket::from_rx_virtq_head(
+                &mut handler_ctx.handler.queues[0]
+                    .iter(&test_ctx.mem)
+                    .unwrap()
+                    .next()
+                    .unwrap(),
+                None,
+            )
+            .unwrap();
+            let region = test_ctx.mem.find_region(GuestAddress(0)).unwrap();
+            region.bitmap().reset();
+
+            let written = page_size + 128;
+            pkt.set_len(written as u32);
+            pkt.buf_mut().unwrap()[..written].fill(0xA5);
+            pkt.mark_dirty(&test_ctx.mem);
+
+            assert!(region.bitmap().dirty_at(hdr_gpa));
+            assert!(region.bitmap().dirty_at(hdr_gpa + page_size));
+            assert!(!region.bitmap().dirty_at(hdr_gpa + page_size * 2));
         }
     }
 }

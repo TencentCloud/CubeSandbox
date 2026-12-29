@@ -184,6 +184,10 @@ pub enum HypervisorVmError {
     ///
     #[error("Failed to get dirty log: {0}")]
     GetDirtyLog(#[source] anyhow::Error),
+    #[error("Failed to enable manual dirty log protect2: {0}")]
+    EnableManualDirtyLogProtect2(#[source] anyhow::Error),
+    #[error("Failed to clear dirty log: {0}")]
+    ClearDirtyLog(#[source] anyhow::Error),
     ///
     /// Assert virtual interrupt error
     ///
@@ -324,6 +328,14 @@ pub trait Vm: Send + Sync + Any {
     fn stop_dirty_log(&self) -> Result<()>;
     /// Get dirty pages bitmap
     fn get_dirty_log(&self, slot: u32, base_gpa: u64, memory_size: u64) -> Result<Vec<u64>>;
+    /// Enable KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 (bit 0); returns false if unsupported.
+    fn enable_manual_dirty_log_protect2(&self) -> Result<bool> {
+        Ok(false)
+    }
+    /// Clear dirty bits and re-arm tracking for pages set in `bitmap`.
+    fn clear_dirty_log(&self, _slot: u32, _memory_size: u64, _bitmap: &[u64]) -> Result<()> {
+        Ok(())
+    }
     #[cfg(feature = "tdx")]
     /// Initalize TDX on this VM
     fn tdx_init(&self, _cpuid: &[CpuIdEntry], _max_vcpus: u32) -> Result<()> {

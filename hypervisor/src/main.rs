@@ -900,7 +900,7 @@ mod unit_tests {
                 hugepage_size: None,
                 prefault: false,
                 zones: None,
-                thp: true,
+                thp: false,
                 dirty_log: false,
             },
             payload: Some(PayloadConfig {
