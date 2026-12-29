@@ -472,10 +472,10 @@ fn run() -> Result<i32, String> {
     } else {
         None
     };
-    let sig_read = match install_signal_handlers() {
-        Ok(fd) => fd,
-        Err(err) => return fail_startup(&mut notify, err),
-    };
+    // SAFETY: Ignoring SIGPIPE is async-signal-safe and standard for network daemons.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
     let AppConfig {
         common,
         frontend,
@@ -508,6 +508,10 @@ fn run() -> Result<i32, String> {
     ) {
         Ok(backend) => backend,
         Err(err) => return fail_startup(&mut notify, err.message),
+    };
+    let sig_read = match install_signal_handlers() {
+        Ok(fd) => fd,
+        Err(err) => return fail_startup(&mut notify, err),
     };
     let server = match config::start_frontend(&frontend, &common, std::sync::Arc::clone(&backend)) {
         Ok(server) => server,

@@ -250,21 +250,20 @@ impl OverlayBackend {
         shared_io_timeout: Option<Duration>,
     ) -> Result<Self> {
         let local_abs = fs::canonicalize(local_dir).map_err(|e| Error::from_io("local-dir", e))?;
-        let shared_abs =
-            fs::canonicalize(shared_dir).map_err(|e| Error::from_io("shared-dir", e))?;
-        if local_abs == shared_abs {
-            return Err(Error::einval(
-                "local-dir and shared-dir must be different directories",
-            ));
-        }
-        if !local_abs.is_dir() || !shared_abs.is_dir() {
+        if !local_abs.is_dir() {
             return Err(Error::einval(
                 "local-dir and shared-dir must be directories",
             ));
         }
         let shutdown = Arc::new(ShutdownSignal::new());
         let policy = SharedRetryPolicy::daemon(shared_io_timeout, Arc::clone(&shutdown));
-        let dir_store = DirectoryShared::open_with_policy(&shared_abs, policy)?;
+        let dir_store = DirectoryShared::open_with_policy(shared_dir, policy)?;
+        let shared_abs = dir_store.canonical_path().to_path_buf();
+        if local_abs == shared_abs {
+            return Err(Error::einval(
+                "local-dir and shared-dir must be different directories",
+            ));
+        }
         let shared_mount = Some(dir_store.mount_fingerprint().clone());
         let shared_store = Arc::new(dir_store);
         finish_open(

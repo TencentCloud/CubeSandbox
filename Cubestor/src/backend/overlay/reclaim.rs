@@ -813,7 +813,10 @@ impl<'a> ReclaimDirectory<'a> {
 }
 
 fn is_mount_loss_errno(errno: Option<i32>) -> bool {
-    matches!(errno, Some(libc::ENOTCONN) | Some(libc::ENODEV))
+    matches!(
+        errno,
+        Some(libc::ENOTCONN) | Some(libc::ECONNABORTED) | Some(libc::ENODEV)
+    )
 }
 
 fn classify_shared_open_error(
@@ -828,6 +831,7 @@ fn classify_shared_open_error(
         && matches!(
             error.raw_os_error(),
             Some(libc::ENOTCONN)
+                | Some(libc::ECONNABORTED)
                 | Some(libc::ENODEV)
                 | Some(libc::ENOENT)
                 | Some(libc::EIO)
@@ -859,6 +863,7 @@ fn is_store_unhealthy_errno(errno: i32) -> bool {
         errno,
         libc::EBADF
             | libc::ENOTCONN
+            | libc::ECONNABORTED
             | libc::ENODEV
             | libc::ESTALE
             | libc::ETIMEDOUT
@@ -876,7 +881,8 @@ fn is_store_unhealthy_io(error: &io::Error) -> bool {
     error.raw_os_error().is_some_and(is_store_unhealthy_errno)
         || matches!(
             error.kind(),
-            io::ErrorKind::ConnectionRefused
+            io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::ConnectionRefused
                 | io::ErrorKind::ConnectionReset
                 | io::ErrorKind::BrokenPipe
                 | io::ErrorKind::NotConnected
@@ -3052,7 +3058,13 @@ mod tests {
         write_image(&dirs.local, "orphan", "", 0, 0, 0, 0, true);
         let stop = AtomicBool::new(false);
 
-        for errno in [libc::ENOTCONN, libc::ETIMEDOUT, libc::EXDEV, libc::EBADF] {
+        for errno in [
+            libc::ENOTCONN,
+            libc::ECONNABORTED,
+            libc::ETIMEDOUT,
+            libc::EXDEV,
+            libc::EBADF,
+        ] {
             let store = ErrorStore { open_errno: errno };
             let mut tracker = OrphanTracker::new();
             tracker.observe_absent("orphan", Instant::now(), Duration::from_secs(60));

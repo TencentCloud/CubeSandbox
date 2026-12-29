@@ -579,7 +579,11 @@ fn pread_full_checked(
 fn is_stale_io(err: &io::Error) -> bool {
     matches!(
         err.raw_os_error(),
-        Some(libc::EBADF) | Some(libc::ENOTCONN) | Some(libc::ESTALE) | Some(libc::ENODEV)
+        Some(libc::EBADF)
+            | Some(libc::ENOTCONN)
+            | Some(libc::ECONNABORTED)
+            | Some(libc::ESTALE)
+            | Some(libc::ENODEV)
     )
 }
 
@@ -588,6 +592,7 @@ pub(super) fn is_transient_errno(errno: i32) -> bool {
         errno,
         libc::EBADF
             | libc::ENOTCONN
+            | libc::ECONNABORTED
             | libc::ESTALE
             | libc::ENODEV
             | libc::EIO
@@ -609,7 +614,8 @@ fn is_transient_io(err: &io::Error) -> bool {
     } else {
         matches!(
             err.kind(),
-            io::ErrorKind::ConnectionRefused
+            io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::ConnectionRefused
                 | io::ErrorKind::ConnectionReset
                 | io::ErrorKind::BrokenPipe
                 | io::ErrorKind::NotConnected
@@ -863,13 +869,112 @@ struct SharedMountState {
 impl SharedMountState {
     fn open(path: PathBuf, policy: SharedRetryPolicy) -> io::Result<Self> {
         let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
-        let fd = open_path(&path, flags, 0)?;
-        let st = fstat_fd(fd.as_raw_fd())?;
-        check_fd_type(&st, true)?;
-        let fingerprint = MountFingerprint::from_dirfd(fd.as_raw_fd())?;
+        let deadline = policy.timeout.map(|d| Instant::now() + d);
+        let mut backoff = REOPEN_BACKOFF;
+        let mut saw_stale_mount = false;
+        let (canonical_path, fd, st, fingerprint) = loop {
+            let opened = match open_path(&path, flags, 0) {
+                Ok(fd) => fd,
+                Err(err)
+                    if !policy.is_fast_fail()
+                        && (is_stale_io(&err) || (saw_stale_mount && is_dir_open_wait(&err))) =>
+                {
+                    if !saw_stale_mount {
+                        saw_stale_mount = true;
+                        observe::warn(format_args!(
+                            "shared directory {} is stale at startup ({}), waiting for remount",
+                            path.display(),
+                            err
+                        ));
+                    }
+                    policy.sleep_or_abort(backoff, deadline)?;
+                    backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            let st = match fstat_fd(opened.as_raw_fd()) {
+                Ok(st) => st,
+                Err(err)
+                    if !policy.is_fast_fail()
+                        && (is_stale_io(&err) || (saw_stale_mount && is_transient_io(&err))) =>
+                {
+                    if !saw_stale_mount {
+                        saw_stale_mount = true;
+                        observe::warn(format_args!(
+                            "shared directory {} is stale at startup ({}), waiting for remount",
+                            path.display(),
+                            err
+                        ));
+                    }
+                    policy.sleep_or_abort(backoff, deadline)?;
+                    backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            check_fd_type(&st, true)?;
+            let fingerprint = match MountFingerprint::from_dirfd(opened.as_raw_fd()) {
+                Ok(fp) => fp,
+                Err(err)
+                    if !policy.is_fast_fail()
+                        && (is_stale_io(&err) || (saw_stale_mount && is_transient_io(&err))) =>
+                {
+                    if !saw_stale_mount {
+                        saw_stale_mount = true;
+                        observe::warn(format_args!(
+                            "shared directory {} is stale at startup ({}), waiting for remount",
+                            path.display(),
+                            err
+                        ));
+                    }
+                    policy.sleep_or_abort(backoff, deadline)?;
+                    backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            if saw_stale_mount && !fingerprint.expect_mountpoint {
+                // The stale mount was detached (e.g. `fusermount -uz`) and the
+                // replacement mount is not up yet. Do not latch onto the bare
+                // underlying directory.
+                policy.sleep_or_abort(backoff, deadline)?;
+                backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
+                continue;
+            }
+            let canonical_path = match std::fs::canonicalize(&path) {
+                Ok(p) => p,
+                Err(err)
+                    if !policy.is_fast_fail()
+                        && (is_stale_io(&err) || (saw_stale_mount && is_dir_open_wait(&err))) =>
+                {
+                    if !saw_stale_mount {
+                        saw_stale_mount = true;
+                        observe::warn(format_args!(
+                            "shared directory {} is stale at startup ({}), waiting for remount",
+                            path.display(),
+                            err
+                        ));
+                    }
+                    policy.sleep_or_abort(backoff, deadline)?;
+                    backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            if saw_stale_mount {
+                observe::warn(format_args!(
+                    "shared directory {} remounted at startup (dev {}, mnt_id {:?})",
+                    canonical_path.display(),
+                    st.st_dev,
+                    fingerprint.initial_mnt_id
+                ));
+            }
+            break (canonical_path, opened, st, fingerprint);
+        };
         let mnt_id = fingerprint.initial_mnt_id;
         Ok(Self {
-            path,
+            path: canonical_path,
             fingerprint,
             policy,
             mount_gen: AtomicU64::new(1),
@@ -1201,16 +1306,21 @@ impl DirectoryShared {
         &self.mount.fingerprint
     }
 
+    pub fn canonical_path(&self) -> &Path {
+        &self.mount.path
+    }
+
     /// Open `name` inside this directory. `flags` are passed to `openat`.
     pub fn open_file(&self, name: &str, flags: i32, mode: u32) -> io::Result<DirectoryVolume> {
         if !valid_storage_name(name) {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
         let is_create = (flags & libc::O_CREAT) != 0;
-        let (fd, dir_snap) = self
-            .mount
-            .with_dir_fd(!is_create, |dirfd| openat_fd(dirfd, name, flags, mode))?;
-        let st = fstat_fd(fd.as_raw_fd())?;
+        let ((fd, st), dir_snap) = self.mount.with_dir_fd(!is_create, |dirfd| {
+            let fd = openat_fd(dirfd, name, flags, mode)?;
+            let st = fstat_fd(fd.as_raw_fd())?;
+            Ok((fd, st))
+        })?;
         check_fd_type(&st, false)?;
         let reopen_flags = flags & !(libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC);
         Ok(DirectoryVolume {
@@ -1264,13 +1374,6 @@ impl SharedStore for DirectoryShared {
         let volume = self
             .open_file(name, flags, 0)
             .map_err(|e| Error::from_io(&format!("open shared {name}"), e))?;
-        let stat = fstat_fd(volume.as_raw_fd())
-            .map_err(|e| Error::from_io(&format!("fstat shared {name}"), e))?;
-        if (stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
-            return Err(Error::einval(format!(
-                "shared {name} is not a regular file"
-            )));
-        }
         Ok(Box::new(volume))
     }
 
@@ -3303,6 +3406,39 @@ mod tests {
             }
             assert!(can_defer());
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn econnaborted_is_classified_as_stale_and_recovers_transparently() {
+        let abort_err = io::Error::from_raw_os_error(libc::ECONNABORTED);
+        assert!(is_stale_io(&abort_err));
+        assert!(is_transient_errno(libc::ECONNABORTED));
+        assert!(is_transient_io(&abort_err));
+        assert!(is_transient_io(&io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "fuse aborted",
+        )));
+
+        let dir = temp_dir("econnaborted-recover");
+        std::fs::write(dir.join("vol"), b"fuse-aborted").unwrap();
+        let raw = FaultyStore::new(&dir);
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let recovering = RecoveringSharedStore::new(
+            Arc::clone(&raw) as Arc<dyn SharedStore>,
+            SharedRetryPolicy::daemon(Some(Duration::from_secs(2)), shutdown),
+        );
+
+        *lock_unpoison(&raw.fail_reads_with) = Some(libc::ECONNABORTED);
+        let vol = recovering.open_volume("vol", false).unwrap();
+        // Clear fault so reopen succeeds with a fresh handle.
+        *lock_unpoison(&raw.fail_reads_with) = None;
+
+        let mut buf = [0u8; 12];
+        vol.read_at(0, &mut buf).unwrap();
+        assert_eq!(&buf, b"fuse-aborted");
+        assert_eq!(vol.mount_generation(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
