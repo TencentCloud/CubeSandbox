@@ -67,6 +67,9 @@ end
 
 local map_fd = create_session_map()
 if map_fd < 0 then
+    if os.getenv("CUBE_EGRESS_REQUIRE_BPF") == "1" then
+        error("cube-egress bpf_session_map_test.lua: BPF_MAP_CREATE unavailable")
+    end
     print("cube-egress bpf_session_map_test.lua SKIP: BPF_MAP_CREATE unavailable")
     os.exit(0)
 end

@@ -182,7 +182,7 @@ help:
 	@printf "  redisx-test   Run Redis Cluster unit tests on the host\n"
 	@printf "  proto-test    Run pkgs/proto unit tests on the host\n"
 	@printf "  cubebench-test Run CubeBench tests\n"
-	@printf "  cubeegress-test Run CubeEgress iptables-init, start, and Lua tests\n"
+	@printf "  cubeegress-test Run CubeEgress iptables-init, start, Lua, and privileged BPF tests\n"
 	@printf "  agent-test    Run cube-agent unit tests in Docker\n"
 	@printf "  hypervisor-test Run hypervisor --lib --bins unit tests in Docker\n"
 	@printf "  guest-kernel  Build guest kernel vmlinux/Image (KERNEL_SRC=...; native or cross x86_64<->aarch64)\n"
@@ -581,6 +581,7 @@ cubeegress-test:
 	bash CubeEgress/tests/cube-egress-iptables-init_test.sh
 	bash CubeEgress/tests/test_start.sh
 	$(MAKE) -C CubeEgress test-lua
+	$(MAKE) -C CubeEgress test-lua-bpf
 
 # cubevs-test runs the CubeNet/cubevs module's own unit tests (dataplane policy,
 # DNS learning, migration, dump, classify), which the cubelet targets never

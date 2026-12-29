@@ -34,9 +34,24 @@ test-lua:
 		luajit tests/port_scheme_extra_test.lua && \
 		luajit tests/metrics_test.lua && \
 		luajit tests/bpf_session_test.lua && \
+		luajit tests/bpf_seccomp_filter_test.lua && \
 		luajit tests/bpf_session_map_test.lua && \
 		luajit tests/bpf_seccomp_test.lua && \
 		luajit tests/l3_fallback_test.lua
+
+.PHONY: test-lua-bpf
+test-lua-bpf:
+	$(Q)command -v luajit >/dev/null || { echo "error: luajit is required; CubeEgress Lua uses LuaJIT FFI"; exit 1; }; \
+		if CUBE_EGRESS_REQUIRE_BPF=1 luajit tests/bpf_session_map_test.lua && \
+		   CUBE_EGRESS_REQUIRE_BPF=1 luajit tests/bpf_seccomp_test.lua; then \
+			:; \
+		elif [ "$$(id -u)" -ne 0 ] && sudo -n true >/dev/null 2>&1; then \
+			sudo -E env PATH="$$PATH" CUBE_EGRESS_REQUIRE_BPF=1 luajit tests/bpf_session_map_test.lua && \
+			sudo -E env PATH="$$PATH" CUBE_EGRESS_REQUIRE_BPF=1 luajit tests/bpf_seccomp_test.lua; \
+		else \
+			echo "error: bpf map/seccomp tests require BPF_MAP_CREATE privileges"; \
+			exit 1; \
+		fi
 
 .PHONY: test-websocket
 test-websocket: build

@@ -306,6 +306,11 @@ local function build_bpf_filter(allow_obj_get)
     return insn
 end
 
+-- Test hook: build the classic BPF program without installing it.
+function _M._build_bpf_filter(allow_obj_get)
+    return build_bpf_filter(allow_obj_get)
+end
+
 local function prctl(option, arg2, arg3, arg4, arg5)
     local nr = prctl_syscall_nr()
     if not nr then
