@@ -41,14 +41,9 @@ CA_KEY="${CA_DIR}/cube-root-ca.key"
 PH_CERT="${CA_DIR}/placeholder.crt"
 PH_KEY="${CA_DIR}/placeholder.key"
 
-# uid 8049 is the cube-proxy worker uid baked into the CubeEgress image
-# (matches scripts/cube-egress-iptables-init.sh PROXY_UID and the
-# Dockerfile's `addgroup -g 8049 / adduser -u 8049`). The CA key needs
-# to be readable by that uid AT RUNTIME (in the container), so on the
-# host we set group=8049 + mode 0640. The host doesn't need a real
-# cube-proxy account; only the numeric gid matters once the file is
-# bind-mounted into the container.
-WORKER_UID="${CUBE_EGRESS_WORKER_UID:-8049}"
+# CA keys stay root:8049 mode 0640. CubeEgress workers stay root, so
+# uid 0 can read those keys. Keep the historical group so existing hosts
+# and CUBE_EGRESS_WORKER_GID overrides continue to install the same mode.
 WORKER_GID="${CUBE_EGRESS_WORKER_GID:-8049}"
 
 TEMP_FILES=()
@@ -217,11 +212,12 @@ ls -la "${CA_DIR}" >&2
 
 # Also create the audit log dir so the container's start.sh chown step
 # is a no-op rather than a fresh chown (and CAP_CHOWN failure path).
+# Workers stay root, so the audit dir is owned by root.
 AUDIT_DIR="${CUBE_EGRESS_AUDIT_DIR:-/data/log/cube-egress}"
 mkdir -p "${AUDIT_DIR}"
-chown "${WORKER_UID}:${WORKER_GID}" "${AUDIT_DIR}"
+chown 0:0 "${AUDIT_DIR}"
 chmod 0755 "${AUDIT_DIR}"
-log "audit dir ${AUDIT_DIR} ready (owner ${WORKER_UID}:${WORKER_GID})"
+log "audit dir ${AUDIT_DIR} ready (owner 0:0)"
 
 # Wait for Cubelet's embedded network runtime policy bootstrap endpoint before
 # letting cube-egress start. cube-egress's lua/init_worker_phase fires

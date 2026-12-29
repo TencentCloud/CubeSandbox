@@ -357,6 +357,11 @@ check_memory
 check_glibc
 check_cgroup_cpu
 check_bpf_fs
+if [ "$CHECK_BPF_FS" = "true" ]; then
+  host_mount_sh "mkdir -p /sys/fs/bpf/cube-egress && chmod 0700 /sys/fs/bpf/cube-egress" \
+    || fail "cannot create host /sys/fs/bpf/cube-egress"
+  log "cube-egress bpffs directory ready"
+fi
 check_cidr_conflict
 check_host_ports
 check_cubecow_deps

@@ -12,6 +12,7 @@
 
 - **x86_64** 或 **aarch64**（ARM64）架构的 Linux 机器
 - **Linux 内核版本 ≥ 5.4**（`uname -r`）
+- **CubeEgress**：计算节点 Linux 内核 **≥ 5.4.259**。见[出网安全代理 · 宿主机内核](./security-proxy.md#宿主机内核)。
 - `/dev/kvm` 存在且可读写（`ls -la /dev/kvm`）
 - 有 **root 权限**
 - **Docker** 已安装并正常运行

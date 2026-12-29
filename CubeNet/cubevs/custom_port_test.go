@@ -26,7 +26,7 @@ func TestExpandDefaultPortSet(t *testing.T) {
 }
 
 func TestBuildV3EntriesL7ExplicitPorts(t *testing.T) {
-	// L7 with explicit (port, scheme) tuples -> one /48 entry per tuple,
+	// L7 with explicit (port, scheme) tuples -> one /58 entry per tuple,
 	// each carrying scheme + expiry, ip in network byte order.
 	const ip uint32 = 0x01020304
 	const expires uint64 = 1234
@@ -40,8 +40,11 @@ func TestBuildV3EntriesL7ExplicitPorts(t *testing.T) {
 	}
 	got := map[uint16]uint8{}
 	for _, e := range entries {
-		if e.key.Prefixlen != 48 {
-			t.Fatalf("key.Prefixlen=%d, want 48 (exact ip+port)", e.key.Prefixlen)
+		if e.key.Prefixlen != 58 {
+			t.Fatalf("key.Prefixlen=%d, want 58 (exact ip+port+tcp)", e.key.Prefixlen)
+		}
+		if e.key.Proto != ipprotoTCP {
+			t.Fatalf("key.Proto=%d, want TCP", e.key.Proto)
 		}
 		if e.key.IP != ip {
 			t.Fatalf("key.IP=0x%08x, want 0x%08x", e.key.IP, ip)
@@ -64,14 +67,14 @@ func TestBuildV3EntriesL7ExplicitPorts(t *testing.T) {
 
 func TestBuildV3EntriesL7DefaultExpansion(t *testing.T) {
 	// L7 with no port set -> default {80/http, 443/https} expansion,
-	// both as /48 exact entries.
+	// both as /58 exact entries.
 	entries := buildV3Entries(lpmKey{Prefixlen: 32, IP: 0x01020304}, netPolicyFlagL7Required, nil, 0)
 	if got, want := len(entries), 2; got != want {
 		t.Fatalf("len(entries)=%d, want 2 (default {80,443})", got)
 	}
 	for _, e := range entries {
-		if e.key.Prefixlen != 48 {
-			t.Fatalf("key.Prefixlen=%d, want 48", e.key.Prefixlen)
+		if e.key.Prefixlen != 58 {
+			t.Fatalf("key.Prefixlen=%d, want 58", e.key.Prefixlen)
 		}
 	}
 }

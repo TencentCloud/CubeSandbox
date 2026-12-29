@@ -404,6 +404,10 @@ func Init(params Params) (retErr error) {
 		return err
 	}
 
+	if err := pinIngressSessionsForCubeEgress(); err != nil {
+		return fmt.Errorf("CubeEgress export pin failed: %w", err)
+	}
+
 	if !generationExists {
 		if err := migratePersistentPolicyMaps(); err != nil {
 			// The deferred cleanup above removes the new pins on error;

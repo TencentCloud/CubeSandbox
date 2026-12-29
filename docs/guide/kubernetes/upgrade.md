@@ -12,6 +12,8 @@ CubeSandbox control-plane services run as stateless Deployments and roll with st
 
 ::: tip Before you upgrade
 - **Preserve egress settings:** Back up each node's `Cubelet/dynamicconf/conf.yaml`. Same-node upgrades preserve node-local network settings, including `common.dns_learn_server_ip_check_enabled` (missing key staged as `false`). After upgrade the node keeps the previous DNS learning path until an operator sets that key to `true`. See [platform global egress policy](../network-policy.md#platform-global-egress-policy). Keep DNS and `cubeNode.operatorAllowOut` in `-f runtime-values.yaml` on every upgrade; use `[]` to clear operator grants.
+- **Compute-node kernel:** CubeEgress requires Linux kernel **≥ 5.4.259** on compute nodes. See [Egress Proxy · Host kernel](../security-proxy.md#host-kernel).
+- **Upgrade Cubelet and CubeEgress together:** Shared-IP L3 fallback is written by CubeVS into `ingress_sessions` and read by CubeEgress. In the same compute-node upgrade, apply the new chart and bump `images.nodeInit`, `images.cubelet`, and `images.cubeEgress`. The chart mounts only the host directory `/sys/fs/bpf/cube-egress` into CubeEgress, and node-init creates that directory. CubeEgress keeps `CAP_SYS_ADMIN` and root workers so it can look up `ingress_sessions`. The chart sets CubeEgress `seccompProfile: RuntimeDefault`; Docker and containerd RuntimeDefault allow `bpf()` when the container has `CAP_SYS_ADMIN`. Cubelet still pins `ingress_sessions` at `/sys/fs/bpf/ingress_sessions` and publishes a second pin of the same map at `/sys/fs/bpf/cube-egress/ingress_sessions`. After that subdirectory is mounted at `/sys/fs/bpf`, CubeEgress sees `/sys/fs/bpf/ingress_sessions`. After opening that map, the master process and worker 0 allow lookup, `BPF_OBJ_GET`, and map info so a replaced export pin can trigger a reload; other workers may only lookup. CubeEgress waits up to 10 seconds for the host export pin `/sys/fs/bpf/cube-egress/ingress_sessions` (container path `/sys/fs/bpf/ingress_sessions`). If that pin is still missing, named L7 rules keep serving, L3 fallback stays closed, and `/admin/v1/health` reports `fallback_ready: false`. When the pin later appears, worker 0 reloads nginx. After Cubelet recover re-attaches the TAP program, it converges leftover `/56` and `/48` L7 rows to `/58` and bumps `policy_version` only when that rewrite happened, so established L7 sessions restamp. Until that converge finishes, a leftover `/56` or `/48` L7 row can hide a shorter L3 allow during the `/56` fallback lookup.
 - **Upgrading from `v0.9.0` or earlier:** Introduces node-local `global_deny_out` configured in `Cubelet/dynamicconf/conf.yaml` (`common.global_egress_policy`, hot-reloaded by Cubelet; `deny_enabled` defaults to `false`) and the DNS learning server IP check (`common.dns_learn_server_ip_check_enabled`; missing key staged as `false` on upgrade). Node-local `cubeNode.operatorAllowOut` (`common.operator_allow_out`) remains supported for both fresh installs and upgrades (supporting IPv4 CIDRs as well as `<ip>[/32]:<port>:tcp|udp` and `<ip>[/32]:icmp`), layered into sandbox-level `allow_out_v3` while preserving L7 interception. As in `v0.9.0`, effective IPv4 resolvers (default or custom) receive sandbox UDP/TCP 53 grants on demand when domain or L7 domain rules are configured. Before enabling per-node denies (`deny_enabled: true`), ensure `deny_out` does not cover required DNS resolvers or `operatorAllowOut` targets. After the upgrade, set `dns_learn_server_ip_check_enabled: true` on a canary node and verify `dns_learn_ipchk` before rolling the check out. See the [upgrade plan](../network-policy.md#upgrade-from-v0-9-0).
 - **Upgrading from `v0.8.0` or earlier to `v0.9.0`**: Compute workloads moved from legacy DaemonSets to per-node StatefulSets, so existing sandboxes on old nodes cannot be preserved across the upgrade. See [Migrating from legacy DaemonSets (`v0.8.0` to `v0.9.0`)](#migrating-from-legacy-daemonsets) first.
 - If your upgrade includes database schema changes (especially upgrading PostgreSQL from `v0.8.0` or earlier), review [Database and version migration notes](#database-and-version-migration-notes) first.
@@ -78,12 +80,18 @@ Update the target image `tag` values in your local `runtime-values.yaml` (the sa
 images:
   cubelet:
     tag: v0.9.1
+  cubeEgress:
+    tag: v0.9.1
+  nodeInit:
+    tag: v0.9.1
   # Add control-plane or toolchain tags only if upgrading them together, e.g.:
   # master:
   #   tag: v0.9.1
   # cubeShim:
   #   tag: v0.9.1
 ```
+
+This release's shared-IP L3 fallback needs those three tags in the same compute-node upgrade. See the tip at the top of this page.
 
 Keep batch filters out of `runtime-values.yaml`. Put this release's scope in a separate file, for example `rollout-green.yaml`:
 
@@ -219,6 +227,8 @@ The Operator manages the following per-node workloads. For routine releases, **c
 | Component to upgrade | Workload | Values image key | Recreates Big Pod? |
 | --- | --- | --- | --- |
 | `cubelet` (includes embedded network runtime) | **Big Pod** (`cube-node` StatefulSet) | `images.cubelet` | **Yes** |
+| `cube-egress` (L7 proxy) | **Big Pod** (`cube-node` StatefulSet) | `images.cubeEgress` | **Yes** |
+| `cube-egress-net` (host TPROXY rules) | **Big Pod** (`cube-node` StatefulSet) | `images.cubeEgressNet` | **Yes** |
 | `wait-node-prep` init / Bootstrap ready marker | **Big Pod** / **Bootstrap** / **JuiceFS** / **Cubestor** | `images.waitNodePrep` | **Yes** |
 | shim / kernel / guest artifacts / sandbox agent disk | **Installer** (`cube-node-installer`) | `images.cubeShim`, `images.cubeKernel`, `images.cubeGuest`, `images.cubeAgent` | No |
 | node-init / node preflight logic | **Bootstrap** (`cube-node-bootstrap`) | `images.nodeInit` | No |
@@ -226,6 +236,8 @@ The Operator manages the following per-node workloads. For routine releases, **c
 | Node-local JuiceFS mount | **JuiceFS** (`cube-juicefs`) | `images.juicefs` | Only if the Big Pod template also changes; both share one pause/resume cycle |
 | Node-local Cubestor mount & daemon | **Cubestor** (`cube-cubestor`) | `images.cubestord`, `images.juicefs` | Only if the Big Pod template also changes; both share one pause/resume cycle |
 | Node telemetry | **Node Collector** (`node-otelcol`) | `observability.otelCollector.image` | No |
+
+This release's shared-IP L3 fallback needs `images.cubelet` and `images.cubeEgress` bumped together in the same compute-node upgrade, plus `images.nodeInit` so bootstrap creates `/sys/fs/bpf/cube-egress`. See the tip at the top of this page.
 
 ### Other changes that recreate the Big Pod
 

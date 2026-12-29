@@ -16,7 +16,7 @@ Before installing on the target nodes, complete the following preparation steps 
 
 Target host requirements are identical to an online deployment (see [Quick Start — Prerequisites](./quickstart.md#prerequisites)):
 
-- **Architecture & OS**: `x86_64` or `aarch64` Linux, Linux kernel **>= 5.4** (`uname -r`), `glibc >= 2.31`, with `root` access.
+- **Architecture & OS**: `x86_64` or `aarch64` Linux, Linux kernel **>= 5.4** (`uname -r`), `glibc >= 2.31`, with `root` access. CubeEgress requires the compute-node kernel to be **>= 5.4.259**. See [Egress Proxy · Host kernel](./security-proxy.md#host-kernel).
 - **Memory**: at least **8 GB** RAM (enforced by a hard preflight check; installation aborts below this threshold).
 - **Disk**: `/data/cubelet` must reside on an **XFS** filesystem with at least **50 GB** free space.
 - **Virtualization (KVM / PVM)**:

@@ -24,7 +24,7 @@ After deployment, you will have a fully functional Cube Sandbox instance with:
 
 | Requirement | Notes |
 |-------------|-------|
-| Linux | Kernel ≥ 5.4 (`uname -r`); OpenCloudOS 9 (recommended) or Ubuntu 22.04+ |
+| Linux | Kernel ≥ 5.4 (`uname -r`); CubeEgress on compute nodes requires kernel ≥ 5.4.259 (see [Egress Proxy · Host kernel](./security-proxy.md#host-kernel)); OpenCloudOS 9 (recommended) or Ubuntu 22.04+ |
 | Docker | Must be installed and running |
 | root access | `install.sh` requires root privileges |
 | DNS routing | `systemd-resolved` (preferred) or `NetworkManager + dnsmasq` |

@@ -64,6 +64,11 @@ ensure_file "${CA_DIR}/cube-root-ca.key"
 ensure_file "${CA_DIR}/placeholder.crt"
 ensure_file "${CA_DIR}/placeholder.key"
 
+# The container start script waits briefly for the export pin
+# /sys/fs/bpf/cube-egress/ingress_sessions. A missing pin no longer
+# blocks this unit: named L7 still serves and L3 fallback stays closed
+# until CubeEgress reloads after the pin appears.
+
 # Prefer an exact local image reference. This supports preloaded/offline images
 # and avoids unnecessary registry access for CUBE_SANDBOX_CUBE_EGRESS_IMAGE.
 if docker_image_exists "${CUBE_EGRESS_IMAGE}"; then
@@ -79,28 +84,35 @@ docker_rm_if_exists "${CUBE_EGRESS_CONTAINER}"
 # tmpfs for /var/run/openresty: nginx master mkdir's its temp dirs
 # there at startup with CAP_CHOWN; image-time ownership is irrelevant.
 # Capability set is a tight subset:
+#   SYS_ADMIN          bpf() lookup of ingress_sessions; workers stay root
 #   NET_ADMIN          IP_TRANSPARENT setsockopt
 #   NET_RAW            raw sockets (TPROXY listener path)
 #   NET_BIND_SERVICE   bind <1024 not actually needed but harmless;
 #                      kept to match the operator-pasted command
-#   CHOWN/SETUID/SETGID  master->worker uid 8049 transition
-#   DAC_READ_SEARCH    read CA key under root:8049 mode 0640 from
-#                      uid 0 (DAC_OVERRIDE would be simpler but
-#                      DAC_READ_SEARCH is the principled minimum)
+#   CHOWN              chown the bind-mounted audit dir to root
+# Workers stay root, so SETUID/SETGID are unused. The CA key is
+# root:8049 mode 0640; uid 0 can read it as the owner, so
+# DAC_READ_SEARCH is unused.
+# RuntimeDefault allows bpf() when the container has CAP_SYS_ADMIN.
+# Pins stay 0600; workers stay root so lookup still works on kernels
+# that disable unprivileged bpf. Master and worker 0 allow lookup,
+# obj_get, and map info; other workers tighten that to lookup only.
+# The container mounts only /sys/fs/bpf/cube-egress, which holds the
+# second pin of ingress_sessions.
 docker create \
   --name "${CUBE_EGRESS_CONTAINER}" \
   --network=host \
   --tmpfs /var/run/openresty:rw,nosuid,nodev,size=64m \
   -v "${CA_DIR}:/etc/cube/ca:ro" \
   -v "${AUDIT_DIR}:/data/log/cube-egress" \
+  -v /sys/fs/bpf/cube-egress:/sys/fs/bpf:ro \
+  --security-opt no-new-privileges:true \
   --cap-drop=ALL \
+  --cap-add=SYS_ADMIN \
   --cap-add=NET_ADMIN \
   --cap-add=NET_RAW \
   --cap-add=NET_BIND_SERVICE \
   --cap-add=CHOWN \
-  --cap-add=SETUID \
-  --cap-add=SETGID \
-  --cap-add=DAC_READ_SEARCH \
   -e "CUBE_EGRESS_BOOTSTRAP_URL=${BOOTSTRAP_URL}" \
   -e "CUBE_SANDBOX_NETWORK_CIDR=${SANDBOX_NETWORK_CIDR}" \
   -e "CUBE_EGRESS_ADMIN_PORT=${ADMIN_PORT}" \

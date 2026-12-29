@@ -127,6 +127,13 @@ pytest --run-e2e -m "lifecycle and slow"
   不是 network runtime 的 state file；
 - 反复更新可收敛，守住增量 map diff 不漏删、不重复删。
 
+`cases/network/test_l7_shared_ip.py` 覆盖同一学习地址上的两个身份
+（`network_l7_egress`，仅 CubeSandbox）：
+
+- 具名 L7 主机解析之后，该主机仍走自己的 L7 规则；
+- 指向同一 IP 的另一个 SNI/Host 跟随沙箱 L3 判定：打开互联网访问时放行，
+  L3 本会拒绝时由 CubeEgress 返回 `403`。
+
 `cases/network/test_l7_catch_all.py` 覆盖 `"*"` L7 规则
 （`network_l7_egress` + `network_dns_allow`，仅 CubeSandbox）：
 

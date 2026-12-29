@@ -5,7 +5,7 @@
 #   1. Assert CA cert+key exist, are readable, and match each other
 #   2. Warn if CA expires within 30 days; fail if already expired
 #   3. Assert placeholder cert/key exist (host pre-generates them)
-#   4. Assert audit log dir is writable as the cube-proxy worker uid
+#   4. Assert audit log dir is writable as root
 #   5. nginx -t (config validity)
 #   5b. Optional: write cube-egress/version.json for inventory (best-effort)
 #   6. exec openresty as PID 1
@@ -24,6 +24,33 @@ METRICS_INCLUDE_PATH="${CUBE_EGRESS_METRICS_INCLUDE_PATH:-/usr/local/openresty/n
 
 log()   { printf '[entrypoint] %s\n' "$*" >&2; }
 fatal() { log "FATAL: $*"; exit 1; }
+
+wait_for_ingress_sessions() {
+    local pin="${CUBE_EGRESS_INGRESS_PIN:-/sys/fs/bpf/ingress_sessions}"
+    local timeout_s="${CUBE_EGRESS_INGRESS_WAIT_SECONDS:-10}"
+    local waited_ms=0
+    local timeout_ms
+
+    case "${timeout_s}" in
+        *[!0-9]*|"")
+            fatal "invalid CUBE_EGRESS_INGRESS_WAIT_SECONDS: ${timeout_s}"
+            ;;
+    esac
+    timeout_ms=$((10#${timeout_s} * 1000))
+
+    while [[ ! -e "${pin}" ]]; do
+        if (( waited_ms >= timeout_ms )); then
+            log "ERROR: ingress_sessions pin missing after ${timeout_s}s: ${pin}; named L7 continues, L3 fallback closed"
+            return 0
+        fi
+        if (( waited_ms == 0 )); then
+            log "waiting for ingress_sessions pin: ${pin}"
+        fi
+        sleep 0.2
+        waited_ms=$((waited_ms + 200))
+    done
+    log "ingress_sessions pin ready: ${pin}"
+}
 
 validate_ipv4_literal() {
     local value="$1"
@@ -168,7 +195,8 @@ main() {
 # -------- 0. Must run as root --------
 # Several downstream steps require uid 0:
 #   - chown the bind-mounted audit dir (CAP_CHOWN)
-#   - nginx master chown'ing temp dirs and setuid()'ing workers
+#   - nginx master chown'ing temp dirs; workers stay root to look up BPF maps
+#     after master opens ingress_sessions and both processes install bpf seccomp
 # A `USER` directive in the base image can silently leak through and
 # make this container a non-root one; catch that here rather than
 # failing later with confusing "Operation not permitted" lines from
@@ -180,8 +208,8 @@ check Dockerfile USER directive and \`docker run --user\` flag"
 fi
 
 # Diagnostic: capability set we actually ended up with. Surfaces missing
-# CAP_CHOWN / CAP_SETUID / CAP_SETGID early instead of failing inside
-# nginx master with a confusing "Operation not permitted".
+# CAP_CHOWN early instead of failing later with a confusing
+# "Operation not permitted" from audit-dir chown or nginx temp dirs.
 if command -v capsh >/dev/null 2>&1; then
     log "caps: $(capsh --print | sed -n 's/^Current: //p')"
 elif [[ -r /proc/self/status ]]; then
@@ -228,13 +256,12 @@ pre-generate on host: openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:pr
 -days 36500 -nodes -batch -subj /CN=cube-proxy-placeholder -keyout placeholder.key -out placeholder.crt"
 [[ -f "${PLACEHOLDER_KEY}"  ]] || fatal "placeholder key missing: ${PLACEHOLDER_KEY}"
 
-# -------- 4. Audit dir writable as worker uid --------
+# -------- 4. Audit dir writable as root --------
 # Parent /data/log is typically bind-mounted from the host. Create the
 # cube-egress subdirectory if node init has not already done so (K8s path
-# only mkdir's /data/log). We deliberately do NOT create access.jsonl:
-# once the dir is owned by 8049, the in-container root has no DAC_OVERRIDE
-# under --cap-drop=ALL and cannot create files inside it. The cube-proxy
-# worker creates the file itself in init_worker_by_lua (audit.lua: open
+# only mkdir's /data/log). Workers stay root so they can look up
+# ingress_sessions; the audit dir is therefore owned by root. The worker
+# creates access.jsonl itself in init_worker_by_lua (audit.lua: open
 # with O_APPEND|O_CREAT).
 if [[ ! -d "${AUDIT_DIR}" ]]; then
     log "audit dir missing: ${AUDIT_DIR}; creating"
@@ -243,10 +270,10 @@ if [[ ! -d "${AUDIT_DIR}" ]]; then
 fi
 
 audit_uid="$(stat -c '%u' "${AUDIT_DIR}")"
-if [[ "${audit_uid}" != "8049" ]]; then
-    log "audit dir owner is uid ${audit_uid}, expected 8049; chowning"
-    chown 8049:8049 "${AUDIT_DIR}" \
-        || fatal "chown ${AUDIT_DIR} failed: need --cap-add=CHOWN, or chown 8049:8049 on host"
+if [[ "${audit_uid}" != "0" ]]; then
+    log "audit dir owner is uid ${audit_uid}, expected 0; chowning"
+    chown 0:0 "${AUDIT_DIR}" \
+        || fatal "chown ${AUDIT_DIR} failed: need --cap-add=CHOWN, or chown 0:0 on host"
 fi
 
 # Confirm owner has write+exec via mode bits (stat %a → octal like 755 or
@@ -256,6 +283,12 @@ owner_bits=$(( 10#${audit_mode} / 100 % 10 ))
 if (( (owner_bits & 3) != 3 )); then
     fatal "audit dir mode ${audit_mode} lacks owner rwx bits: ${AUDIT_DIR}"
 fi
+
+# Cubelet and CubeEgress start independently, so the ingress_sessions pin
+# may appear after this container. Wait briefly before nginx -t / start.
+# A missing pin after the timeout is not fatal: named L7 still serves and
+# L3 fallback stays closed until worker 0 sees the pin and reloads.
+wait_for_ingress_sessions
 
 # -------- 5. Render listener IP / admin port and validate nginx config --------
 configure_listen_ip

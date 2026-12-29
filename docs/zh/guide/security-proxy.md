@@ -31,6 +31,19 @@ listener。代理对初始 HTTP 握手应用 L7 规则，升级成功后转发 W
 `Upgrade` 请求头，而上游未经协商就返回 `101 Switching Protocols`，
 nginx 仍可能切换为隧道。切换后的流量不会再经过 L7 规则检查。
 
+## 宿主机内核
+
+CubeEgress 要求计算节点 Linux 内核版本不低于 **5.4.259**。
+CubeVS 在 L7 TCP 报文（含 SYN）上写入 `skb->mark`，并通过
+`bpf_redirect(BPF_F_INGRESS)` 把报文重定向到 `cube-dev`。宿主机 TPROXY
+按该 mark 匹配，再把连接交给 CubeEgress。上游 Linux 5.4.259 会在这次
+重定向后保留 `skb->mark`。更早的 5.4 内核，包括未打该补丁的
+OpenCloudOS `5.4.241`，会在 `skb_scrub_packet` 里清掉 mark，TPROXY
+因此不会触发。5.10、6.6 等后续系列已经保留该 mark。5.4 主机需要满足
+`uname -r` **≥ 5.4.259**，或使用包含同一处 mark 保留补丁的发行版内核。
+发行版内核打上该补丁后，`uname -r` 仍可能显示 `5.4.241`，因此不能只看
+版本号。
+
 ## 拦截链路
 
 CubeEgress 是一个 host-network 容器，在面向沙箱的 IP 上 bind 两个
@@ -69,8 +82,9 @@ sandbox ──→ cube-dev (主机网卡)
 ## 域名过滤
 
 每条规则有一个 `match`（描述命中条件）和一个 `action`（描述命中后
-做什么）。**先到先得**：第一条命中的规则决定结果；任何规则都不
-命中的请求被默认拒绝。
+做什么）。**先到先得**：第一条命中的规则决定结果。没有命中任何 L7
+规则的请求会被拒绝，除非该请求身份本身不是 L7 目标，并且 CubeVS
+在 ingress session 上记下了 L3 放行。
 
 ```python
 from cubesandbox import Sandbox, Rule, Match, Action
@@ -192,6 +206,26 @@ scheme="https"` 同时存在时，deny 仍会命中
 deny 命中时 CubeEgress 直接返回 HTTP 403，不连接上游。沙箱可能已经
 通过 DNS 解析了目标域名。
 
+如果没有命中任何 L7 规则，且请求身份本身不是 L7 目标，CubeEgress
+会按 CubeVS 写在 ingress session 上的 L3 结果处理。这个结果是沙箱的 L3 判定：
+先看 `allow_out`，再看 `deny_out`，最后才是默认放行。这样当 `a.vip.com` 已经把共享
+IP 变成 L7 拦截时，`b.vip.com` 仍可沿用沙箱的 L3 判定。回落只执行这次
+L3 放行或拒绝，不会再跑 L7 的 `inject`、`method`、`path` 或按规则审计。
+共享 IP 上，L7 规则只约束它点名的身份。SNI、Host 和目的 IP 都不是 L7 目标的请求，
+跟随沙箱的 L3 判定。访客可以自行设置 SNI 和 Host，因此这些 L7 动作不是未点名身份的出站边界。
+SNI、Host
+或目的 IP 命中任意规则的 `host` 或 `sni`（包括 deny 规则）时，该请求就是 L7 目标。
+CubeEgress 会忽略请求 Host 和 SNI 上的一个 DNS 尾点，因此 `a.vip.com.` 与
+`a.vip.com` 是同一个 L7 身份。规则同时省略 `host` 和 `sni` 时，不会把任何请求当成
+L7 目标；如果这段流量因为另一个名字学习了共享 IP 而进入 CubeEgress，未命中规则的请求会按 L3 回落。
+直连字面 IP，例如 `https://10.99.1.1`，在规则没有点名该 IP 时也不是 L7 目标，同样按 L3 回落。
+规则里写了 IP 字面量，会关掉该目的 IP 的回落。`1.2.3.4/32` 与 `1.2.3.4` 是同一个 L7 身份。规则里写了 `*`，会关掉所有请求的回落，包括 IP 字面量。
+回落位缓存在这条 TCP 连接上：DNS 学习或 TTL 过期不会改变已建立连接的结果，直到
+CubeVS 重新给 session 打标。在 `policy_version` 变化前，这条连接继续使用拦截当时的
+L3 回落结论，即使之后 DNS TTL 过期、原本会撤掉一条学习到的放行。Cubelet recover
+重新挂上 TAP 程序后，会把残留的 `/56` 和 `/48` L7 行收敛到 `/58`，并且只在这次改写发生时递增
+`policy_version`，让已建立的 L7 连接重新打标。详见[出站网络策略](./network-policy.md)。
+
 ## 凭证注入
 
 inject 规则在匹配成功后向出方向请求追加固定 header。最经典的
@@ -301,6 +335,7 @@ HTTP 和 HTTPS，HTTP 一侧同样会注入凭证。
   "policy": {
     "matched_rule": "api_rule",
     "decision": "allow",
+    "reason": "l3_fallback",
     "duration_us": 384000
   },
   "redacted_request_headers": {
@@ -309,9 +344,10 @@ HTTP 和 HTTPS，HTTP 一侧同样会注入凭证。
 }
 ```
 
-没有值的字段会被省略。记录凭证注入时才有 `credentials`，发生安全事件或
-上游失败时才有 `security`。`upstream_addr` 和 `upstream_status` 仅在
-上游失败时出现在 `security` 中。
+没有值的字段会被省略。决策带有原因时会写入 `policy.reason`，其中包括共享
+IP 上未点名身份按沙箱 L3 结论放行时的 `l3_fallback`。记录凭证注入时才有
+`credentials`，发生安全事件或上游失败时才有 `security`。`upstream_addr`
+和 `upstream_status` 仅在上游失败时出现在 `security` 中。
 
 同一日志文件还落两类事件，schema 略有不同：
 
@@ -532,24 +568,49 @@ server {
 
 **3) 重新构建并重启：**
 
-lua 文件是烘进 cube-egress 容器镜像的：
+lua 文件是烘进 cube-egress 容器镜像的。节点已经升到本版本后，
+重新构建镜像并重启服务即可。已安装的 systemd 启动路径只把 bpffs
+子目录 `/sys/fs/bpf/cube-egress` 只读挂到容器内的 `/sys/fs/bpf`，
+并授予 `CAP_SYS_ADMIN`，这样保持 root 的 worker 才能查找
+`ingress_sessions`。启动路径会丢掉其余 capability，只保留
+`NET_ADMIN`、`NET_RAW`、`NET_BIND_SERVICE` 和 `CHOWN`。worker 保持
+root，因此不需要 `SETUID` 和 `SETGID`。CA 私钥是 `root:8049`、权限
+`0640`，uid 0 作为属主即可读取，因此不需要 `DAC_READ_SEARCH`。
+CubeEgress 仍以 root 运行并持有 `CAP_SYS_ADMIN`：一旦该进程被攻破，
+攻击者可以读取 CA 私钥、查找 `ingress_sessions`，并拦截沙箱 TLS。
+seccomp 生效后，它不能创建或更新 BPF map。宿主机 bpffs 以只读方式挂载，
+并且只暴露 `cube-egress` 子目录。Cubelet 仍把这张表 pin 在
+`/sys/fs/bpf/ingress_sessions`，并再 pin 到
+`/sys/fs/bpf/cube-egress/ingress_sessions`。子目录挂进容器后，
+CubeEgress 看到的是 `/sys/fs/bpf/ingress_sessions`。
+master 打开这张表后，允许 `BPF_MAP_LOOKUP_ELEM`、`BPF_OBJ_GET` 和
+`BPF_OBJ_GET_INFO_BY_FD`。worker 0 保留这套过滤，以便发现导出 pin
+被替换并 reload nginx。其余 worker 继承该 fd，并且只能做 lookup。
+如果 Cubelet 在 CubeEgress 仍运行时替换了导出 pin，worker 0 会
+reload，让每个 worker 重新打开当前这张表。这次 reload 会保持
+`bootstrap_status` 为 `ready`，具名 L7 规则在刷新 dump 期间继续服务。一键启动路径还会设置
+`no-new-privileges`。Kubernetes chart 为 CubeEgress 设置
+`seccompProfile: RuntimeDefault`。Docker 和 containerd 的 RuntimeDefault
+在容器带有 `CAP_SYS_ADMIN` 时允许 `bpf()`。CubeEgress 最多等待
+10 秒，直到宿主机导出 pin `/sys/fs/bpf/cube-egress/ingress_sessions`
+出现（容器内路径是 `/sys/fs/bpf/ingress_sessions`）。超时后仍找不到这张表时，
+具名 L7 规则继续服务，L3 回落保持关闭，`/admin/v1/health` 返回
+`fallback_ready: false`。pin 随后出现时，worker 0 会 reload nginx，
+回落才能打开；这次 reload 期间具名 L7 继续服务。Cubelet recover 重新挂上 TAP
+程序后，会把残留的 `/56` 和 `/48` L7 行收敛到 `/58`，并且只在这次改写发生时递增 `policy_version`，让已建立的
+L7 连接重新写入 `l3_fallback`：
 
 ```bash
 cd CubeEgress && make build        # 重新构建镜像
 sudo systemctl restart cube-sandbox-cube-egress
 ```
 
-如果想**不重新打镜像**地快速迭代，把本地 `lua/` 目录 bind-mount
-进运行中的容器，然后 reload：
+尚未升级的节点仍用旧启动路径拉起 CubeEgress。请用官方一键升级
+（`install.sh --mode=upgrade` 或 `install-compute.sh --mode=upgrade`）
+替换这套封装。只重启服务，在旧节点上不够。
 
-```bash
-sudo docker run -d --name cube-egress \
-  --network=host \
-  -v $PWD/CubeEgress/lua:/usr/local/openresty/nginx/lua:ro \
-  -v $PWD/CubeEgress/nginx.conf:/usr/local/openresty/nginx/conf/nginx.conf:ro \
-  ...其它启动参数...
-sudo docker exec cube-egress nginx -s reload
-```
+如果想不重新打镜像地快速迭代，用与已安装启动脚本相同的参数启动
+容器，再把本地 `lua/` 目录 bind-mount 进去并 reload。
 
 ### 自定义 phase 里能拿到什么
 
