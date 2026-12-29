@@ -36,7 +36,7 @@ use tokio::sync::Mutex;
 use ttrpc::r#async::{Server, TtrpcContext};
 
 use crate::log::Log;
-use crate::sandbox::sb::SandBox;
+use crate::sandbox::sb::{ForkSnapshotResumeAction, SandBox};
 use crate::{errf, infof, warnf};
 
 /// Filesystem socket path for a sandbox's extension service, next to the
@@ -207,18 +207,25 @@ impl ShimExtService for ShimExt {
         };
         let snapshot_type = parse_pause_snapshot_type(Some(req.snapshot_type.as_str()));
 
-        // Phase 1: issue the fork (VmSnapshot) under the lifecycle lock so a
-        // concurrent SnapshotResume cannot race pause -> serialize -> fork.
-        // The lock is released before waiting for the terminal VMM event.
+        // Phase 1: issue the fork (VmSnapshot) under the lifecycle lock.
+        // An early SnapshotResume waits on the transaction state tick (see
+        // snapshot_resume below) and does not hold this lock, so it cannot
+        // overtake or block pause -> serialize -> fork. The lock is released
+        // before waiting for the terminal VMM event.
         let rx = {
             let _lifecycle = self.lifecycle_lock.lock().await;
             let mut sb = self.sandbox.lock().await;
-            sb.fork_snapshot_begin(&snapshot_id, &destination, memory_vol_url, snapshot_type)
+            match sb
+                .fork_snapshot_begin(&snapshot_id, &destination, memory_vol_url, snapshot_type)
                 .await
-                .map_err(|e| {
+            {
+                Ok(rx) => rx,
+                Err(e) => {
+                    sb.fork_snapshot_begin_failed(&snapshot_id).await;
                     errf!(self.log, "snapshot fork begin failed:{}", e);
-                    ttrpc::Error::Others(e)
-                })?
+                    return Err(ttrpc::Error::Others(e));
+                }
+            }
         };
 
         // Phase 2: wait for SnapshotComplete/SnapshotFail without holding any
@@ -256,6 +263,36 @@ impl ShimExtService for ShimExt {
         req: SnapshotResumeRequest,
     ) -> ttrpc::Result<SnapshotResumeResponse> {
         infof!(self.log, "snapshot resume snapshot_id:{}", req.snapshot_id);
+        // An early SnapshotResume may arrive after SnapshotPause but before
+        // the Snapshot RPC has issued VmSnapshot. Wait for the transaction to
+        // become resumable without holding lifecycle_lock, so the Snapshot
+        // RPC can still acquire it and start; once it starts (or fails), the
+        // tick wakes us and we resume under the normal serialized path.
+        let mut tick = {
+            let sb = self.sandbox.lock().await;
+            sb.fork_snapshot_tick()
+        };
+        loop {
+            let action = {
+                let sb = self.sandbox.lock().await;
+                sb.fork_snapshot_resume_action(&req.snapshot_id).await
+            };
+            match action {
+                Ok(ForkSnapshotResumeAction::Ready) => break,
+                Ok(ForkSnapshotResumeAction::Done) => return Ok(SnapshotResumeResponse::default()),
+                Ok(ForkSnapshotResumeAction::Wait) => {
+                    if tick.changed().await.is_err() {
+                        return Err(ttrpc::Error::Others(
+                            "snapshot state watcher closed".to_string(),
+                        ));
+                    }
+                }
+                Err(e) => {
+                    errf!(self.log, "snapshot resume failed:{}", e);
+                    return Err(ttrpc::Error::Others(e));
+                }
+            }
+        }
         let _lifecycle = self.lifecycle_lock.lock().await;
         let mut sb = self.sandbox.lock().await;
         sb.fork_snapshot_resume(&req.snapshot_id)

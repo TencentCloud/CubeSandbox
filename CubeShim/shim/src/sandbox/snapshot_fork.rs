@@ -27,6 +27,20 @@ const FORK_SNAPSHOT_RENEW_SECS: u64 = 30;
 /// and may receive `SnapshotRenew` heartbeats in between:
 ///
 /// ```text
+/// SnapshotPause:  Idle/Expired -> Paused{awaiting_snapshot=true}
+/// Snapshot:       Paused{awaiting_snapshot=true} -> Issuing -> Dumping
+///                 Issuing: VMM VmSnapshot is in flight (pause -> serialize ->
+///                 fork); Resume waits for this phase to finish.
+///                 Dumping: VmSnapshot returned Ok and the forked child is
+///                 still writing the memory image. Resume is allowed: it
+///                 marks paused=false and resumes the VM while the child keeps
+///                 dumping.
+/// dump event:     Dumping{paused=true}  -> Paused{awaiting_snapshot=false}
+///                 Dumping{paused=false} -> Idle
+/// SnapshotResume: waits while Paused{awaiting_snapshot=true} or Issuing;
+///                 Paused{awaiting_snapshot=false} -> Idle;
+///                 Dumping{paused=true} -> Dumping{paused=false}
+/// ```text
 /// SnapshotPause:  Idle -> Paused
 /// Snapshot:       Paused -> Issuing -> Dumping
 ///                 Issuing: VMM VmSnapshot is in flight (pause -> serialize ->
@@ -39,11 +53,27 @@ const FORK_SNAPSHOT_RENEW_SECS: u64 = 30;
 ///                 Dumping{paused=false} -> Idle
 /// SnapshotResume: Paused -> Idle; Dumping{paused=true} -> Dumping{paused=false}
 /// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForkSnapshotResumeAction {
+    /// The transaction is in a state where resuming the VM is legal now.
+    Ready,
+    /// The transaction has not started (or its VmSnapshot call is still in
+    /// flight); wait for the next state transition.
+    Wait,
+    /// Nothing left to resume (already resumed/finished).
+    Done,
+}
+
 pub(crate) enum ForkSnapshotState {
     Idle,
     Paused {
         id: String,
         deadline: Instant,
+        /// True after SnapshotPause while the Snapshot RPC has not started
+        /// yet. An early SnapshotResume waits for this flag to clear (either
+        /// because the snapshot started or because the attempt failed)
+        /// instead of resuming the VM out from under the Snapshot RPC.
+        awaiting_snapshot: bool,
     },
     Issuing {
         id: String,
@@ -59,7 +89,16 @@ pub(crate) enum ForkSnapshotState {
     },
 }
 
+pub(super) fn bump_tick(tick: &tokio::sync::watch::Sender<u64>) {
+    tick.send_modify(|v| *v = v.wrapping_add(1));
+}
+
 impl SandBox {
+    /// Watch receiver for fork-snapshot state transitions (early-resume wait).
+    pub(crate) fn fork_snapshot_tick(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.fork_snapshot_tick.subscribe()
+    }
+
     /// True while a fork-based snapshot transaction owns the guest.
     pub async fn fork_snapshot_active(&self) -> bool {
         matches!(
@@ -82,15 +121,21 @@ impl SandBox {
             return Err("snapshot is already in progress".into());
         }
         let ch = self.ch.as_ref().ok_or("hypervisor is unavailable")?.clone();
+        let tick = self.fork_snapshot_tick.clone();
         {
             let mut st = self.fork_snapshot.lock().await;
-            if !matches!(&*st, ForkSnapshotState::Idle) {
+            if !matches!(
+                &*st,
+                ForkSnapshotState::Idle | ForkSnapshotState::Expired { .. }
+            ) {
                 return Err("snapshot is already in progress".into());
             }
             *st = ForkSnapshotState::Paused {
                 id: snapshot_id.to_string(),
                 deadline: Instant::now() + Duration::from_secs(FORK_SNAPSHOT_LEASE_SECS),
+                awaiting_snapshot: true,
             };
+            bump_tick(&tick);
         }
         self.arm_fork_snapshot_recovery(snapshot_id, ch.clone());
         if let Err(e) = ch.lock().await.pause_vm().await {
@@ -98,6 +143,7 @@ impl SandBox {
             let reset = matches!(&*st, ForkSnapshotState::Paused { id, .. } if id == snapshot_id);
             if reset {
                 *st = ForkSnapshotState::Idle;
+                bump_tick(&tick);
             }
             return Err(e);
         }
@@ -122,14 +168,20 @@ impl SandBox {
             return Err("snapshot is already in progress".into());
         }
         let ch = self.ch.as_ref().ok_or("hypervisor is unavailable")?.clone();
+        let tick = self.fork_snapshot_tick.clone();
         {
             let mut st = self.fork_snapshot.lock().await;
             let next = match &*st {
-                ForkSnapshotState::Paused { id, deadline } if id == snapshot_id => {
-                    ForkSnapshotState::Issuing {
-                        id: id.clone(),
-                        deadline: *deadline,
-                    }
+                ForkSnapshotState::Paused {
+                    id,
+                    deadline,
+                    awaiting_snapshot,
+                } if id == snapshot_id && *awaiting_snapshot => ForkSnapshotState::Issuing {
+                    id: id.clone(),
+                    deadline: *deadline,
+                },
+                ForkSnapshotState::Paused { id, .. } if id == snapshot_id => {
+                    return Err("snapshot pause is no longer awaiting this snapshot".into());
                 }
                 ForkSnapshotState::Paused { .. } => {
                     return Err("snapshot is paused for a different snapshot id".into());
@@ -148,6 +200,7 @@ impl SandBox {
                 }
             };
             *st = next;
+            bump_tick(&tick);
         }
 
         let mut snapshot_dir = PathBuf::from(spec_dir);
@@ -160,12 +213,14 @@ impl SandBox {
                     Some(ForkSnapshotState::Paused {
                         id: id.clone(),
                         deadline: *deadline,
+                        awaiting_snapshot: false,
                     })
                 }
                 _ => None,
             };
             if let Some(next) = restore {
                 *st = next;
+                bump_tick(&tick);
             }
             return Err(format!("create snapshot dir failed: {e}").into());
         }
@@ -189,7 +244,10 @@ impl SandBox {
                     _ => None,
                 };
                 match next {
-                    Some(next) => *st = next,
+                    Some(next) => {
+                        *st = next;
+                        bump_tick(&tick);
+                    }
                     None => {
                         return Err("snapshot state changed while starting the fork dump".into());
                     }
@@ -207,6 +265,7 @@ impl SandBox {
                         let reset = matches!(&*st, ForkSnapshotState::Issuing { id, .. } if id == snapshot_id);
                         if reset {
                             *st = ForkSnapshotState::Idle;
+                            bump_tick(&tick);
                         }
                         Err(e)
                     }
@@ -217,7 +276,9 @@ impl SandBox {
                             *st = ForkSnapshotState::Paused {
                                 id: snapshot_id.to_string(),
                                 deadline: Instant::now(),
+                                awaiting_snapshot: false,
                             };
+                            bump_tick(&tick);
                         }
                         Err(format!("snapshot fork failed: {e}; resume failed: {re}").into())
                     }
@@ -233,6 +294,7 @@ impl SandBox {
         spec_dir: &str,
         wait_result: CResult<u64>,
     ) -> CResult<u64> {
+        let tick = self.fork_snapshot_tick.clone();
         {
             let mut st = self.fork_snapshot.lock().await;
             let next = match &*st {
@@ -242,6 +304,7 @@ impl SandBox {
                             id: snapshot_id.to_string(),
                             deadline: Instant::now()
                                 + Duration::from_secs(FORK_SNAPSHOT_RENEW_SECS),
+                            awaiting_snapshot: false,
                         }
                     } else {
                         ForkSnapshotState::Idle
@@ -256,6 +319,7 @@ impl SandBox {
                 _ => return Err("snapshot is no longer dumping".into()),
             };
             *st = next;
+            bump_tick(&tick);
         }
         match wait_result {
             Ok(written_bytes) => {
@@ -266,10 +330,80 @@ impl SandBox {
         }
     }
 
+    /// Inspect the transaction without blocking: SnapshotResume uses this to
+    /// wait when it arrives before the Snapshot RPC has started (or while
+    /// VmSnapshot itself is still in flight).
+    pub(crate) async fn fork_snapshot_resume_action(
+        &self,
+        snapshot_id: &str,
+    ) -> CResult<ForkSnapshotResumeAction> {
+        let st = self.fork_snapshot.lock().await;
+        match &*st {
+            ForkSnapshotState::Idle => Ok(ForkSnapshotResumeAction::Done),
+            ForkSnapshotState::Paused {
+                id,
+                awaiting_snapshot,
+                ..
+            } if id == snapshot_id => {
+                if *awaiting_snapshot {
+                    Ok(ForkSnapshotResumeAction::Wait)
+                } else {
+                    Ok(ForkSnapshotResumeAction::Ready)
+                }
+            }
+            ForkSnapshotState::Issuing { id, .. } if id == snapshot_id => {
+                Ok(ForkSnapshotResumeAction::Wait)
+            }
+            ForkSnapshotState::Dumping { id, paused, .. } if id == snapshot_id => {
+                if *paused {
+                    Ok(ForkSnapshotResumeAction::Ready)
+                } else {
+                    Ok(ForkSnapshotResumeAction::Done)
+                }
+            }
+            ForkSnapshotState::Expired { id } if id == snapshot_id => {
+                Err("snapshot freeze lease expired; the shim released the sandbox itself".into())
+            }
+            _ => Err("snapshot id does not match frozen VM".into()),
+        }
+    }
+
+    /// Mark a fork-snapshot attempt that failed before/while issuing as no
+    /// longer pending, so an early SnapshotResume can resume the paused VM
+    /// instead of waiting for a Snapshot RPC that already failed.
+    pub(crate) async fn fork_snapshot_begin_failed(&mut self, snapshot_id: &str) {
+        let tick = self.fork_snapshot_tick.clone();
+        let mut st = self.fork_snapshot.lock().await;
+        let next = match &*st {
+            ForkSnapshotState::Paused {
+                id,
+                awaiting_snapshot,
+                ..
+            } if id == snapshot_id && *awaiting_snapshot => Some(ForkSnapshotState::Paused {
+                id: snapshot_id.to_string(),
+                deadline: Instant::now() + Duration::from_secs(FORK_SNAPSHOT_RENEW_SECS),
+                awaiting_snapshot: false,
+            }),
+            ForkSnapshotState::Issuing { id, .. } if id == snapshot_id => {
+                Some(ForkSnapshotState::Paused {
+                    id: snapshot_id.to_string(),
+                    deadline: Instant::now() + Duration::from_secs(FORK_SNAPSHOT_RENEW_SECS),
+                    awaiting_snapshot: false,
+                })
+            }
+            _ => None,
+        };
+        if let Some(next) = next {
+            *st = next;
+            bump_tick(&tick);
+        }
+    }
+
     /// Resume the VM paused by [Self::fork_snapshot_pause]. Legal while the
     /// forked dump is still waiting for its terminal VMM event; conflicts
     /// with the `Issuing` phase.
     pub async fn fork_snapshot_resume(&mut self, snapshot_id: &str) -> CResult<()> {
+        let tick = self.fork_snapshot_tick.clone();
         let mut st = self.fork_snapshot.lock().await;
         enum ResumeMode {
             Paused,
@@ -312,6 +446,7 @@ impl SandBox {
                 }
             }
         }
+        bump_tick(&tick);
         Ok(())
     }
 
@@ -319,7 +454,7 @@ impl SandBox {
     pub async fn fork_snapshot_renew(&self, snapshot_id: &str) -> CResult<()> {
         let mut st = self.fork_snapshot.lock().await;
         match &mut *st {
-            ForkSnapshotState::Paused { id, deadline }
+            ForkSnapshotState::Paused { id, deadline, .. }
             | ForkSnapshotState::Issuing { id, deadline }
             | ForkSnapshotState::Dumping { id, deadline, .. }
                 if id == snapshot_id =>
@@ -336,6 +471,7 @@ impl SandBox {
 
     fn arm_fork_snapshot_recovery(&self, snapshot_id: &str, ch: Arc<Mutex<CH::CubeHypervisor>>) {
         let marker = self.fork_snapshot.clone();
+        let tick = self.fork_snapshot_tick.clone();
         let snapshot_id = snapshot_id.to_string();
         let log = self.log.clone();
         tokio::spawn(async move {
@@ -349,7 +485,7 @@ impl SandBox {
                             failures = 0;
                             continue;
                         }
-                        ForkSnapshotState::Paused { id, deadline } if id == &snapshot_id => {
+                        ForkSnapshotState::Paused { id, deadline, .. } if id == &snapshot_id => {
                             if Instant::now() < *deadline {
                                 failures = 0;
                                 continue;
@@ -360,6 +496,7 @@ impl SandBox {
                             id,
                             deadline,
                             paused,
+                            ..
                         } if id == &snapshot_id => {
                             if !*paused {
                                 return;
@@ -383,28 +520,30 @@ impl SandBox {
                 match result {
                     Ok(()) => {
                         let mut st = marker.lock().await;
-                        let dumping = matches!(
-                            &*st,
-                            ForkSnapshotState::Dumping { id, .. } if id == &snapshot_id
-                        );
-                        if dumping {
-                            if let ForkSnapshotState::Dumping { paused, .. } = &mut *st {
-                                *paused = false;
+                        match &mut *st {
+                            ForkSnapshotState::Dumping { id, paused, .. } if id == &snapshot_id => {
+                                if *paused {
+                                    *paused = false;
+                                    bump_tick(&tick);
+                                    warnf!(
+                                        log,
+                                        "snapshot {} auto-released while its dump was still in flight",
+                                        snapshot_id
+                                    );
+                                }
                             }
-                            warnf!(
-                                log,
-                                "snapshot {} auto-released while its dump was still in flight",
-                                snapshot_id
-                            );
-                        } else {
-                            *st = ForkSnapshotState::Expired {
-                                id: snapshot_id.clone(),
-                            };
-                            warnf!(
-                                log,
-                                "snapshot {} auto-released after Cubelet did not resume it",
-                                snapshot_id
-                            );
+                            ForkSnapshotState::Paused { id, .. } if id == &snapshot_id => {
+                                *st = ForkSnapshotState::Idle;
+                                bump_tick(&tick);
+                                warnf!(
+                                    log,
+                                    "snapshot {} auto-released after Cubelet did not resume it",
+                                    snapshot_id
+                                );
+                            }
+                            // A newer transaction or an explicit resume already
+                            // moved the state on; never overwrite it.
+                            _ => {}
                         }
                         return;
                     }
@@ -421,9 +560,20 @@ impl SandBox {
                             );
                             continue;
                         }
-                        *marker.lock().await = ForkSnapshotState::Expired {
+                        let mut st = marker.lock().await;
+                        let still_current = matches!(
+                            &*st,
+                            ForkSnapshotState::Paused { id, .. }
+                                | ForkSnapshotState::Dumping { id, .. }
+                                if id == &snapshot_id
+                        );
+                        if !still_current {
+                            return;
+                        }
+                        *st = ForkSnapshotState::Expired {
                             id: snapshot_id.clone(),
                         };
+                        bump_tick(&tick);
                         errf!(
                             log,
                             "snapshot {} could not be released after {} attempts; destroying the VM: {}",
@@ -431,7 +581,10 @@ impl SandBox {
                             SNAPSHOT_RECOVERY_ATTEMPTS,
                             error
                         );
+                        // Keep the state lock so a new transaction cannot start
+                        // on the VM while it is being destroyed.
                         let _ = ch.lock().await.delete_vm().await;
+                        drop(st);
                         return;
                     }
                 }
@@ -531,5 +684,62 @@ mod tests {
             .to_string()
             .contains("already in progress"));
         assert!(!sb.fork_snapshot_active().await);
+    }
+
+    #[tokio::test]
+    async fn early_resume_waits_for_snapshot_and_expired_is_retryable() {
+        let mut sb = new_sb();
+        *sb.fork_snapshot.lock().await = ForkSnapshotState::Paused {
+            id: "snap-1".to_string(),
+            deadline: Instant::now() + Duration::from_secs(30),
+            awaiting_snapshot: true,
+        };
+        assert_eq!(
+            sb.fork_snapshot_resume_action("snap-1").await.unwrap(),
+            ForkSnapshotResumeAction::Wait
+        );
+        sb.fork_snapshot_begin_failed("snap-1").await;
+        assert_eq!(
+            sb.fork_snapshot_resume_action("snap-1").await.unwrap(),
+            ForkSnapshotResumeAction::Ready
+        );
+        assert!(matches!(
+            &*sb.fork_snapshot.lock().await,
+            ForkSnapshotState::Paused {
+                awaiting_snapshot: false,
+                ..
+            }
+        ));
+
+        *sb.fork_snapshot.lock().await = ForkSnapshotState::Issuing {
+            id: "snap-1".to_string(),
+            deadline: Instant::now() + Duration::from_secs(30),
+        };
+        assert_eq!(
+            sb.fork_snapshot_resume_action("snap-1").await.unwrap(),
+            ForkSnapshotResumeAction::Wait
+        );
+        *sb.fork_snapshot.lock().await = ForkSnapshotState::Dumping {
+            id: "snap-1".to_string(),
+            deadline: Instant::now() + Duration::from_secs(30),
+            paused: true,
+        };
+        assert_eq!(
+            sb.fork_snapshot_resume_action("snap-1").await.unwrap(),
+            ForkSnapshotResumeAction::Ready
+        );
+        *sb.fork_snapshot.lock().await = ForkSnapshotState::Dumping {
+            id: "snap-1".to_string(),
+            deadline: Instant::now() + Duration::from_secs(30),
+            paused: false,
+        };
+        assert_eq!(
+            sb.fork_snapshot_resume_action("snap-1").await.unwrap(),
+            ForkSnapshotResumeAction::Done
+        );
+        *sb.fork_snapshot.lock().await = ForkSnapshotState::Expired {
+            id: "snap-1".to_string(),
+        };
+        assert!(sb.fork_snapshot_resume_action("snap-1").await.is_err());
     }
 }

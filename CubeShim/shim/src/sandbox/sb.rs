@@ -20,7 +20,7 @@ use cube_hypervisor::{SnapshotType, VmRemoveDeviceData};
 use oci_spec::runtime::{LinuxResources, Process, Spec};
 use protoc::{agent, agent_ttrpc, health, health_ttrpc};
 use tokio::sync::mpsc::{channel, Sender};
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use tokio::time::{sleep, Duration};
 use ttrpc::context::{self, Context};
 use ttrpc::r#async::Client;
@@ -49,6 +49,7 @@ use crate::{debugf, errf, infof, warnf};
 
 #[path = "snapshot_fork.rs"]
 mod snapshot_fork;
+pub(crate) use snapshot_fork::ForkSnapshotResumeAction;
 
 //use tokio_uring::fs::UnixStream;
 
@@ -75,6 +76,10 @@ const SNAPSHOT_RECOVERY_INTERVAL: Duration = Duration::from_secs(10);
 /// Upper bound on release attempts after the lease expired without a renewal;
 /// the sandbox is destroyed beyond it.
 const SNAPSHOT_RECOVERY_ATTEMPTS: u32 = 6;
+/// Bounded lease for a paused VM kept alive by PauseToSnapshot(keep_vm=true).
+/// Cubelet finishes its pause publish (120 s work budget) or destroys/resumes
+/// the VM well inside this window; an abandoned lease auto-resumes the guest.
+const PAUSE_KEEP_VM_LEASE_SECS: u64 = 300;
 /// Deadline for the guest freeze RPC; must exceed the agent's own 30 s timeout.
 const FREEZE_RPC_TIMEOUT: Duration = Duration::from_secs(35);
 
@@ -179,7 +184,12 @@ pub struct SandBox {
     exit_info: Arc<Mutex<Option<(u32, DateTime<Utc>)>>>,
     snapshot_frozen: Arc<Mutex<SnapshotFreezeState>>,
     fork_snapshot: Arc<Mutex<snapshot_fork::ForkSnapshotState>>,
-    pause_keep_vm: bool,
+    /// Bumped on every fork-snapshot state transition so an early
+    /// SnapshotResume can wait without holding any shim lock.
+    fork_snapshot_tick: watch::Sender<u64>,
+    /// Deadline of the live VM kept paused by PauseToSnapshot(keep_vm=true);
+    /// None when no keep-vm pause is active.
+    pause_keep_vm: Arc<Mutex<Option<Instant>>>,
     tx_monitor_exited: Option<Sender<()>>,
     monitor_handle: Option<Arc<tokio::task::JoinHandle<()>>>,
     /// Keeps the monitor's connection alive across stop_watchers' abort (the
@@ -229,6 +239,7 @@ impl SandBox {
             hyp_config.log_level = log::LevelFilter::Debug;
         }
         let ch: CH::CubeHypervisor = CH::CubeHypervisor::new(hyp_config, log.clone());
+        let (fork_snapshot_tick, _) = watch::channel(0u64);
 
         SandBox {
             id,
@@ -248,7 +259,8 @@ impl SandBox {
             exit_info: Arc::new(Mutex::new(None)),
             snapshot_frozen: Arc::new(Mutex::new(SnapshotFreezeState::Idle)),
             fork_snapshot: Arc::new(Mutex::new(snapshot_fork::ForkSnapshotState::Idle)),
-            pause_keep_vm: false,
+            fork_snapshot_tick,
+            pause_keep_vm: Arc::new(Mutex::new(None)),
             tx_monitor_exited: None,
             monitor_handle: None,
             monitor_conn: None,
@@ -2476,7 +2488,7 @@ impl SandBox {
                 match resume_result {
                     Ok(()) => {
                         *self.state.lock().await = SandBoxState::Normal;
-                        self.pause_keep_vm = false;
+                        *self.pause_keep_vm.lock().await = None;
                         return Err(capabilities::coded_pause_rolled_back(e).into());
                     }
                     Err(resume_error) => {
@@ -2494,7 +2506,11 @@ impl SandBox {
             // Keep the VM and its agent connections alive: Cubelet will either
             // destroy it through Task.Delete (success) or resume it in place
             // through the ShimExt PauseSnapshotResume RPC (failure rollback).
-            self.pause_keep_vm = true;
+            *self.pause_keep_vm.lock().await =
+                Some(Instant::now() + Duration::from_secs(PAUSE_KEEP_VM_LEASE_SECS));
+            if let Some(ch) = self.ch.as_ref() {
+                self.arm_pause_keep_vm_recovery(ch.clone());
+            }
             return Ok(());
         }
         self.stop_log_forward_detached().await;
@@ -2570,24 +2586,101 @@ impl SandBox {
     /// True when a PauseToSnapshot(keep_vm=true) left the VM paused and alive
     /// and neither resumed nor destroyed it yet.
     pub async fn pause_keep_vm_active(&self) -> bool {
-        self.pause_keep_vm && self.paused().await
+        self.pause_keep_vm.lock().await.is_some() && self.paused().await
+    }
+
+    /// Auto-resume a keep-vm paused VM if Cubelet disappeared before either
+    /// destroying or resuming it (bounded lease, no renewal needed).
+    fn arm_pause_keep_vm_recovery(&self, ch: Arc<Mutex<CH::CubeHypervisor>>) {
+        let lease = self.pause_keep_vm.clone();
+        let log = self.log.clone();
+        tokio::spawn(async move {
+            let mut failures: u32 = 0;
+            loop {
+                sleep(SNAPSHOT_RECOVERY_INTERVAL).await;
+                let expired = {
+                    let guard = lease.lock().await;
+                    match *guard {
+                        Some(deadline) if Instant::now() >= deadline => true,
+                        Some(_) => false,
+                        None => return,
+                    }
+                };
+                if !expired {
+                    failures = 0;
+                    continue;
+                }
+                let result = match ch.try_lock() {
+                    Ok(hypervisor) => hypervisor.resume_vm().await,
+                    Err(_) => continue,
+                };
+                match result {
+                    Ok(()) => {
+                        let mut guard = lease.lock().await;
+                        if let Some(deadline) = *guard {
+                            if Instant::now() >= deadline {
+                                *guard = None;
+                                warnf!(log, "keep-vm pause lease expired; resumed paused VM");
+                            }
+                        }
+                        return;
+                    }
+                    Err(error) => {
+                        failures += 1;
+                        if failures < SNAPSHOT_RECOVERY_ATTEMPTS {
+                            warnf!(
+                                log,
+                                "keep-vm pause auto-resume failed ({}/{}): {}",
+                                failures,
+                                SNAPSHOT_RECOVERY_ATTEMPTS,
+                                error
+                            );
+                            continue;
+                        }
+                        let mut guard = lease.lock().await;
+                        let still_expired = matches!(
+                            *guard,
+                            Some(deadline) if Instant::now() >= deadline
+                        );
+                        if still_expired {
+                            *guard = None;
+                            drop(guard);
+                            errf!(
+                                log,
+                                "keep-vm pause auto-resume failed after {} attempts; destroying paused VM: {}",
+                                SNAPSHOT_RECOVERY_ATTEMPTS,
+                                error
+                            );
+                            let _ = ch.lock().await.delete_vm().await;
+                        }
+                        return;
+                    }
+                }
+            }
+        });
     }
 
     /// Resume the VM kept alive by PauseToSnapshot(keep_vm=true). The sandbox
     /// returns to Normal so it can keep serving after a pause rollback.
+    /// Idempotent: a retry after a successful resume sees Normal and returns Ok.
     pub async fn resume_pause_snapshot_keep_vm(&mut self) -> CResult<()> {
-        if !self.pause_keep_vm {
+        let lease_active = self.pause_keep_vm.lock().await.is_some();
+        if !lease_active {
+            if *self.state.lock().await == SandBoxState::Normal {
+                return Ok(());
+            }
             return Err("no keep-vm pause snapshot is active".into());
         }
-        {
-            let state = self.state.lock().await;
-            if *state != SandBoxState::Paused {
-                return Err("sandbox is not paused for a keep-vm pause snapshot".into());
-            }
+        if *self.state.lock().await == SandBoxState::Normal {
+            *self.pause_keep_vm.lock().await = None;
+            return Ok(());
+        }
+        if *self.state.lock().await != SandBoxState::Paused {
+            return Err("sandbox is not paused for a keep-vm pause snapshot".into());
         }
         let ch = self.ch.as_ref().ok_or("hypervisor is unavailable")?.clone();
         ch.lock().await.resume_vm().await?;
-        self.pause_keep_vm = false;
+        *self.pause_keep_vm.lock().await = None;
         *self.state.lock().await = SandBoxState::Normal;
         Ok(())
     }
@@ -2595,12 +2688,14 @@ impl SandBox {
     /// Destroy the paused VM kept alive by PauseToSnapshot(keep_vm=true) when
     /// Cubelet commits the pause and reaps the shim through Task.Delete.
     pub async fn destroy_keep_vm_paused_vm(&mut self) -> CResult<()> {
-        if !self.pause_keep_vm {
+        if self.pause_keep_vm.lock().await.is_none() {
             return Ok(());
         }
         let ch = self.ch.as_ref().ok_or("hypervisor is unavailable")?.clone();
         let result = ch.lock().await.delete_vm().await;
-        self.pause_keep_vm = false;
+        if result.is_ok() {
+            *self.pause_keep_vm.lock().await = None;
+        }
         result
     }
 
@@ -4150,6 +4245,21 @@ mod tests {
         assert_eq!(*sb.state.lock().await, SandBoxState::Exited);
         assert_eq!(sb.exit_info().await.map(|(code, _)| code), Some(255));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn keep_vm_pause_resume_and_destroy_are_idempotent() {
+        let mut sb = new_ut_sandbox();
+        // No active keep-vm pause but the sandbox is running: a retry after a
+        // successful resume must succeed instead of reporting an error.
+        *sb.state.lock().await = SandBoxState::Normal;
+        assert!(sb.resume_pause_snapshot_keep_vm().await.is_ok());
+        assert!(sb.destroy_keep_vm_paused_vm().await.is_ok());
+        // An active lease on a non-paused sandbox is still rejected.
+        *sb.pause_keep_vm.lock().await =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+        assert!(sb.resume_pause_snapshot_keep_vm().await.is_ok());
+        assert!(sb.pause_keep_vm.lock().await.is_none());
     }
 
     #[tokio::test]

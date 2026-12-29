@@ -598,10 +598,11 @@ func (s *service) updateWithPauseCow(
 		if !keepVM {
 			return failPause(code, msg)
 		}
-		cleanupOK := cleanupArtifacts(ctx)
 		resumeErr := s.resumePauseSnapshotWithShim(workCtx, req.SandboxID)
+		cleanupOK := cleanupArtifacts(ctx)
 		if resumeErr == nil {
 			stepLog.Warnf("post-freeze pause failure (%s); resumed live VM for sandbox %s", msg, sb.ID)
+			s.idle.RearmAfterRollback(sb)
 			applyPauseBusyRejectLocalState(sb, prevLiveSnap, snapID, cleanupOK)
 			_ = s.cubeboxMgr.cubeboxManger.SyncByID(workCtx, sb.ID)
 			if rsp.ExtInfo == nil {

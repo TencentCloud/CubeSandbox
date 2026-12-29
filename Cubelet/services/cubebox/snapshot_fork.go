@@ -178,44 +178,6 @@ func runForkSnapshotWithRootfs(
 	return
 }
 
-func (s *service) runAppSnapshotFork(
-	ctx, frozenCtx context.Context,
-	cb *cubeboxstore.CubeBox,
-	frozenCancel context.CancelFunc,
-	sandboxID, templateID, backend, memoryDevPath, snapshotType, specDir string,
-	rootfsObject **storage.CowSnapshotObject,
-) (snapshotErr, rootfsErr, resumeErr error) {
-	return runForkSnapshotWithRootfs(
-		func() error {
-			return s.snapshotPauseWithShimExt(frozenCtx, sandboxID, templateID)
-		},
-		func() func() error {
-			lease := s.startForkSnapshotLeaseRenewal(frozenCtx, sandboxID, templateID, frozenCancel)
-			return lease.Stop
-		},
-		func() error {
-			if _, err := s.snapshotWithShimExt(frozenCtx, sandboxID, templateID,
-				specDir, memoryDevPath, snapshotType); err != nil {
-				return err
-			}
-			return recordSnapshotPackage(specDir, effectiveSandboxWritableLayer(cb), snapshotmode.CaptureVMPaused)
-		},
-		func() error {
-			var commitErr error
-			*rootfsObject, commitErr = storage.CommitRootfsFromBuildFor(frozenCtx, backend, templateID)
-			if commitErr != nil {
-				return commitErr
-			}
-			return frozenCtx.Err()
-		},
-		func() error {
-			resumeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), snapshotResumeTimeout)
-			defer cancel()
-			return s.resumeSnapshotWithShimExt(resumeCtx, sandboxID, templateID)
-		},
-	)
-}
-
 func (s *service) runCommitSandboxFork(
 	ctx, frozenCtx context.Context,
 	frozenCancel context.CancelFunc,
