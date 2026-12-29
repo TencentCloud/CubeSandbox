@@ -37,6 +37,9 @@ type pauseSnapshotConfig struct {
 	// SnapshotType is the same wire value CommitSandbox passes to
 	// cube-runtime (--snapshot-type): soft-dirty, incremental, sparse-full, or full.
 	SnapshotType string `json:"snapshot_type,omitempty"`
+	// KeepVM leaves the paused VM alive after the snapshot so Cubelet can
+	// destroy it on success or resume it on a post-freeze failure.
+	KeepVM bool `json:"keep_vm,omitempty"`
 }
 
 type pauseStageTimings struct {
@@ -440,7 +443,9 @@ func (s *service) updateWithPauseCow(
 	// sessions make PauseToSnapshot fail with the same busy wording. Avoid
 	// redoing JuiceFS clone work on each retry while a session is still open.
 	// Skip the preflight when the shim declares it does not route the action.
-	if shimSupportsCheckPauseAllowed(s.shimCapabilitiesForPause(ctx, sb)) {
+	shimCaps := s.shimCapabilitiesForPause(ctx, sb)
+	keepVM := shimSupportsPauseKeepVM(shimCaps)
+	if shimSupportsCheckPauseAllowed(shimCaps) {
 		if busyErr := s.preflightPauseNotBusy(ctx, sb); busyErr != nil {
 			if isPauseBusyReject(busyErr.Error()) {
 				restorePauseSnapshotStamp(sb, prevLiveSnap)
@@ -585,6 +590,40 @@ func (s *service) updateWithPauseCow(
 		return rsp, nil
 	}
 
+	// Post-freeze failures: when the shim keeps the paused VM alive, clean the
+	// partial snapshot artifacts and resume the guest so the sandbox keeps
+	// RUNNING with zero data loss. Only fall back to a terminal failure if the
+	// resume itself fails.
+	failPostFreeze := func(code errorcode.ErrorCode, msg string) (*cubebox.UpdateCubeSandboxResponse, error) {
+		if !keepVM {
+			return failPause(code, msg)
+		}
+		cleanupOK := cleanupArtifacts(ctx)
+		resumeErr := s.resumePauseSnapshotWithShim(workCtx, req.SandboxID)
+		if resumeErr == nil {
+			stepLog.Warnf("post-freeze pause failure (%s); resumed live VM for sandbox %s", msg, sb.ID)
+			applyPauseBusyRejectLocalState(sb, prevLiveSnap, snapID, cleanupOK)
+			_ = s.cubeboxMgr.cubeboxManger.SyncByID(workCtx, sb.ID)
+			if rsp.ExtInfo == nil {
+				rsp.ExtInfo = map[string][]byte{}
+			}
+			rsp.ExtInfo[cubebox.ExtPauseRolledBack] = []byte("true")
+			rsp.Ret.RetCode = code
+			rsp.Ret.RetMsg = msg
+			return rsp, nil
+		}
+		stepLog.Errorf("post-freeze pause rollback resume failed for sandbox %s: %v (original error: %s)", sb.ID, resumeErr, msg)
+		reapCtx, reapCancel := context.WithTimeout(context.WithoutCancel(workCtx), snapshotResumeTimeout)
+		s.reapPauseShimAfterRollbackFailure(reapCtx, sb)
+		reapCancel()
+		msg = fmt.Sprintf("%s (resume failed: %v)", msg, resumeErr)
+		markLocalPauseFailed(sb, errors.New(msg))
+		_ = s.cubeboxMgr.cubeboxManger.SyncByID(workCtx, sb.ID)
+		rsp.Ret.RetCode = code
+		rsp.Ret.RetMsg = msg
+		return rsp, nil
+	}
+
 	for _, c := range sb.AllContainers() {
 		if c.Status != nil {
 			c.Status.Update(func(status cubeboxstore.Status) (cubeboxstore.Status, error) {
@@ -622,6 +661,7 @@ func (s *service) updateWithPauseCow(
 		memURL,
 		snapshotType,
 	)
+	pauseCfg.KeepVM = keepVM
 	cfgJSON, err := json.Marshal(pauseCfg)
 	if err != nil {
 		return failPause(errorcode.ErrorCode_Unknown, fmt.Sprintf("marshal pause snapshot config: %v", err))
@@ -639,12 +679,19 @@ func (s *service) updateWithPauseCow(
 		shimUpdatePauseSnapshotAnnotation: string(cfgJSON),
 	})); err != nil {
 		cleanupOK := cleanupArtifacts(ctx)
+		rolledBack := isPauseRolledBackError(err)
 		// Shim rejects Pause while exec sessions are open *before* freezing
 		// the VM. That is retryable: clear the in-flight PausingAt markers,
 		// restore the previous pause.snapshot.id stamp (so lineage/GC still
 		// name the live restore base), and leave the sandbox RUNNING.
-		if isPauseBusyReject(err.Error()) {
+		if isPauseBusyReject(err.Error()) || rolledBack {
 			applyPauseBusyRejectLocalState(sb, prevLiveSnap, snapID, cleanupOK)
+			if rolledBack {
+				if rsp.ExtInfo == nil {
+					rsp.ExtInfo = map[string][]byte{}
+				}
+				rsp.ExtInfo[cubebox.ExtPauseRolledBack] = []byte("true")
+			}
 		} else {
 			markLocalPauseFailed(sb, err)
 		}
@@ -703,18 +750,18 @@ func (s *service) updateWithPauseCow(
 	rootfsObject, err = rootfsResult.object, rootfsResult.err
 	if err != nil {
 		if errors.Is(err, storage.ErrCowObjectAlreadyExists) {
-			return failPause(errorcode.ErrorCode_PreConditionFailed,
+			return failPostFreeze(errorcode.ErrorCode_PreConditionFailed,
 				fmt.Sprintf("pause rootfs already exists: %v", err))
 		}
-		return failPause(errorcode.ErrorCode_Unknown,
+		return failPostFreeze(errorcode.ErrorCode_Unknown,
 			fmt.Sprintf("failed to create pause rootfs snapshot: %v", err))
 	}
 
 	if memoryDeactivateErr != nil {
-		return failPause(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to freeze pause memory: %v", memoryDeactivateErr))
+		return failPostFreeze(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to freeze pause memory: %v", memoryDeactivateErr))
 	}
 	if specErr != nil {
-		return failPause(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to write pause sandbox_spec: %v", specErr))
+		return failPostFreeze(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to write pause sandbox_spec: %v", specErr))
 	}
 	packageFinalizeStarted := time.Now()
 	// Do not write memory.dev — restore uses catalog vol name + ResolveDevPath.
@@ -723,14 +770,14 @@ func (s *service) updateWithPauseCow(
 		memoryToDeactivate = nil // already drained; unsupported backends use the fallback
 	}
 	if err := pauseDeactivateObjects(workCtx, stepLog, backend, memoryToDeactivate, rootfsObject); err != nil {
-		return failPause(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to deactivate pause snapshot objects: %v", err))
+		return failPostFreeze(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to deactivate pause snapshot objects: %v", err))
 	}
 	if err := layout.publish(); err != nil {
-		return failPause(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to move pause snapshot: %v", err))
+		return failPostFreeze(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to move pause snapshot: %v", err))
 	}
 	if err := storage.EnsureShimSpecDirLink(layout.Home, specDir); err != nil {
 		_ = os.RemoveAll(snapshotPath) // NOCC:Path Traversal()
-		return failPause(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to expose shim spec dir: %v", err))
+		return failPostFreeze(errorcode.ErrorCode_Unknown, fmt.Sprintf("failed to expose shim spec dir: %v", err))
 	}
 
 	if err := storage.WriteSnapshotCatalogFor(backend, buildPauseSnapshotCatalogEntry(
@@ -739,7 +786,7 @@ func (s *service) updateWithPauseCow(
 		// catalog.json is required for Resume / List / cross-node; do not mark
 		// PAUSED without it (sandbox_spec already fails hard above).
 		_ = os.RemoveAll(snapshotPath) // NOCC:Path Traversal()
-		return failPause(errorcode.ErrorCode_Unknown,
+		return failPostFreeze(errorcode.ErrorCode_Unknown,
 			fmt.Sprintf("failed to persist pause snapshot catalog for %s: %v", snapID, err))
 	}
 	// Mark PAUSED before keep_tombstone Destroy so the destroy path takes the

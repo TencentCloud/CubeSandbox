@@ -201,6 +201,440 @@ func (x *HotplugVirtioFsResponse) GetGuestMountPoint() string {
 	return ""
 }
 
+type SnapshotPauseRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Identifies the snapshot transaction; every later Snapshot/SnapshotResume
+	// call must carry the same id.
+	SnapshotId    string `protobuf:"bytes,1,opt,name=snapshot_id,json=snapshotId,proto3" json:"snapshot_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SnapshotPauseRequest) Reset() {
+	*x = SnapshotPauseRequest{}
+	mi := &file_shim_ext_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SnapshotPauseRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SnapshotPauseRequest) ProtoMessage() {}
+
+func (x *SnapshotPauseRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_shim_ext_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SnapshotPauseRequest.ProtoReflect.Descriptor instead.
+func (*SnapshotPauseRequest) Descriptor() ([]byte, []int) {
+	return file_shim_ext_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *SnapshotPauseRequest) GetSnapshotId() string {
+	if x != nil {
+		return x.SnapshotId
+	}
+	return ""
+}
+
+type SnapshotPauseResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SnapshotPauseResponse) Reset() {
+	*x = SnapshotPauseResponse{}
+	mi := &file_shim_ext_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SnapshotPauseResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SnapshotPauseResponse) ProtoMessage() {}
+
+func (x *SnapshotPauseResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_shim_ext_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SnapshotPauseResponse.ProtoReflect.Descriptor instead.
+func (*SnapshotPauseResponse) Descriptor() ([]byte, []int) {
+	return file_shim_ext_proto_rawDescGZIP(), []int{3}
+}
+
+type SnapshotRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Same snapshot id passed to SnapshotPause.
+	SnapshotId string `protobuf:"bytes,1,opt,name=snapshot_id,json=snapshotId,proto3" json:"snapshot_id,omitempty"`
+	// Host directory (absolute path or file:// URL) where config.json,
+	// state.json and metadata.json are written. The memory image is written
+	// under <destination>/snapshot unless memory_vol_url is set.
+	DestinationUrl string `protobuf:"bytes,2,opt,name=destination_url,json=destinationUrl,proto3" json:"destination_url,omitempty"`
+	// Optional CubeCow/device URL for the guest memory image.
+	MemoryVolUrl string `protobuf:"bytes,3,opt,name=memory_vol_url,json=memoryVolUrl,proto3" json:"memory_vol_url,omitempty"`
+	// Snapshot type: "full" (default), "incremental", "soft-dirty",
+	// "sparse-full". Empty defaults to full.
+	SnapshotType  string `protobuf:"bytes,4,opt,name=snapshot_type,json=snapshotType,proto3" json:"snapshot_type,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SnapshotRequest) Reset() {
+	*x = SnapshotRequest{}
+	mi := &file_shim_ext_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SnapshotRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SnapshotRequest) ProtoMessage() {}
+
+func (x *SnapshotRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_shim_ext_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SnapshotRequest.ProtoReflect.Descriptor instead.
+func (*SnapshotRequest) Descriptor() ([]byte, []int) {
+	return file_shim_ext_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *SnapshotRequest) GetSnapshotId() string {
+	if x != nil {
+		return x.SnapshotId
+	}
+	return ""
+}
+
+func (x *SnapshotRequest) GetDestinationUrl() string {
+	if x != nil {
+		return x.DestinationUrl
+	}
+	return ""
+}
+
+func (x *SnapshotRequest) GetMemoryVolUrl() string {
+	if x != nil {
+		return x.MemoryVolUrl
+	}
+	return ""
+}
+
+func (x *SnapshotRequest) GetSnapshotType() string {
+	if x != nil {
+		return x.SnapshotType
+	}
+	return ""
+}
+
+type SnapshotResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Bytes of guest memory the forked dump child wrote into the image.
+	WrittenBytes  uint64 `protobuf:"varint,1,opt,name=written_bytes,json=writtenBytes,proto3" json:"written_bytes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SnapshotResponse) Reset() {
+	*x = SnapshotResponse{}
+	mi := &file_shim_ext_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SnapshotResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SnapshotResponse) ProtoMessage() {}
+
+func (x *SnapshotResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_shim_ext_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SnapshotResponse.ProtoReflect.Descriptor instead.
+func (*SnapshotResponse) Descriptor() ([]byte, []int) {
+	return file_shim_ext_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *SnapshotResponse) GetWrittenBytes() uint64 {
+	if x != nil {
+		return x.WrittenBytes
+	}
+	return 0
+}
+
+type SnapshotResumeRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SnapshotId    string                 `protobuf:"bytes,1,opt,name=snapshot_id,json=snapshotId,proto3" json:"snapshot_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SnapshotResumeRequest) Reset() {
+	*x = SnapshotResumeRequest{}
+	mi := &file_shim_ext_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SnapshotResumeRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SnapshotResumeRequest) ProtoMessage() {}
+
+func (x *SnapshotResumeRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_shim_ext_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SnapshotResumeRequest.ProtoReflect.Descriptor instead.
+func (*SnapshotResumeRequest) Descriptor() ([]byte, []int) {
+	return file_shim_ext_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *SnapshotResumeRequest) GetSnapshotId() string {
+	if x != nil {
+		return x.SnapshotId
+	}
+	return ""
+}
+
+type SnapshotResumeResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SnapshotResumeResponse) Reset() {
+	*x = SnapshotResumeResponse{}
+	mi := &file_shim_ext_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SnapshotResumeResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SnapshotResumeResponse) ProtoMessage() {}
+
+func (x *SnapshotResumeResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_shim_ext_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SnapshotResumeResponse.ProtoReflect.Descriptor instead.
+func (*SnapshotResumeResponse) Descriptor() ([]byte, []int) {
+	return file_shim_ext_proto_rawDescGZIP(), []int{7}
+}
+
+type SnapshotRenewRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SnapshotId    string                 `protobuf:"bytes,1,opt,name=snapshot_id,json=snapshotId,proto3" json:"snapshot_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SnapshotRenewRequest) Reset() {
+	*x = SnapshotRenewRequest{}
+	mi := &file_shim_ext_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SnapshotRenewRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SnapshotRenewRequest) ProtoMessage() {}
+
+func (x *SnapshotRenewRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_shim_ext_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SnapshotRenewRequest.ProtoReflect.Descriptor instead.
+func (*SnapshotRenewRequest) Descriptor() ([]byte, []int) {
+	return file_shim_ext_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *SnapshotRenewRequest) GetSnapshotId() string {
+	if x != nil {
+		return x.SnapshotId
+	}
+	return ""
+}
+
+type SnapshotRenewResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SnapshotRenewResponse) Reset() {
+	*x = SnapshotRenewResponse{}
+	mi := &file_shim_ext_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SnapshotRenewResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SnapshotRenewResponse) ProtoMessage() {}
+
+func (x *SnapshotRenewResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_shim_ext_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SnapshotRenewResponse.ProtoReflect.Descriptor instead.
+func (*SnapshotRenewResponse) Descriptor() ([]byte, []int) {
+	return file_shim_ext_proto_rawDescGZIP(), []int{9}
+}
+
+type PauseSnapshotResumeRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PauseSnapshotResumeRequest) Reset() {
+	*x = PauseSnapshotResumeRequest{}
+	mi := &file_shim_ext_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PauseSnapshotResumeRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PauseSnapshotResumeRequest) ProtoMessage() {}
+
+func (x *PauseSnapshotResumeRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_shim_ext_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PauseSnapshotResumeRequest.ProtoReflect.Descriptor instead.
+func (*PauseSnapshotResumeRequest) Descriptor() ([]byte, []int) {
+	return file_shim_ext_proto_rawDescGZIP(), []int{10}
+}
+
+type PauseSnapshotResumeResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PauseSnapshotResumeResponse) Reset() {
+	*x = PauseSnapshotResumeResponse{}
+	mi := &file_shim_ext_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PauseSnapshotResumeResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PauseSnapshotResumeResponse) ProtoMessage() {}
+
+func (x *PauseSnapshotResumeResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_shim_ext_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PauseSnapshotResumeResponse.ProtoReflect.Descriptor instead.
+func (*PauseSnapshotResumeResponse) Descriptor() ([]byte, []int) {
+	return file_shim_ext_proto_rawDescGZIP(), []int{11}
+}
+
 var File_shim_ext_proto protoreflect.FileDescriptor
 
 const file_shim_ext_proto_rawDesc = "" +
@@ -221,9 +655,36 @@ const file_shim_ext_proto_rawDesc = "" +
 	"\x0eno_readdirplus\x18\n" +
 	" \x01(\bR\rnoReaddirplus\"E\n" +
 	"\x17HotplugVirtioFsResponse\x12*\n" +
-	"\x11guest_mount_point\x18\x01 \x01(\tR\x0fguestMountPoint2x\n" +
+	"\x11guest_mount_point\x18\x01 \x01(\tR\x0fguestMountPoint\"7\n" +
+	"\x14SnapshotPauseRequest\x12\x1f\n" +
+	"\vsnapshot_id\x18\x01 \x01(\tR\n" +
+	"snapshotId\"\x17\n" +
+	"\x15SnapshotPauseResponse\"\xa6\x01\n" +
+	"\x0fSnapshotRequest\x12\x1f\n" +
+	"\vsnapshot_id\x18\x01 \x01(\tR\n" +
+	"snapshotId\x12'\n" +
+	"\x0fdestination_url\x18\x02 \x01(\tR\x0edestinationUrl\x12$\n" +
+	"\x0ememory_vol_url\x18\x03 \x01(\tR\fmemoryVolUrl\x12#\n" +
+	"\rsnapshot_type\x18\x04 \x01(\tR\fsnapshotType\"7\n" +
+	"\x10SnapshotResponse\x12#\n" +
+	"\rwritten_bytes\x18\x01 \x01(\x04R\fwrittenBytes\"8\n" +
+	"\x15SnapshotResumeRequest\x12\x1f\n" +
+	"\vsnapshot_id\x18\x01 \x01(\tR\n" +
+	"snapshotId\"\x18\n" +
+	"\x16SnapshotResumeResponse\"7\n" +
+	"\x14SnapshotRenewRequest\x12\x1f\n" +
+	"\vsnapshot_id\x18\x01 \x01(\tR\n" +
+	"snapshotId\"\x17\n" +
+	"\x15SnapshotRenewResponse\"\x1c\n" +
+	"\x1aPauseSnapshotResumeRequest\"\x1d\n" +
+	"\x1bPauseSnapshotResumeResponse2\xe8\x04\n" +
 	"\x0eShimExtService\x12f\n" +
-	"\x0fHotplugVirtioFs\x12(.cube.shim.ext.v1.HotplugVirtioFsRequest\x1a).cube.shim.ext.v1.HotplugVirtioFsResponseBFZDgithub.com/tencentcloud/CubeSandbox/Cubelet/api/shimext/v1;shimextv1b\x06proto3"
+	"\x0fHotplugVirtioFs\x12(.cube.shim.ext.v1.HotplugVirtioFsRequest\x1a).cube.shim.ext.v1.HotplugVirtioFsResponse\x12`\n" +
+	"\rSnapshotPause\x12&.cube.shim.ext.v1.SnapshotPauseRequest\x1a'.cube.shim.ext.v1.SnapshotPauseResponse\x12Q\n" +
+	"\bSnapshot\x12!.cube.shim.ext.v1.SnapshotRequest\x1a\".cube.shim.ext.v1.SnapshotResponse\x12c\n" +
+	"\x0eSnapshotResume\x12'.cube.shim.ext.v1.SnapshotResumeRequest\x1a(.cube.shim.ext.v1.SnapshotResumeResponse\x12`\n" +
+	"\rSnapshotRenew\x12&.cube.shim.ext.v1.SnapshotRenewRequest\x1a'.cube.shim.ext.v1.SnapshotRenewResponse\x12r\n" +
+	"\x13PauseSnapshotResume\x12,.cube.shim.ext.v1.PauseSnapshotResumeRequest\x1a-.cube.shim.ext.v1.PauseSnapshotResumeResponseBFZDgithub.com/tencentcloud/CubeSandbox/Cubelet/api/shimext/v1;shimextv1b\x06proto3"
 
 var (
 	file_shim_ext_proto_rawDescOnce sync.Once
@@ -237,19 +698,39 @@ func file_shim_ext_proto_rawDescGZIP() []byte {
 	return file_shim_ext_proto_rawDescData
 }
 
-var file_shim_ext_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
+var file_shim_ext_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
 var file_shim_ext_proto_goTypes = []any{
-	(*HotplugVirtioFsRequest)(nil),  // 0: cube.shim.ext.v1.HotplugVirtioFsRequest
-	(*HotplugVirtioFsResponse)(nil), // 1: cube.shim.ext.v1.HotplugVirtioFsResponse
+	(*HotplugVirtioFsRequest)(nil),      // 0: cube.shim.ext.v1.HotplugVirtioFsRequest
+	(*HotplugVirtioFsResponse)(nil),     // 1: cube.shim.ext.v1.HotplugVirtioFsResponse
+	(*SnapshotPauseRequest)(nil),        // 2: cube.shim.ext.v1.SnapshotPauseRequest
+	(*SnapshotPauseResponse)(nil),       // 3: cube.shim.ext.v1.SnapshotPauseResponse
+	(*SnapshotRequest)(nil),             // 4: cube.shim.ext.v1.SnapshotRequest
+	(*SnapshotResponse)(nil),            // 5: cube.shim.ext.v1.SnapshotResponse
+	(*SnapshotResumeRequest)(nil),       // 6: cube.shim.ext.v1.SnapshotResumeRequest
+	(*SnapshotResumeResponse)(nil),      // 7: cube.shim.ext.v1.SnapshotResumeResponse
+	(*SnapshotRenewRequest)(nil),        // 8: cube.shim.ext.v1.SnapshotRenewRequest
+	(*SnapshotRenewResponse)(nil),       // 9: cube.shim.ext.v1.SnapshotRenewResponse
+	(*PauseSnapshotResumeRequest)(nil),  // 10: cube.shim.ext.v1.PauseSnapshotResumeRequest
+	(*PauseSnapshotResumeResponse)(nil), // 11: cube.shim.ext.v1.PauseSnapshotResumeResponse
 }
 var file_shim_ext_proto_depIdxs = []int32{
-	0, // 0: cube.shim.ext.v1.ShimExtService.HotplugVirtioFs:input_type -> cube.shim.ext.v1.HotplugVirtioFsRequest
-	1, // 1: cube.shim.ext.v1.ShimExtService.HotplugVirtioFs:output_type -> cube.shim.ext.v1.HotplugVirtioFsResponse
-	1, // [1:2] is the sub-list for method output_type
-	0, // [0:1] is the sub-list for method input_type
-	0, // [0:0] is the sub-list for extension type_name
-	0, // [0:0] is the sub-list for extension extendee
-	0, // [0:0] is the sub-list for field type_name
+	0,  // 0: cube.shim.ext.v1.ShimExtService.HotplugVirtioFs:input_type -> cube.shim.ext.v1.HotplugVirtioFsRequest
+	2,  // 1: cube.shim.ext.v1.ShimExtService.SnapshotPause:input_type -> cube.shim.ext.v1.SnapshotPauseRequest
+	4,  // 2: cube.shim.ext.v1.ShimExtService.Snapshot:input_type -> cube.shim.ext.v1.SnapshotRequest
+	6,  // 3: cube.shim.ext.v1.ShimExtService.SnapshotResume:input_type -> cube.shim.ext.v1.SnapshotResumeRequest
+	8,  // 4: cube.shim.ext.v1.ShimExtService.SnapshotRenew:input_type -> cube.shim.ext.v1.SnapshotRenewRequest
+	10, // 5: cube.shim.ext.v1.ShimExtService.PauseSnapshotResume:input_type -> cube.shim.ext.v1.PauseSnapshotResumeRequest
+	1,  // 6: cube.shim.ext.v1.ShimExtService.HotplugVirtioFs:output_type -> cube.shim.ext.v1.HotplugVirtioFsResponse
+	3,  // 7: cube.shim.ext.v1.ShimExtService.SnapshotPause:output_type -> cube.shim.ext.v1.SnapshotPauseResponse
+	5,  // 8: cube.shim.ext.v1.ShimExtService.Snapshot:output_type -> cube.shim.ext.v1.SnapshotResponse
+	7,  // 9: cube.shim.ext.v1.ShimExtService.SnapshotResume:output_type -> cube.shim.ext.v1.SnapshotResumeResponse
+	9,  // 10: cube.shim.ext.v1.ShimExtService.SnapshotRenew:output_type -> cube.shim.ext.v1.SnapshotRenewResponse
+	11, // 11: cube.shim.ext.v1.ShimExtService.PauseSnapshotResume:output_type -> cube.shim.ext.v1.PauseSnapshotResumeResponse
+	6,  // [6:12] is the sub-list for method output_type
+	0,  // [0:6] is the sub-list for method input_type
+	0,  // [0:0] is the sub-list for extension type_name
+	0,  // [0:0] is the sub-list for extension extendee
+	0,  // [0:0] is the sub-list for field type_name
 }
 
 func init() { file_shim_ext_proto_init() }
@@ -263,7 +744,7 @@ func file_shim_ext_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_shim_ext_proto_rawDesc), len(file_shim_ext_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   2,
+			NumMessages:   12,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

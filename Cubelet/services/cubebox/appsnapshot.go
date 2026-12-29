@@ -434,7 +434,13 @@ func (s *service) AppSnapshot(ctx context.Context, req *cubebox.AppSnapshotReque
 		)
 	}
 
-	if capturePathDecision(stepLog, shimCapability) {
+	if useForkSnapshotPath(shimCapability, snapshotmode.Full) {
+		recordShimCapabilityDecision(decisionForkCapture, shimCapability)
+		snapshotErr, rootfsErr, resumeErr = s.runAppSnapshotFork(
+			ctx, frozenCtx, cb, frozenCancel, sandboxID, templateID, backend,
+			memoryObject.DevPath, snapshotType, layout.MetaWork, &rootfsObject,
+		)
+	} else if capturePathDecision(stepLog, shimCapability) {
 		captureStarted := false
 		var freezeLease *snapshotFreezeLease
 		snapshotErr, rootfsErr, resumeErr = runSnapshotWithRootfs(func() error {
