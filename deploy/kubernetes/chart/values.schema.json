@@ -44,6 +44,12 @@
         }
       }
     },
+    "hostMount": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" }
+      }
+    },
     "cubeNode": {
       "properties": {
         "operatorAllowOut": {

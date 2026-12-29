@@ -143,3 +143,10 @@ volume_plugins:
     {{- end }}
   {{- end }}
   {{- end }}
+
+# Host directory mounts via metadata["host-mount"]. Disabled unless
+# hostMount.enabled=true in Helm values.
+extra_conf:
+  enable_host_mount: {{ include "cube.hostMountEnabled" . }}
+  allowed_host_mount_prefixes:
+    - {{ .Values.hostPaths.dataShared | quote }}

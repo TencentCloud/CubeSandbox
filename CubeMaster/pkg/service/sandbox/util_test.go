@@ -211,6 +211,7 @@ func Test_checkAndGetHostDirVolumeSource(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			enableHostMountForTest(t)
 			if tt.wantPanic {
 				assert.Panics(t, func() {
 					_ = checkAndGetHostDirVolumeSource(tt.args.src, tt.args.out)
@@ -226,6 +227,30 @@ func Test_checkAndGetHostDirVolumeSource(t *testing.T) {
 				assert.Equal(t, len(tt.args.src.VolumeSources), len(tt.args.out.VolumeSource.HostDirVolumes.VolumeSources))
 			}
 		})
+	}
+}
+
+func TestCheckAndGetHostDirVolumeSource_Disabled(t *testing.T) {
+	cfg := ensureSandboxTestConfig(t)
+	if cfg.ExtraConf == nil {
+		cfg.ExtraConf = &config.ExtraConf{}
+	}
+	prev := cfg.ExtraConf.EnableHostMount
+	cfg.ExtraConf.EnableHostMount = false
+	t.Cleanup(func() {
+		cfg.ExtraConf.EnableHostMount = prev
+	})
+
+	err := checkAndGetHostDirVolumeSource(&types.HostDirVolumeSources{
+		VolumeSources: []*types.HostDirSource{
+			{Name: "vol1", HostPath: "/data/shared"},
+		},
+	}, &cubebox.Volume{VolumeSource: &cubebox.VolumeSource{}})
+	if err == nil {
+		t.Fatal("expected error when host-mount is disabled")
+	}
+	if err.Error() != errHostMountDisabled.Error() {
+		t.Fatalf("error=%q, want %q", err.Error(), errHostMountDisabled.Error())
 	}
 }
 

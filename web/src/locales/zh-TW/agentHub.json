@@ -324,12 +324,12 @@
       "unselected": "請選擇助手範本",
       "unavailable": "所選範本已不可用，請重新選擇。"
     },
-    "persistenceHint": "完整快照型支援整個 Sandbox 製作快照；檔案共享型會把 OpenClaw 檔案持久化到 host，快照/分身只複製共享檔案狀態。",
+    "persistenceHint": "完整快照型製作整個 Sandbox 快照，不依賴 host-mount。檔案共享型會把 OpenClaw 檔案持久化到 host，需要先開啟 CubeMaster extra_conf.enable_host_mount。",
     "persistenceInheritedHint": "已選擇數位助手範本，狀態管理模式將直接繼承範本釋出時的設定。",
     "persistenceOptions": {
       "sharedFiles": {
         "title": "檔案共享型",
-        "description": "OpenClaw 檔案掛載到 host，適合長期儲存會話、配置和憑證託管狀態。"
+        "description": "將 OpenClaw 檔案掛載到 host。需要先開啟 CubeMaster host-mount，否則建立和分身會失敗。"
       },
       "fullSnapshot": {
         "title": "完整快照型",

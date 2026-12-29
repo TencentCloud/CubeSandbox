@@ -85,10 +85,11 @@ cd hooks
 
 ## 宿主项目挂载
 
-会话首次调用时,hook 可请求把 Claude Code 的项目目录按相同路径**只读**挂载进沙箱。把项目根路径加入 CubeMaster 的挂载白名单:
+会话首次调用时,hook 可请求把 Claude Code 的项目目录按相同路径**只读**挂载进沙箱。宿主机目录挂载默认关闭:请将 `extra_conf.enable_host_mount` 设为 `true`,并把项目根路径加入 CubeMaster 的挂载白名单:
 
 ```yaml
 extra_conf:
+  enable_host_mount: true
   allowed_host_mount_prefixes:
     - "/data/shared/"
     - "/home/you/projects/"
@@ -177,7 +178,7 @@ echo '{"tool_name":"Bash","cwd":"/tmp","session_id":"t","tool_input":{"command":
 
 ### 挂载被拒
 
-路径不在 `allowed_host_mount_prefixes` 内,或在被调度的 Cubelet 上不存在。把前缀加入 CubeMaster `extra_conf`,确保同机,或接受无挂载回退。
+宿主机目录挂载未打开（`extra_conf.enable_host_mount` 为 false），或路径不在 `allowed_host_mount_prefixes` 内，或在被调度的 Cubelet 上不存在。打开开关、把前缀加入 CubeMaster `extra_conf`、确保同机，或接受无挂载回退。
 
 ## 示例仓库
 

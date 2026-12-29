@@ -193,6 +193,10 @@ type ExtraConf struct {
 	FsQosMap   map[string]string `yaml:"fs_qos_map"`
 	NetQosList string            `yaml:"net_qos_list"`
 
+	// EnableHostMount turns on metadata["host-mount"] / host_dir_volumes.
+	// Default false: create requests that carry a host-mount are rejected.
+	EnableHostMount bool `yaml:"enable_host_mount"`
+
 	// AllowedHostMountPrefixes restricts which host directories can be
 	// bind-mounted into sandboxes. Each entry must be an absolute path
 	// (trailing "/" is optional and will be appended automatically).
@@ -1551,6 +1555,14 @@ func (c *Config) TemplateCenterAddr() string {
 		return strings.TrimRight(strings.TrimSpace(c.Common.TemplateCenterAddrValue), "/")
 	}
 	return ""
+}
+
+// HostMountEnabled reports whether metadata["host-mount"] is accepted.
+// The default is false when the config is missing or extra_conf.enable_host_mount
+// is unset.
+func HostMountEnabled() bool {
+	c := cfg
+	return c != nil && c.ExtraConf != nil && c.ExtraConf.EnableHostMount
 }
 
 var defaultAllowedHostMountPrefixes = []string{"/data/shared/"}

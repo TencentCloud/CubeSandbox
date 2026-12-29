@@ -923,6 +923,11 @@ func checkAndGetHostDirVolumeSource(src *types.HostDirVolumeSources, out *cubebo
 	if src == nil {
 		return nil
 	}
+	if len(src.VolumeSources) > 0 {
+		if err := requireHostMountEnabled(); err != nil {
+			return err
+		}
+	}
 	for _, s := range src.VolumeSources {
 		if s.Name == "" {
 			return errors.New("host_dir volume source name must not be empty")

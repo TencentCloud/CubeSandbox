@@ -92,6 +92,12 @@ no agent template is registered: register one from the template market (POST /ap
 
 只有"找不到"这一类失败会被这样改写。选中的模板无法使用的其他情况——例如模板存在，但在健康节点上没有就绪副本——会以 HTTP `502` 返回 CubeMaster 的原始信息，其中带有 AgentHub 选中的模板 ID。请在 CubeSandbox 中检查该模板，或显式传入 `templateId`。
 
+## 状态管理模式
+
+WebUI 新建助手默认使用**完整快照型**。该模式把状态保存在 sandbox rootfs 中，不使用 host-mount。
+
+**文件共享型**会把 Cubelet 宿主机上的 OpenClaw 状态目录（`/data/shared/agenthub/openclaw/...`）挂进沙箱。CubeMaster 默认关闭 host-mount，因此在运维打开 `extra_conf.enable_host_mount: true`（Helm：`hostMount.enabled=true`）并重启 CubeMaster 之前，文件共享型的创建和分身会失败。开关关闭时，CubeOps 返回 HTTP `400` 并提示这一前置条件。已发布模板会沿用发布时选择的状态管理模式。
+
 ## 环境变量
 
 ### AgentHub 数据库

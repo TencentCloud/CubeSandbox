@@ -151,6 +151,13 @@ volume_plugins:
     type: binary
     binary_path: /usr/local/services/cubetoolbox/CubeMaster/plugin/cube-volume-juicefs
 
+# Host directory mounts via metadata["host-mount"]. Disabled by default.
+# Set enable_host_mount: true and restart CubeMaster to accept host-mount requests.
+extra_conf:
+  enable_host_mount: false
+  allowed_host_mount_prefixes:
+    - "/data/shared/"
+
 # Static cluster-wide webhooks; changes take effect after all Masters restart.
 # All lifecycle producers (sandbox, template, snapshot, volume) use this
 # pipeline; see CubeMaster/pkg/webhook/README.md.

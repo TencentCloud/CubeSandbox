@@ -20,7 +20,7 @@
 | `template` | str | 沙箱模板 ID（必填） |
 | `allow_internet_access` | bool | 是否允许出网，默认 True |
 | `network` | dict | 网络策略，`allow_out` 或 `deny_out`（CIDR 列表） |
-| `metadata` | dict | 扩展元数据，如 `host-mount`（JSON 字符串） |
+| `metadata` | dict | 扩展元数据，如 `host-mount`（JSON 字符串）。host-mount 默认关闭，需 CubeMaster `extra_conf.enable_host_mount: true` |
 | `timeout` | int | 沙箱最大存活秒数 |
 
 ## 执行结果字段

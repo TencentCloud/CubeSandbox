@@ -26,6 +26,26 @@ const (
 	AnnotationHostDirMount = "host-mount"
 )
 
+// errHostMountDisabled is returned when a create request carries host-mount
+// while extra_conf.enable_host_mount is false (the default).
+var errHostMountDisabled = fmt.Errorf("host-mount is disabled: set extra_conf.enable_host_mount to true in CubeMaster configuration")
+
+func requireHostMountEnabled() error {
+	if config.HostMountEnabled() {
+		return nil
+	}
+	return errHostMountDisabled
+}
+
+// hostMountRequested reports whether the create request asks for a host
+// directory mount. Empty annotations and the no-op values "[]" / "null" do
+// not count, matching createRequestHasHostMount and injectHostDirMounts.
+// Malformed JSON still counts so a disabled cluster rejects an explicit but
+// invalid request.
+func hostMountRequested(req *types.CreateCubeSandboxReq) bool {
+	return createRequestHasHostMount(req)
+}
+
 type HostDirMountOption struct {
 	HostPath string `json:"hostPath"`
 
@@ -75,12 +95,18 @@ func CreateRequestHasHostMount(req *types.CreateCubeSandboxReq) bool {
 }
 
 func injectHostDirMounts(ctx context.Context, req *types.CreateCubeSandboxReq) error {
+	if hostMountRequested(req) {
+		if err := requireHostMountEnabled(); err != nil {
+			return err
+		}
+	}
 	if req.Annotations == nil {
 		log.G(ctx).Infof("[hostdir] no annotations, skip")
 		return nil
 	}
 	raw, ok := req.Annotations[AnnotationHostDirMount]
-	if !ok || strings.TrimSpace(raw) == "" {
+	raw = strings.TrimSpace(raw)
+	if !ok || raw == "" || raw == "[]" || strings.EqualFold(raw, "null") {
 		log.G(ctx).Infof("[hostdir] annotation %q absent or empty, skip", AnnotationHostDirMount)
 		return nil
 	}

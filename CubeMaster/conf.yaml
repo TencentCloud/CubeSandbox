@@ -116,3 +116,10 @@ scheduler:
       - "mem"
       - "template_locality"
       - "realtime_create_num"
+
+# Host directory mounts via metadata["host-mount"]. Disabled by default.
+# Set enable_host_mount: true to accept host-mount create requests.
+extra_conf:
+  enable_host_mount: false
+  allowed_host_mount_prefixes:
+    - "/data/shared/"

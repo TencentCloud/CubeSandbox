@@ -55,9 +55,35 @@ const SDKInstanceType = "cubebox"
 // carry the alias keep working.
 const defaultAgentTemplateID = "wecom-ds-openclaw"
 
+const hostMountDisabledMarker = "host-mount is disabled"
+
+const hostMountDisabledAgentHubMessage = "shared_files persistence requires host-mount: set extra_conf.enable_host_mount to true in CubeMaster configuration (Helm: hostMount.enabled=true)"
+
+func hostMountDisabledAgentHubError(err error) *Error {
+	if err == nil {
+		return nil
+	}
+	text := strings.ToLower(err.Error())
+	var httpErr *cubemaster.HTTPError
+	if errors.As(err, &httpErr) {
+		text += " " + strings.ToLower(httpErr.Body)
+	}
+	if !strings.Contains(text, hostMountDisabledMarker) {
+		return nil
+	}
+	return &Error{
+		Status:  http.StatusBadRequest,
+		Message: hostMountDisabledAgentHubMessage,
+		Cause:   err,
+	}
+}
+
 // wrapCMError maps a CubeMaster error onto an HTTP status.
 // Transport detail stays on Cause.
 func wrapCMError(err error) *Error {
+	if disabled := hostMountDisabledAgentHubError(err); disabled != nil {
+		return disabled
+	}
 	var cmErr *cubemaster.CMError
 	if !errors.As(err, &cmErr) {
 		return &Error{Status: http.StatusBadGateway, Message: "cubemaster unavailable", Cause: err}
@@ -624,6 +650,12 @@ func (s *AgentHubService) CreateInstance(ctx context.Context, req CreateInstance
 			}
 		}
 	}
+	instancePersisted := false
+	defer func() {
+		if !instancePersisted && openclawStatePath != "" {
+			_ = os.RemoveAll(openclawStatePath)
+		}
+	}()
 
 	// --- Build CubeMaster request ---
 	extraLabels := map[string]string{}
@@ -727,6 +759,9 @@ func (s *AgentHubService) CreateInstance(ctx context.Context, req CreateInstance
 				Cause: err,
 			}
 		}
+		if disabled := hostMountDisabledAgentHubError(err); disabled != nil {
+			return nil, disabled
+		}
 		var cmErr *cubemaster.CMError
 		if errors.As(err, &cmErr) {
 			// A classified CubeMaster error keeps its message.
@@ -787,6 +822,9 @@ func (s *AgentHubService) CreateInstance(ctx context.Context, req CreateInstance
 	applyOutput, err := s.applyFn(ctx, s.envdClient, sandboxID, domain, plan, applyOpts)
 	if err != nil {
 		s.CompensateDeleteSandbox(ctx, sandboxID, "apply_openclaw")
+		if openclawStatePath != "" {
+			_ = os.RemoveAll(openclawStatePath)
+		}
 		return nil, wrapEnvdError("failed to apply OpenClaw config", err)
 	}
 
@@ -848,9 +886,13 @@ func (s *AgentHubService) CreateInstance(ctx context.Context, req CreateInstance
 
 	if err := s.Store.UpsertInstance(ctx, inst); err != nil {
 		s.CompensateDeleteSandbox(ctx, sandboxID, "upsert_instance")
+		if openclawStatePath != "" {
+			_ = os.RemoveAll(openclawStatePath)
+		}
 		return nil, NewInternal("failed to create instance record: " + err.Error())
 	}
 
+	instancePersisted = true
 	return &CreateInstanceResult{Instance: inst}, nil
 }
 
@@ -1456,6 +1498,7 @@ func (s *AgentHubService) CloneAgent(ctx context.Context, req CloneAgentRequest)
 	if cloneSharedFiles && cloneOpenclawStatePath != "" {
 		mountMeta, err := OpenclawHostMountMetadata(cloneOpenclawStatePath)
 		if err != nil {
+			_ = os.RemoveAll(cloneOpenclawStatePath)
 			return nil, NewInternal(err.Error())
 		}
 		extraLabels["agenthub.openclaw.persist_id"] = cloneOpenclawPersistID

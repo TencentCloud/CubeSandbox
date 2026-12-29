@@ -99,10 +99,11 @@ Claude Code 与该 Cubelet 同机、或项目已经以相同绝对路径存在�
 这种共享视图才成立。hook 绝不会把本地项目上传或同步到远端部署 —— 不要把一个仅客户端存在、
 在 Cubelet 上可能指向无关数据的路径加入白名单。
 
-项目路径必须被 CubeMaster 允许:
+宿主机目录挂载默认关闭。请先打开开关，并允许项目路径:
 
 ```yaml
 extra_conf:
+  enable_host_mount: true
   allowed_host_mount_prefixes:
     - "/data/shared/"
     - "/home/you/projects/"
@@ -157,6 +158,6 @@ pytest tests
 | `CUBE_TEMPLATE_ID is not set` | `.env` 缺模板 | 设置 `CUBE_TEMPLATE_ID`(见 `cubemastercli tpl list`),然后重新运行 `hooks/install.sh` |
 | `the cubesandbox SDK is required` | 未装依赖 | `pip install -r requirements.txt` |
 | `Template not found` | 模板 ID 错误 | 检查 `cubemastercli tpl list` |
-| 挂载被拒(警告) | 路径不在 `allowed_host_mount_prefixes` | 在 CubeMaster `extra_conf` 加前缀,或接受无挂载回退 |
+| 挂载被拒(警告) | 功能未打开，或路径不在 `allowed_host_mount_prefixes` | 将 `extra_conf.enable_host_mount` 设为 `true`，在 CubeMaster `extra_conf` 加前缀，或接受无挂载回退 |
 
 更多见 [TROUBLESHOOTING.md](./TROUBLESHOOTING.md)。

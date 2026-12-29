@@ -50,7 +50,7 @@ export function CreateAgentDialog({
   const [engine, setEngine] = useState<AgentEngine>('openclaw');
   const [botId, setBotId] = useState('');
   const [secret, setSecret] = useState('');
-  const [persistenceMode, setPersistenceMode] = useState<AgentPersistenceMode>('shared_files');
+  const [persistenceMode, setPersistenceMode] = useState<AgentPersistenceMode>('full_snapshot');
   const [templateList, setTemplateList] = useState<AgentTemplateListState>({ status: 'loading' });
   const [selectedTemplateId, setSelectedTemplateId] = useState('');
   const [templateReloadKey, setTemplateReloadKey] = useState(0);
@@ -96,7 +96,7 @@ export function CreateAgentDialog({
     setEngine('openclaw');
     setBotId('');
     setSecret('');
-    setPersistenceMode('shared_files');
+    setPersistenceMode('full_snapshot');
     setSelectedTemplateId('');
     setError(null);
     setSubmitting(false);

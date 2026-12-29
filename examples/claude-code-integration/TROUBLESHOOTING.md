@@ -86,10 +86,12 @@ sudo cubemastercli tpl create-from-image \
 **现象**:stderr 出现
 `warning: read-only host mount ... was rejected; creating a sandbox without the mount`。
 
-**原因**:项目路径不在 CubeMaster 的 `allowed_host_mount_prefixes` 内,或 `hostPath`
-在被调度的 Cubelet 上不存在。
+**原因**:CubeMaster 未打开 `extra_conf.enable_host_mount`（默认关闭）,或项目路径不在
+`allowed_host_mount_prefixes` 内,或 `hostPath` 在被调度的 Cubelet 上不存在。
 
 **解决**:
+- 将 CubeMaster `extra_conf.enable_host_mount` 设为 `true` 并重启 CubeMaster
+  （Kubernetes：`hostMount.enabled=true`）;
 - 在 CubeMaster `extra_conf.allowed_host_mount_prefixes` 加入项目路径前缀;
 - 确认 Claude Code 与 Cubelet 同机,或项目已在每个可调度 Cubelet 上以相同绝对路径存在;
 - 若不需要共享文件视图,接受无挂载回退即可(Bash 仍隔离)。

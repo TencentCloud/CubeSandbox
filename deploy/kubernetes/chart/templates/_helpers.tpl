@@ -885,6 +885,21 @@ strings, so invalid shapes fail rendering instead of inverting the value.
 {{- end -}}
 
 {{/*
+Host-mount switch. Defaults to false when hostMount is omitted or null.
+Type-strict: hostMount must be a map and hostMount.enabled must be a real
+boolean. A string "false" from --set-string must not enable host binds.
+*/}}
+{{- define "cube.hostMountEnabled" -}}
+{{- $hm := .Values.hostMount -}}
+{{- if kindIs "invalid" $hm -}}{{- $hm = dict -}}{{- end -}}
+{{- if not (kindIs "map" $hm) -}}{{- fail "hostMount must be a map" -}}{{- end -}}
+{{- $enabled := false -}}
+{{- if hasKey $hm "enabled" -}}{{- $enabled = $hm.enabled -}}{{- end -}}
+{{- if not (kindIs "bool" $enabled) -}}{{- fail "hostMount.enabled must be a boolean" -}}{{- end -}}
+{{- ternary "true" "false" $enabled -}}
+{{- end -}}
+
+{{/*
 cubeOps.s3.endpoint > volumeS3.endpoint > chart MinIO.
 */}}
 {{- define "cube.opsS3Endpoint" -}}

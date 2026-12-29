@@ -216,6 +216,7 @@ def test_restart_keeps_plugin_volume_mount(sdk_backend, sdk_e2e_config):
             safe_kill(sandbox, sdk_e2e_config)
 
 
+@pytest.mark.host_mount
 @pytest.mark.requires_capability(RESTART_POLICY)
 @pytest.mark.requires_capability(HOST_MOUNT)
 def test_restart_keeps_host_mount(sdk_backend, sdk_e2e_config):
@@ -333,6 +334,7 @@ def test_fs_only_create_mounts_plugin_volume(sdk_backend, sdk_sandbox, sdk_e2e_c
         assert not errors, errors
 
 
+@pytest.mark.host_mount
 @pytest.mark.requires_capability(FILESYSTEM_ONLY_SNAPSHOT)
 @pytest.mark.requires_capability(HOST_MOUNT)
 def test_fs_only_create_mounts_host_directory(sdk_backend, sdk_sandbox, sdk_e2e_config):
@@ -616,6 +618,7 @@ def test_fs_only_create_keeps_a_read_only_volume_read_only(
         assert not errors, errors
 
 
+@pytest.mark.host_mount
 @pytest.mark.requires_capability(FILESYSTEM_ONLY_SNAPSHOT)
 @pytest.mark.requires_capability(RESTART_POLICY)
 @pytest.mark.requires_capability(HOST_MOUNT)
@@ -684,6 +687,7 @@ def test_fs_only_child_restart_keeps_host_mount(sdk_backend, sdk_sandbox, sdk_e2
         assert not errors, errors
 
 
+@pytest.mark.host_mount
 @pytest.mark.requires_capability(FILESYSTEM_ONLY_SNAPSHOT)
 @pytest.mark.requires_capability(HOST_MOUNT)
 def test_fs_only_child_rejects_a_missing_host_path(

@@ -211,6 +211,18 @@ kubectl -n cube-system exec deploy/cube-cubemastercli -- \
 
 ## Compute / PVM / sandbox
 
+### Sandbox create fails with `host-mount is disabled`
+
+Host directory mounts are off by default. Enable them and upgrade:
+
+```bash
+helm upgrade --install cube ./deploy/kubernetes/chart \
+  -n cube-system -f runtime-values.yaml \
+  --set hostMount.enabled=true
+```
+
+Confirm CubeMaster `conf.yaml` contains `extra_conf.enable_host_mount: true`. The host path must also sit under `allowed_host_mount_prefixes` (default `/data/shared/`) and exist on the scheduled compute node.
+
 ### `cube-net-init` fails
 
 Check the init container logs. It uses temporary dummy interfaces to advance automatic ifindex allocation in the Pod's network namespace and removes them before Cubelet starts.

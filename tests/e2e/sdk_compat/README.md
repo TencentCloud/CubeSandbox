@@ -617,6 +617,12 @@ Current capability domains:
 - `cases/host-mount/`: host-directory mount extension — happy path plus create-time
   validation, runtime bind-mount failures, cross-sandbox sharing boundaries, and
   multi-generation snapshot restore, rollback, and clone external-reference semantics.
+  The cluster under test must set CubeMaster `extra_conf.enable_host_mount: true`
+  (Helm: `hostMount.enabled=true`); the feature is disabled by default. The
+  suite probes CubeMaster and skips mount cases when the switch is off.
+  `test_empty_mount_list_is_noop` and `cases/host-mount/test_disabled_switch.py`
+  still run on a default-off cluster: an empty list is a no-op, and a real
+  mount request must fail with `host-mount is disabled`.
 - `cases/volume/`: Volume Plugin CRUD, bind/unbind, read-only attachments, v2
   same-volume data readback, sibling-prefix deletion isolation and raw
   private-data input rejection (CubeSandbox only; default driver `s3`). Runs
@@ -663,9 +669,12 @@ Capability markers:
   `volume_plugin`, `auth_simple_key`, `restart_policy`, and
   `filesystem_only_snapshot`.
 - `platform_lifecycle` is available only to CubeSandbox platform-managed lifecycle cases.
-- `host_mount` is a CubeSandbox-only extension; `cases/host-mount/` uses it via
-  `@pytest.mark.requires_capability("host_mount")` to skip backends (e.g. e2b) that
-  do not support host-directory mounts.
+- `host_mount` is a CubeSandbox-only extension; `cases/host-mount/` and the
+  related lifecycle/volume cases use it via `@pytest.mark.host_mount` and
+  `@pytest.mark.requires_capability("host_mount")` to skip backends (e.g. e2b)
+  that do not support host-directory mounts. Live runs also probe CubeMaster
+  and skip mount cases when `extra_conf.enable_host_mount` is false. Empty-list
+  no-ops and the default-off rejection cases still run on that cluster.
 - `volume_plugin` is available only to CubeSandbox Volume Plugin cases.
 - `restart_policy` is available only to CubeSandbox. The cluster needs a
   template that exposes envd on port 49983 and root sysrq in the guest.

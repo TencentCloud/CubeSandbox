@@ -440,6 +440,23 @@ func TestValidateAllowedHostMountPrefixes(t *testing.T) {
 	}
 }
 
+func TestHostMountEnabled_DefaultFalse(t *testing.T) {
+	old := cfg
+	defer func() { cfg = old }()
+
+	cfg = nil
+	assert.False(t, HostMountEnabled())
+
+	cfg = &Config{}
+	assert.False(t, HostMountEnabled())
+
+	cfg = &Config{ExtraConf: &ExtraConf{}}
+	assert.False(t, HostMountEnabled())
+
+	cfg = &Config{ExtraConf: &ExtraConf{EnableHostMount: true}}
+	assert.True(t, HostMountEnabled())
+}
+
 func TestGetAllowedHostMountPrefixes_Default(t *testing.T) {
 	old := cfg
 	cfg = nil

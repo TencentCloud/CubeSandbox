@@ -92,6 +92,12 @@ If a template is registered but CubeMaster can no longer resolve it — it was d
 
 Only a not-found is rewritten this way. Other failures to use the selected template — for example one that exists but has no ready replica on a healthy node — surface as HTTP `502` with CubeMaster's message, which names the template AgentHub picked. Check that template in CubeSandbox, or pass `templateId`.
 
+## Persistence modes
+
+The WebUI defaults new assistants to **Full Snapshot**. That mode stores state in the sandbox rootfs and does not use host-mount.
+
+**File Sharing** mounts the OpenClaw state directory from the Cubelet host (`/data/shared/agenthub/openclaw/...`) into the sandbox. CubeMaster disables host-mount by default, so File Sharing create and clone fail until an operator sets `extra_conf.enable_host_mount: true` (Helm: `hostMount.enabled=true`) and restarts CubeMaster. CubeOps returns HTTP `400` with that prerequisite when the switch is off. A published template keeps the persistence mode chosen when it was published.
+
 ## Environment Variables
 
 ### AgentHub Database

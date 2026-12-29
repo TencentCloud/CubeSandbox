@@ -8,7 +8,9 @@ read or read-write access to files that live on the Cubelet host node.
 **Cube Sandbox** is a lightweight MicroVM platform compatible with the
 [E2B SDK](https://e2b.dev). Host mounts are a **Cube-specific extension** to
 the standard E2B API: they are requested through the `metadata` field of
-`Sandbox.create()` using the key `host-mount`.
+`Sandbox.create()` using the key `host-mount`. The feature is **disabled by
+default**; enable `extra_conf.enable_host_mount` in CubeMaster before running
+this example.
 
 ```
 Cubelet host node
@@ -41,6 +43,42 @@ Cubelet host node
 > **Note:** `hostPath` refers to the filesystem of the **Cubelet node** running
 > the sandbox, not the machine where your script executes.
 
+### Enable the feature
+
+Host mounts are off until CubeMaster is configured with
+`extra_conf.enable_host_mount: true`. A create request that still sends
+`metadata["host-mount"]` is rejected with:
+
+```text
+host-mount is disabled: set extra_conf.enable_host_mount to true in CubeMaster configuration
+```
+
+**One-click / systemd:** edit
+`/usr/local/services/cubetoolbox/CubeMaster/conf.yaml` (repository source:
+`configs/single-node/cubemaster.yaml` or `CubeMaster/conf.yaml`):
+
+```yaml
+extra_conf:
+  enable_host_mount: true
+  allowed_host_mount_prefixes:
+    - "/data/shared/"
+```
+
+Then restart CubeMaster:
+
+```bash
+sudo systemctl restart cube-sandbox-cubemaster.service
+```
+
+**Kubernetes / Helm:** set `hostMount.enabled: true` and upgrade the release
+(see `docs/guide/kubernetes/install.md`):
+
+```bash
+helm upgrade --install cube ./deploy/kubernetes/chart \
+  -n cube-system -f runtime-values.yaml \
+  --set hostMount.enabled=true
+```
+
 ### Path Restriction
 
 For security, `hostPath` must be under one of the **allowed prefixes**. By
@@ -51,6 +89,7 @@ The allowed prefixes are configured in CubeMaster's YAML config:
 
 ```yaml
 extra_conf:
+  enable_host_mount: true
   allowed_host_mount_prefixes:
     - "/data/shared/"
     - "/data/team-assets/"   # add more as needed
@@ -103,12 +142,12 @@ Content-Type: application/json
 ## 3. Prerequisites
 
 - A running Cube Sandbox deployment
+- CubeMaster `extra_conf.enable_host_mount: true` (see [Enable the feature](#enable-the-feature))
 - Python 3.8+
 - The host directories (`/data/shared/rw` and `/data/shared/ro` in the example) must exist on
   the Cubelet node before creating the sandbox
-- If you want to use a different host path prefix, see `docs/guide/persistent-storage.md`
-  for the `allowed_host_mount_prefixes` configuration and update the example
-  paths accordingly
+- If you want to use a different host path prefix, add it to
+  `allowed_host_mount_prefixes` and update the example paths accordingly
 
 ```bash
 # On the Cubelet node (or wherever your sandbox VM runs):
@@ -188,7 +227,7 @@ with Sandbox.create(
 | Step | What happens |
 |------|-------------|
 | `Sandbox.create(metadata=...)` | CubeAPI lifts `metadata["host-mount"]` onto the sandbox annotation of the same name |
-| CubeMaster validates | Parses the mount list, checks each `hostPath` against the allowed prefixes, and injects the volumes/volume-mounts into the sandbox spec |
+| CubeMaster validates | Rejects the request if `enable_host_mount` is false; otherwise parses the mount list, checks each `hostPath` against the allowed prefixes, and injects the volumes/volume-mounts into the sandbox spec |
 | Cubelet mounts | Bind-mounts each validated `hostPath` before booting the VM |
 | VM boots | The paths appear inside the sandbox at the specified `mountPath` locations |
 | Read-only mount | The kernel enforces `MS_RDONLY`; writes are rejected with `EROFS` |
@@ -197,7 +236,8 @@ with Sandbox.create(
 
 | Symptom | Likely Cause | Fix |
 |---------|-------------|-----|
-| `hostPath "..." is not within an allowed mount prefix` | `hostPath` is outside the configured allowed prefixes | Move data under `/data/shared/`, or update `allowed_host_mount_prefixes` as described in `docs/guide/persistent-storage.md` |
+| `host-mount is disabled: set extra_conf.enable_host_mount to true in CubeMaster configuration` | The feature switch is off (the default) | Set `extra_conf.enable_host_mount: true` (Helm: `hostMount.enabled=true`) and restart/upgrade CubeMaster |
+| `hostPath "..." is not within an allowed mount prefix` | `hostPath` is outside the configured allowed prefixes | Move data under `/data/shared/`, or add the prefix to `allowed_host_mount_prefixes` |
 | Sandbox creation fails with a `bind mount ... ->` error | `hostPath` does not exist on the Cubelet node (Cubelet bind-mounts the source directly and does not create it) | Create the directory on the node before creating the sandbox |
 | `Read-only file system` when writing to `/mnt/ro/...` | Mounted with `readOnly: true` | Set that mount to `readOnly: false`, or write to the read-write sandbox path `/mnt/rw/...` instead |
 | `Template not found` | Wrong template ID | Run `cubemastercli tpl list` |

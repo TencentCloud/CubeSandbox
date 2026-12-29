@@ -211,6 +211,18 @@ kubectl -n cube-system exec deploy/cube-cubemastercli -- \
 
 ## 计算面 / PVM / 沙箱
 
+### 创建沙箱报 `host-mount is disabled`
+
+宿主机目录挂载默认关闭。打开开关并升级：
+
+```bash
+helm upgrade --install cube ./deploy/kubernetes/chart \
+  -n cube-system -f runtime-values.yaml \
+  --set hostMount.enabled=true
+```
+
+确认 CubeMaster `conf.yaml` 中有 `extra_conf.enable_host_mount: true`。`hostPath` 还必须落在 `allowed_host_mount_prefixes`（默认 `/data/shared/`）内，并且在被调度的计算节点上已经存在。
+
 ### `cube-net-init` 启动失败
 
 先查看 init 容器日志。它在当前 Pod 网络命名空间内用临时 dummy 接口推进 ifindex 自动分配水位，并在 Cubelet 启动前清理这些接口。

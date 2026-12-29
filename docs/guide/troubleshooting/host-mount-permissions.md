@@ -40,7 +40,8 @@ with Sandbox.create(metadata={"host-mount": mounts}) as sandbox:
 ## Environment
 
 - Cube Sandbox version: v0.4.0 or later
-- Deployment mode: one-click, bare-metal, or multi-node deployment
+- Deployment mode: one-click, bare-metal, multi-node, or Kubernetes deployment
+- CubeMaster `extra_conf.enable_host_mount: true` (the feature is disabled by default)
 - Host OS / kernel: Linux host running Cubelet
 - Related components: Cubelet, host mount metadata, sandbox command user
 
