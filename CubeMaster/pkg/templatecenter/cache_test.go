@@ -5,9 +5,15 @@
 package templatecenter
 
 import (
+	"context"
 	"testing"
+	"time"
 
+	"github.com/agiledragon/gomonkey/v2"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 )
 
@@ -73,9 +79,8 @@ func TestTemplateLocalityCacheReturnsCopy(t *testing.T) {
 }
 
 func TestInvalidateTemplateCachesClearsTemplateCaches(t *testing.T) {
-	templateDefinitionCache.Flush()
-	templateLocalityReadyCache.Flush()
-	templateKindCache.Flush()
+	flushTemplateCachesForTest()
+	t.Cleanup(flushTemplateCachesForTest)
 
 	templateID := "tpl-invalidate-test"
 	req := &types.CreateCubeSandboxReq{
@@ -87,15 +92,15 @@ func TestInvalidateTemplateCachesClearsTemplateCaches(t *testing.T) {
 	if err := setTemplateRequestCache(templateID, req); err != nil {
 		t.Fatalf("setTemplateRequestCache failed: %v", err)
 	}
-	setTemplateLocalityCache(templateID, []ReplicaStatus{
-		{NodeID: "node-a", Status: ReplicaStatusReady},
-	})
+	setTemplateLocalityCache(templateID, []ReplicaStatus{{NodeID: "node-a", Status: ReplicaStatusReady}})
 	setTemplateKindCache(templateID, TemplateKindSnapshot)
+	templateCommitCompatCache.Set(templateID, templateCommitCompatMeta{committed: true}, time.Minute)
+	setTemplateInfoCache(templateID, &TemplateInfo{TemplateID: templateID, Status: StatusReady})
+	setTemplateListCache([]TemplateInfo{{TemplateID: templateID, Status: StatusReady}})
+	localcache.RegisterTemplateReplica(templateID, "node-a", 1)
 
-	if _, hit, err := getCachedTemplateRequest(templateID); err != nil {
-		t.Fatalf("getCachedTemplateRequest failed before invalidation: %v", err)
-	} else if !hit {
-		t.Fatal("expected template request cache hit before invalidation")
+	if _, hit, err := getCachedTemplateRequest(templateID); err != nil || !hit {
+		t.Fatalf("expected request cache hit before invalidation, hit=%v err=%v", hit, err)
 	}
 	if _, hit := getCachedTemplateLocality(templateID); !hit {
 		t.Fatal("expected locality cache hit before invalidation")
@@ -103,19 +108,41 @@ func TestInvalidateTemplateCachesClearsTemplateCaches(t *testing.T) {
 	if _, hit := getCachedTemplateKind(templateID); !hit {
 		t.Fatal("expected kind cache hit before invalidation")
 	}
+	if _, ok := templateCommitCompatCache.Get(templateID); !ok {
+		t.Fatal("expected commit compat cache hit before invalidation")
+	}
+	if _, hit := getCachedTemplateInfo(templateID); !hit {
+		t.Fatal("expected info cache hit before invalidation")
+	}
+	if _, hit := getCachedTemplateList(); !hit {
+		t.Fatal("expected list cache hit before invalidation")
+	}
+	if localcache.GetImageStateByNode(templateID, "node-a") == nil {
+		t.Fatal("expected image state before invalidation")
+	}
 
 	invalidateTemplateCaches(templateID)
 
-	if _, hit, err := getCachedTemplateRequest(templateID); err != nil {
-		t.Fatalf("getCachedTemplateRequest failed after invalidation: %v", err)
-	} else if hit {
-		t.Fatal("expected template request cache miss after invalidation")
+	if _, hit, err := getCachedTemplateRequest(templateID); err != nil || hit {
+		t.Fatalf("expected request cache miss after invalidation, hit=%v err=%v", hit, err)
 	}
 	if _, hit := getCachedTemplateLocality(templateID); hit {
 		t.Fatal("expected locality cache miss after invalidation")
 	}
 	if _, hit := getCachedTemplateKind(templateID); hit {
 		t.Fatal("expected kind cache miss after invalidation")
+	}
+	if _, ok := templateCommitCompatCache.Get(templateID); ok {
+		t.Fatal("expected commit compat cache miss after invalidation")
+	}
+	if _, hit := getCachedTemplateInfo(templateID); hit {
+		t.Fatal("expected info cache miss after invalidation")
+	}
+	if _, hit := getCachedTemplateList(); hit {
+		t.Fatal("expected list cache miss after invalidation")
+	}
+	if localcache.GetImageStateByNode(templateID, "node-a") != nil {
+		t.Fatal("expected image state cleared after invalidation")
 	}
 }
 
@@ -199,4 +226,97 @@ func TestTemplateWriteLockClearsConcurrentReadRefill(t *testing.T) {
 	if _, hit := getCachedTemplateLocality(templateID); hit {
 		t.Fatal("expected locality cache miss after concurrent delete invalidation")
 	}
+}
+
+func TestTemplateCacheTTLDefaultAndOverride(t *testing.T) {
+	t.Cleanup(flushTemplateCachesForTest)
+
+	t.Run("fallback when config not loaded", func(t *testing.T) {
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patches.ApplyFunc(config.GetConfig, func() *config.Config { return nil })
+		if got := templateCacheTTL(); got != time.Minute {
+			t.Fatalf("expected 1m fallback TTL, got %v", got)
+		}
+	})
+
+	t.Run("configured override", func(t *testing.T) {
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patches.ApplyFunc(config.GetConfig, func() *config.Config {
+			return &config.Config{Common: &config.CommonConf{TemplateCacheTTL: 37 * time.Second}}
+		})
+		if got := templateCacheTTL(); got != 37*time.Second {
+			t.Fatalf("expected configured TTL 37s, got %v", got)
+		}
+	})
+}
+
+func TestTemplateCacheSetTTLJitterBounds(t *testing.T) {
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(config.GetConfig, func() *config.Config {
+		return &config.Config{Common: &config.CommonConf{TemplateCacheTTL: time.Minute}}
+	})
+	for i := 0; i < 100; i++ {
+		got := templateCacheSetTTL()
+		if got < 54*time.Second || got > 66*time.Second {
+			t.Fatalf("jittered TTL %v outside [54s, 66s]", got)
+		}
+	}
+}
+
+func TestGetTemplateRequestWarmsKindCache(t *testing.T) {
+	flushTemplateCachesForTest()
+	t.Cleanup(flushTemplateCachesForTest)
+	const templateID = "tpl-warm-kind"
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(getSnapshotRecord, func(_ context.Context, id string) (*models.SnapshotRecord, error) {
+		return &models.SnapshotRecord{
+			SnapshotID:  id,
+			Status:      StatusReady,
+			Backend:     "xfs",
+			RequestJSON: `{"annotations":{"cube.master.appsnapshot.template.id":"tpl-warm-kind"}}`,
+		}, nil
+	})
+
+	req, err := GetTemplateRequest(context.Background(), templateID)
+	if err != nil {
+		t.Fatalf("GetTemplateRequest failed: %v", err)
+	}
+	if req == nil {
+		t.Fatal("GetTemplateRequest returned nil request")
+	}
+	kind, hit := getCachedTemplateKind(templateID)
+	if !hit || kind != TemplateKindSnapshot {
+		t.Fatalf("kind cache hit=%v kind=%q, want snapshot", hit, kind)
+	}
+}
+
+func TestTemplateCacheRefreshIntervalClamp(t *testing.T) {
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(config.GetConfig, func() *config.Config {
+		return &config.Config{Common: &config.CommonConf{TemplateCacheTTL: 10 * time.Minute}}
+	})
+	if got := templateCacheRefreshInterval(); got != 30*time.Second {
+		t.Fatalf("large TTL refresh interval = %v, want 30s cap", got)
+	}
+	patches.Reset()
+	patches.ApplyFunc(config.GetConfig, func() *config.Config {
+		return &config.Config{Common: &config.CommonConf{TemplateCacheTTL: time.Second}}
+	})
+	if got := templateCacheRefreshInterval(); got != 5*time.Second {
+		t.Fatalf("small TTL refresh interval = %v, want 5s floor", got)
+	}
+}
+
+func flushTemplateCachesForTest() {
+	templateDefinitionCache.Flush()
+	templateLocalityReadyCache.Flush()
+	templateKindCache.Flush()
+	templateCommitCompatCache.Flush()
+	templateInfoCache.Flush()
+	templateListCache.Flush()
 }

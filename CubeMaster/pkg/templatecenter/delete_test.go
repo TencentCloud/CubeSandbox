@@ -175,6 +175,68 @@ func TestDeleteTemplateWithTargetsAllowsOrphanedJobCleanup(t *testing.T) {
 	}
 }
 
+func TestDeleteTemplateWithTargetsBroadcastsAfterMetadataCleanup(t *testing.T) {
+	origPublish := publishTemplateCacheInvalidated
+	t.Cleanup(func() { publishTemplateCacheInvalidated = origPublish })
+
+	t.Run("success publishes once", func(t *testing.T) {
+		rec := stubDeleteFlow(t, false)
+		var published []string
+		publishTemplateCacheInvalidated = func(_ context.Context, templateID string) {
+			published = append(published, templateID)
+		}
+		err := deleteTemplateWithTargets(context.Background(), "tpl-broadcast", &templateCleanupTargets{
+			Definition: &models.TemplateDefinition{TemplateID: "tpl-broadcast", Status: StatusReady},
+		}, DeleteTemplateOptions{})
+		if err != nil {
+			t.Fatalf("deleteTemplateWithTargets failed: %v", err)
+		}
+		if !rec.stages["metadata"] {
+			t.Fatal("expected metadata cleanup to run")
+		}
+		if len(published) != 1 || published[0] != "tpl-broadcast" {
+			t.Fatalf("expected one broadcast for tpl-broadcast, got %v", published)
+		}
+	})
+
+	t.Run("metadata failure does not publish", func(t *testing.T) {
+		_ = stubDeleteFlow(t, false)
+		var published []string
+		publishTemplateCacheInvalidated = func(_ context.Context, templateID string) {
+			published = append(published, templateID)
+		}
+		runMetadataCleanup = func(context.Context, string) error {
+			return errors.New("metadata delete failed")
+		}
+		err := deleteTemplateWithTargets(context.Background(), "tpl-broadcast-fail", &templateCleanupTargets{
+			Definition: &models.TemplateDefinition{TemplateID: "tpl-broadcast-fail", Status: StatusReady},
+		}, DeleteTemplateOptions{})
+		if err == nil {
+			t.Fatal("expected metadata cleanup error")
+		}
+		if len(published) != 0 {
+			t.Fatalf("failed delete must not broadcast, got %v", published)
+		}
+	})
+
+	t.Run("in-use rejection does not publish", func(t *testing.T) {
+		_ = stubDeleteFlow(t, true)
+		var published []string
+		publishTemplateCacheInvalidated = func(_ context.Context, templateID string) {
+			published = append(published, templateID)
+		}
+		err := deleteTemplateWithTargets(context.Background(), "tpl-broadcast-inuse", &templateCleanupTargets{
+			Definition: &models.TemplateDefinition{TemplateID: "tpl-broadcast-inuse", Status: StatusReady},
+		}, DeleteTemplateOptions{})
+		if !errors.Is(err, ErrTemplateInUse) {
+			t.Fatalf("expected ErrTemplateInUse, got %v", err)
+		}
+		if len(published) != 0 {
+			t.Fatalf("in-use rejection must not broadcast, got %v", published)
+		}
+	})
+}
+
 func TestDeleteTemplateWithTargetsAllowsArtifactOnlyCleanupWithoutLocator(t *testing.T) {
 	origReplicaCleanup := runReplicaCleanup
 	origArtifactCleanup := runArtifactCleanup

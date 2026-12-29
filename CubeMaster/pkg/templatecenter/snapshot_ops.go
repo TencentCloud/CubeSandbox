@@ -1127,6 +1127,13 @@ func DeleteSnapshot(ctx context.Context, requestID, snapshotID, instanceType str
 	if tombstoned {
 		return syntheticTombstoneJobInfo(requestID, snapshotID), nil
 	}
+	// The snapshot is now DELETING and must stop serving new use immediately,
+	// before the asynchronous physical cleanup completes.
+	if reusedExistingJob {
+		invalidateTemplateCaches(snapshotID)
+	} else {
+		invalidateTemplateCachesAndPublish(ctx, snapshotID)
+	}
 	info, err := GetTemplateImageJobInfo(ctx, jobID)
 	if err != nil {
 		return nil, err
@@ -1177,7 +1184,7 @@ func runSnapshotDeleteJob(ctx context.Context, jobID, snapshotID string) error {
 	if err := runMetadataCleanup(ctx, snapshotID); err != nil {
 		return errors.Join(err, failSnapshotDeleteJob(ctx, jobID, snapshotID, err))
 	}
-	invalidateTemplateCaches(snapshotID)
+	invalidateTemplateCachesAndPublish(ctx, snapshotID)
 	PublishSnapshotDeleted(ctx, snapshotID)
 	// Mirror template delete: drop job rows so ListTemplates does not
 	// resurrect the snapshot from orphan job fallback entries.

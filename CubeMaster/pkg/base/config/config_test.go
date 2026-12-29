@@ -202,6 +202,24 @@ func TestPreComHandleConfDistributionWorkersDefault(t *testing.T) {
 	assert.Equal(t, 16, cfg.Common.DistributionWorkers)
 }
 
+func TestPreComHandleConfTemplateCacheTTLDefault(t *testing.T) {
+	cfg := &Config{Common: &CommonConf{}}
+	require.NoError(t, preComHandleConf(cfg))
+	assert.Equal(t, time.Minute, cfg.Common.TemplateCacheTTL)
+
+	cfg = &Config{Common: &CommonConf{TemplateCacheTTL: 2 * time.Minute}}
+	require.NoError(t, preComHandleConf(cfg))
+	assert.Equal(t, 2*time.Minute, cfg.Common.TemplateCacheTTL)
+
+	cfg = &Config{Common: &CommonConf{TemplateCacheTTL: -time.Minute}}
+	require.NoError(t, preComHandleConf(cfg))
+	assert.Equal(t, time.Minute, cfg.Common.TemplateCacheTTL, "negative TTL falls back to default")
+
+	cfg = &Config{Common: &CommonConf{TemplateCacheTTL: 100 * time.Millisecond}}
+	require.NoError(t, preComHandleConf(cfg))
+	assert.Equal(t, time.Second, cfg.Common.TemplateCacheTTL, "sub-second TTL is clamped to 1s")
+}
+
 func TestPreComHandleConfMaxProcs(t *testing.T) {
 	cfg := &Config{Common: &CommonConf{}}
 	require.NoError(t, preComHandleConf(cfg))

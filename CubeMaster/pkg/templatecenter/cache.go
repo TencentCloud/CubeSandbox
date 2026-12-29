@@ -6,6 +6,7 @@ package templatecenter
 
 import (
 	"context"
+	"math/rand/v2"
 	"strings"
 	"sync"
 	"time"
@@ -63,30 +64,37 @@ var (
 	// writes), but ListTemplates is polled aggressively by the console/UI, so
 	// a short TTL plus write-path invalidation keeps DB load low without
 	// noticeable staleness.
-	templateListCache = cache.New(templateQueryCacheTTL(), templateQueryCacheTTL())
+	templateListCache = cache.New(templateCacheTTL(), templateCacheTTL())
 	// templateInfoCache caches GetTemplateInfo results keyed by templateID.
-	templateInfoCache         = cache.New(templateQueryCacheTTL(), templateQueryCacheTTL())
+	templateInfoCache         = cache.New(templateCacheTTL(), templateCacheTTL())
 	templateRequestFetchGroup = &templateFetchGroup{calls: make(map[string]*templateFetchCall)}
 	templateRequestLockGroup  = &templateLockGroup{}
 )
 
 const templateListCacheKey = "all"
 
-// templateQueryCacheTTL is the TTL for the ListTemplates / GetTemplateInfo
-// query caches. Short on purpose: template metadata updates are rare but the
-// console polls the list endpoint frequently, so 1 minute cuts DB load by
-// ~95% while staying effectively fresh for operators.
-func templateQueryCacheTTL() time.Duration {
-	return 1 * time.Minute
-}
-
-// templateCacheTTL returns the configured template cache TTL, falling back to
-// the historical 6-hour default when unset or the config is not loaded yet.
+// templateCacheTTL is the single TTL for all in-process template/snapshot
+// metadata caches. It defaults to 1 minute when unset or the config is not
+// loaded yet; peer invalidations also clear caches via the route-event stream.
 func templateCacheTTL() time.Duration {
 	if cfg := config.GetConfig(); cfg != nil && cfg.Common != nil && cfg.Common.TemplateCacheTTL > 0 {
 		return cfg.Common.TemplateCacheTTL
 	}
-	return 360 * time.Minute
+	return 1 * time.Minute
+}
+
+// templateCacheSetTTL adds ±10% jitter so caches filled together do not all
+// expire on the same clock tick.
+func templateCacheSetTTL() time.Duration {
+	ttl := templateCacheTTL()
+	if ttl <= 0 {
+		return ttl
+	}
+	span := int64(ttl / 5)
+	if span <= 0 {
+		return ttl
+	}
+	return ttl + time.Duration(rand.Int64N(span)-span/2)
 }
 
 func (g *templateLockGroup) get(templateID string) *sync.RWMutex {
@@ -174,7 +182,7 @@ func setTemplateRequestCache(templateID string, req *sandboxtypes.CreateCubeSand
 	if err != nil {
 		return err
 	}
-	templateDefinitionCache.Set(templateID, cloned, templateCacheTTL())
+	templateDefinitionCache.Set(templateID, cloned, templateCacheSetTTL())
 	return nil
 }
 
@@ -204,7 +212,7 @@ func setTemplateLocalityCache(templateID string, replicas []ReplicaStatus) {
 		}
 		ready = append(ready, replica)
 	}
-	templateLocalityReadyCache.Set(templateID, &templateLocalitySnapshot{ReadyReplicas: ready}, templateCacheTTL())
+	templateLocalityReadyCache.Set(templateID, &templateLocalitySnapshot{ReadyReplicas: ready}, templateCacheSetTTL())
 }
 
 func evictReplicaFromLocalityCache(templateID, nodeID string) {
@@ -226,7 +234,7 @@ func evictReplicaFromLocalityCache(templateID, nodeID string) {
 		templateLocalityReadyCache.Delete(templateID)
 		return
 	}
-	templateLocalityReadyCache.Set(templateID, &templateLocalitySnapshot{ReadyReplicas: next}, templateCacheTTL())
+	templateLocalityReadyCache.Set(templateID, &templateLocalitySnapshot{ReadyReplicas: next}, templateCacheSetTTL())
 }
 
 // InvalidateCachesForDeletedNode drops per-node locality and the query caches
@@ -262,6 +270,17 @@ func invalidateTemplateCaches(templateID string) {
 	// counts), so the list cache is dropped alongside the per-template one.
 	templateListCache.Delete(templateListCacheKey)
 	localcache.InvalidateImageState(templateID)
+}
+
+// publishTemplateCacheInvalidated is a seam over the best-effort Redis hint
+// used after a committed resource deletion.
+var publishTemplateCacheInvalidated = localcache.PublishTemplateCacheInvalidate
+
+// invalidateTemplateCachesAndPublish clears this replica's caches and hints
+// peers to do the same. Call only after the deletion is committed.
+func invalidateTemplateCachesAndPublish(ctx context.Context, templateID string) {
+	invalidateTemplateCaches(templateID)
+	publishTemplateCacheInvalidated(ctx, templateID)
 }
 
 // invalidateTemplateAliasMutationCaches clears the query/runtime caches for an
@@ -314,7 +333,7 @@ func getCachedTemplateList() ([]TemplateInfo, bool) {
 func setTemplateListCache(infos []TemplateInfo) {
 	copied := make([]TemplateInfo, len(infos))
 	copy(copied, infos)
-	templateListCache.Set(templateListCacheKey, copied, templateQueryCacheTTL())
+	templateListCache.Set(templateListCacheKey, copied, templateCacheSetTTL())
 }
 
 func getCachedTemplateInfo(templateID string) (*TemplateInfo, bool) {
@@ -334,7 +353,7 @@ func setTemplateInfoCache(templateID string, info *TemplateInfo) {
 	if templateID == "" || info == nil {
 		return
 	}
-	templateInfoCache.Set(templateID, cloneTemplateInfo(info), templateQueryCacheTTL())
+	templateInfoCache.Set(templateID, cloneTemplateInfo(info), templateCacheSetTTL())
 }
 
 // startTemplateQueryCacheRefresh periodically re-warms the template list and
@@ -345,19 +364,26 @@ func setTemplateInfoCache(templateID string, info *TemplateInfo) {
 //
 // Runs at half the cache TTL so at most one refresh interval of staleness is
 // possible even if every write-path invalidation is somehow skipped.
+func templateCacheRefreshInterval() time.Duration {
+	interval := templateCacheTTL() / 2
+	if interval < 5*time.Second {
+		interval = 5 * time.Second
+	}
+	if interval > 30*time.Second {
+		interval = 30 * time.Second
+	}
+	return interval
+}
+
 func startTemplateQueryCacheRefresh(ctx context.Context) {
 	go func() {
-		interval := templateQueryCacheTTL() / 2
-		if interval < 5*time.Second {
-			interval = 5 * time.Second
-		}
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
 		for {
+			timer := time.NewTimer(templateCacheRefreshInterval())
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return
-			case <-ticker.C:
+			case <-timer.C:
 				refreshTemplateQueryCaches(ctx)
 			}
 		}
@@ -378,7 +404,6 @@ func refreshTemplateQueryCaches(ctx context.Context) {
 		log.G(ctx).Warnf("template query cache refresh: list templates fail: %v", err)
 		return
 	}
-	setTemplateListCache(infos)
 	// Re-warm per-template entries that are currently cached, so their TTL
 	// restarts and their content is up to date.
 	for _, info := range infos {
@@ -419,7 +444,7 @@ func setTemplateKindCache(templateID, kind string) {
 	if templateID == "" {
 		return
 	}
-	templateKindCache.Set(templateID, strings.TrimSpace(kind), templateCacheTTL())
+	templateKindCache.Set(templateID, strings.TrimSpace(kind), templateCacheSetTTL())
 }
 
 func registerReadyTemplateReplicas(templateID string, replicas []ReplicaStatus) {
