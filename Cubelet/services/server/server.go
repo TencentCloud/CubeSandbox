@@ -306,7 +306,9 @@ func (s *Server) ServeHttp(l net.Listener) error {
 
 	r.Use(gin.Recovery())
 
-	handlers := map[string]http.Handler{}
+	handlers := map[string]http.Handler{
+		"/v1/source-training": http.HandlerFunc(sourceTrainingHandler),
+	}
 
 	handlers, err := appendHttpHandlers(handlers, s.serveMetrics())
 
