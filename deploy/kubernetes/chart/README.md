@@ -319,6 +319,11 @@ password, `bucket`, path-style s3fs options) — same model as one-click
 `CUBE_S3_*` after local MinIO. Leave `minio.rootPassword` empty to generate a
 password on first install (reused from the existing Secret on upgrade).
 
+On a fresh install (not on upgrades), a `post-install` hook creates
+`minio.bucket` (default `cube-volumes`) once the bundled MinIO is reachable,
+so the default S3 volume plugin and S3-backed artifact store work without
+manual bucket setup. Existing clusters are not touched by the hook.
+
 To use an existing S3-compatible store, set `minio.enabled=false` and
 `volumeS3.endpoint` (or `volumeS3.existingSecret`). Combining both fails render.
 

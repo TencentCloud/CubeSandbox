@@ -1,0 +1,68 @@
+{{- if eq (include "cube.minioBuiltinEnabled" .) "true" }}
+{{/*
+Fresh installs only: the bundled MinIO starts without buckets, while the S3
+volume plugin default bucket and the default S3-backed artifact store both
+depend on it. post-install hooks do not run on upgrades, so existing clusters
+keep whatever buckets and settings they already have.
+*/}}
+{{- $bucket := .Values.minio.bucket | default "cube-volumes" }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "cube.fullname" . }}-minio-bucket-init
+  labels:
+    {{- include "cube.labels" . | nindent 4 }}
+    app.kubernetes.io/component: minio-bucket-init
+  annotations:
+    "helm.sh/hook": post-install
+    "helm.sh/hook-weight": "5"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 900
+  template:
+    metadata:
+      labels:
+        {{- include "cube.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: minio-bucket-init
+    spec:
+      restartPolicy: Never
+      {{- include "cube.controlPlanePlacement" . | nindent 6 }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: init-bucket
+          image: {{ include "cube.image" .Values.minio.image | quote }}
+          imagePullPolicy: {{ .Values.minio.image.pullPolicy }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              export MC_CONFIG_DIR=/tmp/.mc
+              attempt=0
+              until mc alias set local "$MINIO_ENDPOINT" "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null 2>&1 \
+                && mc mb --ignore-existing "local/$MINIO_BUCKET" >/dev/null 2>&1; do
+                attempt=$((attempt + 1))
+                if [ "$attempt" -ge 150 ]; then
+                  echo "minio-bucket-init: could not create bucket '$MINIO_BUCKET' at $MINIO_ENDPOINT" >&2
+                  exit 1
+                fi
+                sleep 2
+              done
+          env:
+            - name: MINIO_ENDPOINT
+              value: {{ include "cube.minioEndpoint" . | quote }}
+            - name: MINIO_BUCKET
+              value: {{ $bucket | quote }}
+            - name: MINIO_ROOT_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "cube.secretName" . }}
+                  key: minio-root-user
+            - name: MINIO_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "cube.secretName" . }}
+                  key: minio-root-password
+{{- end }}
