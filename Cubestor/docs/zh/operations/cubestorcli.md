@@ -202,7 +202,7 @@ cubestorcli -c "$cfg" info --name remote-child
 
 只把卷变大。新大小必须是块大小的整数倍。缩小、大小不变、未对齐，以及卷正被打开，都会失败。
 
-overlay 同时扩大 local 和 shared，并且要求两边当前的块大小、分段布局和虚拟大小一致。local 后端用 `cubestorcli local resize --dir DIR --name NAME --size SIZE`，只扩大这一个文件。
+overlay 采用两阶段 prepare-then-commit 同时扩大 local 和 shared，正常情况下要求两边当前的块大小、分段布局和虚拟大小一致。若上一次 overlay `resize` 在提交 shared header 后中断（`shared > local`），使用不小于已提交 shared 大小的 `--size` 重跑 `resize` 会继续完成扩容（小于已提交大小的缩容以及 `local > shared` 仍会拒绝）。local 后端用 `cubestorcli local resize --dir DIR --name NAME --size SIZE`，只扩大这一个文件。
 
 已有 chunk 的块容量和数据位置不变。新的虚拟范围超过当前容量时，追加稀疏的新 chunk。header 只更新 `virtual_size` 和 `chunk_count`。布局见 [卷格式](../design/volume-format.md)。
 
