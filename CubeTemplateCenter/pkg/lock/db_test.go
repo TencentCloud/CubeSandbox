@@ -140,12 +140,51 @@ func TestSessionLock(t *testing.T) {
 	build := func(ctx context.Context, db *gorm.DB, fn func() error) error {
 		return WithBuildLock(ctx, db, fp, fn)
 	}
+	jobID := "job-uuid-1234-5678"
+	jobLock := func(ctx context.Context, db *gorm.DB, fn func() error) error {
+		return WithJobLock(ctx, db, jobID, fn)
+	}
 	for _, dialect := range []string{"mysql", "postgres"} {
 		t.Run(dialect+"/WithBuildLock", func(t *testing.T) {
 			testSessionLock(t, dialect, build, normalizeLockName("tc_build_"+fp), ErrBuildInProgress)
 		})
+		t.Run(dialect+"/WithJobLock", func(t *testing.T) {
+			testSessionLock(t, dialect, jobLock, normalizeLockName("tc_job_"+jobID), ErrJobLockHeld)
+		})
 		t.Run(dialect+"/WithReconcileLock", func(t *testing.T) {
 			testSessionLock(t, dialect, WithReconcileLock, "tc_reconcile_v1", nil)
+		})
+	}
+}
+
+func TestProbeJobLock(t *testing.T) {
+	for _, dialect := range []string{"mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db, srv := openFakeLockDB(t, dialect)
+
+			held, err := ProbeJobLock(t.Context(), db, "job-free")
+			if err != nil || held {
+				t.Fatalf("free lock: held=%v err=%v", held, err)
+			}
+			if srv.owner != nil {
+				t.Fatal("ProbeJobLock left free lock held")
+			}
+
+			err = WithJobLock(t.Context(), db, "job-busy", func() error {
+				held, probeErr := ProbeJobLock(t.Context(), db, "job-busy")
+				if probeErr != nil || !held {
+					t.Fatalf("busy lock: held=%v err=%v", held, probeErr)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("WithJobLock: %v", err)
+			}
+
+			held, err = ProbeJobLock(t.Context(), db, "job-busy")
+			if err != nil || held {
+				t.Fatalf("after release: held=%v err=%v", held, err)
+			}
 		})
 	}
 }

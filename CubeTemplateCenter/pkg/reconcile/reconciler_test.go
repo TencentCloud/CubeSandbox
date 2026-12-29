@@ -5,9 +5,17 @@ package reconcile
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
+
+	gormmysql "gorm.io/driver/mysql"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 // ---- durationOverride ----
@@ -181,4 +189,148 @@ func TestDeferredArtifactPlacementCountFilter(t *testing.T) {
 	if !strings.Contains(deferredArtifactPlacementCountFilter, "deferred_at = 0") {
 		t.Fatalf("placement count must ignore deferred rows, got %q", deferredArtifactPlacementCountFilter)
 	}
+}
+
+// ---- failOrphanedJobs ----
+
+type fakeOrphanDB struct {
+	hasBuilderID bool
+	rows         []orphanedJob
+	updates      []fakeOrphanUpdate
+}
+
+type fakeOrphanUpdate struct {
+	query string
+	args  []driver.NamedValue
+}
+
+func (f *fakeOrphanDB) Connect(context.Context) (driver.Conn, error) { return f, nil }
+func (f *fakeOrphanDB) Driver() driver.Driver                        { return nil }
+func (f *fakeOrphanDB) Prepare(string) (driver.Stmt, error)          { return nil, errors.New("unused") }
+func (f *fakeOrphanDB) Close() error                                 { return nil }
+func (f *fakeOrphanDB) Begin() (driver.Tx, error)                    { return nil, errors.New("unused") }
+
+func (f *fakeOrphanDB) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	if strings.Contains(strings.ToLower(query), "information_schema.columns") {
+		var count int64
+		if f.hasBuilderID {
+			count = 1
+		}
+		return &sliceRows{cols: []string{"count"}, data: [][]driver.Value{{count}}}, nil
+	}
+	if strings.Contains(query, "builder_id") {
+		data := make([][]driver.Value, 0, len(f.rows))
+		for _, j := range f.rows {
+			data = append(data, []driver.Value{j.JobID, j.TemplateID, j.Status, j.Phase, j.BuilderID, j.UpdatedAt})
+		}
+		return &sliceRows{
+			cols: []string{"job_id", "template_id", "status", "phase", "builder_id", "updated_at"},
+			data: data,
+		}, nil
+	}
+	return &sliceRows{}, nil
+}
+
+func (f *fakeOrphanDB) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	f.updates = append(f.updates, fakeOrphanUpdate{query: query, args: args})
+	return driver.RowsAffected(1), nil
+}
+
+type sliceRows struct {
+	cols []string
+	data [][]driver.Value
+	idx  int
+}
+
+func (r *sliceRows) Columns() []string { return r.cols }
+func (r *sliceRows) Close() error      { return nil }
+func (r *sliceRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.data) {
+		return io.EOF
+	}
+	copy(dest, r.data[r.idx])
+	r.idx++
+	return nil
+}
+
+func openFakeOrphanDB(t *testing.T, f *fakeOrphanDB) *gorm.DB {
+	t.Helper()
+	sqlDB := sql.OpenDB(f)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	db, err := gorm.Open(gormmysql.New(gormmysql.Config{
+		Conn:                      sqlDB,
+		SkipInitializeWithVersion: true,
+	}), &gorm.Config{Logger: logger.Discard, SkipDefaultTransaction: true})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	return db
+}
+
+func TestFailOrphanedJobs(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	t.Run("skips gracefully when builder_id column is missing", func(t *testing.T) {
+		fake := &fakeOrphanDB{hasBuilderID: false}
+		r := &Reconciler{db: openFakeOrphanDB(t, fake)}
+		if err := r.failOrphanedJobs(context.Background()); err != nil {
+			t.Fatalf("expected nil error when column missing, got %v", err)
+		}
+		if len(fake.updates) != 0 {
+			t.Fatalf("expected 0 updates, got %d", len(fake.updates))
+		}
+	})
+
+	t.Run("fails only unlocked jobs and preserves locked or probe-error jobs", func(t *testing.T) {
+		fake := &fakeOrphanDB{
+			hasBuilderID: true,
+			rows: []orphanedJob{
+				{JobID: "job-dead", TemplateID: "tpl-1", Status: "RUNNING", Phase: "PULLING", BuilderID: "tc-old-1", UpdatedAt: now},
+				{JobID: "job-alive", TemplateID: "tpl-2", Status: "RUNNING", Phase: "PULLING", BuilderID: "tc-live-1", UpdatedAt: now},
+				{JobID: "job-probe-err", TemplateID: "tpl-3", Status: "RUNNING", Phase: "BUILDING_EXT4", BuilderID: "tc-live-2", UpdatedAt: now},
+			},
+		}
+		origProbe := probeJobLockFn
+		t.Cleanup(func() { probeJobLockFn = origProbe })
+		probeJobLockFn = func(_ context.Context, _ *gorm.DB, jobID string) (bool, error) {
+			switch jobID {
+			case "job-dead":
+				return false, nil
+			case "job-alive":
+				return true, nil
+			default:
+				return false, errors.New("transient db error")
+			}
+		}
+
+		r := &Reconciler{db: openFakeOrphanDB(t, fake)}
+		if err := r.failOrphanedJobs(context.Background()); err != nil {
+			t.Fatalf("failOrphanedJobs: %v", err)
+		}
+		if len(fake.updates) != 1 {
+			t.Fatalf("expected exactly 1 update (job-dead only), got %d", len(fake.updates))
+		}
+		var sawJobID, sawRestartMsg bool
+		for _, a := range fake.updates[0].args {
+			if s, ok := a.Value.(string); ok {
+				if s == "job-dead" {
+					sawJobID = true
+				}
+				if strings.Contains(s, "exited or restarted") && strings.Contains(s, "tc-old-1") && strings.Contains(s, "PULLING") {
+					sawRestartMsg = true
+				}
+			}
+		}
+		if !sawJobID || !sawRestartMsg {
+			t.Fatalf("unexpected update args: %+v", fake.updates[0].args)
+		}
+	})
+
+	t.Run("tcOwnedBuildPhases excludes CubeMaster phases", func(t *testing.T) {
+		for _, p := range tcOwnedBuildPhases {
+			if p == "DISTRIBUTING" || p == "CREATING_TEMPLATE" {
+				t.Fatalf("tcOwnedBuildPhases must not include CubeMaster phase %q", p)
+			}
+		}
+	})
 }

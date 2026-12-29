@@ -96,6 +96,10 @@ type TemplateImageJob struct {
 	// published even when no start was recorded (legacy rows, failures before
 	// the start boundary).
 	AnnouncedStarted bool `json:"announced_started" gorm:"column:announced_started"`
+	// BuilderID identifies the CubeTemplateCenter instance holding the per-job
+	// DB session lock (tc_job_<job_id>) during TC-owned build phases. Empty for
+	// jobs started by older replicas or non-TC operations.
+	BuilderID string `json:"builder_id" gorm:"column:builder_id"`
 }
 
 func (TemplateImageJob) TableName() string {

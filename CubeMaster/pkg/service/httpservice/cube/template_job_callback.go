@@ -35,6 +35,7 @@ var templateJobStatusUpdatableColumns = map[string]bool{
 	"artifact_status":           true,
 	"source_image_digest":       true,
 	"template_spec_fingerprint": true,
+	"builder_id":                true,
 	// Pull progress: TC flushes the durable terminal snapshot through this
 	// same callback (live values go to Redis).
 	"pull_total_bytes":      true,

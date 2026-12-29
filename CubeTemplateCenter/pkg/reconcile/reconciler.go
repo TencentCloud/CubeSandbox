@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
 	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/lock"
@@ -139,6 +140,12 @@ func (r *Reconciler) Run(ctx context.Context) {
 	log.G(ctx).Infof("templatecenter reconciler started: interval=%s pending_stale=%s pulling_stale=%s running_stale=%s",
 		r.interval, r.pendingStaleAfter, r.pullingStaleAfter, r.runningStaleAfter)
 
+	// Sweep once on startup so jobs orphaned by a previous process crash or
+	// restart are detected promptly instead of waiting for the first tick.
+	if err := r.SweepOnce(ctx); err != nil {
+		log.G(ctx).Errorf("reconciler startup sweep fail: %v", err)
+	}
+
 	ticker := time.NewTicker(r.interval)
 	defer ticker.Stop()
 
@@ -159,11 +166,108 @@ func (r *Reconciler) Run(ctx context.Context) {
 // exported so operators can trigger it from a test harness.
 func (r *Reconciler) SweepOnce(ctx context.Context) error {
 	return lock.WithReconcileLock(ctx, r.db, func() error {
+		if err := r.failOrphanedJobs(ctx); err != nil {
+			log.G(ctx).Warnf("reconciler: orphan job sweep fail (continuing): %v", err)
+		}
 		if err := r.failStaleJobs(ctx); err != nil {
 			return err
 		}
 		return r.cleanupPendingArtifacts(ctx)
 	})
+}
+
+var (
+	probeJobLockFn = lock.ProbeJobLock
+	// tcOwnedBuildPhases are the RUNNING phases executed by CubeTemplateCenter
+	// while holding the per-job liveness lock. Post-BUILT phases (DISTRIBUTING,
+	// CREATING_TEMPLATE) are owned by CubeMaster after TC exits and MUST NOT be
+	// probed against TC's job lock.
+	tcOwnedBuildPhases = []string{
+		templatecenter.JobPhasePulling,
+		templatecenter.JobPhaseUnpacking,
+		templatecenter.JobPhaseBuildingExt4,
+	}
+)
+
+type orphanedJob struct {
+	JobID      string    `gorm:"column:job_id"`
+	TemplateID string    `gorm:"column:template_id"`
+	Status     string    `gorm:"column:status"`
+	Phase      string    `gorm:"column:phase"`
+	BuilderID  string    `gorm:"column:builder_id"`
+	UpdatedAt  time.Time `gorm:"column:updated_at"`
+}
+
+// failOrphanedJobs marks RUNNING jobs in TC-owned build phases whose per-job
+// DB session lock is no longer held as FAILED immediately. Only rows with a
+// non-empty builder_id are considered so jobs started by older TC replicas
+// during a rolling upgrade are left to the normal staleness timeout.
+func (r *Reconciler) failOrphanedJobs(ctx context.Context) error {
+	if r.db == nil {
+		return nil
+	}
+	if !r.db.WithContext(ctx).Migrator().HasColumn(&models.TemplateImageJob{}, "builder_id") {
+		return nil
+	}
+
+	var jobs []orphanedJob
+	if err := r.db.WithContext(ctx).
+		Table(constants.TemplateImageJobTableName).
+		Select("job_id, template_id, status, phase, builder_id, updated_at").
+		Where("status = ?", templatecenter.JobStatusRunning).
+		Where("phase IN ?", tcOwnedBuildPhases).
+		Where("builder_id <> ''").
+		Limit(maxRowsPerSweep).
+		Find(&jobs).Error; err != nil {
+		return fmt.Errorf("scan orphaned jobs: %w", err)
+	}
+	if len(jobs) == 0 {
+		return nil
+	}
+
+	var failures int
+	for _, job := range jobs {
+		held, err := probeJobLockFn(ctx, r.db, job.JobID)
+		if err != nil {
+			log.G(ctx).Warnf("reconciler: probe job lock for %s failed (skipping): %v", job.JobID, err)
+			continue
+		}
+		if held {
+			continue
+		}
+
+		msg := fmt.Sprintf(
+			"build was interrupted at phase %s: template center instance (%s) exited or restarted before finishing the job (last update %s); retry the build",
+			job.Phase, job.BuilderID, job.UpdatedAt.Format(time.RFC3339),
+		)
+		tx := r.db.WithContext(ctx).
+			Table(constants.TemplateImageJobTableName).
+			Where("job_id = ?", job.JobID).
+			Where("status = ?", templatecenter.JobStatusRunning).
+			Where("updated_at = ?", job.UpdatedAt).
+			Updates(map[string]any{
+				"status":        templatecenter.JobStatusFailed,
+				"progress":      100,
+				"error_message": msg,
+				"updated_at":    time.Now(),
+			})
+		if tx.Error != nil {
+			failures++
+			log.G(ctx).Errorf("reconciler: fail orphaned job %s: %v", job.JobID, tx.Error)
+			continue
+		}
+		if tx.RowsAffected == 0 {
+			log.G(ctx).Infof("reconciler: orphaned job %s converged or updated before write, skipped", job.JobID)
+			continue
+		}
+		log.G(ctx).Warnf("reconciler: marked orphaned job %s (template %s, builder %s) FAILED after template center restart (phase=%s)",
+			job.JobID, job.TemplateID, job.BuilderID, job.Phase)
+	}
+
+	if failures > 0 {
+		return fmt.Errorf("failed to update %d/%d orphaned jobs", failures, len(jobs))
+	}
+	return nil
 }
 
 // cleanupPendingArtifacts deletes artifact rows that CubeMaster marked

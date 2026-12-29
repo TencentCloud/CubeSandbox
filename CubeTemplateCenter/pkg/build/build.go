@@ -41,6 +41,22 @@ var artifactBuildLocks = newKeyedMutex()
 
 var getDB = templatecenter.GetDB
 
+var builderInstanceID = newBuilderInstanceID()
+
+func newBuilderInstanceID() string {
+	host, _ := os.Hostname()
+	host = strings.TrimSpace(host)
+	suffix := fmt.Sprintf("%d-%x", os.Getpid(), time.Now().UnixNano()&0xffff)
+	if host == "" {
+		return "tc-" + suffix
+	}
+	id := host + "-" + suffix
+	if len(id) > 64 {
+		id = id[len(id)-64:]
+	}
+	return id
+}
+
 // keyedMutex is a per-key mutex set with automatic cleanup of idle entries.
 type keyedMutex struct {
 	mu    sync.Mutex
@@ -96,6 +112,23 @@ func (k *keyedMutex) Lock(key string) func() {
 //     when it resumes the job for distribution)
 //   - Distribute artifact to Cubelet nodes
 func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImageReq, downloadBaseURL string, envdSHA string, envdData []byte) (err error) {
+	if db := getDB(); db != nil && db.Config != nil {
+		var acquired bool
+		lockErr := lock.WithJobLock(ctx, db, jobID, func() error {
+			acquired = true
+			return runBuild(ctx, jobID, req, downloadBaseURL, envdSHA, envdData, builderInstanceID)
+		})
+		if acquired || errors.Is(lockErr, lock.ErrJobLockHeld) {
+			return lockErr
+		}
+		// Fail open on transient DB lock errors: continue without builder_id
+		// so the reconciler falls back to the normal staleness timeout.
+		log.G(ctx).Warnf("acquire per-job liveness lock for job %s failed (continuing without builder_id): %v", jobID, lockErr)
+	}
+	return runBuild(ctx, jobID, req, downloadBaseURL, envdSHA, envdData, "")
+}
+
+func runBuild(ctx context.Context, jobID string, req *types.CreateTemplateFromImageReq, downloadBaseURL string, envdSHA string, envdData []byte, activeBuilderID string) (err error) {
 	requestID := ""
 	if req.Request != nil {
 		requestID = req.Request.RequestID
@@ -118,11 +151,15 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 	defer reporter.Close()
 
 	reportPhase := func(phase string, progress int) {
-		if err := reporter.Report(ctx, jobID, map[string]any{
+		payload := map[string]any{
 			"status":   templatecenter.JobStatusRunning,
 			"phase":    phase,
 			"progress": progress,
-		}); err != nil {
+		}
+		if activeBuilderID != "" {
+			payload["builder_id"] = activeBuilderID
+		}
+		if err := reporter.Report(ctx, jobID, payload); err != nil {
 			logger.Warnf("report %s phase fail: %v", phase, err)
 		}
 	}

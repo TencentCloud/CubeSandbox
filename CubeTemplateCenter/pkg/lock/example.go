@@ -102,3 +102,28 @@ func WithReconcileLock(ctx context.Context, db *gorm.DB, fn func() error) error 
 	const lockName = "tc_reconcile_v1"
 	return withSessionLock(ctx, db, "reconcile lock", lockName, nil, fn)
 }
+
+// ErrJobLockHeld means another replica currently holds the per-job liveness
+// lock for this build job.
+var ErrJobLockHeld = fmt.Errorf("another template center replica holds this build job")
+
+// WithJobLock holds a per-job DB session lock for the lifetime of an active
+// template image build. If the CubeTemplateCenter process exits or crashes,
+// the database automatically releases the session lock on connection drop.
+func WithJobLock(ctx context.Context, db *gorm.DB, jobID string, fn func() error) error {
+	lockName := "tc_job_" + jobID
+	return withSessionLock(ctx, db, fmt.Sprintf("job lock %q", lockName), lockName, ErrJobLockHeld, fn)
+}
+
+// ProbeJobLock reports whether another replica currently holds the per-job
+// liveness lock. When the lock is free it is acquired and released immediately.
+func ProbeJobLock(ctx context.Context, db *gorm.DB, jobID string) (bool, error) {
+	err := WithJobLock(ctx, db, jobID, func() error { return nil })
+	if errors.Is(err, ErrJobLockHeld) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return false, nil
+}
