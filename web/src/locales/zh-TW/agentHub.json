@@ -308,8 +308,7 @@
         "comingSoon": "建設中"
       }
     },
-    "templateHint": "可選擇已釋出的數位助手範本；不選擇時使用系統預設範本",
-    "templateLoading": "範本載入中...",
+    "templateHint": "建立助手前，請選擇一個已註冊或已釋出的助手範本。",
     "templateSelected": "將使用助手範本：{{templateId}}",
     "templateFields": {
       "model": "模型",
@@ -318,8 +317,12 @@
       "sourceAgent": "來源助手",
       "createdAt": "釋出時間"
     },
-    "templateOptions": {
-      "default": "系統預設範本"
+    "templateStatus": {
+      "loading": "範本載入中...",
+      "error": "範本載入失敗，請重試。",
+      "empty": "暫無可用的助手範本，請先從範本市場註冊，或從現有助手釋出範本。",
+      "unselected": "請選擇助手範本",
+      "unavailable": "所選範本已不可用，請重新選擇。"
     },
     "persistenceHint": "完整快照型支援整個 Sandbox 製作快照；檔案共享型會把 OpenClaw 檔案持久化到 host，快照/分身只複製共享檔案狀態。",
     "persistenceInheritedHint": "已選擇數位助手範本，狀態管理模式將直接繼承範本釋出時的設定。",
@@ -349,7 +352,8 @@
     "actions": {
       "cancel": "取消",
       "submit": "建立",
-      "submitting": "孵化中…"
+      "submitting": "孵化中…",
+      "retryTemplates": "重新載入"
     },
     "errors": {
       "nameRequired": "請填寫助手名稱",

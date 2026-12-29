@@ -308,8 +308,7 @@
         "comingSoon": "Coming soon"
       }
     },
-    "templateHint": "Choose a published digital assistant template, or keep the system default.",
-    "templateLoading": "Loading templates...",
+    "templateHint": "Select a registered or published assistant template before creating an assistant.",
     "templateSelected": "Assistant template selected: {{templateId}}",
     "templateFields": {
       "model": "Model",
@@ -318,8 +317,12 @@
       "sourceAgent": "Source assistant",
       "createdAt": "Published at"
     },
-    "templateOptions": {
-      "default": "System default template"
+    "templateStatus": {
+      "loading": "Loading templates...",
+      "error": "Could not load templates. Please retry.",
+      "empty": "No assistant templates are available. Register one from the template market or publish one from an existing assistant.",
+      "unselected": "Select an assistant template",
+      "unavailable": "The selected template is no longer available. Please select another template."
     },
     "persistenceHint": "Full Snapshot captures the whole Sandbox. File Sharing persists OpenClaw files on the host and snapshots/clones copy only that shared file state.",
     "persistenceInheritedHint": "A digital assistant template is selected, so the state mode is inherited from the template.",
@@ -349,7 +352,8 @@
     "actions": {
       "cancel": "Cancel",
       "submit": "Create",
-      "submitting": "Incubating…"
+      "submitting": "Incubating…",
+      "retryTemplates": "Retry"
     },
     "errors": {
       "nameRequired": "Please name your assistant",
