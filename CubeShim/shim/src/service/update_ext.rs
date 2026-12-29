@@ -12,7 +12,6 @@ use cube_hypervisor::SnapshotType;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 // ── annotation keys ──────────────────────────────────────────────────────────
 
@@ -218,7 +217,7 @@ async fn do_rollback_snapshot(
     annos: &HashMap<String, String>,
     log: &Log,
     trace: &Trace,
-    deadline: Option<Instant>,
+    has_deadline: bool,
 ) -> CResult<UpdateOutcome> {
     // --- parse restore_config (required) ---
     let raw = annos
@@ -237,7 +236,7 @@ async fn do_rollback_snapshot(
     let restore_config: RestoreConfig = rollback_cfg.into();
 
     // --- delegate to sb ---
-    sb.rollback_vm(restore_config, trace, deadline)
+    sb.rollback_vm(restore_config, trace, has_deadline)
         .await
         .map_err(|e| {
             errf!(log, "rollback snapshot failed: {}", e);
@@ -340,7 +339,7 @@ pub async fn update_route(
     annos: &HashMap<String, String>,
     log: &Log,
     trace: &Trace,
-    deadline: Option<Instant>,
+    has_deadline: bool,
 ) -> CResult<UpdateOutcome> {
     let action = match annos.get(ANNO_UPDATE_EXT_ACTION) {
         Some(a) => a.as_str(),
@@ -349,7 +348,7 @@ pub async fn update_route(
 
     match action {
         capabilities::ACTION_ROLLBACK_SNAPSHOT => {
-            do_rollback_snapshot(sb, annos, log, trace, deadline).await
+            do_rollback_snapshot(sb, annos, log, trace, has_deadline).await
         }
         capabilities::ACTION_PAUSE_TO_SNAPSHOT => do_pause_to_snapshot(sb, annos, log, trace).await,
         capabilities::ACTION_CHECK_PAUSE_ALLOWED => do_check_pause_allowed(sb, log).await,

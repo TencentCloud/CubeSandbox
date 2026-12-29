@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs as stdfs;
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -58,23 +58,9 @@ const IVSHMEM_DEFAULT_SIZE: usize = 1 * 1024 * 1024; // 1MB
 /// transiently refuses or resets the first connections until its runtime
 /// settles. Both steps are safe to repeat (fresh channel; idempotent RPCs).
 const RECONNECT_ATTEMPTS: u32 = 5;
-const RECONNECT_BACKOFF: Duration = Duration::from_millis(200);
-/// Used only when the incoming ttrpc request has no deadline.
-const DEFAULT_RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Limit how long an unresponsive agent can hold up sandbox lifecycle operations.
-const MAX_RECONNECT_TIMEOUT: Duration = Duration::from_secs(60);
-/// Leave room for another handshake on restores with a long RPC deadline.
-const RESTORE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
-
-fn reconnect_deadline(rpc_deadline: Option<Instant>, now: Instant) -> CResult<Instant> {
-    match rpc_deadline {
-        Some(deadline) if deadline <= now => Err(capabilities::coded_reconnect_timeout(
-            "agent reconnect deadline already expired",
-        )),
-        Some(deadline) => Ok(deadline.min(now + MAX_RECONNECT_TIMEOUT)),
-        None => Ok(now + DEFAULT_RECONNECT_TIMEOUT),
-    }
-}
+const RECONNECT_BACKOFF_MS: u64 = 200;
+/// Fallback for requests without a ttrpc deadline.
+const RECONNECT_DEADLINE: Duration = Duration::from_secs(10);
 
 /// How often the snapshot recovery task re-checks the lease and retries a
 /// release that failed.
@@ -371,72 +357,56 @@ impl SandBox {
     /// transient surfaces both at the connect handshake and at the first
     /// RPC. What follows the first RPC is not retried: it is not idempotent,
     /// and reset_guest passing is the signal that the guest can serve again.
-    /// One deadline covers all handshakes, reset RPCs and retry backoffs.
-    async fn connect_agent_with_retry(
-        &mut self,
-        restore: bool,
-        rpc_deadline: Option<Instant>,
-        vsock_path: &Path,
-    ) -> CResult<()> {
+    async fn connect_agent_with_retry(&mut self, restore: bool, has_deadline: bool) -> CResult<()> {
         // One stat for the whole sequence: a failed attempt that a later one
         // supersedes must not record an Err.
         let mut stat =
             restore.then(|| self.new_create_stat(stat_defer::CALLEE_ACT_RESET_VM.to_string()));
-        let deadline =
-            tokio::time::Instant::from_std(reconnect_deadline(rpc_deadline, Instant::now())?);
-        let max_attempts = if restore { RECONNECT_ATTEMPTS } else { 1 };
-        let mut attempt = 0;
         let retry = async {
+            let max_attempts = if restore { RECONNECT_ATTEMPTS } else { 1 };
+            let mut attempt = 0;
             loop {
                 attempt += 1;
                 let res: CResult<()> = async {
-                    self.connect_agent(vsock_path, restore).await?;
+                    self.connect_agent().await?;
                     if restore {
                         self.reset_guest().await?;
                     }
                     Ok(())
                 }
                 .await;
-                let Err(e) = res else {
-                    return Ok(());
-                };
-                let retry_at = tokio::time::Instant::now() + RECONNECT_BACKOFF;
-                if attempt == max_attempts || retry_at >= deadline {
-                    return Err(e);
+                match res {
+                    Ok(()) => return Ok(()),
+                    Err(e) if attempt < max_attempts => {
+                        warnf!(
+                            self.log,
+                            "reconnect attempt {}/{} failed: {}, retrying",
+                            attempt,
+                            max_attempts,
+                            e
+                        );
+                        tokio::time::sleep(Duration::from_millis(RECONNECT_BACKOFF_MS)).await;
+                    }
+                    Err(e) => return Err(e),
                 }
-                warnf!(
-                    self.log,
-                    "reconnect attempt {}/{} failed: {}, retrying",
-                    attempt,
-                    max_attempts,
-                    e
-                );
-                tokio::time::sleep_until(retry_at).await;
             }
         };
-        tokio::time::timeout_at(deadline, retry)
-            .await
-            .map_err(|_| {
-                capabilities::coded_reconnect_timeout(format_args!(
-                    "agent reconnect exceeded the deadline (attempt {attempt})"
-                ))
-            })??;
+        // ttrpc already bounds the entire handler, including VM startup and retries.
+        if has_deadline {
+            retry.await?;
+        } else {
+            tokio::time::timeout(RECONNECT_DEADLINE, retry)
+                .await
+                .map_err(|_| "agent reconnect exceeded the deadline".to_string())??;
+        }
         if let Some(stat) = stat.as_mut() {
             stat.set_ok();
         }
         Ok(())
     }
 
-    async fn connect_agent(&mut self, vsock_path: &Path, restore: bool) -> CResult<()> {
-        let handshake = AsyncUtils::connect_agent_at(vsock_path);
-        let conn = if restore {
-            tokio::time::timeout(RESTORE_HANDSHAKE_TIMEOUT, handshake)
-                .await
-                .map_err(|_| capabilities::coded_reconnect_timeout("agent handshake timed out"))??
-        } else {
-            // Fresh boots have a single attempt bounded by the reconnect deadline.
-            handshake.await?
-        };
+    async fn connect_agent(&mut self) -> CResult<()> {
+        let conn = AsyncUtils::connect_agent_inner(&self.id).await?;
         let client = Arc::new(Mutex::new(agent_ttrpc::AgentServiceClient::new(
             conn.clone(),
         )));
@@ -675,11 +645,7 @@ impl SandBox {
         Ok(())
     }
 
-    pub async fn create_sandbox(
-        &mut self,
-        trace: &Trace,
-        deadline: Option<Instant>,
-    ) -> CResult<()> {
+    pub async fn create_sandbox(&mut self, trace: &Trace, has_deadline: bool) -> CResult<()> {
         self.conf.vm_res.validate_host_arch()?;
         let snapshot = self.start_vm(trace).await?;
 
@@ -692,7 +658,7 @@ impl SandBox {
 
         trace
             .start(telemetry::SPAN_AGENT_CONNECT)
-            .run(self.connect_agent_with_retry(snapshot, deadline, &Utils::vsock_path(&self.id)))
+            .run(self.connect_agent_with_retry(snapshot, has_deadline))
             .await?;
 
         infof!(self.log, "agent is ready");
@@ -2765,7 +2731,7 @@ impl SandBox {
         &mut self,
         target_config: RestoreConfig,
         trace: &Trace,
-        deadline: Option<Instant>,
+        has_deadline: bool,
     ) -> CResult<()> {
         let merged_config = trace
             .start(telemetry::SPAN_ROLLBACK_TEARDOWN)
@@ -2832,7 +2798,7 @@ impl SandBox {
             })
             .await?;
 
-        self.resume_vm_with_config(merged_config, trace, deadline)
+        self.resume_vm_with_config(merged_config, trace, has_deadline)
             .await
     }
 
@@ -2848,7 +2814,7 @@ impl SandBox {
         &mut self,
         restore_config: RestoreConfig,
         trace: &Trace,
-        deadline: Option<Instant>,
+        has_deadline: bool,
     ) -> CResult<()> {
         {
             let state = self.state.lock().await;
@@ -2876,8 +2842,7 @@ impl SandBox {
         let reconnect_result: CResult<()> = trace
             .start(telemetry::SPAN_ROLLBACK_RECONNECT)
             .run(async {
-                self.connect_agent_with_retry(true, deadline, &Utils::vsock_path(&self.id))
-                    .await?;
+                self.connect_agent_with_retry(true, has_deadline).await?;
                 let client = self.client.as_ref().ok_or("client is None")?;
                 {
                     let mut containers = self.containers.lock().await;
@@ -3056,145 +3021,6 @@ mod tests {
     use cube_hypervisor::config::BackendFsConfig;
     use cube_hypervisor::vm_config::{DiskConfig, NetConfig};
 
-    #[test]
-    fn reconnect_respects_the_rpc_deadline_and_caps_long_requests() {
-        use std::time::{Duration, Instant};
-
-        let start = Instant::now();
-        let now = start + Duration::from_secs(2);
-        for remaining in [
-            Duration::from_millis(250),
-            Duration::from_secs(30),
-            Duration::from_secs(60),
-        ] {
-            let deadline = now + remaining;
-            assert_eq!(
-                super::reconnect_deadline(Some(deadline), now).unwrap(),
-                deadline
-            );
-        }
-        assert_eq!(
-            super::reconnect_deadline(Some(start + Duration::from_secs(600)), now).unwrap(),
-            now + Duration::from_secs(60)
-        );
-        assert!(super::reconnect_deadline(Some(start), now).is_err());
-        assert!(super::reconnect_deadline(Some(now), now).is_err());
-        assert_eq!(
-            super::reconnect_deadline(None, now).unwrap(),
-            now + Duration::from_secs(10)
-        );
-    }
-
-    mod reconnect {
-        use super::{new_ut_sandbox, PathBuf};
-        use crate::capabilities::coded_reconnect_timeout;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::{UnixListener, UnixStream};
-        use tokio::time::{sleep, timeout, Duration, Instant};
-
-        struct Vsock {
-            path: PathBuf,
-            listener: UnixListener,
-        }
-
-        impl Vsock {
-            fn new() -> Self {
-                let path = std::env::temp_dir().join(format!("vsock-{}", uuid::Uuid::new_v4()));
-                let listener = UnixListener::bind(&path).unwrap();
-                Self { path, listener }
-            }
-
-            async fn handshake(&self) -> UnixStream {
-                let (mut peer, _) = timeout(Duration::from_secs(65), self.listener.accept())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let mut command = [0; 13];
-                peer.read_exact(&mut command).await.unwrap();
-                assert_eq!(&command, b"CONNECT 1024\n");
-                peer
-            }
-        }
-
-        impl Drop for Vsock {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.path);
-            }
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn fresh_boot_can_use_more_than_30_seconds() {
-            let mut sb = new_ut_sandbox();
-            let socket = Vsock::new();
-            let deadline = Instant::now() + Duration::from_secs(45);
-            let (result, _peer) = tokio::join!(
-                sb.connect_agent_with_retry(false, Some(deadline.into_std()), &socket.path),
-                async {
-                    let mut peer = socket.handshake().await;
-                    sleep(Duration::from_secs(31)).await;
-                    peer.write_all(b"OK 1024\n").await.unwrap();
-                    peer
-                }
-            );
-            result.unwrap();
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn stalled_restore_retries_within_one_deadline() {
-            let mut sb = new_ut_sandbox();
-            let socket = Vsock::new();
-            let start = Instant::now();
-            let deadline = start + Duration::from_secs(45);
-            let (result, _peers) = tokio::join!(
-                sb.connect_agent_with_retry(true, Some(deadline.into_std()), &socket.path),
-                async {
-                    let first = socket.handshake().await;
-                    let second = socket.handshake().await;
-                    assert!((30_200..30_210).contains(&start.elapsed().as_millis()));
-                    (first, second)
-                }
-            );
-            assert_eq!(Instant::now(), deadline);
-            assert_eq!(
-                result.unwrap_err(),
-                coded_reconnect_timeout("agent reconnect exceeded the deadline (attempt 2)")
-            );
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn skips_backoff_when_no_retry_fits() {
-            let mut sb = new_ut_sandbox();
-            let socket = Vsock::new();
-            let deadline = Instant::now() + Duration::from_millis(30_100);
-            let (result, _peer) = tokio::join!(
-                sb.connect_agent_with_retry(true, Some(deadline.into_std()), &socket.path),
-                socket.handshake()
-            );
-            assert!(Instant::now() < deadline);
-            assert_eq!(
-                result.unwrap_err(),
-                coded_reconnect_timeout("agent handshake timed out")
-            );
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn expired_deadline_does_not_open_a_socket() {
-            let mut sb = new_ut_sandbox();
-            let socket = Vsock::new();
-            let deadline = Instant::now().into_std();
-            let result = sb
-                .connect_agent_with_retry(true, Some(deadline), &socket.path)
-                .await;
-            assert_eq!(
-                result.unwrap_err(),
-                coded_reconnect_timeout("agent reconnect deadline already expired")
-            );
-            assert!(timeout(Duration::from_secs(1), socket.listener.accept())
-                .await
-                .is_err());
-        }
-    }
-
     fn new_ut_sandbox() -> SandBox {
         let (tx, _) = channel::<(String, Box<dyn MessageDyn>)>(128);
         SandBox::new("ut".to_string(), Log::default(), false, tx)
@@ -3366,7 +3192,7 @@ mod tests {
             source_url: std::path::PathBuf::from("/data/snap/1"),
             ..Default::default()
         };
-        assert!(sb.rollback_vm(cfg, &trace, None).await.is_err());
+        assert!(sb.rollback_vm(cfg, &trace, false).await.is_err());
 
         let spans = exporter.finished();
         assert_eq!(spans.len(), 1, "one teardown span: {spans:?}");
@@ -3396,7 +3222,7 @@ mod tests {
             source_url: std::path::PathBuf::from("/data/snap/1"),
             ..Default::default()
         };
-        assert!(sb.rollback_vm(cfg, &trace, None).await.is_err());
+        assert!(sb.rollback_vm(cfg, &trace, false).await.is_err());
         assert!(
             exporter.finished().is_empty(),
             "an untraced rollback must record nothing"
@@ -3418,7 +3244,7 @@ mod tests {
             crate::telemetry::testutil::SANDBOX_ID,
         );
         let cfg = RestoreConfig::default();
-        assert!(sb.rollback_vm(cfg, &trace, None).await.is_err());
+        assert!(sb.rollback_vm(cfg, &trace, false).await.is_err());
 
         let spans = exporter.finished();
         assert_eq!(spans.len(), 1, "one teardown span: {spans:?}");
@@ -3499,7 +3325,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        assert!(sb.rollback_vm(cfg, &trace, None).await.is_err());
+        assert!(sb.rollback_vm(cfg, &trace, false).await.is_err());
 
         assert_eq!(sb.conf.disk[0].path, "/dev/rootfs-gen1");
         assert_eq!(sb.conf.disk_path_map.get("/dev/rootfs-gen1"), Some(&0));
@@ -4203,7 +4029,7 @@ mod tests {
         for (config, state) in [(None, Some("{}")), (Some("{}"), None)] {
             let dir = snapshot_dir_for_test(config, state);
             let cfg = rollback_config_for_dir(&dir, vec![rollback_disk("disk-0", "/dev/gen1")]);
-            let err = sb.rollback_vm(cfg, &trace, None).await.unwrap_err();
+            let err = sb.rollback_vm(cfg, &trace, false).await.unwrap_err();
             assert!(err.contains("rollback snapshot file is missing"), "{err}");
             assert_eq!(*sb.state.lock().await, SandBoxState::Normal);
             assert!(sb.exit_info().await.is_none());
@@ -4211,11 +4037,11 @@ mod tests {
         }
         let dir = snapshot_dir_for_test(Some(r#"{"disks":[{"id":"disk-1"}]}"#), Some("{}"));
         let cfg = rollback_config_for_dir(&dir, vec![rollback_disk("disk-0", "/dev/gen1")]);
-        let err = sb.rollback_vm(cfg, &trace, None).await.unwrap_err();
+        let err = sb.rollback_vm(cfg, &trace, false).await.unwrap_err();
         assert!(err.contains("not present in snapshot config"), "{err}");
         std::fs::write(dir.join("config.json"), "not-json").unwrap();
         let cfg = rollback_config_for_dir(&dir, vec![rollback_disk("disk-0", "/dev/gen1")]);
-        let err = sb.rollback_vm(cfg, &trace, None).await.unwrap_err();
+        let err = sb.rollback_vm(cfg, &trace, false).await.unwrap_err();
         assert!(err.contains("parse rollback snapshot config"), "{err}");
         assert_eq!(*sb.state.lock().await, SandBoxState::Normal);
         let _ = std::fs::remove_dir_all(dir);
@@ -4227,7 +4053,7 @@ mod tests {
         let mut sb = host_device_sandbox();
         let trace = Trace::extract(&HashMap::new(), crate::telemetry::testutil::SANDBOX_ID);
         let cfg = rollback_config_for_dir(&dir, vec![rollback_disk("disk-0", "/dev/gen1")]);
-        let err = sb.rollback_vm(cfg, &trace, None).await.unwrap_err();
+        let err = sb.rollback_vm(cfg, &trace, false).await.unwrap_err();
         assert!(err.contains("resume vm from snapshot failed"), "{err}");
         assert_eq!(*sb.state.lock().await, SandBoxState::Exited);
         assert_eq!(sb.exit_info().await.map(|(code, _)| code), Some(255));

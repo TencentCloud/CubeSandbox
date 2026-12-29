@@ -89,21 +89,6 @@ After installation, containerd must be configured to route `cube` runtime reques
 
 The shim binary must be on `$PATH` or explicitly configured so containerd can locate it.
 
-### Guest agent reconnect timeout
-
-When creating a sandbox or rolling back a snapshot, CubeShim allows up to
-60 seconds to reconnect to the guest agent, subject to the time left on
-the caller's ttrpc request. Without an RPC deadline, the total reconnect
-timeout remains 10 seconds.
-
-A fresh boot gets one vsock handshake and can use the full reconnect time.
-Snapshot restores, including creates from a template, get up to five attempts
-with a 30-second limit per handshake. Guest reset RPCs and the 200 ms between
-attempts share the same overall deadline. If there is no time for another
-attempt after the delay, the shim returns the current error immediately.
-Handshake and reconnect timeouts return `DEADLINE_EXCEEDED`. Individual guest
-RPC timeouts are unchanged.
-
 ## Third-party Protocol Definitions
 
 The `.proto` files under `protoc/protos/` are derived from the

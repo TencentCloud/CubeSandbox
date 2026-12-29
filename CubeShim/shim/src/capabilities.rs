@@ -48,8 +48,6 @@ pub const CAP_ROOTFS_RESIZE: &str = "rootfs.resize";
 pub const ERR_UNKNOWN_ACTION: &str = "shim_error_unknown_action";
 /// Pause (or rollback) refused because exec sessions are still open.
 pub const ERR_PAUSE_BUSY: &str = "shim_error_pause_busy";
-/// The agent handshake or the full reconnect sequence ran out of time.
-pub const ERR_AGENT_RECONNECT_TIMEOUT: &str = "shim_error_agent_reconnect_timeout";
 /// Hotplug request fields are not usable.
 pub const ERR_HOTPLUG_INVALID_ARGUMENT: &str = "shim_error_hotplug_invalid_argument";
 /// The sandbox is not running, so it cannot take a hotplug.
@@ -162,11 +160,6 @@ pub fn coded_pause_busy() -> String {
 /// True when `message` carries the coded pause-busy prefix.
 pub fn is_coded_pause_busy(message: &str) -> bool {
     message.contains(ERR_PAUSE_BUSY)
-}
-
-/// Preserve the timeout status through the sandbox's string-based CResult.
-pub fn coded_reconnect_timeout(message: impl std::fmt::Display) -> String {
-    format!("{ERR_AGENT_RECONNECT_TIMEOUT}: {message}")
 }
 
 /// `code: message`. Hotplug failures use this so a caller can branch on the

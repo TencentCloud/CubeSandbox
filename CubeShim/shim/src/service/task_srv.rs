@@ -26,7 +26,6 @@ use protobuf::{Enum, Message};
 use tokio::sync::mpsc::{channel, Receiver, Sender};
 use tokio::sync::Mutex;
 
-use crate::capabilities;
 use crate::common::utils::Utils;
 use crate::container::{container_mgr::ContainerInfo, exec::Tty};
 use crate::log::{stat_defer, Log, LogLevel};
@@ -39,25 +38,14 @@ const INTERNAL_PROBE_EXEC_ID_PREFIX: &str = "cubesandbox-internal-probe-";
 const CGROUP_V1_METRICS_TYPE_URL: &str = "io.containerd.cgroups.v1.Metrics";
 const RESOURCE_METRICS_VERSION_V1: u32 = 1;
 
-// ttrpc supplies a relative duration, not a running countdown. Include lock
-// waits and VM startup in the caller's budget by anchoring it at RPC entry.
-fn rpc_deadline(start: Instant, timeout_nano: i64) -> TtrpcResult<Option<Instant>> {
-    if timeout_nano == 0 {
-        return Ok(None);
+fn has_rpc_deadline(ctx: &TtrpcContext) -> TtrpcResult<bool> {
+    if ctx.timeout_nano < 0 {
+        return Err(get_rpc_status(
+            Code::DEADLINE_EXCEEDED,
+            "RPC deadline already expired",
+        ));
     }
-    let nanos = u64::try_from(timeout_nano)
-        .map_err(|_| get_rpc_status(Code::DEADLINE_EXCEEDED, "RPC deadline already expired"))?;
-    Ok(Some(start + Duration::from_nanos(nanos)))
-}
-
-fn sandbox_rpc_error(context: &str, err: &str) -> Error {
-    let message = format!("{context}:{err}");
-    match err.split_once(": ") {
-        Some((capabilities::ERR_AGENT_RECONNECT_TIMEOUT, _)) => {
-            get_rpc_status(Code::DEADLINE_EXCEEDED, message).into()
-        }
-        _ => Error::Other(message),
-    }
+    Ok(ctx.timeout_nano > 0)
 }
 
 fn normalize_guest_stats(stats: &protoc::agent::StatsContainerResponse) -> Result<Metrics, String> {
@@ -366,9 +354,9 @@ impl Task for TaskService {
         ctx: &TtrpcContext,
         req: api::CreateTaskRequest,
     ) -> TtrpcResult<api::CreateTaskResponse> {
-        let start = Instant::now();
-        let deadline = rpc_deadline(start, ctx.timeout_nano)?;
+        let has_deadline = has_rpc_deadline(ctx)?;
         infof!(self.log, "create req start");
+        let start = Instant::now();
         let trace = telemetry::Trace::extract(&ctx.metadata, self.id.as_str());
         let mut stat = stat_defer::StatDefer::new(
             req.id.clone(),
@@ -409,9 +397,9 @@ impl Task for TaskService {
                 Error::Other(format!("Init sandbox config failed:{}", e))
             })?;
 
-            sb.create_sandbox(&trace, deadline).await.map_err(|e| {
-                errf!(self.log, "Create sandbox failed:{}", e);
-                sandbox_rpc_error("Create sandbox failed", &e)
+            sb.create_sandbox(&trace, has_deadline).await.map_err(|e| {
+                errf!(self.log, "Create sandbox failed:{}", e.clone());
+                Error::Other(format!("Create sandbox failed:{}", e))
             })?;
         }
 
@@ -744,7 +732,7 @@ impl Task for TaskService {
         ctx: &TtrpcContext,
         req: api::UpdateTaskRequest,
     ) -> TtrpcResult<api::Empty> {
-        let deadline = rpc_deadline(Instant::now(), ctx.timeout_nano)?;
+        let has_deadline = has_rpc_deadline(ctx)?;
         infof!(self.log, "update req start, id:{}", &req.id);
         let trace = telemetry::Trace::extract(&ctx.metadata, self.id.as_str());
         let outcome = {
@@ -779,11 +767,11 @@ impl Task for TaskService {
                 Error::Other(format!("update sandbox failed:{}", e))
             })?;
 
-            update_ext::update_route(&mut sb, &req.annotations, &self.log, &trace, deadline)
+            update_ext::update_route(&mut sb, &req.annotations, &self.log, &trace, has_deadline)
                 .await
                 .map_err(|e| {
-                    errf!(self.log, "update sandbox failed:{}", e);
-                    sandbox_rpc_error("update sandbox failed", &e)
+                    errf!(self.log, "update sandbox failed:{}", e.clone());
+                    Error::Other(format!("update sandbox failed:{}", e))
                 })?
         };
 
@@ -1138,40 +1126,6 @@ fn is_internal_probe_exec_id(exec_id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rpc_deadline_preserves_the_callers_timeout() {
-        let start = Instant::now();
-        assert_eq!(rpc_deadline(start, 0).unwrap(), None);
-        for nanos in [1, 250_000_001, 30_000_000_000] {
-            assert_eq!(
-                rpc_deadline(start, nanos).unwrap(),
-                Some(start + Duration::from_nanos(nanos as u64))
-            );
-        }
-        assert!(matches!(
-            rpc_deadline(start, -1),
-            Err(containerd_shim::protos::ttrpc::Error::RpcStatus(status))
-                if status.code() == Code::DEADLINE_EXCEEDED
-        ));
-    }
-
-    #[test]
-    fn sandbox_rpc_error_preserves_reconnect_timeouts_only() {
-        use containerd_shim::protos::ttrpc::Error as RpcError;
-
-        let timeout = capabilities::coded_reconnect_timeout("agent handshake timed out");
-        for context in ["Create sandbox failed", "update sandbox failed"] {
-            let error: RpcError = sandbox_rpc_error(context, &timeout).into();
-            assert!(matches!(
-                error,
-                RpcError::RpcStatus(status) if status.code() == Code::DEADLINE_EXCEEDED
-            ));
-            let other = format!("Connect failed rsp:{timeout}");
-            let error: RpcError = sandbox_rpc_error(context, &other).into();
-            assert!(matches!(error, RpcError::Others(_)));
-        }
-    }
 
     #[test]
     fn internal_probe_exec_requires_exec_id_prefix() {
