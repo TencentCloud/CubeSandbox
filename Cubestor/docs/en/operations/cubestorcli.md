@@ -233,9 +233,13 @@ On `overlay`, deletes both local and shared files. `--name` may be repeated. Det
 
 `cubestorcli reclaim [--level 0|1|2]`
 
-Overlay only. Default level is 2. Level 0 lists candidates without deleting. Level 2 uses `--reclaim-low` / `--reclaim-high`, computed from filesystem size when not configured. Reclaim skips volumes carrying the legacy `FALLBACK` flag. See [local space reclamation](../design/reclaim.md).
+> **Warning: omitting `--level` runs level 2, which can delete files.** Both levels 1 and 2 can immediately delete a local volume as an orphan if its matching shared baseline is missing. This includes `UNSYNCED` volumes and can permanently destroy unpublished writes. The CLI uses neither the daemon's startup mount fingerprint nor its default 600-second grace period.
 
-Reclaim removes local overrides but leaves the shared template intact. The next `prepare` or automatic `attach` uses that template by default. To restore host-specific overrides, pass them to `prepare` before `attach`.
+Use the daemon for routine reclamation. Before running reclaim manually, verify that `shared-dir` points to the intended storage and is accessible. Checking that the directory exists is insufficient: unmounting JuiceFS can expose an empty underlying directory. Then run `cubestorcli reclaim --level 0` with the same configuration to list candidates without deleting files. Stop if you cannot verify the mount or if a volume you expect to find on shared storage appears as an `orphan`.
+
+Overlay only. Level 2 uses `--reclaim-low` / `--reclaim-high`, computed from filesystem size when not configured. Reclaim skips volumes carrying the legacy `FALLBACK` flag. See [local space reclamation](../design/reclaim.md).
+
+Reclaim removes local overrides. If the shared baseline still exists, the next `prepare` or automatic `attach` uses its original template by default. To restore host-specific overrides, pass them to `prepare` before `attach`.
 
 ### mark-shared
 

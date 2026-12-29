@@ -37,7 +37,7 @@ use super::format::{
     CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE,
     CUBESTOR_SYNC_SYNCED,
 };
-use super::shared::{read_volume_header, MountFingerprint, SharedStore};
+use super::shared::{read_volume_header, DirectoryIdentity, MountFingerprint, SharedStore};
 use crate::io_util::{fstat_fd, fsync_dir, lock_file_try, open_path, openat_fd, read_header};
 use crate::observe;
 
@@ -259,9 +259,10 @@ impl ReclaimRole {
 ///
 /// A local file is eligible for orphan deletion only after it has been
 /// continuously observed absent on a healthy shared mount for at least
-/// `orphan_grace`. Any unhealthy shared mount resets the tracker.
+/// `orphan_grace`. An unhealthy mount or a change of mount resets the tracker.
 #[derive(Clone, Debug, Default)]
 pub struct OrphanTracker {
+    directory: Option<DirectoryIdentity>,
     first_seen_absent: HashMap<String, Instant>,
 }
 
@@ -271,7 +272,16 @@ impl OrphanTracker {
     }
 
     pub fn clear(&mut self) {
+        self.directory = None;
         self.first_seen_absent.clear();
+    }
+
+    fn observe_directory(&mut self, identity: DirectoryIdentity) {
+        // A complete remount can happen between passes without any failed I/O.
+        if self.directory != Some(identity) {
+            self.first_seen_absent.clear();
+            self.directory = Some(identity);
+        }
     }
 
     pub fn observe_present(&mut self, name: &str) {
@@ -672,72 +682,79 @@ struct ReclaimDirectory<'a> {
     dirfd: OwnedFd,
     shared_dir: &'a Path,
     expected_mount: Option<&'a MountFingerprint>,
+    identity: DirectoryIdentity,
 }
 
 impl<'a> ReclaimDirectory<'a> {
-    fn open_and_verify(
-        shared_dir: &'a Path,
-        expected_mount: Option<&'a MountFingerprint>,
-    ) -> ReclaimResult<Self> {
+    fn open_and_verify(request: &ReclaimRequest<'a>, local_dir: &Path) -> ReclaimResult<Self> {
+        let shared_dir = request.shared_dir;
+        let expected_mount = request.expected_mount;
+        let resolved = fs::canonicalize(shared_dir)
+            .map_err(|error| classify_shared_open_error(request, "stat", error))?;
+        if local_dir == resolved {
+            return Err("local-dir and shared-dir must be different directories"
+                .to_string()
+                .into());
+        }
         let dirfd = open_path(
-            shared_dir,
+            &resolved,
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
             0,
         )
-        .map_err(|error| classify_shared_open_error(shared_dir, error))?;
-        let view = Self {
+        .map_err(|error| classify_shared_open_error(request, "open", error))?;
+        let identity = Self::checked_identity(&dirfd, shared_dir, expected_mount)
+            .map_err(ReclaimError::SharedUnavailable)?;
+        Ok(Self {
             dirfd,
             shared_dir,
             expected_mount,
-        };
-        if let Err(reason) = view.verify_dirfd() {
-            return Err(ReclaimError::SharedUnavailable(reason));
-        }
-        Ok(view)
+            identity,
+        })
     }
 
-    fn verify_dirfd(&self) -> std::result::Result<(), String> {
-        let Some(fp) = self.expected_mount else {
-            return Ok(());
+    fn checked_identity(
+        fd: &OwnedFd,
+        path: &Path,
+        expected: Option<&MountFingerprint>,
+    ) -> std::result::Result<DirectoryIdentity, String> {
+        let result = match expected {
+            Some(fp) => fp.checked_dir_identity(fd.as_raw_fd()),
+            None => DirectoryIdentity::from_dirfd(fd.as_raw_fd()).map(Some),
         };
-        match fp.is_healthy_dirfd(self.dirfd.as_raw_fd()) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(format!(
+        match result {
+            Ok(Some(identity)) => Ok(identity),
+            Ok(None) => Err(format!(
                 "shared mount {} is unhealthy (unmounted or unexpected filesystem)",
-                self.shared_dir.display()
+                path.display()
             )),
-            Err(error) => Err(format!(
-                "check shared mount {}: {error}",
-                self.shared_dir.display()
-            )),
+            Err(error) => Err(format!("check shared mount {}: {error}", path.display())),
         }
+    }
+
+    fn verify_fd(&self, fd: &OwnedFd) -> std::result::Result<(), String> {
+        // A detached dirfd and a fresh mount may both be healthy. Never use
+        // the old directory's contents to authorize deletion on the new one.
+        if Self::checked_identity(fd, self.shared_dir, self.expected_mount)? != self.identity {
+            return Err(format!(
+                "shared directory {} changed during reclaim",
+                self.shared_dir.display()
+            ));
+        }
+        Ok(())
     }
 
     fn verify_path_health(&self) -> std::result::Result<(), String> {
-        let Some(fp) = self.expected_mount else {
-            return Ok(());
-        };
         let probe = open_path(
             self.shared_dir,
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
             0,
         )
         .map_err(|error| format!("probe shared mount {}: {error}", self.shared_dir.display()))?;
-        match fp.is_healthy_dirfd(probe.as_raw_fd()) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(format!(
-                "shared mount {} is unhealthy (unmounted or unexpected filesystem)",
-                self.shared_dir.display()
-            )),
-            Err(error) => Err(format!(
-                "probe shared mount {}: {error}",
-                self.shared_dir.display()
-            )),
-        }
+        self.verify_fd(&probe)
     }
 
     fn inspect(&self, name: &str) -> SharedState {
-        if let Err(reason) = self.verify_dirfd() {
+        if let Err(reason) = self.verify_fd(&self.dirfd) {
             return SharedState::MountUnhealthy(reason);
         }
         let fd = match openat_fd(
@@ -751,7 +768,7 @@ impl<'a> ReclaimDirectory<'a> {
                 // Re-verify both the pinned dirfd and the current mount path
                 // immediately after ENOENT so an unmount mid-pass never turns
                 // into a false orphan deletion.
-                if let Err(reason) = self.verify_dirfd() {
+                if let Err(reason) = self.verify_fd(&self.dirfd) {
                     return SharedState::MountUnhealthy(reason);
                 }
                 if let Err(reason) = self.verify_path_health() {
@@ -799,19 +816,28 @@ fn is_mount_loss_errno(errno: Option<i32>) -> bool {
     matches!(errno, Some(libc::ENOTCONN) | Some(libc::ENODEV))
 }
 
-fn classify_shared_open_error(shared_dir: &Path, error: io::Error) -> ReclaimError {
-    if matches!(
-        error.raw_os_error(),
-        Some(libc::ENOTCONN)
-            | Some(libc::ENODEV)
-            | Some(libc::ENOENT)
-            | Some(libc::EIO)
-            | Some(libc::ESTALE)
-            | Some(libc::ETIMEDOUT)
-    ) {
-        return ReclaimError::SharedUnavailable(format!("open {}: {error}", shared_dir.display()));
+fn classify_shared_open_error(
+    request: &ReclaimRequest<'_>,
+    operation: &str,
+    error: io::Error,
+) -> ReclaimError {
+    let context = format!("{operation} {}", request.shared_dir.display());
+    // Only the daemon needs a distinct pause signal. CLI callers rely on
+    // the original errno for both the exit status and JSON error code.
+    if request.role == ReclaimRole::Daemon
+        && matches!(
+            error.raw_os_error(),
+            Some(libc::ENOTCONN)
+                | Some(libc::ENODEV)
+                | Some(libc::ENOENT)
+                | Some(libc::EIO)
+                | Some(libc::ESTALE)
+                | Some(libc::ETIMEDOUT)
+        )
+    {
+        return ReclaimError::SharedUnavailable(format!("{context}: {error}"));
     }
-    ReclaimError::from_io(format!("open {}", shared_dir.display()), error)
+    ReclaimError::from_io(context, error)
 }
 
 enum SharedView<'a> {
@@ -1052,15 +1078,19 @@ fn validate_candidate(
             }
         }
         SharedState::Present {
-            info: shared,
+            info: shared_info,
             file_len,
         } => {
             if candidate.target_level != 2
-                || shared.global_flags & CUBESTOR_G_F_FULL == 0
+                || shared_info.global_flags & CUBESTOR_G_F_FULL == 0
                 || !local_reclaimable(&info)
-                || !compatible(&info, &shared, file_len)
+                || !compatible(&info, &shared_info, file_len)
             {
                 return Err(ValidateError::Skip("changed"));
+            }
+            if let SharedView::Directory(dir) = shared {
+                dir.verify_path_health()
+                    .map_err(ValidateError::MountUnhealthy)?;
             }
         }
         SharedState::Unavailable(_) => return Err(ValidateError::Skip("shared-unavailable")),
@@ -1110,28 +1140,15 @@ pub fn run_reclaim_with_tracker(
     }
     // Check shared mount health BEFORE taking `.reclaim.lock` so an unhealthy
     // shared mount pauses reclaim immediately without blocking `cubestorcli sync`.
-    let shared_dir_owned;
-    let mut shared_dir_view = None;
-    if request.shared_store.is_none() {
-        let shared_dir = fs::canonicalize(request.shared_dir)
-            .map_err(|error| classify_shared_open_error(request.shared_dir, error))?;
-        if local_dir == shared_dir {
-            return Err("local-dir and shared-dir must be different directories"
-                .to_string()
-                .into());
+    let shared = if let Some(store) = request.shared_store {
+        SharedView::Store(store)
+    } else {
+        let view = ReclaimDirectory::open_and_verify(request, &local_dir)?;
+        if let Some(tracker) = orphan_tracker.as_deref_mut() {
+            tracker.observe_directory(view.identity);
         }
-        if !shared_dir.is_dir() {
-            return Err(ReclaimError::with_errno(
-                libc::ENOTDIR,
-                "shared-dir must be a directory",
-            ));
-        }
-        shared_dir_owned = shared_dir;
-        shared_dir_view = Some(ReclaimDirectory::open_and_verify(
-            &shared_dir_owned,
-            request.expected_mount,
-        )?);
-    }
+        SharedView::Directory(view)
+    };
 
     let _lock = ReclaimLock::acquire(&local_dir, request.role, request.level)?;
     let local_dirfd = open_path(
@@ -1140,12 +1157,6 @@ pub fn run_reclaim_with_tracker(
         0,
     )
     .map_err(|error| ReclaimError::from_io(format!("open {}", local_dir.display()), error))?;
-    let shared = if let Some(store) = request.shared_store {
-        SharedView::Store(store)
-    } else {
-        SharedView::Directory(shared_dir_view.expect("verified shared directory"))
-    };
-
     let mut report = ReclaimReport {
         available_before: filesystem_available_bytes(&local_dir).ok(),
         ..ReclaimReport::default()
@@ -2720,6 +2731,129 @@ mod tests {
         assert!(!compatible(&local, &bad_global_meta, len));
     }
 
+    fn daemon_request<'a>(dirs: &'a TestDirs, stop: &'a AtomicBool) -> ReclaimRequest<'a> {
+        ReclaimRequest {
+            local_dir: &dirs.local,
+            shared_dir: &dirs.shared,
+            shared_store: None,
+            expected_mount: None,
+            orphan_grace: Duration::ZERO,
+            level: 2,
+            dry_run: false,
+            low_bytes: u64::MAX / 4,
+            high_bytes: u64::MAX / 2,
+            role: ReclaimRole::Daemon,
+            stop,
+            mapped: &|_| false,
+        }
+    }
+
+    #[test]
+    fn missing_shared_directory_pauses_daemon_but_preserves_cli_errno() {
+        let dirs = TestDirs::new("missing-shared");
+        fs::remove_dir(&dirs.shared).unwrap();
+        let stop = AtomicBool::new(false);
+        let mut request = daemon_request(&dirs, &stop);
+        assert!(matches!(
+            run_reclaim(&request, &mut |_| {}),
+            Err(ReclaimError::SharedUnavailable(_))
+        ));
+        request.role = ReclaimRole::Cli;
+        assert_eq!(
+            run_reclaim(&request, &mut |_| {}).unwrap_err().errno(),
+            libc::ENOENT
+        );
+        assert!(!dirs.local.join(RECLAIM_LOCK_NAME).exists());
+    }
+
+    #[test]
+    fn non_fuse_reclaim_rejects_changed_device_or_directory() {
+        let dirs = TestDirs::new("directory-identity");
+        write_image(&dirs.local, "unsynced", "", 0, 0, 0, 0, true);
+        let original = fs::File::open(&dirs.shared).unwrap();
+        let fp = MountFingerprint::from_dirfd(original.as_raw_fd()).unwrap();
+        let stop = AtomicBool::new(false);
+        let mut request = daemon_request(&dirs, &stop);
+        let mut other_device = fp.clone();
+        other_device.expect_fuse = false;
+        other_device.initial_dev ^= 1;
+        request.expected_mount = Some(&other_device);
+        assert!(matches!(
+            run_reclaim(&request, &mut |_| {}),
+            Err(ReclaimError::SharedUnavailable(_))
+        ));
+
+        let saved = dirs.root.join("original");
+        fs::rename(&dirs.shared, &saved).unwrap();
+        fs::create_dir(&dirs.shared).unwrap();
+        request.expected_mount = Some(&fp);
+        assert!(matches!(
+            run_reclaim(&request, &mut |_| {}),
+            Err(ReclaimError::SharedUnavailable(_))
+        ));
+        assert!(dirs.local.join("unsynced").exists());
+
+        fs::remove_dir(&dirs.shared).unwrap();
+        fs::rename(saved, &dirs.shared).unwrap();
+        assert_eq!(run_reclaim(&request, &mut |_| {}).unwrap().deleted, 1);
+    }
+
+    #[test]
+    fn directory_switch_during_validation_aborts_both_reclaim_levels() {
+        for name in ["orphan", "synced"] {
+            let dirs = TestDirs::new("directory-switch");
+            if name == "synced" {
+                write_synced_pair(&dirs, name, 0);
+            } else {
+                write_image(&dirs.local, name, "", 0, 0, 0, 0, true);
+            }
+            // Both directories are individually valid. Switch after scanning
+            // so the pinned descriptor still sees the original contents.
+            let replace = |_: &str| {
+                fs::rename(&dirs.shared, dirs.root.join("old")).unwrap();
+                fs::create_dir(&dirs.shared).unwrap();
+                false
+            };
+            let stop = AtomicBool::new(false);
+            let mut request = daemon_request(&dirs, &stop);
+            request.mapped = &replace;
+            let err = run_reclaim(&request, &mut |_| {}).unwrap_err();
+            assert!(matches!(err, ReclaimError::SharedUnavailable(_)));
+            assert!(dirs.local.join(name).exists());
+        }
+    }
+
+    #[test]
+    fn remount_between_healthy_passes_restarts_orphan_grace_once() {
+        let dirs = TestDirs::new("remount-grace");
+        write_image(&dirs.local, "orphan", "", 0, 0, 0, 0, true);
+        let dir = fs::File::open(&dirs.shared).unwrap();
+        let fp = MountFingerprint::from_dirfd(dir.as_raw_fd()).unwrap();
+        let stop = AtomicBool::new(false);
+        let mut request = daemon_request(&dirs, &stop);
+        request.expected_mount = Some(&fp);
+        request.orphan_grace = Duration::from_secs(600);
+        let mut tracker = OrphanTracker::new();
+        let run_pass = |tracker: &mut OrphanTracker| {
+            run_reclaim_with_tracker(&request, Some(tracker), &mut |_| {})
+                .unwrap()
+                .deleted
+        };
+        assert_eq!(run_pass(&mut tracker), 0);
+        // Simulate a previous mount with the same device and inode. Age the
+        // observation without sleeping, then change only the mount ID.
+        tracker.directory.as_mut().unwrap().mnt_id = Some(fp.initial_mnt_id.unwrap_or(0) ^ 1);
+        let expired = Instant::now() - request.orphan_grace;
+        tracker.first_seen_absent.insert("orphan".into(), expired);
+        assert_eq!(run_pass(&mut tracker), 0);
+        assert!(tracker.first_seen_absent["orphan"] > expired);
+        assert!(dirs.local.join("orphan").exists());
+
+        tracker.first_seen_absent.insert("orphan".into(), expired);
+        assert_eq!(run_pass(&mut tracker), 1);
+        assert!(!dirs.local.join("orphan").exists());
+    }
+
     #[test]
     fn unhealthy_shared_mount_pauses_reclaim_before_taking_lock() {
         let dirs = TestDirs::new("unhealthy-mount");
@@ -2746,21 +2880,8 @@ mod tests {
             initial_ino: 1,
         };
         let stop = AtomicBool::new(false);
-        let mapped = |_: &str| false;
-        let request = ReclaimRequest {
-            local_dir: &dirs.local,
-            shared_dir: &dirs.shared,
-            shared_store: None,
-            expected_mount: Some(&expected_fuse),
-            orphan_grace: Duration::ZERO,
-            level: 2,
-            dry_run: false,
-            low_bytes: u64::MAX / 4,
-            high_bytes: u64::MAX / 2,
-            role: ReclaimRole::Daemon,
-            stop: &stop,
-            mapped: &mapped,
-        };
+        let mut request = daemon_request(&dirs, &stop);
+        request.expected_mount = Some(&expected_fuse);
         let err = run_reclaim(&request, &mut |_| {}).unwrap_err();
         assert!(
             matches!(err, ReclaimError::SharedUnavailable(_)),
@@ -2798,21 +2919,8 @@ mod tests {
 
         let mut tracker = OrphanTracker::new();
         let stop = AtomicBool::new(false);
-        let mapped = |_: &str| false;
-        let request = ReclaimRequest {
-            local_dir: &dirs.local,
-            shared_dir: &dirs.shared,
-            shared_store: None,
-            expected_mount: None,
-            orphan_grace: Duration::from_millis(120),
-            level: 2,
-            dry_run: false,
-            low_bytes: u64::MAX / 4,
-            high_bytes: u64::MAX / 2,
-            role: ReclaimRole::Daemon,
-            stop: &stop,
-            mapped: &mapped,
-        };
+        let mut request = daemon_request(&dirs, &stop);
+        request.orphan_grace = Duration::from_millis(120);
 
         // Pass 1: synced volume is evicted immediately (level 2), while orphan
         // is held in the grace window.

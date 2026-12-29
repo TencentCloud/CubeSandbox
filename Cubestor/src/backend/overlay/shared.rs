@@ -176,6 +176,31 @@ pub enum MountHealth {
     Unmounted,
 }
 
+/// One directory on one mount instance. A mount ID alone cannot distinguish
+/// two directories on the same filesystem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DirectoryIdentity {
+    pub(super) mnt_id: Option<u64>,
+    pub(super) dev: u64,
+    pub(super) ino: u64,
+}
+
+impl DirectoryIdentity {
+    pub(super) fn from_dirfd(fd: RawFd) -> io::Result<Self> {
+        let st = fstat_fd(fd)?;
+        check_fd_type(&st, true)?;
+        Ok(Self {
+            mnt_id: mount_id_of_fd(fd),
+            dev: st.st_dev as u64,
+            ino: st.st_ino as u64,
+        })
+    }
+
+    fn remounted_since(self, mnt_id: Option<u64>, dev: u64) -> bool {
+        self.dev != dev || matches!((self.mnt_id, mnt_id), (Some(a), Some(b)) if a != b)
+    }
+}
+
 /// Initial filesystem and mount identity recorded when `shared_dir` is first
 /// opened at startup. Used by both `DirectoryShared` recovery and `reclaim`
 /// health checks to distinguish a live JuiceFS mount from an unmounted
@@ -193,10 +218,9 @@ pub struct MountFingerprint {
 
 impl MountFingerprint {
     pub fn from_dirfd(fd: RawFd) -> io::Result<Self> {
-        let st = fstat_fd(fd)?;
-        check_fd_type(&st, true)?;
+        let identity = DirectoryIdentity::from_dirfd(fd)?;
         let f_type = fstatfs_fd(fd)?;
-        let initial_mnt_id = mount_id_of_fd(fd);
+        let initial_mnt_id = identity.mnt_id;
         let fstype = initial_mnt_id.and_then(mount_fstype_for_id);
         let expect_fuse = f_type == FUSE_SUPER_MAGIC
             || fstype
@@ -209,8 +233,8 @@ impl MountFingerprint {
             expect_fuse,
             expect_mountpoint,
             initial_mnt_id,
-            initial_dev: st.st_dev as u64,
-            initial_ino: st.st_ino as u64,
+            initial_dev: identity.dev,
+            initial_ino: identity.ino,
         })
     }
 
@@ -220,56 +244,58 @@ impl MountFingerprint {
         prev_mnt_id: Option<u64>,
         prev_dev: u64,
     ) -> io::Result<MountHealth> {
-        let st = fstat_fd(fd)?;
-        check_fd_type(&st, true)?;
+        let Some(identity) = self.checked_dir_identity(fd)? else {
+            return Ok(MountHealth::Unmounted);
+        };
+        let DirectoryIdentity { mnt_id, dev, .. } = identity;
+        if identity.remounted_since(prev_mnt_id, prev_dev) {
+            Ok(MountHealth::Remounted { mnt_id, dev })
+        } else {
+            Ok(MountHealth::SameMount { mnt_id, dev })
+        }
+    }
+
+    pub(super) fn checked_dir_identity(&self, fd: RawFd) -> io::Result<Option<DirectoryIdentity>> {
+        let identity = DirectoryIdentity::from_dirfd(fd)?;
         let cur_f_type = fstatfs_fd(fd)?;
-        let cur_mnt_id = mount_id_of_fd(fd);
-        let cur_dev = st.st_dev as u64;
 
         if self.expect_fuse {
             if cur_f_type != FUSE_SUPER_MAGIC {
-                return Ok(MountHealth::Unmounted);
+                return Ok(None);
             }
             if let Some(expected_fs) = &self.fstype {
-                if let Some(cur_fs) = cur_mnt_id.and_then(mount_fstype_for_id) {
+                if let Some(cur_fs) = identity.mnt_id.and_then(mount_fstype_for_id) {
                     if cur_fs != *expected_fs {
-                        return Ok(MountHealth::Unmounted);
+                        return Ok(None);
                     }
                 }
             }
         } else if cur_f_type != self.f_type {
-            return Ok(MountHealth::Unmounted);
+            return Ok(None);
         }
 
         if self.expect_mountpoint && !is_mountpoint_fd(fd)? {
-            return Ok(MountHealth::Unmounted);
+            return Ok(None);
         }
 
-        let remounted = match (prev_mnt_id, cur_mnt_id) {
-            (Some(a), Some(b)) => a != b || cur_dev != prev_dev,
-            _ => cur_dev != prev_dev,
-        };
-        if remounted {
-            Ok(MountHealth::Remounted {
-                mnt_id: cur_mnt_id,
-                dev: cur_dev,
-            })
-        } else {
-            Ok(MountHealth::SameMount {
-                mnt_id: cur_mnt_id,
-                dev: cur_dev,
-            })
+        // A replacement is an identity error, not a transient outage that
+        // would make the daemon retry indefinitely.
+        if !self.accepts_directory(identity) {
+            return Err(io::Error::other("shared path identity changed"));
         }
+        Ok(Some(identity))
+    }
+
+    fn accepts_directory(&self, identity: DirectoryIdentity) -> bool {
+        (identity.dev == self.initial_dev && identity.ino == self.initial_ino)
+            || (self.expect_fuse && identity.remounted_since(self.initial_mnt_id, self.initial_dev))
     }
 
     /// Returns `Ok(true)` when `fd` still sits on a healthy mount matching
     /// this startup fingerprint (whether the original mount or a valid remount),
     /// and `Ok(false)` when it resolves to an unmounted underlying directory.
     pub fn is_healthy_dirfd(&self, fd: RawFd) -> io::Result<bool> {
-        Ok(!matches!(
-            self.classify_dirfd(fd, self.initial_mnt_id, self.initial_dev)?,
-            MountHealth::Unmounted
-        ))
+        Ok(self.checked_dir_identity(fd)?.is_some())
     }
 }
 
@@ -1564,6 +1590,36 @@ mod tests {
         pwrite_full(file.as_raw_fd(), &raw, 0).unwrap();
         let on_disk = read_header(file.as_raw_fd()).unwrap();
         (on_disk, required)
+    }
+
+    #[test]
+    fn only_fuse_remounts_may_change_directory_identity() {
+        let fp = MountFingerprint {
+            f_type: FUSE_SUPER_MAGIC,
+            fstype: Some("fuse.juicefs".into()),
+            expect_fuse: true,
+            expect_mountpoint: true,
+            initial_mnt_id: Some(42),
+            initial_dev: 8,
+            initial_ino: 1,
+        };
+        let mut dir = DirectoryIdentity {
+            mnt_id: Some(42),
+            dev: 8,
+            ino: 2,
+        };
+        assert!(!fp.accepts_directory(dir));
+        dir.mnt_id = Some(43);
+        assert!(fp.accepts_directory(dir));
+        dir.mnt_id = None;
+        assert!(!fp.accepts_directory(dir));
+        dir.dev = 9;
+        assert!(fp.accepts_directory(dir));
+        let non_fuse = MountFingerprint {
+            expect_fuse: false,
+            ..fp
+        };
+        assert!(!non_fuse.accepts_directory(dir));
     }
 
     #[test]

@@ -6,7 +6,7 @@ Reclaim deletes only `overlay` local layers. Shared baseline data, allocation bi
 
 Reclaim also drops that copy's local cache overrides. `sync` never writes them into the shared cache template. When the baseline remains, [prepare](../operations/cubestorcli.md#prepare) or automatic `attach` rebuilds the local layer from the original template by default. Pass host-specific options to `prepare` before attaching to restore them.
 
-The daemon and `cubestorcli reclaim` share the exact same rules. Before deleting a file, reclaim reopens it with `O_NOFOLLOW`, takes an exclusive lock, verifies the inode and header identity, and re-checks the shared baseline. Any mismatch skips the file — preferring to leave a file behind rather than ever deleting a local layer with unpublished writes.
+The daemon and `cubestorcli reclaim` share the same file checks. Before deleting a file, reclaim reopens it with `O_NOFOLLOW`, takes an exclusive lock, verifies the inode and header identity, and re-checks the shared baseline. Any mismatch skips the file — preferring to leave a file behind rather than ever deleting a local layer with unpublished writes.
 
 ## Levels
 
@@ -32,7 +32,11 @@ If local block allocation or a cache data write fails with `ENOSPC` or `EDQUOT` 
 
 `local-dir/.reclaim.lock` serializes `sync` and `reclaim` so reclaim never deletes a volume while `sync` is publishing it.
 
-Before acquiring `.reclaim.lock` and before treating any `ENOENT` as an orphan, daemon reclaim verifies `shared-dir` against its startup mount fingerprint (filesystem type and mountpoint state). If the shared mount is down or unmounted (exposing an empty underlying directory), reclaim pauses both level 1 and level 2 without blocking `sync` and resets orphan timers. On a healthy mount, daemon level-1 orphan deletion additionally requires continuous absence for `reclaim-orphan-grace` seconds (default `600`, `0` disables); level-2 eviction of synced or reclaimable volumes is never delayed. Manual `cubestorcli reclaim` does not apply the daemon grace window.
+For the built-in directory backend, the daemon records the filesystem type and mountpoint state of `shared-dir` at startup and checks them before acquiring `.reclaim.lock`. A non-FUSE directory (including an ordinary XFS subdirectory) must retain its device number and inode. FUSE remounts can change both. Ensure the intended storage is mounted at startup and on remount: the fingerprint does not identify a particular JuiceFS volume.
+
+Before accepting `ENOENT` or evicting a local copy backed by a `FULL` image, both the daemon and CLI check that the current path still points to the directory opened for this pass (mount ID when available, device number and inode). A mismatch aborts the pass.
+
+Daemon level-1 deletion requires continuous absence for `reclaim-orphan-grace` seconds (default `600`, `0` disables). A detected outage or remount resets the timers, even if the remount completed between two healthy scans. This wait does not apply to level-2 eviction of synced or reclaimable volumes. Manual `cubestorcli reclaim` has neither the daemon's startup fingerprint nor its grace window.
 
 Higher `priority` values are evicted later at level 2. `--type temporary|snapshot|checkpoint|template|image` simply sets priority to 0 / 10 / 20 / 30 / 40 at creation time.
 

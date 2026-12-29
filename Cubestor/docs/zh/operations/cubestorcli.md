@@ -233,9 +233,13 @@ overlay 删除 local 和 shared。`--name` 可以重复。正在被打开或映�
 
 `cubestorcli reclaim [--level 0|1|2]`
 
-只对 overlay。默认 level 2。level 0 只列出候选。level 2 使用 `--reclaim-low` / `--reclaim-high`，未配置时按文件系统大小计算。回收会跳过仍带旧版 `FALLBACK` 标记的卷，详见[本地空间回收](../design/reclaim.md)。
+> **警告：不指定 `--level` 时默认执行级别 2，会实际删除文件。** 级别 1 和 2 都可能将缺少同名共享基线的本地卷当作孤儿卷立即删除，包括 `UNSYNCED` 卷，导致未同步写入永久丢失。CLI 不使用守护进程的启动挂载指纹，也不等待默认 600 秒的观察期。
 
-回收只会丢失本地覆盖值，共享基线上的模板仍保留。下次 `prepare` 或 `attach` 自动重建本地层时默认采用原模板。如需恢复本机特有的设置，在 `attach` 前显式传给 `prepare`。
+日常回收建议交给守护进程。手动清理前，先确认 `shared-dir` 指向预期存储且能正常访问。仅确认目录存在不够：JuiceFS 卸载后，底层空目录仍可能可访问。再用相同配置执行 `cubestorcli reclaim --level 0`，只列出候选，不删除文件。若无法确认挂载目标，或发现本应存在的共享卷被列为 `orphan`，请停止操作。
+
+仅适用于 overlay。级别 2 使用 `--reclaim-low` / `--reclaim-high`，未配置时按文件系统大小计算。回收会跳过仍带旧版 `FALLBACK` 标记的卷，详见[本地空间回收](../design/reclaim.md)。
+
+回收会删除本地覆盖值。若共享基线仍在，下次 `prepare` 或 `attach` 自动重建本地层时默认采用共享基线上的原模板。如需恢复本机特有的设置，在 `attach` 前显式传给 `prepare`。
 
 ### mark-shared
 
