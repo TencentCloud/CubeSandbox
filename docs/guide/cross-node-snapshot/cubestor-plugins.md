@@ -39,10 +39,6 @@ local-dir = /data/cubelet/storage/cubestor/local
 shared-plugin = /usr/lib/cubestor/libcubestor_shared_fs_so.so
 shared-plugin-config = <configuration text or path passed to the plugin's init()>
 follow = true
-
-# If the plugin does not declare CAP_FALLBACK in capabilities, disable fallback writes explicitly
-shared-fallback-low = 0
-shared-fallback-high = 0
 ```
 
 ### gRPC backend
@@ -58,6 +54,5 @@ follow = true
 ## Notes
 
 1. **No cross-version ABI compatibility**: the shared plugin interface and reference implementations are still under development. Pin the Cubestor version before integrating and recompile to verify after upgrades.
-2. **Fallback write switch**: when a plugin does not declare `CAP_FALLBACK`, you must set both `shared-fallback-low` and `shared-fallback-high` to `0` explicitly.
-3. **one-click integration**: `cubestor-mount.sh` mounts JuiceFS on start and overwrites `cubestor.conf` into `shared-dir` mode. When using a custom backend, maintain `cubestor.conf` and the `cubestord` startup method yourself.
-4. **Metadata directory**: Cubelet's template/snapshot metadata directory must still be visible across nodes; plugins are not responsible for it.
+2. **one-click integration**: `cubestor-mount.sh` mounts JuiceFS on start and overwrites `cubestor.conf` into `shared-dir` mode. When using a custom backend, maintain `cubestor.conf` and the `cubestord` startup method yourself.
+3. **Metadata directory**: Cubelet's template/snapshot metadata directory must still be visible across nodes; plugins are not responsible for it.

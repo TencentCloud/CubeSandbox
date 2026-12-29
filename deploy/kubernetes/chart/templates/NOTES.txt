@@ -119,7 +119,16 @@ WARNING (host change; helm rollback does NOT undo kernel/GRUB):
   and reboot nodes labeled allow-pvm-bootstrap (via cube-node-pvm).
 {{- end }}
 {{- if and .Release.IsUpgrade (eq (include "cube.cubestorEnabled" .) "true") }}
-{{- $csThreads := (((.Values.cubeCubestor).daemon).threads) }}
+{{- $daemon := ((.Values.cubeCubestor).daemon) | default dict }}
+{{- $hasFbLow := and (hasKey $daemon "sharedFallbackLow") (not (kindIs "invalid" $daemon.sharedFallbackLow)) }}
+{{- $hasFbHigh := and (hasKey $daemon "sharedFallbackHigh") (not (kindIs "invalid" $daemon.sharedFallbackHigh)) }}
+{{- if or $hasFbLow $hasFbHigh }}
+
+NOTE (Cubestor shared write fallback):
+  sharedFallbackLow and sharedFallbackHigh are ignored and omitted from cubestor.conf.
+  Remove these keys from cubeCubestor.daemon in your upgrade values.
+{{- end }}
+{{- $csThreads := $daemon.threads }}
 {{- if or (kindIs "invalid" $csThreads) (eq (toString $csThreads) "") }}
 
 NOTE (Cubestor worker threads):

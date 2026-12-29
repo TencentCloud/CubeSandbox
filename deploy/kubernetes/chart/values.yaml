@@ -1417,8 +1417,6 @@ cubeCubestor:
     reclaimLowMB: 10240
     reclaimHighMB: 102400
     reclaimInterval: 60
-    sharedFallbackLow: ""
-    sharedFallbackHigh: ""
     sharedCache: ""
     sharedCacheMaxIo: ""
     # Optional [cli] sync throttling (e.g. syncBandwidth: "200M").

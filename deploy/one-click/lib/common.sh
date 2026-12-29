@@ -2452,6 +2452,7 @@ def parse(path):
 # database (configured via the WebUI), and the DB master key is auto-bootstrapped
 # by CubeAPI, so AGENTHUB_SECRET_KEY is obsolete too.
 DEPRECATED_KEYS = {
+    "CUBE_CUBESTOR_SHARED_FALLBACK_LOW", "CUBE_CUBESTOR_SHARED_FALLBACK_HIGH",
     "ONE_CLICK_INSTALL_PREFIX",
     "ONE_CLICK_TOOLBOX_ROOT",
     "AGENTHUB_DEEPSEEK_API_KEY",
@@ -2694,6 +2695,8 @@ elif "CUBE_CUBESTOR_THREADS" in old_values and (
 # host/user specific (NODE_IP, ROLE, control-plane addr, custom vars). Never
 # drop them: append verbatim so the running system keeps working.
 dropped = [k for k in old_values if k in DEPRECATED_KEYS]
+if any(k.startswith("CUBE_CUBESTOR_SHARED_FALLBACK_") for k in dropped):
+    sys.stderr.write("[one-click] NOTE: removed obsolete CUBE_CUBESTOR_SHARED_FALLBACK_LOW/HIGH from the runtime environment.\n")
 extra = [(k, v) for k, v in old_values.items()
          if k not in new_defaults and k not in DEPRECATED_KEYS]
 if extra:

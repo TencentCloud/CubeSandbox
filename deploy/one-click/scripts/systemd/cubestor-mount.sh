@@ -347,7 +347,6 @@ EOF
     # they are normalised here instead of at every call site.
     local key var value parsed status
     for key in reclaim reclaim-low reclaim-high reclaim-interval \
-               shared-fallback-low shared-fallback-high \
                shared-cache shared-cache-max-io; do
       var="CUBE_CUBESTOR_$(tr 'a-z-' 'A-Z_' <<<"${key}")"
       value="${!var:-}"
