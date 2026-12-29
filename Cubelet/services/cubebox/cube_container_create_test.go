@@ -338,9 +338,11 @@ func TestWithRuntimePathOpt(t *testing.T) {
 	tests := []struct {
 		name    string
 		cubebox *cubeboxstore.CubeBox
+		want    string
 	}{
 		{
 			name: "use oci runtime path",
+			want: "/custom/runtime/path",
 			cubebox: &cubeboxstore.CubeBox{
 				OciRuntime: &cubeconfig.Runtime{
 					Path: "/custom/runtime/path",
@@ -349,6 +351,7 @@ func TestWithRuntimePathOpt(t *testing.T) {
 		},
 		{
 			name: "use local run template component path",
+			want: "/template/shim/path",
 			cubebox: &cubeboxstore.CubeBox{
 				OciRuntime: &cubeconfig.Runtime{
 					Path: "",
@@ -365,7 +368,77 @@ func TestWithRuntimePathOpt(t *testing.T) {
 			},
 		},
 		{
-			name: "use annotation runtime path - highest priority",
+			name: "template path is trimmed",
+			want: "/template/shim/path",
+			cubebox: &cubeboxstore.CubeBox{
+				LocalRunTemplate: &templatetypes.LocalRunTemplate{
+					Componts: map[string]templatetypes.LocalComponent{
+						templatetypes.CubeComponentCubeShim: {
+							Component: templatetypes.MachineComponent{
+								Path: "  /template/shim/path \t",
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "blank template path falls back to oci runtime path",
+			want: "/custom/runtime/path",
+			cubebox: &cubeboxstore.CubeBox{
+				OciRuntime: &cubeconfig.Runtime{
+					Path: "/custom/runtime/path",
+				},
+				LocalRunTemplate: &templatetypes.LocalRunTemplate{
+					Componts: map[string]templatetypes.LocalComponent{
+						templatetypes.CubeComponentCubeShim: {
+							Component: templatetypes.MachineComponent{
+								Path: "   ",
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "relative template path is passed through",
+			want: "bin/containerd-shim-cube-rs",
+			cubebox: &cubeboxstore.CubeBox{
+				OciRuntime: &cubeconfig.Runtime{
+					Path: "/custom/runtime/path",
+				},
+				LocalRunTemplate: &templatetypes.LocalRunTemplate{
+					Componts: map[string]templatetypes.LocalComponent{
+						templatetypes.CubeComponentCubeShim: {
+							Component: templatetypes.MachineComponent{
+								Path: "bin/containerd-shim-cube-rs",
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "oci runtime path is trimmed",
+			want: "/custom/runtime/path",
+			cubebox: &cubeboxstore.CubeBox{
+				OciRuntime: &cubeconfig.Runtime{
+					Path: "  /custom/runtime/path  ",
+				},
+			},
+		},
+		{
+			name: "relative oci runtime path is passed through",
+			want: "bin/containerd-shim-cube-rs",
+			cubebox: &cubeboxstore.CubeBox{
+				OciRuntime: &cubeconfig.Runtime{
+					Path: "bin/containerd-shim-cube-rs",
+				},
+			},
+		},
+		{
+			name: "legacy annotation cannot change the template binding",
+			want: "/template/shim/path",
 			cubebox: &cubeboxstore.CubeBox{
 				Metadata: cubeboxstore.Metadata{
 					Annotations: map[string]string{
@@ -387,6 +460,24 @@ func TestWithRuntimePathOpt(t *testing.T) {
 			},
 		},
 		{
+			name: "empty legacy annotation cannot clear the node default",
+			want: "/custom/runtime/path",
+			cubebox: &cubeboxstore.CubeBox{
+				Metadata: cubeboxstore.Metadata{Annotations: map[string]string{
+					constants.AnnotationCubeletInternalRuntimePath: "",
+				}},
+				OciRuntime: &cubeconfig.Runtime{Path: "/custom/runtime/path"},
+			},
+		},
+		{
+			name: "legacy annotation alone leaves containerd defaults intact",
+			cubebox: &cubeboxstore.CubeBox{
+				Metadata: cubeboxstore.Metadata{Annotations: map[string]string{
+					constants.AnnotationCubeletInternalRuntimePath: "/annotation/runtime/path",
+				}},
+			},
+		},
+		{
 			name: "no runtime path set",
 			cubebox: &cubeboxstore.CubeBox{
 				OciRuntime: &cubeconfig.Runtime{},
@@ -396,10 +487,9 @@ func TestWithRuntimePathOpt(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-
-			assert.NotPanics(t, func() {
-				_ = withRuntimePathOpt(tt.cubebox)
-			})
+			var task containerd.TaskInfo
+			require.NoError(t, withRuntimePathOpt(tt.cubebox)(context.Background(), nil, &task))
+			require.Equal(t, tt.want, task.RuntimePath)
 		})
 	}
 }

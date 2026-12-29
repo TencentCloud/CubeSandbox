@@ -452,16 +452,6 @@ func TestIsPauseBusyRejectUnderstandsBothForms(t *testing.T) {
 }
 
 func TestSandboxShimSelectedPathUsesOnlyRecordedAbsolutePaths(t *testing.T) {
-	t.Run("runtime annotation_wins", func(t *testing.T) {
-		cb := &cubeboxstore.CubeBox{Metadata: cubeboxstore.Metadata{
-			Annotations: map[string]string{
-				constants.AnnotationCubeletInternalRuntimePath: "/data/cubelet/root/component_versions/cube-shim/v0.8.0/bin/containerd-shim-cube-rs",
-			},
-		}}
-		require.Equal(t, "/data/cubelet/root/component_versions/cube-shim/v0.8.0/bin/containerd-shim-cube-rs",
-			sandboxShimSelectedPath(cb))
-	})
-
 	t.Run("absolute template path is used", func(t *testing.T) {
 		cb := &cubeboxstore.CubeBox{LocalRunTemplate: &templatetypes.LocalRunTemplate{
 			Componts: map[string]templatetypes.LocalComponent{
@@ -472,6 +462,40 @@ func TestSandboxShimSelectedPathUsesOnlyRecordedAbsolutePaths(t *testing.T) {
 		}}
 		require.Equal(t, "/usr/local/services/cubetoolbox/cube-shim/bin/containerd-shim-cube-rs",
 			sandboxShimSelectedPath(cb))
+	})
+
+	t.Run("template path is trimmed and blank falls back to oci path", func(t *testing.T) {
+		cb := &cubeboxstore.CubeBox{
+			LocalRunTemplate: &templatetypes.LocalRunTemplate{
+				Componts: map[string]templatetypes.LocalComponent{
+					templatetypes.CubeComponentCubeShim: {Component: templatetypes.MachineComponent{
+						Path: "  /usr/local/services/cubetoolbox/cube-shim/bin/containerd-shim-cube-rs  ",
+					}},
+				},
+			},
+		}
+		require.Equal(t, "/usr/local/services/cubetoolbox/cube-shim/bin/containerd-shim-cube-rs",
+			sandboxShimSelectedPath(cb))
+
+		cb.LocalRunTemplate.Componts[templatetypes.CubeComponentCubeShim] = templatetypes.LocalComponent{
+			Component: templatetypes.MachineComponent{Path: "   "},
+		}
+		cb.OciRuntime = &cubeconfig.Runtime{Path: "  /ociruntime/v0.8.0/bin/containerd-shim-cube-rs  "}
+		require.Equal(t, "/ociruntime/v0.8.0/bin/containerd-shim-cube-rs", sandboxShimSelectedPath(cb))
+	})
+
+	t.Run("relative template path does not fall back to oci path", func(t *testing.T) {
+		cb := &cubeboxstore.CubeBox{
+			OciRuntime: &cubeconfig.Runtime{Path: "/ociruntime/v0.8.0/bin/containerd-shim-cube-rs"},
+			LocalRunTemplate: &templatetypes.LocalRunTemplate{
+				Componts: map[string]templatetypes.LocalComponent{
+					templatetypes.CubeComponentCubeShim: {Component: templatetypes.MachineComponent{
+						Path: "bin/containerd-shim-cube-rs",
+					}},
+				},
+			},
+		}
+		require.Empty(t, sandboxShimSelectedPath(cb))
 	})
 
 	t.Run("relative or missing path yields nothing", func(t *testing.T) {
@@ -487,36 +511,26 @@ func TestSandboxShimSelectedPathUsesOnlyRecordedAbsolutePaths(t *testing.T) {
 		require.Empty(t, sandboxShimSelectedPath(nil))
 	})
 
-	// The selection order must mirror withRuntimePathOpt: OciRuntime.Path, run
-	// template, then annotation, last writer wins.
-	t.Run("precedence_matches_the_task_runtime_path_selection", func(t *testing.T) {
-		shimPath := func(root string) templatetypes.LocalRunTemplate {
-			return templatetypes.LocalRunTemplate{Componts: map[string]templatetypes.LocalComponent{
-				templatetypes.CubeComponentCubeShim: {Component: templatetypes.MachineComponent{
-					Path: root + "/bin/containerd-shim-cube-rs",
-				}},
-			}}
-		}
-		template := shimPath("/template/v0.7.3")
+	t.Run("template path takes precedence and OCI path is the fallback", func(t *testing.T) {
+		const ociPath = "/ociruntime/v0.8.0/bin/containerd-shim-cube-rs"
 		cb := &cubeboxstore.CubeBox{
 			Metadata: cubeboxstore.Metadata{Annotations: map[string]string{
 				constants.AnnotationCubeletInternalRuntimePath: "/annotated/v0.9.0/bin/containerd-shim-cube-rs",
 			}},
-			LocalRunTemplate: &template,
-			OciRuntime:       &cubeconfig.Runtime{Path: "/ociruntime/v0.8.0/bin/containerd-shim-cube-rs"},
+			OciRuntime: &cubeconfig.Runtime{Path: ociPath},
 		}
-
-		// Selection order asserted by withRuntimePathOpt: each later source wins.
-		require.Equal(t, "/annotated/v0.9.0/bin/containerd-shim-cube-rs", sandboxShimSelectedPath(cb),
-			"the annotation wins when all three are present")
-
-		delete(cb.Annotations, constants.AnnotationCubeletInternalRuntimePath)
-		require.Equal(t, "/template/v0.7.3/bin/containerd-shim-cube-rs", sandboxShimSelectedPath(cb),
-			"the run template wins over the registry default")
+		root := installShimArtifactForTest(t, "v0.9.1", map[string]uint32{
+			capability.CapUpdateSnapshotCapture: capability.LevelInitial,
+		})
+		pinShimArtifactForTest(cb, root, "v0.9.1")
+		require.Equal(t, filepath.Join(root, "bin", "containerd-shim-cube-rs"), sandboxShimSelectedPath(cb))
+		require.Equal(t, capability.SourceArtifact, resolveShimCapabilitiesFor(context.Background(), cb).Source)
 
 		cb.LocalRunTemplate = nil
-		require.Equal(t, "/ociruntime/v0.8.0/bin/containerd-shim-cube-rs", sandboxShimSelectedPath(cb),
-			"OciRuntime.Path is the base the other two override, not something to skip")
+		require.Equal(t, ociPath, sandboxShimSelectedPath(cb))
+
+		cb.OciRuntime = nil
+		require.Empty(t, sandboxShimSelectedPath(cb))
 	})
 }
 

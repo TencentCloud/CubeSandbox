@@ -11,7 +11,6 @@ import (
 	"github.com/docker/go-metrics"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/capability"
-	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/controller/runtemplate/templatetypes"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
@@ -86,35 +85,10 @@ func recordShimCapabilityDecision(decision string, resolved capability.Resolved)
 // is created, so one entry serves every sandbox started from that build.
 var componentCapabilityCache = capability.NewCache()
 
-// sandboxShimSelectedPath returns the absolute path the sandbox's shim was started
-// from, or "" when the sandbox carries none.
-//
-// The precedence must mirror withRuntimePathOpt in cube_container_create.go, which
-// is what selects the shim binary. A mismatch would read another build's
-// declaration. The live toolbox path is not a source: an upgraded node points it
-// at a newer shim.
-//
-// This is the cache key's path component, so it stays the recorded string and is
-// never canonicalised against the filesystem.
+// Only an absolute path identifies a recorded artifact for capability lookup.
+// Resolving a relative name against the live toolbox could select a newer build.
 func sandboxShimSelectedPath(cb *cubeboxstore.CubeBox) string {
-	if cb == nil {
-		return ""
-	}
-	// Same order, last writer wins, as withRuntimePathOpt.
-	var selected string
-	if cb.OciRuntime != nil && cb.OciRuntime.Path != "" {
-		selected = cb.OciRuntime.Path
-	}
-	if cb.LocalRunTemplate != nil {
-		if shim, ok := cb.LocalRunTemplate.Componts[templatetypes.CubeComponentCubeShim]; ok {
-			if path := strings.TrimSpace(shim.Component.Path); path != "" {
-				selected = path
-			}
-		}
-	}
-	if path := strings.TrimSpace(cb.Annotations[constants.AnnotationCubeletInternalRuntimePath]); path != "" {
-		selected = path
-	}
+	selected := sandboxShimRuntimePath(cb)
 	if !strings.HasPrefix(selected, "/") {
 		return ""
 	}
