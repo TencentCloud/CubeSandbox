@@ -43,6 +43,12 @@ var getDB = templatecenter.GetDB
 
 var builderInstanceID = newBuilderInstanceID()
 
+// BuilderInstanceID returns the stable per-process builder identifier reported
+// on active build jobs so the reconciler can distinguish live vs. restarted owners.
+func BuilderInstanceID() string {
+	return builderInstanceID
+}
+
 func newBuilderInstanceID() string {
 	host, _ := os.Hostname()
 	host = strings.TrimSpace(host)
@@ -50,11 +56,23 @@ func newBuilderInstanceID() string {
 	if host == "" {
 		return "tc-" + suffix
 	}
-	id := host + "-" + suffix
-	if len(id) > 64 {
-		id = id[len(id)-64:]
+	// Truncate host prefix cleanly so the total fits within varchar(64)
+	// without splitting multi-byte UTF-8 runes.
+	maxHost := 64 - 1 - len(suffix)
+	if len(host) > maxHost {
+		var b strings.Builder
+		for _, r := range host {
+			if b.Len()+len(string(r)) > maxHost {
+				break
+			}
+			b.WriteRune(r)
+		}
+		host = b.String()
 	}
-	return id
+	if host == "" {
+		return "tc-" + suffix
+	}
+	return host + "-" + suffix
 }
 
 // keyedMutex is a per-key mutex set with automatic cleanup of idle entries.
@@ -112,6 +130,7 @@ func (k *keyedMutex) Lock(key string) func() {
 //     when it resumes the job for distribution)
 //   - Distribute artifact to Cubelet nodes
 func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImageReq, downloadBaseURL string, envdSHA string, envdData []byte) (err error) {
+	// Guard db.Config != nil so unit tests that stub getDB with &gorm.DB{} do not panic.
 	if db := getDB(); db != nil && db.Config != nil {
 		var acquired bool
 		lockErr := lock.WithJobLock(ctx, db, jobID, func() error {
@@ -147,19 +166,15 @@ func runBuild(ctx context.Context, jobID string, req *types.CreateTemplateFromIm
 	})
 	ctx = log.WithLogger(ctx, logger)
 
-	reporter := NewReporter()
+	reporter := NewReporter().WithBuilderID(activeBuilderID)
 	defer reporter.Close()
 
 	reportPhase := func(phase string, progress int) {
-		payload := map[string]any{
+		if err := reporter.Report(ctx, jobID, map[string]any{
 			"status":   templatecenter.JobStatusRunning,
 			"phase":    phase,
 			"progress": progress,
-		}
-		if activeBuilderID != "" {
-			payload["builder_id"] = activeBuilderID
-		}
-		if err := reporter.Report(ctx, jobID, payload); err != nil {
+		}); err != nil {
 			logger.Warnf("report %s phase fail: %v", phase, err)
 		}
 	}

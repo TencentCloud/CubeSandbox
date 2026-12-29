@@ -127,6 +127,7 @@ func (a *App) Run() {
 		if deleter != nil {
 			reconciler.SetDeleter(deleter)
 		}
+		reconciler.SetBuilderID(build.BuilderInstanceID())
 		recov.GoWithRecover(func() {
 			reconciler.Run(ctx)
 		})

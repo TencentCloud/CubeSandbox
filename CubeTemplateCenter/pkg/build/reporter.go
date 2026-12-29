@@ -44,7 +44,19 @@ var (
 type Reporter struct {
 	masterURL  string
 	token      string
+	builderID  string
 	httpClient *http.Client
+}
+
+// WithBuilderID returns a shallow copy of r that attaches builder_id to every
+// reported payload when id is non-empty.
+func (r *Reporter) WithBuilderID(id string) *Reporter {
+	if id == "" {
+		return r
+	}
+	cp := *r
+	cp.builderID = id
+	return &cp
 }
 
 // NewReporter creates a new status reporter. The CubeMaster base URL comes from
@@ -72,19 +84,28 @@ func NewReporter() *Reporter {
 // dropping one leaves the job stuck in RUNNING until the reconciler
 // (pkg/reconcile) times it out.
 func (r *Reporter) Report(ctx context.Context, jobID string, fields map[string]any) error {
+	payload := fields
+	if r.builderID != "" {
+		payload = make(map[string]any, len(fields)+1)
+		for k, v := range fields {
+			payload[k] = v
+		}
+		payload["builder_id"] = r.builderID
+	}
+
 	attempts := reportMaxAttempts
-	terminal := isTerminalReport(fields)
+	terminal := isTerminalReport(payload)
 	if terminal {
 		attempts = terminalReportMaxAttempts
 	}
 
-	body, err := json.Marshal(fields)
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("marshal status: %w", err)
 	}
 	url := fmt.Sprintf("%s/internal/template/jobs/%s/status", r.masterURL, jobID)
 
-	log.G(ctx).Infof("report status to master: job_id=%s url=%s fields=%+v", jobID, url, fields)
+	log.G(ctx).Infof("report status to master: job_id=%s url=%s fields=%+v", jobID, url, payload)
 
 	backoff := reportBaseBackoff
 	var lastErr error

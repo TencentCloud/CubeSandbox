@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/lock"
 	gormmysql "gorm.io/driver/mysql"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -194,9 +195,10 @@ func TestDeferredArtifactPlacementCountFilter(t *testing.T) {
 // ---- failOrphanedJobs ----
 
 type fakeOrphanDB struct {
-	hasBuilderID bool
-	rows         []orphanedJob
-	updates      []fakeOrphanUpdate
+	hasBuilderID     bool
+	hasColQueryCount int
+	rows             []orphanedJob
+	updates          []fakeOrphanUpdate
 }
 
 type fakeOrphanUpdate struct {
@@ -212,6 +214,7 @@ func (f *fakeOrphanDB) Begin() (driver.Tx, error)                    { return ni
 
 func (f *fakeOrphanDB) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
 	if strings.Contains(strings.ToLower(query), "information_schema.columns") {
+		f.hasColQueryCount++
 		var count int64
 		if f.hasBuilderID {
 			count = 1
@@ -281,48 +284,59 @@ func TestFailOrphanedJobs(t *testing.T) {
 		}
 	})
 
-	t.Run("fails only unlocked jobs and preserves locked or probe-error jobs", func(t *testing.T) {
+	t.Run("fails only unlocked foreign jobs and caches HasColumn", func(t *testing.T) {
 		fake := &fakeOrphanDB{
 			hasBuilderID: true,
 			rows: []orphanedJob{
 				{JobID: "job-dead", TemplateID: "tpl-1", Status: "RUNNING", Phase: "PULLING", BuilderID: "tc-old-1", UpdatedAt: now},
+				{JobID: "job-self", TemplateID: "tpl-self", Status: "RUNNING", Phase: "BUILDING_EXT4", BuilderID: "tc-self-1", UpdatedAt: now},
 				{JobID: "job-alive", TemplateID: "tpl-2", Status: "RUNNING", Phase: "PULLING", BuilderID: "tc-live-1", UpdatedAt: now},
-				{JobID: "job-probe-err", TemplateID: "tpl-3", Status: "RUNNING", Phase: "BUILDING_EXT4", BuilderID: "tc-live-2", UpdatedAt: now},
+				{JobID: "job-lock-err", TemplateID: "tpl-3", Status: "RUNNING", Phase: "BUILDING_EXT4", BuilderID: "tc-live-2", UpdatedAt: now},
 			},
 		}
-		origProbe := probeJobLockFn
-		t.Cleanup(func() { probeJobLockFn = origProbe })
-		probeJobLockFn = func(_ context.Context, _ *gorm.DB, jobID string) (bool, error) {
+		origLock := withJobLockFn
+		t.Cleanup(func() { withJobLockFn = origLock })
+		withJobLockFn = func(_ context.Context, _ *gorm.DB, jobID string, fn func() error) error {
 			switch jobID {
 			case "job-dead":
-				return false, nil
+				return fn()
 			case "job-alive":
-				return true, nil
+				return lock.ErrJobLockHeld
 			default:
-				return false, errors.New("transient db error")
+				return errors.New("transient db error")
 			}
 		}
 
 		r := &Reconciler{db: openFakeOrphanDB(t, fake)}
+		r.SetBuilderID("tc-self-1")
 		if err := r.failOrphanedJobs(context.Background()); err != nil {
 			t.Fatalf("failOrphanedJobs: %v", err)
 		}
 		if len(fake.updates) != 1 {
 			t.Fatalf("expected exactly 1 update (job-dead only), got %d", len(fake.updates))
 		}
-		var sawJobID, sawRestartMsg bool
+		var sawJobID, sawMsg bool
 		for _, a := range fake.updates[0].args {
 			if s, ok := a.Value.(string); ok {
 				if s == "job-dead" {
 					sawJobID = true
 				}
-				if strings.Contains(s, "exited or restarted") && strings.Contains(s, "tc-old-1") && strings.Contains(s, "PULLING") {
-					sawRestartMsg = true
+				if strings.Contains(s, "no longer holds the job lock") && strings.Contains(s, "tc-old-1") && strings.Contains(s, "PULLING") {
+					sawMsg = true
 				}
 			}
 		}
-		if !sawJobID || !sawRestartMsg {
+		if !sawJobID || !sawMsg {
 			t.Fatalf("unexpected update args: %+v", fake.updates[0].args)
+		}
+
+		// Second sweep must reuse the cached HasColumn result.
+		fake.rows = nil
+		if err := r.failOrphanedJobs(context.Background()); err != nil {
+			t.Fatalf("second failOrphanedJobs: %v", err)
+		}
+		if fake.hasColQueryCount != 1 {
+			t.Fatalf("expected 1 HasColumn query across 2 sweeps, got %d", fake.hasColQueryCount)
 		}
 	})
 

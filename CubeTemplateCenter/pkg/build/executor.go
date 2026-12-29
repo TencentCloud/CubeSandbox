@@ -18,6 +18,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/telemetry"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
+	"github.com/tencentcloud/CubeSandbox/CubeTemplateCenter/pkg/lock"
 	"gorm.io/gorm"
 )
 
@@ -250,6 +251,11 @@ func (e *Executor) SubmitContext(ctx context.Context, jobID string, req *types.C
 		err := e.build(jobCtx, jobID, req, downloadBaseURL, envdSHA, envdData)
 		buildDurationSeconds.Observe(time.Since(start).Seconds())
 		if err != nil {
+			if errors.Is(err, lock.ErrJobLockHeld) {
+				buildTotal.WithLabelValues("rejected_duplicate").Inc()
+				log.G(jobCtx).Infof("build template skipped (already held by another replica): job_id=%s", jobID)
+				return
+			}
 			buildTotal.WithLabelValues("failure").Inc()
 			log.G(jobCtx).Errorf("build template fail: job_id=%s err=%v", jobID, err)
 			return

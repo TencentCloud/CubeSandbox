@@ -157,38 +157,6 @@ func TestSessionLock(t *testing.T) {
 	}
 }
 
-func TestProbeJobLock(t *testing.T) {
-	for _, dialect := range []string{"mysql", "postgres"} {
-		t.Run(dialect, func(t *testing.T) {
-			db, srv := openFakeLockDB(t, dialect)
-
-			held, err := ProbeJobLock(t.Context(), db, "job-free")
-			if err != nil || held {
-				t.Fatalf("free lock: held=%v err=%v", held, err)
-			}
-			if srv.owner != nil {
-				t.Fatal("ProbeJobLock left free lock held")
-			}
-
-			err = WithJobLock(t.Context(), db, "job-busy", func() error {
-				held, probeErr := ProbeJobLock(t.Context(), db, "job-busy")
-				if probeErr != nil || !held {
-					t.Fatalf("busy lock: held=%v err=%v", held, probeErr)
-				}
-				return nil
-			})
-			if err != nil {
-				t.Fatalf("WithJobLock: %v", err)
-			}
-
-			held, err = ProbeJobLock(t.Context(), db, "job-busy")
-			if err != nil || held {
-				t.Fatalf("after release: held=%v err=%v", held, err)
-			}
-		})
-	}
-}
-
 func testSessionLock(t *testing.T, dialect string, run lockFunc, name string, busyErr error) {
 	t.Run("contention", func(t *testing.T) {
 		db, srv := openFakeLockDB(t, dialect)

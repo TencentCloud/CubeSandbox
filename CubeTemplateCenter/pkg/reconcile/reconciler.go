@@ -22,8 +22,10 @@ package reconcile
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
@@ -96,6 +98,12 @@ type Reconciler struct {
 	// deleter removes artifact data for CLEANUP_PENDING rows. May be nil, in
 	// which case the backstop sweep is skipped (immediate deletes still work).
 	deleter ArtifactDeleter
+	// selfBuilderID identifies the current TC process so failOrphanedJobs
+	// never falsely fails this live process's own jobs after a DB failover.
+	selfBuilderID string
+	// hasBuilderIDCol caches Migrator().HasColumn(..., "builder_id") == true
+	// so steady-state sweeps do not query information_schema every tick.
+	hasBuilderIDCol atomic.Bool
 }
 
 // New builds a Reconciler over db. Cadence and staleness thresholds can be
@@ -123,6 +131,12 @@ func New(db *gorm.DB) *Reconciler {
 // backstop sweep. Called once at startup; optional (nil disables the sweep).
 func (r *Reconciler) SetDeleter(d ArtifactDeleter) {
 	r.deleter = d
+}
+
+// SetBuilderID records this process's builder instance ID so the orphan sweep
+// never misclassifies the current live process's own jobs.
+func (r *Reconciler) SetBuilderID(id string) {
+	r.selfBuilderID = id
 }
 
 // Disabled reports whether the operator turned the sweep off.
@@ -177,7 +191,11 @@ func (r *Reconciler) SweepOnce(ctx context.Context) error {
 }
 
 var (
-	probeJobLockFn = lock.ProbeJobLock
+	withJobLockFn = lock.WithJobLock
+	// orphanJobUpdateTimeout bounds the per-job lock + CAS update inside
+	// SweepOnce so a tiny DB connection pool cannot deadlock waiting for a
+	// third connection while holding the reconcile and job locks.
+	orphanJobUpdateTimeout = 10 * time.Second
 	// tcOwnedBuildPhases are the RUNNING phases executed by CubeTemplateCenter
 	// while holding the per-job liveness lock. Post-BUILT phases (DISTRIBUTING,
 	// CREATING_TEMPLATE) are owned by CubeMaster after TC exits and MUST NOT be
@@ -206,8 +224,11 @@ func (r *Reconciler) failOrphanedJobs(ctx context.Context) error {
 	if r.db == nil {
 		return nil
 	}
-	if !r.db.WithContext(ctx).Migrator().HasColumn(&models.TemplateImageJob{}, "builder_id") {
-		return nil
+	if !r.hasBuilderIDCol.Load() {
+		if !r.db.WithContext(ctx).Migrator().HasColumn(&models.TemplateImageJob{}, "builder_id") {
+			return nil
+		}
+		r.hasBuilderIDCol.Store(true)
 	}
 
 	var jobs []orphanedJob
@@ -227,40 +248,56 @@ func (r *Reconciler) failOrphanedJobs(ctx context.Context) error {
 
 	var failures int
 	for _, job := range jobs {
-		held, err := probeJobLockFn(ctx, r.db, job.JobID)
-		if err != nil {
-			log.G(ctx).Warnf("reconciler: probe job lock for %s failed (skipping): %v", job.JobID, err)
-			continue
-		}
-		if held {
+		if r.selfBuilderID != "" && job.BuilderID == r.selfBuilderID {
 			continue
 		}
 
-		msg := fmt.Sprintf(
-			"build was interrupted at phase %s: template center instance (%s) exited or restarted before finishing the job (last update %s); retry the build",
-			job.Phase, job.BuilderID, job.UpdatedAt.Format(time.RFC3339),
-		)
-		tx := r.db.WithContext(ctx).
-			Table(constants.TemplateImageJobTableName).
-			Where("job_id = ?", job.JobID).
-			Where("status = ?", templatecenter.JobStatusRunning).
-			Where("updated_at = ?", job.UpdatedAt).
-			Updates(map[string]any{
-				"status":        templatecenter.JobStatusFailed,
-				"progress":      100,
-				"error_message": msg,
-				"updated_at":    time.Now(),
-			})
-		if tx.Error != nil {
-			failures++
-			log.G(ctx).Errorf("reconciler: fail orphaned job %s: %v", job.JobID, tx.Error)
+		// Hold the per-job lock across the CAS UPDATE so a new build cannot
+		// acquire the lock between probing and marking the row FAILED.
+		jobCtx, cancel := context.WithTimeout(ctx, orphanJobUpdateTimeout)
+		var rowsAffected int64
+		var updateErr error
+		lockErr := withJobLockFn(jobCtx, r.db, job.JobID, func() error {
+			msg := fmt.Sprintf(
+				"build was interrupted at phase %s: template center instance (%s) no longer holds the job lock; the instance may have exited or restarted (last update %s); retry the build",
+				job.Phase, job.BuilderID, job.UpdatedAt.Format(time.RFC3339),
+			)
+			tx := r.db.WithContext(jobCtx).
+				Table(constants.TemplateImageJobTableName).
+				Where("job_id = ?", job.JobID).
+				Where("status = ?", templatecenter.JobStatusRunning).
+				Where("phase = ?", job.Phase).
+				Where("builder_id = ?", job.BuilderID).
+				Where("updated_at = ?", job.UpdatedAt).
+				Updates(map[string]any{
+					"status":        templatecenter.JobStatusFailed,
+					"progress":      100,
+					"error_message": msg,
+					"updated_at":    time.Now(),
+				})
+			rowsAffected = tx.RowsAffected
+			updateErr = tx.Error
+			return nil
+		})
+		cancel()
+
+		if errors.Is(lockErr, lock.ErrJobLockHeld) {
 			continue
 		}
-		if tx.RowsAffected == 0 {
+		if lockErr != nil {
+			log.G(ctx).Warnf("reconciler: acquire job lock for %s failed (skipping): %v", job.JobID, lockErr)
+			continue
+		}
+		if updateErr != nil {
+			failures++
+			log.G(ctx).Errorf("reconciler: fail orphaned job %s: %v", job.JobID, updateErr)
+			continue
+		}
+		if rowsAffected == 0 {
 			log.G(ctx).Infof("reconciler: orphaned job %s converged or updated before write, skipped", job.JobID)
 			continue
 		}
-		log.G(ctx).Warnf("reconciler: marked orphaned job %s (template %s, builder %s) FAILED after template center restart (phase=%s)",
+		log.G(ctx).Warnf("reconciler: marked orphaned job %s (template %s, builder %s) FAILED after job lock was lost (phase=%s)",
 			job.JobID, job.TemplateID, job.BuilderID, job.Phase)
 	}
 
