@@ -369,7 +369,7 @@ fn handshake(
         max_transfer,
     ) {
         if let Some(queue) = result.queue {
-            abandon(target, &queue);
+            pool.release_unregistered(target, queue);
         }
         return Err(err);
     }
@@ -377,26 +377,14 @@ fn handshake(
         return Ok(());
     };
     if result.status != 0 {
-        abandon(target, &queue);
+        pool.release_unregistered(target, queue);
         return Ok(());
     }
     queue.sqhd = sqhd;
     set_timeout(fd, 0);
     // SAFETY: `stream.into_raw_fd()` transfers unique ownership of the open socket fd.
     let owned = unsafe { OwnedFd::from_raw_fd(stream.into_raw_fd()) };
-    if let Err(err) = pool.register(owned, Arc::clone(target), queue.clone()) {
-        abandon(target, &queue);
-        return Err(err);
-    }
-    Ok(())
-}
-
-fn abandon(target: &Target, queue: &super::controller::AttachedQueue) {
-    if queue.qid == 0 {
-        target.detach_admin(&queue.controller);
-    } else {
-        queue.controller.release_io_qid(queue.qid);
-    }
+    pool.register(owned, Arc::clone(target), queue)
 }
 
 fn set_timeout(fd: RawFd, secs: i64) {

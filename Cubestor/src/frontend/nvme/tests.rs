@@ -436,6 +436,151 @@ fn max_io_size_updates_mdts_icresp_and_allows_large_transfers() {
     let _ = fs::remove_dir_all(&small_root);
 }
 
+#[test]
+fn admin_disconnect_during_concurrent_io_connects_releases_volume_lock() {
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = PathBuf::from(format!(
+        "/tmp/cubestor-nvme-admin-race-{}-{id}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    local::create(&root, "disk", 1024 * 1024, 0, 4096).unwrap();
+    let backend = LocalBackend::open(&root, false).unwrap();
+    let server = NvmeServer::start(
+        NvmeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            threads: Some(2),
+            conn_batch: 4,
+            readonly: false,
+            io_queues: 4,
+            max_io_size: None,
+        },
+        std::sync::Arc::new(backend),
+    )
+    .unwrap();
+    let addr = server.bound_addr();
+    let nqn = nqn_for_export("disk").unwrap();
+
+    let mut admin = TcpStream::connect(addr).unwrap();
+    arm(&admin);
+    let mut cntlid = connect_queue(&admin, &nqn, 0, 0xffff, 1);
+
+    for _round in 0..8 {
+        enable(&admin, 2);
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(5));
+        let mut handles = Vec::with_capacity(4);
+        for qid in 1..=4u16 {
+            let nqn_c = nqn.clone();
+            let barrier_c = std::sync::Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                let sock = TcpStream::connect(addr).unwrap();
+                arm(&sock);
+                wire::send_icreq(sock.as_raw_fd(), 0).unwrap();
+                let _ = wire::read_pdu(sock.as_raw_fd());
+                barrier_c.wait();
+                // Send Connect concurrently with Admin disconnect; either succeeds
+                // transiently or fails cleanly as the controller tears down.
+                let mut sqe = [0u8; 64];
+                sqe[0] = 0x7f;
+                sqe[1] = 0x40;
+                sqe[2..4].copy_from_slice(&(10 + qid).to_le_bytes());
+                sqe[4] = 0x01;
+                sqe[32..36].copy_from_slice(&1024u32.to_le_bytes());
+                sqe[39] = wire::SGL_IN_CAPSULE;
+                sqe[42..44].copy_from_slice(&qid.to_le_bytes());
+                sqe[44..46].copy_from_slice(&31u16.to_le_bytes());
+                sqe[46] = 1 << 2;
+                let mut data = vec![0u8; 1024];
+                data[16..18].copy_from_slice(&cntlid.to_le_bytes());
+                put_str(&mut data[256..512], &nqn_c);
+                put_str(
+                    &mut data[512..768],
+                    "nqn.2014-08.org.nvmexpress:uuid:cubestor-test",
+                );
+                let _ = wire::send_capsule_cmd(sock.as_raw_fd(), &sqe, &data);
+                let _ = wire::read_pdu(sock.as_raw_fd());
+                sock
+            }));
+        }
+
+        barrier.wait();
+        drop(admin);
+        let io_socks: Vec<TcpStream> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+        // Exclusive volume lock must be released quickly so a new Admin client can remount.
+        let mut next_admin = None;
+        for _ in 0..40 {
+            let probe = TcpStream::connect(addr).unwrap();
+            arm(&probe);
+            wire::send_icreq(probe.as_raw_fd(), 0).unwrap();
+            if matches!(wire::read_pdu(probe.as_raw_fd()), Ok(Pdu::IcResp { .. })) {
+                let reply = connect_raw(&probe, &nqn, 0, 0xffff, 1, 0);
+                if reply.status == 0 {
+                    next_admin = Some((probe, reply.dw0 as u16));
+                    break;
+                }
+            }
+            drop(probe);
+            thread::sleep(Duration::from_millis(25));
+        }
+        let (probe, next_cntlid) = next_admin
+            .expect("volume lock must be released after Admin disconnect so client can remount");
+        drop(io_socks);
+        admin = probe;
+        cntlid = next_cntlid;
+    }
+    drop(admin);
+
+    server.shutdown();
+    local::delete(&root, "disk").expect("volume lock must be released after shutdown");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn server_shutdown_releases_active_volume_lock() {
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = PathBuf::from(format!(
+        "/tmp/cubestor-nvme-shutdown-lock-{}-{id}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    local::create(&root, "disk", 1024 * 1024, 0, 4096).unwrap();
+    let backend = LocalBackend::open(&root, false).unwrap();
+    let server = NvmeServer::start(
+        NvmeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            threads: Some(2),
+            conn_batch: 4,
+            readonly: false,
+            io_queues: 2,
+            max_io_size: None,
+        },
+        std::sync::Arc::new(backend),
+    )
+    .unwrap();
+    let addr = server.bound_addr();
+    let nqn = nqn_for_export("disk").unwrap();
+
+    let admin = TcpStream::connect(addr).unwrap();
+    arm(&admin);
+    let cntlid = connect_queue(&admin, &nqn, 0, 0xffff, 1);
+    enable(&admin, 2);
+    let io = TcpStream::connect(addr).unwrap();
+    arm(&io);
+    let _ = connect_queue(&io, &nqn, 1, cntlid, 5);
+
+    // Shut down the server while client sockets are still open.
+    server.shutdown();
+    local::delete(&root, "disk")
+        .expect("volume lock must be completely released after NvmeServer::shutdown");
+    drop(io);
+    drop(admin);
+    let _ = fs::remove_dir_all(&root);
+}
+
 fn connection_closed(stream: &mut TcpStream) -> bool {
     stream
         .set_read_timeout(Some(Duration::from_millis(200)))
