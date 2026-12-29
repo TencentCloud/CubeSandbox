@@ -507,7 +507,7 @@ func TestParseLine(t *testing.T) {
 	}
 }
 
-func TestParseLineAcceptsNumericTimestamps(t *testing.T) {
+func TestParseLineOutputTimestamps(t *testing.T) {
 	execution := &Execution{}
 	var stdout, stderr []OutputMessage
 	opts := RunCodeOptions{
@@ -517,10 +517,17 @@ func TestParseLineAcceptsNumericTimestamps(t *testing.T) {
 	parseLine(execution, []byte(`{"type":"stdout","text":"hello\n","timestamp":123}`), opts)
 	parseLine(execution, []byte(`{"type":"stderr","text":"warn\n","timestamp":1735123456789123456}`), opts)
 	parseLine(execution, []byte(`{"type":"stdout","text":"control","timestamp":"t1"}`), opts)
+	parseLine(execution, []byte(`{"type":"stdout","text":"null timestamp","timestamp":null}`), opts)
+	parseLine(execution, []byte(`{"type":"stdout","text":"missing timestamp"}`), opts)
 
-	require.Equal(t, []string{"hello\n", "control"}, execution.Logs.Stdout)
+	require.Equal(t, []string{"hello\n", "control", "null timestamp", "missing timestamp"}, execution.Logs.Stdout)
 	require.Equal(t, []string{"warn\n"}, execution.Logs.Stderr)
-	require.Equal(t, []OutputMessage{{Text: "hello\n", Timestamp: "123"}, {Text: "control", Timestamp: "t1"}}, stdout)
+	require.Equal(t, []OutputMessage{
+		{Text: "hello\n", Timestamp: "123"},
+		{Text: "control", Timestamp: "t1"},
+		{Text: "null timestamp", Timestamp: ""},
+		{Text: "missing timestamp", Timestamp: ""},
+	}, stdout)
 	require.Equal(t, []OutputMessage{{Text: "warn\n", Timestamp: "1735123456789123456", IsStderr: true}}, stderr)
 }
 
