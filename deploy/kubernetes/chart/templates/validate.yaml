@@ -378,6 +378,9 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- if and .Values.cubeNode.enabled (not .Values.images.cubeAgent.repository) }}
 {{- fail "cubeNode.enabled=true requires images.cubeAgent.repository (installer stages cube-agent.ext4)" }}
 {{- end }}
+{{- if and .Values.controlPlane.enabled .Values.controlPlane.master.enabled }}
+{{- $_ := include "cube.masterDefaultRestartPolicy" . -}}
+{{- end }}
 {{- if .Values.cubeNode.enabled }}
 {{- $devShm := .Values.hostPaths.devShm | default "" }}
 {{- if or (not (regexMatch "^/[A-Za-z0-9._/-]+$" $devShm)) (eq $devShm "/") }}

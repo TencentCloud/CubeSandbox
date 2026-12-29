@@ -496,6 +496,25 @@ http {
 {{- end -}}
 
 {{/*
+Cluster default restart policy rendered into CubeMaster's cubelet_conf.
+Empty or unset falls back to OnFailure, matching CubeMaster's default.
+*/}}
+{{- define "cube.masterDefaultRestartPolicy" -}}
+{{- $raw := dig "defaultRestartPolicy" "" (default dict ((.Values.controlPlane).master)) -}}
+{{- $policy := "" -}}
+{{- if not (kindIs "invalid" $raw) -}}
+{{- $policy = trim (toString $raw) -}}
+{{- end -}}
+{{- if eq $policy "" -}}
+{{- $policy = "OnFailure" -}}
+{{- end -}}
+{{- if not (has $policy (list "OnFailure" "Never" "Always")) -}}
+{{- fail (printf "controlPlane.master.defaultRestartPolicy must be OnFailure, Never, or Always (got %q)" $policy) -}}
+{{- end -}}
+{{- $policy -}}
+{{- end -}}
+
+{{/*
 Rendered CubeMaster conf. The master Deployment checksums it so config edits roll Pods.
 */}}
 {{- define "cube.masterConf" -}}
