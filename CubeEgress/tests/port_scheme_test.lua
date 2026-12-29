@@ -111,11 +111,17 @@ assert_false(ok, "bare-IP vs /32 scheme conflict unexpectedly valid")
 assert_true(string.find(err, "conflicts", 1, true) ~= nil)
 
 -- Same tuple under both spellings is a no-op duplicate, not a conflict.
-ok, err = validate({
-    rule("ip-bare", {host = "1.2.3.4", port = 8443, scheme = "https"}),
-    rule("ip-cidr32", {host = "1.2.3.4/32", port = 8443, scheme = "https"}),
-})
+local cidr32_policy = {
+    policy_id = "sandbox-1",
+    rules = {
+        rule("ip-bare", {host = "1.2.3.4", port = 8443, scheme = "https"}),
+        rule("ip-cidr32", {host = "1.2.3.4/32", port = 8443, scheme = "https"}),
+    },
+}
+ok, err = policy.validate_policy(cidr32_policy)
 assert_true(ok, err)
+assert_true(cidr32_policy.rules[2].match.host == "1.2.3.4",
+    "validate_policy should store /32 hosts as the bare IPv4 identity")
 
 -- Subnet CIDRs are rejected as L7 hosts (mirrors Go classifyL7Target).
 ok, err = validate({rule("subnet", {host = "1.2.3.0/24", port = 8443, scheme = "https"})})

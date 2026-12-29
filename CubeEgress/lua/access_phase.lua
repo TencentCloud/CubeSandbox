@@ -110,9 +110,20 @@ local function suffix_match(s, suffix)
     return string.sub(s, sl - fl + 1) == suffix
 end
 
+-- Request Host/SNI are stripped in build_ctx(); stored rules are canonicalized
+-- on put(). Matching only lowercases and treats "1.2.3.4/32" as "1.2.3.4" so a
+-- leftover /32 spelling still names the same L7 identity as the request IP.
+local function canonical_l7_identity(s)
+    s = lower(s)
+    if not s or s == "" then return s end
+    local ip = string.match(s, "^(%d+%.%d+%.%d+%.%d+)/32$")
+    if ip then return ip end
+    return s
+end
+
 local function domain_match(pattern, value)
-    pattern = strip_trailing_dot(lower(pattern))
-    value = strip_trailing_dot(lower(value))
+    pattern = canonical_l7_identity(pattern)
+    value = canonical_l7_identity(value)
     if not pattern or not value or value == "" then return false end
     -- Standalone "*" matches any non-empty identity, including IP literals.
     -- This is not the leading "*." wildcard, which still excludes the apex.
@@ -266,7 +277,7 @@ local function inject_gates(ctx)
         if not ctx.sni or not ctx.host then
             return false, "g4_missing_sni_or_host", true
         end
-        if strip_trailing_dot(string.lower(ctx.sni)) ~= strip_trailing_dot(string.lower(ctx.host)) then
+        if string.lower(ctx.sni) ~= string.lower(ctx.host) then
             return false, "g4_host_sni_mismatch", true
         end
     else  -- ctx.scheme == "http"

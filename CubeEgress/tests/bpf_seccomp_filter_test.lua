@@ -13,6 +13,7 @@ local AUDIT_ARCH_AARCH64 = 0xC00000B7
 local BPF_MAP_LOOKUP_ELEM = 1
 local BPF_MAP_UPDATE_ELEM = 2
 local BPF_OBJ_GET = 7
+local BPF_OBJ_GET_INFO_BY_FD = 15
 
 local function bpf_syscall_nr()
     local ffi = require "ffi"
@@ -80,11 +81,12 @@ local arch = audit_arch()
 local master = bpf_session._build_bpf_filter(true)
 local worker = bpf_session._build_bpf_filter(false)
 assert(master ~= nil and worker ~= nil)
-assert(#master == 12, "master filter length=" .. tostring(#master) .. ", want 12")
+assert(#master == 13, "master filter length=" .. tostring(#master) .. ", want 13")
 assert(#worker == 11, "worker filter length=" .. tostring(#worker) .. ", want 11")
 
 assert(eval_filter(master, nr_bpf, arch, BPF_MAP_LOOKUP_ELEM) == SECCOMP_RET_ALLOW)
 assert(eval_filter(master, nr_bpf, arch, BPF_OBJ_GET) == SECCOMP_RET_ALLOW)
+assert(eval_filter(master, nr_bpf, arch, BPF_OBJ_GET_INFO_BY_FD) == SECCOMP_RET_ALLOW)
 assert(eval_filter(master, nr_bpf, arch, BPF_MAP_UPDATE_ELEM) == SECCOMP_RET_ERRNO_EPERM)
 assert(eval_filter(master, nr_bpf, arch, BPF_MAP_LOOKUP_ELEM + 4294967296) == SECCOMP_RET_ERRNO_EPERM)
 assert(eval_filter(master, 1, arch, 0) == SECCOMP_RET_ALLOW)
@@ -92,6 +94,7 @@ assert(eval_filter(master, nr_bpf, arch + 1, BPF_MAP_LOOKUP_ELEM) == SECCOMP_RET
 
 assert(eval_filter(worker, nr_bpf, arch, BPF_MAP_LOOKUP_ELEM) == SECCOMP_RET_ALLOW)
 assert(eval_filter(worker, nr_bpf, arch, BPF_OBJ_GET) == SECCOMP_RET_ERRNO_EPERM)
+assert(eval_filter(worker, nr_bpf, arch, BPF_OBJ_GET_INFO_BY_FD) == SECCOMP_RET_ERRNO_EPERM)
 assert(eval_filter(worker, nr_bpf, arch, BPF_MAP_UPDATE_ELEM) == SECCOMP_RET_ERRNO_EPERM)
 assert(eval_filter(worker, nr_bpf, arch, BPF_MAP_LOOKUP_ELEM + 4294967296) == SECCOMP_RET_ERRNO_EPERM)
 assert(eval_filter(worker, 1, arch, 0) == SECCOMP_RET_ALLOW)

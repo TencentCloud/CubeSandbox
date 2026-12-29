@@ -27,7 +27,7 @@ fatal() { log "FATAL: $*"; exit 1; }
 
 wait_for_ingress_sessions() {
     local pin="${CUBE_EGRESS_INGRESS_PIN:-/sys/fs/bpf/ingress_sessions}"
-    local timeout_s="${CUBE_EGRESS_INGRESS_WAIT_SECONDS:-60}"
+    local timeout_s="${CUBE_EGRESS_INGRESS_WAIT_SECONDS:-10}"
     local waited_ms=0
     local timeout_ms
 
@@ -40,7 +40,8 @@ wait_for_ingress_sessions() {
 
     while [[ ! -e "${pin}" ]]; do
         if (( waited_ms >= timeout_ms )); then
-            fatal "ingress_sessions pin missing after ${timeout_s}s: ${pin}"
+            log "ERROR: ingress_sessions pin missing after ${timeout_s}s: ${pin}; named L7 continues, L3 fallback closed"
+            return 0
         fi
         if (( waited_ms == 0 )); then
             log "waiting for ingress_sessions pin: ${pin}"
@@ -207,8 +208,8 @@ check Dockerfile USER directive and \`docker run --user\` flag"
 fi
 
 # Diagnostic: capability set we actually ended up with. Surfaces missing
-# CAP_CHOWN / CAP_SETUID / CAP_SETGID early instead of failing inside
-# nginx master with a confusing "Operation not permitted".
+# CAP_CHOWN early instead of failing later with a confusing
+# "Operation not permitted" from audit-dir chown or nginx temp dirs.
 if command -v capsh >/dev/null 2>&1; then
     log "caps: $(capsh --print | sed -n 's/^Current: //p')"
 elif [[ -r /proc/self/status ]]; then
@@ -283,17 +284,18 @@ if (( (owner_bits & 3) != 3 )); then
     fatal "audit dir mode ${audit_mode} lacks owner rwx bits: ${AUDIT_DIR}"
 fi
 
+# Cubelet and CubeEgress start independently, so the ingress_sessions pin
+# may appear after this container. Wait briefly before nginx -t / start.
+# A missing pin after the timeout is not fatal: named L7 still serves and
+# L3 fallback stays closed until worker 0 sees the pin and reloads.
+wait_for_ingress_sessions
+
 # -------- 5. Render listener IP / admin port and validate nginx config --------
 configure_listen_ip
 configure_admin_port
 configure_metrics_listener
 log "Running nginx -t"
 "${NGINX_BIN}" -t
-
-# Cubelet and CubeEgress start independently in Kubernetes, so the
-# ingress_sessions pin may appear after this container. Wait before
-# nginx opens the map; a missing pin after the timeout is fatal.
-wait_for_ingress_sessions
 
 # -------- 5b. Version marker for inventory (optional) --------
 # Write TOOLBOX/cube-egress/version.json when toolbox is mounted and writable.

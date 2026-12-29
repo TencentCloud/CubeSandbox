@@ -1,9 +1,11 @@
 -- CubeSandbox cube-egress — read CubeVS ingress sessions for L3 fallback.
 --
 -- Master opens the pinned ingress_sessions map read-only in init_by_lua,
--- then installs a seccomp filter that allows only BPF_MAP_LOOKUP_ELEM and
--- BPF_OBJ_GET. Workers inherit that filter, keep the fd, and tighten bpf()
--- to lookup only. Pins stay root:root 0600.
+-- then installs a seccomp filter that allows BPF_MAP_LOOKUP_ELEM,
+-- BPF_OBJ_GET, and BPF_OBJ_GET_INFO_BY_FD. Worker 0 keeps that filter so
+-- it can notice a replaced export pin and reload nginx. Other workers
+-- inherit the map fd and tighten bpf() to lookup only. Pins stay
+-- root:root 0600.
 
 local ffi = require "ffi"
 local bit = require "bit"
@@ -12,13 +14,14 @@ local _M = {}
 
 local BPF_MAP_LOOKUP_ELEM = 1
 local BPF_OBJ_GET = 7
+local BPF_OBJ_GET_INFO_BY_FD = 15
 local BPF_F_RDONLY = 8
 local IPPROTO_TCP = 6
 local L3_FALLBACK_ALLOW = 1
 local pin_dir = "/sys/fs/bpf"
--- Cubelet may still be pinning maps when CubeEgress starts. Wait up to
--- 60s for OBJ_GET to succeed, then fail closed.
-local OPEN_ATTEMPTS = 300
+-- start.sh already waits a short window for the pin. open() only retries
+-- briefly, then degrades: named L7 keeps serving and fallback stays closed.
+local OPEN_ATTEMPTS = 5
 local OPEN_RETRY_MS = 200
 
 ffi.cdef[[
@@ -28,6 +31,7 @@ struct timespec {
     long tv_nsec;
 };
 int nanosleep(const struct timespec *req, struct timespec *rem);
+int close(int fd);
 struct sock_filter {
     uint16_t code;
     uint8_t jt;
@@ -41,6 +45,7 @@ struct sock_fprog {
 ]]
 
 local ingress_fd = -1
+local ingress_map_id = nil
 local open_attempts = OPEN_ATTEMPTS
 local open_retry_ms = OPEN_RETRY_MS
 
@@ -83,6 +88,33 @@ local function obj_get(path)
         return -1
     end
     return fd
+end
+
+local function close_fd(fd)
+    if fd and fd >= 0 then
+        ffi.C.close(fd)
+    end
+end
+
+-- bpf_map_info.id sits at offset 4. Used to tell a replaced export pin
+-- from the map this process already opened.
+local function map_id(fd)
+    if not fd or fd < 0 then
+        return nil
+    end
+    local info = ffi.new("uint8_t[64]")
+    ffi.fill(info, 64)
+    local attr = ffi.new("uint8_t[16]")
+    ffi.fill(attr, 16)
+    local u32 = ffi.cast("uint32_t *", attr)
+    local u64 = ffi.cast("uint64_t *", attr)
+    u32[0] = fd
+    u32[1] = 64
+    u64[1] = tonumber(ffi.cast("intptr_t", info))
+    if bpf(BPF_OBJ_GET_INFO_BY_FD, attr, 16) ~= 0 then
+        return nil
+    end
+    return ffi.cast("uint32_t *", info)[1]
 end
 
 local function map_lookup(fd, key, key_len, value, value_len)
@@ -155,24 +187,29 @@ local function sleep_ms(ms)
     ffi.C.nanosleep(ts, nil)
 end
 
--- Open the pinned ingress_sessions map. Cubelet may still be pinning maps
--- when CubeEgress starts, so wait for the pin. A remaining failure is fatal:
--- L3 fallback cannot run without this fd, and serving with fallback closed
--- would deny shared-IP traffic that L3 policy allows.
+-- Open the pinned ingress_sessions map. A missing pin is not fatal:
+-- named L7 rules do not need this map. Fallback stays closed until the
+-- pin appears and worker 0 reloads nginx.
+--
+-- Always re-OBJ_GET: nginx reload and a replaced export pin must pick up
+-- the live map instead of keeping a stale fd from a previous open().
 function _M.open()
-    if ingress_fd >= 0 then
-        return true
-    end
     local path = pin_dir .. "/ingress_sessions"
     for attempt = 1, open_attempts do
-        ingress_fd = obj_get(path)
-        if ingress_fd >= 0 then
+        local fd = obj_get(path)
+        if fd >= 0 then
+            if ingress_fd >= 0 and ingress_fd ~= fd then
+                close_fd(ingress_fd)
+            end
+            ingress_fd = fd
+            ingress_map_id = map_id(fd)
             if ngx and ngx.log then
-                ngx.log(ngx.INFO, "[bpf_session] opened ingress_sessions fd=", ingress_fd)
+                ngx.log(ngx.INFO, "[bpf_session] opened ingress_sessions fd=", ingress_fd,
+                        " id=", tostring(ingress_map_id))
             end
             return true
         end
-        if ngx and ngx.log and (attempt == 1 or attempt == open_attempts or attempt % 25 == 0) then
+        if ngx and ngx.log and (attempt == 1 or attempt == open_attempts) then
             ngx.log(ngx.WARN, "[bpf_session] open ingress_sessions failed attempt=",
                     attempt, "/", open_attempts)
         end
@@ -180,7 +217,33 @@ function _M.open()
             sleep_ms(open_retry_ms)
         end
     end
-    error("[bpf_session] ingress_sessions unavailable after " .. tostring(open_attempts) .. " attempts")
+    if ngx and ngx.log then
+        ngx.log(ngx.ERR, "[bpf_session] ingress_sessions unavailable; named L7 continues, L3 fallback closed")
+    end
+    return false
+end
+
+-- True when worker 0 should reload nginx: the export pin appeared after a
+-- degraded start, or it now names a different map than the fd this process
+-- is looking up. A still-missing pin is not a reload trigger.
+function _M.needs_reload()
+    local fd = obj_get(pin_dir .. "/ingress_sessions")
+    if fd < 0 then
+        return false
+    end
+    local id = map_id(fd)
+    close_fd(fd)
+    if ingress_fd < 0 then
+        return true
+    end
+    if id == nil or ingress_map_id == nil then
+        return false
+    end
+    return id ~= ingress_map_id
+end
+
+function _M.pin_replaced()
+    return _M.needs_reload()
 end
 
 function _M.ready()
@@ -190,11 +253,16 @@ end
 -- Test hook: inject an already-opened fd.
 function _M._set_fds(ingress)
     ingress_fd = ingress or -1
+    ingress_map_id = map_id(ingress_fd)
 end
 
 -- Test hook: drop the cached fd so open() can run again.
 function _M._reset()
+    if ingress_fd >= 0 then
+        close_fd(ingress_fd)
+    end
     ingress_fd = -1
+    ingress_map_id = nil
 end
 
 -- Test hook: point open() at a different pin directory.
@@ -259,8 +327,9 @@ local function bpf_jump(code, k, jt, jf)
     return { code = code, jt = jt, jf = jf, k = k }
 end
 
--- allow_obj_get: master keeps LOOKUP and OBJ_GET so reload can reopen the pin.
--- workers allow LOOKUP only.
+-- allow_obj_get: master and worker 0 keep LOOKUP, OBJ_GET, and
+-- OBJ_GET_INFO_BY_FD so reload can reopen the pin and detect a replaced
+-- map. Other workers allow LOOKUP only.
 local function build_bpf_filter(allow_obj_get)
     local nr_bpf = bpf_syscall_nr()
     local arch = audit_arch()
@@ -271,18 +340,19 @@ local function build_bpf_filter(allow_obj_get)
     local insn
     if allow_obj_get then
         -- 0 arch; 1 jeq; 2 kill; 3 nr; 4 jeq bpf; 5 ld hi; 6 jeq 0;
-        -- 7 ld lo; 8 jeq 1; 9 jeq 7; 10 errno; 11 allow
+        -- 7 ld lo; 8 jeq 1; 9 jeq 7; 10 jeq 15; 11 errno; 12 allow
         insn = {
             bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARCH),
             bpf_jump(BPF_JMP_JEQ_K, arch, 1, 0),
             bpf_stmt(BPF_RET_K, SECCOMP_RET_KILL_PROCESS),
             bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_NR),
-            bpf_jump(BPF_JMP_JEQ_K, nr_bpf, 0, 6),
+            bpf_jump(BPF_JMP_JEQ_K, nr_bpf, 0, 7),
             bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARG0_HI),
-            bpf_jump(BPF_JMP_JEQ_K, 0, 0, 3),
+            bpf_jump(BPF_JMP_JEQ_K, 0, 0, 4),
             bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARG0_LO),
-            bpf_jump(BPF_JMP_JEQ_K, BPF_MAP_LOOKUP_ELEM, 2, 0),
-            bpf_jump(BPF_JMP_JEQ_K, BPF_OBJ_GET, 1, 0),
+            bpf_jump(BPF_JMP_JEQ_K, BPF_MAP_LOOKUP_ELEM, 3, 0),
+            bpf_jump(BPF_JMP_JEQ_K, BPF_OBJ_GET, 2, 0),
+            bpf_jump(BPF_JMP_JEQ_K, BPF_OBJ_GET_INFO_BY_FD, 1, 0),
             bpf_stmt(BPF_RET_K, SECCOMP_RET_ERRNO_EPERM),
             bpf_stmt(BPF_RET_K, SECCOMP_RET_ALLOW),
         }
@@ -354,7 +424,7 @@ local function install_bpf_filter(allow_obj_get)
     installed_prog = prog
     if ngx and ngx.log then
         if allow_obj_get then
-            ngx.log(ngx.INFO, "[bpf_session] master bpf seccomp allows lookup+obj_get")
+            ngx.log(ngx.INFO, "[bpf_session] master bpf seccomp allows lookup+obj_get+map_info")
         else
             ngx.log(ngx.INFO, "[bpf_session] worker bpf seccomp allows lookup only")
         end

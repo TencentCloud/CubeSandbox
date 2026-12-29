@@ -68,14 +68,16 @@ local policy = {
 }
 
 assert(access._domain_match("*", "10.99.1.1") == true)
-assert(access._domain_match("a.vip.com", "a.vip.com.") == true)
-assert(access._domain_match("*.vip.com", "b.vip.com.") == true)
-assert(access._domain_match("a.vip.com", "b.vip.com.") == false)
-assert(access._domain_match("*.vip.com", "vip.com.") == false)
+assert(access._domain_match("a.vip.com", "a.vip.com") == true)
+assert(access._domain_match("*.vip.com", "b.vip.com") == true)
+assert(access._domain_match("a.vip.com", "b.vip.com") == false)
+assert(access._domain_match("*.vip.com", "vip.com") == false)
+assert(access._domain_match("10.99.1.1/32", "10.99.1.1") == true)
+assert(access._domain_match("10.99.1.1", "10.99.1.1/32") == true)
 assert(access._identity_is_l7_target({
     rules = { { id = "a", match = { sni = "a.vip.com" }, action = { allow = true } } },
 }, {
-    sni = "a.vip.com.", host = "a.vip.com.", dst_ip = "10.99.1.1",
+    sni = "a.vip.com", host = "a.vip.com", dst_ip = "10.99.1.1",
 }) == true)
 assert(access._identity_is_l7_target(policy, {
     sni = "a.vip.com", host = "a.vip.com", dst_ip = "10.99.1.1",
@@ -288,6 +290,22 @@ access.decide()
 assert(exit_code == 403)
 assert(ngx.ctx.cube_decision.allow == false)
 assert(denied_reason == "no_rule_match")
+assert(ngx.ctx.cube_decision.reason ~= "l3_fallback")
+
+-- A /32 deny names the same L7 identity as the bare destination IP.
+-- Default-allow plus L3 fallback must not skip that deny.
+fallback_allowed = true
+current_policy = {
+    policy_id = "shared",
+    rules = {
+        { id = "deny-ip32", match = { host = "10.99.1.1/32" }, action = { allow = false } },
+    },
+}
+reset_request({ sni = "10.99.1.1", host = "10.99.1.1" })
+access.decide()
+assert(exit_code == 403)
+assert(ngx.ctx.cube_decision.allow == false)
+assert(denied_reason == "rule_deny")
 assert(ngx.ctx.cube_decision.reason ~= "l3_fallback")
 
 print("cube-egress l3_fallback_test.lua PASS")

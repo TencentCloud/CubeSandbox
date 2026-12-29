@@ -24,20 +24,18 @@ assert(bpf_session.l3_fallback_allowed("192.168.1.8", 54321, "10.99.1.1", 443) =
 bpf_session._reset()
 bpf_session._set_pin_dir("/tmp/cube-egress-missing-bpf-pin")
 bpf_session._set_open_retry(2, 0)
-local ok, err = pcall(bpf_session.open)
-assert(ok == false)
-assert(type(err) == "string" and string.find(err, "ingress_sessions unavailable", 1, true))
+assert(bpf_session.open() == false)
 assert(bpf_session.ready() == false)
+assert(bpf_session.needs_reload() == false)
+assert(bpf_session.l3_fallback_allowed("192.168.1.8", 54321, "10.99.1.1", 443) == false)
 
 bpf_session._reset()
 bpf_session._set_pin_dir("/sys/fs/bpf")
 bpf_session._set_open_retry(2, 0)
-ok, err = pcall(bpf_session.open)
-if ok then
+if bpf_session.open() then
     assert(bpf_session.ready() == true)
     assert(bpf_session.open() == true)
 else
-    assert(type(err) == "string" and string.find(err, "ingress_sessions unavailable", 1, true))
     assert(bpf_session.ready() == false)
 end
 
