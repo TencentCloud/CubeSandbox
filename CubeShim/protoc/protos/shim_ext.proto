@@ -128,4 +128,10 @@ message SnapshotRenewResponse {}
 
 message PauseSnapshotResumeRequest {}
 
-message PauseSnapshotResumeResponse {}
+message PauseSnapshotResumeResponse {
+	// True when this call actually resumed a VM that was kept paused by
+	// PauseToSnapshot(keep_vm=true). False when the sandbox was already
+	// running (nothing was paused, e.g. PauseToSnapshot failed before the
+	// guest was frozen): callers must not report a rollback in that case.
+	bool resumed = 1;
+}

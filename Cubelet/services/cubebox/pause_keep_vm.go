@@ -29,19 +29,24 @@ func isPauseRolledBackError(err error) bool {
 	return err != nil && strings.Contains(err.Error(), capability.ErrCodePauseRolledBack)
 }
 
-func (s *service) resumePauseSnapshotWithShim(ctx context.Context, sandboxID string) error {
+// resumePauseSnapshotWithShim asks the shim to resume the VM kept paused by
+// PauseToSnapshot(keep_vm=true). It reports whether a paused VM was actually
+// resumed: false means the sandbox was already running (nothing was frozen),
+// so callers must not report a pause rollback. The call is idempotent.
+func (s *service) resumePauseSnapshotWithShim(ctx context.Context, sandboxID string) (bool, error) {
 	client, closeFn, err := dialShimExtService(ctx, sandboxID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer closeFn()
 	// Rollback must still run if the pause work context is near/at deadline.
 	callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), snapshotResumeTimeout)
 	defer cancel()
-	if _, err := client.PauseSnapshotResume(callCtx, &shimextv1.PauseSnapshotResumeRequest{}); err != nil {
-		return fmt.Errorf("pause snapshot resume: %w", err)
+	rsp, err := client.PauseSnapshotResume(callCtx, &shimextv1.PauseSnapshotResumeRequest{})
+	if err != nil {
+		return false, fmt.Errorf("pause snapshot resume: %w", err)
 	}
-	return nil
+	return rsp.GetResumed(), nil
 }
 
 // reapPauseShimAfterRollbackFailure best-effort destroys the paused VM and

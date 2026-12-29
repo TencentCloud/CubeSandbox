@@ -2112,6 +2112,8 @@ impl ::protobuf::reflect::ProtobufValue for PauseSnapshotResumeRequest {
 #[cfg_attr(feature = "with-serde", derive(::serde::Serialize, ::serde::Deserialize))]
 #[cfg_attr(feature = "with-serde", serde(default))]
 pub struct PauseSnapshotResumeResponse {
+    // message fields
+    pub resumed: bool,
     // special fields
     #[cfg_attr(feature = "with-serde", serde(skip))]
     pub unknown_fields: ::protobuf::UnknownFields,
@@ -2129,6 +2131,21 @@ impl PauseSnapshotResumeResponse {
     pub fn new() -> PauseSnapshotResumeResponse {
         ::std::default::Default::default()
     }
+
+    // bool resumed = 1;
+
+
+    pub fn get_resumed(&self) -> bool {
+        self.resumed
+    }
+    pub fn clear_resumed(&mut self) {
+        self.resumed = false;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_resumed(&mut self, v: bool) {
+        self.resumed = v;
+    }
 }
 
 impl ::protobuf::Message for PauseSnapshotResumeResponse {
@@ -2140,6 +2157,13 @@ impl ::protobuf::Message for PauseSnapshotResumeResponse {
         while !is.eof()? {
             let (field_number, wire_type) = is.read_tag_unpack()?;
             match field_number {
+                1 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_bool()?;
+                    self.resumed = tmp;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -2152,12 +2176,18 @@ impl ::protobuf::Message for PauseSnapshotResumeResponse {
     #[allow(unused_variables)]
     fn compute_size(&self) -> u32 {
         let mut my_size = 0;
+        if self.resumed != false {
+            my_size += 2;
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
     }
 
     fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream<'_>) -> ::protobuf::ProtobufResult<()> {
+        if self.resumed != false {
+            os.write_bool(1, self.resumed)?;
+        }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -2195,7 +2225,12 @@ impl ::protobuf::Message for PauseSnapshotResumeResponse {
     fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
         static descriptor: ::protobuf::rt::LazyV2<::protobuf::reflect::MessageDescriptor> = ::protobuf::rt::LazyV2::INIT;
         descriptor.get(|| {
-            let fields = ::std::vec::Vec::new();
+            let mut fields = ::std::vec::Vec::new();
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBool>(
+                "resumed",
+                |m: &PauseSnapshotResumeResponse| { &m.resumed },
+                |m: &mut PauseSnapshotResumeResponse| { &mut m.resumed },
+            ));
             ::protobuf::reflect::MessageDescriptor::new_pb_name::<PauseSnapshotResumeResponse>(
                 "PauseSnapshotResumeResponse",
                 fields,
@@ -2212,6 +2247,7 @@ impl ::protobuf::Message for PauseSnapshotResumeResponse {
 
 impl ::protobuf::Clear for PauseSnapshotResumeResponse {
     fn clear(&mut self) {
+        self.resumed = false;
         self.unknown_fields.clear();
     }
 }
@@ -2250,8 +2286,9 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     st\x12!\n\x0bsnapshot_id\x18\x01\x20\x01(\tR\nsnapshotIdB\0:\0\"\x1a\n\
     \x16SnapshotResumeResponse:\0\";\n\x14SnapshotRenewRequest\x12!\n\x0bsna\
     pshot_id\x18\x01\x20\x01(\tR\nsnapshotIdB\0:\0\"\x19\n\x15SnapshotRenewR\
-    esponse:\0\"\x1e\n\x1aPauseSnapshotResumeRequest:\0\"\x1f\n\x1bPauseSnap\
-    shotResumeResponse:\0B\0b\x06proto3\
+    esponse:\0\"\x1e\n\x1aPauseSnapshotResumeRequest:\0\";\n\x1bPauseSnapsho\
+    tResumeResponse\x12\x1a\n\x07resumed\x18\x01\x20\x01(\x08R\x07resumedB\0\
+    :\0B\0b\x06proto3\
 ";
 
 static file_descriptor_proto_lazy: ::protobuf::rt::LazyV2<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::rt::LazyV2::INIT;

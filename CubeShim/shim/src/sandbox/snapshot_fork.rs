@@ -40,18 +40,6 @@ const FORK_SNAPSHOT_RENEW_SECS: u64 = 30;
 /// SnapshotResume: waits while Paused{awaiting_snapshot=true} or Issuing;
 ///                 Paused{awaiting_snapshot=false} -> Idle;
 ///                 Dumping{paused=true} -> Dumping{paused=false}
-/// ```text
-/// SnapshotPause:  Idle -> Paused
-/// Snapshot:       Paused -> Issuing -> Dumping
-///                 Issuing: VMM VmSnapshot is in flight (pause -> serialize ->
-///                          fork); Resume is not allowed to run concurrently.
-///                 Dumping: VmSnapshot returned Ok and the forked child is
-///                          still writing the memory image. Resume is allowed:
-///                          it marks paused=false and resumes the VM while the
-///                          child keeps dumping.
-/// dump event:     Dumping{paused=true}  -> Paused (still paused for Resume)
-///                 Dumping{paused=false} -> Idle
-/// SnapshotResume: Paused -> Idle; Dumping{paused=true} -> Dumping{paused=false}
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ForkSnapshotResumeAction {
@@ -505,11 +493,8 @@ impl SandBox {
         Ok(())
     }
 
-    /// Extend the freeze lease of an active fork snapshot transaction.
-    pub async fn fork_snapshot_renew(&self, snapshot_id: &str) -> CResult<()> {
-        renew_fork_snapshot(&self.fork_snapshot, snapshot_id).await
-    }
-
+    /// Auto-release a fork snapshot transaction abandoned by Cubelet after its
+    /// freeze lease expires, escalating to a VM destroy if resume keeps failing.
     fn arm_fork_snapshot_recovery(&self, snapshot_id: &str, ch: Arc<Mutex<CH::CubeHypervisor>>) {
         let marker = self.fork_snapshot.clone();
         let tick = self.fork_snapshot_tick.clone();
@@ -669,7 +654,9 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("being initiated"));
-        assert!(sb.fork_snapshot_renew("snap-1").await.is_ok());
+        assert!(renew_fork_snapshot(&sb.fork_snapshot, "snap-1")
+            .await
+            .is_ok());
 
         // Once the VMM returned and the child is dumping with the VM already
         // resumed, resume is an idempotent no-op and finish clears the state.

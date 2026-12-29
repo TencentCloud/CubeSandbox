@@ -598,7 +598,7 @@ func (s *service) updateWithPauseCow(
 		if !keepVM {
 			return failPause(code, msg)
 		}
-		resumeErr := s.resumePauseSnapshotWithShim(workCtx, req.SandboxID)
+		_, resumeErr := s.resumePauseSnapshotWithShim(workCtx, req.SandboxID)
 		cleanupOK := cleanupArtifacts(ctx)
 		if resumeErr == nil {
 			stepLog.Warnf("post-freeze pause failure (%s); resumed live VM for sandbox %s", msg, sb.ID)
@@ -684,10 +684,17 @@ func (s *service) updateWithPauseCow(
 		// A transport error on Task.Update is ambiguous: the shim may have
 		// paused the guest and kept it alive (keep_vm) while the reply was
 		// lost. The resume RPC is idempotent, so release the hold before
-		// deciding the pause failed.
+		// deciding the pause failed. Only a call that actually resumed a
+		// paused VM counts as a rollback; when the shim failed before freezing
+		// the guest it reports resumed=false and the VM was still running.
+		notFrozen := false
 		if keepVM && !busyReject && !rolledBack {
-			if resumeErr := s.resumePauseSnapshotWithShim(workCtx, req.SandboxID); resumeErr == nil {
-				rolledBack = true
+			if resumed, resumeErr := s.resumePauseSnapshotWithShim(workCtx, req.SandboxID); resumeErr == nil {
+				if resumed {
+					rolledBack = true
+				} else {
+					notFrozen = true
+				}
 			}
 		}
 		cleanupOK := cleanupArtifacts(ctx)
@@ -695,7 +702,7 @@ func (s *service) updateWithPauseCow(
 		// the VM. That is retryable: clear the in-flight PausingAt markers,
 		// restore the previous pause.snapshot.id stamp (so lineage/GC still
 		// name the live restore base), and leave the sandbox RUNNING.
-		if busyReject || rolledBack {
+		if busyReject || rolledBack || notFrozen {
 			applyPauseBusyRejectLocalState(sb, prevLiveSnap, snapID, cleanupOK)
 			if rolledBack {
 				if rsp.ExtInfo == nil {

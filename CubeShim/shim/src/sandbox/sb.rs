@@ -2671,13 +2671,12 @@ impl SandBox {
                             );
                             continue;
                         }
-                        let mut guard = lease.lock().await;
+                        let guard = lease.lock().await;
                         let still_expired = matches!(
                             *guard,
                             Some(deadline) if Instant::now() >= deadline
                         );
                         if still_expired {
-                            *guard = None;
                             drop(guard);
                             errf!(
                                 log,
@@ -2685,7 +2684,27 @@ impl SandBox {
                                 SNAPSHOT_RECOVERY_ATTEMPTS,
                                 error
                             );
-                            let _ = ch.lock().await.delete_vm().await;
+                            match ch.lock().await.delete_vm().await {
+                                Ok(()) => {
+                                    *lease.lock().await = None;
+                                    warnf!(
+                                        log,
+                                        "keep-vm paused VM destroyed after auto-resume failure"
+                                    );
+                                }
+                                Err(destroy_error) => {
+                                    // Keep the expired lease so Task.Delete (or
+                                    // a retry of PauseSnapshotResume) still sees
+                                    // an active keep-vm pause and retries the
+                                    // VM destroy instead of exiting the shim
+                                    // with the paused VMM still alive.
+                                    errf!(
+                                        log,
+                                        "keep-vm paused VM destroy failed ({}); keeping lease for Task.Delete retry",
+                                        destroy_error
+                                    );
+                                }
+                            }
                         }
                         return;
                     }
@@ -2696,18 +2715,21 @@ impl SandBox {
 
     /// Resume the VM kept alive by PauseToSnapshot(keep_vm=true). The sandbox
     /// returns to Normal so it can keep serving after a pause rollback.
-    /// Idempotent: a retry after a successful resume sees Normal and returns Ok.
-    pub async fn resume_pause_snapshot_keep_vm(&mut self) -> CResult<()> {
+    /// Idempotent: a retry after a successful resume sees Normal and returns
+    /// Ok(false). Returns Ok(true) only when this call resumed a paused VM, so
+    /// callers can tell a real rollback from a PauseToSnapshot that failed
+    /// before the guest was ever frozen.
+    pub async fn resume_pause_snapshot_keep_vm(&mut self) -> CResult<bool> {
         let lease_active = self.pause_keep_vm.lock().await.is_some();
         if !lease_active {
             if *self.state.lock().await == SandBoxState::Normal {
-                return Ok(());
+                return Ok(false);
             }
             return Err("no keep-vm pause snapshot is active".into());
         }
         if *self.state.lock().await == SandBoxState::Normal {
             *self.pause_keep_vm.lock().await = None;
-            return Ok(());
+            return Ok(false);
         }
         if *self.state.lock().await != SandBoxState::Paused {
             return Err("sandbox is not paused for a keep-vm pause snapshot".into());
@@ -2716,7 +2738,7 @@ impl SandBox {
         ch.lock().await.resume_vm().await?;
         *self.pause_keep_vm.lock().await = None;
         *self.state.lock().await = SandBoxState::Normal;
-        Ok(())
+        Ok(true)
     }
 
     /// Destroy the paused VM kept alive by PauseToSnapshot(keep_vm=true) when
@@ -4288,15 +4310,18 @@ mod tests {
     async fn keep_vm_pause_resume_and_destroy_are_idempotent() {
         let mut sb = new_ut_sandbox();
         // No active keep-vm pause but the sandbox is running: a retry after a
-        // successful resume must succeed instead of reporting an error.
+        // successful resume must succeed and report that nothing was resumed.
         *sb.state.lock().await = SandBoxState::Normal;
-        assert!(sb.resume_pause_snapshot_keep_vm().await.is_ok());
+        assert!(!sb.resume_pause_snapshot_keep_vm().await.unwrap());
         assert!(sb.destroy_keep_vm_paused_vm().await.is_ok());
-        // An active lease on a non-paused sandbox is still rejected.
+        // An active lease on a non-paused sandbox is cleared without resuming.
         *sb.pause_keep_vm.lock().await =
             Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
-        assert!(sb.resume_pause_snapshot_keep_vm().await.is_ok());
+        assert!(!sb.resume_pause_snapshot_keep_vm().await.unwrap());
         assert!(sb.pause_keep_vm.lock().await.is_none());
+        // A paused sandbox with no lease (VM already destroyed) is rejected.
+        *sb.state.lock().await = SandBoxState::Paused;
+        assert!(sb.resume_pause_snapshot_keep_vm().await.is_err());
     }
 
     #[tokio::test]

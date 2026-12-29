@@ -316,11 +316,11 @@ async fn do_pause_to_snapshot(
                 snapshot_type,
                 pause_cfg.keep_vm,
             )
-                .await
-                .map_err(|e| {
-                    errf!(log, "pause to snapshot failed: {}", e);
-                    e
-                })?;
+            .await
+            .map_err(|e| {
+                errf!(log, "pause to snapshot failed: {}", e);
+                e
+            })?;
 
             infof!(
                 log,

@@ -362,11 +362,14 @@ impl ShimExtService for ShimExt {
         infof!(self.log, "pause snapshot resume");
         let _lifecycle = self.lifecycle_lock.lock().await;
         let mut sb = self.sandbox.lock().await;
-        sb.resume_pause_snapshot_keep_vm().await.map_err(|e| {
+        let resumed = sb.resume_pause_snapshot_keep_vm().await.map_err(|e| {
             errf!(self.log, "pause snapshot resume failed:{}", e);
             ttrpc::Error::Others(e)
         })?;
-        Ok(PauseSnapshotResumeResponse::default())
+        Ok(PauseSnapshotResumeResponse {
+            resumed,
+            ..Default::default()
+        })
     }
 }
 

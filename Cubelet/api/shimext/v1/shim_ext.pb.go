@@ -601,7 +601,12 @@ func (*PauseSnapshotResumeRequest) Descriptor() ([]byte, []int) {
 }
 
 type PauseSnapshotResumeResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// True when this call actually resumed a VM that was kept paused by
+	// PauseToSnapshot(keep_vm=true). False when the sandbox was already
+	// running (nothing was paused, e.g. PauseToSnapshot failed before the
+	// guest was frozen): callers must not report a rollback in that case.
+	Resumed       bool `protobuf:"varint,1,opt,name=resumed,proto3" json:"resumed,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -634,6 +639,13 @@ func (x *PauseSnapshotResumeResponse) ProtoReflect() protoreflect.Message {
 // Deprecated: Use PauseSnapshotResumeResponse.ProtoReflect.Descriptor instead.
 func (*PauseSnapshotResumeResponse) Descriptor() ([]byte, []int) {
 	return file_shim_ext_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *PauseSnapshotResumeResponse) GetResumed() bool {
+	if x != nil {
+		return x.Resumed
+	}
+	return false
 }
 
 var File_shim_ext_proto protoreflect.FileDescriptor
@@ -677,8 +689,9 @@ const file_shim_ext_proto_rawDesc = "" +
 	"\vsnapshot_id\x18\x01 \x01(\tR\n" +
 	"snapshotId\"\x17\n" +
 	"\x15SnapshotRenewResponse\"\x1c\n" +
-	"\x1aPauseSnapshotResumeRequest\"\x1d\n" +
-	"\x1bPauseSnapshotResumeResponse2\xe8\x04\n" +
+	"\x1aPauseSnapshotResumeRequest\"7\n" +
+	"\x1bPauseSnapshotResumeResponse\x12\x18\n" +
+	"\aresumed\x18\x01 \x01(\bR\aresumed2\xe8\x04\n" +
 	"\x0eShimExtService\x12f\n" +
 	"\x0fHotplugVirtioFs\x12(.cube.shim.ext.v1.HotplugVirtioFsRequest\x1a).cube.shim.ext.v1.HotplugVirtioFsResponse\x12`\n" +
 	"\rSnapshotPause\x12&.cube.shim.ext.v1.SnapshotPauseRequest\x1a'.cube.shim.ext.v1.SnapshotPauseResponse\x12Q\n" +
