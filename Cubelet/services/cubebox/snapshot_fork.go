@@ -161,19 +161,36 @@ func runForkSnapshotWithRootfs(
 	resume func() error,
 ) (snapshotErr, rootfsErr, resumeErr error) {
 	if snapshotErr = pause(); snapshotErr != nil {
+		// A failed SnapshotPause can still have frozen the guest (lost reply):
+		// the shim's resume is idempotent, so ask it to release the hold.
+		resumeErr = resume()
 		return
 	}
 	stopLease := startLease()
 	snapshotCh := make(chan error, 1)
 	go func() {
-		snapshotCh <- snapshot()
+		var err error
+		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("snapshot panic: %v", r)
+			}
+			snapshotCh <- err
+		}()
+		err = snapshot()
 	}()
-	rootfsErr = rootfs()
-	var leaseErr error
-	if stopLease != nil {
-		leaseErr = stopLease()
-	}
-	resumeErr = errors.Join(leaseErr, resume())
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				rootfsErr = fmt.Errorf("rootfs panic: %v", r)
+			}
+			var leaseErr error
+			if stopLease != nil {
+				leaseErr = stopLease()
+			}
+			resumeErr = errors.Join(leaseErr, resume())
+		}()
+		rootfsErr = rootfs()
+	}()
 	snapshotErr = <-snapshotCh
 	return
 }
@@ -189,13 +206,17 @@ func (s *service) runCommitSandboxFork(
 	sourceRootfs *storage.CowSnapshotObject,
 	backend, snapshotTypeForCmd string,
 	capture snapshotmode.Capture,
+	resolved capability.Resolved,
 	rootfsObject **storage.CowSnapshotObject,
 	memoryDeactivateStarted *bool,
 	bindingErr *error,
 ) (snapshotErr, rootfsErr, resumeErr error) {
 	return runForkSnapshotWithRootfs(
 		func() error {
-			return s.snapshotPauseWithShimExt(frozenCtx, rsp.SandboxID, rsp.TemplateID)
+			if err := s.snapshotPauseWithShimExt(frozenCtx, rsp.SandboxID, rsp.TemplateID); err != nil {
+				return snapshotCaptureError(err, resolved)
+			}
+			return nil
 		},
 		func() func() error {
 			lease := s.startForkSnapshotLeaseRenewal(frozenCtx, rsp.SandboxID, rsp.TemplateID, frozenCancel)
@@ -217,7 +238,7 @@ func (s *service) runCommitSandboxFork(
 			}
 			if _, err = s.snapshotWithShimExt(captureCtx, rsp.SandboxID, rsp.TemplateID,
 				layout.MetaWork, payload.MemoryDevPath(), snapshotTypeForCmd); err != nil {
-				return err
+				return snapshotCaptureError(err, resolved)
 			}
 			// The memory image is complete only after the forked dump's
 			// terminal event, so flush it here instead of racing the rootfs

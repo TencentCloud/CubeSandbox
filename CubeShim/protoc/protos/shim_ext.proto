@@ -97,9 +97,10 @@ message SnapshotPauseResponse {}
 message SnapshotRequest {
 	// Same snapshot id passed to SnapshotPause.
 	string snapshot_id = 1;
-	// Host directory (absolute path or file:// URL) where config.json,
-	// state.json and metadata.json are written. The memory image is written
-	// under <destination>/snapshot unless memory_vol_url is set.
+	// Host directory (absolute path or file:// URL) for the snapshot package.
+	// metadata.json is written here, while the VMM writes config.json,
+	// state.json and the default memory image under <destination>/snapshot
+	// (the memory image goes to memory_vol_url when it is set).
 	string destination_url = 2;
 	// Optional CubeCow/device URL for the guest memory image.
 	string memory_vol_url = 3;
@@ -109,7 +110,8 @@ message SnapshotRequest {
 }
 
 message SnapshotResponse {
-	// Bytes of guest memory the forked dump child wrote into the image.
+	// Bytes of guest memory the forked dump child wrote into the image
+	// (0 when the shim completed the capture through its inline fallback).
 	uint64 written_bytes = 1;
 }
 

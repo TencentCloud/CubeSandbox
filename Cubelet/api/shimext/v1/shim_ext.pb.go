@@ -287,9 +287,10 @@ type SnapshotRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Same snapshot id passed to SnapshotPause.
 	SnapshotId string `protobuf:"bytes,1,opt,name=snapshot_id,json=snapshotId,proto3" json:"snapshot_id,omitempty"`
-	// Host directory (absolute path or file:// URL) where config.json,
-	// state.json and metadata.json are written. The memory image is written
-	// under <destination>/snapshot unless memory_vol_url is set.
+	// Host directory (absolute path or file:// URL) for the snapshot package.
+	// metadata.json is written here, while the VMM writes config.json,
+	// state.json and the default memory image under <destination>/snapshot
+	// (the memory image goes to memory_vol_url when it is set).
 	DestinationUrl string `protobuf:"bytes,2,opt,name=destination_url,json=destinationUrl,proto3" json:"destination_url,omitempty"`
 	// Optional CubeCow/device URL for the guest memory image.
 	MemoryVolUrl string `protobuf:"bytes,3,opt,name=memory_vol_url,json=memoryVolUrl,proto3" json:"memory_vol_url,omitempty"`
@@ -360,7 +361,8 @@ func (x *SnapshotRequest) GetSnapshotType() string {
 
 type SnapshotResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Bytes of guest memory the forked dump child wrote into the image.
+	// Bytes of guest memory the forked dump child wrote into the image
+	// (0 when the shim completed the capture through its inline fallback).
 	WrittenBytes  uint64 `protobuf:"varint,1,opt,name=written_bytes,json=writtenBytes,proto3" json:"written_bytes,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

@@ -73,7 +73,7 @@ func TestRunForkSnapshotWithRootfsResumesWhileSnapshotIsStillWaiting(t *testing.
 	require.True(t, leaseStopped)
 }
 
-func TestRunForkSnapshotWithRootfsSkipsResumeWhenPauseFails(t *testing.T) {
+func TestRunForkSnapshotWithRootfsResumesWhenPauseFailsAmbiguously(t *testing.T) {
 	snapshotCalled, resumeCalled := false, false
 	snapshotErr, rootfsErr, resumeErr := runForkSnapshotWithRootfs(
 		func() error { return errors.New("pause failed") },
@@ -86,5 +86,38 @@ func TestRunForkSnapshotWithRootfsSkipsResumeWhenPauseFails(t *testing.T) {
 	require.NoError(t, rootfsErr)
 	require.NoError(t, resumeErr)
 	require.False(t, snapshotCalled)
-	require.False(t, resumeCalled)
+	require.True(t, resumeCalled, "failed SnapshotPause must attempt the idempotent resume")
+}
+
+func TestRunForkSnapshotWithRootfsRecoversRootfsPanic(t *testing.T) {
+	leaseStopped, resumeCalled := false, false
+	snapshotErr, rootfsErr, resumeErr := runForkSnapshotWithRootfs(
+		func() error { return nil },
+		func() func() error {
+			return func() error { leaseStopped = true; return nil }
+		},
+		func() error { return nil },
+		func() error { panic("rootfs boom") },
+		func() error { resumeCalled = true; return errors.New("resume failed") },
+	)
+	require.NoError(t, snapshotErr)
+	require.ErrorContains(t, rootfsErr, "rootfs boom")
+	require.ErrorContains(t, resumeErr, "resume failed")
+	require.True(t, leaseStopped)
+	require.True(t, resumeCalled)
+}
+
+func TestRunForkSnapshotWithRootfsRecoversSnapshotPanic(t *testing.T) {
+	resumeCalled := false
+	snapshotErr, rootfsErr, resumeErr := runForkSnapshotWithRootfs(
+		func() error { return nil },
+		func() func() error { return func() error { return nil } },
+		func() error { panic("snapshot boom") },
+		func() error { return nil },
+		func() error { resumeCalled = true; return nil },
+	)
+	require.ErrorContains(t, snapshotErr, "snapshot boom")
+	require.NoError(t, rootfsErr)
+	require.NoError(t, resumeErr)
+	require.True(t, resumeCalled)
 }

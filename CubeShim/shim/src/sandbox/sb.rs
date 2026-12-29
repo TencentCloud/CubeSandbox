@@ -49,7 +49,10 @@ use crate::{debugf, errf, infof, warnf};
 
 #[path = "snapshot_fork.rs"]
 mod snapshot_fork;
-pub(crate) use snapshot_fork::ForkSnapshotResumeAction;
+pub(crate) use snapshot_fork::{
+    fork_snapshot_resume_action_state, release_unstarted_fork_snapshot, renew_fork_snapshot,
+    ForkSnapshotResumeAction, ForkSnapshotState,
+};
 
 //use tokio_uring::fs::UnixStream;
 
@@ -2015,7 +2018,7 @@ impl SandBox {
                 "sandbox not running",
             ));
         }
-        if self.snapshot_is_frozen().await {
+        if self.snapshot_is_frozen().await || self.fork_snapshot_active().await {
             return Err(capabilities::coded_hotplug(
                 capabilities::ERR_HOTPLUG_FROZEN,
                 "sandbox is frozen for snapshot",
@@ -2109,6 +2112,7 @@ impl SandBox {
                 &*self.snapshot_frozen.lock().await,
                 SnapshotFreezeState::Frozen { .. }
             )
+            || self.fork_snapshot_active().await
         {
             return Err("sandbox is not available for snapshot capture".into());
         }
@@ -2462,6 +2466,9 @@ impl SandBox {
         snapshot_type: SnapshotType,
         keep_vm: bool,
     ) -> CResult<()> {
+        if self.fork_snapshot_active().await {
+            return Err("snapshot is in progress".into());
+        }
         {
             let mut state = self.state.lock().await;
             if *state != SandBoxState::Normal {
@@ -2474,10 +2481,24 @@ impl SandBox {
             *state = SandBoxState::Paused;
         }
 
+        let mut vm_paused = false;
         if let Err(e) = self
-            .pause_vm_to_snapshot_inner(destination_path, memory_vol_url, snapshot_type, keep_vm)
+            .pause_vm_to_snapshot_inner(
+                destination_path,
+                memory_vol_url,
+                snapshot_type,
+                keep_vm,
+                &mut vm_paused,
+            )
             .await
         {
+            if keep_vm && !vm_paused {
+                // Failed before the guest was paused (e.g. directory setup):
+                // it is still running, so do not report a rollback.
+                *self.state.lock().await = SandBoxState::Normal;
+                *self.pause_keep_vm.lock().await = None;
+                return Err(e);
+            }
             if keep_vm {
                 // The pause+snapshot API pair leaves the VM paused on failure;
                 // resume it before telling Cubelet the pause was rolled back.
@@ -2532,6 +2553,7 @@ impl SandBox {
         memory_vol_url: Option<String>,
         snapshot_type: SnapshotType,
         keep_vm: bool,
+        vm_paused: &mut bool,
     ) -> CResult<()> {
         if !keep_vm {
             self.quiesce_agent_for_pause().await;
@@ -2563,6 +2585,7 @@ impl SandBox {
             // alive after success for Cubelet to destroy or resume. On any
             // failure the caller resumes the paused VM and reports a rollback.
             ch.pause_vm().await?;
+            *vm_paused = true;
             ch.snapshot_vm_with_memory(&destination_url, memory_vol_url, snapshot_type, true)
                 .await?;
         } else {
@@ -2927,6 +2950,9 @@ impl SandBox {
             .run(async {
                 if target_config.source_url.as_os_str().is_empty() {
                     return Err("rollback restore_config.source_url is empty".to_string());
+                }
+                if self.fork_snapshot_active().await {
+                    return Err("snapshot is in progress".to_string());
                 }
                 {
                     let mut state = self.state.lock().await;

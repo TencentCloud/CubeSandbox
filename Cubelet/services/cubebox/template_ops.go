@@ -319,7 +319,7 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		capture = snapshotmode.CaptureForMode(mode)
 		snapshotErr, rootfsErr, resumeErr = s.runCommitSandboxFork(
 			ctx, frozenCtx, frozenCancel, cb, ct, rsp, layout, payload, sourceRootfs,
-			backend, snapshotTypeForCmd, capture, &rootfsObject,
+			backend, snapshotTypeForCmd, capture, shimCapability, &rootfsObject,
 			&memoryDeactivateStarted, &bindingErr,
 		)
 	} else if useCoordinatedSnapshotPath(shimCapability, mode) {

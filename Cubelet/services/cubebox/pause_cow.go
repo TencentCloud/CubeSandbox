@@ -590,10 +590,10 @@ func (s *service) updateWithPauseCow(
 		return rsp, nil
 	}
 
-	// Post-freeze failures: when the shim keeps the paused VM alive, clean the
-	// partial snapshot artifacts and resume the guest so the sandbox keeps
-	// RUNNING with zero data loss. Only fall back to a terminal failure if the
-	// resume itself fails.
+	// Post-freeze failures: when the shim keeps the paused VM alive, resume
+	// the guest first and then clean the partial snapshot artifacts so the
+	// sandbox keeps RUNNING (preStop side effects already ran and are not
+	// reverted). Only fall back to a terminal failure if the resume fails.
 	failPostFreeze := func(code errorcode.ErrorCode, msg string) (*cubebox.UpdateCubeSandboxResponse, error) {
 		if !keepVM {
 			return failPause(code, msg)
@@ -679,13 +679,23 @@ func (s *service) updateWithPauseCow(
 		shimUpdateActionAnnotation:        shimUpdatePauseToSnapshotAction,
 		shimUpdatePauseSnapshotAnnotation: string(cfgJSON),
 	})); err != nil {
-		cleanupOK := cleanupArtifacts(ctx)
 		rolledBack := isPauseRolledBackError(err)
+		busyReject := isPauseBusyReject(err.Error())
+		// A transport error on Task.Update is ambiguous: the shim may have
+		// paused the guest and kept it alive (keep_vm) while the reply was
+		// lost. The resume RPC is idempotent, so release the hold before
+		// deciding the pause failed.
+		if keepVM && !busyReject && !rolledBack {
+			if resumeErr := s.resumePauseSnapshotWithShim(workCtx, req.SandboxID); resumeErr == nil {
+				rolledBack = true
+			}
+		}
+		cleanupOK := cleanupArtifacts(ctx)
 		// Shim rejects Pause while exec sessions are open *before* freezing
 		// the VM. That is retryable: clear the in-flight PausingAt markers,
 		// restore the previous pause.snapshot.id stamp (so lineage/GC still
 		// name the live restore base), and leave the sandbox RUNNING.
-		if isPauseBusyReject(err.Error()) || rolledBack {
+		if busyReject || rolledBack {
 			applyPauseBusyRejectLocalState(sb, prevLiveSnap, snapID, cleanupOK)
 			if rolledBack {
 				if rsp.ExtInfo == nil {
