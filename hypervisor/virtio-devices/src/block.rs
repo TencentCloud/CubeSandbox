@@ -120,6 +120,8 @@ pub enum Error {
     QueueAddUsed(virtio_queue::Error),
     #[error("Failed creating an iterator over the queue: {0}")]
     QueueIterator(virtio_queue::Error),
+    #[error("Duplicated head index in the queue")]
+    QueueDuplicatedHeadIndex,
     #[error("Failed to update request status: {0}")]
     RequestStatus(GuestMemoryError),
     #[error("Can't execute an unsupported request")]
@@ -168,6 +170,13 @@ struct BlockEpollHandler {
 }
 
 impl BlockEpollHandler {
+    // A spec-compliant driver never reuses a virtqueue head_index while the
+    // corresponding chain is still available (virtio 1.x §2.7.13.4).
+    // Double check the guest driver is behaving.
+    fn is_head_in_flight(request_list: &HashMap<u16, Request>, head: u16) -> bool {
+        request_list.contains_key(&head)
+    }
+
     fn process_queue_submit(&mut self) -> Result<()> {
         let queue = &mut self.queue;
 
@@ -175,6 +184,12 @@ impl BlockEpollHandler {
         let mut limit_by_ops = Wrapping(0);
 
         while let Some(mut desc_chain) = queue.pop_descriptor_chain(self.mem.memory()) {
+            let head = desc_chain.head_index();
+            if Self::is_head_in_flight(&self.request_list, head) {
+                warn!("Guest reused virtio-blk head_index {head} while the chain was used");
+                return Err(Error::QueueDuplicatedHeadIndex);
+            }
+
             let mut request = match Request::parse(&mut desc_chain, self.access_platform.as_ref()) {
                 Ok(request) => request,
                 Err(e) => {
