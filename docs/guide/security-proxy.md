@@ -385,6 +385,13 @@ other roots. Include the required roots in the image's PEM bundle for those
 connections. Disabling runtime variables with `with_cube_ca_env=false` does
 not disable bundle seeding while CA baking remains enabled.
 
+Symlinks along bundle or anchor paths are resolved strictly inside the image
+rootfs (absolute targets are rebased at guest `/`, and symlinks themselves are
+preserved while their resolved target files are updated). Symlink loops,
+non-directory path components, or non-regular files (such as FIFOs or
+directories) at CA bundle/anchor paths fail the build as permanent image layout
+errors.
+
 The application entrypoint receives these defaults in its container environment;
 they do not depend on a login shell or `/etc/profile`. SDK commands use envd's
 separately initialized environment, as described below. Explicit image ENV
