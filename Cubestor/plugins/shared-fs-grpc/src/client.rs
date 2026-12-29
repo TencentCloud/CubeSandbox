@@ -17,7 +17,7 @@
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use tokio::net::TcpListener;
@@ -37,6 +37,31 @@ const CHUNK: usize = 1024 * 1024;
 /// stall data-plane workers or reclaim indefinitely.
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOSE_RPC_TIMEOUT: Duration = Duration::from_secs(1);
+const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+const SERVER_HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const SERVER_HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Lazily initializes the process-wide client Tokio runtime. Must only be
+/// called after `fork()` / `daemonize()` so the parent stays single-threaded.
+fn shared_runtime() -> io::Result<&'static tokio::runtime::Runtime> {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    static INIT_LOCK: Mutex<()> = Mutex::new(());
+
+    if let Some(runtime) = RUNTIME.get() {
+        return Ok(runtime);
+    }
+    let _guard = INIT_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(runtime) = RUNTIME.get() {
+        return Ok(runtime);
+    }
+    let built = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("grpc-client-rt")
+        .enable_all()
+        .build()?;
+    let _ = RUNTIME.set(built);
+    Ok(RUNTIME.get().expect("shared runtime initialized"))
+}
 
 #[derive(Clone)]
 pub struct BlockingClient {
@@ -45,7 +70,7 @@ pub struct BlockingClient {
 }
 
 struct ClientInner {
-    runtime: tokio::runtime::Runtime,
+    runtime: &'static tokio::runtime::Runtime,
     rpc_timeout: Duration,
     stopped: AtomicBool,
     /// Set once a shutdown-time `CloseVolume` RPC observes an unreachable or
@@ -60,10 +85,7 @@ impl BlockingClient {
     }
 
     pub fn connect_with_timeout(endpoint: &str, rpc_timeout: Duration) -> io::Result<Self> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()?;
+        let runtime = shared_runtime()?;
         let url = endpoint_url(endpoint);
         let client = runtime.block_on(connect_channel(&url))?;
         Ok(Self {
@@ -456,22 +478,19 @@ pub async fn serve_listener_with_shutdown<F>(
 where
     F: std::future::Future<Output = ()>,
 {
-    use tokio_stream::StreamExt;
-
     let service = FsService::open(&dir)?;
-    let nodelay_incoming = tokio_stream::wrappers::TcpListenerStream::new(incoming).map(|res| {
-        let stream = res?;
-        let _ = stream.set_nodelay(true);
-        Ok::<_, io::Error>(stream)
-    });
+    let incoming =
+        tonic::transport::server::TcpIncoming::from_listener(incoming, true, Some(TCP_KEEPALIVE))
+            .map_err(io::Error::other)?;
     tonic::transport::Server::builder()
-        .tcp_nodelay(true)
+        .http2_keepalive_interval(Some(SERVER_HTTP2_KEEPALIVE_INTERVAL))
+        .http2_keepalive_timeout(Some(SERVER_HTTP2_KEEPALIVE_TIMEOUT))
         .add_service(
             SharedFsServer::new(service)
                 .max_decoding_message_size(8 * 1024 * 1024)
                 .max_encoding_message_size(8 * 1024 * 1024),
         )
-        .serve_with_incoming_shutdown(nodelay_incoming, shutdown)
+        .serve_with_incoming_shutdown(incoming, shutdown)
         .await
         .map_err(io::Error::other)
 }
@@ -485,18 +504,17 @@ fn endpoint_url(endpoint: &str) -> String {
 }
 
 async fn connect_channel(url: &str) -> io::Result<SharedFsClient<Channel>> {
+    let endpoint = Channel::from_shared(url.to_string())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(2))
+        .tcp_keepalive(Some(TCP_KEEPALIVE))
+        .http2_keep_alive_interval(Duration::from_secs(5))
+        .keep_alive_timeout(Duration::from_secs(5))
+        .keep_alive_while_idle(true);
     let start = std::time::Instant::now();
     loop {
-        match Channel::from_shared(url.to_string())
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?
-            .tcp_nodelay(true)
-            .connect_timeout(Duration::from_secs(2))
-            .http2_keep_alive_interval(Duration::from_secs(5))
-            .keep_alive_timeout(Duration::from_secs(5))
-            .keep_alive_while_idle(true)
-            .connect()
-            .await
-        {
+        match endpoint.connect().await {
             Ok(channel) => {
                 return Ok(SharedFsClient::new(channel)
                     .max_decoding_message_size(8 * 1024 * 1024)
@@ -818,5 +836,35 @@ mod tests {
             "shutdown close fan-out took {:?}",
             started.elapsed()
         );
+    }
+
+    fn unique_temp_dir(prefix: &str) -> std::path::PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("{prefix}-{}-{stamp}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn repeated_connect_reuses_shared_tokio_runtime() {
+        let dir = unique_temp_dir("cubestor-grpc-shared-rt");
+        let server = spawn_stoppable(&dir, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let clients: Vec<_> = (0..10)
+            .map(|_| BlockingClient::connect(server.endpoint()).unwrap())
+            .collect();
+        for client in &clients {
+            assert!(std::ptr::eq(client.inner.runtime, clients[0].inner.runtime));
+            assert_ne!(client.capabilities().unwrap(), 0);
+        }
+
+        drop(clients);
+        server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
