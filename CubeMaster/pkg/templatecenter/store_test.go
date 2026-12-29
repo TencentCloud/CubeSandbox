@@ -506,6 +506,29 @@ func TestRefreshTemplateReplicaSummarySkipsAliasClaimWhenFailed(t *testing.T) {
 	}
 }
 
+// A replica-only change leaves display_name/status/last_error unchanged, so
+// the local query caches must still be cleared without broadcasting a hint.
+func TestRefreshTemplateReplicaSummaryInvalidatesQueryCachesOnReplicaOnlyChange(t *testing.T) {
+	db := newNodeCleanupTestDB(t)
+	ctx := context.Background()
+	const id = "tpl-replica-only"
+	require.NoError(t, db.Create(&models.TemplateDefinition{TemplateID: id, Status: StatusReady, InstanceType: "cubebox"}).Error)
+	require.NoError(t, db.Create(&models.TemplateReplica{TemplateID: id, NodeID: "node-a", NodeIP: "10.0.0.1", Status: ReplicaStatusReady}).Error)
+	t.Cleanup(func() { invalidateTemplateCaches(id) })
+	primeTemplateQueryCaches(id)
+	published := captureAliasInvalidations(t, nil)
+
+	require.NoError(t, db.Create(&models.TemplateReplica{TemplateID: id, NodeID: "node-b", NodeIP: "10.0.0.2", Status: ReplicaStatusReady}).Error)
+	_, err := refreshTemplateReplicaSummary(ctx, id, "")
+	require.NoError(t, err)
+
+	requireTemplateQueryCachesMiss(t, id)
+	assert.Empty(t, published())
+	info, err := GetTemplateInfo(ctx, id)
+	require.NoError(t, err)
+	assert.Len(t, info.Replicas, 2)
+}
+
 func TestGetTemplateRequestAssignsRuntimeRequestID(t *testing.T) {
 	templateID := "tpl-runtime-request"
 	invalidateTemplateCaches(templateID)
@@ -1079,7 +1102,7 @@ func TestSyncCreateRedoImageJobAliasTx_UpdatesCreateRequestJSON(t *testing.T) {
 		return nil
 	})
 
-	require.NoError(t, syncCreateRedoImageJobAliasTx(&gorm.DB{}, "tpl-1", "new"))
+	require.NoError(t, syncCreateRedoImageJobAliasTx(newNodeCleanupTestDB(t), "tpl-1", "new"))
 	require.Contains(t, updated, "job-create")
 	assert.Contains(t, updated["job-create"], `"alias":"new"`)
 	assert.Contains(t, updated["job-create"], `"source_image_ref":"img"`)
@@ -1097,7 +1120,7 @@ func TestSyncCreateRedoImageJobAliasTx_UpdateFailureIsFatal(t *testing.T) {
 	patches.ApplyFunc(updateTemplateImageJobTx, func(tx *gorm.DB, jobID string, values map[string]any) error {
 		return errors.New("update failed")
 	})
-	err := syncCreateRedoImageJobAliasTx(&gorm.DB{}, "tpl-1", "new")
+	err := syncCreateRedoImageJobAliasTx(newNodeCleanupTestDB(t), "tpl-1", "new")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "update failed")
 }
@@ -1239,6 +1262,6 @@ func TestSyncCreateRedoImageJobAliasTx_NoJobsSucceeds(t *testing.T) {
 	patches.ApplyFunc(listCreateRedoImageJobsByTemplateIDTx, func(tx *gorm.DB, templateID string) ([]models.TemplateImageJob, error) {
 		return nil, nil
 	})
-	require.NoError(t, syncCreateRedoImageJobAliasTx(&gorm.DB{}, "tpl-commit-origin", "new"),
+	require.NoError(t, syncCreateRedoImageJobAliasTx(newNodeCleanupTestDB(t), "tpl-commit-origin", "new"),
 		"commit-origin templates with no CREATE/REDO jobs must still succeed")
 }

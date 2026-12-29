@@ -61,7 +61,7 @@ The following are the standard keys currently registered in the system (`v1`). N
 | Sandbox proxy route | `cube:v1:shared:sandbox:proxy:{sandboxID}` | Hash | shared | CubeMaster | CubeProxy | none (lifecycle via `DEL`) |
 | Sandbox route owner (host port) | `cube:v1:master:sandbox:route-owner:hostport:{id\|ip}:{node}:{hostPort}` | String | master | CubeMaster | CubeMaster | none (taken over on eviction; best-effort release on pause/resume/delete; see below) |
 | Sandbox route owner (VM IP) | `cube:v1:master:sandbox:route-owner:vmip:{id\|ip}:{node}:{sandboxIP}` | String | master | CubeMaster | CubeMaster | none (taken over on eviction; best-effort release on pause/resume/delete; see below) |
-| Sandbox route invalidation events | `cube:v1:master:sandbox:route:events` | Stream | master | CubeMaster | CubeMaster | MAXLEN ~ 100000 |
+| Sandbox, node, and template invalidation events | `cube:v1:master:sandbox:route:events` | Stream | master | CubeMaster | CubeMaster | MAXLEN ~ 100000 |
 | Instance info | `cube:v1:master:instance:info:{insID}` | Hash | master | CubeMaster | CubeMaster | none |
 | Describe task result | `cube:v1:master:task:describe:{taskID}` | Hash | master | CubeMaster | CubeMaster / external | 86400s (configurable) |
 | Instance metadata (reserved) | `cube:v1:master:instance:meta:{...}` | string / list | master | CubeMaster | CubeMaster | none |
@@ -70,7 +70,21 @@ The following are the standard keys currently registered in the system (`v1`). N
 | Proxy replica heartbeats | `cube:v1:shared:cube_proxy:heartbeat` | Sorted Set | shared | CubeProxy | CubeMaster (route-cache purge) | no key TTL; scores are heartbeat times in Unix milliseconds |
 | Sandbox op lock (pause/resume/delete) | `cube:v1:master:lock:sandbox:{sandboxID}` | String | master | CubeMaster | CubeMaster | SET NX EX by op: pause **180s**, resume/delete **120s**, other **60s**; unlock = token-matched Lua GET+DEL (no renew) |
 
-`sandbox:route:events` entries carry `sandbox_id` plus an optional `origin` (publishing replica ID). `node_deleted` entries use `node_id`/`node_ip`, and `template_cache_invalidate` entries use `template_id` (both also carry `origin`). Each CubeMaster replica consumes the stream independently to invalidate its local route or template metadata caches; hints are best-effort, with `common.sandbox_cache_ttl` (default `1m`, negative disables natural expiry) and proxy-key checks providing route convergence, and `common.template_cache_ttl` (default `1m`) providing template metadata convergence. A restarted replica starts at the current tip.
+`sandbox:route:events` reuses one stream for the following invalidation hints:
+
+| `event_type` | Fields | Local effect |
+| --- | --- | --- |
+| absent (legacy) | required `sandbox_id` | Expire the sandbox route cache entry |
+| `node_deleted` | required `node_id`, optional `node_ip` | Evict the node and its local routes |
+| `template_cache_invalidate` | required `template_id` (one ID per entry) | Invalidate that template/snapshot's metadata and affected template query caches |
+
+`origin` is the publishing replica ID; consumers skip their own events. It remains optional for legacy compatibility. Unrecognized event types retain the legacy `sandbox_id` fallback.
+
+Each CubeMaster process uses ordinary `XREAD` with its own cursor, **not a consumer group**, so hints are independently consumed rather than divided among replicas. Existing sandbox/node and template/snapshot deletion notifications remain unchanged. Alias/state updates, including build-time alias publication, invalidate locally and queue the existing `template_cache_invalidate` message once per actually affected template ID only when metadata changes and the transaction commits successfully. An alias transfer sends separate single-ID messages for the new and previous holders. Repeating requests that leave `display_name`, `status`, and `last_error` unchanged, or clearing an already-empty alias, does not broadcast; **not every template write broadcasts**. `PublishTemplateCacheInvalidate` itself only queues a hint; its callers invalidate locally. Template receive callbacks only remove local caches: they neither write the database nor republish.
+
+Hints remain best-effort: a full local queue drops them, Redis publication failures are not retried, and `XADD MAXLEN ~ 100000` bounds retention. Sandbox convergence still relies on `common.sandbox_cache_ttl` (default `1m`, negative disables natural expiry) and proxy-key checks. Template caches retain the existing `common.template_cache_ttl` (default `1m`) and ±10% jitter behavior; lost hints rely on expiration or a successful refresh. This is **eventual consistency**, not synchronous cross-replica read-after-write: neither a one-TTL bound nor convergence within 15 seconds under arbitrary failures is guaranteed. The stream provides no durable delivery or global ordering guarantee for database updates.
+
+**Upgrade all CubeMaster writers** to obtain alias-change broadcasts. Consumers with the template stream support introduced in #2997 already recognize these single-ID hints, but older writers do not publish alias changes. Versions without template stream support rely on their existing TTLs; rolling-upgrade traffic can still read stale metadata.
 
 ### 5.1 Hash field conventions
 

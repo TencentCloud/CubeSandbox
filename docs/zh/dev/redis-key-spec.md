@@ -61,7 +61,7 @@ cube:{ver}:{scope}:{resource}[:{sub}...]:{id}
 | 沙箱代理路由 | `cube:v1:shared:sandbox:proxy:{sandboxID}` | Hash | shared | CubeMaster | CubeProxy | 无（生命周期由 `DEL` 管理） |
 | 沙箱路由 owner（host port） | `cube:v1:master:sandbox:route-owner:hostport:{id\|ip}:{node}:{hostPort}` | String | master | CubeMaster | CubeMaster | 无（驱逐时被新 owner 覆盖；pause/resume/delete 时尽力释放，见下文） |
 | 沙箱路由 owner（VM IP） | `cube:v1:master:sandbox:route-owner:vmip:{id\|ip}:{node}:{sandboxIP}` | String | master | CubeMaster | CubeMaster | 无（驱逐时被新 owner 覆盖；pause/resume/delete 时尽力释放，见下文） |
-| 沙箱路由失效事件流 | `cube:v1:master:sandbox:route:events` | Stream | master | CubeMaster | CubeMaster | MAXLEN ~ 100000 |
+| 沙箱、节点与模板失效事件流 | `cube:v1:master:sandbox:route:events` | Stream | master | CubeMaster | CubeMaster | MAXLEN ~ 100000 |
 | 实例信息 | `cube:v1:master:instance:info:{insID}` | Hash | master | CubeMaster | CubeMaster | 无 |
 | Describe 任务结果 | `cube:v1:master:task:describe:{taskID}` | Hash | master | CubeMaster | CubeMaster / 外部 | 86400s（可配置） |
 | 实例 metadata（预留） | `cube:v1:master:instance:meta:{...}` | string / list | master | CubeMaster | CubeMaster | 无 |
@@ -70,7 +70,21 @@ cube:{ver}:{scope}:{resource}[:{sub}...]:{id}
 | Proxy 副本心跳 | `cube:v1:shared:cube_proxy:heartbeat` | Sorted Set | shared | CubeProxy | CubeMaster（清理路由缓存） | 无 key TTL；score 为心跳的 Unix 毫秒时间戳 |
 | 沙箱操作锁（pause/resume/delete） | `cube:v1:master:lock:sandbox:{sandboxID}` | String | master | CubeMaster | CubeMaster | 按操作 SET NX EX：pause **180s**，resume/delete **120s**，其它 **60s**；解锁为 token 匹配的 Lua GET+DEL（不续期） |
 
-`sandbox:route:events` 的条目包含 `sandbox_id`，以及可选的 `origin`（发布副本标识）。`node_deleted` 条目使用 `node_id`/`node_ip`，`template_cache_invalidate` 条目使用 `template_id`（两者同样带 `origin`）。每个 CubeMaster 副本独立消费事件以快速失效本地路由或模板元数据缓存；事件仅作 best-effort 提示：路由由 `common.sandbox_cache_ttl`（默认 `1m`，负值禁用自然过期）与 proxy key 校验兜底收敛，模板元数据由 `common.template_cache_ttl`（默认 `1m`）兜底收敛。副本重启后从流末尾开始消费。
+`sandbox:route:events` 复用同一事件流承载以下失效提示：
+
+| `event_type` | 字段 | 本地效果 |
+| --- | --- | --- |
+| 缺省（旧格式） | 必填 `sandbox_id` | 使沙箱路由缓存过期 |
+| `node_deleted` | 必填 `node_id`，可选 `node_ip` | 驱逐节点及其本地路由 |
+| `template_cache_invalidate` | 必填 `template_id`（每条仅一个 ID） | 失效该模板／快照的元数据缓存及相关模板查询缓存 |
+
+`origin` 为发布副本标识，消费者跳过自身事件；为兼容旧格式，该字段保持可选。未知事件类型沿用旧版 `sandbox_id` 回退逻辑。
+
+每个 CubeMaster 进程使用普通 `XREAD` 和独立游标，**不使用 consumer group**，各自消费提示而非由副本分摊。已有的沙箱／节点及模板／快照删除通知保持不变。别名／状态更新（含构建时别名发布）仅在元数据实际改变且事务提交成功后，使本地缓存失效，并为每个实际受影响的模板 ID 发送一条既有 `template_cache_invalidate` 消息。别名转移针对新 holder 和旧 holder 分别发送单 ID 消息。重复请求未改变 `display_name`、`status` 和 `last_error`，或清空已为空的别名时，不广播；**并非所有模板写入都广播**。`PublishTemplateCacheInvalidate` 本身仅将提示入队，本地失效由调用方完成。模板消费回调只删除本地缓存，不写数据库、不回发事件。
+
+事件仍是 best-effort 提示：本地队列满时丢弃，Redis 发布失败不重试，`XADD MAXLEN ~ 100000` 限制保留长度。沙箱仍由 `common.sandbox_cache_ttl`（默认 `1m`，负值禁用自然过期）与 proxy key 校验兜底收敛。模板缓存沿用既有的 `common.template_cache_ttl`（默认 `1m`）及 ±10% 抖动行为；提示丢失时依靠到期或成功刷新。这是**最终一致性**，不保证跨副本同步读到刚写入的数据，不承诺最多一个 TTL 内收敛，也不承诺任意故障下 15 秒内收敛。事件流不提供持久投递保证，也不保证数据库变更的全局顺序。
+
+须**升级全部 CubeMaster 写入方**才能获得别名变更广播。已具备 #2997 模板事件流支持的消费者能识别这些单 ID 提示，但旧写入方不会发布别名变更。尚无模板事件流支持的版本依赖原有 TTL；滚动升级期间仍可能读到旧元数据。
 
 ### 5.1 Hash 字段约定
 
