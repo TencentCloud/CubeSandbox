@@ -128,7 +128,7 @@ CubeVS 维护有状态的连接跟踪，以确保回复报文能被正确反向 
 两个 Map 协同工作：
 
 - **`egress_sessions`** 是主会话表。Key 为沙箱侧的原始五元组。Value 保存完整的 NAT 状态：SNAT IP 和端口、TAP ifindex、时间戳、TCP 状态以及主动关闭标志。
-- **`ingress_sessions`** 是反向查找表。Key 为外部侧的五元组。Value 存储足以重建 `egress_sessions` Key 并完成反向 NAT 的信息。L7 条目还带有 `l3_fallback`，供 CubeEgress 在拦截到的请求本身不是 L7 目标时读取。回落只执行这次 L3 放行或拒绝。
+- **`ingress_sessions`** 是反向查找表。Key 为外部侧的五元组。Value 存储足以重建 `egress_sessions` Key 并完成反向 NAT 的信息。L7 条目还带有 `l3_fallback`，供 CubeEgress 在拦截到的请求本身不是 L7 目标时读取。回落只执行这次 L3 放行或拒绝。CubeVS 仍把这张表 pin 在 `/sys/fs/bpf/ingress_sessions`，并把同一张表再 pin 到 `/sys/fs/bpf/cube-egress/ingress_sessions`。CubeEgress 只挂 `/sys/fs/bpf/cube-egress` 这个子目录。
 
 这种双 Map 方案避免了在两个方向上重复存储完整的会话状态，同时仍能从连接的任意一端实现 O(1) 查找。
 
@@ -302,7 +302,7 @@ Cubelet 内嵌网络运行时为沙箱 port mapping 分配宿主端口时，**�
 
 ## 9. 初始化
 
-`cubevs.Init()` 在 Cubelet 内嵌网络运行时启动时调用一次（网络插件 / `NetworkController` 初始化阶段）。在加载之前，先将宿主机相关的常量（沙箱 IP 与网关 IP，cube-dev 接口索引/IP/MAC，宿主机网卡接口索引/IP/MAC，下一跳网关 MAC）注入到 BPF 字节码中，然后将三个 BPF 程序及其 Map 加载并固定到 `/sys/fs/bpf/` 下。随后挂载共享 TC 过滤器：`from_envoy` 挂到 cube-dev 的 egress，`from_world` 挂到宿主机网卡的 ingress。每 TAP 的 `from_cube` 过滤器在稍后随沙箱的创建逐个挂载（见 §8）。
+`cubevs.Init()` 在 Cubelet 内嵌网络运行时启动时调用一次（网络插件 / `NetworkController` 初始化阶段）。在加载之前，先将宿主机相关的常量（沙箱 IP 与网关 IP，cube-dev 接口索引/IP/MAC，宿主机网卡接口索引/IP/MAC，下一跳网关 MAC）注入到 BPF 字节码中，然后将三个 BPF 程序及其 Map 加载并固定到 `/sys/fs/bpf/` 下。`ingress_sessions` 固定之后，Init 还会把同一张表再导出到 `/sys/fs/bpf/cube-egress`，供 CubeEgress 使用。这次导出失败会使 Init 失败，错误会标明这是 CubeEgress 导出 pin。随后挂载共享 TC 过滤器：`from_envoy` 挂到 cube-dev 的 egress，`from_world` 挂到宿主机网卡的 ingress。每 TAP 的 `from_cube` 过滤器在稍后随沙箱的创建逐个挂载（见 §8）。
 
 ---
 

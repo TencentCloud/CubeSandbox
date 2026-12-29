@@ -128,7 +128,7 @@ CubeVS maintains stateful connection tracking so that reply packets can be corre
 Two maps work in tandem:
 
 - **`egress_sessions`** is the primary session table. The key is the original 5-tuple as seen from the sandbox side. The value holds the full NAT state: SNAT IP and port, TAP ifindex, timestamps, TCP state, and a flag for active-close handling.
-- **`ingress_sessions`** is the reverse-lookup table. The key is the 5-tuple as seen from the external side. The value stores just enough information to reconstruct the `egress_sessions` key and perform the reverse NAT. L7 entries also carry `l3_fallback`, which CubeEgress reads when an intercepted request is not itself an L7 target. Fallback applies only that L3 allow or deny.
+- **`ingress_sessions`** is the reverse-lookup table. The key is the 5-tuple as seen from the external side. The value stores just enough information to reconstruct the `egress_sessions` key and perform the reverse NAT. L7 entries also carry `l3_fallback`, which CubeEgress reads when an intercepted request is not itself an L7 target. Fallback applies only that L3 allow or deny. CubeVS still pins this map at `/sys/fs/bpf/ingress_sessions` and publishes a second pin of the same map at `/sys/fs/bpf/cube-egress/ingress_sessions`. CubeEgress mounts only the `/sys/fs/bpf/cube-egress` subdirectory.
 
 This dual-map approach avoids duplicating the full session state in both directions while still enabling efficient O(1) lookups from either side of the connection.
 
@@ -303,7 +303,7 @@ Each sandbox gets a dedicated TAP device that serves as its sole network interfa
 
 ## 9. Initialization
 
-`cubevs.Init()` is called once when Cubelet's embedded network runtime starts (during network plugin / `NetworkController` startup). It loads and pins the three BPF programs and their maps under `/sys/fs/bpf/`, injecting host-specific values (sandbox IP and gateway IP, cube-dev interface index/IP/MAC, host NIC interface index/IP/MAC, next-hop gateway MAC) into the BPF bytecode before load. It then attaches the shared TC filters: `from_envoy` to cube-dev's egress, and `from_world` to the host NIC's ingress. Per-TAP `from_cube` filters are attached later, one at a time, as sandboxes are created (§8).
+`cubevs.Init()` is called once when Cubelet's embedded network runtime starts (during network plugin / `NetworkController` startup). It loads and pins the three BPF programs and their maps under `/sys/fs/bpf/`, injecting host-specific values (sandbox IP and gateway IP, cube-dev interface index/IP/MAC, host NIC interface index/IP/MAC, next-hop gateway MAC) into the BPF bytecode before load. After `ingress_sessions` is pinned, Init also exports a second pin of that map under `/sys/fs/bpf/cube-egress` for CubeEgress. A failure on that export pin fails Init and is reported as a CubeEgress export-pin error. It then attaches the shared TC filters: `from_envoy` to cube-dev's egress, and `from_world` to the host NIC's ingress. Per-TAP `from_cube` filters are attached later, one at a time, as sandboxes are created (§8).
 
 ---
 

@@ -12,7 +12,7 @@ CubeSandbox 的控制面为无状态 Deployment，可直接通过 `helm upgrade`
 
 ::: tip 升级前确认
 - **保留出网配置**：备份各节点 `Cubelet/dynamicconf/conf.yaml`。同节点升级会保留节点本地网络配置，含 `common.dns_learn_server_ip_check_enabled`（缺键写入 `false`）。升级后节点继续按旧路径学习，直到运维把该键改成 `true`。详见[平台全局出网策略](../network-policy.md#平台全局出网策略)。每次升级仍需通过 `-f runtime-values.yaml` 指定 DNS 和 `cubeNode.operatorAllowOut`，使用 `[]` 清空放行列表。
-- **Cubelet 与 CubeEgress 一起升级：** 共享 IP 的 L3 回落由 CubeVS 写入 `ingress_sessions`，再由 CubeEgress 读取。同一次计算节点升级里同时更新 `images.cubelet` 和 `images.cubeEgress`。CubeEgress 保留 `CAP_SYS_ADMIN`，worker 保持 root，以便查找 `ingress_sessions`。Cubelet 会把同一张表再 pin 到 `/sys/fs/bpf/cube-egress`，CubeEgress 只挂这个子目录。master 打开这张表后只允许 lookup 和 `BPF_OBJ_GET`，worker 只能 lookup。CubeEgress 最多等待 60 秒，直到 `/sys/fs/bpf/ingress_sessions` 出现。超时后仍找不到这张表时，CubeEgress 会退出，不再处理 L7 流量。Cubelet recover 重新挂上 TAP 程序后，会把 L7 行收敛到 `/58`，并递增 `policy_version`，让已建立的 L7 连接重新打标。
+- **Cubelet 与 CubeEgress 一起升级：** 共享 IP 的 L3 回落由 CubeVS 写入 `ingress_sessions`，再由 CubeEgress 读取。同一次计算节点升级里应用新 chart，并同时更新 `images.nodeInit`、`images.cubelet` 和 `images.cubeEgress`。chart 只把宿主机目录 `/sys/fs/bpf/cube-egress` 挂进 CubeEgress，node-init 会创建该目录。CubeEgress 保留 `CAP_SYS_ADMIN`，worker 保持 root，以便查找 `ingress_sessions`。chart 为 CubeEgress 设置 `seccompProfile: RuntimeDefault`；Docker 和 containerd 的 RuntimeDefault 在容器带有 `CAP_SYS_ADMIN` 时允许 `bpf()`。Cubelet 仍把 `ingress_sessions` pin 在 `/sys/fs/bpf/ingress_sessions`，并把同一张表再 pin 到 `/sys/fs/bpf/cube-egress/ingress_sessions`。该子目录挂到容器内 `/sys/fs/bpf` 之后，CubeEgress 看到的是 `/sys/fs/bpf/ingress_sessions`。master 打开这张表后只允许 lookup 和 `BPF_OBJ_GET`，worker 只能 lookup。CubeEgress 最多等待 60 秒，直到宿主机导出 pin `/sys/fs/bpf/cube-egress/ingress_sessions` 出现（容器内路径是 `/sys/fs/bpf/ingress_sessions`）。超时后仍找不到这张表时，CubeEgress 会退出，不再处理 L7 流量。Cubelet recover 重新挂上 TAP 程序后，会把残留的 `/56` 和 `/48` L7 行收敛到 `/58`，并递增 `policy_version`，让已建立的 L7 连接重新打标。这次收敛完成前，残留 `/56` 或 `/48` L7 行可能在 `/56` 回落查找里挡住更短的 L3 放行。
 - **从 `v0.9.0` 及更早版本升级**：引入由各计算节点本地 `Cubelet/dynamicconf/conf.yaml`（`common.global_egress_policy`，Cubelet 自动热重载；`deny_enabled` 默认 `false`）管理的 `global_deny_out` 全局黑名单，以及 DNS 学习服务器 IP 校验（`common.dns_learn_server_ip_check_enabled`；升级缺键写入 `false`）。计算节点级 `cubeNode.operatorAllowOut`（`common.operator_allow_out`）在全新安装与升级时均继续支持（并扩展支持 IPv4 CIDR 及 `<ip>[/32]:<port>:tcp|udp`、`<ip>[/32]:icmp`），合入沙箱级 `allow_out_v3` 且保留 L7 优先级。与 `v0.9.0` 一致，仅在沙箱配置域名或 L7 域名规则时为生效 IPv4 解析器（默认或自定义）按需放行 UDP/TCP 53。开启节点黑名单（`deny_enabled: true`）前，请确保 `deny_out` 不覆盖节点必需访问的 DNS 服务器及 `operatorAllowOut` 目标。升级后先在金丝雀节点将 `dns_learn_server_ip_check_enabled` 设为 `true` 并核对 `dns_learn_ipchk`，再推广该校验。详见[升级方案](../network-policy.md#upgrade-from-v0-9-0)。
 - **从 `v0.8.0` 及更早版本升级到 `v0.9.0`**：计算节点工作负载已由旧 DaemonSet 改为每节点 StatefulSet，无法保留旧节点存量沙箱，请先阅读[从旧 DaemonSet 迁移（v0.8.0 → v0.9.0）](#从旧-daemonset-迁移)。
 - 若本次跨版本升级涉及数据库表结构变更（尤其是从 `v0.8.0` 及更早版本升级且使用 PostgreSQL），请先阅读文末[数据库与版本迁移注意事项](#数据库与版本迁移注意事项)。
@@ -79,12 +79,18 @@ kubectl label nodes <worker-03> <worker-04> cube.tencent.com/upgrade-group=blue 
 images:
   cubelet:
     tag: v0.9.1
+  cubeEgress:
+    tag: v0.9.1
+  nodeInit:
+    tag: v0.9.1
   # 需要一起升级控制面或工具链时再补上对应键，例如：
   # master:
   #   tag: v0.9.1
   # cubeShim:
   #   tag: v0.9.1
 ```
+
+本版本的共享 IP L3 回落需要在同一次计算节点升级里同时改这三个 tag。详见本页开头的提示。
 
 基础 `runtime-values.yaml` 不保存批次筛选条件。把当次范围放到单独的文件，例如 `rollout-green.yaml`：
 
@@ -220,6 +226,8 @@ kubectl rollout status deploy/cube-master -n cube-system
 | 升级内容 | 目标工作负载 | values 镜像键 | 是否重建 Big Pod |
 | --- | --- | --- | --- |
 | `cubelet`（含内嵌网络运行时） | **Big Pod**（`cube-node` StatefulSet） | `images.cubelet` | **是** |
+| `cube-egress`（L7 代理） | **Big Pod**（`cube-node` StatefulSet） | `images.cubeEgress` | **是** |
+| `cube-egress-net`（主机 TPROXY 规则） | **Big Pod**（`cube-node` StatefulSet） | `images.cubeEgressNet` | **是** |
 | `wait-node-prep` init / Bootstrap 就绪标记 | **Big Pod** / **Bootstrap** / **JuiceFS** / **Cubestor** | `images.waitNodePrep` | **是** |
 | shim / kernel / guest 工具链产物、沙箱 agent 磁盘 | **Installer**（`cube-node-installer`） | `images.cubeShim`、`images.cubeKernel`、`images.cubeGuest`、`images.cubeAgent` | 否 |
 | node-init / 节点预检逻辑 | **Bootstrap**（`cube-node-bootstrap`） | `images.nodeInit` | 否 |
@@ -227,6 +235,8 @@ kubectl rollout status deploy/cube-master -n cube-system
 | 节点本地 JuiceFS 挂载 | **JuiceFS**（`cube-juicefs`） | `images.juicefs` | 仅在 Big Pod 模板也变更时重建；两者共用一次暂停恢复 |
 | 节点本地 Cubestor 挂载与守护进程 | **Cubestor**（`cube-cubestor`） | `images.cubestord`、`images.juicefs` | 仅在 Big Pod 模板也变更时重建；两者共用一次暂停恢复 |
 | 节点遥测采集 | **Node Collector**（`node-otelcol`） | `observability.otelCollector.image` | 否 |
+
+本版本的共享 IP L3 回落需要在同一次计算节点升级里同时更新 `images.cubelet` 和 `images.cubeEgress`，并更新 `images.nodeInit`，这样 bootstrap 才会创建 `/sys/fs/bpf/cube-egress`。详见本页开头的提示。
 
 ### 也会触发 Big Pod 重建的配置变更
 

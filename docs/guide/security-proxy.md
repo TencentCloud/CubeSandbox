@@ -244,8 +244,11 @@ for that destination IP. A `*` rule closes fallback for every request,
 including IP literals.
 The fallback bit is cached on the TCP connection: DNS learning or TTL
 expiry does not change an already established connection until CubeVS
-restamps the session. After Cubelet recover re-attaches the TAP program,
-it converges L7 rows to `/58` and bumps `policy_version` so established
+restamps the session. Until `policy_version` changes, that connection
+keeps the L3 fallback verdict from intercept time, including after a
+DNS TTL expiry that would otherwise drop a learned allow. After Cubelet
+recover re-attaches the TAP program, it converges leftover `/56` and
+`/48` L7 rows to `/58` and bumps `policy_version` so established
 L7 sessions restamp. See [Egress Network Policy](./network-policy.md).
 
 ## Credential injection
@@ -645,15 +648,21 @@ restart the unit. The installed systemd start path mounts only the bpffs subdire
 `CAP_SYS_ADMIN` so workers that stay root can look up
 `ingress_sessions`. Cubelet still pins that map at
 `/sys/fs/bpf/ingress_sessions` and publishes a second pin of the
-same map under the subdirectory. After opening that map, the master
-process allows only `BPF_MAP_LOOKUP_ELEM` and `BPF_OBJ_GET`; workers
-inherit the map fd and may only lookup. The one-click start path
-also sets `no-new-privileges`. CubeEgress waits up to 60 seconds for
-`/sys/fs/bpf/ingress_sessions`.
+same map at `/sys/fs/bpf/cube-egress/ingress_sessions`. After the
+subdirectory is mounted, CubeEgress sees `/sys/fs/bpf/ingress_sessions`.
+After opening that map, the master process allows only
+`BPF_MAP_LOOKUP_ELEM` and `BPF_OBJ_GET`; workers inherit the map fd
+and may only lookup. The one-click start path also sets
+`no-new-privileges`. The Kubernetes chart sets CubeEgress
+`seccompProfile: RuntimeDefault`. Docker and containerd RuntimeDefault
+allow `bpf()` when the container has `CAP_SYS_ADMIN`. CubeEgress waits
+up to 60 seconds for the host export pin
+`/sys/fs/bpf/cube-egress/ingress_sessions` (container path
+`/sys/fs/bpf/ingress_sessions`).
 If that pin is still missing, startup fails and CubeEgress does not
 serve L7 traffic. After Cubelet recover re-attaches the TAP program,
-it converges L7 rows to `/58` and bumps `policy_version` so established
-L7 sessions restamp `l3_fallback`:
+it converges leftover `/56` and `/48` L7 rows to `/58` and bumps
+`policy_version` so established L7 sessions restamp `l3_fallback`:
 
 ```bash
 cd CubeEgress && make build         # rebuilds the image
