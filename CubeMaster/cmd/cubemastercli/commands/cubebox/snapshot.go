@@ -13,6 +13,7 @@ import (
 	"math/rand"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"text/tabwriter"
@@ -44,7 +45,8 @@ type snapshotResponse struct {
 
 type snapshotListResponse struct {
 	*types.Res
-	Data []*snapshotResource `json:"data,omitempty"`
+	Data      []*snapshotResource `json:"data,omitempty"`
+	NextToken string              `json:"next_token,omitempty"`
 }
 
 type snapshotResource struct {
@@ -198,13 +200,18 @@ var SnapshotListCommand = cli.Command{
 	Aliases: []string{"ls"},
 	Usage:   "list runtime snapshots",
 	Flags: []cli.Flag{
+		cli.StringFlag{Name: "next-token", Usage: "pagination token from the previous response"},
 		cli.BoolFlag{Name: "json", Usage: "print raw json response"},
 		cli.StringFlag{Name: "output,o", Usage: "output format, set to wide for more columns"},
 	},
 	Action: func(c *cli.Context) error {
+		endpoint := "/cube/snapshot"
+		if token := c.String("next-token"); token != "" {
+			endpoint += "?next_token=" + url.QueryEscape(token)
+		}
 		rsp := &snapshotListResponse{}
 		requestID := uuid.NewString()
-		if err := doSnapshotReq(c, http.MethodGet, "/cube/snapshot", requestID, nil, rsp); err != nil {
+		if err := doSnapshotReq(c, http.MethodGet, endpoint, requestID, nil, rsp); err != nil {
 			return err
 		}
 		if err := ensureSuccessRet(rsp.Ret); err != nil {
@@ -234,7 +241,13 @@ var SnapshotListCommand = cli.Command{
 			}
 			fmt.Fprintln(w, row)
 		}
-		return w.Flush()
+		if err := w.Flush(); err != nil {
+			return err
+		}
+		if rsp.NextToken != "" {
+			fmt.Fprintf(cli.ErrWriter, "Next page: --next-token %s\n", rsp.NextToken)
+		}
+		return nil
 	},
 }
 

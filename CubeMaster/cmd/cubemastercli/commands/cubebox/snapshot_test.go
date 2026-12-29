@@ -13,8 +13,61 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli"
 )
+
+func TestSnapshotListPagination(t *testing.T) {
+	const hint = "Next page: --next-token 20\n"
+	for _, tt := range []struct {
+		name     string
+		args     []string
+		query    string
+		wantID   string
+		wantHint string
+	}{
+		{"default", nil, "", "snap-21", hint},
+		{"wide", []string{"--output", "wide"}, "", "snap-21", hint},
+		{"json", []string{"--json"}, "", "snap-21", ""},
+		{"last page", []string{"--next-token", "20"}, "next_token=20", "snap-01", ""},
+		{"last page json", []string{"--next-token", "20", "--json"}, "next_token=20", "snap-01", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			original, stderr := http.DefaultClient, cli.ErrWriter
+			defer func() { http.DefaultClient, cli.ErrWriter = original, stderr }()
+			var hints strings.Builder
+			cli.ErrWriter = &hints
+			http.DefaultClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				require.Equal(t, http.MethodGet, req.Method)
+				require.Equal(t, "/cube/snapshot", req.URL.Path)
+				require.Equal(t, tt.query, req.URL.RawQuery)
+				body := `{"ret":{"ret_code":200},"data":[{"snapshot_id":"snap-21"}],"next_token":"20"}`
+				if tt.query != "" {
+					body = `{"ret":{"ret_code":200},"data":[{"snapshot_id":"snap-01"}]}`
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+			})}
+
+			args := append([]string{"--address", "127.0.0.1", "--port", "8089"}, tt.args...)
+			ctx := newDeleteCommandContext(t, SnapshotListCommand, args)
+			out := captureStdout(t, func() {
+				require.NoError(t, SnapshotListCommand.Action.(func(*cli.Context) error)(ctx))
+			})
+			require.Equal(t, tt.wantHint, hints.String())
+			require.NotContains(t, out, "--next-token")
+			require.Contains(t, out, tt.wantID)
+			if ctx.Bool("json") {
+				var rsp map[string]any
+				require.NoError(t, json.Unmarshal([]byte(out), &rsp))
+				if tt.query == "" {
+					require.Equal(t, "20", rsp["next_token"])
+				} else {
+					require.NotContains(t, rsp, "next_token")
+				}
+			}
+		})
+	}
+}
 
 func TestSnapshotDeleteCommand(t *testing.T) {
 	for _, tt := range []struct {
