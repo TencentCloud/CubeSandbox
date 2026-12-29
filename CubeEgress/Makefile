@@ -33,6 +33,7 @@ test-lua:
 		test -n "$$LUA_BIN" || { echo "error: lua or luajit not installed"; exit 1; }; \
 		$$LUA_BIN tests/port_scheme_test.lua && \
 		$$LUA_BIN tests/port_scheme_extra_test.lua && \
+		$$LUA_BIN tests/redactor_test.lua && \
 		$$LUA_BIN tests/metrics_test.lua
 
 .PHONY: test-websocket
