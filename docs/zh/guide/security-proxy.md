@@ -197,7 +197,10 @@ deny 命中时 CubeEgress 直接返回 HTTP 403，不连接上游。沙箱可能
 会按 CubeVS 写在 ingress session 上的 L3 结果处理。这个结果是沙箱的 L3 判定：
 先看 `allow_out`，再看 `deny_out`，最后才是默认放行。这样当 `a.vip.com` 已经把共享
 IP 变成 L7 拦截时，`b.vip.com` 仍可沿用沙箱的 L3 判定。回落只执行这次
-L3 放行或拒绝，不会再跑 L7 的 `inject`、`method`、`path` 或按规则审计。SNI、Host
+L3 放行或拒绝，不会再跑 L7 的 `inject`、`method`、`path` 或按规则审计。
+共享 IP 上，L7 规则只约束它点名的身份。SNI、Host 和目的 IP 都不是 L7 目标的请求，
+跟随沙箱的 L3 判定。访客可以自行设置 SNI 和 Host，因此这些 L7 动作不是未点名身份的出站边界。
+SNI、Host
 或目的 IP 命中任意规则的 `host` 或 `sni`（包括 deny 规则）时，该请求就是 L7 目标。
 CubeEgress 会忽略请求 Host 和 SNI 上的一个 DNS 尾点，因此 `a.vip.com.` 与
 `a.vip.com` 是同一个 L7 身份。规则同时省略 `host` 和 `sni` 时，不会把任何请求当成
@@ -549,9 +552,14 @@ server {
 **3) 重新构建并重启：**
 
 lua 文件是烘进 cube-egress 容器镜像的。节点已经升到本版本后，
-重新构建镜像并重启服务即可。已安装的 systemd 启动路径会只读挂载
-`/sys/fs/bpf`，并授予 `CAP_SYS_ADMIN`，这样保持 root 的 worker
-才能查找 `ingress_sessions`。CubeEgress 最多等待
+重新构建镜像并重启服务即可。已安装的 systemd 启动路径只把 bpffs
+子目录 `/sys/fs/bpf/cube-egress` 只读挂到容器内的 `/sys/fs/bpf`，
+并授予 `CAP_SYS_ADMIN`，这样保持 root 的 worker 才能查找
+`ingress_sessions`。Cubelet 仍把这张表 pin 在
+`/sys/fs/bpf/ingress_sessions`，并在该子目录再 pin 同一张表。
+master 打开这张表后，只允许 `BPF_MAP_LOOKUP_ELEM` 和 `BPF_OBJ_GET`；
+worker 继承该 fd，并且只能做 lookup。一键启动路径还会设置
+`no-new-privileges`。CubeEgress 最多等待
 60 秒，直到 `/sys/fs/bpf/ingress_sessions` 出现。超时后仍找不到这张表时，
 启动失败，CubeEgress 不再处理 L7 流量。Cubelet recover 重新挂上 TAP
 程序后，会把 L7 行收敛到 `/58`，并递增 `policy_version`，让已建立的

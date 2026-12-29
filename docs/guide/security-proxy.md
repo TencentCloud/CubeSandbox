@@ -226,7 +226,11 @@ That verdict is the sandbox L3 result: `allow_out`, then `deny_out`, then
 default allow. That is what lets `b.vip.com` keep the sandbox L3 verdict
 when another domain such as `a.vip.com` has already made the shared IP an
 L7 intercept. Fallback only applies that L3 allow or deny. It does not
-run L7 `inject`, `method`, `path`, or per-rule audit. A request is an
+run L7 `inject`, `method`, `path`, or per-rule audit. On a shared IP,
+L7 rules constrain only the identities they name. A request whose SNI,
+Host, and destination IP are not L7 targets follows the sandbox L3
+verdict. The guest can set SNI and Host, so those L7 actions are not
+an egress boundary for unnamed identities. A request is an
 L7 target when its SNI, Host, or destination IP matches any rule `host`
 or `sni`, including deny rules. CubeEgress ignores one trailing DNS dot
 on the request Host and SNI, so `a.vip.com.` is the same L7 identity as
@@ -636,10 +640,16 @@ server {
 
 The lua files are baked into the cube-egress container image.
 After the node is already on this release, rebuild the image and
-restart the unit. The installed systemd start path already mounts
-`/sys/fs/bpf` read-only and grants `CAP_SYS_ADMIN` so workers that
-stay root can look up `ingress_sessions`.
-CubeEgress waits up to 60 seconds for `/sys/fs/bpf/ingress_sessions`.
+restart the unit. The installed systemd start path mounts only the bpffs subdirectory
+`/sys/fs/bpf/cube-egress` at `/sys/fs/bpf` read-only and grants
+`CAP_SYS_ADMIN` so workers that stay root can look up
+`ingress_sessions`. Cubelet still pins that map at
+`/sys/fs/bpf/ingress_sessions` and publishes a second pin of the
+same map under the subdirectory. After opening that map, the master
+process allows only `BPF_MAP_LOOKUP_ELEM` and `BPF_OBJ_GET`; workers
+inherit the map fd and may only lookup. The one-click start path
+also sets `no-new-privileges`. CubeEgress waits up to 60 seconds for
+`/sys/fs/bpf/ingress_sessions`.
 If that pin is still missing, startup fails and CubeEgress does not
 serve L7 traffic. After Cubelet recover re-attaches the TAP program,
 it converges L7 rows to `/58` and bumps `policy_version` so established
