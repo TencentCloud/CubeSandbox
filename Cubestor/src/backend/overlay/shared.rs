@@ -37,8 +37,24 @@ use crate::io_util::{
 use crate::observe;
 
 const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
+const EXT4_SUPER_MAGIC: i64 = 0xef53;
+const XFS_SUPER_MAGIC: i64 = 0x5846_5342;
+const BTRFS_SUPER_MAGIC: i64 = 0x9123_683e;
+const TMPFS_SUPER_MAGIC: i64 = 0x0102_1994;
+const RAMFS_SUPER_MAGIC: i64 = 0x8584_58f6;
+const OVERLAYFS_SUPER_MAGIC: i64 = 0x794c_7630;
+const F2FS_SUPER_MAGIC: i64 = 0xf2f5_2010;
+const ZFS_SUPER_MAGIC: i64 = 0x2fc1_2fc1;
+const PROC_SUPER_MAGIC: i64 = 0x9fa0;
+const SYSFS_SUPER_MAGIC: i64 = 0x6265_6572;
 const REOPEN_BACKOFF: Duration = Duration::from_millis(20);
 const REOPEN_BACKOFF_MAX: Duration = Duration::from_millis(200);
+/// Default upper bound on control-plane (`open_volume` / `list_volumes` /
+/// `finish_open`) retry waits when data-plane `shared-io-timeout` is `0`
+/// (unlimited), preventing NVMe/NBD handshake pools and `ublk` control threads
+/// from stalling indefinitely while holding local volume locks. Explicit
+/// positive `shared-io-timeout` values are respected as configured.
+pub const CONTROL_PLANE_RETRY_TIMEOUT: Duration = Duration::from_secs(10);
 const HEALTHY_ENOENT_CONFIRMATIONS: u32 = 2;
 /// Maximum retries on persistent `EIO` when the mount or external store
 /// repeatedly confirms itself healthy on the same mount generation.
@@ -46,6 +62,42 @@ const HEALTHY_EIO_RETRIES: u32 = 2;
 /// Hard ceiling on consecutive same-mount retries for any persistent error so
 /// a healthy mount can never spin indefinitely under `shared-io-timeout = 0`.
 const HEALTHY_SAME_MOUNT_RETRIES: u32 = 4;
+
+thread_local! {
+    static SHARED_TIMEOUT_CAP: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Scoped cap on shared-storage retry waits for control-plane paths (such as
+/// `finish_open` reading the shared volume header and size) when
+/// `shared-io-timeout = 0` (unlimited), while leaving explicit positive
+/// `shared-io-timeout` values untouched.
+pub struct SharedTimeoutCapGuard {
+    prev: Option<Duration>,
+}
+
+impl SharedTimeoutCapGuard {
+    /// Cap retries to `cap` only when the policy has unlimited (`None`) timeout;
+    /// explicit positive `shared-io-timeout` values stay untouched.
+    pub fn enter_if_unlimited(cap: Duration) -> Self {
+        let prev = SHARED_TIMEOUT_CAP.with(|cell| {
+            let old = cell.get();
+            let next = match old {
+                Some(existing) => Some(existing.min(cap)),
+                None => Some(cap),
+            };
+            cell.set(next);
+            old
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for SharedTimeoutCapGuard {
+    fn drop(&mut self) {
+        SHARED_TIMEOUT_CAP.with(|cell| cell.set(self.prev));
+    }
+}
 
 /// What a shared store can do beyond ranged reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +207,26 @@ impl SharedRetryPolicy {
     #[inline]
     fn is_stopped(&self) -> bool {
         self.shutdown.as_ref().is_some_and(|s| s.is_stopped())
+    }
+
+    fn effective_deadline(&self) -> Option<Instant> {
+        let dur = match self.timeout {
+            Some(t) => Some(t),
+            None => SHARED_TIMEOUT_CAP.with(|cell| cell.get()),
+        };
+        dur.map(|d| Instant::now() + d)
+    }
+
+    fn control_plane_deadline(&self) -> Option<Instant> {
+        let dur = match self.timeout {
+            Some(t) => t,
+            None => SHARED_TIMEOUT_CAP
+                .with(|cell| cell.get())
+                .map_or(CONTROL_PLANE_RETRY_TIMEOUT, |c| {
+                    c.min(CONTROL_PLANE_RETRY_TIMEOUT)
+                }),
+        };
+        Some(Instant::now() + dur)
     }
 
     /// Wait up to `backoff`, capped by `deadline`. Returns `Err(EIO)` if
@@ -630,6 +702,82 @@ fn is_dir_open_wait(err: &io::Error) -> bool {
     is_transient_io(err) || err.raw_os_error() == Some(libc::ENOENT)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StaleStartupKind {
+    None,
+    Fuse,
+    Other,
+}
+
+impl StaleStartupKind {
+    fn record(&mut self, err: &io::Error) -> bool {
+        let was_none = *self == Self::None;
+        let is_fuse_err = matches!(
+            err.raw_os_error(),
+            Some(libc::ENOTCONN) | Some(libc::ECONNABORTED) | Some(libc::ENODEV)
+        );
+        if is_fuse_err {
+            *self = Self::Fuse;
+        } else if was_none {
+            *self = Self::Other;
+        }
+        was_none
+    }
+
+    fn is_stale(self) -> bool {
+        self != Self::None
+    }
+
+    fn accepts(self, fp: &MountFingerprint) -> bool {
+        match self {
+            Self::None => true,
+            // After a FUSE stale error (`ENOTCONN`/`ECONNABORTED`/`ENODEV`),
+            // require a live FUSE filesystem rather than `expect_mountpoint`:
+            // - Rejects bare XFS/ext4/tmpfs even under bind-mounted (`rslave`)
+            //   deployments where `expect_mountpoint` stays true after unmount.
+            // - Accepts subdirectories inside a FUSE mount where
+            //   `expect_mountpoint` is false even when FUSE is healthy.
+            Self::Fuse => fp.expect_fuse,
+            // After a non-FUSE stale error (e.g. `ESTALE` on NFS/SMB/CephFS/
+            // Lustre/GPFS/BeeGFS), reject local underlying filesystems so we do
+            // not latch onto an unmounted local directory, while accepting FUSE
+            // and any remote/distributed filesystem.
+            Self::Other => fp.expect_fuse || !is_local_underlying_fs_type(fp.f_type),
+        }
+    }
+}
+
+fn is_local_underlying_fs_type(f_type: i64) -> bool {
+    matches!(
+        f_type,
+        EXT4_SUPER_MAGIC
+            | XFS_SUPER_MAGIC
+            | BTRFS_SUPER_MAGIC
+            | TMPFS_SUPER_MAGIC
+            | RAMFS_SUPER_MAGIC
+            | OVERLAYFS_SUPER_MAGIC
+            | F2FS_SUPER_MAGIC
+            | ZFS_SUPER_MAGIC
+            | PROC_SUPER_MAGIC
+            | SYSFS_SUPER_MAGIC
+    )
+}
+
+fn is_mount_outage_errno(errno: i32) -> bool {
+    matches!(
+        errno,
+        libc::EBADF
+            | libc::ENOTCONN
+            | libc::ECONNABORTED
+            | libc::ESTALE
+            | libc::ENODEV
+            | libc::ETIMEDOUT
+            | libc::ECONNREFUSED
+            | libc::ECONNRESET
+            | libc::EPIPE
+    )
+}
+
 fn check_fd_type(st: &libc::stat, expect_dir: bool) -> io::Result<()> {
     let kind = st.st_mode & libc::S_IFMT;
     let want = if expect_dir {
@@ -869,18 +1017,18 @@ struct SharedMountState {
 impl SharedMountState {
     fn open(path: PathBuf, policy: SharedRetryPolicy) -> io::Result<Self> {
         let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
-        let deadline = policy.timeout.map(|d| Instant::now() + d);
+        let deadline = policy.effective_deadline();
         let mut backoff = REOPEN_BACKOFF;
-        let mut saw_stale_mount = false;
+        let mut stale_kind = StaleStartupKind::None;
         let (canonical_path, fd, st, fingerprint) = loop {
             let opened = match open_path(&path, flags, 0) {
                 Ok(fd) => fd,
                 Err(err)
                     if !policy.is_fast_fail()
-                        && (is_stale_io(&err) || (saw_stale_mount && is_dir_open_wait(&err))) =>
+                        && (is_stale_io(&err)
+                            || (stale_kind.is_stale() && is_dir_open_wait(&err))) =>
                 {
-                    if !saw_stale_mount {
-                        saw_stale_mount = true;
+                    if stale_kind.record(&err) {
                         observe::warn(format_args!(
                             "shared directory {} is stale at startup ({}), waiting for remount",
                             path.display(),
@@ -897,10 +1045,10 @@ impl SharedMountState {
                 Ok(st) => st,
                 Err(err)
                     if !policy.is_fast_fail()
-                        && (is_stale_io(&err) || (saw_stale_mount && is_transient_io(&err))) =>
+                        && (is_stale_io(&err)
+                            || (stale_kind.is_stale() && is_transient_io(&err))) =>
                 {
-                    if !saw_stale_mount {
-                        saw_stale_mount = true;
+                    if stale_kind.record(&err) {
                         observe::warn(format_args!(
                             "shared directory {} is stale at startup ({}), waiting for remount",
                             path.display(),
@@ -918,10 +1066,10 @@ impl SharedMountState {
                 Ok(fp) => fp,
                 Err(err)
                     if !policy.is_fast_fail()
-                        && (is_stale_io(&err) || (saw_stale_mount && is_transient_io(&err))) =>
+                        && (is_stale_io(&err)
+                            || (stale_kind.is_stale() && is_transient_io(&err))) =>
                 {
-                    if !saw_stale_mount {
-                        saw_stale_mount = true;
+                    if stale_kind.record(&err) {
                         observe::warn(format_args!(
                             "shared directory {} is stale at startup ({}), waiting for remount",
                             path.display(),
@@ -934,10 +1082,10 @@ impl SharedMountState {
                 }
                 Err(err) => return Err(err),
             };
-            if saw_stale_mount && !fingerprint.expect_mountpoint {
+            if !stale_kind.accepts(&fingerprint) {
                 // The stale mount was detached (e.g. `fusermount -uz`) and the
-                // replacement mount is not up yet. Do not latch onto the bare
-                // underlying directory.
+                // replacement remote/FUSE mount is not up yet. Do not latch onto
+                // the bare or bind-mounted underlying local directory.
                 policy.sleep_or_abort(backoff, deadline)?;
                 backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
                 continue;
@@ -946,10 +1094,10 @@ impl SharedMountState {
                 Ok(p) => p,
                 Err(err)
                     if !policy.is_fast_fail()
-                        && (is_stale_io(&err) || (saw_stale_mount && is_dir_open_wait(&err))) =>
+                        && (is_stale_io(&err)
+                            || (stale_kind.is_stale() && is_dir_open_wait(&err))) =>
                 {
-                    if !saw_stale_mount {
-                        saw_stale_mount = true;
+                    if stale_kind.record(&err) {
                         observe::warn(format_args!(
                             "shared directory {} is stale at startup ({}), waiting for remount",
                             path.display(),
@@ -962,7 +1110,7 @@ impl SharedMountState {
                 }
                 Err(err) => return Err(err),
             };
-            if saw_stale_mount {
+            if stale_kind.is_stale() {
                 observe::warn(format_args!(
                     "shared directory {} remounted at startup (dev {}, mnt_id {:?})",
                     canonical_path.display(),
@@ -1118,7 +1266,7 @@ impl SharedMountState {
         retry_enoent_if_unhealthy: bool,
         mut op: impl FnMut(RawFd) -> io::Result<T>,
     ) -> io::Result<(T, DirSlot)> {
-        let deadline = self.policy.timeout.map(|d| Instant::now() + d);
+        let deadline = self.policy.control_plane_deadline();
         let mut backoff = REOPEN_BACKOFF;
         let mut fast_reopened = false;
         let mut spins = 0u32;
@@ -1518,6 +1666,10 @@ enum VolumeReopenResult {
     ReopenedRemount,
     WaitUnhealthy,
     WaitTransient(io::Error),
+    /// Per-volume transient error (e.g. `EIO`) observed while the shared mount
+    /// or external store itself remains healthy; counted against healthy retry
+    /// caps without poisoning global `RecoveryState`.
+    HealthyTransient(io::Error),
     HealthyMissing,
     Fatal(io::Error),
 }
@@ -1555,6 +1707,16 @@ impl DirectoryVolume {
         }
     }
 
+    fn classify_volume_transient(&self, err: io::Error) -> VolumeReopenResult {
+        if is_stale_io(&err) || !self.mount.is_mount_currently_healthy() {
+            VolumeReopenResult::WaitUnhealthy
+        } else if err.raw_os_error() == Some(libc::EIO) {
+            VolumeReopenResult::HealthyTransient(err)
+        } else {
+            VolumeReopenResult::WaitTransient(err)
+        }
+    }
+
     fn verify_remount_header(
         &self,
         fd: RawFd,
@@ -1579,7 +1741,7 @@ impl DirectoryVolume {
                     )));
                 }
                 if is_transient_io(&io_err) {
-                    return Err(VolumeReopenResult::WaitTransient(io_err));
+                    return Err(self.classify_volume_transient(io_err));
                 }
                 return Err(VolumeReopenResult::Fatal(io::Error::other(
                     "shared path identity changed",
@@ -1621,13 +1783,13 @@ impl DirectoryVolume {
                 }
                 return VolumeReopenResult::HealthyMissing;
             }
-            Err(err) if is_transient_io(&err) => return VolumeReopenResult::WaitTransient(err),
+            Err(err) if is_transient_io(&err) => return self.classify_volume_transient(err),
             Err(err) => return VolumeReopenResult::Fatal(err),
         };
 
         let st = match fstat_fd(opened.as_raw_fd()) {
             Ok(st) => st,
-            Err(err) if is_transient_io(&err) => return VolumeReopenResult::WaitTransient(err),
+            Err(err) if is_transient_io(&err) => return self.classify_volume_transient(err),
             Err(err) => return VolumeReopenResult::Fatal(err),
         };
         if let Err(err) = check_fd_type(&st, false) {
@@ -1640,7 +1802,12 @@ impl DirectoryVolume {
         };
         let remounted = dir_snap.mount_gen != prev_mount_gen;
         if remounted {
-            if st.st_ino as u64 != expected_ino {
+            // FUSE filesystems (and remounted object-backed FUSE mounts) may
+            // reassign synthetic inode numbers across remounts. When the volume
+            // header identity is pinned, validate the volume via its Cubestor
+            // header (name, UUID, layout, min_len) rather than rejecting a
+            // changed `st_ino`; fall back to `st_ino` only for unpinned handles.
+            if read_unpoison(&self.identity).is_none() && st.st_ino as u64 != expected_ino {
                 return VolumeReopenResult::Fatal(io::Error::other("shared path identity changed"));
             }
             if let Err(res) = self.verify_remount_header(opened.as_raw_fd(), &st) {
@@ -1673,7 +1840,7 @@ impl DirectoryVolume {
                 let err = io::Error::last_os_error();
                 let _ = unsafe { libc::flock(old, libc::LOCK_EX) };
                 if is_transient_io(&err) {
-                    return VolumeReopenResult::WaitTransient(err);
+                    return self.classify_volume_transient(err);
                 }
                 return VolumeReopenResult::Fatal(err);
             }
@@ -1682,6 +1849,7 @@ impl DirectoryVolume {
         slot.epoch = slot.epoch.wrapping_add(1);
         slot.mount_gen = dir_snap.mount_gen;
         slot.dev = st.st_dev as u64;
+        slot.ino = st.st_ino as u64;
         self.mount_gen.store(dir_snap.mount_gen, Ordering::Release);
         if remounted {
             VolumeReopenResult::ReopenedRemount
@@ -1699,7 +1867,7 @@ impl DirectoryVolume {
 
     fn with_vol_fd<T>(&self, mut op: impl FnMut(RawFd) -> io::Result<T>) -> io::Result<T> {
         let policy = &self.mount.policy;
-        let deadline = policy.timeout.map(|d| Instant::now() + d);
+        let deadline = policy.effective_deadline();
         let mut backoff = REOPEN_BACKOFF;
         let mut fast_reopened = false;
         let mut spins = 0u32;
@@ -1753,6 +1921,23 @@ impl DirectoryVolume {
                                 self.wait_or_defer(wait, deadline)?;
                                 continue;
                             }
+                            VolumeReopenResult::HealthyTransient(reopen_err) => {
+                                probe.mark_healthy();
+                                healthy_enoent = 0;
+                                same_mount_retries += 1;
+                                let reopen_is_eio = reopen_err.raw_os_error() == Some(libc::EIO);
+                                if reopen_is_eio {
+                                    healthy_eio += 1;
+                                }
+                                if (reopen_is_eio && healthy_eio >= HEALTHY_EIO_RETRIES)
+                                    || same_mount_retries >= HEALTHY_SAME_MOUNT_RETRIES
+                                {
+                                    return Err(reopen_err);
+                                }
+                                policy.sleep_or_abort(backoff, deadline)?;
+                                backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
+                                continue;
+                            }
                             VolumeReopenResult::HealthyMissing => {
                                 probe.mark_healthy();
                                 healthy_enoent += 1;
@@ -1790,6 +1975,23 @@ impl DirectoryVolume {
                         self.wait_or_defer(wait, deadline)?;
                         continue;
                     }
+                    VolumeReopenResult::HealthyTransient(reopen_err) => {
+                        self.mount.recovery.mark_healthy();
+                        healthy_enoent = 0;
+                        same_mount_retries += 1;
+                        let reopen_is_eio = reopen_err.raw_os_error() == Some(libc::EIO);
+                        if reopen_is_eio {
+                            healthy_eio += 1;
+                        }
+                        if (reopen_is_eio && healthy_eio >= HEALTHY_EIO_RETRIES)
+                            || same_mount_retries >= HEALTHY_SAME_MOUNT_RETRIES
+                        {
+                            return Err(reopen_err);
+                        }
+                        policy.sleep_or_abort(backoff, deadline)?;
+                        backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
+                        continue;
+                    }
                     VolumeReopenResult::HealthyMissing => {
                         healthy_enoent += 1;
                         if healthy_enoent >= HEALTHY_ENOENT_CONFIRMATIONS {
@@ -1819,7 +2021,8 @@ impl DirectoryVolume {
                                 VolumeReopenResult::HealthyMissing => {
                                     return Err(io::Error::from_raw_os_error(libc::ENOENT));
                                 }
-                                VolumeReopenResult::WaitTransient(reopen_err) => {
+                                VolumeReopenResult::WaitTransient(reopen_err)
+                                | VolumeReopenResult::HealthyTransient(reopen_err) => {
                                     return Err(reopen_err);
                                 }
                                 VolumeReopenResult::WaitUnhealthy => return Err(err),
@@ -1888,6 +2091,23 @@ impl DirectoryVolume {
                                 return Err(io::Error::from_raw_os_error(libc::EIO));
                             };
                             self.wait_or_defer(wait, deadline)?;
+                        }
+                        VolumeReopenResult::HealthyTransient(reopen_err) => {
+                            self.mount.recovery.mark_healthy();
+                            healthy_enoent = 0;
+                            same_mount_retries += 1;
+                            let reopen_is_eio =
+                                is_eio || reopen_err.raw_os_error() == Some(libc::EIO);
+                            if reopen_is_eio {
+                                healthy_eio += 1;
+                            }
+                            if (reopen_is_eio && healthy_eio >= HEALTHY_EIO_RETRIES)
+                                || same_mount_retries >= HEALTHY_SAME_MOUNT_RETRIES
+                            {
+                                return Err(reopen_err);
+                            }
+                            policy.sleep_or_abort(backoff, deadline)?;
+                            backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
                         }
                         VolumeReopenResult::HealthyMissing => {
                             self.mount.recovery.mark_healthy();
@@ -2049,8 +2269,9 @@ impl RecoveringSharedStore {
     }
 
     fn retry_readonly_op<T>(&self, mut op: impl FnMut() -> Result<T>) -> Result<T> {
-        let deadline = self.policy.timeout.map(|d| Instant::now() + d);
+        let deadline = self.policy.control_plane_deadline();
         let mut backoff = REOPEN_BACKOFF;
+        let mut healthy_eio = 0u32;
         loop {
             match op() {
                 Ok(val) => {
@@ -2066,6 +2287,15 @@ impl RecoveringSharedStore {
                     }
                     if !is_transient_errno(err.errno) {
                         return Err(err);
+                    }
+                    if is_mount_outage_errno(err.errno) {
+                        healthy_eio = 0;
+                        let _ = self.recovery.record_unhealthy(&self.policy);
+                    } else if err.errno == libc::EIO {
+                        healthy_eio += 1;
+                        if healthy_eio > HEALTHY_EIO_RETRIES {
+                            return Err(err);
+                        }
                     }
                     if self.policy.sleep_or_abort(backoff, deadline).is_err() {
                         return Err(Error::eio(err.message));
@@ -2153,6 +2383,14 @@ impl RecoveringSharedVolume {
         (Arc::clone(&slot.vol), slot.epoch)
     }
 
+    fn classify_external_transient(err: io::Error) -> VolumeReopenResult {
+        if err.raw_os_error() == Some(libc::EIO) {
+            VolumeReopenResult::HealthyTransient(err)
+        } else {
+            VolumeReopenResult::WaitTransient(err)
+        }
+    }
+
     fn verify_reopen_header(
         &self,
         vol: &dyn SharedVolume,
@@ -2164,7 +2402,7 @@ impl RecoveringSharedVolume {
         let len = match vol.get_size() {
             Ok(len) => len,
             Err(err) if is_transient_io(&err) => {
-                return Err(VolumeReopenResult::WaitTransient(err));
+                return Err(Self::classify_external_transient(err));
             }
             Err(err) => return Err(VolumeReopenResult::Fatal(err)),
         };
@@ -2182,7 +2420,7 @@ impl RecoveringSharedVolume {
                     )));
                 }
                 if is_transient_errno(err.errno) {
-                    return Err(VolumeReopenResult::WaitTransient(
+                    return Err(Self::classify_external_transient(
                         io::Error::from_raw_os_error(err.errno),
                     ));
                 }
@@ -2212,7 +2450,7 @@ impl RecoveringSharedVolume {
             Ok(vol) => vol,
             Err(err) if err.errno == libc::ENOENT => return VolumeReopenResult::HealthyMissing,
             Err(err) if is_transient_errno(err.errno) => {
-                return VolumeReopenResult::WaitTransient(io::Error::from_raw_os_error(err.errno));
+                return Self::classify_external_transient(io::Error::from_raw_os_error(err.errno));
             }
             Err(err) => {
                 return VolumeReopenResult::Fatal(io::Error::from_raw_os_error(err.errno));
@@ -2252,7 +2490,7 @@ impl RecoveringSharedVolume {
 
     fn with_vol<T>(&self, mut op: impl FnMut(&dyn SharedVolume) -> io::Result<T>) -> io::Result<T> {
         let policy = &self.policy;
-        let deadline = policy.timeout.map(|d| Instant::now() + d);
+        let deadline = policy.effective_deadline();
         let mut backoff = REOPEN_BACKOFF;
         let mut fast_reopened = false;
         let mut spins = 0u32;
@@ -2302,6 +2540,23 @@ impl RecoveringSharedVolume {
                                 self.wait_or_defer(wait, deadline)?;
                                 continue;
                             }
+                            VolumeReopenResult::HealthyTransient(reopen_err) => {
+                                probe.mark_healthy();
+                                healthy_enoent = 0;
+                                healthy_reopens += 1;
+                                let reopen_is_eio = reopen_err.raw_os_error() == Some(libc::EIO);
+                                if reopen_is_eio {
+                                    healthy_eio += 1;
+                                }
+                                if (reopen_is_eio && healthy_eio >= HEALTHY_EIO_RETRIES)
+                                    || healthy_reopens >= HEALTHY_SAME_MOUNT_RETRIES
+                                {
+                                    return Err(reopen_err);
+                                }
+                                policy.sleep_or_abort(backoff, deadline)?;
+                                backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
+                                continue;
+                            }
                             VolumeReopenResult::HealthyMissing => {
                                 probe.mark_healthy();
                                 healthy_enoent += 1;
@@ -2338,7 +2593,8 @@ impl RecoveringSharedVolume {
                                 VolumeReopenResult::HealthyMissing => {
                                     return Err(io::Error::from_raw_os_error(libc::ENOENT));
                                 }
-                                VolumeReopenResult::WaitTransient(reopen_err) => {
+                                VolumeReopenResult::WaitTransient(reopen_err)
+                                | VolumeReopenResult::HealthyTransient(reopen_err) => {
                                     return Err(reopen_err);
                                 }
                                 VolumeReopenResult::WaitUnhealthy => return Err(err),
@@ -2397,6 +2653,23 @@ impl RecoveringSharedVolume {
                                 return Err(io::Error::from_raw_os_error(libc::EIO));
                             };
                             self.wait_or_defer(wait, deadline)?;
+                        }
+                        VolumeReopenResult::HealthyTransient(reopen_err) => {
+                            self.recovery.mark_healthy();
+                            healthy_enoent = 0;
+                            healthy_reopens += 1;
+                            let reopen_is_eio =
+                                is_eio || reopen_err.raw_os_error() == Some(libc::EIO);
+                            if reopen_is_eio {
+                                healthy_eio += 1;
+                            }
+                            if (reopen_is_eio && healthy_eio >= HEALTHY_EIO_RETRIES)
+                                || healthy_reopens >= HEALTHY_SAME_MOUNT_RETRIES
+                            {
+                                return Err(reopen_err);
+                            }
+                            policy.sleep_or_abort(backoff, deadline)?;
+                            backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
                         }
                         VolumeReopenResult::HealthyMissing => {
                             self.recovery.mark_healthy();
@@ -3439,6 +3712,171 @@ mod tests {
         vol.read_at(0, &mut buf).unwrap();
         assert_eq!(&buf, b"fuse-aborted");
         assert_eq!(vol.mount_generation(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_startup_kind_rejects_bind_mounted_local_fs_and_accepts_fuse_subdir() {
+        let local_bind_mount = MountFingerprint {
+            f_type: 0x5846_5342, // XFS_SUPER_MAGIC
+            fstype: Some("xfs".into()),
+            expect_fuse: false,
+            expect_mountpoint: true,
+            initial_mnt_id: Some(10),
+            initial_dev: 1,
+            initial_ino: 2,
+        };
+        let fuse_subdir = MountFingerprint {
+            f_type: FUSE_SUPER_MAGIC,
+            fstype: Some("fuse.juicefs".into()),
+            expect_fuse: true,
+            expect_mountpoint: false,
+            initial_mnt_id: Some(20),
+            initial_dev: 3,
+            initial_ino: 4,
+        };
+        let nfs_subdir = MountFingerprint {
+            f_type: 0x6969, // NFS_SUPER_MAGIC
+            fstype: Some("nfs4".into()),
+            expect_fuse: false,
+            expect_mountpoint: false,
+            initial_mnt_id: Some(30),
+            initial_dev: 5,
+            initial_ino: 6,
+        };
+        let gpfs_subdir = MountFingerprint {
+            f_type: 0x4750_4653, // GPFS_SUPER_MAGIC
+            fstype: Some("gpfs".into()),
+            expect_fuse: false,
+            expect_mountpoint: false,
+            initial_mnt_id: Some(40),
+            initial_dev: 7,
+            initial_ino: 8,
+        };
+
+        let mut fuse_stale = StaleStartupKind::None;
+        assert!(fuse_stale.record(&io::Error::from_raw_os_error(libc::ENOTCONN)));
+        assert_eq!(fuse_stale, StaleStartupKind::Fuse);
+        assert!(!fuse_stale.accepts(&local_bind_mount));
+        assert!(fuse_stale.accepts(&fuse_subdir));
+
+        let mut estale = StaleStartupKind::None;
+        assert!(estale.record(&io::Error::from_raw_os_error(libc::ESTALE)));
+        assert_eq!(estale, StaleStartupKind::Other);
+        assert!(!estale.accepts(&local_bind_mount));
+        assert!(estale.accepts(&fuse_subdir));
+        assert!(estale.accepts(&nfs_subdir));
+        assert!(estale.accepts(&gpfs_subdir));
+    }
+
+    #[test]
+    fn daemon_remount_accepts_changed_inode_with_matching_header() {
+        let dir = temp_dir("daemon-remount-changed-ino");
+        let path = dir.join("vol");
+        let (info, required) = write_cubestor_shared_file(&path, "vol", 4096);
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let store = DirectoryShared::open_with_policy(
+            &dir,
+            SharedRetryPolicy::daemon(Some(Duration::from_secs(2)), shutdown),
+        )
+        .unwrap();
+        let volume = store
+            .open_file("vol", libc::O_RDONLY | libc::O_CLOEXEC, 0)
+            .unwrap();
+        volume.pin_header_identity(&info, required);
+        let old_ino = read_unpoison(&volume.slot).ino;
+
+        // Replace file with a brand-new inode carrying the exact same Cubestor
+        // header (simulating a FUSE remount that reassigns synthetic inodes).
+        let replacement = dir.join(".vol.new");
+        std::fs::copy(&path, &replacement).unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        let new_ino = fstat_fd(std::fs::File::open(&path).unwrap().as_raw_fd())
+            .unwrap()
+            .st_ino as u64;
+        assert_ne!(old_ino, new_ino);
+
+        store.mount.set_test_remount(999_003, 777_003);
+        volume.poison().unwrap();
+
+        let mut hdr = [0u8; 8];
+        volume
+            .read_at(
+                crate::backend::overlay::format::CUBESTOR_OFF_MAGIC as u64,
+                &mut hdr,
+            )
+            .unwrap();
+        assert_eq!(&hdr, crate::backend::overlay::format::CUBESTOR_MAGIC);
+        assert_eq!(volume.mount_generation(), 2);
+        assert_eq!(read_unpoison(&volume.slot).ino, new_ino);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovering_store_caps_eio_and_does_not_poison_global_recovery() {
+        let dir = temp_dir("recovering-eio-cap");
+        std::fs::write(dir.join("vol"), b"eio-test").unwrap();
+        let raw = FaultyStore::new(&dir);
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let recovering = RecoveringSharedStore::new(
+            Arc::clone(&raw) as Arc<dyn SharedStore>,
+            SharedRetryPolicy::daemon(None, shutdown),
+        );
+
+        // Persistent EIO during control-plane open_volume must be capped even
+        // when `shared-io-timeout = 0` (unlimited) and must not trip global recovery.
+        *lock_unpoison(&raw.open_errno) = Some(libc::EIO);
+        let started = Instant::now();
+        let err = recovering.open_volume("vol", false).err().unwrap();
+        assert_eq!(err.errno, libc::EIO);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(!recovering.recovery.is_recovering());
+
+        // Persistent EIO during volume reopen must also be capped without
+        // marking global RecoveryState unhealthy.
+        *lock_unpoison(&raw.open_errno) = None;
+        *lock_unpoison(&raw.fail_reads_with) = Some(libc::EIO);
+        let vol = recovering.open_volume("vol", false).unwrap();
+        *lock_unpoison(&raw.open_errno) = Some(libc::EIO);
+
+        let started = Instant::now();
+        let err = vol.read_at(0, &mut [0u8; 8]).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(!recovering.recovery.is_recovering());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn control_plane_timeout_cap_bounds_unlimited_daemon_policy() {
+        let dir = temp_dir("control-plane-cap");
+        std::fs::write(dir.join("vol"), b"bounded").unwrap();
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let store =
+            DirectoryShared::open_with_policy(&dir, SharedRetryPolicy::daemon(None, shutdown))
+                .unwrap();
+        let vol = store
+            .open_file("vol", libc::O_RDONLY | libc::O_CLOEXEC, 0)
+            .unwrap();
+        store.mount.set_test_unmounted(true);
+        vol.poison().unwrap();
+
+        let _cap = SharedTimeoutCapGuard::enter_if_unlimited(Duration::from_millis(80));
+        let started = Instant::now();
+        let err = vol.read_at(0, &mut [0u8; 7]).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        // Explicit positive timeouts are respected without being truncated.
+        let explicit = SharedRetryPolicy::daemon(
+            Some(Duration::from_secs(30)),
+            Arc::new(ShutdownSignal::new()),
+        );
+        let d = explicit.control_plane_deadline().unwrap();
+        assert!(d.saturating_duration_since(Instant::now()) > Duration::from_secs(20));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

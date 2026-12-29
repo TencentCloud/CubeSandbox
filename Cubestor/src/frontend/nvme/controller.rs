@@ -30,6 +30,9 @@ const NQN_MAX: usize = 223;
 const SUCCESS: u16 = 0;
 const INVALID_PARAM: u16 = 0x182 | 0x4000;
 const CTRL_BUSY: u16 = 0x181 | 0x4000;
+/// Non-DNR `NVME_SC_CONNECT_CTRL_BUSY` for transient backend open failures so
+/// Linux NVMe-oF initiators treat outages as retryable rather than misconfigured.
+const CTRL_BUSY_TRANSIENT: u16 = 0x181;
 
 pub struct Target {
     backend: Arc<dyn Backend>,
@@ -193,10 +196,24 @@ impl Target {
                 }
                 Err(err) => {
                     observe::info(format_args!("nvme open {export} failed: {err}"));
+                    let permanent = matches!(
+                        err.errno,
+                        libc::ENOENT
+                            | libc::EINVAL
+                            | libc::EROFS
+                            | libc::ENAMETOOLONG
+                            | libc::EACCES
+                            | libc::EPERM
+                    );
+                    let (status, dw0) = if permanent {
+                        (INVALID_PARAM, 256 << 16 | 1)
+                    } else {
+                        (CTRL_BUSY_TRANSIENT, 0)
+                    };
                     return ConnectResult {
                         cid,
-                        status: INVALID_PARAM,
-                        dw0: 256 << 16 | 1,
+                        status,
+                        dw0,
                         queue: None,
                     };
                 }

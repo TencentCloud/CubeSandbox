@@ -48,6 +48,9 @@ struct ClientInner {
     runtime: tokio::runtime::Runtime,
     rpc_timeout: Duration,
     stopped: AtomicBool,
+    /// Set once a shutdown-time `CloseVolume` RPC observes an unreachable or
+    /// stalled peer, preventing N open volumes from serially waiting N * 1s.
+    close_peer_unreachable: AtomicBool,
     shutdown: tokio::sync::Notify,
 }
 
@@ -68,6 +71,7 @@ impl BlockingClient {
                 runtime,
                 rpc_timeout: rpc_timeout.max(Duration::from_millis(1)),
                 stopped: AtomicBool::new(false),
+                close_peer_unreachable: AtomicBool::new(false),
                 shutdown: tokio::sync::Notify::new(),
             }),
             client,
@@ -258,15 +262,49 @@ impl BlockingClient {
     }
 
     pub fn close_volume(&self, volume: u64) -> io::Result<()> {
-        if self.inner.stopped.load(Ordering::Acquire) {
+        let shutting_down = self.inner.stopped.load(Ordering::Acquire);
+        if shutting_down && self.inner.close_peer_unreachable.load(Ordering::Acquire) {
             return Ok(());
         }
         let mut client = self.client.clone();
         let timeout = self.inner.rpc_timeout.min(CLOSE_RPC_TIMEOUT);
-        let response = self.call_timed(
-            async move { client.close_volume(VolumeRequest { volume }).await },
-            Some(timeout),
-        )?;
+        // Always attempt a bounded CloseVolume RPC even after `stopped` is set:
+        // during graceful daemon shutdown `begin_shutdown()` triggers cancellation
+        // before open `GrpcVolume` sessions drop, and skipping CloseVolume would
+        // leak server-side open volume handles and advisory locks. If the peer is
+        // already unreachable/stalled during shutdown, trip `close_peer_unreachable`
+        // after the first failure so remaining volumes exit immediately instead
+        // of waiting N * CLOSE_RPC_TIMEOUT sequentially.
+        let response = self.inner.runtime.block_on(async move {
+            tokio::select! {
+                res = client.close_volume(VolumeRequest { volume }) => {
+                    res.map(|r| r.into_inner()).map_err(status_io)
+                }
+                _ = tokio::time::sleep(timeout) => {
+                    Err(io::Error::from_raw_os_error(libc::ETIMEDOUT))
+                }
+            }
+        });
+        let response = match response {
+            Ok(resp) => resp,
+            Err(err) => {
+                if shutting_down
+                    && matches!(
+                        err.raw_os_error(),
+                        Some(libc::ETIMEDOUT)
+                            | Some(libc::ENOTCONN)
+                            | Some(libc::ECONNREFUSED)
+                            | Some(libc::ECONNRESET)
+                            | Some(libc::EPIPE)
+                    )
+                {
+                    self.inner
+                        .close_peer_unreachable
+                        .store(true, Ordering::Release);
+                }
+                return Err(err);
+            }
+        };
         check(response.errno, &response.message)
     }
 
@@ -708,6 +746,76 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "timeout took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn close_volume_releases_server_handle_and_lock_after_shutdown() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("cubestor-grpc-close-shutdown-{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("vol"), b"payload").unwrap();
+
+        let endpoint = spawn(&dir).unwrap();
+        let client_a = BlockingClient::connect(&endpoint).unwrap();
+        let client_b = BlockingClient::connect(&endpoint).unwrap();
+
+        let id_a = client_a.open_volume("vol", true).unwrap();
+        client_a.lock_volume(id_a, true).unwrap();
+
+        let id_b = client_b.open_volume("vol", true).unwrap();
+        let busy = client_b.lock_volume(id_b, true).unwrap_err();
+        assert_eq!(busy.raw_os_error(), Some(libc::EAGAIN));
+
+        // Simulate graceful daemon shutdown: client_a stops normal RPCs first,
+        // then drops its open GrpcVolume handle and calls close_volume.
+        client_a.trigger_shutdown();
+        let canceled = client_a.get_size(id_a).unwrap_err();
+        assert_eq!(canceled.raw_os_error(), Some(libc::ECANCELED));
+
+        client_a.close_volume(id_a).unwrap();
+
+        // Server-side FD and advisory lock must be released now.
+        client_b.lock_volume(id_b, true).unwrap();
+        client_b.unlock_volume(id_b).unwrap();
+        client_b.close_volume(id_b).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_volume_after_shutdown_short_circuits_stalled_peer() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _sink = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept() {
+                held.push(stream);
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
+
+        let client = BlockingClient::connect_with_timeout(
+            &format!("http://{addr}"),
+            Duration::from_millis(120),
+        )
+        .unwrap();
+        client.trigger_shutdown();
+
+        let started = std::time::Instant::now();
+        // First close times out once (<= 120ms); remaining 9 must short-circuit
+        // immediately rather than waiting 10 * 120ms serially.
+        let first = client.close_volume(1).unwrap_err();
+        assert_eq!(first.raw_os_error(), Some(libc::ETIMEDOUT));
+        for id in 2..=10 {
+            client.close_volume(id).unwrap();
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "shutdown close fan-out took {:?}",
             started.elapsed()
         );
     }

@@ -37,7 +37,11 @@ const IDENTITY_CHANGED_MSG: &str = "shared path identity changed";
 fn is_stale_io(err: &io::Error) -> bool {
     matches!(
         err.raw_os_error(),
-        Some(libc::EBADF) | Some(libc::ENOTCONN) | Some(libc::ESTALE) | Some(libc::ENODEV)
+        Some(libc::EBADF)
+            | Some(libc::ENOTCONN)
+            | Some(libc::ECONNABORTED)
+            | Some(libc::ESTALE)
+            | Some(libc::ENODEV)
     )
 }
 
@@ -46,6 +50,7 @@ fn is_transient_mount_err(err: &io::Error) -> bool {
         err.raw_os_error(),
         Some(libc::EBADF)
             | Some(libc::ENOTCONN)
+            | Some(libc::ECONNABORTED)
             | Some(libc::ESTALE)
             | Some(libc::ENODEV)
             | Some(libc::EIO)
@@ -75,6 +80,7 @@ pub fn io_error_to_errno(err: &io::Error) -> i32 {
     err.raw_os_error().unwrap_or(match err.kind() {
         io::ErrorKind::InvalidInput => libc::EINVAL,
         io::ErrorKind::NotConnected
+        | io::ErrorKind::ConnectionAborted
         | io::ErrorKind::ConnectionRefused
         | io::ErrorKind::ConnectionReset
         | io::ErrorKind::BrokenPipe => libc::ENOTCONN,
@@ -1071,5 +1077,16 @@ mod tests {
         assert_eq!(&buf, b"payload");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn econnaborted_is_classified_as_stale_and_transient() {
+        let err = io::Error::from_raw_os_error(libc::ECONNABORTED);
+        assert!(is_stale_io(&err));
+        assert!(is_transient_mount_err(&err));
+        assert_eq!(
+            io_error_to_errno(&io::Error::new(io::ErrorKind::ConnectionAborted, "aborted")),
+            libc::ENOTCONN
+        );
     }
 }

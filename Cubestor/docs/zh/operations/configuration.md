@@ -103,7 +103,7 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | `reclaim-high` | 实际生效的 low 的两倍 | MiB，必须大于 low |
 | `reclaim-interval` | 60 | 定期回收扫描间隔（秒）。级别 2 在扫描之间每秒检查一次本地剩余空间。 |
 | `reclaim-orphan-grace` | 600 | 守护进程级别 1 回收删除 orphan 前，本地卷必须在健康共享挂载上持续缺席的最短时间（秒，`0` 关闭观察期；不影响级别 2 已同步卷的即时淘汰）。 |
-| `shared-io-timeout` | 0（不限） | `cubestord` 在共享目录 FUSE 重启/重新挂载或 `.so` / `gRPC` 插件故障期间重试共享 I/O 的最大等待时间（秒），超时返回 `EIO`。`0` 表示一直等待直至恢复或守护进程退出。 |
+| `shared-io-timeout` | 0（不限） | `cubestord` 在共享目录 FUSE 重启/重新挂载或 `.so` / `gRPC` 插件故障期间重试共享 I/O 的最大等待时间（秒），超时返回 `EIO`。`0` 表示一直等待直至恢复或守护进程退出。当 `shared-io-timeout = 0` 时，控制面 `open`/`list` 重试单独限制在 10 秒内（显式正值按配置生效），确保 attach/重连握手在故障期间及时失败并释放本地锁。注意：进程内无感恢复仅在部署编排器的存活探针/重启窗口内生效（例如 systemd `cubestor-mount.sh` 及 Kubernetes `livenessProbe` 默认阈值）。 |
 | `local-read-iops` / `local-read-bandwidth` | 0 | 本进程全部 local 卷合计 |
 | `local-write-iops` / `local-write-bandwidth` | 0 | 同上，写 |
 | `shared-read-iops` / `shared-read-bandwidth` | 0 | 本进程全部 shared 卷合计 |
