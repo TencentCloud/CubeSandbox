@@ -1197,12 +1197,16 @@ test_cube_egress_keeps_sys_admin_for_map_lookup() {
   local nginx="${ONE_CLICK_DIR}/../../CubeEgress/nginx.conf"
 
   assert_contains "${start}" '--cap-add=SYS_ADMIN'
-  assert_contains "${start}" '/sys/fs/bpf:/sys/fs/bpf:ro'
+  assert_contains "${start}" '/sys/fs/bpf/cube-egress:/sys/fs/bpf:ro'
   assert_contains "${start}" 'wait_for_ingress_sessions'
-  assert_contains "${start}" '/sys/fs/bpf/ingress_sessions'
+  assert_contains "${start}" '/sys/fs/bpf/cube-egress/ingress_sessions'
+  assert_not_contains "${start}" '-v /sys/fs/bpf:/sys/fs/bpf:ro'
+  assert_contains "${start}" '--security-opt no-new-privileges:true'
   assert_not_contains "${start}" 'seccomp='
   assert_not_contains "${start}" 'cube-egress-seccomp.json'
   assert_contains "${nginx}" 'user root;'
+  assert_contains "${nginx}" 'bpf_session.restrict_master()'
+  assert_contains "${nginx}" 'restrict_worker()'
 }
 
 test_mask_external_dep_services_remove_then_mask() {

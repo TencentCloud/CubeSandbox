@@ -498,8 +498,8 @@
             sizeLimit: 64Mi
         - name: cube-bpf
           hostPath:
-            path: /sys/fs/bpf
-            type: Directory
+            path: /sys/fs/bpf/cube-egress
+            type: DirectoryOrCreate
       {{- if (eq (include "cube.cubestorEnabled" .) "true") }}
         - name: cubestor-conf
           configMap:

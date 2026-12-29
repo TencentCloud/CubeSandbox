@@ -64,11 +64,12 @@ ensure_file "${CA_DIR}/cube-root-ca.key"
 ensure_file "${CA_DIR}/placeholder.crt"
 ensure_file "${CA_DIR}/placeholder.key"
 
-# Cubelet pins ingress_sessions after CubeVS attach. Wait here so the
-# container is not started into a guaranteed open() failure. Timeout
-# matches CubeEgress start.sh; a missing pin after 60s is fatal.
+# Cubelet pins ingress_sessions after CubeVS attach, and also publishes
+# the same map under /sys/fs/bpf/cube-egress. Wait for that export pin
+# so the container is not started into a guaranteed open() failure.
+# Timeout matches CubeEgress start.sh; a missing pin after 60s is fatal.
 wait_for_ingress_sessions() {
-  local pin="${CUBE_EGRESS_INGRESS_PIN:-/sys/fs/bpf/ingress_sessions}"
+  local pin="${CUBE_EGRESS_INGRESS_PIN:-/sys/fs/bpf/cube-egress/ingress_sessions}"
   local timeout_s="${CUBE_EGRESS_INGRESS_WAIT_SECONDS:-60}"
   local waited_ms=0
   local timeout_ms
@@ -120,14 +121,18 @@ docker_rm_if_exists "${CUBE_EGRESS_CONTAINER}"
 #                      DAC_READ_SEARCH is the principled minimum)
 # RuntimeDefault allows bpf() when the container has CAP_SYS_ADMIN.
 # Pins stay 0600; workers stay root so lookup still works on kernels
-# that disable unprivileged bpf.
+# that disable unprivileged bpf. Master installs a seccomp filter that
+# allows only lookup+obj_get; workers tighten that to lookup only.
+# The container mounts only /sys/fs/bpf/cube-egress, which holds the
+# second pin of ingress_sessions.
 docker create \
   --name "${CUBE_EGRESS_CONTAINER}" \
   --network=host \
   --tmpfs /var/run/openresty:rw,nosuid,nodev,size=64m \
   -v "${CA_DIR}:/etc/cube/ca:ro" \
   -v "${AUDIT_DIR}:/data/log/cube-egress" \
-  -v /sys/fs/bpf:/sys/fs/bpf:ro \
+  -v /sys/fs/bpf/cube-egress:/sys/fs/bpf:ro \
+  --security-opt no-new-privileges:true \
   --cap-drop=ALL \
   --cap-add=SYS_ADMIN \
   --cap-add=NET_ADMIN \
