@@ -202,7 +202,7 @@ Source and destination names must differ. Existing targets fail. Local and share
 
 Grows a volume only. The new size must be a multiple of the block size. Shrinking, keeping the same size, misaligned sizes, and open volumes are rejected.
 
-`overlay` grows both local and shared and requires matching block size, chunk layout, and current virtual size on both sides. `local` uses `cubestorcli local resize --dir DIR --name NAME --size SIZE` to grow the single file.
+`overlay` grows both local and shared in a two-phase prepare-then-commit flow and normally requires matching block size, chunk layout, and current virtual size on both sides. If a previous overlay resize was interrupted after committing the shared header (`shared > local`), re-running `resize` with `--size` greater than or equal to the committed shared size resumes and completes the resize (shrinking below the committed size or a `local > shared` mismatch is still rejected). `local` uses `cubestorcli local resize --dir DIR --name NAME --size SIZE` to grow the single file.
 
 Existing chunk capacities and data offsets stay unchanged. When the new virtual size exceeds current capacity, sparse chunks are appended and only `virtual_size` and `chunk_count` are updated in the header. See [volume-format.md](../design/volume-format.md).
 
