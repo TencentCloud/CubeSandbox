@@ -6,7 +6,7 @@ Reclaim deletes only `overlay` local layers. Shared baseline data, allocation bi
 
 Reclaim also drops that copy's local cache overrides. `sync` never writes them into the shared cache template. When the baseline remains, [prepare](../operations/cubestorcli.md#prepare) or automatic `attach` rebuilds the local layer from the original template by default. Pass host-specific options to `prepare` before attaching to restore them.
 
-The daemon and `cubestorcli reclaim` share the exact same rules. Before deleting a file, reclaim reopens it with `O_NOFOLLOW`, takes an exclusive lock, verifies the inode and header identity, and re-checks the shared baseline. Any mismatch skips the file — preferring to leave a file behind rather than ever deleting a local layer with unpublished writes.
+The daemon and `cubestorcli reclaim` share the same file checks. Before deleting a file, reclaim reopens it with `O_NOFOLLOW`, takes an exclusive lock, verifies the inode and header identity, and re-checks the shared baseline. Any mismatch skips the file — preferring to leave a file behind rather than ever deleting a local layer with unpublished writes.
 
 ## Levels
 
@@ -28,9 +28,17 @@ At level 2, the same thread checks local free space with `statvfs()` once a seco
 
 Level 2 also checks free space at startup. Below `reclaim-low` or when a check fails, the daemon pauses new `shared-cache` fills across the backend until free space reaches `reclaim-high`. Existing local hits and device writes are unaffected. A batch that has already claimed blocks can finish.
 
-If local block allocation or a cache data write fails with `ENOSPC` or `EDQUOT` before publishing the mapping, Cubestor drops the fill and returns the data already read from shared storage. At level 2 this also pauses new fills. Errors during metadata commit still propagate to the caller.
+NBD, NVMe and ublk send the read reply after reading and verifying the data. The same worker then fills the local cache synchronously from the response buffer. ublk submits the current batch of completions to the kernel before filling the cache, without waiting for new requests to fill the batch. Cache writes still occupy the worker and can delay subsequent requests.
+
+`ENOSPC` or `EDQUOT` during block allocation, cache writes or cache metadata publication cannot change the reply. At level 2 these errors also pause new fills. Unrecoverable metadata errors still fence the volume. Source read and verification errors are handled before replying.
 
 `local-dir/.reclaim.lock` serializes `sync` and `reclaim` so reclaim never deletes a volume while `sync` is publishing it.
+
+For the built-in directory backend, the daemon records the filesystem type and mountpoint state of `shared-dir` at startup and checks them before acquiring `.reclaim.lock`. A non-FUSE directory (including an ordinary XFS subdirectory) must retain its device number and inode. FUSE remounts can change both. Ensure the intended storage is mounted at startup and on remount: the fingerprint does not identify a particular JuiceFS volume.
+
+Before accepting `ENOENT` or evicting a local copy backed by a `FULL` image, both the daemon and CLI check that the current path still points to the directory opened for this pass (mount ID when available, device number and inode). A mismatch aborts the pass.
+
+Daemon level-1 deletion requires continuous absence for `reclaim-orphan-grace` seconds (default `600`, `0` disables). A detected outage or remount resets the timers, even if the remount completed between two healthy scans. This wait does not apply to level-2 eviction of synced or reclaimable volumes. Manual `cubestorcli reclaim` has neither the daemon's startup fingerprint nor its grace window.
 
 Higher `priority` values are evicted later at level 2. `--type temporary|snapshot|checkpoint|template|image` simply sets priority to 0 / 10 / 20 / 30 / 40 at creation time.
 

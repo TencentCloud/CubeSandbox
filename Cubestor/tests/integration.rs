@@ -34,7 +34,7 @@ use cubestor::backend::overlay::format::{
     CUBESTOR_L_F_FOLLOW, CUBESTOR_L_INCOMPAT_BLOCK_REMAP, CUBESTOR_METADATA_ALIGNMENT,
     CUBESTOR_OFF_ENDIAN, CUBESTOR_OFF_MAGIC, CUBESTOR_ZERO, EXTENT_HOLE, EXTENT_ZERO,
 };
-use cubestor::backend::overlay::OverlayBackend;
+use cubestor::backend::overlay::{OverlayBackend, OverlayOptions};
 use cubestor::config;
 use cubestor::frontend::nbd::protocol::*;
 use cubestor::frontend::nbd::{NbdConfig, NbdServer};
@@ -2372,11 +2372,13 @@ fn test_priority_type_reclaim_and_prepare() {
     {
         use cubestor::core::IoFlags;
         use cubestor::Backend as _;
-        let backend = cubestor::backend::overlay::OverlayBackend::open_with_cache(
+        let backend = OverlayBackend::open_with_options(
             &env.local,
             &env.shared,
-            false,
-            true,
+            OverlayOptions {
+                cache_shared: true,
+                ..Default::default()
+            },
         )
         .unwrap();
         let ro_cache_session = backend.open("osimage", false).unwrap();
@@ -2613,18 +2615,12 @@ fn test_daemon_reclaim_thread_waits_for_lock_and_stops() {
         low_bytes: None,
         high_bytes: None,
         interval_secs: 1,
+        orphan_grace_secs: 0,
     };
-    let backend = OverlayBackend::open_with_reclaim(
-        &env.local,
-        &env.shared,
-        true,
-        false,
-        cubestor::ratelimit::RwLimit::unlimited(),
-        cubestor::ratelimit::RwLimit::unlimited(),
-        cubestor::ratelimit::RwLimit::unlimited(),
-        settings,
-    )
-    .unwrap();
+    let backend = OverlayBackend::open(&env.local, &env.shared, true)
+        .unwrap()
+        .enable_reclaim(settings)
+        .unwrap();
     thread::sleep(Duration::from_millis(1300));
     assert!(env.local.join("orphan").exists());
     drop(locked);
@@ -7712,6 +7708,82 @@ fn test_legacy_fallback_block_remap() {
 }
 
 #[test]
+fn test_nbd_only_caches_fully_delivered_reads() {
+    use cubestor::core::Backend;
+
+    let env = TestEnv::new("cache-after-reply");
+    let raw = env.root.join("disk.raw");
+    fs::write(&raw, [0x45; 4 * 4096]).unwrap();
+    let (rc, _, err) = run_cli(&[
+        "import",
+        "--file",
+        raw.to_str().unwrap(),
+        "--dir",
+        env.shared.to_str().unwrap(),
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    let conf = local_cache_config(&env, "overlay");
+    cache_cli_ok(conf.to_str().unwrap(), &["prepare", "--name", "vol"]);
+    let backend = OverlayBackend::open_with_options(
+        &env.local,
+        &env.shared,
+        OverlayOptions {
+            cache_shared: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for page in 0..4 {
+        let structured = page >= 2;
+        let short = page % 2 == 0;
+        let state = TransmissionState::new(NegotiatedExport {
+            name: "vol".into(),
+            session: backend.open("vol", false).unwrap(),
+            size: 4 * 4096,
+            eflags: 0,
+            structured_replies: structured,
+            meta_context_base_allocation: false,
+            max_io_size: None,
+        });
+        let req = ParsedRequest {
+            cookie: [0; 8],
+            cmd: NBD_CMD_READ,
+            flags: 0,
+            offset: page * 4096,
+            count: 4096,
+            pre_error: 0,
+        };
+        // Fail after the header and all but the last byte of the payload.
+        let header = if structured { 28 } else { 16 };
+        let mut reply = vec![0; header + 4096 - usize::from(short)];
+        let outcome = finish_request(
+            &state,
+            &mut reply.as_mut_slice(),
+            &req,
+            &mut [0; 4096],
+            &mut Vec::new(),
+            false,
+        );
+        assert!(matches!(outcome, FinishStatus::Done(dead) if dead == short));
+        assert!(reply[header..].iter().all(|&b| b == 0x45));
+    }
+    drop(backend);
+    let path = env.local.join("vol");
+    let bytes = fs::read(&path).unwrap();
+    let info = image_header(&path);
+    for page in 0..4 {
+        let ent = map_entry(&bytes, &info, page);
+        if page % 2 == 0 {
+            assert_eq!(ent, CUBESTOR_ABSENT);
+        } else {
+            assert_ne!(ent & CUBESTOR_FROM_SHARED, 0);
+        }
+    }
+}
+
+#[test]
 fn test_shared_cache_off_and_all() {
     let env = TestEnv::new("cachewrites");
     let local = env.local.to_str().unwrap();
@@ -7763,16 +7835,15 @@ fn test_shared_cache_off_and_all() {
     assert_eq!(rc, 0, "{err}");
 
     let serve = |cache_shared: bool, max_io: Option<u64>| {
-        let backend = match max_io {
-            Some(limit) => OverlayBackend::open_with_cache_limit(
-                &env.local,
-                &env.shared,
-                false,
+        let backend = OverlayBackend::open_with_options(
+            &env.local,
+            &env.shared,
+            OverlayOptions {
                 cache_shared,
-                limit,
-            ),
-            None => OverlayBackend::open_with_cache(&env.local, &env.shared, false, cache_shared),
-        }
+                cache_shared_max_io_bytes: max_io.unwrap_or(0),
+                ..Default::default()
+            },
+        )
         .expect("open overlay");
         NbdServer::start(
             NbdConfig {
@@ -7828,6 +7899,8 @@ fn test_shared_cache_off_and_all() {
         assert!(large[8192..].iter().all(|byte| *byte == 0));
         c.disconnect();
     }
+    // Replies can precede copy-up. Join the workers before inspecting the map.
+    srv.shutdown();
     assert_eq!(map(7), CUBESTOR_ABSENT);
     assert_eq!(map(0) & CUBESTOR_FROM_SHARED, CUBESTOR_FROM_SHARED);
     assert_eq!(image_page(&env.local.join("vol"), 0), vec![0x40u8; 4096]);
@@ -7837,7 +7910,6 @@ fn test_shared_cache_off_and_all() {
     assert_eq!(image_page(&env.local.join("vol"), 3), vec![0x43u8; 4096]);
     assert_eq!(map(4) & CUBESTOR_FROM_SHARED, CUBESTOR_FROM_SHARED);
     assert_eq!(image_page(&env.local.join("vol"), 4), vec![0x44u8; 4096]);
-    srv.shutdown();
 }
 
 #[test]
@@ -8612,8 +8684,16 @@ fn test_local_block_remap_lifecycle_overwrites_cache_zeroes_clone_and_sync() {
     let zero_local_multi: Vec<usize> = present_pages[46..50].to_vec();
 
     {
-        let backend = OverlayBackend::open_with_cache(&env.local, &env.shared, true, true)
-            .expect("open overlay");
+        let backend = OverlayBackend::open_with_options(
+            &env.local,
+            &env.shared,
+            OverlayOptions {
+                follow_enabled: true,
+                cache_shared: true,
+                ..Default::default()
+            },
+        )
+        .expect("open overlay");
         let srv = NbdServer::start(
             NbdConfig {
                 listen: env.listen().parse().unwrap(),
@@ -9214,8 +9294,16 @@ fn test_local_block_remap_randomized_matrix_clone_export_diff_and_reclaim() {
     // multi-page writes, unaligned RMW writes, WRITE_ZEROES (punch & NO_HOLE).
     let mut oracle_v1 = oracle_v0.clone();
     {
-        let backend = OverlayBackend::open_with_cache(&env.local, &env.shared, true, true)
-            .expect("open overlay");
+        let backend = OverlayBackend::open_with_options(
+            &env.local,
+            &env.shared,
+            OverlayOptions {
+                follow_enabled: true,
+                cache_shared: true,
+                ..Default::default()
+            },
+        )
+        .expect("open overlay");
         let srv = NbdServer::start(
             NbdConfig {
                 listen: env.listen().parse().unwrap(),
@@ -10041,8 +10129,16 @@ fn test_local_block_remap_concurrent_clients_follow_chain_and_resize() {
     assert_eq!(rc, 0, "{err}");
 
     {
-        let backend = OverlayBackend::open_with_cache(&env.local, &env.shared, true, true)
-            .expect("open overlay");
+        let backend = OverlayBackend::open_with_options(
+            &env.local,
+            &env.shared,
+            OverlayOptions {
+                follow_enabled: true,
+                cache_shared: true,
+                ..Default::default()
+            },
+        )
+        .expect("open overlay");
         let srv = NbdServer::start(
             NbdConfig {
                 listen: env.listen().parse().unwrap(),
@@ -10316,6 +10412,8 @@ fn test_control_set_local_flags_attach_reclaim_and_cli_validation() {
             local_dir: &env.local,
             shared_dir: &env.shared,
             shared_store: None,
+            expected_mount: None,
+            orphan_grace: Duration::ZERO,
             level: 2,
             dry_run: false,
             low_bytes: u64::MAX - 1,
@@ -10667,6 +10765,8 @@ fn test_concurrent_cross_node_attach_reclaimable_control_burst() {
             local_dir: &env.local,
             shared_dir: &env.shared,
             shared_store: None,
+            expected_mount: None,
+            orphan_grace: Duration::ZERO,
             level: 2,
             dry_run: false,
             low_bytes: u64::MAX - 1,

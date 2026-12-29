@@ -124,6 +124,13 @@ follow = true
 # reclaim = 2
 # Level 2 checks local free space every second between scheduled scans.
 # reclaim-interval = 60
+# Minimum seconds a local volume must stay continuously absent from a healthy
+# shared mount before daemon level-1 reclaim deletes it as an orphan.
+# 0 disables the grace wait. Does not delay level-2 synced eviction.
+# reclaim-orphan-grace = 600
+# Maximum seconds cubestord retries shared-directory I/O across FUSE restarts
+# or remounts before returning EIO. 0 (default) waits until recovery or shutdown.
+# shared-io-timeout = 0
 # Process-wide storage limits for this daemon. 0, the default, does not limit.
 # local-* covers every volume's local-dir I/O. shared-* covers shared-dir I/O.
 # A local backend accepts local-* only.

@@ -27,7 +27,7 @@ thread_local! {
 
 use super::controller::{Controller, Target, DISCOVERY_NQN};
 use super::wire::{self, SGL_DATA_OFFSET, SGL_IN_CAPSULE, SGL_TRANSPORT};
-use crate::core::{Error, IoFlags, Session};
+use crate::core::{Error, IoFlags, ReadCache, Session};
 use crate::io_util::AlignedBuf;
 use crate::observe;
 
@@ -81,6 +81,7 @@ pub enum Step {
         dw1: u32,
         status: u16,
         data: Vec<u8>,
+        cache: Option<ReadCache>,
     },
     R2t {
         cid: u16,
@@ -194,6 +195,7 @@ fn property(controller: &Controller, cid: u16, sqe: &[u8; 64]) -> Step {
                 dw1: (value >> 32) as u32,
                 status: SUCCESS,
                 data: Vec::new(),
+                cache: None,
             },
             None => status(cid, INVALID_FIELD),
         }
@@ -350,23 +352,33 @@ fn read_cmd(controller: &Controller, cid: u16, sqe: &[u8; 64]) -> Result<Step, E
 fn read_at(controller: &Controller, cid: u16, offset: u64, len: u32) -> Step {
     let started = observe::metrics_enabled().then(Instant::now);
     let mut buf = take_response_buf(len as usize);
-    let result = controller
+    let record = |errno| {
+        if let Some(t0) = started {
+            observe::record_frontend(
+                "nvme",
+                controller.session().volume_stats(),
+                0,
+                offset,
+                len,
+                t0.elapsed(),
+                errno,
+            );
+        }
+    };
+    match controller
         .session()
-        .pread(&mut buf, offset, IoFlags::default());
-    match result {
-        Ok(()) => {
-            if let Some(t0) = started {
-                observe::record_frontend(
-                    "nvme",
-                    controller.session().volume_stats(),
-                    0,
-                    offset,
-                    len,
-                    t0.elapsed(),
-                    0,
-                );
+        .pread_for_reply(&mut buf, offset, IoFlags::default())
+    {
+        Ok(cache) => {
+            record(0);
+            Step::Response {
+                cid,
+                dw0: 0,
+                dw1: 0,
+                status: SUCCESS,
+                data: buf,
+                cache,
             }
-            data_status(cid, SUCCESS, buf)
         }
         Err(err) => {
             recycle_response_buf(buf);
@@ -376,17 +388,7 @@ fn read_at(controller: &Controller, cid: u16, offset: u64, len: u32) -> Step {
                     job: IoJob::Read { cid, offset, len },
                 },
                 None => {
-                    if let Some(t0) = started {
-                        observe::record_frontend(
-                            "nvme",
-                            controller.session().volume_stats(),
-                            0,
-                            offset,
-                            len,
-                            t0.elapsed(),
-                            err.errno,
-                        );
-                    }
+                    record(err.errno);
                     status(cid, nvme_status(&err))
                 }
             }
@@ -772,6 +774,7 @@ fn status_code(cid: u16, status: u16) -> Step {
         dw1: 0,
         status,
         data: Vec::new(),
+        cache: None,
     }
 }
 
@@ -782,6 +785,7 @@ fn status_dw(cid: u16, dw0: u32) -> Step {
         dw1: 0,
         status: SUCCESS,
         data: Vec::new(),
+        cache: None,
     }
 }
 
@@ -792,6 +796,7 @@ fn data_status(cid: u16, status: u16, data: Vec<u8>) -> Step {
         dw1: 0,
         status,
         data,
+        cache: None,
     }
 }
 

@@ -384,6 +384,10 @@ impl WorkerTls {
         self.exclusive_depth = 0;
         self.active = false;
         self.add_stage_ns(Stage::Total, total_ns);
+        self.publish_stages();
+    }
+
+    fn publish_stages(&self) {
         if let Some(worker) = &self.worker {
             let epoch = RESET_EPOCH.load(Ordering::Acquire);
             let needs_reset = worker.seen_epoch.load(Ordering::Relaxed) != epoch;
@@ -424,6 +428,19 @@ impl WorkerTls {
 
 thread_local! {
     static TLS: RefCell<WorkerTls> = RefCell::new(WorkerTls::new());
+}
+
+/// A ublk batch has already finished each read's request guard. Record its
+/// cache work without counting a second request or charging the next I/O.
+pub(crate) fn record_batched_copyup(elapsed: std::time::Duration) {
+    TLS.with(|cell| {
+        let mut tls = cell.borrow_mut();
+        if !tls.active && tls.start_request(OpKind::Read) {
+            tls.add_stage_ns(Stage::Copyup, elapsed.as_nanos() as u64);
+            tls.active = false;
+            tls.publish_stages();
+        }
+    });
 }
 
 /// RAII registration of a worker thread in the global perf table.

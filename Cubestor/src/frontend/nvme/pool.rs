@@ -644,6 +644,7 @@ fn deliver(
             dw1,
             status,
             data,
+            cache,
         } => {
             let sent = {
                 let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
@@ -662,6 +663,13 @@ fn deliver(
                     conn.target.max_transfer(),
                 )
             };
+            if sent.is_ok() {
+                if let Some(fill) = cache {
+                    if let Some(session) = &conn.queue.controller.session {
+                        session.finish_read_cache(fill, &data);
+                    }
+                }
+            }
             exec::recycle_response_buf(data);
             match sent {
                 Ok(()) => IoFlow::Continue,

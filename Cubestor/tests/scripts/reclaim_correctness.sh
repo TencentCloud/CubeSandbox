@@ -298,7 +298,7 @@ pkill -f "cubestord --multi-instance --frontend nbd --listen $LISTEN" 2>/dev/nul
 sleep 0.2
 "$DAEMON" --multi-instance --frontend nbd --listen "$LISTEN" --backend overlay \
   --local-dir "$LOCAL" --shared-dir "$SHARED" --follow=true --threads 2 \
-  --reclaim 1 --reclaim-interval 2 \
+  --reclaim 1 --reclaim-interval 2 --reclaim-orphan-grace 0 \
   >"$WORKDIR/daemon-reclaim.log" 2>&1 &
 DAEMON_PID=$!
 wait_port || { log "DAEMON_FAIL reclaim thread"; tail -40 "$WORKDIR/daemon-reclaim.log"; exit 1; }

@@ -189,6 +189,7 @@ impl NvmeServer {
 
     fn shutdown_inner(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.backend.begin_shutdown();
         if let Some(wake) = self.wake_write.take() {
             let one = 1u8;
             // SAFETY: `wake` is a valid open pipe fd and `&one` points to 1 readable byte.
@@ -473,5 +474,55 @@ mod tests {
             started.elapsed()
         );
         drop(partial);
+    }
+
+    #[test]
+    fn shutdown_signals_backend_begin_shutdown_before_shutdown() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct OrderBackend {
+            events: Arc<AtomicUsize>,
+            saw_begin_before_shutdown: Arc<AtomicBool>,
+        }
+
+        impl Backend for OrderBackend {
+            fn name(&self) -> &'static str {
+                "order"
+            }
+            fn list_exports(&self) -> Result<Vec<String>> {
+                Ok(Vec::new())
+            }
+            fn open(&self, _export_name: &str, _force_readonly: bool) -> Result<Arc<dyn Session>> {
+                Err(Error::new(libc::ENOENT, "unused"))
+            }
+            fn begin_shutdown(&self) {
+                self.events.fetch_add(1, Ordering::SeqCst);
+            }
+            fn shutdown(&self) {
+                if self.events.load(Ordering::SeqCst) >= 1 {
+                    self.saw_begin_before_shutdown.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let events = Arc::new(AtomicUsize::new(0));
+        let saw_begin = Arc::new(AtomicBool::new(false));
+        let server = NvmeServer::start(
+            NvmeConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                threads: Some(1),
+                conn_batch: 4,
+                readonly: false,
+                io_queues: 1,
+                max_io_size: None,
+            },
+            Arc::new(OrderBackend {
+                events: Arc::clone(&events),
+                saw_begin_before_shutdown: Arc::clone(&saw_begin),
+            }),
+        )
+        .unwrap();
+        server.shutdown();
+        assert!(saw_begin.load(Ordering::SeqCst));
     }
 }

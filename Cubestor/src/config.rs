@@ -155,6 +155,9 @@ pub enum BackendConfig {
         /// Default policy for newly prepared sparse local overlay images:
         /// decouple local physical block numbers and `alloc_bitmap` from shared.
         local_block_remap: bool,
+        /// Maximum wait time in seconds for retrying shared-directory I/O in
+        /// `cubestord`. `0` (default) retries until shared recovers or shutdown.
+        shared_io_timeout_secs: u64,
         local_ratelimit: RateSpec,
         shared_ratelimit: RateSpec,
         reclaim: crate::backend::overlay::reclaim::ReclaimSettings,
@@ -253,6 +256,8 @@ const OVERLAY_KEYS: &[&str] = &[
     "reclaim-low",
     "reclaim-high",
     "reclaim-interval",
+    "reclaim-orphan-grace",
+    "shared-io-timeout",
     "local-read-iops",
     "local-read-bandwidth",
     "local-write-iops",
@@ -684,7 +689,12 @@ fn apply_flag(
             };
             insert(sections, "backend", name, v, "command line")?;
         }
-        "reclaim" | "reclaim-low" | "reclaim-high" | "reclaim-interval" => {
+        "reclaim"
+        | "reclaim-low"
+        | "reclaim-high"
+        | "reclaim-interval"
+        | "reclaim-orphan-grace"
+        | "shared-io-timeout" => {
             let v = take_val(args, i, inline, &format!("--{name}"))?;
             insert(sections, "backend", name, v, "command line")?;
         }
@@ -1018,6 +1028,10 @@ fn assemble(
                 Some(v) => parse_bool(v)?,
                 None => true,
             };
+            let shared_io_timeout_secs = match sections.backend.get("shared-io-timeout") {
+                Some(value) => parse_u64_key("shared-io-timeout", value)?,
+                None => 0,
+            };
             let reclaim = parse_reclaim_settings(&sections.backend)?;
             let local_ratelimit = parse_rw_limit(&sections.backend, "local")?;
             let shared_ratelimit = parse_rw_limit(&sections.backend, "shared")?;
@@ -1035,6 +1049,7 @@ fn assemble(
                 local_cache_policy,
                 writebehind,
                 local_block_remap,
+                shared_io_timeout_secs,
                 local_ratelimit,
                 shared_ratelimit,
                 reclaim,
@@ -1059,6 +1074,8 @@ fn assemble(
                     "reclaim-low",
                     "reclaim-high",
                     "reclaim-interval",
+                    "reclaim-orphan-grace",
+                    "shared-io-timeout",
                     "shared-read-iops",
                     "shared-read-bandwidth",
                     "shared-write-iops",
@@ -1289,6 +1306,9 @@ fn parse_reclaim_settings(
             return Err("reclaim-interval must be greater than 0".to_string());
         }
     }
+    if let Some(value) = map.get("reclaim-orphan-grace") {
+        settings.orphan_grace_secs = parse_u64_key("reclaim-orphan-grace", value)?;
+    }
     crate::backend::overlay::reclaim::validate_watermark_pair(
         settings.low_bytes,
         settings.high_bytes,
@@ -1403,52 +1423,43 @@ pub fn build_backend_with_verify(
             local_cache_policy,
             writebehind,
             local_block_remap: _,
+            shared_io_timeout_secs,
             local_ratelimit,
             shared_ratelimit,
             reclaim,
         } => {
+            let shared_io_timeout = (*shared_io_timeout_secs > 0)
+                .then(|| std::time::Duration::from_secs(*shared_io_timeout_secs));
+            let options = crate::backend::overlay::OverlayOptions {
+                follow_enabled: *follow_enabled,
+                cache_shared: *cache_shared,
+                cache_shared_max_io_bytes: *cache_shared_max_io_bytes,
+                shared_io_timeout,
+            };
             let backend = if let Some(plugin) = shared_plugin_so {
                 crate::backend::overlay::OverlayBackend::open_plugin(
                     local_dir,
                     plugin,
                     shared_plugin_so_config,
-                    *follow_enabled,
-                    *cache_shared,
-                    *cache_shared_max_io_bytes,
+                    options,
                 )?
-                .install_limits(
-                    volume.to_limit(),
-                    local_ratelimit.to_limit(),
-                    shared_ratelimit.to_limit(),
-                )?
-                .enable_reclaim(reclaim.clone())?
             } else if !shared_plugin_grpc.is_empty() {
                 crate::backend::overlay::OverlayBackend::open_grpc(
                     local_dir,
                     shared_plugin_grpc,
-                    *follow_enabled,
-                    *cache_shared,
-                    *cache_shared_max_io_bytes,
+                    options,
                 )?
-                .install_limits(
-                    volume.to_limit(),
-                    local_ratelimit.to_limit(),
-                    shared_ratelimit.to_limit(),
-                )?
-                .enable_reclaim(reclaim.clone())?
             } else {
-                crate::backend::overlay::OverlayBackend::open_with_reclaim_and_cache_limit(
-                    local_dir,
-                    shared_dir,
-                    *follow_enabled,
-                    *cache_shared,
-                    *cache_shared_max_io_bytes,
-                    volume.to_limit(),
-                    local_ratelimit.to_limit(),
-                    shared_ratelimit.to_limit(),
-                    reclaim.clone(),
+                crate::backend::overlay::OverlayBackend::open_with_options(
+                    local_dir, shared_dir, options,
                 )?
-            };
+            }
+            .install_limits(
+                volume.to_limit(),
+                local_ratelimit.to_limit(),
+                shared_ratelimit.to_limit(),
+            )?
+            .enable_reclaim(reclaim.clone())?;
             backend.set_shared_meta_cache_bytes(*shared_meta_cache_bytes);
             backend.set_local_prealloc_window_bytes(*local_prealloc_window_bytes);
             backend.configure_local_cache(*local_cache_policy, *writebehind)?;
@@ -1832,11 +1843,40 @@ mod tests {
         ];
         let (cfg, _) = super::load(&args).unwrap();
         match cfg.backend {
-            super::BackendConfig::Overlay { reclaim, .. } => {
+            super::BackendConfig::Overlay {
+                reclaim,
+                shared_io_timeout_secs,
+                ..
+            } => {
                 assert_eq!(reclaim.level, 2);
                 assert_eq!(reclaim.low_bytes, Some(2048 * 1024 * 1024));
                 assert_eq!(reclaim.high_bytes, Some(4096 * 1024 * 1024));
                 assert_eq!(reclaim.interval_secs, 5);
+                assert_eq!(
+                    reclaim.orphan_grace_secs,
+                    crate::backend::overlay::reclaim::DEFAULT_ORPHAN_GRACE_SECS
+                );
+                assert_eq!(shared_io_timeout_secs, 0);
+            }
+            other => panic!("expected overlay backend, got {other:?}"),
+        }
+
+        let mut custom = args.clone();
+        custom.extend([
+            "--reclaim-orphan-grace".to_string(),
+            "120".to_string(),
+            "--shared-io-timeout".to_string(),
+            "45".to_string(),
+        ]);
+        let (cfg, _) = super::load(&custom).unwrap();
+        match cfg.backend {
+            super::BackendConfig::Overlay {
+                reclaim,
+                shared_io_timeout_secs,
+                ..
+            } => {
+                assert_eq!(reclaim.orphan_grace_secs, 120);
+                assert_eq!(shared_io_timeout_secs, 45);
             }
             other => panic!("expected overlay backend, got {other:?}"),
         }
@@ -1846,21 +1886,23 @@ mod tests {
         invalid[pos] = "3".to_string();
         assert!(super::load(&invalid).is_err());
 
-        let local = vec![
-            "cubestord".to_string(),
-            "--backend".to_string(),
-            "local".to_string(),
-            "--frontend".to_string(),
-            "nbd".to_string(),
-            "--listen".to_string(),
-            "127.0.0.1:10809".to_string(),
-            "--dir".to_string(),
-            "/tmp/local".to_string(),
-            "--reclaim".to_string(),
-            "1".to_string(),
-        ];
-        let err = super::load(&local).unwrap_err();
-        assert!(err.contains("reclaim"), "{err}");
+        for flag in ["--reclaim", "--reclaim-orphan-grace", "--shared-io-timeout"] {
+            let local = vec![
+                "cubestord".to_string(),
+                "--backend".to_string(),
+                "local".to_string(),
+                "--frontend".to_string(),
+                "nbd".to_string(),
+                "--listen".to_string(),
+                "127.0.0.1:10809".to_string(),
+                "--dir".to_string(),
+                "/tmp/local".to_string(),
+                flag.to_string(),
+                "1".to_string(),
+            ];
+            let err = super::load(&local).unwrap_err();
+            assert!(err.contains(flag.trim_start_matches("--")), "{err}");
+        }
     }
 
     #[test]
