@@ -743,9 +743,10 @@ func (s *NetworkController) restoreRecoveredTap(state *managedState) error {
 	return nil
 }
 
-// convergeAndBumpRecoveredTapPolicy rewrites leftover L7 rows to /58 and then
-// advances policy_version. The new TAP program must already be attached so
-// the restamp runs against the converged maps.
+// convergeAndBumpRecoveredTapPolicy rewrites leftover L7 rows to /58 when
+// they are still present, then advances policy_version only if that rewrite
+// happened. The new TAP program must already be attached so a restamp runs
+// against the converged maps.
 func (s *NetworkController) convergeAndBumpRecoveredTapPolicy(state *managedState) error {
 	if state == nil {
 		return nil
