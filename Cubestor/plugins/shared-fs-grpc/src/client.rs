@@ -16,6 +16,7 @@
 //! Synchronous client. Cubestor's shared store calls are blocking.
 
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,6 +33,10 @@ use crate::proto::{
 use crate::service::{FsService, IMPORT_PREFIX};
 
 const CHUNK: usize = 1024 * 1024;
+/// Default per-RPC timeout so a hung server or blackholed TCP socket cannot
+/// stall data-plane workers or reclaim indefinitely.
+pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+const CLOSE_RPC_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub struct BlockingClient {
@@ -41,10 +46,17 @@ pub struct BlockingClient {
 
 struct ClientInner {
     runtime: tokio::runtime::Runtime,
+    rpc_timeout: Duration,
+    stopped: AtomicBool,
+    shutdown: tokio::sync::Notify,
 }
 
 impl BlockingClient {
     pub fn connect(endpoint: &str) -> io::Result<Self> {
+        Self::connect_with_timeout(endpoint, DEFAULT_RPC_TIMEOUT)
+    }
+
+    pub fn connect_with_timeout(endpoint: &str, rpc_timeout: Duration) -> io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -52,9 +64,20 @@ impl BlockingClient {
         let url = endpoint_url(endpoint);
         let client = runtime.block_on(connect_channel(&url))?;
         Ok(Self {
-            inner: Arc::new(ClientInner { runtime }),
+            inner: Arc::new(ClientInner {
+                runtime,
+                rpc_timeout: rpc_timeout.max(Duration::from_millis(1)),
+                stopped: AtomicBool::new(false),
+                shutdown: tokio::sync::Notify::new(),
+            }),
             client,
         })
+    }
+
+    /// Cancel all in-flight and future blocking RPCs immediately.
+    pub fn trigger_shutdown(&self) {
+        self.inner.stopped.store(true, Ordering::Release);
+        self.inner.shutdown.notify_waiters();
     }
 
     pub fn capabilities(&self) -> io::Result<u32> {
@@ -193,11 +216,17 @@ impl BlockingClient {
 
     pub fn lock_volume(&self, volume: u64, nonblock: bool) -> io::Result<()> {
         let mut client = self.client.clone();
-        let response = self.call(async move {
-            client
-                .lock_volume(LockVolumeRequest { volume, nonblock })
-                .await
-        })?;
+        // Blocking advisory locks may legitimately wait longer than `rpc_timeout`;
+        // still allow immediate cancellation on client shutdown.
+        let timeout = nonblock.then_some(self.inner.rpc_timeout);
+        let response = self.call_timed(
+            async move {
+                client
+                    .lock_volume(LockVolumeRequest { volume, nonblock })
+                    .await
+            },
+            timeout,
+        )?;
         check(response.errno, &response.message)
     }
 
@@ -229,9 +258,15 @@ impl BlockingClient {
     }
 
     pub fn close_volume(&self, volume: u64) -> io::Result<()> {
+        if self.inner.stopped.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let mut client = self.client.clone();
-        let response =
-            self.call(async move { client.close_volume(VolumeRequest { volume }).await })?;
+        let timeout = self.inner.rpc_timeout.min(CLOSE_RPC_TIMEOUT);
+        let response = self.call_timed(
+            async move { client.close_volume(VolumeRequest { volume }).await },
+            Some(timeout),
+        )?;
         check(response.errno, &response.message)
     }
 
@@ -239,9 +274,114 @@ impl BlockingClient {
     where
         F: std::future::Future<Output = Result<tonic::Response<T>, tonic::Status>>,
     {
-        let response = self.inner.runtime.block_on(future).map_err(status_io)?;
-        Ok(response.into_inner())
+        self.call_timed(future, Some(self.inner.rpc_timeout))
     }
+
+    fn call_timed<T, F>(&self, future: F, timeout: Option<Duration>) -> io::Result<T>
+    where
+        F: std::future::Future<Output = Result<tonic::Response<T>, tonic::Status>>,
+    {
+        if self.inner.stopped.load(Ordering::Acquire) {
+            return Err(io::Error::from_raw_os_error(libc::ECANCELED));
+        }
+        let inner = Arc::clone(&self.inner);
+        self.inner.runtime.block_on(async move {
+            let notified = inner.shutdown.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if inner.stopped.load(Ordering::Acquire) {
+                return Err(io::Error::from_raw_os_error(libc::ECANCELED));
+            }
+            match timeout {
+                Some(dur) => {
+                    tokio::select! {
+                        biased;
+                        _ = &mut notified => Err(io::Error::from_raw_os_error(libc::ECANCELED)),
+                        res = future => res.map(|r| r.into_inner()).map_err(status_io),
+                        _ = tokio::time::sleep(dur) => Err(io::Error::from_raw_os_error(libc::ETIMEDOUT)),
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        biased;
+                        _ = &mut notified => Err(io::Error::from_raw_os_error(libc::ECANCELED)),
+                        res = future => res.map(|r| r.into_inner()).map_err(status_io),
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// Handle to a background gRPC server spawned for tests. Call [`SpawnedServer::stop`]
+/// (or drop it) to shut down the listener cleanly and release the bound port.
+pub struct SpawnedServer {
+    endpoint: String,
+    addr: std::net::SocketAddr,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SpawnedServer {
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    pub fn addr(&self) -> std::net::SocketAddr {
+        self.addr
+    }
+
+    pub fn stop(mut self) {
+        if let Some(tx) = self.stop.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for SpawnedServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+pub fn spawn_stoppable(
+    dir: &std::path::Path,
+    bind_addr: std::net::SocketAddr,
+) -> io::Result<SpawnedServer> {
+    let listener = std::net::TcpListener::bind(bind_addr)?;
+    listener.set_nonblocking(true)?;
+    let addr = listener.local_addr()?;
+    let dir = dir.to_path_buf();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = std::thread::Builder::new()
+        .name("shared-fs-grpc".into())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("shared-fs grpc runtime");
+            runtime.block_on(async move {
+                let incoming = TcpListener::from_std(listener).expect("shared-fs grpc listener");
+                let _ = serve_listener_with_shutdown(dir, incoming, async move {
+                    let _ = stop_rx.await;
+                })
+                .await;
+            });
+        })?;
+    Ok(SpawnedServer {
+        endpoint: format!("http://{addr}"),
+        addr,
+        stop: Some(stop_tx),
+        handle: Some(handle),
+    })
 }
 
 pub fn spawn(dir: &std::path::Path) -> io::Result<String> {
@@ -267,6 +407,17 @@ pub fn spawn(dir: &std::path::Path) -> io::Result<String> {
 }
 
 pub async fn serve_listener(dir: std::path::PathBuf, incoming: TcpListener) -> io::Result<()> {
+    serve_listener_with_shutdown(dir, incoming, std::future::pending()).await
+}
+
+pub async fn serve_listener_with_shutdown<F>(
+    dir: std::path::PathBuf,
+    incoming: TcpListener,
+    shutdown: F,
+) -> io::Result<()>
+where
+    F: std::future::Future<Output = ()>,
+{
     use tokio_stream::StreamExt;
 
     let service = FsService::open(&dir)?;
@@ -282,7 +433,7 @@ pub async fn serve_listener(dir: std::path::PathBuf, incoming: TcpListener) -> i
                 .max_decoding_message_size(8 * 1024 * 1024)
                 .max_encoding_message_size(8 * 1024 * 1024),
         )
-        .serve_with_incoming(nodelay_incoming)
+        .serve_with_incoming_shutdown(nodelay_incoming, shutdown)
         .await
         .map_err(io::Error::other)
 }
@@ -302,6 +453,9 @@ async fn connect_channel(url: &str) -> io::Result<SharedFsClient<Channel>> {
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?
             .tcp_nodelay(true)
             .connect_timeout(Duration::from_secs(2))
+            .http2_keep_alive_interval(Duration::from_secs(5))
+            .keep_alive_timeout(Duration::from_secs(5))
+            .keep_alive_while_idle(true)
             .connect()
             .await
         {
@@ -314,7 +468,7 @@ async fn connect_channel(url: &str) -> io::Result<SharedFsClient<Channel>> {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 let _ = error;
             }
-            Err(error) => return Err(status_io(error)),
+            Err(error) => return Err(transport_io(error)),
         }
     }
 }
@@ -328,8 +482,37 @@ fn check(code: i32, message: &str) -> io::Result<()> {
     }
 }
 
-fn status_io(status: impl ToString) -> io::Error {
-    io::Error::new(io::ErrorKind::ConnectionRefused, status.to_string())
+fn transport_io(_error: tonic::transport::Error) -> io::Error {
+    io::Error::from_raw_os_error(libc::ENOTCONN)
+}
+
+fn status_io(status: tonic::Status) -> io::Error {
+    let errno = match status.code() {
+        tonic::Code::Unavailable => libc::ENOTCONN,
+        tonic::Code::DeadlineExceeded => libc::ETIMEDOUT,
+        tonic::Code::Cancelled => libc::ECANCELED,
+        tonic::Code::Unimplemented => libc::ENOTSUP,
+        tonic::Code::InvalidArgument | tonic::Code::OutOfRange => libc::EINVAL,
+        tonic::Code::NotFound => libc::ENOENT,
+        tonic::Code::AlreadyExists => libc::EEXIST,
+        tonic::Code::PermissionDenied | tonic::Code::Unauthenticated => libc::EACCES,
+        tonic::Code::ResourceExhausted | tonic::Code::Aborted => libc::EAGAIN,
+        tonic::Code::Unknown | tonic::Code::Internal => {
+            let msg = status.message();
+            if msg.contains("transport error")
+                || msg.contains("connection")
+                || msg.contains("h2 protocol error")
+                || msg.contains("broken pipe")
+                || msg.contains("channel closed")
+            {
+                libc::ENOTCONN
+            } else {
+                libc::EIO
+            }
+        }
+        _ => libc::EIO,
+    };
+    io::Error::from_raw_os_error(errno)
 }
 
 #[cfg(test)]
@@ -475,5 +658,57 @@ mod tests {
         client_b.close_volume(id_b).unwrap();
         let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_io_classifies_grpc_codes_to_posix_errnos() {
+        assert_eq!(
+            status_io(tonic::Status::unavailable("down")).raw_os_error(),
+            Some(libc::ENOTCONN)
+        );
+        assert_eq!(
+            status_io(tonic::Status::deadline_exceeded("slow")).raw_os_error(),
+            Some(libc::ETIMEDOUT)
+        );
+        assert_eq!(
+            status_io(tonic::Status::cancelled("stop")).raw_os_error(),
+            Some(libc::ECANCELED)
+        );
+        assert_eq!(
+            status_io(tonic::Status::unimplemented("old")).raw_os_error(),
+            Some(libc::ENOTSUP)
+        );
+        assert_eq!(
+            status_io(tonic::Status::unknown("transport error: broken pipe")).raw_os_error(),
+            Some(libc::ENOTCONN)
+        );
+    }
+
+    #[test]
+    fn rpc_timeout_returns_etimedout_against_stalled_peer() {
+        // Bind a TCP listener that accepts connections and never responds.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _sink = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept() {
+                held.push(stream);
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
+
+        let client = BlockingClient::connect_with_timeout(
+            &format!("http://{addr}"),
+            Duration::from_millis(120),
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let err = client.capabilities().unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ETIMEDOUT));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "timeout took {:?}",
+            started.elapsed()
+        );
     }
 }

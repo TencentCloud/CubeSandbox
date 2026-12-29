@@ -80,7 +80,7 @@ Notes on `max-io-size`:
 | `reclaim-high` | twice the effective low watermark | High watermark in MiB; must exceed low |
 | `reclaim-interval` | 60 seconds | Scheduled reclaim scan interval. Level 2 also checks local free space every second between scans. |
 | `reclaim-orphan-grace` | 600 seconds | Minimum time a local volume must stay continuously absent from a healthy shared mount before daemon level-1 reclaim deletes it as an orphan (`0` disables the grace wait; level-2 synced eviction is never delayed). |
-| `shared-io-timeout` | 0 (unlimited) | Maximum seconds `cubestord` retries shared-directory I/O across FUSE restarts or remounts before returning `EIO`. `0` waits until recovery or daemon shutdown. |
+| `shared-io-timeout` | 0 (unlimited) | Maximum seconds `cubestord` retries shared I/O across FUSE restarts/remounts or plugin/gRPC outages before returning `EIO`. `0` waits until recovery or daemon shutdown. |
 | `local-*` limits | 0 | Process-wide local IOPS and bandwidth limits |
 | `shared-*` limits | 0 | Process-wide shared IOPS and bandwidth limits |
 

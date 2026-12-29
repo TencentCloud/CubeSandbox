@@ -48,12 +48,14 @@ pub struct SharedCapabilities {
     pub shared_fallback: bool,
 }
 
+type ShutdownCallback = Box<dyn Fn() + Send + Sync>;
+
 /// Broadcast shutdown signal used to wake blocking shared-storage retries
 /// before frontend worker pools are joined.
 #[derive(Default)]
 pub struct ShutdownSignal {
     stopped: AtomicBool,
-    lock: Mutex<()>,
+    lock: Mutex<Vec<ShutdownCallback>>,
     cond: Condvar,
 }
 
@@ -62,10 +64,28 @@ impl ShutdownSignal {
         Self::default()
     }
 
+    /// Register a callback invoked once when [`ShutdownSignal::trigger`] runs
+    /// (or immediately if shutdown was already triggered).
+    pub fn register_callback(&self, cb: impl Fn() + Send + Sync + 'static) {
+        let mut callbacks = lock_unpoison(&self.lock);
+        if self.stopped.load(Ordering::Acquire) {
+            drop(callbacks);
+            cb();
+            return;
+        }
+        callbacks.push(Box::new(cb));
+    }
+
     pub fn trigger(&self) {
-        let _guard = lock_unpoison(&self.lock);
-        self.stopped.store(true, Ordering::Release);
-        self.cond.notify_all();
+        let callbacks = {
+            let mut callbacks = lock_unpoison(&self.lock);
+            self.stopped.store(true, Ordering::Release);
+            self.cond.notify_all();
+            std::mem::take(&mut *callbacks)
+        };
+        for cb in callbacks {
+            cb();
+        }
     }
 
     #[inline]
@@ -553,22 +573,45 @@ fn pread_full_checked(
 fn is_stale_io(err: &io::Error) -> bool {
     matches!(
         err.raw_os_error(),
-        Some(libc::EBADF) | Some(libc::ENOTCONN) | Some(libc::ESTALE)
+        Some(libc::EBADF) | Some(libc::ENOTCONN) | Some(libc::ESTALE) | Some(libc::ENODEV)
+    )
+}
+
+pub(super) fn is_transient_errno(errno: i32) -> bool {
+    matches!(
+        errno,
+        libc::EBADF
+            | libc::ENOTCONN
+            | libc::ESTALE
+            | libc::ENODEV
+            | libc::EIO
+            | libc::EAGAIN
+            | libc::EINTR
+            | libc::ETIMEDOUT
+            | libc::ECONNREFUSED
+            | libc::ECONNRESET
+            | libc::EHOSTUNREACH
+            | libc::ENETUNREACH
+            | libc::EPIPE
+            | libc::ECANCELED
     )
 }
 
 fn is_transient_io(err: &io::Error) -> bool {
-    matches!(
-        err.raw_os_error(),
-        Some(libc::EBADF)
-            | Some(libc::ENOTCONN)
-            | Some(libc::ESTALE)
-            | Some(libc::ENODEV)
-            | Some(libc::EIO)
-            | Some(libc::EAGAIN)
-            | Some(libc::EINTR)
-            | Some(libc::ETIMEDOUT)
-    )
+    if let Some(code) = err.raw_os_error() {
+        is_transient_errno(code)
+    } else {
+        matches!(
+            err.kind(),
+            io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::NotConnected
+                | io::ErrorKind::TimedOut
+                | io::ErrorKind::Interrupted
+                | io::ErrorKind::WouldBlock
+        )
+    }
 }
 
 fn is_dir_open_wait(err: &io::Error) -> bool {
@@ -1504,6 +1547,369 @@ impl SharedVolume for DirectoryVolume {
     }
 }
 
+/// Host-side recovery wrapper for external [`SharedStore`] implementations
+/// (`.so` plugins and `gRPC` forwarders).
+///
+/// Applies [`SharedRetryPolicy`] (`shared-io-timeout` and [`ShutdownSignal`])
+/// to read-only data-plane operations (`list_volumes`, `open_volume(_, false)`,
+/// `read_at`, `get_size`), reopens failed read-only volume handles with header
+/// identity verification, and bumps `mount_generation` so `CubestorState`
+/// evicts stale shared metadata caches. Mutating namespace or write operations
+/// are forwarded directly without replay.
+pub struct RecoveringSharedStore {
+    inner: Arc<dyn SharedStore>,
+    policy: SharedRetryPolicy,
+}
+
+impl RecoveringSharedStore {
+    pub fn new(inner: Arc<dyn SharedStore>, policy: SharedRetryPolicy) -> Self {
+        Self { inner, policy }
+    }
+
+    fn retry_readonly_op<T>(&self, mut op: impl FnMut() -> Result<T>) -> Result<T> {
+        let deadline = self.policy.timeout.map(|d| Instant::now() + d);
+        let mut backoff = REOPEN_BACKOFF;
+        loop {
+            match op() {
+                Ok(val) => return Ok(val),
+                Err(err) => {
+                    if self.policy.is_fast_fail() {
+                        return Err(err);
+                    }
+                    if self.policy.is_stopped() {
+                        return Err(Error::eio(err.message));
+                    }
+                    if !is_transient_errno(err.errno) {
+                        return Err(err);
+                    }
+                    if self.policy.sleep_or_abort(backoff, deadline).is_err() {
+                        return Err(Error::eio(err.message));
+                    }
+                    backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
+                }
+            }
+        }
+    }
+}
+
+impl SharedStore for RecoveringSharedStore {
+    fn capabilities(&self) -> SharedCapabilities {
+        self.inner.capabilities()
+    }
+
+    fn open_volume(&self, name: &str, writable: bool) -> Result<Box<dyn SharedVolume>> {
+        if writable {
+            return self.inner.open_volume(name, true);
+        }
+        let vol = self.retry_readonly_op(|| self.inner.open_volume(name, false))?;
+        Ok(Box::new(RecoveringSharedVolume {
+            store: Arc::clone(&self.inner),
+            policy: self.policy.clone(),
+            name: name.to_string(),
+            slot: RwLock::new(RecoveringVolSlot {
+                vol: Arc::new(vol),
+                epoch: 1,
+            }),
+            reopen_lock: Mutex::new(()),
+            mount_gen: AtomicU64::new(1),
+            identity: RwLock::new(None),
+        }))
+    }
+
+    fn list_volumes(&self) -> Result<Vec<String>> {
+        self.retry_readonly_op(|| self.inner.list_volumes())
+    }
+
+    fn create_volume(&self, name: &str, len: u64) -> Result<Box<dyn SharedVolume>> {
+        self.inner.create_volume(name, len)
+    }
+
+    fn remove_volume(&self, name: &str) -> Result<bool> {
+        self.inner.remove_volume(name)
+    }
+
+    fn clone_volume(&self, src: &str, dst: &str) -> Result<()> {
+        self.inner.clone_volume(src, dst)
+    }
+
+    fn supports_rename_noreplace(&self) -> bool {
+        self.inner.supports_rename_noreplace()
+    }
+
+    fn rename_volume_noreplace(&self, src: &str, dst: &str) -> Result<()> {
+        self.inner.rename_volume_noreplace(src, dst)
+    }
+
+    fn sync_namespace(&self) -> Result<()> {
+        self.inner.sync_namespace()
+    }
+}
+
+struct RecoveringVolSlot {
+    vol: Arc<Box<dyn SharedVolume>>,
+    epoch: u64,
+}
+
+struct RecoveringSharedVolume {
+    store: Arc<dyn SharedStore>,
+    policy: SharedRetryPolicy,
+    name: String,
+    slot: RwLock<RecoveringVolSlot>,
+    reopen_lock: Mutex<()>,
+    mount_gen: AtomicU64,
+    identity: RwLock<Option<VolumeHeaderIdentity>>,
+}
+
+impl RecoveringSharedVolume {
+    fn current(&self) -> (Arc<Box<dyn SharedVolume>>, u64) {
+        let slot = read_unpoison(&self.slot);
+        (Arc::clone(&slot.vol), slot.epoch)
+    }
+
+    fn verify_reopen_header(
+        &self,
+        vol: &dyn SharedVolume,
+    ) -> std::result::Result<(), VolumeReopenResult> {
+        let expected = read_unpoison(&self.identity).clone();
+        let Some(expected) = expected else {
+            return Ok(());
+        };
+        let len = match vol.get_size() {
+            Ok(len) => len,
+            Err(err) if is_transient_io(&err) => {
+                return Err(VolumeReopenResult::WaitTransient(err));
+            }
+            Err(err) => return Err(VolumeReopenResult::Fatal(err)),
+        };
+        if len < expected.min_len {
+            return Err(VolumeReopenResult::Fatal(io::Error::other(
+                "shared path identity changed",
+            )));
+        }
+        let reopened = match read_volume_header(vol) {
+            Ok(info) => info,
+            Err(err) => {
+                if matches!(err.code, Some(crate::ErrorCode::VolumeCorrupt)) {
+                    return Err(VolumeReopenResult::Fatal(io::Error::other(
+                        "shared path identity changed",
+                    )));
+                }
+                if is_transient_errno(err.errno) {
+                    return Err(VolumeReopenResult::WaitTransient(
+                        io::Error::from_raw_os_error(err.errno),
+                    ));
+                }
+                return Err(VolumeReopenResult::Fatal(io::Error::other(
+                    "shared path identity changed",
+                )));
+            }
+        };
+        if overlay_pair_mismatch(&expected.info, &reopened).is_some()
+            || reopened.name != expected.info.name
+            || reopened.uuid != expected.info.uuid
+        {
+            return Err(VolumeReopenResult::Fatal(io::Error::other(
+                "shared path identity changed",
+            )));
+        }
+        vol.pin_header_identity(&expected.info, expected.min_len);
+        Ok(())
+    }
+
+    fn try_reopen(&self, seen_epoch: u64) -> VolumeReopenResult {
+        let _reopen_guard = lock_unpoison(&self.reopen_lock);
+        if read_unpoison(&self.slot).epoch != seen_epoch {
+            return VolumeReopenResult::Reopened;
+        }
+        let new_vol = match self.store.open_volume(&self.name, false) {
+            Ok(vol) => vol,
+            Err(err) if err.errno == libc::ENOENT => return VolumeReopenResult::HealthyMissing,
+            Err(err) if is_transient_errno(err.errno) => {
+                return VolumeReopenResult::WaitTransient(io::Error::from_raw_os_error(err.errno));
+            }
+            Err(err) => {
+                return VolumeReopenResult::Fatal(io::Error::from_raw_os_error(err.errno));
+            }
+        };
+        if let Err(res) = self.verify_reopen_header(new_vol.as_ref()) {
+            return res;
+        }
+        let (_old_vol, next_gen) = {
+            let mut slot = write_unpoison(&self.slot);
+            if slot.epoch != seen_epoch {
+                return VolumeReopenResult::Reopened;
+            }
+            let old = std::mem::replace(&mut slot.vol, Arc::new(new_vol));
+            slot.epoch = slot.epoch.wrapping_add(1);
+            let next_gen = self
+                .mount_gen
+                .load(Ordering::Acquire)
+                .wrapping_add(1)
+                .max(1);
+            self.mount_gen.store(next_gen, Ordering::Release);
+            (old, next_gen)
+        };
+        observe::warn(format_args!(
+            "shared external volume {} reopened after outage (mount_gen -> {})",
+            self.name, next_gen
+        ));
+        VolumeReopenResult::Reopened
+    }
+
+    fn with_vol<T>(&self, mut op: impl FnMut(&dyn SharedVolume) -> io::Result<T>) -> io::Result<T> {
+        let policy = &self.policy;
+        let deadline = policy.timeout.map(|d| Instant::now() + d);
+        let mut backoff = REOPEN_BACKOFF;
+        let mut fast_reopened = false;
+        let mut spins = 0u32;
+        let mut healthy_enoent = 0u32;
+
+        loop {
+            let (vol, epoch) = self.current();
+            match op(vol.as_ref().as_ref()) {
+                Ok(value) => return Ok(value),
+                Err(err) => {
+                    if policy.is_fast_fail() {
+                        if !fast_reopened && is_stale_io(&err) {
+                            fast_reopened = true;
+                            match self.try_reopen(epoch) {
+                                VolumeReopenResult::Reopened => continue,
+                                VolumeReopenResult::Fatal(fatal) => return Err(fatal),
+                                VolumeReopenResult::HealthyMissing => {
+                                    return Err(io::Error::from_raw_os_error(libc::ENOENT));
+                                }
+                                VolumeReopenResult::WaitTransient(reopen_err) => {
+                                    return Err(reopen_err);
+                                }
+                                VolumeReopenResult::WaitUnhealthy => return Err(err),
+                            }
+                        }
+                        return Err(err);
+                    }
+
+                    if policy.is_stopped() {
+                        return Err(io::Error::from_raw_os_error(libc::EIO));
+                    }
+                    if !is_transient_io(&err) {
+                        return Err(err);
+                    }
+                    if let Some(limit) = deadline {
+                        if Instant::now() >= limit {
+                            return Err(io::Error::from_raw_os_error(libc::EIO));
+                        }
+                    }
+
+                    match self.try_reopen(epoch) {
+                        VolumeReopenResult::Reopened => {
+                            healthy_enoent = 0;
+                            spins += 1;
+                            if spins > 1 {
+                                policy.sleep_or_abort(backoff, deadline)?;
+                                backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
+                            }
+                        }
+                        VolumeReopenResult::WaitUnhealthy
+                        | VolumeReopenResult::WaitTransient(_) => {
+                            healthy_enoent = 0;
+                            policy.sleep_or_abort(backoff, deadline)?;
+                            backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
+                        }
+                        VolumeReopenResult::HealthyMissing => {
+                            healthy_enoent += 1;
+                            if healthy_enoent >= HEALTHY_ENOENT_CONFIRMATIONS {
+                                return Err(io::Error::from_raw_os_error(libc::EIO));
+                            }
+                            policy.sleep_or_abort(backoff, deadline)?;
+                            backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
+                        }
+                        VolumeReopenResult::Fatal(fatal) => return Err(fatal),
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl SharedVolume for RecoveringSharedVolume {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let mut hit_eof = false;
+        let res = self.with_vol(|vol| match vol.read_at(offset, buf) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                hit_eof = true;
+                Err(err)
+            }
+            Err(err) if err.raw_os_error() == Some(libc::EIO) && !self.policy.is_fast_fail() => {
+                // External plugins report EOF as `EIO` over the v1 C ABI / gRPC.
+                // Distinguish a genuine short read from a transient backend `EIO`.
+                if let Ok(size) = vol.get_size() {
+                    if offset.saturating_add(buf.len() as u64) > size {
+                        hit_eof = true;
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "unexpected EOF reading shared volume",
+                        ));
+                    }
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
+        });
+        if hit_eof {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        res
+    }
+
+    fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        self.current().0.write_at(offset, buf)
+    }
+
+    fn get_size(&self) -> io::Result<u64> {
+        self.with_vol(|vol| vol.get_size())
+    }
+
+    fn sync_data(&self) -> io::Result<()> {
+        self.current().0.sync_data()
+    }
+
+    fn raw_fd(&self) -> Option<RawFd> {
+        self.current().0.raw_fd()
+    }
+
+    fn file_id(&self) -> io::Result<Option<(u64, u64)>> {
+        self.current().0.file_id()
+    }
+
+    fn pin_header_identity(&self, info: &CubestorInfo, min_len: u64) {
+        *write_unpoison(&self.identity) = Some(VolumeHeaderIdentity {
+            info: info.clone(),
+            min_len,
+        });
+        self.current().0.pin_header_identity(info, min_len);
+    }
+
+    fn mount_generation(&self) -> u64 {
+        self.mount_gen.load(Ordering::Acquire)
+    }
+
+    fn set_size(&self, size_bytes: u64) -> io::Result<()> {
+        self.current().0.set_size(size_bytes)
+    }
+
+    fn lock_exclusive(&self, nonblock: bool) -> io::Result<bool> {
+        self.current().0.lock_exclusive(nonblock)
+    }
+
+    fn unlock(&self) -> io::Result<()> {
+        self.current().0.unlock()
+    }
+
+    fn zero_range(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.current().0.zero_range(offset, len)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1940,6 +2346,220 @@ mod tests {
         let err = volume.read_at(0, &mut [0u8; 7]).unwrap_err();
         assert!(started.elapsed() < Duration::from_millis(200));
         assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct FaultyStore {
+        inner: Arc<DirectoryShared>,
+        open_errno: Mutex<Option<i32>>,
+        open_count: AtomicU64,
+        fail_reads_with: Mutex<Option<i32>>,
+    }
+
+    impl FaultyStore {
+        fn new(dir: &Path) -> Arc<Self> {
+            Arc::new(Self {
+                inner: Arc::new(DirectoryShared::open(dir).unwrap()),
+                open_errno: Mutex::new(None),
+                open_count: AtomicU64::new(0),
+                fail_reads_with: Mutex::new(None),
+            })
+        }
+    }
+
+    struct FaultyVol {
+        inner: Box<dyn SharedVolume>,
+        fail_reads_with: Arc<Mutex<Option<i32>>>,
+    }
+
+    impl SharedVolume for FaultyVol {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            if let Some(code) = *lock_unpoison(&self.fail_reads_with) {
+                return Err(io::Error::from_raw_os_error(code));
+            }
+            self.inner.read_at(offset, buf)
+        }
+        fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+            self.inner.write_at(offset, buf)
+        }
+        fn get_size(&self) -> io::Result<u64> {
+            self.inner.get_size()
+        }
+        fn sync_data(&self) -> io::Result<()> {
+            self.inner.sync_data()
+        }
+    }
+
+    impl SharedStore for FaultyStore {
+        fn capabilities(&self) -> SharedCapabilities {
+            self.inner.capabilities()
+        }
+        fn open_volume(&self, name: &str, writable: bool) -> Result<Box<dyn SharedVolume>> {
+            self.open_count.fetch_add(1, Ordering::AcqRel);
+            if let Some(code) = *lock_unpoison(&self.open_errno) {
+                return Err(Error::new(code, "injected open failure"));
+            }
+            let inner = self.inner.open_volume(name, writable)?;
+            let flag = *lock_unpoison(&self.fail_reads_with);
+            Ok(Box::new(FaultyVol {
+                inner,
+                fail_reads_with: Arc::new(Mutex::new(flag)),
+            }))
+        }
+        fn list_volumes(&self) -> Result<Vec<String>> {
+            if let Some(code) = *lock_unpoison(&self.open_errno) {
+                return Err(Error::new(code, "injected list failure"));
+            }
+            self.inner.list_volumes()
+        }
+    }
+
+    #[test]
+    fn recovering_store_reopens_verifies_header_and_bumps_mount_gen() {
+        let dir = temp_dir("recovering-reopen");
+        let path = dir.join("vol");
+        let (info, required) = write_cubestor_shared_file(&path, "vol", 4096);
+        let raw = FaultyStore::new(&dir);
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let recovering = RecoveringSharedStore::new(
+            Arc::clone(&raw) as Arc<dyn SharedStore>,
+            SharedRetryPolicy::daemon(Some(Duration::from_secs(2)), shutdown),
+        );
+
+        // Open initial volume while healthy, then inject read failure + transient open outage.
+        *lock_unpoison(&raw.fail_reads_with) = Some(libc::ESTALE);
+        let vol = recovering.open_volume("vol", false).unwrap();
+        vol.pin_header_identity(&info, required);
+        assert_eq!(vol.mount_generation(), 1);
+        *lock_unpoison(&raw.fail_reads_with) = None;
+        *lock_unpoison(&raw.open_errno) = Some(libc::ENOTCONN);
+
+        let raw_bg = Arc::clone(&raw);
+        let healer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            *lock_unpoison(&raw_bg.open_errno) = None;
+        });
+
+        let mut hdr = [0u8; 8];
+        vol.read_at(
+            crate::backend::overlay::format::CUBESTOR_OFF_MAGIC as u64,
+            &mut hdr,
+        )
+        .unwrap();
+        healer.join().unwrap();
+        assert_eq!(&hdr, crate::backend::overlay::format::CUBESTOR_MAGIC);
+        assert_eq!(vol.mount_generation(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovering_store_rejects_mismatched_header_on_reopen() {
+        let dir = temp_dir("recovering-mismatch");
+        let path = dir.join("vol");
+        let (info, required) = write_cubestor_shared_file(&path, "vol", 4096);
+        let raw = FaultyStore::new(&dir);
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let recovering = RecoveringSharedStore::new(
+            Arc::clone(&raw) as Arc<dyn SharedStore>,
+            SharedRetryPolicy::daemon(Some(Duration::from_secs(2)), shutdown),
+        );
+
+        *lock_unpoison(&raw.fail_reads_with) = Some(libc::EBADF);
+        let vol = recovering.open_volume("vol", false).unwrap();
+        vol.pin_header_identity(&info, required);
+        *lock_unpoison(&raw.fail_reads_with) = None;
+
+        // Replace file with a different volume UUID/size.
+        let _ = write_cubestor_shared_file(&path, "vol", 8192);
+
+        let started = Instant::now();
+        let err = vol.read_at(0, &mut [0u8; 8]).unwrap_err();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(
+            err.to_string().contains("identity"),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovering_store_does_not_retry_short_read_eof_or_exdev() {
+        let dir = temp_dir("recovering-eof-exdev");
+        std::fs::write(dir.join("small"), b"abc").unwrap();
+        let raw = FaultyStore::new(&dir);
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let recovering = RecoveringSharedStore::new(
+            Arc::clone(&raw) as Arc<dyn SharedStore>,
+            SharedRetryPolicy::daemon(None, shutdown),
+        );
+
+        let vol = recovering.open_volume("small", false).unwrap();
+        let opens_before = raw.open_count.load(Ordering::Acquire);
+        let started = Instant::now();
+        let err = vol.read_at(0, &mut [0u8; 8]).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert_eq!(raw.open_count.load(Ordering::Acquire), opens_before);
+
+        // Fatal EXDEV (plugin identity change) must not be retried either.
+        *lock_unpoison(&raw.fail_reads_with) = Some(libc::EXDEV);
+        let vol2 = recovering.open_volume("small", false).unwrap();
+        let opens_before = raw.open_count.load(Ordering::Acquire);
+        let started = Instant::now();
+        let err = vol2.read_at(0, &mut [0u8; 3]).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EXDEV));
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert_eq!(raw.open_count.load(Ordering::Acquire), opens_before);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovering_store_wakes_immediately_on_shutdown_and_fails_on_enoent() {
+        let dir = temp_dir("recovering-shutdown");
+        let path = dir.join("vol");
+        std::fs::write(&path, b"payload").unwrap();
+        let raw = FaultyStore::new(&dir);
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let recovering = RecoveringSharedStore::new(
+            Arc::clone(&raw) as Arc<dyn SharedStore>,
+            SharedRetryPolicy::daemon(None, Arc::clone(&shutdown)),
+        );
+
+        // 1. Deleted volume (ENOENT on reopen) stops after confirmation instead of hanging.
+        *lock_unpoison(&raw.fail_reads_with) = Some(libc::EBADF);
+        let vol = recovering.open_volume("vol", false).unwrap();
+        *lock_unpoison(&raw.fail_reads_with) = None;
+        std::fs::remove_file(&path).unwrap();
+        let started = Instant::now();
+        let err = vol.read_at(0, &mut [0u8; 7]).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // 2. Infinite retry during outage wakes immediately on ShutdownSignal.
+        std::fs::write(&path, b"payload").unwrap();
+        *lock_unpoison(&raw.fail_reads_with) = Some(libc::ENOTCONN);
+        let vol2 = Arc::new(recovering.open_volume("vol", false).unwrap());
+        *lock_unpoison(&raw.open_errno) = Some(libc::ENOTCONN);
+
+        let cb_fired = Arc::new(AtomicBool::new(false));
+        let cb_flag = Arc::clone(&cb_fired);
+        shutdown.register_callback(move || cb_flag.store(true, Ordering::Release));
+
+        let reader = thread::spawn(move || vol2.read_at(0, &mut [0u8; 7]));
+        thread::sleep(Duration::from_millis(60));
+        let stop_started = Instant::now();
+        shutdown.trigger();
+        let err = reader.join().unwrap().unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+        assert!(cb_fired.load(Ordering::Acquire));
+        assert!(
+            stop_started.elapsed() < Duration::from_millis(200),
+            "shutdown wakeup took {:?}",
+            stop_started.elapsed()
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

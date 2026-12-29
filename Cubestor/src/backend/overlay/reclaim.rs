@@ -854,16 +854,52 @@ impl SharedView<'_> {
     }
 }
 
+fn is_store_unhealthy_errno(errno: i32) -> bool {
+    matches!(
+        errno,
+        libc::EBADF
+            | libc::ENOTCONN
+            | libc::ENODEV
+            | libc::ESTALE
+            | libc::ETIMEDOUT
+            | libc::ECONNREFUSED
+            | libc::ECONNRESET
+            | libc::EHOSTUNREACH
+            | libc::ENETUNREACH
+            | libc::EPIPE
+            | libc::ECANCELED
+            | libc::EXDEV
+    )
+}
+
+fn is_store_unhealthy_io(error: &io::Error) -> bool {
+    error.raw_os_error().is_some_and(is_store_unhealthy_errno)
+        || matches!(
+            error.kind(),
+            io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::NotConnected
+                | io::ErrorKind::TimedOut
+        )
+}
+
 fn inspect_store(store: &dyn SharedStore, name: &str) -> SharedState {
     let volume = match store.open_volume(name, false) {
         Ok(volume) => volume,
         Err(error) if error.errno == libc::ENOENT => return SharedState::Absent,
+        Err(error) if is_store_unhealthy_errno(error.errno) => {
+            return SharedState::MountUnhealthy(format!("open shared {name}: {}", error.message));
+        }
         Err(error) => {
             return SharedState::Unavailable(format!("open shared {name}: {}", error.message))
         }
     };
     let file_len = match volume.get_size() {
         Ok(len) => len,
+        Err(error) if is_store_unhealthy_io(&error) => {
+            return SharedState::MountUnhealthy(format!("stat shared {name}: {error}"));
+        }
         Err(error) => return SharedState::Unavailable(format!("stat shared {name}: {error}")),
     };
     match read_volume_header(volume.as_ref()) {
@@ -871,6 +907,12 @@ fn inspect_store(store: &dyn SharedStore, name: &str) -> SharedState {
             info: Box::new(info),
             file_len,
         },
+        Err(error)
+            if error.code != Some(crate::ErrorCode::VolumeCorrupt)
+                && is_store_unhealthy_errno(error.errno) =>
+        {
+            SharedState::MountUnhealthy(format!("read shared header {name}: {error}"))
+        }
         Err(error) => SharedState::Unavailable(format!("read shared header {name}: {error}")),
     }
 }
@@ -2975,5 +3017,70 @@ mod tests {
         assert_eq!(DEFAULT_ORPHAN_GRACE_SECS, 600);
         let eff = settings.resolve(100 * GIB).unwrap();
         assert_eq!(eff.orphan_grace, Duration::from_secs(600));
+    }
+
+    #[test]
+    fn store_unhealthy_errors_pause_reclaim_and_clear_orphan_tracker() {
+        struct ErrorStore {
+            open_errno: i32,
+        }
+        impl SharedStore for ErrorStore {
+            fn capabilities(&self) -> super::super::shared::SharedCapabilities {
+                super::super::shared::SharedCapabilities {
+                    shared_fallback: true,
+                }
+            }
+            fn open_volume(
+                &self,
+                _name: &str,
+                _writable: bool,
+            ) -> crate::core::Result<Box<dyn super::super::shared::SharedVolume>> {
+                Err(crate::core::Error::new(
+                    self.open_errno,
+                    "injected store error",
+                ))
+            }
+            fn list_volumes(&self) -> crate::core::Result<Vec<String>> {
+                Err(crate::core::Error::new(
+                    self.open_errno,
+                    "injected list error",
+                ))
+            }
+        }
+
+        let dirs = TestDirs::new("store-unhealthy");
+        write_image(&dirs.local, "orphan", "", 0, 0, 0, 0, true);
+        let stop = AtomicBool::new(false);
+
+        for errno in [libc::ENOTCONN, libc::ETIMEDOUT, libc::EXDEV, libc::EBADF] {
+            let store = ErrorStore { open_errno: errno };
+            let mut tracker = OrphanTracker::new();
+            tracker.observe_absent("orphan", Instant::now(), Duration::from_secs(60));
+            assert!(!tracker.is_empty());
+
+            let mut request = daemon_request(&dirs, &stop);
+            request.shared_store = Some(&store);
+            let err =
+                run_reclaim_with_tracker(&request, Some(&mut tracker), &mut |_| {}).unwrap_err();
+            assert!(
+                matches!(err, ReclaimError::SharedUnavailable(_)),
+                "errno {errno} expected SharedUnavailable, got: {err}"
+            );
+            assert!(
+                tracker.is_empty(),
+                "errno {errno} must clear orphan tracker"
+            );
+            assert!(dirs.local.join("orphan").exists());
+        }
+
+        // Per-file permission/invalid errors stay Unavailable (skip) rather than
+        // aborting the entire pass as MountUnhealthy.
+        let per_file = ErrorStore {
+            open_errno: libc::EACCES,
+        };
+        assert!(matches!(
+            inspect_store(&per_file, "orphan"),
+            SharedState::Unavailable(_)
+        ));
     }
 }

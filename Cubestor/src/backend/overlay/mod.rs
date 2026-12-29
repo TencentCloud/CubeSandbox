@@ -40,17 +40,24 @@ pub const DEFAULT_SHARED_CACHE_MAX_IO_BYTES: u64 = 0;
 use crate::core::{Backend, Error, Result};
 use crate::io_util::open_path;
 use crate::observe;
-use crate::plugins::shared_grpc::connect_shared_grpc;
+use crate::plugins::shared_grpc::connect_shared_grpc_with_options;
 use crate::plugins::shared_plugin::load_shared_plugin;
 use crate::ratelimit::{RwLimit, StorageRateLimit};
 
-use shared::{DirectoryShared, MountFingerprint, SharedRetryPolicy, SharedStore, ShutdownSignal};
+use shared::{
+    DirectoryShared, MountFingerprint, RecoveringSharedStore, SharedRetryPolicy, SharedStore,
+    ShutdownSignal,
+};
 
 pub struct OverlayBackend {
     state: Arc<CubestorState>,
     reclaim_thread: Mutex<Option<reclaim::ReclaimThread>>,
     shutdown: Arc<ShutdownSignal>,
     shared_mount: Option<MountFingerprint>,
+    /// Unwrapped external store used by reclaim so a down plugin/gRPC backend
+    /// fails fast and pauses reclaim rather than holding `.reclaim.lock` in
+    /// daemon retry loops.
+    reclaim_store: Option<Arc<dyn SharedStore>>,
 }
 
 impl OverlayBackend {
@@ -270,6 +277,7 @@ impl OverlayBackend {
             cache_shared_max_io_bytes,
             shutdown,
             shared_mount,
+            None,
         )
     }
 
@@ -284,11 +292,35 @@ impl OverlayBackend {
         cache_shared: bool,
         cache_shared_max_io_bytes: u64,
     ) -> Result<Self> {
+        Self::open_plugin_with_shared_timeout(
+            local_dir,
+            plugin,
+            plugin_config,
+            follow_enabled,
+            cache_shared,
+            cache_shared_max_io_bytes,
+            None,
+        )
+    }
+
+    pub fn open_plugin_with_shared_timeout(
+        local_dir: &Path,
+        plugin: &Path,
+        plugin_config: &str,
+        follow_enabled: bool,
+        cache_shared: bool,
+        cache_shared_max_io_bytes: u64,
+        shared_io_timeout: Option<Duration>,
+    ) -> Result<Self> {
         let local_abs = fs::canonicalize(local_dir).map_err(|e| Error::from_io("local-dir", e))?;
         if !local_abs.is_dir() {
             return Err(Error::einval("local-dir must be a directory"));
         }
-        let store = load_shared_plugin(plugin, plugin_config)?;
+        let raw_store = load_shared_plugin(plugin, plugin_config)?;
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let policy = SharedRetryPolicy::daemon(shared_io_timeout, Arc::clone(&shutdown));
+        let store: Arc<dyn SharedStore> =
+            Arc::new(RecoveringSharedStore::new(Arc::clone(&raw_store), policy));
         let label = plugin.display().to_string();
         observe::info(format_args!(
             "overlay shared plugin {label} config {plugin_config}"
@@ -301,8 +333,9 @@ impl OverlayBackend {
             follow_enabled,
             cache_shared,
             cache_shared_max_io_bytes,
-            Arc::new(ShutdownSignal::new()),
+            shutdown,
             None,
+            Some(raw_store),
         )
     }
 
@@ -315,11 +348,34 @@ impl OverlayBackend {
         cache_shared: bool,
         cache_shared_max_io_bytes: u64,
     ) -> Result<Self> {
+        Self::open_grpc_with_shared_timeout(
+            local_dir,
+            endpoint,
+            follow_enabled,
+            cache_shared,
+            cache_shared_max_io_bytes,
+            None,
+        )
+    }
+
+    pub fn open_grpc_with_shared_timeout(
+        local_dir: &Path,
+        endpoint: &str,
+        follow_enabled: bool,
+        cache_shared: bool,
+        cache_shared_max_io_bytes: u64,
+        shared_io_timeout: Option<Duration>,
+    ) -> Result<Self> {
         let local_abs = fs::canonicalize(local_dir).map_err(|e| Error::from_io("local-dir", e))?;
         if !local_abs.is_dir() {
             return Err(Error::einval("local-dir must be a directory"));
         }
-        let store = connect_shared_grpc(endpoint)?;
+        let shutdown = Arc::new(ShutdownSignal::new());
+        let raw_store =
+            connect_shared_grpc_with_options(endpoint, shared_io_timeout, Some(&shutdown))?;
+        let policy = SharedRetryPolicy::daemon(shared_io_timeout, Arc::clone(&shutdown));
+        let store: Arc<dyn SharedStore> =
+            Arc::new(RecoveringSharedStore::new(Arc::clone(&raw_store), policy));
         observe::info(format_args!("overlay shared grpc {endpoint}"));
         finish_open(
             local_abs,
@@ -329,8 +385,9 @@ impl OverlayBackend {
             follow_enabled,
             cache_shared,
             cache_shared_max_io_bytes,
-            Arc::new(ShutdownSignal::new()),
+            shutdown,
             None,
+            Some(raw_store),
         )
     }
 
@@ -359,7 +416,12 @@ impl OverlayBackend {
             .map_err(|e| Error::from_io("statvfs local-dir", e))?;
         let effective = settings.resolve(total).map_err(Error::einval)?;
         let shared = if self.state.uses_shared_plugin() {
-            reclaim::ReclaimTarget::Store(self.state.shared_store_arc())
+            let store = self
+                .reclaim_store
+                .as_ref()
+                .map(Arc::clone)
+                .unwrap_or_else(|| self.state.shared_store_arc());
+            reclaim::ReclaimTarget::Store(store)
         } else {
             reclaim::ReclaimTarget::Directory {
                 path: PathBuf::from(&self.state.shared_dir),
@@ -392,6 +454,7 @@ fn finish_open(
     cache_shared_max_io_bytes: u64,
     shutdown: Arc<ShutdownSignal>,
     shared_mount: Option<MountFingerprint>,
+    reclaim_store: Option<Arc<dyn SharedStore>>,
 ) -> Result<OverlayBackend> {
     let local_dirfd = open_path(
         &local_abs,
@@ -420,6 +483,7 @@ fn finish_open(
         reclaim_thread: Mutex::new(None),
         shutdown,
         shared_mount,
+        reclaim_store,
     })
 }
 

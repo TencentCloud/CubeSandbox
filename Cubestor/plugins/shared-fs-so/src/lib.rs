@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 
 #[path = "../../fd_reopen.rs"]
 mod fd_reopen;
-use fd_reopen::{open_at, StableFd};
+use fd_reopen::{io_error_to_errno, open_at, StableDir, StableFd};
 
 const ABI: u32 = 1;
 const CAP_FALLBACK: u32 = 1;
@@ -37,9 +37,9 @@ struct Volume {
     io: StableFd,
 }
 
-static STATE: Mutex<Option<Arc<StableFd>>> = Mutex::new(None);
+static STATE: Mutex<Option<Arc<StableDir>>> = Mutex::new(None);
 
-fn shared_dir() -> io::Result<Arc<StableFd>> {
+fn shared_dir() -> io::Result<Arc<StableDir>> {
     let state = STATE.lock().unwrap_or_else(|error| error.into_inner());
     state
         .as_ref()
@@ -135,19 +135,14 @@ unsafe extern "C" fn plugin_init(config: *const c_char, err: *mut c_char, err_le
             return error.raw_os_error().unwrap_or(libc::EIO);
         }
     };
-    match StableFd::open(
-        path,
-        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        0,
-        true,
-    ) {
+    match StableDir::open(path) {
         Ok(io) => {
             *state = Some(Arc::new(io));
             0
         }
         Err(error) => {
             write_err(err, err_len, &format!("open {text}: {error}"));
-            error.raw_os_error().unwrap_or(libc::EIO)
+            io_error_to_errno(&error)
         }
     }
 }
@@ -172,16 +167,9 @@ unsafe extern "C" fn plugin_list_volumes(callback: ListCallback, user_data: *mut
         Ok(dir) => dir,
         Err(error) => return error.raw_os_error().unwrap_or(libc::EINVAL),
     };
-    let owned = match dir.with_fd(|dirfd| {
-        open_at(
-            dirfd,
-            ".",
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            0,
-        )
-    }) {
+    let owned = match dir.open_dir_for_list() {
         Ok(owned) => owned,
-        Err(error) => return error.raw_os_error().unwrap_or(libc::EIO),
+        Err(error) => return io_error_to_errno(&error),
     };
     let fd = owned.into_raw_fd();
     let directory = libc::fdopendir(fd);
@@ -250,19 +238,19 @@ unsafe extern "C" fn plugin_open_volume(
     }) | libc::O_CLOEXEC
         | libc::O_NOCTTY
         | libc::O_NOFOLLOW;
-    let path = dir.path().join(text);
-    let opened = match dir.with_fd(|dirfd| open_at(dirfd, text, flags, 0)) {
-        Ok(opened) => opened,
-        Err(error) => {
-            write_err(err, err_len, &format!("open {text}: {error}"));
-            return error.raw_os_error().unwrap_or(libc::EIO);
-        }
-    };
-    let io = match StableFd::adopt(opened, path, flags, false) {
+    let (opened, mount_gen) =
+        match dir.with_fd_verify_enoent(|dirfd| open_at(dirfd, text, flags, 0)) {
+            Ok(pair) => pair,
+            Err(error) => {
+                write_err(err, err_len, &format!("open {text}: {error}"));
+                return io_error_to_errno(&error);
+            }
+        };
+    let io = match StableFd::adopt_in_dir(opened, dir, text.to_string(), flags, mount_gen) {
         Ok(io) => io,
         Err(error) => {
             write_err(err, err_len, &format!("open {text}: {error}"));
-            return error.raw_os_error().unwrap_or(libc::EIO);
+            return io_error_to_errno(&error);
         }
     };
     let opened = Box::new(Volume { io });
@@ -349,7 +337,7 @@ unsafe extern "C" fn plugin_get_size(volume: *mut c_void, out: *mut u64) -> c_in
             *out = size;
             0
         }
-        Err(error) => error.raw_os_error().unwrap_or(libc::EIO),
+        Err(error) => io_error_to_errno(&error),
     }
 }
 
@@ -377,7 +365,7 @@ unsafe fn volume_ref<'a>(volume: *mut c_void) -> Option<&'a Volume> {
 fn io_rc(result: io::Result<()>) -> c_int {
     match result {
         Ok(()) => 0,
-        Err(error) => error.raw_os_error().unwrap_or(libc::EIO),
+        Err(error) => io_error_to_errno(&error),
     }
 }
 
@@ -495,28 +483,34 @@ unsafe extern "C" fn control_create_volume(
         }
     };
     let flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC;
-    let path = dir.path().join(text);
     let opened = match dir.with_fd(|dirfd| open_at(dirfd, text, flags, 0o644)) {
         Ok(opened) => opened,
         Err(error) => {
             write_err(err, err_len, &format!("create {text}: {error}"));
-            return error.raw_os_error().unwrap_or(libc::EIO);
+            return io_error_to_errno(&error);
         }
     };
+    let mount_gen = dir.current_mount_gen();
     // SAFETY: `opened` is a freshly created regular file owned exclusively here.
     if unsafe { libc::ftruncate(opened.as_raw_fd(), length as libc::off_t) } != 0 {
         let error = io::Error::last_os_error();
         drop(opened);
         let _ = dir.with_fd(|dirfd| unlink_name(dirfd, text));
         write_err(err, err_len, &format!("truncate {text}: {error}"));
-        return error.raw_os_error().unwrap_or(libc::EIO);
+        return io_error_to_errno(&error);
     }
-    let io = match StableFd::adopt(opened, path, flags, false) {
+    let io = match StableFd::adopt_in_dir(
+        opened,
+        Arc::clone(&dir),
+        text.to_string(),
+        flags,
+        mount_gen,
+    ) {
         Ok(io) => io,
         Err(error) => {
             let _ = dir.with_fd(|dirfd| unlink_name(dirfd, text));
             write_err(err, err_len, &format!("create {text}: {error}"));
-            return error.raw_os_error().unwrap_or(libc::EIO);
+            return io_error_to_errno(&error);
         }
     };
     let opened = Box::new(Volume { io });
@@ -554,18 +548,16 @@ unsafe extern "C" fn control_remove_volume(
             0
         }
         Ok(false) => {
+            if !dir.is_mount_currently_healthy() {
+                write_err(err, err_len, "shared mount unavailable");
+                return libc::ENOTCONN;
+            }
             *removed = 0;
             0
         }
         Err(error) => {
             write_err(err, err_len, &error.to_string());
-            error
-                .raw_os_error()
-                .unwrap_or(if error.kind() == io::ErrorKind::InvalidInput {
-                    libc::EINVAL
-                } else {
-                    libc::EIO
-                })
+            io_error_to_errno(&error)
         }
     }
 }
@@ -591,7 +583,7 @@ unsafe extern "C" fn control_lock_exclusive(volume: *mut c_void, nonblock: c_int
     match volume.io.lock_exclusive(nonblock != 0) {
         Ok(true) => 0,
         Ok(false) => libc::EAGAIN,
-        Err(error) => error.raw_os_error().unwrap_or(libc::EIO),
+        Err(error) => io_error_to_errno(&error),
     }
 }
 
@@ -700,9 +692,8 @@ const FICLONE: libc::c_ulong = 0x4004_9409;
 #[repr(C)]
 pub struct CloneV1 {
     abi_version: u32,
-    clone_volume: Option<
-        unsafe extern "C" fn(*const c_char, *const c_char, *mut c_char, usize) -> c_int,
-    >,
+    clone_volume:
+        Option<unsafe extern "C" fn(*const c_char, *const c_char, *mut c_char, usize) -> c_int>,
 }
 
 static CLONE: CloneV1 = CloneV1 {
@@ -819,13 +810,13 @@ unsafe extern "C" fn plugin_clone_volume(
         }
     };
 
-    let src_file = match dir.with_fd(|dirfd| {
+    let src_file = match dir.with_fd_verify_enoent(|dirfd| {
         open_at(dirfd, src_name, libc::O_RDONLY | libc::O_CLOEXEC, 0)
     }) {
-        Ok(fd) => std::fs::File::from(fd),
+        Ok((fd, _)) => std::fs::File::from(fd),
         Err(error) => {
             write_err(err, err_len, &format!("open {src_name}: {error}"));
-            return error.raw_os_error().unwrap_or(libc::EIO);
+            return io_error_to_errno(&error);
         }
     };
     let src_len = match src_file.metadata() {
@@ -853,17 +844,27 @@ unsafe extern "C" fn plugin_clone_volume(
     if src_len > 0 {
         let cloned = match try_ficlone(src_file.as_raw_fd(), dst_file.as_raw_fd()) {
             Ok(true) => true,
-            Ok(false) => match try_copy_file_range(src_file.as_raw_fd(), dst_file.as_raw_fd(), src_len) {
-                Ok(ok) => ok,
-                Err(error) => {
-                    cleanup(dst_file);
-                    write_err(err, err_len, &format!("copy_file_range {src_name} -> {dst_name}: {error}"));
-                    return error.raw_os_error().unwrap_or(libc::EIO);
+            Ok(false) => {
+                match try_copy_file_range(src_file.as_raw_fd(), dst_file.as_raw_fd(), src_len) {
+                    Ok(ok) => ok,
+                    Err(error) => {
+                        cleanup(dst_file);
+                        write_err(
+                            err,
+                            err_len,
+                            &format!("copy_file_range {src_name} -> {dst_name}: {error}"),
+                        );
+                        return error.raw_os_error().unwrap_or(libc::EIO);
+                    }
                 }
-            },
+            }
             Err(error) => {
                 cleanup(dst_file);
-                write_err(err, err_len, &format!("ficlone {src_name} -> {dst_name}: {error}"));
+                write_err(
+                    err,
+                    err_len,
+                    &format!("ficlone {src_name} -> {dst_name}: {error}"),
+                );
                 return error.raw_os_error().unwrap_or(libc::EIO);
             }
         };
@@ -943,7 +944,7 @@ unsafe extern "C" fn plugin_rename_volume_noreplace(
         Ok(()) => 0,
         Err(error) => {
             write_err(err, err_len, &format!("renameat2: {error}"));
-            error.raw_os_error().unwrap_or(libc::EIO)
+            io_error_to_errno(&error)
         }
     }
 }

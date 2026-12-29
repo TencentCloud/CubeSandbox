@@ -1431,13 +1431,14 @@ pub fn build_backend_with_verify(
             let shared_io_timeout = (*shared_io_timeout_secs > 0)
                 .then(|| std::time::Duration::from_secs(*shared_io_timeout_secs));
             let backend = if let Some(plugin) = shared_plugin_so {
-                crate::backend::overlay::OverlayBackend::open_plugin(
+                crate::backend::overlay::OverlayBackend::open_plugin_with_shared_timeout(
                     local_dir,
                     plugin,
                     shared_plugin_so_config,
                     *follow_enabled,
                     *cache_shared,
                     *cache_shared_max_io_bytes,
+                    shared_io_timeout,
                 )?
                 .install_limits(
                     volume.to_limit(),
@@ -1446,12 +1447,13 @@ pub fn build_backend_with_verify(
                 )?
                 .enable_reclaim(reclaim.clone())?
             } else if !shared_plugin_grpc.is_empty() {
-                crate::backend::overlay::OverlayBackend::open_grpc(
+                crate::backend::overlay::OverlayBackend::open_grpc_with_shared_timeout(
                     local_dir,
                     shared_plugin_grpc,
                     *follow_enabled,
                     *cache_shared,
                     *cache_shared_max_io_bytes,
+                    shared_io_timeout,
                 )?
                 .install_limits(
                     volume.to_limit(),
