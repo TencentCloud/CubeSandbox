@@ -261,9 +261,6 @@
                 - NET_RAW
                 - NET_BIND_SERVICE
                 - CHOWN
-                - SETUID
-                - SETGID
-                - DAC_READ_SEARCH
           env:
             {{- include "cube.timezoneEnv" . | nindent 12 }}
             - name: CUBE_EGRESS_BOOTSTRAP_URL

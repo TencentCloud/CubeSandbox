@@ -1253,8 +1253,8 @@ cubeEgress:
       enabled: true
       path: /admin/v1/health
       port: 9091
-      # CubeEgress waits up to 60s for the ingress_sessions pin before nginx
-      # listens. Keep the first liveness check after that window.
+      # CubeEgress waits up to 10s for the ingress_sessions pin. A missing
+      # pin does not block nginx; keep a short first-check delay for boot.
       initialDelaySeconds: 90
       periodSeconds: 20
       failureThreshold: 6

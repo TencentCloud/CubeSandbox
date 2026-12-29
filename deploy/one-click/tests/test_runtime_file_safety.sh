@@ -307,8 +307,7 @@ test_quickcheck_checks_egress_net_unit() {
 
 # StartLimitIntervalSec must exceed Burst * (worst-case start + RestartSec) so
 # repeated failures hit start-limit instead of looping forever. One start can
-# wait 60s in prepare, 60s for the host export pin, 60s in the container start
-# script, and 60s in Lua open().
+# wait 60s in prepare and 10s for the ingress_sessions pin in the container.
 test_cube_egress_unit_bounds_restart_loop() {
   local unit="${ONE_CLICK_DIR}/systemd/cube-sandbox-cube-egress.service"
   local interval burst restart_sec
@@ -1209,8 +1208,12 @@ test_cube_egress_keeps_sys_admin_for_map_lookup() {
   local nginx="${ONE_CLICK_DIR}/../../CubeEgress/nginx.conf"
 
   assert_contains "${start}" '--cap-add=SYS_ADMIN'
+  assert_contains "${start}" '--cap-add=CHOWN'
+  assert_not_contains "${start}" '--cap-add=SETUID'
+  assert_not_contains "${start}" '--cap-add=SETGID'
+  assert_not_contains "${start}" '--cap-add=DAC_READ_SEARCH'
   assert_contains "${start}" '/sys/fs/bpf/cube-egress:/sys/fs/bpf:ro'
-  assert_contains "${start}" 'wait_for_ingress_sessions'
+  assert_not_contains "${start}" 'wait_for_ingress_sessions'
   assert_contains "${start}" '/sys/fs/bpf/cube-egress/ingress_sessions'
   assert_not_contains "${start}" '-v /sys/fs/bpf:/sys/fs/bpf:ro'
   assert_contains "${start}" '--security-opt no-new-privileges:true'

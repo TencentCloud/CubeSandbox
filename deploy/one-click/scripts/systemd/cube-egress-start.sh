@@ -64,36 +64,10 @@ ensure_file "${CA_DIR}/cube-root-ca.key"
 ensure_file "${CA_DIR}/placeholder.crt"
 ensure_file "${CA_DIR}/placeholder.key"
 
-# Cubelet pins ingress_sessions after CubeVS attach, and also publishes
-# the same map under /sys/fs/bpf/cube-egress. Wait for that export pin
-# so the container is not started into a guaranteed open() failure.
-# Timeout matches CubeEgress start.sh; a missing pin after 60s is fatal.
-wait_for_ingress_sessions() {
-  local pin="${CUBE_EGRESS_INGRESS_PIN:-/sys/fs/bpf/cube-egress/ingress_sessions}"
-  local timeout_s="${CUBE_EGRESS_INGRESS_WAIT_SECONDS:-60}"
-  local waited_ms=0
-  local timeout_ms
-
-  case "${timeout_s}" in
-    *[!0-9]*|"")
-      die "invalid CUBE_EGRESS_INGRESS_WAIT_SECONDS: ${timeout_s}"
-      ;;
-  esac
-  timeout_ms=$((10#${timeout_s} * 1000))
-
-  while [[ ! -e "${pin}" ]]; do
-    if (( waited_ms >= timeout_ms )); then
-      die "ingress_sessions pin missing after ${timeout_s}s: ${pin}"
-    fi
-    if (( waited_ms == 0 )); then
-      log "waiting for ingress_sessions pin: ${pin}"
-    fi
-    sleep 0.2
-    waited_ms=$((waited_ms + 200))
-  done
-  log "ingress_sessions pin ready: ${pin}"
-}
-wait_for_ingress_sessions
+# The container start script waits briefly for the export pin
+# /sys/fs/bpf/cube-egress/ingress_sessions. A missing pin no longer
+# blocks this unit: named L7 still serves and L3 fallback stays closed
+# until CubeEgress reloads after the pin appears.
 
 # Prefer an exact local image reference. This supports preloaded/offline images
 # and avoids unnecessary registry access for CUBE_SANDBOX_CUBE_EGRESS_IMAGE.
@@ -115,14 +89,14 @@ docker_rm_if_exists "${CUBE_EGRESS_CONTAINER}"
 #   NET_RAW            raw sockets (TPROXY listener path)
 #   NET_BIND_SERVICE   bind <1024 not actually needed but harmless;
 #                      kept to match the operator-pasted command
-#   CHOWN/SETUID/SETGID  startup chown and nginx master setup
-#   DAC_READ_SEARCH    read CA key under root:8049 mode 0640 from
-#                      uid 0 (DAC_OVERRIDE would be simpler but
-#                      DAC_READ_SEARCH is the principled minimum)
+#   CHOWN              chown the bind-mounted audit dir to root
+# Workers stay root, so SETUID/SETGID are unused. The CA key is
+# root:8049 mode 0640; uid 0 can read it as the owner, so
+# DAC_READ_SEARCH is unused.
 # RuntimeDefault allows bpf() when the container has CAP_SYS_ADMIN.
 # Pins stay 0600; workers stay root so lookup still works on kernels
-# that disable unprivileged bpf. Master installs a seccomp filter that
-# allows only lookup+obj_get; workers tighten that to lookup only.
+# that disable unprivileged bpf. Master and worker 0 allow lookup,
+# obj_get, and map info; other workers tighten that to lookup only.
 # The container mounts only /sys/fs/bpf/cube-egress, which holds the
 # second pin of ingress_sessions.
 docker create \
@@ -139,9 +113,6 @@ docker create \
   --cap-add=NET_RAW \
   --cap-add=NET_BIND_SERVICE \
   --cap-add=CHOWN \
-  --cap-add=SETUID \
-  --cap-add=SETGID \
-  --cap-add=DAC_READ_SEARCH \
   -e "CUBE_EGRESS_BOOTSTRAP_URL=${BOOTSTRAP_URL}" \
   -e "CUBE_SANDBOX_NETWORK_CIDR=${SANDBOX_NETWORK_CIDR}" \
   -e "CUBE_EGRESS_ADMIN_PORT=${ADMIN_PORT}" \

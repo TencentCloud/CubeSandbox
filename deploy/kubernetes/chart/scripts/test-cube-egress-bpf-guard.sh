@@ -67,4 +67,9 @@ if "type: RuntimeDefault" not in ctx:
     raise SystemExit("cube-egress must set seccompProfile RuntimeDefault")
 if "- SYS_ADMIN" not in ctx:
     raise SystemExit("cube-egress must keep CAP_SYS_ADMIN for bpf map lookup")
+if "- CHOWN" not in ctx:
+    raise SystemExit("cube-egress must keep CAP_CHOWN for the audit dir")
+for unused in ("- SETUID", "- SETGID", "- DAC_READ_SEARCH"):
+    if unused in ctx:
+        raise SystemExit(f"cube-egress must not keep unused capability {unused}")
 PY

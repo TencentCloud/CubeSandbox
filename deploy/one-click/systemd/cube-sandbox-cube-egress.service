@@ -7,8 +7,8 @@ ConditionPathExists=/usr/local/services/cubetoolbox/.one-click.env
 PartOf=cube-sandbox-control.target cube-sandbox-compute.target
 # Window exceeds Burst * (240s worst-case start + 2s RestartSec) so repeated
 # failures hit start-limit and transition to failed instead of looping forever.
-# One start can wait 60s in prepare, 60s for the host export pin, 60s in the
-# container start script, and 60s in Lua open().
+# One start can wait 60s in prepare and 10s for the ingress_sessions pin
+# in the container start script. A missing pin no longer fails startup.
 StartLimitIntervalSec=1500
 StartLimitBurst=5
 
