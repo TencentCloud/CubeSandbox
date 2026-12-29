@@ -16,6 +16,7 @@ func (t *outputTimestamp) UnmarshalJSON(data []byte) error {
 		return json.Unmarshal(data, (*string)(t))
 	}
 
+	// Preserve the original digits of large timestamps to avoid float64 rounding.
 	var number json.Number
 	if err := json.Unmarshal(data, &number); err != nil {
 		return err
