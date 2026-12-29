@@ -153,6 +153,9 @@ fn export_index_entry(dir: &Path, export: &str, major: u32, minor: u32) -> PathB
 }
 
 fn write_export_index(dir: &Path, binding: &DeviceBinding) -> io::Result<()> {
+    if binding.export.is_empty() {
+        return Ok(());
+    }
     let idx_dir = export_index_dir(dir, &binding.export);
     let entry = idx_dir.join(binding.file_name());
     for attempt in 0..2 {
@@ -169,6 +172,9 @@ fn write_export_index(dir: &Path, binding: &DeviceBinding) -> io::Result<()> {
 }
 
 fn remove_export_index(dir: &Path, export: &str, major: u32, minor: u32) {
+    if export.is_empty() {
+        return;
+    }
     let idx_dir = export_index_dir(dir, export);
     let _ = fs::remove_file(idx_dir.join(format!("{major}:{minor}")));
     let _ = fs::remove_dir(&idx_dir);
@@ -234,7 +240,7 @@ pub fn write_binding(dir: &Path, binding: &DeviceBinding) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
-    let _ = write_export_index(dir, binding);
+    write_export_index(dir, binding)?;
     if let Some(old_export) = prev_export {
         if old_export != binding.export {
             remove_export_index(dir, &old_export, binding.major, binding.minor);
@@ -253,6 +259,9 @@ pub fn read_binding(dir: &Path, major: u32, minor: u32) -> Option<DeviceBinding>
 /// Validates each indexed `<major>:<minor>` against the primary binding file and
 /// prunes stale markers whose primary record disappeared or moved to another export.
 pub fn lookup_by_export(dir: &Path, export: &str) -> Vec<DeviceBinding> {
+    if export.is_empty() {
+        return Vec::new();
+    }
     let idx_dir = export_index_dir(dir, export);
     let Ok(entries) = fs::read_dir(&idx_dir) else {
         return Vec::new();
@@ -750,6 +759,17 @@ mod tests {
         assert!(lookup_by_export(&dir, "vol-legacy").is_empty());
         reconcile_with_verifier(&dir, "127.0.0.1:4420", "", 100, |_| true, |_| None);
         assert_eq!(lookup_by_export(&dir, "vol-legacy").len(), 1);
+
+        // Empty export names are skipped rather than creating `%00` index churn.
+        let empty = DeviceBinding {
+            major: 43,
+            minor: 9,
+            export: String::new(),
+            ..nbd.clone()
+        };
+        write_binding(&dir, &empty).unwrap();
+        assert!(lookup_by_export(&dir, "").is_empty());
+        assert!(!export_index_dir(&dir, "").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

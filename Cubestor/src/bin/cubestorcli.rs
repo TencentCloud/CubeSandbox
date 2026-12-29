@@ -8880,8 +8880,9 @@ fn nvme_controller_present(controller: &str, nqn: &str) -> bool {
 /// Waits until `controller` for `nqn` is gone.
 ///
 /// Teardown order is namespace (gendisk) first, controller last, so the
-/// controller disappearing implies both are gone. Poll tightly at 1ms first so
-/// fast teardowns do not pay a 20ms tail sleep.
+/// controller disappearing implies both are gone. Poll tightly at 1ms for the
+/// first 50ms before backing off to 5ms so typical teardowns do not pay
+/// unnecessary tail sleep.
 fn wait_nvme_gone(controller: &str, nqn: &str, device: &str) {
     let deadline = mono_ns() + NVME_DISCONNECT_TIMEOUT_NS;
     let mut polls = 0u32;
@@ -10956,11 +10957,7 @@ fn cmd_detach(args: &[String]) {
     }
 
     let want = name.unwrap();
-    let ublk_first = resolve_frontend() == FrontendKind::Ublk && should_handle_ublk_listen(unix);
-    if ublk_first && detach_ublk_by_name(want, unix, local_dir, light) {
-        return;
-    }
-    if try_detach_by_name_fast(want, unix, local_dir, light, &hints, ublk_first) {
+    if try_detach_by_name_fast(want, &hints) {
         return;
     }
 
@@ -10989,7 +10986,7 @@ fn cmd_detach(args: &[String]) {
         Vec::new()
     };
     let selected: Vec<&NvmeNamespace> = namespaces.iter().filter(|ns| ns.name == want).collect();
-    let ublk_detached = if !ublk_first && should_handle_ublk_listen(unix) {
+    let ublk_detached = if should_handle_ublk_listen(unix) {
         detach_ublk_by_name(want, unix, local_dir, light)
     } else {
         false
@@ -11007,26 +11004,26 @@ fn cmd_detach(args: &[String]) {
     }
 }
 
-/// O(1) `detach --name` fast path using `/run/cubestor/bindings/by-export/<export>/`.
+/// O(1) `detach --name` fast path using `/run/cubestor/bindings/by-export/<encoded>/`.
 ///
-/// Verifies every candidate against live kernel sysfs before detaching, avoiding
-/// full `/sys/class/nvme`, `/proc/partitions`, and `/run/cubestor/ublk` scans on
-/// the hot path. Returns `false` if no verified binding matched so the caller
-/// falls back to the legacy full scan.
-fn try_detach_by_name_fast(
-    want: &str,
-    unix: Option<&str>,
-    local_dir: Option<&str>,
-    light: bool,
-    hints: &DetachHints<'_>,
-    ublk_already_checked: bool,
-) -> bool {
+/// Verifies every indexed candidate across all matching frontends (NVMe, NBD,
+/// ublk) against live kernel sysfs before detaching, avoiding full
+/// `/sys/class/nvme`, `/proc/partitions`, and `/run/cubestor/ublk` scans on the
+/// hot path.
+///
+/// Invariant: returning `true` treats the reverse index as complete for `want`
+/// across matching frontends (all attachments created by `cubestorcli` /
+/// `cubestord` publish unified bindings together with their `by-export` marker).
+/// Returns `false` when no verified binding matched so the caller falls back to
+/// the legacy full scan (e.g. pre-upgrade or manually attached devices).
+fn try_detach_by_name_fast(want: &str, hints: &DetachHints<'_>) -> bool {
     let bindings_dir = Path::new(cubestor::bindings::BINDINGS_DIR);
     let indexed = cubestor::bindings::lookup_by_export(bindings_dir, want);
     if indexed.is_empty() {
         return false;
     }
 
+    let unix = hints.unix;
     let nvme_listen = if unix.is_none() {
         default_nvme_listen()
     } else {
@@ -11034,7 +11031,7 @@ fn try_detach_by_name_fast(
     };
     let check_nbd = include_nbd_kernel_devices(unix) && resolve_frontend() != FrontendKind::Ublk;
     let nbd_owner = if check_nbd {
-        match hints.unix {
+        match unix {
             Some(u) => Some(u),
             None => default_socket(),
         }
@@ -11079,7 +11076,7 @@ fn try_detach_by_name_fast(
                     fast_nbd.push(dev_path);
                 }
             }
-            "ublk" if !ublk_already_checked => {
+            "ublk" => {
                 if !ublk_target
                     .as_deref()
                     .is_none_or(|ep| endpoints_match(&b.instance, ep))
@@ -11104,10 +11101,10 @@ fn try_detach_by_name_fast(
 
     if !fast_nvme.is_empty() {
         let selected: Vec<&NvmeNamespace> = fast_nvme.iter().collect();
-        disconnect_nvme_namespaces(&selected, local_dir);
+        disconnect_nvme_namespaces(&selected, hints.local_dir);
     }
     for (dev, inst) in fast_ublk {
-        detach_ublk_dev(&dev, Some(&inst), local_dir, light);
+        detach_ublk_dev(&dev, Some(&inst), hints.local_dir, hints.light);
     }
     for p in fast_nbd {
         detach_path(&p, hints);
