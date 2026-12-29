@@ -72,7 +72,7 @@ func runReplicaBackfillPass(ctx context.Context) error {
 		return reconcileTemplateReplicaBackfill(ctx)
 	})
 	if err != nil && !errors.Is(err, errBackfillIncomplete) {
-		log.G(ctx).WithFields(map[string]any{"component": "image_job_reconcile"}).
+		log.G(ctx).WithFields(map[string]any{"component": "template_replica_backfill"}).
 			Errorf("template replica backfill sweep: %v", err)
 	}
 	return err
@@ -91,7 +91,9 @@ func runReplicaBackfillLoop(ctx context.Context, wake <-chan struct{}, sweep fun
 		// Retry only what a wake-up started; a failed periodic sweep waits
 		// for the next tick.
 		var retry <-chan time.Time
-		if err != nil && retries > 0 {
+		if err == nil {
+			retries = 0
+		} else if retries > 0 {
 			retry = cooldown
 		}
 		select {

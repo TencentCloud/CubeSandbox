@@ -102,6 +102,18 @@ func TestReplicaBackfillLoop(t *testing.T) {
 			want: []time.Duration{0, 65 * time.Second, 95 * time.Second},
 		},
 		{
+			name:  "failed periodic sweep after a woken success waits for the tick",
+			total: 8 * time.Minute,
+			wakes: []time.Duration{60 * time.Second},
+			sweep: func(n int) error {
+				if n == 2 {
+					return errors.New("db down")
+				}
+				return nil
+			},
+			want: []time.Duration{0, 65 * time.Second, 5 * time.Minute},
+		},
+		{
 			// The node may have joined after the running sweep resolved its
 			// targets, so the wake-up must survive it. The cooldown counts
 			// from the end of the slow sweep.
