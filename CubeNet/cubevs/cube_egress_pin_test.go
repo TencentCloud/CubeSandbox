@@ -3,6 +3,7 @@ package cubevs
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/cilium/ebpf"
@@ -97,4 +98,24 @@ func TestPinIngressSessionsForCubeEgressReplacesStalePin(t *testing.T) {
 	if exportedID != primaryID {
 		t.Fatalf("exported map id=%d, want primary %d", exportedID, primaryID)
 	}
+}
+
+func TestPinIngressSessionsForCubeEgressMissingPrimaryMentionsCubeEgress(t *testing.T) {
+	mountBpffs(t)
+	err := pinIngressSessionsForCubeEgress()
+	if err == nil {
+		t.Fatal("expected error when primary ingress_sessions pin is missing")
+	}
+	if got := err.Error(); !containsAll(got, "CubeEgress", "ingress_sessions") {
+		t.Fatalf("error %q should attribute the failure to the CubeEgress export pin", got)
+	}
+}
+
+func containsAll(s string, parts ...string) bool {
+	for _, part := range parts {
+		if !strings.Contains(s, part) {
+			return false
+		}
+	}
+	return true
 }

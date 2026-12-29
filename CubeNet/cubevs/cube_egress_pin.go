@@ -34,23 +34,27 @@ func mapID(m *ebpf.Map) (ebpf.MapID, error) {
 	return id, nil
 }
 
+func cubeEgressPinError(err error) error {
+	return fmt.Errorf("export ingress_sessions pin for CubeEgress: %w", err)
+}
+
 // pinIngressSessionsForCubeEgress creates /sys/fs/bpf/cube-egress and pins
 // the live ingress_sessions map there. Map.Pin on an already pinned map
 // would rename the original path, so the second pin uses a cloned handle.
 func pinIngressSessionsForCubeEgress() error {
 	if err := os.MkdirAll(cubeEgressPinDir(), 0o700); err != nil {
-		return fmt.Errorf("create cube-egress bpffs dir failed: %w", err)
+		return cubeEgressPinError(fmt.Errorf("create bpffs dir: %w", err))
 	}
 
 	primary, err := loadPinnedMap(MapNameIngressSessions)
 	if err != nil {
-		return err
+		return cubeEgressPinError(fmt.Errorf("load primary pin: %w", err))
 	}
 	defer primary.Close()
 
 	primaryID, err := mapID(primary)
 	if err != nil {
-		return fmt.Errorf("read ingress_sessions map id failed: %w", err)
+		return cubeEgressPinError(fmt.Errorf("read primary map id: %w", err))
 	}
 
 	dst := cubeEgressIngressPinPath()
@@ -59,26 +63,26 @@ func pinIngressSessionsForCubeEgress() error {
 		defer existing.Close()
 		existingID, idErr := mapID(existing)
 		if idErr != nil {
-			return fmt.Errorf("read cube-egress ingress_sessions map id failed: %w", idErr)
+			return cubeEgressPinError(fmt.Errorf("read export map id: %w", idErr))
 		}
 		if existingID == primaryID {
 			return nil
 		}
 		if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("replace stale cube-egress ingress_sessions pin failed: %w", err)
+			return cubeEgressPinError(fmt.Errorf("replace stale export pin: %w", err))
 		}
 	} else if !isPinnedObjectNotExist(err) {
-		return fmt.Errorf("load cube-egress ingress_sessions pin failed: %w", err)
+		return cubeEgressPinError(fmt.Errorf("load export pin: %w", err))
 	}
 
 	clone, err := primary.Clone()
 	if err != nil {
-		return fmt.Errorf("clone ingress_sessions failed: %w", err)
+		return cubeEgressPinError(fmt.Errorf("clone map: %w", err))
 	}
 	defer clone.Close()
 
 	if err := clone.Pin(dst); err != nil {
-		return fmt.Errorf("pin ingress_sessions for cube-egress failed: %w", err)
+		return cubeEgressPinError(fmt.Errorf("pin export path: %w", err))
 	}
 	return nil
 }

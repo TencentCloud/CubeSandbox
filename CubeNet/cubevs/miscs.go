@@ -405,7 +405,7 @@ func Init(params Params) (retErr error) {
 	}
 
 	if err := pinIngressSessionsForCubeEgress(); err != nil {
-		return err
+		return fmt.Errorf("CubeEgress export pin failed: %w", err)
 	}
 
 	if !generationExists {
