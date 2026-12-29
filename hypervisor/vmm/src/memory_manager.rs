@@ -1350,6 +1350,9 @@ impl MemoryManager {
             // vCPUs restart). Any doubt about the clone/base relationship
             // falls back to mapping the snapshot volume directly.
             let mut overlay: Option<reflink_overlay::OverlayRestoreSources> = None;
+            // Legacy path: map the sandbox's own clone; reached whenever the
+            // overlay is not applicable (or switched off).
+            let open_clone = || memory_file_target.open_read().map_err(Error::SnapshotOpen);
             let memory_file = if fast_restore {
                 match reflink_overlay::prepare(memory_file_target.path()) {
                     Ok(Some(reflink_overlay::OverlayRestore { base_file, sources })) => {
@@ -1363,22 +1366,14 @@ impl MemoryManager {
                     }
                     Ok(None) => {
                         info!("restore non-shared map, speed up restore by share map memory file");
-                        Some(
-                            memory_file_target
-                                .open_read()
-                                .map_err(Error::SnapshotOpen)?,
-                        )
+                        Some(open_clone()?)
                     }
                     Err(reason) => {
                         info!(
                             "reflink-overlay restore not applicable ({}), falling back to share map",
                             reason
                         );
-                        Some(
-                            memory_file_target
-                                .open_read()
-                                .map_err(Error::SnapshotOpen)?,
-                        )
+                        Some(open_clone()?)
                     }
                 }
             } else {

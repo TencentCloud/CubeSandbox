@@ -27,9 +27,11 @@
 //!   it. Over-copying is always safe, under-copying would corrupt the guest.
 //!
 //! When nearly the whole clone is resident, residency says nothing (a capture
-//! that reads the clone back makes every page resident). Such a capture has
-//! also synced the clone, so in that case the extent map is already complete
-//! and the restore syncs (a no-op) and trusts FIEMAP alone.
+//! that reads the clone back makes every page resident, and so does a pause
+//! that wrote a large part of it). The two cannot be told apart without
+//! syncing the clone, which is a real writeback on the resume path (the
+//! incremental pause never syncs), so in that case [`prepare`] rejects the
+//! overlay and the restore falls back to the legacy path.
 //!
 //! Any doubt about the clone/base relationship makes [`prepare`] return
 //! `Ok(None)` / `Err`, and the caller falls back to the legacy single-file
@@ -79,13 +81,13 @@ const FIEMAP_EXTENT_LAST: u32 = 0x0001;
 // its buffer (~12 ms versus 3 ms when idle).
 const FIEMAP_QUERY_EXTENTS: usize = 2048;
 
-// A dirty set above this fraction of the clone gains nothing from the
-// overlay: an eager copy of (nearly) the whole file would be slower than the
-// legacy lazy single-file restore.
-const MAX_DIRTY_FRACTION: u64 = 4;
-// Above this fraction of the clone resident, residency carries no
-// information (see the module docs).
-const MAX_TRUSTED_RESIDENT_FRACTION: u64 = 4;
+// Divisors of the clone length. A dirty set above 1 / MAX_DIRTY_DIVISOR of the
+// clone gains nothing from the overlay: an eager copy of (nearly) the whole
+// file would be slower than the legacy lazy single-file restore.
+const MAX_DIRTY_DIVISOR: u64 = 4;
+// With more than 1 / MAX_TRUSTED_RESIDENT_DIVISOR of the clone resident,
+// residency carries no information (see the module docs).
+const MAX_TRUSTED_RESIDENT_DIVISOR: u64 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -169,14 +171,17 @@ pub fn prepare(snap_path: &Path) -> Result<Option<OverlayRestore>, String> {
     let resident =
         resident_ranges(&snap_file, snap_len).map_err(|e| format!("mincore clone: {}", e))?;
     let resident_bytes: u64 = resident.iter().map(|(_, l)| *l).sum();
-    let trust_residency = resident_bytes <= snap_len / MAX_TRUSTED_RESIDENT_FRACTION;
+    let trust_residency = resident_bytes <= snap_len / MAX_TRUSTED_RESIDENT_DIVISOR;
     if !trust_residency {
-        // The clone was read back in full by the capture, which synced it:
-        // nothing is left to write back, this only makes the guarantee
-        // explicit for the extent map below.
-        snap_file
-            .sync_all()
-            .map_err(|e| format!("sync clone: {}", e))?;
+        // Either a capture read the whole clone back (synced, FIEMAP alone
+        // would be complete) or the pause wrote a large part of it (dirty,
+        // FIEMAP alone would under-copy). Only a sync of the clone - a real
+        // writeback on the resume path - could tell the two apart, and the
+        // second case could not take the overlay anyway. Fall back instead.
+        return Err(format!(
+            "{} of the {} clone is resident: dirty set cannot be determined without a sync",
+            resident_bytes, snap_len
+        ));
     }
     let snap_extents = fiemap_extents(&snap_file).map_err(|e| format!("fiemap clone: {}", e))?;
     let base_file = File::open(&base_path).map_err(|e| format!("open base: {}", e))?;
@@ -187,15 +192,13 @@ pub fn prepare(snap_path: &Path) -> Result<Option<OverlayRestore>, String> {
         return Err("no extents match the candidate base: not a reflink clone".to_string());
     }
     let mut non_base = classified.non_base;
-    if trust_residency {
-        non_base.extend(resident);
-    }
+    non_base.extend(resident);
     let dirty = coalesce_ranges(non_base);
     let dirty_bytes: u64 = dirty.iter().map(|(_, l)| *l).sum();
-    if dirty_bytes > snap_len / MAX_DIRTY_FRACTION {
+    if dirty_bytes > snap_len / MAX_DIRTY_DIVISOR {
         return Err(format!(
-            "dirty set {} bytes covers over a quarter of the {} clone",
-            dirty_bytes, snap_len
+            "dirty set {} bytes covers more than 1/{} of the {} clone",
+            dirty_bytes, MAX_DIRTY_DIVISOR, snap_len
         ));
     }
 
@@ -242,9 +245,13 @@ impl OverlayRestoreSources {
             gpa_to_file_offset.push((range.gpa, range.length, offset));
             offset += range.length;
         }
-
+        // The volume may be larger than the saved regions (an external volume
+        // is never shrunk to the memory size). Bytes past the layout back no
+        // guest page: restoring them is a no-op, not an error.
+        let total = offset;
+        let dirty = clamp_ranges(&self.dirty, total);
         let mut copied: u64 = 0;
-        for (file_off, length) in &self.dirty {
+        for (file_off, length) in &dirty {
             let mut remaining = *length;
             let mut cur_off = *file_off;
             while remaining > 0 {
@@ -271,6 +278,12 @@ impl OverlayRestoreSources {
                             (chunk - done) as usize,
                         )
                         .context("copy clone page into guest memory")?;
+                    if bytes == 0 {
+                        return Err(anyhow!(
+                            "short read of clone at file offset {}",
+                            cur_off + done
+                        ));
+                    }
                     done += bytes as u64;
                     if done == chunk {
                         break;
@@ -282,9 +295,9 @@ impl OverlayRestoreSources {
             }
         }
         info!(
-            "reflink-overlay restore: copied {} bytes ({} dirty ranges) from clone onto base mapping",
+            "reflink-overlay restore: copied {} bytes ({} dirty ranges within the saved regions) from clone onto base mapping",
             copied,
-            self.dirty.len()
+            dirty.len()
         );
         Ok(copied)
     }
@@ -334,12 +347,14 @@ pub struct ExtentClasses {
 pub fn classify_extents(snap: &[Extent], base: &[Extent]) -> ExtentClasses {
     let mut classes = ExtentClasses::default();
     for ext in snap {
-        // FIEMAP returns extents ordered by logical offset, so the only
-        // candidate is the base extent that could contain this one.
+        // FIEMAP returns extents ordered by logical offset and skips holes,
+        // so the first base extent ending after this offset may start after
+        // it (a sparse base): the extent must lie wholly inside the candidate.
         let idx = base.partition_point(|b| b.logical + b.length <= ext.logical);
         let matches_base = idx < base.len() && {
             let b = &base[idx];
-            ext.logical + ext.length <= b.logical + b.length
+            ext.logical >= b.logical
+                && ext.logical + ext.length <= b.logical + b.length
                 && ext.physical == b.physical + (ext.logical - b.logical)
         };
         if matches_base {
@@ -371,6 +386,21 @@ pub fn coalesce_ranges(mut ranges: Ranges) -> Ranges {
     merged
 }
 
+/// Drop the parts of `ranges` at or after `total`, trimming a range that
+/// straddles it.
+pub fn clamp_ranges(ranges: &[(u64, u64)], total: u64) -> Ranges {
+    ranges
+        .iter()
+        .filter_map(|&(off, len)| {
+            if off >= total {
+                None
+            } else {
+                Some((off, len.min(total - off)))
+            }
+        })
+        .collect()
+}
+
 /// File offsets of `file` that are resident in the host page cache, as
 /// `(offset, length)` ranges aligned to the host page size.
 pub fn resident_ranges(file: &File, len: u64) -> io::Result<Ranges> {
@@ -393,7 +423,7 @@ pub fn resident_ranges(file: &File, len: u64) -> io::Result<Ranges> {
     if map == libc::MAP_FAILED {
         return Err(io::Error::last_os_error());
     }
-    let pages = ((len + page - 1) / page) as usize;
+    let pages = len.div_ceil(page) as usize;
     let mut vec = vec![0u8; pages];
     let ret = unsafe { libc::mincore(map, len as usize, vec.as_mut_ptr()) };
     let err = if ret == 0 {
@@ -475,6 +505,7 @@ fn fiemap_extents(file: &File) -> io::Result<Vec<Extent>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     fn ext(logical: u64, physical: u64, length: u64) -> Extent {
         Extent {
@@ -555,6 +586,38 @@ mod tests {
     }
 
     #[test]
+    fn classify_with_sparse_base_leading_hole() {
+        // A sparse-full base: its first extent starts at 1 MiB, everything
+        // below is a hole the clone wrote into.
+        let base = [ext(1 << 20, 500 * 4096, 128 * 4096)];
+        let c = classify_extents(&[ext(0, 300 * 4096, 4096)], &base);
+        assert!(!c.any_base);
+        assert_eq!(c.non_base, vec![(0, 4096)]);
+        // Extent inside the base's only extent, right physical block: shared.
+        let c = classify_extents(&[ext(1 << 20, 500 * 4096, 4096)], &base);
+        assert!(c.any_base);
+        assert_eq!(c.non_base, vec![]);
+        // Starting inside the base extent but ending past it is not shared.
+        let c = classify_extents(&[ext(1 << 20, 500 * 4096, 129 * 4096)], &base);
+        assert!(!c.any_base);
+        // Base extents are not contiguous: an extent in the base's hole.
+        let base2 = [ext(0, 100 * 4096, 4096), ext(1 << 20, 500 * 4096, 4096)];
+        let c = classify_extents(&[ext(8192, 700 * 4096, 4096)], &base2);
+        assert!(!c.any_base);
+        assert_eq!(c.non_base, vec![(8192, 4096)]);
+    }
+
+    #[test]
+    fn clamp_ranges_trims_to_layout() {
+        assert_eq!(clamp_ranges(&[], 100), vec![]);
+        assert_eq!(
+            clamp_ranges(&[(0, 60), (50, 60), (100, 10), (150, 10), (90, 10)], 100),
+            vec![(0, 60), (50, 50), (90, 10)]
+        );
+        assert_eq!(clamp_ranges(&[(0, 60)], 0), vec![]);
+    }
+
+    #[test]
     fn base_volume_candidate_requires_same_size_sibling() {
         let dir = std::env::temp_dir().join(format!("reflink-overlay-test-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("obj")).unwrap();
@@ -599,8 +662,10 @@ mod tests {
     fn fiemap_extents_covers_whole_file() {
         let path =
             std::env::temp_dir().join(format!("reflink-overlay-fiemap-{}", std::process::id()));
-        std::fs::write(&path, vec![7u8; 1 << 20]).unwrap();
-        let file = File::open(&path).unwrap();
+        let mut file = File::create(&path).unwrap();
+        file.write_all(&vec![7u8; 1 << 20]).unwrap();
+        // Deterministic extent map: delalloc handling differs across filesystems.
+        file.sync_all().unwrap();
         // FIEMAP is not implemented by every filesystem (tmpfs, for one).
         let extents = match fiemap_extents(&file) {
             Err(e)
@@ -618,5 +683,60 @@ mod tests {
         assert_eq!(extents.first().map(|e| e.logical), Some(0));
         assert_eq!(covered, 1 << 20);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn overlay_onto_copies_dirty_ranges_at_the_saved_layout() {
+        use std::sync::Arc;
+        use vm_memory::{GuestRegionMmap, MmapRegion};
+        use vm_migration::protocol::MemoryRange;
+
+        let page: u64 = 4096;
+        let dir = std::env::temp_dir().join(format!("reflink-overlay-onto-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Two saved regions: gpa 0 (3 pages) and gpa 2 MiB (2 pages). The file
+        // is one page longer than the layout, like a never-shrunk volume.
+        let path = dir.join("snap");
+        let mut bytes = Vec::new();
+        for i in 0..6u8 {
+            bytes.extend(std::iter::repeat(i + 1).take(page as usize));
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let mut regions = MemoryRangeTable::default();
+        regions.push(MemoryRange {
+            gpa: 0,
+            length: 3 * page,
+        });
+        regions.push(MemoryRange {
+            gpa: 2 << 20,
+            length: 2 * page,
+        });
+        let mut sources = OverlayRestoreSources {
+            snap_file: File::open(&path).unwrap(),
+            base_path: PathBuf::new(),
+            // Page 0; a range straddling the region boundary; the whole tail
+            // past the layout (must be skipped, not rejected).
+            dirty: vec![(0, page), (2 * page, 3 * page), (5 * page, page)],
+            dirty_bytes: 5 * page,
+        };
+        let region =
+            GuestRegionMmap::<()>::new(MmapRegion::new(4 << 20).unwrap(), GuestAddress(0)).unwrap();
+        let mem = GuestMemoryMmap::from_arc_regions(vec![Arc::new(region)]).unwrap();
+        assert_eq!(sources.overlay_onto(&mem, &regions).unwrap(), 4 * page);
+
+        let page_value = |gpa: u64| {
+            let mut buf = vec![0u8; page as usize];
+            mem.write_volatile_to(GuestAddress(gpa), &mut buf.as_mut_slice(), page as usize)
+                .unwrap();
+            let first = buf[0];
+            assert!(buf.iter().all(|&b| b == first));
+            first
+        };
+        assert_eq!(page_value(0), 1);
+        assert_eq!(page_value(page), 0, "untouched page must stay zero");
+        assert_eq!(page_value(2 * page), 3);
+        assert_eq!(page_value(2 << 20), 4);
+        assert_eq!(page_value((2 << 20) + page), 5);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
