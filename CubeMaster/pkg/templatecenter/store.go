@@ -459,6 +459,7 @@ func initCommon(ctx context.Context, includeSnapshotSide bool) error {
 			evictSnapshotStorageState(nodeID, nodeIP)
 			InvalidateCachesForDeletedNode(nodeID)
 		}
+		_ = localcache.RegisterTemplateCacheInvalidated(invalidateTemplateCaches)
 		if warmErr := warmReadyTemplateLocality(ctx); warmErr != nil {
 			log.G(ctx).Warnf("warm ready template locality fail:%v", warmErr)
 		}
@@ -2248,6 +2249,7 @@ func GetTemplateRequest(ctx context.Context, templateID string) (*sandboxtypes.C
 				if err = setTemplateRequestCache(templateID, req); err != nil {
 					log.G(ctx).Warnf("set snapshot request cache fail, snapshot=%s err=%v", templateID, err)
 				}
+				setTemplateKindCache(templateID, TemplateKindSnapshot)
 				return nil
 			} else if snapErr != nil && !errors.Is(snapErr, ErrSnapshotNotFound) {
 				return snapErr
@@ -2283,6 +2285,7 @@ func GetTemplateRequest(ctx context.Context, templateID string) (*sandboxtypes.C
 			if err = setTemplateRequestCache(templateID, req); err != nil {
 				log.G(ctx).Warnf("set template request cache fail, template=%s err=%v", templateID, err)
 			}
+			setTemplateKindCache(templateID, strings.TrimSpace(def.Kind))
 			return nil
 		})
 		if err != nil {

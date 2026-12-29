@@ -9,13 +9,13 @@ import (
 	"time"
 )
 
-// ---- templateQueryCacheTTL ----
+// ---- templateCacheTTL ----
 
-func TestTemplateQueryCacheTTL(t *testing.T) {
-	// Must be positive and non-zero so go-cache behaves correctly. Pin to the
+func TestTemplateCacheTTLDefault(t *testing.T) {
+	// All template/snapshot metadata caches share this default. Pin to the
 	// documented 1 minute so an accidental change to 0/negative is caught.
-	if got := templateQueryCacheTTL(); got != time.Minute {
-		t.Fatalf("templateQueryCacheTTL() = %v, want 1m", got)
+	if got := templateCacheTTL(); got != time.Minute {
+		t.Fatalf("templateCacheTTL() = %v, want 1m", got)
 	}
 }
 

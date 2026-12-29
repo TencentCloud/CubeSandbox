@@ -70,7 +70,7 @@ cube:{ver}:{scope}:{resource}[:{sub}...]:{id}
 | Proxy 副本心跳 | `cube:v1:shared:cube_proxy:heartbeat` | Sorted Set | shared | CubeProxy | CubeMaster（清理路由缓存） | 无 key TTL；score 为心跳的 Unix 毫秒时间戳 |
 | 沙箱操作锁（pause/resume/delete） | `cube:v1:master:lock:sandbox:{sandboxID}` | String | master | CubeMaster | CubeMaster | 按操作 SET NX EX：pause **180s**，resume/delete **120s**，其它 **60s**；解锁为 token 匹配的 Lua GET+DEL（不续期） |
 
-`sandbox:route:events` 的条目包含 `sandbox_id`，以及可选的 `origin`（发布副本标识）。每个 CubeMaster 副本独立消费事件以快速失效本地路由；事件仅作 best-effort 提示，由 `common.sandbox_cache_ttl`（默认 `1m`，负值禁用自然过期）与 proxy key 校验兜底收敛。副本重启后从流末尾开始消费。
+`sandbox:route:events` 的条目包含 `sandbox_id`，以及可选的 `origin`（发布副本标识）。`node_deleted` 条目使用 `node_id`/`node_ip`，`template_cache_invalidate` 条目使用 `template_id`（两者同样带 `origin`）。每个 CubeMaster 副本独立消费事件以快速失效本地路由或模板元数据缓存；事件仅作 best-effort 提示：路由由 `common.sandbox_cache_ttl`（默认 `1m`，负值禁用自然过期）与 proxy key 校验兜底收敛，模板元数据由 `common.template_cache_ttl`（默认 `1m`）兜底收敛。副本重启后从流末尾开始消费。
 
 ### 5.1 Hash 字段约定
 
