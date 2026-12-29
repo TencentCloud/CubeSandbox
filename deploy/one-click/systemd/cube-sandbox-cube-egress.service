@@ -5,9 +5,11 @@ Requires=docker.service cube-sandbox-cubelet.service
 Wants=network-online.target cube-sandbox-cube-egress-net.service
 ConditionPathExists=/usr/local/services/cubetoolbox/.one-click.env
 PartOf=cube-sandbox-control.target cube-sandbox-compute.target
-# Window exceeds Burst * (60s prepare timeout + 2s RestartSec) so repeated
+# Window exceeds Burst * (240s worst-case start + 2s RestartSec) so repeated
 # failures hit start-limit and transition to failed instead of looping forever.
-StartLimitIntervalSec=600
+# One start can wait 60s in prepare, 60s for the host export pin, 60s in the
+# container start script, and 60s in Lua open().
+StartLimitIntervalSec=1500
 StartLimitBurst=5
 
 # net.service installs the host TPROXY rules and waits for cube-dev.

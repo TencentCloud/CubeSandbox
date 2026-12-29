@@ -197,6 +197,15 @@ test_cube_jfs_metadata_password_is_separate_from_url() {
   assert_contains "${service_sh}" 'meta_env_args+=(--env META_PASSWORD)'
 }
 
+test_uninstall_removes_cube_egress_export_pin() {
+  local path="${ONE_CLICK_DIR}/scripts/one-click/uninstall.sh"
+
+  assert_contains "${path}" 'remove_cube_egress_export_pin'
+  assert_contains "${path}" '/sys/fs/bpf/cube-egress/ingress_sessions'
+  assert_contains "${path}" 'rmdir "${dir}"'
+  assert_contains "${path}" 'check_path_glob bpf /sys/fs/bpf/cube-egress/ingress_sessions /sys/fs/bpf/cube-egress'
+}
+
 test_uninstall_preserves_container_images() {
   local path="${ONE_CLICK_DIR}/scripts/one-click/uninstall.sh"
   local docker_cleanup podman_cleanup
@@ -296,11 +305,14 @@ test_quickcheck_checks_egress_net_unit() {
   assert_contains "${path}" "check_unit_active cube-sandbox-cubelet.service"
 }
 
-# StartLimitIntervalSec must exceed Burst * (prepare timeout + RestartSec) so
-# repeated ExecStartPre failures hit start-limit instead of looping forever.
+# StartLimitIntervalSec must exceed Burst * (worst-case start + RestartSec) so
+# repeated failures hit start-limit instead of looping forever. One start can
+# wait 60s in prepare, 60s for the host export pin, 60s in the container start
+# script, and 60s in Lua open().
 test_cube_egress_unit_bounds_restart_loop() {
   local unit="${ONE_CLICK_DIR}/systemd/cube-sandbox-cube-egress.service"
   local interval burst restart_sec
+  local worst_start_sec=240
 
   interval="$(awk -F= '/^\[Unit\]/{u=1;next} /^\[/{u=0} u && $1=="StartLimitIntervalSec"{print $2}' "${unit}")"
   burst="$(awk -F= '/^\[Unit\]/{u=1;next} /^\[/{u=0} u && $1=="StartLimitBurst"{print $2}' "${unit}")"
@@ -308,8 +320,8 @@ test_cube_egress_unit_bounds_restart_loop() {
 
   [[ "${interval}" =~ ^[0-9]+$ && "${burst}" =~ ^[0-9]+$ && "${restart_sec}" =~ ^[0-9]+$ ]] \
     || fail "cube-sandbox-cube-egress.service must set numeric StartLimitIntervalSec/StartLimitBurst in [Unit]"
-  (( burst > 0 && interval > burst * (60 + restart_sec) )) \
-    || fail "StartLimitIntervalSec=${interval} too small for burst=${burst} with 60s prepare timeout"
+  (( burst > 0 && interval > burst * (worst_start_sec + restart_sec) )) \
+    || fail "StartLimitIntervalSec=${interval} too small for burst=${burst} with ${worst_start_sec}s worst-case start"
 }
 
 # Source quickcheck.sh for its helper functions (its probe sequence is guarded
@@ -1525,6 +1537,7 @@ test_compose_wrappers_reject_directories
 test_coredns_direct_outputs_prepare_file_path
 test_cube_jfs_mount_waits_for_fuse_propagation
 test_cube_jfs_metadata_password_is_separate_from_url
+test_uninstall_removes_cube_egress_export_pin
 test_uninstall_preserves_container_images
 test_unit_dependency_order
 test_detect_glibc_version_consumes_full_ldd_output
