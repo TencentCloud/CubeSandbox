@@ -25,6 +25,33 @@ service ShimExtService {
 	// The call is synchronous: on success the mount is visible in the
 	// container. There is no detach RPC in v1.
 	rpc HotplugVirtioFs(HotplugVirtioFsRequest) returns (HotplugVirtioFsResponse);
+
+	// SnapshotPause pauses the sandbox VM for a snapshot and arms a freeze
+	// lease so an abandoned Cubelet cannot leave the guest paused forever.
+	// It is the first step of the fork-based snapshot sequence:
+	// SnapshotPause -> Snapshot -> SnapshotResume.
+	rpc SnapshotPause(SnapshotPauseRequest) returns (SnapshotPauseResponse);
+
+	// Snapshot captures the paused VM (state + memory) using the VMM
+	// fork-based snapshot path. The call blocks until the forked memory
+	// dump has finished (VMM SnapshotComplete / SnapshotFail) and returns
+	// the number of bytes written. The VM stays paused until
+	// SnapshotResume; SnapshotResume is allowed while the dump is running.
+	rpc Snapshot(SnapshotRequest) returns (SnapshotResponse);
+
+	// SnapshotResume resumes a VM paused by SnapshotPause/Snapshot. It is
+	// allowed while a forked dump is writing its memory image, but not
+	// while the VMM Snapshot call itself is being issued.
+	rpc SnapshotResume(SnapshotResumeRequest) returns (SnapshotResumeResponse);
+
+	// SnapshotRenew extends the freeze lease kept by SnapshotPause/Snapshot
+	// while Cubelet is still doing rootfs commit work.
+	rpc SnapshotRenew(SnapshotRenewRequest) returns (SnapshotRenewResponse);
+
+	// PauseSnapshotResume resumes a VM kept paused by the PauseToSnapshot
+	// Update action with `keep_vm=true`. Used when a post-freeze pause step
+	// fails and the live guest should continue running.
+	rpc PauseSnapshotResume(PauseSnapshotResumeRequest) returns (PauseSnapshotResumeResponse);
 }
 
 message HotplugVirtioFsRequest {
@@ -58,3 +85,46 @@ message HotplugVirtioFsResponse {
 	// the container (/run/virtiofs/<tag>).
 	string guest_mount_point = 1;
 }
+
+message SnapshotPauseRequest {
+	// Identifies the snapshot transaction; every later Snapshot/SnapshotResume
+	// call must carry the same id.
+	string snapshot_id = 1;
+}
+
+message SnapshotPauseResponse {}
+
+message SnapshotRequest {
+	// Same snapshot id passed to SnapshotPause.
+	string snapshot_id = 1;
+	// Host directory (absolute path or file:// URL) where config.json,
+	// state.json and metadata.json are written. The memory image is written
+	// under <destination>/snapshot unless memory_vol_url is set.
+	string destination_url = 2;
+	// Optional CubeCow/device URL for the guest memory image.
+	string memory_vol_url = 3;
+	// Snapshot type: "full" (default), "incremental", "soft-dirty",
+	// "sparse-full". Empty defaults to full.
+	string snapshot_type = 4;
+}
+
+message SnapshotResponse {
+	// Bytes of guest memory the forked dump child wrote into the image.
+	uint64 written_bytes = 1;
+}
+
+message SnapshotResumeRequest {
+	string snapshot_id = 1;
+}
+
+message SnapshotResumeResponse {}
+
+message SnapshotRenewRequest {
+	string snapshot_id = 1;
+}
+
+message SnapshotRenewResponse {}
+
+message PauseSnapshotResumeRequest {}
+
+message PauseSnapshotResumeResponse {}

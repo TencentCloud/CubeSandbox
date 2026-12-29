@@ -22,8 +22,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::common::utils::Utils;
+use crate::hypervisor::cube_hypervisor as CH;
+use crate::service::update_ext::{parse_pause_snapshot_type, strip_file_url};
 use async_trait::async_trait;
-use protoc::shim_ext::{HotplugVirtioFsRequest, HotplugVirtioFsResponse};
+use protoc::shim_ext::{
+    HotplugVirtioFsRequest, HotplugVirtioFsResponse, PauseSnapshotResumeRequest,
+    PauseSnapshotResumeResponse, SnapshotPauseRequest, SnapshotPauseResponse, SnapshotRenewRequest,
+    SnapshotRenewResponse, SnapshotRequest, SnapshotResponse, SnapshotResumeRequest,
+    SnapshotResumeResponse,
+};
 use protoc::shim_ext_ttrpc::{create_shim_ext_service, ShimExtService};
 use tokio::sync::Mutex;
 use ttrpc::r#async::{Server, TtrpcContext};
@@ -138,6 +145,9 @@ impl ShimExtService for ShimExt {
             req.no_readdirplus
         );
         let _lifecycle = self.lifecycle_lock.lock().await;
+        if self.sandbox.lock().await.fork_snapshot_active().await {
+            return Err(ttrpc::Error::Others("snapshot is in progress".to_string()));
+        }
         match SandBox::hotplug_virtiofs(&self.sandbox, &req).await {
             Ok(guest_mount_point) => Ok(HotplugVirtioFsResponse {
                 guest_mount_point,
@@ -148,6 +158,144 @@ impl ShimExtService for ShimExt {
                 Err(ttrpc::Error::Others(e))
             }
         }
+    }
+
+    async fn snapshot_pause(
+        &self,
+        _ctx: &TtrpcContext,
+        req: SnapshotPauseRequest,
+    ) -> ttrpc::Result<SnapshotPauseResponse> {
+        infof!(self.log, "snapshot pause snapshot_id:{}", req.snapshot_id);
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let mut sb = self.sandbox.lock().await;
+        sb.fork_snapshot_pause(&req.snapshot_id)
+            .await
+            .map_err(|e| {
+                errf!(self.log, "snapshot pause failed:{}", e);
+                ttrpc::Error::Others(e)
+            })?;
+        Ok(SnapshotPauseResponse::default())
+    }
+
+    async fn snapshot(
+        &self,
+        _ctx: &TtrpcContext,
+        req: SnapshotRequest,
+    ) -> ttrpc::Result<SnapshotResponse> {
+        infof!(
+            self.log,
+            "snapshot snapshot_id:{} destination:{} memory_vol:{} type:{}",
+            req.snapshot_id,
+            req.destination_url,
+            req.memory_vol_url,
+            req.snapshot_type
+        );
+        let snapshot_id = req.snapshot_id.clone();
+        let destination = strip_file_url(&req.destination_url);
+        if snapshot_id.is_empty() || destination.is_empty() {
+            return Err(ttrpc::Error::Others(
+                "snapshot id and destination are required".to_string(),
+            ));
+        }
+        let memory_vol_url = {
+            let trimmed = req.memory_vol_url.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        let snapshot_type = parse_pause_snapshot_type(Some(req.snapshot_type.as_str()));
+
+        // Phase 1: issue the fork (VmSnapshot) under the lifecycle lock so a
+        // concurrent SnapshotResume cannot race pause -> serialize -> fork.
+        // The lock is released before waiting for the terminal VMM event.
+        let rx = {
+            let _lifecycle = self.lifecycle_lock.lock().await;
+            let mut sb = self.sandbox.lock().await;
+            sb.fork_snapshot_begin(&snapshot_id, &destination, memory_vol_url, snapshot_type)
+                .await
+                .map_err(|e| {
+                    errf!(self.log, "snapshot fork begin failed:{}", e);
+                    ttrpc::Error::Others(e)
+                })?
+        };
+
+        // Phase 2: wait for SnapshotComplete/SnapshotFail without holding any
+        // shim lock, so SnapshotResume can resume the VM while the child dumps.
+        let wait_result = CH::CubeHypervisor::wait_snapshot_complete(rx).await;
+        if let Err(e) = &wait_result {
+            errf!(self.log, "snapshot wait failed:{}", e);
+        }
+
+        // Phase 3: transition out of Dumping and persist metadata on success.
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let mut sb = self.sandbox.lock().await;
+        let written_bytes = sb
+            .fork_snapshot_finish(&snapshot_id, &destination, wait_result)
+            .await
+            .map_err(|e| {
+                errf!(self.log, "snapshot finish failed:{}", e);
+                ttrpc::Error::Others(e)
+            })?;
+        infof!(
+            self.log,
+            "snapshot finished snapshot_id:{} written_bytes:{}",
+            snapshot_id,
+            written_bytes
+        );
+        Ok(SnapshotResponse {
+            written_bytes,
+            ..Default::default()
+        })
+    }
+
+    async fn snapshot_resume(
+        &self,
+        _ctx: &TtrpcContext,
+        req: SnapshotResumeRequest,
+    ) -> ttrpc::Result<SnapshotResumeResponse> {
+        infof!(self.log, "snapshot resume snapshot_id:{}", req.snapshot_id);
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let mut sb = self.sandbox.lock().await;
+        sb.fork_snapshot_resume(&req.snapshot_id)
+            .await
+            .map_err(|e| {
+                errf!(self.log, "snapshot resume failed:{}", e);
+                ttrpc::Error::Others(e)
+            })?;
+        Ok(SnapshotResumeResponse::default())
+    }
+
+    async fn snapshot_renew(
+        &self,
+        _ctx: &TtrpcContext,
+        req: SnapshotRenewRequest,
+    ) -> ttrpc::Result<SnapshotRenewResponse> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let sb = self.sandbox.lock().await;
+        sb.fork_snapshot_renew(&req.snapshot_id)
+            .await
+            .map_err(|e| {
+                errf!(self.log, "snapshot renew failed:{}", e);
+                ttrpc::Error::Others(e)
+            })?;
+        Ok(SnapshotRenewResponse::default())
+    }
+
+    async fn pause_snapshot_resume(
+        &self,
+        _ctx: &TtrpcContext,
+        _req: PauseSnapshotResumeRequest,
+    ) -> ttrpc::Result<PauseSnapshotResumeResponse> {
+        infof!(self.log, "pause snapshot resume");
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let mut sb = self.sandbox.lock().await;
+        sb.resume_pause_snapshot_keep_vm().await.map_err(|e| {
+            errf!(self.log, "pause snapshot resume failed:{}", e);
+            ttrpc::Error::Others(e)
+        })?;
+        Ok(PauseSnapshotResumeResponse::default())
     }
 }
 
