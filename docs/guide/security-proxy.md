@@ -45,6 +45,20 @@ negotiation. If a client sends an `Upgrade` header and an upstream returns
 `101 Switching Protocols` without negotiating it, nginx can still switch to
 a tunnel. L7 rules do not inspect traffic after that switch.
 
+## Host kernel
+
+CubeEgress requires the compute-node Linux kernel to be **5.4.259 or later**.
+CubeVS stamps an L7 `skb->mark` on L7 TCP packets, including the SYN, and
+redirects the packet to `cube-dev` with `bpf_redirect(BPF_F_INGRESS)`. Host
+TPROXY matches that mark and delivers the connection to CubeEgress. Upstream
+Linux 5.4.259 keeps `skb->mark` across that redirect. Older 5.4 kernels,
+including OpenCloudOS `5.4.241` without the backport, clear the mark in
+`skb_scrub_packet`, so TPROXY never fires. Later series such as 5.10 and 6.6
+already keep the mark. On a 5.4 host, require either `uname -r` **≥ 5.4.259**
+or a vendor kernel that includes the same mark-preservation backport. A
+vendor kernel can still report `5.4.241` after that backport, so `uname -r`
+alone is not enough.
+
 ## How it intercepts
 
 CubeEgress runs as a host-network container and binds two TPROXY

@@ -18,6 +18,7 @@ If you already have an x86_64 or aarch64 (ARM64) Linux server with KVM enabled (
 
 - **x86_64** cloud server (any standard cloud VM works — `/dev/kvm` not required)
 - **Linux kernel ≥ 5.4** (`uname -r`)
+- **CubeEgress**: compute-node Linux kernel **≥ 5.4.259**. See [Egress Proxy · Host kernel](./security-proxy.md#host-kernel).
 - **Root access**
 - Internet access (for downloading release packages and Docker images)
 

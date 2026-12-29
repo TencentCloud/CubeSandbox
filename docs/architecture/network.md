@@ -78,7 +78,7 @@ graph LR
 3. `from_cube` checks the destination. If it is the sandbox gateway (`169.254.68.5`), the filter redirects the packet into `cube-dev` so the host stack can handle it.
 4. For all other destinations, `from_cube`:
    - For UDP/53 from a sandbox with DNS learning enabled, **inspects the DNS query** first (see §6), then evaluates sandbox policy while creating the NAT session.
-   - For other traffic, **evaluates network policy** against the destination IP (see §5). Traffic that policy has marked for inspection by the L7 transparent proxy (CubeEgress) is redirected into `cube-dev` instead of being NATed directly; the host-side proxy picks it up from there.
+   - For other traffic, **evaluates network policy** against the destination IP (see §5). Traffic that policy has marked for inspection by the L7 transparent proxy (CubeEgress) is redirected into `cube-dev` instead of being NATed directly; the host-side proxy picks it up from there. CubeEgress requires the compute-node Linux kernel to be **5.4.259 or later**. See [Egress Proxy · Host kernel](../guide/security-proxy.md#host-kernel).
    - **Creates or updates a NAT session** in `egress_sessions` and `ingress_sessions`.
    - **Performs SNAT**: replaces the sandbox source IP and port with an IP from the SNAT pool and a dynamically allocated port, updating L3 and L4 checksums.
    - **Redirects** the rewritten packet to the host NIC.

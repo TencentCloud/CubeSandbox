@@ -31,6 +31,19 @@ listener。代理对初始 HTTP 握手应用 L7 规则，升级成功后转发 W
 `Upgrade` 请求头，而上游未经协商就返回 `101 Switching Protocols`，
 nginx 仍可能切换为隧道。切换后的流量不会再经过 L7 规则检查。
 
+## 宿主机内核
+
+CubeEgress 要求计算节点 Linux 内核版本不低于 **5.4.259**。
+CubeVS 在 L7 TCP 报文（含 SYN）上写入 `skb->mark`，并通过
+`bpf_redirect(BPF_F_INGRESS)` 把报文重定向到 `cube-dev`。宿主机 TPROXY
+按该 mark 匹配，再把连接交给 CubeEgress。上游 Linux 5.4.259 会在这次
+重定向后保留 `skb->mark`。更早的 5.4 内核，包括未打该补丁的
+OpenCloudOS `5.4.241`，会在 `skb_scrub_packet` 里清掉 mark，TPROXY
+因此不会触发。5.10、6.6 等后续系列已经保留该 mark。5.4 主机需要满足
+`uname -r` **≥ 5.4.259**，或使用包含同一处 mark 保留补丁的发行版内核。
+发行版内核打上该补丁后，`uname -r` 仍可能显示 `5.4.241`，因此不能只看
+版本号。
+
 ## 拦截链路
 
 CubeEgress 是一个 host-network 容器，在面向沙箱的 IP 上 bind 两个
