@@ -202,16 +202,14 @@ fn shared_read_iops_counts_cold_overlay_reads() {
         "--name",
         "vol",
     ]);
-    let backend = OverlayBackend::open_with_limits(
-        &local,
-        &shared,
-        false,
-        false,
-        RwLimit::unlimited(),
-        RwLimit::unlimited(),
-        RwLimit::new(40, 0, 0, 0),
-    )
-    .unwrap();
+    let backend = OverlayBackend::open(&local, &shared, false)
+        .unwrap()
+        .install_limits(
+            RwLimit::unlimited(),
+            RwLimit::unlimited(),
+            RwLimit::new(40, 0, 0, 0),
+        )
+        .unwrap();
     let session = backend.open("vol", false).unwrap();
     let elapsed = read_n(session.as_ref(), 80);
     assert!(

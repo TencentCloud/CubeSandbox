@@ -34,7 +34,7 @@ use cubestor::backend::overlay::format::{
     CUBESTOR_L_F_FOLLOW, CUBESTOR_L_INCOMPAT_BLOCK_REMAP, CUBESTOR_METADATA_ALIGNMENT,
     CUBESTOR_OFF_ENDIAN, CUBESTOR_OFF_MAGIC, CUBESTOR_ZERO, EXTENT_HOLE, EXTENT_ZERO,
 };
-use cubestor::backend::overlay::OverlayBackend;
+use cubestor::backend::overlay::{OverlayBackend, OverlayOptions};
 use cubestor::config;
 use cubestor::frontend::nbd::protocol::*;
 use cubestor::frontend::nbd::{NbdConfig, NbdServer};
@@ -2372,11 +2372,13 @@ fn test_priority_type_reclaim_and_prepare() {
     {
         use cubestor::core::IoFlags;
         use cubestor::Backend as _;
-        let backend = cubestor::backend::overlay::OverlayBackend::open_with_cache(
+        let backend = OverlayBackend::open_with_options(
             &env.local,
             &env.shared,
-            false,
-            true,
+            OverlayOptions {
+                cache_shared: true,
+                ..Default::default()
+            },
         )
         .unwrap();
         let ro_cache_session = backend.open("osimage", false).unwrap();
@@ -2615,17 +2617,10 @@ fn test_daemon_reclaim_thread_waits_for_lock_and_stops() {
         interval_secs: 1,
         orphan_grace_secs: 0,
     };
-    let backend = OverlayBackend::open_with_reclaim(
-        &env.local,
-        &env.shared,
-        true,
-        false,
-        cubestor::ratelimit::RwLimit::unlimited(),
-        cubestor::ratelimit::RwLimit::unlimited(),
-        cubestor::ratelimit::RwLimit::unlimited(),
-        settings,
-    )
-    .unwrap();
+    let backend = OverlayBackend::open(&env.local, &env.shared, true)
+        .unwrap()
+        .enable_reclaim(settings)
+        .unwrap();
     thread::sleep(Duration::from_millis(1300));
     assert!(env.local.join("orphan").exists());
     drop(locked);
@@ -7731,7 +7726,15 @@ fn test_nbd_only_caches_fully_delivered_reads() {
     assert_eq!(rc, 0, "{err}");
     let conf = local_cache_config(&env, "overlay");
     cache_cli_ok(conf.to_str().unwrap(), &["prepare", "--name", "vol"]);
-    let backend = OverlayBackend::open_with_cache(&env.local, &env.shared, false, true).unwrap();
+    let backend = OverlayBackend::open_with_options(
+        &env.local,
+        &env.shared,
+        OverlayOptions {
+            cache_shared: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     for page in 0..4 {
         let structured = page >= 2;
         let short = page % 2 == 0;
@@ -7832,16 +7835,15 @@ fn test_shared_cache_off_and_all() {
     assert_eq!(rc, 0, "{err}");
 
     let serve = |cache_shared: bool, max_io: Option<u64>| {
-        let backend = match max_io {
-            Some(limit) => OverlayBackend::open_with_cache_limit(
-                &env.local,
-                &env.shared,
-                false,
+        let backend = OverlayBackend::open_with_options(
+            &env.local,
+            &env.shared,
+            OverlayOptions {
                 cache_shared,
-                limit,
-            ),
-            None => OverlayBackend::open_with_cache(&env.local, &env.shared, false, cache_shared),
-        }
+                cache_shared_max_io_bytes: max_io.unwrap_or(0),
+                ..Default::default()
+            },
+        )
         .expect("open overlay");
         NbdServer::start(
             NbdConfig {
@@ -8682,8 +8684,16 @@ fn test_local_block_remap_lifecycle_overwrites_cache_zeroes_clone_and_sync() {
     let zero_local_multi: Vec<usize> = present_pages[46..50].to_vec();
 
     {
-        let backend = OverlayBackend::open_with_cache(&env.local, &env.shared, true, true)
-            .expect("open overlay");
+        let backend = OverlayBackend::open_with_options(
+            &env.local,
+            &env.shared,
+            OverlayOptions {
+                follow_enabled: true,
+                cache_shared: true,
+                ..Default::default()
+            },
+        )
+        .expect("open overlay");
         let srv = NbdServer::start(
             NbdConfig {
                 listen: env.listen().parse().unwrap(),
@@ -9284,8 +9294,16 @@ fn test_local_block_remap_randomized_matrix_clone_export_diff_and_reclaim() {
     // multi-page writes, unaligned RMW writes, WRITE_ZEROES (punch & NO_HOLE).
     let mut oracle_v1 = oracle_v0.clone();
     {
-        let backend = OverlayBackend::open_with_cache(&env.local, &env.shared, true, true)
-            .expect("open overlay");
+        let backend = OverlayBackend::open_with_options(
+            &env.local,
+            &env.shared,
+            OverlayOptions {
+                follow_enabled: true,
+                cache_shared: true,
+                ..Default::default()
+            },
+        )
+        .expect("open overlay");
         let srv = NbdServer::start(
             NbdConfig {
                 listen: env.listen().parse().unwrap(),
@@ -10111,8 +10129,16 @@ fn test_local_block_remap_concurrent_clients_follow_chain_and_resize() {
     assert_eq!(rc, 0, "{err}");
 
     {
-        let backend = OverlayBackend::open_with_cache(&env.local, &env.shared, true, true)
-            .expect("open overlay");
+        let backend = OverlayBackend::open_with_options(
+            &env.local,
+            &env.shared,
+            OverlayOptions {
+                follow_enabled: true,
+                cache_shared: true,
+                ..Default::default()
+            },
+        )
+        .expect("open overlay");
         let srv = NbdServer::start(
             NbdConfig {
                 listen: env.listen().parse().unwrap(),

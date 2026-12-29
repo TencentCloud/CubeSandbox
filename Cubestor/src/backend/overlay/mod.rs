@@ -49,6 +49,18 @@ use shared::{
     ShutdownSignal,
 };
 
+/// Configuration for opening an [`OverlayBackend`].
+#[derive(Clone, Debug, Default)]
+pub struct OverlayOptions {
+    pub follow_enabled: bool,
+    /// Copy eligible shared data pages into the local layer on read.
+    pub cache_shared: bool,
+    /// Maximum read request size eligible for shared-to-local cache fill.
+    /// Zero (`DEFAULT_SHARED_CACHE_MAX_IO_BYTES`) allows reads of any size.
+    pub cache_shared_max_io_bytes: u64,
+    pub shared_io_timeout: Option<Duration>,
+}
+
 pub struct OverlayBackend {
     state: Arc<CubestorState>,
     reclaim_thread: Mutex<Option<reclaim::ReclaimThread>>,
@@ -86,168 +98,20 @@ impl OverlayBackend {
     }
 
     pub fn open(local_dir: &Path, shared_dir: &Path, follow_enabled: bool) -> Result<Self> {
-        Self::open_with_cache(local_dir, shared_dir, follow_enabled, false)
-    }
-
-    pub fn open_with_limits(
-        local_dir: &Path,
-        shared_dir: &Path,
-        follow_enabled: bool,
-        cache_shared: bool,
-        volume: RwLimit,
-        local: RwLimit,
-        shared: RwLimit,
-    ) -> Result<Self> {
-        Self::open_with_limits_and_cache_limit(
+        Self::open_with_options(
             local_dir,
             shared_dir,
-            follow_enabled,
-            cache_shared,
-            DEFAULT_SHARED_CACHE_MAX_IO_BYTES,
-            volume,
-            local,
-            shared,
+            OverlayOptions {
+                follow_enabled,
+                ..Default::default()
+            },
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn open_with_limits_and_cache_limit(
+    pub fn open_with_options(
         local_dir: &Path,
         shared_dir: &Path,
-        follow_enabled: bool,
-        cache_shared: bool,
-        cache_shared_max_io_bytes: u64,
-        volume: RwLimit,
-        local: RwLimit,
-        shared: RwLimit,
-    ) -> Result<Self> {
-        Self::open_with_cache_limit(
-            local_dir,
-            shared_dir,
-            follow_enabled,
-            cache_shared,
-            cache_shared_max_io_bytes,
-        )?
-        .install_limits(volume, local, shared)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn open_with_reclaim(
-        local_dir: &Path,
-        shared_dir: &Path,
-        follow_enabled: bool,
-        cache_shared: bool,
-        volume: RwLimit,
-        local: RwLimit,
-        shared: RwLimit,
-        reclaim: reclaim::ReclaimSettings,
-    ) -> Result<Self> {
-        Self::open_with_reclaim_and_cache_limit(
-            local_dir,
-            shared_dir,
-            follow_enabled,
-            cache_shared,
-            DEFAULT_SHARED_CACHE_MAX_IO_BYTES,
-            volume,
-            local,
-            shared,
-            reclaim,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn open_with_reclaim_and_cache_limit(
-        local_dir: &Path,
-        shared_dir: &Path,
-        follow_enabled: bool,
-        cache_shared: bool,
-        cache_shared_max_io_bytes: u64,
-        volume: RwLimit,
-        local: RwLimit,
-        shared: RwLimit,
-        reclaim: reclaim::ReclaimSettings,
-    ) -> Result<Self> {
-        Self::open_with_reclaim_and_options(
-            local_dir,
-            shared_dir,
-            follow_enabled,
-            cache_shared,
-            cache_shared_max_io_bytes,
-            None,
-            volume,
-            local,
-            shared,
-            reclaim,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn open_with_reclaim_and_options(
-        local_dir: &Path,
-        shared_dir: &Path,
-        follow_enabled: bool,
-        cache_shared: bool,
-        cache_shared_max_io_bytes: u64,
-        shared_io_timeout: Option<Duration>,
-        volume: RwLimit,
-        local: RwLimit,
-        shared: RwLimit,
-        reclaim: reclaim::ReclaimSettings,
-    ) -> Result<Self> {
-        Self::open_with_cache_limit_and_shared_timeout(
-            local_dir,
-            shared_dir,
-            follow_enabled,
-            cache_shared,
-            cache_shared_max_io_bytes,
-            shared_io_timeout,
-        )?
-        .install_limits(volume, local, shared)?
-        .enable_reclaim(reclaim)
-    }
-
-    /// `cache_shared` copies eligible shared data pages into local.
-    pub fn open_with_cache(
-        local_dir: &Path,
-        shared_dir: &Path,
-        follow_enabled: bool,
-        cache_shared: bool,
-    ) -> Result<Self> {
-        Self::open_with_cache_limit(
-            local_dir,
-            shared_dir,
-            follow_enabled,
-            cache_shared,
-            DEFAULT_SHARED_CACHE_MAX_IO_BYTES,
-        )
-    }
-
-    /// A zero `cache_shared_max_io_bytes` makes every read eligible for
-    /// shared-to-local cache fill.
-    pub fn open_with_cache_limit(
-        local_dir: &Path,
-        shared_dir: &Path,
-        follow_enabled: bool,
-        cache_shared: bool,
-        cache_shared_max_io_bytes: u64,
-    ) -> Result<Self> {
-        Self::open_with_cache_limit_and_shared_timeout(
-            local_dir,
-            shared_dir,
-            follow_enabled,
-            cache_shared,
-            cache_shared_max_io_bytes,
-            None,
-        )
-    }
-
-    pub fn open_with_cache_limit_and_shared_timeout(
-        local_dir: &Path,
-        shared_dir: &Path,
-        follow_enabled: bool,
-        cache_shared: bool,
-        cache_shared_max_io_bytes: u64,
-        shared_io_timeout: Option<Duration>,
+        options: OverlayOptions,
     ) -> Result<Self> {
         let local_abs = fs::canonicalize(local_dir).map_err(|e| Error::from_io("local-dir", e))?;
         if !local_abs.is_dir() {
@@ -256,7 +120,7 @@ impl OverlayBackend {
             ));
         }
         let shutdown = Arc::new(ShutdownSignal::new());
-        let policy = SharedRetryPolicy::daemon(shared_io_timeout, Arc::clone(&shutdown));
+        let policy = SharedRetryPolicy::daemon(options.shared_io_timeout, Arc::clone(&shutdown));
         let dir_store = DirectoryShared::open_with_policy(shared_dir, policy)?;
         let shared_abs = dir_store.canonical_path().to_path_buf();
         if local_abs == shared_abs {
@@ -271,9 +135,7 @@ impl OverlayBackend {
             shared_abs.to_string_lossy().into_owned(),
             false,
             shared_store,
-            follow_enabled,
-            cache_shared,
-            cache_shared_max_io_bytes,
+            &options,
             shutdown,
             shared_mount,
             None,
@@ -287,29 +149,7 @@ impl OverlayBackend {
         local_dir: &Path,
         plugin: &Path,
         plugin_config: &str,
-        follow_enabled: bool,
-        cache_shared: bool,
-        cache_shared_max_io_bytes: u64,
-    ) -> Result<Self> {
-        Self::open_plugin_with_shared_timeout(
-            local_dir,
-            plugin,
-            plugin_config,
-            follow_enabled,
-            cache_shared,
-            cache_shared_max_io_bytes,
-            None,
-        )
-    }
-
-    pub fn open_plugin_with_shared_timeout(
-        local_dir: &Path,
-        plugin: &Path,
-        plugin_config: &str,
-        follow_enabled: bool,
-        cache_shared: bool,
-        cache_shared_max_io_bytes: u64,
-        shared_io_timeout: Option<Duration>,
+        options: OverlayOptions,
     ) -> Result<Self> {
         let local_abs = fs::canonicalize(local_dir).map_err(|e| Error::from_io("local-dir", e))?;
         if !local_abs.is_dir() {
@@ -317,7 +157,7 @@ impl OverlayBackend {
         }
         let raw_store = load_shared_plugin(plugin, plugin_config)?;
         let shutdown = Arc::new(ShutdownSignal::new());
-        let policy = SharedRetryPolicy::daemon(shared_io_timeout, Arc::clone(&shutdown));
+        let policy = SharedRetryPolicy::daemon(options.shared_io_timeout, Arc::clone(&shutdown));
         let store: Arc<dyn SharedStore> =
             Arc::new(RecoveringSharedStore::new(Arc::clone(&raw_store), policy));
         let label = plugin.display().to_string();
@@ -329,9 +169,7 @@ impl OverlayBackend {
             String::new(),
             true,
             store,
-            follow_enabled,
-            cache_shared,
-            cache_shared_max_io_bytes,
+            &options,
             shutdown,
             None,
             Some(raw_store),
@@ -340,39 +178,15 @@ impl OverlayBackend {
 
     /// Open overlay storage whose shared layer is the filesystem gRPC forwarder.
     /// The endpoint is `HOST:PORT` or a URL. Reclaim still deletes only local files.
-    pub fn open_grpc(
-        local_dir: &Path,
-        endpoint: &str,
-        follow_enabled: bool,
-        cache_shared: bool,
-        cache_shared_max_io_bytes: u64,
-    ) -> Result<Self> {
-        Self::open_grpc_with_shared_timeout(
-            local_dir,
-            endpoint,
-            follow_enabled,
-            cache_shared,
-            cache_shared_max_io_bytes,
-            None,
-        )
-    }
-
-    pub fn open_grpc_with_shared_timeout(
-        local_dir: &Path,
-        endpoint: &str,
-        follow_enabled: bool,
-        cache_shared: bool,
-        cache_shared_max_io_bytes: u64,
-        shared_io_timeout: Option<Duration>,
-    ) -> Result<Self> {
+    pub fn open_grpc(local_dir: &Path, endpoint: &str, options: OverlayOptions) -> Result<Self> {
         let local_abs = fs::canonicalize(local_dir).map_err(|e| Error::from_io("local-dir", e))?;
         if !local_abs.is_dir() {
             return Err(Error::einval("local-dir must be a directory"));
         }
         let shutdown = Arc::new(ShutdownSignal::new());
         let raw_store =
-            connect_shared_grpc_with_options(endpoint, shared_io_timeout, Some(&shutdown))?;
-        let policy = SharedRetryPolicy::daemon(shared_io_timeout, Arc::clone(&shutdown));
+            connect_shared_grpc_with_options(endpoint, options.shared_io_timeout, Some(&shutdown))?;
+        let policy = SharedRetryPolicy::daemon(options.shared_io_timeout, Arc::clone(&shutdown));
         let store: Arc<dyn SharedStore> =
             Arc::new(RecoveringSharedStore::new(Arc::clone(&raw_store), policy));
         observe::info(format_args!("overlay shared grpc {endpoint}"));
@@ -381,9 +195,7 @@ impl OverlayBackend {
             endpoint.to_string(),
             true,
             store,
-            follow_enabled,
-            cache_shared,
-            cache_shared_max_io_bytes,
+            &options,
             shutdown,
             None,
             Some(raw_store),
@@ -448,9 +260,7 @@ fn finish_open(
     shared_label: String,
     plugin: bool,
     shared_store: Arc<dyn SharedStore>,
-    follow_enabled: bool,
-    cache_shared: bool,
-    cache_shared_max_io_bytes: u64,
+    options: &OverlayOptions,
     shutdown: Arc<ShutdownSignal>,
     shared_mount: Option<MountFingerprint>,
     reclaim_store: Option<Arc<dyn SharedStore>>,
@@ -467,15 +277,21 @@ fn finish_open(
         plugin,
         local_dirfd,
         shared_store,
-        follow_enabled,
-        cache_shared,
-        cache_shared_max_io_bytes,
+        options.follow_enabled,
+        options.cache_shared,
+        options.cache_shared_max_io_bytes,
     )?);
     observe::info(format_args!(
-        "overlay backend local {} shared {} follow {follow_enabled} shared-cache {} shared-cache-max-io {cache_shared_max_io_bytes}",
+        "overlay backend local {} shared {} follow {} shared-cache {} shared-cache-max-io {}",
         local_abs.display(),
-        if shared_label.is_empty() { "plugin" } else { shared_label.as_str() },
-        if cache_shared { "all" } else { "off" },
+        if shared_label.is_empty() {
+            "plugin"
+        } else {
+            shared_label.as_str()
+        },
+        options.follow_enabled,
+        if options.cache_shared { "all" } else { "off" },
+        options.cache_shared_max_io_bytes,
     ));
     Ok(OverlayBackend {
         state,
@@ -787,9 +603,7 @@ mod tests {
                 String::new(),
                 true,
                 recovering,
-                false,
-                false,
-                0,
+                &OverlayOptions::default(),
                 shutdown,
                 None,
                 None,

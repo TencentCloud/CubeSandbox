@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import argparse
 import ctypes
-import errno
 import hashlib
 import mmap
 import os
@@ -9,54 +8,21 @@ import random
 import shutil
 import signal
 import struct
-import subprocess
 import sys
 import tempfile
 import threading
 import time
 
-def _cubestor_root():
-    return os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
-
-
-def _resolve_bin(cli_val, env_key, name, repo_candidates=()):
-    if cli_val:
-        return cli_val
-    env_val = os.environ.get(env_key)
-    if env_val:
-        return env_val
-    for cand in repo_candidates:
-        if os.path.isfile(cand) and os.access(cand, os.X_OK):
-            return cand
-    found = shutil.which(name)
-    if found:
-        return found
-    raise RuntimeError(
-        "could not locate `{}` binary; pass --{}-bin, set {}, or build Cubestor first".format(
-            name, name.replace("_", "-"), env_key
-        )
-    )
-
-
-def _configure_bins(cubestord_bin=None, cubestorcli_bin=None, juicefs_bin=None):
-    global CUBESTORD_BIN, CUBESTORCLI_BIN, JUICEFS_BIN
-    root = _cubestor_root()
-    CUBESTORD_BIN = _resolve_bin(
-        cubestord_bin, "CUBESTORD_BIN", "cubestord",
-        [os.path.join(root, "target", "release", "cubestord"),
-         os.path.join(root, "target", "debug", "cubestord")],
-    )
-    CUBESTORCLI_BIN = _resolve_bin(
-        cubestorcli_bin, "CUBESTORCLI_BIN", "cubestorcli",
-        [os.path.join(root, "target", "release", "cubestorcli"),
-         os.path.join(root, "target", "debug", "cubestorcli")],
-    )
-    JUICEFS_BIN = _resolve_bin(juicefs_bin, "JUICEFS_BIN", "juicefs")
-
-
-CUBESTORD_BIN = None
-CUBESTORCLI_BIN = None
-JUICEFS_BIN = None
+from juicefs_chaos_common import (
+    BaseChaosHarness,
+    add_common_args,
+    find_jfs_pids,
+    get_mount_info,
+    log,
+    proc_alive,
+    resolve_bins,
+    run_cmd,
+)
 
 BLOCK_SIZE = 4096
 SHARED_READ_BLOCKS = 4096   # default 16 MiB (overridable via --shared-read-mb)
@@ -71,12 +37,6 @@ libc.pread.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_
 libc.pread.restype = ctypes.c_ssize_t
 libc.pwrite.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_longlong]
 libc.pwrite.restype = ctypes.c_ssize_t
-
-
-def log(msg):
-    ts = time.strftime("%H:%M:%S")
-    ms = int((time.time() % 1) * 1000)
-    print("[{}.{:03d}] {}".format(ts, ms, msg), flush=True)
 
 
 def make_block(vol_tag, blk_idx, gen):
@@ -118,110 +78,18 @@ def pwrite_direct(fd, buf, buf_addr, data, offset):
     return n
 
 
-def run_cmd(cmd, check=True, timeout=30):
-    p = subprocess.run(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        universal_newlines=True,
-        timeout=timeout,
-    )
-    if check and p.returncode != 0:
-        raise RuntimeError(
-            "cmd failed (rc={}): {}\nstdout:\n{}\nstderr:\n{}".format(
-                p.returncode, " ".join(cmd), p.stdout, p.stderr
-            )
+class ChaosHarness(BaseChaosHarness):
+    def __init__(self, frontend, base_dir, port, seed, bins, keep_on_fail=True, drop_caches=False, shared_cache="off", shared_read_mb=16):
+        super().__init__(
+            frontend, base_dir, port, seed, bins,
+            shared_cache=shared_cache, jfs_vol_name="chaosvol",
         )
-    return p
-
-
-def get_mount_info(mnt_path):
-    """Return list of (mnt_id, dev, fstype) for exact mountpoint."""
-    res = []
-    with open("/proc/self/mountinfo", "r") as f:
-        for line in f:
-            parts = line.split()
-            if len(parts) >= 5 and parts[4] == mnt_path:
-                sep = parts.index("-")
-                fstype = parts[sep + 1]
-                res.append((parts[0], parts[2], fstype))
-    return res
-
-
-def find_jfs_pids(mnt_path, known_sup=None):
-    """Find (supervisor_pid, worker_pid, all_pids) for our specific mount path."""
-    out = subprocess.check_output(["ps", "-eo", "pid,ppid,cmd"], universal_newlines=True)
-    matches = []
-    for line in out.splitlines():
-        if mnt_path in line and "juicefs" in line and "mount" in line:
-            parts = line.split(None, 2)
-            pid = int(parts[0])
-            ppid = int(parts[1])
-            cmd = parts[2]
-            matches.append((pid, ppid, cmd))
-    pids = {p for p, _, _ in matches}
-    sup = None
-    wrk = None
-    for pid, ppid, cmd in matches:
-        if ppid in pids:
-            wrk = pid
-            sup = ppid
-    if sup is None and wrk is None and len(matches) == 1:
-        pid, ppid, cmd = matches[0]
-        if known_sup is not None and pid == known_sup:
-            sup = pid
-        else:
-            # Orphan worker (when supervisor was killed)
-            wrk = pid
-    return sup, wrk, [p for p, _, _ in matches]
-
-
-def proc_alive(pid):
-    if pid is None:
-        return False
-    try:
-        os.kill(pid, 0)
-        with open("/proc/{}/stat".format(pid)) as f:
-            st = f.read().split()
-            if len(st) > 2 and st[2] == "Z":
-                return False
-        return True
-    except OSError:
-        return False
-
-
-class ChaosHarness:
-    def __init__(self, frontend, base_dir, port, seed, keep_on_fail=True, drop_caches=False, shared_cache="off", shared_read_mb=16):
-        self.frontend = frontend
-        self.base_dir = base_dir
-        self.port = port
-        self.rng = random.Random(seed)
         self.keep_on_fail = keep_on_fail
         self.drop_caches = drop_caches
-        self.shared_cache = shared_cache
         self.shared_read_blocks = shared_read_mb * 256
         self.shared_total_mb = shared_read_mb + 16
         self.cold_cursor_lock = threading.Lock()
         self.cold_cursor = 0
-
-        self.meta_url = "sqlite3://{}/jfs-meta.db".format(base_dir)
-        self.jfs_obj = os.path.join(base_dir, "jfs-obj")
-        self.jfs_mnt = os.path.join(base_dir, "jfs-mnt")
-        self.jfs_cache = os.path.join(base_dir, "jfs-cache")
-        self.jfs_log = os.path.join(base_dir, "juicefs.log")
-        self.jfs_metrics_port = port + 1000
-
-        self.prep_local = os.path.join(base_dir, "prep-local")
-        self.local_dir = os.path.join(base_dir, "local")
-        self.ctl_sock = os.path.join(base_dir, "cubestord.ctl")
-        self.pidfile = os.path.join(base_dir, "cubestord.pid")
-        self.cubestor_log = os.path.join(base_dir, "cubestord.log")
-        self.cubestor_conf = os.path.join(base_dir, "cubestord.conf")
-        self.listen = "127.0.0.1:{}".format(port)
-
-        self.cubestord_proc = None
-        self.shared_dev = None
-        self.local_dev = None
 
         self.stop_event = threading.Event()
         self.io_lock = threading.Lock()
@@ -234,162 +102,12 @@ class ChaosHarness:
         self.local_locks = {i: threading.Lock() for i in range(LOCAL_BLOCKS)}
         self.workers = []
 
-    def setup_dirs(self):
-        for d in [self.jfs_obj, self.jfs_mnt, self.jfs_cache, self.prep_local, self.local_dir]:
-            os.makedirs(d, exist_ok=True)
-
-    def format_jfs(self):
-        log("Formatting JuiceFS volume at {}".format(self.meta_url))
-        run_cmd([
-            JUICEFS_BIN, "format", self.meta_url, "chaosvol",
-            "--storage", "file", "--bucket", self.jfs_obj,
-        ])
-
-    def mount_jfs(self):
-        # Detach any stale mount first (and abort its FUSE conn so a leaked child like `df` cannot pin it)
-        old_mi = get_mount_info(self.jfs_mnt)
-        if old_mi:
-            for _, dev, fstype in old_mi:
-                if fstype.startswith("fuse") and ":" in dev:
-                    minor = dev.split(":", 1)[1]
-                    abort_p = "/sys/fs/fuse/connections/{}/abort".format(minor)
-                    if os.path.exists(abort_p):
-                        try:
-                            with open(abort_p, "w") as f:
-                                f.write("1\n")
-                        except OSError:
-                            pass
-            subprocess.run(["fusermount", "-uz", self.jfs_mnt], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.run(["umount", "-l", self.jfs_mnt], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            time.sleep(0.2)
-        run_cmd([
-            JUICEFS_BIN, "mount", self.meta_url, self.jfs_mnt,
-            "--cache-dir", self.jfs_cache,
-            "--cache-size", "64",
-            "--writeback=false",
-            "--metrics", "127.0.0.1:{}".format(self.jfs_metrics_port),
-            "--no-usage-report",
-            "-d", "--log", self.jfs_log,
-        ])
-        for _ in range(50):
-            mi = get_mount_info(self.jfs_mnt)
-            sup, wrk, _ = find_jfs_pids(self.jfs_mnt)
-            if mi and wrk:
-                log("JuiceFS mounted: mountinfo={} sup={} wrk={}".format(mi, sup, wrk))
-                return
-            time.sleep(0.1)
-        raise RuntimeError("JuiceFS mount did not become ready")
-
-    def write_conf(self, local_dir, shared_cache="off"):
-        conf = """[common]
-pidfile = {pidfile}
-log-level = info
-log-file = {log_file}
-control-socket = {ctl_sock}
-threads = 4
-verify-policy = abort
-
-[frontend]
-type = {frontend}
-listen = {listen}
-io-queues = 2
-
-[backend]
-type = overlay
-local-dir = {local_dir}
-shared-dir = {shared_dir}
-follow = true
-shared-cache = {shared_cache}
-shared-io-timeout = 0
-""".format(
-            pidfile=self.pidfile,
-            log_file=self.cubestor_log,
-            ctl_sock=self.ctl_sock,
-            frontend=self.frontend,
-            listen=self.listen,
-            local_dir=local_dir,
-            shared_dir=self.jfs_mnt,
-            shared_cache=shared_cache,
-        )
-        with open(self.cubestor_conf, "w") as f:
-            f.write(conf)
-
-    def spawn_cubestord(self):
-        if os.path.exists(self.ctl_sock):
-            try:
-                os.unlink(self.ctl_sock)
-            except OSError:
-                pass
-        stderr_path = os.path.join(self.base_dir, "cubestord.stderr")
-        err_f = open(stderr_path, "a")
-        self.cubestord_proc = subprocess.Popen(
-            [CUBESTORD_BIN, "--multi-instance", "-c", self.cubestor_conf],
-            stdout=subprocess.DEVNULL,
-            stderr=err_f,
-        )
-        err_f.close()
-        return self.cubestord_proc.pid
-
-    def wait_cubestord_ready(self, timeout=15.0):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if self.cubestord_proc.poll() is not None:
-                stderr_txt = ""
-                stderr_path = os.path.join(self.base_dir, "cubestord.stderr")
-                if os.path.exists(stderr_path):
-                    with open(stderr_path) as f:
-                        stderr_txt = f.read()[-500:]
-                raise RuntimeError("cubestord exited early rc={} stderr={}".format(
-                    self.cubestord_proc.returncode, stderr_txt.strip()
-                ))
-            if os.path.exists(self.ctl_sock):
-                time.sleep(0.2)
-                log("cubestord ready: pid={} frontend={} listen={}".format(
-                    self.cubestord_proc.pid, self.frontend, self.listen
-                ))
-                return
-            time.sleep(0.1)
-        raise RuntimeError("cubestord did not create control socket {}".format(self.ctl_sock))
-
-    def start_cubestord(self):
-        self.spawn_cubestord()
-        self.wait_cubestord_ready()
-
-    def stop_cubestord(self, sig=signal.SIGTERM):
-        if self.cubestord_proc is not None and self.cubestord_proc.poll() is None:
-            self.cubestord_proc.send_signal(sig)
-            try:
-                self.cubestord_proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self.cubestord_proc.kill()
-                self.cubestord_proc.wait(timeout=5)
-        self.cubestord_proc = None
-
-    def attach_vol(self, name):
-        cmd = [CUBESTORCLI_BIN, "-c", self.cubestor_conf, "attach", "--name", name]
-        if self.frontend == "nvme":
-            cmd += ["--reconnect-delay", "1", "--ctrl-loss-tmo", "-1", "--keep-alive-tmo", "5"]
-        p = run_cmd(cmd, timeout=30)
-        for line in (p.stdout + "\n" + p.stderr).splitlines():
-            for tok in line.split():
-                if tok.startswith("/dev/ublkb") or tok.startswith("/dev/nvme"):
-                    return tok.strip().rstrip(",.;:")
-        raise RuntimeError("could not parse attached device from: {}\n{}".format(p.stdout, p.stderr))
-
-    def detach_dev(self, dev):
-        if not dev:
-            return
-        try:
-            run_cmd([CUBESTORCLI_BIN, "-c", self.cubestor_conf, "detach", "--device", dev], check=False, timeout=20)
-        except Exception as e:
-            log("WARN detach {} failed: {}".format(dev, e))
-
     def prepare_volumes(self):
         # Step 1: Create base_vol in prep_local, populate read region + write region, sync to JuiceFS!
         self.write_conf(self.prep_local, shared_cache="off")
         log("Creating base_vol ({} MiB, --verify) in prep_local".format(self.shared_total_mb))
         run_cmd([
-            CUBESTORCLI_BIN, "-c", self.cubestor_conf,
+            self.bins.cubestorcli, "-c", self.cubestor_conf,
             "create", "--name", "base_vol", "--size", "{}M".format(self.shared_total_mb), "--verify",
         ])
         self.start_cubestord()
@@ -414,19 +132,19 @@ shared-io-timeout = 0
         self.stop_cubestord()
 
         log("Syncing base_vol to JuiceFS shared dir ({})...".format(self.jfs_mnt))
-        run_cmd([CUBESTORCLI_BIN, "-c", self.cubestor_conf, "sync", "--name", "base_vol"], timeout=120)
+        run_cmd([self.bins.cubestorcli, "-c", self.cubestor_conf, "sync", "--name", "base_vol"], timeout=120)
 
         # Step 2: Switch to clean self.local_dir with configured shared_cache
         self.write_conf(self.local_dir, shared_cache=self.shared_cache)
         log("Cloning base_vol -> shared_vol in clean local_dir (shared-cache={})".format(self.shared_cache))
         run_cmd([
-            CUBESTORCLI_BIN, "-c", self.cubestor_conf,
+            self.bins.cubestorcli, "-c", self.cubestor_conf,
             "clone", "base_vol", "shared_vol", "--follow", "true",
         ])
 
         log("Creating local_vol ({} MiB, --verify) in clean local_dir".format(LOCAL_TOTAL_MB))
         run_cmd([
-            CUBESTORCLI_BIN, "-c", self.cubestor_conf,
+            self.bins.cubestorcli, "-c", self.cubestor_conf,
             "create", "--name", "local_vol", "--size", "{}M".format(LOCAL_TOTAL_MB), "--verify",
         ])
 
@@ -699,106 +417,13 @@ shared-io-timeout = 0
             # external watchdog can leave it alone or force full remount when needed.
             pass
 
-    def action_kill_jfs_worker(self):
-        sup, wrk, _ = find_jfs_pids(self.jfs_mnt)
-        if not wrk:
-            self.mount_jfs()
-            sup, wrk, _ = find_jfs_pids(self.jfs_mnt)
-        if not sup:
-            # If supervisor was killed in a prior step, killing orphan worker causes full outage -> remount
-            log("CHAOS: kill -9 orphan JuiceFS worker pid={} (no supervisor -> expect ENOTCONN & remount)".format(wrk))
-            os.kill(wrk, signal.SIGKILL)
-            time.sleep(self.rng.uniform(1.0, 2.0))
-            self.mount_jfs()
-            return "jfs_orphan_worker_remount"
-        mi_before = get_mount_info(self.jfs_mnt)
-        log("CHAOS: kill -9 JuiceFS worker pid={} (supervisor pid={} stays alive, mi={})".format(wrk, sup, mi_before))
-        os.kill(wrk, signal.SIGKILL)
-        # Wait for supervisor to respawn a new worker
-        for _ in range(80):
-            sup2, wrk2, _ = find_jfs_pids(self.jfs_mnt, known_sup=sup)
-            if wrk2 and wrk2 != wrk:
-                log("  JuiceFS supervisor {} respawned new worker {} (mi={})".format(sup2, wrk2, get_mount_info(self.jfs_mnt)))
-                break
-            time.sleep(0.1)
-        return "jfs_worker"
-
-    def action_kill_jfs_supervisor(self):
-        sup, wrk, _ = find_jfs_pids(self.jfs_mnt)
-        if not sup:
-            log("CHAOS: supervisor already absent (orphan wrk={}), skipping to full remount first".format(wrk))
-            if wrk:
-                os.kill(wrk, signal.SIGKILL)
-            time.sleep(1.0)
-            self.mount_jfs()
-            sup, wrk, _ = find_jfs_pids(self.jfs_mnt)
-        log("CHAOS: kill -9 JuiceFS supervisor pid={} (worker pid={} stays alive)".format(sup, wrk))
-        os.kill(sup, signal.SIGKILL)
-        time.sleep(0.5)
-        sup2, wrk2, _ = find_jfs_pids(self.jfs_mnt)
-        log("  After supervisor kill: sup={} wrk={} (orphan alive={})".format(sup2, wrk2, proc_alive(wrk2)))
-        return "jfs_supervisor"
-
     def action_kill_jfs_both(self, outage_s=None):
-        sup, wrk, all_p = find_jfs_pids(self.jfs_mnt)
-        mi_before = get_mount_info(self.jfs_mnt)
-        if outage_s is None:
-            outage_s = self.rng.uniform(1.5, 2.5)
-        log("CHAOS: kill -9 BOTH JuiceFS sup={} wrk={} (all={}) outage={:.2f}s mi_before={}".format(
-            sup, wrk, all_p, outage_s, mi_before
-        ))
-        for p in all_p:
-            try:
-                os.kill(p, signal.SIGKILL)
-            except OSError:
-                pass
-        # Measure local_vol progress DURING the JuiceFS outage!
-        local_before = self.snapshot_ops()
-        time.sleep(outage_s)
-        local_during = self.snapshot_ops()
-        local_delta = (local_during["local-rw-0"] - local_before["local-rw-0"]) + (
-            local_during["local-rw-1"] - local_before["local-rw-1"]
+        local_delta = self.kill_jfs_both_and_remount(
+            local_op_keys=("local-rw-0", "local-rw-1"),
+            outage_s=outage_s,
+            shared_op_keys=("shared-rd-0", "shared-rd-1", "shared-rd-2"),
         )
-        log("  During {:.2f}s JuiceFS outage: local_vol completed {} IOs (shared_rd delta={})".format(
-            outage_s,
-            local_delta,
-            sum(local_during[k] - local_before[k] for k in ["shared-rd-0", "shared-rd-1", "shared-rd-2"]),
-        ))
-        self.mount_jfs()
         return "jfs_both", local_delta
-
-    def action_kill_cubestord(self, outage_s=None):
-        if outage_s is None:
-            outage_s = self.rng.uniform(0.5, 1.5)
-        pid = self.cubestord_proc.pid if self.cubestord_proc else None
-        log("CHAOS: kill -9 cubestord pid={} outage={:.2f}s".format(pid, outage_s))
-        self.stop_cubestord(sig=signal.SIGKILL)
-        time.sleep(outage_s)
-        self.start_cubestord()
-        return "cubestord"
-
-    def action_kill_combo(self):
-        sup, wrk, all_p = find_jfs_pids(self.jfs_mnt)
-        cpid = self.cubestord_proc.pid if self.cubestord_proc else None
-        outage_c = self.rng.uniform(0.5, 1.2)
-        outage_j = self.rng.uniform(1.5, 2.5)
-        log("CHAOS: COMBO kill -9 cubestord={} AND JuiceFS={} (outage_c={:.2f}s, outage_j={:.2f}s)".format(
-            cpid, all_p, outage_c, outage_j
-        ))
-        for p in all_p:
-            try:
-                os.kill(p, signal.SIGKILL)
-            except OSError:
-                pass
-        self.stop_cubestord(sig=signal.SIGKILL)
-        # Spawn cubestord BEFORE JuiceFS is back (hardest ordering: cubestord boots into stale ENOTCONN mount!)
-        time.sleep(outage_c)
-        new_pid = self.spawn_cubestord()
-        log("  cubestord spawned pid={} while JuiceFS is STILL DOWN (stale mount)".format(new_pid))
-        time.sleep(max(0.4, outage_j - outage_c))
-        self.mount_jfs()
-        self.wait_cubestord_ready(timeout=15.0)
-        return "combo_jfs_and_cubestord"
 
     def dump_diagnostics(self):
         log("=== DIAGNOSTICS DUMP ===")
@@ -1017,16 +642,7 @@ shared-io-timeout = 0
             self.detach_dev(self.shared_dev)
             self.detach_dev(self.local_dev)
             self.stop_cubestord(sig=signal.SIGTERM)
-            # Kill ONLY our JuiceFS processes and unmount our mount
-            _, _, all_p = find_jfs_pids(self.jfs_mnt)
-            subprocess.run([JUICEFS_BIN, "umount", self.jfs_mnt], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
-            for p in all_p:
-                try:
-                    os.kill(p, signal.SIGKILL)
-                except OSError:
-                    pass
-            subprocess.run(["fusermount", "-uz", self.jfs_mnt], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.run(["umount", "-l", self.jfs_mnt], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.cleanup_jfs()
             if failed and self.keep_on_fail:
                 log("Keeping logs/workdir for inspection: {}".format(self.base_dir))
             else:
@@ -1039,16 +655,13 @@ def main():
     ap.add_argument("--frontend", choices=["ublk", "nvme"], default="ublk")
     ap.add_argument("--port", type=int, default=20810)
     ap.add_argument("--seed", type=int, default=20261229)
-    ap.add_argument("--work-root", default=None, help="Parent directory for temp sandbox (default: TMPDIR)")
     ap.add_argument("--drop-caches", action="store_true")
     ap.add_argument("--shared-cache", choices=["off", "all"], default="off")
     ap.add_argument("--shared-read-mb", type=int, default=16)
-    ap.add_argument("--cubestord-bin", default=None, help="Path to cubestord binary (default: CUBESTORD_BIN or target/{release,debug})")
-    ap.add_argument("--cubestorcli-bin", default=None, help="Path to cubestorcli binary (default: CUBESTORCLI_BIN or target/{release,debug})")
-    ap.add_argument("--juicefs-bin", default=None, help="Path to juicefs binary (default: JUICEFS_BIN or PATH)")
+    add_common_args(ap)
     args = ap.parse_args()
 
-    _configure_bins(args.cubestord_bin, args.cubestorcli_bin, args.juicefs_bin)
+    bins = resolve_bins(args.cubestord_bin, args.cubestorcli_bin, args.juicefs_bin)
     if args.work_root:
         os.makedirs(args.work_root, exist_ok=True)
     base_dir = tempfile.mkdtemp(prefix="jfs-chaos-{}-".format(args.frontend), dir=args.work_root)
@@ -1056,7 +669,7 @@ def main():
         args.frontend, args.port, args.seed, args.shared_cache, args.shared_read_mb, args.drop_caches, base_dir
     ))
     h = ChaosHarness(
-        args.frontend, base_dir, args.port, args.seed,
+        args.frontend, base_dir, args.port, args.seed, bins,
         drop_caches=args.drop_caches,
         shared_cache=args.shared_cache,
         shared_read_mb=args.shared_read_mb,

@@ -37,7 +37,9 @@ use super::format::{
     CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE,
     CUBESTOR_SYNC_SYNCED,
 };
-use super::shared::{read_volume_header, DirectoryIdentity, MountFingerprint, SharedStore};
+use super::shared::{
+    is_mount_loss_errno, read_volume_header, DirectoryIdentity, MountFingerprint, SharedStore,
+};
 use crate::io_util::{fstat_fd, fsync_dir, lock_file_try, open_path, openat_fd, read_header};
 use crate::observe;
 
@@ -754,9 +756,10 @@ impl<'a> ReclaimDirectory<'a> {
     }
 
     fn inspect(&self, name: &str) -> SharedState {
-        if let Err(reason) = self.verify_fd(&self.dirfd) {
-            return SharedState::MountUnhealthy(reason);
-        }
+        // `open_and_verify` already validated `self.dirfd` for this pass, and
+        // deletion re-checks `verify_path_health` before unlinking. Avoid
+        // re-parsing `/proc/self/mountinfo` on every healthy file; re-verify
+        // immediately on `ENOENT` or I/O errors.
         let fd = match openat_fd(
             self.dirfd.as_raw_fd(),
             name,
@@ -783,6 +786,9 @@ impl<'a> ReclaimDirectory<'a> {
                 ));
             }
             Err(error) => {
+                if let Err(reason) = self.verify_fd(&self.dirfd) {
+                    return SharedState::MountUnhealthy(reason);
+                }
                 return SharedState::Unavailable(format!(
                     "open {}: {error}",
                     self.shared_dir.join(name).display()
@@ -810,13 +816,6 @@ impl<'a> ReclaimDirectory<'a> {
             Err(error) => SharedState::Unavailable(format!("read shared header: {error}")),
         }
     }
-}
-
-fn is_mount_loss_errno(errno: Option<i32>) -> bool {
-    matches!(
-        errno,
-        Some(libc::ENOTCONN) | Some(libc::ECONNABORTED) | Some(libc::ENODEV)
-    )
 }
 
 fn classify_shared_open_error(

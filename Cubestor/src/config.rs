@@ -1430,51 +1430,36 @@ pub fn build_backend_with_verify(
         } => {
             let shared_io_timeout = (*shared_io_timeout_secs > 0)
                 .then(|| std::time::Duration::from_secs(*shared_io_timeout_secs));
+            let options = crate::backend::overlay::OverlayOptions {
+                follow_enabled: *follow_enabled,
+                cache_shared: *cache_shared,
+                cache_shared_max_io_bytes: *cache_shared_max_io_bytes,
+                shared_io_timeout,
+            };
             let backend = if let Some(plugin) = shared_plugin_so {
-                crate::backend::overlay::OverlayBackend::open_plugin_with_shared_timeout(
+                crate::backend::overlay::OverlayBackend::open_plugin(
                     local_dir,
                     plugin,
                     shared_plugin_so_config,
-                    *follow_enabled,
-                    *cache_shared,
-                    *cache_shared_max_io_bytes,
-                    shared_io_timeout,
+                    options,
                 )?
-                .install_limits(
-                    volume.to_limit(),
-                    local_ratelimit.to_limit(),
-                    shared_ratelimit.to_limit(),
-                )?
-                .enable_reclaim(reclaim.clone())?
             } else if !shared_plugin_grpc.is_empty() {
-                crate::backend::overlay::OverlayBackend::open_grpc_with_shared_timeout(
+                crate::backend::overlay::OverlayBackend::open_grpc(
                     local_dir,
                     shared_plugin_grpc,
-                    *follow_enabled,
-                    *cache_shared,
-                    *cache_shared_max_io_bytes,
-                    shared_io_timeout,
+                    options,
                 )?
-                .install_limits(
-                    volume.to_limit(),
-                    local_ratelimit.to_limit(),
-                    shared_ratelimit.to_limit(),
-                )?
-                .enable_reclaim(reclaim.clone())?
             } else {
-                crate::backend::overlay::OverlayBackend::open_with_reclaim_and_options(
-                    local_dir,
-                    shared_dir,
-                    *follow_enabled,
-                    *cache_shared,
-                    *cache_shared_max_io_bytes,
-                    shared_io_timeout,
-                    volume.to_limit(),
-                    local_ratelimit.to_limit(),
-                    shared_ratelimit.to_limit(),
-                    reclaim.clone(),
+                crate::backend::overlay::OverlayBackend::open_with_options(
+                    local_dir, shared_dir, options,
                 )?
-            };
+            }
+            .install_limits(
+                volume.to_limit(),
+                local_ratelimit.to_limit(),
+                shared_ratelimit.to_limit(),
+            )?
+            .enable_reclaim(reclaim.clone())?;
             backend.set_shared_meta_cache_bytes(*shared_meta_cache_bytes);
             backend.set_local_prealloc_window_bytes(*local_prealloc_window_bytes);
             backend.configure_local_cache(*local_cache_policy, *writebehind)?;
