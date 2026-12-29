@@ -262,6 +262,58 @@ func TestPrepareTemplateCommitRequestInheritsTemplateManagedQos(t *testing.T) {
 	}
 }
 
+func TestPrepareTemplateCommitRequestRejectsBlankInjectSecretOverride(t *testing.T) {
+	origLoad := loadSandboxCreateRequestFn
+	defer func() { loadSandboxCreateRequestFn = origLoad }()
+
+	loadSandboxCreateRequestFn = func(ctx context.Context, sandboxID string) (*types.CreateCubeSandboxReq, error) {
+		return &types.CreateCubeSandboxReq{
+			CubeNetworkConfig: &types.CubeNetworkConfig{
+				Rules: []*types.EgressRule{{
+					Name: "openai",
+					Action: &types.EgressRuleAction{
+						Allow: true,
+						Inject: []*types.EgressRuleInject{{
+							Header: "Authorization",
+							Secret: "sk-live-secret",
+						}},
+					},
+				}},
+			},
+		}, nil
+	}
+
+	// Replaying a sanitized create_request with blank inject secret must fail fast
+	// instead of silently committing a template with an empty upstream credential.
+	override := &types.CreateCubeSandboxReq{
+		CubeNetworkConfig: &types.CubeNetworkConfig{
+			Rules: []*types.EgressRule{{
+				Name: "openai",
+				Action: &types.EgressRuleAction{
+					Allow: true,
+					Inject: []*types.EgressRuleInject{{
+						Header: "Authorization",
+						Secret: "",
+					}},
+				},
+			}},
+		},
+	}
+	if _, err := prepareTemplateCommitRequest(context.Background(), "req-1", "sb-1", "tpl-new", override); err == nil {
+		t.Fatal("expected error for blank inject secret in commit override, got nil")
+	}
+
+	// Re-supplying the secret explicitly succeeds.
+	override.CubeNetworkConfig.Rules[0].Action.Inject[0].Secret = "sk-new-secret"
+	got, err := prepareTemplateCommitRequest(context.Background(), "req-1", "sb-1", "tpl-new", override)
+	if err != nil {
+		t.Fatalf("prepareTemplateCommitRequest with explicit secret: %v", err)
+	}
+	if got.CubeNetworkConfig.Rules[0].Action.Inject[0].Secret != "sk-new-secret" {
+		t.Fatalf("secret=%q, want sk-new-secret", got.CubeNetworkConfig.Rules[0].Action.Inject[0].Secret)
+	}
+}
+
 func TestPrepareTemplateCommitRequestInheritsVMHotplugLimitsOnOverride(t *testing.T) {
 	origLoad := loadSandboxCreateRequestFn
 	defer func() { loadSandboxCreateRequestFn = origLoad }()

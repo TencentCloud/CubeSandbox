@@ -1,12 +1,13 @@
 package cube
 
 import (
-	"encoding/json"
+	"context"
 	"fmt"
-	"net/url"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
+	api "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
 func rejectCallerSuppliedQos(req *types.CreateCubeSandboxReq) error {
@@ -25,56 +26,26 @@ func sanitizeTemplateCreateRequest(req *types.CreateCubeSandboxReq) *types.Creat
 	if req == nil {
 		return nil
 	}
-	cloned, err := cloneCreateRequestForResponse(req)
+	cloned, err := cloneCreateReq(req)
 	if err != nil {
-		// Fail closed: never mutate or return the live stored request.
-		return &types.CreateCubeSandboxReq{}
+		// Fail closed: omit create_request rather than returning or mutating the live stored request.
+		log.G(context.Background()).Errorf("sanitize template create_request: deep clone failed: %v", err)
+		return nil
 	}
-	if cloned.Annotations != nil {
-		cloned.Annotations = copyStringMap(cloned.Annotations)
-		stripTemplateResponseAnnotations(cloned.Annotations)
-	}
+	api.RedactPluginVolumeAnnotations(cloned.Annotations)
+	stripTemplateResponseAnnotations(cloned.Annotations)
 	for _, container := range cloned.Containers {
 		if container == nil {
 			continue
 		}
-		if container.Annotations != nil {
-			container.Annotations = copyStringMap(container.Annotations)
-			stripTemplateResponseAnnotations(container.Annotations)
-		}
+		stripTemplateResponseAnnotations(container.Annotations)
 		if container.Image != nil {
 			container.Image.Token = ""
-			if container.Image.Annotations != nil {
-				container.Image.Annotations = copyStringMap(container.Image.Annotations)
-				stripTemplateResponseAnnotations(container.Image.Annotations)
-			}
+			stripTemplateResponseAnnotations(container.Image.Annotations)
 		}
 	}
-	if cloned.CubeNetworkConfig != nil {
-		cloned.CubeNetworkConfig = cloned.CubeNetworkConfig.DeepCopy()
-		redactInjectSecrets(cloned.CubeNetworkConfig)
-	}
+	redactInjectSecrets(cloned.CubeNetworkConfig)
 	return cloned
-}
-
-func cloneCreateRequestForResponse(req *types.CreateCubeSandboxReq) (*types.CreateCubeSandboxReq, error) {
-	payload, err := json.Marshal(req)
-	if err != nil {
-		return nil, err
-	}
-	out := &types.CreateCubeSandboxReq{}
-	if err := json.Unmarshal(payload, out); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func copyStringMap(in map[string]string) map[string]string {
-	out := make(map[string]string, len(in))
-	for key, value := range in {
-		out[key] = value
-	}
-	return out
 }
 
 func stripTemplateResponseAnnotations(annotations map[string]string) {
@@ -85,22 +56,9 @@ func stripTemplateResponseAnnotations(annotations map[string]string) {
 		delete(annotations, key)
 	}
 	delete(annotations, constants.CubeAnnotationRootfsArtifactToken)
+	delete(annotations, constants.CubeAnnotationRootfsArtifactURL)
 	delete(annotations, constants.CubeAnnotationRootfsArtifactDirectURL)
 	delete(annotations, constants.CubeAnnotationsImageToken)
-	if raw, ok := annotations[constants.CubeAnnotationRootfsArtifactURL]; ok {
-		annotations[constants.CubeAnnotationRootfsArtifactURL] = stripURLToken(raw)
-	}
-}
-
-func stripURLToken(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return ""
-	}
-	q := u.Query()
-	q.Del("token")
-	u.RawQuery = q.Encode()
-	return u.String()
 }
 
 func redactInjectSecrets(cfg *types.CubeNetworkConfig) {

@@ -37,7 +37,29 @@ func TestPreviewSandboxReturnsResolvedRequests(t *testing.T) {
 		req.Annotations["plugin-volume-sources"] = `[{"name":"work","driver":"s3","private_data":"secret"}]`
 		req.Containers = append(req.Containers, &types.Container{
 			Name: "main",
+			Image: &types.ImageSpec{
+				Image: "rfs-1",
+				Token: "registry-secret",
+				Annotations: map[string]string{
+					constants.CubeAnnotationRootfsArtifactID:        "rfs-1",
+					constants.CubeAnnotationRootfsArtifactToken:     "download-secret",
+					constants.CubeAnnotationRootfsArtifactURL:       "http://master:8089/cube/template/artifact/download?artifact_id=rfs-1&token=download-secret",
+					constants.CubeAnnotationRootfsArtifactDirectURL: "https://s3/presigned",
+				},
+			},
 		})
+		req.CubeNetworkConfig = &types.CubeNetworkConfig{
+			Rules: []*types.EgressRule{{
+				Name: "openai",
+				Action: &types.EgressRuleAction{
+					Allow: true,
+					Inject: []*types.EgressRuleInject{{
+						Header: "Authorization",
+						Secret: "upstream-secret",
+					}},
+				},
+			}},
+		}
 		req.Volumes = append(req.Volumes, &types.Volume{Name: "work"})
 		req.Annotations[constants.CubeAnnotationsNetWork] = `{"Qos":{"BandWidth":{"Size":1250000,"RefillTime":100}}}`
 		req.Annotations[constants.CubeAnnotationsFSQos] = `{"bandwidth":{"size":1024}}`
@@ -45,6 +67,8 @@ func TestPreviewSandboxReturnsResolvedRequests(t *testing.T) {
 	}
 	previewConstructCubeletReqFn = func(ctx context.Context, req *types.CreateCubeSandboxReq) (*cubeboxv1.RunCubeSandboxRequest, error) {
 		assert.Contains(t, req.Annotations, constants.CubeAnnotationsNetWork)
+		assert.Equal(t, "download-secret", req.Containers[0].Image.Annotations[constants.CubeAnnotationRootfsArtifactToken])
+		assert.Equal(t, "upstream-secret", req.CubeNetworkConfig.Rules[0].Action.Inject[0].Secret)
 		return &cubeboxv1.RunCubeSandboxRequest{
 			RequestID: req.RequestID,
 			Namespace: req.Namespace,
@@ -54,7 +78,28 @@ func TestPreviewSandboxReturnsResolvedRequests(t *testing.T) {
 				constants.CubeAnnotationsFSQos:   req.Annotations[constants.CubeAnnotationsFSQos],
 			},
 			Containers: []*cubeboxv1.ContainerConfig{
-				{Name: "main"},
+				{
+					Name: "main",
+					Image: &imagesv1.ImageSpec{
+						Annotations: map[string]string{
+							constants.CubeAnnotationRootfsArtifactID:    "rfs-1",
+							constants.CubeAnnotationRootfsArtifactToken: "download-secret",
+							constants.CubeAnnotationRootfsArtifactURL:   "http://master:8089/cube/template/artifact/download?artifact_id=rfs-1&token=download-secret",
+						},
+					},
+				},
+			},
+			CubeNetworkConfig: &cubeboxv1.CubeNetworkConfig{
+				Rules: []*cubeboxv1.EgressRule{{
+					Name: "openai",
+					Action: &cubeboxv1.EgressRuleAction{
+						Allow: true,
+						Inject: []*cubeboxv1.EgressRuleInject{{
+							Header: "Authorization",
+							Secret: "upstream-secret",
+						}},
+					},
+				}},
 			},
 			Volumes: []*cubeboxv1.Volume{
 				{Name: "work"},
@@ -86,6 +131,12 @@ func TestPreviewSandboxReturnsResolvedRequests(t *testing.T) {
 		assert.NotContains(t, got.MergedRequest.Annotations["plugin-volume-sources"], "private_data")
 		assert.NotContains(t, got.MergedRequest.Annotations, constants.CubeAnnotationsNetWork)
 		assert.Contains(t, got.MergedRequest.Annotations, constants.CubeAnnotationsFSQos)
+		assert.Empty(t, got.MergedRequest.Containers[0].Image.Token)
+		assert.Equal(t, "rfs-1", got.MergedRequest.Containers[0].Image.Annotations[constants.CubeAnnotationRootfsArtifactID])
+		assert.NotContains(t, got.MergedRequest.Containers[0].Image.Annotations, constants.CubeAnnotationRootfsArtifactToken)
+		assert.NotContains(t, got.MergedRequest.Containers[0].Image.Annotations, constants.CubeAnnotationRootfsArtifactURL)
+		assert.NotContains(t, got.MergedRequest.Containers[0].Image.Annotations, constants.CubeAnnotationRootfsArtifactDirectURL)
+		assert.Empty(t, got.MergedRequest.CubeNetworkConfig.Rules[0].Action.Inject[0].Secret)
 	}
 	if assert.NotNil(t, got.CubeletRequest) {
 		assert.Equal(t, "resolved-ns", got.CubeletRequest.Namespace)
@@ -93,6 +144,10 @@ func TestPreviewSandboxReturnsResolvedRequests(t *testing.T) {
 		assert.NotContains(t, got.CubeletRequest.Annotations["plugin-volume-sources"], "private_data")
 		assert.NotContains(t, got.CubeletRequest.Annotations, constants.CubeAnnotationsNetWork)
 		assert.Contains(t, got.CubeletRequest.Annotations, constants.CubeAnnotationsFSQos)
+		assert.Equal(t, "rfs-1", got.CubeletRequest.Containers[0].Image.Annotations[constants.CubeAnnotationRootfsArtifactID])
+		assert.NotContains(t, got.CubeletRequest.Containers[0].Image.Annotations, constants.CubeAnnotationRootfsArtifactToken)
+		assert.NotContains(t, got.CubeletRequest.Containers[0].Image.Annotations, constants.CubeAnnotationRootfsArtifactURL)
+		assert.Empty(t, got.CubeletRequest.CubeNetworkConfig.Rules[0].Action.Inject[0].Secret)
 	}
 	assert.Equal(t, int64(errorcode.ErrorCode_Success), rt.RetCode)
 }

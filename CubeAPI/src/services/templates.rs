@@ -862,8 +862,9 @@ fn build_template_qos(body: &CreateTemplateRequest) -> AppResult<Option<CubeQosC
 /// Internal annotations owned by the template QoS contract. They are stripped
 /// from public template responses; keep this list in sync with the Go side.
 const TEMPLATE_MANAGED_QOS_ANNOTATIONS: [&str; 2] = ["cube.master.net", "cube.master.blk.qos"];
-const TEMPLATE_SECRET_ANNOTATIONS: [&str; 3] = [
+const TEMPLATE_SECRET_ANNOTATIONS: [&str; 4] = [
     "cube.master.rootfs.artifact.token",
+    "cube.master.rootfs.artifact.url",
     "cube.master.rootfs.artifact.direct_url",
     "cube.master.image.token",
 ];
@@ -876,34 +877,6 @@ fn strip_template_response_annotations(
     }
     for key in TEMPLATE_SECRET_ANNOTATIONS {
         annotations.remove(key);
-    }
-    if let Some(url) = annotations
-        .get("cube.master.rootfs.artifact.url")
-        .and_then(serde_json::Value::as_str)
-        .map(strip_artifact_url_token)
-    {
-        annotations.insert(
-            "cube.master.rootfs.artifact.url".to_string(),
-            serde_json::Value::String(url),
-        );
-    }
-}
-
-fn strip_artifact_url_token(raw: &str) -> String {
-    let Some((base, query)) = raw.split_once('?') else {
-        return raw.to_string();
-    };
-    let kept: Vec<&str> = query
-        .split('&')
-        .filter(|pair| {
-            let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
-            key != "token"
-        })
-        .collect();
-    if kept.is_empty() {
-        base.to_string()
-    } else {
-        format!("{base}?{}", kept.join("&"))
     }
 }
 
@@ -1056,7 +1029,13 @@ mod tests {
     #[test]
     fn sanitize_template_create_request_strips_artifact_token_and_inject_secret() {
         let request = serde_json::json!({
+            "annotations": {
+                "cube.master.image.token": "top-image-token"
+            },
             "containers": [{
+                "annotations": {
+                    "cube.master.image.token": "container-image-token"
+                },
                 "image": {
                     "token": "image-token",
                     "annotations": {
@@ -1077,16 +1056,26 @@ mod tests {
             }
         });
         let sanitized = sanitize_template_create_request(Some(request)).expect("create request");
+        assert!(!sanitized["annotations"]
+            .as_object()
+            .expect("top annotations")
+            .contains_key("cube.master.image.token"));
+        assert!(!sanitized["containers"][0]["annotations"]
+            .as_object()
+            .expect("container annotations")
+            .contains_key("cube.master.image.token"));
         let image = &sanitized["containers"][0]["image"];
         assert!(image.get("token").is_none());
         let annotations = image["annotations"].as_object().expect("annotations");
+        assert_eq!(
+            annotations
+                .get("cube.master.rootfs.artifact.id")
+                .and_then(|v| v.as_str()),
+            Some("rfs-1")
+        );
         assert!(!annotations.contains_key("cube.master.rootfs.artifact.token"));
+        assert!(!annotations.contains_key("cube.master.rootfs.artifact.url"));
         assert!(!annotations.contains_key("cube.master.rootfs.artifact.direct_url"));
-        let url = annotations["cube.master.rootfs.artifact.url"]
-            .as_str()
-            .unwrap();
-        assert!(!url.contains("download-secret"));
-        assert!(url.contains("artifact_id=rfs-1"));
         assert_eq!(
             sanitized["cube_network_config"]["rules"][0]["action"]["inject"][0]["secret"],
             ""

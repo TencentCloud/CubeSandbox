@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
@@ -112,6 +113,39 @@ func TestSafePrintCreateCubeSandboxReqRedactsPrivateData(t *testing.T) {
 	assert.NotContains(t, got, "privateData")
 	assert.Contains(t, got, `\"driver\":\"s3\"`)
 	assert.Contains(t, req.Annotations[AnnotationPluginVolumeSources], "secret-pd")
+}
+
+func TestSafePrintCreateCubeSandboxReqRedactsArtifactAndImageSecrets(t *testing.T) {
+	t.Parallel()
+
+	req := &types.CreateCubeSandboxReq{
+		Annotations: map[string]string{
+			constants.CubeAnnotationsImageToken: "top-image-secret",
+		},
+		Containers: []*types.Container{{
+			Name: "main",
+			Image: &types.ImageSpec{
+				Image: "rfs-1",
+				Token: "registry-secret",
+				Annotations: map[string]string{
+					constants.CubeAnnotationRootfsArtifactID:        "rfs-1",
+					constants.CubeAnnotationRootfsArtifactToken:     "download-secret",
+					constants.CubeAnnotationRootfsArtifactURL:       "http://master:8089/cube/template/artifact/download?artifact_id=rfs-1&token=download-secret",
+					constants.CubeAnnotationRootfsArtifactDirectURL: "https://s3/presigned?X-Amz-Signature=s3-sig",
+					constants.CubeAnnotationsImageToken:             "image-ann-secret",
+				},
+			},
+		}},
+	}
+
+	got := SafePrintCreateCubeSandboxReq(req)
+	assert.Contains(t, got, "rfs-1")
+	assert.NotContains(t, got, "top-image-secret")
+	assert.NotContains(t, got, "registry-secret")
+	assert.NotContains(t, got, "download-secret")
+	assert.NotContains(t, got, "s3-sig")
+	assert.NotContains(t, got, "image-ann-secret")
+	assert.Equal(t, "download-secret", req.Containers[0].Image.Annotations[constants.CubeAnnotationRootfsArtifactToken])
 }
 
 func TestSafePrintDeleteCubeSandboxReqRedactsPrivateData(t *testing.T) {

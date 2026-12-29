@@ -227,6 +227,12 @@ func prepareTemplateCommitRequest(ctx context.Context, requestID, sandboxID, tem
 		// Hotplug capacity ceilings are baked into the captured VM snapshot
 		// metadata (cpu_max / memory_max) and must match the live sandbox.
 		inheritVMHotplugLimitAnnotations(source, base)
+		// Public create_request responses clear L7 egress inject secrets.
+		// Fail fast if a caller replays a sanitized request as an override
+		// instead of silently committing rules with blank secrets.
+		if err := validateCommitOverrideInjectSecrets(source.CubeNetworkConfig); err != nil {
+			return nil, err
+		}
 	}
 	if source.Request == nil {
 		source.Request = &sandboxtypes.Request{}
@@ -281,6 +287,27 @@ func inheritTemplateManagedQosAnnotations(dst, src *sandboxtypes.CreateCubeSandb
 			dst.Annotations[key] = value
 		}
 	}
+}
+
+func validateCommitOverrideInjectSecrets(cfg *sandboxtypes.CubeNetworkConfig) error {
+	if cfg == nil {
+		return nil
+	}
+	for ruleIdx, rule := range cfg.Rules {
+		if rule == nil || rule.Action == nil {
+			continue
+		}
+		for injectIdx, inject := range rule.Action.Inject {
+			if inject != nil && strings.TrimSpace(inject.Secret) == "" {
+				return fmt.Errorf(
+					"create_request override cube_network_config.rules[%d].action.inject[%d].secret is empty: "+
+						"public template create_request responses omit inject secrets; re-supply the secret or omit create_request to inherit from the source sandbox",
+					ruleIdx, injectIdx,
+				)
+			}
+		}
+	}
+	return nil
 }
 
 func runTemplateCommitJob(ctx context.Context, jobID, sandboxID, nodeID, nodeIP string, createReq, storedReq *sandboxtypes.CreateCubeSandboxReq) {

@@ -9,7 +9,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	jsoniter "github.com/json-iterator/go"
-	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/httpservice/common"
@@ -104,7 +103,7 @@ func previewSandbox(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 			APIRequest: apiReq,
 		}
 	}
-	responseMergedReq := redactPreviewMergedRequest(sanitizeTemplateCreateRequest(mergedReq))
+	responseMergedReq := sanitizeTemplateCreateRequest(mergedReq)
 
 	cubeletReqInput, err := cloneCreateReq(mergedReq)
 	if err != nil {
@@ -136,10 +135,6 @@ func previewSandbox(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 			MergedRequest: responseMergedReq,
 		}
 	}
-	if cubeletReq != nil {
-		delete(cubeletReq.Annotations, constants.CubeAnnotationsNetWork)
-		delete(cubeletReq.Annotations, constants.CubeAnnotationsBlkQos)
-	}
 
 	rt.RetCode = int64(errorcode.ErrorCode_Success)
 	return &sandboxPreviewResponse{
@@ -157,15 +152,7 @@ func previewSandbox(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 }
 
 func redactPreviewMergedRequest(req *types.CreateCubeSandboxReq) *types.CreateCubeSandboxReq {
-	if req == nil {
-		return nil
-	}
-	cloned, err := cloneCreateReq(req)
-	if err != nil {
-		return nil
-	}
-	api.RedactPluginVolumeAnnotations(cloned.Annotations)
-	return cloned
+	return sanitizeTemplateCreateRequest(req)
 }
 
 func redactPreviewPluginVolumeSources(req *api.RunCubeSandboxRequest) *api.RunCubeSandboxRequest {

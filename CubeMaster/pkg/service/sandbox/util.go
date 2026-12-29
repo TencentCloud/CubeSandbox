@@ -1126,10 +1126,18 @@ func SafePrintCreateCubeSandboxReq(req *types.CreateCubeSandboxReq) string {
 		tmpReq.Annotations[constants.CubeAnnotationsInsUserData] = "*"
 	}
 	cubebox.RedactPluginVolumeAnnotations(tmpReq.Annotations)
+	redactSecretAnnotationsForLog(tmpReq.Annotations)
 
 	for _, v := range tmpReq.Containers {
-		if v.Image.Token != "" {
-			v.Image.Token = "*"
+		if v == nil {
+			continue
+		}
+		redactSecretAnnotationsForLog(v.Annotations)
+		if v.Image != nil {
+			if v.Image.Token != "" {
+				v.Image.Token = "*"
+			}
+			redactSecretAnnotationsForLog(v.Image.Annotations)
 		}
 	}
 
@@ -1149,6 +1157,22 @@ func SafePrintCreateCubeSandboxReq(req *types.CreateCubeSandboxReq) string {
 		}
 	}
 	return utils.InterfaceToString(tmpReq)
+}
+
+func redactSecretAnnotationsForLog(annotations map[string]string) {
+	if annotations == nil {
+		return
+	}
+	for _, key := range []string{
+		constants.CubeAnnotationRootfsArtifactToken,
+		constants.CubeAnnotationRootfsArtifactURL,
+		constants.CubeAnnotationRootfsArtifactDirectURL,
+		constants.CubeAnnotationsImageToken,
+	} {
+		if _, ok := annotations[key]; ok {
+			annotations[key] = "*"
+		}
+	}
 }
 
 // SafePrintDeleteCubeSandboxReq clones req, redacts any plugin private_data
