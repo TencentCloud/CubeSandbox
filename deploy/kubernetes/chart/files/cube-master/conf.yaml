@@ -130,3 +130,17 @@ volume_plugins:
     type: rpc
     socket_path: {{ include "cube.volumeJuicefsControllerEndpoint" . | quote }}
   {{- end }}
+  {{- $_ := include "cube.validateExtraVolumePlugins" . -}}
+  {{- $extraVolumePlugins := default list (default dict .Values.volumePlugins).extra -}}
+  {{- range $extraVolumePlugins }}
+  {{- if and (hasKey . "master") (kindIs "map" .master) }}
+  - name: {{ .name | quote }}
+    {{- if hasKey .master "socketPath" }}
+    type: "rpc"
+    socket_path: {{ .master.socketPath | quote }}
+    {{- else }}
+    type: "binary"
+    binary_path: {{ .master.binaryPath | quote }}
+    {{- end }}
+  {{- end }}
+  {{- end }}

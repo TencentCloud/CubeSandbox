@@ -18,6 +18,9 @@
         {{- if .Values.volumeJuicefs.enabled }}
         checksum/volume-juicefs: {{ include "cube.volumeJuicefsConf" . | sha256sum | quote }}
         {{- end }}
+        {{- if eq (include "cube.extraVolumePluginsNodeEnabled" .) "true" }}
+        checksum/volume-plugins-extra: {{ include "cube.extraVolumePluginsNodeYAML" . | sha256sum | quote }}
+        {{- end }}
     spec:
       serviceAccountName: {{ include "cube.nodeServiceAccountName" . }}
       automountServiceAccountToken: true
@@ -101,6 +104,10 @@
                 secretKeyRef:
                   name: {{ .Values.volumeJuicefs.metaPasswordSecretName | quote }}
                   key: meta-password
+            {{- end }}
+            {{- if eq (include "cube.extraVolumePluginsNodeEnabled" .) "true" }}
+            - name: CUBE_EXTRA_VOLUME_PLUGINS_FILE
+              value: /etc/cube/volume-plugins/extra-volume-plugins.yaml
             {{- end }}
             {{- with (include "cube.observability.tracesEnv" (dict "root" . "env" .Values.cubeNode.env "collector" "node")) }}
             {{- . | nindent 12 }}
@@ -222,6 +229,11 @@
             - name: volume-juicefs-conf
               mountPath: /usr/local/services/cubetoolbox/Cubelet/plugin/volume-juicefs.conf
               subPath: volume-juicefs.conf
+              readOnly: true
+          {{- end }}
+          {{- if eq (include "cube.extraVolumePluginsNodeEnabled" .) "true" }}
+            - name: volume-plugins-extra
+              mountPath: /etc/cube/volume-plugins
               readOnly: true
           {{- end }}
           {{- if (eq (include "cube.cubestorEnabled" .) "true") }}
@@ -465,6 +477,11 @@
         - name: volume-juicefs-conf
           configMap:
             name: {{ include "cube.volumeJuicefsConfigMapName" . }}
+      {{- end }}
+      {{- if eq (include "cube.extraVolumePluginsNodeEnabled" .) "true" }}
+        - name: volume-plugins-extra
+          configMap:
+            name: {{ include "cube.extraVolumePluginsConfigMapName" . }}
       {{- end }}
         - name: cube-egress-ca
           secret:

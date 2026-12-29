@@ -682,7 +682,7 @@ with Sandbox.create(volume_mounts={"/workspace": vol}) as sb:
 Volume.destroy(vol.volume_id)
 ```
 
-> **Note:** This demo simulates the backend with a local host directory for single-node development and protocol testing. Production multi-node plugins should back Create/Destroy and Attach/Detach with shared storage accessible from every eligible node (object storage, distributed FS, NFS, or cloud block storage).
+> **Note:** This demo simulates the backend with a local host directory for single-node development and protocol testing. Production multi-node plugins should back Create/Destroy and Attach/Detach with shared storage accessible from every eligible node (object storage, distributed FS, NFS, or cloud block storage). On Kubernetes (Helm), register third-party drivers through `volumePlugins.extra` instead of editing these files directly — see [Using Volumes — Kubernetes Helm Registration](./volume.md#kubernetes-helm-registration).
 
 ### Step 5: When to Build an RPC Plugin Instead
 

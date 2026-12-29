@@ -9,15 +9,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
 	"github.com/containerd/containerd/v2/plugins"
 	"github.com/containerd/plugin"
 	"github.com/containerd/plugin/registry"
+	"gopkg.in/yaml.v3"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/internal/tomlext"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
@@ -28,6 +31,7 @@ import (
 	volrpc "github.com/tencentcloud/CubeSandbox/Cubelet/plugins/volume/rpc"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
+	"github.com/tencentcloud/CubeSandbox/pkgs/proto/volumeplugin/grpctarget"
 )
 
 var cowLookPath = exec.LookPath
@@ -540,39 +544,152 @@ func collectLiveSandboxIDs() (map[string]struct{}, error) {
 	return live, nil
 }
 
-// initVolumePlugins registers binary and RPC plugins declared in TOML config,
-// attaches the persistent RefCountStore from localStorage to the global Manager,
-// runs a recovery pass to reconcile ref-counts against live sandboxes, and
-// then calls InitAll so every registered plugin receives its PluginConfig.
-func initVolumePlugins(ctx context.Context, cfg *Config) error {
-	mgr := volpkg.Global()
-	cfgByName := make(map[string]volpkg.PluginConfig, len(cfg.VolumePlugins))
-	seen := make(map[string]volpkg.PluginType, len(cfg.VolumePlugins))
+const extraVolumePluginsFileEnv = "CUBE_EXTRA_VOLUME_PLUGINS_FILE"
 
-	for _, pc := range cfg.VolumePlugins {
+var validExtraVolumePluginName = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+type extraVolumePluginSpec struct {
+	Name       string            `yaml:"name"`
+	Type       volpkg.PluginType `yaml:"type"`
+	BinaryPath string            `yaml:"binary_path"`
+	SocketPath string            `yaml:"socket_path"`
+}
+
+type extraVolumePluginsFile struct {
+	VolumePlugins []extraVolumePluginSpec `yaml:"volume_plugins"`
+}
+
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func loadExtraVolumePlugins(path string) ([]volpkg.PluginConfig, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return nil, nil
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("open %s (%q): %w", extraVolumePluginsFileEnv, path, err)
+	}
+	defer f.Close()
+
+	dec := yaml.NewDecoder(f)
+	dec.KnownFields(true)
+
+	var doc extraVolumePluginsFile
+	if err := dec.Decode(&doc); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("decode %s (%q): %w", extraVolumePluginsFileEnv, path, err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return nil, fmt.Errorf("decode %s (%q): multiple YAML documents are not supported", extraVolumePluginsFileEnv, path)
+		}
+		return nil, fmt.Errorf("decode %s (%q): %w", extraVolumePluginsFileEnv, path, err)
+	}
+
+	out := make([]volpkg.PluginConfig, 0, len(doc.VolumePlugins))
+	for i, pc := range doc.VolumePlugins {
+		if pc.Name == "" || !validExtraVolumePluginName.MatchString(pc.Name) {
+			return nil, fmt.Errorf("extra volume plugin[%d]: invalid name %q (must match [A-Za-z0-9_-]+)", i, pc.Name)
+		}
+		if pc.BinaryPath != "" && pc.SocketPath != "" {
+			return nil, fmt.Errorf("extra volume plugin %q: binary_path and socket_path are mutually exclusive", pc.Name)
+		}
+		switch pc.Type {
+		case volpkg.PluginTypeBinary:
+			if strings.TrimSpace(pc.BinaryPath) == "" || pc.BinaryPath != strings.TrimSpace(pc.BinaryPath) || hasControlChar(pc.BinaryPath) {
+				return nil, fmt.Errorf("extra volume plugin %q: binary_path must be a non-empty string without control characters or surrounding whitespace", pc.Name)
+			}
+		case volpkg.PluginTypeRPC:
+			if strings.TrimSpace(pc.SocketPath) == "" || pc.SocketPath != strings.TrimSpace(pc.SocketPath) || hasControlChar(pc.SocketPath) {
+				return nil, fmt.Errorf("extra volume plugin %q: socket_path must be a non-empty string without control characters or surrounding whitespace", pc.Name)
+			}
+			target := grpctarget.Normalize(pc.SocketPath)
+			_, host := grpctarget.ParseListen(target)
+			if host == "" || strings.HasSuffix(target, "://") {
+				return nil, fmt.Errorf("extra volume plugin %q: invalid socket_path %q", pc.Name, pc.SocketPath)
+			}
+		case volpkg.PluginTypeBuiltin:
+			return nil, fmt.Errorf("extra volume plugin %q: type %q is not allowed in %s", pc.Name, pc.Type, extraVolumePluginsFileEnv)
+		default:
+			return nil, fmt.Errorf("extra volume plugin %q: unknown type %q (want binary|rpc)", pc.Name, pc.Type)
+		}
+		out = append(out, volpkg.PluginConfig{
+			Name:       pc.Name,
+			Type:       pc.Type,
+			BinaryPath: pc.BinaryPath,
+			SocketPath: pc.SocketPath,
+		})
+	}
+
+	return out, nil
+}
+
+func mergeVolumePluginConfigs(base, extra []volpkg.PluginConfig) ([]volpkg.PluginConfig, error) {
+	all := make([]volpkg.PluginConfig, 0, len(base)+len(extra))
+	all = append(all, base...)
+	all = append(all, extra...)
+
+	seen := make(map[string]volpkg.PluginType, len(all))
+	for _, pc := range all {
 		if pc.Name == "" {
-			return fmt.Errorf("volume_plugins entry has empty name")
+			return nil, fmt.Errorf("volume_plugins entry has empty name")
 		}
 		if prev, dup := seen[pc.Name]; dup {
-			return fmt.Errorf(
+			return nil, fmt.Errorf(
 				"volume plugin %q: duplicate driver name (already declared as type %q); "+
 					"each plugin must have a unique name because the SDK selects plugins by driver only",
 				pc.Name, prev,
 			)
 		}
-		seen[pc.Name] = pc.Type
-		cfgByName[pc.Name] = pc
-
-		if pc.Type == volpkg.PluginTypeBuiltin {
-			continue
-		}
 		switch pc.Type {
+		case volpkg.PluginTypeBuiltin, volpkg.PluginTypeBinary, volpkg.PluginTypeRPC:
+		default:
+			return nil, fmt.Errorf("volume plugin %q: unknown type %q (want builtin|binary|rpc)", pc.Name, pc.Type)
+		}
+		seen[pc.Name] = pc.Type
+	}
+	return all, nil
+}
+
+// initVolumePlugins registers binary and RPC plugins declared in TOML config
+// and any extra YAML file referenced by CUBE_EXTRA_VOLUME_PLUGINS_FILE,
+// attaches the persistent RefCountStore from localStorage to the global Manager,
+// runs a recovery pass to reconcile ref-counts against live sandboxes, and
+// then calls InitAll so every registered plugin receives its PluginConfig.
+func initVolumePlugins(ctx context.Context, cfg *Config) error {
+	extra, err := loadExtraVolumePlugins(os.Getenv(extraVolumePluginsFileEnv))
+	if err != nil {
+		return err
+	}
+	plugins, err := mergeVolumePluginConfigs(cfg.VolumePlugins, extra)
+	if err != nil {
+		return err
+	}
+
+	mgr := volpkg.Global()
+	cfgByName := make(map[string]volpkg.PluginConfig, len(plugins))
+
+	for _, pc := range plugins {
+		cfgByName[pc.Name] = pc
+		switch pc.Type {
+		case volpkg.PluginTypeBuiltin:
+			continue
 		case volpkg.PluginTypeBinary:
 			mgr.Register(volbinary.New(pc.Name))
 		case volpkg.PluginTypeRPC:
 			mgr.Register(volrpc.New(pc.Name))
-		default:
-			return fmt.Errorf("volume plugin %q: unknown type %q (want builtin|binary|rpc)", pc.Name, pc.Type)
 		}
 	}
 
@@ -596,7 +713,7 @@ func initVolumePlugins(ctx context.Context, cfg *Config) error {
 	if err := mgr.InitAll(ctx, cfgByName); err != nil {
 		return err
 	}
-	for _, pc := range cfg.VolumePlugins {
+	for _, pc := range plugins {
 		switch pc.Type {
 		case volpkg.PluginTypeBuiltin:
 			continue

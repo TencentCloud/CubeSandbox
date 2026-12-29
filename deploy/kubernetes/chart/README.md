@@ -388,6 +388,41 @@ Notes:
 - The controller runs unprivileged without FUSE; `cube-master` requires no extra privileges.
 - `controller.networkPolicy` takes effect only on clusters whose CNI enforces `NetworkPolicy`.
 
+## Third-party volume plugins
+
+Use `volumePlugins.extra` to register externally deployed volume drivers without
+patching the chart or rebuilding the Cubelet image. Extra drivers are appended
+after the packaged ones, so `s3` remains the default when `Volume.create()`
+omits `driver`.
+
+Each role selects its transport independently by setting either `socketPath`
+(gRPC) or `binaryPath` (executable):
+
+```yaml
+volumePlugins:
+  extra:
+    # Mixed mode: RPC controller Service + node binary (same pattern as built-in juicefs)
+    - name: myfs
+      master:
+        socketPath: myfs-controller.myfs.svc:9200
+      node:
+        binaryPath: /data/cube-shared/plugins/myfs-node
+
+    # Dual RPC: controller TCP Service + node Unix socket
+    - name: cos-custom
+      master:
+        socketPath: cos-custom-controller.storage.svc:9200
+      node:
+        socketPath: /data/cube-shared/run/cos-custom/node.sock
+```
+
+Notes:
+- `name` must be unique and match `[A-Za-z0-9_-]+`; `s3`, `cos`, and `juicefs` are reserved.
+- In split deployments, `master` is required only when `controlPlane.master` is enabled, and `node` is required only when `cubeNode` is enabled.
+- Updating `volumePlugins.extra` rolls CubeMaster and compute-node Pods automatically. Detach and delete volumes before removing their driver; setting `extra: []` clears all extra registrations on the next rollout.
+- Deploy plugin workloads and credentials separately. For a master RPC plugin, point `master.socketPath` at a reachable TCP Service (a master binary requires a custom `images.master`). Place node sockets and binaries on a host path visible to Cubelet (for example under `hostPaths.dataCubeShared`, default `/data/cube-shared`), and ensure `Attach` returns a `host_path` inside `volume_plugin_base_dir` (default `/data/cube-shared/volume`).
+- Install only trusted plugins: a node binary runs with Cubelet's privileges and access to its mounted files and ServiceAccount token.
+
 ## Private-CA registry trust (trustedCACerts)
 
 If the image registries the TemplateCenter pod pulls from sit behind a
