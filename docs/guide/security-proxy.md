@@ -254,7 +254,8 @@ another name learned the shared IP, an unmatched request follows L3.
 Connecting to a literal IP such as `https://10.99.1.1` is not an L7
 target unless a rule names that IP, so those requests also follow L3.
 An IP literal in a rule closes fallback
-for that destination IP. A `*` rule closes fallback for every request,
+for that destination IP. `1.2.3.4/32` is the same L7 identity as
+`1.2.3.4`. A `*` rule closes fallback for every request,
 including IP literals.
 The fallback bit is cached on the TCP connection: DNS learning or TTL
 expiry does not change an already established connection until CubeVS
@@ -262,8 +263,8 @@ restamps the session. Until `policy_version` changes, that connection
 keeps the L3 fallback verdict from intercept time, including after a
 DNS TTL expiry that would otherwise drop a learned allow. After Cubelet
 recover re-attaches the TAP program, it converges leftover `/56` and
-`/48` L7 rows to `/58` and bumps `policy_version` so established
-L7 sessions restamp. See [Egress Network Policy](./network-policy.md).
+`/48` L7 rows to `/58` and bumps `policy_version` only when that
+rewrite happened, so established L7 sessions restamp. See [Egress Network Policy](./network-policy.md).
 
 ## Credential injection
 
@@ -384,6 +385,7 @@ one line per request:
   "policy": {
     "matched_rule": "api_rule",
     "decision": "allow",
+    "reason": "l3_fallback",
     "duration_us": 384000
   },
   "redacted_request_headers": {
@@ -392,10 +394,12 @@ one line per request:
 }
 ```
 
-Fields with no value are omitted. `credentials` appears when header injection
-is recorded; `security` appears for security events or upstream failures.
-`upstream_addr` and `upstream_status` appear under `security` only for
-upstream failures.
+Fields with no value are omitted. `policy.reason` is set when the decision
+has a reason, including `l3_fallback` when an unnamed identity on a shared
+IP is allowed by the sandbox L3 verdict. `credentials` appears when header
+injection is recorded; `security` appears for security events or upstream
+failures. `upstream_addr` and `upstream_status` appear under `security` only
+for upstream failures.
 
 Two extra event types land in the same file with their own shape:
 
@@ -660,23 +664,39 @@ After the node is already on this release, rebuild the image and
 restart the unit. The installed systemd start path mounts only the bpffs subdirectory
 `/sys/fs/bpf/cube-egress` at `/sys/fs/bpf` read-only and grants
 `CAP_SYS_ADMIN` so workers that stay root can look up
-`ingress_sessions`. Cubelet still pins that map at
+`ingress_sessions`. The start path drops every other capability
+except `NET_ADMIN`, `NET_RAW`, `NET_BIND_SERVICE`, and `CHOWN`.
+Workers stay root, so `SETUID` and `SETGID` are unused. The CA key
+is `root:8049` mode `0640`; uid 0 can read it as the owner, so
+`DAC_READ_SEARCH` is unused. CubeEgress still runs as root with
+`CAP_SYS_ADMIN`: a compromised CubeEgress process can read the CA
+key, look up `ingress_sessions`, and intercept sandbox TLS. After
+seccomp it cannot create or update BPF maps. The host bpffs mount
+is read-only and shows only the `cube-egress` subdirectory.
+Cubelet still pins that map at
 `/sys/fs/bpf/ingress_sessions` and publishes a second pin of the
 same map at `/sys/fs/bpf/cube-egress/ingress_sessions`. After the
 subdirectory is mounted, CubeEgress sees `/sys/fs/bpf/ingress_sessions`.
-After opening that map, the master process allows only
-`BPF_MAP_LOOKUP_ELEM` and `BPF_OBJ_GET`; workers inherit the map fd
-and may only lookup. The one-click start path also sets
+After opening that map, the master process allows
+`BPF_MAP_LOOKUP_ELEM`, `BPF_OBJ_GET`, and `BPF_OBJ_GET_INFO_BY_FD`.
+Worker 0 keeps that filter so it can notice a replaced export pin
+and reload nginx. Other workers inherit the map fd and may only
+lookup. If Cubelet replaces the export pin while CubeEgress stays
+up, worker 0 reloads so every worker reopens the live map. The
+one-click start path also sets
 `no-new-privileges`. The Kubernetes chart sets CubeEgress
 `seccompProfile: RuntimeDefault`. Docker and containerd RuntimeDefault
 allow `bpf()` when the container has `CAP_SYS_ADMIN`. CubeEgress waits
-up to 60 seconds for the host export pin
+up to 10 seconds for the host export pin
 `/sys/fs/bpf/cube-egress/ingress_sessions` (container path
 `/sys/fs/bpf/ingress_sessions`).
-If that pin is still missing, startup fails and CubeEgress does not
-serve L7 traffic. After Cubelet recover re-attaches the TAP program,
+If that pin is still missing, named L7 rules keep serving, L3 fallback
+stays closed, and `/admin/v1/health` reports `fallback_ready: false`.
+When the pin later appears, worker 0 reloads nginx so fallback can
+open. After Cubelet recover re-attaches the TAP program,
 it converges leftover `/56` and `/48` L7 rows to `/58` and bumps
-`policy_version` so established L7 sessions restamp `l3_fallback`:
+`policy_version` only when that rewrite happened, so established
+L7 sessions restamp `l3_fallback`:
 
 ```bash
 cd CubeEgress && make build         # rebuilds the image
