@@ -47,8 +47,8 @@ use super::writebehind;
 use crate::io_util::{
     fadvise_random, fallocate_keep_size, fdatasync_fd, fstat_fd, ftruncate_fd, lock_file_ex,
     lock_unpoison, openat_fd, pread_block, pread_blocks, pread_full, probe_range_extents,
-    punch_hole_best_effort, pwrite_full, pwrite_full_direct, pwrite_zero_blocks_direct,
-    read_header, read_unpoison, try_punch_hole, write_unpoison,
+    punch_hole_best_effort, pwrite_full, pwrite_full_counted, pwrite_full_direct_counted,
+    pwrite_zero_blocks_direct_counted, read_header, read_unpoison, try_punch_hole, write_unpoison,
 };
 
 const PAGE_LOCKS: usize = 1024;
@@ -60,6 +60,15 @@ const MAX_BATCH_PAGES: usize = 256;
 thread_local! {
     // Fail one metadata write at the exact offset, after writing a short prefix.
     static FAIL_MIRROR: std::cell::Cell<Option<(u64, usize)>> = const { std::cell::Cell::new(None) };
+    // Queue of `(offset, prefix, errno)` metadata failures for multi-fault tests.
+    static FAIL_MIRROR_QUEUE: std::cell::RefCell<std::collections::VecDeque<(u64, usize, i32)>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    // Fail one local data write starting at `offset`, after writing `prefix` bytes.
+    static FAIL_DATA_WRITE: std::cell::Cell<Option<(u64, usize)>> =
+        const { std::cell::Cell::new(None) };
+    // Fail one `try_punch_hole` starting at `offset`, after punching `prefix_len` bytes.
+    static FAIL_PUNCH_HOLE: std::cell::Cell<Option<(u64, u64)>> =
+        const { std::cell::Cell::new(None) };
 }
 /// Default sliding preallocation window (`fallocate(FALLOC_FL_KEEP_SIZE)`) for
 /// newly allocated sequential blocks in local writable images. `0` disables
@@ -641,36 +650,91 @@ struct LocalDataIo {
 
 impl LocalDataIo {
     #[inline]
-    fn write(&self, fd: RawFd, data_begin: u64, blk: u32, buf: &[u8]) -> io::Result<()> {
+    fn write_counted(
+        &self,
+        fd: RawFd,
+        data_begin: u64,
+        blk: u32,
+        buf: &[u8],
+    ) -> std::result::Result<(), (usize, io::Error)> {
         debug_assert!(blk >= 1);
         debug_assert!(buf.len().is_multiple_of(self.block_size as usize));
         let _local = crate::perf::enter_stage(crate::perf::Stage::Local);
         let off = data_begin + u64::from(blk - 1) * u64::from(self.block_size);
-        if self.policy == LocalCachePolicy::WriteAround {
-            return pwrite_full_direct(fd, buf, off);
+        #[cfg(test)]
+        if let Some((_, prefix)) = FAIL_DATA_WRITE.get().filter(|&(at, _)| at == off) {
+            FAIL_DATA_WRITE.set(None);
+            let prefix = prefix.min(buf.len());
+            if prefix > 0 {
+                if self.policy == LocalCachePolicy::WriteAround {
+                    crate::io_util::pwrite_full_direct(fd, &buf[..prefix], off).unwrap();
+                } else {
+                    pwrite_full(fd, &buf[..prefix], off).unwrap();
+                    self.writebehind.record(data_begin, off, prefix as u64);
+                }
+            }
+            return Err((prefix, io::Error::from_raw_os_error(libc::ENOSPC)));
         }
-        pwrite_full(fd, buf, off)?;
-        self.writebehind.record(data_begin, off, buf.len() as u64);
-        Ok(())
+        if self.policy == LocalCachePolicy::WriteAround {
+            return pwrite_full_direct_counted(fd, buf, off);
+        }
+        match pwrite_full_counted(fd, buf, off) {
+            Ok(()) => {
+                self.writebehind.record(data_begin, off, buf.len() as u64);
+                Ok(())
+            }
+            Err((written, err)) => {
+                if written > 0 {
+                    self.writebehind.record(data_begin, off, written as u64);
+                }
+                Err((written, err))
+            }
+        }
     }
 
-    fn zero(
+    #[inline]
+    fn write(&self, fd: RawFd, data_begin: u64, blk: u32, buf: &[u8]) -> io::Result<()> {
+        self.write_counted(fd, data_begin, blk, buf)
+            .map_err(|(_, err)| err)
+    }
+
+    fn zero_counted(
         &self,
         fd: RawFd,
         data_begin: u64,
         blk: u32,
         count: u32,
         zeros: &mut Vec<u8>,
-    ) -> io::Result<()> {
+    ) -> std::result::Result<(), (usize, io::Error)> {
         if self.policy == LocalCachePolicy::WriteAround {
             let _local = crate::perf::enter_stage(crate::perf::Stage::Local);
-            return pwrite_zero_blocks_direct(fd, data_begin, blk, count, self.block_size);
+            return pwrite_zero_blocks_direct_counted(fd, data_begin, blk, count, self.block_size);
         }
         let bytes = count as usize * self.block_size as usize;
         if zeros.len() < bytes {
             zeros.resize(bytes, 0);
         }
-        self.write(fd, data_begin, blk, &zeros[..bytes])
+        self.write_counted(fd, data_begin, blk, &zeros[..bytes])
+    }
+}
+
+enum DataWriteError {
+    PreWrite {
+        completed: usize,
+        err: Error,
+    },
+    Io {
+        completed: usize,
+        uncertain: Option<usize>,
+        err: Error,
+    },
+}
+
+impl DataWriteError {
+    fn into_error(self) -> Error {
+        match self {
+            Self::PreWrite { err, .. } | Self::Io { err, .. } => err,
+        }
     }
 }
 
@@ -762,6 +826,10 @@ pub struct Image {
     pub crc_pages: usize,
     pub any_crc_dirty: bool,
     pub verify_fenced: AtomicBool,
+    /// Set on unrecoverable in-place metadata repair failures (e.g. a torn map
+    /// entry or overwrite CRC that could not be restored). Unlike `verify_fenced`
+    /// from `VerifyPolicy::Fence`, this also blocks reads and extent queries.
+    pub meta_fenced: AtomicBool,
 
     pub data_dirty: bool,
     pub full: bool,
@@ -1484,12 +1552,13 @@ impl Image {
             next += 1;
         }
         if next > self.alloc_loaded as usize {
-            self.alloc_loaded = next as u32;
-            self.alloc_meta_dirty = true;
+            let next_loaded = next as u32;
             self.mirror_u32(
                 self.local_header_begin + CUBESTOR_LOCAL_OFF_ALLOC_LOADED as u64,
-                self.alloc_loaded,
+                next_loaded,
             )?;
+            self.alloc_loaded = next_loaded;
+            self.alloc_meta_dirty = true;
         }
         Ok(())
     }
@@ -1661,10 +1730,24 @@ impl Image {
             return Ok(());
         }
         #[cfg(test)]
-        if let Some((_, prefix)) = FAIL_MIRROR.get().filter(|&(at, _)| at == off) {
-            FAIL_MIRROR.set(None);
-            pwrite_full(self.local_fd.as_raw_fd(), &src[..prefix], off).unwrap();
-            return Err(Error::new(libc::ENOSPC, "injected metadata failure"));
+        {
+            if let Some((_, prefix)) = FAIL_MIRROR.get().filter(|&(at, _)| at == off) {
+                FAIL_MIRROR.set(None);
+                pwrite_full(self.local_fd.as_raw_fd(), &src[..prefix], off).unwrap();
+                return Err(Error::new(libc::ENOSPC, "injected metadata failure"));
+            }
+            let queued = FAIL_MIRROR_QUEUE.with(|q| {
+                let mut q = q.borrow_mut();
+                let pos = q.iter().position(|&(at, _, _)| at == off)?;
+                q.remove(pos)
+            });
+            if let Some((_, prefix, errno)) = queued {
+                let prefix = prefix.min(src.len());
+                if prefix > 0 {
+                    pwrite_full(self.local_fd.as_raw_fd(), &src[..prefix], off).unwrap();
+                }
+                return Err(Error::new(errno, "injected metadata failure"));
+            }
         }
         pwrite_full(self.local_fd.as_raw_fd(), src, off)
             .map_err(|e| Error::from_io(&format!("write metadata {}", self.name), e))
@@ -1680,27 +1763,38 @@ impl Image {
 
     /// Header timestamps have second resolution. Only skip a write when the
     /// mapped header already contains this value, so a failed stamp is retried.
-    fn stamp_local_time_at(&mut self, field: usize, now: u64) {
-        let off = self.local_header_begin as usize + field;
-        if now == 0 || self.meta.as_ref().and_then(|m| m.load_u64(off)) == Some(now) {
-            return;
+    /// Returns `true` when the header holds `now` (already or after mirroring).
+    fn stamp_local_time_at(&mut self, field: usize, now: u64) -> bool {
+        if now == 0 {
+            return false;
         }
-        let _ = self.mirror_u64(off as u64, now);
+        let off = self.local_header_begin as usize + field;
+        if self.meta.as_ref().and_then(|m| m.load_u64(off)) == Some(now) {
+            return true;
+        }
+        self.mirror_u64(off as u64, now).is_ok()
     }
 
     fn stamp_device_write(&mut self) {
+        let mut reclaim_cleared = true;
         if self.reclaimable {
             self.reclaimable = false;
-            self.flags_dirty = true;
-            let _ = self.mirror_local_flags();
+            if self.mirror_local_flags().is_ok() {
+                self.flags_dirty = true;
+            } else {
+                self.reclaimable = true;
+                reclaim_cleared = false;
+            }
         }
         let now = unix_time();
         if now == 0 {
             return;
         }
-        self.stamp_local_time_at(CUBESTOR_LOCAL_OFF_DEV_WRITE_TIME, now);
-        self.stamp_local_time_at(CUBESTOR_LOCAL_OFF_META_WRITE_TIME, now);
-        self.stamped_dev_write_sec.store(now, Ordering::Release);
+        let dev_ok = self.stamp_local_time_at(CUBESTOR_LOCAL_OFF_DEV_WRITE_TIME, now);
+        let meta_ok = self.stamp_local_time_at(CUBESTOR_LOCAL_OFF_META_WRITE_TIME, now);
+        if reclaim_cleared && dev_ok && meta_ok {
+            self.stamped_dev_write_sec.store(now, Ordering::Release);
+        }
     }
 
     fn stamp_copyup(&mut self) {
@@ -1708,8 +1802,8 @@ impl Image {
         if now == 0 {
             return;
         }
-        self.stamp_local_time_at(CUBESTOR_LOCAL_OFF_COPYUP_TIME, now);
-        self.stamp_local_time_at(CUBESTOR_LOCAL_OFF_META_WRITE_TIME, now);
+        let _ = self.stamp_local_time_at(CUBESTOR_LOCAL_OFF_COPYUP_TIME, now);
+        let _ = self.stamp_local_time_at(CUBESTOR_LOCAL_OFF_META_WRITE_TIME, now);
     }
 
     fn delta_set_run(&mut self, chunk: usize, start_local: u32, count: usize) -> Result<()> {
@@ -1776,7 +1870,24 @@ impl Image {
         Ok(())
     }
 
+    #[inline]
+    fn is_fenced(&self) -> bool {
+        self.meta_fenced.load(Ordering::Acquire) || self.verify_fenced.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn check_reads_allowed(&self) -> Result<()> {
+        if self.meta_fenced.load(Ordering::Acquire) {
+            return Err(Error::eio(format!(
+                "{}: volume is metadata-fenced",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+
     fn fence_metadata_error(&self, page: u64, err: Error) {
+        self.meta_fenced.store(true, Ordering::Release);
         self.verify_fenced.store(true, Ordering::Release);
         observe::error(format_args!(
             "{}: cannot recover metadata on page {page}: {err}; volume fenced",
@@ -1798,6 +1909,45 @@ impl Image {
             return Err(err);
         }
         Ok(())
+    }
+
+    // An in-place overwrite or hole punch failed while touching an already-mapped
+    // block whose contents may now be partially modified. Re-read the block and
+    // reconcile its stored CRC so later verified reads do not see a stale CRC.
+    fn reconcile_overwrite_crc(&mut self, page: u64, blk: u32) {
+        if !self.data_verify {
+            return;
+        }
+        let data_begin = match self.data_begin_for_page(page) {
+            Ok(off) => off,
+            Err(err) => {
+                self.fence_metadata_error(page, err);
+                return;
+            }
+        };
+        let mut scratch = vec![0u8; self.block_size as usize];
+        if let Err(err) = pread_block(
+            self.local_fd.as_raw_fd(),
+            data_begin,
+            blk,
+            self.block_size,
+            &mut scratch,
+        ) {
+            self.fence_metadata_error(
+                page,
+                Error::from_io(&format!("re-read overwritten block {}", self.name), err),
+            );
+            return;
+        }
+        let actual = crc32c(&scratch);
+        if self.crc_expected(page).ok() == Some(actual) {
+            return;
+        }
+        if self.crc_set_value(page, actual).is_err() {
+            if let Err(retry) = self.crc_set_value(page, actual) {
+                self.fence_metadata_error(page, retry);
+            }
+        }
     }
 
     // Only ABSENT/ZERO entries come here, under the page stripes and image
@@ -1917,12 +2067,15 @@ impl Image {
     /// Shared-to-local cache fills do not enter through this gate, and a file
     /// backend image has no shared layer to publish.
     fn device_writes_closed(&self) -> bool {
-        self.verify_fenced.load(Ordering::Acquire)
+        self.is_fenced()
             || self.readonly
             || (self.has_shared() && self.live_sync_state() != CUBESTOR_SYNC_UNSYNCED)
     }
 
     fn device_write_error(&self) -> Error {
+        if self.meta_fenced.load(Ordering::Acquire) {
+            return Error::eio(format!("{}: volume is metadata-fenced", self.name));
+        }
         if self.verify_fenced.load(Ordering::Acquire) {
             return Error::eio(format!("{}: volume is verify-fenced", self.name));
         }
@@ -2499,9 +2652,13 @@ impl Image {
 impl ExportSession {
     /// Reads an integral number of aligned pages starting at `start_page`, coalescing
     /// contiguous physical blocks per backing store into single `pread` syscalls.
+    #[allow(clippy::too_many_arguments)]
     fn read_aligned_pages<'a>(
         &'a self,
         mut img: RwLockReadGuard<'a, Image>,
+        page_guards: &mut PageGuards<RwLockReadGuard<'a, ()>>,
+        lock_offset: u64,
+        lock_len: usize,
         start_page: u64,
         buf: &mut [u8],
         policy: VerifyPolicy,
@@ -2586,14 +2743,17 @@ impl ExportSession {
                         .shared
                         .as_ref()
                         .expect("PageReadSource::Shared requires a shared volume");
-                    // Pin the read-only baseline while throttling and reading without the lock.
+                    // Pin the read-only baseline while throttling and reading without the locks.
                     let volume = Arc::clone(volume);
                     drop(img);
+                    *page_guards = PageGuards::None;
                     self.img.storage.shared.read.charge_request(1, bytes)?;
                     volume_read(volume.as_ref(), off, dst).map_err(|e| {
                         Error::from_io(&format!("pread shared {}", self.img.name), e)
                     })?;
+                    *page_guards = self.lock_read_pages(lock_offset, lock_len, policy);
                     img = read_unpoison(&self.img.inner);
+                    img.check_reads_allowed()?;
                     // A concurrent local write may have changed the next run's mapping.
                     pending = None;
                     if let Some(pages) = shared_pages.as_deref_mut() {
@@ -2636,6 +2796,7 @@ impl Image {
         follow_enabled: bool,
         policy: VerifyPolicy,
     ) -> Result<()> {
+        self.check_reads_allowed()?;
         let ent = self.local_map_get(page)?;
         if ent == CUBESTOR_ZERO {
             buf[..self.block_size as usize].fill(0);
@@ -2689,11 +2850,7 @@ impl Image {
 
     /// `true` when this read may copy a shared page into the local file.
     fn shared_cache_active(&self) -> bool {
-        self.writable
-            && !self.verify_fenced.load(Ordering::Acquire)
-            && self.cache_shared
-            && !self.full
-            && self.has_shared()
+        self.writable && !self.is_fenced() && self.cache_shared && !self.full && self.has_shared()
     }
 
     #[inline]
@@ -3401,6 +3558,7 @@ impl CubestorState {
             crc_pages: 0,
             any_crc_dirty: false,
             verify_fenced: AtomicBool::new(false),
+            meta_fenced: AtomicBool::new(false),
             data_dirty,
             full: (linfo.global_flags & CUBESTOR_G_F_FULL) != 0,
             follow: (linfo.local_flags & CUBESTOR_L_F_FOLLOW) != 0,
@@ -3577,6 +3735,7 @@ impl CubestorState {
             crc_pages: 0,
             any_crc_dirty: false,
             verify_fenced: AtomicBool::new(false),
+            meta_fenced: AtomicBool::new(false),
             data_dirty,
             full: (linfo.global_flags & CUBESTOR_G_F_FULL) != 0,
             follow: (linfo.local_flags & CUBESTOR_L_F_FOLLOW) != 0,
@@ -4159,13 +4318,20 @@ impl ExportSession {
         result
     }
 
-    fn lock_read_pages(&self, offset: u64, len: usize) -> PageGuards<RwLockReadGuard<'_, ()>> {
-        // A read-only session can share an image with an O_DIRECT writer.
-        // Only an image opened read-only is guaranteed never to gain one.
-        if self.img.data_io.policy != LocalCachePolicy::WriteAround
-            || !self.img.writable.load(Ordering::Relaxed)
-            || len == 0
-        {
+    fn lock_read_pages(
+        &self,
+        offset: u64,
+        len: usize,
+        verify_policy: VerifyPolicy,
+    ) -> PageGuards<RwLockReadGuard<'_, ()>> {
+        // A read-only session can share an image with a writer. Only an image
+        // opened read-only is guaranteed never to gain one. Under WriteAround
+        // we serialize buffered reads against O_DIRECT writes; when read CRC
+        // verification is active we also serialize against unlocked in-place
+        // overwrites whose CRC updates run after the physical write.
+        let need_locks = self.img.data_io.policy == LocalCachePolicy::WriteAround
+            || verify_policy != VerifyPolicy::Off;
+        if !need_locks || !self.img.writable.load(Ordering::Relaxed) || len == 0 {
             return PageGuards::None;
         }
         let bs = u64::from(self.img.data_io.block_size);
@@ -4182,8 +4348,8 @@ impl ExportSession {
             .is_some_and(|paused| paused.load(Ordering::Relaxed))
     }
 
-    // The shared read already succeeded. Only suppress local capacity errors
-    // before publishing a map entry and after releasing the batch's claims.
+    // The shared read already succeeded. Suppress local capacity errors after
+    // releasing unpublished claims unless metadata recovery fenced the volume.
     fn cache_fill_aborted(&self, err: Error) -> Result<()> {
         if !matches!(err.errno, libc::ENOSPC | libc::EDQUOT) {
             return Err(err);
@@ -4198,18 +4364,22 @@ impl ExportSession {
         let count_u32 = u32::try_from(buf.len()).map_err(|_| Error::einval("count overflow"))?;
         let follow_enabled = self.state.follow_enabled;
         let verify_policy = self.io_verify_policy();
+        let read_offset = offset;
+        let read_len = buf.len();
         let mut edge_pages: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut shared_pages: Vec<u64> = Vec::new();
         let mut aligned_at: Option<(usize, u64)> = None;
         let (blk, chunk_blocks, cache) = {
             let _meta = crate::perf::enter_stage(crate::perf::Stage::Meta);
-            // Under `writearound`, hold shared page-stripe read locks across
-            // buffered `pread` so a concurrent `O_DIRECT` write to the same
-            // page cannot race with page-cache population and leave stale data.
-            // Lock order is strictly `page_locks` -> `inner`, and the read
+            // Under `writearound` or active CRC verification, hold shared
+            // page-stripe read locks across local `pread` so a concurrent write
+            // cannot race with page-cache population or CRC updates. Lock order
+            // is strictly `page_locks` -> `inner`; unlocked shared reads drop
+            // both before I/O and reacquire in the same order, and the read
             // guards drop before `cache_shared_pages` acquires write stripes.
-            let _page_read_guards = self.lock_read_pages(offset, buf.len());
+            let mut page_read_guards = self.lock_read_pages(read_offset, read_len, verify_policy);
             let mut img = read_unpoison(&self.img.inner);
+            img.check_reads_allowed()?;
             img.check_range(offset, count_u32)?;
             let blk = img.block_size as usize;
             let chunk_blocks = img.chunk_blocks.max(1);
@@ -4248,6 +4418,9 @@ impl ExportSession {
                 aligned_at = Some((pos, start_page));
                 img = self.read_aligned_pages(
                     img,
+                    &mut page_read_guards,
+                    read_offset,
+                    read_len,
                     start_page,
                     &mut buf[pos..pos + full_bytes],
                     verify_policy,
@@ -4498,6 +4671,9 @@ impl ExportSession {
                 img.publish_pending(first_page, &entries[..count], &buf[slice_start..])
             {
                 img.release_unpublished(first_page, &claims[..count]);
+                if !img.is_fenced() {
+                    return self.cache_fill_aborted(err);
+                }
                 return Err(err);
             }
         }
@@ -4669,6 +4845,7 @@ impl ExportSession {
                 let now = unix_time();
                 let img = read_unpoison(&self.img.inner);
                 if !img.data_dirty
+                    || img.reclaimable
                     || now == 0
                     || img.stamped_dev_write_sec.load(Ordering::Acquire) != now
                 {
@@ -4677,7 +4854,7 @@ impl ExportSession {
                     img.data_dirty = true;
                     img.stamp_device_write();
                 }
-                return result.map_err(|(_, err)| err);
+                return result.map_err(|e| e.into_error());
             }
         }
 
@@ -4786,22 +4963,35 @@ impl ExportSession {
         };
         self.finish_prealloc_ranges(meta_fd, &prealloc_ranges, prealloc_epoch);
 
-        let (completed, mut result) =
+        let (completed, uncertain, mut result) =
             match self.write_physical_runs(data_fd, data_begin, blk, &blks[..count], buf) {
-                Ok(()) => (count, Ok(())),
-                Err((done, err)) => (done, Err(err)),
+                Ok(()) => (count, None, Ok(())),
+                Err(DataWriteError::PreWrite { completed, err }) => (completed, None, Err(err)),
+                Err(DataWriteError::Io {
+                    completed,
+                    uncertain,
+                    err,
+                }) => (completed, uncertain, Err(err)),
             };
         let mut img = write_unpoison(&self.img.inner);
-        img.data_dirty = true;
-        img.stamp_device_write();
+        if completed > 0 || uncertain.is_some() {
+            img.data_dirty = true;
+            img.stamp_device_write();
+        }
         // Even if a later run failed, completed overwrites are already visible.
-        // Finish all their CRCs before trying to expose any new mappings.
+        // Finish all their CRCs before trying to expose any new mappings, and
+        // reconcile any mapped block that may have been partially overwritten.
         if img.data_verify {
             for i in 0..completed {
                 if pending[i] == 0 {
                     let data = &buf[i * blk..(i + 1) * blk];
                     result =
                         result.and(img.finish_overwrite_crc(start_page + i as u64, Some(data)));
+                }
+            }
+            if let Some(u) = uncertain {
+                if u < count && pending[u] == 0 {
+                    img.reconcile_overwrite_crc(start_page + u as u64, blks[u]);
                 }
             }
         }
@@ -4819,7 +5009,7 @@ impl ExportSession {
         blk: usize,
         blks: &[u32],
         buf: &[u8],
-    ) -> std::result::Result<(), (usize, Error)> {
+    ) -> std::result::Result<(), DataWriteError> {
         let mut i = 0usize;
         while i < blks.len() {
             let start_blk = blks[i];
@@ -4834,16 +5024,22 @@ impl ExportSession {
                 .local
                 .write
                 .charge_request(1, sub_bytes as u64)
-                .map_err(|err| (i, err))?;
-            self.img
-                .data_io
-                .write(
-                    data_fd,
-                    data_begin,
-                    start_blk,
-                    &buf[sub_off..sub_off + sub_bytes],
-                )
-                .map_err(|e| (i, Error::from_io(&format!("pwrite {}", self.img.name), e)))?;
+                .map_err(|err| DataWriteError::PreWrite { completed: i, err })?;
+            if let Err((written, e)) = self.img.data_io.write_counted(
+                data_fd,
+                data_begin,
+                start_blk,
+                &buf[sub_off..sub_off + sub_bytes],
+            ) {
+                let full_blocks = (written / blk).min(sub_len);
+                let completed = i + full_blocks;
+                let uncertain = (completed < i + sub_len).then_some(completed);
+                return Err(DataWriteError::Io {
+                    completed,
+                    uncertain,
+                    err: Error::from_io(&format!("pwrite {}", self.img.name), e),
+                });
+            }
             i += sub_len;
         }
         Ok(())
@@ -5103,6 +5299,36 @@ impl ExportSession {
         Ok(())
     }
 
+    fn finish_failed_zero_overwrites(
+        &self,
+        completed: &[(u64, u32, bool)],
+        uncertain: &[(u64, u32, bool)],
+    ) {
+        let any_existing = completed
+            .iter()
+            .chain(uncertain.iter())
+            .any(|&(_, _, from_absent_shared)| !from_absent_shared);
+        if !any_existing {
+            return;
+        }
+        let mut img = write_unpoison(&self.img.inner);
+        img.data_dirty = true;
+        img.stamp_device_write();
+        if !img.data_verify {
+            return;
+        }
+        for &(page, _, from_absent_shared) in completed {
+            if !from_absent_shared {
+                let _ = img.finish_overwrite_crc(page, None);
+            }
+        }
+        for &(page, blk_no, from_absent_shared) in uncertain {
+            if !from_absent_shared {
+                img.reconcile_overwrite_crc(page, blk_no);
+            }
+        }
+    }
+
     fn write_zeroes_aligned_batch(
         &self,
         start_page: u64,
@@ -5187,7 +5413,7 @@ impl ExportSession {
                 .write
                 .charge_request(1, sub_bytes as u64)
             {
-                self.commit_zeroed_owned_blocks(&owned[..i])?;
+                self.finish_failed_zero_overwrites(&owned[..i], &[]);
                 return Err(err);
             }
             // Coalesce multi-block discards into a single hole punch. For an
@@ -5201,23 +5427,53 @@ impl ExportSession {
                 && sub_len == 1
                 && !owned[i].2
                 && probe_range_extents(meta_fd, off, u64::from(block_size)).is_private_allocated();
-            let punched = if punch && !zero_in_place_single {
-                try_punch_hole(meta_fd, off, sub_bytes as u64)
-            } else {
-                Ok(false)
-            };
-            let io_res = match punched {
-                Ok(true) => Ok(()),
-                Err(e) => Err(Error::from_io(&format!("discard {}", self.img.name), e)),
-                Ok(false) => self
-                    .img
-                    .data_io
-                    .zero(data_fd, data_begin, start_blk, sub_len as u32, &mut zeros)
-                    .map_err(|e| Error::from_io(&format!("pwrite zeroes {}", self.img.name), e)),
-            };
-            if let Err(err) = io_res {
-                self.commit_zeroed_owned_blocks(&owned[..i])?;
-                return Err(err);
+            let punched =
+                if punch && !zero_in_place_single {
+                    #[cfg(test)]
+                    let injected = FAIL_PUNCH_HOLE.get().filter(|&(at, _)| at == off).map(
+                        |(_, prefix_len)| {
+                            FAIL_PUNCH_HOLE.set(None);
+                            if prefix_len > 0 {
+                                let _ =
+                                    try_punch_hole(meta_fd, off, prefix_len.min(sub_bytes as u64));
+                            }
+                            Err(io::Error::from_raw_os_error(libc::EIO))
+                        },
+                    );
+                    #[cfg(not(test))]
+                    let injected: Option<io::Result<bool>> = None;
+                    injected.unwrap_or_else(|| try_punch_hole(meta_fd, off, sub_bytes as u64))
+                } else {
+                    Ok(false)
+                };
+            match punched {
+                Ok(true) => {}
+                Err(e) => {
+                    self.finish_failed_zero_overwrites(&owned[..i], &owned[i..i + sub_len]);
+                    return Err(Error::from_io(&format!("discard {}", self.img.name), e));
+                }
+                Ok(false) => {
+                    if let Err((written, e)) = self.img.data_io.zero_counted(
+                        data_fd,
+                        data_begin,
+                        start_blk,
+                        sub_len as u32,
+                        &mut zeros,
+                    ) {
+                        let full_blocks = (written / blk).min(sub_len);
+                        let completed = i + full_blocks;
+                        let uncertain = if completed < i + sub_len {
+                            &owned[completed..completed + 1]
+                        } else {
+                            &[][..]
+                        };
+                        self.finish_failed_zero_overwrites(&owned[..completed], uncertain);
+                        return Err(Error::from_io(
+                            &format!("pwrite zeroes {}", self.img.name),
+                            e,
+                        ));
+                    }
+                }
             }
             i += sub_len;
         }
@@ -5234,6 +5490,7 @@ impl ExportSession {
         out: &mut Vec<(u32, u32)>,
     ) -> Result<()> {
         let img = read_unpoison(&self.img.inner);
+        img.check_reads_allowed()?;
         img.check_range(offset, count)?;
         out.clear();
         let blk = img.block_size as u64;
@@ -5373,6 +5630,7 @@ impl Session for ExportSession {
         self.measured(observe::BackendOp::Extents, offset, len as u64, || {
             let _meta = crate::perf::enter_stage(crate::perf::Stage::Meta);
             let img = read_unpoison(&self.img.inner);
+            img.check_reads_allowed()?;
             img.check_range(offset, len)?;
             out.clear();
             let blk = img.block_size as u64;
@@ -6774,7 +7032,10 @@ mod tests {
         state.set_local_cache_policy(LocalCachePolicy::WriteAround);
         {
             let ro = state.open_session("vol", true).unwrap();
-            assert!(matches!(ro.lock_read_pages(0, 8192), PageGuards::None));
+            assert!(matches!(
+                ro.lock_read_pages(0, 8192, VerifyPolicy::Off),
+                PageGuards::None
+            ));
             assert!(matches!(state.open_session("vol", false), Err(e) if e.errno == libc::EROFS));
         }
         if !supports_direct_write(&dir.path().join("vol")) {
@@ -6783,11 +7044,60 @@ mod tests {
         let rw = state.open_session("vol", false).unwrap();
         let ro = state.open_session("vol", true).unwrap();
         assert!(!ro.writable && Arc::ptr_eq(&ro.img, &rw.img));
-        assert!(matches!(ro.lock_read_pages(0, 0), PageGuards::None));
-        let _guards = ro.lock_read_pages(4095, 2);
+        assert!(matches!(
+            ro.lock_read_pages(0, 0, VerifyPolicy::Off),
+            PageGuards::None
+        ));
+        let _guards = ro.lock_read_pages(4095, 2, VerifyPolicy::Off);
         assert!(rw.img.page_locks[0].try_write().is_err());
         assert!(rw.img.page_locks[1].try_write().is_err());
         assert!(rw.img.page_locks[2].try_write().is_ok());
+    }
+
+    #[test]
+    fn verified_buffered_reads_serialize_with_concurrent_overwrites() {
+        let dir = TempDir::new("verify-read-locks");
+        crate::backend::local::create_with_verify(dir.path(), "vol", 65536, 0, 4096, true).unwrap();
+        let dirfd = fs::File::open(dir.path()).unwrap().into();
+        let state = Arc::new(
+            CubestorState::open_local(dir.path().to_string_lossy().into_owned(), dirfd, false)
+                .unwrap(),
+        );
+        state.set_local_cache_policy(LocalCachePolicy::WriteBack);
+        state.set_verify_policy(VerifyPolicy::Error);
+        let rw = state.open_session("vol", false).unwrap();
+        let ro = state.open_session("vol", true).unwrap();
+        assert!(matches!(
+            ro.lock_read_pages(0, 4096, VerifyPolicy::Off),
+            PageGuards::None
+        ));
+        {
+            let _guards = ro.lock_read_pages(0, 4096, VerifyPolicy::Error);
+            assert!(rw.img.page_locks[0].try_write().is_err());
+            assert!(rw.img.page_locks[1].try_write().is_ok());
+        }
+        rw.pwrite(&[0x11; 4096], 0).unwrap();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                for i in 0..400u32 {
+                    let byte = (i as u8).wrapping_add(1);
+                    rw.pwrite(&[byte; 4096], 0).unwrap();
+                }
+                stop.store(true, Ordering::Release);
+            });
+            let reader = scope.spawn(|| {
+                let mut buf = [0u8; 4096];
+                let mut reads = 0usize;
+                while !stop.load(Ordering::Acquire) || reads < 100 {
+                    ro.pread(&mut buf, 0).unwrap();
+                    assert!(buf.iter().all(|&b| b == buf[0]));
+                    reads += 1;
+                }
+            });
+            writer.join().unwrap();
+            reader.join().unwrap();
+        });
     }
 
     #[test]
@@ -8068,6 +8378,161 @@ mod tests {
         assert_eq!(map_word(&dir.path().join("vol"), 1), CUBESTOR_ABSENT);
     }
 
+    #[test]
+    fn partial_coalesced_overwrite_and_zero_reconcile_crcs() {
+        let dir = TempDir::new("partial-run-crc");
+        crate::backend::local::create_with_verify(dir.path(), "vol", 65536, 0, 4096, true).unwrap();
+        {
+            let s = open_verified_session(&dir);
+            s.pwrite(&[0x11; 3 * 4096], 0).unwrap();
+            let data_begin = read_unpoison(&s.img.inner)
+                .data_begin_for_page(0u64)
+                .unwrap();
+            // Fail mid-run after writing 1 full block + 512 bytes of block 2.
+            FAIL_DATA_WRITE.set(Some((data_begin, 4096 + 512)));
+            assert_eq!(
+                s.pwrite(&[0x22; 3 * 4096], 0).unwrap_err().errno,
+                libc::ENOSPC
+            );
+            let mut buf = [0u8; 3 * 4096];
+            s.pread(&mut buf, 0).unwrap();
+            assert_eq!(&buf[..4096], &[0x22; 4096]);
+            assert_eq!(&buf[4096..4096 + 512], &[0x22; 512]);
+            assert_eq!(&buf[4096 + 512..8192], &[0x11; 4096 - 512]);
+            assert_eq!(&buf[8192..], &[0x11; 4096]);
+
+            // Fail mid-run during coalesced zero-fill (NO_HOLE -> pwrite zeroes).
+            FAIL_DATA_WRITE.set(Some((data_begin, 4096 + 1024)));
+            assert_eq!(
+                s.write_zeroes(2 * 4096, 0, false, true).unwrap_err().errno,
+                libc::ENOSPC
+            );
+            s.pread(&mut buf, 0).unwrap();
+            assert_eq!(&buf[..4096], &[0u8; 4096]);
+            assert_eq!(&buf[4096..4096 + 1024], &[0u8; 1024]);
+            assert_eq!(&buf[4096 + 1024..8192], &[0x11; 4096 - 1024]);
+
+            // Fail mid-run during coalesced hole punch after punching block 1.
+            s.pwrite(&[0x33; 2 * 4096], 0).unwrap();
+            FAIL_PUNCH_HOLE.set(Some((data_begin, 4096)));
+            assert_eq!(
+                s.write_zeroes(2 * 4096, 0, false, false).unwrap_err().errno,
+                libc::EIO
+            );
+            s.flush().unwrap();
+        }
+        // Reopen and verify all pages pass strict CRC verification.
+        let s = open_verified_session(&dir);
+        let mut buf = [0xff; 3 * 4096];
+        s.pread(&mut buf, 0).unwrap();
+        assert_eq!(&buf[..4096], &[0u8; 4096]);
+        assert_eq!(&buf[4096..8192], &[0x33; 4096]);
+        assert_eq!(&buf[8192..], &[0x11; 4096]);
+    }
+
+    #[test]
+    fn unrecoverable_map_repair_failure_fences_reads_and_extents() {
+        let dir = TempDir::new("meta-fence-reads");
+        let s = flush_test_session(&dir);
+        let map_off = chunk_map_begin(read_unpoison(&s.img.inner).chunk_meta_at(0));
+        // 1-byte short write of CUBESTOR_ZERO tears ABSENT (0) into block 255,
+        // followed by a failed repair write at the same offset.
+        FAIL_MIRROR_QUEUE.with(|q| {
+            let mut q = q.borrow_mut();
+            q.push_back((map_off, 1, libc::ENOSPC));
+            q.push_back((map_off, 0, libc::ENOSPC));
+        });
+        assert_eq!(
+            s.write_zeroes(4096, 0, false, false).unwrap_err().errno,
+            libc::ENOSPC
+        );
+        assert!(read_unpoison(&s.img.inner)
+            .meta_fenced
+            .load(Ordering::Acquire));
+        let mut buf = [0u8; 4096];
+        assert_eq!(s.pread(&mut buf, 0).unwrap_err().errno, libc::EIO);
+        let mut exts = Vec::new();
+        assert_eq!(
+            s.collect_extents(4096, 0, false, &mut exts)
+                .unwrap_err()
+                .errno,
+            libc::EIO
+        );
+        assert_eq!(s.pwrite(&[1; 4096], 0).unwrap_err().errno, libc::EIO);
+    }
+
+    #[test]
+    fn failed_alloc_loaded_mirror_does_not_advance_in_memory_state() {
+        let dir = TempDir::new("alloc-loaded-rollback");
+        let s = flush_test_session(&dir);
+        let loaded_off =
+            read_unpoison(&s.img.inner).local_header_begin + CUBESTOR_LOCAL_OFF_ALLOC_LOADED as u64;
+        assert_eq!(read_unpoison(&s.img.inner).alloc_loaded, 0);
+        FAIL_MIRROR.set(Some((loaded_off, 0)));
+        assert_eq!(s.pwrite(&[0x55; 4096], 0).unwrap_err().errno, libc::ENOSPC);
+        {
+            let img = read_unpoison(&s.img.inner);
+            assert_eq!(img.alloc_loaded, 0);
+            assert_eq!(img.read_local_meta_u32(loaded_off).unwrap(), 0);
+        }
+        // Subsequent write retries mirroring alloc_loaded and persists it.
+        s.pwrite(&[0x55; 4096], 0).unwrap();
+        let img = read_unpoison(&s.img.inner);
+        assert_eq!(img.alloc_loaded, 1);
+        assert_eq!(img.read_local_meta_u32(loaded_off).unwrap(), 1);
+    }
+
+    #[test]
+    fn failed_stamp_device_write_retries_reclaimable_and_timestamp() {
+        let dir = TempDir::new("stamp-retry");
+        let s = flush_test_session(&dir);
+        s.pwrite(&[0x11; 4096], 0).unwrap();
+        let (flags_off, dev_time_off) = {
+            let mut img = write_unpoison(&s.img.inner);
+            let flags_off = img.local_header_begin + CUBESTOR_LOCAL_OFF_FLAGS as u64;
+            let dev_time_off = img.local_header_begin + CUBESTOR_LOCAL_OFF_DEV_WRITE_TIME as u64;
+            img.reclaimable = true;
+            img.mirror_local_flags().unwrap();
+            img.stamped_dev_write_sec.store(0, Ordering::Release);
+            img.mirror_u64(dev_time_off, 0).unwrap();
+            (flags_off, dev_time_off)
+        };
+
+        // Failing the flags mirror must keep `reclaimable` set and skip caching the stamp.
+        FAIL_MIRROR.set(Some((flags_off, 0)));
+        s.pwrite(&[0x22; 4096], 0).unwrap();
+        {
+            let mut img = write_unpoison(&s.img.inner);
+            assert!(img.reclaimable);
+            assert_eq!(img.stamped_dev_write_sec.load(Ordering::Acquire), 0);
+            // Reset DEV_WRITE_TIME to 0 before testing a DEV_WRITE_TIME failure in the same second.
+            img.mirror_u64(dev_time_off, 0).unwrap();
+        }
+
+        // Failing DEV_WRITE_TIME clears RECLAIMABLE but must not cache stamped_dev_write_sec.
+        FAIL_MIRROR.set(Some((dev_time_off, 0)));
+        s.pwrite(&[0x33; 4096], 0).unwrap();
+        {
+            let img = read_unpoison(&s.img.inner);
+            assert!(!img.reclaimable);
+            assert_eq!(img.stamped_dev_write_sec.load(Ordering::Acquire), 0);
+            assert_eq!(
+                img.meta.as_ref().unwrap().load_u64(dev_time_off as usize),
+                Some(0)
+            );
+        }
+
+        // Next write within the same second takes the fast path and retries DEV_WRITE_TIME.
+        s.pwrite(&[0x44; 4096], 0).unwrap();
+        let img = read_unpoison(&s.img.inner);
+        let stamped = img.stamped_dev_write_sec.load(Ordering::Acquire);
+        assert_ne!(stamped, 0);
+        assert_eq!(
+            img.meta.as_ref().unwrap().load_u64(dev_time_off as usize),
+            Some(stamped)
+        );
+    }
+
     mod cold_read {
         use super::*;
         use crate::backend::overlay::OverlayBackend;
@@ -8242,6 +8707,8 @@ mod tests {
         fn failed_copyup_crc_and_cached_promotion_leave_baseline_readable() {
             let tmp = TempDir::new("copyup-commit");
             let s = session(&tmp, true);
+            let paused = Arc::new(AtomicBool::new(false));
+            s.state.cache_fill_paused.set(Arc::clone(&paused)).unwrap();
             let (crc, map) = {
                 let mut img = write_unpoison(&s.img.inner);
                 img.block_remap = true;
@@ -8251,15 +8718,21 @@ mod tests {
                     chunk_map_begin(meta),
                 )
             };
+            // Sparse metadata ENOSPC during optional copy-up must not fail the
+            // already-successful shared read; it releases claims and pauses fills.
             FAIL_MIRROR.set(Some((crc + 4, 0)));
             let mut buf = [0; 2 * BS];
-            assert_eq!(s.pread(&mut buf, 0).unwrap_err().errno, libc::ENOSPC);
+            s.pread(&mut buf, 0).unwrap();
+            assert_eq!(buf, [0x11; 2 * BS]);
+            assert!(paused.load(Ordering::Relaxed));
             {
                 let img = read_unpoison(&s.img.inner);
+                assert!(!img.is_fenced());
                 assert_eq!(img.alloc[0], 0);
                 assert_eq!(img.local_map_get(0u64).unwrap(), CUBESTOR_ABSENT);
                 assert_eq!(img.local_map_get(1u64).unwrap(), CUBESTOR_ABSENT);
             }
+            paused.store(false, Ordering::Relaxed);
             s.pread(&mut buf, 0).unwrap();
             FAIL_MIRROR.set(Some((map, 0)));
             assert_eq!(s.pwrite(&[42; 512], 0).unwrap_err().errno, libc::ENOSPC);
