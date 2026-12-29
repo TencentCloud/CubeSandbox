@@ -48,8 +48,9 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
-	"path/filepath"
+	"path"
 )
 
 // Result describes the outcome of a bake. Callers persist these onto
@@ -170,6 +171,12 @@ func Bake(rootfsDir string, caPEM []byte) (Result, error) {
 		return Result{}, fmt.Errorf("cube_egress_ca: rootfsDir %q is not a directory", rootfsDir)
 	}
 
+	fsys, err := openBakeFS(rootfsDir)
+	if err != nil {
+		return Result{}, err
+	}
+	defer fsys.Close()
+
 	caBlock, fingerprint, err := parseCA(caPEM)
 	if err != nil {
 		return Result{}, err
@@ -178,8 +185,7 @@ func Bake(rootfsDir string, caPEM []byte) (Result, error) {
 
 	res := Result{Fingerprint: fingerprint}
 	for _, rel := range bundleFiles {
-		full := filepath.Join(rootfsDir, rel)
-		written, reason, err := appendBundle(full, canonical, caBlock.Bytes)
+		written, reason, err := appendBundle(fsys, rel, canonical, caBlock.Bytes)
 		if err != nil {
 			return res, fmt.Errorf("cube_egress_ca: append %s: %w", rel, err)
 		}
@@ -196,8 +202,7 @@ func Bake(rootfsDir string, caPEM []byte) (Result, error) {
 	}
 
 	for _, rel := range anchorDirs {
-		full := filepath.Join(rootfsDir, rel)
-		written, reason, err := dropAnchor(full, canonical)
+		written, reason, err := dropAnchor(fsys, rel, canonical)
 		if err != nil {
 			return res, fmt.Errorf("cube_egress_ca: drop anchor in %s: %w", rel, err)
 		}
@@ -213,8 +218,7 @@ func Bake(rootfsDir string, caPEM []byte) (Result, error) {
 	// A rootfs with only anchors still needs a PEM bundle for runtimes.
 	// Seed only when no usable bundle was found; never replace existing roots.
 	if res.BundlePath == "" {
-		full := filepath.Join(rootfsDir, seedBundlePath)
-		written, reason, err := seedBundle(full, canonical)
+		written, reason, err := seedBundle(fsys, seedBundlePath, canonical)
 		if err != nil {
 			return res, fmt.Errorf("cube_egress_ca: seed %s: %w", seedBundlePath, err)
 		}
@@ -281,10 +285,17 @@ func parseCA(caPEM []byte) (*pem.Block, string, error) {
 //	written=false, reason="present"   CA already in this bundle (idempotent)
 //	written=false, reason!=""         a recoverable skip with explanation
 //	written=false, err!=nil           write attempt failed mid-flight
-func appendBundle(full string, canonical, derNeedle []byte) (bool, string, error) {
-	existing, err := os.ReadFile(full) // #nosec G304 — paths come from a closed list
+func appendBundle(fsys *bakeFS, rel string, canonical, derNeedle []byte) (bool, string, error) {
+	resolved, missing, err := fsys.resolve(rel)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		return false, "", err
+	}
+	if missing {
+		return false, "missing", nil
+	}
+	existing, err := fsys.readFile(resolved)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
 			return false, "missing", nil
 		}
 		return false, "", err
@@ -296,7 +307,6 @@ func appendBundle(full string, canonical, derNeedle []byte) (bool, string, error
 	// buildRootfsArtifact may abort partway and leave us holding the
 	// rootfs directory; a half-appended bundle would silently corrupt
 	// downstream TLS in subtle ways.
-	tmp := full + ".cube-egress-tmp"
 	separator := []byte{}
 	if len(existing) > 0 && existing[len(existing)-1] != '\n' {
 		separator = []byte{'\n'}
@@ -305,11 +315,7 @@ func appendBundle(full string, canonical, derNeedle []byte) (bool, string, error
 	merged = append(merged, existing...)
 	merged = append(merged, separator...)
 	merged = append(merged, canonical...)
-	if err := os.WriteFile(tmp, merged, 0o644); err != nil {
-		return false, "", err
-	}
-	if err := os.Rename(tmp, full); err != nil {
-		_ = os.Remove(tmp)
+	if err := fsys.writeAtomic(resolved, merged, 0o644); err != nil {
 		return false, "", err
 	}
 	return true, "", nil
@@ -322,10 +328,17 @@ func appendBundle(full string, canonical, derNeedle []byte) (bool, string, error
 // Idempotent: if the file already exists with identical content, we
 // don't bump its mtime (the result is the same as a re-write but it's
 // nicer for diff/debug to leave it alone).
-func dropAnchor(dir string, canonical []byte) (bool, string, error) {
-	info, err := os.Stat(dir)
+func dropAnchor(fsys *bakeFS, dir string, canonical []byte) (bool, string, error) {
+	resolvedDir, missing, err := fsys.resolve(dir)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		return false, "", err
+	}
+	if missing {
+		return false, "dir missing", nil
+	}
+	info, err := fsys.stat(resolvedDir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
 			return false, "dir missing", nil
 		}
 		return false, "", err
@@ -333,20 +346,21 @@ func dropAnchor(dir string, canonical []byte) (bool, string, error) {
 	if !info.IsDir() {
 		return false, "not a directory", nil
 	}
-	full := filepath.Join(dir, AnchorFileName)
-	existing, err := os.ReadFile(full) // #nosec G304 — fixed basename
-	if err == nil && bytes.Equal(existing, canonical) {
-		return false, "present", nil
-	}
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	anchorRel := path.Join(dir, AnchorFileName)
+	resolved, missing, err := fsys.resolve(anchorRel)
+	if err != nil {
 		return false, "", err
 	}
-	tmp := full + ".cube-egress-tmp"
-	if err := os.WriteFile(tmp, canonical, 0o644); err != nil {
-		return false, "", err
+	if !missing {
+		existing, readErr := fsys.readFile(resolved)
+		if readErr == nil && bytes.Equal(existing, canonical) {
+			return false, "present", nil
+		}
+		if readErr != nil && !errors.Is(readErr, fs.ErrNotExist) {
+			return false, "", readErr
+		}
 	}
-	if err := os.Rename(tmp, full); err != nil {
-		_ = os.Remove(tmp)
+	if err := fsys.writeAtomic(resolved, canonical, 0o644); err != nil {
 		return false, "", err
 	}
 	return true, "", nil
@@ -365,23 +379,22 @@ func dropAnchor(dir string, canonical []byte) (bool, string, error) {
 //	written=true,  reason=""        bundle was created
 //	written=false, reason="present" identical bundle already exists
 //	written=false, err!=nil         mkdir / write attempt failed
-func seedBundle(full string, canonical []byte) (bool, string, error) {
-	if existing, err := os.ReadFile(full); err == nil { // #nosec G304 — fixed path from a closed list
-		if bytes.Equal(existing, canonical) {
-			return false, "present", nil
+func seedBundle(fsys *bakeFS, rel string, canonical []byte) (bool, string, error) {
+	resolved, missing, err := fsys.resolve(rel)
+	if err != nil {
+		return false, "", err
+	}
+	if !missing {
+		existing, readErr := fsys.readFile(resolved)
+		if readErr == nil {
+			if bytes.Equal(existing, canonical) {
+				return false, "present", nil
+			}
+		} else if !errors.Is(readErr, fs.ErrNotExist) {
+			return false, "", readErr
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return false, "", err
 	}
-	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-		return false, "", err
-	}
-	tmp := full + ".cube-egress-tmp"
-	if err := os.WriteFile(tmp, canonical, 0o644); err != nil {
-		return false, "", err
-	}
-	if err := os.Rename(tmp, full); err != nil {
-		_ = os.Remove(tmp)
+	if err := fsys.writeAtomic(resolved, canonical, 0o644); err != nil {
 		return false, "", err
 	}
 	return true, "", nil

@@ -88,6 +88,15 @@ func TestInjectEnvdPayloadIntoRootfsCopiesUploadedBinary(t *testing.T) {
 	st, err := os.Stat(dst)
 	assert.NoError(t, err)
 	assert.Equal(t, os.FileMode(envdInjectionFileMode), st.Mode().Perm())
+
+	replaced := fakeEnvdBinary("ENVD-PAYLOAD-REPLACED")
+	payload2, err := NewEnvdInjectionPayloadFromBytes(replaced)
+	assert.NoError(t, err)
+	_, err = injectEnvdPayloadIntoRootfs(context.Background(), rootfs, payload2)
+	assert.NoError(t, err)
+	got, err = os.ReadFile(dst)
+	assert.NoError(t, err)
+	assert.Equal(t, replaced, got)
 }
 
 func TestInjectEnvdPayloadIntoRootfsNilPayloadLeavesRootfsUntouched(t *testing.T) {
@@ -97,6 +106,103 @@ func TestInjectEnvdPayloadIntoRootfsNilPayloadLeavesRootfsUntouched(t *testing.T
 	assert.Empty(t, sha)
 	_, err = os.Stat(filepath.Join(rootfs, constants.CubeEnvdInImagePath))
 	assert.True(t, os.IsNotExist(err))
+}
+
+func TestInjectEnvdPayloadIntoRootfsRejectsLeafSymlink(t *testing.T) {
+	payload, err := NewEnvdInjectionPayloadFromBytes(fakeEnvdBinary("ENV"))
+	assert.NoError(t, err)
+	rootfs := t.TempDir()
+	outside := t.TempDir()
+	hostTarget := filepath.Join(outside, "host-envd")
+	assert.NoError(t, os.WriteFile(hostTarget, []byte("host"), 0o644))
+	assert.NoError(t, os.MkdirAll(filepath.Join(rootfs, "usr/local/bin"), 0o755))
+	assert.NoError(t, os.Symlink(hostTarget, filepath.Join(rootfs, constants.CubeEnvdInImagePath)))
+
+	_, err = injectEnvdPayloadIntoRootfs(context.Background(), rootfs, payload)
+	assert.Error(t, err)
+	assert.True(t, IsEnvdInjectImageError(err), "got %v", err)
+	got, readErr := os.ReadFile(hostTarget)
+	assert.NoError(t, readErr)
+	assert.Equal(t, []byte("host"), got)
+}
+
+func TestInjectEnvdPayloadIntoRootfsParentAbsSymlinkDoesNotWriteHost(t *testing.T) {
+	payload, err := NewEnvdInjectionPayloadFromBytes(fakeEnvdBinary("ENV"))
+	assert.NoError(t, err)
+	rootfs := t.TempDir()
+	outside := t.TempDir()
+	assert.NoError(t, os.MkdirAll(filepath.Join(rootfs, "usr/local"), 0o755))
+	assert.NoError(t, os.Symlink(outside, filepath.Join(rootfs, "usr/local/bin")))
+
+	_, err = injectEnvdPayloadIntoRootfs(context.Background(), rootfs, payload)
+	assert.NoError(t, err)
+	if entries, _ := os.ReadDir(outside); len(entries) != 0 {
+		t.Fatalf("envd inject wrote onto the host: %v", entries)
+	}
+	rebased := filepath.Join(rootfs, outside, "envd")
+	got, readErr := os.ReadFile(rebased)
+	assert.NoError(t, readErr)
+	assert.Equal(t, payload.Data, got)
+}
+
+func TestInjectEnvdPayloadIntoRootfsRelativeParentDotDotDoesNotWriteHost(t *testing.T) {
+	payload, err := NewEnvdInjectionPayloadFromBytes(fakeEnvdBinary("ENV"))
+	assert.NoError(t, err)
+	rootfs := t.TempDir()
+	outside := t.TempDir()
+	assert.NoError(t, os.MkdirAll(filepath.Join(rootfs, "usr/local"), 0o755))
+	rel, err := filepath.Rel(filepath.Join(rootfs, "usr/local"), outside)
+	assert.NoError(t, err)
+	assert.NoError(t, os.Symlink(rel, filepath.Join(rootfs, "usr/local/bin")))
+
+	_, err = injectEnvdPayloadIntoRootfs(context.Background(), rootfs, payload)
+	assert.NoError(t, err)
+	if entries, _ := os.ReadDir(outside); len(entries) != 0 {
+		t.Fatalf("envd inject wrote onto the host through relative parent: %v", entries)
+	}
+}
+
+func TestInjectEnvdPayloadIntoRootfsIntermediateParentDoesNotWriteHost(t *testing.T) {
+	payload, err := NewEnvdInjectionPayloadFromBytes(fakeEnvdBinary("ENV"))
+	assert.NoError(t, err)
+	rootfs := t.TempDir()
+	outside := t.TempDir()
+	assert.NoError(t, os.MkdirAll(filepath.Join(rootfs, "usr"), 0o755))
+	assert.NoError(t, os.Symlink(outside, filepath.Join(rootfs, "usr/local")))
+
+	_, err = injectEnvdPayloadIntoRootfs(context.Background(), rootfs, payload)
+	assert.NoError(t, err)
+	if entries, _ := os.ReadDir(outside); len(entries) != 0 {
+		t.Fatalf("envd inject wrote onto the host through intermediate parent: %v", entries)
+	}
+}
+
+func TestInjectEnvdPayloadIntoRootfsParentSymlinkLoopRejected(t *testing.T) {
+	payload, err := NewEnvdInjectionPayloadFromBytes(fakeEnvdBinary("ENV"))
+	assert.NoError(t, err)
+	rootfs := t.TempDir()
+	assert.NoError(t, os.MkdirAll(filepath.Join(rootfs, "usr/local"), 0o755))
+	assert.NoError(t, os.Symlink("a", filepath.Join(rootfs, "usr/local/bin")))
+	assert.NoError(t, os.Symlink("b", filepath.Join(rootfs, "usr/local/a")))
+	assert.NoError(t, os.Symlink("a", filepath.Join(rootfs, "usr/local/b")))
+
+	_, err = injectEnvdPayloadIntoRootfs(context.Background(), rootfs, payload)
+	assert.Error(t, err)
+	assert.True(t, IsEnvdInjectImageError(err), "got %v", err)
+}
+
+func TestInjectEnvdPayloadIntoRootfsFollowsInRootRelativeParentSymlink(t *testing.T) {
+	payload, err := NewEnvdInjectionPayloadFromBytes(fakeEnvdBinary("ENV"))
+	assert.NoError(t, err)
+	rootfs := t.TempDir()
+	assert.NoError(t, os.MkdirAll(filepath.Join(rootfs, "usr/local/libexec"), 0o755))
+	assert.NoError(t, os.Symlink("libexec", filepath.Join(rootfs, "usr/local/bin")))
+
+	_, err = injectEnvdPayloadIntoRootfs(context.Background(), rootfs, payload)
+	assert.NoError(t, err)
+	got, readErr := os.ReadFile(filepath.Join(rootfs, "usr/local/libexec/envd"))
+	assert.NoError(t, readErr)
+	assert.Equal(t, payload.Data, got)
 }
 
 func TestBuildTemplateSpecFingerprintEnvdInfluence(t *testing.T) {

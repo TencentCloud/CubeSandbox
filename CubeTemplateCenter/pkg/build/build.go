@@ -383,9 +383,15 @@ func runBuildLocked(
 			}
 			resolvedUser = user
 			if _, err := templatecenter.InjectEnvdPayloadIntoRootfs(ctx, rootfsDir, envdPayload); err != nil {
+				if templatecenter.IsEnvdInjectImageError(err) {
+					return fmt.Errorf("%w: inject envd: %w", image.ErrPostExportPermanent, err)
+				}
 				return err
 			}
 			caBakeResult, err = ApplyCubeEgressCAToRootfs(ctx, rootfsDir, caPEM, caFingerprint)
+			if err != nil && cube_egress_ca.IsImageError(err) {
+				return fmt.Errorf("%w: bake cube_egress CA: %w", image.ErrPostExportPermanent, err)
+			}
 			return err
 		}
 	}
