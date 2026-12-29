@@ -1571,26 +1571,74 @@ func TestR12_LongOpHandlerUsesLongContext(t *testing.T) {
 	}
 }
 
-func TestRedoTemplateBodyFromPathDropsIdentityAliases(t *testing.T) {
-	got := redoTemplateBodyFromPath("tpl-path", map[string]interface{}{
-		"template_id":         "tpl-victim",
-		"template_İd":         "tpl-victim",
-		"Template_id":         "tpl-victim",
-		"distribution_scope":  []interface{}{"n1"},
-		"failed_only":         true,
-		"wait":                true,
-		"writable_layer_size": "1Gi",
-	})
-	if got["template_id"] != "tpl-path" {
-		t.Fatalf("template_id=%v, want tpl-path", got["template_id"])
+func TestSDK_RebuildTemplate_ForwardsPathIDAndControlFieldsOnly(t *testing.T) {
+	var captured map[string]interface{}
+	cm := &fakeCM{
+		redoTemplate: func(_ context.Context, body interface{}) (json.RawMessage, error) {
+			m, ok := body.(map[string]interface{})
+			if !ok {
+				t.Fatalf("forwarded body type = %T, want map[string]interface{}", body)
+			}
+			captured = m
+			return raw(`{"ret":{"ret_code":0},"job":{"job_id":"job-1","template_id":"tpl-path","status":"PENDING"}}`), nil
+		},
 	}
-	if _, ok := got["template_İd"]; ok {
-		t.Fatal("unicode template_id alias must not be forwarded")
+	r := newSDKRouter(t, cm)
+
+	payload := `{
+		"template_id": "tpl-victim",
+		"template_İd": "tpl-victim",
+		"Template_id": "tpl-victim",
+		"failed-only": true,
+		"all-nodes": false,
+		"distribution-scope": ["n-bad"],
+		"distribution_scope": ["n1"],
+		"failed_only": false,
+		"ALL_NODES": false,
+		"all_nodes": true,
+		"wait": true,
+		"writable_layer_size": "1Gi"
+	}`
+	w := httptestRecorder(t, r, "POST", "/api/v1/sdk/templates/tpl-path", payload)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
 	}
-	if _, ok := got["writable_layer_size"]; ok {
-		t.Fatal("non-redo field must not be forwarded")
+	if captured == nil {
+		t.Fatal("expected RedoTemplate to be called")
 	}
-	if got["failed_only"] != true || got["wait"] != true {
-		t.Fatalf("redo controls dropped: %#v", got)
+
+	wantKeys := map[string]bool{
+		"RequestID":          true,
+		"requestID":          true,
+		"request_id":         true,
+		"template_id":        true,
+		"distribution_scope": true,
+		"failed_only":        true,
+		"all_nodes":          true,
+		"wait":               true,
+	}
+	if len(captured) != len(wantKeys) {
+		t.Fatalf("forwarded keys = %#v, want exact set %#v", captured, wantKeys)
+	}
+	for k := range wantKeys {
+		if _, ok := captured[k]; !ok {
+			t.Fatalf("missing expected key %q in forwarded body %#v", k, captured)
+		}
+	}
+	if captured["template_id"] != "tpl-path" {
+		t.Fatalf("template_id = %v, want tpl-path", captured["template_id"])
+	}
+	scope, ok := captured["distribution_scope"].([]interface{})
+	if !ok || len(scope) != 1 || scope[0] != "n1" {
+		t.Fatalf("distribution_scope = %#v, want [n1]", captured["distribution_scope"])
+	}
+	if captured["failed_only"] != false {
+		t.Fatalf("failed_only = %v, want false (hyphenated failed-only must be ignored)", captured["failed_only"])
+	}
+	if captured["all_nodes"] != true {
+		t.Fatalf("all_nodes = %v, want true (canonical lowercase must deterministically win)", captured["all_nodes"])
+	}
+	if captured["wait"] != true {
+		t.Fatalf("wait = %v, want true", captured["wait"])
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -832,10 +833,16 @@ func (h *SDKHandler) CreateTemplate(c *gin.Context) {
 
 func redoTemplateBodyFromPath(templateID string, body map[string]interface{}) map[string]interface{} {
 	out := map[string]interface{}{"template_id": templateID}
-	for key, value := range body {
-		switch strings.ToLower(strings.ReplaceAll(key, "-", "_")) {
+	keys := make([]string, 0, len(body))
+	for key := range body {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		canonical := strings.ToLower(key)
+		switch canonical {
 		case "distribution_scope", "failed_only", "all_nodes", "wait":
-			out[strings.ToLower(strings.ReplaceAll(key, "-", "_"))] = value
+			out[canonical] = body[key]
 		}
 	}
 	return out

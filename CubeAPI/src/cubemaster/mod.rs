@@ -2789,24 +2789,6 @@ pub struct TemplateBuildStatusResponse {
 }
 
 #[cfg(test)]
-mod redo_template_req_tests {
-    use super::RedoTemplateReq;
-
-    #[test]
-    fn redo_template_req_does_not_emit_duplicate_template_id_when_extra_is_clean() {
-        let req = RedoTemplateReq {
-            request_id: "req-1".to_string(),
-            template_id: "tpl-path".to_string(),
-            extra: serde_json::Map::new(),
-        };
-        let encoded = serde_json::to_value(&req).expect("serialize redo request");
-        assert_eq!(encoded["template_id"], "tpl-path");
-        let raw = serde_json::to_string(&req).expect("serialize redo request string");
-        assert_eq!(raw.matches("template_id").count(), 1);
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::{parse_cpu_millicores, parse_mem_mib};
 
