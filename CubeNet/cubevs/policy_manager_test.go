@@ -253,6 +253,64 @@ func TestSharedLearnedIPSurvivesPartialRevoke(t *testing.T) {
 	requireNoAllowRow(t, ifindex, "1.2.3.4", 0)
 }
 
+// TestL7AndPlainDomainLearnSameIP: an L7 domain and a different plain
+// allow_out domain that resolve to the same address must install both row
+// shapes. The /58 rows keep named HTTP(S) on the L7 path; the /32 from the
+// plain domain is the L3 grant an unnamed identity on that IP falls back to.
+func TestL7AndPlainDomainLearnSameIP(t *testing.T) {
+	l7 := []L7Target{{Host: "a.vip.com"}}
+	plain := []string{"b.vip.com"}
+	const ip = "1.2.3.4"
+
+	cases := []struct {
+		name    string
+		ifindex uint32
+		first   string
+		second  string
+	}{
+		{name: "L7 then plain", ifindex: 722, first: "a.vip.com", second: "b.vip.com"},
+		{name: "plain then L7", ifindex: 723, first: "b.vip.com", second: "a.vip.com"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			newPolicyManagerTest(t, tc.ifindex)
+			mustUpdatePolicy(t, tc.ifindex, mvmOptions(plain, l7, nil))
+			learn(t, tc.ifindex, tc.first, ip)
+			learn(t, tc.ifindex, tc.second, ip)
+
+			plainRow := requireAllowRow(t, tc.ifindex, ip, 0)
+			if plainRow.Flags&uint8(netPolicyFlagL7Required) != 0 {
+				t.Fatalf("plain /32 must not carry L7_REQUIRED: %#x", plainRow.Flags)
+			}
+			if plainRow.ExpiresAtNS == 0 {
+				t.Fatal("learned /32 must carry a TTL")
+			}
+			for _, port := range []uint16{80, 443} {
+				row := requireAllowRow(t, tc.ifindex, ip, port)
+				if row.Flags&uint8(netPolicyFlagL7Required) == 0 {
+					t.Fatalf("L7 row for port %d missing L7_REQUIRED: %#x", port, row.Flags)
+				}
+			}
+
+			// Revoking the plain domain retires only the /32.
+			mustUpdatePolicy(t, tc.ifindex, mvmOptions([]string{}, l7, nil))
+			requireNoAllowRow(t, tc.ifindex, ip, 0)
+			requireAllowRow(t, tc.ifindex, ip, 80)
+			requireAllowRow(t, tc.ifindex, ip, 443)
+
+			// Restore both rules and re-learn: revoking L7 retires only the /58s.
+			mustUpdatePolicy(t, tc.ifindex, mvmOptions(plain, l7, nil))
+			learn(t, tc.ifindex, "a.vip.com", ip)
+			learn(t, tc.ifindex, "b.vip.com", ip)
+			requireAllowRow(t, tc.ifindex, ip, 0)
+			mustUpdatePolicy(t, tc.ifindex, mvmOptions(plain, []L7Target{}, nil))
+			requireAllowRow(t, tc.ifindex, ip, 0)
+			requireNoAllowRow(t, tc.ifindex, ip, 80)
+			requireNoAllowRow(t, tc.ifindex, ip, 443)
+		})
+	}
+}
+
 // TestWildcardRevokeRetiresAllItsSubdomains: subdomains matched by one wildcard
 // all lose their addresses together, since they all stop matching at once.
 func TestWildcardRevokeRetiresAllItsSubdomains(t *testing.T) {
