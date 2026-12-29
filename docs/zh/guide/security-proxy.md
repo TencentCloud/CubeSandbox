@@ -587,7 +587,8 @@ master 打开这张表后，允许 `BPF_MAP_LOOKUP_ELEM`、`BPF_OBJ_GET` 和
 `BPF_OBJ_GET_INFO_BY_FD`。worker 0 保留这套过滤，以便发现导出 pin
 被替换并 reload nginx。其余 worker 继承该 fd，并且只能做 lookup。
 如果 Cubelet 在 CubeEgress 仍运行时替换了导出 pin，worker 0 会
-reload，让每个 worker 重新打开当前这张表。一键启动路径还会设置
+reload，让每个 worker 重新打开当前这张表。这次 reload 会保持
+`bootstrap_status` 为 `ready`，具名 L7 规则在刷新 dump 期间继续服务。一键启动路径还会设置
 `no-new-privileges`。Kubernetes chart 为 CubeEgress 设置
 `seccompProfile: RuntimeDefault`。Docker 和 containerd 的 RuntimeDefault
 在容器带有 `CAP_SYS_ADMIN` 时允许 `bpf()`。CubeEgress 最多等待
@@ -595,7 +596,7 @@ reload，让每个 worker 重新打开当前这张表。一键启动路径还会
 出现（容器内路径是 `/sys/fs/bpf/ingress_sessions`）。超时后仍找不到这张表时，
 具名 L7 规则继续服务，L3 回落保持关闭，`/admin/v1/health` 返回
 `fallback_ready: false`。pin 随后出现时，worker 0 会 reload nginx，
-回落才能打开。Cubelet recover 重新挂上 TAP
+回落才能打开；这次 reload 期间具名 L7 继续服务。Cubelet recover 重新挂上 TAP
 程序后，会把残留的 `/56` 和 `/48` L7 行收敛到 `/58`，并且只在这次改写发生时递增 `policy_version`，让已建立的
 L7 连接重新写入 `l3_fallback`：
 

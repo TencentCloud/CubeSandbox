@@ -682,7 +682,9 @@ After opening that map, the master process allows
 Worker 0 keeps that filter so it can notice a replaced export pin
 and reload nginx. Other workers inherit the map fd and may only
 lookup. If Cubelet replaces the export pin while CubeEgress stays
-up, worker 0 reloads so every worker reopens the live map. The
+up, worker 0 reloads so every worker reopens the live map.
+That reload keeps `bootstrap_status` at `ready`, so named L7
+rules continue to serve while the dump is refreshed. The
 one-click start path also sets
 `no-new-privileges`. The Kubernetes chart sets CubeEgress
 `seccompProfile: RuntimeDefault`. Docker and containerd RuntimeDefault
@@ -693,7 +695,7 @@ up to 10 seconds for the host export pin
 If that pin is still missing, named L7 rules keep serving, L3 fallback
 stays closed, and `/admin/v1/health` reports `fallback_ready: false`.
 When the pin later appears, worker 0 reloads nginx so fallback can
-open. After Cubelet recover re-attaches the TAP program,
+open. Named L7 keeps serving across that reload. After Cubelet recover re-attaches the TAP program,
 it converges leftover `/56` and `/48` L7 rows to `/58` and bumps
 `policy_version` only when that rewrite happened, so established
 L7 sessions restamp `l3_fallback`:
