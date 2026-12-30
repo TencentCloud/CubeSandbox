@@ -19,6 +19,18 @@ import (
 	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
+func TestGuestPCPContainerAnnotation(t *testing.T) {
+	key := constants.CubeAnnotationVMKernelCmdlineAppend
+	raw := `["sysctl.vm.percpu_pagelist_high_fraction=128"]`
+	src := &types.Container{Annotations: map[string]string{key: raw}}
+	dst := &cubebox.ContainerConfig{Annotations: map[string]string{}}
+	assert.NoError(t, checkAndGetContainerAnnotation(dst, src, true))
+	assert.Equal(t, raw, dst.Annotations[key])
+	assert.Error(t, checkAndGetContainerAnnotation(dst, src, false))
+	src.Annotations[key] = `["sysctl.vm.percpu_pagelist_high_fraction=0128"]`
+	assert.Error(t, checkAndGetContainerAnnotation(dst, src, true))
+}
+
 func ensureSandboxTestConfig(t *testing.T) *config.Config {
 	t.Helper()
 	// Reset the breaker so an unconfigured-Redis read cannot leak into the next test.
