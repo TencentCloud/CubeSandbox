@@ -413,9 +413,9 @@ python3 verify_volume.py
 
 CubeMaster 只保存这个值；Attach 与 Destroy 接收的也是它。调用方最初的描述不会再被使用，且无论是描述还是状态都不会通过 Volume API 返回。
 
-**Create 错误分类。** 描述选择了桶或前缀却缺少 `cred_ref` 或将其留空时，插件会在对象存储请求前拒绝。格式错误的非空字符串引用（例如 `../x` 或超过 64 字符）也会在同一阶段被拒绝。插件输出 `{"error":"...","error_kind":"invalid_argument"}` 并退出 1。支持该 kind 的 CubeMaster 内部返回 HTTP 200、`ret_code=130400`，CubeAPI 对外返回 HTTP 400。其它插件描述校验错误、宿主配置或凭据文件错误、存储故障和无类型插件错误保持当前通用失败行为（CubeMaster `130593`，CubeAPI 500）。框架已有的 `private_data` 校验不变。Destroy 失败使用独立的 `error_kind`（`destroy_not_started`、`destroy_retryable`）；Attach 失败由 Cubelet 一律视为未挂载，插件必须自行保证原子性，在返回错误前撤销本次调用创建的全部宿主机侧状态，详见 [Volume 插件开发 — 失败原子性与错误分类](../../../docs/zh/guide/volume-plugin.md#失败原子性与错误分类)；空输入和既有 legacy 默认对象行为保持不变。
+**Create 错误分类。** 描述选择了桶或前缀却缺少 `cred_ref` 或将其留空时，插件会在对象存储请求前拒绝。格式错误的非空字符串引用（例如 `../x` 或超过 64 字符）也会在同一阶段被拒绝。插件输出 `{"error":"...","error_kind":"invalid_argument"}` 并退出 1。支持该 kind 的 CubeMaster 内部返回 HTTP 200、`ret_code=130400`，CubeAPI 对外返回 HTTP 400。其它插件描述校验错误、宿主配置或凭据文件错误、存储故障和无类型插件错误保持当前通用失败行为（CubeMaster `130593`，CubeAPI 500）。框架已有的 `private_data` 校验不变。本次不分类 Destroy/Attach/Detach 错误；空输入和既有 legacy 默认对象行为保持不变。
 
-Create 协议只支持 `invalid_argument`，未知种类回退为 500。详见 [binary Create 错误](../../../docs/zh/guide/volume-plugin.md#create)。缺少引用的固定公开提示为 `cred_ref is required`，字符串引用格式错误时为 `cred_ref has an invalid format`。提示不回显调用方提供的引用，类型化响应也不会追加 stderr 或凭据路径。要获得新的 400 映射，需要同时升级 CubeMaster 和插件：旧 Master 仍安全地拒绝退出 1 的响应，但通常仍返回 500；新 Master 继续兼容旧的无类型插件。
+协议只支持 `invalid_argument`，未知种类回退为 500。详见 [binary Create 错误](../../../docs/zh/guide/volume-plugin.md#create)。缺少引用的固定公开提示为 `cred_ref is required`，字符串引用格式错误时为 `cred_ref has an invalid format`。提示不回显调用方提供的引用，类型化响应也不会追加 stderr 或凭据路径。要获得新的 400 映射，需要同时升级 CubeMaster 和插件：旧 Master 仍安全地拒绝退出 1 的响应，但通常仍返回 500；新 Master 继续兼容旧的无类型插件。
 
 **凭证引用。** 在每台 CubeMaster 和 Cubelet 主机上，为每个用户放一个文件：`/etc/cube/s3-credentials/<cred_ref>.conf`（可用 `CREDENTIALS_DIR` 或 `CUBE_S3_CREDENTIALS_DIR` 修改目录）。文件由 root 所有、权限 `0600`：
 

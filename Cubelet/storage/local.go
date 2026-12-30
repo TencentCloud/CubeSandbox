@@ -1055,7 +1055,7 @@ func (l *local) cleanupCreateResult(ctx context.Context, result *StorageInfo, cr
 			IsRollBack: true,
 		},
 	}
-	if create != nil {
+	if create != nil && !create.PluginVolumeAttachUncertain {
 		cleanupOpts.CreateVolumeRollback = create
 	}
 	var errs error

@@ -140,7 +140,7 @@ func TestPluginVolumeRollbackReportsConfirmedRelease(t *testing.T) {
 	}
 }
 
-func TestPluginVolumeAttachFailureIsTreatedAsUnmounted(t *testing.T) {
+func TestPluginVolumeAttachClassifiesProcessStart(t *testing.T) {
 	dir := t.TempDir()
 	db, err := bolt.Open(filepath.Join(dir, "volumes.db"), 0600, nil)
 	require.NoError(t, err)
@@ -158,22 +158,20 @@ func TestPluginVolumeAttachFailureIsTreatedAsUnmounted(t *testing.T) {
 	require.NoError(t, driver.Init(t.Context(), volume.PluginConfig{BinaryPath: path}))
 	mgr.Register(driver)
 	ctx := namespaces.WithNamespace(t.Context(), "default")
-	const (
-		plain = "printf '%s\\n' '{\"error\":\"mount failed\"}'\n"
-		typed = "printf '%s\\n' '{\"error\":\"mount failed\",\"error_kind\":\"attach_rolled_back\"}'\n"
-	)
+	const report = "printf '%s\\n' '{\"error\":\"mount failed\"}'\n"
 	for _, tc := range []struct {
-		name, script    string
-		prior, existing bool
-		settled         bool
+		name, script       string
+		prior, existing    bool
+		uncertain, settled bool
 	}{
 		{name: "process not started"},
 		{name: "generic failure", script: "exit 1\n", settled: true},
-		{name: "plain error json", script: plain + "exit 1\n", settled: true},
-		{name: "plugin error kind is ignored", script: typed + "exit 1\n", settled: true},
-		{name: "process killed after printing", script: typed + "kill -KILL $$\n", settled: true},
-		{name: "must detach other volumes first", script: plain + "exit 1\n", prior: true, settled: true},
-		{name: "existing holder is preserved", script: plain + "exit 1\n", existing: true, settled: true},
+		{name: "error reported with exit 0", script: report + "exit 0\n", settled: true},
+		{name: "undecodable stdout with exit 0", script: "echo mounted\n", uncertain: true},
+		{name: "process killed after printing", script: report + "kill -KILL $$\n", uncertain: true},
+		{name: "clean attach failure", script: report + "exit 1\n", settled: true},
+		{name: "must detach other volumes first", script: report + "exit 1\n", prior: true, settled: true},
+		{name: "existing holder is preserved", script: report + "exit 1\n", existing: true, uncertain: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			started := tc.script != ""
@@ -206,6 +204,7 @@ func TestPluginVolumeAttachFailureIsTreatedAsUnmounted(t *testing.T) {
 			var notStarted *volume.AttachNotStartedError
 			require.Equal(t, !started, errors.As(err, &notStarted))
 			require.Equal(t, started, opts.PluginVolumeAttachAttempted)
+			require.Equal(t, tc.uncertain, opts.PluginVolumeAttachUncertain)
 			if tc.prior {
 				require.Nil(t, opts.PluginVolumeRollback)
 				rollback := &workflow.DestroyContext{BaseWorkflowInfo: workflow.BaseWorkflowInfo{IsRollBack: true}, CreateVolumeRollback: opts}
@@ -220,52 +219,11 @@ func TestPluginVolumeAttachFailureIsTreatedAsUnmounted(t *testing.T) {
 	}
 }
 
-type attachFailClosingDriver struct {
-	volume.VolumePlugin
-	db *bolt.DB
-}
-
-func (*attachFailClosingDriver) Name() string { return "test-attach-release-fail" }
-func (p *attachFailClosingDriver) Attach(context.Context, *volume.AttachRequest) (*volume.AttachResult, error) {
-	_ = p.db.Close()
-	return nil, errors.New("mount failed")
-}
-func (*attachFailClosingDriver) Close() error { return nil }
-
-func TestPluginVolumeAttachReleaseFailureDoesNotConfirmRollback(t *testing.T) {
-	dir := t.TempDir()
-	db, err := bolt.Open(filepath.Join(dir, "volumes.db"), 0600, nil)
-	require.NoError(t, err)
-	store, err := refcount.New(db)
-	require.NoError(t, err)
-	mgr := volume.Global()
-	mgr.SetRefCountStore(store)
-	driver := &attachFailClosingDriver{db: db}
-	mgr.Register(driver)
-	t.Cleanup(func() { mgr.SetRefCountStore(nil) })
-
-	ctx := namespaces.WithNamespace(t.Context(), "default")
-	opts := &workflow.CreateContext{
-		BaseWorkflowInfo: workflow.BaseWorkflowInfo{SandboxID: "sb-release-fail"},
-		ReqInfo: &cubebox.RunCubeSandboxRequest{Annotations: map[string]string{
-			cubebox.AnnotationPluginVolumeSources: `[{"name":"vol","driver":"test-attach-release-fail"}]`,
-		}},
-	}
-	info := &StorageInfo{SandboxID: opts.SandboxID, Namespace: "default"}
-	l := &local{config: &Config{VolumePluginBaseDir: dir}}
-	err = l.attachPluginVolume(ctx, opts, &cubebox.Volume{Name: "vol"}, info)
-	require.Error(t, err)
-	var releaseFailed *volume.AttachReleaseFailedError
-	require.ErrorAs(t, err, &releaseFailed)
-	require.True(t, opts.PluginVolumeAttachAttempted)
-	require.Nil(t, opts.PluginVolumeRollback)
-}
-
 type hotplugFailDriver struct{ volume.VolumePlugin }
 
 func (*hotplugFailDriver) Name() string { return "test-hotplug-fail" }
 func (*hotplugFailDriver) Attach(context.Context, *volume.AttachRequest) (*volume.AttachResult, error) {
-	return nil, errors.New("mount failed")
+	return nil, &volume.AttachRolledBackError{Cause: errors.New("mount failed")}
 }
 func (*hotplugFailDriver) Close() error { return nil }
 

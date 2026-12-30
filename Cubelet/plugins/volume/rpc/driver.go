@@ -18,7 +18,9 @@ import (
 	"fmt"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/volume"
 	vpb "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/volumeplugin/v1"
@@ -72,6 +74,14 @@ func (p *Plugin) Attach(ctx context.Context, req *volume.AttachRequest) (*volume
 		PrivateData:   req.PrivateData,
 	})
 	if err != nil {
+		if ctx.Err() == nil {
+			switch status.Code(err) {
+			case codes.Canceled, codes.DeadlineExceeded, codes.Unavailable:
+				// The server may still have completed the mount.
+			default:
+				err = &volume.AttachRolledBackError{Cause: err}
+			}
+		}
 		return nil, fmt.Errorf("rpc volume plugin %q attach: %w", p.name, err)
 	}
 	return &volume.AttachResult{
