@@ -465,6 +465,21 @@ Set `controlPlane.master.defaultRestartPolicy` (`OnFailure`, `Never`, or
 `Always`) to change the cluster default; updating it rolls `cube-master` Pods
 automatically.
 
+### Host directory mounts (`hostMount.enabled`)
+
+`extra_conf.enable_host_mount` is disabled on fresh installs. `hostMount.enabled`
+must be a boolean and always wins. On a real `helm upgrade` with cluster access,
+leaving it unset preserves the state already rendered into the live
+`<release>-master-config` Secret: an explicit `true`/`false` is kept, and a
+pre-switch config without the key stays without it (CubeMaster's legacy enabled
+default applies).
+
+Offline/GitOps renders (`helm template`, Argo CD, Flux) cannot read the live
+Secret and therefore cannot preserve it automatically. Set `hostMount.enabled`
+explicitly there (`true` to keep host-mount on an existing cluster);
+`helm template --is-upgrade` without an explicit value fails and asks for it.
+Compute nodes must expose `hostPaths.dataShared` (default `/data/shared`).
+
 CubeMaster artifact storage maps to `/data/CubeMaster/storage`, matching one-click.
 The chart uses PVC-backed persistence by default so state can survive
 rescheduling across dedicated control nodes:

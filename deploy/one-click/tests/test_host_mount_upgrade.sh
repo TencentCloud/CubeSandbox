@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026 Tencent. All rights reserved.
 #
-# Upgrade preserves the pre-switch effective host-mount value in
-# CubeMaster/conf.yaml: legacy configs without the key stay enabled; an
-# explicit true/false wins.
+# Upgrade preservation delegates CubeMaster/conf.yaml switch handling to
+# `cubemastercli config stage`; this test covers the installer wiring.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -14,45 +13,94 @@ source "${ONE_CLICK_DIR}/lib/common.sh"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 assert_contains() { grep -Fq -- "$2" "$1" || fail "expected $1 to contain: $2"; }
-assert_eq() { [[ "$1" == "$2" ]] || fail "expected '$2', got '$1'"; }
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
-run_upgrade_case() {
-  local name="$1" old_conf="$2" want="$3"
-  local prefix="${TMP_DIR}/${name}"
-  local backup="${prefix}/.backup/upgrade-test"
-  mkdir -p "${prefix}/CubeMaster" "${backup}/CubeMaster"
-  printf '%s\n' "${old_conf}" > "${backup}/CubeMaster/conf.yaml"
-  cat > "${prefix}/CubeMaster/conf.yaml" <<'YAML'
+make_stub() {
+  local prefix="$1" log="$2"
+  mkdir -p "${prefix}/CubeMaster/bin"
+  cat > "${prefix}/CubeMaster/bin/cubemastercli" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${STUB_LOG}"
+if [[ "${STUB_FAIL:-0}" == "1" ]]; then
+  echo "stub stage failure" >&2
+  exit 1
+fi
+STUB
+  chmod +x "${prefix}/CubeMaster/bin/cubemastercli"
+  : > "${log}"
+}
+
+write_staged() {
+  cat > "$1" <<'YAML'
 extra_conf:
   enable_host_mount: false
   allowed_host_mount_prefixes:
     - "/data/shared/"
 YAML
-  restore_host_mount_config_from_upgrade_backup "${prefix}" upgrade "${backup}"
-  local got
-  got="$(awk '/^[[:space:]]*enable_host_mount:/ { gsub(/^.*:[[:space:]]*/, ""); print; exit }' "${prefix}/CubeMaster/conf.yaml")"
-  assert_eq "${got}" "${want}"
 }
 
-# Legacy config without the switch key was always enabled -> backfill true.
-run_upgrade_case legacy $'common:\n  http_port: 8089\nextra_conf:\n  allowed_host_mount_prefixes:\n    - "/data/shared/"' true
-# Explicit values win.
-run_upgrade_case explicit_false $'extra_conf:\n  enable_host_mount: false' false
-run_upgrade_case explicit_true $'extra_conf:\n  enable_host_mount: true' true
+# Upgrade: invokes cubemastercli config stage with the new staged config and
+# the backed-up installed config.
+prefix="${TMP_DIR}/upgrade"
+backup="${prefix}/.backup/upgrade-test"
+log="${TMP_DIR}/upgrade.log"
+make_stub "${prefix}" "${log}"
+mkdir -p "${backup}/CubeMaster"
+write_staged "${prefix}/CubeMaster/conf.yaml"
+printf 'extra_conf:\n  enable_host_mount: false  # keep host binds off\n' > "${backup}/CubeMaster/conf.yaml"
+STUB_LOG="${log}" restore_host_mount_config_from_upgrade_backup "${prefix}" upgrade "${backup}"
+assert_contains "${log}" "config stage --staged=${prefix}/CubeMaster/conf.yaml --installed=${backup}/CubeMaster/conf.yaml"
 
-# Fresh install must keep the packaged default (false).
+# Fresh install: must not touch the packaged config or invoke the helper.
 prefix="${TMP_DIR}/fresh"
-backup="${TMP_DIR}/fresh-backup"
-mkdir -p "${prefix}/CubeMaster" "${backup}/CubeMaster"
+backup="${prefix}/.backup/upgrade-test"
+log="${TMP_DIR}/fresh.log"
+make_stub "${prefix}" "${log}"
+mkdir -p "${backup}/CubeMaster"
+write_staged "${prefix}/CubeMaster/conf.yaml"
 printf 'extra_conf:\n  enable_host_mount: true\n' > "${backup}/CubeMaster/conf.yaml"
-printf 'extra_conf:\n  enable_host_mount: false\n' > "${prefix}/CubeMaster/conf.yaml"
-restore_host_mount_config_from_upgrade_backup "${prefix}" install "${backup}"
-assert_contains "${prefix}/CubeMaster/conf.yaml" 'enable_host_mount: false'
+STUB_LOG="${log}" restore_host_mount_config_from_upgrade_backup "${prefix}" install "${backup}"
+[[ ! -s "${log}" ]] || fail "fresh install invoked cubemastercli"
+
+# Compute node (no CubeMaster config): no-op.
+prefix="${TMP_DIR}/compute"
+backup="${prefix}/.backup/upgrade-test"
+log="${TMP_DIR}/compute.log"
+make_stub "${prefix}" "${log}"
+mkdir -p "${prefix}" "${backup}/CubeMaster"
+printf 'extra_conf:\n  enable_host_mount: false\n' > "${backup}/CubeMaster/conf.yaml"
+STUB_LOG="${log}" restore_host_mount_config_from_upgrade_backup "${prefix}" upgrade "${backup}"
+[[ ! -s "${log}" ]] || fail "compute-role upgrade invoked cubemastercli"
+[[ ! -e "${prefix}/CubeMaster/conf.yaml" ]] || fail "compute-role upgrade created CubeMaster/conf.yaml"
+
+# Missing backup file: warn and keep the packaged config untouched.
+prefix="${TMP_DIR}/nobackup"
+backup="${prefix}/.backup/upgrade-test"
+log="${TMP_DIR}/nobackup.log"
+make_stub "${prefix}" "${log}"
+mkdir -p "${backup}"
+write_staged "${prefix}/CubeMaster/conf.yaml"
+before="$(cat "${prefix}/CubeMaster/conf.yaml")"
+stderr="$(STUB_LOG="${log}" restore_host_mount_config_from_upgrade_backup "${prefix}" upgrade "${backup}" 2>&1 >/dev/null)"
+grep -Fq "no backed-up CubeMaster/conf.yaml" <<< "${stderr}" || fail "missing backup warning not logged: ${stderr}"
+[[ "$(cat "${prefix}/CubeMaster/conf.yaml")" == "${before}" ]] || fail "missing backup modified staged config"
+[[ ! -s "${log}" ]] || fail "missing backup invoked cubemastercli"
+
+# Staging failure aborts the upgrade.
+prefix="${TMP_DIR}/stagefail"
+backup="${prefix}/.backup/upgrade-test"
+log="${TMP_DIR}/stagefail.log"
+make_stub "${prefix}" "${log}"
+mkdir -p "${backup}/CubeMaster"
+write_staged "${prefix}/CubeMaster/conf.yaml"
+printf 'extra_conf:\n  enable_host_mount: "false"\n' > "${backup}/CubeMaster/conf.yaml"
+if (STUB_LOG="${log}" STUB_FAIL=1 restore_host_mount_config_from_upgrade_backup "${prefix}" upgrade "${backup}" 2>/dev/null); then
+  fail "staging failure must abort the upgrade"
+fi
 
 # install.sh must invoke the restore helper.
 assert_contains "${ONE_CLICK_DIR}/install.sh" 'restore_host_mount_config_from_upgrade_backup'
 
-echo "OK host-mount upgrade backfill"
+echo "OK host-mount upgrade staging wiring"

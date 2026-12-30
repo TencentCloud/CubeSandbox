@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/cmd/cubemastercli/commands/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/cmd/cubemastercli/commands/cubebox"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/cmd/cubemastercli/commands/version"
 	pkgv "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/version"
@@ -50,6 +51,7 @@ func New() *cli.App {
 	}
 	app.Commands = append([]cli.Command{
 		version.Command,
+		config.Command,
 		cubebox.Command,
 		cubebox.MultiRun,
 		cubebox.ListCommand,

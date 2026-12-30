@@ -144,9 +144,13 @@ volume_plugins:
   {{- end }}
   {{- end }}
 
-# Host directory mounts via metadata["host-mount"]. Disabled unless
-# hostMount.enabled=true in Helm values.
+# Host directory mounts via metadata["host-mount"]. Fresh installs default to
+# false; hostMount.enabled overrides, and real helm upgrades preserve the live
+# value when it is unset.
 extra_conf:
-  enable_host_mount: {{ include "cube.hostMountEnabled" . }}
+{{- $hostMount := include "cube.hostMountEnabled" . }}
+{{- if $hostMount }}
+  enable_host_mount: {{ $hostMount }}
+{{- end }}
   allowed_host_mount_prefixes:
     - {{ .Values.hostPaths.dataShared | quote }}

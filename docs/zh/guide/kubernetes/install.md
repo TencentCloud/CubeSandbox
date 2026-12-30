@@ -159,7 +159,7 @@ hostMount:
   enabled: true
 ```
 
-也可以在 `helm upgrade` 时传入 `--set hostMount.enabled=true`。该值必须是布尔类型，`--set-string hostMount.enabled=false` 会被拒绝。Chart 会把 `extra_conf.enable_host_mount` 写入 CubeMaster `conf.yaml`。`helm upgrade` 时若不设置 `hostMount.enabled`，会沿用线上 `cube-master-config` Secret 已渲染的值（旧配置缺少该键时保持开启）；显式设置则覆盖。计算节点已将 `hostPaths.dataShared`（默认 `/data/shared`）挂进 `cube-node` Pod；创建沙箱前先在该路径下准备目录。开关关闭时，CubeMaster 会拒绝 host-mount 请求，错误为 `host-mount is disabled: set extra_conf.enable_host_mount to true in CubeMaster configuration`。
+也可以在 `helm upgrade` 时传入 `--set hostMount.enabled=true`。该值必须是布尔类型，`--set-string hostMount.enabled=false` 会被拒绝。Chart 会把 `extra_conf.enable_host_mount` 写入 CubeMaster `conf.yaml`。在真实的 `helm upgrade`（可访问集群）中，若不设置 `hostMount.enabled`，会沿用线上 `cube-master-config` Secret 已渲染的状态：显式 `true`/`false` 原样保留，旧配置缺少该键时仍保持缺少（由 CubeMaster 的旧行为默认值按开启处理）。离线/GitOps 渲染（`helm template`、Argo CD、Flux）读不到线上 Secret，必须显式设置 `hostMount.enabled`（存量集群要保持开启请设 `true`）；`helm template --is-upgrade` 未显式设置会报错并要求指定。计算节点已将 `hostPaths.dataShared`（默认 `/data/shared`）挂进 `cube-node` Pod；创建沙箱前先在该路径下准备目录。开关关闭时，CubeMaster 会拒绝 host-mount 请求，错误为 `host-mount is disabled: set extra_conf.enable_host_mount to true in CubeMaster configuration`。
 
 **控制面 PVC 配置**
 

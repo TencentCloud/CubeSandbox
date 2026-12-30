@@ -2999,48 +2999,39 @@ restore_volume_plugin_config_from_upgrade_backup() {
 }
 
 # restore_host_mount_config_from_upgrade_backup: on upgrade, carry the previous
-# effective host-mount switch into the new CubeMaster/conf.yaml. Pre-switch
-# configs had no extra_conf.enable_host_mount key and host-mount was always
-# enabled, so a missing key backfills to true; an explicit true/false wins.
+# extra_conf.enable_host_mount state into the new CubeMaster/conf.yaml through
+# CubeMaster's YAML-aware staging helper. An explicit boolean is preserved; a
+# missing/null key stays absent so CubeMaster's legacy default applies.
 restore_host_mount_config_from_upgrade_backup() {
   local install_prefix="$1"
   local install_mode="$2"
   local backup_dir="$3"
-  local rel src dst next
+  local rel src dst cli
 
-  [[ "${install_mode}" == "upgrade" && -n "${backup_dir}" && -d "${backup_dir}" ]] || return 0
+  [[ "${install_mode}" == "upgrade" ]] || return 0
 
   rel="CubeMaster/conf.yaml"
-  src="${backup_dir}/${rel}"
   dst="${install_prefix}/${rel}"
-  [[ -f "${src}" && -f "${dst}" ]] || return 0
+  [[ -f "${dst}" ]] || return 0
 
-  next="$(awk '
-    /^[[:space:]]*enable_host_mount:[[:space:]]*(true|false)[[:space:]]*$/ {
-      sub(/^[[:space:]]*enable_host_mount:[[:space:]]*/, "");
-      gsub(/[[:space:]]+$/, "");
-      print $0;
-      exit
-    }' "${src}")"
-  if [[ -z "${next}" ]]; then
-    next="true"
+  if [[ -z "${backup_dir}" || ! -d "${backup_dir}" ]]; then
+    log "WARNING: no upgrade backup directory; leaving packaged host-mount switch in ${rel}"
+    return 0
   fi
-
-  if ! grep -Eq '^[[:space:]]*enable_host_mount:[[:space:]]*(true|false)[[:space:]]*$' "${dst}"; then
-    log "WARNING: ${rel} has no enable_host_mount key; leaving packaged default"
+  src="${backup_dir}/${rel}"
+  if [[ ! -f "${src}" ]]; then
+    log "WARNING: no backed-up ${rel}; leaving packaged host-mount switch"
     return 0
   fi
 
-  local tmp="${dst}.tmp.$$"
-  awk -v value="${next}" '
-    /^[[:space:]]*enable_host_mount:[[:space:]]*(true|false)[[:space:]]*$/ && !done {
-      sub(/enable_host_mount:[[:space:]]*(true|false)[[:space:]]*$/, "enable_host_mount: " value)
-      done = 1
-    }
-    { print }
-  ' "${dst}" > "${tmp}"
-  mv "${tmp}" "${dst}"
-  log "preserved host-mount switch (enable_host_mount: ${next}) from upgrade backup"
+  cli="${install_prefix}/CubeMaster/bin/cubemastercli"
+  [[ -f "${cli}" ]] || die "cannot preserve host-mount switch: ${cli} is missing"
+  chmod +x "${cli}" 2>/dev/null || true
+  [[ -x "${cli}" ]] || die "cannot preserve host-mount switch: ${cli} is not executable"
+  if ! "${cli}" config stage --staged="${dst}" --installed="${src}"; then
+    die "failed to preserve host-mount switch from ${src}"
+  fi
+  log "preserved host-mount switch from upgrade backup (${src})"
 }
 
 # seed_volume_plugin_config: create volume-cos.conf from the shipped example on

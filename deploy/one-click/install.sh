@@ -2602,9 +2602,9 @@ else
   cp -a "${PKG_ROOT}/." "${INSTALL_PREFIX}/"
 fi
 
-# Upgrade: the packaged CubeMaster/conf.yaml ships enable_host_mount: false,
-# but pre-switch cluster configs had no key and host-mount was enabled. Keep
-# the previous effective value unless the old config set it explicitly.
+# Upgrade: carry the previous extra_conf.enable_host_mount state through
+# CubeMaster's YAML-aware config staging (an explicit boolean is preserved; a
+# legacy missing key stays absent for CubeMaster's legacy default).
 restore_host_mount_config_from_upgrade_backup \
   "${INSTALL_PREFIX}" "${INSTALL_MODE}" "${UPGRADE_BACKUP_DIR:-}"
 

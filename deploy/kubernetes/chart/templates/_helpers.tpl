@@ -885,12 +885,38 @@ strings, so invalid shapes fail rendering instead of inverting the value.
 {{- end -}}
 
 {{/*
+Return the explicit extra_conf.enable_host_mount from a live CubeMaster conf:
+"true", "false", or "" when the key is absent/null (keep it omitted so
+CubeMaster's legacy default applies). Fails on malformed YAML or a non-boolean.
+*/}}
+{{- define "cube.hostMountValueFromConf" -}}
+{{- $conf := index . "conf" -}}
+{{- $doc := fromYaml $conf -}}
+{{- if hasKey $doc "Error" -}}
+  {{- fail (printf "cannot parse live cube-master-config conf.yaml: %s" (index $doc "Error")) -}}
+{{- end -}}
+{{- $extra := index $doc "extra_conf" -}}
+{{- if kindIs "invalid" $extra -}}
+{{- else if not (kindIs "map" $extra) -}}
+  {{- fail "live cube-master-config extra_conf must be a mapping" -}}
+{{- else if hasKey $extra "enable_host_mount" -}}
+  {{- $selected := index $extra "enable_host_mount" -}}
+  {{- if kindIs "invalid" $selected -}}
+  {{- else if kindIs "bool" $selected -}}
+    {{- ternary "true" "false" $selected -}}
+  {{- else -}}
+    {{- fail "live cube-master-config extra_conf.enable_host_mount must be a boolean" -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Host-mount switch. Fresh installs default to false when hostMount.enabled is
-omitted. On helm upgrade, if hostMount.enabled is omitted, keep the value
-already rendered into the live cube-master-config Secret: a pre-switch config
-without the key was effectively enabled, so it stays enabled; an explicit
-true/false in the live config is preserved. Setting hostMount.enabled
-explicitly always wins.
+omitted. On a real helm upgrade, if hostMount.enabled is omitted, preserve the
+state already rendered into the live cube-master-config Secret: an explicit
+true/false is kept, and a pre-switch config without the key stays without the
+key (CubeMaster's legacy default applies). Offline/GitOps renders cannot read
+the live Secret; set hostMount.enabled explicitly there.
 Type-strict: hostMount must be a map and hostMount.enabled must be a real
 boolean. A string "false" from --set-string must not enable host binds.
 */}}
@@ -906,14 +932,9 @@ boolean. A string "false" from --set-string must not enable host binds.
   {{- $live := lookup "v1" "Secret" .Release.Namespace (include "cube.masterConfigSecretName" .) -}}
   {{- if and $live (hasKey ($live.data | default dict) "conf.yaml") -}}
     {{- $conf := b64dec (index $live.data "conf.yaml") -}}
-    {{- $match := regexFind "(?m)^[[:space:]]*enable_host_mount:[[:space:]]*(true|false)[[:space:]]*$" $conf -}}
-    {{- if $match -}}
-      {{- lower (trim (index (splitList ":" $match) 1)) -}}
-    {{- else -}}
-      true
-    {{- end -}}
+    {{- include "cube.hostMountValueFromConf" (dict "conf" $conf) -}}
   {{- else -}}
-    false
+    {{- fail "hostMount.enabled is unset and the live cube-master-config Secret cannot be read to preserve host-mount on upgrade; set hostMount.enabled explicitly (true or false), or use helm upgrade --dry-run=server for a live preview" -}}
   {{- end -}}
 {{- else -}}
   false
