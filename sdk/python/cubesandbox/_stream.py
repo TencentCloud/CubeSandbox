@@ -45,6 +45,9 @@ def _parse_line(
     except json.JSONDecodeError:
         logger.debug("_parse_line: malformed JSON, skipping: %r", line)
         return
+    if not isinstance(data, dict):
+        logger.debug("_parse_line: non-object JSON, skipping: %r", line)
+        return
 
     event_type = data.pop("type", None)
 
