@@ -35,7 +35,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use super::format::{
     overlay_pair_mismatch, valid_export_name, volume_image_len, CubestorInfo, CUBESTOR_G_F_FULL,
     CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE,
-    CUBESTOR_SYNC_SYNCED,
+    CUBESTOR_L_F_WRITE_ERROR, CUBESTOR_SYNC_SYNCED,
 };
 use super::shared::{
     is_mount_loss_errno, read_volume_header, DirectoryIdentity, MountFingerprint, SharedStore,
@@ -134,11 +134,14 @@ pub fn validate_watermark_pair(
 }
 
 pub fn default_low_bytes(filesystem_total_bytes: u64) -> u64 {
+    bounded_low_bytes(filesystem_total_bytes, filesystem_total_bytes / 5)
+}
+
+fn bounded_low_bytes(filesystem_total_bytes: u64, target: u64) -> u64 {
     // Keep the default 2*low high watermark at or below half the filesystem so
     // small local volumes (< 4 GiB) can still reach high and resume cache fills.
-    let target = (filesystem_total_bytes / 10).max(GIB);
     let max_low = (filesystem_total_bytes / 4).max(1);
-    target.min(max_low)
+    target.max(GIB).min(max_low)
 }
 
 /// Fill only missing thresholds. One-shot CLI reclaim can deliberately use
@@ -152,11 +155,18 @@ pub fn resolve_watermarks(
         return Err("could not determine the local filesystem size".to_string());
     }
 
-    let default_low = default_low_bytes(filesystem_total_bytes);
     let low = match (explicit_low, explicit_high) {
         (Some(low), _) => low,
-        (_, Some(high)) if high <= default_low => high / 2,
-        _ => default_low,
+        (None, Some(high)) => {
+            // Preserve the previous low watermark for high-only configurations.
+            let low = bounded_low_bytes(filesystem_total_bytes, filesystem_total_bytes / 10);
+            if low >= high {
+                high / 2
+            } else {
+                low
+            }
+        }
+        (None, None) => default_low_bytes(filesystem_total_bytes),
     };
 
     let high = match explicit_high {
@@ -383,6 +393,23 @@ fn event_skip(sink: &mut dyn FnMut(String), level: u8, name: &str, path: &Path, 
     ));
 }
 
+fn open_reclaim_lock(path: &Path) -> io::Result<OwnedFd> {
+    open_path(
+        path,
+        libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        0o600,
+    )
+}
+
+pub(super) fn prepare_reclaim_lock(local_dir: &Path) {
+    // Create the inode before local-dir fills up. Do not take the lock or
+    // disturb an active holder's diagnostic record.
+    let path = local_dir.join(RECLAIM_LOCK_NAME);
+    if let Err(error) = open_reclaim_lock(&path) {
+        observe::warn(format_args!("cannot prepare {}: {error}", path.display()));
+    }
+}
+
 struct ReclaimLock {
     fd: OwnedFd,
 }
@@ -397,12 +424,8 @@ impl Drop for ReclaimLock {
 impl ReclaimLock {
     fn acquire(local_dir: &Path, role: ReclaimRole, level: u8) -> ReclaimResult<Self> {
         let path = local_dir.join(RECLAIM_LOCK_NAME);
-        let fd = open_path(
-            &path,
-            libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            0o600,
-        )
-        .map_err(|error| ReclaimError::from_io(format!("open {}", path.display()), error))?;
+        let fd = open_reclaim_lock(&path)
+            .map_err(|error| ReclaimError::from_io(format!("open {}", path.display()), error))?;
         match lock_file_try(fd.as_raw_fd()) {
             Ok(true) => {}
             Ok(false) => {
@@ -500,6 +523,9 @@ fn compatible(local: &CubestorInfo, shared: &CubestorInfo, shared_len: u64) -> b
 fn local_ineligible_reason(info: &CubestorInfo) -> Option<&'static str> {
     if !info.local_header_present {
         return Some("local-header-missing");
+    }
+    if info.local_flags & CUBESTOR_L_F_WRITE_ERROR != 0 {
+        return Some("write-error");
     }
     if info.local_flags & CUBESTOR_L_F_FALLBACK != 0 {
         return Some("legacy-fallback");
@@ -1733,6 +1759,7 @@ fn run_reclaim_thread(
 mod tests {
     use super::super::format::{
         set_name, CUBESTOR_G_F_DATA_VERIFY, CUBESTOR_G_F_JOURNAL, CUBESTOR_ID_HASH_LEN,
+        CUBESTOR_SYNC_UNSYNCED,
     };
     use super::*;
 
@@ -1740,7 +1767,9 @@ mod tests {
 
     #[test]
     fn reclaim_poll_triggers_once_until_space_recovers() {
-        let settings = ReclaimSettings::default().resolve(40 * GIB).unwrap();
+        let settings = ReclaimSettings::default().resolve(100 * GIB).unwrap();
+        assert_eq!(settings.low_bytes, 20 * GIB);
+        assert_eq!(settings.high_bytes, 40 * GIB);
         assert_eq!(WATERMARK_POLL_INTERVAL, Duration::from_secs(1));
         assert_eq!(settings.interval, Duration::from_secs(60));
         let mut poll = WatermarkPoll::default();
@@ -1789,17 +1818,18 @@ mod tests {
     }
 
     #[test]
-    fn default_watermarks_use_ten_percent_with_floor_and_small_fs_cap() {
+    fn default_watermarks_use_twenty_and_forty_percent_with_small_fs_bounds() {
         for (total, low) in [
             (256 * MIB, 64 * MIB),
             (GIB, 256 * MIB),
             (2 * GIB, 512 * MIB),
             (4 * GIB, GIB),
             (5 * GIB, GIB),
-            (10 * GIB, GIB),
-            (40 * GIB, 4 * GIB),
-            (100 * GIB, 10 * GIB),
-            (1024 * GIB, 1024 * GIB / 10),
+            (10 * GIB, 2 * GIB),
+            (40 * GIB, 8 * GIB),
+            (100 * GIB, 20 * GIB),
+            (1024 * GIB, 1024 * GIB / 5),
+            (u64::MAX, u64::MAX / 5),
         ] {
             let (got_low, got_high) = resolve_watermarks(total, None, None).unwrap();
             assert_eq!((got_low, got_high), (low, 2 * low));
@@ -1862,6 +1892,8 @@ mod tests {
         for (total, low, high, expected) in [
             (1024, None, Some(100), (50, 100)),
             (100, None, Some(10), (5, 10)),
+            (100, None, Some(40), (10, 40)),
+            (100, Some(10), None, (10, 20)),
             (100, Some(60), None, (60, 80)),
             (100, Some(60), Some(95), (60, 95)),
         ] {
@@ -2196,6 +2228,50 @@ mod tests {
         let (report, events) = run(&dirs, 2, false, u64::MAX / 4, u64::MAX / 2);
         assert_eq!(report.deleted, 1, "{events:?}");
         assert!(!dirs.local.join("cached").exists());
+    }
+
+    #[test]
+    fn write_error_excludes_orphan_synced_and_reclaimable_images() {
+        let dirs = TestDirs::new("write-error");
+        for (name, state, flags) in [
+            ("orphan", CUBESTOR_SYNC_UNSYNCED, 0),
+            ("synced", CUBESTOR_SYNC_SYNCED, 0),
+            (
+                "cache",
+                CUBESTOR_SYNC_UNSYNCED,
+                CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE,
+            ),
+        ] {
+            if name != "orphan" {
+                write_image(
+                    &dirs.shared,
+                    name,
+                    "",
+                    0,
+                    CUBESTOR_SYNC_SYNCED,
+                    CUBESTOR_G_F_FULL,
+                    0,
+                    false,
+                );
+            }
+            write_image(
+                &dirs.local,
+                name,
+                "",
+                0,
+                state,
+                0,
+                flags | CUBESTOR_L_F_WRITE_ERROR,
+                true,
+            );
+        }
+        let (report, events) = run(&dirs, 2, false, u64::MAX / 4, u64::MAX / 2);
+        assert_eq!(report.scanned, 3);
+        assert_eq!(report.candidates, 0, "{events:?}");
+        assert_eq!(report.deleted, 0);
+        for name in ["orphan", "synced", "cache"] {
+            assert!(dirs.local.join(name).exists());
+        }
     }
 
     #[test]
@@ -2764,6 +2840,26 @@ mod tests {
             .is_symlink());
         assert!(dirs.shared.join("linked").exists());
         assert!(dirs.local.join(".hidden").exists());
+    }
+
+    #[test]
+    fn prepare_reclaim_lock_creates_inode_and_preserves_active_holder() {
+        let dirs = TestDirs::new("prepare-lock");
+        let path = dirs.local.join(RECLAIM_LOCK_NAME);
+        prepare_reclaim_lock(&dirs.local);
+        let inode = fs::metadata(&path).unwrap().ino();
+        assert_eq!(fs::read(&path).unwrap().len(), 0);
+        let _holder = ReclaimLock::acquire(&dirs.local, ReclaimRole::Cli, 1).unwrap();
+        let record = fs::read_to_string(&path).unwrap();
+        assert!(!record.is_empty());
+
+        prepare_reclaim_lock(&dirs.local);
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        assert_eq!(fs::read_to_string(&path).unwrap(), record);
+        assert!(matches!(
+            ReclaimLock::acquire(&dirs.local, ReclaimRole::Cli, 1),
+            Err(ReclaimError::Busy(holder)) if holder == record.trim()
+        ));
     }
 
     #[test]

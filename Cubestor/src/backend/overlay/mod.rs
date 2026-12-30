@@ -15,10 +15,12 @@
 
 //! Overlay backend: local files stacked on shared baselines.
 
+pub(crate) mod emergency;
 pub mod format;
 pub mod reclaim;
 pub mod shared;
 mod store;
+mod write_error;
 mod writebehind;
 
 use std::fs;
@@ -31,6 +33,7 @@ pub use store::{
     CubestorState, ExportSession, VerifyPolicy, DEFAULT_LOCAL_PREALLOC_WINDOW_BYTES,
     DEFAULT_SHARED_META_CACHE_BYTES,
 };
+pub use write_error::{persist_write_error, LocalFlagsLock};
 pub use writebehind::WriteBehindConfig;
 
 /// Maximum read request size copied from shared into local by default.
@@ -63,6 +66,7 @@ pub struct OverlayOptions {
 
 pub struct OverlayBackend {
     state: Arc<CubestorState>,
+    emergency: Mutex<Option<emergency::Monitor>>,
     reclaim_thread: Mutex<Option<reclaim::ReclaimThread>>,
     shutdown: Arc<ShutdownSignal>,
     shared_mount: Option<MountFingerprint>,
@@ -216,13 +220,28 @@ impl OverlayBackend {
         Ok(self)
     }
 
+    pub(crate) fn enable_emergency(
+        mut self,
+        threshold: Option<u64>,
+        reclaim: Option<&reclaim::ReclaimSettings>,
+    ) -> Result<Self> {
+        self.emergency = Mutex::new(emergency::Monitor::start(
+            Arc::clone(&self.state),
+            threshold,
+            reclaim,
+        )?);
+        Ok(self)
+    }
+
     /// Start the local reclaim thread. Shared data is only inspected.
     pub fn enable_reclaim(self, settings: reclaim::ReclaimSettings) -> Result<Self> {
+        let local_path = PathBuf::from(&self.state.local_dir);
+        // CLI sync and manual reclaim still use the lock at level 0.
+        reclaim::prepare_reclaim_lock(&local_path);
         if settings.level == 0 {
             observe::info(format_args!("reclaim disabled"));
             return Ok(self);
         }
-        let local_path = Path::new(&self.state.local_dir).to_path_buf();
         let total = reclaim::filesystem_total_bytes(&local_path)
             .map_err(|e| Error::from_io("statvfs local-dir", e))?;
         let effective = settings.resolve(total).map_err(Error::einval)?;
@@ -295,6 +314,7 @@ fn finish_open(
     ));
     Ok(OverlayBackend {
         state,
+        emergency: Mutex::new(None),
         reclaim_thread: Mutex::new(None),
         shutdown,
         shared_mount,
@@ -324,12 +344,23 @@ impl Backend for OverlayBackend {
         self.state.set_local_flags(export_name, flags)
     }
 
+    fn check_write(&self, name: &str) -> Result<()> {
+        self.state.check_write(name)
+    }
+
+    fn append_space_stats(&self, out: &mut String) {
+        self.state.append_space_stats(out);
+    }
+
     fn begin_shutdown(&self) {
         self.shutdown.trigger();
     }
 
     fn shutdown(&self) {
         self.shutdown.trigger();
+        if let Some(monitor) = crate::io_util::lock_unpoison(&self.emergency).take() {
+            monitor.stop();
+        }
         if let Some(mut thread) = self
             .reclaim_thread
             .lock()

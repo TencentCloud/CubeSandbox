@@ -391,7 +391,9 @@ Takes no arguments. Lists `/dev/nbdN` devices bound to this daemon, attached Cub
 
 `cubestorcli flush --device PATH [--light]`
 
-Flushes a block device under `/dev` (NBD, ublk, or NVMe). With `--device`, `--light` writes dirty pages back with `sync_file_range` instead of `fsync`, avoiding a backend cache flush.
+Flushes a block device under `/dev` (NBD, ublk, or NVMe). Quiesce writers before taking a snapshot. `--light` waits for device page writeback using `sync_file_range`. For a recognized Cubestor attachment it then asks the owning daemon to check `WRITE_ERROR` via `CHECK_WRITE` on its Unix control socket. A changed binding, failed check or write error fails the command. Upgrade the daemon before the CLI: an older daemon cannot answer this check, and an older CLI does not request it.
+
+Only if Emergency is active at check time does the daemon also run `fdatasync` on the local image. Otherwise success does not guarantee durability: delayed backend errors can still surface later. Unmanaged devices get device writeback only. `detach --light` is unchanged.
 
 Without `--device`, socket flush (`--listen` + `--name`) is only available with the NBD frontend (`NBD_CMD_FLUSH`).
 

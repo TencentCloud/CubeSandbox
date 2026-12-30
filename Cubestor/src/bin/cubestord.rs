@@ -215,9 +215,7 @@ impl Drop for StartupSignalGuard {
     }
 }
 
-fn print_usage() {
-    eprintln!(
-        "Usage:\n\
+const USAGE: &str = "Usage:\n\
          \x20 cubestord --config FILE [--frontend nvme|nbd|ublk] [--backend overlay|local] [overrides]\n\
          \x20 cubestord --frontend nvme --listen ADDR:PORT --backend overlay --local-dir DIR --shared-dir DIR\n\
          \x20 cubestord --frontend nvme --listen ADDR:PORT --backend local --dir DIR\n\
@@ -240,6 +238,10 @@ fn print_usage() {
          \x20        [--reclaim 0|1|2] [--reclaim-low MB] [--reclaim-high MB] [--reclaim-interval SEC] [--reclaim-orphan-grace SEC]\n\
          \x20        [--shared-io-timeout SEC]    (default 0 = wait until shared recovers)\n\
          Backend local: --dir DIR [--follow[=BOOL]] [--local-prealloc-window SIZE]\n\
+         Local free space (overlay and local):\n\
+         \x20        [--local-space-emergency-threshold MiB] (integer, 0 = disabled)\n\
+         \x20        Default: 5% of filesystem capacity; with reclaim=2, min(5% of capacity, resolved reclaim-low / 4).\n\
+         \x20        Explicit values must be below capacity and, with reclaim=2, below reclaim-low.\n\
          Local cache (overlay and local):\n\
          \x20        [--local-cache-policy writeback|writebehind|writearound] (default writeback)\n\
          \x20        writebehind requests asynchronous writeback, not durability on write.\n\
@@ -253,8 +255,10 @@ fn print_usage() {
          \x20        --local-read-iops N --local-read-bandwidth BYTES\n\
          \x20        --local-write-iops N --local-write-bandwidth BYTES\n\
          \x20        --shared-read-iops N --shared-read-bandwidth BYTES\n\
-         \x20        --shared-write-iops N --shared-write-bandwidth BYTES"
-    );
+         \x20        --shared-write-iops N --shared-write-bandwidth BYTES";
+
+fn print_usage() {
+    eprintln!("{USAGE}");
 }
 
 const INSTANCE_DIR: &str = "/run/cubestor/instances";
@@ -872,4 +876,11 @@ fn main() {
             process::exit(1);
         }
     }
+}
+
+#[test]
+fn help_describes_local_space_emergency_threshold() {
+    assert!(USAGE.contains("--local-space-emergency-threshold MiB] (integer, 0 = disabled)"));
+    assert!(USAGE.contains("5% of filesystem capacity"));
+    assert!(USAGE.contains("reclaim=2, min(5% of capacity, resolved reclaim-low / 4)"));
 }

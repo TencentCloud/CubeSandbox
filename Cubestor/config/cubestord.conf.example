@@ -82,6 +82,11 @@ follow = true
 # local data block allocation. 0 disables preallocation. Metadata writes
 # always use buffered pwrite, independently of this window.
 # local-prealloc-window = 8M
+# Free space in integer MiB for local and overlay (0 disables). Default:
+# 5% of capacity, capped at reclaim-low / 4 at reclaim level 2.
+# Below this threshold, pause cache fills and preallocation, release unused
+# preallocation and force a backend sync on managed device flush --light.
+# local-space-emergency-threshold = 512
 # Daemon defaults for local data writes (overlay and local). At first open,
 # each Local Header field falls back directly to its daemon default.
 # cubestorcli create/import set a Global Header template (omitted fields
@@ -118,8 +123,10 @@ follow = true
 # local-block-remap = true
 # Reclaim only evicts eligible local copies. Optional reclaim-low and
 # reclaim-high are positive MiB values, with high greater than low.
-# Defaults: low = min(max(capacity / 10, 1 GiB), capacity / 4), high = 2 * low.
-# Only omitted values are derived. If default low >= explicit high, low = high / 2.
+# With neither set, low = min(max(capacity / 5, 1 GiB), capacity / 4),
+# high = 2 * low (normally 20% and 40% of local filesystem capacity).
+# With only high set, keep the previous low formula (capacity / 10 with the
+# same bounds). If that low >= high, use high / 2 instead.
 # If 2 * low >= capacity and high is omitted, high = (low + capacity) / 2.
 # Level 2 requires 0 < low < high < local filesystem capacity at startup.
 # reclaim-low = 10240

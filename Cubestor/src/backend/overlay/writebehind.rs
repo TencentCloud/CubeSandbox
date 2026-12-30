@@ -4,6 +4,7 @@
 //! Best-effort local data writeback. One worker owns each shard; it never
 //! acquires an image or page lock. Only flush/FUA provides durability.
 
+use super::write_error::WriteError;
 use crate::io_util::{lock_unpoison, sync_file_range_wait_before, sync_file_range_write};
 use crate::observe;
 use std::collections::{BTreeSet, HashMap};
@@ -268,6 +269,7 @@ impl Region {
 struct Volume {
     name: Arc<str>,
     fd: Arc<OwnedFd>,
+    write_error: Option<Arc<WriteError>>,
     threshold: u64,
     regions: HashMap<u64, Region>,
     generation: u64,
@@ -382,6 +384,7 @@ impl Queue {
             Volume {
                 name: Arc::from(name),
                 fd: Arc::clone(fd),
+                write_error: None,
                 threshold,
                 regions: HashMap::new(),
                 generation: 0,
@@ -409,7 +412,12 @@ impl Queue {
         // shard during back-to-back submissions so rapid SYNC_FILE_RANGE_WRITE
         // calls cannot flood the kernel block queue. Released before idling so
         // an idle worker never pins a closed volume's file descriptor.
-        type InflightBatch = (Arc<OwnedFd>, Vec<(u64, u64)>);
+        struct InflightBatch {
+            fd: Arc<OwnedFd>,
+            name: Arc<str>,
+            error: Option<Arc<WriteError>>,
+            runs: Vec<(u64, u64)>,
+        }
         let mut prev_inflight: Option<InflightBatch> = None;
         let mut state = lock_unpoison(&self.state);
         while !state.stop {
@@ -445,13 +453,16 @@ impl Queue {
             // Pin the file, not a raw descriptor number or the image/flock.
             // Concurrent writes to this region create a new independent batch.
             let fd = Arc::clone(&volume.fd);
+            let name = Arc::clone(&volume.name);
+            let error = volume.write_error.clone();
             drop(state);
 
-            if let Some((prev_fd, prev_runs)) = prev_inflight.take() {
-                for (off, len) in prev_runs {
-                    let _ = wait_before(prev_fd.as_raw_fd(), off, len);
+            if let Some(prev) = prev_inflight.take() {
+                for (off, len) in prev.runs {
+                    if let Err(err) = wait_before(prev.fd.as_raw_fd(), off, len) {
+                        record_writeback_error(&prev.error, &prev.name, &prev.fd, &err);
+                    }
                 }
-                drop(prev_fd);
             }
 
             // Linux rounds the byte range to host pages. PAGE is our
@@ -460,12 +471,18 @@ impl Queue {
             let mut result = Ok(());
             for &(off, len) in &runs {
                 if let Err(err) = submit(fd.as_raw_fd(), off, len) {
+                    record_writeback_error(&error, &name, &fd, &err);
                     result = Err(err);
                     break;
                 }
             }
             if result.is_ok() && !runs.is_empty() {
-                prev_inflight = Some((fd, runs));
+                prev_inflight = Some(InflightBatch {
+                    fd,
+                    name,
+                    error,
+                    runs,
+                });
             } else {
                 drop(fd);
             }
@@ -537,6 +554,23 @@ impl Drop for Worker {
     }
 }
 
+fn record_writeback_error(
+    state: &Option<Arc<WriteError>>,
+    name: &str,
+    fd: &OwnedFd,
+    err: &io::Error,
+) {
+    // Unsupported or rejected writeback hints are not failed device writes.
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::EIO | libc::ENOSPC | libc::EDQUOT)
+    ) {
+        if let Some(state) = state {
+            state.record(fd, name, err);
+        }
+    }
+}
+
 struct Registration {
     queue: Arc<Queue>,
     id: u64,
@@ -555,6 +589,13 @@ impl Drop for Registration {
 pub(super) struct Tracker(Option<Registration>);
 
 impl Tracker {
+    pub(super) fn track_errors(&self, error: &Arc<WriteError>) {
+        if let Some(reg) = &self.0 {
+            let mut state = lock_unpoison(&reg.queue.state);
+            state.volumes.get_mut(&reg.id).unwrap().write_error = Some(Arc::clone(error));
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn threshold(&self) -> Option<u64> {
         self.0
@@ -924,6 +965,38 @@ mod tests {
         let mut full = Region::new(now, max_age);
         full.mark(0, REGION);
         assert_eq!(full.runs(REGION), vec![(REGION, REGION)]);
+    }
+
+    #[test]
+    fn delayed_writeback_failure_marks_previous_volume_not_next_submitter() {
+        let queue = Arc::new(Queue::new(WriteBehindConfig::new(1, PAGE).unwrap()));
+        let mut volumes = Vec::new();
+        for id in 1..=2 {
+            let name = format!("vol{id}");
+            let tracker = queue.register(id, &name, &file(), 0);
+            let info = super::super::format::CubestorInfo::new_empty(1 << 20, &name, "").unwrap();
+            let error = Arc::new(WriteError::new(&info));
+            tracker.track_errors(&error);
+            error.begin_device_write();
+            tracker.record(0, 0, PAGE);
+            volumes.push((tracker, error));
+        }
+        // Queue both before starting the worker, so it cannot go idle between
+        // batches. The second hint is unsupported, not a data error.
+        let mut first = true;
+        queue.run_with_wait(
+            |_, _, _| {
+                if first {
+                    first = false;
+                    return Ok(());
+                }
+                lock_unpoison(&queue.state).stop = true;
+                Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+            },
+            |_, _, _| Err(io::Error::from_raw_os_error(libc::ENOSPC)),
+        );
+        assert!(volumes[0].1.active());
+        assert!(!volumes[1].1.active());
     }
 
     #[test]

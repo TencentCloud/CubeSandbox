@@ -814,6 +814,13 @@ pub fn render() -> String {
 /// volume has never been opened by this daemon or has aged out of the bounded
 /// idle stats cache after disconnecting.
 pub fn control_snapshot(export: Option<&str>) -> Result<String, String> {
+    control_snapshot_with_backend(export, None)
+}
+
+pub(crate) fn control_snapshot_with_backend(
+    export: Option<&str>,
+    backend: Option<&dyn crate::core::Backend>,
+) -> Result<String, String> {
     if let Some(name) = export {
         let Some(volume) = stats::volume(name) else {
             return Err(format!("no such export {name}"));
@@ -827,6 +834,9 @@ pub fn control_snapshot(export: Option<&str>) -> Result<String, String> {
     let mut out = String::new();
     out.push_str("ok\n");
     out.push_str("scope global\n");
+    if let Some(backend) = backend {
+        backend.append_space_stats(&mut out);
+    }
     kv(
         &mut out,
         "connections_current",

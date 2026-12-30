@@ -149,6 +149,9 @@ pub enum BackendConfig {
         /// Sliding `fallocate(FALLOC_FL_KEEP_SIZE)` window for newly allocated
         /// sequential blocks in local writable images. `0` disables preallocation.
         local_prealloc_window_bytes: u64,
+        /// Local free-space threshold in bytes. `None` selects the filesystem default;
+        /// `Some(0)` disables emergency handling.
+        local_space_emergency_threshold_bytes: Option<u64>,
         /// Host page-cache policy for local image data-region writes.
         local_cache_policy: LocalCachePolicy,
         writebehind: WriteBehindConfig,
@@ -166,6 +169,8 @@ pub enum BackendConfig {
         dir: PathBuf,
         follow_enabled: bool,
         local_prealloc_window_bytes: u64,
+        /// As for overlay, `None` selects the default and `Some(0)` disables it.
+        local_space_emergency_threshold_bytes: Option<u64>,
         local_cache_policy: LocalCachePolicy,
         writebehind: WriteBehindConfig,
         local_ratelimit: RateSpec,
@@ -246,6 +251,7 @@ const OVERLAY_KEYS: &[&str] = &[
     "shared-cache-max-io",
     "shared-meta-cache",
     "local-prealloc-window",
+    "local-space-emergency-threshold",
     "local-cache-policy",
     "local-cache-writebehind-threads-max",
     "local-cache-writebehind-threshold",
@@ -272,6 +278,7 @@ const FILE_KEYS: &[&str] = &[
     "dir",
     "follow",
     "local-prealloc-window",
+    "local-space-emergency-threshold",
     "local-cache-policy",
     "local-cache-writebehind-threads-max",
     "local-cache-writebehind-threshold",
@@ -668,7 +675,8 @@ fn apply_flag(
             let v = take_val(args, i, inline, "--local-prealloc-window")?;
             insert(sections, "backend", name, v, "command line")?;
         }
-        "local-cache-policy"
+        "local-space-emergency-threshold"
+        | "local-cache-policy"
         | "local-cache-writebehind-threads-max"
         | "local-cache-writebehind-threshold"
         | "local-cache-writebehind-max-age-ms"
@@ -941,6 +949,15 @@ fn assemble(
         .map(|s| s.as_str())
         .or_else(|| infer_backend(&sections.backend))
         .ok_or_else(|| "missing --backend (overlay or local)".to_string())?;
+    let local_space_emergency_threshold_bytes =
+        match sections.backend.get("local-space-emergency-threshold") {
+            Some(value) => Some(
+                parse_u64_key("local-space-emergency-threshold", value)?
+                    .checked_mul(1024 * 1024)
+                    .ok_or_else(|| "local-space-emergency-threshold overflows".to_string())?,
+            ),
+            None => None,
+        };
     let backend = match backend_type {
         "overlay" => {
             reject_backend_keys(&sections.backend, &["dir"], "overlay")?;
@@ -1046,6 +1063,7 @@ fn assemble(
                 cache_shared_max_io_bytes,
                 shared_meta_cache_bytes,
                 local_prealloc_window_bytes,
+                local_space_emergency_threshold_bytes,
                 local_cache_policy,
                 writebehind,
                 local_block_remap,
@@ -1101,6 +1119,7 @@ fn assemble(
                 dir: PathBuf::from(dir),
                 follow_enabled: follow,
                 local_prealloc_window_bytes,
+                local_space_emergency_threshold_bytes,
                 local_cache_policy,
                 writebehind,
                 local_ratelimit,
@@ -1420,6 +1439,7 @@ pub fn build_backend_with_verify(
             cache_shared_max_io_bytes,
             shared_meta_cache_bytes,
             local_prealloc_window_bytes,
+            local_space_emergency_threshold_bytes,
             local_cache_policy,
             writebehind,
             local_block_remap: _,
@@ -1459,6 +1479,7 @@ pub fn build_backend_with_verify(
                 local_ratelimit.to_limit(),
                 shared_ratelimit.to_limit(),
             )?
+            .enable_emergency(*local_space_emergency_threshold_bytes, Some(reclaim))?
             .enable_reclaim(reclaim.clone())?;
             backend.set_shared_meta_cache_bytes(*shared_meta_cache_bytes);
             backend.set_local_prealloc_window_bytes(*local_prealloc_window_bytes);
@@ -1470,6 +1491,7 @@ pub fn build_backend_with_verify(
             dir,
             follow_enabled,
             local_prealloc_window_bytes,
+            local_space_emergency_threshold_bytes,
             local_cache_policy,
             writebehind,
             local_ratelimit,
@@ -1479,7 +1501,8 @@ pub fn build_backend_with_verify(
                 *follow_enabled,
                 volume.to_limit(),
                 local_ratelimit.to_limit(),
-            )?;
+            )?
+            .enable_emergency(*local_space_emergency_threshold_bytes, None)?;
             backend.set_local_prealloc_window_bytes(*local_prealloc_window_bytes);
             backend.configure_local_cache(*local_cache_policy, *writebehind)?;
             backend.set_verify_policy(verify_policy);
@@ -1815,6 +1838,62 @@ mod tests {
                 ..
             } => assert_eq!(local_prealloc_window_bytes, 4 * 1024 * 1024),
             other => panic!("expected local backend, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn emergency_threshold_preserves_default_zero_and_mib_for_both_backends() {
+        for dirs in [
+            "dir = /tmp/local",
+            "local-dir = /tmp/local\nshared-dir = /tmp/shared",
+        ] {
+            let threshold = |setting: &str, args: &[&str]| {
+                let mut sections = super::Sections::default();
+                super::parse_file(
+                    std::path::Path::new("cubestord.conf"),
+                    &format!("[backend]\n{dirs}\n{setting}"),
+                    &mut sections,
+                )
+                .unwrap();
+                let mut argv = vec!["cubestord".to_string()];
+                argv.extend(args.iter().map(|arg| arg.to_string()));
+                let mut runtime = super::RuntimeFlags::default();
+                super::apply_args(&argv, &mut sections, &mut runtime).unwrap();
+                match super::assemble(sections, runtime).unwrap().0.backend {
+                    super::BackendConfig::Local {
+                        local_space_emergency_threshold_bytes,
+                        ..
+                    }
+                    | super::BackendConfig::Overlay {
+                        local_space_emergency_threshold_bytes,
+                        ..
+                    } => local_space_emergency_threshold_bytes,
+                }
+            };
+            let setting = "local-space-emergency-threshold = 64";
+            assert_eq!(threshold("", &[]), None);
+            assert_eq!(threshold(setting, &[]), Some(64 << 20));
+            assert_eq!(
+                threshold(setting, &["--local-space-emergency-threshold=0"]),
+                Some(0)
+            );
+            assert_eq!(
+                threshold(setting, &["--local-space-emergency-threshold", "32"]),
+                Some(32 << 20)
+            );
+        }
+    }
+
+    #[test]
+    fn emergency_threshold_rejects_invalid_mib_and_byte_overflow() {
+        for value in ["", "-1", "1.5", "5%", "64M", "17592186044416"] {
+            let args = [
+                "cubestord".into(),
+                "--dir=/tmp/local".into(),
+                format!("--local-space-emergency-threshold={value}"),
+            ];
+            let err = super::load(&args).unwrap_err();
+            assert!(err.contains("local-space-emergency-threshold"), "{err}");
         }
     }
 

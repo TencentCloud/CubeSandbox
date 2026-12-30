@@ -22,7 +22,7 @@
 use std::fs;
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::backend::overlay::format::{unix_time, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE};
 use crate::backend::overlay::{
@@ -31,6 +31,9 @@ use crate::backend::overlay::{
     CubestorInfo, CubestorState, LocalCacheOptions, LocalCachePolicy, VerifyPolicy,
     WriteBehindConfig, CUBESTOR_G_F_FULL, CUBESTOR_HEADER_SIZE, CUBESTOR_L_F_FOLLOW,
     CUBESTOR_OFF_PRIORITY, CUBESTOR_OFF_VIRTUAL_SIZE,
+};
+use crate::backend::overlay::{
+    emergency::Monitor, reclaim::ReclaimSettings, CUBESTOR_L_F_WRITE_ERROR,
 };
 use crate::core::{Backend, Error, Result};
 use crate::io_util::{
@@ -42,6 +45,7 @@ use crate::ratelimit::{RwLimit, StorageRateLimit};
 
 pub struct LocalBackend {
     state: Arc<CubestorState>,
+    emergency: Mutex<Option<Monitor>>,
 }
 
 impl LocalBackend {
@@ -82,7 +86,17 @@ impl LocalBackend {
         observe::info(format_args!("local backend dir {}", abs.display()));
         Ok(Self {
             state: Arc::new(state),
+            emergency: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn enable_emergency(
+        mut self,
+        threshold: Option<u64>,
+        reclaim: Option<&ReclaimSettings>,
+    ) -> Result<Self> {
+        self.emergency = Mutex::new(Monitor::start(Arc::clone(&self.state), threshold, reclaim)?);
+        Ok(self)
     }
 
     pub fn set_verify_policy(&self, policy: VerifyPolicy) {
@@ -128,7 +142,18 @@ impl Backend for LocalBackend {
         self.state.set_local_flags(export_name, flags)
     }
 
+    fn check_write(&self, name: &str) -> Result<()> {
+        self.state.check_write(name)
+    }
+
+    fn append_space_stats(&self, out: &mut String) {
+        self.state.append_space_stats(out);
+    }
+
     fn shutdown(&self) {
+        if let Some(monitor) = crate::io_util::lock_unpoison(&self.emergency).take() {
+            monitor.stop();
+        }
         self.state.flush_all_and_drain();
     }
 }
@@ -391,6 +416,11 @@ pub fn clone_with_cache(
             }
         })?;
     let src_info = read_header(src_fd.as_raw_fd())?;
+    if src_info.local_flags & CUBESTOR_L_F_WRITE_ERROR != 0 {
+        return Err(Error::eio(format!(
+            "{src}: cannot clone a volume with WRITE_ERROR"
+        )));
+    }
     cache.validate_block_size(src_info.block_size, src_info.global_cache_policy)?;
     let st =
         fstat_fd(src_fd.as_raw_fd()).map_err(|e| Error::from_io(&format!("fstat {src}"), e))?;

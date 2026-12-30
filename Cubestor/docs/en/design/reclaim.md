@@ -32,7 +32,7 @@ NBD, NVMe and ublk send the read reply after reading and verifying the data. The
 
 `ENOSPC` or `EDQUOT` during block allocation, cache writes or cache metadata publication cannot change the reply. At level 2 these errors also pause new fills. Unrecoverable metadata errors still fence the volume. Source read and verification errors are handled before replying.
 
-`local-dir/.reclaim.lock` serializes `sync` and `reclaim` so reclaim never deletes a volume while `sync` is publishing it.
+`local-dir/.reclaim.lock` serializes `sync` and `reclaim` so reclaim never deletes a volume while `sync` is publishing it. The overlay daemon tries to create the file at startup even at level 0, without taking the lock or truncating it. This avoids needing a new inode on a full filesystem. Both manual and automatic reclaim skip local volumes marked `WRITE_ERROR`.
 
 For the built-in directory backend, the daemon records the filesystem type and mountpoint state of `shared-dir` at startup and checks them before acquiring `.reclaim.lock`. A non-FUSE directory (including an ordinary XFS subdirectory) must retain its device number and inode. FUSE remounts can change both. Ensure the intended storage is mounted at startup and on remount: the fingerprint does not identify a particular JuiceFS volume.
 
@@ -63,16 +63,16 @@ Log reporting preserves backward compatibility: level-2 candidates report `reaso
 
 ## Watermarks
 
-Level 2 starts evicting eligible local copies when free space drops below `reclaim-low`. It stops at `reclaim-high` or when no candidates remain. Configure both in MiB, with `0 < low < high`. When omitted, Cubestor computes:
+Level 2 starts evicting eligible local copies when free space drops below `reclaim-low`. It stops at `reclaim-high` or when no candidates remain. Configure both in MiB, with `0 < low < high`. When both are omitted, the defaults are 20% and 40% of local filesystem capacity, subject to the following bounds:
 
-- `low = min(max(local_filesystem_size / 10, 1 GiB), local_filesystem_size / 4)`
+- `low = min(max(local_filesystem_size / 5, 1 GiB), local_filesystem_size / 4)`
 - `high = 2 * low`
 
 Capping the default `low` at 25% keeps `high` at or below 50% of filesystem capacity so small local volumes (under 4 GiB) can still reach `reclaim-high` and resume `shared-cache` fills. If `local-dir` is constrained by a directory quota smaller than the underlying filesystem, set explicit `reclaim-low` and `reclaim-high` values.
 
 Helm and one-click leave both settings empty by default. `cubestord` derives only missing watermarks and never changes explicit values. At level 2, it reads filesystem capacity from `statvfs(local-dir)` (`f_blocks * f_frsize`) and refuses to start unless `0 < low < high < capacity`.
 
-- Only `high` set: use the default `low` unless it would equal or exceed `high`, in which case use half of `high`. For example, setting only high to 100 GiB on a 1 TiB disk gives a low of 50 GiB.
+- Only `high` set: for upgrade compatibility, calculate `low` using 10% of capacity with the same bounds as above. If that value equals or exceeds `high`, use half of `high`. For example, setting only high to 100 GiB on a 1 TiB disk gives a low of 50 GiB.
 - Only `low` set: use twice `low` for `high`. If doubling low would reach or exceed capacity, use the midpoint between low and capacity instead. For example, setting only low to 60 GiB on a 100 GiB disk gives a high of 80 GiB.
 
 Manual `cubestorcli reclaim` still requires `0 < low < high`, but allows explicit watermarks above capacity to reclaim all eligible copies in one pass. Preview candidates with `--level 0` first. See [configuration](../operations/configuration.md).
