@@ -126,6 +126,12 @@ def _delete_template(template_id: str, config) -> None:
             raise
 
 
+def _mask_host_fixture_envs(worker: str | None = None) -> dict[str, str]:
+    """Return a worker-scoped env tag for module fixture template isolation."""
+    worker = worker or os.environ.get("PYTEST_XDIST_WORKER") or "serial"
+    return {"SDK_E2E_MASK_HOST_WORKER": worker}
+
+
 @pytest.fixture(scope="module")
 def mask_request_host_template_id(pytestconfig: pytest.Config):
     """Build a template that exposes SERVICE_PORT for CubeProxy port mapping."""
@@ -155,6 +161,7 @@ def mask_request_host_template_id(pytestconfig: pytest.Config):
                 ),
                 exposed_ports=TEMPLATE_EXPOSED_PORTS,
                 probe_port=49999,
+                envs=_mask_host_fixture_envs(),
                 config=sdk_config,
             )
             assert job.template_id.startswith("tpl-"), job.template_id
