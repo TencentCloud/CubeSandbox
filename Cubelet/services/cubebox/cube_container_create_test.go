@@ -1686,6 +1686,15 @@ func TestWithCubeFsAnnotationMergesFirstContainerCmdline(t *testing.T) {
 	}
 	require.Equal(t, `["damon_reclaim.enabled=Y"]`, spec.Annotations[key])
 
+	pcp := `["sysctl.vm.percpu_pagelist_auto_tune=1","sysctl.vm.percpu_pagelist_high_max=256"]`
+	opts, err = WithCubeFsAnnotation(context.Background(), &cubebox.RunCubeSandboxRequest{}, boxFor(pcp))
+	require.NoError(t, err)
+	spec = &oci.Spec{}
+	for _, o := range opts {
+		require.NoError(t, o(context.Background(), nil, &containers.Container{}, spec))
+	}
+	require.Equal(t, pcp, spec.Annotations[key])
+
 	opts, err = WithCubeFsAnnotation(context.Background(), &cubebox.RunCubeSandboxRequest{}, boxFor(`["init=/bin/sh"]`))
 	require.NoError(t, err)
 	require.Error(t, opts[0](context.Background(), nil, &containers.Container{}, &oci.Spec{}))

@@ -287,6 +287,21 @@ func TestCheckParamRejectsMisplacedKernelCmdline(t *testing.T) {
 		}
 	}
 
+	t.Run("guest PCP on direct requests", func(t *testing.T) {
+		pcp := map[string]string{key: `["sysctl.vm.percpu_pagelist_high_fraction=128"]`}
+		req := &cubebox.RunCubeSandboxRequest{
+			Containers: []*cubebox.ContainerConfig{container("c0", pcp)},
+		}
+		assert.NoError(t, checkParam(ctx, req))
+
+		req.Containers = []*cubebox.ContainerConfig{container("c0", nil), container("c1", pcp)}
+		assert.True(t, ret.IsErrorCode(checkParam(ctx, req), errorcode.ErrorCode_InvalidParamFormat))
+
+		pcp[key] = `["sysctl.vm.percpu_pagelist_auto_tune=0","sysctl.vm.percpu_pagelist_high_max=256"]`
+		req.Containers = []*cubebox.ContainerConfig{container("c0", pcp)}
+		assert.True(t, ret.IsErrorCode(checkParam(ctx, req), errorcode.ErrorCode_InvalidParamFormat))
+	})
+
 	t.Run("sandbox level rejected", func(t *testing.T) {
 		err := checkParam(ctx, &cubebox.RunCubeSandboxRequest{
 			Annotations: map[string]string{key: `["damon_reclaim.enabled=Y"]`},
