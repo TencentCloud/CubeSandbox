@@ -37,10 +37,22 @@ The router and the capability declaration are generated from the same table
 (`CubeShim/shim/src/capabilities.rs`), and a unit test fails if one lists an action
 the other does not.
 
+The fork-based snapshot path is exposed on the companion `ShimExtService`
+(`CubeShim/protoc/protos/shim_ext.proto`) as `SnapshotPause`, `Snapshot`,
+`SnapshotResume` and `SnapshotRenew`, and announced with the `ext.snapshot_fork`
+capability. Those RPCs leave the Task.Update `SnapshotCapture` / `SnapshotResume`
+behaviour unchanged for older Cubelets; Cubelet uses the extension RPCs when the
+shim declares the capability.
+
+`PauseSnapshotResume` on the same service resumes a VM kept paused by
+`PauseToSnapshot` with `keep_vm=true` (announced by
+`update.pause_to_snapshot.keep_vm`). Without that flag `PauseToSnapshot` keeps
+its historical behaviour of deleting the VM before returning.
+
 | Action | Capability | Description |
 |--------|-----------|-------------|
 | `RollbackSnapshot` | `update.rollback_snapshot` | Roll back a running sandbox VM to a previously taken snapshot. See [rollback-snapshot.md](./rollback-snapshot.md). |
-| `PauseToSnapshot` | `update.pause_to_snapshot` | Pause the VM into a Cubelet-provided snapshot destination (`cube.shimapi.update.pause.snapshot_config`). |
+| `PauseToSnapshot` | `update.pause_to_snapshot` (`+ .keep_vm`) | Pause the VM into a Cubelet-provided snapshot destination (`cube.shimapi.update.pause.snapshot_config`). With `keep_vm=true` the paused VM stays alive until Cubelet deletes or resumes it. |
 | `CheckPauseAllowed` | `update.check_pause_allowed` | Cheap open-exec preflight before Pause: same busy refusal, no freeze, no artifact. |
 | `SnapshotCapture` | `update.snapshot_capture` (`+ .fs_only`) | Capture memory and rootfs inside one freeze window (`cube.shimapi.update.snapshot.capture_config`). |
 | `SnapshotResume` | `update.snapshot_capture` | Release the freeze window Cubelet is holding (`cube.shimapi.update.snapshot.id`). |

@@ -53,6 +53,7 @@ func init() {
 // one place instead of being scattered as string literals at the call sites.
 const (
 	decisionCoordinatedCapture  = "coordinated_capture"
+	decisionForkCapture         = "fork_capture"
 	decisionLegacyCapture       = "legacy_capture"
 	decisionFsOnlyRefused       = "fs_only_refused"
 	decisionRootfsResizeRefused = "rootfs_resize_refused"
