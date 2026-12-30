@@ -359,6 +359,31 @@ impl Frontend for UblkServer {
         let tbl = lock_unpoison(&self.shared.table);
         Some(tbl.devices.contains_key(&dev_id))
     }
+
+    fn drain_hook(&self) -> Option<crate::core::DrainHook> {
+        let shared = Arc::clone(&self.shared);
+        Some(Arc::new(move |export_name: &str| {
+            let targets: Vec<(Arc<UblkDeviceRuntime>, Vec<usize>, u32)> = {
+                let tbl = lock_unpoison(&shared.table);
+                tbl.devices
+                    .values()
+                    .filter(|m| m.binding.export == export_name)
+                    .map(|m| {
+                        (
+                            Arc::clone(&m.runtime),
+                            m.worker_indices.clone(),
+                            m.binding.dev_id,
+                        )
+                    })
+                    .collect()
+            };
+            for (runtime, worker_indices, dev_id) in &targets {
+                runtime.mark_stopping();
+                shared.pool.drain_device(worker_indices, *dev_id);
+            }
+            targets.len()
+        }))
+    }
 }
 
 fn probe_kernel_features() -> Result<u64> {
