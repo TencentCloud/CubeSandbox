@@ -1358,6 +1358,17 @@ impl MemoryManager {
             }
             let overlay_requested =
                 fast_restore && reflink_overlay::enabled() && !Self::uses_hugepages(config);
+            // The overlay's limits are a quarter of the guest memory layout,
+            // not of the (possibly larger, never shrunk) memory volume.
+            let mem_snapshot: MemoryManagerSnapshotData = snapshot
+                .to_state(MEMORY_MANAGER_SNAPSHOT_ID)
+                .map_err(Error::Restore)?;
+            let layout_bytes: u64 = mem_snapshot
+                .memory_ranges
+                .regions()
+                .iter()
+                .map(|range| range.length)
+                .sum();
             // Reflink-overlay restore: when the snapshot is a reflink clone of
             // the shared template base volume, map the warm base instead and
             // copy the clone's dirty set on top of it (below, before the
@@ -1370,7 +1381,7 @@ impl MemoryManager {
             // Without an overlay the clone itself is mapped (the legacy share-map
             // path), whichever reason kept the overlay out.
             let overlay_probe = if overlay_requested {
-                reflink_overlay::prepare(memory_file_target.path())
+                reflink_overlay::prepare(memory_file_target.path(), layout_bytes)
             } else {
                 Ok(None)
             };
@@ -1408,10 +1419,6 @@ impl MemoryManager {
             } else {
                 None
             };
-
-            let mem_snapshot: MemoryManagerSnapshotData = snapshot
-                .to_state(MEMORY_MANAGER_SNAPSHOT_ID)
-                .map_err(Error::Restore)?;
 
             let mm = MemoryManager::new(
                 vm,

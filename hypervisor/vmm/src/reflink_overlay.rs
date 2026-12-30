@@ -67,7 +67,9 @@
 //! the template base and start without the overlay pages.
 //!
 //! The whole path is gated by the `CUBE_VMM_REFLINK_OVERLAY_RESTORE`
-//! environment switch ([`enabled`]), which is off unless set.
+//! environment switch ([`enabled`]), which is off unless set, and by the
+//! filesystem: the clone must be on XFS (`fstatfs`), the only filesystem
+//! whose FIEMAP physical addresses this module trusts.
 
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom};
@@ -188,19 +190,35 @@ pub struct OverlayRestoreSources {
 /// volume can be mapped instead. The caller checks [`enabled`] first; this
 /// only looks at the files.
 ///
+/// `layout_bytes` is the size of the saved guest memory layout. The two
+/// quarter limits are computed against `min(clone length, layout_bytes)`:
+/// an external volume is never shrunk, so it can be larger than the layout,
+/// and a limit against the whole volume would be diluted by that difference.
+///
 /// `Ok(None)` means the overlay is not applicable and the caller should
 /// restore the snapshot file itself; `Err` carries the reason why a suspected
 /// clone/base pair was rejected.
-pub fn prepare(snap_path: &Path) -> Result<Option<OverlayRestore>, String> {
+pub fn prepare(snap_path: &Path, layout_bytes: u64) -> Result<Option<OverlayRestore>, String> {
     let base_path = match base_volume_candidate(snap_path) {
         Some(p) => p,
         None => return Ok(None),
     };
     let snap_file = File::open(snap_path).map_err(|e| format!("open clone: {}", e))?;
+    // Everything below equates "same physical block" with "same content",
+    // which only holds where FIEMAP reports real block addresses. The same
+    // directory layout is also used on other backends (JuiceFS clones by
+    // copy_file_range), and a filesystem answering FIEMAP with synthetic
+    // addresses would classify a written extent as shared. XFS only.
+    match on_xfs(&snap_file) {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(e) => return Err(format!("fstatfs clone: {}", e)),
+    }
     let snap_len = snap_file
         .metadata()
         .map_err(|e| format!("stat clone: {}", e))?
         .len();
+    let limit_basis = snap_len.min(layout_bytes);
     // Residency is sampled before the extent map, and the order is
     // load-bearing. Writeback moves a page out of the resident set (once
     // reclaimed) and into the extent map, never the other way round, so
@@ -214,15 +232,15 @@ pub fn prepare(snap_path: &Path) -> Result<Option<OverlayRestore>, String> {
     // FIEMAP alone would under-copy). Only a sync of the clone - a real
     // writeback on the resume path - could tell the two apart, and the
     // second case could not take the overlay anyway. Fall back instead.
-    let resident_limit = snap_len / MAX_TRUSTED_RESIDENT_DIVISOR;
+    let resident_limit = limit_basis / MAX_TRUSTED_RESIDENT_DIVISOR;
     let resident = match resident_ranges(&snap_file, snap_len, resident_limit)
         .map_err(|e| format!("mincore clone: {}", e))?
     {
         Some(ranges) => ranges,
         None => {
             return Err(format!(
-                "more than 1/{} of the {} clone is resident: dirty set cannot be determined without a sync",
-                MAX_TRUSTED_RESIDENT_DIVISOR, snap_len
+                "more than 1/{} of the {} clone (layout {} bytes) is resident: dirty set cannot be determined without a sync",
+                MAX_TRUSTED_RESIDENT_DIVISOR, snap_len, layout_bytes
             ))
         }
     };
@@ -256,10 +274,10 @@ pub fn prepare(snap_path: &Path) -> Result<Option<OverlayRestore>, String> {
     non_base.extend(resident);
     let dirty = coalesce_ranges(non_base);
     let dirty_bytes: u64 = dirty.iter().map(|(_, l)| *l).sum();
-    if dirty_bytes > snap_len / MAX_DIRTY_DIVISOR {
+    if dirty_bytes > limit_basis / MAX_DIRTY_DIVISOR {
         return Err(format!(
-            "dirty set {} bytes covers more than 1/{} of the {} clone",
-            dirty_bytes, MAX_DIRTY_DIVISOR, snap_len
+            "dirty set {} bytes covers more than 1/{} of the {} clone (layout {} bytes)",
+            dirty_bytes, MAX_DIRTY_DIVISOR, snap_len, layout_bytes
         ));
     }
 
@@ -369,6 +387,20 @@ impl OverlayRestoreSources {
     }
 }
 
+// Magic of the only filesystem whose FIEMAP output this module relies on.
+const XFS_SUPER_MAGIC: libc::c_long = 0x5846_5342;
+
+/// Whether `file` lives on XFS.
+fn on_xfs(file: &File) -> io::Result<bool> {
+    let mut st: libc::statfs64 = unsafe { std::mem::zeroed() };
+    // SAFETY: `st` is a valid, zeroed `statfs64` buffer.
+    let ret = unsafe { libc::fstatfs64(file.as_raw_fd(), &mut st) };
+    if ret != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(st.f_type == XFS_SUPER_MAGIC)
+}
+
 /// Locate the reflink base volume of a pause snapshot clone. With the xfs
 /// storage backend the shared base lives in the same objects directory and is
 /// named exactly like the directory itself.
@@ -419,8 +451,12 @@ pub fn classify_extents(snap: &[Extent], base: &[Extent]) -> ExtentClasses {
         let idx = base.partition_point(|b| b.logical + b.length <= ext.logical);
         let matches_base = idx < base.len() && {
             let b = &base[idx];
+            // Physical 0 is not a block: on XFS it is a delalloc extent, on
+            // other filesystems possibly a synthetic address.
             ext.logical >= b.logical
                 && ext.logical + ext.length <= b.logical + b.length
+                && ext.physical != 0
+                && b.physical != 0
                 && ext.physical == b.physical + (ext.logical - b.logical)
         };
         if matches_base {
@@ -735,6 +771,30 @@ mod tests {
         let c = classify_extents(&[ext(8192, 700 * 4096, 4096)], &base2);
         assert!(!c.any_base);
         assert_eq!(c.non_base, vec![(8192, 4096)]);
+        // A zero physical address is not a block, whatever the other side says.
+        let c = classify_extents(&[ext(0, 0, 4096)], &[ext(0, 0, 4096)]);
+        assert!(!c.any_base);
+        assert_eq!(c.non_base, vec![(0, 4096)]);
+    }
+
+    #[test]
+    fn prepare_is_not_applicable_off_xfs() {
+        // A base/clone pair by layout only (no reflink needed): off XFS the
+        // overlay is not even attempted. On an XFS temp dir the other tests
+        // cover the positive side.
+        let dir = std::env::temp_dir().join(format!("reflink-overlay-fs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (base, snap) = (dir.join("obj"), dir.join("obj-snap-memory"));
+        std::fs::write(&base, vec![0u8; 64]).unwrap();
+        std::fs::write(&snap, vec![0u8; 64]).unwrap();
+        let file = File::open(&snap).unwrap();
+        if on_xfs(&file).unwrap() {
+            eprintln!("skipping: temp dir is on XFS");
+        } else {
+            let overlay = prepare(&snap, 64).unwrap();
+            assert!(overlay.is_none());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -976,7 +1036,7 @@ mod tests {
         // (Written last: a sync of this file would write it back too.)
         write_page(&snap, page, 32, 0x40, false);
 
-        let overlay = prepare(&snap).unwrap_or_else(|reason| {
+        let overlay = prepare(&snap, FIXTURE_PAGES * page).unwrap_or_else(|reason| {
             panic!("prepare rejected a clone of an intact base: {}", reason)
         });
         let overlay = overlay.expect("a reflink clone of the base takes the overlay path");
@@ -1008,7 +1068,7 @@ mod tests {
         // clone no longer shares it: either the overlay is rejected, or
         // that region is copied from the clone.
         write_page(&base, page, 64, 0xff, true);
-        match prepare(&snap) {
+        match prepare(&snap, FIXTURE_PAGES * page) {
             Err(reason) => eprintln!("modified base rejected: {}", reason),
             Ok(None) => eprintln!("modified base: overlay not applicable"),
             Ok(Some(overlay)) => {
@@ -1033,7 +1093,7 @@ mod tests {
         let Some((dir, base, snap, page)) = cloned_fixture("hole", FIXTURE_PAGES / 2) else {
             return;
         };
-        let overlay = prepare(&snap).unwrap_or_else(|reason| {
+        let overlay = prepare(&snap, FIXTURE_PAGES * page).unwrap_or_else(|reason| {
             panic!(
                 "prepare rejected a clone of an intact sparse base: {}",
                 reason
@@ -1045,7 +1105,7 @@ mod tests {
         // touching any block the clone shares: no clone extent can reveal
         // it, only the base's coverage does.
         write_page(&base, page, 96, 0xff, true);
-        match prepare(&snap) {
+        match prepare(&snap, FIXTURE_PAGES * page) {
             Err(reason) => assert!(reason.contains("hole"), "unexpected reason: {}", reason),
             Ok(_) => panic!("a base written into a clone hole was accepted"),
         }
@@ -1066,7 +1126,7 @@ mod tests {
         w.sync_all().unwrap();
         unsafe { libc::posix_fadvise(w.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
         drop(w);
-        match prepare(&snap) {
+        match prepare(&snap, FIXTURE_PAGES * page) {
             Err(reason) => {
                 assert!(
                     reason.contains("covers more than"),
@@ -1075,6 +1135,33 @@ mod tests {
                 )
             }
             Ok(_) => panic!("a clone with a large dirty set was accepted"),
+        }
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn prepare_limits_are_based_on_the_layout_not_the_volume() {
+        let Some((dir, _base, snap, page)) = cloned_fixture("layout", FIXTURE_PAGES) else {
+            return;
+        };
+        // 20 pages written back and evicted: a quarter of the 128-page
+        // volume, but over a quarter of a 64-page guest layout.
+        let mut w = std::fs::OpenOptions::new().write(true).open(&snap).unwrap();
+        w.seek(SeekFrom::Start(0)).unwrap();
+        w.write_all(&vec![0x80u8; (20 * page) as usize]).unwrap();
+        w.sync_all().unwrap();
+        unsafe { libc::posix_fadvise(w.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        drop(w);
+        let overlay = prepare(&snap, FIXTURE_PAGES * page)
+            .unwrap_or_else(|reason| panic!("layout equal to the volume rejected: {}", reason));
+        assert!(overlay.is_some());
+        match prepare(&snap, FIXTURE_PAGES / 2 * page) {
+            Err(reason) => assert!(
+                reason.contains("covers more than"),
+                "unexpected reason: {}",
+                reason
+            ),
+            Ok(_) => panic!("a dirty set over a quarter of the layout was accepted"),
         }
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
@@ -1091,7 +1178,7 @@ mod tests {
             std::fs::read(&snap).unwrap().len() as u64,
             FIXTURE_PAGES * page
         );
-        match prepare(&snap) {
+        match prepare(&snap, FIXTURE_PAGES * page) {
             Err(reason) => assert!(
                 reason.contains("is resident"),
                 "unexpected reason: {}",

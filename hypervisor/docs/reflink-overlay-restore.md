@@ -52,7 +52,14 @@ Environment="CUBE_VMM_REFLINK_OVERLAY_RESTORE=1"
   with the same length. Otherwise the restore logs
   `reflink-overlay restore not applicable (...)` and takes the legacy path.
 - XFS with reflink support (the fast path is built on `FIEMAP` and
-  reflink-shared extents). Other filesystems fall back.
+  reflink-shared extents). `prepare()` checks the clone's filesystem with
+  `fstatfs` and does not attempt the overlay anywhere else: a filesystem that
+  answers `FIEMAP` with synthetic block addresses (a FUSE-based backend using
+  the same directory layout) would otherwise look like a fully shared clone.
+  Other filesystems fall back.
+- The dirty-set and residency limits are a quarter of the saved guest memory
+  layout, not of the memory volume (an external volume is never shrunk, so it
+  can be larger).
 - The VMM seccomp filter must allow `fiemap` and `mincore` (the shipped filter
   does).
 
