@@ -71,9 +71,7 @@ def _require_host_mount_backend(request, sdk_backend, sdk_e2e_config):
     silently ignores the host-mount metadata, creating the sandbox and failing
     the test spuriously. Skip the same cases ``sdk_sandbox`` would.
 
-    An empty ``host-mount`` list is a no-op even when CubeMaster has the
-    feature switched off, so that case only needs a backend that understands
-    the annotation.
+    Empty ``host-mount`` lists are no-ops and only require backend support.
     """
     marker = request.node.get_closest_marker("sandbox_create_options")
     metadata = {}

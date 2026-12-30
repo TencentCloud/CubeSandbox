@@ -923,8 +923,7 @@ func checkAndGetHostDirVolumeSource(src *types.HostDirVolumeSources, out *cubebo
 	if src == nil {
 		return nil
 	}
-	// The enable_host_mount switch is enforced once in injectHostDirMounts,
-	// which runs before checkAndGetVolumes on every ConstructCubeletReq.
+	// Switch enforcement happens earlier in injectHostDirMounts.
 	for _, s := range src.VolumeSources {
 		if s.Name == "" {
 			return errors.New("host_dir volume source name must not be empty")

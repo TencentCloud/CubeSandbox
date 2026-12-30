@@ -250,8 +250,8 @@ with Sandbox.create() as sb:
 
 ### 宿主机目录挂载
 
-宿主机目录挂载默认关闭。使用前请将 CubeMaster `extra_conf.enable_host_mount` 设为 `true`
-（Helm：`hostMount.enabled=true`）。开关关闭时请求会失败，错误为 `host-mount is disabled`。
+宿主机目录挂载默认关闭，使用前需在 CubeMaster 中开启
+`extra_conf.enable_host_mount: true`（Helm：`hostMount.enabled=true`）。
 
 ```python
 import json

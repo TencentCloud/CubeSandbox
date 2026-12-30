@@ -1,13 +1,7 @@
 # Copyright (c) 2026 Tencent Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Default-off host-mount switch coverage.
-
-The rest of ``cases/host-mount/`` skips when CubeMaster has
-``extra_conf.enable_host_mount`` left at false. These cases run on that
-stock cluster: a real mount request must fail with the disabled error, and
-an empty list must still create a normal sandbox.
-"""
+"""Verify default-off host-mount behavior: real mounts fail, empty lists succeed."""
 
 from __future__ import annotations
 

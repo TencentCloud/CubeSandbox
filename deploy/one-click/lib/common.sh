@@ -2998,10 +2998,7 @@ restore_volume_plugin_config_from_upgrade_backup() {
   done
 }
 
-# restore_host_mount_config_from_upgrade_backup: on upgrade, carry the previous
-# extra_conf.enable_host_mount state into the new CubeMaster/conf.yaml through
-# CubeMaster's YAML-aware staging helper. An explicit boolean is preserved; a
-# missing/null key stays absent so CubeMaster's legacy default applies.
+# restore_host_mount_config_from_upgrade_backup: preserve extra_conf.enable_host_mount across upgrades.
 restore_host_mount_config_from_upgrade_backup() {
   local install_prefix="$1"
   local install_mode="$2"

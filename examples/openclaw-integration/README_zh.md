@@ -35,7 +35,7 @@ CubeMaster ──► Cubelet ──► KVM MicroVM
 | **网络策略** | 支持出口 CIDR 白名单/黑名单及完全断网模式 |
 | **暂停与恢复** | 快照运行中的沙箱，之后恢复（有状态复用） |
 | **文件 I/O** | 通过 `sandbox.files` 读写沙箱内文件 |
-| **宿主机挂载** | 通过 metadata 将宿主机目录挂载到沙箱。需要先打开 CubeMaster `extra_conf.enable_host_mount`（默认关闭）。 |
+| **宿主机挂载** | 通过 metadata 将宿主机目录挂载到沙箱（需在 CubeMaster 开启） |
 
 ## 3. 前置条件
 
@@ -142,7 +142,7 @@ Skill 文件位于 `examples/openclaw-integration/skills/cube-sandbox/SKILL.md`�
 | 断网 | `Sandbox.create(allow_internet_access=False)` |
 | CIDR 白名单 | `Sandbox.create(network={"allow_out": [...]})` |
 | CIDR 黑名单 | `Sandbox.create(network={"deny_out": [...]})` |
-| 宿主机挂载 | `Sandbox.create(metadata={"host-mount": ...})`。需要先打开 CubeMaster `extra_conf.enable_host_mount`。 |
+| 宿主机挂载 | `Sandbox.create(metadata={"host-mount": ...})` |
 
 ## 7. 常见问题
 

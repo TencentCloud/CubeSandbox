@@ -151,8 +151,7 @@ volume_plugins:
     type: binary
     binary_path: /usr/local/services/cubetoolbox/CubeMaster/plugin/cube-volume-juicefs
 
-# Host directory mounts via metadata["host-mount"]. Disabled by default.
-# Set enable_host_mount: true and restart CubeMaster to accept host-mount requests.
+# Host directory mounts (disabled by default; restart CubeMaster after changes).
 extra_conf:
   enable_host_mount: false
   allowed_host_mount_prefixes:

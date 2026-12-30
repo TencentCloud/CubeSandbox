@@ -1247,8 +1247,6 @@ func TestCloneAgent_SourceNotFound(t *testing.T) {
 
 // ── wrapCMError tests ───────────────────────────────────────────────────────
 
-// TestHostMountDisabledAgentHubError verifies host-mount disabled errors map
-// to an HTTP 400 with the operator-facing prerequisite message.
 func TestHostMountDisabledAgentHubError(t *testing.T) {
 	disabled := &cubemaster.CMError{
 		RetCode: 130400,

@@ -213,7 +213,7 @@ kubectl -n cube-system exec deploy/cube-cubemastercli -- \
 
 ### Sandbox create fails with `host-mount is disabled`
 
-Host directory mounts are off by default. Enable them and upgrade:
+Host directory mounts are disabled by default. Enable them with Helm:
 
 ```bash
 helm upgrade --install cube ./deploy/kubernetes/chart \
@@ -221,7 +221,7 @@ helm upgrade --install cube ./deploy/kubernetes/chart \
   --set hostMount.enabled=true
 ```
 
-Confirm CubeMaster `conf.yaml` contains `extra_conf.enable_host_mount: true`. The host path must also sit under `allowed_host_mount_prefixes` (default `/data/shared/`) and exist on the scheduled compute node.
+Also make sure `hostPath` is under `allowed_host_mount_prefixes` (default `/data/shared/`) and exists on the compute node.
 
 ### `cube-net-init` fails
 

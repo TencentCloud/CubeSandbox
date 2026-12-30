@@ -1276,10 +1276,7 @@ const (
 	HostdirMountKey = "host-mount"
 )
 
-// Host directories for OpenClaw shared-files persistence.
-// Requires CubeMaster extra_conf.enable_host_mount=true and a path under
-// allowed_host_mount_prefixes (default: /data/shared/).
-// Vars so unit tests can point them at a temporary directory.
+// Host directories for OpenClaw shared-files persistence (var for test overrides).
 var (
 	openclawHostStateRoot    = "/data/shared/agenthub/openclaw"
 	openclawHostSnapshotRoot = "/data/shared/agenthub/openclaw-snapshots"

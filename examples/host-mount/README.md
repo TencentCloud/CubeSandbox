@@ -45,17 +45,11 @@ Cubelet host node
 
 ### Enable the feature
 
-Host mounts are off until CubeMaster is configured with
-`extra_conf.enable_host_mount: true`. A create request that still sends
-`metadata["host-mount"]` is rejected with:
+Host mounts are disabled by default. Enable them in CubeMaster before running
+this example:
 
-```text
-host-mount is disabled: set extra_conf.enable_host_mount to true in CubeMaster configuration
-```
-
-**One-click / systemd:** edit
-`/usr/local/services/cubetoolbox/CubeMaster/conf.yaml` (repository source:
-`configs/single-node/cubemaster.yaml` or `CubeMaster/conf.yaml`):
+**One-click / systemd:** set `extra_conf.enable_host_mount: true` in
+`/usr/local/services/cubetoolbox/CubeMaster/conf.yaml` and restart CubeMaster:
 
 ```yaml
 extra_conf:
@@ -64,14 +58,11 @@ extra_conf:
     - "/data/shared/"
 ```
 
-Then restart CubeMaster:
-
 ```bash
 sudo systemctl restart cube-sandbox-cubemaster.service
 ```
 
-**Kubernetes / Helm:** set `hostMount.enabled: true` and upgrade the release
-(see `docs/guide/kubernetes/install.md`):
+**Kubernetes / Helm:** set `hostMount.enabled=true` and upgrade the release:
 
 ```bash
 helm upgrade --install cube ./deploy/kubernetes/chart \

@@ -54,7 +54,7 @@ All env vars can be overridden by the corresponding flag.
 | `-w`, `--warmup` | `0` | Warmup rounds before measurement |
 | `-m`, `--mode` | `create-delete` | `create-delete` or `create-only` |
 | `-o`, `--output` | *(none)* | Export JSON report to file |
-| `--host-mount` | *(none)* | Host mount list as a JSON array. Requires CubeMaster `extra_conf.enable_host_mount: true` (disabled by default). |
+| `--host-mount` | *(none)* | Host mount list as a JSON array (requires host-mount enabled on CubeMaster) |
 | `--network-policy`, `-np` | `none` | Network policy on create: `none` (no rules) or `rules` (create with egress rules) |
 | `--api-url` | *(env)* | CubeAPI base URL |
 | `--api-key` | *(env)* | API key |

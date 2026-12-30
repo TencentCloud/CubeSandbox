@@ -179,9 +179,8 @@ redis:
 #     bucket: https://bucket.example.com/cubestor
 #     existingSecret: cube-cubestor-object  # keys: access-key, secret-key
 
-# Host directory mounts (metadata["host-mount"]) are disabled by default on
-# fresh installs. Leave hostMount.enabled unset only for real `helm upgrade`;
-# offline/GitOps renders must set it explicitly.
+# Optional: enable host directory mounts (disabled by default on fresh installs;
+# set explicitly for offline/GitOps renders).
 # hostMount:
 #   enabled: true
 

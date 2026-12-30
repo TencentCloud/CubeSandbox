@@ -102,9 +102,7 @@ assert_invalid_switch 'hostMount.enabled=1' --set hostMount.enabled=1
 assert_invalid_switch 'non-map hostMount' --set hostMount=false
 assert_invalid_switch 'unknown hostMount key' --set hostMount.enable=true
 
-# Offline `helm template --is-upgrade` cannot read the live Secret and must ask
-# for an explicit switch instead of silently rendering false; explicit values
-# render normally.
+# Offline --is-upgrade requires explicit hostMount.enabled.
 if render --is-upgrade > "$TMP_DIR/upgrade.yaml" 2> "$TMP_DIR/upgrade.err"; then
   echo "expected offline --is-upgrade without hostMount.enabled to fail" >&2
   exit 1
@@ -118,8 +116,7 @@ assert_enable_host_mount "$TMP_DIR/upgrade-off.yaml" false
 render --is-upgrade --set hostMount.enabled=true > "$TMP_DIR/upgrade-on.yaml"
 assert_enable_host_mount "$TMP_DIR/upgrade-on.yaml" true
 
-# Pure helper: preserve explicit booleans (including YAML comments/case), keep
-# a missing/null key absent (empty string), and fail on malformed/non-boolean.
+# Helper extraction cases.
 assert_helper_value absent '' 'common:
   http_port: 8089
 '
@@ -143,9 +140,7 @@ assert_helper_fails malformed-yaml 'cannot parse live cube-master-config' 'extra
 assert_helper_fails extra-conf-scalar 'extra_conf must be a mapping' 'extra_conf: nope
 '
 
-# Guard: upgrade preserves the live cube-master-config value unless the
-# operator sets hostMount.enabled explicitly, and the default values file must
-# not pin enabled=false (otherwise explicit false cannot be told from omitted).
+# Guard: helper preserves live value on upgrade and values.yaml leaves enabled unset.
 python3 - "$CHART_DIR/templates/_helpers.tpl" "$CHART_DIR/values.yaml" <<'PY'
 import pathlib, re, sys
 helpers = pathlib.Path(sys.argv[1]).read_text()

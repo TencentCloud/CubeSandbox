@@ -885,9 +885,7 @@ strings, so invalid shapes fail rendering instead of inverting the value.
 {{- end -}}
 
 {{/*
-Return the explicit extra_conf.enable_host_mount from a live CubeMaster conf:
-"true", "false", or "" when the key is absent/null (keep it omitted so
-CubeMaster's legacy default applies). Fails on malformed YAML or a non-boolean.
+Extract extra_conf.enable_host_mount from conf.yaml: "true", "false", or "" if unset/null.
 */}}
 {{- define "cube.hostMountValueFromConf" -}}
 {{- $conf := index . "conf" -}}
@@ -911,14 +909,8 @@ CubeMaster's legacy default applies). Fails on malformed YAML or a non-boolean.
 {{- end -}}
 
 {{/*
-Host-mount switch. Fresh installs default to false when hostMount.enabled is
-omitted. On a real helm upgrade, if hostMount.enabled is omitted, preserve the
-state already rendered into the live cube-master-config Secret: an explicit
-true/false is kept, and a pre-switch config without the key stays without the
-key (CubeMaster's legacy default applies). Offline/GitOps renders cannot read
-the live Secret; set hostMount.enabled explicitly there.
-Type-strict: hostMount must be a map and hostMount.enabled must be a real
-boolean. A string "false" from --set-string must not enable host binds.
+Resolve enable_host_mount: explicit hostMount.enabled wins; upgrades preserve
+the live Secret value when unset; fresh installs default to "false".
 */}}
 {{- define "cube.hostMountEnabled" -}}
 {{- $hm := .Values.hostMount -}}

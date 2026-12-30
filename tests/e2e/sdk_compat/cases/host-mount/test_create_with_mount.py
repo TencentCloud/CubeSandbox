@@ -66,11 +66,9 @@ def _provision_host_dirs(sdk_backend, sdk_e2e_config):
 
     Autouse function-scoped fixtures run before an explicitly requested fixture
     such as ``sdk_sandbox``, so the directories are in place by the time the
-    marker-driven create happens. Delegates the skip decision to the shared
-    ``skip_if_host_mount_unavailable`` helper (the same conditions
-    ``sdk_sandbox`` applies, including CubeMaster enablement), so a later
-    gating condition added there is picked up here automatically instead of
-    drifting. Provisioning is memoized per
+    marker-driven create happens. Delegates the skip decision to
+    ``skip_if_host_mount_unavailable`` so gating stays in sync with
+    ``sdk_sandbox``. Provisioning is memoized per
     backend: only the first test in the module pays the throwaway-sandbox boot;
     the rest reuse the persisted host dirs.
     """

@@ -16,10 +16,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// StageHostMountFile carries extra_conf.enable_host_mount from installedPath
-// into stagedPath on upgrade. A missing key, a null value, or a missing
-// installed file leaves the key absent so CubeMaster's legacy default applies;
-// an explicit boolean is preserved.
+// StageHostMountFile merges extra_conf.enable_host_mount from installedPath into stagedPath in place.
 func StageHostMountFile(stagedPath, installedPath string) error {
 	info, err := os.Stat(stagedPath)
 	if err != nil {
@@ -46,9 +43,9 @@ func StageHostMountFile(stagedPath, installedPath string) error {
 	return writeHostMountStageFile(stagedPath, out, info)
 }
 
-// StageHostMountBytes returns staged with extra_conf.enable_host_mount carried
-// over from installed. A nil installed slice means there is no prior config
-// (fresh install) and returns staged unchanged.
+// StageHostMountBytes returns staged with extra_conf.enable_host_mount synced from installed.
+// Preserves an explicit boolean, removes the key if absent/null in installed,
+// and returns staged unchanged if installed is nil.
 func StageHostMountBytes(staged, installed []byte) ([]byte, error) {
 	stagedDoc, err := parseHostMountMappingDoc(staged)
 	if err != nil {
@@ -206,7 +203,7 @@ func writeHostMountStageFile(path string, data []byte, info os.FileInfo) error {
 		return err
 	}
 	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
-		// Best effort: installers run as root and the staged file is root-owned.
+		// Best-effort ownership preservation.
 		_ = os.Chown(tmpName, int(stat.Uid), int(stat.Gid))
 	}
 	if err := os.Rename(tmpName, path); err != nil {

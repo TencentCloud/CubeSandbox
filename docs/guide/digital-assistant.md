@@ -94,9 +94,8 @@ Only a not-found is rewritten this way. Other failures to use the selected templ
 
 ## Persistence modes
 
-The WebUI defaults new assistants to **Full Snapshot**. That mode stores state in the sandbox rootfs and does not use host-mount.
-
-**File Sharing** mounts the OpenClaw state directory from the Cubelet host (`/data/shared/agenthub/openclaw/...`) into the sandbox. CubeMaster disables host-mount by default on fresh installs, so File Sharing create and clone fail until an operator sets `extra_conf.enable_host_mount: true` (Helm: `hostMount.enabled=true`) and restarts CubeMaster. On Kubernetes, also ensure the CubeOps Pod shares `/data/shared` with compute nodes and sets `AGENTHUB_HOST_MOUNT_NODE_ID` / `CUBE_SANDBOX_NODE_IP` so AgentHub can prepare and pin the mount; the stock chart does not mount `hostPaths.dataShared` into `cube-ops`. CubeOps returns HTTP `400` with the prerequisite when the switch is off. The WebUI inherits the persistence mode of a selected published template; API callers must send `persistenceMode` explicitly (CubeOps defaults to `full_snapshot` when omitted).
+- **Full Snapshot (default):** stores assistant state in the sandbox rootfs and works out of the box without host-mount.
+- **File Sharing:** stores OpenClaw state on the host via host-mount. Because host-mount is disabled by default on fresh installs, enable `extra_conf.enable_host_mount: true` (Helm: `hostMount.enabled=true`) on CubeMaster before using this mode. On Kubernetes, CubeOps also needs shared access to `/data/shared` with compute nodes.
 
 ## Environment Variables
 

@@ -276,9 +276,8 @@ you stop iterating early.
 
 ### Host-directory mount
 
-Host mounts are disabled by default. Set CubeMaster `extra_conf.enable_host_mount: true`
-(Helm: `hostMount.enabled=true`) before using this API. A request sent while the
-switch is off fails with `host-mount is disabled`.
+Host mounts are disabled by default; enable `extra_conf.enable_host_mount: true`
+(Helm: `hostMount.enabled=true`) on CubeMaster before using this API.
 
 ```python
 import json

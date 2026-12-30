@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026 Tencent. All rights reserved.
 #
-# Upgrade preservation delegates CubeMaster/conf.yaml switch handling to
-# `cubemastercli config stage`; this test covers the installer wiring.
+# Tests installer wiring for host-mount upgrade preservation.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -41,8 +40,7 @@ extra_conf:
 YAML
 }
 
-# Upgrade: invokes cubemastercli config stage with the new staged config and
-# the backed-up installed config.
+# Upgrade: delegates to cubemastercli config stage.
 prefix="${TMP_DIR}/upgrade"
 backup="${prefix}/.backup/upgrade-test"
 log="${TMP_DIR}/upgrade.log"

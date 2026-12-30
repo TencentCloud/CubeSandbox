@@ -154,14 +154,14 @@ redis:
 
 **Host directory mounts**
 
-`metadata["host-mount"]` is disabled by default on fresh installs. Enable it in `runtime-values.yaml` and upgrade the release so CubeMaster reloads its config Secret:
+Host directory mounts (`metadata["host-mount"]`) are disabled by default. To enable them, set the following in `runtime-values.yaml`:
 
 ```yaml
 hostMount:
   enabled: true
 ```
 
-Or pass `--set hostMount.enabled=true` on `helm upgrade`. The value must be a boolean; `--set-string hostMount.enabled=false` is rejected. The chart writes `extra_conf.enable_host_mount` into CubeMaster `conf.yaml`. On a real `helm upgrade` (with cluster access), leaving `hostMount.enabled` unset keeps the state already rendered into the live `cube-master-config` Secret: an explicit `true`/`false` is preserved, and a pre-switch config without the key stays without it (CubeMaster's legacy enabled default applies). Offline/GitOps renders (`helm template`, Argo CD, Flux) cannot read the live Secret and must set `hostMount.enabled` explicitly (set `true` to keep host-mount on an existing cluster); `helm template --is-upgrade` without an explicit value fails and asks for it. Compute nodes already mount `hostPaths.dataShared` (default `/data/shared`) into the `cube-node` Pod; create the host directories there before creating sandboxes. With the switch off, CubeMaster rejects host-mount requests with `host-mount is disabled: set extra_conf.enable_host_mount to true in CubeMaster configuration`.
+Create the target directories under `hostPaths.dataShared` (default `/data/shared`) on compute nodes before mounting them into sandboxes.
 
 **Control-plane PVC configuration**
 

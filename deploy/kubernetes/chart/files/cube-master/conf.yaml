@@ -144,9 +144,7 @@ volume_plugins:
   {{- end }}
   {{- end }}
 
-# Host directory mounts via metadata["host-mount"]. Fresh installs default to
-# false; hostMount.enabled overrides, and real helm upgrades preserve the live
-# value when it is unset.
+# Host directory mounts (disabled by default on fresh installs).
 extra_conf:
 {{- $hostMount := include "cube.hostMountEnabled" . }}
 {{- if $hostMount }}

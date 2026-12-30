@@ -213,7 +213,7 @@ kubectl -n cube-system exec deploy/cube-cubemastercli -- \
 
 ### 创建沙箱报 `host-mount is disabled`
 
-宿主机目录挂载默认关闭。打开开关并升级：
+宿主机目录挂载默认关闭。通过 Helm 开启并升级：
 
 ```bash
 helm upgrade --install cube ./deploy/kubernetes/chart \
@@ -221,7 +221,7 @@ helm upgrade --install cube ./deploy/kubernetes/chart \
   --set hostMount.enabled=true
 ```
 
-确认 CubeMaster `conf.yaml` 中有 `extra_conf.enable_host_mount: true`。`hostPath` 还必须落在 `allowed_host_mount_prefixes`（默认 `/data/shared/`）内，并且在被调度的计算节点上已经存在。
+同时确保 `hostPath` 位于 `allowed_host_mount_prefixes`（默认 `/data/shared/`）内，且该目录在计算节点上已存在。
 
 ### `cube-net-init` 启动失败
 

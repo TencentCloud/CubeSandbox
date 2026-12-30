@@ -449,8 +449,7 @@ func TestHostMountEnabled_LegacyAndExplicit(t *testing.T) {
 	cfg = nil
 	assert.False(t, HostMountEnabled())
 
-	// Pre-switch configs had no extra_conf/enable_host_mount key and host-mount
-	// was always accepted; keep that behavior on upgrade.
+	// Unset key defaults to true for upgrade compatibility.
 	cfg = &Config{}
 	assert.True(t, HostMountEnabled())
 

@@ -40,8 +40,7 @@ with Sandbox.create(metadata={"host-mount": mounts}) as sandbox:
 ## 环境信息
 
 - Cube Sandbox 版本：v0.4.0 或更新版本
-- 部署模式：one-click、裸金属、多机集群或 Kubernetes 部署
-- CubeMaster `extra_conf.enable_host_mount: true`（该功能默认关闭）
+- 部署模式：one-click、裸金属或多机集群部署
 - 宿主机 OS / 内核：运行 Cubelet 的 Linux 宿主机
 - 相关组件：Cubelet、host mount metadata、沙箱命令执行用户
 

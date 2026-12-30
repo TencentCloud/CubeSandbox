@@ -737,10 +737,8 @@ endif
 # Live snapshot E2E (filesystem-only + regression). Requires a running cluster
 # that supports fs-only snapshots:
 #   make e2e-fs-only CUBE_API_URL=http://HOST:3000 CUBE_TEMPLATE_ID=tpl-...
-# This target always passes --run-e2e so the suite fails loudly when the
-# cluster is unreachable or does not advertise fs-only. Note: host_mount-marked
-# cases in these files still skip unless the target CubeMaster has
-# extra_conf.enable_host_mount=true (Helm: hostMount.enabled=true).
+# Passes --run-e2e to fail loudly when unreachable or fs-only is unsupported;
+# host_mount cases still skip when host-mount is disabled on CubeMaster.
 .PHONY: e2e-fs-only
 e2e-fs-only:
 	@test -n "$(CUBE_API_URL)" || (echo "CUBE_API_URL is required" >&2; exit 1)

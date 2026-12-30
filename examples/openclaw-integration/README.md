@@ -39,7 +39,7 @@ CubeMaster ──► Cubelet ──► KVM MicroVM
 | **Network policy** | Support for allow/deny CIDR lists and full air-gap mode |
 | **Pause & resume** | Snapshot a running sandbox and restore it later (stateful reuse) |
 | **File I/O** | Read and write files inside the sandbox via `sandbox.files` |
-| **Host mount** | Mount a host directory into the sandbox via metadata. Requires CubeMaster `extra_conf.enable_host_mount: true` (disabled by default). |
+| **Host mount** | Mount a host directory into the sandbox via metadata (opt-in on CubeMaster) |
 
 ## 3. Prerequisites
 
@@ -151,7 +151,7 @@ The skill file is at `examples/openclaw-integration/skills/cube-sandbox/SKILL.md
 | No internet | `Sandbox.create(allow_internet_access=False)` |
 | CIDR allowlist | `Sandbox.create(network={"allow_out": [...]})` |
 | CIDR denylist | `Sandbox.create(network={"deny_out": [...]})` |
-| Host mount | `Sandbox.create(metadata={"host-mount": ...})`. Requires CubeMaster `extra_conf.enable_host_mount: true`. |
+| Host mount | `Sandbox.create(metadata={"host-mount": ...})` |
 
 ## 7. Troubleshooting
 

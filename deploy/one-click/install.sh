@@ -2602,9 +2602,7 @@ else
   cp -a "${PKG_ROOT}/." "${INSTALL_PREFIX}/"
 fi
 
-# Upgrade: carry the previous extra_conf.enable_host_mount state through
-# CubeMaster's YAML-aware config staging (an explicit boolean is preserved; a
-# legacy missing key stays absent for CubeMaster's legacy default).
+# Preserve previous host-mount switch on upgrade.
 restore_host_mount_config_from_upgrade_backup \
   "${INSTALL_PREFIX}" "${INSTALL_MODE}" "${UPGRADE_BACKUP_DIR:-}"
 

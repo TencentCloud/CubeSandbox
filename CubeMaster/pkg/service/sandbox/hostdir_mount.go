@@ -27,13 +27,9 @@ const (
 	AnnotationHostDirMount = "host-mount"
 )
 
-// errHostMountDisabled is returned when a create request carries host-mount
-// while extra_conf.enable_host_mount is false.
 var errHostMountDisabled = errors.New("host-mount is disabled: set extra_conf.enable_host_mount to true in CubeMaster configuration")
 
-// requireHostMountEnabled is the single host-mount switch gate for new create
-// requests (annotation and host_dir volume paths). Existing sandboxes keep
-// their stored mount spec across pause/resume or cold restart.
+// requireHostMountEnabled gates host-mount on new create requests.
 func requireHostMountEnabled() error {
 	if config.HostMountEnabled() {
 		return nil
@@ -90,9 +86,7 @@ func CreateRequestHasHostMount(req *types.CreateCubeSandboxReq) bool {
 }
 
 func injectHostDirMounts(ctx context.Context, req *types.CreateCubeSandboxReq) error {
-	// createRequestHasHostMount treats empty annotations ("[]" / "null") as
-	// no-ops, but malformed JSON still counts so a disabled cluster rejects an
-	// explicit invalid request before parsing.
+	// Reject non-empty (including malformed) host-mount requests before parsing when disabled.
 	if createRequestHasHostMount(req) {
 		if err := requireHostMountEnabled(); err != nil {
 			return err

@@ -269,7 +269,7 @@ For relevant details, see [Sandbox lifecycle — Operational Notes](lifecycle.md
 
 ### Host directory mounts {#host-mount}
 
-`metadata["host-mount"]` is **disabled by default**. Enable it in CubeMaster `extra_conf`, then restart CubeMaster:
+Host directory mounts (`metadata["host-mount"]`) are **disabled by default**. To enable them, edit `extra_conf` in `CubeMaster/conf.yaml` and restart CubeMaster:
 
 ```yaml
 extra_conf:
@@ -278,15 +278,7 @@ extra_conf:
     - "/data/shared/"
 ```
 
-When the switch is off, a create request that carries `host-mount` (or a `host_dir` volume) fails with:
-
-```text
-host-mount is disabled: set extra_conf.enable_host_mount to true in CubeMaster configuration
-```
-
-The switch gates new create requests (including creates derived from templates and snapshots); existing sandboxes keep their stored host-mount across pause/resume and cold restart.
-
-On Kubernetes, set `hostMount.enabled: true` in Helm values; see [Helm Install](kubernetes/install.md).
+This setting only applies to newly created sandboxes; existing sandboxes keep their mounts across pause/resume and restart. On Kubernetes, set `hostMount.enabled: true` in Helm values — see [Helm Install](kubernetes/install.md).
 
 ## Reading logs
 

@@ -193,10 +193,7 @@ type ExtraConf struct {
 	FsQosMap   map[string]string `yaml:"fs_qos_map"`
 	NetQosList string            `yaml:"net_qos_list"`
 
-	// EnableHostMount turns on metadata["host-mount"] / host_dir_volumes.
-	// Fresh install configs ship enable_host_mount: false explicitly. A nil
-	// pointer means the key is absent from a pre-switch config: keep the
-	// legacy behavior enabled so upgrades do not silently disable host-mount.
+	// EnableHostMount controls host directory mounts. Nil means unset (treated as enabled for upgrade compatibility).
 	EnableHostMount *bool `yaml:"enable_host_mount"`
 
 	// AllowedHostMountPrefixes restricts which host directories can be
@@ -1559,11 +1556,8 @@ func (c *Config) TemplateCenterAddr() string {
 	return ""
 }
 
-// HostMountEnabled reports whether metadata["host-mount"] is accepted.
-// An explicit enable_host_mount value wins. A config that predates the switch
-// (extra_conf or enable_host_mount absent) keeps the legacy enabled behavior so
-// upgrading the binary or config does not silently drop host mounts; new
-// install templates always write enable_host_mount: false explicitly.
+// HostMountEnabled reports whether host-mount requests are allowed.
+// Unset config keys default to true for upgrade compatibility; nil config returns false.
 func HostMountEnabled() bool {
 	c := cfg
 	if c == nil {
