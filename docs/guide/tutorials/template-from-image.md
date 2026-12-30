@@ -367,7 +367,8 @@ are.
 
 | Symptom | Likely cause | Fix |
 |---------|-------------|-----|
-| `phase: PULLING` stuck for a long time | Image pull slow or registry unreachable from cluster nodes | Check network/firewall; for private registries add `--registry-username` / `--registry-password` |
+| `phase: PULLING` stuck for a long time | Image pull slow, registry unreachable from cluster nodes, or the TC process was restarted/OOM-killed mid-build | Check network/firewall and the TC logs for a restart; for private registries add `--registry-username` / `--registry-password` |
+| Job stays `RUNNING` after a TC restart, or later fails with `image pull stalled` / `build was interrupted at phase ...` | Expected: the stale-job sweep takes ~30–40 minutes (`PULLING`) or ~60–70 minutes (other phases) to mark it `FAILED`; the message is a generic stall hint, not a root cause | Wait for the job to turn `FAILED` and retry, or delete the template with `tpl delete --force` (refused while a JFS/cubestor job is active) |
 | Plain HTTP registry pull fails (`server gave HTTP response to HTTPS client`) | Image ref is missing the `http://` prefix | Use `http://harbor.internal:5000/ns/app:tag` |
 | `status: FAILED` in `BUILDING_EXT4` | Build error (disk full, Dockerfile issue, etc.) | Re-run `tpl status --job-id <id> --json` and inspect `last_error` |
 | Failure or timeout in `CREATING_TEMPLATE` | The entrypoint failed or the readiness probe timed out | Run `tpl status --job-id <id>` for the failing step and hint, then `tpl logs --job-id <id> --node <node_id_or_ip>` to inspect the affected node |

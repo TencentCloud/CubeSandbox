@@ -196,11 +196,25 @@ TC 的 `/tc/api/v1/*` 端点不带认证，必须保持在集群内部 / VPC 内
 
 ### 7.2 停滞构建检测
 
-TC 侧 reconciler（`pkg/reconcile`）周期性扫描进度上报停止的 job，并把长期停滞的 job 标记为 `FAILED`。
+TC 侧 reconciler（`pkg/reconcile`）周期性扫描进度上报停止的 job，并把长期停滞的 job 标记为 `FAILED`。这是构建唯一的活性判定：job 表没有 owner 列，也没有独立的存活心跳（§9.4），只要状态上报持续刷新 `updated_at`，就认为构建还活着。
+
+**保守等待是设计选择**：从 job 行看，“构建很慢”“仓库卡住”“TC 已重启”三者没有区别；过早判失败会丢掉仍在进行的工作。
+
+| job 状态 | 停滞阈值（默认） |
+| --- | --- |
+| `PENDING` | 10 分钟 |
+| `RUNNING` + `PULLING` | 30 分钟 |
+| `RUNNING` + 其他阶段 | 1 小时 |
+
+扫描默认每 10 分钟一轮，**这个周期不等于发现时长**：job 要在自己的阈值到期后的第一轮扫描才被置为 `FAILED`。因此 TC 崩溃后，通常在约 30–40 分钟（`PULLING`）或 60–70 分钟（其他阶段）才看到失败。
+
+周期与阈值可用 `CUBE_TEMPLATE_CENTER_RECONCILE_*` 系列变量调整（`_INTERVAL`、`_STALE_AFTER`、`_PENDING_STALE_AFTER`、`_PULLING_STALE_AFTER`、`_RUNNING_STALE_AFTER`；`_STALE_AFTER` 是所有阶段的公共回退值）；`CUBE_TEMPLATE_CENTER_RECONCILE_DISABLED` 会完全关闭扫描，卡住的 job 将一直保持 `RUNNING`，生产环境不要开启。
 
 ### 7.3 被遗弃的构建
 
-TC 重启会丢失内存中的构建状态。reconciler 按停滞阈值清扫卡在 `RUNNING` 的 job（默认 10 分钟一轮，可通过 `CUBE_TEMPLATE_CENTER_RECONCILE_*` 调整）并置为 `FAILED`；客户端需要重试。若已经存在 `READY` artifact，redo 会优先复用。
+TC 重启会丢失内存中的构建状态。在上面的阈值到期之前，任务仍显示 `RUNNING`：客户端会持续轮询，普通 `tpl delete` 也会因不变量 I1（§3.7）看到“已有活跃 job”而返回 409——这是预期行为，不是卡死。扫描收敛后任务变为 `FAILED`，客户端需要重试（若已有 `READY` artifact，redo 会优先复用）。`tpl delete --force` 是最后手段：它会把进行中的任务置为失败，但也会删除整个模板；JFS/cubestor 后端的任务仍在进行时该命令会被拒绝，只能等待扫描。
+
+扫描写入的 `error_message` 是通用停滞文案（`PULLING` 阶段为 `image pull stalled`，其他阶段为 `build was interrupted at phase ...`）：只说明“这么久没有进度”，**不代表已确认的根因**。排障时先看 TC 是否重启或 OOM，再查镜像仓库和构建日志。
 
 该机制是强制的：没有它，一次崩溃的构建会借助不变量 I1 把模板永久卡死在“已有活跃 job”的状态里。
 

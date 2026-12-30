@@ -210,17 +210,45 @@ callback.
 
 ### 7.2 Stale build detection
 
-The TC-side reconciler (pkg/reconcile) periodically scans for jobs whose
-progress reports stopped arriving and marks them FAILED.
+The TC-side reconciler (`pkg/reconcile`) periodically scans for jobs whose
+progress reports stopped arriving and marks them `FAILED`. This is the only
+liveness check for builds (no owner column, no separate heartbeat, §9.4), so
+a build is alive as long as reports refresh `updated_at`. The wait is
+deliberate: from the job row, a slow build, an unreachable registry and a
+restarted TC look the same, and failing earlier could discard live work.
+
+| Job state | Staleness threshold (default) |
+| --- | --- |
+| `PENDING` | 10 minutes |
+| `RUNNING` + `PULLING` | 30 minutes |
+| `RUNNING` + other phases | 1 hour |
+
+The sweep runs every 10 minutes by default — **that is the cadence, not the
+detection time**: a job fails at the first sweep after its threshold, so a TC
+crash is normally observed in ~30–40 minutes (`PULLING`) or ~60–70 minutes
+(other phases). Tune with `CUBE_TEMPLATE_CENTER_RECONCILE_*` (`_INTERVAL`,
+`_STALE_AFTER`, `_PENDING_STALE_AFTER`, `_PULLING_STALE_AFTER`,
+`_RUNNING_STALE_AFTER`);
+`CUBE_TEMPLATE_CENTER_RECONCILE_DISABLED` disables convergence entirely, so
+leave it off in production.
 
 ### 7.3 Abandoned builds
 
-A TC restart abandons in-memory build state. The reconciler sweeps jobs stuck
-in RUNNING beyond the staleness threshold (default cadence 10 minutes,
-configurable via `CUBE_TEMPLATE_CENTER_RECONCILE_*`) and fails them; the
-client must retry (redo reuses a READY artifact when one exists, §3.4). This
-is mandatory, not optional: without it a crashed build would wedge the
-template forever behind invariant I1 (§3.6).
+A TC restart abandons in-memory build state. Until the threshold above is
+reached, the job still reports `RUNNING`: clients keep polling and a plain
+`tpl delete` returns 409 because invariant I1 (§3.6) sees an active job. This
+window is expected, not a hang. Once the sweep marks it `FAILED`, the client
+retries (redo reuses a READY artifact, §3.4). `tpl delete --force` is a last
+resort: it fails the in-flight job but also deletes the template, and is
+refused while a JFS/cubestor template job is active, so those must wait.
+
+The sweep's `error_message` is generic (`image pull stalled` for `PULLING`,
+`build was interrupted at phase ...` otherwise): it means "no progress for
+this long", **not** a verified root cause. Check TC restart/OOM logs first,
+then the registry and build logs.
+
+This mechanism is mandatory, not optional: without it, a crashed build would
+wedge the template forever behind invariant I1 (§3.6).
 
 ## 8. Health and readiness
 

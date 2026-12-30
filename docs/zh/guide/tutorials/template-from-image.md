@@ -378,7 +378,8 @@ CubeMaster 设置了 `CUBE_MASTER_IMAGE_JOB_RECONCILE_DISABLED` 时，恢复节�
 
 | 现象 | 可能原因 | 处理方式 |
 |------|----------|----------|
-| `phase: PULLING` 长时间卡住 | 镜像拉取慢或集群节点无法访问镜像仓库 | 检查网络/防火墙；私有仓库需添加 `--registry-username` / `--registry-password` |
+| `phase: PULLING` 长时间卡住 | 镜像拉取慢、集群节点无法访问镜像仓库，或构建中 TC 进程被重启 / OOM 杀掉 | 检查网络/防火墙并查看 TC 日志确认是否重启；私有仓库需添加 `--registry-username` / `--registry-password` |
+| TC 重启后任务一直 `RUNNING`，或稍后以 `image pull stalled` / `build was interrupted at phase ...` 失败 | 预期行为：停滞清扫约需 30–40 分钟（`PULLING`）或 60–70 分钟（其他阶段）才会置为 `FAILED`；该文案只是通用停滞提示，不是根因结论 | 等任务变为 `FAILED` 后重试；或用 `tpl delete --force` 删除模板（JFS/cubestor 后端的活跃任务会被拒绝，只能等扫描） |
 | 明文 HTTP 仓库拉取失败（`server gave HTTP response to HTTPS client`） | 镜像引用未加 `http://` 前缀 | 写成 `http://harbor.internal:5000/ns/app:tag` |
 | `status: FAILED`（`BUILDING_EXT4` 阶段） | 构建错误（磁盘满、Dockerfile 问题等） | 执行 `tpl status --job-id <id> --json` 查看 `last_error` 字段 |
 | `CREATING_TEMPLATE` 阶段失败或超时 | 启动脚本执行失败或就绪探针超时 | 用 `tpl status --job-id <id>` 查看失败步骤和提示，再用 `tpl logs --job-id <id> --node <node_id_or_ip>` 查看对应节点的日志 |
