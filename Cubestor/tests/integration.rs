@@ -3145,11 +3145,27 @@ fn test_local_backend_config_clone_and_lock() {
         "disk.img",
         "disk-clone.img",
     ]);
-    assert_eq!(rc, 0, "online clone failed: {err}");
+    assert_eq!(
+        rc,
+        libc::EBUSY,
+        "expected EBUSY while source is open: {err}"
+    );
+    assert!(err.contains("is in use"), "unexpected error: {err}");
+    assert!(!dir.join("disk-clone.img").exists());
 
     drop(client);
     unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
     let _ = child.wait();
+
+    let (rc, _, err) = run_cli(&[
+        "local",
+        "clone",
+        "--dir",
+        dir.to_str().unwrap(),
+        "disk.img",
+        "disk-clone.img",
+    ]);
+    assert_eq!(rc, 0, "offline clone failed: {err}");
 
     let (rc, out, err) = run_cli(&["local", "list", "volume", "--dir", dir.to_str().unwrap()]);
     assert_eq!(rc, 0, "{err}");

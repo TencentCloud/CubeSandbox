@@ -11625,6 +11625,15 @@ fn cmd_local_clone(args: &[String]) {
     let (Some(dir), Some(src), Some(dst)) = (dir, src, dst) else {
         die("local clone needs --dir SRC DST");
     };
+    check_valid_name(src);
+    check_valid_name(dst);
+    if export_name_mapped(src, &[dir]) {
+        die_coded(
+            ErrorCode::VolumeMapped,
+            libc::EBUSY,
+            format!("{src} is mapped to a device"),
+        );
+    }
     cubestor::backend::local::clone_with_cache(
         Path::new(dir),
         src,

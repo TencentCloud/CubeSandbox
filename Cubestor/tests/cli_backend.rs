@@ -1458,3 +1458,93 @@ fn overlay_dir_and_shared_dir_aliases_work_across_create_import_clone() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn local_clone_rejects_mapped_and_busy_source_volumes() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    let root = scratch("local-clone-mapped-busy");
+    let local = root.join("local");
+    fs::create_dir_all(&local).unwrap();
+    let local_s = local.to_str().unwrap();
+
+    expect_ok(&[
+        "local", "create", "--dir", local_s, "--name", "src", "--size", "1M",
+    ]);
+
+    // 1. Mapped source volume: mock ublk control RPC responds mapped=1, so
+    // `local clone` must fail early with VOLUME_MAPPED (matching `local resize`).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut req = String::new();
+        let _ = stream.read_to_string(&mut req);
+        assert!(req.starts_with("LOOKUP src"), "unexpected rpc: {req:?}");
+        stream.write_all(b"ok\nmapped 1\ndev_id 0\nend\n").unwrap();
+    });
+
+    let out = Command::new(env!("CARGO_BIN_EXE_cubestorcli"))
+        .env("ublk_addr", "127.0.0.1")
+        .env("ublk_port", port.to_string())
+        .args([
+            "--error-format=json",
+            "local",
+            "clone",
+            "--dir",
+            local_s,
+            "src",
+            "dst-mapped",
+        ])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+
+    assert_eq!(out.status.code(), Some(libc::EBUSY));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("\"code\":\"VOLUME_MAPPED\""),
+        "expected VOLUME_MAPPED JSON error, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("is mapped to a device"),
+        "expected mapped message, got: {stderr}"
+    );
+    assert!(
+        !local.join("dst-mapped").exists(),
+        "dst-mapped must not be created"
+    );
+
+    // 2. Unmapped but exclusively locked source volume: must fail with VOLUME_BUSY.
+    let locked = fs::File::open(local.join("src")).unwrap();
+    cubestor::io_util::lock_file_ex(locked.as_raw_fd()).unwrap();
+    expect_json_error(
+        &[
+            "--error-format=json",
+            "local",
+            "clone",
+            "--dir",
+            local_s,
+            "src",
+            "dst-busy",
+        ],
+        libc::EBUSY,
+        "VOLUME_BUSY",
+        "EBUSY",
+        Some("clone"),
+        "is in use",
+    );
+    assert!(
+        !local.join("dst-busy").exists(),
+        "dst-busy must not be created"
+    );
+    drop(locked);
+
+    // 3. Unlocked, unmapped source volume clones cleanly.
+    expect_ok(&["local", "clone", "--dir", local_s, "src", "dst-ok"]);
+    assert!(local.join("dst-ok").is_file());
+
+    let _ = fs::remove_dir_all(&root);
+}
