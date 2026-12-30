@@ -6,6 +6,7 @@ package filter
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/agiledragon/gomonkey/v2"
@@ -63,6 +64,38 @@ func TestTemplateLocalityFilterHonorsTemplateNodeScopeWithoutTemplateID(t *testi
 	}
 	if len(got) != 1 || got[0].ID() != "node-b" {
 		t.Fatalf("expected only node-b from scope, got %v", got)
+	}
+}
+
+func TestTemplateLocalityFilterScopeMatching(t *testing.T) {
+	nodes := node.NodeList{
+		{InsID: "node-a", IP: "10.0.0.1"},
+		{InsID: "node-b", IP: "10.0.0.2"},
+		{InsID: "node-c"},
+	}
+	for _, tc := range []struct {
+		name  string
+		scope []string
+		want  node.NodeList
+	}{
+		{"unrestricted", nil, nodes},
+		{"blank entries deny all", []string{"", " \t "}, nil},
+		{"mixed keys keep candidate order", []string{" node-b ", "", "10.0.0.1\t", "node-b"}, nodes[:2]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := selctx.New("random")
+			ctx.Ctx = context.Background()
+			ctx.ReqRes = &selctx.RequestResource{
+				TemplateID:            "tpl",
+				AllowNonLocalTemplate: true,
+				TemplateNodeScope:     tc.scope,
+			}
+			ctx.SetNodes(nodes)
+			got, err := NewTemplateLocalityFilter().Select(ctx)
+			if err != nil || !slices.Equal(got, tc.want) {
+				t.Fatalf("Select: got %v, %v; want %v", got, err, tc.want)
+			}
+		})
 	}
 }
 
