@@ -5,6 +5,7 @@
 package cubebox
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -67,10 +68,10 @@ func buildPauseSandboxSpec(sb *cubeboxstore.CubeBox, requestID string) *cubebox.
 	// disarms the restart manager.
 	sb.RLock()
 	count := sb.RestartCount
-	orig, _ := sb.ParseOriginalRequest()
+	snapshot := cubeboxstore.Metadata{OriginalRequest: bytes.Clone(sb.OriginalRequest)}
 	sb.RUnlock()
 	runReq.Annotations[pauseRestartCountKey] = strconv.FormatInt(int64(count), 10)
-	if orig != nil {
+	if orig, _ := snapshot.ParseOriginalRequest(); orig != nil {
 		if policy := orig.GetRestartPolicy(); policy != "" {
 			runReq.RestartPolicy = policy
 			if backoff := orig.GetRestartBackoff(); backoff != nil {
@@ -87,17 +88,13 @@ func buildPauseSandboxSpec(sb *cubeboxstore.CubeBox, requestID string) *cubebox.
 	return runReq
 }
 
-func takePauseRestartCount(req *cubebox.RunCubeSandboxRequest) (int32, error) {
+func takePauseRestartCount(req *cubebox.RunCubeSandboxRequest) *string {
 	raw, ok := req.GetAnnotations()[pauseRestartCountKey]
 	if !ok {
-		return 0, nil // Older pause packages have no count.
+		return nil // Older pause packages have no count.
 	}
 	delete(req.Annotations, pauseRestartCountKey)
-	count, err := strconv.ParseUint(raw, 10, 31) // Non-negative int32.
-	if err != nil {
-		return 0, fmt.Errorf("invalid pause restart count: %w", err)
-	}
-	return int32(count), nil
+	return &raw
 }
 
 func cloneCubeNetworkConfig(in *cubebox.CubeNetworkConfig) *cubebox.CubeNetworkConfig {

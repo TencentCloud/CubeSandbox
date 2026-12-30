@@ -408,7 +408,7 @@ func (s *restartCaptureStore) Save(_ context.Context, row *cubeboxstore.CubeBox,
 	return errors.New("stop at first save")
 }
 
-func captureRestartRow(t *testing.T, req *cubebox.RunCubeSandboxRequest) (*cubeboxstore.CubeBox, *cubebox.RunCubeSandboxRequest) {
+func restartCaptureService(t *testing.T) (*service, *restartCaptureStore) {
 	t.Helper()
 	restoreNumaQueries(t, 0, 1)
 	flow := &localCreateFlow{}
@@ -418,7 +418,12 @@ func captureRestartRow(t *testing.T, req *cubebox.RunCubeSandboxRequest) (*cubeb
 	flow.l = s.cubeboxMgr
 	flow.l.cubeboxManger = store
 	flow.l.cbriManager = &stubSharedImageCbriManager{}
+	return s, store
+}
 
+func captureRestartRow(t *testing.T, req *cubebox.RunCubeSandboxRequest) (*cubeboxstore.CubeBox, *cubebox.RunCubeSandboxRequest) {
+	t.Helper()
+	s, store := restartCaptureService(t)
 	rsp, err := s.Create(t.Context(), req)
 	require.NoError(t, err)
 	require.Equal(t, errorcode.ErrorCode_UpdateLocalMetaDataFailed, rsp.Ret.RetCode, "%s", rsp.Ret.RetMsg)
@@ -447,14 +452,19 @@ func TestCreateStripsPauseRestartCount(t *testing.T) {
 	require.Zero(t, row.RestartCount)
 }
 
-func restartResumeRequest(t *testing.T, id string, create *cubebox.RunCubeSandboxRequest) *cubebox.RunCubeSandboxRequest {
+func restartPauseSpec(t *testing.T, create *cubebox.RunCubeSandboxRequest) *cubebox.RunCubeSandboxRequest {
 	t.Helper()
 	source := &cubeboxstore.CubeBox{Metadata: cubeboxstore.Metadata{RestartCount: 1}}
 	source.AddContainer(&cubeboxstore.Container{Metadata: cubeboxstore.Metadata{Config: create.Containers[0]}})
 	require.NoError(t, source.SetOriginalRequest(create))
+	return buildPauseSandboxSpec(source, "pause")
+}
+
+func restartResumeRequest(t *testing.T, id string, spec *cubebox.RunCubeSandboxRequest) *cubebox.RunCubeSandboxRequest {
+	t.Helper()
 	entry := &storage.SnapshotCatalogEntry{SnapshotID: "snap-" + id, Kind: storage.CatalogKindPauseSnapshot}
 	seedCatalogForTest(t, entry)
-	require.NoError(t, writePauseSandboxSpec(entry.MetaDir, buildPauseSandboxSpec(source, "pause")))
+	require.NoError(t, writePauseSandboxSpec(entry.MetaDir, spec))
 
 	return &cubebox.RunCubeSandboxRequest{Annotations: map[string]string{
 		constants.MasterAnnotationDesiredSandboxID: id,
@@ -480,7 +490,7 @@ func restartProbe(t *testing.T, probedAt *atomic.Int64) (net.IP, *cubebox.Probe)
 func TestCrossNodeResumeKeepsRestartCount(t *testing.T) {
 	const id = "sb-restart-count"
 	create := restartCreateRequest(id)
-	req := restartResumeRequest(t, id, create)
+	req := restartResumeRequest(t, id, restartPauseSpec(t, create))
 	target, original := captureRestartRow(t, req)
 	require.Equal(t, int32(1), target.RestartCount)
 	require.Equal(t, restartpolicy.StateRunning, target.RestartState)
@@ -518,7 +528,7 @@ func TestCrossNodeResumeKeepsRestartCount(t *testing.T) {
 type resumeProbeFlow struct {
 	localCreateFlow
 	ip            net.IP
-	packagedCount int32
+	packagedCount *string
 }
 
 func (f *resumeProbeFlow) Create(ctx context.Context, opts *workflow.CreateContext) error {
@@ -556,6 +566,15 @@ func (*resumeProbeCBRI) PostCreateContainer(context.Context, *cubeboxstore.CubeB
 }
 
 func TestSameNodeResumeKeepsLocalRestartCount(t *testing.T) {
+	for _, raw := range []string{"1", "bad"} {
+		t.Run(raw, func(t *testing.T) {
+			checkLocalRestartCount(t, raw)
+		})
+	}
+}
+
+func checkLocalRestartCount(t *testing.T, raw string) {
+	t.Helper()
 	restoreNumaQueries(t, 0, 1)
 	var probedAt atomic.Int64
 	ip, probe := restartProbe(t, &probedAt)
@@ -565,7 +584,9 @@ func TestSameNodeResumeKeepsLocalRestartCount(t *testing.T) {
 	create.RestartBackoff.MaxRestarts = 2
 	create.Containers[0].SecurityContext = &cubebox.ContainerSecurityContext{ReadonlyRootfs: true}
 	create.Containers[0].Probe = probe
-	req := restartResumeRequest(t, id, create)
+	spec := restartPauseSpec(t, create)
+	spec.Annotations[pauseRestartCountKey] = raw
+	req := restartResumeRequest(t, id, spec)
 	paused := resumableForCreateTest(id, "1", "512Mi")
 	paused.RestartCount = 2
 	require.NoError(t, paused.SetOriginalRequest(create))
@@ -586,7 +607,8 @@ func TestSameNodeResumeKeepsLocalRestartCount(t *testing.T) {
 	rsp, err := s.Create(t.Context(), req)
 	require.NoError(t, err)
 	require.Equal(t, errorcode.ErrorCode_Success, rsp.Ret.RetCode, "%s", rsp.Ret.RetMsg)
-	require.Equal(t, int32(1), flow.packagedCount)
+	require.Equal(t, &raw, flow.packagedCount)
+	require.NotContains(t, req.Annotations, pauseRestartCountKey)
 	row, err := store.Get(t.Context(), id)
 	require.NoError(t, err)
 	require.NotNil(t, row)
@@ -601,13 +623,28 @@ func TestSameNodeResumeKeepsLocalRestartCount(t *testing.T) {
 	require.Zero(t, row.RestartCount)
 }
 
-func TestTakePauseRestartCount(t *testing.T) {
-	count, err := takePauseRestartCount(&cubebox.RunCubeSandboxRequest{})
-	require.NoError(t, err)
-	require.Zero(t, count)
+func TestCrossNodeResumeWithoutRestartCount(t *testing.T) {
+	const id = "sb-legacy-count"
+	spec := restartPauseSpec(t, restartCreateRequest(id))
+	delete(spec.Annotations, pauseRestartCountKey)
+	row, _ := captureRestartRow(t, restartResumeRequest(t, id, spec))
+	require.Zero(t, row.RestartCount)
+}
+
+func TestCrossNodeResumeRejectsInvalidRestartCount(t *testing.T) {
 	for _, raw := range []string{"", "-1", "bad", "2147483648"} {
-		_, err := takePauseRestartCount(&cubebox.RunCubeSandboxRequest{Annotations: map[string]string{pauseRestartCountKey: raw}})
-		require.Error(t, err, raw)
+		t.Run(raw, func(t *testing.T) {
+			const id = "sb-invalid-count"
+			spec := restartPauseSpec(t, restartCreateRequest(id))
+			spec.Annotations[pauseRestartCountKey] = raw
+			req := restartResumeRequest(t, id, spec)
+			s, store := restartCaptureService(t)
+			rsp, err := s.Create(t.Context(), req)
+			require.NoError(t, err)
+			require.Equal(t, errorcode.ErrorCode_InvalidParamFormat, rsp.Ret.RetCode, "%s", rsp.Ret.RetMsg)
+			require.Contains(t, rsp.Ret.RetMsg, "invalid pause restart count")
+			require.Nil(t, store.row)
+		})
 	}
 }
 

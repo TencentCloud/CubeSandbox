@@ -295,10 +295,16 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 			markResumedAfterPause(sandBox)
 		}
 	} else if !flowOpts.IsCreateSnapshot() && restartpolicy.KeepsRequest(realReq.GetRestartPolicy()) {
+		if raw := flowOpts.PauseRestartCount; raw != nil {
+			count, err := strconv.ParseUint(*raw, 10, 31) // Non-negative int32.
+			if err != nil {
+				return ret.Err(errorcode.ErrorCode_InvalidParamFormat, "invalid pause restart count")
+			}
+			sandBox.RestartCount = int32(count)
+		}
 		if err := sandBox.SetOriginalRequest(realReq); err != nil {
 			return err
 		}
-		sandBox.RestartCount = flowOpts.PauseRestartCount
 		sandBox.RestartState = restartpolicy.StateRunning
 	}
 	if sandBox.Metadata.Labels == nil {
