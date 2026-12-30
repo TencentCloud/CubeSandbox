@@ -50,13 +50,15 @@ Environment="CUBE_VMM_REFLINK_OVERLAY_RESTORE=1"
   volume, and the base volume must sit beside the clone under the same name
   as the directory (`<dir>/<dir>` and `<dir>/<dir>-snap-<snapshot>-memory`),
   with the same length. Otherwise the restore logs
-  `reflink-overlay restore not applicable (...)` and takes the legacy path.
+  `reflink-overlay restore not applicable (no separate base volume beside the
+  clone)` and takes the legacy path.
 - XFS with reflink support (the fast path is built on `FIEMAP` and
   reflink-shared extents). `prepare()` checks the clone's filesystem with
   `fstatfs` and does not attempt the overlay anywhere else: a filesystem that
   answers `FIEMAP` with synthetic block addresses (a FUSE-based backend using
   the same directory layout) would otherwise look like a fully shared clone.
-  Other filesystems fall back.
+  Other filesystems log `reflink-overlay restore not applicable (the clone is
+  not on XFS)` and fall back.
 - The dirty-set and residency limits are a quarter of the saved guest memory
   layout, not of the memory volume (an external volume is never shrunk, so it
   can be larger).
@@ -71,10 +73,11 @@ Every resume logs which path it took:
   the overlay path was taken; `reflink-overlay restore replayed N dirty bytes`
   follows once the copy is done.
 - `reflink-overlay restore not applicable (<reason>), falling back to share
-  map` - the clone could not be overlaid (not a reflink clone, the base was
-  not found, more than a quarter of the clone is dirty or page-cache resident,
-  or the base has been written since the clone was taken). The sandbox resumes
-  on the legacy path.
+  map` - the switch is on but the overlay was not taken (no separate base
+  volume beside the clone, the clone is not on XFS, not a reflink clone, more
+  than a quarter of the clone is dirty or page-cache resident, or the base has
+  been written since the clone was taken). The legacy line follows and the
+  sandbox resumes on the legacy path.
 - `restore non-shared map, speed up restore by share map memory file` - the
   switch is off, or the configuration is excluded (see below).
 

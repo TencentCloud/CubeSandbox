@@ -1409,10 +1409,7 @@ impl MemoryManager {
                         Some(open_clone()?)
                     }
                     Err(reason) => {
-                        info!(
-                            "reflink-overlay restore not applicable ({}), falling back to share map",
-                            reason
-                        );
+                        reflink_overlay::not_applicable(&reason);
                         Some(open_clone()?)
                     }
                 }

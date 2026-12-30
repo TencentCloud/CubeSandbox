@@ -51,7 +51,8 @@
 //! check, not a lock: the base must not be written while sandboxes derived
 //! from it exist.
 //!
-//! Any doubt about the clone/base relationship makes [`prepare`] return
+//! Any doubt about the clone/base relationship makes [`prepare`] log
+//! `reflink-overlay restore not applicable (<reason>)` and return
 //! `Ok(None)` / `Err`, and the caller falls back to the legacy single-file
 //! restore. Once the base is mapped, a failure while replaying the dirty set
 //! aborts the restore: the guest memory would have to be rebuilt to fall
@@ -73,6 +74,7 @@
 
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -195,13 +197,28 @@ pub struct OverlayRestoreSources {
 /// an external volume is never shrunk, so it can be larger than the layout,
 /// and a limit against the whole volume would be diluted by that difference.
 ///
+/// Log why the overlay is not taken, so that a resume on the legacy path
+/// while the switch is on always names its reason: the legacy line the
+/// caller logs afterwards (`restore non-shared map`) reads the same whether
+/// the switch is off or the clone was skipped.
+pub fn not_applicable(reason: &str) {
+    info!(
+        "reflink-overlay restore not applicable ({}), falling back to share map",
+        reason
+    );
+}
+
 /// `Ok(None)` means the overlay is not applicable and the caller should
-/// restore the snapshot file itself; `Err` carries the reason why a suspected
+/// restore the snapshot file itself; the reason is logged here in the same
+/// format as the rejections below. `Err` carries the reason why a suspected
 /// clone/base pair was rejected.
 pub fn prepare(snap_path: &Path, layout_bytes: u64) -> Result<Option<OverlayRestore>, String> {
     let base_path = match base_volume_candidate(snap_path) {
         Some(p) => p,
-        None => return Ok(None),
+        None => {
+            not_applicable("no separate base volume beside the clone");
+            return Ok(None);
+        }
     };
     let snap_file = File::open(snap_path).map_err(|e| format!("open clone: {}", e))?;
     // Everything below equates "same physical block" with "same content",
@@ -211,7 +228,10 @@ pub fn prepare(snap_path: &Path, layout_bytes: u64) -> Result<Option<OverlayRest
     // addresses would classify a written extent as shared. XFS only.
     match on_xfs(&snap_file) {
         Ok(true) => {}
-        Ok(false) => return Ok(None),
+        Ok(false) => {
+            not_applicable("the clone is not on XFS");
+            return Ok(None);
+        }
         Err(e) => return Err(format!("fstatfs clone: {}", e)),
     }
     let snap_len = snap_file
@@ -416,10 +436,12 @@ pub fn base_volume_candidate(snap_path: &Path) -> Option<PathBuf> {
     if base_meta.len() != snap_meta.len() {
         return None;
     }
-    let base_canon = std::fs::canonicalize(&base).ok()?;
-    let snap_canon = std::fs::canonicalize(snap_path).ok()?;
-    if base_canon == snap_canon {
-        // The volume is its own base (template create): nothing to overlay.
+    // Same device and inode (hard link, bind mount, symlink): the volume is
+    // its own base (template create), nothing to overlay. Compared through
+    // the metadata already fetched rather than by canonicalizing both paths:
+    // `realpath(3)` resolves every component with `readlinkat`, which the
+    // strict VMM seccomp filter does not list on x86_64.
+    if base_meta.dev() == snap_meta.dev() && base_meta.ino() == snap_meta.ino() {
         return None;
     }
     Some(base)
@@ -779,14 +801,18 @@ mod tests {
 
     #[test]
     fn prepare_is_not_applicable_off_xfs() {
-        // A base/clone pair by layout only (no reflink needed): off XFS the
-        // overlay is not even attempted. On an XFS temp dir the other tests
-        // cover the positive side.
+        // A base/clone pair in the expected layout (no reflink needed): off
+        // XFS the overlay is rejected by the filesystem check alone. On an
+        // XFS temp dir the other tests cover the positive side.
         let dir = std::env::temp_dir().join(format!("reflink-overlay-fs-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (base, snap) = (dir.join("obj"), dir.join("obj-snap-memory"));
+        let obj = dir.join("obj");
+        let (base, snap) = (obj.join("obj"), obj.join("obj-snap-memory"));
+        std::fs::create_dir_all(&obj).unwrap();
         std::fs::write(&base, vec![0u8; 64]).unwrap();
         std::fs::write(&snap, vec![0u8; 64]).unwrap();
+        // The pair is a candidate as far as the layout goes, so the
+        // filesystem check is what rejects it.
+        assert_eq!(base_volume_candidate(&snap), Some(base.clone()));
         let file = File::open(&snap).unwrap();
         if on_xfs(&file).unwrap() {
             eprintln!("skipping: temp dir is on XFS");
