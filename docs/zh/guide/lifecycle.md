@@ -42,7 +42,7 @@
    | `SandboxCrashed` | 沙箱运行时异常中断 |
    | `PauseFailed` | 暂停失败（沙箱可能仍在运行） |
 
-   如果启用了自动重启，还可结合 `restartStatus` 查看重启状态机进度（详见[第四节](#四、进程退出后的自动重启)）。
+   还可结合 `restartStatus` 查看重启状态机进度（详见[第四节](#四、进程退出后的自动重启)）。
 2. **调用 `POST /sandboxes/<id>/connect`**：主容器已经退出时会直接返回 **`HTTP 409`**（`... is not connectable in state 'stopped'`），表示不可恢复；仍在启动或暂时可读失败时仍可正常连接。
 
 ---
@@ -82,7 +82,7 @@ stateDiagram-v2
 | **平台自动** | 空闲超时 + `on_timeout="kill"`（默认） | `running → 已销毁` | **仅对 `running` 生效**；手动或自动暂停后的沙箱不会被超时删除 |
 | **平台自动** | 空闲超时 + `on_timeout="pause"` | `running → pausing → paused` | 空闲到期后自动制作快照挂起 |
 | **平台自动** | 业务请求到达 + `auto_resume=True` | `paused → (恢复中) → running` | 已鉴权流量透明唤醒，唤醒成功后重置空闲计时 |
-| **内部异常** | 主进程退出 / OOM / 存活探针失败 | `running → unknown` | 默认不重启；若配置 `OnFailure` / `Always` 会按退避冷重启回到 `running` |
+| **内部异常** | 主进程退出 / OOM / 存活探针失败 | `running → unknown` | 默认按 `OnFailure` 退避冷重启回到 `running`（正常退出码 `0` 或显式 `Never` 时不重启） |
 
 ---
 
@@ -163,22 +163,50 @@ sandbox = Sandbox.create(
 )
 ```
 
-**`timeout` 取值规则**（单位：**秒**，与 E2B 的 `timeoutMs` 毫秒不同）：
+timeout 指定沙箱的空闲超时时间，单位为秒（E2B 的 timeoutMs 为毫秒）。
 
-| `timeout` 取值 | 效果 |
-| --- | --- |
-| 不传 | 使用 CubeMaster 配置 `cubelet_conf.default_timeout_insec`（默认 `-1`，即**永不超时**；若运维设为正整数 `N`，则按空闲 `N` 秒超时，详见[集群默认空闲超时](#集群默认空闲超时-default-timeout-insec)） |
-| `NEVER_TIMEOUT`（`-1`） | **永不超时**（Python：`from cubesandbox import NEVER_TIMEOUT`；Go：`cubesandbox.NeverTimeout`） |
-| `0` | 立即成为到期候选（经正常策略复核后触发，不是同步销毁） |
-| 正整数 `N` | 空闲 **N 秒**后触发 `on_timeout` |
+- 不传时使用集群默认空闲超时配置，默认为 -1
+- 传入正整数 N 表示空闲 N 秒后触发 on_timeout
+- 传入 -1（NEVER_TIMEOUT）表示永不超时
+- 传入 0 表示立即进入超时判定流程，而非同步销毁沙箱
 
-**什么算“活跃”？**
-计算节点通过**转发到沙箱映射端口的入站 TCP 流量**（包括走此路径的 SDK 请求和端口探针）判定活跃并续期空闲计时。纯 CPU 计算、未映射端口流量、出站回包和控制面查询（如 `get_info`）**不会**续期。如果有长时间无入站包的后台任务，请提前调大 `timeout`。
+> 集群默认超时时间可修改 CubeMaster 配置文件，详见[集群默认空闲超时](#集群默认空闲超时-default-timeout-insec)。
 
-**`on_timeout` 与 `auto_resume` 行为要点**：
-- **`on_timeout="kill"`（默认）**：仅在 `running` 期间生效，空闲到期后自动销毁；手动或自动暂停后的沙箱不会因超时被删除。
-- **`on_timeout="pause"` + `auto_resume=True`**：空闲到期后自动暂停；当已鉴权请求到达时，CubeProxy 向 CubeMaster 发起唤醒，恢复成功后转发请求并**重置空闲计时**，可无限循环“运行 → 空闲暂停 → 请求唤醒”。未鉴权请求返回 `403`，确认不可恢复返回 `502`，Master 繁忙返回 `503` + `Retry-After: 2`。
-- **`auto_resume=False`**（默认）：暂停后不会因普通流量唤醒，必须显式调用 `Sandbox.connect()`。
+### 重置超时时间
+
+Cube 会根据**转发到沙箱映射端口的入站 TCP 流量**来更新沙箱的最近活跃时间
+
+| 操作 | 是否重置空闲计时 |
+|---|---|
+| 执行命令 commands.run() | ✅ |
+| 执行代码 run_code() | ✅ |
+| 上传、下载文件 | ✅ |
+| 访问沙箱暴露的 Web 服务 | ✅ |
+| 查询沙箱信息 get_info() | ❌ |
+| 沙箱内部持续进行 CPU 计算 | ❌ |
+| 沙箱主动访问外部 API | ❌ |
+
+请注意，**沙箱内部的 CPU 活动不会重置空闲计时**，因为 Cube 无法判断是空闲的 CPU 运转还是实际的计算任务。
+
+> 对于这种长任务，可以在提交任务前调用 `sb.set_timeout()` 调整超时时间。
+
+### 超时后的沙箱处理
+
+**默认情况下，运行中的沙箱空闲超时后会被销毁。**`on_timeout` 决定沙箱空闲超时后如何处理。
+
+- **`"kill"`（默认）** 会销毁沙箱，释放资源。
+- **`"pause"`** 会保存快照并暂停沙箱。
+
+空闲超时只对运行中的沙箱生效。无论是手动暂停还是超时自动暂停，沙箱在暂停期间都不会因空闲超时被销毁。
+
+#### 暂停后如何恢复？
+
+`auto_resume` 决定新请求能否自动唤醒已暂停的沙箱。它无法恢复已销毁的沙箱。
+
+- 设为 **`False`（默认）** 时，普通请求不会唤醒沙箱，需要主动恢复。
+- 设为 **`True`** 时，收到通过鉴权的请求后，沙箱会自动恢复，空闲计时也会重新开始。
+
+> 自动唤醒时，未通过鉴权的请求会收到 `403`。如果 CubeMaster 确认沙箱无法恢复，CubeProxy 会返回 `502`。如果 CubeMaster 繁忙，CubeProxy 会返回 `503` 和 `Retry-After: 2`，客户端可在 2 秒后重试。
 
 可运行仓库内示例体验：
 - 自动暂停 + 自动恢复：[`examples/code-sandbox-quickstart/auto-resume.py`](https://github.com/tencentcloud/CubeSandbox/blob/master/examples/code-sandbox-quickstart/auto-resume.py)
@@ -189,23 +217,22 @@ sandbox = Sandbox.create(
 
 ## 四、进程退出后的自动重启
 
-创建沙箱时可通过 `restartPolicy` 配置进程退出或存活探针失败后的自动重启（语义对齐 Kubernetes）。重启粒度是**整台 microVM**：保留磁盘、网络、卷挂载与沙箱 ID，以冷启动方式重建（内存不保留）。
+沙箱默认开启异常自动重启（`restartPolicy: "OnFailure"`）：主进程异常退出、OOM 或沙箱崩溃时会自动重启，正常退出（退出码 `0`）则保持停止。重启粒度是**整台 microVM**：保留磁盘、网络、卷挂载与沙箱 ID，以冷启动方式重建（内存不保留）。
 
 | `restartPolicy` | 触发重启的条件 |
 | --- | --- |
-| `Never`（默认） | 从不重启（不能配置存活探针，否则返回 `400`） |
-| `OnFailure` | 主进程非 0 退出、OOM、沙箱崩溃，或存活探针失败 |
+| `OnFailure`（默认） | 主进程非 0 退出、OOM、沙箱崩溃，或存活探针失败 |
 | `Always` | 任何退出（含退出码 `0`）或存活探针失败 |
+| `Never` | 从不重启（不能同时配置存活探针） |
 
 ### 退避与存活探针示例
 
-连续失败从 `10s` 开始指数退避（默认翻倍，上限 `300s`），稳定运行满 **10 分钟**后重启计数自动清零。达到 `maxRestarts` 上限（默认 `0` 不限；服务端可用 `cubelet_conf.max_restarts_cap` 设全局上限）后停止自动拉起。
+连续失败从 `10s` 开始指数退避（默认翻倍，上限 `300s`），稳定运行满 **10 分钟**后重启计数自动清零。达到 `maxRestarts` 上限（默认 `0` 不限）后停止自动拉起。
 
-若未显式配置探针且镜像暴露了 `envd`（端口 `49983`），节点会默认探测 `GET /health`；自定义探针支持 `httpGet` 或 `tcpSocket`（二选一）：
+默认仅根据容器主进程状态判断是否重启，不启用存活探针。如果业务服务可能在主进程存活时卡死，可按需配置 `livenessProbe`（支持 `httpGet` 或 `tcpSocket`，二选一）：
 
 ```json
 {
-  "restartPolicy": "OnFailure",
   "restartBackoff": {
     "initialIntervalSecond": 10,
     "multiplier": 2,

@@ -953,6 +953,13 @@ export interface components {
             /** @description "deadline" | "never" | "unknown"; absent when the backend did not report it. */
             endAtStatus?: string | null;
             envdVersion: string;
+            /**
+             * Format: date-time
+             * @description When a paused sandbox will be deleted under its paused retention policy.
+             *     Always serialized (explicit `null` while running or when no paused
+             *     retention is configured) for E2B Python SDK >= 2.67.0 compatibility.
+             */
+            expiresAt: string | null;
             lifecycle?: null | components["schemas"]["SandboxLifecycleConfig"];
             /**
              * Format: int32
@@ -965,6 +972,13 @@ export interface components {
             pauseRemoteStatus?: string | null;
             /** @description Active pause snapshot ID when the sandbox is paused. */
             pauseSnapshotID?: string | null;
+            /**
+             * Format: int64
+             * @description Optional paused-state retention period in seconds. Always serialized
+             *     (explicit `null` when unset) because E2B Python SDK >= 2.67.0 requires
+             *     the key on every `ListedSandbox` response.
+             */
+            pausedRetentionSeconds: number | null;
             restartStatus?: null | components["schemas"]["RestartStatus"];
             sandboxID: string;
             /** Format: date-time */
@@ -1030,6 +1044,12 @@ export interface components {
              * @description Optional requested CPU in millicores (whole vCPUs, e.g. 4000 = 4 vCPUs, within template [cpu, maxCpu]).
              */
             cpu?: number | null;
+            /**
+             * Format: int32
+             * @description E2B SDK compatibility: optional requested CPU in whole vCPUs (e.g. 4 = 4000 millicores,
+             *     within template [cpu, maxCpu]). Validated against `cpu` when both are provided.
+             */
+            cpuCount?: number | null;
             distributionScope?: string[] | null;
             envVars?: null | components["schemas"]["HashMap"];
             lifecycle?: null | components["schemas"]["SandboxLifecycleConfig"];
@@ -1049,10 +1069,17 @@ export interface components {
              * @description Optional requested memory in MiB (within template [memory, maxMemory], 128 MiB step).
              */
             memory?: number | null;
+            /**
+             * Format: int32
+             * @description E2B SDK compatibility: optional requested memory in MiB (alias for `memory`, within
+             *     template [memory, maxMemory], 128 MiB step). Validated against `memory` when both are
+             *     provided.
+             */
+            memoryMB?: number | null;
             metadata?: null | components["schemas"]["HashMap"];
             network?: null | components["schemas"]["SandboxNetworkConfig"];
             restartBackoff?: null | components["schemas"]["RestartBackoff"];
-            /** @description Never, OnFailure or Always. Omitted means Never. */
+            /** @description Never, OnFailure or Always. Omitted defaults to OnFailure. */
             restartPolicy?: string | null;
             /**
              * @description Optional writable rootfs target size in Kubernetes quantity syntax (e.g. "2560Mi", "4Gi").
@@ -1325,6 +1352,13 @@ export interface components {
             envdVersion: string;
             /** @description Stored status or exit reason for the primary container. Omitted when unavailable. */
             errorReason?: string;
+            /**
+             * Format: date-time
+             * @description When a paused sandbox will be deleted under its paused retention policy.
+             *     Always serialized (explicit `null` while running or when no paused
+             *     retention is configured) for E2B Python SDK >= 2.67.0 compatibility.
+             */
+            expiresAt: string | null;
             lifecycle?: null | components["schemas"]["SandboxLifecycleConfig"];
             /**
              * Format: int32
@@ -1337,6 +1371,13 @@ export interface components {
             pauseRemoteStatus?: string | null;
             /** @description Active pause snapshot ID when the sandbox is paused. */
             pauseSnapshotID?: string | null;
+            /**
+             * Format: int64
+             * @description Optional paused-state retention period in seconds. Always serialized
+             *     (explicit `null` when unset) because E2B Python SDK >= 2.67.0 requires
+             *     the key on every `SandboxDetail` response.
+             */
+            pausedRetentionSeconds: number | null;
             restartStatus?: null | components["schemas"]["RestartStatus"];
             sandboxID: string;
             /** Format: date-time */
@@ -3064,6 +3105,15 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Invalid snapshot deletion request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
             /** @description Template or snapshot not found */
             404: {
                 headers: {
@@ -3073,7 +3123,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
-            /** @description Name matches both a template alias and a snapshot, or several snapshots */
+            /** @description A snapshot operation is in progress or the name matches multiple snapshots or both a snapshot and a template alias */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3085,6 +3135,17 @@ export interface operations {
             /** @description Unexpected backend error */
             500: {
                 headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description The control plane is temporarily unavailable for snapshot deletion */
+            503: {
+                headers: {
+                    /** @description Seconds to wait before retrying */
+                    "Retry-After"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -3321,7 +3382,27 @@ export interface operations {
                  *     Defaults to running and paused sandboxes; any unrecognised or empty value is a 400.
                  */
                 state?: string;
-                /** @description Continuation cursor from the previous response's `x-next-token` header. */
+                /**
+                 * @description Sort direction by start time (`startedAt`) across the full filtered set before pagination: `asc` or `desc`.
+                 *     Omitting `order` (or passing an empty value) preserves the legacy `sandboxID`-ascending order. Any other value is a 400.
+                 */
+                order?: string;
+                /**
+                 * @description RFC 3339 timestamp; keeps sandboxes started at or after this instant (`startedAt >= startedAfter`).
+                 *     An empty value is treated as omitted; malformed timestamps return 400.
+                 */
+                startedAfter?: string;
+                /**
+                 * @description Filter sandboxes by template ID or template alias (exact match).
+                 *     Sandboxes created without a template alias have no `alias` field and can only be matched by `templateID`.
+                 *     An empty value is treated as omitted.
+                 */
+                template?: string;
+                /**
+                 * @description Continuation cursor from the previous response's `x-next-token` header.
+                 *     Must be replayed with the same `order` and filter parameters (`state`, `metadata`, `template`, `startedAfter`);
+                 *     a mismatched `order` returns 400 and changing filters mid-pagination can cause duplicates or skipped items.
+                 */
                 nextToken?: string;
                 limit?: number;
             };
@@ -3334,7 +3415,7 @@ export interface operations {
             /** @description Sandbox list */
             200: {
                 headers: {
-                    /** @description Continuation cursor for the next page. Omitted on the last page. */
+                    /** @description Continuation cursor for the next page. Omitted on the last page. Replay with the same order and filter query parameters. */
                     "x-next-token"?: string;
                     [name: string]: unknown;
                 };
@@ -3342,7 +3423,7 @@ export interface operations {
                     "application/json": components["schemas"]["ListedSandbox"][];
                 };
             };
-            /** @description Malformed nextToken, invalid state or invalid metadata */
+            /** @description Malformed nextToken, invalid state, metadata, order, or startedAfter */
             400: {
                 headers: {
                     [name: string]: unknown;

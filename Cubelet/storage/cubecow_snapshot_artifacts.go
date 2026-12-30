@@ -37,8 +37,16 @@ type CowSnapshotObject struct {
 }
 
 type CowRollbackSnapshotRefs struct {
-	Rootfs *CowSnapshotObject
-	Memory *CowSnapshotObject
+	Rootfs       *CowSnapshotObject
+	Memory       *CowSnapshotObject
+	finishMemory func(dispatched, restored bool)
+}
+
+// FinishMemory retains both candidates on ambiguous shim failures.
+func (r *CowRollbackSnapshotRefs) FinishMemory(dispatched, restored bool) {
+	if r.finishMemory != nil {
+		r.finishMemory(dispatched, restored)
+	}
 }
 
 type CowObjectRef struct {
@@ -281,7 +289,15 @@ func resolveCowObject(ctx context.Context, manager cowVolumeManager, name, kind 
 	if strings.TrimSpace(name) == "" {
 		return nil, fmt.Errorf("cubecow object name is required")
 	}
-	devPath, err := manager.ResolveDevPath(ctx, name, kind)
+	var (
+		devPath string
+		err     error
+	)
+	if roResolver, ok := manager.(readOnlyVolumeResolver); ok {
+		devPath, err = roResolver.ResolveReadOnlyDevPath(ctx, name, kind)
+	} else {
+		devPath, err = manager.ResolveDevPath(ctx, name, kind)
+	}
 	if err != nil {
 		return nil, err
 	}

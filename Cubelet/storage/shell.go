@@ -5,6 +5,7 @@
 package storage
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path"
@@ -16,20 +17,71 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
 )
 
-// cmdTimeout is the per-command timeout for utils.ExecV calls in this
-// package (cp, truncate, e2fsck, resize2fs, mkfs.ext4, ...). The
-// default of 3s is fine for the small pre-formatted images on the
-// pool fast path; the live `mkfs + reflink-copy + e2fsck + resize2fs`
-// slow path on multi-GiB images can need longer. Override via the
-// storage plugin config `cmd_timeout` (see Config.CmdTimeout); set
-// during plugin initialization.
-var cmdTimeout = 3 * time.Second
+// cmdTimeout is the per-command timeout for storage helper invocations in this
+// package (cp, truncate, e2fsck, resize2fs, mkfs.ext4, mount, umount, ...).
+// Defaults to defaultCmdTimeout (30s) and can be overridden via the storage
+// plugin config `cmd_timeout` (see Config.CmdTimeout) during plugin init.
+var cmdTimeout = defaultCmdTimeout
+
+// umountCleanupTimeout bounds best-effort unmount cleanup after a failed
+// ext4 initialization step. Cleanup runs on a detached context so a canceled
+// or expired caller context does not leave a live mount behind.
+var umountCleanupTimeout = 10 * time.Second
+
+// execStorageCmd is replaced in unit tests to simulate command failures,
+// timeouts, and context cancellation without spawning real processes.
+var execStorageCmd = utils.ExecVCtx
 
 const diskSizeOverheadInBytes = 1024 * 1024 * 100
 
 const otherSizeOverheadInBytesAbove1Gi = 1024 * 1024 * 1024
 
 const diskSizeExtendInBytes = 1024 * 1024 * 5
+
+func runStorageCmd(ctx context.Context, timeout time.Duration, op string, cmd []string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	stepCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	started := time.Now()
+	stdout, stderr, execErr := execStorageCmd(stepCtx, cmd)
+	if execErr == nil {
+		return stdout, nil
+	}
+
+	err := fmt.Errorf("%s failed: cmd=%q elapsed=%s timeout=%s: %w",
+		op, strings.Join(cmd, " "), time.Since(started).Truncate(time.Millisecond), timeout, execErr)
+	if msg := strings.TrimSpace(stderr); msg != "" {
+		err = fmt.Errorf("%w (stderr=%s)", err, msg)
+	}
+	if out := strings.TrimSpace(stdout); out != "" {
+		err = fmt.Errorf("%w (stdout=%s)", err, out)
+	}
+	return stdout, err
+}
+
+func cleanupExt4Mount(ctx context.Context, mountDir string, failedCmd string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	baseCtx := context.WithoutCancel(ctx)
+	runCleanup := func(argv []string) error {
+		cctx, cancel := context.WithTimeout(baseCtx, umountCleanupTimeout)
+		defer cancel()
+		_, _, err := execStorageCmd(cctx, argv)
+		return err
+	}
+	// If plain umount already failed/timed out, skip repeating it and go
+	// straight to lazy unmount so defer os.RemoveAll does not hit a live mount.
+	if failedCmd != "umount" {
+		if err := runCleanup([]string{"umount", mountDir}); err == nil {
+			return
+		}
+	}
+	_ = runCleanup([]string{"umount", "-l", mountDir})
+}
 
 func newExt4BaseRaw(filePath, uuid string, size int64) error {
 	ok, _ := utils.FileExistAndValid(filePath)
@@ -48,14 +100,18 @@ func newExt4BaseRaw(filePath, uuid string, size int64) error {
 		{"touch", filePath},
 		{"truncate", "-s", fmt.Sprintf("%d", size), filePath},
 		{"mkfs.ext4", "-O", "^has_journal", "-U", uuid, filePath},
-		{"mount", filePath, tmpTarget},
+		{"mount", "-t", "ext4", filePath, tmpTarget},
 		{"mkdir", "-p", path.Join(tmpTarget, emptyDirInnerSourcePath)},
 		{"mkdir", "-p", path.Join(tmpTarget, "containerd")},
 		{"umount", tmpTarget},
 	}
-	for _, cmd := range cmds {
-		if _, stderr, err := utils.ExecV(cmd, cmdTimeout); err != nil {
-			return fmt.Errorf("newBaseRaw failed:%s", stderr)
+	const mountStepIdx = 4
+	for i, cmd := range cmds {
+		if _, err := runStorageCmd(context.Background(), cmdTimeout, "newBaseRaw", cmd); err != nil {
+			if i >= mountStepIdx {
+				cleanupExt4Mount(context.Background(), tmpTarget, cmd[0])
+			}
+			return err
 		}
 	}
 	ok, err := utils.FileExistAndValid(filePath)
@@ -65,7 +121,7 @@ func newExt4BaseRaw(filePath, uuid string, size int64) error {
 	return nil
 }
 
-func initExt4BlockDevice(devicePath string) (err error) {
+func initExt4BlockDevice(ctx context.Context, devicePath string) error {
 	mountDir, err := os.MkdirTemp("", "cube-cubecow-mount-*")
 	if err != nil {
 		return err
@@ -76,19 +132,19 @@ func initExt4BlockDevice(devicePath string) (err error) {
 
 	cmds := [][]string{
 		{"mkfs.ext4", "-F", "-O", "^has_journal", devicePath},
-		{"mount", devicePath, mountDir},
+		{"mount", "-t", "ext4", devicePath, mountDir},
 		{"mkdir", "-p", path.Join(mountDir, emptyDirInnerSourcePath)},
 		{"mkdir", "-p", path.Join(mountDir, "containerd")},
 		{"umount", mountDir},
 	}
 
-	for _, cmd := range cmds {
-		if _, stderr, execErr := utils.ExecV(cmd, cmdTimeout); execErr != nil {
-			err = fmt.Errorf("initExt4BlockDevice failed:%s", stderr)
-			if cmd[0] != "umount" {
-				_, _, _ = utils.ExecV([]string{"umount", mountDir}, cmdTimeout)
+	const mountStepIdx = 1
+	for i, cmd := range cmds {
+		if _, execErr := runStorageCmd(ctx, cmdTimeout, "initExt4BlockDevice", cmd); execErr != nil {
+			if i >= mountStepIdx {
+				cleanupExt4Mount(ctx, mountDir, cmd[0])
 			}
-			return err
+			return execErr
 		}
 	}
 	return nil
@@ -118,9 +174,8 @@ func newExt4RawByCopy(baseFormatFile, targetFile string, size int64) (err error)
 		cmds = append(cmds, []string{"resize2fs", targetFile})
 	}
 	for _, cmd := range cmds {
-		var stderr, stdout string
-		if stdout, stderr, err = utils.ExecV(cmd, cmdTimeout); err != nil {
-			return fmt.Errorf("newExt4RawByCopy failed:%s, %v", stderr, stdout)
+		if _, err = runStorageCmd(context.Background(), cmdTimeout, "newExt4RawByCopy", cmd); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -151,10 +206,8 @@ func newExt4RawByReflinkCopy(baseFormatFile, targetFile string, size int64) (err
 	}
 	started := time.Now()
 	for i, cmd := range cmds {
-		var stderr string
-		if _, stderr, err = utils.ExecV(cmd, cmdTimeout); err != nil {
-			return fmt.Errorf("newExt4RawByReflinkCopy failed:%s%s",
-				stderr,
+		if _, err = runStorageCmd(context.Background(), cmdTimeout, "newExt4RawByReflinkCopy", cmd); err != nil {
+			return fmt.Errorf("%w%s", err,
 				describeStorageFailure(cmds, i, targetFile, baseFormatFile, started))
 		}
 	}

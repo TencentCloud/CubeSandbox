@@ -28,6 +28,7 @@
 | 工具 | `kubectl`、Helm v3.10+ |
 | 存储 | 集群有可用 StorageClass |
 | 镜像拉取 | 节点能联网拉取镜像 |
+| 计算节点内核 | CubeEgress 要求计算节点 Linux 内核 **≥ 5.4.259**。见[出网安全代理 · 宿主机内核](../security-proxy.md#宿主机内核)。 |
 
 ### 节点角色
 
@@ -399,7 +400,7 @@ cubeCubestor:
 
 ## 下一步
 
-- **核对[平台全局出网策略](../network-policy.md#平台全局出网策略)**：核对各节点 `deny_out` 覆盖宿主机和管控服务，且不阻断所需 DNS 和共享服务。先在灰度节点将 `deny_enabled` 设为 `true`。新节点如需执行黑名单，请在允许调度前用 `sudo cubevsmapdump --map global_deny_out` 核对生效网段。
+- **核对[平台全局出网策略](../network-policy.md#平台全局出网策略)**：核对各节点 `deny_out` 覆盖宿主机和管控服务，且不阻断所需 DNS 和共享服务。先在灰度节点将 `deny_enabled` 设为 `true`。新节点如需执行黑名单，请在允许调度前用 `sudo cubevsmapdump --map global_deny_out` 核对生效网段。新节点使用打包默认值 `dns_learn_server_ip_check_enabled: true`；DNS 学习语义见同一页。
 - [Kubernetes 部署概览](./index.md)
 - [架构说明](./architecture.md)
 - [升级](./upgrade.md)

@@ -174,6 +174,7 @@ export default withMermaid(defineConfig({
               items: [
                 { text: 'Introduction', link: '/guide/introduction' },
                 { text: 'Quick Start', link: '/guide/quickstart' },
+                { text: 'Sandbox Basics', link: '/guide/getting-started' },
                 { text: 'E2B Compatibility', link: '/guide/e2b-compatibility' }
               ]
             },
@@ -184,6 +185,7 @@ export default withMermaid(defineConfig({
                 { text: 'Bare-Metal Deployment', link: '/guide/bare-metal-deploy' },
                 { text: 'Self-Build Deployment', link: '/guide/self-build-deploy' },
                 { text: 'Multi-Node Cluster', link: '/guide/multi-node-deploy' },
+                { text: 'Production Deployment Selection', link: '/guide/deployment-selection' },
                 {
                   text: 'Kubernetes Deployment',
                   link: '/guide/kubernetes/',
@@ -196,7 +198,7 @@ export default withMermaid(defineConfig({
                     { text: 'FAQ', link: '/guide/kubernetes/faq' }
                   ]
                 },
-                { text: 'Hybrid Deployment (Recommended)', link: '/guide/hybrid-deploy' },
+                { text: 'Hybrid Deployment', link: '/guide/hybrid-deploy' },
                 { text: 'Offline Deployment', link: '/guide/offline-deploy' },
                 { text: 'Development Environment (QEMU VM)', link: '/guide/dev-environment' },
                 { text: 'Downloads & Releases', link: '/guide/downloads' }
@@ -437,6 +439,7 @@ export default withMermaid(defineConfig({
               items: [
                 { text: '产品简介', link: '/zh/guide/introduction' },
                 { text: '快速开始', link: '/zh/guide/quickstart' },
+                { text: '入门指南', link: '/zh/guide/getting-started' },
                 { text: 'E2B 兼容性与差异', link: '/zh/guide/e2b-compatibility' }
               ]
             },
@@ -447,6 +450,7 @@ export default withMermaid(defineConfig({
                 { text: '裸金属部署', link: '/zh/guide/bare-metal-deploy' },
                 { text: '本地构建部署', link: '/zh/guide/self-build-deploy' },
                 { text: '多机集群部署', link: '/zh/guide/multi-node-deploy' },
+                { text: '生产部署选型指南', link: '/zh/guide/deployment-selection' },
                 {
                   text: 'Kubernetes 部署',
                   link: '/zh/guide/kubernetes/',
@@ -459,7 +463,7 @@ export default withMermaid(defineConfig({
                     { text: '常见问题', link: '/zh/guide/kubernetes/faq' }
                   ]
                 },
-                { text: '混合部署（推荐）', link: '/zh/guide/hybrid-deploy' },
+                { text: '混合部署', link: '/zh/guide/hybrid-deploy' },
                 { text: '离线部署', link: '/zh/guide/offline-deploy' },
                 { text: '开发环境（QEMU 虚机）', link: '/zh/guide/dev-environment' },
                 { text: '下载与 Release 说明', link: '/zh/guide/downloads' }

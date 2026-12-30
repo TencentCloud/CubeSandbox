@@ -34,7 +34,7 @@ Everything lives behind the 11 icons in the left rail. Hover any icon to see its
 
 | # | Icon | Page | What it's for |
 | --- | --- | --- | --- |
-| 1 | 📊 | **Overview** | Cluster KPIs: running sandboxes, CPU/memory usage, healthy nodes |
+| 1 | 📊 | **Overview** | Cluster KPIs: sandbox total (running/paused/other breakdown), CPU/memory usage, healthy nodes |
 | 2 | 📦 | **Sandboxes** | Live list of every micro-VM, with pause / resume / kill actions |
 | 3 | 🧩 | **Templates** | Catalog of reusable sandbox snapshots; create new ones from OCI images |
 | 4 | 🖥️ | **Nodes** | Fleet health: per-host CPU, memory, slot capacity |
@@ -57,7 +57,7 @@ It shows everything important in one screen and refreshes automatically.
 
 Open **Overview** (`/`). You should see four green-ish KPI cards:
 
-- **Running Sandboxes** — how many micro-VMs are live
+- **Sandboxes** — total sandboxes, with a running / paused / other breakdown below
 - **CPU / Memory Utilization** — cluster-wide pressure
 - **Healthy Nodes** — `N/M` nodes reporting `Ready`
 
@@ -71,6 +71,8 @@ If any number is red, click into **Nodes** to see which host is unhappy.
 4. Click **Create**. Within a couple of seconds you'll be redirected to the sandbox's detail page, where the **Events** panel shows the sandbox's recent events (auto-refreshed every 10 seconds).
 
 To stop a sandbox, go to **Sandboxes**, find the row, and click the pause / kill button on the right.
+
+Clicking **Resume** in the list or on the detail page keeps the sandbox's configured idle timeout.
 
 ### 3.3 Log in (JWT authentication)
 

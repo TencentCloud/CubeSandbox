@@ -61,7 +61,7 @@ Set / Get Features：
 
 | FID | 行为 |
 | --- | --- |
-| `0x07` Number of Queues | 非 discovery。按 `io-queues` 上限授予，Get 返回授予值 |
+| `0x07` Number of Queues | 非 discovery。按运行时上限 `min(在线 CPU 数, threads)`（最大 128）授予，Get 返回授予值 |
 | `0x0F` Keep Alive Timer | Set 更新 KATO，Get 返回当前值 |
 | `0x06` Volatile Write Cache | Get 返回 1。Set 返回成功，不改变落盘规则，写仍然按卷的 flush 语义 |
 | `0x0B` Asynchronous Event Configuration | Get 返回 0。Set 返回成功 |
@@ -95,4 +95,4 @@ nsid 必须是 1。LBA 大小来自卷的 `block_size`。范围越过卷末尾�
 - 非回环地址
 - 把一块盘分成多个 nsid。一个连接的 NQN 只对应一个卷
 
-队列数不能超过配置的 `io-queues`。`Set Features` 请求更多队列时，授予值会被 cap 到这个上限。
+配置的 `io-queues`（默认 4，静态范围 `1..=128`）决定 `cubestorcli attach` 未传 `--io-queues` 时的默认队列数；显式传入 `--io-queues` 可按需覆盖。服务端 `Set Features` 的授予上限为 `min(在线 CPU 数, threads)`（最大 128）。

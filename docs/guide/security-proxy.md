@@ -45,6 +45,20 @@ negotiation. If a client sends an `Upgrade` header and an upstream returns
 `101 Switching Protocols` without negotiating it, nginx can still switch to
 a tunnel. L7 rules do not inspect traffic after that switch.
 
+## Host kernel
+
+CubeEgress requires the compute-node Linux kernel to be **5.4.259 or later**.
+CubeVS stamps an L7 `skb->mark` on L7 TCP packets, including the SYN, and
+redirects the packet to `cube-dev` with `bpf_redirect(BPF_F_INGRESS)`. Host
+TPROXY matches that mark and delivers the connection to CubeEgress. Upstream
+Linux 5.4.259 keeps `skb->mark` across that redirect. Older 5.4 kernels,
+including OpenCloudOS `5.4.241` without the backport, clear the mark in
+`skb_scrub_packet`, so TPROXY never fires. Later series such as 5.10 and 6.6
+already keep the mark. On a 5.4 host, require either `uname -r` **≥ 5.4.259**
+or a vendor kernel that includes the same mark-preservation backport. A
+vendor kernel can still report `5.4.241` after that backport, so `uname -r`
+alone is not enough.
+
 ## How it intercepts
 
 CubeEgress runs as a host-network container and binds two TPROXY
@@ -89,8 +103,9 @@ rewrite request/response data legitimately.
 
 Each rule has a `match` object listing the conditions it applies to,
 and an `action` saying what to do when the conditions all match.
-First-match-wins; anything that matches no rule is denied by
-default.
+First-match-wins. A request that matches no L7 rule is denied,
+unless the request identity is not an L7 target and CubeVS recorded
+an L3 allow on the ingress session.
 
 ```python
 from cubesandbox import Sandbox, Rule, Match, Action
@@ -218,6 +233,38 @@ nested cases you don't want.
 
 A deny action returns HTTP 403 from CubeEgress without contacting the
 upstream. The sandbox may already have resolved the destination via DNS.
+
+If no L7 rule matches and the request identity is not an L7 target,
+CubeEgress falls back to the L3 verdict CubeVS stored on the ingress session.
+That verdict is the sandbox L3 result: `allow_out`, then `deny_out`, then
+default allow. That is what lets `b.vip.com` keep the sandbox L3 verdict
+when another domain such as `a.vip.com` has already made the shared IP an
+L7 intercept. Fallback only applies that L3 allow or deny. It does not
+run L7 `inject`, `method`, `path`, or per-rule audit. On a shared IP,
+L7 rules constrain only the identities they name. A request whose SNI,
+Host, and destination IP are not L7 targets follows the sandbox L3
+verdict. The guest can set SNI and Host, so those L7 actions are not
+an egress boundary for unnamed identities. A request is an
+L7 target when its SNI, Host, or destination IP matches any rule `host`
+or `sni`, including deny rules. CubeEgress ignores one trailing DNS dot
+on the request Host and SNI, so `a.vip.com.` is the same L7 identity as
+`a.vip.com`. A rule that omits both `host` and `sni` does not make any
+request an L7 target; if that traffic still reaches CubeEgress because
+another name learned the shared IP, an unmatched request follows L3.
+Connecting to a literal IP such as `https://10.99.1.1` is not an L7
+target unless a rule names that IP, so those requests also follow L3.
+An IP literal in a rule closes fallback
+for that destination IP. `1.2.3.4/32` is the same L7 identity as
+`1.2.3.4`. A `*` rule closes fallback for every request,
+including IP literals.
+The fallback bit is cached on the TCP connection: DNS learning or TTL
+expiry does not change an already established connection until CubeVS
+restamps the session. Until `policy_version` changes, that connection
+keeps the L3 fallback verdict from intercept time, including after a
+DNS TTL expiry that would otherwise drop a learned allow. After Cubelet
+recover re-attaches the TAP program, it converges leftover `/56` and
+`/48` L7 rows to `/58` and bumps `policy_version` only when that
+rewrite happened, so established L7 sessions restamp. See [Egress Network Policy](./network-policy.md).
 
 ## Credential injection
 
@@ -431,6 +478,7 @@ one line per request:
   "policy": {
     "matched_rule": "api_rule",
     "decision": "allow",
+    "reason": "l3_fallback",
     "duration_us": 384000
   },
   "redacted_request_headers": {
@@ -439,10 +487,12 @@ one line per request:
 }
 ```
 
-Fields with no value are omitted. `credentials` appears when header injection
-is recorded; `security` appears for security events or upstream failures.
-`upstream_addr` and `upstream_status` appear under `security` only for
-upstream failures.
+Fields with no value are omitted. `policy.reason` is set when the decision
+has a reason, including `l3_fallback` when an unnamed identity on a shared
+IP is allowed by the sandbox L3 verdict. `credentials` appears when header
+injection is recorded; `security` appears for security events or upstream
+failures. `upstream_addr` and `upstream_status` appear under `security` only
+for upstream failures.
 
 Two extra event types land in the same file with their own shape:
 
@@ -702,24 +752,61 @@ server {
 
 **3) Rebuild + redeploy:**
 
-The lua files are baked into the cube-egress container image:
+The lua files are baked into the cube-egress container image.
+After the node is already on this release, rebuild the image and
+restart the unit. The installed systemd start path mounts only the bpffs subdirectory
+`/sys/fs/bpf/cube-egress` at `/sys/fs/bpf` read-only and grants
+`CAP_SYS_ADMIN` so workers that stay root can look up
+`ingress_sessions`. The start path drops every other capability
+except `NET_ADMIN`, `NET_RAW`, `NET_BIND_SERVICE`, and `CHOWN`.
+Workers stay root, so `SETUID` and `SETGID` are unused. The CA key
+is `root:8049` mode `0640`; uid 0 can read it as the owner, so
+`DAC_READ_SEARCH` is unused. CubeEgress still runs as root with
+`CAP_SYS_ADMIN`: a compromised CubeEgress process can read the CA
+key, look up `ingress_sessions`, and intercept sandbox TLS. After
+seccomp it cannot create or update BPF maps. The host bpffs mount
+is read-only and shows only the `cube-egress` subdirectory.
+Cubelet still pins that map at
+`/sys/fs/bpf/ingress_sessions` and publishes a second pin of the
+same map at `/sys/fs/bpf/cube-egress/ingress_sessions`. After the
+subdirectory is mounted, CubeEgress sees `/sys/fs/bpf/ingress_sessions`.
+After opening that map, the master process allows
+`BPF_MAP_LOOKUP_ELEM`, `BPF_OBJ_GET`, and `BPF_OBJ_GET_INFO_BY_FD`.
+Worker 0 keeps that filter so it can notice a replaced export pin
+and reload nginx. Other workers inherit the map fd and may only
+lookup. If Cubelet replaces the export pin while CubeEgress stays
+up, worker 0 reloads so every worker reopens the live map.
+That reload keeps `bootstrap_status` at `ready`, so named L7
+rules continue to serve while the dump is refreshed. The
+one-click start path also sets
+`no-new-privileges`. The Kubernetes chart sets CubeEgress
+`seccompProfile: RuntimeDefault`. Docker and containerd RuntimeDefault
+allow `bpf()` when the container has `CAP_SYS_ADMIN`. CubeEgress waits
+up to 10 seconds for the host export pin
+`/sys/fs/bpf/cube-egress/ingress_sessions` (container path
+`/sys/fs/bpf/ingress_sessions`).
+If that pin is still missing, named L7 rules keep serving, L3 fallback
+stays closed, and `/admin/v1/health` reports `fallback_ready: false`.
+When the pin later appears, worker 0 reloads nginx so fallback can
+open. Named L7 keeps serving across that reload. After Cubelet recover re-attaches the TAP program,
+it converges leftover `/56` and `/48` L7 rows to `/58` and bumps
+`policy_version` only when that rewrite happened, so established
+L7 sessions restamp `l3_fallback`:
 
 ```bash
 cd CubeEgress && make build         # rebuilds the image
 sudo systemctl restart cube-sandbox-cube-egress
 ```
 
-Or, for live iteration without a full image rebuild, bind-mount
-the local `lua/` dir into the running container and reload:
+A node that has not been upgraded still launches CubeEgress with
+the previous start path. Use the official one-click upgrade
+(`install.sh --mode=upgrade` or `install-compute.sh --mode=upgrade`)
+to replace that encapsulation. Restarting the unit alone is not
+enough on an older node.
 
-```bash
-sudo docker run -d --name cube-egress \
-  --network=host \
-  -v $PWD/CubeEgress/lua:/usr/local/openresty/nginx/lua:ro \
-  -v $PWD/CubeEgress/nginx.conf:/usr/local/openresty/nginx/conf/nginx.conf:ro \
-  ...other flags...
-sudo docker exec cube-egress nginx -s reload
-```
+For live iteration without a full image rebuild, bind-mount the
+local `lua/` dir into a container started with the same flags as
+the installed start script, then reload.
 
 ### What you can reach from a custom phase
 

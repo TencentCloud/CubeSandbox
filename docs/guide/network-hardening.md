@@ -3,15 +3,211 @@
 Cube Sandbox's control-plane and management services are optimized for fast
 local evaluation, and several of them bind to `0.0.0.0` by default. On a machine
 reachable from untrusted networks this exposes an attack surface: most
-management endpoints have no authentication or TLS. This guide explains the
-default listening surface and how to lock it down with **bind-address
-configuration** and **firewall rules**.
+management endpoints have no authentication or TLS. This guide first explains
+sandbox egress matching order, the node-wide denylist and allowlist, and the
+DNS learning server check, then the default listening surface and how to lock
+it down with **bind-address configuration** and **firewall rules**.
 
 ::: warning
 The one-click / self-build deployments are designed for development and
 evaluation. Before placing a deployment on a public-facing machine, review this
 entire page and apply at least one of the hardening strategies below.
 :::
+
+## Sandbox egress matching order
+
+Each outbound packet from a sandbox is evaluated in a fixed order. The first match decides the result. Configure the node-wide denylist, allowlist, and DNS learning check with this order in mind.
+
+![Sandbox egress matching order](../assets/network-hardening-egress-match.png)
+
+- The node-wide denylist takes precedence over sandbox `allow_out`. After a denylist match, the node allowlist, template and sandbox policy, and sandbox DNS cannot permit the destination.
+- Sandbox `allow_out` takes precedence over sandbox `deny_out`. A destination listed in both is allowed.
+- While the node-wide denylist is off, that step is skipped and evaluation continues with sandbox rules.
+
+See [Network Policy](./network-policy.md) for the full `allow_out` and `deny_out` fields.
+
+## Node-wide egress denylist and allowlist
+
+The denylist and allowlist are configured on each compute node and are not copied between nodes. One-click (including hybrid) and Helm do not take a separate denylist switch. Edit the node configuration file. Matching order is described in the previous section.
+
+### Denylist
+
+The denylist is `common.global_egress_policy` in each compute node's `Cubelet/dynamicconf/conf.yaml`. When it is on, every sandbox on that node is checked against the list before its own policy. A match is denied, and existing connections to that destination are closed. A sandbox allow rule or L7 rule cannot reach an address on the denylist.
+
+`deny_enabled` defaults to `false`. While it is off, the list has no effect. `deny_out` accepts IPv4 CIDRs only, up to 512 entries, and does not accept domains or ports. Omitting `deny_out`, or setting it to `null` or `[]`, denies nothing. Host addresses are not added automatically.
+
+The packaged configuration ships 14 special-use IPv4 CIDRs with the denylist off:
+
+```yaml
+common:
+  global_egress_policy:
+    deny_enabled: false
+    deny_out:
+      - "0.0.0.0/8"
+      - "10.0.0.0/8"
+      - "100.64.0.0/10"
+      - "127.0.0.0/8"
+      - "169.254.0.0/16"
+      - "172.16.0.0/12"
+      - "192.0.0.0/24"
+      - "192.0.2.0/24"
+      - "192.168.0.0/16"
+      - "198.18.0.0/15"
+      - "198.51.100.0/24"
+      - "203.0.113.0/24"
+      - "224.0.0.0/4"
+      - "240.0.0.0/4"
+```
+
+The packaged list includes `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, and `169.254.0.0/16`. Narrow or remove an entry before enabling the denylist if a DNS server, allowlist target, or required service is inside it. Add the host and control-plane networks yourself when they are not already covered. `0.0.0.0/0` denies all IPv4 egress; use it only when that is the intended result.
+
+Saving the file applies the change. No service restart is required. An invalid edit keeps the previous valid configuration in effect.
+
+::: warning
+Before enabling, make sure `deny_out` does not cover required DNS servers or `operator_allow_out` targets. Set `deny_enabled: true` on one canary node first, then roll it out after verification.
+:::
+
+#### How to use it
+
+On one-click and hybrid nodes, edit `/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.yaml`. On Helm, edit the same file on each node.
+
+1. Back up the current file:
+
+```bash
+sudo cp /usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.yaml /tmp/cubelet-conf.yaml.bak
+```
+
+2. Edit `deny_out` for this node: cover the host, cloud metadata address `169.254.169.254`, and the control plane. Exclude DNS servers and required allowlist targets.
+3. Leave `deny_enabled: false` until the list is correct.
+4. On the canary node, set `deny_enabled: true` and save.
+5. Create a sandbox on that node: access to metadata, the host, and the control plane should fail; platform DNS, the public internet, and allowlist targets should still work.
+6. Repeat on the remaining compute nodes after the canary passes.
+7. To roll back, set `deny_enabled: false` or restore the backup. No restart is required.
+
+If a new node must enforce the denylist from its first sandbox, finish this configuration and run the access check before the node accepts workloads.
+
+### Allowlist (`operator_allow_out`)
+
+The allowlist is the node-local `common.operator_allow_out`. Every sandbox on that node can reach the listed targets without repeating them in each sandbox policy. Use it for shared services such as an internal artifact store or a specific service port.
+
+Targets on the allowlist remain reachable even when the sandbox is not allowed to access the public internet. For strict isolation, confirm that this node's allowlist is empty.
+
+The packaged value is `operator_allow_out: []`. An empty list adds no extra grants. Up to 512 entries are accepted:
+
+| Entry | Meaning |
+| --- | --- |
+| `10.200.0.0/24` | IPv4 CIDR, all ports and protocols |
+| `10.0.0.80:443:tcp` | One address, TCP port |
+| `10.0.0.123:123:udp` | One address, UDP port |
+| `10.0.0.80:icmp` | One address, ICMP |
+
+Prefer an address and port over opening every port on a private network.
+
+If a sandbox already has an L7 rule for the same address and port, that traffic still goes through the egress proxy, including credential injection and audit. The allowlist cannot override an enabled denylist.
+
+Where to configure it:
+
+- One-click / hybrid: edit `common.operator_allow_out` in each compute node's `Cubelet/dynamicconf/conf.yaml`.
+- Helm: set `cubeNode.operatorAllowOut` in `runtime-values.yaml`. Include it on every upgrade. `[]` clears the list.
+
+Restart Cubelet on that node after the change. New sandboxes use the new list. Sandboxes already running keep their previous grants until their network policy is updated or they are recreated.
+
+#### How to use it
+
+1. Back up the node's `conf.yaml`.
+2. List the shared services by address and port, for example:
+
+```yaml
+common:
+  operator_allow_out:
+    - 10.0.0.80:443:tcp
+    - 10.0.0.53:53:udp
+    - 10.0.0.53:53:tcp
+```
+
+3. Restart Cubelet on that node.
+4. Create a sandbox and confirm the allowlist targets are reachable.
+5. If the denylist is already on, confirm those targets are not covered by `deny_out`.
+6. To apply a new grant to a running sandbox, update its network policy or recreate it.
+7. To roll back, restore the list and restart Cubelet. Running sandboxes still need a policy update or recreate before the previous grant is removed.
+
+### Using the denylist and allowlist together
+
+Recommended order:
+
+1. Configure the allowlist first. Grant only shared services the sandboxes on this node must reach, preferably by address and port.
+2. Then edit `deny_out` to cover the host, cloud metadata, and the control plane, while excluding DNS servers and allowlist targets.
+3. Set `deny_enabled: true` on a canary node.
+4. Check the result: allowlist targets are reachable; denylist targets are denied; private addresses that are not on the allowlist are unreachable from a sandbox that cannot access the public internet.
+5. Roll the change out to the remaining nodes after the canary passes.
+
+```yaml
+common:
+  operator_allow_out:
+    - 10.200.0.0/24
+    - 10.0.0.123:123:udp
+    - 10.0.0.80:443:tcp
+    - 10.0.0.80:icmp
+  global_egress_policy:
+    deny_enabled: true
+    deny_out:
+      - 169.254.0.0/16
+      - 172.16.0.0/12
+      - 192.168.0.0/16
+```
+
+If `10.200.0.0/24` or a DNS server is inside `172.16.0.0/12` or `192.168.0.0/16`, remove or narrow that denylist entry first. Otherwise those targets are denied once the denylist is on.
+
+### Upgrade notes
+
+- An upgrade keeps the existing denylist and allowlist.
+- A fresh install restores the packaged defaults: denylist off, allowlist empty.
+- After an upgrade from 0.9.0, the denylist stays off.
+- See [Platform global egress policy](./network-policy.md#platform-global-egress-policy) and [Upgrading from v0.9.0](./network-policy.md#upgrade-from-v0-9-0) for the full configuration notes.
+
+## DNS learning server check
+
+When a sandbox has a domain allow rule or an L7 domain rule, DNS answers can temporarily allow the sandbox to reach the resolved IP addresses.
+
+With `common.dns_learn_server_ip_check_enabled` on, only queries sent to an authorized DNS server can add those resolved addresses. A sandbox cannot switch to another DNS server and turn an unauthorized destination into an allowed one.
+
+### Defaults
+
+| Situation | `dns_learn_server_ip_check_enabled` |
+| --- | --- |
+| Fresh install | `true` |
+| Upgrade from 0.9.0 when the old file has no such option | Stays off, same behavior as before the upgrade |
+| Option missing from the file | Treated as off |
+
+Saving the file applies the change. No service restart is required. Running and new sandboxes follow the new setting on the next name lookup.
+
+### Which DNS servers can be used for learning
+
+- A sandbox with domain rules can use the DNS servers that sandbox actually uses. Those come from the platform default DNS, or from DNS set on the template or create request. Port 53 on those servers is allowed automatically.
+- Writing `<ip>:53:udp` in the sandbox allow list or the node allowlist also authorizes learning from that address.
+- Allowing every port on a DNS address, such as `1.1.1.1/32`, lets the sandbox query it, but the answers are not used to allow later connections.
+- A sandbox with no domain rules does not get DNS ports opened automatically.
+- A DNS server covered by an enabled denylist cannot be reached, even on port 53. Exclude required DNS servers before enabling the denylist.
+
+When a query does not pass the check, the sandbox may still receive a DNS answer, but the resolved IP is not added to the allow list. On a sandbox that cannot access the public internet, the later connection to that IP fails.
+
+### How to use it
+
+1. Confirm each node's default DNS, or the Helm sandbox DNS setting, is the server sandboxes should use.
+2. If a workload uses custom DNS, confirm the template or create request lists the server that should be authorized.
+3. To learn from an extra DNS server, write `<ip>:53:udp`. Do not only allow every port on that address.
+4. After an upgrade from 0.9.0, leave the check off until the workload is verified. Then turn it on and save it on a canary node:
+
+```yaml
+common:
+  dns_learn_server_ip_check_enabled: true
+```
+
+5. Check the result: a domain-rule sandbox that uses the platform or template DNS can still resolve and connect. A sandbox that cannot access the public internet should fail to connect to an address learned from an unauthorized DNS server.
+6. Repeat on the remaining compute nodes after the canary passes.
+7. To roll back, set the option back to `false` and save. Addresses already allowed stay until they expire. Turning the check on does not immediately remove addresses that were already allowed.
+
+When changing platform DNS, first make sure the denylist does not cover the old or new DNS servers, then update the default DNS and rebuild templates that still use the old DNS. See [Changing platform DNS](./network-policy.md#changing-platform-dns).
 
 ## Default listening surface
 
@@ -336,7 +532,8 @@ response reference, see [Authentication](/guide/authentication).
 
 ## Related
 
-- [Network Policy](/guide/network-policy) — sandbox outbound CIDR allow/deny.
+- [Network Policy](/guide/network-policy) — full sandbox outbound allow and deny fields.
+- [Platform global egress policy](/guide/network-policy#platform-global-egress-policy) — denylist, allowlist, and DNS learning check.
 - [Egress Proxy (Filtering & Secrets)](/guide/security-proxy) — L7 rules on sandbox outbound HTTP/HTTPS.
 - [Restrict Public Access](/guide/restrict-public-access) — per-sandbox inbound token.
 - [Multi-Node Cluster Deployment](/guide/multi-node-deploy) — adding compute nodes.

@@ -13,6 +13,7 @@
 --   DELETE /policies/{sandbox_ip}
 --   ANY    /secrets...                — 410 Gone (DEVIATION 15: removed)
 --   GET    /health                    — liveness + counts + bootstrap status
+--                                      + fallback_ready
 --   GET    /dump                      — full state (REDACTED policies)
 --
 -- Redaction:
@@ -25,6 +26,7 @@
 
 local cjson  = require "cjson.safe"
 local policy = require "policy"
+local bpf_session = require "bpf_session"
 
 local _M = {}
 
@@ -167,6 +169,7 @@ local function h_health()
     return send_json(200, {
         status            = "ok",
         bootstrap_status  = bootstrap_status,
+        fallback_ready    = bpf_session.ready(),
         policy_count      = policy.count(),
         version           = version_info.version,
         commit            = version_info.commit,

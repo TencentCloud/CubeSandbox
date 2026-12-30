@@ -30,6 +30,8 @@ type fakeCubeVSAdapter struct {
 	updatedPolicies        []updatedPolicy
 	installedPolicies      []cubevs.MVMOptions
 	updateTAPPolicyErr     error
+	convergedAndBumped     []uint32
+	convergeAndBumpErr     error
 	recorder               *createOrderRecorder
 	attachFilterMu         sync.Mutex
 	attachFilterCalls      []uint32
@@ -41,6 +43,9 @@ type fakeCubeVSAdapter struct {
 	syncGlobalPolicyErr    error
 	syncedGlobalPolicies   []cubevs.GlobalEgressPolicyOptions
 	globalPolicySynced     chan struct{}
+	syncDNSLearnErr        error
+	syncedDNSLearnChecks   []bool
+	dnsLearnSynced         chan struct{}
 }
 
 // updatedPolicy records one UpdateTAPPolicy call so tests can assert both that
@@ -71,6 +76,11 @@ func (f *fakeCubeVSAdapter) UpsertTAPDeviceMetadata(_ uint32, _ net.IP, _ string
 func (f *fakeCubeVSAdapter) UpdateTAPPolicy(ifindex uint32, opts cubevs.MVMOptions) error {
 	f.updatedPolicies = append(f.updatedPolicies, updatedPolicy{ifindex: ifindex, opts: opts})
 	return f.updateTAPPolicyErr
+}
+
+func (f *fakeCubeVSAdapter) ConvergeAndBumpPolicy(ifindex uint32) error {
+	f.convergedAndBumped = append(f.convergedAndBumped, ifindex)
+	return f.convergeAndBumpErr
 }
 
 func (f *fakeCubeVSAdapter) GetTAPDevice(ifindex uint32) (*cubevs.TAPDevice, error) {
@@ -252,6 +262,15 @@ func (f *fakeCubeVSAdapter) SyncGlobalEgressPolicy(opts cubevs.GlobalEgressPolic
 	default:
 	}
 	return f.syncGlobalPolicyErr
+}
+
+func (f *fakeCubeVSAdapter) SyncDNSLearnServerIPCheck(enabled bool) error {
+	f.syncedDNSLearnChecks = append(f.syncedDNSLearnChecks, enabled)
+	select {
+	case f.dnsLearnSynced <- struct{}{}:
+	default:
+	}
+	return f.syncDNSLearnErr
 }
 
 func TestApplyAndClearPortMappingsUseCubeVSAdapter(t *testing.T) {

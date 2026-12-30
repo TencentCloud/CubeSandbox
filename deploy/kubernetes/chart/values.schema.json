@@ -23,6 +23,27 @@
     }
   },
   "properties": {
+    "controlPlane": {
+      "properties": {
+        "templateCallback": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "existingSecret": {
+              "type": "string",
+              "maxLength": 253,
+              "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$"
+            },
+            "existingSecretKey": {
+              "type": "string",
+              "maxLength": 253,
+              "pattern": "^[a-zA-Z0-9._-]+$",
+              "not": { "pattern": "^\\.(\\.|$)" }
+            }
+          }
+        }
+      }
+    },
     "cubeNode": {
       "properties": {
         "operatorAllowOut": {

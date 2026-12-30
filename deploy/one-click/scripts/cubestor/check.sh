@@ -13,6 +13,8 @@ ENV_FILE="${PREFIX}/.one-click.env"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../common/cubestor_quota.sh
 source "${SCRIPT_DIR}/../common/cubestor_quota.sh"
+# shellcheck source=../common/docker_lsm.sh
+source "${SCRIPT_DIR}/../common/docker_lsm.sh"
 
 if [[ -t 1 ]] && [[ -z "${NO_COLOR:-}" ]] && [[ "${TERM:-}" != "dumb" ]]; then
   GREEN=$'\033[32m' YELLOW=$'\033[33m' RED=$'\033[31m' NC=$'\033[0m'
@@ -263,6 +265,37 @@ run_dep_checks() {
     fi
   fi
 
+  printf '\nHost LSM (AppArmor / SELinux)\n'
+  local docker_secopts="" docker_lsm_known=0
+  if docker_secopts="$(docker_lsm_query_security_options)"; then
+    docker_lsm_known=1
+  fi
+  if (( docker_lsm_known )); then
+    if [[ "${docker_secopts}" == *"name=apparmor"* ]]; then
+      dep_warn "Docker AppArmor is enabled; cubestor-mount.sh will pass --security-opt apparmor=unconfined to the JuiceFS container"
+    else
+      dep_ok "Docker AppArmor is not enabled"
+    fi
+    if [[ "${docker_secopts}" == *"name=selinux"* ]] && docker_lsm_host_selinux_enforcing; then
+      dep_warn "Docker SELinux is enabled and host SELinux is enforcing; default container labels will be kept (check audit/AVC logs if mount or bind-mount access fails)"
+    elif docker_lsm_host_selinux_enforcing; then
+      dep_ok "host SELinux is enforcing, but Docker SELinux is not enabled"
+    else
+      dep_ok "SELinux not enforcing for Docker containers"
+    fi
+  else
+    if docker_lsm_host_apparmor_enabled; then
+      dep_warn "Docker SecurityOptions unavailable; host kernel AppArmor is enabled (re-run this check with a reachable Docker daemon; cubestor-mount.sh only passes --security-opt apparmor=unconfined when it confirms Docker reports name=apparmor)"
+    else
+      dep_warn "Docker SecurityOptions unavailable; Docker AppArmor state could not be confirmed (host kernel AppArmor is not enabled)"
+    fi
+    if docker_lsm_host_selinux_enforcing; then
+      dep_warn "Docker SecurityOptions unavailable; host SELinux is enforcing (if Docker enables SELinux, check audit/AVC logs if mount or bind-mount access fails)"
+    else
+      dep_ok "host SELinux not enforcing (Docker SecurityOptions unavailable)"
+    fi
+  fi
+
   printf '\n'
   if ((fatal)); then
     printf '%s[cubestor-check] FAILED: prerequisites not satisfied%s\n' "${RED}" "${NC}"
@@ -468,14 +501,9 @@ local_bytes="$(du -sb "${local_dir}" 2>/dev/null | cut -f1 || true)"
 if [[ "${local_bytes}" =~ ^[0-9]+$ ]]; then
   echo "  Data:            $(numfmt --to=iec --suffix=B "${local_bytes}" 2>/dev/null || echo "${local_bytes} bytes")"
 fi
-# reclaim / shared-fallback live in cubestor.conf, which cubestord owns; read
-# the effective values instead of guessing so the report matches runtime. A key
-# absent from the file means cubestord's own default applies (reclaim=1), which
-# is what happens when .one-click.env leaves CUBE_CUBESTOR_RECLAIM unset.
+# Read the effective reclaim level from cubestor.conf.
 conf_reclaim="$(sed -n 's/^[[:space:]]*reclaim[[:space:]]*=[[:space:]]*//p' "${cubestor_conf}" 2>/dev/null | head -1)"
-conf_fallback_low="$(sed -n 's/^[[:space:]]*shared-fallback-low[[:space:]]*=[[:space:]]*//p' "${cubestor_conf}" 2>/dev/null | head -1)"
-echo "  Reclaim level:   ${conf_reclaim:-1 (cubestord default)}"
-echo "  Escape writes:   shared-fallback-low=${conf_fallback_low:-2048 MiB (default)}"
+echo "  Reclaim level:   ${conf_reclaim:-2 (cubestord default)}"
 echo "  Local quota:     $(cubestor_quota_describe "${local_dir}")"
 echo "  Read cache:      ${CUBE_CUBESTOR_CACHE_DIR:-/data/cubelet/cubestor-jfs-cache}"
 cache_bytes="$(du -sb "${CUBE_CUBESTOR_CACHE_DIR:-/data/cubelet/cubestor-jfs-cache}" 2>/dev/null | cut -f1 || true)"

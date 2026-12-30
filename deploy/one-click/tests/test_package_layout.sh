@@ -13,6 +13,7 @@ ONE_CLICK_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 ROOT_DIR="$(cd "${ONE_CLICK_DIR}/../.." && pwd)"
 BUNDLE_SH="${ONE_CLICK_DIR}/build-release-bundle.sh"
 CUBE_PROXY_COMPOSE="${ONE_CLICK_DIR}/cubeproxy/docker-compose.yaml.template"
+CUBE_PROXY_SYSTEMD="${ONE_CLICK_DIR}/systemd/cube-sandbox-cube-proxy.service"
 CUBE_PROXY_UP="${ONE_CLICK_DIR}/scripts/one-click/up-cube-proxy.sh"
 CUBE_DIAG_COLLECTOR="${ONE_CLICK_DIR}/scripts/cube-diag/collect-logs.sh"
 
@@ -195,7 +196,7 @@ test_cubeproxy_nginx_template_generation() {
 
   tmp="$(mktemp)"
   sed \
-    -e 's|^worker_processes [0-9]\+;|worker_processes auto;|' \
+    -e 's|^worker_processes [0-9]\+;|worker_processes __CUBE_PROXY_WORKER_PROCESSES__;|' \
     -e 's|^\(\s*listen \)8081\( reuseport;\)|\1__CUBE_PROXY_HTTP_PORT__\2|' \
     -e 's|^\(\s*listen \)8080\( ssl reuseport;\)|\1__CUBE_PROXY_HTTPS_PORT__\2|' \
     -e 's|^\(\s*listen \)9090\( http2 reuseport;\)|\1__CUBE_PROXY_GRPC_PORT__\2|' \
@@ -208,9 +209,11 @@ test_cubeproxy_nginx_template_generation() {
     -e 's|^\(\s*\)include /usr/local/openresty/nginx/conf/includes/log_http\.inc;|\1access_log /data/log/cube-proxy/access.log access;|' \
     "${src}" >"${tmp}"
 
-  for token in __CUBE_PROXY_HTTP_PORT__ __CUBE_PROXY_HTTPS_PORT__ __CUBE_PROXY_GRPC_PORT__ __CUBE_PROXY_ADMIN_LISTEN__ __CUBE_PROXY_ADMIN_PORT__ __CUBE_PROXY_SSL_CERT__ __CUBE_PROXY_SSL_KEY__; do
+  for token in __CUBE_PROXY_WORKER_PROCESSES__ __CUBE_PROXY_HTTP_PORT__ __CUBE_PROXY_HTTPS_PORT__ __CUBE_PROXY_GRPC_PORT__ __CUBE_PROXY_ADMIN_LISTEN__ __CUBE_PROXY_ADMIN_PORT__ __CUBE_PROXY_SSL_CERT__ __CUBE_PROXY_SSL_KEY__; do
     grep -q -F "${token}" "${tmp}" || fail "cube-proxy nginx template generation is missing ${token}; CubeProxy/nginx.conf may have changed"
   done
+  grep -q -F 'worker_processes __CUBE_PROXY_WORKER_PROCESSES__;' "${BUNDLE_SH}" \
+    || fail "build-release-bundle.sh must parameterize cube-proxy worker_processes instead of hardcoding auto"
   grep -q -F 'error_log /data/log/cube-proxy/error.log notice;' "${tmp}" || fail "cube-proxy nginx template generation did not inline error_log"
   grep -q -F 'access_log /data/log/cube-proxy/access.log access;' "${tmp}" || fail "cube-proxy nginx template generation did not inline access_log"
   if grep -q -E 'log_(main|http)\.inc' "${tmp}"; then
@@ -230,6 +233,58 @@ test_cubeproxy_host_log_wiring() {
     || fail "up-cube-proxy.sh does not create the host log directory"
   grep -q -F '_collect_data_log_dir "${DATA_LOG_DIR}/cube-proxy"' "${CUBE_DIAG_COLLECTOR}" \
     || fail "diagnostic collector does not read cube-proxy logs from the host"
+}
+
+# 3e) cube-proxy container nofile limits and worker_processes wiring:
+#     The container is spawned by dockerd (not inherited from the systemd
+#     Compose client unit), so ulimits.nofile must live under
+#     services.cube-proxy in docker-compose.yaml.template and be rendered from
+#     host-clamped values by up-cube-proxy.sh.
+test_cubeproxy_nofile_limits() {
+  require_file "${CUBE_PROXY_COMPOSE}" "cube-proxy compose template"
+  require_file "${CUBE_PROXY_SYSTEMD}" "cube-proxy systemd unit"
+
+  if python3 -c 'import yaml' 2>/dev/null; then
+    python3 - "${CUBE_PROXY_COMPOSE}" <<'PY' || fail "cube-proxy compose template ulimits.nofile structure check failed"
+import sys, yaml
+with open(sys.argv[1], encoding="utf-8") as fh:
+    doc = yaml.safe_load(fh)
+nofile = doc["services"]["cube-proxy"]["ulimits"]["nofile"]
+if nofile != {
+    "soft": "__CUBE_PROXY_NOFILE_SOFT__",
+    "hard": "__CUBE_PROXY_NOFILE_HARD__",
+}:
+    raise SystemExit(f"unexpected services.cube-proxy.ulimits.nofile: {nofile!r}")
+PY
+  else
+    awk '
+      /^  cube-proxy:[[:space:]]*$/ { in_svc=1; next }
+      in_svc && /^  [^[:space:]]/ { in_svc=0 }
+      in_svc && /^    ulimits:[[:space:]]*$/ { in_ul=1; next }
+      in_ul && /^    [^[:space:]]/ { in_ul=0 }
+      in_ul && /^      nofile:[[:space:]]*$/ { in_nf=1; next }
+      in_nf && /^      [^[:space:]]/ { in_nf=0 }
+      in_nf && /^        soft:[[:space:]]+__CUBE_PROXY_NOFILE_SOFT__[[:space:]]*$/ { has_soft=1 }
+      in_nf && /^        hard:[[:space:]]+__CUBE_PROXY_NOFILE_HARD__[[:space:]]*$/ { has_hard=1 }
+      END { exit !(has_soft && has_hard) }
+    ' "${CUBE_PROXY_COMPOSE}" \
+      || fail "cube-proxy compose template must set services.cube-proxy.ulimits.nofile placeholders"
+  fi
+
+  local token
+  for token in __CUBE_PROXY_WORKER_PROCESSES__ __CUBE_PROXY_NOFILE_SOFT__ __CUBE_PROXY_NOFILE_HARD__; do
+    grep -q -F "${token}" "${CUBE_PROXY_UP}" \
+      || fail "up-cube-proxy.sh must render ${token}"
+  done
+
+  if awk '
+    /^\[Service\][[:space:]]*$/ { in_svc=1; next }
+    /^\[/ { in_svc=0 }
+    in_svc && /^[[:space:]]*LimitNOFILE=/ { found=1 }
+    END { exit !found }
+  ' "${CUBE_PROXY_SYSTEMD}"; then
+    fail "cube-proxy systemd unit must not set LimitNOFILE= (container limits come from Compose ulimits)"
+  fi
 }
 
 # 3f) Reinstall first removes packaged component directories, then lays the new
@@ -490,6 +545,7 @@ test_component_build_inputs_exist
 test_webui_nginx_placeholders
 test_cubeproxy_nginx_template_generation
 test_cubeproxy_host_log_wiring
+test_cubeproxy_nofile_limits
 test_reinstall_cleanup_tracks_packaged_components
 test_env_templates_are_split
 test_build_scripts_parse

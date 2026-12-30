@@ -18,6 +18,9 @@
         {{- if .Values.volumeJuicefs.enabled }}
         checksum/volume-juicefs: {{ include "cube.volumeJuicefsConf" . | sha256sum | quote }}
         {{- end }}
+        {{- if eq (include "cube.extraVolumePluginsNodeEnabled" .) "true" }}
+        checksum/volume-plugins-extra: {{ include "cube.extraVolumePluginsNodeYAML" . | sha256sum | quote }}
+        {{- end }}
     spec:
       serviceAccountName: {{ include "cube.nodeServiceAccountName" . }}
       automountServiceAccountToken: true
@@ -102,6 +105,10 @@
                   name: {{ .Values.volumeJuicefs.metaPasswordSecretName | quote }}
                   key: meta-password
             {{- end }}
+            {{- if eq (include "cube.extraVolumePluginsNodeEnabled" .) "true" }}
+            - name: CUBE_EXTRA_VOLUME_PLUGINS_FILE
+              value: /etc/cube/volume-plugins/extra-volume-plugins.yaml
+            {{- end }}
             {{- with (include "cube.observability.tracesEnv" (dict "root" . "env" .Values.cubeNode.env "collector" "node")) }}
             {{- . | nindent 12 }}
             {{- end }}
@@ -139,6 +146,8 @@
               value: {{ ((.Values.cubeCubestor.daemon).syncTimeoutMs) | default 300000 | quote }}
             - name: CUBE_CUBESTOR_VERIFY_CRC
               value: {{ ternary "true" "false" (((.Values.cubeCubestor.daemon).verifyCrc) | default false) | quote }}
+            - name: CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL
+              value: {{ include "cube.cubestorMemoryDeviceIdleTTL" . | quote }}
             {{- end }}
           ports:
             - name: cubelet-grpc
@@ -222,6 +231,11 @@
               subPath: volume-juicefs.conf
               readOnly: true
           {{- end }}
+          {{- if eq (include "cube.extraVolumePluginsNodeEnabled" .) "true" }}
+            - name: volume-plugins-extra
+              mountPath: /etc/cube/volume-plugins
+              readOnly: true
+          {{- end }}
           {{- if (eq (include "cube.cubestorEnabled" .) "true") }}
             - name: cubestor-conf
               mountPath: /etc/cubestor
@@ -235,16 +249,19 @@
           image: {{ include "cube.cubeImage" (dict "image" .Values.images.cubeEgress "context" $) | quote }}
           imagePullPolicy: {{ .Values.images.cubeEgress.pullPolicy }}
           securityContext:
-            privileged: {{ .Values.security.privileged }}
+            privileged: false
+            allowPrivilegeEscalation: false
+            seccompProfile:
+              type: RuntimeDefault
             capabilities:
+              drop: ["ALL"]
               add:
+                - SYS_ADMIN
                 - NET_ADMIN
                 - NET_RAW
                 - NET_BIND_SERVICE
                 - CHOWN
-                - SETUID
                 - SETGID
-                - DAC_READ_SEARCH
           env:
             {{- include "cube.timezoneEnv" . | nindent 12 }}
             - name: CUBE_EGRESS_BOOTSTRAP_URL
@@ -253,9 +270,21 @@
               value: {{ ternary "1" "0" .Values.cubeEgress.debugDump | quote }}
             - name: CUBE_EGRESS_ADMIN_PORT
               value: {{ .Values.cubeEgress.adminPort | quote }}
+{{- if not $hostNetwork }}
+            - name: CUBE_EGRESS_POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: CUBE_EGRESS_METRICS_LISTEN
+              value: {{ printf "$(CUBE_EGRESS_POD_IP):%d" (int (.Values.cubeEgress.metricsPort | default 19091)) | quote }}
+{{- end }}
           ports:
             - name: egress-admin
               containerPort: {{ .Values.cubeEgress.adminPort }}
+{{- if not $hostNetwork }}
+            - name: egress-metrics
+              containerPort: {{ int (.Values.cubeEgress.metricsPort | default 19091) }}
+{{- end }}
             - name: egress-http
               containerPort: 8080
             - name: egress-https
@@ -292,6 +321,9 @@
               mountPath: {{ .Values.hostPaths.dataLog }}
             - name: cube-egress-run
               mountPath: /var/run/openresty
+            - name: cube-bpf
+              mountPath: /sys/fs/bpf
+              readOnly: true
             - name: toolbox
               mountPath: /usr/local/services/cubetoolbox
           {{- with .Values.cubeEgress.resources }}
@@ -452,6 +484,11 @@
           configMap:
             name: {{ include "cube.volumeJuicefsConfigMapName" . }}
       {{- end }}
+      {{- if eq (include "cube.extraVolumePluginsNodeEnabled" .) "true" }}
+        - name: volume-plugins-extra
+          configMap:
+            name: {{ include "cube.extraVolumePluginsConfigMapName" . }}
+      {{- end }}
         - name: cube-egress-ca
           secret:
             secretName: {{ include "cube.egressCASecretName" . }}
@@ -459,6 +496,10 @@
           emptyDir:
             medium: Memory
             sizeLimit: 64Mi
+        - name: cube-bpf
+          hostPath:
+            path: /sys/fs/bpf/cube-egress
+            type: DirectoryOrCreate
       {{- if (eq (include "cube.cubestorEnabled" .) "true") }}
         - name: cubestor-conf
           configMap:

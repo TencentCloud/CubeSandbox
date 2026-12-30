@@ -22,7 +22,24 @@ import (
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
+// resolveTemplateNodes picks the healthy nodes a request scope names, by
+// node ID or host IP. Every scope entry must match: a request naming a node
+// that is gone or unhealthy is rejected.
 func resolveTemplateNodes(instanceType string, scope []string) ([]*node.Node, error) {
+	return matchTemplateNodes(instanceType, scope, true)
+}
+
+// resolveBackfillNodes is resolveTemplateNodes without the all-or-nothing
+// check. A stored scope is a snapshot of the nodes that existed when the job
+// ran; once one of them leaves or turns unhealthy, the strict check would
+// fail the template on every tick and stop backfill to the nodes that are
+// still in scope. Entries without a healthy match are skipped instead, and a
+// scope of blank entries only means unscoped (the strict path rejects it).
+func resolveBackfillNodes(instanceType string, scope []string) ([]*node.Node, error) {
+	return matchTemplateNodes(instanceType, scope, false)
+}
+
+func matchTemplateNodes(instanceType string, scope []string, strict bool) ([]*node.Node, error) {
 	nodes := healthyTemplateNodes(instanceType)
 	if len(nodes) == 0 {
 		return nil, ErrNoTemplateNodes
@@ -37,6 +54,9 @@ func resolveTemplateNodes(instanceType string, scope []string) ([]*node.Node, er
 			continue
 		}
 		allowed[item] = struct{}{}
+	}
+	if !strict && len(allowed) == 0 {
+		return nodes, nil
 	}
 	selected := make([]*node.Node, 0, len(nodes))
 	matched := make(map[string]struct{})
@@ -54,16 +74,18 @@ func resolveTemplateNodes(instanceType string, scope []string) ([]*node.Node, er
 			matched[item.HostIP()] = struct{}{}
 		}
 	}
-	missing := make([]string, 0)
-	for _, item := range scope {
-		if _, ok := matched[item]; ok {
-			continue
+	if strict {
+		missing := make([]string, 0)
+		for _, item := range scope {
+			if _, ok := matched[item]; ok {
+				continue
+			}
+			missing = append(missing, item)
 		}
-		missing = append(missing, item)
-	}
-	if len(missing) > 0 {
-		sort.Strings(missing)
-		return nil, fmt.Errorf("target nodes are not healthy or not found: %s", strings.Join(missing, ","))
+		if len(missing) > 0 {
+			sort.Strings(missing)
+			return nil, fmt.Errorf("target nodes are not healthy or not found: %s", strings.Join(missing, ","))
+		}
 	}
 	if len(selected) == 0 {
 		return nil, ErrNoTemplateNodes

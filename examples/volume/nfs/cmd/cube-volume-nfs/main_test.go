@@ -16,17 +16,21 @@ func TestMatchMountRequiresWritableVolume(t *testing.T) {
 	const target = "/volumes/nfs"
 	const source = "server:/export/session-1"
 	for _, tt := range []struct {
-		name, options, superOptions, source string
-		allow                               bool
+		name, options, superOptions, source, mountType, version string
+		allow                                                   bool
 	}{
-		{"read-only bind", "ro,nosuid,nodev", "rw,vers=3", source, false},
-		{"read-only filesystem", "rw,nosuid,nodev", "ro,vers=3", source, false},
-		{"read-write", "rw,nosuid,nodev", "rw,vers=3", source, true},
-		{"different export", "rw,nosuid,nodev", "rw,vers=3", "server:/other", false},
+		{"read-only bind", "ro,nosuid,nodev", "rw,vers=3", source, "nfs", "3", false},
+		{"read-only filesystem", "rw,nosuid,nodev", "ro,vers=3", source, "nfs", "3", false},
+		{"read-write", "rw,nosuid,nodev", "rw,vers=3", source, "nfs", "3", true},
+		{"different export", "rw,nosuid,nodev", "rw,vers=3", "server:/other", "nfs", "3", false},
+		{"v4 read-write", "rw,nosuid,nodev", "rw,vers=4.1", source, "nfs4", "4.1", true},
+		{"wrong filesystem type", "rw,nosuid,nodev", "rw,vers=4.1", source, "nfs", "4.1", false},
+		{"minor version mismatch", "rw,nosuid,nodev", "rw,vers=4.0", source, "nfs4", "4.1", false},
+		{"minor version match", "rw,nosuid,nodev", "rw,vers=4.0", source, "nfs4", "4.0", true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			line := "12 1 0:20 / " + target + " " + tt.options + " - nfs " + tt.source + " " + tt.superOptions + "\n"
-			found, err := matchMount(line, target, source)
+			line := "12 1 0:20 / " + target + " " + tt.options + " - " + tt.mountType + " " + tt.source + " " + tt.superOptions + "\n"
+			found, err := matchMount(line, target, source, tt.version)
 			if tt.allow != (found && err == nil) || !tt.allow && err == nil {
 				t.Fatalf("unexpected mount check: found=%v err=%v", found, err)
 			}
@@ -34,11 +38,85 @@ func TestMatchMountRequiresWritableVolume(t *testing.T) {
 	}
 }
 
+func TestNFSVersionSelection(t *testing.T) {
+	for _, tt := range []struct{ value, want string }{
+		{"", "3"},
+		{"3", "3"},
+		{"4", "4.0"},
+		{"4.0", "4.0"},
+		{"4.1", "4.1"},
+		{"4.2", "4.2"},
+	} {
+		t.Setenv("CUBE_NFS_VERSION", tt.value)
+		got, err := nfsVersion()
+		if err != nil || got != tt.want {
+			t.Fatalf("CUBE_NFS_VERSION=%q: got %q, %v; want %q", tt.value, got, err, tt.want)
+		}
+	}
+	t.Setenv("CUBE_NFS_VERSION", "5")
+	if _, err := nfsVersion(); err == nil {
+		t.Fatal("unsupported NFS version was accepted")
+	}
+	if got := mountOptions("4.1"); got != "rw,nosuid,nodev,vers=4.1,proto=tcp,hard,fg,retry=0" {
+		t.Fatalf("mount options = %q", got)
+	}
+	if mountFSType("3") != "nfs" || mountFSType("4.0") != "nfs4" || mountFSType("4.1") != "nfs4" {
+		t.Fatal("unexpected mount filesystem type")
+	}
+}
+
+func TestRecordedVersion(t *testing.T) {
+	for _, tt := range []struct{ value, want string }{
+		{"", "3"},
+		{"3", "3"},
+		{"4.0", "4.0"},
+		{"4.1", "4.1"},
+		{"4.2", "4.2"},
+	} {
+		got, err := recordedVersion(tt.value)
+		if err != nil || got != tt.want {
+			t.Fatalf("recordedVersion(%q) = %q, %v; want %q", tt.value, got, err, tt.want)
+		}
+	}
+	if _, err := recordedVersion("4"); err == nil {
+		t.Fatal("the unresolved 4 alias is never recorded by Attach and must be rejected")
+	}
+	if _, err := recordedVersion("5"); err == nil {
+		t.Fatal("unsupported recorded version was accepted")
+	}
+}
+
+// Create and Destroy run on CubeMaster and must not depend on the node-side
+// CUBE_NFS_VERSION: a bad value there cannot break registration.
+func TestCreateIgnoresVersionEnv(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("CUBE_NFS_CONTROL_ROOT", root)
+	t.Setenv("CUBE_NFS_VERSION", "5")
+	const id = "volume-1"
+	if err := os.MkdirAll(filepath.Join(root, id, dataDirName), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run(t.Context(), options{op: "create", id: id}); err != nil {
+		t.Fatalf("create must not consult CUBE_NFS_VERSION: %v", err)
+	}
+}
+
 func TestVolumeSourceUsesVolumeDirectory(t *testing.T) {
 	const id = "session-1"
-	source, err := volumeSource("server:/exports/volumes", id)
-	if err != nil || source != "server:/exports/volumes/session-1" {
-		t.Fatalf("unexpected source: %q, %v", source, err)
+	for _, tt := range []struct{ export, want string }{
+		{"server:/exports/volumes", "server:/exports/volumes/session-1"},
+		{"server:/volumes", "server:/volumes/session-1"},
+		{"server:/", "server:/session-1"},
+	} {
+		source, err := volumeSource(tt.export, id)
+		if err != nil || source != tt.want {
+			t.Fatalf("volumeSource(%q) = %q, %v; want %q", tt.export, source, err, tt.want)
+		}
+	}
+	for _, bad := range []string{"server:", "server:relative", "server:/export/", "server://double", "server:/export//x"} {
+		if source, err := volumeSource(bad, id); err == nil {
+			t.Fatalf("volumeSource(%q) = %q; want an error", bad, source)
+		}
 	}
 	if _, err := run(t.Context(), options{op: "attach", id: "../other"}); err == nil || !strings.Contains(err.Error(), "invalid NFS volume ID") {
 		t.Fatalf("path-like volume ID was not rejected: %v", err)

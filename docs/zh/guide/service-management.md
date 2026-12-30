@@ -240,7 +240,7 @@ shared_kernel_path = "/usr/local/services/cubetoolbox/cube-kernel-scf/vmlinux"
 
 路径：`/usr/local/services/cubetoolbox/CubeMaster/conf.yaml`（one-click 包内来自 `configs/single-node/cubemaster.yaml`）。
 
-`cubelet_conf` 段中的主要超时字段：
+`cubelet_conf` 段中的常用配置项：
 
 | 配置项 | 说明 |
 |--------|------|
@@ -249,6 +249,7 @@ shared_kernel_path = "/usr/local/services/cubetoolbox/cube-kernel-scf/vmlinux"
 | `common_timeout_insec` | CubeMaster 访问 Cubelet 的通用 RPC 超时（非 create 专用）。 |
 | `create_image_timeout_insec` | CubeMaster 调用单个计算节点**下载镜像**的超时时间。它包含下载、校验和保存 rootfs artifact 的时间。大镜像、低带宽或磁盘较慢时可适当调大。默认值 `300`（秒）。 |
 | `app_snapshot_timeout_insec` | CubeMaster 调用单个计算节点**创建模版**的超时时间。它包含制作模版时启动临时虚拟机、等待 readiness probe、保存内存和磁盘状态、清理临时虚拟机并返回结果的总时间。未配置或配置为非正数时，使用默认值 `300`（秒）。网络较差或模版较大时可适当调大。|
+| `default_restart_policy` | 客户端未传 `restartPolicy` 时的集群默认重启策略，可选 `OnFailure`、`Never`、`Always`；未配置时默认为 `OnFailure`。 |
 
 下载镜像和创建模版的 timeout 相互独立，分别从对应 RPC 发起时开始计时。配置示例：
 

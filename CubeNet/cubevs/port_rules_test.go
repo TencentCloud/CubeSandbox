@@ -372,8 +372,9 @@ func TestPortRulesInstallAndLearn(t *testing.T) {
 }
 
 // TestPortRuleMeetsL7AtRuntime: an L7 domain resolving to an IP that also has
-// a static tcp port rule on the L7 port shares the (ip, port, TCP)/56 key; the
-// L7 flag and scheme win so the flow still goes through CubeEgress.
+// a static tcp port rule on the L7 port writes both a /58 L7 row and a /56
+// port row. The /58 lookup still sends TCP through CubeEgress, and the /56
+// lookup can recover the L3 grant for fallback.
 func TestPortRuleMeetsL7AtRuntime(t *testing.T) {
 	const ifindex = uint32(95)
 	newPolicyManagerTest(t, ifindex)
@@ -390,10 +391,17 @@ func TestPortRuleMeetsL7AtRuntime(t *testing.T) {
 	if err := mgr.LearnDNS("api.example.com", []DNSAnswer{{IP: net.ParseIP("198.51.100.7"), TTLSeconds: 600}}); err != nil {
 		t.Fatalf("LearnDNS: %v", err)
 	}
-	key := lpmKeyV3{Prefixlen: 56, IP: ipToUint32(net.IPv4(198, 51, 100, 7)), Port: htonsPort(443), Proto: ipprotoTCP}
-	val, ok := liveAllowRows(t, ifindex)[key]
-	if !ok || val.Flags&netPolicyFlagL7Required == 0 || val.Scheme != L7SchemeHTTPS {
-		t.Fatalf("shared row=%+v ok=%v, want the L7 flag and https scheme", val, ok)
+	rows := liveAllowRows(t, ifindex)
+	ip := ipToUint32(net.IPv4(198, 51, 100, 7))
+	l7Key := lpmKeyV3{Prefixlen: 58, IP: ip, Port: htonsPort(443), Proto: ipprotoTCP}
+	l7Val, ok := rows[l7Key]
+	if !ok || l7Val.Flags&netPolicyFlagL7Required == 0 || l7Val.Scheme != L7SchemeHTTPS {
+		t.Fatalf("L7 row=%+v ok=%v, want the L7 flag and https scheme", l7Val, ok)
+	}
+	portKey := lpmKeyV3{Prefixlen: 56, IP: ip, Port: htonsPort(443), Proto: ipprotoTCP}
+	portVal, ok := rows[portKey]
+	if !ok || portVal.Flags&netPolicyFlagL7Required != 0 {
+		t.Fatalf("port row=%+v ok=%v, want a plain /56 passthrough row", portVal, ok)
 	}
 }
 

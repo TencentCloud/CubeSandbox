@@ -16,11 +16,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 const testSandboxID = "sb-test-001"
@@ -505,6 +508,38 @@ func TestParseLine(t *testing.T) {
 	}
 }
 
+func TestParseLineOutputTimestamps(t *testing.T) {
+	execution := &Execution{}
+	var stdout, stderr []OutputMessage
+	opts := RunCodeOptions{
+		OnStdout: func(msg OutputMessage) { stdout = append(stdout, msg) },
+		OnStderr: func(msg OutputMessage) { stderr = append(stderr, msg) },
+	}
+	parseLine(execution, []byte(`{"type":"stdout","text":"hello\n","timestamp":123}`), opts)
+	parseLine(execution, []byte(`{"type":"stderr","text":"warn\n","timestamp":1735123456789123456}`), opts)
+	parseLine(execution, []byte(`{"type":"stdout","text":"control","timestamp":"t1"}`), opts)
+	parseLine(execution, []byte(`{"type":"stdout","text":"null timestamp","timestamp":null}`), opts)
+	parseLine(execution, []byte(`{"type":"stdout","text":"missing timestamp"}`), opts)
+	parseLine(execution, []byte(`{"type":"stdout","text":"boolean timestamp","timestamp":true}`), opts)
+	parseLine(execution, []byte(`{"type":"stderr","text":"object timestamp","timestamp":{}}`), opts)
+	parseLine(execution, []byte(`{"type":"stderr","text":"array timestamp","timestamp":[]}`), opts)
+
+	require.Equal(t, []string{"hello\n", "control", "null timestamp", "missing timestamp", "boolean timestamp"}, execution.Logs.Stdout)
+	require.Equal(t, []string{"warn\n", "object timestamp", "array timestamp"}, execution.Logs.Stderr)
+	require.Equal(t, []OutputMessage{
+		{Text: "hello\n", Timestamp: "123"},
+		{Text: "control", Timestamp: "t1"},
+		{Text: "null timestamp", Timestamp: ""},
+		{Text: "missing timestamp", Timestamp: ""},
+		{Text: "boolean timestamp", Timestamp: ""},
+	}, stdout)
+	require.Equal(t, []OutputMessage{
+		{Text: "warn\n", Timestamp: "1735123456789123456", IsStderr: true},
+		{Text: "object timestamp", Timestamp: "", IsStderr: true},
+		{Text: "array timestamp", Timestamp: "", IsStderr: true},
+	}, stderr)
+}
+
 func TestParseLineAcceptsStringTraceback(t *testing.T) {
 	execution := &Execution{}
 	parseLine(execution, []byte(`{"type":"error","name":"ValueError","value":"bad","traceback":"trace text"}`), RunCodeOptions{})
@@ -549,6 +584,70 @@ func TestParseLineReadsResultJSON(t *testing.T) {
 				t.Fatalf("OnResult JSONData=%#v, want a=%v", fromCallback.JSONData, tc.want)
 			}
 		})
+	}
+}
+
+func TestParseStreamResultDataAndChart(t *testing.T) {
+	const stream = `{"type":"result","text":"ok","is_main_result":true,"json":{"a":1},"json_data":{"a":0},"data":{"b":2},"chart":{"type":"bar"}}
+{"type":"result","png":"cG5n","data":null,"chart":{}}
+{"type":"result","json":[1,2],"json_data":{"a":2},"data":[9007199254740993],"chart":"custom"}
+{"type":"result","data":"custom","chart":null}
+{"type":"result","text":"plain"}`
+
+	var execution Execution
+	var callbacks []Result
+	err := parseStream(strings.NewReader(stream), &execution, RunCodeOptions{
+		OnResult: func(r Result) { callbacks = append(callbacks, r) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if execution.Text != "ok" {
+		t.Fatalf("main result text=%q, want ok", execution.Text)
+	}
+
+	want := []Result{
+		{
+			Text: "ok", IsMainResult: true, JSONData: map[string]any{"a": float64(1)},
+			Data: json.RawMessage(`{"b":2}`), Chart: json.RawMessage(`{"type":"bar"}`),
+		},
+		{PNG: "cG5n", Data: json.RawMessage(`null`), Chart: json.RawMessage(`{}`)},
+		{
+			JSONData: map[string]any{"a": float64(2)},
+			Data:     json.RawMessage(`[9007199254740993]`), Chart: json.RawMessage(`"custom"`),
+		},
+		{Data: json.RawMessage(`"custom"`), Chart: json.RawMessage(`null`)},
+		{Text: "plain"},
+	}
+	for name, got := range map[string][]Result{"Results": execution.Results, "OnResult": callbacks} {
+		if len(got) != len(want) {
+			t.Fatalf("%s count=%d, want %d", name, len(got), len(want))
+		}
+		for i := range want {
+			if !reflect.DeepEqual(got[i], want[i]) {
+				t.Errorf("%s[%d]=%#v, want %#v", name, i, got[i], want[i])
+			}
+		}
+	}
+}
+
+func TestResultDataAndChartRoundTrip(t *testing.T) {
+	for _, input := range []string{
+		`{"text":"plain"}`, `{"data":null}`, `{"chart":null}`,
+		`{"data":false}`, `{"chart":0}`, `{"data":[]}`, `{"chart":{}}`,
+		`{"chart":{"value":9007199254740993}}`,
+	} {
+		var result Result
+		if err := json.Unmarshal([]byte(input), &result); err != nil {
+			t.Fatal(err)
+		}
+		got, err := json.Marshal(result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != input {
+			t.Errorf("round trip of %s gave %s", input, got)
+		}
 	}
 }
 

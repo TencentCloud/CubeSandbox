@@ -70,7 +70,7 @@ The following are the standard keys currently registered in the system (`v1`). N
 | Proxy replica heartbeats | `cube:v1:shared:cube_proxy:heartbeat` | Sorted Set | shared | CubeProxy | CubeMaster (route-cache purge) | no key TTL; scores are heartbeat times in Unix milliseconds |
 | Sandbox op lock (pause/resume/delete) | `cube:v1:master:lock:sandbox:{sandboxID}` | String | master | CubeMaster | CubeMaster | SET NX EX by op: pause **180s**, resume/delete **120s**, other **60s**; unlock = token-matched Lua GET+DEL (no renew) |
 
-`sandbox:route:events` entries carry `sandbox_id` plus an optional `origin` (publishing replica ID). Each CubeMaster replica consumes the stream independently to invalidate its local route cache; hints are best-effort, with `common.sandbox_cache_ttl` (default `1m`, negative disables natural expiry) and proxy-key checks providing convergence. A restarted replica starts at the current tip.
+`sandbox:route:events` entries carry `sandbox_id` plus an optional `origin` (publishing replica ID). `node_deleted` entries use `node_id`/`node_ip`, and `template_cache_invalidate` entries use `template_id` (both also carry `origin`). Each CubeMaster replica consumes the stream independently to invalidate its local route or template metadata caches; hints are best-effort, with `common.sandbox_cache_ttl` (default `1m`, negative disables natural expiry) and proxy-key checks providing route convergence, and `common.template_cache_ttl` (default `1m`) providing template metadata convergence. A restarted replica starts at the current tip.
 
 ### 5.1 Hash field conventions
 

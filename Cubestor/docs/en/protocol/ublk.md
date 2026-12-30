@@ -23,7 +23,7 @@ Worker count follows `[common] threads` (default: online CPUs × 4, clamped to 1
 - One reusable thread-local I/O buffer used with `UBLK_F_USER_COPY` (`pread` / `pwrite` on `/dev/ublkcN` at kernel-encoded user-copy offsets).
 - One local timer heap for deferred rate-limit retries.
 
-Hardware queues (`io-queues`, default 8, capped to online CPUs) of attached devices are distributed across the least-loaded workers, so one daemon can host thousands of `/dev/ublkbN` devices without per-device thread explosion. Requests execute inline on the worker owning that queue with no cross-thread handoff on the hot path. When a request hits a token-bucket rate limit, the worker defers it onto its local timer heap instead of sleeping, so other devices sharing the worker keep running.
+Hardware queues (`io-queues`, default 4, capped to `min(online CPUs, threads)`) of attached devices are distributed across the least-loaded workers, so one daemon can host thousands of `/dev/ublkbN` devices without per-device thread explosion. Requests execute inline on the worker owning that queue with no cross-thread handoff on the hot path. When a request hits a token-bucket rate limit, the worker defers it onto its local timer heap instead of sleeping, so other devices sharing the worker keep running.
 
 ## Block parameters and supported operations
 
@@ -32,7 +32,7 @@ Hardware queues (`io-queues`, default 8, capped to online CPUs) of attached devi
 | Logical block size | Volume minimum block size (power of two, `512`..=host page size) |
 | Physical / optimal block size | Volume preferred block size, clamped to the largest power of two `<= max_io_bytes` |
 | `max_io_bytes` | Up to 512 KiB |
-| `io-queues` | Default 8 (at least 1, capped to online CPUs) |
+| `io-queues` | Default 4 (`1..=128`, capped at runtime to `min(online CPUs, threads)`) |
 | `queue-depth` | Default 16 (`1..=1024` per hardware queue) |
 
 Read-only exports set `UBLK_ATTR_READ_ONLY`. Writable exports advertise `UBLK_ATTR_VOLATILE_CACHE` and `UBLK_ATTR_FUA` according to session capabilities, and advertise write-zeroes via `UBLK_PARAM_TYPE_DISCARD` (`max_write_zeroes_sectors = max_sectors`, `max_discard_sectors = 0`).
@@ -53,7 +53,7 @@ Unsupported operations and constraints:
 
 ## Loopback control protocol
 
-The TCP loopback listener accepts line-oriented commands (max 4096 bytes per line, up to 64 concurrent control connections, 60 s I/O timeout):
+The TCP loopback listener accepts line-oriented commands (max 4096 bytes per line, served by a fixed pool of 8–32 control workers backed by a bounded pending queue defaulting to 512 via `[common] accept-queue`, which also sizes the TCP `listen` backlog; queue overflow returns explicit `error busy` counted in `cubestor_ublk_control_rejected_total`, 5 s command read/reply timeout, 60 s client RPC timeout):
 
 | Command | Arguments | Purpose |
 | --- | --- | --- |

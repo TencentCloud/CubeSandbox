@@ -41,9 +41,9 @@ struct cubestor_shared_plugin_v1 {
     int (*init)(const char *config, char *err, size_t err_len);
     void (*shutdown)(void);
     int (*capabilities)(uint32_t *caps);
-    /* Call callback(name, user_data) once for each export. The callbacks are
-     * synchronous; a non-zero callback return stops enumeration and becomes
-     * list_volumes' return code. */
+    /* Call callback(name, user_data) once for each export. Omit staging names
+     * beginning with ".import.". The callbacks are synchronous; a non-zero
+     * callback return stops enumeration and becomes list_volumes' return code. */
     int (*list_volumes)(int (*callback)(const char *name, void *user_data),
                         void *user_data);
     int (*open_volume)(const char *name, int writable, void **volume, char *err, size_t err_len);
@@ -71,7 +71,7 @@ struct cubestor_shared_plugin_control_v1 {
     int (*unlock)(void *volume);
     /* The range must read back as zero; freeing physical space is optional. */
     int (*zero_range)(void *volume, uint64_t offset, uint64_t length);
-    /* Persist create/remove metadata. Backends without a directory may no-op. */
+    /* Persist create/rename/remove metadata. Backends without a directory may no-op. */
     int (*sync_namespace)(void);
 };
 
@@ -87,5 +87,19 @@ struct cubestor_shared_plugin_clone_v1 {
 };
 
 int cubestor_shared_plugin_clone_v1(const struct cubestor_shared_plugin_clone_v1 **out);
+
+#define CUBESTOR_SHARED_PLUGIN_RENAME_ABI 1
+
+/* Optional extension. Plugins without this symbol still load; rename returns ENOTSUP. */
+struct cubestor_shared_plugin_rename_v1 {
+    uint32_t abi_version;
+    /* Atomically move src to dst, returning EEXIST without changing either
+     * name if dst exists. Return ENOTSUP if atomic no-replace is unavailable;
+     * never emulate it with a lookup followed by rename. Staging names
+     * beginning with ".import." are valid for create, remove and rename. */
+    int (*rename_volume_noreplace)(const char *src, const char *dst, char *err, size_t err_len);
+};
+
+int cubestor_shared_plugin_rename_v1(const struct cubestor_shared_plugin_rename_v1 **out);
 
 #endif

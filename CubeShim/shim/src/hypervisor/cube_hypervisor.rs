@@ -158,11 +158,57 @@ impl CubeHypervisor {
             ..Default::default()
         });
         let _ = ch
-            .send_request(ApiRequest::VmSnapshot(snap_config))
+            .send_request(ApiRequest::VmSnapshot(snap_config, None))
             .map_err(|e| self.status_err(format!("Snapshot vm failed:{}", e)))?
             .map_err(|e| self.status_err(format!("Snapshot vm failed:{}", e)))?;
-
         Ok(())
+    }
+
+    /// Start a fork-based snapshot and return the receiver that will deliver
+    /// the VMM terminal event. The VMM call itself returns as soon as the dump
+    /// child is forked; waiting for the event is the caller's job and must not
+    /// hold the hypervisor mutex.
+    pub async fn snapshot_vm_fork(
+        &self,
+        path: &str,
+        memory_vol_url: Option<String>,
+        snapshot_type: SnapshotType,
+        include_memory: bool,
+    ) -> CResult<Receiver<NotifyEvent>> {
+        let ch = self.ch.as_ref().unwrap().lock().await;
+        let snap_config = Arc::new(SnapshotConfig {
+            destination_url: path.to_string(),
+            memory_vol_url,
+            snapshot_type,
+            include_memory,
+            fork: true,
+            ..Default::default()
+        });
+        let (tx, rx) = channel::<NotifyEvent>();
+        let _ = ch
+            .send_request(ApiRequest::VmSnapshot(snap_config, Some(tx)))
+            .map_err(|e| self.status_err(format!("Snapshot vm failed:{}", e)))?
+            .map_err(|e| self.status_err(format!("Snapshot vm failed:{}", e)))?;
+        Ok(rx)
+    }
+
+    /// Block for the terminal event of a fork-based snapshot. No lock is held
+    /// while waiting so a concurrent SnapshotResume (VmResume) can proceed.
+    pub async fn wait_snapshot_complete(rx: Receiver<NotifyEvent>) -> CResult<u64> {
+        match tokio::task::spawn_blocking(move || rx.recv())
+            .await
+            .map_err(|e| format!("snapshot wait task failed: {e}"))?
+        {
+            Ok(NotifyEvent::SnapshotComplete { written_bytes }) => Ok(written_bytes),
+            Ok(NotifyEvent::SnapshotFail) => {
+                Err("snapshot vm failed: dump child reported failure".into())
+            }
+            Ok(NotifyEvent::SnapshotCancelled) => Err("snapshot vm failed: cancelled".into()),
+            Ok(ev) => Err(format!("snapshot vm failed: {ev:?}")),
+            Err(e) => Err(format!(
+                "snapshot vm failed: terminal event channel closed: {e}"
+            )),
+        }
     }
 
     pub async fn pause_vm(&self) -> CResult<()> {
@@ -378,11 +424,15 @@ impl CubeHypervisor {
             .await
     }
 
-    /// Pause the VM and write a snapshot. When `memory_vol_url` is set, memory
-    /// ranges are stored on that CubeCow (or other) volume while config/state
-    /// still land under `destination_url` — the same layout CommitSandbox /
-    /// cube-runtime snapshot uses. `snapshot_type` is the same Full /
-    /// Incremental / SoftDirty choice CommitSandbox sends via `--snapshot-type`.
+    /// Pause the VM and write a snapshot, then delete the VM. When
+    /// `memory_vol_url` is set, memory ranges are stored on that CubeCow (or
+    /// other) volume while config/state still land under `destination_url` —
+    /// the same layout CommitSandbox / cube-runtime snapshot uses.
+    /// `snapshot_type` is the same Full / Incremental / SoftDirty choice
+    /// CommitSandbox sends via `--snapshot-type`.
+    ///
+    /// A keep-vm pause must not use this path (it tears the VM down); it
+    /// composes the existing `VmPause` and `VmSnapshot` APIs instead.
     pub async fn pause_vm_cube_with_config(
         &self,
         destination_url: &str,

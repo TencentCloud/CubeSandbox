@@ -681,7 +681,7 @@ with Sandbox.create(volume_mounts={"/workspace": vol}) as sb:
 Volume.destroy(vol.volume_id)
 ```
 
-> **提示**：上述 demo 以单机本地目录模拟后端，适合单节点开发与协议验证；多节点集群的真实插件应将 Create/Destroy 和 Attach/Detach 对接到所有节点都能访问的共享后端（对象存储、分布式文件系统、NFS 或云盘）。
+> **提示**：上述 demo 以单机本地目录模拟后端，适合单节点开发与协议验证；多节点集群的真实插件应将 Create/Destroy 和 Attach/Detach 对接到所有节点都能访问的共享后端（对象存储、分布式文件系统、NFS 或云盘）。在 Kubernetes（Helm）集群中无需手工修改上述文件，直接通过 Helm values 中的 `volumePlugins.extra` 注册即可，详见 [Volume 使用 — Kubernetes Helm 注册](./volume.md#kubernetes-helm-注册)。
 
 ### 第 5 步：什么时候选择开发 RPC 插件？
 

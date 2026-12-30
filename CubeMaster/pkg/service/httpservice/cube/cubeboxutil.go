@@ -493,6 +493,7 @@ func isContainerReqWhiteTag(tag string) bool {
 
 //go:noinline
 func dealCubeboxCreateReqWithTemplate(ctx context.Context, reqInOut *types.CreateCubeSandboxReq) (err error) {
+	restartIntent := sandbox.CaptureRestartIntent(reqInOut)
 	// Also cover the cold-start compatibility path that does not merge a template.
 	sandbox.StripUntrustedRuntimeCAAnnotations(reqInOut)
 	ctx, endTemplate := telemetry.Stage(ctx, telemetry.SpanCreateTemplate)
@@ -516,7 +517,7 @@ func dealCubeboxCreateReqWithTemplate(ctx context.Context, reqInOut *types.Creat
 		if err := handleColdStartCompatibility(reqInOut); err != nil {
 			return err
 		}
-		return sandbox.ValidateRestartLiveness(reqInOut)
+		return sandbox.FinalizeRestartFields(reqInOut, restartIntent)
 	}
 
 	var mergeErr error
@@ -549,7 +550,7 @@ func dealCubeboxCreateReqWithTemplate(ctx context.Context, reqInOut *types.Creat
 	if mergeErr != nil {
 		return mergeErr
 	}
-	return sandbox.ValidateRestartLiveness(reqInOut)
+	return sandbox.FinalizeRestartFields(reqInOut, restartIntent)
 }
 
 func handleColdStartCompatibility(reqInOut *types.CreateCubeSandboxReq) error {

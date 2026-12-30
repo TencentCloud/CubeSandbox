@@ -49,7 +49,7 @@ The three programs share state through pinned BPF maps under `/sys/fs/bpf/`. The
 | Port mappings | `remote_port_mapping`, `local_port_mapping` | Static NAT rules for services the sandbox exposes (see §7) |
 | Global policy | `global_deny_out` | Node-local global denylist, checked before sandbox rules (see §5) |
 | L3/L4 policy | `allow_out_v3`, `deny_out` | Per-sandbox CIDR allow/deny lists (see §5) |
-| L7 / domain policy | `dns_allow_v2`, `dns_query_track` | Per-sandbox domain rules and pending DNS query state (see §6) |
+| L7 / domain policy | `dns_allow_v2`, `dns_query_track`, `dns_learn_ipchk` | Per-sandbox domain rules, pending DNS query state, and the node-level DNS learning server IP check (see §6) |
 
 Entries in `allow_out_v3` carry an optional expiration, which lets DNS-learned rules share the map with statically configured ones.
 
@@ -77,8 +77,8 @@ graph LR
 2. The packet enters the TAP device and hits the `from_cube` TC ingress filter.
 3. `from_cube` checks the destination. If it is the sandbox gateway (`169.254.68.5`), the filter redirects the packet into `cube-dev` so the host stack can handle it.
 4. For all other destinations, `from_cube`:
-   - **Evaluates network policy** against the destination IP (see §5). Traffic that policy has marked for inspection by the L7 transparent proxy (CubeEgress) is redirected into `cube-dev` instead of being NATed directly; the host-side proxy picks it up from there.
-   - **Inspects DNS queries** on the way out, so that domain-based rules (see §6) can learn the resolved IPs when the response comes back.
+   - For UDP/53 from a sandbox with DNS learning enabled, **inspects the DNS query** first (see §6), then evaluates sandbox policy while creating the NAT session.
+   - For other traffic, **evaluates network policy** against the destination IP (see §5). Traffic that policy has marked for inspection by the L7 transparent proxy (CubeEgress) is redirected into `cube-dev` instead of being NATed directly; the host-side proxy picks it up from there. CubeEgress requires the compute-node Linux kernel to be **5.4.259 or later**. See [Egress Proxy · Host kernel](../guide/security-proxy.md#host-kernel).
    - **Creates or updates a NAT session** in `egress_sessions` and `ingress_sessions`.
    - **Performs SNAT**: replaces the sandbox source IP and port with an IP from the SNAT pool and a dynamically allocated port, updating L3 and L4 checksums.
    - **Redirects** the rewritten packet to the host NIC.
@@ -128,7 +128,7 @@ CubeVS maintains stateful connection tracking so that reply packets can be corre
 Two maps work in tandem:
 
 - **`egress_sessions`** is the primary session table. The key is the original 5-tuple as seen from the sandbox side. The value holds the full NAT state: SNAT IP and port, TAP ifindex, timestamps, TCP state, and a flag for active-close handling.
-- **`ingress_sessions`** is the reverse-lookup table. The key is the 5-tuple as seen from the external side. The value stores just enough information to reconstruct the `egress_sessions` key and perform the reverse NAT.
+- **`ingress_sessions`** is the reverse-lookup table. The key is the 5-tuple as seen from the external side. The value stores just enough information to reconstruct the `egress_sessions` key and perform the reverse NAT. L7 entries also carry `l3_fallback`, which CubeEgress reads when an intercepted request is not itself an L7 target. Fallback applies only that L3 allow or deny. CubeVS still pins this map at `/sys/fs/bpf/ingress_sessions` and publishes a second pin of the same map at `/sys/fs/bpf/cube-egress/ingress_sessions`. CubeEgress mounts only the `/sys/fs/bpf/cube-egress` subdirectory.
 
 This dual-map approach avoids duplicating the full session state in both directions while still enabling efficient O(1) lookups from either side of the connection.
 
@@ -186,7 +186,7 @@ CubeVS enforces per-sandbox outbound network policies entirely in kernel space, 
 
 Each sandbox can have two LPM tries associated with its TAP device:
 
-- **`allow_out_v3`** -- An allow list keyed by `(destination IP, destination port, protocol)` with longest-prefix match. A row is an IP/CIDR (`/32` or shorter, any port and protocol), or an exact `(ip, port, proto)/56` row: an L7 rule's port (TCP, carrying `L7_REQUIRED`) or a port-scoped `allow_out` entry such as `203.0.113.10:993:tcp`. Older releases wrote L7 rows as `(ip, port)/48`; the datapath still honours them until a sandbox's policy is next converged. If the destination matches, the packet is allowed regardless of the deny list. Entries can carry an expiration, which is how DNS-learned rules (§6) coexist with static ones in the same map.
+- **`allow_out_v3`** -- An allow list keyed by `(destination IP, destination port, protocol)` with longest-prefix match. A row is an IP/CIDR (`/32` or shorter, any port and protocol), an exact `(ip, port, TCP)/58` L7 row carrying `L7_REQUIRED`, or an exact `(ip, port, proto)/56` port-scoped `allow_out` entry such as `203.0.113.10:993:tcp`. The previous release wrote L7 rows as `/56`, and older releases wrote `(ip, port)/48`; the datapath still honours those until a sandbox's policy is next converged. If the destination matches, the packet is allowed regardless of the deny list. Entries can carry an expiration, which is how DNS-learned rules (§6) coexist with static ones in the same map.
 - **`deny_out`** -- A deny list of destination CIDRs. If the destination matches (and it was not in the allow list), the packet is dropped.
 
 Both are implemented as hash-of-maps keyed by TAP ifindex, so policy updates for one sandbox never touch the maps belonging to other sandboxes.
@@ -223,7 +223,7 @@ Domain rules are stored per sandbox in `dns_allow_v2`, an LPM trie keyed by reve
 - Exact match, for example `qq.com` -- matches only `qq.com`.
 - Wildcard prefix, for example `*.qq.com` -- matches subdomains such as `a.qq.com` but not the apex.
 
-When the sandbox sends a DNS query, `from_cube` extracts the queried name and looks it up in `dns_allow_v2`. If the name is allowed, the query id and source port are recorded in `dns_query_track`. When the response comes back, `from_world` matches it against `dns_query_track`. A learnable positive A reply is not forwarded to the sandbox: the kernel hands the frame to Cubelet, which inserts each resolved IP into the sandbox's `allow_out_v3` with an expiration derived from the DNS TTL and injects the frame onto the TAP. The DNS reaper sweeps expired entries in the same way the NAT session reaper sweeps stale connections.
+When the sandbox sends a DNS query, `from_cube` first checks sandbox DNS learning flags, that the UDP payload is long enough for a DNS header (`dns_payload_offset`), and `global_deny_out`. When `dns_learn_ipchk` requires a server IP check, the query enters the learning pipeline only if `allow_out_v3` has a static `/56` row (`key_prefixlen == 56`, `expires_at_ns == 0`) for `(resolver IP, 53, UDP)`. A `/56` LPM lookup can fall back to a broader `/48` or `/32` row; those hits do not authorize learning. If learning is skipped, the query follows ordinary UDP NAT and the DNS reply is returned to the guest; under deny-all, a later connection to the resolved IP then fails. If learning is allowed, `dns_handle_query` extracts the queried name and looks it up in `dns_allow_v2`. If the name is allowed, the query id and source port are recorded in `dns_query_track`. When the response comes back, `from_world` matches it against `dns_query_track`. A learnable positive A reply is not forwarded to the sandbox: the kernel hands the frame to Cubelet, which inserts each resolved IP into the sandbox's `allow_out_v3` with an expiration derived from the DNS TTL and injects the frame onto the TAP. The DNS reaper sweeps expired entries in the same way the NAT session reaper sweeps stale connections.
 
 Cubelet is on this delivery path. While it is stopped, DNS for names that match a domain rule is blocked. Names that match no rule, and negative or truncated replies, are still forwarded by the datapath. Addresses already learned stay in the kernel map until their TTL expires.
 
@@ -303,7 +303,7 @@ Each sandbox gets a dedicated TAP device that serves as its sole network interfa
 
 ## 9. Initialization
 
-`cubevs.Init()` is called once when Cubelet's embedded network runtime starts (during network plugin / `NetworkController` startup). It loads and pins the three BPF programs and their maps under `/sys/fs/bpf/`, injecting host-specific values (sandbox IP and gateway IP, cube-dev interface index/IP/MAC, host NIC interface index/IP/MAC, next-hop gateway MAC) into the BPF bytecode before load. It then attaches the shared TC filters: `from_envoy` to cube-dev's egress, and `from_world` to the host NIC's ingress. Per-TAP `from_cube` filters are attached later, one at a time, as sandboxes are created (§8).
+`cubevs.Init()` is called once when Cubelet's embedded network runtime starts (during network plugin / `NetworkController` startup). It loads and pins the three BPF programs and their maps under `/sys/fs/bpf/`, injecting host-specific values (sandbox IP and gateway IP, cube-dev interface index/IP/MAC, host NIC interface index/IP/MAC, next-hop gateway MAC) into the BPF bytecode before load. After `ingress_sessions` is pinned, Init also exports a second pin of that map under `/sys/fs/bpf/cube-egress` for CubeEgress. A failure on that export pin fails Init and is reported as a CubeEgress export-pin error. It then attaches the shared TC filters: `from_envoy` to cube-dev's egress, and `from_world` to the host NIC's ingress. Per-TAP `from_cube` filters are attached later, one at a time, as sandboxes are created (§8).
 
 ---
 

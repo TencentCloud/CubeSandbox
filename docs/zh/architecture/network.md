@@ -49,7 +49,7 @@ CubeVS 在报文可能经过的三个网络边界上各挂载一个 BPF 程序�
 | 端口映射 | `remote_port_mapping`、`local_port_mapping` | 沙箱对外暴露服务的静态 NAT 规则（见 §7） |
 | 全局策略 | `global_deny_out` | 计算节点本地全局黑名单，先于沙箱规则检查（见 §5） |
 | L3/L4 策略 | `allow_out_v3`、`deny_out` | 每沙箱的 CIDR 允许/拒绝列表（见 §5） |
-| L7 / 域名策略 | `dns_allow_v2`、`dns_query_track` | 每沙箱的域名规则与 DNS 查询待响应状态（见 §6） |
+| L7 / 域名策略 | `dns_allow_v2`、`dns_query_track`、`dns_learn_ipchk` | 每沙箱的域名规则、DNS 查询待响应状态，以及节点级 DNS 学习服务器 IP 校验开关（见 §6） |
 
 `allow_out_v3` 中的条目可携带可选的过期时间，使 DNS 学习出来的规则与静态规则共存于同一个 Map。
 
@@ -77,8 +77,8 @@ graph LR
 2. 报文进入 TAP 设备，命中 `from_cube` TC ingress 过滤器。
 3. `from_cube` 检查目标。若为沙箱网关（`169.254.68.5`），过滤器将报文重定向到 `cube-dev`，交给宿主机协议栈处理。
 4. 对于其他目标，`from_cube` 依次执行：
-   - **评估网络策略**（见 §5）。被策略标记为需要经 L7 透明代理（CubeEgress）检查的流量会被重定向到 `cube-dev`，不再走直接 NAT 路径；宿主机侧代理再从那里接手。
-   - **拦截 DNS 查询**，供域名策略（见 §6）在响应回来时学习解析出的 IP。
+   - 对已开启 DNS 学习的沙箱发出的 UDP/53，先**拦截 DNS 查询**（见 §6），再在创建 NAT 会话时评估沙箱策略。
+   - 对其余流量，**评估网络策略**（见 §5）。被策略标记为需要经 L7 透明代理（CubeEgress）检查的流量会被重定向到 `cube-dev`，不再走直接 NAT 路径；宿主机侧代理再从那里接手。CubeEgress 要求计算节点 Linux 内核版本不低于 **5.4.259**。详见[出网安全代理 · 宿主机内核](../guide/security-proxy.md#宿主机内核)。
    - **创建或更新 NAT 会话**，写入 `egress_sessions` 与 `ingress_sessions`。
    - **执行 SNAT**：将沙箱源 IP 和端口替换为 SNAT 池中的 IP 及动态分配的端口，同时更新 L3 和 L4 校验和。
    - **重定向**改写后的报文到宿主机网卡。
@@ -128,7 +128,7 @@ CubeVS 维护有状态的连接跟踪，以确保回复报文能被正确反向 
 两个 Map 协同工作：
 
 - **`egress_sessions`** 是主会话表。Key 为沙箱侧的原始五元组。Value 保存完整的 NAT 状态：SNAT IP 和端口、TAP ifindex、时间戳、TCP 状态以及主动关闭标志。
-- **`ingress_sessions`** 是反向查找表。Key 为外部侧的五元组。Value 仅存储足以重建 `egress_sessions` Key 并完成反向 NAT 的信息。
+- **`ingress_sessions`** 是反向查找表。Key 为外部侧的五元组。Value 存储足以重建 `egress_sessions` Key 并完成反向 NAT 的信息。L7 条目还带有 `l3_fallback`，供 CubeEgress 在拦截到的请求本身不是 L7 目标时读取。回落只执行这次 L3 放行或拒绝。CubeVS 仍把这张表 pin 在 `/sys/fs/bpf/ingress_sessions`，并把同一张表再 pin 到 `/sys/fs/bpf/cube-egress/ingress_sessions`。CubeEgress 只挂 `/sys/fs/bpf/cube-egress` 这个子目录。
 
 这种双 Map 方案避免了在两个方向上重复存储完整的会话状态，同时仍能从连接的任意一端实现 O(1) 查找。
 
@@ -186,7 +186,7 @@ CubeVS 完全在内核态执行每沙箱的出站网络策略，使用 LPM（最
 
 每个沙箱可以为其 TAP 设备关联两个 LPM Trie：
 
-- **`allow_out_v3`** —— 以 `(目的 IP, 目的端口, 协议)` 为键、按最长前缀匹配的允许列表。一行要么是 IP/CIDR（`/32` 或更短，任意端口和协议），要么是 `(ip, port, proto)/56` 精确行：L7 规则的端口（TCP，带 `L7_REQUIRED`），或限定端口的 `allow_out` 条目，例如 `203.0.113.10:993:tcp`。旧版本把 L7 行写成 `(ip, port)/48`，数据面在沙箱策略下一次收敛前仍按旧语义处理这些行。若目标匹配，报文将被放行，不再检查拒绝列表。条目可携带过期时间，DNS 学习出来的规则（§6）正是通过这种方式与静态规则共存于同一个 Map。
+- **`allow_out_v3`** —— 以 `(目的 IP, 目的端口, 协议)` 为键、按最长前缀匹配的允许列表。一行要么是 IP/CIDR（`/32` 或更短，任意端口和协议），要么是带 `L7_REQUIRED` 的 `(ip, port, TCP)/58` L7 行，要么是限定端口的 `allow_out` 条目，例如 `203.0.113.10:993:tcp` 写成的 `(ip, port, proto)/56` 行。上一版本把 L7 行写成 `/56`，更旧的版本写成 `(ip, port)/48`；数据面在沙箱策略下一次收敛前仍处理这些行。若目标匹配，报文将被放行，不再检查拒绝列表。条目可携带过期时间，DNS 学习出来的规则（§6）正是通过这种方式与静态规则共存于同一个 Map。
 - **`deny_out`** —— 目标 CIDR 的拒绝列表。若目标匹配（且未在允许列表中），报文将被丢弃。
 
 两者均实现为以 TAP ifindex 为 Key 的 Hash-of-Maps，因此一个沙箱的策略更新不会触及其他沙箱的 Map。
@@ -223,7 +223,7 @@ CubeVS 完全在内核态执行每沙箱的出站网络策略，使用 LPM（最
 - 精确匹配，例如 `qq.com` —— 只匹配 `qq.com` 本身。
 - 通配前缀，例如 `*.qq.com` —— 匹配 `a.qq.com` 等子域名，但不匹配顶级域名本身。
 
-沙箱发出 DNS 查询时，`from_cube` 从中提取查询名并到 `dns_allow_v2` 中查找。若域名被允许，就将该次查询的 id 与源端口记入 `dns_query_track`。响应回来时，`from_world` 在 `dns_query_track` 中匹配。可以学习的正向 A 应答不会转发给沙箱：内核把帧交给 Cubelet，由它把每个解析出的 IP 写入该沙箱的 `allow_out_v3`（过期时间取自 DNS TTL），再把帧注入 TAP。DNS 回收器按与 NAT 会话回收器一致的方式清理过期条目。
+沙箱发出 DNS 查询时，`from_cube` 先检查沙箱 DNS 学习标志、UDP payload 是否足够容纳 DNS 头部（`dns_payload_offset`）和 `global_deny_out`。当 `dns_learn_ipchk` 要求校验服务器 IP 时，仅当 `allow_out_v3` 存在静态 `(解析器 IP, 53, UDP)` `/56` 行（`key_prefixlen == 56` 且 `expires_at_ns == 0`）时才进入学习流水线。`/56` 查找可能回退命中更宽的 `/48` 或 `/32` 行，这些命中不能授权学习。若跳过学习，查询走普通 UDP NAT，DNS 应答仍回到客户机；在 deny-all 下，随后连接该 IP 会失败。允许学习时，`dns_handle_query` 再提取查询名并到 `dns_allow_v2` 中查找。若域名被允许，就将该次查询的 id 与源端口记入 `dns_query_track`。响应回来时，`from_world` 在 `dns_query_track` 中匹配。可以学习的正向 A 应答不会转发给沙箱：内核把帧交给 Cubelet，由它把每个解析出的 IP 写入该沙箱的 `allow_out_v3`（过期时间取自 DNS TTL），再把帧注入 TAP。DNS 回收器按与 NAT 会话回收器一致的方式清理过期条目。
 
 Cubelet 在这条投递路径上。它停机期间，命中域名规则的 DNS 会被阻断。没有命中规则的名字，以及否定应答和截断应答，仍由数据面转发。已经学到的地址留在内核 map 里，直到 TTL 到期。
 
@@ -302,7 +302,7 @@ Cubelet 内嵌网络运行时为沙箱 port mapping 分配宿主端口时，**�
 
 ## 9. 初始化
 
-`cubevs.Init()` 在 Cubelet 内嵌网络运行时启动时调用一次（网络插件 / `NetworkController` 初始化阶段）。在加载之前，先将宿主机相关的常量（沙箱 IP 与网关 IP，cube-dev 接口索引/IP/MAC，宿主机网卡接口索引/IP/MAC，下一跳网关 MAC）注入到 BPF 字节码中，然后将三个 BPF 程序及其 Map 加载并固定到 `/sys/fs/bpf/` 下。随后挂载共享 TC 过滤器：`from_envoy` 挂到 cube-dev 的 egress，`from_world` 挂到宿主机网卡的 ingress。每 TAP 的 `from_cube` 过滤器在稍后随沙箱的创建逐个挂载（见 §8）。
+`cubevs.Init()` 在 Cubelet 内嵌网络运行时启动时调用一次（网络插件 / `NetworkController` 初始化阶段）。在加载之前，先将宿主机相关的常量（沙箱 IP 与网关 IP，cube-dev 接口索引/IP/MAC，宿主机网卡接口索引/IP/MAC，下一跳网关 MAC）注入到 BPF 字节码中，然后将三个 BPF 程序及其 Map 加载并固定到 `/sys/fs/bpf/` 下。`ingress_sessions` 固定之后，Init 还会把同一张表再导出到 `/sys/fs/bpf/cube-egress`，供 CubeEgress 使用。这次导出失败会使 Init 失败，错误会标明这是 CubeEgress 导出 pin。随后挂载共享 TC 过滤器：`from_envoy` 挂到 cube-dev 的 egress，`from_world` 挂到宿主机网卡的 ingress。每 TAP 的 `from_cube` 过滤器在稍后随沙箱的创建逐个挂载（见 §8）。
 
 ---
 

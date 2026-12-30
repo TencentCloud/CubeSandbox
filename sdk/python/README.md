@@ -6,7 +6,7 @@
   <a href="https://github.com/TencentCloud/CubeSandbox"><img src="https://img.shields.io/badge/CubeSandbox-GitHub-blue" alt="CubeSandbox" /></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-green" alt="Apache 2.0" /></a>
   <img src="https://img.shields.io/badge/Python-3.9%2B-blue" alt="Python 3.9+" />
-  <img src="https://img.shields.io/badge/version-0.9.0-orange" alt="v0.9.0" />
+  <img src="https://img.shields.io/badge/version-0.9.1-orange" alt="v0.9.1" />
 </p>
 
 ---
@@ -106,7 +106,7 @@ sb.pause(timeout=60, interval=0.5) # custom poll params
 sb2 = Sandbox.connect(sb.sandbox_id)
 ```
 
-### MCP gateway (preview)
+### MCP gateway
 
 Pass the E2B-compatible `mcp` option to start an MCP gateway inside the sandbox. It needs a template that ships `mcp-gateway`; when `template` is omitted, the alias `mcp-gateway` is tried first (override with `CUBE_MCP_TEMPLATE_ID`), then `CUBE_TEMPLATE_ID` if that template does not exist. `TemplateNotFoundError` is raised when neither exists. See [MCP Gateway](../../docs/guide/mcp-gateway.md).
 
@@ -263,6 +263,11 @@ with Sandbox.create() as sb:
         for event in watcher:
             print(event.name, event.type)  # e.g. "a.txt" "EVENT_TYPE_CREATE"
 ```
+
+If an upload fails with an I/O or transport error, `write_files()` stops and
+raises `PartialWriteError`. Its `written` count includes only files the server
+acknowledged. If the response was lost, check the current file before retrying
+because the server may have saved it.
 
 If a watch message is truncated or malformed, iteration raises `OSError`.
 Transport errors such as `httpx.ReadError` propagate to the caller. Use the
@@ -424,6 +429,12 @@ Mount a volume into a sandbox with `Sandbox.create(volume_mounts={path: vol})`. 
 | `.logs.stderr` | `list[str]` | All stderr lines |
 | `.error` | `ExecutionError \| None` | Exception info if execution failed |
 | `.results` | `list[Result]` | All result events |
+
+`Execution.to_json()` returns a JSON string. Extra MIME formats in
+`Result.extra` (such as `application/vnd.plotly.v1+json`) appear alongside
+built-in formats in each result object, not under a nested `extra` key. If
+keys overlap, a built-in value other than `None` takes precedence. The
+`text` key always contains `Result.text`, even when it is `None` (JSON `null`).
 
 ### `SandboxInfo` object
 

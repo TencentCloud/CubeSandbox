@@ -44,9 +44,11 @@ use crate::vm_config::{
     DeviceConfig, DiskConfig, FsConfig, NetConfig, PmemConfig, UserDeviceConfig, VdpaConfig,
     VmConfig, VsockConfig,
 };
+use event_notifier::NotifyEvent;
 use micro_http::Body;
 use serde::{Deserialize, Serialize};
 use service::Error as VmmServiceError;
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use vm_migration::{MigratableError, SnapshotConfig};
@@ -157,6 +159,9 @@ pub enum ApiError {
 
     /// Error triggering power button
     VmPowerButton(VmError),
+
+    /// Error canceling snapshot
+    VmCancelSnapshot(VmError),
     Service(VmmServiceError),
 }
 pub type ApiResult<T> = std::result::Result<T, ApiError>;
@@ -198,6 +203,7 @@ impl Display for ApiError {
             VmReceiveMigration(migratable_error) => write!(f, "{}", migratable_error),
             VmSendMigration(migratable_error) => write!(f, "{}", migratable_error),
             VmPowerButton(vm_error) => write!(f, "{}", vm_error),
+            VmCancelSnapshot(vm_error) => write!(f, "{}", vm_error),
             VmSetFs(vm_error) => write!(f, "{}", vm_error),
             Service(service_error) => write!(f, "{}", service_error),
         }
@@ -376,8 +382,9 @@ pub enum ApiRequest {
     /// Add a vsock device to the VM.
     VmAddVsock(Arc<VsockConfig>),
 
-    /// Take a VM snapshot
-    VmSnapshot(Arc<SnapshotConfig>),
+    /// Take a VM snapshot. Passing `Some(tx)` enables VmFork and delivers the
+    /// terminal event on `tx`; `None` runs synchronously inline.
+    VmSnapshot(Arc<SnapshotConfig>, Option<Sender<NotifyEvent>>),
 
     /// Restore from a VM snapshot
     VmRestore(Arc<RestoreConfig>),
@@ -394,6 +401,10 @@ pub enum ApiRequest {
 
     // Trigger power button
     VmPowerButton,
+
+    /// Cancel an in-progress snapshot. Idempotent: raising the cancel
+    /// flag has no effect if no snapshot is running.
+    VmCancelSnapshot,
 }
 
 pub fn vm_create(config: Box<VmConfig>) -> ApiResult<()> {
@@ -492,6 +503,9 @@ pub enum VmAction {
 
     /// Power Button for clean shutdown
     PowerButton,
+
+    /// Cancel Snapshot
+    CancelSnapshot,
 }
 
 fn vm_action(action: VmAction) -> ApiResult<Option<Body>> {
@@ -519,12 +533,16 @@ fn vm_action(action: VmAction) -> ApiResult<Option<Body>> {
         Resize(v) => ApiRequest::VmResize(v),
         ResizeZone(v) => ApiRequest::VmResizeZone(v),
         Restore(v) => ApiRequest::VmRestore(v),
-        Snapshot(v) => ApiRequest::VmSnapshot(v),
+        Snapshot(v) => {
+            let notifier = v.fork.then(|| std::sync::mpsc::channel().0);
+            ApiRequest::VmSnapshot(v, notifier)
+        }
         #[cfg(all(target_arch = "x86_64", feature = "guest_debug"))]
         Coredump(v) => ApiRequest::VmCoredump(v),
         ReceiveMigration(v) => ApiRequest::VmReceiveMigration(v),
         SendMigration(v) => ApiRequest::VmSendMigration(v),
         PowerButton => ApiRequest::VmPowerButton,
+        CancelSnapshot => ApiRequest::VmCancelSnapshot,
     };
 
     let body = match VMM_SERVICE
@@ -707,4 +725,8 @@ pub fn vm_add_vdpa(data: Arc<VdpaConfig>) -> ApiResult<Option<Body>> {
 
 pub fn vm_add_vsock(data: Arc<VsockConfig>) -> ApiResult<Option<Body>> {
     vm_action(VmAction::AddVsock(data))
+}
+
+pub fn vm_cancel_snapshot() -> ApiResult<Option<Body>> {
+    vm_action(VmAction::CancelSnapshot)
 }

@@ -31,7 +31,7 @@ You must have a working control node deployed via the [Self-Build Deployment Gui
 ```
 
 - The **control node** runs the full stack: orchestration (CubeMaster), node management (CubeOps), API gateway (cube-api), proxy (CubeProxy + CoreDNS), databases (MySQL + Redis), the bundled MinIO S3 volume store, and also acts as a compute node itself.
-- On each **compute node**, `Cubelet` registers with `CubeOps` and receives scheduling requests from `CubeMaster`. It hot-reloads the [global egress denylist](./network-policy.md#platform-global-egress-policy) (`common.global_egress_policy`) from the local `Cubelet/dynamicconf/conf.yaml` and reads `common.operator_allow_out` only at startup. `CubeEgress` handles traffic that requires an L7 proxy.
+- On each **compute node**, `Cubelet` registers with `CubeOps` and receives scheduling requests from `CubeMaster`. It hot-reloads the [global egress denylist](./network-policy.md#platform-global-egress-policy) (`common.global_egress_policy`) and `common.dns_learn_server_ip_check_enabled` from the local `Cubelet/dynamicconf/conf.yaml` and reads `common.operator_allow_out` only at startup. `CubeEgress` handles traffic that requires an L7 proxy.
 
 ## Prerequisites
 
@@ -39,6 +39,7 @@ Each compute node must meet the same hardware and software requirements as the c
 
 - **Physical machine or bare-metal server** (nested virtualization is not supported)
 - **Linux kernel ≥ 5.4** (`uname -r`)
+- **CubeEgress**: compute-node Linux kernel **≥ 5.4.259**. See [Egress Proxy · Host kernel](./security-proxy.md#host-kernel).
 - **x86_64** or **aarch64** (ARM64) architecture with **KVM enabled** (`ls /dev/kvm`)
 - **Docker** installed and running
 - **Time synchronization** enabled on every cluster node, including the control node and all compute nodes, using `chrony`, `ntpd`, `systemd-timesyncd`, PTP, or another suitable time synchronization solution
@@ -47,7 +48,7 @@ Each compute node must meet the same hardware and software requirements as the c
 For the control node prerequisites, see [Self-Build Deployment — Prerequisites](./self-build-deploy.md#prerequisites).
 
 :::: warning Keep node clocks synchronized
-If a compute node's clock lags behind the control node, its heartbeat can appear older than the 15-second expiry window, causing the node to be reported as unhealthy and preventing templates from being distributed to it. After time synchronization is restored, CubeMaster normally backfills missing template replicas automatically; run [template redo](./cubemaster-scheduler-config.md#template-redo-after-adding-compute-nodes) to trigger redistribution immediately.
+If a compute node's clock lags behind the control node, its heartbeat can appear older than the 15-second expiry window, causing the node to be reported as unhealthy and preventing templates from being distributed to it. After time synchronization is restored, CubeMaster normally backfills missing template replicas automatically; run [template redo](./cubemaster-scheduler-config.md#template-redo-after-scale-out) to trigger redistribution immediately.
 ::::
 
 ## Step 1: Prepare the Release Bundle

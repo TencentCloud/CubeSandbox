@@ -341,36 +341,22 @@ func TestCubestorRestoreAttachedMemorySkipsPrepareAndLock(t *testing.T) {
 	}
 }
 
-// A package published on another node has no local overlay here. `cubestorcli
-// attach` materializes the local overlay itself before connecting, so restore
-// attaches directly without a redundant `prepare` or `seal`.
-func TestCubestorRestoreAttachesWithoutRedundantPrepare(t *testing.T) {
-	s, calls := newFakeCubestorStore(t)
-	name := "tpl-snap-peer-memory"
-	base := s.run
-	attached := false
-	s.run = func(ctx context.Context, path string, args ...string) ([]byte, error) {
-		args = cubestorTestArgs(args)
-		if len(args) >= 1 && args[0] == "attach" {
-			attached = true
-		}
-		if len(args) >= 1 && args[0] == "devices" && !attached {
-			return nil, nil
-		}
-		return base(ctx, path, args...)
-	}
-	if _, err := s.ResolveSnapshotMemory(context.Background(), name, cowKindSnapshot); err != nil {
-		t.Fatal(err)
-	}
-	joined := strings.Join(*calls, "\n")
-	if strings.Contains(joined, "seal") {
-		t.Fatalf("seal must not be part of the flow: %s", joined)
-	}
-	if strings.Contains(joined, "prepare") {
-		t.Fatalf("restore must not spawn redundant prepare before attach: %s", joined)
-	}
-	if strings.Count(joined, "attach --name "+name) != 1 {
-		t.Fatalf("restore must attach exactly once: %s", joined)
+func TestCubestorRestoreAttachPolicy(t *testing.T) {
+	for _, existing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("existing=%t", existing), func(t *testing.T) {
+			s, calls := newFakeCubestorStore(t)
+			name := "tpl-snap-peer-memory"
+			cubestorTestImages(t, name, 8192, s.sharedDir)
+			want := "attach --readonly --reclaimable --name " + name
+			if existing {
+				cubestorTestImages(t, name, 8192, s.localDir)
+				want = "attach --name " + name
+			}
+			if _, err := s.ResolveSnapshotMemory(context.Background(), name, cowKindSnapshot); err != nil {
+				t.Fatal(err)
+			}
+			assertCubestorSingleAttach(t, *calls, want)
+		})
 	}
 }
 

@@ -324,9 +324,43 @@ jobs:
         run: |
           set -euo pipefail
 
-          rm -rf github-release-assets
+          rm -rf github-release-assets github-release-assets.json
           mkdir -p github-release-assets
+          gh release view "${RELEASE_TAG}" --json assets > github-release-assets.json
           gh release download "${RELEASE_TAG}" --dir github-release-assets --pattern "*"
+
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          with open("github-release-assets.json", encoding="utf-8") as f:
+              expected = json.load(f).get("assets") or []
+
+          if not expected:
+              print("GitHub release reported assets, but the asset list is empty.", file=sys.stderr)
+              sys.exit(1)
+
+          errors = []
+          for asset in expected:
+              name = asset["name"]
+              expected_size = int(asset["size"])
+              path = os.path.join("github-release-assets", name)
+              if not os.path.isfile(path):
+                  errors.append(f"missing downloaded file: {name}")
+                  continue
+              actual_size = os.path.getsize(path)
+              if actual_size != expected_size:
+                  errors.append(f"size mismatch for {name}: expected {expected_size}, got {actual_size}")
+
+          if errors:
+              print("Downloaded GitHub release assets failed verification:", file=sys.stderr)
+              for err in errors:
+                  print(f"  - {err}", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Verified {len(expected)} downloaded GitHub release asset(s).")
+          PY
 
       - name: Upload GitHub release assets to CNB
         if: steps.assets.outputs.asset_count != '0'
@@ -345,8 +379,143 @@ jobs:
             exit 1
           fi
 
+          cnb_asset_matches() {
+            local asset_name="$1"
+            local expected_size="$2"
+            local cnb_json_file
+            cnb_json_file="$(mktemp)"
+
+            if ! git-cnb --json --domain "${CNB_DOMAIN}" --repo "${CNB_REPO_SLUG}" \
+              release get -t "${RELEASE_TAG}" >"${cnb_json_file}"; then
+              rm -f "${cnb_json_file}"
+              return 1
+            fi
+
+            local rc=0
+            python3 - "${cnb_json_file}" "${asset_name}" "${expected_size}" <<'PY' || rc=$?
+          import json
+          import sys
+
+          json_path, target_name, target_size = sys.argv[1], sys.argv[2], int(sys.argv[3])
+          with open(json_path, encoding="utf-8") as f:
+              assets = json.load(f).get("assets") or []
+
+          for asset in assets:
+              if asset.get("name") == target_name and int(asset.get("size", -1)) == target_size:
+                  sys.exit(0)
+          sys.exit(1)
+          PY
+            rm -f "${cnb_json_file}"
+            return "${rc}"
+          }
+
+          max_attempts=5
+          failed_assets=()
+
           for file in "${files[@]}"; do
-            echo "Uploading $(basename "${file}") to CNB release ${RELEASE_TAG}..."
-            git-cnb --domain "${CNB_DOMAIN}" --repo "${CNB_REPO_SLUG}" \
-              release asset-upload -t "${RELEASE_TAG}" -f "${file}"
+            asset_name="$(basename "${file}")"
+            expected_size="$(stat -c%s "${file}")"
+            uploaded="false"
+
+            for attempt in $(seq 1 "${max_attempts}"); do
+              echo "Uploading ${asset_name} (${expected_size} bytes) to CNB release ${RELEASE_TAG} (attempt ${attempt}/${max_attempts})..."
+              upload_log="$(mktemp)"
+              upload_rc=0
+
+              # Upstream git-cnb does not set Request.GetBody on its progress reader
+              # and exits 0 even when asset uploads fail. Force HTTP/1.1 to avoid
+              # unretryable Go HTTP/2 stream errors and verify both output and CNB state.
+              set +e
+              GODEBUG=http2client=0 git-cnb --domain "${CNB_DOMAIN}" --repo "${CNB_REPO_SLUG}" \
+                release asset-upload -t "${RELEASE_TAG}" -f "${file}" >"${upload_log}" 2>&1
+              upload_rc=$?
+              set -e
+              cat "${upload_log}"
+
+              upload_reported_failure="false"
+              if grep -Fq "Failed files:" "${upload_log}" || \
+                 grep -Eq "Upload complete: [0-9]+ succeeded, [1-9][0-9]* failed" "${upload_log}"; then
+                upload_reported_failure="true"
+              fi
+              rm -f "${upload_log}"
+
+              if [[ "${upload_rc}" -eq 0 && "${upload_reported_failure}" == "false" ]] && \
+                 cnb_asset_matches "${asset_name}" "${expected_size}"; then
+                echo "Confirmed ${asset_name} (${expected_size} bytes) on CNB release ${RELEASE_TAG}."
+                uploaded="true"
+                break
+              fi
+
+              echo "Upload verification failed for ${asset_name} on attempt ${attempt}/${max_attempts} (exit=${upload_rc}, reported_failure=${upload_reported_failure})." >&2
+              if [[ "${attempt}" -lt "${max_attempts}" ]]; then
+                sleep_seconds=$((attempt * 5))
+                echo "Retrying ${asset_name} in ${sleep_seconds}s..." >&2
+                sleep "${sleep_seconds}"
+              fi
+            done
+
+            if [[ "${uploaded}" != "true" ]]; then
+              failed_assets+=("${asset_name}")
+            fi
           done
+
+          if [[ "${#failed_assets[@]}" -gt 0 ]]; then
+            echo "Failed to upload the following assets to CNB release ${RELEASE_TAG}:" >&2
+            printf '  - %s\n' "${failed_assets[@]}" >&2
+            exit 1
+          fi
+
+      - name: Verify CNB release assets
+        if: steps.assets.outputs.asset_count != '0'
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_GIT_PASSWORD }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve_release_context.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          : "${CNB_TOKEN:?CNB_TOKEN secret is required}"
+
+          gh release view "${RELEASE_TAG}" --json assets > github-release-assets-verify.json
+          git-cnb --json --domain "${CNB_DOMAIN}" --repo "${CNB_REPO_SLUG}" \
+            release get -t "${RELEASE_TAG}" > cnb-release-verify.json
+
+          python3 - <<'PY'
+          import json
+          import sys
+
+          with open("github-release-assets-verify.json", encoding="utf-8") as f:
+              gh_assets = {
+                  a["name"]: int(a["size"])
+                  for a in (json.load(f).get("assets") or [])
+              }
+
+          with open("cnb-release-verify.json", encoding="utf-8") as f:
+              cnb_assets = {
+                  a["name"]: int(a.get("size", -1))
+                  for a in (json.load(f).get("assets") or [])
+              }
+
+          if not gh_assets:
+              print("GitHub release has no assets during final verification.", file=sys.stderr)
+              sys.exit(1)
+
+          missing = []
+          mismatched = []
+          for name, expected_size in sorted(gh_assets.items()):
+              if name not in cnb_assets:
+                  missing.append(f"{name} (expected {expected_size} bytes)")
+              elif cnb_assets[name] != expected_size:
+                  mismatched.append(f"{name} (expected {expected_size} bytes, CNB has {cnb_assets[name]} bytes)")
+
+          if missing or mismatched:
+              print("CNB release asset verification failed:", file=sys.stderr)
+              for item in missing:
+                  print(f"  - missing: {item}", file=sys.stderr)
+              for item in mismatched:
+                  print(f"  - size mismatch: {item}", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Verified all {len(gh_assets)} asset(s) on CNB release match GitHub release (name and size):")
+          for name, size in sorted(gh_assets.items()):
+              print(f"  - {name} ({size} bytes)")
+          PY

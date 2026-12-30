@@ -28,6 +28,7 @@ See [Sandbox lifecycle](../lifecycle.md) for node-local idle detection, upgrades
 | Tools | `kubectl`, Helm v3.10+ |
 | Storage | A usable StorageClass in the cluster |
 | Image pull | Nodes can reach the Internet to pull images |
+| Compute node kernel | Compute-node Linux kernel **≥ 5.4.259** for CubeEgress. See [Egress Proxy · Host kernel](../security-proxy.md#host-kernel). |
 
 ### Node roles
 
@@ -399,7 +400,7 @@ More detail in the other docs in this directory:
 
 ## Next steps
 
-- **Verify [global egress policy](../network-policy.md#platform-global-egress-policy)**: Check that `deny_out` covers sandbox hosts and control-plane services but excludes required DNS and shared services. Set `deny_enabled: true` on a canary first. If new nodes require enforcement, verify `sudo cubevsmapdump --map global_deny_out` before allowing scheduling.
+- **Verify [global egress policy](../network-policy.md#platform-global-egress-policy)**: Check that `deny_out` covers sandbox hosts and control-plane services but excludes required DNS and shared services. Set `deny_enabled: true` on a canary first. If new nodes require enforcement, verify `sudo cubevsmapdump --map global_deny_out` before allowing scheduling. New nodes use packaged `dns_learn_server_ip_check_enabled: true`; see the same page for DNS learning semantics.
 - [Kubernetes Deployment Overview](./index.md)
 - [Architecture](./architecture.md)
 - [Upgrade](./upgrade.md)

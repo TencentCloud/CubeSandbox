@@ -33,10 +33,7 @@ the pre-restart bytes and fails this.
 
 from __future__ import annotations
 
-import json
-import os
 import shlex
-import subprocess
 import time
 
 import pytest
@@ -56,6 +53,11 @@ from framework.restart_policy import (
     wait_for_restart_status,
     write_durable_marker,
 )
+from framework.template_commit import (
+    commit_sandbox_to_template,
+    delete_template,
+    require_template_commit,
+)
 
 pytestmark = [
     pytest.mark.e2e,
@@ -66,6 +68,11 @@ pytestmark = [
     pytest.mark.slow,
     pytest.mark.requires_capability(RESTART_POLICY),
 ]
+
+
+@pytest.fixture(autouse=True)
+def _require_template_commit_env():
+    require_template_commit()
 
 # /dev/shm is a tmpfs on the guest image. Keep the probing self-checking so a
 # non-tmpfs environment fails loudly instead of silently weakening the test.
@@ -148,73 +155,6 @@ def _cold_restart(adapter, config, *, sandbox_id: str) -> None:
         timeout=config.default_timeout,
         command_timeout=config.command_timeout,
     )
-
-
-# CommitSandbox (POST /cube/sandbox/commit, served by CubeMaster on :8089) is
-# the capture path that resolves incremental memory bases. The public SDK
-# "create_snapshot" uses AppSnapshot instead, which always takes a full
-# memory image and therefore cannot regress on stale-base reuse. These cases
-# must drive the Commit path to cover the defect.
-COMMIT_CLI = "cubemastercli"
-COMMIT_ADDR = os.environ.get("CUBE_MASTER_ADDR", "127.0.0.1")
-COMMIT_PORT = os.environ.get("CUBE_MASTER_PORT", "8089")
-
-
-def _cli(*args: str, timeout: int = 900) -> subprocess.CompletedProcess:
-    cmd = [COMMIT_CLI, "-a", COMMIT_ADDR, "-p", COMMIT_PORT, *args]
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-
-
-def _commit_to_template(adapter, *, timeout: int = 900) -> str:
-    """Commit the sandbox and wait until the template is actually usable.
-
-    ``tpl commit --json`` prints the raw response and *skips* the build watch
-    that the non-JSON path performs (``TemplateCommitCommand`` returns right
-    after ``PrintAsJSON``). Waiting matters here for two reasons:
-
-    * the commit job runs asynchronously against the live sandbox, so killing
-      the source too early fails it with ``sandbox is not found``;
-    * the template row only becomes restorable once the job is READY.
-    """
-    proc = _cli("tpl", "commit", "--sandbox-id", adapter.sandbox_id, "--json", timeout=timeout)
-    output = (proc.stdout or "") + (proc.stderr or "")
-    if proc.returncode != 0:
-        raise AssertionError(f"commit failed rc={proc.returncode}: {output[:800]}")
-    try:
-        payload = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        raise AssertionError(f"commit returned non-JSON output: {output[:800]}")
-    template_id = payload.get("template_id") or payload.get("templateID")
-    if not template_id:
-        raise AssertionError(f"commit response has no template_id: {payload!r}")
-    build_id = payload.get("build_id") or payload.get("buildID")
-    if build_id:
-        watched = _cli("tpl", "build-watch", "--build-id", str(build_id), timeout=timeout)
-        watch_output = (watched.stdout or "") + (watched.stderr or "")
-        if watched.returncode != 0:
-            raise AssertionError(
-                f"commit build {build_id} did not complete: {watch_output[-800:]}"
-            )
-    return str(template_id)
-
-
-def _delete_template(template_id: str | None, *, timeout: int = 300) -> None:
-    """Delete a committed template to release its node memory/disk replicas.
-
-    A small compute node cannot hold several committed memory images at once,
-    and later commits in this suite need the room. Cleanup is best effort here:
-    the case itself asserts on the snapshot contents, not on template GC.
-    """
-    if not template_id:
-        return
-    cmd = [
-        COMMIT_CLI, "-a", COMMIT_ADDR, "-p", COMMIT_PORT,
-        "tpl", "delete", template_id,
-    ]
-    try:
-        subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
-    except subprocess.TimeoutExpired:
-        pass
 
 
 def _kill_retrying(adapter, config, *, cleanup_errors: list[str]) -> bool:
@@ -308,7 +248,7 @@ def _seed_memory_template(adapter, *, value: str) -> str:
     then reuse as the incremental base after the restart.
     """
     _write_tmpfs(adapter, value, timeout=180)
-    return _commit_to_template(adapter)
+    return commit_sandbox_to_template(adapter.sandbox_id)
 
 
 @pytest.mark.requires_capability(ROLLBACK_CLONE)
@@ -364,7 +304,7 @@ def test_commit_after_restart_captures_post_restart_memory(
         # path that resolves an incremental memory base. Note nothing is written
         # to tmpfs here on purpose: the marker must stay absent in a correct
         # capture, and only a stale-base image can resurrect it.
-        snapshot_id = _commit_to_template(target)
+        snapshot_id = commit_sandbox_to_template(target.sandbox_id)
         target_released = _kill_retrying(target, config, cleanup_errors=cleanup_errors)
         restored = _restore_from(
             sdk_sandbox, sdk_backend, config, snapshot_id,
@@ -392,8 +332,8 @@ def test_commit_after_restart_captures_post_restart_memory(
             _kill_retrying(sdk_sandbox, config, cleanup_errors=cleanup_errors)
         if not active_failure:
             assert not cleanup_errors, f"sandbox cleanup failed: {cleanup_errors!r}"
-        _delete_template(snapshot_id)
-        _delete_template(seed_template)
+        delete_template(snapshot_id)
+        delete_template(seed_template)
 
 
 @pytest.mark.requires_capability(PAUSE_RESUME)
@@ -473,7 +413,7 @@ def test_pause_after_restart_captures_post_restart_memory(
             _kill_retrying(sdk_sandbox, config, cleanup_errors=cleanup_errors)
         if not active_failure:
             assert not cleanup_errors, f"sandbox cleanup failed: {cleanup_errors!r}"
-        _delete_template(seed_template)
+        delete_template(seed_template)
 
 
 @pytest.mark.requires_capability(ROLLBACK_CLONE)
@@ -519,7 +459,7 @@ def test_second_commit_after_restart_returns_to_incremental_chain(
             target, config, sandbox_id=target.sandbox_id
         )
 
-        first_snapshot = _commit_to_template(target)
+        first_snapshot = commit_sandbox_to_template(target.sandbox_id)
         # Keep the first image: the second commit's memory image is incremental
         # and still references it as a base, so deleting it early would make the
         # second restore fail with "template not found" instead of testing the
@@ -530,7 +470,7 @@ def test_second_commit_after_restart_returns_to_incremental_chain(
         )
         # Second capture runs on the re-established soft-dirty chain.
         _write_tmpfs(target, "second-commit-value", timeout=config.command_timeout)
-        second_snapshot = _commit_to_template(target)
+        second_snapshot = commit_sandbox_to_template(target.sandbox_id)
         target_released = _kill_retrying(target, config, cleanup_errors=cleanup_errors)
 
         restored = _restore_from(
@@ -559,6 +499,6 @@ def test_second_commit_after_restart_returns_to_incremental_chain(
             _kill_retrying(sdk_sandbox, config, cleanup_errors=cleanup_errors)
         if not active_failure:
             assert not cleanup_errors, f"sandbox cleanup failed: {cleanup_errors!r}"
-        _delete_template(second_snapshot)
-        _delete_template(first_snapshot)
-        _delete_template(seed_template)
+        delete_template(second_snapshot)
+        delete_template(first_snapshot)
+        delete_template(seed_template)

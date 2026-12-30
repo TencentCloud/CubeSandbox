@@ -89,7 +89,7 @@ CubeSandbox 仓库内置了 4 套面向不同存储后端的现成 Volume 插件
 |---|---|---|---|---|---|
 | **[S3 (`s3`)](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/s3/README.zh.md)** | MinIO、AWS S3、腾讯云 COS、Cloudflare R2 等任意 S3 兼容存储 | `binary`（内置 S3 客户端的静态 Go 二进制 + `s3fs`） | `amd64` / `arm64` | **默认内置开箱即用**；支持动态桶与凭证引用（`private_data`）；控制节点无需额外 CLI | 通用持久化存储、模型/数据集、任务产物、多租户动态分桶 |
 | **[JuiceFS (`juicefs`)](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/juicefs/README.zh.md)** | 对象存储（S3/COS/OSS/GCS）+ 元数据库（PostgreSQL / Redis / MySQL / TiKV） | `binary`（Shell + `juicefs` FUSE，每卷 `--subdir`） | `amd64` / `arm64` | **随一键包 / Helm 内置**；完整 POSIX 语义；小文件、列目录、`git`、`SQLite` 性能远超 `s3fs`；多沙箱写入立即可见 | 代码工作区、`git` 仓库、编译构建、SQLite、高频小文件读写 |
-| **[NFS (`nfs`)](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/nfs/README.zh.md)** | NFSv3 服务器 / 企业 NAS / 云文件存储 | `binary`（静态 Go 二进制 + `mount.nfs`） | `amd64` / `arm64` | 按需挂载预建 `<export>/<id>/data`；注销卷时保留原目录数据；支持与外部应用共享目录 | 复用已有 NFS / NAS 数据目录、多节点共享 POSIX 目录 |
+| **[NFS (`nfs`)](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/nfs/README.zh.md)** | NFSv3 或 NFSv4.0/4.1/4.2 服务器 / 企业 NAS / 云文件存储 | `binary`（静态 Go 二进制 + `mount.nfs`） | `amd64` / `arm64` | 按需挂载预建 `<export>/<id>/data`；节点级 `CUBE_NFS_VERSION` 固定协议版本；注销卷时保留原目录数据；支持与外部应用共享目录 | 复用已有 NFS / NAS 数据目录、多节点共享 POSIX 目录 |
 | **[腾讯云 COS (`cos` / `cos-rpc`)](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/cos/README.zh.md)** | 腾讯云对象存储 COS | `binary`（Shell + `coscmd` + `cosfs`）与 `rpc`（Go gRPC + `cosfs`） | `amd64`（`cosfs` 限制；`arm64` 请使用 `s3` 驱动对接 COS） | 腾讯云 COS 原生插件，同时提供 `binary` 和 `rpc` 两套参考实现 | 腾讯云 COS 专用接入、开发自定义 RPC 插件时的参考模板 |
 
 ### 选型建议
@@ -240,6 +240,33 @@ volume_plugins:
 #### 第 3 步：重启服务
 
 修改配置后重启 CubeMaster 与各计算节点的 Cubelet 使注册生效。
+
+#### Kubernetes Helm 注册
+
+在 Kubernetes（Helm）部署模式下，无需手工修改上述 `conf.yaml` 与 `config.toml`，直接通过 Helm values 中的 `volumePlugins.extra` 注册第三方驱动。额外驱动会追加在内置驱动之后（默认驱动仍为 `s3`），且 `master` 与 `node` 各自通过 `socketPath`（gRPC）或 `binaryPath`（可执行文件）独立选择传输方式：
+
+```yaml
+volumePlugins:
+  extra:
+    # 混合模式：控制面 RPC Service + 节点侧 binary（与内置 juicefs 架构一致）
+    - name: myfs
+      master:
+        socketPath: myfs-controller.myfs.svc:9200
+      node:
+        binaryPath: /data/cube-shared/plugins/myfs-node
+
+    # 双端 RPC：控制面 TCP Service + 节点侧 Unix socket
+    - name: cos-custom
+      master:
+        socketPath: cos-custom-controller.storage.svc:9200
+      node:
+        socketPath: /data/cube-shared/run/cos-custom/node.sock
+```
+
+- `name` 须唯一且匹配 `[A-Za-z0-9_-]+`；`s3`、`cos`、`juicefs` 为保留名。
+- 控制面与计算面分离发布时，`master` 仅在启用 `controlPlane.master` 时必填，`node` 仅在启用 `cubeNode` 时必填。
+- 修改 `volumePlugins.extra` 会自动滚动 CubeMaster 与计算节点 Pod；设回 `extra: []` 会在下次滚动时清空额外注册（移除驱动前请先卸载并删除对应卷）。
+- 插件工作负载与凭证由用户独立部署管理：控制面 RPC 指向可达的 TCP Service（控制面 binary 需使用包含可执行文件的自定义 `images.master`）；节点侧 socket 或二进制须放在 Cubelet 可见的宿主机路径下（如 `/data/cube-shared`），且 `Attach` 返回的 `host_path` 须位于 `volume_plugin_base_dir`（默认 `/data/cube-shared/volume`）内。
 
 ### 3.4 Volume 性能调优
 

@@ -228,7 +228,8 @@ Cube Sandbox 是一款基于 RustVMM 与 KVM 构建的高性能、开箱即用�
   <tr align="center" valign="top">
     <td width="33%">
       <strong>🚀 K8s 灰度升级与生产部署</strong><br/><br/>
-      支持 Helm <code>nodeRollout</code> 分批蓝绿灰度升级与 <code>pause-resume</code> 存量沙箱保护、Pod Network 隔离，同时推荐混合部署架构构建生产集群。<br/><br/>
+      支持 Helm <code>nodeRollout</code> 分批蓝绿灰度升级、<code>pause-resume</code> 存量沙箱保护与 Pod Network 隔离，以及计算面无损升级的混合部署。<br/><br/>
+      <a href="./docs/zh/guide/deployment-selection.md">生产选型指南 →</a> ·
       <a href="./docs/zh/guide/kubernetes/upgrade.md">K8s 灰度升级 →</a> ·
       <a href="./docs/zh/guide/hybrid-deploy.md">混合部署 →</a>
     </td>

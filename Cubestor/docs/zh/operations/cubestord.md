@@ -45,7 +45,7 @@ cubestord --config /etc/cubestor/cubestord.conf --daemon
 ```
 --frontend nbd|nvme|ublk
 --listen ADDR:PORT
---io-queues N          nvme 和 ublk
+--io-queues N          nbd、nvme 和 ublk（默认 4，1..=128；ublk 作为默认 nr_hw_queues，nbd/nvme 通过共享配置文件供 cubestorcli attach 作为默认值而非服务端硬上限；运行时上限为 min(在线 CPU 数, threads)）
 --queue-depth N        仅 ublk（1..=1024，默认 16）
 ```
 
@@ -56,15 +56,17 @@ cubestord --config /etc/cubestor/cubestord.conf --daemon
 --local-dir DIR --shared-dir DIR
 --dir DIR
 --follow[=BOOL]
---shared-fallback-low MB --shared-fallback-high MB
 --shared-cache off|all
 --shared-cache-max-io SIZE
 --local-prealloc-window SIZE
 --local-cache-policy writeback|writebehind|writearound
 --local-cache-writebehind-threads-max N     （1..=64，默认 4）
 --local-cache-writebehind-threshold SIZE    （4K 到 8M，须为 4K 的倍数，默认 4M）
+--local-cache-writebehind-max-age-ms MS     （1..=3600000，默认 1000）
+--local-cache-writebehind-max-dirty SIZE    （8M 到 64G，须为 4K 的倍数，默认 256M）
 --local-block-remap[=BOOL]
---reclaim 0|1|2 --reclaim-low MB --reclaim-high MB --reclaim-interval SEC
+--reclaim 0|1|2 --reclaim-low MB --reclaim-high MB --reclaim-interval SEC --reclaim-orphan-grace SEC
+--shared-io-timeout SEC                     （默认 0 = 一直等待共享恢复）
 ```
 
 两个后端的缓存策略（默认 `writeback`）和回写阈值参数设置的是[守护进程默认值](configuration.md#本地缓存默认值)。首次打开卷时，本地头中未设置或非法的字段分别直接回退到守护进程默认值，全局头模板不参与运行时取值。`inherit` 和阈值 `0` 只用于 `cubestorcli` 的卷参数。后台线程数上限对整个守护进程生效。

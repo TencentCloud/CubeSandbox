@@ -24,7 +24,7 @@ After deployment, you will have a fully functional Cube Sandbox instance with:
 
 | Requirement | Notes |
 |-------------|-------|
-| Linux | Kernel ≥ 5.4 (`uname -r`); OpenCloudOS 9 (recommended) or Ubuntu 22.04+ |
+| Linux | Kernel ≥ 5.4 (`uname -r`); CubeEgress on compute nodes requires kernel ≥ 5.4.259 (see [Egress Proxy · Host kernel](./security-proxy.md#host-kernel)); OpenCloudOS 9 (recommended) or Ubuntu 22.04+ |
 | Docker | Must be installed and running |
 | root access | `install.sh` requires root privileges |
 | DNS routing | `systemd-resolved` (preferred) or `NetworkManager + dnsmasq` |
@@ -369,7 +369,7 @@ Build-performance knobs (all optional):
 | `ONE_CLICK_RUNTIME_DIR` | `/var/run/cube-sandbox-one-click` | PID and runtime files directory |
 | `ONE_CLICK_LOG_DIR` | `/var/log/cube-sandbox-one-click` | Process stdout/stderr log directory |
 
-Manage the denylist only in each node's `Cubelet/dynamicconf/conf.yaml`. Upgrades (`--mode=upgrade`) preserve `common.global_egress_policy`, `common.default_dns_servers`, and `common.operator_allow_out` (`--mode=install` resets `conf.yaml` to packaged defaults). A missing block defaults to enforcement off with 14 prefilled IPv4 CIDRs (see [platform global egress policy](./network-policy.md#platform-global-egress-policy)). Cubelet hot-reloads `common.global_egress_policy` and reads changes to `common.operator_allow_out` on restart. Existing sandboxes retain their grants until their network policy is updated or reinstalled.
+Manage node-local egress settings only in each compute node's `Cubelet/dynamicconf/conf.yaml`. See [platform global egress policy](./network-policy.md#platform-global-egress-policy) for denylist, operator grants, and DNS-learn switch semantics, including upgrade preserve and the fresh-install default `true`.
 
 ### Database and Cache
 

@@ -186,10 +186,11 @@ impl TemplateService {
         template_id: String,
         body: RebuildTemplateRequest,
     ) -> AppResult<TemplateBuildJob> {
+        let extra = allow_rebuild_extra_fields(body.extra);
         let req = RedoTemplateReq {
             request_id: new_request_id(),
             template_id,
-            extra: body.extra,
+            extra,
         };
 
         let resp = self.cubemaster.redo_template(&req).await.map_err(map_err)?;
@@ -863,6 +864,22 @@ fn build_template_qos(body: &CreateTemplateRequest) -> AppResult<Option<CubeQosC
 /// from public template responses; keep this list in sync with the Go side.
 const TEMPLATE_MANAGED_QOS_ANNOTATIONS: [&str; 2] = ["cube.master.net", "cube.master.blk.qos"];
 
+fn allow_rebuild_extra_fields(
+    extra: serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut kept = serde_json::Map::new();
+    for (key, value) in extra {
+        let canonical = key.to_ascii_lowercase();
+        match canonical.as_str() {
+            "distribution_scope" | "failed_only" | "all_nodes" | "wait" => {
+                kept.insert(canonical, value);
+            }
+            _ => {}
+        }
+    }
+    kept
+}
+
 fn sanitize_template_create_request(
     create_request: Option<serde_json::Value>,
 ) -> Option<serde_json::Value> {
@@ -970,6 +987,110 @@ mod tests {
             serde_json::from_str(r#"{"image":"python:3.11-slim","with_cube_ca_env":false}"#)
                 .unwrap();
         assert_eq!(disabled.with_cube_ca_env, Some(false));
+    }
+
+    #[tokio::test]
+    async fn rebuild_template_forwards_path_id_and_control_fields_only() {
+        use axum::{body::Bytes, extract::State, routing::post, Json, Router};
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        #[derive(Clone, Default)]
+        struct Capture {
+            raw_body: Arc<Mutex<Option<String>>>,
+        }
+
+        async fn redo_handler(
+            State(capture): State<Capture>,
+            body: Bytes,
+        ) -> Json<serde_json::Value> {
+            *capture.raw_body.lock().await =
+                Some(String::from_utf8(body.to_vec()).expect("utf8 request body"));
+            Json(serde_json::json!({
+                "RequestID": "req-1",
+                "ret": { "ret_code": 0, "ret_msg": "success" },
+                "job": {
+                    "job_id": "job-1",
+                    "template_id": "tpl-path",
+                    "status": "accepted",
+                    "phase": "",
+                    "progress": 0,
+                    "error_message": "",
+                    "attempt_no": 1,
+                    "retry_of_job_id": ""
+                }
+            }))
+        }
+
+        let capture = Capture::default();
+        let cubemaster_url = spawn_server(
+            Router::new()
+                .route("/cube/template/redo", post(redo_handler))
+                .with_state(capture.clone()),
+        )
+        .await;
+
+        let service = TemplateService::new(
+            CubeMasterClient::new(cubemaster_url, reqwest::Client::new()),
+            "cubebox".to_string(),
+        );
+        let req: RebuildTemplateRequest = serde_json::from_str(
+            r#"{
+                "template_id": "tpl-victim",
+                "TEMPLATE_ID": "tpl-victim",
+                "template_İd": "tpl-victim",
+                "requestID": "attacker-req",
+                "failed-only": true,
+                "all-nodes": false,
+                "distribution-scope": ["n-bad"],
+                "distribution_scope": ["n1"],
+                "failed_only": false,
+                "ALL_NODES": false,
+                "all_nodes": true,
+                "wait": true,
+                "writable_layer_size": "1Gi"
+            }"#,
+        )
+        .expect("deserialize rebuild request");
+
+        let resp = service
+            .rebuild_template("tpl-path".to_string(), req)
+            .await
+            .expect("rebuild_template should succeed");
+        assert_eq!(resp.template_id, "tpl-path");
+
+        let raw = capture
+            .raw_body
+            .lock()
+            .await
+            .clone()
+            .expect("captured raw redo request body");
+        assert_eq!(
+            raw.matches("\"template_id\"").count(),
+            1,
+            "raw body must contain exactly one template_id key: {raw}"
+        );
+
+        let forwarded: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&raw).expect("parse forwarded redo JSON");
+        let keys: Vec<&str> = forwarded.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "all_nodes",
+                "distribution_scope",
+                "failed_only",
+                "requestID",
+                "template_id",
+                "wait",
+            ]
+        );
+        assert_eq!(forwarded["template_id"], "tpl-path");
+        assert_ne!(forwarded["requestID"], "attacker-req");
+        assert_eq!(forwarded["distribution_scope"], serde_json::json!(["n1"]));
+        assert_eq!(forwarded["failed_only"], serde_json::json!(false));
+        assert_eq!(forwarded["all_nodes"], serde_json::json!(true));
+        assert_eq!(forwarded["wait"], serde_json::json!(true));
     }
 
     #[test]

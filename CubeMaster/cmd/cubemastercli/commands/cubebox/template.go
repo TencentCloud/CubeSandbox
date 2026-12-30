@@ -1190,6 +1190,7 @@ var TemplateRedoCommand = cli.Command{
 		cli.StringFlag{Name: "template-id", Usage: "template id to redo"},
 		cli.StringSliceFlag{Name: "node", Usage: "redo only the specified node id or host ip; repeat to specify multiple nodes"},
 		cli.BoolFlag{Name: "failed-only", Usage: "redo only failed nodes"},
+		cli.BoolFlag{Name: "all-nodes", Usage: "redo on all healthy nodes and clear any previous node scope so future nodes are backfilled automatically (cannot be combined with --node or --failed-only)"},
 		cli.BoolFlag{Name: "wait", Usage: "deprecated: redo now waits by default; use --detach to opt out"},
 		cli.BoolFlag{Name: "detach, no-wait", Usage: "submit and exit immediately instead of watching the redo job to completion"},
 		cli.DurationFlag{Name: "interval", Value: defaultWatchInterval, Usage: "poll interval while watching the job"},
@@ -1211,6 +1212,7 @@ var TemplateRedoCommand = cli.Command{
 			TemplateID:        templateID,
 			DistributionScope: c.StringSlice("node"),
 			FailedOnly:        c.Bool("failed-only"),
+			AllNodes:          c.Bool("all-nodes"),
 			Wait:              c.Bool("wait"),
 		}
 		body, err := jsoniter.Marshal(req)

@@ -19,7 +19,13 @@ import (
 	"time"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/config"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
 )
+
+// ErrIdleResponseRead indicates a failed or oversized body, even if the status was received.
+var ErrIdleResponseRead = errors.New("could not read bounded idle response")
+
+const idleCandidatePath = "/internal/v1/idle/candidates"
 
 const reportPath = "/internal/v1/sandbox-status:batch"
 
@@ -109,6 +115,9 @@ func (c *Client) doIdlePost(ctx context.Context, path string, timeout time.Durat
 		return 0, nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if path == idleCandidatePath {
+		telemetry.InjectHTTP(ctx, req.Header)
+	}
 	client := *c.http
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	if timeout > 0 {
@@ -127,7 +136,7 @@ func (c *Client) doIdlePost(ctx context.Context, path string, timeout time.Durat
 	}
 	b, err := io.ReadAll(io.LimitReader(rsp.Body, bodyLimit+1))
 	if err != nil || int64(len(b)) > bodyLimit {
-		return rsp.StatusCode, nil, errors.New("could not read bounded idle response")
+		return rsp.StatusCode, nil, ErrIdleResponseRead
 	}
 	return rsp.StatusCode, b, nil
 }
@@ -155,7 +164,7 @@ func (c *Client) IdlePolicies(ctx context.Context, node string, ids []string) ([
 
 func (c *Client) ReportIdle(ctx context.Context, candidate IdleCandidate) (IdleReportResult, error) {
 	// Reporting can synchronously wait for Master to complete a CoW pause.
-	status, b, err := c.doIdlePost(ctx, "/internal/v1/idle/candidates", 150*time.Second, candidate, 4096)
+	status, b, err := c.doIdlePost(ctx, idleCandidatePath, 150*time.Second, candidate, 4096)
 	res := IdleReportResult{StatusCode: status}
 	if err != nil {
 		return res, err

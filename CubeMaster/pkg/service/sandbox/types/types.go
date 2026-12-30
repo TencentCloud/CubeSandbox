@@ -89,7 +89,8 @@ type CreateCubeSandboxReq struct {
 	// exposes it (constructCreateReq clears any client value).
 	SnapshotMode string `json:"snapshot_mode,omitempty"`
 
-	// RestartPolicy is Never, OnFailure or Always. Empty means Never.
+	// RestartPolicy is Never, OnFailure or Always. Create paths materialize the
+	// configured default; an empty legacy value is treated as Never.
 	RestartPolicy  string                          `json:"restart_policy,omitempty"`
 	RestartBackoff *cubeboxv1.RestartBackoffConfig `json:"restart_backoff,omitempty"`
 	// LivenessProbe is applied to the first container when that container
@@ -860,7 +861,11 @@ type RedoTemplateFromImageReq struct {
 	TemplateID        string   `json:"template_id,omitempty"`
 	DistributionScope []string `json:"distribution_scope,omitempty"`
 	FailedOnly        bool     `json:"failed_only,omitempty"`
-	Wait              bool     `json:"wait,omitempty"`
+	// AllNodes explicitly clears any previous distribution_scope so the redo
+	// targets all healthy nodes and future nodes are backfilled automatically.
+	// Cannot be combined with DistributionScope or FailedOnly.
+	AllNodes bool `json:"all_nodes,omitempty"`
+	Wait     bool `json:"wait,omitempty"`
 }
 
 type RootfsArtifactInfo struct {

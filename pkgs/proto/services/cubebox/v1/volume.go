@@ -16,6 +16,12 @@ const AnnotationRuntimeVolumeHotplug = "cube.runtime.volume.hotplug"
 // pause package, including volumes still referenced by the node after Pause.
 const ExtPausePluginVolumeIDs = "cube-pause-plugin-volume-ids"
 
+// ExtPauseRolledBack is set to "true" by Cubelet when a keep_vm Pause failed
+// but the sandbox is still RUNNING: either the paused VM was resumed cleanly
+// or the shim failed before freezing the guest. Master treats the pause as
+// retryable and aborts the pause binding instead of marking it FAILED.
+const ExtPauseRolledBack = "cube-pause-rolled-back"
+
 // ExtVolumeAttachNotStarted is set to "true" by Cubelet for a failed Create
 // or Update(attach-volume) that never attempted to attach a plugin volume.
 const ExtVolumeAttachNotStarted = "cube-volume-attach-not-started"

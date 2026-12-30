@@ -95,7 +95,7 @@ func tombstoneSnapshotRecord(ctx context.Context, snapshotID string) error {
 	}); err != nil {
 		return err
 	}
-	invalidateTemplateCaches(snapshotID)
+	invalidateTemplateCachesAndPublish(ctx, snapshotID)
 	return nil
 }
 

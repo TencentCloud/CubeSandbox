@@ -18,9 +18,9 @@
 
 - **x86_64** 架构的云服务器（普通云服务器即可，无需 `/dev/kvm`）
 - **Linux 内核版本 ≥ 5.4**（`uname -r`）
+- **CubeEgress**：计算节点 Linux 内核 **≥ 5.4.259**。见[出网安全代理 · 宿主机内核](./security-proxy.md#宿主机内核)。
 - 有 **root 权限**
 - 可访问互联网（用于下载发布包、拉取 Docker 镜像）
-- **一键安装的生命周期配置：** 选择与发布包匹配的 CubeProxy 镜像，在控制主机的 `/etc/cubesandbox/lifecycle` 下准备仅 root 可读的 `cubemaster.env` 和 `cube-proxy.env`（全新单机安装未预置时安装器会自动生成）。路由缓存管理凭据仅由 Proxy 和 Master 持有。格式与权限见相应版本的[一键部署说明](https://github.com/tencentcloud/CubeSandbox/blob/master/deploy/one-click/README_zh.md)。
 
 ::: warning ARM64（aarch64）主机
 本快速开始通过 **PVM** 在普通云服务器上启用 KVM，而 PVM 宿主机内核**仅支持 x86_64**（发布附件为 `*.x86_64.rpm` / `*_amd64.deb`）。PVM **不支持** ARM64。
@@ -197,8 +197,9 @@ curl -sL https://cnb.cool/CubeSandbox/CubeSandbox/-/git/raw/master/deploy/one-cl
 ::: details 安装了哪些组件
 - E2B 兼容 REST API 监听在 `3000` 端口
 - CubeMaster、内置 network runtime 的 Cubelet、CubeShim 作为宿主机进程运行
-- MySQL 和 Redis 通过 Docker Compose 管理
+- MySQL、Redis、MinIO 通过 Docker Compose 管理（默认启用）
 - CubeProxy 提供 TLS（mkcert）和 CoreDNS 域名路由（`cube.app`）
+- CubeEgress 提供沙箱出口透明代理，Cubestor（`cubestord`）默认启用共享存储能力
 :::
 
 
@@ -310,6 +311,7 @@ sudo rm -rf /usr/local/services/cubetoolbox
 
 ## 下一步
 
+- [入门指南](./getting-started.md) — 从运行一段 Python 代码开始，逐步尝试持久化、联网、快照与恢复
 - [从 OCI 镜像制作模板](./tutorials/template-from-image.md) — 自定义沙箱运行环境
 - [裸金属 / 物理机部署](./bare-metal-deploy.md) — 已有支持 KVM 的机器直接部署
 - [多机集群部署](./multi-node-deploy.md) — 扩展到多台机器

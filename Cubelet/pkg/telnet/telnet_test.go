@@ -10,6 +10,7 @@ import (
 	"math/rand"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
@@ -534,4 +535,40 @@ func TestDeadlineErrorDistinguishesCanceledFromTimeout(t *testing.T) {
 
 	timedOut := deadlineError(cfg, context.DeadlineExceeded, fmt.Errorf("connection refused"))
 	assert.Contains(t, timedOut.Error(), "probe tcp 10.0.0.2:8080 timed out:")
+}
+
+func TestDoHTTPGetClosesConnection(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusNoContent, http.StatusServiceUnavailable} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			closed := make(chan struct{}, 1)
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(status)
+			}))
+			srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+				if state == http.StateClosed {
+					select {
+					case closed <- struct{}{}:
+					default:
+					}
+				}
+			}
+			srv.Start()
+			defer srv.Close()
+
+			req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+			assert.NoError(t, err)
+			err, _ = doHTTPGet(req, time.Second, "cubebox")
+			if status < http.StatusBadRequest {
+				assert.NoError(t, err)
+			} else {
+				assert.Error(t, err)
+			}
+
+			select {
+			case <-closed:
+			case <-time.After(2 * time.Second):
+				t.Fatal("probe left its connection open")
+			}
+		})
+	}
 }

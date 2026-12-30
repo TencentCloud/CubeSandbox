@@ -21,18 +21,25 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::backend::overlay::format::{CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE};
 use crate::core::Backend;
+use crate::io_util::{
+    classify_accept_error, listen_backlog_for_queue, poll_readable_until, raise_listen_backlog,
+    should_log_rate_limited, wait_accept_backoff, AcceptErrorAction, BoundedQueue,
+    ACCEPT_QUEUE_CAPACITY,
+};
 use crate::observe;
 use crate::perf;
 
@@ -78,15 +85,79 @@ pub fn parse_endpoint(raw: &str) -> Result<ListenAddr, String> {
     Ok(ListenAddr::Unix(PathBuf::from(raw)))
 }
 
-const MAX_CONTROL_CLIENTS: usize = 4;
+pub const CONTROL_WORKERS: usize = 8;
+const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(2);
+
+enum ControlListener {
+    Unix(UnixListener),
+    Tcp(TcpListener),
+}
+
+impl ControlListener {
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            ControlListener::Unix(l) => l.as_raw_fd(),
+            ControlListener::Tcp(l) => l.as_raw_fd(),
+        }
+    }
+
+    fn accept(&self) -> io::Result<ControlStream> {
+        match self {
+            ControlListener::Unix(l) => l.accept().map(|(s, _)| ControlStream::Unix(s)),
+            ControlListener::Tcp(l) => l.accept().map(|(s, _)| ControlStream::Tcp(s)),
+        }
+    }
+}
+
+enum ControlStream {
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+impl Read for ControlStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            ControlStream::Unix(s) => s.read(buf),
+            ControlStream::Tcp(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for ControlStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            ControlStream::Unix(s) => s.write(buf),
+            ControlStream::Tcp(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            ControlStream::Unix(s) => s.flush(),
+            ControlStream::Tcp(s) => s.flush(),
+        }
+    }
+}
+
+impl AsRawFd for ControlStream {
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            ControlStream::Unix(s) => s.as_raw_fd(),
+            ControlStream::Tcp(s) => s.as_raw_fd(),
+        }
+    }
+}
 
 pub struct ControlServer {
     stop: Arc<AtomicBool>,
-    clients: Arc<AtomicUsize>,
+    #[cfg(test)]
+    in_flight: Arc<AtomicUsize>,
+    queue: Arc<BoundedQueue<ControlStream>>,
     bound: ListenAddr,
     unix_path: Option<PathBuf>,
     wake_write: Option<OwnedFd>,
     thread: Option<JoinHandle<()>>,
+    workers: Vec<JoinHandle<()>>,
 }
 
 impl ControlServer {
@@ -98,9 +169,26 @@ impl ControlServer {
         addr: ListenAddr,
         backend: Option<Arc<dyn Backend>>,
     ) -> Result<Self, String> {
+        Self::start_with_accept_queue(addr, backend, ACCEPT_QUEUE_CAPACITY)
+    }
+
+    pub fn start_with_accept_queue(
+        addr: ListenAddr,
+        backend: Option<Arc<dyn Backend>>,
+        accept_queue: usize,
+    ) -> Result<Self, String> {
+        Self::start_with_limits(addr, backend, CONTROL_WORKERS, accept_queue)
+    }
+
+    fn start_with_limits(
+        addr: ListenAddr,
+        backend: Option<Arc<dyn Backend>>,
+        workers: usize,
+        queue_capacity: usize,
+    ) -> Result<Self, String> {
         match addr {
-            ListenAddr::Unix(path) => start_unix(path, backend),
-            ListenAddr::Tcp(addr) => start_tcp(addr, backend),
+            ListenAddr::Unix(path) => start_unix(path, backend, workers, queue_capacity),
+            ListenAddr::Tcp(addr) => start_tcp(addr, backend, workers, queue_capacity),
         }
     }
 
@@ -128,10 +216,9 @@ impl ControlServer {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
-        let started = Instant::now();
-        while self.clients.load(Ordering::Acquire) > 0 && started.elapsed() < Duration::from_secs(3)
-        {
-            thread::sleep(Duration::from_millis(10));
+        self.queue.close();
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
         }
         if let Some(path) = self.unix_path.take() {
             let _ = fs::remove_file(path);
@@ -139,7 +226,12 @@ impl ControlServer {
     }
 }
 
-fn start_unix(path: PathBuf, backend: Option<Arc<dyn Backend>>) -> Result<ControlServer, String> {
+fn start_unix(
+    path: PathBuf,
+    backend: Option<Arc<dyn Backend>>,
+    workers: usize,
+    queue_capacity: usize,
+) -> Result<ControlServer, String> {
     match UnixStream::connect(&path) {
         Ok(_) => {
             return Err(format!(
@@ -161,6 +253,14 @@ fn start_unix(path: PathBuf, backend: Option<Arc<dyn Backend>>) -> Result<Contro
     }
     let listener = UnixListener::bind(&path)
         .map_err(|e| format!("bind control socket {}: {e}", path.display()))?;
+    if let Err(err) = raise_listen_backlog(
+        listener.as_raw_fd(),
+        listen_backlog_for_queue(queue_capacity),
+    ) {
+        drop(listener);
+        let _ = fs::remove_file(&path);
+        return Err(format!("control socket listen backlog: {err}"));
+    }
     if let Err(err) = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)) {
         drop(listener);
         let _ = fs::remove_file(&path);
@@ -169,56 +269,55 @@ fn start_unix(path: PathBuf, backend: Option<Arc<dyn Backend>>) -> Result<Contro
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("control socket nonblocking: {e}"))?;
-    let fd = listener.as_raw_fd();
     observe::info(format_args!("control socket {}", path.display()));
-    let clients = Arc::new(AtomicUsize::new(0));
     spawn_control(
-        fd,
+        ControlListener::Unix(listener),
         ListenAddr::Unix(path.clone()),
         Some(path),
-        Arc::clone(&clients),
-        clients,
         backend,
-        move || listener.accept().map(|(stream, _)| stream),
+        workers,
+        queue_capacity,
     )
 }
 
-fn start_tcp(addr: SocketAddr, backend: Option<Arc<dyn Backend>>) -> Result<ControlServer, String> {
+fn start_tcp(
+    addr: SocketAddr,
+    backend: Option<Arc<dyn Backend>>,
+    workers: usize,
+    queue_capacity: usize,
+) -> Result<ControlServer, String> {
     let listener =
         TcpListener::bind(addr).map_err(|e| format!("bind control socket {addr}: {e}"))?;
+    raise_listen_backlog(
+        listener.as_raw_fd(),
+        listen_backlog_for_queue(queue_capacity),
+    )
+    .map_err(|e| format!("control socket listen backlog: {e}"))?;
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("control socket nonblocking: {e}"))?;
     let bound = listener
         .local_addr()
         .map_err(|e| format!("control local_addr: {e}"))?;
-    let fd = listener.as_raw_fd();
     observe::info(format_args!("control socket {bound}"));
-    let clients = Arc::new(AtomicUsize::new(0));
     spawn_control(
-        fd,
+        ControlListener::Tcp(listener),
         ListenAddr::Tcp(bound),
         None,
-        Arc::clone(&clients),
-        clients,
         backend,
-        move || listener.accept().map(|(stream, _)| stream),
+        workers,
+        queue_capacity,
     )
 }
 
-fn spawn_control<S, F>(
-    listener_fd: RawFd,
+fn spawn_control(
+    listener: ControlListener,
     bound: ListenAddr,
     unix_path: Option<PathBuf>,
-    clients: Arc<AtomicUsize>,
-    clients_thread: Arc<AtomicUsize>,
     backend: Option<Arc<dyn Backend>>,
-    accept: F,
-) -> Result<ControlServer, String>
-where
-    S: Read + Write + AsRawFd + Send + 'static,
-    F: FnMut() -> io::Result<S> + Send + 'static,
-{
+    worker_count: usize,
+    queue_capacity: usize,
+) -> Result<ControlServer, String> {
     let mut fds = [-1 as RawFd; 2];
     // SAFETY: `fds` is a valid 2-element array for `pipe2` to populate.
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } < 0 {
@@ -231,27 +330,74 @@ where
     let wake_read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
     let wake_write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
     let stop = Arc::new(AtomicBool::new(false));
+    #[cfg(test)]
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let queue = Arc::new(BoundedQueue::new(queue_capacity));
+    let allow_mutate = unix_path.is_some();
+
+    let worker_count = worker_count.max(1);
+    let mut workers = Vec::with_capacity(worker_count);
+    for i in 0..worker_count {
+        let q = Arc::clone(&queue);
+        let b = backend.clone();
+        let stop_w = Arc::clone(&stop);
+        #[cfg(test)]
+        let active = Arc::clone(&in_flight);
+        match thread::Builder::new()
+            .name(format!("cubestord-control-w{i}"))
+            .spawn(move || {
+                while let Some(stream) = q.pop() {
+                    #[cfg(test)]
+                    active.fetch_add(1, Ordering::AcqRel);
+                    serve(stream, b.as_deref(), allow_mutate, &stop_w);
+                    #[cfg(test)]
+                    active.fetch_sub(1, Ordering::AcqRel);
+                }
+            }) {
+            Ok(h) => workers.push(h),
+            Err(e) => {
+                stop.store(true, Ordering::Release);
+                queue.close();
+                for h in workers {
+                    let _ = h.join();
+                }
+                if let Some(path) = &unix_path {
+                    let _ = fs::remove_file(path);
+                }
+                return Err(format!("spawn control worker: {e}"));
+            }
+        }
+    }
+
     let stop_thread = Arc::clone(&stop);
-    let thread = thread::Builder::new()
+    let queue_accept = Arc::clone(&queue);
+    let thread = match thread::Builder::new()
         .name("cubestord-control".to_string())
-        .spawn(move || {
-            accept_loop(
-                listener_fd,
-                wake_read,
-                stop_thread,
-                clients_thread,
-                backend,
-                accept,
-            )
-        })
-        .map_err(|e| format!("spawn control thread: {e}"))?;
+        .spawn(move || accept_loop(listener, wake_read, stop_thread, queue_accept))
+    {
+        Ok(h) => h,
+        Err(e) => {
+            stop.store(true, Ordering::Release);
+            queue.close();
+            for h in workers {
+                let _ = h.join();
+            }
+            if let Some(path) = &unix_path {
+                let _ = fs::remove_file(path);
+            }
+            return Err(format!("spawn control thread: {e}"));
+        }
+    };
     Ok(ControlServer {
         stop,
-        clients,
+        #[cfg(test)]
+        in_flight,
+        queue,
         bound,
         unix_path,
         wake_write: Some(wake_write),
         thread: Some(thread),
+        workers,
     })
 }
 
@@ -261,20 +407,16 @@ impl Drop for ControlServer {
     }
 }
 
-fn accept_loop<S, F>(
-    listener_fd: RawFd,
+fn accept_loop(
+    listener: ControlListener,
     wake: OwnedFd,
     stop: Arc<AtomicBool>,
-    clients: Arc<AtomicUsize>,
-    backend: Option<Arc<dyn Backend>>,
-    mut accept: F,
-) where
-    S: Read + Write + AsRawFd + Send + 'static,
-    F: FnMut() -> io::Result<S>,
-{
+    queue: Arc<BoundedQueue<ControlStream>>,
+) {
+    let mut accept_errors = 0u64;
     let mut pfds = [
         libc::pollfd {
-            fd: listener_fd,
+            fd: listener.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         },
@@ -303,11 +445,44 @@ fn accept_loop<S, F>(
             continue;
         }
         loop {
-            match accept() {
-                Ok(stream) => spawn_client(stream, Arc::clone(&clients), backend.clone()),
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+            match listener.accept() {
+                Ok(stream) => {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if let Err(stream) = queue.push(stream) {
+                        let total = observe::control_rejected();
+                        let cap = queue.capacity();
+                        if should_log_rate_limited(total) {
+                            observe::warn(format_args!(
+                                "control connection queue full ({cap}), rejecting client (rejected_total={total})"
+                            ));
+                        }
+                        let reply = format!(
+                            "error errno={} busy: control connection queue full ({cap})\n",
+                            libc::EBUSY
+                        );
+                        reject_busy(stream, reply.as_bytes());
+                    }
+                }
+                Err(err) => match classify_accept_error(&err) {
+                    AcceptErrorAction::Break => break,
+                    AcceptErrorAction::Retry => continue,
+                    AcceptErrorAction::Backoff => {
+                        accept_errors += 1;
+                        if should_log_rate_limited(accept_errors) {
+                            observe::warn(format_args!(
+                                "control accept failed ({err}), backing off (errors_total={accept_errors})"
+                            ));
+                        }
+                        wait_accept_backoff(wake.as_raw_fd(), &stop, 25);
+                        break;
+                    }
+                    AcceptErrorAction::Fatal => {
+                        observe::warn(format_args!("control accept fatal error: {err}"));
+                        return;
+                    }
+                },
             }
         }
     }
@@ -315,7 +490,7 @@ fn accept_loop<S, F>(
 
 fn set_io_timeout(fd: RawFd) {
     let tv = libc::timeval {
-        tv_sec: 2,
+        tv_sec: CONTROL_IO_TIMEOUT.as_secs() as libc::time_t,
         tv_usec: 0,
     };
     let len = std::mem::size_of::<libc::timeval>() as libc::socklen_t;
@@ -338,40 +513,35 @@ fn set_io_timeout(fd: RawFd) {
     }
 }
 
-fn spawn_client<S>(stream: S, clients: Arc<AtomicUsize>, backend: Option<Arc<dyn Backend>>)
-where
-    S: Read + Write + AsRawFd + Send + 'static,
-{
-    let mut current = clients.load(Ordering::Relaxed);
-    loop {
-        if current >= MAX_CONTROL_CLIENTS {
-            return;
-        }
-        match clients.compare_exchange_weak(
-            current,
-            current + 1,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => break,
-            Err(observed) => current = observed,
-        }
+/// Send a short busy error reply on an excess control connection without
+/// blocking the accept loop, draining any unread peer bytes before closing so
+/// the client reads the error line instead of hitting `ECONNRESET`.
+pub(crate) fn reject_busy<S: AsRawFd>(stream: S, msg: &[u8]) {
+    let fd = stream.as_raw_fd();
+    let mut drain = [0u8; 4096];
+    // SAFETY: `fd` is a valid open socket descriptor and `drain`/`msg` are valid buffers.
+    unsafe {
+        let _ = libc::recv(
+            fd,
+            drain.as_mut_ptr().cast(),
+            drain.len(),
+            libc::MSG_DONTWAIT,
+        );
+        let _ = libc::send(
+            fd,
+            msg.as_ptr().cast(),
+            msg.len(),
+            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+        );
+        let _ = libc::shutdown(fd, libc::SHUT_WR);
+        let _ = libc::recv(
+            fd,
+            drain.as_mut_ptr().cast(),
+            drain.len(),
+            libc::MSG_DONTWAIT,
+        );
     }
-    let permit = ClientPermit(clients);
-    let _ = thread::Builder::new()
-        .name("cubestord-control-io".to_string())
-        .spawn(move || {
-            serve(stream, backend.as_deref());
-            drop(permit);
-        });
-}
-
-struct ClientPermit(Arc<AtomicUsize>);
-
-impl Drop for ClientPermit {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
+    drop(stream);
 }
 
 fn handle_set_local_flags(rest: &str, backend: Option<&dyn Backend>) -> String {
@@ -403,11 +573,22 @@ fn handle_set_local_flags(rest: &str, backend: Option<&dyn Backend>) -> String {
     }
 }
 
-fn serve<S: Read + Write + AsRawFd>(mut stream: S, backend: Option<&dyn Backend>) {
-    set_io_timeout(stream.as_raw_fd());
+fn serve(
+    mut stream: ControlStream,
+    backend: Option<&dyn Backend>,
+    allow_mutate: bool,
+    stop: &AtomicBool,
+) {
+    let fd = stream.as_raw_fd();
+    set_io_timeout(fd);
+    let deadline = Instant::now() + CONTROL_IO_TIMEOUT;
     let mut buf = [0u8; 1024];
     let mut n = 0usize;
     while n < buf.len() {
+        match poll_readable_until(fd, deadline, stop) {
+            Ok(true) => {}
+            _ => return,
+        }
         match stream.read(&mut buf[n..]) {
             Ok(0) => break,
             Ok(got) => {
@@ -454,10 +635,17 @@ fn serve<S: Read + Write + AsRawFd>(mut stream: S, backend: Option<&dyn Backend>
                 None => format!("error invalid perf argument '{other}'\n"),
             },
         }
-    } else if let Some(rest) = line.strip_prefix("SET_LOCAL_FLAGS ") {
-        handle_set_local_flags(rest, backend)
-    } else if line == "SET_LOCAL_FLAGS" {
-        "error SET_LOCAL_FLAGS requires export name and flags\n".to_string()
+    } else if line == "SET_LOCAL_FLAGS" || line.starts_with("SET_LOCAL_FLAGS ") {
+        if !allow_mutate {
+            format!(
+                "error errno={} SET_LOCAL_FLAGS requires a Unix control socket\n",
+                libc::EACCES
+            )
+        } else if let Some(rest) = line.strip_prefix("SET_LOCAL_FLAGS ") {
+            handle_set_local_flags(rest, backend)
+        } else {
+            "error SET_LOCAL_FLAGS requires export name and flags\n".to_string()
+        }
     } else {
         "error unknown command\n".to_string()
     };
@@ -465,6 +653,115 @@ fn serve<S: Read + Write + AsRawFd>(mut stream: S, backend: Option<&dyn Backend>
 }
 
 pub const DEFAULT_CONTROL_DIR: &str = "/run/cubestor/control";
+
+fn default_control_dir_for(
+    euid: u32,
+    xdg_runtime_dir: Option<&std::ffi::OsStr>,
+    temp_dir: &Path,
+) -> PathBuf {
+    if euid == 0 {
+        return PathBuf::from(DEFAULT_CONTROL_DIR);
+    }
+    if let Some(dir) = xdg_runtime_dir
+        .filter(|v| !v.is_empty())
+        .map(Path::new)
+        .filter(|p| p.is_absolute())
+    {
+        return dir.join("cubestor").join("control");
+    }
+    let tmp = if temp_dir.is_absolute() {
+        temp_dir
+    } else {
+        Path::new("/tmp")
+    };
+    tmp.join(format!("cubestor-control-{euid}"))
+}
+
+/// Default directory for auto-derived control sockets.
+///
+/// Root uses `/run/cubestor/control`; non-root processes fall back to
+/// `$XDG_RUNTIME_DIR/cubestor/control` or `$TMPDIR/cubestor-control-<uid>` so
+/// the mandatory control socket remains writable without root privileges.
+pub fn default_control_dir() -> PathBuf {
+    // SAFETY: `geteuid` has no preconditions and is always safe.
+    let euid = unsafe { libc::geteuid() };
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR");
+    default_control_dir_for(euid, xdg.as_deref(), &std::env::temp_dir())
+}
+
+/// Create and validate the auto-derived control socket directory.
+///
+/// Rejects relative paths, symlinks, and non-directories. When running
+/// non-root (`euid != 0`), enforces ownership by the current effective UID and
+/// mode `0700` (no group/other bits), returning an error instead of binding
+/// inside an untrusted directory (e.g. a pre-created path in shared `/tmp`).
+pub fn ensure_default_control_dir(dir: &Path) -> Result<(), String> {
+    // SAFETY: `geteuid` has no preconditions and is always safe.
+    let euid = unsafe { libc::geteuid() };
+    ensure_default_control_dir_for(dir, euid)
+}
+
+fn ensure_default_control_dir_for(dir: &Path, euid: u32) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+
+    if !dir.is_absolute() {
+        return Err(format!(
+            "control socket dir {} must be an absolute path",
+            dir.display()
+        ));
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if !meta.file_type().is_dir() {
+                return Err(format!(
+                    "control socket dir {} is not a directory (refusing symlinks)",
+                    dir.display()
+                ));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir)
+                .map_err(|e| format!("create control socket dir {}: {e}", dir.display()))?;
+        }
+        Err(err) => {
+            return Err(format!("stat control socket dir {}: {err}", dir.display()));
+        }
+    }
+
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|e| format!("stat control socket dir {}: {e}", dir.display()))?;
+    if !meta.file_type().is_dir() {
+        return Err(format!(
+            "control socket dir {} is not a directory (refusing symlinks)",
+            dir.display()
+        ));
+    }
+    if euid != 0 {
+        if meta.uid() != euid {
+            return Err(format!(
+                "control socket dir {} is owned by uid {}, expected {euid}",
+                dir.display(),
+                meta.uid()
+            ));
+        }
+        if (meta.mode() & 0o077) != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("chmod 0700 control socket dir {}: {e}", dir.display()))?;
+        }
+        let verified = fs::symlink_metadata(dir)
+            .map_err(|e| format!("stat control socket dir {}: {e}", dir.display()))?;
+        if !verified.file_type().is_dir()
+            || verified.uid() != euid
+            || (verified.mode() & 0o077) != 0
+        {
+            return Err(format!(
+                "control socket dir {} failed ownership/permission verification",
+                dir.display()
+            ));
+        }
+    }
+    Ok(())
+}
 
 pub fn control_path_beside(listen: &Path) -> PathBuf {
     let mut os = listen.as_os_str().to_os_string();
@@ -476,14 +773,14 @@ pub fn control_path_beside(listen: &Path) -> PathBuf {
 /// when `[common] control-socket` is not explicitly configured.
 ///
 /// Unix listen paths get `<listen>.ctl`; loopback TCP listeners (NBD, NVMe,
-/// ublk) get `/run/cubestor/control/<ip>-<port>.ctl` so every protocol has a
+/// ublk) get `<default_control_dir>/<ip>-<port>.ctl` so every protocol has a
 /// control socket by default without colliding across multi-instance ports.
 pub fn default_control_for_endpoint(endpoint: &str) -> Option<ListenAddr> {
     match parse_endpoint(endpoint).ok()? {
         ListenAddr::Unix(path) => Some(ListenAddr::Unix(control_path_beside(&path))),
         ListenAddr::Tcp(addr) => {
             let ip = addr.ip().to_string().replace(':', "_");
-            let path = PathBuf::from(DEFAULT_CONTROL_DIR).join(format!("{ip}-{}.ctl", addr.port()));
+            let path = default_control_dir().join(format!("{ip}-{}.ctl", addr.port()));
             Some(ListenAddr::Unix(path))
         }
     }
@@ -561,33 +858,249 @@ mod tests {
         drop(server);
     }
 
+    fn send_and_read_busy_reply<S: Read + Write>(stream: &mut S, cmd: &[u8]) -> String {
+        if let Err(err) = stream.write_all(cmd) {
+            assert!(
+                matches!(
+                    err.kind(),
+                    io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                ),
+                "unexpected write error: {err}"
+            );
+        }
+        let mut reply = String::new();
+        if let Err(err) = stream.read_to_string(&mut reply) {
+            assert!(
+                err.kind() == io::ErrorKind::ConnectionReset
+                    && reply.starts_with("error ")
+                    && reply.contains('\n'),
+                "unexpected read error '{err}' with partial reply {reply:?}"
+            );
+        }
+        reply
+    }
+
     #[test]
-    fn extra_control_client_is_closed() {
-        let server = ControlServer::start(parse_endpoint("127.0.0.1:0").unwrap()).unwrap();
+    fn extra_control_client_receives_busy_and_increments_rejected_counter() {
+        let workers = 2;
+        let queue_cap = 4;
+        let server = ControlServer::start_with_limits(
+            parse_endpoint("127.0.0.1:0").unwrap(),
+            None,
+            workers,
+            queue_cap,
+        )
+        .unwrap();
         let ListenAddr::Tcp(addr) = *server.bound() else {
             panic!("bound address is not tcp");
         };
-        let mut held = Vec::new();
-        for _ in 0..4 {
+
+        // Occupy every worker thread first so subsequent connections fill the bounded queue.
+        let mut active = Vec::with_capacity(workers);
+        for _ in 0..workers {
             let stream = TcpStream::connect(addr).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
-            held.push(stream);
+            active.push(stream);
         }
-        thread::sleep(Duration::from_millis(100));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while server.in_flight.load(Ordering::Acquire) < workers {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {workers} active control workers (got {})",
+                server.in_flight.load(Ordering::Acquire)
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Now fill the bounded queue completely.
+        let mut queued = Vec::with_capacity(queue_cap);
+        for _ in 0..queue_cap {
+            let stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            queued.push(stream);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while server.queue.len() < queue_cap {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {queue_cap} queued control clients (got {})",
+                server.queue.len()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let expected_busy = format!(
+            "error errno={} busy: control connection queue full ({queue_cap})\n",
+            libc::EBUSY
+        );
+        let before = observe::control_rejected_total();
         let mut extra = TcpStream::connect(addr).unwrap();
         extra
-            .set_read_timeout(Some(Duration::from_millis(300)))
+            .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let mut buf = [0u8; 8];
-        assert_eq!(extra.read(&mut buf).unwrap(), 0);
-        held[0].write_all(b"STATS\n").unwrap();
+        let reply = send_and_read_busy_reply(&mut extra, b"STATS\n");
+        assert_eq!(reply, expected_busy);
+        assert!(
+            observe::control_rejected_total() > before,
+            "expected control_rejected counter to increment"
+        );
+
+        // Also exercise the worst-case race where the server rejects and closes
+        // before the client writes its request.
+        let before_late = observe::control_rejected_total();
+        let mut late = TcpStream::connect(addr).unwrap();
+        late.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while observe::control_rejected_total() <= before_late {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for server to reject late tcp client"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            send_and_read_busy_reply(&mut late, b"STATS\n"),
+            expected_busy
+        );
+        drop(late);
+
+        active[0].write_all(b"STATS\n").unwrap();
         let mut body = String::new();
-        held[0].read_to_string(&mut body).unwrap();
+        active[0].read_to_string(&mut body).unwrap();
         assert!(body.starts_with("ok\n"), "{body}");
+        assert!(body.contains("control_rejected "), "{body}");
         drop(extra);
-        drop(held);
+        drop(active);
+        drop(queued);
+
+        // Once held clients disconnect, subsequent control requests succeed again.
+        let mut after = TcpStream::connect(addr).unwrap();
+        after.write_all(b"STATS\n").unwrap();
+        let mut after_body = String::new();
+        after.read_to_string(&mut after_body).unwrap();
+        assert!(after_body.starts_with("ok\n"), "{after_body}");
+        drop(server);
+    }
+
+    #[test]
+    fn extra_unix_control_client_receives_busy_without_econnreset() {
+        let unix_dir =
+            std::env::temp_dir().join(format!("cubestor-ctl-busy-unix-{}", std::process::id()));
+        fs::create_dir_all(&unix_dir).unwrap();
+        let unix_sock = unix_dir.join("daemon.ctl");
+        let workers = 2;
+        let queue_cap = 4;
+        let server = ControlServer::start_with_limits(
+            ListenAddr::Unix(unix_sock.clone()),
+            None,
+            workers,
+            queue_cap,
+        )
+        .unwrap();
+
+        let mut active = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let stream = UnixStream::connect(&unix_sock).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            active.push(stream);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while server.in_flight.load(Ordering::Acquire) < workers {
+            assert!(Instant::now() < deadline, "timed out holding unix workers");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let mut queued = Vec::with_capacity(queue_cap);
+        for _ in 0..queue_cap {
+            let stream = UnixStream::connect(&unix_sock).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            queued.push(stream);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while server.queue.len() < queue_cap {
+            assert!(Instant::now() < deadline, "timed out filling unix queue");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let expected_busy = format!(
+            "error errno={} busy: control connection queue full ({queue_cap})\n",
+            libc::EBUSY
+        );
+        let before = observe::control_rejected_total();
+        let mut extra = UnixStream::connect(&unix_sock).unwrap();
+        extra
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let reply =
+            send_and_read_busy_reply(&mut extra, b"SET_LOCAL_FLAGS vol readonly reclaimable\n");
+        assert_eq!(reply, expected_busy);
+        assert!(observe::control_rejected_total() > before);
+
+        // Also exercise the worst-case race where the server rejects and closes
+        // before the client calls write_all (EPIPE on write, busy line still readable).
+        let before_late = observe::control_rejected_total();
+        let mut late = UnixStream::connect(&unix_sock).unwrap();
+        late.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while observe::control_rejected_total() <= before_late {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for server to reject late unix client"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            send_and_read_busy_reply(&mut late, b"SET_LOCAL_FLAGS vol readonly reclaimable\n"),
+            expected_busy
+        );
+        drop(late);
+
+        drop(extra);
+        drop(active);
+        drop(queued);
+        drop(server);
+        let _ = fs::remove_dir_all(&unix_dir);
+    }
+
+    #[test]
+    fn control_fixed_pool_absorbs_concurrent_burst() {
+        use std::sync::Barrier;
+
+        let server = ControlServer::start(parse_endpoint("127.0.0.1:0").unwrap()).unwrap();
+        assert_eq!(server.queue.capacity(), ACCEPT_QUEUE_CAPACITY);
+        assert_eq!(server.workers.len(), CONTROL_WORKERS);
+        let ListenAddr::Tcp(addr) = *server.bound() else {
+            panic!("bound address is not tcp");
+        };
+
+        let n = 128;
+        let barrier = Arc::new(Barrier::new(n));
+        let mut handles = Vec::with_capacity(n);
+        for _ in 0..n {
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                let mut stream = TcpStream::connect(addr).expect("connect control");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                stream.write_all(b"STATS\n").expect("write STATS");
+                let mut body = String::new();
+                stream.read_to_string(&mut body).expect("read STATS");
+                assert!(body.starts_with("ok\n"), "unexpected reply: {body}");
+            }));
+        }
+        for h in handles {
+            h.join().expect("client thread panicked");
+        }
         drop(server);
     }
 
@@ -631,16 +1144,17 @@ mod tests {
         let backend = Arc::new(MockBackend {
             calls: Mutex::new(Vec::new()),
         });
-        let server = ControlServer::start_with_backend(
-            parse_endpoint("127.0.0.1:0").unwrap(),
+        let unix_dir =
+            std::env::temp_dir().join(format!("cubestor-ctl-set-flags-{}", std::process::id()));
+        fs::create_dir_all(&unix_dir).unwrap();
+        let unix_sock = unix_dir.join("daemon.ctl");
+        let unix_server = ControlServer::start_with_backend(
+            ListenAddr::Unix(unix_sock.clone()),
             Some(Arc::clone(&backend) as Arc<dyn Backend>),
         )
         .unwrap();
-        let ListenAddr::Tcp(addr) = *server.bound() else {
-            panic!("bound address is not tcp");
-        };
-        let send = |cmd: &str| {
-            let mut stream = TcpStream::connect(addr).unwrap();
+        let send_unix = |cmd: &str| {
+            let mut stream = UnixStream::connect(&unix_sock).unwrap();
             stream.write_all(cmd.as_bytes()).unwrap();
             let mut body = String::new();
             stream.read_to_string(&mut body).unwrap();
@@ -648,19 +1162,45 @@ mod tests {
         };
 
         assert_eq!(
-            send("SET_LOCAL_FLAGS vol readonly reclaimable\n"),
+            send_unix("SET_LOCAL_FLAGS vol readonly reclaimable\n"),
             "ok\nupdated 1\nend\n"
         );
         assert_eq!(
-            send("SET_LOCAL_FLAGS missing readonly\n"),
+            send_unix("SET_LOCAL_FLAGS missing readonly\n"),
             format!(
                 "error errno={} missing: export is not attached\n",
                 libc::ENOENT
             )
         );
-        assert!(send("SET_LOCAL_FLAGS\n").starts_with("error "));
-        assert!(send("SET_LOCAL_FLAGS vol\n").starts_with("error "));
-        assert!(send("SET_LOCAL_FLAGS vol bogus\n").starts_with("error "));
+        assert!(send_unix("SET_LOCAL_FLAGS\n").starts_with("error "));
+        assert!(send_unix("SET_LOCAL_FLAGS vol\n").starts_with("error "));
+        assert!(send_unix("SET_LOCAL_FLAGS vol bogus\n").starts_with("error "));
+
+        // Loopback TCP control sockets are unauthenticated and must reject mutating commands.
+        let tcp_server = ControlServer::start_with_backend(
+            parse_endpoint("127.0.0.1:0").unwrap(),
+            Some(Arc::clone(&backend) as Arc<dyn Backend>),
+        )
+        .unwrap();
+        let ListenAddr::Tcp(addr) = *tcp_server.bound() else {
+            panic!("bound address is not tcp");
+        };
+        let send_tcp = |cmd: &str| {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream.write_all(cmd.as_bytes()).unwrap();
+            let mut body = String::new();
+            stream.read_to_string(&mut body).unwrap();
+            body
+        };
+        let tcp_reply = send_tcp("SET_LOCAL_FLAGS vol readonly reclaimable\n");
+        assert_eq!(
+            tcp_reply,
+            format!(
+                "error errno={} SET_LOCAL_FLAGS requires a Unix control socket\n",
+                libc::EACCES
+            )
+        );
+        assert!(send_tcp("STATS\n").starts_with("ok\n"));
 
         let calls = backend.calls.lock().unwrap();
         assert_eq!(
@@ -670,34 +1210,37 @@ mod tests {
                 CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE
             )]
         );
-        drop(server);
+        drop(tcp_server);
+        drop(unix_server);
+        let _ = fs::remove_dir_all(&unix_dir);
     }
 
     #[test]
     fn default_control_for_endpoint_derives_distinct_paths_for_all_frontends() {
+        let base = default_control_dir();
         assert_eq!(
             default_control_for_endpoint("127.0.0.1:10809")
                 .unwrap()
                 .to_string_lossy(),
-            "/run/cubestor/control/127.0.0.1-10809.ctl"
+            base.join("127.0.0.1-10809.ctl").to_string_lossy()
         );
         assert_eq!(
             default_control_for_endpoint("127.0.0.1:4420")
                 .unwrap()
                 .to_string_lossy(),
-            "/run/cubestor/control/127.0.0.1-4420.ctl"
+            base.join("127.0.0.1-4420.ctl").to_string_lossy()
         );
         assert_eq!(
             default_control_for_endpoint("127.0.0.1:10810")
                 .unwrap()
                 .to_string_lossy(),
-            "/run/cubestor/control/127.0.0.1-10810.ctl"
+            base.join("127.0.0.1-10810.ctl").to_string_lossy()
         );
         assert_eq!(
             default_control_for_endpoint("[::1]:4420")
                 .unwrap()
                 .to_string_lossy(),
-            "/run/cubestor/control/__1-4420.ctl"
+            base.join("__1-4420.ctl").to_string_lossy()
         );
         assert_eq!(
             default_control_for_endpoint("/run/cubestord.sock")
@@ -705,5 +1248,83 @@ mod tests {
                 .to_string_lossy(),
             "/run/cubestord.sock.ctl"
         );
+
+        // Verify root vs non-root runtime directory selection.
+        assert_eq!(
+            default_control_dir_for(
+                0,
+                Some(std::ffi::OsStr::new("/run/user/0")),
+                Path::new("/tmp")
+            ),
+            PathBuf::from(DEFAULT_CONTROL_DIR)
+        );
+        assert_eq!(
+            default_control_dir_for(
+                1000,
+                Some(std::ffi::OsStr::new("/run/user/1000")),
+                Path::new("/tmp")
+            ),
+            PathBuf::from("/run/user/1000/cubestor/control")
+        );
+        assert_eq!(
+            default_control_dir_for(1000, Some(std::ffi::OsStr::new("")), Path::new("/tmp")),
+            PathBuf::from("/tmp/cubestor-control-1000")
+        );
+        assert_eq!(
+            default_control_dir_for(1000, None, Path::new("/tmp")),
+            PathBuf::from("/tmp/cubestor-control-1000")
+        );
+        // Relative XDG_RUNTIME_DIR / TMPDIR must be ignored.
+        assert_eq!(
+            default_control_dir_for(
+                1000,
+                Some(std::ffi::OsStr::new("relative/run")),
+                Path::new("relative/tmp")
+            ),
+            PathBuf::from("/tmp/cubestor-control-1000")
+        );
+    }
+
+    #[test]
+    fn ensure_default_control_dir_validates_symlinks_ownership_and_mode() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root =
+            std::env::temp_dir().join(format!("cubestor-ctl-dir-guard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // Relative paths are rejected.
+        assert!(ensure_default_control_dir_for(Path::new("relative/ctl"), 1000).is_err());
+
+        // Symlinks pointing to a valid directory are rejected.
+        let target = root.join("real-target");
+        fs::create_dir_all(&target).unwrap();
+        let link = root.join("symlink-dir");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = ensure_default_control_dir_for(&link, 0).unwrap_err();
+        assert!(err.contains("refusing symlinks"), "{err}");
+
+        // Non-root check rejects mismatched owner uid.
+        let owned = root.join("owned-dir");
+        fs::create_dir_all(&owned).unwrap();
+        fs::set_permissions(&owned, fs::Permissions::from_mode(0o755)).unwrap();
+        let actual_uid = fs::symlink_metadata(&owned).unwrap().uid();
+        let other_uid = if actual_uid == 12345 { 12346 } else { 12345 };
+        let err = ensure_default_control_dir_for(&owned, other_uid).unwrap_err();
+        assert!(err.contains("owned by uid"), "{err}");
+
+        // Non-root check tightens loose permissions to 0700 when owned by euid.
+        if actual_uid != 0 {
+            ensure_default_control_dir_for(&owned, actual_uid).unwrap();
+            assert_eq!(fs::symlink_metadata(&owned).unwrap().mode() & 0o777, 0o700);
+        } else {
+            // When running tests as root, verify creating a new directory succeeds.
+            let created = root.join("root-created");
+            ensure_default_control_dir_for(&created, 0).unwrap();
+            assert!(fs::symlink_metadata(&created).unwrap().file_type().is_dir());
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

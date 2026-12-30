@@ -100,7 +100,7 @@ flush 一次。`seq`/`streams` 分别用单卷/四卷做 64 KiB 顺序写，每�
 
 `tail`/`tails` 分别向单卷/64 卷各写 512 KiB，低于默认阈值。显式 flush
 之前，用 Linux 6.5+ 的 `cachestat` 在 0、250、1000 ms 采样脏页和回写中
-的页数，观察停止写入后是否仍会提交小批次。经过 100 ms 即可提交回写提示，
+的页数，观察停止写入后是否仍会提交小批次。经过 `local-cache-writebehind-max-age-ms`（默认 1000 ms）即可提交回写提示，
 不保证此时回写完成，脏页归零也不等于已经持久化。过载时队列可能丢弃提示，
 内核仍会回写。
 
@@ -224,4 +224,20 @@ cubestor-verify <regression|special|perf|soak|all|cleanup> [选项]
 
 ```bash
 ./target/release/cubestor-verify all --size-mib 64 --runtime 2 --duration 15s
+```
+
+## JuiceFS / 守护进程 SIGKILL 混沌测试脚本（`tests/scripts/`）
+
+独立的 root 专项混沌脚本（依赖 `/dev/fuse`、`juicefs` 以及内核 `ublk` 或 `nvme-tcp`），持续对 JuiceFS（`worker`、`supervisor` 或双杀）与 `cubestord` 注入 `SIGKILL`（包含 JuiceFS 未恢复时重启 `cubestord` 的组合故障），验证零 `EIO`/`SIGBUS`、共享层断链期间本地卷隔离以及 100% 逐字节数据一致性：
+
+- `tests/scripts/juicefs_direct_chaos.py`：并发 `O_DIRECT` 读写混沌 + 全盘 `O_DIRECT` 逐块校验。
+- `tests/scripts/juicefs_buffered_chaos.py`：挂载 `ext4 -o errors=remount-ro` 的 Buffered I/O 与文件 `mmap`/`msync` 混沌 + SHA256 + `e2fsck -fn` 校验。
+- `tests/scripts/juicefs_mmap_chaos.py`：多进程直接对前端裸块设备执行 `mmap`（`MAP_SHARED` 冷读 major page fault、`MAP_PRIVATE` COW、`MAP_SHARED` 多页读写 + `msync`、非对齐页内/跨页 RMW）+ 全盘 `O_DIRECT` 校验。
+
+3 个脚本均会自动从 `Cubestor/target/{release,debug}` 定位 `cubestord`/`cubestorcli`，并从 `PATH` 定位 `juicefs`（支持通过 `--cubestord-bin`、`--cubestorcli-bin`、`--juicefs-bin` 或对应环境变量覆盖）。
+
+```bash
+python3 tests/scripts/juicefs_direct_chaos.py --frontend ublk --shared-cache all --drop-caches
+python3 tests/scripts/juicefs_buffered_chaos.py --frontend nvme --shared-cache all
+python3 tests/scripts/juicefs_mmap_chaos.py --frontend ublk --shared-cache off --rounds 8
 ```

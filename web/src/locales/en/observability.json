@@ -5,8 +5,6 @@
     "title": "Sandbox Health",
     "desc": "Current state distribution of sandboxes in the cluster",
     "total": "Total",
-    "running": "Running",
-    "paused": "Paused",
     "distribution": "Distribution",
     "recent": "Recently Created",
     "empty": "No sandboxes",

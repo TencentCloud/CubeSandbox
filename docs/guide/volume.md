@@ -89,7 +89,7 @@ CubeSandbox ships four ready-to-use Volume plugins in `examples/volume/`, coveri
 |---|---|---|---|---|---|
 | **[S3 (`s3`)](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/s3/README.md)** | MinIO, AWS S3, Tencent Cloud COS, Cloudflare R2, or any S3-compatible store | `binary` (static Go binary with built-in S3 client + `s3fs`) | `amd64` / `arm64` | **Default built-in plugin**; supports dynamic per-volume buckets & `cred_ref` via `private_data`; no S3 CLI needed on CubeMaster | General-purpose persistence, datasets/models, task artifacts, multi-tenant dynamic buckets |
 | **[JuiceFS (`juicefs`)](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/juicefs/README.md)** | Object storage (S3/COS/OSS/GCS) + metadata engine (PostgreSQL / Redis / MySQL / TiKV) | `binary` (Shell + `juicefs` FUSE, `--subdir` per volume) | `amd64` / `arm64` | **Bundled in one-click & Helm**; full POSIX semantics; much faster small-file I/O, directory listings, `git`, and `SQLite` than `s3fs`; instant multi-sandbox visibility | Active code workspaces, `git` repos, builds, SQLite, frequent small-file writes |
-| **[NFS (`nfs`)](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/nfs/README.md)** | NFSv3 server / enterprise NAS / cloud file storage | `binary` (static Go binary + `mount.nfs`) | `amd64` / `arm64` | Mounts pre-provisioned `<export>/<id>/data` on demand; retains directory data on unregister; interoperates with external apps | Existing NFS / NAS shares, multi-node shared POSIX directories |
+| **[NFS (`nfs`)](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/nfs/README.md)** | NFSv3 or NFSv4.0/4.1/4.2 server / enterprise NAS / cloud file storage | `binary` (static Go binary + `mount.nfs`) | `amd64` / `arm64` | Mounts pre-provisioned `<export>/<id>/data` on demand; version pinned per node via `CUBE_NFS_VERSION`; retains directory data on unregister; interoperates with external apps | Existing NFS / NAS shares, multi-node shared POSIX directories |
 | **[Tencent Cloud COS (`cos` / `cos-rpc`)](https://github.com/TencentCloud/CubeSandbox/blob/master/examples/volume/cos/README.md)** | Tencent Cloud Object Storage (COS) | `binary` (Shell + `coscmd` + `cosfs`) and `rpc` (Go gRPC + `cosfs`) | `amd64` (`cosfs` limitation; on `arm64`, use the `s3` plugin pointed at COS) | Dedicated Tencent Cloud COS plugin providing both `binary` and `rpc` reference implementations | Native COS integration or reference template for custom RPC plugins |
 
 ### Choosing a Plugin
@@ -240,6 +240,33 @@ Configuration rules:
 #### Step 3: Restart services
 
 Restart CubeMaster and every updated Cubelet node for the new registration to take effect.
+
+#### Kubernetes Helm Registration
+
+On Kubernetes (Helm), register third-party drivers through `volumePlugins.extra` in your Helm values instead of editing `conf.yaml` and `config.toml` manually. Extra drivers are appended after the packaged ones (`s3` remains the default), and each role selects its transport independently via `socketPath` (gRPC) or `binaryPath` (executable):
+
+```yaml
+volumePlugins:
+  extra:
+    # Mixed mode: RPC controller Service + node binary (same pattern as built-in juicefs)
+    - name: myfs
+      master:
+        socketPath: myfs-controller.myfs.svc:9200
+      node:
+        binaryPath: /data/cube-shared/plugins/myfs-node
+
+    # Dual RPC: controller TCP Service + node Unix socket
+    - name: cos-custom
+      master:
+        socketPath: cos-custom-controller.storage.svc:9200
+      node:
+        socketPath: /data/cube-shared/run/cos-custom/node.sock
+```
+
+- `name` must be unique and match `[A-Za-z0-9_-]+`; `s3`, `cos`, and `juicefs` are reserved.
+- In split releases, `master` is required only when `controlPlane.master` is enabled, and `node` is required only when `cubeNode` is enabled.
+- Updating `volumePlugins.extra` rolls CubeMaster and compute-node Pods automatically; setting `extra: []` removes all extra registrations on the next rollout (detach and delete existing volumes before removing their driver).
+- Deploy plugin workloads and credentials separately: master RPC plugins should point to a reachable TCP Service (a master binary requires a custom `images.master`); place node sockets and binaries on a host path visible to Cubelet (for example under `/data/cube-shared`), and ensure `Attach` returns a `host_path` inside `volume_plugin_base_dir` (default `/data/cube-shared/volume`).
 
 ### 3.4 Volume Performance Tuning
 

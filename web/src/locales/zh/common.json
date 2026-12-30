@@ -8,5 +8,13 @@
   "comingSoon": "即将上线",
   "comingSoonDesc": "此功能正在路线图规划中，请关注后续版本。",
   "preview": "预览",
-  "refreshed": "已刷新"
+  "refreshed": "已刷新",
+  "sandboxStates": {
+    "all": "全部",
+    "running": "运行中",
+    "paused": "已暂停",
+    "pausing": "暂停中",
+    "unknown": "未知",
+    "other": "其他"
+  }
 }

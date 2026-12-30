@@ -91,14 +91,12 @@ spec:
             {{- if $tcAddr }}
             - name: CUBE_TEMPLATE_CENTER_ADDR
               value: {{ $tcAddr | quote }}
+            {{- end }}
+            {{- if or $tcAddr (.Values.controlPlane.templateCallback).existingSecret }}
             # Shared secret gating TC's build-status callbacks
             # (/internal/template/jobs/:job_id/status); without it the handler
             # only warns and accepts anything.
-            - name: CUBE_TEMPLATE_CALLBACK_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "cube.secretName" . }}
-                  key: cube-template-callback-token
+            {{- include "cube.templateCallbackEnv" . | nindent 12 }}
             {{- end }}
             # Deployment-wide env (CUBE_S3_* among them). CubeMaster re-signs
             # S3 artifact download URLs at the point of use

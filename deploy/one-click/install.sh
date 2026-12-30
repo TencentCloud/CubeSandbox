@@ -622,6 +622,10 @@ if [[ "${INSTALL_MODE}" == "upgrade" ]]; then
   if [[ -z "${MERGE_OLD_BASELINE}" ]]; then
     log "note: no env.example baseline from the previous install; used two-way merge. Future upgrades will use a full three-way merge."
   fi
+  if grep -Fq '  ^ CUBE_CUBESTOR_THREADS:' "${ENV_DIFF_FILE}"; then
+    unset CUBE_CUBESTOR_THREADS
+    log "NOTE: CUBE_CUBESTOR_THREADS=16 was commented out on upgrade; cubestord now auto-derives worker threads from online CPUs (4x, clamped to 16..=256). Uncomment it in ${INSTALL_PREFIX}/.one-click.env to set a custom value."
+  fi
 
   # Override bundle/default values with the merged (old-priority) env so the
   # rest of the installer keeps the user's existing configuration.
@@ -660,9 +664,6 @@ check_cubes3lvol_removal_gate
 for idle_key in "${!CUBE_IDLE_@}" CUBE_PROXY_ADMIN_TOKEN; do
   [[ ! ${!idle_key+x} ]] || die "put ${idle_key} in the appropriate /etc/cubesandbox/lifecycle role file, not the shared installer environment"
 done
-if [[ "${DEPLOY_ROLE}" == control && -z "${CUBE_SANDBOX_CUBE_PROXY_IMAGE:-}" ]]; then
-  die "set CUBE_SANDBOX_CUBE_PROXY_IMAGE to a matching Master-wake capable Proxy image (see README)"
-fi
 
 # Check the effective values before stopping services or replacing files.
 validate_s3_addressing_styles
@@ -1468,6 +1469,35 @@ See: https://cubesandbox.com/guide/pvm-deploy.html"
   esac
 }
 
+check_selinux_preflight() {
+  local skip="${ONE_CLICK_SKIP_SELINUX_CHECK:-0}"
+  validate_bool_01 "${skip}" "ONE_CLICK_SKIP_SELINUX_CHECK"
+  if [[ "${skip}" == "1" ]]; then
+    log "ONE_CLICK_SKIP_SELINUX_CHECK=1 — skipping host SELinux preflight check."
+    return 0
+  fi
+
+  local selinux_path="${ONE_CLICK_SELINUX_ENFORCE_PATH:-/sys/fs/selinux/enforce}"
+  local enforcing=0 enforce=""
+
+  if [[ -r "${selinux_path}" ]]; then
+    read -r enforce < "${selinux_path}" 2>/dev/null || true
+    [[ "${enforce}" == "1" ]] && enforcing=1
+  elif [[ -z "${ONE_CLICK_SELINUX_ENFORCE_PATH:-}" ]] && command -v getenforce >/dev/null 2>&1; then
+    [[ "$(getenforce 2>/dev/null || true)" == "Enforcing" ]] && enforcing=1
+  fi
+
+  if [[ "${enforcing}" == "1" ]]; then
+    warn "SELinux is in enforcing mode and may block CubeSandbox container bind-mounts or services.
+Disabling or relaxing host-wide SELinux reduces system protection; if you have configured compatible SELinux policies, you can keep SELinux enforcing and skip this check."
+    die "Host SELinux preflight check failed (SELinux is enforcing).
+  Switch SELinux to permissive mode before deploying:
+    sudo setenforce 0
+    sudo sed -i 's/^SELINUX=enforcing/SELINUX=permissive/' /etc/selinux/config
+  Or set ONE_CLICK_SKIP_SELINUX_CHECK=1 (in .env or the environment) to skip this check."
+  fi
+}
+
 check_cubelet_fs_preflight() {
   local cubelet_dir="/data/cubelet"
 
@@ -2147,6 +2177,7 @@ mask_external_dep_services() {
 # to ensure we fail fast before installing or modifying any local system packages.
 check_hardware_preflight
 check_pvm_consistency_preflight
+check_selinux_preflight
 check_cubelet_fs_preflight
 check_cgroup_cpu_preflight
 check_bpf_fs_preflight
@@ -2350,11 +2381,18 @@ case "${CUBE_CUBESTOR_FRONTEND}" in
   nbd|nvme|ublk) ;;
   *) die "CUBE_CUBESTOR_FRONTEND must be nvme, nbd, or ublk (got: '${CUBE_CUBESTOR_FRONTEND}')" ;;
 esac
-CUBE_CUBESTOR_NVME_IO_QUEUES="${CUBE_CUBESTOR_NVME_IO_QUEUES:-4}"
+CUBE_CUBESTOR_IO_QUEUES="${CUBE_CUBESTOR_IO_QUEUES:-${CUBE_CUBESTOR_NVME_IO_QUEUES:-4}}"
+[[ "${CUBE_CUBESTOR_IO_QUEUES}" =~ ^[1-9][0-9]*$ ]] \
+  && (( CUBE_CUBESTOR_IO_QUEUES <= 128 )) \
+  || die "CUBE_CUBESTOR_IO_QUEUES must be an integer in 1..=128 (got: '${CUBE_CUBESTOR_IO_QUEUES}')"
 CUBE_CUBESTOR_NVME_PORT="${CUBE_CUBESTOR_NVME_PORT:-4420}"
 CUBE_CUBESTOR_NBD_PORT="${CUBE_CUBESTOR_NBD_PORT:-10809}"
 CUBE_CUBESTOR_UBLK_PORT="${CUBE_CUBESTOR_UBLK_PORT:-10810}"
-CUBE_CUBESTOR_THREADS="${CUBE_CUBESTOR_THREADS:-16}"
+CUBE_CUBESTOR_THREADS="${CUBE_CUBESTOR_THREADS:-}"
+if [[ -n "${CUBE_CUBESTOR_THREADS}" ]]; then
+  [[ "${CUBE_CUBESTOR_THREADS}" =~ ^[1-9][0-9]*$ ]] \
+    || die "CUBE_CUBESTOR_THREADS must be a positive integer (got: '${CUBE_CUBESTOR_THREADS}')"
+fi
 CUBE_CUBESTOR_LOG_LEVEL="${CUBE_CUBESTOR_LOG_LEVEL:-info}"
 CUBE_CUBESTOR_CONTROL_SOCKET="${CUBE_CUBESTOR_CONTROL_SOCKET:-/run/cubestor/cubestord.ctl}"
 CUBE_CUBESTOR_CUBESTORCLI_PATH="${CUBE_CUBESTOR_CUBESTORCLI_PATH:-/usr/local/bin/cubestorcli}"
@@ -2363,8 +2401,8 @@ CUBE_CUBESTOR_CUBESTORCLI_PATH="${CUBE_CUBESTOR_CUBESTORCLI_PATH:-/usr/local/bin
 #   1. explicit custom CUBE_CUBESTOR_CUBESTORD_IMAGE
 #   2. MIRROR=cn -> cube-sandbox-cn.tencentcloudcr.com
 #   3. default   -> cube-sandbox-int.tencentcloudcr.com
-CUBE_CUBESTOR_CUBESTORD_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:v0.9.0"
-CUBE_CUBESTOR_CUBESTORD_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cubestord:v0.9.0"
+CUBE_CUBESTOR_CUBESTORD_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:v0.9.1"
+CUBE_CUBESTOR_CUBESTORD_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cubestord:v0.9.1"
 if [[ -z "${CUBE_CUBESTOR_CUBESTORD_IMAGE:-}" ]]; then
   if [[ "${MIRROR:-}" == "cn" ]]; then
     CUBE_CUBESTOR_CUBESTORD_IMAGE="${CUBE_CUBESTOR_CUBESTORD_IMAGE_CN_DEFAULT}"
@@ -2403,6 +2441,16 @@ CUBE_CUBESTOR_RECLAIM_INTERVAL="${CUBE_CUBESTOR_RECLAIM_INTERVAL:-60}"
 # shared image and needs minutes. Empty leaves Cubelet's own defaults.
 CUBE_CUBESTOR_COMMAND_TIMEOUT_MS="${CUBE_CUBESTOR_COMMAND_TIMEOUT_MS:-30000}"
 CUBE_CUBESTOR_SYNC_TIMEOUT_MS="${CUBE_CUBESTOR_SYNC_TIMEOUT_MS:-300000}"
+CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL="${CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL:-60}"
+[[ "${CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL}" =~ ^[0-9]+$ ]] \
+  || die "CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL must be a non-negative integer (got: '${CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL}')"
+_cubestor_mem_ttl_norm="${CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL#"${CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL%%[!0]*}"}"
+_cubestor_mem_ttl_norm="${_cubestor_mem_ttl_norm:-0}"
+if (( ${#_cubestor_mem_ttl_norm} > 10 || 10#${_cubestor_mem_ttl_norm} > 4294967295 )); then
+  die "CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL must be <= 4294967295 (got: '${CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL}')"
+fi
+CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL="${_cubestor_mem_ttl_norm}"
+unset _cubestor_mem_ttl_norm
 CUBE_CUBESTOR_CONFIG_PATH="${CUBE_CUBESTOR_CONFIG_PATH:-${INSTALL_PREFIX}/Cubelet/config/cubestor.conf}"
 CUBE_CUBESTOR_BLOCK_SIZE="${CUBE_CUBESTOR_BLOCK_SIZE:-1M}"
 CUBE_CUBESTOR_COMPRESS="${CUBE_CUBESTOR_COMPRESS:-lz4}"
@@ -2472,8 +2520,8 @@ fi
 assert_safe_install_prefix "${INSTALL_PREFIX}"
 
 # Validate staged Cubelet config and, on upgrade, preserve node-local network
-# settings before stopping services.
-configure_cubelet_network "${INSTALL_MODE}" "${INSTALL_PREFIX}" "${PKG_ROOT}"
+# and host settings before stopping services.
+stage_cubelet_config "${INSTALL_MODE}" "${INSTALL_PREFIX}" "${PKG_ROOT}"
 
 stop_existing_systemd_deployment
 stop_existing_legacy_deployment "${installed_role}"
@@ -2676,7 +2724,11 @@ if [[ -n "${CUBE_SANDBOX_NODE_ID:-}" ]]; then
   upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_NODE_ID" "${CUBE_SANDBOX_NODE_ID}"
 fi
 if [[ "${DEPLOY_ROLE}" == control ]]; then
-  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_CUBE_PROXY_IMAGE" "${CUBE_SANDBOX_CUBE_PROXY_IMAGE}"
+  if [[ -n "${CUBE_SANDBOX_CUBE_PROXY_IMAGE:-}" ]]; then
+    upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_CUBE_PROXY_IMAGE" "${CUBE_SANDBOX_CUBE_PROXY_IMAGE}"
+  else
+    remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_CUBE_PROXY_IMAGE"
+  fi
 fi
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_PVM_ENABLE" "${CUBE_PVM_ENABLE}"
 # An explicitly empty sampler is reported as unsupported by some OTel SDKs.
@@ -2829,15 +2881,21 @@ upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_RECLAIM_HIGH" "${CUBE_CUBESTO
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_RECLAIM_INTERVAL" "${CUBE_CUBESTOR_RECLAIM_INTERVAL}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_COMMAND_TIMEOUT_MS" "${CUBE_CUBESTOR_COMMAND_TIMEOUT_MS}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_SYNC_TIMEOUT_MS" "${CUBE_CUBESTOR_SYNC_TIMEOUT_MS}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL" "${CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_CACHE_DIR" "${CUBE_CUBESTOR_CACHE_DIR}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_CACHE_SIZE_MB" "${CUBE_CUBESTOR_CACHE_SIZE_MB}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_MOUNT_OPTS" "${CUBE_CUBESTOR_MOUNT_OPTS}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_FRONTEND" "${CUBE_CUBESTOR_FRONTEND}"
-upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_NVME_IO_QUEUES" "${CUBE_CUBESTOR_NVME_IO_QUEUES}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_IO_QUEUES" "${CUBE_CUBESTOR_IO_QUEUES}"
+remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_NVME_IO_QUEUES"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_NVME_PORT" "${CUBE_CUBESTOR_NVME_PORT}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_NBD_PORT" "${CUBE_CUBESTOR_NBD_PORT}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_UBLK_PORT" "${CUBE_CUBESTOR_UBLK_PORT}"
-upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_THREADS" "${CUBE_CUBESTOR_THREADS}"
+if [[ -n "${CUBE_CUBESTOR_THREADS}" ]]; then
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_THREADS" "${CUBE_CUBESTOR_THREADS}"
+else
+  remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_THREADS"
+fi
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_LOG_LEVEL" "${CUBE_CUBESTOR_LOG_LEVEL}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_CONTROL_SOCKET" "${CUBE_CUBESTOR_CONTROL_SOCKET}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_CUBESTORCLI_PATH" "${CUBE_CUBESTOR_CUBESTORCLI_PATH}"

@@ -13,18 +13,18 @@ import (
 	CubeLog "github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 )
 
-type globalEgressConfigWatcher struct {
+type nodeNetworkConfigWatcher struct {
 	notifyCh chan<- struct{}
 }
 
-func (w globalEgressConfigWatcher) OnEvent(_ *cubeletconfig.Config) {
+func (w nodeNetworkConfigWatcher) OnEvent(_ *cubeletconfig.Config) {
 	select {
 	case w.notifyCh <- struct{}{}:
 	default:
 	}
 }
 
-func (s *NetworkController) watchGlobalEgressPolicy(ctx context.Context, interval time.Duration, notifyCh <-chan struct{}) {
+func (s *NetworkController) watchNodeNetworkConfig(ctx context.Context, interval time.Duration, notifyCh <-chan struct{}) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -35,6 +35,7 @@ func (s *NetworkController) watchGlobalEgressPolicy(ctx context.Context, interva
 		case <-ticker.C:
 		}
 		_ = s.syncGlobalEgressPolicy(cubeletconfig.GetGlobalEgressPolicy())
+		_ = s.syncDNSLearnServerIPCheck(cubeletconfig.GetDNSLearnServerIPCheckEnabled())
 	}
 }
 

@@ -345,6 +345,30 @@ func TestCreateSandboxPreservesCallerSuppliedFilesystemQosAnnotation(t *testing.
 // A Never policy combined with a caller-supplied liveness probe must come back
 // as MasterParamsError (130400), which CubeAPI maps to HTTP 400. The probe
 // could never restart the sandbox, so it would only kill it.
+// Internal snapshot-build requests must not be forgeable through the public
+// create handler; stripping the annotation keeps restart policy finalization active.
+func TestConstructCreateReqStripsAppSnapshotCreate(t *testing.T) {
+	req := httptest.NewRequest("POST", "/cube/sandbox", strings.NewReader(`{
+		"requestID":"req-appsnapshot-create",
+		"annotations":{
+			"`+constants.CubeAnnotationsAppSnapshotCreate+`":"true",
+			"`+constants.CubeAnnotationAppSnapshotTemplateID+`":"tpl-1",
+			"`+constants.CubeAnnotationAppSnapshotTemplateVersion+`":"v2"
+		}
+	}`))
+	got, err := constructCreateReq(req)
+	if err != nil {
+		t.Fatalf("constructCreateReq: %v", err)
+	}
+	if _, ok := got.Annotations[constants.CubeAnnotationsAppSnapshotCreate]; ok {
+		t.Fatalf("annotation %q was not stripped", constants.CubeAnnotationsAppSnapshotCreate)
+	}
+	if err := sandbox.FinalizeRestartFields(got, sandbox.CaptureRestartIntent(got)); err != nil {
+		t.Fatalf("FinalizeRestartFields: %v", err)
+	}
+	assert.Equal(t, "OnFailure", got.RestartPolicy)
+}
+
 func TestCreateSandboxRejectsNeverWithLivenessProbe(t *testing.T) {
 	origDealFn := createSandboxDealCubeboxCreateReqWithTemplateFn
 	origCreateFn := createSandboxRunFn
@@ -356,7 +380,7 @@ func TestCreateSandboxRejectsNeverWithLivenessProbe(t *testing.T) {
 	// Exercise the HTTP status mapping without depending on a configured
 	// template store; the merge+validate sequence has its own unit tests.
 	createSandboxDealCubeboxCreateReqWithTemplateFn = func(_ context.Context, req *types.CreateCubeSandboxReq) error {
-		return sandbox.ValidateRestartLiveness(req)
+		return sandbox.FinalizeRestartFields(req, sandbox.CaptureRestartIntent(req))
 	}
 	createSandboxRunFn = func(context.Context, *types.CreateCubeSandboxReq) *types.CreateCubeSandboxRes {
 		t.Fatalf("sandbox.CreateSandbox should not be called for an invalid restart probe")
@@ -381,6 +405,44 @@ func TestCreateSandboxRejectsNeverWithLivenessProbe(t *testing.T) {
 	}
 	assert.Equal(t, int(errorcode.ErrorCode_MasterParamsError), got.Ret.RetCode)
 	assert.Contains(t, got.Ret.RetMsg, "liveness_probe requires restart policy")
+	assert.Equal(t, int64(errorcode.ErrorCode_MasterParamsError), rt.RetCode)
+}
+
+// An unknown restart policy must fail at the create entry as MasterParamsError
+// (HTTP 400), before entering scheduler/create work.
+func TestCreateSandboxRejectsInvalidRestartPolicy(t *testing.T) {
+	origDealFn := createSandboxDealCubeboxCreateReqWithTemplateFn
+	origCreateFn := createSandboxRunFn
+	t.Cleanup(func() {
+		createSandboxDealCubeboxCreateReqWithTemplateFn = origDealFn
+		createSandboxRunFn = origCreateFn
+	})
+
+	createSandboxDealCubeboxCreateReqWithTemplateFn = func(_ context.Context, req *types.CreateCubeSandboxReq) error {
+		return sandbox.FinalizeRestartFields(req, sandbox.CaptureRestartIntent(req))
+	}
+	createSandboxRunFn = func(context.Context, *types.CreateCubeSandboxReq) *types.CreateCubeSandboxRes {
+		t.Fatal("sandbox.CreateSandbox should not be called for an invalid restart policy")
+		return nil
+	}
+
+	req := httptest.NewRequest("POST", "/cube/sandbox", strings.NewReader(`{
+		"requestID":"req-bad-restart-policy",
+		"restart_policy":"Sometimes",
+		"annotations":{
+			"`+constants.CubeAnnotationAppSnapshotTemplateID+`":"tpl-1",
+			"`+constants.CubeAnnotationAppSnapshotTemplateVersion+`":"v2"
+		}
+	}`))
+	rt := &CubeLog.RequestTrace{}
+	resp := createSandbox(req, rt)
+
+	got, ok := resp.(*types.Res)
+	if !ok {
+		t.Fatalf("unexpected response type %T", resp)
+	}
+	assert.Equal(t, int(errorcode.ErrorCode_MasterParamsError), got.Ret.RetCode)
+	assert.Contains(t, got.Ret.RetMsg, "invalid restart policy")
 	assert.Equal(t, int64(errorcode.ErrorCode_MasterParamsError), rt.RetCode)
 }
 

@@ -290,7 +290,10 @@ end
 local function wake_or_not_found(ins_id, container_port, after_wake)
     if not after_wake and #ins_id == 32 and ins_id:match("^%x+$") then
         local body = '{"sandbox_id":"' .. ins_id .. '"}'
+        -- Only propagate our own sampled span, never arbitrary client headers.
+        local span = ngx.ctx.cube_trace
         local res = ngx.location.capture("/_master_wake", {
+            ctx = span and { wake_traceparent = string.format("00-%s-%s-01", span.trace_id, span.span_id) } or nil,
             method = ngx.HTTP_POST,
             body = body,
         })

@@ -184,7 +184,7 @@ cubeopscli node label delete node-1 team
    cubeopscli node list
    ```
 
-7. 将需要的模板分发到新节点。根据模板状态和部署方式，可对目标节点执行 template redo，或者重新构建模板。
+7. 确认新节点上的模板可用性。未指定 `--node` 的 `READY` 镜像模板会自动 backfill（同构 `cubestor` 节点直接可用）；若希望 `xfs`/`jfs` 节点立即就绪，或将新节点加入 `--node` 限定模板，可执行 `tpl redo --node <new-node>`。详见[扩容后的 template redo](./cubemaster-scheduler-config.md#扩容后的-template-redo)。
 
 完整的环境变量、安装行为、调度配置和故障排查请参阅[多机集群部署](./multi-node-deploy.md)。
 

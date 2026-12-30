@@ -95,6 +95,10 @@ class Result:
         self.extra = extra
 
     def __getitem__(self, item: str) -> Any:
+        if self.extra and item in self.extra:
+            # Prefer non-null result fields, not methods named by an extra format.
+            value = self.json_data if item == "json_data" else vars(self).get(item)
+            return self.extra[item] if value is None else value
         return getattr(self, item)
 
     @property

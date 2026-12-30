@@ -1116,6 +1116,106 @@ func TestDeleteSnapshotWithZeroRefsStartsPhysicalDelete(t *testing.T) {
 	}
 }
 
+func TestDeleteSnapshotZeroRefBroadcastsAtDeleting(t *testing.T) {
+	oldDB := store.db
+	store.db = &gorm.DB{}
+	defer func() { store.db = oldDB }()
+
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(getTemplateImageJobByRequestID, func(ctx context.Context, requestID string) (*models.TemplateImageJob, error) {
+		return nil, gorm.ErrRecordNotFound
+	})
+	patches.ApplyFunc(getSnapshotRecord, func(ctx context.Context, snapshotID string) (*models.SnapshotRecord, error) {
+		return &models.SnapshotRecord{SnapshotID: snapshotID, Status: StatusReady, OriginNodeID: "node-a"}, nil
+	})
+	patches.ApplyFunc(getActiveSnapshotJobByResourceID, func(ctx context.Context, resourceID string) (*models.TemplateImageJob, error) {
+		return nil, gorm.ErrRecordNotFound
+	})
+	patches.ApplyFunc(discoverTemplateCleanupTargets, func(ctx context.Context, templateID, instanceType string) (*templateCleanupTargets, error) {
+		return &templateCleanupTargets{InstanceType: "cubebox"}, nil
+	})
+	origCount := countActiveSnapshotRuntimeRefsFn
+	t.Cleanup(func() { countActiveSnapshotRuntimeRefsFn = origCount })
+	countActiveSnapshotRuntimeRefsFn = func(ctx context.Context, snapshotID string) (int64, error) {
+		return 0, nil
+	}
+	patches.ApplyFunc(insertSnapshotDeleteJob, func(ctx context.Context, requestID, snapshotID, originNodeID, instanceType string) (string, error) {
+		return "job-idle", nil
+	})
+	patches.ApplyFunc(GetTemplateImageJobInfo, func(ctx context.Context, jobID string) (*sandboxtypes.TemplateImageJobInfo, error) {
+		return &sandboxtypes.TemplateImageJobInfo{JobID: jobID}, nil
+	})
+	sentinel := errors.New("sentinel: physical delete reached")
+	patches.ApplyFunc(executeSnapshotDeleteJob, func(ctx context.Context, info *sandboxtypes.TemplateImageJobInfo, snapshotID string) (*sandboxtypes.TemplateImageJobInfo, error) {
+		return nil, sentinel
+	})
+	origPublish := publishTemplateCacheInvalidated
+	t.Cleanup(func() { publishTemplateCacheInvalidated = origPublish })
+	var published []string
+	publishTemplateCacheInvalidated = func(_ context.Context, templateID string) {
+		published = append(published, templateID)
+	}
+
+	_, err := DeleteSnapshot(context.Background(), "req-delete", "snap-idle", "cubebox")
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("DeleteSnapshot error = %v, want sentinel", err)
+	}
+	if len(published) != 1 || published[0] != "snap-idle" {
+		t.Fatalf("published = %v, want [snap-idle]", published)
+	}
+}
+
+func TestDeleteSnapshotReusedRequestStillBroadcasts(t *testing.T) {
+	oldDB := store.db
+	store.db = &gorm.DB{}
+	defer func() { store.db = oldDB }()
+
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	patches.ApplyFunc(ensureSnapshotRemoteSettled, func(*models.SnapshotRecord, string) error {
+		return nil
+	})
+	patches.ApplyFunc(waitForCubestorSnapshotRemoteSettled, func(context.Context, string) error {
+		return nil
+	})
+	patches.ApplyFunc(getTemplateImageJobByRequestID, func(ctx context.Context, requestID string) (*models.TemplateImageJob, error) {
+		return &models.TemplateImageJob{
+			JobID:       "job-existing",
+			Operation:   JobOperationSnapshotDelete,
+			RequestJSON: `{"request_id":"req-reuse","snapshot_id":"snap-reuse"}`,
+		}, nil
+	})
+	patches.ApplyFunc(GetTemplateImageJobInfo, func(ctx context.Context, jobID string) (*sandboxtypes.TemplateImageJobInfo, error) {
+		return &sandboxtypes.TemplateImageJobInfo{JobID: jobID}, nil
+	})
+	patches.ApplyFunc(resumeSnapshotDeleteJob, func(context.Context, *sandboxtypes.TemplateImageJobInfo, snapshotDeleteJobRequest) (*sandboxtypes.TemplateImageJobInfo, error) {
+		return &sandboxtypes.TemplateImageJobInfo{JobID: "job-existing"}, nil
+	})
+	var locallyInvalidated []string
+	patches.ApplyFunc(invalidateTemplateCaches, func(templateID string) {
+		locallyInvalidated = append(locallyInvalidated, templateID)
+	})
+
+	origPublish := publishTemplateCacheInvalidated
+	t.Cleanup(func() { publishTemplateCacheInvalidated = origPublish })
+	var published []string
+	publishTemplateCacheInvalidated = func(_ context.Context, templateID string) {
+		published = append(published, templateID)
+	}
+
+	_, err := DeleteSnapshot(context.Background(), "req-reuse", "snap-reuse", "cubebox")
+	if err != nil {
+		t.Fatalf("DeleteSnapshot returned error: %v", err)
+	}
+	if len(locallyInvalidated) != 1 || locallyInvalidated[0] != "snap-reuse" {
+		t.Fatalf("local invalidation = %v, want [snap-reuse]", locallyInvalidated)
+	}
+	if len(published) != 1 || published[0] != "snap-reuse" {
+		t.Fatalf("reused delete request must still broadcast, got %v", published)
+	}
+}
+
 func TestGlobalSnapshotDeleteAbortsWhenCrossNodeRuntimeRefReappears(t *testing.T) {
 	oldDB := store.db
 	store.db = &gorm.DB{}
@@ -1174,6 +1274,12 @@ func TestRunSnapshotDeleteJobCleansTemplateJobs(t *testing.T) {
 		return nil, nil
 	})
 	patches.ApplyFunc(invalidateTemplateCaches, func(templateID string) {})
+	origPublish := publishTemplateCacheInvalidated
+	t.Cleanup(func() { publishTemplateCacheInvalidated = origPublish })
+	var published []string
+	publishTemplateCacheInvalidated = func(_ context.Context, templateID string) {
+		published = append(published, templateID)
+	}
 	origCount := countActiveSnapshotRuntimeRefsFn
 	t.Cleanup(func() { countActiveSnapshotRuntimeRefsFn = origCount })
 	countActiveSnapshotRuntimeRefsFn = func(ctx context.Context, snapshotID string) (int64, error) {
@@ -1217,6 +1323,9 @@ func TestRunSnapshotDeleteJobCleansTemplateJobs(t *testing.T) {
 	if !jobsCleaned {
 		t.Fatal("expected runTemplateJobCleanup to be called")
 	}
+	if len(published) != 1 || published[0] != "snap-del" {
+		t.Fatalf("published = %v, want [snap-del]", published)
+	}
 }
 
 func TestRunSnapshotDeleteJobAbortsWhenRefsReappeared(t *testing.T) {
@@ -1259,6 +1368,12 @@ func TestRunSnapshotDeleteJobAbortsWhenRefsReappeared(t *testing.T) {
 		t.Fatal("must not physically clean up when a runtime ref reappeared")
 		return nil
 	}
+	origPublish := publishTemplateCacheInvalidated
+	t.Cleanup(func() { publishTemplateCacheInvalidated = origPublish })
+	var published []string
+	publishTemplateCacheInvalidated = func(_ context.Context, templateID string) {
+		published = append(published, templateID)
+	}
 
 	err := runSnapshotDeleteJob(context.Background(), "job-del", "snap-late-ref")
 	if err == nil {
@@ -1266,6 +1381,9 @@ func TestRunSnapshotDeleteJobAbortsWhenRefsReappeared(t *testing.T) {
 	}
 	if status != StatusDeleted {
 		t.Fatalf("status = %q, want %q", status, StatusDeleted)
+	}
+	if len(published) != 0 {
+		t.Fatalf("published = %v, want none before physical cleanup", published)
 	}
 }
 

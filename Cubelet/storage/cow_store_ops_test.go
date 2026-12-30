@@ -7,6 +7,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -261,11 +262,11 @@ func TestCommitRootfsForVsCommitPauseRootfsForCubestorFollow(t *testing.T) {
 	require.NoError(t, err)
 
 	joined := strings.Join(*calls, "\n")
-	require.Contains(t, joined, "clone --type snapshot sb-1-rootfs-gen0 tpl-snap-live-rootfs")
-	require.NotContains(t, joined, "clone --follow true --type snapshot sb-1-rootfs-gen0 tpl-snap-live-rootfs")
-	require.Contains(t, joined, "clone --follow true --type checkpoint sb-1-rootfs-gen0 tpl-snap-pause-rootfs")
-	require.Contains(t, joined, "clone --type template sb-1-rootfs-gen0 tpl-tpl-commit-rootfs")
-	require.NotContains(t, joined, "clone --follow true --type template sb-1-rootfs-gen0 tpl-tpl-commit-rootfs")
+	require.Contains(t, joined, "clone --readonly --type snapshot sb-1-rootfs-gen0 tpl-snap-live-rootfs")
+	require.NotContains(t, joined, "clone --follow true --readonly --type snapshot sb-1-rootfs-gen0 tpl-snap-live-rootfs")
+	require.Contains(t, joined, "clone --follow true --readonly --type checkpoint sb-1-rootfs-gen0 tpl-snap-pause-rootfs")
+	require.Contains(t, joined, "clone --readonly --type template sb-1-rootfs-gen0 tpl-tpl-commit-rootfs")
+	require.NotContains(t, joined, "clone --follow true --readonly --type template sb-1-rootfs-gen0 tpl-tpl-commit-rootfs")
 }
 
 func TestFlushObjectCacheForDispatchesToCubestorAndNoOpsElsewhere(t *testing.T) {
@@ -307,4 +308,34 @@ func TestFlushObjectCacheForDispatchesToCubestorAndNoOpsElsewhere(t *testing.T) 
 	// Non-cubestor stores without cacheFlusher are a no-op.
 	require.NoError(t, FlushObjectCacheFor(context.Background(), cow.BackendXFS, mem, cowKindSnapshot))
 	require.Empty(t, engine.deactivatedVolumes)
+}
+
+func TestResolveObjectPathForCubestorUsesReadOnlyPolicy(t *testing.T) {
+	for _, existing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("existing=%t", existing), func(t *testing.T) {
+			cubestorStore, calls := newFakeCubestorStore(t)
+			name := "tpl-snap-base-memory"
+			cubestorTestImages(t, name, 8192, cubestorStore.sharedDir)
+			want := "attach --readonly --reclaimable --name " + name
+			if existing {
+				cubestorTestImages(t, name, 8192, cubestorStore.localDir)
+				want = "attach --name " + name
+			}
+
+			prev := localStorage
+			t.Cleanup(func() { localStorage = prev })
+			localStorage = &local{
+				config: &Config{
+					StorageBackend: StorageBackendCow,
+					Cow:            CowInlineConfig{Cubestor: CowCubestorUserConfig{Enable: true}},
+				},
+				cubestorManager: cubestorStore,
+			}
+
+			dev, err := ResolveObjectPathFor(context.Background(), cow.BackendCubestor, name, cowKindSnapshot)
+			require.NoError(t, err)
+			require.Equal(t, "/dev/nbd7", dev)
+			assertCubestorSingleAttach(t, *calls, want)
+		})
+	}
 }

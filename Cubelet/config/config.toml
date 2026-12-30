@@ -142,6 +142,10 @@ dynamic_config_path = "/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.
     # Parent directory for volume plugin host_path mounts (Attach --volume-base-dir).
     volume_plugin_base_dir = "/data/cube-shared/volume"
 
+    # Per-command timeout for ext4/storage helper commands (mkfs.ext4, mount, umount, e2fsck, resize2fs).
+    # Defaults to 30s when unset.
+    # cmd_timeout = "30s"
+
     # Volume virtiofs tuning (set virtiofs_cache = "none" for strict real-time consistency).
     virtiofs_thread_pool_size = 0   # 0 = serial; set a positive worker count per request queue (e.g. 4)
     virtiofs_cache = "auto"         # auto | always | none
@@ -194,6 +198,10 @@ dynamic_config_path = "/usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.
     # live here, so Cubelet's CLI calls only name the operation and the object.
     config_path = "/usr/local/services/cubetoolbox/Cubelet/config/cubestor.conf"
     cubestorcli_path = "/usr/local/bin/cubestorcli"
+    # Keep the memory device and its cache fd for this many idle seconds (0 uses 60).
+    memory_device_idle_ttl = 60
+    # Keep the shared ext4 image device and its cache fd for this many idle seconds (0 uses 60).
+    image_device_idle_ttl = 60
     # Fallback used only when config_path is empty or unset; when cubestor.conf
     # is readable its control-socket wins.
     socket_path = "/run/cubestor/cubestord.ctl"

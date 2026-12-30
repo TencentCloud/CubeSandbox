@@ -393,7 +393,8 @@ already in .env is left to export directly. */}}
                     node: "${env:CUBE_NODE_NAME}"
                     component: "otelcol"
 {{- $nodeCompMetrics := ($obs.metrics.components | default dict).enabled }}
-{{- if and (or (eq $nodeCompMetrics nil) $nodeCompMetrics) (or .Values.cubeNode.hostNetwork .Values.cubeCubestor.enabled) }}
+{{- $nodeCompMetricsEnabled := or (eq $nodeCompMetrics nil) $nodeCompMetrics }}
+{{- if and $nodeCompMetricsEnabled (or .Values.cubeNode.hostNetwork .Values.cubeCubestor.enabled) }}
             - job_name: cubesandbox-components
               scrape_interval: {{ $obs.otelCollector.scrapeInterval | default "15s" | quote }}
               scrape_timeout: "5s"
@@ -412,6 +413,32 @@ already in .env is left to export directly. */}}
                     node: "${env:CUBE_NODE_NAME}"
                     component: "cubestor"
 {{- end }}
+{{- end }}
+{{- if and $nodeCompMetricsEnabled (not .Values.cubeNode.hostNetwork) }}
+            - job_name: cubesandbox-cube-egress
+              scrape_interval: {{ $obs.otelCollector.scrapeInterval | default "15s" | quote }}
+              scrape_timeout: "5s"
+              metrics_path: /metrics
+              kubernetes_sd_configs:
+                - role: pod
+                  namespaces:
+                    names: [{{ $.Release.Namespace | quote }}]
+                  selectors:
+                    - role: pod
+                      label: {{ printf "app.kubernetes.io/instance=%s,app.kubernetes.io/component=cube-node" $.Release.Name | quote }}
+                      field: "spec.nodeName=${env:CUBE_NODE_NAME}"
+              relabel_configs:
+                - source_labels: [__meta_kubernetes_pod_container_name, __meta_kubernetes_pod_container_port_name, __meta_kubernetes_pod_ready]
+                  action: keep
+                  regex: "cube-egress;egress-metrics;true"
+                - target_label: job
+                  replacement: "cubesandbox-components"
+                - target_label: cluster
+                  replacement: {{ $obs.clusterId | default "cubesandbox" | quote }}
+                - source_labels: [__meta_kubernetes_pod_node_name]
+                  target_label: node
+                - target_label: component
+                  replacement: "cube-egress"
 {{- end }}
 {{- if $logsEnabled }}
       filelog/sandbox_stdio:

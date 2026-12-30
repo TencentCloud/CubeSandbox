@@ -43,10 +43,15 @@ cubemastercli --address <cubemaster-host> --port 8089 tpl ls
 # Show template metadata and node replicas.
 cubemastercli --address <cubemaster-host> --port 8089 tpl info <template-id>
 
-# Rebuild or redistribute a template on one node after adding compute capacity.
+# Immediately redistribute/rebuild a template on specific node(s) (or add a node to a --node-scoped template).
 cubemastercli --address <cubemaster-host> --port 8089 tpl redo \
   --template-id <template-id> \
   --node <node-id-or-host>
+
+# Redo across all healthy nodes and clear any previous --node scope so future nodes backfill automatically.
+cubemastercli --address <cubemaster-host> --port 8089 tpl redo \
+  --template-id <template-id> \
+  --all-nodes
 
 # Create a template from an OCI image.
 cubemastercli --address <cubemaster-host> --port 8089 tpl create-from-image \

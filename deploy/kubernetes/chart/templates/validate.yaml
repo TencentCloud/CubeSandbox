@@ -1,3 +1,4 @@
+{{- $_ := include "cube.validateExtraVolumePlugins" . -}}
 {{- $legacyS3lvol := .Values.cubeS3lvol | default dict }}
 {{- if $legacyS3lvol.enabled }}
 {{- fail "cubeS3lvol.enabled=true: CubeS3lvol (backend=s3) was removed in v1.0.0. Use cubeCubestor.enabled=true (backend=cubestor) or cubeJuiceFS.enabled=true (backend=jfs) for cross-node workloads" }}
@@ -165,6 +166,22 @@ S3 and every replica builds to its own node-local disk. */ -}}
 {{- fail "controlPlane.artifactStore.s3Backed=true requires a complete CUBE_S3_* set to reach BOTH the cube-master and cube-templatecenter pods: set CUBE_S3_ENDPOINT+BUCKET+ACCESS_KEY_ID+SECRET_ACCESS_KEY in global.env, or make them chart-injectable via volumeS3.endpoint+accessKeyId+secretAccessKey or the builtin minio (volumeS3.existingSecret only ships a volume-s3.conf file and cannot feed env injection -- combine it with global.env)" }}
 {{- end }}
 {{- end }}
+{{- $callback := .Values.controlPlane.templateCallback | default dict }}
+{{- if and .Values.controlPlane.enabled (not $callback.existingSecret) (ne ($callback.existingSecretKey | default "token") "token") }}
+{{- fail "controlPlane.templateCallback.existingSecretKey requires controlPlane.templateCallback.existingSecret" }}
+{{- end }}
+{{- if and .Values.controlPlane.enabled $callback.existingSecret }}
+{{- if eq $callback.existingSecret (include "cube.secretName" .) }}
+{{- fail "controlPlane.templateCallback.existingSecret must be different from the chart-managed release Secret" }}
+{{- end }}
+{{- range $source, $entries := dict "global.env" .Values.global.env "controlPlane.master.env" .Values.controlPlane.master.env "controlPlane.templateCenter.env" $templateCenter.env }}
+{{- range $entries }}
+{{- if eq .name "CUBE_TEMPLATE_CALLBACK_TOKEN" }}
+{{- fail (printf "%s must not override CUBE_TEMPLATE_CALLBACK_TOKEN when controlPlane.templateCallback.existingSecret is set" $source) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- if hasKey $templateCenter "buildMode" }}
 {{- fail "controlPlane.templateCenter.buildMode no longer exists: template builds always go to CubeTemplateCenter, which deploys automatically whenever controlPlane.enabled=true. Remove controlPlane.templateCenter.buildMode from your values" }}
 {{- end }}
@@ -272,8 +289,22 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- fail "controlPlane.templateCenter.service.nodePort must be empty when service.type is ClusterIP" }}
 {{- end }}
 {{- $tcScratch := $templateCenter.scratch | default dict -}}
-{{- if and .Values.controlPlane.enabled ($tcScratch.enabled | default false) (not ($tcScratch.size | default "")) }}
-{{- fail "controlPlane.templateCenter.scratch.size is required when controlPlane.templateCenter.scratch.enabled=true" }}
+{{- if and .Values.controlPlane.enabled $tcScratch.enabled }}
+{{- if and (hasKey $tcScratch "hostPath") (not (kindIs "string" $tcScratch.hostPath)) }}
+{{- fail "controlPlane.templateCenter.scratch.hostPath must be a string" }}
+{{- else if $tcScratch.hostPath }}
+{{- $path := $tcScratch.hostPath }}
+{{- if or (not (regexMatch "^/[A-Za-z0-9._/-]+$" $path)) (ne (clean $path) $path) }}
+{{- fail "controlPlane.templateCenter.scratch.hostPath must be a clean absolute path other than / using only letters, digits, dots, underscores, hyphens and slashes" }}
+{{- end }}
+{{- range (concat $globalEnv ($templateCenter.env | default list)) }}
+{{- if eq .name "CUBE_TEMPLATE_CENTER_SCRATCH_POD_UID" }}
+{{- fail "CUBE_TEMPLATE_CENTER_SCRATCH_POD_UID is reserved when controlPlane.templateCenter.scratch.hostPath is set" }}
+{{- end }}
+{{- end }}
+{{- else if not $tcScratch.size }}
+{{- fail "controlPlane.templateCenter.scratch.size is required for an ephemeral scratch PVC" }}
+{{- end }}
 {{- end }}
 {{- if .Values.cubeNode.enabled }}
 {{- if not .Values.security.hostPID }}
@@ -346,6 +377,9 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- end }}
 {{- if and .Values.cubeNode.enabled (not .Values.images.cubeAgent.repository) }}
 {{- fail "cubeNode.enabled=true requires images.cubeAgent.repository (installer stages cube-agent.ext4)" }}
+{{- end }}
+{{- if and .Values.controlPlane.enabled .Values.controlPlane.master.enabled }}
+{{- $_ := include "cube.masterDefaultRestartPolicy" . -}}
 {{- end }}
 {{- if .Values.cubeNode.enabled }}
 {{- $devShm := .Values.hostPaths.devShm | default "" }}
@@ -539,6 +573,14 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- end }}
 {{- if not .Values.cubeEgress.network.ingressInterface }}
 {{- fail "cubeEgress.network.ingressInterface is required" }}
+{{- end }}
+{{- $egressAdminPort := int (.Values.cubeEgress.adminPort | default 9091) -}}
+{{- $egressMetricsPort := int (.Values.cubeEgress.metricsPort | default 19091) -}}
+{{- if or (lt $egressMetricsPort 1) (gt $egressMetricsPort 65535) }}
+{{- fail "cubeEgress.metricsPort must be between 1 and 65535" }}
+{{- end }}
+{{- if eq $egressMetricsPort $egressAdminPort }}
+{{- fail "cubeEgress.metricsPort must differ from cubeEgress.adminPort" }}
 {{- end }}
 {{- if .Values.volumeCos.enabled }}
 {{- if and (not .Values.volumeCos.existingSecret) (or (not .Values.volumeCos.secretId) (not .Values.volumeCos.secretKey) (not .Values.volumeCos.bucket)) }}
@@ -770,15 +812,13 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- fail (printf "cubeCubestor.daemon.verifyPolicy must be one of off, warn, error, abort, fence (got %q)" $verifyPolicy) }}
 {{- end }}
 {{- range $check := list
-  (dict "name" "cubeCubestor.frontend.ioQueues" "map" $fe "key" "ioQueues" "min" 1 "max" 0)
+  (dict "name" "cubeCubestor.frontend.ioQueues" "map" $fe "key" "ioQueues" "min" 1 "max" 128)
   (dict "name" "cubeCubestor.frontend.nbdsMax" "map" $fe "key" "nbdsMax" "min" 1 "max" 0)
   (dict "name" "cubeCubestor.frontend.nbdMaxPart" "map" $fe "key" "nbdMaxPart" "min" 0 "max" 0)
   (dict "name" "cubeCubestor.frontend.ublksMax" "map" $fe "key" "ublksMax" "min" 1 "max" 0)
   (dict "name" "cubeCubestor.daemon.threads" "map" $dm "key" "threads" "min" 1 "max" 0)
   (dict "name" "cubeCubestor.daemon.reclaim" "map" $dm "key" "reclaim" "min" 0 "max" 2)
   (dict "name" "cubeCubestor.daemon.reclaimInterval" "map" $dm "key" "reclaimInterval" "min" 1 "max" 0)
-  (dict "name" "cubeCubestor.daemon.sharedFallbackLow" "map" $dm "key" "sharedFallbackLow" "min" 0 "max" 0)
-  (dict "name" "cubeCubestor.daemon.sharedFallbackHigh" "map" $dm "key" "sharedFallbackHigh" "min" 0 "max" 0)
   (dict "name" "cubeCubestor.daemon.reclaimLowMB" "map" $dm "key" "reclaimLowMB" "min" 1 "max" 0)
   (dict "name" "cubeCubestor.daemon.reclaimHighMB" "map" $dm "key" "reclaimHighMB" "min" 1 "max" 0)
 }}
@@ -802,35 +842,15 @@ away from CubeMaster means one of the two Pods cannot attach the volume.
 {{- end }}
 {{- end }}
 {{- end }}
-{{- $fbLowSet := and (hasKey $dm "sharedFallbackLow") (not (kindIs "invalid" $dm.sharedFallbackLow)) (ne (toString $dm.sharedFallbackLow) "") }}
-{{- $fbHighSet := and (hasKey $dm "sharedFallbackHigh") (not (kindIs "invalid" $dm.sharedFallbackHigh)) (ne (toString $dm.sharedFallbackHigh) "") }}
+{{- $_ := include "cube.cubestorMemoryDeviceIdleTTL" . }}
 {{- $recLowSet := and (hasKey $dm "reclaimLowMB") (not (kindIs "invalid" $dm.reclaimLowMB)) (ne (toString $dm.reclaimLowMB) "") }}
 {{- $recHighSet := and (hasKey $dm "reclaimHighMB") (not (kindIs "invalid" $dm.reclaimHighMB)) (ne (toString $dm.reclaimHighMB) "") }}
-{{- $fbLow := 2048 }}
-{{- if $fbLowSet }}{{- $fbLow = $dm.sharedFallbackLow | int }}{{- end }}
-{{- $fbHigh := 4096 }}
-{{- if $fbHighSet }}{{- $fbHigh = $dm.sharedFallbackHigh | int }}{{- else if and $fbLowSet (eq $fbLow 0) }}{{- $fbHigh = 0 }}{{- end }}
 {{- $recLow := 0 }}
 {{- if $recLowSet }}{{- $recLow = $dm.reclaimLowMB | int }}{{- end }}
 {{- $recHigh := 0 }}
 {{- if $recHighSet }}{{- $recHigh = $dm.reclaimHighMB | int }}{{- end }}
-{{- if or (lt $fbLow 0) (lt $fbHigh 0) (and $recLowSet (le $recLow 0)) (and $recHighSet (le $recHigh 0)) }}
-{{- fail "cubeCubestor.daemon sharedFallbackLow/High must be >= 0 and explicit reclaimLowMB/HighMB must be > 0" }}
-{{- end }}
-{{- if and (gt $fbHigh 0) (eq $fbLow 0) }}
-{{- fail "cubeCubestor.daemon.sharedFallbackLow must be > 0 when sharedFallbackHigh is set" }}
-{{- end }}
-{{- if and (gt $fbHigh 0) (le $fbHigh $fbLow) }}
-{{- fail (printf "cubeCubestor.daemon.sharedFallbackHigh (%d) must be greater than sharedFallbackLow (%d)" $fbHigh $fbLow) }}
-{{- end }}
 {{- if and $recLowSet $recHighSet (le $recHigh $recLow) }}
 {{- fail (printf "cubeCubestor.daemon.reclaimHighMB (%d) must be greater than reclaimLowMB (%d)" $recHigh $recLow) }}
-{{- end }}
-{{- if and $recLowSet (gt $fbLow 0) (lt $recLow (mul $fbLow 2)) }}
-{{- fail (printf "cubeCubestor.daemon.reclaimLowMB (%d) must be at least twice effective sharedFallbackLow (%d; cubestord default is 2048 MiB when unset)" $recLow $fbLow) }}
-{{- end }}
-{{- if and $recLowSet (gt $fbHigh 0) (le $recLow $fbHigh) }}
-{{- fail (printf "cubeCubestor.daemon.reclaimLowMB (%d) must be greater than effective sharedFallbackHigh (%d; cubestord default is 4096 MiB when unset)" $recLow $fbHigh) }}
 {{- end }}
 {{- if regexMatch "^[A-Za-z][A-Za-z0-9+.-]*://[^/@]*:[^/@]+@" (($meta.url) | default "") }}
 {{- fail "cubeCubestor.metadata.url must not embed a password; put it in metadata.existingSecret/passwordKey or metadata.password" }}

@@ -6,7 +6,7 @@
 
 - **仅支持 Linux（`x86_64` / `aarch64`）**：数据面与控制面直接调用 `epoll`、`io_uring`、`eventfd`、`timerfd`、`pipe2`、`fallocate`、`flock` 及内核 NBD / NVMe-oF TCP / `ublk_drv` 接口。使用 `--frontend ublk` 需要 Linux >= 6.6、已加载 `ublk_drv` 模块并具备 `CAP_SYS_ADMIN`。不支持 macOS、BSD 或 Windows。
 - **前端监听仅限本机 TCP loopback**：`cubestord` 的 NBD、NVMe/TCP 与 ublk 控制监听地址强制校验 `is_loopback()`（`127.0.0.1` / `::1`）。**前端监听不支持 Unix domain socket，也不支持绑定非 loopback 地址对外暴露**。
-- **控制通道仅限本机**：守护进程控制通道（响应 `cubestorcli stats`、`perf` 及在线 local-flags 更新）只接受本机 Unix 路径（默认 `/run/cubestor/control/<ip>-<port>.ctl`）或 loopback TCP，不提供跨机网络访问。
+- **控制通道仅限本机**：守护进程控制通道（响应 `cubestorcli stats`、`perf` 及在线 local-flags 更新）只接受本机 Unix 路径（`0600` 权限，root 默认 `/run/cubestor/control/<ip>-<port>.ctl`，非 root 回退 `$XDG_RUNTIME_DIR`/`$TMPDIR`）或 loopback TCP，不提供跨机网络访问；其中写类命令（`SET_LOCAL_FLAGS`）仅允许通过 Unix 控制套接字执行。
 - **无内置网络认证与 TLS**：数据面默认依赖本机 loopback 隔离；`shared-fs-grpc` 转发服务本身不带认证与 TLS，默认仅允许绑定 loopback 地址（如需在受信任的隔离网络监听非 loopback 地址，必须显式传入 `--allow-non-loopback`）。
 
 ## 卷生命周期与并发写

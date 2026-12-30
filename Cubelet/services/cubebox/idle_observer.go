@@ -375,6 +375,24 @@ func (r *idleObserver) Disarm(cb *cubeboxstore.CubeBox) {
 	t.mu.Unlock()
 }
 
+// RearmAfterRollback restores the idle timer for a sandbox whose pause failed
+// after Disarm and the VM was resumed. It reuses the policy the timer held
+// before the pause; sandboxes without an armed policy are a no-op.
+func (r *idleObserver) RearmAfterRollback(cb *cubeboxstore.CubeBox) {
+	if r == nil || cb == nil {
+		return
+	}
+	t := r.timerFor(cb, true)
+	t.mu.Lock()
+	if !t.disarmed || t.policyID == "" || t.ifindex == 0 {
+		t.mu.Unlock()
+		return
+	}
+	policyID, timeoutSeconds, ifindex := t.policyID, t.timeoutSeconds, t.ifindex
+	t.mu.Unlock()
+	r.Arm(cb, policyID, timeoutSeconds, ifindex)
+}
+
 // ArmFromAnnotations arms a newly created/resumed sandbox from Master-provided
 // annotations. When talking to an older Master that omits them, it falls back
 // to a one-shot single-sandbox policy fetch.
@@ -634,7 +652,7 @@ func (r *idleObserver) onFire(cb *cubeboxstore.CubeBox, t *idleTimer, gen uint64
 		PolicyID:  policyID,
 		Exited:    exited,
 	}
-	res, err := r.master.ReportIdle(ctx, candidate)
+	res, err := r.reportIdle(ctx, candidate, timeoutSeconds, elapsed)
 	if err == nil {
 		r.reschedule(cb, t, gen, r.recheckDelay(), true)
 		return

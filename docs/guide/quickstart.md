@@ -18,9 +18,9 @@ If you already have an x86_64 or aarch64 (ARM64) Linux server with KVM enabled (
 
 - **x86_64** cloud server (any standard cloud VM works — `/dev/kvm` not required)
 - **Linux kernel ≥ 5.4** (`uname -r`)
+- **CubeEgress**: compute-node Linux kernel **≥ 5.4.259**. See [Egress Proxy · Host kernel](./security-proxy.md#host-kernel).
 - **Root access**
 - Internet access (for downloading release packages and Docker images)
-- **One-click lifecycle prerequisites:** select a CubeProxy image matching the release and provision the root-only `cubemaster.env` and `cube-proxy.env` role files in `/etc/cubesandbox/lifecycle` on the control host (on a fresh single-host install, the installer auto-generates them if absent). The route-cache admin credential belongs only to Proxy and Master. Follow the release's [one-click setup](https://github.com/tencentcloud/CubeSandbox/blob/master/deploy/one-click/README.md) for formats and permissions.
 
 ::: warning ARM64 (aarch64) hosts
 This Quick Start uses **PVM** to enable KVM on standard cloud VMs, and the PVM host kernel is **x86_64-only** (release attachments are `*.x86_64.rpm` / `*_amd64.deb`). PVM does **not** support ARM64.
@@ -305,6 +305,7 @@ sudo rm -rf /usr/local/services/cubetoolbox
 
 ## Next Steps
 
+- [Sandbox Basics](./getting-started.md) — Start by running Python code, then explore persistent storage, networking, snapshots, and recovery
 - [Create Templates from OCI Images](./tutorials/template-from-image.md) — Customize sandbox environments
 - [Bare-Metal Deployment](./bare-metal-deploy.md) — Already have a KVM-enabled server? Install directly
 - [Multi-Node Cluster](./multi-node-deploy.md) — Scale across multiple machines

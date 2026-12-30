@@ -1,4 +1,4 @@
-IMAGE_TAG              ?= v0.9.0
+IMAGE_TAG              ?= v0.9.1
 IMAGE_LOCAL            := cube-egress
 CUBE_VERSION           ?= $(IMAGE_TAG)
 CUBE_COMMIT            ?= $(shell git rev-parse HEAD | cut -c1-8)
@@ -29,16 +29,35 @@ endif
 
 .PHONY: test-lua
 test-lua:
-	$(Q)LUA_BIN=$$(command -v luajit || command -v lua); \
-		test -n "$$LUA_BIN" || { echo "error: lua or luajit not installed"; exit 1; }; \
-		$$LUA_BIN tests/port_scheme_test.lua && \
-		$$LUA_BIN tests/port_scheme_extra_test.lua && \
-		$$LUA_BIN tests/metrics_test.lua && \
-		$$LUA_BIN tests/agent_credentials_test.lua
+	$(Q)command -v luajit >/dev/null || { echo "error: luajit is required; CubeEgress Lua uses LuaJIT FFI"; exit 1; }; \
+		luajit tests/port_scheme_test.lua && \
+		luajit tests/port_scheme_extra_test.lua && \
+		luajit tests/metrics_test.lua && \
+		luajit tests/bpf_session_test.lua && \
+		luajit tests/bpf_seccomp_filter_test.lua && \
+		luajit tests/l3_fallback_test.lua && \
+		luajit tests/audit_reason_test.lua && \
+		luajit tests/bootstrap_reload_test.lua && \
+		luajit tests/agent_credentials_test.lua
+
+.PHONY: test-lua-bpf
+test-lua-bpf:
+	$(Q)command -v luajit >/dev/null || { echo "error: luajit is required; CubeEgress Lua uses LuaJIT FFI"; exit 1; }; \
+		if CUBE_EGRESS_REQUIRE_BPF=1 luajit tests/bpf_session_map_test.lua && \
+		   CUBE_EGRESS_REQUIRE_BPF=1 luajit tests/bpf_seccomp_test.lua; then \
+			:; \
+		elif [ "$$(id -u)" -ne 0 ] && sudo -n true >/dev/null 2>&1; then \
+			sudo -E env PATH="$$PATH" CUBE_EGRESS_REQUIRE_BPF=1 luajit tests/bpf_session_map_test.lua && \
+			sudo -E env PATH="$$PATH" CUBE_EGRESS_REQUIRE_BPF=1 luajit tests/bpf_seccomp_test.lua; \
+		else \
+			echo "error: bpf map/seccomp tests require BPF_MAP_CREATE privileges"; \
+			exit 1; \
+		fi
 
 .PHONY: test-websocket
 test-websocket: build
 	$(Q)docker run --rm --entrypoint bash \
+		--cap-add=SYS_ADMIN \
 		-v "$(CURDIR):/workspace:ro" -w /workspace \
 		$(IMAGE_LOCAL):$(IMAGE_TAG)-$(ARCH) tests/websocket_test.sh
 

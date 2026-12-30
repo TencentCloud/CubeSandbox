@@ -35,7 +35,7 @@ mod tests;
 
 pub const BIND_DIR: &str = "/run/cubestor/ublk";
 pub const DEFAULT_UBLK_LISTEN: &str = "127.0.0.1:10810";
-pub const DEFAULT_UBLK_IO_QUEUES: u16 = 8;
+pub const DEFAULT_UBLK_IO_QUEUES: u16 = crate::frontend::DEFAULT_FRONTEND_IO_QUEUES;
 pub const DEFAULT_UBLK_QUEUE_DEPTH: u16 = 16;
 
 static BIND_TMP_SEQ: AtomicU64 = AtomicU64::new(0);

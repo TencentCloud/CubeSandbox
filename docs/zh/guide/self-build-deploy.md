@@ -24,7 +24,7 @@
 
 | 要求 | 说明 |
 |------|------|
-| Linux | 内核版本 ≥ 5.4（`uname -r`），推荐 OpenCloudOS 9 或 Ubuntu 22.04+ |
+| Linux | 内核版本 ≥ 5.4（`uname -r`）；计算节点上的 CubeEgress 要求内核 ≥ 5.4.259（见[出网安全代理 · 宿主机内核](./security-proxy.md#宿主机内核)）；推荐 OpenCloudOS 9 或 Ubuntu 22.04+ |
 | Docker | 已安装并正常运行 |
 | root 权限 | `install.sh` 需要 root 执行 |
 | DNS 路由 | `systemd-resolved`（推荐）或 `NetworkManager + dnsmasq` |
@@ -365,7 +365,7 @@ sudo rm -rf /usr/local/services/cubetoolbox
 | `ONE_CLICK_RUNTIME_DIR` | `/var/run/cube-sandbox-one-click` | PID 和运行时文件目录 |
 | `ONE_CLICK_LOG_DIR` | `/var/log/cube-sandbox-one-click` | 进程标准输出/错误日志目录 |
 
-全局黑名单只在各计算节点的 `Cubelet/dynamicconf/conf.yaml` 中修改。升级（`--mode=upgrade`）会完整保留 `common.global_egress_policy`、`common.default_dns_servers` 和 `common.operator_allow_out`（`--mode=install` 会重置为打包默认值）；缺少整个策略块时默认关闭并预填 14 条 IPv4 网段（详见[平台全局出网策略](./network-policy.md#平台全局出网策略)）。Cubelet 热加载 `common.global_egress_policy`，重启后读取新的 `common.operator_allow_out`。存量沙箱保留原放行项，直到其网络策略更新或重新安装。
+节点本地出网配置只在各计算节点的 `Cubelet/dynamicconf/conf.yaml` 中修改。黑名单、运维放行和 DNS 学习开关（含升级保留与全新安装默认 `true`）见[平台全局出网策略](./network-policy.md#平台全局出网策略)。
 
 ### 数据库与缓存
 

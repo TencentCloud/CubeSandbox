@@ -82,7 +82,14 @@ func TestSnapshotCreateReservationFencesCleanup(t *testing.T) {
 	ctx := context.Background()
 	require.NoError(t, db.Create(&models.SnapshotRecord{SnapshotID: "snap-pin", Status: StatusReady}).Error)
 	require.NoError(t, ReserveSnapshotCreate(ctx, "snap-pin", "sb-pin", "node", ""))
+	origPublish := publishTemplateCacheInvalidated
+	t.Cleanup(func() { publishTemplateCacheInvalidated = origPublish })
+	var published []string
+	publishTemplateCacheInvalidated = func(_ context.Context, templateID string) {
+		published = append(published, templateID)
+	}
 	require.NoError(t, tombstoneSnapshotRecord(ctx, "snap-pin"))
+	require.Equal(t, []string{"snap-pin"}, published)
 	job, err := beginTombstonePhysicalCleanup(ctx, "snap-pin")
 	require.NoError(t, err)
 	require.Empty(t, job)

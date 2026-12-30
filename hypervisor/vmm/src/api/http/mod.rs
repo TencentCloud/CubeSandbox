@@ -209,6 +209,10 @@ pub static HTTP_ROUTES: Lazy<HttpRoutes> = Lazy::new(|| {
         Box::new(VmActionHandler::new(VmAction::PowerButton)),
     );
     r.routes.insert(
+        endpoint!("/vm.cancel-snapshot"),
+        Box::new(VmActionHandler::new(VmAction::CancelSnapshot)),
+    );
+    r.routes.insert(
         endpoint!("/vm.reboot"),
         Box::new(VmActionHandler::new(VmAction::Reboot)),
     );

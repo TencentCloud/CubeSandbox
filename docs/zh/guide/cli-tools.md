@@ -43,10 +43,15 @@ cubemastercli --address <cubemaster-host> --port 8089 tpl ls
 # 查看模板元数据和各节点副本状态。
 cubemastercli --address <cubemaster-host> --port 8089 tpl info <template-id>
 
-# 新增计算节点后，在指定节点重新构建或分发模板。
+# 立即在指定节点重新分发或构建模板（或将新节点加入 --node 限定模板）。
 cubemastercli --address <cubemaster-host> --port 8089 tpl redo \
   --template-id <template-id> \
   --node <node-id-or-host>
+
+# 在全部健康节点重做，并清空历史 --node 范围，使后续新节点自动 backfill。
+cubemastercli --address <cubemaster-host> --port 8089 tpl redo \
+  --template-id <template-id> \
+  --all-nodes
 
 # 从 OCI 镜像创建模板。
 cubemastercli --address <cubemaster-host> --port 8089 tpl create-from-image \

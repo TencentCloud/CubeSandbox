@@ -703,6 +703,7 @@ function QuotaSettingsSection({ nodeID }: { nodeID: string }) {
 export default function NodeDetailPage() {
   const { nodeID } = useParams<{ nodeID: string }>();
   const { t, i18n } = useTranslation('nodeDetail');
+  const { t: tCommon } = useTranslation('common');
   const queryClient = useQueryClient();
 
   const { data, isLoading, isError } = useQuery({
@@ -1134,7 +1135,8 @@ export default function NodeDetailPage() {
               {sandboxStateCounts.map(({ state, count }) => (
                 <span key={state}>
                   {' · '}
-                  {t(`section.states.${state}`)} <span className="text-num">{count}</span>
+                  {tCommon(`sandboxStates.${state}`, { defaultValue: state })}{' '}
+                  <span className="text-num">{count}</span>
                 </span>
               ))}
             </span>
@@ -1183,7 +1185,7 @@ export default function NodeDetailPage() {
                             : 'bg-muted-foreground',
                       )}
                     />
-                    {sb.state}
+                    {tCommon(`sandboxStates.${sb.state}`, { defaultValue: sb.state })}
                   </span>
                   <span className="text-sm text-muted-foreground/60">
                     {formatRelative(sb.startedAt)}

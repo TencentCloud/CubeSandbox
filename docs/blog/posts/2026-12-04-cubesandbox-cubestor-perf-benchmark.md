@@ -11,7 +11,7 @@ weight: 0
 
 ## 1. Introduction
 
-This report evaluates CubeSandbox lifecycle performance using the **Cubestor** cross-node storage backend, covering local template start, snapshot creation, local snapshot start, pause and resume, as well as cross-node cold snapshot start and cross-node pause and resume. Full benchmarks were executed on the same three-node cluster for both Cubestor data-plane frontends: **NVMe** and **NBD**.
+This report evaluates CubeSandbox lifecycle performance using the **Cubestor** cross-node storage backend, covering local template start, snapshot creation, local snapshot start, pause and resume, as well as cross-node cold snapshot start and cross-node pause and resume. Full benchmarks were executed on the same three-node cluster across Cubestor's three data-plane frontends: **NVMe**, **ublk**, and **NBD**.
 
 **Important:** Performance results are highly dependent on hardware, network, template contents, local disk performance, shared-tier object storage and Redis latency, cache state, and sandbox workload. The data in this report describes the measured results in this deployment environment and should not be taken directly as performance guarantees for other environments.
 
@@ -32,21 +32,21 @@ All three nodes ran the following software environment:
 | Item | Configuration |
 |---|---|
 | OS | TencentOS Server 4.4 |
-| Kernel | `6.6.69-opencloudos9.cubesandbox.pvm.host-g0de43d6b3bcd` |
+| Kernel | `v0.9.1` PVM host kernel with `ublk_drv` and `io_uring` enabled |
 | CPU topology | 1 Socket × 16 Cores × 1 Thread, 1 NUMA node |
-| CubeSandbox component version | `v0.9.0` |
-| Cubestor version | `v0.9.0` |
+| CubeSandbox component version | `v0.9.1` |
+| Cubestor version | `v0.9.1` |
 
 ### 2.2 Deployment Topology
 
-`c1` ran the CubeSandbox control plane, Cubestor-dedicated Redis, MinIO, and one compute node Cubelet; `c2` and `c3` served as compute nodes connected to `c1`. Each node ran `cubestord` locally, exposing block devices upward to the kernel via loopback **NVMe** or **NBD**, and managing the local XFS directory (`local`) and shared-tier mount point (`share`) downward in overlay mode.
+`c1` ran the CubeSandbox control plane, Cubestor-dedicated Redis, MinIO, and one compute node Cubelet; `c2` and `c3` served as compute nodes connected to `c1`. Each node ran `cubestord` locally, exposing block devices upward to the kernel via loopback **NVMe**, **ublk**, or **NBD**, and managing the local XFS directory (`local`) and shared-tier mount point (`share`) downward in overlay mode.
 
 ```mermaid
 flowchart TB
     subgraph C1["c1 · Control Node + Compute Node + Storage Services"]
         API["CubeAPI :3000"]
         CONTROL["CubeMaster / CubeOps / CubeProxy"]
-        C1LET["Cubelet"] --> D1["cubestord (NVMe or NBD)"]
+        C1LET["Cubelet"] --> D1["cubestord (NVMe / ublk / NBD)"]
         D1 --> L1["local (XFS)"]
         D1 --> R1["share (JuiceFS)"]
         CUBE_STORE["MySQL / Cube Redis"]
@@ -58,13 +58,13 @@ flowchart TB
     end
 
     subgraph C2["c2 · Compute Node / Test Source"]
-        C2LET["Cubelet"] --> D2["cubestord<br/>NVMe / NBD"]
+        C2LET["Cubelet"] --> D2["cubestord<br/>NVMe / ublk / NBD"]
         D2 --> L2["local (XFS)"]
         D2 --> R2["share (JuiceFS)"]
     end
 
     subgraph C3["c3 · Compute Node / Cross-Node Target"]
-        C3LET["Cubelet"] --> D3["cubestord<br/>NVMe / NBD"]
+        C3LET["Cubelet"] --> D3["cubestord<br/>NVMe / ublk / NBD"]
         D3 --> L3["local (XFS)"]
         D3 --> R3["share (JuiceFS)"]
     end
@@ -185,9 +185,9 @@ python3 tests/perf/cubebench_cubestor_report.py \
 
 ### 3.3 Execution and Sampling Scope
 
-Both test rounds (NVMe and NBD) used the exact same automated benchmark flow and parameters:
+All three test rounds (NVMe, ublk, and NBD) used the exact same automated benchmark flow and parameters:
 
-- **Concurrency and sample count**: Each scenario was tested at **concurrency 1, 5, and 10**, retaining **10 valid samples** per cell (all 36 test cells across both rounds achieved 10/10 valid samples with 0 errors).
+- **Concurrency and sample count**: Each scenario was tested at **concurrency 1, 5, and 10**, retaining **10 valid samples** per cell.
 - **Warmup strategy**: `Template start` and `Local snapshot start` each executed **1 warmup batch**, while all other scenarios ran without warmup (`warmups = 0`); `round_gap = 3s` between adjacent batches.
 - **Cache initialization**: Before each round started, all existing sandboxes were removed, and `/data/cubelet/cubestor-jfs-cache` as well as the Linux kernel page cache were safely reset on all three nodes; caches were not cleared again between test cells or batches within the same round.
 - **Measurement scope**: Records each worker's API return latency and asynchronous data-readiness wait time, excluding time spent by the test script cleaning up resources or temporarily isolating nodes. Tables report only the average latency (Avg) across the 10 valid samples in each group, in `ms`.
@@ -214,19 +214,19 @@ Both test rounds (NVMe and NBD) used the exact same automated benchmark flow and
 
 | Metric | Concurrency 1 | Concurrency 5 | Concurrency 10 |
 |---|---:|---:|---:|
-| Template start | 189.4 ms | 205.6 ms | 243.1 ms |
+| Template start | 128.9 ms | 164.4 ms | 191.6 ms |
 
-Latency increased by only about 54 ms from concurrency 1 to 10 (189.4 → 243.1 ms), showing smooth concurrency scaling.
+Latency increased by only about 63 ms from concurrency 1 to 10 (128.9 → 191.6 ms), showing smooth concurrency scaling.
 
 ### 4.2 Snapshot Creation
 
 | Metric | Concurrency 1 | Concurrency 5 | Concurrency 10 |
 |---|---:|---:|---:|
-| Snapshot creation (API return) | 206.5 ms | 282.2 ms | 331.6 ms |
-| Snapshot upload ready (`remote_status=ready`) | 1580.3 ms | 1763.2 ms | 2323.0 ms |
-| Total time from snapshot creation to upload ready | 1786.8 ms | 2045.4 ms | 2654.6 ms |
+| Snapshot creation (API return) | 193.7 ms | 259.4 ms | 330.4 ms |
+| Snapshot upload ready (`remote_status=ready`) | 1170.2 ms | 1614.1 ms | 2116.8 ms |
+| Total time from snapshot creation to upload ready | 1391.7 ms | 1861.4 ms | 2415.0 ms |
 
-Snapshot creation is split into two phases: local commit and background asynchronous upload. API return averaged 331.6 ms at concurrency 10.
+Snapshot creation is split into two phases: local commit and background asynchronous upload. Local API return averaged 330.4 ms at concurrency 10 (upload-ready wait and total time are measured in the cross-node snapshot section).
 
 > When the snapshot creation API returns, the snapshot can already be used locally; attempting to use it across nodes before upload finishes will return an error.
 >
@@ -236,8 +236,8 @@ Snapshot creation is split into two phases: local commit and background asynchro
 
 | Metric | Concurrency 1 | Concurrency 5 | Concurrency 10 |
 |---|---:|---:|---:|
-| Local snapshot start | 183.9 ms | 209.8 ms | 249.5 ms |
-| Cross-node snapshot start (c2 → c3) | 874.3 ms | 1054.5 ms | 1408.6 ms |
+| Local snapshot start | 151.6 ms | 167.0 ms | 200.5 ms |
+| Cross-node snapshot start (c2 → c3) | 892.4 ms | 1221.0 ms | 1590.7 ms |
 
 Local snapshot start latency is essentially on par with template start.
 
@@ -247,9 +247,9 @@ In the cross-node scenario, each sample created a unique new snapshot on `c2`, w
 
 | Metric | Concurrency 1 | Concurrency 5 | Concurrency 10 |
 |---|---:|---:|---:|
-| Pause (API return) | 265.6 ms | 332.9 ms | 412.0 ms |
-| Paused package upload ready (`remote_status=ready`) | 1784.7 ms | 1790.1 ms | 2266.3 ms |
-| Total time from pause to upload ready | 2050.4 ms | 2123.0 ms | 2678.3 ms |
+| Pause (API return) | 236.1 ms | 291.0 ms | 429.9 ms |
+| Paused package upload ready (`remote_status=ready`) | 1216.7 ms | 1680.1 ms | 2383.1 ms |
+| Total time from pause to upload ready | 1452.8 ms | 1971.1 ms | 2813.0 ms |
 
 > When the pause API returns, the sandbox can already be resumed locally; attempting to resume it across nodes before upload finishes will return an error.
 >
@@ -259,14 +259,74 @@ In the cross-node scenario, each sample created a unique new snapshot on `c2`, w
 
 | Metric | Concurrency 1 | Concurrency 5 | Concurrency 10 |
 |---|---:|---:|---:|
-| Local resume | 175.4 ms | 244.9 ms | 315.6 ms |
-| Cross-node resume (c2 → c3) | 767.7 ms | 1294.1 ms | 1908.9 ms |
+| Local resume | 197.3 ms | 244.0 ms | 589.9 ms |
+| Cross-node resume (c2 → c3) | 963.1 ms | 1172.4 ms | 1885.5 ms |
 
 **Cubestor's local resume performance is very strong**, thanks to `FOLLOW`-based optimization during local restore: when resuming, unmodified child blocks read directly from the parent volume, leveraging the parent volume's OS Page Cache to significantly boost performance.
 
-## 5. NBD Frontend Results
+## 5. ublk Frontend Results (v0.9.1)
 
-> The NVMe frontend is recommended for production deployments; the NBD frontend cannot automatically reconnect after `cubestord` crashes and restarts.
+> This section reports measurements for the **`ublk`** frontend newly introduced in **`v0.9.1`** (built on Linux `ublk_drv` + `io_uring`, requiring host kernel >= 6.6 with `ublk_drv` and `io_uring` enabled). Like NVMe, `ublk` supports automatic recovery after a `cubestord` crash/restart via `USER_RECOVERY` while delivering stronger overall performance.
+
+Testing the `ublk` frontend requires updating the one-click environment configuration and restarting the `cubestor` and `cubelet` services on all three nodes (`c1`, `c2`, `c3`):
+
+```bash
+sed -i 's/^CUBE_CUBESTOR_FRONTEND=.*/CUBE_CUBESTOR_FRONTEND=ublk/' /usr/local/services/cubetoolbox/.one-click.env
+```
+
+```bash
+systemctl restart cube-sandbox-cubestor cube-sandbox-cubelet
+```
+
+### 5.1 Template Start
+
+| Metric | Concurrency 1 | Concurrency 5 | Concurrency 10 |
+|---|---:|---:|---:|
+| Template start | 125.0 ms | 140.8 ms | 185.6 ms |
+
+`ublk` beats NVMe across every concurrency level, cutting latency by **14.4%** at concurrency 5 (140.8 ms vs 164.4 ms) and reaching 185.6 ms at concurrency 10.
+
+### 5.2 Snapshot Creation
+
+| Metric | Concurrency 1 | Concurrency 5 | Concurrency 10 |
+|---|---:|---:|---:|
+| Snapshot creation (API return) | 180.8 ms | 233.9 ms | 257.4 ms |
+| Snapshot upload ready (`remote_status=ready`) | 1479.7 ms | 1604.4 ms | 2051.8 ms |
+| Total time from snapshot creation to upload ready | 1694.0 ms | 1836.1 ms | 2294.9 ms |
+
+Snapshot creation API return outperforms NVMe at every concurrency level, dropping by **22.1%** at concurrency 10 (257.4 ms vs 330.4 ms), while total upload-ready time drops by **5.0%** (2294.9 ms vs 2415.0 ms).
+
+### 5.3 Snapshot Start
+
+| Metric | Concurrency 1 | Concurrency 5 | Concurrency 10 |
+|---|---:|---:|---:|
+| Local snapshot start | 112.6 ms | 140.9 ms | 185.5 ms |
+| Cross-node snapshot start (c2 → c3) | 848.4 ms | 1266.7 ms | 1564.8 ms |
+
+Local snapshot start under `ublk` is **25.7% / 15.6% / 7.5%** faster than NVMe at concurrency 1 / 5 / 10; cross-node cold start is broadly comparable to NVMe (-4.9% at concurrency 1, -1.6% at concurrency 10).
+
+### 5.4 Pause
+
+| Metric | Concurrency 1 | Concurrency 5 | Concurrency 10 |
+|---|---:|---:|---:|
+| Pause (API return) | 246.0 ms | 287.7 ms | 328.6 ms |
+| Paused package upload ready (`remote_status=ready`) | 1215.0 ms | 1798.0 ms | 2391.9 ms |
+| Total time from pause to upload ready | 1461.0 ms | 2085.7 ms | 2720.5 ms |
+
+While close at low concurrency, `ublk` cuts pause API return by **23.6%** at concurrency 10 (328.6 ms vs 429.9 ms) and total pause-to-upload-ready time by **3.3%** (2720.5 ms vs 2813.0 ms).
+
+### 5.5 Resume
+
+| Metric | Concurrency 1 | Concurrency 5 | Concurrency 10 |
+|---|---:|---:|---:|
+| Local resume | 149.1 ms | 184.5 ms | 222.6 ms |
+| Cross-node resume (c2 → c3) | 863.2 ms | 1207.6 ms | 1787.7 ms |
+
+Local resume shows the largest gain for `ublk` over NVMe: latency drops by **24.4% / 24.4% / 62.3%** at concurrency 1 / 5 / 10, remaining at 222.6 ms even at concurrency 10; cross-node resume is also 10.4% and 5.2% faster at concurrency 1 and 10, respectively.
+
+## 6. NBD Frontend Results
+
+> The `ublk` or `NVMe` frontend is recommended for production deployments; the NBD frontend cannot automatically reconnect after `cubestord` crashes and restarts.
 
 Testing the NBD frontend requires updating the one-click environment configuration and restarting the `cubestor` and `cubelet` services on all three nodes (`c1`, `c2`, `c3`):
 
@@ -278,63 +338,63 @@ sed -i 's/^CUBE_CUBESTOR_FRONTEND=.*/CUBE_CUBESTOR_FRONTEND=nbd/' /usr/local/ser
 systemctl restart cube-sandbox-cubestor cube-sandbox-cubelet
 ```
 
-### 5.1 Template Start
+### 6.1 Template Start
 
 | Metric | Concurrency 1 | Concurrency 5 | Concurrency 10 |
 |---|---:|---:|---:|
-| Template start | 185.8 ms | 193.4 ms | 232.0 ms |
+| Template start | 142.6 ms | 167.8 ms | 201.6 ms |
 
-Template start in NBD mode is essentially at the same level as NVMe, averaging 232.0 ms at concurrency 10.
-
-### 5.2 Snapshot Creation
+### 6.2 Snapshot Creation
 
 | Metric | Concurrency 1 | Concurrency 5 | Concurrency 10 |
 |---|---:|---:|---:|
-| Snapshot creation (API return) | 214.2 ms | 274.9 ms | 318.3 ms |
-| Snapshot upload ready (`remote_status=ready`) | 1165.3 ms | 1546.6 ms | 1889.1 ms |
-| Total time from snapshot creation to upload ready | 1379.5 ms | 1821.5 ms | 2207.4 ms |
+| Snapshot creation (API return) | 205.2 ms | 260.9 ms | 274.3 ms |
+| Snapshot upload ready (`remote_status=ready`) | 1485.2 ms | 1504.1 ms | 2110.0 ms |
+| Total time from snapshot creation to upload ready | 1747.1 ms | 1769.6 ms | 2396.6 ms |
 
 > When the snapshot creation API returns, the snapshot can already be used locally; attempting to use it across nodes before upload finishes will return an error.
 >
 > Cross-node snapshot usage requires waiting until snapshot upload is ready (`remote_status=ready`).
 
-### 5.3 Snapshot Start
+### 6.3 Snapshot Start
 
 | Metric | Concurrency 1 | Concurrency 5 | Concurrency 10 |
 |---|---:|---:|---:|
-| Local snapshot start | 192.6 ms | 206.1 ms | 212.1 ms |
-| Cross-node snapshot start (c2 → c3) | 1082.8 ms | 1207.7 ms | 1494.2 ms |
+| Local snapshot start | 131.8 ms | 161.2 ms | 186.5 ms |
+| Cross-node snapshot start (c2 → c3) | 827.8 ms | 998.4 ms | 1144.2 ms |
 
 Local snapshot start latency is essentially on par with template start.
 
-### 5.4 Pause
+### 6.4 Pause
 
 | Metric | Concurrency 1 | Concurrency 5 | Concurrency 10 |
 |---|---:|---:|---:|
-| Pause (API return) | 280.8 ms | 304.0 ms | 417.9 ms |
-| Paused package upload ready (`remote_status=ready`) | 1215.9 ms | 1609.8 ms | 1879.8 ms |
-| Total time from pause to upload ready | 1496.7 ms | 1913.8 ms | 2297.7 ms |
+| Pause (API return) | 277.7 ms | 342.1 ms | 383.7 ms |
+| Paused package upload ready (`remote_status=ready`) | 1223.8 ms | 1687.2 ms | 1934.5 ms |
+| Total time from pause to upload ready | 1501.5 ms | 2029.3 ms | 2318.2 ms |
 
 > When the pause API returns, the sandbox can already be resumed locally; attempting to resume it across nodes before upload finishes will return an error.
 >
 > Cross-node resume requires waiting until the paused package upload is ready (`remote_status=ready`).
 
-### 5.5 Resume
+### 6.5 Resume
 
 | Metric | Concurrency 1 | Concurrency 5 | Concurrency 10 |
 |---|---:|---:|---:|
-| Local resume | 183.8 ms | 237.5 ms | 297.5 ms |
-| Cross-node resume (c2 → c3) | 821.9 ms | 1141.9 ms | 2506.1 ms |
+| Local resume | 205.5 ms | 444.7 ms | 323.8 ms |
+| Cross-node resume (c2 → c3) | 839.2 ms | 1051.7 ms | 1461.3 ms |
 
 Local resume reads directly from the full warm image retained in the `local` tier.
 
-## 6. Conclusions and Recommendations
+## 7. Conclusions and Recommendations
 
-- **The local tiered architecture ensures low latency and high concurrency scalability.** Under both frontends, local template start (185–243 ms), local snapshot start (184–250 ms), snapshot API (207–332 ms), pause API (266–418 ms), and local resume (175–316 ms) all scaled smoothly across concurrency 1 → 10.
-- **Cross-node capabilities passed full verification.** Snapshots created on `c2` cold-started cleanly on `c3`, and sandboxes paused on `c2` were scheduled and resumed on `c3`. All 36 test cells achieved 10/10 valid samples with zero scheduling or device leftovers.
-- **`NVMe` is recommended as the default frontend.**
-  - On the local lifecycle path, NVMe and NBD perform virtually identically;
-  - Operationally, NVMe supports automatic kernel reconnection after an unexpected `cubestord` restart and does not require pre-configuring NBD's `nbds_max` device count limit.
+- **The local tiered architecture ensures low latency and high concurrency scalability.** Under `v0.9.1` with the `ublk` frontend, local template start (125.0–185.6 ms), local snapshot start (112.6–185.5 ms), snapshot API (180.8–257.4 ms), pause API (246.0–328.6 ms), and local resume (149.1–222.6 ms) all scale smoothly across concurrency 1 → 10.
+- **In `v0.9.1`, `ublk` shows a clear high-concurrency advantage over `NVMe`.** At concurrency 10, `ublk` cuts local resume from 589.9 ms to 222.6 ms (**-62.3%**), pause API latency from 429.9 ms to 328.6 ms (**-23.6%**), snapshot creation API latency from 330.4 ms to 257.4 ms (**-22.1%**), and local snapshot start to 185.5 ms (**-7.5%**).
+- **Cross-node capabilities passed full verification.** Snapshots created on `c2` cold-started cleanly on `c3`, and sandboxes paused on `c2` were scheduled and resumed on `c3`. All test cells achieved 10/10 valid samples with zero scheduling or device leftovers.
+- **Frontend selection**:
+  - **Prefer `ublk`**: On hosts running Linux 6.6+ with `ublk_drv` and `io_uring` enabled (such as the default `v0.9.1` PVM kernel), `ublk` provides the best latency and high-concurrency scalability while supporting automatic recovery after `cubestord` restarts via `USER_RECOVERY`;
+  - **Keep default `nvme` for broader compatibility**: If the host kernel lacks `ublk_drv`, or if you prefer unprivileged `cubestord` pods in Kubernetes deployments, stay with the default `nvme` frontend, which also reconnects automatically after `cubestord` restarts without requiring pre-configured `nbds_max` limits;
+  - **Avoid `nbd` in production**: It does not automatically reconnect after an unexpected `cubestord` restart.
 - **Asynchronous upload readiness constraint.** Synchronous API returns for snapshot and pause only indicate that local commit has completed; cross-node consumption must wait for `remote_status=ready`.
 
 For full Cubestor deployment, local quota reclamation, and troubleshooting instructions, see [Cubestor service configuration](/guide/cross-node-snapshot/cubestor).

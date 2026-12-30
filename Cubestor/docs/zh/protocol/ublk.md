@@ -23,7 +23,7 @@ ublk 前端基于内核 `ublk_drv` 和 `io_uring`，把卷直接暴露为本机 
 - 一块线程本地可复用 I/O 缓冲区，配合 `UBLK_F_USER_COPY`（按内核编码的偏移直接对 `/dev/ublkcN` 做 `pread` / `pwrite`）。
 - 一个本地定时器堆，用于限流延迟重试。
 
-设备的硬件队列（`io-queues`，默认 8，上限为在线 CPU 数）按当前负载分配到工作线程上，因此单进程可以托管数千块 `/dev/ublkbN` 设备而不会导致线程数膨胀。请求在所属工作线程上内联执行，热路径无跨线程切换；触发限流时挂到本地定时器堆异步重试，不在工作线程里 `sleep`，不阻塞同线程上的其他设备。
+设备的硬件队列（`io-queues`，默认 4，上限为 `min(在线 CPU 数, threads)`）按当前负载分配到工作线程上，因此单进程可以托管数千块 `/dev/ublkbN` 设备而不会导致线程数膨胀。请求在所属工作线程上内联执行，热路径无跨线程切换；触发限流时挂到本地定时器堆异步重试，不在工作线程里 `sleep`，不阻塞同线程上的其他设备。
 
 ## 块设备参数与支持的操作
 
@@ -32,7 +32,7 @@ ublk 前端基于内核 `ublk_drv` 和 `io_uring`，把卷直接暴露为本机 
 | 逻辑块大小 | 卷最小块大小（2 的幂，`512`..=宿主页大小） |
 | 物理 / 最优块大小 | 卷首选块大小，并向下钳位到不超过 `max_io_bytes` 的最大 2 的幂 |
 | `max_io_bytes` | 最大 512 KiB |
-| `io-queues` | 默认 8（至少 1，上限为在线 CPU 数） |
+| `io-queues` | 默认 4（`1..=128`，运行时上限为 `min(在线 CPU 数, threads)`） |
 | `queue-depth` | 默认 16（每个硬件队列 `1..=1024`） |
 
 只读导出设置 `UBLK_ATTR_READ_ONLY`。可写导出按会话能力通告 `UBLK_ATTR_VOLATILE_CACHE` 与 `UBLK_ATTR_FUA`，并通过 `UBLK_PARAM_TYPE_DISCARD` 通告写零能力（`max_write_zeroes_sectors = max_sectors`，`max_discard_sectors = 0`）。
@@ -53,7 +53,7 @@ ublk 前端基于内核 `ublk_drv` 和 `io_uring`，把卷直接暴露为本机 
 
 ## 本机回环控制协议
 
-TCP 回环监听接受行文本命令（单行最长 4096 字节，最多 64 个并发控制连接，60 秒读写超时）：
+TCP 回环监听接受行文本命令（单行最长 4096 字节，固定 8–32 个控制工作线程 + 默认 512 有界排队队列，由 `[common] accept-queue` 统一控制队列长度与 TCP `listen` backlog；队满返回 `error busy` 并计入 `cubestor_ublk_control_rejected_total`，服务端命令读写超时 5 秒、客户端 RPC 总超时 60 秒）：
 
 | 命令 | 参数 | 用途 |
 | --- | --- | --- |

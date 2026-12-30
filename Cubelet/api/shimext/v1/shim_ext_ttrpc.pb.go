@@ -9,6 +9,11 @@ import (
 
 type ShimExtServiceService interface {
 	HotplugVirtioFs(context.Context, *HotplugVirtioFsRequest) (*HotplugVirtioFsResponse, error)
+	SnapshotPause(context.Context, *SnapshotPauseRequest) (*SnapshotPauseResponse, error)
+	Snapshot(context.Context, *SnapshotRequest) (*SnapshotResponse, error)
+	SnapshotResume(context.Context, *SnapshotResumeRequest) (*SnapshotResumeResponse, error)
+	SnapshotRenew(context.Context, *SnapshotRenewRequest) (*SnapshotRenewResponse, error)
+	PauseSnapshotResume(context.Context, *PauseSnapshotResumeRequest) (*PauseSnapshotResumeResponse, error)
 }
 
 func RegisterShimExtServiceService(srv *ttrpc.Server, svc ShimExtServiceService) {
@@ -20,6 +25,41 @@ func RegisterShimExtServiceService(srv *ttrpc.Server, svc ShimExtServiceService)
 					return nil, err
 				}
 				return svc.HotplugVirtioFs(ctx, &req)
+			},
+			"SnapshotPause": func(ctx context.Context, unmarshal func(interface{}) error) (interface{}, error) {
+				var req SnapshotPauseRequest
+				if err := unmarshal(&req); err != nil {
+					return nil, err
+				}
+				return svc.SnapshotPause(ctx, &req)
+			},
+			"Snapshot": func(ctx context.Context, unmarshal func(interface{}) error) (interface{}, error) {
+				var req SnapshotRequest
+				if err := unmarshal(&req); err != nil {
+					return nil, err
+				}
+				return svc.Snapshot(ctx, &req)
+			},
+			"SnapshotResume": func(ctx context.Context, unmarshal func(interface{}) error) (interface{}, error) {
+				var req SnapshotResumeRequest
+				if err := unmarshal(&req); err != nil {
+					return nil, err
+				}
+				return svc.SnapshotResume(ctx, &req)
+			},
+			"SnapshotRenew": func(ctx context.Context, unmarshal func(interface{}) error) (interface{}, error) {
+				var req SnapshotRenewRequest
+				if err := unmarshal(&req); err != nil {
+					return nil, err
+				}
+				return svc.SnapshotRenew(ctx, &req)
+			},
+			"PauseSnapshotResume": func(ctx context.Context, unmarshal func(interface{}) error) (interface{}, error) {
+				var req PauseSnapshotResumeRequest
+				if err := unmarshal(&req); err != nil {
+					return nil, err
+				}
+				return svc.PauseSnapshotResume(ctx, &req)
 			},
 		},
 	})
@@ -38,6 +78,46 @@ func NewShimExtServiceClient(client *ttrpc.Client) ShimExtServiceService {
 func (c *shimextserviceClient) HotplugVirtioFs(ctx context.Context, req *HotplugVirtioFsRequest) (*HotplugVirtioFsResponse, error) {
 	var resp HotplugVirtioFsResponse
 	if err := c.client.Call(ctx, "cube.shim.ext.v1.ShimExtService", "HotplugVirtioFs", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *shimextserviceClient) SnapshotPause(ctx context.Context, req *SnapshotPauseRequest) (*SnapshotPauseResponse, error) {
+	var resp SnapshotPauseResponse
+	if err := c.client.Call(ctx, "cube.shim.ext.v1.ShimExtService", "SnapshotPause", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *shimextserviceClient) Snapshot(ctx context.Context, req *SnapshotRequest) (*SnapshotResponse, error) {
+	var resp SnapshotResponse
+	if err := c.client.Call(ctx, "cube.shim.ext.v1.ShimExtService", "Snapshot", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *shimextserviceClient) SnapshotResume(ctx context.Context, req *SnapshotResumeRequest) (*SnapshotResumeResponse, error) {
+	var resp SnapshotResumeResponse
+	if err := c.client.Call(ctx, "cube.shim.ext.v1.ShimExtService", "SnapshotResume", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *shimextserviceClient) SnapshotRenew(ctx context.Context, req *SnapshotRenewRequest) (*SnapshotRenewResponse, error) {
+	var resp SnapshotRenewResponse
+	if err := c.client.Call(ctx, "cube.shim.ext.v1.ShimExtService", "SnapshotRenew", req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *shimextserviceClient) PauseSnapshotResume(ctx context.Context, req *PauseSnapshotResumeRequest) (*PauseSnapshotResumeResponse, error) {
+	var resp PauseSnapshotResumeResponse
+	if err := c.client.Call(ctx, "cube.shim.ext.v1.ShimExtService", "PauseSnapshotResume", req, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil

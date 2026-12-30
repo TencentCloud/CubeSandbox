@@ -5,7 +5,12 @@
 package cubebox
 
 import (
+	"slices"
 	"testing"
+
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
+	cubeboxpb "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	imagespb "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
 )
 
 func TestBindLaunchAncestorOnceDoesNotOverwrite(t *testing.T) {
@@ -73,5 +78,96 @@ func TestNilAndEmptyLineageResolveEmpty(t *testing.T) {
 	empty := &CubeBox{MemoryLineage: &MemoryLineage{}}
 	if empty.RuntimeBaseID() != "" || empty.RestoreBaseID() != "" || empty.LaunchAncestorID() != "" {
 		t.Fatal("empty lineage must resolve no bases")
+	}
+}
+
+func TestRecoveryMemorySourcesNormalizesAndDeduplicates(t *testing.T) {
+	cb := &CubeBox{
+		MemoryLineage: &MemoryLineage{
+			RollbackGuards: []string{" snap-a ", "", "snap-b", "snap-a", "   "},
+			Restore:        &MemoryBase{SnapshotID: " snap-b "},
+		},
+	}
+	got := cb.RecoveryMemorySources()
+	want := []string{"snap-a", "snap-b"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("RecoveryMemorySources() = %v, want %v", got, want)
+	}
+	// Original persisted slice must not be mutated.
+	if len(cb.MemoryLineage.RollbackGuards) != 5 || cb.MemoryLineage.RollbackGuards[0] != " snap-a " {
+		t.Fatalf("original RollbackGuards mutated: %v", cb.MemoryLineage.RollbackGuards)
+	}
+
+	cb.MemoryLineage.Restore = &MemoryBase{SnapshotID: " snap-c "}
+	got = cb.RecoveryMemorySources()
+	want = []string{"snap-a", "snap-b", "snap-c"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Fatalf("RecoveryMemorySources() = %v, want %v", got, want)
+	}
+}
+
+func TestRecoverySharedImageVolumes(t *testing.T) {
+	var nilBox *CubeBox
+	if got := nilBox.RecoverySharedImageVolumes(); len(got) != 0 {
+		t.Fatalf("nil CubeBox returned %v, want empty", got)
+	}
+
+	cb := &CubeBox{
+		Metadata: Metadata{
+			Config: &cubeboxpb.ContainerConfig{
+				Image: &imagespb.ImageSpec{
+					StorageMedia: imagespb.ImageStorageMediaType_ext4.String(),
+					Annotations: map[string]string{
+						constants.MasterAnnotationRootfsImageVolume: " img-rfs-b ",
+					},
+				},
+			},
+		},
+	}
+	cb.AddContainer(&Container{
+		Metadata: Metadata{
+			ID: "c1",
+			Config: &cubeboxpb.ContainerConfig{
+				Image: &imagespb.ImageSpec{
+					StorageMedia: imagespb.ImageStorageMediaType_ext4.String(),
+					Annotations: map[string]string{
+						constants.MasterAnnotationRootfsImageVolume: "img-rfs-a",
+					},
+				},
+			},
+		},
+	})
+	cb.AddContainer(&Container{
+		Metadata: Metadata{
+			ID: "c2",
+			Config: &cubeboxpb.ContainerConfig{
+				Image: &imagespb.ImageSpec{
+					StorageMedia: imagespb.ImageStorageMediaType_ext4.String(),
+					Annotations: map[string]string{
+						constants.MasterAnnotationRootfsImageVolume: "img-rfs-a",
+					},
+				},
+			},
+		},
+	})
+	// Non-ext4 image with annotation must be ignored.
+	cb.AddContainer(&Container{
+		Metadata: Metadata{
+			ID: "c3",
+			Config: &cubeboxpb.ContainerConfig{
+				Image: &imagespb.ImageSpec{
+					StorageMedia: imagespb.ImageStorageMediaType_docker.String(),
+					Annotations: map[string]string{
+						constants.MasterAnnotationRootfsImageVolume: "img-rfs-ignored",
+					},
+				},
+			},
+		},
+	})
+
+	got := cb.RecoverySharedImageVolumes()
+	want := []string{"img-rfs-a", "img-rfs-b"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("RecoverySharedImageVolumes() = %v, want %v", got, want)
 	}
 }

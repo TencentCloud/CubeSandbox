@@ -73,14 +73,14 @@ func (l *local) getEnvdHTTPClient() *http.Client {
 	return newEnvdHTTPClient()
 }
 
+var stopHookHTTPClient = &http.Client{Transport: telnet.NewProbeTransport()}
+
 func newEnvdHTTPClient() *http.Client {
 	return &http.Client{
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
-		Transport: &http.Transport{
-			DisableKeepAlives: true,
-		},
+		Transport: telnet.NewProbeTransport(),
 	}
 }
 
@@ -533,7 +533,7 @@ func doStopHooks(ctx context.Context, ci *cubeboxstore.Container, handler *cubeb
 	}
 	log.G(ctx).Debugf("%s [%s] doStopHooks:%v", action, ci.IP, req)
 
-	client := &http.Client{}
+	client := stopHookHTTPClient
 	res, err := client.Do(req)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {

@@ -30,11 +30,15 @@ const NQN_MAX: usize = 223;
 const SUCCESS: u16 = 0;
 const INVALID_PARAM: u16 = 0x182 | 0x4000;
 const CTRL_BUSY: u16 = 0x181 | 0x4000;
+/// Non-DNR `NVME_SC_CONNECT_CTRL_BUSY` for transient backend open failures so
+/// Linux NVMe-oF initiators treat outages as retryable rather than misconfigured.
+const CTRL_BUSY_TRANSIENT: u16 = 0x181;
 
 pub struct Target {
     backend: Arc<dyn Backend>,
     readonly: bool,
     max_io_queues: u16,
+    max_transfer: usize,
     pub traddr: String,
     pub trsvcid: String,
     next_cntlid: AtomicU16,
@@ -50,6 +54,7 @@ pub struct Controller {
     pub session: Option<Arc<dyn Session>>,
     pub blocks: u64,
     pub writable: bool,
+    pub max_transfer: usize,
     pub alive: AtomicBool,
     regs: Mutex<Regs>,
     allowed_io_queues: AtomicU16,
@@ -66,7 +71,6 @@ struct Regs {
     cap: u64,
 }
 
-#[derive(Clone)]
 pub struct AttachedQueue {
     pub controller: Arc<Controller>,
     pub qid: u16,
@@ -87,17 +91,23 @@ impl Target {
         backend: Arc<dyn Backend>,
         readonly: bool,
         max_io_queues: u16,
+        max_transfer: usize,
         bound: SocketAddr,
     ) -> Arc<Self> {
         Arc::new(Self {
             backend,
             readonly,
             max_io_queues: max_io_queues.max(1),
+            max_transfer,
             traddr: bound.ip().to_string(),
             trsvcid: bound.port().to_string(),
             next_cntlid: AtomicU16::new(1),
             controllers: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn max_transfer(&self) -> usize {
+        self.max_transfer
     }
 
     pub fn connect(&self, sqe: &[u8; 64], data: &[u8]) -> ConnectResult {
@@ -185,10 +195,24 @@ impl Target {
                 }
                 Err(err) => {
                     observe::info(format_args!("nvme open {export} failed: {err}"));
+                    let permanent = matches!(
+                        err.errno,
+                        libc::ENOENT
+                            | libc::EINVAL
+                            | libc::EROFS
+                            | libc::ENAMETOOLONG
+                            | libc::EACCES
+                            | libc::EPERM
+                    );
+                    let (status, dw0) = if permanent {
+                        (INVALID_PARAM, 256 << 16 | 1)
+                    } else {
+                        (CTRL_BUSY_TRANSIENT, 0)
+                    };
                     return ConnectResult {
                         cid,
-                        status: INVALID_PARAM,
-                        dw0: 256 << 16 | 1,
+                        status,
+                        dw0,
                         queue: None,
                     };
                 }
@@ -213,6 +237,7 @@ impl Target {
             session,
             blocks,
             writable,
+            max_transfer: self.max_transfer,
             alive: AtomicBool::new(true),
             regs: Mutex::new(Regs {
                 cc: 0,

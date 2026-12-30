@@ -192,6 +192,21 @@ local function validate_policy(p)
         end
         local match_ok, match_err = validate_match_tuples(r.match, i, identities)
         if not match_ok then return false, match_err end
+        -- Persist the canonical identity so request matching sees the same
+        -- host/sni that conflict detection used. "1.2.3.4/32" becomes
+        -- "1.2.3.4"; a trailing DNS dot is stripped.
+        for _, field in ipairs({ "host", "sni" }) do
+            local raw = r.match[field]
+            if raw ~= nil then
+                local identity, identity_err = normalize_identity(raw)
+                if not identity then
+                    return false, string.format(
+                        "rules[%d].match.%s %q is invalid: %s",
+                        i, field, tostring(raw), identity_err or "empty")
+                end
+                r.match[field] = identity
+            end
+        end
         if type(r.action) ~= "table" then
             return false, "rules[" .. i .. "].action required (object)"
         end

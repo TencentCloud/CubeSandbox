@@ -101,11 +101,12 @@ type EgressSessionDump struct {
 }
 
 type IngressSessionDump struct {
-	Key       SessionKeyDump `json:"key"`
-	Version   uint32         `json:"version"`
-	VMIP      string         `json:"vm_ip"`
-	VMIfindex uint32         `json:"vm_ifindex,omitempty"`
-	VMPort    uint16         `json:"vm_port"`
+	Key        SessionKeyDump `json:"key"`
+	Version    uint32         `json:"version"`
+	VMIP       string         `json:"vm_ip"`
+	VMIfindex  uint32         `json:"vm_ifindex,omitempty"`
+	VMPort     uint16         `json:"vm_port"`
+	L3Fallback uint8          `json:"l3_fallback"`
 }
 
 type PolicyMapDump struct {
@@ -203,6 +204,7 @@ var businessMapDumpOrder = []string{
 	MapNameIngressSessions,
 	mapNameSNATIPList,
 	MapNameGlobalDenyOut,
+	MapNameDNSLearnIPChk,
 	MapNameAllowOutV3,
 	MapNameDenyOut,
 	MapNameDNSAllowV2,
@@ -220,6 +222,7 @@ var businessMapDumpers = map[string]businessMapDumper{
 	MapNameIngressSessions:      dumpIngressSessions,
 	mapNameSNATIPList:           dumpSNATIPList,
 	MapNameGlobalDenyOut:        dumpGlobalDenyOut,
+	MapNameDNSLearnIPChk:        dumpDNSLearnIPChkMap,
 	MapNameAllowOutV3:           dumpAllowOutV3,
 	MapNameDenyOut:              dumpDenyOut,
 	MapNameDNSAllowV2:           dumpDNSAllow,
@@ -479,11 +482,12 @@ func dumpIngressSessions(opts DumpOptions, _ uint64) (any, error) {
 			continue
 		}
 		entries = append(entries, IngressSessionDump{
-			Key:       dumpSessionKey(key),
-			Version:   value.Version,
-			VMIP:      uint32ToIP(value.VMIP).String(),
-			VMIfindex: vmIfindex,
-			VMPort:    ntohs(value.VMPort),
+			Key:        dumpSessionKey(key),
+			Version:    value.Version,
+			VMIP:       uint32ToIP(value.VMIP).String(),
+			VMIfindex:  vmIfindex,
+			VMPort:     ntohs(value.VMPort),
+			L3Fallback: value.L3Fallback,
 		})
 	}
 	return entries, wrapIterErr(iter.Err(), MapNameIngressSessions)
@@ -573,6 +577,10 @@ func dumpLPMCIDRV3(key lpmKeyV3) string {
 		return fmt.Sprintf("%s/%d:%d", uint32ToIP(key.IP).String(), key.Prefixlen, ntohsPort(key.Port))
 	}
 	return fmt.Sprintf("%s/%d", uint32ToIP(key.IP).String(), key.Prefixlen)
+}
+
+func dumpDNSLearnIPChkMap(_ DumpOptions, _ uint64) (any, error) {
+	return dumpDNSLearnIPChk()
 }
 
 func dumpGlobalDenyOut(_ DumpOptions, _ uint64) (any, error) {

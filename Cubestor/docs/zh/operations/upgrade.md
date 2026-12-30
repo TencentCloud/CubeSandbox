@@ -37,7 +37,7 @@
 
 **设计变更：缓存模板。** [全局头](../design/volume-format.md#全局头)现在保存克隆和新建本地副本使用的缓存模板。模板使用 v1 原先未用的字节，无需迁移数据、升级格式版本或新增特性位。升级和 `sync` 都不会把已有本地头的覆盖值写入模板。模板为零时，新副本继承守护进程默认值，已有本地副本保留原设置。
 
-回滚前，用当前版本的 `cubestorcli info` 分别记录模板和本地覆盖值。旧版工具可能忽略模板，或在重写全局头时将模板字段清零。不支持本地缓存设置的版本还会忽略本地覆盖值，`check --fix` 重建本地头时也可能将其清零。回滚到这些版本前，从配置文件中移除 `local-cache-policy`、`local-cache-writebehind-threshold` 和 `local-cache-writebehind-threads-max`，并从守护进程和 CLI 命令中移除对应参数。
+回滚前，用当前版本的 `cubestorcli info` 分别记录模板和本地覆盖值。旧版工具可能忽略模板，或在重写全局头时将模板字段清零。不支持本地缓存设置的版本还会忽略本地覆盖值，`check --fix` 重建本地头时也可能将其清零。回滚到这些版本前，从配置文件中移除 `local-cache-policy`、`local-cache-writebehind-threshold`、`local-cache-writebehind-threads-max`、`local-cache-writebehind-max-age-ms` 和 `local-cache-writebehind-max-dirty`，并从守护进程和 CLI 命令中移除对应参数。
 
 重新升级后，用 `info` 核对之前记录的值。若模板丢失，可在[克隆新卷](cubestorcli.md#clone)时显式指定模板。若需在重建的 overlay 本地层上恢复本机覆盖值，请在 `attach` 前将参数传给 [`prepare`](cubestorcli.md#prepare)。这两个命令都不会就地修改已有本地层。
 

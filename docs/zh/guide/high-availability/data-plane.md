@@ -40,12 +40,12 @@ lang: zh-CN
 | --- | --- | --- | --- |
 | 运行时读写速度 | 本地盘速度 | **本地 XFS 读写，接近本地盘** | FUSE 直写共享层 + 本地读缓存 |
 | 暂停后跨机恢复（保留内存） | 不支持 | **支持**（后台异步同步到共享层） | **支持** |
-| 机器宕机后跨机冷重建 | 不支持 | **支持**（需非 `Never` 且无宿主机挂载） | **支持**（同左） |
+| 机器宕机后跨机冷重建 | 不支持 | **支持**（默认开启；排除 `Never` 与宿主机挂载） | **支持**（同左） |
 | 存储进程重启对沙箱的影响 | 无独立进程 | **`nvme` 模式内核自动重连，沙箱不中断**；`nbd` 会中断 | FUSE 重启会中断活跃沙箱 |
 | 生产外部高可用依赖 | 无 | **独立的高可用元数据引擎**（不能和业务 Redis 共用）+ **外部 S3/COS** | 同左 |
 
 4. **沙箱自愈与容灾层（三条恢复路径）**
-   - **本机自动拉起**：v0.9.0 起 `Cubelet` 状态持久化在磁盘上。只重启 `Cubelet` 进程时，沙箱照常运行不中断；哪怕宿主机断电重启，配了 `restartPolicy`（`OnFailure` / `Always`）的沙箱也会自动原地冷重启。
+   - **本机自动拉起**：v0.9.0 起 `Cubelet` 状态持久化在磁盘上。只重启 `Cubelet` 进程时，沙箱照常运行不中断；哪怕宿主机断电重启，沙箱也会按默认的 `OnFailure` 策略自动原地冷重启。
    - **跨机热恢复（Resume）**：暂停且快照已同步到共享层的沙箱，如果原节点离线或满了，会自动挑一台同机型节点**带内存一起恢复**。
    - **宕机冷重建（Evacuate）**：计算节点彻底挂掉后，由运维确认断电并执行驱逐命令，在健康节点上**保留原 `sandboxID` 冷启动重建**（从最新已同步快照或原模板启动）。
 
@@ -193,7 +193,8 @@ cubemastercli tpl create-from-image \
   --probe 49999 \
   --backend cubestor
 
-# 2. 新节点加入后提前预热常用模板，避免故障切换时现拉镜像超时
+# 2. 可选：同构 Cubestor 新节点可直接复用共享镜像与模板，无需逐个 redo；
+#    仅在引入新 CPU/内核兼容组，或希望 jfs/xfs 节点不等自动 backfill 立即预热时执行：
 cubemastercli tpl redo --template-id <template-id> --node <new-node-id>
 ```
 
@@ -238,8 +239,8 @@ cubeopscli machine-type create intel-prod-pool \
   --nodes node-1,node-2,node-3
 ```
 
-2. **给重要业务开启自动重启与自动暂停恢复**
-   - 配 `restartPolicy: "OnFailure"`（或 `"Always"`）和 `livenessProbe`：进程崩溃、宿主机重启时自动拉起，机器永久宕机时也能被 `evacuate` 跨机冷重建。
+2. **配置自动暂停恢复与按需探活**
+   - 异常自动重启默认已开启（`restartPolicy: "OnFailure"`）：沙箱崩溃、宿主机重启时会自动拉起，机器永久宕机时也可通过 `evacuate` 跨机冷重建。如需检测业务进程卡死，可按需添加 `livenessProbe`。
    - 配 `lifecycle: {"on_timeout": "pause", "auto_resume": true}`：空闲自动保存快照，新请求进来时自动唤醒（原节点不可用则跨机唤醒）。
 
 ```python
@@ -252,8 +253,7 @@ sbx = Sandbox.create(
         "on_timeout": "pause",
         "auto_resume": True,
     },
-    # 可通过 REST / 高级参数额外开启自动重启与存活探针：
-    # restartPolicy="OnFailure",
+    # 默认已开启 OnFailure 自动重启；可按需调整退避或添加业务存活探针：
     # restartBackoff={"initialIntervalSecond": 10, "multiplier": 2, "maxIntervalSecond": 300, "maxRestarts": 5},
     # livenessProbe={"httpGet": {"path": "/health", "port": 8080}, "initialDelaySecond": 30, "periodSecond": 10, "failureThreshold": 3},
 )
