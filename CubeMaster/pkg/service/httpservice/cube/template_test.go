@@ -129,8 +129,14 @@ func TestFilesystemQosAnnotationRemainsCallerManaged(t *testing.T) {
 	assert.Equal(t, filesystemQos, req.Annotations[constants.CubeAnnotationsFSQos])
 }
 
-func TestSanitizeTemplateCreateRequestStripsArtifactTokenAndInjectSecrets(t *testing.T) {
-	req := &types.CreateCubeSandboxReq{
+func sampleCredentialBearingCreateRequest(templateID string) *types.CreateCubeSandboxReq {
+	return &types.CreateCubeSandboxReq{
+		Request: &types.Request{RequestID: "req-preview"},
+		Annotations: map[string]string{
+			constants.CubeAnnotationAppSnapshotTemplateID: templateID,
+			constants.CubeAnnotationsNetWork:              `{"Qos":{"BandWidth":{"Size":1250000,"RefillTime":100}}}`,
+			constants.CubeAnnotationsBlkQos:               `{"bandwidth":{"size":67108864,"refill_time":1000}}`,
+		},
 		Containers: []*types.Container{{
 			Image: &types.ImageSpec{
 				Token: "image-token",
@@ -155,18 +161,21 @@ func TestSanitizeTemplateCreateRequestStripsArtifactTokenAndInjectSecrets(t *tes
 			}},
 		},
 	}
+}
 
-	sanitized, err := sanitizeTemplateCreateRequest(req)
-	assert.NoError(t, err)
-	assert.Equal(t, "download-secret", req.Containers[0].Image.Annotations[constants.CubeAnnotationRootfsArtifactToken])
-	assert.Equal(t, "upstream-secret", req.CubeNetworkConfig.Rules[0].Action.Inject[0].Secret)
-	assert.Empty(t, sanitized.Containers[0].Image.Token)
-	assert.NotContains(t, sanitized.Containers[0].Image.Annotations, constants.CubeAnnotationRootfsArtifactToken)
-	assert.NotContains(t, sanitized.Containers[0].Image.Annotations, constants.CubeAnnotationRootfsArtifactURL)
-	assert.NotContains(t, sanitized.Containers[0].Image.Annotations, constants.CubeAnnotationRootfsArtifactDirectURL)
-	assert.NotContains(t, sanitized.Containers[0].Image.Annotations, constants.CubeAnnotationsImageToken)
-	assert.Equal(t, "rfs-1", sanitized.Containers[0].Image.Annotations[constants.CubeAnnotationRootfsArtifactID])
-	assert.Empty(t, sanitized.CubeNetworkConfig.Rules[0].Action.Inject[0].Secret)
+func assertCreateRequestCredentialsRedacted(t *testing.T, got, orig *types.CreateCubeSandboxReq) {
+	t.Helper()
+	assert.Equal(t, "download-secret", orig.Containers[0].Image.Annotations[constants.CubeAnnotationRootfsArtifactToken])
+	assert.Equal(t, "upstream-secret", orig.CubeNetworkConfig.Rules[0].Action.Inject[0].Secret)
+	assert.NotContains(t, got.Annotations, constants.CubeAnnotationsNetWork)
+	assert.NotContains(t, got.Annotations, constants.CubeAnnotationsBlkQos)
+	assert.Empty(t, got.Containers[0].Image.Token)
+	assert.NotContains(t, got.Containers[0].Image.Annotations, constants.CubeAnnotationRootfsArtifactToken)
+	assert.NotContains(t, got.Containers[0].Image.Annotations, constants.CubeAnnotationRootfsArtifactURL)
+	assert.NotContains(t, got.Containers[0].Image.Annotations, constants.CubeAnnotationRootfsArtifactDirectURL)
+	assert.NotContains(t, got.Containers[0].Image.Annotations, constants.CubeAnnotationsImageToken)
+	assert.Equal(t, "rfs-1", got.Containers[0].Image.Annotations[constants.CubeAnnotationRootfsArtifactID])
+	assert.Empty(t, got.CubeNetworkConfig.Rules[0].Action.Inject[0].Secret)
 }
 
 func TestDeleteTemplateMapsAttemptInProgressToConflict(t *testing.T) {
@@ -291,15 +300,10 @@ func TestGetTemplateIncludeRequest(t *testing.T) {
 			},
 		}, nil
 	}
+	var storedReq *types.CreateCubeSandboxReq
 	getTemplateRequestFn = func(ctx context.Context, templateID string) (*types.CreateCubeSandboxReq, error) {
-		return &types.CreateCubeSandboxReq{
-			Request: &types.Request{RequestID: "req-preview"},
-			Annotations: map[string]string{
-				constants.CubeAnnotationAppSnapshotTemplateID: templateID,
-				constants.CubeAnnotationsNetWork:              `{"Qos":{"BandWidth":{"Size":1250000,"RefillTime":100}}}`,
-				constants.CubeAnnotationsBlkQos:               `{"bandwidth":{"size":67108864,"refill_time":1000}}`,
-			},
-		}, nil
+		storedReq = sampleCredentialBearingCreateRequest(templateID)
+		return storedReq, nil
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/cube/template?template_id=tpl-include&include_request=true", nil)
@@ -313,8 +317,7 @@ func TestGetTemplateIncludeRequest(t *testing.T) {
 	assert.Equal(t, int(errorcode.ErrorCode_Success), got.Ret.RetCode)
 	if assert.NotNil(t, got.CreateRequest) {
 		assert.Equal(t, "tpl-include", got.CreateRequest.Annotations[constants.CubeAnnotationAppSnapshotTemplateID])
-		assert.NotContains(t, got.CreateRequest.Annotations, constants.CubeAnnotationsNetWork)
-		assert.NotContains(t, got.CreateRequest.Annotations, constants.CubeAnnotationsBlkQos)
+		assertCreateRequestCredentialsRedacted(t, got.CreateRequest, storedReq)
 	}
 	assert.Equal(t, uint32(100), got.ConfiguredQos.Network.BandwidthMbps)
 	assert.Equal(t, uint32(5000), got.ConfiguredQos.Network.PacketsPerSecond)

@@ -160,6 +160,28 @@ func TestHandleSandboxCommitActionSanitizesInternalErrors(t *testing.T) {
 	assert.NotContains(t, got.Res.Ret.RetMsg, "10.0.0.2:3306")
 }
 
+func TestHandleSandboxCommitActionMapsInvalidCommitOverrideToParamsError(t *testing.T) {
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+
+	seedSandboxRoute(t, "sb-1", "10.0.0.1")
+	patches.ApplyFunc(localcache.GetNodesByIp, func(ip string) (*node.Node, bool) {
+		return &node.Node{InsID: "node-1", IP: ip}, true
+	})
+	overrideErr := fmt.Errorf("%w: cube_network_config.rules[0].action.inject[0].secret is empty", templatecenter.ErrInvalidCommitOverride)
+	withCommitStub(t, func(context.Context, string, string, string, string, string, *types.CreateCubeSandboxReq) (*types.TemplateImageJobInfo, error) {
+		return nil, overrideErr
+	})
+
+	body := `{"requestID":"req-1","sandbox_id":"sb-1","create_request":{}}`
+	req := httptest.NewRequest("POST", "/cube/sandbox/commit", strings.NewReader(body))
+	rt := &CubeLog.RequestTrace{}
+	got := invokeCommitHandler(t, req, rt)
+	assert.Equal(t, int(errorcode.ErrorCode_MasterParamsError), got.Res.Ret.RetCode)
+	assert.Equal(t, overrideErr.Error(), got.Res.Ret.RetMsg)
+	assert.Equal(t, int64(errorcode.ErrorCode_MasterParamsError), rt.RetCode)
+}
+
 func TestHandleSandboxCommitActionRejectsCallerSuppliedNetworkQos(t *testing.T) {
 	body := `{
 		"requestID":"req-qos",

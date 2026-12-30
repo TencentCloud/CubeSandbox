@@ -491,6 +491,35 @@ func TestGetSnapshotListSupportsFiltersAndPagination(t *testing.T) {
 	}
 }
 
+func TestGetSnapshotIncludeRequestSanitizesCredentials(t *testing.T) {
+	origGetSnapshotInfoFn := getSnapshotInfoFn
+	t.Cleanup(func() {
+		getSnapshotInfoFn = origGetSnapshotInfoFn
+	})
+	storedReq := sampleCredentialBearingCreateRequest("tpl-snap")
+	getSnapshotInfoFn = func(ctx context.Context, snapshotID string, includeRequest bool) (*templatecenter.SnapshotInfo, error) {
+		assert.Equal(t, "snap-1", snapshotID)
+		assert.True(t, includeRequest)
+		return &templatecenter.SnapshotInfo{
+			SnapshotID:    snapshotID,
+			Status:        "READY",
+			CreateRequest: storedReq,
+		}, nil
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/cube/snapshot/snap-1?include_request=true&request_id=req-snap", nil)
+	rt := &CubeLog.RequestTrace{}
+	resp := getSnapshot(req, rt, "snap-1")
+
+	got, ok := resp.(*snapshotResponse)
+	require.True(t, ok, "unexpected response type %T", resp)
+	assert.Equal(t, int(errorcode.ErrorCode_Success), got.Ret.RetCode)
+	require.NotNil(t, got.Snapshot)
+	require.NotNil(t, got.Snapshot.CreateRequest)
+	assert.Equal(t, "tpl-snap", got.Snapshot.CreateRequest.Annotations[constants.CubeAnnotationAppSnapshotTemplateID])
+	assertCreateRequestCredentialsRedacted(t, got.Snapshot.CreateRequest, storedReq)
+}
+
 func TestSnapshotResourceHidesInternalNetworkQosAnnotation(t *testing.T) {
 	annotations := map[string]string{
 		constants.CubeAnnotationsNetWork:              `{"Qos":{"BandWidth":{"Size":1250000,"RefillTime":100}}}`,
