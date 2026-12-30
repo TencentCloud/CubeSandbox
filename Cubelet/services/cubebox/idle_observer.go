@@ -229,6 +229,8 @@ func (r *idleObserver) arm(cb *cubeboxstore.CubeBox, policyID string, timeoutSec
 	t.ifindex = ifindex
 	t.baseMonoNS = now
 	delay := time.Duration(timeoutSeconds) * time.Second
+	// Policy age alone cannot establish idleness. Without a valid TAP
+	// activity timestamp, start a full idle window.
 	if lastNS > 0 && lastNS <= now {
 		// Use TAP activity alone if the age is missing or subtracting it
 		// would underflow the host's monotonic clock.
