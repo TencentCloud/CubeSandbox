@@ -259,12 +259,6 @@ func persistCreateResult(sandboxID string, retE, saveErr error) error {
 		fmt.Sprintf("persist sandbox %s after create: %v", sandboxID, saveErr))
 }
 
-func initRestartTracking(box *cubeboxstore.CubeBox, opts *workflow.CreateContext) error {
-	box.RestartCount = opts.PauseRestartCount
-	box.RestartState = restartpolicy.StateRunning
-	return box.SetOriginalRequest(opts.ReqInfo)
-}
-
 func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateContext) (retErr error) {
 	realReq := flowOpts.ReqInfo
 
@@ -301,9 +295,11 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 			markResumedAfterPause(sandBox)
 		}
 	} else if !flowOpts.IsCreateSnapshot() && restartpolicy.KeepsRequest(realReq.GetRestartPolicy()) {
-		if err := initRestartTracking(sandBox, flowOpts); err != nil {
+		if err := sandBox.SetOriginalRequest(realReq); err != nil {
 			return err
 		}
+		sandBox.RestartCount = flowOpts.PauseRestartCount
+		sandBox.RestartState = restartpolicy.StateRunning
 	}
 	if sandBox.Metadata.Labels == nil {
 		sandBox.Metadata.Labels = make(map[string]string)
@@ -566,10 +562,9 @@ func (l *local) finishStartedContainer(
 	if err := l.doProbe(param.ctxTmp, param.cntrReq, param.ci); err != nil {
 		return err
 	}
-	// Only guest uptime counts toward stability. Restoring a VM can take
-	// longer than the entire window.
+	// The task can start a full stability window before its startup probe passes.
 	if param.ci.IsPod && sandBox.RestartState == restartpolicy.StateRunning {
-		sandBox.StableSince = param.ci.Status.Get().StartedAt
+		sandBox.StableSince = time.Now().UnixNano()
 	}
 	return nil
 }

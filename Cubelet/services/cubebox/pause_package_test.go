@@ -5,10 +5,16 @@
 package cubebox
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,11 +23,13 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/restartpolicy"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/cube/internals/cubes"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
+	cubeimages "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/images/v1"
 	volumeplugin "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/volumeplugin/v1"
 	"google.golang.org/protobuf/proto"
 )
@@ -149,7 +157,6 @@ func TestExpandPausePackageRejectsInvalidPackageWithoutMutation(t *testing.T) {
 func TestExpandPausePackageLeavesOrdinaryCreateUnchanged(t *testing.T) {
 	req := &cubebox.RunCubeSandboxRequest{Annotations: map[string]string{constants.MasterAnnotationAppSnapshotVersion: "v1"}}
 	before := proto.Clone(req)
-	req.Annotations[pauseRestartCountKey] = "3"
 	require.NoError(t, expandPauseSnapshotPackage(req))
 	require.True(t, proto.Equal(before, req), "ordinary Create must keep its original format")
 }
@@ -384,12 +391,60 @@ func TestBuildPauseSandboxSpecPacksRestartPolicy(t *testing.T) {
 	assert.Equal(t, int32(2), decoded.GetRestartBackoff().GetMaxRestarts())
 }
 
-func TestCrossNodeResumeKeepsRestartCount(t *testing.T) {
+// Stop at the first save, after local.Create has built the row but before
+// containerd starts the guest.
+type restartCaptureStore struct {
+	*storeViewCubeboxAPI
+	row *cubeboxstore.CubeBox
+}
+
+func (s *restartCaptureStore) Save(_ context.Context, row *cubeboxstore.CubeBox, _ ...cubes.UpdateCubeboxOpt) error {
+	s.row = row
+	return errors.New("stop at first save")
+}
+
+func captureRestartRow(t *testing.T, req *cubebox.RunCubeSandboxRequest) (*cubeboxstore.CubeBox, *cubebox.RunCubeSandboxRequest) {
+	t.Helper()
 	restoreNumaQueries(t, 0, 1)
+	flow := &localCreateFlow{}
+	s, view := resumeCreateService(t, nil, nil, flow, 1, 16000, "8Gi")
+	s.expandPauseSnapshotPackageFn = nil
+	store := &restartCaptureStore{storeViewCubeboxAPI: view}
+	flow.l = s.cubeboxMgr
+	flow.l.cubeboxManger = store
+	flow.l.cbriManager = &stubSharedImageCbriManager{}
+
+	rsp, err := s.Create(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t, errorcode.ErrorCode_UpdateLocalMetaDataFailed, rsp.Ret.RetCode, "%s", rsp.Ret.RetMsg)
+	require.Contains(t, rsp.Ret.RetMsg, "stop at first save")
+	require.NotNil(t, store.row)
+	require.NotContains(t, store.row.Annotations, pauseRestartCountKey)
+	original, err := store.row.CopyOriginalRequest()
+	require.NoError(t, err)
+	require.NotNil(t, original)
+	require.NotContains(t, original.Annotations, pauseRestartCountKey)
+	return store.row, original
+}
+
+func restartCreateRequest(id string) *cubebox.RunCubeSandboxRequest {
+	req := resumeReplaceRequest(id)
+	req.RestartPolicy = restartpolicy.OnFailure
+	req.RestartBackoff = &cubebox.RestartBackoffConfig{MaxRestarts: 1, StableDurationSecond: 1}
+	req.Containers[0].Image = &cubeimages.ImageSpec{Image: "rootfs", StorageMedia: cubeimages.ImageStorageMediaType_ext4.String()}
+	return req
+}
+
+func TestCreateStripsPauseRestartCount(t *testing.T) {
+	req := restartCreateRequest("sb-ordinary")
+	req.Annotations[pauseRestartCountKey] = "3"
+	row, _ := captureRestartRow(t, req)
+	require.Zero(t, row.RestartCount)
+}
+
+func TestCrossNodeResumeKeepsRestartCount(t *testing.T) {
 	const id = "sb-restart-count"
-	create := resumeReplaceRequest(id)
-	create.RestartPolicy = restartpolicy.OnFailure
-	create.RestartBackoff = &cubebox.RestartBackoffConfig{MaxRestarts: 1, StableDurationSecond: 1}
+	create := restartCreateRequest(id)
 	source := &cubeboxstore.CubeBox{Metadata: cubeboxstore.Metadata{RestartCount: 1}}
 	source.AddContainer(&cubeboxstore.Container{Metadata: cubeboxstore.Metadata{Config: create.Containers[0]}})
 	require.NoError(t, source.SetOriginalRequest(create))
@@ -397,45 +452,46 @@ func TestCrossNodeResumeKeepsRestartCount(t *testing.T) {
 	seedCatalogForTest(t, entry)
 	require.NoError(t, writePauseSandboxSpec(entry.MetaDir, buildPauseSandboxSpec(source, "pause")))
 
-	target := &cubeboxstore.CubeBox{}
-	flow := &fakeCreateFlow{onCreate: func(opts *workflow.CreateContext) error {
-		return initRestartTracking(target, opts)
-	}}
-	s, _ := resumeCreateService(t, nil, nil, flow, 1, 16000, "8Gi")
-	s.expandPauseSnapshotPackageFn = nil
 	req := &cubebox.RunCubeSandboxRequest{Annotations: map[string]string{
 		constants.MasterAnnotationDesiredSandboxID: id,
 		constants.MasterAnnotationPauseSnapshotID:  entry.SnapshotID,
 		constants.MasterAnnotationStorageBackend:   cow.BackendXFS,
 	}}
-	rsp, err := s.Create(t.Context(), req)
-	require.NoError(t, err)
-	require.Equal(t, errorcode.ErrorCode_Success, rsp.Ret.RetCode, "%s", rsp.Ret.RetMsg)
+	target, original := captureRestartRow(t, req)
+	require.Equal(t, int32(1), target.RestartCount)
+	require.Equal(t, restartpolicy.StateRunning, target.RestartState)
+	require.Zero(t, target.StableSince)
 
-	original, err := target.CopyOriginalRequest()
-	require.NoError(t, err)
-	require.NotNil(t, original)
-	require.NotContains(t, original.Annotations, pauseRestartCountKey)
 	// A restore longer than the stability window must not earn another retry.
 	backoff := restartpolicy.FromProto(original.RestartBackoff)
 	mgr := newRestartMgr(&memBoxes{cb: target})
-	started := time.Now().Add(2 * time.Second)
-	pod := &cubeboxstore.Container{
-		Metadata: cubeboxstore.Metadata{ID: id, Config: original.Containers[0]},
-		IsPod:    true,
-		Status:   cubeboxstore.StoreStatus(cubeboxstore.Status{StartedAt: started.UnixNano()}),
-	}
-	target.AddContainer(pod)
-	mgr.stabilizeOne(id, backoff, started)
+	pod, err := target.Get(id)
+	require.NoError(t, err)
+	pod.Status = cubeboxstore.StoreStatus(cubeboxstore.Status{StartedAt: time.Now().Add(-2 * time.Second).UnixNano()})
+	mgr.stabilizeOne(id, backoff, time.Now())
 	require.Equal(t, int32(1), target.RestartCount)
 
+	var probedAt atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		probedAt.Store(time.Now().UnixNano())
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	addr := server.Listener.Addr().(*net.TCPAddr)
+	pod.IP = addr.IP.String()
+	pod.Config.Probe = &cubebox.Probe{
+		TimeoutMs:    5000,
+		ProbeHandler: &cubebox.ProbeHandler{HttpGet: &cubebox.HTTPGetAction{Port: int32(addr.Port)}},
+	}
 	param := createContainerParam{ci: pod, ctxTmp: t.Context(), cntrReq: pod.Config}
 	opts := &workflow.CreateContext{ReqInfo: original}
-	require.NoError(t, s.cubeboxMgr.finishStartedContainer(t.Context(), param, opts, target, false, nil))
-	require.Equal(t, started.UnixNano(), target.StableSince)
-	now := started.Add(time.Second - time.Nanosecond)
+	require.NoError(t, (&local{}).finishStartedContainer(t.Context(), param, opts, target, false, nil))
+	require.NotZero(t, probedAt.Load())
+	require.GreaterOrEqual(t, target.StableSince, probedAt.Load())
+	require.LessOrEqual(t, target.StableSince, time.Now().UnixNano())
+	now := time.Unix(0, target.StableSince).Add(time.Second - time.Nanosecond)
 	mgr.stabilizeOne(id, backoff, now)
-	require.True(t, restartpolicy.Backoff{MaxRestarts: 2}.Allow(target.RestartCount))
+	require.Equal(t, int32(1), target.RestartCount)
 	_, count, allowed, err := mgr.setBackoff(id, backoff, now)
 	require.NoError(t, err)
 	require.Equal(t, int32(1), count)
