@@ -10,6 +10,8 @@ from pathlib import Path
 import pytest
 from framework.parallel import exclusive_global_state_skip_reason
 
+from cases.lifecycle import test_restart_policy
+from cases.network.test_mask_request_host import _mask_host_fixture_envs
 from cases.templates.test_dynamic_resize import _resize_fixture_identity
 from cases.volume import test_node_restart_refcount
 
@@ -107,3 +109,34 @@ def test_exclusive_global_state_allows_serial_runs(
         exclusive_global_state_skip_reason(run_e2e=True, has_exclusive_marker=True)
         is None
     )
+
+
+def test_mask_host_fixture_envs_is_unique_per_worker():
+    env0 = _mask_host_fixture_envs("gw0")
+    env1 = _mask_host_fixture_envs("gw1")
+
+    assert env0 == {"SDK_E2E_MASK_HOST_WORKER": "gw0"}
+    assert env1 == {"SDK_E2E_MASK_HOST_WORKER": "gw1"}
+    assert env0 != env1
+
+
+@pytest.mark.parametrize("raw_worker", [None, ""])
+def test_mask_host_fixture_envs_defaults_to_serial_when_worker_unset_or_blank(
+    monkeypatch: pytest.MonkeyPatch,
+    raw_worker: str | None,
+):
+    if raw_worker is None:
+        monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    else:
+        monkeypatch.setenv("PYTEST_XDIST_WORKER", raw_worker)
+
+    assert _mask_host_fixture_envs() == {"SDK_E2E_MASK_HOST_WORKER": "serial"}
+
+
+def test_liveness_probe_single_restart_case_is_in_exclusive_lane():
+    marks = getattr(
+        test_restart_policy.test_liveness_probe_failure_recovers_in_one_restart,
+        "pytestmark",
+        [],
+    )
+    assert "exclusive_global_state" in {mark.name for mark in marks}

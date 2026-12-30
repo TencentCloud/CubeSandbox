@@ -1037,6 +1037,7 @@ def test_delete_during_backoff_does_not_restart(sdk_sandbox, sdk_backend, sdk_e2
         ),
     ],
 )
+@pytest.mark.exclusive_global_state
 def test_liveness_probe_failure_recovers_in_one_restart(sdk_sandbox, sdk_e2e_config, policy):
     """Stop envd and let an explicitly configured probe restart the sandbox.
 
