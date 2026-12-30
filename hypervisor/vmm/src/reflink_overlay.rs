@@ -423,7 +423,9 @@ fn on_xfs(file: &File) -> io::Result<bool> {
 
 /// Locate the reflink base volume of a pause snapshot clone. With the xfs
 /// storage backend the shared base lives in the same objects directory and is
-/// named exactly like the directory itself.
+/// named exactly like the directory itself. It must be a separate file on the
+/// same device as the clone: the block addresses of two filesystems are
+/// unrelated, and a link can put the base on another device.
 pub fn base_volume_candidate(snap_path: &Path) -> Option<PathBuf> {
     let dir = snap_path.parent()?;
     let dir_name = dir.file_name()?;
@@ -434,6 +436,12 @@ pub fn base_volume_candidate(snap_path: &Path) -> Option<PathBuf> {
     }
     let snap_meta = std::fs::metadata(snap_path).ok()?;
     if base_meta.len() != snap_meta.len() {
+        return None;
+    }
+    // `metadata` follows symlinks: a linked base on another device would
+    // compare block addresses of two unrelated filesystems, and a
+    // coincidental match would map another file's bytes into guest memory.
+    if base_meta.dev() != snap_meta.dev() {
         return None;
     }
     // Same device and inode (hard link, bind mount, symlink): the volume is
