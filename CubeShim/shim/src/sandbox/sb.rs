@@ -71,7 +71,7 @@ const RECONNECT_BACKOFF_MS: u64 = 200;
 /// 3 s RPC timeout, a hung agent gets ~3 attempts rather than all 5.
 /// Fast-failing attempts exhaust RECONNECT_ATTEMPTS in ~1 s; this deadline
 /// only binds when an attempt hangs.
-const RECONNECT_DEADLINE: Duration = Duration::from_secs(10);
+const RECONNECT_DEADLINE: Duration = Duration::from_secs(30);
 
 /// How often the snapshot recovery task re-checks the lease and retries a
 /// release that failed.
