@@ -92,6 +92,7 @@ func idlePolicies(rows map[string]*SandboxLifecycleMeta) map[string]sandbox.Idle
 			SandboxID:      id,
 			PolicyID:       m.PolicyID,
 			TimeoutSeconds: *m.TimeoutSeconds,
+			CreatedAtMs:    m.CreatedAt,
 			OnTimeout:      action,
 			AutoResume:     m.AutoResume,
 			InstanceType:   m.InstanceType,

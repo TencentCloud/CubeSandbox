@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"github.com/stretchr/testify/require"
 	sandbox "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 )
 
@@ -29,6 +32,24 @@ func TestNodePolicyBatchOmitsUnmigratedAndWrongRows(t *testing.T) {
 	if err != nil || len(rows) != 1 || rows["s"].OnTimeout != "pause" || rows["s"].PolicyID != "p" || rows["s"].TimeoutSeconds != 0 {
 		t.Fatalf("unexpected node policy result: %+v, %v", rows, err)
 	}
+}
+
+func TestNodePolicyAgeIncludesBatchProcessing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		timeout := 10
+		m := &SandboxLifecycleMeta{SandboxID: "s", PolicyID: "p", TimeoutSeconds: &timeout, CreatedAt: time.Now().UnixMilli()}
+		p := idlePolicies(map[string]*SandboxLifecycleMeta{"s": m})["s"]
+		data, err := json.Marshal(p)
+		require.NoError(t, err)
+		require.JSONEq(t, `{"sandbox_id":"s","policy_id":"p","timeout_seconds":10,"policy_age_ms":0}`, string(data))
+
+		time.Sleep(2 * time.Second)
+		p = idlePolicies(map[string]*SandboxLifecycleMeta{"s": m})["s"]
+		time.Sleep(8 * time.Second) // Route checks and legacy upgrades before the response.
+		data, err = json.Marshal(p)
+		require.NoError(t, err)
+		require.JSONEq(t, `{"sandbox_id":"s","policy_id":"p","timeout_seconds":10,"policy_age_ms":10000}`, string(data))
+	})
 }
 
 func TestNodePolicyUpgradePreservesDeadline(t *testing.T) {
