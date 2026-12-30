@@ -211,40 +211,55 @@ pub fn create_with_cache(
         info.block_size,
         info.chunk_count,
     );
-    ftruncate_fd(fd.as_raw_fd(), end)
-        .map_err(|e| Error::from_io(&format!("ftruncate {name}"), e))?;
-    if info.data_verify() {
-        let mut crc_raw = vec![0u8; crc_bytes(info.chunk_blocks) as usize];
-        let zero_crc = crc32c_zero_page(info.block_size);
-        for word in crc_raw.chunks_exact_mut(4) {
-            store_crc32c(word, zero_crc);
+    let init = || -> Result<()> {
+        ftruncate_fd(fd.as_raw_fd(), end)
+            .map_err(|e| Error::from_io(&format!("ftruncate {name}"), e))?;
+        if info.data_verify() {
+            let mut crc_raw = vec![0u8; crc_bytes(info.chunk_blocks) as usize];
+            let zero_crc = crc32c_zero_page(info.block_size);
+            for word in crc_raw.chunks_exact_mut(4) {
+                store_crc32c(word, zero_crc);
+            }
+            for chunk in 0..info.chunk_count.max(1) {
+                let meta = chunk_meta_begin(
+                    info.chunk_meta_offset,
+                    info.chunk_meta_bytes,
+                    info.chunk_blocks,
+                    info.block_size,
+                    chunk,
+                );
+                pwrite_full(
+                    fd.as_raw_fd(),
+                    &crc_raw,
+                    chunk_crc_begin(meta, info.chunk_blocks, info.block_size),
+                )
+                .map_err(|e| Error::from_io(&format!("write CRC table {name}"), e))?;
+            }
         }
-        for chunk in 0..info.chunk_count.max(1) {
-            let meta = chunk_meta_begin(
-                info.chunk_meta_offset,
-                info.chunk_meta_bytes,
-                info.chunk_blocks,
-                info.block_size,
-                chunk,
-            );
-            pwrite_full(
-                fd.as_raw_fd(),
-                &crc_raw,
-                chunk_crc_begin(meta, info.chunk_blocks, info.block_size),
-            )
-            .map_err(|e| Error::from_io(&format!("write CRC table {name}"), e))?;
-        }
+        let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+        info.store(&mut raw);
+        pwrite_full(fd.as_raw_fd(), &raw, 0)
+            .map_err(|e| Error::from_io(&format!("write {name}"), e))?;
+        let mut local = [0u8; CUBESTOR_HEADER_SIZE];
+        info.store_local(&mut local);
+        pwrite_full(fd.as_raw_fd(), &local, info.local_header_begin)
+            .map_err(|e| Error::from_io(&format!("write local header {name}"), e))?;
+        fdatasync_fd(fd.as_raw_fd())
+            .map_err(|e| Error::from_io(&format!("fdatasync {name}"), e))?;
+        Ok(())
+    };
+    if let Err(e) = init() {
+        drop(fd);
+        unlinkat_name(dfd.as_raw_fd(), name);
+        let _ = fsync_dir(dir);
+        return Err(e);
     }
-    let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
-    info.store(&mut raw);
-    pwrite_full(fd.as_raw_fd(), &raw, 0)
-        .map_err(|e| Error::from_io(&format!("write {name}"), e))?;
-    let mut local = [0u8; CUBESTOR_HEADER_SIZE];
-    info.store_local(&mut local);
-    pwrite_full(fd.as_raw_fd(), &local, info.local_header_begin)
-        .map_err(|e| Error::from_io(&format!("write local header {name}"), e))?;
-    fdatasync_fd(fd.as_raw_fd()).map_err(|e| Error::from_io(&format!("fdatasync {name}"), e))?;
-    fsync_dir(dir).map_err(|e| Error::from_io("fsync dir", e))?;
+    drop(fd);
+    fsync_dir(dir).map_err(|e| {
+        unlinkat_name(dfd.as_raw_fd(), name);
+        let _ = fsync_dir(dir);
+        Error::from_io("fsync dir", e)
+    })?;
     Ok(())
 }
 

@@ -1458,3 +1458,54 @@ fn overlay_dir_and_shared_dir_aliases_work_across_create_import_clone() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn local_create_cleans_up_partial_file_on_write_error() {
+    use std::os::unix::process::CommandExt;
+
+    let root = scratch("local-create-cleanup");
+    let local = root.join("local");
+    fs::create_dir_all(&local).unwrap();
+    let local_s = local.to_str().unwrap();
+
+    // Force pwrite_full to fail with EFBIG while initializing the CRC32C table.
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cubestorcli"));
+    cmd.args([
+        "local", "create", "--dir", local_s, "--name", "vol", "--size", "16G", "--verify",
+    ]);
+    // SAFETY: only invokes async-signal-safe libc `signal` and `setrlimit` before exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let limit = libc::rlimit {
+                rlim_cur: 4 * 1024 * 1024,
+                rlim_max: 4 * 1024 * 1024,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = cmd.output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(libc::EFBIG),
+        "expected EFBIG, got {:?}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !local.join("vol").exists(),
+        "partial file must be removed on create failure"
+    );
+
+    // Retrying immediately with the same name must succeed and pass check.
+    expect_ok(&[
+        "local", "create", "--dir", local_s, "--name", "vol", "--size", "16M", "--verify",
+    ]);
+    assert!(local.join("vol").is_file());
+    expect_ok(&["local", "check", "--dir", local_s, "--name", "vol"]);
+
+    let _ = fs::remove_dir_all(&root);
+}
