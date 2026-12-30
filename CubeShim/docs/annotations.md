@@ -88,9 +88,9 @@ call already mounted it. That memory is gone when the shim process exits.
 ## `cube.vm.kernel.cmdline.append`
 
 JSON array of guest kernel command-line parameters validated at ingress by the
-shared `pkgs/kernelcmdline` package (allowlisted to `page_reporting.*` and
-`damon_reclaim.*` for user-supplied entries) and trimmed/filtered by
-`Config::new` into `extra_kernel_params`.
+shared `pkgs/kernelcmdline` package and trimmed/filtered by `Config::new` into
+`extra_kernel_params`. In addition to `page_reporting.*` and `damon_reclaim.*`,
+the allowlist covers three [guest PCP settings](../../docs/guide/memory-reclaim.md#guest-pcp).
 
 `SandBox::prepare_resource` consumes `extra_kernel_params` on every cold boot
 (including template builds). Snapshot restores (sandboxes created from a
