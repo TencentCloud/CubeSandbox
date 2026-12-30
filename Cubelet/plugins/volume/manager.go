@@ -5,18 +5,13 @@ package volume
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"sync"
-	"time"
 
-	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/volume/refcount"
 	bolterrors "go.etcd.io/bbolt/errors"
 )
-
-const attachRollbackTimeout = 15 * time.Second
 
 // Manager is the process-wide registry that routes Attach / Detach calls to
 // the correct VolumePlugin by driver name.
@@ -160,13 +155,6 @@ func (m *Manager) Attach(ctx context.Context, req *AttachRequest) (*AttachResult
 
 	res, pluginErr := p.Attach(ctx, req)
 	if pluginErr != nil {
-		// The plugin did not get to (or could not) confirm its own rollback.
-		// When this attempt owns the host mount, try an idempotent Detach so
-		// state left by an aborted or unreadable plugin run does not leak.
-		var aborted *AttachAbortedError
-		if req.RefCount == 0 && errors.As(pluginErr, &aborted) {
-			m.rollbackAttach(ctx, p, req)
-		}
 		// Roll back the ref-count on plugin failure. The transition is undone,
 		// so the caller must not report a 0→1 event to CubeMaster.
 		if acquired {
@@ -185,30 +173,6 @@ func (m *Manager) Attach(ctx context.Context, req *AttachRequest) (*AttachResult
 		_ = rc.MarkMounted(req.Namespace, volID)
 	}
 	return res, nil
-}
-
-// rollbackAttach best-effort calls Detach for an attach attempt that failed
-// without a plugin rollback guarantee. The caller holds the per-volume lock
-// and has verified the pre-attach refcount was 0, so no other holder owns the
-// mount. Detach runs with a fresh context because the attach context may be
-// the one that was cancelled.
-func (m *Manager) rollbackAttach(ctx context.Context, p VolumePlugin, req *AttachRequest) {
-	base := context.Background()
-	if ctx != nil {
-		base = ctx
-	}
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(base), attachRollbackTimeout)
-	defer cancel()
-	cleanupReq := &DetachRequest{
-		SandboxID: req.SandboxID,
-		Namespace: req.Namespace,
-		VolumeID:  req.VolumeID,
-		Driver:    req.Driver,
-		RefCount:  0,
-	}
-	if err := p.Detach(cleanupCtx, cleanupReq); err != nil {
-		log.G(cleanupCtx).Warnf("[plugin_volume] rollback detach %q after aborted attach failed: %v", req.VolumeID, err)
-	}
 }
 
 // TakeCreateReports transfers the first-attach report to a successful Create,

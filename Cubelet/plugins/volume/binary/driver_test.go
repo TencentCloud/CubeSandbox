@@ -5,12 +5,10 @@ package binary
 
 import (
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/volume"
 )
@@ -122,41 +120,5 @@ func TestAttachRejectsNULStateBeforeStartingPlugin(t *testing.T) {
 	}
 	if _, err := os.Stat(argsFile); !os.IsNotExist(err) {
 		t.Fatalf("plugin must not start: argv file stat = %v", err)
-	}
-}
-
-func TestAttachClassifiesAbortedRun(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		script string
-		cancel bool
-	}{
-		{name: "context cancelled", script: "exec sleep 30\n", cancel: true},
-		{name: "unreadable success output", script: "printf 'not-json\\n'\n"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "plugin.sh")
-			if err := os.WriteFile(path, []byte("#!/bin/sh\n"+tc.script), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			p := New("abort")
-			if err := p.Init(context.Background(), volume.PluginConfig{BinaryPath: path}); err != nil {
-				t.Fatalf("Init: %v", err)
-			}
-			ctx := context.Background()
-			if tc.cancel {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, 100*time.Millisecond)
-				defer cancel()
-			}
-			_, err := p.Attach(ctx, &volume.AttachRequest{VolumeID: "vol-1", Driver: "abort"})
-			if err == nil {
-				t.Fatal("Attach succeeded")
-			}
-			var aborted *volume.AttachAbortedError
-			if !strings.Contains(err.Error(), "abort") || !errors.As(err, &aborted) {
-				t.Fatalf("Attach error = %v, want AttachAbortedError", err)
-			}
-		})
 	}
 }

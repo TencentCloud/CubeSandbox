@@ -329,7 +329,7 @@ bucket、前缀、凭据、endpoint 和有效期由插件根据 `private_data` �
 
 #### 失败原子性与错误分类
 
-**插件必须自行保证其 Hook 的原子性**：失败时不得留下平台无法感知的副作用。`Create` 返回错误前必须撤销本次调用已经产生的部分副作用；`Attach` 返回错误前必须撤销本次调用创建的全部宿主机侧状态（例如卸载失败的 FUSE 挂载、删除挂载点目录、清理按卷生成的凭据文件、释放锁）。`Destroy` 与 `Detach` 失败时可能合理地遗留部分状态（参见 `destroy_retryable` 与下文 Detach 说明），但必须保持自洽、可重试完成的状态。Cubelet 会将**所有 Attach 失败一律视为未挂载**并释放本地 holder；插件必须在返回错误前自行撤销全部宿主机侧状态。
+**插件必须自行保证其 Hook 的原子性**：失败时不得留下平台无法感知的副作用。`Create` 返回错误前必须撤销本次调用已经产生的部分副作用；`Attach` 返回错误前必须撤销本次调用创建的全部宿主机侧状态（例如卸载失败的 FUSE 挂载、删除挂载点目录、清理按卷生成的凭据文件、释放锁）。`Destroy` 与 `Detach` 失败时可能合理地遗留部分状态（参见 `destroy_retryable` 与下文 Detach 说明），但必须保持自洽、可重试完成的状态。Cubelet 会将**所有 Attach 失败一律视为未挂载**：不识别错误码，只释放本地 holder，不做任何额外动作——不会为失败的 `Attach` 调用 `Detach`，也不会替插件清理。插件必须在返回错误前自行撤销全部宿主机侧状态。
 
 **创建预占如何结算。** CubeMaster 在派发沙箱创建前，会先在 `t_cube_volume.in_flight_creates` 中预占本次引用的每个 Volume，避免并发的 `DELETE /volumes/:id` 删掉创建过程可能已经挂载的后端数据。只有创建响应能够证明结果时才会结算预占：
 
@@ -352,7 +352,7 @@ bucket、前缀、凭据、endpoint 和有效期由插件根据 `private_data` �
 
 - stdout 必须输出一个完整的 JSON 对象。成功时退出码为 0、`error` 为空，并省略 `error_kind`（Go 使用 `omitempty`）；失败时以非零退出码（如 `exit 1`）退出且 `error` 非空，管理面 Hook（`create`/`destroy`）可按需附带对应的 `error_kind`。
 - 携带 `error_kind` 但 `error` 为空视为协议失败；管理面 Hook 只支持上表列出的 kind，未知值忽略。
-- 进程启动失败、超时、被取消、被信号中断、stdout 解析失败都属于执行故障；对 `Attach` 而言它们与普通错误一样，都按未挂载处理。若插件进程是被 Cubelet 终止的，或插件自称成功但响应无法解析，插件自身来不及返回已回滚的失败，Cubelet 会在本次调用独占宿主机挂载（attach 前 refCount 为 0）时尽力调用一次 `Detach` 清理。
+- 进程启动失败、超时、被取消、被信号中断、stdout 解析失败都属于执行故障；对 `Attach` 而言它们与普通错误一样，都按未挂载处理，Cubelet 不做后续清理。插件应控制挂载耗时，确保能在 Cubelet 调用超时前完成回滚；若插件在 Attach 中途被杀，下一次 `Attach` 必须能识别并恢复残留状态（例如检测并替换失效挂载）。
 - 公开的 `error` 消息不得包含凭据、凭据文件路径或原始 `private_data`；stderr 用于诊断日志（Create 的完整规则见 [Create](#create)）。
 - RPC 插件只返回普通 gRPC error status，没有错误分类；其失败的 `Attach` 同样按未挂载处理。
 

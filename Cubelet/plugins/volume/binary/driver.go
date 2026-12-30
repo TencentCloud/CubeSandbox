@@ -49,7 +49,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
@@ -110,13 +109,8 @@ func (p *Plugin) Attach(ctx context.Context, req *volume.AttachRequest) (*volume
 		Error    string            `json:"error"`
 	}
 	if err := p.run(ctx, &resp, args...); err != nil {
-		var decodeErr *decodeError
 		if startErr, ok := err.(*startError); ok {
 			err = &volume.AttachNotStartedError{Cause: startErr.error}
-		} else if ctx != nil && ctx.Err() != nil {
-			err = &volume.AttachAbortedError{Cause: fmt.Errorf("plugin aborted: %w", err)}
-		} else if errors.As(err, &decodeErr) {
-			err = &volume.AttachAbortedError{Cause: err}
 		}
 		return nil, fmt.Errorf("binary volume plugin %q attach: %w", p.name, err)
 	}
@@ -169,12 +163,6 @@ type startError struct{ error }
 
 func (e *startError) Unwrap() error { return e.error }
 
-// decodeError reports that the plugin exited successfully but its stdout was
-// not the expected JSON response. The plugin may already have mounted.
-type decodeError struct{ error }
-
-func (e *decodeError) Unwrap() error { return e.error }
-
 // run forks binaryPath with args, waits for it to exit, decodes stdout JSON
 // into out, and returns an error if the process exits non-zero.
 // ctx cancellation is forwarded to the child process.
@@ -203,7 +191,7 @@ func (p *Plugin) run(ctx context.Context, out any, args ...string) error {
 
 	if out != nil {
 		if err := json.Unmarshal(stdout.Bytes(), out); err != nil {
-			return &decodeError{fmt.Errorf("decode stdout: %w (raw: %s)", err, strings.TrimSpace(stdout.String()))}
+			return fmt.Errorf("decode stdout: %w (raw: %s)", err, strings.TrimSpace(stdout.String()))
 		}
 	}
 	return nil

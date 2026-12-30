@@ -237,7 +237,7 @@ func TestMountWithSpecCleansDynamicPasswdOnFailures(t *testing.T) {
 	}
 }
 
-func TestMountWithSpecPreservesActiveMountAndRollsBackUnknownState(t *testing.T) {
+func TestMountWithSpecPreservesPasswdWhenMountMayBeActive(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		secondCall bool
@@ -260,38 +260,15 @@ func TestMountWithSpecPreservesActiveMountAndRollsBackUnknownState(t *testing.T)
 				}
 				return mountAbsent, errors.New("mount status unavailable")
 			}
-			unmounted := false
-			m.commandRunner = func(name string, _ ...string) ([]byte, error) {
-				switch name {
-				case "s3fs":
-					return []byte("s3fs output"), tc.mountErr
-				case "fusermount":
-					unmounted = true
-					return nil, nil
-				}
-				t.Fatalf("unexpected command %q", name)
-				return nil, nil
-			}
-			base := t.TempDir()
-			mnt, err := m.MountWithSpec(base, volumeID, spec)
+			m.commandRunner = func(string, ...string) ([]byte, error) { return []byte("s3fs output"), tc.mountErr }
+			mnt, err := m.MountWithSpec(t.TempDir(), volumeID, spec)
 			if tc.wantError && err == nil {
 				t.Fatal("MountWithSpec succeeded with unknown mount state")
 			}
 			if !tc.wantError && (err != nil || mnt == "") {
 				t.Fatalf("MountWithSpec = %q, %v; want the active mount preserved", mnt, err)
 			}
-			_, statErr := os.Stat(spec.PasswdFile)
-			if tc.wantError {
-				if !unmounted {
-					t.Error("unknown mount state did not attempt a lazy unmount")
-				}
-				if _, dirErr := os.Stat(m.MountPoint(base, volumeID)); !errors.Is(dirErr, fs.ErrNotExist) {
-					t.Errorf("mount dir remains after rollback: %v", dirErr)
-				}
-				if !errors.Is(statErr, fs.ErrNotExist) {
-					t.Errorf("passwd file remains after rollback: %v", statErr)
-				}
-			} else if statErr != nil {
+			if _, statErr := os.Stat(spec.PasswdFile); statErr != nil {
 				t.Errorf("passwd file removed while mount may be active: %v", statErr)
 			}
 		})
@@ -303,11 +280,12 @@ func TestMountFailureRequiresRemovedMountDirectory(t *testing.T) {
 		name     string
 		command  string
 		residual bool
+		settled  bool
 	}{
-		{"normal unmounted exit", "exit 1", false},
-		{"directory already removed", "rmdir \"$1\"; exit 1", false},
-		{"nonempty mount directory", "exit 1", true},
-		{"killed mount process", "kill -KILL $$", false},
+		{"normal unmounted exit", "exit 1", false, true},
+		{"directory already removed", "rmdir \"$1\"; exit 1", false, true},
+		{"nonempty mount directory", "exit 1", true, false},
+		{"killed mount process", "kill -KILL $$", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m, id, spec := dynamicMountFixture(t)
@@ -322,68 +300,8 @@ func TestMountFailureRequiresRemovedMountDirectory(t *testing.T) {
 				return exec.Command("sh", "-c", tc.command, "s3fs-fixture", m.MountPoint(base, id)).CombinedOutput()
 			}
 			_, err := m.MountWithSpec(base, id, spec)
-			if err == nil {
-				t.Fatal("MountWithSpec succeeded")
-			}
-			_, statErr := os.Stat(m.MountPoint(base, id))
-			if (statErr == nil) != tc.residual {
-				t.Errorf("mount dir stat error = %v, want residual=%v", statErr, tc.residual)
-			}
-			if tc.residual && !strings.Contains(err.Error(), "remove mount dir") {
-				t.Errorf("MountWithSpec error = %v, want remove mount dir failure", err)
-			}
-			if _, passwdErr := os.Stat(spec.PasswdFile); !errors.Is(passwdErr, fs.ErrNotExist) {
-				t.Errorf("dynamic passwd file remains after rollback: %v", passwdErr)
-			}
-		})
-	}
-}
-
-func TestMountFailureRollsBackMountLeftByS3fs(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		after      mountState
-		inspectErr error
-		wantError  string
-	}{
-		{name: "disconnected mount", after: mountStale, wantError: "disconnected mount"},
-		{name: "unknown mount state", after: mountAbsent, inspectErr: errors.New("mount status unavailable"), wantError: "inspect mount"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			m, id, spec := dynamicMountFixture(t)
-			base := t.TempDir()
-			checks := 0
-			m.mountInspector = func(string) (mountState, error) {
-				checks++
-				if checks == 1 {
-					return mountAbsent, nil
-				}
-				return tc.after, tc.inspectErr
-			}
-			var unmountArgs []string
-			m.commandRunner = func(name string, args ...string) ([]byte, error) {
-				switch name {
-				case "s3fs":
-					return []byte("s3fs failed"), errors.New("s3fs exited 1")
-				case "fusermount":
-					unmountArgs = args
-					return nil, nil
-				}
-				t.Fatalf("unexpected command %q", name)
-				return nil, nil
-			}
-			_, err := m.MountWithSpec(base, id, spec)
-			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
-				t.Fatalf("MountWithSpec error = %v, want %q", err, tc.wantError)
-			}
-			if len(unmountArgs) != 2 || unmountArgs[0] != "-uz" || unmountArgs[1] != m.MountPoint(base, id) {
-				t.Fatalf("rollback unmount args = %v, want lazy unmount of the mountpoint", unmountArgs)
-			}
-			if _, dirErr := os.Stat(m.MountPoint(base, id)); !errors.Is(dirErr, fs.ErrNotExist) {
-				t.Errorf("mount dir remains after rollback: %v", dirErr)
-			}
-			if _, passwdErr := os.Stat(spec.PasswdFile); !errors.Is(passwdErr, fs.ErrNotExist) {
-				t.Errorf("dynamic passwd file remains after rollback: %v", passwdErr)
+			if err == nil || errors.Is(err, ErrMountRolledBack) != tc.settled {
+				t.Fatalf("MountWithSpec err=%v, want confirmed rollback=%v", err, tc.settled)
 			}
 		})
 	}
@@ -735,7 +653,7 @@ func TestDisconnectedMountRecovery(t *testing.T) {
 			}
 			_, err := manager.MountWithSpec(base, volumeID, spec)
 			if operation == "unmount fails" {
-				if !errors.Is(err, syscall.EBUSY) || state != mountStale {
+				if !errors.Is(err, syscall.EBUSY) || errors.Is(err, ErrMountRolledBack) || state != mountStale {
 					t.Fatalf("failed recovery: state=%v err=%v", state, err)
 				}
 			} else if err != nil || state != mountHealthy {
@@ -870,8 +788,8 @@ func TestMountRunsBeforeMountOnlyWhenMounting(t *testing.T) {
 	t.Run("not mounted", func(t *testing.T) {
 		m.mountInspector = func(string) (mountState, error) { return mountAbsent, nil }
 		base := t.TempDir()
-		if _, err := m.Mount(base, "v1"); !errors.Is(err, probeErr) {
-			t.Fatalf("Mount error = %v, want the BeforeMount error", err)
+		if _, err := m.Mount(base, "v1"); !errors.Is(err, probeErr) || !errors.Is(err, ErrMountRolledBack) {
+			t.Fatalf("Mount error = %v, want a clean rollback with the BeforeMount error", err)
 		}
 		if _, err := os.Stat(m.MountPoint(base, "v1")); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("mount directory was created after BeforeMount failed: %v", err)

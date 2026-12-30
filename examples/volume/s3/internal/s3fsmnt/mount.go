@@ -21,6 +21,8 @@ import (
 	"github.com/tencentcloud/CubeSandbox/examples/volume/s3/internal/config"
 )
 
+var ErrMountRolledBack = errors.New("failed S3 attach left no attachment")
+
 // Spec is one volume's mount binding: where the data lives and which
 // credentials address it. Legacy volumes derive it from volume-s3.conf;
 // dynamic volumes derive it from the persisted private_data state.
@@ -272,11 +274,13 @@ func (m *Manager) Mount(baseDir, volumeID string) (string, error) {
 
 // MountWithSpec idempotently mounts one binding under baseDir and returns the
 // mountpoint. Callers must hold the per-volume lock.
-//
-// On error every host-side change made by this call (the mount, the mountpoint
-// directory and the dynamic credential file) is rolled back, so Cubelet can
-// treat any attach failure as "not mounted".
-func (m *Manager) MountWithSpec(baseDir, volumeID string, spec Spec) (string, error) {
+func (m *Manager) MountWithSpec(baseDir, volumeID string, spec Spec) (_ string, retErr error) {
+	mountMayRemain := false
+	defer func() {
+		if retErr != nil && !mountMayRemain {
+			retErr = fmt.Errorf("%w: %w", ErrMountRolledBack, retErr)
+		}
+	}()
 	if spec.Bucket == "" || spec.Subdir == "" {
 		return "", errors.New("s3fs: bucket and subdir are required")
 	}
@@ -295,8 +299,7 @@ func (m *Manager) MountWithSpec(baseDir, volumeID string, spec Spec) (string, er
 
 	state, err := m.inspectMount(mnt)
 	if err != nil {
-		// State created before this call (possibly another holder's mount):
-		// leave it untouched.
+		mountMayRemain = true
 		return "", err
 	}
 	if state == mountHealthy {
@@ -305,6 +308,7 @@ func (m *Manager) MountWithSpec(baseDir, volumeID string, spec Spec) (string, er
 	if state == mountStale {
 		log.Printf("detaching disconnected S3 mount %q", mnt)
 		if err := m.unmount(mnt, "-uz"); err != nil {
+			mountMayRemain = true
 			return "", err
 		}
 	}
@@ -324,53 +328,34 @@ func (m *Manager) MountWithSpec(baseDir, volumeID string, spec Spec) (string, er
 		return "", fmt.Errorf("create mount dir %q: %w", mnt, err)
 	}
 
+	mountMayRemain = true
 	out, runErr := m.run("s3fs", MountArgsFor(mnt, spec)...)
 
 	// s3fs can exit 0 even when authentication fails; require a real mountpoint.
-	// Conversely, if s3fs returned an error but the mount is active, keep it and
-	// its credential file instead of damaging a mount still in use.
-	state, inspectErr := m.inspectMount(mnt)
-	if inspectErr == nil && state == mountHealthy {
-		if runErr != nil {
-			log.Printf("warning: s3fs mount %q reported an error but is mounted: %v: %s", mnt, runErr, out)
-		}
+	// Conversely, if s3fs returned an error but the mount is active, preserve it
+	// and its credential file instead of damaging a mount still in use.
+	state, mntErr := m.inspectMount(mnt)
+	if mntErr != nil {
+		return "", mntErr
+	}
+	if state == mountHealthy {
 		return mnt, nil
 	}
-
-	var errs []error
-	if runErr != nil {
-		errs = append(errs, fmt.Errorf("s3fs mount %q: %w: %s", mnt, runErr, out))
-	} else if inspectErr == nil && state == mountAbsent {
-		errs = append(errs, fmt.Errorf("s3fs mount %q: process exited 0 but path is not a mountpoint: %s", mnt, out))
-	}
-	if inspectErr != nil {
-		errs = append(errs, fmt.Errorf("inspect mount %q: %w", mnt, inspectErr))
-	}
 	if state == mountStale {
-		errs = append(errs, fmt.Errorf("s3fs left a disconnected mount at %q", mnt))
+		return "", fmt.Errorf("s3fs left a disconnected mount at %q", mnt)
 	}
-	if rollbackErr := m.rollbackFailedMount(mnt, volumeID, spec, state, inspectErr); rollbackErr != nil {
-		errs = append(errs, rollbackErr)
-	}
-	return "", errors.Join(errs...)
-}
-
-// rollbackFailedMount undoes host state created by a failed mount attempt: the
-// FUSE mount when it may exist, the mountpoint directory and the dynamic
-// credential file. The mount is lazily detached because a hung s3fs must not
-// block the failure from returning.
-func (m *Manager) rollbackFailedMount(mnt, volumeID string, spec Spec, state mountState, inspectErr error) error {
-	var errs []error
-	if state != mountAbsent || inspectErr != nil {
-		if err := m.unmount(mnt, "-uz"); err != nil {
-			errs = append(errs, fmt.Errorf("rollback mount %q: %w", mnt, err))
-		}
-	}
-	if err := syscall.Rmdir(mnt); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		errs = append(errs, fmt.Errorf("remove mount dir %q: %w", mnt, err))
-	}
+	removeErr := syscall.Rmdir(mnt)
 	m.removeFailedDynamicPasswd(volumeID, spec)
-	return errors.Join(errs...)
+	if runErr != nil {
+		cause := fmt.Errorf("s3fs mount %q: %w: %s", mnt, runErr, out)
+		var exitErr *exec.ExitError
+		if (removeErr == nil || errors.Is(removeErr, fs.ErrNotExist)) &&
+			errors.As(runErr, &exitErr) && exitErr.ExitCode() > 0 {
+			return "", fmt.Errorf("%w: %w", ErrMountRolledBack, cause)
+		}
+		return "", cause
+	}
+	return "", fmt.Errorf("s3fs mount %q: process exited 0 but path is not a mountpoint: %s", mnt, out)
 }
 
 // Unmount removes the per-volume FUSE mount at mnt when it is still active and

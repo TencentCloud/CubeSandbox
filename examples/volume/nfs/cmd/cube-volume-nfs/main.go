@@ -192,49 +192,31 @@ func attach(ctx context.Context, o options) (_ result, err error) {
 		return result{}, err
 	}
 	if !mounted {
-		// Attach rolls back every host-side change it made on failure: unmount
-		// when the mount may exist and remove the directories it created.
-		var created []string
-		rollback := func(cause error) error {
-			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-			defer cancel()
-			if active, _ := verifyMount(target, source, version); active {
-				cause = errors.Join(cause, command(cleanup, "umount", "-i", "--", target))
-			}
-			for i := len(created) - 1; i >= 0; i-- {
-				if err := os.Remove(created[i]); err != nil && !errors.Is(err, os.ErrNotExist) {
-					cause = errors.Join(cause, fmt.Errorf("remove %s: %w", created[i], err))
-				}
-			}
-			return cause
-		}
 		// The manager serializes Attach/Detach. Use namespace-specific
 		// mountpoints because its persisted reference count is namespaced.
 		for _, dir := range []string{filepath.Dir(target), target} {
-			err := os.Mkdir(dir, 0700)
-			if err != nil && !errors.Is(err, os.ErrExist) {
-				return result{}, rollback(err)
-			}
-			if err == nil {
-				created = append(created, dir)
+			if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+				return result{}, err
 			}
 			if err := requireDirectory(dir); err != nil {
-				return result{}, rollback(err)
+				return result{}, err
 			}
 		}
 		// Run the NFS helper directly so a timeout stops the helper itself.
 		// The node mount is shared. Cubelet sets read-only on the per-sandbox bind mount.
 		if err := command(ctx, "mount.nfs", source, target, "-o", mountOptions(version)); err != nil {
-			return result{}, rollback(err)
-		}
-		if ok, err := verifyMount(target, source, version); err != nil || !ok {
-			return result{}, rollback(errors.Join(errors.New("NFS mount verification failed"), err))
+			return result{}, err
 		}
 		defer func() {
 			if err != nil {
-				err = rollback(err)
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+				defer cancel()
+				err = errors.Join(err, command(cleanup, "umount", "-i", "--", target))
 			}
 		}()
+		if ok, err := verifyMount(target, source, version); err != nil || !ok {
+			return result{}, errors.Join(errors.New("NFS mount verification failed"), err)
+		}
 	}
 	if err := validateBinding(target, o.privateData); err != nil {
 		return result{}, err
