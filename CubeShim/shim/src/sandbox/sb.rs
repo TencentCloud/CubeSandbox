@@ -94,6 +94,8 @@ struct SnapshotDisks {
 #[derive(serde::Deserialize)]
 struct SnapshotDiskId {
     id: Option<String>,
+    #[serde(default)]
+    direct: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1320,17 +1322,26 @@ impl SandBox {
                 e
             )
         })?;
-        let target_ids: HashSet<&str> = snapshot
+        let targets: HashMap<_, _> = snapshot
             .disks
             .iter()
-            .filter_map(|disk| disk.id.as_deref())
+            .filter_map(|disk| disk.id.as_deref().map(|id| (id, disk.direct)))
             .collect();
         for disk in config.disks.iter().flatten() {
             let id = disk.id.as_deref().unwrap_or_default();
-            if !target_ids.contains(id) {
+            let Some(&strict) = targets.get(id) else {
                 return Err(format!(
                     "rollback disk id {} is not present in snapshot config",
                     id
+                ));
+            };
+            // Fail before tearing down the running VM. VMM keeps the snapshot's
+            // strict Direct flag when applying a destination disk override.
+            if (strict || disk.direct)
+                && disk.vmm_cache_mode != cube_hypervisor::vm_config::VmmCacheMode::Buffered
+            {
+                return Err(format!(
+                    "rollback disk {id}: cache mode conflicts with strict direct I/O"
                 ));
             }
         }
@@ -3959,6 +3970,27 @@ mod tests {
             disks: Some(disks),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn rollback_rejects_cache_override_on_strict_direct_before_teardown() {
+        let dir = snapshot_dir_for_test(
+            Some(r#"{"disks":[{"id":"disk-0","direct":true}]}"#),
+            Some("{}"),
+        );
+        let mut disk = rollback_disk("disk-0", "/dev/new");
+        disk.vmm_cache_mode = cube_hypervisor::vm_config::VmmCacheMode::WriteBehind;
+        let cfg = rollback_config_for_dir(&dir, vec![disk]);
+        assert!(SandBox::validate_rollback_snapshot(&cfg)
+            .unwrap_err()
+            .contains("strict direct"));
+        std::fs::write(dir.join("config.json"), r#"{"disks":[{"id":"disk-0"}]}"#).unwrap();
+        let mut cfg = cfg;
+        cfg.disks.as_mut().unwrap()[0].direct = true;
+        assert!(SandBox::validate_rollback_snapshot(&cfg)
+            .unwrap_err()
+            .contains("strict direct"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

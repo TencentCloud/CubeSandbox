@@ -57,6 +57,21 @@ flowchart TD
 
 一句话：**缺版本不会拿当前工具箱凑合，而是去仓库下**。所以当前工具箱随便升，都不影响已经绑定老版本的副本——这就是稳定恢复（stable restore）。新模板会把四个组件的版本都绑上；只有从老版本迁过来的历史副本可能只绑了两件，不享受稳定恢复。
 
+## Cubestor 可写根盘的可选 VMM 直接 I/O
+
+Cubelet 默认使用 `buffered`。已启用 Cubestor 的节点可在下表中添加 `cubestor` 项，与 XFS 配置共用同一张表，让 VMM 对根文件系统可写层对应的块设备请求直接 I/O。
+
+```toml
+[plugins."io.cubelet.internal.v1.storage".vmm_writable_layer_cache]
+cubestor = "direct"
+```
+
+当克隆盘以读为主，且已确认块设备的重复页缓存造成内存压力时，可评估此选项。读写都会绕过该层缓存。重复读取可能消耗更多 daemon CPU，小块覆盖也可能明显增加设备请求，尤其是与 local writearound 组合时。此设置不改变 cubestord 本地缓存策略、Guest 缓存、快照内存映射、只读镜像和数据盘。
+
+Cubelet 仅在模板绑定的 Shim 声明 `disk.cache.direct` 时下发请求，缺少声明时记录 `reason=shim_capability_missing` 并维持原有行为。只有可选 Direct 打开块设备或探测镜像格式返回 `EINVAL` 时才用新的 buffered 文件描述符重试。普通 I/O 错误与原有严格 `direct` 的错误仍向上传递。创建和恢复后可在根盘对应的 `/proc/<vmm-pid>/fdinfo/<fd>` 中检查 `O_DIRECT` 位（八进制 `040000`）。
+
+改回 `buffered` 或省略该项并重启 Cubelet，已打开的盘下次打开时生效。克隆、恢复和回滚时采用目标节点当前策略，VMM 文件快照不保存该偏好。降级到不支持 Cubestor 策略的 Cubelet 前，移除 `cubestor` 键。
+
 ## 运维该干啥
 
 **1. 把版本导进仓库**（节点才有东西可下）

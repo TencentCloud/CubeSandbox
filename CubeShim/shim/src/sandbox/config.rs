@@ -292,14 +292,14 @@ impl Config {
     /// restore, matching disks by their hypervisor ID (`disk-<index>`) and
     /// rebuilding `disk_path_map` so stale pre-rollback paths are removed.
     pub fn apply_restored_disks(&mut self, restored_disks: &[DiskConfig]) {
-        let mut paths_by_id: HashMap<&str, &str> = HashMap::new();
+        let mut paths_by_id = HashMap::new();
         let mut limiters_by_id: HashMap<&str, RateLimiterConfig> = HashMap::new();
         for cfg in restored_disks {
             let Some(id) = cfg.id.as_deref() else {
                 continue;
             };
             if let Some(path) = cfg.path.as_deref().and_then(|p| p.to_str()) {
-                paths_by_id.insert(id, path);
+                paths_by_id.insert(id, (path, cfg.vmm_cache_mode));
             }
             if let Some(limiter) = cfg.rate_limiter_config {
                 limiters_by_id.insert(id, limiter);
@@ -312,7 +312,8 @@ impl Config {
         let mut path_changed = false;
         for (i, d) in self.disk.iter_mut().enumerate() {
             let id = format!("{}-{}", DISK_DEVICE_ID_PRE, i);
-            if let Some(new_path) = paths_by_id.get(id.as_str()) {
+            if let Some((new_path, mode)) = paths_by_id.get(id.as_str()) {
+                d.vmm_cache_mode = *mode;
                 if d.path != *new_path {
                     d.path = (*new_path).to_string();
                     path_changed = true;
@@ -821,6 +822,7 @@ mod tests {
             DiskConfig {
                 id: Some("disk-1".to_string()),
                 path: Some(PathBuf::from("/dev/rootfs-gen2")),
+                vmm_cache_mode: cube_hypervisor::vm_config::VmmCacheMode::WriteBehind,
                 rate_limiter_config: Some(new_limiter),
                 ..Default::default()
             },
@@ -847,6 +849,21 @@ mod tests {
         assert_eq!(config.disk_path_map.get("/dev/data-0"), Some(&0));
         assert_eq!(config.disk_path_map.get("/dev/rootfs-gen2"), Some(&1));
         assert_eq!(config.disk_path_map.get("/dev/scratch-2"), Some(&2));
+
+        assert_eq!(
+            config.disk[1].vmm_cache_mode,
+            cube_hypervisor::vm_config::VmmCacheMode::WriteBehind
+        );
+        // Reopening the same path must also clear a previous request.
+        config.apply_restored_disks(&[DiskConfig {
+            id: Some("disk-1".to_string()),
+            path: Some(PathBuf::from("/dev/rootfs-gen2")),
+            ..Default::default()
+        }]);
+        assert_eq!(
+            config.disk[1].vmm_cache_mode,
+            cube_hypervisor::vm_config::VmmCacheMode::Buffered
+        );
 
         // Consecutive rollback replaces gen2 with gen3 and clears gen2.
         config.apply_restored_disks(&[DiskConfig {

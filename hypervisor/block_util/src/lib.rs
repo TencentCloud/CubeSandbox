@@ -195,7 +195,8 @@ pub struct AlignedOperation {
     aligned_ptr: u64,
     size: usize,
     data_offset: usize,
-    layout: Layout,
+    // Only the first fragment of a shared bounce buffer owns the allocation.
+    layout: Option<Layout>,
 }
 
 #[derive(Debug)]
@@ -370,7 +371,14 @@ impl Request {
 
         let mut iovecs = Vec::new();
         let mut data_offset = 0usize;
-        for (data_addr, data_len) in &self.data_descriptors {
+        struct SplitBuffer {
+            len: usize,
+            used: usize,
+            base: *mut u8,
+        }
+        let mut packed = None;
+        let mut checked_split = false;
+        for (idx, (data_addr, data_len)) in self.data_descriptors.iter().enumerate() {
             if *data_len == 0 {
                 continue;
             }
@@ -390,20 +398,63 @@ impl Request {
                 .map_err(ExecuteError::GetHostAddress)?
                 .ptr_guard();
 
-            // Verify the buffer alignment.
-            // In case it's not properly aligned, an intermediate buffer is
-            // created with the correct alignment, and a copy from/to the
-            // origin buffer is performed, depending on the type of operation.
-            let iov_base = if (origin_ptr.as_ptr() as u64) % SECTOR_SIZE != 0 {
-                let layout =
-                    Layout::from_size_align(*data_len as usize, SECTOR_SIZE as usize).unwrap();
-                // Safe because layout has non-zero size
-                let aligned_ptr = unsafe { alloc_zeroed(layout) };
-                if aligned_ptr.is_null() {
-                    return Err(ExecuteError::TemporaryBufferAllocation(
-                        io::Error::last_os_error(),
-                    ));
+            // RAW direct I/O also needs aligned lengths. Pack fragments only
+            // through the next descriptor ending on a sector boundary.
+            if packed.is_none()
+                && u64::from(*data_len) % SECTOR_SIZE != 0
+                && matches!(request_type, RequestType::In | RequestType::Out)
+                && disk_image.requires_aligned_segments()
+            {
+                if !checked_split {
+                    // Include whole sectors after the split as well as the prefix.
+                    let total: u64 = self
+                        .data_descriptors
+                        .iter()
+                        .map(|&(_, n)| u64::from(n))
+                        .sum();
+                    if total % SECTOR_SIZE != 0
+                        || total > i32::MAX as u64
+                        || total / SECTOR_SIZE > disk_nsectors - sector
+                    {
+                        return Err(ExecuteError::BadRequest(Error::InvalidOffset));
+                    }
+                    checked_split = true;
                 }
+                let mut bytes = 0usize;
+                for &(addr, len) in &self.data_descriptors[idx..] {
+                    if len == 0 {
+                        continue;
+                    }
+                    mem.get_slice(addr, len as usize)
+                        .map_err(ExecuteError::GetHostAddress)?;
+                    bytes += len as usize;
+                    if bytes % SECTOR_SIZE as usize == 0 {
+                        break;
+                    }
+                }
+                packed = Some(SplitBuffer {
+                    len: bytes,
+                    used: 0,
+                    base: std::ptr::null_mut(),
+                });
+            }
+            let iov_base = if packed.is_some() || (origin_ptr.as_ptr() as u64) % SECTOR_SIZE != 0 {
+                let bytes = packed.as_ref().map_or(*data_len as usize, |buf| buf.len);
+                let (aligned_ptr, layout) =
+                    if let Some(buf) = packed.as_ref().filter(|buf| buf.used != 0) {
+                        // SAFETY: this fragment is inside the previously allocated group.
+                        (unsafe { buf.base.add(buf.used) }, None)
+                    } else {
+                        let layout = Layout::from_size_align(bytes, SECTOR_SIZE as usize).unwrap();
+                        // SAFETY: the length is nonzero and the owner is recorded below.
+                        let ptr = unsafe { alloc_zeroed(layout) };
+                        if ptr.is_null() {
+                            return Err(ExecuteError::TemporaryBufferAllocation(
+                                io::Error::last_os_error(),
+                            ));
+                        }
+                        (ptr, Some(layout))
+                    };
 
                 // We need to perform the copy beforehand in case we're writing
                 // data out.
@@ -423,6 +474,21 @@ impl Request {
                     layout,
                 });
 
+                if let Some(buf) = &mut packed {
+                    if buf.used == 0 {
+                        buf.base = aligned_ptr;
+                        iovecs.push(libc::iovec {
+                            iov_base: aligned_ptr.cast(),
+                            iov_len: buf.len,
+                        });
+                    }
+                    buf.used += *data_len as usize;
+                    data_offset += *data_len as usize;
+                    if buf.used == buf.len {
+                        packed = None;
+                    }
+                    continue;
+                }
                 aligned_ptr as *mut libc::c_void
             } else {
                 origin_ptr.as_ptr() as *mut libc::c_void
@@ -479,7 +545,7 @@ impl Request {
     }
 
     pub fn complete_async(&mut self, completed_data_bytes: usize) -> result::Result<(), Error> {
-        for aligned_operation in self.aligned_operations.drain(..) {
+        for aligned_operation in &self.aligned_operations {
             // We need to perform the copy after the data has been read inside
             // the aligned buffer in case we're reading data in. A short read
             // only initialized the completed prefix, so do not copy beyond it.
@@ -496,16 +562,13 @@ impl Request {
                     )
                 };
             }
-
-            // Free the temporary aligned buffer.
-            // Safe because aligned_ptr was allocated by alloc_zeroed with the same
-            // layout
-            unsafe {
-                dealloc(
-                    aligned_operation.aligned_ptr as *mut u8,
-                    aligned_operation.layout,
-                )
-            };
+        }
+        // Fragments can share a buffer. Finish all copies before freeing it.
+        for op in self.aligned_operations.drain(..) {
+            if let Some(layout) = op.layout {
+                // SAFETY: only the original allocation has a layout.
+                unsafe { dealloc(op.aligned_ptr as *mut u8, layout) };
+            }
         }
 
         Ok(())
@@ -981,6 +1044,69 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a filesystem supporting O_DIRECT with 512-byte alignment"]
+    fn direct_raw_sector_split_across_descriptors() {
+        use super::{async_io::AsyncIo, raw_sync::RawFileSync, Request, RequestType};
+        use std::os::unix::io::AsRawFd;
+        use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+        use vmm_sys_util::tempfile::TempFile;
+
+        let file = TempFile::new().unwrap().into_file();
+        let fd = file.as_raw_fd();
+        // SAFETY: the file is live and F_SETFL accepts these flags.
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_DIRECT) }, 0);
+        let mut io = RawFileSync::new(fd);
+        assert!(io.requires_aligned_segments());
+        let mem = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+        let mut req = Request {
+            request_type: RequestType::Out,
+            sector: 0,
+            status_addr: GuestAddress(0),
+            data_descriptors: vec![
+                (GuestAddress(512), 512),
+                (GuestAddress(1024), 256),
+                (GuestAddress(2049), 0),
+                (GuestAddress(4097), 256),
+                (GuestAddress(8192), 512),
+            ],
+            writeback: true,
+            aligned_operations: Vec::new(),
+        };
+        for &(addr, len) in &req.data_descriptors {
+            mem.write_slice(
+                &vec![if addr == GuestAddress(1024) { 1 } else { 2 }; len as usize],
+                addr,
+            )
+            .unwrap();
+        }
+        // The split group fits in two sectors with the prefix, but the
+        // trailing whole sector would run past the end of a two-sector disk.
+        assert!(matches!(
+            req.execute_async(&mem, 2, &mut io, &[], 1),
+            Err(super::ExecuteError::BadRequest(super::Error::InvalidOffset))
+        ));
+        assert_eq!(file.metadata().unwrap().len(), 0);
+        assert!(req.aligned_operations.is_empty());
+        req.execute_async(&mem, 3, &mut io, &[], 1).unwrap();
+        assert_eq!(io.complete(), vec![(1, 1536)]);
+        req.complete_async(1536).unwrap();
+        req.request_type = RequestType::In;
+        for &addr in &[GuestAddress(1024), GuestAddress(4097)] {
+            mem.write_slice(&[0; 256], addr).unwrap();
+        }
+        req.execute_async(&mem, 3, &mut io, &[], 2).unwrap();
+        assert_eq!(io.complete(), vec![(2, 1536)]);
+        req.complete_async(512 + 256 + 8).unwrap();
+        let mut read = [0u8; 256];
+        mem.read_slice(&mut read, GuestAddress(1024)).unwrap();
+        assert_eq!(read, [1; 256]);
+        mem.read_slice(&mut read, GuestAddress(4097)).unwrap();
+        assert_eq!(read[..8], [2; 8]);
+        assert_eq!(read[8..], [0; 248]);
+        assert!(req.aligned_operations.is_empty());
+    }
+
+    #[test]
     fn complete_async_copies_only_completed_short_read_prefix() {
         use super::{AlignedOperation, Request, RequestType, SECTOR_SIZE};
         use std::alloc::{alloc_zeroed, Layout};
@@ -1020,14 +1146,14 @@ mod tests {
                     aligned_ptr: aligned0 as u64,
                     size,
                     data_offset: 0,
-                    layout,
+                    layout: Some(layout),
                 },
                 AlignedOperation {
                     origin_ptr: origin1.as_mut_ptr() as u64,
                     aligned_ptr: aligned1 as u64,
                     size,
                     data_offset: size,
-                    layout,
+                    layout: Some(layout),
                 },
             ],
         };

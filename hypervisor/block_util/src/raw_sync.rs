@@ -114,6 +114,7 @@ impl DiskFile for RawFileDiskSync {
 
 pub struct RawFileSync {
     fd: RawFd,
+    direct: bool,
     eventfd: EventFd,
     completion_list: Vec<(u64, i32)>,
 }
@@ -122,6 +123,7 @@ impl RawFileSync {
     pub fn new(fd: RawFd) -> Self {
         RawFileSync {
             fd,
+            direct: crate::async_io::direct_io(fd),
             eventfd: EventFd::new(libc::EFD_NONBLOCK).expect("Failed creating EventFd for RawFile"),
             completion_list: Vec::new(),
         }
@@ -129,6 +131,10 @@ impl RawFileSync {
 }
 
 impl AsyncIo for RawFileSync {
+    fn requires_aligned_segments(&self) -> bool {
+        self.direct
+    }
+
     fn notifier(&self) -> &EventFd {
         &self.eventfd
     }

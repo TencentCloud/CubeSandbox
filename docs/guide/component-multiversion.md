@@ -57,6 +57,37 @@ There are two places on the node disk:
 
 In one line: **a missing version is never papered over with the current toolbox — it is fetched from the warehouse.** So the current toolbox can be upgraded freely, and replicas already bound to an old version are unaffected — this is stable restore. New templates bind all four components; only history replicas migrated from an older version may have bound only two, and they do not get stable restore.
 
+## Optional VMM direct I/O for Cubestor roots
+
+Cubelet defaults to `buffered`. On nodes with Cubestor enabled, add the
+following key to the same table as the XFS policy to request direct I/O
+on the block device backing the writable layer of the root filesystem.
+
+```toml
+[plugins."io.cubelet.internal.v1.storage".vmm_writable_layer_cache]
+cubestor = "direct"
+```
+
+Consider this for read-heavy clones if duplicate block-device cache pages
+are a measured source of memory pressure. Both reads and writes bypass
+that cache. Repeated reads can use more daemon CPU, and small overwrites
+can generate many more device requests, especially with local writearound.
+The setting leaves cubestord's local cache policy, guest caching, snapshot
+memory mappings, read-only images and data disks unchanged.
+
+Cubelet sends the request only when the template-bound shim advertises
+`disk.cache.direct`. Otherwise it keeps the existing behavior and logs
+`reason=shim_capability_missing`. Only `EINVAL` from the optional direct open
+or image probe triggers a retry with a fresh buffered descriptor. Ordinary
+I/O errors and strict `direct` errors still propagate. After creation and
+restore, check the root device's `O_DIRECT` bit (octal `040000`) in
+`/proc/<vmm-pid>/fdinfo/<fd>`.
+
+Set the value to `buffered` or omit it and restart Cubelet to disable direct
+I/O on the next open. Clone, restore and rollback use the destination node's
+policy. VMM file snapshots omit the preference. Remove the `cubestor` key
+before downgrading to a Cubelet that lacks this option.
+
 ## What operators do
 
 **1. Import versions into the warehouse** (so nodes have something to download)
