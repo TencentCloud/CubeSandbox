@@ -14,6 +14,10 @@
 // Exit code 0 + empty "error" field = success.
 // Exit code != 0 or non-empty "error" field = failure.
 //
+// For attach, every failure is treated as "not mounted": Cubelet does not
+// inspect error codes. The plugin must undo any partial host-side state before
+// exiting with a failure.
+//
 // # Operations and their flags
 //
 //	attach
@@ -45,7 +49,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
@@ -108,15 +111,6 @@ func (p *Plugin) Attach(ctx context.Context, req *volume.AttachRequest) (*volume
 	if err := p.run(ctx, &resp, args...); err != nil {
 		if startErr, ok := err.(*startError); ok {
 			err = &volume.AttachNotStartedError{Cause: startErr.error}
-		} else if exitErr, ok := err.(*processError); ok && (ctx == nil || ctx.Err() == nil) {
-			var status struct {
-				Error     string
-				ErrorKind string `json:"error_kind"`
-			}
-			if exitErr.exitCode > 0 && json.Unmarshal(exitErr.stdout, &status) == nil &&
-				status.Error != "" && status.ErrorKind == "attach_rolled_back" {
-				err = &volume.AttachRolledBackError{Cause: err}
-			}
 		}
 		return nil, fmt.Errorf("binary volume plugin %q attach: %w", p.name, err)
 	}
@@ -169,14 +163,6 @@ type startError struct{ error }
 
 func (e *startError) Unwrap() error { return e.error }
 
-type processError struct {
-	error
-	stdout   []byte
-	exitCode int
-}
-
-func (e *processError) Unwrap() error { return e.error }
-
 // run forks binaryPath with args, waits for it to exit, decodes stdout JSON
 // into out, and returns an error if the process exits non-zero.
 // ctx cancellation is forwarded to the child process.
@@ -200,12 +186,7 @@ func (p *Plugin) run(ctx context.Context, out any, args ...string) error {
 		if detail == "" {
 			detail = strings.TrimSpace(stdout.String())
 		}
-		cause := fmt.Errorf("exit error: %w: %s", err, detail)
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			return &processError{error: cause, stdout: stdout.Bytes(), exitCode: exitErr.ExitCode()}
-		}
-		return cause
+		return fmt.Errorf("exit error: %w: %s", err, detail)
 	}
 
 	if out != nil {

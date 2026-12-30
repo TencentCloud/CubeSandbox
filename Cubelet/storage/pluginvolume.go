@@ -173,19 +173,16 @@ func (l *local) attachPluginVolume(
 
 	priorAttempt := opts.PluginVolumeAttachAttempted
 	opts.PluginVolumeAttachAttempted = true
-	opts.PluginVolumeAttachUncertain = true
 	res, err := mgr.Attach(ctx, req)
 	if err != nil {
 		var notStarted *volume.AttachNotStartedError
-		var rolledBack *volume.AttachRolledBackError
 		if errors.As(err, &notStarted) {
 			opts.PluginVolumeAttachAttempted = priorAttempt
-			opts.PluginVolumeAttachUncertain = false
-		} else if errors.As(err, &rolledBack) {
-			opts.PluginVolumeAttachUncertain = false
-			if len(opts.PluginVolumeIDs) == 0 && len(result.PluginVolumeBackendInfos) == 0 {
-				opts.PluginVolumeRollback = []workflow.VolumeRefEvent{}
-			}
+		} else if len(opts.PluginVolumeIDs) == 0 && len(result.PluginVolumeBackendInfos) == 0 {
+			// Every attach failure is treated as not mounted: the plugin must
+			// undo any partial host state before returning an error, so this
+			// attempt confirms no holder and lets Master settle its reservation.
+			opts.PluginVolumeRollback = []workflow.VolumeRefEvent{}
 		}
 		return fmt.Errorf("plugin_volume %q (driver=%s): attach: %w", volumeName, driver, err)
 	}
@@ -203,7 +200,6 @@ func (l *local) attachPluginVolume(
 	}
 
 	opts.PluginVolumeIDs = append(opts.PluginVolumeIDs, volumeID)
-	opts.PluginVolumeAttachUncertain = false
 	if err := validateHostPathUnderBase(res.HostPath, volumeBaseDir); err != nil {
 		return fmt.Errorf("plugin_volume %q (driver=%s): %w", volumeName, driver, err)
 	}

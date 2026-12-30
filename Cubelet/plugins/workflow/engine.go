@@ -170,7 +170,6 @@ type CreateContext struct {
 	// successful response can take responsibility for a pending +1.
 	PluginVolumeIDs             []string
 	PluginVolumeAttachAttempted bool
-	PluginVolumeAttachUncertain bool
 	// A non-nil rollback slice confirms all holds were released. It can be
 	// empty when this rollback did not end a reported node reference.
 	PluginVolumeRollback []VolumeRefEvent
@@ -768,7 +767,7 @@ func (e *Engine) failCreate(ctx context.Context, opts *CreateContext) {
 	}
 	// Attached plugin volumes need a synchronous release receipt in the Create
 	// response so Master can settle this attempt's admission reservation.
-	if len(opts.PluginVolumeIDs) != 0 && !opts.PluginVolumeAttachUncertain && opts.PluginVolumeRollback == nil {
+	if len(opts.PluginVolumeIDs) != 0 && opts.PluginVolumeRollback == nil {
 		e.failover(ctx, opts, true)
 		return
 	}

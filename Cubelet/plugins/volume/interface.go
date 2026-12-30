@@ -50,6 +50,12 @@ type VolumePlugin interface {
 	// Must be idempotent: calling Attach twice with the same
 	// (SandboxID, VolumeID) must not create duplicate resources.
 	//
+	// Must be atomic on failure: Cubelet treats every Attach error as "not
+	// mounted" and releases the create reservation. Before returning an error
+	// the plugin must undo any host-side state this call created (mounts,
+	// mountpoint directories, per-volume files, locks) and must not disturb
+	// mounts or state owned by existing holders.
+	//
 	// req.RefCount is the pre-attach count (0 = host mount must be set up:
 	// first attach on this node, or the mount was lost in a host reboot).
 	Attach(ctx context.Context, req *AttachRequest) (*AttachResult, error)

@@ -139,7 +139,7 @@ func TestPluginVolumeRollbackReportsConfirmedRelease(t *testing.T) {
 	}
 }
 
-func TestPluginVolumeAttachClassifiesProcessStart(t *testing.T) {
+func TestPluginVolumeAttachFailureIsTreatedAsUnmounted(t *testing.T) {
 	dir := t.TempDir()
 	db, err := bolt.Open(filepath.Join(dir, "volumes.db"), 0600, nil)
 	require.NoError(t, err)
@@ -157,18 +157,22 @@ func TestPluginVolumeAttachClassifiesProcessStart(t *testing.T) {
 	require.NoError(t, driver.Init(t.Context(), volume.PluginConfig{BinaryPath: path}))
 	mgr.Register(driver)
 	ctx := namespaces.WithNamespace(t.Context(), "default")
-	const report = "printf '%s\\n' '{\"error\":\"mount rolled back\",\"error_kind\":\"attach_rolled_back\"}'\n"
+	const (
+		plain = "printf '%s\\n' '{\"error\":\"mount failed\"}'\n"
+		typed = "printf '%s\\n' '{\"error\":\"mount failed\",\"error_kind\":\"attach_rolled_back\"}'\n"
+	)
 	for _, tc := range []struct {
-		name, script       string
-		prior, existing    bool
-		uncertain, settled bool
+		name, script    string
+		prior, existing bool
+		settled         bool
 	}{
 		{name: "process not started"},
-		{name: "generic failure", script: "exit 1\n", uncertain: true},
-		{name: "process killed after printing", script: report + "kill -KILL $$\n", uncertain: true},
-		{name: "clean attach failure", script: report + "exit 1\n", settled: true},
-		{name: "must detach other volumes first", script: report + "exit 1\n", prior: true, settled: true},
-		{name: "existing holder is preserved", script: report + "exit 1\n", existing: true, uncertain: true},
+		{name: "generic failure", script: "exit 1\n", settled: true},
+		{name: "plain error json", script: plain + "exit 1\n", settled: true},
+		{name: "plugin error kind is ignored", script: typed + "exit 1\n", settled: true},
+		{name: "process killed after printing", script: typed + "kill -KILL $$\n", settled: true},
+		{name: "must detach other volumes first", script: plain + "exit 1\n", prior: true, settled: true},
+		{name: "existing holder is preserved", script: plain + "exit 1\n", existing: true, settled: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			started := tc.script != ""
@@ -201,7 +205,6 @@ func TestPluginVolumeAttachClassifiesProcessStart(t *testing.T) {
 			var notStarted *volume.AttachNotStartedError
 			require.Equal(t, !started, errors.As(err, &notStarted))
 			require.Equal(t, started, opts.PluginVolumeAttachAttempted)
-			require.Equal(t, tc.uncertain, opts.PluginVolumeAttachUncertain)
 			if tc.prior {
 				require.Nil(t, opts.PluginVolumeRollback)
 				rollback := &workflow.DestroyContext{BaseWorkflowInfo: workflow.BaseWorkflowInfo{IsRollBack: true}, CreateVolumeRollback: opts}
