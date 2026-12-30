@@ -1929,6 +1929,103 @@ fn test_local_cache_plugin_rejects_invalid_shared_layout_before_staging() {
 }
 
 #[test]
+fn test_local_cache_plugin_cleans_up_staged_temp_dir_on_cli_errors() {
+    use std::os::unix::io::AsRawFd;
+
+    let env = TestEnv::new("cache-stage-cleanup-grpc");
+    let conf = local_cache_config(&env, "grpc");
+    let conf = conf.to_str().unwrap();
+    let tmpdir = env.root.join("tmpdir");
+    fs::create_dir_all(&tmpdir).unwrap();
+
+    let run_with_tmp = |args: &[&str]| -> (i32, String, String) {
+        let out = Command::new(cli_bin())
+            .env("TMPDIR", &tmpdir)
+            .args(args)
+            .output()
+            .expect("spawn cubestorcli");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let leaked_staged_dirs = || -> Vec<PathBuf> {
+        fs::read_dir(&tmpdir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("cubestor-shared-"))
+            })
+            .collect()
+    };
+
+    cache_cli_ok(conf, &["create", "--name", "base", "--size", "4M"]);
+    let shared_path = env.shared.join("base");
+    let local_path = env.local.join("base");
+    let original_shared = fs::read(&shared_path).unwrap();
+    let info = image_header(&shared_path);
+
+    // 1. Mid-staging failure in `check`: shared image truncated after headers so
+    // `try_decode_info_sink` succeeds but `copy_volume_image` / `try_load_map_sink` fails.
+    fs::File::options()
+        .write(true)
+        .open(&shared_path)
+        .unwrap()
+        .set_len(info.chunk_meta_offset + 4)
+        .unwrap();
+    let (rc, out, err) = run_with_tmp(&["--config", conf, "check", "--name", "base"]);
+    assert_ne!(rc, 0, "truncated shared check must fail: {out} {err}");
+    assert!(
+        leaked_staged_dirs().is_empty(),
+        "mid-staging check leaked dirs: {:?}",
+        leaked_staged_dirs()
+    );
+    fs::write(&shared_path, &original_shared).unwrap();
+
+    // 2. Post-staging failure in `check_overlay_store`: missing `local` makes
+    // `cubestor::check::check` return Err(ENOENT) while `StagedShared` is alive.
+    fs::remove_file(&local_path).unwrap();
+    let (rc, out, err) = run_with_tmp(&["--config", conf, "check", "--name", "base"]);
+    assert_eq!(
+        rc,
+        libc::ENOENT,
+        "missing local check must return ENOENT: {out} {err}"
+    );
+    assert!(
+        leaked_staged_dirs().is_empty(),
+        "post-staging check leaked dirs: {:?}",
+        leaked_staged_dirs()
+    );
+
+    // 3. Post-staging failure in `prepare_store_export` -> `try_materialize_local`:
+    // an empty flock-held local file bypasses `advise_ready_local`, stages shared,
+    // and fails with EBUSY inside `try_materialize_local`.
+    let lock_file = fs::File::create(&local_path).unwrap();
+    // SAFETY: `lock_file` holds an open valid descriptor.
+    assert_eq!(
+        unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    let (rc, out, err) = run_with_tmp(&["--config", conf, "prepare", "--name", "base"]);
+    assert_eq!(
+        rc,
+        libc::EBUSY,
+        "locked local prepare must return EBUSY: {out} {err}"
+    );
+    assert!(err.contains("is in use"), "{err}");
+    assert!(
+        leaked_staged_dirs().is_empty(),
+        "post-staging prepare leaked dirs: {:?}",
+        leaked_staged_dirs()
+    );
+    drop(lock_file);
+}
+
+#[test]
 fn test_local_cache_short_shared_header_is_not_an_absent_header() {
     let env = TestEnv::new("cache-short-grpc");
     let conf = local_cache_config(&env, "grpc");
