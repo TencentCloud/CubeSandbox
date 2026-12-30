@@ -1247,8 +1247,8 @@ func TestCloneAgent_SourceNotFound(t *testing.T) {
 
 // ── wrapCMError tests ───────────────────────────────────────────────────────
 
-// TestWrapCMError verifies the CubeMaster error → service.Error mapping for
-// the ret codes that the handler previously handled via writeCMError.
+// TestHostMountDisabledAgentHubError verifies host-mount disabled errors map
+// to an HTTP 400 with the operator-facing prerequisite message.
 func TestHostMountDisabledAgentHubError(t *testing.T) {
 	disabled := &cubemaster.CMError{
 		RetCode: 130400,
@@ -1417,6 +1417,21 @@ func TestCreateInstance_SharedFilesSuccessKeepsStateDir(t *testing.T) {
 	if filepath.Dir(*got.Instance.OpenclawStatePath) != root {
 		t.Fatalf("state dir %q is not under test root %q", *got.Instance.OpenclawStatePath, root)
 	}
+	annotations, ok := cm.createSandboxBody["annotations"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("create request missing annotations: %#v", cm.createSandboxBody["annotations"])
+	}
+	rawMount, ok := annotations["host-mount"].(string)
+	if !ok || strings.TrimSpace(rawMount) == "" {
+		t.Fatalf("shared_files create must send host-mount annotation, got %#v", annotations["host-mount"])
+	}
+	var opts []map[string]interface{}
+	if err := json.Unmarshal([]byte(rawMount), &opts); err != nil {
+		t.Fatalf("invalid host-mount annotation %q: %v", rawMount, err)
+	}
+	if len(opts) != 1 || opts[0]["hostPath"] == "" || opts[0]["mountPath"] == "" {
+		t.Fatalf("host-mount annotation = %s, want one hostPath/mountPath entry", rawMount)
+	}
 }
 
 func TestCloneAgent_HostMountDisabledIsBadRequest(t *testing.T) {
@@ -1456,6 +1471,8 @@ func TestCloneAgent_HostMountDisabledIsBadRequest(t *testing.T) {
 	}
 }
 
+// TestWrapCMError verifies the CubeMaster error → service.Error mapping for
+// the ret codes that the handler previously handled via writeCMError.
 func TestWrapCMError(t *testing.T) {
 	tests := []struct {
 		name       string

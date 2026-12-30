@@ -572,7 +572,9 @@ tests/e2e/sdk_compat/
   该功能默认关闭。套件会探测 CubeMaster，开关关闭时跳过真正挂载的用例。
   `test_empty_mount_list_is_noop` 和 `cases/host-mount/test_disabled_switch.py`
   仍会在默认关闭的集群上运行：空列表是 no-op，真正的挂载请求必须失败并返回
-  `host-mount is disabled`。
+  `host-mount is disabled`。因此在默认关闭的集群上 `make e2e-fs-only` 会跳过
+  lifecycle/volume 中带 `host_mount` 标记的用例；需要该在线任务覆盖这些用例时，
+  请在集群上打开 CubeMaster 开关（Helm：`hostMount.enabled=true`）。
 - `cases/volume/`：Volume Plugin CRUD、sandbox `volumeMounts` 绑定/解绑、只读挂载，
   以及 v2 同卷跨 sandbox 读回、兄弟前缀删除隔离和 raw private-data 输入拒绝
   （仅 CubeSandbox；默认 driver `s3`）。随 `--run-e2e` 执行，除非设置

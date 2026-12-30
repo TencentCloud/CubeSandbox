@@ -2602,6 +2602,12 @@ else
   cp -a "${PKG_ROOT}/." "${INSTALL_PREFIX}/"
 fi
 
+# Upgrade: the packaged CubeMaster/conf.yaml ships enable_host_mount: false,
+# but pre-switch cluster configs had no key and host-mount was enabled. Keep
+# the previous effective value unless the old config set it explicitly.
+restore_host_mount_config_from_upgrade_backup \
+  "${INSTALL_PREFIX}" "${INSTALL_MODE}" "${UPGRADE_BACKUP_DIR:-}"
+
 cubestor_payload="${INSTALL_PREFIX}/cubestor"
 # The bundler always ships the Cubestor CLI payload, and the documented
 # post-install workflow flips ONE_CLICK_ENABLE_CUBESTOR=1 in .one-click.env and

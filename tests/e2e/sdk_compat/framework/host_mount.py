@@ -36,12 +36,14 @@ HOST_MOUNT_DISABLED_SKIP_REASON = (
 
 # Internal mount point used only for provisioning host subdirectories.
 _PROVISION_MOUNT = "/mnt/.host-mount-provision"
-# Disallowed hostPath used only to probe whether CubeMaster accepts host-mount
-# creates. Enablement is checked before prefix validation, so a disabled
-# cluster returns HOST_MOUNT_DISABLED_MARKER and an enabled cluster rejects
-# the path without booting a VM.
-_ENABLE_PROBE_HOST_PATH = "/etc/passwd"
+# Invalid hostPath used only to probe whether CubeMaster accepts host-mount
+# creates. ``injectHostDirMounts`` checks the enable switch before validating
+# the path, so a disabled cluster returns HOST_MOUNT_DISABLED_MARKER and an
+# enabled cluster rejects this relative path without ever booting a VM (even
+# if an operator allowlists broad prefixes such as /etc/).
+_ENABLE_PROBE_HOST_PATH = "host-mount-enable-probe"
 _ENABLE_PROBE_MOUNT_PATH = "/mnt/.host-mount-enable-probe"
+HOST_MOUNT_PROBE_REJECTED_MARKER = "hostPath must be an absolute path"
 
 # Cache CubeMaster enablement per backend/API/template so a disabled cluster
 # is probed once per pytest session/worker.
@@ -68,14 +70,31 @@ def is_host_mount_disabled_error(exc: BaseException | str) -> bool:
     return HOST_MOUNT_DISABLED_MARKER in str(exc).lower()
 
 
+def classify_host_mount_probe_error(exc: BaseException | str) -> bool | None:
+    """Classify the host-mount enablement probe failure.
+
+    Returns False when CubeMaster says the switch is off, True when the
+    enabled cluster rejects the invalid relative probe path before booting a
+    sandbox, and None for any other failure (template/capacity/auth/network),
+    which says nothing about the switch.
+    """
+    text = str(exc).lower()
+    if is_host_mount_disabled_error(exc):
+        return False
+    if HOST_MOUNT_PROBE_REJECTED_MARKER.lower() in text:
+        return True
+    return None
+
+
 def cube_master_host_mount_enabled(backend: str, config) -> bool:
     """Return whether CubeMaster currently accepts host-mount create requests.
 
-    Host-mount is disabled by default. Probe with a hostPath outside the
-    allowed prefix: CubeMaster checks ``enable_host_mount`` first, so a
-    disabled cluster fails with ``host-mount is disabled`` and an enabled
-    cluster rejects the path without starting a VM. The result is cached for
-    the rest of the session.
+    Host-mount is disabled by default. Probe with an invalid relative hostPath:
+    CubeMaster checks ``enable_host_mount`` first, so a disabled cluster fails
+    with ``host-mount is disabled`` and an enabled cluster rejects the path
+    without starting a VM. Only those two outcomes determine the switch state;
+    any other error (template, capacity, auth, transport) is raised instead of
+    being misclassified or cached.
     """
     cache_key = (
         backend,
@@ -96,9 +115,14 @@ def cube_master_host_mount_enabled(backend: str, config) -> bool:
             metadata={"test_role": "host_mount_enable_probe", **metadata},
         )
     except Exception as exc:  # noqa: BLE001 - probe classifies the rejection
-        enabled = not is_host_mount_disabled_error(exc)
-        _host_mount_master_enabled[cache_key] = enabled
-        return enabled
+        result = classify_host_mount_probe_error(exc)
+        if result is None:
+            raise RuntimeError(
+                f"host-mount enablement probe failed without a known switch "
+                f"response: {exc}"
+            ) from exc
+        _host_mount_master_enabled[cache_key] = result
+        return result
 
     # A successful create means the cluster ignored the host-mount request.
     # Treat that as enabled so later cases surface the real contract failure.
@@ -111,7 +135,9 @@ def host_mount_annotation_is_noop(raw: object) -> bool:
     """Whether a ``host-mount`` annotation binds nothing.
 
     CubeMaster treats a missing key, blank value, ``[]``, and ``null`` as a
-    no-op even when ``extra_conf.enable_host_mount`` is false.
+    no-op even when ``extra_conf.enable_host_mount`` is false. Keep in sync
+    with ``createRequestHasHostMount`` / ``injectHostDirMounts`` in
+    CubeMaster/pkg/service/sandbox/hostdir_mount.go.
     """
     if raw is None:
         return True

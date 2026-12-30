@@ -194,8 +194,10 @@ type ExtraConf struct {
 	NetQosList string            `yaml:"net_qos_list"`
 
 	// EnableHostMount turns on metadata["host-mount"] / host_dir_volumes.
-	// Default false: create requests that carry a host-mount are rejected.
-	EnableHostMount bool `yaml:"enable_host_mount"`
+	// Fresh install configs ship enable_host_mount: false explicitly. A nil
+	// pointer means the key is absent from a pre-switch config: keep the
+	// legacy behavior enabled so upgrades do not silently disable host-mount.
+	EnableHostMount *bool `yaml:"enable_host_mount"`
 
 	// AllowedHostMountPrefixes restricts which host directories can be
 	// bind-mounted into sandboxes. Each entry must be an absolute path
@@ -1558,11 +1560,19 @@ func (c *Config) TemplateCenterAddr() string {
 }
 
 // HostMountEnabled reports whether metadata["host-mount"] is accepted.
-// The default is false when the config is missing or extra_conf.enable_host_mount
-// is unset.
+// An explicit enable_host_mount value wins. A config that predates the switch
+// (extra_conf or enable_host_mount absent) keeps the legacy enabled behavior so
+// upgrading the binary or config does not silently drop host mounts; new
+// install templates always write enable_host_mount: false explicitly.
 func HostMountEnabled() bool {
 	c := cfg
-	return c != nil && c.ExtraConf != nil && c.ExtraConf.EnableHostMount
+	if c == nil {
+		return false
+	}
+	if c.ExtraConf == nil || c.ExtraConf.EnableHostMount == nil {
+		return true
+	}
+	return *c.ExtraConf.EnableHostMount
 }
 
 var defaultAllowedHostMountPrefixes = []string{"/data/shared/"}

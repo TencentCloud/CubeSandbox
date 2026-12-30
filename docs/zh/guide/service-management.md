@@ -284,6 +284,8 @@ extra_conf:
 host-mount is disabled: set extra_conf.enable_host_mount to true in CubeMaster configuration
 ```
 
+该开关只拦截新的创建请求（包括基于模板和快照的创建）；已有沙箱在 pause/resume 和冷重启后仍按其既有配置保留 host-mount。
+
 Kubernetes 部署请在 Helm values 中设置 `hostMount.enabled: true`，见 [Helm 安装](kubernetes/install.md)。
 
 ## 查看日志

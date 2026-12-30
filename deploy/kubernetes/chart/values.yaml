@@ -1749,14 +1749,16 @@ helmTest:
     tag: "1.36"
     pullPolicy: IfNotPresent
 
-# Host directory mounts via metadata["host-mount"]. Disabled by default.
-# Enable with --set hostMount.enabled=true (or hostMount.enabled: true in
-# runtime-values.yaml). The value must be a boolean; string "true"/"false"
-# is rejected so --set-string cannot invert the switch. Compute nodes must
-# expose hostPaths.dataShared (default /data/shared) inside the cube-node
-# mount namespace.
-hostMount:
-  enabled: false
+# Host directory mounts via metadata["host-mount"]. Disabled by default on
+# fresh installs. Enable with --set hostMount.enabled=true (or
+# hostMount.enabled: true in runtime-values.yaml). The value must be a
+# boolean; string "true"/"false" is rejected so --set-string cannot invert the
+# switch. Leave hostMount.enabled unset on helm upgrade to keep the value
+# already rendered into the live cube-master-config Secret (pre-switch configs
+# without the key stay enabled); setting it explicitly overrides that.
+# Compute nodes must expose hostPaths.dataShared (default /data/shared) inside
+# the cube-node mount namespace.
+hostMount: {}
 
 # Observability suite (opt-in: disabled by default).
 # Enable via --set observability.enabled=true (metrics on by default; logs opt-in).

@@ -152,14 +152,14 @@ redis:
 
 **宿主机目录挂载**
 
-`metadata["host-mount"]` 默认关闭。在 `runtime-values.yaml` 中打开后升级 Release，让 CubeMaster 重新加载配置 Secret：
+`metadata["host-mount"]` 在全新安装时默认关闭。在 `runtime-values.yaml` 中打开后升级 Release，让 CubeMaster 重新加载配置 Secret：
 
 ```yaml
 hostMount:
   enabled: true
 ```
 
-也可以在 `helm upgrade` 时传入 `--set hostMount.enabled=true`。该值必须是布尔类型，`--set-string hostMount.enabled=false` 会被拒绝。Chart 会把 `extra_conf.enable_host_mount` 写入 CubeMaster `conf.yaml`。计算节点已将 `hostPaths.dataShared`（默认 `/data/shared`）挂进 `cube-node` Pod；创建沙箱前先在该路径下准备目录。开关关闭时，CubeMaster 会拒绝 host-mount 请求，错误为 `host-mount is disabled: set extra_conf.enable_host_mount to true in CubeMaster configuration`。
+也可以在 `helm upgrade` 时传入 `--set hostMount.enabled=true`。该值必须是布尔类型，`--set-string hostMount.enabled=false` 会被拒绝。Chart 会把 `extra_conf.enable_host_mount` 写入 CubeMaster `conf.yaml`。`helm upgrade` 时若不设置 `hostMount.enabled`，会沿用线上 `cube-master-config` Secret 已渲染的值（旧配置缺少该键时保持开启）；显式设置则覆盖。计算节点已将 `hostPaths.dataShared`（默认 `/data/shared`）挂进 `cube-node` Pod；创建沙箱前先在该路径下准备目录。开关关闭时，CubeMaster 会拒绝 host-mount 请求，错误为 `host-mount is disabled: set extra_conf.enable_host_mount to true in CubeMaster configuration`。
 
 **控制面 PVC 配置**
 

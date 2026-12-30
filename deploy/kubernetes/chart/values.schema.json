@@ -46,6 +46,7 @@
     },
     "hostMount": {
       "type": "object",
+      "additionalProperties": false,
       "properties": {
         "enabled": { "type": "boolean" }
       }

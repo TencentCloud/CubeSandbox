@@ -230,30 +230,6 @@ func Test_checkAndGetHostDirVolumeSource(t *testing.T) {
 	}
 }
 
-func TestCheckAndGetHostDirVolumeSource_Disabled(t *testing.T) {
-	cfg := ensureSandboxTestConfig(t)
-	if cfg.ExtraConf == nil {
-		cfg.ExtraConf = &config.ExtraConf{}
-	}
-	prev := cfg.ExtraConf.EnableHostMount
-	cfg.ExtraConf.EnableHostMount = false
-	t.Cleanup(func() {
-		cfg.ExtraConf.EnableHostMount = prev
-	})
-
-	err := checkAndGetHostDirVolumeSource(&types.HostDirVolumeSources{
-		VolumeSources: []*types.HostDirSource{
-			{Name: "vol1", HostPath: "/data/shared"},
-		},
-	}, &cubebox.Volume{VolumeSource: &cubebox.VolumeSource{}})
-	if err == nil {
-		t.Fatal("expected error when host-mount is disabled")
-	}
-	if err.Error() != errHostMountDisabled.Error() {
-		t.Fatalf("error=%q, want %q", err.Error(), errHostMountDisabled.Error())
-	}
-}
-
 func TestGetReqResourceRejectsCPUOverflowWhenMemIsValid(t *testing.T) {
 	cfg := ensureSandboxTestConfig(t)
 	origScheduler := cfg.Scheduler

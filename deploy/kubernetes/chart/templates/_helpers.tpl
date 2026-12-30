@@ -885,7 +885,12 @@ strings, so invalid shapes fail rendering instead of inverting the value.
 {{- end -}}
 
 {{/*
-Host-mount switch. Defaults to false when hostMount is omitted or null.
+Host-mount switch. Fresh installs default to false when hostMount.enabled is
+omitted. On helm upgrade, if hostMount.enabled is omitted, keep the value
+already rendered into the live cube-master-config Secret: a pre-switch config
+without the key was effectively enabled, so it stays enabled; an explicit
+true/false in the live config is preserved. Setting hostMount.enabled
+explicitly always wins.
 Type-strict: hostMount must be a map and hostMount.enabled must be a real
 boolean. A string "false" from --set-string must not enable host binds.
 */}}
@@ -893,10 +898,26 @@ boolean. A string "false" from --set-string must not enable host binds.
 {{- $hm := .Values.hostMount -}}
 {{- if kindIs "invalid" $hm -}}{{- $hm = dict -}}{{- end -}}
 {{- if not (kindIs "map" $hm) -}}{{- fail "hostMount must be a map" -}}{{- end -}}
-{{- $enabled := false -}}
-{{- if hasKey $hm "enabled" -}}{{- $enabled = $hm.enabled -}}{{- end -}}
-{{- if not (kindIs "bool" $enabled) -}}{{- fail "hostMount.enabled must be a boolean" -}}{{- end -}}
-{{- ternary "true" "false" $enabled -}}
+{{- if hasKey $hm "enabled" -}}
+  {{- $enabled := $hm.enabled -}}
+  {{- if not (kindIs "bool" $enabled) -}}{{- fail "hostMount.enabled must be a boolean" -}}{{- end -}}
+  {{- ternary "true" "false" $enabled -}}
+{{- else if .Release.IsUpgrade -}}
+  {{- $live := lookup "v1" "Secret" .Release.Namespace (include "cube.masterConfigSecretName" .) -}}
+  {{- if and $live (hasKey ($live.data | default dict) "conf.yaml") -}}
+    {{- $conf := b64dec (index $live.data "conf.yaml") -}}
+    {{- $match := regexFind "(?m)^[[:space:]]*enable_host_mount:[[:space:]]*(true|false)[[:space:]]*$" $conf -}}
+    {{- if $match -}}
+      {{- lower (trim (index (splitList ":" $match) 1)) -}}
+    {{- else -}}
+      true
+    {{- end -}}
+  {{- else -}}
+    false
+  {{- end -}}
+{{- else -}}
+  false
+{{- end -}}
 {{- end -}}
 
 {{/*

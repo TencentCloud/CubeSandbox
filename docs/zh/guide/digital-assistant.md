@@ -96,7 +96,7 @@ no agent template is registered: register one from the template market (POST /ap
 
 WebUI 新建助手默认使用**完整快照型**。该模式把状态保存在 sandbox rootfs 中，不使用 host-mount。
 
-**文件共享型**会把 Cubelet 宿主机上的 OpenClaw 状态目录（`/data/shared/agenthub/openclaw/...`）挂进沙箱。CubeMaster 默认关闭 host-mount，因此在运维打开 `extra_conf.enable_host_mount: true`（Helm：`hostMount.enabled=true`）并重启 CubeMaster 之前，文件共享型的创建和分身会失败。开关关闭时，CubeOps 返回 HTTP `400` 并提示这一前置条件。已发布模板会沿用发布时选择的状态管理模式。
+**文件共享型**会把 Cubelet 宿主机上的 OpenClaw 状态目录（`/data/shared/agenthub/openclaw/...`）挂进沙箱。CubeMaster 在全新安装时默认关闭 host-mount，因此在运维打开 `extra_conf.enable_host_mount: true`（Helm：`hostMount.enabled=true`）并重启 CubeMaster 之前，文件共享型的创建和分身会失败。Kubernetes 上还需确保 CubeOps Pod 与计算节点共享 `/data/shared`，并配置 `AGENTHUB_HOST_MOUNT_NODE_ID` / `CUBE_SANDBOX_NODE_IP`，以便 AgentHub 准备目录并把沙箱固定到对应节点；默认 chart 未把 `hostPaths.dataShared` 挂进 `cube-ops`。开关关闭时，CubeOps 返回 HTTP `400` 并提示该前置条件。WebUI 会选择模板发布时的状态管理模式并继承；API 调用方需显式传入 `persistenceMode`（未传时 CubeOps 默认 `full_snapshot`）。
 
 ## 环境变量
 

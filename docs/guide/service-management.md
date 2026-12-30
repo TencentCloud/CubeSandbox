@@ -284,6 +284,8 @@ When the switch is off, a create request that carries `host-mount` (or a `host_d
 host-mount is disabled: set extra_conf.enable_host_mount to true in CubeMaster configuration
 ```
 
+The switch gates new create requests (including creates derived from templates and snapshots); existing sandboxes keep their stored host-mount across pause/resume and cold restart.
+
 On Kubernetes, set `hostMount.enabled: true` in Helm values; see [Helm Install](kubernetes/install.md).
 
 ## Reading logs

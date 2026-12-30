@@ -622,7 +622,10 @@ Current capability domains:
   suite probes CubeMaster and skips mount cases when the switch is off.
   `test_empty_mount_list_is_noop` and `cases/host-mount/test_disabled_switch.py`
   still run on a default-off cluster: an empty list is a no-op, and a real
-  mount request must fail with `host-mount is disabled`.
+  mount request must fail with `host-mount is disabled`. Consequently
+  `make e2e-fs-only` skips its `host_mount`-marked lifecycle/volume cases on a
+  default-off cluster; enable the CubeMaster switch (or set
+  `hostMount.enabled=true`) on clusters where that live job must cover them.
 - `cases/volume/`: Volume Plugin CRUD, bind/unbind, read-only attachments, v2
   same-volume data readback, sibling-prefix deletion isolation and raw
   private-data input rejection (CubeSandbox only; default driver `s3`). Runs

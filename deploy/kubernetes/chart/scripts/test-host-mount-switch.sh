@@ -50,5 +50,25 @@ assert_invalid_switch 'string hostMount.enabled=false' --set-string hostMount.en
 assert_invalid_switch 'string hostMount.enabled=true' --set-string hostMount.enabled=true
 assert_invalid_switch 'hostMount.enabled=1' --set hostMount.enabled=1
 assert_invalid_switch 'non-map hostMount' --set hostMount=false
+assert_invalid_switch 'unknown hostMount key' --set hostMount.enable=true
+
+# Guard: upgrade preserves the live cube-master-config value unless the
+# operator sets hostMount.enabled explicitly, and the default values file must
+# not pin enabled=false (otherwise explicit false cannot be told from omitted).
+python3 - "$CHART_DIR/templates/_helpers.tpl" "$CHART_DIR/values.yaml" <<'PY'
+import pathlib, re, sys
+helpers = pathlib.Path(sys.argv[1]).read_text()
+values = pathlib.Path(sys.argv[2]).read_text()
+m = re.search(r'\{\{- define "cube\.hostMountEnabled" -\}\}(.*?)(?=\{\{- define |\Z)', helpers, re.S)
+if not m:
+    raise SystemExit("cube.hostMountEnabled helper not found")
+body = m.group(1)
+for needle in ('.Release.IsUpgrade', 'lookup "v1" "Secret"', 'cube.masterConfigSecretName', 'enable_host_mount'):
+    if needle not in body:
+        raise SystemExit(f"cube.hostMountEnabled missing upgrade lookup guard: {needle}")
+if re.search(r'(?m)^hostMount:\s*$\n(?:\s+#.*\n)*\s+enabled:\s*false', values):
+    raise SystemExit("values.yaml must not pin hostMount.enabled=false; default lives in the helper")
+print("ok: hostMount helper preserves the live value on upgrade")
+PY
 
 echo "OK host-mount Helm switch"

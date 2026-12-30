@@ -57,7 +57,7 @@ const defaultAgentTemplateID = "wecom-ds-openclaw"
 
 const hostMountDisabledMarker = "host-mount is disabled"
 
-const hostMountDisabledAgentHubMessage = "shared_files persistence requires host-mount: set extra_conf.enable_host_mount to true in CubeMaster configuration (Helm: hostMount.enabled=true)"
+const hostMountDisabledAgentHubMessage = "host-mount is disabled: set extra_conf.enable_host_mount to true in CubeMaster configuration"
 
 func hostMountDisabledAgentHubError(err error) *Error {
 	if err == nil {

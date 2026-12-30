@@ -16,17 +16,23 @@ import (
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
-func enableHostMountForTest(t *testing.T) {
+func setHostMountEnabledForTest(t *testing.T, enabled bool) {
 	t.Helper()
 	cfg := ensureSandboxTestConfig(t)
 	if cfg.ExtraConf == nil {
 		cfg.ExtraConf = &config.ExtraConf{}
 	}
 	prev := cfg.ExtraConf.EnableHostMount
-	cfg.ExtraConf.EnableHostMount = true
+	value := enabled
+	cfg.ExtraConf.EnableHostMount = &value
 	t.Cleanup(func() {
 		cfg.ExtraConf.EnableHostMount = prev
 	})
+}
+
+func enableHostMountForTest(t *testing.T) {
+	t.Helper()
+	setHostMountEnabledForTest(t, true)
 }
 
 func TestInjectHostDirMounts_AllowedPrefix(t *testing.T) {
@@ -149,15 +155,7 @@ func TestInjectHostDirMounts_MalformedJSON(t *testing.T) {
 }
 
 func TestInjectHostDirMounts_Disabled(t *testing.T) {
-	cfg := ensureSandboxTestConfig(t)
-	if cfg.ExtraConf == nil {
-		cfg.ExtraConf = &config.ExtraConf{}
-	}
-	prev := cfg.ExtraConf.EnableHostMount
-	cfg.ExtraConf.EnableHostMount = false
-	t.Cleanup(func() {
-		cfg.ExtraConf.EnableHostMount = prev
-	})
+	setHostMountEnabledForTest(t, false)
 
 	req := &types.CreateCubeSandboxReq{
 		Annotations: map[string]string{
@@ -177,16 +175,31 @@ func TestInjectHostDirMounts_Disabled(t *testing.T) {
 	}
 }
 
-func TestInjectHostDirMounts_DisabledEmptyListIsNoop(t *testing.T) {
-	cfg := ensureSandboxTestConfig(t)
-	if cfg.ExtraConf == nil {
-		cfg.ExtraConf = &config.ExtraConf{}
+func TestInjectHostDirMounts_DisabledHostDirVolume(t *testing.T) {
+	setHostMountEnabledForTest(t, false)
+	req := &types.CreateCubeSandboxReq{
+		Volumes: []*types.Volume{{
+			VolumeSource: &types.VolumeSource{
+				HostDirVolumeSources: &types.HostDirVolumeSources{
+					VolumeSources: []*types.HostDirSource{
+						{Name: "host-vol", HostPath: "/data/shared/data"},
+					},
+				},
+			},
+		}},
+		Containers: []*types.Container{{Name: "work"}},
 	}
-	prev := cfg.ExtraConf.EnableHostMount
-	cfg.ExtraConf.EnableHostMount = false
-	t.Cleanup(func() {
-		cfg.ExtraConf.EnableHostMount = prev
-	})
+	err := injectHostDirMounts(context.Background(), req)
+	if err == nil {
+		t.Fatal("expected error for host_dir volume when host-mount is disabled")
+	}
+	if err.Error() != errHostMountDisabled.Error() {
+		t.Fatalf("error=%q, want %q", err.Error(), errHostMountDisabled.Error())
+	}
+}
+
+func TestInjectHostDirMounts_DisabledEmptyListIsNoop(t *testing.T) {
+	setHostMountEnabledForTest(t, false)
 
 	for _, raw := range []string{"[]", "null", "NULL", " [] "} {
 		t.Run(raw, func(t *testing.T) {
@@ -207,15 +220,7 @@ func TestInjectHostDirMounts_DisabledEmptyListIsNoop(t *testing.T) {
 }
 
 func TestInjectHostDirMounts_DisabledMalformedJSON(t *testing.T) {
-	cfg := ensureSandboxTestConfig(t)
-	if cfg.ExtraConf == nil {
-		cfg.ExtraConf = &config.ExtraConf{}
-	}
-	prev := cfg.ExtraConf.EnableHostMount
-	cfg.ExtraConf.EnableHostMount = false
-	t.Cleanup(func() {
-		cfg.ExtraConf.EnableHostMount = prev
-	})
+	setHostMountEnabledForTest(t, false)
 
 	req := &types.CreateCubeSandboxReq{
 		Annotations: map[string]string{

@@ -2998,6 +2998,51 @@ restore_volume_plugin_config_from_upgrade_backup() {
   done
 }
 
+# restore_host_mount_config_from_upgrade_backup: on upgrade, carry the previous
+# effective host-mount switch into the new CubeMaster/conf.yaml. Pre-switch
+# configs had no extra_conf.enable_host_mount key and host-mount was always
+# enabled, so a missing key backfills to true; an explicit true/false wins.
+restore_host_mount_config_from_upgrade_backup() {
+  local install_prefix="$1"
+  local install_mode="$2"
+  local backup_dir="$3"
+  local rel src dst next
+
+  [[ "${install_mode}" == "upgrade" && -n "${backup_dir}" && -d "${backup_dir}" ]] || return 0
+
+  rel="CubeMaster/conf.yaml"
+  src="${backup_dir}/${rel}"
+  dst="${install_prefix}/${rel}"
+  [[ -f "${src}" && -f "${dst}" ]] || return 0
+
+  next="$(awk '
+    /^[[:space:]]*enable_host_mount:[[:space:]]*(true|false)[[:space:]]*$/ {
+      sub(/^[[:space:]]*enable_host_mount:[[:space:]]*/, "");
+      gsub(/[[:space:]]+$/, "");
+      print $0;
+      exit
+    }' "${src}")"
+  if [[ -z "${next}" ]]; then
+    next="true"
+  fi
+
+  if ! grep -Eq '^[[:space:]]*enable_host_mount:[[:space:]]*(true|false)[[:space:]]*$' "${dst}"; then
+    log "WARNING: ${rel} has no enable_host_mount key; leaving packaged default"
+    return 0
+  fi
+
+  local tmp="${dst}.tmp.$$"
+  awk -v value="${next}" '
+    /^[[:space:]]*enable_host_mount:[[:space:]]*(true|false)[[:space:]]*$/ && !done {
+      sub(/enable_host_mount:[[:space:]]*(true|false)[[:space:]]*$/, "enable_host_mount: " value)
+      done = 1
+    }
+    { print }
+  ' "${dst}" > "${tmp}"
+  mv "${tmp}" "${dst}"
+  log "preserved host-mount switch (enable_host_mount: ${next}) from upgrade backup"
+}
+
 # seed_volume_plugin_config: create volume-cos.conf from the shipped example on
 # first install; skip when the file already exists (including after restore).
 seed_volume_plugin_config() {
