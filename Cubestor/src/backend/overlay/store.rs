@@ -12333,14 +12333,17 @@ mod tests {
                 set_alloc(&mut img, blk);
             }
         }
+        // Probe filesystem hole-punch support independently on block 1 (outside
+        // the reclaim window [5..=285]) so a regression in `reclaim_unused_prealloc`
+        // cannot silently disable the assertions below.
+        let punch_supported = try_punch_hole(fd, data_begin, u64::from(block_size)).unwrap();
+        pwrite_block(fd, data_begin, 1, block_size, &pattern).unwrap();
+
         img.record_prealloc_window(0, 5, 285);
         img.reclaim_unused_prealloc();
         assert!(img.prealloc_windows.is_empty());
 
         let mut buf = vec![0u8; block_size as usize];
-        pread_block(fd, data_begin, 5, block_size, &mut buf).unwrap();
-        let punch_supported = buf == zero_block;
-
         for blk in 1..=300u32 {
             pread_block(fd, data_begin, blk, block_size, &mut buf).unwrap();
             let in_window = (5..=285).contains(&blk);
@@ -12370,6 +12373,121 @@ mod tests {
             assert_eq!(
                 buf, sentinel,
                 "block {blk} on non-resident bitmap page must not be punched"
+            );
+        }
+    }
+
+    #[test]
+    fn reclaim_unused_prealloc_spans_multiple_bitmap_pages_and_skips_non_resident_middle_page() {
+        let dir = TempDir::new("prealloc-reclaim-multipage");
+        // With 512-byte blocks, each allocation-bitmap page covers 512 * 8 = 4096 blocks:
+        // page 0 = [1..=4096], page 1 = [4097..=8192], page 2 = [8193..=12288].
+        let block_size = 512u32;
+        let virtual_size = 6 * 1024 * 1024u64;
+        crate::backend::local::create(dir.path(), "vol", virtual_size, 0, block_size).unwrap();
+        let dirfd = crate::io_util::open_path(
+            dir.path(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let state = Arc::new(
+            CubestorState::open_local(dir.path().to_string_lossy().into_owned(), dirfd, false)
+                .unwrap(),
+        );
+        let session = state.open_session("vol", false).unwrap();
+        let mut img = write_unpoison(&session.img.inner);
+        assert!(img.alloc_pages >= 3);
+        img.ensure_alloc_blk(0, 1).unwrap();
+        img.ensure_alloc_blk(0, 4097).unwrap();
+        img.ensure_alloc_blk(0, 8193).unwrap();
+
+        let fd = img.local_fd.as_raw_fd();
+        let data_begin = img.chunk_data_begin(0);
+        let alloc_base = img.chunk_alloc_offset(0);
+        let pattern = vec![0xABu8; block_size as usize];
+        let sentinel = vec![0xCDu8; block_size as usize];
+        let zero_block = vec![0u8; block_size as usize];
+        let mut buf = vec![0u8; block_size as usize];
+
+        let set_alloc = |img: &mut Image, blk: u32| {
+            let bit = alloc_base * 8 + (blk - 1) as usize;
+            img.alloc[bit / 8] |= 1u8 << (bit % 8);
+        };
+
+        // Independent 4 KiB-aligned hole-punch probe outside the test windows.
+        for blk in 1..=8u32 {
+            pwrite_block(fd, data_begin, blk, block_size, &pattern).unwrap();
+        }
+        let punch_supported = try_punch_hole(fd, data_begin, 4096).unwrap();
+
+        // Phase 1: carry an open unallocated run across the resident page 0 -> page 1 boundary.
+        // All ranges are 8-block (4 KiB) aligned so ext4/xfs hole punching zeroes full blocks.
+        for blk in 4073..=4120u32 {
+            pwrite_block(fd, data_begin, blk, block_size, &pattern).unwrap();
+        }
+        for blk in (4073..=4080u32).chain(4113..=4120u32) {
+            set_alloc(&mut img, blk);
+        }
+        img.record_prealloc_window(0, 4073, 4120);
+        img.reclaim_unused_prealloc();
+        for blk in 4073..=4120u32 {
+            pread_block(fd, data_begin, blk, block_size, &mut buf).unwrap();
+            if (4081..=4112).contains(&blk) {
+                if punch_supported {
+                    assert_eq!(
+                        buf, zero_block,
+                        "cross-page unallocated block {blk} should have been punched"
+                    );
+                }
+            } else {
+                assert_eq!(buf, pattern, "allocated block {blk} should be preserved");
+            }
+        }
+
+        // Phase 2: window spanning page 0 -> non-resident page 1 -> resident page 2.
+        // Exercises flushing an open run at page 1, skipping page 1 via
+        // `blk = page_last_blk + 1; continue`, and punching unallocated blocks on page 2.
+        for blk in (4081..=4112u32).chain(8185..=8224u32) {
+            pwrite_block(fd, data_begin, blk, block_size, &sentinel).unwrap();
+        }
+        for blk in 8209..=8224u32 {
+            set_alloc(&mut img, blk);
+        }
+        page_bit_clear(&mut img.alloc_resident, 1);
+        img.record_prealloc_window(0, 4081, 8224);
+        img.reclaim_unused_prealloc();
+
+        for blk in 4081..=4096u32 {
+            pread_block(fd, data_begin, blk, block_size, &mut buf).unwrap();
+            if punch_supported {
+                assert_eq!(
+                    buf, zero_block,
+                    "resident page 0 block {blk} should have been flushed before skipping page 1"
+                );
+            }
+        }
+        for blk in (4097..=4112u32).chain(8185..=8192u32) {
+            pread_block(fd, data_begin, blk, block_size, &mut buf).unwrap();
+            assert_eq!(
+                buf, sentinel,
+                "non-resident page 1 block {blk} must not be punched"
+            );
+        }
+        for blk in 8193..=8208u32 {
+            pread_block(fd, data_begin, blk, block_size, &mut buf).unwrap();
+            if punch_supported {
+                assert_eq!(
+                    buf, zero_block,
+                    "resident page 2 unallocated block {blk} should have been punched after skipping page 1"
+                );
+            }
+        }
+        for blk in 8209..=8224u32 {
+            pread_block(fd, data_begin, blk, block_size, &mut buf).unwrap();
+            assert_eq!(
+                buf, sentinel,
+                "resident page 2 allocated block {blk} must be preserved"
             );
         }
     }
