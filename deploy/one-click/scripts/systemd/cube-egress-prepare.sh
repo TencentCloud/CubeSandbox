@@ -217,6 +217,13 @@ AUDIT_DIR="${CUBE_EGRESS_AUDIT_DIR:-/data/log/cube-egress}"
 mkdir -p "${AUDIT_DIR}"
 chown 0:0 "${AUDIT_DIR}"
 chmod 0755 "${AUDIT_DIR}"
+
+# Older releases created the audit log as uid 8049. Root lacks DAC_OVERRIDE.
+audit_log="${AUDIT_DIR}/access.jsonl"
+if [[ -f "${audit_log}" && ! -L "${audit_log}" ]]; then
+    chown -h 0:0 "${audit_log}"
+fi
+
 log "audit dir ${AUDIT_DIR} ready (owner 0:0)"
 
 # Wait for Cubelet's embedded network runtime policy bootstrap endpoint before

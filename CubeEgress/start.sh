@@ -276,6 +276,12 @@ if [[ "${audit_uid}" != "0" ]]; then
         || fatal "chown ${AUDIT_DIR} failed: need --cap-add=CHOWN, or chown 0:0 on host"
 fi
 
+# Older releases created the audit log as uid 8049. Root lacks DAC_OVERRIDE.
+audit_log="${AUDIT_DIR}/access.jsonl"
+if [[ -f "${audit_log}" && ! -L "${audit_log}" ]]; then
+    chown -h 0:0 "${audit_log}"
+fi
+
 # Confirm owner has write+exec via mode bits (stat %a → octal like 755 or
 # 1755 if sticky/setuid bits set, hence %10 to isolate the owner triad).
 audit_mode="$(stat -c '%a' "${AUDIT_DIR}")"
