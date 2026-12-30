@@ -281,7 +281,12 @@ pub fn pread_full(fd: RawFd, mut buf: &mut [u8], mut offset: u64) -> io::Result<
 }
 
 #[inline]
-pub fn pwrite_full(fd: RawFd, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
+pub fn pwrite_full_counted(
+    fd: RawFd,
+    mut buf: &[u8],
+    mut offset: u64,
+) -> std::result::Result<(), (usize, io::Error)> {
+    let mut written = 0usize;
     while !buf.is_empty() {
         // SAFETY: `buf` is a valid byte slice for `buf.len()` bytes; kernel validates `fd`.
         let rc = unsafe {
@@ -297,16 +302,22 @@ pub fn pwrite_full(fd: RawFd, mut buf: &[u8], mut offset: u64) -> io::Result<()>
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            return Err(err);
+            return Err((written, err));
         }
         if rc == 0 {
-            return Err(io::Error::from_raw_os_error(libc::EIO));
+            return Err((written, io::Error::from_raw_os_error(libc::EIO)));
         }
         let n = rc as usize;
+        written += n;
         buf = &buf[n..];
         offset += n as u64;
     }
     Ok(())
+}
+
+#[inline]
+pub fn pwrite_full(fd: RawFd, buf: &[u8], offset: u64) -> io::Result<()> {
+    pwrite_full_counted(fd, buf, offset).map_err(|(_, err)| err)
 }
 
 #[inline]
@@ -376,18 +387,25 @@ pub fn pwrite_blocks(
 /// 4 KiB-aligned (e.g., an [`AlignedBuf`]), this issues `pwrite` directly with
 /// zero copies; otherwise it copies through a thread-local 4 KiB-aligned bounce
 /// buffer in chunks of up to 512 KiB.
-pub fn pwrite_full_direct(fd: RawFd, buf: &[u8], off: u64) -> io::Result<()> {
+pub fn pwrite_full_direct_counted(
+    fd: RawFd,
+    buf: &[u8],
+    off: u64,
+) -> std::result::Result<(), (usize, io::Error)> {
     if buf.is_empty() {
         return Ok(());
     }
     if !off.is_multiple_of(DIRECT_IO_ALIGN as u64) || !buf.len().is_multiple_of(DIRECT_IO_ALIGN) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "direct write offset and length must be multiples of 4 KiB",
+        return Err((
+            0,
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "direct write offset and length must be multiples of 4 KiB",
+            ),
         ));
     }
     if (buf.as_ptr() as usize).is_multiple_of(DIRECT_IO_ALIGN) {
-        return pwrite_full(fd, buf, off);
+        return pwrite_full_counted(fd, buf, off);
     }
     DIRECT_BOUNCE.with(|cell| {
         let mut bounce = cell.borrow_mut();
@@ -399,22 +417,29 @@ pub fn pwrite_full_direct(fd: RawFd, buf: &[u8], off: u64) -> io::Result<()> {
         while written < buf.len() {
             let chunk = (buf.len() - written).min(DIRECT_BOUNCE_MAX);
             bounce[..chunk].copy_from_slice(&buf[written..written + chunk]);
-            pwrite_full(fd, &bounce[..chunk], off + written as u64)?;
+            pwrite_full_counted(fd, &bounce[..chunk], off + written as u64)
+                .map_err(|(n, err)| (written + n, err))?;
             written += chunk;
         }
         Ok(())
     })
 }
 
+#[cfg(test)]
+pub fn pwrite_full_direct(fd: RawFd, buf: &[u8], off: u64) -> io::Result<()> {
+    pwrite_full_direct_counted(fd, buf, off).map_err(|(_, err)| err)
+}
+
 /// Zero-fill `block_count` contiguous blocks starting at `start_blk` on an
-/// `O_DIRECT` file descriptor using a thread-local 4 KiB-aligned zero buffer.
-pub fn pwrite_zero_blocks_direct(
+/// `O_DIRECT` file descriptor using a thread-local 4 KiB-aligned zero buffer,
+/// returning the number of bytes written before any error.
+pub fn pwrite_zero_blocks_direct_counted(
     fd: RawFd,
     data_begin: u64,
     start_blk: u32,
     block_count: u32,
     block_size: u32,
-) -> io::Result<()> {
+) -> std::result::Result<(), (usize, io::Error)> {
     if block_count == 0 {
         return Ok(());
     }
@@ -429,15 +454,32 @@ pub fn pwrite_zero_blocks_direct(
         if zeros.len() < target {
             zeros.resize(target, 0);
         }
+        let mut written = 0usize;
         let mut rem = total;
         while rem > 0 {
             let chunk = rem.min(target);
-            pwrite_full_direct(fd, &zeros[..chunk], off)?;
+            pwrite_full_direct_counted(fd, &zeros[..chunk], off)
+                .map_err(|(n, err)| (written + n, err))?;
+            written += chunk;
             off += chunk as u64;
             rem -= chunk;
         }
         Ok(())
     })
+}
+
+/// Zero-fill `block_count` contiguous blocks starting at `start_blk` on an
+/// `O_DIRECT` file descriptor using a thread-local 4 KiB-aligned zero buffer.
+#[cfg(test)]
+pub fn pwrite_zero_blocks_direct(
+    fd: RawFd,
+    data_begin: u64,
+    start_blk: u32,
+    block_count: u32,
+    block_size: u32,
+) -> io::Result<()> {
+    pwrite_zero_blocks_direct_counted(fd, data_begin, start_blk, block_count, block_size)
+        .map_err(|(_, err)| err)
 }
 
 /// Start asynchronous writeback of dirty pages in `[offset, offset + len)`
@@ -840,15 +882,6 @@ const SYS_COPY_FILE_RANGE: libc::c_long = 285;
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 const SYS_COPY_FILE_RANGE: libc::c_long = -1;
 
-#[cfg(target_arch = "x86_64")]
-const SYS_RENAMEAT2: libc::c_long = 316;
-#[cfg(target_arch = "aarch64")]
-const SYS_RENAMEAT2: libc::c_long = 276;
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-const SYS_RENAMEAT2: libc::c_long = -1;
-
-const RENAME_NOREPLACE: libc::c_uint = 1;
-
 /// Copy `len` bytes from `in_fd` at `offset` to the same offset of `out_fd`.
 pub fn copy_file_at(in_fd: RawFd, out_fd: RawFd, offset: u64, len: u64) -> io::Result<bool> {
     let mut in_off: libc::loff_t = offset as libc::loff_t;
@@ -910,41 +943,35 @@ pub fn copy_file_at(in_fd: RawFd, out_fd: RawFd, offset: u64, len: u64) -> io::R
 
 /// Atomically rename `old` to `new` without replacing an existing destination.
 pub fn rename_noreplace(old: &Path, new: &Path) -> io::Result<()> {
-    let cold = CString::new(old.to_string_lossy().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid path"))?;
-    let cnew = CString::new(new.to_string_lossy().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid path"))?;
+    renameat_noreplace(libc::AT_FDCWD, old, new)
+}
 
-    if SYS_RENAMEAT2 >= 0 {
-        // SAFETY: `cold` and `cnew` are valid NUL-terminated path strings.
-        let rc = unsafe {
-            libc::syscall(
-                SYS_RENAMEAT2,
-                libc::AT_FDCWD,
-                cold.as_ptr(),
-                libc::AT_FDCWD,
-                cnew.as_ptr(),
-                RENAME_NOREPLACE,
-            )
-        };
-        if rc == 0 {
-            return Ok(());
-        }
-        let err = io::Error::last_os_error();
-        if !matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) {
-            return Err(err);
-        }
-    }
-
-    // SAFETY: `cnew` and `cold` are valid NUL-terminated path strings.
-    if unsafe { libc::access(cnew.as_ptr(), libc::F_OK) } == 0 {
-        return Err(io::Error::from_raw_os_error(libc::EEXIST));
-    }
+pub(crate) fn renameat_noreplace(dirfd: RawFd, old: &Path, new: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let cold = CString::new(old.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid path"))?;
+    let cnew = CString::new(new.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid path"))?;
     // SAFETY: `cold` and `cnew` are valid NUL-terminated path strings.
-    if unsafe { libc::rename(cold.as_ptr(), cnew.as_ptr()) } < 0 {
-        return Err(io::Error::last_os_error());
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            dirfd,
+            cold.as_ptr(),
+            dirfd,
+            cnew.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
     }
-    Ok(())
+    // A separate existence check and plain rename could overwrite a concurrent winner.
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EINVAL | libc::ENOSYS) => Err(io::Error::from_raw_os_error(libc::ENOTSUP)),
+        _ => Err(err),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

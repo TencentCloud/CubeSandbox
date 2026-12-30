@@ -75,6 +75,17 @@ impl ErrorCode {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ThrottleIoError(std::time::Duration);
+
+impl fmt::Display for ThrottleIoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "deferred retry in {} ms", self.0.as_millis())
+    }
+}
+
+impl std::error::Error for ThrottleIoError {}
+
 #[derive(Debug, Clone)]
 pub struct Error {
     pub errno: i32,
@@ -110,6 +121,23 @@ impl Error {
             code: None,
             throttle_ns: wait.as_nanos().max(1) as u64,
         }
+    }
+
+    /// Wrap a deferred-retry delay in an `io::Error` so `io::Result`-based
+    /// backend helpers (such as `SharedVolume`) can request a non-blocking
+    /// frontend retry without changing their trait signatures.
+    pub(crate) fn throttle_io(wait: std::time::Duration) -> io::Error {
+        io::Error::new(io::ErrorKind::WouldBlock, ThrottleIoError(wait))
+    }
+
+    #[inline]
+    pub(crate) fn throttle_wait_from_io(err: &io::Error) -> Option<std::time::Duration> {
+        if err.kind() != io::ErrorKind::WouldBlock {
+            return None;
+        }
+        err.get_ref()
+            .and_then(|inner| inner.downcast_ref::<ThrottleIoError>())
+            .map(|t| t.0)
     }
 
     #[inline]
@@ -158,6 +186,9 @@ impl Error {
 
     #[inline]
     pub fn from_io(ctx: &str, err: io::Error) -> Self {
+        if let Some(wait) = Self::throttle_wait_from_io(&err) {
+            return Self::throttle(wait);
+        }
         let code = err.raw_os_error().unwrap_or(libc::EIO);
         Self::new(code, format!("{ctx}: {err}"))
     }
@@ -173,6 +204,9 @@ impl std::error::Error for Error {}
 
 impl From<io::Error> for Error {
     fn from(err: io::Error) -> Self {
+        if let Some(wait) = Self::throttle_wait_from_io(&err) {
+            return Self::throttle(wait);
+        }
         let code = err.raw_os_error().unwrap_or(libc::EIO);
         Self::new(code, err.to_string())
     }

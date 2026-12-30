@@ -6,14 +6,11 @@
 这是 **K8s 原生路径**：组件跑在集群里，由 Helm 管理。若只有单台物理机、不打算用 K8s，请改看[裸金属 / 物理机部署](../bare-metal-deploy.md)或[快速开始](../quickstart.md)。
 :::
 
-::: warning Preview 版本警告
-当前版本的 K8s 部署是**预览版本**，已知问题：
+::: tip 选型与升级提示
+Kubernetes 部署已正式可用。对比全 K8s 与混合部署的取舍，见[生产部署选型指南](../deployment-selection.md)。
 
-1. 计算节点资源紧张时，Pod 可能被 K8s 控制面错误驱逐，导致沙箱中断。该问题正在解决中。
-2. 计算节点升级会重建 `cube-node` Big Pod，导致该节点存量沙箱短暂暂停且既有网络连接断开。生产环境升级计算节点**推荐采用分批蓝绿 / 灰度滚动升级**（已有节点分批隔离、升级与验证），详见[升级文档](./upgrade.md)。
-3. 如启用 `cubeNode.hostNetwork: true`，宿主机网络可能与您的 CNI / Pod Security Admission（如 Cilium eBPF、`restricted` PSA）冲突。请先在非生产集群测试，详见[安装 · cube-node 网络与 Pod 重建](./install.md#_8-3-cube-node-网络与-pod-重建)。
-
-**上述问题将在后续版本逐步得到解决。欢迎试用 K8s 部署方式，通过 Issue 反馈问题与建议。**
+- **升级影响**：更新计算节点运行时、Big Pod 模板或存储 Pod 时，默认会暂停并恢复该节点沙箱（既有连接需重连），推荐配合分批灰度升级，见[升级文档](./upgrade.md)。
+- **网络模式**：默认推荐使用 Pod 网络（`cubeNode.hostNetwork: false`）；开启 `hostNetwork: true` 前请先在测试集群验证与 CNI / PSA 的兼容性，见[网络与 Pod 重建](./install.md#_8-3-cube-node-网络与-pod-重建)。
 :::
 
 ## 文档导航

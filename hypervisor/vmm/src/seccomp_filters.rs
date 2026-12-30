@@ -507,6 +507,14 @@ fn vmm_thread_rules(
         (libc::SYS_clock_nanosleep, vec![]),
         (libc::SYS_clone, vec![]),
         (libc::SYS_clone3, vec![]),
+        // vm_fork calls libc::fork(). glibc implements it with clone,
+        // but musl issues SYS_fork directly where the arch has it, and
+        // since 1.2.5 its child re-registers the thread-list futex with
+        // set_tid_address before returning.
+        #[cfg(all(target_arch = "x86_64", target_env = "musl"))]
+        (libc::SYS_fork, vec![]),
+        #[cfg(target_env = "musl")]
+        (libc::SYS_set_tid_address, vec![]),
         (libc::SYS_close, vec![]),
         (libc::SYS_connect, vec![]),
         (libc::SYS_dup, vec![]),
@@ -533,6 +541,9 @@ fn vmm_thread_rules(
         #[cfg(target_arch = "x86_64")]
         (libc::SYS_getpgrp, vec![]),
         (libc::SYS_getpid, vec![]),
+        // vm_fork: the dump child checks it was not reparented after
+        // arming PR_SET_PDEATHSIG.
+        (libc::SYS_getppid, vec![]),
         (libc::SYS_getrandom, vec![]),
         // Device threads inherit this filter before installing their own
         // narrower per-device filter.

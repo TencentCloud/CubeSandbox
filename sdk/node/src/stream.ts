@@ -31,11 +31,11 @@ export interface IdleTimeout {
 }
 
 /**
- * Create an {@link IdleTimeout}. When ``timeoutMs`` is falsy or non-positive the
- * returned handle is inert (never aborts) so callers can pass it unconditionally.
+ * Create an {@link IdleTimeout}. A falsy or non-positive `timeoutMs` disables the timer.
+ * The returned `signal` is always `controller.signal`, so callers can share a
+ * controller to cancel an in-flight request even when the timer is disabled.
  */
-export function createIdleTimeout(timeoutMs?: number): IdleTimeout {
-  const controller = new AbortController();
+export function createIdleTimeout(timeoutMs?: number, controller = new AbortController()): IdleTimeout {
   const firedRef = { current: false };
 
   if (!timeoutMs || timeoutMs <= 0) {

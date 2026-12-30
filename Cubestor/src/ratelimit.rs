@@ -33,6 +33,7 @@ use crate::core::{Error, Result};
 thread_local! {
     static DEFER: Cell<bool> = const { Cell::new(false) };
     static FORCE_CHARGE: Cell<bool> = const { Cell::new(false) };
+    static NO_DEFER_DEPTH: Cell<u32> = const { Cell::new(0) };
     static BUDGET_DEPTH: Cell<u32> = const { Cell::new(0) };
     static IO_STARTED: Cell<bool> = const { Cell::new(false) };
 }
@@ -79,6 +80,37 @@ impl Drop for ForceChargeGuard {
 
 fn force_charging() -> bool {
     FORCE_CHARGE.with(|flag| flag.get())
+}
+
+/// Disables deferred shared-recovery retries for the remainder of a request
+/// once local mutations have already begun, preventing partial-write replays.
+pub(crate) struct NoDeferGuard;
+
+impl NoDeferGuard {
+    pub(crate) fn enter() -> Self {
+        NO_DEFER_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for NoDeferGuard {
+    fn drop(&mut self) {
+        NO_DEFER_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// Returns true when the current thread is inside a frontend worker's
+/// `DeferGuard` and has not entered a non-replayable write phase.
+#[inline]
+pub(crate) fn can_defer_shared() -> bool {
+    deferring() && !force_charging() && NO_DEFER_DEPTH.with(|depth| depth.get() == 0)
+}
+
+/// Returns true when draining a stopping device on a shared worker thread
+/// (`ForceChargeGuard`). Shared recovery must fail fast instead of blocking.
+#[inline]
+pub(crate) fn is_force_charging() -> bool {
+    force_charging()
 }
 
 /// One session request. The first storage charge may wait or return throttle.
@@ -142,8 +174,8 @@ pub struct DirectionLimit {
     _pad: [u8; 63],
     iops: u64,
     bandwidth: u64,
-    iops_cap: u64,
-    bw_cap: u64,
+    iops_cap: i128,
+    bw_cap: i128,
     state: Mutex<Bucket>,
 }
 
@@ -182,8 +214,8 @@ pub struct StorageRateLimit {
 impl DirectionLimit {
     pub fn new(iops: u64, bandwidth: u64) -> Self {
         let enabled = iops != 0 || bandwidth != 0;
-        let iops_cap = iops.saturating_mul(NANOS);
-        let bw_cap = bandwidth;
+        let iops_cap = i128::from(iops) * i128::from(NANOS);
+        let bw_cap = i128::from(bandwidth) * i128::from(NANOS);
         Self {
             enabled,
             _pad: [0; 63],
@@ -193,8 +225,8 @@ impl DirectionLimit {
             bw_cap,
             state: Mutex::new(Bucket {
                 last: Instant::now(),
-                iops_tokens: i128::from(iops_cap),
-                bw_tokens: i128::from(bw_cap),
+                iops_tokens: iops_cap,
+                bw_tokens: bw_cap,
             }),
         }
     }
@@ -353,16 +385,11 @@ impl DirectionLimit {
         let mut bucket = self.state.lock().unwrap_or_else(|err| err.into_inner());
         if self.iops != 0 && ops != 0 {
             let add = i128::from(ops) * i128::from(NANOS);
-            bucket.iops_tokens = bucket
-                .iops_tokens
-                .saturating_add(add)
-                .min(i128::from(self.iops_cap));
+            bucket.iops_tokens = bucket.iops_tokens.saturating_add(add).min(self.iops_cap);
         }
         if self.bandwidth != 0 && bytes != 0 {
-            bucket.bw_tokens = bucket
-                .bw_tokens
-                .saturating_add(i128::from(bytes))
-                .min(i128::from(self.bw_cap));
+            let add = i128::from(bytes) * i128::from(NANOS);
+            bucket.bw_tokens = bucket.bw_tokens.saturating_add(add).min(self.bw_cap);
         }
     }
 
@@ -382,7 +409,7 @@ impl DirectionLimit {
         if self.bandwidth == 0 || bytes == 0 {
             0
         } else {
-            i128::from(bytes)
+            i128::from(bytes) * i128::from(NANOS)
         }
     }
 
@@ -430,25 +457,34 @@ impl DirectionLimit {
     #[cold]
     #[inline(never)]
     fn acquire_slow(&self, mut ops: u64, mut bytes: u64) {
-        let step = if self.bandwidth == 0 {
+        let ops_step = if self.iops == 0 {
+            ops
+        } else {
+            self.iops.max(1)
+        };
+        let bw_step = if self.bandwidth == 0 {
             bytes
         } else {
             self.bandwidth.max(1)
         };
         loop {
-            let take_ops = ops;
+            let take_ops = if self.iops == 0 {
+                ops
+            } else {
+                ops.min(ops_step)
+            };
             let take_bytes = if self.bandwidth == 0 {
                 bytes
             } else {
-                bytes.min(step)
+                bytes.min(bw_step)
             };
             if (self.iops == 0 || take_ops == 0) && (self.bandwidth == 0 || take_bytes == 0) {
                 return;
             }
             self.take(take_ops, take_bytes);
-            ops = 0;
+            ops = ops.saturating_sub(take_ops);
             bytes = bytes.saturating_sub(take_bytes);
-            if bytes == 0 || self.bandwidth == 0 {
+            if (self.iops == 0 || ops == 0) && (self.bandwidth == 0 || bytes == 0) {
                 return;
             }
         }
@@ -479,7 +515,7 @@ impl DirectionLimit {
 }
 
 impl Bucket {
-    fn refill(&mut self, iops: u64, iops_cap: u64, bandwidth: u64, bw_cap: u64) {
+    fn refill(&mut self, iops: u64, iops_cap: i128, bandwidth: u64, bw_cap: i128) {
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(self.last).as_nanos() as u64;
         self.last = now;
@@ -489,15 +525,12 @@ impl Bucket {
         if iops != 0 {
             let add = (iops as u128).saturating_mul(elapsed as u128);
             let add = i128::try_from(add).unwrap_or(i128::MAX);
-            self.iops_tokens = self
-                .iops_tokens
-                .saturating_add(add)
-                .min(i128::from(iops_cap));
+            self.iops_tokens = self.iops_tokens.saturating_add(add).min(iops_cap);
         }
         if bandwidth != 0 {
-            let add = (bandwidth as u128).saturating_mul(elapsed as u128) / u128::from(NANOS);
+            let add = (bandwidth as u128).saturating_mul(elapsed as u128);
             let add = i128::try_from(add).unwrap_or(i128::MAX);
-            self.bw_tokens = self.bw_tokens.saturating_add(add).min(i128::from(bw_cap));
+            self.bw_tokens = self.bw_tokens.saturating_add(add).min(bw_cap);
         }
     }
 
@@ -527,9 +560,7 @@ impl Bucket {
         }
         if bandwidth != 0 && need_bytes > self.bw_tokens {
             let deficit = need_bytes.saturating_sub(self.bw_tokens).max(0) as u128;
-            let nanos = deficit
-                .saturating_mul(u128::from(NANOS))
-                .div_ceil(u128::from(bandwidth));
+            let nanos = deficit.div_ceil(u128::from(bandwidth));
             wait = wait.max(nanos.min(u128::from(u64::MAX)) as u64);
         }
         wait
@@ -833,5 +864,140 @@ mod tests {
         oversized.peek_defer(1, 4096).unwrap();
         oversized.reserve(1, 4096).unwrap();
         assert!(oversized.peek_defer(1, 4096).unwrap_err().is_throttle());
+    }
+
+    #[test]
+    fn low_bandwidth_high_frequency_polling_does_not_starve() {
+        // At 1 MiB/s, one byte takes ~953 ns. Tight polling with peek_defer and
+        // try_reserve calls Bucket::refill at sub-microsecond intervals; sub-byte
+        // credit must accumulate instead of being truncated to zero.
+        let bw = 1024 * 1024;
+        let limit = DirectionLimit::new(0, bw);
+        limit.reserve(0, bw).unwrap();
+
+        let _defer = DeferGuard::enter();
+        let target = 128 * 1024; // ~125 ms at 1 MiB/s
+        let started = Instant::now();
+        let mut polls = 0u64;
+        loop {
+            polls += 1;
+            let _ = limit.peek_defer(0, target);
+            if limit.try_reserve(0, target).is_ok() {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "low-bandwidth bucket starved under high-frequency polling after {polls} polls"
+            );
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(80),
+            "refilled too fast: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "refilled too slowly: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn low_bandwidth_concurrent_reserve_does_not_starve() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let bw = 1024 * 1024;
+        let limit = Arc::new(DirectionLimit::new(0, bw));
+        limit.reserve(0, bw).unwrap();
+
+        let stop_poller = Arc::new(AtomicBool::new(false));
+        let poller_limit = Arc::clone(&limit);
+        let poller_stop = Arc::clone(&stop_poller);
+        let poller = thread::spawn(move || {
+            let _defer = DeferGuard::enter();
+            while !poller_stop.load(Ordering::Relaxed) {
+                let _ = poller_limit.peek_defer(0, 4096);
+            }
+        });
+
+        let started = Instant::now();
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let worker_limit = Arc::clone(&limit);
+            workers.push(thread::spawn(move || {
+                for _ in 0..8 {
+                    worker_limit.reserve(0, 4096).unwrap();
+                }
+            }));
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        stop_poller.store(true, Ordering::Relaxed);
+        poller.join().unwrap();
+
+        // 4 workers * 8 * 4 KiB = 128 KiB -> ~125 ms at 1 MiB/s.
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(80),
+            "concurrent reserve finished too fast: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "concurrent reserve starved under contention: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn high_bandwidth_above_20_gbps_does_not_overflow() {
+        let bw = 25 * 1024 * 1024 * 1024u64; // 25 GiB/s > u64::MAX / NANOS
+        let limit = DirectionLimit::new(0, bw);
+        assert_eq!(limit.bw_cap, i128::from(bw) * i128::from(NANOS));
+
+        limit.try_reserve(0, bw).unwrap();
+        limit.refund(0, bw);
+        limit.try_reserve(0, bw).unwrap();
+
+        // Extreme values must not panic or overflow in new/refill/refund/wait_ns.
+        let extreme = DirectionLimit::new(u64::MAX, u64::MAX);
+        assert_eq!(extreme.iops_cap, i128::from(u64::MAX) * i128::from(NANOS));
+        assert_eq!(extreme.bw_cap, i128::from(u64::MAX) * i128::from(NANOS));
+        extreme.try_reserve(u64::MAX, u64::MAX).unwrap();
+        extreme.refund(u64::MAX, u64::MAX);
+        extreme.try_reserve(1, 1).unwrap();
+    }
+
+    #[test]
+    fn reserve_oversized_ops_chunks_without_infinite_loop() {
+        fn reserve_bounded(label: &str, limit: DirectionLimit, ops: u64, bytes: u64) -> Duration {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let started = Instant::now();
+            let handle = thread::spawn(move || {
+                let res = limit.reserve(ops, bytes);
+                let elapsed = started.elapsed();
+                let _ = tx.send(res.map(|()| elapsed));
+            });
+            let timeout = Duration::from_secs(3);
+            let elapsed = rx
+                .recv_timeout(timeout)
+                .unwrap_or_else(|_| {
+                    panic!("{label} timed out after {timeout:?} (infinite loop in acquire_slow)")
+                })
+                .unwrap();
+            handle.join().unwrap();
+            elapsed
+        }
+
+        // IOPS-only limit with non-zero bytes and ops > self.iops:
+        // 10 ops from initial burst + 5 ops paced (~500 ms).
+        let elapsed = reserve_bounded("iops-only", DirectionLimit::new(10, 0), 15, 4096);
+        assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+
+        // Both IOPS and bandwidth exceeded simultaneously:
+        // 10 ops / 1024 bytes from initial burst + 5 ops / 512 bytes paced (~500 ms).
+        let elapsed = reserve_bounded("combined", DirectionLimit::new(10, 1024), 15, 1536);
+        assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
     }
 }

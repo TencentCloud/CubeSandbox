@@ -17,7 +17,7 @@ Full image copies are slow and waste disk. Putting every read and write on share
 
 Cubestor splits the two jobs:
 
-- Device writes stay on the local node, so the hot path does not cross shared storage.
+- Device writes always stay local. If [reclaim](docs/en/design/reclaim.md) cannot free enough space, writes can fail with `ENOSPC` or `EDQUOT` rather than modifying the shared baseline.
 - Unchanged data is read from the shared baseline and may be cached locally after the first miss.
 - A copy-on-write clone becomes usable without copying the whole volume first.
 - Incremental `sync` publishes only changed blocks, so other nodes pick up updates without a full redistribute.

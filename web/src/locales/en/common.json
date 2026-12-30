@@ -8,5 +8,13 @@
   "comingSoon": "Coming soon",
   "comingSoonDesc": "This surface is part of the Dashboard roadmap — check back in a later milestone.",
   "preview": "Preview",
-  "refreshed": "Refreshed"
+  "refreshed": "Refreshed",
+  "sandboxStates": {
+    "all": "All",
+    "running": "Running",
+    "paused": "Paused",
+    "pausing": "Pausing",
+    "unknown": "Unknown",
+    "other": "Other"
+  }
 }

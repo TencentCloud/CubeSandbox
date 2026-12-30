@@ -6,12 +6,15 @@ from __future__ import annotations
 import json
 import shlex
 import threading
+import time
 import uuid
-from typing import Any, Callable, Dict
+from copy import copy
+from typing import Any, Callable, Dict, TypeVar
 from urllib.parse import quote
 
 import httpx
 import requests
+from urllib3.exceptions import ReadTimeoutError
 
 from ._commands import ENVD_PORT, CommandResult, Commands
 from ._config import (
@@ -37,7 +40,7 @@ from ._policy import (
     _build_network_update_body,
 )
 from ._pty import Pty
-from ._stream import _parse_line
+from ._stream import _iter_ndjson_lines, _parse_line
 from ._transport import build_client
 from ._volume import VolumeMountsArg, _resolve_volume_id, _serialize_volume_mounts, _validate_mount_path
 
@@ -111,6 +114,53 @@ def _check_response(resp: requests.Response) -> None:
     raise ApiError(msg, code)
 
 
+_RemoteInfo = TypeVar("_RemoteInfo", SandboxInfo, SnapshotInfo)
+
+
+def _wait_remote_ready(
+    subject: str,
+    poll: Callable[[float], tuple[_RemoteInfo, str]],
+    *,
+    timeout: float,
+    interval: float,
+    request_timeout: float,
+) -> _RemoteInfo:
+    """Share one deadline across the first GET, subsequent polls and sleeps."""
+    if timeout <= 0:
+        timeout = 300.0
+    if interval <= 0:
+        interval = 1.0
+    deadline = time.monotonic() + timeout
+    last_status: str | None = None
+
+    def timeout_error() -> TimeoutError:
+        return TimeoutError(
+            f"{subject} did not reach 'ready' within {timeout}s (last status: {last_status!r})"
+        )
+
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            info, status = poll(min(request_timeout, remaining))
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            # requests wraps read timeouts during body consumption in ConnectionError.
+            timed_out = isinstance(exc, requests.Timeout) or (
+                exc.args and isinstance(exc.args[0], ReadTimeoutError)
+            )
+            if timed_out and time.monotonic() >= deadline:
+                raise timeout_error() from exc
+            raise
+
+        # Socket timeouts bound individual operations, so a response can still arrive late.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if status == "ready":
+            return info
+        last_status = status
+        time.sleep(min(interval, remaining))
+    raise timeout_error()
+
+
 def _is_template_not_found(resp: requests.Response) -> bool:
     # Older CubeAPI builds relay CubeMaster's 130404 without mapping it to 404.
     text = resp.text.lower()
@@ -118,6 +168,8 @@ def _is_template_not_found(resp: requests.Response) -> bool:
 
 
 _VALID_ON_TIMEOUT = ("kill", "pause")
+
+_LIFECYCLE_KEYS = frozenset({"on_timeout", "auto_resume"})
 
 # Fork request budget: CubeAPI's FORK_ROUTE_TIMEOUT (1560 s) plus headroom.
 FORK_REQUEST_TIMEOUT_S = 1600.0
@@ -129,8 +181,17 @@ def _serialize_lifecycle(lifecycle: Dict[str, Any]) -> Dict[str, Any]:
 
     Validates ``on_timeout`` early so misspellings ("paused", "Pause") raise
     a clean ``ValueError`` at the call site instead of producing an opaque
-    HTTP 4xx from the server.
+    HTTP 4xx from the server. Unknown keys (e.g. the camelCase wire names
+    ``onTimeout``/``autoResume``) and a non-bool ``auto_resume`` likewise
+    raise instead of being silently dropped or coerced -- ``bool("false")``
+    is ``True``, so coercion would enable auto-resume by accident.
     """
+    unknown = set(lifecycle) - _LIFECYCLE_KEYS
+    if unknown:
+        raise ValueError(
+            f"lifecycle has unsupported keys: {sorted(unknown)!r}; "
+            f"supported keys are {sorted(_LIFECYCLE_KEYS)!r}"
+        )
     out: Dict[str, Any] = {}
     on_timeout = lifecycle.get("on_timeout")
     if on_timeout is not None:
@@ -141,7 +202,13 @@ def _serialize_lifecycle(lifecycle: Dict[str, Any]) -> Dict[str, Any]:
             )
         out["onTimeout"] = on_timeout
     if "auto_resume" in lifecycle:
-        out["autoResume"] = bool(lifecycle["auto_resume"])
+        auto_resume = lifecycle["auto_resume"]
+        if not isinstance(auto_resume, bool):
+            raise ValueError(
+                "lifecycle.auto_resume must be a bool, got "
+                f"{type(auto_resume).__name__}"
+            )
+        out["autoResume"] = auto_resume
     return out
 
 
@@ -244,6 +311,7 @@ class Sandbox:
         """
         resp = self._session.get(
             f"{self._config.api_url}/sandboxes/{self.sandbox_id}/exposed-ports/{port}",
+            timeout=self._config.request_timeout,
         )
         _check_response(resp)
         return resp.json()["endpoint"]
@@ -406,7 +474,8 @@ class Sandbox:
 
         Raises:
             ValueError: If no template ID is provided, or if ``lifecycle``
-                contains an unsupported ``on_timeout`` value.
+                contains an unsupported key, an unsupported ``on_timeout``
+                value, or a non-bool ``auto_resume``.
             ApiError: On unexpected backend error (HTTP 500), or HTTP 400 for
                 an invalid ``mcp`` shape.
             TemplateNotFoundError: If ``mcp`` is set without ``template`` and
@@ -690,7 +759,7 @@ class Sandbox:
         ) as resp:
             if resp.status_code >= 400:
                 raise ApiError(f"execute failed: HTTP {resp.status_code}", resp.status_code)
-            for line in resp.iter_lines():
+            for line in _iter_ndjson_lines(resp.iter_text()):
                 _parse_line(execution, line,
                             on_stdout=on_stdout, on_stderr=on_stderr,
                             on_result=on_result, on_error=on_error)
@@ -717,7 +786,6 @@ class Sandbox:
             TimeoutError: If ``wait=True`` and sandbox does not reach
                 ``"paused"`` state within ``timeout`` seconds.
         """
-        import time
         resp = self._session.post(
             f"{self._config.api_url}/sandboxes/{self.sandbox_id}/pause",
             timeout=max(self._config.request_timeout, PAUSE_RESUME_REQUEST_TIMEOUT_S),
@@ -739,11 +807,16 @@ class Sandbox:
         timeout: float = 300.0,
         interval: float = 1.0,
     ) -> SandboxInfo:
-        """Poll :meth:`get_info` until the paused sandbox's ``pause_remote_status`` is ``"ready"``.
+        """Poll the sandbox until its ``pause_remote_status`` is ``"ready"``.
+
+        Each GET uses the smaller of the remaining wait and ``Config.request_timeout``.
+        A response can still finish late if data keeps arriving. Late readiness
+        raises ``TimeoutError``.
 
         Args:
-            timeout: Maximum seconds to wait (default: 300.0).
-            interval: Polling interval in seconds (default: 1.0).
+            timeout: Seconds to wait, including the first poll. A ready response
+                must arrive before the deadline. Non-positive values use 300.0.
+            interval: Seconds between polls. Non-positive values use 1.0.
 
         Returns:
             The latest :class:`SandboxInfo` once ``pause_remote_status == "ready"``.
@@ -755,16 +828,9 @@ class Sandbox:
             TimeoutError: If ``pause_remote_status`` does not reach ``"ready"``
                 within ``timeout`` seconds.
         """
-        import time
 
-        if timeout <= 0:
-            timeout = 300.0
-        if interval <= 0:
-            interval = 1.0
-        deadline = time.monotonic() + timeout
-        last_status: str | None = None
-        while True:
-            info = self.get_info()
+        def poll(request_timeout: float) -> tuple[SandboxInfo, str]:
+            info = self._get_info(request_timeout)
             raw_state = info.state
             state = (
                 raw_state.value
@@ -778,27 +844,25 @@ class Sandbox:
                         f"Sandbox {self.sandbox_id!r} is paused without pauseRemoteStatus "
                         f"(backend={info.backend!r}); remote pause replication may be unavailable"
                     )
-                if status == "ready":
-                    return info
                 if status == "failed":
                     raise RuntimeError(
                         f"Sandbox {self.sandbox_id!r} pause remote upload failed "
                         f"(pauseSnapshotID={info.pause_snapshot_id!r})"
                     )
-                last_status = status
-            elif state == "pausing":
-                last_status = "pausing"
-            else:
-                raise RuntimeError(
-                    f"Sandbox {self.sandbox_id!r} is in state {state!r}, expected 'paused' or 'pausing'"
-                )
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(
-                    f"Sandbox {self.sandbox_id!r} pauseRemoteStatus did not reach 'ready' "
-                    f"within {timeout}s (last status: {last_status!r})"
-                )
-            time.sleep(min(interval, remaining))
+                return info, status
+            if state == "pausing":
+                return info, "pausing"
+            raise RuntimeError(
+                f"Sandbox {self.sandbox_id!r} is in state {state!r}, expected 'paused' or 'pausing'"
+            )
+
+        return _wait_remote_ready(
+            f"Sandbox {self.sandbox_id!r} pauseRemoteStatus",
+            poll,
+            timeout=timeout,
+            interval=interval,
+            request_timeout=self._config.request_timeout,
+        )
 
     def resume(self, timeout: int | None = None) -> None:
         """POST /sandboxes/:sandboxID/resume - Resume a paused sandbox.
@@ -943,9 +1007,12 @@ class Sandbox:
             SandboxNotFoundError: If the sandbox does not exist (HTTP 404).
             ApiError: On unexpected backend error (HTTP 500).
         """
+        return self._get_info(self._config.request_timeout)
+
+    def _get_info(self, request_timeout: float) -> SandboxInfo:
         resp = self._session.get(
             f"{self._config.api_url}/sandboxes/{self.sandbox_id}",
-            timeout=self._config.request_timeout,
+            timeout=request_timeout,
         )
         _check_response(resp)
         return SandboxInfo.from_dict(resp.json())
@@ -1095,10 +1162,15 @@ class Sandbox:
     ) -> SnapshotInfo:
         """Poll :meth:`get_snapshot` until ``remote_status`` reaches ``"ready"``.
 
+        Each GET uses the smaller of the remaining wait and ``Config.request_timeout``.
+        A response can still finish late if data keeps arriving. Late readiness
+        raises ``TimeoutError``.
+
         Args:
             snapshot_id: Snapshot ID returned by :meth:`create_snapshot`.
-            timeout: Maximum seconds to wait (default: 300.0).
-            poll_interval: Polling interval in seconds (default: 1.0).
+            timeout: Seconds to wait, including the first poll. A ready response
+                must arrive before the deadline. Non-positive values use 300.0.
+            poll_interval: Seconds between polls. Non-positive values use 1.0.
             config: SDK config. Uses default (env-based) config if omitted.
 
         Returns:
@@ -1110,16 +1182,11 @@ class Sandbox:
             TimeoutError: If ``remote_status`` does not reach ``"ready"`` within
                 ``timeout`` seconds.
         """
-        import time
+        cfg = copy(config) if config is not None else Config()
 
-        if timeout <= 0:
-            timeout = 300.0
-        if poll_interval <= 0:
-            poll_interval = 1.0
-        deadline = time.monotonic() + timeout
-        last_status: str | None = None
-        while True:
-            info = cls.get_snapshot(snapshot_id, config=config)
+        def poll(request_timeout: float) -> tuple[SnapshotInfo, str]:
+            cfg.request_timeout = request_timeout
+            info = cls.get_snapshot(snapshot_id, config=cfg)
             if info is None:
                 raise RuntimeError(f"Snapshot {snapshot_id!r} not found")
             status = (info.remote_status or "").strip().lower()
@@ -1128,18 +1195,17 @@ class Sandbox:
                     f"Snapshot {snapshot_id!r} has no remoteStatus "
                     f"(backend={info.backend!r}); remote snapshot replication may be unavailable"
                 )
-            if status == "ready":
-                return info
             if status == "failed":
                 raise RuntimeError(f"Snapshot {snapshot_id!r} remote upload failed")
-            last_status = status
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(
-                    f"Snapshot {snapshot_id!r} remoteStatus did not reach 'ready' "
-                    f"within {timeout}s (last status: {last_status!r})"
-                )
-            time.sleep(min(poll_interval, remaining))
+            return info, status
+
+        return _wait_remote_ready(
+            f"Snapshot {snapshot_id!r} remoteStatus",
+            poll,
+            timeout=timeout,
+            interval=poll_interval,
+            request_timeout=cfg.request_timeout,
+        )
 
     @classmethod
     def list_snapshots(

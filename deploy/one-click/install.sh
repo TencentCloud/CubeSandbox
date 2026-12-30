@@ -622,6 +622,10 @@ if [[ "${INSTALL_MODE}" == "upgrade" ]]; then
   if [[ -z "${MERGE_OLD_BASELINE}" ]]; then
     log "note: no env.example baseline from the previous install; used two-way merge. Future upgrades will use a full three-way merge."
   fi
+  if grep -Fq '  ^ CUBE_CUBESTOR_THREADS:' "${ENV_DIFF_FILE}"; then
+    unset CUBE_CUBESTOR_THREADS
+    log "NOTE: CUBE_CUBESTOR_THREADS=16 was commented out on upgrade; cubestord now auto-derives worker threads from online CPUs (4x, clamped to 16..=256). Uncomment it in ${INSTALL_PREFIX}/.one-click.env to set a custom value."
+  fi
 
   # Override bundle/default values with the merged (old-priority) env so the
   # rest of the installer keeps the user's existing configuration.
@@ -660,9 +664,6 @@ check_cubes3lvol_removal_gate
 for idle_key in "${!CUBE_IDLE_@}" CUBE_PROXY_ADMIN_TOKEN; do
   [[ ! ${!idle_key+x} ]] || die "put ${idle_key} in the appropriate /etc/cubesandbox/lifecycle role file, not the shared installer environment"
 done
-if [[ "${DEPLOY_ROLE}" == control && -z "${CUBE_SANDBOX_CUBE_PROXY_IMAGE:-}" ]]; then
-  die "set CUBE_SANDBOX_CUBE_PROXY_IMAGE to a matching Master-wake capable Proxy image (see README)"
-fi
 
 # Check the effective values before stopping services or replacing files.
 validate_s3_addressing_styles
@@ -2380,11 +2381,18 @@ case "${CUBE_CUBESTOR_FRONTEND}" in
   nbd|nvme|ublk) ;;
   *) die "CUBE_CUBESTOR_FRONTEND must be nvme, nbd, or ublk (got: '${CUBE_CUBESTOR_FRONTEND}')" ;;
 esac
-CUBE_CUBESTOR_NVME_IO_QUEUES="${CUBE_CUBESTOR_NVME_IO_QUEUES:-4}"
+CUBE_CUBESTOR_IO_QUEUES="${CUBE_CUBESTOR_IO_QUEUES:-${CUBE_CUBESTOR_NVME_IO_QUEUES:-4}}"
+[[ "${CUBE_CUBESTOR_IO_QUEUES}" =~ ^[1-9][0-9]*$ ]] \
+  && (( CUBE_CUBESTOR_IO_QUEUES <= 128 )) \
+  || die "CUBE_CUBESTOR_IO_QUEUES must be an integer in 1..=128 (got: '${CUBE_CUBESTOR_IO_QUEUES}')"
 CUBE_CUBESTOR_NVME_PORT="${CUBE_CUBESTOR_NVME_PORT:-4420}"
 CUBE_CUBESTOR_NBD_PORT="${CUBE_CUBESTOR_NBD_PORT:-10809}"
 CUBE_CUBESTOR_UBLK_PORT="${CUBE_CUBESTOR_UBLK_PORT:-10810}"
-CUBE_CUBESTOR_THREADS="${CUBE_CUBESTOR_THREADS:-16}"
+CUBE_CUBESTOR_THREADS="${CUBE_CUBESTOR_THREADS:-}"
+if [[ -n "${CUBE_CUBESTOR_THREADS}" ]]; then
+  [[ "${CUBE_CUBESTOR_THREADS}" =~ ^[1-9][0-9]*$ ]] \
+    || die "CUBE_CUBESTOR_THREADS must be a positive integer (got: '${CUBE_CUBESTOR_THREADS}')"
+fi
 CUBE_CUBESTOR_LOG_LEVEL="${CUBE_CUBESTOR_LOG_LEVEL:-info}"
 CUBE_CUBESTOR_CONTROL_SOCKET="${CUBE_CUBESTOR_CONTROL_SOCKET:-/run/cubestor/cubestord.ctl}"
 CUBE_CUBESTOR_CUBESTORCLI_PATH="${CUBE_CUBESTOR_CUBESTORCLI_PATH:-/usr/local/bin/cubestorcli}"
@@ -2716,7 +2724,11 @@ if [[ -n "${CUBE_SANDBOX_NODE_ID:-}" ]]; then
   upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_NODE_ID" "${CUBE_SANDBOX_NODE_ID}"
 fi
 if [[ "${DEPLOY_ROLE}" == control ]]; then
-  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_CUBE_PROXY_IMAGE" "${CUBE_SANDBOX_CUBE_PROXY_IMAGE}"
+  if [[ -n "${CUBE_SANDBOX_CUBE_PROXY_IMAGE:-}" ]]; then
+    upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_CUBE_PROXY_IMAGE" "${CUBE_SANDBOX_CUBE_PROXY_IMAGE}"
+  else
+    remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_CUBE_PROXY_IMAGE"
+  fi
 fi
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_PVM_ENABLE" "${CUBE_PVM_ENABLE}"
 # An explicitly empty sampler is reported as unsupported by some OTel SDKs.
@@ -2874,11 +2886,16 @@ upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_CACHE_DIR" "${CUBE_CUBESTOR_C
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_CACHE_SIZE_MB" "${CUBE_CUBESTOR_CACHE_SIZE_MB}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_MOUNT_OPTS" "${CUBE_CUBESTOR_MOUNT_OPTS}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_FRONTEND" "${CUBE_CUBESTOR_FRONTEND}"
-upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_NVME_IO_QUEUES" "${CUBE_CUBESTOR_NVME_IO_QUEUES}"
+upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_IO_QUEUES" "${CUBE_CUBESTOR_IO_QUEUES}"
+remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_NVME_IO_QUEUES"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_NVME_PORT" "${CUBE_CUBESTOR_NVME_PORT}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_NBD_PORT" "${CUBE_CUBESTOR_NBD_PORT}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_UBLK_PORT" "${CUBE_CUBESTOR_UBLK_PORT}"
-upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_THREADS" "${CUBE_CUBESTOR_THREADS}"
+if [[ -n "${CUBE_CUBESTOR_THREADS}" ]]; then
+  upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_THREADS" "${CUBE_CUBESTOR_THREADS}"
+else
+  remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_THREADS"
+fi
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_LOG_LEVEL" "${CUBE_CUBESTOR_LOG_LEVEL}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_CONTROL_SOCKET" "${CUBE_CUBESTOR_CONTROL_SOCKET}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_CUBESTORCLI_PATH" "${CUBE_CUBESTOR_CUBESTORCLI_PATH}"

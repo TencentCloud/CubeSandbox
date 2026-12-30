@@ -162,7 +162,7 @@ func (m *XfsCow) createOrResolveVolumePath(ctx context.Context, name string, siz
 }
 
 func (m *XfsCow) initializeNewDefaultMediumVolume(ctx context.Context, name, devPath string) error {
-	if err := initDefaultMediumDevice(devPath); err != nil {
+	if err := initDefaultMediumDevice(ctx, devPath); err != nil {
 		if cleanupErr := m.DeleteByKind(ctx, name, cowKindVolume); cleanupErr != nil {
 			return fmt.Errorf("initialize cubecow default medium %s at %s: %w (cleanup failed: %v)", name, devPath, err, cleanupErr)
 		}

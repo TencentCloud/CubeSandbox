@@ -42,7 +42,7 @@
    | `SandboxCrashed` | 沙箱运行时异常中断 |
    | `PauseFailed` | 暂停失败（沙箱可能仍在运行） |
 
-   如果启用了自动重启，还可结合 `restartStatus` 查看重启状态机进度（详见[第四节](#四、进程退出后的自动重启)）。
+   还可结合 `restartStatus` 查看重启状态机进度（详见[第四节](#四、进程退出后的自动重启)）。
 2. **调用 `POST /sandboxes/<id>/connect`**：主容器已经退出时会直接返回 **`HTTP 409`**（`... is not connectable in state 'stopped'`），表示不可恢复；仍在启动或暂时可读失败时仍可正常连接。
 
 ---
@@ -82,7 +82,7 @@ stateDiagram-v2
 | **平台自动** | 空闲超时 + `on_timeout="kill"`（默认） | `running → 已销毁` | **仅对 `running` 生效**；手动或自动暂停后的沙箱不会被超时删除 |
 | **平台自动** | 空闲超时 + `on_timeout="pause"` | `running → pausing → paused` | 空闲到期后自动制作快照挂起 |
 | **平台自动** | 业务请求到达 + `auto_resume=True` | `paused → (恢复中) → running` | 已鉴权流量透明唤醒，唤醒成功后重置空闲计时 |
-| **内部异常** | 主进程退出 / OOM / 存活探针失败 | `running → unknown` | 默认不重启；若配置 `OnFailure` / `Always` 会按退避冷重启回到 `running` |
+| **内部异常** | 主进程退出 / OOM / 存活探针失败 | `running → unknown` | 默认按 `OnFailure` 退避冷重启回到 `running`（正常退出码 `0` 或显式 `Never` 时不重启） |
 
 ---
 
@@ -217,23 +217,22 @@ Cube 会根据**转发到沙箱映射端口的入站 TCP 流量**来更新沙箱
 
 ## 四、进程退出后的自动重启
 
-创建沙箱时可通过 `restartPolicy` 配置进程退出或存活探针失败后的自动重启（语义对齐 Kubernetes）。重启粒度是**整台 microVM**：保留磁盘、网络、卷挂载与沙箱 ID，以冷启动方式重建（内存不保留）。
+沙箱默认开启异常自动重启（`restartPolicy: "OnFailure"`）：主进程异常退出、OOM 或沙箱崩溃时会自动重启，正常退出（退出码 `0`）则保持停止。重启粒度是**整台 microVM**：保留磁盘、网络、卷挂载与沙箱 ID，以冷启动方式重建（内存不保留）。
 
 | `restartPolicy` | 触发重启的条件 |
 | --- | --- |
-| `Never`（默认） | 从不重启（不能配置存活探针，否则返回 `400`） |
-| `OnFailure` | 主进程非 0 退出、OOM、沙箱崩溃，或存活探针失败 |
+| `OnFailure`（默认） | 主进程非 0 退出、OOM、沙箱崩溃，或存活探针失败 |
 | `Always` | 任何退出（含退出码 `0`）或存活探针失败 |
+| `Never` | 从不重启（不能同时配置存活探针） |
 
 ### 退避与存活探针示例
 
-连续失败从 `10s` 开始指数退避（默认翻倍，上限 `300s`），稳定运行满 **10 分钟**后重启计数自动清零。达到 `maxRestarts` 上限（默认 `0` 不限；服务端可用 `cubelet_conf.max_restarts_cap` 设全局上限）后停止自动拉起。
+连续失败从 `10s` 开始指数退避（默认翻倍，上限 `300s`），稳定运行满 **10 分钟**后重启计数自动清零。达到 `maxRestarts` 上限（默认 `0` 不限）后停止自动拉起。
 
-若未显式配置探针且镜像暴露了 `envd`（端口 `49983`），节点会默认探测 `GET /health`；自定义探针支持 `httpGet` 或 `tcpSocket`（二选一）：
+默认仅根据容器主进程状态判断是否重启，不启用存活探针。如果业务服务可能在主进程存活时卡死，可按需配置 `livenessProbe`（支持 `httpGet` 或 `tcpSocket`，二选一）：
 
 ```json
 {
-  "restartPolicy": "OnFailure",
   "restartBackoff": {
     "initialIntervalSecond": 10,
     "multiplier": 2,

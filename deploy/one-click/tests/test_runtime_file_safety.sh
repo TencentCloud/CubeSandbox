@@ -197,6 +197,15 @@ test_cube_jfs_metadata_password_is_separate_from_url() {
   assert_contains "${service_sh}" 'meta_env_args+=(--env META_PASSWORD)'
 }
 
+test_uninstall_removes_cube_egress_export_pin() {
+  local path="${ONE_CLICK_DIR}/scripts/one-click/uninstall.sh"
+
+  assert_contains "${path}" 'remove_cube_egress_export_pin'
+  assert_contains "${path}" '/sys/fs/bpf/cube-egress/ingress_sessions'
+  assert_contains "${path}" 'rmdir "${dir}"'
+  assert_contains "${path}" 'check_path_glob bpf /sys/fs/bpf/cube-egress/ingress_sessions /sys/fs/bpf/cube-egress'
+}
+
 test_uninstall_preserves_container_images() {
   local path="${ONE_CLICK_DIR}/scripts/one-click/uninstall.sh"
   local docker_cleanup podman_cleanup
@@ -296,11 +305,13 @@ test_quickcheck_checks_egress_net_unit() {
   assert_contains "${path}" "check_unit_active cube-sandbox-cubelet.service"
 }
 
-# StartLimitIntervalSec must exceed Burst * (prepare timeout + RestartSec) so
-# repeated ExecStartPre failures hit start-limit instead of looping forever.
+# StartLimitIntervalSec must exceed Burst * (worst-case start + RestartSec) so
+# repeated failures hit start-limit instead of looping forever. One start can
+# wait 60s in prepare and 10s for the ingress_sessions pin in the container.
 test_cube_egress_unit_bounds_restart_loop() {
   local unit="${ONE_CLICK_DIR}/systemd/cube-sandbox-cube-egress.service"
   local interval burst restart_sec
+  local worst_start_sec=240
 
   interval="$(awk -F= '/^\[Unit\]/{u=1;next} /^\[/{u=0} u && $1=="StartLimitIntervalSec"{print $2}' "${unit}")"
   burst="$(awk -F= '/^\[Unit\]/{u=1;next} /^\[/{u=0} u && $1=="StartLimitBurst"{print $2}' "${unit}")"
@@ -308,8 +319,8 @@ test_cube_egress_unit_bounds_restart_loop() {
 
   [[ "${interval}" =~ ^[0-9]+$ && "${burst}" =~ ^[0-9]+$ && "${restart_sec}" =~ ^[0-9]+$ ]] \
     || fail "cube-sandbox-cube-egress.service must set numeric StartLimitIntervalSec/StartLimitBurst in [Unit]"
-  (( burst > 0 && interval > burst * (60 + restart_sec) )) \
-    || fail "StartLimitIntervalSec=${interval} too small for burst=${burst} with 60s prepare timeout"
+  (( burst > 0 && interval > burst * (worst_start_sec + restart_sec) )) \
+    || fail "StartLimitIntervalSec=${interval} too small for burst=${burst} with ${worst_start_sec}s worst-case start"
 }
 
 # Source quickcheck.sh for its helper functions (its probe sequence is guarded
@@ -1192,6 +1203,27 @@ test_cube_runtime_images_prefer_local_cache() {
   assert_not_contains "${egress}" 'log "pulling image ${CUBE_EGRESS_IMAGE}"'
 }
 
+test_cube_egress_keeps_sys_admin_for_map_lookup() {
+  local start="${ONE_CLICK_DIR}/scripts/systemd/cube-egress-start.sh"
+  local nginx="${ONE_CLICK_DIR}/../../CubeEgress/nginx.conf"
+
+  assert_contains "${start}" '--cap-add=SYS_ADMIN'
+  assert_contains "${start}" '--cap-add=CHOWN'
+  assert_not_contains "${start}" '--cap-add=SETUID'
+  assert_contains "${start}" '--cap-add=SETGID'
+  assert_not_contains "${start}" '--cap-add=DAC_READ_SEARCH'
+  assert_contains "${start}" '/sys/fs/bpf/cube-egress:/sys/fs/bpf:ro'
+  assert_not_contains "${start}" 'wait_for_ingress_sessions'
+  assert_contains "${start}" '/sys/fs/bpf/cube-egress/ingress_sessions'
+  assert_not_contains "${start}" '-v /sys/fs/bpf:/sys/fs/bpf:ro'
+  assert_contains "${start}" '--security-opt no-new-privileges:true'
+  assert_not_contains "${start}" 'seccomp='
+  assert_not_contains "${start}" 'cube-egress-seccomp.json'
+  assert_contains "${nginx}" 'user root;'
+  assert_contains "${nginx}" 'bpf_session.restrict_master()'
+  assert_contains "${nginx}" 'restrict_worker()'
+}
+
 test_mask_external_dep_services_remove_then_mask() {
   local path="${ONE_CLICK_DIR}/install.sh"
 
@@ -1237,6 +1269,12 @@ test_cubestor_release_and_runtime_wiring() {
   assert_contains "${env_example}" 'CUBE_CUBESTOR_CONTROL_SOCKET=/run/cubestor/cubestord.ctl'
   assert_contains "${env_example}" 'CUBE_CUBESTOR_CUBESTORD_IMAGE=cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:'
   assert_not_contains "${env_example}" 'CUBE_CUBESTOR_CUBESTORD_PATH='
+  assert_contains "${env_example}" '# CUBE_CUBESTOR_THREADS=16'
+  if grep -Eq '^CUBE_CUBESTOR_THREADS=' "${env_example}"; then
+    fail "env.example must keep CUBE_CUBESTOR_THREADS commented out so cubestord auto-derives threads"
+  fi
+  assert_contains "${install_sh}" 'NOTE: CUBE_CUBESTOR_THREADS=16 was commented out on upgrade'
+  assert_contains "${install_sh}" 'remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_THREADS"'
   assert_contains "${install_sh}" 'CUBE_CUBESTOR_CUBESTORD_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:'
   assert_contains "${install_sh}" 'CUBE_CUBESTOR_CUBESTORD_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cubestord:'
   assert_contains "${install_sh}" 'systemctl restart cube-sandbox-cubestor.service'
@@ -1270,12 +1308,37 @@ test_cubestor_release_and_runtime_wiring() {
   cat > "${old_env}" <<'EOF'
 CUBE_CUBESTOR_CONTROL_SOCKET=/run/cubestord.ctl
 CUBE_CUBESTOR_CUBESTORD_PATH=/usr/local/bin/cubestord
+CUBE_CUBESTOR_THREADS=16
+CUBE_CUBESTOR_SHARED_FALLBACK_LOW=0
+CUBE_CUBESTOR_SHARED_FALLBACK_HIGH=4096
+CUBE_CUBESTOR_NVME_IO_QUEUES=8
 CUBE_CUBESTOR_CUBESTORD_IMAGE=
 EOF
-  merge_env_three_way "${env_example}" "${old_env}" "" "" "${merged_env}" "${merged_diff}" 2>/dev/null
+  merge_env_three_way "${env_example}" "${old_env}" "" "" "${merged_env}" "${merged_diff}" 2>"${TMP_DIR}/cubestor-merge.log"
+  assert_not_contains "${merged_env}" "CUBE_CUBESTOR_SHARED_FALLBACK_"
+  assert_contains "${TMP_DIR}/cubestor-merge.log" "removed obsolete CUBE_CUBESTOR_SHARED_FALLBACK_"
   assert_contains "${merged_env}" 'CUBE_CUBESTOR_CONTROL_SOCKET=/run/cubestor/cubestord.ctl'
   assert_contains "${merged_env}" 'CUBE_CUBESTOR_CUBESTORD_IMAGE=cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cubestord:'
   assert_not_contains "${merged_env}" 'CUBE_CUBESTOR_CUBESTORD_PATH'
+  assert_contains "${merged_env}" 'CUBE_CUBESTOR_IO_QUEUES=8'
+  assert_not_contains "${merged_env}" 'CUBE_CUBESTOR_NVME_IO_QUEUES'
+  if grep -Eq '^CUBE_CUBESTOR_THREADS=' "${merged_env}"; then
+    fail "legacy default CUBE_CUBESTOR_THREADS=16 must be commented out on upgrade"
+  fi
+  assert_contains "${merged_env}" '# CUBE_CUBESTOR_THREADS=16'
+  assert_contains "${merged_diff}" '  ^ CUBE_CUBESTOR_THREADS: 16 -> auto'
+  # Custom thread count is preserved across upgrades, and uncommenting 16 after
+  # upgrading to a baseline where it is commented out is also preserved.
+  cat > "${old_env}" <<'EOF'
+CUBE_CUBESTOR_THREADS=64
+EOF
+  merge_env_three_way "${env_example}" "${old_env}" "" "" "${merged_env}" "${merged_diff}" 2>/dev/null
+  assert_contains "${merged_env}" 'CUBE_CUBESTOR_THREADS=64'
+  cat > "${old_env}" <<'EOF'
+CUBE_CUBESTOR_THREADS=16
+EOF
+  merge_env_three_way "${env_example}" "${old_env}" "${env_example}" "" "${merged_env}" "${merged_diff}" 2>/dev/null
+  assert_contains "${merged_env}" 'CUBE_CUBESTOR_THREADS=16'
   cat > "${old_env}" <<'EOF'
 CUBE_CUBESTOR_CUBESTORD_IMAGE=my-registry.internal/cubestord:custom
 EOF
@@ -1477,6 +1540,7 @@ test_compose_wrappers_reject_directories
 test_coredns_direct_outputs_prepare_file_path
 test_cube_jfs_mount_waits_for_fuse_propagation
 test_cube_jfs_metadata_password_is_separate_from_url
+test_uninstall_removes_cube_egress_export_pin
 test_uninstall_preserves_container_images
 test_unit_dependency_order
 test_detect_glibc_version_consumes_full_ldd_output
@@ -1521,6 +1585,7 @@ test_cube_proxy_postcheck_fails_when_grpc_port_not_ready
 test_postcheck_skips_when_external_host_set
 test_webui_postcheck_skips_when_disabled
 test_cube_runtime_images_prefer_local_cache
+test_cube_egress_keeps_sys_admin_for_map_lookup
 test_external_redis_sentinel_wiring
 test_mask_external_dep_services_remove_then_mask
 test_cubestor_release_and_runtime_wiring
@@ -1586,7 +1651,41 @@ EOF
   assert_contains "${backup}/${config}" "deny_enabled: true"
 )
 
+test_cube_proxy_default_image_and_capability_check() (
+  local proxy="${ONE_CLICK_DIR}/scripts/one-click/up-cube-proxy.sh"
+  local install_sh="${ONE_CLICK_DIR}/install.sh"
+  local bump_sh="${ONE_CLICK_DIR}/../../scripts/bump-image.sh"
+
+  assert_contains "${proxy}" 'CUBE_PROXY_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-proxy:'
+  assert_contains "${proxy}" 'CUBE_PROXY_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-proxy:'
+  assert_contains "${proxy}" 'elif [[ "${MIRROR:-}" == "cn" ]]; then'
+  assert_contains "${proxy}" 'verify_cube_proxy_master_wake_support "${CUBE_PROXY_IMAGE}"'
+  assert_contains "${proxy}" 'master_wake.inc'
+  assert_not_contains "${proxy}" 'CUBE_PROXY_IMAGE="${CUBE_SANDBOX_CUBE_PROXY_IMAGE:?'
+  assert_not_contains "${install_sh}" 'set CUBE_SANDBOX_CUBE_PROXY_IMAGE to a matching Master-wake capable Proxy image'
+  assert_contains "${install_sh}" 'remove_env_kv "${RUNTIME_ENV_FILE}" "CUBE_SANDBOX_CUBE_PROXY_IMAGE"'
+  assert_contains "${bump_sh}" 'deploy/one-click/scripts/one-click/up-cube-proxy.sh'
+
+  local fn_src
+  fn_src="$(sed -n '/^verify_cube_proxy_master_wake_support() {/,/^}/p' "${proxy}")"
+  [[ -n "${fn_src}" ]] || fail "verify_cube_proxy_master_wake_support not found in ${proxy}"
+  eval "${fn_src}"
+  die() { printf '[die] %s\n' "$*" >&2; exit 42; }
+  docker() {
+    [[ "$1" == "run" && "$2" == "--rm" && "$3" == "--entrypoint" && "$4" == "test" ]] || return 2
+    [[ "$6" == "-f" && "$7" == "/usr/local/openresty/nginx/conf/includes/master_wake.inc" ]] || return 2
+    [[ "${FAKE_HAS_MASTER_WAKE}" == "1" ]]
+  }
+  FAKE_HAS_MASTER_WAKE=1 verify_cube_proxy_master_wake_support "cube-proxy:good"
+  local err="${TMP_DIR}/proxy-cap.err"
+  if ( FAKE_HAS_MASTER_WAKE=0 verify_cube_proxy_master_wake_support "cube-proxy:old" ) 2>"${err}"; then
+    fail "verify_cube_proxy_master_wake_support must reject incompatible image"
+  fi
+  assert_contains "${err}" "cube-proxy image cube-proxy:old is incompatible"
+)
+
 test_cubelet_config_staging_wiring
 test_cubelet_config_staging
+test_cube_proxy_default_image_and_capability_check
 
 echo "runtime file safety tests OK"

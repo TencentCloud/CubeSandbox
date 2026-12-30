@@ -459,6 +459,7 @@ func initCommon(ctx context.Context, includeSnapshotSide bool) error {
 			evictSnapshotStorageState(nodeID, nodeIP)
 			InvalidateCachesForDeletedNode(nodeID)
 		}
+		_ = localcache.RegisterTemplateCacheInvalidated(invalidateTemplateCaches)
 		if warmErr := warmReadyTemplateLocality(ctx); warmErr != nil {
 			log.G(ctx).Warnf("warm ready template locality fail:%v", warmErr)
 		}
@@ -1128,6 +1129,11 @@ func createReplicaOnNode(ctx context.Context, target *node.Node, templateID stri
 		replica.OriginHostFactsJSON, replica.OriginMachineType = freezeReplicaOrigin(target.HostFacts, machineType(target))
 	}
 	ensureRuntimeTemplateRequest(nodeReq)
+	if strings.EqualFold(strings.TrimSpace(nodeReq.Annotations[constants.CubeAnnotationsAppSnapshotCreate]), "true") {
+		// Building a template/snapshot runs a short-lived sandbox; it must not
+		// enter restart management or start probes.
+		sandbox.ForceRestartNever(nodeReq)
+	}
 	cubeletReq, err := sandbox.ConstructCubeletReq(rpcCtx, nodeReq)
 	if err != nil {
 		rpcSpan.End(err)
@@ -2243,6 +2249,7 @@ func GetTemplateRequest(ctx context.Context, templateID string) (*sandboxtypes.C
 				if err = setTemplateRequestCache(templateID, req); err != nil {
 					log.G(ctx).Warnf("set snapshot request cache fail, snapshot=%s err=%v", templateID, err)
 				}
+				setTemplateKindCache(templateID, TemplateKindSnapshot)
 				return nil
 			} else if snapErr != nil && !errors.Is(snapErr, ErrSnapshotNotFound) {
 				return snapErr
@@ -2278,6 +2285,7 @@ func GetTemplateRequest(ctx context.Context, templateID string) (*sandboxtypes.C
 			if err = setTemplateRequestCache(templateID, req); err != nil {
 				log.G(ctx).Warnf("set template request cache fail, template=%s err=%v", templateID, err)
 			}
+			setTemplateKindCache(templateID, strings.TrimSpace(def.Kind))
 			return nil
 		})
 		if err != nil {

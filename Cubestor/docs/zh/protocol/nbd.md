@@ -52,7 +52,7 @@ NBD 前端使用 Fixed Newstyle，默认监听 `127.0.0.1:10809`。
 - `NBD_FLAG_SEND_FAST_ZERO`
 - `NBD_FLAG_SEND_DF`（仅协商了结构化回复之后）
 
-`attach` 每个 `/dev/nbdN` 只交一把 fd。协议允许 `MULTI_CONN`，当前挂载路径没有对同一块设备建立多条连接。
+`attach` 默认按 `[frontend] io-queues`（默认 4，静态范围 `1..=128`，可用 `--io-queues` 覆盖，运行时上限为 `min(在线 CPU 数, threads)`）建立多条 TCP 连接并通过 `NBD_ATTR_SOCKETS` 交给同一块 `/dev/nbdN` 设备。若服务端未通告 `NBD_FLAG_CAN_MULTI_CONN`，默认自动回退到单连接（显式传入 `--io-queues > 1` 时报错）。
 
 ## 支持的命令
 

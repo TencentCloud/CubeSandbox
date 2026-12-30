@@ -1,12 +1,12 @@
-# 回收与回退
+# 本地空间回收
 
-本地盘紧张时：删可丢的本地层，或把新写入改到共享基线。
+设备写入始终落在本地层。回收独立运行，不能保证为每次写入腾出足够空间。文件系统空间耗尽或超出本地配额时，写入可能返回 `ENOSPC` 或 `EDQUOT`。请同时监控这两项限制。
 
 回收只删除 overlay 的本地层。共享基线上的数据、分配位和物理块不会被回收：那些块可能仍被别的节点的映射指着，清掉就会让别人读到错的数据。local 后端没有这条路径，配置里出现 `reclaim*` 会报错。
 
 本地缓存覆盖值随本地层一起删除，`sync` 不会把它们写入共享基线的缓存模板。只要基线仍在，[`prepare`](../operations/cubestorcli.md#prepare) 或 `attach` 自动重建本地层时默认采用原模板。如需恢复本机特有的设置，在挂载前将参数传给 `prepare`。
 
-守护进程与 `cubestorcli reclaim` 使用同一套规则。删除前会重新打开文件（不跟随符号链接），取得排他锁，核对文件身份，再对照共享基线检查一遍。任何一点对不上就跳过 — 宁可漏删，也不删错一份还带着未发布写入的本地层。
+守护进程与 `cubestorcli reclaim` 使用同一套文件校验规则。删除前会重新打开文件（不跟随符号链接），取得排他锁，核对文件身份，再对照共享基线检查一遍。任何一点对不上就跳过 — 宁可漏删，也不删错一份还带着未发布写入的本地层。
 
 ## 级别
 
@@ -19,12 +19,26 @@
 不会在级别 2 里被删的：
 
 - 还没发布且不带 `RECLAIMABLE` 标志的本地层（上面的写入还没进共享基线）
-- 带 `FALLBACK` 的卷（正在把新写入接到基线上）
+- 带旧版 `FALLBACK` 标记的卷（级别 1 也会跳过）
 - 正被设备打开的卷
 
 守护进程按 `reclaim-interval` 秒跑一轮，默认 60，且必须 > 0。级别 0 时不启回收线程。
 
+级别 2 下，回收线程在两轮扫描之间每秒调用一次 `statvfs()` 检查本地剩余空间，不遍历卷，也不访问共享存储。剩余空间低于 `reclaim-low` 时提前回收一次。定期回收照常执行，空间恢复到 `reclaim-high` 后才能再次触发提前回收。扫描耗时较长时，下一次检查会相应延后。
+
+级别 2 启动时也会检查剩余空间。低于 `reclaim-low` 或检查失败时，该后端所有卷暂停新增 `shared-cache` 读缓存，直到剩余空间达到 `reclaim-high`。已有本地缓存命中和设备写入不受影响，已分配块的缓存批次可以继续完成。
+
+NBD、NVMe 和 ublk 在读取和校验成功后先发送读应答，再由同一个 worker 使用应答缓冲区同步填充本地缓存。ublk 复用现有的批量提交机制，先向内核提交当前批次，再填充缓存，不等待新请求凑批。缓存写入仍占用 worker，可能影响后续请求的排队时间。
+
+分配块、写入缓存数据或提交缓存元数据时遇到 `ENOSPC` 或 `EDQUOT` 不会改变已发送的读应答；级别 2 下还会暂停新增缓存。无法修复的元数据错误仍会触发卷隔离。读取源数据或校验本身的错误仍在应答前处理。
+
 回收锁是本地目录里的 `.reclaim.lock`。发布与回收共用这把锁，避免一边发布一边把源文件删掉。
+
+使用内置目录后端时，守护进程在启动时记录 `shared-dir` 的文件系统类型和挂载点状态，在获取 `.reclaim.lock` 前校验。非 FUSE 目录（包括 XFS 上的普通子目录）的设备号和目录 inode 必须与启动时一致。FUSE 重新挂载时允许这两项变化。挂载指纹不能区分不同的 JuiceFS 卷，启动和重挂时仍需确保挂载的是目标存储。
+
+在把 `ENOENT` 判定为共享文件缺失或依据 `FULL` 基线淘汰本地副本前，守护进程和 CLI 都会确认当前路径仍指向本轮打开的目录，核对挂载 ID（可获取时）、设备号和目录 inode。不一致就中止本轮回收。
+
+守护进程级别 1 删除 orphan 前，要求共享文件持续缺失满 `reclaim-orphan-grace` 秒（默认 `600`，`0` 关闭观察期）。检测到挂载故障或重挂时重新计时，即使重挂发生在两次正常扫描之间也一样。级别 2 淘汰已同步或可回收卷不受此延迟影响。手动执行 `cubestorcli reclaim` 不使用守护进程的启动指纹和观察期。
 
 priority 越大越晚被级别 2 选中。`temporary` / `snapshot` / `checkpoint` / `template` / `image` 只是创建时把 priority 写成 0 / 10 / 20 / 30 / 40。
 
@@ -41,7 +55,6 @@ priority 越大越晚被级别 2 选中。`temporary` / `snapshot` / `checkpoint
 3. **读操作与 `shared-cache` copy-up 保持不变**：缓存共享基线的干净数据块到本地层（`CUBESTOR_FROM_SHARED`）不产生未发布写入，不会清除 `RECLAIMABLE` 或 `READONLY`。
 4. **发生未发布本地变更时自动清除 `RECLAIMABLE`**：
    - **首次设备写**（`pwrite` / `write_zeroes`）：对未标 `READONLY` 的可写卷，`stamp_device_write()` 会立刻清除内存与本地头映射中的 `RECLAIMABLE` 并置 `flags_dirty` 刷盘落盘。
-   - **进入 `shared_fallback`**：`enter_shared_fallback()` 显式清除 `RECLAIMABLE`。
    - **扩容（`cubestorcli resize`）**：拒绝带 `READONLY` 的卷；对可写卷扩容后自动清除 `RECLAIMABLE`。
    - **离线修复（`cubestorcli check --fix`）**：常规元数据修复不改动合法的 `READONLY | RECLAIMABLE`（避免只读缓存修完后永久无法回收）；仅在检测到非法标志位组合（如缺少 `READONLY` 或 local 后端带 `RECLAIMABLE`）时报告并清除 `RECLAIMABLE`。
 5. **`clone` 不继承**：子卷不继承父卷的 `RECLAIMABLE` 或 `READONLY`。由于复制的本地层可能包含未发布的写入，`clone` 支持 `--readonly`，但不接受 `--reclaimable`。子卷自身 `sync` 成功后会自动设置这两个标记。
@@ -50,33 +63,15 @@ priority 越大越晚被级别 2 选中。`temporary` / `snapshot` / `checkpoint
 
 ## 水位
 
-配置单位是 MiB。省略时：
+级别 2 在可用空间低于 `reclaim-low` 时开始淘汰符合条件的本地副本，达到 `reclaim-high` 或没有候选卷时停止。水位以 MiB 为单位，须满足 `0 < low < high`。省略时，Cubestor 按以下规则计算：
 
-- low = `max(1 GiB, min(文件系统容量 / 10, 5 GiB))`，并且抬到回退写入区间之上（至少是回退 low 的 2 倍；回退 high ≠ 0 时，回收 low 还要高于它）。
-- high 默认是 low 的两倍。
-- 显式写出的 high 必须大于 low，两者都不能是 0。
+- `low = min(max(本地文件系统容量 / 10, 1 GiB), 本地文件系统容量 / 4)`
+- `high = 2 * low`
 
-## 和空间不足回退的关系
+默认 `low` 上限为总容量的 25%（对应 `high` 不超过 50%），使容量小于 4 GiB 的本地卷也能回到 `reclaim-high` 并恢复 `shared-cache` 填充。如果 `local-dir` 受到小于底层文件系统容量的目录配额限制，请显式配置 `reclaim-low` 和 `reclaim-high`。
 
-回收和回退都是本地盘快满时的对策，但做的事不同。
+Helm 和 one-click 默认将两项留空。显式配置优先，升级时保留的旧值也会生效。要恢复按容量计算的默认值，请清空两项。只设置 `reclaim-low` 时，`reclaim-high` 默认为该值的两倍。详见[配置说明](../operations/configuration.md)。
 
-**回退**发生在设备写路径上：本地可用空间降到 `shared-fallback-low`（默认 2048 MiB）及以下时，这一卷新的设备写入不再进本地层，改写到共享基线对应块；本地映射清成「没有这一块」，并打上 `FALLBACK`。空间涨回 `shared-fallback-high`（默认 4096 MiB）后，再恢复写本地。这是单节点磁盘告急时的退路，不是多写者协议——多个节点若同时因空间不足写同一份基线，会互相覆盖。
+## 升级带 `FALLBACK` 标记的旧卷
 
-- 非 remap 卷进入回退前会将本地已加载的 `alloc_bitmap` 前缀合并到共享基线，防止基线分配出已被本地占用的块号。
-- 带 `CUBESTOR_L_INCOMPAT_BLOCK_REMAP` 的卷使用独立懒加载的 `SharedAllocTrack` 跟踪共享基线位图，**不会**合并本地位图给共享基线，也**不会**清零本地 `alloc_loaded`；直写共享基线并清掉 `local_map[page]` 时会同步释放本地位图中对应的旧 `lblk` 槽位，避免反复进出回退造成本地块号泄漏。级别 2 回收同样会跳过带 `FALLBACK` 或无 `RECLAIMABLE` 标记的 `UNSYNCED` remap 卷，并在 `SYNCED` 或标记 `RECLAIMABLE`（且共享基线 `FULL`）时安全回收。
-
-回退期间热路径打到共享存储，性能和稳定性都会大幅下降。生产环境要做好本地容量监控和管理，尽量不要进入回退；回退只当最后手段，不能当常态。
-
-`shared-fallback-high = 0` 表示一超过 low 就恢复。`shared-fallback-low = 0` 且省略 high，或两个都写成 0，关闭回退。`low = 0` 同时把 `high` 写成正数会被拒绝。
-
-**回收**不改写路径，只删已可丢掉的本地层文件，把空闲空间腾出来，尽量让写入继续留在本地。
-
-```
-正常写本地层
-  → 空间下降到 reclaim-low → 回收已发布本地层
-  → 达到 reclaim-high     → 停止本轮回收
-  → 若仍降到 fallback-low → 新写入改到共享基线（回退）
-  → 达到 fallback-high    → 恢复写本地
-```
-
-所以回收默认水位要高于回退区间：先腾本地，再不得已才回退。如果删完之后空闲还停在回退带里，新写入会马上再落到基线，回收就白做了。进入和退出用不同水位，也是避免空间在一条线附近抖动时反复切换。细节见 [overlay-backend.md](overlay-backend.md)。
+旧版本可能将部分数据块直接写入共享基线。升级后，[overlay 读路径](overlay-backend.md)仍按原映射读取，包括只存在于共享基线的块。以可写方式打开卷时会清除旧的 `FALLBACK` 标记，不迁移数据。标记仍在时，回收会跳过该卷。新写入留在本地，直到通过 `cubestorcli sync` 显式发布。

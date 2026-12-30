@@ -61,7 +61,7 @@ Set / Get Features (`FID`):
 
 | FID | Behavior |
 | --- | --- |
-| `0x07` Number of Queues | Non-discovery only; capped to configured `io-queues`, Get returns granted count |
+| `0x07` Number of Queues | Non-discovery only; capped to `min(online CPUs, threads)` (max 128), Get returns granted count |
 | `0x0F` Keep Alive Timer | Set updates KATO, Get returns current value |
 | `0x06` Volatile Write Cache | Get returns `1`; Set succeeds without changing volume flush durability rules |
 | `0x0B` Async Event Config | Get returns `0`; Set succeeds |
@@ -95,4 +95,4 @@ The following return Invalid Opcode / Invalid Field or are rejected during hands
 - Non-loopback listen addresses
 - Mapping multiple namespaces onto one controller
 
-Queue count never exceeds configured `io-queues`; requesting more queues via `Set Features` is capped to that limit.
+Configured `io-queues` (default 4, static range `1..=128`) sets the default queue count for `cubestorcli attach` when `--io-queues` is omitted; passing `--io-queues` overrides it per attachment. The target caps `Set Features` grants to `min(online CPUs, threads)` (at most 128).

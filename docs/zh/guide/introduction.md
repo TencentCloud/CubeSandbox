@@ -41,7 +41,7 @@ CubeSandbox 是一款**专为 AI Agent 打造的开源沙箱基础设施** —�
 
 ### 极简部署、高可用与生产级运维
 
-* **🚀 全场景开箱即用与 K8s 灰度升级**：一键脚本几分钟即可拉起完整环境，支持无 `/dev/kvm` 云服务器的 [PVM 部署](./pvm-deploy.md)、[裸金属部署](./bare-metal-deploy.md)、[多机集群部署](./multi-node-deploy.md)、[离线部署](./offline-deploy.md)、[Kubernetes（Helm）部署](./kubernetes/)与[混合部署（K8s 控制面 + 物理机/虚拟机数据面，推荐）](./hybrid-deploy.md)。K8s 计算面采用 Pod Network 隔离，并支持基于 Helm 的[分批蓝绿灰度升级与回滚](./kubernetes/upgrade.md)，升级期间自动保护存量沙箱与卷挂载。
+* **🚀 全场景开箱即用与 K8s 灰度升级**：一键脚本几分钟即可拉起完整环境，支持无 `/dev/kvm` 云服务器的 [PVM 部署](./pvm-deploy.md)、[裸金属部署](./bare-metal-deploy.md)、[多机集群部署](./multi-node-deploy.md)、[离线部署](./offline-deploy.md)、[Kubernetes（Helm）部署](./kubernetes/)与[混合部署（K8s 控制面 + 物理机/虚拟机数据面）](./hybrid-deploy.md)（详见[生产部署选型指南](./deployment-selection.md)）。K8s 计算面采用 Pod Network 隔离，并支持基于 Helm 的[分批蓝绿灰度升级与回滚](./kubernetes/upgrade.md)，升级期间自动保护存量沙箱与卷挂载。
 
 * **🩺 生产高可用与故障恢复**：支持无状态多副本[控制面高可用](./high-availability/control-plane.md)与多副本代理[数据面高可用](./high-availability/data-plane.md)（Helm 默认双副本）；计算节点故障或维护下线时支持一键[跨节点驱逐与重建](./node-operations.md)，宿主机重启后自动拉起本地沙箱，并配合 `NodeID` 动态路由跟随与机型分组保障业务连续性。
 
@@ -105,7 +105,8 @@ with Sandbox.create(template="<你的模板ID>") as sandbox:
 * [PVM 部署](./pvm-deploy.md) — 在无 `/dev/kvm` 的普通云服务器上快速部署。
 * [裸金属部署](./bare-metal-deploy.md) / [本地构建部署](./self-build-deploy.md) — 原生 KVM 物理机或源码构建单机部署。
 * [多机集群部署](./multi-node-deploy.md) / [离线部署](./offline-deploy.md) — 横向扩展到多节点集群或无公网内网环境部署。
-* [混合部署（推荐）](./hybrid-deploy.md) / [Kubernetes 部署](./kubernetes/) / [K8s 升级](./kubernetes/upgrade.md) — K8s 控制面 + 物理机/虚拟机数据面混合架构或 Helm 自动化部署与蓝绿灰度升级。
+* [生产部署选型指南](./deployment-selection.md) — 对比全 K8s 与混合部署的取舍。
+* [混合部署](./hybrid-deploy.md) / [Kubernetes 部署](./kubernetes/) / [K8s 升级](./kubernetes/upgrade.md) — K8s 控制面 + 物理机/虚拟机数据面，或全 K8s Helm 部署与灰度升级。
 
 ### 深入了解与运维
 

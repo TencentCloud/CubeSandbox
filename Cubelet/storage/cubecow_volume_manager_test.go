@@ -240,7 +240,7 @@ func (f *fakeCowEngine) GetMetrics() (map[string]uint64, error) {
 	return f.metrics, nil
 }
 
-func stubInitDefaultMediumDevice(t *testing.T, fn func(string) error) {
+func stubInitDefaultMediumDevice(t *testing.T, fn func(context.Context, string) error) {
 	t.Helper()
 	previousInit := initDefaultMediumDevice
 	initDefaultMediumDevice = fn
@@ -254,7 +254,7 @@ func TestCreateDefaultMediumVolumeFormatsNewVolume(t *testing.T) {
 	manager := &CowVolumeManager{engine: engine}
 
 	var formatted []string
-	stubInitDefaultMediumDevice(t, func(devicePath string) error {
+	stubInitDefaultMediumDevice(t, func(_ context.Context, devicePath string) error {
 		formatted = append(formatted, devicePath)
 		return nil
 	})
@@ -284,7 +284,7 @@ func TestCreateDefaultMediumVolumeSkipsFormatForExistingVolume(t *testing.T) {
 				activatePaths: map[string]string{tc.volume: path},
 			}
 			var store cow.Store = &XfsCow{engine: engine}
-			stubInitDefaultMediumDevice(t, func(string) error {
+			stubInitDefaultMediumDevice(t, func(context.Context, string) error {
 				t.Error("retry must not format an existing volume")
 				return nil
 			})
@@ -313,7 +313,7 @@ func TestCreateDefaultMediumVolumeCleansUpWhenFormatFails(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			engine := &fakeCowEngine{createVolumePath: "/dev/mapper/" + tc.volume}
 			var store cow.Store = &XfsCow{engine: engine}
-			stubInitDefaultMediumDevice(t, func(string) error { return errors.New("format failed") })
+			stubInitDefaultMediumDevice(t, func(context.Context, string) error { return errors.New("format failed") })
 			volume, err := store.CreateDefaultMediumVolume(t.Context(), "sb1", "data", tc.gen, 1024)
 			require.Nil(t, volume)
 			require.ErrorContains(t, err, "initialize cubecow default medium")
@@ -328,7 +328,7 @@ func TestCreateTemplateBuildRootfsFormatsNewVolume(t *testing.T) {
 	manager := &CowVolumeManager{engine: engine}
 
 	var formatted []string
-	stubInitDefaultMediumDevice(t, func(devicePath string) error {
+	stubInitDefaultMediumDevice(t, func(_ context.Context, devicePath string) error {
 		formatted = append(formatted, devicePath)
 		return nil
 	})

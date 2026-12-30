@@ -19,6 +19,7 @@ use crate::soft_dirty::{
 #[cfg(target_arch = "x86_64")]
 use crate::vm_config::SgxEpcConfig;
 use crate::vm_config::{HotplugMethod, MemoryConfig, MemoryZoneConfig};
+use crate::vm_fork::{ForkRegion, VmForkPlan};
 use crate::MEMORY_MANAGER_SNAPSHOT_ID;
 use crate::{GuestMemoryMmap, GuestRegionMmap};
 use acpi_tables::{aml, aml::Aml};
@@ -42,6 +43,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom};
 use std::ops::Deref;
 use std::os::fd::AsFd;
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::result;
@@ -62,7 +64,8 @@ use vm_memory::{
 };
 use vm_migration::{
     protocol::MemoryRange, protocol::MemoryRangeTable, Migratable, MigratableError, Pausable,
-    Snapshot, SnapshotConfig, SnapshotDataSection, SnapshotType, Snapshottable, Transportable,
+    SharedFlag, Snapshot, SnapshotConfig, SnapshotDataSection, SnapshotType, Snapshottable,
+    Transportable,
 };
 
 pub const MEMORY_MANAGER_ACPI_SIZE: usize = 0x18;
@@ -133,7 +136,7 @@ impl MemorySnapshotFile {
 
 #[cfg(test)]
 mod memory_snapshot_file_tests {
-    use super::{MemorySnapshotFile, SNAPSHOT_FILENAME};
+    use super::{MemoryManager, MemorySnapshotFile, SNAPSHOT_FILENAME};
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -177,6 +180,29 @@ mod memory_snapshot_file_tests {
 
         assert_eq!(fs::metadata(&file_path).unwrap().len(), original_len);
         fs::remove_file(file_path).unwrap();
+    }
+
+    /// A full snapshot at the default location creates `memory-ranges`
+    /// with `create_new`, so a leftover one -- or a dangling symlink in
+    /// its place -- is refused up front.
+    #[test]
+    fn a_leftover_default_image_refuses_a_full_snapshot() {
+        let dir = unique_temp_path("leftover");
+        fs::create_dir_all(&dir).unwrap();
+        let image = dir.join(SNAPSHOT_FILENAME);
+        MemoryManager::check_default_image_absent(&image).unwrap();
+
+        fs::write(&image, b"memory").unwrap();
+        let err = MemoryManager::check_default_image_absent(&image)
+            .expect_err("leftover memory-ranges must be refused");
+        assert!(err.to_string().contains(SNAPSHOT_FILENAME), "{err}");
+
+        fs::remove_file(&image).unwrap();
+        std::os::unix::fs::symlink(dir.join("gone"), &image).unwrap();
+        MemoryManager::check_default_image_absent(&image)
+            .expect_err("a dangling symlink still fails O_EXCL");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 
@@ -312,11 +338,17 @@ pub struct MemoryManager {
     sgx_epc_region: Option<SgxEpcRegion>,
     user_provided_zones: bool,
     snapshot_memory_ranges: MemoryRangeTable,
+    /// Cancellation flag observed by the snapshot write loops so a
+    /// caller can abort an in-progress `send` from another thread.
+    /// Injected at construction time by the VMM and shared with the
+    /// `Vmm` itself, so raising the flag on either end is visible to
+    /// both. Never rebound after construction; there is no setter.
+    snapshot_cancel: Arc<SharedFlag>,
     /// Whether the soft-dirty tracker is currently armed (i.e. the previous
     /// snapshot cycle ended with a successful `clear_soft_dirty()`, so the
     /// pagemap bit-55 set this cycle reflects only writes that happened
     /// since then).
-    soft_dirty_armed: AtomicBool,
+    soft_dirty_armed: Arc<AtomicBool>,
     memory_zones: MemoryZones,
     log_dirty: bool, // Enable dirty logging for created RAM regions
     arch_mem_regions: Vec<ArchMemRegion>,
@@ -1045,6 +1077,7 @@ impl MemoryManager {
         existing_memory_files: Option<HashMap<u32, File>>,
         snap_file: Option<File>,
         #[cfg(target_arch = "x86_64")] sgx_epc_config: Option<Vec<SgxEpcConfig>>,
+        snapshot_cancel: Arc<SharedFlag>,
     ) -> Result<Arc<Mutex<MemoryManager>>, Error> {
         trace_scoped!("MemoryManager::new");
 
@@ -1299,7 +1332,8 @@ impl MemoryManager {
             sgx_epc_region: None,
             user_provided_zones,
             snapshot_memory_ranges: MemoryRangeTable::default(),
-            soft_dirty_armed: AtomicBool::new(false),
+            snapshot_cancel,
+            soft_dirty_armed: Arc::new(AtomicBool::new(false)),
             memory_zones,
             guest_ram_mappings: Vec::new(),
             acpi_address,
@@ -1328,6 +1362,7 @@ impl MemoryManager {
         Ok(Arc::new(Mutex::new(memory_manager)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new_from_snapshot(
         snapshot: &Snapshot,
         vm: Arc<dyn hypervisor::Vm>,
@@ -1336,6 +1371,7 @@ impl MemoryManager {
         prefault: bool,
         phys_bits: u8,
         memory_vol_url: Option<&str>,
+        snapshot_cancel: Arc<SharedFlag>,
     ) -> Result<Arc<Mutex<MemoryManager>>, Error> {
         if let Some(source_url) = source_url {
             let memory_file_target =
@@ -1370,6 +1406,7 @@ impl MemoryManager {
                 memory_file,
                 #[cfg(target_arch = "x86_64")]
                 None,
+                snapshot_cancel,
             )?;
 
             if !fast_restore {
@@ -2144,11 +2181,18 @@ impl MemoryManager {
         &self,
         snapshot: bool,
     ) -> std::result::Result<MemoryRangeTable, MigratableError> {
-        let mut table = MemoryRangeTable::default();
+        // Collected first and sorted by guest physical address below:
+        // `memory_zones` is a HashMap, whose iteration order changes
+        // from one process to the next.  The snapshot image is these
+        // ranges laid end to end, so a VM restored in a new process
+        // must rebuild the table in the order the image was written
+        // in, or an incremental snapshot onto that image would write
+        // each zone's pages at another zone's offset.
+        let mut ranges: Vec<MemoryRange> = Vec::new();
 
         for memory_zone in self.memory_zones.values() {
             if let Some(virtio_mem_zone) = memory_zone.virtio_mem_zone() {
-                table.extend(virtio_mem_zone.plugged_ranges());
+                ranges.extend_from_slice(virtio_mem_zone.plugged_ranges().regions());
             }
 
             for region in memory_zone.regions() {
@@ -2171,14 +2215,406 @@ impl MemoryManager {
                     }
                 }
 
-                table.push(MemoryRange {
+                ranges.push(MemoryRange {
                     gpa: region.start_addr().raw_value(),
                     length: region.len(),
                 });
             }
         }
 
+        ranges.sort_unstable_by_key(|range| range.gpa);
+        let mut table = MemoryRangeTable::default();
+        for range in ranges {
+            table.push(range);
+        }
+
         Ok(table)
+    }
+
+    /// Build a self-contained [`VmForkPlan`] that the child of a
+    /// `fork(2)` can use to write guest RAM to disk.
+    ///
+    /// The plan only references host addresses, primitive numbers and
+    /// buffers it owns, so the parent can drop all locks before forking.
+    /// This also validates that every region uses a `MAP_PRIVATE`
+    /// mapping; both anonymous and file-backed `MAP_PRIVATE` are
+    /// accepted (the latter is what `fast_restore` produces, where guest
+    /// RAM is `MAP_PRIVATE`-mmap'd over the previous `memory-ranges`
+    /// file).
+    ///
+    /// `MAP_SHARED` regions, hugepages and the dirty-log incremental
+    /// mode are rejected: under `MAP_SHARED` the child would observe
+    /// the parent's post-fork writes, corrupting the dump.
+    ///
+    /// `snapshot_type` selects which ranges the parent computes before
+    /// `fork(2)`:
+    /// - [`SnapshotType::Full`] / [`SnapshotType::SparseFull`]: every
+    ///   guest RAM region, written into a freshly truncated image.
+    /// - [`SnapshotType::Incremental`]: CoW anonymous pages overlaid onto
+    ///   an existing base image.
+    /// - [`SnapshotType::SoftDirty`]: `anon ∩ soft-dirty` delta overlaid
+    ///   onto an existing base image when armed, or the full `pagemap_anon`
+    ///   set on the first (unarmed) cycle. Re-arming happens in the parent
+    ///   via [`rearm_soft_dirty`] right after `fork(2)` returns.
+    pub fn prepare_fork_plan(
+        &self,
+        dst_dir: PathBuf,
+        snapshot_type: SnapshotType,
+        memory_vol_url: Option<&str>,
+    ) -> result::Result<VmForkPlan, MigratableError> {
+        let memory_image = self.check_fork_snapshot(&dst_dir, snapshot_type, memory_vol_url)?;
+
+        let guest_memory = self.guest_memory.memory();
+        let mut gpa_to_file_offset: Vec<(u64, u64, u64)> =
+            Vec::with_capacity(self.snapshot_memory_ranges.regions().len());
+        let mut total_size: u64 = 0;
+        for range in self.snapshot_memory_ranges.regions() {
+            gpa_to_file_offset.push((range.gpa, range.length, total_size));
+            total_size += range.length;
+        }
+
+        let overlay = matches!(
+            snapshot_type,
+            SnapshotType::Incremental | SnapshotType::SoftDirty
+        );
+        let regions = if !overlay {
+            let mut regions = Vec::with_capacity(self.snapshot_memory_ranges.regions().len());
+            for &(gpa, length, file_offset) in &gpa_to_file_offset {
+                let host_addr = guest_memory
+                    .get_host_address(GuestAddress(gpa))
+                    .map_err(|_| {
+                        MigratableError::MigrateSend(anyhow!(
+                            "VmFork: missing guest region for gpa {:x}",
+                            gpa
+                        ))
+                    })? as u64;
+                regions.push(ForkRegion {
+                    gpa,
+                    host_addr,
+                    length,
+                    file_offset,
+                });
+            }
+            regions
+        } else if self.snapshot_memory_ranges.is_empty() {
+            Vec::new()
+        } else {
+            let filtered_ranges = match snapshot_type {
+                SnapshotType::SoftDirty if self.soft_dirty_armed.load(Ordering::Acquire) => {
+                    let (ranges, stats) = filter_memory_ranges_by_anon_and_soft_dirty(
+                        &guest_memory,
+                        &self.snapshot_memory_ranges,
+                    )
+                    .map_err(|e| {
+                        MigratableError::MigrateSend(anyhow!(
+                            "Failed to filter memory with anon ∩ soft-dirty: {}",
+                            e
+                        ))
+                    })?;
+                    info!(
+                        "VmFork soft-dirty snapshot (anon ∩ soft-dirty): total={} bytes ({} pages), \
+                         dirty={} bytes ({} pages), savings={:.1}%",
+                        stats.total_bytes,
+                        stats.total_pages,
+                        stats.saved_bytes,
+                        stats.dirty_pages,
+                        stats.savings_percentage()
+                    );
+                    ranges
+                }
+                SnapshotType::SoftDirty | SnapshotType::Incremental => {
+                    if snapshot_type == SnapshotType::SoftDirty {
+                        info!(
+                            "VmFork soft-dirty: tracker not yet armed, writing full anon-page \
+                             overlay and arming soft-dirty after fork"
+                        );
+                    }
+                    let (ranges, stats) = filter_memory_ranges_by_pagemap_anon(
+                        &guest_memory,
+                        &self.snapshot_memory_ranges,
+                    )
+                    .map_err(|e| {
+                        MigratableError::MigrateSend(anyhow!(
+                            "Failed to filter memory with pagemap_anon: {}",
+                            e
+                        ))
+                    })?;
+                    info!(
+                        "VmFork pagemap_anon snapshot: total={} bytes ({} pages), \
+                         anon={} bytes ({} pages), savings={:.1}%",
+                        stats.total_bytes,
+                        stats.total_pages,
+                        stats.saved_bytes,
+                        stats.anon_pages,
+                        stats.savings_percentage()
+                    );
+                    ranges
+                }
+                SnapshotType::Full | SnapshotType::SparseFull => unreachable!(),
+            };
+
+            let align = File::open(&memory_image)
+                .map(|f| snapshot_write_align(&f))
+                .unwrap_or(0);
+            let writes =
+                snapshot_file_writes(filtered_ranges.regions(), &gpa_to_file_offset, align)?;
+            let mut regions = Vec::with_capacity(writes.len());
+            for (range, file_offset) in writes {
+                let host_addr = guest_memory
+                    .get_host_address(GuestAddress(range.gpa))
+                    .map_err(|_| {
+                        MigratableError::MigrateSend(anyhow!(
+                            "VmFork: missing guest region for gpa {:x}",
+                            range.gpa
+                        ))
+                    })? as u64;
+                regions.push(ForkRegion {
+                    gpa: range.gpa,
+                    host_addr,
+                    length: range.length,
+                    file_offset,
+                });
+            }
+            regions
+        };
+
+        Ok(VmForkPlan::new(
+            regions,
+            total_size,
+            overlay,
+            memory_image,
+            self.snapshot_cancel.clone(),
+        ))
+    }
+
+    pub fn soft_dirty_armed(&self) -> Arc<AtomicBool> {
+        self.soft_dirty_armed.clone()
+    }
+
+    /// The guest memory half of the fork-snapshot checks: everything
+    /// [`MemoryManager::prepare_fork_plan`] would refuse, decided from
+    /// the current layout alone so it can run before the VM is paused.
+    /// Returns the memory image the dump would write.
+    ///
+    /// Walks every guest RAM region rather than the snapshot range
+    /// table, since the latter is only rebuilt by `snapshot()`, after
+    /// the pause.
+    pub fn check_fork_snapshot(
+        &self,
+        dst_dir: &Path,
+        snapshot_type: SnapshotType,
+        memory_vol_url: Option<&str>,
+    ) -> result::Result<PathBuf, MigratableError> {
+        if self.shared || self.hugepages {
+            return Err(MigratableError::MigrateSend(anyhow!(
+                "VmFork snapshot is unsupported when guest memory is shared or hugepage-backed"
+            )));
+        }
+        if self.dirty_log {
+            // Dirty-log driven snapshots are an incremental path; VmFork
+            // is full-dump only.  Refuse rather than silently mixing.
+            return Err(MigratableError::MigrateSend(anyhow!(
+                "VmFork snapshot is incompatible with dirty_log mode"
+            )));
+        }
+        // virtio-mem hot(un)plug mutates the snapshot memory layout
+        // asynchronously; the parent's state.json and the child's
+        // dump could disagree.  Refuse rather than risk it.
+        for zone in self.memory_zones.values() {
+            if zone.virtio_mem_zone().is_some() {
+                return Err(MigratableError::MigrateSend(anyhow!(
+                    "VmFork snapshot is incompatible with virtio-mem zones"
+                )));
+            }
+        }
+
+        let overlay = matches!(
+            snapshot_type,
+            SnapshotType::Incremental | SnapshotType::SoftDirty
+        );
+        let memory_image = match memory_vol_url {
+            Some(url) => memory_blob_to_path(url)?,
+            None => dst_dir.join(crate::vm_fork::FORK_MEMORY_FILENAME),
+        };
+        if overlay && !memory_image.exists() {
+            return Err(MigratableError::MigrateSend(anyhow!(
+                "A {snapshot_type} snapshot overlays an existing memory image, but none \
+                 was found at {}",
+                memory_image.display()
+            )));
+        }
+
+        if !overlay {
+            self.check_image_not_guest_backing(&memory_image)?;
+        }
+
+        for zone in self.memory_zones.values() {
+            for region in zone.regions() {
+                let gpa = region.start_addr().raw_value();
+                // Left out of the snapshot range table (its contents live
+                // in the user's backing file), so the dump never reads it.
+                if (region.flags() & libc::MAP_SHARED) == libc::MAP_SHARED
+                    && region
+                        .file_offset()
+                        .is_some_and(|fo| Self::is_hardlink(fo.file()))
+                {
+                    continue;
+                }
+                // MAP_SHARED stays rejected: under fork() the child would
+                // observe the parent's post-fork writes through the same
+                // shared mapping, corrupting the dump.
+                if (region.flags() & libc::MAP_SHARED) == libc::MAP_SHARED {
+                    return Err(MigratableError::MigrateSend(anyhow!(
+                        "VmFork: region at gpa {:x} is MAP_SHARED",
+                        gpa
+                    )));
+                }
+            }
+        }
+
+        Ok(memory_image)
+    }
+
+    /// Refuse a full snapshot whose image is the file some guest RAM
+    /// region is mapped from.
+    ///
+    /// A full fork dump opens its image with `O_TRUNC`, and the pages a
+    /// `MAP_PRIVATE` mapping of that file (fast_restore) has not copied
+    /// yet are still the file's page cache: truncating it zeroes them
+    /// for whoever reads them next, and a guest access past the new end
+    /// of file raises `SIGBUS` in the VMM.  An overlay only rewrites
+    /// pages the mapping has already copied, so incremental snapshots
+    /// onto the image guest RAM was restored from are fine and do not
+    /// call this.
+    fn check_image_not_guest_backing(
+        &self,
+        memory_image: &Path,
+    ) -> result::Result<(), MigratableError> {
+        let Some(dst) = stat_dev_ino(memory_image) else {
+            return Ok(());
+        };
+        for zone in self.memory_zones.values() {
+            for region in zone.regions() {
+                if let Some(fo) = region.file_offset() {
+                    if fstat_dev_ino(fo.file()) == Some(dst) {
+                        return Err(MigratableError::MigrateSend(anyhow!(
+                            "Guest RAM region at gpa {:x} is backed by {}, the very image \
+                             this full snapshot would truncate",
+                            region.start_addr().raw_value(),
+                            memory_image.display()
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse an incremental snapshot of memory the anonymous page scan
+    /// cannot account for.
+    ///
+    /// The scan keeps only present, private anonymous pages.  Shared or
+    /// hugepage-backed memory never looks like that, so every guest
+    /// write would be skipped while the snapshot still reports success;
+    /// virtio-mem can change the layout under the scan.  The fork path
+    /// refuses all of these in [`Self::check_fork_snapshot`]; this is
+    /// the same set for the inline path.
+    fn check_incremental_memory(&self) -> result::Result<(), MigratableError> {
+        if self.shared || self.hugepages {
+            return Err(MigratableError::MigrateSend(anyhow!(
+                "An incremental snapshot is unsupported when guest memory is shared or \
+                 hugepage-backed"
+            )));
+        }
+        for zone in self.memory_zones.values() {
+            if zone.virtio_mem_zone().is_some() {
+                return Err(MigratableError::MigrateSend(anyhow!(
+                    "An incremental snapshot is incompatible with virtio-mem zones"
+                )));
+            }
+            for region in zone.regions() {
+                // Hard-linked shared files are left out of the snapshot
+                // range table, so the scan never looks at them.
+                if (region.flags() & libc::MAP_SHARED) == libc::MAP_SHARED
+                    && !region
+                        .file_offset()
+                        .is_some_and(|fo| Self::is_hardlink(fo.file()))
+                {
+                    return Err(MigratableError::MigrateSend(anyhow!(
+                        "An incremental snapshot cannot scan the MAP_SHARED region at gpa {:x}",
+                        region.start_addr().raw_value()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Everything that can refuse an inline snapshot before anything is
+    /// written, so a bad request leaves the snapshot directory alone.
+    ///
+    /// Decided from the configuration and current layout alone, like
+    /// [`Self::check_fork_snapshot`], so `vm.pause2snapshot` can run it
+    /// before pausing.
+    ///
+    /// Unlike the fork child, the inline full path never truncates an
+    /// image named by `memory_vol_url` (it is overwritten in place) and
+    /// creates the default `memory-ranges` with `create_new`, so it
+    /// needs no [`Self::check_image_not_guest_backing`].
+    pub fn check_inline_snapshot(
+        &self,
+        config: &SnapshotConfig,
+    ) -> result::Result<(), MigratableError> {
+        let incremental = matches!(
+            config.snapshot_type,
+            SnapshotType::Incremental | SnapshotType::SoftDirty
+        );
+        if self.dirty_log && incremental {
+            return Err(MigratableError::MigrateSend(anyhow!(
+                "A {} snapshot cannot be combined with dirty_log memory",
+                config.snapshot_type
+            )));
+        }
+        let memory_image = MemorySnapshotFile::from_snapshot_url(
+            &config.destination_url,
+            config.memory_vol_url.as_deref(),
+        )?;
+        if incremental {
+            if !memory_image.path().exists() {
+                // Same wording as the write paths, which callers match on.
+                return Err(MigratableError::MigrateSend(anyhow!(
+                    "Base snapshot file not found at {:?}, a {} snapshot overlays an \
+                     existing memory image",
+                    memory_image.path(),
+                    config.snapshot_type
+                )));
+            }
+            self.check_incremental_memory()
+        } else if !memory_image.is_external() {
+            Self::check_default_image_absent(memory_image.path())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Refuse a full snapshot whose default-location image is already
+    /// there.
+    ///
+    /// The inline full path creates `memory-ranges` with `create_new`, so
+    /// a leftover image fails the snapshot only after the VM has been
+    /// paused and `config.json`/`state.json` written, leaving the
+    /// directory half filled and, for `vm.pause2snapshot`, the VM stuck
+    /// in Paused.  `symlink_metadata` rather than `exists()`, because
+    /// `O_EXCL` also fails on a dangling symlink.  An image named by
+    /// `memory_vol_url` is overwritten in place and is not checked.
+    fn check_default_image_absent(memory_image: &Path) -> result::Result<(), MigratableError> {
+        if std::fs::symlink_metadata(memory_image).is_ok() {
+            return Err(MigratableError::MigrateSend(anyhow!(
+                "A full snapshot creates {}, but it already exists",
+                memory_image.display()
+            )));
+        }
+        Ok(())
     }
 
     pub fn snapshot_data(&self) -> MemoryManagerSnapshotData {
@@ -2337,6 +2773,15 @@ impl MemoryManager {
         Ok(())
     }
 
+    /// Poll the injected cancel token. Cheap enough (one atomic load)
+    /// to call from any snapshot write loop.
+    #[inline]
+    fn check_snapshot_cancel(&self) -> result::Result<(), MigratableError> {
+        self.snapshot_cancel
+            .check()
+            .inspect_err(|_| info!("Snapshot cancelled"))
+    }
+
     pub fn save_range_to_file(
         &self,
         mut memory_file: &File,
@@ -2346,17 +2791,21 @@ impl MemoryManager {
         let guest_memory = self.guest_memory.memory();
         let mut offset: u64 = 0;
 
-        if file_offset != 0 {
-            memory_file
-                .seek(SeekFrom::Start(file_offset))
-                .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-        }
+        // Always seek, including to zero: an incremental snapshot writes
+        // scattered ranges, so the file position left by the previous
+        // range says nothing about where this one belongs.
+        memory_file
+            .seek(SeekFrom::Start(file_offset))
+            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
         // Here we are manually handling the retry in case we can't read
         // the whole region at once because we can't use the implementation
         // from vm-memory::GuestMemory of write_all_to() as it is not
         // following the correct behavior. For more info about this issue
         // see: https://github.com/rust-vmm/vm-memory/issues/174
         loop {
+            // A single range may still be gigabytes wide, so poll the
+            // cancel flag between chunks rather than only between ranges.
+            self.check_snapshot_cancel()?;
             let bytes_written = guest_memory
                 .write_volatile_to(
                     GuestAddress(range.gpa + offset),
@@ -2444,6 +2893,8 @@ impl MemoryManager {
             offset += range.length;
         }
 
+        grow_short_image(&memory_file, offset)?;
+
         // Write only anonymous pages to the snapshot file.
         // With a base, non-anon regions already have the correct content.
         // Without a base, non-anon regions are zeros (sparse holes).
@@ -2451,6 +2902,7 @@ impl MemoryManager {
         for (range, file_off) in
             snapshot_file_writes(filtered_ranges.regions(), &gpa_to_file_offset, align)?
         {
+            self.check_snapshot_cancel()?;
             self.save_range_to_file(&memory_file, &range, file_off)?;
         }
 
@@ -2594,11 +3046,14 @@ impl MemoryManager {
             offset += range.length;
         }
 
+        grow_short_image(&memory_file, offset)?;
+
         // Overlay only the filtered (anon ∩ soft-dirty) pages.
         let align = snapshot_write_align(&memory_file);
         for (range, file_off) in
             snapshot_file_writes(filtered_ranges.regions(), &gpa_to_file_offset, align)?
         {
+            self.check_snapshot_cancel()?;
             self.save_range_to_file(&memory_file, &range, file_off)?;
         }
         info!(
@@ -2642,6 +3097,55 @@ impl MemoryManager {
             length
         )))
     }
+}
+
+/// Arm or re-arm soft-dirty tracking in the parent right after `fork(2)`
+/// returns (while vCPUs are still paused).
+///
+/// Mirrors the probe/clear behaviour of `MemoryManager::send_soft_dirty_memory`:
+/// on the first cycle probes kernel support and arms tracking; on subsequent
+/// cycles clears PTE bit 55 and disarms if `clear_soft_dirty()` fails.
+pub fn rearm_soft_dirty(armed: &AtomicBool) {
+    if !armed.load(Ordering::Acquire) {
+        if probe_soft_dirty_support() {
+            armed.store(true, Ordering::Release);
+            info!("Soft-dirty: tracker armed for next snapshot cycle");
+        } else {
+            debug!(
+                "Soft-dirty: kernel does not support CONFIG_MEM_SOFT_DIRTY, \
+                 subsequent snapshots will keep using the anon-page path"
+            );
+        }
+    } else if let Err(e) = clear_soft_dirty() {
+        warn!(
+            "Soft-dirty: clear_soft_dirty() failed after fork ({}), \
+             disarming; the next snapshot will fall back to the full \
+             anon-page path and try to re-arm",
+            e
+        );
+        armed.store(false, Ordering::Release);
+    }
+}
+
+/// Grow an incremental snapshot image to the current memory layout.
+///
+/// Memory hot-plugged since the base snapshot lies past the end of the
+/// base image. Its pages have no PTE in the restored mapping, so the scan
+/// skips them as "already in the base", which leaves the image short of
+/// the current layout and restore would fail on it. Grow a regular file to
+/// the full layout first: the extended tail reads as zeroes, which is what
+/// never-touched hot-plugged memory holds. Never shrink, and leave block
+/// devices alone (their size is fixed and provisioned by the caller).
+fn grow_short_image(memory_file: &File, layout_size: u64) -> result::Result<(), MigratableError> {
+    let metadata = memory_file
+        .metadata()
+        .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+    if !metadata.file_type().is_block_device() && metadata.len() < layout_size {
+        memory_file
+            .set_len(layout_size)
+            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+    }
+    Ok(())
 }
 
 const FUSE_SNAPSHOT_WRITE_ALIGN: u64 = 1 << 20;
@@ -3227,6 +3731,7 @@ impl Transportable for MemoryManager {
 
             let mut offset = 0_u64;
             for range in self.snapshot_memory_ranges.regions() {
+                self.check_snapshot_cancel()?;
                 let vmm_dirty_bitmap = match self
                     .guest_memory
                     .memory()
@@ -3277,6 +3782,7 @@ impl Transportable for MemoryManager {
 
                 if !sub_table.regions().is_empty() {
                     for r in sub_table.regions() {
+                        self.check_snapshot_cancel()?;
                         self.save_range_to_file(&memory_file, r, r.gpa - range.gpa + offset)?;
                     }
                 }
@@ -3303,11 +3809,13 @@ impl Transportable for MemoryManager {
                 info!("Saving full guest memory to snapshot image file.");
                 let mut file_offset = 0u64;
                 for range in self.snapshot_memory_ranges.regions() {
+                    self.check_snapshot_cancel()?;
                     self.save_range_to_file(&memory_file, range, file_offset)?;
                     file_offset += range.length;
                 }
             }
         }
+
         Ok(())
     }
 }
@@ -4470,5 +4978,88 @@ mod sparse_full_tests {
         let _ = std::fs::remove_file(&out_path);
         let _ = std::fs::remove_file(&backing_path);
         assert_eq!(sparse_bytes, expected);
+    }
+}
+
+/// `(st_dev, st_ino)` of an open `File`, or `None` if `fstat` fails.
+///
+/// Used by [`MemoryManager::prepare_fork_plan`] to detect the case
+/// where a guest RAM region is `MAP_PRIVATE`-mmap'd over the very
+/// `memory-ranges` file the snapshot is about to (re)write.
+fn fstat_dev_ino(f: &File) -> Option<(u64, u64)> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: f is a valid open File, st is a valid stat buffer.
+    let ret = unsafe { libc::fstat(f.as_raw_fd(), st.as_mut_ptr()) };
+    if ret != 0 {
+        return None;
+    }
+    // SAFETY: fstat succeeded, so st is fully initialised.
+    let st = unsafe { st.assume_init() };
+    Some((st.st_dev, st.st_ino))
+}
+
+/// `(st_dev, st_ino)` of a path, or `None` if it does not exist or
+/// `stat` fails. A missing destination is fine — it just means
+/// there's no inode to collide with yet.
+fn stat_dev_ino(path: &Path) -> Option<(u64, u64)> {
+    let c = std::ffi::CString::new(path.as_os_str().to_string_lossy().as_bytes()).ok()?;
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: c is a valid C string, st is a valid stat buffer.
+    let ret = unsafe { libc::stat(c.as_ptr(), st.as_mut_ptr()) };
+    if ret != 0 {
+        return None;
+    }
+    // SAFETY: stat succeeded.
+    let st = unsafe { st.assume_init() };
+    Some((st.st_dev, st.st_ino))
+}
+
+#[cfg(test)]
+mod fork_plan_helpers_tests {
+    use super::{fstat_dev_ino, stat_dev_ino};
+    use std::io::Write;
+
+    /// `fstat_dev_ino` on an open file and `stat_dev_ino` on its
+    /// path must return the same identity. This is the invariant
+    /// `prepare_fork_plan` relies on to detect "destination file
+    /// is the backing file of a guest region".
+    #[test]
+    fn fstat_and_stat_agree_on_same_file() {
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "vmfork-helper-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut f = std::fs::File::create(&p).unwrap();
+        f.write_all(b"hello").unwrap();
+        f.sync_all().unwrap();
+
+        let via_fd = fstat_dev_ino(&f).expect("fstat");
+        let via_path = stat_dev_ino(&p).expect("stat");
+        assert_eq!(via_fd, via_path);
+
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// A non-existent path must return `None` rather than panicking
+    /// or giving back a bogus inode. This is what makes it safe to
+    /// call `stat_dev_ino` on the destination `memory-ranges` before
+    /// it has been written.
+    #[test]
+    fn stat_missing_path_returns_none() {
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "vmfork-missing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert!(stat_dev_ino(&p).is_none());
     }
 }

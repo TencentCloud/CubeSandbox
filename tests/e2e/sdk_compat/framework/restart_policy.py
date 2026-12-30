@@ -133,7 +133,7 @@ finally:
         except OSError:
             pass
 """
-# Stop envd without killing the container init, so the default liveness probe
+# Stop envd without killing the container init, so a configured liveness probe
 # fails while the main process is still the one that was started.
 STOP_PROBE_COMMAND = (
     "sh -c 'for f in /proc/[0-9]*/cmdline; do "
@@ -266,7 +266,7 @@ def exit_main_error(adapter: Any, *, timeout: int) -> None:
 
 
 def stop_liveness_endpoint(adapter: Any, *, timeout: int) -> None:
-    """Stop envd so the default probe fails. The container init keeps running."""
+    """Stop envd so a configured probe fails. The container init keeps running."""
     try:
         result = adapter.run_command(STOP_PROBE_COMMAND, timeout=timeout)
     except Exception:

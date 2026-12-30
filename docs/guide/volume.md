@@ -241,6 +241,33 @@ Configuration rules:
 
 Restart CubeMaster and every updated Cubelet node for the new registration to take effect.
 
+#### Kubernetes Helm Registration
+
+On Kubernetes (Helm), register third-party drivers through `volumePlugins.extra` in your Helm values instead of editing `conf.yaml` and `config.toml` manually. Extra drivers are appended after the packaged ones (`s3` remains the default), and each role selects its transport independently via `socketPath` (gRPC) or `binaryPath` (executable):
+
+```yaml
+volumePlugins:
+  extra:
+    # Mixed mode: RPC controller Service + node binary (same pattern as built-in juicefs)
+    - name: myfs
+      master:
+        socketPath: myfs-controller.myfs.svc:9200
+      node:
+        binaryPath: /data/cube-shared/plugins/myfs-node
+
+    # Dual RPC: controller TCP Service + node Unix socket
+    - name: cos-custom
+      master:
+        socketPath: cos-custom-controller.storage.svc:9200
+      node:
+        socketPath: /data/cube-shared/run/cos-custom/node.sock
+```
+
+- `name` must be unique and match `[A-Za-z0-9_-]+`; `s3`, `cos`, and `juicefs` are reserved.
+- In split releases, `master` is required only when `controlPlane.master` is enabled, and `node` is required only when `cubeNode` is enabled.
+- Updating `volumePlugins.extra` rolls CubeMaster and compute-node Pods automatically; setting `extra: []` removes all extra registrations on the next rollout (detach and delete existing volumes before removing their driver).
+- Deploy plugin workloads and credentials separately: master RPC plugins should point to a reachable TCP Service (a master binary requires a custom `images.master`); place node sockets and binaries on a host path visible to Cubelet (for example under `/data/cube-shared`), and ensure `Attach` returns a `host_path` inside `volume_plugin_base_dir` (default `/data/cube-shared/volume`).
+
 ### 3.4 Volume Performance Tuning
 
 Edit Cubelet's `config.toml` on each compute node and restart Cubelet. The defaults are:

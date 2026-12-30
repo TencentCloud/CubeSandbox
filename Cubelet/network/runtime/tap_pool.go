@@ -145,8 +145,9 @@ func (e *TapPoolEntry) MarkReady() error {
 	return nil
 }
 
-// TapPool is a small state-machine store. The entries slice preserves stable
-// listing/allocation order, while byName and byOwner enforce uniqueness.
+// TapPool is a small state-machine store. The entries slice sets allocation
+// order, and a failed attach moves its entry to the end. byName and byOwner
+// enforce uniqueness.
 type TapPool struct {
 	mu      sync.Mutex
 	entries []*TapPoolEntry
@@ -219,6 +220,10 @@ func (p *TapPool) AddReserved(entry *TapPoolEntry, owner string) error {
 // until CommitActive, which lets create rollback release the reservation without
 // treating the TAP as an active sandbox resource.
 func (p *TapPool) Acquire(owner string) (*TapPoolEntry, error) {
+	return p.acquireSkipping(owner, nil)
+}
+
+func (p *TapPool) acquireSkipping(owner string, skipped []*TapPoolEntry) (*TapPoolEntry, error) {
 	if owner == "" {
 		return nil, fmt.Errorf("owner is empty")
 	}
@@ -231,21 +236,25 @@ func (p *TapPool) Acquire(owner string) (*TapPoolEntry, error) {
 		return nil, fmt.Errorf("owner %s already has tap %s in state %s", owner, existing.TapName, existing.State)
 	}
 	idx := slices.IndexFunc(p.entries, func(entry *TapPoolEntry) bool {
-		return entry.IsAssignable()
+		return entry.IsAssignable() && !slices.Contains(skipped, entry)
 	})
 	if idx < 0 {
 		return nil, fmt.Errorf("no ready tap entry")
 	}
 	entry := p.entries[idx]
 	entry.OwnerSandboxID = owner
-	entry.RetryCount = 0
-	entry.LastError = ""
 	p.byOwner[owner] = entry
 	return entry, nil
 }
 
 // ReleaseReservation cancels a pre-success Acquire reservation.
 func (p *TapPool) ReleaseReservation(entry *TapPoolEntry, owner string) error {
+	return p.releaseReservation(entry, owner, nil)
+}
+
+// releaseReservation records an attach failure and rotates the entry while it
+// still holds the reservation lock, before another request can select it.
+func (p *TapPool) releaseReservation(entry *TapPoolEntry, owner string, attachErr error) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if entry == nil {
@@ -262,6 +271,13 @@ func (p *TapPool) ReleaseReservation(entry *TapPoolEntry, owner string) error {
 	}
 	entry.OwnerSandboxID = ""
 	delete(p.byOwner, owner)
+	if attachErr != nil {
+		entry.recordFailure(attachErr)
+		if i := slices.Index(p.entries, entry); i >= 0 {
+			copy(p.entries[i:], p.entries[i+1:])
+			p.entries[len(p.entries)-1] = entry
+		}
+	}
 	return nil
 }
 
@@ -361,6 +377,11 @@ func (p *TapPool) RecordFailure(tapName string, err error) {
 	if entry == nil {
 		return
 	}
+	entry.recordFailure(err)
+}
+
+// recordFailure requires the caller to hold the pool lock.
+func (entry *TapPoolEntry) recordFailure(err error) {
 	entry.RetryCount++
 	if err != nil {
 		entry.LastError = err.Error()

@@ -209,3 +209,19 @@ Runs `regression`, `special`, `perf`, and `soak` sequentially:
 ```bash
 ./target/release/cubestor-verify all --size-mib 64 --runtime 2 --duration 15s
 ```
+
+## JuiceFS / Daemon SIGKILL Chaos Scripts (`tests/scripts/`)
+
+Standalone root-only chaos harnesses (require `/dev/fuse`, `juicefs`, and kernel `ublk` or `nvme-tcp`) that repeatedly `SIGKILL` JuiceFS (`worker`, `supervisor`, or both) and `cubestord` (including combo kills where `cubestord` restarts while JuiceFS is still down) while verifying zero `EIO`/`SIGBUS`, local-volume isolation during shared-mount outages, and 100% byte-exact data integrity:
+
+- `tests/scripts/juicefs_direct_chaos.py`: `O_DIRECT` concurrent read/write chaos + full-volume `O_DIRECT` verification.
+- `tests/scripts/juicefs_buffered_chaos.py`: mounted `ext4 -o errors=remount-ro` buffered I/O + file `mmap`/`msync` chaos + SHA256 + `e2fsck -fn` verification.
+- `tests/scripts/juicefs_mmap_chaos.py`: multi-process raw frontend block device `mmap` (`MAP_SHARED` cold read major faults, `MAP_PRIVATE` COW, `MAP_SHARED` multi-page RW + `msync`, unaligned partial/cross-page RMW) + full `O_DIRECT` verification.
+
+All three scripts auto-resolve `cubestord`/`cubestorcli` from `Cubestor/target/{release,debug}` and `juicefs` from `PATH` (overridable via `--cubestord-bin`, `--cubestorcli-bin`, `--juicefs-bin`, or `CUBESTORD_BIN` / `CUBESTORCLI_BIN` / `JUICEFS_BIN`).
+
+```bash
+python3 tests/scripts/juicefs_direct_chaos.py --frontend ublk --shared-cache all --drop-caches
+python3 tests/scripts/juicefs_buffered_chaos.py --frontend nvme --shared-cache all
+python3 tests/scripts/juicefs_mmap_chaos.py --frontend ublk --shared-cache off --rounds 8
+```

@@ -75,11 +75,7 @@ fn install_signal_handlers() -> Result<OwnedFd, String> {
     Ok(read_fd)
 }
 
-fn wait_for_signal(sig_read: &OwnedFd, backend: &dyn cubestor::core::Backend) {
-    let timeout = backend
-        .maintenance_interval_ms()
-        .and_then(|ms| i32::try_from(ms).ok())
-        .unwrap_or(-1);
+fn wait_for_signal(sig_read: &OwnedFd) {
     let mut pfd = libc::pollfd {
         fd: sig_read.as_raw_fd(),
         events: libc::POLLIN,
@@ -88,11 +84,7 @@ fn wait_for_signal(sig_read: &OwnedFd, backend: &dyn cubestor::core::Backend) {
     loop {
         pfd.revents = 0;
         // SAFETY: `&mut pfd` points to 1 valid `pollfd` struct.
-        let rc = unsafe { libc::poll(&mut pfd, 1, timeout) };
-        if rc == 0 {
-            backend.maintain();
-            continue;
-        }
+        let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
@@ -108,11 +100,15 @@ fn wait_for_signal(sig_read: &OwnedFd, backend: &dyn cubestor::core::Backend) {
 
 /// Read every pending signal byte. `true` means the process should stop.
 fn drain_signals(sig_read: &OwnedFd) -> bool {
+    drain_signals_raw(sig_read.as_raw_fd())
+}
+
+fn drain_signals_raw(sig_fd: RawFd) -> bool {
     let mut stop = false;
     let mut buf = [0u8; 32];
     loop {
-        // SAFETY: `sig_read` is open and `buf` is a valid mutable 32-byte buffer.
-        let n = unsafe { libc::read(sig_read.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        // SAFETY: `sig_fd` is open and `buf` is a valid mutable 32-byte buffer.
+        let n = unsafe { libc::read(sig_fd, buf.as_mut_ptr().cast(), buf.len()) };
         if n < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == ErrorKind::Interrupted {
@@ -134,6 +130,91 @@ fn drain_signals(sig_read: &OwnedFd) -> bool {
     stop
 }
 
+/// Watches the signal pipe during frontend startup (e.g. `ublk` device
+/// recovery calling `backend.open()`) so `SIGTERM`/`SIGINT` immediately
+/// triggers `backend.begin_shutdown()` instead of hanging until startup ends.
+struct StartupSignalGuard {
+    wake_write: Option<OwnedFd>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StartupSignalGuard {
+    fn start(sig_read: &OwnedFd, backend: std::sync::Arc<dyn cubestor::core::Backend>) -> Self {
+        let mut fds = [-1 as RawFd; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe2`.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } < 0 {
+            return Self {
+                wake_write: None,
+                thread: None,
+            };
+        }
+        // SAFETY: `pipe2` succeeded; both fds are exclusively owned here.
+        let wake_read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let wake_write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let sig_fd = sig_read.as_raw_fd();
+        let handle = std::thread::Builder::new()
+            .name("startup-sig".into())
+            .spawn(move || {
+                let mut pfds = [
+                    libc::pollfd {
+                        fd: sig_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: wake_read.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                loop {
+                    pfds[0].revents = 0;
+                    pfds[1].revents = 0;
+                    // SAFETY: `pfds` points to 2 valid `pollfd` entries.
+                    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                    if rc < 0 {
+                        if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                            continue;
+                        }
+                        break;
+                    }
+                    if pfds[1].revents != 0 {
+                        break;
+                    }
+                    if (pfds[0].revents & libc::POLLIN) != 0 && drain_signals_raw(sig_fd) {
+                        backend.begin_shutdown();
+                        // Re-queue a stop byte so the main signal loop exits
+                        // immediately if startup happens to finish concurrently.
+                        let wfd = SIGNAL_PIPE_WRITE.load(Ordering::Acquire);
+                        if wfd >= 0 {
+                            let b = libc::SIGTERM as u8;
+                            // SAFETY: `wfd` is the open non-blocking signal pipe write end.
+                            unsafe {
+                                libc::write(wfd, &b as *const u8 as *const libc::c_void, 1);
+                            }
+                        }
+                        break;
+                    }
+                }
+            })
+            .ok();
+        Self {
+            wake_write: Some(wake_write),
+            thread: handle,
+        }
+    }
+}
+
+impl Drop for StartupSignalGuard {
+    fn drop(&mut self) {
+        // Closing the write end delivers POLLHUP to `wake_read`.
+        drop(self.wake_write.take());
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 fn print_usage() {
     eprintln!(
         "Usage:\n\
@@ -146,17 +227,18 @@ fn print_usage() {
          \x20        --log-level error|warn|info|debug --log-file FILE --stats-file FILE\n\
          \x20        --control PATH|ADDR:PORT --verify-policy off|warn|error|abort|fence\n\
          Frontend nvme: --listen ADDR:PORT (default 127.0.0.1:4420) [--io-queues N] [--max-io-size SIZE]\n\
-         Frontend nbd: --listen ADDR:PORT (default 127.0.0.1:10809) [--max-io-size SIZE]\n\
+         Frontend nbd: --listen ADDR:PORT (default 127.0.0.1:10809) [--io-queues N] [--max-io-size SIZE]\n\
          Frontend ublk: --listen ADDR:PORT (default 127.0.0.1:10810) [--io-queues N] [--queue-depth N] [--max-io-size SIZE]\n\
+         \x20        (--io-queues: default 4, 1..=128; sets ublk default nr_hw_queues and cubestorcli attach default via shared config, capped at runtime to min(online CPUs, threads))\n\
          Backend overlay: --local-dir DIR [--follow[=BOOL]] and one of:\n\
          \x20        --shared-dir DIR | --shared-plugin-so FILE [--shared-plugin-so-config CONFIG] | --shared-plugin-grpc ENDPOINT\n\
-         \x20        [--shared-fallback-low MB] [--shared-fallback-high MB]\n\
          \x20        [--shared-cache off|all]  (default all)\n\
          \x20        [--shared-cache-max-io SIZE]  (default 0 = unlimited)\n\
          \x20        [--shared-meta-cache SIZE]    (default 256M, 0 = disabled)\n\
          \x20        [--local-prealloc-window SIZE] (default 8M, 0 = disabled)\n\
          \x20        [--local-block-remap[=BOOL]]   (default true)\n\
-         \x20        [--reclaim 0|1|2] [--reclaim-low MB] [--reclaim-high MB] [--reclaim-interval SEC]\n\
+         \x20        [--reclaim 0|1|2] [--reclaim-low MB] [--reclaim-high MB] [--reclaim-interval SEC] [--reclaim-orphan-grace SEC]\n\
+         \x20        [--shared-io-timeout SEC]    (default 0 = wait until shared recovers)\n\
          Backend local: --dir DIR [--follow[=BOOL]] [--local-prealloc-window SIZE]\n\
          Local cache (overlay and local):\n\
          \x20        [--local-cache-policy writeback|writebehind|writearound] (default writeback)\n\
@@ -479,10 +561,10 @@ fn run() -> Result<i32, String> {
     } else {
         None
     };
-    let sig_read = match install_signal_handlers() {
-        Ok(fd) => fd,
-        Err(err) => return fail_startup(&mut notify, err),
-    };
+    // SAFETY: Ignoring SIGPIPE is async-signal-safe and standard for network daemons.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
     let AppConfig {
         common,
         frontend,
@@ -516,9 +598,16 @@ fn run() -> Result<i32, String> {
         Ok(backend) => backend,
         Err(err) => return fail_startup(&mut notify, err.message),
     };
-    let server = match config::start_frontend(&frontend, &common, std::sync::Arc::clone(&backend)) {
-        Ok(server) => server,
-        Err(err) => return fail_startup(&mut notify, err.message),
+    let sig_read = match install_signal_handlers() {
+        Ok(fd) => fd,
+        Err(err) => return fail_startup(&mut notify, err),
+    };
+    let server = {
+        let _startup_sig = StartupSignalGuard::start(&sig_read, std::sync::Arc::clone(&backend));
+        match config::start_frontend(&frontend, &common, std::sync::Arc::clone(&backend)) {
+            Ok(server) => server,
+            Err(err) => return fail_startup(&mut notify, err.message),
+        }
     };
     let control_addr = match common.control_socket.clone().or_else(|| {
         server
@@ -619,13 +708,14 @@ fn run() -> Result<i32, String> {
     }
 
     let exit_code = if let Some(ref cmd) = runtime.run_cmd {
-        run_command(cmd, &server.run_env(), &sig_read, backend.as_ref())?
+        run_command(cmd, &server.run_env(), &sig_read)?
     } else {
-        wait_for_signal(&sig_read, backend.as_ref());
+        wait_for_signal(&sig_read);
         0
     };
 
     observe::info(format_args!("cubestord stopping"));
+    backend.begin_shutdown();
     observe::log_snapshot();
     drop(metrics_server);
     drop(control);
@@ -641,7 +731,6 @@ fn run_command(
     cmd: &str,
     env_vars: &[(&'static str, String)],
     sig_read: &OwnedFd,
-    backend: &dyn cubestor::core::Backend,
 ) -> Result<i32, String> {
     let mut command = Command::new("/bin/sh");
     command.arg("-c").arg(cmd);
@@ -665,10 +754,8 @@ fn run_command(
         .spawn()
         .map_err(|e| format!("failed to run '{cmd}': {e}"))?;
     let pidfd = open_pidfd(child.id());
-    let maintain_ms = backend
-        .maintenance_interval_ms()
-        .and_then(|ms| i32::try_from(ms).ok())
-        .unwrap_or(-1);
+    // Without pidfd support, periodically check whether the child has exited.
+    let (nfds, timeout) = if pidfd.is_some() { (2, -1) } else { (1, 200) };
     loop {
         let mut pfds = [
             libc::pollfd {
@@ -682,20 +769,11 @@ fn run_command(
                 revents: 0,
             },
         ];
-        let nfds = if pidfd.is_some() { 2 } else { 1 };
-        let timeout = if pidfd.is_some() {
-            maintain_ms
-        } else {
-            capped_timeout(maintain_ms, 200)
-        };
         // SAFETY: `pfds` contains `nfds` (1 or 2) valid `pollfd` entries.
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout) };
         if rc == 0 {
-            backend.maintain();
-            if pidfd.is_none() {
-                if let Some(code) = reap_if_exited(&mut child)? {
-                    return Ok(code);
-                }
+            if let Some(code) = reap_if_exited(&mut child)? {
+                return Ok(code);
             }
             continue;
         }
@@ -734,14 +812,6 @@ fn open_pidfd(pid: u32) -> Option<OwnedFd> {
     } else {
         // SAFETY: `fd >= 0` is a freshly opened pidfd owned exclusively here.
         Some(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
-    }
-}
-
-fn capped_timeout(maintain_ms: i32, cap_ms: i32) -> i32 {
-    if maintain_ms < 0 {
-        cap_ms
-    } else {
-        maintain_ms.min(cap_ms)
     }
 }
 

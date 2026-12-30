@@ -202,6 +202,24 @@ func TestPreComHandleConfDistributionWorkersDefault(t *testing.T) {
 	assert.Equal(t, 16, cfg.Common.DistributionWorkers)
 }
 
+func TestPreComHandleConfTemplateCacheTTLDefault(t *testing.T) {
+	cfg := &Config{Common: &CommonConf{}}
+	require.NoError(t, preComHandleConf(cfg))
+	assert.Equal(t, time.Minute, cfg.Common.TemplateCacheTTL)
+
+	cfg = &Config{Common: &CommonConf{TemplateCacheTTL: 2 * time.Minute}}
+	require.NoError(t, preComHandleConf(cfg))
+	assert.Equal(t, 2*time.Minute, cfg.Common.TemplateCacheTTL)
+
+	cfg = &Config{Common: &CommonConf{TemplateCacheTTL: -time.Minute}}
+	require.NoError(t, preComHandleConf(cfg))
+	assert.Equal(t, time.Minute, cfg.Common.TemplateCacheTTL, "negative TTL falls back to default")
+
+	cfg = &Config{Common: &CommonConf{TemplateCacheTTL: 100 * time.Millisecond}}
+	require.NoError(t, preComHandleConf(cfg))
+	assert.Equal(t, time.Second, cfg.Common.TemplateCacheTTL, "sub-second TTL is clamped to 1s")
+}
+
 func TestPreComHandleConfMaxProcs(t *testing.T) {
 	cfg := &Config{Common: &CommonConf{}}
 	require.NoError(t, preComHandleConf(cfg))
@@ -512,5 +530,26 @@ scheduler:
 		assert.Equal(t, "burst", profile.Name)
 		assert.Equal(t, 100*time.Millisecond, profile.Scores[0].Timeout)
 		assert.Equal(t, "spread", profile.Selection.Method)
+	}
+}
+
+func TestPreHandleCubeletConfDefaultRestartPolicy(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"", "OnFailure"},
+		{"OnFailure", "OnFailure"},
+		{"never", "Never"},
+		{"RESTART_POLICY_ALWAYS", "Always"},
+	} {
+		cfg := &Config{CubeletConf: &CubeletConf{DefaultRestartPolicy: tc.in}}
+		if err := preHandleCubeletConf(cfg); err != nil {
+			t.Fatalf("valid %q rejected: %v", tc.in, err)
+		}
+		if cfg.CubeletConf.DefaultRestartPolicy != tc.want {
+			t.Fatalf("default_restart_policy %q normalized to %q, want %q", tc.in, cfg.CubeletConf.DefaultRestartPolicy, tc.want)
+		}
+	}
+	cfg := &Config{CubeletConf: &CubeletConf{DefaultRestartPolicy: "Sometimes"}}
+	if err := preHandleCubeletConf(cfg); err == nil {
+		t.Fatal("expected invalid default_restart_policy to be rejected")
 	}
 }

@@ -157,7 +157,7 @@ func (c *Client) List(ctx context.Context) ([]SandboxInfo, error) {
 // follows that cursor until it is absent, so the result is every matching
 // sandbox rather than only the first page.
 func (c *Client) ListV2(ctx context.Context) ([]SandboxInfo, error) {
-	var collected []SandboxInfo
+	collected := make([]SandboxInfo, 0)
 	// `nextToken` is the query parameter the endpoint declares; the first
 	// request carries none, which is what fetches page one.
 	nextToken := ""
@@ -193,10 +193,16 @@ func (c *Client) ListV2(ctx context.Context) ([]SandboxInfo, error) {
 		collected = append(collected, page...)
 
 		// Absent (or blank) header means the last page has been returned.
-		nextToken = resp.Header.Get("x-next-token")
-		if nextToken == "" {
+		next := resp.Header.Get("x-next-token")
+		if next == "" {
 			return collected, nil
 		}
+		// The cursor this page was fetched with coming back again would
+		// refetch the same page forever.
+		if next == nextToken {
+			return nil, &APIError{Message: "server repeated a listing next token", Kind: apiErrorKindAPI}
+		}
+		nextToken = next
 	}
 }
 

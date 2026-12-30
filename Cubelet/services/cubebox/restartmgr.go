@@ -862,6 +862,10 @@ func (m *restartMgr) setState(sandboxID, state string, next int64) {
 const envdProbePort int64 = 49983
 
 func probeSpecs(req *cubebox.RunCubeSandboxRequest) []*cubebox.LivenessProbe {
+	return probeSpecsWithDefault(req, config.DefaultLivenessProbeEnabled())
+}
+
+func probeSpecsWithDefault(req *cubebox.RunCubeSandboxRequest, enableDefault bool) []*cubebox.LivenessProbe {
 	var specs []*cubebox.LivenessProbe
 	if req == nil {
 		return specs
@@ -871,7 +875,7 @@ func probeSpecs(req *cubebox.RunCubeSandboxRequest) []*cubebox.LivenessProbe {
 			specs = append(specs, c.GetLivenessProbe())
 		}
 	}
-	if len(specs) > 0 || !config.DefaultLivenessProbeEnabled() || !requestHasEnvd(req) {
+	if len(specs) > 0 || !enableDefault || !requestHasEnvd(req) {
 		return specs
 	}
 	path := "/health"

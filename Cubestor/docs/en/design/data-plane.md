@@ -42,7 +42,9 @@ write / write-zeroes
   page lock → volume metadata write lock → parent lock when needed
 
 read / extent query
-  volume metadata read lock → parent read lock
+  volume metadata read lock → parent read lock when needed
+  aligned shared read:
+    pin shared handle → release metadata read lock → rate limit and read → reacquire lock
 
 flush
   record the round and release the gate
@@ -50,7 +52,7 @@ flush
     → write and sync without holding that lock
 ```
 
-One write cycle takes one page lock. Aligned data is written outside the metadata lock; the map update enters the lock afterward. Reads do not take page locks. The page lock always surrounds the metadata lock; the flush gate does not wait while holding it.
+Aligned local writes hold page stripes across data I/O and reacquire the volume metadata lock to update the map. Reads on writable images also take page stripes in read mode when `writearound` or active CRC verification is enabled, releasing them during unlocked shared reads and reacquiring in `page_locks -> inner` order. Page stripes always precede the metadata lock; the flush gate does not wait while holding it.
 
 ## Read path
 
@@ -65,7 +67,10 @@ take volume metadata read lock; load the chunk map page as needed
   │     └── otherwise → read local file
   │           (CRC check under DATA_VERIFY / verify-policy)
   └── hole (does not follow parent)
-        ├── shared has a block → read shared
+        ├── shared has a block
+        │     ├── aligned → read outside the volume lock
+        │     │     └── reacquire lock; discard the next run's cached mapping
+        │     ├── partial page → read under lock
         │     └── optional: drop read lock, page-lock cache fill, mark FROM_SHARED
         └── none → zeroes
 ```
@@ -74,8 +79,9 @@ Details:
 
 1. One coalesced read does not cross a chunk boundary.
 2. Holes (`ABSENT`) do **not** follow the parent; they go straight to the shared baseline or return zeroes.
-3. Copying shared data into local does not hold the volume write lock, so one shared read does not stall other readers on the volume. If another thread already filled the map, the cache fill is abandoned; the read itself still succeeds.
-4. Extent queries use the same classification for NBD block status.
+3. Aligned shared reads keep the shared handle alive and release the volume read lock during rate limiting and I/O. Map lookups, CRC checks and partial-page reads remain locked. The reader resolves the next run again because concurrent writes may have changed the local map.
+4. Copy-up remains synchronous. It takes page stripes and briefly locks the volume to claim blocks and publish mappings, skipping pages already mapped by another writer. If low space pauses cache fills during a read, batches that have not claimed blocks are skipped.
+5. Extent queries use the same classification for NBD block status.
 
 Follow enable and detach rules are in [overlay-backend.md](overlay-backend.md).
 
@@ -86,31 +92,29 @@ Split the byte range into virtual blocks. Full-block and partial writes differ:
 ```text
 take the page lock for that virtual page
   ├── aligned full block
-  │     ├── reusable physical block → pwrite data outside the metadata lock
-  │     └── else allocate in-chunk, then pwrite
-  │     → under metadata write lock: update map, set delta bit
-  │       (clear FROM_SHARED if set; update CRC when DATA_VERIFY)
+  │     ├── already mapped → set delta, clear FROM_SHARED → pwrite → update CRC if enabled
+  │     └── new mapping → claim block → pwrite → optional CRC → delta → map
   └── partial
-        → under metadata write lock, assemble the old page via the read path
-        → write the full block and update map / delta as above
+        → under metadata read lock, assemble the old page via the read path
+        → patch the bytes and write the full block as above
 ```
 
 Notes:
 
-1. The in-memory map entry is published only after `pwrite` succeeds. On write failure, uncommitted map changes and the delta bit roll back.
-2. Overwriting a `FROM_SHARED` block clears that bit and keeps the block number; the page now differs from the baseline and must be published later.
+1. Data I/O runs outside the metadata lock. A new mapping becomes visible only after data, optional CRC and delta updates succeed. After a short map write, the backend checks which entries became visible, attempts to restore torn entries and unpublished CRCs, and releases only fresh blocks known to be unmapped.
+2. In-place overwrites keep the block number. They set delta and clear `FROM_SHARED` before changing bytes so `sync` cannot skip modified data. A failed request may leave extra dirty bits or a completed prefix; for verified volumes, completed overwrites update their CRCs and any block that may have been partially modified is re-read to reconcile its CRC. If an in-place metadata or CRC repair fails, the open image is metadata-fenced and rejects further reads, writes, extent queries, and cache fills. This ordering does not provide power-loss atomicity.
 3. FUA runs a flush after that page completes.
 4. `write_zeroes` also takes the page lock and makes an explicit-zero entry. Aligned multi-block ranges coalesce contiguous physical blocks into a single `FALLOC_FL_PUNCH_HOLE` call when `!NO_HOLE`; isolated single-block discards zero-fill in place only when the offset is already a private written local extent (avoiding splitting contiguous extents with 4 KiB holes), while sparse holes and reflink-shared extents still punch to stay sparse and avoid CoW splits. `NO_HOLE` keeps allocation and zero-fills in place. `FAST_ZERO` requires block-aligned offset and length, or returns unsupported.
 5. A published local layer rejects device writes; clone a new layer to keep changing data.
-6. Under low-space fallback, new data goes to the shared baseline and the local map returns to a hole (see [reclaim-and-fallback.md](reclaim-and-fallback.md)).
+6. Device writes stay local even under disk pressure. They may fail with `ENOSPC` or `EDQUOT` if [reclaim](reclaim.md) cannot free enough space.
 
-### Local extent preallocation and metadata materialization
+### Local data preallocation and metadata I/O
 
-To keep XFS extent counts low under frequent flushes and random-logical writes without causing space amplification on sparse clones or overlay overwrites, writable local images apply two coordinated mechanisms controlled by `local-prealloc-window` (default `8M`, `0` disables both):
+`local-prealloc-window` (default `8M`, `0` disables preallocation) applies only to local data blocks.
 
-1. **Sequential data-frontier preallocation**: When a new physical block is allocated sequentially (`fresh == true`) past the chunk's high-water mark, `cubestord` runs `fallocate(FALLOC_FL_KEEP_SIZE)` outside the volume write lock for up to `local-prealloc-window` bytes (capped at the end of the current allocation-bitmap page, e.g., 128 MiB at 4 KiB blocks). Overwrites of existing blocks and overlay copy-ups that reuse shared block indices never trigger preallocation. On volume close, daemon drain, or shared-fallback entry, unused unallocated tail blocks inside recorded windows are reclaimed with `FALLOC_FL_PUNCH_HOLE` while checking the resident allocation bitmap so live blocks are never touched.
-2. **Lazy banded metadata materialization**: Because `local_map`, `alloc_bitmap`, and `delta_bitmap` are updated randomly via `MAP_SHARED` `mmap`, plain unwritten `fallocate` would split extents on every 4 KiB page write. Instead, on the first metadata write hitting a 512 KiB band (capped by `local-prealloc-window`), `cubestord` probes the band with `FS_IOC_FIEMAP` (falling back to `SEEK_DATA`/`SEEK_HOLE`). Already-materialized private written bands are skipped with zero extra writes on reopen. Sparse or reflink-shared bands first reserve backing blocks via `fallocate(FALLOC_FL_KEEP_SIZE)` (skipping cleanly on `ENOSPC` instead of risking `SIGBUS`), then perform a lossless atomic in-place touch across each 4 KiB page so XFS merges the entire band into one contiguous written extent on flush. Untouched bands stay sparse, and `clone` punches `delta_bitmap` as a 4 KiB-aligned hole so cloning remains fast with zero extra allocation.
-3. **Local Block Remap (`local-block-remap`)**: For sparse overlay local images created via `prepare` / `attach` with `local-block-remap = true`, Cubestor records `CUBESTOR_L_INCOMPAT_BLOCK_REMAP` (`0x1`) in `local_incompat_features`. Local physical block indices and `alloc_bitmap` are decoupled from the shared layer (starting from an independent zero bitmap), so random overwrites of existing shared blocks and `shared-cache` copy-ups allocate sequentially (`fresh == true`) and benefit from the sliding preallocation window even when the shared baseline is 100% full. `WRITE_ZEROES` on unmapped shared pages records `CUBESTOR_ZERO` locally without allocating a local block. During `cubestorcli sync`, dirty local blocks map back by logical page: overwrites update `shared[sblk]` in place without touching `shared_map` or `shared_alloc`, brand-new pages allocate sequential `sblk`s from `shared_map`'s live set (sorted by `lblk` so both local reads and shared writes are sequential), `CUBESTOR_FROM_SHARED` cached pages are skipped, and `CUBESTOR_ZERO` discards `shared[sblk]` in place. Under `shared_fallback`, local and shared allocation bitmaps stay isolated via a lazily initialized `SharedAllocTrack`, and moving a page to shared releases its local block slot to prevent leaks across repeated fallback transitions.
+1. **Sequential data-frontier preallocation**: When a new physical block is allocated sequentially (`fresh == true`) past the chunk's high-water mark, `cubestord` runs `fallocate(FALLOC_FL_KEEP_SIZE)` outside the volume write lock for up to `local-prealloc-window` bytes (capped at the end of the current allocation-bitmap page, e.g., 128 MiB at 4 KiB blocks). Overwrites of existing blocks and overlay copy-ups that reuse shared block indices never trigger preallocation. On volume close or daemon drain, unused unallocated tail blocks inside recorded windows are reclaimed with `FALLOC_FL_PUNCH_HOLE` while checking the resident allocation bitmap so live blocks are never touched.
+2. **Metadata**: `cubestord` reads local metadata through read-only `MAP_SHARED` mappings and updates it with buffered `pwrite`. A sparse or reflinked page that needs more space can return `ENOSPC` or `EDQUOT` on write instead of triggering a mapped write fault. This does not make multiple updates atomic.
+3. **Local Block Remap (`local-block-remap`)**: For sparse overlay local images created via `prepare` / `attach` with `local-block-remap = true`, Cubestor records `CUBESTOR_L_INCOMPAT_BLOCK_REMAP` (`0x1`) in `local_incompat_features`. Local physical block indices and `alloc_bitmap` are decoupled from the shared layer (starting from an independent zero bitmap), so random overwrites of existing shared blocks and `shared-cache` copy-ups allocate sequentially (`fresh == true`) and benefit from the sliding preallocation window even when the shared baseline is 100% full. `WRITE_ZEROES` on unmapped shared pages records `CUBESTOR_ZERO` locally without allocating a local block. During `cubestorcli sync`, dirty local blocks map back by logical page: overwrites update `shared[sblk]` in place without touching `shared_map` or `shared_alloc`, brand-new pages allocate sequential `sblk`s from `shared_map`'s live set (sorted by `lblk` so both local reads and shared writes are sequential), `CUBESTOR_FROM_SHARED` cached pages are skipped, and `CUBESTOR_ZERO` discards `shared[sblk]` in place.
 
 ### Local page-cache policy (`local-cache-policy`)
 
@@ -119,7 +123,7 @@ On dense hosts, guests already cache data, and dirty host pages can stall writeb
 The policy affects local data writes (`>= data_begin`); `MAP_SHARED` metadata and data reads stay buffered in every mode:
 
 - **`writeback`** (default): Standard buffered `pread`/`pwrite` on `local_fd`.
-- **`writebehind`**: Buffered writes request background writeback without evicting clean pages or guaranteeing durability on write completion. Each volume tracks 8 MiB regions relative to the start of each chunk's data area. Within a batch, each distinct 4 KiB unit touched counts once, even for partial writes. A region becomes eligible at the volume's resolved `local-cache-writebehind-threshold` (default `4M`, or 1024 units) or `local-cache-writebehind-max-age-ms` (default `1000` ms) after the first write. Rewrites do not extend the deadline. Shared fallback expedites pending regions.
+- **`writebehind`**: Buffered writes request background writeback without evicting clean pages or guaranteeing durability on write completion. Each volume tracks 8 MiB regions relative to the start of each chunk's data area. Within a batch, each distinct 4 KiB unit touched counts once, even for partial writes. A region becomes eligible at the volume's resolved `local-cache-writebehind-threshold` (default `4M`, or 1024 units) or `local-cache-writebehind-max-age-ms` (default `1000` ms) after the first write. Rewrites do not extend the deadline.
 
   Writable `writebehind` images share up to `local-cache-writebehind-threads-max` shards (default 4). The ID assigned at open modulo the shard count selects one shard for all connections to that image. Each shard starts one thread on first use, separate from frontend I/O workers. Images sharing a worker keep independent thresholds, timers and batches. Idle threads sleep, remain available after the last image closes and exit when the backend is dropped.
 
@@ -139,7 +143,7 @@ The policy affects local data writes (`>= data_begin`); `MAP_SHARED` metadata an
 
 The flush gate allows one explicit flush at a time per volume. Concurrent flushes wait for that round and return if the image is clean, or flush again if it is dirty. FUA writes and FUA zeroes use this same synchronization path after the write. They do not rely on background writeback hints for durability.
 
-The local write path writes data blocks and then updates `MAP_SHARED` metadata (allocation and delta bitmaps, optional CRC table, map and header fields) under the image lock. Subsequent reads see the update immediately. Flush snapshots dirty state under the lock, then uses one `fdatasync` outside the lock to persist both local data and metadata. It never rewrites an old snapshot over concurrent changes. A failed local sync restores dirty state and returns an error. Dirty shared data from shared fallback is synchronized separately.
+The local write path updates metadata (allocation and delta bitmaps, optional CRC table, map and header fields) under the image lock. The read-only mappings see buffered writes immediately through the page cache. Flush snapshots dirty state under the lock, then uses one `fdatasync` outside the lock to persist both local data and metadata. It never rewrites an old snapshot over concurrent changes. A failed local sync restores dirty state and returns an error. Flush does not publish data to the shared baseline.
 
 **Visibility is not durability.** If power is lost before flush/FUA succeeds, do not assume that data, bitmaps and maps reached storage in program order or that the update was atomic. `check --fix` can repair errors inferable from existing metadata, such as a map/bitmap mismatch. It cannot reconstruct user data.
 

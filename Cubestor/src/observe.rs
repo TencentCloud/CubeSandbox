@@ -19,7 +19,7 @@
 //! are logged. `SIGUSR1` and a configured stats file publish the same text
 //! in Prometheus exposition format.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
@@ -549,6 +549,8 @@ pub fn record_backend(
     }
 }
 
+const FAILURE_LOG_CAP: usize = 256;
+
 struct FailureLogSlot {
     export: String,
     op: &'static str,
@@ -557,41 +559,78 @@ struct FailureLogSlot {
     suppressed: u64,
 }
 
-/// `Some(n)` means log this failure and `n` earlier copies were dropped.
-/// `None` means this copy is inside the throttle window.
-fn backend_warn_suppressed(
+fn check_failure_slot(
+    slots: &mut Vec<FailureLogSlot>,
+    cap: usize,
     export: &str,
     op: &'static str,
     errno: i32,
     interval: Duration,
+    now: Instant,
 ) -> Option<u64> {
-    const CAP: usize = 64;
-    static SLOTS: Mutex<Vec<FailureLogSlot>> = Mutex::new(Vec::new());
-    let mut slots = SLOTS.lock().unwrap_or_else(|err| err.into_inner());
     if let Some(slot) = slots
         .iter_mut()
-        .find(|slot| slot.export == export && slot.op == op && slot.errno == errno)
+        .find(|slot| slot.errno == errno && slot.op == op && slot.export == export)
     {
-        if slot.last.elapsed() < interval {
+        if now.saturating_duration_since(slot.last) < interval {
             slot.suppressed = slot.suppressed.saturating_add(1);
             return None;
         }
         let suppressed = slot.suppressed;
         slot.suppressed = 0;
-        slot.last = Instant::now();
+        slot.last = now;
         return Some(suppressed);
     }
-    if slots.len() >= CAP {
-        slots.clear();
+    if slots.len() >= cap {
+        slots.retain(|slot| now.saturating_duration_since(slot.last) < interval);
+        if slots.len() >= cap {
+            if let Some((oldest_idx, _)) =
+                slots.iter().enumerate().min_by_key(|(_, slot)| slot.last)
+            {
+                slots.swap_remove(oldest_idx);
+            }
+        }
     }
     slots.push(FailureLogSlot {
         export: export.to_string(),
         op,
         errno,
-        last: Instant::now(),
+        last: now,
         suppressed: 0,
     });
     Some(0)
+}
+
+/// `Some(n)` means log this failure and `n` earlier copies were dropped.
+/// `None` means this copy is inside the throttle window.
+fn backend_failure_suppressed(
+    export: &str,
+    op: &'static str,
+    errno: i32,
+    interval: Duration,
+) -> Option<u64> {
+    static SLOTS: Mutex<Vec<FailureLogSlot>> = Mutex::new(Vec::new());
+    let mut slots = SLOTS.lock().unwrap_or_else(|err| err.into_inner());
+    check_failure_slot(
+        &mut slots,
+        FAILURE_LOG_CAP,
+        export,
+        op,
+        errno,
+        interval,
+        Instant::now(),
+    )
+}
+
+fn backend_failure_level(errno: i32) -> Level {
+    if matches!(
+        errno,
+        libc::EINVAL | libc::EROFS | libc::ENOSPC | libc::EPERM | libc::EBUSY | libc::ENOTSUP
+    ) {
+        Level::Info
+    } else {
+        Level::Warn
+    }
 }
 
 fn log_backend_failure(
@@ -602,21 +641,14 @@ fn log_backend_failure(
     err: &crate::core::Error,
 ) {
     let export = volume.name.as_str();
-    let level = if matches!(
-        err.errno,
-        libc::EINVAL | libc::EROFS | libc::ENOSPC | libc::EPERM | libc::EBUSY | libc::ENOTSUP
-    ) {
-        Level::Info
-    } else {
-        Level::Warn
-    };
-    let suppressed = if level == Level::Warn {
-        match backend_warn_suppressed(export, op.name(), err.errno, Duration::from_secs(1)) {
-            Some(n) => n,
-            None => return,
-        }
-    } else {
-        0
+    let level = backend_failure_level(err.errno);
+    if !enabled(level) {
+        return;
+    }
+    let Some(suppressed) =
+        backend_failure_suppressed(export, op.name(), err.errno, Duration::from_secs(1))
+    else {
+        return;
     };
     if suppressed == 0 {
         log(
@@ -776,6 +808,11 @@ pub fn render() -> String {
     out
 }
 
+/// Format a `STATS` control-channel snapshot.
+///
+/// When `export` is `Some(name)`, returns `Err("no such export <name>")` if the
+/// volume has never been opened by this daemon or has aged out of the bounded
+/// idle stats cache after disconnecting.
 pub fn control_snapshot(export: Option<&str>) -> Result<String, String> {
     if let Some(name) = export {
         let Some(volume) = stats::volume(name) else {
@@ -846,11 +883,12 @@ fn emit_volume(out: &mut String, volume: &VolumeStats) {
     kv(out, "sessions", volume.sessions.load(Ordering::Relaxed));
     kv(out, "opens", volume.opens.load(Ordering::Relaxed));
     for (i, name) in stats::FRONTEND_OPS.iter().enumerate() {
-        kv(
+        writeln!(
             out,
-            &format!("frontend.{name}.ops"),
-            volume.frontend_ops[i].load(Ordering::Relaxed),
-        );
+            "frontend.{name}.ops {}",
+            volume.frontend_ops[i].load(Ordering::Relaxed)
+        )
+        .unwrap();
     }
     kv(
         out,
@@ -872,13 +910,14 @@ fn emit_volume(out: &mut String, volume: &VolumeStats) {
         "frontend.slow",
         volume.frontend_slow.load(Ordering::Relaxed),
     );
-    emit_latency(out, "frontend.latency", &volume.frontend_latency);
+    emit_latency(out, "frontend", &volume.frontend_latency);
     for (i, name) in stats::BACKEND_OPS.iter().enumerate() {
-        kv(
+        writeln!(
             out,
-            &format!("backend.{name}.ops"),
-            volume.backend_ops[i].load(Ordering::Relaxed),
-        );
+            "backend.{name}.ops {}",
+            volume.backend_ops[i].load(Ordering::Relaxed)
+        )
+        .unwrap();
     }
     kv(
         out,
@@ -895,39 +934,39 @@ fn emit_volume(out: &mut String, volume: &VolumeStats) {
         "backend.errors",
         volume.backend_errors.load(Ordering::Relaxed),
     );
-    emit_latency(out, "backend.latency", &volume.backend_latency);
+    emit_latency(out, "backend", &volume.backend_latency);
 }
 
 fn emit_nbd_family(out: &mut String, prefix: &str, family: &Family) {
     for cmd in [0, 1, 2, 3, 5, 6, 7, 8] {
         let name = if cmd == 8 { "other" } else { nbd_op(cmd) };
-        kv(
+        writeln!(
             out,
-            &format!("{prefix}.{name}.ops"),
-            family.ops[cmd as usize].load(Ordering::Relaxed),
-        );
+            "{prefix}.{name}.ops {}",
+            family.ops[cmd as usize].load(Ordering::Relaxed)
+        )
+        .unwrap();
     }
-    kv(
+    writeln!(
         out,
-        &format!("{prefix}.read.bytes"),
-        family.bytes_read.load(Ordering::Relaxed),
-    );
-    kv(
+        "{prefix}.read.bytes {}",
+        family.bytes_read.load(Ordering::Relaxed)
+    )
+    .unwrap();
+    writeln!(
         out,
-        &format!("{prefix}.write.bytes"),
-        family.bytes_written.load(Ordering::Relaxed),
-    );
-    kv(
+        "{prefix}.write.bytes {}",
+        family.bytes_written.load(Ordering::Relaxed)
+    )
+    .unwrap();
+    writeln!(
         out,
-        &format!("{prefix}.errors"),
-        family.errors.load(Ordering::Relaxed),
-    );
-    kv(
-        out,
-        &format!("{prefix}.slow"),
-        family.slow.load(Ordering::Relaxed),
-    );
-    emit_latency(out, &format!("{prefix}.latency"), &family.latency);
+        "{prefix}.errors {}",
+        family.errors.load(Ordering::Relaxed)
+    )
+    .unwrap();
+    writeln!(out, "{prefix}.slow {}", family.slow.load(Ordering::Relaxed)).unwrap();
+    emit_latency(out, prefix, &family.latency);
 }
 
 fn emit_backend_family(out: &mut String, prefix: &str, family: &Family) {
@@ -938,45 +977,48 @@ fn emit_backend_family(out: &mut String, prefix: &str, family: &Family) {
         BackendOp::Zero,
         BackendOp::Extents,
     ] {
-        kv(
+        writeln!(
             out,
-            &format!("{prefix}.{}.ops", op.name()),
-            family.ops[op.index()].load(Ordering::Relaxed),
-        );
+            "{prefix}.{}.ops {}",
+            op.name(),
+            family.ops[op.index()].load(Ordering::Relaxed)
+        )
+        .unwrap();
     }
-    kv(
+    writeln!(
         out,
-        &format!("{prefix}.read.bytes"),
-        family.bytes_read.load(Ordering::Relaxed),
-    );
-    kv(
+        "{prefix}.read.bytes {}",
+        family.bytes_read.load(Ordering::Relaxed)
+    )
+    .unwrap();
+    writeln!(
         out,
-        &format!("{prefix}.write.bytes"),
-        family.bytes_written.load(Ordering::Relaxed),
-    );
-    kv(
+        "{prefix}.write.bytes {}",
+        family.bytes_written.load(Ordering::Relaxed)
+    )
+    .unwrap();
+    writeln!(
         out,
-        &format!("{prefix}.errors"),
-        family.errors.load(Ordering::Relaxed),
-    );
-    emit_latency(out, &format!("{prefix}.latency"), &family.latency);
+        "{prefix}.errors {}",
+        family.errors.load(Ordering::Relaxed)
+    )
+    .unwrap();
+    emit_latency(out, prefix, &family.latency);
 }
 
 fn emit_latency(out: &mut String, prefix: &str, buckets: &[AtomicU64; 5]) {
     for (name, cell) in stats::LATENCY.iter().zip(buckets.iter()) {
-        kv(
+        writeln!(
             out,
-            &format!("{prefix}.{name}"),
-            cell.load(Ordering::Relaxed),
-        );
+            "{prefix}.latency.{name} {}",
+            cell.load(Ordering::Relaxed)
+        )
+        .unwrap();
     }
 }
 
 fn kv(out: &mut String, key: &str, value: u64) {
-    out.push_str(key);
-    out.push(' ');
-    out.push_str(&value.to_string());
-    out.push('\n');
+    writeln!(out, "{key} {value}").unwrap();
 }
 
 fn counter(out: &mut String, name: &str, value: u64) {
@@ -1205,14 +1247,242 @@ mod tests {
         let export = format!("throttle-{}", std::process::id());
         let interval = Duration::from_secs(60);
         assert_eq!(
-            backend_warn_suppressed(&export, "read", 9, interval),
+            backend_failure_suppressed(&export, "read", 9, interval),
             Some(0)
         );
-        assert_eq!(backend_warn_suppressed(&export, "read", 9, interval), None);
-        assert_eq!(backend_warn_suppressed(&export, "read", 9, interval), None);
         assert_eq!(
-            backend_warn_suppressed(&export, "write", 9, interval),
+            backend_failure_suppressed(&export, "read", 9, interval),
+            None
+        );
+        assert_eq!(
+            backend_failure_suppressed(&export, "read", 9, interval),
+            None
+        );
+        assert_eq!(
+            backend_failure_suppressed(&export, "write", 9, interval),
             Some(0)
+        );
+    }
+
+    #[test]
+    fn backend_failure_levels_and_suppressed_counts() {
+        for errno in [
+            libc::EINVAL,
+            libc::EROFS,
+            libc::ENOSPC,
+            libc::EPERM,
+            libc::EBUSY,
+            libc::ENOTSUP,
+        ] {
+            assert_eq!(backend_failure_level(errno), Level::Info);
+        }
+        assert_eq!(backend_failure_level(libc::EIO), Level::Warn);
+
+        let mut slots = Vec::new();
+        let interval = Duration::from_secs(1);
+        let t0 = Instant::now();
+        let mut hit = |export, op, errno, ms| {
+            check_failure_slot(
+                &mut slots,
+                FAILURE_LOG_CAP,
+                export,
+                op,
+                errno,
+                interval,
+                t0 + Duration::from_millis(ms),
+            )
+        };
+
+        assert_eq!(hit("vol-a", "write", libc::ENOSPC, 0), Some(0));
+        assert_eq!(hit("vol-a", "write", libc::ENOSPC, 200), None);
+        assert_eq!(hit("vol-a", "write", libc::ENOSPC, 500), None);
+        assert_eq!(hit("vol-a", "write", libc::EROFS, 500), Some(0));
+        assert_eq!(hit("vol-a", "write", libc::EROFS, 800), None);
+        assert_eq!(hit("vol-a", "write", libc::ENOSPC, 1000), Some(2));
+        assert_eq!(hit("vol-a", "write", libc::EROFS, 1500), Some(1));
+    }
+
+    #[test]
+    fn failure_slot_eviction_and_expiry_preserve_active_windows() {
+        let interval = Duration::from_secs(1);
+        let t0 = Instant::now();
+
+        // Full of active slots: evict only the oldest (vol-a); keep vol-b..vol-d intact.
+        let mut slots = Vec::new();
+        let mut hit = |exp, ms| {
+            check_failure_slot(
+                &mut slots,
+                3,
+                exp,
+                "write",
+                libc::ENOSPC,
+                interval,
+                t0 + Duration::from_millis(ms),
+            )
+        };
+        assert_eq!(hit("vol-a", 0), Some(0));
+        assert_eq!(hit("vol-b", 100), Some(0));
+        assert_eq!(hit("vol-c", 200), Some(0));
+        assert_eq!(hit("vol-b", 250), None);
+        assert_eq!(hit("vol-d", 300), Some(0));
+        assert_eq!(hit("vol-b", 350), None);
+        assert_eq!(hit("vol-c", 360), None);
+        assert_eq!(hit("vol-d", 370), None);
+        assert_eq!(hit("vol-b", 1100), Some(2));
+        assert_eq!(slots.len(), 3);
+        assert!(!slots.iter().any(|slot| slot.export == "vol-a"));
+
+        // Expired slots are purged before evicting any active slot.
+        let mut slots = Vec::new();
+        let mut hit = |exp, ms| {
+            check_failure_slot(
+                &mut slots,
+                3,
+                exp,
+                "read",
+                libc::EIO,
+                interval,
+                t0 + Duration::from_millis(ms),
+            )
+        };
+        assert_eq!(hit("exp-1", 0), Some(0));
+        assert_eq!(hit("exp-2", 50), Some(0));
+        assert_eq!(hit("active", 700), Some(0));
+        assert_eq!(hit("active", 800), None);
+        assert_eq!(hit("fresh", 1100), Some(0));
+        assert_eq!(hit("active", 1200), None);
+        assert_eq!(hit("active", 1700), Some(2));
+        assert_eq!(slots.len(), 2);
+        assert!(slots.iter().any(|slot| slot.export == "active"));
+        assert!(slots.iter().any(|slot| slot.export == "fresh"));
+    }
+
+    #[test]
+    fn control_snapshot_formats_active_and_idle_volumes() {
+        let active_name = format!("observe-active-{}", std::process::id());
+        let closed_name = format!("observe-closed-{}", std::process::id());
+        let missing_name = format!("observe-missing-{}", std::process::id());
+
+        let active = stats::volume_stats(&active_name);
+        active.session_open();
+        active.opens.store(7, Ordering::Relaxed);
+        for (i, slot) in active.frontend_ops.iter().enumerate() {
+            slot.store((i + 1) as u64, Ordering::Relaxed);
+        }
+        active.frontend_read_bytes.store(4096, Ordering::Relaxed);
+        active.frontend_written_bytes.store(8192, Ordering::Relaxed);
+        active.frontend_errors.store(2, Ordering::Relaxed);
+        active.frontend_slow.store(3, Ordering::Relaxed);
+        for (i, slot) in active.frontend_latency.iter().enumerate() {
+            slot.store((i + 10) as u64, Ordering::Relaxed);
+        }
+        for (i, slot) in active.backend_ops.iter().enumerate() {
+            slot.store((i + 20) as u64, Ordering::Relaxed);
+        }
+        active.backend_read_bytes.store(16384, Ordering::Relaxed);
+        active.backend_written_bytes.store(32768, Ordering::Relaxed);
+        active.backend_errors.store(4, Ordering::Relaxed);
+        for (i, slot) in active.backend_latency.iter().enumerate() {
+            slot.store((i + 30) as u64, Ordering::Relaxed);
+        }
+
+        let closed = stats::volume_stats(&closed_name);
+        closed.session_open();
+        closed.frontend_written_bytes.store(4096, Ordering::Relaxed);
+        closed.session_close();
+        drop(closed);
+
+        let expected_volume = format!(
+            "scope export {active_name}\n\
+             sessions 1\n\
+             opens 7\n\
+             frontend.read.ops 1\n\
+             frontend.write.ops 2\n\
+             frontend.flush.ops 3\n\
+             frontend.zero.ops 4\n\
+             frontend.other.ops 5\n\
+             frontend.read.bytes 4096\n\
+             frontend.write.bytes 8192\n\
+             frontend.errors 2\n\
+             frontend.slow 3\n\
+             frontend.latency.lt_100us 10\n\
+             frontend.latency.lt_1ms 11\n\
+             frontend.latency.lt_10ms 12\n\
+             frontend.latency.lt_100ms 13\n\
+             frontend.latency.ge_100ms 14\n\
+             backend.read.ops 20\n\
+             backend.write.ops 21\n\
+             backend.flush.ops 22\n\
+             backend.zero.ops 23\n\
+             backend.extents.ops 24\n\
+             backend.read.bytes 16384\n\
+             backend.write.bytes 32768\n\
+             backend.errors 4\n\
+             backend.latency.lt_100us 30\n\
+             backend.latency.lt_1ms 31\n\
+             backend.latency.lt_10ms 32\n\
+             backend.latency.lt_100ms 33\n\
+             backend.latency.ge_100ms 34\n"
+        );
+
+        let single = control_snapshot(Some(&active_name)).unwrap();
+        assert_eq!(single, format!("ok\n{expected_volume}end\n"));
+
+        // Disconnected volume stays inspectable with sessions 0 and cumulative counters preserved.
+        let closed_snap = control_snapshot(Some(&closed_name)).unwrap();
+        assert!(
+            closed_snap.contains(&format!(
+                "scope export {closed_name}\nsessions 0\nopens 1\n"
+            )),
+            "{closed_snap}"
+        );
+        assert!(
+            closed_snap.contains("frontend.write.bytes 4096\n"),
+            "{closed_snap}"
+        );
+
+        let err = control_snapshot(Some(&missing_name)).unwrap_err();
+        assert_eq!(err, format!("no such export {missing_name}"));
+
+        let all = control_snapshot(None).unwrap();
+        assert!(all.starts_with("ok\nscope global\n"), "{all}");
+        assert!(all.ends_with("end\n"), "{all}");
+        for expected_key in [
+            "nbd.read.ops ",
+            "nbd.other.ops ",
+            "nbd.read.bytes ",
+            "nbd.write.bytes ",
+            "nbd.errors ",
+            "nbd.slow ",
+            "nbd.latency.lt_100us ",
+            "nbd.latency.ge_100ms ",
+            "backend.read.ops ",
+            "backend.extents.ops ",
+            "backend.read.bytes ",
+            "backend.write.bytes ",
+            "backend.errors ",
+            "backend.latency.lt_100us ",
+            "backend.latency.ge_100ms ",
+        ] {
+            assert!(
+                all.contains(expected_key),
+                "missing {expected_key} in {all}"
+            );
+        }
+        assert!(all.contains(&expected_volume), "{all}");
+        assert!(
+            all.contains(&format!("scope export {closed_name}\n")),
+            "{all}"
+        );
+
+        active.session_close();
+        drop(active);
+        let active_after = control_snapshot(Some(&active_name)).unwrap();
+        assert!(
+            active_after.contains(&format!(
+                "scope export {active_name}\nsessions 0\nopens 7\n"
+            )),
+            "{active_after}"
         );
     }
 }

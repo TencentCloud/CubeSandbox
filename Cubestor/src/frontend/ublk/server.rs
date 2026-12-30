@@ -160,8 +160,11 @@ impl UblkServer {
                 cfg.listen
             )));
         }
-        if cfg.io_queues == 0 {
-            return Err(Error::einval("ublk io-queues must be >= 1"));
+        if cfg.io_queues == 0 || cfg.io_queues > crate::frontend::MAX_FRONTEND_IO_QUEUES {
+            return Err(Error::einval(format!(
+                "ublk io-queues must be in 1..={}",
+                crate::frontend::MAX_FRONTEND_IO_QUEUES
+            )));
         }
         if cfg.queue_depth == 0 || cfg.queue_depth > MAX_QUEUE_DEPTH {
             return Err(Error::einval(format!(
@@ -204,7 +207,7 @@ impl UblkServer {
             bindings_dir: cfg.bindings_dir,
             control_endpoint: Mutex::new(cfg.control_endpoint),
             dev_flags,
-            online_cpus: online_cpu_count(),
+            online_cpus: crate::frontend::online_cpus(),
             stop: AtomicBool::new(false),
             #[cfg(test)]
             clients: AtomicUsize::new(0),
@@ -286,6 +289,7 @@ impl UblkServer {
 
     fn shutdown_inner(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
+        self.shared.backend.begin_shutdown();
         if let Some(wake) = self.wake_write.take() {
             let one = 1u8;
             // SAFETY: `wake` is a valid open pipe fd and `&one` points to 1 byte.
@@ -354,16 +358,6 @@ impl Frontend for UblkServer {
         let dev_id = parse_ublk_dev_id(dev)?;
         let tbl = lock_unpoison(&self.shared.table);
         Some(tbl.devices.contains_key(&dev_id))
-    }
-}
-
-fn online_cpu_count() -> usize {
-    // SAFETY: `sysconf(_SC_NPROCESSORS_ONLN)` is a read-only POSIX query.
-    let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
-    if cpus < 1 {
-        1
-    } else {
-        cpus as usize
     }
 }
 
@@ -585,6 +579,8 @@ fn handle_attach_cmd<'a>(
             },
             "readonly" => readonly = v == "1" || v == "true",
             "io_queues" => match v.parse::<u16>() {
+                // Accept any n >= 1 on the wire for mixed-version CLI compatibility;
+                // attach_device clamps to max_io_queues_for(online_cpus, worker_count) (<= 128).
                 Ok(n) if n >= 1 => io_queues = n,
                 _ => return format!("error invalid io_queues '{v}'\n"),
             },
@@ -884,10 +880,8 @@ fn attach_device(
     .map_err(|err| err.message)?;
     let info = session.info();
 
-    let max_queues = shared
-        .online_cpus
-        .min(shared.pool.worker_count())
-        .clamp(1, u16::MAX as usize) as u16;
+    let max_queues =
+        crate::frontend::max_io_queues_for(shared.online_cpus, shared.pool.worker_count());
     let nr_hw_queues = requested_queues.clamp(1, max_queues);
     let max_io_bytes = info
         .max_block

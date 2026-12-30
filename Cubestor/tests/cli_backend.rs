@@ -210,7 +210,7 @@ fn cli_exits_with_errno_for_local_and_overlay_failures() {
             export_out.to_str().unwrap(),
         ],
         libc::EIO,
-        "metadata differs",
+        "virtual_size",
     );
 
     // Reclaim preserves underlying OS errnos such as ENOENT on missing shared-dir.

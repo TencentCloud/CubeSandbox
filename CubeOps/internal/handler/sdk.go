@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -830,6 +831,23 @@ func (h *SDKHandler) CreateTemplate(c *gin.Context) {
 	writeSDKJobResponse(c, raw)
 }
 
+func redoTemplateBodyFromPath(templateID string, body map[string]interface{}) map[string]interface{} {
+	out := map[string]interface{}{"template_id": templateID}
+	keys := make([]string, 0, len(body))
+	for key := range body {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		canonical := strings.ToLower(key)
+		switch canonical {
+		case "distribution_scope", "failed_only", "all_nodes", "wait":
+			out[canonical] = body[key]
+		}
+	}
+	return out
+}
+
 // RebuildTemplate — POST /api/v1/sdk/templates/{id}
 func (h *SDKHandler) RebuildTemplate(c *gin.Context) {
 	ctx := c.Request.Context()
@@ -844,8 +862,7 @@ func (h *SDKHandler) RebuildTemplate(c *gin.Context) {
 		httputil.WriteError(c, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	req["template_id"] = templateID
-	raw, err := h.cm.RedoTemplate(ctx, req)
+	raw, err := h.cm.RedoTemplate(ctx, redoTemplateBodyFromPath(templateID, req))
 	if err != nil {
 		writeCMError(c, err)
 		return

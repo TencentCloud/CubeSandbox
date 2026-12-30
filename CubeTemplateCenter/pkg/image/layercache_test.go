@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -247,6 +248,62 @@ func TestLayerCacheTeeWriterAbort(t *testing.T) {
 	if rc != nil {
 		rc.Close()
 		t.Fatalf("expected no blob after abort")
+	}
+}
+
+func TestLayerCacheTeeWriterSwallowsWriteError(t *testing.T) {
+	c := newTestCache(t, 1<<20)
+	ctx := context.Background()
+	firstChunk := []byte("first chunk ")
+	secondChunk := []byte("second chunk ")
+	thirdChunk := []byte("third chunk")
+	full := append(append([]byte(nil), firstChunk...), secondChunk...)
+	full = append(full, thirdChunk...)
+	digest := testDigest(full)
+
+	primary := &bytes.Buffer{}
+	tee := newLayerCacheTeeWriter(ctx, c, digest)
+	tmpPath := tee.tmpPath
+	mw := io.MultiWriter(primary, tee)
+
+	// First chunk writes cleanly to both primary and cache tmp file.
+	if _, err := mw.Write(firstChunk); err != nil {
+		t.Fatalf("first Write: %v", err)
+	}
+
+	// Simulate a mid-stream cache I/O failure (e.g. ENOSPC / broken cache disk)
+	// by closing the underlying cache temp file descriptor before the next write.
+	if err := tee.tmp.Close(); err != nil {
+		t.Fatalf("close cache tmp: %v", err)
+	}
+
+	// Subsequent writes through io.MultiWriter must succeed so the primary
+	// download is never aborted by a best-effort cache failure.
+	if _, err := mw.Write(secondChunk); err != nil {
+		t.Fatalf("second Write aborted by cache failure: %v", err)
+	}
+	if _, err := os.Stat(tmpPath); !os.IsNotExist(err) {
+		t.Fatalf("expected temp file %s to be removed immediately after write failure, stat err=%v", tmpPath, err)
+	}
+	if _, err := mw.Write(thirdChunk); err != nil {
+		t.Fatalf("third Write aborted by cache failure: %v", err)
+	}
+
+	if !bytes.Equal(primary.Bytes(), full) {
+		t.Fatalf("primary content mismatch: got %q, want %q", primary.Bytes(), full)
+	}
+
+	// Commit must report the original write error without publishing a blob.
+	if err := tee.Commit(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("Commit error = %v, want %v", err, os.ErrClosed)
+	}
+	rc, _, err := c.Get(ctx, digest)
+	if err != nil {
+		t.Fatalf("Get after failed tee write: %v", err)
+	}
+	if rc != nil {
+		rc.Close()
+		t.Fatalf("expected no cached blob after write error")
 	}
 }
 

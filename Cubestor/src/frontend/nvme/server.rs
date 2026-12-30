@@ -78,6 +78,12 @@ impl NvmeServer {
                 cfg.listen
             )));
         }
+        if cfg.io_queues == 0 || cfg.io_queues > crate::frontend::MAX_FRONTEND_IO_QUEUES {
+            return Err(Error::einval(format!(
+                "nvme io-queues must be in 1..={}",
+                crate::frontend::MAX_FRONTEND_IO_QUEUES
+            )));
+        }
         let listener = TcpListener::bind(cfg.listen).map_err(|e| Error::from_io("bind nvme", e))?;
         raise_listen_backlog(listener.as_raw_fd(), listen_backlog_for_queue(accept_queue))
             .map_err(|e| Error::from_io("nvme listen backlog", e))?;
@@ -91,6 +97,8 @@ impl NvmeServer {
             .threads
             .unwrap_or_else(crate::frontend::default_worker_threads)
             .max(1);
+        let max_io_queues =
+            crate::frontend::max_io_queues_for(crate::frontend::online_cpus(), threads);
         let max_transfer = match cfg.max_io_size {
             Some(bytes) => {
                 crate::config::validate_frontend_max_io_size(bytes).map_err(Error::einval)? as usize
@@ -102,12 +110,12 @@ impl NvmeServer {
         let target = Target::new(
             Arc::clone(&backend),
             cfg.readonly,
-            cfg.io_queues,
+            max_io_queues,
             max_transfer,
             bound,
         );
         observe::info(format_args!(
-            "nvme listening {bound} threads {threads} accept-queue {accept_queue} io-queues {} max-io-size {max_transfer} readonly {}",
+            "nvme listening {bound} threads {threads} accept-queue {accept_queue} io-queues {} max-io-queues {max_io_queues} max-io-size {max_transfer} readonly {}",
             cfg.io_queues, cfg.readonly
         ));
 
@@ -181,6 +189,7 @@ impl NvmeServer {
 
     fn shutdown_inner(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.backend.begin_shutdown();
         if let Some(wake) = self.wake_write.take() {
             let one = 1u8;
             // SAFETY: `wake` is a valid open pipe fd and `&one` points to 1 readable byte.
@@ -360,7 +369,7 @@ fn handshake(
         max_transfer,
     ) {
         if let Some(queue) = result.queue {
-            abandon(target, &queue);
+            pool.release_unregistered(target, queue);
         }
         return Err(err);
     }
@@ -368,26 +377,14 @@ fn handshake(
         return Ok(());
     };
     if result.status != 0 {
-        abandon(target, &queue);
+        pool.release_unregistered(target, queue);
         return Ok(());
     }
     queue.sqhd = sqhd;
     set_timeout(fd, 0);
     // SAFETY: `stream.into_raw_fd()` transfers unique ownership of the open socket fd.
     let owned = unsafe { OwnedFd::from_raw_fd(stream.into_raw_fd()) };
-    if let Err(err) = pool.register(owned, Arc::clone(target), queue.clone()) {
-        abandon(target, &queue);
-        return Err(err);
-    }
-    Ok(())
-}
-
-fn abandon(target: &Target, queue: &super::controller::AttachedQueue) {
-    if queue.qid == 0 {
-        target.detach_admin(&queue.controller);
-    } else {
-        queue.controller.release_io_qid(queue.qid);
-    }
+    pool.register(owned, Arc::clone(target), queue)
 }
 
 fn set_timeout(fd: RawFd, secs: i64) {
@@ -465,5 +462,55 @@ mod tests {
             started.elapsed()
         );
         drop(partial);
+    }
+
+    #[test]
+    fn shutdown_signals_backend_begin_shutdown_before_shutdown() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct OrderBackend {
+            events: Arc<AtomicUsize>,
+            saw_begin_before_shutdown: Arc<AtomicBool>,
+        }
+
+        impl Backend for OrderBackend {
+            fn name(&self) -> &'static str {
+                "order"
+            }
+            fn list_exports(&self) -> Result<Vec<String>> {
+                Ok(Vec::new())
+            }
+            fn open(&self, _export_name: &str, _force_readonly: bool) -> Result<Arc<dyn Session>> {
+                Err(Error::new(libc::ENOENT, "unused"))
+            }
+            fn begin_shutdown(&self) {
+                self.events.fetch_add(1, Ordering::SeqCst);
+            }
+            fn shutdown(&self) {
+                if self.events.load(Ordering::SeqCst) >= 1 {
+                    self.saw_begin_before_shutdown.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let events = Arc::new(AtomicUsize::new(0));
+        let saw_begin = Arc::new(AtomicBool::new(false));
+        let server = NvmeServer::start(
+            NvmeConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                threads: Some(1),
+                conn_batch: 4,
+                readonly: false,
+                io_queues: 1,
+                max_io_size: None,
+            },
+            Arc::new(OrderBackend {
+                events: Arc::clone(&events),
+                saw_begin_before_shutdown: Arc::clone(&saw_begin),
+            }),
+        )
+        .unwrap();
+        server.shutdown();
+        assert!(saw_begin.load(Ordering::SeqCst));
     }
 }

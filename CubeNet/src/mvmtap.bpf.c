@@ -876,6 +876,8 @@ create_session:
 	sess = bpf_map_lookup_elem(&egress_sessions, &key);
 	if (!sess)
 		return TCP_NAT_DROP;
+	session_stamp_l3_fallback(sess, ifindex, key.dst_ip, key.dst_port,
+				  key.protocol);
 	goto do_nat;
 	} else {
 		/* lookup existing session */

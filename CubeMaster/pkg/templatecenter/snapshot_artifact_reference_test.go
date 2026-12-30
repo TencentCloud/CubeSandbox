@@ -6,14 +6,20 @@ package templatecenter
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/require"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 func TestSnapshotArtifactLifecycle(t *testing.T) {
@@ -22,7 +28,10 @@ func TestSnapshotArtifactLifecycle(t *testing.T) {
 	testSnapshotArtifactLifecycle(t, db)
 	testSnapshotArtifactCleanupRetry(t, db)
 	testSnapshotReferenceReleaseRollback(t, db)
+	testSnapshotReferenceReleaseRetriesTransientLockError(t, db)
 	testSnapshotArtifactConcurrentCleanup(t, db)
+	testSnapshotConcurrentDeleteSharedArtifact(t, db)
+	testRedoArtifactSharedConcurrentSnapshotCreate(t, db)
 }
 
 func TestSnapshotArtifactLifecyclePostgreSQL(t *testing.T) {
@@ -36,7 +45,10 @@ func TestSnapshotArtifactLifecyclePostgreSQL(t *testing.T) {
 	testSnapshotArtifactLifecycle(t, db)
 	testSnapshotArtifactCleanupRetry(t, db)
 	testSnapshotReferenceReleaseRollback(t, db)
+	testSnapshotReferenceReleaseRetriesTransientLockError(t, db)
 	testSnapshotArtifactConcurrentCleanup(t, db)
+	testSnapshotConcurrentDeleteSharedArtifact(t, db)
+	testRedoArtifactSharedConcurrentSnapshotCreate(t, db)
 }
 
 func TestSnapshotArtifactLifecycleMySQL(t *testing.T) {
@@ -50,7 +62,10 @@ func TestSnapshotArtifactLifecycleMySQL(t *testing.T) {
 	testSnapshotArtifactLifecycle(t, db)
 	testSnapshotArtifactCleanupRetry(t, db)
 	testSnapshotReferenceReleaseRollback(t, db)
+	testSnapshotReferenceReleaseRetriesTransientLockError(t, db)
 	testSnapshotArtifactConcurrentCleanup(t, db)
+	testSnapshotConcurrentDeleteSharedArtifact(t, db)
+	testRedoArtifactSharedConcurrentSnapshotCreate(t, db)
 }
 
 func testSnapshotArtifactLifecycle(t *testing.T, db *gorm.DB) {
@@ -224,4 +239,250 @@ func testSnapshotReferenceReleaseRollback(t *testing.T, db *gorm.DB) {
 	require.JSONEq(t, `["rfs-release-rollback"]`, rec.CleanupArtifactIDsJSON)
 	require.NoError(t, db.Model(&models.TemplateReplica{}).Where("template_id = ?", snapshotID).Count(&remaining).Error)
 	require.Zero(t, remaining)
+}
+
+func testSnapshotReferenceReleaseRetriesTransientLockError(t *testing.T, db *gorm.DB) {
+	ctx := context.Background()
+	const snapshotID = "snapshot-release-deadlock-retry"
+	const artifactID = "rfs-release-deadlock-retry"
+	require.NoError(t, db.Create(&models.SnapshotRecord{
+		SnapshotID:       snapshotID,
+		RootfsArtifactID: artifactID,
+		Status:           StatusDeleting,
+	}).Error)
+
+	const callbackName = "test:snapshot-release-deadlock-once"
+	injections := 0
+	require.NoError(t, db.Callback().Update().Before("gorm:update").Register(callbackName, func(tx *gorm.DB) {
+		if injections == 0 && tx.Statement.Table == constants.SnapshotTableName {
+			injections++
+			tx.AddError(&mysql.MySQLError{Number: 1213, Message: "Deadlock found when trying to get lock"})
+		}
+	}))
+	defer db.Callback().Update().Remove(callbackName)
+
+	targets := &templateCleanupTargets{ArtifactIDs: map[string]struct{}{artifactID: {}}}
+	require.NoError(t, releaseSnapshotArtifactReferences(ctx, snapshotID, targets))
+	require.Equal(t, 1, injections)
+
+	rec, err := getSnapshotRecord(ctx, snapshotID)
+	require.NoError(t, err)
+	require.Empty(t, rec.RootfsArtifactID)
+	require.JSONEq(t, `["rfs-release-deadlock-retry"]`, rec.CleanupArtifactIDsJSON)
+}
+
+func testSnapshotConcurrentDeleteSharedArtifact(t *testing.T, db *gorm.DB) {
+	if db.Dialector.Name() == "sqlite" {
+		return
+	} // SQLite has no row locks and serializes concurrent writers with SQLITE_BUSY.
+
+	ctx := context.Background()
+
+	// Deterministic overlap (issue #2948): holding snapshot-B's PRIMARY row lock
+	// inside releaseSnapshotArtifactReferences must not block or deadlock with
+	// cleanupArtifactFully scanning t_cube_snapshot via idx_cube_snapshot_rootfs_artifact.
+	const overlapArtifact = "rfs-concurrent-delete-overlap"
+	const snapOverlapA = "snap-overlap-a"
+	const snapOverlapB = "snap-overlap-b"
+	require.NoError(t, db.Create(&models.RootfsArtifact{
+		ArtifactID:              overlapArtifact,
+		TemplateSpecFingerprint: overlapArtifact,
+		Status:                  ArtifactStatusReady,
+	}).Error)
+	for _, id := range []string{snapOverlapA, snapOverlapB} {
+		require.NoError(t, db.Create(&models.SnapshotRecord{
+			SnapshotID:       id,
+			RootfsArtifactID: overlapArtifact,
+			Status:           StatusDeleting,
+		}).Error)
+	}
+
+	var notified atomic.Int32
+	oldNotify := requestTemplateCenterArtifactDelete
+	requestTemplateCenterArtifactDelete = func(context.Context, string) error {
+		notified.Add(1)
+		return nil
+	}
+	t.Cleanup(func() { requestTemplateCenterArtifactDelete = oldNotify })
+
+	// Release snapshot-A first so only snapshot-B still references the artifact.
+	overlapTargets := &templateCleanupTargets{ArtifactIDs: map[string]struct{}{overlapArtifact: {}}}
+	require.NoError(t, releaseSnapshotArtifactReferences(ctx, snapOverlapA, overlapTargets))
+
+	// Lock snapshot-B's row (same PRIMARY lock held by releaseSnapshotArtifactReferences
+	// immediately before updating rootfs_artifact_id).
+	txB := db.Begin()
+	require.NoError(t, txB.Error)
+	defer txB.Rollback()
+	var lockedB models.SnapshotRecord
+	require.NoError(t, txB.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("snapshot_id = ?", snapOverlapB).First(&lockedB).Error)
+
+	// Concurrently run snapshot-A's artifact cleanup: countArtifactReferencesTx
+	// must complete without blocking on snapshot-B's row lock and must preserve
+	// the artifact because snapshot-B has not released its reference yet.
+	cleanupDone := make(chan error, 1)
+	go func() {
+		cleanupDone <- cleanupArtifactFully(ctx, overlapArtifact, "cubebox", snapOverlapA)
+	}()
+	select {
+	case err := <-cleanupDone:
+		require.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		txB.Rollback()
+		<-cleanupDone
+		t.Fatal("cleanupArtifactFully blocked on snapshot-B row lock")
+	}
+	require.Zero(t, notified.Load())
+
+	var art models.RootfsArtifact
+	require.NoError(t, db.Where("artifact_id = ?", overlapArtifact).First(&art).Error)
+	require.Equal(t, ArtifactStatusReady, art.Status)
+
+	// Complete snapshot-B's reference release and commit without deadlock.
+	require.NoError(t, updateSnapshotFieldsTx(txB, snapOverlapB, map[string]any{
+		"rootfs_artifact_id":        "",
+		"cleanup_artifact_ids_json": `["` + overlapArtifact + `"]`,
+	}))
+	require.NoError(t, txB.Commit().Error)
+
+	// Now snapshot-B's artifact cleanup observes zero remaining references.
+	require.NoError(t, cleanupArtifactFully(ctx, overlapArtifact, "cubebox", snapOverlapB))
+	require.Equal(t, int32(1), notified.Load())
+	require.NoError(t, db.Where("artifact_id = ?", overlapArtifact).First(&art).Error)
+	require.Equal(t, ArtifactStatusCleanupPending, art.Status)
+
+	// Concurrent fan-out deletion of 10 snapshots sharing one RootFS artifact.
+	const sharedArtifact = "rfs-concurrent-delete-fanout"
+	const workers = 10
+	require.NoError(t, db.Create(&models.RootfsArtifact{
+		ArtifactID:              sharedArtifact,
+		TemplateSpecFingerprint: sharedArtifact,
+		Status:                  ArtifactStatusReady,
+	}).Error)
+	snapIDs := make([]string, workers)
+	for i := 0; i < workers; i++ {
+		snapIDs[i] = fmt.Sprintf("snap-concurrent-del-%02d", i)
+		require.NoError(t, db.Create(&models.SnapshotRecord{
+			SnapshotID:       snapIDs[i],
+			RootfsArtifactID: sharedArtifact,
+			Status:           StatusDeleting,
+		}).Error)
+	}
+
+	notified.Store(0)
+	start := make(chan struct{})
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for i, snapID := range snapIDs {
+		i, snapID := i, snapID
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			targets := &templateCleanupTargets{ArtifactIDs: map[string]struct{}{sharedArtifact: {}}}
+			if err := releaseSnapshotArtifactReferences(ctx, snapID, targets); err != nil {
+				errs[i] = fmt.Errorf("release %s: %w", snapID, err)
+				return
+			}
+			if err := cleanupArtifactFully(ctx, sharedArtifact, "cubebox", snapID); err != nil {
+				errs[i] = fmt.Errorf("cleanup artifact %s: %w", snapID, err)
+				return
+			}
+			if err := cleanupTemplateMetadata(ctx, snapID); err != nil {
+				errs[i] = fmt.Errorf("cleanup metadata %s: %w", snapID, err)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	for _, err := range errs {
+		require.NoError(t, err)
+	}
+	// Multiple workers may observe remaining==0 before TC removes the
+	// CLEANUP_PENDING row; notification is idempotent, so require at least one.
+	require.GreaterOrEqual(t, notified.Load(), int32(1))
+	var fanoutArt models.RootfsArtifact
+	require.NoError(t, db.Where("artifact_id = ?", sharedArtifact).First(&fanoutArt).Error)
+	require.Equal(t, ArtifactStatusCleanupPending, fanoutArt.Status)
+
+	var remainingSnaps int64
+	require.NoError(t, db.Model(&models.SnapshotRecord{}).
+		Where("snapshot_id IN ?", snapIDs).Count(&remainingSnaps).Error)
+	require.Zero(t, remainingSnaps)
+}
+
+func testRedoArtifactSharedConcurrentSnapshotCreate(t *testing.T, db *gorm.DB) {
+	if db.Dialector.Name() == "sqlite" {
+		return
+	} // SQLite has no row locks.
+
+	ctx := context.Background()
+	const artifactID = "rfs-redo-concurrent-snapshot"
+	const ownerTemplateID = "tpl-redo-owner"
+	require.NoError(t, db.Create(&models.RootfsArtifact{
+		ArtifactID:              artifactID,
+		TemplateSpecFingerprint: artifactID,
+		Status:                  ArtifactStatusReady,
+	}).Error)
+	require.NoError(t, db.Create(&models.TemplateDefinition{
+		TemplateID:       ownerTemplateID,
+		InstanceType:     "cubebox",
+		Status:           StatusReady,
+		RootfsArtifactID: artifactID,
+		RequestJSON:      "{}",
+	}).Error)
+
+	tx := db.Begin()
+	require.NoError(t, tx.Error)
+	defer tx.Rollback()
+
+	req := &sandboxtypes.CreateCubeSandboxReq{
+		Annotations: map[string]string{constants.CubeAnnotationRootfsArtifactID: artifactID},
+	}
+	require.NoError(t, createSnapshotTx(ctx, tx, "snap-redo-concurrent", req, "cubebox", "v2", nil))
+
+	const callbackName = "test:redo-artifact-shared-query-entered"
+	queryEntered := make(chan struct{})
+	var enteredOnce sync.Once
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register(callbackName, func(qtx *gorm.DB) {
+		if qtx.Statement.Table == constants.RootfsArtifactTableName ||
+			strings.HasPrefix(qtx.Statement.Table, constants.TemplateReplicaTableName) {
+			enteredOnce.Do(func() { close(queryEntered) })
+		}
+	}))
+	defer db.Callback().Query().Remove(callbackName)
+
+	type redoRes struct {
+		shared bool
+		err    error
+	}
+	done := make(chan redoRes, 1)
+	go func() {
+		shared, err := redoArtifactShared(ctx, artifactID, ownerTemplateID)
+		done <- redoRes{shared: shared, err: err}
+	}()
+
+	select {
+	case <-queryEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("redoArtifactShared did not reach its reference query")
+	}
+
+	select {
+	case res := <-done:
+		t.Fatalf("redoArtifactShared bypassed an uncommitted snapshot reference: shared=%v err=%v", res.shared, res.err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	require.NoError(t, tx.Commit().Error)
+
+	select {
+	case res := <-done:
+		require.NoError(t, res.err)
+		require.True(t, res.shared, "redoArtifactShared must observe the concurrently committed snapshot")
+	case <-time.After(5 * time.Second):
+		t.Fatal("redoArtifactShared did not resume after snapshot commit")
+	}
 }

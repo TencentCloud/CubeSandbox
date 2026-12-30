@@ -25,6 +25,36 @@ service ShimExtService {
 	// The call is synchronous: on success the mount is visible in the
 	// container. There is no detach RPC in v1.
 	rpc HotplugVirtioFs(HotplugVirtioFsRequest) returns (HotplugVirtioFsResponse);
+
+	// SnapshotPause pauses the sandbox VM for a snapshot and arms a freeze
+	// lease so an abandoned Cubelet cannot leave the guest paused forever.
+	// It is the first step of the fork-based snapshot sequence:
+	// SnapshotPause -> Snapshot -> SnapshotResume.
+	rpc SnapshotPause(SnapshotPauseRequest) returns (SnapshotPauseResponse);
+
+	// Snapshot captures the paused VM (state + memory) using the VMM
+	// fork-based snapshot path. The call blocks until the forked memory
+	// dump has finished (VMM SnapshotComplete / SnapshotFail) and returns
+	// the number of bytes written. The VM stays paused until
+	// SnapshotResume; SnapshotResume is allowed while the dump is running.
+	rpc Snapshot(SnapshotRequest) returns (SnapshotResponse);
+
+	// SnapshotResume resumes a VM paused by SnapshotPause/Snapshot. It is
+	// allowed while a forked dump is writing its memory image. If it
+	// arrives before the Snapshot RPC has started, or while the VMM
+	// Snapshot call is still being issued, it waits for that step to finish
+	// (an unstarted pause is released after a bounded wait) and then
+	// resumes the VM; it never resumes under an in-flight VmSnapshot.
+	rpc SnapshotResume(SnapshotResumeRequest) returns (SnapshotResumeResponse);
+
+	// SnapshotRenew extends the freeze lease kept by SnapshotPause/Snapshot
+	// while Cubelet is still doing rootfs commit work.
+	rpc SnapshotRenew(SnapshotRenewRequest) returns (SnapshotRenewResponse);
+
+	// PauseSnapshotResume resumes a VM kept paused by the PauseToSnapshot
+	// Update action with `keep_vm=true`. Used when a post-freeze pause step
+	// fails and the live guest should continue running.
+	rpc PauseSnapshotResume(PauseSnapshotResumeRequest) returns (PauseSnapshotResumeResponse);
 }
 
 message HotplugVirtioFsRequest {
@@ -57,4 +87,54 @@ message HotplugVirtioFsResponse {
 	// Guest path where the virtiofs is mounted before it is bound into
 	// the container (/run/virtiofs/<tag>).
 	string guest_mount_point = 1;
+}
+
+message SnapshotPauseRequest {
+	// Identifies the snapshot transaction; every later Snapshot/SnapshotResume
+	// call must carry the same id.
+	string snapshot_id = 1;
+}
+
+message SnapshotPauseResponse {}
+
+message SnapshotRequest {
+	// Same snapshot id passed to SnapshotPause.
+	string snapshot_id = 1;
+	// Host directory (absolute path or file:// URL) for the snapshot package.
+	// metadata.json is written here, while the VMM writes config.json,
+	// state.json and the default memory image under <destination>/snapshot
+	// (the memory image goes to memory_vol_url when it is set).
+	string destination_url = 2;
+	// Optional CubeCow/device URL for the guest memory image.
+	string memory_vol_url = 3;
+	// Snapshot type: "full" (default), "incremental", "soft-dirty",
+	// "sparse-full". Empty defaults to full.
+	string snapshot_type = 4;
+}
+
+message SnapshotResponse {
+	// Bytes of guest memory the forked dump child wrote into the image.
+	uint64 written_bytes = 1;
+}
+
+message SnapshotResumeRequest {
+	string snapshot_id = 1;
+}
+
+message SnapshotResumeResponse {}
+
+message SnapshotRenewRequest {
+	string snapshot_id = 1;
+}
+
+message SnapshotRenewResponse {}
+
+message PauseSnapshotResumeRequest {}
+
+message PauseSnapshotResumeResponse {
+	// True when this call actually resumed a VM that was kept paused by
+	// PauseToSnapshot(keep_vm=true). False when the sandbox was already
+	// running (nothing was paused, e.g. PauseToSnapshot failed before the
+	// guest was frozen): callers must not report a rollback in that case.
+	bool resumed = 1;
 }

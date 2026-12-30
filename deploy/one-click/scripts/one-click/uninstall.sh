@@ -398,6 +398,17 @@ report_s3lvol_nvme_leftovers() {
   done < <(cubes3lvol_rcow_nvme_nqns "${1:-/sys/class/nvme}")
 }
 
+remove_cube_egress_export_pin() {
+  local pin="/sys/fs/bpf/cube-egress/ingress_sessions"
+  local dir="/sys/fs/bpf/cube-egress"
+  if [[ -e "${pin}" ]]; then
+    rm -f "${pin}" || warn "failed to remove CubeEgress export pin ${pin}"
+  fi
+  if [[ -d "${dir}" ]]; then
+    rmdir "${dir}" 2>/dev/null || warn "failed to remove CubeEgress bpffs directory ${dir}"
+  fi
+}
+
 remove_data() {
   local path
   assert_no_s3lvol_target || die "refusing to delete data while the CubeS3lvol target is still running"
@@ -525,6 +536,7 @@ check_installation() {
     /data/log/CubeVmm /data/log/CubeAPI /data/log/CubeOps /data/log/CubeMaster \
     /data/log/CubeTemplateCenter /data/log/cube-egress /data/log/cube-proxy \
     /data/log/cubestor
+  check_path_glob bpf /sys/fs/bpf/cube-egress/ingress_sessions /sys/fs/bpf/cube-egress
   check_path_glob binary /usr/local/bin/containerd-shim-cube-rs \
     /usr/local/bin/cube-runtime /usr/local/bin/cubecli /usr/local/bin/cubevsmapdump \
     /usr/local/bin/cubemastercli /usr/local/bin/cubeopscli \
@@ -562,6 +574,7 @@ uninstall() {
   log "[5/6] unmounting CubeSandbox mounts and removing data"
   assert_no_s3lvol_target || die "refusing to delete data while the CubeS3lvol target is still running"
   unmount_cube_mounts
+  remove_cube_egress_export_pin
   remove_data
 
   log "[6/6] checking for unexpected leftovers"

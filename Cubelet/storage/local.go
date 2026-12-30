@@ -122,7 +122,7 @@ var (
 	defaultPoolTriggerIntervalInMs = 1000
 	defaultWarningPercent          = 100
 	defaultFormatSize              = "1Gi"
-	defaultCmdTimeout              = 3 * time.Second
+	defaultCmdTimeout              = 30 * time.Second
 
 	unifiedStorageSize        = resource.MustParse(defaultFormatSize)
 	otherFormatSize           = "othersv2"
@@ -788,9 +788,14 @@ func (l *local) Init(ctx context.Context, opts *workflow.InitInfo) error {
 			switch {
 			case err == nil:
 				// InitHost resets the node to zero live sandboxes; do not consult
-				// cubeboxAPI so pre-reset rows can never create ghost memory refs.
+				// cubeboxAPI so pre-reset rows can never create ghost refs.
 				// Any surviving tmpfs attachments still load and drain via TTL.
 				if err := l.initCubestorMemoryFor(cubestor, false); err != nil {
+					_ = cubestor.Close(context.Background())
+					l.cubestorManager = nil
+					return err
+				}
+				if err := l.initCubestorImageFor(cubestor, false); err != nil {
 					_ = cubestor.Close(context.Background())
 					l.cubestorManager = nil
 					return err
@@ -1779,6 +1784,7 @@ func (l *local) Destroy(ctx context.Context, opts *workflow.DestroyContext) (err
 	}
 	if hybrid, ok := l.cubestorManager.(*HybridStore); ok {
 		hybrid.releaseSandboxMemory(opts.SandboxID, "")
+		hybrid.releaseSandboxImage(opts.SandboxID)
 	}
 	if workflow.RetainFor(opts).Storage {
 		// The guest crashed without unmounting. Repair the retained ext4 and

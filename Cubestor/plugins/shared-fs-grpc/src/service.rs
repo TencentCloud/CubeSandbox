@@ -16,14 +16,15 @@
 //! Forwards shared-volume file operations onto one local directory.
 
 use std::collections::HashMap;
+use std::ffi::{CStr, CString};
 use std::fs;
 use std::io;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use crate::fd_reopen::{open_at, StableFd};
+use crate::fd_reopen::{io_error_to_errno, open_at, StableDir, StableFd};
 
 use tonic::{Request, Response, Status};
 
@@ -31,18 +32,40 @@ use crate::proto::shared_fs_server::SharedFs;
 use crate::proto::{
     CapabilitiesResponse, CreateVolumeRequest, Empty, Errno, GetSizeRequest, GetSizeResponse,
     ListVolumesResponse, LockVolumeRequest, OpenVolumeRequest, OpenVolumeResponse, ReadAtRequest,
-    ReadAtResponse, RemoveVolumeRequest, RemoveVolumeResponse, SetSizeRequest, VolumeRequest,
-    WriteAtRequest, WriteAtResponse, ZeroRangeRequest,
+    ReadAtResponse, RemoveVolumeRequest, RemoveVolumeResponse, RenameVolumeNoReplaceRequest,
+    SetSizeRequest, VolumeRequest, WriteAtRequest, WriteAtResponse, ZeroRangeRequest,
 };
 
 pub const CAP_FALLBACK: u32 = 1;
+/// The server implements atomic rename; the filesystem may still return ENOTSUP.
+pub const CAP_RENAME_NOREPLACE: u32 = 1 << 1;
+pub(crate) const IMPORT_PREFIX: &str = ".import.";
 const NAME_MAX: usize = 256;
 const MAX_READ_LEN: u32 = 4 * 1024 * 1024;
 
 pub struct FsService {
-    dir: Arc<StableFd>,
+    dir: Arc<StableDir>,
     next: AtomicU64,
     volumes: RwLock<HashMap<u64, Arc<StableFd>>>,
+}
+
+fn initial_volume_id() -> u64 {
+    let mut bytes = [0u8; 4];
+    // SAFETY: `SYS_getrandom` writes up to `bytes.len()` random bytes into `bytes`.
+    let rc = unsafe { libc::syscall(libc::SYS_getrandom, bytes.as_mut_ptr(), bytes.len(), 0u32) };
+    let mut prefix = if rc == 4 {
+        u32::from_ne_bytes(bytes)
+    } else {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        ((nanos ^ (nanos >> 32)) as u32) ^ std::process::id().wrapping_mul(0x9e37_79b9)
+    };
+    if prefix == 0 {
+        prefix = 1;
+    }
+    (u64::from(prefix) << 32) | 1
 }
 
 impl FsService {
@@ -54,15 +77,10 @@ impl FsService {
                 "shared directory is not a directory",
             ));
         }
-        let io = StableFd::open(
-            dir,
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            0,
-            true,
-        )?;
+        let io = StableDir::open(dir)?;
         Ok(Self {
             dir: Arc::new(io),
-            next: AtomicU64::new(1),
+            next: AtomicU64::new(initial_volume_id()),
             volumes: RwLock::new(HashMap::new()),
         })
     }
@@ -105,7 +123,7 @@ fn ok_errno() -> Errno {
 }
 
 fn io_errno(error: io::Error) -> Errno {
-    errno(error.raw_os_error().unwrap_or(libc::EIO), error.to_string())
+    errno(io_error_to_errno(&error), error.to_string())
 }
 
 fn valid_name(name: &str) -> bool {
@@ -126,7 +144,7 @@ impl SharedFs for FsService {
         Ok(Response::new(CapabilitiesResponse {
             errno: 0,
             message: String::new(),
-            caps: CAP_FALLBACK,
+            caps: CAP_FALLBACK | CAP_RENAME_NOREPLACE,
         }))
     }
 
@@ -134,17 +152,38 @@ impl SharedFs for FsService {
         &self,
         _request: Request<Empty>,
     ) -> Result<Response<ListVolumesResponse>, Status> {
-        let dir = self.dir.path().to_path_buf();
+        let dir = Arc::clone(&self.dir);
         let res = tokio::task::spawn_blocking(move || -> Result<Vec<String>, Errno> {
+            let owned = dir.open_dir_for_list().map_err(io_errno)?;
+            let fd = owned.into_raw_fd();
+            // SAFETY: `fd` is a valid open directory descriptor transferred to `fdopendir`.
+            let directory = unsafe { libc::fdopendir(fd) };
+            if directory.is_null() {
+                // SAFETY: `fdopendir` failed so ownership of `fd` remains with us.
+                unsafe { libc::close(fd) };
+                return Err(io_errno(io::Error::last_os_error()));
+            }
             let mut names = Vec::new();
-            let entries = fs::read_dir(&dir).map_err(io_errno)?;
-            for entry in entries {
-                let entry = entry.map_err(io_errno)?;
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else {
+            loop {
+                // SAFETY: Resetting thread-local errno before `readdir` distinguishes EOF from error.
+                unsafe { *libc::__errno_location() = 0 };
+                // SAFETY: `directory` is exclusively owned by this call until `closedir`.
+                let entry = unsafe { libc::readdir(directory) };
+                if entry.is_null() {
+                    // SAFETY: Reading thread-local errno and closing `directory` once.
+                    let err = unsafe { *libc::__errno_location() };
+                    unsafe { libc::closedir(directory) };
+                    if err != 0 {
+                        return Err(errno(err, "readdir shared directory failed"));
+                    }
+                    break;
+                }
+                // SAFETY: `entry` is non-null and `d_name` is NUL-terminated per POSIX.
+                let c_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+                let Ok(name) = c_name.to_str() else {
                     continue;
                 };
-                if valid_name(name) {
+                if valid_name(name) && !name.starts_with(IMPORT_PREFIX) {
                     names.push(name.to_string());
                 }
             }
@@ -192,14 +231,13 @@ impl SharedFs for FsService {
             }) | libc::O_CLOEXEC
                 | libc::O_NOCTTY
                 | libc::O_NOFOLLOW;
-            let path = dir.path().join(&name);
-            let fd = dir
-                .with_fd(|dirfd| open_at(dirfd, &name, flags, 0))
+            let (fd, mount_gen) = dir
+                .with_fd_verify_enoent(|dirfd| open_at(dirfd, &name, flags, 0))
                 .map_err(|error| {
                     let err = io_errno(error);
                     errno(err.errno, format!("open {name}: {}", err.message))
                 })?;
-            StableFd::adopt(fd, path, flags, false).map_err(io_errno)
+            StableFd::adopt_in_dir(fd, dir, name, flags, mount_gen).map_err(io_errno)
         })
         .await
         .map_err(|err| Status::internal(format!("blocking task failed: {err}")))?;
@@ -365,13 +403,13 @@ impl SharedFs for FsService {
         let created = tokio::task::spawn_blocking(move || -> Result<StableFd, Errno> {
             let flags =
                 libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW;
-            let path = dir.path().join(&name);
             let opened = dir
                 .with_fd(|dirfd| open_at(dirfd, &name, flags, 0o644))
                 .map_err(|error| {
                     let err = io_errno(error);
                     errno(err.errno, format!("create {name}: {}", err.message))
                 })?;
+            let mount_gen = dir.current_mount_gen();
             // SAFETY: `opened` is a freshly created regular file owned exclusively here.
             if unsafe { libc::ftruncate(opened.as_raw_fd(), size_bytes as libc::off_t) } != 0 {
                 let err = io_errno(io::Error::last_os_error());
@@ -379,7 +417,7 @@ impl SharedFs for FsService {
                 let _ = dir.with_fd(|dirfd| unlink_name(dirfd, &name));
                 return Err(err);
             }
-            StableFd::adopt(opened, path, flags, false).map_err(io_errno)
+            StableFd::adopt_in_dir(opened, dir, name, flags, mount_gen).map_err(io_errno)
         })
         .await
         .map_err(|err| Status::internal(format!("blocking task failed: {err}")))?;
@@ -420,20 +458,39 @@ impl SharedFs for FsService {
         let res = tokio::task::spawn_blocking(move || -> (Errno, bool) {
             match dir.with_fd(|dirfd| stat_and_unlink(dirfd, &name)) {
                 Ok(true) => (ok_errno(), true),
-                Ok(false) => (ok_errno(), false),
-                Err(error) => {
-                    if error.kind() == io::ErrorKind::InvalidInput && error.raw_os_error().is_none()
-                    {
-                        (errno(libc::EINVAL, error.to_string()), false)
+                Ok(false) => {
+                    if !dir.is_mount_currently_healthy() {
+                        (errno(libc::ENOTCONN, "shared mount unavailable"), false)
                     } else {
-                        (io_errno(error), false)
+                        (ok_errno(), false)
                     }
                 }
+                Err(error) => (io_errno(error), false),
             }
         })
         .await
         .map_err(|err| Status::internal(format!("blocking task failed: {err}")))?;
         reply(res.0, res.1)
+    }
+
+    async fn rename_volume_no_replace(
+        &self,
+        request: Request<RenameVolumeNoReplaceRequest>,
+    ) -> Result<Response<Errno>, Status> {
+        let RenameVolumeNoReplaceRequest { src, dst } = request.into_inner();
+        if !valid_name(&src) || !valid_name(&dst) {
+            return Ok(Response::new(errno(libc::EINVAL, "invalid volume name")));
+        }
+        let dir = Arc::clone(&self.dir);
+        let src = CString::new(src).expect("valid_name excludes NUL");
+        let dst = CString::new(dst).expect("valid_name excludes NUL");
+        let result = tokio::task::spawn_blocking(move || dir.rename_noreplace(&src, &dst))
+            .await
+            .map_err(|err| Status::internal(format!("blocking task failed: {err}")))?;
+        Ok(Response::new(match result {
+            Ok(()) => ok_errno(),
+            Err(error) => io_errno(error),
+        }))
     }
 
     async fn set_size(&self, request: Request<SetSizeRequest>) -> Result<Response<Errno>, Status> {
@@ -684,6 +741,45 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[tokio::test]
+    async fn rename_validates_both_names_before_the_syscall() {
+        let dir = temp_dir("rename");
+        let svc = FsService::open(&dir).unwrap();
+        let long = "x".repeat(NAME_MAX);
+        for invalid in ["", ".", "..", "../escape", "a/b", "nul\0byte", &long] {
+            for (src, dst) in [(invalid, "vol"), ("vol", invalid)] {
+                let request = RenameVolumeNoReplaceRequest {
+                    src: src.into(),
+                    dst: dst.into(),
+                };
+                let response = svc
+                    .rename_volume_no_replace(Request::new(request))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(response.errno, libc::EINVAL, "{src:?} -> {dst:?}");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn server_listing_hides_only_the_import_prefix() {
+        let dir = temp_dir("list");
+        for name in [".import.", ".import.pending", ".import", "vol.import.1"] {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+        let svc = FsService::open(&dir).unwrap();
+        let response = svc
+            .list_volumes(Request::new(Empty {}))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.errno, 0);
+        assert_eq!(response.names, [".import", "vol.import.1"]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

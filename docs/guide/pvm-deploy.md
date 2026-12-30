@@ -190,11 +190,11 @@ curl -sL https://github.com/tencentcloud/CubeSandbox/raw/master/deploy/one-click
 
 ### Option B: Manual Download
 
-Download `cube-sandbox-one-click-<sha>.tar.gz` from [GitHub Releases](https://github.com/TencentCloud/CubeSandbox/releases), extract it, and pass the environment variable inline:
+Download `cube-sandbox-one-click-<version>-amd64.tar.gz` (PVM is x86_64-only) from [GitHub Releases](https://github.com/TencentCloud/CubeSandbox/releases), extract it, and pass the environment variable inline:
 
 ```bash
-tar -xzf cube-sandbox-one-click-<sha>.tar.gz
-cd cube-sandbox-one-click-<sha>
+tar -xzf cube-sandbox-one-click-<version>-amd64.tar.gz
+cd cube-sandbox-one-click-<version>-amd64
 
 # The extracted directory contains no .env file, so the env variable takes effect
 CUBE_PVM_ENABLE=1 ./install.sh

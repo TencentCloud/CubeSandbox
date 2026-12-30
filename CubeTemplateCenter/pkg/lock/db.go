@@ -16,11 +16,6 @@
 //   - Connection drop auto-releases (no redisson watchdog / fencing token)
 //   - CubeMaster already uses them for GC / schema migration (consistency)
 //   - Redis is a cache layer; making it a consistency dependency hurts HA
-//
-// TODO(templatecenter): no unit tests yet. Needs coverage (both mysql and
-// postgres dialect branches) for: acquire/release round-trip, concurrent
-// contention (second session must fail to acquire), and PinConn/
-// DiscardPinnedSession actually sharing/discarding one physical connection.
 package lock
 
 import (
@@ -175,23 +170,31 @@ func ReleaseSessionLock(sess *gorm.DB, name string) (bool, error) {
 }
 
 // PinConn returns a *gorm.DB pinned to a single *sql.Conn so that
-// TrySessionLock / ReleaseSessionLock share the same session. The caller
-// MUST close the returned sql.Conn (or use DiscardPinnedSession on error)
-// to return it to the pool.
+// TrySessionLock and ReleaseSessionLock share the same session. It uses
+// context.Background() for both the pool wait and the returned session.
+// Prefer WithBuildLock or WithReconcileLock for cancellation-aware acquisition
+// and automatic cleanup.
 //
-// Typical usage:
-//
-//	conn, sess, err := lock.PinConn(db)
-//	if err != nil { return err }
-//	defer conn.Close()
-//	ok, err := lock.TrySessionLock(sess, name)
-//	...
+// Before closing the connection, release any acquired lock on the same session
+// using PinnedSessionWithContext with a timeout independent of caller cancellation.
+// If acquisition or release leaves ownership uncertain, call DiscardPinnedSession
+// before closing so the connection cannot return to the pool holding a lock.
 func PinConn(db *gorm.DB) (*sql.Conn, *gorm.DB, error) {
+	return pinConnContext(context.Background(), db)
+}
+
+func pinConnContext(ctx context.Context, db *gorm.DB) (*sql.Conn, *gorm.DB, error) {
+	if db == nil {
+		return nil, nil, errors.New("pin conn: nil db")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	sqlDB, err := db.DB()
 	if err != nil {
 		return nil, nil, fmt.Errorf("pin conn: %w", err)
 	}
-	conn, err := sqlDB.Conn(context.Background())
+	conn, err := sqlDB.Conn(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("pin conn: %w", err)
 	}
@@ -209,7 +212,7 @@ func PinConn(db *gorm.DB) (*sql.Conn, *gorm.DB, error) {
 	//     pool through this one connection.
 	//
 	// CubeMaster's image_job_reconciler.go pins the same way.
-	sess := db.Session(&gorm.Session{NewDB: true}).WithContext(context.Background())
+	sess := db.Session(&gorm.Session{NewDB: true}).WithContext(ctx)
 	sess.Statement.ConnPool = conn
 	return conn, sess, nil
 }

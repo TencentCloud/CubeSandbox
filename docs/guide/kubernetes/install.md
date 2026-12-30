@@ -28,6 +28,7 @@ See [Sandbox lifecycle](../lifecycle.md) for node-local idle detection, upgrades
 | Tools | `kubectl`, Helm v3.10+ |
 | Storage | A usable StorageClass in the cluster |
 | Image pull | Nodes can reach the Internet to pull images |
+| Compute node kernel | Compute-node Linux kernel **≥ 5.4.259** for CubeEgress. See [Egress Proxy · Host kernel](../security-proxy.md#host-kernel). |
 
 ### Node roles
 

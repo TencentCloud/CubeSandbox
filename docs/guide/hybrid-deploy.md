@@ -7,6 +7,8 @@ This guide explains how to deploy CubeSandbox in a **hybrid topology**: the **co
 ::: tip Why Choose Hybrid Deployment?
 - **Cloud-native control plane operations**: `cube-master`, `cube-templatecenter`, `cube-api`, `cube-ops`, `cube-proxy`, and `cube-webui` run on Kubernetes, giving you multi-replica high availability, rolling upgrades, self-healing, observability, and standard Ingress / LoadBalancer integration out of the box.
 - **Zero Kubernetes coupling on the data plane**: Compute nodes run directly on physical machines or VMs without deploying privileged `cube-node` StatefulSets into Kubernetes. This avoids `hostNetwork` conflicts with CNI plugins (such as Cilium eBPF) or Pod Security Admission policies, and protects running sandboxes from kubelet eviction or Pod recreation.
+
+If you prefer simpler label-based deployment, see the [Production Deployment Selection Guide](./deployment-selection.md) and [Kubernetes Deployment](./kubernetes/).
 :::
 
 ::: warning Production Security Notice
@@ -48,7 +50,7 @@ Each physical machine or VM serving as a compute node must satisfy:
 - **Hardware specs**: Minimum **4 vCPU, 8 GiB RAM**, >= 50 GB system disk; for production, **16 vCPU, 32 GiB+ RAM** with a dedicated data disk is recommended.
 - **Filesystem (mandatory)**: `/data/cubelet` **must** be on an **XFS** filesystem (`df -T /data/cubelet` reports `xfs`). Otherwise `install-compute.sh` fails fast during preflight. For production, format and mount a dedicated data disk as XFS at `/data/cubelet`.
 - **Container runtime (mandatory)**: **Docker** installed and running (**Snap Docker is not supported** and rejected by preflight). Even though compute nodes run MicroVMs rather than Docker containers for sandboxes, `cube-egress` runs as a host-network Docker container.
-- **Kernel, cgroup & privileges**: Linux kernel **>= 5.4** (`uname -r`), cgroup v2 must have the `cpu` controller enabled (or use cgroup v1), and installation requires **root** privileges.
+- **Kernel, cgroup & privileges**: Linux kernel **>= 5.4** (`uname -r`), cgroup v2 must have the `cpu` controller enabled (or use cgroup v1), and installation requires **root** privileges. CubeEgress requires the compute-node kernel to be **>= 5.4.259**. See [Egress Proxy · Host kernel](./security-proxy.md#host-kernel).
 - **Version parity**: Use the **same release version** of the one-click bundle (`cube-sandbox-one-click-<version>-<arch>.tar.gz`) as the Helm Chart component images.
 
 ### 2.3 Network Connectivity & Port Matrix

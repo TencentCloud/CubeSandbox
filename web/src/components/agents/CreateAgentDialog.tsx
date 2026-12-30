@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Tencent. All rights reserved.
 
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as Dialog from '@radix-ui/react-dialog';
 import { X, Check, Wrench, TriangleAlert } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
+import {
+  getAgentTemplateSelection,
+  type AgentTemplateListState,
+} from '@/lib/agentTemplateSelection';
 import { AgentAvatar } from './AgentAvatar';
 import { useAgentStore } from '@/state/agentStore';
 import type { Agent, AgentEngine, AgentPersistenceMode } from '@/data/agents';
-import { agentHubApi, type AgentTemplateDto } from '@/api/client';
+import { agentHubApi } from '@/api/client';
 
 const DEFAULT_LLM_MODEL = 'deepseek/deepseek-v4-flash';
 
@@ -47,37 +51,43 @@ export function CreateAgentDialog({
   const [botId, setBotId] = useState('');
   const [secret, setSecret] = useState('');
   const [persistenceMode, setPersistenceMode] = useState<AgentPersistenceMode>('shared_files');
-  const [templates, setTemplates] = useState<AgentTemplateDto[]>([]);
+  const [templateList, setTemplateList] = useState<AgentTemplateListState>({ status: 'loading' });
   const [selectedTemplateId, setSelectedTemplateId] = useState('');
-  const [templatesLoading, setTemplatesLoading] = useState(false);
+  const [templateReloadKey, setTemplateReloadKey] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const templateStatusId = useId();
 
   useEffect(() => {
+    setTemplateList({ status: 'loading' });
     if (!open) return;
     let cancelled = false;
-    setTemplatesLoading(true);
     agentHubApi
       .listTemplates()
-      .then((items) => {
-        if (!cancelled) setTemplates(items);
+      .then((templates) => {
+        if (!cancelled) setTemplateList({ status: 'ready', templates });
       })
       .catch(() => {
-        if (!cancelled) setTemplates([]);
-      })
-      .finally(() => {
-        if (!cancelled) setTemplatesLoading(false);
+        if (!cancelled) setTemplateList({ status: 'error' });
       });
     return () => {
       cancelled = true;
     };
-  }, [open]);
+  }, [open, templateReloadKey]);
 
   useEffect(() => {
     if (open) setSelectedTemplateId(initialTemplateId);
   }, [initialTemplateId, open]);
 
-  const selectedTemplate = templates.find((template) => template.templateId === selectedTemplateId);
+  const templates = templateList.status === 'ready' ? templateList.templates : [];
+  const templateSelection = getAgentTemplateSelection(templateList, selectedTemplateId);
+  const selectedTemplate = templateSelection.template;
+  const templateMessage =
+    templateSelection.status === 'error' ||
+    templateSelection.status === 'empty' ||
+    templateSelection.status === 'unavailable'
+      ? t(`dialog.templateStatus.${templateSelection.status}`)
+      : null;
   const inheritedPersistenceMode = selectedTemplate?.persistenceMode;
   const effectivePersistenceMode = inheritedPersistenceMode ?? persistenceMode;
 
@@ -93,6 +103,7 @@ export function CreateAgentDialog({
   };
 
   const handleSubmit = async () => {
+    if (submitting || !selectedTemplate) return;
     const n = name.trim();
     if (!n) {
       setError(t('dialog.errors.nameRequired'));
@@ -105,7 +116,7 @@ export function CreateAgentDialog({
     const payload = {
       name: n,
       engine: 'openclaw' as const,
-      templateId: selectedTemplateId || undefined,
+      templateId: selectedTemplate.templateId,
       persistenceMode: effectivePersistenceMode,
       botId: botId.trim() || undefined,
       botSecret: secret.trim() || undefined,
@@ -229,17 +240,21 @@ export function CreateAgentDialog({
             </Section>
 
             {/* * 助手模板 */}
-            <Section label={t('dialog.sections.template')} hint={t('dialog.templateHint')}>
+            <Section label={t('dialog.sections.template')} hint={t('dialog.templateHint')} required>
               <select
-                value={selectedTemplateId}
-                disabled={submitting || templatesLoading}
+                value={selectedTemplate?.templateId ?? ''}
+                disabled={submitting || templateList.status !== 'ready' || templates.length === 0}
                 onChange={(e) => setSelectedTemplateId(e.target.value)}
+                required
+                aria-label={t('dialog.sections.template')}
+                aria-describedby={templateMessage ? templateStatusId : undefined}
+                aria-invalid={templateSelection.status === 'unavailable'}
                 className="h-10 w-full rounded-lg border border-border/60 bg-background px-3 text-sm text-foreground outline-none transition-colors focus:border-primary/60 focus:ring-2 focus:ring-primary/15 disabled:cursor-not-allowed disabled:opacity-50"
               >
-                <option value="">
-                  {templatesLoading
-                    ? t('dialog.templateLoading')
-                    : t('dialog.templateOptions.default')}
+                <option value="" disabled>
+                  {templateList.status === 'loading'
+                    ? t('dialog.templateStatus.loading')
+                    : t('dialog.templateStatus.unselected')}
                 </option>
                 {templates.map((template) => (
                   <option key={template.templateId} value={template.templateId}>
@@ -247,6 +262,26 @@ export function CreateAgentDialog({
                   </option>
                 ))}
               </select>
+              {templateMessage && (
+                <p
+                  id={templateStatusId}
+                  role="status"
+                  className="mt-2 text-xs text-muted-foreground"
+                >
+                  {templateMessage}
+                </p>
+              )}
+              {templateList.status === 'error' && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="mt-2"
+                  onClick={() => setTemplateReloadKey((key) => key + 1)}
+                >
+                  {t('dialog.actions.retryTemplates')}
+                </Button>
+              )}
               {selectedTemplate && (
                 <div className="mt-2 rounded-lg border border-border/60 bg-muted/20 p-3 text-xs">
                   <div className="font-medium text-foreground">
@@ -359,7 +394,7 @@ export function CreateAgentDialog({
             <Button
               size="sm"
               onClick={handleSubmit}
-              disabled={!name.trim() || submitting || !apiKeyConfigured}
+              disabled={!name.trim() || submitting || !apiKeyConfigured || !selectedTemplate}
               className="min-w-[88px]"
             >
               {submitting ? t('dialog.actions.submitting') : t('dialog.actions.submit')}

@@ -271,6 +271,9 @@ controlPlane:
     # CubeMaster -> Cubelet AppSnapshot RPC timeout. Increase for large
     # templates or slow networks/disks.
     appSnapshotTimeoutSeconds: 300
+    # Default restart policy for new sandboxes when not explicitly specified.
+    # Allowed: OnFailure, Never, Always.
+    defaultRestartPolicy: OnFailure
     # Empty picks automatically: inherits controlPlane.deploymentStrategy
     # (RollingUpdate) when not mounting a ReadWriteOnce PVC, and falls back to
     # Recreate when mounting an RWO PVC so a surge Pod never hangs on
@@ -1250,7 +1253,9 @@ cubeEgress:
       enabled: true
       path: /admin/v1/health
       port: 9091
-      initialDelaySeconds: 30
+      # CubeEgress waits up to 10s for the ingress_sessions pin. A missing
+      # pin does not block nginx; keep a short first-check delay for boot.
+      initialDelaySeconds: 90
       periodSeconds: 20
       failureThreshold: 6
   # Sidecar resource defaults. Guarantees each cube-egress instance gets a
@@ -1396,8 +1401,9 @@ cubeCubestor:
     # 4420 (nvme), 10809 (nbd), or 10810 (ublk). Override if it collides with
     # another host service.
     port: ""
-    # I/O queues per device for nvme (defaults to 4 when empty) and ublk
-    # (defaults to daemon default 8 when empty); ignored for nbd.
+    # Default per-volume I/O queues/connections for nvme, nbd, and ublk
+    # (1..=128; defaults to 4 when empty; runtime upper bound is
+    # min(online CPUs, worker threads)).
     ioQueues: ""
     # Kernel module parameters for NBD mode (applied on first modprobe nbd).
     nbdsMax: 1000
@@ -1405,7 +1411,8 @@ cubeCubestor:
     # Kernel module parameter for ublk mode (applied on first modprobe ublk_drv).
     ublksMax: 10240
   daemon:
-    threads: 16
+    # Leave commented out to let cubestord auto-derive worker threads from online CPUs (4x, clamped to 16..=256).
+    # threads: 16
     logLevel: info
     verifyCrc: false
     verifyPolicy: abort
@@ -1415,8 +1422,6 @@ cubeCubestor:
     reclaimLowMB: 10240
     reclaimHighMB: 102400
     reclaimInterval: 60
-    sharedFallbackLow: ""
-    sharedFallbackHigh: ""
     sharedCache: ""
     sharedCacheMaxIo: ""
     # Optional [cli] sync throttling (e.g. syncBandwidth: "200M").
@@ -1641,6 +1646,18 @@ hostPaths:
   # /run/vc/vm/{id}/chapi and /run/vc/vm/{id}/cube.sock need this tree to
   # remain on a filesystem that is not torn down with the Pod overlay.
   runVc: /data/cubelet/run/vc
+
+# Register externally deployed volume drivers on CubeMaster and Cubelet.
+# Packaged drivers are registered first (s3 remains the default driver).
+# Each role selects its transport by setting either socketPath (rpc) or
+# binaryPath (binary); master and node may use different transports.
+volumePlugins:
+  extra: []
+  # - name: myfs
+  #   master:
+  #     socketPath: myfs-controller.myfs.svc:9200
+  #   node:
+  #     binaryPath: /data/cube-shared/plugins/myfs-node
 
 # COS volume plugin credentials (volume-cos.conf). Plugin binaries ship in
 # cube-master / cubelet images; this Secret mounts the conf next to them.

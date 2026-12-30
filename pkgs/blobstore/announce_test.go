@@ -6,6 +6,7 @@ package blobstore
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -59,5 +60,29 @@ func TestAnnounceBackendS3MarkerAllowsFS(t *testing.T) {
 	}
 	if string(got) != "fs\n" {
 		t.Fatalf("marker = %q", got)
+	}
+}
+
+func TestAnnounceBackendEmptyMarkerRepaired(t *testing.T) {
+	root := t.TempDir()
+	path := backendMarkerPath(root)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte{}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := AnnounceBackend(root, "fs"); err != nil {
+		t.Fatalf("announce over empty marker: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "fs\n" {
+		t.Fatalf("marker = %q, want %q", got, "fs\n")
+	}
+	if err := AnnounceBackend(root, "s3"); err == nil {
+		t.Fatal("expected mismatch error after empty marker repaired")
 	}
 }

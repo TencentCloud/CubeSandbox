@@ -49,15 +49,15 @@
 --               policies. This lets local tests exercise the full
 --               admin → access_phase path without needing an
 --               external admin server.
---   "pending" — bootstrap fetch in flight (init_worker scheduled
---               a timer that hasn't completed). Fail CLOSED: return
---               403. CubeEgress is the outbound security boundary
---               for untrusted sandbox code, so serving traffic
---               without policies would let a sandbox bypass
---               host/SNI/method/path controls during every startup
---               or restart window. bootstrap.lua's own header says
---               cube-egress MUST NOT serve data-plane traffic
---               without policies; this gate enforces that invariant.
+--   "pending" — bootstrap fetch in flight on a cold start
+--               (init_worker scheduled a timer that hasn't
+--               completed). Fail CLOSED: return 403. CubeEgress is
+--               the outbound security boundary for untrusted
+--               sandbox code, so serving traffic without policies
+--               would let a sandbox bypass host/SNI/method/path
+--               controls during every startup window. An nginx
+--               reload keeps ready/skipped: policy_store already
+--               holds the last successful dump.
 --   "unknown" — meta_store unavailable (shouldn't happen). Same
 --               fail-closed as "pending"; a missing meta_store means
 --               we also can't safely look up policies.
@@ -70,6 +70,7 @@
 local policy = require "policy"
 local port_scheme = require "port_scheme"
 local metrics = require "metrics"
+local bpf_session = require "bpf_session"
 
 local _M = {}
 
@@ -78,6 +79,17 @@ local _M = {}
 local function lower(s)
     if type(s) ~= "string" then return nil end
     return string.lower(s)
+end
+
+-- Rules are stored without a trailing DNS dot. Strip one from the request
+-- Host/SNI so a.vip.com. matches the same L7 identity as a.vip.com.
+local function strip_trailing_dot(s)
+    if type(s) ~= "string" or s == "" then return s end
+    if string.sub(s, -1) == "." then
+        s = string.sub(s, 1, -2)
+    end
+    if s == "" then return nil end
+    return s
 end
 
 -- Strip an optional ":port" off an HTTP Host header for comparison.
@@ -98,22 +110,58 @@ local function suffix_match(s, suffix)
     return string.sub(s, sl - fl + 1) == suffix
 end
 
+-- Request Host/SNI are stripped in build_ctx(); stored rules are canonicalized
+-- on put(). Matching only lowercases and treats "1.2.3.4/32" as "1.2.3.4" so a
+-- leftover /32 spelling still names the same L7 identity as the request IP.
+local function canonical_l7_identity(s)
+    s = lower(s)
+    if not s or s == "" then return s end
+    local ip = string.match(s, "^(%d+%.%d+%.%d+%.%d+)/32$")
+    if ip then return ip end
+    return s
+end
+
 local function domain_match(pattern, value)
-    pattern = lower(pattern)
-    value = lower(value)
+    pattern = canonical_l7_identity(pattern)
+    value = canonical_l7_identity(value)
     if not pattern or not value or value == "" then return false end
     -- Standalone "*" matches any non-empty identity, including IP literals.
-    -- One trailing dot is ignored so "*." is the same token. This is not the
-    -- leading "*." wildcard, which still excludes the apex.
-    local star = pattern
-    if string.sub(star, -1) == "." then star = string.sub(star, 1, -2) end
-    if star == "*" then return true end
+    -- This is not the leading "*." wildcard, which still excludes the apex.
+    if pattern == "*" then return true end
     -- Match cubevs DNS allow semantics: only leading "*." is a wildcard,
     -- and it matches subdomains only, not the apex domain.
     if string.sub(pattern, 1, 2) == "*." and #pattern > 2 then
         return suffix_match(value, string.sub(pattern, 2))
     end
     return pattern == value
+end
+
+-- True when SNI, Host, or destination IP matches any L7 rule identity.
+-- Catch-all "*" matches IP literals, so those requests stay on the L7 path.
+local function identity_is_l7_target(p, ctx)
+    if type(p) ~= "table" or type(p.rules) ~= "table" then
+        return false
+    end
+    local identities = { ctx.sni, ctx.host, ctx.dst_ip }
+    for _, r in ipairs(p.rules) do
+        local m = r.match
+        if type(m) == "table" then
+            local patterns = { m.sni, m.host }
+            for i = 1, 2 do
+                local pattern = patterns[i]
+                if type(pattern) == "string" and pattern ~= "" then
+                    for j = 1, 3 do
+                        local identity = identities[j]
+                        if type(identity) == "string" and identity ~= "" and
+                            domain_match(pattern, identity) then
+                            return true
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return false
 end
 
 local function path_match(pattern, value)
@@ -309,8 +357,9 @@ local function build_ctx()
     local dst_ip = ngx.var.server_addr
     return {
         sandbox_ip   = ngx.var.remote_addr,
-        sni          = ngx.var.ssl_server_name,    -- nil for :8080 plain HTTP
-        host         = host_without_port(ngx.var.http_host),
+        sandbox_port = tonumber(ngx.var.remote_port),
+        sni          = strip_trailing_dot(ngx.var.ssl_server_name),    -- nil for :8080 plain HTTP
+        host         = strip_trailing_dot(host_without_port(ngx.var.http_host)),
         method       = ngx.var.request_method,
         path         = ngx.var.uri,
         dst_ip       = dst_ip,
@@ -509,6 +558,15 @@ function _M.decide()
         end
     end
 
+    -- No L7 rule matched. If this request is not itself an L7 target,
+    -- honour the L3 verdict CubeVS stamped on the ingress session: a shared
+    -- destination IP learned by another domain must not narrow allow_out.
+    if not identity_is_l7_target(p, ctx) and
+        bpf_session.l3_fallback_allowed(ctx.sandbox_ip, ctx.sandbox_port, ctx.dst_ip, ctx.dst_port) then
+        decision.reason = "l3_fallback"
+        return allow(decision)
+    end
+
     -- No rule matched and policy provided no default → deny.
     decision.security_event = true
     return deny("no_rule_match", decision)
@@ -516,5 +574,7 @@ end
 
 -- Exposed for unit-testing the matcher in isolation.
 _M._rule_matches = rule_matches
+_M._identity_is_l7_target = identity_is_l7_target
+_M._domain_match = domain_match
 
 return _M
