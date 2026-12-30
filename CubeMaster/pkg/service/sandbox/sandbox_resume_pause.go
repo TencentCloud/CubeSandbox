@@ -835,7 +835,7 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 				defer cancel()
 			}
 			if revErr := pausesnap.RevertResume(revertCtx, req.SandboxID, snapID, marker); revErr != nil {
-				log.G(ctx).Warnf("resume %s: revert RESUMING after cleanup failed: %v", req.SandboxID, revErr)
+				log.G(ctx).Warnf("resume %s: failed to revert RESUMING to READY: %v", req.SandboxID, revErr)
 			}
 		}
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_ReqCubeAPIFailed)

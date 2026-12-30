@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/ret"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
@@ -125,9 +126,11 @@ func createWithDispatchGuard(ctx context.Context, endpoint string, req *cubebox.
 		if err == nil {
 			return nil
 		}
+		// Returning an error from this callback prevents Create from being sent, so we can release this reservation.
 		settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
 		if settleErr := guard.Finish(settleCtx, nil, false); settleErr != nil {
+			log.G(ctx).Warnf("failed to release plugin volume reservation before Create dispatch: request_id=%q err=%v", req.GetRequestID(), settleErr)
 			return ret.Err(errorcode.ErrorCode_DBError, "could not settle plugin volume reservation")
 		}
 		releasedBeforeDispatch = true
