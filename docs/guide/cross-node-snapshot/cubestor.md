@@ -312,13 +312,15 @@ The **`local` directory determines sandbox runtime performance**: all writes and
 
 The `local` directory caches remote storage locally, so it accumulates files as sandboxes are used and must be reclaimed periodically.
 
-By default the `local` directory quota is 1024G. Once its free space drops below 10G, reclaim starts; when free space recovers to 100G, reclaim stops.
+By default the `local` directory quota is 1024G, and reclaim watermarks are left unset so Cubestor uses its built-in capacity-based defaults (`low` = 10% of local filesystem capacity, minimum 1 GiB, capped at 25% below 4 GiB; `high = 2 * low`). When only one watermark is set, Cubestor derives the other automatically; with level-2 reclaim enabled, `0 < low < high < local filesystem capacity` must hold or the daemon refuses to start.
+
+Here "local filesystem capacity" comes from `statvfs(local-dir)`: it reflects `CUBE_CUBESTOR_LOCAL_QUOTA` only when the backing XFS filesystem is mounted with `prjquota` and the quota is smaller than the underlying filesystem; otherwise it reflects the actual underlying filesystem capacity.
 
 | Variable | Default | Description |
 |---|---|---|
 | `CUBE_CUBESTOR_LOCAL_QUOTA` | `1024G` | Hard limit for the local tier (XFS directory quota) |
-| `CUBE_CUBESTOR_RECLAIM_LOW` | `10G` | Lower **free-space** watermark; level-2 reclaim starts here |
-| `CUBE_CUBESTOR_RECLAIM_HIGH` | `100G` | Upper **free-space** watermark; reclaim stops here |
+| `CUBE_CUBESTOR_RECLAIM_LOW` | unset (`10%` of local filesystem capacity, min 1 GiB) | Lower **free-space** watermark; level-2 reclaim starts here |
+| `CUBE_CUBESTOR_RECLAIM_HIGH` | unset (derived from `low` and capacity, typically `2 * low`) | Upper **free-space** watermark; reclaim stops here |
 | `CUBE_CUBESTOR_RECLAIM_INTERVAL` | `60` | Scan interval of the daemon's reclaim thread (seconds, must be `> 0`) |
 
 > The local directory quota relies on XFS features (`xfs_quota`) and requires the filesystem to be mounted with `prjquota`.

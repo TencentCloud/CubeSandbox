@@ -313,13 +313,15 @@ cubestor 的存储相关目录有三个
 
 local 目录用于远程存储的本地缓存，随着 cube 沙箱的日常使用，local 目录会逐渐累积文件，需要定期回收以释放空间。
 
-默认情况下，local 目录的配额为 1024G，当 local 目录的剩余空间低于 10G 时，开始回收，当剩余空间恢复到 100G 时，停止回收。
+默认情况下，local 目录的配额为 1024G，回收水位默认留空，使用 Cubestor 内置的按本地文件系统容量计算的默认水位（`low` 为本地文件系统容量的 10%，最低 1 GiB，小于 4 GiB 时上限为 25%；`high = 2 * low`）。仅配置其中一个水位时，Cubestor 会自动推导另一个水位；启用级别 2 回收时，必须满足 `0 < low < high < 本地文件系统容量`，否则服务启动失败。
+
+其中“本地文件系统容量”取自 `statvfs(local-dir)`：仅当底层 XFS 以 `prjquota` 挂载且 `CUBE_CUBESTOR_LOCAL_QUOTA` 小于底层文件系统容量时，才按该目录配额计算；未启用 `prjquota` 或配额大于磁盘容量时，仍按底层文件系统实际容量计算。
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `CUBE_CUBESTOR_LOCAL_QUOTA` | `1024G` | local 目录本地层硬上限（XFS 目录配额）|
-| `CUBE_CUBESTOR_RECLAIM_LOW` | `10G` | **剩余空间**水位线下限，空闲空间降到此处开始级别 2 回收 |
-| `CUBE_CUBESTOR_RECLAIM_HIGH` | `100G` | **剩余空间**水位线上限，空闲空间恢复到此处停止回收 |
+| `CUBE_CUBESTOR_RECLAIM_LOW` | 未设置（默认本地文件系统容量的 `10%`，最低 1 GiB） | **剩余空间**水位线下限，空闲空间降到此处开始级别 2 回收 |
+| `CUBE_CUBESTOR_RECLAIM_HIGH` | 未设置（按 `low` 与容量自动推导，通常为 `2 * low`） | **剩余空间**水位线上限，空闲空间恢复到此处停止回收 |
 | `CUBE_CUBESTOR_RECLAIM_INTERVAL` | `60` | 守护进程回收线程的巡检周期（秒，必须 `> 0`） |
 
 **local 目录配额依赖 xfs 的能力**（`xfs_quota`），需要文件系统以 `prjquota` 挂载。可以通过如下方式检查目录是否带了 `prjquota` 挂载选项

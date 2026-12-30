@@ -679,6 +679,10 @@ if grep -Eq '^[[:space:]]*threads[[:space:]]*=' "$TMP_DIR/on.yaml"; then
   echo "default cubestor.conf must omit threads so cubestord derives worker threads automatically" >&2
   exit 1
 fi
+if grep -Eq '^[[:space:]]*reclaim-(low|high)[[:space:]]*=' "$TMP_DIR/on.yaml"; then
+  echo "default cubestor.conf must omit reclaim-low/high so cubestord uses its built-in defaults" >&2
+  exit 1
+fi
 helm template cs-threads-explicit "$CHART_DIR" $COMMON_SETS \
   --set cubeCubestor.enabled=true \
   --set cubeCubestor.daemon.threads=32 > "$TMP_DIR/threads-32.yaml"

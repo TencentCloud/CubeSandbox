@@ -1417,10 +1417,12 @@ cubeCubestor:
     verifyCrc: false
     verifyPolicy: abort
     # Optional backend tuning written to cubestor.conf [backend].
-    # reclaimLowMB / reclaimHighMB are bare MiB integers (default 10 GiB / 100 GiB).
+    # Leave reclaimLowMB / reclaimHighMB commented out to use cubestord's
+    # built-in capacity-based defaults (low = 10% of local filesystem capacity,
+    # min 1 GiB, capped at 25% below 4 GiB; high = 2 * low). Bare MiB integers.
     reclaim: ""
-    reclaimLowMB: 10240
-    reclaimHighMB: 102400
+    # reclaimLowMB: 10240
+    # reclaimHighMB: 102400
     reclaimInterval: 60
     sharedCache: ""
     sharedCacheMaxIo: ""
