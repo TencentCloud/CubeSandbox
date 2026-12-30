@@ -1146,6 +1146,7 @@ sudo ./install-compute.sh --mode=upgrade --yes
 ```
 
 - 升级前，安装器会自动把原配置快照备份到 `/usr/local/services/cubetoolbox/.backup/upgrade-<时间戳>/`。
+- `Cubelet/config/config.toml` 会用新包替换而非合并。如果安装后改过该文件（包括执行过 `scripts/cubestor/enable.sh`、`scripts/cube-jfs/mount.sh` 等脚本），升级会先暂停以防静默覆盖；确认无误后通过 `ONE_CLICK_CONFIRM_CONFIG_RESET=1` 继续，升级完成后可参照备份目录中的 `config-changes.diff` 补回自定义修改。详见 [one-click README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README_zh.md#升级与组件配置文件)。
 
 3. **单节点验收**（在升级后的计算节点执行）：
 
@@ -1309,7 +1310,7 @@ helm rollback cube <上一版本号> -n cube-system
 2. **之前单独补装过可观测性 Collector 的节点**：升级前在 `.env` 中写上 `ONE_CLICK_ENABLE_OBSERVABILITY=1` 及对应指标/日志端点，否则升级器看到默认 `0` 会卸载 `cube-sandbox-otelcol.service`。
 3. **PVM 节点不要只靠命令行传参**：`CUBE_PVM_ENABLE=1` 必须落在 `.env`（或已保存在 `.one-click.env` 中），避免被 `.env` 中的默认值覆盖。
 4. **放开节点前先做 `tpl redo`**：未预热模板的节点直接 `unisolate`，容易因 `template_locality` 过滤或首次拉取超时导致创建失败。
-5. **配置改坏了可随时对照还原**：每次 `--mode=upgrade` 都会在 `/usr/local/services/cubetoolbox/.backup/upgrade-<时间戳>/` 下留存完整配置快照和 `env-diff.txt`。
+5. **配置改坏了可随时对照还原**：每次 `--mode=upgrade` 都会在 `/usr/local/services/cubetoolbox/.backup/upgrade-<时间戳>/` 下留存旧配置快照、`env-diff.txt` 以及本地修改的 `config-changes.diff`；若计算节点的 `Cubelet/config/config.toml` 做过手工调优，升级后可据此快速补回。
 
 ---
 

@@ -294,6 +294,12 @@ On a machine that already has CubeSandbox, running `install.sh` again defaults
 to a **config-preserving upgrade** (it keeps `/usr/local/services/cubetoolbox/.one-click.env`).
 On a TTY the installer asks `[Y/n]`; non-interactive runs upgrade without prompting.
 To wipe the existing configuration and fully reinstall, pass `--mode=install`.
+Upgrades preserve `.one-click.env` and `Cubelet/dynamicconf/conf.yaml`, while
+static component configs (`CubeMaster/conf.yaml`, `CubeTemplateCenter/conf.yaml`,
+`Cubelet/config/config.toml`) are replaced from the new package after backing up
+the old copies to `.backup/upgrade-<timestamp>/`. If local edits are detected,
+the installer pauses for confirmation; see
+[one-click README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README.md#upgrading-and-component-config-files).
 
 ### View Logs
 

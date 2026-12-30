@@ -111,6 +111,10 @@ network-online.target
 - 顶层环境：`/usr/local/services/cubetoolbox/.one-click.env`
 - 组件原生配置：`Cubelet/config/config.toml`、`Cubelet/dynamicconf/conf.yaml`、`CubeMaster/conf.yaml`、`cubeproxy/global.conf`、`coredns/Corefile.template`
 
+::: warning 升级时组件静态配置会被替换
+执行 `--mode=upgrade` 升级时，`.one-click.env` 和 `Cubelet/dynamicconf/conf.yaml` 会自动保留，但 `CubeMaster/conf.yaml`、`CubeTemplateCenter/conf.yaml`、`Cubelet/config/config.toml` 及 `coredns/Corefile.template` 等静态配置会用新包替换。安装器会在升级前备份旧文件，并在检测到前三个文件有本地修改时暂停提醒；升级后请按备份重新应用修改。详见 [one-click README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README_zh.md#升级与组件配置文件)。
+:::
+
 改完之后，重启**直接读这份配置的那个服务**：
 
 ```bash

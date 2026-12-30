@@ -291,7 +291,7 @@ Two common internal-registry details:
   ./install.sh --mode=upgrade
   ```
 
-  > For `.env` three-way merge semantics and toggle behavior during upgrades, see [one-click README — Target Machine Installation](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README.md).
+  > For `.env` merge rules and how static component configs (`CubeMaster/conf.yaml`, `CubeTemplateCenter/conf.yaml`, `Cubelet/config/config.toml`) are backed up and replaced during upgrades, see [one-click README — Upgrading and Component Config Files](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README.md#upgrading-and-component-config-files).
 
 - **Uninstall**: identical to an online deployment:
 

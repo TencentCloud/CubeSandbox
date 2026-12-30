@@ -1145,6 +1145,7 @@ sudo ./install-compute.sh --mode=upgrade --yes
 ```
 
 - Before modifying anything, the installer snapshots your previous config to `/usr/local/services/cubetoolbox/.backup/upgrade-<timestamp>/`.
+- `Cubelet/config/config.toml` is replaced from the new package rather than merged. If it changed after installation (including via scripts such as `scripts/cubestor/enable.sh` or `scripts/cube-jfs/mount.sh`), the upgrade pauses to avoid silently overwriting it; re-run with `ONE_CLICK_CONFIRM_CONFIG_RESET=1` to proceed, then re-apply any custom edits from `config-changes.diff` in the backup directory. See [one-click README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README.md#upgrading-and-component-config-files).
 
 3. **Verify the upgraded node** (on the host):
 
@@ -1309,7 +1310,7 @@ When to use: **New and old versions are incompatible, the cluster is small (e.g.
 2. **Nodes where observability Collector was added separately**: Add `ONE_CLICK_ENABLE_OBSERVABILITY=1` and your metrics/logs endpoints to `.env` before upgrading, or the installer will see the default `0` and uninstall `cube-sandbox-otelcol.service`.
 3. **Do not rely on command-line env vars alone for PVM nodes**: Persist `CUBE_PVM_ENABLE=1` in `.env` (or keep it in `.one-click.env`) so it is not overridden by `.env` defaults.
 4. **Run `tpl redo` before `node unisolate`**: Unisolating a node without pre-warmed templates can cause scheduling misses under `template_locality` or first-create timeouts.
-5. **Safe config recovery**: Every `--mode=upgrade` run saves a full config backup and `env-diff.txt` under `/usr/local/services/cubetoolbox/.backup/upgrade-<timestamp>/`.
+5. **Safe config recovery**: Every `--mode=upgrade` run saves a config snapshot, `env-diff.txt`, and `config-changes.diff` (for local `Cubelet/config/config.toml` edits) under `/usr/local/services/cubetoolbox/.backup/upgrade-<timestamp>/`, so you can review or restore customizations after upgrading.
 
 ---
 

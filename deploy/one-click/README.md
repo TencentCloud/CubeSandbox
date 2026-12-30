@@ -251,6 +251,53 @@ cp env.example .env
 sudo ./install.sh
 ```
 
+### Upgrading and Component Config Files
+
+When upgrading an existing installation (`--mode=upgrade`, or `auto` when an
+existing install is detected), the installer handles configuration files in two
+ways:
+
+- **Preserved automatically**: `.one-click.env` (merged with any new keys in
+  `.env`), `Cubelet/dynamicconf/conf.yaml` (network and host settings), and
+  operator volume plugin configs.
+- **Replaced from the new release package**: `CubeMaster/conf.yaml`,
+  `CubeTemplateCenter/conf.yaml`, `Cubelet/config/config.toml`, and other
+  packaged templates such as `coredns/Corefile.template`. Hand edits in these
+  files are not merged automatically.
+
+Before replacing anything, the installer backs up the previous files to
+`/usr/local/services/cubetoolbox/.backup/upgrade-<timestamp>/`.
+
+For the three main component configs (`CubeMaster/conf.yaml`,
+`CubeTemplateCenter/conf.yaml`, and `Cubelet/config/config.toml`), the
+installer checks whether they changed since the previous install or upgrade:
+
+- **If local changes are detected**, the upgrade stops before modifying
+  services so customizations are not silently overwritten. Review what changed,
+  then re-run with `ONE_CLICK_CONFIRM_CONFIG_RESET=1` to proceed:
+
+  ```bash
+  sudo env ONE_CLICK_CONFIRM_CONFIG_RESET=1 ./install.sh --mode=upgrade
+  ```
+
+  The backup directory includes `config-changes.diff` showing your local edits
+  so you can re-apply them (or copy a backed-up file back) and restart the
+  corresponding service afterward.
+
+- **Post-install script updates count as changes**: scripts such as
+  `scripts/cubestor/enable.sh` and `scripts/cube-jfs/mount.sh` (as well as
+  restarting Cubelet after editing `.one-click.env`) update
+  `Cubelet/config/config.toml`, so they also trigger the confirmation prompt
+  on the next upgrade.
+
+- **First upgrade from an older release**: because no previous snapshot exists
+  yet, the installer warns that it cannot detect manual edits, backs up the
+  existing files, and continues the upgrade.
+
+Other static templates (such as `coredns/Corefile.template`) are not checked
+for changes before replacement; if you customized them, re-apply your edits
+after upgrading.
+
 ### Online Install and Optional Components
 
 `online-install.sh` is only the delivery wrapper for the one-click release. It
