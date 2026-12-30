@@ -5,6 +5,7 @@
 package cube
 
 import (
+	"context"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -103,7 +104,20 @@ func previewSandbox(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 			APIRequest: apiReq,
 		}
 	}
-	responseMergedReq := sanitizeTemplateCreateRequest(mergedReq)
+	responseMergedReq, err := sanitizeTemplateCreateRequest(mergedReq)
+	if err != nil {
+		rt.RetCode = int64(errorcode.ErrorCode_MasterInternalError)
+		return &sandboxPreviewResponse{
+			Res: &types.Res{
+				RequestID: req.RequestID,
+				Ret: &types.Ret{
+					RetCode: int(errorcode.ErrorCode_MasterInternalError),
+					RetMsg:  err.Error(),
+				},
+			},
+			APIRequest: apiReq,
+		}
+	}
 
 	cubeletReqInput, err := cloneCreateReq(mergedReq)
 	if err != nil {
@@ -136,6 +150,22 @@ func previewSandbox(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 		}
 	}
 
+	cubeletRequest, err := redactPreviewPluginVolumeSources(cubeletReq)
+	if err != nil {
+		rt.RetCode = int64(errorcode.ErrorCode_MasterInternalError)
+		return &sandboxPreviewResponse{
+			Res: &types.Res{
+				RequestID: req.RequestID,
+				Ret: &types.Ret{
+					RetCode: int(errorcode.ErrorCode_MasterInternalError),
+					RetMsg:  err.Error(),
+				},
+			},
+			APIRequest:    apiReq,
+			MergedRequest: responseMergedReq,
+		}
+	}
+
 	rt.RetCode = int64(errorcode.ErrorCode_Success)
 	return &sandboxPreviewResponse{
 		Res: &types.Res{
@@ -147,21 +177,23 @@ func previewSandbox(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 		},
 		APIRequest:     apiReq,
 		MergedRequest:  responseMergedReq,
-		CubeletRequest: redactPreviewPluginVolumeSources(cubeletReq),
+		CubeletRequest: cubeletRequest,
 	}
 }
 
-func redactPreviewPluginVolumeSources(req *api.RunCubeSandboxRequest) *api.RunCubeSandboxRequest {
+func redactPreviewPluginVolumeSources(req *api.RunCubeSandboxRequest) (*api.RunCubeSandboxRequest, error) {
 	if req == nil {
-		return nil
+		return nil, nil
 	}
 	payload, err := jsoniter.Marshal(req)
 	if err != nil {
-		return nil
+		log.G(context.Background()).Errorf("redact preview cubelet_request: deep clone failed: %v", err)
+		return nil, err
 	}
 	cloned := &api.RunCubeSandboxRequest{}
 	if err := jsoniter.Unmarshal(payload, cloned); err != nil {
-		return nil
+		log.G(context.Background()).Errorf("redact preview cubelet_request: deep clone failed: %v", err)
+		return nil, err
 	}
 	api.RedactPluginVolumeAnnotations(cloned.Annotations)
 	stripTemplateResponseAnnotations(cloned.Annotations)
@@ -175,7 +207,7 @@ func redactPreviewPluginVolumeSources(req *api.RunCubeSandboxRequest) *api.RunCu
 		}
 	}
 	redactCubeletInjectSecrets(cloned.CubeNetworkConfig)
-	return cloned
+	return cloned, nil
 }
 
 func redactCubeletInjectSecrets(cfg *api.CubeNetworkConfig) {

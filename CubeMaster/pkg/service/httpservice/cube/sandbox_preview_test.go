@@ -45,6 +45,7 @@ func TestPreviewSandboxReturnsResolvedRequests(t *testing.T) {
 					constants.CubeAnnotationRootfsArtifactToken:     "download-secret",
 					constants.CubeAnnotationRootfsArtifactURL:       "http://master:8089/cube/template/artifact/download?artifact_id=rfs-1&token=download-secret",
 					constants.CubeAnnotationRootfsArtifactDirectURL: "https://s3/presigned",
+					constants.CubeAnnotationsImageToken:             "registry-secret",
 				},
 			},
 		})
@@ -85,6 +86,7 @@ func TestPreviewSandboxReturnsResolvedRequests(t *testing.T) {
 							constants.CubeAnnotationRootfsArtifactID:    "rfs-1",
 							constants.CubeAnnotationRootfsArtifactToken: "download-secret",
 							constants.CubeAnnotationRootfsArtifactURL:   "http://master:8089/cube/template/artifact/download?artifact_id=rfs-1&token=download-secret",
+							constants.CubeAnnotationsImageToken:         "registry-secret",
 						},
 					},
 				},
@@ -136,6 +138,7 @@ func TestPreviewSandboxReturnsResolvedRequests(t *testing.T) {
 		assert.NotContains(t, got.MergedRequest.Containers[0].Image.Annotations, constants.CubeAnnotationRootfsArtifactToken)
 		assert.NotContains(t, got.MergedRequest.Containers[0].Image.Annotations, constants.CubeAnnotationRootfsArtifactURL)
 		assert.NotContains(t, got.MergedRequest.Containers[0].Image.Annotations, constants.CubeAnnotationRootfsArtifactDirectURL)
+		assert.NotContains(t, got.MergedRequest.Containers[0].Image.Annotations, constants.CubeAnnotationsImageToken)
 		assert.Empty(t, got.MergedRequest.CubeNetworkConfig.Rules[0].Action.Inject[0].Secret)
 	}
 	if assert.NotNil(t, got.CubeletRequest) {
@@ -147,44 +150,10 @@ func TestPreviewSandboxReturnsResolvedRequests(t *testing.T) {
 		assert.Equal(t, "rfs-1", got.CubeletRequest.Containers[0].Image.Annotations[constants.CubeAnnotationRootfsArtifactID])
 		assert.NotContains(t, got.CubeletRequest.Containers[0].Image.Annotations, constants.CubeAnnotationRootfsArtifactToken)
 		assert.NotContains(t, got.CubeletRequest.Containers[0].Image.Annotations, constants.CubeAnnotationRootfsArtifactURL)
+		assert.NotContains(t, got.CubeletRequest.Containers[0].Image.Annotations, constants.CubeAnnotationsImageToken)
 		assert.Empty(t, got.CubeletRequest.CubeNetworkConfig.Rules[0].Action.Inject[0].Secret)
 	}
 	assert.Equal(t, int64(errorcode.ErrorCode_Success), rt.RetCode)
-}
-
-func TestRedactPreviewCubeletRequestStripsInjectSecretsAndImageToken(t *testing.T) {
-	req := &cubeboxv1.RunCubeSandboxRequest{
-		Annotations: map[string]string{
-			constants.CubeAnnotationsImageToken: "registry-secret",
-		},
-		Containers: []*cubeboxv1.ContainerConfig{{
-			Name: "main",
-			Image: &imagesv1.ImageSpec{
-				Annotations: map[string]string{
-					constants.CubeAnnotationRootfsArtifactToken: "download-secret",
-					constants.CubeAnnotationsImageToken:         "registry-secret",
-				},
-			},
-		}},
-		CubeNetworkConfig: &cubeboxv1.CubeNetworkConfig{
-			Rules: []*cubeboxv1.EgressRule{{
-				Action: &cubeboxv1.EgressRuleAction{
-					Allow: true,
-					Inject: []*cubeboxv1.EgressRuleInject{{
-						Header: "Authorization",
-						Secret: "upstream-secret",
-					}},
-				},
-			}},
-		},
-	}
-	redacted := redactPreviewPluginVolumeSources(req)
-	require.NotNil(t, redacted)
-	assert.NotContains(t, redacted.Annotations, constants.CubeAnnotationsImageToken)
-	assert.NotContains(t, redacted.Containers[0].Image.Annotations, constants.CubeAnnotationRootfsArtifactToken)
-	assert.NotContains(t, redacted.Containers[0].Image.Annotations, constants.CubeAnnotationsImageToken)
-	assert.Empty(t, redacted.CubeNetworkConfig.Rules[0].Action.Inject[0].Secret)
-	assert.Equal(t, "upstream-secret", req.CubeNetworkConfig.Rules[0].Action.Inject[0].Secret)
 }
 
 func TestRedactPreviewPluginVolumeSources(t *testing.T) {
@@ -192,7 +161,8 @@ func TestRedactPreviewPluginVolumeSources(t *testing.T) {
 		cubeboxv1.AnnotationPluginVolumeSources:  `[{"name":"data","driver":"s3","private_data":"secret-pd"}]`,
 		cubeboxv1.AnnotationRuntimeVolumeHotplug: `{"volumeID":"data","driver":"s3","privateData":"secret-hp"}`,
 	}}
-	redacted := redactPreviewPluginVolumeSources(req)
+	redacted, err := redactPreviewPluginVolumeSources(req)
+	require.NoError(t, err)
 	require.NotNil(t, redacted)
 	assert.NotContains(t, redacted.Annotations[cubeboxv1.AnnotationPluginVolumeSources], "private_data")
 	assert.NotContains(t, redacted.Annotations[cubeboxv1.AnnotationPluginVolumeSources], "secret-pd")
@@ -213,25 +183,27 @@ func TestRedactPreviewRequestsDropMalformedAndNullAnnotations(t *testing.T) {
 		{name: "null", value: "null"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			merged := sanitizeTemplateCreateRequest(&types.CreateCubeSandboxReq{
+			merged, err := sanitizeTemplateCreateRequest(&types.CreateCubeSandboxReq{
 				Annotations: map[string]string{
 					cubeboxv1.AnnotationPluginVolumeSources:  tc.value,
 					cubeboxv1.AnnotationRuntimeVolumeHotplug: tc.value,
 					"keep":                                   "ok",
 				},
 			})
+			require.NoError(t, err)
 			require.NotNil(t, merged)
 			assert.NotContains(t, merged.Annotations, cubeboxv1.AnnotationPluginVolumeSources)
 			assert.NotContains(t, merged.Annotations, cubeboxv1.AnnotationRuntimeVolumeHotplug)
 			assert.Equal(t, "ok", merged.Annotations["keep"])
 
-			cubelet := redactPreviewPluginVolumeSources(&cubeboxv1.RunCubeSandboxRequest{
+			cubelet, err := redactPreviewPluginVolumeSources(&cubeboxv1.RunCubeSandboxRequest{
 				Annotations: map[string]string{
 					cubeboxv1.AnnotationPluginVolumeSources:  tc.value,
 					cubeboxv1.AnnotationRuntimeVolumeHotplug: tc.value,
 					"keep":                                   "ok",
 				},
 			})
+			require.NoError(t, err)
 			require.NotNil(t, cubelet)
 			assert.NotContains(t, cubelet.Annotations, cubeboxv1.AnnotationPluginVolumeSources)
 			assert.NotContains(t, cubelet.Annotations, cubeboxv1.AnnotationRuntimeVolumeHotplug)

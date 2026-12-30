@@ -136,7 +136,11 @@ type setAliasRequest struct {
 // getTemplate and setTemplateAlias so both endpoints always return the
 // identical shape (avoids the two hand-written 15-field copies drifting).
 // createReq is included only when non-nil (GET ?include_request=true).
-func templateResponseFromInfo(info *templatecenter.TemplateInfo, createReq *types.CreateCubeSandboxReq) *templateResponse {
+func templateResponseFromInfo(info *templatecenter.TemplateInfo, createReq *types.CreateCubeSandboxReq) (*templateResponse, error) {
+	sanitized, err := sanitizeTemplateCreateRequest(createReq)
+	if err != nil {
+		return nil, err
+	}
 	return &templateResponse{
 		Res: &types.Res{Ret: &types.Ret{
 			RetCode: int(errorcode.ErrorCode_Success),
@@ -154,12 +158,12 @@ func templateResponseFromInfo(info *templatecenter.TemplateInfo, createReq *type
 		ImageInfo:                  info.ImageInfo,
 		JobID:                      info.JobID,
 		Replicas:                   info.Replicas,
-		CreateRequest:              sanitizeTemplateCreateRequest(createReq),
+		CreateRequest:              sanitized,
 		ConfiguredQos:              info.ConfiguredQos,
 		CubeEgressCABaked:          info.CubeEgressCABaked,
 		CubeEgressCAFingerprint:    info.CubeEgressCAFingerprint,
 		CubeEgressCATargetsWritten: info.CubeEgressCATargetsWritten,
-	}
+	}, nil
 }
 
 func setTemplateAlias(r *http.Request, rt *CubeLog.RequestTrace, rawTemplateID string) interface{} {
@@ -249,8 +253,19 @@ func setTemplateAlias(r *http.Request, rt *CubeLog.RequestTrace, rawTemplateID s
 			TemplateID: resolvedTemplateID,
 		}
 	}
+	resp, err := templateResponseFromInfo(info, nil)
+	if err != nil {
+		rt.RetCode = int64(errorcode.ErrorCode_MasterInternalError)
+		return &templateResponse{
+			Res: &types.Res{Ret: &types.Ret{
+				RetCode: int(errorcode.ErrorCode_MasterInternalError),
+				RetMsg:  err.Error(),
+			}},
+			TemplateID: resolvedTemplateID,
+		}
+	}
 	rt.RetCode = int64(errorcode.ErrorCode_Success)
-	return templateResponseFromInfo(info, nil)
+	return resp
 }
 
 func deleteTemplate(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
@@ -492,8 +507,19 @@ func getTemplate(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 			createReq = nil
 		}
 	}
+	resp, err := templateResponseFromInfo(info, createReq)
+	if err != nil {
+		rt.RetCode = int64(errorcode.ErrorCode_MasterInternalError)
+		return &templateResponse{
+			Res: &types.Res{Ret: &types.Ret{
+				RetCode: int(errorcode.ErrorCode_MasterInternalError),
+				RetMsg:  err.Error(),
+			}},
+			TemplateID: templateID,
+		}
+	}
 	rt.RetCode = int64(errorcode.ErrorCode_Success)
-	return templateResponseFromInfo(info, createReq)
+	return resp
 }
 
 func listTemplates(r *http.Request, rt *CubeLog.RequestTrace) interface{} {

@@ -22,15 +22,15 @@ func rejectCallerSuppliedQos(req *types.CreateCubeSandboxReq) error {
 	return nil
 }
 
-func sanitizeTemplateCreateRequest(req *types.CreateCubeSandboxReq) *types.CreateCubeSandboxReq {
+func sanitizeTemplateCreateRequest(req *types.CreateCubeSandboxReq) (*types.CreateCubeSandboxReq, error) {
 	if req == nil {
-		return nil
+		return nil, nil
 	}
 	cloned, err := cloneCreateReq(req)
 	if err != nil {
-		// Fail closed: omit create_request rather than returning or mutating the live stored request.
+		// Fail closed: never return or mutate the live stored request.
 		log.G(context.Background()).Errorf("sanitize template create_request: deep clone failed: %v", err)
-		return nil
+		return nil, err
 	}
 	api.RedactPluginVolumeAnnotations(cloned.Annotations)
 	stripTemplateResponseAnnotations(cloned.Annotations)
@@ -45,7 +45,7 @@ func sanitizeTemplateCreateRequest(req *types.CreateCubeSandboxReq) *types.Creat
 		}
 	}
 	redactInjectSecrets(cloned.CubeNetworkConfig)
-	return cloned
+	return cloned, nil
 }
 
 func stripTemplateResponseAnnotations(annotations map[string]string) {

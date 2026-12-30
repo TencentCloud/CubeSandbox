@@ -496,12 +496,13 @@ func TestSnapshotResourceHidesInternalNetworkQosAnnotation(t *testing.T) {
 		constants.CubeAnnotationsNetWork:              `{"Qos":{"BandWidth":{"Size":1250000,"RefillTime":100}}}`,
 		constants.CubeAnnotationAppSnapshotTemplateID: "tpl-1",
 	}
-	resource := snapshotResourceFromInfo(&templatecenter.SnapshotInfo{
+	resource, err := snapshotResourceFromInfo(&templatecenter.SnapshotInfo{
 		SnapshotID: "snap-1",
 		CreateRequest: &types.CreateCubeSandboxReq{
 			Annotations: annotations,
 		},
 	})
+	assert.NoError(t, err)
 
 	if assert.NotNil(t, resource.CreateRequest) {
 		assert.NotContains(t, resource.CreateRequest.Annotations, constants.CubeAnnotationsNetWork)

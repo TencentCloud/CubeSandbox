@@ -3,7 +3,7 @@
 Use this page when you have a `template_id` and want to answer one of these questions:
 
 - Is the template ready, and which nodes already have replicas?
-- What create configuration was stored with the template, and which credential fields are hidden from that view?
+- What create configuration was stored with the template?
 - If I create a sandbox from this template now, what request will actually take effect?
 
 The commands on this page are implemented by `cubemastercli tpl info` and `cubemastercli tpl render`.
@@ -69,17 +69,12 @@ Typical response shape:
 
 How to read `create_request`:
 
-- It shows the create configuration stored with the template: image, command, environment, network rules, and similar settings.
-- It is a public view, not a byte-for-byte copy of the stored request. CubeMaster removes credentials before returning it.
-- These fields are omitted or blanked:
-  - `cube.master.rootfs.artifact.token`, `cube.master.rootfs.artifact.url`, and `cube.master.rootfs.artifact.direct_url`
-  - `cube.master.image.token` and `containers[].image.token`
-  - `cube_network_config.rules[].action.inject[].secret` (the rule stays, the secret becomes an empty string)
-- `cube.master.rootfs.artifact.id` stays, so you can still see which rootfs artifact the template uses.
+- It is the template create configuration, not a complete copy of the stored request. CubeMaster removes credentials before returning it. Later sandbox creation still uses the stored request, including those credentials.
+- It is useful when you want to inspect what the template was originally built from or committed with.
+- It is not the final request for every future sandbox creation. Later user input can still be merged on top.
 - Internal `cube.master.net` and `cube.master.blk.qos` annotations are not included. Use the template's `configuredQos` to inspect QoS.
-- Later sandbox creation still uses the stored request, including the credentials that this public view hides.
-- Snapshot detail with `--include-request` uses the same redaction.
-- Do not paste this public `create_request` into `tpl commit --file` as-is. See [Commit a Running Sandbox as a Template](./tutorials/template-from-sandbox.md).
+- Download credentials, image tokens, and L7 inject secrets are omitted or blanked. Snapshot `--include-request` uses the same redaction.
+- You can pass this public `create_request` to `tpl commit --file` after restoring every L7 inject secret. CubeMaster restores omitted download credentials and image tokens when the artifact ID or image still matches the source sandbox. A blank inject secret, or an artifact ID whose download URL cannot be restored, makes the commit fail. See [Commit a Running Sandbox as a Template](./tutorials/template-from-sandbox.md).
 
 ## Preview the Effective Sandbox Request
 
@@ -143,7 +138,7 @@ Typical response shape:
 - `merged_request`: the request after template resolution and request merge. This is usually the most useful layer for users.
 - `cubelet_request`: the request generated from the merged result for Cubelet.
 
-`merged_request` and `cubelet_request` use the same public redaction as template `create_request`: download credentials, image tokens, and inject secrets are removed. The request CubeMaster actually sends to Cubelet is unchanged. If you only have time to inspect one layer, start with `merged_request`. Do not reuse a preview response as a commit `--file`.
+`merged_request` and `cubelet_request` omit the same credentials as template `create_request`. If you only have time to inspect one layer, start with `merged_request`.
 
 ## Recommended Troubleshooting Flow
 

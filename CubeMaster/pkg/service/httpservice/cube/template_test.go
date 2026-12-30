@@ -122,7 +122,8 @@ func TestFilesystemQosAnnotationRemainsCallerManaged(t *testing.T) {
 	}}
 
 	assert.NoError(t, rejectCallerSuppliedQos(req))
-	sanitized := sanitizeTemplateCreateRequest(req)
+	sanitized, err := sanitizeTemplateCreateRequest(req)
+	assert.NoError(t, err)
 	assert.Equal(t, filesystemQos, sanitized.Annotations[constants.CubeAnnotationsFSQos])
 	sanitized.Annotations[constants.CubeAnnotationsFSQos] = "changed"
 	assert.Equal(t, filesystemQos, req.Annotations[constants.CubeAnnotationsFSQos])
@@ -138,6 +139,7 @@ func TestSanitizeTemplateCreateRequestStripsArtifactTokenAndInjectSecrets(t *tes
 					constants.CubeAnnotationRootfsArtifactToken:     "download-secret",
 					constants.CubeAnnotationRootfsArtifactURL:       "http://master:8089/cube/template/artifact/download?artifact_id=rfs-1&token=download-secret",
 					constants.CubeAnnotationRootfsArtifactDirectURL: "https://s3/presigned",
+					constants.CubeAnnotationsImageToken:             "image-token",
 				},
 			},
 		}},
@@ -154,13 +156,15 @@ func TestSanitizeTemplateCreateRequestStripsArtifactTokenAndInjectSecrets(t *tes
 		},
 	}
 
-	sanitized := sanitizeTemplateCreateRequest(req)
+	sanitized, err := sanitizeTemplateCreateRequest(req)
+	assert.NoError(t, err)
 	assert.Equal(t, "download-secret", req.Containers[0].Image.Annotations[constants.CubeAnnotationRootfsArtifactToken])
 	assert.Equal(t, "upstream-secret", req.CubeNetworkConfig.Rules[0].Action.Inject[0].Secret)
 	assert.Empty(t, sanitized.Containers[0].Image.Token)
 	assert.NotContains(t, sanitized.Containers[0].Image.Annotations, constants.CubeAnnotationRootfsArtifactToken)
 	assert.NotContains(t, sanitized.Containers[0].Image.Annotations, constants.CubeAnnotationRootfsArtifactURL)
 	assert.NotContains(t, sanitized.Containers[0].Image.Annotations, constants.CubeAnnotationRootfsArtifactDirectURL)
+	assert.NotContains(t, sanitized.Containers[0].Image.Annotations, constants.CubeAnnotationsImageToken)
 	assert.Equal(t, "rfs-1", sanitized.Containers[0].Image.Annotations[constants.CubeAnnotationRootfsArtifactID])
 	assert.Empty(t, sanitized.CubeNetworkConfig.Rules[0].Action.Inject[0].Secret)
 }
