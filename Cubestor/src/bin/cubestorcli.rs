@@ -3719,24 +3719,48 @@ fn extent_seek_unsupported(err: &io::Error) -> bool {
 }
 
 fn copy_file_range_bytes(
-    local_fd: RawFd,
-    shared: &dyn SharedSink,
-    local_path: &str,
-    shared_path: &str,
+    ctx: &mut PublishCtx<'_>,
+    run_off: u64,
+    start_blk: u32,
     mut off: u64,
     mut len: u64,
     buf: &mut [u8],
+    record_crc: bool,
 ) {
     while len > 0 {
         let n = (len as usize).min(buf.len());
         if n == 0 {
-            die(format!("{local_path}: copy buffer is empty"));
+            die(format!("{}: copy buffer is empty", ctx.local_path));
         }
-        if let Err(e) = pread_full(local_fd, &mut buf[..n], off) {
-            die_io(format!("read {local_path}"), e);
+        if let Err(e) = pread_full(ctx.local_fd, &mut buf[..n], off) {
+            die_io(format!("read {}", ctx.local_path), e);
         }
-        if let Err(e) = shared.write_exact(off, &buf[..n]) {
-            die_io(format!("write {shared_path}"), e);
+        if record_crc {
+            if let Some(crcs) = ctx.precomputed_crcs.as_deref_mut() {
+                let block_bytes = ctx.block_bytes;
+                let chunk_start = off;
+                let chunk_end = off + n as u64;
+                let first_idx = (chunk_start - run_off).div_ceil(block_bytes);
+                let mut blk_off = run_off + first_idx * block_bytes;
+                let mut blk = start_blk + first_idx as u32;
+                let mut di = ctx.dirty_blocks.partition_point(|&b| b < blk);
+                while blk_off + block_bytes <= chunk_end {
+                    while di < ctx.dirty_blocks.len() && ctx.dirty_blocks[di] < blk {
+                        di += 1;
+                    }
+                    if di < ctx.dirty_blocks.len() && ctx.dirty_blocks[di] == blk {
+                        let buf_start = (blk_off - chunk_start) as usize;
+                        let buf_end = buf_start + block_bytes as usize;
+                        crcs.insert((ctx.chunk, blk), crc32c(&buf[buf_start..buf_end]));
+                        di += 1;
+                    }
+                    blk_off += block_bytes;
+                    blk += 1;
+                }
+            }
+        }
+        if let Err(e) = ctx.shared_fd.write_exact(off, &buf[..n]) {
+            die_io(format!("write {}", ctx.shared_path), e);
         }
         off += n as u64;
         len -= n as u64;
@@ -3753,10 +3777,19 @@ struct PublishCtx<'a> {
     local_path: &'a str,
     shared_path: &'a str,
     block_bytes: u64,
+    chunk: usize,
     dirty_blocks: &'a [u32],
+    zero_crc: u32,
+    precomputed_crcs: Option<&'a mut std::collections::HashMap<(usize, u32), u32>>,
 }
 
-fn publish_local_run(ctx: &PublishCtx<'_>, off: u64, len: usize, start_blk: u32, buf: &mut [u8]) {
+fn publish_local_run(
+    ctx: &mut PublishCtx<'_>,
+    off: u64,
+    len: usize,
+    start_blk: u32,
+    buf: &mut [u8],
+) {
     let end = off + len as u64;
     let mut pos = off;
     while pos < end {
@@ -3779,27 +3812,11 @@ fn publish_local_run(ctx: &PublishCtx<'_>, off: u64, len: usize, start_blk: u32,
                         format!("{}: data extent did not advance", ctx.local_path),
                     );
                 }
-                copy_file_range_bytes(
-                    ctx.local_fd,
-                    ctx.shared_fd,
-                    ctx.local_path,
-                    ctx.shared_path,
-                    pos,
-                    n,
-                    buf,
-                );
+                copy_file_range_bytes(ctx, off, start_blk, pos, n, buf, true);
                 pos += n;
             }
             Err(e) if extent_seek_unsupported(&e) => {
-                copy_file_range_bytes(
-                    ctx.local_fd,
-                    ctx.shared_fd,
-                    ctx.local_path,
-                    ctx.shared_path,
-                    pos,
-                    end - pos,
-                    buf,
-                );
+                copy_file_range_bytes(ctx, off, start_blk, pos, end - pos, buf, true);
                 break;
             }
             Err(e) => die_io(format!("seek {}", ctx.local_path), e),
@@ -3808,7 +3825,7 @@ fn publish_local_run(ctx: &PublishCtx<'_>, off: u64, len: usize, start_blk: u32,
 }
 
 fn publish_hole_range(
-    ctx: &PublishCtx<'_>,
+    ctx: &mut PublishCtx<'_>,
     run_off: u64,
     start_blk: u32,
     hole_off: u64,
@@ -3840,16 +3857,16 @@ fn publish_hole_range(
             if let Err(e) = ctx.shared_fd.discard(pos, end_pos - pos) {
                 die_io(format!("discard {}", ctx.shared_path), e);
             }
+            if let Some(crcs) = ctx.precomputed_crcs.as_deref_mut() {
+                for b in blk..=end_blk {
+                    let blk_off = run_off + u64::from(b - start_blk) * ctx.block_bytes;
+                    if blk_off >= hole_off && blk_off + ctx.block_bytes <= hole_end {
+                        crcs.insert((ctx.chunk, b), ctx.zero_crc);
+                    }
+                }
+            }
         } else {
-            copy_file_range_bytes(
-                ctx.local_fd,
-                ctx.shared_fd,
-                ctx.local_path,
-                ctx.shared_path,
-                pos,
-                end_pos - pos,
-                buf,
-            );
+            copy_file_range_bytes(ctx, run_off, start_blk, pos, end_pos - pos, buf, false);
         }
         if end_blk == last {
             break;
@@ -3890,6 +3907,117 @@ fn coalesce_usize_runs(
         i = j;
     }
     runs
+}
+
+/// Write dirty page CRCs to `shared_io`, grouped per chunk, coalesced up to
+/// `SYNC_IO_CHUNK_BYTES` (bridging gaps up to `SYNC_MAX_BRIDGE_BYTES` — 65,536
+/// 4-byte CRC slots — via read-modify-write), and throttled through `limiter`.
+/// Only the coalesced write is charged against `limiter`; the RMW `read_exact`
+/// (when a run contains untouched gap slots) is unthrottled.
+///
+/// `dirty_crc_pages` must be strictly ascending in global page order.
+#[allow(clippy::too_many_arguments)]
+fn sync_dirty_crc_pages(
+    local_fd: RawFd,
+    local_path: &str,
+    local_info: &CubestorHeader,
+    shared_path: &str,
+    shared_info: &CubestorHeader,
+    shared_io: &dyn SharedSink,
+    limiter: &DirectionLimit,
+    local_map: &[u32],
+    dirty_crc_pages: &[usize],
+    precomputed_crcs: &std::collections::HashMap<(usize, u32), u32>,
+) {
+    if dirty_crc_pages.is_empty() {
+        return;
+    }
+    let nentries = shared_info.nentries as usize;
+    let block_bytes = local_info.block_size as usize;
+    let zero_crc = crc32c_zero_page(shared_info.block_size);
+    let max_run_entries = (SYNC_IO_CHUNK_BYTES / 4).max(1);
+    let max_gap_entries = (SYNC_MAX_BRIDGE_BYTES / 4).max(1);
+
+    let mut page_buf: Vec<u8> = Vec::new();
+    let mut local_pages: Vec<usize> = Vec::new();
+    let mut crc_buf: Vec<u8> = Vec::new();
+
+    let mut pos = 0usize;
+    while pos < dirty_crc_pages.len() {
+        let chunk = dirty_crc_pages[pos] / nentries;
+        let chunk_start = pos;
+        local_pages.clear();
+        while pos < dirty_crc_pages.len() && dirty_crc_pages[pos] / nentries == chunk {
+            local_pages.push(dirty_crc_pages[pos] % nentries);
+            pos += 1;
+        }
+        let chunk_pages = &dirty_crc_pages[chunk_start..pos];
+        let runs = coalesce_usize_runs(&local_pages, max_run_entries, max_gap_entries);
+        let meta = chunk_meta_begin(
+            shared_info.chunk_meta_offset,
+            shared_info.chunk_meta_bytes,
+            shared_info.chunk_blocks,
+            shared_info.block_size,
+            chunk as u32,
+        );
+        let crc_begin = chunk_crc_begin(meta, shared_info.chunk_blocks, shared_info.block_size);
+
+        let mut idx = 0usize;
+        for (start_local, run_len) in runs {
+            let run_end_local = start_local + run_len;
+            let run_dirty_start = idx;
+            while idx < local_pages.len() && local_pages[idx] < run_end_local {
+                idx += 1;
+            }
+            let run_dirty_count = idx - run_dirty_start;
+            let byte_len = run_len * 4;
+            if crc_buf.len() < byte_len {
+                crc_buf.resize(byte_len, 0);
+            }
+            let off = crc_begin + (start_local as u64) * 4;
+            if run_dirty_count < run_len {
+                shared_io
+                    .read_exact(off, &mut crc_buf[..byte_len])
+                    .unwrap_or_else(|e| die_io(format!("read CRC {shared_path}"), e));
+            }
+            for d in run_dirty_start..idx {
+                let page = chunk_pages[d];
+                let local_page = local_pages[d];
+                let ent = local_map[page];
+                let crc = if ent == CUBESTOR_ZERO {
+                    zero_crc
+                } else {
+                    let local_chunk = page / local_info.nentries as usize;
+                    let blk = block_index(ent);
+                    if let Some(&cached_crc) = precomputed_crcs.get(&(local_chunk, blk)) {
+                        cached_crc
+                    } else {
+                        if page_buf.is_empty() {
+                            page_buf.resize(block_bytes, 0);
+                        }
+                        let data_off = chunk_data_begin(
+                            local_info.chunk_meta_offset,
+                            local_info.chunk_meta_bytes,
+                            local_info.chunk_blocks,
+                            local_info.block_size,
+                            local_chunk as u32,
+                        ) + u64::from(blk - 1) * u64::from(local_info.block_size);
+                        pread_full(local_fd, &mut page_buf, data_off)
+                            .unwrap_or_else(|e| die_io(format!("read {local_path}"), e));
+                        crc32c(&page_buf)
+                    }
+                };
+                let slot = (local_page - start_local) * 4;
+                store_crc32c(&mut crc_buf[slot..slot + 4], crc);
+            }
+            limiter
+                .reserve(1, byte_len as u64)
+                .unwrap_or_else(|err| die_error(err));
+            shared_io
+                .write_exact(off, &crc_buf[..byte_len])
+                .unwrap_or_else(|e| die_io(format!("write CRC {shared_path}"), e));
+        }
+    }
 }
 
 #[inline]
@@ -4069,12 +4197,18 @@ fn sync_remap_data(
     delta_bitmap: &[u8],
     dirty_crc_pages: &mut Vec<usize>,
     dirty_map_pages: &mut std::collections::BTreeSet<usize>,
+    mut precomputed_crcs: Option<&mut std::collections::HashMap<(usize, u32), u32>>,
 ) -> Vec<(usize, Vec<u8>, std::collections::BTreeSet<usize>)> {
     let block_bytes = local_info.block_size as usize;
     let entries_per_page = block_bytes / 4;
     let nentries = local_info.nentries as usize;
     let chunk_count = shared_info.chunk_count.max(1) as usize;
     let total_pages = (shared_info.virtual_size / u64::from(shared_info.block_size)) as usize;
+    let zero_crc = if precomputed_crcs.is_some() {
+        crc32c_zero_page(shared_info.block_size)
+    } else {
+        0
+    };
 
     // Per-chunk flat list of bridgeable `(sblk, lblk)` pairs where `local[lblk]`
     // holds the exact unchanged baseline bytes already stored in `shared[sblk]`.
@@ -4230,11 +4364,14 @@ fn sync_remap_data(
     if !discard_shared.is_empty() {
         discard_shared.sort_unstable();
         discard_shared.dedup();
+        let mut discard_pos = 0usize;
+        let mut blocks: Vec<u32> = Vec::new();
         for chunk in 0..chunk_count {
-            let blocks: Vec<u32> = discard_shared
-                .iter()
-                .filter_map(|&(c, b)| (c == chunk).then_some(b))
-                .collect();
+            blocks.clear();
+            while discard_pos < discard_shared.len() && discard_shared[discard_pos].0 == chunk {
+                blocks.push(discard_shared[discard_pos].1);
+                discard_pos += 1;
+            }
             if blocks.is_empty() {
                 continue;
             }
@@ -4282,6 +4419,7 @@ fn sync_remap_data(
         let mut read_plan: Vec<(u32, usize, bool)> = Vec::with_capacity(max_run_blocks);
 
         let mut write_pos = 0usize;
+        let mut sblks: Vec<u32> = Vec::new();
         for (chunk, chunk_bridge) in bridgeable.iter_mut().enumerate().take(chunk_count) {
             let start_pos = write_pos;
             while write_pos < dirty_writes.len() && dirty_writes[write_pos].0 == chunk {
@@ -4291,7 +4429,8 @@ fn sync_remap_data(
             if chunk_slice.is_empty() {
                 continue;
             }
-            let sblks: Vec<u32> = chunk_slice.iter().map(|&(_, s, _)| s).collect();
+            sblks.clear();
+            sblks.extend(chunk_slice.iter().map(|&(_, s, _)| s));
             let has_bridgeable_gap = !chunk_bridge.is_empty()
                 && sblks
                     .windows(2)
@@ -4420,6 +4559,20 @@ fn sync_remap_data(
                             &mut any_hole,
                         );
                         p += sub;
+                    }
+                }
+
+                if let Some(crcs) = precomputed_crcs.as_deref_mut() {
+                    for k in 0..run_blocks {
+                        if !run_is_dirty[k] {
+                            continue;
+                        }
+                        let crc = if run_is_hole[k] {
+                            zero_crc
+                        } else {
+                            crc32c(&io_buf[k * block_bytes..(k + 1) * block_bytes])
+                        };
+                        crcs.insert((chunk, run_lblks[k]), crc);
                     }
                 }
 
@@ -4633,6 +4786,8 @@ fn sync_images(
     };
 
     let mut dirty_crc_pages: Vec<usize> = Vec::new();
+    let mut precomputed_crcs: std::collections::HashMap<(usize, u32), u32> =
+        std::collections::HashMap::new();
     let remap_alloc_chunks = if local_info.block_remap() {
         Some(sync_remap_data(
             local_fd.as_raw_fd(),
@@ -4648,6 +4803,7 @@ fn sync_images(
             &delta_bitmap,
             &mut dirty_crc_pages,
             &mut dirty_map_pages,
+            shared_info.data_verify().then_some(&mut precomputed_crcs),
         ))
     } else {
         let mut dirty_blocks: Vec<(usize, u32)> = Vec::new();
@@ -4746,6 +4902,11 @@ fn sync_images(
             }
             let max_len = runs.iter().map(|&(_, _, len)| len).max().unwrap_or(1) * block_bytes;
             let mut io_buf = vec![0u8; max_len];
+            let zero_crc = if shared_info.data_verify() {
+                crc32c_zero_page(shared_info.block_size)
+            } else {
+                0
+            };
             for (chunk, start_blk, run_blocks) in runs {
                 let byte_len = run_blocks * block_bytes;
                 // One coalesced copy is one operation. Bandwidth still counts bytes.
@@ -4760,15 +4921,18 @@ fn sync_images(
                     chunk as u32,
                 );
                 let off = data + ((start_blk - 1) as u64) * (block_bytes as u64);
-                let ctx = PublishCtx {
+                let mut ctx = PublishCtx {
                     local_fd: local_fd.as_raw_fd(),
                     shared_fd: shared_io,
                     local_path,
                     shared_path,
                     block_bytes: block_bytes as u64,
+                    chunk,
                     dirty_blocks: &dirty_by_chunk[chunk],
+                    zero_crc,
+                    precomputed_crcs: shared_info.data_verify().then_some(&mut precomputed_crcs),
                 };
-                publish_local_run(&ctx, off, byte_len, start_blk, &mut io_buf);
+                publish_local_run(&mut ctx, off, byte_len, start_blk, &mut io_buf);
             }
         }
         None
@@ -4777,43 +4941,18 @@ fn sync_images(
     crash_at("sync-after-data");
 
     if shared_info.data_verify() && !dirty_crc_pages.is_empty() {
-        let zero_crc = crc32c_zero_page(shared_info.block_size);
-        let mut page_buf = vec![0u8; block_bytes];
-        let mut raw_crc = [0u8; 4];
-        for page in dirty_crc_pages {
-            let ent = local_map[page];
-            let crc = if ent == CUBESTOR_ZERO {
-                zero_crc
-            } else {
-                let chunk = page / local_info.nentries as usize;
-                let blk = block_index(ent);
-                let off = chunk_data_begin(
-                    local_info.chunk_meta_offset,
-                    local_info.chunk_meta_bytes,
-                    local_info.chunk_blocks,
-                    local_info.block_size,
-                    chunk as u32,
-                ) + u64::from(blk - 1) * u64::from(local_info.block_size);
-                pread_full(local_fd.as_raw_fd(), &mut page_buf, off)
-                    .unwrap_or_else(|e| die_io(format!("read {local_path}"), e));
-                crc32c(&page_buf)
-            };
-            store_crc32c(&mut raw_crc, crc);
-            let chunk = page / shared_info.nentries as usize;
-            let local_page = page % shared_info.nentries as usize;
-            let meta = chunk_meta_begin(
-                shared_info.chunk_meta_offset,
-                shared_info.chunk_meta_bytes,
-                shared_info.chunk_blocks,
-                shared_info.block_size,
-                chunk as u32,
-            );
-            let off = chunk_crc_begin(meta, shared_info.chunk_blocks, shared_info.block_size)
-                + (local_page as u64) * 4;
-            shared_io
-                .write_exact(off, &raw_crc)
-                .unwrap_or_else(|e| die_io(format!("write CRC {shared_path}"), e));
-        }
+        sync_dirty_crc_pages(
+            local_fd.as_raw_fd(),
+            local_path,
+            &local_info,
+            shared_path,
+            &shared_info,
+            shared_io,
+            limiter,
+            &local_map,
+            &dirty_crc_pages,
+            &precomputed_crcs,
+        );
     }
 
     // Publish allocation bits before the map. A concurrent clone can then
@@ -13529,6 +13668,605 @@ mod tests {
     }
 
     #[test]
+    fn sync_dirty_crc_pages_coalesces_contiguous_and_splits_across_chunks() {
+        let block_size = 4096u32;
+        let mut info = CubestorHeader::with_journal_verify(
+            32 * u64::from(block_size),
+            "vol",
+            "",
+            block_size,
+            0,
+            true,
+        )
+        .expect("header");
+        info.nentries = 16;
+        info.chunk_blocks = 16;
+        info.block_count = 16;
+        info.chunk_count = 2;
+
+        let total_len = volume_image_len(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            info.chunk_count,
+        ) as usize;
+        let sink = RecordingSink::new(total_len);
+
+        let mut local_map = vec![CUBESTOR_ABSENT; 32];
+        // Chunk 0 tail pages 13, 14, 15 (page 15 is CUBESTOR_ZERO) and
+        // chunk 1 head pages 16, 17, 18 (adjacent across chunk boundary).
+        local_map[13] = 1;
+        local_map[14] = 2;
+        local_map[15] = CUBESTOR_ZERO;
+        local_map[16] = 1;
+        local_map[17] = 2;
+        local_map[18] = 3;
+
+        let mut precomputed = std::collections::HashMap::new();
+        precomputed.insert((0usize, 1u32), 0x1111_0001u32);
+        precomputed.insert((0usize, 2u32), 0x1111_0002u32);
+        precomputed.insert((1usize, 1u32), 0x2222_0001u32);
+        precomputed.insert((1usize, 2u32), 0x2222_0002u32);
+        precomputed.insert((1usize, 3u32), 0x2222_0003u32);
+
+        let dirty_crc_pages = vec![13, 14, 15, 16, 17, 18];
+        // Exact budget for 2 coalesced writes totaling 24 bytes.
+        let limiter = DirectionLimit::new(2, 24);
+        // Pass invalid fd (-1) to prove precomputed hits and CUBESTOR_ZERO never call pread_full.
+        sync_dirty_crc_pages(
+            -1,
+            "local.img",
+            &info,
+            "shared.img",
+            &info,
+            &sink,
+            &limiter,
+            &local_map,
+            &dirty_crc_pages,
+            &precomputed,
+        );
+
+        assert!(
+            sink.reads.lock().unwrap().is_empty(),
+            "contiguous CRC runs should not issue read-modify-write reads"
+        );
+        let meta0 = chunk_meta_begin(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            0,
+        );
+        let meta1 = chunk_meta_begin(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            1,
+        );
+        let crc0 = chunk_crc_begin(meta0, info.chunk_blocks, info.block_size);
+        let crc1 = chunk_crc_begin(meta1, info.chunk_blocks, info.block_size);
+        assert_eq!(
+            *sink.writes.lock().unwrap(),
+            vec![(crc0 + 13 * 4, 12), (crc1, 12)],
+            "adjacent pages across chunk boundary must split into separate chunk writes"
+        );
+        assert!(
+            limiter.try_reserve(1, 0).is_err(),
+            "limiter IOPS tokens should be charged once per coalesced CRC write"
+        );
+        assert!(
+            limiter.try_reserve(0, 12).is_err(),
+            "limiter bandwidth tokens should be charged for coalesced CRC bytes"
+        );
+
+        let data = sink.data.lock().unwrap();
+        let read_crc = |off: u64| -> u32 {
+            let s = off as usize;
+            u32::from_le_bytes(data[s..s + 4].try_into().unwrap())
+        };
+        let zero_crc = crc32c_zero_page(block_size);
+        assert_eq!(read_crc(crc0 + 13 * 4), 0x1111_0001);
+        assert_eq!(read_crc(crc0 + 14 * 4), 0x1111_0002);
+        assert_eq!(read_crc(crc0 + 15 * 4), zero_crc);
+        assert_eq!(read_crc(crc1), 0x2222_0001);
+        assert_eq!(read_crc(crc1 + 4), 0x2222_0002);
+        assert_eq!(read_crc(crc1 + 8), 0x2222_0003);
+    }
+
+    #[test]
+    fn sync_dirty_crc_pages_bridges_small_gaps_with_rmw_and_falls_back_on_miss() {
+        let block_size = 4096u32;
+        let total_pages = 16usize;
+        let virtual_size = (total_pages as u64) * u64::from(block_size);
+        let info =
+            CubestorHeader::with_journal_verify(virtual_size, "vol", "", block_size, 0, true)
+                .expect("header");
+
+        let dir = std::env::temp_dir().join(format!("cubestorcli-crc-rmw-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let local_path = dir.join("local.img");
+        let local_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&local_path)
+            .unwrap();
+        let data_begin = chunk_data_begin(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            0,
+        );
+        let total_len = (data_begin + virtual_size) as usize;
+        local_file.set_len(total_len as u64).unwrap();
+
+        // Populate block 7 on disk for the fallback miss path.
+        let fallback_payload = vec![0x5au8; block_size as usize];
+        let fallback_crc = crc32c(&fallback_payload);
+        pwrite_full(
+            local_file.as_raw_fd(),
+            &fallback_payload,
+            data_begin + 6 * u64::from(block_size),
+        )
+        .unwrap();
+
+        let sink = RecordingSink::new(total_len);
+        let meta = chunk_meta_begin(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            0,
+        );
+        let crc_begin = chunk_crc_begin(meta, info.chunk_blocks, info.block_size);
+        // Pre-fill all 16 CRC slots with distinct sentinel values.
+        {
+            let mut buf = sink.data.lock().unwrap();
+            for p in 0..total_pages {
+                let s = crc_begin as usize + p * 4;
+                store_crc32c(&mut buf[s..s + 4], 0xdead_0000 + p as u32);
+            }
+        }
+
+        let mut local_map = vec![CUBESTOR_ABSENT; total_pages];
+        local_map[1] = 1;
+        local_map[2] = 2;
+        local_map[6] = CUBESTOR_ZERO;
+        local_map[7] = 7; // intentionally absent from precomputed_crcs
+
+        let mut precomputed = std::collections::HashMap::new();
+        precomputed.insert((0usize, 1u32), 0xaaaa_0001u32);
+        precomputed.insert((0usize, 2u32), 0xaaaa_0002u32);
+
+        let dirty_crc_pages = vec![1, 2, 6, 7];
+        let limiter = DirectionLimit::off();
+        sync_dirty_crc_pages(
+            local_file.as_raw_fd(),
+            local_path.to_str().unwrap(),
+            &info,
+            "shared.img",
+            &info,
+            &sink,
+            &limiter,
+            &local_map,
+            &dirty_crc_pages,
+            &precomputed,
+        );
+
+        assert_eq!(
+            *sink.reads.lock().unwrap(),
+            vec![(crc_begin + 4, 7 * 4)],
+            "gap bridging must perform one RMW read over pages 1..=7"
+        );
+        assert_eq!(
+            *sink.writes.lock().unwrap(),
+            vec![(crc_begin + 4, 7 * 4)],
+            "gap bridging must perform one coalesced write over pages 1..=7"
+        );
+
+        let data = sink.data.lock().unwrap();
+        let read_crc = |p: usize| -> u32 {
+            let s = crc_begin as usize + p * 4;
+            u32::from_le_bytes(data[s..s + 4].try_into().unwrap())
+        };
+        let zero_crc = crc32c_zero_page(block_size);
+        assert_eq!(read_crc(0), 0xdead_0000);
+        assert_eq!(read_crc(1), 0xaaaa_0001);
+        assert_eq!(read_crc(2), 0xaaaa_0002);
+        // Untouched gap slots 3, 4, 5 must retain their original CRCs.
+        assert_eq!(read_crc(3), 0xdead_0003);
+        assert_eq!(read_crc(4), 0xdead_0004);
+        assert_eq!(read_crc(5), 0xdead_0005);
+        assert_eq!(read_crc(6), zero_crc);
+        assert_eq!(read_crc(7), fallback_crc);
+        assert_eq!(read_crc(8), 0xdead_0008);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_local_run_and_sync_remap_precompute_data_and_hole_crcs() {
+        let block_size = 4096u32;
+        let total_pages = 16usize;
+        let virtual_size = (total_pages as u64) * u64::from(block_size);
+        let dir =
+            std::env::temp_dir().join(format!("cubestorcli-precompute-crc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let local_path = dir.join("local.img");
+        let local_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&local_path)
+            .unwrap();
+
+        let shared_info =
+            CubestorHeader::with_journal_verify(virtual_size, "vol", "", block_size, 0, true)
+                .expect("header");
+        let mut local_info = shared_info.clone();
+        local_info.local_header_present = true;
+
+        let data_begin = chunk_data_begin(
+            local_info.chunk_meta_offset,
+            local_info.chunk_meta_bytes,
+            local_info.chunk_blocks,
+            local_info.block_size,
+            0,
+        );
+        let full_len = (data_begin + virtual_size) as usize;
+        local_file.set_len(full_len as u64).unwrap();
+
+        let blk1_data = vec![0x33u8; block_size as usize];
+        let blk2_bridge = vec![0x44u8; block_size as usize];
+        let blk4_data = vec![0x77u8; block_size as usize];
+        pwrite_full(local_file.as_raw_fd(), &blk1_data, data_begin).unwrap();
+        pwrite_full(
+            local_file.as_raw_fd(),
+            &blk2_bridge,
+            data_begin + u64::from(block_size),
+        )
+        .unwrap();
+        // Block 3 left as sparse hole.
+        pwrite_full(
+            local_file.as_raw_fd(),
+            &blk4_data,
+            data_begin + 3 * u64::from(block_size),
+        )
+        .unwrap();
+
+        let zero_crc = crc32c_zero_page(block_size);
+
+        // 1) Non-remap path via publish_local_run: blocks 1 (data), 2 (bridged non-dirty),
+        // 3 (dirty hole), 4 (data).
+        let sink = RecordingSink::new(full_len);
+        let mut precomputed = std::collections::HashMap::new();
+        let dirty_blocks = [1u32, 3u32, 4u32];
+        let mut io_buf = vec![0u8; 4 * block_size as usize];
+        let mut ctx = PublishCtx {
+            local_fd: local_file.as_raw_fd(),
+            shared_fd: &sink,
+            local_path: local_path.to_str().unwrap(),
+            shared_path: "shared.img",
+            block_bytes: u64::from(block_size),
+            chunk: 0,
+            dirty_blocks: &dirty_blocks,
+            zero_crc,
+            precomputed_crcs: Some(&mut precomputed),
+        };
+        publish_local_run(
+            &mut ctx,
+            data_begin,
+            4 * block_size as usize,
+            1,
+            &mut io_buf,
+        );
+
+        assert_eq!(precomputed.get(&(0, 1)), Some(&crc32c(&blk1_data)));
+        assert_eq!(
+            precomputed.get(&(0, 2)),
+            None,
+            "bridged non-dirty block must not be inserted into precomputed_crcs"
+        );
+        assert_eq!(precomputed.get(&(0, 3)), Some(&zero_crc));
+        assert_eq!(precomputed.get(&(0, 4)), Some(&crc32c(&blk4_data)));
+
+        // 2) Remap path via sync_remap_data with data + bridged + dirty hole + CUBESTOR_ZERO.
+        local_info.local_incompat_features = CUBESTOR_L_INCOMPAT_BLOCK_REMAP;
+        let mut shared_map = vec![CUBESTOR_ABSENT; total_pages];
+        let mut local_map = vec![CUBESTOR_ABSENT; total_pages];
+        shared_map[0] = 10;
+        local_map[0] = 1; // dirty data
+        shared_map[1] = 11;
+        local_map[1] = 2 | CUBESTOR_FROM_SHARED; // bridged unchanged
+        shared_map[2] = 12;
+        local_map[2] = 3; // dirty hole
+        shared_map[3] = 13;
+        local_map[3] = CUBESTOR_ZERO; // explicit zero page
+
+        let sink_remap = RecordingSink::new(full_len);
+        let limiter = DirectionLimit::off();
+        let mut dirty_crc_pages = Vec::new();
+        let mut dirty_map_pages = std::collections::BTreeSet::new();
+        let mut remap_crcs = std::collections::HashMap::new();
+        sync_remap_data(
+            local_file.as_raw_fd(),
+            local_path.to_str().unwrap(),
+            &local_info,
+            "shared.img",
+            &shared_info,
+            &sink_remap,
+            &limiter,
+            &local_map,
+            &mut shared_map,
+            false,
+            &[],
+            &mut dirty_crc_pages,
+            &mut dirty_map_pages,
+            Some(&mut remap_crcs),
+        );
+
+        assert_eq!(dirty_crc_pages, vec![0, 2, 3]);
+        assert_eq!(remap_crcs.get(&(0, 1)), Some(&crc32c(&blk1_data)));
+        assert_eq!(remap_crcs.get(&(0, 2)), None);
+        assert_eq!(remap_crcs.get(&(0, 3)), Some(&zero_crc));
+
+        // Feed remap_crcs into sync_dirty_crc_pages with fd = -1 to prove zero local re-reads.
+        sync_dirty_crc_pages(
+            -1,
+            local_path.to_str().unwrap(),
+            &local_info,
+            "shared.img",
+            &shared_info,
+            &sink_remap,
+            &limiter,
+            &local_map,
+            &dirty_crc_pages,
+            &remap_crcs,
+        );
+        let meta = chunk_meta_begin(
+            shared_info.chunk_meta_offset,
+            shared_info.chunk_meta_bytes,
+            shared_info.chunk_blocks,
+            shared_info.block_size,
+            0,
+        );
+        let crc_begin = chunk_crc_begin(meta, shared_info.chunk_blocks, shared_info.block_size);
+        let data = sink_remap.data.lock().unwrap();
+        let read_crc = |p: usize| -> u32 {
+            let s = crc_begin as usize + p * 4;
+            u32::from_le_bytes(data[s..s + 4].try_into().unwrap())
+        };
+        assert_eq!(read_crc(0), crc32c(&blk1_data));
+        assert_eq!(read_crc(2), zero_crc);
+        assert_eq!(read_crc(3), zero_crc);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_file_range_bytes_skips_partial_blocks_on_small_buffer_and_falls_back() {
+        let block_size = 4096u32;
+        let total_pages = 4usize;
+        let virtual_size = (total_pages as u64) * u64::from(block_size);
+        let dir = std::env::temp_dir().join(format!(
+            "cubestorcli-partial-buf-crc-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let local_path = dir.join("local.img");
+        let local_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&local_path)
+            .unwrap();
+
+        let info =
+            CubestorHeader::with_journal_verify(virtual_size, "vol", "", block_size, 0, true)
+                .expect("header");
+        let data_begin = chunk_data_begin(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            0,
+        );
+        let full_len = (data_begin + virtual_size) as usize;
+        local_file.set_len(full_len as u64).unwrap();
+
+        let blk1 = vec![0x11u8; block_size as usize];
+        let blk2 = vec![0x22u8; block_size as usize];
+        let blk3 = vec![0x33u8; block_size as usize];
+        pwrite_full(local_file.as_raw_fd(), &blk1, data_begin).unwrap();
+        pwrite_full(
+            local_file.as_raw_fd(),
+            &blk2,
+            data_begin + u64::from(block_size),
+        )
+        .unwrap();
+        pwrite_full(
+            local_file.as_raw_fd(),
+            &blk3,
+            data_begin + 2 * u64::from(block_size),
+        )
+        .unwrap();
+
+        let sink = RecordingSink::new(full_len);
+        let mut precomputed = std::collections::HashMap::new();
+        let dirty_blocks = [1u32, 2u32, 3u32];
+        // 6144 bytes = 1.5 blocks: read 1 covers full blk1 + first half of blk2;
+        // read 2 covers second half of blk2 + full blk3.
+        let mut small_buf = vec![0u8; (block_size as usize) + (block_size as usize) / 2];
+        let mut ctx = PublishCtx {
+            local_fd: local_file.as_raw_fd(),
+            shared_fd: &sink,
+            local_path: local_path.to_str().unwrap(),
+            shared_path: "shared.img",
+            block_bytes: u64::from(block_size),
+            chunk: 0,
+            dirty_blocks: &dirty_blocks,
+            zero_crc: crc32c_zero_page(block_size),
+            precomputed_crcs: Some(&mut precomputed),
+        };
+        copy_file_range_bytes(
+            &mut ctx,
+            data_begin,
+            1,
+            data_begin,
+            3 * u64::from(block_size),
+            &mut small_buf,
+            true,
+        );
+
+        assert_eq!(precomputed.get(&(0, 1)), Some(&crc32c(&blk1)));
+        assert_eq!(
+            precomputed.get(&(0, 2)),
+            None,
+            "block split across buffer chunks should be skipped and fall back to pread_full"
+        );
+        assert_eq!(precomputed.get(&(0, 3)), Some(&crc32c(&blk3)));
+
+        let mut local_map = vec![CUBESTOR_ABSENT; total_pages];
+        local_map[0] = 1;
+        local_map[1] = 2;
+        local_map[2] = 3;
+        let limiter = DirectionLimit::off();
+        sync_dirty_crc_pages(
+            local_file.as_raw_fd(),
+            local_path.to_str().unwrap(),
+            &info,
+            "shared.img",
+            &info,
+            &sink,
+            &limiter,
+            &local_map,
+            &[0, 1, 2],
+            &precomputed,
+        );
+
+        let meta = chunk_meta_begin(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            0,
+        );
+        let crc_begin = chunk_crc_begin(meta, info.chunk_blocks, info.block_size);
+        let data = sink.data.lock().unwrap();
+        let read_crc = |p: usize| -> u32 {
+            let s = crc_begin as usize + p * 4;
+            u32::from_le_bytes(data[s..s + 4].try_into().unwrap())
+        };
+        assert_eq!(read_crc(0), crc32c(&blk1));
+        assert_eq!(read_crc(1), crc32c(&blk2));
+        assert_eq!(read_crc(2), crc32c(&blk3));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_dirty_crc_pages_splits_writes_when_gap_exceeds_bridge_limit() {
+        struct SparseRecordingSink {
+            reads: std::sync::Mutex<Vec<(u64, usize)>>,
+            writes: std::sync::Mutex<Vec<(u64, usize)>>,
+        }
+        impl SharedSink for SparseRecordingSink {
+            fn read_exact(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+                self.reads.lock().unwrap().push((offset, buf.len()));
+                buf.fill(0);
+                Ok(())
+            }
+            fn write_exact(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+                self.writes.lock().unwrap().push((offset, buf.len()));
+                Ok(())
+            }
+            fn file_len(&self) -> io::Result<u64> {
+                Ok(0)
+            }
+            fn datasync(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn discard(&self, _offset: u64, _len: u64) -> io::Result<()> {
+                Ok(())
+            }
+            fn try_lock(&self) -> io::Result<bool> {
+                Ok(true)
+            }
+        }
+
+        let block_size = 4096u32;
+        let max_gap_entries = (SYNC_MAX_BRIDGE_BYTES / 4).max(1);
+        let nentries = max_gap_entries + 4;
+        let mut info = CubestorHeader::with_journal_verify(
+            (nentries as u64) * u64::from(block_size),
+            "vol",
+            "",
+            block_size,
+            0,
+            true,
+        )
+        .expect("header");
+        info.nentries = nentries as u32;
+        info.chunk_blocks = nentries as u32;
+        info.block_count = nentries as u32;
+        info.chunk_count = 1;
+
+        let far_page = max_gap_entries + 2; // gap = max_gap_entries + 1 > max_gap_entries
+        let mut local_map = vec![CUBESTOR_ABSENT; nentries];
+        local_map[0] = 1;
+        local_map[far_page] = 2;
+
+        let mut precomputed = std::collections::HashMap::new();
+        precomputed.insert((0usize, 1u32), 0x1111_2222u32);
+        precomputed.insert((0usize, 2u32), 0x3333_4444u32);
+
+        let sink = SparseRecordingSink {
+            reads: std::sync::Mutex::new(Vec::new()),
+            writes: std::sync::Mutex::new(Vec::new()),
+        };
+        let limiter = DirectionLimit::off();
+        sync_dirty_crc_pages(
+            -1,
+            "local.img",
+            &info,
+            "shared.img",
+            &info,
+            &sink,
+            &limiter,
+            &local_map,
+            &[0, far_page],
+            &precomputed,
+        );
+
+        let meta = chunk_meta_begin(
+            info.chunk_meta_offset,
+            info.chunk_meta_bytes,
+            info.chunk_blocks,
+            info.block_size,
+            0,
+        );
+        let crc_begin = chunk_crc_begin(meta, info.chunk_blocks, info.block_size);
+        assert!(
+            sink.reads.lock().unwrap().is_empty(),
+            "gaps exceeding SYNC_MAX_BRIDGE_BYTES / 4 must split without RMW reads"
+        );
+        assert_eq!(
+            *sink.writes.lock().unwrap(),
+            vec![(crc_begin, 4), (crc_begin + (far_page as u64) * 4, 4)],
+            "gaps exceeding bridge limit must emit two separate CRC writes"
+        );
+    }
+
+    #[test]
     fn format_local_flags_renders_all_bits() {
         assert_eq!(format_local_flags(0), "0");
         assert_eq!(
@@ -14158,6 +14896,7 @@ end
 
     struct RecordingSink {
         data: std::sync::Mutex<Vec<u8>>,
+        reads: std::sync::Mutex<Vec<(u64, usize)>>,
         writes: std::sync::Mutex<Vec<(u64, usize)>>,
         discards: std::sync::Mutex<Vec<(u64, u64)>>,
     }
@@ -14166,6 +14905,7 @@ end
         fn new(len: usize) -> Self {
             Self {
                 data: std::sync::Mutex::new(vec![0u8; len]),
+                reads: std::sync::Mutex::new(Vec::new()),
                 writes: std::sync::Mutex::new(Vec::new()),
                 discards: std::sync::Mutex::new(Vec::new()),
             }
@@ -14174,6 +14914,7 @@ end
 
     impl SharedSink for RecordingSink {
         fn read_exact(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            self.reads.lock().unwrap().push((offset, buf.len()));
             let data = self.data.lock().unwrap();
             let start = offset as usize;
             buf.copy_from_slice(&data[start..start + buf.len()]);
@@ -14577,6 +15318,7 @@ end
             &[],
             &mut dirty_crc,
             &mut dirty_map,
+            None,
         );
 
         // All 256 new pages must append contiguously at sblk 512..=767 in ONE
@@ -14623,6 +15365,7 @@ end
             &[],
             &mut dirty_crc2,
             &mut dirty_map2,
+            None,
         );
         let mut seen = std::collections::HashSet::new();
         for &entry in &shared_map {
@@ -14740,6 +15483,7 @@ end
             &[],
             &mut dirty_crc,
             &mut dirty_map,
+            None,
         );
 
         let discards = sink.discards.lock().unwrap().clone();
