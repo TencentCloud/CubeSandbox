@@ -6,30 +6,34 @@ import { Link } from 'react-router-dom';
 import { Check, KeyRound, Sparkles, Package } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
+import type { AgentTemplateReadiness } from '@/lib/agentTemplateSelection';
 
 interface OnboardingGuideProps {
   loading: boolean;
   apiKeyConfigured: boolean;
-  templateReady: boolean;
+  templateStatus: AgentTemplateReadiness;
   onConfigureApiKey: () => void;
+  onOpenTemplates: () => void;
+  onRetryTemplates: () => void;
 }
 
 /**
- * First-run checklist shown on the AgentHub page until the prerequisites for
- * creating a digital assistant are met: a DeepSeek API key is configured and a
- * 龙虾助手 template is available from the template market.
+ * First-run checklist shown until the LLM service is configured and an assistant
+ * template is registered or published.
  */
 export function OnboardingGuide({
   loading,
   apiKeyConfigured,
-  templateReady,
+  templateStatus,
   onConfigureApiKey,
+  onOpenTemplates,
+  onRetryTemplates,
 }: OnboardingGuideProps) {
   const { t } = useTranslation('agentHub');
 
   // Hide until readiness is known, and once everything is ready.
   if (loading) return null;
-  if (apiKeyConfigured && templateReady) return null;
+  if (apiKeyConfigured && templateStatus === 'ready') return null;
 
   return (
     <div className="rounded-2xl border border-primary/30 bg-primary/5 p-5 shadow-sm">
@@ -64,18 +68,28 @@ export function OnboardingGuide({
         />
         <Step
           index={2}
-          done={templateReady}
+          done={templateStatus === 'ready'}
           icon={<Package size={15} />}
           title={t('onboarding.steps.template.title')}
-          desc={t('onboarding.steps.template.desc')}
+          desc={
+            templateStatus === 'error'
+              ? t('onboarding.steps.template.errorDesc')
+              : t('onboarding.steps.template.desc')
+          }
           action={
-            <Link to="/store">
-              <Button size="sm" variant={templateReady ? 'outline' : 'default'}>
-                {templateReady
-                  ? t('onboarding.steps.template.doneAction')
-                  : t('onboarding.steps.template.action')}
+            templateStatus === 'error' ? (
+              <Button type="button" size="sm" onClick={onRetryTemplates}>
+                {t('onboarding.steps.template.retryAction')}
               </Button>
-            </Link>
+            ) : templateStatus === 'ready' ? (
+              <Button type="button" size="sm" variant="outline" onClick={onOpenTemplates}>
+                {t('onboarding.steps.template.doneAction')}
+              </Button>
+            ) : templateStatus === 'missing' ? (
+              <Button asChild size="sm">
+                <Link to="/store">{t('onboarding.steps.template.action')}</Link>
+              </Button>
+            ) : null
           }
         />
       </ol>

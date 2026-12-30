@@ -4,7 +4,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { AgentTemplateDto } from '@/api/client';
-import { getAgentTemplateSelection } from './agentTemplateSelection';
+import {
+  getAgentTemplateReadiness,
+  getAgentTemplateSelection,
+  type AgentTemplateListState,
+  type AgentTemplateReadiness,
+} from './agentTemplateSelection';
 
 const template: AgentTemplateDto = {
   templateId: 'tpl-1',
@@ -29,7 +34,9 @@ for (const status of ['loading', 'error'] as const) {
 test('an empty template list cannot resolve a preselected template', () => {
   assert.deepEqual(
     getAgentTemplateSelection({ status: 'ready', templates: [] }, template.templateId),
-    { status: 'empty' },
+    {
+      status: 'empty',
+    },
   );
 });
 
@@ -75,3 +82,16 @@ test('a selection must resolve against the reloaded template list', () => {
     'unavailable',
   );
 });
+
+const readinessCases: [string, AgentTemplateListState, AgentTemplateReadiness][] = [
+  ['loading', { status: 'loading' }, 'loading'],
+  ['failed', { status: 'error' }, 'error'],
+  ['empty', { status: 'ready', templates: [] }, 'missing'],
+  ['registered', { status: 'ready', templates: [template] }, 'ready'],
+];
+
+for (const [name, list, expected] of readinessCases) {
+  test(`${name} template list readiness is ${expected}`, () => {
+    assert.equal(getAgentTemplateReadiness(list), expected);
+  });
+}

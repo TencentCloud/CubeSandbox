@@ -6,9 +6,12 @@ import type { AgentTemplateDto } from '@/api/client';
 export type AgentTemplateListState =
   { status: 'loading' | 'error' } | { status: 'ready'; templates: AgentTemplateDto[] };
 
-type AgentTemplateSelection =
-  | { status: 'selected'; template: AgentTemplateDto }
-  | { status: 'loading' | 'error' | 'empty' | 'unselected' | 'unavailable'; template?: undefined };
+export type AgentTemplateSelection =
+  | {
+      status: 'loading' | 'error' | 'empty' | 'unselected' | 'unavailable';
+      template?: undefined;
+    }
+  | { status: 'selected'; template: AgentTemplateDto };
 
 export function getAgentTemplateSelection(
   list: AgentTemplateListState,
@@ -20,4 +23,11 @@ export function getAgentTemplateSelection(
 
   const template = list.templates.find((item) => item.templateId === templateId);
   return template ? { status: 'selected', template } : { status: 'unavailable' };
+}
+
+export type AgentTemplateReadiness = 'loading' | 'error' | 'missing' | 'ready';
+
+export function getAgentTemplateReadiness(list: AgentTemplateListState): AgentTemplateReadiness {
+  if (list.status !== 'ready') return list.status;
+  return list.templates.length > 0 ? 'ready' : 'missing';
 }
