@@ -18,6 +18,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/ret"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet/grpcconn"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
@@ -208,7 +209,9 @@ func attachVolumeOnNode(ctx context.Context, req *types.AttachVolumeRequest, hos
 		},
 	}, attachVolumeRPCTimeout)
 	if err != nil {
-		if localStatus, isLocal := ret.FromError(err); isLocal && localStatus.Code() == errorcode.ErrorCode_ConnHostFailed {
+		// A rejected status probe cannot establish whether the original Update ran.
+		localStatus, isLocal := ret.FromError(err)
+		if (isLocal && localStatus.Code() == errorcode.ErrorCode_ConnHostFailed) || grpcconn.RejectedBeforeHandler(err) {
 			if settleErr := release(nil, false); settleErr != nil {
 				return settleErr
 			}

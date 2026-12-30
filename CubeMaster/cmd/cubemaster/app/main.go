@@ -46,10 +46,13 @@ import (
 	_ "github.com/tencentcloud/CubeSandbox/pkgs/cubedb/dao/driver/postgres" // register postgres driver
 	"github.com/tencentcloud/CubeSandbox/pkgs/cubedb/migrate"
 	"github.com/tencentcloud/CubeSandbox/pkgs/cubedb/tombstone"
+	"github.com/tencentcloud/CubeSandbox/pkgs/proto/managementauth"
 )
 
 type App struct {
-	webhooks *webhook.Runtime
+	// Set before Run. Nil preserves the legacy Cubelet transport.
+	ManagementTLS *managementauth.Store
+	webhooks      *webhook.Runtime
 }
 
 func New() *App {
@@ -67,7 +70,7 @@ func (a *App) Run() {
 
 	cfg := config.GetConfig()
 
-	if err := coreInit(ctx, cfg); err != nil {
+	if err := coreInit(ctx, cfg, a.ManagementTLS); err != nil {
 		stdlog.Fatalf("core init fail:%v", recov.DumpStacktrace(3, err))
 		return
 	}
@@ -147,7 +150,7 @@ func (a *App) Run() {
 	<-done
 }
 
-func coreInit(ctx context.Context, cfg *config.Config) error {
+func coreInit(ctx context.Context, cfg *config.Config, store *managementauth.Store) error {
 
 	log.Init(config.GetLogConfig())
 
@@ -165,7 +168,11 @@ func coreInit(ctx context.Context, cfg *config.Config) error {
 
 	task.InitTask(ctx, cfg)
 
-	grpcconn.Init(ctx)
+	if store == nil {
+		grpcconn.Init(ctx)
+	} else if err := grpcconn.InitTLS(ctx, store); err != nil {
+		return fmt.Errorf("initialize Cubelet management TLS: %w", err)
+	}
 
 	if cfg.InstanceDBConfig == nil {
 		CubeLog.WithContext(ctx).Warnf("run in degraded mode: instance db config missing, skip localcache/instancecache/scheduler/sandbox init")

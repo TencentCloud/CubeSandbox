@@ -20,8 +20,9 @@ import (
 )
 
 type workerGrpcConnPool struct {
-	cache sync.Map
-	ctx   context.Context
+	strict *tlsWorkerPool // set only by InitTLS at startup
+	cache  sync.Map
+	ctx    context.Context
 }
 
 var connPool *workerGrpcConnPool
@@ -63,6 +64,9 @@ func GetWorkerConn(ctx context.Context, addr string) (grpcpool.Conn, error) {
 	if connPool == nil {
 		return nil, fmt.Errorf("worker grpc conn pool is not initialized")
 	}
+	if connPool.strict != nil {
+		return connPool.strict.get(ctx, addr)
+	}
 	key := constants.GetUA(ctx) + "+" + addr
 	cp, ok := connPool.cache.Load(key)
 	if ok && cp != nil {
@@ -85,6 +89,12 @@ func GetWorkerConn(ctx context.Context, addr string) (grpcpool.Conn, error) {
 // the specified worker address (matching both exact address and prefixed "ua+addr" keys).
 func CloseWorkerConn(addr string) {
 	if connPool == nil {
+		return
+	}
+	if connPool.strict != nil {
+		if addr != "" {
+			connPool.strict.closeMatching(addr)
+		}
 		return
 	}
 	suffix := "+" + addr

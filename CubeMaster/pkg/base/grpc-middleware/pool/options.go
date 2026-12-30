@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 type OptionType int32
@@ -71,10 +73,15 @@ var SingleConnDefaultOptions = Options{
 }
 
 func Dial(ua, address string) (*grpc.ClientConn, error) {
+	return DialWithCredentials(ua, address, insecure.NewCredentials())
+}
+
+// DialWithCredentials keeps the transport choice local to a dialer.
+func DialWithCredentials(ua, address string, creds credentials.TransportCredentials, opts ...grpc.DialOption) (*grpc.ClientConn, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), DialTimeout)
 	defer cancel()
 
-	return grpc.DialContext(ctx, address, grpc.WithInsecure(), grpc.WithBlock(),
+	opts = append(opts, grpc.WithTransportCredentials(creds), grpc.WithBlock(),
 		grpc.WithBackoffMaxDelay(BackoffMaxDelay),
 		grpc.WithInitialWindowSize(InitialWindowSize),
 		grpc.WithInitialConnWindowSize(InitialConnWindowSize),
@@ -82,7 +89,7 @@ func Dial(ua, address string) (*grpc.ClientConn, error) {
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(MaxRecvMsgSize)),
 		grpc.WithUserAgent("cubemaster-"+ua),
 	)
-
+	return grpc.DialContext(ctx, address, opts...)
 }
 
 func DialTest(address string) (*grpc.ClientConn, error) {
