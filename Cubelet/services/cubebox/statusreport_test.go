@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
@@ -218,6 +219,37 @@ func TestIdleArmIfUnarmedDoesNotClobberSyncOrDisarmed(t *testing.T) {
 	}
 }
 
+func TestIdleBootstrapPreservesRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		timeout, age := int64(60), int64(2000)
+		sb := newCubeboxWithStatusForTest("s", cubeboxstore.Status{StartedAt: 1})
+		m := &fakeIdleMaster{
+			policies: []statusclient.IdlePolicy{{SandboxID: sb.ID, PolicyID: "fresh", TimeoutSeconds: &timeout, PolicyAgeMs: &age}},
+			repCh:    make(chan statusclient.IdleCandidate, 1),
+		}
+		r := &idleObserver{
+			ctx:    t.Context(),
+			node:   "n",
+			master: m,
+			store:  &memBoxes{cb: sb},
+			now:    func() uint64 { return uint64(1002*time.Second + time.Since(start)) },
+			read:   func(string) (uint32, uint64, error) { return 77, uint64(900 * time.Second), nil },
+		}
+		defer r.Disarm(sb)
+		r.bootstrap(t.Context())
+
+		select {
+		case c := <-m.repCh:
+			if elapsed := time.Since(start); elapsed != 58*time.Second || c.PolicyID != "fresh" {
+				t.Fatalf("got %+v after %v, want refreshed policy after 58s", c, elapsed)
+			}
+		case <-time.After(61 * time.Second):
+			t.Fatal("recovered timer did not report")
+		}
+	})
+}
+
 func TestIdleArmRecoveredPreservesPreRestartIdleAge(t *testing.T) {
 	second := uint64(time.Second)
 	now := 100 * second
@@ -237,7 +269,8 @@ func TestIdleArmRecoveredPreservesPreRestartIdleAge(t *testing.T) {
 
 	// Timeout is 15s and pre-restart lastNS is 20s old: must fire immediately (minDelay),
 	// NOT reset to a fresh 15s window.
-	if !r.ArmRecovered(sb, "p1", 15, 77, lastNS) {
+	timeout := int64(15)
+	if !r.ArmRecovered(sb, statusclient.IdlePolicy{PolicyID: "p1", TimeoutSeconds: &timeout}, 77, lastNS) {
 		t.Fatal("ArmRecovered failed")
 	}
 	tm := r.timerFor(sb, false)
@@ -483,7 +516,8 @@ func TestIdleDisarmBeforeBootstrapBlocksLateArmRecovered(t *testing.T) {
 	sb := newCubeboxWithStatusForTest("sb-disarm-early", cubeboxstore.Status{StartedAt: 1})
 	// Disarm before any timer is installed (e.g. Destroy races in-flight bootstrap).
 	r.Disarm(sb)
-	if r.ArmRecovered(sb, "p1", 30, 9, 90*uint64(time.Second)) {
+	timeout := int64(30)
+	if r.ArmRecovered(sb, statusclient.IdlePolicy{PolicyID: "p1", TimeoutSeconds: &timeout}, 9, 90*uint64(time.Second)) {
 		t.Fatal("ArmRecovered must not arm a sandbox disarmed before bootstrap returned")
 	}
 	if r.ArmIfUnarmed(sb, "p1", 30, 9) {

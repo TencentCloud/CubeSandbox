@@ -187,7 +187,7 @@ func (r *idleObserver) minDelay() time.Duration {
 // Arm installs or updates the per-CubeBox idle timer. Equal (policyID, ifindex)
 // revisions are idempotent and do not move the idle baseline.
 func (r *idleObserver) Arm(cb *cubeboxstore.CubeBox, policyID string, timeoutSeconds int64, ifindex uint32) bool {
-	return r.arm(cb, policyID, timeoutSeconds, ifindex, false, false, 0)
+	return r.arm(cb, policyID, timeoutSeconds, ifindex, false, 0, nil)
 }
 
 // ArmIfUnarmed installs an idle timer only when the sandbox has not yet been
@@ -195,17 +195,18 @@ func (r *idleObserver) Arm(cb *cubeboxstore.CubeBox, policyID string, timeoutSec
 // syncSinglePolicy) use this so a stale response cannot overwrite a newer
 // policy pushed via Create/Resume annotations or idle_sync.
 func (r *idleObserver) ArmIfUnarmed(cb *cubeboxstore.CubeBox, policyID string, timeoutSeconds int64, ifindex uint32) bool {
-	return r.arm(cb, policyID, timeoutSeconds, ifindex, true, false, 0)
+	return r.arm(cb, policyID, timeoutSeconds, ifindex, true, 0, nil)
 }
 
-// ArmRecovered installs an idle timer for a surviving sandbox during Cubelet
-// startup bootstrap without overwriting an already-armed timer, preserving the
-// pre-restart last_active_ns timestamp so restarts do not reset idle windows.
-func (r *idleObserver) ArmRecovered(cb *cubeboxstore.CubeBox, policyID string, timeoutSeconds int64, ifindex uint32, lastNS uint64) bool {
-	return r.arm(cb, policyID, timeoutSeconds, ifindex, true, true, lastNS)
+// ArmRecovered preserves both pre-restart activity and the latest policy refresh.
+func (r *idleObserver) ArmRecovered(cb *cubeboxstore.CubeBox, p statusclient.IdlePolicy, ifindex uint32, lastNS uint64) bool {
+	if p.TimeoutSeconds == nil {
+		return false
+	}
+	return r.arm(cb, p.PolicyID, *p.TimeoutSeconds, ifindex, true, lastNS, p.PolicyAgeMs)
 }
 
-func (r *idleObserver) arm(cb *cubeboxstore.CubeBox, policyID string, timeoutSeconds int64, ifindex uint32, onlyIfUnarmed, recovered bool, lastNS uint64) bool {
+func (r *idleObserver) arm(cb *cubeboxstore.CubeBox, policyID string, timeoutSeconds int64, ifindex uint32, onlyIfUnarmed bool, lastNS uint64, policyAgeMs *int64) bool {
 	if r == nil || cb == nil || policyID == "" || ifindex == 0 || !validIdleTimeoutSeconds(timeoutSeconds) {
 		return false
 	}
@@ -233,21 +234,19 @@ func (r *idleObserver) arm(cb *cubeboxstore.CubeBox, policyID string, timeoutSec
 	t.timeoutSeconds = timeoutSeconds
 	t.ifindex = ifindex
 	t.baseMonoNS = now
-	if recovered && lastNS > 0 && lastNS <= now {
+	delay := time.Duration(timeoutSeconds) * time.Second
+	if lastNS > 0 && lastNS <= now {
+		// Older Masters omit the age. A policy older than host uptime also
+		// predates every valid TAP sample.
 		t.baseMonoNS = 0
+		if policyAgeMs != nil && *policyAgeMs <= time.Duration(now).Milliseconds() {
+			t.baseMonoNS = now - uint64(max(*policyAgeMs, 0))*uint64(time.Millisecond)
+		}
+		elapsed := now - max(t.baseMonoNS, lastNS)
+		delay = max(0, delay-time.Duration(elapsed))
 	}
 	if timeoutSeconds == -1 {
 		return true
-	}
-	delay := time.Duration(timeoutSeconds) * time.Second
-	if recovered && lastNS > 0 && lastNS <= now {
-		elapsed := now - lastNS
-		window := uint64(timeoutSeconds) * uint64(time.Second)
-		if elapsed >= window {
-			delay = 0
-		} else {
-			delay = time.Duration(window - elapsed)
-		}
 	}
 	if delay > 0 {
 		delay += r.jitterDuration(delay)
@@ -348,7 +347,7 @@ func (r *idleObserver) TransferToRestarted(old, next *cubeboxstore.CubeBox) {
 	if hasPolicy {
 		if idx, lastNS, err := r.read(next.ID); err == nil && idx != 0 {
 			baseline := max(prevBaseNS, lastNS)
-			r.arm(next, policyID, timeoutSeconds, idx, false, baseline > 0, baseline)
+			r.arm(next, policyID, timeoutSeconds, idx, false, baseline, nil)
 			return
 		}
 	}
@@ -536,9 +535,9 @@ func (r *idleObserver) bootstrap(ctx context.Context) {
 				}
 				cb := pending[id]
 				p, ok := byID[id]
-				if ok && p.PolicyID != "" && p.TimeoutSeconds != nil {
+				if ok {
 					s := samples[id]
-					r.ArmRecovered(cb, p.PolicyID, *p.TimeoutSeconds, s.idx, s.lastNS)
+					r.ArmRecovered(cb, p, s.idx, s.lastNS)
 				}
 				delete(pending, id)
 			}
