@@ -108,21 +108,6 @@ pub struct EffectiveReclaimSettings {
     pub orphan_grace: Duration,
 }
 
-pub fn validate_watermark_pair(
-    low_bytes: Option<u64>,
-    high_bytes: Option<u64>,
-) -> Result<(), String> {
-    if let (Some(low), Some(high)) = (low_bytes, high_bytes) {
-        if low == 0 || high <= low {
-            return Err("reclaim-high must be greater than reclaim-low".to_string());
-        }
-    }
-    if low_bytes == Some(0) || high_bytes == Some(0) {
-        return Err("reclaim watermarks must be greater than 0".to_string());
-    }
-    Ok(())
-}
-
 pub fn default_low_bytes(filesystem_total_bytes: u64) -> u64 {
     // Keep the default 2*low high watermark at or below half the filesystem so
     // small local volumes (< 4 GiB) can still reach high and resume cache fills.
@@ -131,25 +116,139 @@ pub fn default_low_bytes(filesystem_total_bytes: u64) -> u64 {
     target.min(max_low)
 }
 
+/// Maximum reachable high watermark (90% of filesystem total, strictly below
+/// `filesystem_total_bytes` whenever `filesystem_total_bytes >= 3`).
+fn max_reachable_high_bytes(filesystem_total_bytes: u64) -> u64 {
+    let margin = (filesystem_total_bytes / 10).max(1);
+    filesystem_total_bytes.saturating_sub(margin)
+}
+
+pub fn resolve_watermarks_with_warning(
+    filesystem_total_bytes: u64,
+    explicit_low: Option<u64>,
+    explicit_high: Option<u64>,
+) -> Result<(u64, u64, Option<String>), String> {
+    if filesystem_total_bytes == 0 {
+        return Err("could not determine the local filesystem size".to_string());
+    }
+
+    let def_low = default_low_bytes(filesystem_total_bytes);
+    let def_high = def_low.saturating_mul(2);
+    if filesystem_total_bytes < 3 {
+        let warn = (explicit_low.is_some() || explicit_high.is_some()).then(|| {
+            format!(
+                "reclaim watermarks auto-adjusted: using defaults low={def_low} high={def_high} for small filesystem total={filesystem_total_bytes}"
+            )
+        });
+        return Ok((def_low, def_high, warn));
+    }
+
+    let max_high = max_reachable_high_bytes(filesystem_total_bytes);
+    let mut notes: Vec<String> = Vec::new();
+
+    let clean_low = match explicit_low {
+        Some(0) => {
+            notes.push("reclaim-low=0 is invalid, using default".to_string());
+            None
+        }
+        other => other,
+    };
+    let clean_high = match explicit_high {
+        Some(0) => {
+            notes.push("reclaim-high=0 is invalid, using default".to_string());
+            None
+        }
+        other => other,
+    };
+
+    let (low, high) = match (clean_low, clean_high) {
+        (None, None) => (def_low, def_high),
+        (Some(low), None) => {
+            if low >= max_high {
+                notes.push(format!(
+                    "reclaim-low={low} exceeds reachable filesystem limit {max_high} (total={filesystem_total_bytes}), falling back to defaults"
+                ));
+                (def_low, def_high)
+            } else {
+                let raw_high = low.saturating_mul(2);
+                if raw_high > max_high {
+                    notes.push(format!(
+                        "derived reclaim-high={raw_high} exceeds reachable filesystem limit {max_high} (total={filesystem_total_bytes}), clamping high"
+                    ));
+                    (low, max_high)
+                } else {
+                    (low, raw_high)
+                }
+            }
+        }
+        (None, Some(high)) => {
+            if high > max_high {
+                notes.push(format!(
+                    "reclaim-high={high} exceeds reachable filesystem limit {max_high} (total={filesystem_total_bytes}), falling back to defaults"
+                ));
+                (def_low, def_high)
+            } else if high <= 1 {
+                notes.push(format!(
+                    "reclaim-high={high} is too small, falling back to defaults"
+                ));
+                (def_low, def_high)
+            } else if def_low >= high {
+                let adj_low = (high / 2).max(1);
+                notes.push(format!(
+                    "default reclaim-low={def_low} >= configured reclaim-high={high}, lowering low to {adj_low}"
+                ));
+                (adj_low, high)
+            } else {
+                (def_low, high)
+            }
+        }
+        (Some(low), Some(high)) => {
+            if low >= max_high {
+                notes.push(format!(
+                    "reclaim-low={low} exceeds reachable filesystem limit {max_high} (total={filesystem_total_bytes}), falling back to defaults"
+                ));
+                (def_low, def_high)
+            } else if high > max_high {
+                let adj_high = low.saturating_mul(2).min(max_high);
+                notes.push(format!(
+                    "reclaim-high={high} exceeds reachable filesystem limit {max_high} (total={filesystem_total_bytes}), adjusting high to {adj_high}"
+                ));
+                (low, adj_high)
+            } else if high <= low {
+                let adj_high = low.saturating_mul(2).min(max_high);
+                notes.push(format!(
+                    "reclaim-high={high} must exceed reclaim-low={low}, adjusting high to {adj_high}"
+                ));
+                (low, adj_high)
+            } else {
+                (low, high)
+            }
+        }
+    };
+
+    let warning = if notes.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "reclaim watermarks auto-adjusted ({}): effective low={} high={} total={}",
+            notes.join("; "),
+            low,
+            high,
+            filesystem_total_bytes
+        ))
+    };
+    Ok((low, high, warning))
+}
+
 pub fn resolve_watermarks(
     filesystem_total_bytes: u64,
     explicit_low: Option<u64>,
     explicit_high: Option<u64>,
 ) -> Result<(u64, u64), String> {
-    validate_watermark_pair(explicit_low, explicit_high)?;
-    if filesystem_total_bytes == 0 {
-        return Err("could not determine the local filesystem size".to_string());
-    }
-
-    let low = explicit_low.unwrap_or_else(|| default_low_bytes(filesystem_total_bytes));
-    let high = match explicit_high {
-        Some(high) => high,
-        None => low
-            .checked_mul(2)
-            .ok_or_else(|| "reclaim-low is too large".to_string())?,
-    };
-    if high <= low {
-        return Err("reclaim-high must be greater than reclaim-low".to_string());
+    let (low, high, warning) =
+        resolve_watermarks_with_warning(filesystem_total_bytes, explicit_low, explicit_high)?;
+    if let Some(msg) = warning {
+        observe::warn(format_args!("{msg}"));
     }
     Ok((low, high))
 }
@@ -1789,28 +1888,78 @@ mod tests {
     }
 
     #[test]
-    fn explicit_watermarks_override_defaults() {
+    fn explicit_watermarks_override_defaults_without_warning() {
         assert_eq!(
-            resolve_watermarks(100 * GIB, None, Some(15 * GIB)).unwrap(),
-            (10 * GIB, 15 * GIB)
+            resolve_watermarks_with_warning(100 * GIB, None, Some(15 * GIB)).unwrap(),
+            (10 * GIB, 15 * GIB, None)
         );
         assert_eq!(
-            resolve_watermarks(100 * GIB, Some(MIB), None).unwrap(),
-            (MIB, 2 * MIB)
+            resolve_watermarks_with_warning(100 * GIB, Some(MIB), None).unwrap(),
+            (MIB, 2 * MIB, None)
         );
         assert_eq!(
-            resolve_watermarks(100 * GIB, Some(MIB), Some(3 * MIB)).unwrap(),
-            (MIB, 3 * MIB)
+            resolve_watermarks_with_warning(100 * GIB, Some(MIB), Some(3 * MIB)).unwrap(),
+            (MIB, 3 * MIB, None)
         );
     }
 
     #[test]
-    fn watermarks_reject_invalid_ranges_and_overflow() {
-        assert!(resolve_watermarks(0, None, None).is_err());
-        assert!(resolve_watermarks(100 * GIB, Some(0), None).is_err());
-        assert!(resolve_watermarks(100 * GIB, Some(GIB), Some(GIB)).is_err());
-        assert!(resolve_watermarks(100 * GIB, None, Some(GIB)).is_err());
-        assert!(resolve_watermarks(100 * GIB, Some(u64::MAX), None).is_err());
+    fn watermarks_warn_and_auto_adjust_invalid_or_unreachable_values() {
+        // Unknown filesystem size still fails.
+        assert!(resolve_watermarks_with_warning(0, None, None).is_err());
+
+        // Upgrade compatibility: 1 TiB disk with explicit reclaim-high=100 GiB
+        // and omitted reclaim-low (default 102.4 GiB >= 100 GiB) lowers low to high/2.
+        let (low, high, warn) =
+            resolve_watermarks_with_warning(1024 * GIB, None, Some(100 * GIB)).unwrap();
+        assert_eq!((low, high), (50 * GIB, 100 * GIB));
+        assert!(warn.is_some());
+
+        // Small explicit reclaim-high below 10% default lowers low to high/2.
+        let (low, high, warn) =
+            resolve_watermarks_with_warning(100 * GIB, None, Some(GIB)).unwrap();
+        assert_eq!((low, high), (512 * MIB, GIB));
+        assert!(warn.is_some());
+
+        // Legacy 10G/100G on 64 GiB disk: low=10G is valid, high=100G exceeds disk -> 10G/20G.
+        let (low, high, warn) =
+            resolve_watermarks_with_warning(64 * GIB, Some(10 * GIB), Some(100 * GIB)).unwrap();
+        assert_eq!((low, high), (10 * GIB, 20 * GIB));
+        assert!(warn.is_some());
+
+        // Legacy 10G/100G on 8 GiB disk: both exceed disk -> fall back to defaults (1G/2G).
+        let (low, high, warn) =
+            resolve_watermarks_with_warning(8 * GIB, Some(10 * GIB), Some(100 * GIB)).unwrap();
+        assert_eq!((low, high), (GIB, 2 * GIB));
+        assert!(warn.is_some());
+
+        // Explicit low >= high adjusts high to 2*low (clamped to reachable limit).
+        let (low, high, warn) =
+            resolve_watermarks_with_warning(100 * GIB, Some(GIB), Some(GIB)).unwrap();
+        assert_eq!((low, high), (GIB, 2 * GIB));
+        assert!(warn.is_some());
+
+        let (low, high, warn) =
+            resolve_watermarks_with_warning(100 * GIB, Some(20 * GIB), Some(10 * GIB)).unwrap();
+        assert_eq!((low, high), (20 * GIB, 40 * GIB));
+        assert!(warn.is_some());
+
+        // Explicit low whose derived 2*low exceeds 90% of disk clamps high to 90%.
+        let (low, high, warn) =
+            resolve_watermarks_with_warning(100 * GIB, Some(60 * GIB), None).unwrap();
+        assert_eq!((low, high), (60 * GIB, 90 * GIB));
+        assert!(warn.is_some());
+
+        // Zero watermark falls back to default with warning.
+        let (low, high, warn) = resolve_watermarks_with_warning(100 * GIB, Some(0), None).unwrap();
+        assert_eq!((low, high), (10 * GIB, 20 * GIB));
+        assert!(warn.is_some());
+
+        // Overflow/huge explicit low falls back to defaults with warning.
+        let (low, high, warn) =
+            resolve_watermarks_with_warning(100 * GIB, Some(u64::MAX), None).unwrap();
+        assert_eq!((low, high), (10 * GIB, 20 * GIB));
+        assert!(warn.is_some());
     }
 
     struct TestDirs {

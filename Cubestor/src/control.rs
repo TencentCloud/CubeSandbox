@@ -606,10 +606,17 @@ fn handle_drain_export(rest: &str, drain_hook: Option<&DrainHook>) -> String {
     let Some(export_name) = parts.next() else {
         return "error DRAIN_EXPORT requires export name\n".to_string();
     };
+    let target_id = match parts.next() {
+        None => None,
+        Some(raw) => match raw.parse::<u16>() {
+            Ok(id) => Some(id),
+            Err(_) => return format!("error invalid DRAIN_EXPORT controller id '{raw}'\n"),
+        },
+    };
     if parts.next().is_some() {
-        return "error DRAIN_EXPORT takes only an export name\n".to_string();
+        return "error DRAIN_EXPORT takes export name and optional controller id\n".to_string();
     }
-    let drained = drain_hook.map_or(0, |hook| hook(export_name));
+    let drained = drain_hook.map_or(0, |hook| hook(export_name, target_id));
     format!("ok\ndrained {drained}\nend\n")
 }
 
@@ -1388,11 +1395,18 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let sock = dir.join("ctl.sock");
 
-        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, Option<u16>)>::new()));
         let seen_hook = Arc::clone(&seen);
-        let hook: DrainHook = Arc::new(move |export: &str| {
-            seen_hook.lock().unwrap().push(export.to_string());
-            2
+        let hook: DrainHook = Arc::new(move |export: &str, target_id: Option<u16>| {
+            seen_hook
+                .lock()
+                .unwrap()
+                .push((export.to_string(), target_id));
+            if target_id.is_some() {
+                1
+            } else {
+                2
+            }
         });
 
         let unix_srv = ControlServer::start_with_hooks(
@@ -1408,9 +1422,19 @@ mod tests {
         let mut resp = String::new();
         s.read_to_string(&mut resp).unwrap();
         assert_eq!(resp, "ok\ndrained 2\nend\n");
-        assert_eq!(seen.lock().unwrap().as_slice(), &["vol-a"]);
 
-        // Missing or extra args return error.
+        let mut s_id = UnixStream::connect(&sock).unwrap();
+        s_id.write_all(b"DRAIN_EXPORT vol-a 7\n").unwrap();
+        let mut resp_id = String::new();
+        s_id.read_to_string(&mut resp_id).unwrap();
+        assert_eq!(resp_id, "ok\ndrained 1\nend\n");
+
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[("vol-a".to_string(), None), ("vol-a".to_string(), Some(7))]
+        );
+
+        // Missing, invalid controller id, or extra args return error.
         let mut s2 = UnixStream::connect(&sock).unwrap();
         s2.write_all(b"DRAIN_EXPORT\n").unwrap();
         let mut resp2 = String::new();
@@ -1422,6 +1446,12 @@ mod tests {
         let mut resp3 = String::new();
         s3.read_to_string(&mut resp3).unwrap();
         assert!(resp3.starts_with("error "), "{resp3}");
+
+        let mut s4 = UnixStream::connect(&sock).unwrap();
+        s4.write_all(b"DRAIN_EXPORT vol-a 7 extra\n").unwrap();
+        let mut resp4 = String::new();
+        s4.read_to_string(&mut resp4).unwrap();
+        assert!(resp4.starts_with("error "), "{resp4}");
 
         unix_srv.shutdown();
 

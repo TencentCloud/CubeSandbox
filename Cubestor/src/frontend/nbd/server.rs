@@ -235,9 +235,9 @@ impl Frontend for NbdServer {
 
     fn drain_hook(&self) -> Option<crate::core::DrainHook> {
         let pool = self.pool.as_ref().map(Arc::clone)?;
-        Some(Arc::new(move |export_name: &str| {
-            pool.drain_export(export_name)
-        }))
+        Some(Arc::new(
+            move |export_name: &str, _target_id: Option<u16>| pool.drain_export(export_name),
+        ))
     }
 }
 

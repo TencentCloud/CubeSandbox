@@ -17,9 +17,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Shareable pre-detach drain hook invoked by the daemon control socket
-/// (`DRAIN_EXPORT <export>`). Returns the number of matching controllers or
-/// connections transitioned to draining mode.
-pub type DrainHook = Arc<dyn Fn(&str) -> usize + Send + Sync>;
+/// (`DRAIN_EXPORT <export> [cntlid]`). Returns the number of matching
+/// controllers or connections transitioned to draining mode.
+pub type DrainHook = Arc<dyn Fn(&str, Option<u16>) -> usize + Send + Sync>;
 
 /// A running frontend. The daemon owns one instance and shuts it down on exit.
 pub trait Frontend: Send {

@@ -62,32 +62,58 @@ impl LocalSpaceReserveSettings {
         }
     }
 
-    pub fn resolve(
+    fn default_reserve_bytes(total_bytes: u64, reclaim_low_bytes: Option<u64>) -> u64 {
+        let pct_cap = total_bytes / DEFAULT_RESERVE_MAX_PERCENT_DIVISOR;
+        let mut reserve = DEFAULT_LOCAL_SPACE_RESERVE_BYTES.min(pct_cap);
+        if let Some(low) = reclaim_low_bytes {
+            reserve = reserve.min(low / 2);
+        }
+        reserve
+    }
+
+    pub fn resolve_with_warning(
         self,
         total_bytes: u64,
         reclaim_low_bytes: Option<u64>,
-    ) -> std::result::Result<u64, String> {
+    ) -> (u64, Option<String>) {
         match self.reserve_bytes {
-            Some(0) => Ok(0),
+            Some(0) => (0, None),
             Some(explicit) => {
-                if let Some(low) = reclaim_low_bytes {
-                    if explicit >= low {
-                        return Err(format!(
-                            "local-space-reserve ({explicit} bytes) must be smaller than reclaim-low ({low} bytes) when reclaim=2"
-                        ));
+                if total_bytes > 0 {
+                    let margin = (total_bytes / 10).max(1);
+                    let max_disk = total_bytes.saturating_sub(margin);
+                    if explicit > max_disk {
+                        let effective = Self::default_reserve_bytes(total_bytes, reclaim_low_bytes);
+                        let warn = format!(
+                            "local-space-reserve auto-adjusted: configured={explicit} exceeds reachable filesystem limit {max_disk} (total={total_bytes}), using effective={effective}"
+                        );
+                        return (effective, Some(warn));
                     }
                 }
-                Ok(explicit)
-            }
-            None => {
-                let pct_cap = total_bytes / DEFAULT_RESERVE_MAX_PERCENT_DIVISOR;
-                let mut reserve = DEFAULT_LOCAL_SPACE_RESERVE_BYTES.min(pct_cap);
                 if let Some(low) = reclaim_low_bytes {
-                    reserve = reserve.min(low / 2);
+                    if explicit >= low {
+                        let effective = low / 2;
+                        let warn = format!(
+                            "local-space-reserve auto-adjusted: configured={explicit} >= reclaim-low={low} with reclaim=2, lowering effective={effective}"
+                        );
+                        return (effective, Some(warn));
+                    }
                 }
-                Ok(reserve)
+                (explicit, None)
             }
+            None => (
+                Self::default_reserve_bytes(total_bytes, reclaim_low_bytes),
+                None,
+            ),
         }
+    }
+
+    pub fn resolve(self, total_bytes: u64, reclaim_low_bytes: Option<u64>) -> u64 {
+        let (reserve, warning) = self.resolve_with_warning(total_bytes, reclaim_low_bytes);
+        if let Some(msg) = warning {
+            observe::warn(format_args!("{msg}"));
+        }
+        reserve
     }
 }
 
@@ -453,35 +479,65 @@ mod tests {
     #[test]
     fn resolve_defaults_and_reclaim_low_constraints() {
         let def = LocalSpaceReserveSettings::default();
-        // Large disk: 100 MiB default.
-        assert_eq!(def.resolve(100 * GIB, None).unwrap(), 100 * MIB);
-        assert_eq!(def.resolve(100 * GIB, Some(10 * GIB)).unwrap(), 100 * MIB);
-        // Small disk (< 2 GiB): capped at 5% of total.
-        assert_eq!(def.resolve(100 * MIB, None).unwrap(), 5 * MIB);
-        assert_eq!(def.resolve(100 * MIB, Some(25 * MIB)).unwrap(), 5 * MIB);
-        // Tiny explicit reclaim-low: default reserve is capped strictly below it.
-        assert_eq!(def.resolve(100 * GIB, Some(MIB)).unwrap(), 512 * 1024);
-
-        // Explicit 0 disables regardless of reclaim-low.
+        // Large disk: 100 MiB default, no warning.
+        assert_eq!(def.resolve_with_warning(100 * GIB, None), (100 * MIB, None));
         assert_eq!(
-            LocalSpaceReserveSettings::disabled()
-                .resolve(100 * GIB, Some(MIB))
-                .unwrap(),
-            0
+            def.resolve_with_warning(100 * GIB, Some(10 * GIB)),
+            (100 * MIB, None)
+        );
+        // Small disk (< 2 GiB): capped at 5% of total, no warning.
+        assert_eq!(def.resolve_with_warning(100 * MIB, None), (5 * MIB, None));
+        assert_eq!(
+            def.resolve_with_warning(100 * MIB, Some(25 * MIB)),
+            (5 * MIB, None)
+        );
+        // Tiny explicit reclaim-low: default reserve is capped strictly below it.
+        assert_eq!(
+            def.resolve_with_warning(100 * GIB, Some(MIB)),
+            (512 * 1024, None)
         );
 
-        // Explicit reserve >= reclaim-low is rejected when reclaim=2.
+        // Explicit 0 disables regardless of reclaim-low, no warning.
+        assert_eq!(
+            LocalSpaceReserveSettings::disabled().resolve_with_warning(100 * GIB, Some(MIB)),
+            (0, None)
+        );
+
+        // Valid explicit reserve passes through untouched without warning.
         let explicit = LocalSpaceReserveSettings {
             reserve_bytes: Some(200 * MIB),
             retry_timeout_secs: 0,
         };
-        assert_eq!(explicit.resolve(100 * GIB, None).unwrap(), 200 * MIB);
         assert_eq!(
-            explicit.resolve(100 * GIB, Some(500 * MIB)).unwrap(),
-            200 * MIB
+            explicit.resolve_with_warning(100 * GIB, None),
+            (200 * MIB, None)
         );
-        assert!(explicit.resolve(100 * GIB, Some(200 * MIB)).is_err());
-        assert!(explicit.resolve(100 * GIB, Some(100 * MIB)).is_err());
+        assert_eq!(
+            explicit.resolve_with_warning(100 * GIB, Some(500 * MIB)),
+            (200 * MIB, None)
+        );
+
+        // Explicit reserve >= reclaim-low warns and auto-adjusts to reclaim-low / 2.
+        let (eff, warn) = explicit.resolve_with_warning(100 * GIB, Some(200 * MIB));
+        assert_eq!(eff, 100 * MIB);
+        assert!(warn.is_some());
+
+        let (eff, warn) = explicit.resolve_with_warning(100 * GIB, Some(100 * MIB));
+        assert_eq!(eff, 50 * MIB);
+        assert!(warn.is_some());
+
+        // Explicit reserve exceeding reachable disk capacity warns and falls back to default.
+        let huge = LocalSpaceReserveSettings {
+            reserve_bytes: Some(100 * GIB),
+            retry_timeout_secs: 0,
+        };
+        let (eff, warn) = huge.resolve_with_warning(64 * GIB, None);
+        assert_eq!(eff, 100 * MIB);
+        assert!(warn.is_some());
+
+        let (eff, warn) = huge.resolve_with_warning(100 * MIB, Some(25 * MIB));
+        assert_eq!(eff, 5 * MIB);
+        assert!(warn.is_some());
     }
 
     #[test]

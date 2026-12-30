@@ -189,7 +189,11 @@ impl NvmeServer {
     }
 
     pub fn drain_export(&self, export_name: &str) -> usize {
-        let cntlids = self.target.drain_export(export_name);
+        self.drain_export_controller(export_name, None)
+    }
+
+    pub fn drain_export_controller(&self, export_name: &str, target_cntlid: Option<u16>) -> usize {
+        let cntlids = self.target.drain_export(export_name, target_cntlid);
         if cntlids.is_empty() {
             return 0;
         }
@@ -246,14 +250,16 @@ impl Frontend for NvmeServer {
     fn drain_hook(&self) -> Option<crate::core::DrainHook> {
         let target = Arc::clone(&self.target);
         let pool = Arc::clone(&self.pool_shared);
-        Some(Arc::new(move |export_name: &str| {
-            let cntlids = target.drain_export(export_name);
-            if cntlids.is_empty() {
-                return 0;
-            }
-            let _ = super::pool::drain_controllers(&pool, &cntlids);
-            cntlids.len()
-        }))
+        Some(Arc::new(
+            move |export_name: &str, target_cntlid: Option<u16>| {
+                let cntlids = target.drain_export(export_name, target_cntlid);
+                if cntlids.is_empty() {
+                    return 0;
+                }
+                let _ = super::pool::drain_controllers(&pool, &cntlids);
+                cntlids.len()
+            },
+        ))
     }
 }
 

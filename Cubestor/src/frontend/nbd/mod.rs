@@ -21,13 +21,33 @@ mod server;
 
 pub const BIND_DIR: &str = "/run/cubestor/nbd";
 
+fn proc_stat_is_live(stat: &str) -> bool {
+    let Some(after_comm) = stat.rfind(')').map(|pos| &stat[pos + 1..]) else {
+        return false;
+    };
+    let Some(&state) = after_comm.trim_start().as_bytes().first() else {
+        return false;
+    };
+    !matches!(state, b'Z' | b'X' | b'x')
+}
+
+pub fn pid_is_live(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .is_some_and(|stat| proc_stat_is_live(&stat))
+}
+
 pub fn daemon_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    fs::read_to_string(format!("/proc/{pid}/comm"))
+    let comm_ok = fs::read_to_string(format!("/proc/{pid}/comm"))
         .ok()
-        .is_some_and(|comm| comm.trim() == "cubestord")
+        .is_some_and(|comm| comm.trim() == "cubestord");
+    comm_ok && pid_is_live(pid)
 }
 
 struct BindingIdentity {
@@ -113,7 +133,7 @@ pub use server::{NbdConfig, NbdServer};
 
 #[cfg(test)]
 mod tests {
-    use super::binding_identity;
+    use super::{binding_identity, pid_is_live, proc_stat_is_live};
 
     #[test]
     fn binding_identity_keeps_version_1_and_records_pid() {
@@ -124,5 +144,17 @@ mod tests {
         assert_eq!(current.socket, "/run/a.sock");
         assert_eq!(current.pid, 42);
         assert!(binding_identity("2|sock|vol|plugin|dir\n").is_none());
+    }
+
+    #[test]
+    fn proc_stat_rejects_zombie_and_dead_states() {
+        assert!(proc_stat_is_live("123 (cubestord) S 1 123 123 0 -1"));
+        assert!(proc_stat_is_live("123 (cube (1)) R 1 123 123 0 -1"));
+        assert!(!proc_stat_is_live("123 (cubestord) Z 1 123 123 0 -1"));
+        assert!(!proc_stat_is_live("123 (cubestord) X 1 123 123 0 -1"));
+        assert!(!proc_stat_is_live("123 (cubestord) x 1 123 123 0 -1"));
+        assert!(!proc_stat_is_live("malformed"));
+        assert!(pid_is_live(std::process::id()));
+        assert!(!pid_is_live(0));
     }
 }

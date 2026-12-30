@@ -114,14 +114,20 @@ impl Target {
         self.max_transfer
     }
 
-    /// Mark every non-discovery controller serving `export_name` as draining so
-    /// its I/O queues fail fast instead of parking deferred requests while
-    /// keeping its admin queue alive for kernel `delete_controller` shutdown.
-    pub fn drain_export(&self, export_name: &str) -> Vec<u16> {
+    /// Mark matching non-discovery controllers serving `export_name` as draining
+    /// so their I/O queues fail fast instead of parking deferred requests while
+    /// keeping their admin queues alive for kernel `delete_controller` shutdown.
+    /// When `target_cntlid` is `Some(id)`, only that specific controller is
+    /// drained so sibling `--readonly` controllers for the same export remain
+    /// unaffected.
+    pub fn drain_export(&self, export_name: &str, target_cntlid: Option<u16>) -> Vec<u16> {
         let map = lock(&self.controllers);
         let mut cntlids = Vec::new();
         for (&cntlid, ctrl) in map.iter() {
-            if !ctrl.discovery && ctrl.export == export_name {
+            if !ctrl.discovery
+                && ctrl.export == export_name
+                && target_cntlid.is_none_or(|want| want == cntlid)
+            {
                 ctrl.draining.store(true, Ordering::SeqCst);
                 cntlids.push(cntlid);
             }

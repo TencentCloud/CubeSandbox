@@ -42,4 +42,4 @@
 - **`local-space-reserve` 提供软保护而非硬配额**：`cubestord` 通过后台 `fstatvfs` 探测（正常 1 秒、低空间 200 毫秒，高速突发写提前探测），在剩余空间低于 `local-space-reserve`（默认 `min(100 MiB, 本地文件系统总容量的 5%)`，开启 `reclaim = 2` 时须小于 `reclaim-low`）时暂停 `shared-cache` 回填并将新写弹回前端定时器重试，以保留基础余量并平滑吸收瞬时空间波动。使用时需注意以下边界：
   - 仅感知 `fstatvfs` 返回的文件系统可用块（`f_bavail * f_frsize`），无法感知未体现在 `statvfs` 中的目录配额或外部进程的瞬时占用；
   - 写重试等待受 `local-nospace-retry-timeout` 及宿主机内核块设备 I/O 超时（通常约 30 秒）约束；若空间持续未恢复或在写中途遇到底层真实 `ENOSPC` / `EDQUOT`，写入仍会向上返回错误；
-  - 开启 `reclaim = 2` 时，显式配置 `local-space-reserve >= reclaim-low` 会使空间无法跌破回收水线，启动时会直接拒绝该配置。
+  - 若显式配置 `local-space-reserve` 超出本地文件系统可达容量，或在 `reclaim = 2` 时 `>= reclaim-low`，`cubestord` 会打印 `warn` 日志并自动修正为安全有效值（`reclaim-low / 2` 或按容量计算的默认值），避免阻塞启动或导致级别 2 回收无法触发。

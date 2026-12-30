@@ -1285,4 +1285,47 @@ mod tests {
             let _ = fs::remove_dir_all(&dir);
         }
     }
+
+    #[test]
+    fn drain_export_targets_single_cntlid_without_affecting_sibling_readonly_controller() {
+        let dir = temp_dir("drain-single-cntlid");
+        local::create(&dir, "disk-ro", 4 * 1024 * 1024, 0, 4096).unwrap();
+        let backend = Arc::new(LocalBackend::open(&dir, true).unwrap());
+        let target = Target::new(
+            backend,
+            true,
+            2,
+            wire::MAX_TRANSFER,
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        let nqn = nqn_for_export("disk-ro").unwrap();
+
+        let (a1_sqe, a1_data) = connect_sqe_and_data(&nqn, 0, 0xffff);
+        let q1 = target.connect(&a1_sqe, &a1_data).queue.unwrap();
+        let c1 = Arc::clone(&q1.controller);
+
+        let (a2_sqe, a2_data) = connect_sqe_and_data(&nqn, 0, 0xffff);
+        let q2 = target.connect(&a2_sqe, &a2_data).queue.unwrap();
+        let c2 = Arc::clone(&q2.controller);
+        assert_ne!(c1.cntlid, c2.cntlid);
+
+        let drained = target.drain_export("disk-ro", Some(c1.cntlid));
+        assert_eq!(drained, vec![c1.cntlid]);
+        assert!(c1.draining.load(Ordering::Acquire));
+        assert!(
+            !c2.draining.load(Ordering::Acquire),
+            "sibling readonly controller must remain unaffected when draining a single cntlid"
+        );
+
+        let drained_all = target.drain_export("disk-ro", None);
+        assert_eq!(drained_all.len(), 2);
+        assert!(c2.draining.load(Ordering::Acquire));
+
+        drop(q1);
+        drop(q2);
+        drop(c1);
+        drop(c2);
+        drop(target);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

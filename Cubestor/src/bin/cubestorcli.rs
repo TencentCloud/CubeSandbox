@@ -9677,7 +9677,11 @@ enum DrainOutcome {
     OtherError,
 }
 
-fn try_drain_export_best_effort(control: Option<&str>, export: &str) -> DrainOutcome {
+fn try_drain_export_best_effort(
+    control: Option<&str>,
+    export: &str,
+    target_cntlid: Option<u16>,
+) -> DrainOutcome {
     if export.is_empty() {
         return DrainOutcome::Skipped;
     }
@@ -9688,7 +9692,10 @@ fn try_drain_export_best_effort(control: Option<&str>, export: &str) -> DrainOut
         cubestor::control::parse_endpoint(ep),
         Ok(cubestor::control::ListenAddr::Unix(_))
     ) {
-        let cmd = format!("DRAIN_EXPORT {export}\n");
+        let cmd = match target_cntlid {
+            Some(id) => format!("DRAIN_EXPORT {export} {id}\n"),
+            None => format!("DRAIN_EXPORT {export}\n"),
+        };
         match try_fetch_control(ep, &cmd) {
             Ok(_) => DrainOutcome::Sent,
             Err((Some(ErrorCode::DaemonUnavailable), _, _)) => DrainOutcome::DaemonUnavailable,
@@ -9697,6 +9704,43 @@ fn try_drain_export_best_effort(control: Option<&str>, export: &str) -> DrainOut
     } else {
         DrainOutcome::Skipped
     }
+}
+
+fn try_probe_daemon_alive(control: Option<&str>) -> DrainOutcome {
+    let Some(ep) = control.filter(|s| !s.is_empty()) else {
+        return DrainOutcome::Skipped;
+    };
+    match try_fetch_control(ep, "STATS\n") {
+        Ok(_) => DrainOutcome::Sent,
+        Err((Some(ErrorCode::DaemonUnavailable), _, _)) => DrainOutcome::DaemonUnavailable,
+        Err(_) => DrainOutcome::OtherError,
+    }
+}
+
+fn parse_nvme_cntlid(raw: &str) -> Option<u16> {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u16::from_str_radix(hex, 16).ok()
+    } else {
+        trimmed.parse::<u16>().ok()
+    }
+}
+
+fn nvme_controller_cntlid(controller: &str) -> Option<u16> {
+    let raw = fs::read_to_string(format!("/sys/class/nvme/{controller}/cntlid")).ok()?;
+    parse_nvme_cntlid(&raw)
+}
+
+fn nvme_export_attached_elsewhere(skip_controller: &str, want_name: &str) -> bool {
+    if want_name.is_empty() {
+        return false;
+    }
+    cubestor_nvme_namespaces()
+        .iter()
+        .any(|other| other.controller != skip_controller && other.name == want_name)
 }
 
 fn nvme_controller_control(controller: &str, binding_control: Option<&str>) -> Option<String> {
@@ -9736,7 +9780,17 @@ fn disconnect_nvme_namespaces(selected: &[&NvmeNamespace], local_dir: Option<&st
                     }
                 });
             let control = nvme_controller_control(&ns.controller, binding_control.as_deref());
-            try_drain_export_best_effort(control.as_deref(), &ns.name);
+            if let Some(cntlid) = nvme_controller_cntlid(&ns.controller) {
+                let outcome =
+                    try_drain_export_best_effort(control.as_deref(), &ns.name, Some(cntlid));
+                if outcome == DrainOutcome::OtherError
+                    && !nvme_export_attached_elsewhere(&ns.controller, &ns.name)
+                {
+                    let _ = try_drain_export_best_effort(control.as_deref(), &ns.name, None);
+                }
+            } else if !nvme_export_attached_elsewhere(&ns.controller, &ns.name) {
+                let _ = try_drain_export_best_effort(control.as_deref(), &ns.name, None);
+            }
             nvme_delete_controller(&ns.controller);
             unique.push((ns, snap));
         }
@@ -10044,7 +10098,7 @@ fn ublk_dev_became_orphan(dev_id: u32) -> bool {
             info.state == cubestor::frontend::ublk::uapi::UBLK_S_DEV_QUIESCED
                 || info.state == cubestor::frontend::ublk::uapi::UBLK_S_DEV_DEAD
                 || (info.ublksrv_pid > 0
-                    && !Path::new(&format!("/proc/{}", info.ublksrv_pid)).exists())
+                    && !cubestor::frontend::nbd::pid_is_live(info.ublksrv_pid as u32))
         }
         Err(_) => false,
     }
@@ -10180,7 +10234,7 @@ fn detach_ublk_dev(dev: &str, listen: Option<&str>, local_dir: Option<&str>, lig
         };
     if let Some(export_name) = owned_export {
         let control = ublk_dev_control(&path, &endpoint);
-        try_drain_export_best_effort(control.as_deref(), &export_name);
+        try_drain_export_best_effort(control.as_deref(), &export_name, None);
         let pre_ino = binding
             .as_ref()
             .map(|b| b.sysfs_ino)
@@ -10346,7 +10400,7 @@ fn detach_ublk_all(listen: Option<&str>, local_dir: Option<&str>, light: bool) {
                 for item in &items {
                     let path = format!("/dev/ublkb{}", item.dev_id);
                     let control = ublk_dev_control(&path, endpoint);
-                    try_drain_export_best_effort(control.as_deref(), &item.name);
+                    try_drain_export_best_effort(control.as_deref(), &item.name, None);
                     match flush_ublk_device_guarded(item.dev_id, &path, light) {
                         FlushUblkOutcome::ForceDetached => {
                             let bind_dir = Path::new(cubestor::frontend::ublk::BIND_DIR);
@@ -10434,7 +10488,7 @@ fn detach_ublk_by_name(
         if let Ok(Some(dev_id)) = cubestor::frontend::ublk::rpc_lookup(endpoint, want) {
             let path = format!("/dev/ublkb{dev_id}");
             let control = ublk_dev_control(&path, endpoint);
-            try_drain_export_best_effort(control.as_deref(), want);
+            try_drain_export_best_effort(control.as_deref(), want, None);
             let flush_err = match flush_ublk_device_guarded(dev_id, &path, light) {
                 FlushUblkOutcome::ForceDetached => {
                     let bind_dir = Path::new(cubestor::frontend::ublk::BIND_DIR);
@@ -11515,15 +11569,25 @@ fn wait_device_free(nbd_name: &str, timeout_ms: u64) -> bool {
     nbd_size_sectors(nbd_name) <= 0
 }
 
-fn export_attached_elsewhere(want_socket: &str, want_name: &str) -> bool {
+fn export_attached_on_other_nbd(exclude_nbd: &str, want_socket: &str, want_name: &str) -> bool {
+    if want_socket.is_empty() || want_name.is_empty() {
+        return false;
+    }
     for (nbd_name, _sectors) in list_active_nbd_disks() {
+        if nbd_name == exclude_nbd {
+            continue;
+        }
         if let Some((sock, name)) = device_client(&nbd_name) {
-            if sock == want_socket && name == want_name {
+            if endpoints_match(&sock, want_socket) && name == want_name {
                 return true;
             }
         }
     }
     false
+}
+
+fn export_attached_elsewhere(want_socket: &str, want_name: &str) -> bool {
+    export_attached_on_other_nbd("", want_socket, want_name)
 }
 
 fn nbd_daemon_is_dead(
@@ -11588,23 +11652,31 @@ fn detach_path(path: &str, hints: &DetachHints<'_>) {
         .map(|(_, _, b)| b.export.as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or(fence.name.as_str());
+    let drain_endpoint = unified_binding
+        .as_ref()
+        .map(|(_, _, b)| b.instance.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!fence.socket.is_empty()).then_some(fence.socket.as_str()))
+        .map(str::to_string)
+        .or_else(|| device_client_info(nbd).map(|b| b.socket))
+        .unwrap_or_default();
     let drain_control = unified_binding
         .as_ref()
         .map(|(_, _, b)| b.control.clone())
         .filter(|s| !s.is_empty())
         .or_else(|| {
-            let endpoint = unified_binding
-                .as_ref()
-                .map(|(_, _, b)| b.instance.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(fence.socket.as_str());
-            if endpoint.is_empty() {
+            if drain_endpoint.is_empty() {
                 None
             } else {
-                resolve_attach_control(None, endpoint)
+                resolve_attach_control(None, &drain_endpoint)
             }
         });
-    let drain_outcome = try_drain_export_best_effort(drain_control.as_deref(), drain_export);
+    let other_nbd_attached = export_attached_on_other_nbd(nbd, &drain_endpoint, drain_export);
+    let drain_outcome = if other_nbd_attached {
+        DrainOutcome::Skipped
+    } else {
+        try_drain_export_best_effort(drain_control.as_deref(), drain_export, None)
+    };
     let daemon_dead = nbd_daemon_is_dead(unified_binding.as_ref(), nbd, drain_outcome);
 
     let mut flush_err: Option<io::Error> = None;
@@ -11612,12 +11684,13 @@ fn detach_path(path: &str, hints: &DetachHints<'_>) {
         if let Err(e) = flush_device_try(path, hints.light) {
             // If `cubestord` died mid-flush, the disconnect below still cleans
             // up the device completely; do not fail detach with a spurious EIO.
+            let mid_flush_outcome = if other_nbd_attached {
+                try_probe_daemon_alive(drain_control.as_deref())
+            } else {
+                try_drain_export_best_effort(drain_control.as_deref(), drain_export, None)
+            };
             let died_mid_flush = is_dead_nbd_flush_errno(&e)
-                && nbd_daemon_is_dead(
-                    unified_binding.as_ref(),
-                    nbd,
-                    try_drain_export_best_effort(drain_control.as_deref(), drain_export),
-                );
+                && nbd_daemon_is_dead(unified_binding.as_ref(), nbd, mid_flush_outcome);
             if !died_mid_flush {
                 flush_err = Some(e);
             }
@@ -15494,6 +15567,16 @@ end
         let _ = tx_unix.send(());
         unix_server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_nvme_cntlid_accepts_decimal_and_hex() {
+        assert_eq!(parse_nvme_cntlid("1\n"), Some(1));
+        assert_eq!(parse_nvme_cntlid("42"), Some(42));
+        assert_eq!(parse_nvme_cntlid("0x001a\n"), Some(0x1a));
+        assert_eq!(parse_nvme_cntlid("0Xff"), Some(0xff));
+        assert_eq!(parse_nvme_cntlid(""), None);
+        assert_eq!(parse_nvme_cntlid("not-a-number"), None);
     }
 
     #[test]

@@ -3969,9 +3969,7 @@ impl CubestorState {
     ) -> Result<()> {
         let total = crate::backend::space_guard::fd_total_bytes(self.local_dirfd.as_raw_fd())
             .map_err(|e| Error::from_io("fstatvfs local-dir", e))?;
-        let reserve = settings
-            .resolve(total, reclaim_low_bytes)
-            .map_err(Error::einval)?;
+        let reserve = settings.resolve(total, reclaim_low_bytes);
         if reserve == 0 {
             observe::info(format_args!(
                 "local space guard disabled dir={}",

@@ -1046,17 +1046,6 @@ fn assemble(
             };
             let local_space_reserve = parse_local_space_reserve(&sections.backend)?;
             let reclaim = parse_reclaim_settings(&sections.backend)?;
-            if reclaim.level == 2 {
-                if let (Some(reserve), Some(low)) =
-                    (local_space_reserve.reserve_bytes, reclaim.low_bytes)
-                {
-                    if reserve > 0 && reserve >= low {
-                        return Err(format!(
-                            "local-space-reserve ({reserve} bytes) must be smaller than reclaim-low ({low} bytes) when reclaim=2"
-                        ));
-                    }
-                }
-            }
             let local_ratelimit = parse_rw_limit(&sections.backend, "local")?;
             let shared_ratelimit = parse_rw_limit(&sections.backend, "shared")?;
             BackendConfig::Overlay {
@@ -1326,9 +1315,6 @@ fn parse_reclaim_settings(
     }
     if let Some(value) = map.get("reclaim-low") {
         let mb = parse_u64_key("reclaim-low", value)?;
-        if mb == 0 {
-            return Err("reclaim-low must be greater than 0".to_string());
-        }
         settings.low_bytes = Some(
             mb.checked_mul(1024 * 1024)
                 .ok_or_else(|| "reclaim-low overflows".to_string())?,
@@ -1336,9 +1322,6 @@ fn parse_reclaim_settings(
     }
     if let Some(value) = map.get("reclaim-high") {
         let mb = parse_u64_key("reclaim-high", value)?;
-        if mb == 0 {
-            return Err("reclaim-high must be greater than 0".to_string());
-        }
         settings.high_bytes = Some(
             mb.checked_mul(1024 * 1024)
                 .ok_or_else(|| "reclaim-high overflows".to_string())?,
@@ -1353,10 +1336,6 @@ fn parse_reclaim_settings(
     if let Some(value) = map.get("reclaim-orphan-grace") {
         settings.orphan_grace_secs = parse_u64_key("reclaim-orphan-grace", value)?;
     }
-    crate::backend::overlay::reclaim::validate_watermark_pair(
-        settings.low_bytes,
-        settings.high_bytes,
-    )?;
     Ok(settings)
 }
 
@@ -2627,9 +2606,10 @@ sync-bandwidth = 100M
             other => panic!("expected overlay backend, got {other:?}"),
         }
 
-        // Explicit local-space-reserve >= reclaim-low with reclaim=2 is rejected.
-        let mut bad_overlay = base_overlay.clone();
-        bad_overlay.extend([
+        // Explicit local-space-reserve >= reclaim-low with reclaim=2 is accepted
+        // at config load time and auto-adjusted with a warning at backend open.
+        let mut adjusted_overlay = base_overlay.clone();
+        adjusted_overlay.extend([
             "--local-space-reserve".to_string(),
             "512M".to_string(),
             "--reclaim".to_string(),
@@ -2639,7 +2619,7 @@ sync-bandwidth = 100M
             "--reclaim-high".to_string(),
             "1024".to_string(),
         ]);
-        assert!(super::load(&bad_overlay).is_err());
+        assert!(super::load(&adjusted_overlay).is_ok());
 
         // Setting local-space-reserve = 0 explicitly disables even with small reclaim-low.
         let mut disabled = base_overlay.clone();
@@ -2743,16 +2723,26 @@ sync-bandwidth = 100M
         ovl_be.begin_shutdown();
         ovl_be.shutdown();
 
-        // Explicit huge reserve >= auto-resolved reclaim-low must fail at backend open.
+        // Explicit huge reserve and conflicting watermarks warn and auto-adjust
+        // at backend open rather than failing startup.
         let mut huge_ovl = ovl_args.clone();
-        huge_ovl.extend(["--local-space-reserve".to_string(), "1000000G".to_string()]);
+        huge_ovl.extend([
+            "--local-space-reserve".to_string(),
+            "1000000G".to_string(),
+            "--reclaim-low".to_string(),
+            "2048".to_string(),
+            "--reclaim-high".to_string(),
+            "1024".to_string(),
+        ]);
         let (huge_cfg, _) = super::load(&huge_ovl).unwrap();
-        assert!(super::build_backend_with_verify(
+        let huge_be = super::build_backend_with_verify(
             &huge_cfg.backend,
             &huge_cfg.volume_ratelimit,
             huge_cfg.common.verify_policy,
         )
-        .is_err());
+        .unwrap();
+        huge_be.begin_shutdown();
+        huge_be.shutdown();
 
         let _ = std::fs::remove_dir_all(&root);
     }
