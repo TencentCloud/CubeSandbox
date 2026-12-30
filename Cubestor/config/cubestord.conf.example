@@ -118,7 +118,10 @@ follow = true
 # local-block-remap = true
 # Reclaim only evicts eligible local copies. Optional reclaim-low and
 # reclaim-high are positive MiB values, with high greater than low.
-# Defaults: low = max(local filesystem size / 10, 1 GiB), high = 2 * low.
+# Defaults: low = min(max(capacity / 10, 1 GiB), capacity / 4), high = 2 * low.
+# Only omitted values are derived. If default low >= explicit high, low = high / 2.
+# If 2 * low >= capacity and high is omitted, high = (low + capacity) / 2.
+# Level 2 requires 0 < low < high < local filesystem capacity at startup.
 # reclaim-low = 10240
 # reclaim-high = 20480
 # reclaim = 2

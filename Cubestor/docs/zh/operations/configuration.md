@@ -99,8 +99,8 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | `local-cache-writebehind-max-dirty` | `256M` | 守护进程级排队及在途回写提示总脏页额度，范围 `8M`–`64G`，须为 `4K` 的倍数；按分片均分且每分片最低 8 MiB |
 | `local-block-remap` | `true` | 新建稀疏本地 overlay 卷（`prepare`/`attach`）的默认策略：将本地物理块号及 `alloc_bitmap` 与共享层解耦（写 `CUBESTOR_L_INCOMPAT_BLOCK_REMAP = 0x1`），使随机覆盖写和读缓存均顺序分配。**兼容性提示**：共享基线格式零变化（集群内开/关节点可混用同一共享存储），但旧版本 `cubestord`/`cubestorcli` 不认识本地 incompat 位 `0x1`，会直接拒绝打开、`sync` 或 `check --fix`；如需兼容旧版本或准备回滚，显式配置 `local-block-remap = false`（并在回滚前 `sync` 并清理本机已生成的 remap 本地文件） |
 | `reclaim` | 2 | 0 关闭，1 只删失去 shared 的 local，2 再按水位淘汰符合条件的本地副本 |
-| `reclaim-low` | 本地文件系统容量的 10%，最低 1 GiB（小于 4 GiB 时上限为 25%） | 级别 2 的[回收](../design/reclaim.md)低水位。可显式指定正数（MiB），不受默认值上下限限制。 |
-| `reclaim-high` | 实际生效的 low 的两倍 | MiB，必须大于 low |
+| `reclaim-low` | 本地文件系统容量的 10%，最低 1 GiB（小于 4 GiB 时上限为 25%） | 级别 2 的[回收](../design/reclaim.md)低水位（正整数 MiB）。若默认 low 不低于显式 high，改用 high 的一半。 |
+| `reclaim-high` | 通常为 `2 * low` | 正整数 MiB。仅在省略 high 且 `2 * low` 达到或超过总容量时，取 low 与总容量的中点。级别 2 要求 `0 < low < high < 本地文件系统总容量`，否则守护进程拒绝启动，不调整显式值。 |
 | `reclaim-interval` | 60 | 定期回收扫描间隔（秒）。级别 2 在扫描之间每秒检查一次本地剩余空间。 |
 | `reclaim-orphan-grace` | 600 | 守护进程级别 1 回收删除 orphan 前，本地卷必须在健康共享挂载上持续缺席的最短时间（秒，`0` 关闭观察期；不影响级别 2 已同步卷的即时淘汰）。 |
 | `shared-io-timeout` | 0（不限） | `cubestord` 在共享目录 FUSE 重启/重新挂载或 `.so` / `gRPC` 插件故障期间重试共享 I/O 的最大等待时间（秒），超时返回 `EIO`。`0` 表示一直等待直至恢复或守护进程退出。当 `shared-io-timeout = 0` 时，控制面 `open`/`list` 重试单独限制在 10 秒内（显式正值按配置生效），确保 attach/重连握手在故障期间及时失败并释放本地锁。注意：进程内无感恢复仅在部署编排器的存活探针/重启窗口内生效（例如 systemd `cubestor-mount.sh` 及 Kubernetes `livenessProbe` 默认阈值）。 |

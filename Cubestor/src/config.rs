@@ -1886,6 +1886,17 @@ mod tests {
         invalid[pos] = "3".to_string();
         assert!(super::load(&invalid).is_err());
 
+        let mut invalid_pair = args.clone();
+        let high = invalid_pair
+            .iter()
+            .position(|arg| arg == "--reclaim-high")
+            .unwrap()
+            + 1;
+        for invalid in ["1024", "2048", "0", "-1", "invalid", "18446744073709551615"] {
+            invalid_pair[high] = invalid.to_string();
+            assert!(super::load(&invalid_pair).is_err(), "{invalid}");
+        }
+
         for flag in ["--reclaim", "--reclaim-orphan-grace", "--shared-io-timeout"] {
             let local = vec![
                 "cubestord".to_string(),
