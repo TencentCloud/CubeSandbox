@@ -335,27 +335,36 @@ func (m *Manager) MountWithSpec(baseDir, volumeID string, spec Spec) (_ string, 
 	// Conversely, if s3fs returned an error but the mount is active, preserve it
 	// and its credential file instead of damaging a mount still in use.
 	state, mntErr := m.inspectMount(mnt)
-	if mntErr != nil {
-		return "", mntErr
-	}
-	if state == mountHealthy {
+	if mntErr == nil && state == mountHealthy {
 		return mnt, nil
 	}
-	if state == mountStale {
-		return "", fmt.Errorf("s3fs left a disconnected mount at %q", mnt)
+	cause := mntErr
+	switch {
+	case mntErr != nil:
+	case state == mountStale:
+		cause = fmt.Errorf("s3fs left a disconnected mount at %q: %s", mnt, out)
+	case runErr != nil:
+		cause = fmt.Errorf("s3fs mount %q: %w: %s", mnt, runErr, out)
+	default:
+		cause = fmt.Errorf("s3fs mount %q: process exited 0 but path is not a mountpoint: %s", mnt, out)
+	}
+	if mntErr != nil || state == mountStale {
+		// Nothing was mounted here before s3fs ran and the caller holds the
+		// volume lock, so whatever is mounted now came from this call.
+		unmountErr := m.unmount(mnt, "-uz")
+		if state, err := m.inspectMount(mnt); err != nil || state != mountAbsent {
+			// Keep the credential file: s3fs may still be using it.
+			return "", fmt.Errorf("%w (mount not cleaned up: %v)", cause, errors.Join(unmountErr, err))
+		}
 	}
 	removeErr := syscall.Rmdir(mnt)
 	m.removeFailedDynamicPasswd(volumeID, spec)
-	if runErr != nil {
-		cause := fmt.Errorf("s3fs mount %q: %w: %s", mnt, runErr, out)
-		var exitErr *exec.ExitError
-		if (removeErr == nil || errors.Is(removeErr, fs.ErrNotExist)) &&
-			errors.As(runErr, &exitErr) && exitErr.ExitCode() > 0 {
-			return "", fmt.Errorf("%w: %w", ErrMountRolledBack, cause)
-		}
-		return "", cause
+	var exitErr *exec.ExitError
+	exited := runErr == nil || (errors.As(runErr, &exitErr) && exitErr.ExitCode() > 0)
+	if exited && (removeErr == nil || errors.Is(removeErr, fs.ErrNotExist)) {
+		return "", fmt.Errorf("%w: %w", ErrMountRolledBack, cause)
 	}
-	return "", fmt.Errorf("s3fs mount %q: process exited 0 but path is not a mountpoint: %s", mnt, out)
+	return "", cause
 }
 
 // Unmount removes the per-volume FUSE mount at mnt when it is still active and

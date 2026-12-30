@@ -50,6 +50,8 @@ type VolumePlugin interface {
 	// Must be idempotent: calling Attach twice with the same
 	// (SandboxID, VolumeID) must not create duplicate resources.
 	//
+	// Must undo its own partial host state before returning an error.
+	//
 	// req.RefCount is the pre-attach count (0 = host mount must be set up:
 	// first attach on this node, or the mount was lost in a host reboot).
 	Attach(ctx context.Context, req *AttachRequest) (*AttachResult, error)

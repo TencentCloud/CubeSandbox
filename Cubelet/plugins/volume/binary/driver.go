@@ -108,20 +108,19 @@ func (p *Plugin) Attach(ctx context.Context, req *volume.AttachRequest) (*volume
 	if err := p.run(ctx, &resp, args...); err != nil {
 		if startErr, ok := err.(*startError); ok {
 			err = &volume.AttachNotStartedError{Cause: startErr.error}
-		} else if exitErr, ok := err.(*processError); ok && (ctx == nil || ctx.Err() == nil) {
-			var status struct {
-				Error     string
-				ErrorKind string `json:"error_kind"`
-			}
-			if exitErr.exitCode > 0 && json.Unmarshal(exitErr.stdout, &status) == nil &&
-				status.Error != "" && status.ErrorKind == "attach_rolled_back" {
-				err = &volume.AttachRolledBackError{Cause: err}
-			}
+		} else if exitErr, ok := err.(*processError); ok && exitErr.exitCode > 0 && (ctx == nil || ctx.Err() == nil) {
+			// The plugin exited by itself, so its own rollback has run. A killed
+			// or canceled plugin may have left a mount and stays uncertain.
+			err = &volume.AttachRolledBackError{Cause: err}
 		}
 		return nil, fmt.Errorf("binary volume plugin %q attach: %w", p.name, err)
 	}
 	if resp.Error != "" {
-		return nil, fmt.Errorf("binary volume plugin %q attach: %s", p.name, resp.Error)
+		err := errors.New(resp.Error)
+		if ctx == nil || ctx.Err() == nil {
+			err = &volume.AttachRolledBackError{Cause: err}
+		}
+		return nil, fmt.Errorf("binary volume plugin %q attach: %w", p.name, err)
 	}
 	return &volume.AttachResult{
 		VolumeID: req.VolumeID,
@@ -171,7 +170,6 @@ func (e *startError) Unwrap() error { return e.error }
 
 type processError struct {
 	error
-	stdout   []byte
 	exitCode int
 }
 
@@ -203,7 +201,7 @@ func (p *Plugin) run(ctx context.Context, out any, args ...string) error {
 		cause := fmt.Errorf("exit error: %w: %s", err, detail)
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
-			return &processError{error: cause, stdout: stdout.Bytes(), exitCode: exitErr.ExitCode()}
+			return &processError{error: cause, exitCode: exitErr.ExitCode()}
 		}
 		return cause
 	}

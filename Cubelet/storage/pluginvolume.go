@@ -183,7 +183,8 @@ func (l *local) attachPluginVolume(
 			opts.PluginVolumeAttachUncertain = false
 		} else if errors.As(err, &rolledBack) {
 			opts.PluginVolumeAttachUncertain = false
-			if len(opts.PluginVolumeIDs) == 0 && len(result.PluginVolumeBackendInfos) == 0 {
+			// On hotplug, result also lists volumes attached before this call.
+			if len(opts.PluginVolumeIDs) == 0 {
 				opts.PluginVolumeRollback = []workflow.VolumeRefEvent{}
 			}
 		}
