@@ -59,6 +59,35 @@ func newGuardedCreateFixture(t *testing.T, patches *gomonkey.Patches) (*gorm.DB,
 	return db, row.ID, c
 }
 
+func TestGuardedCreateCanceledAfterReservation(t *testing.T) {
+	patches := gomonkey.NewPatches()
+	defer patches.Reset()
+	db, id, c := newGuardedCreateFixture(t, patches)
+	guard, rows, err := admission.BeginCreate(t.Context(), db, []string{"shared"})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(c.ctx)
+	defer cancel()
+	c.ctx = ctx
+	patches.ApplyFunc(admission.BeginCreate, func(context.Context, *gorm.DB, []string) (*admission.CreateGuard, []models.VolumeRecord, error) {
+		cancel()
+		return guard, rows, nil
+	})
+	patches.ApplyFunc(cubelet.CreatePrepared, func(ctx context.Context, _ string, _ *cubebox.RunCubeSandboxRequest, admit func() error) (*cubebox.RunCubeSandboxResponse, error) {
+		if err := admit(); err != nil {
+			return nil, err
+		}
+		t.Error("canceled create reached dispatch")
+		return nil, ctx.Err()
+	})
+
+	require.False(t, c.callCubelet())
+	require.Equal(t, int(errorcode.ErrorCode_ReqCubeAPIFailed), c.masterRsp.Ret.RetCode)
+	require.Equal(t, "plugin volume Create not dispatched", c.masterRsp.Ret.RetMsg)
+	require.Nil(t, c.failoverTask)
+	_, err = admission.BeginDelete(t.Context(), db, id)
+	require.NoError(t, err)
+}
+
 func TestGuardedCreateFailoverRequiresConfirmedSandbox(t *testing.T) {
 	for _, tc := range []struct {
 		name, requestID, sandboxID string

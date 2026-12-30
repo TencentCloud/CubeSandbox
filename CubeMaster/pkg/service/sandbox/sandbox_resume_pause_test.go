@@ -309,6 +309,79 @@ func TestResumePeerAdoptionFailureRevertsResuming(t *testing.T) {
 	require.Equal(t, pausesnap.StatusReady, rec.Status, "peer adoption failure must revert RESUMING back to READY")
 }
 
+func TestResumeCancellationAtVolumeDispatch(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		beforeSend  bool
+		failRelease bool
+		wantStatus  string
+		wantPending int64
+	}{
+		{"after marker before send", true, false, pausesnap.StatusReady, 0},
+		{"release failed", true, true, pausesnap.StatusResuming, 1},
+		{"after send", false, false, pausesnap.StatusResuming, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			patches := gomonkey.NewPatches()
+			defer patches.Reset()
+			db, id, _ := newGuardedCreateFixture(t, patches)
+			rec := dbmodels.PauseSnapshotRecord{
+				SandboxID: "sb", SnapshotID: "snap", Status: pausesnap.StatusReady,
+				NodeID: "n", NodeIP: "127.0.0.1", Backend: "xfs", PluginVolumeIDs: `["shared"]`,
+			}
+			require.NoError(t, db.AutoMigrate(&rec))
+			require.NoError(t, db.Create(&rec).Error)
+			pausesnap.Init(db)
+			defer pausesnap.Init(nil)
+			patches.ApplyFuncReturn(sandboxspec.Get, nil, sandboxspec.ErrSandboxSpecNotFound)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var row dbmodels.VolumeRecord
+			if tc.failRelease {
+				require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:fail-release", func(tx *gorm.DB) {
+					if ctx.Err() != nil && tx.Statement.Table == row.TableName() {
+						tx.AddError(errors.New("internal database detail"))
+					}
+				}))
+			}
+			if tc.beforeSend {
+				require.NoError(t, db.Callback().Update().After("gorm:commit_or_rollback_transaction").Register("test:cancel-after-resume", func(tx *gorm.DB) {
+					if tx.Statement.Table == rec.TableName() && tx.RowsAffected == 1 {
+						cancel()
+					}
+				}))
+			}
+			sent := false
+			patches.ApplyFunc(cubelet.CreatePrepared, func(ctx context.Context, _ string, _ *cubebox.RunCubeSandboxRequest, admit func() error) (*cubebox.RunCubeSandboxResponse, error) {
+				if err := admit(); err != nil {
+					return nil, err
+				}
+				sent = true
+				if !tc.beforeSend {
+					cancel()
+				}
+				return nil, ctx.Err()
+			})
+
+			req := &types.UpdateRequest{SandboxID: rec.SandboxID, RequestID: "client", Action: "resume", InstanceType: "cubebox"}
+			rsp := resumeFromPauseSnapshot(ctx, req, rec.NodeIP)
+			require.ErrorIs(t, ctx.Err(), context.Canceled)
+			if tc.failRelease {
+				require.Equal(t, int(errorcode.ErrorCode_DBError), rsp.Ret.RetCode)
+				require.NotContains(t, rsp.Ret.RetMsg, "internal database detail")
+			} else {
+				require.Equal(t, int(errorcode.ErrorCode_ReqCubeAPIFailed), rsp.Ret.RetCode)
+			}
+			require.NoError(t, db.First(&row, id).Error)
+			require.Equal(t, tc.wantPending, row.InFlightCreates)
+			stored, err := pausesnap.GetBySandbox(t.Context(), rec.SandboxID)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantStatus, stored.Status)
+			require.Equal(t, !tc.beforeSend, sent)
+		})
+	}
+}
+
 func TestResumeFromPauseReservesSharedPluginVolume(t *testing.T) {
 	ctx := t.Context()
 	db, err := gorm.Open(sqlite.Open(":memory:"))
