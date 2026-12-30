@@ -188,7 +188,7 @@ sequenceDiagram
 
 > **错误表示约定**：`binary` 插件通过非零退出码和/或 stdout JSON 中非空 `"error"` 表示失败；`rpc` 插件通过 gRPC error status 返回错误（protobuf 响应消息不含 `error` 字段）。
 >
-> **Attach 失败**：插件返回 Attach 错误前必须自行回滚本次产生的宿主机状态，无需携带特殊的 `error_kind`；Cubelet 随后按未挂载处理，Volume 仍可删除。若结果未知（被取消、超时、被信号杀死、stdout 无法解析，或 gRPC 返回 `Canceled` / `DeadlineExceeded` / `Unavailable`），则保留预占，`DELETE /volumes/:id` 继续返回 409。
+> **Attach 失败**：插件返回 Attach 错误前必须自行回滚本次产生的宿主机状态，无需携带特殊的 `error_kind`；Cubelet 随后按未挂载处理，Volume 仍可删除。若结果未知（被取消、超时、被信号杀死、退出码为 0 但 stdout 无法解析，或 gRPC 返回 `Canceled` / `DeadlineExceeded` / `Unavailable`），则保留预占，`DELETE /volumes/:id` 继续返回 409。
 
 ### 1.5 Hook 协议规范
 
@@ -235,7 +235,7 @@ sequenceDiagram
 - 若响应携带了 `error_kind`（包括空字符串或 `null`）但 `error` 为空，视为协议失败。
 - 进程启动失败、被取消、超时或被信号中断时始终按执行故障处理，不解析 stdout 中的 `error_kind`。
 - `error` 消息必须可安全公开展示，**不得包含凭据、凭据文件路径或原始 `private_data`**；驱动不会向类型化调用方错误追加 stderr。stderr 专用于运维诊断日志。
-- Destroy、RPC 插件和 Cubelet Attach/Detach 保持原有错误处理机制。
+- 以上规则仅适用于 binary Create；Attach 的失败处理见上文「Attach 失败」。
 
 #### Destroy
 

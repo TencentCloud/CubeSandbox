@@ -188,7 +188,7 @@ In both modes, CubeMaster and Cubelet select the plugin by configured `name` (`d
 
 > **Error reporting**: `binary` plugins signal failure via non-zero exit code and/or a non-empty `"error"` field in stdout JSON; `rpc` plugins return a gRPC error status (protobuf responses have no `error` field).
 >
-> **Attach failures**: The plugin must undo its own partial host state before it reports an Attach error; no special `error_kind` is needed. Cubelet then treats the volume as not mounted and the Volume stays deletable. If the outcome is unknown (canceled, timed out, killed by a signal, unreadable stdout, or gRPC `Canceled` / `DeadlineExceeded` / `Unavailable`), the reservation is kept and `DELETE /volumes/:id` keeps returning 409.
+> **Attach failures**: The plugin must undo its own partial host state before it reports an Attach error; no special `error_kind` is needed. Cubelet then treats the volume as not mounted and the Volume stays deletable. If the outcome is unknown (canceled, timed out, killed by a signal, exit 0 with unparseable stdout, or gRPC `Canceled` / `DeadlineExceeded` / `Unavailable`), the reservation is kept and `DELETE /volumes/:id` keeps returning 409.
 
 ### 1.5 Hook Protocol Specification
 
@@ -235,7 +235,7 @@ Protocol rules:
 - A response containing `error_kind` (even `""` or `null`) without a non-empty `error` is a protocol failure.
 - Process startup failures and processes interrupted by cancellation, timeouts, or signals remain execution failures regardless of stdout.
 - Public `error` messages must **never** include credentials, credential-file paths, or raw `private_data`. The driver does not append stderr to typed caller errors; stderr remains a diagnostic channel.
-- Destroy, RPC plugins, and Cubelet Attach/Detach retain their existing error handling.
+- These rules apply to binary Create only. For Attach, see **Attach failures** above.
 
 #### Destroy
 
