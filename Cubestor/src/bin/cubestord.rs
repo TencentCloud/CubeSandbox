@@ -641,9 +641,10 @@ fn run() -> Result<i32, String> {
             }
         }
     }
-    let control = match control::ControlServer::start_with_accept_queue(
+    let control = match control::ControlServer::start_with_hooks(
         control_addr,
         Some(std::sync::Arc::clone(&backend)),
+        server.drain_hook(),
         common.accept_queue,
     ) {
         Ok(control) => control,

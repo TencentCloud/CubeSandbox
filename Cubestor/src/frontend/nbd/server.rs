@@ -232,6 +232,13 @@ impl Frontend for NbdServer {
     fn bound_endpoint(&self) -> Option<String> {
         Some(self.tcp_addr.to_string())
     }
+
+    fn drain_hook(&self) -> Option<crate::core::DrainHook> {
+        let pool = self.pool.as_ref().map(Arc::clone)?;
+        Some(Arc::new(move |export_name: &str| {
+            pool.drain_export(export_name)
+        }))
+    }
 }
 
 struct RuntimeParts {

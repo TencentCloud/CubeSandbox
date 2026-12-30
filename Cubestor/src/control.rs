@@ -34,7 +34,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::backend::overlay::format::{CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE};
-use crate::core::Backend;
+use crate::core::{Backend, DrainHook};
 use crate::io_util::{
     classify_accept_error, listen_backlog_for_queue, poll_readable_until, raise_listen_backlog,
     should_log_rate_limited, wait_accept_backoff, AcceptErrorAction, BoundedQueue,
@@ -177,18 +177,40 @@ impl ControlServer {
         backend: Option<Arc<dyn Backend>>,
         accept_queue: usize,
     ) -> Result<Self, String> {
-        Self::start_with_limits(addr, backend, CONTROL_WORKERS, accept_queue)
+        Self::start_with_hooks(addr, backend, None, accept_queue)
     }
 
+    pub fn start_with_hooks(
+        addr: ListenAddr,
+        backend: Option<Arc<dyn Backend>>,
+        drain_hook: Option<DrainHook>,
+        accept_queue: usize,
+    ) -> Result<Self, String> {
+        Self::start_with_limits_and_hooks(addr, backend, drain_hook, CONTROL_WORKERS, accept_queue)
+    }
+
+    #[cfg(test)]
     fn start_with_limits(
         addr: ListenAddr,
         backend: Option<Arc<dyn Backend>>,
         workers: usize,
         queue_capacity: usize,
     ) -> Result<Self, String> {
+        Self::start_with_limits_and_hooks(addr, backend, None, workers, queue_capacity)
+    }
+
+    fn start_with_limits_and_hooks(
+        addr: ListenAddr,
+        backend: Option<Arc<dyn Backend>>,
+        drain_hook: Option<DrainHook>,
+        workers: usize,
+        queue_capacity: usize,
+    ) -> Result<Self, String> {
         match addr {
-            ListenAddr::Unix(path) => start_unix(path, backend, workers, queue_capacity),
-            ListenAddr::Tcp(addr) => start_tcp(addr, backend, workers, queue_capacity),
+            ListenAddr::Unix(path) => {
+                start_unix(path, backend, drain_hook, workers, queue_capacity)
+            }
+            ListenAddr::Tcp(addr) => start_tcp(addr, backend, drain_hook, workers, queue_capacity),
         }
     }
 
@@ -229,6 +251,7 @@ impl ControlServer {
 fn start_unix(
     path: PathBuf,
     backend: Option<Arc<dyn Backend>>,
+    drain_hook: Option<DrainHook>,
     workers: usize,
     queue_capacity: usize,
 ) -> Result<ControlServer, String> {
@@ -275,6 +298,7 @@ fn start_unix(
         ListenAddr::Unix(path.clone()),
         Some(path),
         backend,
+        drain_hook,
         workers,
         queue_capacity,
     )
@@ -283,6 +307,7 @@ fn start_unix(
 fn start_tcp(
     addr: SocketAddr,
     backend: Option<Arc<dyn Backend>>,
+    drain_hook: Option<DrainHook>,
     workers: usize,
     queue_capacity: usize,
 ) -> Result<ControlServer, String> {
@@ -305,6 +330,7 @@ fn start_tcp(
         ListenAddr::Tcp(bound),
         None,
         backend,
+        drain_hook,
         workers,
         queue_capacity,
     )
@@ -315,6 +341,7 @@ fn spawn_control(
     bound: ListenAddr,
     unix_path: Option<PathBuf>,
     backend: Option<Arc<dyn Backend>>,
+    drain_hook: Option<DrainHook>,
     worker_count: usize,
     queue_capacity: usize,
 ) -> Result<ControlServer, String> {
@@ -340,6 +367,7 @@ fn spawn_control(
     for i in 0..worker_count {
         let q = Arc::clone(&queue);
         let b = backend.clone();
+        let drain = drain_hook.clone();
         let stop_w = Arc::clone(&stop);
         #[cfg(test)]
         let active = Arc::clone(&in_flight);
@@ -349,7 +377,7 @@ fn spawn_control(
                 while let Some(stream) = q.pop() {
                     #[cfg(test)]
                     active.fetch_add(1, Ordering::AcqRel);
-                    serve(stream, b.as_deref(), allow_mutate, &stop_w);
+                    serve(stream, b.as_deref(), drain.as_ref(), allow_mutate, &stop_w);
                     #[cfg(test)]
                     active.fetch_sub(1, Ordering::AcqRel);
                 }
@@ -573,9 +601,22 @@ fn handle_set_local_flags(rest: &str, backend: Option<&dyn Backend>) -> String {
     }
 }
 
+fn handle_drain_export(rest: &str, drain_hook: Option<&DrainHook>) -> String {
+    let mut parts = rest.split_whitespace();
+    let Some(export_name) = parts.next() else {
+        return "error DRAIN_EXPORT requires export name\n".to_string();
+    };
+    if parts.next().is_some() {
+        return "error DRAIN_EXPORT takes only an export name\n".to_string();
+    }
+    let drained = drain_hook.map_or(0, |hook| hook(export_name));
+    format!("ok\ndrained {drained}\nend\n")
+}
+
 fn serve(
     mut stream: ControlStream,
     backend: Option<&dyn Backend>,
+    drain_hook: Option<&DrainHook>,
     allow_mutate: bool,
     stop: &AtomicBool,
 ) {
@@ -645,6 +686,17 @@ fn serve(
             handle_set_local_flags(rest, backend)
         } else {
             "error SET_LOCAL_FLAGS requires export name and flags\n".to_string()
+        }
+    } else if line == "DRAIN_EXPORT" || line.starts_with("DRAIN_EXPORT ") {
+        if !allow_mutate {
+            format!(
+                "error errno={} DRAIN_EXPORT requires a Unix control socket\n",
+                libc::EACCES
+            )
+        } else if let Some(rest) = line.strip_prefix("DRAIN_EXPORT ") {
+            handle_drain_export(rest, drain_hook)
+        } else {
+            "error DRAIN_EXPORT requires export name\n".to_string()
         }
     } else {
         "error unknown command\n".to_string()
@@ -1326,5 +1378,74 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn drain_export_invokes_hook_on_unix_and_rejects_tcp() {
+        let dir =
+            std::env::temp_dir().join(format!("cubestor-drain-ctl-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("ctl.sock");
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_hook = Arc::clone(&seen);
+        let hook: DrainHook = Arc::new(move |export: &str| {
+            seen_hook.lock().unwrap().push(export.to_string());
+            2
+        });
+
+        let unix_srv = ControlServer::start_with_hooks(
+            ListenAddr::Unix(sock.clone()),
+            None,
+            Some(Arc::clone(&hook)),
+            ACCEPT_QUEUE_CAPACITY,
+        )
+        .unwrap();
+
+        let mut s = UnixStream::connect(&sock).unwrap();
+        s.write_all(b"DRAIN_EXPORT vol-a\n").unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert_eq!(resp, "ok\ndrained 2\nend\n");
+        assert_eq!(seen.lock().unwrap().as_slice(), &["vol-a"]);
+
+        // Missing or extra args return error.
+        let mut s2 = UnixStream::connect(&sock).unwrap();
+        s2.write_all(b"DRAIN_EXPORT\n").unwrap();
+        let mut resp2 = String::new();
+        s2.read_to_string(&mut resp2).unwrap();
+        assert!(resp2.starts_with("error "), "{resp2}");
+
+        let mut s3 = UnixStream::connect(&sock).unwrap();
+        s3.write_all(b"DRAIN_EXPORT vol-a extra\n").unwrap();
+        let mut resp3 = String::new();
+        s3.read_to_string(&mut resp3).unwrap();
+        assert!(resp3.starts_with("error "), "{resp3}");
+
+        unix_srv.shutdown();
+
+        // Loopback TCP rejects DRAIN_EXPORT with EACCES.
+        let tcp_srv = ControlServer::start_with_hooks(
+            ListenAddr::Tcp("127.0.0.1:0".parse().unwrap()),
+            None,
+            Some(hook),
+            ACCEPT_QUEUE_CAPACITY,
+        )
+        .unwrap();
+        let ListenAddr::Tcp(addr) = tcp_srv.bound() else {
+            panic!("expected tcp control addr");
+        };
+        let mut ts = TcpStream::connect(addr).unwrap();
+        ts.write_all(b"DRAIN_EXPORT vol-a\n").unwrap();
+        let mut tresp = String::new();
+        ts.read_to_string(&mut tresp).unwrap();
+        assert!(
+            tresp.contains(&format!("errno={}", libc::EACCES)),
+            "expected EACCES on TCP DRAIN_EXPORT, got: {tresp}"
+        );
+        tcp_srv.shutdown();
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

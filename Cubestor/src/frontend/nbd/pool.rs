@@ -30,7 +30,7 @@ use crate::core::Extent;
 use crate::frontend::defer::TimerWheel;
 use crate::io_util::{lock_unpoison, read_unpoison, write_unpoison, AlignedBuf};
 use crate::observe;
-use crate::ratelimit::DeferGuard;
+use crate::ratelimit::{DeferGuard, ForceChargeGuard};
 
 const POOL_WAKE_ID: u64 = u64::MAX;
 const TIMER_ID: u64 = u64::MAX - 1;
@@ -108,6 +108,9 @@ struct ConnEntry {
     /// Starts at 1 (held by the active epoll registration). Each dispatched worker
     /// adds 1; `initiate_close` drops the registration's 1; reaching 0 frees the slot.
     refs: AtomicUsize,
+    /// Set by `DRAIN_EXPORT` right before kernel NBD disconnect so parked or
+    /// in-flight requests fail fast instead of parking on low space or outage.
+    draining: AtomicBool,
     /// A request that is waiting for tokens. The socket stays disarmed until it finishes.
     deferred: Mutex<Option<NbdDeferred>>,
 }
@@ -347,6 +350,7 @@ impl WorkerPool {
                 state: TransmissionState::new(neg),
                 closing: AtomicBool::new(false),
                 refs: AtomicUsize::new(1),
+                draining: AtomicBool::new(false),
                 deferred: Mutex::new(None),
             }));
             (id, generation)
@@ -401,6 +405,27 @@ impl WorkerPool {
             "connection ready export {export_name} size {export_size}"
         ));
         Ok(())
+    }
+
+    pub fn drain_export(&self, export_name: &str) -> usize {
+        let mut tokens = Vec::new();
+        let mut count = 0usize;
+        {
+            let table = read_unpoison(&self.shared.table);
+            for slot in &table.slots {
+                if let Some(entry) = slot.entry.as_ref() {
+                    if entry.name == export_name {
+                        entry.draining.store(true, Ordering::SeqCst);
+                        tokens.push(event_token(entry.slot_id, entry.generation));
+                        count += 1;
+                    }
+                }
+            }
+        }
+        if !tokens.is_empty() {
+            self.shared.wheel.wake_now(&tokens);
+        }
+        count
     }
 
     pub fn shutdown(&self) {
@@ -526,7 +551,11 @@ fn dispatch_slot(
         Arc::clone(e)
     };
 
-    let _defer = DeferGuard::enter();
+    let _guard = if entry.draining.load(Ordering::Acquire) {
+        (None, Some(ForceChargeGuard::enter()))
+    } else {
+        (Some(DeferGuard::enter()), None)
+    };
     let raw_fd = entry.fd.as_raw_fd();
     let batch = shared.conn_batch.max(1);
     let mut processed = 0usize;
@@ -671,9 +700,11 @@ fn run_request(
                 payload,
                 perf,
             });
-            shared
-                .wheel
-                .schedule(event_token(entry.slot_id, entry.generation), wait);
+            let tok = event_token(entry.slot_id, entry.generation);
+            shared.wheel.schedule(tok, wait);
+            if entry.draining.load(Ordering::SeqCst) {
+                shared.wheel.wake_now(&[tok]);
+            }
             DeferredOutcome::Parked
         }
         FinishStatus::Done(true) => DeferredOutcome::Dead,

@@ -28,7 +28,7 @@ use super::exec::{self, IoJob, Pending, Step};
 use super::wire::{self, PooledPdu};
 use crate::frontend::defer::TimerWheel;
 use crate::observe;
-use crate::ratelimit::DeferGuard;
+use crate::ratelimit::{DeferGuard, ForceChargeGuard};
 
 const WAKE_ID: u64 = u64::MAX;
 const TIMER_ID: u64 = u64::MAX - 1;
@@ -444,13 +444,39 @@ fn lookup_conn(table: &RwLock<SlotTable>, token: u64) -> Option<Arc<Conn>> {
     slot.entry.as_ref().cloned()
 }
 
+pub(super) fn drain_controllers(shared: &PoolShared, cntlids: &[u16]) -> usize {
+    if cntlids.is_empty() {
+        return 0;
+    }
+    let tokens: Vec<u64> = {
+        let table = read_table(&shared.table);
+        table
+            .slots
+            .iter()
+            .filter_map(|s| s.entry.as_ref())
+            .filter(|c| c.queue.qid != 0 && cntlids.contains(&c.queue.controller.cntlid))
+            .map(|c| c.token)
+            .collect()
+    };
+    shared.wheel.wake_now(&tokens)
+}
+
 fn dispatch(shared: &PoolShared, conn: &Arc<Conn>, from_timer: bool) {
-    let _defer = DeferGuard::enter();
+    let is_io = conn.queue.qid != 0;
+    let draining = is_io && conn.queue.controller.draining.load(Ordering::Acquire);
+    let _guard = if draining {
+        (None, Some(ForceChargeGuard::enter()))
+    } else {
+        (Some(DeferGuard::enter()), None)
+    };
     if from_timer {
         match resume(conn) {
             IoFlow::Stale => return,
             IoFlow::Parked(wait) => {
                 shared.wheel.schedule(conn.token, wait);
+                if is_io && conn.queue.controller.draining.load(Ordering::SeqCst) {
+                    shared.wheel.wake_now(&[conn.token]);
+                }
                 return;
             }
             IoFlow::Dead => {
@@ -481,6 +507,9 @@ fn dispatch(shared: &PoolShared, conn: &Arc<Conn>, from_timer: bool) {
             }
             IoFlow::Parked(wait) => {
                 shared.wheel.schedule(conn.token, wait);
+                if is_io && conn.queue.controller.draining.load(Ordering::SeqCst) {
+                    shared.wheel.wake_now(&[conn.token]);
+                }
                 parked = true;
                 break;
             }

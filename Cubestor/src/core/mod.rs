@@ -19,4 +19,4 @@ mod frontend;
 
 pub use backend::{unsupported, Backend, Extent, IoFlags, ReadCache, Session, SessionInfo};
 pub use error::{Error, ErrorCode, Result};
-pub use frontend::Frontend;
+pub use frontend::{DrainHook, Frontend};

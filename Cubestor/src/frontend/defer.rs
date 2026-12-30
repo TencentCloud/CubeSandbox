@@ -71,6 +71,31 @@ impl TimerWheel {
         }
     }
 
+    /// Immediately wake any already-parked entries matching `tokens`, leaving
+    /// unparked tokens untouched so no duplicate wakeup is ever introduced.
+    pub fn wake_now(&self, tokens: &[u64]) -> usize {
+        if tokens.is_empty() {
+            return 0;
+        }
+        let mut state = lock_unpoison(&self.state);
+        let mut woken = 0usize;
+        let mut rebuilt = BinaryHeap::with_capacity(state.heap.len());
+        while let Some(Reverse((deadline, token))) = state.heap.pop() {
+            if tokens.contains(&token) {
+                rebuilt.push(Reverse((1, token)));
+                woken += 1;
+            } else {
+                rebuilt.push(Reverse((deadline, token)));
+            }
+        }
+        state.heap = rebuilt;
+        if woken > 0 {
+            arm(self.fd.as_raw_fd(), 1);
+            state.armed = 1;
+        }
+        woken
+    }
+
     /// Pop tokens whose deadline has arrived and arm the next one.
     pub fn expire(&self) -> Vec<u64> {
         let mut state = lock_unpoison(&self.state);
@@ -225,5 +250,22 @@ mod tests {
 
         let got = lock_unpoison(&received).len();
         assert_eq!(got, total, "expected all {total} scheduled timers to fire");
+    }
+
+    #[test]
+    fn wake_now_only_wakes_matching_parked_tokens_without_duplicates() {
+        let wheel = TimerWheel::new().unwrap();
+        wheel.schedule(10, Duration::from_secs(60));
+        wheel.schedule(20, Duration::from_secs(60));
+
+        // Unparked token 99 is ignored; parked token 10 is woken immediately.
+        assert_eq!(wheel.wake_now(&[10, 99]), 1);
+        let due = wheel.expire();
+        assert_eq!(due, vec![10]);
+
+        // Token 20 remains parked until explicitly woken.
+        assert!(wheel.expire().is_empty());
+        assert_eq!(wheel.wake_now(&[20]), 1);
+        assert_eq!(wheel.expire(), vec![20]);
     }
 }

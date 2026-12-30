@@ -39,9 +39,7 @@ use crate::observe;
 #[path = "../../../plugins/mount_util.rs"]
 mod mount_util;
 
-use mount_util::{
-    check_fd_type, is_mount_outage_errno, is_stale_io, is_transient_io, is_transient_mount_err,
-};
+use mount_util::{check_fd_type, is_stale_io, is_transient_io, is_transient_mount_err};
 pub(super) use mount_util::{is_mount_loss_errno, is_transient_errno, DirectoryIdentity};
 #[cfg(test)]
 use mount_util::{parse_fdinfo_mnt_id, parse_mountinfo_fstype, FUSE_SUPER_MAGIC};
@@ -59,12 +57,6 @@ const PROC_SUPER_MAGIC: i64 = 0x9fa0;
 const SYSFS_SUPER_MAGIC: i64 = 0x6265_6572;
 const REOPEN_BACKOFF: Duration = Duration::from_millis(20);
 const REOPEN_BACKOFF_MAX: Duration = Duration::from_millis(200);
-/// Default upper bound on control-plane (`open_volume` / `list_volumes` /
-/// `finish_open`) retry waits when data-plane `shared-io-timeout` is `0`
-/// (unlimited), preventing NVMe/NBD handshake pools and `ublk` control threads
-/// from stalling indefinitely while holding local volume locks. Explicit
-/// positive `shared-io-timeout` values are respected as configured.
-pub const CONTROL_PLANE_RETRY_TIMEOUT: Duration = Duration::from_secs(10);
 const HEALTHY_ENOENT_CONFIRMATIONS: u32 = 2;
 /// Maximum retries on persistent `EIO` when the mount or external store
 /// repeatedly confirms itself healthy on the same mount generation.
@@ -185,11 +177,6 @@ impl SharedRetryPolicy {
 
     fn effective_deadline(&self) -> Option<Instant> {
         self.timeout.map(|d| Instant::now() + d)
-    }
-
-    fn control_plane_deadline(&self) -> Option<Instant> {
-        let dur = self.timeout.unwrap_or(CONTROL_PLANE_RETRY_TIMEOUT);
-        Some(Instant::now() + dur)
     }
 
     /// Wait up to `backoff`, capped by `deadline`. Returns `Err(EIO)` if
@@ -905,12 +892,12 @@ impl SharedMountState {
         retry_enoent_if_unhealthy: bool,
         mut op: impl FnMut(RawFd) -> io::Result<T>,
     ) -> io::Result<(T, DirSlot)> {
-        let deadline = self.policy.control_plane_deadline();
-        let mut backoff = REOPEN_BACKOFF;
+        // Control-plane directory operations (`open`, `list`, `create`, `remove`,
+        // `sync`) never block waiting for a down shared mount. At most one
+        // immediate non-sleeping refresh is attempted when a stale descriptor or
+        // remount race is observed so calls after recovery succeed immediately,
+        // while calls during an outage fail fast.
         let mut fast_reopened = false;
-        let mut spins = 0u32;
-        let mut healthy_eio = 0u32;
-        let mut same_mount_retries = 0u32;
 
         loop {
             let dir = self.current_dir();
@@ -920,31 +907,23 @@ impl SharedMountState {
                     return Ok((val, dir));
                 }
                 Err(err) => {
-                    if self.policy.is_fast_fail() {
-                        if !fast_reopened && is_stale_io(&err) {
-                            fast_reopened = true;
-                            if self.refresh_dir(dir.epoch, false).is_ok() {
-                                continue;
-                            }
+                    if !fast_reopened && is_stale_io(&err) {
+                        fast_reopened = true;
+                        if self.refresh_dir(dir.epoch, false).is_ok() {
+                            continue;
                         }
                         return Err(err);
                     }
 
-                    let is_enoent = err.raw_os_error() == Some(libc::ENOENT);
-                    if is_enoent {
-                        if !retry_enoent_if_unhealthy {
-                            return Err(err);
-                        }
-                        if must_fail_fast() {
-                            return Err(err);
-                        }
-                        // Confirm whether the directory is actually unmounted or remounted.
+                    if !fast_reopened
+                        && retry_enoent_if_unhealthy
+                        && err.raw_os_error() == Some(libc::ENOENT)
+                    {
+                        fast_reopened = true;
                         match self.refresh_dir(dir.epoch, true) {
                             Ok(refreshed) if refreshed.mount_gen != dir.mount_gen => {
-                                // Remounted right before our openat; retry immediately on new mount.
+                                // Remounted right before our openat; retry once on the new mount.
                                 self.recovery.mark_healthy();
-                                healthy_eio = 0;
-                                same_mount_retries = 0;
                                 continue;
                             }
                             Ok(_) => {
@@ -952,68 +931,15 @@ impl SharedMountState {
                                 self.recovery.mark_healthy();
                                 return Err(err);
                             }
-                            Err(RefreshError::Unmounted | RefreshError::Transient(_)) => {
-                                let _ = self.recovery.record_unhealthy(&self.policy);
-                                self.policy.sleep_or_abort(backoff, deadline)?;
-                                backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
-                                continue;
+                            Err(RefreshError::Unmounted) => {
+                                return Err(io::Error::from_raw_os_error(libc::EIO));
                             }
+                            Err(RefreshError::Transient(e)) => return Err(e),
                             Err(RefreshError::Fatal(fatal)) => return Err(fatal),
                         }
                     }
 
-                    if !is_transient_io(&err) {
-                        return Err(err);
-                    }
-                    if must_fail_fast() {
-                        return Err(err);
-                    }
-
-                    if self.policy.is_stopped() {
-                        return Err(io::Error::from_raw_os_error(libc::EIO));
-                    }
-                    if let Some(limit) = deadline {
-                        if Instant::now() >= limit {
-                            return Err(io::Error::from_raw_os_error(libc::EIO));
-                        }
-                    }
-
-                    let is_eio = err.raw_os_error() == Some(libc::EIO);
-                    if (is_eio && healthy_eio >= HEALTHY_EIO_RETRIES)
-                        || same_mount_retries >= HEALTHY_SAME_MOUNT_RETRIES
-                    {
-                        return Err(err);
-                    }
-
-                    match self.refresh_dir(dir.epoch, spins > 0 || is_eio) {
-                        Ok(refreshed) => {
-                            self.recovery.mark_healthy();
-                            if refreshed.mount_gen != dir.mount_gen {
-                                healthy_eio = 0;
-                                same_mount_retries = 0;
-                                spins = 0;
-                                backoff = REOPEN_BACKOFF;
-                            } else {
-                                same_mount_retries += 1;
-                                if is_eio {
-                                    healthy_eio += 1;
-                                }
-                                spins += 1;
-                                if spins > 1 {
-                                    self.policy.sleep_or_abort(backoff, deadline)?;
-                                    backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
-                                }
-                            }
-                        }
-                        Err(RefreshError::Unmounted | RefreshError::Transient(_)) => {
-                            healthy_eio = 0;
-                            same_mount_retries = 0;
-                            let _ = self.recovery.record_unhealthy(&self.policy);
-                            self.policy.sleep_or_abort(backoff, deadline)?;
-                            backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
-                        }
-                        Err(RefreshError::Fatal(fatal)) => return Err(fatal),
-                    }
+                    return Err(err);
                 }
             }
         }
@@ -1783,16 +1709,21 @@ impl DirectoryVolume {
     }
 
     fn with_vol_fd<T>(&self, op: impl FnMut(RawFd) -> io::Result<T>) -> io::Result<T> {
-        self.with_vol_fd_with_deadline(self.mount.policy.effective_deadline(), op)
+        self.with_vol_fd_with_policy(
+            &self.mount.policy,
+            self.mount.policy.effective_deadline(),
+            op,
+        )
     }
 
-    fn with_vol_fd_with_deadline<T>(
+    fn with_vol_fd_with_policy<T>(
         &self,
+        policy: &SharedRetryPolicy,
         deadline: Option<Instant>,
         mut op: impl FnMut(RawFd) -> io::Result<T>,
     ) -> io::Result<T> {
         run_volume_retry_loop(
-            &self.mount.policy,
+            policy,
             &self.mount.recovery,
             deadline,
             true,
@@ -1807,14 +1738,15 @@ impl DirectoryVolume {
         )
     }
 
-    fn read_at_with_deadline(
+    fn read_at_with_policy(
         &self,
         offset: u64,
         buf: &mut [u8],
+        policy: &SharedRetryPolicy,
         deadline: Option<Instant>,
     ) -> io::Result<()> {
         let mut hit_eof = false;
-        let res = self.with_vol_fd_with_deadline(deadline, |fd| {
+        let res = self.with_vol_fd_with_policy(policy, deadline, |fd| {
             match pread_full_checked(fd, buf, offset) {
                 Ok(()) => Ok(()),
                 Err(PreadError::Eof) => {
@@ -1833,6 +1765,16 @@ impl DirectoryVolume {
             return Err(io::Error::from_raw_os_error(libc::EIO));
         }
         res
+    }
+
+    #[cfg(test)]
+    fn read_at_with_deadline(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        deadline: Option<Instant>,
+    ) -> io::Result<()> {
+        self.read_at_with_policy(offset, buf, &self.mount.policy, deadline)
     }
 
     fn lock_exclusive_inner(&self, nonblock: bool) -> io::Result<bool> {
@@ -1881,14 +1823,19 @@ impl DirectoryVolume {
 
 impl SharedVolume for DirectoryVolume {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        self.read_at_with_deadline(offset, buf, self.mount.policy.effective_deadline())
+        self.read_at_with_policy(
+            offset,
+            buf,
+            &self.mount.policy,
+            self.mount.policy.effective_deadline(),
+        )
     }
 
     fn read_open_metadata(&self) -> Result<SharedOpenMetadata> {
-        let deadline = self.mount.policy.control_plane_deadline();
-        let info = read_header_with(|off, buf| self.read_at_with_deadline(off, buf, deadline))?;
+        let fast = SharedRetryPolicy::fast_fail();
+        let info = read_header_with(|off, buf| self.read_at_with_policy(off, buf, &fast, None))?;
         let st = self
-            .with_vol_fd_with_deadline(deadline, fstat_fd)
+            .with_vol_fd_with_policy(&fast, None, fstat_fd)
             .map_err(|e| Error::from_io(&format!("fstat shared {}", self.name), e))?;
         Ok(SharedOpenMetadata {
             info,
@@ -1974,42 +1921,15 @@ impl RecoveringSharedStore {
         }
     }
 
-    fn retry_readonly_op<T>(&self, mut op: impl FnMut() -> Result<T>) -> Result<T> {
-        let deadline = self.policy.control_plane_deadline();
-        let mut backoff = REOPEN_BACKOFF;
-        let mut healthy_eio = 0u32;
-        loop {
-            match op() {
-                Ok(val) => {
-                    self.recovery.mark_healthy();
-                    return Ok(val);
-                }
-                Err(err) => {
-                    if self.policy.is_fast_fail() || must_fail_fast() {
-                        return Err(err);
-                    }
-                    if self.policy.is_stopped() {
-                        return Err(Error::eio(err.message));
-                    }
-                    if !is_transient_errno(err.errno) {
-                        return Err(err);
-                    }
-                    if is_mount_outage_errno(err.errno) {
-                        healthy_eio = 0;
-                        let _ = self.recovery.record_unhealthy(&self.policy);
-                    } else if err.errno == libc::EIO {
-                        healthy_eio += 1;
-                        if healthy_eio > HEALTHY_EIO_RETRIES {
-                            return Err(err);
-                        }
-                    }
-                    if self.policy.sleep_or_abort(backoff, deadline).is_err() {
-                        return Err(Error::eio(err.message));
-                    }
-                    backoff = (backoff * 2).min(REOPEN_BACKOFF_MAX);
-                }
-            }
+    fn run_readonly_control_op<T>(&self, op: impl FnOnce() -> Result<T>) -> Result<T> {
+        // Control-plane `open_volume` / `list_volumes` never sleep waiting for
+        // a down external shared store; retry protection applies to data-plane
+        // I/O on already-opened volumes.
+        let res = op();
+        if res.is_ok() {
+            self.recovery.mark_healthy();
         }
+        res
     }
 }
 
@@ -2022,7 +1942,7 @@ impl SharedStore for RecoveringSharedStore {
         if writable {
             return self.inner.open_volume(name, true);
         }
-        let vol = self.retry_readonly_op(|| self.inner.open_volume(name, false))?;
+        let vol = self.run_readonly_control_op(|| self.inner.open_volume(name, false))?;
         Ok(Box::new(RecoveringSharedVolume {
             store: Arc::clone(&self.inner),
             policy: self.policy.clone(),
@@ -2039,7 +1959,7 @@ impl SharedStore for RecoveringSharedStore {
     }
 
     fn list_volumes(&self) -> Result<Vec<String>> {
-        self.retry_readonly_op(|| self.inner.list_volumes())
+        self.run_readonly_control_op(|| self.inner.list_volumes())
     }
 
     fn create_volume(&self, name: &str, len: u64) -> Result<Box<dyn SharedVolume>> {
@@ -2188,16 +2108,17 @@ impl RecoveringSharedVolume {
     }
 
     fn with_vol<T>(&self, op: impl FnMut(&dyn SharedVolume) -> io::Result<T>) -> io::Result<T> {
-        self.with_vol_with_deadline(self.policy.effective_deadline(), op)
+        self.with_vol_with_policy(&self.policy, self.policy.effective_deadline(), op)
     }
 
-    fn with_vol_with_deadline<T>(
+    fn with_vol_with_policy<T>(
         &self,
+        policy: &SharedRetryPolicy,
         deadline: Option<Instant>,
         mut op: impl FnMut(&dyn SharedVolume) -> io::Result<T>,
     ) -> io::Result<T> {
         run_volume_retry_loop(
-            &self.policy,
+            policy,
             &self.recovery,
             deadline,
             false,
@@ -2210,35 +2131,37 @@ impl RecoveringSharedVolume {
         )
     }
 
-    fn read_at_with_deadline(
+    fn read_at_with_policy(
         &self,
         offset: u64,
         buf: &mut [u8],
+        policy: &SharedRetryPolicy,
         deadline: Option<Instant>,
     ) -> io::Result<()> {
         let mut hit_eof = false;
-        let res = self.with_vol_with_deadline(deadline, |vol| match vol.read_at(offset, buf) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
-                hit_eof = true;
-                Err(err)
-            }
-            Err(err) if err.raw_os_error() == Some(libc::EIO) && !self.policy.is_fast_fail() => {
-                // External plugins report EOF as `EIO` over the v1 C ABI / gRPC.
-                // Distinguish a genuine short read from a transient backend `EIO`.
-                if let Ok(size) = vol.get_size() {
-                    if offset.saturating_add(buf.len() as u64) > size {
-                        hit_eof = true;
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "unexpected EOF reading shared volume",
-                        ));
-                    }
+        let res =
+            self.with_vol_with_policy(policy, deadline, |vol| match vol.read_at(offset, buf) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                    hit_eof = true;
+                    Err(err)
                 }
-                Err(err)
-            }
-            Err(err) => Err(err),
-        });
+                Err(err) if err.raw_os_error() == Some(libc::EIO) && !policy.is_fast_fail() => {
+                    // External plugins report EOF as `EIO` over the v1 C ABI / gRPC.
+                    // Distinguish a genuine short read from a transient backend `EIO`.
+                    if let Ok(size) = vol.get_size() {
+                        if offset.saturating_add(buf.len() as u64) > size {
+                            hit_eof = true;
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "unexpected EOF reading shared volume",
+                            ));
+                        }
+                    }
+                    Err(err)
+                }
+                Err(err) => Err(err),
+            });
         if hit_eof {
             return Err(io::Error::from_raw_os_error(libc::EIO));
         }
@@ -2248,17 +2171,17 @@ impl RecoveringSharedVolume {
 
 impl SharedVolume for RecoveringSharedVolume {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        self.read_at_with_deadline(offset, buf, self.policy.effective_deadline())
+        self.read_at_with_policy(offset, buf, &self.policy, self.policy.effective_deadline())
     }
 
     fn read_open_metadata(&self) -> Result<SharedOpenMetadata> {
-        let deadline = self.policy.control_plane_deadline();
-        let info = read_header_with(|off, buf| self.read_at_with_deadline(off, buf, deadline))?;
+        let fast = SharedRetryPolicy::fast_fail();
+        let info = read_header_with(|off, buf| self.read_at_with_policy(off, buf, &fast, None))?;
         let len = self
-            .with_vol_with_deadline(deadline, |vol| vol.get_size())
+            .with_vol_with_policy(&fast, None, |vol| vol.get_size())
             .map_err(|e| Error::from_io(&format!("fstat shared {}", self.name), e))?;
         let file_id = self
-            .with_vol_with_deadline(deadline, |vol| vol.file_id())
+            .with_vol_with_policy(&fast, None, |vol| vol.file_id())
             .map_err(|e| Error::from_io(&format!("fstat shared {}", self.name), e))?;
         Ok(SharedOpenMetadata { info, len, file_id })
     }
@@ -3000,7 +2923,7 @@ mod tests {
     }
 
     #[test]
-    fn directory_mount_caps_persistent_eio_on_healthy_same_mount() {
+    fn directory_mount_control_plane_fails_fast_on_eio() {
         let dir = temp_dir("healthy-eio-dir");
         let shutdown = Arc::new(ShutdownSignal::new());
         let store =
@@ -3016,13 +2939,10 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EIO));
-        assert_eq!(
-            calls.load(Ordering::Acquire),
-            u64::from(HEALTHY_EIO_RETRIES) + 1
-        );
+        assert_eq!(calls.load(Ordering::Acquire), 1);
         assert!(!store.mount.recovery.is_recovering());
         assert!(
-            started.elapsed() < Duration::from_millis(500),
+            started.elapsed() < Duration::from_millis(100),
             "elapsed {:?}",
             started.elapsed()
         );
@@ -3395,8 +3315,8 @@ mod tests {
     }
 
     #[test]
-    fn control_plane_timeout_cap_bounds_unlimited_daemon_policy() {
-        let dir = temp_dir("control-plane-cap");
+    fn control_plane_ops_fail_fast_during_outage_even_with_unlimited_daemon_policy() {
+        let dir = temp_dir("control-plane-fast-fail");
         std::fs::write(dir.join("vol"), b"bounded").unwrap();
         let shutdown = Arc::new(ShutdownSignal::new());
         let store =
@@ -3406,8 +3326,10 @@ mod tests {
             .open_file("vol", libc::O_RDONLY | libc::O_CLOEXEC, 0)
             .unwrap();
         store.mount.set_test_unmounted(true);
+        store.mount.poison_dir().unwrap();
         vol.poison().unwrap();
 
+        // Data-plane read with an explicit deadline still obeys the deadline.
         let deadline = Some(Instant::now() + Duration::from_millis(80));
         let started = Instant::now();
         let err = vol
@@ -3416,17 +3338,49 @@ mod tests {
         assert_eq!(err.raw_os_error(), Some(libc::EIO));
         assert!(started.elapsed() < Duration::from_millis(500));
 
-        // Unlimited policy uses CONTROL_PLANE_RETRY_TIMEOUT for control-plane
-        // deadlines, while explicit positive timeouts are respected as-is.
-        let unlimited = SharedRetryPolicy::daemon(None, Arc::new(ShutdownSignal::new()));
-        let du = unlimited.control_plane_deadline().unwrap();
-        assert!(du.saturating_duration_since(Instant::now()) <= CONTROL_PLANE_RETRY_TIMEOUT);
-        let explicit = SharedRetryPolicy::daemon(
-            Some(Duration::from_secs(30)),
-            Arc::new(ShutdownSignal::new()),
+        // Control-plane `open_volume` (unmounted ENOENT -> EIO), `sync_namespace`
+        // (stale dirfd while unmounted), `with_dir_fd` (ENOTCONN), and
+        // `read_open_metadata` all fail immediately during an outage even when
+        // `shared-io-timeout = 0`.
+        let started = Instant::now();
+        let err = store
+            .open_volume("missing-during-outage", false)
+            .err()
+            .unwrap();
+        assert_eq!(err.errno, libc::EIO);
+        assert!(store.sync_namespace().is_err());
+        let err = store
+            .mount
+            .with_dir_fd(true, |_| {
+                Err::<(), _>(io::Error::from_raw_os_error(libc::ENOTCONN))
+            })
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTCONN));
+        assert!(vol.read_open_metadata().is_err());
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "directory control-plane ops should fail fast, took {:?}",
+            started.elapsed()
         );
-        let d = explicit.control_plane_deadline().unwrap();
-        assert!(d.saturating_duration_since(Instant::now()) > Duration::from_secs(20));
+
+        // External/plugin `RecoveringSharedStore` control-plane ops also fail fast.
+        let raw = FaultyStore::new(&dir);
+        let recovering = RecoveringSharedStore::new(
+            Arc::clone(&raw) as Arc<dyn SharedStore>,
+            SharedRetryPolicy::daemon(None, Arc::new(ShutdownSignal::new())),
+        );
+        let ext_vol = recovering.open_volume("vol", false).unwrap();
+        *lock_unpoison(&raw.open_errno) = Some(libc::ENOTCONN);
+        *lock_unpoison(&raw.fail_reads_with) = Some(libc::ENOTCONN);
+        let started = Instant::now();
+        assert!(recovering.open_volume("vol", false).is_err());
+        assert!(recovering.list_volumes().is_err());
+        assert!(ext_vol.read_open_metadata().is_err());
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "recovering control-plane ops should fail fast, took {:?}",
+            started.elapsed()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

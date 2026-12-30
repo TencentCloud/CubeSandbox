@@ -53,6 +53,8 @@ pub struct NvmeConfig {
 
 pub struct NvmeServer {
     pool: Option<WorkerPool>,
+    pool_shared: Arc<PoolShared>,
+    target: Arc<Target>,
     backend: Arc<dyn Backend>,
     stop: Arc<AtomicBool>,
     bound: SocketAddr,
@@ -167,8 +169,11 @@ impl NvmeServer {
                 return Err(Error::from_io("spawn nvme accept", e));
             }
         };
+        let pool_shared = pool.hub();
         Ok(Self {
             pool: Some(pool),
+            pool_shared,
+            target,
             backend,
             stop,
             bound,
@@ -181,6 +186,15 @@ impl NvmeServer {
 
     pub fn bound_addr(&self) -> SocketAddr {
         self.bound
+    }
+
+    pub fn drain_export(&self, export_name: &str) -> usize {
+        let cntlids = self.target.drain_export(export_name);
+        if cntlids.is_empty() {
+            return 0;
+        }
+        let _ = super::pool::drain_controllers(&self.pool_shared, &cntlids);
+        cntlids.len()
     }
 
     pub fn shutdown(mut self) {
@@ -227,6 +241,19 @@ impl Frontend for NvmeServer {
 
     fn bound_endpoint(&self) -> Option<String> {
         Some(self.bound.to_string())
+    }
+
+    fn drain_hook(&self) -> Option<crate::core::DrainHook> {
+        let target = Arc::clone(&self.target);
+        let pool = Arc::clone(&self.pool_shared);
+        Some(Arc::new(move |export_name: &str| {
+            let cntlids = target.drain_export(export_name);
+            if cntlids.is_empty() {
+                return 0;
+            }
+            let _ = super::pool::drain_controllers(&pool, &cntlids);
+            cntlids.len()
+        }))
     }
 }
 

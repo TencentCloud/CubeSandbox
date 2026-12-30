@@ -14,6 +14,12 @@
 // limitations under the License.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Shareable pre-detach drain hook invoked by the daemon control socket
+/// (`DRAIN_EXPORT <export>`). Returns the number of matching controllers or
+/// connections transitioned to draining mode.
+pub type DrainHook = Arc<dyn Fn(&str) -> usize + Send + Sync>;
 
 /// A running frontend. The daemon owns one instance and shuts it down on exit.
 pub trait Frontend: Send {
@@ -35,6 +41,13 @@ pub trait Frontend: Send {
     /// Notify the frontend of the bound daemon control socket address (if any)
     /// so published device bindings can include it.
     fn set_control_endpoint(&self, _endpoint: &str) {}
+
+    /// Return a shareable drain hook for the daemon control socket
+    /// (`DRAIN_EXPORT`), if this frontend supports pre-detach draining of
+    /// parked I/O.
+    fn drain_hook(&self) -> Option<DrainHook> {
+        None
+    }
 
     /// Optional ownership check for `/run/cubestor/bindings` startup
     /// reconciliation. Returning `Some(false)` tells reconciliation that this

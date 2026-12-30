@@ -56,6 +56,10 @@ pub struct Controller {
     pub writable: bool,
     pub max_transfer: usize,
     pub alive: AtomicBool,
+    /// Set by `DRAIN_EXPORT` right before kernel `delete_controller` so I/O
+    /// queues fail fast instead of parking deferred requests while keeping the
+    /// admin queue alive for `CC.SHN`.
+    pub draining: AtomicBool,
     regs: Mutex<Regs>,
     allowed_io_queues: AtomicU16,
     max_io_queues: u16,
@@ -108,6 +112,21 @@ impl Target {
 
     pub fn max_transfer(&self) -> usize {
         self.max_transfer
+    }
+
+    /// Mark every non-discovery controller serving `export_name` as draining so
+    /// its I/O queues fail fast instead of parking deferred requests while
+    /// keeping its admin queue alive for kernel `delete_controller` shutdown.
+    pub fn drain_export(&self, export_name: &str) -> Vec<u16> {
+        let map = lock(&self.controllers);
+        let mut cntlids = Vec::new();
+        for (&cntlid, ctrl) in map.iter() {
+            if !ctrl.discovery && ctrl.export == export_name {
+                ctrl.draining.store(true, Ordering::SeqCst);
+                cntlids.push(cntlid);
+            }
+        }
+        cntlids
     }
 
     pub fn connect(&self, sqe: &[u8; 64], data: &[u8]) -> ConnectResult {
@@ -239,6 +258,7 @@ impl Target {
             writable,
             max_transfer: self.max_transfer,
             alive: AtomicBool::new(true),
+            draining: AtomicBool::new(false),
             regs: Mutex::new(Regs {
                 cc: 0,
                 csts: 0,

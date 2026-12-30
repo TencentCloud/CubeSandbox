@@ -9616,6 +9616,54 @@ struct UnifiedBindingSnap {
     gen: Option<u64>,
 }
 
+fn nvme_address_endpoint(address: &str) -> Option<String> {
+    let mut host: Option<&str> = None;
+    let mut port: Option<&str> = None;
+    for part in address.split(',') {
+        let part = part.trim();
+        if let Some(value) = part.strip_prefix("traddr=") {
+            if !value.is_empty() {
+                host = Some(value);
+            }
+        } else if let Some(value) = part.strip_prefix("trsvcid=") {
+            if !value.is_empty() {
+                port = Some(value);
+            }
+        }
+    }
+    let (host, port) = (host?, port?);
+    if host.contains(':') {
+        Some(format!("[{host}]:{port}"))
+    } else {
+        Some(format!("{host}:{port}"))
+    }
+}
+
+fn try_drain_export_best_effort(control: Option<&str>, export: &str) {
+    if export.is_empty() {
+        return;
+    }
+    let Some(ep) = control.filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if matches!(
+        cubestor::control::parse_endpoint(ep),
+        Ok(cubestor::control::ListenAddr::Unix(_))
+    ) {
+        let cmd = format!("DRAIN_EXPORT {export}\n");
+        let _ = try_fetch_control(ep, &cmd);
+    }
+}
+
+fn nvme_controller_control(controller: &str, binding_control: Option<&str>) -> Option<String> {
+    if let Some(ctl) = binding_control.filter(|s| !s.is_empty()) {
+        return Some(ctl.to_string());
+    }
+    let addr = fs::read_to_string(format!("/sys/class/nvme/{controller}/address")).ok()?;
+    let endpoint = nvme_address_endpoint(addr.trim())?;
+    resolve_attach_control(None, &endpoint)
+}
+
 fn disconnect_nvme_namespaces(selected: &[&NvmeNamespace], local_dir: Option<&str>) {
     let bindings_dir = Path::new(cubestor::bindings::BINDINGS_DIR);
     let mut seen = std::collections::HashSet::with_capacity(selected.len());
@@ -9623,13 +9671,19 @@ fn disconnect_nvme_namespaces(selected: &[&NvmeNamespace], local_dir: Option<&st
         Vec::with_capacity(selected.len());
     for &ns in selected {
         if seen.insert(ns.controller.as_str()) {
+            let mut binding_control: Option<String> = None;
             let snap = cubestor::bindings::device_major_minor(Path::new(&ns.device))
                 .ok()
                 .map(|(major, minor)| {
                     let ino = cubestor::bindings::sysfs_block_ino(major, minor).unwrap_or(0);
-                    let gen = cubestor::bindings::read_binding(bindings_dir, major, minor)
-                        .filter(|b| b.frontend == "nvme" && (ino == 0 || b.sysfs_ino == ino))
-                        .map(|b| b.gen);
+                    let binding = cubestor::bindings::read_binding(bindings_dir, major, minor)
+                        .filter(|b| b.frontend == "nvme" && (ino == 0 || b.sysfs_ino == ino));
+                    if let Some(ref b) = binding {
+                        if !b.control.is_empty() {
+                            binding_control = Some(b.control.clone());
+                        }
+                    }
+                    let gen = binding.map(|b| b.gen);
                     UnifiedBindingSnap {
                         major,
                         minor,
@@ -9637,6 +9691,8 @@ fn disconnect_nvme_namespaces(selected: &[&NvmeNamespace], local_dir: Option<&st
                         gen,
                     }
                 });
+            let control = nvme_controller_control(&ns.controller, binding_control.as_deref());
+            try_drain_export_best_effort(control.as_deref(), &ns.name);
             nvme_delete_controller(&ns.controller);
             unique.push((ns, snap));
         }
@@ -11226,21 +11282,47 @@ fn detach_path(path: &str, hints: &DetachHints<'_>) {
         }
     }
 
+    let bindings_dir = Path::new(cubestor::bindings::BINDINGS_DIR);
+    let unified_binding = cubestor::bindings::device_major_minor(Path::new(path))
+        .ok()
+        .and_then(|(major, minor)| {
+            cubestor::bindings::read_binding(bindings_dir, major, minor)
+                .filter(|b| b.frontend == "nbd")
+                .map(|b| (major, minor, b))
+        });
+    let unified_snap = unified_binding
+        .as_ref()
+        .map(|(major, minor, b)| (*major, *minor, b.sysfs_ino, b.gen));
+
+    let drain_export = unified_binding
+        .as_ref()
+        .map(|(_, _, b)| b.export.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fence.name.as_str());
+    let drain_control = unified_binding
+        .as_ref()
+        .map(|(_, _, b)| b.control.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let endpoint = unified_binding
+                .as_ref()
+                .map(|(_, _, b)| b.instance.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fence.socket.as_str());
+            if endpoint.is_empty() {
+                None
+            } else {
+                resolve_attach_control(None, endpoint)
+            }
+        });
+    try_drain_export_best_effort(drain_control.as_deref(), drain_export);
+
     let mut flush_err: Option<io::Error> = None;
     if nbd_size_sectors(nbd) > 0 {
         if let Err(e) = flush_device_try(path, hints.light) {
             flush_err = Some(e);
         }
     }
-
-    let bindings_dir = Path::new(cubestor::bindings::BINDINGS_DIR);
-    let unified_snap = cubestor::bindings::device_major_minor(Path::new(path))
-        .ok()
-        .and_then(|(major, minor)| {
-            cubestor::bindings::read_binding(bindings_dir, major, minor)
-                .filter(|b| b.frontend == "nbd")
-                .map(|b| (major, minor, b.sysfs_ino, b.gen))
-        });
 
     match nbd_netlink_disconnect(nbd_index(nbd)) {
         Ok(()) => {}
@@ -13645,6 +13727,15 @@ mod tests {
             "traddr=127.0.0.1,trsvcid=4420",
             "127.0.0.1:4421"
         ));
+        assert_eq!(
+            nvme_address_endpoint("traddr=127.0.0.1,trsvcid=4421,src_addr=127.0.0.1"),
+            Some("127.0.0.1:4421".to_string())
+        );
+        assert_eq!(
+            nvme_address_endpoint("traddr=::1,trsvcid=14420"),
+            Some("[::1]:14420".to_string())
+        );
+        assert_eq!(nvme_address_endpoint("traddr=127.0.0.1"), None);
     }
 
     #[test]
