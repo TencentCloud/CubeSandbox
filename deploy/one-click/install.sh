@@ -2431,11 +2431,13 @@ CUBE_CUBESTOR_UBLKS_MAX="${CUBE_CUBESTOR_UBLKS_MAX:-10240}"
 [[ "${CUBE_CUBESTOR_UBLKS_MAX}" =~ ^[1-9][0-9]*$ ]] || die "CUBE_CUBESTOR_UBLKS_MAX must be a positive integer (got: '${CUBE_CUBESTOR_UBLKS_MAX}')"
 # Reclaim defaults to level 2 so a busy node evicts synced local copies once
 # free space drops below RECLAIM_LOW instead of growing until the disk fills.
-# The watermarks are free space inside the local quota, in the same G/M form as
-# CUBE_CUBESTOR_LOCAL_QUOTA; mount.sh converts them to bare MiB for cubestord.
+# Watermarks stay unset on fresh installs so cubestord uses its built-in
+# capacity-based defaults (10% / 20% of local filesystem capacity); existing
+# values on upgrade are preserved verbatim. Explicit values use the same G/M
+# form as CUBE_CUBESTOR_LOCAL_QUOTA; mount.sh converts them to bare MiB.
 CUBE_CUBESTOR_RECLAIM="${CUBE_CUBESTOR_RECLAIM:-2}"
-CUBE_CUBESTOR_RECLAIM_LOW="${CUBE_CUBESTOR_RECLAIM_LOW:-10G}"
-CUBE_CUBESTOR_RECLAIM_HIGH="${CUBE_CUBESTOR_RECLAIM_HIGH:-100G}"
+CUBE_CUBESTOR_RECLAIM_LOW="${CUBE_CUBESTOR_RECLAIM_LOW:-}"
+CUBE_CUBESTOR_RECLAIM_HIGH="${CUBE_CUBESTOR_RECLAIM_HIGH:-}"
 CUBE_CUBESTOR_RECLAIM_INTERVAL="${CUBE_CUBESTOR_RECLAIM_INTERVAL:-60}"
 # Cubelet-side CLI bounds: metadata commands finish fast, `sync` merges into the
 # shared image and needs minutes. Empty leaves Cubelet's own defaults.
@@ -2880,8 +2882,8 @@ upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_LOCAL_QUOTA" "${CUBE_CUBESTOR
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_LOCAL_QUOTA_PROJECT_ID" "${CUBE_CUBESTOR_LOCAL_QUOTA_PROJECT_ID}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_MAX_OPEN_FILES" "${CUBE_CUBESTOR_MAX_OPEN_FILES}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_RECLAIM" "${CUBE_CUBESTOR_RECLAIM}"
-upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_RECLAIM_LOW" "${CUBE_CUBESTOR_RECLAIM_LOW}"
-upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_RECLAIM_HIGH" "${CUBE_CUBESTOR_RECLAIM_HIGH}"
+[[ -n "${CUBE_CUBESTOR_RECLAIM_LOW}" ]] && upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_RECLAIM_LOW" "${CUBE_CUBESTOR_RECLAIM_LOW}"
+[[ -n "${CUBE_CUBESTOR_RECLAIM_HIGH}" ]] && upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_RECLAIM_HIGH" "${CUBE_CUBESTOR_RECLAIM_HIGH}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_RECLAIM_INTERVAL" "${CUBE_CUBESTOR_RECLAIM_INTERVAL}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_COMMAND_TIMEOUT_MS" "${CUBE_CUBESTOR_COMMAND_TIMEOUT_MS}"
 upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_SYNC_TIMEOUT_MS" "${CUBE_CUBESTOR_SYNC_TIMEOUT_MS}"

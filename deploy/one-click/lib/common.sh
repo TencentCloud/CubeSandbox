@@ -2691,6 +2691,18 @@ elif "CUBE_CUBESTOR_THREADS" in old_values and (
     if _old_t:
         migrated_legacy.append(("CUBE_CUBESTOR_THREADS", _old_t, "auto"))
 
+# Preserve existing CUBE_CUBESTOR_RECLAIM_LOW/HIGH on upgrade, while honoring
+# explicit overrides in the new .env (an explicit empty value clears the old one).
+for _rk in ("CUBE_CUBESTOR_RECLAIM_LOW", "CUBE_CUBESTOR_RECLAIM_HIGH"):
+    if _rk in new_overrides:
+        _rv = new_overrides[_rk].strip().strip("\"'")
+        if _rv:
+            old_values[_rk] = new_overrides[_rk]
+            explicit.append(_rk)
+        elif _rk in old_values:
+            old_values.pop(_rk)
+            explicit.append(_rk)
+
 # Old-only keys (present in old runtime, absent from the new template) are
 # host/user specific (NODE_IP, ROLE, control-plane addr, custom vars). Never
 # drop them: append verbatim so the running system keeps working.

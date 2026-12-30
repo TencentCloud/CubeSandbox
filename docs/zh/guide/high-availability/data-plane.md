@@ -133,10 +133,11 @@ cubeCubestor:
     - --cache-large-write
 
   # 本地 XFS 盘配额与自动回收水位（宿主机 /data/cubelet 需启用 prjquota）
+  # 留空默认采用 Cubestor 内置水位（本地文件系统容量的 10% / 20%）；按需取消注释显式覆盖
   localQuota: "1024G"
   daemon:
-    reclaimLowMB: 10240             # 剩余低于 10 GiB 开始回收
-    reclaimHighMB: 102400           # 回收到 100 GiB 停止
+    # reclaimLowMB: 10240           # 剩余低于 10 GiB 开始回收
+    # reclaimHighMB: 102400         # 回收到 100 GiB 停止
     reclaimInterval: 60
 
   # 专用外部高可用元数据引擎（填 url 后自动停用内置单副本 Redis）

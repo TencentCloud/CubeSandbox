@@ -1397,16 +1397,43 @@ EOF
   assert_contains "${env_example}" 'CUBE_CUBESTOR_MAX_OPEN_FILES'
   assert_contains "${install_sh}" 'upsert_env_kv "${RUNTIME_ENV_FILE}" "CUBE_CUBESTOR_MAX_OPEN_FILES"'
   # Reclaim defaults to level 2 (level 1 only drops orphans, so a busy node grows
-  # until the disk fills) with the documented 10G/100G free-space watermarks.
-  # These are one-click env defaults only: cubestor-mount.sh writes them into
-  # cubestor.conf on each start, so cubestord's own default (level 1) stays
-  # untouched for hand-run deployments.
+  # until the disk fills), while reclaim-low/high stay commented out on fresh
+  # installs so cubestord uses its built-in capacity-based defaults (10% / 20%).
+  # cubestor-mount.sh writes non-empty values into cubestor.conf on each start.
   assert_contains "${env_example}" 'CUBE_CUBESTOR_RECLAIM=2'
-  assert_contains "${env_example}" 'CUBE_CUBESTOR_RECLAIM_LOW=10G'
-  assert_contains "${env_example}" 'CUBE_CUBESTOR_RECLAIM_HIGH=100G'
+  assert_contains "${env_example}" '# CUBE_CUBESTOR_RECLAIM_LOW=10G'
+  assert_contains "${env_example}" '# CUBE_CUBESTOR_RECLAIM_HIGH=100G'
+  if grep -Eq '^CUBE_CUBESTOR_RECLAIM_(LOW|HIGH)=' "${env_example}"; then
+    fail "env.example must keep CUBE_CUBESTOR_RECLAIM_LOW/HIGH commented out"
+  fi
   assert_contains "${install_sh}" 'CUBE_CUBESTOR_RECLAIM="${CUBE_CUBESTOR_RECLAIM:-2}"'
-  assert_contains "${install_sh}" 'CUBE_CUBESTOR_RECLAIM_LOW="${CUBE_CUBESTOR_RECLAIM_LOW:-10G}"'
-  assert_contains "${install_sh}" 'CUBE_CUBESTOR_RECLAIM_HIGH="${CUBE_CUBESTOR_RECLAIM_HIGH:-100G}"'
+  assert_contains "${install_sh}" 'CUBE_CUBESTOR_RECLAIM_LOW="${CUBE_CUBESTOR_RECLAIM_LOW:-}"'
+  assert_contains "${install_sh}" 'CUBE_CUBESTOR_RECLAIM_HIGH="${CUBE_CUBESTOR_RECLAIM_HIGH:-}"'
+  # Old installs keep their stored reclaim watermarks untouched on upgrade,
+  # while explicit values (or empty clears) in a new .env take precedence.
+  cat > "${old_env}" <<'EOF'
+CUBE_CUBESTOR_RECLAIM_LOW=10G
+CUBE_CUBESTOR_RECLAIM_HIGH=100G
+EOF
+  merge_env_three_way "${env_example}" "${old_env}" "${old_env}" "" "${merged_env}" "${merged_diff}" 2>/dev/null
+  grep -qx 'CUBE_CUBESTOR_RECLAIM_LOW=10G' "${merged_env}" || fail "expected active CUBE_CUBESTOR_RECLAIM_LOW=10G after upgrade merge"
+  grep -qx 'CUBE_CUBESTOR_RECLAIM_HIGH=100G' "${merged_env}" || fail "expected active CUBE_CUBESTOR_RECLAIM_HIGH=100G after upgrade merge"
+  local rec_dotenv="${TMP_DIR}/cubestor-reclaim.dotenv"
+  cat > "${rec_dotenv}" <<'EOF'
+CUBE_CUBESTOR_RECLAIM_LOW=2G
+CUBE_CUBESTOR_RECLAIM_HIGH=8G
+EOF
+  merge_env_three_way "${env_example}" "${old_env}" "${old_env}" "${rec_dotenv}" "${merged_env}" "${merged_diff}" 2>/dev/null
+  grep -qx 'CUBE_CUBESTOR_RECLAIM_LOW=2G' "${merged_env}" || fail "expected active CUBE_CUBESTOR_RECLAIM_LOW=2G override after upgrade merge"
+  grep -qx 'CUBE_CUBESTOR_RECLAIM_HIGH=8G' "${merged_env}" || fail "expected active CUBE_CUBESTOR_RECLAIM_HIGH=8G override after upgrade merge"
+  cat > "${rec_dotenv}" <<'EOF'
+CUBE_CUBESTOR_RECLAIM_LOW=
+CUBE_CUBESTOR_RECLAIM_HIGH=
+EOF
+  merge_env_three_way "${env_example}" "${old_env}" "${old_env}" "${rec_dotenv}" "${merged_env}" "${merged_diff}" 2>/dev/null
+  if grep -Eq '^CUBE_CUBESTOR_RECLAIM_(LOW|HIGH)=' "${merged_env}"; then
+    fail "explicit empty CUBE_CUBESTOR_RECLAIM_LOW/HIGH in new .env must clear old values on upgrade"
+  fi
   # The env -> cubestor.conf bridge is what makes those values effective.
   assert_contains "${ONE_CLICK_DIR}/scripts/systemd/cubestor-mount.sh" 'for key in reclaim reclaim-low reclaim-high'
   # Cubelet bounds metadata calls tightly and `sync` separately: sharing one

@@ -133,10 +133,11 @@ cubeCubestor:
     - --cache-large-write
 
   # Local XFS quota & reclaim watermarks (host /data/cubelet needs prjquota)
+  # Leave commented out to use Cubestor's built-in 10% / 20% capacity-based watermarks
   localQuota: "1024G"
   daemon:
-    reclaimLowMB: 10240             # Start reclaim below 10 GiB free
-    reclaimHighMB: 102400           # Stop reclaim at 100 GiB free
+    # reclaimLowMB: 10240           # Start reclaim below 10 GiB free
+    # reclaimHighMB: 102400         # Stop reclaim at 100 GiB free
     reclaimInterval: 60
 
   # Dedicated external HA metadata engine (setting url disables bundled Redis)
