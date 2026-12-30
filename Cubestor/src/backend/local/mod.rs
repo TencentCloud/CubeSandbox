@@ -389,6 +389,12 @@ pub fn clone(dir: &Path, src: &str, dst: &str, priority: u32, follow: bool) -> R
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_CLONE_COPY: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Clone a local image with optional overrides for its cache settings and read-only policy flag.
 pub fn clone_with_cache(
     dir: &Path,
@@ -415,12 +421,16 @@ pub fn clone_with_cache(
                 err
             }
         })?;
-    let src_info = read_header(src_fd.as_raw_fd())?;
-    if src_info.local_flags & CUBESTOR_L_F_WRITE_ERROR != 0 {
-        return Err(Error::eio(format!(
-            "{src}: cannot clone a volume with WRITE_ERROR"
-        )));
-    }
+    let check_source = || {
+        let info = read_header(src_fd.as_raw_fd())?;
+        if info.local_flags & CUBESTOR_L_F_WRITE_ERROR != 0 {
+            return Err(Error::eio(format!(
+                "{src}: cannot clone a volume with WRITE_ERROR"
+            )));
+        }
+        Ok(info)
+    };
+    let src_info = check_source()?;
     cache.validate_block_size(src_info.block_size, src_info.global_cache_policy)?;
     let st =
         fstat_fd(src_fd.as_raw_fd()).map_err(|e| Error::from_io(&format!("fstat {src}"), e))?;
@@ -459,6 +469,11 @@ pub fn clone_with_cache(
             cleanup(dfd.as_raw_fd());
             return Err(Error::from_io(&format!("copy {src} to {dst}"), e));
         }
+    }
+
+    #[cfg(test)]
+    if let Some(after_copy) = AFTER_CLONE_COPY.take() {
+        after_copy();
     }
 
     let mut info = src_info;
@@ -527,6 +542,12 @@ pub fn clone_with_cache(
     if let Err(e) = fdatasync_fd(dst_fd.as_raw_fd()) {
         cleanup(dfd.as_raw_fd());
         return Err(Error::from_io(&format!("fdatasync {dst}"), e));
+    }
+    // A delayed writeback error can arrive after the parent's header was
+    // copied. Recheck the same inode before releasing the destination lock.
+    if let Err(e) = check_source() {
+        cleanup(dfd.as_raw_fd());
+        return Err(e);
     }
     drop(dst_fd);
     fsync_dir(dir).map_err(|e| {

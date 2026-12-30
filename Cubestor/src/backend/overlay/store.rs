@@ -4021,6 +4021,7 @@ impl CubestorState {
         writable: bool,
         policy: LocalCachePolicy,
     ) -> Result<Arc<LocalDataIo>> {
+        let write_error = Arc::new(WriteError::new(info));
         let writebehind = if writable && policy == LocalCachePolicy::WriteBehind {
             lock_unpoison(&self.writebehind_pool)
                 .register(
@@ -4028,13 +4029,12 @@ impl CubestorState {
                     info.name_str(),
                     fd,
                     info.local_cache_writebehind_threshold,
+                    Arc::clone(&write_error),
                 )
                 .map_err(|e| Error::from_io("start writebehind worker", e))?
         } else {
             writebehind::Tracker::default()
         };
-        let write_error = Arc::new(WriteError::new(info));
-        writebehind.track_errors(&write_error);
         Ok(Arc::new(LocalDataIo {
             block_size: info.block_size,
             policy,
@@ -9455,6 +9455,37 @@ mod tests {
         )
         .is_err());
         assert!(!dir.path().join("bad-clone").exists());
+    }
+
+    #[test]
+    fn local_clone_rechecks_parent_after_copy_and_removes_failed_child() {
+        use crate::backend::local;
+
+        let dir = TempDir::new("local-clone-write-error");
+        let s = flush_test_session(&dir);
+        s.pwrite(&[42; 4096], 0).unwrap();
+        s.flush().unwrap();
+        s.state.check_write("vol").unwrap();
+        // Deliver a delayed writebehind error after the clean header has
+        // already been copied. No new device write races the clone.
+        let parent = Arc::clone(&s);
+        local::AFTER_CLONE_COPY.set(Some(Box::new(move || {
+            let img = read_unpoison(&parent.img.inner);
+            parent.img.data_io.write_error.record(
+                &img.local_fd,
+                "vol",
+                &std::io::Error::from_raw_os_error(libc::ENOSPC),
+            );
+        })));
+        let err = local::clone(dir.path(), "vol", "child", 0, false).unwrap_err();
+        assert!(err.message.contains("WRITE_ERROR"));
+        assert!(!dir.path().join("child").exists());
+        assert_ne!(
+            file_header(&dir.path().join("vol")).local_flags & CUBESTOR_L_F_WRITE_ERROR,
+            0
+        );
+        assert!(local::clone(dir.path(), "vol", "child", 0, false).is_err());
+        assert!(!dir.path().join("child").exists());
     }
 
     #[test]

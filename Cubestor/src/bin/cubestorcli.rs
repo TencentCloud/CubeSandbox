@@ -1152,7 +1152,19 @@ fn load_alloc_or_die(fd: RawFd, info: &CubestorHeader, path: &str) -> Vec<u8> {
     alloc
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_FDATASYNC: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
 fn try_fsync_fd_timed(fd: RawFd, path: &str) -> cubestor::Result<()> {
+    #[cfg(test)]
+    if let Some(errno) = FAIL_FDATASYNC.take() {
+        return Err(io_error(
+            format!("fdatasync {path}"),
+            io::Error::from_raw_os_error(errno),
+        ));
+    }
     let t = debug_start();
     fdatasync_fd(fd).map_err(|e| io_error(format!("fdatasync {path}"), e))?;
     account(OP_FSYNC, t);
@@ -2980,7 +2992,26 @@ fn copy_range_timed(in_fd: RawFd, out_fd: RawFd, start: u64, len: u64) -> cubest
     Ok(())
 }
 
-struct CloneSide {
+// A retry on a newly opened fd may not see a previous writeback error.
+// Only a local source with device writes has authoritative data at risk.
+fn sync_local_source(
+    fd: &OwnedFd,
+    path: &str,
+    info: &CubestorHeader,
+    mark: impl FnOnce(u64) -> io::Result<()>,
+) -> cubestor::Result<()> {
+    try_fsync_fd_timed(fd.as_raw_fd(), path).map_err(|mut err| {
+        if info.last_dev_write_time != 0 {
+            if let Err(marker) = mark(info.local_header_begin) {
+                err.message
+                    .push_str(&format!("; cannot persist WRITE_ERROR: {marker}"));
+            }
+        }
+        err
+    })
+}
+
+struct CloneSide<'a> {
     dir: String,
     src_path: String,
     dst_path: String,
@@ -2991,7 +3022,7 @@ struct CloneSide {
     uuid: [u8; CUBESTOR_ID_HASH_LEN],
     base_uuid: [u8; CUBESTOR_ID_HASH_LEN],
     priority: u32,
-    is_local: bool,
+    local_source: Option<&'a CubestorHeader>,
     follow: bool,
     /// The local source was already `SYNCED` and its shared file is `FULL`.
     /// Only the cloned local image uses this. An unsynced source stays
@@ -3001,7 +3032,7 @@ struct CloneSide {
     dst_fd: Option<OwnedFd>,
 }
 
-impl CloneSide {
+impl<'a> CloneSide<'a> {
     fn cleanup(&self) {
         let _ = fs::remove_file(&self.dst_path);
         let _ = fsync_dir(Path::new(&self.dir));
@@ -3019,13 +3050,13 @@ impl CloneSide {
         uuid: [u8; CUBESTOR_ID_HASH_LEN],
         base_uuid: [u8; CUBESTOR_ID_HASH_LEN],
         priority: u32,
-        is_local: bool,
+        local_source: Option<&'a CubestorHeader>,
         follow: bool,
         delta: bool,
         extra_local_flags: u64,
-        cleanup_other: Option<&mut CloneSide>,
+        cleanup_other: Option<&mut CloneSide<'_>>,
     ) -> Self {
-        let fail_with = |cleanup: Option<&mut CloneSide>, msg: Error| -> ! {
+        let fail_with = |cleanup: Option<&mut CloneSide<'_>>, msg: Error| -> ! {
             if let Some(c) = cleanup {
                 c.cleanup();
             }
@@ -3055,7 +3086,7 @@ impl CloneSide {
         // sync, and reclaim. Taking LOCK_EX on a newly O_CREAT|O_EXCL shared
         // file adds a remote distributed flock round trip on FUSE backends
         // without protecting against any reader or reclaim worker.
-        if is_local {
+        if local_source.is_some() {
             if let Err(e) = lock_file_ex(dst_fd.as_raw_fd()) {
                 drop(dst_fd);
                 let _ = fs::remove_file(&dst_path);
@@ -3075,7 +3106,7 @@ impl CloneSide {
             uuid,
             base_uuid,
             priority,
-            is_local,
+            local_source,
             follow,
             delta,
             extra_local_flags,
@@ -3089,8 +3120,16 @@ impl CloneSide {
     /// set only when that parent was already a synced baseline.
     fn copy_in_place(&self, template: Option<CacheTemplate>) -> cubestor::Result<()> {
         let src_fd = self.src_fd.as_raw_fd();
-        let copy_size = if self.is_local {
-            fdatasync_fd(src_fd).map_err(|e| context(e, format!("fdatasync {}", self.src_path)))?;
+        let copy_size = if let Some(parent) = self.local_source {
+            sync_local_source(&self.src_fd, &self.src_path, parent, |begin| {
+                // Cloning only requires read access. On failure, reopen the
+                // pinned inode for marking, never a replacement at src_path.
+                let file = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(format!("/proc/self/fd/{src_fd}"))?;
+                persist_write_error(&file.into(), begin)
+            })?;
             let st =
                 fstat_fd(src_fd).map_err(|e| context(e, format!("fstat {}", self.src_path)))?;
             st.st_size.max(0) as u64
@@ -3115,7 +3154,7 @@ impl CloneSide {
         if copy_size > 0 {
             copy_range_timed(src_fd, dst_fd.as_raw_fd(), 0, copy_size)?;
         }
-        if !self.is_local {
+        if self.local_source.is_none() {
             if let Some(template) = template {
                 pwrite_full(
                     dst_fd.as_raw_fd(),
@@ -3290,7 +3329,7 @@ fn clone_through_store(
         uuid,
         parent.uuid,
         priority,
-        true,
+        Some(&parent),
         follow,
         delta,
         extra_local_flags,
@@ -3453,7 +3492,7 @@ fn cmd_clone(args: &[String]) {
             uuid,
             base_uuid,
             priority,
-            false,
+            None,
             follow,
             false,
             0,
@@ -3507,7 +3546,7 @@ fn cmd_clone(args: &[String]) {
         uuid,
         base_uuid,
         priority,
-        true,
+        Some(&parent),
         follow,
         delta,
         extra_local_flags,
@@ -3524,7 +3563,7 @@ fn cmd_clone(args: &[String]) {
         uuid,
         base_uuid,
         priority,
-        false,
+        None,
         follow,
         false,
         0,
@@ -4843,17 +4882,10 @@ fn sync_images(
     }
 
     // Persist local data and metadata before any byte is published to shared.
-    if let Err(mut err) = try_fsync_fd_timed(local_fd.as_raw_fd(), local_path) {
-        // A retry must not publish a previously failed device write. Do not
-        // mark a cache-only image or a failure to copy data to shared.
-        if local_info.last_dev_write_time != 0 {
-            if let Err(marker) = persist_write_error(local_fd, local_info.local_header_begin) {
-                err.message
-                    .push_str(&format!("; cannot persist WRITE_ERROR: {marker}"));
-            }
-        }
-        die_error(err);
-    }
+    sync_local_source(local_fd, local_path, &local_info, |begin| {
+        persist_write_error(local_fd, begin)
+    })
+    .unwrap_or_else(|err| die_error(err));
 
     let local_map = load_map_or_die(local_fd.as_raw_fd(), &local_info, local_path);
     let mut shared_map = load_map_sink(shared_io, &shared_info, shared_path);
@@ -14840,6 +14872,73 @@ end
         assert!(interval.contains("iops"), "{interval}");
         assert!(interval.contains("throttle"), "{interval}");
         assert!(interval.contains("5.0"), "{interval}");
+    }
+
+    #[test]
+    fn clone_source_sync_failure_marks_only_the_original_device_written_inode() {
+        let dir = env::temp_dir().join(format!("cubestor-clone-sync-{}", process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("parent");
+        let original = dir.join("original");
+        for written in [false, true] {
+            cubestor::backend::local::create(&dir, "parent", 1 << 20, 0, 4096).unwrap();
+            let src = fs::File::open(&path).unwrap();
+            let mut info = read_header(src.as_raw_fd()).unwrap();
+            if written {
+                info.last_dev_write_time = 123;
+                let mut raw = [0; CUBESTOR_HEADER_SIZE];
+                info.store_local(&mut raw);
+                let fd = fs::OpenOptions::new().write(true).open(&path).unwrap();
+                pwrite_full(fd.as_raw_fd(), &raw, info.local_header_begin).unwrap();
+            }
+            let mut side = CloneSide::prepare(
+                dir.to_str().unwrap(),
+                "parent",
+                "child",
+                src.into(),
+                0,
+                "child",
+                "parent",
+                new_volume_uuid().unwrap(),
+                info.uuid,
+                0,
+                Some(&info),
+                false,
+                false,
+                0,
+                None,
+            );
+            let reopen =
+                |path: &Path| read_header(fs::File::open(path).unwrap().as_raw_fd()).unwrap();
+            if written {
+                // A destination failure alone must not poison the parent.
+                let full = fs::OpenOptions::new()
+                    .write(true)
+                    .open("/dev/full")
+                    .unwrap();
+                let dst = side.dst_fd.replace(full.into());
+                assert!(side.copy_in_place(None).is_err());
+                assert!(check_publishable(&reopen(&path), "parent").is_ok());
+                side.dst_fd = dst;
+            }
+            // A replacement at the old path must never receive the marker.
+            fs::rename(&path, &original).unwrap();
+            cubestor::backend::local::create(&dir, "parent", 1 << 20, 0, 4096).unwrap();
+            FAIL_FDATASYNC.set(Some(libc::ENOSPC));
+            let err = side.copy_in_place(None).unwrap_err();
+            assert_eq!(err.errno, libc::ENOSPC);
+            assert!(!err.message.contains("cannot persist"), "{err}");
+            assert!(check_publishable(&reopen(&path), "parent").is_ok());
+            assert_eq!(
+                check_publishable(&reopen(&original), "original").is_err(),
+                written
+            );
+            side.cleanup();
+            fs::remove_file(&original).unwrap();
+
+            fs::remove_file(&path).unwrap();
+        }
+        fs::remove_dir(&dir).unwrap();
     }
 
     #[test]

@@ -153,6 +153,7 @@ impl Pool {
         name: &str,
         fd: &Arc<OwnedFd>,
         threshold: u32,
+        write_error: Arc<WriteError>,
     ) -> io::Result<Tracker> {
         let index = id as usize % self.slots.len();
         let slot = &mut self.slots[index];
@@ -168,7 +169,7 @@ impl Pool {
             .as_ref()
             .unwrap()
             .queue
-            .register(id, name, fd, threshold))
+            .register(id, name, fd, threshold, write_error))
     }
 }
 
@@ -269,7 +270,7 @@ impl Region {
 struct Volume {
     name: Arc<str>,
     fd: Arc<OwnedFd>,
-    write_error: Option<Arc<WriteError>>,
+    write_error: Arc<WriteError>,
     threshold: u64,
     regions: HashMap<u64, Region>,
     generation: u64,
@@ -367,6 +368,7 @@ impl Queue {
         name: &str,
         fd: &Arc<OwnedFd>,
         threshold: u32,
+        write_error: Arc<WriteError>,
     ) -> Tracker {
         let mut threshold = u64::from(threshold);
         if threshold != 0 && WriteBehindConfig::validate_threshold(threshold).is_err() {
@@ -384,7 +386,7 @@ impl Queue {
             Volume {
                 name: Arc::from(name),
                 fd: Arc::clone(fd),
-                write_error: None,
+                write_error,
                 threshold,
                 regions: HashMap::new(),
                 generation: 0,
@@ -408,44 +410,44 @@ impl Queue {
         mut submit: impl FnMut(RawFd, u64, u64) -> io::Result<()>,
         mut wait_before: impl FnMut(RawFd, u64, u64) -> io::Result<()>,
     ) {
-        // Double-buffered pacing: keep at most one previous batch in flight per
-        // shard during back-to-back submissions so rapid SYNC_FILE_RANGE_WRITE
-        // calls cannot flood the kernel block queue. Released before idling so
-        // an idle worker never pins a closed volume's file descriptor.
         struct InflightBatch {
             fd: Arc<OwnedFd>,
             name: Arc<str>,
-            error: Option<Arc<WriteError>>,
+            error: Arc<WriteError>,
             runs: Vec<(u64, u64)>,
         }
-        let mut prev_inflight: Option<InflightBatch> = None;
+        let mut finish = |batch: InflightBatch| {
+            for (off, len) in batch.runs {
+                if let Err(err) = wait_before(batch.fd.as_raw_fd(), off, len) {
+                    record_writeback_error(&batch.error, &batch.name, &batch.fd, &err);
+                }
+            }
+        };
+        // Return the hint budget on submission. Wait outside the queue lock
+        // before the next submission, sleeping, or exiting the worker.
+        let mut inflight = None;
         let mut state = lock_unpoison(&self.state);
         while !state.stop {
-            let Some(&(due, id, base)) = state.deadlines.first() else {
-                if let Some(prev) = prev_inflight.take() {
+            let now = Instant::now();
+            let next = state.deadlines.first().copied();
+            let Some((_, id, base)) = next
+                .filter(|&(due, _, _)| due <= now || state.queued >= state.config.queue_limit())
+            else {
+                if let Some(batch) = inflight.take() {
                     drop(state);
-                    drop(prev);
+                    finish(batch);
                     state = lock_unpoison(&self.state);
-                    continue;
+                } else if let Some((due, _, _)) = next {
+                    state = self
+                        .ready
+                        .wait_timeout(state, due - now)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                } else {
+                    state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
                 }
-                state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
                 continue;
             };
-            let now = Instant::now();
-            if state.queued < state.config.queue_limit() && due > now {
-                if let Some(prev) = prev_inflight.take() {
-                    drop(state);
-                    drop(prev);
-                    state = lock_unpoison(&self.state);
-                    continue;
-                }
-                state = self
-                    .ready
-                    .wait_timeout(state, due - now)
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
-                continue;
-            }
             state.deadlines.pop_first();
             let volume = state.volumes.get_mut(&id).unwrap();
             let region = volume.regions.remove(&base).unwrap();
@@ -454,30 +456,25 @@ impl Queue {
             // Concurrent writes to this region create a new independent batch.
             let fd = Arc::clone(&volume.fd);
             let name = Arc::clone(&volume.name);
-            let error = volume.write_error.clone();
+            let error = Arc::clone(&volume.write_error);
             drop(state);
 
-            if let Some(prev) = prev_inflight.take() {
-                for (off, len) in prev.runs {
-                    if let Err(err) = wait_before(prev.fd.as_raw_fd(), off, len) {
-                        record_writeback_error(&prev.error, &prev.name, &prev.fd, &err);
-                    }
-                }
+            if let Some(batch) = inflight.take() {
+                finish(batch);
             }
-
-            // Linux rounds the byte range to host pages. PAGE is our
-            // accounting unit, not necessarily the host page size.
-            let runs = region.runs(base);
+            let mut runs = region.runs(base);
             let mut result = Ok(());
-            for &(off, len) in &runs {
+            for (i, &(off, len)) in runs.iter().enumerate() {
                 if let Err(err) = submit(fd.as_raw_fd(), off, len) {
                     record_writeback_error(&error, &name, &fd, &err);
                     result = Err(err);
+                    // Earlier runs still need their completion checked.
+                    runs.truncate(i);
                     break;
                 }
             }
-            if result.is_ok() && !runs.is_empty() {
-                prev_inflight = Some(InflightBatch {
+            if !runs.is_empty() {
+                inflight = Some(InflightBatch {
                     fd,
                     name,
                     error,
@@ -516,7 +513,9 @@ impl Queue {
             }
         }
         drop(state);
-        drop(prev_inflight);
+        if let Some(batch) = inflight {
+            finish(batch);
+        }
     }
 }
 
@@ -554,20 +553,13 @@ impl Drop for Worker {
     }
 }
 
-fn record_writeback_error(
-    state: &Option<Arc<WriteError>>,
-    name: &str,
-    fd: &OwnedFd,
-    err: &io::Error,
-) {
+fn record_writeback_error(state: &WriteError, name: &str, fd: &OwnedFd, err: &io::Error) {
     // Unsupported or rejected writeback hints are not failed device writes.
     if matches!(
         err.raw_os_error(),
         Some(libc::EIO | libc::ENOSPC | libc::EDQUOT)
     ) {
-        if let Some(state) = state {
-            state.record(fd, name, err);
-        }
+        state.record(fd, name, err);
     }
 }
 
@@ -589,13 +581,6 @@ impl Drop for Registration {
 pub(super) struct Tracker(Option<Registration>);
 
 impl Tracker {
-    pub(super) fn track_errors(&self, error: &Arc<WriteError>) {
-        if let Some(reg) = &self.0 {
-            let mut state = lock_unpoison(&reg.queue.state);
-            state.volumes.get_mut(&reg.id).unwrap().write_error = Some(Arc::clone(error));
-        }
-    }
-
     #[cfg(test)]
     pub(super) fn threshold(&self) -> Option<u64> {
         self.0
@@ -650,10 +635,15 @@ mod tests {
         Arc::new(std::fs::File::open("/dev/null").unwrap().into())
     }
 
+    fn write_error() -> Arc<WriteError> {
+        let info = super::super::format::CubestorInfo::new_empty(1 << 20, "vol", "").unwrap();
+        Arc::new(WriteError::new(&info))
+    }
+
     #[test]
     fn distinct_units_trigger_early_without_extending_the_first_deadline() {
         let queue = Arc::new(Queue::default());
-        let _tracker = queue.register(1, "test", &file(), 0);
+        let _tracker = queue.register(1, "test", &file(), 0, write_error());
         let mut state = lock_unpoison(&queue.state);
         let start = Instant::now();
         let later = start + Duration::from_millis(20);
@@ -675,7 +665,7 @@ mod tests {
     #[test]
     fn split_at_regions_and_never_bridge_chunk_metadata() {
         let queue = Arc::new(Queue::default());
-        let tracker = queue.register(1, "test", &file(), 0);
+        let tracker = queue.register(1, "test", &file(), 0, write_error());
         let base = 128 * 1024;
         tracker.record(base, base + REGION - PAGE, 2 * PAGE);
         let generation = tracker.snapshot_gen();
@@ -699,8 +689,8 @@ mod tests {
     #[test]
     fn queue_budget_is_bounded_and_reclaimed_by_flush_or_last_close() {
         let queue = Arc::new(Queue::default());
-        let a = queue.register(1, "a", &file(), 0);
-        let b = queue.register(2, "b", &file(), 0);
+        let a = queue.register(1, "a", &file(), 0, write_error());
+        let b = queue.register(2, "b", &file(), 0, write_error());
         let limit = WriteBehindConfig::default().queue_limit();
         a.record(0, 0, limit - PAGE);
         b.record(0, PAGE - 512, 2 * REGION);
@@ -729,7 +719,7 @@ mod tests {
         let queue = Arc::new(Queue::new(config));
         let fd = file();
         let weak = Arc::downgrade(&fd);
-        let tracker = queue.register(1, "test", &fd, 0);
+        let tracker = queue.register(1, "test", &fd, 0, write_error());
         drop(fd);
         let (tx, rx) = mpsc::channel();
         let (resume, blocked) = mpsc::channel();
@@ -768,12 +758,12 @@ mod tests {
         pool.configure(config).unwrap();
         let active = |pool: &Pool| pool.slots.iter().flatten().count();
         assert_eq!(active(&pool), 0);
-        let a = pool.register(1, "a", &file(), 0).unwrap();
+        let a = pool.register(1, "a", &file(), 0, write_error()).unwrap();
         assert_eq!(active(&pool), 1);
         pool.configure(config).unwrap();
         assert!(pool.configure(WriteBehindConfig::default()).is_err());
-        let b = pool.register(2, "b", &file(), 0).unwrap();
-        let c = pool.register(3, "c", &file(), 0).unwrap();
+        let b = pool.register(2, "b", &file(), 0, write_error()).unwrap();
+        let c = pool.register(3, "c", &file(), 0, write_error()).unwrap();
         assert_eq!(active(&pool), 2);
         let a_queue = &a.0.as_ref().unwrap().queue;
         assert!(Arc::ptr_eq(a_queue, &c.0.as_ref().unwrap().queue));
@@ -792,7 +782,7 @@ mod tests {
         drop((a, b, c));
         assert!(lock_unpoison(&queue.state).volumes.is_empty());
         assert_eq!(active(&pool), 2);
-        let reopened = pool.register(5, "a", &file(), 0).unwrap();
+        let reopened = pool.register(5, "a", &file(), 0, write_error()).unwrap();
         assert!(Arc::ptr_eq(&queue, &reopened.0.as_ref().unwrap().queue));
         drop(reopened);
         drop(pool);
@@ -803,10 +793,10 @@ mod tests {
     fn shared_shard_keeps_separate_volume_thresholds() {
         let config = WriteBehindConfig::new(64, 2 << 20).unwrap();
         let queue = Arc::new(Queue::new(config));
-        let inherited = queue.register(1, "default", &file(), 0);
-        let small = queue.register(2, "small", &file(), 8192);
-        let large = queue.register(3, "large", &file(), 8 << 20);
-        let invalid = queue.register(4, "invalid", &file(), 4097);
+        let inherited = queue.register(1, "default", &file(), 0, write_error());
+        let small = queue.register(2, "small", &file(), 8192, write_error());
+        let large = queue.register(3, "large", &file(), 8 << 20, write_error());
+        let invalid = queue.register(4, "invalid", &file(), 4097, write_error());
         assert_eq!(inherited.threshold(), Some(2 << 20));
         assert_eq!(invalid.threshold(), inherited.threshold());
         {
@@ -833,7 +823,7 @@ mod tests {
     #[test]
     fn invalid_range_does_not_disable_later_hints() {
         let queue = Arc::new(Queue::default());
-        let tracker = queue.register(1, "test", &file(), PAGE as u32);
+        let tracker = queue.register(1, "test", &file(), PAGE as u32, write_error());
         tracker.record(0, 512, 512);
         tracker.record(0, REGION, PAGE);
         // Stop after one attempt so a regression cannot hang the test.
@@ -851,8 +841,8 @@ mod tests {
     #[test]
     fn unsupported_hints_disable_only_the_affected_volume() {
         let queue = Arc::new(Queue::new(WriteBehindConfig::new(64, 2 << 20).unwrap()));
-        let a = queue.register(1, "a", &file(), 8 << 20);
-        let b = queue.register(2, "b", &file(), 0);
+        let a = queue.register(1, "a", &file(), 8 << 20, write_error());
+        let b = queue.register(2, "b", &file(), 0, write_error());
         a.record(0, 0, PAGE);
         a.record(0, REGION, PAGE);
         a.expedite();
@@ -877,7 +867,7 @@ mod tests {
         assert_eq!(config.queue_limit(), 20 << 20);
 
         let queue = Arc::new(Queue::new(config));
-        let _tracker = queue.register(1, "custom", &file(), 0);
+        let _tracker = queue.register(1, "custom", &file(), 0, write_error());
         let mut state = lock_unpoison(&queue.state);
         let now = Instant::now();
         assert!(state.record(1, 0, 0, PAGE, now));
@@ -910,7 +900,7 @@ mod tests {
     fn custom_max_age_timer_submits_at_configured_interval() {
         let config = WriteBehindConfig::with_limits(1, 4 << 20, 20, 16 << 20).unwrap();
         let queue = Arc::new(Queue::new(config));
-        let tracker = queue.register(1, "fast-age", &file(), 0);
+        let tracker = queue.register(1, "fast-age", &file(), 0, write_error());
         let (tx, rx) = mpsc::channel();
         let run = Arc::clone(&queue);
         let handle = thread::spawn(move || {
@@ -973,10 +963,8 @@ mod tests {
         let mut volumes = Vec::new();
         for id in 1..=2 {
             let name = format!("vol{id}");
-            let tracker = queue.register(id, &name, &file(), 0);
-            let info = super::super::format::CubestorInfo::new_empty(1 << 20, &name, "").unwrap();
-            let error = Arc::new(WriteError::new(&info));
-            tracker.track_errors(&error);
+            let error = write_error();
+            let tracker = queue.register(id, &name, &file(), 0, Arc::clone(&error));
             error.begin_device_write();
             tracker.record(0, 0, PAGE);
             volumes.push((tracker, error));
@@ -1000,12 +988,94 @@ mod tests {
     }
 
     #[test]
+    fn delayed_error_is_persisted_without_waiting_for_the_next_deadline() {
+        use crate::backend::local;
+        use crate::backend::overlay::CUBESTOR_L_F_WRITE_ERROR;
+        use crate::io_util::read_header;
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("cubestor-wb-last-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        local::create(&dir, "vol", 1 << 20, 0, 4096).unwrap();
+        let path = dir.join("vol");
+        let fd: Arc<OwnedFd> = Arc::new(
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .into(),
+        );
+        let error = Arc::new(WriteError::new(&read_header(fd.as_raw_fd()).unwrap()));
+        error.begin_device_write();
+        let (tx, rx) = mpsc::channel();
+        let config = WriteBehindConfig::with_limits(1, 2 * PAGE, 60_000, 2 * REGION).unwrap();
+        let worker = Worker::start(
+            0,
+            config,
+            |_, _, _| Ok(()),
+            move |_, off, len| {
+                tx.send((off, len)).unwrap();
+                Err(io::Error::from_raw_os_error(libc::EDQUOT))
+            },
+        )
+        .unwrap();
+        let tracker = worker.queue.register(1, "vol", &fd, 0, error);
+        tracker.record(0, REGION, PAGE); // Not due for another minute.
+        tracker.record(0, 0, 2 * PAGE);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            (0, 2 * PAGE)
+        );
+        drop(worker);
+        drop((tracker, fd));
+        let info = read_header(fs::File::open(&path).unwrap().as_raw_fd()).unwrap();
+        assert_ne!(info.local_flags & CUBESTOR_L_F_WRITE_ERROR, 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn last_batch_checks_delayed_failure_even_when_stopping_or_partially_submitted() {
+        for partial in [false, true] {
+            let queue = Arc::new(Queue::default());
+            let error = write_error();
+            error.begin_device_write();
+            let tracker = queue.register(1, "vol", &file(), 0, Arc::clone(&error));
+            tracker.record(0, 0, PAGE);
+            if partial {
+                tracker.record(0, 20 * PAGE, PAGE);
+            }
+            tracker.expedite();
+            let mut waited = Vec::new();
+            queue.run_with_wait(
+                |_, off, _| {
+                    lock_unpoison(&queue.state).stop = true;
+                    if off == 0 {
+                        Ok(())
+                    } else {
+                        Err(io::Error::from_raw_os_error(libc::EINVAL))
+                    }
+                },
+                |_, off, len| {
+                    assert_eq!(queue.state.try_lock().unwrap().queued, 0);
+                    waited.push((off, len));
+                    Err(io::Error::from_raw_os_error(libc::EIO))
+                },
+            );
+            assert_eq!(waited, [(0, PAGE)]);
+            assert!(error.active());
+        }
+    }
+
+    #[test]
     fn pipelined_wait_before_bounds_inflight_batches_and_releases_fd_when_idle() {
         let config = WriteBehindConfig::with_limits(1, 4 * PAGE, 1000, 16 << 20).unwrap();
         let queue = Arc::new(Queue::new(config));
         let fd = file();
         let weak = Arc::downgrade(&fd);
-        let tracker = queue.register(1, "pipe", &fd, 0);
+        let error = write_error();
+        error.begin_device_write();
+        let tracker = queue.register(1, "pipe", &fd, 0, Arc::clone(&error));
         drop(fd);
 
         let events = Arc::new(Mutex::new(Vec::<(&'static str, u64, u64)>::new()));
@@ -1027,6 +1097,9 @@ mod tests {
                 },
                 move |_, off, len| {
                     lock_unpoison(&ev_wait).push(("wait", off, len));
+                    if off == 2 * REGION + 20 * PAGE {
+                        return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+                    }
                     Ok(())
                 },
             );
@@ -1042,8 +1115,8 @@ mod tests {
         }
         done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
-        // Dropping the volume while the worker goes idle must release prev_inflight's
-        // fd without waiting for shutdown.
+        // The idle worker must check the last batch and release the fd
+        // without another submission or shutdown.
         drop(tracker);
         for _ in 0..100 {
             if weak.upgrade().is_none() {
@@ -1053,8 +1126,9 @@ mod tests {
         }
         assert!(
             weak.upgrade().is_none(),
-            "idle worker must not retain prev_inflight fd after volume close"
+            "idle worker must not retain fd after volume close"
         );
+        assert!(error.active());
 
         lock_unpoison(&queue.state).stop = true;
         queue.ready.notify_one();
@@ -1074,6 +1148,8 @@ mod tests {
                 ("wait", REGION + 20 * PAGE, 2 * PAGE),
                 ("write", 2 * REGION, 2 * PAGE),
                 ("write", 2 * REGION + 20 * PAGE, 2 * PAGE),
+                ("wait", 2 * REGION, 2 * PAGE),
+                ("wait", 2 * REGION + 20 * PAGE, 2 * PAGE),
             ]
         );
     }
