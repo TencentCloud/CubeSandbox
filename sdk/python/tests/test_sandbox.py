@@ -1765,6 +1765,23 @@ class TestParseStream:
         _parse_line(ex, "not json at all")
         assert ex.results == []
 
+    @pytest.mark.parametrize("line", ["null", "42", '"hello"', "[1, 2]", "true"])
+    def test_ignores_non_object_json(self, line):
+        ex = Execution()
+        _parse_line(ex, line)
+        _parse_line(ex, '{"type":"stdout","text":"after\\n"}')
+        assert ex.results == []
+        assert ex.error is None
+        assert ex.logs.stdout == ["after\n"]
+
+    def test_run_code_keeps_output_after_non_object_line(self):
+        body = b'null\n{"type":"stdout","text":"after\\n"}\n'
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, content=body))
+        sb = make_sandbox()
+        sb._client = httpx.Client(transport=transport)
+        execution = sb.run_code("print('after')")
+        assert execution.logs.stdout == ["after\n"]
+
     def test_ignores_empty_line(self):
         ex = Execution()
         _parse_line(ex, "")
