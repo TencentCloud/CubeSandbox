@@ -271,6 +271,9 @@ controlPlane:
     # CubeMaster -> Cubelet AppSnapshot RPC timeout. Increase for large
     # templates or slow networks/disks.
     appSnapshotTimeoutSeconds: 300
+    # Default restart policy for new sandboxes when not explicitly specified.
+    # Allowed: OnFailure, Never, Always.
+    defaultRestartPolicy: OnFailure
     # Empty picks automatically: inherits controlPlane.deploymentStrategy
     # (RollingUpdate) when not mounting a ReadWriteOnce PVC, and falls back to
     # Recreate when mounting an RWO PVC so a surge Pod never hangs on
@@ -1250,7 +1253,9 @@ cubeEgress:
       enabled: true
       path: /admin/v1/health
       port: 9091
-      initialDelaySeconds: 30
+      # CubeEgress waits up to 10s for the ingress_sessions pin. A missing
+      # pin does not block nginx; keep a short first-check delay for boot.
+      initialDelaySeconds: 90
       periodSeconds: 20
       failureThreshold: 6
   # Sidecar resource defaults. Guarantees each cube-egress instance gets a
@@ -1642,6 +1647,18 @@ hostPaths:
   # remain on a filesystem that is not torn down with the Pod overlay.
   runVc: /data/cubelet/run/vc
 
+# Register externally deployed volume drivers on CubeMaster and Cubelet.
+# Packaged drivers are registered first (s3 remains the default driver).
+# Each role selects its transport by setting either socketPath (rpc) or
+# binaryPath (binary); master and node may use different transports.
+volumePlugins:
+  extra: []
+  # - name: myfs
+  #   master:
+  #     socketPath: myfs-controller.myfs.svc:9200
+  #   node:
+  #     binaryPath: /data/cube-shared/plugins/myfs-node
+
 # COS volume plugin credentials (volume-cos.conf). Plugin binaries ship in
 # cube-master / cubelet images; this Secret mounts the conf next to them.
 # Leave enabled=false to install a cluster without COS volume support.
@@ -1733,6 +1750,11 @@ helmTest:
     repository: busybox
     tag: "1.36"
     pullPolicy: IfNotPresent
+
+# Host directory mounts (disabled by default on fresh installs).
+# Set enabled: true/false explicitly (required for offline/GitOps renders),
+# or leave unset on `helm upgrade` to keep the cluster's current setting.
+hostMount: {}
 
 # Observability suite (opt-in: disabled by default).
 # Enable via --set observability.enabled=true (metrics on by default; logs opt-in).

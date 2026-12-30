@@ -18,7 +18,7 @@
 
 控制通道（`control-socket` 或 `--control`，所有前端默认开启，root 位于 `/run/cubestor/control/<ip>-<port>.ctl`，非 root 回退 `$XDG_RUNTIME_DIR`/`$TMPDIR`）是一条独立的本机 Unix 套接字或回环 `地址:端口` 监听，不属于 NBD、NVMe 或 ublk 数据面协议。读写走数据监听，统计与在线控制命令走这条通道，避免把管理查询和块请求混在同一个协议里。
 
-`cubestorcli stats` 连上之后，按前端、后端和 NBD 输出对齐的表。一次运行打累计值。`--interval` 先打累计，再按间隔打速率。`--export` 只留一个卷。`--source` 取 `all`（默认）/ `frontend` / `backend` / `nbd`。
+`cubestorcli stats` 连上之后，按前端、后端和 NBD 输出对齐的表。一次运行打累计值。`--interval` 先打累计，再按间隔打速率。`--export` 只留一个卷。`--source` 取 `all`（默认）/ `frontend` / `backend` / `nbd`。所有活跃卷会一直保留；已断开的卷最多保留最近活跃的 1,024 个，超出后最久未活跃的空闲卷会被淘汰（此后 `--export` 查询返回 `no such export`，再次打开时从 0 重新累计）。
 
 加上 `--perf` 可查看**按工作线程 × IO 阶段**的延迟拆解表（每列紧凑展示 `p50/p90/p99`，单位 `us`，输出顶部附各阶段图例，最末行为跨线程精确聚合的 `ALL` 行）。每个工作线程在本地用无锁单写者对数-线性直方图统计自身请求，默认关闭（`[common] perf = false`），可通过启动参数 `--perf` 或控制通道在线启停（`cubestorcli stats --perf-on` / `--perf-off` / `--perf-reset`），并支持 `--op all|read|write|flush|other`、`--interval` 区间分位数和 `--all-stages`。
 

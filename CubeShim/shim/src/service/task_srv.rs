@@ -606,10 +606,28 @@ impl Task for TaskService {
         // still call Delete to reap the task. Treat delete-while-paused as
         // success and exit the shim (same as shutdown).
         if sb.paused().await {
-            infof!(
-                self.log,
-                "delete after pause-to-snapshot; treating as success and exiting shim"
-            );
+            if sb.pause_keep_vm_active().await {
+                match sb.destroy_keep_vm_paused_vm().await {
+                    Ok(()) => {
+                        infof!(
+                            self.log,
+                            "delete after keep-vm pause-to-snapshot; destroyed paused VM and exiting shim"
+                        );
+                    }
+                    Err(e) => {
+                        warnf!(
+                            self.log,
+                            "delete after keep-vm pause-to-snapshot: destroy VM failed: {}",
+                            e
+                        );
+                    }
+                }
+            } else {
+                infof!(
+                    self.log,
+                    "delete after pause-to-snapshot; treating as success and exiting shim"
+                );
+            }
             let exit_tm = protobuf::well_known_types::timestamp::Timestamp {
                 seconds: chrono::Utc::now().timestamp(),
                 ..Default::default()

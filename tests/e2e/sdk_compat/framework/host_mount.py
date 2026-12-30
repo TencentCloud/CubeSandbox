@@ -6,8 +6,9 @@
 Host mounts are a Cube-specific extension to the E2B API: they are requested
 through ``metadata["host-mount"]`` as a JSON-encoded list of descriptors, each
 with ``hostPath`` / ``mountPath`` / ``readOnly``. CubeAPI lifts the value onto
-the sandbox annotation of the same name; CubeMaster validates ``hostPath``
-against the allowed-prefix whitelist (default ``/data/shared/``) and Cubelet
+the sandbox annotation of the same name; CubeMaster requires
+``extra_conf.enable_host_mount`` (default false), validates ``hostPath``
+against the allowed-prefix whitelist (default ``/data/shared/``), and Cubelet
 performs the bind-mount before the VM boots.
 """
 
@@ -25,8 +26,22 @@ from framework.cleanup import safe_kill
 
 HOST_MOUNT_KEY = "host-mount"
 
+# Substring returned when host-mount is disabled on CubeMaster.
+HOST_MOUNT_DISABLED_MARKER = "host-mount is disabled"
+HOST_MOUNT_DISABLED_SKIP_REASON = (
+    "CubeMaster host-mount is disabled; set extra_conf.enable_host_mount "
+    "to true (Helm: hostMount.enabled=true) before running host-mount E2E"
+)
+
 # Internal mount point used only for provisioning host subdirectories.
 _PROVISION_MOUNT = "/mnt/.host-mount-provision"
+# Relative hostPath used to probe switch state without booting a VM.
+_ENABLE_PROBE_HOST_PATH = "host-mount-enable-probe"
+_ENABLE_PROBE_MOUNT_PATH = "/mnt/.host-mount-enable-probe"
+HOST_MOUNT_PROBE_REJECTED_MARKER = "hostPath must be an absolute path"
+
+# Cached switch state per (backend, api_url, template_id).
+_host_mount_master_enabled: dict[tuple[str, str, str], bool] = {}
 
 # Allowed prefix on the target environment. Must match CubeMaster's
 # ``allowed_host_mount_prefixes`` (default ``/data/shared/``). Trailing slash is
@@ -44,18 +59,88 @@ def backend_supports_host_mount(backend: str) -> bool:
     return HOST_MOUNT in capabilities_for_backend(backend)
 
 
-def skip_if_host_mount_unavailable(backend: str, config) -> None:
-    """Skip the current test unless a real host-mount create is possible.
+def is_host_mount_disabled_error(exc: BaseException | str) -> bool:
+    """Whether ``exc`` is CubeMaster rejecting host-mount because it is off."""
+    return HOST_MOUNT_DISABLED_MARKER in str(exc).lower()
 
-    Boundary tests drive ``create_adapter`` directly instead of requesting the
-    ``sdk_sandbox`` fixture, so they never pass through the fixture's
-    ``requires_capability`` / template gates. Apply the same two conditions here
-    so those tests skip exactly the cases ``sdk_sandbox`` would.
+
+def classify_host_mount_probe_error(exc: BaseException | str) -> bool | None:
+    """Return False if disabled, True if enabled (probe path rejected), else None."""
+    text = str(exc).lower()
+    if is_host_mount_disabled_error(exc):
+        return False
+    if HOST_MOUNT_PROBE_REJECTED_MARKER.lower() in text:
+        return True
+    return None
+
+
+def cube_master_host_mount_enabled(backend: str, config) -> bool:
+    """Return whether CubeMaster accepts host-mount creates (cached per target).
+
+    Probes with an invalid relative hostPath so neither outcome boots a VM;
+    unrelated errors are raised.
     """
+    cache_key = (
+        backend,
+        str(getattr(config, "cube_api_url", "") or ""),
+        str(getattr(config, "cube_template_id", "") or ""),
+    )
+    cached = _host_mount_master_enabled.get(cache_key)
+    if cached is not None:
+        return cached
+
+    metadata = host_mount_metadata(
+        [mount_option(_ENABLE_PROBE_HOST_PATH, _ENABLE_PROBE_MOUNT_PATH)]
+    )
+    try:
+        adapter = create_adapter(
+            backend,
+            config,
+            metadata={"test_role": "host_mount_enable_probe", **metadata},
+        )
+    except Exception as exc:  # noqa: BLE001 - probe classifies the rejection
+        result = classify_host_mount_probe_error(exc)
+        if result is None:
+            raise RuntimeError(
+                f"host-mount enablement probe failed without a known switch "
+                f"response: {exc}"
+            ) from exc
+        _host_mount_master_enabled[cache_key] = result
+        return result
+
+    # Unexpected success: treat as enabled so tests surface the contract failure.
+    safe_kill(adapter, config)
+    _host_mount_master_enabled[cache_key] = True
+    return True
+
+
+def host_mount_annotation_is_noop(raw: object) -> bool:
+    """Return True if the host-mount annotation is empty/null and binds nothing."""
+    if raw is None:
+        return True
+    text = str(raw).strip()
+    if text == "" or text == "[]" or text.lower() == "null":
+        return True
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return False
+    return parsed is None or parsed == []
+
+
+def skip_if_host_mount_backend_unavailable(backend: str, config) -> None:
+    """Skip unless the backend and config support host-mount metadata (ignores switch state)."""
     if not backend_supports_host_mount(backend):
         pytest.skip(f"backend {backend!r} does not support host-mount")
     if not config.cube_template_id:
         pytest.skip("CUBE_TEMPLATE_ID or --cube-template-id is required for SDK E2E")
+
+
+def skip_if_host_mount_unavailable(backend: str, config) -> None:
+    """Skip unless the backend supports host-mount and CubeMaster has it enabled."""
+    skip_if_host_mount_backend_unavailable(backend, config)
+    if not cube_master_host_mount_enabled(backend, config):
+        pytest.skip(HOST_MOUNT_DISABLED_SKIP_REASON)
 
 
 def expect_create_rejected(

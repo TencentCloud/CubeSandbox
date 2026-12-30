@@ -286,7 +286,7 @@ func TestRecordStalePauseBindingIncrementsMetric(t *testing.T) {
 }
 
 func TestSandboxSpecCarriesInjectedMounts(t *testing.T) {
-	ensureSandboxTestConfig(t)
+	enableHostMountForTest(t)
 	req := &types.CreateCubeSandboxReq{
 		Request: &types.Request{RequestID: "req-mount"},
 		Containers: []*types.Container{{

@@ -15,6 +15,7 @@ COMMON_ARGS=(
   --set cubeOps.auth.adminPassword=testadminpass
   --set s3.accessKeyId=testak
   --set s3.secretAccessKey=testsk
+  --set hostMount.enabled=false
 )
 
 render() {

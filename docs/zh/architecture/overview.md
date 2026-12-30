@@ -107,7 +107,7 @@ CubeProxy 按已发布的路由转发流量。已鉴权的请求没有可拨路�
 - **凭据注入**——追加 `Authorization` 头，使密钥永不进入沙箱。
 - **访问审计**——每次决策都记录到按主机划分的 JSONL 审计日志。
 
-沙箱信任由 CubeEgress 签发的根 CA（已预置于模板中），从而实现透明 TLS 检查。
+沙箱信任由 CubeEgress 签发的根 CA（已预置于模板中），从而实现透明 TLS 检查。CubeEgress 要求计算节点 Linux 内核版本不低于 **5.4.259**。详见[出网安全代理 · 宿主机内核](../guide/security-proxy.md#宿主机内核)。
 
 ### WebUI
 

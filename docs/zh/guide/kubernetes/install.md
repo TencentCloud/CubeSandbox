@@ -28,6 +28,7 @@
 | 工具 | `kubectl`、Helm v3.10+ |
 | 存储 | 集群有可用 StorageClass |
 | 镜像拉取 | 节点能联网拉取镜像 |
+| 计算节点内核 | CubeEgress 要求计算节点 Linux 内核 **≥ 5.4.259**。见[出网安全代理 · 宿主机内核](../security-proxy.md#宿主机内核)。 |
 
 ### 节点角色
 
@@ -149,6 +150,17 @@ redis:
 
 
 ### 更多配置
+
+**宿主机目录挂载**
+
+宿主机目录挂载（`metadata["host-mount"]`）默认关闭。如需开启，在 `runtime-values.yaml` 中添加：
+
+```yaml
+hostMount:
+  enabled: true
+```
+
+创建沙箱前，需先在计算节点的 `hostPaths.dataShared`（默认 `/data/shared`）下准备好要挂载的目录。
 
 **控制面 PVC 配置**
 

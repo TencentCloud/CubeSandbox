@@ -34,7 +34,7 @@ use cubestor::backend::overlay::format::{
     CUBESTOR_L_F_FOLLOW, CUBESTOR_L_INCOMPAT_BLOCK_REMAP, CUBESTOR_METADATA_ALIGNMENT,
     CUBESTOR_OFF_ENDIAN, CUBESTOR_OFF_MAGIC, CUBESTOR_ZERO, EXTENT_HOLE, EXTENT_ZERO,
 };
-use cubestor::backend::overlay::OverlayBackend;
+use cubestor::backend::overlay::{OverlayBackend, OverlayOptions};
 use cubestor::config;
 use cubestor::frontend::nbd::protocol::*;
 use cubestor::frontend::nbd::{NbdConfig, NbdServer};
@@ -1929,6 +1929,103 @@ fn test_local_cache_plugin_rejects_invalid_shared_layout_before_staging() {
 }
 
 #[test]
+fn test_local_cache_plugin_cleans_up_staged_temp_dir_on_cli_errors() {
+    use std::os::unix::io::AsRawFd;
+
+    let env = TestEnv::new("cache-stage-cleanup-grpc");
+    let conf = local_cache_config(&env, "grpc");
+    let conf = conf.to_str().unwrap();
+    let tmpdir = env.root.join("tmpdir");
+    fs::create_dir_all(&tmpdir).unwrap();
+
+    let run_with_tmp = |args: &[&str]| -> (i32, String, String) {
+        let out = Command::new(cli_bin())
+            .env("TMPDIR", &tmpdir)
+            .args(args)
+            .output()
+            .expect("spawn cubestorcli");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let leaked_staged_dirs = || -> Vec<PathBuf> {
+        fs::read_dir(&tmpdir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("cubestor-shared-"))
+            })
+            .collect()
+    };
+
+    cache_cli_ok(conf, &["create", "--name", "base", "--size", "4M"]);
+    let shared_path = env.shared.join("base");
+    let local_path = env.local.join("base");
+    let original_shared = fs::read(&shared_path).unwrap();
+    let info = image_header(&shared_path);
+
+    // 1. Mid-staging failure in `check`: shared image truncated after headers so
+    // `try_decode_info_sink` succeeds but `copy_volume_image` / `try_load_map_sink` fails.
+    fs::File::options()
+        .write(true)
+        .open(&shared_path)
+        .unwrap()
+        .set_len(info.chunk_meta_offset + 4)
+        .unwrap();
+    let (rc, out, err) = run_with_tmp(&["--config", conf, "check", "--name", "base"]);
+    assert_ne!(rc, 0, "truncated shared check must fail: {out} {err}");
+    assert!(
+        leaked_staged_dirs().is_empty(),
+        "mid-staging check leaked dirs: {:?}",
+        leaked_staged_dirs()
+    );
+    fs::write(&shared_path, &original_shared).unwrap();
+
+    // 2. Post-staging failure in `check_overlay_store`: missing `local` makes
+    // `cubestor::check::check` return Err(ENOENT) while `StagedShared` is alive.
+    fs::remove_file(&local_path).unwrap();
+    let (rc, out, err) = run_with_tmp(&["--config", conf, "check", "--name", "base"]);
+    assert_eq!(
+        rc,
+        libc::ENOENT,
+        "missing local check must return ENOENT: {out} {err}"
+    );
+    assert!(
+        leaked_staged_dirs().is_empty(),
+        "post-staging check leaked dirs: {:?}",
+        leaked_staged_dirs()
+    );
+
+    // 3. Post-staging failure in `prepare_store_export` -> `try_materialize_local`:
+    // an empty flock-held local file bypasses `advise_ready_local`, stages shared,
+    // and fails with EBUSY inside `try_materialize_local`.
+    let lock_file = fs::File::create(&local_path).unwrap();
+    // SAFETY: `lock_file` holds an open valid descriptor.
+    assert_eq!(
+        unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    let (rc, out, err) = run_with_tmp(&["--config", conf, "prepare", "--name", "base"]);
+    assert_eq!(
+        rc,
+        libc::EBUSY,
+        "locked local prepare must return EBUSY: {out} {err}"
+    );
+    assert!(err.contains("is in use"), "{err}");
+    assert!(
+        leaked_staged_dirs().is_empty(),
+        "post-staging prepare leaked dirs: {:?}",
+        leaked_staged_dirs()
+    );
+    drop(lock_file);
+}
+
+#[test]
 fn test_local_cache_short_shared_header_is_not_an_absent_header() {
     let env = TestEnv::new("cache-short-grpc");
     let conf = local_cache_config(&env, "grpc");
@@ -2372,11 +2469,13 @@ fn test_priority_type_reclaim_and_prepare() {
     {
         use cubestor::core::IoFlags;
         use cubestor::Backend as _;
-        let backend = cubestor::backend::overlay::OverlayBackend::open_with_cache(
+        let backend = OverlayBackend::open_with_options(
             &env.local,
             &env.shared,
-            false,
-            true,
+            OverlayOptions {
+                cache_shared: true,
+                ..Default::default()
+            },
         )
         .unwrap();
         let ro_cache_session = backend.open("osimage", false).unwrap();
@@ -2613,18 +2712,12 @@ fn test_daemon_reclaim_thread_waits_for_lock_and_stops() {
         low_bytes: None,
         high_bytes: None,
         interval_secs: 1,
+        orphan_grace_secs: 0,
     };
-    let backend = OverlayBackend::open_with_reclaim(
-        &env.local,
-        &env.shared,
-        true,
-        false,
-        cubestor::ratelimit::RwLimit::unlimited(),
-        cubestor::ratelimit::RwLimit::unlimited(),
-        cubestor::ratelimit::RwLimit::unlimited(),
-        settings,
-    )
-    .unwrap();
+    let backend = OverlayBackend::open(&env.local, &env.shared, true)
+        .unwrap()
+        .enable_reclaim(settings)
+        .unwrap();
     thread::sleep(Duration::from_millis(1300));
     assert!(env.local.join("orphan").exists());
     drop(locked);
@@ -7712,6 +7805,82 @@ fn test_legacy_fallback_block_remap() {
 }
 
 #[test]
+fn test_nbd_only_caches_fully_delivered_reads() {
+    use cubestor::core::Backend;
+
+    let env = TestEnv::new("cache-after-reply");
+    let raw = env.root.join("disk.raw");
+    fs::write(&raw, [0x45; 4 * 4096]).unwrap();
+    let (rc, _, err) = run_cli(&[
+        "import",
+        "--file",
+        raw.to_str().unwrap(),
+        "--dir",
+        env.shared.to_str().unwrap(),
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    let conf = local_cache_config(&env, "overlay");
+    cache_cli_ok(conf.to_str().unwrap(), &["prepare", "--name", "vol"]);
+    let backend = OverlayBackend::open_with_options(
+        &env.local,
+        &env.shared,
+        OverlayOptions {
+            cache_shared: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for page in 0..4 {
+        let structured = page >= 2;
+        let short = page % 2 == 0;
+        let state = TransmissionState::new(NegotiatedExport {
+            name: "vol".into(),
+            session: backend.open("vol", false).unwrap(),
+            size: 4 * 4096,
+            eflags: 0,
+            structured_replies: structured,
+            meta_context_base_allocation: false,
+            max_io_size: None,
+        });
+        let req = ParsedRequest {
+            cookie: [0; 8],
+            cmd: NBD_CMD_READ,
+            flags: 0,
+            offset: page * 4096,
+            count: 4096,
+            pre_error: 0,
+        };
+        // Fail after the header and all but the last byte of the payload.
+        let header = if structured { 28 } else { 16 };
+        let mut reply = vec![0; header + 4096 - usize::from(short)];
+        let outcome = finish_request(
+            &state,
+            &mut reply.as_mut_slice(),
+            &req,
+            &mut [0; 4096],
+            &mut Vec::new(),
+            false,
+        );
+        assert!(matches!(outcome, FinishStatus::Done(dead) if dead == short));
+        assert!(reply[header..].iter().all(|&b| b == 0x45));
+    }
+    drop(backend);
+    let path = env.local.join("vol");
+    let bytes = fs::read(&path).unwrap();
+    let info = image_header(&path);
+    for page in 0..4 {
+        let ent = map_entry(&bytes, &info, page);
+        if page % 2 == 0 {
+            assert_eq!(ent, CUBESTOR_ABSENT);
+        } else {
+            assert_ne!(ent & CUBESTOR_FROM_SHARED, 0);
+        }
+    }
+}
+
+#[test]
 fn test_shared_cache_off_and_all() {
     let env = TestEnv::new("cachewrites");
     let local = env.local.to_str().unwrap();
@@ -7763,16 +7932,15 @@ fn test_shared_cache_off_and_all() {
     assert_eq!(rc, 0, "{err}");
 
     let serve = |cache_shared: bool, max_io: Option<u64>| {
-        let backend = match max_io {
-            Some(limit) => OverlayBackend::open_with_cache_limit(
-                &env.local,
-                &env.shared,
-                false,
+        let backend = OverlayBackend::open_with_options(
+            &env.local,
+            &env.shared,
+            OverlayOptions {
                 cache_shared,
-                limit,
-            ),
-            None => OverlayBackend::open_with_cache(&env.local, &env.shared, false, cache_shared),
-        }
+                cache_shared_max_io_bytes: max_io.unwrap_or(0),
+                ..Default::default()
+            },
+        )
         .expect("open overlay");
         NbdServer::start(
             NbdConfig {
@@ -7828,6 +7996,8 @@ fn test_shared_cache_off_and_all() {
         assert!(large[8192..].iter().all(|byte| *byte == 0));
         c.disconnect();
     }
+    // Replies can precede copy-up. Join the workers before inspecting the map.
+    srv.shutdown();
     assert_eq!(map(7), CUBESTOR_ABSENT);
     assert_eq!(map(0) & CUBESTOR_FROM_SHARED, CUBESTOR_FROM_SHARED);
     assert_eq!(image_page(&env.local.join("vol"), 0), vec![0x40u8; 4096]);
@@ -7837,7 +8007,6 @@ fn test_shared_cache_off_and_all() {
     assert_eq!(image_page(&env.local.join("vol"), 3), vec![0x43u8; 4096]);
     assert_eq!(map(4) & CUBESTOR_FROM_SHARED, CUBESTOR_FROM_SHARED);
     assert_eq!(image_page(&env.local.join("vol"), 4), vec![0x44u8; 4096]);
-    srv.shutdown();
 }
 
 #[test]
@@ -8612,8 +8781,16 @@ fn test_local_block_remap_lifecycle_overwrites_cache_zeroes_clone_and_sync() {
     let zero_local_multi: Vec<usize> = present_pages[46..50].to_vec();
 
     {
-        let backend = OverlayBackend::open_with_cache(&env.local, &env.shared, true, true)
-            .expect("open overlay");
+        let backend = OverlayBackend::open_with_options(
+            &env.local,
+            &env.shared,
+            OverlayOptions {
+                follow_enabled: true,
+                cache_shared: true,
+                ..Default::default()
+            },
+        )
+        .expect("open overlay");
         let srv = NbdServer::start(
             NbdConfig {
                 listen: env.listen().parse().unwrap(),
@@ -9214,8 +9391,16 @@ fn test_local_block_remap_randomized_matrix_clone_export_diff_and_reclaim() {
     // multi-page writes, unaligned RMW writes, WRITE_ZEROES (punch & NO_HOLE).
     let mut oracle_v1 = oracle_v0.clone();
     {
-        let backend = OverlayBackend::open_with_cache(&env.local, &env.shared, true, true)
-            .expect("open overlay");
+        let backend = OverlayBackend::open_with_options(
+            &env.local,
+            &env.shared,
+            OverlayOptions {
+                follow_enabled: true,
+                cache_shared: true,
+                ..Default::default()
+            },
+        )
+        .expect("open overlay");
         let srv = NbdServer::start(
             NbdConfig {
                 listen: env.listen().parse().unwrap(),
@@ -10041,8 +10226,16 @@ fn test_local_block_remap_concurrent_clients_follow_chain_and_resize() {
     assert_eq!(rc, 0, "{err}");
 
     {
-        let backend = OverlayBackend::open_with_cache(&env.local, &env.shared, true, true)
-            .expect("open overlay");
+        let backend = OverlayBackend::open_with_options(
+            &env.local,
+            &env.shared,
+            OverlayOptions {
+                follow_enabled: true,
+                cache_shared: true,
+                ..Default::default()
+            },
+        )
+        .expect("open overlay");
         let srv = NbdServer::start(
             NbdConfig {
                 listen: env.listen().parse().unwrap(),
@@ -10316,6 +10509,8 @@ fn test_control_set_local_flags_attach_reclaim_and_cli_validation() {
             local_dir: &env.local,
             shared_dir: &env.shared,
             shared_store: None,
+            expected_mount: None,
+            orphan_grace: Duration::ZERO,
             level: 2,
             dry_run: false,
             low_bytes: u64::MAX - 1,
@@ -10667,6 +10862,8 @@ fn test_concurrent_cross_node_attach_reclaimable_control_burst() {
             local_dir: &env.local,
             shared_dir: &env.shared,
             shared_store: None,
+            expected_mount: None,
+            orphan_grace: Duration::ZERO,
             level: 2,
             dry_run: false,
             low_bytes: u64::MAX - 1,
@@ -10689,4 +10886,849 @@ fn test_concurrent_cross_node_attach_reclaimable_control_burst() {
 
     srv.shutdown();
     ctl.shutdown();
+}
+
+#[test]
+fn test_overlay_resize_local_prepare_failure_preserves_shared() {
+    use std::os::unix::process::CommandExt;
+
+    let env = TestEnv::new("resize-local-prepare-fail");
+    let local = env.local.to_str().unwrap();
+    let shared = env.shared.to_str().unwrap();
+
+    let (rc, _, err) = run_cli(&[
+        "create",
+        "--size",
+        "1M",
+        "--verify",
+        "--dir",
+        shared,
+        "--local-dir",
+        local,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    let local_path = env.local.join("vol");
+    let shared_path = env.shared.join("vol");
+    let orig_local_len = fs::metadata(&local_path).unwrap().len();
+    let orig_shared_len = fs::metadata(&shared_path).unwrap().len();
+    let orig_local_hdr = image_header(&local_path);
+    let orig_shared_hdr = image_header(&shared_path);
+
+    // Constrain RLIMIT_FSIZE to the current local image length (and ignore
+    // SIGXFSZ) so local prepare's ftruncate fails with EFBIG before the shared
+    // layer is touched.
+    let mut cmd = Command::new(cli_bin());
+    cmd.args([
+        "resize",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+        "--size",
+        "3M",
+    ]);
+    unsafe {
+        cmd.pre_exec(move || {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let limit = libc::rlimit {
+                rlim_cur: orig_local_len,
+                rlim_max: orig_local_len,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        !out.status.success(),
+        "resize must fail when local prepare hits RLIMIT_FSIZE"
+    );
+
+    // Shared layer header and file length must be completely untouched.
+    assert_eq!(fs::metadata(&shared_path).unwrap().len(), orig_shared_len);
+    let after_shared_hdr = image_header(&shared_path);
+    assert_eq!(after_shared_hdr.virtual_size, orig_shared_hdr.virtual_size);
+    assert_eq!(after_shared_hdr.chunk_count, orig_shared_hdr.chunk_count);
+
+    // Local layer header and file length must also remain unchanged.
+    assert_eq!(fs::metadata(&local_path).unwrap().len(), orig_local_len);
+    let after_local_hdr = image_header(&local_path);
+    assert_eq!(after_local_hdr.virtual_size, orig_local_hdr.virtual_size);
+    assert_eq!(after_local_hdr.chunk_count, orig_local_hdr.chunk_count);
+
+    // Volume must remain healthy and resizable once the limit is lifted.
+    let (rc, _, err) = run_cli(&[
+        "check",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "check after failed local prepare: {err}");
+
+    let (rc, _, err) = run_cli(&[
+        "resize",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+        "--size",
+        "3M",
+    ]);
+    assert_eq!(rc, 0, "retry resize after local prepare failure: {err}");
+    assert_eq!(image_header(&local_path).virtual_size, 3 * 1024 * 1024);
+    assert_eq!(image_header(&shared_path).virtual_size, 3 * 1024 * 1024);
+}
+
+#[test]
+fn test_overlay_resize_crash_recovery_and_post_recovery_io() {
+    let env = TestEnv::new("resize-crash-recovery");
+    let local = env.local.to_str().unwrap();
+    let shared = env.shared.to_str().unwrap();
+
+    // 1 MiB (1 chunk of 256 * 4096 bytes) with --verify.
+    let (rc, _, err) = run_cli(&[
+        "create",
+        "--size",
+        "1M",
+        "--verify",
+        "--dir",
+        shared,
+        "--local-dir",
+        local,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    let chunk_bytes = 256u64 * 4096;
+    // Seed chunk 0 data so chunk 0 has non-zero local data and CRCs before resize.
+    {
+        let backend = OverlayBackend::open(&env.local, &env.shared, false).expect("open");
+        backend.set_verify_policy(cubestor::backend::overlay::VerifyPolicy::Error);
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: env.listen().parse().unwrap(),
+                threads: Some(2),
+                conn_batch: 2,
+                readonly: false,
+                max_io_size: None,
+            },
+            Arc::new(backend),
+        )
+        .expect("start server");
+        let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
+        assert_eq!(c.pwrite(0, &[0xA5; 4096], 0), 0);
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        c.disconnect();
+        srv.shutdown();
+    }
+
+    // Crash right after shared header commit and before local header commit.
+    let out = Command::new(cli_bin())
+        .args([
+            "resize",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--name",
+            "vol",
+            "--size",
+            "3M",
+        ])
+        .env("CUBESTOR_CRASH_AT", "resize-after-shared-header")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(99), "{out:?}");
+
+    let local_path = env.local.join("vol");
+    let shared_path = env.shared.join("vol");
+    assert_eq!(image_header(&shared_path).virtual_size, 3 * 1024 * 1024);
+    assert_eq!(image_header(&shared_path).chunk_count, 3);
+    assert_eq!(image_header(&local_path).virtual_size, 1024 * 1024);
+    assert_eq!(image_header(&local_path).chunk_count, 1);
+
+    // Normal check and sync must still reject the mismatched pair.
+    let (rc, out_str, err) = run_cli(&[
+        "check",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+    ]);
+    assert_ne!(rc, 0, "check must reject mismatched pair after crash");
+    assert!(
+        out_str.contains("virtual_size") || err.contains("virtual_size"),
+        "unexpected check mismatch output: stdout={out_str} stderr={err}"
+    );
+
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+    ]);
+    assert_ne!(rc, 0, "sync must reject mismatched pair after crash");
+    assert!(
+        err.contains("virtual_size"),
+        "unexpected sync mismatch error: {err}"
+    );
+
+    // Retrying resize with a target smaller than the already-committed 3 MiB
+    // must be rejected as a shrink (EINVAL).
+    let (rc, _, err) = run_cli(&[
+        "resize",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+        "--size",
+        "2M",
+    ]);
+    assert_ne!(rc, 0, "resize smaller than committed size must fail");
+    assert!(
+        err.contains("resize only supports growth"),
+        "unexpected shrink error: {err}"
+    );
+
+    // Retrying resize with the committed 3 MiB target idempotently recovers
+    // while keeping resize silent on success when `--debug` is not set.
+    let (rc, out_str, err) = run_cli(&[
+        "resize",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+        "--size",
+        "3M",
+    ]);
+    assert_eq!(rc, 0, "idempotent resume resize: {err}");
+    assert!(
+        out_str.is_empty() && err.is_empty(),
+        "resize recovery must stay silent on success without --debug: stdout={out_str:?} stderr={err:?}"
+    );
+    assert_eq!(image_header(&local_path).virtual_size, 3 * 1024 * 1024);
+    assert_eq!(image_header(&local_path).chunk_count, 3);
+    assert_eq!(image_header(&shared_path).virtual_size, 3 * 1024 * 1024);
+    assert_eq!(image_header(&shared_path).chunk_count, 3);
+
+    // Post-recovery I/O across old and newly added chunks with strict verify.
+    {
+        let backend = OverlayBackend::open(&env.local, &env.shared, false).expect("open");
+        backend.set_verify_policy(cubestor::backend::overlay::VerifyPolicy::Error);
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: env.listen().parse().unwrap(),
+                threads: Some(2),
+                conn_batch: 2,
+                readonly: false,
+                max_io_size: None,
+            },
+            Arc::new(backend),
+        )
+        .expect("start server");
+        let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
+        assert_eq!(c.pread(0, 4096).unwrap(), vec![0xA5; 4096]);
+        assert_eq!(c.pwrite(chunk_bytes, &[0x5B; 4096], 0), 0);
+        assert_eq!(c.pwrite(chunk_bytes * 2 + 4096, &[0x3C; 4096], 0), 0);
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        assert_eq!(c.pread(chunk_bytes, 4096).unwrap(), vec![0x5B; 4096]);
+        assert_eq!(
+            c.pread(chunk_bytes * 2 + 4096, 4096).unwrap(),
+            vec![0x3C; 4096]
+        );
+        c.disconnect();
+        srv.shutdown();
+    }
+
+    let (rc, _, err) = run_cli(&[
+        "check",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "check after recovery and I/O: {err}");
+
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "sync after recovery and I/O: {err}");
+
+    let (rc, _, err) = run_cli(&[
+        "check",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "check after sync: {err}");
+}
+
+#[test]
+fn test_overlay_resize_crash_recovery_grow_further_and_no_verify() {
+    let env = TestEnv::new("resize-crash-grow-further");
+    let local = env.local.to_str().unwrap();
+    let shared = env.shared.to_str().unwrap();
+
+    // 512 KiB without --verify (1 chunk).
+    let (rc, _, err) = run_cli(&[
+        "create",
+        "--size",
+        "512K",
+        "--dir",
+        shared,
+        "--local-dir",
+        local,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    // Grow within the same chunk (512 KiB -> 768 KiB) and crash after shared header commit.
+    let out = Command::new(cli_bin())
+        .args([
+            "resize",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--name",
+            "vol",
+            "--size",
+            "768K",
+        ])
+        .env("CUBESTOR_CRASH_AT", "resize-after-shared-header")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(99), "{out:?}");
+
+    // Recover while growing further to 2 MiB (2 chunks).
+    let (rc, _, err) = run_cli(&[
+        "resize",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+        "--size",
+        "2M",
+    ]);
+    assert_eq!(rc, 0, "resume and grow further: {err}");
+    assert_eq!(
+        image_header(&env.local.join("vol")).virtual_size,
+        2 * 1024 * 1024
+    );
+    assert_eq!(image_header(&env.local.join("vol")).chunk_count, 2);
+    assert_eq!(
+        image_header(&env.shared.join("vol")).virtual_size,
+        2 * 1024 * 1024
+    );
+    assert_eq!(image_header(&env.shared.join("vol")).chunk_count, 2);
+
+    let (rc, _, err) = run_cli(&[
+        "check",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "check after grow-further recovery: {err}");
+}
+
+#[test]
+fn test_overlay_resize_rejects_structural_metadata_mismatch() {
+    use cubestor::backend::overlay::format::{
+        patch_u32, patch_u64, CUBESTOR_G_F_DATA_VERIFY, CUBESTOR_OFF_CHUNK_COUNT,
+        CUBESTOR_OFF_FLAGS,
+    };
+    use std::io::{Seek, SeekFrom};
+
+    let env = TestEnv::new("resize-structural-mismatch");
+    let local = env.local.to_str().unwrap();
+    let shared = env.shared.to_str().unwrap();
+
+    let (rc, _, err) = run_cli(&[
+        "create",
+        "--size",
+        "1M",
+        "--verify",
+        "--dir",
+        shared,
+        "--local-dir",
+        local,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    let shared_path = env.shared.join("vol");
+    let orig_hdr = fs::read(&shared_path).unwrap()[..CUBESTOR_HEADER_SIZE].to_vec();
+
+    // Flip DATA_VERIFY off in shared header; resize must reject with MetadataMismatch.
+    {
+        let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+        raw.copy_from_slice(&orig_hdr);
+        let flags = u64::from_le_bytes(
+            raw[CUBESTOR_OFF_FLAGS..CUBESTOR_OFF_FLAGS + 8]
+                .try_into()
+                .unwrap(),
+        );
+        patch_u64(
+            &mut raw,
+            CUBESTOR_OFF_FLAGS,
+            flags & !CUBESTOR_G_F_DATA_VERIFY,
+        );
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .open(&shared_path)
+            .unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(&raw).unwrap();
+    }
+
+    let (rc, _, err) = run_cli(&[
+        "--error-format",
+        "json",
+        "resize",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+        "--size",
+        "2M",
+    ]);
+    assert_ne!(rc, 0, "resize must reject non-size metadata mismatch");
+    assert!(
+        err.contains("METADATA_MISMATCH") && err.contains("data_verify"),
+        "expected METADATA_MISMATCH for data_verify, got: {err}"
+    );
+
+    // Restore flags, then corrupt chunk_count while leaving virtual_size equal;
+    // resize must reject as MetadataMismatch rather than treating it as recovery.
+    {
+        let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+        raw.copy_from_slice(&orig_hdr);
+        patch_u32(&mut raw, CUBESTOR_OFF_CHUNK_COUNT, 2);
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .open(&shared_path)
+            .unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(&raw).unwrap();
+    }
+
+    let (rc, _, err) = run_cli(&[
+        "--error-format",
+        "json",
+        "resize",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+        "--size",
+        "2M",
+    ]);
+    assert_ne!(
+        rc, 0,
+        "resize must reject mismatched chunk_count with equal virtual_size"
+    );
+    assert!(
+        err.contains("METADATA_MISMATCH") && err.contains("chunk_count"),
+        "expected METADATA_MISMATCH for chunk_count, got: {err}"
+    );
+}
+
+#[test]
+fn test_overlay_resize_rejects_local_ahead_of_shared() {
+    use cubestor::backend::overlay::format::{
+        patch_u32, patch_u64, CUBESTOR_OFF_CHUNK_COUNT, CUBESTOR_OFF_VIRTUAL_SIZE,
+    };
+    use std::io::{Seek, SeekFrom};
+
+    let env = TestEnv::new("resize-local-ahead");
+    let local = env.local.to_str().unwrap();
+    let shared = env.shared.to_str().unwrap();
+
+    let (rc, _, err) = run_cli(&[
+        "create",
+        "--size",
+        "1M",
+        "--verify",
+        "--dir",
+        shared,
+        "--local-dir",
+        local,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    // Crash after prepare for 2 MiB, then advance ONLY the local header to 2 MiB
+    // to simulate an invalid local-ahead-of-shared state.
+    let out = Command::new(cli_bin())
+        .args([
+            "resize",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--name",
+            "vol",
+            "--size",
+            "2M",
+        ])
+        .env("CUBESTOR_CRASH_AT", "resize-after-prepare")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(99), "{out:?}");
+
+    let local_path = env.local.join("vol");
+    let shared_path = env.shared.join("vol");
+    {
+        let mut raw = [0u8; CUBESTOR_HEADER_SIZE];
+        raw.copy_from_slice(&fs::read(&local_path).unwrap()[..CUBESTOR_HEADER_SIZE]);
+        patch_u64(&mut raw, CUBESTOR_OFF_VIRTUAL_SIZE, 2 * 1024 * 1024);
+        patch_u32(&mut raw, CUBESTOR_OFF_CHUNK_COUNT, 2);
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .open(&local_path)
+            .unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(&raw).unwrap();
+    }
+
+    // 2PC always commits shared before local, so `local > shared` must be
+    // rejected as METADATA_MISMATCH without growing the shared baseline.
+    let (rc, _, err) = run_cli(&[
+        "--error-format",
+        "json",
+        "resize",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+        "--size",
+        "3M",
+    ]);
+    assert_ne!(rc, 0, "local-ahead state must be rejected");
+    assert!(
+        err.contains("METADATA_MISMATCH") && err.contains("virtual_size"),
+        "expected METADATA_MISMATCH for virtual_size, got: {err}"
+    );
+    assert_eq!(image_header(&shared_path).virtual_size, 1024 * 1024);
+    assert_eq!(image_header(&shared_path).chunk_count, 1);
+}
+
+#[test]
+fn test_overlay_resize_phase1_crash_smaller_retry() {
+    use cubestor::backend::overlay::format::volume_image_len;
+
+    let env = TestEnv::new("resize-phase1-smaller-retry");
+    let local = env.local.to_str().unwrap();
+    let shared = env.shared.to_str().unwrap();
+
+    let (rc, _, err) = run_cli(&[
+        "create",
+        "--size",
+        "1M",
+        "--verify",
+        "--dir",
+        shared,
+        "--local-dir",
+        local,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    let chunk_bytes = 256u64 * 4096;
+    {
+        let backend = OverlayBackend::open(&env.local, &env.shared, false).expect("open");
+        backend.set_verify_policy(cubestor::backend::overlay::VerifyPolicy::Error);
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: env.listen().parse().unwrap(),
+                threads: Some(2),
+                conn_batch: 2,
+                readonly: false,
+                max_io_size: None,
+            },
+            Arc::new(backend),
+        )
+        .expect("start server");
+        let mut c = NbdTestClient::connect(&env.listen(), "vol", false);
+        assert_eq!(c.pwrite(0, &[0xC3; 4096], 0), 0);
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        c.disconnect();
+        srv.shutdown();
+    }
+
+    let local_path = env.local.join("vol");
+    let shared_path = env.shared.join("vol");
+    let expected_len = |path: &Path, chunks: u32| -> u64 {
+        let hdr = image_header(path);
+        volume_image_len(
+            hdr.chunk_meta_offset,
+            hdr.chunk_meta_bytes,
+            hdr.chunk_blocks,
+            hdr.block_size,
+            chunks,
+        )
+    };
+
+    // Crash after local prepare for 3 MiB: local file is extended to 3 MiB,
+    // shared file is still 1 MiB, and both headers are still 1 MiB.
+    let out = Command::new(cli_bin())
+        .args([
+            "resize",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--name",
+            "vol",
+            "--size",
+            "3M",
+        ])
+        .env("CUBESTOR_CRASH_AT", "resize-after-local-prepare")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(99), "{out:?}");
+    assert_eq!(image_header(&local_path).virtual_size, 1024 * 1024);
+    assert_eq!(image_header(&shared_path).virtual_size, 1024 * 1024);
+    assert_eq!(
+        fs::metadata(&local_path).unwrap().len(),
+        expected_len(&local_path, 3)
+    );
+    assert_eq!(
+        fs::metadata(&shared_path).unwrap().len(),
+        expected_len(&local_path, 1)
+    );
+
+    // Retry with a valid smaller growth (2 MiB): oversized local file must be
+    // trimmed down to 2 MiB so check and sync succeed.
+    let (rc, _, err) = run_cli(&[
+        "resize",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+        "--size",
+        "2M",
+    ]);
+    assert_eq!(
+        rc, 0,
+        "smaller retry after resize-after-local-prepare: {err}"
+    );
+    assert_eq!(image_header(&local_path).virtual_size, 2 * 1024 * 1024);
+    assert_eq!(image_header(&shared_path).virtual_size, 2 * 1024 * 1024);
+    assert_eq!(
+        fs::metadata(&local_path).unwrap().len(),
+        expected_len(&local_path, 2)
+    );
+    assert_eq!(
+        fs::metadata(&shared_path).unwrap().len(),
+        expected_len(&local_path, 2)
+    );
+
+    let (rc, _, err) = run_cli(&[
+        "check",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "check after local-prepare smaller retry: {err}");
+
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol",
+    ]);
+    assert_eq!(rc, 0, "sync after local-prepare smaller retry: {err}");
+
+    // Case 2: crash after both local and shared prepare for 4 MiB on a fresh
+    // volume: both files are extended to 4 MiB while both headers remain at 1 MiB.
+    let (rc, _, err) = run_cli(&[
+        "create",
+        "--size",
+        "1M",
+        "--verify",
+        "--dir",
+        shared,
+        "--local-dir",
+        local,
+        "--name",
+        "vol2",
+    ]);
+    assert_eq!(rc, 0, "{err}");
+
+    {
+        let backend = OverlayBackend::open(&env.local, &env.shared, false).expect("open");
+        backend.set_verify_policy(cubestor::backend::overlay::VerifyPolicy::Error);
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: env.listen().parse().unwrap(),
+                threads: Some(2),
+                conn_batch: 2,
+                readonly: false,
+                max_io_size: None,
+            },
+            Arc::new(backend),
+        )
+        .expect("start server");
+        let mut c = NbdTestClient::connect(&env.listen(), "vol2", false);
+        assert_eq!(c.pwrite(0, &[0xC3; 4096], 0), 0);
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        c.disconnect();
+        srv.shutdown();
+    }
+
+    let local_path2 = env.local.join("vol2");
+    let shared_path2 = env.shared.join("vol2");
+    let out = Command::new(cli_bin())
+        .args([
+            "resize",
+            "--local-dir",
+            local,
+            "--shared-dir",
+            shared,
+            "--name",
+            "vol2",
+            "--size",
+            "4M",
+        ])
+        .env("CUBESTOR_CRASH_AT", "resize-after-prepare")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(99), "{out:?}");
+    assert_eq!(image_header(&local_path2).virtual_size, 1024 * 1024);
+    assert_eq!(image_header(&shared_path2).virtual_size, 1024 * 1024);
+    assert_eq!(
+        fs::metadata(&local_path2).unwrap().len(),
+        expected_len(&local_path2, 4)
+    );
+    assert_eq!(
+        fs::metadata(&shared_path2).unwrap().len(),
+        expected_len(&local_path2, 4)
+    );
+
+    // Retry with a valid smaller growth (3 MiB): both oversized files must be
+    // trimmed down to 3 MiB.
+    let (rc, _, err) = run_cli(&[
+        "resize",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol2",
+        "--size",
+        "3M",
+    ]);
+    assert_eq!(rc, 0, "smaller retry after resize-after-prepare: {err}");
+    assert_eq!(image_header(&local_path2).virtual_size, 3 * 1024 * 1024);
+    assert_eq!(image_header(&shared_path2).virtual_size, 3 * 1024 * 1024);
+    assert_eq!(
+        fs::metadata(&local_path2).unwrap().len(),
+        expected_len(&local_path2, 3)
+    );
+    assert_eq!(
+        fs::metadata(&shared_path2).unwrap().len(),
+        expected_len(&local_path2, 3)
+    );
+
+    {
+        let backend = OverlayBackend::open(&env.local, &env.shared, false).expect("open");
+        backend.set_verify_policy(cubestor::backend::overlay::VerifyPolicy::Error);
+        let srv = NbdServer::start(
+            NbdConfig {
+                listen: env.listen().parse().unwrap(),
+                threads: Some(2),
+                conn_batch: 2,
+                readonly: false,
+                max_io_size: None,
+            },
+            Arc::new(backend),
+        )
+        .expect("start server");
+        let mut c = NbdTestClient::connect(&env.listen(), "vol2", false);
+        assert_eq!(c.pread(0, 4096).unwrap(), vec![0xC3; 4096]);
+        assert_eq!(c.pwrite(chunk_bytes, &[0x9A; 4096], 0), 0);
+        assert_eq!(c.pwrite(chunk_bytes * 2, &[0x6B; 4096], 0), 0);
+        assert_eq!(c.cmd_nodata(NBD_CMD_FLUSH, 0, 0, 0), 0);
+        c.disconnect();
+        srv.shutdown();
+    }
+
+    let (rc, _, err) = run_cli(&[
+        "check",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol2",
+    ]);
+    assert_eq!(rc, 0, "check after prepare smaller retry: {err}");
+
+    let (rc, _, err) = run_cli(&[
+        "sync",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "--name",
+        "vol2",
+    ]);
+    assert_eq!(rc, 0, "sync after prepare smaller retry: {err}");
 }

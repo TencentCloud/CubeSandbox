@@ -39,9 +39,11 @@ from framework.capabilities import HOST_MOUNT
 from framework.host_mount import (
     HOST_MOUNT_KEY,
     expect_create_rejected,
+    host_mount_annotation_is_noop,
     host_mount_metadata,
     mount_option,
     provision_host_dirs,
+    skip_if_host_mount_backend_unavailable,
     skip_if_host_mount_unavailable,
     under_prefix,
     warn_pass_missing_hostpath_source,
@@ -58,7 +60,7 @@ pytestmark = [
 
 
 @pytest.fixture(autouse=True)
-def _require_host_mount_backend(sdk_backend, sdk_e2e_config):
+def _require_host_mount_backend(request, sdk_backend, sdk_e2e_config):
     """Gate every test in this module on host-mount support.
 
     Most tests here create sandboxes directly (via ``expect_create_rejected`` or
@@ -68,7 +70,20 @@ def _require_host_mount_backend(sdk_backend, sdk_e2e_config):
     create-rejection assertions would run against a backend (e.g. e2b) that
     silently ignores the host-mount metadata, creating the sandbox and failing
     the test spuriously. Skip the same cases ``sdk_sandbox`` would.
+
+    Empty ``host-mount`` lists are no-ops and only require backend support.
     """
+    marker = request.node.get_closest_marker("sandbox_create_options")
+    metadata = {}
+    if marker is not None:
+        metadata = dict(marker.kwargs.get("metadata") or {})
+        if marker.args and isinstance(marker.args[0], dict):
+            metadata.update(marker.args[0].get("metadata") or {})
+    if HOST_MOUNT_KEY in metadata and host_mount_annotation_is_noop(
+        metadata.get(HOST_MOUNT_KEY)
+    ):
+        skip_if_host_mount_backend_unavailable(sdk_backend, sdk_e2e_config)
+        return
     skip_if_host_mount_unavailable(sdk_backend, sdk_e2e_config)
 
 

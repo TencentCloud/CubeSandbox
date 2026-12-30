@@ -617,6 +617,9 @@ Current capability domains:
 - `cases/host-mount/`: host-directory mount extension — happy path plus create-time
   validation, runtime bind-mount failures, cross-sandbox sharing boundaries, and
   multi-generation snapshot restore, rollback, and clone external-reference semantics.
+  Requires CubeMaster `extra_conf.enable_host_mount: true` (Helm: `hostMount.enabled=true`);
+  when disabled (the default), mount cases skip while empty-list and disabled-rejection
+  cases still run.
 - `cases/volume/`: Volume Plugin CRUD, bind/unbind, read-only attachments, v2
   same-volume data readback, sibling-prefix deletion isolation and raw
   private-data input rejection (CubeSandbox only; default driver `s3`). Runs
@@ -663,9 +666,9 @@ Capability markers:
   `volume_plugin`, `auth_simple_key`, `restart_policy`, and
   `filesystem_only_snapshot`.
 - `platform_lifecycle` is available only to CubeSandbox platform-managed lifecycle cases.
-- `host_mount` is a CubeSandbox-only extension; `cases/host-mount/` uses it via
-  `@pytest.mark.requires_capability("host_mount")` to skip backends (e.g. e2b) that
-  do not support host-directory mounts.
+- `host_mount` is a CubeSandbox-only extension (`@pytest.mark.host_mount` /
+  `@pytest.mark.requires_capability("host_mount")`) that skips unsupported backends
+  (e.g. e2b) and clusters where CubeMaster has host-mount disabled.
 - `volume_plugin` is available only to CubeSandbox Volume Plugin cases.
 - `restart_policy` is available only to CubeSandbox. The cluster needs a
   template that exposes envd on port 49983 and root sysrq in the guest.

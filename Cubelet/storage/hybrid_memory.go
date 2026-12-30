@@ -19,6 +19,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
+	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
@@ -28,6 +29,7 @@ import (
 // and is never held across I/O or while taking a volume lock.
 type memoryDevices struct {
 	mu        sync.Mutex
+	closed    bool
 	idle      list.List // *memoryDevice in order of last release
 	changed   chan struct{}
 	entries   map[string]*memoryDevice
@@ -35,8 +37,17 @@ type memoryDevices struct {
 	bySandbox map[string]map[string]string // sandbox ID -> ref ID -> volume name
 	dir       string
 	ttl       time.Duration
+	label     string
+	stopOnce  sync.Once
 	cancel    context.CancelFunc
 	done      chan struct{}
+}
+
+func (m *memoryDevices) kindLabel() string {
+	if m.label != "" {
+		return m.label
+	}
+	return "memory"
 }
 
 // Only the attachment survives Cubelet restart. The pod's restore base and
@@ -109,13 +120,13 @@ func (s *HybridStore) memoryBinding(d *memoryDevice) (cubestorDeviceIdentity, bo
 }
 
 // owners maps the canonical volume name of each possible restore to its users.
-func (s *HybridStore) loadMemoryDevices(dir string, ttl time.Duration, owners map[string][]string) error {
+func (s *HybridStore) loadDevices(dir string, ttl time.Duration, label string, owners map[string][]string) (loaded *memoryDevices, err error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
+		return nil, err
 	}
 	files, err := os.ReadDir(dir)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	m := &memoryDevices{
 		entries:   make(map[string]*memoryDevice),
@@ -124,13 +135,15 @@ func (s *HybridStore) loadMemoryDevices(dir string, ttl time.Duration, owners ma
 		changed:   make(chan struct{}, 1),
 		dir:       dir,
 		ttl:       ttl,
+		label:     label,
 		done:      make(chan struct{}),
 	}
 	defer func() {
-		if s.memory != m {
+		if loaded != m {
 			m.closePins()
 		}
 	}()
+	kind := m.kindLabel()
 	for _, f := range files {
 		name := f.Name()
 		if f.IsDir() || strings.HasSuffix(name, ".tmp") {
@@ -139,18 +152,18 @@ func (s *HybridStore) loadMemoryDevices(dir string, ttl time.Duration, owners ma
 		recordPath := filepath.Join(dir, name)
 		data, err := os.ReadFile(recordPath)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		var d memoryDevice
 		if json.Unmarshal(data, &d.memoryAttachment) != nil || d.Binding.Name != name {
-			log.G(context.Background()).Warnf("cubestor memory %s: invalid recovery record, removing", name)
+			log.G(context.Background()).Warnf("cubestor %s %s: invalid recovery record, removing", kind, name)
 			_ = os.Remove(recordPath)
 			continue
 		}
 		if !s.identityMatchesStore(d.Binding) {
 			// Stale record from a previous frontend/endpoint; leave the old
 			// export untouched and drop the stale tmpfs file.
-			log.G(context.Background()).Warnf("cubestor memory %s: endpoint changed, dropping stale record", name)
+			log.G(context.Background()).Warnf("cubestor %s %s: endpoint changed, dropping stale record", kind, name)
 			_ = os.Remove(recordPath)
 			continue
 		}
@@ -162,16 +175,16 @@ func (s *HybridStore) loadMemoryDevices(dir string, ttl time.Duration, owners ma
 		switch {
 		case err != nil:
 			// Preserve the last verified binding. Idle eviction will recheck it.
-			log.G(context.Background()).Warnf("cubestor memory %s: cannot verify binding: %v", name, err)
+			log.G(context.Background()).Warnf("cubestor %s %s: cannot verify binding: %v", kind, name, err)
 		case !matches:
 			if rmErr := os.Remove(recordPath); rmErr != nil && !os.IsNotExist(rmErr) {
-				return rmErr
+				return nil, rmErr
 			}
 			continue
 		default:
 			d.Binding = actual
 			if len(d.refs) > 0 {
-				d.pin = pinMemory(context.Background(), d.Path)
+				d.pin = pinDevice(context.Background(), kind, d.Path)
 			}
 			s.rememberDeviceWithIdentity(name, d.Path, actual, nil)
 		}
@@ -180,20 +193,23 @@ func (s *HybridStore) loadMemoryDevices(dir string, ttl time.Duration, owners ma
 		}
 		m.replaceLocked(name, &d)
 	}
-	s.memory = m
-	return nil
+	return m, nil
 }
 
 // Keep live owners even when the daemon or a legacy binding is unavailable.
 // No device is pinned, persisted or eligible for eviction until verified.
-func (m *memoryDevices) deferRef(name, refID, sandbox string) {
+func (m *memoryDevices) deferRef(name, refID, sandbox string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return false
+	}
 	if m.pending[name] == nil {
 		m.pending[name] = make(map[string]string)
 	}
 	m.pending[name][refID] = sandbox
 	m.indexRefLocked(name, refID, sandbox)
+	return true
 }
 
 func (m *memoryDevices) indexRefLocked(name, refID, sandbox string) {
@@ -270,8 +286,7 @@ func (m *memoryDevices) oldest() *memoryDevice {
 	return nil
 }
 
-func (s *HybridStore) runMemorySweep() {
-	m := s.memory
+func (s *HybridStore) runDeviceSweep(m *memoryDevices) {
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
 	go func() {
@@ -290,7 +305,7 @@ func (s *HybridStore) runMemorySweep() {
 			case <-m.changed:
 				// Coalesced notifications only invalidate the deadline. Re-read the head.
 			case <-timer.C:
-				s.sweepMemory(ctx, time.Now())
+				s.sweepDevices(ctx, m, time.Now())
 			}
 		}
 	}()
@@ -298,6 +313,7 @@ func (s *HybridStore) runMemorySweep() {
 
 func (m *memoryDevices) closePins() {
 	m.mu.Lock()
+	m.closed = true
 	pins := make([]*os.File, 0, len(m.entries))
 	for _, d := range m.entries {
 		if d.pin != nil {
@@ -311,13 +327,23 @@ func (m *memoryDevices) closePins() {
 	}
 }
 
+func (m *memoryDevices) isClosed() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.closed
+}
+
 func (m *memoryDevices) stop() {
-	if m.cancel != nil {
-		m.cancel()
-		<-m.done
-		m.cancel = nil
-	}
-	m.closePins()
+	m.stopOnce.Do(func() {
+		m.mu.Lock()
+		m.closed = true
+		m.mu.Unlock()
+		if m.cancel != nil {
+			m.cancel()
+			<-m.done
+		}
+		m.closePins()
+	})
 }
 
 // Use the snapshot read lock even for template memory so a live sync can
@@ -336,24 +362,29 @@ func (s *HybridStore) acquireMemory(ctx context.Context, name, sandbox, snapshot
 	}
 	defer s.nameLocks.rlock(name)()
 	defer s.restoreLocks.lock(name)()
+	if s.memory.isClosed() {
+		return "", 0, "", errors.New("cubestor memory pool closed")
+	}
 	att, err := s.attachWithPolicyAndIdentityLocked(ctx, name, true)
 	if err != nil {
 		return "", 0, "", err
 	}
 	refID := uuid.NewString()
-	tracked, actual, err := s.trackMemory(ctx, name, att, refID, sandbox)
+	tracked, actual, err := s.trackDevice(ctx, s.memory, name, att, refID, sandbox)
 	if err != nil {
 		return "", 0, "", err
 	}
 	if !tracked {
-		s.memory.deferRef(name, refID, sandbox)
+		if !s.memory.deferRef(name, refID, sandbox) {
+			return "", 0, "", errors.New("cubestor memory pool closed")
+		}
 		return att.path, 0, refID, nil
 	}
 	return att.path, actual.SizeBytes, refID, nil
 }
 
-func (s *HybridStore) trackMemory(ctx context.Context, name string, att cubestorAttachment, refID, sandbox string) (bool, cubestorDeviceIdentity, error) {
-	m := s.memory
+func (s *HybridStore) trackDevice(ctx context.Context, m *memoryDevices, name string, att cubestorAttachment, refID, sandbox string) (bool, cubestorDeviceIdentity, error) {
+	kind := m.kindLabel()
 	path := att.path
 	var actual cubestorDeviceIdentity
 	if att.identity != nil {
@@ -372,12 +403,16 @@ func (s *HybridStore) trackMemory(ctx context.Context, name string, att cubestor
 		}
 	}
 	if actual.Name != name || !s.identityMatchesStore(actual) {
-		return false, actual, fmt.Errorf("cubestor memory %s changed binding on %s", name, path)
+		return false, actual, fmt.Errorf("cubestor %s %s changed binding on %s", kind, name, path)
 	}
 
 	// Snapshot the current entry metadata under m.mu so concurrent m.stop()
-	// (which clears pin under m.mu) cannot race with reads here.
+	// (which sets closed and clears pins under m.mu) cannot race with reads here.
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return false, actual, fmt.Errorf("cubestor %s pool closed", kind)
+	}
 	old := m.entries[name]
 	var (
 		same       bool
@@ -399,7 +434,7 @@ func (s *HybridStore) trackMemory(ctx context.Context, name string, att cubestor
 
 	if old != nil && !same {
 		if oldBusy {
-			return false, actual, fmt.Errorf("cubestor memory %s changed binding on %s", name, path)
+			return false, actual, fmt.Errorf("cubestor %s %s changed binding on %s", kind, name, path)
 		}
 		if oldPath != path {
 			_, matches, err := s.memoryBinding(&memoryDevice{memoryAttachment: memoryAttachment{Path: oldPath, Binding: oldBinding}})
@@ -407,7 +442,7 @@ func (s *HybridStore) trackMemory(ctx context.Context, name string, att cubestor
 				return false, actual, err
 			}
 			if matches {
-				return false, actual, fmt.Errorf("cubestor memory %s still attached on %s", name, oldPath)
+				return false, actual, fmt.Errorf("cubestor %s %s still attached on %s", kind, name, oldPath)
 			}
 		}
 	}
@@ -417,16 +452,23 @@ func (s *HybridStore) trackMemory(ctx context.Context, name string, att cubestor
 	if !same || unrecorded {
 		saveErr = m.save(name, attachment)
 		if saveErr != nil && (!att.fresh || same) {
-			return false, actual, fmt.Errorf("record memory attachment: %w", saveErr)
+			return false, actual, fmt.Errorf("record %s attachment: %w", kind, saveErr)
 		}
 	}
 	var newPin *os.File
 	if saveErr == nil && (!same || !hasPin) {
-		newPin = pinMemory(ctx, path)
+		newPin = pinDevice(ctx, kind, path)
 	}
 
 	var closePin *os.File
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		if newPin != nil {
+			_ = newPin.Close()
+		}
+		return false, actual, fmt.Errorf("cubestor %s pool closed", kind)
+	}
 	old = m.entries[name]
 	if saveErr != nil {
 		// No path was handed out. A verified new device can expire normally.
@@ -444,13 +486,13 @@ func (s *HybridStore) trackMemory(ctx context.Context, name string, att cubestor
 		if closePin != nil {
 			_ = closePin.Close()
 		}
-		return false, actual, fmt.Errorf("record memory attachment: %w", saveErr)
+		return false, actual, fmt.Errorf("record %s attachment: %w", kind, saveErr)
 	}
 
 	var d *memoryDevice
 	if same && old != nil {
 		if !old.idle.IsZero() {
-			// Replace the pointer when leaving idle so an in-flight sweepMemory
+			// Replace the pointer when leaving idle so an in-flight sweepDevices
 			// holding the old pointer observes the change without mutating old.idle.
 			copied := *old
 			d = &copied
@@ -493,23 +535,29 @@ func (s *HybridStore) trackMemory(ctx context.Context, name string, att cubestor
 }
 
 // Keeping the block device open is an optimization, independent of ownership.
-func pinMemory(ctx context.Context, path string) *os.File {
+func pinDevice(ctx context.Context, kind, path string) *os.File {
 	f, err := os.Open(path)
 	if err != nil {
-		log.G(ctx).Warnf("cubestor memory pin %s: %v", path, err)
+		log.G(ctx).Warnf("cubestor %s pin %s: %v", kind, path, err)
 		return nil
 	}
 	return f
 }
 
 func (s *HybridStore) releaseMemory(name, refID string) {
-	defer s.nameLocks.rlock(name)()
-	defer s.restoreLocks.lock(name)()
-	s.releaseMemoryLocked(name, refID)
+	s.releaseDevice(s.memory, name, refID)
 }
 
-func (s *HybridStore) releaseMemoryLocked(name, refID string) {
-	m := s.memory
+func (s *HybridStore) releaseDevice(m *memoryDevices, name, refID string) {
+	if m == nil {
+		return
+	}
+	defer s.nameLocks.rlock(name)()
+	defer s.restoreLocks.lock(name)()
+	s.releaseDeviceLocked(m, name, refID)
+}
+
+func (s *HybridStore) releaseDeviceLocked(m *memoryDevices, name, refID string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	old := m.entries[name]
@@ -538,7 +586,10 @@ func (s *HybridStore) releaseMemoryLocked(name, refID string) {
 
 // Release only refs observed before taking the per-volume locks.
 func (s *HybridStore) releaseSandboxMemory(sandbox, keep string) {
-	m := s.memory
+	s.releaseSandboxDevices(s.memory, sandbox, keep)
+}
+
+func (s *HybridStore) releaseSandboxDevices(m *memoryDevices, sandbox, keep string) {
 	if m == nil || sandbox == "" {
 		return
 	}
@@ -552,14 +603,16 @@ func (s *HybridStore) releaseSandboxMemory(sandbox, keep string) {
 	}
 	m.mu.Unlock()
 	for _, r := range found {
-		s.releaseMemory(r.name, r.id)
+		s.releaseDevice(m, r.name, r.id)
 	}
 }
 
 // Scan due idle entries in FIFO order. Snapshot candidates before doing any
 // blocking I/O. Acquire and release replace the entry, invalidating the scan.
-func (s *HybridStore) sweepMemory(ctx context.Context, now time.Time) {
-	m := s.memory
+func (s *HybridStore) sweepDevices(ctx context.Context, m *memoryDevices, now time.Time) {
+	if m == nil {
+		return
+	}
 	var due []*memoryDevice
 	m.mu.Lock()
 	for elem := m.idle.Front(); elem != nil; elem = elem.Next() {
@@ -570,24 +623,25 @@ func (s *HybridStore) sweepMemory(ctx context.Context, now time.Time) {
 		due = append(due, d)
 	}
 	m.mu.Unlock()
+	kind := m.kindLabel()
 	for _, d := range due {
 		if ctx.Err() != nil {
 			return
 		}
 		name := d.Binding.Name
-		if err := s.evictMemory(ctx, name, d); err != nil {
-			log.G(ctx).Warnf("expire cubestor memory %s: %v", name, err)
+		if err := s.evictDevice(ctx, m, name, d); err != nil {
+			log.G(ctx).Warnf("expire cubestor %s %s: %v", kind, name, err)
 		}
 	}
 }
 
-func (s *HybridStore) evictMemory(ctx context.Context, name string, candidate *memoryDevice) error {
+func (s *HybridStore) evictDevice(ctx context.Context, m *memoryDevices, name string, candidate *memoryDevice) error {
 	defer s.nameLocks.lock(name)()
 	// An acquire followed by release replaces the entry even if it's idle again.
-	if s.memory.get(name) != candidate || candidate.idle.IsZero() {
+	if m.get(name) != candidate || candidate.idle.IsZero() {
 		return nil
 	}
-	return s.detachMemory(ctx, name, candidate)
+	return s.detachManagedDevice(ctx, m, name, candidate)
 }
 
 func (s *HybridStore) captureMemory(ctx context.Context, v *cowVolume) (*cowVolume, error) {
@@ -596,7 +650,7 @@ func (s *HybridStore) captureMemory(ctx context.Context, v *cowVolume) (*cowVolu
 	}
 	name := v.VolumeName
 	defer s.nameLocks.lock(name)()
-	if _, _, err := s.trackMemory(ctx, name, cubestorAttachment{path: v.FilePath}, "", ""); err != nil {
+	if _, _, err := s.trackDevice(ctx, s.memory, name, cubestorAttachment{path: v.FilePath}, "", ""); err != nil {
 		return nil, errors.Join(err, s.deleteLocked(context.WithoutCancel(ctx), name))
 	}
 	return v, nil
@@ -623,28 +677,24 @@ func (s *HybridStore) finishMemoryPublishWithGuard(name string, guard func(relea
 		return
 	}
 	guard(func() {
-		s.releaseMemoryLocked(name, "")
+		s.releaseDeviceLocked(s.memory, name, "")
 	})
 }
 
 // Caller holds the volume write lock. Never rediscover a different device
 // using a stale expiry decision. A failed disconnect remains retryable.
-func (s *HybridStore) detachMemory(ctx context.Context, name string, d *memoryDevice) (err error) {
+func (s *HybridStore) detachManagedDevice(ctx context.Context, m *memoryDevices, name string, d *memoryDevice) (err error) {
 	// A failed detach must not leave an overdue head spinning the timer,
 	// nor strand publishing=true outside the idle queue after cleanup fails.
-	s.memory.mu.Lock()
-	next := *d
-	pin := d.pin
-	s.memory.mu.Unlock()
-	next.publishing = false
 	defer func() {
 		if err != nil {
-			s.memory.mu.Lock()
-			if s.memory.entries[name] == d {
-				next.pin = d.pin
-				s.memory.replaceLocked(name, &next)
+			m.mu.Lock()
+			if !m.closed && m.entries[name] == d {
+				next := *d
+				next.publishing = false
+				m.replaceLocked(name, &next)
 			}
-			s.memory.mu.Unlock()
+			m.mu.Unlock()
 		}
 	}()
 
@@ -652,24 +702,15 @@ func (s *HybridStore) detachMemory(ctx context.Context, name string, d *memoryDe
 	if err != nil {
 		return err
 	}
+	// Take ownership before Stat so closePins cannot close the FD underneath us.
+	m.mu.Lock()
+	pin := d.pin
+	d.pin = nil
+	m.mu.Unlock()
 	if pin != nil {
-		if matches {
-			pinned, statErr := pin.Stat()
-			if statErr != nil {
-				return statErr
-			}
-			current, statErr := os.Stat(d.Path)
-			if statErr != nil && !os.IsNotExist(statErr) {
-				return statErr
-			}
-			matches = statErr == nil && os.SameFile(pinned, current)
-		}
-		s.memory.mu.Lock()
-		pin = d.pin
-		d.pin = nil
-		s.memory.mu.Unlock()
-		if pin != nil {
-			_ = pin.Close()
+		matches, err = closeDevicePin(pin, d.Path, matches)
+		if err != nil {
+			return err
 		}
 	}
 	if matches {
@@ -679,11 +720,30 @@ func (s *HybridStore) detachMemory(ctx context.Context, name string, d *memoryDe
 	} else {
 		s.forgetDevice(name)
 	}
-	s.memory.replace(name, nil)
-	if err = os.Remove(filepath.Join(s.memory.dir, name)); err != nil && !os.IsNotExist(err) {
+	m.replace(name, nil)
+	if err = os.Remove(filepath.Join(m.dir, name)); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	return nil
+}
+
+func closeDevicePin(pin *os.File, path string, matches bool) (bool, error) {
+	defer pin.Close()
+	if !matches {
+		return false, nil
+	}
+	pinned, err := pin.Stat()
+	if err != nil {
+		return false, err
+	}
+	current, err := os.Stat(path)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return os.SameFile(pinned, current), nil
 }
 
 // RecoverCubestorMemory runs after RecoverAllCubebox, before admitting work.
@@ -721,6 +781,80 @@ func (l *local) startCubestorMemoryFor(s *HybridStore) error {
 	return l.initCubestorMemoryFor(s, true)
 }
 
+func isLiveCubeBoxForRecovery(cb *cubeboxstore.CubeBox) bool {
+	if cb == nil {
+		return false
+	}
+	state := cb.CurrentState()
+	if state == cubebox.ContainerState_CONTAINER_PAUSED {
+		return false
+	}
+	if state == cubebox.ContainerState_CONTAINER_EXITED {
+		endpointHeld := (cb.Endpoint.ShimSpawned && cb.Endpoint.Pid <= 1) ||
+			(utils.ProcessIdentity{
+				Pid:       int(cb.Endpoint.Pid),
+				StartTime: cb.Endpoint.PidStartTime,
+			}).Status() != utils.LivenessGone
+		var statusPid uint32
+		if first := cb.FirstContainer(); first != nil && first.Status != nil {
+			statusPid = first.Status.Get().Pid
+		} else if cb.Status != nil {
+			statusPid = cb.Status.Get().Pid
+		}
+		statusHeld := statusPid != 0 &&
+			utils.ProcessHeld(int(statusPid), int(cb.Endpoint.Pid), cb.Endpoint.PidStartTime)
+		if !endpointHeld && !statusHeld {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *HybridStore) initManagedDevices(
+	dir string,
+	ttl time.Duration,
+	label string,
+	owners map[string][]string,
+) (*memoryDevices, error) {
+	m, err := s.loadDevices(dir, ttl, label, owners)
+	if err != nil {
+		return nil, err
+	}
+	// A normal restart needs no CLI call. Only discover attachments without
+	// a recorded binding (e.g. upgrades or re-attached slots).
+	for name := range m.entries {
+		delete(owners, name)
+	}
+	if len(owners) == 0 {
+		return m, nil
+	}
+	// Enumerate once for any live owners missing a tmpfs record. A temporarily
+	// unavailable cubestord must not block Cubelet startup; unrecorded exports
+	// simply remain unmanaged until re-acquired.
+	devices, err := s.listDevices(context.Background())
+	if err != nil {
+		log.G(context.Background()).Warnf("recover cubestor %s devices skipped (daemon unavailable): %v", label, err)
+	}
+	for name, sandboxes := range owners {
+		// One verified attachment adopts all pending owners in replaceLocked.
+		refID := uuid.NewString()
+		m.deferRef(name, refID, sandboxes[0])
+		for _, owner := range sandboxes[1:] {
+			m.deferRef(name, uuid.NewString(), owner)
+		}
+		if devices[name] == "" {
+			continue
+		}
+		tracked, actual, err := s.trackDevice(context.Background(), m, name, cubestorAttachment{path: devices[name]}, refID, sandboxes[0])
+		if !tracked {
+			log.G(context.Background()).Warnf("cannot verify cubestor %s %s on %s (error=%v)", label, name, devices[name], err)
+		} else {
+			s.rememberDeviceWithIdentity(name, devices[name], actual, nil)
+		}
+	}
+	return m, nil
+}
+
 func (l *local) initCubestorMemoryFor(s *HybridStore, recoverOwners bool) error {
 	if s == nil {
 		return nil
@@ -735,27 +869,8 @@ func (l *local) initCubestorMemoryFor(s *HybridStore, recoverOwners bool) error 
 	owners := make(map[string][]string)
 	if recoverOwners && l.cubeboxAPI != nil {
 		for _, cb := range l.cubeboxAPI.List() {
-			state := cb.CurrentState()
-			if state == cubebox.ContainerState_CONTAINER_PAUSED {
+			if !isLiveCubeBoxForRecovery(cb) {
 				continue
-			}
-			if state == cubebox.ContainerState_CONTAINER_EXITED {
-				endpointHeld := (cb.Endpoint.ShimSpawned && cb.Endpoint.Pid <= 1) ||
-					(utils.ProcessIdentity{
-						Pid:       int(cb.Endpoint.Pid),
-						StartTime: cb.Endpoint.PidStartTime,
-					}).Status() != utils.LivenessGone
-				var statusPid uint32
-				if first := cb.FirstContainer(); first != nil && first.Status != nil {
-					statusPid = first.Status.Get().Pid
-				} else if cb.Status != nil {
-					statusPid = cb.Status.Get().Pid
-				}
-				statusHeld := statusPid != 0 &&
-					utils.ProcessHeld(int(statusPid), int(cb.Endpoint.Pid), cb.Endpoint.PidStartTime)
-				if !endpointHeld && !statusHeld {
-					continue
-				}
 			}
 			ids := cb.RecoveryMemorySources()
 			if len(ids) == 0 || l.isKnownReflinkSandbox(context.Background(), cb.ID) {
@@ -767,42 +882,11 @@ func (l *local) initCubestorMemoryFor(s *HybridStore, recoverOwners bool) error 
 			}
 		}
 	}
-	if err := s.loadMemoryDevices(cubestorMemoryDir, ttl, owners); err != nil {
+	m, err := s.initManagedDevices(cubestorMemoryDir, ttl, "memory", owners)
+	if err != nil {
 		return err
 	}
-	// A normal restart needs no CLI call. Only discover attachments without
-	// a recorded binding (e.g. upgrades or re-attached slots).
-	for name := range s.memory.entries {
-		delete(owners, name)
-	}
-	if len(owners) == 0 {
-		s.runMemorySweep()
-		return nil
-	}
-	// Enumerate once for any live owners missing a tmpfs record. A temporarily
-	// unavailable cubestord must not block Cubelet startup; unrecorded exports
-	// simply remain unmanaged until re-acquired.
-	devices, err := s.listDevices(context.Background())
-	if err != nil {
-		log.G(context.Background()).Warnf("recover cubestor devices skipped (daemon unavailable): %v", err)
-	}
-	for name, sandboxes := range owners {
-		// One verified attachment adopts all pending owners in replaceLocked.
-		refID := uuid.NewString()
-		s.memory.deferRef(name, refID, sandboxes[0])
-		for _, owner := range sandboxes[1:] {
-			s.memory.deferRef(name, uuid.NewString(), owner)
-		}
-		if devices[name] == "" {
-			continue
-		}
-		tracked, actual, err := s.trackMemory(context.Background(), name, cubestorAttachment{path: devices[name]}, refID, sandboxes[0])
-		if !tracked {
-			log.G(context.Background()).Warnf("cannot verify cubestor memory %s on %s (error=%v)", name, devices[name], err)
-		} else {
-			s.rememberDeviceWithIdentity(name, devices[name], actual, nil)
-		}
-	}
-	s.runMemorySweep()
+	s.runDeviceSweep(m)
+	s.memory = m
 	return nil
 }

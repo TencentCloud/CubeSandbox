@@ -206,6 +206,12 @@ pub enum DeviceManagerError {
     /// Failed to parse disk image format
     DetectImageType(io::Error),
 
+    /// Disk image type does not match expected type.
+    DiskImageTypeMismatch {
+        specified: ImageType,
+        detected: ImageType,
+    },
+
     /// Cannot open qcow disk path
     QcowDeviceCreate(qcow::Error),
 
@@ -2255,10 +2261,9 @@ impl DeviceManager {
                         .clone(),
                 )
                 .map_err(DeviceManagerError::Disk)?;
-            let image_type =
-                detect_image_type(&mut file).map_err(DeviceManagerError::DetectImageType)?;
+            resolve_disk_image_type(disk_cfg, &mut file)?;
 
-            let image = match image_type {
+            let image = match disk_cfg.image_type {
                 ImageType::FixedVhd => {
                     // Use asynchronous backend relying on io_uring if the
                     // syscalls are supported.
@@ -2300,6 +2305,12 @@ impl DeviceManager {
                         VhdxDiskSync::new(file)
                             .map_err(DeviceManagerError::CreateFixedVhdxDiskSync)?,
                     ) as Box<dyn DiskFile>
+                }
+                ImageType::Unknown => {
+                    return Err(DeviceManagerError::DetectImageType(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "unresolved disk image type",
+                    )));
                 }
             };
 
@@ -5104,9 +5115,30 @@ fn tty_console_endpoint(stdout_fd: RawFd, stdin_fd: RawFd) -> DeviceManagerResul
     }
 }
 
+fn resolve_disk_image_type(disk_cfg: &mut DiskConfig, file: &mut File) -> DeviceManagerResult<()> {
+    match disk_cfg.image_type {
+        ImageType::Unknown | ImageType::Raw => {
+            disk_cfg.image_type = ImageType::Raw;
+        }
+        specified => {
+            let detected = detect_image_type(file).map_err(DeviceManagerError::DetectImageType)?;
+            if specified != detected {
+                return Err(DeviceManagerError::DiskImageTypeMismatch {
+                    specified,
+                    detected,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{create_pty, tty_console_endpoint};
+    use super::{
+        create_pty, resolve_disk_image_type, tty_console_endpoint, DeviceManagerError, DiskConfig,
+        ImageType,
+    };
     use std::fs::File;
     use std::os::unix::io::{AsRawFd, FromRawFd};
     use std::os::unix::net::UnixStream;
@@ -5175,5 +5207,60 @@ mod tests {
             }
             _ => panic!("expected Endpoint::TtyPair for PTY subordinate stdin"),
         }
+    }
+
+    #[test]
+    fn resolve_disk_image_type_explicit_raw_skips_detection() {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = vmm_sys_util::tempfile::TempFile::new().unwrap().into_file();
+        // Write QCOW2 magic into sector 0 of a raw disk (simulating a malicious guest).
+        let mut sector = [0u8; 512];
+        sector[0..4].copy_from_slice(&0x5146_49fb_u32.to_be_bytes());
+        file.write_all(&sector).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+
+        let mut cfg = DiskConfig {
+            image_type: ImageType::Raw,
+            ..Default::default()
+        };
+        resolve_disk_image_type(&mut cfg, &mut file).unwrap();
+        assert_eq!(cfg.image_type, ImageType::Raw);
+    }
+
+    #[test]
+    fn resolve_disk_image_type_mismatch_is_rejected() {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = vmm_sys_util::tempfile::TempFile::new().unwrap().into_file();
+        file.write_all(&[0u8; 512]).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+
+        let mut cfg = DiskConfig {
+            image_type: ImageType::Qcow2,
+            ..Default::default()
+        };
+        let err = resolve_disk_image_type(&mut cfg, &mut file).unwrap_err();
+        assert!(matches!(
+            err,
+            DeviceManagerError::DiskImageTypeMismatch {
+                specified: ImageType::Qcow2,
+                detected: ImageType::Raw,
+            }
+        ));
+    }
+
+    #[test]
+    fn resolve_disk_image_type_unknown_defaults_to_raw_without_detection() {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = vmm_sys_util::tempfile::TempFile::new().unwrap().into_file();
+        // Write QCOW2 magic into sector 0 (simulating a malicious guest or poisoned snapshot).
+        let mut sector = [0u8; 512];
+        sector[0..4].copy_from_slice(&0x5146_49fb_u32.to_be_bytes());
+        file.write_all(&sector).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+
+        let mut cfg = DiskConfig::default();
+        assert_eq!(cfg.image_type, ImageType::Unknown);
+        resolve_disk_image_type(&mut cfg, &mut file).unwrap();
+        assert_eq!(cfg.image_type, ImageType::Raw);
     }
 }

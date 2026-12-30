@@ -1,10 +1,11 @@
 // Copyright (c) 2026 Tencent Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+import { once } from "node:events";
 import { createServer, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import {
   AuthenticationException,
@@ -124,9 +125,12 @@ beforeAll(async () => {
         res.on("close", () => clearInterval(timer));
         return;
       }
-      if (url.pathname.endsWith("/stalled.bin")) {
-        res.writeHead(200, { "Content-Type": "text/plain" });
-        res.write("head");
+      if (url.pathname.endsWith("/stalled.bin") || url.pathname.endsWith("/pending.bin")) {
+        if (url.pathname.endsWith("/stalled.bin")) {
+          res.writeHead(200, { "Content-Type": "text/plain" });
+          res.write("head");
+        }
+        server.emit("storePending", res);
         return;
       }
       if (url.pathname !== "/bucket") {
@@ -221,6 +225,43 @@ describe("Volume content (presigned direct reads)", () => {
     const missingErr = await vol.readFile("/missing.txt").catch((e) => e);
     expect(missingErr).toBeInstanceOf(VolumePathNotFoundException);
     expect(missingErr).not.toBeInstanceOf(VolumeException);
+  });
+
+  it("skips the store GET when cancelled during signing", async () => {
+    const vol = makeVol();
+    const requests = vol as unknown as { sign(): Promise<unknown>; fetchStore(): Promise<unknown> };
+    const sign = vi.spyOn(requests, "sign");
+    const store = vi.spyOn(requests, "fetchStore");
+    const reader = (await vol.readFile("/note.txt", { format: "stream" })).getReader();
+    const signing = once(server, "request");
+    const pending = reader.read();
+    await signing;
+    await reader.cancel();
+    await sign.mock.results[0].value;
+    expect(store).not.toHaveBeenCalled();
+    expect((await pending).done).toBe(true);
+  });
+
+  it.each(["/pending.bin", "/stalled.bin"])("closes the store request on cancellation of %s", async (path) => {
+    const stream = await makeVol().readFile(path, { format: "stream", streamIdleTimeoutMs: 0 });
+    const reader = stream.getReader();
+    const started = once(server, "storePending");
+    let pending = reader.read();
+    const [res] = await started;
+    onTestFinished(() => { res.destroy(); });
+    const closed = once(res, "close");
+    if (path === "/stalled.bin") {
+      expect((await pending).done).toBe(false);
+      pending = reader.read();
+    }
+    await reader.cancel();
+    expect((await pending).done).toBe(true);
+    await closed;
+  });
+
+  it("reports an idle timeout while waiting for stream headers", async () => {
+    const stream = await makeVol().readFile("/pending.bin", { format: "stream", streamIdleTimeoutMs: 150 });
+    await expect(stream.getReader().read()).rejects.toBeInstanceOf(VolumeException);
   });
 
   it("hides the signed URL when a stream is cut mid-transfer", async () => {

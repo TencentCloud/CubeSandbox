@@ -6,6 +6,7 @@ edition = "2021"
 
 [dependencies]
 anyhow = "1.0.86"
+libc = "0.2.137"
 thiserror = "1.0.37"
 serde = { workspace = true, features = ["rc", "derive"] }
 serde_json = "1.0.87"

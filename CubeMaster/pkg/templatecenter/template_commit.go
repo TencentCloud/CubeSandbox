@@ -906,7 +906,7 @@ func ResolveSharedCommittedTemplateScope(ctx context.Context, templateID, instan
 				meta.originMachineType = frozenOriginMachineTypeFromReplicas(replicas, meta.originNodeID)
 			}
 		}
-		templateCommitCompatCache.Set(templateID, meta, templateCacheTTL())
+		templateCommitCompatCache.Set(templateID, meta, templateCacheSetTTL())
 	}
 	if !meta.committed {
 		return nil, false, nil

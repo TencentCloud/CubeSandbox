@@ -259,7 +259,7 @@ func persistCreateResult(sandboxID string, retE, saveErr error) error {
 		fmt.Sprintf("persist sandbox %s after create: %v", sandboxID, saveErr))
 }
 
-func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateContext) error {
+func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateContext) (retErr error) {
 	realReq := flowOpts.ReqInfo
 
 	ociRuntime, err := l.getSandboxRuntime(realReq)
@@ -358,6 +358,9 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 	}
 
 	sandBox.Metadata.AddLabels(l.genListFilterLabels(ctx, realReq, sandBox))
+	defer func() {
+		releaseSandboxImagesOnCreateFailure(retErr, sandBox)
+	}()
 	if err = l.createCubeboxContainer(ctx, flowOpts, realReq, sandBox); err != nil {
 		return err
 	}
@@ -629,6 +632,25 @@ func (l *local) genImageReferenceForCubebox(ctx context.Context, flowOpts *workf
 	return nil
 }
 
+func sandboxMayHoldImageDevice(sb *cubeboxstore.CubeBox) bool {
+	if sb.Endpoint.ShimSpawned || sb.Endpoint.Pid > 1 {
+		return true
+	}
+	for _, ci := range sb.AllContainers() {
+		if ci != nil && ci.Status != nil && ci.Status.Get().Pid != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func releaseSandboxImagesOnCreateFailure(err error, sb *cubeboxstore.CubeBox) {
+	if err == nil || sb == nil || sb.ID == "" || sandboxMayHoldImageDevice(sb) {
+		return
+	}
+	storage.ReleaseSandboxCubestorImages(sb.ID)
+}
+
 func (l *local) createCubeboxContainer(ctx context.Context, flowOpts *workflow.CreateContext, realReq *cubebox.RunCubeSandboxRequest, sandBox *cubeboxstore.CubeBox) error {
 	sandBox.Volumes = cloneVolumesToSave(realReq.GetVolumes())
 	for i, cntrReq := range realReq.Containers {
@@ -738,7 +760,7 @@ func (l *local) prepareContainerFiles(ctx context.Context, sandBox *cubeboxstore
 
 	if isImageStorageMediaType(containerReq, cubeimages.ImageStorageMediaType_ext4) {
 		if volName := sharedImageVolume(containerReq.GetImage()); volName != "" {
-			devPath, sizeBytes, err := storage.AttachCubestorImageVolume(ctx, volName)
+			devPath, sizeBytes, err := storage.AcquireCubestorImageVolume(ctx, volName, sandBox.ID)
 			if err != nil {
 				return ret.Errorf(errorcode.ErrorCode_PullImageFailed, "attach cubestor image volume %s failed: %v", volName, err)
 			}
@@ -1648,6 +1670,9 @@ func (l *local) runContainer(
 		cubebox.Endpoint.Pid = 0
 		cubebox.Endpoint.PidStartTime = 0
 		if err := l.cubeboxManger.Save(ctx, cubebox, cubes.WithNoEvent); err != nil {
+			// NewTask hasn't run. Restore the prior endpoint so failure cleanup
+			// and the final Save don't treat this intent as a spawned shim.
+			cubebox.Endpoint = endpoint
 			return ret.Err(errorcode.ErrorCode_UpdateLocalMetaDataFailed,
 				fmt.Sprintf("record shim intent for %s: %v", ci.ID, err))
 		}
@@ -2099,22 +2124,25 @@ func (l *local) storeNumaQueues(ctx context.Context, cubebox *cubeboxstore.CubeB
 }
 
 func withRuntimePathOpt(cubebox *cubeboxstore.CubeBox) containerd.NewTaskOpts {
-	var runtimePath string
-	if cubebox.OciRuntime != nil && cubebox.OciRuntime.Path != "" {
-		runtimePath = cubebox.OciRuntime.Path
-	}
+	return containerd.WithRuntimePath(sandboxShimRuntimePath(cubebox))
+}
 
-	if cubebox.LocalRunTemplate != nil {
-		if shim, ok := cubebox.LocalRunTemplate.Componts[templatetypes.CubeComponentCubeShim]; ok {
-			if shim.Component.Path != "" {
-				runtimePath = shim.Component.Path
-			}
+// Task creation and capability lookup must agree on the shim. Only the
+// resolved template binding and node runtime configuration can select it.
+func sandboxShimRuntimePath(cb *cubeboxstore.CubeBox) string {
+	if cb == nil {
+		return ""
+	}
+	if cb.LocalRunTemplate != nil {
+		shim := cb.LocalRunTemplate.Componts[templatetypes.CubeComponentCubeShim]
+		if path := strings.TrimSpace(shim.Component.Path); path != "" {
+			return path
 		}
 	}
-	if p, ok := cubebox.Annotations[constants.AnnotationCubeletInternalRuntimePath]; ok {
-		runtimePath = p
+	if cb.OciRuntime != nil {
+		return strings.TrimSpace(cb.OciRuntime.Path)
 	}
-	return containerd.WithRuntimePath(runtimePath)
+	return ""
 }
 
 func (l *local) genHooksOpts(ctx context.Context, flowOpts *workflow.CreateContext, containerReq *cubebox.ContainerConfig) (oci.SpecOpts, error) {

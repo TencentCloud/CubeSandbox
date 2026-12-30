@@ -257,8 +257,9 @@ fn snapshot_api_command(
     url: &str,
     snapshot_type: SnapshotType,
     memory_vol_url: Option<String>,
+    fork: bool,
 ) -> Result<(), Error> {
-    snapshot_command(socket, "snapshot", url, snapshot_type, memory_vol_url)
+    snapshot_command(socket, "snapshot", url, snapshot_type, memory_vol_url, fork)
 }
 
 fn snapshot_command(
@@ -267,12 +268,14 @@ fn snapshot_command(
     url: &str,
     snapshot_type: SnapshotType,
     memory_vol_url: Option<String>,
+    fork: bool,
 ) -> Result<(), Error> {
     let snapshot_config = SnapshotConfig {
         destination_url: String::from(url),
         snapshot_type,
         memory_vol_url,
         include_memory: true,
+        fork,
     };
 
     simple_api_command(
@@ -298,6 +301,10 @@ fn parse_snapshot_command_args(sub_matches: &ArgMatches) -> (&str, SnapshotType,
     )
 }
 
+fn cancel_snapshot_api_command(socket: &mut UnixStream) -> Result<(), Error> {
+    simple_api_command(socket, "PUT", "cancel-snapshot", None).map_err(Error::ApiClient)
+}
+
 fn restore_api_command(socket: &mut UnixStream, config: &str) -> Result<(), Error> {
     let restore_config = RestoreConfig::parse(config).map_err(Error::Restore)?;
 
@@ -316,7 +323,17 @@ fn pause2snapshot_api_command(
     snapshot_type: SnapshotType,
     memory_vol_url: Option<String>,
 ) -> Result<(), Error> {
-    snapshot_command(socket, "pause2snapshot", url, snapshot_type, memory_vol_url)
+    // The CLI does not offer `--fork` here: the VM is being torn down
+    // anyway, so there is little to gain from deferring the dump, and the
+    // API refuses `fork` for this endpoint.
+    snapshot_command(
+        socket,
+        "pause2snapshot",
+        url,
+        snapshot_type,
+        memory_vol_url,
+        false,
+    )
 }
 
 fn resume_from_snap_api_command(socket: &mut UnixStream, config: &str) -> Result<(), Error> {
@@ -507,8 +524,15 @@ fn do_command(matches: &ArgMatches) -> Result<(), Error> {
             let sub_matches = matches.subcommand_matches("snapshot").unwrap();
             let (snapshot_config, snapshot_type, memory_vol_url) =
                 parse_snapshot_command_args(sub_matches);
-            snapshot_api_command(&mut socket, snapshot_config, snapshot_type, memory_vol_url)
+            snapshot_api_command(
+                &mut socket,
+                snapshot_config,
+                snapshot_type,
+                memory_vol_url,
+                sub_matches.get_flag("fork"),
+            )
         }
+        Some("cancel-snapshot") => cancel_snapshot_api_command(&mut socket),
         Some("restore") => restore_api_command(
             &mut socket,
             matches
@@ -702,8 +726,20 @@ fn main() {
                         .long("memory-vol-url")
                         .help(MEMORY_VOL_URL_HELP)
                         .num_args(1),
+                )
+                .arg(
+                    Arg::new("fork")
+                        .long("fork")
+                        .help(
+                            "Use VmFork: dump guest memory in a forked child \
+                             so the VM resumes immediately. Requires \
+                             MAP_PRIVATE guest memory. Combines with \
+                             --snapshot-type full|incremental.",
+                        )
+                        .action(clap::ArgAction::SetTrue),
                 ),
         )
+        .subcommand(Command::new("cancel-snapshot").about("Cancel an in-progress --fork snapshot"))
         .subcommand(
             Command::new("restore")
                 .about("Restore VM from a snapshot")

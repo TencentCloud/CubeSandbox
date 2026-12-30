@@ -13,6 +13,7 @@ import (
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/stretchr/testify/require"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/volume"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/volume/binary"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/volume/refcount"
@@ -157,14 +158,16 @@ func TestPluginVolumeAttachClassifiesProcessStart(t *testing.T) {
 	require.NoError(t, driver.Init(t.Context(), volume.PluginConfig{BinaryPath: path}))
 	mgr.Register(driver)
 	ctx := namespaces.WithNamespace(t.Context(), "default")
-	const report = "printf '%s\\n' '{\"error\":\"mount rolled back\",\"error_kind\":\"attach_rolled_back\"}'\n"
+	const report = "printf '%s\\n' '{\"error\":\"mount failed\"}'\n"
 	for _, tc := range []struct {
 		name, script       string
 		prior, existing    bool
 		uncertain, settled bool
 	}{
 		{name: "process not started"},
-		{name: "generic failure", script: "exit 1\n", uncertain: true},
+		{name: "generic failure", script: "exit 1\n", settled: true},
+		{name: "error reported with exit 0", script: report + "exit 0\n", settled: true},
+		{name: "undecodable stdout with exit 0", script: "echo mounted\n", uncertain: true},
 		{name: "process killed after printing", script: report + "kill -KILL $$\n", uncertain: true},
 		{name: "clean attach failure", script: report + "exit 1\n", settled: true},
 		{name: "must detach other volumes first", script: report + "exit 1\n", prior: true, settled: true},
@@ -214,6 +217,59 @@ func TestPluginVolumeAttachClassifiesProcessStart(t *testing.T) {
 			require.Equal(t, tc.existing, held)
 		})
 	}
+}
+
+type hotplugFailDriver struct{ volume.VolumePlugin }
+
+func (*hotplugFailDriver) Name() string { return "test-hotplug-fail" }
+func (*hotplugFailDriver) Attach(context.Context, *volume.AttachRequest) (*volume.AttachResult, error) {
+	return nil, &volume.AttachRolledBackError{Cause: errors.New("mount failed")}
+}
+func (*hotplugFailDriver) Close() error { return nil }
+
+func TestHotplugAttachFailureWithExistingVolumesReportsRollback(t *testing.T) {
+	root := t.TempDir()
+	prevStorage := localStorage
+	storeDB, err := utils.NewCubeStoreExt(filepath.Join(root, "db"), "meta.db", 10, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = storeDB.Close() })
+	localStorage = &local{config: &Config{RootPath: root, VolumePluginBaseDir: root}, db: storeDB}
+	t.Cleanup(func() { localStorage = prevStorage })
+
+	rcDB, err := bolt.Open(filepath.Join(root, "volumes.db"), 0600, nil)
+	require.NoError(t, err)
+	rcStore, err := refcount.New(rcDB)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rcDB.Close()) })
+	mgr := volume.Global()
+	mgr.SetRefCountStore(rcStore)
+	driver := &hotplugFailDriver{}
+	mgr.Register(driver)
+	t.Cleanup(func() { mgr.SetRefCountStore(nil) })
+
+	ctx := namespaces.WithNamespace(t.Context(), "default")
+	const sandboxID = "sb-hotplug-existing"
+	require.NoError(t, localStorage.writeBackendFileInfo(ctx, sandboxID, &StorageInfo{
+		SandboxID: sandboxID,
+		Namespace: "default",
+		PluginVolumeBackendInfos: map[string]*PluginVolumeBackendInfo{
+			"vol-existing": {VolumeID: "vol-existing", Driver: "existing-driver", HostPath: "/data/cube-shared/volume/existing"},
+		},
+	}))
+
+	prepared, err := PrepareHotplugPluginVolume(ctx, sandboxID, "default", "vol-new", driver.Name(), "", "/data", false)
+	require.Error(t, err)
+	require.True(t, prepared.RolledBack)
+	require.False(t, prepared.NotStarted)
+	require.Empty(t, prepared.Events)
+
+	info, err := localStorage.readBackendFileInfoRaw(ctx, sandboxID)
+	require.NoError(t, err)
+	require.Contains(t, info.PluginVolumeBackendInfos, "vol-existing")
+	require.NotContains(t, info.PluginVolumeBackendInfos, "vol-new")
+	_, held, err := rcStore.GetRecord("default", "vol-new")
+	require.NoError(t, err)
+	require.False(t, held)
 }
 
 func TestVirtiofsConfig(t *testing.T) {

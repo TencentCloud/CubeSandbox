@@ -56,6 +56,7 @@ _prepare_sdk_import_path()
 from adapters import create_adapter_with_capacity_retry  # noqa: E402
 from framework.capabilities import (  # noqa: E402
     CODE_INTERPRETER,
+    HOST_MOUNT,
     capabilities_for_backend,
     require_capabilities,
 )
@@ -394,6 +395,34 @@ def _volume_plugin_probe(sdk_e2e_config: SdkE2EConfig):
 
 
 @pytest.fixture(autouse=True)
+def host_mount_gate(
+    request: pytest.FixtureRequest,
+    sdk_e2e_config: SdkE2EConfig,
+) -> None:
+    if (
+        not request.config.getoption("--run-e2e")
+        or request.node.get_closest_marker("host_mount") is None
+    ):
+        return
+
+    sdk_backend = request.getfixturevalue("sdk_backend")
+    require_capabilities(sdk_backend, HOST_MOUNT)
+    from framework.host_mount import (
+        HOST_MOUNT_KEY,
+        host_mount_annotation_is_noop,
+        skip_if_host_mount_backend_unavailable,
+        skip_if_host_mount_unavailable,
+    )
+
+    metadata = _create_options_for_node(request.node).get("metadata") or {}
+    if isinstance(metadata, dict) and HOST_MOUNT_KEY in metadata:
+        if host_mount_annotation_is_noop(metadata.get(HOST_MOUNT_KEY)):
+            skip_if_host_mount_backend_unavailable(sdk_backend, sdk_e2e_config)
+            return
+    skip_if_host_mount_unavailable(sdk_backend, sdk_e2e_config)
+
+
+@pytest.fixture(autouse=True)
 def volume_plugin_gate(
     request: pytest.FixtureRequest,
     sdk_e2e_config: SdkE2EConfig,
@@ -465,6 +494,25 @@ def sdk_sandbox(
         sdk_backend,
         *[marker.args[0] for marker in request.node.iter_markers("requires_capability")],
     )
+
+    if HOST_MOUNT in {
+        marker.args[0] for marker in request.node.iter_markers("requires_capability")
+    }:
+        from framework.host_mount import (
+            HOST_MOUNT_KEY,
+            host_mount_annotation_is_noop,
+            skip_if_host_mount_backend_unavailable,
+            skip_if_host_mount_unavailable,
+        )
+
+        metadata = _create_options_for_node(request.node).get("metadata") or {}
+        if isinstance(metadata, dict) and HOST_MOUNT_KEY in metadata:
+            if host_mount_annotation_is_noop(metadata.get(HOST_MOUNT_KEY)):
+                skip_if_host_mount_backend_unavailable(sdk_backend, sdk_e2e_config)
+            else:
+                skip_if_host_mount_unavailable(sdk_backend, sdk_e2e_config)
+        else:
+            skip_if_host_mount_unavailable(sdk_backend, sdk_e2e_config)
 
     if request.node.get_closest_marker("requires_code_interpreter"):
         if CODE_INTERPRETER not in capabilities_for_backend(sdk_backend):

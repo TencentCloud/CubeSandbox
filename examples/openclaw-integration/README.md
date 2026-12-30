@@ -39,7 +39,7 @@ CubeMaster ──► Cubelet ──► KVM MicroVM
 | **Network policy** | Support for allow/deny CIDR lists and full air-gap mode |
 | **Pause & resume** | Snapshot a running sandbox and restore it later (stateful reuse) |
 | **File I/O** | Read and write files inside the sandbox via `sandbox.files` |
-| **Host mount** | Mount a host directory into the sandbox via metadata |
+| **Host mount** | Mount a host directory into the sandbox via metadata (opt-in on CubeMaster) |
 
 ## 3. Prerequisites
 

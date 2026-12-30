@@ -53,6 +53,7 @@ type CubeVSAdapter interface {
 	UpsertTAPDevice(ifindex uint32, ip net.IP, sandboxID string, version uint32, opts cubevs.MVMOptions) error
 	UpsertTAPDeviceMetadata(ifindex uint32, ip net.IP, sandboxID string, version uint32) error
 	UpdateTAPPolicy(ifindex uint32, opts cubevs.MVMOptions) error
+	ConvergeAndBumpPolicy(ifindex uint32) error
 	GetTAPDevice(ifindex uint32) (*cubevs.TAPDevice, error)
 	CleanupTAPPolicy(ifindex uint32) error
 	DeleteTAPDeviceMetadata(ifindex uint32, ip net.IP) error
@@ -90,6 +91,10 @@ func (realCubeVSAdapter) UpsertTAPDeviceMetadata(ifindex uint32, ip net.IP, sand
 
 func (realCubeVSAdapter) UpdateTAPPolicy(ifindex uint32, opts cubevs.MVMOptions) error {
 	return cubevs.UpdateTAPDevicePolicy(ifindex, opts)
+}
+
+func (realCubeVSAdapter) ConvergeAndBumpPolicy(ifindex uint32) error {
+	return cubevs.ConvergeAndBumpPolicyVersion(ifindex)
 }
 
 func (realCubeVSAdapter) GetTAPDevice(ifindex uint32) (*cubevs.TAPDevice, error) {

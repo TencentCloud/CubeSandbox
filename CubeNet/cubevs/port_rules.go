@@ -22,11 +22,12 @@
 //     as an any-port rule.
 //
 // A port rule on the same (host, port, tcp) as an L7 rule is rejected when
-// both are spelled on the same host: the port row and the L7 row share one
-// key, and passthrough would bypass CubeEgress. When they only meet at run
-// time (an L7 domain and a port-ruled IP that DNS resolves it to, or a
-// wildcard and an exact name), mergeAllowOutRow keeps the L7 flag and scheme
-// on the shared row, so L7 wins.
+// both are spelled on the same host. The L7 row is /58 and the port row is
+// /56, but a TCP passthrough on an L7 port would still skip CubeEgress for
+// that flow if the L7 intercept were ever missed, so the combination stays
+// rejected. When they only meet at run time (an L7 domain and a port-ruled
+// IP that DNS resolves it to, or a wildcard and an exact name), the /58 L7
+// row wins the datapath lookup, so L7 wins.
 
 package cubevs
 
@@ -256,8 +257,9 @@ func l7HostPorts(ports []l7PortEntry) map[uint16]struct{} {
 }
 
 // checkPortRuleL7Conflicts rejects a tcp port rule spelled on the same host
-// and port as an L7 rule. Both would write the (ip, port, TCP)/56 key, and a
-// passthrough row there would bypass CubeEgress.
+// and port as an L7 rule. The L7 row is /58 and the port row is /56, but a
+// TCP passthrough on an L7 port would still skip CubeEgress for that flow
+// if the L7 intercept were ever missed, so the combination stays rejected.
 func checkPortRuleL7Conflicts(ipEntries []allowOutPortEntry, domains []dnsPortRule,
 	allowOut []allowOutPolicyEntry, dnsRules []dnsAllowRule) error {
 	l7ByIP := map[uint32]map[uint16]struct{}{}
@@ -307,8 +309,8 @@ func portRuleRows(ip uint32, rules []portRule, expires uint64) []allowOutRow {
 			continue
 		}
 		rows = append(rows, allowOutRow{
-			key: lpmKeyV3{Prefixlen: l7RowPrefixlen, IP: ip, Port: htonsPort(r.port), Proto: r.proto},
-			val: netPolicyValueV3{KeyPrefixlen: l7RowPrefixlen, ExpiresAtNS: expires},
+			key: lpmKeyV3{Prefixlen: l3PortRowPrefixlen, IP: ip, Port: htonsPort(r.port), Proto: r.proto},
+			val: netPolicyValueV3{KeyPrefixlen: l3PortRowPrefixlen, ExpiresAtNS: expires},
 		})
 	}
 	return rows
@@ -325,7 +327,7 @@ func portRuleRowCount(entries []allowOutPortEntry) int {
 // isPortRuleMirrorRow reports whether a mirror row is a port-rule row:
 // an exact /56 row without L7 flags.
 func isPortRuleMirrorRow(e allowMirrorEntry) bool {
-	return e.Prefixlen == l7RowPrefixlen && e.Flags&netPolicyFlagL7Required == 0
+	return e.Prefixlen == l3PortRowPrefixlen && e.Flags&netPolicyFlagL7Required == 0
 }
 
 // ---------------------------------------------------------------------------

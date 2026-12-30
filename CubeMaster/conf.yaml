@@ -15,6 +15,8 @@ common:
   # Local sandbox route freshness; negative disables natural expiry.
   # Positive values below 1s are clamped to 1s.
   sandbox_cache_ttl: 1m
+  # In-process template/snapshot metadata cache TTL (default 1m).
+  # template_cache_ttl: 1m
   # CubeTemplateCenter address for template builds. Can be set here or via
   # CUBE_TEMPLATE_CENTER_ADDR env (env wins). Uncomment and adjust for your
   # deployment; one-click defaults to http://127.0.0.1:8090.
@@ -114,3 +116,9 @@ scheduler:
       - "mem"
       - "template_locality"
       - "realtime_create_num"
+
+# Host directory mounts (disabled by default).
+extra_conf:
+  enable_host_mount: false
+  allowed_host_mount_prefixes:
+    - "/data/shared/"

@@ -61,6 +61,29 @@ grep -q "S3FS_EXTRA_OPTS='-ouse_path_request_style'" "$TMP_DIR/default.yaml" || 
   echo "chart MinIO volume-s3.conf must force path-style s3fs options" >&2
   exit 1
 }
+grep -q 'app.kubernetes.io/component: minio-bucket-init' "$TMP_DIR/default.yaml" || {
+  echo "default render must create the volume bucket on fresh install" >&2
+  exit 1
+}
+grep -q '^    "helm.sh/hook": post-install$' "$TMP_DIR/default.yaml" || {
+  echo "minio-bucket-init must run on post-install only (never on upgrade)" >&2
+  exit 1
+}
+grep -q 'name: MINIO_BUCKET' "$TMP_DIR/default.yaml" || {
+  echo "minio-bucket-init must receive the configured bucket name" >&2
+  exit 1
+}
+grep -qF 'local/$MINIO_BUCKET' "$TMP_DIR/default.yaml" || {
+  echo "minio-bucket-init must create the bucket named by MINIO_BUCKET" >&2
+  exit 1
+}
+
+helm template minio-bucket-custom "$CHART_DIR" $COMMON_SETS \
+  --set-string minio.bucket=custom-volumes > "$TMP_DIR/custom-bucket.yaml"
+grep -q 'value: "custom-volumes"' "$TMP_DIR/custom-bucket.yaml" || {
+  echo "minio-bucket-init must create minio.bucket, not a hardcoded cube-volumes" >&2
+  exit 1
+}
 
 # External S3 requires minio.enabled=false; the two config families do not overlap.
 helm template minio-external "$CHART_DIR" $COMMON_SETS \
@@ -87,6 +110,10 @@ grep -q "S3FS_EXTRA_OPTS='-ouse_path_request_style -oallow_other'" "$TMP_DIR/ext
   echo "volume-s3.conf must quote whitespace-separated extraOpts" >&2
   exit 1
 }
+if grep -q 'app.kubernetes.io/component: minio-bucket-init' "$TMP_DIR/external.yaml"; then
+  echo "external S3 must not run the bundled MinIO bucket init hook" >&2
+  exit 1
+fi
 
 # existingSecret also requires minio.enabled=false and does not create the chart Secret.
 helm template minio-existing "$CHART_DIR" $COMMON_SETS \
@@ -118,6 +145,10 @@ if grep -q 'app.kubernetes.io/component: minio' "$TMP_DIR/off.yaml"; then
 fi
 if grep -q 'app.kubernetes.io/component: volume-s3' "$TMP_DIR/off.yaml"; then
   echo "minio.enabled=false without volumeS3.endpoint must not create volume-s3 Secret" >&2
+  exit 1
+fi
+if grep -q 'app.kubernetes.io/component: minio-bucket-init' "$TMP_DIR/off.yaml"; then
+  echo "minio.enabled=false must not run the bundled MinIO bucket init hook" >&2
   exit 1
 fi
 

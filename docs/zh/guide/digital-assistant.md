@@ -92,6 +92,11 @@ no agent template is registered: register one from the template market (POST /ap
 
 只有"找不到"这一类失败会被这样改写。选中的模板无法使用的其他情况——例如模板存在，但在健康节点上没有就绪副本——会以 HTTP `502` 返回 CubeMaster 的原始信息，其中带有 AgentHub 选中的模板 ID。请在 CubeSandbox 中检查该模板，或显式传入 `templateId`。
 
+## 状态管理模式
+
+- **完整快照型（默认）：** 将助手状态保存在沙箱 rootfs 中，无需开启 host-mount，开箱即用。
+- **文件共享型：** 通过 host-mount 将 OpenClaw 状态保存在宿主机上。由于全新安装默认关闭 host-mount，使用前需先在 CubeMaster 中开启 `extra_conf.enable_host_mount: true`（Helm：`hostMount.enabled=true`）。Kubernetes 部署还需保证 CubeOps Pod 与计算节点共享 `/data/shared`。
+
 ## 环境变量
 
 ### AgentHub 数据库

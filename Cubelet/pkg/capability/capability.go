@@ -38,11 +38,18 @@ const (
 	CapUpdateRollbackSnapshot = "update.rollback_snapshot"
 	// CapUpdatePauseToSnapshot is `PauseToSnapshot`.
 	CapUpdatePauseToSnapshot = "update.pause_to_snapshot"
+	// CapUpdatePauseToSnapshotKeepVM is `PauseToSnapshot` with keep_vm=true:
+	// the shim leaves the paused VM alive so Cubelet can delete it on success
+	// or resume it when a post-freeze step fails.
+	CapUpdatePauseToSnapshotKeepVM = "update.pause_to_snapshot.keep_vm"
 	// CapErrorsCoded means failures carry a stable `code: message` prefix.
 	CapErrorsCoded = "errors.coded"
 	// CapExtHotplugVirtioFS is the shim extension socket HotplugVirtioFs.
 	// A sandbox whose shim does not declare it cannot attach a volume at runtime.
 	CapExtHotplugVirtioFS = "ext.hotplug_virtiofs"
+	// CapExtSnapshotFork is the shim extension SnapshotPause/Snapshot/
+	// SnapshotResume RPCs, backed by the VMM fork-based snapshot dump.
+	CapExtSnapshotFork = "ext.snapshot_fork"
 	// CapRootfsResize means the shim supports explicit per-disk create-time online
 	// rootfs resize (`need_resize`) on both snapshot restore and cold boot.
 	CapRootfsResize = "rootfs.resize"
@@ -69,6 +76,9 @@ const (
 	ErrCodeUnknownAction = "shim_error_unknown_action"
 	// ErrCodePauseBusy prefixes a Pause (or rollback) refusal caused by open exec sessions.
 	ErrCodePauseBusy = "shim_error_pause_busy"
+	// ErrCodePauseRolledBack prefixes a keep_vm PauseToSnapshot failure after
+	// the shim resumed the guest: the sandbox is still RUNNING and retryable.
+	ErrCodePauseRolledBack = "shim_error_pause_rolled_back"
 	// HotplugVirtioFs failures use these prefixes, then ": " and the reason.
 	ErrCodeHotplugInvalidArgument = "shim_error_hotplug_invalid_argument"
 	ErrCodeHotplugNotRunning      = "shim_error_hotplug_not_running"

@@ -7,6 +7,7 @@ package sandbox
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -25,6 +26,16 @@ const (
 	// host-mount requests are silently dropped.
 	AnnotationHostDirMount = "host-mount"
 )
+
+var errHostMountDisabled = errors.New("host-mount is disabled: set extra_conf.enable_host_mount to true in CubeMaster configuration")
+
+// requireHostMountEnabled gates host-mount on new create requests.
+func requireHostMountEnabled() error {
+	if config.HostMountEnabled() {
+		return nil
+	}
+	return errHostMountDisabled
+}
 
 type HostDirMountOption struct {
 	HostPath string `json:"hostPath"`
@@ -75,12 +86,19 @@ func CreateRequestHasHostMount(req *types.CreateCubeSandboxReq) bool {
 }
 
 func injectHostDirMounts(ctx context.Context, req *types.CreateCubeSandboxReq) error {
+	// Reject non-empty (including malformed) host-mount requests before parsing when disabled.
+	if createRequestHasHostMount(req) {
+		if err := requireHostMountEnabled(); err != nil {
+			return err
+		}
+	}
 	if req.Annotations == nil {
 		log.G(ctx).Infof("[hostdir] no annotations, skip")
 		return nil
 	}
 	raw, ok := req.Annotations[AnnotationHostDirMount]
-	if !ok || strings.TrimSpace(raw) == "" {
+	raw = strings.TrimSpace(raw)
+	if !ok || raw == "" || raw == "[]" || strings.EqualFold(raw, "null") {
 		log.G(ctx).Infof("[hostdir] annotation %q absent or empty, skip", AnnotationHostDirMount)
 		return nil
 	}

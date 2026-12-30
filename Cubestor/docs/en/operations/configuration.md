@@ -79,6 +79,8 @@ Notes on `max-io-size`:
 | `reclaim-low` | 10% of local filesystem capacity, minimum 1 GiB (capped at 25% below 4 GiB) | Level-2 [reclaim](../design/reclaim.md) low watermark. An explicit positive MiB value overrides the default, including its floor/cap. |
 | `reclaim-high` | twice the effective low watermark | High watermark in MiB; must exceed low |
 | `reclaim-interval` | 60 seconds | Scheduled reclaim scan interval. Level 2 also checks local free space every second between scans. |
+| `reclaim-orphan-grace` | 600 seconds | Minimum time a local volume must stay continuously absent from a healthy shared mount before daemon level-1 reclaim deletes it as an orphan (`0` disables the grace wait; level-2 synced eviction is never delayed). |
+| `shared-io-timeout` | 0 (unlimited) | Maximum seconds `cubestord` retries shared I/O across FUSE restarts/remounts or plugin/gRPC outages before returning `EIO`. `0` waits until recovery or daemon shutdown. When `shared-io-timeout = 0`, control-plane `open`/`list` retries stay bounded at 10s so attach/reconnect handshakes fail promptly and release local locks (positive values apply as configured). Note: in-process recovery only applies within the deployment orchestrator's restart/liveness window (for example, systemd `cubestor-mount.sh` and Kubernetes `livenessProbe` thresholds). |
 | `local-*` limits | 0 | Process-wide local IOPS and bandwidth limits |
 | `shared-*` limits | 0 | Process-wide shared IOPS and bandwidth limits |
 

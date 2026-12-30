@@ -202,7 +202,7 @@ cubestorcli -c "$cfg" info --name remote-child
 
 只把卷变大。新大小必须是块大小的整数倍。缩小、大小不变、未对齐，以及卷正被打开，都会失败。
 
-overlay 同时扩大 local 和 shared，并且要求两边当前的块大小、分段布局和虚拟大小一致。local 后端用 `cubestorcli local resize --dir DIR --name NAME --size SIZE`，只扩大这一个文件。
+overlay 采用两阶段 prepare-then-commit 同时扩大 local 和 shared，正常情况下要求两边当前的块大小、分段布局和虚拟大小一致。若上一次 overlay `resize` 在提交 shared header 后中断（`shared > local`），使用不小于已提交 shared 大小的 `--size` 重跑 `resize` 会继续完成扩容（小于已提交大小的缩容以及 `local > shared` 仍会拒绝）。local 后端用 `cubestorcli local resize --dir DIR --name NAME --size SIZE`，只扩大这一个文件。
 
 已有 chunk 的块容量和数据位置不变。新的虚拟范围超过当前容量时，追加稀疏的新 chunk。header 只更新 `virtual_size` 和 `chunk_count`。布局见 [卷格式](../design/volume-format.md)。
 
@@ -223,6 +223,10 @@ overlay 把 local 的改动发布到 shared。`sync` 不会把本地缓存覆盖
 
 已经发布过的 local 不能再次 sync，需要先 clone。
 
+**一致性约束**：
+- **调用方需保证无活跃写者**：执行 `sync` 前必须先停止卷上的所有写入并刷盘（例如先冻结/切只读或先从克隆出的不可变快照卷发布）。允许在仅有只读会话打开的情况下执行在线 `sync`（live sync）；发布完成后 `cubestord` 会通过共享映射的本地头立即观测到 `SYNCED` 并以 `EROFS` 拒绝后续设备写入，但不支持边写边 `sync`。
+- **共享基线不可变且卷名不复用**：已发布为 `FULL` 的共享基线对集群内所有节点视为不可变对象；不得通过删除重建或外部覆写复用同名共享卷，否则其他节点缓存的元数据与已打开句柄会因卷头身份校验（UUID/大小）失败而拒绝访问。
+
 ### delete
 
 `cubestorcli delete --name NAME`
@@ -233,9 +237,13 @@ overlay 删除 local 和 shared。`--name` 可以重复。正在被打开或映�
 
 `cubestorcli reclaim [--level 0|1|2]`
 
-只对 overlay。默认 level 2。level 0 只列出候选。level 2 使用 `--reclaim-low` / `--reclaim-high`，未配置时按文件系统大小计算。回收会跳过仍带旧版 `FALLBACK` 标记的卷，详见[本地空间回收](../design/reclaim.md)。
+> **警告：不指定 `--level` 时默认执行级别 2，会实际删除文件。** 级别 1 和 2 都可能将缺少同名共享基线的本地卷当作孤儿卷立即删除，包括 `UNSYNCED` 卷，导致未同步写入永久丢失。CLI 不使用守护进程的启动挂载指纹，也不等待默认 600 秒的观察期。
 
-回收只会丢失本地覆盖值，共享基线上的模板仍保留。下次 `prepare` 或 `attach` 自动重建本地层时默认采用原模板。如需恢复本机特有的设置，在 `attach` 前显式传给 `prepare`。
+日常回收建议交给守护进程。手动清理前，先确认 `shared-dir` 指向预期存储且能正常访问。仅确认目录存在不够：JuiceFS 卸载后，底层空目录仍可能可访问。再用相同配置执行 `cubestorcli reclaim --level 0`，只列出候选，不删除文件。若无法确认挂载目标，或发现本应存在的共享卷被列为 `orphan`，请停止操作。
+
+仅适用于 overlay。级别 2 使用 `--reclaim-low` / `--reclaim-high`，未配置时按文件系统大小计算。回收会跳过仍带旧版 `FALLBACK` 标记的卷，详见[本地空间回收](../design/reclaim.md)。
+
+回收会删除本地覆盖值。若共享基线仍在，下次 `prepare` 或 `attach` 自动重建本地层时默认采用共享基线上的原模板。如需恢复本机特有的设置，在 `attach` 前显式传给 `prepare`。
 
 ### mark-shared
 

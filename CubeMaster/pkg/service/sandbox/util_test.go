@@ -211,6 +211,7 @@ func Test_checkAndGetHostDirVolumeSource(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			enableHostMountForTest(t)
 			if tt.wantPanic {
 				assert.Panics(t, func() {
 					_ = checkAndGetHostDirVolumeSource(tt.args.src, tt.args.out)

@@ -2998,6 +2998,39 @@ restore_volume_plugin_config_from_upgrade_backup() {
   done
 }
 
+# restore_host_mount_config_from_upgrade_backup: preserve extra_conf.enable_host_mount across upgrades.
+restore_host_mount_config_from_upgrade_backup() {
+  local install_prefix="$1"
+  local install_mode="$2"
+  local backup_dir="$3"
+  local rel src dst cli
+
+  [[ "${install_mode}" == "upgrade" ]] || return 0
+
+  rel="CubeMaster/conf.yaml"
+  dst="${install_prefix}/${rel}"
+  [[ -f "${dst}" ]] || return 0
+
+  if [[ -z "${backup_dir}" || ! -d "${backup_dir}" ]]; then
+    log "WARNING: no upgrade backup directory; leaving packaged host-mount switch in ${rel}"
+    return 0
+  fi
+  src="${backup_dir}/${rel}"
+  if [[ ! -f "${src}" ]]; then
+    log "WARNING: no backed-up ${rel}; leaving packaged host-mount switch"
+    return 0
+  fi
+
+  cli="${install_prefix}/CubeMaster/bin/cubemastercli"
+  [[ -f "${cli}" ]] || die "cannot preserve host-mount switch: ${cli} is missing"
+  chmod +x "${cli}" 2>/dev/null || true
+  [[ -x "${cli}" ]] || die "cannot preserve host-mount switch: ${cli} is not executable"
+  if ! "${cli}" config stage --staged="${dst}" --installed="${src}"; then
+    die "failed to preserve host-mount switch from ${src}"
+  fi
+  log "preserved host-mount switch from upgrade backup (${src})"
+}
+
 # seed_volume_plugin_config: create volume-cos.conf from the shipped example on
 # first install; skip when the file already exists (including after restore).
 seed_volume_plugin_config() {

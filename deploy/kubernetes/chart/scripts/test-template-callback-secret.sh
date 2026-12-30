@@ -10,6 +10,7 @@ render() {
   "${HELM:-helm}" template callback "$chart" \
     --set-string mysql.password=test --set-string mysql.rootPassword=test \
     --set-string redis.password=test \
+    --set hostMount.enabled=false \
     --set cubeEgress.ca.mode=existingSecret,cubeEgress.ca.existingSecret=test-ca \
     --set cubeProxy.tls.mode=existingSecret,cubeProxy.tls.existingSecret=test-tls \
     "$@" >"$tmp/rendered.yaml"

@@ -41,8 +41,8 @@ use super::uapi::{
     UBLK_IO_F_FUA, UBLK_IO_F_NOUNMAP, UBLK_IO_OP_FLUSH, UBLK_IO_OP_READ, UBLK_IO_OP_WRITE,
     UBLK_IO_OP_WRITE_ZEROES, UBLK_U_IO_COMMIT_AND_FETCH_REQ, UBLK_U_IO_FETCH_REQ,
 };
-use crate::core::{IoFlags, Session};
-use crate::io_util::{lock_unpoison, AlignedBuf};
+use crate::core::{IoFlags, ReadCache, Session};
+use crate::io_util::{lock_unpoison, AlignedBuf, DIRECT_IO_ALIGN};
 use crate::observe;
 use crate::ratelimit::{DeferGuard, ForceChargeGuard};
 
@@ -726,12 +726,51 @@ fn flush_ring_if_nonempty(ring: &mut IoUring) {
     }
 }
 
-#[inline]
-fn flush_ring_if_batch_full(ring: &mut IoUring) {
-    if ring.submission().len() >= COMMIT_SUBMIT_BATCH {
-        if let Err(err) = submit_retry_eintr(ring) {
-            observe::error(format_args!("ublk worker batch submit: {err}"));
+/// Keep cold replies in disjoint slices of the worker's existing scratch
+/// buffer until their COMMIT_AND_FETCH batch is submitted. Never wait for
+/// more requests to fill a batch, or carry work across a blocking ring wait.
+struct WorkerBuf {
+    data: AlignedBuf,
+    used: usize,
+    fills: Vec<(std::ops::Range<usize>, Arc<dyn Session>, ReadCache)>,
+}
+
+impl WorkerBuf {
+    fn new() -> Self {
+        Self {
+            data: AlignedBuf::new(DEFAULT_BUF_CAP),
+            used: 0,
+            fills: Vec::with_capacity(COMMIT_SUBMIT_BATCH),
         }
+    }
+
+    fn retain_reply(&mut self, len: usize, session: Arc<dyn Session>, fill: ReadCache) {
+        let end = self.used + len;
+        self.fills.push((self.used..end, session, fill));
+        self.used = end.next_multiple_of(DIRECT_IO_ALIGN);
+    }
+
+    fn submit(&mut self, ring: &mut IoUring) {
+        flush_ring_if_nonempty(ring);
+        if !self.fills.is_empty() {
+            // A failed or partial submit leaves SQEs for the normal retry.
+            // Drop optional fills instead of caching before delivery.
+            self.finish_batch(ring.submission().is_empty());
+        }
+    }
+
+    fn finish_batch(&mut self, submitted: bool) {
+        let _defer = DeferGuard::enter();
+        for (range, session, fill) in self.fills.drain(..) {
+            if submitted {
+                let started = crate::perf::enabled().then(Instant::now);
+                session.finish_read_cache(fill, &self.data[range]);
+                if let Some(started) = started {
+                    crate::perf::record_batched_copyup(started.elapsed());
+                }
+            }
+        }
+        self.used = 0;
     }
 }
 
@@ -766,7 +805,7 @@ fn worker_main(worker_id: usize, handle: Arc<WorkerHandle>, ready_tx: SyncSender
     let _ = ready_tx.send(Ok(()));
 
     let mut slots = SlotTable::new();
-    let mut io_buf = AlignedBuf::new(DEFAULT_BUF_CAP);
+    let mut io_buf = WorkerBuf::new();
     let mut cqes: Vec<(u64, i32)> = Vec::with_capacity(256);
     let mut due_tokens: Vec<u64> = Vec::with_capacity(64);
 
@@ -817,8 +856,10 @@ fn worker_main(worker_id: usize, handle: Arc<WorkerHandle>, ready_tx: SyncSender
             );
         }
 
+        if !io_buf.fills.is_empty() || timer_triggered {
+            io_buf.submit(&mut ring);
+        }
         if timer_triggered {
-            flush_ring_if_nonempty(&mut ring);
             due_tokens.clear();
             timer.expire(&mut due_tokens);
             for &token in &due_tokens {
@@ -831,6 +872,9 @@ fn worker_main(worker_id: usize, handle: Arc<WorkerHandle>, ready_tx: SyncSender
                     token,
                     true,
                 );
+            }
+            if !io_buf.fills.is_empty() {
+                io_buf.submit(&mut ring);
             }
             if !handle.stop.load(Ordering::Acquire) {
                 if let Err(err) = arm_poll(&mut ring, timer.fd.as_raw_fd(), TIMER_TOKEN) {
@@ -918,7 +962,7 @@ fn process_mailbox(
     ring: &mut IoUring,
     slots: &mut SlotTable,
     timer: &mut LocalTimer,
-    io_buf: &mut AlignedBuf,
+    io_buf: &mut WorkerBuf,
     due_tokens: &mut Vec<u64>,
 ) {
     loop {
@@ -973,7 +1017,7 @@ fn process_mailbox(
                 for &token in due_tokens.iter() {
                     retry_deferred_token(handle, ring, slots, timer, io_buf, token, false);
                 }
-                let _ = submit_retry_eintr(ring);
+                io_buf.submit(ring);
             }
             WorkerCmd::ForceDropDevice { dev_id, reply } => {
                 due_tokens.clear();
@@ -1009,7 +1053,7 @@ fn handle_io_cqe(
     ring: &mut IoUring,
     slots: &mut SlotTable,
     timer: &mut LocalTimer,
-    io_buf: &mut AlignedBuf,
+    io_buf: &mut WorkerBuf,
     token: u64,
     cqe_res: i32,
 ) {
@@ -1040,57 +1084,13 @@ fn handle_io_cqe(
                     return;
                 }
             };
-            let is_sync_op = desc.op() == UBLK_IO_OP_FLUSH || desc.has_flag(UBLK_IO_F_FUA);
-            if is_sync_op {
-                // Deliver earlier fast completions before blocking in fdatasync.
-                flush_ring_if_nonempty(ring);
-            }
             let allow_defer = !slot.dev.stopping.load(Ordering::Acquire);
-            let mut perf_req = crate::perf::begin_request(crate::perf::op_from_ublk(desc.op()));
-            match execute_desc(&slot.dev, slot.q_id, tag, desc, io_buf, allow_defer) {
-                ExecOutcome::Done(result) => {
-                    let commit_res = {
-                        let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
-                        submit_io_cmd(
-                            ring,
-                            slot.dev.char_fd.as_raw_fd(),
-                            UBLK_U_IO_COMMIT_AND_FETCH_REQ,
-                            slot.q_id,
-                            tag,
-                            result,
-                            token,
-                        )
-                    };
-                    if let Err(err) = commit_res {
-                        perf_req.cancel();
-                        observe::error(format_args!(
-                            "ublk dev {} q {} tag {} commit failed: {err}",
-                            slot.dev.dev_id, slot.q_id, tag
-                        ));
-                        slot.in_flight = slot.in_flight.saturating_sub(1);
-                        slot.in_flight == 0
-                    } else {
-                        {
-                            let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
-                            if is_sync_op {
-                                flush_ring_if_nonempty(ring);
-                            } else {
-                                flush_ring_if_batch_full(ring);
-                            }
-                        }
-                        perf_req.finish();
-                        false
-                    }
-                }
-                ExecOutcome::Throttle(wait) => {
-                    timer.schedule(token, wait, perf_req.suspend_for_throttle());
-                    false
-                }
-            }
+            execute_and_commit(slot, ring, timer, token, desc, io_buf, allow_defer, None)
         }
     };
 
     if retire {
+        io_buf.submit(ring);
         retire_slot(handle, slots, slot_id);
     }
 }
@@ -1100,7 +1100,7 @@ fn retry_deferred_token(
     ring: &mut IoUring,
     slots: &mut SlotTable,
     timer: &mut LocalTimer,
-    io_buf: &mut AlignedBuf,
+    io_buf: &mut WorkerBuf,
     token: u64,
     allow_defer: bool,
 ) {
@@ -1117,58 +1117,86 @@ fn retry_deferred_token(
             Some(d) => d,
             None => return,
         };
-        let is_sync_op = desc.op() == UBLK_IO_OP_FLUSH || desc.has_flag(UBLK_IO_F_FUA);
-        if is_sync_op {
-            flush_ring_if_nonempty(ring);
-        }
         let defer = allow_defer && !slot.dev.stopping.load(Ordering::Acquire);
-        let mut perf_req =
-            crate::perf::resume_request(crate::perf::op_from_ublk(desc.op()), prior_perf);
-        match execute_desc(&slot.dev, slot.q_id, tag, desc, io_buf, defer) {
-            ExecOutcome::Done(result) => {
-                let commit_res = {
-                    let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
-                    submit_io_cmd(
-                        ring,
-                        slot.dev.char_fd.as_raw_fd(),
-                        UBLK_U_IO_COMMIT_AND_FETCH_REQ,
-                        slot.q_id,
-                        tag,
-                        result,
-                        token,
-                    )
-                };
-                if let Err(err) = commit_res {
-                    perf_req.cancel();
-                    observe::error(format_args!(
-                        "ublk dev {} q {} tag {} deferred commit failed: {err}",
-                        slot.dev.dev_id, slot.q_id, tag
-                    ));
-                    slot.in_flight = slot.in_flight.saturating_sub(1);
-                    slot.in_flight == 0
-                } else {
-                    {
-                        let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
-                        if is_sync_op {
-                            flush_ring_if_nonempty(ring);
-                        } else {
-                            flush_ring_if_batch_full(ring);
-                        }
-                    }
-                    perf_req.finish();
-                    false
-                }
-            }
-            ExecOutcome::Throttle(wait) => {
-                timer.schedule(token, wait, perf_req.suspend_for_throttle());
-                false
-            }
-        }
+        execute_and_commit(slot, ring, timer, token, desc, io_buf, defer, prior_perf)
     };
 
     if retire {
+        io_buf.submit(ring);
         retire_slot(handle, slots, slot_id);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_and_commit(
+    slot: &mut QueueSlot,
+    ring: &mut IoUring,
+    timer: &mut LocalTimer,
+    token: u64,
+    desc: UblkIoDesc,
+    io_buf: &mut WorkerBuf,
+    allow_defer: bool,
+    prior_perf: Option<crate::perf::DeferredPerf>,
+) -> bool {
+    let (_, _, tag) = decode_io_token(token);
+    let sync = desc.op() == UBLK_IO_OP_FLUSH || desc.has_flag(UBLK_IO_F_FUA);
+    let len = (desc.nr_sectors as usize).saturating_mul(512);
+    if sync || (io_buf.used != 0 && len > io_buf.data.len().saturating_sub(io_buf.used)) {
+        io_buf.submit(ring);
+    }
+    let mut perf_req =
+        crate::perf::resume_request(crate::perf::op_from_ublk(desc.op()), prior_perf);
+    if matches!(desc.op(), UBLK_IO_OP_READ | UBLK_IO_OP_WRITE)
+        && len <= slot.dev.max_io_bytes as usize
+        && len > io_buf.data.len()
+    {
+        io_buf.data.resize(len, 0);
+    }
+    let mut cache = None;
+    let result = match execute_desc(
+        &slot.dev,
+        slot.q_id,
+        tag,
+        desc,
+        &mut io_buf.data[io_buf.used..],
+        allow_defer,
+        &mut cache,
+    ) {
+        ExecOutcome::Done(result) => result,
+        ExecOutcome::Throttle(wait) => {
+            timer.schedule(token, wait, perf_req.suspend_for_throttle());
+            return false;
+        }
+    };
+    let commit = {
+        let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
+        submit_io_cmd(
+            ring,
+            slot.dev.char_fd.as_raw_fd(),
+            UBLK_U_IO_COMMIT_AND_FETCH_REQ,
+            slot.q_id,
+            tag,
+            result,
+            token,
+        )
+    };
+    if let Err(err) = commit {
+        perf_req.cancel();
+        observe::error(format_args!(
+            "ublk dev {} q {} tag {} commit failed: {err}",
+            slot.dev.dev_id, slot.q_id, tag
+        ));
+        slot.in_flight = slot.in_flight.saturating_sub(1);
+        return slot.in_flight == 0;
+    }
+    if let Some(fill) = cache {
+        io_buf.retain_reply(len, Arc::clone(&slot.dev.session), fill);
+    }
+    perf_req.finish();
+    if sync || ring.submission().len() >= COMMIT_SUBMIT_BATCH || io_buf.used >= io_buf.data.len() {
+        io_buf.submit(ring);
+    }
+    false
 }
 
 enum ExecOutcome {
@@ -1181,8 +1209,9 @@ fn execute_desc(
     q_id: u16,
     tag: u16,
     desc: UblkIoDesc,
-    io_buf: &mut AlignedBuf,
+    io_buf: &mut [u8],
     allow_defer: bool,
+    cache: &mut Option<ReadCache>,
 ) -> ExecOutcome {
     let op = desc.op();
     let offset = desc.start_sector.saturating_mul(512);
@@ -1225,26 +1254,21 @@ fn execute_desc(
                 )
             } else {
                 let n = len as usize;
-                if io_buf.len() < n {
-                    io_buf.resize(n, 0);
-                }
-                match dev.session.pread(&mut io_buf[..n], offset, flags) {
-                    Ok(()) => {
-                        let copy_off = user_copy_offset(q_id, tag, 0);
-                        let copy_res = {
-                            let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
-                            user_copy_write(dev.char_fd.as_raw_fd(), &io_buf[..n], copy_off)
-                        };
-                        match copy_res {
-                            Ok(()) => (0, Ok(len as i32)),
-                            Err(err) => (
-                                0,
-                                Err(crate::core::Error::from_io("ublk user_copy write", err)),
-                            ),
-                        }
-                    }
-                    Err(err) => (0, Err(err)),
-                }
+                let read = dev
+                    .session
+                    .pread_for_reply(&mut io_buf[..n], offset, flags)
+                    .and_then(|fill| {
+                        let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
+                        user_copy_write(
+                            dev.char_fd.as_raw_fd(),
+                            &io_buf[..n],
+                            user_copy_offset(q_id, tag, 0),
+                        )
+                        .map_err(|err| crate::core::Error::from_io("ublk user_copy write", err))?;
+                        *cache = fill;
+                        Ok(len as i32)
+                    });
+                (0, read)
             }
         }
         UBLK_IO_OP_WRITE => {
@@ -1261,9 +1285,6 @@ fn execute_desc(
                 (1, Err(err))
             } else {
                 let n = len as usize;
-                if io_buf.len() < n {
-                    io_buf.resize(n, 0);
-                }
                 let copy_off = user_copy_offset(q_id, tag, 0);
                 let copy_res = {
                     let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
@@ -1405,6 +1426,76 @@ mod unit_tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
+
+    #[test]
+    fn batch_retains_distinct_aligned_replies_only_until_submission() {
+        struct RecordingSession {
+            seen: Mutex<Vec<(usize, u8)>>,
+        }
+
+        impl Session for RecordingSession {
+            fn info(&self) -> crate::core::SessionInfo {
+                unreachable!()
+            }
+            fn volume_stats(&self) -> &crate::stats::VolumeStats {
+                unreachable!()
+            }
+            fn pread(&self, _: &mut [u8], _: u64, _: IoFlags) -> crate::core::Result<()> {
+                unreachable!()
+            }
+            fn finish_read_cache(&self, cache: ReadCache, buf: &[u8]) {
+                let (want_len, want_val) = cache.take::<(usize, u8)>().unwrap();
+                assert_eq!(buf.len(), want_len);
+                assert!(buf.iter().all(|&b| b == want_val));
+                lock_unpoison(&self.seen).push((want_len, want_val));
+            }
+            fn pwrite(&self, _: &[u8], _: u64, _: IoFlags) -> crate::core::Result<()> {
+                unreachable!()
+            }
+            fn flush(&self) -> crate::core::Result<()> {
+                unreachable!()
+            }
+            fn flush_cache(&self) -> crate::core::Result<()> {
+                unreachable!()
+            }
+            fn write_zeroes(&self, _: u64, _: u32, _: IoFlags) -> crate::core::Result<()> {
+                unreachable!()
+            }
+            fn extents(
+                &self,
+                _: u64,
+                _: u32,
+                _: IoFlags,
+                _: &mut Vec<crate::core::Extent>,
+            ) -> crate::core::Result<()> {
+                unreachable!()
+            }
+        }
+
+        let session = Arc::new(RecordingSession {
+            seen: Mutex::new(Vec::new()),
+        });
+        let dyn_session: Arc<dyn Session> = session.clone();
+        let mut buf = WorkerBuf::new();
+        for (len, value) in [(512, 1u8), (4096, 2), (4608, 3)] {
+            let start = buf.used;
+            assert_eq!(start % DIRECT_IO_ALIGN, 0);
+            buf.data[start..start + len].fill(value);
+            buf.retain_reply(len, Arc::clone(&dyn_session), ReadCache::new((len, value)));
+        }
+        assert!(lock_unpoison(&session.seen).is_empty());
+        buf.finish_batch(true);
+        assert_eq!(
+            *lock_unpoison(&session.seen),
+            vec![(512, 1), (4096, 2), (4608, 3)]
+        );
+        assert_eq!(buf.used, 0);
+        buf.retain_reply(512, dyn_session, ReadCache::new((512usize, 9u8)));
+        buf.finish_batch(false);
+        assert_eq!(lock_unpoison(&session.seen).len(), 3);
+        assert_eq!(buf.used, 0);
+        assert!(buf.fills.is_empty());
+    }
 
     #[test]
     fn drain_signal_waits_for_resource_drop_before_waking() {

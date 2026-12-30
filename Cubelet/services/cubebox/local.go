@@ -238,6 +238,9 @@ func init() {
 			if err := storage.RecoverCubestorMemory(); err != nil {
 				return nil, fmt.Errorf("recover cubestor memory: %w", err)
 			}
+			if err := storage.RecoverCubestorImage(); err != nil {
+				return nil, fmt.Errorf("recover cubestor image: %w", err)
+			}
 			virtiofs.Init(config.StatePath)
 			runc.Init(config.RootPath)
 			taskio.Init(taskio.FIFODir(config.StatePath))

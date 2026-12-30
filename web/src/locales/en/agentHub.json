@@ -308,8 +308,7 @@
         "comingSoon": "Coming soon"
       }
     },
-    "templateHint": "Choose a published digital assistant template, or keep the system default.",
-    "templateLoading": "Loading templates...",
+    "templateHint": "Select a registered or published assistant template before creating an assistant.",
     "templateSelected": "Assistant template selected: {{templateId}}",
     "templateFields": {
       "model": "Model",
@@ -318,15 +317,19 @@
       "sourceAgent": "Source assistant",
       "createdAt": "Published at"
     },
-    "templateOptions": {
-      "default": "System default template"
+    "templateStatus": {
+      "loading": "Loading templates...",
+      "error": "Could not load templates. Please retry.",
+      "empty": "No assistant templates are available. Register one from the template market or publish one from an existing assistant.",
+      "unselected": "Select an assistant template",
+      "unavailable": "The selected template is no longer available. Please select another template."
     },
-    "persistenceHint": "Full Snapshot captures the whole Sandbox. File Sharing persists OpenClaw files on the host and snapshots/clones copy only that shared file state.",
+    "persistenceHint": "Full Snapshot captures the whole Sandbox and does not need host-mount. File Sharing persists OpenClaw files on the host and requires CubeMaster extra_conf.enable_host_mount=true.",
     "persistenceInheritedHint": "A digital assistant template is selected, so the state mode is inherited from the template.",
     "persistenceOptions": {
       "sharedFiles": {
         "title": "File Sharing",
-        "description": "Mount OpenClaw files from the host, suitable for long-lived sessions, config, and managed credential state."
+        "description": "Mount OpenClaw files from the host. Requires CubeMaster host-mount to be enabled; otherwise create and clone fail."
       },
       "fullSnapshot": {
         "title": "Full Snapshot",
@@ -349,7 +352,8 @@
     "actions": {
       "cancel": "Cancel",
       "submit": "Create",
-      "submitting": "Incubating…"
+      "submitting": "Incubating…",
+      "retryTemplates": "Retry"
     },
     "errors": {
       "nameRequired": "Please name your assistant",

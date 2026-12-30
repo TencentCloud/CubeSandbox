@@ -440,9 +440,10 @@ with Sandbox.create(
 
 - **Host directory mounts** go through `metadata["host-mount"]` (a JSON-encoded list of
   `{hostPath, mountPath, readOnly}` descriptors), so the agent reads/writes shared host data
-  directly without round-tripping through `files.write`. Note that `hostPath` must live under an
-  **allowed prefix** (by default `/data/shared/`; extend `allowed_host_mount_prefixes` in
-  CubeMaster's config to use other paths):
+  directly without round-tripping through `files.write`. The feature is **disabled by default**:
+  set CubeMaster `extra_conf.enable_host_mount: true` (Helm: `hostMount.enabled=true`).
+  `hostPath` must live under an **allowed prefix** (by default `/data/shared/`; extend
+  `allowed_host_mount_prefixes` in CubeMaster's config to use other paths):
 
 ```python
 import json

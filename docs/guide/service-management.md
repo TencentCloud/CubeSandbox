@@ -267,6 +267,19 @@ sudo systemctl restart cube-sandbox-cubemaster.service
 
 For relevant details, see [Sandbox lifecycle — Operational Notes](lifecycle.md#cluster-default-idle-timeout-default_timeout_insec).
 
+### Host directory mounts {#host-mount}
+
+Host directory mounts (`metadata["host-mount"]`) are **disabled by default**. To enable them, edit `extra_conf` in `CubeMaster/conf.yaml` and restart CubeMaster:
+
+```yaml
+extra_conf:
+  enable_host_mount: true
+  allowed_host_mount_prefixes:
+    - "/data/shared/"
+```
+
+This setting only applies to newly created sandboxes; existing sandboxes keep their mounts across pause/resume and restart. On Kubernetes, set `hostMount.enabled: true` in Helm values — see [Helm Install](kubernetes/install.md).
+
 ## Reading logs
 
 CubeSandbox has multiple log sources, including component-specific in-container logs. The two primary host-side entry points are:

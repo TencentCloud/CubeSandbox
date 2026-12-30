@@ -51,6 +51,7 @@ clap = { version = "4.4.7", features = ["cargo"] }
 
 
 [dev-dependencies]
+block_util = { path = "block_util" }
 dirs = "4.0.0"
 net_util = { path = "net_util" }
 once_cell = "1.16.0"

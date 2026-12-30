@@ -319,6 +319,11 @@ password, `bucket`, path-style s3fs options) — same model as one-click
 `CUBE_S3_*` after local MinIO. Leave `minio.rootPassword` empty to generate a
 password on first install (reused from the existing Secret on upgrade).
 
+On a fresh install (not on upgrades), a `post-install` hook creates
+`minio.bucket` (default `cube-volumes`) once the bundled MinIO is reachable,
+so the default S3 volume plugin and S3-backed artifact store work without
+manual bucket setup. Existing clusters are not touched by the hook.
+
 To use an existing S3-compatible store, set `minio.enabled=false` and
 `volumeS3.endpoint` (or `volumeS3.existingSecret`). Combining both fails render.
 
@@ -388,6 +393,41 @@ Notes:
 - The controller runs unprivileged without FUSE; `cube-master` requires no extra privileges.
 - `controller.networkPolicy` takes effect only on clusters whose CNI enforces `NetworkPolicy`.
 
+## Third-party volume plugins
+
+Use `volumePlugins.extra` to register externally deployed volume drivers without
+patching the chart or rebuilding the Cubelet image. Extra drivers are appended
+after the packaged ones, so `s3` remains the default when `Volume.create()`
+omits `driver`.
+
+Each role selects its transport independently by setting either `socketPath`
+(gRPC) or `binaryPath` (executable):
+
+```yaml
+volumePlugins:
+  extra:
+    # Mixed mode: RPC controller Service + node binary (same pattern as built-in juicefs)
+    - name: myfs
+      master:
+        socketPath: myfs-controller.myfs.svc:9200
+      node:
+        binaryPath: /data/cube-shared/plugins/myfs-node
+
+    # Dual RPC: controller TCP Service + node Unix socket
+    - name: cos-custom
+      master:
+        socketPath: cos-custom-controller.storage.svc:9200
+      node:
+        socketPath: /data/cube-shared/run/cos-custom/node.sock
+```
+
+Notes:
+- `name` must be unique and match `[A-Za-z0-9_-]+`; `s3`, `cos`, and `juicefs` are reserved.
+- In split deployments, `master` is required only when `controlPlane.master` is enabled, and `node` is required only when `cubeNode` is enabled.
+- Updating `volumePlugins.extra` rolls CubeMaster and compute-node Pods automatically. Detach and delete volumes before removing their driver; setting `extra: []` clears all extra registrations on the next rollout.
+- Deploy plugin workloads and credentials separately. For a master RPC plugin, point `master.socketPath` at a reachable TCP Service (a master binary requires a custom `images.master`). Place node sockets and binaries on a host path visible to Cubelet (for example under `hostPaths.dataCubeShared`, default `/data/cube-shared`), and ensure `Attach` returns a `host_path` inside `volume_plugin_base_dir` (default `/data/cube-shared/volume`).
+- Install only trusted plugins: a node binary runs with Cubelet's privileges and access to its mounted files and ServiceAccount token.
+
 ## Private-CA registry trust (trustedCACerts)
 
 If the image registries the TemplateCenter pod pulls from sit behind a
@@ -424,6 +464,21 @@ During the `CREATING_TEMPLATE` phase, the CubeMaster-to-Cubelet `AppSnapshot`
 RPC defaults to a 300-second deadline. Increase
 `controlPlane.master.appSnapshotTimeoutSeconds` for large templates or slow
 networks/disks. Non-positive values fall back to 300 seconds.
+
+New sandboxes default to `OnFailure` restart policy when not explicitly set.
+Set `controlPlane.master.defaultRestartPolicy` (`OnFailure`, `Never`, or
+`Always`) to change the cluster default; updating it rolls `cube-master` Pods
+automatically.
+
+### Host directory mounts (`hostMount.enabled`)
+
+Disabled by default on fresh installs. Set `hostMount.enabled: true` to allow
+`metadata["host-mount"]` requests (compute nodes expose `hostPaths.dataShared`,
+default `/data/shared`).
+
+On `helm upgrade` with cluster access, leaving `hostMount.enabled` unset keeps
+the cluster's current setting. For offline/GitOps renders (`helm template`,
+Argo CD, Flux), set `hostMount.enabled` explicitly (`true` or `false`).
 
 CubeMaster artifact storage maps to `/data/CubeMaster/storage`, matching one-click.
 The chart uses PVC-backed persistence by default so state can survive

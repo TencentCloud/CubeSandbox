@@ -230,7 +230,7 @@ func deleteTemplateWithTargets(ctx context.Context, templateID string, targets *
 		invalidateTemplateCaches(templateID)
 		return err
 	}
-	invalidateTemplateCaches(templateID)
+	invalidateTemplateCachesAndPublish(ctx, templateID)
 	if err := runTemplateJobCleanup(ctx, templateID); err != nil {
 		return err
 	}

@@ -202,6 +202,24 @@ func TestPreComHandleConfDistributionWorkersDefault(t *testing.T) {
 	assert.Equal(t, 16, cfg.Common.DistributionWorkers)
 }
 
+func TestPreComHandleConfTemplateCacheTTLDefault(t *testing.T) {
+	cfg := &Config{Common: &CommonConf{}}
+	require.NoError(t, preComHandleConf(cfg))
+	assert.Equal(t, time.Minute, cfg.Common.TemplateCacheTTL)
+
+	cfg = &Config{Common: &CommonConf{TemplateCacheTTL: 2 * time.Minute}}
+	require.NoError(t, preComHandleConf(cfg))
+	assert.Equal(t, 2*time.Minute, cfg.Common.TemplateCacheTTL)
+
+	cfg = &Config{Common: &CommonConf{TemplateCacheTTL: -time.Minute}}
+	require.NoError(t, preComHandleConf(cfg))
+	assert.Equal(t, time.Minute, cfg.Common.TemplateCacheTTL, "negative TTL falls back to default")
+
+	cfg = &Config{Common: &CommonConf{TemplateCacheTTL: 100 * time.Millisecond}}
+	require.NoError(t, preComHandleConf(cfg))
+	assert.Equal(t, time.Second, cfg.Common.TemplateCacheTTL, "sub-second TTL is clamped to 1s")
+}
+
 func TestPreComHandleConfMaxProcs(t *testing.T) {
 	cfg := &Config{Common: &CommonConf{}}
 	require.NoError(t, preComHandleConf(cfg))
@@ -420,6 +438,41 @@ func TestValidateAllowedHostMountPrefixes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHostMountEnabled_LegacyAndExplicit(t *testing.T) {
+	old := cfg
+	defer func() { cfg = old }()
+
+	boolPtr := func(v bool) *bool { return &v }
+
+	cfg = nil
+	assert.False(t, HostMountEnabled())
+
+	// Unset key defaults to true for upgrade compatibility.
+	cfg = &Config{}
+	assert.True(t, HostMountEnabled())
+
+	cfg = &Config{ExtraConf: &ExtraConf{}}
+	assert.True(t, HostMountEnabled())
+
+	cfg = &Config{ExtraConf: &ExtraConf{EnableHostMount: boolPtr(false)}}
+	assert.False(t, HostMountEnabled())
+
+	cfg = &Config{ExtraConf: &ExtraConf{EnableHostMount: boolPtr(true)}}
+	assert.True(t, HostMountEnabled())
+}
+
+func TestExtraConfEnableHostMountYAML(t *testing.T) {
+	var cfg Config
+	require.NoError(t, yaml.Unmarshal([]byte("extra_conf:\n  enable_host_mount: false\n"), &cfg))
+	require.NotNil(t, cfg.ExtraConf)
+	require.NotNil(t, cfg.ExtraConf.EnableHostMount)
+	assert.False(t, *cfg.ExtraConf.EnableHostMount)
+
+	var legacy Config
+	require.NoError(t, yaml.Unmarshal([]byte("common:\n  http_port: 8089\n"), &legacy))
+	assert.Nil(t, legacy.ExtraConf)
 }
 
 func TestGetAllowedHostMountPrefixes_Default(t *testing.T) {

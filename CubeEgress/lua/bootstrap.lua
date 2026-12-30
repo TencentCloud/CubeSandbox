@@ -10,8 +10,12 @@
 --      key (legacy) triggers a WARN and is dropped — values must be
 --      embedded in the per-rule inject[].secret field instead.
 --   4. Bulk-load policies. Mark bootstrap_status=ready.
---   5. On any failure, ngx.log(EMERG) and ngx.exit / os.exit(1):
---      cube-egress MUST NOT serve data-plane traffic without policies.
+--   5. On a cold start, any failure is fatal: cube-egress MUST NOT
+--      serve data-plane traffic without policies.
+--   6. On nginx reload, policy_store and bootstrap_status survive in
+--      shared memory. Keep serving if the status is already ready or
+--      skipped. A failed dump refresh must not flip the status back
+--      to pending or exit the worker.
 --
 -- The HTTP fetch itself happens in init_worker context, where ngx.timer
 -- and cosockets are available. We use lua-resty-http (installed in
@@ -26,9 +30,36 @@ local DEFAULT_TIMEOUT_MS = 10 * 1000
 local MAX_RETRIES        = 3
 local BACKOFF_BASE_MS    = 500
 
+local function meta_store()
+    return ngx.shared and ngx.shared.meta_store
+end
+
 local function set_status(s)
-    local meta = ngx.shared.meta_store
+    local meta = meta_store()
     if meta then meta:set("bootstrap_status", s) end
+end
+
+local function current_status()
+    local meta = meta_store()
+    if not meta then return nil end
+    return meta:get("bootstrap_status")
+end
+
+-- Shared dicts survive nginx reload, so a ready/skipped worker is
+-- already serving named L7 from policy_store.
+local function already_serving()
+    local status = current_status()
+    return status == "ready" or status == "skipped"
+end
+
+local function fail_closed(msg)
+    if already_serving() then
+        ngx.log(ngx.ERR, msg, "; keeping existing policies")
+        return
+    end
+    ngx.log(ngx.EMERG, msg)
+    set_status("failed")
+    os.exit(1)
 end
 
 -- Worker 0 only — call from init_worker_by_lua.
@@ -44,7 +75,13 @@ function _M.run()
         return
     end
 
-    set_status("pending")
+    -- Reload must not take named L7 down while the dump is refreshed.
+    if already_serving() then
+        ngx.log(ngx.NOTICE, "[bootstrap] reload: keeping bootstrap_status=",
+                tostring(current_status()))
+    else
+        set_status("pending")
+    end
 
     -- ngx.timer.at lets the fetch run after init_worker returns; resty.http
     -- can't open cosockets directly inside init_worker.
@@ -53,8 +90,7 @@ function _M.run()
         _M._fetch_and_load(url)
     end)
     if not ok then
-        ngx.log(ngx.EMERG, "[bootstrap] timer.at failed: ", err)
-        os.exit(1)
+        fail_closed("[bootstrap] timer.at failed: " .. tostring(err))
     end
 end
 
@@ -63,8 +99,8 @@ end
 function _M._fetch_and_load(url)
     local http_ok, http = pcall(require, "resty.http")
     if not http_ok then
-        ngx.log(ngx.EMERG, "[bootstrap] lua-resty-http not installed: ", http)
-        os.exit(1)
+        fail_closed("[bootstrap] lua-resty-http not installed: " .. tostring(http))
+        return
     end
 
     local last_err
@@ -98,18 +134,16 @@ function _M._fetch_and_load(url)
         end
     end
 
-    ngx.log(ngx.EMERG, "[bootstrap] giving up after ", MAX_RETRIES,
-                       " attempts; last error: ", last_err)
-    set_status("failed")
-    os.exit(1)
+    fail_closed("[bootstrap] giving up after " .. tostring(MAX_RETRIES) ..
+                " attempts; last error: " .. tostring(last_err))
 end
 
--- Apply parsed dump to stores; on any structural error, fail closed.
+-- Apply parsed dump to stores. Cold start fails closed; reload keeps
+-- the policies already in shared memory.
 function _M._apply(obj)
     if type(obj) ~= "table" then
-        ngx.log(ngx.EMERG, "[bootstrap] dump must be object")
-        set_status("failed")
-        os.exit(1)
+        fail_closed("[bootstrap] dump must be object")
+        return
     end
 
     local n_pol, p_errs = policy.bulk_load(obj.policies or {})
@@ -123,9 +157,8 @@ function _M._apply(obj)
     end
 
     if obj.policies and next(obj.policies) and n_pol == 0 then
-        ngx.log(ngx.EMERG, "[bootstrap] dump had policies but none loaded; fail-closed")
-        set_status("failed")
-        os.exit(1)
+        fail_closed("[bootstrap] dump had policies but none loaded; fail-closed")
+        return
     end
 
     set_status("ready")

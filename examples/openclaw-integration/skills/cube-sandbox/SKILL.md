@@ -155,6 +155,8 @@ with Sandbox.create(template=template_id) as sb:
 
 ### 挂载宿主机目录
 
+宿主机目录挂载默认关闭。使用前请将 CubeMaster `extra_conf.enable_host_mount` 设为 `true`（Helm：`hostMount.enabled=true`）。
+
 ```python
 import json
 with Sandbox.create(template=template_id, metadata={

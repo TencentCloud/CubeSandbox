@@ -55,6 +55,7 @@ export default function SandboxDetailPage() {
   const nav = useNavigate();
   const qc = useQueryClient();
   const { t } = useTranslation('sandboxDetail');
+  const { t: tCommon } = useTranslation('common');
 
   // ── Sandbox detail ──────────────────────────────────────────────────────
   const detail = useQuery({
@@ -132,6 +133,11 @@ export default function SandboxDetailPage() {
   });
 
   const state = data?.state ?? (isLoading ? 'loading' : 'unknown');
+  // Display label only exists once the response arrives: the 'loading' sentinel
+  // above must not leak into the UI as a raw English word.
+  const stateLabel = data?.state
+    ? tCommon(`sandboxStates.${data.state}`, { defaultValue: data.state })
+    : undefined;
   const tone =
     state === 'paused' || state === 'pausing' ? 'warn' : state === 'running' ? 'ok' : 'mute';
   const entries = logs.data?.logs ?? [];
@@ -232,7 +238,11 @@ export default function SandboxDetailPage() {
         <div className="flex-1">
           <div className="flex items-center gap-2">
             <h1 className="font-mono text-xl font-medium tracking-tight">{sandboxID}</h1>
-            <Badge tone={tone as any}>{state}</Badge>
+            {stateLabel ? (
+              <Badge tone={tone as any}>{stateLabel}</Badge>
+            ) : (
+              <Skeleton className="h-5 w-16 rounded-full" />
+            )}
           </div>
           <p className="mt-1 text-xs text-muted-foreground">
             {data?.templateID ?? '—'} · {t('started', { time: formatRelative(data?.startedAt) })}
@@ -302,7 +312,7 @@ export default function SandboxDetailPage() {
             </li>
             <li className="flex justify-between">
               <span className="text-muted-foreground">{t('fields.state')}</span>
-              <span>{state}</span>
+              <span>{stateLabel ?? '—'}</span>
             </li>
             <li className="flex justify-between">
               <span className="text-muted-foreground">{t('fields.envd')}</span>

@@ -120,8 +120,8 @@ func allowKey(t *testing.T, ip string, port uint16) lpmKeyV3 {
 	}
 	key := lpmKeyV3{Prefixlen: 32, IP: ipToUint32(addr)}
 	if port != 0 {
-		// L7 rows are (ip, port, TCP)/56.
-		key.Prefixlen = 56
+		// L7 rows are (ip, port, TCP)/58.
+		key.Prefixlen = 58
 		key.Port = htonsPort(port)
 		key.Proto = ipprotoTCP
 	}
@@ -186,7 +186,7 @@ func TestRevokeDomainRetiresLearnedRowsImmediately(t *testing.T) {
 	requireNoAllowRow(t, ifindex, "1.2.3.4", 0)
 }
 
-// TestRevokeL7DomainRetiresLearnedPortRows is the same guarantee for the /56
+// TestRevokeL7DomainRetiresLearnedPortRows is the same guarantee for the /58
 // rows an L7 domain rule teaches.
 func TestRevokeL7DomainRetiresLearnedPortRows(t *testing.T) {
 	const ifindex = uint32(702)
@@ -251,6 +251,64 @@ func TestSharedLearnedIPSurvivesPartialRevoke(t *testing.T) {
 	// Revoke the last holder: now it goes.
 	mustUpdatePolicy(t, ifindex, mvmOptions([]string{}, nil, nil))
 	requireNoAllowRow(t, ifindex, "1.2.3.4", 0)
+}
+
+// TestL7AndPlainDomainLearnSameIP: an L7 domain and a different plain
+// allow_out domain that resolve to the same address must install both row
+// shapes. The /58 rows keep named HTTP(S) on the L7 path; the /32 from the
+// plain domain is the L3 grant an unnamed identity on that IP falls back to.
+func TestL7AndPlainDomainLearnSameIP(t *testing.T) {
+	l7 := []L7Target{{Host: "a.vip.com"}}
+	plain := []string{"b.vip.com"}
+	const ip = "1.2.3.4"
+
+	cases := []struct {
+		name    string
+		ifindex uint32
+		first   string
+		second  string
+	}{
+		{name: "L7 then plain", ifindex: 722, first: "a.vip.com", second: "b.vip.com"},
+		{name: "plain then L7", ifindex: 723, first: "b.vip.com", second: "a.vip.com"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			newPolicyManagerTest(t, tc.ifindex)
+			mustUpdatePolicy(t, tc.ifindex, mvmOptions(plain, l7, nil))
+			learn(t, tc.ifindex, tc.first, ip)
+			learn(t, tc.ifindex, tc.second, ip)
+
+			plainRow := requireAllowRow(t, tc.ifindex, ip, 0)
+			if plainRow.Flags&uint8(netPolicyFlagL7Required) != 0 {
+				t.Fatalf("plain /32 must not carry L7_REQUIRED: %#x", plainRow.Flags)
+			}
+			if plainRow.ExpiresAtNS == 0 {
+				t.Fatal("learned /32 must carry a TTL")
+			}
+			for _, port := range []uint16{80, 443} {
+				row := requireAllowRow(t, tc.ifindex, ip, port)
+				if row.Flags&uint8(netPolicyFlagL7Required) == 0 {
+					t.Fatalf("L7 row for port %d missing L7_REQUIRED: %#x", port, row.Flags)
+				}
+			}
+
+			// Revoking the plain domain retires only the /32.
+			mustUpdatePolicy(t, tc.ifindex, mvmOptions([]string{}, l7, nil))
+			requireNoAllowRow(t, tc.ifindex, ip, 0)
+			requireAllowRow(t, tc.ifindex, ip, 80)
+			requireAllowRow(t, tc.ifindex, ip, 443)
+
+			// Restore both rules and re-learn: revoking L7 retires only the /58s.
+			mustUpdatePolicy(t, tc.ifindex, mvmOptions(plain, l7, nil))
+			learn(t, tc.ifindex, "a.vip.com", ip)
+			learn(t, tc.ifindex, "b.vip.com", ip)
+			requireAllowRow(t, tc.ifindex, ip, 0)
+			mustUpdatePolicy(t, tc.ifindex, mvmOptions(plain, []L7Target{}, nil))
+			requireAllowRow(t, tc.ifindex, ip, 0)
+			requireNoAllowRow(t, tc.ifindex, ip, 80)
+			requireNoAllowRow(t, tc.ifindex, ip, 443)
+		})
+	}
 }
 
 // TestWildcardRevokeRetiresAllItsSubdomains: subdomains matched by one wildcard
@@ -596,6 +654,220 @@ func TestRestartWithoutSnapshotLearnsNewAddress(t *testing.T) {
 	requireAllowRow(t, ifindex, "198.51.100.21", 8080)
 	requireNoAllowRow(t, ifindex, "198.51.100.30", 0)
 	requireNoAllowRow(t, ifindex, "198.51.100.31", 8080)
+}
+
+// TestRestartWithoutSnapshotRewritesLearnedPreviousL7Rows: a lost snapshot
+// must rewrite leftover learned /56 L7 rows to /58, keeping IP, port, flags,
+// scheme and TTL. Port-scoped /56 rows without L7_REQUIRED stay /56.
+func TestRestartWithoutSnapshotRewritesLearnedPreviousL7Rows(t *testing.T) {
+	const ifindex = uint32(883)
+	newPolicyManagerTest(t, ifindex)
+
+	nowNs, err := currentNS()
+	if err != nil {
+		t.Fatalf("currentNS: %v", err)
+	}
+	expires := nowNs + 600*nsecPerSec
+	l7 := uint8(netPolicyFlagL7Required)
+	learned := allowMirrorEntry{
+		IP: "198.51.100.40", Prefixlen: 56, Port: 443, Proto: ipprotoTCP,
+		Flags: l7, Scheme: L7SchemeHTTPS, ExpiresAtNs: expires,
+	}
+	legacy := allowMirrorEntry{
+		IP: "198.51.100.41", Prefixlen: 48, Port: 80,
+		Flags: l7, Scheme: L7SchemeHTTP, ExpiresAtNs: expires,
+	}
+	port := allowMirrorEntry{
+		IP: "198.51.100.42", Prefixlen: 56, Port: 993, Proto: ipprotoTCP,
+		ExpiresAtNs: expires,
+	}
+	plain := allowMirrorEntry{
+		IP: "198.51.100.43", Prefixlen: 32, ExpiresAtNs: expires,
+	}
+	inner := mustInner(t, MapNameAllowOutV3, ifindex)
+	for _, row := range []allowMirrorEntry{learned, legacy, port, plain} {
+		key, val, err := row.row()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := inner.Put(&key, &val); err != nil {
+			t.Fatalf("seed %+v: %v", row, err)
+		}
+	}
+
+	mgr, err := GetNetPolicyManager(ifindex)
+	if err != nil {
+		t.Fatalf("GetNetPolicyManager: %v", err)
+	}
+	mgr.mu.Lock()
+	adopted := append([]allowMirrorEntry(nil), mgr.snap.AdoptedDynamic...)
+	mgr.mu.Unlock()
+
+	wantAdopted := map[allowMirrorEntry]struct{}{
+		{IP: "198.51.100.40", Prefixlen: 58, Port: 443, Proto: ipprotoTCP, Flags: l7, Scheme: L7SchemeHTTPS, ExpiresAtNs: expires}: {},
+		{IP: "198.51.100.41", Prefixlen: 58, Port: 80, Proto: ipprotoTCP, Flags: l7, Scheme: L7SchemeHTTP, ExpiresAtNs: expires}:   {},
+		port:  {},
+		plain: {},
+	}
+	if len(adopted) != len(wantAdopted) {
+		t.Fatalf("AdoptedDynamic=%+v, want %d rewritten leftovers", adopted, len(wantAdopted))
+	}
+	for _, row := range adopted {
+		if _, ok := wantAdopted[row]; !ok {
+			t.Fatalf("unexpected adopted row %+v", row)
+		}
+	}
+
+	got := requireAllowRow(t, ifindex, "198.51.100.40", 443)
+	if got.KeyPrefixlen != 58 || got.Flags != l7 || got.Scheme != L7SchemeHTTPS || got.ExpiresAtNS != expires {
+		t.Fatalf("rewritten learned row=%+v", got)
+	}
+	got = requireAllowRow(t, ifindex, "198.51.100.41", 80)
+	if got.KeyPrefixlen != 58 || got.Flags != l7 || got.Scheme != L7SchemeHTTP || got.ExpiresAtNS != expires {
+		t.Fatalf("rewritten legacy row=%+v", got)
+	}
+
+	prevKey := lpmKeyV3{Prefixlen: 56, IP: ipToUint32(net.IPv4(198, 51, 100, 40)), Port: htonsPort(443), Proto: ipprotoTCP}
+	var prevVal netPolicyValueV3
+	if err := inner.Lookup(&prevKey, &prevVal); err == nil && prevVal.KeyPrefixlen == 56 {
+		t.Fatal("learned /56 L7 row survived snapshot-loss adoption")
+	}
+	legacyKey := lpmKeyV3{Prefixlen: 48, IP: ipToUint32(net.IPv4(198, 51, 100, 41)), Port: htonsPort(80)}
+	if err := inner.Lookup(&legacyKey, &prevVal); err == nil && prevVal.KeyPrefixlen == 48 {
+		t.Fatal("learned /48 L7 row survived snapshot-loss adoption")
+	}
+
+	portKey := lpmKeyV3{Prefixlen: 56, IP: ipToUint32(net.IPv4(198, 51, 100, 42)), Port: htonsPort(993), Proto: ipprotoTCP}
+	var portVal netPolicyValueV3
+	if err := inner.Lookup(&portKey, &portVal); err != nil || portVal.KeyPrefixlen != 56 || portVal.Flags&l7 != 0 {
+		t.Fatalf("port-scoped /56 row=%+v err=%v, want unchanged", portVal, err)
+	}
+	requireAllowRow(t, ifindex, "198.51.100.43", 0)
+}
+
+// TestRestartWithSnapshotRewritesAdoptedPreviousL7Rows: a present snapshot
+// that already persisted leftover learned /56 or /48 L7 rows must rewrite
+// those AdoptedDynamic rows to /58 on load and converge. Port-scoped /56
+// rows without L7_REQUIRED stay /56.
+func TestRestartWithSnapshotRewritesAdoptedPreviousL7Rows(t *testing.T) {
+	const ifindex = uint32(884)
+	newPolicyManagerTest(t, ifindex)
+
+	nowNs, err := currentNS()
+	if err != nil {
+		t.Fatalf("currentNS: %v", err)
+	}
+	expires := nowNs + 600*nsecPerSec
+	l7 := uint8(netPolicyFlagL7Required)
+	learned := allowMirrorEntry{
+		IP: "198.51.100.50", Prefixlen: 56, Port: 443, Proto: ipprotoTCP,
+		Flags: l7, Scheme: L7SchemeHTTPS, ExpiresAtNs: expires,
+	}
+	legacy := allowMirrorEntry{
+		IP: "198.51.100.51", Prefixlen: 48, Port: 80,
+		Flags: l7, Scheme: L7SchemeHTTP, ExpiresAtNs: expires,
+	}
+	port := allowMirrorEntry{
+		IP: "198.51.100.52", Prefixlen: 56, Port: 993, Proto: ipprotoTCP,
+		ExpiresAtNs: expires,
+	}
+	plain := allowMirrorEntry{
+		IP: "198.51.100.53", Prefixlen: 32, ExpiresAtNs: expires,
+	}
+	inner := mustInner(t, MapNameAllowOutV3, ifindex)
+	for _, row := range []allowMirrorEntry{learned, legacy, port, plain} {
+		key, val, err := row.row()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := inner.Put(&key, &val); err != nil {
+			t.Fatalf("seed %+v: %v", row, err)
+		}
+	}
+
+	snap := &PolicySnapshot{
+		SchemaVersion:  policySnapshotSchemaV1,
+		Ifindex:        ifindex,
+		Generation:     1,
+		DomainRules:    []DomainRule{{Domain: "a.example", Flags: l7}},
+		DynamicLearned: map[string]*DNSEntry{},
+		AdoptedDynamic: []allowMirrorEntry{learned, legacy, port, plain},
+	}
+	data, err := marshalSnapshot(snap)
+	if err != nil {
+		t.Fatalf("marshal snapshot: %v", err)
+	}
+	if err := os.WriteFile(policySnapshotPath(ifindex), data, 0o600); err != nil {
+		t.Fatalf("write snapshot: %v", err)
+	}
+	restartProcess(t)
+
+	mgr, err := GetNetPolicyManager(ifindex)
+	if err != nil {
+		t.Fatalf("GetNetPolicyManager: %v", err)
+	}
+	mgr.mu.Lock()
+	adopted := append([]allowMirrorEntry(nil), mgr.snap.AdoptedDynamic...)
+	mgr.mu.Unlock()
+
+	wantAdopted := map[allowMirrorEntry]struct{}{
+		{IP: "198.51.100.50", Prefixlen: 58, Port: 443, Proto: ipprotoTCP, Flags: l7, Scheme: L7SchemeHTTPS, ExpiresAtNs: expires}: {},
+		{IP: "198.51.100.51", Prefixlen: 58, Port: 80, Proto: ipprotoTCP, Flags: l7, Scheme: L7SchemeHTTP, ExpiresAtNs: expires}:   {},
+		port:  {},
+		plain: {},
+	}
+	if len(adopted) != len(wantAdopted) {
+		t.Fatalf("AdoptedDynamic=%+v, want %d rewritten leftovers", adopted, len(wantAdopted))
+	}
+	for _, row := range adopted {
+		if _, ok := wantAdopted[row]; !ok {
+			t.Fatalf("unexpected adopted row %+v", row)
+		}
+	}
+
+	got := requireAllowRow(t, ifindex, "198.51.100.50", 443)
+	if got.KeyPrefixlen != 58 || got.Flags != l7 || got.Scheme != L7SchemeHTTPS || got.ExpiresAtNS != expires {
+		t.Fatalf("rewritten learned row=%+v", got)
+	}
+	got = requireAllowRow(t, ifindex, "198.51.100.51", 80)
+	if got.KeyPrefixlen != 58 || got.Flags != l7 || got.Scheme != L7SchemeHTTP || got.ExpiresAtNS != expires {
+		t.Fatalf("rewritten legacy row=%+v", got)
+	}
+
+	inner = mustInner(t, MapNameAllowOutV3, ifindex)
+	prevKey := lpmKeyV3{Prefixlen: 56, IP: ipToUint32(net.IPv4(198, 51, 100, 50)), Port: htonsPort(443), Proto: ipprotoTCP}
+	var prevVal netPolicyValueV3
+	if err := inner.Lookup(&prevKey, &prevVal); err == nil && prevVal.KeyPrefixlen == 56 {
+		t.Fatal("learned /56 L7 row survived snapshot-present converge")
+	}
+	legacyKey := lpmKeyV3{Prefixlen: 48, IP: ipToUint32(net.IPv4(198, 51, 100, 51)), Port: htonsPort(80)}
+	if err := inner.Lookup(&legacyKey, &prevVal); err == nil && prevVal.KeyPrefixlen == 48 {
+		t.Fatal("learned /48 L7 row survived snapshot-present converge")
+	}
+
+	portKey := lpmKeyV3{Prefixlen: 56, IP: ipToUint32(net.IPv4(198, 51, 100, 52)), Port: htonsPort(993), Proto: ipprotoTCP}
+	var portVal netPolicyValueV3
+	if err := inner.Lookup(&portKey, &portVal); err != nil || portVal.KeyPrefixlen != 56 || portVal.Flags&l7 != 0 {
+		t.Fatalf("port-scoped /56 row=%+v err=%v, want unchanged", portVal, err)
+	}
+	requireAllowRow(t, ifindex, "198.51.100.53", 0)
+
+	persisted, err := os.ReadFile(policySnapshotPath(ifindex))
+	if err != nil {
+		t.Fatalf("read persisted snapshot: %v", err)
+	}
+	loaded, err := unmarshalSnapshot(persisted)
+	if err != nil {
+		t.Fatalf("decode persisted snapshot: %v", err)
+	}
+	if len(loaded.AdoptedDynamic) != len(wantAdopted) {
+		t.Fatalf("persisted AdoptedDynamic=%+v, want rewritten leftovers", loaded.AdoptedDynamic)
+	}
+	for _, row := range loaded.AdoptedDynamic {
+		if _, ok := wantAdopted[row]; !ok {
+			t.Fatalf("persisted unexpected adopted row %+v", row)
+		}
+	}
 }
 
 func mustAllowMirror(t *testing.T, ifindex uint32) []allowMirrorEntry {
@@ -1086,10 +1358,10 @@ func TestLearnedAllowOutRowsMatchRetiredDatapath(t *testing.T) {
 				ports: []l7PortEntry{{Port: htonsPort(8080), Scheme: L7SchemeHTTP}},
 			},
 			want: []allowOutRow{{
-				key: lpmKeyV3{Prefixlen: 56, IP: addr, Port: htonsPort(8080), Proto: ipprotoTCP},
+				key: lpmKeyV3{Prefixlen: 58, IP: addr, Port: htonsPort(8080), Proto: ipprotoTCP},
 				val: netPolicyValueV3{
 					ExpiresAtNS: expires, Flags: uint8(netPolicyFlagL7Required),
-					Scheme: L7SchemeHTTP, KeyPrefixlen: 56,
+					Scheme: L7SchemeHTTP, KeyPrefixlen: 58,
 				},
 			}},
 		},
@@ -1098,17 +1370,17 @@ func TestLearnedAllowOutRowsMatchRetiredDatapath(t *testing.T) {
 			rule: domainRule{flags: uint8(netPolicyFlagL7Required)},
 			want: []allowOutRow{
 				{
-					key: lpmKeyV3{Prefixlen: 56, IP: addr, Port: htonsPort(80), Proto: ipprotoTCP},
+					key: lpmKeyV3{Prefixlen: 58, IP: addr, Port: htonsPort(80), Proto: ipprotoTCP},
 					val: netPolicyValueV3{
 						ExpiresAtNS: expires, Flags: uint8(netPolicyFlagL7Required),
-						Scheme: L7SchemeHTTP, KeyPrefixlen: 56,
+						Scheme: L7SchemeHTTP, KeyPrefixlen: 58,
 					},
 				},
 				{
-					key: lpmKeyV3{Prefixlen: 56, IP: addr, Port: htonsPort(443), Proto: ipprotoTCP},
+					key: lpmKeyV3{Prefixlen: 58, IP: addr, Port: htonsPort(443), Proto: ipprotoTCP},
 					val: netPolicyValueV3{
 						ExpiresAtNS: expires, Flags: uint8(netPolicyFlagL7Required),
-						Scheme: L7SchemeHTTPS, KeyPrefixlen: 56,
+						Scheme: L7SchemeHTTPS, KeyPrefixlen: 58,
 					},
 				},
 			},
@@ -1121,11 +1393,11 @@ func TestLearnedAllowOutRowsMatchRetiredDatapath(t *testing.T) {
 			},
 			want: []allowOutRow{
 				{
-					key: lpmKeyV3{Prefixlen: 56, IP: addr, Port: htonsPort(8080), Proto: ipprotoTCP},
+					key: lpmKeyV3{Prefixlen: 58, IP: addr, Port: htonsPort(8080), Proto: ipprotoTCP},
 					val: netPolicyValueV3{
 						ExpiresAtNS: expires,
 						Flags:       uint8(netPolicyFlagL7Required | netPolicyFlagL3Allowed),
-						Scheme:      L7SchemeHTTP, KeyPrefixlen: 56,
+						Scheme:      L7SchemeHTTP, KeyPrefixlen: 58,
 					},
 				},
 				{
@@ -1178,6 +1450,16 @@ func TestAdoptLiveRoundTripsMirrors(t *testing.T) {
 	rules, adopted := adoptAllowInputs(allow)
 	if len(adopted) != len(learned) {
 		t.Fatalf("adopted rows = %d, want %d", len(adopted), len(learned))
+	}
+
+	prevLearned := allowMirrorEntry{
+		IP: "192.0.2.11", Prefixlen: 56, Port: 443, Proto: ipprotoTCP,
+		Flags: uint8(netPolicyFlagL7Required), Scheme: L7SchemeHTTPS, ExpiresAtNs: expires,
+	}
+	_, rewritten := adoptAllowInputs([]allowMirrorEntry{prevLearned})
+	if len(rewritten) != 1 || rewritten[0].Prefixlen != 58 || rewritten[0].Proto != ipprotoTCP ||
+		rewritten[0].ExpiresAtNs != expires || rewritten[0].Flags != prevLearned.Flags {
+		t.Fatalf("adopted leftover /56 = %+v, want the same row at /58", rewritten)
 	}
 
 	qqKey, qqVal, err := dnsAllowRuleForDomain("qq.com", uint8(netPolicyFlagL7Required), []L7Port{
@@ -1278,15 +1560,15 @@ func TestLearnedAllowOutRowsRejectsBadIP(t *testing.T) {
 func TestDiffAllowOutOrdersMoreSpecificFirst(t *testing.T) {
 	next := []allowMirrorEntry{
 		{IP: "1.2.3.4", Prefixlen: 32},
-		{IP: "1.2.3.4", Prefixlen: 48, Port: 443, Flags: uint8(netPolicyFlagL7Required), Scheme: L7SchemeHTTPS},
-		{IP: "1.2.3.4", Prefixlen: 48, Port: 80, Flags: uint8(netPolicyFlagL7Required), Scheme: L7SchemeHTTP},
+		{IP: "1.2.3.4", Prefixlen: 58, Port: 443, Proto: ipprotoTCP, Flags: uint8(netPolicyFlagL7Required), Scheme: L7SchemeHTTPS},
+		{IP: "1.2.3.4", Prefixlen: 58, Port: 80, Proto: ipprotoTCP, Flags: uint8(netPolicyFlagL7Required), Scheme: L7SchemeHTTP},
 	}
 	diff := diffAllowOut(nil, next)
 	if len(diff.upsert) != 3 {
 		t.Fatalf("upserts = %d, want 3", len(diff.upsert))
 	}
-	if diff.upsert[0].key.Prefixlen != 48 || diff.upsert[1].key.Prefixlen != 48 {
-		t.Fatalf("expected the /48 rows first: %+v", diff.upsert)
+	if diff.upsert[0].key.Prefixlen != 58 || diff.upsert[1].key.Prefixlen != 58 {
+		t.Fatalf("expected the /58 rows first: %+v", diff.upsert)
 	}
 	if diff.upsert[2].key.Prefixlen != 32 {
 		t.Fatalf("expected the /32 row last: %+v", diff.upsert)
@@ -1443,8 +1725,8 @@ func TestCatchAllIsWrittenAndLearned(t *testing.T) {
 	portsByIP := map[string][]uint16{}
 	for _, row := range got.allowOut {
 		portsByIP[row.IP] = append(portsByIP[row.IP], row.Port)
-		if row.Prefixlen != 56 || row.Proto != ipprotoTCP || row.Flags&uint8(netPolicyFlagL3Allowed) != 0 {
-			t.Fatalf("learned row %+v, want a /56 TCP L7 row without L3_ALLOWED", row)
+		if row.Prefixlen != 58 || row.Proto != ipprotoTCP || row.Flags&uint8(netPolicyFlagL3Allowed) != 0 {
+			t.Fatalf("learned row %+v, want a /58 TCP L7 row without L3_ALLOWED", row)
 		}
 	}
 	if !samePorts(portsByIP["1.2.3.4"], []uint16{8080}) {

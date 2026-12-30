@@ -188,6 +188,7 @@ impl NbdServer {
 
     fn shutdown_inner(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.backend.begin_shutdown();
         if let Some(wake) = self.wake_write.take() {
             let one: u8 = 1;
             // SAFETY: `wake` is a valid open pipe fd and `&one` points to 1 readable byte.

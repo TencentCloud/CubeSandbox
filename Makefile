@@ -182,7 +182,7 @@ help:
 	@printf "  redisx-test   Run Redis Cluster unit tests on the host\n"
 	@printf "  proto-test    Run pkgs/proto unit tests on the host\n"
 	@printf "  cubebench-test Run CubeBench tests\n"
-	@printf "  cubeegress-test Run CubeEgress iptables-init tests\n"
+	@printf "  cubeegress-test Run CubeEgress iptables-init, start, and unprivileged Lua tests\n"
 	@printf "  agent-test    Run cube-agent unit tests in Docker\n"
 	@printf "  hypervisor-test Run hypervisor --lib --bins unit tests in Docker\n"
 	@printf "  guest-kernel  Build guest kernel vmlinux/Image (KERNEL_SRC=...; native or cross x86_64<->aarch64)\n"
@@ -737,8 +737,8 @@ endif
 # Live snapshot E2E (filesystem-only + regression). Requires a running cluster
 # that supports fs-only snapshots:
 #   make e2e-fs-only CUBE_API_URL=http://HOST:3000 CUBE_TEMPLATE_ID=tpl-...
-# This target always passes --run-e2e so the suite never silently skips, and
-# fails loudly when the cluster is unreachable or does not advertise fs-only.
+# Passes --run-e2e to fail loudly when unreachable or fs-only is unsupported;
+# host_mount cases still skip when host-mount is disabled on CubeMaster.
 .PHONY: e2e-fs-only
 e2e-fs-only:
 	@test -n "$(CUBE_API_URL)" || (echo "CUBE_API_URL is required" >&2; exit 1)

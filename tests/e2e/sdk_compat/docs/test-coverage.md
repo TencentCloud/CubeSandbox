@@ -206,6 +206,13 @@ policies after an SDK pause + connect resume:
 - restricted public access still requires a traffic access token after resume
   (CubeProxy HostIP rewrite path).
 
+`cases/network/test_l7_shared_ip.py` covers two identities on one learned
+address (`network_l7_egress`, CubeSandbox only):
+
+- after the named L7 host is resolved, that host still follows its L7 rule;
+- another SNI/Host to the same IP follows the sandbox L3 verdict: allow when
+  internet access is on, CubeEgress `403` when L3 would deny.
+
 `cases/network/test_l7_catch_all.py` covers a `"*"` L7 rule
 (`network_l7_egress` + `network_dns_allow`, CubeSandbox only):
 
@@ -302,9 +309,11 @@ cross-sandbox sharing. `test_snapshot_clone_rollback.py` additionally verifies:
   the writable raw host mount and preserving the read-only mount.
 
 These cases require both the CubeSandbox-only `host_mount` and
-`rollback_clone` capabilities. They mount the configured allowed-prefix root
-read-write and a provisioned child read-only, then isolate payloads in
-UUID-named directories so parallel runs do not collide.
+`rollback_clone` capabilities, and skip unless CubeMaster enables
+`extra_conf.enable_host_mount` (empty-list and disabled-switch checks still run
+when off). They mount the configured allowed-prefix root read-write and a
+provisioned child read-only, then isolate payloads in UUID-named directories so
+parallel runs do not collide.
 
 ## 3. Coverage Boundaries
 

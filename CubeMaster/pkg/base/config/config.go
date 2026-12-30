@@ -121,10 +121,12 @@ type CommonConf struct {
 	// SandboxCacheTTL bounds routing-cache freshness. Default 1m; negative disables.
 	SandboxCacheTTL time.Duration `yaml:"sandbox_cache_ttl"`
 
-	// TemplateCacheTTL is how long template metadata stays in the local cache
-	// before expiring. Default 6 hours, matching the historical behavior.
-	// Shorter values reduce the stale-read window in multi-replica deployments
-	// at the cost of more frequent DB queries.
+	// TemplateCacheTTL is how long template/snapshot metadata stays in the
+	// local caches (request, locality, kind, commit-compat, list, info)
+	// before expiring. Default 1 minute. Deletion invalidations propagate via
+	// the route-event stream; other writes converge by TTL. CubeMaster also
+	// refreshes list/info at least every 30 seconds. Values below 1s are
+	// clamped to 1s; negative values fall back to the default.
 	TemplateCacheTTL time.Duration `yaml:"template_cache_ttl"`
 	// TemplateCenterAddrValue is CubeTemplateCenter's HTTP base URL from conf.yaml.
 	// Named with a Value suffix to avoid colliding with the TemplateCenterAddr()
@@ -190,6 +192,9 @@ type ExtraConf struct {
 	FsQos      string            `yaml:"fs_qos"`
 	FsQosMap   map[string]string `yaml:"fs_qos_map"`
 	NetQosList string            `yaml:"net_qos_list"`
+
+	// EnableHostMount controls host directory mounts. Nil means unset (treated as enabled for upgrade compatibility).
+	EnableHostMount *bool `yaml:"enable_host_mount"`
 
 	// AllowedHostMountPrefixes restricts which host directories can be
 	// bind-mounted into sandboxes. Each entry must be an absolute path
@@ -1036,8 +1041,17 @@ func preComHandleConf(config *Config) error {
 	if config.Common.MaxNICQueue == 0 {
 		config.Common.MaxNICQueue = 4
 	}
-	if config.Common.TemplateCacheTTL == 0 {
-		config.Common.TemplateCacheTTL = 360 * time.Minute
+	switch {
+	case config.Common.TemplateCacheTTL == 0:
+		config.Common.TemplateCacheTTL = 1 * time.Minute
+	case config.Common.TemplateCacheTTL < 0:
+		CubeLog.Warnf("common.template_cache_ttl=%v must be positive; falling back to 1m",
+			config.Common.TemplateCacheTTL)
+		config.Common.TemplateCacheTTL = 1 * time.Minute
+	case config.Common.TemplateCacheTTL < time.Second:
+		CubeLog.Warnf("common.template_cache_ttl=%v is below 1s and would put template metadata on the DB hot path; clamping to 1s",
+			config.Common.TemplateCacheTTL)
+		config.Common.TemplateCacheTTL = time.Second
 	}
 	return nil
 }
@@ -1540,6 +1554,19 @@ func (c *Config) TemplateCenterAddr() string {
 		return strings.TrimRight(strings.TrimSpace(c.Common.TemplateCenterAddrValue), "/")
 	}
 	return ""
+}
+
+// HostMountEnabled reports whether host-mount requests are allowed.
+// Unset config keys default to true for upgrade compatibility; nil config returns false.
+func HostMountEnabled() bool {
+	c := cfg
+	if c == nil {
+		return false
+	}
+	if c.ExtraConf == nil || c.ExtraConf.EnableHostMount == nil {
+		return true
+	}
+	return *c.ExtraConf.EnableHostMount
 }
 
 var defaultAllowedHostMountPrefixes = []string{"/data/shared/"}

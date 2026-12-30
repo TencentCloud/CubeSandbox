@@ -85,6 +85,7 @@ use std::io::{self, Seek, SeekFrom, Write};
 use std::mem::size_of;
 use std::num::Wrapping;
 use std::ops::Deref;
+use std::os::unix::io::RawFd;
 use std::os::unix::net::UnixStream;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::AtomicBool;
@@ -104,7 +105,7 @@ use vm_memory::{
 use vm_migration::protocol::{Request, Response, Status};
 use vm_migration::{
     protocol::MemoryRangeTable, snapshot_from_id, Migratable, MigratableError, Pausable, Snapshot,
-    SnapshotConfig, Snapshottable, Transportable,
+    SnapshotConfig, SnapshotType, Snapshottable, Transportable,
 };
 use vmm_sys_util::eventfd::EventFd;
 use vmm_sys_util::signal::unblock_signal;
@@ -227,6 +228,12 @@ pub enum Error {
 
     #[error("Failed to validate config: {0}")]
     ConfigValidation(#[source] ValidationError),
+
+    #[error("A fork-based snapshot is still being written")]
+    SnapshotInProgress,
+
+    #[error("vm.pause2snapshot does not support a fork-based snapshot")]
+    PauseToSnapshotFork,
 
     #[error("Too many virtio-vsock devices")]
     TooManyVsockDevices,
@@ -829,6 +836,7 @@ impl Vm {
         sandbox_id: String,
         vcpu_started: Arc<AtomicBool>,
         guest_reset_shutdown: bool,
+        snapshot_cancel: Arc<vm_migration::SharedFlag>,
     ) -> Result<Self> {
         trace_scoped!("Vm::new");
 
@@ -863,6 +871,7 @@ impl Vm {
             None,
             #[cfg(target_arch = "x86_64")]
             sgx_epc_config,
+            snapshot_cancel,
         )
         .map_err(Error::MemoryManager)?;
 
@@ -912,6 +921,7 @@ impl Vm {
         vcpu_started: Arc<AtomicBool>,
         memory_vol_url: Option<&str>,
         guest_reset_shutdown: bool,
+        snapshot_cancel: Arc<vm_migration::SharedFlag>,
     ) -> Result<Self> {
         let timestamp = Instant::now();
 
@@ -936,6 +946,7 @@ impl Vm {
                 prefault,
                 phys_bits,
                 memory_vol_url,
+                snapshot_cancel,
             )
             .map_err(Error::MemoryManager)?
         } else {
@@ -2576,6 +2587,275 @@ impl Vm {
         self.memory_manager.clone()
     }
 
+    /// Write `config.json` and `state.json` into the snapshot directory.
+    ///
+    /// A full snapshot creates a snapshot directory and so refuses to
+    /// overwrite one; an incremental snapshot updates the directory it
+    /// overlays, and its metadata has to be replaced to match the memory
+    /// image it just refreshed.
+    fn write_snapshot_metadata(
+        &self,
+        snapshot: &Snapshot,
+        config: &SnapshotConfig,
+    ) -> std::result::Result<(), MigratableError> {
+        let destination_url = &config.destination_url;
+        let incremental = matches!(
+            config.snapshot_type,
+            SnapshotType::Incremental | SnapshotType::SoftDirty
+        );
+
+        let open = |path: std::path::PathBuf| {
+            let mut options = OpenOptions::new();
+            options.read(true).write(true);
+            if incremental {
+                options.create(true).truncate(true);
+            } else {
+                options.create_new(true);
+            }
+            options
+                .open(path)
+                .map_err(|e| MigratableError::MigrateSend(e.into()))
+        };
+
+        let mut snapshot_config_path = url_to_path(destination_url)?;
+        snapshot_config_path.push(SNAPSHOT_CONFIG_FILE);
+        let mut snapshot_config_file = open(snapshot_config_path)?;
+
+        // Serialize and write the snapshot config
+        let vm_config = serde_json::to_string(self.config.lock().unwrap().deref())
+            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+
+        snapshot_config_file
+            .write_all(vm_config.as_bytes())
+            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+
+        // Ensure config data is flushed to disk for cross-machine pause-snapshot.
+        snapshot_config_file
+            .sync_all()
+            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+
+        let mut snapshot_state_path = url_to_path(destination_url)?;
+        snapshot_state_path.push(SNAPSHOT_STATE_FILE);
+        let mut snapshot_state_file = open(snapshot_state_path)?;
+
+        // Clone the snapshot and add metadata.
+        let mut snapshot_with_meta = snapshot.clone();
+        snapshot_with_meta.metadata = Some(vm_migration::SnapshotMetadata {
+            snapshot_type: config.snapshot_type,
+        });
+
+        let vm_state = serde_json::to_vec(&snapshot_with_meta)
+            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+
+        snapshot_state_file
+            .write_all(&vm_state)
+            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+
+        // Ensure state data is flushed to disk for cross-machine pause-snapshot.
+        snapshot_state_file
+            .sync_all()
+            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+
+        Ok(())
+    }
+
+    /// Everything that can refuse an inline (non-fork) snapshot without
+    /// touching the VM.  Like [`Vm::check_fork_snapshot`] it reads the
+    /// configuration and memory layout only, so `vm.pause2snapshot` runs
+    /// it before pausing; [`Transportable::send`] runs it again before
+    /// writing anything.
+    ///
+    ///   - vDPA: `Vdpa::snapshot()` refuses outside live migration, so
+    ///     the snapshot would only fail later, after the pause.
+    ///   - A full snapshot's leftover `config.json` / `state.json`, see
+    ///     [`check_snapshot_metadata_absent`].
+    ///   - The guest memory checks in
+    ///     [`MemoryManager::check_inline_snapshot`], which also refuse a
+    ///     leftover default-location `memory-ranges`.
+    ///
+    /// virtio-balloon is NOT refused, incremental included: a page the
+    /// balloon holds or the guest reported free has content nobody
+    /// reads.  The guest hands it back to its allocator with no
+    /// assumption about what it holds (the device offers no
+    /// PAGE_POISON), so whatever the image keeps for it is fine.
+    pub fn check_inline_snapshot(
+        &self,
+        config: &SnapshotConfig,
+    ) -> std::result::Result<(), MigratableError> {
+        if self
+            .config
+            .lock()
+            .unwrap()
+            .vdpa
+            .as_ref()
+            .map_or(false, |v| !v.is_empty())
+        {
+            return Err(MigratableError::MigrateSend(anyhow!(
+                "vDPA devices can only be snapshotted during live migration"
+            )));
+        }
+        check_snapshot_metadata_absent(config)?;
+        self.memory_manager
+            .lock()
+            .unwrap()
+            .check_inline_snapshot(config)
+    }
+
+    /// Refuse configurations whose behaviour across a `fork(2)` is
+    /// unsafe or unspecified.  Reads configuration and memory layout
+    /// only, so the snapshot path runs it before pausing the VM and a
+    /// rejected request leaves the guest untouched.
+    ///
+    ///   - VFIO / vfio-user pin host pages and their DMA cannot be
+    ///     correctly inherited across fork().
+    ///   - vhost-user disks / net share guest memory with an
+    ///     external process via SHM/eventfd; the child would
+    ///     inherit those connections and either race with the
+    ///     parent or be served stale data.
+    ///   - The guest memory checks in
+    ///     [`MemoryManager::check_fork_snapshot`].
+    ///
+    /// virtio-balloon is NOT checked here.  Inflating after the fork
+    /// only MADV_DONTNEEDs the parent's PTEs; the child's page table
+    /// still maps the old pages, so the dump keeps the fork-time
+    /// contents.  Hole punching, the one discard that reaches the
+    /// backing file, is only done on MAP_SHARED file mappings, which
+    /// the memory checks reject.  Pages the balloon reclaimed before
+    /// the fork are free pages the guest never reads, so neither a
+    /// full nor an incremental image needs their contents.
+    ///
+    /// virtio-fs is NOT checked here: the native in-VMM backend
+    /// (`--fs ...,native=true`) is fork-safe (no external process,
+    /// no shared memory), and the vhost-user backend requires
+    /// `mem,shared=on`, which the memory checks already reject.
+    pub fn check_fork_snapshot(
+        &self,
+        config: &SnapshotConfig,
+    ) -> std::result::Result<(), MigratableError> {
+        {
+            let cfg = self.config.lock().unwrap();
+            if cfg.devices.as_ref().map_or(false, |v| !v.is_empty()) {
+                return Err(MigratableError::MigrateSend(anyhow!(
+                    "VmFork: VFIO devices are incompatible with fork-based snapshot"
+                )));
+            }
+            if cfg.user_devices.as_ref().map_or(false, |v| !v.is_empty()) {
+                return Err(MigratableError::MigrateSend(anyhow!(
+                    "VmFork: user_devices (vfio-user) are incompatible with fork-based snapshot"
+                )));
+            }
+            if cfg
+                .disks
+                .as_ref()
+                .map_or(false, |v| v.iter().any(|d| d.vhost_user))
+            {
+                return Err(MigratableError::MigrateSend(anyhow!(
+                    "VmFork: vhost-user disks are incompatible with fork-based snapshot"
+                )));
+            }
+            if cfg
+                .net
+                .as_ref()
+                .map_or(false, |v| v.iter().any(|n| n.vhost_user))
+            {
+                return Err(MigratableError::MigrateSend(anyhow!(
+                    "VmFork: vhost-user net is incompatible with fork-based snapshot"
+                )));
+            }
+            if cfg.vdpa.as_ref().map_or(false, |v| !v.is_empty()) {
+                return Err(MigratableError::MigrateSend(anyhow!(
+                    "VmFork: vDPA devices are incompatible with fork-based snapshot"
+                )));
+            }
+        }
+
+        self.memory_manager
+            .lock()
+            .unwrap()
+            .check_fork_snapshot(
+                &url_to_path(&config.destination_url)?,
+                config.snapshot_type,
+                config.memory_vol_url.as_deref(),
+            )
+            .map(|_| ())
+    }
+
+    /// VmFork variant of [`Transportable::send`].  Writes the JSON
+    /// state / config files exactly like the legacy path, but
+    /// off-loads the bulk guest-RAM dump to a `fork(2)`ed child so
+    /// the parent VMM can resume vCPUs immediately.
+    ///
+    /// Returns the child PID and the read end of its report pipe; the
+    /// caller owns both and must hand them to [`crate::vm_fork::reap`],
+    /// typically on a detached thread once the VM is back to Running so
+    /// that downtime is not extended.
+    ///
+    /// Preconditions:
+    ///   - The VM is paused (the snapshot path enforces this).
+    ///   - The caller has run [`Vm::check_fork_snapshot`] before
+    ///     pausing; it is repeated here, so skipping it only costs
+    ///     the guest a pause on a request that was bound to fail.
+    ///   - The caller drops every Mutex guard reachable from this
+    ///     `Vm` before reaping the child.
+    pub fn send_via_fork(
+        &self,
+        snapshot: &Snapshot,
+        config: &SnapshotConfig,
+    ) -> std::result::Result<(libc::pid_t, RawFd, Option<Arc<AtomicBool>>), MigratableError> {
+        let destination_url = &config.destination_url;
+
+        info!(
+            "Creating {} snapshot to {} via fork",
+            config.snapshot_type, destination_url
+        );
+
+        // Step 0: re-check.  Cheap, and the layout cannot have moved
+        // since the caller checked, because the VM is paused and the
+        // control loop is busy with this request.
+        self.check_fork_snapshot(config)?;
+
+        // Step 1: build the fork plan while we still hold a snapshot
+        // of the memory layout, then immediately drop the lock so the
+        // child does not inherit any held mutex.  All range filtering
+        // (incremental / soft-dirty) runs here in the parent before
+        // forking, so the child only pwrites the resulting regions.
+        let (plan, soft_dirty_armed) = {
+            let mm = self.memory_manager.lock().unwrap();
+            let plan = mm.prepare_fork_plan(
+                url_to_path(destination_url)?,
+                config.snapshot_type,
+                config.memory_vol_url.as_deref(),
+            )?;
+            let armed =
+                (config.snapshot_type == SnapshotType::SoftDirty).then(|| mm.soft_dirty_armed());
+            (plan, armed)
+        };
+
+        // Step 2: write config.json + state.json synchronously.  These
+        // are tiny and there is no benefit in deferring them; doing so
+        // also keeps the on-disk layout invariant: by the time the
+        // parent returns from this call the snapshot is "openable",
+        // it just doesn't yet have memory contents.
+        self.write_snapshot_metadata(snapshot, config)?;
+
+        // Step 3: fork.  All Rust-level locks are released by now; the
+        // child only uses the plan's primitive fields.  Also returns
+        // the parent's read end of the errno-report pipe, which the
+        // caller must hand to `reap`.
+        let (pid, report_rd) = crate::vm_fork::fork_and_dump(plan)
+            .map_err(|e| MigratableError::MigrateSend(anyhow!("VmFork: fork failed: {e}")))?;
+
+        // Step 4: re-arm soft-dirty tracking in the parent while vCPUs are
+        // still paused.  The child already holds the point-in-time memory
+        // and the pre-computed delta regions, so clearing the parent's
+        // bit 55 anchors the next window right at the fork point.
+        if let Some(armed) = &soft_dirty_armed {
+            crate::memory_manager::rearm_soft_dirty(armed);
+        }
+
+        Ok((pid, report_rd, soft_dirty_armed))
+    }
+
     #[cfg(feature = "guest_debug")]
     pub fn debug_request(
         &mut self,
@@ -2678,6 +2958,16 @@ impl Pausable for Vm {
             .map_err(|e| MigratableError::Pause(anyhow!("Could not get VM state: {}", e)))?;
         let new_state = VmState::Paused;
 
+        // Idempotent short-circuit: repeated pause on an already-paused VM
+        // is a no-op. Skipping the descent avoids re-entering CpuManager /
+        // DeviceManager pause paths, which are edge-triggered and would
+        // otherwise deadlock on the virtio pause barrier or re-issue
+        // kvmclock_ctrl on already-paused vCPUs.
+        if *state == new_state {
+            info!("VM is already paused, skipping");
+            return Ok(());
+        }
+
         state
             .valid_transition(new_state)
             .map_err(|e| MigratableError::Pause(anyhow!("Invalid transition: {:?}", e)))?;
@@ -2714,6 +3004,15 @@ impl Pausable for Vm {
             .try_write()
             .map_err(|e| MigratableError::Resume(anyhow!("Could not get VM state: {}", e)))?;
         let new_state = VmState::Running;
+
+        // Idempotent short-circuit: repeated resume on an already-running VM
+        // is a no-op. Skipping the descent avoids re-entering CpuManager /
+        // DeviceManager resume paths and prevents re-applying saved_clock or
+        // signalling queue eventfds a second time.
+        if *state == new_state {
+            info!("VM is already running, skipping");
+            return Ok(());
+        }
 
         state
             .valid_transition(new_state)
@@ -2931,6 +3230,103 @@ pub fn write_vm_config_only(
     Ok(())
 }
 
+/// Refuse a full snapshot into a directory that already holds snapshot
+/// metadata.
+///
+/// [`Vm::write_snapshot_metadata`] creates `config.json` and
+/// `state.json` with `create_new` for a full or sparse-full snapshot, so
+/// a leftover one fails the snapshot only after the VM has been paused
+/// (and, for `vm.pause2snapshot`, left in Paused).  An incremental
+/// snapshot replaces its metadata and is not checked.  `symlink_metadata`
+/// rather than `exists()`, because `O_EXCL` also fails on a dangling
+/// symlink.
+fn check_snapshot_metadata_absent(
+    config: &SnapshotConfig,
+) -> std::result::Result<(), MigratableError> {
+    if matches!(
+        config.snapshot_type,
+        SnapshotType::Incremental | SnapshotType::SoftDirty
+    ) {
+        return Ok(());
+    }
+    let dir = url_to_path(&config.destination_url)?;
+    for name in [SNAPSHOT_CONFIG_FILE, SNAPSHOT_STATE_FILE] {
+        let path = dir.join(name);
+        if std::fs::symlink_metadata(&path).is_ok() {
+            return Err(MigratableError::MigrateSend(anyhow!(
+                "A full snapshot creates {}, but it already exists",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod snapshot_metadata_tests {
+    use super::{check_snapshot_metadata_absent, SNAPSHOT_CONFIG_FILE, SNAPSHOT_STATE_FILE};
+    use std::fs;
+    use std::path::PathBuf;
+    use vm_migration::{SnapshotConfig, SnapshotType};
+
+    fn tempdir(name: &str) -> PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "snapshot-metadata-{}-{}-{}",
+            name,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn config(dir: &std::path::Path, snapshot_type: SnapshotType) -> SnapshotConfig {
+        SnapshotConfig {
+            destination_url: format!("file://{}", dir.display()),
+            snapshot_type,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_empty_directory_is_accepted() {
+        let dir = tempdir("empty");
+        check_snapshot_metadata_absent(&config(&dir, SnapshotType::Full)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Either file left over, or a dangling symlink in its place, is
+    /// refused for a full snapshot and ignored for an incremental one.
+    #[test]
+    fn leftover_metadata_refuses_a_full_snapshot() {
+        for name in [SNAPSHOT_CONFIG_FILE, SNAPSHOT_STATE_FILE] {
+            for dangling in [false, true] {
+                let dir = tempdir("leftover");
+                let path = dir.join(name);
+                if dangling {
+                    std::os::unix::fs::symlink(dir.join("gone"), &path).unwrap();
+                } else {
+                    fs::write(&path, b"{}").unwrap();
+                }
+
+                let err = check_snapshot_metadata_absent(&config(&dir, SnapshotType::Full))
+                    .expect_err("leftover metadata must be refused");
+                assert!(err.to_string().contains(name), "{err}");
+                check_snapshot_metadata_absent(&config(&dir, SnapshotType::Incremental)).unwrap();
+                let err = check_snapshot_metadata_absent(&config(&dir, SnapshotType::SparseFull))
+                    .expect_err("leftover metadata must be refused for sparse-full");
+                assert!(err.to_string().contains(name), "{err}");
+
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+}
+
 impl Transportable for Vm {
     fn send(
         &self,
@@ -2938,58 +3334,18 @@ impl Transportable for Vm {
         config: &SnapshotConfig,
     ) -> std::result::Result<(), MigratableError> {
         let destination_url = &config.destination_url;
-        let mut snapshot_config_path = url_to_path(destination_url)?;
-        snapshot_config_path.push(SNAPSHOT_CONFIG_FILE);
+        info!(
+            "Creating {} snapshot to {}",
+            config.snapshot_type, destination_url
+        );
 
-        // Create the snapshot config file
-        let mut snapshot_config_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(snapshot_config_path)
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+        // Refuse before any file is written.  Callers that pause first
+        // (vm.pause2snapshot) have already run this before the pause;
+        // it is repeated here for vm.snapshot, which snapshots a VM the
+        // caller paused.
+        self.check_inline_snapshot(config)?;
 
-        // Serialize and write the snapshot config
-        let vm_config = serde_json::to_string(self.config.lock().unwrap().deref())
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-
-        snapshot_config_file
-            .write(vm_config.as_bytes())
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-
-        // Ensure config data is flushed to disk for cross-machine pause-snapshot.
-        snapshot_config_file
-            .sync_all()
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-
-        let mut snapshot_state_path = url_to_path(destination_url)?;
-        snapshot_state_path.push(SNAPSHOT_STATE_FILE);
-
-        // Create the snapshot state file
-        let mut snapshot_state_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(snapshot_state_path)
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-
-        // Clone the snapshot and add metadata.
-        let mut snapshot_with_meta = snapshot.clone();
-        snapshot_with_meta.metadata = Some(vm_migration::SnapshotMetadata {
-            snapshot_type: config.snapshot_type,
-        });
-
-        let vm_state = serde_json::to_vec(&snapshot_with_meta)
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-
-        snapshot_state_file
-            .write(&vm_state)
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-        // Ensure state data is flushed to disk for cross-machine pause-snapshot.
-
-        snapshot_state_file
-            .sync_all()
-            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+        self.write_snapshot_metadata(snapshot, config)?;
 
         // Tell the memory manager to also send/write its own snapshot.
         if let Some(memory_manager_snapshot) = snapshot.snapshots.get(MEMORY_MANAGER_SNAPSHOT_ID) {
@@ -2998,6 +3354,7 @@ impl Transportable for Vm {
                 snapshot_type: config.snapshot_type,
                 memory_vol_url: config.memory_vol_url.clone(),
                 include_memory: true,
+                fork: false,
             };
             self.memory_manager
                 .lock()

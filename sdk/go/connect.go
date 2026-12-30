@@ -51,11 +51,15 @@ func encodeConnectEnvelope(payload []byte) io.Reader {
 }
 
 func readConnectEnvelope(r io.Reader) (byte, []byte, error) {
+	return readConnectEnvelopeWithPayloadEOF(r, io.EOF)
+}
+
+// io.ReadFull returns EOF if a non-empty payload is missing entirely.
+// WatchDir needs to distinguish this from EOF between frames, while process
+// and PTY streams retain their existing EOF handling.
+func readConnectEnvelopeWithPayloadEOF(r io.Reader, payloadEOF error) (byte, []byte, error) {
 	var header [5]byte
 	if _, err := io.ReadFull(r, header[:]); err != nil {
-		if err == io.EOF || err == io.ErrUnexpectedEOF {
-			return 0, nil, err
-		}
 		return 0, nil, err
 	}
 
@@ -68,6 +72,9 @@ func readConnectEnvelope(r io.Reader) (byte, []byte, error) {
 	}
 	payload := make([]byte, size)
 	if _, err := io.ReadFull(r, payload); err != nil {
+		if err == io.EOF {
+			err = payloadEOF
+		}
 		return 0, nil, err
 	}
 	return header[0], payload, nil

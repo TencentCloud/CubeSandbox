@@ -65,7 +65,8 @@ cubestord --config /etc/cubestor/cubestord.conf --daemon
 --local-cache-writebehind-max-age-ms MS     （1..=3600000，默认 1000）
 --local-cache-writebehind-max-dirty SIZE    （8M 到 64G，须为 4K 的倍数，默认 256M）
 --local-block-remap[=BOOL]
---reclaim 0|1|2 --reclaim-low MB --reclaim-high MB --reclaim-interval SEC
+--reclaim 0|1|2 --reclaim-low MB --reclaim-high MB --reclaim-interval SEC --reclaim-orphan-grace SEC
+--shared-io-timeout SEC                     （默认 0 = 一直等待共享恢复）
 ```
 
 两个后端的缓存策略（默认 `writeback`）和回写阈值参数设置的是[守护进程默认值](configuration.md#本地缓存默认值)。首次打开卷时，本地头中未设置或非法的字段分别直接回退到守护进程默认值，全局头模板不参与运行时取值。`inherit` 和阈值 `0` 只用于 `cubestorcli` 的卷参数。后台线程数上限对整个守护进程生效。

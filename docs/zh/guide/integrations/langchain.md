@@ -422,7 +422,9 @@ with Sandbox.create(
 
 - **宿主机目录挂载**通过 `metadata["host-mount"]` 传入（一个 JSON 编码的
   `{hostPath, mountPath, readOnly}` 描述符列表），让 Agent 直接读写宿主机共享数据，
-  无需经 `files.write` 来回搬运。注意 `hostPath` 必须位于**允许的前缀**之下
+  无需经 `files.write` 来回搬运。该功能**默认关闭**：请先将 CubeMaster
+  `extra_conf.enable_host_mount` 设为 `true`（Helm：`hostMount.enabled=true`）。
+  `hostPath` 必须位于**允许的前缀**之下
   （默认仅 `/data/shared/`；如需其他路径，请先在 CubeMaster 配置中扩展
   `allowed_host_mount_prefixes`）：
 
