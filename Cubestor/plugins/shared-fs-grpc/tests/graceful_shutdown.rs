@@ -75,6 +75,10 @@ impl DaemonGuard {
             .expect("spawn cubestor-shared-fs-grpc");
 
         let stderr = child.stderr.take().expect("stderr piped");
+        let mut guard = Self {
+            child,
+            addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        };
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stderr);
@@ -100,10 +104,10 @@ impl DaemonGuard {
             }
         });
 
-        let addr = rx
+        guard.addr = rx
             .recv_timeout(TIMEOUT)
             .expect("timed out waiting for cubestor-shared-fs-grpc readiness line");
-        Self { child, addr }
+        guard
     }
 
     fn pid(&self) -> i32 {
@@ -291,4 +295,68 @@ fn sigterm_and_sigint_immediately_after_readiness_exit_zero() {
             "expected exit code 0 on {name} immediately after readiness, got: {status}"
         );
     }
+}
+
+#[test]
+fn second_sigterm_forces_immediate_exit_while_draining() {
+    let dir = TempDir::new("second-sigterm");
+    let vol_path = dir.path().join("vol");
+    fs::write(&vol_path, vec![0u8; 4096]).expect("write volume");
+
+    let held_lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&vol_path)
+        .expect("open volume for flock");
+    flock_exclusive(&held_lock);
+
+    let mut daemon = DaemonGuard::spawn(dir.path());
+    let endpoint = format!("http://{}", daemon.addr());
+    let client = BlockingClient::connect(&endpoint).expect("connect");
+    let probe =
+        BlockingClient::connect_with_timeout(&endpoint, Duration::from_millis(100)).expect("probe");
+    probe
+        .capabilities()
+        .expect("probe should succeed before SIGTERM");
+    let vol_id = client.open_volume("vol", true).expect("open_volume");
+
+    let (rpc_tx, rpc_rx) = mpsc::channel();
+    let rpc_client = client.clone();
+    let rpc_thread = std::thread::spawn(move || {
+        let res = rpc_client.lock_volume(vol_id, false);
+        let _ = rpc_tx.send(res);
+    });
+
+    wait_until_thread_in_flock(daemon.pid(), TIMEOUT);
+
+    daemon.send_signal(libc::SIGTERM);
+    wait_until_probe_rejected(&probe, TIMEOUT);
+    assert!(
+        daemon.try_wait().expect("try_wait").is_none(),
+        "daemon exited before second SIGTERM"
+    );
+
+    // Send a second SIGTERM while the blocking flock is still held.
+    daemon.send_signal(libc::SIGTERM);
+
+    let status = daemon.wait_with_timeout(TIMEOUT);
+    assert_eq!(
+        status.code(),
+        Some(128 + libc::SIGTERM),
+        "expected forced exit code {} on second SIGTERM, got: {status}",
+        128 + libc::SIGTERM
+    );
+
+    drop(held_lock);
+    let rpc_res = rpc_rx
+        .recv_timeout(TIMEOUT)
+        .expect("rpc thread finishes after force exit");
+    assert!(
+        rpc_res.is_err(),
+        "expected in-flight RPC error after forced exit, got: {rpc_res:?}"
+    );
+    rpc_thread.join().expect("join rpc thread");
+
+    drop(probe);
+    drop(client);
 }

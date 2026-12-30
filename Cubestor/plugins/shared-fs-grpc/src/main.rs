@@ -122,11 +122,24 @@ impl ShutdownSignals {
         Ok(Self { sigterm, sigint })
     }
 
-    async fn wait(mut self) {
+    async fn recv_next(&mut self) -> i32 {
         tokio::select! {
-            _ = self.sigterm.recv() => {}
-            _ = self.sigint.recv() => {}
+            _ = self.sigterm.recv() => libc::SIGTERM,
+            _ = self.sigint.recv() => libc::SIGINT,
         }
+    }
+
+    async fn wait(mut self) {
+        let _first = self.recv_next().await;
+        // Keep signal handlers active during drain (and runtime shutdown) so a
+        // second SIGTERM/SIGINT can force exit instead of being silently swallowed.
+        tokio::spawn(async move {
+            let sig = self.recv_next().await;
+            eprintln!(
+                "cubestor-shared-fs-grpc: received second shutdown signal ({sig}), forcing exit"
+            );
+            std::process::exit(128 + sig);
+        });
     }
 }
 
