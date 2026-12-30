@@ -110,6 +110,7 @@ const MAX_DIRTY_DIVISOR: u64 = 4;
 const MAX_TRUSTED_RESIDENT_DIVISOR: u64 = 4;
 
 #[repr(C)]
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct FiemapExtent {
     fe_logical: u64,
@@ -121,6 +122,7 @@ struct FiemapExtent {
 }
 
 #[repr(C)]
+#[allow(dead_code)]
 struct Fiemap {
     fm_start: u64,
     fm_length: u64,
@@ -188,6 +190,13 @@ pub fn prepare(snap_path: &Path) -> Result<Option<OverlayRestore>, String> {
         .metadata()
         .map_err(|e| format!("stat clone: {}", e))?
         .len();
+    // Residency is sampled before the extent map, and the order is
+    // load-bearing. Writeback moves a page out of the resident set (once
+    // reclaimed) and into the extent map, never the other way round, so
+    // with mincore() first a page that is dirty at either moment is in at
+    // least one of the two sets. FIEMAP first would leave a window: a page
+    // still dirty at the ioctl (shared, so not in the map) could be
+    // written back and reclaimed before mincore() and appear in neither.
     let resident =
         resident_ranges(&snap_file, snap_len).map_err(|e| format!("mincore clone: {}", e))?;
     let resident_bytes: u64 = resident.iter().map(|(_, l)| *l).sum();
@@ -485,27 +494,26 @@ pub fn resident_ranges(file: &File, len: u64) -> io::Result<Ranges> {
 
 /// All extents of `file` in logical order, obtained with `flags`.
 fn fiemap_extents(file: &File, flags: u32) -> io::Result<Vec<Extent>> {
-    let zero_extent = FiemapExtent {
-        fe_logical: 0,
-        fe_physical: 0,
-        fe_length: 0,
-        fe_reserved64: [0; 2],
-        fe_flags: 0,
-        fe_reserved32: [0; 3],
-    };
+    // The request buffer is ~112 KiB (FIEMAP_QUERY_EXTENTS extents).
+    // `Box::new(Fiemap { .. })` would still build that much on the stack
+    // before moving it, so the buffer is allocated zeroed on the heap and
+    // the header written through a pointer. `Vec<u64>` keeps the 8-byte
+    // alignment the `repr(C)` struct expects.
+    let mut buf = vec![0u64; std::mem::size_of::<Fiemap>() / std::mem::size_of::<u64>()];
     let mut extents = Vec::new();
     let mut start: u64 = 0;
     loop {
-        let mut fm = Box::new(Fiemap {
-            fm_start: start,
-            fm_length: u64::MAX - start,
-            fm_flags: flags,
-            fm_mapped_extents: 0,
-            fm_extent_count: FIEMAP_QUERY_EXTENTS as u32,
-            fm_reserved: 0,
-            fm_extents: [zero_extent; FIEMAP_QUERY_EXTENTS],
-        });
-        let ret = unsafe { libc::ioctl(file.as_raw_fd(), FIEMAP_IOCTL, &mut *fm) };
+        // SAFETY: `buf` is `size_of::<Fiemap>()` bytes long and 8-byte
+        // aligned, and `Fiemap` is `repr(C)` over integers only. The extent
+        // array stays zeroed; only the extents the kernel reports are read.
+        let fm = unsafe { &mut *(buf.as_mut_ptr() as *mut Fiemap) };
+        fm.fm_start = start;
+        fm.fm_length = u64::MAX - start;
+        fm.fm_flags = flags;
+        fm.fm_mapped_extents = 0;
+        fm.fm_extent_count = FIEMAP_QUERY_EXTENTS as u32;
+        fm.fm_reserved = 0;
+        let ret = unsafe { libc::ioctl(file.as_raw_fd(), FIEMAP_IOCTL, fm as *mut Fiemap) };
         if ret != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -821,6 +829,31 @@ mod tests {
             overlay.sources.dirty_bytes,
             dirty.iter().map(|(_, l)| *l).sum::<u64>()
         );
+
+        // The base is written after the clone was taken - unsupported, but
+        // it must not go unnoticed. The sync CoWs the base region, so the
+        // clone no longer shares it: either the overlay is rejected, or
+        // that region is copied from the clone.
+        {
+            let mut w = std::fs::OpenOptions::new().write(true).open(&base).unwrap();
+            w.seek(SeekFrom::Start(64 * page)).unwrap();
+            w.write_all(&vec![0xffu8; page as usize]).unwrap();
+            w.sync_all().unwrap();
+        }
+        match prepare(&snap) {
+            Err(reason) => eprintln!("modified base rejected: {}", reason),
+            Ok(None) => eprintln!("modified base: overlay not applicable"),
+            Ok(Some(overlay)) => {
+                let dirty = &overlay.sources.dirty;
+                assert!(
+                    dirty
+                        .iter()
+                        .any(|&(o, l)| o <= 64 * page && 64 * page < o + l),
+                    "base-modified page missing from {:?}",
+                    dirty
+                );
+            }
+        }
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
