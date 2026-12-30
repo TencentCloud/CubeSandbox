@@ -144,3 +144,20 @@ def scale_timeout_for_xdist(base: int) -> int:
     once. Multiply by the worker count (``1`` serial → unchanged).
     """
     return base * max(current_worker_count(), 1)
+
+
+def exclusive_global_state_skip_reason(
+    *,
+    run_e2e: bool,
+    has_exclusive_marker: bool,
+) -> str | None:
+    """Return a skip reason when an exclusive-state E2E test runs under xdist."""
+    if not run_e2e or not has_exclusive_marker:
+        return None
+    if current_worker_count() > 1:
+        return (
+            "exclusive_global_state tests require a serial lane; run them with "
+            "-n 0 -m exclusive_global_state (and exclude them from parallel runs "
+            "with -m 'not exclusive_global_state')"
+        )
+    return None
