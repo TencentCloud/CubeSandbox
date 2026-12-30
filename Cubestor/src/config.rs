@@ -158,6 +158,9 @@ pub enum BackendConfig {
         /// Maximum wait time in seconds for retrying shared-directory I/O in
         /// `cubestord`. `0` (default) retries until shared recovers or shutdown.
         shared_io_timeout_secs: u64,
+        /// Local free-space reserve guard (`local-space-reserve` and
+        /// `local-nospace-retry-timeout`).
+        local_space_reserve: crate::backend::space_guard::LocalSpaceReserveSettings,
         local_ratelimit: RateSpec,
         shared_ratelimit: RateSpec,
         reclaim: crate::backend::overlay::reclaim::ReclaimSettings,
@@ -168,6 +171,7 @@ pub enum BackendConfig {
         local_prealloc_window_bytes: u64,
         local_cache_policy: LocalCachePolicy,
         writebehind: WriteBehindConfig,
+        local_space_reserve: crate::backend::space_guard::LocalSpaceReserveSettings,
         local_ratelimit: RateSpec,
     },
 }
@@ -258,6 +262,8 @@ const OVERLAY_KEYS: &[&str] = &[
     "reclaim-interval",
     "reclaim-orphan-grace",
     "shared-io-timeout",
+    "local-space-reserve",
+    "local-nospace-retry-timeout",
     "local-read-iops",
     "local-read-bandwidth",
     "local-write-iops",
@@ -277,6 +283,8 @@ const FILE_KEYS: &[&str] = &[
     "local-cache-writebehind-threshold",
     "local-cache-writebehind-max-age-ms",
     "local-cache-writebehind-max-dirty",
+    "local-space-reserve",
+    "local-nospace-retry-timeout",
     "local-read-iops",
     "local-read-bandwidth",
     "local-write-iops",
@@ -668,6 +676,10 @@ fn apply_flag(
             let v = take_val(args, i, inline, "--local-prealloc-window")?;
             insert(sections, "backend", name, v, "command line")?;
         }
+        "local-space-reserve" | "local-nospace-retry-timeout" => {
+            let v = take_val(args, i, inline, &format!("--{name}"))?;
+            insert(sections, "backend", name, v, "command line")?;
+        }
         "local-cache-policy"
         | "local-cache-writebehind-threads-max"
         | "local-cache-writebehind-threshold"
@@ -1032,7 +1044,13 @@ fn assemble(
                 Some(value) => parse_u64_key("shared-io-timeout", value)?,
                 None => 0,
             };
+            let local_space_reserve = parse_local_space_reserve(&sections.backend)?;
             let reclaim = parse_reclaim_settings(&sections.backend)?;
+            if reclaim.level == 2 {
+                if let Some(low) = reclaim.low_bytes {
+                    local_space_reserve.validate_reclaim_low(low)?;
+                }
+            }
             let local_ratelimit = parse_rw_limit(&sections.backend, "local")?;
             let shared_ratelimit = parse_rw_limit(&sections.backend, "shared")?;
             BackendConfig::Overlay {
@@ -1050,6 +1068,7 @@ fn assemble(
                 writebehind,
                 local_block_remap,
                 shared_io_timeout_secs,
+                local_space_reserve,
                 local_ratelimit,
                 shared_ratelimit,
                 reclaim,
@@ -1096,6 +1115,7 @@ fn assemble(
                 None => DEFAULT_LOCAL_PREALLOC_WINDOW_BYTES,
             };
             let (local_cache_policy, writebehind) = parse_local_cache(&sections.backend)?;
+            let local_space_reserve = parse_local_space_reserve(&sections.backend)?;
             let local_ratelimit = parse_rw_limit(&sections.backend, "local")?;
             BackendConfig::Local {
                 dir: PathBuf::from(dir),
@@ -1103,6 +1123,7 @@ fn assemble(
                 local_prealloc_window_bytes,
                 local_cache_policy,
                 writebehind,
+                local_space_reserve,
                 local_ratelimit,
             }
         }
@@ -1268,6 +1289,23 @@ fn parse_size_key(name: &str, value: &str) -> std::result::Result<u64, String> {
     crate::backend::overlay::parse_size(value).map_err(|_| format!("invalid {name} '{value}'"))
 }
 
+fn parse_local_space_reserve(
+    map: &Map,
+) -> std::result::Result<crate::backend::space_guard::LocalSpaceReserveSettings, String> {
+    let reserve_bytes = match map.get("local-space-reserve") {
+        Some(v) => Some(parse_size_key("local-space-reserve", v)?),
+        None => None,
+    };
+    let retry_timeout_secs = match map.get("local-nospace-retry-timeout") {
+        Some(v) => parse_u64_key("local-nospace-retry-timeout", v)?,
+        None => 0,
+    };
+    Ok(crate::backend::space_guard::LocalSpaceReserveSettings {
+        reserve_bytes,
+        retry_timeout_secs,
+    })
+}
+
 fn parse_reclaim_settings(
     map: &Map,
 ) -> std::result::Result<crate::backend::overlay::reclaim::ReclaimSettings, String> {
@@ -1424,6 +1462,7 @@ pub fn build_backend_with_verify(
             writebehind,
             local_block_remap: _,
             shared_io_timeout_secs,
+            local_space_reserve,
             local_ratelimit,
             shared_ratelimit,
             reclaim,
@@ -1459,7 +1498,7 @@ pub fn build_backend_with_verify(
                 local_ratelimit.to_limit(),
                 shared_ratelimit.to_limit(),
             )?
-            .enable_reclaim(reclaim.clone())?;
+            .configure_local_space(reclaim.clone(), *local_space_reserve)?;
             backend.set_shared_meta_cache_bytes(*shared_meta_cache_bytes);
             backend.set_local_prealloc_window_bytes(*local_prealloc_window_bytes);
             backend.configure_local_cache(*local_cache_policy, *writebehind)?;
@@ -1472,6 +1511,7 @@ pub fn build_backend_with_verify(
             local_prealloc_window_bytes,
             local_cache_policy,
             writebehind,
+            local_space_reserve,
             local_ratelimit,
         } => {
             let backend = crate::backend::local::LocalBackend::open_with_limits(
@@ -1480,6 +1520,7 @@ pub fn build_backend_with_verify(
                 volume.to_limit(),
                 local_ratelimit.to_limit(),
             )?;
+            backend.enable_local_space_guard(*local_space_reserve)?;
             backend.set_local_prealloc_window_bytes(*local_prealloc_window_bytes);
             backend.configure_local_cache(*local_cache_policy, *writebehind)?;
             backend.set_verify_policy(verify_policy);
@@ -2533,5 +2574,136 @@ sync-bandwidth = 100M
         args.push("--accept-queue=2048".to_string());
         assert_eq!(super::load(&args).unwrap().0.common.accept_queue, 2048);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn local_space_reserve_settings_parse_and_validate() {
+        let parse = |extra: &str| {
+            let args = format!(
+                "cubestord --backend overlay --local-dir /tmp/local --shared-dir /tmp/shared \
+                --reclaim 2 --reclaim-low 512 --reclaim-high 1024 {extra}"
+            );
+            let args: Vec<_> = args.split_whitespace().map(String::from).collect();
+            super::load(&args).map(|(cfg, _)| match cfg.backend {
+                super::BackendConfig::Overlay {
+                    local_space_reserve,
+                    ..
+                } => local_space_reserve,
+                other => panic!("expected overlay backend, got {other:?}"),
+            })
+        };
+        assert_eq!(parse("").unwrap(), Default::default());
+        let custom = parse("--local-space-reserve 256M --local-nospace-retry-timeout 30").unwrap();
+        assert_eq!(custom.reserve_bytes, Some(256 * 1024 * 1024));
+        assert_eq!(custom.retry_timeout_secs, 30);
+        assert_eq!(
+            parse("--local-space-reserve=0").unwrap().reserve_bytes,
+            Some(0)
+        );
+        for arg in [
+            "--local-space-reserve=512M",
+            "--local-space-reserve=1G",
+            "--local-space-reserve=-1",
+            "--local-space-reserve=oops",
+            "--local-nospace-retry-timeout=-1",
+            "--local-nospace-retry-timeout=1s",
+        ] {
+            assert!(parse(arg).is_err(), "accepted {arg}");
+        }
+
+        // Local backend INI + CLI parsing.
+        let path = std::env::temp_dir().join(format!(
+            "cubestor-local-space-reserve-{}.conf",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            "[frontend]\ntype = ublk\n\n\
+             [backend]\ntype = local\ndir = /tmp/cubestor\n\
+             local-space-reserve = 64M\n\
+             local-nospace-retry-timeout = 12\n",
+        )
+        .unwrap();
+        let args = vec![
+            "cubestord".to_string(),
+            "--config".to_string(),
+            path.display().to_string(),
+        ];
+        let (cfg, _) = super::load(&args).unwrap();
+        match cfg.backend {
+            super::BackendConfig::Local {
+                local_space_reserve,
+                ..
+            } => {
+                assert_eq!(local_space_reserve.reserve_bytes, Some(64 * 1024 * 1024));
+                assert_eq!(local_space_reserve.retry_timeout_secs, 12);
+            }
+            other => panic!("expected local backend, got {other:?}"),
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn local_space_reserve_validates_capacity_and_effective_reclaim_low_at_open() {
+        let root = std::env::temp_dir().join(format!(
+            "cubestor-space-reserve-open-{}",
+            std::process::id()
+        ));
+        let local_dir = root.join("local");
+        let shared_dir = root.join("shared");
+        std::fs::create_dir_all(&local_dir).unwrap();
+        std::fs::create_dir_all(&shared_dir).unwrap();
+
+        let local_args = vec![
+            "cubestord".to_string(),
+            "--backend".to_string(),
+            "local".to_string(),
+            "--dir".to_string(),
+            local_dir.display().to_string(),
+        ];
+        let ovl_args = vec![
+            "cubestord".to_string(),
+            "--backend".to_string(),
+            "overlay".to_string(),
+            "--local-dir".to_string(),
+            local_dir.display().to_string(),
+            "--shared-dir".to_string(),
+            shared_dir.display().to_string(),
+            "--reclaim".to_string(),
+            "2".to_string(),
+        ];
+        let open = |args: &[String]| {
+            let (cfg, _) = super::load(args).unwrap();
+            super::build_backend_with_verify(
+                &cfg.backend,
+                &cfg.volume_ratelimit,
+                cfg.common.verify_policy,
+            )
+        };
+        for args in [&local_args, &ovl_args] {
+            let backend = open(args).unwrap();
+            backend.begin_shutdown();
+            backend.shutdown();
+        }
+
+        // Only high is configured: validate against the computed low (1 MiB).
+        let mut conflict = ovl_args;
+        conflict.extend([
+            "--reclaim-high=2".to_string(),
+            "--local-space-reserve=1M".to_string(),
+        ]);
+        let mut too_large = local_args;
+        too_large.push("--local-space-reserve=1000000G".to_string());
+        for (args, expected) in [
+            (conflict, "reclaim-low"),
+            (too_large, "filesystem capacity"),
+        ] {
+            let err = open(&args)
+                .err()
+                .expect("invalid reserve must fail at open");
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

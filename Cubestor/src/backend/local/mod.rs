@@ -104,6 +104,17 @@ impl LocalBackend {
     ) -> Result<()> {
         self.state.configure_local_cache(policy, config)
     }
+
+    pub(crate) fn enable_local_space_guard(
+        &self,
+        settings: crate::backend::space_guard::LocalSpaceReserveSettings,
+    ) -> Result<()> {
+        if settings.reserve_bytes == Some(0) {
+            return Ok(());
+        }
+        self.state
+            .enable_local_space_guard(settings, self.state.local_capacity()?, None)
+    }
 }
 
 impl Backend for LocalBackend {
@@ -128,7 +139,12 @@ impl Backend for LocalBackend {
         self.state.set_local_flags(export_name, flags)
     }
 
+    fn begin_shutdown(&self) {
+        self.state.begin_shutdown_space_guard();
+    }
+
     fn shutdown(&self) {
+        self.state.begin_shutdown_space_guard();
         self.state.flush_all_and_drain();
     }
 }

@@ -35,3 +35,11 @@ This document collects the operating assumptions, boundaries, and explicitly uns
 - **Regular files only**: directory and plugin stores operate on regular volume files and reject symlinks and invalid export names.
 - **Durability and locking contract**: `shared-plugin-so` and `shared-plugin-grpc` must honor `sync_data` / `sync_namespace` durability ordering and exclusive volume locking (`lock_volume` / `unlock_volume`) expected by control-plane operations.
 - **`shared-fs-grpc` is a reference forwarder**: abrupt client disconnects do not automatically reclaim open server-side handles or locks; callers should close/unlock cleanly or manage lifecycle externally.
+
+## Local storage capacity assumptions
+
+- **Local free space is a key factor for performance and stability**: for both `overlay` and `local` backends, data-plane writes land on the local directory (`local-dir` / `dir`), and `overlay` `shared-cache` fills also rely on local space to keep reads off shared storage. Deployments should maintain adequate local headroom through capacity planning, disk monitoring, and timely `sync` / `reclaim`.
+- **`local-space-reserve` is a soft guard, not a hard quota**. `cubestord` checks local space with `fstatvfs` every second, or every 200 ms below the reserve. Bursts of writes, preallocation and cache fills trigger earlier checks.
+  - Below the reserve, the frontend retries new writes on a timer and `shared-cache` fills pause. Writes resume at or above the reserve. Fills also require level-2 reclaim to lift its own pause.
+  - The guard does not directly gate reads, flushes or zeroing, but later requests on the same queue and `fsync` before detach can wait behind a pending write. Retries are unlimited by default. Set a positive `local-nospace-retry-timeout` to bound them. Host I/O timeouts still apply.
+  - The probe measures `f_bavail * f_frsize`. In-flight writes, preallocation, other processes and quotas invisible to `fstatvfs` can still exhaust space. Writes that hit `ENOSPC` or `EDQUOT` mid-operation are not replayed.

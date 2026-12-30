@@ -81,6 +81,8 @@ Notes on `max-io-size`:
 | `reclaim-interval` | 60 seconds | Scheduled reclaim scan interval. Level 2 also checks local free space every second between scans. |
 | `reclaim-orphan-grace` | 600 seconds | Minimum time a local volume must stay continuously absent from a healthy shared mount before daemon level-1 reclaim deletes it as an orphan (`0` disables the grace wait; level-2 synced eviction is never delayed). |
 | `shared-io-timeout` | 0 (unlimited) | Maximum seconds `cubestord` retries shared I/O across FUSE restarts/remounts or plugin/gRPC outages before returning `EIO`. `0` waits until recovery or daemon shutdown. When `shared-io-timeout = 0`, control-plane `open`/`list` retries stay bounded at 10s so attach/reconnect handshakes fail promptly and release local locks (positive values apply as configured). Note: in-process recovery only applies within the deployment orchestrator's restart/liveness window (for example, systemd `cubestor-mount.sh` and Kubernetes `livenessProbe` thresholds). |
+| `local-space-reserve` | `min(100M, 5% of local fs)`, capped at `reclaim-low / 2` when `reclaim = 2` | Below this threshold, new writes are deferred and `shared-cache` fills pause. Bytes; accepts `K`/`M`/`G`/`T`. `0` disables. Explicit values must be below filesystem capacity and, for `reclaim = 2`, below the effective `reclaim-low`, or startup fails. |
+| `local-nospace-retry-timeout` | `0` (unlimited) | Seconds from first detecting low space until writes return `ENOSPC`. Resets on recovery. `0` waits until recovery or shutdown; flushing before detach may also wait indefinitely. Host I/O timeouts still apply. |
 | `local-*` limits | 0 | Process-wide local IOPS and bandwidth limits |
 | `shared-*` limits | 0 | Process-wide shared IOPS and bandwidth limits |
 
@@ -100,6 +102,8 @@ Notes on `max-io-size`:
 | `local-cache-writebehind-threshold` | `4M` | Same per-region threshold as overlay, `4K`–`8M` in `4K` steps |
 | `local-cache-writebehind-max-age-ms` | `1000` | Maximum dirty region age in milliseconds, 1–3600000 (same semantics as overlay) |
 | `local-cache-writebehind-max-dirty` | `256M` | Daemon-wide writebehind dirty hint budget, `8M`–`64G` in `4K` steps (same semantics as overlay) |
+| `local-space-reserve` | `min(100M, 5% of local fs)` | Below this threshold, new writes are deferred. `0` disables. Explicit values must be below filesystem capacity. |
+| `local-nospace-retry-timeout` | `0` (unlimited) | Seconds per continuous low-space episode before writes return `ENOSPC`, as for overlay. |
 | `local-*` limits | 0 | Process-wide limits for all images in `dir` |
 
 Shared storage, shared cache, and reclaim keys are invalid for the local backend. When `type` is omitted, `local-dir` plus shared storage selects overlay, while `dir` selects local.

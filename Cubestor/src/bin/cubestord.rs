@@ -240,6 +240,9 @@ fn print_usage() {
          \x20        [--reclaim 0|1|2] [--reclaim-low MB] [--reclaim-high MB] [--reclaim-interval SEC] [--reclaim-orphan-grace SEC]\n\
          \x20        [--shared-io-timeout SEC]    (default 0 = wait until shared recovers)\n\
          Backend local: --dir DIR [--follow[=BOOL]] [--local-prealloc-window SIZE]\n\
+         Local space guard (overlay and local):\n\
+         \x20        [--local-space-reserve SIZE]        (0 disables; default min(100M, 5% of local fs), capped at reclaim-low/2 for reclaim=2)\n\
+         \x20        [--local-nospace-retry-timeout SEC] (per low-space episode, default 0 = unlimited)\n\
          Local cache (overlay and local):\n\
          \x20        [--local-cache-policy writeback|writebehind|writearound] (default writeback)\n\
          \x20        writebehind requests asynchronous writeback, not durability on write.\n\

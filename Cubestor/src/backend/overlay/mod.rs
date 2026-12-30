@@ -218,14 +218,32 @@ impl OverlayBackend {
 
     /// Start the local reclaim thread. Shared data is only inspected.
     pub fn enable_reclaim(self, settings: reclaim::ReclaimSettings) -> Result<Self> {
+        self.configure_local_space(
+            settings,
+            crate::backend::space_guard::LocalSpaceReserveSettings::disabled(),
+        )
+    }
+
+    pub(crate) fn configure_local_space(
+        self,
+        settings: reclaim::ReclaimSettings,
+        guard: crate::backend::space_guard::LocalSpaceReserveSettings,
+    ) -> Result<Self> {
         if settings.level == 0 {
             observe::info(format_args!("reclaim disabled"));
+            if guard.reserve_bytes != Some(0) {
+                self.state
+                    .enable_local_space_guard(guard, self.state.local_capacity()?, None)?;
+            }
             return Ok(self);
         }
+        // Validate both thresholds against the same filesystem snapshot before
+        // allowing the reclaim thread to act on any volumes.
         let local_path = Path::new(&self.state.local_dir).to_path_buf();
-        let total = reclaim::filesystem_total_bytes(&local_path)
-            .map_err(|e| Error::from_io("statvfs local-dir", e))?;
+        let total = self.state.local_capacity()?;
         let effective = settings.resolve(total).map_err(Error::einval)?;
+        let low = (effective.level == 2).then_some(effective.low_bytes);
+        self.state.enable_local_space_guard(guard, total, low)?;
         let shared = if self.state.uses_shared_plugin() {
             let store = self
                 .reclaim_store
@@ -326,10 +344,12 @@ impl Backend for OverlayBackend {
 
     fn begin_shutdown(&self) {
         self.shutdown.trigger();
+        self.state.begin_shutdown_space_guard();
     }
 
     fn shutdown(&self) {
         self.shutdown.trigger();
+        self.state.begin_shutdown_space_guard();
         if let Some(mut thread) = self
             .reclaim_thread
             .lock()

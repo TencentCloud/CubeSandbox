@@ -67,6 +67,8 @@ Backend flags:
 --local-block-remap[=BOOL]
 --reclaim 0|1|2 --reclaim-low MB --reclaim-high MB --reclaim-interval SEC --reclaim-orphan-grace SEC
 --shared-io-timeout SEC                     (default 0 = wait until shared recovers)
+--local-space-reserve SIZE                  (0 disables; default min(100M, 5% of local fs), capped at reclaim-low/2 for reclaim=2)
+--local-nospace-retry-timeout SEC           (per low-space episode, default 0 = unlimited)
 ```
 
 For both backends, the policy (default `writeback`) and threshold flags set [daemon defaults](configuration.md#local-cache-defaults). At first open, each Local Header field falls back directly to its daemon default if unset or invalid. The Global Header template does not participate at runtime. `inherit` and threshold `0` are `cubestorcli` volume options only. The worker limit applies to the whole daemon.

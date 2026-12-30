@@ -3853,6 +3853,8 @@ pub struct CubestorState {
     pub cache_shared: bool,
     /// Shared by all exports of a level-2 overlay. Never gates local hits.
     pub(super) cache_fill_paused: OnceLock<Arc<AtomicBool>>,
+    /// Independent local free-space guard shared by `overlay` and `local` backends.
+    local_space_guard: OnceLock<crate::backend::space_guard::LocalSpaceGuard>,
     /// Maximum read size eligible for shared-to-local cache fill. Zero is
     /// unlimited.
     pub cache_shared_max_io_bytes: u64,
@@ -3913,6 +3915,7 @@ impl CubestorState {
             follow_enabled,
             cache_shared,
             cache_fill_paused: OnceLock::new(),
+            local_space_guard: OnceLock::new(),
             cache_shared_max_io_bytes,
             verify_policy: AtomicU8::new(VerifyPolicy::Off as u8),
             local_cache_policy: AtomicU8::new(LocalCachePolicy::WriteBack as u8),
@@ -3957,6 +3960,64 @@ impl CubestorState {
 
     pub fn set_verify_policy(&self, policy: VerifyPolicy) {
         self.verify_policy.store(policy as u8, Ordering::Release);
+    }
+
+    pub(crate) fn local_capacity(&self) -> Result<u64> {
+        crate::backend::space_guard::fd_total_bytes(self.local_dirfd.as_raw_fd())
+            .map_err(|e| Error::from_io("fstatvfs local-dir", e))
+    }
+
+    pub(crate) fn enable_local_space_guard(
+        &self,
+        settings: crate::backend::space_guard::LocalSpaceReserveSettings,
+        total: u64,
+        reclaim_low_bytes: Option<u64>,
+    ) -> Result<()> {
+        let reserve = settings.resolve(total, reclaim_low_bytes)?;
+        if reserve == 0 {
+            observe::info(format_args!(
+                "local space guard disabled dir={}",
+                self.local_dir
+            ));
+            return Ok(());
+        }
+        let timeout = (settings.retry_timeout_secs > 0)
+            .then(|| std::time::Duration::from_secs(settings.retry_timeout_secs));
+        let guard = crate::backend::space_guard::LocalSpaceGuard::start_for_dirfd(
+            self.local_dir.clone(),
+            &self.local_dirfd,
+            reserve,
+            timeout,
+        )?;
+        self.local_space_guard
+            .set(guard)
+            .map_err(|_| Error::einval("local space guard already enabled"))
+    }
+
+    #[inline]
+    fn local_space_low(&self) -> bool {
+        self.local_space_guard
+            .get()
+            .is_some_and(|guard| guard.is_low())
+    }
+
+    #[inline]
+    fn note_local_alloc(&self, bytes: u64) {
+        if let Some(guard) = self.local_space_guard.get() {
+            guard.note_local_alloc(bytes);
+        }
+    }
+
+    pub(crate) fn begin_shutdown_space_guard(&self) {
+        if let Some(guard) = self.local_space_guard.get() {
+            guard.begin_shutdown();
+        }
+    }
+
+    fn stop_local_space_guard(&self) {
+        if let Some(guard) = self.local_space_guard.get() {
+            guard.stop();
+        }
     }
 
     pub fn verify_policy(&self) -> VerifyPolicy {
@@ -4064,6 +4125,7 @@ impl CubestorState {
             follow_enabled,
             cache_shared: false,
             cache_fill_paused: OnceLock::new(),
+            local_space_guard: OnceLock::new(),
             cache_shared_max_io_bytes: 0,
             verify_policy: AtomicU8::new(VerifyPolicy::Off as u8),
             local_cache_policy: AtomicU8::new(LocalCachePolicy::WriteBack as u8),
@@ -4764,6 +4826,7 @@ impl CubestorState {
     }
 
     pub fn flush_all_and_drain(&self) {
+        self.stop_local_space_guard();
         let drained = {
             let mut cache = lock_unpoison(&self.cache);
             std::mem::take(&mut cache.images)
@@ -4990,7 +5053,7 @@ impl ExportSession {
 
     #[inline]
     fn prealloc_window_bytes(&self) -> u64 {
-        if self.img.prealloc_disabled.load(Ordering::Relaxed) {
+        if self.img.prealloc_disabled.load(Ordering::Relaxed) || self.state.local_space_low() {
             0
         } else {
             self.state.local_prealloc_window_bytes()
@@ -5009,7 +5072,10 @@ impl ExportSession {
         let mut failed = Vec::new();
         for (idx, &range) in ranges.iter().enumerate() {
             match fallocate_keep_size(fd, range.off, range.len) {
-                Ok(()) => succeeded.push(range),
+                Ok(()) => {
+                    self.state.note_local_alloc(range.len);
+                    succeeded.push(range);
+                }
                 Err(err) => {
                     if matches!(
                         err.raw_os_error(),
@@ -5111,6 +5177,7 @@ impl ExportSession {
             .cache_fill_paused
             .get()
             .is_some_and(|paused| paused.load(Ordering::Relaxed))
+            || self.state.local_space_low()
     }
 
     // Capacity failures pause future fills. The caller must first release
@@ -5459,6 +5526,7 @@ impl ExportSession {
             for flag in &mut written[i..i + sub_len] {
                 *flag = true;
             }
+            self.state.note_local_alloc(sub_bytes as u64);
             i += sub_len;
         }
 
@@ -5501,8 +5569,40 @@ impl ExportSession {
         Ok(())
     }
 
+    fn check_write_allowed(&self, img: &Image) -> Result<()> {
+        if !self.writable {
+            return Err(Error::erofs(format!("{}: export is read-only", img.name)));
+        }
+        if img.device_writes_closed() {
+            return Err(img.device_write_error());
+        }
+        Ok(())
+    }
+
+    fn check_local_write_space(&self, bytes: u64, offset: Option<u64>) -> Result<()> {
+        let Some(guard) = self.state.local_space_guard.get() else {
+            return Ok(());
+        };
+        // The ublk pre-copy check has no offset. Count the request only at pwrite.
+        let Err(space_err) = guard.check_write(if offset.is_some() { bytes } else { 0 }) else {
+            return Ok(());
+        };
+        // Never park a permanently invalid write. The normal path checks these
+        // under the image lock in pwrite_inner, so take no extra lock there.
+        let img = read_unpoison(&self.img.inner);
+        self.check_write_allowed(&img)?;
+        if let Some(offset) = offset {
+            img.check_range(
+                offset,
+                u32::try_from(bytes).map_err(|_| Error::einval("count overflow"))?,
+            )?;
+        }
+        Err(space_err)
+    }
+
     pub fn pwrite(&self, buf: &[u8], offset: u64) -> Result<()> {
         let bytes = buf.len() as u64;
+        self.check_local_write_space(bytes, Some(offset))?;
         if self.limit_write {
             self.img.ratelimit.write.reserve(1, bytes)?;
         }
@@ -5614,12 +5714,7 @@ impl ExportSession {
         let mut rem = buf.len();
         let mut edges = {
             let img = read_unpoison(&self.img.inner);
-            if !self.writable {
-                return Err(Error::erofs(format!("{}: export is read-only", img.name)));
-            }
-            if img.device_writes_closed() {
-                return Err(img.device_write_error());
-            }
+            self.check_write_allowed(&img)?;
             let count_u32 =
                 u32::try_from(buf.len()).map_err(|_| Error::einval("count overflow"))?;
             img.check_range(offset, count_u32)?;
@@ -6148,12 +6243,7 @@ impl ExportSession {
         let mut rem = count as usize;
         let mut edges = {
             let img = read_unpoison(&self.img.inner);
-            if !self.writable {
-                return Err(Error::erofs(format!("{}: export is read-only", img.name)));
-            }
-            if img.device_writes_closed() {
-                return Err(img.device_write_error());
-            }
+            self.check_write_allowed(&img)?;
             img.check_range(offset, count)?;
             UnalignedEdges::prepare(&img, offset, rem, !fast_zero)?
         };
@@ -6613,6 +6703,7 @@ impl Session for ExportSession {
     }
 
     fn check_write_throttle(&self, bytes: u64) -> Result<()> {
+        self.check_local_write_space(bytes, None)?;
         if self.limit_write {
             self.img.ratelimit.write.peek_defer(1, bytes)?;
         }
@@ -12229,5 +12320,120 @@ mod tests {
         sess.pread(&mut buf, 0)
             .expect("read after outage recovery must not be starved by leaked tokens");
         assert_eq!(buf, page_data.as_slice());
+    }
+
+    #[test]
+    fn local_space_guard_defers_pwrite_pauses_cache_fill_and_recovers() {
+        use crate::backend::overlay::{OverlayBackend, OverlayOptions};
+        use crate::backend::space_guard::LocalSpaceGuard;
+        use crate::core::Session;
+        use crate::ratelimit::{DeferGuard, RwLimit};
+        use std::time::Duration;
+
+        let dir = TempDir::new("space-guard-session");
+        let local = dir.path().join("local");
+        let shared = dir.path().join("shared");
+        fs::create_dir_all(&local).unwrap();
+        fs::create_dir_all(&shared).unwrap();
+
+        let path = local.join("vol");
+        write_test_image(&path, "vol", 4096, 4, 4, &[0; 4], &[], &[], 0, true);
+        write_test_image(
+            &shared.join("vol"),
+            "vol",
+            4096,
+            4,
+            4,
+            &[1, 0, 0, 0],
+            &[(1, 0x5A)],
+            &[],
+            CUBESTOR_G_F_FULL,
+            false,
+        );
+        // Tight 20-IOPS write limit (burst = 2 tokens: 1 for write_zeroes while
+        // low, 1 for the first post-recovery pwrite): if the 5 deferred pwrite
+        // calls leaked tokens, the post-recovery write would be rate-limited.
+        let backend = OverlayBackend::open_with_options(
+            &local,
+            &shared,
+            OverlayOptions {
+                cache_shared: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .install_limits(
+            RwLimit::new(0, 0, 20, 0),
+            RwLimit::new(0, 0, 20, 0),
+            RwLimit::unlimited(),
+        )
+        .unwrap();
+        let state = &backend.state;
+        let avail = Arc::new(AtomicU64::new(10 * 1024 * 1024));
+        let avail_c = Arc::clone(&avail);
+        let guard = LocalSpaceGuard::start_with_probe(
+            "test-session-space".into(),
+            100 * 1024 * 1024,
+            None,
+            Duration::from_millis(50),
+            Duration::from_millis(20),
+            Arc::new(move || Ok(avail_c.load(Ordering::Relaxed))),
+        )
+        .unwrap();
+        assert!(state.local_space_guard.set(guard).is_ok());
+        let reclaim_paused = Arc::new(AtomicBool::new(false));
+        state
+            .cache_fill_paused
+            .set(Arc::clone(&reclaim_paused))
+            .unwrap();
+        let sess = state.open_session("vol", false).unwrap();
+
+        let _defer = DeferGuard::enter();
+        assert_eq!(
+            sess.pwrite(&[0; 4096], 1024 * 1024).unwrap_err().errno,
+            libc::EINVAL
+        );
+        let ro = state.open_session("vol", true).unwrap();
+        assert_eq!(ro.pwrite(&[0; 4096], 0).unwrap_err().errno, libc::EROFS);
+        assert_eq!(
+            ro.check_write_throttle(4096).unwrap_err().errno,
+            libc::EROFS
+        );
+        // Both pre-copy throttle check and pwrite defer while space is low,
+        // without consuming rate-limit tokens or mutating local data.
+        for _ in 0..5 {
+            assert!(sess.check_write_throttle(4096).unwrap_err().is_throttle());
+            assert!(sess.pwrite(&[0xCC; 4096], 4096).unwrap_err().is_throttle());
+        }
+        // Reads, flush, and write_zeroes remain unblocked; shared-cache fill is paused.
+        let mut rbuf = [0u8; 4096];
+        sess.pread(&mut rbuf, 0).unwrap();
+        assert_eq!(rbuf, [0x5A; 4096]);
+        assert_eq!(map_word(&path, 0), CUBESTOR_ABSENT);
+        assert_eq!(map_word(&path, 1), CUBESTOR_ABSENT);
+        sess.flush().unwrap();
+        Session::write_zeroes(&sess, 8192, 4096, IoFlags::default()).unwrap();
+        assert!(sess.cache_fill_paused());
+
+        // Recover space -> write succeeds immediately with intact write tokens.
+        reclaim_paused.store(true, Ordering::Relaxed);
+        avail.store(500 * 1024 * 1024, Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while state.local_space_low() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!state.local_space_low());
+        assert!(
+            sess.cache_fill_paused(),
+            "recovery must not clear reclaim pressure"
+        );
+        reclaim_paused.store(false, Ordering::Relaxed);
+        assert!(!sess.cache_fill_paused());
+        sess.check_write_throttle(4096).unwrap();
+        sess.pwrite(&[0xCC; 4096], 4096).unwrap();
+        let mut verify = [0u8; 4096];
+        sess.pread(&mut verify, 4096).unwrap();
+        assert_eq!(verify, [0xCC; 4096]);
+        state.stop_local_space_guard();
     }
 }

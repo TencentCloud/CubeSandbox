@@ -67,6 +67,8 @@ cubestord --config /etc/cubestor/cubestord.conf --daemon
 --local-block-remap[=BOOL]
 --reclaim 0|1|2 --reclaim-low MB --reclaim-high MB --reclaim-interval SEC --reclaim-orphan-grace SEC
 --shared-io-timeout SEC                     （默认 0 = 一直等待共享恢复）
+--local-space-reserve SIZE                  （0 关闭；默认 min(100M, 本地文件系统总容量的 5%)，reclaim=2 时默认值不超过 reclaim-low/2）
+--local-nospace-retry-timeout SEC           （每次持续低空间的重试时限，默认 0 = 不限）
 ```
 
 两个后端的缓存策略（默认 `writeback`）和回写阈值参数设置的是[守护进程默认值](configuration.md#本地缓存默认值)。首次打开卷时，本地头中未设置或非法的字段分别直接回退到守护进程默认值，全局头模板不参与运行时取值。`inherit` 和阈值 `0` 只用于 `cubestorcli` 的卷参数。后台线程数上限对整个守护进程生效。

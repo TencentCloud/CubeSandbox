@@ -104,6 +104,8 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | `reclaim-interval` | 60 | 定期回收扫描间隔（秒）。级别 2 在扫描之间每秒检查一次本地剩余空间。 |
 | `reclaim-orphan-grace` | 600 | 守护进程级别 1 回收删除 orphan 前，本地卷必须在健康共享挂载上持续缺席的最短时间（秒，`0` 关闭观察期；不影响级别 2 已同步卷的即时淘汰）。 |
 | `shared-io-timeout` | 0（不限） | `cubestord` 在共享目录 FUSE 重启/重新挂载或 `.so` / `gRPC` 插件故障期间重试共享 I/O 的最大等待时间（秒），超时返回 `EIO`。`0` 表示一直等待直至恢复或守护进程退出。当 `shared-io-timeout = 0` 时，控制面 `open`/`list` 重试单独限制在 10 秒内（显式正值按配置生效），确保 attach/重连握手在故障期间及时失败并释放本地锁。注意：进程内无感恢复仅在部署编排器的存活探针/重启窗口内生效（例如 systemd `cubestor-mount.sh` 及 Kubernetes `livenessProbe` 默认阈值）。 |
+| `local-space-reserve` | `min(100M, 本地文件系统总容量的 5%)`，`reclaim = 2` 时再取与 `reclaim-low / 2` 的较小值 | 本地可用空间低于该值时延迟新写入，暂停 `shared-cache` 回填。单位为字节，支持 `K`/`M`/`G`/`T`，`0` 关闭。显式值须小于文件系统总容量，且在 `reclaim = 2` 时小于生效的 `reclaim-low`，否则拒绝启动。 |
+| `local-nospace-retry-timeout` | `0`（不限） | 从首次探测到低空间开始计秒，超时后写入返回 `ENOSPC`，空间恢复后重置。`0` 表示等待恢复或停机；持续低空间时，卸载前的刷盘也可能一直等待。宿主机 I/O 超时仍然生效。 |
 | `local-read-iops` / `local-read-bandwidth` | 0 | 本进程全部 local 卷合计 |
 | `local-write-iops` / `local-write-bandwidth` | 0 | 同上，写 |
 | `shared-read-iops` / `shared-read-bandwidth` | 0 | 本进程全部 shared 卷合计 |
@@ -127,6 +129,8 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | `local-cache-writebehind-threshold` | `4M` | 区域回写阈值，语义与 overlay 一致，`4K`–`8M`，须为 `4K` 的倍数 |
 | `local-cache-writebehind-max-age-ms` | `1000` | 脏区域最大等待回写时间（毫秒），1–3600000（语义与 overlay 一致） |
 | `local-cache-writebehind-max-dirty` | `256M` | 守护进程级回写提示总脏页额度，`8M`–`64G`，须为 `4K` 的倍数（语义与 overlay 一致） |
+| `local-space-reserve` | `min(100M, 本地文件系统总容量的 5%)` | 本地可用空间低于该值时延迟新写入。`0` 关闭，显式值须小于文件系统总容量。 |
+| `local-nospace-retry-timeout` | `0`（不限） | 每次持续低空间期间允许重试写入的秒数，超时返回 `ENOSPC`，语义与 overlay 一致。 |
 | `local-read-*` / `local-write-*` | 0 | 这个目录上全部卷合计 |
 
 local 段里不能写 `local-dir`、`shared-dir`、`shared-plugin-so`、`shared-plugin-so-config`、`shared-plugin-grpc`、`shared-cache*`、`reclaim*`、`shared-read-*`、`shared-write-*`。
