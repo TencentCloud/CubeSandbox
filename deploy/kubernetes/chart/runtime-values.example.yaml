@@ -179,6 +179,11 @@ redis:
 #     bucket: https://bucket.example.com/cubestor
 #     existingSecret: cube-cubestor-object  # keys: access-key, secret-key
 
+# Optional: enable host directory mounts (disabled by default on fresh installs;
+# set explicitly for offline/GitOps renders).
+# hostMount:
+#   enabled: true
+
 # Optional: mirror the official Cube images into a private registry
 # (only official Cube TCR hosts are rewritten):
 # global:

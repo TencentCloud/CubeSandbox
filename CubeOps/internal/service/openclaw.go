@@ -1268,16 +1268,18 @@ PY
 // ── OpenClaw host-side state directory management ───────────────────────────
 
 const (
-	// Host directories for OpenClaw shared-files persistence.
-	// Must be under CubeMaster's allowed_host_mount_prefixes (default: /data/shared/).
-	openclawHostStateRoot    = "/data/shared/agenthub/openclaw"
-	openclawHostSnapshotRoot = "/data/shared/agenthub/openclaw-snapshots"
 	openclawSandboxStatePath = "/root/.openclaw"
 
 	// HostdirMountKey is the label key under which host-mount metadata is
 	// stored in CubeMaster sandbox annotations.
 	// Matches old Rust HOSTDIR_MOUNT_KEY.
 	HostdirMountKey = "host-mount"
+)
+
+// Host directories for OpenClaw shared-files persistence (var for test overrides).
+var (
+	openclawHostStateRoot    = "/data/shared/agenthub/openclaw"
+	openclawHostSnapshotRoot = "/data/shared/agenthub/openclaw-snapshots"
 )
 
 // NewOpenclawPersistID generates a new persist ID (UUID without hyphens).

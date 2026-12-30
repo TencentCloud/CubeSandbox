@@ -440,6 +440,41 @@ func TestValidateAllowedHostMountPrefixes(t *testing.T) {
 	}
 }
 
+func TestHostMountEnabled_LegacyAndExplicit(t *testing.T) {
+	old := cfg
+	defer func() { cfg = old }()
+
+	boolPtr := func(v bool) *bool { return &v }
+
+	cfg = nil
+	assert.False(t, HostMountEnabled())
+
+	// Unset key defaults to true for upgrade compatibility.
+	cfg = &Config{}
+	assert.True(t, HostMountEnabled())
+
+	cfg = &Config{ExtraConf: &ExtraConf{}}
+	assert.True(t, HostMountEnabled())
+
+	cfg = &Config{ExtraConf: &ExtraConf{EnableHostMount: boolPtr(false)}}
+	assert.False(t, HostMountEnabled())
+
+	cfg = &Config{ExtraConf: &ExtraConf{EnableHostMount: boolPtr(true)}}
+	assert.True(t, HostMountEnabled())
+}
+
+func TestExtraConfEnableHostMountYAML(t *testing.T) {
+	var cfg Config
+	require.NoError(t, yaml.Unmarshal([]byte("extra_conf:\n  enable_host_mount: false\n"), &cfg))
+	require.NotNil(t, cfg.ExtraConf)
+	require.NotNil(t, cfg.ExtraConf.EnableHostMount)
+	assert.False(t, *cfg.ExtraConf.EnableHostMount)
+
+	var legacy Config
+	require.NoError(t, yaml.Unmarshal([]byte("common:\n  http_port: 8089\n"), &legacy))
+	assert.Nil(t, legacy.ExtraConf)
+}
+
 func TestGetAllowedHostMountPrefixes_Default(t *testing.T) {
 	old := cfg
 	cfg = nil

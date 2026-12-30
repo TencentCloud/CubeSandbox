@@ -153,6 +153,17 @@ redis:
 
 ### More configuration
 
+**Host directory mounts**
+
+Host directory mounts (`metadata["host-mount"]`) are disabled by default. To enable them, set the following in `runtime-values.yaml`:
+
+```yaml
+hostMount:
+  enabled: true
+```
+
+Create the target directories under `hostPaths.dataShared` (default `/data/shared`) on compute nodes before mounting them into sandboxes.
+
 **Control-plane PVC configuration**
 
 See [8.1 Control-plane PVC configuration](#_8-1-control-plane-pvc-configuration).

@@ -35,11 +35,9 @@ pytestmark = [
     pytest.mark.e2e,
     pytest.mark.sdk_compat,
     pytest.mark.volume,
-    pytest.mark.host_mount,
     pytest.mark.lifecycle,
     pytest.mark.p1,
     pytest.mark.requires_capability(VOLUME_PLUGIN),
-    pytest.mark.requires_capability(HOST_MOUNT),
     pytest.mark.requires_capability(ROLLBACK_CLONE),
 ]
 
@@ -53,8 +51,10 @@ _provisioned_backends: set[str] = set()
 
 @pytest.fixture(autouse=True)
 def _require_and_provision_host_mount(
-    volume_plugin_gate, sdk_backend, sdk_e2e_config
+    request, volume_plugin_gate, sdk_backend, sdk_e2e_config
 ):
+    if request.node.get_closest_marker("host_mount") is None:
+        return
     skip_if_host_mount_unavailable(sdk_backend, sdk_e2e_config)
     if sdk_backend in _provisioned_backends:
         return
@@ -233,6 +233,8 @@ def _cleanup_host_state_after_failure(
             cleanup_errors.extend(safe_kill(cleanup, sdk_e2e_config))
 
 
+@pytest.mark.host_mount
+@pytest.mark.requires_capability(HOST_MOUNT)
 def test_snapshot_restores_rootfs_and_keeps_both_external_sources_current(
     sdk_backend,
     sdk_e2e_config,
@@ -378,6 +380,8 @@ def test_snapshot_restore_fails_after_plugin_volume_is_deleted(
                 assert not cleanup_errors, cleanup_errors
 
 
+@pytest.mark.host_mount
+@pytest.mark.requires_capability(HOST_MOUNT)
 def test_rollback_reverts_rootfs_but_keeps_plugin_and_host_data_current(
     sdk_backend,
     sdk_e2e_config,
@@ -445,6 +449,8 @@ def test_rollback_reverts_rootfs_but_keeps_plugin_and_host_data_current(
                 assert not cleanup_errors, cleanup_errors
 
 
+@pytest.mark.host_mount
+@pytest.mark.requires_capability(HOST_MOUNT)
 def test_snapshot_restore_chain_remaps_plugin_and_host_mounts_each_generation(
     sdk_backend,
     sdk_e2e_config,
@@ -567,6 +573,8 @@ def test_snapshot_restore_chain_remaps_plugin_and_host_mounts_each_generation(
                 assert not cleanup_errors, cleanup_errors
 
 
+@pytest.mark.host_mount
+@pytest.mark.requires_capability(HOST_MOUNT)
 def test_clone_isolates_rootfs_and_shares_writable_plugin_and_host_mounts(
     sdk_backend,
     sdk_e2e_config,
@@ -641,6 +649,8 @@ def test_clone_isolates_rootfs_and_shares_writable_plugin_and_host_mounts(
                 assert not cleanup_errors, cleanup_errors
 
 
+@pytest.mark.host_mount
+@pytest.mark.requires_capability(HOST_MOUNT)
 def test_read_only_plugin_and_host_mounts_remain_read_only_after_restore(
     sdk_backend,
     sdk_e2e_config,

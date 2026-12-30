@@ -309,9 +309,11 @@ cross-sandbox sharing. `test_snapshot_clone_rollback.py` additionally verifies:
   the writable raw host mount and preserving the read-only mount.
 
 These cases require both the CubeSandbox-only `host_mount` and
-`rollback_clone` capabilities. They mount the configured allowed-prefix root
-read-write and a provisioned child read-only, then isolate payloads in
-UUID-named directories so parallel runs do not collide.
+`rollback_clone` capabilities, and skip unless CubeMaster enables
+`extra_conf.enable_host_mount` (empty-list and disabled-switch checks still run
+when off). They mount the configured allowed-prefix root read-write and a
+provisioned child read-only, then isolate payloads in UUID-named directories so
+parallel runs do not collide.
 
 ## 3. Coverage Boundaries
 

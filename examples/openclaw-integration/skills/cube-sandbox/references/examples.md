@@ -69,6 +69,8 @@ with Sandbox.create(template=template_id) as sandbox:
 
 ## create_with_mount.py — 挂载宿主机目录
 
+使用前请将 CubeMaster `extra_conf.enable_host_mount` 设为 `true`（默认关闭）。
+
 ```python
 import os, json
 from e2b_code_interpreter import Sandbox

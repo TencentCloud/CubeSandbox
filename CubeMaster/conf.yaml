@@ -116,3 +116,9 @@ scheduler:
       - "mem"
       - "template_locality"
       - "realtime_create_num"
+
+# Host directory mounts (disabled by default).
+extra_conf:
+  enable_host_mount: false
+  allowed_host_mount_prefixes:
+    - "/data/shared/"

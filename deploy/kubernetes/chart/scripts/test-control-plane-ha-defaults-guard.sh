@@ -13,6 +13,7 @@ COMMON_SETS=(
   --set-string mysql.password=test
   --set-string mysql.rootPassword=test
   --set-string redis.password=test
+  --set hostMount.enabled=false
 )
 
 helm template ha-defaults "$CHART_DIR" "${COMMON_SETS[@]}" > "$TMP_DIR/default.yaml"

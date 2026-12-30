@@ -267,6 +267,19 @@ sudo systemctl restart cube-sandbox-cubemaster.service
 
 相关说明见[沙箱生命周期 — 设计与运维要点](lifecycle.md#集群默认空闲超时default_timeout_insec)。
 
+### 宿主机目录挂载 {#host-mount}
+
+宿主机目录挂载（`metadata["host-mount"]`）**默认关闭**。如需开启，修改 `CubeMaster/conf.yaml` 中的 `extra_conf` 并重启 CubeMaster：
+
+```yaml
+extra_conf:
+  enable_host_mount: true
+  allowed_host_mount_prefixes:
+    - "/data/shared/"
+```
+
+该开关仅对新创建的沙箱生效；已有沙箱在暂停/恢复和重启后仍保留原有挂载。Kubernetes 部署请在 Helm values 中设置 `hostMount.enabled: true`，见 [Helm 安装](kubernetes/install.md)。
+
 ## 查看日志
 
 CubeSandbox 有多种日志来源，其中也包括各组件自己的容器内日志。宿主机侧主要有以下两个入口：

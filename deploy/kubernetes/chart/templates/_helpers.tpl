@@ -885,6 +885,55 @@ strings, so invalid shapes fail rendering instead of inverting the value.
 {{- end -}}
 
 {{/*
+Extract extra_conf.enable_host_mount from conf.yaml: "true", "false", or "" if unset/null.
+*/}}
+{{- define "cube.hostMountValueFromConf" -}}
+{{- $conf := index . "conf" -}}
+{{- $doc := fromYaml $conf -}}
+{{- if hasKey $doc "Error" -}}
+  {{- fail (printf "cannot parse live cube-master-config conf.yaml: %s" (index $doc "Error")) -}}
+{{- end -}}
+{{- $extra := index $doc "extra_conf" -}}
+{{- if kindIs "invalid" $extra -}}
+{{- else if not (kindIs "map" $extra) -}}
+  {{- fail "live cube-master-config extra_conf must be a mapping" -}}
+{{- else if hasKey $extra "enable_host_mount" -}}
+  {{- $selected := index $extra "enable_host_mount" -}}
+  {{- if kindIs "invalid" $selected -}}
+  {{- else if kindIs "bool" $selected -}}
+    {{- ternary "true" "false" $selected -}}
+  {{- else -}}
+    {{- fail "live cube-master-config extra_conf.enable_host_mount must be a boolean" -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Resolve enable_host_mount: explicit hostMount.enabled wins; upgrades preserve
+the live Secret value when unset; fresh installs default to "false".
+*/}}
+{{- define "cube.hostMountEnabled" -}}
+{{- $hm := .Values.hostMount -}}
+{{- if kindIs "invalid" $hm -}}{{- $hm = dict -}}{{- end -}}
+{{- if not (kindIs "map" $hm) -}}{{- fail "hostMount must be a map" -}}{{- end -}}
+{{- if hasKey $hm "enabled" -}}
+  {{- $enabled := $hm.enabled -}}
+  {{- if not (kindIs "bool" $enabled) -}}{{- fail "hostMount.enabled must be a boolean" -}}{{- end -}}
+  {{- ternary "true" "false" $enabled -}}
+{{- else if .Release.IsUpgrade -}}
+  {{- $live := lookup "v1" "Secret" .Release.Namespace (include "cube.masterConfigSecretName" .) -}}
+  {{- if and $live (hasKey ($live.data | default dict) "conf.yaml") -}}
+    {{- $conf := b64dec (index $live.data "conf.yaml") -}}
+    {{- include "cube.hostMountValueFromConf" (dict "conf" $conf) -}}
+  {{- else -}}
+    {{- fail "hostMount.enabled is unset and the live cube-master-config Secret cannot be read to preserve host-mount on upgrade; set hostMount.enabled explicitly (true or false), or use helm upgrade --dry-run=server for a live preview" -}}
+  {{- end -}}
+{{- else -}}
+  false
+{{- end -}}
+{{- end -}}
+
+{{/*
 cubeOps.s3.endpoint > volumeS3.endpoint > chart MinIO.
 */}}
 {{- define "cube.opsS3Endpoint" -}}

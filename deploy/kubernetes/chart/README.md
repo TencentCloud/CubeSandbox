@@ -470,6 +470,16 @@ Set `controlPlane.master.defaultRestartPolicy` (`OnFailure`, `Never`, or
 `Always`) to change the cluster default; updating it rolls `cube-master` Pods
 automatically.
 
+### Host directory mounts (`hostMount.enabled`)
+
+Disabled by default on fresh installs. Set `hostMount.enabled: true` to allow
+`metadata["host-mount"]` requests (compute nodes expose `hostPaths.dataShared`,
+default `/data/shared`).
+
+On `helm upgrade` with cluster access, leaving `hostMount.enabled` unset keeps
+the cluster's current setting. For offline/GitOps renders (`helm template`,
+Argo CD, Flux), set `hostMount.enabled` explicitly (`true` or `false`).
+
 CubeMaster artifact storage maps to `/data/CubeMaster/storage`, matching one-click.
 The chart uses PVC-backed persistence by default so state can survive
 rescheduling across dedicated control nodes:

@@ -112,10 +112,11 @@ every eligible Cubelet. The hook never uploads or syncs a local project to a rem
 deployment — do not allowlist a client-only path that could point at unrelated data
 on a Cubelet.
 
-The project path must be allowed by CubeMaster:
+Host mounts are disabled by default. Enable the feature and allow the project path in CubeMaster:
 
 ```yaml
 extra_conf:
+  enable_host_mount: true
   allowed_host_mount_prefixes:
     - "/data/shared/"
     - "/home/you/projects/"
@@ -171,6 +172,6 @@ pytest tests
 | `CUBE_TEMPLATE_ID is not set` | Missing template in `.env` | Set `CUBE_TEMPLATE_ID` (see `cubemastercli tpl list`), then re-run `hooks/install.sh` |
 | `the cubesandbox SDK is required` | Dependencies not installed | `pip install -r requirements.txt` |
 | `Template not found` | Wrong template ID | Check `cubemastercli tpl list` |
-| Host mount rejected (warning) | Path not in `allowed_host_mount_prefixes` | Add the prefix to CubeMaster `extra_conf`, or accept the no-mount fallback |
+| Host mount rejected (warning) | Feature disabled, or path not in `allowed_host_mount_prefixes` | Set `extra_conf.enable_host_mount: true`, add the prefix to CubeMaster `extra_conf`, or accept the no-mount fallback |
 
 See [TROUBLESHOOTING.md (中文)](./TROUBLESHOOTING.md) for more.

@@ -151,6 +151,17 @@ redis:
 
 ### 更多配置
 
+**宿主机目录挂载**
+
+宿主机目录挂载（`metadata["host-mount"]`）默认关闭。如需开启，在 `runtime-values.yaml` 中添加：
+
+```yaml
+hostMount:
+  enabled: true
+```
+
+创建沙箱前，需先在计算节点的 `hostPaths.dataShared`（默认 `/data/shared`）下准备好要挂载的目录。
+
 **控制面 PVC 配置**
 
 请转到 [8.1 控制面 PVC 配置](#_8-1-控制面-pvc-配置)

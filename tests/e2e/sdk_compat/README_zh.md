@@ -567,7 +567,9 @@ tests/e2e/sdk_compat/
   更新（含存量连接重判，见 `test_policy_update.py`，仅 CubeSandbox）；
 - `cases/concurrency/`：同时运行多个 sandbox 时的数据隔离；
 - `cases/host-mount/`：宿主目录挂载扩展——happy path，以及创建时校验、
-  运行期 bind-mount 失败和跨 sandbox 共享等边界用例。
+  运行期 bind-mount 失败和跨 sandbox 共享等边界用例。要求被测集群开启
+  CubeMaster `extra_conf.enable_host_mount: true`（Helm：`hostMount.enabled=true`）；
+  默认关闭时跳过真实挂载用例，仅运行空列表和开关关闭拒绝用例。
 - `cases/volume/`：Volume Plugin CRUD、sandbox `volumeMounts` 绑定/解绑、只读挂载，
   以及 v2 同卷跨 sandbox 读回、兄弟前缀删除隔离和 raw private-data 输入拒绝
   （仅 CubeSandbox；默认 driver `s3`）。随 `--run-e2e` 执行，除非设置
@@ -622,8 +624,9 @@ capability 集合中启用。
 接收字段尚未对齐，导致 E2B 生命周期参数暂未生效。相关兼容修复见
 [PR #988](https://github.com/TencentCloud/CubeSandbox/pull/988)；修复合并并
 完成版本验证后，应重新启用 E2B 平台生命周期 capability 和双 backend 用例。
-`host_mount` 是 CubeSandbox 独有扩展；`cases/host-mount/` 通过
-`@pytest.mark.requires_capability("host_mount")` 跳过不支持宿主目录挂载的后端（如 e2b）。
+`host_mount` 是 CubeSandbox 独有扩展（`@pytest.mark.host_mount` /
+`@pytest.mark.requires_capability("host_mount")`），用于跳过不支持宿主目录挂载的
+后端（如 e2b）以及未开启 host-mount 的集群。
 `volume_plugin` 仅用于 CubeSandbox Volume Plugin 用例。
 `restart_policy` 仅用于 CubeSandbox。模板需暴露 envd 49983，以及 guest 内
 root 可以触发 sysrq。需要提交模板的用例要求本机有 `cubemastercli` 且可访问

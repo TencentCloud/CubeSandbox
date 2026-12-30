@@ -85,10 +85,11 @@ Now use Claude Code normally: every Bash command it issues executes inside a Mic
 
 ## Host project mount
 
-On the first call in a session, the hook can request a **read-only** mount of Claude Code's project directory at the same path in the sandbox. Add the project root to CubeMaster's host-mount allowlist:
+On the first call in a session, the hook can request a **read-only** mount of Claude Code's project directory at the same path in the sandbox. Host mounts are disabled by default: set `extra_conf.enable_host_mount: true` and add the project root to CubeMaster's host-mount allowlist:
 
 ```yaml
 extra_conf:
+  enable_host_mount: true
   allowed_host_mount_prefixes:
     - "/data/shared/"
     - "/home/you/projects/"
@@ -177,7 +178,7 @@ Set `CUBE_TEMPLATE_ID` in `.env` to a `READY` template (`cubemastercli tpl list`
 
 ### Host mount rejected
 
-The path is not in `allowed_host_mount_prefixes`, or does not exist on the scheduled Cubelet. Add the prefix to CubeMaster `extra_conf`, ensure co-location, or accept the no-mount fallback.
+Host mounts are disabled (`extra_conf.enable_host_mount` is false), the path is not in `allowed_host_mount_prefixes`, or the path does not exist on the scheduled Cubelet. Enable the feature, add the prefix to CubeMaster `extra_conf`, ensure co-location, or accept the no-mount fallback.
 
 ## Example Repository
 

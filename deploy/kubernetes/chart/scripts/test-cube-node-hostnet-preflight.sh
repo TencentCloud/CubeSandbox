@@ -132,7 +132,7 @@ trap 'rm -rf "$TEMP_DIR"' EXIT
 render() {
   helm template migration "$CHART_DIR" \
     --set-string mysql.password=test --set-string mysql.rootPassword=test \
-    --set-string redis.password=test "$@"
+    --set-string redis.password=test --set hostMount.enabled=false "$@"
 }
 render --is-upgrade --set cubeNode.hostNetworkChangeAck=true > "$TEMP_DIR/upgrade.yaml"
 render --set cubeNode.enabled=false > "$TEMP_DIR/disabled.yaml"

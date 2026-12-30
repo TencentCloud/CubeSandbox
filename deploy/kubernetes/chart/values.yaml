@@ -1751,6 +1751,11 @@ helmTest:
     tag: "1.36"
     pullPolicy: IfNotPresent
 
+# Host directory mounts (disabled by default on fresh installs).
+# Set enabled: true/false explicitly (required for offline/GitOps renders),
+# or leave unset on `helm upgrade` to keep the cluster's current setting.
+hostMount: {}
+
 # Observability suite (opt-in: disabled by default).
 # Enable via --set observability.enabled=true (metrics on by default; logs opt-in).
 observability:

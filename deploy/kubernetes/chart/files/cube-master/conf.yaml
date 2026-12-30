@@ -143,3 +143,12 @@ volume_plugins:
     {{- end }}
   {{- end }}
   {{- end }}
+
+# Host directory mounts (disabled by default on fresh installs).
+extra_conf:
+{{- $hostMount := include "cube.hostMountEnabled" . }}
+{{- if $hostMount }}
+  enable_host_mount: {{ $hostMount }}
+{{- end }}
+  allowed_host_mount_prefixes:
+    - {{ .Values.hostPaths.dataShared | quote }}
