@@ -1,7 +1,7 @@
 FROM ubuntu:24.04
 
 ARG DEBIAN_FRONTEND=noninteractive
-ARG KUBECTL_CHANNEL=v1.30
+ARG KUBECTL_CHANNEL=v1.32
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
