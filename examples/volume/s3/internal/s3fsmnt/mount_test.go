@@ -283,6 +283,7 @@ func TestMountFailureRequiresRemovedMountDirectory(t *testing.T) {
 		settled  bool
 	}{
 		{"normal unmounted exit", "exit 1", false, true},
+		{"exit 0 without a mount", "exit 0", false, true},
 		{"directory already removed", "rmdir \"$1\"; exit 1", false, true},
 		{"nonempty mount directory", "exit 1", true, false},
 		{"killed mount process", "kill -KILL $$", false, false},
@@ -302,6 +303,56 @@ func TestMountFailureRequiresRemovedMountDirectory(t *testing.T) {
 			_, err := m.MountWithSpec(base, id, spec)
 			if err == nil || errors.Is(err, ErrMountRolledBack) != tc.settled {
 				t.Fatalf("MountWithSpec err=%v, want confirmed rollback=%v", err, tc.settled)
+			}
+		})
+	}
+}
+
+func TestMountFailureUnmountsBrokenMount(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		state        mountState
+		inspectErr   error
+		unmountFails bool
+	}{
+		{name: "disconnected mount", state: mountStale},
+		{name: "unreadable mount", inspectErr: syscall.EIO},
+		{name: "unmount fails", state: mountStale, unmountFails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, id, spec := dynamicMountFixture(t)
+			base := t.TempDir()
+			mounted := false
+			m.mountInspector = func(string) (mountState, error) {
+				if !mounted {
+					return mountAbsent, nil
+				}
+				return tc.state, tc.inspectErr
+			}
+			m.commandRunner = func(name string, args ...string) ([]byte, error) {
+				switch {
+				case name == "s3fs":
+					mounted = true
+				case tc.unmountFails:
+					return nil, syscall.EBUSY
+				case name == "fusermount" && args[0] == "-uz":
+					mounted = false
+				default:
+					t.Fatalf("unexpected command %s %v", name, args)
+				}
+				return nil, nil
+			}
+			_, err := m.MountWithSpec(base, id, spec)
+			if err == nil || errors.Is(err, ErrMountRolledBack) == tc.unmountFails {
+				t.Fatalf("MountWithSpec err=%v, want confirmed rollback=%v", err, !tc.unmountFails)
+			}
+			if tc.inspectErr != nil && !errors.Is(err, tc.inspectErr) {
+				t.Errorf("err=%v, want it to wrap %v", err, tc.inspectErr)
+			}
+			for _, path := range []string{m.MountPoint(base, id), spec.PasswdFile} {
+				if _, statErr := os.Stat(path); errors.Is(statErr, fs.ErrNotExist) == tc.unmountFails {
+					t.Errorf("%s: stat error=%v, want kept=%v", path, statErr, tc.unmountFails)
+				}
 			}
 		})
 	}
