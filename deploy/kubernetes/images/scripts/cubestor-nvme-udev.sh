@@ -1,0 +1,1 @@
+../../../one-click/scripts/common/cubestor-nvme-udev.sh

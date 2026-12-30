@@ -562,6 +562,9 @@ uninstall() {
   confirm_uninstall
   log "[1/6] stopping systemd services and removing units"
   stop_and_remove_units
+  if [[ -f "${TOOLBOX_ROOT}/scripts/common/cubestor-nvme-udev.sh" ]]; then
+    sh "${TOOLBOX_ROOT}/scripts/common/cubestor-nvme-udev.sh" remove || result=1
+  fi
   log "[2/6] rolling back DNS/egress helpers and stopping remaining processes"
   run_installed_rollback_helpers
   stop_remaining_processes

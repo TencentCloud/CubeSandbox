@@ -20,6 +20,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends kubectl \
     && rm -rf /var/lib/apt/lists/*
 
+COPY scripts/cubestor-nvme-udev.sh /scripts/cubestor-nvme-udev.sh
 COPY scripts/node-prep-lib.sh /scripts/node-prep-lib.sh
 COPY scripts/pvm-startup-gate-lib.sh /scripts/pvm-startup-gate-lib.sh
 COPY scripts/pvm-startup-gate-reconcile.sh /scripts/pvm-startup-gate-reconcile.sh

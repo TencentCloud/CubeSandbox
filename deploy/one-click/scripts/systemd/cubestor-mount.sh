@@ -466,6 +466,7 @@ do_start() {
       fi
       ;;
     nvme)
+      sh "${SCRIPT_DIR}/../common/cubestor-nvme-udev.sh" || log "WARNING: failed to configure Cubestor NVMe udev rules"
       [[ -d /sys/module/nvme_tcp ]] || modprobe nvme-tcp \
         || die "failed to load nvme-tcp kernel module"
       ;;

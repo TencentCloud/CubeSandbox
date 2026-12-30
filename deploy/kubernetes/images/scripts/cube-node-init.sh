@@ -47,13 +47,9 @@ host_path() { printf '%s%s' "$HOST_ROOT" "$1"; }
 # Per-node effective-pvm (from wait-pvm-host) overrides Helm CUBE_PVM_ENABLE / PVM_ENABLED.
 apply_effective_pvm_env
 
-if [ "$SKIP_IF_NODE_PREP_READY" = "true" ] && node_prep_fingerprint_matches_file; then
-  log "node-prep-ready fingerprint matches; skipping node-init"
-  exit 0
-fi
 # SECURITY MODEL (host_chroot_sh / host_mount_sh):
 #   Both helpers enter PID 1's uts/ipc/net/pid namespaces via `nsenter --target 1`
-#   and chroot into /host. This is a deliberate, architecturally required
+#   and use /host or the host mount namespace. This is a deliberate
 #   container escape: node bootstrap needs kernel-module loading, block
 #   device operations (XFS check/create), and host filesystem preparation
 #   which cannot be done from inside the container mount namespace.
@@ -78,6 +74,16 @@ host_mount_sh() {
   # Enter the host mount namespace when creating or mounting host filesystems.
   nsenter --target 1 --mount --uts --ipc --net --pid -- /bin/sh -c "$*"
 }
+
+# Upgraded nodes may already have a matching fingerprint from an older image.
+if [ "$WRITE_UDEV_RULE" = "true" ]; then
+  host_mount_sh "sh -s" < "${SCRIPT_DIR}/cubestor-nvme-udev.sh" || log "WARNING: failed to configure Cubestor NVMe udev rules"
+fi
+
+if [ "$SKIP_IF_NODE_PREP_READY" = "true" ] && node_prep_fingerprint_matches_file; then
+  log "node-prep-ready fingerprint matches; skipping node-init"
+  exit 0
+fi
 
 version_ge() {
   # Returns true when $1 >= $2 for MAJOR.MINOR glibc-style versions.

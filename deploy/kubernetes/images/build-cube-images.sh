@@ -1389,7 +1389,7 @@ run_selected_builds() {
 
   if should_build cube-node-init; then
     ctx="$(prepare_context cube-node-init)"
-    copy_scripts "${ctx}" cube-node-init.sh wait-pvm-host.sh node-prep-lib.sh prepare-shared-mounts.sh
+    copy_scripts "${ctx}" cube-node-init.sh wait-pvm-host.sh node-prep-lib.sh prepare-shared-mounts.sh cubestor-nvme-udev.sh
     build_image cube-node-init "${ctx}"
     record_built cube-node-init
   fi
@@ -1405,7 +1405,7 @@ run_selected_builds() {
     fill_pvm_host_package_urls
     ctx="$(prepare_context cube-pvm-host-bootstrap)"
     copy_scripts "${ctx}" \
-      pvm-host-bootstrap.sh \
+      pvm-host-bootstrap.sh cubestor-nvme-udev.sh \
       node-prep-lib.sh \
       pvm-startup-gate-lib.sh \
       pvm-startup-gate-reconcile.sh \

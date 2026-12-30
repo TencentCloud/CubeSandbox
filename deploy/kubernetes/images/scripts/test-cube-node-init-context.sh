@@ -49,3 +49,32 @@ for script in $copies; do
 done
 
 echo "ok: cube-node-init image context scripts match Dockerfile COPY"
+
+# Simulate an upgrade with the previous node-prep-ready fingerprint intact.
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+export HOST_ROOT="$tmp/host" STATE_DIR=/state NODE_INIT_ENABLED=1 PVM_ENABLED=0
+export PREP_GENERATION=2 SKIP_IF_NODE_PREP_READY=true
+export TEST_HELPER="$SCRIPT_DIR/cubestor-nvme-udev.sh" TEST_CALLS="$tmp/calls"
+. "$SCRIPT_DIR/node-prep-lib.sh"
+(write_node_prep_ready)
+cat > "$tmp/nsenter" <<'MOCK'
+#!/bin/sh
+set -eu
+echo attempted >> "$TEST_CALLS"
+case " $* " in
+  *" --mount "*) ;;
+  *) exit 1 ;;
+esac
+cmp -s "$TEST_HELPER" -
+echo installed >> "$TEST_CALLS"
+MOCK
+chmod +x "$tmp/nsenter"
+export PATH="$tmp:$PATH"
+WRITE_UDEV_RULE=false sh "$SCRIPT_DIR/cube-node-init.sh" > "$tmp/output"
+grep -Fq 'skipping node-init' "$tmp/output"
+test ! -e "$TEST_CALLS"
+WRITE_UDEV_RULE=true sh "$SCRIPT_DIR/cube-node-init.sh" > "$tmp/output"
+grep -Fq 'skipping node-init' "$tmp/output"
+grep -Fxq installed "$TEST_CALLS"
+echo "ok: ready nodes apply Cubestor rules in the host mount namespace"
