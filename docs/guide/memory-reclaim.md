@@ -69,6 +69,24 @@ cubemastercli tpl create-from-image \
 
 - `page_reporting_order=6` sets the minimum reported block size to `4 KiB × 2^6 = 256 KiB` (smaller orders reclaim more finely at a slight increase in reporting frequency).
 
+### Guest PCP
+
+The guest can retain free pages on per-CPU page lists (PCP) before returning them to the buddy allocator. Smaller lists may expose more pages for reporting and increase allocation overhead. No setting is added by default.
+
+Pass one `--kernel-cmdline-append` per key to `cubemastercli tpl create-from-image`, for example `--kernel-cmdline-append sysctl.vm.percpu_pagelist_high_fraction=4096`. Ordinary sandbox creation and direct Cubelet requests use the same validation for the first container's `cube.vm.kernel.cmdline.append` JSON array. There is no additional PCP-specific permission check. Only the following sysctls are accepted, once each, with decimal digits only and no leading zeros.
+
+| Guest parameter | Accepted values |
+| --- | --- |
+| `sysctl.vm.percpu_pagelist_high_fraction` | `0` or `8` through `2147483647` |
+| `sysctl.vm.percpu_pagelist_auto_tune` | `0` or `1` |
+| `sysctl.vm.percpu_pagelist_high_max` | `0` through `2147483647` pages |
+
+A nonzero `high_fraction` fixes the per-zone `high_min` and `high_max` bounds and takes precedence over automatic tuning. Current `high` and `count` can temporarily exceed the new bounds. Omit `high_max` when `auto_tune=0`. Lowering `high_max` limits how far the high watermark can grow. It leaves the per-zone minimum unchanged.
+
+Check guest kernel support for each key. After a cold boot, verify the values in `/proc/sys/vm/percpu_pagelist_*` and thresholds in `/proc/zoneinfo`. Memory restores retain captured settings. Rebuild the template to change them.
+
+Before downgrading CubeMaster or Cubelet, switch new requests to templates without these keys. Older versions may reject saved requests during resume, restart, template rebuilds or replica backfill. Keep compatible validators available until you have handled affected running and paused instances and pending build jobs.
+
 ---
 
 ## 3. Proactive Cold-Page Reclaim with DAMON (`damon_reclaim`, Opt-In)

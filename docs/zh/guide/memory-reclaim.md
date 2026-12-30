@@ -69,6 +69,24 @@ cubemastercli tpl create-from-image \
 
 - `page_reporting_order=6` 表示最小上报块大小为 `4 KiB × 2^6 = 256 KiB`（值越小回收越积极，但上报频次会略有上升）。
 
+### Guest PCP
+
+Guest 可将空闲页暂存在每 CPU 空闲页链表（PCP）中，再归还伙伴分配器。缩小链表可能让更多空闲页参与上报，也可能增加分配开销。默认不追加任何配置。
+
+执行 `cubemastercli tpl create-from-image` 时，每个参数使用一次 `--kernel-cmdline-append`，例如 `--kernel-cmdline-append sysctl.vm.percpu_pagelist_high_fraction=4096`。普通创建和直连 Cubelet 时，首个容器的 `cube.vm.kernel.cmdline.append` JSON 数组也遵循同一校验规则，没有新增 PCP 专项权限检查。只允许以下三个 sysctl，每个键最多出现一次，值仅接受无前导零的十进制数字。
+
+| Guest 参数 | 允许值 |
+| --- | --- |
+| `sysctl.vm.percpu_pagelist_high_fraction` | `0` 或 `8` 至 `2147483647` |
+| `sysctl.vm.percpu_pagelist_auto_tune` | `0` 或 `1` |
+| `sysctl.vm.percpu_pagelist_high_max` | `0` 至 `2147483647` 页 |
+
+非零 `high_fraction` 按内存域固定 `high_min` 和 `high_max`，优先于自动调节。当前 `high` 和 `count` 可能暂时高于新上限。`auto_tune=0` 时禁止传入 `high_max`。调低 `high_max` 可限制高水位的增长，空闲时各区的高水位下限保持不变。
+
+先确认 Guest 内核支持相应参数。冷启动后检查 `/proc/sys/vm/percpu_pagelist_*` 的值和 `/proc/zoneinfo` 的阈值。内存快照恢复保留采集时的配置，修改参数需要重建模板。
+
+降级 CubeMaster 或 Cubelet 前，先将新请求切回不含这些参数的模板。旧版本可能拒绝带新参数的恢复、重启、重建或补副本请求。保留兼容的校验组件，直到相关运行中和已暂停的实例、待重放的构建任务均已处理。
+
 ---
 
 ## 三、DAMON 冷页主动回收（`damon_reclaim`，按需开启）
