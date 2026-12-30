@@ -44,15 +44,19 @@
 //! memory volume is written only when the template is captured, never
 //! afterwards; [`prepare`] narrows the window of a violated invariant by
 //! querying the base's extents with `FIEMAP_FLAG_SYNC`, which forces that
-//! writeback (a no-op for a clean base) and turns the shared blocks into a
-//! detectable physical mismatch. It is a check, not a lock: the base must not
-//! be written while sandboxes derived from it exist.
+//! writeback (a no-op for a clean base) and turns a write over blocks the
+//! clone shares into a detectable physical mismatch, and by rejecting a
+//! base that covers a range the clone has as a hole (a write into a base
+//! hole allocates new blocks, which no clone extent can reveal). It is a
+//! check, not a lock: the base must not be written while sandboxes derived
+//! from it exist.
 //!
 //! Any doubt about the clone/base relationship makes [`prepare`] return
 //! `Ok(None)` / `Err`, and the caller falls back to the legacy single-file
 //! restore. Once the base is mapped, a failure while replaying the dirty set
 //! aborts the restore: the guest memory would have to be rebuilt to fall
 //! back, so the sandbox fails to resume instead of starting with stale pages.
+//!
 //! # Migration
 //!
 //! After an overlay restore the sandbox's guest RAM is mapped over the
@@ -180,14 +184,13 @@ pub struct OverlayRestoreSources {
     pub dirty_bytes: u64,
 }
 
-/// Decide whether the snapshot at `snap_path` is a reflink clone whose base
-/// volume can be mapped instead.
+/// Decide whether the clone at `snap_path` is a reflink clone whose base
+/// volume can be mapped instead. The caller checks [`enabled`] first; this
+/// only looks at the files.
 ///
 /// `Ok(None)` means the overlay is not applicable and the caller should
 /// restore the snapshot file itself; `Err` carries the reason why a suspected
 /// clone/base pair was rejected.
-/// Decide whether the clone at `snap_path` can be restored over its base
-/// volume. The caller checks [`enabled`] first; this only looks at the files.
 pub fn prepare(snap_path: &Path) -> Result<Option<OverlayRestore>, String> {
     let base_path = match base_volume_candidate(snap_path) {
         Some(p) => p,
@@ -205,21 +208,25 @@ pub fn prepare(snap_path: &Path) -> Result<Option<OverlayRestore>, String> {
     // least one of the two sets. FIEMAP first would leave a window: a page
     // still dirty at the ioctl (shared, so not in the map) could be
     // written back and reclaimed before mincore() and appear in neither.
-    let resident =
-        resident_ranges(&snap_file, snap_len).map_err(|e| format!("mincore clone: {}", e))?;
+    //
+    // Either a capture read the whole clone back (synced, FIEMAP alone
+    // would be complete) or the pause wrote a large part of it (dirty,
+    // FIEMAP alone would under-copy). Only a sync of the clone - a real
+    // writeback on the resume path - could tell the two apart, and the
+    // second case could not take the overlay anyway. Fall back instead.
+    let resident_limit = snap_len / MAX_TRUSTED_RESIDENT_DIVISOR;
+    let resident = match resident_ranges(&snap_file, snap_len, resident_limit)
+        .map_err(|e| format!("mincore clone: {}", e))?
+    {
+        Some(ranges) => ranges,
+        None => {
+            return Err(format!(
+                "more than 1/{} of the {} clone is resident: dirty set cannot be determined without a sync",
+                MAX_TRUSTED_RESIDENT_DIVISOR, snap_len
+            ))
+        }
+    };
     let resident_bytes: u64 = resident.iter().map(|(_, l)| *l).sum();
-    let trust_residency = resident_bytes <= snap_len / MAX_TRUSTED_RESIDENT_DIVISOR;
-    if !trust_residency {
-        // Either a capture read the whole clone back (synced, FIEMAP alone
-        // would be complete) or the pause wrote a large part of it (dirty,
-        // FIEMAP alone would under-copy). Only a sync of the clone - a real
-        // writeback on the resume path - could tell the two apart, and the
-        // second case could not take the overlay anyway. Fall back instead.
-        return Err(format!(
-            "{} of the {} clone is resident: dirty set cannot be determined without a sync",
-            resident_bytes, snap_len
-        ));
-    }
     let snap_extents = fiemap_extents(&snap_file, 0).map_err(|e| format!("fiemap clone: {}", e))?;
     let base_file = File::open(&base_path).map_err(|e| format!("open base: {}", e))?;
     // With FIEMAP_FLAG_SYNC: flushes a base that is being written (which
@@ -233,6 +240,18 @@ pub fn prepare(snap_path: &Path) -> Result<Option<OverlayRestore>, String> {
     if !classified.any_base {
         return Err("no extents match the candidate base: not a reflink clone".to_string());
     }
+    // A clone is taken from the base (or from an earlier clone of it) and
+    // only gains extents afterwards, so the base's coverage must be contained
+    // in the clone's. A base extent over a clone hole is a write into the
+    // base's hole: it allocated new base blocks without touching any the
+    // clone shares, so the physical comparison above cannot see it, yet the
+    // guest would read those bytes where the clone reads zeros.
+    if !coverage_is_subset(&base_extents, &snap_extents) {
+        return Err(
+            "base covers a range the clone has as a hole: base written after the clone was taken"
+                .to_string(),
+        );
+    }
     let mut non_base = classified.non_base;
     non_base.extend(resident);
     let dirty = coalesce_ranges(non_base);
@@ -245,11 +264,12 @@ pub fn prepare(snap_path: &Path) -> Result<Option<OverlayRestore>, String> {
     }
 
     debug!(
-        "reflink-overlay restore: clone {} shares extents with base {}, dirty set {} bytes in {} ranges",
+        "reflink-overlay restore: clone {} shares extents with base {}, dirty set {} bytes in {} ranges ({} resident bytes)",
         snap_path.display(),
         base_path.display(),
         dirty_bytes,
-        dirty.len()
+        dirty.len(),
+        resident_bytes
     );
     Ok(Some(OverlayRestore {
         base_file,
@@ -412,6 +432,29 @@ pub fn classify_extents(snap: &[Extent], base: &[Extent]) -> ExtentClasses {
     classes
 }
 
+/// Whether every byte covered by `base` is also covered by `snap`. Both lists
+/// are FIEMAP output: sorted by logical offset, extents never overlapping.
+/// Extent boundaries may differ freely between the two; only the coverage
+/// matters.
+pub fn coverage_is_subset(base: &[Extent], snap: &[Extent]) -> bool {
+    let mut i = 0;
+    for b in base {
+        let b_end = b.logical + b.length;
+        let mut pos = b.logical;
+        while pos < b_end {
+            while snap.get(i).map_or(false, |s| s.logical + s.length <= pos) {
+                i += 1;
+            }
+            match snap.get(i) {
+                // The extent covering `pos` may end past `b_end`.
+                Some(s) if s.logical <= pos => pos = (s.logical + s.length).min(b_end),
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
 /// Coalesce an `(offset, length)` range list into a sorted, merged one.
 pub fn coalesce_ranges(mut ranges: Ranges) -> Ranges {
     ranges.sort_unstable();
@@ -447,57 +490,94 @@ pub fn clamp_ranges(ranges: &[(u64, u64)], total: u64) -> Ranges {
         .collect()
 }
 
+// mincore() reports one byte per page. The file is walked in windows of this
+// many bytes so that the vector and the mapping stay bounded whatever the
+// volume's size (an external memory volume is never shrunk, so it can be much
+// larger than the guest RAM): 64 KiB for the vector, 8 ioctls for 2 GiB.
+const RESIDENT_WINDOW: u64 = 256 << 20;
+
 /// File offsets of `file` that are resident in the host page cache, as
 /// `(offset, length)` ranges aligned to the host page size, the last one
 /// trimmed to `len`.
-pub fn resident_ranges(file: &File, len: u64) -> io::Result<Ranges> {
+///
+/// Returns `Ok(None)` as soon as more than `limit` bytes are resident: the
+/// caller only needs the ranges when the resident set is small (see
+/// `MAX_TRUSTED_RESIDENT_DIVISOR`), and the sample then stops early instead
+/// of walking the rest of the file.
+pub fn resident_ranges(file: &File, len: u64, limit: u64) -> io::Result<Option<Ranges>> {
+    resident_ranges_windowed(file, len, limit, RESIDENT_WINDOW)
+}
+
+fn resident_ranges_windowed(
+    file: &File,
+    len: u64,
+    limit: u64,
+    window: u64,
+) -> io::Result<Option<Ranges>> {
     if len == 0 {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
-    // SAFETY: nothing is accessed through this mapping; mincore() only reports
-    // residency. PROT_NONE keeps an accidental access fatal.
-    let map = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            len as usize,
-            libc::PROT_NONE,
-            libc::MAP_SHARED,
-            file.as_raw_fd(),
-            0,
-        )
-    };
-    if map == libc::MAP_FAILED {
-        return Err(io::Error::last_os_error());
-    }
-    let pages = len.div_ceil(page) as usize;
-    let mut vec = vec![0u8; pages];
-    let ret = unsafe { libc::mincore(map, len as usize, vec.as_mut_ptr()) };
-    let err = if ret == 0 {
-        None
-    } else {
-        Some(io::Error::last_os_error())
-    };
-    unsafe { libc::munmap(map, len as usize) };
-    if let Some(e) = err {
-        return Err(e);
-    }
+    let window_pages = (window / page).max(1);
+    let window = window_pages * page;
+    let mut vec = vec![0u8; window_pages as usize];
     let mut ranges: Ranges = Vec::new();
-    let mut start: Option<usize> = None;
-    for (i, &bits) in vec.iter().enumerate() {
-        if bits & 1 != 0 {
-            if start.is_none() {
-                start = Some(i);
-            }
-        } else if let Some(first) = start.take() {
-            ranges.push((first as u64 * page, (i - first) as u64 * page));
+    // Start (file offset) of the resident run being collected, carried over
+    // window boundaries so that a run is reported as one range.
+    let mut start: Option<u64> = None;
+    let mut resident_bytes: u64 = 0;
+    fn close_run(start: &mut Option<u64>, end: u64, ranges: &mut Ranges) {
+        if let Some(first) = start.take() {
+            ranges.push((first, end - first));
         }
     }
-    if let Some(first) = start {
-        let end = (pages as u64 * page).min(len);
-        ranges.push((first as u64 * page, end - first as u64 * page));
+    let mut off = 0;
+    while off < len {
+        let this = window.min(len - off);
+        // SAFETY: nothing is accessed through this mapping; mincore() only
+        // reports residency. PROT_NONE keeps an accidental access fatal.
+        let map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                this as usize,
+                libc::PROT_NONE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                off as libc::off_t,
+            )
+        };
+        if map == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let pages = this.div_ceil(page) as usize;
+        let ret = unsafe { libc::mincore(map, this as usize, vec.as_mut_ptr()) };
+        let err = if ret == 0 {
+            None
+        } else {
+            Some(io::Error::last_os_error())
+        };
+        unsafe { libc::munmap(map, this as usize) };
+        if let Some(e) = err {
+            return Err(e);
+        }
+        for (i, &bits) in vec[..pages].iter().enumerate() {
+            let at = off + i as u64 * page;
+            if bits & 1 != 0 {
+                if start.is_none() {
+                    start = Some(at);
+                }
+                resident_bytes += page;
+            } else {
+                close_run(&mut start, at, &mut ranges);
+            }
+        }
+        if resident_bytes > limit {
+            return Ok(None);
+        }
+        off += this;
     }
-    Ok(ranges)
+    close_run(&mut start, len, &mut ranges);
+    Ok(Some(ranges))
 }
 
 /// All extents of `file` in logical order, obtained with `flags`.
@@ -701,6 +781,39 @@ mod tests {
     }
 
     #[test]
+    fn coverage_is_subset_ignores_extent_boundaries() {
+        // Identical coverage, different boundaries: the clone merged two
+        // base extents into one, and split another one.
+        let base = [
+            ext(0, 100, 4096),
+            ext(4096, 200, 4096),
+            ext(1 << 20, 300, 8192),
+        ];
+        let snap = [
+            ext(0, 100, 8192),
+            ext(1 << 20, 300, 4096),
+            ext((1 << 20) + 4096, 304, 4096),
+        ];
+        assert!(coverage_is_subset(&base, &snap));
+        // The clone grew: coverage beyond the base's is fine.
+        let snap = [ext(0, 100, 1 << 21)];
+        assert!(coverage_is_subset(&base, &snap));
+        // The base grew into a clone hole, before, inside and after.
+        assert!(!coverage_is_subset(
+            &[ext(0, 1, 8192)],
+            &[ext(4096, 1, 4096)]
+        ));
+        assert!(!coverage_is_subset(
+            &[ext(0, 1, 4096), ext(1 << 20, 1, 4096)],
+            &[ext(0, 1, 4096)]
+        ));
+        assert!(!coverage_is_subset(&[ext(0, 1, 8192)], &[ext(0, 1, 4096)]));
+        // Empty sides.
+        assert!(coverage_is_subset(&[], &[ext(0, 1, 4096)]));
+        assert!(!coverage_is_subset(&[ext(0, 1, 4096)], &[]));
+    }
+
+    #[test]
     fn resident_ranges_reports_written_pages() {
         // mincore is granular at the host page size (4 KiB x86, 64 KiB on
         // some arm64 hosts): the file must be sized accordingly.
@@ -711,13 +824,49 @@ mod tests {
         let len = 3 * page + page / 2;
         std::fs::write(&path, vec![7u8; len as usize]).unwrap();
         let file = File::open(&path).unwrap();
-        assert_eq!(resident_ranges(&file, len).unwrap(), vec![(0, len)]);
+        // The limit is compared against the resident bytes rounded up to
+        // whole pages (mincore's granularity).
         assert_eq!(
-            resident_ranges(&file, 2 * page).unwrap(),
-            vec![(0, 2 * page)]
+            resident_ranges(&file, len, 4 * page).unwrap(),
+            Some(vec![(0, len)])
         );
-        assert_eq!(resident_ranges(&file, 0).unwrap(), vec![]);
+        assert_eq!(
+            resident_ranges(&file, 2 * page, 2 * page).unwrap(),
+            Some(vec![(0, 2 * page)])
+        );
+        assert_eq!(resident_ranges(&file, 0, 0).unwrap(), Some(vec![]));
+        // Over the limit: reported as such, without the ranges.
+        assert!(resident_ranges(&file, len, len - 1).unwrap().is_none());
+        assert!(resident_ranges(&file, len, 0).unwrap().is_none());
+
+        // Several windows: a resident run crossing a window boundary is one
+        // range, and the limit still stops the walk.
+        let ranges = resident_ranges_windowed(&file, len, 4 * page, 2 * page)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ranges, vec![(0, len)]);
+        assert!(resident_ranges_windowed(&file, len, 2 * page, 2 * page)
+            .unwrap()
+            .is_none());
+        // A hole (never written, so never resident) splits the run across
+        // windows.
+        let sparse_path = std::env::temp_dir().join(format!(
+            "reflink-overlay-resident-sparse-{}",
+            std::process::id()
+        ));
+        {
+            let mut f = File::create(&sparse_path).unwrap();
+            f.write_all(&vec![7u8; page as usize]).unwrap();
+            f.seek(SeekFrom::Start(2 * page)).unwrap();
+            f.write_all(&vec![7u8; 2 * page as usize]).unwrap();
+        }
+        let sparse = File::open(&sparse_path).unwrap();
+        let ranges = resident_ranges_windowed(&sparse, 4 * page, 4 * page, page)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ranges, vec![(0, page), (2 * page, 2 * page)]);
         std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&sparse_path).unwrap();
     }
 
     #[test]
@@ -747,9 +896,14 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
-    #[test]
-    fn prepare_detects_dirty_pages_of_a_real_clone() {
-        use std::os::unix::io::AsRawFd;
+    /// Pages in the clone fixture of the `prepare` tests.
+    const FIXTURE_PAGES: u64 = 128;
+
+    /// A synced `FIXTURE_PAGES`-page base (`<dir>/obj`) and a FICLONE clone
+    /// of it (`<dir>/obj-snap-memory`), plus the host page size. Returns
+    /// `(dir, base, snap, page)`; the caller removes `dir`'s parent. `None`
+    /// when the filesystem cannot reflink.
+    fn cloned_fixture(name: &str, base_pages: u64) -> Option<(PathBuf, PathBuf, PathBuf, u64)> {
         // FICLONE needs a reflink-capable filesystem (XFS with reflink, btrfs);
         // REFLINK_TEST_DIR overrides the directory for hosts whose temp dir
         // is tmpfs.
@@ -757,24 +911,25 @@ mod tests {
             .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
         let page = host_page();
         let dir = PathBuf::from(&root)
-            .join(format!("reflink-overlay-prepare-{}", std::process::id()))
+            .join(format!("reflink-overlay-{}-{}", name, std::process::id()))
             .join("obj");
         std::fs::create_dir_all(&dir).unwrap();
         let base = dir.join("obj");
         let snap = dir.join("obj-snap-memory");
 
-        // The base: 128 host pages, distinct content per page, synced so that
-        // its extent map is deterministic. A synced page write CoWs at least
-        // one filesystem block; 128 pages keep that below the quarter-of-the-
-        // clone limit even on 64 KiB-block filesystems.
-        let pages = 128u64;
+        // Distinct content per page, synced so that the extent map is
+        // deterministic. A synced page write CoWs at least one filesystem
+        // block; the fixture stays below the quarter-of-the-clone limit even
+        // on 64 KiB-block filesystems.
         let mut bytes = Vec::new();
-        for i in 0..pages {
+        for i in 0..base_pages {
             bytes.extend(std::iter::repeat(i as u8).take(page as usize));
         }
         {
             let mut f = File::create(&base).unwrap();
             f.write_all(&bytes).unwrap();
+            // A hole up to the clone's size when the base is shorter.
+            f.set_len(FIXTURE_PAGES * page).unwrap();
             f.sync_all().unwrap();
         }
         {
@@ -786,32 +941,40 @@ mod tests {
             let unsupported = ret != 0
                 || dst
                     .metadata()
-                    .map(|m| m.len() != pages * page)
+                    .map(|m| m.len() != FIXTURE_PAGES * page)
                     .unwrap_or(true);
             if unsupported {
                 eprintln!("skipping: {} does not support FICLONE", root);
-                std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
-                return;
+                std::fs::remove_dir_all(dir.parent().unwrap()).ok();
+                return None;
             }
             dst.sync_all().unwrap();
         }
+        Some((dir, base, snap, page))
+    }
+
+    fn write_page(path: &Path, page: u64, at: u64, value: u8, sync: bool) {
+        let mut w = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        w.seek(SeekFrom::Start(at * page)).unwrap();
+        w.write_all(&vec![value; page as usize]).unwrap();
+        if sync {
+            w.sync_all().unwrap();
+        }
+    }
+
+    #[test]
+    fn prepare_detects_dirty_pages_of_a_real_clone() {
+        let Some((dir, base, snap, page)) = cloned_fixture("prepare", FIXTURE_PAGES) else {
+            return;
+        };
 
         // Page 96: written through a second fd and written back - FIEMAP must
         // report it as no longer shared with the base.
-        {
-            let mut w = std::fs::OpenOptions::new().write(true).open(&snap).unwrap();
-            w.seek(SeekFrom::Start(96 * page)).unwrap();
-            w.write_all(&vec![0x80u8; page as usize]).unwrap();
-            w.sync_all().unwrap();
-        }
+        write_page(&snap, page, 96, 0x80, true);
         // Page 32: written and left dirty in the page cache - still shared as
         // far as FIEMAP is concerned, so only residency can catch it.
         // (Written last: a sync of this file would write it back too.)
-        {
-            let mut w = std::fs::OpenOptions::new().write(true).open(&snap).unwrap();
-            w.seek(SeekFrom::Start(32 * page)).unwrap();
-            w.write_all(&vec![0x40u8; page as usize]).unwrap();
-        }
+        write_page(&snap, page, 32, 0x40, false);
 
         let overlay = prepare(&snap).unwrap_or_else(|reason| {
             panic!("prepare rejected a clone of an intact base: {}", reason)
@@ -844,12 +1007,7 @@ mod tests {
         // it must not go unnoticed. The sync CoWs the base region, so the
         // clone no longer shares it: either the overlay is rejected, or
         // that region is copied from the clone.
-        {
-            let mut w = std::fs::OpenOptions::new().write(true).open(&base).unwrap();
-            w.seek(SeekFrom::Start(64 * page)).unwrap();
-            w.write_all(&vec![0xffu8; page as usize]).unwrap();
-            w.sync_all().unwrap();
-        }
+        write_page(&base, page, 64, 0xff, true);
         match prepare(&snap) {
             Err(reason) => eprintln!("modified base rejected: {}", reason),
             Ok(None) => eprintln!("modified base: overlay not applicable"),
@@ -863,6 +1021,83 @@ mod tests {
                     dirty
                 );
             }
+        }
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn prepare_rejects_base_written_into_a_clone_hole() {
+        // A sparse base: only its first half is allocated, the clone (same
+        // size) inherits the hole. The base's allocation does not change
+        // the clone's, so an intact sparse pair takes the overlay.
+        let Some((dir, base, snap, page)) = cloned_fixture("hole", FIXTURE_PAGES / 2) else {
+            return;
+        };
+        let overlay = prepare(&snap).unwrap_or_else(|reason| {
+            panic!(
+                "prepare rejected a clone of an intact sparse base: {}",
+                reason
+            )
+        });
+        assert!(overlay.is_some());
+
+        // A write into the base's hole allocates new base blocks without
+        // touching any block the clone shares: no clone extent can reveal
+        // it, only the base's coverage does.
+        write_page(&base, page, 96, 0xff, true);
+        match prepare(&snap) {
+            Err(reason) => assert!(reason.contains("hole"), "unexpected reason: {}", reason),
+            Ok(_) => panic!("a base written into a clone hole was accepted"),
+        }
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn prepare_rejects_a_large_dirty_set() {
+        let Some((dir, _base, snap, page)) = cloned_fixture("dirty", FIXTURE_PAGES) else {
+            return;
+        };
+        // More than a quarter of the clone written back, and its page cache
+        // dropped so that residency does not trigger first: every extent
+        // classifies, only the dirty-set size rejects the overlay.
+        let mut w = std::fs::OpenOptions::new().write(true).open(&snap).unwrap();
+        w.seek(SeekFrom::Start(0)).unwrap();
+        w.write_all(&vec![0x80u8; (40 * page) as usize]).unwrap();
+        w.sync_all().unwrap();
+        unsafe { libc::posix_fadvise(w.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        drop(w);
+        match prepare(&snap) {
+            Err(reason) => {
+                assert!(
+                    reason.contains("covers more than"),
+                    "unexpected reason: {}",
+                    reason
+                )
+            }
+            Ok(_) => panic!("a clone with a large dirty set was accepted"),
+        }
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn prepare_rejects_a_mostly_resident_clone() {
+        let Some((dir, _base, snap, page)) = cloned_fixture("resident", FIXTURE_PAGES) else {
+            return;
+        };
+        // Nothing written: every extent is shared. A capture that read the
+        // clone back leaves all of it resident, which says nothing about
+        // dirtiness any more.
+        assert_eq!(
+            std::fs::read(&snap).unwrap().len() as u64,
+            FIXTURE_PAGES * page
+        );
+        match prepare(&snap) {
+            Err(reason) => assert!(
+                reason.contains("is resident"),
+                "unexpected reason: {}",
+                reason
+            ),
+            Ok(_) => panic!("a mostly resident clone was accepted"),
         }
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }

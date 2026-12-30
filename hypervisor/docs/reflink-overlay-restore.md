@@ -66,7 +66,8 @@ Every resume logs which path it took:
 - `reflink-overlay restore not applicable (<reason>), falling back to share
   map` - the clone could not be overlaid (not a reflink clone, the base was
   not found, more than a quarter of the clone is dirty or page-cache resident,
-  or the base is being written). The sandbox resumes on the legacy path.
+  or the base has been written since the clone was taken). The sandbox resumes
+  on the legacy path.
 - `restore non-shared map, speed up restore by share map memory file` - the
   switch is off, or the configuration is excluded (see below).
 
@@ -76,12 +77,13 @@ Every resume logs which path it took:
   derived from it exist.** After an overlay restore, guest RAM is mapped over
   the base inode: an in-place write to the base file (an administrative
   `cp`/`dd` over it, a repair tool, a re-capture into the same inode) changes
-  the bytes that every derived sandbox reads, and the VMM cannot detect it.
-  Cubelet's store keeps completed template images immutable and re-creates a
-  re-captured volume under a new inode, so the normal template lifecycle is
-  safe; the invariant is about manual or out-of-band writes. `prepare()` checks
-  at restore time that the base is not being written (`FIEMAP_FLAG_SYNC` on the
-  base) and falls back if it is, but that is a check, not a lock.
+  the bytes that every derived sandbox reads. Cubelet's store keeps completed
+  template images immutable and re-creates a re-captured volume under a new
+  inode, so the normal template lifecycle is safe; the invariant is about
+  manual or out-of-band writes. `prepare()` checks at restore time that the
+  base has not been written since the clone was taken (its extent map, read
+  with `FIEMAP_FLAG_SYNC`, must still be contained in the clone's) and falls
+  back if it was, but that is a check, not a lock.
 - **Local fd-passing migration is refused after an overlay restore.** The
   sandbox's memory fds refer to the shared base, so passing them to a
   destination would let it write into the template base and start without the
