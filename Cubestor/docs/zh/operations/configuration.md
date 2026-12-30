@@ -26,7 +26,7 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | `metrics-listen` | `127.0.0.1:19092` | HTTP `/metrics` 监听地址（`off` 或空值关闭；环境变量 `CUBESTOR_METRICS_LISTEN`） |
 | `multi-instance` | false | false 时第二个 `cubestord` 因实例锁退出 |
 | `verify-policy` | `off` | `DATA_VERIFY` 卷读校验失败时的处理策略：`off`、`warn`、`error`、`abort`、`fence` |
-| `control-socket` | `/run/cubestor/control/<ip>-<port>.ctl` | 本机控制通道，用于 `stats`、`perf` 与在线策略标记（命令行对应 `--control`）。所有前端始终开启（非 root 回退到 `$XDG_RUNTIME_DIR/cubestor/control` 或 `$TMPDIR/cubestor-control-<uid>`）；显式配置可覆盖为自定义路径或本机回环 `ADDR:PORT`（`SET_LOCAL_FLAGS` / `attach --reclaimable` 等写类命令仅限 Unix 套接字） |
+| `control-socket` | `/run/cubestor/control/<ip>-<port>.ctl` | 本机控制通道（命令行对应 `--control`）。所有前端始终开启（非 root 回退到 `$XDG_RUNTIME_DIR/cubestor/control` 或 `$TMPDIR/cubestor-control-<uid>`）。`stats`、`perf` 可用 Unix 路径或本机回环 `ADDR:PORT`；在线策略更新 `SET_LOCAL_FLAGS` 和受管设备 `flush --light` 的 `CHECK_WRITE` 仅限 Unix 套接字。 |
 
 ## `[frontend]`
 
@@ -114,7 +114,7 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 
 无论使用哪种共享后端，设备写入始终落在本地层，空间或配额不足时可能返回 `ENOSPC` 或 `EDQUOT`。`cubestorcli sync` 将本地变更发布到共享基线。`reclaim` 通过对应的共享后端检查卷是否存在并读取卷头，只删除本地文件。
 
-overlay 和 local 后端在启动时和运行期间每秒探测本地可用空间，`reclaim = 0` 时也生效。低于阈值或运行时探测失败时进入 Emergency，暂停新增读缓存和预分配，尝试释放未用的预分配块，并在受管设备执行[轻量 flush](cubestorcli.md#flush) 时强制本地落盘。不会因水位主动拒写或等待空间。可用空间达到同一阈值时退出 Emergency，级别 2 的读缓存暂停策略仍独立生效。可通过 `cubestorcli stats --source backend` 查看阈值和当前状态。
+`reclaim = 0` 不关闭 [Emergency](../design/reclaim.md#emergency)。级别 2 同时启用两种机制时，启动要求 `0 < emergency < low < high < 总容量`。提高 Emergency 阈值会更早暂停预分配，并使更多受管设备的[轻量刷新](cubestorcli.md#flush) 等待落盘。调整前请评估[性能影响和保护范围](../design/constraints.md#emergency)。
 
 **升级兼容**：旧版 overlay 配置项 `shared-fallback-low`、`shared-fallback-high` 及对应的 `cubestord` 参数 `--shared-fallback-low`、`--shared-fallback-high` 仍按无符号整数解析。解析后忽略，非零设置会触发告警，不影响回收水位。Helm 和 one-click 不再生成这两项配置。
 
@@ -124,7 +124,7 @@ overlay 和 local 后端在启动时和运行期间每秒探测本地可用空�
 | --- | --- | --- |
 | `dir` | 必填 | 镜像目录 |
 | `follow` | true | 同目录父卷 |
-| `local-space-emergency-threshold` | 总容量的 5% | 整数 MiB，必须低于总容量，`0` 关闭。行为与 overlay 相同，但不涉及共享读缓存和回收。 |
+| `local-space-emergency-threshold` | 总容量的 5% | 整数 MiB，必须低于总容量，`0` 关闭。[Emergency](../design/reclaim.md#emergency) 独立监测空间，影响预分配和轻量刷新，不涉及共享读缓存和回收。 |
 | `local-prealloc-window` | `8M` | 本地数据块顺序分配时的 `fallocate(FALLOC_FL_KEEP_SIZE)` 滑动预分配窗口。小于 `2 * block_size` 时关闭预分配。元数据始终通过 buffered `pwrite` 写入。 |
 | `local-cache-policy` | `writeback` | `writeback`、`writebehind` 或 `writearound`（语义与 overlay 后端一致） |
 | `local-cache-writebehind-threads-max` | `4` | 整个守护进程的回写线程上限，范围 1–64 |

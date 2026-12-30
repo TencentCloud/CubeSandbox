@@ -217,7 +217,7 @@ overlay 采用两阶段 prepare-then-commit 同时扩大 local 和 shared，正�
 
 `cubestorcli sync --name NAME [--iops N] [--bandwidth RATE]`
 
-overlay 把 local 的改动发布到 shared。`sync` 不会把本地缓存覆盖值写入模板。`--name` 可以重复。local 后端接受限速参数但不复制。
+overlay 把 local 的改动发布到 shared。`sync` 不会把本地缓存覆盖值写入模板。`--name` 可以重复。local 后端接受限速参数但不复制。两个后端都拒绝 `sync` 或克隆带有 [`write_error`](#info) 的本地卷；释放磁盘空间后重试也不会自动清除标记。
 
 `--iops` 和 `--bandwidth` 覆盖 `[cli] sync-iops` 和 `sync-bandwidth`。0 不限制。一次合并后的范围算 1 个 I/O。
 
@@ -278,11 +278,15 @@ overlay 按共享基线的头部生成本地层，不复制数据块。`--name` 
 
 ### info
 
-`cubestorcli info --name NAME [--size]`
+`cubestorcli info --name NAME [--dir DIR] [--size]`
+
+**检查单卷写入错误**：运行 `cubestorcli info --name NAME`，查看 `local_flags` 中是否有 `write_error`，例如 `local_flags delta write_error`。overlay 看 `layer local`，不要看 `layer shared`；纯 local 直接看该卷。也可以用 `cubestorcli info --dir /path/to/local --name NAME` 只检查本地副本。`--size` 不输出标记。
+
+`info` 读取文件中的标记，不查询守护进程的内存状态。若日志出现 `NAME: WRITE_ERROR`，请同时检查是否有 `cannot persist WRITE_ERROR`。标记写入失败时，守护进程仍会拒绝该卷的受管设备轻量刷新，但 `info` 可能看不到标记。不能仅凭标记缺失判断快照有效。参见[保护范围与故障处置](../design/constraints.md#emergency)。
 
 完整 `info` 显示全局头模板（`global_cache_policy`、`global_cache_writebehind_threshold`）和本地头原值（`local_cache_policy`、`local_cache_writebehind_threshold`）。策略按名称显示，阈值按十进制字节数显示（如 `1M` 显示为 `1048576`）。`info` 不会将 `inherit` 或 `0` 换算为守护进程默认值。
 
-打印 header 字段和 map 计数。overlay 同时打印 local 和 shared。`--dir` 只看这一个目录里的文件。`--size` 只打印一行 virtual size；overlay 优先读 local 头部，local 不存在时再回退读 shared。完整 `info` 会扫描每个 chunk 的 map。多 TiB 卷用 `--size`，不要扫整张表。
+完整 `info` 会扫描每个 chunk 的 map，不宜高频轮询大卷。只查容量时用 `--size`，它只打印一行 virtual size；overlay 优先读 local 头部，local 不存在时再回退读 shared。
 
 ### diff
 
@@ -422,6 +426,12 @@ local 后端用 `local export`，或者配置成 local 之后直接 `export`。�
 `cubestorcli stats {--unix PATH | --listen ADDR:PORT}`
 
 读控制通道，不是数据面。省略地址时优先用配置里的 `control-socket`，否则使用当前前端默认的 `/run/cubestor/control/<ip>-<port>.ctl`。没开 `metrics` 时 I/O 计数是 0，但排队拒绝计数（`control_rejected`、`ublk_control_rejected`、`handshake_rejected`、`nvme_handshake_rejected`）仍会递增。
+
+`cubestorcli stats --source backend`（不加 `--export`）显示整个后端的空间状态，不能据此判断单卷是否发生写入错误。单卷错误请查 [`info`](#info)。
+
+- `local_space_emergency_active`：`1` 表示处于 Emergency。`local_space_emergency_threshold_bytes` 为实际阈值，`0` 表示关闭监测。
+- `local_total_bytes`、`local_available_bytes`：最近一次成功采样的总容量和可用空间。探测失败时保留旧值，关闭监测时不输出。
+- `local_prealloc_paused`、`local_cache_fill_paused`：`1` 分别表示暂停预分配、暂停新增缓存填充。后者对 overlay 有意义，退出 Emergency 后仍可能因级别 2 回收而保持 `1`。
 
 | 参数 | 默认 | 作用 |
 | --- | --- | --- |

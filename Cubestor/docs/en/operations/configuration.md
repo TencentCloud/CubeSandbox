@@ -26,7 +26,7 @@ Keys are case-insensitive and `_` and `-` are equivalent. Boolean values accept 
 | `metrics-listen` | `127.0.0.1:19092` | HTTP `/metrics` listen address (`off` or empty disables; env `CUBESTOR_METRICS_LISTEN`) |
 | `multi-instance` | `false` | Allow more than one daemon instance |
 | `verify-policy` | `off` | Mismatch policy for `DATA_VERIFY` reads: `off`, `warn`, `error`, `abort`, or `fence` |
-| `control-socket` | `/run/cubestor/control/<ip>-<port>.ctl` | Local control socket for `stats`, `perf`, and online policy flags (CLI flag: `--control`). Always enabled for all frontends (non-root falls back to `$XDG_RUNTIME_DIR/cubestor/control` or `$TMPDIR/cubestor-control-<uid>`). Set explicitly to override the path or bind loopback `ADDR:PORT` (mutating commands like `SET_LOCAL_FLAGS` / `attach --reclaimable` require a Unix socket). |
+| `control-socket` | `/run/cubestor/control/<ip>-<port>.ctl` | Local control socket (CLI flag: `--control`). Always enabled for all frontends (non-root falls back to `$XDG_RUNTIME_DIR/cubestor/control` or `$TMPDIR/cubestor-control-<uid>`). `stats` and `perf` accept a Unix path or loopback `ADDR:PORT`. Online policy updates (`SET_LOCAL_FLAGS`) and managed device `flush --light` checks (`CHECK_WRITE`) require a Unix socket. |
 
 ## `[frontend]`
 
@@ -87,7 +87,7 @@ Notes on `max-io-size`:
 
 `shared-dir`, `shared-plugin-so`, and `shared-plugin-grpc` are mutually exclusive. Device writes stay local with all three stores and can fail with `ENOSPC` or `EDQUOT`. `cubestorcli sync` publishes local changes to the shared baseline.
 
-For both overlay and local, the daemon samples available space at startup and every second, even with `reclaim = 0`. Below the threshold or on a runtime probe failure, it pauses new cache fills and preallocation, tries to release unused preallocated blocks, and forces a local data sync on managed [device light flush](cubestorcli.md#flush). It does not reject writes or wait for space. Emergency ends at the same threshold; the level-2 cache pause still applies independently. `cubestorcli stats --source backend` reports the threshold and current state.
+`reclaim = 0` does not disable [Emergency](../design/reclaim.md#emergency). With both Emergency and level 2 enabled, startup requires `0 < emergency < low < high < capacity`. Raising the Emergency threshold pauses preallocation earlier and makes more managed [device light flushes](cubestorcli.md#flush) wait for local durability. Review the [performance impact and protection limits](../design/constraints.md#emergency) before tuning.
 
 **Upgrades:** The legacy overlay keys `shared-fallback-low` and `shared-fallback-high` and their `cubestord` flags `--shared-fallback-low` and `--shared-fallback-high` still parse unsigned integers. Their values are ignored; nonzero settings produce a warning. They do not affect reclaim watermarks. Helm and one-click no longer emit these keys.
 
@@ -97,7 +97,7 @@ For both overlay and local, the daemon samples available space at startup and ev
 | --- | --- | --- |
 | `dir` | required | Image directory |
 | `follow` | `true` | Read unchanged pages from a parent in the same directory |
-| `local-space-emergency-threshold` | 5% of capacity | Integer MiB below capacity, `0` disables. Same emergency behavior as overlay, without shared cache or reclaim. |
+| `local-space-emergency-threshold` | 5% of capacity | Integer MiB below capacity, `0` disables. [Emergency](../design/reclaim.md#emergency) monitors space independently and affects preallocation and light flushes, without shared cache or reclaim. |
 | `local-prealloc-window` | `8M` | Sliding `fallocate(FALLOC_FL_KEEP_SIZE)` window for sequential local data allocations. Values below `2 * block_size` disable preallocation. Metadata writes always use buffered `pwrite`. |
 | `local-cache-policy` | `writeback` | `writeback`, `writebehind`, or `writearound` (same semantics as overlay) |
 | `local-cache-writebehind-threads-max` | `4` | Daemon-wide worker limit, 1–64 |

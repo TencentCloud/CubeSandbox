@@ -20,6 +20,7 @@ Never deleted at level 2:
 
 - Unsynced local layers without the `RECLAIMABLE` local flag (writes not yet published to the shared baseline)
 - Volumes carrying the legacy `FALLBACK` flag (also skipped at level 1)
+- Volumes marked `WRITE_ERROR`, even if the shared baseline is gone
 - Volumes currently open by a daemon / device
 
 The daemon schedules a pass every `reclaim-interval` seconds (default 60, must be > 0). Level 0 does not start a reclaim thread.
@@ -32,7 +33,7 @@ NBD, NVMe and ublk send the read reply after reading and verifying the data. The
 
 `ENOSPC` or `EDQUOT` during block allocation, cache writes or cache metadata publication cannot change the reply. At level 2 these errors also pause new fills. Unrecoverable metadata errors still fence the volume. Source read and verification errors are handled before replying.
 
-`local-dir/.reclaim.lock` serializes `sync` and `reclaim` so reclaim never deletes a volume while `sync` is publishing it. The overlay daemon tries to create the file at startup even at level 0, without taking the lock or truncating it. This avoids needing a new inode on a full filesystem. Both manual and automatic reclaim skip local volumes marked `WRITE_ERROR`.
+`local-dir/.reclaim.lock` serializes `sync` and `reclaim` so reclaim never deletes a volume while `sync` is publishing it. The overlay daemon tries to create the file at startup even at level 0, without taking the lock or truncating it. This avoids needing a new inode on a full filesystem. A failed attempt only logs a warning; later creation on a full disk may still fail.
 
 For the built-in directory backend, the daemon records the filesystem type and mountpoint state of `shared-dir` at startup and checks them before acquiring `.reclaim.lock`. A non-FUSE directory (including an ordinary XFS subdirectory) must retain its device number and inode. FUSE remounts can change both. Ensure the intended storage is mounted at startup and on remount: the fingerprint does not identify a particular JuiceFS volume.
 
@@ -76,6 +77,22 @@ Helm and one-click leave both settings empty by default. `cubestord` derives onl
 - Only `low` set: use twice `low` for `high`. If doubling low would reach or exceed capacity, use the midpoint between low and capacity instead. For example, setting only low to 60 GiB on a 100 GiB disk gives a high of 80 GiB.
 
 Manual `cubestorcli reclaim` still requires `0 < low < high`, but allows explicit watermarks above capacity to reclaim all eligible copies in one pass. Preview candidates with `--level 0` first. See [configuration](../operations/configuration.md).
+
+## Emergency
+
+Reclaim can only remove eligible local copies. It may free nothing if all volumes are open or contain unpublished data. Emergency runs independently to reduce optional allocations and surface local durability errors before acknowledging a snapshot. It neither deletes volumes nor evicts existing read cache blocks.
+
+Monitoring is enabled by default for `local` and `overlay`, including reclaim levels 0 and 1. Set `local-space-emergency-threshold` in integer MiB. The default is 5% of capacity, capped at one quarter of the effective `reclaim-low` at level 2. Positive values must be strictly below capacity and, at level 2, below `reclaim-low`. Setting `0` disables Emergency only, not reclaim or `WRITE_ERROR` checks.
+
+The daemon calls `fstatvfs` on the local directory at startup and roughly once a second, not on each write. Available bytes are `f_bavail * f_frsize`. An initial probe failure prevents startup. During operation, a failed probe or a reading below the threshold activates Emergency. A successful reading at or above the same threshold ends it. There is no separate recovery watermark, so the state can change repeatedly near the threshold.
+
+For example, on a 100 GiB overlay filesystem at level 2 with default watermarks:
+
+1. Below 20 GiB available, the reclaim thread pauses new read cache fills and attempts eviction.
+2. Below 5 GiB, Emergency pauses preallocation, tries to release unused preallocated blocks and makes managed device light flushes wait for local durability.
+3. At 5 GiB on recovery, Emergency ends and preallocation is allowed again. If level 2 paused cache fills, they remain paused until 40 GiB is available. The two threads sample independently, so bursts can change the order of events.
+
+Use [`cubestorcli stats --source backend`](../operations/cubestorcli.md#stats) to distinguish the two pauses. See [design constraints](constraints.md#emergency) for effects on reads, writes, snapshots and control requests, and for handling failed volumes.
 
 ## Upgrading volumes with `FALLBACK`
 
