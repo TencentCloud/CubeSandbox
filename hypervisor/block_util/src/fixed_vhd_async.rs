@@ -57,6 +57,10 @@ impl FixedVhdAsync {
 }
 
 impl AsyncIo for FixedVhdAsync {
+    fn requires_aligned_segments(&self) -> bool {
+        self.raw_file_async.requires_aligned_segments()
+    }
+
     fn notifier(&self) -> &EventFd {
         self.raw_file_async.notifier()
     }
