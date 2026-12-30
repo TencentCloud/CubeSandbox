@@ -298,7 +298,9 @@ func cloneRunReqForLog(req *cubebox.RunCubeSandboxRequest) *cubebox.RunCubeSandb
 	if req == nil {
 		return nil
 	}
-	cloned, _ := proto.Clone(req).(*cubebox.RunCubeSandboxRequest)
+	cloned := proto.CloneOf(req)
+	cubebox.RedactNetworkCredentials(cloned.CubeNetworkConfig)
+	delete(cloned.Annotations, constants.MasterAnnotationCreateTimeEnvVars)
 	return cloned
 }
 

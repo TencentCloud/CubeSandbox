@@ -4,6 +4,7 @@
 ## Table of Contents
 
 - [services/cubebox/v1/cubebox.proto](#services_cubebox_v1_cubebox-proto)
+    - [AgentCredential](#cubelet-services-cubebox-v1-AgentCredential)
     - [AppSnapshotRequest](#cubelet-services-cubebox-v1-AppSnapshotRequest)
     - [AppSnapshotResponse](#cubelet-services-cubebox-v1-AppSnapshotResponse)
     - [CDIDevice](#cubelet-services-cubebox-v1-CDIDevice)
@@ -48,6 +49,8 @@
     - [GetStorageMetricsRequest](#cubelet-services-cubebox-v1-GetStorageMetricsRequest)
     - [GetStorageMetricsResponse](#cubelet-services-cubebox-v1-GetStorageMetricsResponse)
     - [GetStorageMetricsResponse.MetricsEntry](#cubelet-services-cubebox-v1-GetStorageMetricsResponse-MetricsEntry)
+    - [GetTemplateBuildLogsRequest](#cubelet-services-cubebox-v1-GetTemplateBuildLogsRequest)
+    - [GetTemplateBuildLogsResponse](#cubelet-services-cubebox-v1-GetTemplateBuildLogsResponse)
     - [HTTPGetAction](#cubelet-services-cubebox-v1-HTTPGetAction)
     - [HTTPHeader](#cubelet-services-cubebox-v1-HTTPHeader)
     - [Hook](#cubelet-services-cubebox-v1-Hook)
@@ -186,6 +189,26 @@
 <p align="right"><a href="#top">Top</a></p>
 
 ## services/cubebox/v1/cubebox.proto
+
+
+
+<a name="cubelet-services-cubebox-v1-AgentCredential"></a>
+
+### AgentCredential
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| placeholder | [string](#string) |  |  |
+| secret | [string](#string) |  |  |
+| allowed_hosts | [string](#string) | repeated |  |
+| header | [bool](#bool) |  |  |
+| body | [bool](#bool) |  |  |
+| name | [string](#string) |  |  |
+
+
+
 
 
 
@@ -594,6 +617,7 @@ ContainerStateValue is the wrapper of ContainerState.
 | allow_out | [string](#string) | repeated |  |
 | deny_out | [string](#string) | repeated |  |
 | rules | [EgressRule](#cubelet-services-cubebox-v1-EgressRule) | repeated | L7 egress rules, evaluated first-match-wins in list order. |
+| credentials | [AgentCredential](#cubelet-services-cubebox-v1-AgentCredential) | repeated | These bindings never add a network allow target. They are write-only. |
 
 
 
@@ -1019,6 +1043,39 @@ GetSandboxEventsResponse carries the matching events.
 | ----- | ---- | ----- | ----------- |
 | key | [string](#string) |  |  |
 | value | [uint64](#uint64) |  |  |
+
+
+
+
+
+
+<a name="cubelet-services-cubebox-v1-GetTemplateBuildLogsRequest"></a>
+
+### GetTemplateBuildLogsRequest
+Only the job ID is accepted. The snapshot operation owns the log path.
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| jobID | [string](#string) |  |  |
+
+
+
+
+
+
+<a name="cubelet-services-cubebox-v1-GetTemplateBuildLogsResponse"></a>
+
+### GetTemplateBuildLogsResponse
+
+
+
+| Field | Type | Label | Description |
+| ----- | ---- | ----- | ----------- |
+| stdout | [string](#string) | repeated |  |
+| stderr | [string](#string) | repeated |  |
+| truncated | [bool](#bool) |  |  |
+| rotated | [bool](#bool) |  |  |
 
 
 
@@ -2170,6 +2227,7 @@ Service for handling cubesandbox
 | InspectStorageVolumes | [InspectStorageVolumesRequest](#cubelet-services-cubebox-v1-InspectStorageVolumesRequest) | [InspectStorageVolumesResponse](#cubelet-services-cubebox-v1-InspectStorageVolumesResponse) | InspectStorageVolumes lists every sandbox storage record cubelet owns and re-resolves cubecow device paths so cubecli can render an authoritative view without touching boltdb or the cubecow SDK directly. |
 | CleanupOrphanStorageFiles | [CleanupOrphanStorageFilesRequest](#cubelet-services-cubebox-v1-CleanupOrphanStorageFilesRequest) | [CleanupOrphanStorageFilesResponse](#cubelet-services-cubebox-v1-CleanupOrphanStorageFilesResponse) | CleanupOrphanStorageFiles scans configured emptydir format roots, drops files that have no live sandbox owner, and reports the action taken. |
 | GetSandboxEvents | [GetSandboxEventsRequest](#cubelet-services-cubebox-v1-GetSandboxEventsRequest) | [GetSandboxEventsResponse](#cubelet-services-cubebox-v1-GetSandboxEventsResponse) | GetSandboxEvents returns events from the Cubelet owning the sandbox. |
+| GetTemplateBuildLogs | [GetTemplateBuildLogsRequest](#cubelet-services-cubebox-v1-GetTemplateBuildLogsRequest) | [GetTemplateBuildLogsResponse](#cubelet-services-cubebox-v1-GetTemplateBuildLogsResponse) | Read bounded, redacted output for an existing build attempt. |
 
  
 

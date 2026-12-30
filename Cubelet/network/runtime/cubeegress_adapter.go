@@ -65,7 +65,7 @@ func toEgressInput(cfg *CubeNetworkConfig) *cubeegress.PolicyInput {
 	if len(rules) == 0 {
 		return nil
 	}
-	return &cubeegress.PolicyInput{Rules: rules}
+	return &cubeegress.PolicyInput{Rules: rules, Credentials: cfg.Credentials}
 }
 
 // toMatchInput deep-copies the match section into the cubeegress boundary type.

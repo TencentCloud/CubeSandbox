@@ -7,6 +7,8 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"reflect"
+	"slices"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/config"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
@@ -15,11 +17,13 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/errorcode"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/pausesnap"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/webhook"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	ec "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 )
 
 func Update(ctx context.Context, req *types.UpdateRequest) (rsp *types.Res) {
@@ -133,11 +137,8 @@ func applyLifecycleLockError(rsp *types.Res, err error) {
 // policy update can neither interleave with a pause that is packaging the
 // sandbox nor with a delete that is tearing it down.
 //
-// The node is updated before sandboxspec because sandboxspec is what a later
-// clone or resume replays: recording a policy the node rejected would hand that
-// policy to every descendant of this sandbox. A failed spec write is logged and
-// not surfaced — the update itself did take effect — but it does mean a clone
-// taken before the next successful write inherits the older policy.
+// Persist only removals before contacting the node. Recording the full policy
+// first could grant access on resume that the node never accepted.
 func UpdateNetwork(ctx context.Context, req *types.UpdateNetworkRequest) (rsp *types.UpdateNetworkRes) {
 	rsp = &types.UpdateNetworkRes{
 		RequestID: req.RequestID,
@@ -176,8 +177,19 @@ func UpdateNetwork(ctx context.Context, req *types.UpdateNetworkRequest) (rsp *t
 		// A client disconnect must not abandon the update between the node and
 		// sandboxspec, which would leave the two disagreeing until the next write.
 		ctx = context.WithoutCancel(ctx)
-		_, hostIP, source := resolveSandboxHostAuthoritative(ctx, req.SandboxID)
-		if source == hostSourceNone {
+		// A paused sandbox can still have a routable entry. Check the pause
+		// binding under the lifecycle lock before staging any removals.
+		paused, err := pausesnap.GetBySandbox(ctx, req.SandboxID)
+		if err != nil && !errors.Is(err, pausesnap.ErrNotFound) {
+			rsp.Ret = &types.Ret{RetCode: int(errorcode.ErrorCode_MasterUnavailable), RetMsg: "cannot verify sandbox pause state"}
+			return nil
+		}
+		if paused != nil {
+			rsp.Ret = &types.Ret{RetCode: int(errorcode.ErrorCode_Conflict), RetMsg: "cannot update network policy of a paused sandbox"}
+			return nil
+		}
+		hostIP := sandboxRouteAuthoritative(ctx, req.SandboxID).Host.IP
+		if hostIP == "" {
 			rsp.Ret.RetCode = int(errorcode.ErrorCode_NotFound)
 			rsp.Ret.RetMsg = "sandbox not found"
 			return nil
@@ -191,9 +203,42 @@ func UpdateNetwork(ctx context.Context, req *types.UpdateNetworkRequest) (rsp *t
 	return
 }
 
-// updateSandboxNetworkOnNode pushes the policy to Cubelet and, once the node has
-// accepted it, records it as the sandbox's canonical spec.
+// The caller holds the sandbox lifecycle lock through both writes and the RPC.
 func updateSandboxNetworkOnNode(ctx context.Context, req *types.UpdateNetworkRequest, hostIP string) *types.Ret {
+	// An empty request can revoke the last credential. Reading only for
+	// nonempty lists would miss that case. Get returns a detached copy.
+	spec, err := sandboxspec.Get(ctx, req.SandboxID)
+	// A legacy sandbox may have no stored spec. Permit only a policy
+	// without credentials in that case. Never synthesize a partial spec
+	// or treat a storage failure as evidence that bindings are absent.
+	legacy := errors.Is(err, sandboxspec.ErrSandboxSpecNotFound) && len(req.CubeNetworkConfig.Credentials) == 0
+	if legacy {
+		spec = &types.CreateCubeSandboxReq{}
+	} else if err != nil || spec == nil {
+		return &types.Ret{RetCode: int(errorcode.ErrorCode_MasterUnavailable), RetMsg: "network binding state unavailable; retry the request"}
+	}
+	current, next := spec.CubeNetworkConfig, req.CubeNetworkConfig.DeepCopy()
+	if len(next.Credentials) > 0 && !restoreCredentialBindings(current, next) {
+		return &types.Ret{RetCode: int(errorcode.ErrorCode_MasterParamsError), RetMsg: "unknown credential environment variable"}
+	}
+	removing := current != nil && len(next.Credentials) < len(current.Credentials)
+	if removing {
+		// Stage only removals. Keep the original spec (including an earlier
+		// pending flag) intact in case the node rejects this request.
+		pending := *spec
+		pending.CubeNetworkConfig = current.DeepCopy()
+		pending.CredentialRevocationPending = true
+		keep := make(map[string]bool, len(next.Credentials))
+		for _, c := range next.Credentials {
+			keep[c.Name] = true
+		}
+		pending.CubeNetworkConfig.Credentials = slices.DeleteFunc(pending.CubeNetworkConfig.Credentials, func(c *cubebox.AgentCredential) bool {
+			return c == nil || !keep[c.Name]
+		})
+		if err := persistSandboxNetworkSpec(ctx, req.SandboxID, hostIP, &pending); err != nil {
+			return &types.Ret{RetCode: int(errorcode.ErrorCode_MasterUnavailable), RetMsg: "could not record credential removal; retry the request"}
+		}
+	}
 	cubeletReq := &cubebox.UpdateCubeSandboxRequest{
 		RequestID: req.RequestID,
 		SandboxID: req.SandboxID,
@@ -201,7 +246,7 @@ func updateSandboxNetworkOnNode(ctx context.Context, req *types.UpdateNetworkReq
 			constants.CubeAnnotationsUpdateAction: "network",
 			constants.CubeAnnotationsInsType:      req.InstanceType,
 		},
-		CubeNetworkConfig: mapCubeNetworkConfig(req.CubeNetworkConfig),
+		CubeNetworkConfig: mapCubeNetworkConfig(next),
 	}
 	cubeRsp, err := cubelet.Update(ctx, cubelet.GetCubeletAddr(hostIP), cubeletReq)
 	if err != nil || cubeRsp.GetRet() == nil {
@@ -216,9 +261,26 @@ func updateSandboxNetworkOnNode(ctx context.Context, req *types.UpdateNetworkReq
 		RetMsg:  cubeRsp.GetRet().GetRetMsg(),
 	}
 	if result.RetCode != int(errorcode.ErrorCode_Success) {
+		// Only pre-apply rejections are definitive. UpdateNetworkFailed can
+		// follow a successful CubeEgress write, and a transport error can
+		// lose the acknowledgement. Neither may restore revoked access.
+		if removing && networkUpdateRejected(cubeRsp.GetRet().GetRetCode()) {
+			if err := persistSandboxNetworkSpec(ctx, req.SandboxID, hostIP, spec); err != nil {
+				return &types.Ret{RetCode: int(errorcode.ErrorCode_MasterUnavailable), RetMsg: "network update rejected but restoring the previous policy failed"}
+			}
+		}
 		return result
 	}
-	persistSandboxNetworkSpec(ctx, req, hostIP)
+	// If the last acknowledgement was lost, replay the RPC but don't rewrite
+	// an already committed empty binding set. Pending removals always need a save.
+	requirePersistence := removing || spec.CredentialRevocationPending || len(next.Credentials) > 0
+	if !legacy && (requirePersistence || !reflect.DeepEqual(current, next)) {
+		spec.CubeNetworkConfig = next
+		spec.CredentialRevocationPending = false
+		if err := persistSandboxNetworkSpec(ctx, req.SandboxID, hostIP, spec); err != nil && requirePersistence {
+			return &types.Ret{RetCode: int(errorcode.ErrorCode_MasterUnavailable), RetMsg: "node applied policy but saving it failed; retry the full network request"}
+		}
+	}
 	if lifecyclePublisher.EnabledFor(webhook.TypeUpdated) {
 		fields := webhook.LifecycleFields{Network: &webhook.NetworkFields{AllowOut: req.CubeNetworkConfig.AllowOut, DenyOut: req.CubeNetworkConfig.DenyOut, DenyInternet: req.CubeNetworkConfig.AllowInternetAccess != nil && !*req.CubeNetworkConfig.AllowInternetAccess}}
 		lifecyclePublisher.PublishContext(ctx, webhook.TypeUpdated, req.SandboxID, "", fields)
@@ -226,26 +288,47 @@ func updateSandboxNetworkOnNode(ctx context.Context, req *types.UpdateNetworkReq
 	return result
 }
 
-// persistSandboxNetworkSpec rewrites the stored create spec so clone, snapshot
-// and resume replay the new policy instead of the one the sandbox was born
-// with. Best-effort by design: the node already enforces the new policy, and
-// sandboxspec is recovery-friendly.
-func persistSandboxNetworkSpec(ctx context.Context, req *types.UpdateNetworkRequest, hostIP string) {
-	spec, err := sandboxspec.Get(ctx, req.SandboxID)
-	if err != nil || spec == nil {
-		log.G(ctx).Warnf("update network: load sandbox spec failed, clone will replay the old policy: sandbox=%s err=%v",
-			req.SandboxID, err)
-		return
+func networkUpdateRejected(code ec.ErrorCode) bool {
+	switch code {
+	case ec.ErrorCode_Conflict, ec.ErrorCode_InvalidParamFormat, ec.ErrorCode_PreConditionFailed:
+		return true
+	default:
+		return false
 	}
-	spec.CubeNetworkConfig = req.CubeNetworkConfig.DeepCopy()
+}
+
+// The running guest cannot receive new environment variables on a policy PUT.
+// Resolve names from this sandbox under its lifecycle lock, never from the caller.
+func restoreCredentialBindings(current, next *types.CubeNetworkConfig) bool {
+	if current == nil {
+		return false
+	}
+	byName := make(map[string]string, len(current.Credentials))
+	for _, c := range current.Credentials {
+		if c != nil {
+			byName[c.Name] = c.Placeholder
+		}
+	}
+	for _, c := range next.Credentials {
+		if c == nil || !IsCredentialPlaceholder(byName[c.Name]) {
+			return false
+		}
+		c.Placeholder = byName[c.Name]
+		delete(byName, c.Name)
+	}
+	return true
+}
+
+func persistSandboxNetworkSpec(ctx context.Context, sandboxID, hostIP string, spec *types.CreateCubeSandboxReq) error {
 	opts := sandboxspec.PutOptions{HostIP: hostIP}
 	if n, ok := localcache.GetNodesByIp(hostIP); ok {
 		opts.HostID = n.ID()
 	}
-	if err := sandboxspec.Put(ctx, req.SandboxID, spec, opts); err != nil {
-		log.G(ctx).Errorf("update network: persist sandbox spec failed, clone will replay the old policy: sandbox=%s err=%v",
-			req.SandboxID, err)
+	if err := sandboxspec.Put(ctx, sandboxID, spec, opts); err != nil {
+		log.G(ctx).Errorf("update network: cannot persist policy: sandbox=%s", sandboxID)
+		return err
 	}
+	return nil
 }
 
 // hostSource reports which backing store answered a host resolution.

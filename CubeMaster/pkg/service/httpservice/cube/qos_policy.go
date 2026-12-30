@@ -2,6 +2,8 @@ package cube
 
 import (
 	"fmt"
+	"maps"
+	"strings"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
@@ -23,14 +25,28 @@ func sanitizeTemplateCreateRequest(req *types.CreateCubeSandboxReq) *types.Creat
 	if req == nil {
 		return nil
 	}
+	// Templates and snapshots also back trusted restores. Never redact the
+	// stored request in place or return its internal envd annotation.
 	cloned := *req
-	if req.Annotations != nil {
-		cloned.Annotations = make(map[string]string, len(req.Annotations))
-		for key, value := range req.Annotations {
-			cloned.Annotations[key] = value
+	cloned.Annotations = maps.Clone(req.Annotations)
+	for _, key := range constants.TemplateManagedQosAnnotationKeys {
+		delete(cloned.Annotations, key)
+	}
+	delete(cloned.Annotations, constants.CubeAnnotationCreateTimeEnvVars)
+	cloned.CredentialRevocationPending = false
+	cloned.CreateTimeEnvVars = maps.Clone(req.CreateTimeEnvVars)
+	// Revocation can leave a placeholder in the original environment.
+	maps.DeleteFunc(cloned.CreateTimeEnvVars, func(_, v string) bool { return strings.HasPrefix(v, "cube_ph_") })
+	cloned.CubeNetworkConfig = req.CubeNetworkConfig.DeepCopy()
+	if cfg := cloned.CubeNetworkConfig; cfg != nil {
+		for _, c := range cfg.Credentials {
+			delete(cloned.CreateTimeEnvVars, c.GetName())
 		}
-		for _, key := range constants.TemplateManagedQosAnnotationKeys {
-			delete(cloned.Annotations, key)
+		cfg.Credentials = nil
+		for _, rule := range cfg.Rules {
+			if rule != nil && rule.Action != nil {
+				rule.Action.Inject = nil
+			}
 		}
 	}
 	return &cloned

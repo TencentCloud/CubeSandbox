@@ -75,7 +75,7 @@ func TestSnapshotExpiredCreateAndForkConflict(t *testing.T) {
 	trace := &CubeLog.RequestTrace{}
 	createSandbox(httptest.NewRequest("POST", "/cube/sandbox", strings.NewReader(`{"instanceType":"cubebox"}`)), trace)
 	require.EqualValues(t, errorcode.ErrorCode_Conflict, trace.RetCode)
-	_, ret := singleForkDerive(context.Background(), "request", "snap-source", nil, nil, "", snapshotmode.Mode("full"))
+	_, ret := singleForkDerive(context.Background(), "request", "snap-source", nil, forkInputs{}, "", snapshotmode.Mode("full"))
 	require.EqualValues(t, errorcode.ErrorCode_Conflict, ret.RetCode)
 }
 

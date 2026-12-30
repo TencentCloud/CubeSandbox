@@ -234,6 +234,16 @@ func TestCreateWebhookHTTPRetryAndFailureIsolation(t *testing.T) {
 }
 
 func TestDeleteWebhookDoesNotRewriteBusinessReason(t *testing.T) {
+	// Keep one patch for both cases. Repatching the same function can
+	// retain the previous iteration's closure on arm64.
+	var want string
+	patches := gomonkey.ApplyFunc(sandbox.DestroySandbox, func(ctx context.Context, req *types.DeleteCubeSandboxReq) *types.DeleteCubeSandboxRes {
+		require.Empty(t, req.KillReason, "HTTP delete must retain the original request")
+		require.Equal(t, want, webhook.KillReasonFromContext(ctx))
+		return &types.DeleteCubeSandboxRes{Ret: &types.Ret{RetCode: 200}}
+	})
+	defer patches.Reset()
+	defer sandbox.SetWebhookPublisher(nil)
 	for _, enabled := range []bool{false, true} {
 		var publisher webhook.Publisher
 		if enabled {
@@ -247,18 +257,11 @@ func TestDeleteWebhookDoesNotRewriteBusinessReason(t *testing.T) {
 			publisher = r.Publisher()
 		}
 		sandbox.SetWebhookPublisher(publisher)
-		defer sandbox.SetWebhookPublisher(nil)
-		patches := gomonkey.ApplyFunc(sandbox.DestroySandbox, func(ctx context.Context, req *types.DeleteCubeSandboxReq) *types.DeleteCubeSandboxRes {
-			require.Empty(t, req.KillReason, "HTTP delete must retain the original request")
-			want := ""
-			if enabled {
-				want = "request"
-			}
-			require.Equal(t, want, webhook.KillReasonFromContext(ctx))
-			return &types.DeleteCubeSandboxRes{Ret: &types.Ret{RetCode: 200}}
-		})
+		want = ""
+		if enabled {
+			want = "request"
+		}
 		r := httptest.NewRequest("DELETE", "/cube/sandbox", strings.NewReader(`{"requestID":"delete","sandbox_id":"sb","instance_type":"cubebox"}`))
 		deleteSandbox(r, &CubeLog.RequestTrace{})
-		patches.Reset()
 	}
 }

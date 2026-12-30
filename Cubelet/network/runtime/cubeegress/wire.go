@@ -33,13 +33,16 @@ package cubeegress
 import (
 	"encoding/json"
 	"fmt"
+
+	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 )
 
 // PolicyInput is the embedded network runtime's wire-level view of a sandbox's
 // egress rules. It mirrors runtime.CubeNetworkConfig at this adapter boundary
 // while keeping the transport package independent from the controller model.
 type PolicyInput struct {
-	Rules []RuleInput
+	Rules       []RuleInput
+	Credentials []*cubebox.AgentCredential
 }
 
 // RuleInput mirrors runtime.EgressRule. Pointer fields stay pointers
@@ -136,10 +139,14 @@ func buildPolicyBody(sandboxID string, in *PolicyInput) map[string]any {
 	if len(rules) == 0 {
 		return nil
 	}
-	return map[string]any{
+	policy := map[string]any{
 		"policy_id": sandboxID,
 		"rules":     rules,
 	}
+	if len(in.Credentials) != 0 {
+		policy["credentials"] = cubebox.CloneCredentials(in.Credentials)
+	}
+	return policy
 }
 
 // renderRule renders one rule in CubeEgress's snake_case wire shape.

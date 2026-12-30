@@ -30,9 +30,10 @@ func mapRunRequestCubeNetworkConfig(in *cubebox.CubeNetworkConfig) *networkrunti
 		return nil
 	}
 	out := &networkruntime.CubeNetworkConfig{
-		AllowOut: append([]string(nil), in.GetAllowOut()...),
-		DenyOut:  append([]string(nil), in.GetDenyOut()...),
-		Rules:    mapRunRequestEgressRules(in.GetRules()),
+		AllowOut:    append([]string(nil), in.GetAllowOut()...),
+		DenyOut:     append([]string(nil), in.GetDenyOut()...),
+		Rules:       mapRunRequestEgressRules(in.GetRules()),
+		Credentials: cubebox.CloneCredentials(in.GetCredentials()),
 	}
 	if in.AllowInternetAccess != nil {
 		allowInternetAccess := in.GetAllowInternetAccess()
@@ -330,9 +331,10 @@ func cloneNetworkRuntimeCubeNetworkConfig(cfg *networkruntime.CubeNetworkConfig)
 		return nil
 	}
 	out := &networkruntime.CubeNetworkConfig{
-		AllowOut: append([]string(nil), cfg.AllowOut...),
-		DenyOut:  append([]string(nil), cfg.DenyOut...),
-		Rules:    cfg.Rules,
+		AllowOut:    append([]string(nil), cfg.AllowOut...),
+		DenyOut:     append([]string(nil), cfg.DenyOut...),
+		Rules:       cfg.Rules,
+		Credentials: cubebox.CloneCredentials(cfg.Credentials),
 	}
 	if cfg.AllowInternetAccess != nil {
 		v := *cfg.AllowInternetAccess
