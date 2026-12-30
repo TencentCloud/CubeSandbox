@@ -132,6 +132,7 @@ test-race:
 		CI=true CGO_ENABLED=1 go test -short -v -race -count=1 \
 			-gcflags=all=-l -timeout=20m $$pkg || exit 1 ;\
 	done )
+	$(Q)CGO_ENABLED=1 python3 scripts/management_tls/run.py
 
 DOCKER_TEST_PATTERN=^(TestAliasStoreMySQL|TestAliasStorePostgreSQL|TestUpsertReplicaPostgreSQLUpdatePath|TestTrySessionLockPostgreSQL|TestArtifactGCSessionLockMySQL|TestInitReturnsDaoDefaultOnPostgreSQL|TestCleanupArtifactFullyAbsentNodeMySQL|TestReconcileDeferredArtifactPlacementsMySQL|TestUpsertArtifactNodePlacementResetsDeferred|TestSnapshotReadsPostgreSQLAddColumn)$$
 
