@@ -186,7 +186,7 @@ sequenceDiagram
 
 无论 `binary` 还是 `rpc`，CubeMaster / Cubelet 都在调用 Hook **之前**按配置中的 `name`（即 `driver`）选定插件——**`driver` 不是 Hook 入参**。
 
-> **错误表示约定**：`binary` 插件通过非零退出码和/或 stdout JSON 中非空 `"error"` 表示失败；管理面 Hook（`Create`/`Destroy`）可附加 `error_kind` 分类，让平台区分可确认的无副作用失败与结果未知的失败（详见[失败原子性与错误分类](#失败原子性与错误分类)）；`rpc` 插件通过 gRPC error status 返回错误（protobuf 响应消息不含 `error` 字段，目前也没有错误分类）。`Attach` 不使用错误码：Cubelet 将所有挂载失败一律视为未挂载。
+> **错误表示约定**：`binary` 插件通过非零退出码和/或 stdout JSON 中非空 `"error"` 表示失败；管理面 Hook（`Create`/`Destroy`）可附加 `error_kind` 分类，让平台区分可确认的无副作用失败与结果未知的失败（详见[失败原子性与错误分类](#失败原子性与错误分类)）；`rpc` 插件通过 gRPC error status 返回错误（protobuf 响应消息不含 `error` 字段，目前也没有错误分类）。
 
 ### 1.5 Hook 协议规范
 
@@ -233,7 +233,7 @@ Create 的 `error_kind` 封闭集合仅包含 `invalid_argument`，其它值均�
 - 若响应携带了 `error_kind`（包括空字符串或 `null`）但 `error` 为空，视为协议失败。
 - 进程启动失败、被取消、超时或被信号中断时始终按执行故障处理，不解析 stdout 中的 `error_kind`。
 - `error` 消息必须可安全公开展示，**不得包含凭据、凭据文件路径或原始 `private_data`**；驱动不会向类型化调用方错误追加 stderr。stderr 专用于运维诊断日志。
-- Destroy 有独立的错误分类，见[失败原子性与错误分类](#失败原子性与错误分类)；Attach 失败一律视为未挂载（不读取任何错误码）；RPC 插件暂不支持 `error_kind`，按通用错误处理。
+- Destroy 有独立的错误分类，见[失败原子性与错误分类](#失败原子性与错误分类)；Attach 失败一律视为未挂载，插件必须在返回错误前撤销本次调用创建的全部宿主机侧状态；RPC 插件暂不支持 `error_kind`，按通用错误处理。
 
 #### Destroy
 
@@ -329,7 +329,7 @@ bucket、前缀、凭据、endpoint 和有效期由插件根据 `private_data` �
 
 #### 失败原子性与错误分类
 
-Volume 插件的 Hook 必须具备原子性：**失败时不得留下平台无法感知的副作用**。`Create` 返回错误前必须撤销本次调用已经产生的部分副作用；`Attach` 返回错误前必须撤销本次调用创建的全部宿主机侧状态（例如卸载失败的 FUSE 挂载、删除挂载点目录、清理按卷生成的凭据文件、释放锁）。`Destroy` 与 `Detach` 失败时可能合理地遗留部分状态（参见 `destroy_retryable` 与下文 Detach 说明），但必须保持自洽、可重试完成的状态。对于 `Attach`，Cubelet 通过**把所有挂载失败一律视为未挂载**来落实该约定：它不读取插件返回的任何错误码，部分宿主机状态的清理完全由插件自行保证。
+**插件必须自行保证其 Hook 的原子性**：失败时不得留下平台无法感知的副作用。`Create` 返回错误前必须撤销本次调用已经产生的部分副作用；`Attach` 返回错误前必须撤销本次调用创建的全部宿主机侧状态（例如卸载失败的 FUSE 挂载、删除挂载点目录、清理按卷生成的凭据文件、释放锁）。`Destroy` 与 `Detach` 失败时可能合理地遗留部分状态（参见 `destroy_retryable` 与下文 Detach 说明），但必须保持自洽、可重试完成的状态。Cubelet 会将**所有 Attach 失败一律视为未挂载**并释放本地 holder；插件必须在返回错误前自行撤销全部宿主机侧状态。
 
 **创建预占如何结算。** CubeMaster 在派发沙箱创建前，会先在 `t_cube_volume.in_flight_creates` 中预占本次引用的每个 Volume，避免并发的 `DELETE /volumes/:id` 删掉创建过程可能已经挂载的后端数据。只有创建响应能够证明结果时才会结算预占：
 
@@ -346,7 +346,7 @@ Volume 插件的 Hook 必须具备原子性：**失败时不得留下平台无�
 | `destroy` | `destroy_not_started` | Destroy 未开始，未触碰任何后端数据 | 若该卷此前不在删除中，CubeMaster 释放删除占用，可重新发起 `DELETE` |
 | `destroy` | `destroy_retryable` | Destroy 已开始并已停止，可能已删除部分数据；使用相同 `private_data` 再次调用 Destroy 是安全的 | CubeMaster 保持 `deleting=true`、`delete_retryable=true`，后续 `DELETE /volumes/:id` 会重试 Destroy |
 
-`Attach` 没有 `error_kind`：插件输出中的任何错误码（包括历史遗留的 `attach_rolled_back`）都会被忽略，Cubelet 也不要求插件输出。其它 Hook 上未列出或未知的 `error_kind` 按无类型错误处理。
+管理面 Hook 上未列出或未知的 `error_kind` 按无类型错误处理。
 
 **协议规则（binary 插件）：**
 
@@ -358,7 +358,7 @@ Volume 插件的 Hook 必须具备原子性：**失败时不得留下平台无�
 
 **`Attach` 失败处理检查表：**
 
-- 本次调用创建了任何宿主机或后端状态（挂载、挂载点目录、按卷凭据/状态文件、锁）时，返回错误前必须全部撤销。Cubelet 不检查错误内容，会直接释放本地 holder 并把该卷视为未挂载。
+- 本次调用创建了任何宿主机或后端状态（挂载、挂载点目录、按卷凭据/状态文件、锁）时，返回错误前必须全部撤销。Cubelet 会直接释放本地 holder 并把该卷视为未挂载。
 - 新 Attach 失败时不得破坏已有 holder 正在使用的健康共享挂载（`refCount > 0` 路径）；只清理本次调用创建的状态或已确认失效的残留挂载。
 - Attach 成功表示返回的 `hostPath` 已在 `volumeBaseDir` 内就绪；如果后续是 Cubelet 校验 `hostPath` 失败、bind mount 失败或沙箱在其他阶段失败，Cubelet 会自行调用 `Detach` 并上报回滚，插件无需感知这些失败。
 - `Detach` 失败时 Cubelet 会回滚本地计数且不会向 CubeMaster 上报 `1 → 0` 事件；插件必须保留足够的残留状态，保证重试能够成功。
@@ -743,7 +743,7 @@ Volume.destroy(vol.volume_id)
 | 5 | **严格分离 stdout / stderr** | binary 插件的 stdout 只能输出唯一合法 JSON；所有调试日志、子命令输出务必重定向到 stderr |
 | 6 | **凭据与脱敏** | 密钥由插件自行通过配置文件/环境变量管理；严禁在 `private_data`、日志或公开 `error` 消息中暴露凭据 |
 | 7 | **驱动名一致与升级安全路径** | CubeMaster 与所有 Cubelet 注册的 `name` 必须一致；第三方插件安装在 `/usr/local/services/cubetoolbox` 之外，防止升级时被重置 |
-| 8 | **失败原子性（插件自行保证回滚）** | 每个失败的 Hook 都必须先撤销已产生的部分副作用再返回。Cubelet 不读取 Attach 错误码，一律将 Attach 失败视为未挂载，因此插件遗留挂载或按卷状态会破坏节点与 CubeMaster 的计数；binary 管理面 Hook 在确认无副作用时仍应输出 `invalid_argument` / `destroy_not_started` / `destroy_retryable` |
+| 8 | **失败原子性（插件必须自行保证原子性）** | 每个失败的 Hook 都必须先撤销已产生的部分副作用再返回。Cubelet 一律将 Attach 失败视为未挂载，因此插件遗留挂载或按卷状态会破坏节点与 CubeMaster 的计数；binary 管理面 Hook 在确认无副作用时仍应输出 `invalid_argument` / `destroy_not_started` / `destroy_retryable` |
 
 ---
 
@@ -766,7 +766,7 @@ nsenter -t "$CPID" -m -- mount | grep -E 'volume|fuse'
 |------|----------|----------|
 | `decode stdout: invalid character ...` | binary 插件向 stdout 打印了日志或子命令输出 | 将插件日志与子命令 stdout 重定向到 stderr（如 `>&2`） |
 | `host_path "..." must be a subdirectory of required base dir` | 插件返回的 `host_path` 不在 `--volume-base-dir` 内 | 拼接 `<volumeBaseDir>/<driver>-<volumeID>` 并用 `filepath.Rel` 校验 |
-| 沙箱在挂载卷阶段失败，但节点上仍有挂载、挂载点目录或按卷凭据文件 | Cubelet 将所有 Attach 失败视为未挂载并释放创建预占，不检查错误码也不会替插件清理 | 插件必须在返回 Attach 错误前撤销全部宿主机侧改动；重试或删除卷前先人工清理残留挂载 |
+| 沙箱在挂载卷阶段失败，但节点上仍有挂载、挂载点目录或按卷凭据文件 | Cubelet 将所有 Attach 失败视为未挂载并释放创建预占，也不会替插件清理 | 插件必须在返回 Attach 错误前撤销全部宿主机侧改动；重试或删除卷前先人工清理残留挂载 |
 | Destroy 失败后 `DELETE /volumes/:id` 返回 409 | binary Destroy 返回了无类型错误（结果未知），该行保持删除占用（`deleting=true`、`delete_retryable=false`） | 未触碰数据时返回 `destroy_not_started`；确认使用相同 `private_data` 可重试时返回 `destroy_retryable` |
 | `invalid error_kind response` | 成功响应里带了 `error_kind`，或 `error_kind` 非空但 `error` 为空 | 成功 JSON 中省略 `error_kind` 字段（Go 使用 `omitempty`） |
 | 宿主机挂载成功但沙箱内为空目录 | RPC 插件或手动调试把卷挂在了宿主机根 mntns 而非 Cubelet mntns | binary 插件交给 Cubelet fork；RPC 插件确保挂载进入 Cubelet mntns |
@@ -801,7 +801,7 @@ Volume 需要 **CubeMaster 与 Cubelet 双侧**均升级到支持 Volume 插件�
 |------|------|
 | 删除保护 | `t_cube_volume.refcount ≠ 0` 或存在未结算的创建预占（`in_flight_creates ≠ 0`）时拒绝 `DELETE /volumes`（409），不会自动 Detach 运行中的沙箱 |
 | 跨节点 RefCount 一致性 | 节点 `0→1` / `1→0` 事件随沙箱创建、运行中热插与销毁**响应**回传；若节点崩溃或响应丢失，计数可能出现漂移 |
-| Attach 回滚由插件负责 | Cubelet 不检查 `Attach` 错误码，一律视为未挂载并释放 CubeMaster 的创建预占；插件失败回滚时的清理或计数错误不会被 Cubelet 发现。`Destroy` 返回无类型错误（或超时、进程被杀）时 CubeMaster 会保留删除占用并阻塞移除；目前没有自动过期/对账机制，需要在清理节点状态后人工解除 |
+| Attach 回滚由插件负责 | Cubelet 一律将 `Attach` 失败视为未挂载并释放 CubeMaster 的创建预占；插件必须自行保证原子性，在返回错误前撤销全部宿主机侧状态。插件失败回滚时的清理或计数错误不会被 Cubelet 发现。`Destroy` 返回无类型错误（或超时、进程被杀）时 CubeMaster 会保留删除占用并阻塞移除；目前没有自动过期/对账机制，需要在清理节点状态后人工解除 |
 | FUSE POSIX 语义 | 硬链接、原子 rename、文件锁等语义取决于具体后端与 FUSE 客户端实现 |
 
 ---

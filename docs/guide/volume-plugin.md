@@ -186,7 +186,7 @@ sequenceDiagram
 
 In both modes, CubeMaster and Cubelet select the plugin by configured `name` (`driver`) **before** invoking a hook — **`driver` is not a hook argument**.
 
-> **Error reporting**: `binary` plugins signal failure via non-zero exit code and/or a non-empty `"error"` field in stdout JSON; controller hooks (`Create`/`Destroy`) may add an `error_kind` classification so the platform can distinguish provable no-ops from unknown outcomes (see [Failure Atomicity and Error Classification](#failure-atomicity-and-error-classification)); `rpc` plugins return a gRPC error status (protobuf responses have no `error` field and no error kinds yet). `Attach` has no error codes: Cubelet treats every attach failure as not mounted.
+> **Error reporting**: `binary` plugins signal failure via non-zero exit code and/or a non-empty `"error"` field in stdout JSON; controller hooks (`Create`/`Destroy`) may add an `error_kind` classification so the platform can distinguish provable no-ops from unknown outcomes (see [Failure Atomicity and Error Classification](#failure-atomicity-and-error-classification)); `rpc` plugins return a gRPC error status (protobuf responses have no `error` field and no error kinds yet).
 
 ### 1.5 Hook Protocol Specification
 
@@ -233,7 +233,7 @@ Protocol rules:
 - A response containing `error_kind` (even `""` or `null`) without a non-empty `error` is a protocol failure.
 - Process startup failures and processes interrupted by cancellation, timeouts, or signals remain execution failures regardless of stdout.
 - Public `error` messages must **never** include credentials, credential-file paths, or raw `private_data`. The driver does not append stderr to typed caller errors; stderr remains a diagnostic channel.
-- `Destroy` defines its own error kinds; see [Failure Atomicity and Error Classification](#failure-atomicity-and-error-classification). `Attach` failures are always treated as not mounted (no error code is consulted), and RPC plugins have no error kinds and use generic error handling.
+- `Destroy` defines its own error kinds; see [Failure Atomicity and Error Classification](#failure-atomicity-and-error-classification). `Attach` failures are always treated as not mounted; the plugin must undo any partial host-side state before returning an error. RPC plugins have no error kinds and use generic error handling.
 
 #### Destroy
 
@@ -329,7 +329,7 @@ The plugin chooses the bucket, prefix, credentials, endpoint and lifetime from `
 
 #### Failure Atomicity and Error Classification
 
-A volume plugin owns the atomicity of its hooks: **a failed hook must not leave side effects that the platform does not know about**. Before returning an error from `Create`, a plugin must undo whatever partial work it already did; before returning an error from `Attach`, it must undo all host-side state created by that call (for example unmount a failed FUSE mount, remove a mountpoint directory, delete per-volume credential files, release locks). `Destroy` and `Detach` failures may legitimately leave partial state (see `destroy_retryable` and the detach note below), but must leave a self-consistent state that a retry can finish. For `Attach`, Cubelet enforces this contract by treating **every attach failure as "not mounted"** — it does not read any error code from the plugin, and the plugin alone is responsible for rolling back partial host state.
+**Plugins must guarantee the atomicity of their own hooks**: a failed hook must not leave side effects that the platform does not know about. Before returning an error from `Create`, a plugin must undo whatever partial work it already did; before returning an error from `Attach`, it must undo all host-side state created by that call (for example unmount a failed FUSE mount, remove a mountpoint directory, delete per-volume credential files, release locks). `Destroy` and `Detach` failures may legitimately leave partial state (see `destroy_retryable` and the detach note below), but must leave a self-consistent state that a retry can finish. Cubelet treats **every attach failure as "not mounted"** and releases its local holder; the plugin is solely responsible for rolling back partial host state before returning the error.
 
 **How create reservations are settled.** Before dispatching sandbox creation, CubeMaster reserves every referenced volume in `t_cube_volume.in_flight_creates` so a concurrent `DELETE /volumes/:id` cannot destroy backend data that the create may already be mounting. The reservation is settled only when the create response proves the outcome:
 
@@ -346,7 +346,7 @@ This applies to every attach failure regardless of the plugin's exit path (exit 
 | `destroy` | `destroy_not_started` | Destroy never touched backend data (it did not start) | CubeMaster clears the delete claim if the volume was not already being deleted; the same `DELETE` can be retried |
 | `destroy` | `destroy_retryable` | Destroy started, has stopped, and may have removed part of the data; calling Destroy again with the same `private_data` is safe | CubeMaster keeps `deleting=true` with `delete_retryable=true`; a later `DELETE /volumes/:id` retries Destroy |
 
-`Attach` has no `error_kind` values. Any error code in an attach reply (including legacy `attach_rolled_back`) is ignored, and Cubelet does not require plugins to emit one. Unlisted or unknown `error_kind` values on other hooks are treated as untyped errors.
+Unlisted or unknown `error_kind` values on controller hooks are treated as untyped errors.
 
 **Protocol rules (binary plugins):**
 
@@ -358,7 +358,7 @@ This applies to every attach failure regardless of the plugin's exit path (exit 
 
 **Checklist for `Attach` failure handling:**
 
-- If the plugin created any host or backend state for this call (mount, mountpoint directory, per-volume credential or state file, lock), undo all of it before returning an error. Cubelet will release its local holder and treat the volume as unmounted without inspecting the error.
+- If the plugin created any host or backend state for this call (mount, mountpoint directory, per-volume credential or state file, lock), undo all of it before returning an error. Cubelet will release its local holder and treat the volume as unmounted.
 - Never disturb a healthy shared mount that existing holders are using when a new attach fails (`refCount > 0` path). Only clean up mounts or stale state that this attempt created or proved stale.
 - Success means the returned `hostPath` is ready inside `volumeBaseDir`; if Cubelet later rejects `hostPath`, fails the bind mount, or the sandbox fails further down, Cubelet calls `Detach` itself and reports the rollback — the plugin does not need to detect those failures.
 - A failed `Detach` rolls back Cubelet's local count and does not report a `1 → 0` node event to CubeMaster; the plugin must leave enough state in place for a retry to succeed.
@@ -744,7 +744,7 @@ See [`examples/volume/cos/rpc/README.md`](https://github.com/TencentCloud/CubeSa
 | 5 | **Separate stdout & stderr** | Binary plugins must write only one valid JSON object to stdout; send all logs and child-command output to stderr |
 | 6 | **Secrets & redaction** | Manage credentials via plugin-owned config/env; never place secrets in `private_data`, logs, or public `error` messages |
 | 7 | **Aligned driver name & upgrade-safe path** | Register the exact same `name` on CubeMaster and every Cubelet; install third-party plugins outside `/usr/local/services/cubetoolbox` |
-| 8 | **Atomic failure (plugin-owned rollback)** | Every failed hook must undo its partial side effects before returning. Cubelet treats every `Attach` failure as not mounted without inspecting error codes, so a plugin that leaves a mount or per-volume state behind breaks node and Master accounting; binary controller hooks should still emit `invalid_argument` / `destroy_not_started` / `destroy_retryable` when the failure is provably side-effect-free |
+| 8 | **Atomic failure (plugins guarantee their own atomicity)** | Every failed hook must undo its partial side effects before returning. Cubelet treats every `Attach` failure as not mounted, so a plugin that leaves a mount or per-volume state behind breaks node and Master accounting; binary controller hooks should still emit `invalid_argument` / `destroy_not_started` / `destroy_retryable` when the failure is provably side-effect-free |
 
 ---
 
@@ -770,7 +770,7 @@ Likewise, manually mounting a path in the host root mntns will not make it visib
 | `invalid error_kind response` | Success JSON included `error_kind`, or `error_kind` was set with an empty `error` | Omit `error_kind` on success (use `omitempty` in Go) |
 | Host mount succeeds but sandbox sees an empty directory | RPC plugin or manual test mounted in host root mntns instead of Cubelet mntns | Let Cubelet fork binary plugins; ensure RPC plugins mount inside Cubelet mntns |
 | Sibling sandbox I/O fails on detach | `Detach` unmounted the shared mount when `refCount > 0` | Unmount only when `refCount == 0` |
-| Sandbox creation fails at volume attach but the node still shows a mount, mountpoint directory, or per-volume credential file | Cubelet treats every attach failure as not mounted and releases the create reservation; it does not inspect error codes or clean up after the plugin | Roll back all partial host state inside the plugin before returning an attach error, and remove any leftover mount manually before retrying or deleting the volume |
+| Sandbox creation fails at volume attach but the node still shows a mount, mountpoint directory, or per-volume credential file | Cubelet treats every attach failure as not mounted and releases the create reservation; it does not clean up after the plugin | Roll back all partial host state inside the plugin before returning an attach error, and remove any leftover mount manually before retrying or deleting the volume |
 | `DELETE /volumes/:id` returns 409 after a failed Destroy | Binary Destroy returned an untyped error (outcome unknown): the row stays claimed (`deleting=true`, `delete_retryable=false`) | Return `destroy_not_started` when nothing was touched, or `destroy_retryable` when retrying with the same `private_data` is safe |
 
 ### Rolling Upgrade Compatibility
@@ -802,7 +802,7 @@ Important compatibility details:
 |------|-------------|
 | Delete guard | `DELETE /volumes` is rejected (409) whenever `t_cube_volume.refcount ≠ 0` or an unresolved create reservation exists (`in_flight_creates ≠ 0`); running sandboxes are never auto-detached |
 | Cross-node RefCount drift | Node `0→1` / `1→0` events ride on sandbox create, runtime-attach, and destroy **responses**; node crashes or lost responses can cause temporary drift |
-| Plugin-owned attach rollback | Cubelet does not inspect `Attach` error codes and treats every attach failure as not mounted, releasing CubeMaster's create reservation. Cleanup or accounting mistakes in a failing plugin's rollback are not detected by Cubelet. For `Destroy`, an untyped failure (or timeout/killed process) keeps the delete claim and blocks removal; there is no automatic expiry/reconciliation yet — clear it manually after cleaning up the node |
+| Plugin-owned attach rollback | Cubelet treats every `Attach` failure as not mounted and releases CubeMaster's create reservation; plugins must guarantee their own atomicity and undo any partial host-side state before returning an error. Cleanup or accounting mistakes in a failing plugin's rollback are not detected by Cubelet. For `Destroy`, an untyped failure (or timeout/killed process) keeps the delete claim and blocks removal; there is no automatic expiry/reconciliation yet — clear it manually after cleaning up the node |
 | FUSE POSIX semantics | Hard links, atomic rename, and locking semantics depend on the underlying backend and FUSE driver |
 
 ---
