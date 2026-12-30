@@ -150,6 +150,7 @@ type CreateContext struct {
 
 	// Local-only evidence consumed from a pause package before persisting req.
 	PauseEnvdInitHash string
+	PauseRestartCount int32
 
 	// ReserveResources refines the early admission with the resolved host
 	// demand before cgroup allocation. A non-nil callback also keeps failed

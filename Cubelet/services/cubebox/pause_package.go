@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,6 +27,8 @@ import (
 // pauseSandboxSpecFileName is packed next to catalog / CoW snapshot files so
 // cross-node Resume can recreate without Master holding the full sandboxspec.
 const pauseSandboxSpecFileName = "sandbox_spec.json"
+
+const pauseRestartCountKey = "cubelet.internal.pause_restart_count"
 
 // buildPauseSandboxSpec captures Cubelet-level recreate payload from a live CubeBox.
 // Includes the same recreate-needed network fields Master keeps in sandboxspec
@@ -62,7 +65,11 @@ func buildPauseSandboxSpec(sb *cubeboxstore.CubeBox, requestID string) *cubebox.
 	// OriginalRequest, so copy both fields from there; without them Resume
 	// replaces the thin Create request with a policy-less spec and silently
 	// disarms the restart manager.
-	orig, _ := sb.CopyOriginalRequest()
+	sb.RLock()
+	count := sb.RestartCount
+	orig, _ := sb.ParseOriginalRequest()
+	sb.RUnlock()
+	runReq.Annotations[pauseRestartCountKey] = strconv.FormatInt(int64(count), 10)
 	if orig != nil {
 		if policy := orig.GetRestartPolicy(); policy != "" {
 			runReq.RestartPolicy = policy
@@ -78,6 +85,19 @@ func buildPauseSandboxSpec(sb *cubeboxstore.CubeBox, requestID string) *cubebox.
 		runReq.Containers = append(runReq.Containers, containerConfigForPause(c))
 	}
 	return runReq
+}
+
+func takePauseRestartCount(req *cubebox.RunCubeSandboxRequest) (int32, error) {
+	raw, ok := req.GetAnnotations()[pauseRestartCountKey]
+	if !ok {
+		return 0, nil // Older pause packages have no count.
+	}
+	delete(req.Annotations, pauseRestartCountKey)
+	count, err := strconv.ParseUint(raw, 10, 31) // Non-negative int32.
+	if err != nil {
+		return 0, fmt.Errorf("invalid pause restart count: %w", err)
+	}
+	return int32(count), nil
 }
 
 func cloneCubeNetworkConfig(in *cubebox.CubeNetworkConfig) *cubebox.CubeNetworkConfig {
@@ -288,6 +308,7 @@ func expandPauseSnapshotPackage(req *cubebox.RunCubeSandboxRequest) error {
 	}
 	ann := req.GetAnnotations()
 	delete(ann, pauseEnvdInitHashKey)
+	delete(ann, pauseRestartCountKey)
 	if ann == nil {
 		return nil
 	}

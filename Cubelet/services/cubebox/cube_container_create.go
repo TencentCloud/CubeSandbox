@@ -259,6 +259,12 @@ func persistCreateResult(sandboxID string, retE, saveErr error) error {
 		fmt.Sprintf("persist sandbox %s after create: %v", sandboxID, saveErr))
 }
 
+func initRestartTracking(box *cubeboxstore.CubeBox, opts *workflow.CreateContext) error {
+	box.RestartCount = opts.PauseRestartCount
+	box.RestartState = restartpolicy.StateRunning
+	return box.SetOriginalRequest(opts.ReqInfo)
+}
+
 func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateContext) (retErr error) {
 	realReq := flowOpts.ReqInfo
 
@@ -295,12 +301,9 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 			markResumedAfterPause(sandBox)
 		}
 	} else if !flowOpts.IsCreateSnapshot() && restartpolicy.KeepsRequest(realReq.GetRestartPolicy()) {
-		if err := sandBox.SetOriginalRequest(realReq); err != nil {
+		if err := initRestartTracking(sandBox, flowOpts); err != nil {
 			return err
 		}
-		sandBox.RestartState = restartpolicy.StateRunning
-		// A brand-new sandbox is up from now: anchor its stability window.
-		sandBox.StableSince = time.Now().UnixNano()
 	}
 	if sandBox.Metadata.Labels == nil {
 		sandBox.Metadata.Labels = make(map[string]string)
@@ -560,7 +563,15 @@ func (l *local) finishStartedContainer(
 	if err := runTemplatePostStart(param.ctxTmp, flowOpts, param.ci, postStartBudget); err != nil {
 		return err
 	}
-	return l.doProbe(param.ctxTmp, param.cntrReq, param.ci)
+	if err := l.doProbe(param.ctxTmp, param.cntrReq, param.ci); err != nil {
+		return err
+	}
+	// Only guest uptime counts toward stability. Restoring a VM can take
+	// longer than the entire window.
+	if param.ci.IsPod && sandBox.RestartState == restartpolicy.StateRunning {
+		sandBox.StableSince = param.ci.Status.Get().StartedAt
+	}
+	return nil
 }
 
 func applyCgroupInfoToCubeBox(sandBox *cubeboxstore.CubeBox, info *cgroupp.Info) {

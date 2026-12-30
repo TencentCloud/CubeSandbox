@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -20,6 +21,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
+	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 	volumeplugin "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/volumeplugin/v1"
 	"google.golang.org/protobuf/proto"
 )
@@ -147,6 +149,7 @@ func TestExpandPausePackageRejectsInvalidPackageWithoutMutation(t *testing.T) {
 func TestExpandPausePackageLeavesOrdinaryCreateUnchanged(t *testing.T) {
 	req := &cubebox.RunCubeSandboxRequest{Annotations: map[string]string{constants.MasterAnnotationAppSnapshotVersion: "v1"}}
 	before := proto.Clone(req)
+	req.Annotations[pauseRestartCountKey] = "3"
 	require.NoError(t, expandPauseSnapshotPackage(req))
 	require.True(t, proto.Equal(before, req), "ordinary Create must keep its original format")
 }
@@ -379,6 +382,75 @@ func TestBuildPauseSandboxSpecPacksRestartPolicy(t *testing.T) {
 	assert.Equal(t, restartpolicy.OnFailure, decoded.GetRestartPolicy())
 	require.NotNil(t, decoded.GetRestartBackoff())
 	assert.Equal(t, int32(2), decoded.GetRestartBackoff().GetMaxRestarts())
+}
+
+func TestCrossNodeResumeKeepsRestartCount(t *testing.T) {
+	restoreNumaQueries(t, 0, 1)
+	const id = "sb-restart-count"
+	create := resumeReplaceRequest(id)
+	create.RestartPolicy = restartpolicy.OnFailure
+	create.RestartBackoff = &cubebox.RestartBackoffConfig{MaxRestarts: 1, StableDurationSecond: 1}
+	source := &cubeboxstore.CubeBox{Metadata: cubeboxstore.Metadata{RestartCount: 1}}
+	source.AddContainer(&cubeboxstore.Container{Metadata: cubeboxstore.Metadata{Config: create.Containers[0]}})
+	require.NoError(t, source.SetOriginalRequest(create))
+	entry := &storage.SnapshotCatalogEntry{SnapshotID: "snap-" + id, Kind: storage.CatalogKindPauseSnapshot}
+	seedCatalogForTest(t, entry)
+	require.NoError(t, writePauseSandboxSpec(entry.MetaDir, buildPauseSandboxSpec(source, "pause")))
+
+	target := &cubeboxstore.CubeBox{}
+	flow := &fakeCreateFlow{onCreate: func(opts *workflow.CreateContext) error {
+		return initRestartTracking(target, opts)
+	}}
+	s, _ := resumeCreateService(t, nil, nil, flow, 1, 16000, "8Gi")
+	s.expandPauseSnapshotPackageFn = nil
+	req := &cubebox.RunCubeSandboxRequest{Annotations: map[string]string{
+		constants.MasterAnnotationDesiredSandboxID: id,
+		constants.MasterAnnotationPauseSnapshotID:  entry.SnapshotID,
+		constants.MasterAnnotationStorageBackend:   cow.BackendXFS,
+	}}
+	rsp, err := s.Create(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t, errorcode.ErrorCode_Success, rsp.Ret.RetCode, "%s", rsp.Ret.RetMsg)
+
+	original, err := target.CopyOriginalRequest()
+	require.NoError(t, err)
+	require.NotNil(t, original)
+	require.NotContains(t, original.Annotations, pauseRestartCountKey)
+	// A restore longer than the stability window must not earn another retry.
+	backoff := restartpolicy.FromProto(original.RestartBackoff)
+	mgr := newRestartMgr(&memBoxes{cb: target})
+	started := time.Now().Add(2 * time.Second)
+	pod := &cubeboxstore.Container{
+		Metadata: cubeboxstore.Metadata{ID: id, Config: original.Containers[0]},
+		IsPod:    true,
+		Status:   cubeboxstore.StoreStatus(cubeboxstore.Status{StartedAt: started.UnixNano()}),
+	}
+	target.AddContainer(pod)
+	mgr.stabilizeOne(id, backoff, started)
+	require.Equal(t, int32(1), target.RestartCount)
+
+	param := createContainerParam{ci: pod, ctxTmp: t.Context(), cntrReq: pod.Config}
+	opts := &workflow.CreateContext{ReqInfo: original}
+	require.NoError(t, s.cubeboxMgr.finishStartedContainer(t.Context(), param, opts, target, false, nil))
+	require.Equal(t, started.UnixNano(), target.StableSince)
+	now := started.Add(time.Second - time.Nanosecond)
+	mgr.stabilizeOne(id, backoff, now)
+	require.True(t, restartpolicy.Backoff{MaxRestarts: 2}.Allow(target.RestartCount))
+	_, count, allowed, err := mgr.setBackoff(id, backoff, now)
+	require.NoError(t, err)
+	require.Equal(t, int32(1), count)
+	require.False(t, allowed)
+	require.Equal(t, restartpolicy.StateGaveUp, target.RestartState)
+}
+
+func TestTakePauseRestartCount(t *testing.T) {
+	count, err := takePauseRestartCount(&cubebox.RunCubeSandboxRequest{})
+	require.NoError(t, err)
+	require.Zero(t, count)
+	for _, raw := range []string{"", "-1", "bad", "2147483648"} {
+		_, err := takePauseRestartCount(&cubebox.RunCubeSandboxRequest{Annotations: map[string]string{pauseRestartCountKey: raw}})
+		require.Error(t, err, raw)
+	}
 }
 
 func TestBuildPauseSandboxSpecWithoutRestartPolicy(t *testing.T) {
