@@ -281,7 +281,7 @@ cubemastercli tpl info tpl-748094d2f2374b0a8a37e6ec
 cubemastercli tpl info tpl-748094d2f2374b0a8a37e6ec --json
 ```
 
-如果想查看模板里保存的创建请求体，可再加 `--include-request`：
+如果想查看模板的创建配置，可再加 `--include-request`。返回的 `create_request` 会去掉下载凭据、镜像 token 和 inject secret，详见[模板检查与请求预览](../template-inspection-and-preview.md)。
 
 ```bash
 cubemastercli tpl info tpl-748094d2f2374b0a8a37e6ec --json --include-request

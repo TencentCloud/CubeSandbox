@@ -151,10 +151,6 @@ func previewSandbox(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 	}
 }
 
-func redactPreviewMergedRequest(req *types.CreateCubeSandboxReq) *types.CreateCubeSandboxReq {
-	return sanitizeTemplateCreateRequest(req)
-}
-
 func redactPreviewPluginVolumeSources(req *api.RunCubeSandboxRequest) *api.RunCubeSandboxRequest {
 	if req == nil {
 		return nil

@@ -67,7 +67,7 @@ Network and block I/O QoS are stored internally in the `cube.master.net` and `cu
 
 - Sandbox and template requests that set either annotation are rejected. Use the template `qos` field instead.
 - Template `create_request`, preview, and snapshot responses omit these annotations; read `configuredQos` instead.
-- A template commit with a `create_request` override still loads the source sandbox's persisted create request so template-managed QoS can be carried over. If that record cannot be read, the commit fails instead of producing a template without ceilings.
+- A template commit with a `create_request` override still loads the source sandbox's persisted create request so template-managed QoS can be carried over. If that record cannot be read, the commit fails instead of producing a template without ceilings. Credential restore and blank inject-secret rejection are described in [Commit a Running Sandbox as a Template](./tutorials/template-from-sandbox.md).
 
 ## Configure a template
 

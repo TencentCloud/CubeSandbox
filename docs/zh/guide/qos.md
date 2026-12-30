@@ -67,7 +67,7 @@ QoS 是运行时配置，不会修改模板的 rootfs。文件系统输入相同
 
 - 沙箱或模板请求中直接设置这两个注解会被拒绝，请改用模板的 `qos` 字段。
 - 模板的 `create_request`、preview 和 snapshot 响应不再包含这两个注解，请读取 `configuredQos`。
-- 带 `create_request` override 的模板 commit 仍会读取源沙箱的持久化创建请求，以便继承模板托管的 QoS；如果该记录不可读，commit 会失败，而不是生成一个没有限速的模板。
+- 带 `create_request` override 的模板 commit 仍会读取源沙箱的持久化创建请求，以便继承模板托管的 QoS；如果该记录不可读，commit 会失败，而不是生成一个没有限速的模板。凭据恢复和空 inject secret 的拒绝规则见[将运行中的沙箱提交为模板](./tutorials/template-from-sandbox.md)。
 
 ## 配置模板
 

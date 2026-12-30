@@ -213,7 +213,7 @@ func TestRedactPreviewRequestsDropMalformedAndNullAnnotations(t *testing.T) {
 		{name: "null", value: "null"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			merged := redactPreviewMergedRequest(&types.CreateCubeSandboxReq{
+			merged := sanitizeTemplateCreateRequest(&types.CreateCubeSandboxReq{
 				Annotations: map[string]string{
 					cubeboxv1.AnnotationPluginVolumeSources:  tc.value,
 					cubeboxv1.AnnotationRuntimeVolumeHotplug: tc.value,

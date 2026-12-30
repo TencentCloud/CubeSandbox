@@ -523,7 +523,7 @@ var TemplateInfoCommand = cli.Command{
 		},
 		cli.BoolFlag{
 			Name:  "include-request",
-			Usage: "include the stored create request in the response",
+			Usage: "include the template create configuration with credentials removed",
 		},
 		cli.BoolFlag{
 			Name:  "json",

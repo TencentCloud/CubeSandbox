@@ -862,78 +862,17 @@ fn build_template_qos(body: &CreateTemplateRequest) -> AppResult<Option<CubeQosC
 /// Internal annotations owned by the template QoS contract. They are stripped
 /// from public template responses; keep this list in sync with the Go side.
 const TEMPLATE_MANAGED_QOS_ANNOTATIONS: [&str; 2] = ["cube.master.net", "cube.master.blk.qos"];
-const TEMPLATE_SECRET_ANNOTATIONS: [&str; 4] = [
-    "cube.master.rootfs.artifact.token",
-    "cube.master.rootfs.artifact.url",
-    "cube.master.rootfs.artifact.direct_url",
-    "cube.master.image.token",
-];
-
-fn strip_template_response_annotations(
-    annotations: &mut serde_json::Map<String, serde_json::Value>,
-) {
-    for key in TEMPLATE_MANAGED_QOS_ANNOTATIONS {
-        annotations.remove(key);
-    }
-    for key in TEMPLATE_SECRET_ANNOTATIONS {
-        annotations.remove(key);
-    }
-}
 
 fn sanitize_template_create_request(
     mut create_request: Option<serde_json::Value>,
 ) -> Option<serde_json::Value> {
-    let Some(value) = create_request.as_mut() else {
-        return create_request;
-    };
-    if let Some(annotations) = value
-        .get_mut("annotations")
+    if let Some(annotations) = create_request
+        .as_mut()
+        .and_then(|value| value.get_mut("annotations"))
         .and_then(serde_json::Value::as_object_mut)
     {
-        strip_template_response_annotations(annotations);
-    }
-    if let Some(containers) = value
-        .get_mut("containers")
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        for container in containers {
-            if let Some(annotations) = container
-                .get_mut("annotations")
-                .and_then(serde_json::Value::as_object_mut)
-            {
-                strip_template_response_annotations(annotations);
-            }
-            if let Some(image) = container.get_mut("image") {
-                if let Some(obj) = image.as_object_mut() {
-                    obj.remove("token");
-                    if let Some(annotations) = obj
-                        .get_mut("annotations")
-                        .and_then(serde_json::Value::as_object_mut)
-                    {
-                        strip_template_response_annotations(annotations);
-                    }
-                }
-            }
-        }
-    }
-    if let Some(rules) = value
-        .pointer_mut("/cube_network_config/rules")
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        for rule in rules {
-            if let Some(injects) = rule
-                .pointer_mut("/action/inject")
-                .and_then(serde_json::Value::as_array_mut)
-            {
-                for inject in injects {
-                    if let Some(obj) = inject.as_object_mut() {
-                        obj.insert(
-                            "secret".to_string(),
-                            serde_json::Value::String(String::new()),
-                        );
-                    }
-                }
-            }
+        for key in TEMPLATE_MANAGED_QOS_ANNOTATIONS {
+            annotations.remove(key);
         }
     }
     create_request
@@ -1023,62 +962,6 @@ mod tests {
                 .get("cube.master.fs.qos")
                 .and_then(|v| v.as_str()),
             Some("filesystem-qos")
-        );
-    }
-
-    #[test]
-    fn sanitize_template_create_request_strips_artifact_token_and_inject_secret() {
-        let request = serde_json::json!({
-            "annotations": {
-                "cube.master.image.token": "top-image-token"
-            },
-            "containers": [{
-                "annotations": {
-                    "cube.master.image.token": "container-image-token"
-                },
-                "image": {
-                    "token": "image-token",
-                    "annotations": {
-                        "cube.master.rootfs.artifact.id": "rfs-1",
-                        "cube.master.rootfs.artifact.token": "download-secret",
-                        "cube.master.rootfs.artifact.url": "http://master:8089/cube/template/artifact/download?artifact_id=rfs-1&token=download-secret",
-                        "cube.master.rootfs.artifact.direct_url": "https://s3/presigned"
-                    }
-                }
-            }],
-            "cube_network_config": {
-                "rules": [{
-                    "action": {
-                        "allow": true,
-                        "inject": [{ "header": "Authorization", "secret": "upstream-secret" }]
-                    }
-                }]
-            }
-        });
-        let sanitized = sanitize_template_create_request(Some(request)).expect("create request");
-        assert!(!sanitized["annotations"]
-            .as_object()
-            .expect("top annotations")
-            .contains_key("cube.master.image.token"));
-        assert!(!sanitized["containers"][0]["annotations"]
-            .as_object()
-            .expect("container annotations")
-            .contains_key("cube.master.image.token"));
-        let image = &sanitized["containers"][0]["image"];
-        assert!(image.get("token").is_none());
-        let annotations = image["annotations"].as_object().expect("annotations");
-        assert_eq!(
-            annotations
-                .get("cube.master.rootfs.artifact.id")
-                .and_then(|v| v.as_str()),
-            Some("rfs-1")
-        );
-        assert!(!annotations.contains_key("cube.master.rootfs.artifact.token"));
-        assert!(!annotations.contains_key("cube.master.rootfs.artifact.url"));
-        assert!(!annotations.contains_key("cube.master.rootfs.artifact.direct_url"));
-        assert_eq!(
-            sanitized["cube_network_config"]["rules"][0]["action"]["inject"][0]["secret"],
-            ""
         );
     }
 

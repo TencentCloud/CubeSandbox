@@ -300,6 +300,11 @@ func TestCommitTemplateErrorCode(t *testing.T) {
 			want: int(errorcode.ErrorCode_MasterParamsError),
 		},
 		{
+			name: "invalid commit override is params error",
+			err:  fmt.Errorf("%w: inject secret is empty", templatecenter.ErrInvalidCommitOverride),
+			want: int(errorcode.ErrorCode_MasterParamsError),
+		},
+		{
 			name: "store not initialized is db error",
 			err:  templatecenter.ErrTemplateStoreNotInitialized,
 			want: int(errorcode.ErrorCode_DBError),
@@ -356,4 +361,7 @@ func TestCommitTemplateErrorMessage(t *testing.T) {
 			assert.NotContains(t, commitTemplateErrorMessage(tc.err), "10.0.0.2:3306")
 		})
 	}
+
+	overrideErr := fmt.Errorf("%w: inject credential is empty", templatecenter.ErrInvalidCommitOverride)
+	assert.Equal(t, overrideErr.Error(), commitTemplateErrorMessage(overrideErr))
 }

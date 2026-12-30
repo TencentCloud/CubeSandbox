@@ -284,7 +284,7 @@ Add `--json` for machine-readable output:
 cubemastercli tpl info tpl-748094d2f2374b0a8a37e6ec --json
 ```
 
-Add `--include-request` when you want to inspect the stored template request body:
+Add `--include-request` when you want to inspect the template create configuration. The returned `create_request` omits download credentials, image tokens, and inject secrets. See [Template Inspection and Request Preview](../template-inspection-and-preview.md).
 
 ```bash
 cubemastercli tpl info tpl-748094d2f2374b0a8a37e6ec --json --include-request

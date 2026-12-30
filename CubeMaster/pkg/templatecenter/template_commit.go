@@ -227,9 +227,13 @@ func prepareTemplateCommitRequest(ctx context.Context, requestID, sandboxID, tem
 		// Hotplug capacity ceilings are baked into the captured VM snapshot
 		// metadata (cpu_max / memory_max) and must match the live sandbox.
 		inheritVMHotplugLimitAnnotations(source, base)
-		// Public create_request responses clear L7 egress inject secrets.
-		// Fail fast if a caller replays a sanitized request as an override
-		// instead of silently committing rules with blank secrets.
+		// Public create_request responses omit artifact download annotations and
+		// image tokens. Restore them from the source sandbox when the override
+		// still names the same artifact or image, then reject a request that
+		// still cannot be downloaded or that replays a blank inject secret.
+		if err := restoreCommitOverrideCredentials(source, base); err != nil {
+			return nil, err
+		}
 		if err := validateCommitOverrideInjectSecrets(source.CubeNetworkConfig); err != nil {
 			return nil, err
 		}
@@ -289,6 +293,80 @@ func inheritTemplateManagedQosAnnotations(dst, src *sandboxtypes.CreateCubeSandb
 	}
 }
 
+func restoreCommitOverrideCredentials(dst, src *sandboxtypes.CreateCubeSandboxReq) error {
+	if dst == nil || src == nil {
+		return nil
+	}
+	for i, dstCtr := range dst.Containers {
+		if dstCtr == nil || dstCtr.Image == nil {
+			continue
+		}
+		srcCtr := matchingCommitContainer(src.Containers, dstCtr, i)
+		if srcCtr == nil || srcCtr.Image == nil {
+			if artifactID := imageAnnotation(dstCtr.Image, constants.CubeAnnotationRootfsArtifactID); artifactID != "" &&
+				imageAnnotation(dstCtr.Image, constants.CubeAnnotationRootfsArtifactURL) == "" {
+				return fmt.Errorf("%w: container %d artifact %s has no download url", ErrInvalidCommitOverride, i, artifactID)
+			}
+			continue
+		}
+		if sameImageRef(dstCtr.Image, srcCtr.Image) {
+			if strings.TrimSpace(dstCtr.Image.Token) == "" {
+				dstCtr.Image.Token = srcCtr.Image.Token
+			}
+			copyMissingImageAnnotation(dstCtr.Image, srcCtr.Image, constants.CubeAnnotationsImageToken)
+		}
+		dstArtifactID := imageAnnotation(dstCtr.Image, constants.CubeAnnotationRootfsArtifactID)
+		srcArtifactID := imageAnnotation(srcCtr.Image, constants.CubeAnnotationRootfsArtifactID)
+		if dstArtifactID != "" && dstArtifactID == srcArtifactID {
+			copyMissingImageAnnotation(dstCtr.Image, srcCtr.Image, constants.CubeAnnotationRootfsArtifactURL)
+			copyMissingImageAnnotation(dstCtr.Image, srcCtr.Image, constants.CubeAnnotationRootfsArtifactToken)
+		}
+		if dstArtifactID != "" && imageAnnotation(dstCtr.Image, constants.CubeAnnotationRootfsArtifactURL) == "" {
+			return fmt.Errorf("%w: container %d artifact %s has no download url", ErrInvalidCommitOverride, i, dstArtifactID)
+		}
+	}
+	return nil
+}
+
+func matchingCommitContainer(containers []*sandboxtypes.Container, want *sandboxtypes.Container, index int) *sandboxtypes.Container {
+	if want != nil && want.Name != "" {
+		for _, candidate := range containers {
+			if candidate != nil && candidate.Name == want.Name {
+				return candidate
+			}
+		}
+	}
+	if index >= 0 && index < len(containers) {
+		return containers[index]
+	}
+	return nil
+}
+
+func sameImageRef(dst, src *sandboxtypes.ImageSpec) bool {
+	return dst != nil && src != nil && strings.TrimSpace(dst.Image) != "" && strings.TrimSpace(dst.Image) == strings.TrimSpace(src.Image)
+}
+
+func imageAnnotation(image *sandboxtypes.ImageSpec, key string) string {
+	if image == nil || image.Annotations == nil {
+		return ""
+	}
+	return strings.TrimSpace(image.Annotations[key])
+}
+
+func copyMissingImageAnnotation(dst, src *sandboxtypes.ImageSpec, key string) {
+	if dst == nil || imageAnnotation(dst, key) != "" {
+		return
+	}
+	value := imageAnnotation(src, key)
+	if value == "" {
+		return
+	}
+	if dst.Annotations == nil {
+		dst.Annotations = map[string]string{}
+	}
+	dst.Annotations[key] = value
+}
+
 func validateCommitOverrideInjectSecrets(cfg *sandboxtypes.CubeNetworkConfig) error {
 	if cfg == nil {
 		return nil
@@ -300,9 +378,9 @@ func validateCommitOverrideInjectSecrets(cfg *sandboxtypes.CubeNetworkConfig) er
 		for injectIdx, inject := range rule.Action.Inject {
 			if inject != nil && strings.TrimSpace(inject.Secret) == "" {
 				return fmt.Errorf(
-					"create_request override cube_network_config.rules[%d].action.inject[%d].secret is empty: "+
-						"public template create_request responses omit inject secrets; re-supply the secret or omit create_request to inherit from the source sandbox",
-					ruleIdx, injectIdx,
+					"%w: cube_network_config.rules[%d].action.inject[%d].secret is empty; "+
+						"public create_request responses omit inject secrets, so re-supply the secret or omit create_request",
+					ErrInvalidCommitOverride, ruleIdx, injectIdx,
 				)
 			}
 		}

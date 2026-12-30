@@ -3,7 +3,7 @@
 Use this page when you have a `template_id` and want to answer one of these questions:
 
 - Is the template ready, and which nodes already have replicas?
-- What request was stored with the template itself?
+- What create configuration was stored with the template, and which credential fields are hidden from that view?
 - If I create a sandbox from this template now, what request will actually take effect?
 
 The commands on this page are implemented by `cubemastercli tpl info` and `cubemastercli tpl render`.
@@ -13,7 +13,7 @@ The commands on this page are implemented by `cubemastercli tpl info` and `cubem
 | If you want to know... | Use... |
 |------------------------|--------|
 | Template status, replicas, version, last error | `tpl info` |
-| The stored request body that belongs to the template | `tpl info --include-request` |
+| The template create configuration, with credentials removed | `tpl info --include-request` |
 | The effective sandbox request after template merge | `tpl render` |
 | The request that CubeMaster eventually converts for Cubelet | `tpl render` |
 
@@ -38,7 +38,7 @@ Raw JSON output:
 cubemastercli tpl info <template-id> --json
 ```
 
-Include the stored request body:
+Include the template create configuration:
 
 ```bash
 cubemastercli tpl info <template-id> --json --include-request
@@ -69,10 +69,17 @@ Typical response shape:
 
 How to read `create_request`:
 
-- It is the request body stored with the template definition.
-- It is useful when you want to inspect what the template was originally built from or committed with.
-- It is not the final request for every future sandbox creation. Later user input can still be merged on top.
+- It shows the create configuration stored with the template: image, command, environment, network rules, and similar settings.
+- It is a public view, not a byte-for-byte copy of the stored request. CubeMaster removes credentials before returning it.
+- These fields are omitted or blanked:
+  - `cube.master.rootfs.artifact.token`, `cube.master.rootfs.artifact.url`, and `cube.master.rootfs.artifact.direct_url`
+  - `cube.master.image.token` and `containers[].image.token`
+  - `cube_network_config.rules[].action.inject[].secret` (the rule stays, the secret becomes an empty string)
+- `cube.master.rootfs.artifact.id` stays, so you can still see which rootfs artifact the template uses.
 - Internal `cube.master.net` and `cube.master.blk.qos` annotations are not included. Use the template's `configuredQos` to inspect QoS.
+- Later sandbox creation still uses the stored request, including the credentials that this public view hides.
+- Snapshot detail with `--include-request` uses the same redaction.
+- Do not paste this public `create_request` into `tpl commit --file` as-is. See [Commit a Running Sandbox as a Template](./tutorials/template-from-sandbox.md).
 
 ## Preview the Effective Sandbox Request
 
@@ -136,7 +143,7 @@ Typical response shape:
 - `merged_request`: the request after template resolution and request merge. This is usually the most useful layer for users.
 - `cubelet_request`: the request generated from the merged result for Cubelet.
 
-If you only have time to inspect one layer, start with `merged_request`.
+`merged_request` and `cubelet_request` use the same public redaction as template `create_request`: download credentials, image tokens, and inject secrets are removed. The request CubeMaster actually sends to Cubelet is unchanged. If you only have time to inspect one layer, start with `merged_request`. Do not reuse a preview response as a commit `--file`.
 
 ## Recommended Troubleshooting Flow
 
@@ -148,7 +155,7 @@ When you only have a `template_id` and want to understand what sandbox creation 
 cubemastercli tpl info <template-id>
 ```
 
-2. If you need to know what the template itself stores, inspect `create_request`.
+2. If you need to know the template create configuration, inspect the redacted `create_request`.
 
 ```bash
 cubemastercli tpl info <template-id> --json --include-request

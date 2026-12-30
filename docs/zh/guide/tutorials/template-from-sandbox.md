@@ -47,9 +47,16 @@ cubemastercli tpl commit \
   --file template-request.json
 ```
 
-这里的 `--file` **不是**把某个文件复制进模板，也不是只修改 JSON 中出现的几个字段。它会用文件中的请求**完整替换** CubeMaster 自动恢复的原创建请求，两者不会合并。例如，文件中没有包含原请求的容器、启动命令、环境变量或暴露端口时，这些配置不会被自动保留，生成的模板可能无法按预期启动。
+这里的 `--file` **不是**把某个文件复制进模板，也不是只修改 JSON 中出现的几个字段。对普通配置来说，文件中的请求会**替换**源沙箱请求。例如，文件中没有包含原请求的容器、启动命令、环境变量或暴露端口时，这些配置不会被自动保留，生成的模板可能无法按预期启动。
 
-即使使用 `--file`，CubeMaster 仍会读取源沙箱的持久化创建请求，以便继承模板托管的 QoS。如果该记录不可读，commit 会失败，而不是生成一个没有 QoS 限速的模板。
+`--file` 不能直接使用 `tpl info --include-request` 或 `tpl render` 的输出。这些公开响应会隐藏凭据。使用 `--file` 时，CubeMaster 会读取源沙箱请求，并且只做下面这些例外处理：
+
+- 从源沙箱复制模板托管的 QoS 注解。如果该记录不可读，commit 会失败。
+- 如果某个容器仍指向同一个 rootfs 制品 ID，就从源沙箱恢复被省略的下载 URL 和 token。如果制品 ID 还在、下载 URL 仍然缺失，commit 会失败。
+- 如果某个容器仍使用同一个镜像，且镜像 token 为空，就恢复源沙箱的镜像 token。
+- 如果任何 L7 inject secret 为空，commit 会失败。请把 secret 写回文件，或省略 `--file` 以保留源沙箱请求。
+
+除非你已经自行补回每一个 inject secret，否则不要把公开的 `create_request` 直接当作 `--file`。
 
 不要在文件中设置内部注解 `cube.master.net` 或 `cube.master.blk.qos`；它们由模板托管，调用方传入会被拒绝。请通过模板的 `qos` 字段配置 QoS。
 
