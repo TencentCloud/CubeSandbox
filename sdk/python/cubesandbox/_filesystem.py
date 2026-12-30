@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import logging
 import struct
-from typing import TYPE_CHECKING, Any, Iterator, Literal, Union, overload
+from typing import TYPE_CHECKING, Any, Iterator, Literal, overload
 from weakref import finalize
 
 logger = logging.getLogger(__name__)
@@ -15,8 +15,11 @@ from ._commands import (
     DEFAULT_ENVD_USER,
     ENVD_PORT,
     MAX_CONNECT_ENVELOPE_SIZE,
+    _MAX_ERROR_BODY_BYTES,
     _connect_header_error,
+    _decode_prefix,
     _html_response_error,
+    _read_error_body,
     _stream_http_error_detail,
     _user_headers,
 )
@@ -31,14 +34,27 @@ CONNECT_PROTOCOL_VERSION = "1"
 CONNECT_CONTENT_TYPE = "application/connect+json"
 
 
-class _FileStream(Iterator[bytes]):
-    """Own the open response even if the caller never starts iterating."""
+class FileStream(Iterator[bytes]):
+    """Download a file one chunk at a time. Use ``with`` to close on early exit."""
 
     def __init__(self, response: httpx.Response) -> None:
         self._chunks = response.iter_bytes()
         self._close = finalize(self, response.close)
-        if response.headers.get("content-length") == "0":
-            self.close()
+        if (
+            response.headers.get("content-length") == "0"
+            and "transfer-encoding" not in response.headers
+        ):
+            # Consume the HTTP/1.1 end-of-message event so the connection can be reused.
+            try:
+                response.read()
+            finally:
+                self.close()
+
+    def __enter__(self) -> FileStream:
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
 
     def __next__(self) -> bytes:
         try:
@@ -48,8 +64,23 @@ class _FileStream(Iterator[bytes]):
             raise
 
     def close(self) -> None:
+        """Release the response without downloading any remaining chunks."""
         self._chunks = iter(())
         self._close()
+
+
+def _file_stream_error_text(resp: httpx.Response) -> str:
+    """Bound the error body without adding Connect-specific hints to GET /files."""
+    try:
+        body = _read_error_body(resp)
+    finally:
+        resp.close()
+    if body is None:
+        return ""
+    raw, _ = body
+    if len(raw) > _MAX_ERROR_BODY_BYTES:
+        return _decode_prefix(raw[:_MAX_ERROR_BODY_BYTES]).strip() + " [truncated]"
+    return raw.decode("utf-8", "replace")
 
 
 class Filesystem:
@@ -131,7 +162,7 @@ class Filesystem:
         *,
         format: Literal["stream"],
         user: str | None = None,
-    ) -> _FileStream: ...
+    ) -> FileStream: ...
 
     def read(
         self,
@@ -139,15 +170,15 @@ class Filesystem:
         *,
         format: Literal["text", "bytes", "stream"] = "text",
         user: str | None = None,
-    ) -> Union[str, bytearray, Iterator[bytes]]:
+    ) -> str | bytearray | FileStream:
         """Read a file through envd's HTTP file API.
 
         Matches the e2b Python SDK surface: ``format`` is ``text`` (default),
-        ``bytes`` (``bytearray``), or ``stream`` (``Iterator[bytes]``). Use
+        ``bytes`` (``bytearray``), or ``stream`` (``FileStream``). Use
         ``bytes`` or ``stream`` for binary files to avoid UTF-8 decoding.
 
         Stream reads check the HTTP status immediately and download the body
-        during iteration. Call close() if you stop before reaching EOF.
+        during iteration. Use ``with`` or call ``close()`` if you stop before EOF.
         """
         self._ensure_client()
         effective_user = user or DEFAULT_ENVD_USER
@@ -163,20 +194,18 @@ class Filesystem:
         )
         resp = client.send(request, stream=format == "stream")
         if resp.status_code != 200:
+            message = _file_stream_error_text(resp) if format == "stream" else resp.text
             try:
-                resp.read()
-            finally:
-                resp.close()
-            message = resp.text or f"HTTP {resp.status_code}"
-            try:
-                body = resp.json()
-            except (ValueError, json.JSONDecodeError):
+                body = json.loads(message) if format == "stream" else resp.json()
+            except ValueError:
                 body = {}
-            message = body.get("message") or body.get("detail") or message
-            raise IOError(f"Failed to read {path}: {message}")
+            if isinstance(body, dict):
+                message = body.get("message") or body.get("detail") or message
+            message = message or f"HTTP {resp.status_code}"
+            raise OSError(f"Failed to read {path}: {message}")
 
         if format == "stream":
-            return _FileStream(resp)
+            return FileStream(resp)
 
         # Mirror e2b: an explicit zero-length response short-circuits.
         if resp.headers.get("content-length") == "0":
