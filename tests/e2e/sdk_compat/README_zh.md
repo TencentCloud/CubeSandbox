@@ -195,6 +195,10 @@ pytest --run-e2e -m volume --sdk-e2e-backends=cubesandbox
 # 更广泛的回归
 SDK_E2E_BACKENDS=e2b,cubesandbox \
 pytest --run-e2e -m "p0 or p1 or p2"
+
+# 双通道 xdist 运行：并行通道 + 串行独占状态通道
+pytest --run-e2e -n auto -m "not exclusive_global_state"
+pytest --run-e2e -n 0 -m exclusive_global_state
 ```
 
 运行单个测试文件、测试函数或参数化后端：
@@ -436,7 +440,8 @@ cp env.example .env
 - `SDK_E2E_NODE_RESTART`：设为 `true` 才运行
   `cases/volume/test_node_restart_refcount.py`。用例会重启 Cubelet 并模拟
   主机重启，只支持单节点部署，且须以 root 在 Cubelet 所在主机上运行；未设置则跳过。
-  多个 xdist worker 并发时也会跳过，请用 `-n 0` 或 `-n 1` 单独运行。
+  用例带有 `exclusive_global_state` 标记，多个 xdist worker 并发时会自动跳过，
+  请通过 `-n 0 -m exclusive_global_state` 在串行通道运行。
   可用 `SDK_E2E_CUBELET_UNIT`（默认 `cube-sandbox-cubelet`）、
   `SDK_E2E_VOLUME_PLUGIN_BIN`（默认
   `/usr/local/services/cubetoolbox/Cubelet/plugin/cube-volume-s3`）和

@@ -216,6 +216,10 @@ pytest --run-e2e -m volume --sdk-e2e-backends=cubesandbox
 
 # Broader regression
 SDK_E2E_BACKENDS=e2b,cubesandbox pytest --run-e2e -m "p0 or p1 or p2"
+
+# Two-lane xdist run: parallel lane + serial exclusive-state lane
+pytest --run-e2e -n auto -m "not exclusive_global_state"
+pytest --run-e2e -n 0 -m exclusive_global_state
 ```
 
 Run one test suite, file, or test case:
@@ -508,8 +512,9 @@ Optional:
 - `SDK_E2E_NODE_RESTART`: set `true` to run
   `cases/volume/test_node_restart_refcount.py`. The cases restart Cubelet and
   simulate a host reboot, so they need a single-node deployment and must run as
-  root on the Cubelet host. Unset skips them. They also skip under more than
-  one xdist worker, so run them on their own with `-n 0` or `-n 1`. Override
+  root on the Cubelet host. Unset skips them. They carry the
+  `exclusive_global_state` marker and skip automatically under more than one
+  xdist worker; run the serial lane with `-n 0 -m exclusive_global_state`. Override
   the Cubelet systemd unit, plugin binary and volume base dir with
   `SDK_E2E_CUBELET_UNIT` (default `cube-sandbox-cubelet`),
   `SDK_E2E_VOLUME_PLUGIN_BIN` (default

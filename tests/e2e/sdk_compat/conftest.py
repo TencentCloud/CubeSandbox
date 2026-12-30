@@ -65,6 +65,7 @@ from framework.config import SdkE2EConfig, volume_plugin_enabled_from_env  # noq
 from framework.parallel import (  # noqa: E402
     apply_worker_count,
     current_worker_count,
+    exclusive_global_state_skip_reason,
     wants_parallel,
 )
 from framework.preflight import run_preflight  # noqa: E402
@@ -176,6 +177,7 @@ def pytest_configure(config: pytest.Config):
         "requires_cubeproxy: test requires CubeProxy routing to the sandbox",
         "platform_lifecycle: opt-in node idle timeout and traffic wake scenarios",
         "auth: CUBE_API_KEY simple-key authentication control-plane tests",
+        "exclusive_global_state: test mutates node-global state or requires an unloaded node and must run in the serial lane",
     ):
         config.addinivalue_line("markers", marker)
     _verify_xdist_activated(config)
@@ -380,6 +382,18 @@ def gate_internet_tests(request: pytest.FixtureRequest) -> None:
         pytest.skip(
             "internet-dependent SDK E2E tests disabled by SDK_E2E_SKIP_INTERNET_TESTS"
         )
+
+
+@pytest.fixture(autouse=True)
+def gate_exclusive_global_state(request: pytest.FixtureRequest) -> None:
+    reason = exclusive_global_state_skip_reason(
+        run_e2e=bool(request.config.getoption("--run-e2e")),
+        has_exclusive_marker=(
+            request.node.get_closest_marker("exclusive_global_state") is not None
+        ),
+    )
+    if reason is not None:
+        pytest.skip(reason)
 
 
 @pytest.fixture(scope="session")
