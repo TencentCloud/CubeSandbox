@@ -18,7 +18,8 @@ Limits:
 | --- | --- |
 | Handshake read/write timeout | 30 s |
 | Pending handshake queue | default 512 (configured via `[common] accept-queue`, served by a fixed pool of 4–16 handshake workers with matching TCP `listen` backlog; overflow increments `cubestor_nbd_handshake_rejected_total`) |
-| Options per connection | max 32 |
+| Options per connection | max 32 (first successful `NBD_OPT_LIST` grants a one-time allowance of `4 * exports` extra options) |
+| Option payload length | max 16 KiB |
 | Option string length | max 4096 bytes |
 | Max request payload | 64 MiB |
 | Transmission-phase timeout | cleared once transmission begins |
@@ -29,7 +30,7 @@ Limits:
 | --- | --- |
 | `NBD_OPT_EXPORT_NAME` | Legacy; selects export and enters transmission directly |
 | `NBD_OPT_ABORT` | Replies with ACK and disconnects |
-| `NBD_OPT_LIST` | Lists names from backend `list_exports()` (protocol option, distinct from `cubestorcli list`) |
+| `NBD_OPT_LIST` | Lists names from backend `list_exports()` (protocol option, distinct from `cubestorcli list`; may succeed only once per connection) |
 | `NBD_OPT_INFO` | Returns export size, transmission flags, and block sizes; client may still send `GO` afterward |
 | `NBD_OPT_GO` | Selects export and enters transmission; unknown names return `NBD_REP_ERR_UNKNOWN` |
 | `NBD_OPT_STRUCTURED_REPLY` | Enables structured replies (may succeed only once per connection) |

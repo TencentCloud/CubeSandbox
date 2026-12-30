@@ -1214,15 +1214,15 @@ pub fn wait_accept_backoff(wake_fd: RawFd, stop: &AtomicBool, timeout_ms: libc::
     let _ = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
 }
 
-/// Wait until `fd` becomes readable (or the peer closes/errors), waking early
-/// if `stop` is set or `deadline` expires.
-///
-/// Returns `Ok(true)` when `fd` is ready for `read()`, and `Ok(false)` when
-/// `stop` was set or `deadline` elapsed.
-pub fn poll_readable_until(fd: RawFd, deadline: Instant, stop: &AtomicBool) -> io::Result<bool> {
+fn poll_event_until(
+    fd: RawFd,
+    events: libc::c_short,
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> io::Result<bool> {
     let mut pfd = libc::pollfd {
         fd,
-        events: libc::POLLIN,
+        events,
         revents: 0,
     };
     loop {
@@ -1251,6 +1251,24 @@ pub fn poll_readable_until(fd: RawFd, deadline: Instant, stop: &AtomicBool) -> i
             return Err(err);
         }
     }
+}
+
+/// Wait until `fd` becomes readable (or the peer closes/errors), waking early
+/// if `stop` is set or `deadline` expires.
+///
+/// Returns `Ok(true)` when `fd` is ready for `read()`, and `Ok(false)` when
+/// `stop` was set or `deadline` elapsed.
+pub fn poll_readable_until(fd: RawFd, deadline: Instant, stop: &AtomicBool) -> io::Result<bool> {
+    poll_event_until(fd, libc::POLLIN, deadline, stop)
+}
+
+/// Wait until `fd` becomes writable (or the peer closes/errors), waking early
+/// if `stop` is set or `deadline` expires.
+///
+/// Returns `Ok(true)` when `fd` is ready for `write()`, and `Ok(false)` when
+/// `stop` was set or `deadline` elapsed.
+pub fn poll_writable_until(fd: RawFd, deadline: Instant, stop: &AtomicBool) -> io::Result<bool> {
+    poll_event_until(fd, libc::POLLOUT, deadline, stop)
 }
 
 /// Bounded FIFO queue shared between an accept loop and a fixed pool of worker
@@ -1702,5 +1720,35 @@ mod tests {
         assert!(should_log_rate_limited(100));
         assert!(!should_log_rate_limited(101));
         assert!(should_log_rate_limited(200));
+    }
+
+    #[test]
+    fn poll_writable_until_respects_readiness_stop_and_deadline() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("unix pair");
+        let stop = AtomicBool::new(false);
+
+        // Fresh socket is immediately writable.
+        assert!(super::poll_writable_until(
+            a.as_raw_fd(),
+            Instant::now() + Duration::from_secs(1),
+            &stop
+        )
+        .unwrap());
+
+        // Already-set stop flag returns false immediately.
+        stop.store(true, Ordering::Release);
+        assert!(!super::poll_writable_until(
+            a.as_raw_fd(),
+            Instant::now() + Duration::from_secs(1),
+            &stop
+        )
+        .unwrap());
+
+        // Expired deadline returns false immediately.
+        stop.store(false, Ordering::Release);
+        assert!(!super::poll_writable_until(a.as_raw_fd(), Instant::now(), &stop).unwrap());
     }
 }
