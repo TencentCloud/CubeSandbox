@@ -19,7 +19,7 @@ use crate::serial_manager::{open_tty_input_fd, Error as SerialManagerError, Seri
 use crate::sigwinch_listener::start_sigwinch_listener;
 use crate::vm_config::{
     ConsoleOutputMode, DeviceConfig, DiskConfig, FsConfig, IvshmemConfig, NetConfig, PmemConfig,
-    UserDeviceConfig, VdpaConfig, VhostMode, VmConfig, VsockConfig,
+    UserDeviceConfig, VdpaConfig, VhostMode, VmConfig, VmmCacheMode, VsockConfig,
 };
 use crate::GuestRegionMmap;
 use crate::PciDeviceInfo;
@@ -2209,6 +2209,12 @@ impl DeviceManager {
         info!("Creating virtio-block device: {:?}", disk_cfg);
 
         let (virtio_device, migratable_device) = if disk_cfg.vhost_user {
+            if disk_cfg.vmm_cache_mode != VmmCacheMode::Buffered {
+                warn!(
+                    "disk_id={id} requested={:?} effective=external reason=vhost_user",
+                    disk_cfg.vmm_cache_mode
+                );
+            }
             let socket = disk_cfg.vhost_socket.as_ref().unwrap().clone();
             let vu_cfg = VhostUserConfig {
                 socket,
@@ -2258,6 +2264,11 @@ impl DeviceManager {
             let image_type =
                 detect_image_type(&mut file).map_err(DeviceManagerError::DetectImageType)?;
 
+            if disk_cfg.vmm_cache_mode == VmmCacheMode::WriteBehind
+                && !matches!(image_type, ImageType::Raw)
+            {
+                warn!("disk_id={id} requested=writebehind effective=buffered reason=non_raw_image");
+            }
             let image = match image_type {
                 ImageType::FixedVhd => {
                     // Use asynchronous backend relying on io_uring if the
@@ -2279,9 +2290,29 @@ impl DeviceManager {
                 ImageType::Raw => {
                     // Use asynchronous backend relying on io_uring if the
                     // syscalls are supported.
-                    if !disk_cfg.disable_io_uring && self.io_uring_is_supported() {
+                    let use_ring = !disk_cfg.disable_io_uring && self.io_uring_is_supported();
+                    let writebehind = if disk_cfg.vmm_cache_mode == VmmCacheMode::WriteBehind {
+                        let regular = file.metadata().map(|m| m.is_file()).unwrap_or(false);
+                        if let Some(reason) = writebehind_fallback(disk_cfg, regular, use_ring) {
+                            warn!(
+                                "disk_id={id} requested=writebehind effective=buffered \
+                                 queues={} reason={reason}",
+                                disk_cfg.num_queues
+                            );
+                            false
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    };
+                    if use_ring {
                         info!("Using asynchronous RAW disk file (io_uring)");
-                        Box::new(RawFileDisk::new(file)) as Box<dyn DiskFile>
+                        let mut raw = RawFileDisk::new(file);
+                        if writebehind {
+                            raw = raw.with_writebehind(&id);
+                        }
+                        Box::new(raw) as Box<dyn DiskFile>
                     } else {
                         info!("Using synchronous RAW disk file");
                         Box::new(RawFileDiskSync::new(file)) as Box<dyn DiskFile>
@@ -5082,6 +5113,23 @@ impl Drop for DeviceManager {
     }
 }
 
+// Keep the ordinary RAW queue selection independent of this optional hint.
+fn writebehind_fallback(disk: &DiskConfig, regular: bool, use_ring: bool) -> Option<&'static str> {
+    if disk.readonly {
+        Some("read_only")
+    } else if !regular {
+        Some("regular_file_required")
+    } else if disk.num_queues != 1 {
+        Some("multiple_queues")
+    } else if disk.disable_io_uring {
+        Some("io_uring_disabled")
+    } else if !use_ring {
+        Some("io_uring_unavailable")
+    } else {
+        None
+    }
+}
+
 fn tty_console_endpoint(stdout_fd: RawFd, stdin_fd: RawFd) -> DeviceManagerResult<Endpoint> {
     // Use F_DUPFD_CLOEXEC so duplicated host terminal descriptors are not
     // leaked across exec.
@@ -5107,10 +5155,43 @@ fn tty_console_endpoint(stdout_fd: RawFd, stdin_fd: RawFd) -> DeviceManagerResul
 #[cfg(test)]
 mod tests {
     use super::{create_pty, tty_console_endpoint};
+    use super::{writebehind_fallback, DiskConfig, VmmCacheMode};
     use std::fs::File;
     use std::os::unix::io::{AsRawFd, FromRawFd};
     use std::os::unix::net::UnixStream;
     use virtio_devices::Endpoint;
+
+    #[test]
+    fn writebehind_requires_a_single_async_writable_raw_file_queue() {
+        let mut disk = DiskConfig {
+            num_queues: 1,
+            disable_io_uring: false,
+            vmm_cache_mode: VmmCacheMode::WriteBehind,
+            ..Default::default()
+        };
+        assert_eq!(writebehind_fallback(&disk, true, true), None);
+        assert_eq!(
+            writebehind_fallback(&disk, false, true),
+            Some("regular_file_required")
+        );
+        assert_eq!(
+            writebehind_fallback(&disk, true, false),
+            Some("io_uring_unavailable")
+        );
+        disk.disable_io_uring = true;
+        assert_eq!(
+            writebehind_fallback(&disk, true, false),
+            Some("io_uring_disabled")
+        );
+        disk.disable_io_uring = false;
+        disk.num_queues = 2;
+        assert_eq!(
+            writebehind_fallback(&disk, true, true),
+            Some("multiple_queues")
+        );
+        disk.readonly = true;
+        assert_eq!(writebehind_fallback(&disk, true, true), Some("read_only"));
+    }
 
     #[test]
     fn tty_console_endpoint_falls_back_to_output_only_for_non_tty_or_closed_stdin() {

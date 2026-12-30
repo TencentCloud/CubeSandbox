@@ -4,14 +4,24 @@
 
 package disk
 
+// VMMCacheMode is the requested host cache policy for one writable layer.
+// The zero value omits the field for older shims and means buffered I/O.
+type VMMCacheMode string
+
+const (
+	CacheBuffered    VMMCacheMode = ""
+	CacheWriteBehind VMMCacheMode = "writebehind"
+)
+
 type CubeDiskConfig struct {
-	HostPath    string       `json:"path"`
-	Type        string       `json:"fs_type"`
-	SourcePath  string       `json:"source_dir"`
-	Size        int64        `json:"size"`
-	FSQuota     int64        `json:"fs_quota,omitempty"`
-	RateLimiter *RateLimiter `json:"rate_limiter_config,omitempty"`
-	Options     []string     `json:"options,omitempty"`
+	HostPath     string       `json:"path"`
+	Type         string       `json:"fs_type"`
+	SourcePath   string       `json:"source_dir"`
+	Size         int64        `json:"size"`
+	FSQuota      int64        `json:"fs_quota,omitempty"`
+	RateLimiter  *RateLimiter `json:"rate_limiter_config,omitempty"`
+	VMMCacheMode VMMCacheMode `json:"vmm_cache_mode,omitempty"`
+	Options      []string     `json:"options,omitempty"`
 
 	VolumeSourceName string `json:"volume_source,omitempty"`
 	NeedResize       bool   `json:"need_resize,omitempty"`

@@ -15,6 +15,7 @@ import (
 	eventtypes "github.com/containerd/containerd/api/events"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/disk"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/restartpolicy"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
@@ -29,13 +30,14 @@ func TestRollbackDisksFromSnapshotSpecReplacesCurrentRootfs(t *testing.T) {
 		]`),
 	}
 
-	disks, err := rollbackDisksFromSnapshotSpec(spec, "", "/dev/mapper/old-root", "/dev/mapper/new-root")
+	disks, err := rollbackDisksFromSnapshotSpec(context.Background(), spec, "", "/dev/mapper/old-root", "/dev/mapper/new-root", disk.CacheBuffered)
 	require.NoError(t, err)
 	require.Len(t, disks, 2)
 	assert.Equal(t, "/dev/mapper/new-root", disks[0].Path)
 	assert.Equal(t, "disk-0", disks[0].ID)
 	assert.Equal(t, "/dev/mapper/data", disks[1].Path)
 	assert.NotEmpty(t, disks[0].RateLimiterConfig)
+	assert.Equal(t, disk.CacheBuffered, disks[0].VMMCacheMode)
 }
 
 func TestRollbackPmemsFromSnapshotSpecRemapsSharedImagePmem(t *testing.T) {
@@ -55,12 +57,53 @@ func TestRollbackPmemsFromSnapshotSpecRemapsSharedImagePmem(t *testing.T) {
 	assert.Nil(t, empty)
 }
 
+func TestRollbackDisksSkipAmbiguousCache(t *testing.T) {
+	spec := &CubeboxSnapshotSpec{Disk: json.RawMessage(`[{"path":"/old"},{"path":"/data","volume_source":"root"}]`)}
+	disks, err := rollbackDisksFromSnapshotSpec(context.Background(), spec, "root", "/old", "/new", disk.CacheWriteBehind)
+	require.NoError(t, err)
+	for _, d := range disks {
+		require.Equal(t, disk.CacheBuffered, d.VMMCacheMode)
+	}
+}
+
+func TestRollbackDisksCacheChecksExplicitVolumeName(t *testing.T) {
+	for _, tc := range []struct {
+		path, source string
+		want         disk.VMMCacheMode
+	}{
+		{"/old", "data", disk.CacheBuffered},
+		{"/old", "", disk.CacheWriteBehind},
+		{"/stale", "root", disk.CacheWriteBehind},
+	} {
+		raw, err := json.Marshal([]snapshotDiskSpec{{Path: tc.path, VolumeSourceName: tc.source}})
+		require.NoError(t, err)
+		spec := &CubeboxSnapshotSpec{Disk: raw}
+		disks, err := rollbackDisksFromSnapshotSpec(context.Background(), spec, "root", "/old", "/new", disk.CacheWriteBehind)
+		require.NoError(t, err)
+		require.Len(t, disks, 1)
+		require.Equal(t, "/new", disks[0].Path)
+		require.Equal(t, tc.want, disks[0].VMMCacheMode)
+	}
+}
+
+func TestRollbackDisksUseDestinationCache(t *testing.T) {
+	spec := &CubeboxSnapshotSpec{Disk: json.RawMessage(`[{"path":"/old","volume_source":"root","vmm_cache_mode":"writebehind"},{"path":"/data","volume_source":"data","vmm_cache_mode":"writebehind"}]`)}
+	for _, mode := range []disk.VMMCacheMode{disk.CacheBuffered, disk.CacheWriteBehind} {
+		disks, err := rollbackDisksFromSnapshotSpec(context.Background(), spec, "root", "/old", "/new", mode)
+		require.NoError(t, err)
+		require.Len(t, disks, 2)
+		require.Equal(t, "/new", disks[0].Path)
+		require.Equal(t, mode, disks[0].VMMCacheMode)
+		require.Equal(t, disk.CacheBuffered, disks[1].VMMCacheMode)
+	}
+}
+
 func TestRollbackDisksFromSnapshotSpecRejectsMissingRootfs(t *testing.T) {
 	spec := &CubeboxSnapshotSpec{
 		Disk: json.RawMessage(`[{"path":"/dev/mapper/data"}]`),
 	}
 
-	disks, err := rollbackDisksFromSnapshotSpec(spec, "", "/dev/mapper/old-root", "/dev/mapper/new-root")
+	disks, err := rollbackDisksFromSnapshotSpec(context.Background(), spec, "", "/dev/mapper/old-root", "/dev/mapper/new-root", disk.CacheBuffered)
 	require.Error(t, err)
 	assert.Nil(t, disks)
 }
@@ -73,7 +116,7 @@ func TestRollbackDisksFromSnapshotSpecMatchesRootfsMountName(t *testing.T) {
 		]`),
 	}
 
-	disks, err := rollbackDisksFromSnapshotSpec(spec, "root", "/dev/mapper/current-root", "/dev/mapper/new-root")
+	disks, err := rollbackDisksFromSnapshotSpec(context.Background(), spec, "root", "/dev/mapper/current-root", "/dev/mapper/new-root", disk.CacheBuffered)
 	require.NoError(t, err)
 	require.Len(t, disks, 2)
 	assert.Equal(t, "/dev/mapper/new-root", disks[0].Path)
