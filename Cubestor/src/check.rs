@@ -32,8 +32,9 @@ use crate::backend::overlay::format::{
     new_volume_uuid, overlay_pair_mismatch, patch_u32, set_global_flag, set_name, unix_time,
     validate_local_header_layout, volume_image_len, CubestorInfo, CUBESTOR_ABSENT,
     CUBESTOR_G_F_FULL, CUBESTOR_HEADER_SIZE, CUBESTOR_KNOWN_LOCAL_INCOMPAT_FEATURES,
-    CUBESTOR_LOCAL_OFF_HEADER_SIZE, CUBESTOR_LOCAL_OFF_INCOMPAT, CUBESTOR_LOCAL_OFF_VERSION,
-    CUBESTOR_L_F_DELTA, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE, CUBESTOR_MIN_VERSION,
+    CUBESTOR_LOCAL_OFF_FLAGS, CUBESTOR_LOCAL_OFF_HEADER_SIZE, CUBESTOR_LOCAL_OFF_INCOMPAT,
+    CUBESTOR_LOCAL_OFF_VERSION, CUBESTOR_L_F_DELTA, CUBESTOR_L_F_READONLY,
+    CUBESTOR_L_F_RECLAIMABLE, CUBESTOR_L_F_WRITE_ERROR, CUBESTOR_MIN_VERSION,
     CUBESTOR_OFF_CHUNK_BLOCKS, CUBESTOR_SYNC_SYNCED, CUBESTOR_SYNC_UNSYNCED, CUBESTOR_ZERO,
 };
 use crate::core::{Error, Result};
@@ -812,7 +813,7 @@ fn repair_local_header(image: &mut ImageFix, result: &mut CheckResult) -> Result
                 false,
                 true,
             ));
-            if let Err(detail) = synthesize_local_header(image) {
+            if let Err(detail) = synthesize_local_header(image, &raw) {
                 result.issues.push(issue(&image.label, detail, true, false));
                 return Ok(());
             }
@@ -834,7 +835,7 @@ fn repair_local_header(image: &mut ImageFix, result: &mut CheckResult) -> Result
             false,
             true,
         ));
-        if let Err(detail) = synthesize_local_header(image) {
+        if let Err(detail) = synthesize_local_header(image, &raw) {
             result.issues.push(issue(&image.label, detail, true, false));
             return Ok(());
         }
@@ -843,8 +844,13 @@ fn repair_local_header(image: &mut ImageFix, result: &mut CheckResult) -> Result
     Ok(())
 }
 
-fn synthesize_local_header(image: &mut ImageFix) -> std::result::Result<(), String> {
-    image.info.local_flags = 0;
+fn synthesize_local_header(
+    image: &mut ImageFix,
+    raw: &[u8; CUBESTOR_HEADER_SIZE],
+) -> std::result::Result<(), String> {
+    // A rebuild writes a new page, bypassing local_header_update. Even if the
+    // framing is damaged, a possible write failure must still prevent reclaim.
+    image.info.local_flags = load_u64(&raw[CUBESTOR_LOCAL_OFF_FLAGS..]) & CUBESTOR_L_F_WRITE_ERROR;
     if matches!(image.role, Role::File | Role::Standalone) {
         image.info.global_flags |= CUBESTOR_G_F_FULL;
         image.info.sync_state = CUBESTOR_SYNC_SYNCED;
@@ -1540,6 +1546,40 @@ mod tests {
         assert_eq!(rejected.status_code(), 2, "{}", rejected.render());
         assert!(rejected.render().contains("read local header"));
         assert_eq!(fs::read(&path).unwrap(), before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_fix_keeps_write_error_when_rebuilding_local_header() {
+        use crate::backend::overlay::format::CUBESTOR_LOCAL_OFF_ALLOC_LOADED;
+
+        let dir = scratch("write-error");
+        local::create(&dir, "vol", 16384, 0, CUBESTOR_BLOCK_SIZE).unwrap();
+        let path = dir.join("vol");
+        let fd = open_path(&path, libc::O_RDWR | libc::O_CLOEXEC, 0).unwrap();
+        let mut info = read_header(fd.as_raw_fd()).unwrap();
+        info.local_flags = CUBESTOR_L_F_WRITE_ERROR;
+        for (offset, value) in [
+            (CUBESTOR_LOCAL_OFF_ALLOC_LOADED, u32::MAX),
+            (CUBESTOR_LOCAL_OFF_VERSION, 0),
+        ] {
+            let mut raw = [0; CUBESTOR_HEADER_SIZE];
+            info.store_local(&mut raw);
+            patch_u32(&mut raw, offset, value);
+            pwrite_full(fd.as_raw_fd(), &raw, info.local_header_begin).unwrap();
+            let fixed = check(
+                Target::Image {
+                    path: &path,
+                    role: Role::File,
+                },
+                true,
+            )
+            .unwrap();
+            assert_eq!(fixed.status_code(), 0, "{}", fixed.render());
+            assert!(fixed.render().contains("-> rebuild"));
+            let repaired = read_header(fd.as_raw_fd()).unwrap();
+            assert_ne!(repaired.local_flags & CUBESTOR_L_F_WRITE_ERROR, 0);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

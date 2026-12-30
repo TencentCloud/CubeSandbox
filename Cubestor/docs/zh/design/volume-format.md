@@ -195,6 +195,7 @@ compat 未知位可忽略；incompat 未知位拒绝打开。两套掩码当前�
 | 0x4 | `FALLBACK` | 旧版标记，仍按原有本地与共享映射读取。以可写方式打开时清除标记，不迁移数据；标记仍在时回收跳过该卷 |
 | 0x8 | `RECLAIMABLE` | 本地层允许在共享基线为 `FULL` 时参与级别 2 本地回收（必须同时带有 `READONLY`，可写卷不允许携带 `RECLAIMABLE`；`sync` 与 overlay `import` 自动与 `READONLY` 一并置位，也可通过 `prepare` / `set-local-flags` 显式设置或通过 `clear-local-flags` 清除；常规 `check --fix` 保留合法的 `READONLY \| RECLAIMABLE`，仅在发现非法组合如缺少 `READONLY` 或位于 local 后端时清除，`shared-cache` 读缓存 copy-up 保持不变） |
 | 0x10 | `READONLY` | 卷级只读策略位：数据面拒绝设备写（返回 `EROFS`）、前端对外通告只读且 `resize` 拒绝扩容，同时保持 `shared -> local` 读缓存 copy-up 正常工作（`sync` 与 overlay `import` 自动置位，亦可在 `UNSYNCED` 卷上通过 `prepare` / `clone` / `set-local-flags` 显式设置、通过 `clear-local-flags` 清除） |
+| 0x20 | `WRITE_ERROR` | 设备写或回写失败，本地数据可能不完整。守护进程立即尝试持久化该位，后续写成功、重新挂载或修改策略都不会清除。受管设备的轻量 flush、clone 和 sync 返回失败，回收跳过该卷。该位本身不禁止普通读写、detach 或显式删除。旧版本不执行这些保护。 |
 
 本地不兼容特性位（`local incompat_features`）：
 - `0x1`（`BLOCK_REMAP`）：本地物理块号与 `alloc_bitmap` 独立于共享基线，`sync` 按逻辑页回源。该位仅存在于本地头（共享基线格式零变化，集群内开/关节点可共享同一基线）；不支持 `0x1` 的旧版本二进制会安全拒绝打开、`sync` 或 `check --fix` 该本地文件。

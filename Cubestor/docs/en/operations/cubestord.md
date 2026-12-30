@@ -59,6 +59,7 @@ Backend flags:
 --shared-cache off|all
 --shared-cache-max-io SIZE
 --local-prealloc-window SIZE
+--local-space-emergency-threshold MiB      (integer, 0 disables)
 --local-cache-policy writeback|writebehind|writearound
 --local-cache-writebehind-threads-max N     (1..=64, default 4)
 --local-cache-writebehind-threshold SIZE    (4K to 8M in 4K steps, default 4M)

@@ -27,6 +27,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWr
 use crate::core::{Error, Extent, IoFlags, ReadCache, Result, Session, SessionInfo};
 use crate::ratelimit::{NoDeferGuard, RequestBudget, RwLimit, StorageRateLimit};
 
+use super::emergency::Emergency;
 use super::format::{
     alloc_page_count, alloc_page_for_block, bitmap_bytes, chunk_alloc_bitmap_begin,
     chunk_crc_begin, chunk_data_begin, chunk_delta_bitmap_begin, chunk_map_begin, chunk_meta_begin,
@@ -39,10 +40,11 @@ use super::format::{
     CUBESTOR_LOCAL_OFF_DEV_WRITE_TIME, CUBESTOR_LOCAL_OFF_FLAGS,
     CUBESTOR_LOCAL_OFF_META_WRITE_TIME, CUBESTOR_LOCAL_OFF_SYNC_STATE, CUBESTOR_L_F_DELTA,
     CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE,
-    CUBESTOR_OFF_FLAGS, CUBESTOR_SYNC_SYNCED, CUBESTOR_SYNC_UNSYNCED, CUBESTOR_UUID_SIZE,
-    CUBESTOR_ZERO, EXTENT_HOLE, EXTENT_ZERO,
+    CUBESTOR_L_F_WRITE_ERROR, CUBESTOR_OFF_FLAGS, CUBESTOR_SYNC_SYNCED, CUBESTOR_SYNC_UNSYNCED,
+    CUBESTOR_UUID_SIZE, CUBESTOR_ZERO, EXTENT_HOLE, EXTENT_ZERO,
 };
 use super::shared::{volume_read, SharedStore, SharedVolume};
+use super::write_error::WriteError;
 use super::writebehind;
 use crate::io_util::{
     fadvise_random, fallocate_keep_size, fdatasync_fd, fstat_fd, ftruncate_fd, lock_file_ex,
@@ -666,6 +668,7 @@ struct LocalDataIo {
     block_size: u32,
     policy: LocalCachePolicy,
     writebehind: writebehind::Tracker,
+    write_error: Arc<WriteError>,
 }
 
 impl LocalDataIo {
@@ -1781,15 +1784,18 @@ impl Image {
         if !self.writable {
             return Ok(());
         }
+        let fd = self.local_fd.as_raw_fd();
+        self.data_io.write_error.persist(&self.local_fd, &self.name);
         let generation = self.data_io.writebehind.snapshot_gen();
         let Some(plan) = self.extract_flush_plan()? else {
             return Ok(());
         };
-        let fd = self.local_fd.as_raw_fd();
-        let result = plan.execute(fd);
-        if result.is_err() {
+        if let Err(err) = plan.execute(fd) {
+            self.data_io
+                .write_error
+                .record(&self.local_fd, &self.name, &err);
             plan.restore(self);
-            return result;
+            return Err(err);
         }
         self.data_io.writebehind.clear_if_unchanged(generation);
         Ok(())
@@ -2752,13 +2758,17 @@ impl Image {
     }
 
     fn mirror_local_flags(&mut self) -> Result<()> {
+        let _guard = lock_unpoison(&self.data_io.write_error.persisted);
+        let _lock = super::LocalFlagsLock::acquire(&self.local_fd, self.local_header_begin)?;
         let off = self.local_header_begin as usize + CUBESTOR_LOCAL_OFF_FLAGS;
-        let prev_flags = self
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.load_u64(off))
-            .unwrap_or(0);
+        let mut raw = [0; 8];
+        pread_full(self.local_fd.as_raw_fd(), &mut raw, off as u64)
+            .map_err(|e| Error::from_io(&format!("read flags {}", self.name), e))?;
+        let prev_flags = u64::from_ne_bytes(raw);
         let mut flags = prev_flags & !CUBESTOR_LOCAL_FLAG_MASK;
+        if self.data_io.write_error.active() {
+            flags |= CUBESTOR_L_F_WRITE_ERROR;
+        }
         if self.follow {
             flags |= CUBESTOR_L_F_FOLLOW;
         }
@@ -2777,7 +2787,7 @@ impl Image {
         {
             flags |= CUBESTOR_L_F_READONLY;
         }
-        self.mirror_u64(off as u64, flags)
+        self.mirror_bytes(off as u64, &flags.to_ne_bytes())
     }
 
     fn mirror_global_flags(&mut self) -> Result<()> {
@@ -3853,6 +3863,7 @@ pub struct CubestorState {
     pub cache_shared: bool,
     /// Shared by all exports of a level-2 overlay. Never gates local hits.
     pub(super) cache_fill_paused: OnceLock<Arc<AtomicBool>>,
+    pub(super) emergency: Emergency,
     /// Maximum read size eligible for shared-to-local cache fill. Zero is
     /// unlimited.
     pub cache_shared_max_io_bytes: u64,
@@ -3913,6 +3924,7 @@ impl CubestorState {
             follow_enabled,
             cache_shared,
             cache_fill_paused: OnceLock::new(),
+            emergency: Emergency::default(),
             cache_shared_max_io_bytes,
             verify_policy: AtomicU8::new(VerifyPolicy::Off as u8),
             local_cache_policy: AtomicU8::new(LocalCachePolicy::WriteBack as u8),
@@ -4009,6 +4021,7 @@ impl CubestorState {
         writable: bool,
         policy: LocalCachePolicy,
     ) -> Result<Arc<LocalDataIo>> {
+        let write_error = Arc::new(WriteError::new(info));
         let writebehind = if writable && policy == LocalCachePolicy::WriteBehind {
             lock_unpoison(&self.writebehind_pool)
                 .register(
@@ -4016,6 +4029,7 @@ impl CubestorState {
                     info.name_str(),
                     fd,
                     info.local_cache_writebehind_threshold,
+                    Arc::clone(&write_error),
                 )
                 .map_err(|e| Error::from_io("start writebehind worker", e))?
         } else {
@@ -4025,6 +4039,7 @@ impl CubestorState {
             block_size: info.block_size,
             policy,
             writebehind,
+            write_error,
         }))
     }
 
@@ -4064,6 +4079,7 @@ impl CubestorState {
             follow_enabled,
             cache_shared: false,
             cache_fill_paused: OnceLock::new(),
+            emergency: Emergency::default(),
             cache_shared_max_io_bytes: 0,
             verify_policy: AtomicU8::new(VerifyPolicy::Off as u8),
             local_cache_policy: AtomicU8::new(LocalCachePolicy::WriteBack as u8),
@@ -4607,6 +4623,69 @@ impl CubestorState {
         }
     }
 
+    pub(crate) fn append_space_stats(&self, out: &mut String) {
+        let paused = self
+            .cache_fill_paused
+            .get()
+            .is_some_and(|v| v.load(Ordering::Relaxed));
+        self.emergency.stats(out, paused);
+    }
+
+    /// Never wait on a busy image or hold the cache lock while punching holes.
+    pub(super) fn release_unused_prealloc(&self) -> bool {
+        let images: Vec<_> = lock_unpoison(&self.cache)
+            .images
+            .iter()
+            .map(|c| Arc::downgrade(&c.entry))
+            .collect();
+        let mut retry = false;
+        for entry in images.into_iter().filter_map(|weak| weak.upgrade()) {
+            match entry.inner.try_write() {
+                Ok(mut img) if !img.prealloc_windows.is_empty() => img.reclaim_unused_prealloc(),
+                Err(std::sync::TryLockError::WouldBlock) => retry = true,
+                _ => {}
+            }
+        }
+        retry
+    }
+
+    fn attached_image(&self, name: &str) -> Result<Arc<ImageEntry>> {
+        lock_unpoison(&self.cache)
+            .images
+            .iter()
+            .find(|c| c.entry.name == name)
+            .map(|c| Arc::clone(&c.entry))
+            .ok_or_else(|| Error::new(libc::ENOENT, format!("{name}: export is not attached")))
+    }
+
+    pub(crate) fn check_write(&self, name: &str) -> Result<()> {
+        let entry = self.attached_image(name)?;
+        let failed = || Error::eio(format!("{name}: WRITE_ERROR"));
+        if entry.data_io.write_error.active() {
+            return Err(failed());
+        }
+        if self.emergency.active.load(Ordering::Relaxed) {
+            // The caller has quiesced the writer and drained device pages. Use
+            // the original open file description to observe delayed errors.
+            entry.flush_inner()?;
+        }
+        // Live CLI sync can also observe a delayed failure on its own fd.
+        let img = read_unpoison(&entry.inner);
+        let off = img.local_header_begin as usize + CUBESTOR_LOCAL_OFF_FLAGS;
+        let flags = match img.meta.as_ref().and_then(|meta| meta.load_u64(off)) {
+            Some(flags) => flags,
+            None => {
+                let mut raw = [0; 8];
+                pread_full(img.local_fd.as_raw_fd(), &mut raw, off as u64)?;
+                u64::from_ne_bytes(raw)
+            }
+        };
+        if entry.data_io.write_error.active() || flags & CUBESTOR_L_F_WRITE_ERROR != 0 {
+            return Err(failed());
+        }
+        Ok(())
+    }
+
     pub fn set_local_flags(&self, name: &str, mask: u64) -> Result<()> {
         const ALLOWED: u64 = CUBESTOR_L_F_READONLY | CUBESTOR_L_F_RECLAIMABLE;
         if !valid_export_name(name) {
@@ -4621,15 +4700,7 @@ impl CubestorState {
             ));
         }
 
-        let entry = {
-            let cache = lock_unpoison(&self.cache);
-            cache
-                .images
-                .iter()
-                .find(|c| c.entry.name == name)
-                .map(|c| Arc::clone(&c.entry))
-        }
-        .ok_or_else(|| Error::new(libc::ENOENT, format!("{name}: export is not attached")))?;
+        let entry = self.attached_image(name)?;
 
         let mut img = write_unpoison(&entry.inner);
         let want_ro = img.readonly || (mask & CUBESTOR_L_F_READONLY) != 0;
@@ -4680,6 +4751,7 @@ impl CubestorState {
             if let Err(err) = img.mirror_local_flags().and_then(|()| {
                 let _ = img.stamp_local_time_at(CUBESTOR_LOCAL_OFF_META_WRITE_TIME, now);
                 fdatasync_fd(img.local_fd.as_raw_fd())
+                    .inspect_err(|err| img.data_io.write_error.record(&img.local_fd, name, err))
                     .map_err(|e| Error::from_io(&format!("fdatasync {}", img.name), e))
             }) {
                 img.readonly = prev_ro;
@@ -4990,7 +5062,9 @@ impl ExportSession {
 
     #[inline]
     fn prealloc_window_bytes(&self) -> u64 {
-        if self.img.prealloc_disabled.load(Ordering::Relaxed) {
+        if self.img.prealloc_disabled.load(Ordering::Relaxed)
+            || self.state.emergency.active.load(Ordering::Relaxed)
+        {
             0
         } else {
             self.state.local_prealloc_window_bytes()
@@ -5107,10 +5181,12 @@ impl ExportSession {
     }
 
     fn cache_fill_paused(&self) -> bool {
-        self.state
-            .cache_fill_paused
-            .get()
-            .is_some_and(|paused| paused.load(Ordering::Relaxed))
+        self.state.emergency.active.load(Ordering::Relaxed)
+            || self
+                .state
+                .cache_fill_paused
+                .get()
+                .is_some_and(|paused| paused.load(Ordering::Relaxed))
     }
 
     // Capacity failures pause future fills. The caller must first release
@@ -5608,11 +5684,17 @@ impl ExportSession {
         }
     }
 
-    fn pwrite_inner(&self, buf: &[u8], mut offset: u64) -> Result<()> {
-        let _meta = crate::perf::enter_stage(crate::perf::Stage::Meta);
-        let mut pos = 0usize;
-        let mut rem = buf.len();
-        let mut edges = {
+    /// Do not taint a volume for invalid requests, read-only policy, or an
+    /// internal retry. A valid device write may already have been acknowledged
+    /// by the kernel even if no local block could be allocated.
+    fn device_write(
+        &self,
+        offset: u64,
+        count: u32,
+        fast_zero: bool,
+        apply: impl FnOnce(UnalignedEdges) -> Result<()>,
+    ) -> Result<()> {
+        let edges = {
             let img = read_unpoison(&self.img.inner);
             if !self.writable {
                 return Err(Error::erofs(format!("{}: export is read-only", img.name)));
@@ -5620,11 +5702,38 @@ impl ExportSession {
             if img.device_writes_closed() {
                 return Err(img.device_write_error());
             }
-            let count_u32 =
-                u32::try_from(buf.len()).map_err(|_| Error::einval("count overflow"))?;
-            img.check_range(offset, count_u32)?;
-            UnalignedEdges::prepare(&img, offset, rem, true)?
+            img.check_range(offset, count)?;
+            if fast_zero && !range_is_page_aligned(offset, count, img.block_size) {
+                return Err(Error::enotsup(format!(
+                    "fast zero requires {}-byte alignment",
+                    img.block_size
+                )));
+            }
+            self.img.data_io.write_error.begin_device_write();
+            UnalignedEdges::prepare(&img, offset, count as usize, !fast_zero)
         };
+        edges.and_then(apply).inspect_err(|err| {
+            if !err.is_throttle() {
+                let fd = Arc::clone(&read_unpoison(&self.img.inner).local_fd);
+                self.img
+                    .data_io
+                    .write_error
+                    .record(&fd, &self.img.name, err);
+            }
+        })
+    }
+
+    fn pwrite_inner(&self, buf: &[u8], offset: u64) -> Result<()> {
+        let _meta = crate::perf::enter_stage(crate::perf::Stage::Meta);
+        let count = u32::try_from(buf.len()).map_err(|_| Error::einval("count overflow"))?;
+        self.device_write(offset, count, false, |edges| {
+            self.write_pages(buf, offset, edges)
+        })
+    }
+
+    fn write_pages(&self, buf: &[u8], mut offset: u64, mut edges: UnalignedEdges) -> Result<()> {
+        let mut pos = 0usize;
+        let mut rem = buf.len();
         edges.prefetch(self.io_verify_policy())?;
         let blk = edges.blk;
         let chunk_blocks = edges.chunk_blocks;
@@ -6031,7 +6140,7 @@ impl ExportSession {
         if self.limit_write {
             self.img.ratelimit.write.reserve(1, 0)?;
         }
-        let result = self.flush_inner();
+        let result = self.img.flush_inner();
         if self.limit_write {
             if let Err(err) = &result {
                 if err.is_throttle() {
@@ -6049,7 +6158,7 @@ impl ExportSession {
             Ok(()) => Ok(()),
             Err(err) if err.is_throttle() => {
                 self.img.ratelimit.write.force_charge(1, 0);
-                let result = self.flush_inner();
+                let result = self.img.flush_inner();
                 if result.is_err() {
                     self.img.ratelimit.write.refund(1, 0);
                 }
@@ -6058,11 +6167,13 @@ impl ExportSession {
             Err(err) => Err(err),
         }
     }
+}
 
+impl ImageEntry {
     fn flush_inner(&self) -> Result<()> {
         let _flush = crate::perf::enter_exclusive_stage(crate::perf::Stage::Flush);
         loop {
-            let mut gate = lock_unpoison(&self.img.flush_gate);
+            let mut gate = lock_unpoison(&self.flush_gate);
             if gate.running {
                 let epoch = gate.epoch;
                 #[cfg(test)]
@@ -6071,14 +6182,13 @@ impl ExportSession {
                 }
                 while gate.running && gate.epoch == epoch {
                     gate = self
-                        .img
                         .flush_cv
                         .wait(gate)
                         .unwrap_or_else(|err| err.into_inner());
                 }
                 // A newer round may have taken our dirty flags but not yet
                 // completed fdatasync. Only trust a clean image at an idle gate.
-                if !gate.running && !read_unpoison(&self.img.inner).dirty() {
+                if !gate.running && !read_unpoison(&self.inner).dirty() {
                     return Ok(());
                 }
                 continue;
@@ -6086,35 +6196,42 @@ impl ExportSession {
             gate.running = true;
             drop(gate);
             let result = self.flush_once();
-            let mut gate = lock_unpoison(&self.img.flush_gate);
+            let mut gate = lock_unpoison(&self.flush_gate);
             gate.running = false;
             gate.epoch = gate.epoch.wrapping_add(1);
-            self.img.flush_cv.notify_all();
+            self.flush_cv.notify_all();
             return result;
         }
     }
 
     fn flush_once(&self) -> Result<()> {
-        let fd = read_unpoison(&self.img.inner).local_fd.as_raw_fd();
-        let generation = self.img.data_io.writebehind.snapshot_gen();
+        let local_fd = Arc::clone(&read_unpoison(&self.inner).local_fd);
+        let fd = local_fd.as_raw_fd();
+        self.data_io.write_error.persist(&local_fd, &self.name);
+        let generation = self.data_io.writebehind.snapshot_gen();
         let plan = {
-            let mut img = write_unpoison(&self.img.inner);
+            let mut img = write_unpoison(&self.inner);
             img.extract_flush_plan()?
         };
-        let Some(plan) = plan else {
-            let name = read_unpoison(&self.img.inner).name.clone();
-            fdatasync_fd(fd).map_err(|e| Error::from_io(&format!("fdatasync {name}"), e))?;
-            self.img.data_io.writebehind.clear_if_unchanged(generation);
-            return Ok(());
+        let result = match &plan {
+            Some(plan) => plan.execute(fd),
+            None => {
+                fdatasync_fd(fd).map_err(|e| Error::from_io(&format!("fdatasync {}", self.name), e))
+            }
         };
-        if let Err(err) = plan.execute(fd) {
-            plan.restore(&mut write_unpoison(&self.img.inner));
+        if let Err(err) = result {
+            self.data_io.write_error.record(&local_fd, &self.name, &err);
+            if let Some(plan) = plan {
+                plan.restore(&mut write_unpoison(&self.inner));
+            }
             return Err(err);
         }
-        self.img.data_io.writebehind.clear_if_unchanged(generation);
+        self.data_io.writebehind.clear_if_unchanged(generation);
         Ok(())
     }
+}
 
+impl ExportSession {
     pub fn write_zeroes(
         &self,
         count: u32,
@@ -6126,7 +6243,10 @@ impl ExportSession {
             self.img.ratelimit.write.reserve(1, count as u64)?;
         }
         let _budget = RequestBudget::enter();
-        let result = self.write_zeroes_inner(count, offset, fast_zero, no_hole);
+        let _meta = crate::perf::enter_stage(crate::perf::Stage::Meta);
+        let result = self.device_write(offset, count, fast_zero, |edges| {
+            self.write_zeroes_inner(count, offset, edges, no_hole)
+        });
         if self.limit_write {
             if let Err(err) = &result {
                 if err.is_throttle() {
@@ -6141,28 +6261,11 @@ impl ExportSession {
         &self,
         count: u32,
         mut offset: u64,
-        fast_zero: bool,
+        mut edges: UnalignedEdges,
         no_hole: bool,
     ) -> Result<()> {
-        let _meta = crate::perf::enter_stage(crate::perf::Stage::Meta);
         let mut rem = count as usize;
-        let mut edges = {
-            let img = read_unpoison(&self.img.inner);
-            if !self.writable {
-                return Err(Error::erofs(format!("{}: export is read-only", img.name)));
-            }
-            if img.device_writes_closed() {
-                return Err(img.device_write_error());
-            }
-            img.check_range(offset, count)?;
-            UnalignedEdges::prepare(&img, offset, rem, !fast_zero)?
-        };
         let block_size = edges.block_size;
-        if fast_zero && !range_is_page_aligned(offset, count, block_size) {
-            return Err(Error::enotsup(format!(
-                "fast zero requires {block_size}-byte alignment"
-            )));
-        }
         edges.prefetch(self.io_verify_policy())?;
         let blk = edges.blk;
         let chunk_blocks = edges.chunk_blocks;
@@ -8261,6 +8364,10 @@ mod tests {
         }
 
         paused.store(false, Ordering::Relaxed);
+        state.emergency.active.store(true, Ordering::Relaxed);
+        session.pread(&mut page, 4096).unwrap();
+        assert_eq!(map_word(&path, 1), CUBESTOR_ABSENT);
+        state.emergency.active.store(false, Ordering::Relaxed);
         // Inject a data-write ENOSPC after a successful shared read and claims.
         let full = OpenOptions::new().write(true).open("/dev/full").unwrap();
         write_unpoison(&session.img.inner).local_write_fd = Some(full.into());
@@ -8284,6 +8391,8 @@ mod tests {
             .cache_fill_aborted(Error::new(libc::EDQUOT, "quota"))
             .unwrap();
         assert!(paused.load(Ordering::Relaxed));
+        state.check_write("vol").unwrap();
+        assert_eq!(file_header(&path).local_flags & CUBESTOR_L_F_WRITE_ERROR, 0);
     }
 
     #[test]
@@ -9322,6 +9431,168 @@ mod tests {
         }
         s.pwrite(&[42; 512], 0).unwrap();
         assert_eq!(map_word(&dir.path().join("vol"), 0), 1);
+        s.flush().unwrap();
+        assert_eq!(s.state.check_write("vol").unwrap_err().errno, libc::EIO);
+        s.state
+            .set_local_flags("vol", CUBESTOR_L_F_READONLY)
+            .unwrap();
+        drop(s);
+        let s = open_verified_session(&dir);
+        assert!(s
+            .state
+            .check_write("vol")
+            .unwrap_err()
+            .message
+            .contains("WRITE_ERROR"));
+        assert!(crate::backend::local::clone_with_cache(
+            dir.path(),
+            "vol",
+            "bad-clone",
+            0,
+            false,
+            Default::default(),
+            false
+        )
+        .is_err());
+        assert!(!dir.path().join("bad-clone").exists());
+    }
+
+    #[test]
+    fn local_clone_rechecks_parent_after_copy_and_removes_failed_child() {
+        use crate::backend::local;
+
+        let dir = TempDir::new("local-clone-write-error");
+        let s = flush_test_session(&dir);
+        s.pwrite(&[42; 4096], 0).unwrap();
+        s.flush().unwrap();
+        s.state.check_write("vol").unwrap();
+        // Deliver a delayed writebehind error after the clean header has
+        // already been copied. No new device write races the clone.
+        let parent = Arc::clone(&s);
+        local::AFTER_CLONE_COPY.set(Some(Box::new(move || {
+            let img = read_unpoison(&parent.img.inner);
+            parent.img.data_io.write_error.record(
+                &img.local_fd,
+                "vol",
+                &std::io::Error::from_raw_os_error(libc::ENOSPC),
+            );
+        })));
+        let err = local::clone(dir.path(), "vol", "child", 0, false).unwrap_err();
+        assert!(err.message.contains("WRITE_ERROR"));
+        assert!(!dir.path().join("child").exists());
+        assert_ne!(
+            file_header(&dir.path().join("vol")).local_flags & CUBESTOR_L_F_WRITE_ERROR,
+            0
+        );
+        assert!(local::clone(dir.path(), "vol", "child", 0, false).is_err());
+        assert!(!dir.path().join("child").exists());
+    }
+
+    #[test]
+    fn emergency_retries_busy_images_and_only_releases_unused_preallocation() {
+        let dir = TempDir::new("emergency-prealloc");
+        crate::backend::local::create(dir.path(), "vol", 8 << 20, 0, 4096).unwrap();
+        let s = open_verified_session(&dir);
+        let data = vec![0x5a; 256 << 10];
+        s.pwrite(&data, 0).unwrap();
+        s.state.emergency.active.store(true, Ordering::Relaxed);
+        {
+            let img = read_unpoison(&s.img.inner);
+            assert!(s.state.release_unused_prealloc());
+            if !s.img.prealloc_disabled.load(Ordering::Relaxed) {
+                assert!(!img.prealloc_windows.is_empty());
+            }
+        }
+        assert!(!s.state.release_unused_prealloc());
+        s.pwrite(&data, data.len() as u64).unwrap();
+        assert!(read_unpoison(&s.img.inner).prealloc_windows.is_empty());
+        s.state.check_write("vol").unwrap();
+        let mut actual = vec![0; 2 * data.len()];
+        s.pread(&mut actual, 0).unwrap();
+        assert_eq!(actual, data.repeat(2));
+    }
+
+    #[test]
+    fn emergency_sync_failure_is_sticky_even_after_successful_retry() {
+        let dir = TempDir::new("emergency-sync-error");
+        let s = flush_test_session(&dir);
+        s.pwrite(&[0x5a; 4096], 0).unwrap();
+        s.state.emergency.active.store(true, Ordering::Relaxed);
+        // /dev/full rejects fdatasync and cannot store the marker. Restore
+        // the image fd to test that the next flush retries persistence.
+        let full = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let original = std::mem::replace(
+            &mut write_unpoison(&s.img.inner).local_fd,
+            Arc::new(full.into()),
+        );
+        assert!(s.state.check_write("vol").is_err());
+        write_unpoison(&s.img.inner).local_fd = original;
+        assert!(read_unpoison(&s.img.inner).dirty());
+        s.state.emergency.active.store(false, Ordering::Relaxed);
+        assert!(s
+            .state
+            .check_write("vol")
+            .unwrap_err()
+            .message
+            .contains("WRITE_ERROR"));
+        s.flush().unwrap();
+        assert_ne!(
+            file_header(&dir.path().join("vol")).local_flags & CUBESTOR_L_F_WRITE_ERROR,
+            0
+        );
+    }
+
+    #[test]
+    fn live_sync_error_reaches_attached_image_and_survives_policy_changes() {
+        let dir = TempDir::new("live-sync-write-error");
+        let s = flush_test_session(&dir);
+        s.pwrite(&[1; 4096], 0).unwrap();
+        s.state.check_write("vol").unwrap();
+        let path = dir.path().join("vol");
+        let begin = file_header(&path).local_header_begin;
+        let fd = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .into();
+        crate::backend::overlay::persist_write_error(&fd, begin).unwrap();
+        assert_eq!(s.state.check_write("vol").unwrap_err().errno, libc::EIO);
+        s.state
+            .set_local_flags("vol", CUBESTOR_L_F_READONLY)
+            .unwrap();
+        let expected = CUBESTOR_L_F_WRITE_ERROR | CUBESTOR_L_F_READONLY;
+        assert_eq!(file_header(&path).local_flags & expected, expected);
+    }
+
+    #[test]
+    fn check_write_flushes_only_while_in_emergency() {
+        let dir = TempDir::new("check-write");
+        let s = flush_test_session(&dir);
+        assert_eq!(
+            s.state.check_write("absent").unwrap_err().errno,
+            libc::ENOENT
+        );
+        assert!(s.pwrite(&[1], s.virtual_size).is_err());
+        assert!(s.write_zeroes(512, 1, true, false).is_err());
+        s.pwrite(&[1; 4096], 0).unwrap();
+        s.state.check_write("vol").unwrap();
+        assert!(read_unpoison(&s.img.inner).dirty());
+        s.state.emergency.active.store(true, Ordering::Relaxed);
+        assert_eq!(s.prealloc_window_bytes(), 0);
+        s.state.check_write("vol").unwrap();
+        assert!(!read_unpoison(&s.img.inner).dirty());
+        s.pwrite(&[2; 4096], 0).unwrap();
+        s.state.emergency.active.store(false, Ordering::Relaxed);
+        assert_ne!(s.prealloc_window_bytes(), 0);
+        s.state.check_write("vol").unwrap();
+        assert!(read_unpoison(&s.img.inner).dirty());
+        s.flush().unwrap();
+        assert!(!read_unpoison(&s.img.inner).dirty());
     }
 
     fn open_verified_session(dir: &TempDir) -> ExportSession {
@@ -9425,6 +9696,7 @@ mod tests {
             libc::ENOSPC
         );
         assert_eq!(map_word(&dir.path().join("vol"), 1), CUBESTOR_ABSENT);
+        assert!(s.state.check_write("vol").is_err());
     }
 
     #[test]

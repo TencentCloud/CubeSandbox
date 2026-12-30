@@ -20,6 +20,8 @@ Cubestor 把这两件事拆开：
 - 写时复制克隆不必先抄整卷，克隆后立刻可用。
 - 增量 `sync` 只发布变化块，其他节点不必再做一次全量分发。
 
+本地空间紧张时，`local` 和 `overlay` 都会进入 [Emergency](docs/zh/design/reclaim.md#emergency)，减少预分配并在受管设备轻量刷新时等待本地落盘。顺序写、共享读和快照可能变慢。参见[性能影响与保护范围](docs/zh/design/constraints.md#emergency)和[单卷写入错误排查](docs/zh/operations/cubestorcli.md#info)。
+
 ## 整体结构
 
 ```

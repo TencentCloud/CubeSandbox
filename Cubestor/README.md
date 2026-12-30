@@ -22,6 +22,8 @@ Cubestor splits the two jobs:
 - A copy-on-write clone becomes usable without copying the whole volume first.
 - Incremental `sync` publishes only changed blocks, so other nodes pick up updates without a full redistribute.
 
+When local space runs low, both `local` and `overlay` enter [Emergency](docs/en/design/reclaim.md#emergency) to reduce preallocation and make managed device light flushes wait for local durability. Sequential writes, shared reads and snapshots may slow down. See [performance impact and protection limits](docs/en/design/constraints.md#emergency) and [checking a volume for write errors](docs/en/operations/cubestorcli.md#info).
+
 ## Architecture
 
 ```

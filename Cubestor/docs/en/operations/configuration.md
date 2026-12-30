@@ -26,7 +26,7 @@ Keys are case-insensitive and `_` and `-` are equivalent. Boolean values accept 
 | `metrics-listen` | `127.0.0.1:19092` | HTTP `/metrics` listen address (`off` or empty disables; env `CUBESTOR_METRICS_LISTEN`) |
 | `multi-instance` | `false` | Allow more than one daemon instance |
 | `verify-policy` | `off` | Mismatch policy for `DATA_VERIFY` reads: `off`, `warn`, `error`, `abort`, or `fence` |
-| `control-socket` | `/run/cubestor/control/<ip>-<port>.ctl` | Local control socket for `stats`, `perf`, and online policy flags (CLI flag: `--control`). Always enabled for all frontends (non-root falls back to `$XDG_RUNTIME_DIR/cubestor/control` or `$TMPDIR/cubestor-control-<uid>`). Set explicitly to override the path or bind loopback `ADDR:PORT` (mutating commands like `SET_LOCAL_FLAGS` / `attach --reclaimable` require a Unix socket). |
+| `control-socket` | `/run/cubestor/control/<ip>-<port>.ctl` | Local control socket (CLI flag: `--control`). Always enabled for all frontends (non-root falls back to `$XDG_RUNTIME_DIR/cubestor/control` or `$TMPDIR/cubestor-control-<uid>`). `stats` and `perf` accept a Unix path or loopback `ADDR:PORT`. Online policy updates (`SET_LOCAL_FLAGS`) and managed device `flush --light` checks (`CHECK_WRITE`) require a Unix socket. |
 
 ## `[frontend]`
 
@@ -68,6 +68,7 @@ Notes on `max-io-size`:
 | `follow` | `true` | Read unchanged pages from a local parent |
 | `shared-cache` | `all` | Cache shared reads locally; `off` disables it. With `reclaim = 2`, new fills pause below `reclaim-low` and resume at `reclaim-high`. |
 | `shared-cache-max-io` | `0` | Maximum read length eligible for cache fill; 0 means unlimited |
+| `local-space-emergency-threshold` | 5% of capacity, capped at `reclaim-low / 4` at level 2 | Free space in integer MiB. `0` disables the monitor. A positive value must be below capacity and, at level 2, below `reclaim-low`. |
 | `local-prealloc-window` | `8M` | Sliding `fallocate(FALLOC_FL_KEEP_SIZE)` window for sequential local data allocations. Values below `2 * block_size` disable preallocation. Metadata writes always use buffered `pwrite`. |
 | `local-cache-policy` | `writeback` | Local data writes: `writeback` (kernel writeback), `writebehind` (background writeback hints), or `writearound` (`O_DIRECT` writes). Reads and metadata stay buffered |
 | `local-cache-writebehind-threads-max` | `4` | Daemon-wide worker limit, 1–64. One worker per shard starts on demand |
@@ -76,8 +77,8 @@ Notes on `max-io-size`:
 | `local-cache-writebehind-max-dirty` | `256M` | Daemon-wide budget for queued and in-flight writebehind hints across shards (`8M`–`64G` in `4K` steps); divided across shards with a per-shard floor of 8 MiB |
 | `local-block-remap` | `true` | Default policy for newly prepared sparse local images: decouple local physical block numbers and `alloc_bitmap` from shared (`CUBESTOR_L_INCOMPAT_BLOCK_REMAP = 0x1`). **Compatibility**: shared format is unchanged (nodes with remap on/off can share the same baseline), but older `cubestord`/`cubestorcli` binaries that do not know bit `0x1` refuse to open, `sync`, or `check --fix` remap local images — set `local-block-remap = false` during mixed-version rollouts or before downgrading |
 | `reclaim` | 2 | Reclaim level 0, 1, or 2 |
-| `reclaim-low` | 10% of local filesystem capacity, minimum 1 GiB (capped at 25% below 4 GiB) | Level-2 [reclaim](../design/reclaim.md) low watermark in positive integer MiB. If the default low would equal or exceed an explicit high, use half of high. |
-| `reclaim-high` | Usually `2 * low` | Positive integer MiB. If omitted and `2 * low` reaches or exceeds capacity, use the midpoint between low and capacity. At level 2 the daemon requires `0 < low < high < local filesystem capacity` and rejects invalid settings at startup without changing explicit values. |
+| `reclaim-low` | 20% of local filesystem capacity, minimum 1 GiB (capped at 25% below 4 GiB) | Level-2 [reclaim](../design/reclaim.md) low watermark in positive integer MiB. When only high is set, use 10% with the same bounds, or half of high if the result would equal or exceed high. |
+| `reclaim-high` | `2 * low` (normally 40% of capacity) | Positive integer MiB. If omitted and `2 * low` reaches or exceeds capacity, use the midpoint between low and capacity. At level 2 the daemon requires `0 < low < high < local filesystem capacity` and rejects invalid settings at startup without changing explicit values. |
 | `reclaim-interval` | 60 seconds | Scheduled reclaim scan interval. Level 2 also checks local free space every second between scans. |
 | `reclaim-orphan-grace` | 600 seconds | Minimum time a local volume must stay continuously absent from a healthy shared mount before daemon level-1 reclaim deletes it as an orphan (`0` disables the grace wait; level-2 synced eviction is never delayed). |
 | `shared-io-timeout` | 0 (unlimited) | Maximum seconds `cubestord` retries shared I/O across FUSE restarts/remounts or plugin/gRPC outages before returning `EIO`. `0` waits until recovery or daemon shutdown. When `shared-io-timeout = 0`, control-plane `open`/`list` retries stay bounded at 10s so attach/reconnect handshakes fail promptly and release local locks (positive values apply as configured). Note: in-process recovery only applies within the deployment orchestrator's restart/liveness window (for example, systemd `cubestor-mount.sh` and Kubernetes `livenessProbe` thresholds). |
@@ -85,6 +86,8 @@ Notes on `max-io-size`:
 | `shared-*` limits | 0 | Process-wide shared IOPS and bandwidth limits |
 
 `shared-dir`, `shared-plugin-so`, and `shared-plugin-grpc` are mutually exclusive. Device writes stay local with all three stores and can fail with `ENOSPC` or `EDQUOT`. `cubestorcli sync` publishes local changes to the shared baseline.
+
+`reclaim = 0` does not disable [Emergency](../design/reclaim.md#emergency). With both Emergency and level 2 enabled, startup requires `0 < emergency < low < high < capacity`. Raising the Emergency threshold pauses preallocation earlier and makes more managed [device light flushes](cubestorcli.md#flush) wait for local durability. Review the [performance impact and protection limits](../design/constraints.md#emergency) before tuning.
 
 **Upgrades:** The legacy overlay keys `shared-fallback-low` and `shared-fallback-high` and their `cubestord` flags `--shared-fallback-low` and `--shared-fallback-high` still parse unsigned integers. Their values are ignored; nonzero settings produce a warning. They do not affect reclaim watermarks. Helm and one-click no longer emit these keys.
 
@@ -94,6 +97,7 @@ Notes on `max-io-size`:
 | --- | --- | --- |
 | `dir` | required | Image directory |
 | `follow` | `true` | Read unchanged pages from a parent in the same directory |
+| `local-space-emergency-threshold` | 5% of capacity | Integer MiB below capacity, `0` disables. [Emergency](../design/reclaim.md#emergency) monitors space independently and affects preallocation and light flushes, without shared cache or reclaim. |
 | `local-prealloc-window` | `8M` | Sliding `fallocate(FALLOC_FL_KEEP_SIZE)` window for sequential local data allocations. Values below `2 * block_size` disable preallocation. Metadata writes always use buffered `pwrite`. |
 | `local-cache-policy` | `writeback` | `writeback`, `writebehind`, or `writearound` (same semantics as overlay) |
 | `local-cache-writebehind-threads-max` | `4` | Daemon-wide worker limit, 1–64 |

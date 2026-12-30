@@ -59,6 +59,7 @@ cubestord --config /etc/cubestor/cubestord.conf --daemon
 --shared-cache off|all
 --shared-cache-max-io SIZE
 --local-prealloc-window SIZE
+--local-space-emergency-threshold MiB      （整数，0 关闭）
 --local-cache-policy writeback|writebehind|writearound
 --local-cache-writebehind-threads-max N     （1..=64，默认 4）
 --local-cache-writebehind-threshold SIZE    （4K 到 8M，须为 4K 的倍数，默认 4M）

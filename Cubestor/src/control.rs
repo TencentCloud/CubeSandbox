@@ -610,7 +610,7 @@ fn serve(
         } else {
             Some(export)
         };
-        match observe::control_snapshot(export) {
+        match observe::control_snapshot_with_backend(export, backend) {
             Ok(body) => body,
             Err(err) => format!("error {err}\n"),
         }
@@ -634,6 +634,24 @@ fn serve(
                 Some(op) => perf::control_snapshot(Some(op)),
                 None => format!("error invalid perf argument '{other}'\n"),
             },
+        }
+    } else if let Some(name) = line.strip_prefix("CHECK_WRITE ") {
+        if !allow_mutate {
+            format!(
+                "error errno={} CHECK_WRITE requires a Unix control socket\n",
+                libc::EACCES
+            )
+        } else if let Some(backend) = backend {
+            match backend.check_write(name) {
+                Ok(()) => "ok\nend\n".to_string(),
+                Err(err) => format!(
+                    "error errno={} {}\n",
+                    err.errno,
+                    err.message.replace(['\r', '\n'], " ")
+                ),
+            }
+        } else {
+            "error backend does not support CHECK_WRITE\n".to_string()
         }
     } else if line == "SET_LOCAL_FLAGS" || line.starts_with("SET_LOCAL_FLAGS ") {
         if !allow_mutate {
@@ -1138,6 +1156,12 @@ mod tests {
                     .push((export_name.to_string(), flags));
                 Ok(())
             }
+            fn check_write(&self, export_name: &str) -> crate::core::Result<()> {
+                if export_name == "broken" {
+                    return Err(crate::core::Error::eio("WRITE_ERROR"));
+                }
+                Ok(())
+            }
             fn shutdown(&self) {}
         }
 
@@ -1175,6 +1199,11 @@ mod tests {
         assert!(send_unix("SET_LOCAL_FLAGS\n").starts_with("error "));
         assert!(send_unix("SET_LOCAL_FLAGS vol\n").starts_with("error "));
         assert!(send_unix("SET_LOCAL_FLAGS vol bogus\n").starts_with("error "));
+        assert_eq!(send_unix("CHECK_WRITE vol\n"), "ok\nend\n");
+        assert_eq!(
+            send_unix("CHECK_WRITE broken\n"),
+            format!("error errno={} WRITE_ERROR\n", libc::EIO)
+        );
 
         // Loopback TCP control sockets are unauthenticated and must reject mutating commands.
         let tcp_server = ControlServer::start_with_backend(
@@ -1201,6 +1230,7 @@ mod tests {
             )
         );
         assert!(send_tcp("STATS\n").starts_with("ok\n"));
+        assert!(send_tcp("CHECK_WRITE vol\n").starts_with("error "));
 
         let calls = backend.calls.lock().unwrap();
         assert_eq!(

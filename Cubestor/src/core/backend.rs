@@ -127,6 +127,11 @@ pub trait Backend: Send + Sync + 'static {
     fn set_local_flags(&self, _export_name: &str, _flags: u64) -> Result<()> {
         Err(unsupported("set-local-flags"))
     }
+    /// Verify an attached export after its kernel device pages were drained.
+    fn check_write(&self, _export_name: &str) -> Result<()> {
+        Err(unsupported("check-write"))
+    }
+    fn append_space_stats(&self, _out: &mut String) {}
     /// Signal the backend that daemon shutdown has started, before frontend
     /// worker pools are joined. Backends with blocking retry loops use this to
     /// wake and abort in-flight waits so `pool.shutdown()` cannot deadlock.
