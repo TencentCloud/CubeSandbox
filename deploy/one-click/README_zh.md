@@ -234,6 +234,29 @@ cp env.example .env
 sudo ./install.sh
 ```
 
+### 升级与组件配置文件
+
+在已有环境上执行升级（`--mode=upgrade`，或检测到已有安装时的默认 `auto` 模式）时，配置文件分两类处理：
+
+- **自动保留**：`.one-click.env`（与包内 `.env` 合并）、`Cubelet/dynamicconf/conf.yaml`（网络与宿主机配置）以及 Volume 插件配置。
+- **用新包替换**：`CubeMaster/conf.yaml`、`CubeTemplateCenter/conf.yaml`、`Cubelet/config/config.toml`，以及 `coredns/Corefile.template` 等其他静态模板。这些文件中的手工修改不会自动合并（`CubeMaster/conf.yaml` 中的 `extra_conf.enable_host_mount` 除外）。
+
+替换前，安装器会自动把旧文件备份到 `/usr/local/services/cubetoolbox/.backup/upgrade-<时间戳>/`。
+
+针对三个主要组件配置（`CubeMaster/conf.yaml`、`CubeTemplateCenter/conf.yaml`、`Cubelet/config/config.toml`），安装器会在停服前检查是否相对上次安装有过改动：
+
+- **检测到本地修改时**：升级会默认暂停，避免静默覆盖。可先按错误提示中的 `diff` 命令查看具体改动，确认可以覆盖后再传入 `ONE_CLICK_CONFIRM_CONFIG_RESET=1` 继续执行：
+
+  ```bash
+  sudo env ONE_CLICK_CONFIRM_CONFIG_RESET=1 ./install.sh --mode=upgrade
+  ```
+
+  升级完成后，可对照备份目录中的 `config-changes.diff` 重新应用改动（或从备份拷回原文件），再重启对应服务。
+
+- **从旧版本首次升级**：由于还没有历史配置快照，安装器会提示无法判断是否做过手工修改，但仍会先备份旧文件再继续升级。
+
+其他静态模板（如 `coredns/Corefile.template`）目前不会在升级前拦截检测；如曾手工修改，升级后请自行重新应用。
+
 ### 在线安装与可选组件开关
 
 `online-install.sh` 只是 one-click 发布包的下载入口：完成下载、解压后仍会执行包内同一份

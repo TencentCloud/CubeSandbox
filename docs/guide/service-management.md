@@ -111,6 +111,10 @@ The two most common config entry points:
 - Top-level env: `/usr/local/services/cubetoolbox/.one-click.env`
 - Per-component: `Cubelet/config/config.toml`, `Cubelet/dynamicconf/conf.yaml`, `CubeMaster/conf.yaml`, `cubeproxy/global.conf`, `coredns/Corefile.template`
 
+::: warning Static component configs are replaced on upgrade
+`--mode=upgrade` preserves `.one-click.env` and `Cubelet/dynamicconf/conf.yaml`, but replaces static configs (`CubeMaster/conf.yaml`, `CubeTemplateCenter/conf.yaml`, `Cubelet/config/config.toml`, `coredns/Corefile.template`, etc.) from the new package. The installer backs up your old files beforehand and pauses if it detects local edits to the first three; re-apply your customizations from the backup after upgrading. See [one-click README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README.md#upgrading-and-component-config-files).
+:::
+
 Restart the **service that consumes that config**:
 
 ```bash

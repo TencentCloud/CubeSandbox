@@ -291,7 +291,7 @@ cubemastercli tpl create-from-image \
   ./install.sh --mode=upgrade
   ```
 
-  > 关于升级时的 `.env` 三方合并规则及开关项注意事项，请参阅 [one-click README — Target Machine Installation](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README.md)。
+  > 关于升级时的 `.env` 合并规则及组件静态配置（`CubeMaster/conf.yaml`、`CubeTemplateCenter/conf.yaml`、`Cubelet/config/config.toml`）的备份与替换行为，请参阅 [one-click README — 升级与组件配置文件](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README_zh.md#升级与组件配置文件)。
 
 - **卸载**：与在线部署一致，直接执行：
 

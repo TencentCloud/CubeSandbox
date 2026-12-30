@@ -1463,8 +1463,10 @@ _remove_env_keys() {
   if ! awk -v keys="$*" '
       BEGIN { n = split(keys, k, " "); for (i = 1; i <= n; i++) drop[k[i]] = 1 }
       {
-        if (match($0, /^[A-Za-z_][A-Za-z0-9_]*=/)) {
-          key = substr($0, 1, RLENGTH - 1)
+        line = $0
+        sub(/^[[:space:]]*(export[[:space:]]+)?/, "", line)
+        if (match(line, /^[A-Za-z_][A-Za-z0-9_]*=/)) {
+          key = substr(line, 1, RLENGTH - 1)
           if (key in drop) next
         }
         print
@@ -2265,11 +2267,12 @@ assert_safe_install_prefix() {
   fi
 
   # Content sanity check: the custom-prefix wipe deletes every top-level entry
-  # except '.backup'. Refuse unless the prefix is a recognised CubeSandbox
-  # install (a marker artifact is present) or effectively empty (nothing to
-  # destroy; '.backup' alone is accepted only when it is a real directory). This
-  # closes the denylist gap -- e.g. /usr/local or /var/lib are deep enough and
-  # not blacklisted, but hold foreign content with no CubeSandbox markers.
+  # except '.backup' and '.config-baseline'. Refuse unless the prefix is a
+  # recognised CubeSandbox install (a marker artifact is present) or effectively
+  # empty (nothing to destroy; retained dirs alone are accepted only as real
+  # directories). This closes the denylist gap -- e.g. /usr/local or /var/lib are
+  # deep enough and not blacklisted, but hold foreign content with no CubeSandbox
+  # markers.
   if [[ -d "${norm}" ]]; then
     _assert_no_top_level_symlinks "${norm}" "${prefix}"
     _assert_cube_prefix_marker_or_empty "${norm}" "${prefix}"
@@ -2310,7 +2313,7 @@ _assert_cube_prefix_marker_or_empty() {
   done
   if [[ -z "${cube_marker}" ]]; then
     local stray
-    stray="$(find "${dir}" -mindepth 1 -maxdepth 1 ! -name '.backup' -print -quit 2>/dev/null || true)"
+    stray="$(find "${dir}" -mindepth 1 -maxdepth 1 ! -name '.backup' ! -name '.config-baseline' -print -quit 2>/dev/null || true)"
     if [[ -n "${stray}" ]]; then
       die "refusing to wipe install root ${display}: directory is not empty and contains no CubeSandbox installation markers (.one-click.env / CubeMaster / CubeAPI / Cubelet). Remove the foreign content first."
     fi
@@ -2343,7 +2346,7 @@ wipe_custom_install_prefix_contents() {
     # gap between path validation and destructive deletion.
     _assert_no_top_level_symlinks "." "${prefix}"
     _assert_cube_prefix_marker_or_empty "." "${prefix}"
-    find . -mindepth 1 -maxdepth 1 ! -name '.backup' -exec rm -rf -- {} +
+    find . -mindepth 1 -maxdepth 1 ! -name '.backup' ! -name '.config-baseline' -exec rm -rf -- {} +
   )
 }
 
@@ -2912,6 +2915,229 @@ preflight_upgrade_disk_space() {
   fi
 }
 
+# Component static config files that each release copies from the package. The
+# installer does not merge them on upgrade (only .env, dynamicconf and the
+# volume plugin configs are preserved), so record and baseline them.
+ONE_CLICK_MANAGED_CONFIG_FILES=(
+  "CubeMaster/conf.yaml"
+  "CubeTemplateCenter/conf.yaml"
+  "Cubelet/config/config.toml"
+)
+
+# managed_config_files: print the tracked component config paths (relative to
+# the install root). Callers skip paths that are absent on the current role.
+managed_config_files() {
+  printf '%s\n' "${ONE_CLICK_MANAGED_CONFIG_FILES[@]}"
+}
+
+# save_config_baseline: after a successful install/upgrade, snapshot the
+# rendered component configs into <prefix>/.config-baseline (root-only). The
+# next upgrade compares against this to detect hand edits. The directory lives
+# outside every path the installer wipes or replaces.
+save_config_baseline() {
+  local install_prefix="$1"
+  local baseline_dir="${install_prefix}/.config-baseline"
+  local staging="${install_prefix}/.config-baseline.new.$$"
+  local rel src dst saved=0
+
+  [[ ! -L "${baseline_dir}" ]] \
+    || die "refusing to replace symlink config baseline directory: ${baseline_dir}"
+  rm -rf "${staging}"
+  mkdir -p "${staging}"
+  chmod 700 "${staging}"
+
+  while IFS= read -r rel; do
+    src="${install_prefix}/${rel}"
+    [[ -f "${src}" ]] || continue
+    dst="${staging}/${rel}"
+    mkdir -p "$(dirname "${dst}")"
+    cp -f "${src}" "${dst}"
+    saved=1
+  done < <(managed_config_files)
+
+  if [[ "${saved}" -eq 0 ]]; then
+    rm -rf "${staging}"
+    log "no component config files under ${install_prefix}; skipped config baseline"
+    return 0
+  fi
+  find "${staging}" -type d -exec chmod 700 {} +
+  find "${staging}" -type f -exec chmod 600 {} +
+  rm -rf "${baseline_dir}"
+  mv "${staging}" "${baseline_dir}"
+  log "saved component config baseline to ${baseline_dir}"
+}
+
+# invalidate_config_baseline: drop the previous baseline once an upgrade has
+# backed up the old configs and is about to replace files, so a mid-upgrade
+# failure cannot leave new configs paired with an old baseline on retry.
+invalidate_config_baseline() {
+  local install_prefix="$1"
+  local baseline_dir="${install_prefix}/.config-baseline"
+
+  [[ ! -L "${baseline_dir}" ]] \
+    || die "refusing to remove symlink config baseline directory: ${baseline_dir}"
+  if [[ -d "${baseline_dir}" ]]; then
+    rm -rf "${baseline_dir}"
+  fi
+}
+
+# check_config_replacement_gate: before an upgrade touches services or files,
+# refuse to silently replace tracked config files whose content differs from the
+# saved baseline unless ONE_CLICK_CONFIRM_CONFIG_RESET=1. Without a baseline
+# (first upgrade from an older release, or a file missing from the baseline)
+# warn and continue; the backup record generated after backup_before_upgrade
+# names the files and backup location.
+check_config_replacement_gate() {
+  local install_prefix="$1"
+  local confirm="${ONE_CLICK_CONFIRM_CONFIG_RESET:-0}"
+  local baseline_dir="${install_prefix}/.config-baseline"
+  local rel cur base
+  local -a modified=() missing_baseline=()
+
+  [[ ! -L "${baseline_dir}" ]] \
+    || die "refusing to use symlink config baseline directory: ${baseline_dir}"
+
+  while IFS= read -r rel; do
+    cur="${install_prefix}/${rel}"
+    [[ -f "${cur}" ]] || continue
+    base="${baseline_dir}/${rel}"
+    if [[ ! -f "${base}" ]]; then
+      missing_baseline+=("${rel}")
+      continue
+    fi
+    if ! cmp -s "${base}" "${cur}"; then
+      modified+=("${rel}")
+    fi
+  done < <(managed_config_files)
+
+  if [[ ! -d "${baseline_dir}" ]]; then
+    log "WARNING: no component config baseline at ${baseline_dir}; cannot tell whether component config files were customized (first upgrade from an older release?). They are replaced by the package; originals are backed up before replacement."
+  else
+    for rel in "${missing_baseline[@]}"; do
+      log "WARNING: no baseline entry for ${install_prefix}/${rel}; cannot tell whether it was customized (it will be replaced by the package)."
+    done
+  fi
+
+  if [[ "${#modified[@]}" -eq 0 ]]; then
+    return 0
+  fi
+
+  if [[ "${confirm}" == "1" ]]; then
+    log "WARNING: replacing manually modified component config files (ONE_CLICK_CONFIRM_CONFIG_RESET=1):"
+    for rel in "${modified[@]}"; do
+      log "  - ${install_prefix}/${rel}"
+    done
+    return 0
+  fi
+
+  log "refusing to upgrade: component config files were modified since the last install:"
+  for rel in "${modified[@]}"; do
+    log "  - ${install_prefix}/${rel}"
+    log "    review: diff -u ${baseline_dir}/${rel} ${install_prefix}/${rel}"
+  done
+  die "refusing to upgrade: these component config files are replaced (not merged) by the package. Review the diff command(s) above, then set ONE_CLICK_CONFIRM_CONFIG_RESET=1 to continue anyway; originals will be backed up under ${install_prefix}/.backup/upgrade-<timestamp>/ with a diff of your edits."
+}
+
+# write_config_replacement_record: write config-replacement.txt and (when a
+# baseline exists) config-changes.diff into the upgrade backup dir, and print
+# the operator-facing warning naming the replaced files and backup location.
+write_config_replacement_record() {
+  local install_prefix="$1"
+  local backup_dir="$2"
+  local baseline_dir="${install_prefix}/.config-baseline"
+  local report="${backup_dir}/config-replacement.txt"
+  local diff_file="${backup_dir}/config-changes.diff"
+  local baseline_present=0 rel cur base backup_file diff_rc
+  local modified_count=0 unknown_count=0 unchanged_count=0
+
+  [[ ! -L "${baseline_dir}" ]] \
+    || die "refusing to use symlink config baseline directory: ${baseline_dir}"
+
+  ensure_dir "${backup_dir}"
+  [[ -d "${baseline_dir}" ]] && baseline_present=1
+
+  (umask 077; : > "${report}")
+  chmod 600 "${report}"
+  if [[ "${baseline_present}" == "1" ]]; then
+    (umask 077; : > "${diff_file}")
+    chmod 600 "${diff_file}"
+  fi
+
+  {
+    printf 'CubeSandbox one-click component config replacement record\n'
+    printf 'install_prefix: %s\n' "${install_prefix}"
+    printf 'backup_dir: %s\n' "${backup_dir}"
+    if [[ "${baseline_present}" == "1" ]]; then
+      printf 'baseline_dir: %s\n' "${baseline_dir}"
+    else
+      printf 'baseline_dir: %s (missing)\n' "${baseline_dir}"
+    fi
+    printf '\nReplaced component config files:\n'
+  } >> "${report}"
+
+  log "WARNING: upgrade replaces component config files; manual edits are NOT merged:"
+  while IFS= read -r rel; do
+    cur="${install_prefix}/${rel}"
+    [[ -f "${cur}" ]] || continue
+    base="${baseline_dir}/${rel}"
+    backup_file="${backup_dir}/${rel}"
+    if [[ -f "${base}" ]]; then
+      if cmp -s "${base}" "${cur}"; then
+        printf -- '- %s: unchanged since last install (matches baseline)\n' "${rel}" >> "${report}"
+        log "  - ${cur} (unchanged since last install)"
+        unchanged_count=$((unchanged_count + 1))
+      else
+        printf -- '- %s: MODIFIED since last install (manual edits will be replaced)\n' "${rel}" >> "${report}"
+        if [[ -f "${backup_file}" ]]; then
+          printf '    backup: %s\n' "${backup_file}" >> "${report}"
+        fi
+        log "  - ${cur} (MODIFIED since last install)"
+        modified_count=$((modified_count + 1))
+        diff_rc=0
+        diff -u --label "baseline/${rel}" --label "current/${rel}" "${base}" "${cur}" >> "${diff_file}" || diff_rc=$?
+        if [[ "${diff_rc}" -gt 1 ]]; then
+          log "WARNING: failed to generate unified diff for ${rel}"
+        fi
+      fi
+    else
+      printf -- '- %s: unknown (no baseline; manual changes cannot be detected)\n' "${rel}" >> "${report}"
+      if [[ -f "${backup_file}" ]]; then
+        printf '    backup: %s\n' "${backup_file}" >> "${report}"
+      fi
+      log "  - ${cur} (unknown: no baseline)"
+      unknown_count=$((unknown_count + 1))
+    fi
+  done < <(managed_config_files)
+
+  {
+    printf '\nSummary: %s modified, %s unchanged, %s unknown (no baseline)\n' \
+      "${modified_count}" "${unchanged_count}" "${unknown_count}"
+    if [[ "${baseline_present}" == "0" ]]; then
+      printf 'No historical config baseline exists; manual changes cannot be detected. Old files were backed up to %s.\n' "${backup_dir}"
+    elif [[ "${modified_count}" -gt 0 ]]; then
+      printf 'Unified diff of local modifications: %s\n' "${diff_file}"
+    elif [[ "${unknown_count}" -gt 0 ]]; then
+      printf '%s file(s) had no baseline entry and cannot be judged; tracked files with a baseline matched.\n' "${unknown_count}"
+    else
+      printf 'No manual modifications detected against baseline.\n'
+    fi
+    printf 'Preserved automatically: .env three-way merge, .one-click.env, Cubelet/dynamicconf/conf.yaml and restored volume plugin configs.\n'
+    printf 'Restore a file by copying it back from %s/<relative-path> and restarting the service, or re-apply edits from the diff.\n' "${backup_dir}"
+  } >> "${report}"
+
+  if [[ "${baseline_present}" == "0" ]]; then
+    log "  No historical config baseline at ${baseline_dir}; cannot tell whether the files above were customized."
+    log "  The files will be replaced by the package. Old copies are backed up under ${backup_dir}."
+  elif [[ "${modified_count}" -gt 0 ]]; then
+    log "  Manual edits detected; unified diff of your changes: ${diff_file}"
+  elif [[ "${unknown_count}" -gt 0 ]]; then
+    log "  ${unknown_count} file(s) had no baseline entry and cannot be judged."
+  fi
+  log "  Backup directory: ${backup_dir}"
+  log "  Replacement record: ${report}"
+  log "  To restore after upgrade, copy the file back from ${backup_dir}/<relative-path> and restart its service."
+}
+
 # backup_before_upgrade: snapshot the runtime env + component configs + version
 # metadata into a timestamped backup dir. Prints the backup dir to stdout.
 backup_before_upgrade() {
@@ -2933,6 +3159,7 @@ backup_before_upgrade() {
     "VERSION.txt" \
     "release-manifest.json" \
     "CubeMaster/conf.yaml" \
+    "CubeTemplateCenter/conf.yaml" \
     "CubeMaster/plugin/volume-cos.conf" \
     "CubeMaster/plugin/volume-s3.conf" \
     "CubeMaster/plugin/volume-juicefs.conf" \

@@ -291,6 +291,9 @@ sudo rm -rf /usr/local/services/cubetoolbox
 覆盖已有配置。交互式运行会先询问是否升级（默认升级，输入 `n` 则改为整机重装）；
 脚本、CI 等非交互运行会直接升级。要丢弃现有配置并整机重装，请显式加上
 `--mode=install`。
+升级会自动保留 `.one-click.env` 和 `Cubelet/dynamicconf/conf.yaml`，但组件静态配置（如
+`CubeMaster/conf.yaml`、`CubeTemplateCenter/conf.yaml`、`Cubelet/config/config.toml`）会用新包替换；旧文件会备份到 `.backup/upgrade-<时间戳>/`，若检测到本地修改，安装器会暂停并要求确认。详见
+[one-click README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README_zh.md#升级与组件配置文件)。
 
 ### 查看日志
 

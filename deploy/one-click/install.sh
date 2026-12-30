@@ -2523,6 +2523,13 @@ assert_safe_install_prefix "${INSTALL_PREFIX}"
 # and host settings before stopping services.
 stage_cubelet_config "${INSTALL_MODE}" "${INSTALL_PREFIX}" "${PKG_ROOT}"
 
+# Refuse to silently replace hand-edited component configs (CubeMaster,
+# CubeTemplateCenter, Cubelet) unless the operator confirms or no baseline
+# exists yet. Must run before services are stopped.
+if [[ "${INSTALL_MODE}" == "upgrade" ]]; then
+  check_config_replacement_gate "${INSTALL_PREFIX}"
+fi
+
 stop_existing_systemd_deployment
 stop_existing_legacy_deployment "${installed_role}"
 
@@ -2534,6 +2541,8 @@ if [[ "${INSTALL_MODE}" == "upgrade" ]]; then
     cp -f "${ENV_DIFF_FILE}" "${UPGRADE_BACKUP_DIR}/env-diff.txt"
     log "env merge diff written to ${UPGRADE_BACKUP_DIR}/env-diff.txt"
   fi
+  write_config_replacement_record "${INSTALL_PREFIX}" "${UPGRADE_BACKUP_DIR}"
+  invalidate_config_baseline "${INSTALL_PREFIX}"
 fi
 
 # Remove the retired CubeS3lvol unit/tree only now that the backup exists and
@@ -2688,6 +2697,10 @@ fi
 # mode is preserved across every later upsert rather than reverting to 0644.
 chmod 600 "${RUNTIME_ENV_FILE}"
 persist_s3_addressing_styles "${RUNTIME_ENV_FILE}" "${INSTALL_MODE}"
+# Never persist the one-shot config reset confirmation into .one-click.env,
+# otherwise future upgrades would silently bypass the replacement gate.
+_remove_env_keys "${RUNTIME_ENV_FILE}" ONE_CLICK_CONFIRM_CONFIG_RESET
+unset ONE_CLICK_CONFIRM_CONFIG_RESET
 # Drop keys of the removed CubeS3lvol backend from the runtime env so an old
 # install's merged environment does not keep advertising a backend that is gone.
 _remove_env_keys "${RUNTIME_ENV_FILE}" \
@@ -3087,6 +3100,13 @@ install_cubeshim_logrotate
 mask_external_dep_services
 check_runtime_file_paths_not_directories
 start_systemd_target
+
+# Snapshot the rendered component configs before quickcheck/observability so a
+# later failure cannot leave the previous baseline (which would make the next
+# upgrade re-detect installer-rendered changes as manual edits). Start scripts
+# (prepare-compute-role.sh / cubelet-start.sh) have already applied their
+# config.toml writes at this point.
+save_config_baseline "${INSTALL_PREFIX}"
 
 if [[ "${ONE_CLICK_RUN_QUICKCHECK:-1}" == "1" ]]; then
   if [[ "${CUBESTOR_START_RC}" -ne 0 ]]; then
