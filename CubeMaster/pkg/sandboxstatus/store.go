@@ -19,6 +19,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
 	"github.com/tencentcloud/CubeSandbox/pkgs/sandboxrestart"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var (
@@ -141,53 +142,86 @@ func updateHostWithDB(ctx context.Context, client *gorm.DB, sandboxID, hostID, r
 	if sandboxID == "" || hostID == "" {
 		return errors.New("sandboxstatus.UpdateHost: sandbox_id and host_id are required")
 	}
-	rows, err := applyHostUpdate(ctx, client, sandboxID, hostID)
-	if err != nil {
-		return err
-	}
-	if rows > 0 {
-		return nil
-	}
 
+	// Resolve the primary key first so the conditional UPDATE targets PRIMARY
+	// rather than WHERE sandbox_id = ? AND deleted_at IS NULL. On MySQL 8.0,
+	// combining uk_sandbox_status_sandbox_id with deleted_at IS NULL triggers
+	// index_merge(uk_sandbox_status_sandbox_id, idx_sandbox_status_deleted_at)
+	// when tombstones outnumber live rows, causing concurrent updates to
+	// different sandboxes to deadlock (Error 1213) on another row's locks.
 	var existing models.SandboxStatus
-	err = client.WithContext(ctx).Unscoped().
+	err := client.WithContext(ctx).Unscoped().
+		Select("id", "deleted_at").
 		Where("sandbox_id = ?", sandboxID).
 		First(&existing).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		policy := ""
-		if strings.TrimSpace(restartPolicy) != "" {
-			policy = DisplayPolicy(restartPolicy)
+	if err == nil {
+		if existing.DeletedAt.Valid {
+			return errors.New("sandbox status is deleted; refusing to revive it")
 		}
-		rec := &models.SandboxStatus{
-			SandboxID:     sandboxID,
-			HostID:        hostID,
-			StatusSeq:     -1,
-			RestartCount:  1,
-			RestartPolicy: policy,
-			ReportedAt:    time.Now(),
+		rows, uerr := applyHostUpdateByID(ctx, client, existing.ID, hostID)
+		if uerr != nil {
+			return uerr
 		}
-		if cerr := client.WithContext(ctx).Create(rec).Error; cerr != nil {
-			if !isDuplicateKey(cerr) {
-				return cerr
-			}
-			// A concurrent writer created the row after the missing check.
-			// Move that row instead of leaving it on the previous host.
-			if rows, err := applyHostUpdate(ctx, client, sandboxID, hostID); err != nil || rows > 0 {
-				return err
-			}
-			if err := client.WithContext(ctx).Unscoped().
-				Where("sandbox_id = ?", sandboxID).
-				First(&existing).Error; err != nil {
-				return err
-			}
-			if existing.DeletedAt.Valid {
-				return errors.New("sandbox status is deleted; refusing to revive it")
-			}
+		if rows > 0 {
 			return nil
 		}
-		return nil
+		// A concurrent SoftDelete may have tombstoned the row between First and
+		// Updates. Re-read with a current read to confirm.
+		return confirmLiveOrDeleted(ctx, client, sandboxID)
 	}
-	if err != nil {
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
+
+	policy := ""
+	if strings.TrimSpace(restartPolicy) != "" {
+		policy = DisplayPolicy(restartPolicy)
+	}
+	rec := &models.SandboxStatus{
+		SandboxID:     sandboxID,
+		HostID:        hostID,
+		StatusSeq:     -1,
+		RestartCount:  1,
+		RestartPolicy: policy,
+		ReportedAt:    time.Now(),
+	}
+	if cerr := client.WithContext(ctx).Create(rec).Error; cerr != nil {
+		if !isDuplicateKey(cerr) {
+			return cerr
+		}
+		// A concurrent writer created the row after the missing check. Use a
+		// current read on the unique key (without deleted_at IS NULL) so
+		// REPEATABLE READ transactions see the newly committed row without
+		// invoking index_merge, then move it by primary key.
+		if err := client.WithContext(ctx).Unscoped().
+			Clauses(clause.Locking{Strength: "UPDATE"}).
+			Select("id", "deleted_at").
+			Where("sandbox_id = ?", sandboxID).
+			First(&existing).Error; err != nil {
+			return err
+		}
+		if existing.DeletedAt.Valid {
+			return errors.New("sandbox status is deleted; refusing to revive it")
+		}
+		rows, uerr := applyHostUpdateByID(ctx, client, existing.ID, hostID)
+		if uerr != nil {
+			return uerr
+		}
+		if rows > 0 {
+			return nil
+		}
+		return confirmLiveOrDeleted(ctx, client, sandboxID)
+	}
+	return nil
+}
+
+func confirmLiveOrDeleted(ctx context.Context, client *gorm.DB, sandboxID string) error {
+	var existing models.SandboxStatus
+	if err := client.WithContext(ctx).Unscoped().
+		Clauses(clause.Locking{Strength: "UPDATE"}).
+		Select("id", "deleted_at").
+		Where("sandbox_id = ?", sandboxID).
+		First(&existing).Error; err != nil {
 		return err
 	}
 	if existing.DeletedAt.Valid {
@@ -196,9 +230,9 @@ func updateHostWithDB(ctx context.Context, client *gorm.DB, sandboxID, hostID, r
 	return nil
 }
 
-func applyHostUpdate(ctx context.Context, client *gorm.DB, sandboxID, hostID string) (int64, error) {
+func applyHostUpdateByID(ctx context.Context, client *gorm.DB, id uint, hostID string) (int64, error) {
 	tx := client.WithContext(ctx).Model(&models.SandboxStatus{}).
-		Where("sandbox_id = ? AND deleted_at IS NULL", sandboxID).
+		Where("id = ?", id).
 		Updates(map[string]any{
 			"host_id":       hostID,
 			"status_seq":    int64(-1),
@@ -327,22 +361,27 @@ func SoftDelete(ctx context.Context, sandboxID string) error {
 	if sandboxID == "" {
 		return errors.New("sandboxstatus.SoftDelete: sandbox_id is required")
 	}
-	res := client.WithContext(ctx).
-		Where("sandbox_id = ?", sandboxID).
-		Delete(&models.SandboxStatus{})
-	if res.Error != nil {
-		return res.Error
-	}
-	if res.RowsAffected > 0 {
-		return nil
-	}
+
+	// Resolve primary key first so GORM's soft-delete UPDATE targets PRIMARY
+	// rather than WHERE sandbox_id = ? AND deleted_at IS NULL, avoiding MySQL
+	// index_merge deadlocks with idx_sandbox_status_deleted_at.
 	var existing models.SandboxStatus
 	err := client.WithContext(ctx).Unscoped().
+		Select("id", "deleted_at").
 		Where("sandbox_id = ?", sandboxID).
 		First(&existing).Error
-	if err == nil || !errors.Is(err, gorm.ErrRecordNotFound) {
+	if err == nil {
+		if existing.DeletedAt.Valid {
+			return nil
+		}
+		return client.WithContext(ctx).
+			Where("id = ?", existing.ID).
+			Delete(&models.SandboxStatus{}).Error
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return err
 	}
+
 	now := time.Now()
 	tomb := &models.SandboxStatus{
 		SandboxID:     sandboxID,
@@ -352,10 +391,26 @@ func SoftDelete(ctx context.Context, sandboxID string) error {
 	}
 	tomb.DeletedAt = gorm.DeletedAt{Time: now, Valid: true}
 	err = client.WithContext(ctx).Create(tomb).Error
-	if isDuplicateKey(err) {
+	if !isDuplicateKey(err) {
+		return err
+	}
+	// A concurrent writer inserted the row before our tombstone; if it is still
+	// live, soft-delete it by primary key rather than leaving it active.
+	if rerr := client.WithContext(ctx).Unscoped().
+		Select("id", "deleted_at").
+		Where("sandbox_id = ?", sandboxID).
+		First(&existing).Error; rerr != nil {
+		if errors.Is(rerr, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		return rerr
+	}
+	if existing.DeletedAt.Valid {
 		return nil
 	}
-	return err
+	return client.WithContext(ctx).
+		Where("id = ?", existing.ID).
+		Delete(&models.SandboxStatus{}).Error
 }
 
 func isDuplicateKey(err error) bool {
