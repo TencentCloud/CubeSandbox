@@ -1002,6 +1002,11 @@ func fromSnapshotPlacement(ctx context.Context, snapshotID string, reqInOut *typ
 		if home.NodeID == "" && home.NodeIP == "" {
 			return nil, fmt.Errorf("snapshot %s: origin node unknown and snapshot cannot restore cross-node", snapshotID)
 		}
+		if reqInOut != nil && len(reqInOut.DistributionScope) > 0 &&
+			!restoreplace.OriginMatchesScope(src.OriginNodeID, src.OriginNodeIP, reqInOut.DistributionScope) {
+			return nil, fmt.Errorf("%w: snapshot %s is pinned to origin node %s (backend=%s remote_status=%s) and cannot restore in requested distribution_scope %v",
+				restoreplace.ErrScopeUnsatisfiable, snapshotID, firstNonEmptyTrimmed(home.NodeID, home.NodeIP), src.Backend, src.RemoteStatus, reqInOut.DistributionScope)
+		}
 		return home, nil
 	}
 	requestedScope := []string(nil)
