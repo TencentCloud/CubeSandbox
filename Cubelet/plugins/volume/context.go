@@ -117,6 +117,19 @@ func (e *AttachReleaseFailedError) Error() string {
 
 func (e *AttachReleaseFailedError) Unwrap() []error { return []error{e.PluginErr, e.ReleaseErr} }
 
+// AttachAbortedError reports that an attach attempt failed without the plugin
+// returning a failure response it could roll back: Cubelet aborted the plugin
+// process, or the plugin claimed success with a response Cubelet could not
+// decode. Host-side state may still exist for this attempt, so Manager runs a
+// best-effort Detach when the attempt owned the host mount (pre-attach
+// refcount 0).
+type AttachAbortedError struct {
+	Cause error
+}
+
+func (e *AttachAbortedError) Error() string { return e.Cause.Error() }
+func (e *AttachAbortedError) Unwrap() error { return e.Cause }
+
 // DetachRequest is the counterpart of AttachRequest.
 type DetachRequest struct {
 	SandboxID string

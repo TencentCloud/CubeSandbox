@@ -338,13 +338,7 @@ func doDestroy(ctx context.Context, opts *options) (retErr error) {
 
 // doAttach makes volume data visible on this node and tells Cubelet where it is.
 // Cubelet bind-mounts host_path into the sandbox at the user's chosen path.
-func doAttach(ctx context.Context, opts *options) (retErr error) {
-	preparing := true
-	defer func() {
-		if retErr != nil && preparing {
-			retErr = fmt.Errorf("%w: %w", s3fsmnt.ErrMountRolledBack, retErr)
-		}
-	}()
+func doAttach(ctx context.Context, opts *options) error {
 	if opts.volumeID == "" {
 		return fmt.Errorf("attach: --volume-id is required")
 	}
@@ -383,8 +377,8 @@ func doAttach(ctx context.Context, opts *options) (retErr error) {
 	log.Printf("lock acquired for volume %s", opts.volumeID)
 
 	// Mount is idempotent, so a repeat attach (refCount > 0) resolves to the
-	// mountpoint that is already there instead of mounting twice.
-	preparing = false
+	// mountpoint that is already there instead of mounting twice. On failure
+	// MountWithSpec rolls back any state it created.
 	mnt, err := mounts.MountWithSpec(opts.volumeBaseDir, opts.volumeID, spec)
 	if err != nil {
 		return err

@@ -352,7 +352,7 @@ bucket、前缀、凭据、endpoint 和有效期由插件根据 `private_data` �
 
 - stdout 必须输出一个完整的 JSON 对象。成功时退出码为 0、`error` 为空，并省略 `error_kind`（Go 使用 `omitempty`）；失败时以非零退出码（如 `exit 1`）退出且 `error` 非空，管理面 Hook（`create`/`destroy`）可按需附带对应的 `error_kind`。
 - 携带 `error_kind` 但 `error` 为空视为协议失败；管理面 Hook 只支持上表列出的 kind，未知值忽略。
-- 进程启动失败、超时、被取消、被信号中断、stdout 解析失败都属于执行故障；对 `Attach` 而言它们与普通错误一样，都按未挂载处理。
+- 进程启动失败、超时、被取消、被信号中断、stdout 解析失败都属于执行故障；对 `Attach` 而言它们与普通错误一样，都按未挂载处理。若插件进程是被 Cubelet 终止的，或插件自称成功但响应无法解析，插件自身来不及返回已回滚的失败，Cubelet 会在本次调用独占宿主机挂载（attach 前 refCount 为 0）时尽力调用一次 `Detach` 清理。
 - 公开的 `error` 消息不得包含凭据、凭据文件路径或原始 `private_data`；stderr 用于诊断日志（Create 的完整规则见 [Create](#create)）。
 - RPC 插件只返回普通 gRPC error status，没有错误分类；其失败的 `Attach` 同样按未挂载处理。
 

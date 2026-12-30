@@ -352,7 +352,7 @@ Unlisted or unknown `error_kind` values on controller hooks are treated as untyp
 
 - Emit exactly one complete JSON object on stdout. On success use exit code 0 with an empty `error` and omit `error_kind` (`omitempty` in Go). On failure exit non-zero (for example `exit 1`) with a non-empty `error`; controller hooks (`create`/`destroy`) may include the matching `error_kind`.
 - An `error_kind` without a non-empty `error` is a protocol failure. Controller hooks only support the kinds listed in the table above; unknown kinds are ignored.
-- Process startup failures, timeouts, cancellation, signals, and unparseable stdout are all execution failures. For `Attach` they are simply failed attaches and are treated as not mounted like any other error.
+- Process startup failures, timeouts, cancellation, signals, and unparseable stdout are all execution failures. For `Attach` they are simply failed attaches and are treated as not mounted like any other error. When the plugin process was aborted or claimed success with an unreadable response, so it could not return a rolled-back failure itself, Cubelet runs a best-effort `Detach` for that attempt if it owned the host mount (pre-attach refCount 0).
 - Public `error` messages must never contain credentials, credential-file paths, or raw `private_data`; stderr is the diagnostics channel (see [Create](#create) for the full create-error rules).
 - RPC plugins return plain gRPC error statuses and have no error kinds. Their failed `Attach` calls are also treated as not mounted.
 

@@ -298,6 +298,16 @@ do_attach() {
                 --no-bgjob --no-usage-report \
                 --log "${LOG_DIR}/${volume_id}.log" $MOUNT_OPTS >&2 200>&- 201>&- \
             || [[ "$(mount_state "$mnt")" != healthy ]]; then
+            # Roll back anything the mount attempt left: a disconnected or
+            # active mount would otherwise outlive this failed attach.
+            state=$(mount_state "$mnt" 2>/dev/null) || state=""
+            case "$state" in
+                stale)
+                    detach_stale_mount "$mnt" || log "could not detach disconnected mount for ${volume_id}" ;;
+                healthy)
+                    "$JUICEFS_BIN" umount "$mnt" >&2 || umount -l "$mnt" >&2 ||
+                        log "could not unmount ${mnt} after failed attach" ;;
+            esac
             rmdir "$mnt" 2>/dev/null || true
             die "juicefs mount failed for volume ${volume_id}"
         fi
