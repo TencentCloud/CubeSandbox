@@ -74,10 +74,12 @@
         "doneAction": "Configured · Edit"
       },
       "template": {
-        "title": "Prepare an OpenClaw template",
-        "desc": "Install the lightweight or all-in-one OpenClaw image from the template market as the system template for new assistants.",
+        "title": "Prepare an assistant template",
+        "desc": "Install an OpenClaw image from the template market and enable it for Digital Assistants. Then select the registered template when creating an assistant.",
         "action": "Open Market",
-        "doneAction": "Ready · View"
+        "doneAction": "Ready · View",
+        "errorDesc": "Could not load assistant templates. Retry to check whether one is available.",
+        "retryAction": "Retry"
       }
     }
   },
@@ -118,6 +120,9 @@
     "dialogs": {
       "renameTitle": "Rename assistant template",
       "deleteTitle": "Unpublish assistant template"
+    },
+    "errors": {
+      "loadFailed": "Could not load assistant templates."
     },
     "fields": {
       "sourceAgent": "Source agent",
@@ -353,7 +358,8 @@
       "cancel": "Cancel",
       "submit": "Create",
       "submitting": "Incubating…",
-      "retryTemplates": "Retry"
+      "retryTemplates": "Retry",
+      "openTemplateStore": "Open Template Store"
     },
     "errors": {
       "nameRequired": "Please name your assistant",

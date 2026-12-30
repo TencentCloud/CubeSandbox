@@ -61,6 +61,8 @@ If the template is missing, built from a different image, or does not include th
 
 When a create request names neither `templateId` nor a snapshot, AgentHub picks the template in this order:
 
+> This automatic selection applies only to direct API requests that omit both `templateId` and a snapshot. The WebUI create dialog requires an explicit registered or published template and always sends `templateId`, so the **Recommended** flag does not affect WebUI creation.
+
 1. The template marked **Recommended** on the AgentHub page (the **Recommend** action on a template). If several are marked, the most recently registered of them.
 2. Otherwise, the most recently registered template.
 3. Otherwise, the built-in identifier `wecom-ds-openclaw`, which CubeMaster resolves as a template alias. It only resolves on an install where a template carries that alias; a standard install does not create one.
@@ -81,10 +83,11 @@ Any one of the following fixes it:
 - **API.** Register an existing template with `POST /api/v1/agenthub/templates/market`. Only `templateId` is required, for example `{"templateId": "<tpl-id>", "name": "OpenClaw"}`. The endpoint does not check that the template exists in CubeSandbox, so a mistyped ID is accepted and, as the newest registration, becomes the default.
 
   A template ID that was registered and then removed cannot be registered again, through this endpoint or **Enable Assistant**. The request is rejected with HTTP 409. Use a different template, or publish one from an assistant.
+
 - **Publish from an assistant.** On an existing assistant, **Publish assistant template** publishes one of its snapshots as a template (`POST /api/v1/agenthub/instances/{agentID}/publish-template`).
 - **Per request.** Pass `templateId` explicitly; the registry is then not consulted.
 
-Registering from the Template Store does not mark the template **Recommended**. Use the **Recommend** action if a specific template should stay the default after newer ones are registered.
+For API requests that omit `templateId`, registering from the Template Store does not mark the template **Recommended**. Use the **Recommend** action if a specific template should stay the default after newer ones are registered.
 
 ### "the agent template selected by default could not be resolved"
 

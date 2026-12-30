@@ -74,10 +74,12 @@
         "doneAction": "已配置 · 修改"
       },
       "template": {
-        "title": "準備龍蝦助手範本",
-        "desc": "在應用市場安裝輕量版或 all-in-one 龍蝦助手映像，作為建立助手的系統範本。",
+        "title": "準備助手範本",
+        "desc": "在應用市場安裝 OpenClaw 映像並啟用到數位助手，建立助手時選擇該已註冊範本。",
         "action": "去應用市場",
-        "doneAction": "已就緒 · 檢視"
+        "doneAction": "已就緒 · 檢視",
+        "errorDesc": "無法載入助手範本，請重試以確認是否已有可用範本。",
+        "retryAction": "重試"
       }
     }
   },
@@ -118,6 +120,9 @@
     "dialogs": {
       "renameTitle": "重新命名助手範本",
       "deleteTitle": "下架助手範本"
+    },
+    "errors": {
+      "loadFailed": "無法載入助手範本。"
     },
     "fields": {
       "sourceAgent": "來源助手",
@@ -353,7 +358,8 @@
       "cancel": "取消",
       "submit": "建立",
       "submitting": "孵化中…",
-      "retryTemplates": "重新載入"
+      "retryTemplates": "重新載入",
+      "openTemplateStore": "開啟範本市場"
     },
     "errors": {
       "nameRequired": "請填寫助手名稱",

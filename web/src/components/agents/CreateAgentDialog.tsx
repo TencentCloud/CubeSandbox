@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Tencent. All rights reserved.
 
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { Link } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
 import { X, Check, Wrench, TriangleAlert } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -23,6 +24,8 @@ interface Props {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   initialTemplateId?: string;
+  templateList: AgentTemplateListState;
+  onReloadTemplates: () => Promise<void>;
   /** Whether a DeepSeek API key is configured; when false, creation is blocked. */
   apiKeyConfigured?: boolean;
   /** Default LLM model configured in AgentHub settings. */
@@ -36,6 +39,8 @@ export function CreateAgentDialog({
   open,
   onOpenChange,
   initialTemplateId = '',
+  templateList,
+  onReloadTemplates,
   apiKeyConfigured = true,
   llmModel = DEFAULT_LLM_MODEL,
   onConfigureApiKey,
@@ -51,36 +56,28 @@ export function CreateAgentDialog({
   const [botId, setBotId] = useState('');
   const [secret, setSecret] = useState('');
   const [persistenceMode, setPersistenceMode] = useState<AgentPersistenceMode>('full_snapshot');
-  const [templateList, setTemplateList] = useState<AgentTemplateListState>({ status: 'loading' });
   const [selectedTemplateId, setSelectedTemplateId] = useState('');
-  const [templateReloadKey, setTemplateReloadKey] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  // Single-flight lock: stays set across close/reopen until the in-flight create settles.
+  const submittingRef = useRef(false);
   const templateStatusId = useId();
 
   useEffect(() => {
-    setTemplateList({ status: 'loading' });
-    if (!open) return;
-    let cancelled = false;
-    agentHubApi
-      .listTemplates()
-      .then((templates) => {
-        if (!cancelled) setTemplateList({ status: 'ready', templates });
-      })
-      .catch(() => {
-        if (!cancelled) setTemplateList({ status: 'error' });
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [open, templateReloadKey]);
+    if (open) void onReloadTemplates();
+  }, [open, onReloadTemplates]);
 
   useEffect(() => {
     if (open) setSelectedTemplateId(initialTemplateId);
   }, [initialTemplateId, open]);
 
-  const templates = templateList.status === 'ready' ? templateList.templates : [];
+  // Reopening clears a stale "submitting" UI flag, unless a create request is still in flight.
+  useEffect(() => {
+    if (open && !submittingRef.current) setSubmitting(false);
+  }, [open]);
+
   const templateSelection = getAgentTemplateSelection(templateList, selectedTemplateId);
+  const templates = templateList.status === 'ready' ? templateList.templates : [];
   const selectedTemplate = templateSelection.template;
   const templateMessage =
     templateSelection.status === 'error' ||
@@ -88,6 +85,10 @@ export function CreateAgentDialog({
     templateSelection.status === 'unavailable'
       ? t(`dialog.templateStatus.${templateSelection.status}`)
       : null;
+  const templateSelectDisabled =
+    templateSelection.status === 'loading' ||
+    templateSelection.status === 'error' ||
+    templateSelection.status === 'empty';
   const inheritedPersistenceMode = selectedTemplate?.persistenceMode;
   const effectivePersistenceMode = inheritedPersistenceMode ?? persistenceMode;
 
@@ -99,11 +100,10 @@ export function CreateAgentDialog({
     setPersistenceMode('full_snapshot');
     setSelectedTemplateId('');
     setError(null);
-    setSubmitting(false);
   };
 
   const handleSubmit = async () => {
-    if (submitting || !selectedTemplate) return;
+    if (submittingRef.current || !selectedTemplate) return;
     const n = name.trim();
     if (!n) {
       setError(t('dialog.errors.nameRequired'));
@@ -137,18 +137,22 @@ export function CreateAgentDialog({
       avatarTone: 'sky',
       persistenceMode: effectivePersistenceMode,
     };
+    submittingRef.current = true;
     setSubmitting(true);
     setError(null);
-    addAgent(placeholder);
-    reset();
-    onOpenChange(false);
     try {
+      addAgent(placeholder);
+      reset();
+      onOpenChange(false);
       const created = await agentHubApi.create(payload);
       removeAgent(placeholderId);
       addAgent(created);
     } catch (e) {
       removeAgent(placeholderId);
       onError?.(e instanceof Error ? e.message : String(e));
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
     }
   };
 
@@ -243,16 +247,16 @@ export function CreateAgentDialog({
             <Section label={t('dialog.sections.template')} hint={t('dialog.templateHint')} required>
               <select
                 value={selectedTemplate?.templateId ?? ''}
-                disabled={submitting || templateList.status !== 'ready' || templates.length === 0}
+                disabled={submitting || templateSelectDisabled}
                 onChange={(e) => setSelectedTemplateId(e.target.value)}
-                required
                 aria-label={t('dialog.sections.template')}
+                aria-required="true"
                 aria-describedby={templateMessage ? templateStatusId : undefined}
                 aria-invalid={templateSelection.status === 'unavailable'}
                 className="h-10 w-full rounded-lg border border-border/60 bg-background px-3 text-sm text-foreground outline-none transition-colors focus:border-primary/60 focus:ring-2 focus:ring-primary/15 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <option value="" disabled>
-                  {templateList.status === 'loading'
+                  {templateSelection.status === 'loading'
                     ? t('dialog.templateStatus.loading')
                     : t('dialog.templateStatus.unselected')}
                 </option>
@@ -271,16 +275,24 @@ export function CreateAgentDialog({
                   {templateMessage}
                 </p>
               )}
-              {templateList.status === 'error' && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="mt-2"
-                  onClick={() => setTemplateReloadKey((key) => key + 1)}
-                >
-                  {t('dialog.actions.retryTemplates')}
-                </Button>
+              {(templateSelection.status === 'error' || templateSelection.status === 'empty') && (
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {templateSelection.status === 'empty' && (
+                    <Button asChild variant="outline" size="sm">
+                      <Link to="/store" target="_blank" rel="noopener noreferrer">
+                        {t('dialog.actions.openTemplateStore')}
+                      </Link>
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => void onReloadTemplates()}
+                  >
+                    {t('dialog.actions.retryTemplates')}
+                  </Button>
+                </div>
               )}
               {selectedTemplate && (
                 <div className="mt-2 rounded-lg border border-border/60 bg-muted/20 p-3 text-xs">

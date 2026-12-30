@@ -74,10 +74,12 @@
         "doneAction": "已配置 · 修改"
       },
       "template": {
-        "title": "准备龙虾助手模板",
-        "desc": "在应用市场安装轻量版或 all-in-one 龙虾助手镜像，作为创建助手的系统模板。",
+        "title": "准备助手模板",
+        "desc": "在应用市场安装 OpenClaw 镜像并启用到数字助手，创建助手时选择该已注册模板。",
         "action": "去应用市场",
-        "doneAction": "已就绪 · 查看"
+        "doneAction": "已就绪 · 查看",
+        "errorDesc": "无法加载助手模板，请重试以确认是否已有可用模板。",
+        "retryAction": "重试"
       }
     }
   },
@@ -118,6 +120,9 @@
     "dialogs": {
       "renameTitle": "重命名助手模板",
       "deleteTitle": "下架助手模板"
+    },
+    "errors": {
+      "loadFailed": "无法加载助手模板。"
     },
     "fields": {
       "sourceAgent": "来源助手",
@@ -353,7 +358,8 @@
       "cancel": "取消",
       "submit": "创建",
       "submitting": "孵化中…",
-      "retryTemplates": "重新加载"
+      "retryTemplates": "重新加载",
+      "openTemplateStore": "打开模板市场"
     },
     "errors": {
       "nameRequired": "请填写助手名称",
