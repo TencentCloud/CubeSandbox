@@ -260,7 +260,9 @@ type Execution struct {
 }
 
 type OutputMessage struct {
-	Text      string
+	Text string
+	// Timestamp preserves the server's string value or the original text of a
+	// JSON number. Missing, null, or unsupported values yield an empty string.
 	Timestamp string
 	IsStderr  bool
 }
