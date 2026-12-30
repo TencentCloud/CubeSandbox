@@ -1215,6 +1215,11 @@ func refreshProxyMapAfterResume(ctx context.Context, sandboxID, hostID, hostIP s
 		if strings.TrimSpace(prev.SandboxPort) != "" {
 			proxy.SandboxPort = prev.SandboxPort
 		}
+	} else {
+		// Pause keeps AllowPublicTraffic and TrafficAccessToken on the route.
+		// A missing or unreadable previous route cannot prove the sandbox was
+		// public, so refuse to rewrite it with the public default.
+		return fmt.Errorf("cannot resume: proxy route unavailable for sandbox %s", sandboxID)
 	}
 	if proxy.SandboxIP == "" {
 		return fmt.Errorf("cubelet create response missing SandboxIP")

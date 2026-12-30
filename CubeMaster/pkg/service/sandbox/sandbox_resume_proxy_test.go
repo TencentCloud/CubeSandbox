@@ -120,7 +120,9 @@ func TestRefreshProxyMapAfterResumeRetriesWrite(t *testing.T) {
 		getSandboxProxyMapFn = origGet
 		rewriteSandboxProxyMapFn = origSet
 	})
-	getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) { return nil, false }
+	getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) {
+		return &proxytypes.SandboxProxyMap{HostIP: "10.0.0.1", SandboxID: "sb-1", AllowPublicTraffic: true}, true
+	}
 
 	tests := []struct {
 		name      string
@@ -162,7 +164,9 @@ func TestRefreshProxyMapAfterResumeWritesBackLocalCache(t *testing.T) {
 		rewriteSandboxProxyMapFn = origSet
 		localcache.DeleteSandboxCache("sb-1")
 	})
-	getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) { return nil, false }
+	getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) {
+		return &proxytypes.SandboxProxyMap{HostIP: "10.0.0.1", SandboxID: "sb-1", AllowPublicTraffic: true}, true
+	}
 	rewriteSandboxProxyMapFn = func(context.Context, *proxytypes.SandboxProxyMap) error { return nil }
 
 	localcache.SetSandboxCache("sb-1", &localcache.SandboxCache{
@@ -191,7 +195,9 @@ func TestRefreshProxyMapAfterResumeRequiresSandboxIP(t *testing.T) {
 		getSandboxProxyMapFn = origGet
 		rewriteSandboxProxyMapFn = origSet
 	}()
-	getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) { return nil, false }
+	getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) {
+		return &proxytypes.SandboxProxyMap{HostIP: "10.0.0.1", SandboxID: "sb-1", AllowPublicTraffic: true}, true
+	}
 	rewriteSandboxProxyMapFn = func(context.Context, *proxytypes.SandboxProxyMap) error {
 		t.Fatal("must not write without SandboxIP")
 		return nil
@@ -199,5 +205,27 @@ func TestRefreshProxyMapAfterResumeRequiresSandboxIP(t *testing.T) {
 	err := refreshProxyMapAfterResume(context.Background(), "sb-1", "node-1", "10.0.0.1", &cubebox.RunCubeSandboxResponse{})
 	if err == nil {
 		t.Fatal("expected error for missing SandboxIP")
+	}
+}
+
+// A missing or unreadable previous route must not be rewritten as public on
+// explicit resume (GHSA-hpgp-wc8x-g8jq).
+func TestRefreshProxyMapAfterResumeRejectsMissingRoute(t *testing.T) {
+	origGet := getSandboxProxyMapFn
+	origSet := rewriteSandboxProxyMapFn
+	t.Cleanup(func() {
+		getSandboxProxyMapFn = origGet
+		rewriteSandboxProxyMapFn = origSet
+	})
+	getSandboxProxyMapFn = func(context.Context, string) (*proxytypes.SandboxProxyMap, bool) {
+		return nil, false
+	}
+	rewriteSandboxProxyMapFn = func(context.Context, *proxytypes.SandboxProxyMap) error {
+		t.Fatal("must not rewrite a route when the previous route is unavailable")
+		return nil
+	}
+	if err := refreshProxyMapAfterResume(context.Background(), "sb-1", "node-2", "10.0.0.2",
+		&cubebox.RunCubeSandboxResponse{SandboxIP: "192.168.1.62"}); err == nil {
+		t.Fatal("expected an error when the previous proxy route is unavailable")
 	}
 }
