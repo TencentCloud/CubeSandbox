@@ -273,8 +273,7 @@ func invalidateTemplateCaches(templateID string) {
 	localcache.InvalidateImageState(templateID)
 }
 
-// publishTemplateCacheInvalidated is a seam over the best-effort Redis hint
-// used after a committed resource deletion.
+// publishTemplateCacheInvalidated queues best-effort hints for committed changes.
 var publishTemplateCacheInvalidated = localcache.PublishTemplateCacheInvalidate
 
 // invalidateTemplateCachesAndPublish clears this replica's caches and hints
@@ -284,14 +283,21 @@ func invalidateTemplateCachesAndPublish(ctx context.Context, templateID string) 
 	publishTemplateCacheInvalidated(ctx, templateID)
 }
 
-// invalidateTemplateAliasMutationCaches clears the query/runtime caches for an
-// alias write. Alias transfers mutate two definitions (the new holder and the
-// displaced holder), so both IDs must be invalidated after the DB transaction
-// commits; otherwise detail/list reads can keep serving the previous alias.
+// invalidateTemplateAliasMutationCaches runs only for committed metadata changes.
 func invalidateTemplateAliasMutationCaches(templateID, displacedTemplateID string) {
+	templateID = strings.TrimSpace(templateID)
+	if templateID == "" {
+		return
+	}
+	displacedTemplateID = strings.TrimSpace(displacedTemplateID)
 	invalidateTemplateCaches(templateID)
-	if displacedTemplateID != "" && displacedTemplateID != templateID {
+	displaced := displacedTemplateID != "" && displacedTemplateID != templateID
+	if displaced {
 		invalidateTemplateCaches(displacedTemplateID)
+	}
+	publishTemplateCacheInvalidated(context.Background(), templateID)
+	if displaced {
+		publishTemplateCacheInvalidated(context.Background(), displacedTemplateID)
 	}
 }
 
