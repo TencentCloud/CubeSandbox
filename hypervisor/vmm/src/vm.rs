@@ -2454,13 +2454,18 @@ impl Vm {
         &mut self,
         socket: &mut UnixStream,
     ) -> std::result::Result<(), MigratableError> {
-        for (slot, fd) in self
-            .memory_manager
-            .lock()
-            .unwrap()
-            .memory_slot_fds()
-            .drain()
-        {
+        let memory_manager = self.memory_manager.lock().unwrap();
+        // A VM restored over the template base inode (reflink-overlay
+        // restore) has no file holding its complete guest image: the fds
+        // below would be the shared base's, and the destination would map
+        // them MAP_SHARED, write into the template base and start without
+        // the overlay pages.
+        if memory_manager.overlay_base_mapped() {
+            return Err(MigratableError::MigrateSend(anyhow!(
+                "Local migration is not supported after a reflink-overlay restore"
+            )));
+        }
+        for (slot, fd) in memory_manager.memory_slot_fds().drain() {
             Request::memory_fd(std::mem::size_of_val(&slot) as u64)
                 .write_to(socket)
                 .map_err(|e| {

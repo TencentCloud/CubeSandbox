@@ -53,8 +53,17 @@
 //! restore. Once the base is mapped, a failure while replaying the dirty set
 //! aborts the restore: the guest memory would have to be rebuilt to fall
 //! back, so the sandbox fails to resume instead of starting with stale pages.
+//! # Migration
+//!
+//! After an overlay restore the sandbox's guest RAM is mapped over the
+//! template base inode, so no file holds its complete guest image and the
+//! memory fds handed out by `MemoryManager::memory_slot_fds()` are the
+//! base's. Local fd-passing migration (`send_memory_fds`) therefore refuses
+//! such a VM: the destination would map the base `MAP_SHARED`, write into
+//! the template base and start without the overlay pages.
+//!
 //! The whole path is gated by the `CUBE_VMM_REFLINK_OVERLAY_RESTORE`
-//! environment switch ([`enabled`]).
+//! environment switch ([`enabled`]), which is off unless set.
 
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom};
@@ -68,8 +77,9 @@ use vm_memory::{GuestAddress, GuestMemory, GuestMemoryMmap};
 use vm_migration::protocol::MemoryRangeTable;
 
 /// Environment switch for the reflink-overlay restore. Unset (the default)
-/// enables it; `0`, `false`, `off` or `no` (case-insensitive) disables it and
-/// makes every restore take the legacy share-map path.
+/// disables it: every restore takes the legacy share-map path, exactly as
+/// before this module existed. `1`, `true`, `on` or `yes` (case-insensitive)
+/// enables it.
 pub const ENABLED_ENV: &str = "CUBE_VMM_REFLINK_OVERLAY_RESTORE";
 
 static ENABLED: Lazy<bool> = Lazy::new(|| parse_switch(std::env::var(ENABLED_ENV).ok().as_deref()));
@@ -80,10 +90,10 @@ pub fn enabled() -> bool {
 }
 
 fn parse_switch(value: Option<&str>) -> bool {
-    let disabled = ["0", "false", "off", "no"];
+    let enabled = ["1", "true", "on", "yes"];
     match value {
-        Some(v) => !disabled.contains(&v.trim().to_ascii_lowercase().as_str()),
-        None => true,
+        Some(v) => enabled.contains(&v.trim().to_ascii_lowercase().as_str()),
+        None => false,
     }
 }
 
@@ -176,11 +186,9 @@ pub struct OverlayRestoreSources {
 /// `Ok(None)` means the overlay is not applicable and the caller should
 /// restore the snapshot file itself; `Err` carries the reason why a suspected
 /// clone/base pair was rejected.
+/// Decide whether the clone at `snap_path` can be restored over its base
+/// volume. The caller checks [`enabled`] first; this only looks at the files.
 pub fn prepare(snap_path: &Path) -> Result<Option<OverlayRestore>, String> {
-    if !enabled() {
-        debug!("reflink-overlay restore disabled by {}", ENABLED_ENV);
-        return Ok(None);
-    }
     let base_path = match base_volume_candidate(snap_path) {
         Some(p) => p,
         None => return Ok(None),
@@ -556,15 +564,17 @@ mod tests {
     }
 
     #[test]
-    fn switch_defaults_to_enabled() {
-        assert!(parse_switch(None));
-        assert!(parse_switch(Some("")));
-        assert!(parse_switch(Some("1")));
-        assert!(parse_switch(Some("ON")));
+    fn switch_defaults_to_disabled() {
+        assert!(!parse_switch(None));
+        assert!(!parse_switch(Some("")));
         assert!(!parse_switch(Some("0")));
         assert!(!parse_switch(Some("false")));
         assert!(!parse_switch(Some(" Off ")));
         assert!(!parse_switch(Some("NO")));
+        assert!(parse_switch(Some("1")));
+        assert!(parse_switch(Some("true")));
+        assert!(parse_switch(Some(" ON ")));
+        assert!(parse_switch(Some("Yes")));
     }
 
     #[test]
