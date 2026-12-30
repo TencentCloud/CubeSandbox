@@ -70,7 +70,12 @@ priority 越大越晚被级别 2 选中。`temporary` / `snapshot` / `checkpoint
 
 默认 `low` 上限为总容量的 25%（对应 `high` 不超过 50%），使容量小于 4 GiB 的本地卷也能回到 `reclaim-high` 并恢复 `shared-cache` 填充。如果 `local-dir` 受到小于底层文件系统容量的目录配额限制，请显式配置 `reclaim-low` 和 `reclaim-high`。
 
-Helm 和 one-click 默认将两项留空。显式配置优先，升级时保留的旧值也会生效。要恢复按容量计算的默认值，请清空两项。只设置 `reclaim-low` 时，`reclaim-high` 默认为该值的两倍。详见[配置说明](../operations/configuration.md)。
+Helm 和 one-click 默认将两项留空。`cubestord` 只推导未配置的水位，不调整显式值。启用级别 2 时，启动前通过 `statvfs(local-dir)` 获取文件系统总容量（`f_blocks * f_frsize`）。如果不满足 `0 < low < high < 总容量`，守护进程会报错并拒绝启动。
+
+- 只配置 `high`：使用默认 `low`。若默认值不低于 `high`，则取 `high` 的一半。例如，1 TiB 磁盘只指定高水位 100 GiB 时，低水位为 50 GiB。
+- 只配置 `low`：`high` 默认为 `low` 的两倍。若结果达到或超过总容量，则取 `low` 与总容量的中点。例如，100 GiB 磁盘只指定低水位 60 GiB 时，高水位为 80 GiB。
+
+手动执行 `cubestorcli reclaim` 仍要求 `0 < low < high`，但允许显式指定超过总容量的水位，以便一次性回收所有符合条件的副本。执行前请先用 `--level 0` 预览候选卷。详见[配置说明](../operations/configuration.md)。
 
 ## 升级带 `FALLBACK` 标记的旧卷
 

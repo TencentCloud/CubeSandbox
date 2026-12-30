@@ -5864,19 +5864,17 @@ fn cmd_reclaim(args: &[String]) {
     let Some(local_dir) = local_dir else {
         die("reclaim needs --local-dir");
     };
-    let mut settings = tool_config()
+    let settings = tool_config()
         .map(|config| config.reclaim.clone())
         .unwrap_or_default();
-    settings.level = level;
-    if low_override.is_some() {
-        settings.low_bytes = low_override;
-    }
-    if high_override.is_some() {
-        settings.high_bytes = high_override;
-    }
     let total = cubestor::backend::overlay::reclaim::filesystem_total_bytes(Path::new(local_dir))
         .unwrap_or_else(|e| die_io(format!("statvfs {local_dir}"), e));
-    let effective = settings.resolve(total).unwrap_or_else(|e| die(e));
+    let (low_bytes, high_bytes) = cubestor::backend::overlay::reclaim::resolve_watermarks(
+        total,
+        low_override.or(settings.low_bytes),
+        high_override.or(settings.high_bytes),
+    )
+    .unwrap_or_else(|e| die(e));
     let plugin = if shared_from_flag.is_none() {
         configured_shared_plugin()
     } else {
@@ -5925,8 +5923,8 @@ fn cmd_reclaim(args: &[String]) {
         orphan_grace: std::time::Duration::ZERO,
         level,
         dry_run: level == 0,
-        low_bytes: effective.low_bytes,
-        high_bytes: effective.high_bytes,
+        low_bytes,
+        high_bytes,
         role: cubestor::backend::overlay::reclaim::ReclaimRole::Cli,
         stop: &stop,
         mapped: &mapped,

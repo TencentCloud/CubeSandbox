@@ -70,7 +70,12 @@ Level 2 starts evicting eligible local copies when free space drops below `recla
 
 Capping the default `low` at 25% keeps `high` at or below 50% of filesystem capacity so small local volumes (under 4 GiB) can still reach `reclaim-high` and resume `shared-cache` fills. If `local-dir` is constrained by a directory quota smaller than the underlying filesystem, set explicit `reclaim-low` and `reclaim-high` values.
 
-Helm and one-click leave both settings empty by default. Explicit values take precedence, including those retained on upgrade. To use the capacity-based defaults, clear both overrides. If only `reclaim-low` is set, `reclaim-high` defaults to twice that value. See [configuration](../operations/configuration.md).
+Helm and one-click leave both settings empty by default. `cubestord` derives only missing watermarks and never changes explicit values. At level 2, it reads filesystem capacity from `statvfs(local-dir)` (`f_blocks * f_frsize`) and refuses to start unless `0 < low < high < capacity`.
+
+- Only `high` set: use the default `low` unless it would equal or exceed `high`, in which case use half of `high`. For example, setting only high to 100 GiB on a 1 TiB disk gives a low of 50 GiB.
+- Only `low` set: use twice `low` for `high`. If doubling low would reach or exceed capacity, use the midpoint between low and capacity instead. For example, setting only low to 60 GiB on a 100 GiB disk gives a high of 80 GiB.
+
+Manual `cubestorcli reclaim` still requires `0 < low < high`, but allows explicit watermarks above capacity to reclaim all eligible copies in one pass. Preview candidates with `--level 0` first. See [configuration](../operations/configuration.md).
 
 ## Upgrading volumes with `FALLBACK`
 
