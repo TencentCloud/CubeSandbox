@@ -2542,6 +2542,7 @@ if [[ "${INSTALL_MODE}" == "upgrade" ]]; then
     log "env merge diff written to ${UPGRADE_BACKUP_DIR}/env-diff.txt"
   fi
   write_config_replacement_record "${INSTALL_PREFIX}" "${UPGRADE_BACKUP_DIR}"
+  invalidate_config_baseline "${INSTALL_PREFIX}"
 fi
 
 # Remove the retired CubeS3lvol unit/tree only now that the backup exists and
@@ -2692,6 +2693,10 @@ fi
 # mode is preserved across every later upsert rather than reverting to 0644.
 chmod 600 "${RUNTIME_ENV_FILE}"
 persist_s3_addressing_styles "${RUNTIME_ENV_FILE}" "${INSTALL_MODE}"
+# Never persist the one-shot config reset confirmation into .one-click.env,
+# otherwise future upgrades would silently bypass the replacement gate.
+_remove_env_keys "${RUNTIME_ENV_FILE}" ONE_CLICK_CONFIRM_CONFIG_RESET
+unset ONE_CLICK_CONFIRM_CONFIG_RESET
 # Drop keys of the removed CubeS3lvol backend from the runtime env so an old
 # install's merged environment does not keep advertising a backend that is gone.
 _remove_env_keys "${RUNTIME_ENV_FILE}" \

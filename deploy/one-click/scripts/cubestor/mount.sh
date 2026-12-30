@@ -35,18 +35,29 @@ source "${PREFIX}/scripts/common/cubelet_config.sh"
 
 patch_cubelet_cubestor() {
   local enabled_flag="$1"
-  write_cubelet_cubestor_config \
-    "${CUBELET_CONFIG}" \
-    "${local_dir}" \
-    "${share_dir}" \
-    "${cubestorcli_path}" \
-    "${socket_path}" \
-    "${enabled_flag}" \
-    "${cubestor_conf}" \
-    "${CUBE_CUBESTOR_COMMAND_TIMEOUT_MS:-}" \
-    "${CUBE_CUBESTOR_SYNC_TIMEOUT_MS:-}" \
-    "${CUBE_CUBESTOR_VERIFY_CRC:-false}" \
-    "${CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL:-}"
+  local baseline_dir="${PREFIX}/.config-baseline"
+  local baseline_cfg="${baseline_dir}/Cubelet/config/config.toml"
+  local target
+  for target in "${CUBELET_CONFIG}" "${baseline_cfg}"; do
+    if [[ "${target}" == "${baseline_cfg}" ]]; then
+      [[ ! -L "${baseline_dir}" && ! -L "${baseline_cfg}" && -f "${baseline_cfg}" ]] || continue
+    fi
+    write_cubelet_cubestor_config \
+      "${target}" \
+      "${local_dir}" \
+      "${share_dir}" \
+      "${cubestorcli_path}" \
+      "${socket_path}" \
+      "${enabled_flag}" \
+      "${cubestor_conf}" \
+      "${CUBE_CUBESTOR_COMMAND_TIMEOUT_MS:-}" \
+      "${CUBE_CUBESTOR_SYNC_TIMEOUT_MS:-}" \
+      "${CUBE_CUBESTOR_VERIFY_CRC:-false}" \
+      "${CUBE_CUBESTOR_MEMORY_DEVICE_IDLE_TTL:-}"
+    if [[ "${target}" == "${baseline_cfg}" ]]; then
+      chmod 600 "${baseline_cfg}"
+    fi
+  done
 }
 
 if [[ "${action}" == "unmount" ]]; then

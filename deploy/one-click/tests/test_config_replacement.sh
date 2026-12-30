@@ -140,6 +140,7 @@ test_gate_modified_refuses_without_confirm() {
     fail "gate should refuse upgrade when a tracked config differs from baseline"
   fi
   assert_contains "${err}" "${prefix}/CubeMaster/conf.yaml"
+  assert_contains "${err}" "diff -u ${prefix}/.config-baseline/CubeMaster/conf.yaml ${prefix}/CubeMaster/conf.yaml"
   assert_contains "${err}" "ONE_CLICK_CONFIRM_CONFIG_RESET=1"
   assert_contains "${err}" ".backup/upgrade-"
   assert_contains "${err}" "replaced (not merged)"
@@ -355,23 +356,143 @@ test_backup_symlink_still_rejected_with_record_helpers() {
     || fail "backup must not write through .backup symlink"
 }
 
+test_invalidate_config_baseline_allows_retry_after_interrupted_upgrade() {
+  local prefix="${TMP_DIR}/invalidate-retry"
+  local err="${TMP_DIR}/invalidate-retry.err"
+  make_control_prefix "${prefix}"
+  save_config_baseline "${prefix}" 2>/dev/null
+  [[ -d "${prefix}/.config-baseline" ]] || fail "baseline should exist before invalidation"
+
+  invalidate_config_baseline "${prefix}"
+  [[ ! -e "${prefix}/.config-baseline" ]] || fail "invalidate_config_baseline must remove .config-baseline"
+
+  # Simulate new-release configs already written before a mid-upgrade failure:
+  # the retry must degrade to the no-baseline warning path instead of refusing.
+  printf 'cubelet_conf:\n  default_timeout_insec: 600\n' > "${prefix}/CubeMaster/conf.yaml"
+  check_config_replacement_gate "${prefix}" 2>"${err}" \
+    || fail "retry after invalidated baseline should warn and continue"
+  assert_contains "${err}" "WARNING: no component config baseline"
+
+  # Symlink baseline must still be refused.
+  local outside="${TMP_DIR}/invalidate-outside"
+  mkdir -p "${outside}"
+  ln -s "${outside}" "${prefix}/.config-baseline"
+  if ( invalidate_config_baseline "${prefix}" ) >/dev/null 2>&1; then
+    fail "invalidate_config_baseline must reject symlink .config-baseline"
+  fi
+  [[ -d "${outside}" ]] || fail "outside dir must remain untouched"
+}
+
+test_confirm_flag_scrubbed_from_runtime_env() {
+  local env_file="${TMP_DIR}/runtime.env"
+  cat > "${env_file}" <<'EOF'
+ONE_CLICK_DEPLOY_ROLE=control
+ONE_CLICK_CONFIRM_CONFIG_RESET=1
+export ONE_CLICK_CONFIRM_CONFIG_RESET=1
+CUBE_SANDBOX_MINIO_ENABLED=1
+EOF
+  _remove_env_keys "${env_file}" ONE_CLICK_CONFIRM_CONFIG_RESET
+  assert_not_contains "${env_file}" "ONE_CLICK_CONFIRM_CONFIG_RESET"
+  assert_contains "${env_file}" "ONE_CLICK_DEPLOY_ROLE=control"
+  assert_contains "${env_file}" "CUBE_SANDBOX_MINIO_ENABLED=1"
+}
+
+test_mount_scripts_sync_config_baseline_scoped() {
+  local prefix="${TMP_DIR}/mount-sync"
+  local cfg="${prefix}/Cubelet/config/config.toml"
+  local base_cfg="${prefix}/.config-baseline/Cubelet/config/config.toml"
+  mkdir -p "${prefix}/Cubelet/config"
+  cat > "${cfg}" <<'EOF'
+[plugins."io.cubelet.internal.v1.storage"]
+  virtiofs_xattr = false
+
+[plugins."io.cubelet.internal.v1.storage".cow.cubestor]
+    enable = false
+    local_dir = "/data/cubelet/storage/cubestor/local"
+    shared_dir = "/data/cubelet/storage/cubestor/share"
+    cubestorcli_path = "/usr/local/bin/cubestorcli"
+    control_socket = "/run/cubestor/cubestord.ctl"
+    config_path = "/usr/local/services/cubetoolbox/Cubelet/config/cubestor.conf"
+
+[plugins."io.cubelet.internal.v1.storage".cow.jfs]
+    enable = false
+    mount_path = "/data/cubelet/storage/jfs"
+    root = "."
+    cache_dir = "/data/cubelet/jfs-cache"
+EOF
+  save_config_baseline "${prefix}" 2>/dev/null
+
+  # Extract and run the real patch_cubelet_cubestor and patch_cubelet_jfs helpers.
+  (
+    PREFIX="${prefix}"
+    CUBELET_CONFIG="${cfg}"
+    local_dir="/data/cubelet/storage/cubestor/local"
+    share_dir="/data/cubelet/storage/cubestor/share"
+    cubestorcli_path="/usr/local/bin/cubestorcli"
+    socket_path="/run/cubestor/cubestord.ctl"
+    cubestor_conf="${prefix}/Cubelet/config/cubestor.conf"
+    mount_path="/data/cubelet/storage/jfs"
+    root="."
+    cache_dir="/data/cubelet/jfs-cache"
+    # shellcheck source=../scripts/common/cubelet_config.sh
+    source "${ONE_CLICK_DIR}/scripts/common/cubelet_config.sh"
+    eval "$(awk '/^patch_cubelet_cubestor\(\) \{/,/^\}/' "${ONE_CLICK_DIR}/scripts/cubestor/mount.sh")"
+    eval "$(awk '/^patch_cubelet_jfs\(\) \{/,/^\}/' "${ONE_CLICK_DIR}/scripts/cube-jfs/mount.sh")"
+    patch_cubelet_cubestor 1
+    patch_cubelet_jfs 1
+  ) 2>/dev/null
+
+  [[ "$(stat -c '%a' "${base_cfg}")" == "600" ]] \
+    || fail "baseline config.toml must stay mode 600 after mount script sync"
+  check_config_replacement_gate "${prefix}" 2>/dev/null \
+    || fail "official mount scripts must not trip the config replacement gate"
+
+  # Unrelated operator hand edits must NOT be absorbed into the baseline when
+  # mount scripts run again.
+  sed -i 's/virtiofs_xattr = false/virtiofs_xattr = true/' "${cfg}"
+  (
+    PREFIX="${prefix}"
+    CUBELET_CONFIG="${cfg}"
+    local_dir="/data/cubelet/storage/cubestor/local"
+    share_dir="/data/cubelet/storage/cubestor/share"
+    cubestorcli_path="/usr/local/bin/cubestorcli"
+    socket_path="/run/cubestor/cubestord.ctl"
+    cubestor_conf="${prefix}/Cubelet/config/cubestor.conf"
+    # shellcheck source=../scripts/common/cubelet_config.sh
+    source "${ONE_CLICK_DIR}/scripts/common/cubelet_config.sh"
+    eval "$(awk '/^patch_cubelet_cubestor\(\) \{/,/^\}/' "${ONE_CLICK_DIR}/scripts/cubestor/mount.sh")"
+    patch_cubelet_cubestor 0
+  ) 2>/dev/null
+
+  if ( check_config_replacement_gate "${prefix}" ) >/dev/null 2>&1; then
+    fail "mount script sync must preserve detection of unrelated manual edits"
+  fi
+  assert_contains "${base_cfg}" "virtiofs_xattr = false"
+}
+
 test_install_sh_wires_config_replacement() {
   local f="${ONE_CLICK_DIR}/install.sh"
   assert_contains "${f}" 'check_config_replacement_gate "${INSTALL_PREFIX}"'
   assert_contains "${f}" 'write_config_replacement_record "${INSTALL_PREFIX}" "${UPGRADE_BACKUP_DIR}"'
+  assert_contains "${f}" 'invalidate_config_baseline "${INSTALL_PREFIX}"'
+  assert_contains "${f}" '_remove_env_keys "${RUNTIME_ENV_FILE}" ONE_CLICK_CONFIRM_CONFIG_RESET'
   assert_contains "${f}" 'save_config_baseline "${INSTALL_PREFIX}"'
   if grep -Eq 'rm[[:space:]]+-rf.*\.config-baseline' "${f}"; then
     fail "install.sh must not delete .config-baseline in its rm -rf lists"
   fi
 
-  local gate_line write_line stop_line start_line save_line quick_line
+  local gate_line write_line inv_line rm_line stop_line start_line save_line quick_line
   gate_line="$(grep -n 'check_config_replacement_gate "${INSTALL_PREFIX}"' "${f}" | head -1 | cut -d: -f1)"
   write_line="$(grep -n 'write_config_replacement_record "${INSTALL_PREFIX}" "${UPGRADE_BACKUP_DIR}"' "${f}" | head -1 | cut -d: -f1)"
+  inv_line="$(grep -n 'invalidate_config_baseline "${INSTALL_PREFIX}"' "${f}" | head -1 | cut -d: -f1)"
+  rm_line="$(grep -n '"${INSTALL_PREFIX}/CubeMaster"' "${f}" | head -1 | cut -d: -f1)"
   stop_line="$(grep -n '^stop_existing_systemd_deployment$' "${f}" | head -1 | cut -d: -f1)"
   [[ "${gate_line}" -lt "${stop_line}" ]] \
     || fail "config replacement gate must run before services are stopped"
   [[ "${gate_line}" -lt "${write_line}" ]] \
     || fail "config replacement gate must run before the backup record is written"
+  [[ "${inv_line}" -gt "${write_line}" && "${inv_line}" -lt "${rm_line}" ]] \
+    || fail "old baseline must be invalidated after backup record and before package replacement"
 
   start_line="$(grep -n '^start_systemd_target$' "${f}" | head -1 | cut -d: -f1)"
   save_line="$(grep -n 'save_config_baseline "${INSTALL_PREFIX}"' "${f}" | head -1 | cut -d: -f1)"
@@ -392,6 +513,9 @@ test_record_partial_baseline
 test_record_with_baseline_diff_and_backup
 test_compute_role_gate_and_record
 test_backup_symlink_still_rejected_with_record_helpers
+test_invalidate_config_baseline_allows_retry_after_interrupted_upgrade
+test_confirm_flag_scrubbed_from_runtime_env
+test_mount_scripts_sync_config_baseline_scoped
 test_install_sh_wires_config_replacement
 
 echo "config replacement tests passed"

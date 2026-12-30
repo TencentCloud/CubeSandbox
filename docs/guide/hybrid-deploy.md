@@ -1145,7 +1145,7 @@ sudo ./install-compute.sh --mode=upgrade --yes
 ```
 
 - Before modifying anything, the installer snapshots your previous config to `/usr/local/services/cubetoolbox/.backup/upgrade-<timestamp>/`.
-- `Cubelet/config/config.toml` is replaced from the new package rather than merged. If it changed after installation (including via scripts such as `scripts/cubestor/enable.sh` or `scripts/cube-jfs/mount.sh`), the upgrade pauses to avoid silently overwriting it; re-run with `ONE_CLICK_CONFIRM_CONFIG_RESET=1` to proceed, then re-apply any custom edits from `config-changes.diff` in the backup directory. See [one-click README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README.md#upgrading-and-component-config-files).
+- `Cubelet/config/config.toml` is replaced from the new package rather than merged. If it was modified after installation, the upgrade pauses to avoid silently overwriting it; review the printed `diff` command, re-run with `ONE_CLICK_CONFIRM_CONFIG_RESET=1` to proceed, then re-apply any custom edits from `config-changes.diff` in the backup directory. See [one-click README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README.md#upgrading-and-component-config-files).
 
 3. **Verify the upgraded node** (on the host):
 

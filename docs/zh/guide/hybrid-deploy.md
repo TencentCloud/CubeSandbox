@@ -1146,7 +1146,7 @@ sudo ./install-compute.sh --mode=upgrade --yes
 ```
 
 - 升级前，安装器会自动把原配置快照备份到 `/usr/local/services/cubetoolbox/.backup/upgrade-<时间戳>/`。
-- `Cubelet/config/config.toml` 会用新包替换而非合并。如果安装后改过该文件（包括执行过 `scripts/cubestor/enable.sh`、`scripts/cube-jfs/mount.sh` 等脚本），升级会先暂停以防静默覆盖；确认无误后通过 `ONE_CLICK_CONFIRM_CONFIG_RESET=1` 继续，升级完成后可参照备份目录中的 `config-changes.diff` 补回自定义修改。详见 [one-click README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README_zh.md#升级与组件配置文件)。
+- `Cubelet/config/config.toml` 会用新包替换而非合并。如果安装后改过该文件，升级会先暂停以防静默覆盖；按提示中的 `diff` 命令确认后通过 `ONE_CLICK_CONFIRM_CONFIG_RESET=1` 继续，升级完成后可参照备份目录中的 `config-changes.diff` 补回自定义修改。详见 [one-click README](https://github.com/TencentCloud/CubeSandbox/blob/master/deploy/one-click/README_zh.md#升级与组件配置文件)。
 
 3. **单节点验收**（在升级后的计算节点执行）：
 

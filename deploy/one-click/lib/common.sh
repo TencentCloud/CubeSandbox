@@ -1463,8 +1463,10 @@ _remove_env_keys() {
   if ! awk -v keys="$*" '
       BEGIN { n = split(keys, k, " "); for (i = 1; i <= n; i++) drop[k[i]] = 1 }
       {
-        if (match($0, /^[A-Za-z_][A-Za-z0-9_]*=/)) {
-          key = substr($0, 1, RLENGTH - 1)
+        line = $0
+        sub(/^[[:space:]]*(export[[:space:]]+)?/, "", line)
+        if (match(line, /^[A-Za-z_][A-Za-z0-9_]*=/)) {
+          key = substr(line, 1, RLENGTH - 1)
           if (key in drop) next
         }
         print
@@ -2965,6 +2967,20 @@ save_config_baseline() {
   log "saved component config baseline to ${baseline_dir}"
 }
 
+# invalidate_config_baseline: drop the previous baseline once an upgrade has
+# backed up the old configs and is about to replace files, so a mid-upgrade
+# failure cannot leave new configs paired with an old baseline on retry.
+invalidate_config_baseline() {
+  local install_prefix="$1"
+  local baseline_dir="${install_prefix}/.config-baseline"
+
+  [[ ! -L "${baseline_dir}" ]] \
+    || die "refusing to remove symlink config baseline directory: ${baseline_dir}"
+  if [[ -d "${baseline_dir}" ]]; then
+    rm -rf "${baseline_dir}"
+  fi
+}
+
 # check_config_replacement_gate: before an upgrade touches services or files,
 # refuse to silently replace tracked config files whose content differs from the
 # saved baseline unless ONE_CLICK_CONFIRM_CONFIG_RESET=1. Without a baseline
@@ -3017,8 +3033,9 @@ check_config_replacement_gate() {
   log "refusing to upgrade: component config files were modified since the last install:"
   for rel in "${modified[@]}"; do
     log "  - ${install_prefix}/${rel}"
+    log "    review: diff -u ${baseline_dir}/${rel} ${install_prefix}/${rel}"
   done
-  die "refusing to upgrade: these component config files are replaced (not merged) by the package. Set ONE_CLICK_CONFIRM_CONFIG_RESET=1 to continue anyway; originals will be backed up under ${install_prefix}/.backup/upgrade-<timestamp>/ with a diff of your edits."
+  die "refusing to upgrade: these component config files are replaced (not merged) by the package. Review the diff command(s) above, then set ONE_CLICK_CONFIRM_CONFIG_RESET=1 to continue anyway; originals will be backed up under ${install_prefix}/.backup/upgrade-<timestamp>/ with a diff of your edits."
 }
 
 # write_config_replacement_record: write config-replacement.txt and (when a

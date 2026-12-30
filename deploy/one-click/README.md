@@ -263,7 +263,8 @@ ways:
 - **Replaced from the new release package**: `CubeMaster/conf.yaml`,
   `CubeTemplateCenter/conf.yaml`, `Cubelet/config/config.toml`, and other
   packaged templates such as `coredns/Corefile.template`. Hand edits in these
-  files are not merged automatically.
+  files are not merged automatically (except `extra_conf.enable_host_mount` in
+  `CubeMaster/conf.yaml`).
 
 Before replacing anything, the installer backs up the previous files to
 `/usr/local/services/cubetoolbox/.backup/upgrade-<timestamp>/`.
@@ -273,22 +274,17 @@ For the three main component configs (`CubeMaster/conf.yaml`,
 installer checks whether they changed since the previous install or upgrade:
 
 - **If local changes are detected**, the upgrade stops before modifying
-  services so customizations are not silently overwritten. Review what changed,
-  then re-run with `ONE_CLICK_CONFIRM_CONFIG_RESET=1` to proceed:
+  services so customizations are not silently overwritten. Run the `diff`
+  command printed in the error message to review what changed, then re-run with
+  `ONE_CLICK_CONFIRM_CONFIG_RESET=1` to proceed:
 
   ```bash
   sudo env ONE_CLICK_CONFIRM_CONFIG_RESET=1 ./install.sh --mode=upgrade
   ```
 
-  The backup directory includes `config-changes.diff` showing your local edits
-  so you can re-apply them (or copy a backed-up file back) and restart the
-  corresponding service afterward.
-
-- **Post-install script updates count as changes**: scripts such as
-  `scripts/cubestor/enable.sh` and `scripts/cube-jfs/mount.sh` (as well as
-  restarting Cubelet after editing `.one-click.env`) update
-  `Cubelet/config/config.toml`, so they also trigger the confirmation prompt
-  on the next upgrade.
+  After upgrading, the backup directory includes `config-changes.diff` showing
+  your local edits so you can re-apply them (or copy a backed-up file back) and
+  restart the corresponding service.
 
 - **First upgrade from an older release**: because no previous snapshot exists
   yet, the installer warns that it cannot detect manual edits, backs up the
