@@ -104,6 +104,8 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | `reclaim-interval` | 60 | 定期回收扫描间隔（秒）。级别 2 在扫描之间每秒检查一次本地剩余空间。 |
 | `reclaim-orphan-grace` | 600 | 守护进程级别 1 回收删除 orphan 前，本地卷必须在健康共享挂载上持续缺席的最短时间（秒，`0` 关闭观察期；不影响级别 2 已同步卷的即时淘汰）。 |
 | `shared-io-timeout` | 0（不限） | `cubestord` 在共享目录 FUSE 重启/重新挂载或 `.so` / `gRPC` 插件故障期间重试共享 I/O 的最大等待时间（秒），超时返回 `EIO`。`0` 表示一直等待直至恢复或守护进程退出。当 `shared-io-timeout = 0` 时，控制面 `open`/`list` 重试单独限制在 10 秒内（显式正值按配置生效），确保 attach/重连握手在故障期间及时失败并释放本地锁。注意：进程内无感恢复仅在部署编排器的存活探针/重启窗口内生效（例如 systemd `cubestor-mount.sh` 及 Kubernetes `livenessProbe` 默认阈值）。 |
+| `local-space-reserve` | `min(100M, 本地文件系统总容量的 5%)`（`reclaim = 2` 时同时低于 `reclaim-low`） | 本地剩余空间保护水位（支持 `K`/`M`/`G`/`T`，`0` 关闭）。`cubestord` 后台每秒探测一次 `fstatvfs`（低空间时每 200ms，突发大写提前探测）；剩余空间低于该值时将新写通过前端定时器弹回重试（不阻塞 `pread`/`flush`/`write_zeroes`/`detach`）并暂停 `shared-cache` 读缓存回填。`reclaim = 2` 时显式值必须严格小于 `reclaim-low`，否则启动报错。 |
+| `local-nospace-retry-timeout` | `0`（不限） | 本地空间持续低于 `local-space-reserve` 时，弹回重试等待的最大秒数；超时返回 `ENOSPC`。`0` 表示一直弹回重试直至空间恢复或设备停机/卸载（受宿主机块设备 I/O 超时限制）。仅在 `local-space-reserve > 0` 时生效。 |
 | `local-read-iops` / `local-read-bandwidth` | 0 | 本进程全部 local 卷合计 |
 | `local-write-iops` / `local-write-bandwidth` | 0 | 同上，写 |
 | `shared-read-iops` / `shared-read-bandwidth` | 0 | 本进程全部 shared 卷合计 |
@@ -127,6 +129,8 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | `local-cache-writebehind-threshold` | `4M` | 区域回写阈值，语义与 overlay 一致，`4K`–`8M`，须为 `4K` 的倍数 |
 | `local-cache-writebehind-max-age-ms` | `1000` | 脏区域最大等待回写时间（毫秒），1–3600000（语义与 overlay 一致） |
 | `local-cache-writebehind-max-dirty` | `256M` | 守护进程级回写提示总脏页额度，`8M`–`64G`，须为 `4K` 的倍数（语义与 overlay 一致） |
+| `local-space-reserve` | `min(100M, 本地文件系统总容量的 5%)` | 本地剩余空间保护水位（`0` 关闭，语义与 overlay 一致，后台每秒 `fstatvfs` 探测并在低空间时弹回写请求重试） |
+| `local-nospace-retry-timeout` | `0`（不限） | 本地低空间写重试最大等待秒数，`0` 表示一直等待直至恢复或停机（语义与 overlay 一致） |
 | `local-read-*` / `local-write-*` | 0 | 这个目录上全部卷合计 |
 
 local 段里不能写 `local-dir`、`shared-dir`、`shared-plugin-so`、`shared-plugin-so-config`、`shared-plugin-grpc`、`shared-cache*`、`reclaim*`、`shared-read-*`、`shared-write-*`。

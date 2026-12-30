@@ -131,6 +131,17 @@ follow = true
 # Maximum seconds cubestord retries shared-directory I/O across FUSE restarts
 # or remounts before returning EIO. 0 (default) waits until recovery or shutdown.
 # shared-io-timeout = 0
+# Local free-space reserve guard (overlay and local). When local available space
+# drops below local-space-reserve, cubestord defers incoming writes back to the
+# frontend timer wheel to retry until space recovers (or stops/drains) and pauses
+# shared-cache fills. Default when omitted: min(100M, 5% of local filesystem
+# capacity; also capped below reclaim-low when reclaim = 2). Set 0 to disable.
+# Explicit values must be smaller than reclaim-low when reclaim = 2.
+# local-space-reserve = 100M
+# Maximum seconds to keep retrying deferred local writes while available space
+# remains below local-space-reserve before returning ENOSPC. 0 (default) waits
+# until space recovers or shutdown.
+# local-nospace-retry-timeout = 0
 # Process-wide storage limits for this daemon. 0, the default, does not limit.
 # local-* covers every volume's local-dir I/O. shared-* covers shared-dir I/O.
 # A local backend accepts local-* only.

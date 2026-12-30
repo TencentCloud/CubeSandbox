@@ -35,3 +35,11 @@
 - **共享基线按常规文件/对象模型访问**：目录后端与插件只接受常规文件（拒绝符号链接逃逸与非法卷名）。
 - **插件需满足 `SharedStore` 锁与持久化语义**：`shared-plugin-so` 与 `shared-plugin-grpc` 必须保证 `sync_data` / `sync_namespace` 的落盘顺序语义，以及控制面所需的独占锁（`lock_volume` / `unlock_volume`）语义。
 - **`shared-fs-grpc` 为参考转发实现**：客户端异常断开不会自动回收远端已打开的句柄与锁，需由调用方正常 `close_volume` / `unlock_volume` 或通过进程生命周期托管。
+
+## 本地存储空间前提
+
+- **本地可用空间是保障性能与稳定性的关键因素**：无论 `overlay` 还是 `local` 后端，数据面写入均落在本地目录（`local-dir` / `dir`），`overlay` 的 `shared-cache` 读缓存也依赖本地空间来降低共享存储访问延迟。部署时应通过容量规划、空间监控以及及时的 `sync` / `reclaim` 保持充足的本地剩余空间。
+- **`local-space-reserve` 提供软保护而非硬配额**：`cubestord` 通过后台 `fstatvfs` 探测（正常 1 秒、低空间 200 毫秒，高速突发写提前探测），在剩余空间低于 `local-space-reserve`（默认 `min(100 MiB, 本地文件系统总容量的 5%)`，开启 `reclaim = 2` 时须小于 `reclaim-low`）时暂停 `shared-cache` 回填并将新写弹回前端定时器重试，以保留基础余量并平滑吸收瞬时空间波动。使用时需注意以下边界：
+  - 仅感知 `fstatvfs` 返回的文件系统可用块（`f_bavail * f_frsize`），无法感知未体现在 `statvfs` 中的目录配额或外部进程的瞬时占用；
+  - 写重试等待受 `local-nospace-retry-timeout` 及宿主机内核块设备 I/O 超时（通常约 30 秒）约束；若空间持续未恢复或在写中途遇到底层真实 `ENOSPC` / `EDQUOT`，写入仍会向上返回错误；
+  - 开启 `reclaim = 2` 时，显式配置 `local-space-reserve >= reclaim-low` 会使空间无法跌破回收水线，启动时会直接拒绝该配置。

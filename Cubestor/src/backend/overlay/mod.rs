@@ -64,6 +64,7 @@ pub struct OverlayOptions {
 pub struct OverlayBackend {
     state: Arc<CubestorState>,
     reclaim_thread: Mutex<Option<reclaim::ReclaimThread>>,
+    reclaim_low_bytes: Option<u64>,
     shutdown: Arc<ShutdownSignal>,
     shared_mount: Option<MountFingerprint>,
     /// Unwrapped external store used by reclaim so a down plugin/gRPC backend
@@ -217,7 +218,7 @@ impl OverlayBackend {
     }
 
     /// Start the local reclaim thread. Shared data is only inspected.
-    pub fn enable_reclaim(self, settings: reclaim::ReclaimSettings) -> Result<Self> {
+    pub fn enable_reclaim(mut self, settings: reclaim::ReclaimSettings) -> Result<Self> {
         if settings.level == 0 {
             observe::info(format_args!("reclaim disabled"));
             return Ok(self);
@@ -226,6 +227,9 @@ impl OverlayBackend {
         let total = reclaim::filesystem_total_bytes(&local_path)
             .map_err(|e| Error::from_io("statvfs local-dir", e))?;
         let effective = settings.resolve(total).map_err(Error::einval)?;
+        if effective.level == 2 {
+            self.reclaim_low_bytes = Some(effective.low_bytes);
+        }
         let shared = if self.state.uses_shared_plugin() {
             let store = self
                 .reclaim_store
@@ -250,6 +254,15 @@ impl OverlayBackend {
             .reclaim_thread
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(thread);
+        Ok(self)
+    }
+
+    pub fn enable_local_space_guard(
+        self,
+        settings: crate::backend::space_guard::LocalSpaceReserveSettings,
+    ) -> Result<Self> {
+        self.state
+            .enable_local_space_guard(settings, self.reclaim_low_bytes)?;
         Ok(self)
     }
 }
@@ -296,6 +309,7 @@ fn finish_open(
     Ok(OverlayBackend {
         state,
         reclaim_thread: Mutex::new(None),
+        reclaim_low_bytes: None,
         shutdown,
         shared_mount,
         reclaim_store,
@@ -326,10 +340,12 @@ impl Backend for OverlayBackend {
 
     fn begin_shutdown(&self) {
         self.shutdown.trigger();
+        self.state.begin_shutdown_space_guard();
     }
 
     fn shutdown(&self) {
         self.shutdown.trigger();
+        self.state.begin_shutdown_space_guard();
         if let Some(mut thread) = self
             .reclaim_thread
             .lock()

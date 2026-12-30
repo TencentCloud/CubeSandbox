@@ -15,3 +15,4 @@
 
 pub mod local;
 pub mod overlay;
+pub mod space_guard;

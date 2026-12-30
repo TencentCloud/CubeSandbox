@@ -35,3 +35,11 @@ This document collects the operating assumptions, boundaries, and explicitly uns
 - **Regular files only**: directory and plugin stores operate on regular volume files and reject symlinks and invalid export names.
 - **Durability and locking contract**: `shared-plugin-so` and `shared-plugin-grpc` must honor `sync_data` / `sync_namespace` durability ordering and exclusive volume locking (`lock_volume` / `unlock_volume`) expected by control-plane operations.
 - **`shared-fs-grpc` is a reference forwarder**: abrupt client disconnects do not automatically reclaim open server-side handles or locks; callers should close/unlock cleanly or manage lifecycle externally.
+
+## Local storage capacity assumptions
+
+- **Local free space is a key factor for performance and stability**: for both `overlay` and `local` backends, data-plane writes land on the local directory (`local-dir` / `dir`), and `overlay` `shared-cache` fills also rely on local space to keep reads off shared storage. Deployments should maintain adequate local headroom through capacity planning, disk monitoring, and timely `sync` / `reclaim`.
+- **`local-space-reserve` is a soft guard, not a hard quota**: `cubestord` runs a background `fstatvfs` probe (1s while healthy, 200ms while low, plus an early inline probe on large write bursts) and pauses `shared-cache` fills while deferring incoming writes to the frontend timer wheel whenever free space falls below `local-space-reserve` (default `min(100 MiB, 5% of local filesystem total)`, strictly below `reclaim-low` when `reclaim = 2`). Keep these boundaries in mind:
+  - It observes `fstatvfs` (`f_bavail * f_frsize`) and cannot see directory quotas hidden from `statvfs` or sudden consumption by external processes.
+  - Deferred retries remain bounded by `local-nospace-retry-timeout` and host kernel block-device I/O timeouts (typically ~30s); if free space does not recover in time, or if a real underlying `ENOSPC`/`EDQUOT` occurs mid-write, the write still fails upward.
+  - With `reclaim = 2`, explicitly setting `local-space-reserve >= reclaim-low` would prevent space from reaching the reclaim watermark and is rejected at startup.
