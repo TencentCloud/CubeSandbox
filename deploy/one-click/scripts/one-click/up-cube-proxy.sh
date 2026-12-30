@@ -35,8 +35,8 @@ COMPOSE_FILE="${PROXY_DIR}/docker-compose.yaml"
 #
 # Published by CubeProxy/Makefile's `make push` / release workflow to both
 # registries under the release tag (kept in sync by scripts/bump-image.sh).
-CUBE_PROXY_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-proxy:v0.9.1"
-CUBE_PROXY_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-proxy:v0.9.1"
+CUBE_PROXY_IMAGE_INT_DEFAULT="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/cube-proxy:v1.0.0-rc1"
+CUBE_PROXY_IMAGE_CN_DEFAULT="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/cube-proxy:v1.0.0-rc1"
 if [[ -n "${CUBE_SANDBOX_CUBE_PROXY_IMAGE:-}" ]]; then
   CUBE_PROXY_IMAGE="${CUBE_SANDBOX_CUBE_PROXY_IMAGE}"
 elif [[ "${MIRROR:-}" == "cn" ]]; then

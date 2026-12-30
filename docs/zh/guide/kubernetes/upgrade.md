@@ -80,16 +80,16 @@ kubectl label nodes <worker-03> <worker-04> cube.tencent.com/upgrade-group=blue 
 ```yaml
 images:
   cubelet:
-    tag: v0.9.1
+    tag: v1.0.0-rc1
   cubeEgress:
-    tag: v0.9.1
+    tag: v1.0.0-rc1
   nodeInit:
-    tag: v0.9.1
+    tag: v1.0.0-rc1
   # 需要一起升级控制面或工具链时再补上对应键，例如：
   # master:
-  #   tag: v0.9.1
+  #   tag: v1.0.0-rc1
   # cubeShim:
-  #   tag: v0.9.1
+  #   tag: v1.0.0-rc1
 ```
 
 本版本的共享 IP L3 回落需要在同一次计算节点升级里同时改这三个 tag。详见本页开头的提示。
