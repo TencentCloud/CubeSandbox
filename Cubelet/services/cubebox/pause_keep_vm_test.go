@@ -30,3 +30,35 @@ func TestIsPauseRolledBackError(t *testing.T) {
 	require.False(t, isPauseRolledBackError(errors.New("some other error")))
 	require.False(t, isPauseRolledBackError(nil))
 }
+
+func TestClassifyPauseUpdateFailure(t *testing.T) {
+	transport := errors.New("ttrpc: closed")
+	for _, tc := range []struct {
+		name                            string
+		err                             error
+		keepVM                          bool
+		resumed                         bool
+		resumeErr                       error
+		wantBusy, wantRolled, wantNotFz bool
+		wantResumeCalled                bool
+	}{
+		{name: "shim rolled back", err: errors.New(capability.ErrCodePauseRolledBack), keepVM: true, wantRolled: true},
+		{name: "busy reject", err: errors.New(pauseBusyRejectMessage), keepVM: true, wantBusy: true},
+		{name: "resumed paused vm", err: transport, keepVM: true, resumed: true, wantRolled: true, wantResumeCalled: true},
+		{name: "failed before freeze", err: transport, keepVM: true, wantNotFz: true, wantResumeCalled: true},
+		{name: "resume rpc failed", err: transport, keepVM: true, resumeErr: errors.New("dial"), wantResumeCalled: true},
+		{name: "legacy shim", err: transport},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			called := false
+			busy, rolled, notFrozen := classifyPauseUpdateFailure(tc.err, tc.keepVM, func() (bool, error) {
+				called = true
+				return tc.resumed, tc.resumeErr
+			})
+			require.Equal(t, tc.wantBusy, busy)
+			require.Equal(t, tc.wantRolled, rolled)
+			require.Equal(t, tc.wantNotFz, notFrozen)
+			require.Equal(t, tc.wantResumeCalled, called)
+		})
+	}
+}

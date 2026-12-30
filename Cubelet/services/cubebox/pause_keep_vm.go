@@ -29,6 +29,28 @@ func isPauseRolledBackError(err error) bool {
 	return err != nil && strings.Contains(err.Error(), capability.ErrCodePauseRolledBack)
 }
 
+// classifyPauseUpdateFailure classifies a failed PauseToSnapshot Task.Update.
+// A transport error is ambiguous: the shim may have paused the guest and kept
+// it alive (keep_vm) while the reply was lost. The resume RPC is idempotent,
+// so it releases the hold before the pause is judged failed: resumed=true is
+// a rollback, resumed=false means the shim failed before freezing the guest
+// (notFrozen). Either way the sandbox is RUNNING and the pause is retryable.
+func classifyPauseUpdateFailure(
+	err error,
+	keepVM bool,
+	resume func() (bool, error),
+) (busyReject, rolledBack, notFrozen bool) {
+	rolledBack = isPauseRolledBackError(err)
+	busyReject = isPauseBusyReject(err.Error())
+	if keepVM && !busyReject && !rolledBack {
+		if resumed, resumeErr := resume(); resumeErr == nil {
+			rolledBack = resumed
+			notFrozen = !resumed
+		}
+	}
+	return busyReject, rolledBack, notFrozen
+}
+
 // resumePauseSnapshotWithShim asks the shim to resume the VM kept paused by
 // PauseToSnapshot(keep_vm=true). It reports whether a paused VM was actually
 // resumed: false means the sandbox was already running (nothing was frozen),

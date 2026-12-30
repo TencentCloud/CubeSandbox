@@ -219,7 +219,11 @@ impl SandBox {
             bump_tick(&tick);
         }
         self.arm_fork_snapshot_recovery(snapshot_id, ch.clone());
-        if let Err(e) = ch.lock().await.pause_vm().await {
+        // Bind the result first so the hypervisor guard is dropped before the
+        // fork state lock is taken: recovery takes fork -> hypervisor, so
+        // holding them in the opposite order here could deadlock.
+        let paused = ch.lock().await.pause_vm().await;
+        if let Err(e) = paused {
             let mut st = self.fork_snapshot.lock().await;
             let reset = matches!(&*st, ForkSnapshotState::Paused { id, .. } if id == snapshot_id);
             if reset {
@@ -443,8 +447,13 @@ impl SandBox {
     }
 
     /// Resume the VM paused by [Self::fork_snapshot_pause]. Legal while the
-    /// forked dump is still waiting for its terminal VMM event; conflicts
-    /// with the `Issuing` phase.
+    /// forked dump is still waiting for its terminal VMM event.
+    ///
+    /// The `SnapshotResume` RPC waits until the state is resumable and then
+    /// calls this under `lifecycle_lock`; `Issuing` only exists while the
+    /// `Snapshot` RPC holds that lock, so it is never observed here through
+    /// the RPC path. The `Issuing` branch is a defensive guard for direct
+    /// callers and must not resume the VM under an in-flight VmSnapshot.
     pub async fn fork_snapshot_resume(&mut self, snapshot_id: &str) -> CResult<()> {
         let tick = self.fork_snapshot_tick.clone();
         let mut st = self.fork_snapshot.lock().await;

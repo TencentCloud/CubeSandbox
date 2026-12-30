@@ -314,7 +314,7 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 	// How the rootfs ends up being committed decides whether a cross-node cold
 	// boot may trust it; it is recorded on the artifact and in the response.
 	capture := snapshotmode.CaptureLive
-	if useForkSnapshotPath(shimCapability, mode) {
+	if useForkSnapshotPathForType(shimCapability, mode, snapshotTypeForCmd) {
 		recordShimCapabilityDecision(decisionForkCapture, shimCapability)
 		capture = snapshotmode.CaptureForMode(mode)
 		snapshotErr, rootfsErr, resumeErr = s.runCommitSandboxFork(

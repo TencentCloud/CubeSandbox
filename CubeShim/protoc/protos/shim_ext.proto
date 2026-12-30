@@ -40,8 +40,11 @@ service ShimExtService {
 	rpc Snapshot(SnapshotRequest) returns (SnapshotResponse);
 
 	// SnapshotResume resumes a VM paused by SnapshotPause/Snapshot. It is
-	// allowed while a forked dump is writing its memory image, but not
-	// while the VMM Snapshot call itself is being issued.
+	// allowed while a forked dump is writing its memory image. If it
+	// arrives before the Snapshot RPC has started, or while the VMM
+	// Snapshot call is still being issued, it waits for that step to finish
+	// (an unstarted pause is released after a bounded wait) and then
+	// resumes the VM; it never resumes under an in-flight VmSnapshot.
 	rpc SnapshotResume(SnapshotResumeRequest) returns (SnapshotResumeResponse);
 
 	// SnapshotRenew extends the freeze lease kept by SnapshotPause/Snapshot

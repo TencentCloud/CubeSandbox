@@ -679,24 +679,9 @@ func (s *service) updateWithPauseCow(
 		shimUpdateActionAnnotation:        shimUpdatePauseToSnapshotAction,
 		shimUpdatePauseSnapshotAnnotation: string(cfgJSON),
 	})); err != nil {
-		rolledBack := isPauseRolledBackError(err)
-		busyReject := isPauseBusyReject(err.Error())
-		// A transport error on Task.Update is ambiguous: the shim may have
-		// paused the guest and kept it alive (keep_vm) while the reply was
-		// lost. The resume RPC is idempotent, so release the hold before
-		// deciding the pause failed. Only a call that actually resumed a
-		// paused VM counts as a rollback; when the shim failed before freezing
-		// the guest it reports resumed=false and the VM was still running.
-		notFrozen := false
-		if keepVM && !busyReject && !rolledBack {
-			if resumed, resumeErr := s.resumePauseSnapshotWithShim(workCtx, req.SandboxID); resumeErr == nil {
-				if resumed {
-					rolledBack = true
-				} else {
-					notFrozen = true
-				}
-			}
-		}
+		busyReject, rolledBack, notFrozen := classifyPauseUpdateFailure(err, keepVM, func() (bool, error) {
+			return s.resumePauseSnapshotWithShim(workCtx, req.SandboxID)
+		})
 		cleanupOK := cleanupArtifacts(ctx)
 		// Shim rejects Pause while exec sessions are open *before* freezing
 		// the VM. That is retryable: clear the in-flight PausingAt markers,
@@ -704,7 +689,11 @@ func (s *service) updateWithPauseCow(
 		// name the live restore base), and leave the sandbox RUNNING.
 		if busyReject || rolledBack || notFrozen {
 			applyPauseBusyRejectLocalState(sb, prevLiveSnap, snapID, cleanupOK)
-			if rolledBack {
+			// Master must agree that the pause is retryable: a pre-freeze
+			// failure leaves the sandbox RUNNING just like a rollback, so it
+			// carries the same retryable marker (busy rejects are already
+			// recognised by their message).
+			if rolledBack || notFrozen {
 				if rsp.ExtInfo == nil {
 					rsp.ExtInfo = map[string][]byte{}
 				}

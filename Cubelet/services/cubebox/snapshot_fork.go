@@ -35,11 +35,27 @@ func useForkSnapshotPath(resolved capability.Resolved, mode snapshotmode.Mode) b
 	return resolved.Capabilities.Has(capability.CapExtSnapshotFork, capability.LevelInitial)
 }
 
+// useForkSnapshotPathForType keeps sparse-full commits (the no-base Tier-3
+// fallback) on the existing capture flow: VmFork writes every guest region
+// for SparseFull (no zero-chunk skipping), while the inline path writes only
+// non-zero chunks. Such commits fall through to the coordinated or legacy
+// path exactly as before this change.
+func useForkSnapshotPathForType(resolved capability.Resolved, mode snapshotmode.Mode, snapshotType string) bool {
+	if normalizeSnapshotType(snapshotType) == snapshotTypeSparseFull {
+		return false
+	}
+	return useForkSnapshotPath(resolved, mode)
+}
+
+// shimExtSocketRoot is the shim's per-sandbox runtime directory; tests point
+// it at a temp dir to serve a fake ShimExt service.
+var shimExtSocketRoot = "/run/vc/vm"
+
 func shimExtSocketPath(sandboxID string) (string, error) {
 	if sandboxID == "" || sandboxID == "." || sandboxID == ".." || strings.ContainsAny(sandboxID, "/\\") {
 		return "", fmt.Errorf("invalid sandbox id %q for shim ext socket", sandboxID)
 	}
-	return filepath.Join("/run/vc/vm", sandboxID, "shim-ext.sock"), nil
+	return filepath.Join(shimExtSocketRoot, sandboxID, "shim-ext.sock"), nil
 }
 
 func dialShimExtService(ctx context.Context, sandboxID string) (shimextv1.ShimExtServiceService, func(), error) {

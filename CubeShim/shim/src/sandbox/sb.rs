@@ -2684,7 +2684,10 @@ impl SandBox {
                                 SNAPSHOT_RECOVERY_ATTEMPTS,
                                 error
                             );
-                            match ch.lock().await.delete_vm().await {
+                            // Release the hypervisor guard before touching the
+                            // lease lock.
+                            let destroyed = ch.lock().await.delete_vm().await;
+                            match destroyed {
                                 Ok(()) => {
                                     *lease.lock().await = None;
                                     warnf!(
