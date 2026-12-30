@@ -114,6 +114,9 @@ func runAliasStoreCases(t *testing.T, db *gorm.DB) {
 	t.Run("SetAliasLocksHolderUntilCommit", func(t *testing.T) {
 		testSetAliasLocksHolderUntilCommit(t, db)
 	})
+	t.Run("PublishCreateFailedLocksDefinitionAndJob", func(t *testing.T) {
+		testPublishCreateFailedLocksDefinitionAndJob(t, db)
+	})
 	t.Run("ClaimAliasDoesNotReleaseConcurrentHolder", func(t *testing.T) {
 		testClaimAliasDoesNotReleaseConcurrentHolder(t, db)
 	})
@@ -1193,9 +1196,22 @@ func testSetAliasLocksHolderUntilCommit(t *testing.T, db *gorm.DB) {
 	})
 	waitForAliasMutationPause(t, ctx, reached, done)
 
-	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var holder models.TemplateDefinition
-		return tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "NOWAIT"}).Where("template_id = ?", holderID).First(&holder).Error
+	requireRowLocked(t, db.WithContext(ctx), &models.TemplateDefinition{TemplateID: holderID})
+	requireTemplateQueryCachesHit(t, holderID, claimantID)
+	resume()
+	require.NoError(t, waitForAliasMutation(t, ctx, done))
+	requireTemplateQueryCachesMiss(t, holderID, claimantID)
+	for jobID, wantAlias := range map[string]string{holderJobID: "", claimantJobID: alias} {
+		var job models.TemplateImageJob
+		require.NoError(t, db.Where("job_id = ?", jobID).First(&job).Error)
+		assert.Equal(t, wantAlias, aliasFromRequestJSON(job.RequestJSON))
+	}
+}
+
+func requireRowLocked(t *testing.T, db *gorm.DB, row any) {
+	t.Helper()
+	err := db.Transaction(func(tx *gorm.DB) error {
+		return tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "NOWAIT"}).Where(row).First(row).Error
 	})
 	if db.Dialector.Name() == "mysql" {
 		var lockErr *mysql.MySQLError
@@ -1206,15 +1222,37 @@ func testSetAliasLocksHolderUntilCommit(t *testing.T, db *gorm.DB) {
 		require.ErrorAs(t, err, &lockErr)
 		assert.Equal(t, "55P03", lockErr.Code)
 	}
-	requireTemplateQueryCachesHit(t, holderID, claimantID)
+}
+
+func testPublishCreateFailedLocksDefinitionAndJob(t *testing.T, db *gorm.DB) {
+	suf := aliasCaseSuffix()
+	templateID, jobID := "tpl-persist-"+suf, "job-persist-"+suf
+	cleanupTemplatesAndJobs(t, db, []string{templateID}, []string{jobID})
+	insertTemplate(t, db, templateID, StatusPending, "")
+	insertImageJob(t, db, &models.TemplateImageJob{
+		JobID: jobID, TemplateID: templateID, RequestID: "req-" + jobID,
+		Operation: JobOperationCreate, Status: JobStatusRunning, RequestJSON: "{}",
+	})
+
+	// Pause after reading the job, before the definition UPDATE can take a lock itself.
+	ctx, reached, resume := pauseAliasMutationQuery(t, db, func(tx *gorm.DB) bool {
+		job, ok := tx.Statement.Dest.(*models.TemplateImageJob)
+		return ok && job.JobID == jobID
+	}, nil)
+	defer resume()
+	done := startPausedAliasMutation(t, resume, func() error {
+		_, err := publishCreateFailedIfLatestJob(ctx, templateID, jobID, "sanitized")
+		return err
+	})
+	waitForAliasMutationPause(t, ctx, reached, done)
+	requireRowLocked(t, db.WithContext(ctx), &models.TemplateDefinition{TemplateID: templateID})
+	requireRowLocked(t, db.WithContext(ctx), &models.TemplateImageJob{JobID: jobID})
 	resume()
 	require.NoError(t, waitForAliasMutation(t, ctx, done))
-	requireTemplateQueryCachesMiss(t, holderID, claimantID)
-	for jobID, wantAlias := range map[string]string{holderJobID: "", claimantJobID: alias} {
-		var job models.TemplateImageJob
-		require.NoError(t, db.Where("job_id = ?", jobID).First(&job).Error)
-		assert.Equal(t, wantAlias, aliasFromRequestJSON(job.RequestJSON))
-	}
+	def, err := GetDefinition(ctx, templateID)
+	require.NoError(t, err)
+	assert.Equal(t, StatusFailed, def.Status)
+	assert.Equal(t, "sanitized", def.LastError)
 }
 
 func testClaimAliasDoesNotReleaseConcurrentHolder(t *testing.T, db *gorm.DB) {

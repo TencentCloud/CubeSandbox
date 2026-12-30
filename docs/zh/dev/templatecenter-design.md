@@ -62,6 +62,49 @@ TC 不初始化 worker（cubelet）grpc 连接池，因此任何可能发起 cub
 4. 回调 CubeMaster，触发 resume 流水线
 5. 由 CubeMaster 注册 artifact、向节点分发、写最终模板 / job 状态
 
+### 3.2a 模板定义状态
+
+`t_cube_template_definition.status` 记录用户可见的模板汇总状态。单独更新构建 job 的 `template_status` 不会改变定义。`ensureTemplateDefinitionWithOptions` 新建的定义为 `kind=template`，初始状态为 PENDING。
+
+```
+PENDING ─┬─→ READY             所有副本均为 READY
+         ├─→ PARTIALLY_READY   部分副本为 READY
+         └─→ FAILED            无 READY 副本、CREATE 时副本写入数据库失败，
+                               或强制删除中断了构建
+
+任意状态 ─→（行被删除）        物理删除，没有 DELETED 状态
+```
+
+REDO 可以按同样的副本汇总规则重新发布状态。READY 和 PARTIALLY_READY 可以认领请求的别名。FAILED 跳过认领并保留已有别名。手动设置非空别名（`SetTemplateAlias`）要求模板为 READY。
+
+**CREATE 时副本写入数据库失败**
+
+节点可能已经返回 READY，但副本行写入失败。遇到 `persistErr` 时，CubeMaster 跳过 `finalizeTemplateReplicas`，避免根据内存结果认领别名或登记可用副本。`publishCreateFailedIfLatestJob` 在同一事务中先锁定定义，再锁定该模板最新的 CREATE/REDO job（按行 `id` 取最大值）。只有定义仍为 PENDING、最新 job 正是本次 CREATE 且尚未达到 READY，才将定义更新为 FAILED。若已有更新的 CREATE 或 REDO，即使定义仍处于 PENDING，旧 job 也无法改写它。若并发强制删除已移除定义，调用方忽略 `ErrTemplateNotFound`。
+
+如果分发或创建副本耗时过长，TC 的 `failStaleJobs` 可能已将本次 CREATE 标为 FAILED。此时 CubeMaster 仍可把对应的 PENDING 定义改为 FAILED。`completeReplicaJobTransition` 单独写入 job 终态，仅在 job 仍活跃时记录 `PersistReplica` 诊断步骤。只有这次状态转换成功才发送 `template.lifecycle.build.failed`，从而保留已有的终态结果。
+
+**对外错误信息**
+
+CubeOps 的 `GET /templates/:id` 将定义的 `last_error` 返回为 `lastError`，`GET /templates/:id/builds/:bid/status` 将 job 的 `error_message` 返回为 `message`。CubeMaster 原生接口 `GET /cube/template` 返回 `last_error`。CREATE 遇到 `persistErr` 时，两处写入都使用带 job ID 的脱敏信息，数据库原始错误记入 CubeMaster 日志。`finishTemplateImageJobAfterArtifact` 的其他失败分支仍可能把原始错误写入 job，包括分发、重新加载 job、REDO 准备、注册定义、REDO 的 `persistErr`，以及没有 `persistErr` 时的汇总或状态发布失败。
+
+**其余失败情形**
+
+- 若更新定义失败，可能出现定义 PENDING、job FAILED。成功写入 job 终态时，错误信息会追加 `template status could not be updated`。
+- 若定义已变为 FAILED，但写入 job 终态失败，job 可能停留在 RUNNING，普通删除会被阻止，直到 TC 清扫超时 job。默认无进展阈值为 PENDING 10 分钟、RUNNING 且处于 PULLING 阶段 30 分钟、其他 RUNNING 阶段（包括 CREATING_TEMPLATE）1 小时。TC 跳过 BUILT。
+- REDO 在写入定义前执行 `prepareRedoTemplateReplicas`。副本写入或汇总刷新失败时，job 失败，定义可能仍为 PENDING，甚至仍为 READY。在 `redo.go` 中，如果刷新成功后 `GetTemplateInfo` 失败，定义保留刚发布的汇总状态（见 [#2441](https://github.com/TencentCloud/CubeSandbox/issues/2441)）。
+
+**清理与删除**
+
+CREATE 失败时，CubeMaster 只尝试清理本次新建的 artifact。`cleanupArtifactFully` 删除对应的 `cleanup_required=false` 副本行。带清理标记的行会保留到删除模板时。只有定义和快照记录都已移除，孤儿副本清理任务才会重试这些行。
+
+- 各节点的副本逐行写入，可能仅部分成功。如果复用了已有 artifact 或清理失败，FAILED 定义下仍可能有 READY 副本。调度检查健康节点上是否有 READY 且 `cleanup_required=false` 的副本（`isReplicaSchedulableNow`），不依赖定义状态。
+- 对 FAILED 定义，只要还有 READY 行，`shouldCheckInUse` 就会检查是否有沙箱在使用模板，保守起见也计入带清理标记的 READY 行。若模板仍在使用或检查无法完成，即使指定 `--force` 也会拒绝删除。内部针对 FAILED 定义重新提交的分支会跳过这项检查。公开接口每次创建都生成新 ID，镜像创建在 `request_validation.go` 中生成，`SubmitTemplateCommit` 由 `template_commit.go` 的 HTTP 处理函数生成。
+- 定义为 PENDING 或遗留的 CREATING，或存在活跃 job（PENDING、RUNNING、BUILT）时，普通删除会返回 `ErrTemplateAttemptInProgress`。有活跃 JFS/Cubestor job 时禁止强制删除。允许强制删除时，会先将活跃 job 和构建中的定义标为 FAILED，再执行清理。
+
+**历史快照**
+
+快照和暂停快照分别记录在 `t_cube_snapshot` 和 `t_cube_pause_snapshot`。迁移 `20260824120000_backfill_snapshot_tables.sql` 会复制旧行并保留原记录。如果历史快照停留在 CREATING，且 `t_cube_snapshot` 中有对应行，`DeleteTemplateWithOptions` 会转给 `DeleteSnapshot`，后者忽略 `Force`。等快照超时任务将其标为 FAILED 后再正常删除。若没有对应行，则走模板删除路径，需要强制删除才能清除 CREATING。
+
 ### 3.3 `tpl merge` / migrate job
 
 `POST /cube/template/migrate` 会提交一个 **migrate job**。CLI 命令名保持用户习惯上的 `tpl merge`，但后端 API 路径明确使用 `migrate`，强调它做的是**artifact 存储迁移**，不是“模板请求 merge”。

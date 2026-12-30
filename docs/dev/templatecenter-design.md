@@ -68,6 +68,96 @@ Phase (`phase`) tracks the pipeline step (`PULLING` / `UNPACKING` /
 terminal for the build itself; the resume pipeline (§3.5) then registers the
 artifact and distributes it.
 
+### 3.2a Definition states
+
+`t_cube_template_definition.status` is the user-visible template summary.
+Writing `template_status` on the build job alone leaves this summary unchanged.
+`ensureTemplateDefinitionWithOptions` creates a `kind=template` row in PENDING.
+
+```
+PENDING ─┬─→ READY             all replicas READY
+         ├─→ PARTIALLY_READY   some but not all replicas READY
+         └─→ FAILED            no READY replicas, CREATE replica persistence
+                               failed, or force delete interrupted the build
+
+any state ─→ (row removed)     hard delete, no DELETED state
+```
+
+REDO can republish the aggregate using the same replica counts. READY and
+PARTIALLY_READY can claim the requested alias. FAILED skips the claim and
+leaves any existing alias in place. Setting a nonempty alias manually
+(`SetTemplateAlias`) requires READY.
+
+**Replica persistence failure during CREATE.** A node can report READY even
+when its replica row failed to persist. On `persistErr`, CubeMaster skips
+`finalizeTemplateReplicas` to avoid claiming an alias or advertising those
+in-memory results. In one transaction, `publishCreateFailedIfLatestJob` locks
+the definition, then the newest CREATE/REDO job for this template (highest
+row `id`). It publishes FAILED only for a PENDING definition when the
+latest job matches this CREATE and has not reached READY. A newer CREATE
+or REDO is protected even while the definition is PENDING. If a concurrent
+force delete removed the definition, the caller ignores `ErrTemplateNotFound`.
+
+TC's `failStaleJobs` may already have marked this CREATE FAILED during a
+long distribution or replica build. CubeMaster can still fail its PENDING
+definition. The separate `completeReplicaJobTransition` write records the
+`PersistReplica` step only for a job that is still active. CubeMaster emits
+`template.lifecycle.build.failed` only when that transition succeeds, so a
+late failure preserves the existing terminal result.
+
+**Public errors.** CubeOps exposes the definition's `last_error` as
+`lastError` on `GET /templates/:id` and the job's `error_message` as
+`message` on `GET /templates/:id/builds/:bid/status`. CubeMaster's native
+`GET /cube/template` returns `last_error`. For CREATE `persistErr`, both
+writes use a sanitized message with the job ID. The raw database error goes
+to CubeMaster logs. Other failures in `finishTemplateImageJobAfterArtifact`
+can still expose raw errors in the job message, including distribution, job
+reload, REDO preparation, definition registration, REDO `persistErr` and
+finalization or status publication when `persistErr` is nil.
+
+**Remaining failure cases**
+
+- If the definition update fails, it may stay PENDING with a FAILED job.
+  When the job write succeeds, its message adds `template status could not be updated`.
+- If the definition reaches FAILED but the terminal job write fails, the
+  job can stay RUNNING and block normal deletion until TC's stale-job sweep.
+  By default TC fails jobs after 10 minutes without progress for PENDING,
+  30 minutes for RUNNING in PULLING and one hour for other RUNNING phases
+  including CREATING_TEMPLATE. TC skips BUILT.
+- On REDO, `prepareRedoTemplateReplicas` runs before the definition write.
+  A replica persistence or summary refresh failure can leave the definition
+  PENDING or even READY while the job fails. In `redo.go`, a subsequent
+  `GetTemplateInfo` failure leaves the newly published summary in place
+  (see [#2441](https://github.com/TencentCloud/CubeSandbox/issues/2441)).
+
+**Cleanup and deletion.** On CREATE failure, CubeMaster attempts to clean
+up only a freshly built artifact. `cleanupArtifactFully` removes matching rows with
+`cleanup_required=false`. Flagged rows wait for deletion. The orphan sweep
+retries them only after both the definition and snapshot records are gone.
+
+- Per-node writes can partially succeed. An adopted artifact or failed
+  cleanup can leave READY replicas alongside a FAILED definition. Scheduling
+  checks for a healthy node with a READY replica and `cleanup_required=false`
+  (`isReplicaSchedulableNow`), independently of the definition status.
+- For a FAILED definition, `shouldCheckInUse` runs the in-use check if any
+  READY row remains, conservatively including flagged rows. Even `--force`
+  stops if a sandbox uses the template or the check cannot run. Internal
+  resubmission over a FAILED definition skips this check. Public creates
+  generate a fresh ID in `request_validation.go` for images and in the
+  `template_commit.go` HTTP handler for `SubmitTemplateCommit`.
+- A PENDING or legacy CREATING definition, or an active job (PENDING,
+  RUNNING or BUILT), blocks normal deletion with `ErrTemplateAttemptInProgress`.
+  Force deletion rejects active JFS/Cubestor jobs. Where allowed, it marks
+  active jobs and in-progress definitions FAILED before cleanup.
+
+**Legacy snapshots.** Snapshots and pause snapshots live in `t_cube_snapshot`
+and `t_cube_pause_snapshot`. Migration `20260824120000_backfill_snapshot_tables.sql`
+copies legacy rows without deleting them. For a legacy snapshot stuck in
+CREATING with a `t_cube_snapshot` row, `DeleteTemplateWithOptions` routes to
+`DeleteSnapshot`, which ignores `Force`. Wait for the snapshot timeout
+reconciler to mark it FAILED, then delete normally. Without that row, the
+template path requires force deletion to clear CREATING.
+
 ### 3.3 Error mapping
 
 CubeMaster also exposes `POST /cube/template/migrate` (CLI spelling: `tpl merge`) to migrate a legacy READY template artifact from CubeMaster local disk into TC-managed storage. In operational documentation, the wording should stay consistent: **`tpl merge` solves historical artifact storage convergence, while `tpl redo` solves node-side redistribution / rebuild when needed.** The typical case is that historical artifacts still live on local disk and the cluster later enables `s3Backed=true`, so those artifacts must be migrated from local disk into S3-backed storage. If the same maintenance window also needs to repopulate target nodes, run `tpl redo` after `tpl merge` completes.

@@ -194,10 +194,8 @@ func deleteTemplateWithTargets(ctx context.Context, templateID string, targets *
 		// the remaining work is metadata-only.
 		log.G(ctx).Warnf("force-deleting template %s with no node locator; cubelet-side cleanup is skipped", templateID)
 	}
-	// The in-use check MUST run before any status is rewritten. shouldCheckInUse
-	// returns false once the definition reads FAILED, so failing the in-flight
-	// work first would silently skip this check and let a force delete pull the
-	// artifact out from under a running sandbox.
+	// Check before failing active work. Rewriting the definition to FAILED
+	// could otherwise skip the check when there are no READY rows.
 	if targets.shouldCheckInUse() {
 		inUse, err := runInUseCheck(ctx, templateID, targets.InstanceType)
 		if err != nil {
@@ -523,7 +521,17 @@ func (t *templateCleanupTargets) shouldCheckInUse() bool {
 	if t.Definition == nil {
 		return false
 	}
-	return !strings.EqualFold(t.Definition.Status, StatusFailed)
+	if !strings.EqualFold(t.Definition.Status, StatusFailed) {
+		return true
+	}
+	// A partial persistence failure can leave READY replicas behind a FAILED
+	// definition. Even cleanup_required rows warrant a conservative check.
+	for _, replica := range t.Replicas {
+		if strings.EqualFold(strings.TrimSpace(replica.Status), ReplicaStatusReady) {
+			return true
+		}
+	}
+	return false
 }
 
 func cleanupTemplateMetadata(ctx context.Context, templateID string) error {
