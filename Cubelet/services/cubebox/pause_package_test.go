@@ -18,8 +18,13 @@ import (
 	"testing"
 	"time"
 
+	containerd "github.com/containerd/containerd/v2/client"
+	"github.com/containerd/containerd/v2/core/runtime"
+	v2 "github.com/containerd/containerd/v2/core/runtime/v2"
+	"github.com/containerd/containerd/v2/pkg/cio"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	networktypes "github.com/tencentcloud/CubeSandbox/Cubelet/network/types"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/restartpolicy"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
@@ -442,9 +447,8 @@ func TestCreateStripsPauseRestartCount(t *testing.T) {
 	require.Zero(t, row.RestartCount)
 }
 
-func TestCrossNodeResumeKeepsRestartCount(t *testing.T) {
-	const id = "sb-restart-count"
-	create := restartCreateRequest(id)
+func restartResumeRequest(t *testing.T, id string, create *cubebox.RunCubeSandboxRequest) *cubebox.RunCubeSandboxRequest {
+	t.Helper()
 	source := &cubeboxstore.CubeBox{Metadata: cubeboxstore.Metadata{RestartCount: 1}}
 	source.AddContainer(&cubeboxstore.Container{Metadata: cubeboxstore.Metadata{Config: create.Containers[0]}})
 	require.NoError(t, source.SetOriginalRequest(create))
@@ -452,11 +456,31 @@ func TestCrossNodeResumeKeepsRestartCount(t *testing.T) {
 	seedCatalogForTest(t, entry)
 	require.NoError(t, writePauseSandboxSpec(entry.MetaDir, buildPauseSandboxSpec(source, "pause")))
 
-	req := &cubebox.RunCubeSandboxRequest{Annotations: map[string]string{
+	return &cubebox.RunCubeSandboxRequest{Annotations: map[string]string{
 		constants.MasterAnnotationDesiredSandboxID: id,
 		constants.MasterAnnotationPauseSnapshotID:  entry.SnapshotID,
 		constants.MasterAnnotationStorageBackend:   cow.BackendXFS,
 	}}
+}
+
+func restartProbe(t *testing.T, probedAt *atomic.Int64) (net.IP, *cubebox.Probe) {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		probedAt.Store(time.Now().UnixNano())
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+	addr := server.Listener.Addr().(*net.TCPAddr)
+	return addr.IP, &cubebox.Probe{
+		TimeoutMs:    5000,
+		ProbeHandler: &cubebox.ProbeHandler{HttpGet: &cubebox.HTTPGetAction{Port: int32(addr.Port)}},
+	}
+}
+
+func TestCrossNodeResumeKeepsRestartCount(t *testing.T) {
+	const id = "sb-restart-count"
+	create := restartCreateRequest(id)
+	req := restartResumeRequest(t, id, create)
 	target, original := captureRestartRow(t, req)
 	require.Equal(t, int32(1), target.RestartCount)
 	require.Equal(t, restartpolicy.StateRunning, target.RestartState)
@@ -472,17 +496,9 @@ func TestCrossNodeResumeKeepsRestartCount(t *testing.T) {
 	require.Equal(t, int32(1), target.RestartCount)
 
 	var probedAt atomic.Int64
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		probedAt.Store(time.Now().UnixNano())
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
-	addr := server.Listener.Addr().(*net.TCPAddr)
-	pod.IP = addr.IP.String()
-	pod.Config.Probe = &cubebox.Probe{
-		TimeoutMs:    5000,
-		ProbeHandler: &cubebox.ProbeHandler{HttpGet: &cubebox.HTTPGetAction{Port: int32(addr.Port)}},
-	}
+	ip, probe := restartProbe(t, &probedAt)
+	pod.IP = ip.String()
+	pod.Config.Probe = probe
 	param := createContainerParam{ci: pod, ctxTmp: t.Context(), cntrReq: pod.Config}
 	opts := &workflow.CreateContext{ReqInfo: original}
 	require.NoError(t, (&local{}).finishStartedContainer(t.Context(), param, opts, target, false, nil))
@@ -497,6 +513,92 @@ func TestCrossNodeResumeKeepsRestartCount(t *testing.T) {
 	require.Equal(t, int32(1), count)
 	require.False(t, allowed)
 	require.Equal(t, restartpolicy.StateGaveUp, target.RestartState)
+}
+
+type resumeProbeFlow struct {
+	localCreateFlow
+	ip            net.IP
+	packagedCount int32
+}
+
+func (f *resumeProbeFlow) Create(ctx context.Context, opts *workflow.CreateContext) error {
+	f.packagedCount = opts.PauseRestartCount
+	opts.NetworkInfo = &networktypes.ShimNetReq{Interfaces: []*networktypes.Interface{{IPAddr: f.ip}}}
+	return f.localCreateFlow.Create(constants.WithDisableVMCgroup(ctx, true), opts)
+}
+
+type resumeProbeContainer struct{ intentSaveContainer }
+
+func (resumeProbeContainer) NewTask(context.Context, cio.Creator, ...containerd.NewTaskOpts) (containerd.Task, error) {
+	return resumeProbeTask{}, nil
+}
+
+type resumeProbeTask struct{ containerd.Task }
+
+func (resumeProbeTask) Pid() uint32                 { return uint32(os.Getpid()) }
+func (resumeProbeTask) Start(context.Context) error { return nil }
+func (resumeProbeTask) Wait(context.Context) (<-chan containerd.ExitStatus, error) {
+	return make(chan containerd.ExitStatus), nil
+}
+
+type resumeProbeShim struct {
+	v2.ShimInstance
+	id string
+}
+
+func (s resumeProbeShim) ID() string            { return s.id }
+func (resumeProbeShim) Endpoint() (string, int) { return "test-shim", 2 }
+
+type resumeProbeCBRI struct{ stubSharedImageCbriManager }
+
+func (*resumeProbeCBRI) PostCreateContainer(context.Context, *cubeboxstore.CubeBox, *cubeboxstore.Container) error {
+	return nil
+}
+
+func TestSameNodeResumeKeepsLocalRestartCount(t *testing.T) {
+	restoreNumaQueries(t, 0, 1)
+	var probedAt atomic.Int64
+	ip, probe := restartProbe(t, &probedAt)
+
+	const id = "sb-local-restart-count"
+	create := restartCreateRequest(id)
+	create.RestartBackoff.MaxRestarts = 2
+	create.Containers[0].SecurityContext = &cubebox.ContainerSecurityContext{ReadonlyRootfs: true}
+	create.Containers[0].Probe = probe
+	req := restartResumeRequest(t, id, create)
+	paused := resumableForCreateTest(id, "1", "512Mi")
+	paused.RestartCount = 2
+	require.NoError(t, paused.SetOriginalRequest(create))
+
+	flow := &resumeProbeFlow{ip: ip}
+	s, view := resumeCreateService(t, paused, []*cubeboxstore.CubeBox{paused}, flow, 1, 16000, "8Gi")
+	s.expandPauseSnapshotPackageFn = nil
+	store := &tombstoneStore{storeViewCubeboxAPI: view}
+	flow.l = s.cubeboxMgr
+	flow.l.cubeboxManger = store
+	flow.l.cbriManager = &resumeProbeCBRI{}
+	shims := runtime.NewNSMap[v2.ShimInstance]()
+	flow.l.shims = shims
+	flow.l.newContainerFn = func(ctx context.Context, id string, _ ...containerd.NewContainerOpts) (containerd.Container, error) {
+		return resumeProbeContainer{}, shims.Add(ctx, resumeProbeShim{id: id})
+	}
+
+	rsp, err := s.Create(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t, errorcode.ErrorCode_Success, rsp.Ret.RetCode, "%s", rsp.Ret.RetMsg)
+	require.Equal(t, int32(1), flow.packagedCount)
+	row, err := store.Get(t.Context(), id)
+	require.NoError(t, err)
+	require.NotNil(t, row)
+	require.Equal(t, int32(2), row.RestartCount)
+	require.NotZero(t, probedAt.Load())
+	require.GreaterOrEqual(t, row.StableSince, probedAt.Load())
+	require.LessOrEqual(t, row.StableSince, time.Now().UnixNano())
+
+	backoff := restartpolicy.FromProto(create.RestartBackoff)
+	stableAt := time.Unix(0, row.StableSince).Add(backoff.StableDuration)
+	newRestartMgr(store).stabilizeOne(id, backoff, stableAt)
+	require.Zero(t, row.RestartCount)
 }
 
 func TestTakePauseRestartCount(t *testing.T) {

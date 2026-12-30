@@ -262,11 +262,15 @@ func defaultConfig() *CubeConfig {
 	}
 }
 
+type shimGetter interface {
+	Get(context.Context, string) (v2.ShimInstance, error)
+}
+
 type local struct {
 	client    *containerd.Client
 	localTask tasks.TasksClient
 	config    *CubeConfig
-	shims     *v2.ShimManager
+	shims     shimGetter
 
 	criImage       *cubeimages.CubeImageService
 	cbriManager    cbri.APIManager
