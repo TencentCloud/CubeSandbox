@@ -154,6 +154,8 @@ cubemastercli tpl create-from-image \
 
 上传的文件必须是非空 ELF 二进制，大小不能超过 16 MiB，并与目标 rootfs 的操作系统和 CPU 架构兼容。例如，Linux x86_64 镜像需要 Linux x86_64 版本的 `envd`。
 
+`/usr/local/bin` 路径上的父级符号链接会按镜像内部视角解析并保留原链接；但如果 `/usr/local/bin/envd` 本身已是符号链接或非常规文件（以及存在符号链接环或非目录父组件），构建会直接以永久镜像布局错误失败。
+
 如果 `cubemastercli` 构建时没有内嵌默认 `envd`，则必须同时指定 `--envd-path`。如需构建带默认 `envd` 的 CLI，请先准备二进制并执行：
 
 ```bash
