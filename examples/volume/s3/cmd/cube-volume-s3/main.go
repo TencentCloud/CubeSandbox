@@ -124,10 +124,6 @@ func main() {
 		log.Printf("ERROR: %v", err)
 		response := statusResponse{Error: err.Error()}
 		switch opts.op {
-		case "attach":
-			if errors.Is(err, s3fsmnt.ErrMountRolledBack) {
-				response.ErrorKind = "attach_rolled_back"
-			}
 		case "destroy":
 			switch {
 			case errors.Is(err, s3api.ErrDestroyNotStarted):

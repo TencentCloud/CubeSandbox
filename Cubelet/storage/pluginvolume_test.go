@@ -13,6 +13,7 @@ import (
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/stretchr/testify/require"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/utils"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/volume"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/volume/binary"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/volume/refcount"
@@ -217,6 +218,100 @@ func TestPluginVolumeAttachFailureIsTreatedAsUnmounted(t *testing.T) {
 			require.Equal(t, tc.existing, held)
 		})
 	}
+}
+
+type attachFailClosingDriver struct {
+	volume.VolumePlugin
+	db *bolt.DB
+}
+
+func (*attachFailClosingDriver) Name() string { return "test-attach-release-fail" }
+func (p *attachFailClosingDriver) Attach(context.Context, *volume.AttachRequest) (*volume.AttachResult, error) {
+	_ = p.db.Close()
+	return nil, errors.New("mount failed")
+}
+func (*attachFailClosingDriver) Close() error { return nil }
+
+func TestPluginVolumeAttachReleaseFailureDoesNotConfirmRollback(t *testing.T) {
+	dir := t.TempDir()
+	db, err := bolt.Open(filepath.Join(dir, "volumes.db"), 0600, nil)
+	require.NoError(t, err)
+	store, err := refcount.New(db)
+	require.NoError(t, err)
+	mgr := volume.Global()
+	mgr.SetRefCountStore(store)
+	driver := &attachFailClosingDriver{db: db}
+	mgr.Register(driver)
+	t.Cleanup(func() { mgr.SetRefCountStore(nil) })
+
+	ctx := namespaces.WithNamespace(t.Context(), "default")
+	opts := &workflow.CreateContext{
+		BaseWorkflowInfo: workflow.BaseWorkflowInfo{SandboxID: "sb-release-fail"},
+		ReqInfo: &cubebox.RunCubeSandboxRequest{Annotations: map[string]string{
+			cubebox.AnnotationPluginVolumeSources: `[{"name":"vol","driver":"test-attach-release-fail"}]`,
+		}},
+	}
+	info := &StorageInfo{SandboxID: opts.SandboxID, Namespace: "default"}
+	l := &local{config: &Config{VolumePluginBaseDir: dir}}
+	err = l.attachPluginVolume(ctx, opts, &cubebox.Volume{Name: "vol"}, info)
+	require.Error(t, err)
+	var releaseFailed *volume.AttachReleaseFailedError
+	require.ErrorAs(t, err, &releaseFailed)
+	require.True(t, opts.PluginVolumeAttachAttempted)
+	require.Nil(t, opts.PluginVolumeRollback)
+}
+
+type hotplugFailDriver struct{ volume.VolumePlugin }
+
+func (*hotplugFailDriver) Name() string { return "test-hotplug-fail" }
+func (*hotplugFailDriver) Attach(context.Context, *volume.AttachRequest) (*volume.AttachResult, error) {
+	return nil, errors.New("mount failed")
+}
+func (*hotplugFailDriver) Close() error { return nil }
+
+func TestHotplugAttachFailureWithExistingVolumesReportsRollback(t *testing.T) {
+	root := t.TempDir()
+	prevStorage := localStorage
+	storeDB, err := utils.NewCubeStoreExt(filepath.Join(root, "db"), "meta.db", 10, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = storeDB.Close() })
+	localStorage = &local{config: &Config{RootPath: root, VolumePluginBaseDir: root}, db: storeDB}
+	t.Cleanup(func() { localStorage = prevStorage })
+
+	rcDB, err := bolt.Open(filepath.Join(root, "volumes.db"), 0600, nil)
+	require.NoError(t, err)
+	rcStore, err := refcount.New(rcDB)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rcDB.Close()) })
+	mgr := volume.Global()
+	mgr.SetRefCountStore(rcStore)
+	driver := &hotplugFailDriver{}
+	mgr.Register(driver)
+	t.Cleanup(func() { mgr.SetRefCountStore(nil) })
+
+	ctx := namespaces.WithNamespace(t.Context(), "default")
+	const sandboxID = "sb-hotplug-existing"
+	require.NoError(t, localStorage.writeBackendFileInfo(ctx, sandboxID, &StorageInfo{
+		SandboxID: sandboxID,
+		Namespace: "default",
+		PluginVolumeBackendInfos: map[string]*PluginVolumeBackendInfo{
+			"vol-existing": {VolumeID: "vol-existing", Driver: "existing-driver", HostPath: "/data/cube-shared/volume/existing"},
+		},
+	}))
+
+	prepared, err := PrepareHotplugPluginVolume(ctx, sandboxID, "default", "vol-new", driver.Name(), "", "/data", false)
+	require.Error(t, err)
+	require.True(t, prepared.RolledBack)
+	require.False(t, prepared.NotStarted)
+	require.Empty(t, prepared.Events)
+
+	info, err := localStorage.readBackendFileInfoRaw(ctx, sandboxID)
+	require.NoError(t, err)
+	require.Contains(t, info.PluginVolumeBackendInfos, "vol-existing")
+	require.NotContains(t, info.PluginVolumeBackendInfos, "vol-new")
+	_, held, err := rcStore.GetRecord("default", "vol-new")
+	require.NoError(t, err)
+	require.False(t, held)
 }
 
 func TestVirtiofsConfig(t *testing.T) {

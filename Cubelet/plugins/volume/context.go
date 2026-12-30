@@ -3,6 +3,8 @@
 
 package volume
 
+import "fmt"
+
 // PluginConfig holds the per-plugin configuration loaded from the containerd
 // config TOML under the storage plugin section.
 //
@@ -99,6 +101,21 @@ type AttachNotStartedError struct {
 
 func (e *AttachNotStartedError) Error() string { return e.Cause.Error() }
 func (e *AttachNotStartedError) Unwrap() error { return e.Cause }
+
+// AttachReleaseFailedError reports that the plugin Attach failed and Cubelet
+// could not release the local holder it acquired. The persistent refcount
+// store may still reference the failed sandbox, so callers must not report
+// this attempt as cleanly unmounted/rolled back.
+type AttachReleaseFailedError struct {
+	PluginErr  error
+	ReleaseErr error
+}
+
+func (e *AttachReleaseFailedError) Error() string {
+	return fmt.Sprintf("plugin volume attach failed and holder release failed: %v (release: %v)", e.PluginErr, e.ReleaseErr)
+}
+
+func (e *AttachReleaseFailedError) Unwrap() []error { return []error{e.PluginErr, e.ReleaseErr} }
 
 // DetachRequest is the counterpart of AttachRequest.
 type DetachRequest struct {

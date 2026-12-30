@@ -159,7 +159,10 @@ func (m *Manager) Attach(ctx context.Context, req *AttachRequest) (*AttachResult
 		// so the caller must not report a 0→1 event to CubeMaster.
 		if acquired {
 			if _, rbErr := rc.Release(req.Namespace, volID, req.SandboxID); rbErr != nil {
-				return nil, fmt.Errorf("plugin_volume %q: %v (release after attach failure: %w)", volID, pluginErr, rbErr)
+				return nil, &AttachReleaseFailedError{
+					PluginErr:  fmt.Errorf("plugin_volume %q: %w", volID, pluginErr),
+					ReleaseErr: fmt.Errorf("plugin_volume %q: release after attach failure: %w", volID, rbErr),
+				}
 			}
 		}
 		return nil, pluginErr

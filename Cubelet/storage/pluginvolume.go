@@ -176,12 +176,21 @@ func (l *local) attachPluginVolume(
 	res, err := mgr.Attach(ctx, req)
 	if err != nil {
 		var notStarted *volume.AttachNotStartedError
-		if errors.As(err, &notStarted) {
+		var releaseFailed *volume.AttachReleaseFailedError
+		switch {
+		case errors.As(err, &releaseFailed):
+			// The local holder is still recorded after release failed. Keep the
+			// outcome unconfirmed so Master does not settle the create reservation.
+		case errors.As(err, &notStarted):
 			opts.PluginVolumeAttachAttempted = priorAttempt
-		} else if len(opts.PluginVolumeIDs) == 0 && len(result.PluginVolumeBackendInfos) == 0 {
+		case len(opts.PluginVolumeIDs) == 0:
 			// Every attach failure is treated as not mounted: the plugin must
 			// undo any partial host state before returning an error, so this
 			// attempt confirms no holder and lets Master settle its reservation.
+			// Hotplug passes the sandbox's persisted StorageInfo here, which may
+			// already hold other plugin volumes, so only this attempt's own
+			// attached volumes (PluginVolumeIDs) decide whether a rollback can be
+			// confirmed from this call alone.
 			opts.PluginVolumeRollback = []workflow.VolumeRefEvent{}
 		}
 		return fmt.Errorf("plugin_volume %q (driver=%s): attach: %w", volumeName, driver, err)

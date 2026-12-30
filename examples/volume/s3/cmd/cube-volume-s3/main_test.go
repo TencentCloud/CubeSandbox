@@ -184,10 +184,10 @@ func TestBinaryErrorKinds(t *testing.T) {
 		{"64 character reference reaches configuration", "create", `{"bucket":"user-bucket","cred_ref":"` + strings.Repeat("a", 64) + `"}`, "", missingConfig},
 		{"legacy configuration failure", "create", "", "", missingConfig},
 		{"destroy state failure", "destroy", `{"v":1,"bucket":"user-bucket","prefix":"workspaces/user-a/"}`, "destroy_not_started", "requires cred_ref"},
-		{"attach state failure", "attach", `{"v":1,"bucket":"user-bucket","prefix":"workspaces/user-a/"}`, "attach_rolled_back", "requires cred_ref"},
+		{"attach state failure", "attach", `{"v":1,"bucket":"user-bucket","prefix":"workspaces/user-a/"}`, "", "requires cred_ref"},
 		{"destroy invalid state reference", "destroy", `{"v":1,"bucket":"user-bucket","prefix":"workspaces/user-a/","cred_ref":"../x"}`, "destroy_not_started", "must not contain .."},
-		{"attach invalid state reference", "attach", `{"v":1,"bucket":"user-bucket","prefix":"workspaces/user-a/","cred_ref":"../x"}`, "attach_rolled_back", "must not contain .."},
-		{"attach configuration failure", "attach", "", "attach_rolled_back", missingConfig},
+		{"attach invalid state reference", "attach", `{"v":1,"bucket":"user-bucket","prefix":"workspaces/user-a/","cred_ref":"../x"}`, "", "must not contain .."},
+		{"attach configuration failure", "attach", "", "", missingConfig},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
