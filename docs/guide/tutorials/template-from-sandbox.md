@@ -49,9 +49,10 @@ cubemastercli tpl commit \
 
 Here, `--file` does **not** copy a file into the template, nor does it modify only the fields present in the JSON document. For ordinary settings, the request in the file **replaces** the source sandbox request. If the file omits the original containers, startup command, environment variables, or exposed ports, those settings are not preserved automatically and the resulting template may not start as expected.
 
-`--file` is not a safe round trip of `tpl info --include-request` or `tpl render`. Those public responses hide credentials. When `--file` is used, CubeMaster reads the source sandbox request and applies only these exceptions:
+`--file` is not a safe round trip of `tpl info --include-request` or `tpl render`. Those public responses hide credentials. When `--file` is used, the file still replaces ordinary settings, but CubeMaster reads the source sandbox request and keeps these values aligned with that sandbox:
 
 - Template-managed QoS annotations are copied from the source sandbox. If that record cannot be read, the commit fails.
+- CPU and memory hotplug ceilings are copied from the source sandbox so they still match the captured VM.
 - If a container still names the same rootfs artifact ID, the omitted download URL and token are restored from the source sandbox. If the artifact ID is present but the download URL is still missing, the commit fails.
 - If a container still names the same image and its image token is empty, the source sandbox image token is restored.
 - If any L7 inject secret is empty, the commit fails. Put the secret back in the file, or omit `--file` to keep the source sandbox request unchanged.

@@ -49,9 +49,10 @@ cubemastercli tpl commit \
 
 这里的 `--file` **不是**把某个文件复制进模板，也不是只修改 JSON 中出现的几个字段。对普通配置来说，文件中的请求会**替换**源沙箱请求。例如，文件中没有包含原请求的容器、启动命令、环境变量或暴露端口时，这些配置不会被自动保留，生成的模板可能无法按预期启动。
 
-`--file` 不能直接使用 `tpl info --include-request` 或 `tpl render` 的输出。这些公开响应会隐藏凭据。使用 `--file` 时，CubeMaster 会读取源沙箱请求，并且只做下面这些例外处理：
+`--file` 不能直接使用 `tpl info --include-request` 或 `tpl render` 的输出。这些公开响应会隐藏凭据。使用 `--file` 时，普通配置仍以文件为准，但 CubeMaster 会读取源沙箱请求，并把下面这些值与该沙箱保持一致：
 
 - 从源沙箱复制模板托管的 QoS 注解。如果该记录不可读，commit 会失败。
+- 从源沙箱复制 CPU 和内存热插拔上限，使其与已捕获的虚拟机保持一致。
 - 如果某个容器仍指向同一个 rootfs 制品 ID，就从源沙箱恢复被省略的下载 URL 和 token。如果制品 ID 还在、下载 URL 仍然缺失，commit 会失败。
 - 如果某个容器仍使用同一个镜像，且镜像 token 为空，就恢复源沙箱的镜像 token。
 - 如果任何 L7 inject secret 为空，commit 会失败。请把 secret 写回文件，或省略 `--file` 以保留源沙箱请求。

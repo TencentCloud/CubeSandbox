@@ -74,7 +74,9 @@ How to read `create_request`:
 - It is not the final request for every future sandbox creation. Later user input can still be merged on top.
 - Internal `cube.master.net` and `cube.master.blk.qos` annotations are not included. Use the template's `configuredQos` to inspect QoS.
 - Download credentials, image tokens, and L7 inject secrets are omitted or blanked. Snapshot `--include-request` uses the same redaction.
-- You can pass this public `create_request` to `tpl commit --file` after restoring every L7 inject secret. CubeMaster restores omitted download credentials and image tokens when the artifact ID or image still matches the source sandbox. A blank inject secret, or an artifact ID whose download URL cannot be restored, makes the commit fail. See [Commit a Running Sandbox as a Template](./tutorials/template-from-sandbox.md).
+- To reuse this public `create_request` with `tpl commit --file`, put every L7 inject secret back first.
+- CubeMaster then restores omitted credentials from the source sandbox when they still apply: the download URL and token if the container still names the same rootfs artifact ID, and the image token if the container still names the same image and the file leaves that token empty.
+- Commit fails if an inject secret is still blank, or if an artifact ID remains without a download URL. See [Commit a Running Sandbox as a Template](./tutorials/template-from-sandbox.md).
 
 ## Preview the Effective Sandbox Request
 

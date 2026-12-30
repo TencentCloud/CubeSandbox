@@ -74,9 +74,10 @@ func TestPreviewSandboxReturnsResolvedRequests(t *testing.T) {
 			RequestID: req.RequestID,
 			Namespace: req.Namespace,
 			Annotations: map[string]string{
-				"plugin-volume-sources":          req.Annotations["plugin-volume-sources"],
-				constants.CubeAnnotationsNetWork: req.Annotations[constants.CubeAnnotationsNetWork],
-				constants.CubeAnnotationsFSQos:   req.Annotations[constants.CubeAnnotationsFSQos],
+				"plugin-volume-sources":             req.Annotations["plugin-volume-sources"],
+				constants.CubeAnnotationsNetWork:    req.Annotations[constants.CubeAnnotationsNetWork],
+				constants.CubeAnnotationsFSQos:      req.Annotations[constants.CubeAnnotationsFSQos],
+				constants.CubeAnnotationsImageToken: "registry-secret",
 			},
 			Containers: []*cubeboxv1.ContainerConfig{
 				{
@@ -146,6 +147,7 @@ func TestPreviewSandboxReturnsResolvedRequests(t *testing.T) {
 		assert.Len(t, got.CubeletRequest.Containers, 1)
 		assert.NotContains(t, got.CubeletRequest.Annotations["plugin-volume-sources"], "private_data")
 		assert.NotContains(t, got.CubeletRequest.Annotations, constants.CubeAnnotationsNetWork)
+		assert.NotContains(t, got.CubeletRequest.Annotations, constants.CubeAnnotationsImageToken)
 		assert.Contains(t, got.CubeletRequest.Annotations, constants.CubeAnnotationsFSQos)
 		assert.Equal(t, "rfs-1", got.CubeletRequest.Containers[0].Image.Annotations[constants.CubeAnnotationRootfsArtifactID])
 		assert.NotContains(t, got.CubeletRequest.Containers[0].Image.Annotations, constants.CubeAnnotationRootfsArtifactToken)
