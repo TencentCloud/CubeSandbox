@@ -193,5 +193,5 @@ redis:
 # images:
 #   ops:
 #     repository: my-mirror.example.com/cube-sandbox/cube-ops
-#     tag: v0.9.1
+#     tag: v1.0.0-rc1
 #     pullPolicy: Always
