@@ -461,6 +461,9 @@ impl Task for TaskService {
             errf!(self.log, "sandbox not in normal state");
             return Err(Others(format!("sandbox not in normal state")));
         }
+        if !req.exec_id().is_empty() && sb.snapshot_is_frozen().await {
+            return Err(Others("sandbox is frozen for snapshot".to_string()));
+        }
         if req.exec_id().is_empty() {
             let trace = telemetry::Trace::extract(&ctx.metadata, self.id.as_str());
             sb.start_container(&req.id, &trace).await.map_err(|e| {
@@ -565,6 +568,12 @@ impl Task for TaskService {
             let sb = self.sandbox.lock().await;
             sb.clone()
         };
+        if sb.paused().await || sb.vm_is_frozen_paused().await {
+            return Err(Error::FailedPreconditionError(
+                "sandbox is paused or frozen for snapshot".to_string(),
+            )
+            .into());
+        }
         let guest_stats = sb.stats_container(&req.id).await.map_err(|e| {
             errf!(self.log, "StatsContainer failed for {}: {}", req.id, e);
             e
@@ -621,6 +630,36 @@ impl Task for TaskService {
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 infof!(log, "pause-to-snapshot delete: signaling shim exit");
+                exit.signal();
+            });
+            stat.set_ok();
+            return Ok(api::DeleteResponse {
+                pid,
+                exit_status: 0,
+                exited_at: Some(exit_tm).into(),
+                ..Default::default()
+            });
+        }
+        // If Cubelet reaps a sandbox whose VM is still frozen-paused (e.g. after an
+        // unrecoverable SnapshotResume failure), guest-agent RPCs would hang until
+        // timeout. Tear down the frozen VM directly and exit the shim.
+        if req.exec_id.is_empty() && sb.vm_is_frozen_paused().await {
+            warnf!(
+                self.log,
+                "delete while VM is frozen-paused; tearing down VM directly and exiting shim"
+            );
+            let pid = sb.pid();
+            sb.teardown_frozen_vm_for_delete().await;
+            let exit_tm = protobuf::well_known_types::timestamp::Timestamp {
+                seconds: chrono::Utc::now().timestamp(),
+                ..Default::default()
+            };
+            drop(sb);
+            let exit = self.exit.clone();
+            let log = self.log.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                infof!(log, "frozen-paused delete: signaling shim exit");
                 exit.signal();
             });
             stat.set_ok();
@@ -706,6 +745,9 @@ impl Task for TaskService {
             errf!(self.log, "sandbox not in normal state");
             return Err(Others(format!("sandbox not in normal state")));
         }
+        if sb.vm_is_frozen_paused().await {
+            return Err(Others("sandbox is frozen for snapshot".to_string()));
+        }
         sb.kill_container(&req.id, &exec_id, req.signal())
             .await
             .map_err(|e| {
@@ -737,7 +779,10 @@ impl Task for TaskService {
                     .get("cube.shimapi.update.action")
                     .map(String::as_str);
                 if req.resources.is_some()
-                    || !matches!(action, Some("SnapshotCapture" | "SnapshotResume"))
+                    || !matches!(
+                        action,
+                        Some("SnapshotCapture" | "SnapshotResume" | "PauseCapture" | "PauseCommit")
+                    )
                 {
                     return Err(Others("sandbox is frozen for snapshot".to_string()));
                 }
@@ -896,6 +941,9 @@ impl Task for TaskService {
         if sb.paused().await {
             errf!(self.log, "sandbox not in normal state");
             return Err(Others(format!("sandbox not in normal state")));
+        }
+        if sb.snapshot_is_frozen().await {
+            return Err(Others("sandbox is frozen for snapshot".to_string()));
         }
         let proc = match req.spec.as_ref() {
             Some(v) => Utils::get_oci_proc(v.value.as_slice()).map_err(|e| {

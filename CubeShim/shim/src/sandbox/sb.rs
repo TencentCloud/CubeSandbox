@@ -2403,6 +2403,25 @@ impl SandBox {
         )
     }
 
+    /// True when the MicroVM vCPUs are currently paused for a full/pause snapshot
+    /// capture (as opposed to a filesystem-only freeze where vCPUs keep running).
+    pub async fn vm_is_frozen_paused(&self) -> bool {
+        matches!(
+            &*self.snapshot_frozen.lock().await,
+            SnapshotFreezeState::Frozen {
+                hold: SnapshotHold::VmPaused,
+                ..
+            }
+        )
+    }
+
+    /// Disarms any active snapshot freeze and tears down the MicroVM immediately
+    /// without attempting guest-agent RPCs (which would time out while vCPUs are paused).
+    pub async fn teardown_frozen_vm_for_delete(&mut self) {
+        *self.snapshot_frozen.lock().await = SnapshotFreezeState::Idle;
+        self.teardown_vm_and_mark_exited(EXIT_CODE_255).await;
+    }
+
     pub async fn paused(&self) -> bool {
         let state = self.state.lock().await;
         *state == SandBoxState::Paused
@@ -2515,6 +2534,165 @@ impl SandBox {
         // matches the restored agent process table.
         self.store_pause_snapshot_metadata(spec_dir).await?;
 
+        Ok(())
+    }
+
+    /// Phase 1 of two-phase pause: check that no exec sessions forbid pause,
+    /// prepare a clean destination directory, then pause the VM and capture
+    /// memory/state/metadata while keeping the MicroVM alive and paused so
+    /// Cubelet can roll back cleanly via `resume_snapshot_frozen` if rootfs
+    /// commit or catalog persistence fails.
+    pub async fn capture_pause_frozen(
+        &mut self,
+        snapshot_id: &str,
+        destination_path: &str,
+        memory_vol_url: Option<String>,
+        snapshot_type: SnapshotType,
+    ) -> CResult<()> {
+        if snapshot_id.is_empty() {
+            return Err("snapshot id is required".into());
+        }
+        let spec_dir = destination_path
+            .strip_prefix("file://")
+            .unwrap_or(destination_path)
+            .trim();
+        if spec_dir.is_empty() || !std::path::Path::new(spec_dir).is_absolute() {
+            return Err("absolute destination path is required".into());
+        }
+        {
+            let state = self.state.lock().await;
+            if *state != SandBoxState::Normal {
+                return Err("sandbox not running".into());
+            }
+            if self.pause_vm_forbidding().await {
+                return Err(capabilities::coded_pause_busy().into());
+            }
+        }
+        if matches!(
+            &*self.snapshot_frozen.lock().await,
+            SnapshotFreezeState::Frozen { .. }
+        ) {
+            return Err("sandbox is not available for snapshot capture".into());
+        }
+        recreate_dir(spec_dir, "mkdir pause snapshot spec dir failed")?;
+        self.capture_snapshot_frozen(
+            snapshot_id,
+            spec_dir,
+            memory_vol_url,
+            snapshot_type,
+            SnapshotMode::Full,
+            None,
+        )
+        .await
+    }
+
+    /// Phase 2 of two-phase pause: Cubelet has committed rootfs, sandbox spec,
+    /// and catalog. Disarm the freeze recovery lease, tear down the paused VM,
+    /// and transition sandbox state to `Paused` so Cubelet's `Delete` reaps the
+    /// shim cleanly.
+    ///
+    /// If the freeze lease already expired (or does not match `snapshot_id`),
+    /// returns an error without destroying the VM.
+    pub async fn commit_pause_frozen(&mut self, snapshot_id: &str) -> CResult<()> {
+        if snapshot_id.is_empty() {
+            return Err("snapshot id is required".into());
+        }
+        // Check deterministic non-frozen / expired states first before requiring a
+        // hypervisor handle (keeps unit tests without a live VMM fast and exact).
+        {
+            let frozen = self.snapshot_frozen.lock().await;
+            match &*frozen {
+                SnapshotFreezeState::Frozen {
+                    id,
+                    deadline,
+                    hold: SnapshotHold::VmPaused,
+                } if id == snapshot_id => {
+                    if Instant::now() >= *deadline {
+                        drop(frozen);
+                        *self.snapshot_frozen.lock().await = SnapshotFreezeState::Expired {
+                            id: snapshot_id.to_string(),
+                        };
+                        return Err(format!(
+                            "pause freeze lease expired for snapshot {snapshot_id}"
+                        )
+                        .into());
+                    }
+                }
+                SnapshotFreezeState::Expired { id } if id == snapshot_id => {
+                    return Err(
+                        format!("pause freeze lease expired for snapshot {snapshot_id}").into(),
+                    );
+                }
+                _ => {
+                    return Err(
+                        format!("pause snapshot {snapshot_id} is not currently frozen").into(),
+                    );
+                }
+            }
+        }
+
+        // Hold the hypervisor lock across the final lease verification and `delete_vm`
+        // so the background `arm_snapshot_recovery` task (which uses `ch.try_lock()`)
+        // cannot race `resume_vm()` against `delete_vm()` at the deadline boundary.
+        let ch = self.ch.as_ref().ok_or("hypervisor is unavailable")?.clone();
+        let ch_guard = ch.lock().await;
+        {
+            let mut frozen = self.snapshot_frozen.lock().await;
+            match &*frozen {
+                SnapshotFreezeState::Frozen {
+                    id,
+                    deadline,
+                    hold: SnapshotHold::VmPaused,
+                } if id == snapshot_id => {
+                    if Instant::now() >= *deadline {
+                        *frozen = SnapshotFreezeState::Expired {
+                            id: snapshot_id.to_string(),
+                        };
+                        drop(frozen);
+                        let _ = ch_guard.resume_vm().await;
+                        return Err(format!(
+                            "pause freeze lease expired for snapshot {snapshot_id}"
+                        )
+                        .into());
+                    }
+                    *frozen = SnapshotFreezeState::Idle;
+                }
+                SnapshotFreezeState::Expired { id } if id == snapshot_id => {
+                    return Err(
+                        format!("pause freeze lease expired for snapshot {snapshot_id}").into(),
+                    );
+                }
+                _ => {
+                    return Err(
+                        format!("pause snapshot {snapshot_id} is not currently frozen").into(),
+                    );
+                }
+            }
+        }
+        {
+            let mut state = self.state.lock().await;
+            if *state != SandBoxState::Normal {
+                return Err("sandbox not running".into());
+            }
+            *state = SandBoxState::Paused;
+        }
+
+        self.quiesce_agent_for_pause().await;
+        let delete_res = ch_guard.delete_vm().await;
+        drop(ch_guard);
+        if let Err(e) = delete_res {
+            self.teardown_vm_and_mark_exited(EXIT_CODE_255).await;
+            return Err(e);
+        }
+
+        self.stop_log_forward_detached().await;
+        self.client = None;
+        self.conn = None;
+        self.monitor_conn = None;
+        let mut containers = self.containers.lock().await;
+        for (_, c) in containers.iter_mut() {
+            c.clear_client();
+        }
         Ok(())
     }
 
@@ -3046,6 +3224,63 @@ mod tests {
         sb.client = Some(Arc::new(Mutex::new(agent_ttrpc::AgentServiceClient::new(
             client,
         ))));
+    }
+
+    #[tokio::test]
+    async fn commit_pause_frozen_rejects_unfrozen_and_expired_leases() {
+        let mut sb = new_ut_sandbox();
+        // Idle state must be rejected without changing sandbox state.
+        let err = sb.commit_pause_frozen("snap-1").await.unwrap_err();
+        assert!(err.to_string().contains("not currently frozen"));
+        assert!(sb.normal().await);
+
+        // Expired lease must be rejected without tearing down the sandbox.
+        *sb.snapshot_frozen.lock().await = SnapshotFreezeState::Expired {
+            id: "snap-1".to_string(),
+        };
+        let err = sb.commit_pause_frozen("snap-1").await.unwrap_err();
+        assert!(err.to_string().contains("freeze lease expired"));
+        assert!(sb.normal().await);
+
+        // Frozen state whose deadline has already passed (before background recovery
+        // flips it to Expired) must also be rejected atomically as expired.
+        *sb.snapshot_frozen.lock().await = SnapshotFreezeState::Frozen {
+            id: "snap-1".to_string(),
+            deadline: std::time::Instant::now() - std::time::Duration::from_secs(1),
+            hold: SnapshotHold::VmPaused,
+        };
+        let err = sb.commit_pause_frozen("snap-1").await.unwrap_err();
+        assert!(err.to_string().contains("freeze lease expired"));
+        assert!(!sb.snapshot_is_frozen().await);
+        assert!(sb.normal().await);
+
+        // Mismatched snapshot ID must also be rejected while keeping freeze intact.
+        *sb.snapshot_frozen.lock().await = SnapshotFreezeState::Frozen {
+            id: "snap-other".to_string(),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+            hold: SnapshotHold::VmPaused,
+        };
+        let err = sb.commit_pause_frozen("snap-1").await.unwrap_err();
+        assert!(err.to_string().contains("not currently frozen"));
+        assert!(sb.snapshot_is_frozen().await);
+        assert!(sb.normal().await);
+    }
+
+    #[tokio::test]
+    async fn capture_pause_frozen_rejects_not_running_and_relative_dest() {
+        let mut sb = new_ut_sandbox();
+        let err = sb
+            .capture_pause_frozen("snap-1", "relative/path", None, SnapshotType::Full)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("absolute destination path"));
+
+        *sb.state.lock().await = SandBoxState::Paused;
+        let err = sb
+            .capture_pause_frozen("snap-1", "/tmp/spec", None, SnapshotType::Full)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("sandbox not running"));
     }
 
     #[tokio::test]

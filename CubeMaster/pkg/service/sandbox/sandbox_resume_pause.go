@@ -165,7 +165,7 @@ func pauseSandbox(ctx context.Context, req *types.UpdateRequest, hostID, hostIP 
 	volrefcount.ApplyFromExtInfo(ctx, cubeRsp.GetExtInfo())
 	if rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
 		released := volrefcount.ReleasedVolumeIDs(cubeRsp.GetExtInfo())
-		finalizePauseCubeletFailure(ctx, req.SandboxID, snapID, rsp.Ret.RetMsg, released)
+		finalizePauseCubeletFailure(ctx, req.SandboxID, snapID, rsp.Ret.RetMsg, isPauseRolledBack(cubeRsp.GetExtInfo()), released)
 		return rsp
 	}
 
@@ -209,13 +209,21 @@ func isPauseBusyReject(msg string) bool {
 		strings.Contains(lower, "is not running")
 }
 
+func isPauseRolledBack(extInfo map[string][]byte) bool {
+	if len(extInfo) == 0 {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(string(extInfo[cubebox.ExtPauseRolledBack])), "true")
+}
+
 // finalizePauseCubeletFailure records a definitive Cubelet Pause failure.
-// Busy rejects are retryable (VM still running): drop the CREATING binding so
-// another pause can try again. Any other failure stays terminal FAILED.
-func finalizePauseCubeletFailure(ctx context.Context, sandboxID, snapID, msg string, released ...[]string) {
-	if isPauseBusyReject(msg) {
-		log.G(ctx).Infof("pause busy reject; aborting binding sandbox=%s snap=%s: %s",
-			sandboxID, snapID, strings.TrimSpace(msg))
+// Busy rejects and clean two-phase rollbacks are retryable (VM still running):
+// drop the CREATING binding so another pause can try again. Any other failure
+// stays terminal FAILED.
+func finalizePauseCubeletFailure(ctx context.Context, sandboxID, snapID, msg string, rolledBack bool, released ...[]string) {
+	if isPauseBusyReject(msg) || rolledBack {
+		log.G(ctx).Infof("pause retryable failure (rolled_back=%v); aborting binding sandbox=%s snap=%s: %s",
+			rolledBack, sandboxID, snapID, strings.TrimSpace(msg))
 		pausesnap.Abort(ctx, sandboxID, snapID)
 		return
 	}
