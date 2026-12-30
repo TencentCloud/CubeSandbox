@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -201,5 +202,59 @@ func TestDestroyCommandPartialFailureReturnsError(t *testing.T) {
 	}
 	if !strings.Contains(errText, "mock destroy failed") {
 		t.Fatalf("error=%q, missing backend error message", errText)
+	}
+}
+
+func TestDestroyCommandHTTPFailureReturnsError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	host, port := splitHostPort(t, server.URL)
+	var output bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&output)
+
+	err := newDestroyApp().Run([]string{"cubemastercli", "--address", host, "--port", port, "destroy", "sb-fail"})
+	if err == nil || !strings.Contains(err.Error(), "sb-fail") || !strings.Contains(err.Error(), "503") {
+		t.Fatalf("error=%v, want sandbox id and HTTP status 503", err)
+	}
+	if strings.Contains(output.String(), "destroyed: sb-fail") {
+		t.Fatalf("reported success on HTTP failure: %s", output.String())
+	}
+}
+
+func TestListDeleteContinuesAfterFailure(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /cube/sandbox/list", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"ret":{"ret_code":200},"data":[{"sandbox_id":"sb-fail"},{"sandbox_id":"sb-ok"}]}`)
+	})
+	mux.HandleFunc("DELETE /cube/sandbox", func(w http.ResponseWriter, r *http.Request) {
+		var req types.DeleteCubeSandboxReq
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode delete request: %v", err)
+			return
+		}
+		if req.SandboxID == "sb-fail" {
+			_, _ = io.WriteString(w, `{"ret":{"ret_code":130409,"ret_msg":"busy"}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"ret":{"ret_code":200}}`)
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	host, port := splitHostPort(t, server.URL)
+	app := newDestroyApp()
+	app.Commands = []cli.Command{ListCommand}
+	var output bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&output)
+
+	err := app.Run([]string{"cubemastercli", "--address", host, "--port", port, "list", "--hostid", "node2", "-q", "--delete"})
+	if err == nil || !strings.Contains(err.Error(), "sb-fail") || !strings.Contains(err.Error(), "busy") {
+		t.Fatalf("error=%v, want failed sandbox id and backend error", err)
+	}
+	if strings.Contains(output.String(), "success: sb-fail") || !strings.Contains(output.String(), "success: sb-ok") {
+		t.Fatalf("expected success only for sb-ok: %s", output.String())
 	}
 }

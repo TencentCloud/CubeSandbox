@@ -539,8 +539,7 @@ func doInnerDestroySandbox(clictx *cli.Context, sandboxID string, filter map[str
 	}
 	defer resp.Body.Close()
 	if http.StatusOK != resp.StatusCode {
-		log.Printf("doDestroySandbox failure:%v\n", resp.Status)
-		return err
+		return fmt.Errorf("destroy sandbox: HTTP %s", resp.Status)
 	}
 	rsp := &types.DeleteCubeSandboxRes{}
 	err = getBodyData(resp, rsp)

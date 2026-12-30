@@ -159,21 +159,23 @@ var ListCommand = cli.Command{
 					return err
 				}
 			}
+			var deleteErr error
 			for _, sandbox := range rsp.Data {
 				if delete {
 					if resolvedSandboxID != "" && sandbox.SandboxID != resolvedSandboxID {
 						continue
 					}
-					err = doInnerDestroySandbox(c, sandbox.SandboxID, sandbox.Labels, c.String("type"))
+					err := doInnerDestroySandbox(c, sandbox.SandboxID, sandbox.Labels, c.String("type"))
 					if err != nil {
-						log.Printf("doDestroySandbox err. %s. RequestId: %s\n", err.Error(), requestID)
+						deleteErr = errors.Join(deleteErr, fmt.Errorf("%s: %w", sandbox.SandboxID, err))
+						continue
 					}
 					log.Printf("doDestroySandbox success: %s\n", sandbox.SandboxID)
 				} else {
 					fmt.Println(sandbox.SandboxID)
 				}
 			}
-			return nil
+			return deleteErr
 		}
 
 		w := tabwriter.NewWriter(os.Stdout, 4, 8, 4, ' ', 0)
