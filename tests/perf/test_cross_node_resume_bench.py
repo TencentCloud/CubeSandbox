@@ -9,11 +9,13 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import types
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
@@ -216,6 +218,7 @@ cubestor_backend_read_bytes_total_extra 9999
         self.assertEqual(result["executed_via"], "ssh")
         self.assertEqual(seen["argv"][-2:], ["python3", "-"])
         self.assertIn("json.loads(", seen["input"])
+        self.assertIn('got!=cfg["limit"]', seen["input"])
 
         fail_proc = types.SimpleNamespace(
             returncode=255,
@@ -234,6 +237,46 @@ cubestor_backend_read_bytes_total_extra 9999
             )
         self.assertNotIn("LEAKME", str(ctx.exception))
         self.assertIn("exit 255", str(ctx.exception))
+
+    def test_target_probes_rejects_short_storage_read(self):
+        payload = b"x" * 16
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format, *args):
+                return
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{port}/obj"
+            local_exec = [sys.executable, "-c", "import sys; exec(sys.stdin.read())"]
+            # Execute the generated probe locally by stubbing ssh_argv with python3 -c exec.
+            # target_probes appends ["python3", "-"], so intercept subprocess.run to run python3 - locally.
+            real_run = subprocess.run
+
+            def run_locally(_argv, **kwargs):
+                return real_run([sys.executable, "-"], **kwargs)
+
+            with (
+                patch.object(bench.subprocess, "run", side_effect=run_locally),
+                self.assertRaisesRegex(RuntimeError, "exit 1"),
+            ):
+                bench.target_probes(local_exec, url, len(payload) + 1, 1)
+
+            with patch.object(bench.subprocess, "run", side_effect=run_locally):
+                ok = bench.target_probes(local_exec, url, len(payload), 1)
+            self.assertEqual(ok["storage"]["bytes"], len(payload))
+        finally:
+            server.shutdown()
+            server.server_close()
 
     def test_validate_args_exact_block_alignment_and_rejects_invalid_inputs(self):
         base = [
@@ -499,6 +542,71 @@ cubestor_backend_read_bytes_total_extra 9999
         self.assertIn("decreased", str(ctx.exception))
         self.assertTrue(created[0].killed)
 
+    def test_run_cleanup_failure_invalidates_tier(self):
+        events = []
+        created = []
+
+        def cmd_handler(cmd: str, timeout):
+            if " client " in cmd:
+                return types.SimpleNamespace(exit_code=0, stdout="OK 42\n", stderr="")
+            return types.SimpleNamespace(exit_code=0, stdout="", stderr="")
+
+        def fake_create(template, **kwargs):
+            sb = FakeSandbox(
+                "sb-0", events, commands=FakeCommands(cmd_handler),
+                kill_exc=RuntimeError("kill failed"),
+            )
+            created.append(sb)
+            return sb
+
+        node_table = (
+            "NODE_ID NODE_IP TYPE MT ZONE CPU HEALTHY SCHEDULING_DISABLED STATUS\n"
+            "c1-id 10.0.0.1 cubebox - z x86 true false online\n"
+            "c2-id 10.0.0.2 cubebox - z x86 true false online\n"
+        )
+        probe_result = {
+            "storage": {"url": "https://s/o", "bytes": 1024, "seconds": 0.1, "mib_s": 1.0},
+            "rtt": {"host": "s", "port": 443, "samples_ms": [1.0], "median_ms": 1.0},
+            "executed_via": "ssh",
+        }
+        p = bench.parser()
+        a = p.parse_args([
+            "--mode", "multi", "--resource", "disk", "--concurrency", "1",
+            "--template", "tpl-1", "--source", "c1", "--target", "c2",
+            "--details", "/tmp/unused.json", "--metrics-url", "http://10.0.0.2:19092/metrics",
+            "--storage-url", "https://s/o", "--target-ssh", "root@10.0.0.2",
+            "--allow-node-isolation",
+        ])
+        values = bench.validate_args(p, a)
+        with (
+            patch.dict(os.environ, {"CUBE_NODES": "c1=10.0.0.1,c2=10.0.0.2", "CUBE_API_URL": "http://127.0.0.1:3000"}),
+            patch.object(bench.Sandbox, "create", side_effect=fake_create, create=True),
+            patch.object(bench.Sandbox, "connect", side_effect=lambda sandbox_id, **kwargs: created[0], create=True),
+            patch.object(bench, "control", side_effect=lambda argv: node_table if argv[-2:] == ["node", "list"] else "ok"),
+            patch.object(bench, "metric_value", side_effect=[(10, 1, 2), (20, 3, 4)]),
+            patch.object(bench, "target_probes", return_value=probe_result),
+            patch.object(bench.time, "sleep", return_value=None),
+            patch("sys.stderr", io.StringIO()),
+            self.assertRaisesRegex(RuntimeError, "cleanup failed"),
+        ):
+            bench.run(a, *values)
+
+        # Primary failures must not be masked if cleanup also fails.
+        stderr = io.StringIO()
+        with (
+            patch.dict(os.environ, {"CUBE_NODES": "c1=10.0.0.1,c2=10.0.0.2", "CUBE_API_URL": "http://127.0.0.1:3000"}),
+            patch.object(bench.Sandbox, "create", side_effect=fake_create, create=True),
+            patch.object(bench.Sandbox, "connect", side_effect=lambda sandbox_id, **kwargs: created[-1], create=True),
+            patch.object(bench, "control", side_effect=lambda argv: node_table if argv[-2:] == ["node", "list"] else "ok"),
+            patch.object(bench, "metric_value", side_effect=[(20, 1, 2), (10, 3, 4)]),
+            patch.object(bench, "target_probes", return_value=probe_result),
+            patch.object(bench.time, "sleep", return_value=None),
+            patch("sys.stderr", stderr),
+            self.assertRaisesRegex(RuntimeError, "decreased"),
+        ):
+            bench.run(a, *values)
+        self.assertIn("WARN: cleanup failed: sb-0: kill failed", stderr.getvalue())
+
     def test_main_saves_details_atomically_and_prints_row(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             out_path = Path(tmpdir) / "nested" / "tier.json"
@@ -623,6 +731,15 @@ cubestor_backend_read_bytes_total_extra 9999
                         check=False,
                     )
                     self.assertEqual(zero_req.returncode, 1)
+
+                    bad_seed = subprocess.run(
+                        [str(binary), "client", str(sock), "memory", "random", str(4096), str(256 * 1024), "9999"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(bad_seed.returncode, 1)
+                    self.assertIn("ERROR", bad_seed.stdout)
                 finally:
                     server.terminate()
                     server.wait(timeout=5)

@@ -533,7 +533,7 @@ printf 'PASS: sections 4.8 and 4.9 same-node precondition handling\n'
 	fi
 	assert_report_line '| 1 | multi | disk | 25 | 512 | 128 | 100.000 | 10.000 | 20.000 | 100.000 | 134217728 | 200.000 | 1.500 |' "$OUTPUT_MD" || exit 1
 	assert_report_line '> Partial: 1 of 10 tier(s) failed; the rows above are incomplete, see the terminal output.' "$OUTPUT_MD" || exit 1
-	assert_report_line "> Per-tier monotonic timestamps, scrape overheads, storage/RTT probes, and checksums are stored in \`${s48_dir}/report-cross-resume-multi-*.json\`." "$OUTPUT_MD" || exit 1
+	assert_report_line "> Per-tier monotonic timestamps, scrape overheads, storage/TCP-connect probes, and checksums are stored in \`${s48_dir}/report-cross-resume-multi-*.json\`. The backend-byte value is a target-node-wide Cubestor counter delta and requires an otherwise idle target node." "$OUTPUT_MD" || exit 1
 )
 printf 'PASS: section 4.8 cross-node partial report and persistent JSON path\n'
 
@@ -587,7 +587,7 @@ printf 'PASS: section 4.8 cross-node partial report and persistent JSON path\n'
 	assert_report_line "${s48_same_dir}/report-same-resume-multi-disk-c1.json" "$args_log" || exit 1
 	assert_report_line '--allow-same-node' "$args_log" || exit 1
 	assert_report_line '> Placement: same-node baseline. The preparation, pause, remote-ready wait, target-only scheduling, resume, and verified first-read workflow is identical to cross-node mode, but these results do not measure migration between hosts and may benefit from node-local caches.' "$OUTPUT_MD" || exit 1
-	assert_report_line "> Per-tier monotonic timestamps, scrape overheads, storage/RTT probes, and checksums are stored in \`${s48_same_dir}/report-same-resume-multi-*.json\`." "$OUTPUT_MD" || exit 1
+	assert_report_line "> Per-tier monotonic timestamps, scrape overheads, storage/TCP-connect probes, and checksums are stored in \`${s48_same_dir}/report-same-resume-multi-*.json\`. The backend-byte value is a target-node-wide Cubestor counter delta and requires an otherwise idle target node." "$OUTPUT_MD" || exit 1
 )
 printf 'PASS: section 4.8 same-node baseline report and JSON path\n'
 
@@ -633,7 +633,119 @@ printf 'PASS: section 4.8 same-node baseline report and JSON path\n'
 )
 printf 'PASS: section 4.9 all-tier failure handling\n'
 
+# The density hard cap must constrain the final request batch before launch.
+# shellcheck disable=SC2030,SC2031,SC2034,SC2317 # Subshell stubs sourced globals/helpers.
+(
+	set +e +u +o pipefail
+	OUTPUT_MD="${tmp_root}/density-cap.md"
+	: >"$OUTPUT_MD"
+	CUBE_BENCH_MVM_MAX=150
+	CUBE_BENCH_LOG="${tmp_root}/density-cap.log"
+	requests=()
+	count_file="${tmp_root}/density-count-index"
+	printf '0\n' >"$count_file"
+	get_used_mem() { printf '1100\n'; }
+	get_sandbox_count() {
+		local index
+		index="$(<"$count_file")"
+		case "$index" in
+		0) printf '100\n' ;;
+		*) printf '150\n' ;;
+		esac
+		printf '%s\n' "$((index + 1))" >"$count_file"
+	}
+	run_cube_bench() {
+		while [ $# -gt 0 ]; do
+			if [ "$1" = "-n" ]; then requests+=("$2"); return 0; fi
+			shift
+		done
+		return 1
+	}
+	sleep() { :; }
+	if ! run_mvm_bench >/dev/null 2>&1; then
+		printf 'FAIL: density cap benchmark returned non-zero\n' >&2
+		exit 1
+	fi
+	if [ "${requests[*]}" != "100 50" ]; then
+		printf 'FAIL: density cap requests=%q, want 100 50\n' "${requests[*]}" >&2
+		exit 1
+	fi
+	assert_report_line '> stopped early: hit the 150-sandbox cap (CUBE_BENCH_MVM_MAX) before growth stalled, so the last row is a floor, not the true density limit.' "$OUTPUT_MD" || exit 1
+)
+printf 'PASS: density hard cap constrains final batch\n'
+
+# Invalid CUBE_BENCH_MVM_MAX values must fail fast before launching any batch.
+# shellcheck disable=SC2030,SC2031,SC2034,SC2317 # Subshell stubs sourced globals/helpers.
+(
+	set +e +u +o pipefail
+	for bad_max in 0 -5 abc; do
+		OUTPUT_MD="${tmp_root}/density-bad-${bad_max}.md"
+		: >"$OUTPUT_MD"
+		CUBE_BENCH_MVM_MAX="$bad_max"
+		SECTION_FAIL_REASON=""
+		called=0
+		run_cube_bench() { called=1; return 0; }
+		if run_mvm_bench >/dev/null 2>&1; then
+			printf 'FAIL: invalid CUBE_BENCH_MVM_MAX=%s should fail\n' "$bad_max" >&2
+			exit 1
+		fi
+		if [ "$called" -ne 0 ] || [ -z "$SECTION_FAIL_REASON" ]; then
+			printf 'FAIL: invalid CUBE_BENCH_MVM_MAX=%s did not fail fast\n' "$bad_max" >&2
+			exit 1
+		fi
+	done
+)
+printf 'PASS: invalid CUBE_BENCH_MVM_MAX rejected\n'
+
+# Density stall classification: two zero-growth batches confirm a limit; low-growth,
+# mixed low+zero growth, shrinking counts, and small remainder caps are labeled accurately.
+# shellcheck disable=SC2030,SC2031,SC2034,SC2317 # Subshell stubs sourced globals/helpers.
+(
+	set +e +u +o pipefail
+	run_density_case() {
+		local name="$1" max_val="$2"
+		shift 2
+		local -a counts=("$@")
+		OUTPUT_MD="${tmp_root}/density-${name}.md"
+		: >"$OUTPUT_MD"
+		CUBE_BENCH_MVM_MAX="$max_val"
+		CUBE_BENCH_LOG="${tmp_root}/density-${name}.log"
+		local count_file="${tmp_root}/density-${name}-idx"
+		printf '0\n' >"$count_file"
+		get_used_mem() { printf '1100\n'; }
+		get_sandbox_count() {
+			local idx
+			idx="$(<"$count_file")"
+			printf '%s\n' "${counts[$idx]}"
+			printf '%s\n' "$((idx + 1))" >"$count_file"
+		}
+		run_cube_bench() { return 0; }
+		sleep() { :; }
+		run_mvm_bench >/dev/null 2>&1
+	}
+
+	run_density_case zero 2000 100 100 100 || exit 1
+	if grep -Fq '> stopped early' "${tmp_root}/density-zero.md"; then
+		printf 'FAIL: confirmed zero-growth limit should not emit stopped early note\n' >&2
+		exit 1
+	fi
+
+	run_density_case trickle 2000 100 102 103 || exit 1
+	assert_report_line '> stopped early after 2 low-growth batches; the final batch still added 1 sandbox(es), so the last row is a floor, not a confirmed density limit.' "${tmp_root}/density-trickle.md" || exit 1
+
+	run_density_case mixed 2000 100 103 103 || exit 1
+	assert_report_line '> stopped early after 2 low-growth batches without 2 consecutive zero-growth batches, so the last row is a floor, not a confirmed density limit.' "${tmp_root}/density-mixed.md" || exit 1
+
+	run_density_case shrink 2000 100 100 98 || exit 1
+	assert_report_line '> stopped early after 2 stalled batches because live sandbox count shrank (-2), so the last row is not a confirmed density limit.' "${tmp_root}/density-shrink.md" || exit 1
+
+	run_density_case smallcap 105 100 105 || exit 1
+	assert_report_line '> stopped early: hit the 105-sandbox cap (CUBE_BENCH_MVM_MAX) before growth stalled, so the last row is a floor, not the true density limit.' "${tmp_root}/density-smallcap.md" || exit 1
+)
+printf 'PASS: density stall classification and small cap handling\n'
+
 # shellcheck disable=SC2031 # PYTHON_BIN was only overridden inside a test subshell.
 "${PYTHON_BIN:-python3}" -m unittest \
 	"${SCRIPT_DIR}/test_stateful_save_bench.py" \
-	"${SCRIPT_DIR}/test_cross_node_resume_bench.py"
+	"${SCRIPT_DIR}/test_cross_node_resume_bench.py" \
+	"${SCRIPT_DIR}/../../examples/snapshot-rollback-clone/test_bench_concurrency.py"

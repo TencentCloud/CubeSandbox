@@ -88,6 +88,8 @@ static uint8_t *mem_area;
 static uint64_t mem_size;
 static uint64_t prepared_total;
 static uint64_t data_seed;
+static uint32_t *random_order;
+static uint64_t random_order_blocks;
 static const char *disk_path;
 
 static uint64_t pattern64(uint64_t word_idx) {
@@ -218,7 +220,6 @@ static int read_work(const char *kind, const char *style, uint64_t bytes,
     if (!random_mode && !seq_mode) return -1;
     int fd = -1;
     void *block = NULL;
-    uint32_t *order = NULL;
     uint64_t unit = disk ? DISK_IO_SIZE : PAGE_SIZE;
     if (bytes == 0 || total == 0 || total != prepared_total ||
         bytes > total || bytes % unit || total % unit) return -1;
@@ -230,18 +231,11 @@ static int read_work(const char *kind, const char *style, uint64_t bytes,
     } else if (!mem_area || total > mem_size) {
         return -1;
     }
-    if (random_mode) {
-        order = malloc(blocks * sizeof(*order));
-        if (!order) goto fail;
-        for (uint64_t i = 0; i < blocks; i++) order[i] = (uint32_t)i;
-        uint64_t state = seed ? seed : 1;
-        for (uint64_t i = blocks - 1; i > 0; i--) {
-            uint64_t j = rng(&state) % (i + 1);
-            uint32_t t = order[i]; order[i] = order[j]; order[j] = t;
-        }
+    if (random_mode && (!random_order || random_order_blocks != blocks || seed != data_seed)) {
+        goto fail;
     }
     for (uint64_t i = 0; i < count; i++) {
-        uint64_t off = (uint64_t)(order ? order[i] : i) * unit;
+        uint64_t off = (uint64_t)(random_mode ? random_order[i] : i) * unit;
         if (disk) {
             if (pread_all(fd, block, (size_t)unit, off) != 0 ||
                 verify(block, unit, off, sum) != 0) goto fail;
@@ -249,9 +243,9 @@ static int read_work(const char *kind, const char *style, uint64_t bytes,
             goto fail;
         }
     }
-    free(order); free(block); if (fd >= 0) close(fd); return 0;
+    free(block); if (fd >= 0) close(fd); return 0;
 fail:
-    free(order); free(block); if (fd >= 0) close(fd); return -1;
+    free(block); if (fd >= 0) close(fd); return -1;
 }
 
 static int client(const char *sock, char **argv) {
@@ -318,6 +312,21 @@ int main(int argc, char **argv) {
         return 2;
     }
     prepared_total = total;
+    uint64_t unit = !strcmp(kind, "disk") ? DISK_IO_SIZE : PAGE_SIZE;
+    random_order_blocks = total / unit;
+    if (random_order_blocks == 0 || random_order_blocks > UINT32_MAX ||
+        random_order_blocks > SIZE_MAX / sizeof(*random_order)) {
+        fprintf(stderr, "invalid dataset block count\n");
+        return 2;
+    }
+    random_order = malloc((size_t)random_order_blocks * sizeof(*random_order));
+    if (!random_order) { perror("random order allocation"); return 1; }
+    for (uint64_t i = 0; i < random_order_blocks; i++) random_order[i] = (uint32_t)i;
+    uint64_t random_state = data_seed ? data_seed : 1;
+    for (uint64_t i = random_order_blocks - 1; i > 0; i--) {
+        uint64_t j = rng(&random_state) % (i + 1);
+        uint32_t t = random_order[i]; random_order[i] = random_order[j]; random_order[j] = t;
+    }
     unlink(sock_path);
     int s = socket(AF_UNIX, SOCK_STREAM, 0);
     if (s < 0) { perror("socket"); return 1; }
@@ -610,7 +619,7 @@ with urllib.request.urlopen(req,timeout=180) as response:
         got+=len(chunk)
         rem-=len(chunk)
 elapsed=time.monotonic()-t
-if got<=0 or elapsed<=0:
+if got!=cfg["limit"] or elapsed<=0:
     sys.exit(1)
 print(json.dumps({{"bytes":got,"seconds":elapsed,"mib_s":got/1048576/elapsed,"rtt_samples_ms":r}}))
 """
@@ -924,6 +933,7 @@ def run(
         details["finished"] = time.strftime("%FT%T%z")
         return details
     finally:
+        primary_failed = sys.exc_info()[0] is not None
         cleanup_errors: list[str] = []
         cleanup_lock = threading.Lock()
 
@@ -942,7 +952,10 @@ def run(
             for future in cleanup_futures:
                 future.result()
         if cleanup_errors:
-            log("cleanup errors: " + "; ".join(cleanup_errors))
+            msg = "cleanup failed: " + "; ".join(cleanup_errors)
+            if not primary_failed:
+                raise RuntimeError(msg)
+            log(f"WARN: {msg}")
 
 
 def aggregate_row(details: dict) -> list:

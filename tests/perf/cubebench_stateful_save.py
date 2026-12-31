@@ -185,14 +185,6 @@ def snapshot_remote_status(snapshot_id: str) -> str:
     return _remote_status_from_rows(rows, snapshot_id)
 
 
-def pause_remote_status(snapshot_id: str) -> str:
-    rows = mysql(
-        "SELECT backend, remote_status FROM t_cube_pause_snapshot "
-        f"WHERE snapshot_id='{safe_id(snapshot_id)}' LIMIT 1"
-    )
-    return _remote_status_from_rows(rows, snapshot_id)
-
-
 def pause_remote_status_by_sandbox(sandbox_id: str) -> str:
     rows = mysql(
         "SELECT backend, remote_status FROM t_cube_pause_snapshot "
@@ -529,7 +521,7 @@ def run_batch(args, operation: str, concurrency: int) -> dict:
         try:
             sb.kill()
         except Exception as exc:  # noqa: BLE001 - SDK/cleanup failures must be recorded
-            row.setdefault("cleanup_errors", []).append(f"kill: {exc}")
+            row.setdefault("cleanup_errors", []).append(f"kill {sb.sandbox_id}: {exc}")
             print(
                 f"WARN: cleanup kill failed for {sb.sandbox_id}: {exc}",
                 file=sys.stderr,
@@ -546,7 +538,7 @@ def run_batch(args, operation: str, concurrency: int) -> dict:
                 Sandbox.delete_snapshot(snapshot_id)
             except Exception as exc:  # noqa: BLE001 - SDK/cleanup failures must be recorded
                 row.setdefault("cleanup_errors", []).append(
-                    f"snapshot delete: {exc}"
+                    f"snapshot delete {snapshot_id}: {exc}"
                 )
                 print(
                     f"WARN: cleanup snapshot delete failed for {snapshot_id}: {exc}",
@@ -614,47 +606,13 @@ def run_batch(args, operation: str, concurrency: int) -> dict:
                     row["snapshot_id"] = request_id
                     status_fn = snapshot_remote_status
                 else:
-                    sb.pause(timeout=args.ready_timeout, interval=0.05)
+                    # Measure the POST boundary, matching create_snapshot(). The
+                    # paused-state and remote-publication waits belong to readiness,
+                    # not API-return latency.
+                    sb.pause(wait=False)
                     returned = time.monotonic()
-                    if args.local_capture_timing_dir is not None:
-                        created = (
-                            pause_timing_inventory(
-                                args.local_capture_timing_dir, sb.sandbox_id
-                            )
-                            - timing_before
-                        )
-                        if len(created) == 1:
-                            timing_path = created.pop()
-                            try:
-                                raw_timing = json.loads(timing_path.read_text())
-                            except json.JSONDecodeError as exc:
-                                raise RuntimeError(
-                                    f"invalid local capture timing JSON: {timing_path}: {exc}"
-                                ) from exc
-                            timing = _validate_local_capture_timing(
-                                raw_timing,
-                                "pause",
-                                timing_path,
-                                sandbox_id=sb.sandbox_id,
-                            )
-                            request_id = timing["snapshot_id"]
-                            status_fn = pause_remote_status
-                        elif len(created) > 1:
-                            raise RuntimeError(
-                                f"pause timing correlation expected one immutable record for "
-                                f"{sb.sandbox_id}, got {len(created)}"
-                            )
-                        else:
-                            print(
-                                f"WARN: local capture timing missing for pause {sb.sandbox_id}; "
-                                "leaving local_capture_ms blank",
-                                file=sys.stderr,
-                            )
-                            request_id = sb.sandbox_id
-                            status_fn = pause_remote_status_by_sandbox
-                    else:
-                        request_id = sb.sandbox_id
-                        status_fn = pause_remote_status_by_sandbox
+                    request_id = sb.sandbox_id
+                    status_fn = pause_remote_status_by_sandbox
                 row["api_returned_s"] = returned
                 row["api_returned_at_ms"] = returned * 1000
                 row["api_latency_ms"] = (returned - started) * 1000
@@ -672,6 +630,38 @@ def run_batch(args, operation: str, concurrency: int) -> dict:
                         request_id,
                         sandbox_id=sb.sandbox_id,
                     )
+                elif args.local_capture_timing_dir is not None:
+                    created = (
+                        pause_timing_inventory(
+                            args.local_capture_timing_dir, sb.sandbox_id
+                        )
+                        - timing_before
+                    )
+                    if len(created) == 1:
+                        timing_path = created.pop()
+                        try:
+                            raw_timing = json.loads(timing_path.read_text())
+                        except json.JSONDecodeError as exc:
+                            raise RuntimeError(
+                                f"invalid local capture timing JSON: {timing_path}: {exc}"
+                            ) from exc
+                        timing = _validate_local_capture_timing(
+                            raw_timing,
+                            "pause",
+                            timing_path,
+                            sandbox_id=sb.sandbox_id,
+                        )
+                    elif len(created) > 1:
+                        raise RuntimeError(
+                            f"pause timing correlation expected one immutable record for "
+                            f"{sb.sandbox_id}, got {len(created)}"
+                        )
+                    else:
+                        print(
+                            f"WARN: local capture timing missing for pause {sb.sandbox_id}; "
+                            "leaving local_capture_ms blank",
+                            file=sys.stderr,
+                        )
                 if timing is not None:
                     row["local_capture_ms"] = float(timing["local_capture_ms"])
                     row["local_capture_request_id"] = timing.get("request_id", "")
@@ -713,6 +703,7 @@ def run_batch(args, operation: str, concurrency: int) -> dict:
             metric_finished_s,
         )
     finally:
+        primary_failed = sys.exc_info()[0] is not None
         # Cleanup happens after all measured timestamps and metric reads.
         with ThreadPoolExecutor(max_workers=concurrency) as pool:
             cleanup_futures = [
@@ -720,6 +711,16 @@ def run_batch(args, operation: str, concurrency: int) -> dict:
             ]
             for future in cleanup_futures:
                 future.result()
+        cleanup_errors = [
+            error
+            for row in rows
+            for error in row.get("cleanup_errors", [])
+        ]
+        if cleanup_errors:
+            msg = "cleanup failed: " + "; ".join(cleanup_errors)
+            if not primary_failed:
+                raise RuntimeError(msg)
+            print(f"WARN: {msg}", file=sys.stderr)
 
 
 def _row_remote_ready_s(row: dict) -> float | None:

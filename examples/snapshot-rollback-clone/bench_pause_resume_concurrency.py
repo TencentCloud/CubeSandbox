@@ -57,7 +57,7 @@ def parse_args():
 
 def percentile(data: list, p: float) -> float:
     s = sorted(data)
-    k = int(math.ceil(len(s) * p / 100.0)) - 1
+    k = math.ceil(len(s) * p / 100.0) - 1
     return s[max(0, min(k, len(s) - 1))]
 
 
@@ -70,19 +70,23 @@ def _resume_one(sb):
 
 
 def cleanup_sandboxes(sandboxes):
-    """Resume-then-kill all sandboxes, tolerating errors."""
+    """Resume-then-kill all sandboxes and fail if any cannot be removed."""
     def _cleanup(sb):
         try:
             # connect() auto-resumes a paused sandbox
             sb2 = Sandbox.connect(sandbox_id=sb.sandbox_id)
             sb2.kill()
-        except Exception:
+            return None
+        except Exception as connect_exc:  # noqa: BLE001 - fall back to direct kill
             try:
                 sb.kill()
-            except Exception:
-                pass
+                return None
+            except Exception as kill_exc:  # noqa: BLE001 - collect per-sandbox cleanup failure
+                return f"{sb.sandbox_id}: connect={connect_exc}; kill={kill_exc}"
     with ThreadPoolExecutor(max_workers=len(sandboxes) or 1) as pool:
-        list(pool.map(_cleanup, sandboxes))
+        errors = [error for error in pool.map(_cleanup, sandboxes) if error]
+    if errors:
+        raise RuntimeError("cleanup failed: " + "; ".join(errors))
 
 
 def run_round(concurrency: int) -> dict:
@@ -120,7 +124,13 @@ def run_round(concurrency: int) -> dict:
                     fut.result()
         resume_wall_ms = (time.monotonic() - t1) * 1000
     finally:
-        cleanup_sandboxes(sandboxes)
+        primary_failed = sys.exc_info()[0] is not None
+        try:
+            cleanup_sandboxes(sandboxes)
+        except Exception as exc:
+            if not primary_failed:
+                raise
+            print(f"WARN: cleanup also failed: {exc}", file=sys.stderr)
 
     return {
         "pause_wall_ms":  pause_wall_ms,
@@ -153,7 +163,7 @@ def main():
     # warm-up (result discarded)
     try:
         run_round(args.concurrency)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - warm-up allows one transient retry
         print(f"[warn] warm-up failed: {e}, retrying once...", file=sys.stderr)
         time.sleep(3)
         run_round(args.concurrency)

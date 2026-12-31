@@ -59,6 +59,7 @@ class FakeSandbox:
         self.commands = commands
         self.killed = False
         self.paused = False
+        self.pause_wait = None
 
     def create_snapshot(self, name=None):
         self._events.append(("snapshot", self.sandbox_id))
@@ -66,10 +67,11 @@ class FakeSandbox:
             raise self._snapshot_exc
         return types.SimpleNamespace(snapshot_id=self._snapshot_id)
 
-    def pause(self, timeout=600, interval=0.05):
-        self._events.append(("pause", self.sandbox_id, timeout, interval))
+    def pause(self, *, wait=True, timeout=600, interval=0.05):
+        self._events.append(("pause", self.sandbox_id, wait, timeout, interval))
         if self._pause_exc is not None:
             raise self._pause_exc
+        self.pause_wait = wait
         self.paused = True
 
     def kill(self):
@@ -274,7 +276,7 @@ cubestor_backend_written_bytes_total_extra 999
                 bench.snapshot_remote_status("snap-1")
             self.assertIn("local-only backend", str(ctx.exception))
         with patch.object(bench, "mysql", return_value=[["cubestor", "READY"]]):
-            self.assertEqual(bench.pause_remote_status("snap-1"), "ready")
+            self.assertEqual(bench.pause_remote_status_by_sandbox("sb-1"), "ready")
         with patch.object(bench, "mysql", return_value=[]):
             self.assertEqual(bench.snapshot_remote_status("snap-missing"), "")
 
@@ -388,6 +390,41 @@ cubestor_backend_written_bytes_total_extra 999
         save_indices = [i for i, e in enumerate(events) if e[0] == "snapshot"]
         self.assertLess(max(setup_indices), min(save_indices))
 
+    def test_run_batch_cleanup_failure_invalidates_batch(self):
+        created = []
+
+        def fake_create(template, timeout=None, distribution_scope=None):
+            sb = FakeSandbox("sb-0", kill_exc=RuntimeError("kill failed"))
+            created.append(sb)
+            return sb
+
+        with (
+            patch.object(bench.Sandbox, "create", side_effect=fake_create, create=True),
+            patch.object(bench.Sandbox, "delete_snapshot", return_value=None, create=True),
+            patch.object(bench, "prepare_state", return_value=None),
+            patch.object(bench, "snapshot_remote_status", return_value="ready"),
+            patch.object(bench, "local_capture_timing", return_value=None),
+            patch.object(bench, "uploaded_bytes", return_value=None),
+            patch("sys.stderr", io.StringIO()),
+            self.assertRaisesRegex(RuntimeError, "cleanup failed: kill sb-0"),
+        ):
+            bench.run_batch(self._args(), "snapshot", 1)
+
+    def test_run_batch_cleanup_failure_preserves_primary_exception(self):
+        def fake_create(template, timeout=None, distribution_scope=None):
+            return FakeSandbox("sb-0", kill_exc=RuntimeError("kill failed"))
+
+        stderr = io.StringIO()
+        with (
+            patch.object(bench.Sandbox, "create", side_effect=fake_create, create=True),
+            patch.object(bench, "prepare_state", return_value=None),
+            patch.object(bench, "uploaded_bytes", side_effect=RuntimeError("primary boom")),
+            patch("sys.stderr", stderr),
+            self.assertRaisesRegex(RuntimeError, "primary boom"),
+        ):
+            bench.run_batch(self._args(), "snapshot", 1)
+        self.assertIn("WARN: cleanup failed: kill sb-0: kill failed", stderr.getvalue())
+
     def test_run_batch_timed_out_snapshot_waits_for_settle_before_delete(self):
         created = []
         deleted = []
@@ -437,33 +474,30 @@ cubestor_backend_written_bytes_total_extra 999
         with tempfile.TemporaryDirectory() as tmpdir:
             timing_dir = Path(tmpdir)
 
-            class TimingPauseSandbox(FakeSandbox):
-                def pause(self, timeout=600, interval=0.05):
-                    super().pause(timeout=timeout, interval=interval)
-                    digest = hashlib.sha256(self.sandbox_id.encode()).hexdigest()
-                    payload = {
-                        "schema_version": 1,
-                        "operation": "pause",
-                        "snapshot_id": f"snap-{self.sandbox_id}",
-                        "sandbox_id": self.sandbox_id,
-                        "request_id": "req",
-                        "success": True,
-                        "local_capture_ms": 6.0,
-                    }
-                    (timing_dir / f"pause-sandbox-{digest}-snap-{self.sandbox_id}.json").write_text(
-                        json.dumps(payload)
-                    )
-
-            def fake_create_pause(template, timeout=None, distribution_scope=None):
-                sb = TimingPauseSandbox(f"sb-{len(created)}")
-                created.append(sb)
-                return sb
+            def fake_pause_status(sandbox_id: str) -> str:
+                # Write the pause local-capture record during readiness polling
+                # (after pause(wait=False) has already returned) to verify
+                # correlation happens after readiness rather than right after POST.
+                digest = hashlib.sha256(sandbox_id.encode()).hexdigest()
+                payload = {
+                    "schema_version": 1,
+                    "operation": "pause",
+                    "snapshot_id": f"snap-{sandbox_id}",
+                    "sandbox_id": sandbox_id,
+                    "request_id": "req",
+                    "success": True,
+                    "local_capture_ms": 6.0,
+                }
+                (timing_dir / f"pause-sandbox-{digest}-snap-{sandbox_id}.json").write_text(
+                    json.dumps(payload)
+                )
+                return "ready"
 
             with (
-                patch.object(bench.Sandbox, "create", side_effect=fake_create_pause, create=True),
+                patch.object(bench.Sandbox, "create", side_effect=fake_create, create=True),
                 patch.object(bench.Sandbox, "connect", create=True) as mock_connect,
                 patch.object(bench, "prepare_state", return_value=None),
-                patch.object(bench, "pause_remote_status", return_value="ready") as mock_status,
+                patch.object(bench, "pause_remote_status_by_sandbox", side_effect=fake_pause_status) as mock_status,
                 patch.object(bench, "uploaded_bytes", return_value=500),
             ):
                 batch = bench.run_batch(
@@ -472,9 +506,10 @@ cubestor_backend_written_bytes_total_extra 999
 
         self.assertTrue(batch["complete"])
         self.assertEqual(batch["local_capture_ms"]["avg"], 6.0)
-        mock_status.assert_called_with("snap-sb-0")
+        mock_status.assert_called_with("sb-0")
         mock_connect.assert_not_called()
         self.assertTrue(created[0].paused)
+        self.assertFalse(created[0].pause_wait)
         self.assertTrue(created[0].killed)
 
     def test_run_batch_degrades_gracefully_without_local_capture_timings(self):

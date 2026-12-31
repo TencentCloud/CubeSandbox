@@ -635,7 +635,8 @@ cmd_run() {
 	# Resolve the report path up front (the script cd's around later) so it can be
 	# announced before the run starts. The default name carries a timestamp so
 	# repeated runs do not clobber each other's reports.
-	local default_md="/tmp/cubebench_$(date '+%Y%m%d_%H%M%S').md"
+	local default_md
+	default_md="/tmp/cubebench_$(date '+%Y%m%d_%H%M%S').md"
 	OUTPUT_MD="$(abs_path "${OUTPUT_MD:-$default_md}" "$orig_pwd")"
 	color_echo "report: $OUTPUT_MD"
 
@@ -1000,7 +1001,7 @@ section_4_1() {
 	run_bench_tier python bench_snapshot_concurrency.py -c 10 -n 5 --no-header || failed=$((failed + 1))
 
 	emit_section_table "$failed" "$total" "$DATA_TXT" \
-		"| Concurrency | Rounds | wall avg | wall min | wall p95 | wall max | per-snapshot avg |" \
+		"| Concurrency | Rounds | wall avg (ms) | wall min (ms) | wall p95=max (ms) | wall max (ms) | amortized wall/snapshot (ms) |" \
 		"|:----:|:----:|--------:|--------:|--------:|--------:|----------------:|"
 }
 
@@ -1016,7 +1017,7 @@ section_4_2() {
 	local vmm_readable=1
 	if [ ! -r "$vmm_log" ]; then
 		vmm_readable=0
-		color_echo "WARN: VMM log ${vmm_log} not readable here; the Dirty Page column will show '-'. Run on the Cubelet host or set VMM_LOG to measure snapshot bytes." >&2
+		color_echo "WARN: VMM log ${vmm_log} not readable here; the Snapshot bytes column will show '-'. Run on the Cubelet host or set VMM_LOG to measure snapshot bytes." >&2
 	fi
 	local failed=0 total=8 d
 	: >"$DATA_TXT"
@@ -1025,7 +1026,7 @@ section_4_2() {
 	done
 
 	emit_section_table "$failed" "$total" "$DATA_TXT" \
-		"| Write Size | Dirty Page | snapshot avg | snapshot min | snapshot p95 | snapshot max | create sandbox avg | create sandbox min | create sandbox p95 | create sandbox max |" \
+		"| Write Size (MiB) | Snapshot bytes (MiB) | snapshot avg (ms) | snapshot min (ms) | snapshot p95=max (ms) | snapshot max (ms) | create sandbox avg (ms) | create sandbox min (ms) | create sandbox p95=max (ms) | create sandbox max (ms) |" \
 		"|:------:|----------:|------------:|------------:|------------:|------------:|------------------:|------------------:|------------------:|------------------:|"
 	local rc=$?
 
@@ -1038,7 +1039,7 @@ section_4_2() {
 	# the Dirty Page column would not have been measured here anyway.
 	if [ "$vmm_readable" -eq 0 ]; then
 		{
-			echo "> Dirty Page not measured: the VMM log (${vmm_log}) was not readable on this host, so that column shows \"-\". Run on the Cubelet host or set VMM_LOG to measure snapshot bytes."
+			echo "> Snapshot bytes not measured: the VMM log (${vmm_log}) was not readable on this host, so that column shows \"-\". Run on the Cubelet host or set VMM_LOG to measure snapshot bytes."
 			echo ""
 		} | tee -a "$OUTPUT_MD"
 	fi
@@ -1056,7 +1057,7 @@ section_4_3() {
 	run_bench_tier python bench_create_concurrency.py -c 50 -n 3 --no-header || failed=$((failed + 1))
 
 	emit_section_table "$failed" "$total" "$DATA_TXT" \
-		"| Concurrency | n/round | Rounds | wall avg | wall min | wall p95 | wall max | per-sandbox avg |" \
+		"| Concurrency | n/round | Rounds | wall avg (ms) | wall min (ms) | wall p95=max (ms) | wall max (ms) | amortized wall/sandbox (ms) |" \
 		"|:----:|:------:|:----:|--------:|--------:|--------:|--------:|----------------:|"
 }
 
@@ -1070,7 +1071,7 @@ section_4_4() {
 	run_bench_tier python bench_rollback_concurrency.py -c 10 -n 5 --no-header || failed=$((failed + 1))
 
 	emit_section_table "$failed" "$total" "$DATA_TXT" \
-		"| Concurrency | Rounds | wall avg | wall min | wall p95 | wall max | per-rollback avg |" \
+		"| Concurrency | Rounds | wall avg (ms) | wall min (ms) | wall p95=max (ms) | wall max (ms) | amortized wall/rollback (ms) |" \
 		"|:----:|:----:|--------:|--------:|--------:|--------:|-----------------:|"
 }
 
@@ -1085,7 +1086,7 @@ section_4_5() {
 	run_bench_tier python bench_clone_concurrency.py -n 100 -c 50 --rounds 2 --no-header || failed=$((failed + 1))
 
 	emit_section_table "$failed" "$total" "$DATA_TXT" \
-		"| n | Concurrency | Rounds | wall avg | wall min | wall p95 | wall max | per-clone avg |" \
+		"| n | Concurrency | Rounds | wall avg (ms) | wall min (ms) | wall p95=max (ms) | wall max (ms) | amortized wall/clone (ms) |" \
 		"|:----:|:---:|:----:|--------:|--------:|--------:|--------:|-------------:|"
 }
 
@@ -1099,7 +1100,7 @@ section_4_6() {
 	run_bench_tier python bench_pause_resume_concurrency.py -c 10 -n 5 --no-header || failed=$((failed + 1))
 
 	emit_section_table "$failed" "$total" "$DATA_TXT" \
-		"| Concurrency | Rounds | wall avg (Pause) | wall min | wall p95 | wall max | per-pause avg | wall avg (Resume) | wall min | wall p95 | wall max | per-resume avg |" \
+		"| Concurrency | Rounds | Pause wall avg (ms) | Pause wall min (ms) | Pause wall p95=max (ms) | Pause wall max (ms) | amortized wall/pause (ms) | Resume wall avg (ms) | Resume wall min (ms) | Resume wall p95=max (ms) | Resume wall max (ms) | amortized wall/resume (ms) |" \
 		"|:---:|:----:|--------:|--------:|--------:|--------:|-------------:|--------:|--------:|--------:|--------:|--------------:|"
 }
 
@@ -1157,7 +1158,7 @@ section_4_7() {
 	fi
 
 	emit_table "$DATA_TXT" \
-		"| Concurrency | Operation | Success | Failed | Timeout | API avg | API p95 | Remote ready avg | Remote ready p95 | Post-return wait avg | API batch | Ready batch | API throughput | Ready throughput | Uploaded bytes | Local capture |" \
+		"| Concurrency | Operation | Success | Failed | Timeout | API avg | API p95=max | Remote ready avg | Remote ready p95=max | Post-return wait avg | API batch | Ready batch | API throughput | Ready throughput | Uploaded bytes | Local capture |" \
 		"|:-----------:|:---------:|--------:|-------:|--------:|--------:|--------:|-----------------:|-----------------:|---------------------:|----------:|------------:|---------------:|-----------------:|---------------:|--------------:|"
 	if [ "$bench_rc" -ne 0 ]; then
 		{
@@ -1256,14 +1257,14 @@ section_4_8() {
 		done
 	done
 	emit_section_table "$failed" "$total" "$DATA_TXT" \
-		"| Concurrency | Mode | Resource | Access % | Dataset MiB | Read MiB | Batch ms | Resume avg ms | Ready avg ms | Verify avg ms | Backend bytes | Storage MiB/s | RTT ms |" \
+		"| Concurrency | Mode | Resource | Access % | Dataset MiB | Read MiB | Batch ms | Resume avg ms | Command-ready avg ms | Verify avg ms | Target backend counter delta bytes | Pre-run storage probe MiB/s | TCP connect median ms |" \
 		"|:-----------:|:----:|:--------:|---------:|------------:|---------:|---------:|--------------:|-------------:|--------------:|--------------:|--------------:|-------:|" || return 1
 	{
 		if [ "${CUBE_BENCH_ALLOW_SAME_NODE:-0}" = "1" ]; then
 			echo "> Placement: same-node baseline. The preparation, pause, remote-ready wait, target-only scheduling, resume, and verified first-read workflow is identical to cross-node mode, but these results do not measure migration between hosts and may benefit from node-local caches."
 			echo ""
 		fi
-		echo "> Per-tier monotonic timestamps, scrape overheads, storage/RTT probes, and checksums are stored in \`${details_prefix}-*.json\`."
+		echo "> Per-tier monotonic timestamps, scrape overheads, storage/TCP-connect probes, and checksums are stored in \`${details_prefix}-*.json\`. The backend-byte value is a target-node-wide Cubestor counter delta and requires an otherwise idle target node."
 		echo ""
 	} | tee -a "$OUTPUT_MD"
 	return 0
@@ -1305,14 +1306,14 @@ section_4_9() {
 		done
 	done
 	emit_section_table "$failed" "$total" "$DATA_TXT" \
-		"| Concurrency | Mode | Resource | Access % | Dataset MiB | Read MiB | Batch ms | Resume avg ms | Ready avg ms | Verify avg ms | Backend bytes | Storage MiB/s | RTT ms |" \
+		"| Concurrency | Mode | Resource | Access % | Dataset MiB | Read MiB | Batch ms | Resume avg ms | Command-ready avg ms | Verify avg ms | Target backend counter delta bytes | Pre-run storage probe MiB/s | TCP connect median ms |" \
 		"|:-----------:|:----:|:--------:|---------:|------------:|---------:|---------:|--------------:|-------------:|--------------:|--------------:|--------------:|-------:|" || return 1
 	{
 		if [ "${CUBE_BENCH_ALLOW_SAME_NODE:-0}" = "1" ]; then
 			echo "> Placement: same-node baseline. The preparation, pause, remote-ready wait, target-only scheduling, resume, and verified first-read workflow is identical to cross-node mode, but these results do not measure migration between hosts and may benefit from node-local caches."
 			echo ""
 		fi
-		echo "> Per-tier monotonic timestamps, scrape overheads, storage/RTT probes, and checksums are stored in \`${details_prefix}-*.json\`."
+		echo "> Per-tier monotonic timestamps, scrape overheads, storage/TCP-connect probes, and checksums are stored in \`${details_prefix}-*.json\`. The backend-byte value is a target-node-wide Cubestor counter delta and requires an otherwise idle target node."
 		echo ""
 	} | tee -a "$OUTPUT_MD"
 	return 0
@@ -2169,17 +2170,22 @@ run_mvm_bench() {
 	# lets the loop run toward max_batches * BATCH create requests — driving the
 	# host toward the whole-machine OOM this section warns about. Cap the total.
 	local max_total="${CUBE_BENCH_MVM_MAX:-2000}"
+	if ! [[ "$max_total" =~ ^[1-9][0-9]*$ ]]; then
+		color_echo "ERROR: CUBE_BENCH_MVM_MAX must be a positive integer, got: ${max_total}" >&2
+		SECTION_FAIL_REASON="invalid CUBE_BENCH_MVM_MAX (${max_total})"
+		return 1
+	fi
 	# Below this per-batch gain a batch counts as a stall even though it added a
 	# few sandboxes, so the plateau of a RAM-pressure trickle is treated like the
 	# clean zero-growth of a hard quota and stops the sweep instead of grinding on.
-	local min_growth=$((BATCH / 10))
-	[ "$min_growth" -lt 1 ] && min_growth=1
+	local batch_min_growth
 	local mem_baseline
 	local iter=0
-	local actual mem_now gained
+	local actual mem_now gained gained_fmt request_count remaining
 	local prev_actual=0   # live count after the previous batch, to measure growth
 	local stall=0         # consecutive batches that grew by less than min_growth
-	local stall_limit=2   # declare the density limit only after this many stalls
+	local zero_stall=0    # consecutive batches with exactly zero growth
+	local stall_limit=2   # stop safely after this many stalls
 	local created_any=0   # set once any batch has actually produced a sandbox
 	local incomplete_note="" # non-empty when the loop stopped before the real limit
 	local -a EXPECTED_ARR MEM_ARR
@@ -2196,15 +2202,25 @@ run_mvm_bench() {
 	color_echo "[baseline] expected=0  used_mem=${mem_baseline} MiB"
 
 	while [ "$iter" -lt "$max_batches" ]; do
+		# Constrain the request count before launching so CUBE_BENCH_MVM_MAX is an
+		# actual hard ceiling, including when it is not a multiple of BATCH.
+		remaining=$((max_total - prev_actual))
+		if [ "$remaining" -le 0 ]; then
+			incomplete_note="stopped early: hit the ${max_total}-sandbox cap (CUBE_BENCH_MVM_MAX) before growth stalled, so the last row is a floor, not the true density limit"
+			break
+		fi
+		request_count="$BATCH"
+		[ "$request_count" -gt "$remaining" ] && request_count="$remaining"
+
 		# 1. Launch one batch of sandboxes. A failed batch is usually a transient
 		# 408 / "no more resource" rather than a hard wall, so do not stop on it;
 		# the growth check below decides whether the node is actually full.
 		color_echo "------------------------------------------"
-		color_echo "[batch $((iter + 1))] launching ${BATCH} sandboxes ..."
-		run_cube_bench -c 50 -n "${BATCH}" -m create-only || true
+		color_echo "[batch $((iter + 1))] launching ${request_count} sandboxes ..."
+		run_cube_bench -c 50 -n "${request_count}" -m create-only || true
 
 		# Update the expected total
-		expected=$((expected + BATCH))
+		expected=$((expected + request_count))
 
 		# Give the sandboxes a moment to become fully ready (tune as needed)
 		sleep 2
@@ -2233,7 +2249,12 @@ run_mvm_bench() {
 		fi
 
 		gained=$((actual - prev_actual))
-		color_echo "[batch $((iter + 1))] expected=${expected}  actual=${actual}  (+${gained})  used_mem=${mem_now} MiB"
+		if [ "$gained" -ge 0 ]; then
+			gained_fmt="+${gained}"
+		else
+			gained_fmt="${gained}"
+		fi
+		color_echo "[batch $((iter + 1))] expected=${expected}  actual=${actual}  (${gained_fmt})  used_mem=${mem_now} MiB"
 
 		# Record what actually exists after this batch. Label the row when the
 		# live count has fallen behind the requested total so the report shows
@@ -2256,17 +2277,32 @@ run_mvm_bench() {
 			created_any=1
 		fi
 
+		# Absolute safety cap: check before low-growth stall detection so a
+		# small or remainder capped batch that reaches max_total is reported as
+		# hitting the cap rather than a low-growth stall.
+		if [ "$actual" -ge "$max_total" ]; then
+			color_echo "WARN: reached the ${max_total}-sandbox cap (CUBE_BENCH_MVM_MAX); stopping before the host is pushed further" >&2
+			incomplete_note="stopped early: hit the ${max_total}-sandbox cap (CUBE_BENCH_MVM_MAX) before growth stalled, so the last row is a floor, not the true density limit"
+			break
+		fi
+
 		# 3. The density limit shows up as a lack of *meaningful* growth, not as a
 		# single count mismatch: a transient partial failure still adds some
 		# sandboxes, so only stop once consecutive batches add (almost) nothing.
-		# "almost nothing" is min_growth, not a clean zero, because under RAM
-		# pressure creation trickles (1-2 per batch) rather than stopping dead —
-		# without this a single successful straggler would reset the counter and
-		# keep the sweep running toward OOM. Requiring stall_limit consecutive
-		# stalls keeps one flaky batch from being recorded as the host's capacity.
-		if [ "$gained" -lt "$min_growth" ]; then
+		# Scale the threshold to this batch's request_count so a smaller capped
+		# batch is not penalized against full BATCH. Requiring stall_limit
+		# consecutive zero-growth batches confirms a density limit; low-growth
+		# or shrinking batches stop safely and mark the last row as incomplete.
+		batch_min_growth=$((request_count / 10))
+		[ "$batch_min_growth" -lt 1 ] && batch_min_growth=1
+		if [ "$gained" -lt "$batch_min_growth" ]; then
 			stall=$((stall + 1))
-			color_echo "growth below ${min_growth} this batch (+${gained}) (${stall}/${stall_limit})"
+			if [ "$gained" -eq 0 ]; then
+				zero_stall=$((zero_stall + 1))
+			else
+				zero_stall=0
+			fi
+			color_echo "growth below ${batch_min_growth} this batch (${gained_fmt}) (${stall}/${stall_limit})"
 			if [ "$stall" -ge "$stall_limit" ]; then
 				if [ "$created_any" -eq 0 ]; then
 					# Never created a single sandbox: this is a setup/quota failure,
@@ -2276,21 +2312,23 @@ run_mvm_bench() {
 					SECTION_FAIL_REASON="could not create any sandbox (setup/quota failure, not a density reading)"
 					return 1
 				fi
-				color_echo "!! ${stall_limit} consecutive batches grew by less than ${min_growth}, density limit reached at ${actual}"
+				if [ "$zero_stall" -ge "$stall_limit" ]; then
+					color_echo "!! ${stall_limit} consecutive batches had zero growth; density limit reached at ${actual}"
+				elif [ "$gained" -gt 0 ]; then
+					color_echo "WARN: ${stall_limit} consecutive batches grew by less than ${batch_min_growth}; stopping for safety without claiming a density limit" >&2
+					incomplete_note="stopped early after ${stall_limit} low-growth batches; the final batch still added ${gained} sandbox(es), so the last row is a floor, not a confirmed density limit"
+				elif [ "$gained" -eq 0 ]; then
+					color_echo "WARN: ${stall_limit} consecutive low-growth batches ended at +0 without ${stall_limit} consecutive zero-growth batches; stopping for safety without claiming a density limit" >&2
+					incomplete_note="stopped early after ${stall_limit} low-growth batches without ${stall_limit} consecutive zero-growth batches, so the last row is a floor, not a confirmed density limit"
+				else
+					color_echo "WARN: live sandbox count shrank (${gained}) during stalled growth; stopping for safety without claiming a density limit" >&2
+					incomplete_note="stopped early after ${stall_limit} stalled batches because live sandbox count shrank (${gained}), so the last row is not a confirmed density limit"
+				fi
 				break
 			fi
 		else
 			stall=0
-		fi
-
-		# Absolute safety cap: even if creation keeps trickling just above
-		# min_growth, never push the host past max_total sandboxes. Unlike the
-		# growth plateau (a real density reading), hitting this cap means the true
-		# limit was not observed, so flag the last row as a floor in the report.
-		if [ "$actual" -ge "$max_total" ]; then
-			color_echo "WARN: reached the ${max_total}-sandbox cap (CUBE_BENCH_MVM_MAX); stopping before the host is pushed further" >&2
-			incomplete_note="stopped early: hit the ${max_total}-sandbox cap (CUBE_BENCH_MVM_MAX) before growth stalled, so the last row is a floor, not the true density limit"
-			break
+			zero_stall=0
 		fi
 
 		prev_actual="$actual"

@@ -48,10 +48,13 @@ def parse_args():
     return p.parse_args()
 
 
-def rollback_one(sb, checkpoint_id: str, dirty_mb: int):
-    """Dirty the sandbox, then roll it back to its own checkpoint."""
-    if dirty_mb > 0:
-        sb.run_code(f"open('/dev/shm/dirty','wb').write(b'x' * {dirty_mb * 1024 * 1024})")
+def dirty_one(sb, dirty_mb: int):
+    """Dirty the sandbox outside the measured rollback window."""
+    sb.run_code(f"open('/dev/shm/dirty','wb').write(b'x' * {dirty_mb * 1024 * 1024})")
+
+
+def rollback_one(sb, checkpoint_id: str):
+    """Roll the sandbox back to its own checkpoint."""
     sb.rollback(checkpoint_id)
 
 
@@ -64,36 +67,46 @@ def run_round(concurrency: int, dirty_mb: int) -> dict:
             sandboxes.append(Sandbox.create(template=TEMPLATE_ID))
         for sb in sandboxes:
             checkpoints.append(sb.create_snapshot().snapshot_id)
+        if dirty_mb > 0:
+            for sb in sandboxes:
+                dirty_one(sb, dirty_mb)
 
         t0 = time.monotonic()
         if concurrency == 1:
-            rollback_one(sandboxes[0], checkpoints[0], dirty_mb)
+            rollback_one(sandboxes[0], checkpoints[0])
         else:
             with ThreadPoolExecutor(max_workers=concurrency) as pool:
                 futures = [
-                    pool.submit(rollback_one, sb, cp, dirty_mb)
+                    pool.submit(rollback_one, sb, cp)
                     for sb, cp in zip(sandboxes, checkpoints)
                 ]
                 for fut in as_completed(futures):
                     fut.result()
         wall_ms = (time.monotonic() - t0) * 1000
     finally:
+        primary_failed = sys.exc_info()[0] is not None
+        cleanup_errors = []
         for sb in sandboxes:
             try:
                 sb.kill()
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 - cleanup must attempt every sandbox
+                cleanup_errors.append(f"kill {sb.sandbox_id}: {exc}")
         for cp in checkpoints:
             try:
                 Sandbox.delete_snapshot(cp)
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 - cleanup must attempt every snapshot
+                cleanup_errors.append(f"delete snapshot {cp}: {exc}")
+        if cleanup_errors:
+            msg = "cleanup failed: " + "; ".join(cleanup_errors)
+            if not primary_failed:
+                raise RuntimeError(msg)
+            print(f"WARN: {msg}", file=sys.stderr)
     return {"wall_ms": wall_ms, "per_ms": wall_ms / concurrency}
 
 
 def percentile(data: list, p: float) -> float:
     s = sorted(data)
-    k = int(math.ceil(len(s) * p / 100.0)) - 1
+    k = math.ceil(len(s) * p / 100.0) - 1
     return s[max(0, min(k, len(s) - 1))]
 
 
