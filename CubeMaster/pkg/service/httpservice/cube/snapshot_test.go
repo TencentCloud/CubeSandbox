@@ -1642,6 +1642,32 @@ func TestBindSnapshotCreateReplicaRejectsFsOnlyRootfsResize(t *testing.T) {
 	assert.False(t, plan.NeedsResize())
 }
 
+func TestFromSnapshotPlacementUploadingScope(t *testing.T) {
+	src := &templatecenter.RestoreSource{
+		Backend:      constants.SnapshotBackendCubestor,
+		RemoteStatus: constants.RemoteStatusInProgress,
+		OriginNodeID: "node-a",
+		OriginNodeIP: "10.0.0.1",
+	}
+	for _, mode := range []snapshotmode.Mode{snapshotmode.Full, snapshotmode.FsOnly} {
+		t.Run(mode.String(), func(t *testing.T) {
+			src.Mode = mode
+			req := &types.CreateCubeSandboxReq{DistributionScope: []string{"node-b"}}
+			got, err := fromSnapshotPlacement(context.Background(), "snap-1", req, src, "cubebox", nil, false)
+			require.ErrorIs(t, err, restoreplace.ErrScopeUnsatisfiable)
+			require.Nil(t, got)
+
+			for _, scope := range [][]string{nil, {"node-a"}, {"10.0.0.1"}, {"node-b", "node-a"}} {
+				req.DistributionScope = scope
+				got, err := fromSnapshotPlacement(context.Background(), "snap-1", req, src, "cubebox", nil, false)
+				require.NoError(t, err)
+				require.Equal(t, "node-a", got.NodeID)
+				require.False(t, got.CrossNode)
+			}
+		})
+	}
+}
+
 func TestFromSnapshotPlacementUsesFrozenSourceMachineType(t *testing.T) {
 	restoreCache := localcache.ResetNodeCacheForTest()
 	t.Cleanup(restoreCache)

@@ -1311,15 +1311,6 @@ func validateDistributionScope(scope []string) error {
 	return nil
 }
 
-// originMatchesScope checks whether the origin node satisfies scope using the
-// live identity from localcache (falling back to the persisted pause record
-// identifiers when the node is absent from cache). Checking only the resolved
-// identity avoids falsely matching a stale IP that may have been reassigned.
-func originMatchesScope(nodeID, nodeIP string, scope []string) bool {
-	resolvedID, resolvedIP := localcache.ResolveNodeIdentity(nodeID, nodeIP)
-	return restoreplace.ScopeAllows(resolvedID, resolvedIP, scope)
-}
-
 // resumePlacement returns where Resume should Create. Same-node cases
 // (XFS, remote backend not remote-ready, host-mount) use the pause row's node
 // and never require the in-memory heartbeat cache to be populated, unless
@@ -1327,7 +1318,7 @@ func originMatchesScope(nodeID, nodeIP string, scope []string) bool {
 // shared backends may leave the origin via restoreplace.Decide.
 func resumePlacement(ctx context.Context, in restoreplace.Input) (*restoreplace.Placement, error) {
 	if reason := restoreplace.CrossNodeBlockedReason(in); reason != "" {
-		if len(in.RequestedScope) > 0 && !originMatchesScope(in.OriginNodeID, in.OriginNodeIP, in.RequestedScope) {
+		if len(in.RequestedScope) > 0 && !restoreplace.OriginMatchesScope(in.OriginNodeID, in.OriginNodeIP, in.RequestedScope) {
 			originDesc := strings.TrimSpace(in.OriginNodeID)
 			if originDesc == "" {
 				originDesc = strings.TrimSpace(in.OriginNodeIP)
