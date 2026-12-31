@@ -18,7 +18,8 @@ NBD 前端使用 Fixed Newstyle，默认监听 `127.0.0.1:10809`。
 | --- | --- |
 | 握手读写超时 | 30 秒 |
 | 排队握手连接上限 | 默认 512（由 `[common] accept-queue` 配置，固定 4–16 个握手工作线程处理，同步设置 TCP `listen` backlog），超出的计入 `cubestor_nbd_handshake_rejected_total` |
-| 每个连接的选项个数 | 最多 32 |
+| 每个连接的选项个数 | 最多 32（首次成功执行 `NBD_OPT_LIST` 时一次性追加 `4 * 导出数` 个选项额度） |
+| 单个选项载荷长度 | 最大 16 KiB |
 | 选项里的字符串 | 最长 4096 字节 |
 | 单次请求载荷 | 最大 64 MiB |
 | 传输阶段超时 | 进入传输后清掉握手超时 |
@@ -29,7 +30,7 @@ NBD 前端使用 Fixed Newstyle，默认监听 `127.0.0.1:10809`。
 | --- | --- |
 | `NBD_OPT_EXPORT_NAME` | 旧式，选定导出后直接进入传输 |
 | `NBD_OPT_ABORT` | 回复 ACK 并断开 |
-| `NBD_OPT_LIST` | 列出后端 `list_exports()` 的名字。这是协议能力，不是 `cubestorcli list` |
+| `NBD_OPT_LIST` | 列出后端 `list_exports()` 的名字。这是协议能力，不是 `cubestorcli list`，同一连接只能成功一次 |
 | `NBD_OPT_INFO` | 返回导出大小、传输 flag、块大小。之后仍可 `GO` |
 | `NBD_OPT_GO` | 选定导出并进入传输。未知名字返回 `NBD_REP_ERR_UNKNOWN` |
 | `NBD_OPT_STRUCTURED_REPLY` | 打开结构化回复。同一连接只能成功一次 |
