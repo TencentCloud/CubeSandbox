@@ -88,7 +88,6 @@ pub struct ChildReport {
     /// child never reached stays 0.
     pub open_ns: u64,
     pub truncate_ns: u64,
-    pub fsync_ns: u64,
     /// From entering the dump to the report being sent.
     pub total_ns: u64,
 }
@@ -172,8 +171,7 @@ impl WriteStats {
             Some(us) => format!("<={us}us"),
             None => format!(">={}us", 1u64 << (WRITE_LAT_BUCKETS - 1)),
         };
-        // Bytes per write-time: the device-side throughput, excluding
-        // scan / fsync time.
+        // Throughput over time spent in pwrite only.
         let mib_s = if self.total_ns > 0 {
             self.bytes as f64 / (1024.0 * 1024.0) / (self.total_ns as f64 / 1e9)
         } else {
@@ -213,12 +211,10 @@ impl ChildReport {
     /// Write latency plus per-phase timings, for the reaper's log.
     pub fn stats_summary(&self) -> String {
         format!(
-            "{}; phases: open {} us, truncate {} us, fsync {} us, \
-             child total {} us",
+            "{}; phases: open {} us, truncate {} us, child total {} us",
             self.writes.summary(),
             self.open_ns / 1000,
             self.truncate_ns / 1000,
-            self.fsync_ns / 1000,
             self.total_ns / 1000,
         )
     }
@@ -616,20 +612,12 @@ unsafe fn child_dump(
         }
     }
 
-    // fsync(2) on a large memory image can block for seconds; check the
-    // cancel flag one last time before entering it, since the syscall
-    // itself is uninterruptible from user space.
+    // Honor cancellation that arrived during the final write.
     if plan.cancel.is_cancelled() {
         libc::close(fd);
         return Err(CANCEL_EXIT_CODE);
     }
-    let t = now_ns();
-    let rc = libc::fsync(fd);
-    report.fsync_ns = now_ns().saturating_sub(t);
-    if rc < 0 {
-        libc::close(fd);
-        return Err(15);
-    }
+    // Like inline snapshots, leave memory image flushing to the caller.
     libc::close(fd);
 
     Ok(())
@@ -844,7 +832,7 @@ mod tests {
         assert_eq!(w.hist.iter().sum::<u64>(), w.count);
         assert!(w.min_ns <= w.max_ns && w.max_ns <= w.total_ns);
         assert_eq!(w.max_len, payload.len() as u64);
-        assert!(status.child.total_ns >= w.total_ns + status.child.fsync_ns);
+        assert!(status.child.total_ns >= w.total_ns);
 
         let got = fs::read(&plan.memory_image).expect("read dumped memory");
         assert_eq!(got, payload);
