@@ -12833,27 +12833,33 @@ fn cmd_stats(args: &[String]) {
     }
 }
 
+// Parse only the leading fields. A message or volume name may itself contain
+// "code=" or "errno=". Unknown wire names still carry a useful errno.
+fn parse_control_error(line: &str) -> Option<CliFailure> {
+    let (code, rest) = if let Some(fields) = line.strip_prefix("code=") {
+        let (name, rest) = fields.split_once(' ')?;
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return None;
+        }
+        (ErrorCode::from_wire_name(name), rest)
+    } else {
+        (None, line)
+    };
+    let (number, message) = rest.strip_prefix("errno=")?.split_once(' ')?;
+    let errno = number.parse::<i32>().ok()?;
+    (errno > 0).then(|| (code, errno, message.trim().to_string()))
+}
+
 fn validate_control_response(unix: &str, text: &str) -> Result<(), CliFailure> {
     if let Some(rest) = text.strip_prefix("error ") {
-        let rest = rest.trim();
-        // Only a structured field before errno identifies a marked volume.
-        // Never infer the code from an I/O error message or a volume name.
-        let (code, rest) = match rest.strip_prefix("code=").and_then(|s| s.split_once(' ')) {
-            Some((value, tail)) if value == ErrorCode::VolumeWriteErrorSeen.as_str() => {
-                (Some(ErrorCode::VolumeWriteErrorSeen), tail)
-            }
-            _ => (None, rest),
-        };
-        if let Some(after) = rest.strip_prefix("errno=") {
-            if let Some((errno_str, msg)) = after.split_once(' ') {
-                if let Ok(errno) = errno_str.parse::<i32>() {
-                    if errno > 0 {
-                        return Err((code, errno, msg.trim().to_string()));
-                    }
-                }
-            }
-        }
-        return Err((None, libc::EIO, rest.to_string()));
+        let line = rest.trim();
+        return Err(
+            parse_control_error(line).unwrap_or_else(|| (None, libc::EIO, line.to_string()))
+        );
     }
     if !text.starts_with("ok\n") {
         return Err((
@@ -15186,7 +15192,13 @@ end
         let server = thread::spawn(move || {
             let (mut wrong, _) = listener.accept().unwrap();
             assert_eq!(wrong.read(&mut [0]).unwrap(), 0);
-            for reply in ["ok\nend\n", "error errno=28 write failed\n", "ok\n"] {
+            for reply in [
+                "ok\nend\n",
+                "error errno=28 write failed\n",
+                "error code=VOLUME_NOT_FOUND errno=2 vol: not attached\n",
+                "error code=FUTURE_CODE_2 errno=28 vol: disk full\n",
+                "ok\n",
+            ] {
                 let (mut sock, _) = listener.accept().unwrap();
                 let mut command = [0; b"CHECK_WRITE vol\n".len()];
                 sock.read_exact(&mut command).unwrap();
@@ -15208,6 +15220,18 @@ end
             libc::ENOSPC
         );
         assert_eq!(
+            try_check_write(control, "vol", process::id()).unwrap_err(),
+            (
+                Some(ErrorCode::VolumeNotFound),
+                libc::ENOENT,
+                "vol: not attached".into()
+            )
+        );
+        assert_eq!(
+            try_check_write(control, "vol", process::id()).unwrap_err(),
+            (None, libc::ENOSPC, "vol: disk full".into())
+        );
+        assert_eq!(
             try_check_write(control, "vol", process::id())
                 .unwrap_err()
                 .1,
@@ -15215,6 +15239,29 @@ end
         );
         server.join().unwrap();
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn control_response_recognizes_only_structured_error_fields() {
+        let parse = |line: &str| {
+            validate_control_response("/run/test.sock", &format!("error {line}\n")).unwrap_err()
+        };
+        for line in [
+            "code= errno=2 empty code",
+            "code=bad-name errno=2 invalid code",
+            "code=VOLUME_WRITE_ERROR_SEEN missing errno",
+            "code=VOLUME_WRITE_ERROR_SEEN errno=0 invalid errno",
+            "code=VOLUME_WRITE_ERROR_SEEN errno=-1 invalid errno",
+            "code=VOLUME_WRITE_ERROR_SEEN errno=2147483648 overflow",
+            "code=UNKNOWN code=VOLUME_WRITE_ERROR_SEEN errno=5 duplicate code",
+        ] {
+            assert_eq!(parse(line), (None, libc::EIO, line.to_string()));
+        }
+        let message = "code=VOLUME_WRITE_ERROR_SEEN errno=5 in message";
+        assert_eq!(
+            parse(&format!("errno=2 {message}")),
+            (None, libc::ENOENT, message.to_string())
+        );
     }
 
     #[test]
