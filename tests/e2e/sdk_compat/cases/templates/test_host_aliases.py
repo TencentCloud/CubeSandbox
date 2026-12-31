@@ -25,9 +25,21 @@ from cubesandbox._exceptions import ApiError, TemplateNotFoundError
 
 from cases.templates.test_alias import DEFAULT_IMAGE
 from framework.build_throttle import template_build_slot
+from framework.capabilities import (
+    NETWORK_ALLOW_DENY,
+    NETWORK_DNS_ALLOW,
+    require_capabilities,
+)
 from framework.lifecycle import (
     MIN_DATA_PLANE_PROBE_TIMEOUT,
     wait_until_sandbox_data_plane_ready,
+)
+from framework.network_probe import (
+    TCP_TARGET_IP,
+    TCP_TARGET_PORT,
+    assert_tcp_blocked,
+    assert_tcp_reachable,
+    tcp_probe_command,
 )
 from framework.parallel import scale_timeout_for_xdist
 
@@ -284,4 +296,92 @@ def test_template_hosts_survive_a_shared_rootfs_artifact(
         for sandbox in sandboxes:
             _kill(sandbox)
         for template_id in template_ids:
+            _delete_template(template_id, cfg)
+
+
+@pytest.mark.network
+@pytest.mark.requires_internet
+@pytest.mark.requires_capability(NETWORK_ALLOW_DENY)
+@pytest.mark.requires_capability(NETWORK_DNS_ALLOW)
+def test_template_hosts_skip_dns_learning_under_deny_all(
+    sdk_backend, sdk_e2e_config
+):
+    """``/etc/hosts`` resolves locally without DNS, so domain allow_out never learns it.
+
+    With ``allow_internet_access=False`` and ``allow_out=["alias.internal"]``,
+    resolving ``alias.internal`` hits ``/etc/hosts`` locally and bypasses the
+    DNS query path CubeVS learns from, so connecting to ``alias.internal`` stays
+    blocked until the literal IP is allowed.
+    """
+    _require_cubesandbox(sdk_backend)
+    require_capabilities(sdk_backend, NETWORK_ALLOW_DENY, NETWORK_DNS_ALLOW)
+    cfg = _cfg(sdk_e2e_config)
+    alias = "alias.internal"
+    template_id = None
+    sandbox_domain = None
+    sandbox_ip = None
+    try:
+        template_id = _build_with_hosts(
+            cfg,
+            [{"ip": TCP_TARGET_IP, "hostnames": [alias]}],
+            label="hosts_skip_dns_learning",
+        )
+
+        sandbox_domain = Sandbox.create(
+            template=template_id,
+            timeout=_SANDBOX_TTL_SECONDS,
+            allow_internet_access=False,
+            network={"allow_out": [alias], "deny_out": ["0.0.0.0/0"]},
+            config=cfg,
+        )
+        hosts = _read_etc_hosts(sandbox_domain)
+        assert f"{TCP_TARGET_IP} {alias}" in hosts, hosts
+
+        resolved = sandbox_domain.commands.run(
+            f"python3 -c \"import socket; print(socket.gethostbyname({alias!r}))\"",
+            timeout=sdk_e2e_config.command_timeout,
+        )
+        assert resolved.exit_code == 0, (
+            f"{alias} did not resolve locally: {resolved.stderr!r}"
+        )
+        assert resolved.stdout.strip() == TCP_TARGET_IP, resolved.stdout
+
+        blocked = sandbox_domain.commands.run(
+            tcp_probe_command(
+                alias,
+                port=TCP_TARGET_PORT,
+                timeout=sdk_e2e_config.network_probe_timeout,
+            ),
+            timeout=sdk_e2e_config.command_timeout,
+        )
+        assert_tcp_blocked(blocked, alias, TCP_TARGET_PORT)
+
+        _kill(sandbox_domain)
+        sandbox_domain = None
+
+        sandbox_ip = Sandbox.create(
+            template=template_id,
+            timeout=_SANDBOX_TTL_SECONDS,
+            allow_internet_access=False,
+            network={"allow_out": [TCP_TARGET_IP], "deny_out": ["0.0.0.0/0"]},
+            config=cfg,
+        )
+        hosts_ip = _read_etc_hosts(sandbox_ip)
+        assert f"{TCP_TARGET_IP} {alias}" in hosts_ip, hosts_ip
+
+        reachable = sandbox_ip.commands.run(
+            tcp_probe_command(
+                alias,
+                port=TCP_TARGET_PORT,
+                timeout=sdk_e2e_config.network_probe_timeout,
+            ),
+            timeout=sdk_e2e_config.command_timeout,
+        )
+        assert_tcp_reachable(reachable, alias, TCP_TARGET_PORT)
+    finally:
+        if sandbox_domain is not None:
+            _kill(sandbox_domain)
+        if sandbox_ip is not None:
+            _kill(sandbox_ip)
+        if template_id:
             _delete_template(template_id, cfg)
