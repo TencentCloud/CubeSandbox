@@ -112,7 +112,8 @@ Token 值不会出现在日志中。
 ## 与其他网络策略组合使用
 
 `allow_public_traffic` 控制**入站**：沙箱公网 URL 的访问权限。
-与以下能力**正交**，可独立或叠加使用：
+该设置在创建时确定，之后锁定：网络更新不会改变它，因此 fork 与 clone
+与原沙箱保持一致的私有性。与以下能力**正交**，可独立或叠加使用：
 
 - [网络策略](/zh/guide/network-policy) —— 出站 CIDR 白/黑名单
   （`allow_out` / `deny_out`、`allow_internet_access`）。

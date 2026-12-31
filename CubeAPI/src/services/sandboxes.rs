@@ -1038,6 +1038,10 @@ impl SandboxService {
     /// all-empty body is legal and clears the policy, which is why the mapper's
     /// "nothing set" `None` is turned back into a default config rather than
     /// treated as "no change".
+    ///
+    /// Inbound access is create-only. `allowPublicTraffic` and `maskRequestHost`
+    /// may still appear in the body for compatibility; CubeMaster keeps the
+    /// create-time values in the stored spec and does not rewrite the live route.
     pub async fn update_network(
         &self,
         sandbox_id: &str,

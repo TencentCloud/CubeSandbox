@@ -321,8 +321,12 @@ func (s *Sandbox) SetTimeout(ctx context.Context, timeout time.Duration) error {
 
 // UpdateNetwork replaces the sandbox's egress policy.
 //
-// network is the complete desired policy, not a patch: a field left at its zero
-// value clears whatever the sandbox currently has.
+// network is the complete desired egress policy, not a patch: a field left at
+// its zero value clears whatever the sandbox currently has. The inbound-only
+// fields AllowPublicTraffic and MaskRequestHost are create-only: they are still
+// accepted on the wire for compatibility but ignored by this call, so their
+// create-time values stay unchanged. Sending nothing but those fields is an
+// empty policy and clears the egress rules.
 //
 // The new policy applies to established connections as well as new ones — a
 // connection it no longer permits is reset rather than left running.

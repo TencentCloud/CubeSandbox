@@ -18,12 +18,16 @@ import pytest
 
 from framework.assertions import assert_command_ok
 from framework.capabilities import (
+    FORK,
     NETWORK_ALLOW_DENY,
     NETWORK_DNS_ALLOW,
     NETWORK_DYNAMIC_UPDATE,
+    NETWORK_MASK_REQUEST_HOST,
+    NETWORK_PUBLIC_ACCESS,
     PAUSE_RESUME,
     ROLLBACK_CLONE,
 )
+from framework.cleanup import safe_kill
 from framework.lifecycle import (
     wait_until_data_plane_ready,
     wait_until_paused,
@@ -32,12 +36,18 @@ from framework.lifecycle import (
 from framework.network_probe import (
     ALTERNATE_TCP_TARGET_IP,
     TCP_TARGET_IP,
+    TRAFFIC_ACCESS_TOKEN_HEADERS,
+    assert_forbidden,
+    assert_public_response,
     assert_tcp_blocked,
     assert_tcp_reachable,
+    get_public_url,
+    public_url,
     require_conclusive_flow_outcome,
     start_established_flow,
     tcp_probe_command,
     wait_established_flow_outcome,
+    wait_for_public_response,
 )
 
 pytestmark = [
@@ -52,6 +62,11 @@ pytestmark = [
 
 DNS_LEARN_DOMAIN = os.environ.get("SDK_E2E_DNS_ALLOW_DOMAIN", "example.com")
 DNS_LEARN_PORT = int(os.environ.get("SDK_E2E_DNS_ALLOW_TCP_PORT", "443"))
+
+# Create-only inbound settings. A network update must ignore both of them, so
+# forks and clones keep the values the sandbox was created with.
+INBOUND_MASK = "localhost:${PORT}"
+UPDATED_INBOUND_MASK = "other.example"
 
 
 def probe(sdk_sandbox, sdk_e2e_config, target: str, port: int | None = None):
@@ -453,3 +468,117 @@ def test_repeated_updates_converge(sdk_sandbox, sdk_e2e_config):
         ALTERNATE_TCP_TARGET_IP,
     )
     assert_tcp_blocked(probe(sdk_sandbox, sdk_e2e_config, TCP_TARGET_IP), TCP_TARGET_IP)
+
+
+@pytest.mark.requires_capability(NETWORK_PUBLIC_ACCESS)
+@pytest.mark.requires_capability(NETWORK_MASK_REQUEST_HOST)
+@pytest.mark.requires_capability(FORK)
+@pytest.mark.sandbox_create_options(
+    network={"allow_public_traffic": False, "mask_request_host": INBOUND_MASK}
+)
+def test_egress_update_keeps_private_fork_private(sdk_sandbox, sdk_e2e_config):
+    """An egress update must not produce a public fork (GHSA-hrph-w9wm-p3hg).
+
+    Inbound access is create-only. Sending allow_public_traffic=True and a
+    different mask_request_host on the update must not open the running sandbox
+    or its fork, nor change the fork's create-time settings.
+    """
+    url = public_url(sdk_sandbox)
+    assert sdk_sandbox.traffic_access_token(), (
+        "restricted public access should issue a traffic token"
+    )
+    assert_forbidden(get_public_url(url), "missing traffic token before update")
+
+    sdk_sandbox.update_network(
+        network={
+            "deny_out": ["203.0.113.7/32"],
+            "allow_public_traffic": True,
+            "mask_request_host": UPDATED_INBOUND_MASK,
+        }
+    )
+    assert_forbidden(get_public_url(url), "missing traffic token after update")
+
+    forks: list = []
+    cleanup_errors: list[str] = []
+    try:
+        results = sdk_sandbox.fork(count=1)
+        assert len(results) == 1, f"expected 1 fork result, got {len(results)}"
+        fork, err = results[0]
+        assert err is None, f"fork failed: {err!r}"
+        assert fork is not None
+        forks.append(fork)
+
+        fork_token = fork.traffic_access_token()
+        assert fork_token, "a fork of a private sandbox must get its own traffic token"
+        fork_network = fork.info().raw.get("network") or {}
+        assert fork_network.get("allowPublicTraffic") is False, (
+            f"fork must inherit the create-time private setting: {fork_network!r}"
+        )
+        assert fork_network.get("maskRequestHost") == INBOUND_MASK, (
+            f"fork must inherit the create-time mask, not the update body: {fork_network!r}"
+        )
+        fork_url = public_url(fork)
+        assert_forbidden(get_public_url(fork_url), "fork without traffic token")
+        assert_public_response(
+            wait_for_public_response(
+                fork_url, headers={TRAFFIC_ACCESS_TOKEN_HEADERS[0]: fork_token}
+            )
+        )
+    finally:
+        for fork in forks:
+            cleanup_errors.extend(safe_kill(fork, sdk_e2e_config))
+        cleanup_errors.extend(safe_kill(sdk_sandbox, sdk_e2e_config))
+    assert not cleanup_errors, f"sandbox cleanup failed: {cleanup_errors!r}"
+
+
+@pytest.mark.requires_capability(NETWORK_PUBLIC_ACCESS)
+@pytest.mark.requires_capability(NETWORK_MASK_REQUEST_HOST)
+@pytest.mark.requires_capability(ROLLBACK_CLONE)
+@pytest.mark.sandbox_create_options(
+    network={"allow_public_traffic": False, "mask_request_host": INBOUND_MASK}
+)
+def test_clone_after_update_keeps_private_inbound_settings(
+    sdk_sandbox, sdk_e2e_config
+):
+    """A clone must inherit the create-time inbound settings, not the update body.
+
+    Clone replays the spec Master stored, so this covers the same create-only
+    contract for the clone path (GHSA-hrph-w9wm-p3hg).
+    """
+    url = public_url(sdk_sandbox)
+    token = sdk_sandbox.traffic_access_token()
+    assert token, "restricted public access should issue a traffic token"
+    assert_forbidden(get_public_url(url), "missing traffic token before update")
+
+    sdk_sandbox.update_network(
+        network={
+            "deny_out": ["203.0.113.7/32"],
+            "allow_public_traffic": True,
+            "mask_request_host": UPDATED_INBOUND_MASK,
+        }
+    )
+    assert_forbidden(get_public_url(url), "missing traffic token after update")
+
+    clones = sdk_sandbox.clone(1)
+    try:
+        clone = clones[0]
+        clone_token = clone.traffic_access_token()
+        assert clone_token, "a clone of a private sandbox must get its own traffic token"
+        assert clone_token != token, "a clone must not reuse the source traffic token"
+        clone_network = clone.info().raw.get("network") or {}
+        assert clone_network.get("allowPublicTraffic") is False, (
+            f"clone must inherit the create-time private setting: {clone_network!r}"
+        )
+        assert clone_network.get("maskRequestHost") == INBOUND_MASK, (
+            f"clone must inherit the create-time mask, not the update body: {clone_network!r}"
+        )
+        clone_url = public_url(clone)
+        assert_forbidden(get_public_url(clone_url), "clone without traffic token")
+        assert_public_response(
+            wait_for_public_response(
+                clone_url, headers={TRAFFIC_ACCESS_TOKEN_HEADERS[0]: clone_token}
+            )
+        )
+    finally:
+        for clone in clones:
+            clone.kill()

@@ -125,7 +125,10 @@ pytest --run-e2e -m "lifecycle and slow"
 - **收紧型 update 之后的 clone 不会更宽松** —— 这是 spec 落后时会静默放大权限的方向；
 - **更新后的策略能扛过 pause/resume**，因为 pause 打包读的是 Cubelet 自己的 store，
   不是 network runtime 的 state file；
-- 反复更新可收敛，守住增量 map diff 不漏删、不重复删。
+- 反复更新可收敛，守住增量 map diff 不漏删、不重复删；
+- **出站策略更新后私有沙箱仍保持私有**，其 fork 也一样：入站访问在创建时锁定，
+  更新时即使带上 `allow_public_traffic=True` 也不能取消 traffic token 校验
+  （`network_public_access` + `fork`）。
 
 `cases/network/test_l7_shared_ip.py` 覆盖同一学习地址上的两个身份
 （`network_l7_egress`，仅 CubeSandbox）：

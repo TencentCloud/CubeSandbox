@@ -1325,8 +1325,9 @@ fn default_log_limit() -> i32 {
 
 /// Request body for PUT /sandboxes/{id}/network.
 ///
-/// The body is the complete desired egress policy, not a patch: any field left
-/// out clears what the sandbox currently has.
+/// The body is the complete desired egress policy, not a patch: any egress
+/// field left out clears what the sandbox currently has (see the create-only
+/// inbound exception below).
 ///
 /// The policy fields sit at the top level rather than under `network`, matching
 /// E2B's update endpoint so a client written against either SDK reaches the same
@@ -1345,6 +1346,11 @@ fn default_log_limit() -> i32 {
 /// Failing the request is the only outcome that cannot be mistaken for success.
 /// E2B's own update body carries only `allowOut`, `denyOut`, `rules` and
 /// `allowInternetAccess`, all accepted here, so strictness costs no compatibility.
+/// The two CubeSandbox extensions below are accepted for compatibility with
+/// existing clients, but their values are ignored: inbound access is create-only
+/// and the stored spec keeps its create-time values. `maskRequestHost` is still
+/// validated on update, so an invalid value returns 400. A body carrying only
+/// these extensions is an empty egress policy and clears the egress rules.
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateSandboxNetworkRequest {
@@ -1798,6 +1804,24 @@ mod tests {
         let (internet, net) = update_parts("{}").expect("valid body");
         assert!(internet.is_none());
         assert!(net.is_none());
+    }
+
+    #[test]
+    fn update_network_still_accepts_create_only_inbound_extensions() {
+        // Compatibility: existing CubeSandbox clients may still send these
+        // fields. They must deserialize rather than fail deny_unknown_fields;
+        // CubeMaster ignores the values and keeps the create-time spec.
+        let (_, net) = update_parts(
+            r#"{"denyOut": ["203.0.113.7/32"], "allowPublicTraffic": false, "maskRequestHost": "localhost:${PORT}"}"#,
+        )
+        .expect("create-only extensions remain accepted");
+        let net = net.expect("policy");
+        assert_eq!(net.allow_public_traffic, Some(false));
+        assert_eq!(net.mask_request_host.as_deref(), Some("localhost:${PORT}"));
+        assert_eq!(
+            net.deny_out.as_deref(),
+            Some(&["203.0.113.7/32".to_string()][..])
+        );
     }
 
     #[test]

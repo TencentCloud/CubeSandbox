@@ -122,7 +122,9 @@ Token values never appear in server logs.
 ## Combining with other network policies
 
 `allow_public_traffic` controls **inbound** access to the sandbox's
-public URL. It is orthogonal to:
+public URL. It is set at create time and locked afterwards: a network
+update never changes it, so forks and clones stay as private as the source.
+It is orthogonal to:
 
 - [Network Policy](/guide/network-policy) — outbound CIDR
   allow/deny lists (`allow_out` / `deny_out`,

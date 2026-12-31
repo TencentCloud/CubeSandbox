@@ -141,7 +141,11 @@ running sandbox (`network_dynamic_update`, CubeSandbox only):
 - **the updated policy surviving pause/resume**, since pause packages the sandbox
   from Cubelet's own store rather than from the network runtime state file;
 - converging under repeated updates, guarding the incremental map diff against
-  leaked or double-freed entries.
+  leaked or double-freed entries;
+- **an egress update leaving a private sandbox private**, including a fork of
+  that sandbox: inbound access is create-only, so sending
+  `allow_public_traffic=True` on the update must not drop the traffic token
+  requirement (`network_public_access` + `fork`).
 
 The established-connection cases use the guest-side holder in
 `framework/network_probe.py`, which keeps poking the peer on purpose: a revoked

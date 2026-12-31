@@ -312,7 +312,7 @@ If the same IP/CIDR appears in both plain `allow_out` and an L7 rule target, Cub
 
 ## Updating the policy of a running sandbox
 
-`PUT /sandboxes/{sandboxID}/network` replaces the egress policy of a sandbox that is already running. The body is the same `network` object accepted at create time, and it is a **replacement, not a patch**: a field you leave out is cleared.
+`PUT /sandboxes/{sandboxID}/network` replaces the egress policy of a sandbox that is already running. The body is the same `network` object accepted at create time, and it is a **replacement, not a patch** for egress fields: an egress field you leave out is cleared (the inbound-only exception is described below).
 
 ```bash
 curl -X PUT "$CUBE_API/sandboxes/$SANDBOX_ID/network" \
@@ -327,6 +327,8 @@ There is no shorter way around this: `denyOut` is cleared on omission too, so sw
 :::
 
 The policy fields sit at the top level here, not under `network` as they do when creating a sandbox. That matches E2B's update endpoint, so a client written against either SDK reaches the same wire format; E2B's own create nests them the same way ours does, so the asymmetry is upstream's rather than ours. `allowPublicTraffic` and `maskRequestHost` are CubeSandbox extensions that E2B's update schema does not carry.
+
+Inbound access is the exception to the replacement rule: `allowPublicTraffic` and `maskRequestHost` are **create-only**, and an update does not rewrite the running sandbox's CubeProxy route. The update body still accepts them for compatibility with existing CubeSandbox clients, but ignores their values — sending them explicitly changes nothing, and leaving them out does not clear them. `maskRequestHost` is still validated on update, so an invalid value returns 400. The create-time values stay in the canonical spec, so forks and clones inherit the same inbound access as the running sandbox — a private sandbox does not silently produce a public fork. Resume keeps the live CubeProxy route. Note that a body containing **only** these ignored extensions is an empty egress policy, so it clears the egress rules just like `{}`.
 
 `rules` accepts either shape: CubeEgress's list of rules, or E2B's `{host: [{transform: {headers: {...}}}]}` mapping. The list stays canonical, because E2B's mapping cannot express a deny verdict, an audit level, or any match beyond the host — sending our rules in that shape would silently drop them. An E2B mapping is converted to equivalent allow-and-inject rules named `e2b-transform-<host>`.
 
