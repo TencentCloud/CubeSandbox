@@ -11,6 +11,16 @@ const EXTERNAL_BLOG_SLUGS = [
   'blog/posts/2026-05-22-cube-pvm-on-opencloudos9'
 ]
 
+const NOINDEX_ONLY_SLUGS = [
+  'github'
+]
+
+const GITHUB_REPO_URL = 'https://github.com/TencentCloud/CubeSandbox'
+
+function matchesSlug(path, slugs) {
+  return slugs.some((slug) => path === slug || path.endsWith(`/${slug}`))
+}
+
 export function normalizeSitemapPath(url) {
   return String(url || '')
     .replace(/^https?:\/\/[^/]+/i, '')
@@ -22,7 +32,8 @@ export function normalizeSitemapPath(url) {
 export function shouldDropFromSitemap(url) {
   const path = normalizeSitemapPath(url)
   if (path === '404' || path.endsWith('/404')) return true
-  return EXTERNAL_BLOG_SLUGS.some((slug) => path === slug || path.endsWith(`/${slug}`))
+  if (matchesSlug(path, NOINDEX_ONLY_SLUGS)) return true
+  return matchesSlug(path, EXTERNAL_BLOG_SLUGS)
 }
 
 export function pageToCleanPath(relativePath) {
@@ -53,10 +64,26 @@ export function counterpartExists(relativePath) {
 export function shouldOfferMarkdown(relativePath) {
   if (relativePath.includes('_template')) return false
   const clean = relativePath.replace(/\.md$/i, '')
-  return !EXTERNAL_BLOG_SLUGS.some((slug) => clean === slug || clean.endsWith(`/${slug}`))
+  if (matchesSlug(clean, NOINDEX_ONLY_SLUGS)) return false
+  return !matchesSlug(clean, EXTERNAL_BLOG_SLUGS)
 }
 
 export function crawlerHeadTags({ relativePath }) {
+  const cleanSlug = relativePath.replace(/\.md$/i, '')
+  if (matchesSlug(cleanSlug, NOINDEX_ONLY_SLUGS)) {
+    const tags = [
+      ['meta', { name: 'robots', content: 'noindex, nofollow' }]
+    ]
+    if (cleanSlug === 'github') {
+      tags.push([
+        'noscript',
+        {},
+        `<meta http-equiv="refresh" content="3;url=${GITHUB_REPO_URL}">`
+      ])
+    }
+    return tags
+  }
+
   const cleanPath = pageToCleanPath(relativePath)
   const canonical = `${SITE_ORIGIN}${cleanPath === '/' ? '/' : cleanPath}`
   const tags = [
