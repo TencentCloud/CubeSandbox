@@ -52,6 +52,155 @@ func TestRunWarmupCompletesBeforeBenchmark(t *testing.T) {
 	}
 }
 
+func TestBenchOneCreateLatencyIncludesResponseBody(t *testing.T) {
+	const bodyDelay = 75 * time.Millisecond
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		time.Sleep(bodyDelay)
+		fmt.Fprint(w, `{"sandboxID":"sb-delayed"}`)
+	}))
+	defer server.Close()
+
+	cfg := &Config{
+		Mode:           "create-only",
+		APIURL:         server.URL,
+		requestBody:    []byte(`{}`),
+		requestHeaders: map[string]string{},
+	}
+	result := benchOne(server.Client(), cfg, 1)
+	if result.Err != "" {
+		t.Fatalf("benchOne returned error: %s", result.Err)
+	}
+	if result.CreateMs < float64(bodyDelay.Milliseconds()) {
+		t.Fatalf("CreateMs=%f, want at least %dms", result.CreateMs, bodyDelay.Milliseconds())
+	}
+}
+
+func TestBenchOneRejectsMissingSandboxID(t *testing.T) {
+	for _, body := range []string{`{}`, `null`, `{"sandboxID":""}`, `{"sandboxID":null}`, `{"sandboxID":"  "}`} {
+		t.Run(body, func(t *testing.T) {
+			deleteCalled := false
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodDelete {
+					deleteCalled = true
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusCreated)
+				fmt.Fprint(w, body)
+			}))
+			defer server.Close()
+			cfg := &Config{
+				Mode:           "create-delete",
+				APIURL:         server.URL,
+				requestBody:    []byte(`{}`),
+				requestHeaders: map[string]string{},
+			}
+			result := benchOne(server.Client(), cfg, 1)
+			if result.Err != "create response missing sandboxID" {
+				t.Fatalf("Err=%q, want missing sandboxID error", result.Err)
+			}
+			if deleteCalled {
+				t.Fatal("DELETE must not be called when create response lacks sandboxID")
+			}
+		})
+	}
+}
+
+func TestBenchOneRejectsTruncatedAndOversizedCreateBody(t *testing.T) {
+	t.Run("truncated", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprint(w, `{"sandboxID":`)
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					conn.Close()
+				}
+			}
+		}))
+		defer server.Close()
+		cfg := &Config{
+			Mode:           "create-only",
+			APIURL:         server.URL,
+			requestBody:    []byte(`{}`),
+			requestHeaders: map[string]string{},
+		}
+		result := benchOne(server.Client(), cfg, 1)
+		if !strings.HasPrefix(result.Err, "create response body:") {
+			t.Fatalf("Err=%q, want create response body error", result.Err)
+		}
+	})
+
+	t.Run("oversized", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			chunk := bytes.Repeat([]byte("a"), 64*1024)
+			for i := 0; i <= maxRespBodyBytes/len(chunk); i++ {
+				_, _ = w.Write(chunk)
+			}
+		}))
+		defer server.Close()
+		cfg := &Config{
+			Mode:           "create-only",
+			APIURL:         server.URL,
+			requestBody:    []byte(`{}`),
+			requestHeaders: map[string]string{},
+		}
+		result := benchOne(server.Client(), cfg, 1)
+		if !strings.Contains(result.Err, "exceeds") {
+			t.Fatalf("Err=%q, want oversized create body error", result.Err)
+		}
+	})
+}
+
+func TestBenchOneDeleteEscapesTrimmedSandboxIDAndDrainsBody(t *testing.T) {
+	const bodyDelay = 50 * time.Millisecond
+	var gotEscapedPath string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprint(w, `{"sandboxID":" sb/1?x=1 "}`)
+		case http.MethodDelete:
+			gotEscapedPath = r.URL.EscapedPath()
+			w.WriteHeader(http.StatusOK)
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			time.Sleep(bodyDelay)
+			fmt.Fprint(w, `{"deleted":true}`)
+		}
+	}))
+	defer server.Close()
+
+	cfg := &Config{
+		Mode:           "create-delete",
+		APIURL:         server.URL,
+		requestBody:    []byte(`{}`),
+		requestHeaders: map[string]string{},
+	}
+	result := benchOne(server.Client(), cfg, 1)
+	if result.Err != "" {
+		t.Fatalf("benchOne returned error: %s", result.Err)
+	}
+	wantPath := "/sandboxes/sb%2F1%3Fx=1"
+	if gotEscapedPath != wantPath {
+		t.Fatalf("DELETE escaped path=%q, want %q", gotEscapedPath, wantPath)
+	}
+	if result.DeleteMs < float64(bodyDelay.Milliseconds()) {
+		t.Fatalf("DeleteMs=%f, want at least %dms", result.DeleteMs, bodyDelay.Milliseconds())
+	}
+}
+
 func TestBenchOneSendsHostMountMetadata(t *testing.T) {
 	rawHostMount := `[
 		{"hostPath":"/tmp/data","mountPath":"/mnt/data","readOnly":false}
