@@ -787,6 +787,7 @@ func buildEvacuationRequest(
 		constants.CubeAnnotationRootfsGeneration,
 		constants.CubeAnnotationRestoreRootfsOnly,
 		constants.CubeAnnotationJFSTemplateVariantID,
+		constants.CubeAnnotationComponentCubeKernelVersion,
 	} {
 		delete(req.Annotations, key)
 	}

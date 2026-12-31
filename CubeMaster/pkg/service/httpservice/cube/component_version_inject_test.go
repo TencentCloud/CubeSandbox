@@ -13,6 +13,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/templatecenter"
+	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
 )
 
 func TestInjectReplicaComponentVersionAnnotationsIncludesShim(t *testing.T) {
@@ -123,5 +124,114 @@ func TestSnapshotEnvironmentPreservesInheritedOverrides(t *testing.T) {
 		}
 		require.Equal(t, want, req.CreateTimeEnvVars["SSL_CERT_FILE"])
 		require.Equal(t, "/source", source.CreateTimeEnvVars["SSL_CERT_FILE"])
+	}
+}
+
+func TestBindSnapshotCreateReplicaFsOnlyOmitsKernelVersion(t *testing.T) {
+	oldSource, oldReady := getSnapshotRestoreSourceFn, ensureSnapshotReadyForNewUseFn
+	oldReplica := resolveSnapshotReadyReplicaFn
+	defer func() {
+		getSnapshotRestoreSourceFn, ensureSnapshotReadyForNewUseFn = oldSource, oldReady
+		resolveSnapshotReadyReplicaFn = oldReplica
+	}()
+
+	ensureSnapshotReadyForNewUseFn = func(context.Context, string) error { return nil }
+	resolveSnapshotReadyReplicaFn = func(context.Context, string, string) (templatecenter.ReplicaStatus, error) {
+		return templatecenter.ReplicaStatus{
+			NodeID:            "node-a",
+			GuestImageVersion: "img-1",
+			AgentVersion:      "agent-1",
+			KernelVersion:     "kern-bm",
+			ShimVersion:       "shim-1",
+		}, nil
+	}
+
+	for _, tc := range []struct {
+		name       string
+		mode       snapshotmode.Mode
+		wantKernel string
+	}{
+		{name: "fs_only_omits_kernel", mode: snapshotmode.FsOnly, wantKernel: ""},
+		{name: "full_keeps_kernel", mode: snapshotmode.Full, wantKernel: "kern-bm"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			getSnapshotRestoreSourceFn = func(context.Context, string) (*templatecenter.RestoreSource, error) {
+				return &templatecenter.RestoreSource{
+					SnapshotID:   "snap-1",
+					Backend:      "xfs",
+					Mode:         tc.mode,
+					OriginNodeID: "node-a",
+					OriginNodeIP: "127.0.0.1",
+				}, nil
+			}
+			req := &types.CreateCubeSandboxReq{Annotations: map[string]string{}}
+			require.NoError(t, bindSnapshotCreateReplica(context.Background(), "snap-1", req))
+			require.Equal(t, "img-1", req.Annotations[constants.CubeAnnotationComponentCubeImageVersion])
+			require.Equal(t, "agent-1", req.Annotations[constants.CubeAnnotationComponentCubeAgentVersion])
+			require.Equal(t, "shim-1", req.Annotations[constants.CubeAnnotationComponentCubeShimVersion])
+			require.Equal(t, tc.wantKernel, req.Annotations[constants.CubeAnnotationComponentCubeKernelVersion])
+		})
+	}
+}
+
+func TestDealCubeboxCreateReqSnapshotFsOnlyDropsStoredKernelAnnotation(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		mode       snapshotmode.Mode
+		wantKernel string
+	}{
+		{name: "fs_only_drops_stored_kernel", mode: snapshotmode.FsOnly, wantKernel: ""},
+		{name: "full_keeps_stored_kernel", mode: snapshotmode.Full, wantKernel: "kern-from-source-spec"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			patches := gomonkey.NewPatches()
+			defer patches.Reset()
+			patches.ApplyFunc(templatecenter.GetTemplateRequest, func(context.Context, string) (*types.CreateCubeSandboxReq, error) {
+				return &types.CreateCubeSandboxReq{
+					Backend: "xfs",
+					Annotations: map[string]string{
+						constants.CubeAnnotationComponentCubeKernelVersion: "kern-from-source-spec",
+						constants.CubeAnnotationComponentCubeImageVersion:  "img-1",
+						constants.CubeAnnotationComponentCubeAgentVersion:  "agent-1",
+					},
+				}, nil
+			})
+			patches.ApplyFunc(templatecenter.GetTemplateKind, func(context.Context, string) (string, error) {
+				return templatecenter.TemplateKindSnapshot, nil
+			})
+			patches.ApplyFunc(templatecenter.EnsureTemplateLocalityReady, func(context.Context, string, string) error { return nil })
+
+			oldSource, oldReady := getSnapshotRestoreSourceFn, ensureSnapshotReadyForNewUseFn
+			oldReplica := resolveSnapshotReadyReplicaFn
+			defer func() {
+				getSnapshotRestoreSourceFn, ensureSnapshotReadyForNewUseFn = oldSource, oldReady
+				resolveSnapshotReadyReplicaFn = oldReplica
+			}()
+			getSnapshotRestoreSourceFn = func(context.Context, string) (*templatecenter.RestoreSource, error) {
+				return &templatecenter.RestoreSource{
+					SnapshotID:   "snap-1",
+					Backend:      "xfs",
+					Mode:         tc.mode,
+					OriginNodeID: "node-a",
+					OriginNodeIP: "127.0.0.1",
+				}, nil
+			}
+			ensureSnapshotReadyForNewUseFn = func(context.Context, string) error { return nil }
+			resolveSnapshotReadyReplicaFn = func(context.Context, string, string) (templatecenter.ReplicaStatus, error) {
+				return templatecenter.ReplicaStatus{
+					NodeID:            "node-a",
+					GuestImageVersion: "img-1",
+					AgentVersion:      "agent-1",
+					KernelVersion:     "kern-from-replica",
+					ShimVersion:       "shim-1",
+				}, nil
+			}
+
+			req := &types.CreateCubeSandboxReq{Annotations: map[string]string{}}
+			require.NoError(t, dealCubeboxCreateReqWithTemplateCenter(context.Background(), "snap-1", req))
+			require.Equal(t, "img-1", req.Annotations[constants.CubeAnnotationComponentCubeImageVersion])
+			require.Equal(t, "agent-1", req.Annotations[constants.CubeAnnotationComponentCubeAgentVersion])
+			require.Equal(t, tc.wantKernel, req.Annotations[constants.CubeAnnotationComponentCubeKernelVersion])
+		})
 	}
 }

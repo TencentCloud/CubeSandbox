@@ -606,9 +606,11 @@ func dealCubeboxCreateReqWithTemplateCenter(ctx context.Context, templateID stri
 		}
 		if src != nil && src.Mode.IsFsOnly() {
 			// The package holds the rootfs only, so the template's recorded
-			// external mounts cannot be honoured. Drop them; the caller's own
-			// declarations are mounted on the guest by Cubelet.
+			// external mounts and source kernel pin cannot be honoured. Drop
+			// them; the caller's mounts and target host's active kernel apply.
 			stripSnapshotExternalMounts(templateReq)
+			delete(templateReq.Annotations, constants.CubeAnnotationComponentCubeKernelVersion)
+			delete(reqInOut.Annotations, constants.CubeAnnotationComponentCubeKernelVersion)
 		} else if err := reconcileSnapshotPluginVolumes(templateID, reqInOut, templateReq); err != nil {
 			return err
 		}
@@ -1099,6 +1101,11 @@ func bindSnapshotCreateReplicaWithPlacement(ctx context.Context, snapshotID stri
 	if resolved := templateResolveResultFromContext(ctx); resolved != nil {
 		resolved.ChosenReplica = replica
 		resolved.HasChosenReplica = true
+	}
+	if src.Mode.IsFsOnly() {
+		// Filesystem-only cold boot uses the target host's active kernel,
+		// not the origin snapshot's kernel pin.
+		replica.KernelVersion = ""
 	}
 	injectReplicaComponentVersionAnnotations(reqInOut.Annotations, replica)
 	return nil

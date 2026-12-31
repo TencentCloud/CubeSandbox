@@ -465,6 +465,9 @@ func (c *createSandboxContext) bindTemplateReplicaComponentVersions() {
 		return
 	}
 	if ok {
+		if strings.EqualFold(strings.TrimSpace(annotations[constants.CubeAnnotationRestoreRootfsOnly]), "true") {
+			versions.Kernel = ""
+		}
 		applyReplicaComponentVersions(annotations, versions)
 	}
 }

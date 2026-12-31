@@ -821,8 +821,8 @@ func snapshotRestoreMemoryVolURLFromStorageInfo(flowOpts *workflow.CreateContext
 
 // snapshotMetadata is the part of the shim-written metadata.json this package
 // reads. The version fields are the "<dir>/version" strings of the guest
-// artifacts the snapshot was captured from; the container id is the identity of
-// the writable overlay layer inside the captured rootfs.
+// artifacts the snapshot was captured from; KernelVersion is capture-time
+// metadata for full-snapshot compatibility and is not used by cold boot.
 type snapshotMetadata struct {
 	KernelVersion          string `json:"kernel_version,omitempty"`
 	ImageVersion           string `json:"image_version,omitempty"`
