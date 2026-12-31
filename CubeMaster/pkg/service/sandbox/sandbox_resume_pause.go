@@ -835,9 +835,15 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 		}
 	}
 	if err != nil || cubeRsp == nil {
-		if marker != "" && cleanedUp {
-			if revErr := pausesnap.RevertResume(ctx, req.SandboxID, snapID, marker); revErr != nil {
-				log.G(ctx).Warnf("resume %s: revert RESUMING after cleanup failed: %v", req.SandboxID, revErr)
+		if marker != "" && (cleanedUp || result.releasedBeforeDispatch) {
+			revertCtx := ctx
+			if result.releasedBeforeDispatch {
+				var cancel context.CancelFunc
+				revertCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+				defer cancel()
+			}
+			if revErr := pausesnap.RevertResume(revertCtx, req.SandboxID, snapID, marker); revErr != nil {
+				log.G(ctx).Warnf("resume %s: failed to revert RESUMING to READY: %v", req.SandboxID, revErr)
 			}
 		}
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_ReqCubeAPIFailed)
