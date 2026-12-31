@@ -1120,7 +1120,7 @@ via a virtiofs propagation channel.
 | ----- | ---- | ----- | ----------- |
 | name | [string](#string) |  | Unique name for this source, referenced by VolumeMount.name. |
 | host_path | [string](#string) |  | Absolute path of the directory on the host to share. |
-
+| allowed_root | [string](#string) |  | Broadest allowed host-mount prefix containing host_path (set by CubeMaster from extra_conf.allowed_host_mount_prefixes). Cubelet anchors symlink validation at this operator-configured root so symlinks inside the prefix are rejected while symlinked prefix ancestors remain allowed. Optional for rolling upgrades: an older CubeMaster leaves it empty and Cubelet falls back to anchoring at &#34;/&#34;; an older Cubelet ignores this unknown field and keeps mounting host_path. |
 
 
 

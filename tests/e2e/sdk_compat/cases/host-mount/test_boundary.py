@@ -421,7 +421,8 @@ def test_nested_ro_parent_rw_child_writable_when_child_listed_first(
     On a cluster with node-local disks, ``provision_host_dirs`` may create the
     source on one node while a later create is scheduled on another. When the
     scheduled node lacks the source, create fails with Cubelet's
-    ``bind mount ...: No such file or directory``. That is treated as a **pass
+    ``open hostPath ...: no such file or directory`` (older builds:
+    ``bind mount ...: No such file or directory``). That is treated as a **pass
     with a warning** — topology and shared-storage setup are outside this
     regression's scope. Use shared storage at the same path on every node (see
     persistent-storage.md) if the nested assertion must run in multi-node CI.
@@ -769,7 +770,7 @@ def test_overlapping_prefix_symlink_rejected(sdk_backend, sdk_e2e_config):
                 f"expected Cubelet to reject the symlinked path below the "
                 f"broadest prefix, got: {message!r}"
             )
-            assert ALLOWED_PREFIX in message, (
+            assert f'allowed root "{ALLOWED_PREFIX}"' in message, (
                 f"expected Cubelet to anchor at the broadest prefix "
                 f"{ALLOWED_PREFIX!r}, got: {message!r}"
             )
@@ -843,7 +844,7 @@ def test_symlinked_nested_prefix_anchors_at_broadest_prefix(
                 f"expected Cubelet to reject the symlinked nested prefix "
                 f"directory {host_dir!r}, got: {message!r}"
             )
-            assert ALLOWED_PREFIX in message, (
+            assert f'allowed root "{ALLOWED_PREFIX}"' in message, (
                 f"expected CubeMaster to anchor at the broadest prefix "
                 f"{ALLOWED_PREFIX!r}, got: {message!r}"
             )
