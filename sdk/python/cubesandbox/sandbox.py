@@ -1027,9 +1027,11 @@ class Sandbox:
         Checks the control-plane state first so a paused sandbox is answered
         without a data-plane probe (which could wake it). The
         envd /health probe runs only for running/unknown states.
+        The request timeout applies separately to each probe.
         """
         try:
-            state = self.get_info().state
+            info = self.get_info() if request_timeout is None else self._get_info(request_timeout)
+            state = info.state
         except SandboxNotFoundError:
             return False
         if state in ("paused", "pausing"):

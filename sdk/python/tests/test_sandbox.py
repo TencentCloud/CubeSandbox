@@ -1308,6 +1308,22 @@ class TestIsRunning:
         sb._client = httpx.Client(transport=httpx.MockTransport(handler))
         return sb
 
+    @pytest.mark.parametrize("request_timeout, expected", [(None, 7), (0.25, 0.25)])
+    def test_request_timeout_applies_to_both_probes(self, request_timeout, expected):
+        sb = Sandbox(SANDBOX_DATA, config=make_config(request_timeout=7))
+        seen = []
+
+        def handler(request):
+            seen.append(request.extensions["timeout"]["read"])
+            return httpx.Response(204)
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            sb._client = client
+            with patch.object(sb._session, "get", return_value=mock_response(SANDBOX_DATA)) as get:
+                assert sb.is_running(request_timeout=request_timeout) is True
+        assert get.call_args.kwargs["timeout"] == expected
+        assert seen == [expected]
+
     def test_running_state_probes_data_plane_true(self):
         sb = self._sandbox(lambda req: httpx.Response(204))
         with patch.object(sb, "get_info", return_value=self._info("running")):
