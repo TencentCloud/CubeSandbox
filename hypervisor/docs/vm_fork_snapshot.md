@@ -340,7 +340,7 @@ sequenceDiagram
     Child->>Child: close inherited fds
     Child->>Child: open & size image (full: O_CREAT|O_TRUNC; overlay: extend if short)
     Child->>Child: pwrite() each pre-computed ForkRegion
-    Child->>Child: fsync the image
+    Child->>Child: close the image
     Child->>Child: _exit(0)
     Reaper->>Reaper: waitpid(pid)
     Reaper->>API: NotifyEvent::SnapshotComplete / SnapshotFail
@@ -362,8 +362,12 @@ implementation works around this by:
    while vCPUs are still paused, and disarms if the dump fails or is
    cancelled.
 3. In the child, **never** taking a Rust-level lock. The child path
-   is pure `libc` — `open`, `fstat`, `ftruncate`, `pwrite`, `fsync`,
+   is pure `libc` — `open`, `fstat`, `ftruncate`, `pwrite`, `close`,
    `_exit`. No `println!`, no `log` crate, no allocator pressure.
+
+As with inline snapshots, the caller is responsible for flushing the
+memory image. `SnapshotComplete` reports completion of the writes, not
+durability on storage.
 
 ### File descriptor hygiene
 
