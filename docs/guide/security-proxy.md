@@ -24,7 +24,7 @@ The proxy gives you three primary controls, all driven by the same
 rule list attached at sandbox-creation time:
 
 - **Domain filtering** — allow/deny outbound requests by SNI, host,
-  HTTP method, scheme, or exact path.
+  HTTP method, scheme, or path.
 - **Credential injection** — append static headers (typically
   `Authorization: Bearer …`) so the workload never sees the raw
   secret.
@@ -61,8 +61,14 @@ alone is not enough.
 
 ## How it intercepts
 
-CubeEgress runs as a host-network container and binds two TPROXY
-listeners on the sandbox-facing IP — an HTTP listener on 8080 and
+CubeEgress runs as a host-network container in one-click deployments
+and Kubernetes with `cubeNode.hostNetwork=true`; in Kubernetes default
+Pod-network mode (`cubeNode.hostNetwork=false`), it runs as a container
+inside the `cube-node` Pod (sharing the Pod network namespace with
+Cubelet and `cube-dev`) and exposes a dedicated `/metrics` listener on
+`:19091` on `status.podIP` while keeping the `:9091` admin API strictly
+loopback-only. In both modes, it binds two TPROXY listeners on the
+`cube-dev` sandbox-facing gateway IP — an HTTP listener on 8080 and
 an HTTPS listener on 8443. Which traffic reaches each listener is
 decided per-rule by the port/scheme mapping (see
 [Custom L7 ports](#custom-l7-ports)), not by a fixed destination
@@ -476,8 +482,6 @@ Full runtime memory snapshots retain the initialized-environment digest and
 inherit the source sandbox's explicit environment overrides; filesystem-only
 snapshots have no digest. Memory restores with matching values skip `/init`;
 legacy snapshots without a digest and changed sandbox `envs` still initialize.
-Sealed-S3 catalogs reconstructed from object names after a Cubelet restart do
-not recover the digest and therefore use bounded create-time initialization.
 
 **Upgrade Cubelet first**, because it carries the six-second initialization
 budget and rollback fixes. An old Cubelet still uses `150ms x 3` (about 500ms)
@@ -549,13 +553,18 @@ The data plane is split into one file per phase under
 
 | File | Phase | What it does |
 | --- | --- | --- |
-| `cert_signer.lua` | `ssl_certificate_by_lua` | Mints leaf certs for the SNI seen on the wire |
+| `cert_signer.lua` | `init_by_lua` / `ssl_certificate_by_lua` | Loads the root CA and mints leaf certs for the SNI seen on the wire |
+| `init_worker_phase.lua` | `init_worker_by_lua` | Worker startup entry point: seeds the PRNG and calls `bootstrap.run()` |
 | `bootstrap.lua` | `init_worker_by_lua` (worker 0 only) | Pulls initial policies from Cubelet embedded network runtime |
-| `access_phase.lua` | `access_by_lua` | Runs match → action → inject for every request |
+| `bpf_session.lua` | `init_by_lua` / `init_worker_by_lua` / `access_by_lua` (module) | Opens the pinned `ingress_sessions` map read-only, installs BPF seccomp filters, watches for pin replacement, and reads `l3_fallback` |
+| `access_phase.lua` | `access_by_lua` | Runs match → action → inject (and L3 fallback) for every request |
 | `policy.lua` | (module) | In-memory policy store, fed by `admin.lua` and `bootstrap.lua` |
-| `admin.lua` | `content_by_lua` on `:9091` (default; `CUBE_EGRESS_ADMIN_PORT`) | CRUD admin API for policies |
-| `audit.lua` | `log_by_lua` | Writes the JSONL audit line per request |
+| `port_scheme.lua` | (helper) | Validates and expands L7 destination `(port, scheme)` tuples (default `{80/http, 443/https}`) |
+| `admin.lua` | `content_by_lua` on `:9091` (default; `CUBE_EGRESS_ADMIN_PORT`) | Policy CRUD and health admin API |
+| `audit.lua` | `init_by_lua` / `init_worker_by_lua` / `log_by_lua` | Writes JSONL audit lines (`http_request`, `security_event`, `tls_handshake`) |
+| `metrics.lua` | `log_by_lua` / `ssl_certificate_by_lua` / `content_by_lua` (`/metrics`) | Tracks Prometheus counters in `egress_metrics` shared dict and renders `/metrics` (`:9091` and, in Pod-network mode, `:19091`) |
 | `redactor.lua` | (helper) | Scrubs secrets from anything user-visible |
+| `debug_dump.lua` | `access_by_lua` / `header_filter_by_lua` (optional debug) | Dumps request/response headers to stderr when `CUBE_EGRESS_DEBUG_DUMP=1` (off by default) |
 
 `nginx.conf` reaches each of these via `require("…")` from the
 phase block; e.g. the `access_by_lua_block` for both the HTTP and
@@ -672,8 +681,9 @@ restart the unit. The installed systemd start path mounts only the bpffs subdire
 `/sys/fs/bpf/cube-egress` at `/sys/fs/bpf` read-only and grants
 `CAP_SYS_ADMIN` so workers that stay root can look up
 `ingress_sessions`. The start path drops every other capability
-except `NET_ADMIN`, `NET_RAW`, `NET_BIND_SERVICE`, and `CHOWN`.
-Workers stay root, so `SETUID` and `SETGID` are unused. The CA key
+except `NET_ADMIN`, `NET_RAW`, `NET_BIND_SERVICE`, `CHOWN`, and `SETGID`
+(`SETGID` is required because nginx calls `initgroups` even for root
+workers). Workers stay root, so `SETUID` is unused. The CA key
 is `root:8049` mode `0640`; uid 0 can read it as the owner, so
 `DAC_READ_SEARCH` is unused. CubeEgress still runs as root with
 `CAP_SYS_ADMIN`: a compromised CubeEgress process can read the CA

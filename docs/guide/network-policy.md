@@ -22,7 +22,7 @@ flowchart LR
     A[Sandbox process] --> B[TAP device]
     B --> C[CubeVS from_cube]
     C -->|direct L3/L4 egress| D[SNAT + host NIC]
-    C -->|L7_REQUIRED TCP 80/443| E[cube-dev]
+    C -->|L7_REQUIRED TCP rule ports| E[cube-dev]
     E --> F[Host TPROXY]
     F --> G[CubeEgress]
     G --> H[External service]
@@ -56,12 +56,12 @@ CubeVS evaluates the base IP policy in this order:
 
 1. **Platform global denylist (`global_deny_out`)**: evaluated before any sandbox rule:
    - When this node enables global deny enforcement (`common.global_egress_policy.deny_enabled: true`), a `global_deny_out` match rejects the packet immediately — overriding `operator_allow_out`, sandbox `allow_out`, and CubeEgress L7 rules. Only non-matching traffic reaches the sandbox policy.
-2. **Sandbox `allow_out_v3`**: the lookup key is the destination IP, port and protocol, and the longest match wins. If it matches, the packet is allowed. If the matched entry carries the `L7_REQUIRED` flag, the TCP connection is redirected to CubeEgress.
+2. **Sandbox `allow_out_v3`**: the lookup key is the destination IP, port and protocol, and the longest match wins (node-local `operator_allow_out` is merged automatically, and effective sandbox IPv4 DNS TCP/UDP 53 is merged when the policy contains domain `allow_out` entries or L7 domain rules including `*`). If it matches, the packet is allowed. If the matched entry carries the `L7_REQUIRED` flag, the TCP connection is redirected to CubeEgress.
 3. **Sandbox `deny_out`**: if it matches, the packet is rejected. TCP is reset when possible; non-TCP is dropped.
 4. **Default allow if neither matches**: unless `allow_internet_access=false` installed `0.0.0.0/0` in `deny_out`.
 
-::: warning Node-local `operator_allow_out` and DNS grants apply even to offline sandboxes
-Even with `allow_internet_access=false`, Cubelet layers node-local `common.operator_allow_out` entries and effective IPv4 DNS TCP/UDP 53 grants into every sandbox's `allow_out_v3` (while preserving CubeEgress L7 precedence and `global_deny_out` precedence). Review the [platform policy](#platform-global-egress-policy) before relying on strict isolation.
+::: warning Node-local `operator_allow_out` applies even to offline sandboxes; DNS port 53 is opened only for domain rules
+Even with `allow_internet_access=false`, Cubelet layers node-local `common.operator_allow_out` entries into every sandbox's `allow_out_v3` (while preserving CubeEgress L7 precedence and `global_deny_out` precedence). Effective sandbox IPv4 DNS grants (`<resolver>:53:udp` and `<resolver>:53:tcp`) are added **only** when the policy contains domain `allow_out` entries or L7 domain rules (including `*`); pure offline or IP-only sandboxes do not open port 53 automatically. Review the [platform policy](#platform-global-egress-policy) before relying on strict isolation.
 :::
 
 ## Entry limits
@@ -71,7 +71,7 @@ Before changing a sandbox's eBPF maps, CubeVS counts the final unique map keys p
 | Final map counter | Limit |
 | --- | --- |
 | `global_deny_out` / `operator_allow_out`: node-local lists | `512` entries each |
-| `network.allow_out_v3`: allow rows from `allow_out`, effective sandbox IPv4 DNS and `rules[].match.host/sni`: one per IP/CIDR, one per L7 (host, port), one per port-scoped entry | `8192` entries |
+| `network.allow_out_v3`: allow rows from `allow_out`, effective sandbox IPv4 DNS (when domain rules are configured) and `rules[].match.host/sni`: one per IP/CIDR, one per L7 (host, port), one per port-scoped entry | `8192` entries |
 | `network.deny_out`: unique sandbox deny keys, including deny-all when set | `8192` entries |
 | `network.dns_allow`: unique domain keys from `allow_out` (port-scoped domain entries included) plus `rules[].match.host/sni` | `1024` entries |
 
@@ -114,7 +114,7 @@ When `allow_out` contains a DNS name, the request must also establish a deny-all
 
 This is required because domain `allow_out` entries are learned into temporary IP allow entries after DNS A responses. Without a deny-all fallback, unmatched destinations would still be allowed by the default-allow policy, making the domain allow list misleading.
 
-When a sandbox policy includes domain `allow_out` entries or L7 domain rules (`match.sni` / domain `match.host`), Cubelet automatically adds `<resolver>:53:udp` and `<resolver>:53:tcp` for each effective IPv4 DNS resolver on that sandbox (platform default `common.default_dns_servers` or explicitly configured custom resolvers) to the sandbox allow list, and retains them across subsequent domain-policy replacements. Offline or IP-only sandboxes without domain rules do not open port 53 automatically. These entries do not open other ports or override an enabled global deny: when a node enables `common.global_egress_policy.deny_enabled: true`, make sure `common.global_egress_policy.deny_out` does not cover required DNS resolvers. For older sandboxes, see [upgrade compatibility](#upgrade-compatibility).
+When a sandbox policy includes domain `allow_out` entries or L7 domain rules (`match.sni` / domain `match.host`, including catch-all `*`), Cubelet automatically adds `<resolver>:53:udp` and `<resolver>:53:tcp` for each effective IPv4 DNS resolver on that sandbox (platform default `common.default_dns_servers` or explicitly configured custom resolvers) to the sandbox allow list, and retains them across subsequent policy replacements that still contain domain rules. Offline or IP-only sandboxes without domain rules do not open port 53 automatically. These entries do not open other ports or override an enabled global deny: when a node enables `common.global_egress_policy.deny_enabled: true`, make sure `common.global_egress_policy.deny_out` does not cover required DNS resolvers. For older sandboxes, see [upgrade compatibility](#upgrade-compatibility).
 
 ::: warning `/etc/hosts` names are not domain `allow_out` entries
 Template `--host` entries and CubeAPI `hosts` are written to `/etc/hosts`. The sandbox resolves those names locally, so they never produce the DNS A query CubeVS uses to learn an address. Listing the hostname in `allow_out`, in a port-scoped domain entry, or as an L7 `host` / `sni` does not allow traffic to it.
@@ -180,7 +180,7 @@ In strict mode with `allow_internet_access=false`, `0.0.0.0/0` is already instal
 - `name`: human-readable rule name, used for audit and template merging.
 - `match.scheme`: `http` or `https`.
 - `match.sni`: TLS SNI. Supports exact domains, leading `*.` wildcard domains, and standalone `*`.
-- `match.host`: HTTP Host. Supports domains, `host:port`, IPv4, IPv4 CIDR, leading `*.` wildcard domains, and standalone `*`.
+- `match.host`: HTTP Host. Supports domains, `host:port`, a single IPv4 address (including `/32`; wider subnet CIDRs are rejected), leading `*.` wildcard domains, and standalone `*`.
 - `match.method`: list of HTTP methods; methods are ORed.
 - `match.path`: exact by default; one trailing `*` means prefix match, such as `/v1/*`.
 - `action.allow`: `true` allows, `false` rejects.
@@ -265,8 +265,8 @@ L7 target extraction works as follows:
 | --- | --- |
 | `match.sni` | Accepts only valid domains or leading `*.` wildcard domains; lowercases and removes a trailing dot; IPs are not accepted. |
 | `match.host` as `host:port` | Strips the port and keeps the host. |
-| `match.host` as IPv4 | Keeps it as an IP `/32` target. |
-| `match.host` as IPv4 CIDR | Keeps the CIDR. |
+| `match.host` as single IPv4 (including `/32`) | Keeps it as a single-host `/32` IP target. |
+| `match.host` as wider subnet CIDR (such as `/24`, `/8`) | Rejected: subnet CIDRs are not supported for L7 rules; use a single host IP or a domain name. |
 | `match.host` as domain or `*.` wildcard domain | Normalizes it into a lowercase domain target. |
 | Invalid host/SNI | Not programmed as a CubeVS target. |
 
@@ -277,7 +277,7 @@ rules = [
     Rule(match=Match(sni="API.Example.COM."), action=Action(allow=True)),
     Rule(match=Match(host="gateway.example.com:8443"), action=Action(allow=True)),
     Rule(match=Match(host="1.2.3.4:443"), action=Action(allow=True)),
-    Rule(match=Match(host="10.1.2.3/8"), action=Action(allow=True)),
+    Rule(match=Match(host="198.51.100.10/32"), action=Action(allow=True)),
 ]
 ```
 
@@ -287,8 +287,10 @@ extracts targets similar to:
 api.example.com
 gateway.example.com
 1.2.3.4
-10.0.0.0/8
+198.51.100.10/32
 ```
+
+Wider subnet CIDRs (such as `10.0.0.0/24` or `10.1.2.3/8`) are rejected by CubeVS at policy creation or update time.
 
 The difference from plain `allow_out` is that these targets carry the `L7_REQUIRED` flag.
 
@@ -302,13 +304,13 @@ Cubelet embedded network runtime finally programs different sources into differe
 | `allow_out` port-scoped IP (`ip:port:proto`, `ip:icmp`) | `allow_out_v3[ifindex]` as an exact `(ip, port, proto)/56` row | No | Allow only that port and protocol, as plain NAT. |
 | `allow_out` port-scoped domain | `dns_allow[ifindex]` tracking entry; learned IPs as `(ip, port, proto)/56` rows | No | Track matching DNS A queries and allow only that port and protocol on the learned IPs. Needs the same deny-all fallback as any domain. |
 | `allow_out` domain | `dns_allow[ifindex]` | No | Track matching DNS A queries and learn response A records into `allow_out_v3`. Requires `allow_internet_access=false` or explicit `deny_out=["0.0.0.0/0"]` so non-learned IPs are not default-allowed. |
-| `rules[].match.host/sni` IPv4/CIDR | `allow_out_v3[ifindex]` as `(ip, port, TCP)/58` rows | Yes | Allow TCP to the rule's ports (80/443 by default) and route it to CubeEgress. |
+| `rules[].match.host` single IPv4 (including `/32`) | `allow_out_v3[ifindex]` as `(ip, port, TCP)/58` rows | Yes | Allow TCP to the rule's ports (80/443 by default) and route it to CubeEgress. |
 | `rules[].match.host/sni` domain | `dns_allow[ifindex]` | Yes | Track matching DNS A queries and learn IPs with the L7 flag without changing unrelated DNS names. |
 | `deny_out` | `deny_out[ifindex]` | N/A | Reject matching destination IP/CIDR unless allow matched first. |
-| Effective sandbox IPv4 DNS (platform default or custom) | `allow_out_v3[ifindex]` | No | Allow TCP and UDP port 53, independently of domain rules. |
+| Effective sandbox IPv4 DNS (platform default or custom, only when domain rules are configured) | `allow_out_v3[ifindex]` as `(ip, 53, udp/tcp)/56` rows | No | Automatically allow TCP and UDP port 53 only when the policy includes domain `allow_out` entries or L7 domain rules (including `*`); pure offline or IP-only sandboxes do not receive these rows. |
 | `allow_internet_access=false` | `deny_out[ifindex]` | N/A | Install `0.0.0.0/0` deny-all. |
 
-If the same IP/CIDR appears in both plain `allow_out` and an L7 rule target, CubeVS preserves the `L7_REQUIRED` flag. Static `allow_out` entries do not expire; DNS-learned entries have `expires_at_ns` and expire according to DNS TTL.
+If the same single host IP (`/32`) appears in both plain `allow_out` and an L7 rule target, CubeVS keeps both the `L7_REQUIRED` `/58` rows for the rule's ports and the plain `/32` any-port allow row. Static `allow_out` entries do not expire; DNS-learned entries have `expires_at_ns` and expire according to DNS TTL.
 
 ## Updating the policy of a running sandbox
 
@@ -321,7 +323,7 @@ curl -X PUT "$CUBE_API/sandboxes/$SANDBOX_ID/network" \
 ```
 
 ::: warning Leaving out `allowInternetAccess` restores internet access
-Omitting this flag removes the sandbox's implicit `0.0.0.0/0` deny-all. Unless another deny matches, even an update meant only to change `allowOut` can restore public and private access. This update does not change global policy. Recorded sandbox IPv4 DNS grants (platform default or custom) are automatically retained across policy replacements.
+Omitting this flag removes the sandbox's implicit `0.0.0.0/0` deny-all. Unless another deny matches, even an update meant only to change `allowOut` can restore public and private access. This update does not change global policy. When the updated policy still contains domain or L7 domain rules, the sandbox's recorded IPv4 DNS resolvers (platform default or custom) retain their UDP/TCP 53 grants across policy replacements; dropping all domain rules also removes the implicit DNS grants.
 
 There is no shorter way around this: `denyOut` is cleared on omission too, so switching to an explicit `"denyOut": ["0.0.0.0/0"]` still has to be sent every time. Keeping a sandbox isolated means sending the complete desired policy on every update, `"allowInternetAccess": false` included.
 :::
@@ -537,7 +539,7 @@ Traffic matched by an enabled `global_deny_out` is rejected before reaching Cube
 | TCP to a custom port set by `rules[].match.port`, with an L7 row for that `(ip, port)` | Yes | Same as above, on the rule's port and scheme. |
 | Any traffic matching a port-scoped `allow_out` entry such as `ip:993:tcp` | No | Plain L3/L4 passthrough with NAT. |
 | TCP `80/443`, but destination IP came only from plain `allow_out` without L7 flag | No | It is L3/L4 allowed and NATed directly. |
-| TCP ports other than `80/443`, even if the IP came from an L7 target | No | CubeEgress is an HTTP/HTTPS transparent proxy and only intercepts 80/443. |
+| TCP ports not covered by any L7 rule (outside default `80/443` and not declared via `rules[].match.port`), even if the IP came from an L7 target | No | CubeEgress only intercepts default `80/443` and TCP ports explicitly declared by `rules[].match.port`; other ports fall back to L3/L4 `allow_out` / `deny_out` policy. |
 | UDP/53 DNS queries | No | Handled by CubeVS DNS learning. |
 | UDP, ICMP, other TCP ports | No | Handled by CubeVS NAT/session tracking. |
 | UDP/ICMP to an IP allowed only by an L7 rule | No | L7 rules authorize TCP only. Such traffic is judged by plain `allow_out`/`deny_out`, so it is rejected under `allow_internet_access=False` unless plain `allow_out` also covers the IP. |
@@ -577,7 +579,7 @@ This rule inserts `api.example.com` into `dns_allow` with `L7_REQUIRED`. The acc
 
 ## Common configuration examples
 
-These examples assume no global rule decides the application traffic. Cubelet grants access to effective IPv4 resolvers on UDP/53 for learning and TCP/53 for fallback. Check for an enabled global deny if resolution fails.
+These examples assume no global rule decides the application traffic. When a policy includes domain `allow_out` entries or L7 domain rules (including `*`), Cubelet automatically grants access to effective IPv4 resolvers on UDP/53 for learning and TCP/53 for fallback; pure offline or IP-only sandboxes do not open port 53 automatically. Check for an enabled global deny if domain resolution fails.
 
 ### Example 1: Deny egress by default in one sandbox
 
@@ -597,7 +599,7 @@ with Sandbox.create(
 Effect:
 
 - CubeVS installs `0.0.0.0/0` deny-all.
-- Node-local `operator_allow_out` entries and effective sandbox IPv4 DNS resolvers (UDP/TCP 53) are still merged into `allow_out_v3` unless blocked by an enabled `global_deny_out`. Check both before treating the sandbox as offline.
+- Node-local `operator_allow_out` entries are still merged into `allow_out_v3` unless blocked by an enabled `global_deny_out`; because this example has no domain rules, Cubelet does **not** automatically open sandbox IPv4 DNS (UDP/TCP 53). Check node-local `operator_allow_out` before treating the sandbox as completely offline.
 - TCP usually receives a fast RST; UDP/ICMP is usually dropped.
 
 ### Example 2: Allow only fixed IP/CIDR targets
@@ -798,7 +800,8 @@ Unless specified, assume no global match or other grants. Domain examples assume
 | --- | --- | --- |
 | Node `operator_allow_out=["10.20.0.5:443:tcp"]`, sandbox `deny_out=["0.0.0.0/0"]` and an L7 rule for `10.20.0.5:443` | TCP `10.20.0.5:443` | Routed through CubeEgress (L7 retains precedence over `operator_allow_out` in `allow_out_v3`). |
 | Node `deny_enabled=true`, global `deny_out=["10.0.0.0/8"]`, node `operator_allow_out=["10.20.0.5:443:tcp"]` or sandbox `allow_out=["10.20.0.5"]` | `10.20.0.5` | Rejected (`global_deny_out` always takes precedence over `allow_out_v3`). |
-| `allow_internet_access=False`, platform default or custom IPv4 DNS, no domain rules | Resolver UDP/TCP 53 | Both are allowed by the sandbox with no other ports opened; when global deny enforcement is enabled on the node, `global_deny_out` must not cover the resolver IP. |
+| `allow_internet_access=False`, platform default or custom IPv4 DNS, no domain rules | Resolver UDP/TCP 53 | **Not** automatically allowed (rejected by `0.0.0.0/0` unless explicitly granted in `allow_out` or `operator_allow_out`). |
+| `allow_internet_access=False`, with domain `allow_out` or L7 domain rules (including `*`) | Effective sandbox IPv4 resolver UDP/TCP 53 | `<resolver>:53:udp` and `<resolver>:53:tcp` are automatically allowed with no other ports opened; when global deny enforcement is enabled on the node, `global_deny_out` must not cover the resolver IP. |
 | `allow_internet_access=True`, no `allow_out`/`deny_out`/`rules` | Normal public IP | Allowed by default, NATed directly. |
 | `allow_internet_access=False`, no allow targets | Any public IP | Rejected by `0.0.0.0/0`. TCP RST, non-TCP drop. |
 | `allow_internet_access=False` + `allow_out=["1.1.1.1"]` | `1.1.1.1` | Allowed, NATed directly. |
@@ -995,7 +998,7 @@ Start with **one or a small canary batch** of compute nodes before advancing rem
 3. **Batch verification gate**:
    - Node health: `cubeopscli node list --json` reports `ReportedReady=true` and `Healthy=true` for every node in the batch.
    - Local maps: `sudo cubevsmapdump --map global_deny_out` reflects `common.global_egress_policy`, and `sudo cubevsmapdump --map dns_learn_ipchk` reflects `common.dns_learn_server_ip_check_enabled`, in `Cubelet/dynamicconf/conf.yaml`.
-   - Functional smoke test: create an offline sandbox on the upgraded batch to confirm DNS resolution, reachability of `operator_allow_out` targets, CubeEgress L7 proxying / credential injection, and recovered sandbox connectivity.
+   - Functional smoke test: create a restricted (`allow_internet_access=False`) sandbox with domain rules on the upgraded batch to confirm DNS resolution, reachability of `operator_allow_out` targets, CubeEgress L7 proxying / credential injection, and recovered sandbox connectivity.
 
 #### Phase 2: Enable global deny protection node by node (canary rollout and rollback)
 

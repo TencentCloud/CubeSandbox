@@ -23,8 +23,8 @@ CubeVS attaches one BPF program to each of the three network boundaries a packet
 | Program | File | Attach Point | Direction | Role |
 |---------|------|-------------|-----------|------|
 | `from_cube` | `mvmtap.bpf.c` | TC ingress on each TAP device | Sandbox --> Host | Policy check, DNS inspection, SNAT, session creation, ARP proxy |
-| `from_world` | `nodenic.bpf.c` | TC ingress on host NIC | External --> Host | Reverse NAT, port-mapping proxy |
-| `from_envoy` | `localgw.bpf.c` | TC egress on cube-dev | Host --> Sandbox | Handle host-side traffic to sandboxes: transparent-proxy replies (CubeEgress) and host-originated probes |
+| `from_world` | `nodenic.bpf.c` | TC ingress on primary host NIC (and TC egress on `cube-router` when enabled) | External --> Host | Reverse NAT, port-mapping inbound DNAT, inbound activity accounting (`mvm_meta.last_active_ns`), tracked DNS response interception for Cubelet learning |
+| `from_envoy` | `localgw.bpf.c` | TC egress on cube-dev | Host --> Sandbox | Handle host-side traffic to sandboxes: CubeEgress proxy replies, same-node CubeProxy direct traffic (`SandboxIP:containerPort`), and host readiness/liveness probes; update mapped-port inbound activity (skipping `SO_MARK`-marked internal Cubelet probes) |
 
 ### 1.3 The Go Control Plane
 
@@ -39,17 +39,21 @@ The `cubevs/` Go package wraps the BPF lifecycle:
 
 ### 1.4 BPF Maps
 
-The three programs share state through pinned BPF maps under `/sys/fs/bpf/`. They fall into six functional groups:
+The three programs share state through pinned BPF maps under `/sys/fs/bpf/`. These pinned maps fall into nine functional groups:
 
 | Group | Maps | Purpose |
 |-------|------|---------|
 | Device registry | `mvmip_to_ifindex`, `ifindex_to_mvmmeta` | IP-to-device and device-to-metadata lookups for each sandbox |
 | NAT sessions | `egress_sessions`, `ingress_sessions` | Bidirectional 5-tuple session tracking (see §3) |
 | SNAT pool | `snat_iplist` | SNAT IPs and per-IP source-port waterlines |
+| Direct-egress neighbor cache | `direct_neigh` | On-link neighbor MAC cache and userspace scanner scheduling state for direct egress |
 | Port mappings | `remote_port_mapping`, `local_port_mapping` | Static NAT rules for services the sandbox exposes (see §7) |
 | Global policy | `global_deny_out` | Node-local global denylist, checked before sandbox rules (see §5) |
-| L3/L4 policy | `allow_out_v3`, `deny_out` | Per-sandbox CIDR allow/deny lists (see §5) |
-| L7 / domain policy | `dns_allow_v2`, `dns_query_track`, `dns_learn_ipchk` | Per-sandbox domain rules, pending DNS query state, and the node-level DNS learning server IP check (see §6) |
+| L3/L4 policy | `allow_out_v3`, `deny_out` | Per-sandbox IP/CIDR, port-scoped, and L7 allow/deny lists (see §5) |
+| L7 / domain policy & DNS learning | `dns_allow_v2`, `dns_query_track`, `dns_learn_ipchk`, `dns_track_rl`, `dns_events`, `dns_tail_calls` | Per-sandbox domain rules, pending DNS queries, node-level DNS learning server IP check, per-sandbox DNS tracking rate limit, perf event array handing DNS response frames to Cubelet, and DNS parser tail-call jump table (see §6) |
+| Sandbox traffic metrics | `sandbox_metrics` | Per-sandbox ingress/egress packet, byte, drop, and SNAT port-allocation failure counters keyed by sandbox IP |
+
+In addition, the DNS tail-call pipeline uses three unpinned per-CPU scratch maps internally (`dns_query_scratch`, `dns_query_state`, `dns_response_state`).
 
 Entries in `allow_out_v3` carry an optional expiration, which lets DNS-learned rules share the map with statically configured ones.
 
@@ -95,27 +99,31 @@ graph LR
     D --> E["Sandbox<br/>169.254.68.6:dst_port"]
 ```
 
-`from_world` handles two cases:
+`from_world` handles three key paths:
 
-- **Session-based reverse NAT** -- The filter looks up the packet's 5-tuple in `ingress_sessions`. If a match is found, it reconstructs the original sandbox-side 5-tuple, performs reverse DNAT, and redirects the packet to the correct TAP device.
-- **Port-mapped inbound** -- If no session matches, the filter checks `remote_port_mapping` using the destination port. A match means this is an inbound connection to a service the sandbox is exposing; the filter DNATs the packet to the sandbox's listen port and redirects to the TAP.
+- **Port-mapped inbound DNAT** -- On the primary host NIC, TCP traffic first checks `remote_port_mapping` by destination port. On a match, this is an inbound connection to an exposed sandbox service: a client SYN installs a `PORT_MAPPING_PACKET` session in `egress_sessions` (later packets update conntrack state; unsolicited non-SYN packets without an active session are reset or dropped), the filter DNATs the destination to the sandbox's listen port and redirects to the TAP, and updates `mvm_meta.last_active_ns` (throttled to 1s granularity) for inbound activity accounting.
+- **Session-based reverse NAT** -- Packets that do not match a port mapping (and replies arriving from `cube-router`) are looked up in `ingress_sessions` and `egress_sessions` by 5-tuple. On a match, the filter updates conntrack state, reconstructs the original sandbox-side 5-tuple, performs reverse DNAT, and redirects the packet to the correct TAP device.
+- **Tracked DNS response interception** -- For UDP reverse-NAT replies from source port `53`, `from_world` tail-calls into the DNS response pipeline via `dns_tail_calls` to check `dns_query_track`. For a learnable positive A reply, the datapath finishes reverse NAT, uploads the frame to Cubelet via `dns_events`, and returns `TC_ACT_SHOT` to withhold direct kernel delivery until Cubelet writes `allow_out_v3` and injects the frame onto the sandbox TAP (see §6).
 
 ### 2.3 Host-to-Sandbox Traffic
 
-Two kinds of host-side traffic reach a sandbox through `cube-dev`, both handled by `from_envoy`:
+Three kinds of host-side traffic reach a sandbox through `cube-dev`, all handled by `from_envoy`:
 
 ```mermaid
 graph LR
-    A["CubeEgress proxy<br/>Host readiness probes"] -->|packet| B["cube-dev"]
+    A["CubeEgress proxy<br/>Same-node CubeProxy direct<br/>Host readiness/liveness probes"] -->|packet| B["cube-dev"]
     B -->|TC egress| C["from_envoy<br/>(localgw.bpf.c)"]
     C -->|DNAT to sandbox IP<br/>redirect| D["TAP Device"]
     D --> E["Sandbox"]
 ```
 
-In both cases `from_envoy` rewrites the destination to the sandbox's internal IP (`169.254.68.6`) and redirects the packet to the sandbox's TAP. The two cases differ in how the source address is handled:
+In all three cases `from_envoy` rewrites the destination to the sandbox's internal IP (`169.254.68.6`) and redirects the packet to the sandbox's TAP. They differ in session tracking and source-address handling:
 
-- **CubeEgress proxy replies.** When outbound HTTP/HTTPS from the sandbox is redirected to the L7 transparent proxy (CubeEgress) on the host, CubeEgress relays the connection to the real remote server and receives the reply. It then forwards the reply back into the sandbox through `cube-dev`, keeping the real remote IP as the source (via `IP_TRANSPARENT`). `from_envoy` **preserves this source IP**, so the sandbox sees the reply as if it came directly from the remote peer.
-- **Host-originated probes.** The host itself sends readiness and liveness probes to sandbox services. These packets originate from the host stack and leave through `cube-dev` with cube-dev's own address as the source. `from_envoy` **rewrites the source to the sandbox gateway** (`169.254.68.5`), so the sandbox sees the probe as coming from its default gateway.
+- **CubeEgress proxy replies.** When outbound HTTP/HTTPS from the sandbox is redirected to the L7 transparent proxy (CubeEgress) on the host, CubeEgress relays the connection to the real remote server and receives the reply. It then forwards the reply back into the sandbox through `cube-dev`, keeping the real remote IP as the source (via `IP_TRANSPARENT`). `from_envoy` advances TCP conntrack state for L7 (and node-local identity) sessions (sending RST for stale pre-rollback sessions) and **preserves this source IP**, so the sandbox sees the reply as if it came directly from the remote peer.
+- **Same-node CubeProxy / same-host direct traffic (`SandboxIP:containerPort`).** When same-node CubeProxy or a same-host caller connects directly to `SandboxIP:containerPort`, traffic leaves through `cube-dev` into `from_envoy`. `from_envoy` DNATs the destination to `169.254.68.6` (rewriting the source to `169.254.68.5` only when the source is `cube-dev`'s own IP, otherwise preserving the original source) and redirects to the target TAP.
+- **Host-originated readiness/liveness probes.** The host itself sends readiness and liveness probes to sandbox services. These packets originate from the host stack and leave through `cube-dev` with `cube-dev`'s own address as the source. `from_envoy` **rewrites the source to the sandbox gateway** (`169.254.68.5`), so the sandbox sees the probe as coming from its default gateway.
+
+In addition, for inbound traffic destined to a mapped sandbox listen port (matching `local_port_mapping`, excluding L7 and node-local reply sessions), `from_envoy` updates `mvm_meta.last_active_ns` (throttled to 1s granularity) to track inbound sandbox activity. Internal Cubelet probe sockets carrying `SO_MARK` (`0xCE030000` by default, mask `0xFFFF0000`) are explicitly skipped so internal health probes do not refresh sandbox idle timers.
 
 ---
 
@@ -152,7 +160,7 @@ A Go background goroutine runs every 5 seconds and walks `egress_sessions`. For 
 | UDP | UNREPLIED / REPLIED | 30 s / 180 s |
 | ICMP | Any | 30 seconds |
 
-When a session expires, the reaper deletes both the `egress_sessions` and `ingress_sessions` entries. If the session was not in a normal terminal state (for example, `ESTABLISHED` timing out without a FIN), the reaper logs a warning. It also monitors session count and alerts when occupancy exceeds 80% of the map's capacity.
+When a session expires, the reaper deletes both the `egress_sessions` and `ingress_sessions` entries (port-mapping sessions exist only in `egress_sessions` with no `ingress_sessions` entry, and are removed from `egress_sessions` under the same TCP timeouts). If the session was not in a normal terminal state (for example, `ESTABLISHED` timing out without a FIN), the reaper logs a warning. It also monitors session count and alerts when occupancy exceeds 80% of the map's capacity.
 
 ---
 
@@ -172,9 +180,9 @@ After a successful allocation, `from_cube` updates the IP and transport headers 
 
 DNAT occurs in three contexts:
 
-1. **Host-to-sandbox traffic** (`from_envoy` on cube-dev) -- The destination IP is rewritten to the sandbox's internal IP (`169.254.68.6`). The source is either preserved (CubeEgress proxy replies) or rewritten to the sandbox gateway (host-originated probes); see §2.3.
+1. **Host-to-sandbox traffic** (`from_envoy` on cube-dev) -- The destination IP is rewritten to the sandbox's internal IP (`169.254.68.6`). The source is either preserved (CubeEgress proxy replies and direct traffic not sourced from `cube-dev`'s IP) or rewritten to the sandbox gateway (host-originated probes and direct traffic sourced from `cube-dev`'s IP); see §2.3.
 2. **Session reply traffic** (`from_world` on host NIC) -- The destination IP and port are rewritten from the node's SNAT address back to the sandbox's original source address and port, using the reverse-lookup in `ingress_sessions`.
-3. **Port-mapped traffic** (`from_world` on host NIC) -- For services exposed via port mapping, the destination is rewritten to the sandbox's listen port using `remote_port_mapping` directly, without touching the session tables.
+3. **Port-mapped traffic** (`from_world` on primary host NIC) -- For services exposed via port mapping, `from_world` looks up `remote_port_mapping`, creates or updates a `PORT_MAPPING_PACKET` session in `egress_sessions` (no `ingress_sessions` entry; only a client SYN may open a session, while unsolicited non-SYN packets are reset/dropped), rewrites the destination to `169.254.68.6:sandbox_listen_port`, updates inbound activity, and redirects to the TAP. `from_cube` validates port-mapping replies against that `egress_sessions` entry, and the session reaper cleans up expired entries using the TCP conntrack timeouts in §3.3.
 
 ---
 
@@ -203,12 +211,17 @@ Changes to `global_deny_out` apply to established flows on the next outgoing pac
 
 ### 5.3 Policy Configuration
 
-When a TAP device is registered, the caller provides an `MVMOptions` struct with:
+When a TAP device is registered or its policy is updated, the caller provides an `MVMOptions` struct with:
 
-- `AllowInternetAccess` -- if `false`, a blanket `0.0.0.0/0` deny rule is installed.
-- `AllowOut` / `DenyOut` -- lists of CIDRs (or, for `AllowOut`, domain names -- see §6 -- and port-scoped entries such as `host:993:tcp` or `host:icmp`).
+- `AllowInternetAccess` -- if `false`, a blanket `0.0.0.0/0` deny rule is installed in `deny_out`.
+- `AllowOut` -- IPv4/CIDRs, domain names (see §6), and port-scoped entries such as `host:993:tcp` or `host:icmp`.
+- `L7AllowOut` -- a list of `L7Target` entries naming each L7 host (single IPv4 or domain) plus optional `(port, scheme)` tuples; single-IP hosts write `(ip, port, TCP)/58` L7 rows into `allow_out_v3`, while domain hosts write `L7_REQUIRED` rules into `dns_allow_v2`.
+- `DNSCatchAll` -- optional `*` catch-all DNS domain rule and its explicit or default `(port, scheme)` port set.
+- `DenyOut` -- list of IPv4/CIDR deny rules.
 
-Policies can be updated at runtime by modifying the inner LPM tries without detaching or reloading BPF programs.
+Node-level egress controls are handled separately from caller-authored per-sandbox policy: `global_deny_out` is a node-wide LPM trie synced independently by Cubelet via `SyncGlobalEgressPolicy()` (hot-reloaded from `common.global_egress_policy`), while node-local `common.operator_allow_out` entries are merged by Cubelet into `MVMOptions.AllowOut` at policy installation or update time (never persisted as caller state, and yielding to L7 rules on matching `(ip, port)` tuples).
+
+Policies can be updated at runtime by updating the inner LPM tries and bumping `mvm_meta.policy_version`, without detaching or reloading BPF programs.
 
 ---
 
@@ -249,10 +262,13 @@ Two BPF maps support port mapping:
 ### 7.2 Inbound Flow
 
 1. An external client sends a packet to `node_ip:host_port`.
-2. `from_world` looks up `remote_port_mapping[host_port]`.
-3. On a match, the filter rewrites the destination to `169.254.68.6:sandbox_listen_port` and redirects to the TAP device.
+2. `from_world` looks up `remote_port_mapping[host_port]` and reads the sandbox's `vm_ip` and current rollback generation `version` from `ifindex_to_mvmmeta`.
+3. `from_world` looks up or creates a `PORT_MAPPING_PACKET` session in `egress_sessions` (no `ingress_sessions` entry is created; the key's `version` is fixed at `0`, while the rollback generation is stamped in `nat_session.gen`):
+   - Only an inbound client `SYN` may open a new session; unsolicited non-`SYN` packets without an active session are reset or dropped to prevent egress policy bypass.
+   - Subsequent packets advance the TCP conntrack state (for port mapping, the external client is `IP_CT_DIR_ORIGINAL` and the guest server is `IP_CT_DIR_REPLY`); if `nat_session.gen` no longer matches `mvm_meta.version` (stale after rollback), non-`SYN` packets receive a reset and the stale entry is removed.
+4. The filter rewrites the destination to `169.254.68.6:sandbox_listen_port`, redirects to the TAP device, and updates `mvm_meta.last_active_ns`.
 
-This path does not create entries in the session tables, which keeps the maps lean for long-lived service connections.
+On the return path, `from_cube` matches `local_port_mapping` and validates replies against the corresponding active `PORT_MAPPING_PACKET` entry in `egress_sessions`, advancing TCP conntrack state; once the session is missing or expired, non-`SYN` replies are dropped. Port-mapping sessions are reaped by the session reaper (§3.3) using the standard TCP conntrack timeouts (for example, 3 hours for `ESTABLISHED`), so long-lived idle services should configure TCP keepalives shorter than 3 hours.
 
 ### 7.3 Management
 
@@ -322,7 +338,7 @@ CubeVS achieves sandbox network isolation through a three-layer eBPF architectur
 ```mermaid
 graph TB
     subgraph "Host"
-        EG["CubeEgress proxy /<br/>Host probes"]
+        EG["CubeEgress proxy / Same-node CubeProxy /<br/>Host probes"]
         CD["cube-dev<br/>(from_envoy)"]
         NIC["Host NIC<br/>(from_world)"]
     end
