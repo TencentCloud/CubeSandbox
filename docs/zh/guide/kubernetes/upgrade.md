@@ -21,7 +21,7 @@ CubeSandbox 的控制面为无状态 Deployment，可直接通过 `helm upgrade`
 - 本版本默认开启 Cubestor。原本关闭的集群若要保持关闭，升级时设置 `cubeCubestor.enabled: false`。
 - 本版本默认将控制面业务日志输出到容器标准输出（`stdout`/`stderr`）。若需保持原有文件日志行为，升级时设置 `controlPlane.logs.console.enabled=false`，详见文末[数据库与版本迁移注意事项](#数据库与版本迁移注意事项)。
 - 本版本新建沙箱默认启用 `restartPolicy: OnFailure`，并默认关闭隐式 `envd` 存活探针。如需保持原有行为，可在 `runtime-values.yaml` 中设置 `controlPlane.master.defaultRestartPolicy: Never`，或在 `Cubelet/dynamicconf/conf.yaml` 设置 `common.default_liveness_probe.enabled: true`。
-- 本版本全新安装默认关闭宿主机目录挂载。存量集群执行 `helm upgrade` 时会自动保留原有开关状态；使用离线/GitOps 渲染（`helm template`、Argo CD、Flux）时，需显式设置 `hostMount.enabled`（保持开启请设为 `true`）。
+- 本版本全新安装默认关闭宿主机目录挂载。存量集群随本 Chart 执行 `helm upgrade` 时会自动保留原有开关状态（如需关闭请显式设置 `hostMount.enabled: false`）；使用离线/GitOps 渲染（`helm template`、Argo CD、Flux）时，需显式设置 `hostMount.enabled`（保持开启请设为 `true`）。
 :::
 
 **从使用旧生命周期服务的版本升级时，不能直接滚动更新。** 先暂停生命周期写入和入口唤醒，排空旧服务已受理的操作，并暂停可能重建旧服务的自动化。再以前台级联方式删除旧 Deployment，等其 ReplicaSet 和 Pod 全部消失。仅将 Deployment 缩容到零不够。

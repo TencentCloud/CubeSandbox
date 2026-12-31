@@ -23,8 +23,7 @@ func setHostMountEnabledForTest(t *testing.T, enabled bool) {
 		cfg.ExtraConf = &config.ExtraConf{}
 	}
 	prev := cfg.ExtraConf.EnableHostMount
-	value := enabled
-	cfg.ExtraConf.EnableHostMount = &value
+	cfg.ExtraConf.EnableHostMount = enabled
 	t.Cleanup(func() {
 		cfg.ExtraConf.EnableHostMount = prev
 	})

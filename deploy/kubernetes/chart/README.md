@@ -477,8 +477,9 @@ Disabled by default on fresh installs. Set `hostMount.enabled: true` to allow
 default `/data/shared`).
 
 On `helm upgrade` with cluster access, leaving `hostMount.enabled` unset keeps
-the cluster's current setting. For offline/GitOps renders (`helm template`,
-Argo CD, Flux), set `hostMount.enabled` explicitly (`true` or `false`).
+the cluster's current setting (set `hostMount.enabled: false` explicitly to
+turn it off). For offline/GitOps renders (`helm template`, Argo CD, Flux), set
+`hostMount.enabled` explicitly (`true` or `false`).
 
 CubeMaster artifact storage maps to `/data/CubeMaster/storage`, matching one-click.
 The chart uses PVC-backed persistence by default so state can survive

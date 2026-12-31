@@ -117,8 +117,14 @@ render --is-upgrade --set hostMount.enabled=true > "$TMP_DIR/upgrade-on.yaml"
 assert_enable_host_mount "$TMP_DIR/upgrade-on.yaml" true
 
 # Helper extraction cases.
-assert_helper_value absent '' 'common:
+assert_helper_value absent true 'common:
   http_port: 8089
+'
+assert_helper_value extra_conf_null true 'extra_conf: null
+'
+assert_helper_value extra_conf_missing_key true 'extra_conf:
+  allowed_host_mount_prefixes:
+    - "/data/shared/"
 '
 assert_helper_value false_with_comment false 'extra_conf:
   enable_host_mount: false  # keep host binds off
@@ -129,8 +135,11 @@ assert_helper_value true_upper true 'extra_conf:
 assert_helper_value false 'false' 'extra_conf:
   enable_host_mount: false
 '
-assert_helper_value null '' 'extra_conf:
+assert_helper_value null false 'extra_conf:
   enable_host_mount: null
+'
+assert_helper_value empty_value false 'extra_conf:
+  enable_host_mount:
 '
 assert_helper_fails quoted-string 'must be a boolean' 'extra_conf:
   enable_host_mount: "false"
