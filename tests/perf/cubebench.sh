@@ -135,6 +135,9 @@
 #                         section 4.7 upload bytes; defaults to http://127.0.0.1:19092/metrics only
 #                         when CUBE_BENCH_STATEFUL_NODE_IP is local, otherwise left blank unless set;
 #                         set empty to disable explicitly
+#   CUBE_BENCH_LOCAL_CAPTURE_TIMING_DIR  Cubelet local capture timing directory for section 4.7;
+#                         defaults to CUBE_LOCAL_CAPTURE_TIMING_DIR or /run/cube-local-capture-timings
+#                         only when CUBE_BENCH_STATEFUL_NODE_IP is local; set empty to disable
 #   CUBE_MYSQL_CONTAINER  Docker container name for CubeMaster MySQL used by section 4.7,
 #                         default cube-sandbox-mysql
 #   CUBE_BENCH_SOURCE_NODE  source node name or IP for 4.8/4.9 (required there)
@@ -1129,6 +1132,10 @@ section_4_7() {
 	if [ "${CUBE_BENCH_CUBESTOR_METRICS_URL+set}" = "set" ]; then
 		metrics_args=(--metrics-url "$CUBE_BENCH_CUBESTOR_METRICS_URL")
 	fi
+	local -a timing_args=()
+	if [ "${CUBE_BENCH_LOCAL_CAPTURE_TIMING_DIR+set}" = "set" ]; then
+		timing_args=(--local-capture-timing-dir "$CUBE_BENCH_LOCAL_CAPTURE_TIMING_DIR")
+	fi
 
 	: >"$DATA_TXT"
 	# One invocation runs exactly ten batches: Snapshot and Pause at 1,2,4,8,16.
@@ -1137,7 +1144,9 @@ section_4_7() {
 	local bench_rc=0
 	python "${REPO_ROOT}/tests/perf/cubebench_stateful_save.py" \
 		"${CUBE_TEMPLATE_ID}" --node-ip "$node_ip" \
-		--concurrency 1 2 4 8 16 ${metrics_args[@]+"${metrics_args[@]}"} \
+		--concurrency 1 2 4 8 16 \
+		${metrics_args[@]+"${metrics_args[@]}"} \
+		${timing_args[@]+"${timing_args[@]}"} \
 		--out "$result_json" >"$DATA_TXT" || bench_rc=$?
 	if [ "$bench_rc" -ne 0 ]; then
 		color_echo "WARN: one or more stateful save batches failed; incomplete batches have blank batch timings and throughput" >&2
@@ -1157,7 +1166,7 @@ section_4_7() {
 		} | tee -a "$OUTPUT_MD"
 	fi
 	{
-		echo "> Per-request monotonic timestamps, polling intervals, errors, and raw metrics are stored in \`${result_json}\`. Local capture is left blank because this deployment does not expose request-correlated capture-stage timing; API latency is not substituted. Uploaded bytes are the batch delta of \`cubestor_backend_written_bytes_total\` and require an otherwise idle compute node."
+		echo "> Per-request monotonic timestamps, polling intervals, errors, and raw metrics are stored in \`${result_json}\`. Local capture is the request-correlated Cubelet monotonic duration through local package/catalog completion, before asynchronous remote publication (left blank when Cubelet local capture timings are unavailable); API latency is not substituted. Uploaded bytes are the batch delta of \`cubestor_backend_written_bytes_total\` and require an otherwise idle compute node."
 		echo ""
 	} | tee -a "$OUTPUT_MD"
 	return 0

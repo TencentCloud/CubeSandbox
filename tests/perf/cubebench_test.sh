@@ -305,7 +305,7 @@ printf 'PASS: section 4.7 fails fast without node IP\n'
 	write_to_md_py "$TO_MD"
 	CUBE_TEMPLATE_ID="tpl-test"
 	CUBE_BENCH_STATEFUL_NODE_IP="10.0.0.2"
-	unset CUBE_BENCH_CUBESTOR_METRICS_URL
+	unset CUBE_BENCH_CUBESTOR_METRICS_URL CUBE_BENCH_LOCAL_CAPTURE_TIMING_DIR
 	PYTHON_BIN="/usr/bin/python3"
 	args_log="${s47_dir}/python_args.txt"
 
@@ -326,6 +326,10 @@ printf 'PASS: section 4.7 fails fast without node IP\n'
 	fi
 	if grep -Fxq -- '--metrics-url' "$args_log"; then
 		printf 'FAIL: section_4_7 should omit --metrics-url when CUBE_BENCH_CUBESTOR_METRICS_URL is unset\n' >&2
+		exit 1
+	fi
+	if grep -Fxq -- '--local-capture-timing-dir' "$args_log"; then
+		printf 'FAIL: section_4_7 should omit --local-capture-timing-dir when CUBE_BENCH_LOCAL_CAPTURE_TIMING_DIR is unset\n' >&2
 		exit 1
 	fi
 	assert_report_line "${s47_dir}/report-stateful-save.json" "$args_log" || exit 1
@@ -349,6 +353,7 @@ printf 'PASS: section 4.7 partial report and dotted output path\n'
 	CUBE_TEMPLATE_ID="tpl-test"
 	CUBE_BENCH_STATEFUL_NODE_IP="10.0.0.2"
 	CUBE_BENCH_CUBESTOR_METRICS_URL=""
+	CUBE_BENCH_LOCAL_CAPTURE_TIMING_DIR="/run/cube-local-capture-timings"
 	args_log="${s47_dir}/python_args.txt"
 
 	prepare_snapshot_bench() { return 0; }
@@ -369,6 +374,8 @@ printf 'PASS: section 4.7 partial report and dotted output path\n'
 		printf 'FAIL: section_4_7 did not forward explicit empty --metrics-url\n' >&2
 		exit 1
 	fi
+	assert_report_line '--local-capture-timing-dir' "$args_log" || exit 1
+	assert_report_line '/run/cube-local-capture-timings' "$args_log" || exit 1
 	if [ -z "$SECTION_FAIL_REASON" ]; then
 		printf 'FAIL: section_4_7 crash with zero rows did not set SECTION_FAIL_REASON\n' >&2
 		exit 1

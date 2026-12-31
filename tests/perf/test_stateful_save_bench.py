@@ -3,9 +3,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Offline tests for the stateful concurrent save benchmark."""
 
+import hashlib
 import importlib.util
 import io
 import json
+import os
 import tempfile
 import threading
 import types
@@ -18,6 +20,8 @@ _spec = importlib.util.spec_from_file_location(
 )
 bench = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(bench)
+# Keep these offline unit tests independent of optional SDK dependencies.
+bench.Sandbox = types.SimpleNamespace()
 
 
 class FakeResponse:
@@ -100,6 +104,7 @@ class StatefulSaveBenchTests(unittest.TestCase):
             "ready_timeout": 30.0,
             "setup_timeout": 30.0,
             "metrics_url": "http://127.0.0.1:19092/metrics",
+            "local_capture_timing_dir": Path("/run/cube-local-capture-timings"),
         }
         defaults.update(overrides)
         return types.SimpleNamespace(**defaults)
@@ -154,13 +159,122 @@ cubestor_backend_written_bytes_total_extra 999
             with self.assertRaises(ValueError):
                 bench.safe_id(bad)
 
+    def test_resolve_local_capture_timing_dir_guards_remote_compute_node(self):
+        self.assertEqual(
+            bench.resolve_local_capture_timing_dir("/tmp/timings", "10.0.0.2"),
+            Path("/tmp/timings"),
+        )
+        self.assertIsNone(bench.resolve_local_capture_timing_dir("", "127.0.0.1"))
+        with self.assertRaises(ValueError):
+            bench.resolve_local_capture_timing_dir("relative/dir", "127.0.0.1")
+        with (
+            patch.object(bench, "is_local_node_ip", return_value=True),
+            patch.dict(os.environ, {"CUBE_LOCAL_CAPTURE_TIMING_DIR": "/var/tmp/cap"}, clear=False),
+        ):
+            self.assertEqual(
+                bench.resolve_local_capture_timing_dir(None, "10.0.0.1"),
+                Path("/var/tmp/cap"),
+            )
+        with (
+            patch.object(bench, "is_local_node_ip", return_value=True),
+            patch.dict(os.environ, {"CUBE_LOCAL_CAPTURE_TIMING_DIR": ""}, clear=False),
+        ):
+            self.assertEqual(
+                bench.resolve_local_capture_timing_dir(None, "10.0.0.1"),
+                bench.DEFAULT_LOCAL_CAPTURE_TIMING_DIR,
+            )
+        err = io.StringIO()
+        with (
+            patch("sys.stderr", err),
+            patch.object(bench, "is_local_node_ip", return_value=False),
+        ):
+            self.assertIsNone(bench.resolve_local_capture_timing_dir(None, "10.0.0.2"))
+        self.assertIn("not local", err.getvalue())
+
+    def test_local_capture_timing_correlates_validates_and_falls_back(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            snapshot = {
+                "schema_version": 1,
+                "operation": "snapshot",
+                "request_id": "req-1",
+                "sandbox_id": "sb-1",
+                "snapshot_id": "snap-1",
+                "success": True,
+                "local_capture_ms": 12.5,
+            }
+            (root / "snapshot-snap-1.json").write_text(json.dumps(snapshot))
+            self.assertEqual(
+                bench.local_capture_timing(
+                    root, "snapshot", snapshot_id="snap-1", sandbox_id="sb-1"
+                ),
+                snapshot,
+            )
+
+            # Missing timing file (older Cubelet or disabled) degrades to None.
+            err = io.StringIO()
+            with patch("sys.stderr", err):
+                self.assertIsNone(
+                    bench.local_capture_timing(
+                        root, "snapshot", snapshot_id="snap-missing", sandbox_id="sb-1"
+                    )
+                )
+            self.assertIn("leaving local_capture_ms blank", err.getvalue())
+            self.assertIsNone(
+                bench.local_capture_timing(
+                    None, "snapshot", snapshot_id="snap-1", sandbox_id="sb-1"
+                )
+            )
+
+            # Corrupt, mismatched, failed, or non-finite records raise RuntimeError.
+            bad_cases = [
+                ("bad-json", "{broken"),
+                ("bad-op", json.dumps({**snapshot, "operation": "pause"})),
+                ("bad-snap", json.dumps({**snapshot, "snapshot_id": "snap-other"})),
+                ("bad-sb", json.dumps({**snapshot, "sandbox_id": "sb-other"})),
+                ("failed", json.dumps({**snapshot, "success": False, "error": "boom"})),
+                ("neg-ms", json.dumps({**snapshot, "local_capture_ms": -1.0})),
+                ("bool-ms", json.dumps({**snapshot, "local_capture_ms": True})),
+                ("bad-ver", json.dumps({**snapshot, "schema_version": 2})),
+            ]
+            for label, payload in bad_cases:
+                with self.subTest(case=label):
+                    (root / f"snapshot-{label}.json").write_text(payload)
+                    with self.assertRaises(RuntimeError):
+                        bench.local_capture_timing(
+                            root, "snapshot", snapshot_id=label, sandbox_id="sb-1"
+                        )
+
+            pause = {
+                "schema_version": 1,
+                "operation": "pause",
+                "request_id": "req-2",
+                "sandbox_id": "sb-2",
+                "snapshot_id": "snap-2",
+                "success": True,
+                "local_capture_ms": 8.0,
+            }
+            digest = hashlib.sha256(b"sb-2").hexdigest()
+            index = root / f"pause-sandbox-{digest}-snap-2.json"
+            before = bench.pause_timing_inventory(root, "sb-2")
+            index.write_text(json.dumps(pause))
+            (root / "pause-snap-2.json").write_text(json.dumps(pause))
+            created = bench.pause_timing_inventory(root, "sb-2") - before
+            self.assertEqual(created, {index})
+            self.assertEqual(
+                bench.local_capture_timing(
+                    root, "pause", "snap-2", sandbox_id="sb-2"
+                ),
+                pause,
+            )
+
     def test_remote_status_fails_fast_on_local_only_xfs_backend(self):
         with patch.object(bench, "mysql", return_value=[["xfs", ""]]):
             with self.assertRaises(RuntimeError) as ctx:
                 bench.snapshot_remote_status("snap-1")
             self.assertIn("local-only backend", str(ctx.exception))
         with patch.object(bench, "mysql", return_value=[["cubestor", "READY"]]):
-            self.assertEqual(bench.pause_remote_status("sb-1"), "ready")
+            self.assertEqual(bench.pause_remote_status("snap-1"), "ready")
         with patch.object(bench, "mysql", return_value=[]):
             self.assertEqual(bench.snapshot_remote_status("snap-missing"), "")
 
@@ -260,6 +374,7 @@ cubestor_backend_written_bytes_total_extra 999
             ),
             patch.object(bench, "prepare_state", side_effect=fake_prepare),
             patch.object(bench, "snapshot_remote_status", return_value="ready"),
+            patch.object(bench, "local_capture_timing", side_effect=lambda _dir, _op, snapshot_id="", **_kw: {"operation": "snapshot", "snapshot_id": snapshot_id, "sandbox_id": snapshot_id.removeprefix("snap-"), "request_id": "req", "success": True, "local_capture_ms": 5.0}),
             patch.object(bench, "uploaded_bytes", side_effect=lambda _: next(metrics)),
         ):
             batch = bench.run_batch(self._args(), "snapshot", 2)
@@ -319,19 +434,81 @@ cubestor_backend_written_bytes_total_extra 999
             created.append(sb)
             return sb
 
-        with (
-            patch.object(bench.Sandbox, "create", side_effect=fake_create, create=True),
-            patch.object(bench.Sandbox, "connect", create=True) as mock_connect,
-            patch.object(bench, "prepare_state", return_value=None),
-            patch.object(bench, "pause_remote_status", return_value="ready"),
-            patch.object(bench, "uploaded_bytes", return_value=500),
-        ):
-            batch = bench.run_batch(self._args(), "pause", 1)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            timing_dir = Path(tmpdir)
+
+            class TimingPauseSandbox(FakeSandbox):
+                def pause(self, timeout=600, interval=0.05):
+                    super().pause(timeout=timeout, interval=interval)
+                    digest = hashlib.sha256(self.sandbox_id.encode()).hexdigest()
+                    payload = {
+                        "schema_version": 1,
+                        "operation": "pause",
+                        "snapshot_id": f"snap-{self.sandbox_id}",
+                        "sandbox_id": self.sandbox_id,
+                        "request_id": "req",
+                        "success": True,
+                        "local_capture_ms": 6.0,
+                    }
+                    (timing_dir / f"pause-sandbox-{digest}-snap-{self.sandbox_id}.json").write_text(
+                        json.dumps(payload)
+                    )
+
+            def fake_create_pause(template, timeout=None, distribution_scope=None):
+                sb = TimingPauseSandbox(f"sb-{len(created)}")
+                created.append(sb)
+                return sb
+
+            with (
+                patch.object(bench.Sandbox, "create", side_effect=fake_create_pause, create=True),
+                patch.object(bench.Sandbox, "connect", create=True) as mock_connect,
+                patch.object(bench, "prepare_state", return_value=None),
+                patch.object(bench, "pause_remote_status", return_value="ready") as mock_status,
+                patch.object(bench, "uploaded_bytes", return_value=500),
+            ):
+                batch = bench.run_batch(
+                    self._args(local_capture_timing_dir=timing_dir), "pause", 1
+                )
 
         self.assertTrue(batch["complete"])
+        self.assertEqual(batch["local_capture_ms"]["avg"], 6.0)
+        mock_status.assert_called_with("snap-sb-0")
         mock_connect.assert_not_called()
         self.assertTrue(created[0].paused)
         self.assertTrue(created[0].killed)
+
+    def test_run_batch_degrades_gracefully_without_local_capture_timings(self):
+        # Older Cubelet (empty timing dir) and remote compute node (timing_dir=None)
+        # must both succeed with local_capture_ms=None instead of failing batches.
+        for op in ("snapshot", "pause"):
+            with tempfile.TemporaryDirectory() as tmpdir, self.subTest(operation=op):
+                created = []
+
+                def fake_create(template, timeout=None, distribution_scope=None, _created=created):
+                    sb = FakeSandbox(f"sb-{len(_created)}")
+                    _created.append(sb)
+                    return sb
+
+                with (
+                    patch.object(bench.Sandbox, "create", side_effect=fake_create, create=True),
+                    patch.object(bench.Sandbox, "delete_snapshot", return_value=None, create=True),
+                    patch.object(bench, "prepare_state", return_value=None),
+                    patch.object(bench, "snapshot_remote_status", return_value="ready"),
+                    patch.object(
+                        bench, "pause_remote_status_by_sandbox", return_value="ready"
+                    ) as mock_fallback_status,
+                    patch.object(bench, "uploaded_bytes", return_value=500),
+                    patch("sys.stderr", io.StringIO()),
+                ):
+                    batch = bench.run_batch(
+                        self._args(local_capture_timing_dir=Path(tmpdir)), op, 1
+                    )
+                self.assertTrue(batch["complete"])
+                self.assertIsNone(batch["requests"][0]["local_capture_ms"])
+                self.assertIsNone(batch["local_capture_ms"]["avg"])
+                self.assertIn("unavailable", batch["local_capture_note"])
+                if op == "pause":
+                    mock_fallback_status.assert_called_with("sb-0")
 
     def test_run_batch_peer_setup_failure_cancels_cleanly_and_cleans_sandboxes(self):
         created = []
@@ -380,6 +557,7 @@ cubestor_backend_written_bytes_total_extra 999
                 "api_latency_ms": 1000.0,
                 "remote_ready_ms": 2000.0,
                 "post_return_wait_ms": 1000.0,
+                "local_capture_ms": 500.0,
             },
             {
                 "status": "success",
@@ -390,6 +568,7 @@ cubestor_backend_written_bytes_total_extra 999
                 "api_latency_ms": 1400.0,
                 "remote_ready_ms": 2900.0,
                 "post_return_wait_ms": 1500.0,
+                "local_capture_ms": 700.0,
             },
         ]
         result = bench.finish_batch(args, "snapshot", 2, rows, 100, 400)
@@ -399,6 +578,9 @@ cubestor_backend_written_bytes_total_extra 999
         self.assertAlmostEqual(result["api_throughput_s"], 4 / 3)
         self.assertAlmostEqual(result["remote_ready_throughput_s"], 2 / 3)
         self.assertEqual(result["uploaded_bytes"], 300)
+        self.assertEqual(result["local_capture_ms"]["avg"], 600.0)
+        self.assertEqual(result["local_capture_ms"]["p95"], 700.0)
+        self.assertEqual(result["local_capture_ms"]["max"], 700.0)
 
     def test_finish_batch_partial_has_counts_but_no_whole_batch_times(self):
         args = types.SimpleNamespace(poll_interval=0.3)
@@ -411,6 +593,7 @@ cubestor_backend_written_bytes_total_extra 999
                 "api_latency_ms": 1000.0,
                 "remote_ready_ms": 2000.0,
                 "post_return_wait_ms": 1000.0,
+                "local_capture_ms": 500.0,
             },
             {"status": "failed", "failure_kind": "failed"},
             {"status": "timeout", "failure_kind": "timeout"},
@@ -441,6 +624,7 @@ cubestor_backend_written_bytes_total_extra 999
             "api_throughput_s": None,
             "remote_ready_throughput_s": None,
             "uploaded_bytes": None,
+            "local_capture_ms": summary,
         }
         out = io.StringIO()
         with patch("sys.stdout", out):
@@ -448,6 +632,15 @@ cubestor_backend_written_bytes_total_extra 999
         line = out.getvalue().strip()
         self.assertTrue(line.startswith("4 Snapshot "))
         self.assertEqual(len(line.split()), 16)
+        self.assertTrue(line.endswith(" -"))
+
+        batch["local_capture_ms"] = {"avg": 12.34, "p95": 15.0, "max": 15.0}
+        out2 = io.StringIO()
+        with patch("sys.stdout", out2):
+            bench.print_row(batch)
+        line2 = out2.getvalue().strip()
+        self.assertEqual(len(line2.split()), 16)
+        self.assertTrue(line2.endswith(" 12.3ms"))
 
     def test_main_validates_arguments_and_writes_json_atomically(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -457,6 +650,7 @@ cubestor_backend_written_bytes_total_extra 999
                 ["tpl", "--node-ip", "127.0.0.1", "--setup-timeout", "-1", "--out", str(out_path)],
                 ["tpl", "--node-ip", "127.0.0.1", "--poll-interval", "nan", "--out", str(out_path)],
                 ["tpl", "--node-ip", "127.0.0.1", "--state-dir", "relative/dir", "--out", str(out_path)],
+                ["tpl", "--node-ip", "127.0.0.1", "--local-capture-timing-dir", "relative/dir", "--out", str(out_path)],
             ):
                 with (
                     patch("sys.stderr", io.StringIO()),
@@ -481,6 +675,7 @@ cubestor_backend_written_bytes_total_extra 999
                 "api_throughput_s": 100.0,
                 "remote_ready_throughput_s": 50.0,
                 "uploaded_bytes": 128,
+                "local_capture_ms": summary,
             }
             stdout = io.StringIO()
             with (

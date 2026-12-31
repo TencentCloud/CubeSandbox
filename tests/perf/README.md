@@ -18,7 +18,7 @@
 make -C examples/cube-bench
 ```
 
-4.x 测试需要 `python3-venv`，脚本会在临时虚拟环境中安装本仓库的 Python SDK。运行机还需要能访问 CubeAPI、CubeProxy 和 CubeMaster，并安装 `cubemastercli`。4.7 还需在控制节点运行，以通过本机 Docker MySQL 容器（默认 `CUBE_MYSQL_CONTAINER=cube-sandbox-mysql`）观察每个保存记录的 `remote_status`；未设置 `CUBE_BENCH_STATEFUL_NODE_IP` 时运行第 4 章会自动跳过 4.7，结果明细会写入与报告同目录的 `*-stateful-save.json`。
+4.x 测试需要 `python3-venv`，脚本会在临时虚拟环境中安装本仓库的 Python SDK。运行机还需要能访问 CubeAPI、CubeProxy 和 CubeMaster，并安装 `cubemastercli`。4.7 还需在控制节点运行，以通过本机 Docker MySQL 容器（默认 `CUBE_MYSQL_CONTAINER=cube-sandbox-mysql`）观察每个保存记录的 `remote_status`；未设置 `CUBE_BENCH_STATEFUL_NODE_IP` 时运行第 4 章会自动跳过 4.7，结果明细会写入与报告同目录的 `*-stateful-save.json`。若需采集 `Local capture` 真实本地捕获耗时，请在被测计算节点的 Cubelet 环境中显式设置 `CUBE_LOCAL_CAPTURE_TIMING_DIR`（例如 `/run/cube-local-capture-timings`），并按需通过 `CUBE_BENCH_LOCAL_CAPTURE_TIMING_DIR` 指定读取目录；未启用、远端节点不可本地访问或旧版 Cubelet 无记录时会自动留空，不会以 API 耗时替代。
 
 测试会创建大量沙箱。应按 `cubebench.sh` 文件开头的说明提高各 Cubelet 节点的 `host.quota`，否则结果可能受调度配额限制。
 

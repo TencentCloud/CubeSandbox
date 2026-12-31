@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"time"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
@@ -21,6 +22,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/telemetry"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/services/cubebox/localcapture"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
@@ -102,6 +104,18 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 	ct.startLock(ctx)
 	unlock := s.sandboxLifecycleLocks.Lock(rsp.SandboxID)
 	defer unlock()
+	localCapture := localcapture.NewRecorder("snapshot", req.GetRequestID(), rsp.SandboxID, rsp.TemplateID, backend, time.Now())
+	defer func() {
+		if !localCapture.Done() {
+			msg := strings.TrimSpace(rsp.GetRet().GetRetMsg())
+			if msg == "" {
+				msg = "snapshot aborted before local capture completed"
+			}
+			if err := localCapture.Fail(msg); err != nil {
+				stepLog.Warnf("persist local capture failure timing: %v", err)
+			}
+		}
+	}()
 	prepareCtx := ct.startPrepare(ctx)
 
 	cb, err := s.cubeboxMgr.cubeboxManger.Get(prepareCtx, rsp.SandboxID)
@@ -555,6 +569,9 @@ func (s *service) CommitSandbox(ctx context.Context, req *cubebox.CommitSandboxR
 		// drift between master and cubelet local view.
 		stepLog.Warnf("failed to persist snapshot catalog for %s: %v", rsp.TemplateID, catalogErr)
 		markPublishIncomplete()
+	}
+	if err := localCapture.Complete(); err != nil {
+		stepLog.Warnf("persist local capture timing: %v", err)
 	}
 	raw := uploadRemoteUUIDs(publishPhaseCtx, backend, rsp.TemplateID)
 	if raw != "" {

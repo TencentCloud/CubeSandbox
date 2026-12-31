@@ -12,6 +12,7 @@ as its own API call returns.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import ipaddress
 import json
 import math
@@ -43,6 +44,7 @@ Sandbox = _SDK()
 
 MIB = 1024 * 1024
 DEFAULT_METRICS_URL = "http://127.0.0.1:19092/metrics"
+DEFAULT_LOCAL_CAPTURE_TIMING_DIR = Path("/run/cube-local-capture-timings")
 UPLOAD_METRIC = "cubestor_backend_written_bytes_total"
 UPLOAD_SAMPLE_RE = re.compile(
     rf"^{re.escape(UPLOAD_METRIC)}"
@@ -183,12 +185,98 @@ def snapshot_remote_status(snapshot_id: str) -> str:
     return _remote_status_from_rows(rows, snapshot_id)
 
 
-def pause_remote_status(sandbox_id: str) -> str:
+def pause_remote_status(snapshot_id: str) -> str:
+    rows = mysql(
+        "SELECT backend, remote_status FROM t_cube_pause_snapshot "
+        f"WHERE snapshot_id='{safe_id(snapshot_id)}' LIMIT 1"
+    )
+    return _remote_status_from_rows(rows, snapshot_id)
+
+
+def pause_remote_status_by_sandbox(sandbox_id: str) -> str:
     rows = mysql(
         "SELECT backend, remote_status FROM t_cube_pause_snapshot "
         f"WHERE sandbox_id='{safe_id(sandbox_id)}' ORDER BY id DESC LIMIT 1"
     )
     return _remote_status_from_rows(rows, sandbox_id)
+
+
+def pause_timing_inventory(timing_dir: Path | None, sandbox_id: str) -> set[Path]:
+    if timing_dir is None:
+        return set()
+    digest = hashlib.sha256(sandbox_id.encode()).hexdigest()
+    return set(timing_dir.glob(f"pause-sandbox-{digest}-*.json"))
+
+
+def _validate_local_capture_timing(
+    value,
+    operation: str,
+    path: Path,
+    *,
+    sandbox_id: str,
+    snapshot_id: str = "",
+) -> dict:
+    if not isinstance(value, dict):
+        raise TypeError(f"local capture timing is not a JSON object: {path}")
+    if "schema_version" in value and value["schema_version"] != 1:
+        raise RuntimeError(
+            f"unsupported local capture timing schema_version={value['schema_version']!r}: {path}"
+        )
+    if value.get("operation") != operation:
+        raise RuntimeError(f"local capture timing operation mismatch: {path}")
+    recorded_snap = value.get("snapshot_id")
+    if not isinstance(recorded_snap, str) or not recorded_snap:
+        raise RuntimeError(f"local capture timing missing snapshot_id: {path}")
+    safe_id(recorded_snap)
+    if snapshot_id and recorded_snap != snapshot_id:
+        raise RuntimeError(
+            f"local capture timing snapshot correlation mismatch: {path}"
+        )
+    if value.get("sandbox_id") != sandbox_id:
+        raise RuntimeError(
+            f"local capture sandbox correlation mismatch for {recorded_snap}: {path}"
+        )
+    if value.get("success") is not True:
+        raise RuntimeError(
+            f"local capture failed: {value.get('error', 'unknown error')}"
+        )
+    duration = value.get("local_capture_ms")
+    if (
+        isinstance(duration, bool)
+        or not isinstance(duration, (int, float))
+        or not math.isfinite(duration)
+        or duration < 0
+    ):
+        raise RuntimeError(f"invalid local_capture_ms={duration!r}: {path}")
+    return value
+
+
+def local_capture_timing(
+    timing_dir: Path | None, operation: str, snapshot_id: str, *, sandbox_id: str
+) -> dict | None:
+    if timing_dir is None:
+        return None
+    if operation not in ("snapshot", "pause"):
+        raise ValueError(f"unsupported local capture operation: {operation!r}")
+    path = timing_dir / f"{operation}-{safe_id(snapshot_id)}.json"
+    try:
+        raw = path.read_text()
+    except FileNotFoundError:
+        print(
+            f"WARN: local capture timing missing for {operation} {snapshot_id} ({path}); "
+            "leaving local_capture_ms blank",
+            file=sys.stderr,
+        )
+        return None
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            f"invalid local capture timing JSON: {path}: {exc}"
+        ) from exc
+    return _validate_local_capture_timing(
+        value, operation, path, sandbox_id=sandbox_id, snapshot_id=snapshot_id
+    )
 
 
 def _local_ips() -> set[str]:
@@ -265,6 +353,45 @@ def resolve_metrics_url(metrics_url: str | None, node_ip: str) -> str:
         file=sys.stderr,
     )
     return ""
+
+
+def resolve_local_capture_timing_dir(
+    timing_dir: str | None, node_ip: str
+) -> Path | None:
+    """Resolve Cubelet local capture timing directory safely for single- and multi-node runs.
+
+    When --local-capture-timing-dir is omitted, only inspect the local host when
+    --node-ip belongs to this host so a control-node directory is never mistaken
+    for a remote compute node. Pass empty string to disable explicitly.
+    """
+    if timing_dir is not None:
+        stripped = timing_dir.strip()
+        if not stripped:
+            return None
+        path = Path(stripped)
+        if not path.is_absolute():
+            raise ValueError("--local-capture-timing-dir must be an absolute path")
+        return path
+    if is_local_node_ip(node_ip):
+        env_dir = os.environ.get("CUBE_LOCAL_CAPTURE_TIMING_DIR", "").strip()
+        if env_dir:
+            path = Path(env_dir)
+            if path.is_absolute():
+                return path
+            print(
+                f"WARN: ignoring relative CUBE_LOCAL_CAPTURE_TIMING_DIR={env_dir!r}; "
+                "local capture will be left blank",
+                file=sys.stderr,
+            )
+            return None
+        return DEFAULT_LOCAL_CAPTURE_TIMING_DIR
+    print(
+        f"WARN: pinned node {node_ip} is not local and --local-capture-timing-dir was not set; "
+        "local capture will be left blank (configure CUBE_LOCAL_CAPTURE_TIMING_DIR on the "
+        "compute node and pass CUBE_BENCH_LOCAL_CAPTURE_TIMING_DIR if accessible locally)",
+        file=sys.stderr,
+    )
+    return None
 
 
 def uploaded_bytes(url: str) -> int | None:
@@ -458,6 +585,12 @@ def run_batch(args, operation: str, concurrency: int) -> dict:
 
         def save(i: int) -> None:
             row, sb = rows[i], sandboxes[i]
+            timing_before: set[Path] = set()
+            if operation == "pause":
+                # Snapshot existing pause timing files outside the measured window.
+                timing_before = pause_timing_inventory(
+                    args.local_capture_timing_dir, sb.sandbox_id
+                )
             try:
                 barrier.wait(timeout=BARRIER_TIMEOUT_S)
             except threading.BrokenBarrierError as exc:
@@ -471,18 +604,57 @@ def run_batch(args, operation: str, concurrency: int) -> dict:
             row["call_started_s"] = started
             row["call_started_at_ms"] = started * 1000
             try:
+                timing: dict | None = None
                 if operation == "snapshot":
                     result = sb.create_snapshot(
                         name="stateful-" + uuid.uuid4().hex[:12]
                     )
+                    returned = time.monotonic()
                     request_id = result.snapshot_id
                     row["snapshot_id"] = request_id
                     status_fn = snapshot_remote_status
                 else:
                     sb.pause(timeout=args.ready_timeout, interval=0.05)
-                    request_id = sb.sandbox_id
-                    status_fn = pause_remote_status
-                returned = time.monotonic()
+                    returned = time.monotonic()
+                    if args.local_capture_timing_dir is not None:
+                        created = (
+                            pause_timing_inventory(
+                                args.local_capture_timing_dir, sb.sandbox_id
+                            )
+                            - timing_before
+                        )
+                        if len(created) == 1:
+                            timing_path = created.pop()
+                            try:
+                                raw_timing = json.loads(timing_path.read_text())
+                            except json.JSONDecodeError as exc:
+                                raise RuntimeError(
+                                    f"invalid local capture timing JSON: {timing_path}: {exc}"
+                                ) from exc
+                            timing = _validate_local_capture_timing(
+                                raw_timing,
+                                "pause",
+                                timing_path,
+                                sandbox_id=sb.sandbox_id,
+                            )
+                            request_id = timing["snapshot_id"]
+                            status_fn = pause_remote_status
+                        elif len(created) > 1:
+                            raise RuntimeError(
+                                f"pause timing correlation expected one immutable record for "
+                                f"{sb.sandbox_id}, got {len(created)}"
+                            )
+                        else:
+                            print(
+                                f"WARN: local capture timing missing for pause {sb.sandbox_id}; "
+                                "leaving local_capture_ms blank",
+                                file=sys.stderr,
+                            )
+                            request_id = sb.sandbox_id
+                            status_fn = pause_remote_status_by_sandbox
+                    else:
+                        request_id = sb.sandbox_id
+                        status_fn = pause_remote_status_by_sandbox
                 row["api_returned_s"] = returned
                 row["api_returned_at_ms"] = returned * 1000
                 row["api_latency_ms"] = (returned - started) * 1000
@@ -493,11 +665,20 @@ def run_batch(args, operation: str, concurrency: int) -> dict:
                     started + args.ready_timeout,
                     args.poll_interval,
                 )
+                if operation == "snapshot":
+                    timing = local_capture_timing(
+                        args.local_capture_timing_dir,
+                        operation,
+                        request_id,
+                        sandbox_id=sb.sandbox_id,
+                    )
+                if timing is not None:
+                    row["local_capture_ms"] = float(timing["local_capture_ms"])
+                    row["local_capture_request_id"] = timing.get("request_id", "")
+                    row["local_capture_snapshot_id"] = timing["snapshot_id"]
+                else:
+                    row["local_capture_ms"] = None
                 row["status"] = "success"
-                # A persisted request-correlated capture duration is not available
-                # on every deployment. Keep it explicitly null rather than using
-                # API latency as a substitute.
-                row["local_capture_ms"] = None
             except Exception as exc:  # noqa: BLE001 - SDK/save failures must be recorded
                 kind = "timeout" if is_timeout_error(exc) else "failed"
                 row["status"] = kind
@@ -591,6 +772,11 @@ def finish_batch(
     api_values = [r["api_latency_ms"] for r in success]
     ready_values = [r["remote_ready_ms"] for r in success]
     wait_values = [r["post_return_wait_ms"] for r in success]
+    local_values = [
+        r["local_capture_ms"]
+        for r in success
+        if r.get("local_capture_ms") is not None
+    ]
     return {
         "operation": operation,
         "concurrency": concurrency,
@@ -625,7 +811,12 @@ def finish_batch(
         "post_return_wait_ms": summarize(wait_values),
         "requests": rows,
         "poll_interval_ms": args.poll_interval * 1000,
-        "local_capture_note": "unavailable without request-correlated node stage markers",
+        "local_capture_ms": summarize(local_values),
+        "local_capture_note": (
+            "Cubelet monotonic duration through local package/catalog completion, before remote publish"
+            if local_values
+            else "unavailable without request-correlated Cubelet local capture timings"
+        ),
     }
 
 
@@ -637,6 +828,7 @@ def print_row(batch: dict) -> None:
     api = batch["api_latency_ms"]
     ready = batch["remote_ready_ms"]
     wait = batch["post_return_wait_ms"]
+    local = batch["local_capture_ms"]
     fields = [
         str(batch["concurrency"]),
         batch["operation"].title(),
@@ -653,7 +845,7 @@ def print_row(batch: dict) -> None:
         fmt(batch["api_throughput_s"], "/s"),
         fmt(batch["remote_ready_throughput_s"], "/s"),
         str(batch["uploaded_bytes"]) if batch["uploaded_bytes"] is not None else "-",
-        "-",  # local capture: intentionally blank when markers are unavailable
+        fmt(local["avg"], "ms")
     ]
     print(" ".join(fields), flush=True)
 
@@ -668,6 +860,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--poll-interval", type=float, default=0.3)
     parser.add_argument("--ready-timeout", type=float, default=600)
     parser.add_argument("--setup-timeout", type=float, default=600)
+    parser.add_argument(
+        "--local-capture-timing-dir",
+        default=None,
+        help=(
+            "Cubelet request-correlated local capture timing directory on the pinned compute node. "
+            f"Defaults to CUBE_LOCAL_CAPTURE_TIMING_DIR or {DEFAULT_LOCAL_CAPTURE_TIMING_DIR} "
+            "only when --node-ip is local; pass empty string to disable."
+        ),
+    )
     parser.add_argument(
         "--metrics-url",
         default=None,
@@ -693,11 +894,17 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--state-dir must be a non-empty absolute path")
 
     args.metrics_url = resolve_metrics_url(args.metrics_url, args.node_ip)
+    try:
+        args.local_capture_timing_dir = resolve_local_capture_timing_dir(
+            args.local_capture_timing_dir, args.node_ip
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
 
     result = {
         "suite": "stateful-concurrent-save",
         "started": time.strftime("%FT%T%z"),
-        "config": dict(vars(args)),
+        "config": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
         "batches": [],
     }
     out = Path(args.out)

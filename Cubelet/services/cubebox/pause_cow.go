@@ -24,6 +24,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/ret"
 	cubeboxstore "github.com/tencentcloud/CubeSandbox/Cubelet/pkg/store/cubebox"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/services/cubebox/localcapture"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
@@ -415,6 +416,18 @@ func (s *service) updateWithPauseCow(
 		SandboxID:  req.SandboxID,
 		Backend:    backend,
 	}
+	localCapture := localcapture.NewRecorder("pause", req.GetRequestID(), req.SandboxID, snapID, backend, pauseStarted)
+	defer func() {
+		if !localCapture.Done() {
+			msg := strings.TrimSpace(rsp.GetRet().GetRetMsg())
+			if msg == "" {
+				msg = "pause aborted before local capture completed"
+			}
+			if err := localCapture.Fail(msg); err != nil {
+				stepLog.Warnf("persist local capture failure timing: %v", err)
+			}
+		}
+	}()
 	prevLiveSnap := stampedPauseSnapshotID(sb)
 	stampLaunchMemoryAncestorOnce(sb, resolveLaunchAncestorSnapshotID(sb))
 	stampPauseSnapshotID(sb, snapID)
@@ -815,6 +828,9 @@ func (s *service) updateWithPauseCow(
 		stepLog.Warnf("persist combined PAUSED and destroy marker failed; retrying before Destroy: %v", pauseStateSyncErr)
 	}
 
+	if err := localCapture.Complete(); err != nil {
+		stepLog.Warnf("persist local capture timing: %v", err)
+	}
 	remoteUUIDsJSON := uploadRemoteUUIDs(workCtx, backend, snapID)
 	stageTimings.PackageFinalizeMS = durationMS(time.Since(packageFinalizeStarted))
 
