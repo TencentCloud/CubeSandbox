@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -139,4 +140,125 @@ func TestAttachClassifiesClosedHolderDatabaseBeforePlugin(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Equal(t, map[string]struct{}{"existing": {}}, record.SandboxIDs)
+}
+
+type recordingDriver struct {
+	VolumePlugin
+	mu         sync.Mutex
+	attachErr  error
+	seenCounts []int64
+}
+
+func (*recordingDriver) Name() string { return "recording" }
+func (p *recordingDriver) Attach(_ context.Context, req *AttachRequest) (*AttachResult, error) {
+	p.mu.Lock()
+	p.seenCounts = append(p.seenCounts, req.RefCount)
+	err := p.attachErr
+	p.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return &AttachResult{HostPath: "/tmp/vol"}, nil
+}
+func (*recordingDriver) Detach(context.Context, *DetachRequest) error { return nil }
+
+func TestAttachForceHostMountPresentsZeroRefCountAndPreservesHolderOnError(t *testing.T) {
+	ctx := t.Context()
+	db, err := bolt.Open(filepath.Join(t.TempDir(), "volume.db"), 0600, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	store, err := refcount.New(db)
+	require.NoError(t, err)
+
+	m := &Manager{byName: make(map[string]VolumePlugin)}
+	driver := &recordingDriver{}
+	m.Register(driver)
+	m.SetRefCountStore(store)
+
+	// Initial same-boot attach establishes holder and Count=1.
+	_, err = m.Attach(ctx, &AttachRequest{
+		Namespace: "default", VolumeID: "vol-1", SandboxID: "sb-1", Driver: driver.Name(),
+	})
+	require.NoError(t, err)
+	require.Equal(t, []int64{0}, driver.seenCounts)
+
+	// Without ForceHostMount, re-attaching same holder on same boot presents RefCount=1.
+	_, err = m.Attach(ctx, &AttachRequest{
+		Namespace: "default", VolumeID: "vol-1", SandboxID: "sb-1", Driver: driver.Name(),
+	})
+	require.NoError(t, err)
+	require.Equal(t, []int64{0, 1}, driver.seenCounts)
+
+	// With ForceHostMount and a plugin failure, plugin receives RefCount=0 and
+	// the existing holder is NOT released.
+	driver.attachErr = errors.New("fuse remount failed")
+	_, err = m.Attach(ctx, &AttachRequest{
+		Namespace: "default", VolumeID: "vol-1", SandboxID: "sb-1", Driver: driver.Name(),
+		ForceHostMount: true,
+	})
+	require.ErrorIs(t, err, driver.attachErr)
+	require.Equal(t, []int64{0, 1, 0}, driver.seenCounts)
+
+	rec, found, err := store.GetRecord("default", "vol-1")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.EqualValues(t, 1, rec.Count)
+	require.Contains(t, rec.SandboxIDs, "sb-1")
+
+	// When the plugin recovers, ForceHostMount succeeds with RefCount=0 and Count stays 1.
+	driver.attachErr = nil
+	_, err = m.Attach(ctx, &AttachRequest{
+		Namespace: "default", VolumeID: "vol-1", SandboxID: "sb-1", Driver: driver.Name(),
+		ForceHostMount: true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, []int64{0, 1, 0, 0}, driver.seenCounts)
+
+	rec, found, err = store.GetRecord("default", "vol-1")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.EqualValues(t, 1, rec.Count)
+}
+
+func TestAttachAfterRebootPresentsZeroOnceForConcurrentHolders(t *testing.T) {
+	ctx := t.Context()
+	db, err := bolt.Open(filepath.Join(t.TempDir(), "volume.db"), 0600, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	store, err := refcount.New(db)
+	require.NoError(t, err)
+	if store.BootID() == "" {
+		t.Skip("host boot_id unavailable")
+	}
+
+	m := &Manager{byName: make(map[string]VolumePlugin)}
+	driver := &recordingDriver{}
+	m.Register(driver)
+	m.SetRefCountStore(store)
+
+	oldBoot := store.BootID() + "-prev"
+	require.NoError(t, store.Restore("default", "shared", "sb-1", driver.Name(), nil, oldBoot))
+	require.NoError(t, store.Restore("default", "shared", "sb-2", driver.Name(), nil, oldBoot))
+
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i, sb := range []string{"sb-1", "sb-2"} {
+		wg.Add(1)
+		go func(idx int, sandboxID string) {
+			defer wg.Done()
+			_, errs[idx] = m.Attach(ctx, &AttachRequest{
+				Namespace: "default", VolumeID: "shared", SandboxID: sandboxID, Driver: driver.Name(),
+			})
+		}(i, sb)
+	}
+	wg.Wait()
+	require.NoError(t, errs[0])
+	require.NoError(t, errs[1])
+	require.ElementsMatch(t, []int64{0, 2}, driver.seenCounts)
+
+	rec, found, err := store.GetRecord("default", "shared")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.EqualValues(t, 2, rec.Count)
+	require.Equal(t, store.BootID(), rec.BootID)
 }

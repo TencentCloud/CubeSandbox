@@ -36,6 +36,7 @@ var runHostDirCommand = defaultRunHostDirCommand
 var (
 	listHostDirMounts = mountinfo.GetMounts
 	unmountHostDir    = unix.Unmount
+	lstatHostDir      = os.Lstat
 )
 
 // maxStackedHostDirMounts bounds the per-mountpoint unmount loop.
@@ -106,6 +107,8 @@ func bindHostDir(ctx context.Context, srcPath, bindDest string, readOnly bool) e
 	defer remountCancel()
 
 	if err := runHostDirCommand(remountCtx, hostDirMountBinary, "-o", "remount,bind,ro", bindDest); err != nil {
+		// Undo the rw bind so a failed ro remount never leaves a writable mount behind.
+		_ = unmountHostDir(bindDest, unix.MNT_DETACH)
 		if errors.Is(err, context.DeadlineExceeded) {
 			return fmt.Errorf("remount ro %s timed out after %s: %w", bindDest, hostDirMountTimeout, err)
 		}
@@ -115,6 +118,146 @@ func bindHostDir(ctx context.Context, srcPath, bindDest string, readOnly bool) e
 		return fmt.Errorf("remount ro %s: %w", bindDest, err)
 	}
 	return nil
+}
+
+func hasHostDirVolumes(req *cubebox.RunCubeSandboxRequest) bool {
+	if req == nil {
+		return false
+	}
+	for _, v := range req.GetVolumes() {
+		if v.GetVolumeSource().GetHostDirVolumes() != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// detectStaleFuseBinds inspects existing mounts under sandboxDir and records
+// FUSE mountpoints whose backing daemon has disconnected (ENOTCONN). Non-FUSE
+// mounts (e.g. hard NFS or local binds) are never statted so they cannot block.
+func detectStaleFuseBinds(sandboxDir string) map[string]bool {
+	mounts, err := listHostDirMounts(mountinfo.PrefixFilter(sandboxDir))
+	if err != nil || len(mounts) == 0 {
+		return nil
+	}
+	var stale map[string]bool
+	for _, m := range mounts {
+		if m == nil || m.Mountpoint == "" {
+			continue
+		}
+		if m.FSType != "fuse" && !strings.HasPrefix(m.FSType, "fuse.") {
+			continue
+		}
+		if _, statErr := lstatHostDir(m.Mountpoint); errors.Is(statErr, syscall.ENOTCONN) {
+			if stale == nil {
+				stale = make(map[string]bool)
+			}
+			stale[m.Mountpoint] = true
+		}
+	}
+	return stale
+}
+
+// resetSandboxHostDirBinds inspects any existing FUSE binds under the
+// sandbox's hostdir root for ENOTCONN, then detaches all mounts under that
+// root so the caller can rebuild a clean single-layer bind view.
+func resetSandboxHostDirBinds(sandboxID string) (map[string]bool, error) {
+	if err := pathutil.ValidateSafeID(sandboxID); err != nil {
+		return nil, err
+	}
+	resolvedBase, err := filepath.EvalSymlinks(hostDirBasePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("resolve hostdir base %s: %w", hostDirBasePath, err)
+	}
+	sandboxDir := filepath.Join(resolvedBase, sandboxID)
+	fi, err := os.Lstat(sandboxDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("stat sandbox hostdir %s: %w", sandboxDir, err)
+	}
+	if !fi.IsDir() {
+		return nil, fmt.Errorf("sandbox hostdir %s is not a directory", sandboxDir)
+	}
+	stale := detectStaleFuseBinds(sandboxDir)
+	if err := detachHostDirMounts(sandboxDir); err != nil {
+		return nil, fmt.Errorf("detach hostdir mounts under %s: %w", sandboxDir, err)
+	}
+	return stale, nil
+}
+
+func (l *local) ensureRetainedHostDirVolumes(ctx context.Context, opts *workflow.CreateContext, info *StorageInfo) (bool, error) {
+	if opts == nil || opts.ReqInfo == nil || info == nil {
+		return false, nil
+	}
+	sandboxID := opts.SandboxID
+	if sandboxID == "" {
+		sandboxID = info.SandboxID
+	}
+	if sandboxID == "" {
+		return false, fmt.Errorf("ensureRetainedHostDirVolumes: sandbox ID is empty")
+	}
+
+	dirty := false
+	for _, v := range opts.ReqInfo.GetVolumes() {
+		hdv := v.GetVolumeSource().GetHostDirVolumes()
+		if hdv == nil {
+			continue
+		}
+		for _, src := range hdv.GetVolumeSources() {
+			if err := validateHostDirSourceName(src.GetName()); err != nil {
+				return dirty, fmt.Errorf("ensureRetainedHostDirVolumes: %w", err)
+			}
+			if src.GetHostPath() == "" {
+				return dirty, fmt.Errorf("ensureRetainedHostDirVolumes: volume %q has empty host_path", src.GetName())
+			}
+
+			key := v.GetName() + "/" + src.GetName()
+			var shareDir, bindDest string
+			var readOnly bool
+			if existing := info.HostDirBackendInfos[key]; existing != nil {
+				shareDir = existing.ShareDir
+				bindDest = existing.BindPath
+				readOnly = existing.ReadOnly
+			}
+			if bindDest == "" {
+				roStr := "rw"
+				for _, c := range opts.ReqInfo.GetContainers() {
+					for _, vm := range c.GetVolumeMounts() {
+						if vm.GetName() == v.GetName() && vm.GetReadonly() {
+							roStr = "ro"
+							readOnly = true
+						}
+					}
+				}
+				shareDir = filepath.Join(hostDirBasePath, sandboxID, roStr)
+				bindDest = filepath.Join(shareDir, src.GetName())
+				if info.HostDirBackendInfos == nil {
+					info.HostDirBackendInfos = make(map[string]*HostDirBackendInfo)
+				}
+				info.HostDirBackendInfos[key] = &HostDirBackendInfo{
+					VolumeName: v.GetName(),
+					ShareDir:   shareDir,
+					BindPath:   bindDest,
+					ReadOnly:   readOnly,
+				}
+				dirty = true
+			}
+
+			if err := os.MkdirAll(bindDest, 0755); err != nil {
+				return dirty, fmt.Errorf("ensureRetainedHostDirVolumes: mkdir %s: %w", bindDest, err)
+			}
+			log.G(ctx).Infof("[hostdir] restart binding %s -> %s (ro=%v)", src.GetHostPath(), bindDest, readOnly)
+			if err := bindHostDir(ctx, src.GetHostPath(), bindDest, readOnly); err != nil {
+				return dirty, fmt.Errorf("ensureRetainedHostDirVolumes: %w", err)
+			}
+		}
+	}
+	return dirty, nil
 }
 
 func (l *local) prepareHostDirVolume(ctx context.Context, opts *workflow.CreateContext,

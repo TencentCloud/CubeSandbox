@@ -282,6 +282,36 @@ func (l *local) resolveDynamicVolumePaths(ctx context.Context, info *StorageInfo
 	return nil
 }
 
+// ensureRetainedVolumes rebuilds ephemeral kernel mounts (plugin volumes and
+// host_dir_volumes) when a sandbox restarts with retained storage.
+func (l *local) ensureRetainedVolumes(ctx context.Context, opts *workflow.CreateContext, info *StorageInfo) error {
+	if info == nil || (len(info.PluginVolumeBackendInfos) == 0 && !hasHostDirVolumes(opts.ReqInfo)) {
+		return nil
+	}
+	sandboxID := opts.SandboxID
+	if sandboxID == "" {
+		sandboxID = info.SandboxID
+	}
+	staleFuseBinds, err := resetSandboxHostDirBinds(sandboxID)
+	if err != nil {
+		return fmt.Errorf("reset hostdir binds for %s: %w", sandboxID, err)
+	}
+	pvDirty, err := l.ensureRetainedPluginVolumes(ctx, opts, info, staleFuseBinds)
+	if err != nil {
+		return err
+	}
+	hdDirty, err := l.ensureRetainedHostDirVolumes(ctx, opts, info)
+	if err != nil {
+		return err
+	}
+	if pvDirty || hdDirty {
+		if err := l.writeBackendFileInfo(ctx, sandboxID, info); err != nil {
+			return fmt.Errorf("persist refreshed volume info for %s: %w", sandboxID, err)
+		}
+	}
+	return nil
+}
+
 func (l *local) refreshCowPaths(info *StorageInfo) error {
 	if info == nil || len(info.Volumes) == 0 {
 		return nil
@@ -927,6 +957,12 @@ func (l *local) Create(ctx context.Context, opts *workflow.CreateContext) (retEr
 		// before cube.disk is emitted. An empty path becomes a virtio-block of ""
 		// and the VM fails to boot.
 		if err := l.resolveDynamicVolumePaths(ctx, info); err != nil {
+			return ret.Errorf(errorcode.ErrorCode_CreateStorageFailed, "restart storage %s: %v", opts.SandboxID, err)
+		}
+		// Host mounts (FUSE/NFS/bind) are ephemeral kernel state: rebuild them
+		// idempotently so a host reboot or dead FUSE daemon never boots a VM
+		// against an empty virtiofs bind directory.
+		if err := l.ensureRetainedVolumes(ctx, opts, info); err != nil {
 			return ret.Errorf(errorcode.ErrorCode_CreateStorageFailed, "restart storage %s: %v", opts.SandboxID, err)
 		}
 		opts.StorageInfo = info
