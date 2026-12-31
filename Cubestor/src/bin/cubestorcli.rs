@@ -6439,8 +6439,8 @@ fn diff_two_files(left: &str, right: &str) {
 fn diff_overlay_layer(name: &str, local_dir: &str, end: &SharedEnd) {
     check_valid_name(name);
     let local_path = path_join_str(local_dir, name);
-    let local = open_export_image(&local_path);
-    let shared = open_shared_image(end, name);
+    let local = open_export_image(&local_path, false);
+    let shared = open_shared_image(end, name, false);
     let local_info = &local.info;
     let shared_info = &shared.info;
     let overlap = local_info.virtual_size.min(shared_info.virtual_size);
@@ -7128,9 +7128,26 @@ impl ExportImage {
             path: path.to_string(),
         }
     }
+
+    fn recheck_publishable(&self) -> cubestor::Result<()> {
+        let current = match &self.data {
+            ImageData::File(file) => {
+                read_header(file.as_raw_fd()).map_err(|e| context(e, &self.path))?
+            }
+            ImageData::Volume(volume) => {
+                try_decode_info_sink(&VolSink(volume.as_ref()), &self.path).map_err(
+                    |err| match err {
+                        StageSharedError::Header(e) => context(e, &self.path),
+                        StageSharedError::Fatal(e) => e,
+                    },
+                )?
+            }
+        };
+        check_publishable(&current, &self.path)
+    }
 }
 
-fn open_export_image(path: &str) -> ExportImage {
+fn open_export_image(path: &str, require_publishable: bool) -> ExportImage {
     let p = Path::new(path);
     let fd = open_path(p, libc::O_RDONLY | libc::O_CLOEXEC, 0).unwrap_or_else(|e| {
         die_io_volume(
@@ -7139,20 +7156,30 @@ fn open_export_image(path: &str) -> ExportImage {
             e,
         )
     });
-    let info = load_info(fd.as_raw_fd(), path);
+    let info = if require_publishable {
+        load_publishable_info(fd.as_raw_fd(), path)
+    } else {
+        load_info(fd.as_raw_fd(), path)
+    };
     ExportImage::from_file(fd, info, path)
 }
 
-fn open_shared_image(end: &SharedEnd, name: &str) -> ExportImage {
+fn open_shared_image(end: &SharedEnd, name: &str, require_publishable: bool) -> ExportImage {
     let path = path_join_str(shared_label(end), name);
     match end {
-        SharedEnd::Directory(_) => open_export_image(&path),
+        SharedEnd::Directory(_) => open_export_image(&path, require_publishable),
         SharedEnd::Store(store, _) => {
             // Read only selected ranges, without staging a full remote image.
             let volume = store
                 .open_volume(name, false)
                 .unwrap_or_else(|e| die_error(store_open_error(&format!("open shared {name}"), e)));
             let info = load_info_sink(&VolSink(volume.as_ref()), &path);
+            if require_publishable {
+                if let Err(err) = check_publishable(&info, &path) {
+                    drop(volume);
+                    die_error(err);
+                }
+            }
             ExportImage::new(ImageData::Volume(volume), info, &path)
         }
     }
@@ -7405,6 +7432,15 @@ fn write_exported_cubestor(
         |offset, buf| pwrite_full(fd, buf, offset).map_err(|e| context(e, format!("write {dest}"))),
     )?;
     fdatasync_fd(fd).map_err(|e| context(e, format!("fdatasync {dest}")))?;
+    // Catch delayed write errors before publishing a valid FULL header.
+    // Finish any remote reads before the final local header check.
+    if let Some(shared) = src.shared {
+        shared.recheck_publishable()?;
+    }
+    if let Some(parent) = src.parent {
+        parent.recheck_publishable()?;
+    }
+    src.local.recheck_publishable()?;
     mark_alloc_loaded(&mut info);
     write_headers(fd, &info, dest, true)?;
     Ok(blocks)
@@ -7466,6 +7502,68 @@ fn finish_export(format: ExportFormat, src: &ExportSources<'_>, name: &str, dest
     say!("exported {name} -> {dest} size {size} {unit} {count}");
 }
 
+// Prefer the actual backing directory when available: two daemons can serve
+// identically named volumes, and an explicit --dir can override the config.
+fn export_owner_matches(local_dir: &str, endpoint: &str) -> bool {
+    if let Some((_, argv)) = find_registered_server(endpoint) {
+        let (_, _, _, dir) = parse_server_argv(&argv);
+        if !dir.is_empty() {
+            return same_directory(local_dir, &dir);
+        }
+    }
+    default_frontend_listen().is_none_or(|owner| recorded_endpoint_matches(endpoint, owner))
+}
+
+// Point-in-time guard only. Do not open block devices or contact the daemon.
+// A read-only mapping does not rule out a second writable mapping.
+fn check_export_attachments(local_dir: &str, name: &str) -> cubestor::Result<()> {
+    use cubestor::frontend::ublk;
+
+    let busy = |dev: &str| {
+        Error::ebusy(format!(
+            "{name} is mapped to {dev}; detach writable devices before export --format cubestor"
+        ))
+        .with_code(ErrorCode::VolumeMapped)
+    };
+    for ns in cubestor_nvme_namespaces_for(None) {
+        if ns.name != name || ns.readonly {
+            continue;
+        }
+        let endpoint = fs::read_to_string(format!("/sys/class/nvme/{}/address", ns.controller))
+            .ok()
+            .and_then(|address| nvme_flush_endpoint(&address));
+        if endpoint.is_none_or(|addr| export_owner_matches(local_dir, &addr.to_string())) {
+            return Err(busy(&ns.device));
+        }
+    }
+    for binding in ublk::list_bindings(Path::new(ublk::BIND_DIR)) {
+        if binding.export == name
+            && ublk_binding_matches_kernel(&binding)
+            && export_owner_matches(local_dir, &binding.listen)
+            && read_small_sysfs_u64(&format!("/sys/block/ublkb{}/ro", binding.dev_id)) != Some(1)
+        {
+            return Err(busy(&binding.device_path()));
+        }
+    }
+    for (dev, _) in list_active_nbd_disks() {
+        let Some(binding) = device_client_info(&dev) else {
+            continue;
+        };
+        if binding.name != name {
+            continue;
+        }
+        let matches = if binding.local_dir.is_empty() {
+            export_owner_matches(local_dir, &binding.socket)
+        } else {
+            same_directory(local_dir, &binding.local_dir)
+        };
+        if matches && read_small_sysfs_u64(&format!("/sys/block/{dev}/ro")) != Some(1) {
+            return Err(busy(&format!("/dev/{dev}")));
+        }
+    }
+    Ok(())
+}
+
 fn cmd_export(args: &[String], overlay: bool) {
     let mut dir: Option<&str> = None;
     let mut local_dir: Option<&str> = None;
@@ -7525,16 +7623,14 @@ fn cmd_export(args: &[String], overlay: bool) {
             pick(dir, default_local_backend_dir()).unwrap_or_else(|| die("export needs --dir"));
         (dir, None)
     };
-    let local_path = path_join_str(local_dir, name);
-    let local = open_export_image(&local_path);
-    if format == ExportFormat::Cubestor {
-        check_publishable(&local.info, &local_path).unwrap_or_else(|e| die_error(e));
+    let require_publishable = format == ExportFormat::Cubestor;
+    if require_publishable {
+        check_export_attachments(local_dir, name).unwrap_or_else(|e| die_error(e));
     }
+    let local_path = path_join_str(local_dir, name);
+    let local = open_export_image(&local_path, require_publishable);
     let shared = shared_end.as_ref().map(|end| {
-        let shared = open_shared_image(end, name);
-        if format == ExportFormat::Cubestor {
-            check_publishable(&shared.info, &shared.path).unwrap_or_else(|e| die_error(e));
-        }
+        let shared = open_shared_image(end, name, require_publishable);
         check_overlay_pair_metadata(&local.info, &shared.info, &local_path, &shared.path);
         shared
     });
@@ -12276,7 +12372,9 @@ Usage: cubestorcli export NAME DEST
 
 Copy a volume by reading the image files. The command does not use NBD or
 NVMe. Overlay reads local, then shared, then a follow parent.
-Volumes marked WRITE_ERROR_SEEN can only be exported as raw for data recovery.
+Stop writers for the entire export. The cubestor format rejects writable
+device mappings and sources marked WRITE_ERROR_SEEN. Raw remains available
+for recovery.
 
   NAME                  Volume name. --name NAME is the same.
   DEST                  Destination file. It must not already exist.
@@ -15020,6 +15118,25 @@ end
             fs::remove_file(&path).unwrap();
         }
         fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn export_rechecks_write_error_before_publishing_header() {
+        let dir = env::temp_dir().join(format!("cubestor-export-recheck-{}", process::id()));
+        fs::create_dir(&dir).unwrap();
+        let root = StagedShared { dir };
+        cubestor::backend::local::create(&root.dir, "vol", 1 << 20, 0, 4096).unwrap();
+        let path = root.dir.join("vol");
+        let src = open_export_image(path.to_str().unwrap(), true);
+        let writer = open_path(&path, libc::O_RDWR | libc::O_CLOEXEC, 0).unwrap();
+        persist_write_error(&writer, src.info.local_header_begin).unwrap();
+        let out = fs::File::create_new(root.dir.join("dest")).unwrap();
+        let err =
+            write_exported_cubestor(&ExportSources::single(&src), out.as_raw_fd(), "vol", "dest")
+                .unwrap_err();
+        assert_eq!(err.errno, libc::EIO);
+        assert_eq!(err.code, Some(ErrorCode::VolumeWriteErrorSeen));
+        assert!(!peek_cubestor_magic(out.as_raw_fd()));
     }
 
     #[test]

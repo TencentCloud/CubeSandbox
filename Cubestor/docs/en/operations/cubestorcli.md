@@ -410,9 +410,13 @@ Without `--device`, socket flush (`--listen` + `--name`) is only available with 
 
 Reads image files directly and writes `DEST` without connecting to NBD/NVMe/ublk or reading `/dev`.
 
-On `overlay`, reads follow the local map first, then the shared baseline, and the immutable local parent when follow is enabled and the block is unchanged. If the parent is marked `WRITE_ERROR_SEEN`, export reads the child's own copy instead.
+On `overlay`, reads follow the local map first, then the shared baseline, and the immutable local parent when follow is enabled and the block is unchanged. If the parent is already marked `WRITE_ERROR_SEEN` when opened, both formats use the child's own copy instead.
 
-`export --format cubestor` rejects a source marked [`write_error_seen`](#info) with `EIO`. The default `raw` format remains available for data recovery, but raw files carry no volume flags and a successful export does not establish data integrity. Stop writers before exporting. The command checks files, not the daemon's in-memory state.
+Before copying, `--format cubestor` checks local device mappings and returns `EBUSY` (`VOLUME_MAPPED`) if it finds a writable NBD, NVMe/TCP or ublk device for the volume. Detach all writable devices first. Read-only devices may stay attached. This check does not prevent new attachments; keep writers stopped throughout the export.
+
+For `--format cubestor`, the CLI checks `local_flags` before loading each source map and again before writing the destination header. A persisted [`WRITE_ERROR_SEEN`](#info) on the local or shared layer returns `EIO` (`VOLUME_WRITE_ERROR_SEEN`). The same applies if the selected parent acquires the marker during export, since some data may already have been read from it. File checks cannot detect errors recorded only in daemon memory.
+
+The default `raw` format remains available for recovery. Raw files carry no volume flags and a successful export does not establish data integrity.
 
 | Option | Default | Meaning |
 | --- | --- | --- |

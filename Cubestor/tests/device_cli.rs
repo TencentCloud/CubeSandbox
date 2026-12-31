@@ -1038,6 +1038,91 @@ impl Drop for TestAttachCleanup {
 
 #[test]
 #[ignore = "requires root and kernel nbd, nvme-fabrics, and ublk_drv"]
+fn cubestor_export_rejects_writable_but_allows_readonly_attachments() {
+    for frontend in ["nbd", "nvme", "ublk"] {
+        let vol = format!("export-{frontend}-{}", std::process::id());
+        let root = std::env::temp_dir().join(format!("cubestor-{vol}"));
+        fs::create_dir(&root).unwrap();
+        local::create(&root, &vol, 1 << 20, 0, 4096).unwrap();
+        let conf = root.join("cubestord.conf");
+        let ctl = root.join("cubestord.ctl");
+        fs::write(
+            &conf,
+            format!(
+                "[common]\ncontrol-socket = {}\nmetrics-listen = off\nlog-level = warn\n\
+                 [frontend]\ntype = {frontend}\nlisten = {}\nio-queues = 1\n\
+                 [backend]\ntype = local\ndir = {}\n",
+                ctl.display(),
+                reserve_loopback_port(),
+                root.display()
+            ),
+        )
+        .unwrap();
+        let mut guard = TestAttachCleanup {
+            conf: conf.clone(),
+            vol: vol.clone(),
+            attached: false,
+            ro_dev: None,
+            daemon: spawn_cubestord(&conf, &ctl),
+            root: root.clone(),
+        };
+        let dest = root.join("out.vol");
+        let export = [
+            "export",
+            "--format",
+            "cubestor",
+            &vol,
+            dest.to_str().unwrap(),
+        ];
+        let ok = |args: &[&str]| {
+            let out = cubestorcli(&conf, args);
+            assert!(out.status.success(), "{frontend} {args:?}: {out:?}");
+            out
+        };
+        ok(&["attach", "--name", &vol]);
+        guard.attached = true;
+        let mut args = vec!["--error-format=json"];
+        args.extend(export);
+        let out = cubestorcli(&conf, &args);
+        assert_eq!(out.status.code(), Some(libc::EBUSY), "{frontend}: {out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("\"code\":\"VOLUME_MAPPED\""));
+        assert!(!dest.exists());
+        ok(&["export", &vol, root.join("recovery.raw").to_str().unwrap()]);
+        // A different local directory may contain an unrelated volume with the same name.
+        let other = root.join("other");
+        fs::create_dir(&other).unwrap();
+        local::create(&other, &vol, 1 << 20, 0, 4096).unwrap();
+        ok(&[
+            "export",
+            "--format",
+            "cubestor",
+            "--dir",
+            other.to_str().unwrap(),
+            &vol,
+            root.join("other.vol").to_str().unwrap(),
+        ]);
+        ok(&["detach", "--name", &vol]);
+        guard.attached = false;
+
+        let ro = ok(&["attach", "--name", &vol, "--readonly"]);
+        guard.attached = true;
+        if frontend == "nbd" {
+            guard.ro_dev = Some(parse_device(&String::from_utf8_lossy(&ro.stdout)));
+            // The first mapping is read-only; a second mapping still blocks export.
+            let rw = ok(&["attach", "--name", &vol]);
+            let rw_dev = parse_device(&String::from_utf8_lossy(&rw.stdout));
+            let mixed = cubestorcli(&conf, &export);
+            ok(&["detach", "--device", &rw_dev]);
+            assert_eq!(mixed.status.code(), Some(libc::EBUSY), "{mixed:?}");
+            assert!(!dest.exists());
+        }
+        ok(&export);
+        assert!(dest.is_file());
+    }
+}
+
+#[test]
+#[ignore = "requires root and kernel nbd, nvme-fabrics, and ublk_drv"]
 fn unified_io_queues_default_override_and_thread_cap_across_nbd_nvme_and_ublk() {
     let cpus = cubestor::frontend::online_cpus();
 

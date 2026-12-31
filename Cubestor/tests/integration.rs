@@ -4562,6 +4562,63 @@ fn test_import_preflight_preserves_existing_files_and_rejects_reserved_names() {
 }
 
 #[test]
+fn test_cubestor_export_checks_write_error_before_loading_map() {
+    for backend in ["local", "overlay", "grpc"] {
+        let env = TestEnv::new("export-before-map");
+        let conf = local_cache_config(&env, backend);
+        let conf = conf.to_str().unwrap();
+        cache_cli_ok(conf, &["create", "--size", "4K", "--name", "vol"]);
+        let local = env.local.join("vol");
+        let info = image_header(&local);
+        let dest = env.root.join("out.vol");
+        let out = dest.to_str().unwrap();
+        let check = || {
+            let (rc, _, err) = run_cli(&[
+                "-c",
+                conf,
+                "--error-format=json",
+                "export",
+                "--format",
+                "cubestor",
+                "vol",
+                out,
+            ]);
+            assert_eq!(rc, libc::EIO, "{backend}: {err}");
+            assert!(err.contains("VOLUME_WRITE_ERROR_SEEN"), "{backend}: {err}");
+            assert!(!dest.exists());
+        };
+        if backend != "local" {
+            // Exercise the shared source separately, including the gRPC reader.
+            let shared = env.shared.join("vol");
+            let original = fs::read(&shared).unwrap();
+            let mut marked = image_header(&shared);
+            marked.local_flags |= cubestor::backend::overlay::CUBESTOR_L_F_WRITE_ERROR_SEEN;
+            let mut header = [0; CUBESTOR_HEADER_SIZE];
+            marked.store_local(&mut header);
+            let mut bytes = original.clone();
+            let start = marked.local_header_begin as usize;
+            bytes[start..start + header.len()].copy_from_slice(&header);
+            fs::write(&shared, bytes).unwrap();
+            check();
+            fs::write(&shared, original).unwrap();
+        }
+        mark_write_error(&local);
+        check();
+        cache_cli_ok(conf, &["export", "--format", "raw", "vol", out]);
+        assert_eq!(fs::metadata(&dest).unwrap().len(), info.virtual_size);
+        fs::remove_file(&dest).unwrap();
+        // An unreadable map must not mask the earlier header error.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&local)
+            .unwrap()
+            .set_len(info.chunk_meta_offset)
+            .unwrap();
+        check();
+    }
+}
+
+#[test]
 fn test_diff_and_export_reject_unaligned_shared_size() {
     for backend in ["overlay", "grpc"] {
         let env = TestEnv::new("unaligned-shared");
@@ -8608,6 +8665,19 @@ fn test_export_absent_does_not_follow_parent() {
     ]);
     assert_eq!(rc, 0, "{err}");
     assert_eq!(image_page(&flat, 0), vec![0x11; 4096]);
+
+    let recovery = env.root.join("recovery.raw");
+    let (rc, _, err) = run_cli(&[
+        "export",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "child",
+        recovery.to_str().unwrap(),
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(&fs::read(recovery).unwrap()[..4096], &[0x11; 4096]);
 }
 
 #[test]
