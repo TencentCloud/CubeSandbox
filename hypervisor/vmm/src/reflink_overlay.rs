@@ -998,9 +998,9 @@ mod tests {
     /// `(dir, base, snap, page)`; the caller removes `dir`'s parent. `None`
     /// when the filesystem cannot reflink.
     fn cloned_fixture(name: &str, base_pages: u64) -> Option<(PathBuf, PathBuf, PathBuf, u64)> {
-        // FICLONE needs a reflink-capable filesystem (XFS with reflink, btrfs);
-        // REFLINK_TEST_DIR overrides the directory for hosts whose temp dir
-        // is tmpfs.
+        // FICLONE needs a reflink-capable filesystem and prepare() applies
+        // on XFS only, so the fixture requires both; REFLINK_TEST_DIR
+        // overrides the directory for hosts whose temp dir is tmpfs.
         let root = std::env::var("REFLINK_TEST_DIR")
             .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
         let page = host_page();
@@ -1025,6 +1025,17 @@ mod tests {
             // A hole up to the clone's size when the base is shorter.
             f.set_len(FIXTURE_PAGES * page).unwrap();
             f.sync_all().unwrap();
+        }
+        // A reflink-capable but non-XFS filesystem (btrfs) would otherwise
+        // hand every prepare_* test the "not applicable" result.
+        let xfs = File::open(&base)
+            .ok()
+            .and_then(|f| on_xfs(&f).ok())
+            .unwrap_or(false);
+        if !xfs {
+            eprintln!("skipping: {} is not XFS", root);
+            std::fs::remove_dir_all(dir.parent().unwrap()).ok();
+            return None;
         }
         {
             let src = File::open(&base).unwrap();
