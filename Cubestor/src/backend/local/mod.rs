@@ -33,7 +33,7 @@ use crate::backend::overlay::{
     CUBESTOR_OFF_PRIORITY, CUBESTOR_OFF_VIRTUAL_SIZE,
 };
 use crate::backend::overlay::{
-    emergency::Monitor, reclaim::ReclaimSettings, CUBESTOR_L_F_WRITE_ERROR,
+    emergency::Monitor, reclaim::ReclaimSettings, CUBESTOR_L_F_WRITE_ERROR_SEEN,
 };
 use crate::core::{Backend, Error, Result, WriteCheck};
 use crate::io_util::{
@@ -438,10 +438,8 @@ pub fn clone_with_cache(
         })?;
     let check_source = || {
         let info = read_header(src_fd.as_raw_fd())?;
-        if info.local_flags & CUBESTOR_L_F_WRITE_ERROR != 0 {
-            return Err(Error::eio(format!(
-                "{src}: cannot clone a volume with WRITE_ERROR"
-            )));
+        if info.local_flags & CUBESTOR_L_F_WRITE_ERROR_SEEN != 0 {
+            return Err(Error::volume_write_error_seen(src));
         }
         Ok(info)
     };

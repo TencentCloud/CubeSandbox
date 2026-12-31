@@ -3,7 +3,8 @@
 
 //! Sticky integrity state shared by foreground I/O and the writebehind worker.
 
-use super::format::{CubestorInfo, CUBESTOR_LOCAL_OFF_FLAGS, CUBESTOR_L_F_WRITE_ERROR};
+use super::format::{CubestorInfo, CUBESTOR_LOCAL_OFF_FLAGS, CUBESTOR_L_F_WRITE_ERROR_SEEN};
+use crate::core::Error;
 use crate::io_util::{fdatasync_fd, lock_unpoison, pread_full, pwrite_full};
 use crate::observe;
 use std::io;
@@ -58,7 +59,7 @@ pub fn persist_write_error(fd: &OwnedFd, header_begin: u64) -> io::Result<()> {
         let _lock = LocalFlagsLock::acquire(fd, header_begin)?;
         let mut raw = [0; 8];
         pread_full(fd.as_raw_fd(), &mut raw, offset)?;
-        let flags = u64::from_ne_bytes(raw) | CUBESTOR_L_F_WRITE_ERROR;
+        let flags = u64::from_ne_bytes(raw) | CUBESTOR_L_F_WRITE_ERROR_SEEN;
         pwrite_full(fd.as_raw_fd(), &flags.to_ne_bytes(), offset)?;
     }
     fdatasync_fd(fd.as_raw_fd())
@@ -75,7 +76,7 @@ pub(super) struct WriteError {
 
 impl WriteError {
     pub fn new(info: &CubestorInfo) -> Self {
-        let failed = info.local_flags & CUBESTOR_L_F_WRITE_ERROR != 0;
+        let failed = info.local_flags & CUBESTOR_L_F_WRITE_ERROR_SEEN != 0;
         Self {
             header_begin: info.local_header_begin,
             failed: AtomicBool::new(failed),
@@ -90,15 +91,14 @@ impl WriteError {
 
     /// A live CLI sync can also set the marker through a different descriptor.
     pub fn check(&self, fd: &OwnedFd, name: &str) -> crate::core::Result<()> {
-        let failed = || crate::core::Error::eio(format!("{name}: WRITE_ERROR"));
         if self.active() {
-            return Err(failed());
+            return Err(Error::volume_write_error_seen(name));
         }
         let mut raw = [0; 8];
         let offset = self.header_begin + CUBESTOR_LOCAL_OFF_FLAGS as u64;
         pread_full(fd.as_raw_fd(), &mut raw, offset)?;
-        if self.active() || u64::from_ne_bytes(raw) & CUBESTOR_L_F_WRITE_ERROR != 0 {
-            return Err(failed());
+        if self.active() || u64::from_ne_bytes(raw) & CUBESTOR_L_F_WRITE_ERROR_SEEN != 0 {
+            return Err(Error::volume_write_error_seen(name));
         }
         Ok(())
     }
@@ -115,7 +115,9 @@ impl WriteError {
             return;
         }
         if !self.failed.swap(true, Ordering::AcqRel) {
-            observe::error(format_args!("{name}: WRITE_ERROR: {cause}"));
+            observe::error(format_args!(
+                "{name}: write failed: {cause}; setting WRITE_ERROR_SEEN"
+            ));
         }
         self.persist(fd, name);
     }
@@ -128,9 +130,9 @@ impl WriteError {
         if !*persisted {
             match persist_write_error(fd, self.header_begin) {
                 Ok(()) => *persisted = true,
-                Err(err) => {
-                    observe::error(format_args!("{name}: cannot persist WRITE_ERROR: {err}"))
-                }
+                Err(err) => observe::error(format_args!(
+                    "{name}: cannot persist WRITE_ERROR_SEEN: {err}"
+                )),
             }
         }
     }

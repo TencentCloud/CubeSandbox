@@ -18,7 +18,7 @@
 
 ## Emergency
 
-**Emergency 是整个后端的低空间状态，`WRITE_ERROR` 是单个本地卷的写入错误记录。** 进入 Emergency 不代表卷已损坏；退出 Emergency 也不代表失败的写入已经补齐。`local` 和 `overlay` 都受影响，详见[触发与恢复条件](reclaim.md#emergency)。
+**Emergency 是整个后端的低空间状态，`WRITE_ERROR_SEEN` 表示单个本地卷曾发生写入错误。** 进入 Emergency 不代表卷已损坏；退出 Emergency 也不代表失败的写入已经补齐。`local` 和 `overlay` 都受影响，详见[触发与恢复条件](reclaim.md#emergency)。
 
 ### 性能影响
 
@@ -32,7 +32,7 @@
 
 水位不预留空间，也不保证在写满之前触发。突发写入可能快于采样，目录配额也可能先耗尽。后端不会仅因水位拒写或等待空间恢复；新写和需要写时复制或更新元数据的覆盖写都可能遇到 `ENOSPC` 或 `EDQUOT`。应监控剩余空间和配额，及时释放空间或扩容。
 
-发生可能导致设备数据不完整的写入或回写错误时，守护进程会尝试把 `WRITE_ERROR` 写入本地头。受管设备轻量刷新、从该卷克隆、`sync` 和 `export --format cubestor` 会报错。该标记不改变[本地回收规则](reclaim.md#级别)，不能依靠它保留本地副本。
+发生可能导致设备数据不完整的写入或回写错误时，守护进程会尝试把 `WRITE_ERROR_SEEN` 写入本地头。受管设备轻量刷新、从该卷克隆、`sync` 和 `export --format cubestor` 会报错。该标记不改变[本地回收规则](reclaim.md#级别)，不能依靠它保留本地副本。
 
 用 [`info` 和守护进程日志](../operations/cubestorcli.md#info)确认，停止使用可疑快照，从可信数据重新生成。后续写成功、重新挂载和 `check --fix` 都不能恢复丢失的数据或清除已持久化的标记。需要抢救数据时，可在本地层被回收前[导出裸文件](../operations/cubestorcli.md#export)并独立校验。
 

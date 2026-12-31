@@ -63,6 +63,7 @@ Because a single Linux `errno` can arise from distinct failure causes (for examp
 | `VOLUME_MAPPED` | `EBUSY` | Target volume is currently mapped to a block device; detach it first. |
 | `VOLUME_ALREADY_SYNCED` | `EALREADY` | Local overlay volume is already synced/published and the shared layer is `FULL`. |
 | `VOLUME_CORRUPT` | `EIO` | On-disk image header or block map is malformed or not a valid Cubestor image. |
+| `VOLUME_WRITE_ERROR_SEEN` | `EIO` | The operation was rejected because the volume has a recorded write or writeback failure. If the current I/O operation fails, it retains its own code, such as `NO_SPACE` or `IO_ERROR`. |
 | `METADATA_MISMATCH` | `EIO` | Overlay local and shared layers have incompatible metadata, layouts, or sync state (for example, local is marked synced while shared is not `FULL`). |
 | `DEVICE_NOT_ATTACHED` | `ENOENT` | `detach` found no attached device for the requested export. |
 | `DAEMON_UNAVAILABLE` | `ENOENT` / `ECONNREFUSED` / `ETIMEDOUT` | Failed to connect to or reach `cubestord` control/frontend endpoint. |
@@ -217,7 +218,7 @@ Existing chunk capacities and data offsets stay unchanged. When the new virtual 
 
 `cubestorcli sync --name NAME [--iops N] [--bandwidth RATE]`
 
-On `overlay`, publishes local modifications to the shared baseline. `sync` never promotes local cache overrides into the template. `--name` may be repeated. On `local`, rate-limit options are accepted as no-ops without copying. Both backends reject `sync` and cloning from a local volume marked [`write_error`](#info). Retrying after freeing space does not clear the marker.
+On `overlay`, publishes local modifications to the shared baseline. `sync` never promotes local cache overrides into the template. `--name` may be repeated. On `local`, rate-limit options are accepted as no-ops without copying. Both backends reject `sync` and cloning from a local volume marked [`write_error_seen`](#info). Retrying after freeing space does not clear the marker.
 
 `--iops` and `--bandwidth` override `[cli] sync-iops` and `sync-bandwidth` (`0` = unlimited). One coalesced range counts as one I/O.
 
@@ -280,9 +281,9 @@ On `overlay`, creates a local layer from the shared baseline header without copy
 
 `cubestorcli info --name NAME [--dir DIR] [--size]`
 
-**Check a volume for write errors** with `cubestorcli info --name NAME`. Look for `write_error` in `local_flags`, for example `local_flags delta write_error`. On overlay inspect `layer local`, not `layer shared`. On local there is just one image. Use `cubestorcli info --dir /path/to/local --name NAME` to inspect only the local copy. `--size` omits flags.
+**Check a volume for write errors** with `cubestorcli info --name NAME`. Look for `write_error_seen` in `local_flags`, for example `local_flags delta write_error_seen`. Older CLIs display the same bit as `write_error`. On overlay inspect `layer local`, not `layer shared`. On local there is just one image. Use `cubestorcli info --dir /path/to/local --name NAME` to inspect only the local copy. `--size` omits flags.
 
-`info` reads the file, not the daemon's in-memory state. If the daemon logs `NAME: WRITE_ERROR`, also check for `cannot persist WRITE_ERROR`. If writing the marker failed, the daemon still rejects managed light flushes for that open volume, but `info` may not show the marker. Its absence does not prove a snapshot is valid. See [protection limits and recovery](../design/constraints.md#emergency).
+`info` reads the file, not the daemon's in-memory state. If the daemon logs `setting WRITE_ERROR_SEEN`, also check for `cannot persist WRITE_ERROR_SEEN`. If writing the marker failed, the daemon still rejects managed light flushes for that open volume, but `info` may not show the marker. Its absence does not prove a snapshot is valid. See [protection limits and recovery](../design/constraints.md#emergency).
 
 Full `info` shows the template (`global_cache_policy`, `global_cache_writebehind_threshold`) and the local copy's raw settings (`local_cache_policy`, `local_cache_writebehind_threshold`). Policies appear by name and thresholds in decimal bytes (`1M` appears as `1048576`). `info` does not resolve `inherit` or `0` to daemon defaults.
 
@@ -395,9 +396,11 @@ Takes no arguments. Lists `/dev/nbdN` devices bound to this daemon, attached Cub
 
 `cubestorcli flush --device PATH [--light]`
 
-Flushes a block device under `/dev` (NBD, ublk, or NVMe). Quiesce writers before taking a snapshot. `--light` waits for device page writeback using `sync_file_range`. For a recognized Cubestor attachment it then asks the owning daemon to check `WRITE_ERROR` via `CHECK_WRITE` on its Unix control socket. A changed binding, failed check or write error fails the command. Upgrade the daemon before the CLI: an older daemon cannot answer this check, and an older CLI does not request it.
+Flushes a block device under `/dev` (NBD, ublk, or NVMe). Quiesce writers before taking a snapshot. `--light` waits for device page writeback using `sync_file_range`. For a recognized Cubestor attachment it then asks the owning daemon to check `WRITE_ERROR_SEEN` via `CHECK_WRITE` on its Unix control socket. A changed binding, failed check or write error fails the command.
 
-Normally the CLI checks once and success does not guarantee durability: delayed backend errors can still surface later. If Emergency is active at the first check, the CLI calls `fsync` once on the original block device descriptor to flush through the data plane. On success it verifies the binding again and rechecks `WRITE_ERROR` with the same daemon. Remaining in Emergency does not trigger another flush. Unmanaged devices get device writeback only. `detach --light` is unchanged.
+Upgrade the daemon before the CLI. Both must support `VOLUME_WRITE_ERROR_SEEN` to distinguish the marker from a current I/O failure. With mixed versions the marker may produce only `IO_ERROR`, and a CLI that expects the old success reply may return `EPROTO` in Emergency.
+
+Normally the CLI checks once and success does not guarantee durability: delayed backend errors can still surface later. If Emergency is active at the first check, the CLI calls `fsync` once on the original block device descriptor to flush through the data plane. On success it verifies the binding again and rechecks `WRITE_ERROR_SEEN` with the same daemon. Remaining in Emergency does not trigger another flush. Unmanaged devices get device writeback only. `detach --light` is unchanged.
 
 Without `--device`, socket flush (`--listen` + `--name`) is only available with the NBD frontend (`NBD_CMD_FLUSH`).
 
@@ -407,9 +410,9 @@ Without `--device`, socket flush (`--listen` + `--name`) is only available with 
 
 Reads image files directly and writes `DEST` without connecting to NBD/NVMe/ublk or reading `/dev`.
 
-On `overlay`, reads follow the local map first, then the shared baseline, and the immutable local parent when follow is enabled and the block is unchanged. If the parent is marked `WRITE_ERROR`, export reads the child's own copy instead.
+On `overlay`, reads follow the local map first, then the shared baseline, and the immutable local parent when follow is enabled and the block is unchanged. If the parent is marked `WRITE_ERROR_SEEN`, export reads the child's own copy instead.
 
-`export --format cubestor` rejects a source marked [`write_error`](#info) with `EIO`. The default `raw` format remains available for data recovery, but raw files carry no volume flags and a successful export does not establish data integrity. Stop writers before exporting. The command checks files, not the daemon's in-memory state.
+`export --format cubestor` rejects a source marked [`write_error_seen`](#info) with `EIO`. The default `raw` format remains available for data recovery, but raw files carry no volume flags and a successful export does not establish data integrity. Stop writers before exporting. The command checks files, not the daemon's in-memory state.
 
 | Option | Default | Meaning |
 | --- | --- | --- |

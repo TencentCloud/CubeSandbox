@@ -40,8 +40,8 @@ use super::format::{
     CUBESTOR_LOCAL_OFF_DEV_WRITE_TIME, CUBESTOR_LOCAL_OFF_FLAGS,
     CUBESTOR_LOCAL_OFF_META_WRITE_TIME, CUBESTOR_LOCAL_OFF_SYNC_STATE, CUBESTOR_L_F_DELTA,
     CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE,
-    CUBESTOR_L_F_WRITE_ERROR, CUBESTOR_OFF_FLAGS, CUBESTOR_SYNC_SYNCED, CUBESTOR_SYNC_UNSYNCED,
-    CUBESTOR_UUID_SIZE, CUBESTOR_ZERO, EXTENT_HOLE, EXTENT_ZERO,
+    CUBESTOR_L_F_WRITE_ERROR_SEEN, CUBESTOR_OFF_FLAGS, CUBESTOR_SYNC_SYNCED,
+    CUBESTOR_SYNC_UNSYNCED, CUBESTOR_UUID_SIZE, CUBESTOR_ZERO, EXTENT_HOLE, EXTENT_ZERO,
 };
 use super::shared::{volume_read, SharedStore, SharedVolume};
 use super::write_error::WriteError;
@@ -2769,7 +2769,7 @@ impl Image {
         let prev_flags = u64::from_ne_bytes(raw);
         let mut flags = prev_flags & !CUBESTOR_LOCAL_FLAG_MASK;
         if self.data_io.write_error.active() {
-            flags |= CUBESTOR_L_F_WRITE_ERROR;
+            flags |= CUBESTOR_L_F_WRITE_ERROR_SEEN;
         }
         if self.follow {
             flags |= CUBESTOR_L_F_FOLLOW;
@@ -8378,7 +8378,10 @@ mod tests {
             .unwrap();
         assert!(paused.load(Ordering::Relaxed));
         state.check_write("vol").unwrap();
-        assert_eq!(file_header(&path).local_flags & CUBESTOR_L_F_WRITE_ERROR, 0);
+        assert_eq!(
+            file_header(&path).local_flags & CUBESTOR_L_F_WRITE_ERROR_SEEN,
+            0
+        );
     }
 
     #[test]
@@ -9429,7 +9432,7 @@ mod tests {
             .check_write("vol")
             .unwrap_err()
             .message
-            .contains("WRITE_ERROR"));
+            .contains("WRITE_ERROR_SEEN"));
         assert!(crate::backend::local::clone_with_cache(
             dir.path(),
             "vol",
@@ -9464,10 +9467,10 @@ mod tests {
             );
         })));
         let err = local::clone(dir.path(), "vol", "child", 0, false).unwrap_err();
-        assert!(err.message.contains("WRITE_ERROR"));
+        assert_eq!(err.code, Some(crate::ErrorCode::VolumeWriteErrorSeen));
         assert!(!dir.path().join("child").exists());
         assert_ne!(
-            file_header(&dir.path().join("vol")).local_flags & CUBESTOR_L_F_WRITE_ERROR,
+            file_header(&dir.path().join("vol")).local_flags & CUBESTOR_L_F_WRITE_ERROR_SEEN,
             0
         );
         assert!(local::clone(dir.path(), "vol", "child", 0, false).is_err());
@@ -9516,19 +9519,17 @@ mod tests {
             Arc::new(full.into()),
         );
         assert_eq!(s.state.check_write("vol").unwrap(), WriteCheck::NeedFlush);
-        assert!(s.flush().is_err());
+        let failure = s.flush().unwrap_err();
+        assert_ne!(failure.code, Some(crate::ErrorCode::VolumeWriteErrorSeen));
         write_unpoison(&s.img.inner).local_fd = original;
         assert!(read_unpoison(&s.img.inner).dirty());
         s.state.emergency.active.store(false, Ordering::Relaxed);
-        assert!(s
-            .state
-            .check_write("vol")
-            .unwrap_err()
-            .message
-            .contains("WRITE_ERROR"));
+        let marked = s.state.check_write("vol").unwrap_err();
+        assert_eq!(marked.code, Some(crate::ErrorCode::VolumeWriteErrorSeen));
+        assert_eq!(marked.errno, libc::EIO);
         s.flush().unwrap();
         assert_ne!(
-            file_header(&dir.path().join("vol")).local_flags & CUBESTOR_L_F_WRITE_ERROR,
+            file_header(&dir.path().join("vol")).local_flags & CUBESTOR_L_F_WRITE_ERROR_SEEN,
             0
         );
     }
@@ -9552,7 +9553,7 @@ mod tests {
         s.state
             .set_local_flags("vol", CUBESTOR_L_F_READONLY)
             .unwrap();
-        let expected = CUBESTOR_L_F_WRITE_ERROR | CUBESTOR_L_F_READONLY;
+        let expected = CUBESTOR_L_F_WRITE_ERROR_SEEN | CUBESTOR_L_F_READONLY;
         assert_eq!(file_header(&path).local_flags & expected, expected);
     }
 

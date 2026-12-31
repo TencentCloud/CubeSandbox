@@ -46,7 +46,7 @@ use cubestor::backend::overlay::format::{
     CubestorInfo as CubestorHeader, CUBESTOR_ABSENT, CUBESTOR_BLOCK_SIZE, CUBESTOR_FROM_SHARED,
     CUBESTOR_G_F_FULL, CUBESTOR_HEADER_SIZE, CUBESTOR_ID_HASH_LEN, CUBESTOR_L_F_DELTA,
     CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE,
-    CUBESTOR_L_F_WRITE_ERROR, CUBESTOR_L_INCOMPAT_BLOCK_REMAP, CUBESTOR_MAGIC,
+    CUBESTOR_L_F_WRITE_ERROR_SEEN, CUBESTOR_L_INCOMPAT_BLOCK_REMAP, CUBESTOR_MAGIC,
     CUBESTOR_MAX_BLOCK_SIZE, CUBESTOR_MIN_BLOCK_SIZE, CUBESTOR_OFF_CACHE_POLICY,
     CUBESTOR_OFF_LAST_SYNC_TIME, CUBESTOR_OFF_MAGIC, CUBESTOR_OFF_PRIORITY, CUBESTOR_SYNC_SYNCED,
     CUBESTOR_SYNC_UNSYNCED, CUBESTOR_ZERO, IMPORT_PREFIX,
@@ -969,8 +969,8 @@ fn load_info(fd: RawFd, path: &str) -> CubestorHeader {
 }
 
 fn check_publishable(info: &CubestorHeader, path: &str) -> cubestor::Result<()> {
-    if info.local_flags & CUBESTOR_L_F_WRITE_ERROR != 0 {
-        return Err(Error::eio(format!("{path}: volume has WRITE_ERROR")));
+    if info.local_flags & CUBESTOR_L_F_WRITE_ERROR_SEEN != 0 {
+        return Err(Error::volume_write_error_seen(path));
     }
     Ok(())
 }
@@ -3005,7 +3005,7 @@ fn sync_local_source(
         if info.last_dev_write_time != 0 {
             if let Err(marker) = mark(info.local_header_begin) {
                 err.message
-                    .push_str(&format!("; cannot persist WRITE_ERROR: {marker}"));
+                    .push_str(&format!("; cannot persist WRITE_ERROR_SEEN: {marker}"));
             }
         }
         err
@@ -7183,7 +7183,7 @@ fn open_follow_parent(dir: &str, child: &ExportImage, follow_enabled: bool) -> O
         Err(_) => return None,
     };
     // FOLLOW is optional: use the child's own copy if the parent is suspect.
-    if info.local_flags & CUBESTOR_L_F_WRITE_ERROR != 0
+    if info.local_flags & CUBESTOR_L_F_WRITE_ERROR_SEEN != 0
         || info.name_str() != base_name
         || info.virtual_size < child.info.virtual_size
         || info.chunk_blocks != child.info.chunk_blocks
@@ -7981,7 +7981,7 @@ fn try_check_write(control: &str, export: &str, pid: u32) -> Result<(WriteCheck,
 fn flush_light(path: &str) -> cubestor::Result<()> {
     let fd = open_path(Path::new(path), libc::O_RDWR | libc::O_CLOEXEC, 0)?;
     let before = flush_binding(&fd, path)?;
-    writeback_device(&fd)?;
+    writeback_device(&fd).map_err(|err| io_error("device writeback failed", err))?;
     finish_light_flush(
         before.as_ref(),
         || flush_binding(&fd, path),
@@ -8023,7 +8023,7 @@ fn finish_light_flush(
     };
     let (status, owner) = check(pid)?;
     if status == WriteCheck::NeedFlush {
-        sync().map_err(|err| io_error("device fsync", err))?;
+        sync().map_err(|err| io_error("device fsync failed", err))?;
         verify_binding()?;
         // Only check for delayed errors. Persistent Emergency is not a retry.
         check(owner)?;
@@ -12276,7 +12276,7 @@ Usage: cubestorcli export NAME DEST
 
 Copy a volume by reading the image files. The command does not use NBD or
 NVMe. Overlay reads local, then shared, then a follow parent.
-Volumes marked WRITE_ERROR can only be exported as raw for data recovery.
+Volumes marked WRITE_ERROR_SEEN can only be exported as raw for data recovery.
 
   NAME                  Volume name. --name NAME is the same.
   DEST                  Destination file. It must not already exist.
@@ -12833,28 +12833,41 @@ fn cmd_stats(args: &[String]) {
     }
 }
 
-fn validate_control_response(unix: &str, text: &str) -> Result<(), (i32, String)> {
+fn validate_control_response(unix: &str, text: &str) -> Result<(), CliFailure> {
     if let Some(rest) = text.strip_prefix("error ") {
         let rest = rest.trim();
+        // Only a structured field before errno identifies a marked volume.
+        // Never infer the code from an I/O error message or a volume name.
+        let (code, rest) = match rest.strip_prefix("code=").and_then(|s| s.split_once(' ')) {
+            Some((value, tail)) if value == ErrorCode::VolumeWriteErrorSeen.as_str() => {
+                (Some(ErrorCode::VolumeWriteErrorSeen), tail)
+            }
+            _ => (None, rest),
+        };
         if let Some(after) = rest.strip_prefix("errno=") {
-            if let Some((code_str, msg)) = after.split_once(' ') {
-                if let Ok(errno) = code_str.parse::<i32>() {
+            if let Some((errno_str, msg)) = after.split_once(' ') {
+                if let Ok(errno) = errno_str.parse::<i32>() {
                     if errno > 0 {
-                        return Err((errno, msg.trim().to_string()));
+                        return Err((code, errno, msg.trim().to_string()));
                     }
                 }
             }
         }
-        return Err((libc::EIO, rest.to_string()));
+        return Err((None, libc::EIO, rest.to_string()));
     }
     if !text.starts_with("ok\n") {
         return Err((
+            None,
             libc::EPROTO,
             format!("{unix}: not a cubestor control socket"),
         ));
     }
     if !text.ends_with("\nend\n") {
-        return Err((libc::EPROTO, format!("{unix}: truncated control response")));
+        return Err((
+            None,
+            libc::EPROTO,
+            format!("{unix}: truncated control response"),
+        ));
     }
     Ok(())
 }
@@ -12902,7 +12915,7 @@ fn exchange_control(mut sock: IoStream, unix: &str, cmd: &str) -> Result<String,
             return Err((None, errno, msg));
         }
     }
-    validate_control_response(unix, &text).map_err(|(errno, msg)| (None, errno, msg))?;
+    validate_control_response(unix, &text)?;
     Ok(text)
 }
 
@@ -15007,17 +15020,19 @@ end
     fn write_error_rejects_synced_sources_and_late_publication() {
         let initial = CubestorHeader::new_empty(1 << 20, "vol", "").unwrap();
         let mut current = initial.clone();
-        current.local_flags |= CUBESTOR_L_F_WRITE_ERROR;
+        current.local_flags |= CUBESTOR_L_F_WRITE_ERROR_SEEN;
         for state in [CUBESTOR_SYNC_UNSYNCED, CUBESTOR_SYNC_SYNCED] {
             current.sync_state = state;
             let err = check_publishable(&current, "vol").unwrap_err();
             assert_eq!(err.errno, libc::EIO);
-            assert!(err.message.contains("WRITE_ERROR"));
+            assert_eq!(err.code, Some(ErrorCode::VolumeWriteErrorSeen));
+            assert!(err.message.contains("WRITE_ERROR_SEEN"));
             let mut raw = [0; CUBESTOR_HEADER_SIZE];
             current.store_local(&mut raw);
             let before = raw;
             let err = prepare_synced_header(&initial, &mut raw, 123, "vol").unwrap_err();
             assert_eq!(err.errno, libc::EIO);
+            assert_eq!(err.code, Some(ErrorCode::VolumeWriteErrorSeen));
             assert_eq!(raw, before);
         }
     }
@@ -15078,7 +15093,7 @@ end
         let server = thread::spawn(move || {
             let ready = "ok\nend\n";
             let emergency = "ok\nneed_flush 1\nend\n";
-            let failed = "error errno=5 WRITE_ERROR\n";
+            let failed = "error code=VOLUME_WRITE_ERROR_SEEN errno=5 vol: previous write failure recorded (WRITE_ERROR_SEEN)\n";
             for reply in [
                 ready, failed, // no device fsync
                 emergency, emergency, // still in Emergency after fsync
@@ -15097,12 +15112,9 @@ end
         let current = || Ok(Some(binding.clone()));
         let no_sync = || panic!("unexpected device fsync");
         finish_light_flush(Some(&binding), current, no_sync).unwrap();
-        assert_eq!(
-            finish_light_flush(Some(&binding), current, no_sync)
-                .unwrap_err()
-                .errno,
-            libc::EIO
-        );
+        let marked = finish_light_flush(Some(&binding), current, no_sync).unwrap_err();
+        assert_eq!(marked.errno, libc::EIO);
+        assert_eq!(marked.code, Some(ErrorCode::VolumeWriteErrorSeen));
 
         let mut syncs = 0;
         finish_light_flush(Some(&binding), current, || {
@@ -15112,12 +15124,18 @@ end
         .unwrap();
         assert_eq!(syncs, 1);
         let err = finish_light_flush(Some(&binding), current, || Ok(())).unwrap_err();
-        assert!(err.message.contains("WRITE_ERROR"));
+        assert_eq!(err.code, Some(ErrorCode::VolumeWriteErrorSeen));
+        assert_eq!(
+            err.message,
+            "vol: previous write failure recorded (WRITE_ERROR_SEEN)"
+        );
         let err = finish_light_flush(Some(&binding), current, || {
             Err(io::Error::from_raw_os_error(libc::ENOSPC))
         })
         .unwrap_err();
         assert_eq!(err.errno, libc::ENOSPC);
+        assert_eq!(err.code, None);
+        assert!(err.message.starts_with("device fsync failed:"));
 
         let mut after = binding.clone();
         let err = finish_light_flush(
@@ -15205,13 +15223,13 @@ end
         assert_eq!(
             validate_control_response("/run/test.sock", "ok\nenabled 1\nworker nbd-w0\n")
                 .unwrap_err()
-                .0,
+                .1,
             libc::EPROTO
         );
         assert_eq!(
             validate_control_response("/run/test.sock", "error bad op\n")
                 .unwrap_err()
-                .0,
+                .1,
             libc::EIO
         );
         assert_eq!(
@@ -15220,12 +15238,20 @@ end
                 &format!("error errno={} vol: unpublished writes\n", libc::EINVAL),
             )
             .unwrap_err(),
-            (libc::EINVAL, "vol: unpublished writes".to_string())
+            (None, libc::EINVAL, "vol: unpublished writes".to_string())
+        );
+        assert_eq!(
+            validate_control_response(
+                "/run/test.sock",
+                "error errno=5 WRITE_ERROR_SEEN: read failed\n"
+            )
+            .unwrap_err(),
+            (None, libc::EIO, "WRITE_ERROR_SEEN: read failed".to_string())
         );
         assert_eq!(
             validate_control_response("/run/test.sock", "garbage\n")
                 .unwrap_err()
-                .0,
+                .1,
             libc::EPROTO
         );
     }

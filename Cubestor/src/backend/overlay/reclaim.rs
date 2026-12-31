@@ -1756,7 +1756,7 @@ fn run_reclaim_thread(
 mod tests {
     use super::super::format::{
         set_name, CUBESTOR_G_F_DATA_VERIFY, CUBESTOR_G_F_JOURNAL, CUBESTOR_ID_HASH_LEN,
-        CUBESTOR_L_F_WRITE_ERROR, CUBESTOR_SYNC_UNSYNCED,
+        CUBESTOR_L_F_WRITE_ERROR_SEEN, CUBESTOR_SYNC_UNSYNCED,
     };
     use super::*;
 
@@ -2259,7 +2259,7 @@ mod tests {
                 0,
                 state,
                 0,
-                flags | CUBESTOR_L_F_WRITE_ERROR,
+                flags | CUBESTOR_L_F_WRITE_ERROR_SEEN,
                 true,
             );
         }

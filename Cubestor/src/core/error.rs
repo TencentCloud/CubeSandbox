@@ -29,6 +29,7 @@ pub enum ErrorCode {
     VolumeMapped,
     VolumeAlreadySynced,
     VolumeCorrupt,
+    VolumeWriteErrorSeen,
     MetadataMismatch,
     DeviceNotAttached,
     DaemonUnavailable,
@@ -58,6 +59,7 @@ impl ErrorCode {
             Self::VolumeMapped => "VOLUME_MAPPED",
             Self::VolumeAlreadySynced => "VOLUME_ALREADY_SYNCED",
             Self::VolumeCorrupt => "VOLUME_CORRUPT",
+            Self::VolumeWriteErrorSeen => "VOLUME_WRITE_ERROR_SEEN",
             Self::MetadataMismatch => "METADATA_MISMATCH",
             Self::DeviceNotAttached => "DEVICE_NOT_ATTACHED",
             Self::DaemonUnavailable => "DAEMON_UNAVAILABLE",
@@ -162,6 +164,14 @@ impl Error {
     #[inline]
     pub fn eio(msg: impl Into<String>) -> Self {
         Self::new(libc::EIO, msg)
+    }
+
+    /// A marker check rejected the volume, not an I/O failure of this operation.
+    pub fn volume_write_error_seen(volume: &str) -> Self {
+        Self::eio(format!(
+            "{volume}: previous write failure recorded (WRITE_ERROR_SEEN)"
+        ))
+        .with_code(ErrorCode::VolumeWriteErrorSeen)
     }
 
     #[inline]

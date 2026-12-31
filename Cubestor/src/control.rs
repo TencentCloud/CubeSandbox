@@ -645,11 +645,17 @@ fn serve(
             match backend.check_write(name) {
                 Ok(WriteCheck::Ready) => "ok\nend\n".to_string(),
                 Ok(WriteCheck::NeedFlush) => "ok\nneed_flush 1\nend\n".to_string(),
-                Err(err) => format!(
-                    "error errno={} {}\n",
-                    err.errno,
-                    err.message.replace(['\r', '\n'], " ")
-                ),
+                Err(err) => {
+                    let code = err
+                        .code
+                        .map(|c| format!("code={} ", c.as_str()))
+                        .unwrap_or_default();
+                    format!(
+                        "error {code}errno={} {}\n",
+                        err.errno,
+                        err.message.replace(['\r', '\n'], " ")
+                    )
+                }
             }
         } else {
             "error backend does not support CHECK_WRITE\n".to_string()
@@ -1159,7 +1165,8 @@ mod tests {
             }
             fn check_write(&self, export_name: &str) -> crate::core::Result<WriteCheck> {
                 match export_name {
-                    "broken" => Err(crate::core::Error::eio("WRITE_ERROR")),
+                    "broken" => Err(crate::core::Error::volume_write_error_seen(export_name)),
+                    "unreadable" => Err(crate::core::Error::eio("header read failed")),
                     "emergency" => Ok(WriteCheck::NeedFlush),
                     _ => Ok(WriteCheck::Ready),
                 }
@@ -1208,7 +1215,11 @@ mod tests {
         );
         assert_eq!(
             send_unix("CHECK_WRITE broken\n"),
-            format!("error errno={} WRITE_ERROR\n", libc::EIO)
+            "error code=VOLUME_WRITE_ERROR_SEEN errno=5 broken: previous write failure recorded (WRITE_ERROR_SEEN)\n"
+        );
+        assert_eq!(
+            send_unix("CHECK_WRITE unreadable\n"),
+            "error errno=5 header read failed\n"
         );
 
         // Loopback TCP control sockets are unauthenticated and must reject mutating commands.

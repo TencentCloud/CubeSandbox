@@ -23,7 +23,7 @@ The Unix control channel also supports `SET_LOCAL_FLAGS` and `CHECK_WRITE`. `lis
 ## Low space and volume write errors
 
 - **Is the backend operating under pressure?** Check `local_space_emergency_active`, `local_prealloc_paused` and `local_cache_fill_paused` with [`cubestorcli stats --source backend`](../operations/cubestorcli.md#stats). The daemon logs transitions as `local space emergency active=true` or `active=false`. See [performance impact](constraints.md#emergency) when investigating slow shared reads, sequential writes or snapshots.
-- **Which volume failed?** The daemon logs `NAME: WRITE_ERROR: cause` when it first records a failure. On that node, inspect the local header's `local_flags` with [`cubestorcli info --name NAME`](../operations/cubestorcli.md#info). I/O error counters in `stats` are not volume flags. Neither free space recovery nor a reset counter means missing data was restored.
+- **Which volume failed?** The daemon logs `NAME: write failed: cause; setting WRITE_ERROR_SEEN` when it first records a failure. On that node, inspect the local header's `local_flags` with [`cubestorcli info --name NAME`](../operations/cubestorcli.md#info). I/O error counters in `stats` are not volume flags. Neither free space recovery nor a reset counter means missing data was restored.
 
 ## Runtime records
 

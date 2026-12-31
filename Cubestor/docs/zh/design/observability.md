@@ -27,7 +27,7 @@ Unix 控制通道还支持 `SET_LOCAL_FLAGS` 和 `CHECK_WRITE`。列卷用 `cube
 ## 空间不足与卷写入错误
 
 - **后端是否降级**：用 [`cubestorcli stats --source backend`](../operations/cubestorcli.md#stats) 查看 `local_space_emergency_active`、`local_prealloc_paused` 和 `local_cache_fill_paused`。日志 `local space emergency active=true` / `active=false` 记录进入和退出。对照[性能影响](constraints.md#emergency)排查共享读、顺序写或快照变慢的原因。
-- **哪一个卷写入失败**：守护进程首次记录错误时打印 `卷名: WRITE_ERROR: 原因`。在该节点用 [`cubestorcli info --name 卷名`](../operations/cubestorcli.md#info) 检查本地头的 `local_flags`。`stats` 的 I/O 错误计数不是卷错误标记；空间恢复或计数归零不表示数据已经恢复。
+- **哪一个卷写入失败**：守护进程首次记录错误时打印 `卷名: write failed: 原因; setting WRITE_ERROR_SEEN`。在该节点用 [`cubestorcli info --name 卷名`](../operations/cubestorcli.md#info) 检查本地头的 `local_flags`。`stats` 的 I/O 错误计数不是卷错误标记；空间恢复或计数归零不表示数据已经恢复。
 
 ## 实例与设备绑定记录
 

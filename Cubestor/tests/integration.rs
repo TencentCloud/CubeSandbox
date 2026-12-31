@@ -4853,13 +4853,42 @@ fn test_write_error_allows_raw_recovery_but_not_cubestor_export() {
         );
         mark_write_error(&env.local.join("vol"));
 
+        let info = cache_cli_ok(conf, &["info", "--name", "vol"]);
+        assert!(
+            info.lines().any(|line| {
+                line.starts_with("local_flags ")
+                    && line
+                        .split_whitespace()
+                        .any(|flag| flag == "write_error_seen")
+            }),
+            "{info}"
+        );
         let dest = env.root.join("recovered");
         let output = dest.to_str().unwrap();
+        for args in [
+            &["sync", "--name", "vol"][..],
+            &["clone", "vol", "child"],
+            &["export", "--format", "cubestor", "vol", output],
+        ] {
+            let mut cmd = vec!["--config", conf, "--error-format=json"];
+            cmd.extend_from_slice(args);
+            let (rc, _, err) = run_cli(&cmd);
+            assert_eq!(rc, libc::EIO, "{backend} {args:?}: {err}");
+            assert!(
+                err.contains(r#""code":"VOLUME_WRITE_ERROR_SEEN","errno":5"#),
+                "{err}"
+            );
+        }
+        assert!(!env.local.join("child").exists());
+        assert!(!dest.exists());
         let (rc, _, err) = run_cli(&[
             "--config", conf, "export", "--format", "cubestor", "vol", output,
         ]);
         assert_eq!(rc, libc::EIO, "{err}");
-        assert!(err.contains("WRITE_ERROR"), "{err}");
+        assert!(
+            err.contains("previous write failure recorded (WRITE_ERROR_SEEN)"),
+            "{err}"
+        );
         assert!(!dest.exists());
         cache_cli_ok(conf, &["export", "--format", "raw", "vol", output]);
         assert_eq!(fs::read(&dest).unwrap(), data);
