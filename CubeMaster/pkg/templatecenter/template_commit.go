@@ -331,7 +331,8 @@ func restoreCommitOverrideCredentials(dst, src *sandboxtypes.CreateCubeSandboxRe
 	if err := rejectCallerSuppliedArtifactDownloadAnnotations(dst); err != nil {
 		return err
 	}
-	hasContainerArtifactURL := false
+	topArtifactID := strings.TrimSpace(dst.Annotations[constants.CubeAnnotationRootfsArtifactID])
+	matchedTopArtifact := false
 	for i, dstCtr := range dst.Containers {
 		if dstCtr == nil || dstCtr.Image == nil {
 			continue
@@ -356,12 +357,14 @@ func restoreCommitOverrideCredentials(dst, src *sandboxtypes.CreateCubeSandboxRe
 			copyMissingImageAnnotation(dstCtr.Image, srcCtr.Image, constants.CubeAnnotationRootfsArtifactToken)
 		}
 		if imageAnnotation(dstCtr.Image, constants.CubeAnnotationRootfsArtifactURL) != "" {
-			hasContainerArtifactURL = true
+			if topArtifactID != "" && dstArtifactID == topArtifactID {
+				matchedTopArtifact = true
+			}
 		} else if dstArtifactID != "" {
 			return fmt.Errorf("%w: container %d artifact %s has no download url", ErrInvalidCommitOverride, i, dstArtifactID)
 		}
 	}
-	if topArtifactID := strings.TrimSpace(dst.Annotations[constants.CubeAnnotationRootfsArtifactID]); topArtifactID != "" && !hasContainerArtifactURL {
+	if topArtifactID != "" && !matchedTopArtifact {
 		return fmt.Errorf("%w: artifact %s has no download url", ErrInvalidCommitOverride, topArtifactID)
 	}
 	return nil

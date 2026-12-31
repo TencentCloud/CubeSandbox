@@ -393,7 +393,7 @@ func TestPrepareTemplateCommitRequestRestoresSanitizedArtifactCredentials(t *tes
 		t.Fatalf("custom artifact url error=%v, want ErrInvalidCommitOverride", err)
 	}
 
-	// Top-level artifact ID without a container download URL must also fail fast.
+	// Top-level artifact ID without a matching container download URL must also fail fast.
 	topLevelOnlyOverride := &types.CreateCubeSandboxReq{
 		Annotations: map[string]string{
 			constants.CubeAnnotationRootfsArtifactID: "rfs-1",
@@ -405,6 +405,45 @@ func TestPrepareTemplateCommitRequestRestoresSanitizedArtifactCredentials(t *tes
 	}
 	if _, err := prepareTemplateCommitRequest(context.Background(), "req-1", "sb-1", "tpl-new", topLevelOnlyOverride); !errors.Is(err, ErrInvalidCommitOverride) {
 		t.Fatalf("top-level artifact id without url error=%v, want ErrInvalidCommitOverride", err)
+	}
+
+	// Top-level artifact ID that disagrees with the restored container artifact ID
+	// must fail fast so the template definition does not record the wrong base artifact.
+	topLevelMismatchOverride := &types.CreateCubeSandboxReq{
+		Annotations: map[string]string{
+			constants.CubeAnnotationRootfsArtifactID: "rfs-other",
+		},
+		Containers: []*types.Container{{
+			Name: "main",
+			Image: &types.ImageSpec{
+				Image: "rfs-1",
+				Annotations: map[string]string{
+					constants.CubeAnnotationRootfsArtifactID: "rfs-1",
+				},
+			},
+		}},
+	}
+	if _, err := prepareTemplateCommitRequest(context.Background(), "req-1", "sb-1", "tpl-new", topLevelMismatchOverride); !errors.Is(err, ErrInvalidCommitOverride) {
+		t.Fatalf("mismatched top-level artifact id error=%v, want ErrInvalidCommitOverride", err)
+	}
+
+	// Matching top-level and container artifact IDs succeed with restored credentials.
+	topLevelMatchOverride := &types.CreateCubeSandboxReq{
+		Annotations: map[string]string{
+			constants.CubeAnnotationRootfsArtifactID: "rfs-1",
+		},
+		Containers: []*types.Container{{
+			Name: "main",
+			Image: &types.ImageSpec{
+				Image: "rfs-1",
+				Annotations: map[string]string{
+					constants.CubeAnnotationRootfsArtifactID: "rfs-1",
+				},
+			},
+		}},
+	}
+	if _, err := prepareTemplateCommitRequest(context.Background(), "req-1", "sb-1", "tpl-new", topLevelMatchOverride); err != nil {
+		t.Fatalf("matching top-level artifact id: %v", err)
 	}
 
 	// Rotating image token via either field or annotation must not be overwritten
