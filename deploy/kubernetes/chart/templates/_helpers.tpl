@@ -885,7 +885,10 @@ strings, so invalid shapes fail rendering instead of inverting the value.
 {{- end -}}
 
 {{/*
-Extract extra_conf.enable_host_mount from conf.yaml: "true", "false", or "" if unset/null.
+Extract extra_conf.enable_host_mount from conf.yaml as "true" or "false".
+Explicit booleans are preserved; an explicit null/empty value stays "false"
+(matching runtime default); missing extra_conf or a missing key represents a
+pre-switch release where host-mount was enabled, so it materializes to "true".
 */}}
 {{- define "cube.hostMountValueFromConf" -}}
 {{- $conf := index . "conf" -}}
@@ -895,16 +898,20 @@ Extract extra_conf.enable_host_mount from conf.yaml: "true", "false", or "" if u
 {{- end -}}
 {{- $extra := index $doc "extra_conf" -}}
 {{- if kindIs "invalid" $extra -}}
+  true
 {{- else if not (kindIs "map" $extra) -}}
   {{- fail "live cube-master-config extra_conf must be a mapping" -}}
 {{- else if hasKey $extra "enable_host_mount" -}}
   {{- $selected := index $extra "enable_host_mount" -}}
   {{- if kindIs "invalid" $selected -}}
+    false
   {{- else if kindIs "bool" $selected -}}
     {{- ternary "true" "false" $selected -}}
   {{- else -}}
     {{- fail "live cube-master-config extra_conf.enable_host_mount must be a boolean" -}}
   {{- end -}}
+{{- else -}}
+  true
 {{- end -}}
 {{- end -}}
 

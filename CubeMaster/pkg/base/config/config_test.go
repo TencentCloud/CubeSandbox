@@ -440,35 +440,42 @@ func TestValidateAllowedHostMountPrefixes(t *testing.T) {
 	}
 }
 
-func TestHostMountEnabled_LegacyAndExplicit(t *testing.T) {
+func TestHostMountEnabled_DefaultOffAndExplicit(t *testing.T) {
 	old := cfg
 	defer func() { cfg = old }()
-
-	boolPtr := func(v bool) *bool { return &v }
 
 	cfg = nil
 	assert.False(t, HostMountEnabled())
 
-	// Unset key defaults to true for upgrade compatibility.
+	// Missing extra_conf or unset key defaults to false.
 	cfg = &Config{}
-	assert.True(t, HostMountEnabled())
-
-	cfg = &Config{ExtraConf: &ExtraConf{}}
-	assert.True(t, HostMountEnabled())
-
-	cfg = &Config{ExtraConf: &ExtraConf{EnableHostMount: boolPtr(false)}}
 	assert.False(t, HostMountEnabled())
 
-	cfg = &Config{ExtraConf: &ExtraConf{EnableHostMount: boolPtr(true)}}
+	cfg = &Config{ExtraConf: &ExtraConf{}}
+	assert.False(t, HostMountEnabled())
+
+	cfg = &Config{ExtraConf: &ExtraConf{EnableHostMount: false}}
+	assert.False(t, HostMountEnabled())
+
+	cfg = &Config{ExtraConf: &ExtraConf{EnableHostMount: true}}
 	assert.True(t, HostMountEnabled())
 }
 
 func TestExtraConfEnableHostMountYAML(t *testing.T) {
-	var cfg Config
-	require.NoError(t, yaml.Unmarshal([]byte("extra_conf:\n  enable_host_mount: false\n"), &cfg))
-	require.NotNil(t, cfg.ExtraConf)
-	require.NotNil(t, cfg.ExtraConf.EnableHostMount)
-	assert.False(t, *cfg.ExtraConf.EnableHostMount)
+	var disabled Config
+	require.NoError(t, yaml.Unmarshal([]byte("extra_conf:\n  enable_host_mount: false\n"), &disabled))
+	require.NotNil(t, disabled.ExtraConf)
+	assert.False(t, disabled.ExtraConf.EnableHostMount)
+
+	var enabled Config
+	require.NoError(t, yaml.Unmarshal([]byte("extra_conf:\n  enable_host_mount: true\n"), &enabled))
+	require.NotNil(t, enabled.ExtraConf)
+	assert.True(t, enabled.ExtraConf.EnableHostMount)
+
+	var nullVal Config
+	require.NoError(t, yaml.Unmarshal([]byte("extra_conf:\n  enable_host_mount: null\n"), &nullVal))
+	require.NotNil(t, nullVal.ExtraConf)
+	assert.False(t, nullVal.ExtraConf.EnableHostMount)
 
 	var legacy Config
 	require.NoError(t, yaml.Unmarshal([]byte("common:\n  http_port: 8089\n"), &legacy))

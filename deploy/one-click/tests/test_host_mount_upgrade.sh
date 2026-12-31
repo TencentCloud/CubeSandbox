@@ -40,7 +40,7 @@ extra_conf:
 YAML
 }
 
-# Upgrade: delegates to cubemastercli config stage.
+# Upgrade without saved baseline: delegates to cubemastercli config stage without --baseline.
 prefix="${TMP_DIR}/upgrade"
 backup="${prefix}/.backup/upgrade-test"
 log="${TMP_DIR}/upgrade.log"
@@ -50,6 +50,22 @@ write_staged "${prefix}/CubeMaster/conf.yaml"
 printf 'extra_conf:\n  enable_host_mount: false  # keep host binds off\n' > "${backup}/CubeMaster/conf.yaml"
 STUB_LOG="${log}" restore_host_mount_config_from_upgrade_backup "${prefix}" upgrade "${backup}"
 assert_contains "${log}" "config stage --staged=${prefix}/CubeMaster/conf.yaml --installed=${backup}/CubeMaster/conf.yaml"
+if grep -Fq -- "--baseline=" "${log}"; then
+  fail "upgrade without saved baseline must not pass --baseline"
+fi
+
+# Upgrade with saved baseline: backup_before_upgrade snapshots .config-baseline and staging forwards --baseline.
+prefix="${TMP_DIR}/upgrade-baseline"
+log="${TMP_DIR}/upgrade-baseline.log"
+make_stub "${prefix}" "${log}"
+mkdir -p "${prefix}/CubeMaster" "${prefix}/.config-baseline/CubeMaster"
+printf 'common:\n  http_port: 8089\n' > "${prefix}/CubeMaster/conf.yaml"
+printf 'extra_conf:\n  enable_host_mount: false\n' > "${prefix}/.config-baseline/CubeMaster/conf.yaml"
+backup="$(backup_before_upgrade "${prefix}" 2>/dev/null)"
+[[ -f "${backup}/.config-baseline/CubeMaster/conf.yaml" ]] || fail "backup_before_upgrade must snapshot CubeMaster config baseline"
+write_staged "${prefix}/CubeMaster/conf.yaml"
+STUB_LOG="${log}" restore_host_mount_config_from_upgrade_backup "${prefix}" upgrade "${backup}"
+assert_contains "${log}" "config stage --staged=${prefix}/CubeMaster/conf.yaml --installed=${backup}/CubeMaster/conf.yaml --baseline=${backup}/.config-baseline/CubeMaster/conf.yaml"
 
 # Fresh install: must not touch the packaged config or invoke the helper.
 prefix="${TMP_DIR}/fresh"

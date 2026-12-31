@@ -17,7 +17,10 @@ import (
 )
 
 // StageHostMountFile merges extra_conf.enable_host_mount from installedPath into stagedPath in place.
-func StageHostMountFile(stagedPath, installedPath string) error {
+// baselinePath optionally points to the previous release's baseline config so upgrades can distinguish
+// a pre-switch legacy release (missing key -> true) from a post-switch release where the operator
+// removed the key (missing key -> false).
+func StageHostMountFile(stagedPath, installedPath, baselinePath string) error {
 	info, err := os.Stat(stagedPath)
 	if err != nil {
 		return err
@@ -33,7 +36,14 @@ func StageHostMountFile(stagedPath, installedPath string) error {
 			return err
 		}
 	}
-	out, err := StageHostMountBytes(staged, installed)
+	var baseline []byte
+	if baselinePath != "" {
+		baseline, err = os.ReadFile(baselinePath)
+		if err != nil {
+			return err
+		}
+	}
+	out, err := StageHostMountBytes(staged, installed, baseline)
 	if err != nil {
 		return err
 	}
@@ -44,9 +54,13 @@ func StageHostMountFile(stagedPath, installedPath string) error {
 }
 
 // StageHostMountBytes returns staged with extra_conf.enable_host_mount synced from installed.
-// Preserves an explicit boolean, removes the key if absent/null in installed,
-// and returns staged unchanged if installed is nil.
-func StageHostMountBytes(staged, installed []byte) ([]byte, error) {
+//   - If installed is nil (fresh install), returns staged unchanged.
+//   - Explicit boolean in installed is preserved.
+//   - Explicit null/empty value (enable_host_mount: null) is treated as false (matches runtime default).
+//   - Missing extra_conf or missing enable_host_mount key writes explicit true only when upgrading from
+//     a pre-switch release (baseline is nil or baseline lacked enable_host_mount); if baseline already
+//     carried enable_host_mount, an omitted key in installed stays false.
+func StageHostMountBytes(staged, installed, baseline []byte) ([]byte, error) {
 	stagedDoc, err := parseHostMountMappingDoc(staged)
 	if err != nil {
 		return nil, fmt.Errorf("staged: %w", err)
@@ -75,14 +89,15 @@ func StageHostMountBytes(staged, installed []byte) ([]byte, error) {
 			return nil, errors.New("installed: extra_conf must be a mapping")
 		}
 	}
-	if installedExtra == nil {
-		removeHostMountKey(stagedExtra, "enable_host_mount")
-	} else {
-		keyIdx := hostMountMappingKeyIndex(installedExtra, "enable_host_mount")
-		if keyIdx < 0 || isHostMountNull(installedExtra.Content[keyIdx+1]) {
-			removeHostMountKey(stagedExtra, "enable_host_mount")
+	keyIdx := -1
+	if installedExtra != nil {
+		keyIdx = hostMountMappingKeyIndex(installedExtra, "enable_host_mount")
+	}
+	if keyIdx >= 0 {
+		valueNode := installedExtra.Content[keyIdx+1]
+		if isHostMountNull(valueNode) {
+			setHostMountBool(stagedExtra, false)
 		} else {
-			valueNode := installedExtra.Content[keyIdx+1]
 			if valueNode.Kind != yaml.ScalarNode || valueNode.Tag != "!!bool" {
 				return nil, fmt.Errorf("installed: extra_conf.enable_host_mount must be a boolean")
 			}
@@ -92,6 +107,12 @@ func StageHostMountBytes(staged, installed []byte) ([]byte, error) {
 			}
 			setHostMountBool(stagedExtra, enabled)
 		}
+	} else {
+		postSwitch, err := baselineHasEnableHostMount(baseline)
+		if err != nil {
+			return nil, err
+		}
+		setHostMountBool(stagedExtra, !postSwitch)
 	}
 
 	var buf bytes.Buffer
@@ -115,6 +136,29 @@ func parseHostMountMappingDoc(data []byte) (*yaml.Node, error) {
 		return nil, errors.New("expected a YAML mapping")
 	}
 	return &doc, nil
+}
+
+func baselineHasEnableHostMount(baseline []byte) (bool, error) {
+	if baseline == nil {
+		return false, nil
+	}
+	if len(bytes.TrimSpace(baseline)) == 0 {
+		return false, errors.New("baseline: config file is empty")
+	}
+	doc, err := parseHostMountMappingDoc(baseline)
+	if err != nil {
+		return false, fmt.Errorf("baseline: %w", err)
+	}
+	root := doc.Content[0]
+	extraIdx := hostMountMappingKeyIndex(root, "extra_conf")
+	if extraIdx < 0 || isHostMountNull(root.Content[extraIdx+1]) {
+		return false, nil
+	}
+	extra := root.Content[extraIdx+1]
+	if extra.Kind != yaml.MappingNode {
+		return false, errors.New("baseline: extra_conf must be a mapping")
+	}
+	return hostMountMappingKeyIndex(extra, "enable_host_mount") >= 0, nil
 }
 
 func hostMountExtraConf(root *yaml.Node, which string) (*yaml.Node, error) {
@@ -146,14 +190,6 @@ func isHostMountNull(node *yaml.Node) bool {
 		return true
 	}
 	return node.Kind == yaml.ScalarNode && node.Tag == "!!null"
-}
-
-func removeHostMountKey(mapping *yaml.Node, key string) {
-	idx := hostMountMappingKeyIndex(mapping, key)
-	if idx < 0 {
-		return
-	}
-	mapping.Content = append(mapping.Content[:idx], mapping.Content[idx+2:]...)
 }
 
 func setHostMountBool(mapping *yaml.Node, enabled bool) {

@@ -3205,6 +3205,19 @@ backup_before_upgrade() {
       || die "could not back up Cubelet/dynamicconf before upgrade"
   fi
 
+  # Snapshot the previous CubeMaster config baseline before invalidate_config_baseline
+  # removes .config-baseline so host-mount staging can tell pre-switch upgrades apart
+  # from post-switch configs where the operator omitted enable_host_mount.
+  if [[ ! -L "${install_prefix}/.config-baseline" \
+        && ! -L "${install_prefix}/.config-baseline/CubeMaster" \
+        && -f "${install_prefix}/.config-baseline/CubeMaster/conf.yaml" \
+        && ! -L "${install_prefix}/.config-baseline/CubeMaster/conf.yaml" ]]; then
+    mkdir -p "${backup_dir}/.config-baseline/CubeMaster"
+    chmod 700 "${backup_dir}/.config-baseline" "${backup_dir}/.config-baseline/CubeMaster" 2>/dev/null || true
+    cp -f "${install_prefix}/.config-baseline/CubeMaster/conf.yaml" "${backup_dir}/.config-baseline/CubeMaster/conf.yaml"
+    chmod 600 "${backup_dir}/.config-baseline/CubeMaster/conf.yaml" 2>/dev/null || true
+  fi
+
   log "backed up existing config to ${backup_dir}"
   printf '%s\n' "${backup_dir}"
 }
@@ -3237,12 +3250,15 @@ restore_volume_plugin_config_from_upgrade_backup() {
   done
 }
 
-# restore_host_mount_config_from_upgrade_backup: preserve extra_conf.enable_host_mount across upgrades.
+# restore_host_mount_config_from_upgrade_backup: preserve extra_conf.enable_host_mount across upgrades
+# (materializing missing keys from pre-switch releases as explicit true, while null or post-switch
+# omitted keys stay false).
 restore_host_mount_config_from_upgrade_backup() {
   local install_prefix="$1"
   local install_mode="$2"
   local backup_dir="$3"
-  local rel src dst cli
+  local rel src dst cli baseline
+  local -a stage_args
 
   [[ "${install_mode}" == "upgrade" ]] || return 0
 
@@ -3264,7 +3280,12 @@ restore_host_mount_config_from_upgrade_backup() {
   [[ -f "${cli}" ]] || die "cannot preserve host-mount switch: ${cli} is missing"
   chmod +x "${cli}" 2>/dev/null || true
   [[ -x "${cli}" ]] || die "cannot preserve host-mount switch: ${cli} is not executable"
-  if ! "${cli}" config stage --staged="${dst}" --installed="${src}"; then
+  stage_args=(config stage "--staged=${dst}" "--installed=${src}")
+  baseline="${backup_dir}/.config-baseline/${rel}"
+  if [[ -f "${baseline}" ]]; then
+    stage_args+=("--baseline=${baseline}")
+  fi
+  if ! "${cli}" "${stage_args[@]}"; then
     die "failed to preserve host-mount switch from ${src}"
   fi
   log "preserved host-mount switch from upgrade backup (${src})"
