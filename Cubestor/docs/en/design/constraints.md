@@ -32,7 +32,9 @@ A successful buffered device write may mean only that the kernel accepted the da
 
 The threshold reserves no space and may not trigger before the disk fills. Bursts can outpace sampling and a directory quota can run out first. The backend neither rejects writes nor waits for space solely because of the threshold. New writes and overwrites requiring copy-on-write or metadata updates can still fail with `ENOSPC` or `EDQUOT`. Monitor both free space and quotas, and free space or add capacity promptly.
 
-When a device write or writeback failure may leave data incomplete, the daemon tries to persist `WRITE_ERROR` in the local header. Managed device light flush, cloning from that volume and `sync` fail, and reclaim skips the volume. Check [`info` and daemon logs](../operations/cubestorcli.md#info), stop using suspect snapshots and recreate them from trusted data. Successful later writes, reattachment and `check --fix` cannot restore lost data or clear a persisted marker. Explicitly delete the volume only when it is no longer needed.
+When a device write or writeback failure may leave data incomplete, the daemon tries to persist `WRITE_ERROR` in the local header. Managed device light flush, cloning from that volume, `sync` and `export --format cubestor` fail. The marker does not change [reclaim eligibility](reclaim.md#levels). Do not rely on it to retain the local copy.
+
+Check [`info` and daemon logs](../operations/cubestorcli.md#info), stop using suspect snapshots and recreate them from trusted data. Successful later writes, reattachment and `check --fix` cannot restore lost data or clear a persisted marker. To recover data, [export a raw file](../operations/cubestorcli.md#export) before reclaim removes the local layer and verify the contents independently.
 
 ## Clones and parent follow (`FOLLOW`)
 

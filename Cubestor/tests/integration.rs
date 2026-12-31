@@ -3637,6 +3637,19 @@ fn image_header(path: &Path) -> CubestorHeader {
     cubestor::backend::overlay::format::load_image_bytes(&raw).unwrap()
 }
 
+fn mark_write_error(path: &Path) {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    cubestor::backend::overlay::persist_write_error(
+        &file.into(),
+        image_header(path).local_header_begin,
+    )
+    .unwrap();
+}
+
 fn map_entry(raw: &[u8], _info: &CubestorHeader, page: u32) -> u32 {
     let info = _info;
     let chunk = page / info.chunk_blocks;
@@ -4823,6 +4836,34 @@ fn test_import_cubestor_volume_and_export_cubestor_format() {
     assert_eq!(rc, 0, "{err}");
     assert!(out.contains("blocks 2"), "{out}");
     assert_eq!(image_page(&files.join("fromflat"), 0), vec![0xCD; 4096]);
+}
+
+#[test]
+fn test_write_error_allows_raw_recovery_but_not_cubestor_export() {
+    let data = vec![0x5a; 4096];
+    for backend in ["local", "overlay", "grpc"] {
+        let env = TestEnv::new("export-write-error");
+        let config = local_cache_config(&env, backend);
+        let conf = config.to_str().unwrap();
+        let seed = env.root.join("seed.raw");
+        fs::write(&seed, &data).unwrap();
+        cache_cli_ok(
+            conf,
+            &["import", "--file", seed.to_str().unwrap(), "--name", "vol"],
+        );
+        mark_write_error(&env.local.join("vol"));
+
+        let dest = env.root.join("recovered");
+        let output = dest.to_str().unwrap();
+        let (rc, _, err) = run_cli(&[
+            "--config", conf, "export", "--format", "cubestor", "vol", output,
+        ]);
+        assert_eq!(rc, libc::EIO, "{err}");
+        assert!(err.contains("WRITE_ERROR"), "{err}");
+        assert!(!dest.exists());
+        cache_cli_ok(conf, &["export", "--format", "raw", "vol", output]);
+        assert_eq!(fs::read(&dest).unwrap(), data);
+    }
 }
 
 fn stats_column(out: &str, section: &str, name: &str, column: usize) -> u64 {
@@ -8521,6 +8562,23 @@ fn test_export_absent_does_not_follow_parent() {
         &exported[size as usize..size as usize + 4096],
         &vec![0u8; 4096][..]
     );
+
+    // A failed FOLLOW parent must not supply bytes to a healthy child export.
+    mark_write_error(&env.local.join("parent"));
+    let flat = env.root.join("child.vol");
+    let (rc, _, err) = run_cli(&[
+        "export",
+        "--format",
+        "cubestor",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "child",
+        flat.to_str().unwrap(),
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(image_page(&flat, 0), vec![0x11; 4096]);
 }
 
 #[test]

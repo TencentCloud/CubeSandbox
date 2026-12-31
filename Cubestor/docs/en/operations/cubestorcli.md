@@ -407,7 +407,9 @@ Without `--device`, socket flush (`--listen` + `--name`) is only available with 
 
 Reads image files directly and writes `DEST` without connecting to NBD/NVMe/ublk or reading `/dev`.
 
-On `overlay`, reads follow the local map first, then the shared baseline, and the immutable local parent when follow is enabled and the block is unchanged.
+On `overlay`, reads follow the local map first, then the shared baseline, and the immutable local parent when follow is enabled and the block is unchanged. If the parent is marked `WRITE_ERROR`, export reads the child's own copy instead.
+
+`export --format cubestor` rejects a source marked [`write_error`](#info) with `EIO`. The default `raw` format remains available for data recovery, but raw files carry no volume flags and a successful export does not establish data integrity. Stop writers before exporting. The command checks files, not the daemon's in-memory state.
 
 | Option | Default | Meaning |
 | --- | --- | --- |

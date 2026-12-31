@@ -35,7 +35,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use super::format::{
     overlay_pair_mismatch, valid_export_name, volume_image_len, CubestorInfo, CUBESTOR_G_F_FULL,
     CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE,
-    CUBESTOR_L_F_WRITE_ERROR, CUBESTOR_SYNC_SYNCED,
+    CUBESTOR_SYNC_SYNCED,
 };
 use super::shared::{
     is_mount_loss_errno, read_volume_header, DirectoryIdentity, MountFingerprint, SharedStore,
@@ -523,9 +523,6 @@ fn compatible(local: &CubestorInfo, shared: &CubestorInfo, shared_len: u64) -> b
 fn local_ineligible_reason(info: &CubestorInfo) -> Option<&'static str> {
     if !info.local_header_present {
         return Some("local-header-missing");
-    }
-    if info.local_flags & CUBESTOR_L_F_WRITE_ERROR != 0 {
-        return Some("write-error");
     }
     if info.local_flags & CUBESTOR_L_F_FALLBACK != 0 {
         return Some("legacy-fallback");
@@ -1759,7 +1756,7 @@ fn run_reclaim_thread(
 mod tests {
     use super::super::format::{
         set_name, CUBESTOR_G_F_DATA_VERIFY, CUBESTOR_G_F_JOURNAL, CUBESTOR_ID_HASH_LEN,
-        CUBESTOR_SYNC_UNSYNCED,
+        CUBESTOR_L_F_WRITE_ERROR, CUBESTOR_SYNC_UNSYNCED,
     };
     use super::*;
 
@@ -2231,10 +2228,11 @@ mod tests {
     }
 
     #[test]
-    fn write_error_excludes_orphan_synced_and_reclaimable_images() {
+    fn write_error_does_not_change_reclaim_eligibility() {
         let dirs = TestDirs::new("write-error");
         for (name, state, flags) in [
             ("orphan", CUBESTOR_SYNC_UNSYNCED, 0),
+            ("unpublished", CUBESTOR_SYNC_UNSYNCED, 0),
             ("synced", CUBESTOR_SYNC_SYNCED, 0),
             (
                 "cache",
@@ -2265,13 +2263,17 @@ mod tests {
                 true,
             );
         }
+        let (report, events) = run(&dirs, 1, false, GIB, 2 * GIB);
+        assert_eq!(report.deleted, 1, "{events:?}");
+        assert!(!dirs.local.join("orphan").exists());
+
         let (report, events) = run(&dirs, 2, false, u64::MAX / 4, u64::MAX / 2);
-        assert_eq!(report.scanned, 3);
-        assert_eq!(report.candidates, 0, "{events:?}");
-        assert_eq!(report.deleted, 0);
-        for name in ["orphan", "synced", "cache"] {
-            assert!(dirs.local.join(name).exists());
+        assert_eq!(report.deleted, 2, "{events:?}");
+        for name in ["synced", "cache"] {
+            assert!(!dirs.local.join(name).exists());
+            assert!(dirs.shared.join(name).exists());
         }
+        assert!(dirs.local.join("unpublished").exists());
     }
 
     #[test]

@@ -16,11 +16,12 @@ The daemon and `cubestorcli reclaim` share the same file checks. Before deleting
 | 1 | Delete local layers whose matching shared baseline no longer exists (orphans) |
 | 2 | Run level 1 first, then delete local layers marked `SYNCED` or `RECLAIMABLE` (with a matching `FULL` shared baseline) from lowest `priority` to highest until free space reaches `reclaim-high` (default) |
 
-Never deleted at level 2:
+`WRITE_ERROR` does not change reclaim eligibility. If the shared baseline is gone, level 1 still applies. If the baseline exists, a write failure alone never makes unpublished data eligible for level 2.
+
+With the shared baseline present, level 2 skips:
 
 - Unsynced local layers without the `RECLAIMABLE` local flag (writes not yet published to the shared baseline)
 - Volumes carrying the legacy `FALLBACK` flag (also skipped at level 1)
-- Volumes marked `WRITE_ERROR`, even if the shared baseline is gone
 - Volumes currently open by a daemon / device
 
 The daemon schedules a pass every `reclaim-interval` seconds (default 60, must be > 0). Level 0 does not start a reclaim thread.

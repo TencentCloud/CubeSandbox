@@ -195,6 +195,7 @@
   "test_stateful_dag_model_checker": "有状态 DAG 模型检查：交错写/清零/flush/sync/克隆/删除/重启",
   "test_stats_reads_live_counters": "stats 读取实时计数器",
   "test_sync_shares_reclaim_lock_and_excludes_reclaim": "sync 与 reclaim 共享锁，同步期间排除回收",
+  "test_write_error_allows_raw_recovery_but_not_cubestor_export": "带 WRITE_ERROR 的卷允许导出裸文件抢救数据，但禁止导出为独立 Cubestor 卷",
 
   "another_daemon_does_not_claim_the_same_volume_name": "另一 daemon 不能抢占已被占用的卷名",
   "coalesce_u32_runs_merges_contiguous_and_caps_run_len": "u32 连续区间合并，并限制单段最大长度",

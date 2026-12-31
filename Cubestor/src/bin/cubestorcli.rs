@@ -7181,7 +7181,9 @@ fn open_follow_parent(dir: &str, child: &ExportImage, follow_enabled: bool) -> O
         Ok(info) => info,
         Err(_) => return None,
     };
-    if info.name_str() != base_name
+    // FOLLOW is optional: use the child's own copy if the parent is suspect.
+    if info.local_flags & CUBESTOR_L_F_WRITE_ERROR != 0
+        || info.name_str() != base_name
         || info.virtual_size < child.info.virtual_size
         || info.chunk_blocks != child.info.chunk_blocks
         || info.chunk_meta_offset != child.info.chunk_meta_offset
@@ -7430,6 +7432,17 @@ fn finish_export(format: ExportFormat, src: &ExportSources<'_>, name: &str, dest
         let t = debug_start();
         fdatasync_fd(fd).map_err(|e| context(e, format!("fdatasync {dest}")))?;
         account(OP_FSYNC, t);
+        if format == ExportFormat::Cubestor {
+            // A delayed write error can surface during the copy. Recheck the
+            // pinned local files while the destination is still guarded.
+            for image in std::iter::once(src.local).chain(src.parent) {
+                if let ImageData::File(file) = &image.data {
+                    let info =
+                        read_header(file.as_raw_fd()).map_err(|e| context(e, &image.path))?;
+                    check_publishable(&info, &image.path)?;
+                }
+            }
+        }
         Ok(count)
     }) {
         Ok(count) => count,
@@ -7513,8 +7526,14 @@ fn cmd_export(args: &[String], overlay: bool) {
     };
     let local_path = path_join_str(local_dir, name);
     let local = open_export_image(&local_path);
+    if format == ExportFormat::Cubestor {
+        check_publishable(&local.info, &local_path).unwrap_or_else(|e| die_error(e));
+    }
     let shared = shared_end.as_ref().map(|end| {
         let shared = open_shared_image(end, name);
+        if format == ExportFormat::Cubestor {
+            check_publishable(&shared.info, &shared.path).unwrap_or_else(|e| die_error(e));
+        }
         check_overlay_pair_metadata(&local.info, &shared.info, &local_path, &shared.path);
         shared
     });
@@ -12223,6 +12242,7 @@ Usage: cubestorcli export NAME DEST
 
 Copy a volume by reading the image files. The command does not use NBD or
 NVMe. Overlay reads local, then shared, then a follow parent.
+Volumes marked WRITE_ERROR can only be exported as raw for data recovery.
 
   NAME                  Volume name. --name NAME is the same.
   DEST                  Destination file. It must not already exist.
