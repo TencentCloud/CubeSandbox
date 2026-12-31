@@ -35,7 +35,7 @@ use crate::backend::overlay::{
 use crate::backend::overlay::{
     emergency::Monitor, reclaim::ReclaimSettings, CUBESTOR_L_F_WRITE_ERROR,
 };
-use crate::core::{Backend, Error, Result};
+use crate::core::{Backend, Error, Result, WriteCheck};
 use crate::io_util::{
     copy_file_at, fdatasync_fd, fstat_fd, fsync_dir, ftruncate_fd, lock_file_ex, lock_file_try,
     open_path, openat_fd, pread_full, punch_hole_or_zero, pwrite_full, read_header, unlinkat_name,
@@ -142,7 +142,7 @@ impl Backend for LocalBackend {
         self.state.set_local_flags(export_name, flags)
     }
 
-    fn check_write(&self, name: &str) -> Result<()> {
+    fn check_write(&self, name: &str) -> Result<WriteCheck> {
         self.state.check_write(name)
     }
 

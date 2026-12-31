@@ -58,6 +58,7 @@ use cubestor::backend::overlay::{
     persist_write_error, LocalCacheOptions, LocalCachePolicy, LocalFlagsLock, WriteBehindConfig,
 };
 use cubestor::bindings::{self, DeviceBinding};
+use cubestor::core::WriteCheck;
 use cubestor::frontend::nbd::protocol::{
     read_msg_or_eof, write_all_intr, NBD_CMD_DISC, NBD_CMD_FLUSH, NBD_FLAG_CAN_MULTI_CONN,
     NBD_FLAG_C_FIXED_NEWSTYLE, NBD_FLAG_C_NO_ZEROES, NBD_FLAG_HAS_FLAGS, NBD_FLAG_READ_ONLY,
@@ -71,9 +72,9 @@ use cubestor::frontend::{
     MAX_FRONTEND_IO_QUEUES,
 };
 use cubestor::io_util::{
-    fdatasync_fd, fstat_fd, fsync_dir, ftruncate_fd, load_alloc_bitmap, load_delta, load_map_at,
-    lock_file_ex, lock_file_try, lock_file_try_shared, next_file_extent, open_path, pread_full,
-    punch_hole_or_zero, pwrite_full, read_header, store_map_at, FileExtentKind,
+    fdatasync_fd, fstat_fd, fsync_dir, fsync_fd, ftruncate_fd, load_alloc_bitmap, load_delta,
+    load_map_at, lock_file_ex, lock_file_try, lock_file_try_shared, next_file_extent, open_path,
+    pread_full, punch_hole_or_zero, pwrite_full, read_header, store_map_at, FileExtentKind,
 };
 use cubestor::ratelimit::DirectionLimit;
 use cubestor::{Error, ErrorCode};
@@ -7909,90 +7910,123 @@ fn flush_binding(fd: &OwnedFd, path: &str) -> cubestor::Result<Option<DeviceBind
     Ok(Some(binding))
 }
 
-fn try_check_write(control: &str, export: &str, pid: u32) -> Result<(), CliFailure> {
+fn check_write_socket(path: &Path) -> io::Result<UnixStream> {
+    use cubestor::control::CONTROL_IO_TIMEOUT;
+    use socket2::{Domain, SockAddr, Socket, Type};
+
+    let sock = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+    // On Linux SO_SNDTIMEO also bounds connect when the Unix backlog is full.
+    sock.set_write_timeout(Some(CONTROL_IO_TIMEOUT))?;
+    sock.set_read_timeout(Some(CONTROL_IO_TIMEOUT))?;
+    sock.connect(&SockAddr::unix(path)?)?;
+    Ok(sock.into())
+}
+
+fn try_check_write(control: &str, export: &str, pid: u32) -> Result<(WriteCheck, u32), CliFailure> {
     if !valid_name(export) || export.contains(['\r', '\n']) || export.trim() != export {
         return Err((None, libc::EINVAL, "invalid CHECK_WRITE export".into()));
     }
-    if !matches!(
-        cubestor::control::parse_endpoint(control),
-        Ok(cubestor::control::ListenAddr::Unix(_))
-    ) {
+    let Ok(cubestor::control::ListenAddr::Unix(path)) = cubestor::control::parse_endpoint(control)
+    else {
         return Err((
             None,
             libc::EACCES,
             "CHECK_WRITE requires a Unix control socket".into(),
         ));
+    };
+    let sock = check_write_socket(&path).map_err(|err| {
+        let (errno, msg) = control_io_error(format!("connect {control}"), &err);
+        (Some(ErrorCode::DaemonUnavailable), errno, msg)
+    })?;
+    // Pin the peer across both checks even for bindings without a recorded PID.
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of_val(&cred) as libc::socklen_t;
+    // SAFETY: `cred` is writable for `len` bytes and `sock` is live.
+    if unsafe {
+        libc::getsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    } < 0
+    {
+        let (errno, msg) = format_io_error("SO_PEERCRED", &io::Error::last_os_error());
+        return Err((None, errno, msg));
     }
-    let sock = try_connect_endpoint(control).map_err(|(c, e, m)| (Some(c), e, m))?;
-    if pid != 0 {
-        // A control path may have been reused by another daemon.
-        let mut cred = libc::ucred {
-            pid: 0,
-            uid: 0,
-            gid: 0,
-        };
-        let mut len = std::mem::size_of_val(&cred) as libc::socklen_t;
-        // SAFETY: `cred` is writable for `len` bytes and `sock` is live.
-        if unsafe {
-            libc::getsockopt(
-                sock.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                (&mut cred as *mut libc::ucred).cast(),
-                &mut len,
-            )
-        } < 0
-        {
-            let (errno, msg) = format_io_error("SO_PEERCRED", &io::Error::last_os_error());
-            return Err((None, errno, msg));
-        }
-        if cred.pid as u32 != pid {
-            return Err((None, libc::ESTALE, format!("{control}: daemon pid changed")));
-        }
+    if cred.pid <= 0 || (pid != 0 && cred.pid as u32 != pid) {
+        return Err((None, libc::ESTALE, format!("{control}: daemon pid changed")));
     }
-    let reply = exchange_control(sock, control, &format!("CHECK_WRITE {export}\n"))?;
-    if reply != "ok\nend\n" {
-        return Err((
+    let reply = exchange_control(
+        IoStream::Unix(sock),
+        control,
+        &format!("CHECK_WRITE {export}\n"),
+    )?;
+    match reply.as_str() {
+        "ok\nend\n" => Ok((WriteCheck::Ready, cred.pid as u32)),
+        "ok\nneed_flush 1\nend\n" => Ok((WriteCheck::NeedFlush, cred.pid as u32)),
+        _ => Err((
             None,
             libc::EPROTO,
             format!("{control}: unexpected CHECK_WRITE reply"),
-        ));
+        )),
     }
-    Ok(())
 }
 
 fn flush_light(path: &str) -> cubestor::Result<()> {
     let fd = open_path(Path::new(path), libc::O_RDWR | libc::O_CLOEXEC, 0)?;
     let before = flush_binding(&fd, path)?;
     writeback_device(&fd)?;
-    finish_light_flush(before.as_ref(), flush_binding(&fd, path)?.as_ref())
+    finish_light_flush(
+        before.as_ref(),
+        || flush_binding(&fd, path),
+        || fsync_fd(fd.as_raw_fd()),
+    )
 }
 
 fn finish_light_flush(
     before: Option<&DeviceBinding>,
-    after: Option<&DeviceBinding>,
+    mut current: impl FnMut() -> cubestor::Result<Option<DeviceBinding>>,
+    sync: impl FnOnce() -> io::Result<()>,
 ) -> cubestor::Result<()> {
     // Compare the whole record, including gen: NBD can reuse the same
     // major:minor and sysfs inode across disconnect/reconnect.
-    if before != after {
-        return Err(Error::new(
-            libc::ESTALE,
-            "device binding changed during flush",
-        ));
-    }
-    if let Some(binding) = before {
-        let control = resolve_attach_control(Some(&binding.control), &binding.instance)
-            .ok_or_else(|| Error::eio("missing CHECK_WRITE control socket"))?;
-        let pid = if binding.pid == 0 {
-            find_registered_server(&binding.instance).map_or(0, |(pid, _)| pid as u32)
-        } else {
-            binding.pid
-        };
+    let mut verify_binding = || {
+        if before != current()?.as_ref() {
+            return Err(Error::new(
+                libc::ESTALE,
+                "device binding changed during flush",
+            ));
+        }
+        Ok(())
+    };
+    verify_binding()?;
+    let Some(binding) = before else { return Ok(()) };
+    let control = resolve_attach_control(Some(&binding.control), &binding.instance)
+        .ok_or_else(|| Error::eio("missing CHECK_WRITE control socket"))?;
+    let pid = if binding.pid == 0 {
+        find_registered_server(&binding.instance).map_or(0, |(pid, _)| pid as u32)
+    } else {
+        binding.pid
+    };
+    let check = |pid| {
         try_check_write(&control, &binding.export, pid).map_err(|(code, errno, message)| {
             let mut error = Error::new(errno, message);
             error.code = code;
             error
-        })?;
+        })
+    };
+    let (status, owner) = check(pid)?;
+    if status == WriteCheck::NeedFlush {
+        sync().map_err(|err| io_error("device fsync", err))?;
+        verify_binding()?;
+        // Only check for delayed errors. Persistent Emergency is not a retry.
+        check(owner)?;
     }
     Ok(())
 }
@@ -12204,8 +12238,8 @@ Without --device, NBD flushes one export through the listen address in --config.
 
   --device PATH         Block device.
   --light               Wait for device writeback. On Cubestor devices, check
-                        write errors over Unix control; only Emergency forces
-                        backend data sync.
+                        write errors over Unix control. In Emergency, fsync
+                        the device once and check for write errors again.
   --listen ADDR:PORT    NBD TCP address, with --name. Default is the listen address in --config.
   --name NAME           NBD export name for a socket flush.
 ";
@@ -12830,6 +12864,14 @@ fn try_fetch_control(unix: &str, cmd: &str) -> Result<String, CliFailure> {
     exchange_control(sock, unix, cmd)
 }
 
+fn control_io_error(ctx: String, err: &io::Error) -> (i32, String) {
+    // Blocking Linux sockets report SO_RCVTIMEO/SO_SNDTIMEO as EAGAIN.
+    if err.kind() == io::ErrorKind::WouldBlock {
+        return (libc::ETIMEDOUT, format!("{ctx}: timed out"));
+    }
+    format_io_error(ctx, err)
+}
+
 fn exchange_control(mut sock: IoStream, unix: &str, cmd: &str) -> Result<String, CliFailure> {
     let write_err = sock.write_all(cmd.as_bytes()).err();
     if let Some(ref e) = write_err {
@@ -12837,7 +12879,7 @@ fn exchange_control(mut sock: IoStream, unix: &str, cmd: &str) -> Result<String,
             e.kind(),
             io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
         ) {
-            let (errno, msg) = format_io_error(format!("write {unix}"), e);
+            let (errno, msg) = control_io_error(format!("write {unix}"), e);
             return Err((None, errno, msg));
         }
     }
@@ -12851,12 +12893,12 @@ fn exchange_control(mut sock: IoStream, unix: &str, cmd: &str) -> Result<String,
                 Some(we) => (format!("write {unix}"), we),
                 None => (format!("read {unix}"), &e),
             };
-            let (errno, msg) = format_io_error(ctx, err);
+            let (errno, msg) = control_io_error(ctx, err);
             return Err((None, errno, msg));
         }
     } else if text.is_empty() {
         if let Some(ref e) = write_err {
-            let (errno, msg) = format_io_error(format!("write {unix}"), e);
+            let (errno, msg) = control_io_error(format!("write {unix}"), e);
             return Err((None, errno, msg));
         }
     }
@@ -14980,9 +15022,8 @@ end
         }
     }
 
-    #[test]
-    fn light_flush_checks_only_the_original_attachment() {
-        let binding = DeviceBinding {
+    fn light_flush_binding(control: &str) -> DeviceBinding {
+        DeviceBinding {
             major: 43,
             minor: 0,
             frontend: "nbd".into(),
@@ -14990,21 +15031,29 @@ end
             sysfs_ino: 10,
             export: "vol".into(),
             instance: "127.0.0.1:10809".into(),
-            control: "127.0.0.1:10810".into(),
+            control: control.into(),
             pid: process::id(),
             gen: 1,
-        };
+        }
+    }
+
+    #[test]
+    fn light_flush_checks_only_the_original_attachment() {
+        let binding = light_flush_binding("127.0.0.1:10810");
         let mut reused = binding.clone();
         reused.gen += 1;
-        finish_light_flush(None, None).unwrap();
+        let no_sync = || panic!("unexpected device fsync");
+        finish_light_flush(None, || Ok(None), no_sync).unwrap();
         for after in [None, Some(&reused)] {
             assert_eq!(
-                finish_light_flush(Some(&binding), after).unwrap_err().errno,
+                finish_light_flush(Some(&binding), || Ok(after.cloned()), no_sync)
+                    .unwrap_err()
+                    .errno,
                 libc::ESTALE
             );
         }
         assert_eq!(
-            finish_light_flush(Some(&binding), Some(&binding))
+            finish_light_flush(Some(&binding), || Ok(Some(binding.clone())), no_sync)
                 .unwrap_err()
                 .errno,
             libc::EACCES
@@ -15019,6 +15068,92 @@ end
             nvme_flush_endpoint("traddr=::1,trsvcid=4420,src_addr=::1\n"),
             Some("[::1]:4420".parse().unwrap()),
         );
+    }
+
+    #[test]
+    fn light_flush_syncs_once_then_rechecks_binding_and_write_errors() {
+        let path = env::temp_dir().join(format!("lf-{}-{}.ctl", process::id(), mono_ns()));
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let binding = light_flush_binding(path.to_str().unwrap());
+        let server = thread::spawn(move || {
+            let ready = "ok\nend\n";
+            let emergency = "ok\nneed_flush 1\nend\n";
+            let failed = "error errno=5 WRITE_ERROR\n";
+            for reply in [
+                ready, failed, // no device fsync
+                emergency, emergency, // still in Emergency after fsync
+                emergency, failed,    // delayed error during fsync
+                emergency, // fsync fails
+                emergency, // device reused during fsync
+                emergency, // daemon disappears before recheck
+            ] {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut command = [0; b"CHECK_WRITE vol\n".len()];
+                sock.read_exact(&mut command).unwrap();
+                assert_eq!(&command, b"CHECK_WRITE vol\n");
+                sock.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        let current = || Ok(Some(binding.clone()));
+        let no_sync = || panic!("unexpected device fsync");
+        finish_light_flush(Some(&binding), current, no_sync).unwrap();
+        assert_eq!(
+            finish_light_flush(Some(&binding), current, no_sync)
+                .unwrap_err()
+                .errno,
+            libc::EIO
+        );
+
+        let mut syncs = 0;
+        finish_light_flush(Some(&binding), current, || {
+            syncs += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(syncs, 1);
+        let err = finish_light_flush(Some(&binding), current, || Ok(())).unwrap_err();
+        assert!(err.message.contains("WRITE_ERROR"));
+        let err = finish_light_flush(Some(&binding), current, || {
+            Err(io::Error::from_raw_os_error(libc::ENOSPC))
+        })
+        .unwrap_err();
+        assert_eq!(err.errno, libc::ENOSPC);
+
+        let mut after = binding.clone();
+        let err = finish_light_flush(
+            Some(&binding),
+            || {
+                let snapshot = after.clone();
+                after.gen += 1;
+                Ok(Some(snapshot))
+            },
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.errno, libc::ESTALE);
+        let err = finish_light_flush(Some(&binding), current, || {
+            fs::remove_file(path).unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err.code, Some(ErrorCode::DaemonUnavailable));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn light_flush_times_out_on_unresponsive_daemon() {
+        let path = env::temp_dir().join(format!("lf-stall-{}-{}.ctl", process::id(), mono_ns()));
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (_sock, _) = listener.accept().unwrap();
+            let _ = wait.recv_timeout(cubestor::control::CONTROL_IO_TIMEOUT * 3);
+        });
+        let err = try_check_write(path.to_str().unwrap(), "vol", process::id()).unwrap_err();
+        drop(done);
+        server.join().unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(err.1, libc::ETIMEDOUT);
     }
 
     #[test]

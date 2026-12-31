@@ -88,6 +88,21 @@ impl WriteError {
         self.failed.load(Ordering::Acquire)
     }
 
+    /// A live CLI sync can also set the marker through a different descriptor.
+    pub fn check(&self, fd: &OwnedFd, name: &str) -> crate::core::Result<()> {
+        let failed = || crate::core::Error::eio(format!("{name}: WRITE_ERROR"));
+        if self.active() {
+            return Err(failed());
+        }
+        let mut raw = [0; 8];
+        let offset = self.header_begin + CUBESTOR_LOCAL_OFF_FLAGS as u64;
+        pread_full(fd.as_raw_fd(), &mut raw, offset)?;
+        if self.active() || u64::from_ne_bytes(raw) & CUBESTOR_L_F_WRITE_ERROR != 0 {
+            return Err(failed());
+        }
+        Ok(())
+    }
+
     pub fn begin_device_write(&self) {
         if !self.device_writes.load(Ordering::Relaxed) {
             self.device_writes.store(true, Ordering::Release);

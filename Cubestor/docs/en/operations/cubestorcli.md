@@ -397,7 +397,7 @@ Takes no arguments. Lists `/dev/nbdN` devices bound to this daemon, attached Cub
 
 Flushes a block device under `/dev` (NBD, ublk, or NVMe). Quiesce writers before taking a snapshot. `--light` waits for device page writeback using `sync_file_range`. For a recognized Cubestor attachment it then asks the owning daemon to check `WRITE_ERROR` via `CHECK_WRITE` on its Unix control socket. A changed binding, failed check or write error fails the command. Upgrade the daemon before the CLI: an older daemon cannot answer this check, and an older CLI does not request it.
 
-Only if Emergency is active at check time does the daemon also run `fdatasync` on the local image. Otherwise success does not guarantee durability: delayed backend errors can still surface later. Unmanaged devices get device writeback only. `detach --light` is unchanged.
+Normally the CLI checks once and success does not guarantee durability: delayed backend errors can still surface later. If Emergency is active at the first check, the CLI calls `fsync` once on the original block device descriptor to flush through the data plane. On success it verifies the binding again and rechecks `WRITE_ERROR` with the same daemon. Remaining in Emergency does not trigger another flush. Unmanaged devices get device writeback only. `detach --light` is unchanged.
 
 Without `--device`, socket flush (`--listen` + `--name`) is only available with the NBD frontend (`NBD_CMD_FLUSH`).
 

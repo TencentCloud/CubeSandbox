@@ -34,7 +34,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::backend::overlay::format::{CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE};
-use crate::core::Backend;
+use crate::core::{Backend, WriteCheck};
 use crate::io_util::{
     classify_accept_error, listen_backlog_for_queue, poll_readable_until, raise_listen_backlog,
     should_log_rate_limited, wait_accept_backoff, AcceptErrorAction, BoundedQueue,
@@ -86,7 +86,7 @@ pub fn parse_endpoint(raw: &str) -> Result<ListenAddr, String> {
 }
 
 pub const CONTROL_WORKERS: usize = 8;
-const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(2);
+pub const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 enum ControlListener {
     Unix(UnixListener),
@@ -643,7 +643,8 @@ fn serve(
             )
         } else if let Some(backend) = backend {
             match backend.check_write(name) {
-                Ok(()) => "ok\nend\n".to_string(),
+                Ok(WriteCheck::Ready) => "ok\nend\n".to_string(),
+                Ok(WriteCheck::NeedFlush) => "ok\nneed_flush 1\nend\n".to_string(),
                 Err(err) => format!(
                     "error errno={} {}\n",
                     err.errno,
@@ -1156,11 +1157,12 @@ mod tests {
                     .push((export_name.to_string(), flags));
                 Ok(())
             }
-            fn check_write(&self, export_name: &str) -> crate::core::Result<()> {
-                if export_name == "broken" {
-                    return Err(crate::core::Error::eio("WRITE_ERROR"));
+            fn check_write(&self, export_name: &str) -> crate::core::Result<WriteCheck> {
+                match export_name {
+                    "broken" => Err(crate::core::Error::eio("WRITE_ERROR")),
+                    "emergency" => Ok(WriteCheck::NeedFlush),
+                    _ => Ok(WriteCheck::Ready),
                 }
-                Ok(())
             }
             fn shutdown(&self) {}
         }
@@ -1200,6 +1202,10 @@ mod tests {
         assert!(send_unix("SET_LOCAL_FLAGS vol\n").starts_with("error "));
         assert!(send_unix("SET_LOCAL_FLAGS vol bogus\n").starts_with("error "));
         assert_eq!(send_unix("CHECK_WRITE vol\n"), "ok\nend\n");
+        assert_eq!(
+            send_unix("CHECK_WRITE emergency\n"),
+            "ok\nneed_flush 1\nend\n"
+        );
         assert_eq!(
             send_unix("CHECK_WRITE broken\n"),
             format!("error errno={} WRITE_ERROR\n", libc::EIO)

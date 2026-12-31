@@ -140,6 +140,7 @@ dependencies = [
  "cubestor-shared-fs-grpc",
  "io-uring",
  "libc",
+ "socket2 0.6.5",
 ]
 
 [[package]]
