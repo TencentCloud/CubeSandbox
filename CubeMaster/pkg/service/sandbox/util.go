@@ -1163,12 +1163,7 @@ func redactSecretAnnotationsForLog(annotations map[string]string) {
 	if annotations == nil {
 		return
 	}
-	for _, key := range []string{
-		constants.CubeAnnotationRootfsArtifactToken,
-		constants.CubeAnnotationRootfsArtifactURL,
-		constants.CubeAnnotationRootfsArtifactDirectURL,
-		constants.CubeAnnotationsImageToken,
-	} {
+	for _, key := range constants.TemplateSecretAnnotationKeys {
 		if _, ok := annotations[key]; ok {
 			annotations[key] = "*"
 		}

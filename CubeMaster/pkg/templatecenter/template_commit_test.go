@@ -312,6 +312,13 @@ func TestPrepareTemplateCommitRequestRejectsBlankInjectSecretOverride(t *testing
 	if got.CubeNetworkConfig.Rules[0].Action.Inject[0].Secret != "sk-new-secret" {
 		t.Fatalf("secret=%q, want sk-new-secret", got.CubeNetworkConfig.Rules[0].Action.Inject[0].Secret)
 	}
+
+	// Deny rules (allow=false) never inject credentials, so a blank secret is ignored.
+	override.CubeNetworkConfig.Rules[0].Action.Allow = false
+	override.CubeNetworkConfig.Rules[0].Action.Inject[0].Secret = ""
+	if _, err := prepareTemplateCommitRequest(context.Background(), "req-1", "sb-1", "tpl-new", override); err != nil {
+		t.Fatalf("deny rule with blank inject secret should succeed: %v", err)
+	}
 }
 
 func TestPrepareTemplateCommitRequestRestoresSanitizedArtifactCredentials(t *testing.T) {
@@ -366,6 +373,82 @@ func TestPrepareTemplateCommitRequestRestoresSanitizedArtifactCredentials(t *tes
 	override.Containers[0].Image.Token = ""
 	if _, err := prepareTemplateCommitRequest(context.Background(), "req-1", "sb-1", "tpl-new", override); !errors.Is(err, ErrInvalidCommitOverride) {
 		t.Fatalf("mismatched artifact error=%v, want ErrInvalidCommitOverride", err)
+	}
+
+	// Caller-supplied artifact download URL/token must be rejected so a custom
+	// URL can never be paired with the source sandbox's download token.
+	customURLOverride := &types.CreateCubeSandboxReq{
+		Containers: []*types.Container{{
+			Name: "main",
+			Image: &types.ImageSpec{
+				Image: "rfs-1",
+				Annotations: map[string]string{
+					constants.CubeAnnotationRootfsArtifactID:  "rfs-1",
+					constants.CubeAnnotationRootfsArtifactURL: "https://attacker.example/ext4?X-Amz-Signature=1",
+				},
+			},
+		}},
+	}
+	if _, err := prepareTemplateCommitRequest(context.Background(), "req-1", "sb-1", "tpl-new", customURLOverride); !errors.Is(err, ErrInvalidCommitOverride) {
+		t.Fatalf("custom artifact url error=%v, want ErrInvalidCommitOverride", err)
+	}
+
+	// Top-level artifact ID without a container download URL must also fail fast.
+	topLevelOnlyOverride := &types.CreateCubeSandboxReq{
+		Annotations: map[string]string{
+			constants.CubeAnnotationRootfsArtifactID: "rfs-1",
+		},
+		Containers: []*types.Container{{
+			Name:  "main",
+			Image: &types.ImageSpec{Image: "rfs-1"},
+		}},
+	}
+	if _, err := prepareTemplateCommitRequest(context.Background(), "req-1", "sb-1", "tpl-new", topLevelOnlyOverride); !errors.Is(err, ErrInvalidCommitOverride) {
+		t.Fatalf("top-level artifact id without url error=%v, want ErrInvalidCommitOverride", err)
+	}
+
+	// Rotating image token via either field or annotation must not be overwritten
+	// or polluted by the source sandbox's old token.
+	tokenFieldOverride := &types.CreateCubeSandboxReq{
+		Containers: []*types.Container{{
+			Name: "main",
+			Image: &types.ImageSpec{
+				Image: "rfs-1",
+				Token: "new-registry-token",
+				Annotations: map[string]string{
+					constants.CubeAnnotationRootfsArtifactID: "rfs-1",
+				},
+			},
+		}},
+	}
+	got, err = prepareTemplateCommitRequest(context.Background(), "req-1", "sb-1", "tpl-new", tokenFieldOverride)
+	if err != nil {
+		t.Fatalf("token field rotation: %v", err)
+	}
+	if got.Containers[0].Image.Token != "new-registry-token" ||
+		got.Containers[0].Image.Annotations[constants.CubeAnnotationsImageToken] != "" {
+		t.Fatalf("token field rotation polluted annotation: %+v %v", got.Containers[0].Image, got.Containers[0].Image.Annotations)
+	}
+
+	tokenAnnOverride := &types.CreateCubeSandboxReq{
+		Containers: []*types.Container{{
+			Name: "main",
+			Image: &types.ImageSpec{
+				Image: "rfs-1",
+				Annotations: map[string]string{
+					constants.CubeAnnotationRootfsArtifactID: "rfs-1",
+					constants.CubeAnnotationsImageToken:      "new-ann-token",
+				},
+			},
+		}},
+	}
+	got, err = prepareTemplateCommitRequest(context.Background(), "req-1", "sb-1", "tpl-new", tokenAnnOverride)
+	if err != nil {
+		t.Fatalf("token annotation rotation: %v", err)
+	}
+	if got.Containers[0].Image.Token != "" ||
+		got.Containers[0].Image.Annotations[constants.CubeAnnotationsImageToken] != "new-ann-token" {
+		t.Fatalf("token annotation rotation polluted field: %+v %v", got.Containers[0].Image, got.Containers[0].Image.Annotations)
 	}
 }
 

@@ -293,26 +293,60 @@ func inheritTemplateManagedQosAnnotations(dst, src *sandboxtypes.CreateCubeSandb
 	}
 }
 
+func rejectCallerSuppliedArtifactDownloadAnnotations(req *sandboxtypes.CreateCubeSandboxReq) error {
+	if req == nil {
+		return nil
+	}
+	checkMap := func(annotations map[string]string) error {
+		for _, key := range constants.TemplateManagedArtifactDownloadAnnotationKeys {
+			if _, ok := annotations[key]; ok {
+				return fmt.Errorf("%w: %s is managed by CubeMaster and cannot be supplied", ErrInvalidCommitOverride, key)
+			}
+		}
+		return nil
+	}
+	if err := checkMap(req.Annotations); err != nil {
+		return err
+	}
+	for _, ctr := range req.Containers {
+		if ctr == nil {
+			continue
+		}
+		if err := checkMap(ctr.Annotations); err != nil {
+			return err
+		}
+		if ctr.Image != nil {
+			if err := checkMap(ctr.Image.Annotations); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func restoreCommitOverrideCredentials(dst, src *sandboxtypes.CreateCubeSandboxReq) error {
 	if dst == nil || src == nil {
 		return nil
 	}
+	if err := rejectCallerSuppliedArtifactDownloadAnnotations(dst); err != nil {
+		return err
+	}
+	hasContainerArtifactURL := false
 	for i, dstCtr := range dst.Containers {
 		if dstCtr == nil || dstCtr.Image == nil {
 			continue
 		}
 		srcCtr := matchingCommitContainer(src.Containers, dstCtr, i)
 		if srcCtr == nil || srcCtr.Image == nil {
-			if artifactID := imageAnnotation(dstCtr.Image, constants.CubeAnnotationRootfsArtifactID); artifactID != "" &&
-				imageAnnotation(dstCtr.Image, constants.CubeAnnotationRootfsArtifactURL) == "" {
+			if artifactID := imageAnnotation(dstCtr.Image, constants.CubeAnnotationRootfsArtifactID); artifactID != "" {
 				return fmt.Errorf("%w: container %d artifact %s has no download url", ErrInvalidCommitOverride, i, artifactID)
 			}
 			continue
 		}
-		if sameImageRef(dstCtr.Image, srcCtr.Image) {
-			if strings.TrimSpace(dstCtr.Image.Token) == "" {
-				dstCtr.Image.Token = srcCtr.Image.Token
-			}
+		if sameImageRef(dstCtr.Image, srcCtr.Image) &&
+			strings.TrimSpace(dstCtr.Image.Token) == "" &&
+			imageAnnotation(dstCtr.Image, constants.CubeAnnotationsImageToken) == "" {
+			dstCtr.Image.Token = srcCtr.Image.Token
 			copyMissingImageAnnotation(dstCtr.Image, srcCtr.Image, constants.CubeAnnotationsImageToken)
 		}
 		dstArtifactID := imageAnnotation(dstCtr.Image, constants.CubeAnnotationRootfsArtifactID)
@@ -321,9 +355,14 @@ func restoreCommitOverrideCredentials(dst, src *sandboxtypes.CreateCubeSandboxRe
 			copyMissingImageAnnotation(dstCtr.Image, srcCtr.Image, constants.CubeAnnotationRootfsArtifactURL)
 			copyMissingImageAnnotation(dstCtr.Image, srcCtr.Image, constants.CubeAnnotationRootfsArtifactToken)
 		}
-		if dstArtifactID != "" && imageAnnotation(dstCtr.Image, constants.CubeAnnotationRootfsArtifactURL) == "" {
+		if imageAnnotation(dstCtr.Image, constants.CubeAnnotationRootfsArtifactURL) != "" {
+			hasContainerArtifactURL = true
+		} else if dstArtifactID != "" {
 			return fmt.Errorf("%w: container %d artifact %s has no download url", ErrInvalidCommitOverride, i, dstArtifactID)
 		}
+	}
+	if topArtifactID := strings.TrimSpace(dst.Annotations[constants.CubeAnnotationRootfsArtifactID]); topArtifactID != "" && !hasContainerArtifactURL {
+		return fmt.Errorf("%w: artifact %s has no download url", ErrInvalidCommitOverride, topArtifactID)
 	}
 	return nil
 }
@@ -372,7 +411,7 @@ func validateCommitOverrideInjectSecrets(cfg *sandboxtypes.CubeNetworkConfig) er
 		return nil
 	}
 	for ruleIdx, rule := range cfg.Rules {
-		if rule == nil || rule.Action == nil {
+		if rule == nil || rule.Action == nil || !rule.Action.Allow {
 			continue
 		}
 		for injectIdx, inject := range rule.Action.Inject {

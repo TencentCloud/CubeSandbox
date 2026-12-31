@@ -259,7 +259,7 @@ func setTemplateAlias(r *http.Request, rt *CubeLog.RequestTrace, rawTemplateID s
 		return &templateResponse{
 			Res: &types.Res{Ret: &types.Ret{
 				RetCode: int(errorcode.ErrorCode_MasterInternalError),
-				RetMsg:  err.Error(),
+				RetMsg:  "failed to sanitize response",
 			}},
 			TemplateID: resolvedTemplateID,
 		}
@@ -513,7 +513,7 @@ func getTemplate(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 		return &templateResponse{
 			Res: &types.Res{Ret: &types.Ret{
 				RetCode: int(errorcode.ErrorCode_MasterInternalError),
-				RetMsg:  err.Error(),
+				RetMsg:  "failed to sanitize response",
 			}},
 			TemplateID: templateID,
 		}

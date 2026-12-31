@@ -112,7 +112,7 @@ func previewSandbox(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 				RequestID: req.RequestID,
 				Ret: &types.Ret{
 					RetCode: int(errorcode.ErrorCode_MasterInternalError),
-					RetMsg:  err.Error(),
+					RetMsg:  "failed to sanitize response",
 				},
 			},
 			APIRequest: apiReq,
@@ -158,7 +158,7 @@ func previewSandbox(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 				RequestID: req.RequestID,
 				Ret: &types.Ret{
 					RetCode: int(errorcode.ErrorCode_MasterInternalError),
-					RetMsg:  err.Error(),
+					RetMsg:  "failed to sanitize response",
 				},
 			},
 			APIRequest:    apiReq,

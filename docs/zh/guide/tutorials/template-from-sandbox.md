@@ -55,11 +55,11 @@ cubemastercli tpl commit \
 - 从源沙箱复制 CPU 和内存热插拔上限，使其与已捕获的虚拟机保持一致。
 - 如果某个容器仍指向同一个 rootfs 制品 ID，就从源沙箱恢复被省略的下载 URL 和 token。如果制品 ID 还在、下载 URL 仍然缺失，commit 会失败。
 - 如果某个容器仍使用同一个镜像，且镜像 token 为空，就恢复源沙箱的镜像 token。
-- 如果任何 L7 inject secret 为空，commit 会失败。请把 secret 写回文件，或省略 `--file` 以保留源沙箱请求。
+- 如果 `allow` 规则中的任何 L7 inject secret 为空，commit 会失败。请把 secret 写回文件，或省略 `--file` 以保留源沙箱请求。
 
 除非你已经自行补回每一个 inject secret，否则不要把公开的 `create_request` 直接当作 `--file`。
 
-不要在文件中设置内部注解 `cube.master.net` 或 `cube.master.blk.qos`；它们由模板托管，调用方传入会被拒绝。请通过模板的 `qos` 字段配置 QoS。
+不要在文件中设置内部注解 `cube.master.net`、`cube.master.blk.qos` 或 `cube.master.rootfs.artifact.{url,token,direct_url}`；它们由 CubeMaster 托管，调用方传入会被拒绝。请通过模板的 `qos` 字段配置 QoS。
 
 一个仅用于说明字段结构的 `template-request.json` 示例：
 

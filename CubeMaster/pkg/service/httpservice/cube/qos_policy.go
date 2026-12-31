@@ -55,10 +55,9 @@ func stripTemplateResponseAnnotations(annotations map[string]string) {
 	for _, key := range constants.TemplateManagedQosAnnotationKeys {
 		delete(annotations, key)
 	}
-	delete(annotations, constants.CubeAnnotationRootfsArtifactToken)
-	delete(annotations, constants.CubeAnnotationRootfsArtifactURL)
-	delete(annotations, constants.CubeAnnotationRootfsArtifactDirectURL)
-	delete(annotations, constants.CubeAnnotationsImageToken)
+	for _, key := range constants.TemplateSecretAnnotationKeys {
+		delete(annotations, key)
+	}
 }
 
 func redactInjectSecrets(cfg *types.CubeNetworkConfig) {

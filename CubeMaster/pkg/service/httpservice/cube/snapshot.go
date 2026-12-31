@@ -644,7 +644,7 @@ func createSnapshot(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 		return &snapshotResponse{
 			Res: &types.Res{
 				RequestID: requestID,
-				Ret:       &types.Ret{RetCode: int(errorcode.ErrorCode_MasterInternalError), RetMsg: err.Error()},
+				Ret:       &types.Ret{RetCode: int(errorcode.ErrorCode_MasterInternalError), RetMsg: "failed to sanitize response"},
 			},
 		}
 	}
@@ -694,7 +694,7 @@ func getSnapshot(r *http.Request, rt *CubeLog.RequestTrace, snapshotID string) i
 			if err != nil {
 				rt.RetCode = int64(errorcode.ErrorCode_MasterInternalError)
 				return &snapshotListResponse{
-					Res: &types.Res{RequestID: requestID, Ret: &types.Ret{RetCode: int(errorcode.ErrorCode_MasterInternalError), RetMsg: err.Error()}},
+					Res: &types.Res{RequestID: requestID, Ret: &types.Ret{RetCode: int(errorcode.ErrorCode_MasterInternalError), RetMsg: "failed to sanitize response"}},
 				}
 			}
 			rsp.Data = append(rsp.Data, resource)
@@ -716,7 +716,7 @@ func getSnapshot(r *http.Request, rt *CubeLog.RequestTrace, snapshotID string) i
 	if err != nil {
 		rt.RetCode = int64(errorcode.ErrorCode_MasterInternalError)
 		return &snapshotResponse{
-			Res: &types.Res{RequestID: requestID, Ret: &types.Ret{RetCode: int(errorcode.ErrorCode_MasterInternalError), RetMsg: err.Error()}},
+			Res: &types.Res{RequestID: requestID, Ret: &types.Ret{RetCode: int(errorcode.ErrorCode_MasterInternalError), RetMsg: "failed to sanitize response"}},
 		}
 	}
 	rt.RequestID = requestID
