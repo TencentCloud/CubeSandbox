@@ -22,6 +22,7 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/cubecow"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/log"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/storage/cow"
 )
 
@@ -409,6 +410,7 @@ func (s *HybridStore) command(ctx context.Context, args ...string) ([]byte, erro
 	}
 	out, err := s.run(runCtx, s.cubestorCLIPath, full...)
 	if err != nil {
+		log.G(ctx).Warnf("cubestorcli %s failed: %v, stderr=%q", strings.Join(args, " "), err, bytes.TrimSpace(out))
 		if runCtx.Err() == nil && !isCubestorProcessSignaled(err) {
 			var cmdName string
 			if len(args) > 0 {
