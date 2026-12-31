@@ -323,5 +323,164 @@ printf 'PASS: section 4.7 partial report and dotted output path\n'
 )
 printf 'PASS: section 4.7 explicit empty metrics URL and crash handling\n'
 
+# ---- Sections 4.8 & 4.9 cross-node resume read integration checks ----
+
+for sec in 4.8 4.9; do
+	if [ "$(parse_sections "$sec")" != "$sec" ]; then
+		printf 'FAIL: parse_sections %s\n' "$sec" >&2
+		exit 1
+	fi
+	case " $(parse_sections 4) " in
+	*" $sec "*) ;;
+	*)
+		printf 'FAIL: parse_sections 4 did not include %s\n' "$sec" >&2
+		exit 1
+		;;
+	esac
+done
+printf 'PASS: sections 4.8 and 4.9 registration\n'
+
+# Precondition checks must fail fast BEFORE preparing venv or resetting cluster.
+# shellcheck disable=SC2030,SC2031,SC2034,SC2317 # Subshell stubs sourced globals/helpers.
+(
+	set +e +u +o pipefail
+	prep_called=0
+	reset_called=0
+	prepare_snapshot_bench() { prep_called=1; return 0; }
+	env_reset() { reset_called=1; return 0; }
+	unset CUBE_BENCH_SOURCE_NODE CUBE_BENCH_TARGET_NODE CUBE_NODES
+	unset CUBE_BENCH_TARGET_METRICS_URL CUBE_BENCH_STORAGE_URL CUBE_BENCH_TARGET_SSH
+	unset CUBE_BENCH_ALLOW_NODE_ISOLATION
+
+	SECTION_FAIL_REASON=""
+	if section_4_8; then
+		printf 'FAIL: section_4_8 should fail without required env vars\n' >&2
+		exit 1
+	fi
+	if section_4_9; then
+		printf 'FAIL: section_4_9 should fail without required env vars\n' >&2
+		exit 1
+	fi
+	if [ "$prep_called" -ne 0 ] || [ "$reset_called" -ne 0 ]; then
+		printf 'FAIL: section 4.8/4.9 called prepare/reset before validating preconditions\n' >&2
+		exit 1
+	fi
+
+	# Same source and target must also fail fast before prepare/reset.
+	CUBE_BENCH_SOURCE_NODE="c1"
+	CUBE_BENCH_TARGET_NODE="c1"
+	CUBE_NODES="c1=10.0.0.1,c2=10.0.0.2"
+	CUBE_BENCH_TARGET_METRICS_URL="http://10.0.0.2:19092/metrics"
+	CUBE_BENCH_STORAGE_URL="https://storage.example.test/obj"
+	CUBE_BENCH_TARGET_SSH="root@10.0.0.2"
+	CUBE_BENCH_ALLOW_NODE_ISOLATION="1"
+	SECTION_FAIL_REASON=""
+	if section_4_8; then
+		printf 'FAIL: section_4_8 should fail when source == target\n' >&2
+		exit 1
+	fi
+	if [ "$prep_called" -ne 0 ] || [ "$reset_called" -ne 0 ]; then
+		printf 'FAIL: section_4_8 called prepare/reset when source == target\n' >&2
+		exit 1
+	fi
+)
+printf 'PASS: sections 4.8 and 4.9 fail fast before prepare/reset\n'
+
+# Section 4.8 partial failure must invoke venv python, store details JSON
+# alongside OUTPUT_MD (preserving dotted parent dir), emit table + Partial note
+# + JSON note, and return 0.
+# shellcheck disable=SC2030,SC2031,SC2034,SC2317 # Subshell stubs sourced globals/helpers.
+(
+	set +e +u +o pipefail
+	s48_dir="${tmp_root}/v2.0.dir"
+	mkdir -p "$s48_dir"
+	OUTPUT_MD="${s48_dir}/report"
+	: >"$OUTPUT_MD"
+	DATA_TXT="${s48_dir}/data.txt"
+	TO_MD="${s48_dir}/to_md.py"
+	write_to_md_py "$TO_MD"
+	CUBE_TEMPLATE_ID="tpl-48"
+	CUBE_BENCH_SOURCE_NODE="c1"
+	CUBE_BENCH_TARGET_NODE="c2"
+	CUBE_NODES="c1=10.0.0.1,c2=10.0.0.2"
+	CUBE_BENCH_TARGET_METRICS_URL="http://10.0.0.2:19092/metrics"
+	CUBE_BENCH_STORAGE_URL="https://storage.example.test/obj"
+	CUBE_BENCH_TARGET_SSH="root@10.0.0.2"
+	CUBE_BENCH_ALLOW_NODE_ISOLATION="1"
+	PYTHON_BIN="/usr/bin/python3"
+	args_log="${s48_dir}/python_args.txt"
+	: >"$args_log"
+
+	prepare_snapshot_bench() { return 0; }
+	env_reset() { return 0; }
+	require_cmds() { return 0; }
+	python() {
+		printf '%s\n' "$@" >>"$args_log"
+		local mode="" res="" conc=""
+		while [ $# -gt 0 ]; do
+			case "$1" in
+			--mode) mode="$2"; shift ;;
+			--resource) res="$2"; shift ;;
+			--concurrency) conc="$2"; shift ;;
+			esac
+			shift
+		done
+		if [ "$res" = "memory" ] && [ "$conc" = "16" ]; then
+			return 1
+		fi
+		printf '%s %s %s 25 512 128 100.000 10.000 20.000 100.000 134217728 200.000 1.500\n' "$conc" "$mode" "$res"
+		return 0
+	}
+
+	if ! section_4_8 >/dev/null 2>&1; then
+		printf 'FAIL: section_4_8 partial tier failure should return 0\n' >&2
+		exit 1
+	fi
+	assert_report_line "${s48_dir}/report-cross-resume-multi-disk-c1.json" "$args_log" || exit 1
+	assert_report_line '| 1 | multi | disk | 25 | 512 | 128 | 100.000 | 10.000 | 20.000 | 100.000 | 134217728 | 200.000 | 1.500 |' "$OUTPUT_MD" || exit 1
+	assert_report_line '> Partial: 1 of 10 tier(s) failed; the rows above are incomplete, see the terminal output.' "$OUTPUT_MD" || exit 1
+	assert_report_line "> Per-tier monotonic timestamps, scrape overheads, storage/RTT probes, and checksums are stored in \`${s48_dir}/report-cross-resume-multi-*.json\`." "$OUTPUT_MD" || exit 1
+)
+printf 'PASS: section 4.8 partial report and persistent JSON path\n'
+
+# Section 4.9 all-tier failure must return non-zero with SECTION_FAIL_REASON set.
+# shellcheck disable=SC2030,SC2031,SC2034,SC2317 # Subshell stubs sourced globals/helpers.
+(
+	set +e +u +o pipefail
+	s49_dir="${tmp_root}/s49-fail"
+	mkdir -p "$s49_dir"
+	OUTPUT_MD="${s49_dir}/report.md"
+	: >"$OUTPUT_MD"
+	DATA_TXT="${s49_dir}/data.txt"
+	TO_MD="${s49_dir}/to_md.py"
+	write_to_md_py "$TO_MD"
+	CUBE_TEMPLATE_ID="tpl-49"
+	CUBE_BENCH_SOURCE_NODE="c1"
+	CUBE_BENCH_TARGET_NODE="c2"
+	CUBE_NODES="c1=10.0.0.1,c2=10.0.0.2"
+	CUBE_BENCH_TARGET_METRICS_URL="http://10.0.0.2:19092/metrics"
+	CUBE_BENCH_STORAGE_URL="https://storage.example.test/obj"
+	CUBE_BENCH_TARGET_SSH="root@10.0.0.2"
+	CUBE_BENCH_ALLOW_NODE_ISOLATION="1"
+
+	prepare_snapshot_bench() { return 0; }
+	env_reset() { return 0; }
+	require_cmds() { return 0; }
+	python() { return 1; }
+
+	SECTION_FAIL_REASON=""
+	if section_4_9 >/dev/null 2>&1; then
+		printf 'FAIL: section_4_9 all-tier failure should return non-zero\n' >&2
+		exit 1
+	fi
+	if [ -z "$SECTION_FAIL_REASON" ]; then
+		printf 'FAIL: section_4_9 all-tier failure did not set SECTION_FAIL_REASON\n' >&2
+		exit 1
+	fi
+)
+printf 'PASS: section 4.9 all-tier failure handling\n'
+
 # shellcheck disable=SC2031 # PYTHON_BIN was only overridden inside a test subshell.
-"${PYTHON_BIN:-python3}" -m unittest "${SCRIPT_DIR}/test_stateful_save_bench.py"
+"${PYTHON_BIN:-python3}" -m unittest \
+	"${SCRIPT_DIR}/test_stateful_save_bench.py" \
+	"${SCRIPT_DIR}/test_cross_node_resume_bench.py"

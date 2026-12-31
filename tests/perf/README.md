@@ -60,7 +60,24 @@ CUBE_PROXY_NODE_IP=21.130.247.183 \
   bash tests/perf/cubebench.sh run 3.2 4
 ```
 
-3.3 会读取运行机的内存数据，因此只适用于运行机本身就是 Cubelet 的单节点部署；多节点环境会跳过该项。完整环境变量和故障排查说明可执行 `help` 或查看 `cubebench.sh` 文件头部。
+3.3 会读取运行机的内存数据，因此只适用于运行机本身就是 Cubelet 的单节点部署；多节点环境会跳过该项。
+
+4.8 和 4.9 测量跨节点恢复后的首次数据访问。两项测试会通过 `cubeopscli` 临时隔离目标节点之外的调度节点，只能在允许改变调度状态的专用集群运行；缺少必需环境变量或未设置 `CUBE_BENCH_ALLOW_NODE_ISOLATION=1` 时，运行第 4 章会自动跳过这两项。运行前应启用目标节点 Cubestor 指标、配置到 `CUBE_BENCH_TARGET_SSH` 的免密 SSH，确保沙箱镜像内含 C 编译器（`cc`），并提供存储后端探测 URL：
+
+```bash
+CUBE_NODES='source=10.0.0.11,target=10.0.0.12' \
+CUBE_BENCH_SOURCE_NODE=source \
+CUBE_BENCH_TARGET_NODE=target \
+CUBE_BENCH_ALLOW_NODE_ISOLATION=1 \
+CUBE_BENCH_TARGET_METRICS_URL=http://10.0.0.12:19092/metrics \
+CUBE_BENCH_STORAGE_URL=https://storage.example.test/probe-object \
+CUBE_BENCH_TARGET_SSH=root@10.0.0.12 \
+  bash tests/perf/cubebench.sh run 4.8 4.9
+```
+
+4.8 分别对磁盘和内存执行并发度 1、2、4、8、16 的批量恢复（单沙箱 512 MiB 数据集、顺序读取 128 MiB）。4.9 固定单并发，分别访问磁盘 512 MiB 数据集（256 KiB `O_DIRECT`）和内存 1 GiB 数据集（4 KiB 页）的 5%、10%、20%、40%、80% 确定性随机子集；每档创建新检查点，以避免复用目标节点缓存。两项均使用单调时钟从首个恢复请求计时到最后一个校验完成，并记录包围该窗口的两次指标抓取之间 `cubestor_backend_read_bytes_total` 的增量；每档明细 JSON 写入与报告同目录的 `*-cross-resume-multi-*.json` / `*-cross-resume-range-*.json`，并单独记录两次抓取的前后开销。存储带宽和 RTT 由非交互 SSH 在目标节点上探测，不计入恢复窗口；带签名查询参数或凭据的 URL 不会写入结果文件。
+
+完整环境变量和故障排查说明可执行 `help` 或查看 `cubebench.sh` 文件头部。
 
 ## JuiceFS 生命周期性能测试
 

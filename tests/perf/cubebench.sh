@@ -92,8 +92,10 @@
 #   4.5  Clone
 #   4.6  Pause / Resume
 #   4.7  Stateful Concurrent Snapshot / Pause
+#   4.8  Concurrent Cross-Node Resume First Read
+#   4.9  Cross-Node Resume Access Range
 #
-# Environment variables (run subcommand), all optional:
+# Environment variables (run subcommand), all optional unless noted:
 #   CUBE_TEMPLATE_IMAGE   test image, default cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:latest
 #                         (outside mainland China: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/sandbox-code:latest)
 #   CUBE_API_URL          CubeAPI base URL, default http://127.0.0.1:3000
@@ -135,6 +137,17 @@
 #                         set empty to disable explicitly
 #   CUBE_MYSQL_CONTAINER  Docker container name for CubeMaster MySQL used by section 4.7,
 #                         default cube-sandbox-mysql
+#   CUBE_BENCH_SOURCE_NODE  source node name or IP for 4.8/4.9 (required there)
+#   CUBE_BENCH_TARGET_NODE  target node name or IP for 4.8/4.9 (required there and must differ)
+#   CUBE_NODES            comma-separated name=IP map used to isolate all non-target nodes
+#                         during 4.8/4.9, e.g. c1=10.0.0.1,c2=10.0.0.2
+#   CUBE_BENCH_ALLOW_NODE_ISOLATION  must be 1 for 4.8/4.9; acknowledges temporary scheduler
+#                         isolation on a dedicated benchmark cluster
+#   CUBE_BENCH_TARGET_METRICS_URL  target Cubestor Prometheus endpoint (required for 4.8/4.9),
+#                         e.g. http://10.0.0.2:19092/metrics; metrics must be enabled
+#   CUBE_BENCH_STORAGE_URL  storage-backend URL used by 4.8/4.9 to record RTT and available
+#                         download bandwidth outside the measured resume window (required there)
+#   CUBE_BENCH_TARGET_SSH  ssh destination for running those probes on the target node (required)
 #
 # Example:
 #   # full report on a single-host deployment, from the repository root
@@ -436,7 +449,7 @@ QUOTA_MIN_MVM=2000
 # ---------------------------------------------------------------------------
 # Section registry: every benchmark section can be selected individually
 # ---------------------------------------------------------------------------
-ALL_SECTIONS="3.2 3.3 4.1 4.2 4.3 4.4 4.5 4.6 4.7"
+ALL_SECTIONS="3.2 3.3 4.1 4.2 4.3 4.4 4.5 4.6 4.7 4.8 4.9"
 
 section_title() {
 	case "$1" in
@@ -449,6 +462,8 @@ section_title() {
 	4.5) echo "4.5 Clone" ;;
 	4.6) echo "4.6 Pause / Resume" ;;
 	4.7) echo "4.7 Stateful Concurrent Snapshot / Pause" ;;
+	4.8) echo "4.8 Concurrent Cross-Node Resume First Read" ;;
+	4.9) echo "4.9 Cross-Node Resume Access Range" ;;
 	esac
 }
 
@@ -463,6 +478,8 @@ section_summary() {
 	4.5) echo "time to clone a sandbox." ;;
 	4.6) echo "time to pause and resume a sandbox." ;;
 	4.7) echo "stateful Snapshot and Pause API latency, remote-ready latency, batch throughput and uploaded bytes at concurrency 1, 2, 4, 8 and 16." ;;
+	4.8) echo "batch completion time and storage download volume when identical per-sandbox first-read work resumes concurrently on another node." ;;
+	4.9) echo "completion time and storage download volume as a single cross-node restore reads progressively larger deterministic random subsets." ;;
 	esac
 }
 
@@ -505,6 +522,8 @@ run_section() {
 		4.5) section_4_5 ;;
 		4.6) section_4_6 ;;
 		4.7) section_4_7 ;;
+		4.8) section_4_8 ;;
+		4.9) section_4_9 ;;
 		esac
 	} 2>&"${tee_fd:-2}" || rc=$?
 	if [ -n "$tee_fd" ]; then
@@ -807,7 +826,9 @@ cmd_run() {
 		echo "|:--|:--|"
 		echo "| Test Image | ${CUBE_TEMPLATE_IMAGE} |"
 		echo "| Template ID | ${CUBE_TEMPLATE_ID} |"
-		echo "| Writable Layer Size | 1G |"
+		echo "| vCPU | 2 |"
+		echo "| Memory | 2000 MiB |"
+		echo "| Writable Layer Size | 1 GiB |"
 		echo "| Expose Ports | 49999, 49983 |"
 		echo "| Probe Port | 49999 |"
 		echo "| Cube CA | false |"
@@ -1137,6 +1158,100 @@ section_4_7() {
 	return 0
 }
 
+validate_cross_node_resume_args() {
+	if [ -z "${CUBE_BENCH_SOURCE_NODE:-}" ] || [ -z "${CUBE_BENCH_TARGET_NODE:-}" ] ||
+		[ -z "${CUBE_NODES:-}" ] || [ -z "${CUBE_BENCH_TARGET_METRICS_URL:-}" ] ||
+		[ -z "${CUBE_BENCH_STORAGE_URL:-}" ] || [ -z "${CUBE_BENCH_TARGET_SSH:-}" ] ||
+		[ "${CUBE_BENCH_ALLOW_NODE_ISOLATION:-0}" != "1" ]; then
+		SECTION_FAIL_REASON="4.8/4.9 require CUBE_BENCH_SOURCE_NODE, CUBE_BENCH_TARGET_NODE, CUBE_NODES, CUBE_BENCH_TARGET_METRICS_URL, CUBE_BENCH_STORAGE_URL, CUBE_BENCH_TARGET_SSH, and CUBE_BENCH_ALLOW_NODE_ISOLATION=1"
+		return 1
+	fi
+	if [ "$CUBE_BENCH_SOURCE_NODE" = "$CUBE_BENCH_TARGET_NODE" ]; then
+		SECTION_FAIL_REASON="4.8/4.9 require CUBE_BENCH_SOURCE_NODE and CUBE_BENCH_TARGET_NODE to be different nodes"
+		return 1
+	fi
+	require_cmds ssh cubeopscli || {
+		SECTION_FAIL_REASON="4.8/4.9 require ssh and cubeopscli on PATH"
+		return 1
+	}
+}
+
+section_4_8() {
+	validate_cross_node_resume_args || return 1
+	prepare_snapshot_bench || return 1
+	env_reset || return 1
+
+	local out_dir out_base details_prefix
+	out_dir="$(dirname "$OUTPUT_MD")"
+	out_base="$(basename "$OUTPUT_MD")"
+	details_prefix="${out_dir}/${out_base%.*}-cross-resume-multi"
+
+	local -a common=(
+		--template "$CUBE_TEMPLATE_ID"
+		--source "$CUBE_BENCH_SOURCE_NODE"
+		--target "$CUBE_BENCH_TARGET_NODE"
+		--metrics-url "$CUBE_BENCH_TARGET_METRICS_URL"
+		--storage-url "$CUBE_BENCH_STORAGE_URL"
+		--target-ssh "$CUBE_BENCH_TARGET_SSH"
+		--allow-node-isolation
+	)
+	local failed=0 total=10 resource concurrency
+	: >"$DATA_TXT"
+	for resource in disk memory; do
+		for concurrency in 1 2 4 8 16; do
+			run_bench_tier python "$REPO_ROOT/tests/perf/bench_cross_node_resume.py" \
+				--mode multi --resource "$resource" --concurrency "$concurrency" \
+				--details "${details_prefix}-${resource}-c${concurrency}.json" "${common[@]}" || failed=$((failed + 1))
+		done
+	done
+	emit_section_table "$failed" "$total" "$DATA_TXT" \
+		"| Concurrency | Mode | Resource | Access % | Dataset MiB | Read MiB | Batch ms | Resume avg ms | Ready avg ms | Verify avg ms | Backend bytes | Storage MiB/s | RTT ms |" \
+		"|:-----------:|:----:|:--------:|---------:|------------:|---------:|---------:|--------------:|-------------:|--------------:|--------------:|--------------:|-------:|" || return 1
+	{
+		echo "> Per-tier monotonic timestamps, scrape overheads, storage/RTT probes, and checksums are stored in \`${details_prefix}-*.json\`."
+		echo ""
+	} | tee -a "$OUTPUT_MD"
+	return 0
+}
+
+section_4_9() {
+	validate_cross_node_resume_args || return 1
+	prepare_snapshot_bench || return 1
+	env_reset || return 1
+
+	local out_dir out_base details_prefix
+	out_dir="$(dirname "$OUTPUT_MD")"
+	out_base="$(basename "$OUTPUT_MD")"
+	details_prefix="${out_dir}/${out_base%.*}-cross-resume-range"
+
+	local -a common=(
+		--template "$CUBE_TEMPLATE_ID"
+		--source "$CUBE_BENCH_SOURCE_NODE"
+		--target "$CUBE_BENCH_TARGET_NODE"
+		--metrics-url "$CUBE_BENCH_TARGET_METRICS_URL"
+		--storage-url "$CUBE_BENCH_STORAGE_URL"
+		--target-ssh "$CUBE_BENCH_TARGET_SSH"
+		--allow-node-isolation
+	)
+	local failed=0 total=10 resource percent
+	: >"$DATA_TXT"
+	for resource in disk memory; do
+		for percent in 5 10 20 40 80; do
+			run_bench_tier python "$REPO_ROOT/tests/perf/bench_cross_node_resume.py" \
+				--mode range --resource "$resource" --access-percent "$percent" \
+				--details "${details_prefix}-${resource}-p${percent}.json" "${common[@]}" || failed=$((failed + 1))
+		done
+	done
+	emit_section_table "$failed" "$total" "$DATA_TXT" \
+		"| Concurrency | Mode | Resource | Access % | Dataset MiB | Read MiB | Batch ms | Resume avg ms | Ready avg ms | Verify avg ms | Backend bytes | Storage MiB/s | RTT ms |" \
+		"|:-----------:|:----:|:--------:|---------:|------------:|---------:|---------:|--------------:|-------------:|--------------:|--------------:|--------------:|-------:|" || return 1
+	{
+		echo "> Per-tier monotonic timestamps, scrape overheads, storage/RTT probes, and checksums are stored in \`${details_prefix}-*.json\`."
+		echo ""
+	} | tee -a "$OUTPUT_MD"
+	return 0
+}
+
 # ---------------------------------------------------------------------------
 # Helper functions used by the run subcommand
 # ---------------------------------------------------------------------------
@@ -1451,7 +1566,9 @@ create_tpl() {
 	out="$(cubemaster tpl create-from-image \
 		--with-cube-ca=false \
 		--image "${IMAGE}" \
-		--writable-layer-size 1G \
+		--cpu 2000 \
+		--memory 2000 \
+		--writable-layer-size 1Gi \
 		--expose-port 49999 \
 		--expose-port 49983 \
 		--probe 49999 \
