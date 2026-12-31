@@ -282,6 +282,51 @@ cubestor_backend_read_bytes_total_extra 9999
                 bench.validate_args(p2, a2)
             self.assertEqual(ctx.exception.code, 2)
 
+    def test_run_same_node_requires_opt_in_and_accepts_aliases_with_it(self):
+        common = [
+            "--mode", "multi", "--resource", "disk", "--concurrency", "1",
+            "--template", "tpl-1", "--source", "c1", "--target", "local-alias",
+            "--details", "/tmp/unused.json",
+            "--metrics-url", "http://10.0.0.1:19092/metrics",
+            "--storage-url", "https://storage.example.test/obj",
+            "--target-ssh", "root@10.0.0.1", "--allow-node-isolation",
+        ]
+        env = {
+            "CUBE_NODES": "c1=10.0.0.1,local-alias=10.0.0.1,c2=10.0.0.2",
+            "CUBE_API_URL": "http://127.0.0.1:3000",
+        }
+        p = bench.parser()
+        a = p.parse_args(common)
+        values = bench.validate_args(p, a)
+        with patch.dict(os.environ, env), self.assertRaisesRegex(ValueError, "allow-same-node"):
+            bench.run(a, *values)
+
+        # Reverse mismatch: --allow-same-node with different nodes must fail.
+        cross_with_same = [
+            "--mode", "multi", "--resource", "disk", "--concurrency", "1",
+            "--template", "tpl-1", "--source", "c1", "--target", "c2",
+            "--details", "/tmp/unused.json",
+            "--metrics-url", "http://10.0.0.2:19092/metrics",
+            "--storage-url", "https://storage.example.test/obj",
+            "--target-ssh", "root@10.0.0.2", "--allow-node-isolation",
+            "--allow-same-node",
+        ]
+        a = p.parse_args(cross_with_same)
+        values = bench.validate_args(p, a)
+        with patch.dict(os.environ, env), self.assertRaisesRegex(ValueError, "same node"):
+            bench.run(a, *values)
+
+        # With the explicit opt-in, equality validation passes and the normal
+        # workflow advances to the same target-node probes used cross-node.
+        a = p.parse_args([*common, "--allow-same-node"])
+        values = bench.validate_args(p, a)
+        with (
+            patch.dict(os.environ, env),
+            patch.object(bench, "target_probes", side_effect=RuntimeError("probe reached")),
+            self.assertRaisesRegex(RuntimeError, "probe reached"),
+        ):
+            bench.run(a, *values)
+
     def test_run_end_to_end_multi_mode_and_cleanup(self):
         events: list = []
         created: list[FakeSandbox] = []
@@ -323,64 +368,81 @@ cubestor_backend_read_bytes_total_extra 9999
                 return node_table
             return "ok"
 
-        metric_samples = iter([
-            (10_000, 100_000_000, 101_000_000),
-            (10_000 + 256 * bench.MIB, 200_000_000, 202_000_000),
-        ])
         probe_result = {
             "storage": {"url": "https://storage.example.test/obj", "bytes": 64 * bench.MIB, "seconds": 0.5, "mib_s": 128.0},
             "rtt": {"host": "storage.example.test", "port": 443, "samples_ms": [1.0, 2.0], "median_ms": 1.5},
             "executed_via": "ssh",
         }
 
-        p = bench.parser()
-        a = p.parse_args([
-            "--mode", "multi",
-            "--resource", "memory",
-            "--concurrency", "2",
-            "--template", "tpl-1",
-            "--source", "c1",
-            "--target", "c2",
-            "--details", "/tmp/unused.json",
-            "--metrics-url", "http://10.0.0.2:19092/metrics",
-            "--storage-url", "https://storage.example.test/obj?sig=secret",
-            "--target-ssh", "root@10.0.0.2",
-            "--allow-node-isolation",
-        ])
-        dataset_mib, read_bytes, read_mib, style = bench.validate_args(p, a)
+        cases = [
+            ("cross-node", "c2", "10.0.0.2", "c1-id", []),
+            ("same-node", "c1", "10.0.0.1", "c2-id", ["--allow-same-node"]),
+        ]
+        for placement, target_name, target_ip, isolated_id, extra_flags in cases:
+            with self.subTest(placement=placement):
+                events.clear()
+                created.clear()
+                connected.clear()
+                create_kwargs_seen.clear()
+                control_calls.clear()
+                metric_samples = iter([
+                    (10_000, 100_000_000, 101_000_000),
+                    (10_000 + 256 * bench.MIB, 200_000_000, 202_000_000),
+                ])
 
-        with (
-            patch.dict(os.environ, {"CUBE_NODES": "c1=10.0.0.1,c2=10.0.0.2", "CUBE_API_URL": "http://127.0.0.1:3000"}),
-            patch.object(bench.Sandbox, "create", side_effect=fake_create, create=True),
-            patch.object(bench.Sandbox, "connect", side_effect=fake_connect, create=True),
-            patch.object(bench, "control", side_effect=fake_control),
-            patch.object(bench, "metric_value", side_effect=lambda _: next(metric_samples)),
-            patch.object(bench, "target_probes", return_value=probe_result),
-            patch.object(bench.time, "sleep", return_value=None),
-            patch("sys.stderr", io.StringIO()),
-        ):
-            details = bench.run(a, dataset_mib, read_bytes, read_mib, style)
+                p = bench.parser()
+                a = p.parse_args([
+                    "--mode", "multi",
+                    "--resource", "memory",
+                    "--concurrency", "2",
+                    "--template", "tpl-1",
+                    "--source", "c1",
+                    "--target", target_name,
+                    "--details", "/tmp/unused.json",
+                    "--metrics-url", f"http://{target_ip}:19092/metrics",
+                    "--storage-url", "https://storage.example.test/obj?sig=secret",
+                    "--target-ssh", f"root@{target_ip}",
+                    "--allow-node-isolation",
+                    *extra_flags,
+                ])
+                dataset_mib, read_bytes, read_mib, style = bench.validate_args(p, a)
 
-        # Default create does not force cpu_count/memory_mb/rootfs_size overrides.
-        for kw in create_kwargs_seen:
-            self.assertEqual(kw["distribution_scope"], ["10.0.0.1"])
-            self.assertGreaterEqual(kw["timeout"], 4200)
-            self.assertNotIn("cpu_count", kw)
-            self.assertNotIn("memory_mb", kw)
-            self.assertNotIn("rootfs_size", kw)
+                with (
+                    patch.dict(os.environ, {"CUBE_NODES": "c1=10.0.0.1,c2=10.0.0.2", "CUBE_API_URL": "http://127.0.0.1:3000"}),
+                    patch.object(bench.Sandbox, "create", side_effect=fake_create, create=True),
+                    patch.object(bench.Sandbox, "connect", side_effect=fake_connect, create=True),
+                    patch.object(bench, "control", side_effect=fake_control),
+                    patch.object(bench, "metric_value", side_effect=lambda _, samples=metric_samples: next(samples)),
+                    patch.object(bench, "target_probes", return_value=probe_result),
+                    patch.object(bench.time, "sleep", return_value=None),
+                    patch("sys.stderr", io.StringIO()),
+                ):
+                    details = bench.run(a, dataset_mib, read_bytes, read_mib, style)
 
-        # Non-target node was isolated via node ID and restored.
-        self.assertEqual([c[-2:] for c in control_calls], [["node", "list"], ["isolate", "c1-id"], ["unisolate", "c1-id"]])
-        self.assertEqual(details["cubestor_metric"]["delta_bytes"], 256 * bench.MIB)
-        self.assertEqual(len(details["sandboxes"]), 2)
-        self.assertTrue(all(r["checksum"] == 123456789 for r in details["sandboxes"]))
-        self.assertTrue(all(sb.killed for sb in connected))
+                # Default create does not force cpu_count/memory_mb/rootfs_size overrides.
+                for kw in create_kwargs_seen:
+                    self.assertEqual(kw["distribution_scope"], ["10.0.0.1"])
+                    self.assertGreaterEqual(kw["timeout"], 4200)
+                    self.assertNotIn("cpu_count", kw)
+                    self.assertNotIn("memory_mb", kw)
+                    self.assertNotIn("rootfs_size", kw)
 
-        row = bench.aggregate_row(details)
-        self.assertEqual(len(row), 13)
-        self.assertEqual(row[:6], [2, "multi", "memory", 25, 512, 128])
-        formatted = " ".join(bench.numeric(v) for v in row)
-        self.assertTrue(formatted.startswith("2 multi memory 25 512 128 "))
+                # Non-target peer was isolated/restored and resume stayed on target_ip.
+                self.assertTrue(all(event[2] == [target_ip] for event in events if event[0] == "connect"))
+                self.assertEqual([c[-2:] for c in control_calls], [["node", "list"], ["isolate", isolated_id], ["unisolate", isolated_id]])
+                self.assertEqual(details["placement"], placement)
+                self.assertEqual(details["source"]["ip"], "10.0.0.1")
+                self.assertEqual(details["target"]["ip"], target_ip)
+                self.assertEqual(details["cubestor_metric"]["delta_bytes"], 256 * bench.MIB)
+                self.assertEqual(len(details["sandboxes"]), 2)
+                self.assertTrue(all(r["checksum"] == 123456789 for r in details["sandboxes"]))
+                self.assertTrue(all(sb.killed for sb in connected))
+
+                row = bench.aggregate_row(details)
+                self.assertEqual(len(row), 13)
+                self.assertEqual(row[:6], [2, "multi", "memory", 25, 512, 128])
+                formatted = " ".join(bench.numeric(v) for v in row)
+                self.assertTrue(formatted.startswith("2 multi memory 25 512 128 "))
 
     def test_run_rejects_counter_reset_and_still_cleans_up(self):
         events: list = []

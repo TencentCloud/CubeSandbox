@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Tencent Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Run one cold cross-node pause/resume benchmark tier.
+"""Run one cold cross-node or explicit same-node pause/resume benchmark tier.
+
+The same-node mode preserves the cross-node workflow: prepare, pause, wait for
+remote readiness, constrain scheduling to the target, reconnect, and perform the
+same verified first reads. It is a locality baseline, not a migration result.
 
 The program writes one whitespace-separated aggregate row to stdout starting
 with numeric concurrency, followed by mode (multi|range), resource
@@ -678,6 +682,11 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--memory-mb", type=int, default=None, help="optional sandbox memory override in MiB")
     p.add_argument("--rootfs-size", default=None, help="optional sandbox rootfs size override (e.g. 2Gi)")
     p.add_argument("--allow-node-isolation", action="store_true")
+    p.add_argument(
+        "--allow-same-node",
+        action="store_true",
+        help="explicitly allow source and target to resolve to the same node",
+    )
     return p
 
 
@@ -743,8 +752,14 @@ def run(
         raise ValueError("CUBE_NODES must contain the complete cluster name=ip list")
     source_name, source_ip = resolve_node(a.source, nodes)
     target_name, target_ip = resolve_node(a.target, nodes)
-    if source_ip == target_ip:
-        raise ValueError("source and target must be different nodes")
+    same_node = source_ip == target_ip
+    if same_node and not a.allow_same_node:
+        raise ValueError(
+            "source and target resolve to the same node; pass --allow-same-node "
+            "for an explicit same-node baseline"
+        )
+    if a.allow_same_node and not same_node:
+        raise ValueError("--allow-same-node requires source and target to resolve to the same node")
     if not os.environ.get("CUBE_API_URL"):
         raise ValueError("CUBE_API_URL is required")
 
@@ -763,6 +778,7 @@ def run(
         "seed": a.seed,
         "source": {"name": source_name, "ip": source_ip},
         "target": {"name": target_name, "ip": target_ip},
+        "placement": "same-node" if same_node else "cross-node",
         "probes": {},
         "sandboxes": [],
     }

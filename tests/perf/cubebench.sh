@@ -138,7 +138,10 @@
 #   CUBE_MYSQL_CONTAINER  Docker container name for CubeMaster MySQL used by section 4.7,
 #                         default cube-sandbox-mysql
 #   CUBE_BENCH_SOURCE_NODE  source node name or IP for 4.8/4.9 (required there)
-#   CUBE_BENCH_TARGET_NODE  target node name or IP for 4.8/4.9 (required there and must differ)
+#   CUBE_BENCH_TARGET_NODE  target node name or IP for 4.8/4.9 (required there; must differ unless
+#                         CUBE_BENCH_ALLOW_SAME_NODE=1)
+#   CUBE_BENCH_ALLOW_SAME_NODE  set to 1 to run the same pause/remote-ready/resume/read workflow
+#                         on one node as a same-node baseline; default 0
 #   CUBE_NODES            comma-separated name=IP map used to isolate all non-target nodes
 #                         during 4.8/4.9, e.g. c1=10.0.0.1,c2=10.0.0.2
 #   CUBE_BENCH_ALLOW_NODE_ISOLATION  must be 1 for 4.8/4.9; acknowledges temporary scheduler
@@ -1158,6 +1161,29 @@ section_4_7() {
 	return 0
 }
 
+resolve_cube_node_ip() {
+	# Match bench_cross_node_resume.py name=ip resolution so aliases and
+	# name-vs-IP pairs fail fast before prepare/reset.
+	local query="$1" nodes="${2:-}" entry name ip
+	local -a entries=()
+	IFS=$', \t\n' read -r -a entries <<<"$nodes"
+	for entry in "${entries[@]}"; do
+		case "$entry" in
+		*=*)
+			name="${entry%%=*}"
+			ip="${entry#*=}"
+			if [ -n "$name" ] && [ -n "$ip" ]; then
+				if [ "$query" = "$name" ] || [ "$query" = "$ip" ]; then
+					printf '%s\n' "$ip"
+					return 0
+				fi
+			fi
+			;;
+		esac
+	done
+	printf '%s\n' "$query"
+}
+
 validate_cross_node_resume_args() {
 	if [ -z "${CUBE_BENCH_SOURCE_NODE:-}" ] || [ -z "${CUBE_BENCH_TARGET_NODE:-}" ] ||
 		[ -z "${CUBE_NODES:-}" ] || [ -z "${CUBE_BENCH_TARGET_METRICS_URL:-}" ] ||
@@ -1166,8 +1192,15 @@ validate_cross_node_resume_args() {
 		SECTION_FAIL_REASON="4.8/4.9 require CUBE_BENCH_SOURCE_NODE, CUBE_BENCH_TARGET_NODE, CUBE_NODES, CUBE_BENCH_TARGET_METRICS_URL, CUBE_BENCH_STORAGE_URL, CUBE_BENCH_TARGET_SSH, and CUBE_BENCH_ALLOW_NODE_ISOLATION=1"
 		return 1
 	fi
-	if [ "$CUBE_BENCH_SOURCE_NODE" = "$CUBE_BENCH_TARGET_NODE" ]; then
-		SECTION_FAIL_REASON="4.8/4.9 require CUBE_BENCH_SOURCE_NODE and CUBE_BENCH_TARGET_NODE to be different nodes"
+	local src_ip dst_ip
+	src_ip="$(resolve_cube_node_ip "$CUBE_BENCH_SOURCE_NODE" "$CUBE_NODES")"
+	dst_ip="$(resolve_cube_node_ip "$CUBE_BENCH_TARGET_NODE" "$CUBE_NODES")"
+	if [ "$src_ip" = "$dst_ip" ] && [ "${CUBE_BENCH_ALLOW_SAME_NODE:-0}" != "1" ]; then
+		SECTION_FAIL_REASON="4.8/4.9 require different source/target nodes, or CUBE_BENCH_ALLOW_SAME_NODE=1 for an explicit same-node baseline"
+		return 1
+	fi
+	if [ "$src_ip" != "$dst_ip" ] && [ "${CUBE_BENCH_ALLOW_SAME_NODE:-0}" = "1" ]; then
+		SECTION_FAIL_REASON="4.8/4.9 with CUBE_BENCH_ALLOW_SAME_NODE=1 require source and target to resolve to the same node"
 		return 1
 	fi
 	require_cmds ssh cubeopscli || {
@@ -1184,7 +1217,11 @@ section_4_8() {
 	local out_dir out_base details_prefix
 	out_dir="$(dirname "$OUTPUT_MD")"
 	out_base="$(basename "$OUTPUT_MD")"
-	details_prefix="${out_dir}/${out_base%.*}-cross-resume-multi"
+	if [ "${CUBE_BENCH_ALLOW_SAME_NODE:-0}" = "1" ]; then
+		details_prefix="${out_dir}/${out_base%.*}-same-resume-multi"
+	else
+		details_prefix="${out_dir}/${out_base%.*}-cross-resume-multi"
+	fi
 
 	local -a common=(
 		--template "$CUBE_TEMPLATE_ID"
@@ -1195,6 +1232,9 @@ section_4_8() {
 		--target-ssh "$CUBE_BENCH_TARGET_SSH"
 		--allow-node-isolation
 	)
+	if [ "${CUBE_BENCH_ALLOW_SAME_NODE:-0}" = "1" ]; then
+		common+=(--allow-same-node)
+	fi
 	local failed=0 total=10 resource concurrency
 	: >"$DATA_TXT"
 	for resource in disk memory; do
@@ -1208,6 +1248,10 @@ section_4_8() {
 		"| Concurrency | Mode | Resource | Access % | Dataset MiB | Read MiB | Batch ms | Resume avg ms | Ready avg ms | Verify avg ms | Backend bytes | Storage MiB/s | RTT ms |" \
 		"|:-----------:|:----:|:--------:|---------:|------------:|---------:|---------:|--------------:|-------------:|--------------:|--------------:|--------------:|-------:|" || return 1
 	{
+		if [ "${CUBE_BENCH_ALLOW_SAME_NODE:-0}" = "1" ]; then
+			echo "> Placement: same-node baseline. The preparation, pause, remote-ready wait, target-only scheduling, resume, and verified first-read workflow is identical to cross-node mode, but these results do not measure migration between hosts and may benefit from node-local caches."
+			echo ""
+		fi
 		echo "> Per-tier monotonic timestamps, scrape overheads, storage/RTT probes, and checksums are stored in \`${details_prefix}-*.json\`."
 		echo ""
 	} | tee -a "$OUTPUT_MD"
@@ -1222,7 +1266,11 @@ section_4_9() {
 	local out_dir out_base details_prefix
 	out_dir="$(dirname "$OUTPUT_MD")"
 	out_base="$(basename "$OUTPUT_MD")"
-	details_prefix="${out_dir}/${out_base%.*}-cross-resume-range"
+	if [ "${CUBE_BENCH_ALLOW_SAME_NODE:-0}" = "1" ]; then
+		details_prefix="${out_dir}/${out_base%.*}-same-resume-range"
+	else
+		details_prefix="${out_dir}/${out_base%.*}-cross-resume-range"
+	fi
 
 	local -a common=(
 		--template "$CUBE_TEMPLATE_ID"
@@ -1233,6 +1281,9 @@ section_4_9() {
 		--target-ssh "$CUBE_BENCH_TARGET_SSH"
 		--allow-node-isolation
 	)
+	if [ "${CUBE_BENCH_ALLOW_SAME_NODE:-0}" = "1" ]; then
+		common+=(--allow-same-node)
+	fi
 	local failed=0 total=10 resource percent
 	: >"$DATA_TXT"
 	for resource in disk memory; do
@@ -1246,6 +1297,10 @@ section_4_9() {
 		"| Concurrency | Mode | Resource | Access % | Dataset MiB | Read MiB | Batch ms | Resume avg ms | Ready avg ms | Verify avg ms | Backend bytes | Storage MiB/s | RTT ms |" \
 		"|:-----------:|:----:|:--------:|---------:|------------:|---------:|---------:|--------------:|-------------:|--------------:|--------------:|--------------:|-------:|" || return 1
 	{
+		if [ "${CUBE_BENCH_ALLOW_SAME_NODE:-0}" = "1" ]; then
+			echo "> Placement: same-node baseline. The preparation, pause, remote-ready wait, target-only scheduling, resume, and verified first-read workflow is identical to cross-node mode, but these results do not measure migration between hosts and may benefit from node-local caches."
+			echo ""
+		fi
 		echo "> Per-tier monotonic timestamps, scrape overheads, storage/RTT probes, and checksums are stored in \`${details_prefix}-*.json\`."
 		echo ""
 	} | tee -a "$OUTPUT_MD"

@@ -75,7 +75,7 @@ CUBE_BENCH_TARGET_SSH=root@10.0.0.12 \
   bash tests/perf/cubebench.sh run 4.8 4.9
 ```
 
-4.8 分别对磁盘和内存执行并发度 1、2、4、8、16 的批量恢复（单沙箱 512 MiB 数据集、顺序读取 128 MiB）。4.9 固定单并发，分别访问磁盘 512 MiB 数据集（256 KiB `O_DIRECT`）和内存 1 GiB 数据集（4 KiB 页）的 5%、10%、20%、40%、80% 确定性随机子集；每档创建新检查点，以避免复用目标节点缓存。两项均使用单调时钟从首个恢复请求计时到最后一个校验完成，并记录包围该窗口的两次指标抓取之间 `cubestor_backend_read_bytes_total` 的增量；每档明细 JSON 写入与报告同目录的 `*-cross-resume-multi-*.json` / `*-cross-resume-range-*.json`，并单独记录两次抓取的前后开销。存储带宽和 RTT 由非交互 SSH 在目标节点上探测，不计入恢复窗口；带签名查询参数或凭据的 URL 不会写入结果文件。
+4.8 分别对磁盘和内存执行并发度 1、2、4、8、16 的批量恢复（单沙箱 512 MiB 数据集、顺序读取 128 MiB）。4.9 固定单并发，分别访问磁盘 512 MiB 数据集（256 KiB `O_DIRECT`）和内存 1 GiB 数据集（4 KiB 页）的 5%、10%、20%、40%、80% 确定性随机子集；每档创建新检查点，以避免复用目标节点缓存。两项均使用单调时钟从首个恢复请求计时到最后一个校验完成，并记录包围该窗口的两次指标抓取之间 `cubestor_backend_read_bytes_total` 的增量；每档明细 JSON 写入与报告同目录的 `*-cross-resume-multi-*.json` / `*-cross-resume-range-*.json`，并单独记录两次抓取的前后开销。存储带宽和 RTT 由非交互 SSH 在目标节点上探测，不计入恢复窗口；带签名查询参数或凭据的 URL 不会写入结果文件。若需在单节点上采集同流程本地基线对照，可显式设置 `CUBE_BENCH_ALLOW_SAME_NODE=1`（要求 `CUBE_BENCH_SOURCE_NODE` 与 `CUBE_BENCH_TARGET_NODE` 解析到同一节点，脚本会透传 `--allow-same-node` 并在报告中标注同节点基线，明细写入 `*-same-resume-multi-*.json` / `*-same-resume-range-*.json` 且带有 `placement: "same-node"`）。
 
 完整环境变量和故障排查说明可执行 `help` 或查看 `cubebench.sh` 文件头部。
 

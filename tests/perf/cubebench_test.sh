@@ -18,7 +18,7 @@ assert_cpu_config() {
 
 assert_report_line() {
 	local expected="$1" report="$2"
-	if ! grep -Fxq "$expected" "$report"; then
+	if ! grep -Fxq -- "$expected" "$report"; then
 		printf 'FAIL: report missing line: %s\nreport:\n' "$expected" >&2
 		cat "$report" >&2
 		return 1
@@ -348,9 +348,10 @@ printf 'PASS: sections 4.8 and 4.9 registration\n'
 	reset_called=0
 	prepare_snapshot_bench() { prep_called=1; return 0; }
 	env_reset() { reset_called=1; return 0; }
+	require_cmds() { return 0; }
 	unset CUBE_BENCH_SOURCE_NODE CUBE_BENCH_TARGET_NODE CUBE_NODES
 	unset CUBE_BENCH_TARGET_METRICS_URL CUBE_BENCH_STORAGE_URL CUBE_BENCH_TARGET_SSH
-	unset CUBE_BENCH_ALLOW_NODE_ISOLATION
+	unset CUBE_BENCH_ALLOW_NODE_ISOLATION CUBE_BENCH_ALLOW_SAME_NODE
 
 	SECTION_FAIL_REASON=""
 	if section_4_8; then
@@ -366,29 +367,53 @@ printf 'PASS: sections 4.8 and 4.9 registration\n'
 		exit 1
 	fi
 
-	# Same source and target must also fail fast before prepare/reset.
+	# Same source and target (including aliases resolving to the same IP) must
+	# fail fast before prepare/reset unless CUBE_BENCH_ALLOW_SAME_NODE=1.
 	CUBE_BENCH_SOURCE_NODE="c1"
-	CUBE_BENCH_TARGET_NODE="c1"
-	CUBE_NODES="c1=10.0.0.1,c2=10.0.0.2"
-	CUBE_BENCH_TARGET_METRICS_URL="http://10.0.0.2:19092/metrics"
+	CUBE_BENCH_TARGET_NODE="local-alias"
+	CUBE_NODES="c1=10.0.0.1,local-alias=10.0.0.1,c2=10.0.0.2"
+	CUBE_BENCH_TARGET_METRICS_URL="http://10.0.0.1:19092/metrics"
 	CUBE_BENCH_STORAGE_URL="https://storage.example.test/obj"
-	CUBE_BENCH_TARGET_SSH="root@10.0.0.2"
+	CUBE_BENCH_TARGET_SSH="root@10.0.0.1"
 	CUBE_BENCH_ALLOW_NODE_ISOLATION="1"
 	SECTION_FAIL_REASON=""
 	if section_4_8; then
-		printf 'FAIL: section_4_8 should fail when source == target\n' >&2
+		printf 'FAIL: section_4_8 should fail when source and target resolve to the same IP\n' >&2
 		exit 1
 	fi
 	if [ "$prep_called" -ne 0 ] || [ "$reset_called" -ne 0 ]; then
 		printf 'FAIL: section_4_8 called prepare/reset when source == target\n' >&2
 		exit 1
 	fi
-)
-printf 'PASS: sections 4.8 and 4.9 fail fast before prepare/reset\n'
 
-# Section 4.8 partial failure must invoke venv python, store details JSON
-# alongside OUTPUT_MD (preserving dotted parent dir), emit table + Partial note
-# + JSON note, and return 0.
+	# CUBE_BENCH_ALLOW_SAME_NODE=1 with different nodes must also fail fast.
+	CUBE_BENCH_ALLOW_SAME_NODE="1"
+	CUBE_BENCH_TARGET_NODE="c2"
+	SECTION_FAIL_REASON=""
+	if section_4_8; then
+		printf 'FAIL: section_4_8 should fail when ALLOW_SAME_NODE=1 with different nodes\n' >&2
+		exit 1
+	fi
+	if [ "$prep_called" -ne 0 ] || [ "$reset_called" -ne 0 ]; then
+		printf 'FAIL: section_4_8 called prepare/reset when ALLOW_SAME_NODE=1 mismatched nodes\n' >&2
+		exit 1
+	fi
+
+	# Explicit same-node mode (including aliases) passes validation and proceeds.
+	CUBE_BENCH_TARGET_NODE="local-alias"
+	prepare_snapshot_bench() { prep_called=$((prep_called + 1)); return 1; }
+	SECTION_FAIL_REASON=""
+	section_4_8 >/dev/null 2>&1
+	if [ "$prep_called" -ne 1 ]; then
+		printf 'FAIL: section_4_8 did not accept explicit same-node mode\n' >&2
+		exit 1
+	fi
+)
+printf 'PASS: sections 4.8 and 4.9 same-node precondition handling\n'
+
+# Section 4.8 cross-node partial failure must invoke venv python without
+# --allow-same-node, store details JSON alongside OUTPUT_MD, emit table +
+# Partial note + cross-resume JSON note (no same-node placement note), and return 0.
 # shellcheck disable=SC2030,SC2031,SC2034,SC2317 # Subshell stubs sourced globals/helpers.
 (
 	set +e +u +o pipefail
@@ -407,6 +432,7 @@ printf 'PASS: sections 4.8 and 4.9 fail fast before prepare/reset\n'
 	CUBE_BENCH_STORAGE_URL="https://storage.example.test/obj"
 	CUBE_BENCH_TARGET_SSH="root@10.0.0.2"
 	CUBE_BENCH_ALLOW_NODE_ISOLATION="1"
+	unset CUBE_BENCH_ALLOW_SAME_NODE
 	PYTHON_BIN="/usr/bin/python3"
 	args_log="${s48_dir}/python_args.txt"
 	: >"$args_log"
@@ -437,11 +463,73 @@ printf 'PASS: sections 4.8 and 4.9 fail fast before prepare/reset\n'
 		exit 1
 	fi
 	assert_report_line "${s48_dir}/report-cross-resume-multi-disk-c1.json" "$args_log" || exit 1
+	if grep -Fxq -- '--allow-same-node' "$args_log"; then
+		printf 'FAIL: cross-node section_4_8 should not pass --allow-same-node\n' >&2
+		exit 1
+	fi
+	if grep -Fq -- 'Placement: same-node baseline' "$OUTPUT_MD"; then
+		printf 'FAIL: cross-node section_4_8 should not emit same-node placement note\n' >&2
+		exit 1
+	fi
 	assert_report_line '| 1 | multi | disk | 25 | 512 | 128 | 100.000 | 10.000 | 20.000 | 100.000 | 134217728 | 200.000 | 1.500 |' "$OUTPUT_MD" || exit 1
 	assert_report_line '> Partial: 1 of 10 tier(s) failed; the rows above are incomplete, see the terminal output.' "$OUTPUT_MD" || exit 1
 	assert_report_line "> Per-tier monotonic timestamps, scrape overheads, storage/RTT probes, and checksums are stored in \`${s48_dir}/report-cross-resume-multi-*.json\`." "$OUTPUT_MD" || exit 1
 )
-printf 'PASS: section 4.8 partial report and persistent JSON path\n'
+printf 'PASS: section 4.8 cross-node partial report and persistent JSON path\n'
+
+# Section 4.8 explicit same-node mode passes --allow-same-node, uses the
+# -same-resume-multi- details prefix, and labels the report as a same-node baseline.
+# shellcheck disable=SC2030,SC2031,SC2034,SC2317 # Subshell stubs sourced globals/helpers.
+(
+	set +e +u +o pipefail
+	s48_same_dir="${tmp_root}/v2.0.same"
+	mkdir -p "$s48_same_dir"
+	OUTPUT_MD="${s48_same_dir}/report"
+	: >"$OUTPUT_MD"
+	DATA_TXT="${s48_same_dir}/data.txt"
+	TO_MD="${s48_same_dir}/to_md.py"
+	write_to_md_py "$TO_MD"
+	CUBE_TEMPLATE_ID="tpl-48"
+	CUBE_BENCH_SOURCE_NODE="c1"
+	CUBE_BENCH_TARGET_NODE="c1"
+	CUBE_NODES="c1=10.0.0.1,c2=10.0.0.2"
+	CUBE_BENCH_TARGET_METRICS_URL="http://10.0.0.1:19092/metrics"
+	CUBE_BENCH_STORAGE_URL="https://storage.example.test/obj"
+	CUBE_BENCH_TARGET_SSH="root@10.0.0.1"
+	CUBE_BENCH_ALLOW_NODE_ISOLATION="1"
+	CUBE_BENCH_ALLOW_SAME_NODE="1"
+	PYTHON_BIN="/usr/bin/python3"
+	args_log="${s48_same_dir}/python_args.txt"
+	: >"$args_log"
+
+	prepare_snapshot_bench() { return 0; }
+	env_reset() { return 0; }
+	require_cmds() { return 0; }
+	python() {
+		printf '%s\n' "$@" >>"$args_log"
+		local mode="" res="" conc=""
+		while [ $# -gt 0 ]; do
+			case "$1" in
+			--mode) mode="$2"; shift ;;
+			--resource) res="$2"; shift ;;
+			--concurrency) conc="$2"; shift ;;
+			esac
+			shift
+		done
+		printf '%s %s %s 25 512 128 100.000 10.000 20.000 100.000 134217728 200.000 1.500\n' "$conc" "$mode" "$res"
+		return 0
+	}
+
+	if ! section_4_8 >/dev/null 2>&1; then
+		printf 'FAIL: section_4_8 same-node baseline should return 0\n' >&2
+		exit 1
+	fi
+	assert_report_line "${s48_same_dir}/report-same-resume-multi-disk-c1.json" "$args_log" || exit 1
+	assert_report_line '--allow-same-node' "$args_log" || exit 1
+	assert_report_line '> Placement: same-node baseline. The preparation, pause, remote-ready wait, target-only scheduling, resume, and verified first-read workflow is identical to cross-node mode, but these results do not measure migration between hosts and may benefit from node-local caches.' "$OUTPUT_MD" || exit 1
+	assert_report_line "> Per-tier monotonic timestamps, scrape overheads, storage/RTT probes, and checksums are stored in \`${s48_same_dir}/report-same-resume-multi-*.json\`." "$OUTPUT_MD" || exit 1
+)
+printf 'PASS: section 4.8 same-node baseline report and JSON path\n'
 
 # Section 4.9 all-tier failure must return non-zero with SECTION_FAIL_REASON set.
 # shellcheck disable=SC2030,SC2031,SC2034,SC2317 # Subshell stubs sourced globals/helpers.
@@ -456,17 +544,20 @@ printf 'PASS: section 4.8 partial report and persistent JSON path\n'
 	write_to_md_py "$TO_MD"
 	CUBE_TEMPLATE_ID="tpl-49"
 	CUBE_BENCH_SOURCE_NODE="c1"
-	CUBE_BENCH_TARGET_NODE="c2"
+	CUBE_BENCH_TARGET_NODE="c1"
 	CUBE_NODES="c1=10.0.0.1,c2=10.0.0.2"
-	CUBE_BENCH_TARGET_METRICS_URL="http://10.0.0.2:19092/metrics"
+	CUBE_BENCH_TARGET_METRICS_URL="http://10.0.0.1:19092/metrics"
 	CUBE_BENCH_STORAGE_URL="https://storage.example.test/obj"
-	CUBE_BENCH_TARGET_SSH="root@10.0.0.2"
+	CUBE_BENCH_TARGET_SSH="root@10.0.0.1"
 	CUBE_BENCH_ALLOW_NODE_ISOLATION="1"
+	CUBE_BENCH_ALLOW_SAME_NODE="1"
+	args_log="${s49_dir}/python_args.txt"
+	: >"$args_log"
 
 	prepare_snapshot_bench() { return 0; }
 	env_reset() { return 0; }
 	require_cmds() { return 0; }
-	python() { return 1; }
+	python() { printf '%s\n' "$@" >>"$args_log"; return 1; }
 
 	SECTION_FAIL_REASON=""
 	if section_4_9 >/dev/null 2>&1; then
@@ -477,6 +568,8 @@ printf 'PASS: section 4.8 partial report and persistent JSON path\n'
 		printf 'FAIL: section_4_9 all-tier failure did not set SECTION_FAIL_REASON\n' >&2
 		exit 1
 	fi
+	assert_report_line "${s49_dir}/report-same-resume-range-disk-p5.json" "$args_log" || exit 1
+	assert_report_line '--allow-same-node' "$args_log" || exit 1
 )
 printf 'PASS: section 4.9 all-tier failure handling\n'
 
