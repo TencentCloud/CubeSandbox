@@ -39,8 +39,9 @@ import (
 // pushed it again — the only escape was a manual redo. The sweep closes the
 // gap by re-pushing the artifact to in-scope nodes that lack a READY
 // replica and converging the row. It runs on its own loop and under its own
-// advisory lock (see replica_backfill_loop.go), so a multi-master deployment
-// never runs two sweeps at once.
+// advisory lock (see replica_backfill_loop.go), so replicas of the same
+// version never sweep at once; during a rolling upgrade a replica that still
+// sweeps under the image-job lock can briefly overlap.
 
 // backfillDefinition is the definition projection the sweep needs.
 type backfillDefinition struct {
@@ -156,14 +157,23 @@ func reverseScopes(scopes [][]string) [][]string {
 	return out
 }
 
-// errBackfillIncomplete reports that a sweep ran but left templates behind,
-// each already logged.
+// errBackfillIncomplete reports that an artifact push failed on some node, so
+// running the sweep again soon may help.
 var errBackfillIncomplete = errors.New("template replica backfill incomplete")
 
+// backfillPushError marks a failed push with errBackfillIncomplete.
+func backfillPushError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%w: %w", errBackfillIncomplete, err)
+}
+
 // reconcileTemplateReplicaBackfill pushes READY templates to healthy nodes
-// that lack a READY replica. The caller holds the backfill lock. The error
-// covers templates it could not push, so the loop can retry early; a failed
-// prepare is recorded as a FAILED row and left to the next sweep.
+// that lack a READY replica. The caller holds the backfill lock. It returns
+// errBackfillIncomplete when a push failed, so the loop can retry early. Other
+// per-template failures are only logged and left to the next tick: most are
+// permanent, such as a template with no job row to rebuild its request from.
 func reconcileTemplateReplicaBackfill(ctx context.Context) error {
 	if !isReady() {
 		return nil
@@ -179,8 +189,7 @@ func reconcileTemplateReplicaBackfill(ctx context.Context) error {
 			// Per-template failures must not stop the pass; the next tick
 			// retries this template anyway.
 			logger.Warnf("template replica backfill: template=%s err=%v", def.TemplateID, err)
-			// No healthy node in scope is nothing to retry early.
-			if !errors.Is(err, ErrNoTemplateNodes) {
+			if errors.Is(err, errBackfillIncomplete) {
 				failed++
 			}
 		}
@@ -292,7 +301,7 @@ func backfillTemplateReplicas(ctx context.Context, def backfillDefinition) error
 		_, _, ready, failed, distErr := backfillDistribute(ctx, req, nil, artifact, def.TemplateID, job.JobID, missing, replicaWriteNone)
 		logger.Infof("jfs artifact backfill: %d node(s) missing the ext4 artifact, distributed ready=%d failed=%d err=%v",
 			missingTotal, ready, failed, distErr)
-		return distErr
+		return backfillPushError(distErr)
 	}
 	// The artifact row may be SHARED between templates (identical
 	// fingerprint): GeneratedRequestJSON carries the FIRST builder's
@@ -441,7 +450,7 @@ func backfillTemplateReplicas(ctx context.Context, def backfillDefinition) error
 			registerReadyTemplateReplicas(def.TemplateID, current)
 		}
 	}
-	return distErr
+	return backfillPushError(distErr)
 }
 
 // backfillCleanupTimeout bounds one cleanup batch (one RPC per node,

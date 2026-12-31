@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/db/models"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"gorm.io/gorm"
 )
@@ -139,25 +140,43 @@ func TestReplicaBackfillLoop(t *testing.T) {
 	}
 }
 
-// The sweep reports templates it could not backfill, but one with no healthy
-// node in scope is not a failure: retrying it early cannot help.
-func TestReconcileTemplateReplicaBackfillReportsIncomplete(t *testing.T) {
-	oldDB, origList, origJob := store.db, listBackfillDefinitions, backfillLatestJob
-	t.Cleanup(func() {
-		store.db, listBackfillDefinitions, backfillLatestJob = oldDB, origList, origJob
-	})
-	store.db = &gorm.DB{}
-	jobErr := map[string]error{"tpl-bad": errors.New("db down"), "tpl-none": ErrNoTemplateNodes}
-	backfillLatestJob = func(_ context.Context, id string) (*models.TemplateImageJob, error) {
-		return nil, jobErr[id]
+// Only a failed push asks for an early retry. A template that can never be
+// rebuilt would otherwise make every wake-up run the whole sweep four times.
+func TestReconcileTemplateReplicaBackfillReportsFailedPush(t *testing.T) {
+	tests := []struct {
+		name    string
+		backend string
+		distErr error
+		jobErr  error
+		want    error
+	}{
+		{name: "xfs push failed", backend: "xfs", distErr: errors.New("create image failed"), want: errBackfillIncomplete},
+		{name: "jfs push failed", backend: "jfs", distErr: errors.New("create image failed"), want: errBackfillIncomplete},
+		{name: "pushed", backend: "xfs"},
+		{name: "no job to rebuild from", backend: "xfs", jobErr: gorm.ErrRecordNotFound},
 	}
-	for id, want := range map[string]error{"tpl-bad": errBackfillIncomplete, "tpl-none": nil} {
-		listBackfillDefinitions = func(context.Context, int) ([]backfillDefinition, error) {
-			return []backfillDefinition{{TemplateID: id}}, nil
-		}
-		if err := reconcileTemplateReplicaBackfill(context.Background()); !errors.Is(err, want) {
-			t.Fatalf("%s: err = %v, want %v", id, err, want)
-		}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newBackfillPrepareFixture(t, tt.backend)
+			f.nodes = []*node.Node{testNode("node-new", "10.0.0.4")}
+			f.distErr = tt.distErr
+			f.stub(t)
+			if tt.jobErr != nil {
+				backfillLatestJob = func(context.Context, string) (*models.TemplateImageJob, error) { return nil, tt.jobErr }
+			}
+			oldDB, origList := store.db, listBackfillDefinitions
+			t.Cleanup(func() { store.db, listBackfillDefinitions = oldDB, origList })
+			store.db = &gorm.DB{}
+			listBackfillDefinitions = func(context.Context, int) ([]backfillDefinition, error) {
+				return []backfillDefinition{{TemplateID: "tpl-1", InstanceType: "cubebox", RootfsArtifactID: f.artifact.ArtifactID}}, nil
+			}
+			if err := reconcileTemplateReplicaBackfill(context.Background()); !errors.Is(err, tt.want) {
+				t.Fatalf("err = %v, want %v", err, tt.want)
+			}
+			if wantPush := tt.jobErr == nil; (len(f.distCalls) == 1) != wantPush {
+				t.Fatalf("distribute calls = %d, want a push: %v", len(f.distCalls), wantPush)
+			}
+		})
 	}
 }
 
