@@ -63,3 +63,35 @@ func TestRedactPluginVolumeAnnotationsHandlesNilAndEmpty(t *testing.T) {
 		t.Fatalf("expected empty map to stay empty, got %v", empty)
 	}
 }
+
+func TestRedactCubeNetworkConfig(t *testing.T) {
+	RedactCubeNetworkConfig(nil)
+	RedactCubeNetworkConfig(&CubeNetworkConfig{})
+
+	host, audit, bearerFmt := "api.example.com", "metadata", "Bearer ${SECRET}"
+	cfg := &CubeNetworkConfig{
+		Rules: []*EgressRule{
+			nil,
+			{Name: "no-action", Match: &EgressRuleMatch{Host: &host}},
+			{
+				Name:  "allow-api",
+				Match: &EgressRuleMatch{Host: &host},
+				Action: &EgressRuleAction{
+					Allow: true,
+					Audit: &audit,
+					Inject: []*EgressRuleInject{
+						nil,
+						{Header: "Authorization", Secret: "sk-live-secret-123", Format: &bearerFmt},
+						{Header: "X-Empty", Secret: ""},
+					},
+				},
+			},
+		},
+	}
+
+	RedactCubeNetworkConfig(cfg)
+	inj := cfg.Rules[2].Action.Inject
+	if inj[1].Secret != "***REDACTED***" || inj[1].Header != "Authorization" || inj[1].GetFormat() != bearerFmt || inj[2].Secret != "" {
+		t.Fatalf("unexpected redacted inject slice: %+v", inj)
+	}
+}

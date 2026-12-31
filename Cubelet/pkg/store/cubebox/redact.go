@@ -6,7 +6,8 @@ package cubebox
 import "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 
 // RedactForLog returns a detached log-safe copy of cb with OriginalRequest
-// omitted and plugin volume private state stripped from Metadata.Annotations.
+// omitted, plugin volume private state stripped from Metadata.Annotations,
+// and egress inject secrets masked in CubeNetworkConfig.
 // The original CubeBox is never mutated.
 func (cb *CubeBox) RedactForLog() *CubeBox {
 	if cb == nil {
@@ -14,5 +15,6 @@ func (cb *CubeBox) RedactForLog() *CubeBox {
 	}
 	out := cb.deepCopy(false)
 	cubebox.RedactPluginVolumeAnnotations(out.Metadata.Annotations)
+	cubebox.RedactCubeNetworkConfig(out.CubeNetworkConfig)
 	return out
 }
