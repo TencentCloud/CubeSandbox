@@ -24,7 +24,10 @@ can prove:
   throwaway sandbox; a missing hostPath source on multi-node local-disk
   clusters is treated as pass-with-warning;
 - the symlink TOCTOU escape: a symlink planted under the allowed prefix must
-  not let a second sandbox bind-mount its target outside the allowed prefix.
+  not let a second sandbox bind-mount its target outside the allowed prefix;
+- overlapping allowed prefixes (``SDK_E2E_HOST_MOUNT_PREFIX`` plus
+  ``SDK_E2E_HOST_MOUNT_NESTED_PREFIX``): a nested prefix replaced by a symlink
+  is still rejected, and Cubelet anchors at the broadest matching prefix.
 """
 
 from __future__ import annotations
@@ -36,7 +39,9 @@ import pytest
 from framework.assertions import assert_command_ok
 from framework.capabilities import HOST_MOUNT
 from framework.host_mount import (
+    ALLOWED_PREFIX,
     HOST_MOUNT_KEY,
+    NESTED_ALLOWED_PREFIX,
     expect_create_rejected,
     host_mount_annotation_is_noop,
     host_mount_metadata,
@@ -648,4 +653,207 @@ def test_symlink_escapes_allowed_prefix(sdk_backend, sdk_e2e_config):
                 f"failed to remove planted symlink {link_host_path!r}; it may "
                 f"leak to other sandboxes. stdout={cleanup.stdout!r} "
                 f"stderr={cleanup.stderr!r}"
+            )
+
+
+# --- Overlapping allowed prefixes ---------------------------------------------
+#
+# Clusters may configure both a broad prefix and a nested one, e.g.
+# ``/data/shared`` and ``/data/shared/team``. CubeMaster anchors Cubelet at the
+# broadest matching prefix so that a symlink below it (including the nested
+# prefix path itself, which a tenant with a broad RW mount could replace) is
+# rejected. These cases need the nested prefix to be configured; they skip when
+# ``SDK_E2E_HOST_MOUNT_NESTED_PREFIX`` is unset.
+
+
+def _nested_prefix_rel() -> tuple[str, str]:
+    """Return (nested_prefix, path_below_broad_prefix) or skip."""
+    nested = NESTED_ALLOWED_PREFIX
+    if not nested:
+        pytest.skip(
+            "SDK_E2E_HOST_MOUNT_NESTED_PREFIX is not set; overlapping-prefix "
+            "cases need CubeMaster allowed_host_mount_prefixes to contain a "
+            "prefix nested below SDK_E2E_HOST_MOUNT_PREFIX"
+        )
+    if not nested.startswith(ALLOWED_PREFIX + "/"):
+        pytest.skip(
+            f"SDK_E2E_HOST_MOUNT_NESTED_PREFIX={nested!r} is not below "
+            f"SDK_E2E_HOST_MOUNT_PREFIX={ALLOWED_PREFIX!r}"
+        )
+    return nested, nested[len(ALLOWED_PREFIX) + 1 :]
+
+
+def test_overlapping_prefix_symlink_rejected(sdk_backend, sdk_e2e_config):
+    """A nested prefix swapped for a symlink cannot expose host root.
+
+    1. Sandbox A mounts the nested prefix RW and creates ``<dir>/nested/x``
+       with a marker file.
+    2. Sandbox B mounts ``<nested>/<dir>/nested/x`` and reads the marker; a
+       plain directory below an overlapping prefix still works.
+    3. A replaces ``<dir>/nested`` with a symlink to ``/``.
+    4. Sandbox C requests ``<nested>/<dir>/nested/etc``. CubeMaster's lexical
+       check admits it (it is under both allowed prefixes); Cubelet must reject
+       it because the path reaches a symlink below the broadest prefix. Before
+       the fix Cubelet followed the link and bind-mounted host ``/etc``.
+    """
+    nested, rel = _nested_prefix_rel()
+    token = uuid.uuid4().hex[:12]
+    dirname = f"overlap-{token}"
+    rel_dir = f"{rel}/{dirname}"
+    host_dir = f"{nested}/{dirname}"
+    host_leaf = f"{host_dir}/nested/x"
+    payload = f"overlap-{token}"
+
+    provision_host_dirs(sdk_backend, sdk_e2e_config, [rel_dir])
+
+    mount = "/mnt/overlap-nested"
+    metadata = host_mount_metadata(
+        [mount_option(nested, mount, read_only=False)]
+    )
+    with managed_control_sandbox(
+        sdk_backend,
+        sdk_e2e_config,
+        metadata={"test_role": "host_mount_overlap_owner", **metadata},
+    ) as owner:
+        setup = owner.run_command(
+            f"rm -rf {mount}/{dirname} && "
+            f"mkdir -p {mount}/{dirname}/nested/x && "
+            f"echo {payload} > {mount}/{dirname}/nested/x/LEGIT",
+            timeout=sdk_e2e_config.command_timeout,
+        )
+        assert_command_ok(setup)
+
+        try:
+            with managed_control_sandbox(
+                sdk_backend,
+                sdk_e2e_config,
+                metadata={
+                    "test_role": "host_mount_overlap_reader",
+                    **host_mount_metadata(
+                        [mount_option(host_leaf, "/mnt/x", read_only=True)]
+                    ),
+                },
+            ) as reader:
+                read = reader.run_command(
+                    "cat /mnt/x/LEGIT", timeout=sdk_e2e_config.command_timeout
+                )
+                assert_command_ok(read)
+                assert read.stdout.strip() == payload, (
+                    f"nested directory below overlapping prefix did not mount; "
+                    f"stdout={read.stdout!r} stderr={read.stderr!r}"
+                )
+
+            swap = owner.run_command(
+                f"rm -rf {mount}/{dirname}/nested && "
+                f"ln -s / {mount}/{dirname}/nested && "
+                f"readlink {mount}/{dirname}/nested",
+                timeout=sdk_e2e_config.command_timeout,
+            )
+            assert_command_ok(swap)
+            assert swap.stdout.strip() == "/", (
+                f"failed to swap nested dir for symlink; stdout={swap.stdout!r} "
+                f"stderr={swap.stderr!r}"
+            )
+
+            escape_metadata = host_mount_metadata(
+                [mount_option(f"{host_dir}/nested/etc", "/mnt/etc", read_only=True)]
+            )
+            message = expect_create_rejected(
+                sdk_backend,
+                sdk_e2e_config,
+                escape_metadata,
+                role="host_mount_overlap_escaper",
+            )
+            lowered = message.lower()
+            assert "without symlinks" in lowered, (
+                f"expected Cubelet to reject the symlinked path below the "
+                f"broadest prefix, got: {message!r}"
+            )
+            assert ALLOWED_PREFIX in message, (
+                f"expected Cubelet to anchor at the broadest prefix "
+                f"{ALLOWED_PREFIX!r}, got: {message!r}"
+            )
+        finally:
+            # rm -f unlinks the symlink itself (not its target); rm -rf then
+            # removes the per-test subtree so nothing leaks to other tenants.
+            cleanup = owner.run_command(
+                f"rm -f {mount}/{dirname}/nested && "
+                f"rm -rf {mount}/{dirname} && "
+                f"test ! -e {mount}/{dirname} && echo removed",
+                timeout=sdk_e2e_config.command_timeout,
+            )
+            assert cleanup.exit_code == 0 and "removed" in cleanup.stdout, (
+                f"failed to clean up {host_dir!r}; stdout={cleanup.stdout!r} "
+                f"stderr={cleanup.stderr!r}"
+            )
+
+
+def test_symlinked_nested_prefix_anchors_at_broadest_prefix(
+    sdk_backend, sdk_e2e_config
+):
+    """A hostPath that is itself a symlink inside a nested prefix is rejected.
+
+    A tenant with a RW mount of the broad prefix can replace the nested prefix
+    directory with a symlink. When CubeMaster validates against the nested
+    prefix alone, the symlink is the prefix itself (trusted, not resolved) and
+    the request would be admitted. Anchoring at the broadest matching prefix
+    makes it a component below the anchor, so Cubelet rejects it.
+    """
+    nested, rel = _nested_prefix_rel()
+    token = uuid.uuid4().hex[:12]
+    dirname = f"anchor-{token}"
+    rel_dir = f"{rel}/{dirname}"
+    host_dir = f"{nested}/{dirname}"
+
+    provision_host_dirs(sdk_backend, sdk_e2e_config, [rel_dir])
+
+    plant_mount = "/mnt/hostdir-anchor-plant"
+    plant_metadata = host_mount_metadata(
+        [mount_option(under_prefix(), plant_mount, read_only=False)]
+    )
+    with managed_control_sandbox(
+        sdk_backend,
+        sdk_e2e_config,
+        metadata={"test_role": "host_mount_anchor_planter", **plant_metadata},
+    ) as planter:
+        plant = planter.run_command(
+            f"rm -rf {plant_mount}/{rel_dir} && "
+            f"ln -s /bin {plant_mount}/{rel_dir} && "
+            f"readlink {plant_mount}/{rel_dir}",
+            timeout=sdk_e2e_config.command_timeout,
+        )
+        assert_command_ok(plant)
+        assert plant.stdout.strip() == "/bin", (
+            f"failed to plant symlink; stdout={plant.stdout!r} "
+            f"stderr={plant.stderr!r}"
+        )
+
+        try:
+            metadata = host_mount_metadata(
+                [mount_option(host_dir, "/mnt/anchor", read_only=True)]
+            )
+            message = expect_create_rejected(
+                sdk_backend,
+                sdk_e2e_config,
+                metadata,
+                role="host_mount_anchor_escaper",
+            )
+            lowered = message.lower()
+            assert "without symlinks" in lowered, (
+                f"expected Cubelet to reject the symlinked nested prefix "
+                f"directory {host_dir!r}, got: {message!r}"
+            )
+            assert ALLOWED_PREFIX in message, (
+                f"expected CubeMaster to anchor at the broadest prefix "
+                f"{ALLOWED_PREFIX!r}, got: {message!r}"
+            )
+        finally:
+            cleanup = planter.run_command(
+                f"rm -f {plant_mount}/{rel_dir} && "
+                f"test ! -e {plant_mount}/{rel_dir} && echo removed",
+                timeout=sdk_e2e_config.command_timeout,
+            )
+            assert cleanup.exit_code == 0 and "removed" in cleanup.stdout, (
+                f"failed to remove planted symlink {host_dir!r}; "
+                f"stdout={cleanup.stdout!r} stderr={cleanup.stderr!r}"
             )

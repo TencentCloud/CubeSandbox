@@ -275,6 +275,115 @@ def test_restart_keeps_host_mount(sdk_backend, sdk_e2e_config):
         safe_kill(sandbox, sdk_e2e_config)
 
 
+@pytest.mark.host_mount
+@pytest.mark.requires_capability(RESTART_POLICY)
+@pytest.mark.requires_capability(HOST_MOUNT)
+def test_restart_rejects_symlinked_host_mount_source(sdk_backend, sdk_e2e_config):
+    """A restart must not re-bind a hostPath that became a symlink.
+
+    Cubelet re-binds retained host-dir volumes after a cold restart. That path
+    must go through the same symlink check as the initial create: if the source
+    directory is replaced with a symlink while the sandbox runs, the restart
+    must fail (BackOff/GaveUp) instead of bind-mounting the link target.
+    """
+    require_capabilities(sdk_backend, RESTART_POLICY, HOST_MOUNT)
+    skip_if_host_mount_unavailable(sdk_backend, sdk_e2e_config)
+
+    token = uuid.uuid4().hex[:12]
+    rel = f"sdk-cold-start-host-{token}"
+    rel_src = f"{rel}/src"
+    host_path = under_prefix(rel_src)
+    provision_host_dirs(sdk_backend, sdk_e2e_config, [rel_src])
+
+    # Mount the parent directory so the guest can replace the source dir with
+    # a symlink; the source itself is mounted at _HOST_MOUNT.
+    parent_mount = "/mnt/cold-start-host-parent"
+    sandbox = create_adapter(
+        sdk_backend,
+        sdk_e2e_config,
+        metadata={
+            "test_suite": "sdk_compat",
+            "test_role": "restart_host_mount_symlink",
+            **host_mount_metadata(
+                [
+                    mount_option(under_prefix(rel), parent_mount),
+                    mount_option(host_path, _HOST_MOUNT),
+                ]
+            ),
+        },
+        create_options=_RESTART_OPTIONS,
+    )
+    try:
+        wait_until_data_plane_ready(
+            sandbox,
+            timeout=sdk_e2e_config.default_timeout,
+            command_timeout=sdk_e2e_config.command_timeout,
+        )
+        _assert_mounted(
+            sandbox,
+            sdk_e2e_config,
+            _HOST_MOUNT,
+            role="before restart",
+            source="hostdir-1",
+        )
+
+        # Replace the source directory with a symlink to /bin.
+        swap = sandbox.run_command(
+            f"rm -rf {parent_mount}/src && "
+            f"ln -s /bin {parent_mount}/src && "
+            f"readlink {parent_mount}/src",
+            timeout=sdk_e2e_config.command_timeout,
+        )
+        assert_command_ok(swap)
+        assert swap.stdout.strip() == "/bin", (
+            f"failed to replace source dir with symlink; "
+            f"stdout={swap.stdout!r} stderr={swap.stderr!r}"
+        )
+
+        # Crash the guest. The restart must fail at the host-mount re-bind, so
+        # the sandbox never reaches Running again and spends a retry instead.
+        crash_guest(sandbox, timeout=sdk_e2e_config.command_timeout)
+        status = wait_for_restart_status(
+            sandbox,
+            lambda item: bool(item)
+            and item.get("restartState") in ("BackOff", "GaveUp")
+            and _count(item) >= 1
+            and bool(item.get("lastFailedRestartAt")),
+            timeout=sdk_e2e_config.restart_policy_wait,
+        )
+        assert status is not None, f"sandbox {sandbox.sandbox_id} did not restart"
+        assert status.get("restartState") != "Running", (
+            f"restart succeeded despite symlinked hostPath {host_path!r}: {status!r}"
+        )
+    finally:
+        # Remove the planted symlink itself (rm -f does not follow it) through
+        # a fresh prefix-parent mount, so it cannot leak to other tests.
+        safe_kill(sandbox, sdk_e2e_config)
+        cleaner = None
+        try:
+            cleaner = create_adapter_with_capacity_retry(
+                sdk_backend,
+                sdk_e2e_config,
+                metadata={
+                    "test_suite": "sdk_compat",
+                    "test_role": "restart_host_mount_symlink_cleanup",
+                    **host_mount_metadata(
+                        [mount_option(under_prefix(rel), parent_mount)]
+                    ),
+                },
+            )
+            cleaner.run_command(
+                f"rm -f {parent_mount}/src && rm -rf {parent_mount}/* && "
+                f"test ! -e {parent_mount}/src && echo removed",
+                timeout=sdk_e2e_config.command_timeout,
+            )
+        except Exception:  # noqa: BLE001 - cleanup is best effort
+            pass
+        finally:
+            if cleaner is not None:
+                safe_kill(cleaner, sdk_e2e_config)
+
+
 @pytest.mark.volume
 @pytest.mark.requires_capability(FILESYSTEM_ONLY_SNAPSHOT)
 @pytest.mark.requires_capability(VOLUME_PLUGIN)

@@ -48,6 +48,13 @@ _host_mount_master_enabled: dict[tuple[str, str, str], bool] = {}
 # stripped so it can be composed with child paths.
 ALLOWED_PREFIX = os.environ.get("SDK_E2E_HOST_MOUNT_PREFIX", "/data/shared").rstrip("/")
 
+# Optional second allowed prefix nested below ``ALLOWED_PREFIX``, for clusters
+# whose CubeMaster lists overlapping prefixes (e.g. ``/data/shared`` and
+# ``/data/shared/team``). Empty when unset; cases that need it skip.
+NESTED_ALLOWED_PREFIX = os.environ.get(
+    "SDK_E2E_HOST_MOUNT_NESTED_PREFIX", ""
+).rstrip("/")
+
 
 def backend_supports_host_mount(backend: str) -> bool:
     """Whether ``backend`` implements the host-mount extension.
