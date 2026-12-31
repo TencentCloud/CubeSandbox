@@ -212,7 +212,7 @@ local function policy_has_path_rules(p)
     end
     for _, r in ipairs(p.rules) do
         if type(r) == "table" and type(r.match) == "table"
-            and r.match.path ~= nil and r.match.path ~= ngx.null and r.match.path ~= "" then
+            and type(r.match.path) == "string" and r.match.path ~= "" then
             return true
         end
     end

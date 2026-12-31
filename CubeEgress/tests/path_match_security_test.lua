@@ -387,7 +387,7 @@ assert_denied("deny-only path rule blocks semicolon before l3_fallback", {
 local prom = metrics.render_prometheus()
 assert(prom:find('cube_egress_policy_denied_total{reason="ambiguous_path"}', 1, true), prom)
 
--- Empty string and ngx.null match.path values do not activate ambiguous-path rejection.
+-- Empty string, ngx.null, and non-string match.path values do not activate ambiguous-path rejection.
 local saved_null = ngx.null
 ngx.null = {}
 current_policy = {
@@ -395,6 +395,7 @@ current_policy = {
     rules = {
         { id = "allow-empty", match = { sni = "api.example.com", host = "api.example.com", path = "" }, action = { allow = true } },
         { id = "allow-null", match = { sni = "api.example.com", host = "api.example.com", path = ngx.null }, action = { allow = true } },
+        { id = "allow-list", match = { sni = "api.example.com", host = "api.example.com", path = { "/v1/public/*" } }, action = { allow = true } },
     },
 }
 local prev_fb = fallback_allowed
@@ -403,7 +404,7 @@ reset_request({ sni = "other.example.com", host = "other.example.com", uri = "/a
 access.decide()
 local d_empty = ngx.ctx.cube_decision
 assert(exit_code == nil and d_empty and d_empty.allow == true and d_empty.reason == "l3_fallback",
-    "empty/ngx.null path must not trigger ambiguous_path, got " .. tostring(d_empty and d_empty.reason))
+    "empty/ngx.null/non-string path must not trigger ambiguous_path, got " .. tostring(d_empty and d_empty.reason))
 fallback_allowed = prev_fb
 ngx.null = saved_null
 
