@@ -96,9 +96,14 @@ export interface LifecycleOptions {
  * sibling of `network` — E2B's create draws the same line, and following it
  * matters more than being internally symmetric.
  *
- * The whole object is the desired state, not a patch: an omitted field is
+ * The whole object is the desired state, not a patch: an omitted egress field is
  * cleared rather than left as it was. `allowInternetAccess` is presence-based —
  * omitting it is not the same as sending `true`.
+ *
+ * `allowPublicTraffic` and `maskRequestHost` are create-only CubeSandbox
+ * extensions: they are accepted on the wire for compatibility but ignored by
+ * `updateNetwork`, so their create-time values stay unchanged. A body with only
+ * these fields is an empty policy and clears the egress rules.
  */
 export interface UpdateNetworkOptions extends NetworkOptions {
   allowInternetAccess?: boolean;
@@ -1094,9 +1099,11 @@ export class Sandbox {
   /**
    * PUT /sandboxes/:id/network — replace the sandbox's egress policy.
    *
-   * `network` is the complete desired policy, not a patch: an omitted field
-   * clears whatever the sandbox currently has. The new policy also applies to
-   * established connections, which are reset if it no longer permits them.
+   * `network` is the complete desired egress policy, not a patch: an omitted
+   * egress field clears whatever the sandbox currently has. The inbound-only
+   * extensions are create-only and ignored here (see `UpdateNetworkOptions`).
+   * The new policy also applies to established connections, which are reset if
+   * it no longer permits them.
    */
   async updateNetwork(network: UpdateNetworkOptions = {}): Promise<void> {
     const { allowInternetAccess, ...policy } = network;

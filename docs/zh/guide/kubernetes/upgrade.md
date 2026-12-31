@@ -366,6 +366,11 @@ helm upgrade cube ./deploy/kubernetes/chart -n cube-system \
 - **PostgreSQL 从 `v0.8.0` 及更早版本升级**：若迁移向现有表添加列（`ADD COLUMN`），旧版连接上的缓存查询可能返回 `SQLSTATE 0A000`（[Issue #2380](https://github.com/TencentCloud/CubeSandbox/issues/2380)）。请先将读取受影响表的旧实例全部摘流并停止（注意 CubeOps 默认 `RollingUpdate` 且 `maxSurge: 1`，若 CubeMaster 配置了多副本 `RollingUpdate` 同样需确认所有旧副本已停止），再启动新版组件或执行带外迁移，待迁移成功且新连接建立后再恢复流量。
 :::
 
+::: warning GHSA-hrph-w9wm-p3hg 修复前更新过的私有沙箱
+- 受影响版本中，网络更新若省略 `allowPublicTraffic`，会把该字段从存储的 create spec 中清掉，而运行中沙箱仍然是私有的。本次修复把入站设置改为创建时锁定并保留创建时值，**不会回填**已经被清掉的 spec。
+- 升级后，凡是做过这种更新的私有沙箱，在 fork 或 clone 之前请重建。之后再在更新请求里带 `"allowPublicTraffic": false` 也无法修复 spec —— 该字段会被忽略。在重建之前，请把没有 `trafficAccessToken` 的 fork 响应当作公开沙箱处理。
+:::
+
 ::: info 控制面控制台日志（默认开启）
 - **控制面滚动与混合版本**：从旧版 Chart 首次升级会滚动全部 5 个控制面 Deployment。若分步做混合版本升级，请在所有控制面镜像更新完成前保持 `controlPlane.logs.console.enabled=false`。
 - **本地留存与集中采集**：容器日志由 kubelet 按 CRI 规则轮转，Pod 重建后本地副本即消失。如需持久化留存，请开启集中组件日志采集（详见[可观测性部署](../observability.md)）。

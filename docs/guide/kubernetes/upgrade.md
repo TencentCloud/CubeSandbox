@@ -366,6 +366,11 @@ After the node reboots and the new PVM init confirms the live fingerprint matche
 - **PostgreSQL upgrades from `v0.8.0` or earlier**: A migration that adds a column (`ADD COLUMN`) can cause cached reads on older connections to fail with `SQLSTATE 0A000` ([Issue #2380](https://github.com/TencentCloud/CubeSandbox/issues/2380)). Drain and stop every old instance reading affected tables before starting upgraded components or running out-of-band migrations (note that CubeOps defaults to `RollingUpdate` with `maxSurge: 1`, and multi-replica CubeMaster with `RollingUpdate` can also overlap old and new Pods). Resume traffic after migrations complete and fresh connections are established.
 :::
 
+::: warning Private sandboxes updated before GHSA-hrph-w9wm-p3hg
+- On affected versions, a network update that omitted `allowPublicTraffic` cleared it from the stored create spec while the running sandbox stayed private. This fix makes inbound settings create-only and keeps their create-time values, but **does not backfill** specs that were already cleared.
+- After upgrading, recreate any private sandbox that received such an update before forking or cloning it. Sending `"allowPublicTraffic": false` in a later update no longer repairs the spec — the field is ignored. Until the sandbox is recreated, treat a fork response with no `trafficAccessToken` as a public sandbox.
+:::
+
 ::: info Control-plane console logging (default on)
 - **Rollout and mixed versions**: The first upgrade rolls all five control-plane Deployments. During a mixed-version rollout, keep `controlPlane.logs.console.enabled=false` until all control-plane images are updated.
 - **Local retention**: Container logs follow kubelet CRI rotation and are lost when a Pod is recreated. For durable retention, enable centralized component log collection (see [Observability](../observability.md)).

@@ -312,7 +312,7 @@ Cubelet 内置 network runtime 最终把不同来源写入不同 map：
 
 ## 更新运行中沙箱的策略
 
-`PUT /sandboxes/{sandboxID}/network` 用于替换正在运行的沙箱的出站策略。请求体就是创建时那个 `network` 对象，且语义是**整体替换而不是增量打补丁**：没传的字段会被清空。
+`PUT /sandboxes/{sandboxID}/network` 用于替换正在运行的沙箱的出站策略。请求体就是创建时那个 `network` 对象，对**出站字段**的语义是**整体替换而不是增量打补丁**：没传的出站字段会被清空（入站字段的例外见下文）。
 
 ```bash
 curl -X PUT "$CUBE_API/sandboxes/$SANDBOX_ID/network" \
@@ -327,6 +327,8 @@ curl -X PUT "$CUBE_API/sandboxes/$SANDBOX_ID/network" \
 :::
 
 注意这里策略字段在**顶层**，而不是像创建沙箱那样嵌在 `network` 里。这是为了和 E2B 的更新接口一致，让按任一 SDK 写的客户端都能命中同一个线上格式；E2B 自己的创建接口和我们一样是嵌套的，所以这处不一致来自上游而非我们。`allowPublicTraffic` 和 `maskRequestHost` 是 CubeSandbox 扩展，E2B 的更新 schema 里没有。
+
+入站访问是整体替换规则的例外：`allowPublicTraffic` 和 `maskRequestHost` 属于**创建时锁定**的设置，更新也不会重写运行中沙箱的 CubeProxy 路由记录。更新请求体为了兼容已有的 CubeSandbox 客户端仍然接受这两个字段，但会忽略它们的值 —— 显式传入不会改变任何设置，省略也不会清空。`maskRequestHost` 在更新时仍会做校验，非法值返回 400。规范 spec 保留创建时的设置，因此 fork 和 clone 继承与运行中沙箱一致的入站访问 —— 私有沙箱不会因为一次出站策略更新而产生公开的派生沙箱。resume 继续使用当前的 CubeProxy 路由记录。注意：**只**包含这两个被忽略的扩展字段等同于空请求体，会像 `{}` 一样清空出站规则。
 
 `rules` 两种形状都接受：CubeEgress 的规则数组，或 E2B 的 `{host: [{transform: {headers: {...}}}]}` 映射。数组是规范形式，因为 E2B 的映射表达不了拒绝判决、审计级别，以及除 host 之外的任何匹配条件 —— 把我们的规则塞成那个形状会静默丢掉它们。E2B 的映射会被转换成等价的放行加注入规则，命名为 `e2b-transform-<host>`。
 

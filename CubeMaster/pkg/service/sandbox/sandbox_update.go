@@ -227,9 +227,11 @@ func updateSandboxNetworkOnNode(ctx context.Context, req *types.UpdateNetworkReq
 }
 
 // persistSandboxNetworkSpec rewrites the stored create spec so clone, snapshot
-// and resume replay the new policy instead of the one the sandbox was born
-// with. Best-effort by design: the node already enforces the new policy, and
-// sandboxspec is recovery-friendly.
+// and resume replay the new egress policy instead of the one the sandbox was
+// born with. Inbound settings are create-only: values in the update are
+// ignored and the create-time values are kept, since the update never rewrites
+// the live proxy route. Best-effort by design: the node already enforces the new
+// policy, and sandboxspec is recovery-friendly.
 func persistSandboxNetworkSpec(ctx context.Context, req *types.UpdateNetworkRequest, hostIP string) {
 	spec, err := sandboxspec.Get(ctx, req.SandboxID)
 	if err != nil || spec == nil {
@@ -237,7 +239,22 @@ func persistSandboxNetworkSpec(ctx context.Context, req *types.UpdateNetworkRequ
 			req.SandboxID, err)
 		return
 	}
-	spec.CubeNetworkConfig = req.CubeNetworkConfig.DeepCopy()
+	next := req.CubeNetworkConfig.DeepCopy()
+	if next == nil {
+		return
+	}
+	// Inbound access is create-only. The update ignores allowPublicTraffic /
+	// maskRequestHost even when a client sends them (older SDKs and the
+	// private-sandbox workaround do), and never rewrites the Redis route
+	// CubeProxy reads. Keep the create-time values so forks and clones
+	// cannot diverge from the running sandbox (GHSA-hrph-w9wm-p3hg).
+	next.AllowPublicTraffic = nil
+	next.MaskRequestHost = nil
+	if prev := spec.CubeNetworkConfig.DeepCopy(); prev != nil {
+		next.AllowPublicTraffic = prev.AllowPublicTraffic
+		next.MaskRequestHost = prev.MaskRequestHost
+	}
+	spec.CubeNetworkConfig = next
 	opts := sandboxspec.PutOptions{HostIP: hostIP}
 	if n, ok := localcache.GetNodesByIp(hostIP); ok {
 		opts.HostID = n.ID()

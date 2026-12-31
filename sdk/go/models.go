@@ -128,9 +128,11 @@ type ConnectOptions struct {
 // either SDK works unchanged. CreateOptions keeps the flag as a sibling of
 // Network because E2B's create draws the same line.
 //
-// The whole struct is the desired state, not a patch: a zero-valued field is
-// cleared rather than left as it was. AllowInternetAccess is presence-based —
-// nil is not the same as pointing at true.
+// The whole struct is the desired state, not a patch: a zero-valued egress field
+// is cleared rather than left as it was. AllowInternetAccess is presence-based —
+// nil is not the same as pointing at true. The embedded NetworkOptions fields
+// AllowPublicTraffic and MaskRequestHost are create-only and ignored here;
+// their create-time values stay unchanged.
 type UpdateNetworkOptions struct {
 	NetworkOptions
 	// AllowInternetAccess gates traffic outside the allow list; nil leaves the

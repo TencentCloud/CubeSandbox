@@ -1008,7 +1008,9 @@ type UpdateRequest struct {
 
 // UpdateNetworkRequest is the wire shape for POST /cube/sandbox/network. The
 // config is the complete desired egress policy, not a patch: an omitted or
-// empty field clears whatever the sandbox currently has.
+// empty egress field clears whatever the sandbox currently has.
+// AllowPublicTraffic and MaskRequestHost are create-only: an update ignores
+// them and keeps the values stored in the create spec.
 type UpdateNetworkRequest struct {
 	RequestID         string             `json:"requestID"`
 	SandboxID         string             `json:"sandboxID"`
