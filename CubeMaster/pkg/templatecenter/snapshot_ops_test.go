@@ -6,8 +6,8 @@ package templatecenter
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
-	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +19,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/cubelet"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/remotestatus"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
 	sandboxtypes "github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox/types"
@@ -26,6 +27,7 @@ import (
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	errorcodev1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
 	snapshotv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/snapshot/v1"
+	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
 	"gorm.io/gorm"
 )
 
@@ -1608,6 +1610,448 @@ func TestFailSnapshotCreateJobSettlesRemoteStatus(t *testing.T) {
 				if watchedBackend != tc.backend {
 					t.Fatalf("watchedBackend=%q, want %q", watchedBackend, tc.backend)
 				}
+			}
+		})
+	}
+}
+
+func TestRollbackNodeAllowed(t *testing.T) {
+	for _, tc := range []struct {
+		backend, status string
+		allowRemote     bool
+	}{
+		{constants.SnapshotBackendCubestor, constants.RemoteStatusReady, true},
+		{constants.SnapshotBackendCubestor, constants.RemoteStatusPending, false},
+		{constants.SnapshotBackendCubestor, constants.RemoteStatusInProgress, false},
+		{constants.SnapshotBackendCubestor, constants.RemoteStatusFailed, false},
+		{constants.SnapshotBackendCubestor, "", false},
+		{constants.SnapshotBackendJFS, constants.RemoteStatusReady, true},
+		{constants.SnapshotBackendJFS, constants.RemoteStatusPending, false},
+		{constants.SnapshotBackendJFS, constants.RemoteStatusInProgress, false},
+		{constants.SnapshotBackendJFS, constants.RemoteStatusFailed, false},
+		{constants.SnapshotBackendJFS, "", false},
+		{constants.SnapshotBackendXFS, constants.RemoteStatusReady, false},
+	} {
+		t.Run(tc.backend+"/"+tc.status, func(t *testing.T) {
+			rec := &models.SnapshotRecord{OriginNodeID: "a", Backend: tc.backend, RemoteStatus: tc.status}
+			require.True(t, rollbackNodeAllowed(rec, "a"))
+			require.Equal(t, tc.allowRemote, rollbackNodeAllowed(rec, "b"))
+			require.True(t, rollbackNodeAllowed(rec, ""))
+			require.True(t, rollbackNodeAllowed(&models.SnapshotRecord{Backend: tc.backend, RemoteStatus: tc.status}, "b"))
+		})
+	}
+}
+
+func TestRollbackSandboxToSnapshotCrossNodeAdmission(t *testing.T) {
+	oldDB := store.db
+	store.db = &gorm.DB{}
+	defer func() { store.db = oldDB }()
+
+	marshalFacts := func(f *nodemeta.HostFacts) string {
+		if f == nil {
+			return ""
+		}
+		raw, err := json.Marshal(f)
+		require.NoError(t, err)
+		return string(raw)
+	}
+
+	originBase := &nodemeta.HostFacts{
+		CPUIDHash:         "sha256:cpu-intel",
+		HostKernelRelease: "5.15.0",
+	}
+
+	for _, tc := range []struct {
+		name           string
+		rec            *models.SnapshotRecord
+		sandboxNodeID  string
+		sandboxNodeIP  string
+		nodes          []*node.Node
+		wantAdmitted   bool
+		wantErrContain string
+		wantErrExclude string
+	}{
+		{
+			name: "ready cubestor compatible target admitted",
+			rec: &models.SnapshotRecord{
+				SnapshotID:          "snap-1",
+				Status:              StatusReady,
+				OriginSandboxID:     "sb-1",
+				OriginNodeID:        "node-a",
+				OriginNodeIP:        "10.0.0.1",
+				Backend:             constants.SnapshotBackendCubestor,
+				RemoteStatus:        constants.RemoteStatusReady,
+				OriginHostFactsJSON: marshalFacts(originBase),
+			},
+			sandboxNodeID: "node-b",
+			sandboxNodeIP: "10.0.0.2",
+			nodes: []*node.Node{
+				{InsID: "node-b", IP: "10.0.0.2", Healthy: true, HostFacts: &nodemeta.HostFacts{
+					CPUIDHash:         "sha256:cpu-intel",
+					HostKernelRelease: "5.15.0",
+				}},
+			},
+			wantAdmitted: true,
+		},
+		{
+			name: "ready cubestor same machine type waives kernel release",
+			rec: &models.SnapshotRecord{
+				SnapshotID:          "snap-1",
+				Status:              StatusReady,
+				OriginSandboxID:     "sb-1",
+				OriginNodeID:        "node-a",
+				OriginNodeIP:        "10.0.0.1",
+				Backend:             constants.SnapshotBackendCubestor,
+				RemoteStatus:        constants.RemoteStatusReady,
+				OriginHostFactsJSON: marshalFacts(originBase),
+				OriginMachineType:   "intel-m6",
+			},
+			sandboxNodeID: "node-b",
+			sandboxNodeIP: "10.0.0.2",
+			nodes: []*node.Node{
+				{
+					InsID:      "node-b",
+					IP:         "10.0.0.2",
+					Healthy:    true,
+					HostFacts:  &nodemeta.HostFacts{CPUIDHash: "sha256:cpu-intel", HostKernelRelease: "6.6.0"},
+					NodeLabels: map[string]string{constants.LabelMachineType: "intel-m6"},
+				},
+			},
+			wantAdmitted: true,
+		},
+		{
+			name: "ready cubestor incompatible cpuid rejected",
+			rec: &models.SnapshotRecord{
+				SnapshotID:          "snap-1",
+				Status:              StatusReady,
+				OriginSandboxID:     "sb-1",
+				OriginNodeID:        "node-a",
+				OriginNodeIP:        "10.0.0.1",
+				Backend:             constants.SnapshotBackendCubestor,
+				RemoteStatus:        constants.RemoteStatusReady,
+				OriginHostFactsJSON: marshalFacts(originBase),
+			},
+			sandboxNodeID: "node-b",
+			sandboxNodeIP: "10.0.0.2",
+			nodes: []*node.Node{
+				{InsID: "node-b", IP: "10.0.0.2", Healthy: true, HostFacts: &nodemeta.HostFacts{
+					CPUIDHash:         "sha256:cpu-amd",
+					HostKernelRelease: "5.15.0",
+				}},
+			},
+			wantAdmitted:   false,
+			wantErrContain: "cpuid_hash",
+		},
+		{
+			name: "ready cubestor incompatible machine type rejected",
+			rec: &models.SnapshotRecord{
+				SnapshotID:          "snap-1",
+				Status:              StatusReady,
+				OriginSandboxID:     "sb-1",
+				OriginNodeID:        "node-a",
+				OriginNodeIP:        "10.0.0.1",
+				Backend:             constants.SnapshotBackendCubestor,
+				RemoteStatus:        constants.RemoteStatusReady,
+				OriginHostFactsJSON: marshalFacts(originBase),
+				OriginMachineType:   "intel-m6",
+			},
+			sandboxNodeID: "node-b",
+			sandboxNodeIP: "10.0.0.2",
+			nodes: []*node.Node{
+				{
+					InsID:      "node-b",
+					IP:         "10.0.0.2",
+					Healthy:    true,
+					HostFacts:  &nodemeta.HostFacts{CPUIDHash: "sha256:cpu-intel", HostKernelRelease: "5.15.0"},
+					NodeLabels: map[string]string{constants.LabelMachineType: "amd-k66"},
+				},
+			},
+			wantAdmitted:   false,
+			wantErrContain: "machine_type",
+		},
+		{
+			name: "ready cubestor tainted target rejected",
+			rec: &models.SnapshotRecord{
+				SnapshotID:          "snap-1",
+				Status:              StatusReady,
+				OriginSandboxID:     "sb-1",
+				OriginNodeID:        "node-a",
+				OriginNodeIP:        "10.0.0.1",
+				Backend:             constants.SnapshotBackendCubestor,
+				RemoteStatus:        constants.RemoteStatusReady,
+				OriginHostFactsJSON: marshalFacts(originBase),
+			},
+			sandboxNodeID: "node-b",
+			sandboxNodeIP: "10.0.0.2",
+			nodes: []*node.Node{
+				{InsID: "node-b", IP: "10.0.0.2", Healthy: true, HostFacts: &nodemeta.HostFacts{
+					CPUIDHash:         "sha256:cpu-intel",
+					HostKernelRelease: "5.15.0",
+					KVMModuleTaint:    "OE",
+				}},
+			},
+			wantAdmitted:   false,
+			wantErrContain: "kvm_module_taint",
+		},
+		{
+			name: "ready cubestor missing origin host facts rejected",
+			rec: &models.SnapshotRecord{
+				SnapshotID:      "snap-1",
+				Status:          StatusReady,
+				OriginSandboxID: "sb-1",
+				OriginNodeID:    "node-a",
+				OriginNodeIP:    "10.0.0.1",
+				Backend:         constants.SnapshotBackendCubestor,
+				RemoteStatus:    constants.RemoteStatusReady,
+			},
+			sandboxNodeID: "node-b",
+			sandboxNodeIP: "10.0.0.2",
+			nodes: []*node.Node{
+				{InsID: "node-b", IP: "10.0.0.2", Healthy: true, HostFacts: originBase},
+			},
+			wantAdmitted:   false,
+			wantErrContain: RestoreCompatReasonOriginFingerprintUnknown,
+		},
+		{
+			name: "ready cubestor unknown target node rejected",
+			rec: &models.SnapshotRecord{
+				SnapshotID:          "snap-1",
+				Status:              StatusReady,
+				OriginSandboxID:     "sb-1",
+				OriginNodeID:        "node-a",
+				OriginNodeIP:        "10.0.0.1",
+				Backend:             constants.SnapshotBackendCubestor,
+				RemoteStatus:        constants.RemoteStatusReady,
+				OriginHostFactsJSON: marshalFacts(originBase),
+			},
+			sandboxNodeID:  "node-b",
+			sandboxNodeIP:  "10.0.0.2",
+			wantAdmitted:   false,
+			wantErrContain: RestoreCompatReasonTargetNodeUnknown,
+		},
+		{
+			name: "not ready cubestor rejected with remote_status reason",
+			rec: &models.SnapshotRecord{
+				SnapshotID:          "snap-1",
+				Status:              StatusReady,
+				OriginSandboxID:     "sb-1",
+				OriginNodeID:        "node-a",
+				OriginNodeIP:        "10.0.0.1",
+				Backend:             constants.SnapshotBackendCubestor,
+				RemoteStatus:        constants.RemoteStatusPending,
+				OriginHostFactsJSON: marshalFacts(originBase),
+			},
+			sandboxNodeID:  "node-b",
+			sandboxNodeIP:  "10.0.0.2",
+			wantAdmitted:   false,
+			wantErrContain: "remote_status=pending",
+			wantErrExclude: "is pinned to node",
+		},
+		{
+			name: "xfs cross-node rejected as pinned",
+			rec: &models.SnapshotRecord{
+				SnapshotID:          "snap-1",
+				Status:              StatusReady,
+				OriginSandboxID:     "sb-1",
+				OriginNodeID:        "node-a",
+				OriginNodeIP:        "10.0.0.1",
+				Backend:             constants.SnapshotBackendXFS,
+				RemoteStatus:        constants.RemoteStatusReady,
+				OriginHostFactsJSON: marshalFacts(originBase),
+			},
+			sandboxNodeID:  "node-b",
+			sandboxNodeIP:  "10.0.0.2",
+			wantAdmitted:   false,
+			wantErrContain: "is pinned to node",
+		},
+		{
+			name: "same-node rollback skips cross-node compatibility gate",
+			rec: &models.SnapshotRecord{
+				SnapshotID:      "snap-1",
+				Status:          StatusReady,
+				OriginSandboxID: "sb-1",
+				OriginNodeID:    "node-a",
+				OriginNodeIP:    "10.0.0.1",
+				Backend:         constants.SnapshotBackendXFS,
+			},
+			sandboxNodeID: "node-a",
+			sandboxNodeIP: "10.0.0.1",
+			wantAdmitted:  true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			restoreCache := localcache.ResetNodeCacheForTest()
+			defer restoreCache()
+			for _, n := range tc.nodes {
+				localcache.SetNodeForTest(n)
+			}
+
+			patches := gomonkey.NewPatches()
+			defer patches.Reset()
+
+			var createdRecord *models.TemplateImageJob
+			var executedNodeID string
+
+			patches.ApplyFunc(getTemplateImageJobByRequestID, func(context.Context, string) (*models.TemplateImageJob, error) {
+				return nil, gorm.ErrRecordNotFound
+			})
+			patches.ApplyFunc(getSnapshotRecord, func(context.Context, string) (*models.SnapshotRecord, error) {
+				return tc.rec, nil
+			})
+			patches.ApplyFunc(rejectRollbackMountDrift, func(context.Context, string, *models.SnapshotRecord) error {
+				return nil
+			})
+			patches.ApplyFunc(getSandboxData, func(context.Context, string, string) (*sandboxtypes.SandboxData, error) {
+				return &sandboxtypes.SandboxData{HostID: tc.sandboxNodeID, HostIP: tc.sandboxNodeIP}, nil
+			})
+			patches.ApplyFunc(getActiveSnapshotJobBySandboxID, func(context.Context, string) (*models.TemplateImageJob, error) {
+				return nil, gorm.ErrRecordNotFound
+			})
+			patches.ApplyFunc(getActiveSnapshotJobByResourceID, func(context.Context, string) (*models.TemplateImageJob, error) {
+				return nil, gorm.ErrRecordNotFound
+			})
+			patches.ApplyFunc(ensureSnapshotNodeWritable, func(context.Context, string, string, bool) error {
+				return nil
+			})
+			patches.ApplyFunc(getSnapshotReadyReplica, func(_ context.Context, _ string, preferredNodeID string) (ReplicaStatus, error) {
+				require.Equal(t, tc.rec.OriginNodeID, preferredNodeID)
+				return ReplicaStatus{NodeID: tc.rec.OriginNodeID, NodeIP: tc.rec.OriginNodeIP, Status: ReplicaStatusReady}, nil
+			})
+			patches.ApplyFunc(allocateNextRollbackGen, func(context.Context, string) (uint32, error) {
+				return 2, nil
+			})
+			patches.ApplyFunc(nextSnapshotAttempt, func(context.Context, string) (int32, string, error) {
+				return 1, "", nil
+			})
+			patches.ApplyFunc(createSnapshotRollbackJob, func(_ context.Context, _ string, record *models.TemplateImageJob) error {
+				createdRecord = record
+				return nil
+			})
+			patches.ApplyFunc(GetTemplateImageJobInfo, func(_ context.Context, jobID string) (*sandboxtypes.TemplateImageJobInfo, error) {
+				return &sandboxtypes.TemplateImageJobInfo{JobID: jobID, Status: JobStatusPending}, nil
+			})
+			patches.ApplyFunc(executeSnapshotRollbackJob, func(_ context.Context, info *sandboxtypes.TemplateImageJobInfo, _, _, nodeID, _ string, _ uint32, _ uint64, _ string) (*sandboxtypes.TemplateImageJobInfo, error) {
+				executedNodeID = nodeID
+				return &sandboxtypes.TemplateImageJobInfo{JobID: info.JobID, Status: JobStatusReady}, nil
+			})
+
+			info, err := rollbackSandboxToSnapshot(context.Background(), "req-rb-1", "sb-1", "snap-1", "cubebox", "")
+			if tc.wantAdmitted {
+				require.NoError(t, err)
+				require.NotNil(t, info)
+				require.NotNil(t, createdRecord)
+				require.Equal(t, tc.sandboxNodeID, createdRecord.NodeID)
+				require.Equal(t, tc.sandboxNodeID, executedNodeID)
+				return
+			}
+			require.Error(t, err)
+			require.ErrorIs(t, err, ErrTemplateAttemptInProgress)
+			if tc.wantErrContain != "" {
+				require.Contains(t, err.Error(), tc.wantErrContain)
+			}
+			if tc.wantErrExclude != "" {
+				require.NotContains(t, err.Error(), tc.wantErrExclude)
+			}
+			require.Nil(t, createdRecord)
+		})
+	}
+}
+
+func TestRollbackSandboxToSnapshotCrossNodeRetryReusesJob(t *testing.T) {
+	oldDB := store.db
+	store.db = &gorm.DB{}
+	defer func() { store.db = oldDB }()
+
+	payload, err := marshalSnapshotRollbackRequest(
+		"req-cross-retry", "sb-1", "snap-1", "node-b", "10.0.0.2", 2, 0, constants.SnapshotBackendCubestor,
+	)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name           string
+		initialStatus  string
+		wantRunCalled  bool
+		wantFinalState string
+	}{
+		{
+			name:           "pending cross-node job resumes without replica lookup on target node",
+			initialStatus:  JobStatusPending,
+			wantRunCalled:  true,
+			wantFinalState: JobStatusReady,
+		},
+		{
+			name:           "ready cross-node job resolves idempotently without replica lookup",
+			initialStatus:  JobStatusReady,
+			wantRunCalled:  false,
+			wantFinalState: JobStatusReady,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			patches := gomonkey.NewPatches()
+			defer patches.Reset()
+
+			// Snapshot record and replica exist ONLY on origin node-a, not node-b.
+			// If the retry path still calls getSnapshotReadyReplica(..., "node-b"),
+			// this real lookup fails with ErrTemplateHasNoReadyReplica.
+			patches.ApplyFunc(getSnapshotRecord, func(context.Context, string) (*models.SnapshotRecord, error) {
+				return &models.SnapshotRecord{
+					SnapshotID:   "snap-1",
+					Status:       StatusReady,
+					OriginNodeID: "node-a",
+					OriginNodeIP: "10.0.0.1",
+					Backend:      constants.SnapshotBackendCubestor,
+					RemoteStatus: constants.RemoteStatusReady,
+				}, nil
+			})
+			patches.ApplyFunc(ListReplicas, func(context.Context, string) ([]models.TemplateReplica, error) {
+				return []models.TemplateReplica{
+					{TemplateID: "snap-1", NodeID: "node-a", NodeIP: "10.0.0.1", Status: ReplicaStatusReady},
+				}, nil
+			})
+			patches.ApplyFunc(getTemplateImageJobByRequestID, func(context.Context, string) (*models.TemplateImageJob, error) {
+				return &models.TemplateImageJob{
+					JobID:       "job-cross-1",
+					Operation:   JobOperationSnapshotRollback,
+					TemplateID:  "snap-1",
+					NodeID:      "node-b",
+					NodeIP:      "10.0.0.2",
+					RequestJSON: payload,
+				}, nil
+			})
+			calls := 0
+			patches.ApplyFunc(GetTemplateImageJobInfo, func(_ context.Context, jobID string) (*sandboxtypes.TemplateImageJobInfo, error) {
+				calls++
+				status := tc.initialStatus
+				if calls > 1 {
+					status = JobStatusReady
+				}
+				return &sandboxtypes.TemplateImageJobInfo{
+					JobID:      jobID,
+					RequestID:  "req-cross-retry",
+					TemplateID: "snap-1",
+					SandboxID:  "sb-1",
+					Status:     status,
+				}, nil
+			})
+			patches.ApplyFunc(claimSnapshotJobExecution, func(context.Context, string, string, int32) (bool, error) {
+				return true, nil
+			})
+
+			runCalled := false
+			var runNodeID string
+			patches.ApplyFunc(runSnapshotRollbackJob, func(_ context.Context, _, _, _, nodeID, _ string, _ uint32, _ uint64, _ string) error {
+				runCalled = true
+				runNodeID = nodeID
+				return nil
+			})
+
+			info, err := rollbackSandboxToSnapshot(context.Background(), "req-cross-retry", "sb-1", "snap-1", "cubebox", "")
+			require.NoError(t, err)
+			require.NotNil(t, info)
+			require.Equal(t, tc.wantFinalState, info.Status)
+			require.Equal(t, tc.wantRunCalled, runCalled)
+			if tc.wantRunCalled {
+				require.Equal(t, "node-b", runNodeID)
 			}
 		})
 	}
