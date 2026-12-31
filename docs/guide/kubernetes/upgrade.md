@@ -374,7 +374,7 @@ After the node reboots and the new PVM init confirms the live fingerprint matche
 ::: info Control-plane console logging (default on)
 - **Rollout and mixed versions**: The first upgrade rolls all five control-plane Deployments. During a mixed-version rollout, keep `controlPlane.logs.console.enabled=false` until all control-plane images are updated.
 - **Local retention**: Container logs follow kubelet CRI rotation and are lost when a Pod is recreated. For durable retention, enable centralized component log collection (see [Observability](../observability.md)).
-- **External CubeProxy log shippers**: In console mode, CubeProxy writes access and error logs to `stdout`/`stderr` instead of `cubeProxy.logs.hostPath`. Update external log agents to collect container logs and clean up old host-path files, or set `controlPlane.logs.console.enabled=false` to keep file collection.
+- **External CubeProxy log shippers**: In console mode, CubeProxy writes access and error logs to `stdout`/`stderr` instead of `cubeProxy.logs.hostPath`. Update external log agents to collect container logs from `/var/log/pods` and clean up old host-path files, or set `controlPlane.logs.console.enabled=false` to keep file collection (other control-plane components write container-local files in that mode; `cubeProxy.logs.hostPath` is retained for backward compatibility).
 - **Access control**: CubeProxy access logs (including request paths and query parameters) are visible through `kubectl logs`; review namespace Pod-log RBAC in shared clusters.
 :::
 

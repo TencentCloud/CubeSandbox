@@ -111,12 +111,31 @@ assert_invalid_switch 'controlPlane.logs.console.enabled=yes' --set controlPlane
 assert_invalid_switch 'string console.enabled=false' --set-string controlPlane.logs.console.enabled=false
 assert_invalid_switch 'non-map controlPlane.logs' --set controlPlane.logs=abc
 
-# Toggling console mode must roll each workload (config checksum changes).
+# Toggling console mode must roll each workload (config checksum changes) and
+# gate the Master/TemplateCenter emptyDir log volumes just like proxy-logs.
 render master.yaml > "$TMP_DIR/master-checksum-on.yaml"
+if grep -Fq 'name: cube-master-log' "$TMP_DIR/master-checksum-on.yaml"; then
+  echo "cube-master-log volume must not render while console mode is enabled" >&2
+  exit 1
+fi
 render master.yaml --set controlPlane.logs.console.enabled=false > "$TMP_DIR/master-checksum-off.yaml"
+master_logs_count="$(grep -Fc 'name: cube-master-log' "$TMP_DIR/master-checksum-off.yaml" || true)"
+[ "$master_logs_count" -eq 2 ] || {
+  echo "expected cube-master-log volumeMount and volume with console mode disabled, got ${master_logs_count}" >&2
+  exit 1
+}
 assert_checksum_differs 'checksum/config:' "$TMP_DIR/master-checksum-on.yaml" "$TMP_DIR/master-checksum-off.yaml"
 render templatecenter.yaml > "$TMP_DIR/templatecenter-checksum-on.yaml"
+if grep -Fq 'name: cube-templatecenter-log' "$TMP_DIR/templatecenter-checksum-on.yaml"; then
+  echo "cube-templatecenter-log volume must not render while console mode is enabled" >&2
+  exit 1
+fi
 render templatecenter.yaml --set controlPlane.logs.console.enabled=false > "$TMP_DIR/templatecenter-checksum-off.yaml"
+tc_logs_count="$(grep -Fc 'name: cube-templatecenter-log' "$TMP_DIR/templatecenter-checksum-off.yaml" || true)"
+[ "$tc_logs_count" -eq 2 ] || {
+  echo "expected cube-templatecenter-log volumeMount and volume with console mode disabled, got ${tc_logs_count}" >&2
+  exit 1
+}
 assert_checksum_differs 'checksum/runtime-config:' "$TMP_DIR/templatecenter-checksum-on.yaml" "$TMP_DIR/templatecenter-checksum-off.yaml"
 render observability.yaml --set observability.enabled=true --set observability.logs.enabled=true \
   --set observability.logs.components.enabled=true > "$TMP_DIR/obs-checksum-on.yaml"

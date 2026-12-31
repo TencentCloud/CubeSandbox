@@ -69,8 +69,13 @@ enabled, Cubestor (`127.0.0.1:19092`). Setting both `observability.logs.enabled=
 Cubelet container and node-side component log files (`cubelet`, `cube-egress`,
 `cubestord`, `CubeShim`, `CubeVmm`, `cubecow`, `rcow`, `template`), all mounted
 read-only. Control-plane components emit business logs to `stdout`/`stderr` by
-default (`controlPlane.logs.console.enabled=true`; set to `false` to restore
-local file logging). Collector
+default (`controlPlane.logs.console.enabled=true`), so both built-in and
+external collectors can tail `/var/log/pods/<namespace>_*_*/<container>/*.log`
+for control-plane logs while compute-node components write under
+`hostPaths.dataLog` (`/data/log`). Setting `controlPlane.logs.console.enabled=false`
+writes container-local files (`emptyDir` for Master/TemplateCenter, container
+filesystem for API/Ops — not host `/data/log`); only `cubeProxy.logs.hostPath`
+is retained for backward compatibility with legacy external log shippers. Collector
 and backend Pods carry readiness/liveness probes. The chart also generates a random Grafana admin password in a
 release-scoped Secret unless `observability.backend.grafana.existingSecret` is
 set. See `observability` in [values.yaml](values.yaml) for endpoints,

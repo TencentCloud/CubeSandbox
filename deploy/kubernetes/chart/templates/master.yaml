@@ -1,4 +1,5 @@
 {{- if and .Values.controlPlane.enabled .Values.controlPlane.master.enabled }}
+{{- $consoleLogsEnabled := eq (include "cube.consoleLogsEnabled" .) "true" -}}
 {{- $styleName := "CUBE_S3_ADDRESSING_STYLE" }}
 {{- $serviceEnv := .Values.controlPlane.master.env | default list }}
 {{- $globalEnv := .Values.global.env | default list }}
@@ -185,8 +186,10 @@ spec:
             - name: cube-egress-ca
               mountPath: /etc/cube/ca
               readOnly: true
+          {{- if not $consoleLogsEnabled }}
             - name: cube-master-log
               mountPath: /data/log/CubeMaster
+          {{- end }}
             - name: cube-master-storage
               mountPath: /data/CubeMaster/storage
           {{- with .Values.controlPlane.master.resources }}
@@ -218,8 +221,10 @@ spec:
         - name: cube-egress-ca
           secret:
             secretName: {{ include "cube.egressCASecretName" . }}
+        {{- if not $consoleLogsEnabled }}
         - name: cube-master-log
           emptyDir: {}
+        {{- end }}
         - name: cube-master-storage
           {{- if and .Values.controlPlane.master.persistence.enabled .Values.controlPlane.master.persistence.hostPath }}
           hostPath:
