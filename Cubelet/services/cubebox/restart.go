@@ -291,10 +291,6 @@ func markResumedAfterPause(box *cubeboxstore.CubeBox) {
 	}
 	box.DestroyFailCount = 0
 	box.RestartState = restartpolicy.StateRunning
-	// A resume starts a fresh run, so the stability window restarts with it.
-	// pause() is not a restart, but the time before the pause must not count:
-	// the guest was frozen, so it was not demonstrably stable.
-	box.StableSince = time.Now().UnixNano()
 	box.StatusSeq++
 }
 

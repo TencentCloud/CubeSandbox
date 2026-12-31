@@ -477,6 +477,7 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 		return rsp, nil
 	}
 	pauseEnvdHash := takePauseEnvdInitHash(req)
+	pauseRestartCount := takePauseRestartCount(req)
 	if err := checkParam(ctx, req); err != nil {
 		rerr, _ := ret.FromError(err)
 		rsp.Ret.RetMsg = rerr.Message()
@@ -504,6 +505,7 @@ func (s *service) Create(ctx context.Context, req *cubebox.RunCubeSandboxRequest
 		Failover:          true,
 		SnapshotMode:      mode,
 		PauseEnvdInitHash: pauseEnvdHash,
+		PauseRestartCount: pauseRestartCount,
 	}
 	ctx = setDefaultContext(ctx, req, createInfo)
 

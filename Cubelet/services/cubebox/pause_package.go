@@ -5,11 +5,13 @@
 package cubebox
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,6 +28,8 @@ import (
 // pauseSandboxSpecFileName is packed next to catalog / CoW snapshot files so
 // cross-node Resume can recreate without Master holding the full sandboxspec.
 const pauseSandboxSpecFileName = "sandbox_spec.json"
+
+const pauseRestartCountKey = "cubelet.internal.pause_restart_count"
 
 // buildPauseSandboxSpec captures Cubelet-level recreate payload from a live CubeBox.
 // Includes the same recreate-needed network fields Master keeps in sandboxspec
@@ -62,8 +66,12 @@ func buildPauseSandboxSpec(sb *cubeboxstore.CubeBox, requestID string) *cubebox.
 	// OriginalRequest, so copy both fields from there; without them Resume
 	// replaces the thin Create request with a policy-less spec and silently
 	// disarms the restart manager.
-	orig, _ := sb.CopyOriginalRequest()
-	if orig != nil {
+	sb.RLock()
+	count := sb.RestartCount
+	snapshot := cubeboxstore.Metadata{OriginalRequest: bytes.Clone(sb.OriginalRequest)}
+	sb.RUnlock()
+	runReq.Annotations[pauseRestartCountKey] = strconv.FormatInt(int64(count), 10)
+	if orig, _ := snapshot.ParseOriginalRequest(); orig != nil {
 		if policy := orig.GetRestartPolicy(); policy != "" {
 			runReq.RestartPolicy = policy
 			if backoff := orig.GetRestartBackoff(); backoff != nil {
@@ -78,6 +86,15 @@ func buildPauseSandboxSpec(sb *cubeboxstore.CubeBox, requestID string) *cubebox.
 		runReq.Containers = append(runReq.Containers, containerConfigForPause(c))
 	}
 	return runReq
+}
+
+func takePauseRestartCount(req *cubebox.RunCubeSandboxRequest) *string {
+	raw, ok := req.GetAnnotations()[pauseRestartCountKey]
+	if !ok {
+		return nil // Older pause packages have no count.
+	}
+	delete(req.Annotations, pauseRestartCountKey)
+	return &raw
 }
 
 func cloneCubeNetworkConfig(in *cubebox.CubeNetworkConfig) *cubebox.CubeNetworkConfig {
@@ -288,6 +305,7 @@ func expandPauseSnapshotPackage(req *cubebox.RunCubeSandboxRequest) error {
 	}
 	ann := req.GetAnnotations()
 	delete(ann, pauseEnvdInitHashKey)
+	delete(ann, pauseRestartCountKey)
 	if ann == nil {
 		return nil
 	}

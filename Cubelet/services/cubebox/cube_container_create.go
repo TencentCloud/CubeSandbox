@@ -295,12 +295,17 @@ func (l *local) createContainers(ctx context.Context, flowOpts *workflow.CreateC
 			markResumedAfterPause(sandBox)
 		}
 	} else if !flowOpts.IsCreateSnapshot() && restartpolicy.KeepsRequest(realReq.GetRestartPolicy()) {
+		if raw := flowOpts.PauseRestartCount; raw != nil {
+			count, err := strconv.ParseUint(*raw, 10, 31) // Non-negative int32.
+			if err != nil {
+				return ret.Err(errorcode.ErrorCode_InvalidParamFormat, "invalid pause restart count")
+			}
+			sandBox.RestartCount = int32(count)
+		}
 		if err := sandBox.SetOriginalRequest(realReq); err != nil {
 			return err
 		}
 		sandBox.RestartState = restartpolicy.StateRunning
-		// A brand-new sandbox is up from now: anchor its stability window.
-		sandBox.StableSince = time.Now().UnixNano()
 	}
 	if sandBox.Metadata.Labels == nil {
 		sandBox.Metadata.Labels = make(map[string]string)
@@ -560,7 +565,14 @@ func (l *local) finishStartedContainer(
 	if err := runTemplatePostStart(param.ctxTmp, flowOpts, param.ci, postStartBudget); err != nil {
 		return err
 	}
-	return l.doProbe(param.ctxTmp, param.cntrReq, param.ci)
+	if err := l.doProbe(param.ctxTmp, param.cntrReq, param.ci); err != nil {
+		return err
+	}
+	// The task can start a full stability window before its startup probe passes.
+	if param.ci.IsPod && sandBox.RestartState == restartpolicy.StateRunning {
+		sandBox.StableSince = time.Now().UnixNano()
+	}
+	return nil
 }
 
 func applyCgroupInfoToCubeBox(sandBox *cubeboxstore.CubeBox, info *cgroupp.Info) {
