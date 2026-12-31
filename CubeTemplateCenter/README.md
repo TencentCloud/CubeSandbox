@@ -26,6 +26,14 @@ export CUBE_MASTER_ADDR=http://127.0.0.1:8089
 
 Listens on `:8090` by default (CubeMaster uses `:8089`). Bind address and port come from `common.http_bind` and `common.http_port` in conf.yaml.
 
+## Image Registry Allowlist (Optional)
+
+Set `CUBEMASTER_ALLOWED_IMAGE_REGISTRIES` on `CubeMaster` to restrict which container registries `source_image_ref` may pull from (comma-separated `host[:port]` entries, for example `docker.io,ghcr.io,harbor.internal:5000,*.pkg.dev`):
+
+- **Default (unset or empty)**: unrestricted — behavior is unchanged for existing deployments. Non-empty values that contain no valid entries (for example `,` or `https://`) fail closed.
+- **Matching rules**: case-insensitive; optional `http://` / `https://` prefixes and trailing `/` or `.` are normalized; Docker Hub aliases (`docker.io`, `registry-1.docker.io`, `index.docker.io`) are treated as equivalent so bare refs like `nginx:latest` match `docker.io`; ports must match exactly; `*.example.com` matches subdomains on the same port only.
+- **Scope & deployment guidance**: enforced at `CubeMaster` admission before creating a build job, covering all `CubeTemplateCenter` pull backends (`native`, `skopeo`, `docker`) and proxy setups from a single configuration point. In multi-tenant or untrusted-tenant deployments, configure this allowlist with trusted registries only and pair it with network-layer egress controls (for example Kubernetes `NetworkPolicy`, host firewall, or IMDSv2) to block cloud metadata (`169.254.169.254/32`) and internal control-plane endpoints. When left unset, no application-layer IP denylist or pull-error body redaction is performed.
+
 ## Deploy
 
 **Kubernetes (recommended)**, plain Helm install (TC is a default control-plane component and deploys automatically with `controlPlane.enabled=true`; there is no separate switch):

@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -266,6 +267,12 @@ func stripImageTransport(imageRef string) (raw string, plainHTTP bool) {
 	}
 }
 
+// EnvAllowedImageRegistries optionally restricts template source_image_ref
+// registries to a comma-separated allowlist of host[:port] patterns (for
+// example "docker.io,ghcr.io,*.pkg.dev,harbor.internal:5000"). When unset or
+// empty, all syntactically valid registries remain allowed.
+const EnvAllowedImageRegistries = "CUBEMASTER_ALLOWED_IMAGE_REGISTRIES"
+
 // ValidateImageRef guards every external image consumer against argument
 // injection and rejects syntactically invalid Docker/OCI references.
 //
@@ -285,10 +292,79 @@ func ValidateImageRef(imageRef string) error {
 	if strings.HasPrefix(rawRef, "-") || !imageRefAllowedPattern.MatchString(rawRef) {
 		return fmt.Errorf("invalid image reference: %s", imageRef)
 	}
-	if _, err := name.ParseReference(rawRef); err != nil {
+	ref, err := name.ParseReference(rawRef)
+	if err != nil {
 		return fmt.Errorf("invalid image reference %q: %w", imageRef, err)
 	}
-	return nil
+	return checkAllowedImageRegistry(ref.Context().RegistryStr())
+}
+
+func checkAllowedImageRegistry(registry string) error {
+	raw := strings.TrimSpace(os.Getenv(EnvAllowedImageRegistries))
+	if raw == "" {
+		return nil
+	}
+	target := normalizeRegistryEndpoint(registry)
+	hasRule := false
+	for _, entry := range strings.Split(raw, ",") {
+		pattern := normalizeRegistryEndpoint(entry)
+		if pattern == "" {
+			continue
+		}
+		hasRule = true
+		if matchAllowedRegistry(target, pattern) {
+			return nil
+		}
+	}
+	if !hasRule {
+		return fmt.Errorf("no valid entries in %s", EnvAllowedImageRegistries)
+	}
+	return fmt.Errorf("image registry %q is not allowed by %s", registry, EnvAllowedImageRegistries)
+}
+
+func normalizeRegistryEndpoint(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.TrimPrefix(s, "http://")
+	s = strings.TrimPrefix(s, "https://")
+	s = strings.TrimSuffix(s, "/")
+	if host, port, err := net.SplitHostPort(s); err == nil {
+		host = strings.TrimRight(host, ".")
+		s = net.JoinHostPort(host, port)
+	} else {
+		s = strings.TrimRight(s, ".")
+	}
+	switch s {
+	case "docker.io", "registry-1.docker.io":
+		return "index.docker.io"
+	default:
+		return s
+	}
+}
+
+func matchAllowedRegistry(registry, pattern string) bool {
+	if pattern == "" {
+		return false
+	}
+	if registry == pattern {
+		return true
+	}
+	if !strings.HasPrefix(pattern, "*.") {
+		return false
+	}
+	patHost, patPort := splitOptionalHostPort(pattern)
+	regHost, regPort := splitOptionalHostPort(registry)
+	if regPort != patPort {
+		return false
+	}
+	suffix := patHost[1:] // ".example.com"
+	return len(suffix) > 1 && len(regHost) > len(suffix) && strings.HasSuffix(regHost, suffix)
+}
+
+func splitOptionalHostPort(endpoint string) (host, port string) {
+	if h, p, err := net.SplitHostPort(endpoint); err == nil {
+		return h, p
+	}
+	return endpoint, ""
 }
 
 // ---------------------------------------------------------------------------

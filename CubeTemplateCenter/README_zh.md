@@ -108,6 +108,14 @@ export CUBE_MASTER_ADDR=http://127.0.0.1:8089
 
 默认监听 `:8090`（CubeMaster 默认是 `:8089`）。监听地址和端口来自 `conf.yaml` 的 `common.http_bind`、`common.http_port`。
 
+## 镜像仓库白名单（可选）
+
+在 `CubeMaster` 上通过环境变量 `CUBEMASTER_ALLOWED_IMAGE_REGISTRIES` 可限制 `source_image_ref` 允许拉取的镜像仓库（逗号分隔的 `host[:port]` 列表，例如 `docker.io,ghcr.io,harbor.internal:5000,*.pkg.dev`）：
+
+- **默认行为（未设置或为空）**：不限制，与现有行为完全一致；若设置了非空值但不包含任何有效条目（如 `,`、`https://`），将按 fail-closed 拒绝请求。
+- **匹配规则**：不区分大小写，自动去除可选的 `http://` / `https://` 前缀及末尾 `/`、`.`；Docker Hub 别名（`docker.io`、`registry-1.docker.io`、`index.docker.io`）统一归一化，裸镜像名（如 `nginx:latest`）可命中 `docker.io`；端口精确匹配；`*.example.com` 仅匹配同端口子域名。
+- **适用范围与安全边界**：在 `CubeMaster` 准入阶段统一校验（单点配置，无需在 `CubeTemplateCenter` 重复配置），覆盖 `native` / `skopeo` / `docker` 全部拉取路径及代理环境。在多租户或不可信租户场景下，请将该白名单限制为可信仓库，并结合网络层出网隔离（如 Kubernetes `NetworkPolicy`、宿主机防火墙、IMDSv2）封禁云元数据地址（`169.254.169.254/32`）及控制面内网接口。未配置该白名单时，应用层不做 IP 黑名单拦截，也不对拉取错误信息做响应体擦除。
+
 ## 部署
 
 ### Kubernetes（推荐）
