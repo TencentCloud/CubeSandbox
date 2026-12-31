@@ -16,11 +16,12 @@ The daemon and `cubestorcli reclaim` share the same file checks. Before deleting
 | 1 | Delete local layers whose matching shared baseline no longer exists (orphans) |
 | 2 | Run level 1 first, then delete local layers marked `SYNCED` or `RECLAIMABLE` (with a matching `FULL` shared baseline) from lowest `priority` to highest until free space reaches `reclaim-high` (default) |
 
-Never deleted at level 2:
+`WRITE_ERROR_SEEN` does not change reclaim eligibility. If the shared baseline is gone, level 1 still applies. If the baseline exists, a write failure alone never makes unpublished data eligible for level 2.
+
+With the shared baseline present, level 2 skips:
 
 - Unsynced local layers without the `RECLAIMABLE` local flag (writes not yet published to the shared baseline)
 - Volumes carrying the legacy `FALLBACK` flag (also skipped at level 1)
-- Volumes marked `WRITE_ERROR`, even if the shared baseline is gone
 - Volumes currently open by a daemon / device
 
 The daemon schedules a pass every `reclaim-interval` seconds (default 60, must be > 0). Level 0 does not start a reclaim thread.
@@ -82,7 +83,7 @@ Manual `cubestorcli reclaim` still requires `0 < low < high`, but allows explici
 
 Reclaim can only remove eligible local copies. It may free nothing if all volumes are open or contain unpublished data. Emergency runs independently to reduce optional allocations and surface local durability errors before acknowledging a snapshot. It neither deletes volumes nor evicts existing read cache blocks.
 
-Monitoring is enabled by default for `local` and `overlay`, including reclaim levels 0 and 1. Set `local-space-emergency-threshold` in integer MiB. The default is 5% of capacity, capped at one quarter of the effective `reclaim-low` at level 2. Positive values must be strictly below capacity and, at level 2, below `reclaim-low`. Setting `0` disables Emergency only, not reclaim or `WRITE_ERROR` checks.
+Monitoring is enabled by default for `local` and `overlay`, including reclaim levels 0 and 1. Set `local-space-emergency-threshold` in integer MiB. The default is 5% of capacity, capped at one quarter of the effective `reclaim-low` at level 2. Positive values must be strictly below capacity and, at level 2, below `reclaim-low`. Setting `0` disables Emergency only, not reclaim or `WRITE_ERROR_SEEN` checks.
 
 The daemon calls `fstatvfs` on the local directory at startup and roughly once a second, not on each write. Available bytes are `f_bavail * f_frsize`. An initial probe failure prevents startup. During operation, a failed probe or a reading below the threshold activates Emergency. A successful reading at or above the same threshold ends it. There is no separate recovery watermark, so the state can change repeatedly near the threshold.
 

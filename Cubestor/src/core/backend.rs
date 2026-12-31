@@ -116,6 +116,13 @@ pub trait Session: Send + Sync + 'static {
     fn extents(&self, offset: u64, len: u32, flags: IoFlags, out: &mut Vec<Extent>) -> Result<()>;
 }
 
+/// Result of checking a quiesced device after kernel writeback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteCheck {
+    Ready,
+    NeedFlush,
+}
+
 /// A storage plugin. Frontends only see this trait.
 pub trait Backend: Send + Sync + 'static {
     fn name(&self) -> &'static str;
@@ -127,8 +134,9 @@ pub trait Backend: Send + Sync + 'static {
     fn set_local_flags(&self, _export_name: &str, _flags: u64) -> Result<()> {
         Err(unsupported("set-local-flags"))
     }
-    /// Verify an attached export after its kernel device pages were drained.
-    fn check_write(&self, _export_name: &str) -> Result<()> {
+    /// Report write errors and whether the caller needs a device flush.
+    /// Never perform the flush on a control worker.
+    fn check_write(&self, _export_name: &str) -> Result<WriteCheck> {
         Err(unsupported("check-write"))
     }
     fn append_space_stats(&self, _out: &mut String) {}

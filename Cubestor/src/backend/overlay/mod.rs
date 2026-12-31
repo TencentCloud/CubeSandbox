@@ -40,7 +40,7 @@ pub use writebehind::WriteBehindConfig;
 /// Zero (the default) disables the size limit so reads of any size are eligible.
 pub const DEFAULT_SHARED_CACHE_MAX_IO_BYTES: u64 = 0;
 
-use crate::core::{Backend, Error, Result};
+use crate::core::{Backend, Error, Result, WriteCheck};
 use crate::io_util::open_path;
 use crate::observe;
 use crate::plugins::shared_grpc::connect_shared_grpc_with_options;
@@ -344,7 +344,7 @@ impl Backend for OverlayBackend {
         self.state.set_local_flags(export_name, flags)
     }
 
-    fn check_write(&self, name: &str) -> Result<()> {
+    fn check_write(&self, name: &str) -> Result<WriteCheck> {
         self.state.check_write(name)
     }
 

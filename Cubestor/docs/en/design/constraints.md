@@ -18,13 +18,13 @@ This document collects the operating assumptions, boundaries, and explicitly uns
 
 ## Emergency
 
-**Emergency describes low space across a backend. `WRITE_ERROR` records a write failure on one local volume.** Entering Emergency does not mean a volume is damaged, and leaving it does not restore missing writes. Both `local` and `overlay` are affected. See [entry and recovery thresholds](reclaim.md#emergency).
+**Emergency describes low space across a backend. `WRITE_ERROR_SEEN` records a previous write failure on one local volume.** Entering Emergency does not mean a volume is damaged, and leaving it does not restore missing writes. Both `local` and `overlay` are affected. See [entry and recovery thresholds](reclaim.md#emergency).
 
 ### Performance impact
 
 - **Shared reads (overlay only)**: new `shared-cache` fills pause. Emergency does not evict existing cached blocks. Repeated misses on the same block may keep going to shared storage, increasing bandwidth consumption and read tail latency. Cold starts and cross-node restores may slow down. At level 2, raising the usual defaults from 10% / 20% to 20% / 40% can start eviction and pause fills earlier. Fills may remain paused until `reclaim-high` even after Emergency ends.
 - **Local writes**: sequential preallocation pauses. Allocating new blocks on demand can increase filesystem metadata work and fragmentation, reducing sustained write throughput. On entry the daemon tries to release unused preallocation on open volumes, revisiting busy volumes later. Scanning allocation bitmaps and punching holes under the volume write lock may briefly delay reads and writes on that volume. Ordinary writes do not switch to synchronous I/O or `O_DIRECT`.
-- **Snapshots, Pause and control requests**: even in normal operation, managed [device light flush](../operations/cubestorcli.md#flush) verifies the binding and adds a Unix control request. Only if Emergency is active when the daemon checks does it also wait for `fdatasync` on that local image. Large dirty volumes, slow disks or concurrent snapshots can occupy control workers long enough for other requests to queue or time out. Flushing while the VM is frozen can extend the freeze.
+- **Snapshots, Pause and control requests**: normally a managed [device light flush](../operations/cubestorcli.md#flush) verifies the binding and sends one Unix control request. In Emergency the CLI also waits for a device `fsync` and checks again. Control workers check in-memory state and the local header without performing the flush. Large dirty volumes, slow disks or concurrent snapshots can still increase device latency and prolong a VM freeze. The 2-second socket timeouts on `CHECK_WRITE` apply to connect, read and write operations, not kernel device writeback or `fsync`.
 
 ### Protection limits and recovery
 
@@ -32,7 +32,9 @@ A successful buffered device write may mean only that the kernel accepted the da
 
 The threshold reserves no space and may not trigger before the disk fills. Bursts can outpace sampling and a directory quota can run out first. The backend neither rejects writes nor waits for space solely because of the threshold. New writes and overwrites requiring copy-on-write or metadata updates can still fail with `ENOSPC` or `EDQUOT`. Monitor both free space and quotas, and free space or add capacity promptly.
 
-When a device write or writeback failure may leave data incomplete, the daemon tries to persist `WRITE_ERROR` in the local header. Managed device light flush, cloning from that volume and `sync` fail, and reclaim skips the volume. Check [`info` and daemon logs](../operations/cubestorcli.md#info), stop using suspect snapshots and recreate them from trusted data. Successful later writes, reattachment and `check --fix` cannot restore lost data or clear a persisted marker. Explicitly delete the volume only when it is no longer needed.
+When a device write or writeback failure may leave data incomplete, the daemon tries to persist `WRITE_ERROR_SEEN` in the local header. Managed device light flush, cloning from that volume, `sync` and `export --format cubestor` fail. The marker does not change [reclaim eligibility](reclaim.md#levels). Do not rely on it to retain the local copy.
+
+Check [`info` and daemon logs](../operations/cubestorcli.md#info), stop using suspect snapshots and recreate them from trusted data. Successful later writes, reattachment and `check --fix` cannot restore lost data or clear a persisted marker. To recover data, [export a raw file](../operations/cubestorcli.md#export) before reclaim removes the local layer and verify the contents independently.
 
 ## Clones and parent follow (`FOLLOW`)
 

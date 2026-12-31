@@ -24,7 +24,7 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use crate::core::{Error, Extent, IoFlags, ReadCache, Result, Session, SessionInfo};
+use crate::core::{Error, Extent, IoFlags, ReadCache, Result, Session, SessionInfo, WriteCheck};
 use crate::ratelimit::{NoDeferGuard, RequestBudget, RwLimit, StorageRateLimit};
 
 use super::emergency::Emergency;
@@ -40,8 +40,8 @@ use super::format::{
     CUBESTOR_LOCAL_OFF_DEV_WRITE_TIME, CUBESTOR_LOCAL_OFF_FLAGS,
     CUBESTOR_LOCAL_OFF_META_WRITE_TIME, CUBESTOR_LOCAL_OFF_SYNC_STATE, CUBESTOR_L_F_DELTA,
     CUBESTOR_L_F_FALLBACK, CUBESTOR_L_F_FOLLOW, CUBESTOR_L_F_READONLY, CUBESTOR_L_F_RECLAIMABLE,
-    CUBESTOR_L_F_WRITE_ERROR, CUBESTOR_OFF_FLAGS, CUBESTOR_SYNC_SYNCED, CUBESTOR_SYNC_UNSYNCED,
-    CUBESTOR_UUID_SIZE, CUBESTOR_ZERO, EXTENT_HOLE, EXTENT_ZERO,
+    CUBESTOR_L_F_WRITE_ERROR_SEEN, CUBESTOR_OFF_FLAGS, CUBESTOR_SYNC_SYNCED,
+    CUBESTOR_SYNC_UNSYNCED, CUBESTOR_UUID_SIZE, CUBESTOR_ZERO, EXTENT_HOLE, EXTENT_ZERO,
 };
 use super::shared::{volume_read, SharedStore, SharedVolume};
 use super::write_error::WriteError;
@@ -668,6 +668,8 @@ struct LocalDataIo {
     block_size: u32,
     policy: LocalCachePolicy,
     writebehind: writebehind::Tracker,
+    // Check the pinned inode without waiting for the image lock during I/O.
+    local_fd: Arc<OwnedFd>,
     write_error: Arc<WriteError>,
 }
 
@@ -2767,7 +2769,7 @@ impl Image {
         let prev_flags = u64::from_ne_bytes(raw);
         let mut flags = prev_flags & !CUBESTOR_LOCAL_FLAG_MASK;
         if self.data_io.write_error.active() {
-            flags |= CUBESTOR_L_F_WRITE_ERROR;
+            flags |= CUBESTOR_L_F_WRITE_ERROR_SEEN;
         }
         if self.follow {
             flags |= CUBESTOR_L_F_FOLLOW;
@@ -4039,6 +4041,7 @@ impl CubestorState {
             block_size: info.block_size,
             policy,
             writebehind,
+            local_fd: Arc::clone(fd),
             write_error,
         }))
     }
@@ -4658,32 +4661,15 @@ impl CubestorState {
             .ok_or_else(|| Error::new(libc::ENOENT, format!("{name}: export is not attached")))
     }
 
-    pub(crate) fn check_write(&self, name: &str) -> Result<()> {
+    pub(crate) fn check_write(&self, name: &str) -> Result<WriteCheck> {
         let entry = self.attached_image(name)?;
-        let failed = || Error::eio(format!("{name}: WRITE_ERROR"));
-        if entry.data_io.write_error.active() {
-            return Err(failed());
-        }
-        if self.emergency.active.load(Ordering::Relaxed) {
-            // The caller has quiesced the writer and drained device pages. Use
-            // the original open file description to observe delayed errors.
-            entry.flush_inner()?;
-        }
-        // Live CLI sync can also observe a delayed failure on its own fd.
-        let img = read_unpoison(&entry.inner);
-        let off = img.local_header_begin as usize + CUBESTOR_LOCAL_OFF_FLAGS;
-        let flags = match img.meta.as_ref().and_then(|meta| meta.load_u64(off)) {
-            Some(flags) => flags,
-            None => {
-                let mut raw = [0; 8];
-                pread_full(img.local_fd.as_raw_fd(), &mut raw, off as u64)?;
-                u64::from_ne_bytes(raw)
-            }
-        };
-        if entry.data_io.write_error.active() || flags & CUBESTOR_L_F_WRITE_ERROR != 0 {
-            return Err(failed());
-        }
-        Ok(())
+        let io = &entry.data_io;
+        io.write_error.check(&io.local_fd, name)?;
+        Ok(if self.emergency.active.load(Ordering::Relaxed) {
+            WriteCheck::NeedFlush
+        } else {
+            WriteCheck::Ready
+        })
     }
 
     pub fn set_local_flags(&self, name: &str, mask: u64) -> Result<()> {
@@ -8392,7 +8378,10 @@ mod tests {
             .unwrap();
         assert!(paused.load(Ordering::Relaxed));
         state.check_write("vol").unwrap();
-        assert_eq!(file_header(&path).local_flags & CUBESTOR_L_F_WRITE_ERROR, 0);
+        assert_eq!(
+            file_header(&path).local_flags & CUBESTOR_L_F_WRITE_ERROR_SEEN,
+            0
+        );
     }
 
     #[test]
@@ -9443,7 +9432,7 @@ mod tests {
             .check_write("vol")
             .unwrap_err()
             .message
-            .contains("WRITE_ERROR"));
+            .contains("WRITE_ERROR_SEEN"));
         assert!(crate::backend::local::clone_with_cache(
             dir.path(),
             "vol",
@@ -9478,10 +9467,10 @@ mod tests {
             );
         })));
         let err = local::clone(dir.path(), "vol", "child", 0, false).unwrap_err();
-        assert!(err.message.contains("WRITE_ERROR"));
+        assert_eq!(err.code, Some(crate::ErrorCode::VolumeWriteErrorSeen));
         assert!(!dir.path().join("child").exists());
         assert_ne!(
-            file_header(&dir.path().join("vol")).local_flags & CUBESTOR_L_F_WRITE_ERROR,
+            file_header(&dir.path().join("vol")).local_flags & CUBESTOR_L_F_WRITE_ERROR_SEEN,
             0
         );
         assert!(local::clone(dir.path(), "vol", "child", 0, false).is_err());
@@ -9529,19 +9518,18 @@ mod tests {
             &mut write_unpoison(&s.img.inner).local_fd,
             Arc::new(full.into()),
         );
-        assert!(s.state.check_write("vol").is_err());
+        assert_eq!(s.state.check_write("vol").unwrap(), WriteCheck::NeedFlush);
+        let failure = s.flush().unwrap_err();
+        assert_ne!(failure.code, Some(crate::ErrorCode::VolumeWriteErrorSeen));
         write_unpoison(&s.img.inner).local_fd = original;
         assert!(read_unpoison(&s.img.inner).dirty());
         s.state.emergency.active.store(false, Ordering::Relaxed);
-        assert!(s
-            .state
-            .check_write("vol")
-            .unwrap_err()
-            .message
-            .contains("WRITE_ERROR"));
+        let marked = s.state.check_write("vol").unwrap_err();
+        assert_eq!(marked.code, Some(crate::ErrorCode::VolumeWriteErrorSeen));
+        assert_eq!(marked.errno, libc::EIO);
         s.flush().unwrap();
         assert_ne!(
-            file_header(&dir.path().join("vol")).local_flags & CUBESTOR_L_F_WRITE_ERROR,
+            file_header(&dir.path().join("vol")).local_flags & CUBESTOR_L_F_WRITE_ERROR_SEEN,
             0
         );
     }
@@ -9565,12 +9553,12 @@ mod tests {
         s.state
             .set_local_flags("vol", CUBESTOR_L_F_READONLY)
             .unwrap();
-        let expected = CUBESTOR_L_F_WRITE_ERROR | CUBESTOR_L_F_READONLY;
+        let expected = CUBESTOR_L_F_WRITE_ERROR_SEEN | CUBESTOR_L_F_READONLY;
         assert_eq!(file_header(&path).local_flags & expected, expected);
     }
 
     #[test]
-    fn check_write_flushes_only_while_in_emergency() {
+    fn check_write_reports_emergency_without_flushing_or_waiting_for_image_lock() {
         let dir = TempDir::new("check-write");
         let s = flush_test_session(&dir);
         assert_eq!(
@@ -9580,16 +9568,26 @@ mod tests {
         assert!(s.pwrite(&[1], s.virtual_size).is_err());
         assert!(s.write_zeroes(512, 1, true, false).is_err());
         s.pwrite(&[1; 4096], 0).unwrap();
-        s.state.check_write("vol").unwrap();
+        assert_eq!(s.state.check_write("vol").unwrap(), WriteCheck::Ready);
         assert!(read_unpoison(&s.img.inner).dirty());
         s.state.emergency.active.store(true, Ordering::Relaxed);
         assert_eq!(s.prealloc_window_bytes(), 0);
-        s.state.check_write("vol").unwrap();
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let img = write_unpoison(&s.img.inner);
+            let state = &s.state;
+            scope.spawn(move || tx.send(state.check_write("vol")).unwrap());
+            let status = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            assert_eq!(status.unwrap(), WriteCheck::NeedFlush);
+            assert!(img.dirty());
+        });
+        s.flush().unwrap();
+        assert_eq!(s.state.check_write("vol").unwrap(), WriteCheck::NeedFlush);
         assert!(!read_unpoison(&s.img.inner).dirty());
         s.pwrite(&[2; 4096], 0).unwrap();
         s.state.emergency.active.store(false, Ordering::Relaxed);
         assert_ne!(s.prealloc_window_bytes(), 0);
-        s.state.check_write("vol").unwrap();
+        assert_eq!(s.state.check_write("vol").unwrap(), WriteCheck::Ready);
         assert!(read_unpoison(&s.img.inner).dirty());
         s.flush().unwrap();
         assert!(!read_unpoison(&s.img.inner).dirty());

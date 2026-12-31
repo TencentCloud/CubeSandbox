@@ -63,6 +63,7 @@ cubestorcli --config cubestord.conf local list volume
 | `VOLUME_MAPPED` | `EBUSY` | 目标卷仍映射到块设备，需先执行 `detach`。 |
 | `VOLUME_ALREADY_SYNCED` | `EALREADY` | 本地 overlay 卷已完成同步发布且 shared 层已标记为 `FULL`。 |
 | `VOLUME_CORRUPT` | `EIO` | 磁盘上的镜像头或块映射损坏，或不是有效的 Cubestor 镜像。 |
+| `VOLUME_WRITE_ERROR_SEEN` | `EIO` | 检查发现卷已记录写入或回写失败，因而拒绝操作。本次 I/O 直接失败时仍按实际错误返回，例如 `NO_SPACE` 或 `IO_ERROR`。 |
 | `METADATA_MISMATCH` | `EIO` | overlay 的 local 与 shared 元数据、布局或同步状态不一致（例如 local 标记为已同步而 shared 未标记 `FULL`）。 |
 | `DEVICE_NOT_ATTACHED` | `ENOENT` | `detach` 未找到指定 export 对应的已挂载设备。 |
 | `DAEMON_UNAVAILABLE` | `ENOENT` / `ECONNREFUSED` / `ETIMEDOUT` | 连接 `cubestord` 控制面或前端端点失败。 |
@@ -217,7 +218,7 @@ overlay 采用两阶段 prepare-then-commit 同时扩大 local 和 shared，正�
 
 `cubestorcli sync --name NAME [--iops N] [--bandwidth RATE]`
 
-overlay 把 local 的改动发布到 shared。`sync` 不会把本地缓存覆盖值写入模板。`--name` 可以重复。local 后端接受限速参数但不复制。两个后端都拒绝 `sync` 或克隆带有 [`write_error`](#info) 的本地卷；释放磁盘空间后重试也不会自动清除标记。
+overlay 把 local 的改动发布到 shared。`sync` 不会把本地缓存覆盖值写入模板。`--name` 可以重复。local 后端接受限速参数但不复制。两个后端都拒绝 `sync` 或克隆带有 [`write_error_seen`](#info) 的本地卷；释放磁盘空间后重试也不会自动清除标记。
 
 `--iops` 和 `--bandwidth` 覆盖 `[cli] sync-iops` 和 `sync-bandwidth`。0 不限制。一次合并后的范围算 1 个 I/O。
 
@@ -280,9 +281,9 @@ overlay 按共享基线的头部生成本地层，不复制数据块。`--name` 
 
 `cubestorcli info --name NAME [--dir DIR] [--size]`
 
-**检查单卷写入错误**：运行 `cubestorcli info --name NAME`，查看 `local_flags` 中是否有 `write_error`，例如 `local_flags delta write_error`。overlay 看 `layer local`，不要看 `layer shared`；纯 local 直接看该卷。也可以用 `cubestorcli info --dir /path/to/local --name NAME` 只检查本地副本。`--size` 不输出标记。
+**检查单卷写入错误**：运行 `cubestorcli info --name NAME`，查看 `local_flags` 中是否有 `write_error_seen`，例如 `local_flags delta write_error_seen`。旧版 CLI 将同一位显示为 `write_error`。overlay 看 `layer local`，不要看 `layer shared`；纯 local 直接看该卷。也可以用 `cubestorcli info --dir /path/to/local --name NAME` 只检查本地副本。`--size` 不输出标记。
 
-`info` 读取文件中的标记，不查询守护进程的内存状态。若日志出现 `NAME: WRITE_ERROR`，请同时检查是否有 `cannot persist WRITE_ERROR`。标记写入失败时，守护进程仍会拒绝该卷的受管设备轻量刷新，但 `info` 可能看不到标记。不能仅凭标记缺失判断快照有效。参见[保护范围与故障处置](../design/constraints.md#emergency)。
+`info` 读取文件中的标记，不查询守护进程的内存状态。若日志出现 `setting WRITE_ERROR_SEEN`，请同时检查是否有 `cannot persist WRITE_ERROR_SEEN`。标记写入失败时，守护进程仍会拒绝该卷的受管设备轻量刷新，但 `info` 可能看不到标记。不能仅凭标记缺失判断快照有效。参见[保护范围与故障处置](../design/constraints.md#emergency)。
 
 完整 `info` 显示全局头模板（`global_cache_policy`、`global_cache_writebehind_threshold`）和本地头原值（`local_cache_policy`、`local_cache_writebehind_threshold`）。策略按名称显示，阈值按十进制字节数显示（如 `1M` 显示为 `1048576`）。`info` 不会将 `inherit` 或 `0` 换算为守护进程默认值。
 
@@ -395,9 +396,11 @@ NBD 和 ublk 在断开前对设备 `fsync`。`--light` 只用 `sync_file_range` 
 
 `cubestorcli flush --device PATH [--light]`
 
-对 `/dev` 下的 NBD、ublk 或 NVMe 块设备做 flush。快照前应先停止写入。`--light` 使用 `sync_file_range` 等待设备脏页写回；对识别出的 Cubestor 受管设备，再通过所属守护进程的 Unix 控制套接字发送 `CHECK_WRITE` 检查 `WRITE_ERROR`。绑定变化、检查失败或写入出错时命令返回失败。升级时先更新守护进程，再更新 CLI：旧守护进程不支持这项检查，旧 CLI 不会发起检查。
+对 `/dev` 下的 NBD、ublk 或 NVMe 块设备做 flush。快照前应先停止写入。`--light` 使用 `sync_file_range` 等待设备脏页写回；对识别出的 Cubestor 受管设备，再通过所属守护进程的 Unix 控制套接字发送 `CHECK_WRITE` 检查 `WRITE_ERROR_SEEN`。绑定变化、检查失败或写入出错时命令返回失败。
 
-仅在检查当时处于 Emergency 时，守护进程才额外对本地镜像执行 `fdatasync`。其他时候成功不代表数据已落盘，后端错误仍可能在返回后才暴露。非受管设备只执行设备脏页写回。`detach --light` 行为不变。
+升级时先更新守护进程，再更新 CLI。两者都支持新业务码时，才能通过 `VOLUME_WRITE_ERROR_SEEN` 区分卷标记和本次 I/O 失败。混用版本时，卷标记可能只返回 `IO_ERROR`；只识别旧成功回复的 CLI 在 Emergency 下还可能返回 `EPROTO`。
+
+正常状态下只检查一次，成功不代表数据已落盘，后端错误仍可能在返回后才暴露。如果首次检查时处于 Emergency，CLI 在原块设备文件描述符上执行一次 `fsync`，由数据面完成落盘。成功后，CLI 再次校验设备绑定，并向同一守护进程复查 `WRITE_ERROR_SEEN`。复查时仍处于 Emergency 不会重复落盘。非受管设备只执行设备脏页写回。`detach --light` 行为不变。
 
 不带 `--device` 时，只能对 NBD 用 `--listen` 加 `--name`，直接发 `NBD_CMD_FLUSH`。
 
@@ -407,7 +410,13 @@ NBD 和 ublk 在断开前对设备 `fsync`。`--light` 只用 `sync_file_range` 
 
 直接读镜像文件写出。不连接 NBD、NVMe 或 ublk，也不读 `/dev` 设备。
 
-overlay 先读本地层的映射。没有映射时读共享基线。卷打开了跟随，并且这一块还没在本地改过时，读父卷对应的数据块。
+overlay 先读本地层的映射。没有映射时读共享基线。卷打开了跟随，并且这一块还没在本地改过时，读父卷对应的数据块。若打开父卷时已有 `WRITE_ERROR_SEEN` 标记，两种导出格式都会改读子卷自己的副本。
+
+`--format cubestor` 在导出前检查本机设备映射。只要发现该卷有可写的 NBD、NVMe/TCP 或 ublk 设备，就返回 `EBUSY`（`VOLUME_MAPPED`）。请先解除所有可写映射；只读映射可以保留。此检查不会阻止新的挂载，请在整个导出期间保持停写。
+
+`--format cubestor` 在加载各层映射表前和写入目标卷头前检查源文件的 `local_flags`。本地层或共享层带有已持久化的 [`WRITE_ERROR_SEEN`](#info) 时，返回 `EIO`（`VOLUME_WRITE_ERROR_SEEN`）。若选中的父卷在导出期间新增该标记，复查时也会报错，因为已导出的数据可能来自该父卷。文件检查无法发现仅存在于守护进程内存中的错误。
+
+默认的 `raw` 格式仍可用于抢救数据。裸文件不保留卷标记，导出成功不代表数据完整。
 
 | 参数 | 默认 | 作用 |
 | --- | --- | --- |

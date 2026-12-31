@@ -16,63 +16,59 @@
 use std::fmt;
 use std::io;
 
-/// Stable wire-level semantic error codes emitted by `cubestorcli --error-format=json`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ErrorCode {
-    ConfigNotFound,
-    ConfigInvalid,
-    InvalidArgument,
-    VolumeNotFound,
-    SourceNotFound,
-    VolumeAlreadyExists,
-    VolumeBusy,
-    VolumeMapped,
-    VolumeAlreadySynced,
-    VolumeCorrupt,
-    MetadataMismatch,
-    DeviceNotAttached,
-    DaemonUnavailable,
-    ReclaimBusy,
-    NotFound,
-    AlreadyExists,
-    Busy,
-    PermissionDenied,
-    ReadOnly,
-    NoSpace,
-    Unsupported,
-    Timeout,
-    IoError,
+// Keep control replies and CLI JSON on the same set of stable wire names.
+macro_rules! error_codes {
+    ($($variant:ident => $name:literal),+ $(,)?) => {
+        /// Stable semantic error codes for control replies and `cubestorcli --error-format=json`.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum ErrorCode {
+            $($variant),+
+        }
+
+        impl ErrorCode {
+            #[inline]
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)+
+                }
+            }
+
+            /// A newer daemon may return a code this client does not know yet.
+            pub fn from_wire_name(name: &str) -> Option<Self> {
+                match name {
+                    $($name => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+    };
 }
 
-impl ErrorCode {
-    #[inline]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::ConfigNotFound => "CONFIG_NOT_FOUND",
-            Self::ConfigInvalid => "CONFIG_INVALID",
-            Self::InvalidArgument => "INVALID_ARGUMENT",
-            Self::VolumeNotFound => "VOLUME_NOT_FOUND",
-            Self::SourceNotFound => "SOURCE_NOT_FOUND",
-            Self::VolumeAlreadyExists => "VOLUME_ALREADY_EXISTS",
-            Self::VolumeBusy => "VOLUME_BUSY",
-            Self::VolumeMapped => "VOLUME_MAPPED",
-            Self::VolumeAlreadySynced => "VOLUME_ALREADY_SYNCED",
-            Self::VolumeCorrupt => "VOLUME_CORRUPT",
-            Self::MetadataMismatch => "METADATA_MISMATCH",
-            Self::DeviceNotAttached => "DEVICE_NOT_ATTACHED",
-            Self::DaemonUnavailable => "DAEMON_UNAVAILABLE",
-            Self::ReclaimBusy => "RECLAIM_BUSY",
-            Self::NotFound => "NOT_FOUND",
-            Self::AlreadyExists => "ALREADY_EXISTS",
-            Self::Busy => "BUSY",
-            Self::PermissionDenied => "PERMISSION_DENIED",
-            Self::ReadOnly => "READ_ONLY",
-            Self::NoSpace => "NO_SPACE",
-            Self::Unsupported => "UNSUPPORTED",
-            Self::Timeout => "TIMEOUT",
-            Self::IoError => "IO_ERROR",
-        }
-    }
+error_codes! {
+    ConfigNotFound => "CONFIG_NOT_FOUND",
+    ConfigInvalid => "CONFIG_INVALID",
+    InvalidArgument => "INVALID_ARGUMENT",
+    VolumeNotFound => "VOLUME_NOT_FOUND",
+    SourceNotFound => "SOURCE_NOT_FOUND",
+    VolumeAlreadyExists => "VOLUME_ALREADY_EXISTS",
+    VolumeBusy => "VOLUME_BUSY",
+    VolumeMapped => "VOLUME_MAPPED",
+    VolumeAlreadySynced => "VOLUME_ALREADY_SYNCED",
+    VolumeCorrupt => "VOLUME_CORRUPT",
+    VolumeWriteErrorSeen => "VOLUME_WRITE_ERROR_SEEN",
+    MetadataMismatch => "METADATA_MISMATCH",
+    DeviceNotAttached => "DEVICE_NOT_ATTACHED",
+    DaemonUnavailable => "DAEMON_UNAVAILABLE",
+    ReclaimBusy => "RECLAIM_BUSY",
+    NotFound => "NOT_FOUND",
+    AlreadyExists => "ALREADY_EXISTS",
+    Busy => "BUSY",
+    PermissionDenied => "PERMISSION_DENIED",
+    ReadOnly => "READ_ONLY",
+    NoSpace => "NO_SPACE",
+    Unsupported => "UNSUPPORTED",
+    Timeout => "TIMEOUT",
+    IoError => "IO_ERROR",
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -162,6 +158,14 @@ impl Error {
     #[inline]
     pub fn eio(msg: impl Into<String>) -> Self {
         Self::new(libc::EIO, msg)
+    }
+
+    /// A marker check rejected the volume, not an I/O failure of this operation.
+    pub fn volume_write_error_seen(volume: &str) -> Self {
+        Self::eio(format!(
+            "{volume}: previous write failure recorded (WRITE_ERROR_SEEN)"
+        ))
+        .with_code(ErrorCode::VolumeWriteErrorSeen)
     }
 
     #[inline]

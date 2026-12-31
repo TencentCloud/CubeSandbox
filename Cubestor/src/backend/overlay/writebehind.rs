@@ -990,7 +990,7 @@ mod tests {
     #[test]
     fn delayed_error_is_persisted_without_waiting_for_the_next_deadline() {
         use crate::backend::local;
-        use crate::backend::overlay::CUBESTOR_L_F_WRITE_ERROR;
+        use crate::backend::overlay::CUBESTOR_L_F_WRITE_ERROR_SEEN;
         use crate::io_util::read_header;
         use std::fs;
 
@@ -1030,7 +1030,7 @@ mod tests {
         drop(worker);
         drop((tracker, fd));
         let info = read_header(fs::File::open(&path).unwrap().as_raw_fd()).unwrap();
-        assert_ne!(info.local_flags & CUBESTOR_L_F_WRITE_ERROR, 0);
+        assert_ne!(info.local_flags & CUBESTOR_L_F_WRITE_ERROR_SEEN, 0);
         fs::remove_dir_all(dir).unwrap();
     }
 

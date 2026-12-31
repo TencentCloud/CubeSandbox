@@ -3637,6 +3637,19 @@ fn image_header(path: &Path) -> CubestorHeader {
     cubestor::backend::overlay::format::load_image_bytes(&raw).unwrap()
 }
 
+fn mark_write_error(path: &Path) {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    cubestor::backend::overlay::persist_write_error(
+        &file.into(),
+        image_header(path).local_header_begin,
+    )
+    .unwrap();
+}
+
 fn map_entry(raw: &[u8], _info: &CubestorHeader, page: u32) -> u32 {
     let info = _info;
     let chunk = page / info.chunk_blocks;
@@ -4549,6 +4562,63 @@ fn test_import_preflight_preserves_existing_files_and_rejects_reserved_names() {
 }
 
 #[test]
+fn test_cubestor_export_checks_write_error_before_loading_map() {
+    for backend in ["local", "overlay", "grpc"] {
+        let env = TestEnv::new("export-before-map");
+        let conf = local_cache_config(&env, backend);
+        let conf = conf.to_str().unwrap();
+        cache_cli_ok(conf, &["create", "--size", "4K", "--name", "vol"]);
+        let local = env.local.join("vol");
+        let info = image_header(&local);
+        let dest = env.root.join("out.vol");
+        let out = dest.to_str().unwrap();
+        let check = || {
+            let (rc, _, err) = run_cli(&[
+                "-c",
+                conf,
+                "--error-format=json",
+                "export",
+                "--format",
+                "cubestor",
+                "vol",
+                out,
+            ]);
+            assert_eq!(rc, libc::EIO, "{backend}: {err}");
+            assert!(err.contains("VOLUME_WRITE_ERROR_SEEN"), "{backend}: {err}");
+            assert!(!dest.exists());
+        };
+        if backend != "local" {
+            // Exercise the shared source separately, including the gRPC reader.
+            let shared = env.shared.join("vol");
+            let original = fs::read(&shared).unwrap();
+            let mut marked = image_header(&shared);
+            marked.local_flags |= cubestor::backend::overlay::CUBESTOR_L_F_WRITE_ERROR_SEEN;
+            let mut header = [0; CUBESTOR_HEADER_SIZE];
+            marked.store_local(&mut header);
+            let mut bytes = original.clone();
+            let start = marked.local_header_begin as usize;
+            bytes[start..start + header.len()].copy_from_slice(&header);
+            fs::write(&shared, bytes).unwrap();
+            check();
+            fs::write(&shared, original).unwrap();
+        }
+        mark_write_error(&local);
+        check();
+        cache_cli_ok(conf, &["export", "--format", "raw", "vol", out]);
+        assert_eq!(fs::metadata(&dest).unwrap().len(), info.virtual_size);
+        fs::remove_file(&dest).unwrap();
+        // An unreadable map must not mask the earlier header error.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&local)
+            .unwrap()
+            .set_len(info.chunk_meta_offset)
+            .unwrap();
+        check();
+    }
+}
+
+#[test]
 fn test_diff_and_export_reject_unaligned_shared_size() {
     for backend in ["overlay", "grpc"] {
         let env = TestEnv::new("unaligned-shared");
@@ -4823,6 +4893,63 @@ fn test_import_cubestor_volume_and_export_cubestor_format() {
     assert_eq!(rc, 0, "{err}");
     assert!(out.contains("blocks 2"), "{out}");
     assert_eq!(image_page(&files.join("fromflat"), 0), vec![0xCD; 4096]);
+}
+
+#[test]
+fn test_write_error_allows_raw_recovery_but_not_cubestor_export() {
+    let data = vec![0x5a; 4096];
+    for backend in ["local", "overlay", "grpc"] {
+        let env = TestEnv::new("export-write-error");
+        let config = local_cache_config(&env, backend);
+        let conf = config.to_str().unwrap();
+        let seed = env.root.join("seed.raw");
+        fs::write(&seed, &data).unwrap();
+        cache_cli_ok(
+            conf,
+            &["import", "--file", seed.to_str().unwrap(), "--name", "vol"],
+        );
+        mark_write_error(&env.local.join("vol"));
+
+        let info = cache_cli_ok(conf, &["info", "--name", "vol"]);
+        assert!(
+            info.lines().any(|line| {
+                line.starts_with("local_flags ")
+                    && line
+                        .split_whitespace()
+                        .any(|flag| flag == "write_error_seen")
+            }),
+            "{info}"
+        );
+        let dest = env.root.join("recovered");
+        let output = dest.to_str().unwrap();
+        for args in [
+            &["sync", "--name", "vol"][..],
+            &["clone", "vol", "child"],
+            &["export", "--format", "cubestor", "vol", output],
+        ] {
+            let mut cmd = vec!["--config", conf, "--error-format=json"];
+            cmd.extend_from_slice(args);
+            let (rc, _, err) = run_cli(&cmd);
+            assert_eq!(rc, libc::EIO, "{backend} {args:?}: {err}");
+            assert!(
+                err.contains(r#""code":"VOLUME_WRITE_ERROR_SEEN","errno":5"#),
+                "{err}"
+            );
+        }
+        assert!(!env.local.join("child").exists());
+        assert!(!dest.exists());
+        let (rc, _, err) = run_cli(&[
+            "--config", conf, "export", "--format", "cubestor", "vol", output,
+        ]);
+        assert_eq!(rc, libc::EIO, "{err}");
+        assert!(
+            err.contains("previous write failure recorded (WRITE_ERROR_SEEN)"),
+            "{err}"
+        );
+        assert!(!dest.exists());
+        cache_cli_ok(conf, &["export", "--format", "raw", "vol", output]);
+        assert_eq!(fs::read(&dest).unwrap(), data);
+    }
 }
 
 fn stats_column(out: &str, section: &str, name: &str, column: usize) -> u64 {
@@ -8521,6 +8648,36 @@ fn test_export_absent_does_not_follow_parent() {
         &exported[size as usize..size as usize + 4096],
         &vec![0u8; 4096][..]
     );
+
+    // A failed FOLLOW parent must not supply bytes to a healthy child export.
+    mark_write_error(&env.local.join("parent"));
+    let flat = env.root.join("child.vol");
+    let (rc, _, err) = run_cli(&[
+        "export",
+        "--format",
+        "cubestor",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "child",
+        flat.to_str().unwrap(),
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(image_page(&flat, 0), vec![0x11; 4096]);
+
+    let recovery = env.root.join("recovery.raw");
+    let (rc, _, err) = run_cli(&[
+        "export",
+        "--local-dir",
+        local,
+        "--shared-dir",
+        shared,
+        "child",
+        recovery.to_str().unwrap(),
+    ]);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(&fs::read(recovery).unwrap()[..4096], &[0x11; 4096]);
 }
 
 #[test]
