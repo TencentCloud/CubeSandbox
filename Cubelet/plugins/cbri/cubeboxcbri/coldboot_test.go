@@ -11,9 +11,17 @@ import (
 	"testing"
 
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/constants"
+	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/container/pmem"
 	"github.com/tencentcloud/CubeSandbox/Cubelet/pkg/controller/runtemplate/templatetypes"
 	cubeboxv1 "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/snapshotmode"
+)
+
+const (
+	testBMKernelKey     = "sha256-665d550c5eed"
+	testBMKernelDigest  = "sha256:665d550c5eedb5652259156501032a82f8a7b2d52cfbbfc506cce5dda9f64bdf"
+	testPVMKernelKey    = "sha256-10c21b61578a"
+	testPVMKernelDigest = "sha256:10c21b61578a0b1c814da7d8b27526c9d81f34f542e55cb93c8274676e16e4a0"
 )
 
 // newInventoryArtifact writes <root>/<component>/<version>/<file> plus the
@@ -34,19 +42,72 @@ func newInventoryArtifact(t *testing.T, root, component, version, file string) s
 	return path
 }
 
+func newKernelVariantInventory(t *testing.T, root, key, digest, variant string) string {
+	t.Helper()
+	dir := filepath.Join(root, templatetypes.CubeComponentCubeKernel, key)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := "vmlinux-" + variant
+	if err := os.WriteFile(filepath.Join(dir, target), []byte(variant), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, templatetypes.RelativePathCubeKernel)
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "version"), []byte(digest+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return link
+}
+
+func setupToolboxKernelVariants(t *testing.T, toolboxRoot, activeVariant string) string {
+	t.Helper()
+	kernelDir := filepath.Join(toolboxRoot, templatetypes.CubeComponentCubeKernel)
+	if err := os.MkdirAll(kernelDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(kernelDir, "vmlinux-bm"), []byte("bm"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(kernelDir, "vmlinux-pvm"), []byte("pvm"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	activeLink := filepath.Join(kernelDir, templatetypes.RelativePathCubeKernel)
+	_ = os.Remove(activeLink)
+	if err := os.Symlink("vmlinux-"+activeVariant, activeLink); err != nil {
+		t.Fatal(err)
+	}
+	versionJSON := `{
+  "schema_version": 1,
+  "variants": {
+    "bm": {"version": "` + testBMKernelKey + `", "digest_sha256": "` + testBMKernelDigest + `"},
+    "pvm": {"version": "` + testPVMKernelKey + `", "digest_sha256": "` + testPVMKernelDigest + `"}
+  }
+}`
+	if err := os.WriteFile(filepath.Join(kernelDir, "version.json"), []byte(versionJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return activeLink
+}
+
 func TestResolveColdBootGuestArtifactsUsesLocalInventory(t *testing.T) {
 	root := t.TempDir()
-	kernel := newInventoryArtifact(t, root, templatetypes.CubeComponentCubeKernel, "k1", templatetypes.RelativePathCubeKernel)
+	toolbox := filepath.Join(root, "toolbox")
+	sharedKernel := setupToolboxKernelVariants(t, toolbox, "bm")
+	kernel := newKernelVariantInventory(t, root, testBMKernelKey, testBMKernelDigest, "bm")
 	image := newInventoryArtifact(t, root, templatetypes.CubeComponentCubeImage, "i1", templatetypes.RelativePathCubeImage)
 	agent := newInventoryArtifact(t, root, templatetypes.CubeComponentCubeAgent, "a1", templatetypes.RelativePathCubeAgent)
 
 	plugin := &cubeboxInstancePlugin{
-		config:           &cubeboxInstancePluginConfig{BasePath: filepath.Join(root, "toolbox")},
+		artifactPaths:    pmem.Paths{SharedKernelPath: sharedKernel},
+		config:           &cubeboxInstancePluginConfig{BasePath: toolbox},
 		versionedBaseDir: root,
 	}
 	template := &templatetypes.LocalRunTemplate{
 		Componts: map[string]templatetypes.LocalComponent{
-			templatetypes.CubeComponentCubeKernel: {Component: templatetypes.MachineComponent{Version: "k1"}},
+			templatetypes.CubeComponentCubeKernel: {Component: templatetypes.MachineComponent{Version: "k-old"}},
 			templatetypes.CubeComponentCubeImage:  {Component: templatetypes.MachineComponent{Version: "i1"}},
 			templatetypes.CubeComponentCubeAgent:  {Component: templatetypes.MachineComponent{Version: "a1"}},
 		},
@@ -57,30 +118,35 @@ func TestResolveColdBootGuestArtifactsUsesLocalInventory(t *testing.T) {
 		t.Fatalf("resolve: %v", err)
 	}
 	if gotKernel != kernel || gotImage != image || gotAgent != agent {
-		t.Fatalf("paths = %q %q %q, want inventory paths", gotKernel, gotImage, gotAgent)
+		t.Fatalf("paths = %q %q %q, want %q %q %q", gotKernel, gotImage, gotAgent, kernel, image, agent)
 	}
 }
 
 func TestResolveColdBootGuestArtifactsRejectsVersionMismatch(t *testing.T) {
 	root := t.TempDir()
-	newInventoryArtifact(t, root, templatetypes.CubeComponentCubeKernel, "k1", templatetypes.RelativePathCubeKernel)
+	toolbox := filepath.Join(root, "toolbox")
+	sharedKernel := setupToolboxKernelVariants(t, toolbox, "bm")
+	newKernelVariantInventory(t, root, testBMKernelKey, testBMKernelDigest, "bm")
+	newInventoryArtifact(t, root, templatetypes.CubeComponentCubeImage, "i1", templatetypes.RelativePathCubeImage)
+	newInventoryArtifact(t, root, templatetypes.CubeComponentCubeAgent, "a1", templatetypes.RelativePathCubeAgent)
+
 	plugin := &cubeboxInstancePlugin{
-		config:           &cubeboxInstancePluginConfig{BasePath: filepath.Join(root, "toolbox")},
+		artifactPaths:    pmem.Paths{SharedKernelPath: sharedKernel},
+		config:           &cubeboxInstancePluginConfig{BasePath: toolbox},
 		versionedBaseDir: root,
 	}
 	template := &templatetypes.LocalRunTemplate{
 		Componts: map[string]templatetypes.LocalComponent{
-			// The inventory holds k1; the snapshot was taken from k2. Booting
-			// with k1 would silently run a different guest kernel.
-			templatetypes.CubeComponentCubeKernel: {Component: templatetypes.MachineComponent{Version: "k2"}},
-			templatetypes.CubeComponentCubeImage:  {Component: templatetypes.MachineComponent{Version: "i1"}},
-			templatetypes.CubeComponentCubeAgent:  {Component: templatetypes.MachineComponent{Version: "a1"}},
+			// The inventory holds i1; the snapshot was taken from i2. Booting
+			// overlay upper against a different lower image would corrupt rootfs.
+			templatetypes.CubeComponentCubeImage: {Component: templatetypes.MachineComponent{Version: "i2"}},
+			templatetypes.CubeComponentCubeAgent: {Component: templatetypes.MachineComponent{Version: "a1"}},
 		},
 	}
 
 	_, _, _, err := plugin.resolveColdBootGuestArtifacts(template, t.TempDir())
 	if err == nil {
-		t.Fatal("expected version mismatch error")
+		t.Fatal("expected image version mismatch error")
 	}
 	if !strings.Contains(err.Error(), snapshotmode.ErrFilesystemOnlyGuestRuntime) {
 		t.Fatalf("error %q must carry the stable identifier", err)
@@ -89,28 +155,31 @@ func TestResolveColdBootGuestArtifactsRejectsVersionMismatch(t *testing.T) {
 
 func TestResolveColdBootGuestArtifactsFallsBackToSnapshotMetadata(t *testing.T) {
 	root := t.TempDir()
-	kernel := newInventoryArtifact(t, root, templatetypes.CubeComponentCubeKernel, "k1", templatetypes.RelativePathCubeKernel)
+	toolbox := filepath.Join(root, "toolbox")
+	sharedKernel := setupToolboxKernelVariants(t, toolbox, "pvm")
+	kernel := newKernelVariantInventory(t, root, testPVMKernelKey, testPVMKernelDigest, "pvm")
 	image := newInventoryArtifact(t, root, templatetypes.CubeComponentCubeImage, "i1", templatetypes.RelativePathCubeImage)
 	agent := newInventoryArtifact(t, root, templatetypes.CubeComponentCubeAgent, "a1", templatetypes.RelativePathCubeAgent)
 
 	specDir := t.TempDir()
-	metadata := `{"kernel_version":"k1","image_version":"i1","agent_version":"a1","ch_version":"x"}`
+	metadata := `{"kernel_version":"` + testBMKernelDigest + `","image_version":"i1","agent_version":"a1","ch_version":"x"}`
 	if err := os.WriteFile(filepath.Join(specDir, "metadata.json"), []byte(metadata), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
 	plugin := &cubeboxInstancePlugin{
-		config:           &cubeboxInstancePluginConfig{BasePath: filepath.Join(root, "toolbox")},
+		artifactPaths:    pmem.Paths{SharedKernelPath: sharedKernel},
+		config:           &cubeboxInstancePluginConfig{BasePath: toolbox},
 		versionedBaseDir: root,
 	}
 	// The recovered run template carries no component versions; the package
-	// metadata is the only identity source.
+	// metadata provides image/agent while the host selects its active kernel.
 	gotKernel, gotImage, gotAgent, err := plugin.resolveColdBootGuestArtifacts(&templatetypes.LocalRunTemplate{}, specDir)
 	if err != nil {
 		t.Fatalf("resolve: %v", err)
 	}
 	if gotKernel != kernel || gotImage != image || gotAgent != agent {
-		t.Fatalf("paths = %q %q %q, want inventory paths", gotKernel, gotImage, gotAgent)
+		t.Fatalf("paths = %q %q %q, want %q %q %q", gotKernel, gotImage, gotAgent, kernel, image, agent)
 	}
 }
 
@@ -126,6 +195,9 @@ func TestResolveColdBootGuestArtifactsMatchesDigestInventoryKey(t *testing.T) {
 		raw = "sha256:10c21b61578a0b1c814da7d8b27526c9d81f34f542e55cb93c8274676e16e4a0"
 	)
 	root := t.TempDir()
+	toolbox := filepath.Join(root, "toolbox")
+	sharedKernel := setupToolboxKernelVariants(t, toolbox, "pvm")
+	kernel := newKernelVariantInventory(t, root, testPVMKernelKey, testPVMKernelDigest, "pvm")
 	write := func(component, file string) string {
 		t.Helper()
 		// Directory named by key, version file holding the raw digest.
@@ -142,19 +214,18 @@ func TestResolveColdBootGuestArtifactsMatchesDigestInventoryKey(t *testing.T) {
 		}
 		return path
 	}
-	kernel := write(templatetypes.CubeComponentCubeKernel, templatetypes.RelativePathCubeKernel)
 	image := write(templatetypes.CubeComponentCubeImage, templatetypes.RelativePathCubeImage)
 	agent := write(templatetypes.CubeComponentCubeAgent, templatetypes.RelativePathCubeAgent)
 
 	plugin := &cubeboxInstancePlugin{
-		config:           &cubeboxInstancePluginConfig{BasePath: filepath.Join(root, "toolbox")},
+		artifactPaths:    pmem.Paths{SharedKernelPath: sharedKernel},
+		config:           &cubeboxInstancePluginConfig{BasePath: toolbox},
 		versionedBaseDir: root,
 	}
 	template := &templatetypes.LocalRunTemplate{
 		Componts: map[string]templatetypes.LocalComponent{
-			templatetypes.CubeComponentCubeKernel: {Component: templatetypes.MachineComponent{Version: key}},
-			templatetypes.CubeComponentCubeImage:  {Component: templatetypes.MachineComponent{Version: key}},
-			templatetypes.CubeComponentCubeAgent:  {Component: templatetypes.MachineComponent{Version: key}},
+			templatetypes.CubeComponentCubeImage: {Component: templatetypes.MachineComponent{Version: key}},
+			templatetypes.CubeComponentCubeAgent: {Component: templatetypes.MachineComponent{Version: key}},
 		},
 	}
 
@@ -163,7 +234,120 @@ func TestResolveColdBootGuestArtifactsMatchesDigestInventoryKey(t *testing.T) {
 		t.Fatalf("resolve: %v", err)
 	}
 	if gotKernel != kernel || gotImage != image || gotAgent != agent {
-		t.Fatalf("paths = %q %q %q, want inventory paths", gotKernel, gotImage, gotAgent)
+		t.Fatalf("paths = %q %q %q, want %q %q %q", gotKernel, gotImage, gotAgent, kernel, image, agent)
+	}
+}
+
+func TestResolveColdBootGuestArtifactsUsesTargetActiveKernelAcrossVariants(t *testing.T) {
+	t.Run("bm_snapshot_on_pvm_host_with_both_variants_installed", func(t *testing.T) {
+		root := t.TempDir()
+		toolbox := filepath.Join(root, "toolbox")
+		sharedKernel := setupToolboxKernelVariants(t, toolbox, "pvm")
+		bmKernel := newKernelVariantInventory(t, root, testBMKernelKey, testBMKernelDigest, "bm")
+		pvmKernel := newKernelVariantInventory(t, root, testPVMKernelKey, testPVMKernelDigest, "pvm")
+		image := newInventoryArtifact(t, root, templatetypes.CubeComponentCubeImage, "i1", templatetypes.RelativePathCubeImage)
+		agent := newInventoryArtifact(t, root, templatetypes.CubeComponentCubeAgent, "a1", templatetypes.RelativePathCubeAgent)
+
+		specDir := writeSnapshotMetadata(t, `{"kernel_version":"`+testBMKernelDigest+`","image_version":"i1","agent_version":"a1"}`)
+		template := &templatetypes.LocalRunTemplate{
+			Componts: map[string]templatetypes.LocalComponent{
+				templatetypes.CubeComponentCubeKernel: {Component: templatetypes.MachineComponent{Version: testBMKernelKey, Path: bmKernel}},
+				templatetypes.CubeComponentCubeImage:  {Component: templatetypes.MachineComponent{Version: "i1"}},
+				templatetypes.CubeComponentCubeAgent:  {Component: templatetypes.MachineComponent{Version: "a1"}},
+			},
+		}
+		plugin := &cubeboxInstancePlugin{
+			artifactPaths:    pmem.Paths{SharedKernelPath: sharedKernel},
+			config:           &cubeboxInstancePluginConfig{BasePath: toolbox},
+			versionedBaseDir: root,
+		}
+		gotKernel, gotImage, gotAgent, err := plugin.resolveColdBootGuestArtifacts(template, specDir)
+		if err != nil {
+			t.Fatalf("resolve: %v", err)
+		}
+		if gotKernel != pvmKernel || gotImage != image || gotAgent != agent {
+			t.Fatalf("paths = %q %q %q, want pvm kernel %q", gotKernel, gotImage, gotAgent, pvmKernel)
+		}
+	})
+
+	t.Run("pvm_snapshot_on_bm_host_with_both_variants_installed", func(t *testing.T) {
+		root := t.TempDir()
+		toolbox := filepath.Join(root, "toolbox")
+		sharedKernel := setupToolboxKernelVariants(t, toolbox, "bm")
+		bmKernel := newKernelVariantInventory(t, root, testBMKernelKey, testBMKernelDigest, "bm")
+		pvmKernel := newKernelVariantInventory(t, root, testPVMKernelKey, testPVMKernelDigest, "pvm")
+		image := newInventoryArtifact(t, root, templatetypes.CubeComponentCubeImage, "i1", templatetypes.RelativePathCubeImage)
+		agent := newInventoryArtifact(t, root, templatetypes.CubeComponentCubeAgent, "a1", templatetypes.RelativePathCubeAgent)
+
+		specDir := writeSnapshotMetadata(t, `{"kernel_version":"`+testPVMKernelDigest+`","image_version":"i1","agent_version":"a1"}`)
+		template := &templatetypes.LocalRunTemplate{
+			Componts: map[string]templatetypes.LocalComponent{
+				templatetypes.CubeComponentCubeKernel: {Component: templatetypes.MachineComponent{Version: testPVMKernelKey, Path: pvmKernel}},
+				templatetypes.CubeComponentCubeImage:  {Component: templatetypes.MachineComponent{Version: "i1"}},
+				templatetypes.CubeComponentCubeAgent:  {Component: templatetypes.MachineComponent{Version: "a1"}},
+			},
+		}
+		plugin := &cubeboxInstancePlugin{
+			artifactPaths:    pmem.Paths{SharedKernelPath: sharedKernel},
+			config:           &cubeboxInstancePluginConfig{BasePath: toolbox},
+			versionedBaseDir: root,
+		}
+		gotKernel, gotImage, gotAgent, err := plugin.resolveColdBootGuestArtifacts(template, specDir)
+		if err != nil {
+			t.Fatalf("resolve: %v", err)
+		}
+		if gotKernel != bmKernel || gotImage != image || gotAgent != agent {
+			t.Fatalf("paths = %q %q %q, want bm kernel %q", gotKernel, gotImage, gotAgent, bmKernel)
+		}
+	})
+
+	t.Run("toolbox_only_fallback_without_kernel_inventory", func(t *testing.T) {
+		root := t.TempDir()
+		toolbox := filepath.Join(root, "toolbox")
+		sharedKernel := setupToolboxKernelVariants(t, toolbox, "pvm")
+		image := newInventoryArtifact(t, root, templatetypes.CubeComponentCubeImage, "i1", templatetypes.RelativePathCubeImage)
+		agent := newInventoryArtifact(t, root, templatetypes.CubeComponentCubeAgent, "a1", templatetypes.RelativePathCubeAgent)
+
+		specDir := writeSnapshotMetadata(t, `{"kernel_version":"sha256:0000000000000000000000000000000000000000000000000000000000000000","image_version":"i1","agent_version":"a1"}`)
+		plugin := &cubeboxInstancePlugin{
+			artifactPaths:    pmem.Paths{SharedKernelPath: sharedKernel},
+			config:           &cubeboxInstancePluginConfig{BasePath: toolbox},
+			versionedBaseDir: root,
+		}
+		gotKernel, gotImage, gotAgent, err := plugin.resolveColdBootGuestArtifacts(&templatetypes.LocalRunTemplate{}, specDir)
+		if err != nil {
+			t.Fatalf("resolve: %v", err)
+		}
+		if gotKernel != sharedKernel || gotImage != image || gotAgent != agent {
+			t.Fatalf("paths = %q %q %q, want shared kernel %q", gotKernel, gotImage, gotAgent, sharedKernel)
+		}
+	})
+}
+
+func TestResolveColdBootGuestArtifactsRejectsMissingActiveKernel(t *testing.T) {
+	root := t.TempDir()
+	toolbox := filepath.Join(root, "toolbox")
+	newInventoryArtifact(t, root, templatetypes.CubeComponentCubeImage, "i1", templatetypes.RelativePathCubeImage)
+	newInventoryArtifact(t, root, templatetypes.CubeComponentCubeAgent, "a1", templatetypes.RelativePathCubeAgent)
+
+	plugin := &cubeboxInstancePlugin{
+		artifactPaths:    pmem.Paths{SharedKernelPath: filepath.Join(toolbox, "cube-kernel-scf", "vmlinux")},
+		config:           &cubeboxInstancePluginConfig{BasePath: toolbox},
+		versionedBaseDir: root,
+	}
+	template := &templatetypes.LocalRunTemplate{
+		Componts: map[string]templatetypes.LocalComponent{
+			templatetypes.CubeComponentCubeImage: {Component: templatetypes.MachineComponent{Version: "i1"}},
+			templatetypes.CubeComponentCubeAgent: {Component: templatetypes.MachineComponent{Version: "a1"}},
+		},
+	}
+
+	_, _, _, err := plugin.resolveColdBootGuestArtifacts(template, t.TempDir())
+	if err == nil {
+		t.Fatal("expected error when target host active kernel is missing")
+	}
+	if !strings.Contains(err.Error(), snapshotmode.ErrFilesystemOnlyGuestRuntime) {
+		t.Fatalf("error %q must carry the stable identifier", err)
 	}
 }
 

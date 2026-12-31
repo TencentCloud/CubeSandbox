@@ -265,6 +265,19 @@ func TestBindTemplateReplicaComponentVersionsSharedRemoteAndSnapshot(t *testing.
 	snap.bindTemplateReplicaComponentVersions()
 	assert.Equal(t, "snap-shim", snap.cubeletReq.Annotations[constants.CubeAnnotationComponentCubeShimVersion])
 	assert.Empty(t, snap.cubeletReq.Annotations[constants.CubeAnnotationComponentCubeKernelVersion])
+
+	// Rootfs-only template cold boot omits the source replica's kernel pin.
+	rootfsOnly := &createSandboxContext{
+		selectHost: &node.Node{InsID: "node-pvm"},
+		cubeletReq: &cubeboxv1.RunCubeSandboxRequest{Annotations: map[string]string{
+			constants.CubeAnnotationStorageBackend:        constants.SnapshotBackendJFS,
+			constants.CubeAnnotationAppSnapshotTemplateID: "tpl-legacy",
+			constants.CubeAnnotationRestoreRootfsOnly:     "true",
+		}},
+	}
+	rootfsOnly.bindTemplateReplicaComponentVersions()
+	assert.Equal(t, "shim-shared", rootfsOnly.cubeletReq.Annotations[constants.CubeAnnotationComponentCubeShimVersion])
+	assert.Empty(t, rootfsOnly.cubeletReq.Annotations[constants.CubeAnnotationComponentCubeKernelVersion])
 }
 
 func assertAdmitFailed(t *testing.T, err error, msgSubstr string) {
