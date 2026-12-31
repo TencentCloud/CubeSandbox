@@ -285,6 +285,81 @@ local function read_cached_backend(cache, ins_id, container_port, caller_host_ip
     return host_ip, host_port, decode_optional_cache_value(mask_request_host)
 end
 
+local function parse_master_addr(addr)
+    if not addr or addr == "" then
+        return nil, nil
+    end
+    local v6, v6port = addr:match("^%[([^%]]+)%]:(%d+)$")
+    if v6 then
+        return v6, tonumber(v6port)
+    end
+    local host, port = addr:match("^([^:]+):(%d+)$")
+    if host then
+        return host, tonumber(port)
+    end
+    return addr, 80
+end
+
+-- OpenResty's ngx.location.capture rejects HTTP/2 requests ("http2 requests
+-- not supported yet"), which breaks cold-route wake and missing-sandbox error
+-- handling on the :9090 gRPC ingress and any HTTP/2 listener. Use a cosocket
+-- with the exact same whitelisted headers and timeouts as master_wake.inc.
+local function wake_via_cosocket(body, traceparent)
+    local addr = os.getenv("CUBE_IDLE_MASTER_ADDR")
+    local host, port = parse_master_addr(addr)
+    if not host or not port or not ngx.socket or not ngx.socket.tcp then
+        ngx.log(ngx.ERR, "LEVEL_ERROR||HTTP/2 wake unavailable: CUBE_IDLE_MASTER_ADDR=", tostring(addr))
+        return nil
+    end
+    local sock = ngx.socket.tcp()
+    if sock.settimeouts then
+        sock:settimeouts(2000, 115000, 115000)
+    elseif sock.settimeout then
+        sock:settimeout(115000)
+    end
+    local ok, err = sock:connect(host, port)
+    if not ok then
+        ngx.log(ngx.ERR, "LEVEL_ERROR||HTTP/2 wake connect failed: ", tostring(err))
+        return nil
+    end
+    local headers = {
+        "POST /internal/v1/idle/wake HTTP/1.1",
+        "Host: " .. addr,
+        "Connection: close",
+        "Content-Type: application/json",
+        "Content-Length: " .. tostring(#body),
+    }
+    if traceparent and traceparent ~= "" and not traceparent:find("[\r\n]") then
+        headers[#headers + 1] = "traceparent: " .. traceparent
+    end
+    local e2b_tok = ngx.var.http_e2b_traffic_access_token
+    if e2b_tok and e2b_tok ~= "" and not e2b_tok:find("[\r\n]") then
+        headers[#headers + 1] = "E2b-Traffic-Access-Token: " .. e2b_tok
+    end
+    local cube_tok = ngx.var.http_cube_traffic_access_token
+    if cube_tok and cube_tok ~= "" and not cube_tok:find("[\r\n]") then
+        headers[#headers + 1] = "Cube-Traffic-Access-Token: " .. cube_tok
+    end
+    local sent, send_err = sock:send(table.concat(headers, "\r\n") .. "\r\n\r\n" .. body)
+    if not sent then
+        sock:close()
+        ngx.log(ngx.ERR, "LEVEL_ERROR||HTTP/2 wake send failed: ", tostring(send_err))
+        return nil
+    end
+    local status_line, read_err = sock:receive("*l")
+    sock:close()
+    if not status_line then
+        ngx.log(ngx.ERR, "LEVEL_ERROR||HTTP/2 wake receive failed: ", tostring(read_err))
+        return nil
+    end
+    local status = tonumber(status_line:match("^HTTP/%d%.%d (%d%d%d)") or "")
+    if not status then
+        ngx.log(ngx.ERR, "LEVEL_ERROR||HTTP/2 wake invalid status line: ", tostring(status_line))
+        return nil
+    end
+    return { status = status }
+end
+
 -- Only call after Redis confirmed absence, or after checking the retained
 -- access fields on a stripped route. Master independently verifies access.
 local function wake_or_not_found(ins_id, container_port, after_wake)
@@ -292,11 +367,18 @@ local function wake_or_not_found(ins_id, container_port, after_wake)
         local body = '{"sandbox_id":"' .. ins_id .. '"}'
         -- Only propagate our own sampled span, never arbitrary client headers.
         local span = ngx.ctx.cube_trace
-        local res = ngx.location.capture("/_master_wake", {
-            ctx = span and { wake_traceparent = string.format("00-%s-%s-01", span.trace_id, span.span_id) } or nil,
-            method = ngx.HTTP_POST,
-            body = body,
-        })
+        local traceparent = span and string.format("00-%s-%s-01", span.trace_id, span.span_id) or nil
+        local http_ver = ngx.req and ngx.req.http_version and ngx.req.http_version() or 1.1
+        local res
+        if http_ver >= 2 then
+            res = wake_via_cosocket(body, traceparent)
+        else
+            res = ngx.location.capture("/_master_wake", {
+                ctx = traceparent and { wake_traceparent = traceparent } or nil,
+                method = ngx.HTTP_POST,
+                body = body,
+            })
+        end
         if res and res.status == 200 then
             return _M.resolve_backend(ins_id, container_port, true)
         end
