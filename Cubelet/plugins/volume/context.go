@@ -74,6 +74,12 @@ type AttachRequest struct {
 	// t_cube_volume, and forwarded by CubeMaster via plugin-volume-sources.
 	// Max length: 1024 bytes. May be empty.
 	PrivateData string
+
+	// ForceHostMount asks Manager.Attach to present RefCount=0 to the plugin
+	// even when the ref-count store shows same-boot holders (e.g. a FUSE mount
+	// whose daemon died after a container restart while the host boot_id stayed
+	// unchanged). Internal to Cubelet; never serialized to external plugins.
+	ForceHostMount bool
 }
 
 // AttachResult is returned by VolumePlugin.Attach.

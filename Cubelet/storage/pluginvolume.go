@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/containerd/containerd/v2/pkg/namespaces"
@@ -19,6 +21,11 @@ import (
 	"github.com/tencentcloud/CubeSandbox/Cubelet/plugins/workflow"
 	cubebox "github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"golang.org/x/sys/unix"
+)
+
+var (
+	mountPluginVolumeBind   = unix.Mount
+	unmountPluginVolumeBind = unix.Unmount
 )
 
 // PluginVolumeBackendInfo is persisted inside StorageInfo.PluginVolumeBackendInfos
@@ -230,7 +237,7 @@ func (l *local) attachPluginVolume(
 		return fmt.Errorf("plugin_volume %q: mkdir %s: %w", volumeName, bindDest, err)
 	}
 	flags := uintptr(unix.MS_BIND | unix.MS_REC)
-	if err := unix.Mount(res.HostPath, bindDest, "", flags, ""); err != nil {
+	if err := mountPluginVolumeBind(res.HostPath, bindDest, "", flags, ""); err != nil {
 		return fmt.Errorf("plugin_volume %q: bind mount %s -> %s: %w", volumeName, res.HostPath, bindDest, err)
 	}
 	// Persist BindPath before remount so create rollback can unmount it if
@@ -238,7 +245,8 @@ func (l *local) attachPluginVolume(
 	result.PluginVolumeBackendInfos[volumeName].BindPath = bindDest
 	if readOnly {
 		roFlags := uintptr(unix.MS_BIND | unix.MS_REMOUNT | unix.MS_RDONLY)
-		if err := unix.Mount("", bindDest, "", roFlags, ""); err != nil {
+		if err := mountPluginVolumeBind("", bindDest, "", roFlags, ""); err != nil {
+			_ = unmountPluginVolumeBind(bindDest, unix.MNT_DETACH)
 			return fmt.Errorf("plugin_volume %q: remount ro %s: %w", volumeName, bindDest, err)
 		}
 	}
@@ -254,6 +262,172 @@ func (l *local) attachPluginVolume(
 		ReadOnly:   readOnly,
 	}
 	return nil
+}
+
+func isStaleFuseBind(bindDest string, staleFuseBinds map[string]bool) bool {
+	if len(staleFuseBinds) == 0 || bindDest == "" {
+		return false
+	}
+	clean := filepath.Clean(bindDest)
+	if staleFuseBinds[clean] {
+		return true
+	}
+	if parent, err := filepath.EvalSymlinks(filepath.Dir(clean)); err == nil {
+		return staleFuseBinds[filepath.Join(parent, filepath.Base(clean))]
+	}
+	return false
+}
+
+// ensureRetainedPluginVolumes re-attaches every plugin volume recorded in
+// StorageInfo and re-establishes its per-sandbox bind mount during a local
+// sandbox restart. The sandbox is already a holder in refcount.Store, so
+// Manager.Attach never bumps Count or triggers a duplicate Master +1 report;
+// across a host reboot, refcount.Store's BootID causes Attach to present
+// RefCount=0 to the plugin, and staleFuseBinds handles same-boot FUSE daemon
+// loss (e.g. a K8s Cubelet container restart).
+func (l *local) ensureRetainedPluginVolumes(
+	ctx context.Context,
+	opts *workflow.CreateContext,
+	info *StorageInfo,
+	staleFuseBinds map[string]bool,
+) (bool, error) {
+	if info == nil || len(info.PluginVolumeBackendInfos) == 0 {
+		return false, nil
+	}
+
+	sandboxID := opts.SandboxID
+	if sandboxID == "" {
+		sandboxID = info.SandboxID
+	}
+	ns := info.Namespace
+	if ns == "" {
+		var err error
+		ns, err = namespaces.NamespaceRequired(ctx)
+		if err != nil {
+			return false, fmt.Errorf("restart plugin volumes: namespace: %w", err)
+		}
+	}
+
+	mgr := volume.Global()
+	volumeBaseDir := l.volumePluginBaseDir()
+	if err := os.MkdirAll(volumeBaseDir, 0755); err != nil {
+		return false, fmt.Errorf("restart plugin volumes: mkdir base dir %s: %w", volumeBaseDir, err)
+	}
+
+	volNames := make([]string, 0, len(info.PluginVolumeBackendInfos))
+	for name := range info.PluginVolumeBackendInfos {
+		volNames = append(volNames, name)
+	}
+	sort.Strings(volNames)
+
+	dirty := false
+	for _, volName := range volNames {
+		pbi := info.PluginVolumeBackendInfos[volName]
+		if pbi == nil {
+			continue
+		}
+		volumeID := pbi.VolumeID
+		if volumeID == "" {
+			volumeID = volName
+		}
+
+		annDriver, privateData, _ := lookupPluginVolumeSource(opts.ReqInfo.GetAnnotations(), volName)
+		driver := pbi.Driver
+		if driver == "" {
+			driver = annDriver
+		}
+		if driver == "" {
+			return dirty, fmt.Errorf("plugin_volume %q: driver is empty", volName)
+		}
+		if !mgr.Has(driver) {
+			return dirty, fmt.Errorf("plugin_volume %q: no plugin registered for driver %q", volName, driver)
+		}
+
+		var shareDir, bindDest string
+		var readOnly bool
+		if hbi := info.HostDirBackendInfos[volName]; hbi != nil {
+			shareDir = hbi.ShareDir
+			bindDest = hbi.BindPath
+			readOnly = hbi.ReadOnly
+		} else {
+			for _, c := range opts.ReqInfo.GetContainers() {
+				for _, vm := range c.GetVolumeMounts() {
+					if vm.GetName() == volName && vm.GetReadonly() {
+						readOnly = true
+					}
+				}
+			}
+		}
+		if bindDest == "" {
+			bindDest = pbi.BindPath
+		}
+		if bindDest == "" {
+			roStr := "rw"
+			if readOnly {
+				roStr = "ro"
+			}
+			shareDir = filepath.Join(hostDirBasePath, sandboxID, roStr)
+			bindDest = filepath.Join(shareDir, volName)
+		} else if shareDir == "" {
+			shareDir = filepath.Dir(bindDest)
+		}
+
+		req := &volume.AttachRequest{
+			SandboxID:      sandboxID,
+			Namespace:      ns,
+			VolumeID:       volumeID,
+			Driver:         driver,
+			VolumeBaseDir:  volumeBaseDir,
+			PrivateData:    privateData,
+			ForceHostMount: isStaleFuseBind(bindDest, staleFuseBinds),
+		}
+		res, err := mgr.Attach(ctx, req)
+		if err != nil {
+			return dirty, fmt.Errorf("plugin_volume %q (driver=%s): restart attach: %w", volName, driver, err)
+		}
+		if err := validateHostPathUnderBase(res.HostPath, volumeBaseDir); err != nil {
+			return dirty, fmt.Errorf("plugin_volume %q (driver=%s): %w", volName, driver, err)
+		}
+		log.G(ctx).Infof("[plugin_volume] restart attached %q via driver=%s volumeID=%s hostPath=%s refcount_before=%d force=%v",
+			volName, driver, volumeID, res.HostPath, req.RefCount, req.ForceHostMount)
+
+		if err := os.MkdirAll(bindDest, 0755); err != nil {
+			return dirty, fmt.Errorf("plugin_volume %q: mkdir %s: %w", volName, bindDest, err)
+		}
+		flags := uintptr(unix.MS_BIND | unix.MS_REC)
+		if err := mountPluginVolumeBind(res.HostPath, bindDest, "", flags, ""); err != nil {
+			return dirty, fmt.Errorf("plugin_volume %q: bind mount %s -> %s: %w", volName, res.HostPath, bindDest, err)
+		}
+		if readOnly {
+			roFlags := uintptr(unix.MS_BIND | unix.MS_REMOUNT | unix.MS_RDONLY)
+			if err := mountPluginVolumeBind("", bindDest, "", roFlags, ""); err != nil {
+				_ = unmountPluginVolumeBind(bindDest, unix.MNT_DETACH)
+				return dirty, fmt.Errorf("plugin_volume %q: remount ro %s: %w", volName, bindDest, err)
+			}
+		}
+		log.G(ctx).Infof("[plugin_volume] restart bind-mounted %s -> %s (ro=%v)", res.HostPath, bindDest, readOnly)
+
+		if pbi.HostPath != res.HostPath || pbi.BindPath != bindDest || !maps.Equal(pbi.Metadata, res.Metadata) {
+			pbi.HostPath = res.HostPath
+			pbi.BindPath = bindDest
+			pbi.Metadata = res.Metadata
+			dirty = true
+		}
+		if info.HostDirBackendInfos == nil {
+			info.HostDirBackendInfos = make(map[string]*HostDirBackendInfo)
+		}
+		existing := info.HostDirBackendInfos[volName]
+		if existing == nil || existing.ShareDir != shareDir || existing.BindPath != bindDest || existing.ReadOnly != readOnly || existing.VolumeName != volName {
+			info.HostDirBackendInfos[volName] = &HostDirBackendInfo{
+				VolumeName: volName,
+				ShareDir:   shareDir,
+				BindPath:   bindDest,
+				ReadOnly:   readOnly,
+			}
+			dirty = true
+		}
+	}
+	return dirty, nil
 }
 
 // detachPluginVolumes is called from local.destroy (and from Init during
