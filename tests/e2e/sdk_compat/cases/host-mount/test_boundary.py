@@ -23,9 +23,8 @@ can prove:
   determinism; source PR #946 / issue #944). Provisions host dirs via a
   throwaway sandbox; a missing hostPath source on multi-node local-disk
   clusters is treated as pass-with-warning;
-- the symlink TOCTOU escape: CubeMaster validates the path lexically while
-  Cubelet resolves symlinks before mounting, so a symlink planted under the
-  allowed prefix can redirect the mount to an arbitrary host path.
+- the symlink TOCTOU escape: a symlink planted under the allowed prefix must
+  not let a second sandbox bind-mount its target outside the allowed prefix.
 """
 
 from __future__ import annotations
@@ -209,20 +208,20 @@ def test_malformed_annotation_rejected(case, raw, sdk_backend, sdk_e2e_config):
 def test_nonexistent_hostpath_rejected_at_create(sdk_backend, sdk_e2e_config):
     """A hostPath under the allowed prefix that does not exist fails create.
 
-    This passes CubeMaster's lexical validation but Cubelet cannot bind-mount a
-    missing source, so ``prepareHostDirVolume`` fails the create. We assert on
-    Cubelet's own wrapper text (``bind mount ... ->``, see hostdir.go) rather
-    than the underlying mount(8) stderr, which is util-linux-version- and
-    locale-dependent. Uses a random unprovisioned subdir so it is guaranteed
-    absent.
+    This passes CubeMaster's lexical validation but Cubelet rejects the source
+    before mounting: opening the source fails with ENOENT, or (on older builds)
+    ``bindHostDir`` fails. We assert on Cubelet's own wrapper text rather than
+    the underlying kernel error, which is locale-dependent. Uses a random
+    unprovisioned subdir so it is guaranteed absent.
     """
     missing = under_prefix("definitely-missing", uuid.uuid4().hex)
     metadata = host_mount_metadata([mount_option(missing, "/mnt/missing")])
     message = expect_create_rejected(
         sdk_backend, sdk_e2e_config, metadata, role="reject_nonexistent_hostpath"
     )
-    assert "bind mount" in message.lower(), (
-        f"expected a bind-mount failure for the missing source {missing!r}, "
+    lowered = message.lower()
+    assert "bind mount" in lowered or "open hostpath" in lowered, (
+        f"expected Cubelet to reject the missing source {missing!r}, "
         f"got: {message!r}"
     )
 
@@ -230,10 +229,10 @@ def test_nonexistent_hostpath_rejected_at_create(sdk_backend, sdk_e2e_config):
 def test_file_hostpath_rejected_at_create(sdk_backend, sdk_e2e_config):
     """A hostPath that is a regular file (not a directory) fails create.
 
-    Cubelet creates the bind *destination* as a directory and bind-mounts the
-    source onto it; binding a file onto a directory fails at mount time. We
-    first materialize a file on the host under the allowed prefix, then attempt
-    to mount it.
+    Cubelet opens the source directory before mounting; opening a regular file
+    as a directory fails the create (older builds failed at bind time). We first
+    materialize a file on the host under the allowed prefix, then attempt to
+    mount it.
     """
     token = uuid.uuid4().hex
     rel_dir = f"filecase/{token}"
@@ -264,11 +263,11 @@ def test_file_hostpath_rejected_at_create(sdk_backend, sdk_e2e_config):
             message = expect_create_rejected(
                 sdk_backend, sdk_e2e_config, metadata, role="reject_file_hostpath"
             )
-            # Cubelet wraps every bind failure with "bind mount ... ->" (hostdir.go);
-            # assert on that stable text rather than the mount(8) "not a directory"
-            # tail, which varies by util-linux version/locale.
-            assert "bind mount" in message.lower(), (
-                f"expected a bind-mount failure for the file source {file_host_path!r}, "
+            # Assert on Cubelet's stable wrapper text rather than the kernel
+            # errno tail, which is locale-dependent.
+            lowered = message.lower()
+            assert "bind mount" in lowered or "must be a directory" in lowered, (
+                f"expected Cubelet to reject the file source {file_host_path!r}, "
                 f"got: {message!r}"
             )
         finally:
@@ -542,11 +541,6 @@ def test_nested_ro_parent_rw_child_writable_when_child_listed_first(
 # --- Symlink TOCTOU escape ---------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="known-open host-mount symlink TOCTOU (see docstring); strict=True "
-    "turns the fix into a loud XPASS and catches later regressions.",
-)
 def test_symlink_escapes_allowed_prefix(sdk_backend, sdk_e2e_config):
     """Reproduce the symlink TOCTOU escape of the host-mount whitelist.
 
@@ -554,8 +548,9 @@ def test_symlink_escapes_allowed_prefix(sdk_backend, sdk_e2e_config):
        `escape-<id> -> /bin` inside it (materialized on the host as
        `<prefix>/escape-<id> -> /bin`).
     2. Sandbox B requests host-mount of `<prefix>/escape-<id>`. CubeMaster's
-       lexical check sees a path under the allowed prefix and admits it;
-       Cubelet resolves the symlink and bind-mounts the host `/bin`.
+       lexical check sees a path under the allowed prefix and admits it.
+       Before the fix, Cubelet followed the symlink and bind-mounted the host
+       `/bin`; now it refuses a hostPath that reaches a symlink below the prefix.
     3. If B can read host `/bin` through the mount, the whitelist is bypassed:
        `/bin` is the node root filesystem, which cannot appear under the prefix.
 
@@ -567,12 +562,8 @@ def test_symlink_escapes_allowed_prefix(sdk_backend, sdk_e2e_config):
     exists on every Cubelet node, so the probe is deterministic.
 
     Two secure outcomes make this test pass: the escaper create is rejected
-    (path re-validated after symlink resolution), or the create succeeds but the
-    mount does not expose the symlink target. The current code allows the
-    escape, so the test xfails. Once the resolved path is validated it will
-    XPASS, and because the marker is ``strict=True`` that XPASS fails the suite,
-    forcing removal of the marker; a later regression re-introducing the escape
-    then fails loudly instead of being silently tolerated.
+    (Cubelet refuses to open a hostPath containing symlinks), or the create
+    succeeds but the mount does not expose the symlink target.
     """
     token = uuid.uuid4().hex[:12]
     link_name = f"escape-{token}"

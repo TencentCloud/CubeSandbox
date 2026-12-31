@@ -2789,7 +2789,15 @@ type HostDirSource struct {
 	// Unique name for this source, referenced by VolumeMount.name.
 	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
 	// Absolute path of the directory on the host to share.
-	HostPath      string `protobuf:"bytes,2,opt,name=host_path,json=hostPath,proto3" json:"host_path,omitempty"`
+	HostPath string `protobuf:"bytes,2,opt,name=host_path,json=hostPath,proto3" json:"host_path,omitempty"`
+	// Broadest allowed host-mount prefix containing host_path (set by CubeMaster
+	// from extra_conf.allowed_host_mount_prefixes). Cubelet anchors symlink
+	// validation at this operator-configured root so symlinks inside the prefix
+	// are rejected while symlinked prefix ancestors remain allowed.
+	// Optional for rolling upgrades: an older CubeMaster leaves it empty and
+	// Cubelet falls back to anchoring at "/"; an older Cubelet ignores this
+	// unknown field and keeps mounting host_path.
+	AllowedRoot   string `protobuf:"bytes,3,opt,name=allowed_root,json=allowedRoot,proto3" json:"allowed_root,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2834,6 +2842,13 @@ func (x *HostDirSource) GetName() string {
 func (x *HostDirSource) GetHostPath() string {
 	if x != nil {
 		return x.HostPath
+	}
+	return ""
+}
+
+func (x *HostDirSource) GetAllowedRoot() string {
+	if x != nil {
+		return x.AllowedRoot
 	}
 	return ""
 }
@@ -7671,10 +7686,11 @@ const file_services_cubebox_v1_cubebox_proto_rawDesc = "" +
 	"\tSizeLimit\x18\x02 \x01(\tR\tSizeLimit\"A\n" +
 	"\x17SandboxPathVolumeSource\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x12\n" +
-	"\x04type\x18\x02 \x01(\tR\x04type\"@\n" +
+	"\x04type\x18\x02 \x01(\tR\x04type\"c\n" +
 	"\rHostDirSource\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1b\n" +
-	"\thost_path\x18\x02 \x01(\tR\bhostPath\"i\n" +
+	"\thost_path\x18\x02 \x01(\tR\bhostPath\x12!\n" +
+	"\fallowed_root\x18\x03 \x01(\tR\vallowedRoot\"i\n" +
 	"\x14HostDirVolumeSources\x12Q\n" +
 	"\x0evolume_sources\x18\x01 \x03(\v2*.cubelet.services.cubebox.v1.HostDirSourceR\rvolumeSources\"\xb4\x03\n" +
 	"\fVolumeSource\x12N\n" +

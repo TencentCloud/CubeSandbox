@@ -924,6 +924,7 @@ func checkAndGetHostDirVolumeSource(src *types.HostDirVolumeSources, out *cubebo
 		return nil
 	}
 	// Switch enforcement happens earlier in injectHostDirMounts.
+	out.VolumeSource.HostDirVolumes = &cubebox.HostDirVolumeSources{}
 	for _, s := range src.VolumeSources {
 		if s.Name == "" {
 			return errors.New("host_dir volume source name must not be empty")
@@ -931,18 +932,16 @@ func checkAndGetHostDirVolumeSource(src *types.HostDirVolumeSources, out *cubebo
 		if s.HostPath == "" {
 			return fmt.Errorf("host_dir volume source %q: host_path must not be empty", s.Name)
 		}
-		cleaned, err := validateHostPath(s.HostPath)
+		cleaned, allowedRoot, err := validateHostPath(s.HostPath)
 		if err != nil {
 			return fmt.Errorf("host_dir volume source %q: %w", s.Name, err)
 		}
 		s.HostPath = cleaned
-	}
-	out.VolumeSource.HostDirVolumes = &cubebox.HostDirVolumeSources{}
-	for _, s := range src.VolumeSources {
 		out.VolumeSource.HostDirVolumes.VolumeSources = append(out.VolumeSource.HostDirVolumes.VolumeSources,
 			&cubebox.HostDirSource{
-				Name:     s.Name,
-				HostPath: s.HostPath,
+				Name:        s.Name,
+				HostPath:    s.HostPath,
+				AllowedRoot: allowedRoot,
 			})
 	}
 	return nil

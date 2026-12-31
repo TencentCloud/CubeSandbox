@@ -284,6 +284,8 @@ extra_conf:
 
 该开关仅对新创建的沙箱生效；已有沙箱在暂停/恢复和重启后仍保留原有挂载。Kubernetes 部署请在 Helm values 中设置 `hostMount.enabled: true`，见 [Helm 安装](kubernetes/install.md)。
 
+每个允许前缀及其上级目录必须由运维控制，沙箱不能重命名或替换它们。前缀本身可以是符号链接（例如 `/data -> /mnt/ssd/data`），但 hostPath 在前缀以下只要经过符号链接，Cubelet 就会拒绝，因此在前缀内创建的符号链接无法改变挂载目标。升级时请先升级 CubeMaster 再升级 Cubelet：新版 Cubelet 搭配旧版 CubeMaster 时，只接受路径中不含符号链接的前缀。
+
 ## 查看日志
 
 CubeSandbox 有多种日志来源，其中也包括各组件自己的容器内日志。宿主机侧主要有以下两个入口：

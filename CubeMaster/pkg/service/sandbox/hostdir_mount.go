@@ -123,7 +123,7 @@ func injectHostDirMounts(ctx context.Context, req *types.CreateCubeSandboxReq) e
 			return fmt.Errorf("%q entry[%d]: mountPath must be an absolute path, got %q",
 				AnnotationHostDirMount, i, o.MountPath)
 		}
-		cleaned, err := validateHostPath(o.HostPath)
+		cleaned, _, err := validateHostPath(o.HostPath)
 		if err != nil {
 			return fmt.Errorf("%q entry[%d]: %w", AnnotationHostDirMount, i, err)
 		}
@@ -220,17 +220,26 @@ func ensureHostDirVolumeMount(container *types.Container, name string, option Ho
 
 // validateHostPath checks that hostPath falls under one of the configured
 // allowed prefixes (see config.GetAllowedHostMountPrefixes). It resolves
-// ".." to prevent path-traversal bypasses and returns the cleaned path.
-func validateHostPath(hostPath string) (string, error) {
+// ".." to prevent path-traversal bypasses and returns the cleaned path plus
+// the broadest (shortest) matching allowed prefix without trailing slash for
+// Cubelet to anchor its symlink validation on. Cubelet follows symlinks only
+// while opening that anchor, so it must be the outermost matching prefix: a
+// narrower nested prefix lives inside a broader one whose tenants could
+// replace it with a symlink. The choice is independent of config order.
+func validateHostPath(hostPath string) (string, string, error) {
 	allowedPrefixes := config.GetAllowedHostMountPrefixes()
 	cleaned := filepath.Clean(hostPath)
 	check := cleaned + "/"
+	bestPrefix := ""
 	for _, prefix := range allowedPrefixes {
-		if strings.HasPrefix(check, prefix) {
-			return cleaned, nil
+		if strings.HasPrefix(check, prefix) && (bestPrefix == "" || len(prefix) < len(bestPrefix)) {
+			bestPrefix = prefix
 		}
 	}
-	return "", fmt.Errorf("hostPath %q is not within an allowed mount prefix", hostPath)
+	if bestPrefix == "" {
+		return "", "", fmt.Errorf("hostPath %q is not within an allowed mount prefix", hostPath)
+	}
+	return cleaned, strings.TrimSuffix(bestPrefix, "/"), nil
 }
 
 const (

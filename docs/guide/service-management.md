@@ -284,6 +284,8 @@ extra_conf:
 
 This setting only applies to newly created sandboxes; existing sandboxes keep their mounts across pause/resume and restart. On Kubernetes, set `hostMount.enabled: true` in Helm values — see [Helm Install](kubernetes/install.md).
 
+Each allowed prefix and its parent directories must be controlled by the operator: sandboxes must not be able to rename or replace them. The prefix itself may be a symlink (for example `/data -> /mnt/ssd/data`), but Cubelet rejects any hostPath that reaches a symlink below the prefix, so a symlink created inside the prefix cannot redirect a mount. Upgrade CubeMaster before Cubelet: a new Cubelet behind an old CubeMaster only accepts prefixes with no symlinks in their path.
+
 ## Reading logs
 
 CubeSandbox has multiple log sources, including component-specific in-container logs. The two primary host-side entry points are:

@@ -200,6 +200,8 @@ type ExtraConf struct {
 	// bind-mounted into sandboxes. Each entry must be an absolute path
 	// (trailing "/" is optional and will be appended automatically).
 	// A hostPath is allowed if it is under at least one prefix.
+	// Each prefix and its ancestors must be operator controlled; Cubelet
+	// rejects symlinks below the prefix but trusts the prefix path itself.
 	// Default (when empty): ["/data/shared/"].
 	AllowedHostMountPrefixes []string `yaml:"allowed_host_mount_prefixes"`
 }
