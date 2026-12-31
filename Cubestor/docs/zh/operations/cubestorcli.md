@@ -341,9 +341,11 @@ NBD：
 | `--device` | 内核自选空闲 `/dev/nbdN` | 指定设备 |
 | `--timeout` | 内核默认 | 内核超时秒数 |
 | `--blocksize` | 卷的块大小 | 内核逻辑块大小 |
-| `--readonly` | 可写 | 只读挂载 |
+| `--readonly` | 可写 | 通过 `NBD_FLAG_READ_ONLY` 将本次 NBD 挂载设为只读。不指定该选项也不会覆盖服务端的只读策略。 |
 | `--reclaimable` | false | 在守护进程持有文件锁后，通过控制套接字将已挂载的 overlay 卷标记为 `READONLY \| RECLAIMABLE`（须配合 `--readonly`） |
 | `--io-queues` | 配置里的 `io-queues`（默认 4） | 每块设备 NBD 连接数（`1..=128`，运行时上限为 `min(在线 CPU 数, threads)`）。`--nr-io-queues` 相同 |
+
+旧版客户端可能在复用的 `/dev/nbdN` 上留下独立的块设备只读标记。升级 CLI 不会清除该标记。如果读写挂载后仍无法写入，请用 `blockdev --getro /dev/nbdN` 检查设备状态，确认只读策略后再处理。
 
 NVMe：
 

@@ -210,6 +210,7 @@
   "light_flush_unix_control_checks_owner_and_propagates_errors": "轻量刷新校验控制套接字所属进程，兼容旧回复并保留已知及未知错误码对应的 errno 和消息",
   "map_run_slices_split_a_page_that_covers_several_chunks": "跨多个 chunk 的映射页会被切成多段",
   "nbd_binding_round_trips_special_characters": "NBD 绑定信息对特殊字符编解码往返正确",
+  "nbd_readonly_does_not_leak_across_device_reuse": "NBD 只读挂载拒绝写入，同卷或异卷复用同一设备时可恢复读写",
   "nvme_fabrics_connect_format_and_reply_parsing": "NVMe fabrics 连接报文格式与应答解析",
   "parse_client_cmdline_resolves_socket_from_config": "解析客户端 cmdline 时可从配置得到 socket",
   "recorded_listen_accepts_the_tcp_prefix": "记录的 listen 地址接受 tcp:// 前缀",

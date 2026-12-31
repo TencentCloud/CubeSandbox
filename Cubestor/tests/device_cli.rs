@@ -1037,6 +1037,97 @@ impl Drop for TestAttachCleanup {
 }
 
 #[test]
+#[ignore = "requires root and kernel /dev/nbdN"]
+fn nbd_readonly_does_not_leak_across_device_reuse() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let vol = format!("nbd-reuse-{}", std::process::id());
+    let other = format!("{vol}-other");
+    let root = std::env::temp_dir().join(format!("cubestor-{vol}"));
+    fs::create_dir(&root).unwrap();
+    for name in [&vol, &other] {
+        local::create(&root, name, 1 << 20, 0, 4096).unwrap();
+    }
+    let conf = root.join("cubestord.conf");
+    let ctl = root.join("cubestord.ctl");
+    fs::write(
+        &conf,
+        format!(
+            "[common]\ncontrol-socket = {}\nmetrics-listen = off\nlog-level = warn\n\
+             [frontend]\ntype = nbd\nlisten = {}\n\
+             [backend]\ntype = local\ndir = {}\n",
+            ctl.display(),
+            reserve_loopback_port(),
+            root.display()
+        ),
+    )
+    .unwrap();
+    let mut guard = TestAttachCleanup {
+        conf: conf.clone(),
+        vol: vol.clone(),
+        attached: false,
+        ro_dev: None,
+        daemon: spawn_cubestord(&conf, &ctl),
+        root,
+    };
+    // Prefer a high idle slot so parallel auto-assigned attaches won't take
+    // the device between our detach and the next explicit attach.
+    let disk = (0..256)
+        .rev()
+        .map(|i| format!("nbd{i}"))
+        .find(|disk| {
+            let sys = Path::new("/sys/block").join(disk);
+            fs::read_to_string(sys.join("size")).is_ok_and(|s| s.trim() == "0")
+                && !sys.join("pid").exists()
+        })
+        .expect("free NBD device");
+    let dev = format!("/dev/{disk}");
+    let mut buf = Aligned4k::new(4096);
+    buf.as_mut_slice().fill(0x5a);
+    // Reuse the exact kernel device with both the same and a different volume.
+    for (name, readonly) in [(&vol, true), (&vol, false), (&vol, true), (&other, false)] {
+        let mut args = vec!["attach", "--name", name.as_str(), "--device", &dev];
+        if readonly {
+            args.push("--readonly");
+        }
+        let out = cubestorcli(&conf, &args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        guard.vol.clone_from(name);
+        guard.attached = true;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let expected = if readonly {
+            "readonly yes"
+        } else {
+            "readonly no"
+        };
+        assert!(stdout.lines().any(|line| line == expected), "{stdout}");
+        assert_eq!(parse_device(&stdout), dev);
+        let ro = fs::read_to_string(format!("/sys/block/{disk}/ro")).unwrap();
+        assert_eq!(ro.trim(), if readonly { "1" } else { "0" }, "{stdout}");
+        let write = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&dev)
+            .and_then(|mut f| f.write_all(buf.as_slice()));
+        if readonly {
+            let err = write.expect_err("read-only NBD mapping accepted a write");
+            assert!(
+                matches!(
+                    err.raw_os_error(),
+                    Some(libc::EPERM | libc::EACCES | libc::EROFS)
+                ),
+                "{dev}: {err}"
+            );
+        } else {
+            write.unwrap();
+        }
+        let out = cubestorcli(&conf, &["detach", "--device", &dev]);
+        assert!(out.status.success(), "{out:?}");
+        guard.attached = false;
+    }
+}
+
+#[test]
 #[ignore = "requires root and kernel nbd, nvme-fabrics, and ublk_drv"]
 fn cubestor_export_rejects_writable_but_allows_readonly_attachments() {
     for frontend in ["nbd", "nvme", "ublk"] {
