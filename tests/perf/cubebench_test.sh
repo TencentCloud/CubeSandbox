@@ -28,6 +28,59 @@ assert_report_line() {
 tmp_root="$(mktemp -d)"
 trap 'rm -rf "$tmp_root"' EXIT
 
+# Template backend reporting prefers storage_backend, falls back across empty
+# storage_backend to backend, normalizes omitted legacy fields to xfs, and
+# degrades invalid/empty/failing responses to unknown.
+(
+	cubemaster() { printf '%s\n' '{"storage_backend":"cubestor","backend":"xfs"}'; }
+	[ "$(template_backend tpl-1)" = "cubestor" ] || exit 1
+)
+(
+	cubemaster() { printf '%s\n' '{"storage_backend":"  cubestor  "}'; }
+	[ "$(template_backend tpl-1)" = "cubestor" ] || exit 1
+)
+(
+	cubemaster() { printf '%s\n' '{"backend":"jfs"}'; }
+	[ "$(template_backend tpl-1)" = "jfs" ] || exit 1
+)
+(
+	cubemaster() { printf '%s\n' '{"storage_backend":"","backend":"jfs"}'; }
+	[ "$(template_backend tpl-1)" = "jfs" ] || exit 1
+)
+(
+	cubemaster() { printf '%s\n' '{}'; }
+	[ "$(template_backend tpl-1)" = "xfs" ] || exit 1
+)
+(
+	cubemaster() { printf '%s\n' '{"storage_backend":null,"backend":""}'; }
+	[ "$(template_backend tpl-1)" = "xfs" ] || exit 1
+)
+(
+	cubemaster() { printf ''; }
+	[ "$(template_backend tpl-1)" = "unknown" ] || exit 1
+) 2>/dev/null
+(
+	cubemaster() { printf '%s\n' 'null'; }
+	[ "$(template_backend tpl-1)" = "unknown" ] || exit 1
+) 2>/dev/null
+(
+	cubemaster() { printf '%s\n' 'not-json'; }
+	[ "$(template_backend tpl-1)" = "unknown" ] || exit 1
+) 2>/dev/null
+(
+	cubemaster() { printf '%s\n' '{"storage_backend":123}'; }
+	[ "$(template_backend tpl-1)" = "unknown" ] || exit 1
+) 2>/dev/null
+(
+	cubemaster() { printf '%s\n' '{"storage_backend":"bad|name"}'; }
+	[ "$(template_backend tpl-1)" = "unknown" ] || exit 1
+) 2>/dev/null
+(
+	cubemaster() { return 1; }
+	[ "$(template_backend tpl-1)" = "unknown" ] || exit 1
+) 2>/dev/null
+printf 'PASS: template backend reporting\n'
+
 # Args: dir online present then one "cpu:package:core_cpus_list" per on-line CPU.
 make_cpu_sysfs() {
 	local dir="$1" online="$2" present="$3" spec cpu pkg core

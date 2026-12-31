@@ -792,6 +792,7 @@ cmd_run() {
 	fi
 
 	wait_status_to_ready "${CUBE_TEMPLATE_ID}" || exit 1
+	CUBE_TEMPLATE_BACKEND="$(template_backend "${CUBE_TEMPLATE_ID}")"
 
 	# Section titles and measured data are appended to $OUTPUT_MD (truncated at startup)
 
@@ -829,6 +830,7 @@ cmd_run() {
 		echo "|:--|:--|"
 		echo "| Test Image | ${CUBE_TEMPLATE_IMAGE} |"
 		echo "| Template ID | ${CUBE_TEMPLATE_ID} |"
+		echo "| Template Backend | ${CUBE_TEMPLATE_BACKEND} |"
 		echo "| vCPU | 2 |"
 		echo "| Memory | 2000 MiB |"
 		echo "| Writable Layer Size | 1 GiB |"
@@ -1639,6 +1641,44 @@ create_tpl() {
 tpl_info() {
 	# Dump template details for troubleshooting when the build fails or times out
 	cubemaster tpl info --template-id "$1"
+}
+
+template_backend() {
+	# Template info exposes the persisted backend as storage_backend. Older
+	# CubeMaster versions may only return backend, while legacy templates can leave
+	# both empty even though their effective backend is xfs.
+	local raw backend jq_filter
+	if ! raw="$(cubemaster tpl info --template-id "$1" --json 2>/dev/null)"; then
+		color_echo "WARN: could not read template $1 backend; reporting unknown" >&2
+		printf 'unknown\n'
+		return 0
+	fi
+	if [ -z "${raw//[[:space:]]/}" ]; then
+		color_echo "WARN: template $1 info was empty; reporting unknown" >&2
+		printf 'unknown\n'
+		return 0
+	fi
+	jq_filter='
+		if length != 1 or (.[0] | type) != "object" then
+			error("expected single JSON object")
+		else
+			(.[0] | [.storage_backend, .backend]
+				| map(
+					if . == null then empty
+					elif type != "string" then error("backend must be string")
+					else gsub("^\\s+|\\s+$"; "") | select(length > 0)
+					end
+				)
+				| first) // "xfs"
+			| if test("[\\r\\n|]") then error("invalid backend value") else . end
+		end
+	'
+	if ! backend="$(printf '%s' "$raw" | jq -er -s "$jq_filter" 2>/dev/null)"; then
+		color_echo "WARN: template $1 info was not valid JSON; reporting unknown" >&2
+		printf 'unknown\n'
+		return 0
+	fi
+	printf '%s\n' "$backend"
 }
 
 wait_status_to_ready() {
