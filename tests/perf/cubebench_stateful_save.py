@@ -1,0 +1,722 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 Tencent Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Benchmark stateful concurrent Snapshot and Pause batches.
+
+Each sandbox is pinned to one compute node and prepared, outside the measured
+interval, with a durable 128 MiB root-disk file and a resident process holding
+128 MiB of dirty anonymous memory.  Every worker polls remote readiness as soon
+as its own API call returns.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import json
+import math
+import os
+import re
+import shlex
+import socket
+import statistics
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+
+class _SDK:
+    def __getattr__(self, name):
+        from cubesandbox import Sandbox as cls
+
+        return getattr(cls, name)
+
+
+Sandbox = _SDK()
+
+
+MIB = 1024 * 1024
+DEFAULT_METRICS_URL = "http://127.0.0.1:19092/metrics"
+UPLOAD_METRIC = "cubestor_backend_written_bytes_total"
+UPLOAD_SAMPLE_RE = re.compile(
+    rf"^{re.escape(UPLOAD_METRIC)}"
+    r'(?:\{(?:[^"\\}]|"(?:\\.|[^"\\])*")*\})?'
+    r"\s+(\S+)"
+)
+BARRIER_TIMEOUT_S = 60.0
+MIN_SANDBOX_TTL_S = 3600
+SETTLE_CLEANUP_TIMEOUT_S = 60.0
+
+
+def percentile(values: list[float], percent: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    index = math.ceil(len(ordered) * percent / 100) - 1
+    return ordered[max(0, min(len(ordered) - 1, index))]
+
+
+def command_ok(sb, command: str, timeout: float):
+    result = sb.commands.run(command, timeout=timeout)
+    exit_code = getattr(result, "exit_code", 0)
+    if exit_code not in (None, 0):
+        stderr = getattr(result, "stderr", "")
+        raise RuntimeError(f"guest command failed ({exit_code}): {stderr}")
+    return result
+
+
+def prepare_state(sb, size_mib: int, state_dir: str, timeout: float) -> None:
+    """Write durable disk state and start a process holding anonymous memory."""
+    deadline = time.monotonic() + timeout
+    prefix = f"{state_dir.rstrip('/')}/cubebench-{uuid.uuid4().hex}"
+    memory_bytes = size_mib * MIB
+    holder = (
+        "import os,pathlib,time; "
+        f"b=os.urandom({memory_bytes}); "
+        f"pathlib.Path({str(prefix + '.ready')!r}).write_text('ready'); "
+        "time.sleep(86400)"
+    )
+    command = (
+        "set -eu; "
+        f"mkdir -p {shlex.quote(state_dir)}; "
+        f"rm -f {shlex.quote(prefix)}.*; "
+        f"dd if=/dev/urandom of={shlex.quote(prefix + '.disk')} "
+        f"bs=1M count={size_mib} iflag=fullblock conv=fsync status=none; "
+        f"nohup python3 -c {shlex.quote(holder)} </dev/null >/dev/null 2>&1 & "
+        f"echo $! >{shlex.quote(prefix + '.pid')}"
+    )
+    command_ok(sb, command, timeout)
+
+    probe = (
+        f'pid="$(cat {shlex.quote(prefix + ".pid")} 2>/dev/null || true)"; '
+        f'if test -s {shlex.quote(prefix + ".ready")} '
+        '&& [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then '
+        "echo ready; "
+        'elif [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then '
+        "echo dead; "
+        "else echo pending; fi"
+    )
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"state holder did not become ready: {sb.sandbox_id}")
+        probe_timeout = min(10.0, max(1.0, remaining))
+        try:
+            result = command_ok(sb, probe, probe_timeout)
+        except Exception:  # noqa: BLE001 - transient SDK command errors are retried
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"state holder did not become ready: {sb.sandbox_id}"
+                )
+            time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
+            continue
+
+        state = getattr(result, "stdout", "").strip()
+        if state == "ready":
+            return
+        if state == "dead":
+            raise RuntimeError(
+                f"state holder exited before becoming ready: {sb.sandbox_id}"
+            )
+        now = time.monotonic()
+        if now >= deadline:
+            raise TimeoutError(f"state holder did not become ready: {sb.sandbox_id}")
+        time.sleep(min(0.2, max(0.0, deadline - now)))
+
+
+def mysql(sql: str) -> list[list[str]]:
+    container = os.environ.get("CUBE_MYSQL_CONTAINER", "cube-sandbox-mysql")
+    proc = subprocess.run(
+        [
+            "docker",
+            "exec",
+            "-i",
+            container,
+            "sh",
+            "-c",
+            'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -u"$MYSQL_USER" "$MYSQL_DATABASE" -N -B',
+        ],
+        input=sql + ";\n",
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if proc.returncode:
+        raise RuntimeError(f"mysql query failed: {proc.stderr.strip()}")
+    return [line.split("\t") for line in proc.stdout.splitlines() if line]
+
+
+def safe_id(value: str) -> str:
+    if not value or any(
+        c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:-"
+        for c in value
+    ):
+        raise ValueError(f"invalid identifier: {value!r}")
+    return value
+
+
+def _remote_status_from_rows(rows: list[list[str]], request_id: str) -> str:
+    if not rows:
+        return ""
+    row = rows[0] + ["", ""]
+    backend = row[0].strip().lower()
+    remote_status = row[1].strip().lower()
+    if not remote_status and backend == "xfs":
+        raise RuntimeError(
+            f"remote publication unavailable for local-only backend {backend!r}: {request_id}"
+        )
+    return remote_status
+
+
+def snapshot_remote_status(snapshot_id: str) -> str:
+    rows = mysql(
+        "SELECT backend, remote_status FROM t_cube_snapshot "
+        f"WHERE snapshot_id='{safe_id(snapshot_id)}' LIMIT 1"
+    )
+    return _remote_status_from_rows(rows, snapshot_id)
+
+
+def pause_remote_status(sandbox_id: str) -> str:
+    rows = mysql(
+        "SELECT backend, remote_status FROM t_cube_pause_snapshot "
+        f"WHERE sandbox_id='{safe_id(sandbox_id)}' ORDER BY id DESC LIMIT 1"
+    )
+    return _remote_status_from_rows(rows, sandbox_id)
+
+
+def _local_ips() -> set[str]:
+    ips: set[str] = set()
+    try:
+        proc = subprocess.run(
+            ["ip", "-o", "addr", "show"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                parts = line.split()
+                for idx, token in enumerate(parts):
+                    if token in ("inet", "inet6") and idx + 1 < len(parts):
+                        ips.add(parts[idx + 1].split("/", 1)[0])
+            if ips:
+                return ips
+    except OSError:
+        pass
+    try:
+        proc = subprocess.run(
+            ["hostname", "-I"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0:
+            ips.update(proc.stdout.split())
+    except OSError:
+        pass
+    return ips
+
+
+def is_local_node_ip(node_ip: str) -> bool:
+    if node_ip.strip().lower() == "localhost":
+        return True
+    try:
+        addr = ipaddress.ip_address(node_ip)
+    except ValueError:
+        return False
+    if addr.is_loopback:
+        return True
+    local = _local_ips()
+    if local:
+        return str(addr) in local
+    family = socket.AF_INET6 if addr.version == 6 else socket.AF_INET
+    try:
+        with socket.socket(family, socket.SOCK_DGRAM) as sock:
+            sock.bind((str(addr), 0))
+        return True
+    except OSError:
+        return False
+
+
+def resolve_metrics_url(metrics_url: str | None, node_ip: str) -> str:
+    """Resolve the Cubestor Prometheus endpoint safely for single- and multi-node runs.
+
+    When --metrics-url is omitted, only default to local 127.0.0.1:19092 if the
+    pinned node IP belongs to this host; otherwise leave upload bytes unavailable
+    so a control-node daemon is not mistaken for the remote compute node.
+    """
+    if metrics_url is not None:
+        return metrics_url
+    if is_local_node_ip(node_ip):
+        return DEFAULT_METRICS_URL
+    print(
+        f"WARN: pinned node {node_ip} is not local and --metrics-url was not set; "
+        "uploaded bytes will be left blank (set CUBE_BENCH_CUBESTOR_METRICS_URL "
+        "to the compute node's Cubestor /metrics endpoint to record them)",
+        file=sys.stderr,
+    )
+    return ""
+
+
+def uploaded_bytes(url: str) -> int | None:
+    if not url:
+        return None
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        print(
+            f"WARN: unsupported metrics URL {url!r}; only http/https endpoints are allowed",
+            file=sys.stderr,
+        )
+        return None
+    try:
+        with urllib.request.urlopen(url, timeout=5) as response:
+            body = response.read().decode("utf-8", "replace")
+        total = 0.0
+        found = False
+        for line in body.splitlines():
+            match = UPLOAD_SAMPLE_RE.match(line)
+            if not match:
+                continue
+            value = float(match.group(1))
+            if not math.isfinite(value):
+                continue
+            total += value
+            found = True
+        return round(total) if found else None
+    except Exception as exc:  # noqa: BLE001 - metric failures degrade to unavailable
+        print(f"WARN: cannot read upload metric from {url}: {exc}", file=sys.stderr)
+        return None
+
+
+def wait_remote_ready(
+    status_fn, request_id: str, row: dict, deadline: float, poll_s: float
+) -> None:
+    intervals: list[float] = []
+    previous = time.monotonic()
+    try:
+        while True:
+            status = status_fn(request_id)
+            now = time.monotonic()
+            if status == "ready":
+                row["remote_ready_s"] = now
+                row["remote_ready_at_ms"] = now * 1000
+                row["remote_ready_ms"] = (now - row["call_started_s"]) * 1000
+                row["post_return_wait_ms"] = (now - row["api_returned_s"]) * 1000
+                return
+            if status == "failed":
+                raise RuntimeError(f"remote publication failed: {request_id}")
+            if now >= deadline:
+                raise TimeoutError(
+                    f"remote publication timed out: {request_id} ({status})"
+                )
+            time.sleep(min(poll_s, max(0.0, deadline - now)))
+            current = time.monotonic()
+            intervals.append((current - previous) * 1000)
+            previous = current
+    finally:
+        row["poll_intervals_ms"] = intervals
+
+
+def wait_remote_settled(snapshot_id: str, timeout: float, poll_s: float) -> None:
+    """Wait briefly for async remote publish to settle before deleting a snapshot.
+
+    CubeMaster rejects DeleteSnapshot with 130409 Conflict while remote_status
+    is still pending or inprogress.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            status = snapshot_remote_status(snapshot_id)
+        except Exception:  # noqa: BLE001 - cleanup must still attempt delete
+            return
+        if status in ("", "ready", "failed"):
+            return
+        now = time.monotonic()
+        if now >= deadline:
+            print(
+                f"WARN: snapshot {snapshot_id} remote_status={status!r} did not settle before delete",
+                file=sys.stderr,
+            )
+            return
+        time.sleep(min(poll_s, max(0.0, deadline - now)))
+
+
+def is_timeout_error(exc: Exception) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    text = repr(exc).lower()
+    return any(
+        needle in text
+        for needle in ("timeout", "timed out", "http 408", "deadline exceeded")
+    )
+
+
+def summarize(values: list[float]) -> dict:
+    return {
+        "avg": statistics.mean(values) if values else None,
+        "p95": percentile(values, 95),
+        "max": max(values) if values else None,
+    }
+
+
+def save_result(path: Path, result: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(result, indent=2) + "\n")
+    tmp.replace(path)
+
+
+def run_batch(args, operation: str, concurrency: int) -> dict:
+    rows = [
+        {"index": i, "poll_interval_ms": args.poll_interval * 1000}
+        for i in range(concurrency)
+    ]
+    sandboxes: list = [None] * concurrency
+    sandbox_ttl = max(
+        MIN_SANDBOX_TTL_S,
+        math.ceil(args.setup_timeout + args.ready_timeout + 300),
+    )
+
+    def setup(i: int) -> None:
+        sb = Sandbox.create(
+            args.template,
+            timeout=sandbox_ttl,
+            distribution_scope=[args.node_ip],
+        )
+        sandboxes[i] = sb
+        rows[i]["sandbox_id"] = sb.sandbox_id
+        prepare_state(sb, args.state_mib, args.state_dir, args.setup_timeout)
+
+    def cleanup_one(row: dict, sb) -> None:
+        if sb is None:
+            return
+        try:
+            sb.kill()
+        except Exception as exc:  # noqa: BLE001 - SDK/cleanup failures must be recorded
+            row.setdefault("cleanup_errors", []).append(f"kill: {exc}")
+            print(
+                f"WARN: cleanup kill failed for {sb.sandbox_id}: {exc}",
+                file=sys.stderr,
+            )
+        snapshot_id = row.get("snapshot_id")
+        if snapshot_id:
+            if row.get("status") != "success":
+                wait_remote_settled(
+                    snapshot_id,
+                    min(args.ready_timeout, SETTLE_CLEANUP_TIMEOUT_S),
+                    args.poll_interval,
+                )
+            try:
+                Sandbox.delete_snapshot(snapshot_id)
+            except Exception as exc:  # noqa: BLE001 - SDK/cleanup failures must be recorded
+                row.setdefault("cleanup_errors", []).append(
+                    f"snapshot delete: {exc}"
+                )
+                print(
+                    f"WARN: cleanup snapshot delete failed for {snapshot_id}: {exc}",
+                    file=sys.stderr,
+                )
+
+    # Neither sandbox creation nor state preparation is part of save timing.
+    try:
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            futures = [pool.submit(setup, i) for i in range(concurrency)]
+            for i, future in enumerate(futures):
+                try:
+                    future.result()
+                except Exception as exc:  # noqa: BLE001 - SDK/setup failures must be recorded
+                    rows[i]["status"] = "failed"
+                    rows[i]["failure_kind"] = "failed"
+                    rows[i]["failure_stage"] = "setup"
+                    rows[i]["error"] = repr(exc)
+                    print(
+                        f"WARN: {operation} c={concurrency} req={i} setup failed: {exc}",
+                        file=sys.stderr,
+                    )
+
+        if any(row.get("error") for row in rows):
+            for row in rows:
+                if not row.get("error"):
+                    row["status"] = "failed"
+                    row["failure_kind"] = "failed"
+                    row["failure_stage"] = "setup"
+                    row["error"] = "batch cancelled because peer setup failed"
+            return finish_batch(args, operation, concurrency, rows, None, None)
+
+        barrier = threading.Barrier(concurrency + 1)
+        metric_before = uploaded_bytes(args.metrics_url)
+        metric_started_s = time.monotonic()
+
+        def save(i: int) -> None:
+            row, sb = rows[i], sandboxes[i]
+            try:
+                barrier.wait(timeout=BARRIER_TIMEOUT_S)
+            except threading.BrokenBarrierError as exc:
+                row["status"] = "failed"
+                row["failure_kind"] = "failed"
+                row["failure_stage"] = "barrier"
+                row["error"] = repr(exc)
+                return
+
+            started = time.monotonic()
+            row["call_started_s"] = started
+            row["call_started_at_ms"] = started * 1000
+            try:
+                if operation == "snapshot":
+                    result = sb.create_snapshot(
+                        name="stateful-" + uuid.uuid4().hex[:12]
+                    )
+                    request_id = result.snapshot_id
+                    row["snapshot_id"] = request_id
+                    status_fn = snapshot_remote_status
+                else:
+                    sb.pause(timeout=args.ready_timeout, interval=0.05)
+                    request_id = sb.sandbox_id
+                    status_fn = pause_remote_status
+                returned = time.monotonic()
+                row["api_returned_s"] = returned
+                row["api_returned_at_ms"] = returned * 1000
+                row["api_latency_ms"] = (returned - started) * 1000
+                wait_remote_ready(
+                    status_fn,
+                    request_id,
+                    row,
+                    started + args.ready_timeout,
+                    args.poll_interval,
+                )
+                row["status"] = "success"
+                # A persisted request-correlated capture duration is not available
+                # on every deployment. Keep it explicitly null rather than using
+                # API latency as a substitute.
+                row["local_capture_ms"] = None
+            except Exception as exc:  # noqa: BLE001 - SDK/save failures must be recorded
+                kind = "timeout" if is_timeout_error(exc) else "failed"
+                row["status"] = kind
+                row["failure_kind"] = kind
+                row["failure_stage"] = "save"
+                row["error"] = repr(exc)
+                print(
+                    f"WARN: {operation} c={concurrency} req={i} {kind}: {exc}",
+                    file=sys.stderr,
+                )
+
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            futures = [pool.submit(save, i) for i in range(concurrency)]
+            try:
+                barrier.wait(timeout=BARRIER_TIMEOUT_S)
+            except BaseException:
+                barrier.abort()
+                raise
+            for future in futures:
+                future.result()
+
+        metric_after = uploaded_bytes(args.metrics_url)
+        metric_finished_s = time.monotonic()
+        return finish_batch(
+            args,
+            operation,
+            concurrency,
+            rows,
+            metric_before,
+            metric_after,
+            metric_started_s,
+            metric_finished_s,
+        )
+    finally:
+        # Cleanup happens after all measured timestamps and metric reads.
+        with ThreadPoolExecutor(max_workers=concurrency) as pool:
+            cleanup_futures = [
+                pool.submit(cleanup_one, row, sb) for row, sb in zip(rows, sandboxes)
+            ]
+            for future in cleanup_futures:
+                future.result()
+
+
+def _row_remote_ready_s(row: dict) -> float | None:
+    if "remote_ready_s" in row and row["remote_ready_s"] is not None:
+        return row["remote_ready_s"]
+    if "remote_ready_at_ms" in row and row["remote_ready_at_ms"] is not None:
+        return row["remote_ready_at_ms"] / 1000
+    return None
+
+
+def finish_batch(
+    args,
+    operation: str,
+    concurrency: int,
+    rows: list[dict],
+    before,
+    after,
+    metric_started_s: float | None = None,
+    metric_finished_s: float | None = None,
+) -> dict:
+    success = [row for row in rows if row.get("status") == "success"]
+    failed = sum(row.get("failure_kind") == "failed" for row in rows)
+    timed_out = sum(row.get("failure_kind") == "timeout" for row in rows)
+    complete = len(success) == concurrency
+    first_started = min(
+        (r["call_started_s"] for r in rows if "call_started_s" in r), default=None
+    )
+    last_api = max(
+        (r["api_returned_s"] for r in success if "api_returned_s" in r), default=None
+    )
+    ready_times = [
+        ts for r in success if (ts := _row_remote_ready_s(r)) is not None
+    ]
+    last_ready = max(ready_times, default=None)
+    api_batch_ms = (
+        (last_api - first_started) * 1000
+        if complete and first_started is not None and last_api is not None
+        else None
+    )
+    ready_batch_ms = (
+        (last_ready - first_started) * 1000
+        if complete and first_started is not None and last_ready is not None
+        else None
+    )
+    delta = (
+        after - before
+        if before is not None and after is not None and after >= before
+        else None
+    )
+    api_values = [r["api_latency_ms"] for r in success]
+    ready_values = [r["remote_ready_ms"] for r in success]
+    wait_values = [r["post_return_wait_ms"] for r in success]
+    return {
+        "operation": operation,
+        "concurrency": concurrency,
+        "requested": concurrency,
+        "success": len(success),
+        "failed": failed,
+        "timed_out": timed_out,
+        "complete": complete,
+        "api_batch_ms": api_batch_ms,
+        "remote_ready_batch_ms": ready_batch_ms,
+        "api_throughput_s": (
+            concurrency * 1000 / api_batch_ms
+            if api_batch_ms is not None and api_batch_ms > 0
+            else None
+        ),
+        "remote_ready_throughput_s": (
+            concurrency * 1000 / ready_batch_ms
+            if ready_batch_ms is not None and ready_batch_ms > 0
+            else None
+        ),
+        "upload_metric_before_bytes": before,
+        "upload_metric_after_bytes": after,
+        "uploaded_bytes": delta,
+        "upload_metric_started_at_ms": (
+            metric_started_s * 1000 if metric_started_s is not None else None
+        ),
+        "upload_metric_finished_at_ms": (
+            metric_finished_s * 1000 if metric_finished_s is not None else None
+        ),
+        "api_latency_ms": summarize(api_values),
+        "remote_ready_ms": summarize(ready_values),
+        "post_return_wait_ms": summarize(wait_values),
+        "requests": rows,
+        "poll_interval_ms": args.poll_interval * 1000,
+        "local_capture_note": "unavailable without request-correlated node stage markers",
+    }
+
+
+def fmt(value, suffix: str = "") -> str:
+    return "-" if value is None else f"{value:.1f}{suffix}"
+
+
+def print_row(batch: dict) -> None:
+    api = batch["api_latency_ms"]
+    ready = batch["remote_ready_ms"]
+    wait = batch["post_return_wait_ms"]
+    fields = [
+        str(batch["concurrency"]),
+        batch["operation"].title(),
+        str(batch["success"]),
+        str(batch["failed"]),
+        str(batch["timed_out"]),
+        fmt(api["avg"], "ms"),
+        fmt(api["p95"], "ms"),
+        fmt(ready["avg"], "ms"),
+        fmt(ready["p95"], "ms"),
+        fmt(wait["avg"], "ms"),
+        fmt(batch["api_batch_ms"], "ms"),
+        fmt(batch["remote_ready_batch_ms"], "ms"),
+        fmt(batch["api_throughput_s"], "/s"),
+        fmt(batch["remote_ready_throughput_s"], "/s"),
+        str(batch["uploaded_bytes"]) if batch["uploaded_bytes"] is not None else "-",
+        "-",  # local capture: intentionally blank when markers are unavailable
+    ]
+    print(" ".join(fields), flush=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("template")
+    parser.add_argument("--node-ip", required=True)
+    parser.add_argument("--concurrency", type=int, nargs="+", default=[1, 2, 4, 8, 16])
+    parser.add_argument("--state-mib", type=int, default=128)
+    parser.add_argument("--state-dir", default="/var/tmp/cubebench-state")
+    parser.add_argument("--poll-interval", type=float, default=0.3)
+    parser.add_argument("--ready-timeout", type=float, default=600)
+    parser.add_argument("--setup-timeout", type=float, default=600)
+    parser.add_argument(
+        "--metrics-url",
+        default=None,
+        help=(
+            "Cubestor Prometheus /metrics endpoint on the pinned compute node. "
+            f"Defaults to {DEFAULT_METRICS_URL} when --node-ip is local; "
+            "pass empty string to disable."
+        ),
+    )
+    parser.add_argument("--out", required=True)
+    args = parser.parse_args(argv)
+    if (
+        args.state_mib <= 0
+        or not (args.poll_interval > 0 and math.isfinite(args.poll_interval))
+        or not (args.ready_timeout > 0 and math.isfinite(args.ready_timeout))
+        or not (args.setup_timeout > 0 and math.isfinite(args.setup_timeout))
+        or any(c <= 0 for c in args.concurrency)
+    ):
+        parser.error(
+            "state size, polling interval, timeouts, and concurrency must be finite and positive"
+        )
+    if not args.state_dir or not args.state_dir.startswith("/"):
+        parser.error("--state-dir must be a non-empty absolute path")
+
+    args.metrics_url = resolve_metrics_url(args.metrics_url, args.node_ip)
+
+    result = {
+        "suite": "stateful-concurrent-save",
+        "started": time.strftime("%FT%T%z"),
+        "config": dict(vars(args)),
+        "batches": [],
+    }
+    out = Path(args.out)
+    rc = 0
+    try:
+        for operation in ("snapshot", "pause"):
+            for concurrency in args.concurrency:
+                print(f"RUN: {operation} concurrency={concurrency}", file=sys.stderr)
+                batch = run_batch(args, operation, concurrency)
+                result["batches"].append(batch)
+                save_result(out, result)
+                print_row(batch)
+                if not batch["complete"]:
+                    rc = 1
+    finally:
+        result["finished"] = time.strftime("%FT%T%z")
+        save_result(out, result)
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

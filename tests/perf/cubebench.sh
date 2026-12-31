@@ -91,6 +91,7 @@
 #   4.4  Rollback
 #   4.5  Clone
 #   4.6  Pause / Resume
+#   4.7  Stateful Concurrent Snapshot / Pause
 #
 # Environment variables (run subcommand), all optional:
 #   CUBE_TEMPLATE_IMAGE   test image, default cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:latest
@@ -127,6 +128,13 @@
 #   CUBE_BENCH_MVM_MAX    hard cap on total sandboxes the memory-density sweep (3.3) will create,
 #                         default 2000; stops the sweep before the host OOMs even if creation only
 #                         trickles instead of cleanly stalling
+#   CUBE_BENCH_STATEFUL_NODE_IP  compute-node IP used by section 4.7; required for that section
+#   CUBE_BENCH_CUBESTOR_METRICS_URL  Cubestor Prometheus endpoint on the pinned compute node for
+#                         section 4.7 upload bytes; defaults to http://127.0.0.1:19092/metrics only
+#                         when CUBE_BENCH_STATEFUL_NODE_IP is local, otherwise left blank unless set;
+#                         set empty to disable explicitly
+#   CUBE_MYSQL_CONTAINER  Docker container name for CubeMaster MySQL used by section 4.7,
+#                         default cube-sandbox-mysql
 #
 # Example:
 #   # full report on a single-host deployment, from the repository root
@@ -428,7 +436,7 @@ QUOTA_MIN_MVM=2000
 # ---------------------------------------------------------------------------
 # Section registry: every benchmark section can be selected individually
 # ---------------------------------------------------------------------------
-ALL_SECTIONS="3.2 3.3 4.1 4.2 4.3 4.4 4.5 4.6"
+ALL_SECTIONS="3.2 3.3 4.1 4.2 4.3 4.4 4.5 4.6 4.7"
 
 section_title() {
 	case "$1" in
@@ -440,6 +448,7 @@ section_title() {
 	4.4) echo "4.4 Rollback" ;;
 	4.5) echo "4.5 Clone" ;;
 	4.6) echo "4.6 Pause / Resume" ;;
+	4.7) echo "4.7 Stateful Concurrent Snapshot / Pause" ;;
 	esac
 }
 
@@ -453,6 +462,7 @@ section_summary() {
 	4.4) echo "time to roll back to a Snapshot." ;;
 	4.5) echo "time to clone a sandbox." ;;
 	4.6) echo "time to pause and resume a sandbox." ;;
+	4.7) echo "stateful Snapshot and Pause API latency, remote-ready latency, batch throughput and uploaded bytes at concurrency 1, 2, 4, 8 and 16." ;;
 	esac
 }
 
@@ -494,6 +504,7 @@ run_section() {
 		4.4) section_4_4 ;;
 		4.5) section_4_5 ;;
 		4.6) section_4_6 ;;
+		4.7) section_4_7 ;;
 		esac
 	} 2>&"${tee_fd:-2}" || rc=$?
 	if [ -n "$tee_fd" ]; then
@@ -1061,6 +1072,69 @@ section_4_6() {
 	emit_section_table "$failed" "$total" "$DATA_TXT" \
 		"| Concurrency | Rounds | wall avg (Pause) | wall min | wall p95 | wall max | per-pause avg | wall avg (Resume) | wall min | wall p95 | wall max | per-resume avg |" \
 		"|:---:|:----:|--------:|--------:|--------:|--------:|-------------:|--------:|--------:|--------:|--------:|--------------:|"
+}
+
+section_4_7() {
+	local node_ip="${CUBE_BENCH_STATEFUL_NODE_IP:-}"
+	if [ -z "$node_ip" ]; then
+		SECTION_FAIL_REASON="CUBE_BENCH_STATEFUL_NODE_IP is required to pin every stateful sandbox to one compute node"
+		return 1
+	fi
+
+	local mysql_container="${CUBE_MYSQL_CONTAINER:-cube-sandbox-mysql}"
+	require_cmds docker || {
+		SECTION_FAIL_REASON="section 4.7 requires docker access to the local CubeMaster MySQL container"
+		return 1
+	}
+	if ! docker inspect "$mysql_container" >/dev/null 2>&1; then
+		SECTION_FAIL_REASON="cannot access MySQL container ${mysql_container}; run section 4.7 on the control node"
+		return 1
+	fi
+
+	prepare_snapshot_bench || return 1
+	env_reset || return 1
+
+	local out_dir out_base result_json
+	out_dir="$(dirname "$OUTPUT_MD")"
+	out_base="$(basename "$OUTPUT_MD")"
+	result_json="${out_dir}/${out_base%.*}-stateful-save.json"
+
+	local -a metrics_args=()
+	if [ "${CUBE_BENCH_CUBESTOR_METRICS_URL+set}" = "set" ]; then
+		metrics_args=(--metrics-url "$CUBE_BENCH_CUBESTOR_METRICS_URL")
+	fi
+
+	: >"$DATA_TXT"
+	# One invocation runs exactly ten batches: Snapshot and Pause at 1,2,4,8,16.
+	# Setup writes/flushes 128 MiB and faults/holds 128 MiB before the batch barrier,
+	# so none of that preparation contributes to the measured save intervals.
+	local bench_rc=0
+	python "${REPO_ROOT}/tests/perf/cubebench_stateful_save.py" \
+		"${CUBE_TEMPLATE_ID}" --node-ip "$node_ip" \
+		--concurrency 1 2 4 8 16 ${metrics_args[@]+"${metrics_args[@]}"} \
+		--out "$result_json" >"$DATA_TXT" || bench_rc=$?
+	if [ "$bench_rc" -ne 0 ]; then
+		color_echo "WARN: one or more stateful save batches failed; incomplete batches have blank batch timings and throughput" >&2
+		if ! "${PYTHON_BIN}" "${TO_MD}" "$DATA_TXT" >/dev/null 2>&1; then
+			SECTION_FAIL_REASON="stateful save benchmark failed before producing any batch rows, see the terminal output"
+			return 1
+		fi
+	fi
+
+	emit_table "$DATA_TXT" \
+		"| Concurrency | Operation | Success | Failed | Timeout | API avg | API p95 | Remote ready avg | Remote ready p95 | Post-return wait avg | API batch | Ready batch | API throughput | Ready throughput | Uploaded bytes | Local capture |" \
+		"|:-----------:|:---------:|--------:|-------:|--------:|--------:|--------:|-----------------:|-----------------:|---------------------:|----------:|------------:|---------------:|-----------------:|---------------:|--------------:|"
+	if [ "$bench_rc" -ne 0 ]; then
+		{
+			echo "> Partial: at least one batch failed or timed out. Incomplete batches report success/failure/timeout counts but intentionally leave whole-batch timings and throughput blank."
+			echo ""
+		} | tee -a "$OUTPUT_MD"
+	fi
+	{
+		echo "> Per-request monotonic timestamps, polling intervals, errors, and raw metrics are stored in \`${result_json}\`. Local capture is left blank because this deployment does not expose request-correlated capture-stage timing; API latency is not substituted. Uploaded bytes are the batch delta of \`cubestor_backend_written_bytes_total\` and require an otherwise idle compute node."
+		echo ""
+	} | tee -a "$OUTPUT_MD"
+	return 0
 }
 
 # ---------------------------------------------------------------------------

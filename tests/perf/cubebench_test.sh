@@ -193,3 +193,135 @@ CPU_SYSFS_DIR="${tmp_root}/does-not-exist"
 run_print_test_env
 assert_report_line '| CPU Config | 8 logical CPUs (1 socket, 4 cores/socket, 2 threads/core); On-line CPU(s) list: 0-7 |' "$report"
 printf 'PASS: missing sysfs lscpu fallback report\n'
+
+# ---- Section 4.7 stateful concurrent save integration checks ----
+
+if [ "$(parse_sections 4.7)" != "4.7" ]; then
+	printf 'FAIL: parse_sections 4.7\n' >&2
+	exit 1
+fi
+case " $(parse_sections 4) " in
+*" 4.7 "*) ;;
+*)
+	printf 'FAIL: parse_sections 4 did not include 4.7\n' >&2
+	exit 1
+	;;
+esac
+printf 'PASS: section 4.7 registration\n'
+
+# Precondition checks must fail fast before creating venv or resetting cluster.
+# shellcheck disable=SC2030,SC2031,SC2034,SC2317 # Subshell stubs sourced globals/helpers.
+(
+	set +e +u +o pipefail
+	prep_called=0
+	reset_called=0
+	prepare_snapshot_bench() { prep_called=1; return 0; }
+	env_reset() { reset_called=1; return 0; }
+	unset CUBE_BENCH_STATEFUL_NODE_IP
+	SECTION_FAIL_REASON=""
+	if section_4_7; then
+		printf 'FAIL: section_4_7 should fail without CUBE_BENCH_STATEFUL_NODE_IP\n' >&2
+		exit 1
+	fi
+	if [ "$prep_called" -ne 0 ] || [ "$reset_called" -ne 0 ]; then
+		printf 'FAIL: section_4_7 called prepare/reset before checking CUBE_BENCH_STATEFUL_NODE_IP\n' >&2
+		exit 1
+	fi
+	case "$SECTION_FAIL_REASON" in
+	*CUBE_BENCH_STATEFUL_NODE_IP*) ;;
+	*)
+		printf 'FAIL: unexpected SECTION_FAIL_REASON: %s\n' "$SECTION_FAIL_REASON" >&2
+		exit 1
+		;;
+	esac
+)
+printf 'PASS: section 4.7 fails fast without node IP\n'
+
+# Partial batch failure must emit table + Partial note and return 0 (not skipped),
+# invoke venv python (not host PYTHON_BIN), keep dotted parent dir intact for JSON,
+# and omit --metrics-url when CUBE_BENCH_CUBESTOR_METRICS_URL is unset.
+# shellcheck disable=SC2030,SC2031,SC2034,SC2317 # Subshell stubs sourced globals/helpers.
+(
+	set +e +u +o pipefail
+	s47_dir="${tmp_root}/v1.0.dir"
+	mkdir -p "$s47_dir"
+	OUTPUT_MD="${s47_dir}/report"
+	: >"$OUTPUT_MD"
+	DATA_TXT="${s47_dir}/data.txt"
+	TO_MD="${s47_dir}/to_md.py"
+	write_to_md_py "$TO_MD"
+	CUBE_TEMPLATE_ID="tpl-test"
+	CUBE_BENCH_STATEFUL_NODE_IP="10.0.0.2"
+	unset CUBE_BENCH_CUBESTOR_METRICS_URL
+	PYTHON_BIN="/usr/bin/python3"
+	args_log="${s47_dir}/python_args.txt"
+
+	prepare_snapshot_bench() { return 0; }
+	env_reset() { return 0; }
+	require_cmds() { return 0; }
+	docker() { return 0; }
+	python() {
+		printf '%s\n' "$@" >"$args_log"
+		printf '1 Snapshot 1 0 0 10.0ms 10.0ms 20.0ms 20.0ms 10.0ms 10.0ms 20.0ms 100.0/s 50.0/s 128 -\n'
+		printf '2 Snapshot 1 1 0 10.0ms 10.0ms 20.0ms 20.0ms 10.0ms - - - - - -\n'
+		return 1
+	}
+
+	if ! section_4_7 >/dev/null 2>&1; then
+		printf 'FAIL: section_4_7 partial batch must return 0 so report is not marked skipped\n' >&2
+		exit 1
+	fi
+	if grep -Fxq -- '--metrics-url' "$args_log"; then
+		printf 'FAIL: section_4_7 should omit --metrics-url when CUBE_BENCH_CUBESTOR_METRICS_URL is unset\n' >&2
+		exit 1
+	fi
+	assert_report_line "${s47_dir}/report-stateful-save.json" "$args_log" || exit 1
+	assert_report_line '| 1 | Snapshot | 1 | 0 | 0 | 10.0ms | 10.0ms | 20.0ms | 20.0ms | 10.0ms | 10.0ms | 20.0ms | 100.0/s | 50.0/s | 128 | - |' "$OUTPUT_MD" || exit 1
+	assert_report_line '> Partial: at least one batch failed or timed out. Incomplete batches report success/failure/timeout counts but intentionally leave whole-batch timings and throughput blank.' "$OUTPUT_MD" || exit 1
+)
+printf 'PASS: section 4.7 partial report and dotted output path\n'
+
+# Explicit empty CUBE_BENCH_CUBESTOR_METRICS_URL must be forwarded as --metrics-url "".
+# Crash before any parsable row must return 1 with SECTION_FAIL_REASON set.
+# shellcheck disable=SC2030,SC2031,SC2034,SC2317 # Subshell stubs sourced globals/helpers.
+(
+	set +e +u +o pipefail
+	s47_dir="${tmp_root}/s47-crash"
+	mkdir -p "$s47_dir"
+	OUTPUT_MD="${s47_dir}/report.md"
+	: >"$OUTPUT_MD"
+	DATA_TXT="${s47_dir}/data.txt"
+	TO_MD="${s47_dir}/to_md.py"
+	write_to_md_py "$TO_MD"
+	CUBE_TEMPLATE_ID="tpl-test"
+	CUBE_BENCH_STATEFUL_NODE_IP="10.0.0.2"
+	CUBE_BENCH_CUBESTOR_METRICS_URL=""
+	args_log="${s47_dir}/python_args.txt"
+
+	prepare_snapshot_bench() { return 0; }
+	env_reset() { return 0; }
+	require_cmds() { return 0; }
+	docker() { return 0; }
+	python() {
+		printf '%s\n' "$@" >"$args_log"
+		return 2
+	}
+
+	SECTION_FAIL_REASON=""
+	if section_4_7 >/dev/null 2>&1; then
+		printf 'FAIL: section_4_7 crash with zero rows should return non-zero\n' >&2
+		exit 1
+	fi
+	if ! grep -Fxq -- '--metrics-url' "$args_log"; then
+		printf 'FAIL: section_4_7 did not forward explicit empty --metrics-url\n' >&2
+		exit 1
+	fi
+	if [ -z "$SECTION_FAIL_REASON" ]; then
+		printf 'FAIL: section_4_7 crash with zero rows did not set SECTION_FAIL_REASON\n' >&2
+		exit 1
+	fi
+)
+printf 'PASS: section 4.7 explicit empty metrics URL and crash handling\n'
+
+# shellcheck disable=SC2031 # PYTHON_BIN was only overridden inside a test subshell.
+"${PYTHON_BIN:-python3}" -m unittest "${SCRIPT_DIR}/test_stateful_save_bench.py"

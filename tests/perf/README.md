@@ -18,7 +18,7 @@
 make -C examples/cube-bench
 ```
 
-4.x 测试需要 `python3-venv`，脚本会在临时虚拟环境中安装本仓库的 Python SDK。运行机还需要能访问 CubeAPI、CubeProxy 和 CubeMaster，并安装 `cubemastercli`。
+4.x 测试需要 `python3-venv`，脚本会在临时虚拟环境中安装本仓库的 Python SDK。运行机还需要能访问 CubeAPI、CubeProxy 和 CubeMaster，并安装 `cubemastercli`。4.7 还需在控制节点运行，以通过本机 Docker MySQL 容器（默认 `CUBE_MYSQL_CONTAINER=cube-sandbox-mysql`）观察每个保存记录的 `remote_status`；未设置 `CUBE_BENCH_STATEFUL_NODE_IP` 时运行第 4 章会自动跳过 4.7，结果明细会写入与报告同目录的 `*-stateful-save.json`。
 
 测试会创建大量沙箱。应按 `cubebench.sh` 文件开头的说明提高各 Cubelet 节点的 `host.quota`，否则结果可能受调度配额限制。
 
@@ -43,6 +43,12 @@ bash tests/perf/cubebench.sh run -y 4
 # 将报告写到指定文件
 OUTPUT_MD=/tmp/cubebench-4.3.md \
   bash tests/perf/cubebench.sh run 4.3
+
+# 4.7：将全部有状态沙箱固定在同一计算节点，测试 Snapshot/Pause 各五档并发
+# 多节点环境下若需统计上传字节数，请同时指定被测计算节点的 Cubestor /metrics 地址
+CUBE_BENCH_STATEFUL_NODE_IP=<compute-node-ip> \
+  CUBE_BENCH_CUBESTOR_METRICS_URL=http://<compute-node-ip>:19092/metrics \
+  bash tests/perf/cubebench.sh run 4.7
 ```
 
 多节点集群示例：
