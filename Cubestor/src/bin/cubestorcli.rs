@@ -10310,6 +10310,8 @@ fn cmd_attach(args: &[String]) {
 
     let requested = device.map(|dev| nbd_index(device_base(&normalize_device_path(dev))));
     let mut flags = (eflags as u64) | (NBD_FLAG_HAS_FLAGS as u64);
+    // The NBD driver applies this flag on each connection. An extra BLKROSET
+    // can leave the block device read-only across disconnect and reuse.
     if readonly {
         flags |= NBD_FLAG_READ_ONLY as u64;
     }
@@ -10356,15 +10358,6 @@ fn cmd_attach(args: &[String]) {
         &control,
         binding.pid,
     );
-    if readonly {
-        let fd = open_path(Path::new(&path), libc::O_RDWR | libc::O_CLOEXEC, 0)
-            .unwrap_or_else(|err| die_io(format!("open {path}"), err));
-        let ro: libc::c_int = 1;
-        // SAFETY: `BLKROSET` expects a pointer to `libc::c_int` and `fd` is an open block device.
-        if unsafe { libc::ioctl(fd.as_raw_fd(), BLKROSET, &ro) } == -1 {
-            die_io("BLKROSET", io::Error::last_os_error());
-        }
-    }
 
     println!("name {}", if !export.is_empty() { export } else { "-" });
     println!("device {path}");

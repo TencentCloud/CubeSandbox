@@ -336,9 +336,11 @@ NBD options:
 | `--device` | kernel-chosen free `/dev/nbdN` | Explicit NBD device |
 | `--timeout` | kernel default | Kernel timeout in seconds |
 | `--blocksize` | volume block size | Kernel logical block size |
-| `--readonly` | writable | Attach read-only |
+| `--readonly` | writable | Request read-only access for this NBD attachment via `NBD_FLAG_READ_ONLY`. Omitting it does not override a read-only export. |
 | `--reclaimable` | false | Mark the attached overlay volume `READONLY \| RECLAIMABLE` via the daemon control socket while the daemon holds the file lock (requires `--readonly`) |
 | `--io-queues` | configured `io-queues` (default 4) | Number of NBD connections per device (`1..=128`, capped at runtime to `min(online CPUs, threads)`); `--nr-io-queues` is an alias |
+
+Older clients may have left a separate block-device read-only flag on a reused `/dev/nbdN`. Upgrading the CLI does not clear that flag. If a writable attachment still rejects writes, check `blockdev --getro /dev/nbdN` and confirm the device policy before changing it.
 
 NVMe options:
 
