@@ -157,6 +157,10 @@ items, _ = Sandbox.list_snapshots(sandbox_id=sb.sandbox_id)
 
 `list_snapshots()` 返回 `(list[SnapshotInfo], next_token)`，将 `next_token` 传回可获取后续页；为 `None` 时表示没有更多页。
 
+使用 REST API 时，可通过 `GET /snapshots?backend=xfs` 在分页前筛选后端。可选值为 `xfs`、`jfs` 和 `cubestor`。未记录后端的历史快照按 `xfs` 匹配。留空表示不筛选。不支持的值返回 HTTP 400。
+
+获取下一页时，保持筛选条件不变，将响应头 `x-next-token` 的值作为 `nextToken` 传回。
+
 ## 克隆（Clone）
 
 对一个正在运行的沙箱调用 `sb.clone(n=N)`，可以立即派生出 N 个独立副本。每个副本都完整继承源沙箱在 clone 时刻的运行状态（内存 + 文件系统），但之后的写入互不影响，源沙箱也继续正常运行。

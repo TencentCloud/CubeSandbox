@@ -1232,6 +1232,133 @@ mod tests {
         }
     }
 
+    /// CubeMaster filters by backend before paging, so forward backend with the cursor.
+    #[tokio::test]
+    async fn list_snapshots_forwards_backend_with_pagination() {
+        use std::time::Duration;
+
+        use axum::{extract::Query, routing::get};
+
+        let (tx, mut queries) = tokio::sync::mpsc::unbounded_channel();
+        let master = Router::new().route(
+            "/cube/snapshot",
+            get(move |Query(params): Query<Value>| async move {
+                let backend = params
+                    .get("backend")
+                    .and_then(Value::as_str)
+                    .unwrap_or("all");
+                let token = format!("{backend}-page-3");
+                tx.send(params).unwrap();
+                // Only Master knows how these rows matched. A legacy row has
+                // no backend; the deliberately mismatched row catches a second
+                // filtering pass even if it special-cases legacy rows.
+                Json(serde_json::json!({
+                    "ret": { "ret_code": 0, "ret_msg": "ok" },
+                    "data": [
+                        { "snapshot_id": "legacy" },
+                        { "snapshot_id": "decoy", "backend": "jfs" },
+                    ],
+                    "next_token": token,
+                }))
+            }),
+        );
+        let config = ServerConfig {
+            cubemaster_url: crate::services::test_support::serve(master).await,
+            ..Default::default()
+        };
+        let state = AppState::new(config, arc(NoopLogger)).await;
+        let server = TestServer::new(build_router(state)).expect("router should build");
+
+        for (backend, expected, cursor) in [
+            (Some("xfs"), Some("xfs"), None),
+            (Some("xfs"), Some("xfs"), Some("page-2")),
+            (Some("cubestor"), Some("cubestor"), Some("page-2")),
+            (Some(" jfs "), Some("jfs"), Some("page-2")),
+            (Some(" JuiceFS "), Some("JuiceFS"), Some("page-2")),
+            (Some(""), None, Some("page-2")),
+            (Some("   "), None, Some("page-2")),
+            (None, None, Some("page-2")),
+        ] {
+            let mut request = server
+                .get("/snapshots")
+                .add_query_param("sandboxID", "sb-1")
+                .add_query_param("name", "prod")
+                .add_query_param("limit", "2");
+            if let Some(backend) = backend {
+                request = request.add_query_param("backend", backend);
+            }
+            if let Some(cursor) = cursor {
+                request = request.add_query_param("nextToken", cursor);
+            }
+            let resp = request.await;
+            assert_eq!(resp.status_code(), StatusCode::OK);
+            let token = format!("{}-page-3", expected.unwrap_or("all"));
+            assert_eq!(resp.headers().get("x-next-token").unwrap(), token.as_str());
+            let items = resp.json::<Vec<Value>>();
+            assert_eq!(items.len(), 2);
+            assert_eq!(
+                items[0].get("snapshotID").and_then(Value::as_str),
+                Some("legacy")
+            );
+            assert_eq!(
+                items[1].get("snapshotID").and_then(Value::as_str),
+                Some("decoy")
+            );
+
+            let query = tokio::time::timeout(Duration::from_secs(1), queries.recv())
+                .await
+                .expect("timed out waiting for CubeMaster request")
+                .expect("CubeMaster request channel closed");
+            assert!(queries.is_empty(), "expected one CubeMaster request");
+            for (key, value) in [
+                ("backend", expected),
+                ("sandbox_id", Some("sb-1")),
+                ("name", Some("prod")),
+                ("limit", Some("2")),
+                ("next_token", cursor),
+            ] {
+                assert_eq!(query.get(key).and_then(Value::as_str), value, "{key}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn list_snapshots_only_maps_backend_validation_errors_to_bad_request() {
+        use axum::{extract::Query, routing::get};
+
+        let master = Router::new().route(
+            "/cube/snapshot",
+            get(|Query(params): Query<Value>| async move {
+                let message = match params.get("backend").and_then(Value::as_str) {
+                    Some("unknown") => "snapshot_backend_invalid: unsupported backend filter",
+                    Some("s3") => "snapshot_backend_invalid: backend \"s3\" was removed",
+                    _ => "gorm: database is locked",
+                };
+                Json(serde_json::json!({
+                    "ret": { "ret_code": 130400, "ret_msg": message },
+                }))
+            }),
+        );
+        let config = ServerConfig {
+            cubemaster_url: crate::services::test_support::serve(master).await,
+            ..Default::default()
+        };
+        let state = AppState::new(config, arc(NoopLogger)).await;
+        let server = TestServer::new(build_router(state)).expect("router should build");
+
+        for (backend, expected) in [
+            ("unknown", StatusCode::BAD_REQUEST),
+            ("s3", StatusCode::BAD_REQUEST),
+            ("xfs", StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            let resp = server
+                .get("/snapshots")
+                .add_query_param("backend", backend)
+                .await;
+            assert_eq!(resp.status_code(), expected);
+        }
+    }
+
     /// `GET /snapshots?name=` must reach CubeMaster, and an empty/whitespace
     /// name must be dropped rather than relayed as an empty query parameter.
     #[tokio::test]
