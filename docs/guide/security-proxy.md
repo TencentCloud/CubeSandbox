@@ -147,12 +147,12 @@ wildcarded.
 ::: warning Ambiguous path delimiters rejected when `match.path` is used
 When any rule in the policy specifies `match.path`, CubeEgress rejects
 requests (`403`) whose path contains `;`, matrix parameters such as
-`;jsessionid=`, `\`, unencoded `#`, or percent-encoded `;` / `\`
-(`%3b` / `%5c`, case-insensitive). This check runs before rule matching,
-credential injection, and L3 fallback to prevent path-parsing
+`;jsessionid=`, `\`, `#`, or percent-encoded `;` / `\` / `#`
+(`%3b` / `%5c` / `%23`, case-insensitive). This check runs before rule
+matching, credential injection, and L3 fallback to prevent path-parsing
 discrepancies with upstream servers (such as Servlet-style backends that
-strip matrix parameters per segment, or backends that do not treat `#`
-in the request target as a fragment delimiter).
+strip matrix parameters per segment, or backends that treat `#` or `%23`
+differently from nginx `$uri`).
 :::
 
 ### Custom L7 ports

@@ -181,7 +181,11 @@ assert_allowed("legit query with semicolon", {
 }, "allow-v1-public-https-inject", "Bearer TEST_SECRET_1")
 
 assert_allowed("legit query with encoded delimiters", {
-    sni = "api.example.com", uri = "/v1/public/status", request_uri = "/v1/public/status?x=%3b&y=%5C&z=\\",
+    sni = "api.example.com", uri = "/v1/public/status", request_uri = "/v1/public/status?x=%3b&y=%5C&z=\\&w=%23",
+}, "allow-v1-public-https-inject", "Bearer TEST_SECRET_1")
+
+assert_allowed("legit query with fragment", {
+    sni = "api.example.com", uri = "/v1/public/status", request_uri = "/v1/public/status?a=1#frag",
 }, "allow-v1-public-https-inject", "Bearer TEST_SECRET_1")
 
 assert_denied("fragment truncation with semicolon", {
@@ -198,6 +202,22 @@ assert_denied("fragment truncation traversal without semicolon", {
 
 assert_denied("fragment truncation traversal with ..;", {
     sni = "api.example.com", uri = "/v1/public/status", request_uri = "/v1/public/status#x/..;/../../admin",
+}, "ambiguous_path", true)
+
+assert_denied("encoded %23 in path (nginx decodes to # in uri)", {
+    sni = "api.example.com", uri = "/v1/public/status#x", request_uri = "/v1/public/status%23x",
+}, "ambiguous_path", true)
+
+assert_denied("request_uri %23 only", {
+    sni = "api.example.com", uri = "/v1/public/status", request_uri = "/v1/public/status%23x",
+}, "ambiguous_path", true)
+
+assert_denied("uri-only literal # (request_uri nil)", {
+    sni = "api.example.com", uri = "/v1/public/status#x", request_uri = nil,
+}, "ambiguous_path", true)
+
+assert_denied("double-encoded %2523 decoded to %23 in uri", {
+    sni = "api.example.com", uri = "/v1/public/status%23x", request_uri = "/v1/public/status%2523x",
 }, "ambiguous_path", true)
 
 assert_denied("https ..; inject bypass", {
@@ -302,6 +322,10 @@ assert_denied("exact deny semicolon bypass", {
     sni = "api.example.com", uri = "/secret/key;x=1", request_uri = "/secret/key;x=1",
 }, "ambiguous_path", true)
 
+assert_denied("exact deny %23 bypass", {
+    sni = "api.example.com", uri = "/secret/key#x", request_uri = "/secret/key%23x",
+}, "ambiguous_path", true)
+
 assert_denied("prefix deny control", {
     sni = "api.example.com", uri = "/admin/secret", request_uri = "/admin/secret",
 }, "rule_deny", false)
@@ -336,6 +360,10 @@ assert_allowed("no-path-rules %5c", {
 
 assert_allowed("no-path-rules literal backslash", {
     sni = "api.example.com", uri = "/v1/item\\x", request_uri = "/v1/item\\x",
+}, "allow-all-https", nil)
+
+assert_allowed("no-path-rules %23", {
+    sni = "api.example.com", uri = "/v1/item#x", request_uri = "/v1/item%23x",
 }, "allow-all-https", nil)
 
 -- Policy 4: deny-only path rule with L3 fallback enabled must still reject.

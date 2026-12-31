@@ -177,18 +177,22 @@ local function path_match(pattern, value)
 end
 
 -- proxy_pass forwards the raw request target without a URI suffix, while
--- nginx $uri leaves semicolon path parameters and decoded backslashes intact
--- and truncates at an unencoded #. Backends that strip ;params, treat \ as
--- a path separator, or treat # as a path byte can route the request
--- differently from path_match(). Fail closed when any policy rule matches path.
+-- nginx $uri leaves semicolon path parameters, decoded backslashes, and
+-- decoded %23 (#) intact and truncates at an unencoded #. Backends that
+-- strip ;params, treat \ as a path separator, or treat # / %23 as a
+-- fragment or path delimiter can route the request differently from
+-- path_match(). Fail closed when any policy rule matches path.
 local function has_ambiguous_path_delimiter(path)
     if type(path) ~= "string" then return false end
-    if string.find(path, ";", 1, true) or string.find(path, "\\", 1, true) then
+    if string.find(path, ";", 1, true)
+        or string.find(path, "\\", 1, true)
+        or string.find(path, "#", 1, true) then
         return true
     end
     local lowered = string.lower(path)
     return string.find(lowered, "%3b", 1, true) ~= nil
         or string.find(lowered, "%5c", 1, true) ~= nil
+        or string.find(lowered, "%23", 1, true) ~= nil
 end
 
 local function raw_request_path(request_uri)
@@ -200,7 +204,6 @@ local function request_has_ambiguous_path(norm_path, request_uri)
     local raw_path = raw_request_path(request_uri)
     return has_ambiguous_path_delimiter(norm_path)
         or has_ambiguous_path_delimiter(raw_path)
-        or (type(raw_path) == "string" and string.find(raw_path, "#", 1, true) ~= nil)
 end
 
 local function policy_has_path_rules(p)
