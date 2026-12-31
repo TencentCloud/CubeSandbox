@@ -38,7 +38,8 @@ export default withMermaid(defineConfig({
         excludeIndexPage: false,
         excludeBlog: false,
         ignoreFiles: [
-          '**/_template.md'
+          '**/_template.md',
+          'github.md'
         ]
       })
     ]
