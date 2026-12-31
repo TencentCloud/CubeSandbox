@@ -83,7 +83,7 @@ func pinnedFleet(n int) node.NodeList {
 	for i := 0; i < n; i++ {
 		id := fmt.Sprintf("n%d", i)
 		nodes = append(nodes, &node.Node{
-			Index: i + 1, InsID: id, IP: fmt.Sprintf("10.0.0.%d", i+1),
+			Index: i + 1, InsID: id, IP: fmt.Sprintf("10.0.%d.%d", i/254, i%254+1),
 			Healthy: true, MvmNum: 1,
 			CpuTotal: 64000, CpuLoadUsage: 1000,
 			QuotaCpu: 64000, QuotaCpuUsage: 8000,
@@ -184,4 +184,38 @@ func BenchmarkOriginCheck(b *testing.B) {
 			_, _ = SelectPinned(newPinnedCtx(origin), node.NodeList{origin})
 		}
 	})
+}
+
+func BenchmarkSelectTemplateScope(b *testing.B) {
+	installPinnedFixture(b)
+	for _, tc := range []struct {
+		size   int
+		scoped bool
+	}{{1, true}, {32, true}, {200, true}, {1000, true}, {200, false}} {
+		b.Run(fmt.Sprintf("nodes=%d/scoped=%t", tc.size, tc.scoped), func(b *testing.B) {
+			fleet := pinnedFleet(tc.size)
+			// As in restoreplace.Decide, each compatible host contributes
+			// both its node ID and its IP to the scheduling scope.
+			var scope []string
+			if tc.scoped {
+				for _, n := range fleet {
+					scope = append(scope, n.ID(), n.HostIP())
+				}
+			}
+			restore := prefilter.SetSchedulableSourceForTest(func(int, string) node.NodeList { return fleet })
+			defer restore()
+
+			b.ReportAllocs()
+			for b.Loop() {
+				ctx := newPinnedCtx(fleet[0])
+				ctx.ReqRes.TemplateNodeScope = scope
+				if !tc.scoped {
+					ctx.ReqRes.TemplateID = "shared-template"
+				}
+				if selected, err := Select(ctx); err != nil || selected == nil {
+					b.Fatalf("Select: node=%v err=%v", selected, err)
+				}
+			}
+		})
+	}
 }

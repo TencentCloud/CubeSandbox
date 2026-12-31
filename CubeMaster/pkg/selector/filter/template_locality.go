@@ -7,6 +7,8 @@ package filter
 import (
 	"strings"
 
+	"k8s.io/apimachinery/pkg/util/sets"
+
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/constants"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/log"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/base/node"
@@ -30,35 +32,48 @@ func (l *templateLocalityFilter) String() string {
 	return l.ID()
 }
 
-// Select only takes effect when the request carries a TemplateID (or a
-// template scheduling scope is configured).
+// Select checks the scheduling scope and, when required, local replica availability.
 func (l *templateLocalityFilter) Select(selCtx *selctx.SelectorCtx) (node.NodeList, error) {
 	inList := selCtx.Nodes()
 	reqRes := selCtx.GetReqRes()
 	if reqRes == nil {
 		return inList, nil
 	}
-	if reqRes.TemplateID == "" && len(reqRes.TemplateNodeScope) == 0 {
+	requireLocal := reqRes.TemplateID != "" && !reqRes.AllowNonLocalTemplate
+	if !requireLocal && len(reqRes.TemplateNodeScope) == 0 {
 		return inList, nil
+	}
+
+	// Cross-node restores can include an ID and IP for every compatible
+	// host. Index them once instead of scanning the scope for each node.
+	// Only a nil index is unrestricted: an all-blank scope matches nothing.
+	var scope sets.Set[string]
+	if len(reqRes.TemplateNodeScope) > 0 {
+		scope = make(sets.Set[string], len(reqRes.TemplateNodeScope))
+		for _, item := range reqRes.TemplateNodeScope {
+			if key := strings.TrimSpace(item); key != "" {
+				scope.Insert(key)
+			}
+		}
 	}
 
 	nodes := make(node.NodeList, 0, inList.Len())
 	rejects := newRejectLog(selCtx)
-	for i := range inList {
-		if !templateNodeAllowed(reqRes, inList[i]) {
-			rejects.warnf("%v select:%v template=%s not in template scope", l.ID(), inList[i].ID(), reqRes.TemplateID)
+	for _, n := range inList {
+		if scope != nil && n != nil && !scope.HasAny(n.ID(), n.HostIP()) {
+			rejects.warnf("%v select:%v template=%s not in template scope", l.ID(), n.ID(), reqRes.TemplateID)
 			continue
 		}
-		if reqRes.TemplateID != "" && !reqRes.AllowNonLocalTemplate {
-			facts, frozen := selCtx.SnapshotFacts(inList[i].ID())
+		if requireLocal {
+			facts, frozen := selCtx.SnapshotFacts(n.ID())
 			templateLocal := false
 			if frozen && facts.TemplateLocalKnown {
 				templateLocal = facts.TemplateLocal
 			} else {
-				templateLocal = localcache.GetImageStateByNode(reqRes.TemplateID, inList[i].ID()) != nil
+				templateLocal = localcache.GetImageStateByNode(reqRes.TemplateID, n.ID()) != nil
 			}
 			if !templateLocal {
-				rejects.warnf("%v select:%v template=%s not local", l.ID(), inList[i].ID(), reqRes.TemplateID)
+				rejects.warnf("%v select:%v template=%s not local", l.ID(), n.ID(), reqRes.TemplateID)
 				continue
 			}
 			if reqRes.EnforceSnapshotStorage {
@@ -66,39 +81,21 @@ func (l *templateLocalityFilter) Select(selCtx *selctx.SelectorCtx) (node.NodeLi
 				if frozen && facts.SnapshotStorageKnown {
 					storageAllowed = facts.SnapshotStorageAllowed
 				} else {
-					storageAllowed = snapshotStorageNodeAllowed(inList[i])
+					storageAllowed = snapshotStorageNodeAllowed(n)
 				}
 				if !storageAllowed {
-					rejects.warnf("%v select:%v template=%s snapshot storage unavailable", l.ID(), inList[i].ID(), reqRes.TemplateID)
+					rejects.warnf("%v select:%v template=%s snapshot storage unavailable", l.ID(), n.ID(), reqRes.TemplateID)
 					continue
 				}
 			}
 		}
-		nodes.Append(inList[i])
+		nodes.Append(n)
 	}
 	rejects.flush(l.ID())
 	if log.IsDebug() {
 		log.G(selCtx.Ctx).Debugf("%v select:%v", l.ID(), nodes.String())
 	}
 	return nodes, nil
-}
-
-// templateNodeAllowed reports whether the node is within the template's
-// scheduling scope; all nodes are allowed when no scope is configured.
-func templateNodeAllowed(reqRes *selctx.RequestResource, n *node.Node) bool {
-	if reqRes == nil || len(reqRes.TemplateNodeScope) == 0 || n == nil {
-		return true
-	}
-	for _, item := range reqRes.TemplateNodeScope {
-		scope := strings.TrimSpace(item)
-		if scope == "" {
-			continue
-		}
-		if scope == n.ID() || scope == n.HostIP() {
-			return true
-		}
-	}
-	return false
 }
 
 func snapshotStorageNodeAllowed(n *node.Node) bool {
