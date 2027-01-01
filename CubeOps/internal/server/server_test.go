@@ -315,3 +315,19 @@ func TestDispositionRoutesRegistered(t *testing.T) {
 		}
 	}
 }
+
+func TestSnapshotCleanupRequiresJWT(t *testing.T) {
+	s := &Server{cfg: &config.Config{}, store: &store.Store{}}
+	engine := s.buildRouter()
+	for path, want := range map[string]int{
+		"/api/v1/cluster/snapshots/snap-test/cleanup":      401,
+		"/internal/v1/cluster/snapshots/snap-test/cleanup": 404,
+		"/api/v1/sdk/snapshots/snap-test/cleanup":          404,
+	} {
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.Code != want {
+			t.Errorf("GET %s = %d, want %d", path, w.Code, want)
+		}
+	}
+}

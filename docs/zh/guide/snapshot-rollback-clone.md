@@ -157,6 +157,32 @@ items, _ = Sandbox.list_snapshots(sandbox_id=sb.sandbox_id)
 
 `list_snapshots()` 返回 `(list[SnapshotInfo], next_token)`，将 `next_token` 传回可获取后续页；为 `None` 时表示没有更多页。
 
+### 运维人员如何查看快照清理状态
+
+DELETE 成功后，快照无法再用于新的恢复。最后一个沙箱停止后，物理清理仍可能继续。此接口要求提供有效的 CubeOps JWT 访问令牌，不额外校验管理员角色。应用无须轮询。
+
+```sh
+curl -H "Authorization: Bearer $CUBEOPS_ACCESS_TOKEN" \
+  "$CUBEOPS_URL/api/v1/cluster/snapshots/$SNAPSHOT_ID/cleanup"
+```
+
+```json
+{"snapshotID":"snap-0123456789abcdef","status":"pending","reason":"node_unreachable","remainingReferences":0,"updatedAt":"2026-12-30T10:00:00Z"}
+```
+
+| 状态 | 含义 |
+| --- | --- |
+| `pending` | `active_references` 表示仍有运行时引用，`queued` 表示等待执行，`node_unreachable` 表示有副本标记为待补清理。 |
+| `in_progress` | 快照标记为 `DELETING`，或最近一次删除任务标记为 `RUNNING`。 |
+| `failed` | 最近一次清理失败（`cleanup_failed`），可查阅 CubeMaster 日志。重试后状态可能改变。 |
+| `unknown` | 没有足够的清理记录，或尚未开始删除。 |
+
+上述状态均返回 HTTP 200。每次请求只查询一次现有记录。`remainingReferences` 是运行时引用数量，`updatedAt` 取快照、删除任务和待清理副本中最近的更新时间，有记录时才返回，采用带时区偏移量或 `Z` 的 RFC 3339 格式。接口不会主动探测节点。
+
+如果 CubeMaster 在删除快照元数据后、移除任务记录前中断，遗留的 `RUNNING` 记录可能使状态一直显示为 `in_progress`。若时间戳长期不变，请检查 CubeMaster 日志。
+
+最后一条待清理副本记录移除后，结果可能从 `pending` 变为 `unknown`。CubeMaster 会删除快照和任务记录，此时其他存储清理仍可能继续。此接口无法证明物理清理已经完成，因此不会返回 `completed`。
+
 ## 克隆（Clone）
 
 对一个正在运行的沙箱调用 `sb.clone(n=N)`，可以立即派生出 N 个独立副本。每个副本都完整继承源沙箱在 clone 时刻的运行状态（内存 + 文件系统），但之后的写入互不影响，源沙箱也继续正常运行。

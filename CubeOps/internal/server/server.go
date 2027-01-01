@@ -199,6 +199,7 @@ func (s *Server) buildRouter() *gin.Engine {
 	authH.RegisterAuthed(authed)
 
 	clusterH.Register(authed)
+	authed.GET("/cluster/snapshots/:snapshotID/cleanup", handler.SnapshotCleanup(s.store.SnapshotCleanup))
 	internalH.RegisterDisposition(authed)
 	configH.Register(authed)
 	storeH.Register(authed)

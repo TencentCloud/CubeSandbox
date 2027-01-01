@@ -180,6 +180,32 @@ items, _ = Sandbox.list_snapshots(sandbox_id=sb.sandbox_id)
 
 `list_snapshots()` returns `(list[SnapshotInfo], next_token)`. Pass `next_token` back to retrieve subsequent pages; `None` means no more pages.
 
+### Checking deletion as an operator
+
+A successful DELETE makes a snapshot unavailable for new restores. Physical cleanup can continue after the last sandbox stops. This endpoint requires a valid CubeOps JWT access token and performs no separate admin role check. Applications do not need to poll.
+
+```sh
+curl -H "Authorization: Bearer $CUBEOPS_ACCESS_TOKEN" \
+  "$CUBEOPS_URL/api/v1/cluster/snapshots/$SNAPSHOT_ID/cleanup"
+```
+
+```json
+{"snapshotID":"snap-0123456789abcdef","status":"pending","reason":"node_unreachable","remainingReferences":0,"updatedAt":"2026-12-30T10:00:00Z"}
+```
+
+| Status | Meaning |
+| --- | --- |
+| `pending` | `active_references` means runtime bindings remain. `queued` means cleanup is waiting to run. `node_unreachable` indicates a replica marked for deferred cleanup. |
+| `in_progress` | The snapshot is marked `DELETING` or the latest delete job is marked `RUNNING`. |
+| `failed` | The latest cleanup attempt failed (`cleanup_failed`). Check CubeMaster logs. A retry can change this state. |
+| `unknown` | No usable cleanup evidence remains, or deletion has not started. |
+
+CubeOps returns HTTP 200 for these states. Each request reads existing records once. `remainingReferences` counts runtime bindings. When available, `updatedAt` is the latest timestamp on the snapshot, delete job or deferred replica, in RFC 3339 format with a time zone offset or `Z`. The endpoint does not probe nodes.
+
+If CubeMaster stops after removing snapshot metadata but before removing the job, a stale `RUNNING` record can keep the status at `in_progress`. Check CubeMaster logs if the timestamp stops advancing.
+
+After the last deferred replica is removed, a lookup can change from `pending` to `unknown`. CubeMaster removes the snapshot and its jobs, and other storage cleanup may still be outstanding. This endpoint cannot certify physical deletion and never reports `completed`.
+
 ## Clone
 
 Calling `sb.clone(n=N)` on a running sandbox immediately derives N independent copies. Each copy fully inherits the source sandbox's runtime state at the moment of the clone call — memory and filesystem alike — but subsequent writes are fully isolated. The source sandbox keeps running unaffected.
