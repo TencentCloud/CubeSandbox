@@ -1,0 +1,7 @@
+# Semantic Kernel Python SDK (Kernel, @kernel_function plugins,
+# OpenAIChatCompletion). Verified against semantic-kernel 1.48.0.
+semantic-kernel>=1.20,<2
+# Official CubeSandbox Python SDK (from cubesandbox import Sandbox).
+# >=0.6.0 for the envd-process commands/files API this demo relies on.
+cubesandbox>=0.6.0
+python-dotenv
