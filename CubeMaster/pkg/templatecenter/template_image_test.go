@@ -187,6 +187,76 @@ func TestNormalizeTemplateImageRequestRejectsInvalidSourceImageRef(t *testing.T)
 	}
 }
 
+func TestValidateImageRefAllowedRegistries(t *testing.T) {
+	t.Run("unset keeps unrestricted behavior", func(t *testing.T) {
+		t.Setenv(EnvAllowedImageRegistries, "")
+		for _, ref := range []string{
+			"nginx:latest",
+			"10.0.0.11:5000/ns/app:v1",
+			"http://harbor.internal:5000/ns/app:v1",
+			"169.254.169.254/latest/meta-data",
+		} {
+			if err := ValidateImageRef(ref); err != nil {
+				t.Errorf("ValidateImageRef(%q) = %v, want nil when allowlist is unset", ref, err)
+			}
+		}
+	})
+
+	t.Run("non-empty value with no valid entries fails closed", func(t *testing.T) {
+		for _, raw := range []string{" , , ", ".", "https://", "/"} {
+			t.Setenv(EnvAllowedImageRegistries, raw)
+			err := ValidateImageRef("registry.example.com/ns/app:v1")
+			if err == nil || !strings.Contains(err.Error(), "no valid entries") {
+				t.Errorf("ValidateImageRef with %q error = %v, want no-valid-entries error", raw, err)
+			}
+		}
+	})
+
+	t.Run("enforces exact, docker hub alias, port, and wildcard rules", func(t *testing.T) {
+		t.Setenv(EnvAllowedImageRegistries, "docker.io, https://GHCR.IO/, harbor.internal:5000, *.pkg.dev, *.mirror.internal:5000")
+
+		allowed := []string{
+			"nginx:latest",
+			"library/nginx:latest",
+			"docker.io/library/nginx:latest",
+			"index.docker.io/library/nginx:latest",
+			"ghcr.io/org/app:v1",
+			"GHCR.IO./org/app:v1",
+			"http://harbor.internal:5000/ns/app:v1",
+			"us-docker.pkg.dev/proj/repo/img:v1",
+			"eu.mirror.internal:5000/ns/app:v1",
+		}
+		for _, ref := range allowed {
+			if err := ValidateImageRef(ref); err != nil {
+				t.Errorf("ValidateImageRef(%q) = %v, want nil", ref, err)
+			}
+		}
+
+		rejected := []string{
+			"169.254.169.254/latest/meta-data",
+			"metadata.tencentyun.com/latest/meta-data",
+			"evil.example.com/ns/app:latest",
+			"harbor.internal/ns/app:v1",
+			"harbor.internal:8080/ns/app:v1",
+			"pkg.dev/proj/img:v1",
+			"evil-pkg.dev/proj/img:v1",
+			"us-docker.pkg.dev:8080/proj/img:v1",
+			"eu.mirror.internal/ns/app:v1",
+			"eu.mirror.internal:8080/ns/app:v1",
+		}
+		for _, ref := range rejected {
+			err := ValidateImageRef(ref)
+			if err == nil {
+				t.Errorf("ValidateImageRef(%q) = nil, want allowlist error", ref)
+				continue
+			}
+			if !strings.Contains(err.Error(), EnvAllowedImageRegistries) {
+				t.Errorf("ValidateImageRef(%q) error = %v, want mention of %s", ref, err, EnvAllowedImageRegistries)
+			}
+		}
+	})
+}
+
 func TestNormalizeTemplateImageRequestIgnoresProvidedTemplateID(t *testing.T) {
 
 	req, err := normalizeTemplateImageRequest(&types.CreateTemplateFromImageReq{
