@@ -78,6 +78,8 @@
 #   bash cubebench.sh run -y 4.3            # skip the destructive-run confirmation prompt
 #   bash cubebench.sh sections              # list the selectable sections
 #   bash cubebench.sh help
+#   bash cubebench.sh delete-bench --population 50  # concurrent SDK deletes on a fixed population
+#   bash cubebench.sh delete-bench --help   # requires the Python SDK for live measurements
 #
 #   -y, --yes   skip the "destroys ALL sandboxes" confirmation prompt (same as
 #               CUBE_BENCH_YES=1); may appear anywhere among the section ids
@@ -2060,6 +2062,10 @@ main() {
 	run)
 		shift
 		cmd_run "$@"
+		;;
+	delete-bench)
+		shift
+		"$PYTHON_BIN" "$REPO_ROOT/tests/perf/cubebench_delete.py" "$@"
 		;;
 	[0-9]* | -y | --yes)
 		# Section ids may be given without the "run" subcommand, and a leading
