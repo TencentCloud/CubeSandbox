@@ -69,8 +69,8 @@ func distributionFailure(expected, ready int32, distErr error) error {
 //
 // builtFreshArtifact tells the failure paths whether this call owns the
 // artifact (and may therefore delete it) or merely reused an existing one.
-// The returned error mirrors what was written into the job row; the job status
-// is always persisted, so callers may simply log it.
+// The returned error may include raw database details. Only log it. On CREATE
+// replica persistence failures the stored message is sanitized (see §3.2a).
 func finishTemplateImageJobAfterArtifact(
 	ctx context.Context,
 	jobID string,
@@ -206,6 +206,14 @@ func finishTemplateImageJobAfterArtifact(
 	}
 	if err != nil {
 		endFinalize(err)
+		var jobErrMsg string
+		if persistErr != nil && jobRecord.Operation == JobOperationCreate {
+			// In-memory READY replicas may not have been persisted. Finalizing
+			// them would publish a usable template and could claim its alias.
+			jobErrMsg, err = markDefinitionFailedOnPersistErr(ctx, req.TemplateID, jobID, len(readyTargets), persistErr)
+		} else {
+			jobErrMsg = err.Error()
+		}
 		if builtFreshArtifact {
 			if cleanupErr := cleanupFailedRootfsArtifact(ctx, artifact, req.InstanceType, req.TemplateID); cleanupErr != nil {
 				logger.Errorf("cleanup fresh rootfs artifact after create template error fail: %v", cleanupErr)
@@ -215,7 +223,7 @@ func finishTemplateImageJobAfterArtifact(
 			"phase":           JobPhaseCreatingTemplate,
 			"progress":        100,
 			"template_status": StatusFailed,
-			"error_message":   err.Error(),
+			"error_message":   jobErrMsg,
 		}
 		var step string
 		switch {
@@ -279,6 +287,32 @@ func finishTemplateImageJobAfterArtifact(
 		return fmt.Errorf("template creation failed: %s", errorMessage)
 	}
 	return nil
+}
+
+// markDefinitionFailedOnPersistErr returns a public message for the job row
+// and preserves the underlying errors for the caller's logs.
+func markDefinitionFailedOnPersistErr(ctx context.Context, templateID, jobID string, targetCount int, persistErr error) (string, error) {
+	logger := log.G(ctx)
+	logger.Errorf("replica persist error, template=%s job=%s err=%v", templateID, jobID, persistErr)
+	msg := fmt.Sprintf("failed to persist replica records on up to %d target node(s); see CubeMaster logs for job %s", targetCount, jobID)
+
+	// As in completeReplicaJobTransition, cancellation may be the reason the
+	// replica write failed. Give the failure record its own bounded attempt.
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	published, err := publishCreateFailedIfLatestJob(writeCtx, templateID, jobID, msg)
+	if errors.Is(err, ErrTemplateNotFound) {
+		// A concurrent force delete already removed the definition.
+		return msg, persistErr
+	}
+	if err != nil {
+		logger.Errorf("mark template definition FAILED, template=%s job=%s err=%v", templateID, jobID, err)
+		return msg + "; template status could not be updated", errors.Join(persistErr, fmt.Errorf("mark template definition failed: %w", err))
+	}
+	if !published {
+		logger.Warnf("skipped stale or inapplicable CREATE failure, template=%s job=%s", templateID, jobID)
+	}
+	return msg, persistErr
 }
 
 func errorString(err error) string {

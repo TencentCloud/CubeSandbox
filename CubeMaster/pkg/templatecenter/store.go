@@ -1919,6 +1919,55 @@ func claimTemplateAliasByJobOrderTx(tx *gorm.DB, templateID string, claimantJobR
 	return result, nil
 }
 
+// publishCreateFailedIfLatestJob only fails a PENDING definition owned by
+// the newest CREATE/REDO job. Lock the definition before checking job order:
+// a late CREATE must not demote a newer build under the same template ID.
+// TC may already have marked this CREATE FAILED while replicas were running.
+func publishCreateFailedIfLatestJob(ctx context.Context, templateID, jobID, lastError string) (bool, error) {
+	if !isReady() {
+		return false, ErrTemplateStoreNotInitialized
+	}
+	published := false
+	err := retryTransientLockError(ctx, func() error {
+		published = false
+		return store.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			target, err := lockTemplateDefinitionTx(tx, templateID)
+			if err != nil {
+				return err
+			}
+			if target.Status != StatusPending {
+				return nil
+			}
+			job, err := getNewestCreateRedoImageJobByTemplateIDTx(tx.Clauses(clause.Locking{Strength: "UPDATE"}), templateID)
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if job.JobID != jobID || job.Operation != JobOperationCreate || job.Status == JobStatusReady {
+				return nil
+			}
+			result := tx.Table(constants.TemplateDefinitionTableName).
+				Where("template_id = ? AND status = ?", templateID, StatusPending).
+				Updates(map[string]any{
+					"status":     StatusFailed,
+					"last_error": lastError,
+					"updated_at": time.Now(),
+				})
+			published = result.RowsAffected > 0
+			return result.Error
+		})
+	})
+	if err != nil {
+		return false, err
+	}
+	if published {
+		invalidateTemplateAliasMutationCaches(templateID, "")
+	}
+	return published, nil
+}
+
 func lockTemplateDefinitionTx(tx *gorm.DB, templateID string) (*models.TemplateDefinition, error) {
 	def := &models.TemplateDefinition{}
 	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
