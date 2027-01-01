@@ -1366,6 +1366,28 @@ func TestPauseReconcilesPendingCreatingBinding(t *testing.T) {
 		require.Equal(t, pausesnap.StatusCreating, rec.Status)
 	})
 
+	t.Run("initial GetBySandbox DB error returns DBError without allocating snapshot", func(t *testing.T) {
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patches.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) {
+			return nil, errors.New("db connection refused")
+		})
+		patches.ApplyFunc(pausesnap.Begin, func(context.Context, string, string, string, string, string) (string, error) {
+			t.Fatal("Begin must not run when GetBySandbox fails with a DB error")
+			return "", nil
+		})
+		patches.ApplyFunc(cubelet.UpdateWithTimeout, func(context.Context, string, *cubebox.UpdateCubeSandboxRequest, time.Duration) (*cubebox.UpdateCubeSandboxResponse, error) {
+			t.Fatal("UpdateWithTimeout must not run when GetBySandbox fails with a DB error")
+			return nil, nil
+		})
+
+		rsp := pauseSandbox(t.Context(), &types.UpdateRequest{
+			RequestID: "req-get-err", SandboxID: "sb-get-err", Action: "pause", InstanceType: "cubebox",
+		}, "node-1", "10.0.0.1")
+		require.Equal(t, int(errorcode.ErrorCode_DBError), rsp.Ret.RetCode)
+		require.Contains(t, rsp.Ret.RetMsg, "read pause snapshot:")
+	})
+
 	t.Run("mismatched PAUSED snap and PauseFailed mark FAILED with cannot pause prefix", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
@@ -1472,6 +1494,46 @@ func TestResumeReconcilesCreatingBinding(t *testing.T) {
 
 		_, err := pausesnap.GetBySandbox(t.Context(), "sb-heal-resume")
 		require.ErrorIs(t, err, pausesnap.ErrNotFound)
+	})
+
+	t.Run("CREATING with PAUSED Complete DB error returns DBError without resume_unrecoverable", func(t *testing.T) {
+		db := newPauseSnapTestDB(t)
+		require.NoError(t, db.Create(&dbmodels.PauseSnapshotRecord{
+			SandboxID: "sb-res-dberr", SnapshotID: "snap-res-dberr", Status: pausesnap.StatusCreating,
+			NodeID: "node-1", NodeIP: "10.0.0.1", InstanceType: "cubebox", Backend: "xfs",
+		}).Error)
+		require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:resume-complete-db-err", func(tx *gorm.DB) {
+			if tx.Statement.Table == constants.PauseSnapshotTableName {
+				tx.AddError(errors.New("Error 1053: Server shutdown in progress"))
+			}
+		}))
+
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patches.ApplyFunc(localcache.GetNode, func(id string) (*node.Node, bool) {
+			return &node.Node{InsID: id, IP: "10.0.0.1", Healthy: true}, true
+		})
+		patches.ApplyFunc(cubelet.GetCubeletAddr, func(ip string) string { return ip })
+		patches.ApplyFunc(cubelet.List, func(context.Context, string, *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+			return &cubebox.ListCubeSandboxResponse{Items: []*cubebox.CubeSandbox{{
+				Id:         "sb-res-dberr",
+				Labels:     map[string]string{constants.CubeAnnotationPauseSnapshotID: "snap-res-dberr"},
+				Containers: []*cubebox.Container{{Id: "sb-res-dberr", State: cubebox.ContainerState_CONTAINER_PAUSED}},
+			}}}, nil
+		})
+		patches.ApplyFuncReturn(sandboxspec.Get, &types.CreateCubeSandboxReq{Backend: "xfs"}, nil)
+		patches.ApplyFunc(releasePausedSandboxRoute, func(context.Context, string, string, string) {})
+
+		rsp := resumeFromPauseSnapshot(t.Context(), &types.UpdateRequest{
+			RequestID: "req-res-dberr", SandboxID: "sb-res-dberr", Action: "resume", InstanceType: "cubebox",
+		}, "10.0.0.1")
+		require.Equal(t, int(errorcode.ErrorCode_DBError), rsp.Ret.RetCode)
+		require.Empty(t, rsp.Ret.RetReason)
+		require.Contains(t, rsp.Ret.RetMsg, "cannot resume:")
+
+		rec, err := pausesnap.GetBySandbox(t.Context(), "sb-res-dberr")
+		require.NoError(t, err)
+		require.Equal(t, pausesnap.StatusCreating, rec.Status)
 	})
 
 	t.Run("legacy FAILED timeout with Cubelet PauseFailed UNKNOWN marks FAILED unrecoverable", func(t *testing.T) {

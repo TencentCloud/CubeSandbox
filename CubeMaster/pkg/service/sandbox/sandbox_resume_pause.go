@@ -310,6 +310,7 @@ var (
 	errPauseResumeNoHost    = errors.New("pause rpc timed out (no host to probe)")
 	errPauseResumeGone      = errors.New("sandbox has exited or is missing on source node")
 	errPauseMetaWrite       = errors.New("pause metadata write failed")
+	errPauseCompleteWrite   = errors.New("pause metadata complete failed")
 	errResumeAlreadyRunning = errors.New("sandbox is already running")
 	errPauseInProgress      = errors.New("sandbox pause is still in progress on node; retry later")
 )
@@ -440,22 +441,27 @@ func reconcilePendingPause(ctx context.Context, req *types.UpdateRequest, rec *p
 	log.G(ctx).Warnf("reconcile: completing pending pause binding sandbox=%s snap=%s prev_status=%s host=%s",
 		req.SandboxID, rec.SnapshotID, rec.Status, probeIP)
 	if err := completePauseBindingWithRetry(ctx, req.SandboxID, rec.SnapshotID, nodeID, probeIP, instanceType, volumeIDs); err != nil {
-		return nil, fmt.Errorf("%w: complete pending pause binding failed: %w", errPauseMetaWrite, err)
+		return nil, fmt.Errorf("%w: complete pending pause binding failed: %w", errPauseCompleteWrite, err)
 	}
 	if pauseNeedsRemoteStatusWatch(rec.Backend) {
 		remotestatus.WatchPause(ctx, rec.SnapshotID, nodeID, probeIP, rec.Backend)
 	}
-	healed, err := pausesnap.GetBySandbox(ctx, req.SandboxID)
-	if err != nil {
-		return nil, fmt.Errorf("%w: pause heal reload failed: %w", errPauseMetaWrite, err)
+	// pausesnap.Complete enforces the status predicate and RowsAffected > 0,
+	// so nil means the row is already READY. Construct the updated record
+	// directly to avoid a redundant DB reload that could drop TypePaused.
+	healed := *rec
+	healed.Status = pausesnap.StatusReady
+	healed.LastError = ""
+	healed.NodeID = nodeID
+	healed.NodeIP = probeIP
+	healed.InstanceType = instanceType
+	if len(volumeIDs) > 0 {
+		healed.PluginVolumeIDs = volumeIDs
 	}
-	if healed == nil {
-		return nil, fmt.Errorf("%w: pause heal lost binding", errPauseMetaWrite)
+	if pauseNeedsRemoteStatusWatch(healed.Backend) {
+		healed.RemoteStatus = constants.RemoteStatusInProgress
 	}
-	if !strings.EqualFold(strings.TrimSpace(healed.Status), pausesnap.StatusReady) {
-		return nil, fmt.Errorf("pause heal left status=%s", healed.Status)
-	}
-	return healed, nil
+	return &healed, nil
 }
 
 func isPauseRPCTimeout(err error) bool {
@@ -499,7 +505,18 @@ func isPauseTimeoutMessage(msg string) bool {
 //   - other   -> surface the reconciliation error.
 func reconcileExistingPauseBindingBeforePause(ctx context.Context, req *types.UpdateRequest, hostIP string) (*types.Res, bool) {
 	rec, err := pausesnap.GetBySandbox(ctx, req.SandboxID)
-	if err != nil || rec == nil || strings.TrimSpace(rec.SnapshotID) == "" {
+	if err != nil {
+		if errors.Is(err, pausesnap.ErrNotFound) {
+			return nil, false
+		}
+		return &types.Res{
+			Ret: &types.Ret{
+				RetCode: int(errorcode.ErrorCode_DBError),
+				RetMsg:  fmt.Sprintf("read pause snapshot: %v", err),
+			},
+		}, true
+	}
+	if rec == nil || strings.TrimSpace(rec.SnapshotID) == "" {
 		return nil, false
 	}
 	if rec.Status == pausesnap.StatusReady {
@@ -537,7 +554,7 @@ func reconcileExistingPauseBindingBeforePause(ctx context.Context, req *types.Up
 		return rsp, true
 	}
 	switch {
-	case errors.Is(healErr, errPauseMetaWrite):
+	case errors.Is(healErr, errPauseMetaWrite), errors.Is(healErr, errPauseCompleteWrite):
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_DBError)
 	case errors.Is(healErr, errPauseSnapshotFailed), errors.Is(healErr, errPauseResumeNoHost), errors.Is(healErr, errPauseResumeGone):
 		rsp.Ret.RetCode = int(errorcode.ErrorCode_MasterParamsError)
@@ -765,6 +782,8 @@ func resumeFromPauseSnapshot(ctx context.Context, req *types.UpdateRequest, host
 				case errors.Is(healErr, errResumeAlreadyRunning):
 					rsp.Ret.RetCode = int(errorcode.MasterCode(cubeleterrorcode.ErrorCode_TaskStateInvalid))
 					rsp.Ret.RetMsg = fmt.Sprintf("sandbox %s is already running", req.SandboxID)
+				case errors.Is(healErr, errPauseCompleteWrite):
+					rsp.Ret.RetCode = int(errorcode.ErrorCode_DBError)
 				case errors.Is(healErr, errPauseResumeGone):
 					rsp.Ret.RetMsg = "cannot resume: pause rpc timed out and sandbox has exited or is missing"
 					rsp.Ret.RetReason = resumeUnrecoverable

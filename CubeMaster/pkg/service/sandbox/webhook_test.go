@@ -141,6 +141,7 @@ func patchPauseDependencies(t *testing.T, failure, backend string) *gomonkey.Pat
 		return s, nil
 	})
 	if failure != "real-store" {
+		p.ApplyFunc(pausesnap.GetBySandbox, func(context.Context, string) (*pausesnap.Record, error) { return nil, pausesnap.ErrNotFound })
 		p.ApplyFunc(pausesnap.Begin, func(context.Context, string, string, string, string, string) (string, error) { return "snap", nil })
 		p.ApplyFunc(pausesnap.MarkFailed, func(context.Context, string, string, string) {})
 		p.ApplyFunc(pausesnap.Complete, func(context.Context, string, string, string, string, string, []string) error {
@@ -469,9 +470,20 @@ func TestPauseRetryReconcilePublishesPausedOnce(t *testing.T) {
 	defer pausesnap.Init(nil)
 	p := lifecycleBuffer(t)
 	failUpdates := true
+	failPostCompleteRead := false
 	require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:pause-retry-webhook", func(tx *gorm.DB) {
 		if failUpdates && tx.Statement.Table == constants.PauseSnapshotTableName {
 			tx.AddError(errors.New("Error 1053: Server shutdown in progress"))
+		}
+	}))
+	require.NoError(t, db.Callback().Update().After("gorm:update").Register("test:pause-retry-after-complete", func(tx *gorm.DB) {
+		if !failUpdates && tx.Error == nil && tx.Statement.Table == constants.PauseSnapshotTableName {
+			failPostCompleteRead = true
+		}
+	}))
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:pause-retry-no-reload", func(tx *gorm.DB) {
+		if failPostCompleteRead && tx.Statement.Table == constants.PauseSnapshotTableName {
+			tx.AddError(errors.New("transient read failure after complete"))
 		}
 	}))
 	patches := gomonkey.NewPatches()
@@ -515,6 +527,7 @@ func TestPauseRetryReconcilePublishesPausedOnce(t *testing.T) {
 	require.Equal(t, int(errorcode.ErrorCode_Success), second.Ret.RetCode)
 	require.Equal(t, 1, updateCalls, "retrying pause must reconcile without a second Update RPC")
 	readLifecycleEvent(t, p, webhook.TypePaused)
+	failPostCompleteRead = false
 	rec, err = pausesnap.GetBySandbox(context.Background(), "sb")
 	require.NoError(t, err)
 	require.Equal(t, pausesnap.StatusReady, rec.Status)
