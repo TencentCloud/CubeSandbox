@@ -74,6 +74,18 @@ from cubesandbox import Sandbox
 with Sandbox.create() as sb:
     result = sb.commands.run("echo hello cube")
     print(result.stdout)  # "hello cube\n"
+
+    # Background commands & process control
+    server = sb.commands.run("python3 -m http.server 8000", background=True)
+    procs = sb.commands.list()
+    reattached = sb.commands.connect(server.pid)
+    sb.commands.kill(server.pid)
+
+    # Interactive stdin + EOF
+    proc = sb.commands.run("cat", background=True, stdin=True)
+    proc.send_stdin("hello\n")
+    proc.close_stdin()
+    res = proc.wait(on_stdout=print)
 ```
 
 When `user` is omitted, the SDK sends requests as `root` for compatibility

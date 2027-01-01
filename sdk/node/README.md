@@ -119,6 +119,18 @@ await sb.commands.run("./build.sh", { timeoutMs: 30_000 });
 const result = await sb.commands.run("echo hello cube");
 console.log(result.stdout); // "hello cube\n"
 console.log(result.exitCode); // 0
+
+// Background commands & process control
+const server = await sb.commands.run("python3 -m http.server 8000", { background: true });
+const procs = await sb.commands.list();
+const reattached = await sb.commands.connect(server.pid);
+await sb.commands.kill(server.pid);
+
+// Interactive stdin + EOF
+const proc = await sb.commands.run("cat", { background: true, stdin: true });
+await proc.sendStdin("hello\n");
+await proc.closeStdin();
+const res = await proc.wait({ onStdout: (chunk) => process.stdout.write(chunk) });
 ```
 
 When `user` is omitted the SDK sends requests as `root` for compatibility with
@@ -548,7 +560,17 @@ Direct volume content reads use `POST /volumes/:id/content-url` and send presign
 
 | Method | Description |
 |---|---|
-| `commands.run(cmd, options?)` | Run a shell command over envd's Connect process API; returns `{ stdout, stderr, exitCode }`. Options: `user`, `cwd`, `envs`, `timeoutMs`/`timeout` (see [timeout semantics](#execute-code)) |
+| `commands.run(cmd, options?)` | Run a shell command over envd's Connect process API; returns `CommandResult` (`{ stdout, stderr, exitCode }`), or a `CommandHandle` when `background: true`. Options: `user`, `cwd`, `envs`, `stdin`, `onStdout`, `onStderr`, `timeoutMs`/`timeout` (see [timeout semantics](#execute-code)) |
+| `commands.list(requestTimeoutMs?)` | List running processes managed by envd → `ProcessInfo[]` |
+| `commands.connect(pid, options?)` | Reattach to a running background command → `CommandHandle` |
+| `commands.kill(pid, requestTimeoutMs?)` | `SIGKILL` a process → `boolean` (`false` if not found) |
+| `commands.sendStdin(pid, data, requestTimeoutMs?)` | Write input (string or bytes) to a process started with `stdin: true` |
+| `commands.closeStdin(pid, requestTimeoutMs?)` | Close stdin (signal EOF) for a non-PTY process |
+
+`CommandHandle` is an async-iterable of `CommandOutput` (`{ stdout?, stderr? }`)
+chunks with: `pid`, `stdout`, `stderr`, `exitCode`, `error`,
+`wait({ onStdout?, onStderr? }?)` → `CommandResult`, `disconnect()` (detach
+without killing), and per-handle `kill()` / `sendStdin(data)` / `closeStdin()`.
 
 ### `sb.pty` — Pseudo-terminals
 

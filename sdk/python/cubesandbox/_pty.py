@@ -15,24 +15,20 @@ from __future__ import annotations
 
 import base64
 import json
-import struct
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Generator, Iterable, Optional, Union
+from typing import TYPE_CHECKING, Callable, Generator, Optional, Union
 
 from ._commands import (
-    CONNECT_COMPRESSED_FLAG,
     CONNECT_CONTENT_TYPE,
-    CONNECT_END_STREAM_FLAG,
     CONNECT_PROTOCOL_VERSION,
     DEFAULT_ENVD_USER,
     ENVD_PORT,
-    MAX_CONNECT_ENVELOPE_SIZE,
-    _connect_header_error,
+    _SIGNAL_SIGKILL,
     _encode_connect_envelope,
-    _exit_code_from_status,
+    _extract_exit_code,
     _html_response_error,
     _http_error_detail,
-    _raise_connect_end_stream,
+    _iter_connect_events,
     _stream_http_error_detail,
     _user_headers,
 )
@@ -54,11 +50,6 @@ class PtySize:
     """Number of rows."""
     cols: int
     """Number of columns."""
-
-
-# Connect-JSON Signal enum values. The wire format uses string names rather
-# than the integer protobuf numbers.
-_SIGNAL_SIGKILL = "SIGNAL_SIGKILL"
 
 
 class PtyHandle:
@@ -463,84 +454,6 @@ class Pty:
             handle_send_stdin=lambda data, rt: self.send_stdin(pid, data, rt),
             handle_resize=lambda size, rt: self.resize(pid, size, rt),
         )
-
-
-# --- Connect-JSON stream parsing ---------------------------------------
-
-def _iter_connect_events(
-    chunks: Iterable[bytes],
-    resp_ctx,
-) -> Generator[dict, None, None]:
-    """Yield the ``event`` field of each ProcessEvent JSON message.
-
-    Closes ``resp_ctx`` (the httpx streaming context) when the generator is
-    closed or exhausted, mirroring how ``_parse_process_start_stream`` is
-    used in :mod:`cubesandbox._commands` but adapted for streaming consumers.
-    """
-    buffer = bytearray()
-    try:
-        for chunk in chunks:
-            if not chunk:
-                continue
-            buffer.extend(chunk)
-            while len(buffer) >= 5:
-                header_error = _connect_header_error(buffer)
-                if header_error:
-                    raise CubeSandboxError(header_error)
-                flags = buffer[0]
-                size = struct.unpack(">I", buffer[1:5])[0]
-                if size > MAX_CONNECT_ENVELOPE_SIZE:
-                    raise CubeSandboxError(
-                        f"Connect stream message too large: {size} bytes"
-                    )
-                if len(buffer) < 5 + size:
-                    break
-
-                raw = bytes(buffer[5 : 5 + size])
-                del buffer[: 5 + size]
-
-                if flags & CONNECT_COMPRESSED_FLAG:
-                    raise CubeSandboxError(
-                        "unsupported compressed Connect stream message"
-                    )
-                if flags & CONNECT_END_STREAM_FLAG:
-                    # Raises if the trailer carries an error; otherwise the
-                    # stream is just done.
-                    _raise_connect_end_stream(raw)
-                    return
-
-                message = json.loads(raw.decode("utf-8"))
-                event = message.get("event")
-                if event is not None:
-                    yield event
-
-        if buffer:
-            raise CubeSandboxError("Connect stream ended with a partial message")
-    finally:
-        try:
-            resp_ctx.__exit__(None, None, None)
-        except Exception:
-            pass
-
-
-def _extract_exit_code(end: dict) -> Optional[int]:
-    """Best-effort exit-code extraction from an end event.
-
-    envd has historically used both ``exitCode`` and ``exit_code`` in
-    Connect-JSON responses, plus a free-form ``status`` string for older
-    builds. Try them in priority order so we stay compatible with whatever
-    the sandbox happens to emit.
-    """
-    if "exitCode" in end:
-        return int(end["exitCode"])
-    if "exit_code" in end:
-        return int(end["exit_code"])
-    parsed = _exit_code_from_status(end.get("status"))
-    if parsed is not None:
-        return parsed
-    if end.get("exited"):
-        return 0
-    return None
 
 
 def _is_not_found(resp) -> bool:

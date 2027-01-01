@@ -15,16 +15,17 @@
 import { fetch } from "undici";
 
 import {
-  CONNECT_COMPRESSED_FLAG,
   CONNECT_CONTENT_TYPE,
-  CONNECT_END_STREAM_FLAG,
   CONNECT_PROTOCOL_VERSION,
   DEFAULT_ENVD_USER,
   ENVD_PORT,
+  SIGNAL_SIGKILL,
+  type StreamControl,
+  createStreamControl,
   encodeConnectEnvelope,
-  exitCodeFromStatus,
-  raiseConnectEndStream,
-  readConnectFrames,
+  extractExitCode,
+  isConnectNotFound,
+  iterConnectEvents,
   userHeaders,
 } from "./commands.js";
 import { htmlResponseError, streamHttpErrorDetail } from "./connect.js";
@@ -69,75 +70,7 @@ export interface PtyConnectOptions {
   timeoutMs?: number;
 }
 
-const SIGNAL_SIGKILL = "SIGNAL_SIGKILL";
 const DEFAULT_PTY_TIMEOUT_MS = 60000;
-
-/** Drives the client-side idle timeout and manual disconnect for a stream. */
-interface StreamControl {
-  /** Reset the idle timer (call on every received frame). */
-  reset(): void;
-  /** Cancel the idle timer without aborting the request. */
-  clearIdle(): void;
-  /** Abort the request; marks the stream as intentionally disconnected. */
-  disconnect(): void;
-  readonly signal: AbortSignal;
-  readonly idleFired: boolean;
-  readonly disconnected: boolean;
-  readonly timeoutMs: number;
-}
-
-function createStreamControl(timeoutMs: number): StreamControl {
-  const controller = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let idleFired = false;
-  let disconnected = false;
-
-  const arm = (): void => {
-    if (timeoutMs <= 0) {
-      return;
-    }
-    timer = setTimeout(() => {
-      idleFired = true;
-      controller.abort();
-    }, timeoutMs);
-    // Don't let a pending idle timer keep the event loop alive on its own,
-    // matching ``createIdleTimeout`` in stream.ts.
-    (timer as { unref?: () => void }).unref?.();
-  };
-  const clearTimer = (): void => {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-      timer = undefined;
-    }
-  };
-
-  arm();
-
-  return {
-    reset(): void {
-      clearTimer();
-      arm();
-    },
-    clearIdle(): void {
-      clearTimer();
-    },
-    disconnect(): void {
-      disconnected = true;
-      clearTimer();
-      if (!controller.signal.aborted) {
-        controller.abort();
-      }
-    },
-    signal: controller.signal,
-    get idleFired() {
-      return idleFired;
-    },
-    get disconnected() {
-      return disconnected;
-    },
-    timeoutMs,
-  };
-}
 
 /**
  * Handle to a running PTY.
@@ -387,7 +320,7 @@ export class Pty {
 
     if (resp.status >= 400) {
       const body = await resp.text().catch(() => "");
-      if (options.allowNotFound && isNotFound(resp.status, body)) {
+      if (options.allowNotFound && isConnectNotFound(resp.status, body)) {
         return null;
       }
       const detail = body.trim();
@@ -525,66 +458,5 @@ export class Pty {
       handleSendStdin: (data, rt) => this.sendStdin(pid, data, rt),
       handleResize: (size, rt) => this.resize(pid, size, rt),
     });
-  }
-}
-
-/**
- * Yield the ``event`` field of each ProcessEvent JSON message from a
- * Connect-framed stream. Resets ``control``'s idle timer on every frame and
- * stops (raising on error) at the end-of-stream trailer.
- */
-async function* iterConnectEvents(
-  body: ReadableStream<Uint8Array>,
-  control: StreamControl,
-): AsyncGenerator<Record<string, any>> {
-  for await (const { flags, payload } of readConnectFrames(body)) {
-    control.reset();
-    if (flags & CONNECT_COMPRESSED_FLAG) {
-      throw new CubeSandboxError("unsupported compressed Connect stream message");
-    }
-    if (flags & CONNECT_END_STREAM_FLAG) {
-      raiseConnectEndStream(payload);
-      return;
-    }
-    const message = JSON.parse(payload.toString("utf-8"));
-    const event = message.event;
-    if (event !== undefined && event !== null) {
-      yield event as Record<string, any>;
-    }
-  }
-}
-
-/** Best-effort exit-code extraction from an end event. */
-function extractExitCode(end: Record<string, any>): number | null {
-  if (end.exitCode !== undefined && end.exitCode !== null) {
-    return Number(end.exitCode);
-  }
-  if (end.exit_code !== undefined && end.exit_code !== null) {
-    return Number(end.exit_code);
-  }
-  const parsed = exitCodeFromStatus(end.status);
-  if (parsed !== null) {
-    return parsed;
-  }
-  if (end.exited) {
-    return 0;
-  }
-  return null;
-}
-
-/** Detect Connect's ``not_found`` on a unary error response (HTTP 404 or body code). */
-function isNotFound(status: number, body: string): boolean {
-  if (status === 404) {
-    return true;
-  }
-  if (!body) {
-    return false;
-  }
-  try {
-    const parsed = JSON.parse(body);
-    const code = parsed?.code;
-    return typeof code === "string" && code.toLowerCase() === "not_found";
-  } catch {
-    return false;
   }
 }

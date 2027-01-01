@@ -64,10 +64,15 @@ export {
 
 export {
   Commands,
+  CommandHandle,
   ENVD_PORT,
   DEFAULT_ENVD_USER,
   type CommandResult,
+  type CommandOutput,
   type CommandOptions,
+  type CommandConnectOptions,
+  type CommandWaitOptions,
+  type ProcessInfo,
 } from "./commands.js";
 
 export {
