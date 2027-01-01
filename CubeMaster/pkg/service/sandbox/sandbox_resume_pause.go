@@ -43,11 +43,10 @@ import (
 const (
 	// pauseCubeletRPCTimeout is the unified Pause budget (CubeAPI / SDK / Master
 	//↔Cubelet). Cubelet finishes PauseToSnapshot + keep_tombstone Destroy in
-	// one Update RPC and returns ext_info. If Complete DB write fails after
-	// Cubelet succeeded, Master keeps CREATING so the next Pause/Resume
-	// reconciles against Cubelet. On RPC timeout Master records FAILED (legacy
-	// timeout rows remain reconcilable). Explicit Cubelet failure cannot Resume
-	// (delete only).
+	// one Update RPC and returns ext_info. On RPC timeout, transport error, nil
+	// response, or Complete DB write failure, Master keeps CREATING so the next
+	// Pause/Resume reconciles against Cubelet (legacy timeout-marked FAILED rows
+	// remain reconcilable). Explicit Cubelet failure cannot Resume (delete only).
 	pauseCubeletRPCTimeout     = 120 * time.Second
 	maxResumePlacementAttempts = 3
 )
@@ -431,7 +430,6 @@ func reconcilePendingPause(ctx context.Context, req *types.UpdateRequest, rec *p
 	if volErr != nil {
 		log.G(ctx).Warnf("reconcile: parse plugin volume mounts for sandbox=%s snap=%s failed, keeping saved volume IDs: %v",
 			req.SandboxID, rec.SnapshotID, volErr)
-		volumeIDs = rec.PluginVolumeIDs
 	}
 
 	// Ensure pre-pause data-plane route is released on the binding's node (idempotent).
@@ -512,13 +510,7 @@ func reconcileExistingPauseBindingBeforePause(ctx context.Context, req *types.Up
 		}
 	}
 	rec, err := pausesnap.GetBySandbox(ctx, req.SandboxID)
-	if err != nil {
-		if errors.Is(err, pausesnap.ErrNotFound) {
-			if expectedSnap != "" {
-				return conflictRsp("pause snapshot binding no longer exists; skip reconcile pause"), true
-			}
-			return nil, false
-		}
+	if err != nil && !errors.Is(err, pausesnap.ErrNotFound) {
 		return &types.Res{
 			Ret: &types.Ret{
 				RetCode: int(errorcode.ErrorCode_DBError),
@@ -532,11 +524,11 @@ func reconcileExistingPauseBindingBeforePause(ctx context.Context, req *types.Up
 		}
 		return nil, false
 	}
-	if expectedSnap != "" && strings.TrimSpace(rec.SnapshotID) != expectedSnap {
-		return conflictRsp("pause snapshot binding changed; skip reconcile pause"), true
-	}
-	if rec.Status == pausesnap.StatusReady {
-		if expectedSnap != "" {
+	if expectedSnap != "" {
+		if strings.TrimSpace(rec.SnapshotID) != expectedSnap {
+			return conflictRsp("pause snapshot binding changed; skip reconcile pause"), true
+		}
+		if rec.Status == pausesnap.StatusReady {
 			return &types.Res{
 				Ret: &types.Ret{
 					RetCode: int(errorcode.ErrorCode_Success),
@@ -544,14 +536,17 @@ func reconcileExistingPauseBindingBeforePause(ctx context.Context, req *types.Up
 				},
 			}, true
 		}
-		clearStaleReadyPauseBindingIfRunning(ctx, rec, hostIP)
-		return nil, false
-	}
-	if !isPendingPauseStatus(rec) {
-		if expectedSnap != "" {
+		if !isPendingPauseStatus(rec) {
 			return conflictRsp(fmt.Sprintf("pause snapshot status=%s is not pending; skip reconcile pause", rec.Status)), true
 		}
-		return nil, false
+	} else {
+		if rec.Status == pausesnap.StatusReady {
+			clearStaleReadyPauseBindingIfRunning(ctx, rec, hostIP)
+			return nil, false
+		}
+		if !isPendingPauseStatus(rec) {
+			return nil, false
+		}
 	}
 	rsp := &types.Res{
 		Ret: &types.Ret{
