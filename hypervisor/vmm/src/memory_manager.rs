@@ -13,6 +13,7 @@ use crate::pagemap_anon::{
 };
 #[cfg(test)]
 use crate::pagemap_anon::{scan_pagemap_residency, PageResidency};
+use crate::reflink_overlay;
 use crate::soft_dirty::{
     clear_soft_dirty, filter_memory_ranges_by_anon_and_soft_dirty, probe_soft_dirty_support,
 };
@@ -334,6 +335,9 @@ pub struct MemoryManager {
     hugepage_size: Option<u64>,
     prefault: bool,
     thp: bool,
+    // Set when guest RAM is mapped over the shared template base inode by the
+    // reflink-overlay restore: no file then holds the complete guest image.
+    overlay_base_mapped: bool,
     #[cfg(target_arch = "x86_64")]
     sgx_epc_region: Option<SgxEpcRegion>,
     user_provided_zones: bool,
@@ -1328,6 +1332,7 @@ impl MemoryManager {
             hugepages: config.hugepages,
             hugepage_size: config.hugepage_size,
             prefault: config.prefault,
+            overlay_base_mapped: false,
             #[cfg(target_arch = "x86_64")]
             sgx_epc_region: None,
             user_provided_zones,
@@ -1379,20 +1384,74 @@ impl MemoryManager {
                     .map_err(Error::Restore)?;
 
             let fast_restore = Self::support_fast_restore_check(config);
-            let memory_file = if fast_restore {
-                info!("restore non-shared map, speed up restore by share map memory file");
-                Some(
-                    memory_file_target
-                        .open_read()
-                        .map_err(Error::SnapshotOpen)?,
-                )
-            } else {
-                None
-            };
-
+            if fast_restore && !reflink_overlay::enabled() {
+                debug!(
+                    "reflink-overlay restore disabled by {}",
+                    reflink_overlay::ENABLED_ENV
+                );
+            } else if fast_restore && Self::uses_hugepages(config) {
+                debug!("reflink-overlay restore skipped: hugepages");
+            }
+            let overlay_requested =
+                fast_restore && reflink_overlay::enabled() && !Self::uses_hugepages(config);
+            // The overlay's limits are a quarter of the guest memory layout,
+            // not of the (possibly larger, never shrunk) memory volume.
             let mem_snapshot: MemoryManagerSnapshotData = snapshot
                 .to_state(MEMORY_MANAGER_SNAPSHOT_ID)
                 .map_err(Error::Restore)?;
+            let layout_bytes: u64 = mem_snapshot
+                .memory_ranges
+                .regions()
+                .iter()
+                .map(|range| range.length)
+                .sum();
+            // Reflink-overlay restore: when the snapshot is a reflink clone of
+            // the shared template base volume, map the warm base instead and
+            // copy the clone's dirty set on top of it (below, before the
+            // vCPUs restart). Any doubt about the clone/base relationship
+            // falls back to mapping the snapshot volume directly.
+            let mut overlay: Option<reflink_overlay::OverlayRestoreSources> = None;
+            // Legacy path: map the sandbox's own clone; reached whenever the
+            // overlay is not applicable (or switched off).
+            let open_clone = || memory_file_target.open_read().map_err(Error::SnapshotOpen);
+            // Without an overlay the clone itself is mapped (the legacy share-map
+            // path), whichever reason kept the overlay out.
+            let overlay_probe = if overlay_requested {
+                reflink_overlay::prepare(memory_file_target.path(), layout_bytes)
+            } else {
+                Ok(None)
+            };
+            let memory_file = if fast_restore {
+                match overlay_probe {
+                    Ok(Some(reflink_overlay::OverlayRestore { base_file, sources })) => {
+                        info!(
+                            "reflink-overlay restore from shared base, {} dirty bytes in {} ranges",
+                            sources.dirty_bytes,
+                            sources.dirty.len()
+                        );
+                        overlay = Some(sources);
+                        // The mapped file is the base, not the sandbox's
+                        // image: the sandbox's own pages exist only as the
+                        // anonymous overlay copied below. This fd must never
+                        // reach another process as the complete guest image
+                        // (local fd-passing migration, `send_memory_fds`):
+                        // `overlay_base_mapped` is set once the memory is
+                        // mapped below, and `send_memory_fds` fails when it
+                        // is set.
+                        Some(base_file)
+                    }
+                    Ok(None) => {
+                        info!("restore non-shared map, speed up restore by share map memory file");
+                        Some(open_clone()?)
+                    }
+                    Err(reason) => {
+                        reflink_overlay::not_applicable(&reason);
+                        Some(open_clone()?)
+                    }
+                }
+            } else {
+                None
+            };
 
             let mm = MemoryManager::new(
                 vm,
@@ -1409,7 +1468,18 @@ impl MemoryManager {
                 snapshot_cancel,
             )?;
 
-            if !fast_restore {
+            if let Some(sources) = overlay.as_mut() {
+                let copied = {
+                    let mut mm = mm.lock().unwrap();
+                    // Guest RAM is now mapped over the template base inode:
+                    // no file holds this sandbox's complete guest image.
+                    mm.overlay_base_mapped = true;
+                    sources
+                        .overlay_onto(&mm.guest_memory.memory(), &mem_snapshot.memory_ranges)
+                        .map_err(|e| Error::Restore(MigratableError::Restore(e)))?
+                };
+                info!("reflink-overlay restore replayed {} dirty bytes", copied);
+            } else if !fast_restore {
                 info!("restore shared map, fall back to slow restore");
                 mm.lock()
                     .unwrap()
@@ -1424,6 +1494,25 @@ impl MemoryManager {
 
     fn support_fast_restore_check(config: &MemoryConfig) -> bool {
         !config.exist_shared() && !config.has_hotplug_virtio_mem()
+    }
+
+    // Hugepages is the one configuration without shared memory for which
+    // `VmConfig::backed_by_shared_memory()` is true, i.e. for which local
+    // fd-passing migration is allowed. The overlay is not used there; the
+    // check in `send_memory_fds` remains as the backstop.
+    fn uses_hugepages(config: &MemoryConfig) -> bool {
+        config.hugepages
+            || config
+                .zones
+                .as_ref()
+                .map_or(false, |zones| zones.iter().any(|zone| zone.hugepages))
+    }
+
+    /// Whether guest RAM was restored over the shared template base inode
+    /// (reflink-overlay restore). No file then holds this sandbox's complete
+    /// guest image, so its memory fds must not be passed to another process.
+    pub fn overlay_base_mapped(&self) -> bool {
+        self.overlay_base_mapped
     }
 
     fn memfd_create(name: &ffi::CStr, flags: u32) -> Result<RawFd, io::Error> {

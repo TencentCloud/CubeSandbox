@@ -82,6 +82,7 @@ pub mod memory_manager;
 pub mod migration;
 pub mod pagemap_anon;
 mod pci_segment;
+mod reflink_overlay;
 pub mod seccomp_filters;
 mod serial_manager;
 mod sigwinch_listener;
