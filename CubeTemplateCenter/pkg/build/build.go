@@ -41,6 +41,40 @@ var artifactBuildLocks = newKeyedMutex()
 
 var getDB = templatecenter.GetDB
 
+var builderInstanceID = newBuilderInstanceID()
+
+// BuilderInstanceID returns the stable per-process builder identifier reported
+// on active build jobs so the reconciler can distinguish live vs. restarted owners.
+func BuilderInstanceID() string {
+	return builderInstanceID
+}
+
+func newBuilderInstanceID() string {
+	host, _ := os.Hostname()
+	host = strings.TrimSpace(host)
+	suffix := fmt.Sprintf("%d-%x", os.Getpid(), time.Now().UnixNano()&0xffff)
+	if host == "" {
+		return "tc-" + suffix
+	}
+	// Truncate host prefix cleanly so the total fits within varchar(64)
+	// without splitting multi-byte UTF-8 runes.
+	maxHost := 64 - 1 - len(suffix)
+	if len(host) > maxHost {
+		var b strings.Builder
+		for _, r := range host {
+			if b.Len()+len(string(r)) > maxHost {
+				break
+			}
+			b.WriteRune(r)
+		}
+		host = b.String()
+	}
+	if host == "" {
+		return "tc-" + suffix
+	}
+	return host + "-" + suffix
+}
+
 // keyedMutex is a per-key mutex set with automatic cleanup of idle entries.
 type keyedMutex struct {
 	mu    sync.Mutex
@@ -96,6 +130,24 @@ func (k *keyedMutex) Lock(key string) func() {
 //     when it resumes the job for distribution)
 //   - Distribute artifact to Cubelet nodes
 func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImageReq, downloadBaseURL string, envdSHA string, envdData []byte) (err error) {
+	// Guard db.Config != nil so unit tests that stub getDB with &gorm.DB{} do not panic.
+	if db := getDB(); db != nil && db.Config != nil {
+		var acquired bool
+		lockErr := lock.WithJobLock(ctx, db, jobID, func() error {
+			acquired = true
+			return runBuild(ctx, jobID, req, downloadBaseURL, envdSHA, envdData, builderInstanceID)
+		})
+		if acquired || errors.Is(lockErr, lock.ErrJobLockHeld) {
+			return lockErr
+		}
+		// Fail open on transient DB lock errors: continue without builder_id
+		// so the reconciler falls back to the normal staleness timeout.
+		log.G(ctx).Warnf("acquire per-job liveness lock for job %s failed (continuing without builder_id): %v", jobID, lockErr)
+	}
+	return runBuild(ctx, jobID, req, downloadBaseURL, envdSHA, envdData, "")
+}
+
+func runBuild(ctx context.Context, jobID string, req *types.CreateTemplateFromImageReq, downloadBaseURL string, envdSHA string, envdData []byte, activeBuilderID string) (err error) {
 	requestID := ""
 	if req.Request != nil {
 		requestID = req.Request.RequestID
@@ -114,7 +166,7 @@ func Build(ctx context.Context, jobID string, req *types.CreateTemplateFromImage
 	})
 	ctx = log.WithLogger(ctx, logger)
 
-	reporter := NewReporter()
+	reporter := NewReporter().WithBuilderID(activeBuilderID)
 	defer reporter.Close()
 
 	reportPhase := func(phase string, progress int) {

@@ -140,9 +140,16 @@ func TestSessionLock(t *testing.T) {
 	build := func(ctx context.Context, db *gorm.DB, fn func() error) error {
 		return WithBuildLock(ctx, db, fp, fn)
 	}
+	jobID := "job-uuid-1234-5678"
+	jobLock := func(ctx context.Context, db *gorm.DB, fn func() error) error {
+		return WithJobLock(ctx, db, jobID, fn)
+	}
 	for _, dialect := range []string{"mysql", "postgres"} {
 		t.Run(dialect+"/WithBuildLock", func(t *testing.T) {
 			testSessionLock(t, dialect, build, normalizeLockName("tc_build_"+fp), ErrBuildInProgress)
+		})
+		t.Run(dialect+"/WithJobLock", func(t *testing.T) {
+			testSessionLock(t, dialect, jobLock, normalizeLockName("tc_job_"+jobID), ErrJobLockHeld)
 		})
 		t.Run(dialect+"/WithReconcileLock", func(t *testing.T) {
 			testSessionLock(t, dialect, WithReconcileLock, "tc_reconcile_v1", nil)

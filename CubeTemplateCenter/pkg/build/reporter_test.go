@@ -359,3 +359,24 @@ func TestNewReporterEndpointResolution(t *testing.T) {
 		})
 	}
 }
+
+func TestReporterWithBuilderID(t *testing.T) {
+	var got map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	r := (&Reporter{masterURL: srv.URL, httpClient: srv.Client()}).WithBuilderID("tc-host-1")
+	input := map[string]any{"status": "RUNNING", "phase": "BUILDING_EXT4"}
+	if err := r.Report(context.Background(), "job-1", input); err != nil {
+		t.Fatalf("Report: %v", err)
+	}
+	if got["builder_id"] != "tc-host-1" {
+		t.Fatalf("reported builder_id = %v, want tc-host-1", got["builder_id"])
+	}
+	if _, mutated := input["builder_id"]; mutated {
+		t.Fatal("Report mutated caller input map")
+	}
+}
