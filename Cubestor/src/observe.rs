@@ -1291,13 +1291,11 @@ mod tests {
     fn frontend_log_sampling_preserves_errors_outliers_and_metrics() {
         // Isolate the process-wide levels, counters and log windows from other tests.
         const CHILD: &str = "CUBESTOR_TEST_FRONTEND_LOG_CHILD";
+        const TEST_NAME: &str =
+            "observe::tests::frontend_log_sampling_preserves_errors_outliers_and_metrics";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    std::thread::current().name().unwrap(),
-                    "--nocapture",
-                ])
+                .args(["--exact", TEST_NAME, "--nocapture"])
                 .env(CHILD, "1")
                 .output()
                 .unwrap();

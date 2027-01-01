@@ -29,6 +29,7 @@ use wire::Pdu;
 
 // Keep room for Identify plus framing, not a connection's peak Get Log size.
 const RETAIN_FRAME_BYTES: usize = 8 * 1024;
+const MAX_HANDSHAKE_PAYLOAD: usize = 1024;
 
 enum Incoming {
     Handshake,
@@ -66,7 +67,16 @@ impl Frames {
         };
         let (hlen, plen) = wire::pdu_lengths(&self.buf, max)?;
         let buffered = match incoming {
-            Incoming::Handshake if plen - hlen <= 1024 => plen,
+            Incoming::Handshake if plen - hlen <= MAX_HANDSHAKE_PAYLOAD => plen,
+            Incoming::Handshake => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!(
+                        "handshake payload of {} bytes exceeds {MAX_HANDSHAKE_PAYLOAD} bytes",
+                        plen - hlen
+                    ),
+                ))
+            }
             // Admin dispatch only consumes the SQE. Drain inline data before
             // replying, even for unsupported commands such as Firmware Download.
             Incoming::Admin { .. } if self.buf[0] == wire::CAPSULE_CMD => hlen,
@@ -76,7 +86,6 @@ impl Frames {
                     format!("unexpected Admin PDU type {:#x}", self.buf[0]),
                 ))
             }
-            Incoming::Handshake => return Err(ErrorKind::InvalidData.into()),
         };
         self.buf.resize(buffered, 0);
         if !self.transfer(fd, plen)? {
@@ -225,15 +234,14 @@ impl PoolShared {
 
     pub(super) fn expire_handshakes(&self, now: Instant) {
         let stopping = self.stop.load(Ordering::Acquire);
-        let expired: Vec<_> = lock(&self.handshakes)
-            .pending
-            .extract_if(|_, entry| {
-                entry
-                    .as_ref()
-                    .is_some_and(|h| stopping || h.deadline <= now)
-            })
-            .filter_map(|(_, h)| h)
-            .collect();
+        let mut expired = Vec::new();
+        lock(&self.handshakes).pending.retain(|_, entry| {
+            if let Some(h) = entry.take_if(|h| stopping || h.deadline <= now) {
+                expired.push(h);
+                return false;
+            }
+            true
+        });
         // Releasing an attached queue can close peers. Never hold the
         // admission lock across rollback or socket teardown.
         for h in expired {
@@ -412,7 +420,12 @@ pub(super) fn dispatch_admin(pool: &PoolShared, conn: &Conn) -> io::Result<()> {
                     break;
                 }
             }
-            _ => return Err(ErrorKind::InvalidData.into()),
+            _ => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("unexpected execution step for Admin opcode {:#04x}", sqe[0]),
+                ))
+            }
         }
     }
     if closing() {
@@ -477,10 +490,9 @@ mod tests {
 
         // Connect still rejects the same oversized payload from the header alone.
         wire::send_all(client.as_raw_fd(), &header).unwrap();
-        assert_eq!(
-            frames.receive(fd, Incoming::Handshake).unwrap_err().kind(),
-            ErrorKind::InvalidData
-        );
+        let err = frames.receive(fd, Incoming::Handshake).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(err.to_string().contains("8192 bytes exceeds 1024 bytes"));
     }
 
     #[test]
