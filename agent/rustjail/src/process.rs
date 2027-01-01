@@ -576,10 +576,17 @@ impl Process {
         notify.notify_one();
     }
 
-    pub async fn close_stdin(&mut self) {
-        if let Some(task) = self.passfd_stdin_task.take() {
-            task.abort();
-            let _ = task.await;
+    pub async fn close_stdin(&mut self, drain_passfd_stdin: bool) {
+        // A non-TTY passfd task owns a duplicate of parent_stdin. Keep that
+        // writer alive until transport EOF has drained all queued input; only
+        // then can the process observe EOF. Do not wait here: a slow consumer
+        // must not block signal/delete RPCs behind the sandbox lock.
+        // PTYs and hosts that do not forward transport EOF still need teardown.
+        if self.tty || !drain_passfd_stdin {
+            if let Some(task) = self.passfd_stdin_task.take() {
+                task.abort();
+                let _ = task.await;
+            }
         }
         close_process_stream!(self, term_master, TermMaster);
         close_process_stream!(self, parent_stdin, ParentStdin);
@@ -756,6 +763,115 @@ mod tests {
     use std::os::unix::io::AsRawFd;
 
     use super::*;
+
+    #[tokio::test]
+    async fn close_stdin_preserves_queued_passfd_input() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let logger = Logger::root(slog::Discard, o!("source" => "unit-test"));
+        let mut process =
+            Process::new(&logger, &OCIProcess::default(), "stdin-drain", false, 32).unwrap();
+        let (mut input, source) = tokio::io::duplex(64);
+        let (sink, mut output) = tokio::io::duplex(4);
+        let expected = b"queued input must survive immediate CloseIO";
+        input.write_all(expected).await.unwrap();
+        input.shutdown().await.unwrap();
+        process.passfd_stdin_task = Some(tokio::spawn(async move {
+            copy_passfd_stdin(source, sink, logger, "test").await;
+        }));
+
+        // The consumer has not started: CloseIO must not wait for it or cancel
+        // the producer. A repeated close must preserve the same pending bytes.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            process.close_stdin(true).await;
+            process.close_stdin(true).await;
+        })
+        .await
+        .unwrap();
+        let mut actual = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            output.read_to_end(&mut actual),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn close_stdin_pipe_eof_follows_copy_completion() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let logger = Logger::root(slog::Discard, o!("source" => "unit-test"));
+        let mut process =
+            Process::new(&logger, &OCIProcess::default(), "stdin-eof", false, 32).unwrap();
+        let (read_fd, write_fd) = unistd::pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK).unwrap();
+        process.parent_stdin = Some(write_fd);
+        let sink = PipeStream::from_fd(unistd::dup(write_fd).unwrap());
+        let mut output = PipeStream::from_fd(read_fd);
+        let (mut input, source) = tokio::io::duplex(64);
+        input.write_all(b"before EOF").await.unwrap();
+        input.shutdown().await.unwrap();
+        process.passfd_stdin_task = Some(tokio::spawn(async move {
+            copy_passfd_stdin(source, sink, logger, "test").await;
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(2), process.close_stdin(true))
+            .await
+            .unwrap();
+        assert!(process.parent_stdin.is_none());
+        let mut actual = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            output.read_to_end(&mut actual),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(actual, b"before EOF");
+    }
+
+    #[tokio::test]
+    async fn close_stdin_keeps_blocked_copy_cancellable() {
+        use tokio::io::AsyncWriteExt;
+        let logger = Logger::root(slog::Discard, o!("source" => "unit-test"));
+        let mut process =
+            Process::new(&logger, &OCIProcess::default(), "stdin-cancel", false, 32).unwrap();
+        let (mut input, source) = tokio::io::duplex(64);
+        let (sink, _unread_output) = tokio::io::duplex(1);
+        input.write_all(b"blocked consumer").await.unwrap();
+        input.shutdown().await.unwrap();
+        process.passfd_stdin_task = Some(tokio::spawn(async move {
+            copy_passfd_stdin(source, sink, logger, "test").await;
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(2), process.close_stdin(true))
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        assert!(!process.passfd_stdin_task.as_ref().unwrap().is_finished());
+        // The process still owns the task, so exit/reconnect/cleanup can stop it.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            process.abort_and_wait_passfd_tasks(),
+        )
+        .await
+        .unwrap();
+        assert!(process.passfd_stdin_task.is_none());
+    }
+
+    #[tokio::test]
+    async fn close_stdin_without_transport_eof_cancels_copy() {
+        let logger = Logger::root(slog::Discard, o!("source" => "unit-test"));
+        let mut process =
+            Process::new(&logger, &OCIProcess::default(), "legacy-close", false, 32).unwrap();
+        process.passfd_stdin_task = Some(tokio::spawn(std::future::pending()));
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            process.close_stdin(false),
+        )
+        .await
+        .unwrap();
+        assert!(process.passfd_stdin_task.is_none());
+    }
 
     /*
     #[test]

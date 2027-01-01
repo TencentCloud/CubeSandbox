@@ -1735,6 +1735,64 @@ mod tests {
     }
 
     #[test]
+    fn test_passfd_hup_disarms_listener_until_data_and_credit_drain() {
+        let mut ctx = MuxerTestContext::new("passfd_hup_backpressure");
+        let mut fds = [-1; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK) },
+            0
+        );
+        let reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        let mut writer = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+        let fd = reader.as_raw_fd();
+        let (control, _peer) = UnixStream::pair().unwrap();
+        let key = ConnMapKey {
+            local_port: 1026,
+            peer_port: 1025,
+        };
+        let conn = MuxerConnection::new_peer_init(
+            VsockBackendStream::PassFd(PassFdStream::new(reader, control, PassFdLabel::Stdin)),
+            uapi::VSOCK_HOST_CID,
+            PEER_CID,
+            key.local_port,
+            key.peer_port,
+            3,
+        );
+        ctx.muxer.add_connection(key, conn).unwrap();
+        ctx.recv();
+        assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_RESPONSE);
+        writer.write_all(b"abcdef").unwrap();
+        drop(writer);
+        ctx.notify_muxer();
+        assert!(!ctx.muxer.listener_map.contains_key(&fd));
+        ctx.recv();
+        assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_RW);
+        assert_eq!(&ctx.pkt.buf().unwrap()[..ctx.pkt.len() as usize], b"abc");
+        // Credit exhausted: even a permanent HUP must not keep epoll readable.
+        assert!(!ctx.muxer.listener_map.contains_key(&fd));
+        let mut events = [epoll::Event::new(epoll::Events::empty(), 0)];
+        assert_eq!(
+            epoll::wait(ctx.muxer.epoll_file.as_raw_fd(), 0, &mut events).unwrap(),
+            0
+        );
+        ctx.init_pkt(key.local_port, key.peer_port, uapi::VSOCK_OP_CREDIT_UPDATE)
+            .set_fwd_cnt(3);
+        ctx.send();
+        assert!(ctx.muxer.listener_map.contains_key(&fd));
+        ctx.notify_muxer();
+        assert!(!ctx.muxer.listener_map.contains_key(&fd));
+        ctx.recv();
+        assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_RW);
+        assert_eq!(&ctx.pkt.buf().unwrap()[..ctx.pkt.len() as usize], b"def");
+        assert!(ctx.muxer.listener_map.contains_key(&fd));
+        ctx.notify_muxer();
+        assert!(!ctx.muxer.listener_map.contains_key(&fd));
+        ctx.recv();
+        assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_SHUTDOWN);
+        assert!(!ctx.muxer.listener_map.contains_key(&fd));
+    }
+
+    #[test]
     fn test_bad_peer_pkt() {
         const LOCAL_PORT: u32 = 1026;
         const PEER_PORT: u32 = 1025;

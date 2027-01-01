@@ -7523,6 +7523,7 @@ pub struct CloseStdinRequest {
     // message fields
     pub container_id: ::std::string::String,
     pub exec_id: ::std::string::String,
+    pub drain_passfd_stdin: bool,
     // special fields
     #[cfg_attr(feature = "with-serde", serde(skip))]
     pub unknown_fields: ::protobuf::UnknownFields,
@@ -7592,6 +7593,21 @@ impl CloseStdinRequest {
     pub fn take_exec_id(&mut self) -> ::std::string::String {
         ::std::mem::replace(&mut self.exec_id, ::std::string::String::new())
     }
+
+    // bool drain_passfd_stdin = 3;
+
+
+    pub fn get_drain_passfd_stdin(&self) -> bool {
+        self.drain_passfd_stdin
+    }
+    pub fn clear_drain_passfd_stdin(&mut self) {
+        self.drain_passfd_stdin = false;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_drain_passfd_stdin(&mut self, v: bool) {
+        self.drain_passfd_stdin = v;
+    }
 }
 
 impl ::protobuf::Message for CloseStdinRequest {
@@ -7608,6 +7624,13 @@ impl ::protobuf::Message for CloseStdinRequest {
                 },
                 2 => {
                     ::protobuf::rt::read_singular_proto3_string_into(wire_type, is, &mut self.exec_id)?;
+                },
+                3 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_bool()?;
+                    self.drain_passfd_stdin = tmp;
                 },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
@@ -7627,6 +7650,9 @@ impl ::protobuf::Message for CloseStdinRequest {
         if !self.exec_id.is_empty() {
             my_size += ::protobuf::rt::string_size(2, &self.exec_id);
         }
+        if self.drain_passfd_stdin != false {
+            my_size += 2;
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -7638,6 +7664,9 @@ impl ::protobuf::Message for CloseStdinRequest {
         }
         if !self.exec_id.is_empty() {
             os.write_string(2, &self.exec_id)?;
+        }
+        if self.drain_passfd_stdin != false {
+            os.write_bool(3, self.drain_passfd_stdin)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -7687,6 +7716,11 @@ impl ::protobuf::Message for CloseStdinRequest {
                 |m: &CloseStdinRequest| { &m.exec_id },
                 |m: &mut CloseStdinRequest| { &mut m.exec_id },
             ));
+            fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBool>(
+                "drain_passfd_stdin",
+                |m: &CloseStdinRequest| { &m.drain_passfd_stdin },
+                |m: &mut CloseStdinRequest| { &mut m.drain_passfd_stdin },
+            ));
             ::protobuf::reflect::MessageDescriptor::new_pb_name::<CloseStdinRequest>(
                 "CloseStdinRequest",
                 fields,
@@ -7705,6 +7739,7 @@ impl ::protobuf::Clear for CloseStdinRequest {
     fn clear(&mut self) {
         self.container_id.clear();
         self.exec_id.clear();
+        self.drain_passfd_stdin = false;
         self.unknown_fields.clear();
     }
 }
@@ -17558,88 +17593,89 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     uest\x12#\n\x0ccontainer_id\x18\x01\x20\x01(\tR\x0bcontainerIdB\0\x12\
     \x19\n\x07exec_id\x18\x02\x20\x01(\tR\x06execIdB\0\x12\x12\n\x03len\x18\
     \x03\x20\x01(\rR\x03lenB\0:\0\",\n\x12ReadStreamResponse\x12\x14\n\x04da\
-    ta\x18\x01\x20\x01(\x0cR\x04dataB\0:\0\"U\n\x11CloseStdinRequest\x12#\n\
-    \x0ccontainer_id\x18\x01\x20\x01(\tR\x0bcontainerIdB\0\x12\x19\n\x07exec\
-    _id\x18\x02\x20\x01(\tR\x06execIdB\0:\0\"\x85\x01\n\x13TtyWinResizeReque\
-    st\x12#\n\x0ccontainer_id\x18\x01\x20\x01(\tR\x0bcontainerIdB\0\x12\x19\
-    \n\x07exec_id\x18\x02\x20\x01(\tR\x06execIdB\0\x12\x12\n\x03row\x18\x03\
-    \x20\x01(\rR\x03rowB\0\x12\x18\n\x06column\x18\x04\x20\x01(\rR\x06column\
-    B\0:\0\"H\n\x0cKernelModule\x12\x14\n\x04name\x18\x01\x20\x01(\tR\x04nam\
-    eB\0\x12\x20\n\nparameters\x18\x02\x20\x03(\tR\nparametersB\0:\0\"\xe8\
-    \x04\n\x14CreateSandboxRequest\x12\x1c\n\x08hostname\x18\x01\x20\x01(\tR\
-    \x08hostnameB\0\x12\x12\n\x03dns\x18\x02\x20\x03(\tR\x03dnsB\0\x12+\n\
-    \x08storages\x18\x03\x20\x03(\x0b2\r.grpc.StorageR\x08storagesB\0\x12%\n\
-    \rsandbox_pidns\x18\x04\x20\x01(\x08R\x0csandboxPidnsB\0\x12\x1f\n\nsand\
-    box_id\x18\x05\x20\x01(\tR\tsandboxIdB\0\x12(\n\x0fguest_hook_path\x18\
-    \x06\x20\x01(\tR\rguestHookPathB\0\x12;\n\x0ekernel_modules\x18\x07\x20\
-    \x03(\x0b2\x12.grpc.KernelModuleR\rkernelModulesB\0\x122\n\ninterfaces\
-    \x18\x08\x20\x03(\x0b2\x10.types.InterfaceR\ninterfacesB\0\x12&\n\x06rou\
-    tes\x18\t\x20\x03(\x0b2\x0c.types.RouteR\x06routesB\0\x128\n\x0cARPNeigh\
-    bors\x18\n\x20\x03(\x0b2\x12.types.ARPNeighborR\x0cARPNeighborsB\0\x12\
-    \x1b\n\x08cube_vip\x18\x0b\x20\x01(\tR\x07cubeVipB\0\x12/\n\x13cube_pres\
-    erve_mem_m\x18\x0c\x20\x01(\rR\x10cubePreserveMemMB\0\x12*\n\x10cube_mvm\
-    _monitor\x18\r\x20\x01(\x08R\x0ecubeMvmMonitorB\0\x120\n\nstart_mode\x18\
-    \x0e\x20\x01(\x0e2\x0f.grpc.StartModeR\tstartModeB\0:\0\"\x19\n\x15Destr\
-    oySandboxRequest:\0\"B\n\nInterfaces\x122\n\nInterfaces\x18\x01\x20\x03(\
-    \x0b2\x10.types.InterfaceR\nInterfacesB\0:\0\"2\n\x06Routes\x12&\n\x06Ro\
-    utes\x18\x01\x20\x03(\x0b2\x0c.types.RouteR\x06RoutesB\0:\0\"L\n\x16Upda\
-    teInterfaceRequest\x120\n\tinterface\x18\x01\x20\x01(\x0b2\x10.types.Int\
-    erfaceR\tinterfaceB\0:\0\"?\n\x13UpdateRoutesRequest\x12&\n\x06routes\
-    \x18\x01\x20\x01(\x0b2\x0c.grpc.RoutesR\x06routesB\0:\0\"\x19\n\x15ListI\
-    nterfacesRequest:\0\"\x15\n\x11ListRoutesRequest:\0\"J\n\x0cARPNeighbors\
-    \x128\n\x0cARPNeighbors\x18\x01\x20\x03(\x0b2\x12.types.ARPNeighborR\x0c\
-    ARPNeighborsB\0:\0\"N\n\x16AddARPNeighborsRequest\x122\n\tneighbors\x18\
-    \x01\x20\x01(\x0b2\x12.grpc.ARPNeighborsR\tneighborsB\0:\0\"1\n\x12GetIP\
-    TablesRequest\x12\x19\n\x07is_ipv6\x18\x01\x20\x01(\x08R\x06isIpv6B\0:\0\
-    \"-\n\x13GetIPTablesResponse\x12\x14\n\x04data\x18\x01\x20\x01(\x0cR\x04\
-    dataB\0:\0\"G\n\x12SetIPTablesRequest\x12\x19\n\x07is_ipv6\x18\x01\x20\
-    \x01(\x08R\x06isIpv6B\0\x12\x14\n\x04data\x18\x02\x20\x01(\x0cR\x04dataB\
-    \0:\0\"-\n\x13SetIPTablesResponse\x12\x14\n\x04data\x18\x01\x20\x01(\x0c\
-    R\x04dataB\0:\0\"\xb4\x01\n\x13OnlineCPUMemRequest\x12\x14\n\x04wait\x18\
-    \x01\x20\x01(\x08R\x04waitB\0\x12\x19\n\x07nb_cpus\x18\x02\x20\x01(\rR\
-    \x06nbCpusB\0\x12\x1b\n\x08cpu_only\x18\x03\x20\x01(\x08R\x07cpuOnlyB\0\
-    \x12!\n\x0btarget_cpus\x18\x04\x20\x01(\rR\ntargetCpusB\0\x12*\n\x10targ\
-    et_memory_mb\x18\x05\x20\x01(\x04R\x0etargetMemoryMbB\0:\0\"\xb0\x01\n\
-    \x14MountVirtioFsRequest\x12#\n\x0ccontainer_id\x18\x01\x20\x01(\tR\x0bc\
-    ontainerIdB\0\x12\x12\n\x03tag\x18\x02\x20\x01(\tR\x03tagB\0\x12!\n\x0bm\
-    ount_point\x18\x03\x20\x01(\tR\nmountPointB\0\x12\x1d\n\tread_only\x18\
-    \x04\x20\x01(\x08R\x08readOnlyB\0\x12\x1b\n\x08pci_addr\x18\x05\x20\x01(\
-    \tR\x07pciAddrB\0:\0\"0\n\x16ReseedRandomDevRequest\x12\x14\n\x04data\
-    \x18\x02\x20\x01(\x0cR\x04dataB\0:\0\"\xd4\x01\n\x0cAgentDetails\x12\x1a\
-    \n\x07version\x18\x01\x20\x01(\tR\x07versionB\0\x12!\n\x0binit_daemon\
-    \x18\x02\x20\x01(\x08R\ninitDaemonB\0\x12)\n\x0fdevice_handlers\x18\x03\
-    \x20\x03(\tR\x0edeviceHandlersB\0\x12+\n\x10storage_handlers\x18\x04\x20\
-    \x03(\tR\x0fstorageHandlersB\0\x12+\n\x10supports_seccomp\x18\x05\x20\
-    \x01(\x08R\x0fsupportsSeccompB\0:\0\"m\n\x13GuestDetailsRequest\x12&\n\
-    \x0emem_block_size\x18\x01\x20\x01(\x08R\x0cmemBlockSizeB\0\x12,\n\x11me\
-    m_hotplug_probe\x18\x02\x20\x01(\x08R\x0fmemHotplugProbeB\0:\0\"\xb7\x02\
-    \n\x14GuestDetailsResponse\x121\n\x14mem_block_size_bytes\x18\x01\x20\
-    \x01(\x04R\x11memBlockSizeBytesB\0\x129\n\ragent_details\x18\x02\x20\x01\
-    (\x0b2\x12.grpc.AgentDetailsR\x0cagentDetailsB\0\x12;\n\x19support_mem_h\
-    otplug_probe\x18\x03\x20\x01(\x08R\x16supportMemHotplugProbeB\0\x12<\n\
-    \x19support_filesystem_freeze\x18\x04\x20\x01(\x08R\x17supportFilesystem\
-    FreezeB\0\x124\n\x15support_rootfs_resize\x18\x05\x20\x01(\x08R\x13suppo\
-    rtRootfsResizeB\0:\0\":\n\x13FreezeRootfsRequest\x12!\n\x0bmount_point\
-    \x18\x01\x20\x01(\tR\nmountPointB\0:\0\"2\n\x14FreezeRootfsResponse\x12\
-    \x18\n\x06device\x18\x01\x20\x01(\x04R\x06deviceB\0:\0\"8\n\x11ThawRootf\
-    sRequest\x12!\n\x0bmount_point\x18\x01\x20\x01(\tR\nmountPointB\0:\0\"y\
-    \n\x13ResizeRootfsRequest\x12!\n\x0bmount_point\x18\x01\x20\x01(\tR\nmou\
-    ntPointB\0\x12=\n\x1aexpected_device_size_bytes\x18\x02\x20\x01(\x04R\
-    \x17expectedDeviceSizeBytesB\0:\0\"\xcb\x01\n\x14ResizeRootfsResponse\
-    \x12,\n\x11device_size_bytes\x18\x01\x20\x01(\x04R\x0fdeviceSizeBytesB\0\
-    \x124\n\x15filesystem_size_bytes\x18\x02\x20\x01(\x04R\x13filesystemSize\
-    BytesB\0\x12*\n\x10block_size_bytes\x18\x03\x20\x01(\x04R\x0eblockSizeBy\
-    tesB\0\x12!\n\x0bblock_count\x18\x04\x20\x01(\x04R\nblockCountB\0:\0\"P\
-    \n\x18MemHotplugByProbeRequest\x122\n\x13memHotplugProbeAddr\x18\x01\x20\
-    \x03(\x04R\x13memHotplugProbeAddrB\0:\0\"E\n\x17SetGuestDateTimeRequest\
-    \x12\x12\n\x03Sec\x18\x01\x20\x01(\x03R\x03SecB\0\x12\x14\n\x04Usec\x18\
-    \x02\x20\x01(\x03R\x04UsecB\0:\0\"v\n\x07FSGroup\x12\x1b\n\x08group_id\
-    \x18\x02\x20\x01(\rR\x07groupIdB\0\x12L\n\x13group_change_policy\x18\x03\
-    \x20\x01(\x0e2\x1a.types.FSGroupChangePolicyR\x11groupChangePolicyB\0:\0\
-    \"\xb3\x02\n\x07Storage\x12\x18\n\x06driver\x18\x01\x20\x01(\tR\x06drive\
-    rB\0\x12'\n\x0edriver_options\x18\x02\x20\x03(\tR\rdriverOptionsB\0\x12\
-    \x18\n\x06source\x18\x03\x20\x01(\tR\x06sourceB\0\x12\x18\n\x06fstype\
-    \x18\x04\x20\x01(\tR\x06fstypeB\0\x12\x1a\n\x07options\x18\x05\x20\x03(\
+    ta\x18\x01\x20\x01(\x0cR\x04dataB\0:\0\"\x85\x01\n\x11CloseStdinRequest\
+    \x12#\n\x0ccontainer_id\x18\x01\x20\x01(\tR\x0bcontainerIdB\0\x12\x19\n\
+    \x07exec_id\x18\x02\x20\x01(\tR\x06execIdB\0\x12.\n\x12drain_passfd_stdi\
+    n\x18\x03\x20\x01(\x08R\x10drainPassfdStdinB\0:\0\"\x85\x01\n\x13TtyWinR\
+    esizeRequest\x12#\n\x0ccontainer_id\x18\x01\x20\x01(\tR\x0bcontainerIdB\
+    \0\x12\x19\n\x07exec_id\x18\x02\x20\x01(\tR\x06execIdB\0\x12\x12\n\x03ro\
+    w\x18\x03\x20\x01(\rR\x03rowB\0\x12\x18\n\x06column\x18\x04\x20\x01(\rR\
+    \x06columnB\0:\0\"H\n\x0cKernelModule\x12\x14\n\x04name\x18\x01\x20\x01(\
+    \tR\x04nameB\0\x12\x20\n\nparameters\x18\x02\x20\x03(\tR\nparametersB\0:\
+    \0\"\xe8\x04\n\x14CreateSandboxRequest\x12\x1c\n\x08hostname\x18\x01\x20\
+    \x01(\tR\x08hostnameB\0\x12\x12\n\x03dns\x18\x02\x20\x03(\tR\x03dnsB\0\
+    \x12+\n\x08storages\x18\x03\x20\x03(\x0b2\r.grpc.StorageR\x08storagesB\0\
+    \x12%\n\rsandbox_pidns\x18\x04\x20\x01(\x08R\x0csandboxPidnsB\0\x12\x1f\
+    \n\nsandbox_id\x18\x05\x20\x01(\tR\tsandboxIdB\0\x12(\n\x0fguest_hook_pa\
+    th\x18\x06\x20\x01(\tR\rguestHookPathB\0\x12;\n\x0ekernel_modules\x18\
+    \x07\x20\x03(\x0b2\x12.grpc.KernelModuleR\rkernelModulesB\0\x122\n\ninte\
+    rfaces\x18\x08\x20\x03(\x0b2\x10.types.InterfaceR\ninterfacesB\0\x12&\n\
+    \x06routes\x18\t\x20\x03(\x0b2\x0c.types.RouteR\x06routesB\0\x128\n\x0cA\
+    RPNeighbors\x18\n\x20\x03(\x0b2\x12.types.ARPNeighborR\x0cARPNeighborsB\
+    \0\x12\x1b\n\x08cube_vip\x18\x0b\x20\x01(\tR\x07cubeVipB\0\x12/\n\x13cub\
+    e_preserve_mem_m\x18\x0c\x20\x01(\rR\x10cubePreserveMemMB\0\x12*\n\x10cu\
+    be_mvm_monitor\x18\r\x20\x01(\x08R\x0ecubeMvmMonitorB\0\x120\n\nstart_mo\
+    de\x18\x0e\x20\x01(\x0e2\x0f.grpc.StartModeR\tstartModeB\0:\0\"\x19\n\
+    \x15DestroySandboxRequest:\0\"B\n\nInterfaces\x122\n\nInterfaces\x18\x01\
+    \x20\x03(\x0b2\x10.types.InterfaceR\nInterfacesB\0:\0\"2\n\x06Routes\x12\
+    &\n\x06Routes\x18\x01\x20\x03(\x0b2\x0c.types.RouteR\x06RoutesB\0:\0\"L\
+    \n\x16UpdateInterfaceRequest\x120\n\tinterface\x18\x01\x20\x01(\x0b2\x10\
+    .types.InterfaceR\tinterfaceB\0:\0\"?\n\x13UpdateRoutesRequest\x12&\n\
+    \x06routes\x18\x01\x20\x01(\x0b2\x0c.grpc.RoutesR\x06routesB\0:\0\"\x19\
+    \n\x15ListInterfacesRequest:\0\"\x15\n\x11ListRoutesRequest:\0\"J\n\x0cA\
+    RPNeighbors\x128\n\x0cARPNeighbors\x18\x01\x20\x03(\x0b2\x12.types.ARPNe\
+    ighborR\x0cARPNeighborsB\0:\0\"N\n\x16AddARPNeighborsRequest\x122\n\tnei\
+    ghbors\x18\x01\x20\x01(\x0b2\x12.grpc.ARPNeighborsR\tneighborsB\0:\0\"1\
+    \n\x12GetIPTablesRequest\x12\x19\n\x07is_ipv6\x18\x01\x20\x01(\x08R\x06i\
+    sIpv6B\0:\0\"-\n\x13GetIPTablesResponse\x12\x14\n\x04data\x18\x01\x20\
+    \x01(\x0cR\x04dataB\0:\0\"G\n\x12SetIPTablesRequest\x12\x19\n\x07is_ipv6\
+    \x18\x01\x20\x01(\x08R\x06isIpv6B\0\x12\x14\n\x04data\x18\x02\x20\x01(\
+    \x0cR\x04dataB\0:\0\"-\n\x13SetIPTablesResponse\x12\x14\n\x04data\x18\
+    \x01\x20\x01(\x0cR\x04dataB\0:\0\"\xb4\x01\n\x13OnlineCPUMemRequest\x12\
+    \x14\n\x04wait\x18\x01\x20\x01(\x08R\x04waitB\0\x12\x19\n\x07nb_cpus\x18\
+    \x02\x20\x01(\rR\x06nbCpusB\0\x12\x1b\n\x08cpu_only\x18\x03\x20\x01(\x08\
+    R\x07cpuOnlyB\0\x12!\n\x0btarget_cpus\x18\x04\x20\x01(\rR\ntargetCpusB\0\
+    \x12*\n\x10target_memory_mb\x18\x05\x20\x01(\x04R\x0etargetMemoryMbB\0:\
+    \0\"\xb0\x01\n\x14MountVirtioFsRequest\x12#\n\x0ccontainer_id\x18\x01\
+    \x20\x01(\tR\x0bcontainerIdB\0\x12\x12\n\x03tag\x18\x02\x20\x01(\tR\x03t\
+    agB\0\x12!\n\x0bmount_point\x18\x03\x20\x01(\tR\nmountPointB\0\x12\x1d\n\
+    \tread_only\x18\x04\x20\x01(\x08R\x08readOnlyB\0\x12\x1b\n\x08pci_addr\
+    \x18\x05\x20\x01(\tR\x07pciAddrB\0:\0\"0\n\x16ReseedRandomDevRequest\x12\
+    \x14\n\x04data\x18\x02\x20\x01(\x0cR\x04dataB\0:\0\"\xd4\x01\n\x0cAgentD\
+    etails\x12\x1a\n\x07version\x18\x01\x20\x01(\tR\x07versionB\0\x12!\n\x0b\
+    init_daemon\x18\x02\x20\x01(\x08R\ninitDaemonB\0\x12)\n\x0fdevice_handle\
+    rs\x18\x03\x20\x03(\tR\x0edeviceHandlersB\0\x12+\n\x10storage_handlers\
+    \x18\x04\x20\x03(\tR\x0fstorageHandlersB\0\x12+\n\x10supports_seccomp\
+    \x18\x05\x20\x01(\x08R\x0fsupportsSeccompB\0:\0\"m\n\x13GuestDetailsRequ\
+    est\x12&\n\x0emem_block_size\x18\x01\x20\x01(\x08R\x0cmemBlockSizeB\0\
+    \x12,\n\x11mem_hotplug_probe\x18\x02\x20\x01(\x08R\x0fmemHotplugProbeB\0\
+    :\0\"\xb7\x02\n\x14GuestDetailsResponse\x121\n\x14mem_block_size_bytes\
+    \x18\x01\x20\x01(\x04R\x11memBlockSizeBytesB\0\x129\n\ragent_details\x18\
+    \x02\x20\x01(\x0b2\x12.grpc.AgentDetailsR\x0cagentDetailsB\0\x12;\n\x19s\
+    upport_mem_hotplug_probe\x18\x03\x20\x01(\x08R\x16supportMemHotplugProbe\
+    B\0\x12<\n\x19support_filesystem_freeze\x18\x04\x20\x01(\x08R\x17support\
+    FilesystemFreezeB\0\x124\n\x15support_rootfs_resize\x18\x05\x20\x01(\x08\
+    R\x13supportRootfsResizeB\0:\0\":\n\x13FreezeRootfsRequest\x12!\n\x0bmou\
+    nt_point\x18\x01\x20\x01(\tR\nmountPointB\0:\0\"2\n\x14FreezeRootfsRespo\
+    nse\x12\x18\n\x06device\x18\x01\x20\x01(\x04R\x06deviceB\0:\0\"8\n\x11Th\
+    awRootfsRequest\x12!\n\x0bmount_point\x18\x01\x20\x01(\tR\nmountPointB\0\
+    :\0\"y\n\x13ResizeRootfsRequest\x12!\n\x0bmount_point\x18\x01\x20\x01(\t\
+    R\nmountPointB\0\x12=\n\x1aexpected_device_size_bytes\x18\x02\x20\x01(\
+    \x04R\x17expectedDeviceSizeBytesB\0:\0\"\xcb\x01\n\x14ResizeRootfsRespon\
+    se\x12,\n\x11device_size_bytes\x18\x01\x20\x01(\x04R\x0fdeviceSizeBytesB\
+    \0\x124\n\x15filesystem_size_bytes\x18\x02\x20\x01(\x04R\x13filesystemSi\
+    zeBytesB\0\x12*\n\x10block_size_bytes\x18\x03\x20\x01(\x04R\x0eblockSize\
+    BytesB\0\x12!\n\x0bblock_count\x18\x04\x20\x01(\x04R\nblockCountB\0:\0\"\
+    P\n\x18MemHotplugByProbeRequest\x122\n\x13memHotplugProbeAddr\x18\x01\
+    \x20\x03(\x04R\x13memHotplugProbeAddrB\0:\0\"E\n\x17SetGuestDateTimeRequ\
+    est\x12\x12\n\x03Sec\x18\x01\x20\x01(\x03R\x03SecB\0\x12\x14\n\x04Usec\
+    \x18\x02\x20\x01(\x03R\x04UsecB\0:\0\"v\n\x07FSGroup\x12\x1b\n\x08group_\
+    id\x18\x02\x20\x01(\rR\x07groupIdB\0\x12L\n\x13group_change_policy\x18\
+    \x03\x20\x01(\x0e2\x1a.types.FSGroupChangePolicyR\x11groupChangePolicyB\
+    \0:\0\"\xb3\x02\n\x07Storage\x12\x18\n\x06driver\x18\x01\x20\x01(\tR\x06\
+    driverB\0\x12'\n\x0edriver_options\x18\x02\x20\x03(\tR\rdriverOptionsB\0\
+    \x12\x18\n\x06source\x18\x03\x20\x01(\tR\x06sourceB\0\x12\x18\n\x06fstyp\
+    e\x18\x04\x20\x01(\tR\x06fstypeB\0\x12\x1a\n\x07options\x18\x05\x20\x03(\
     \tR\x07optionsB\0\x12!\n\x0bmount_point\x18\x06\x20\x01(\tR\nmountPointB\
     \0\x12*\n\x08fs_group\x18\x07\x20\x01(\x0b2\r.grpc.FSGroupR\x07fsGroupB\
     \0\x12!\n\x0bneed_format\x18\x08\x20\x01(\x08R\nneedFormatB\0\x12!\n\x0b\

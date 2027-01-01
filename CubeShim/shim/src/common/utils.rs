@@ -11,6 +11,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::str::FromStr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cube_hypervisor::config::{RateLimiterConfig, TokenBucketConfig};
@@ -661,10 +662,10 @@ impl AsyncUtils {
         stdin_path: &str,
         stdout_path: &str,
         stderr_path: &str,
-    ) -> CResult<(u32, u32, u32)> {
+    ) -> CResult<PassfdStreams> {
         let mut files = Vec::new();
         let mut stream_fds = Vec::new();
-        let mut dummy_writer = None;
+        let mut stdin_writer = None;
 
         if !stdin_path.is_empty() {
             let file = OpenOptions::new()
@@ -674,12 +675,16 @@ impl AsyncUtils {
                 .await
                 .map_err(|e| format!("open stdin error: {}", e))?;
 
-            dummy_writer = OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(stdin_path)
-                .await
-                .ok();
+            // A short-lived writer would advertise HUP before a delayed producer
+            // connects. The caller holds this writer until CloseIO instead.
+            stdin_writer = Some(
+                OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(stdin_path)
+                    .await
+                    .map_err(|e| format!("open stdin keepalive error: {}", e))?,
+            );
 
             stream_fds.push(("stdin", file.as_raw_fd()));
             files.push(file);
@@ -706,18 +711,18 @@ impl AsyncUtils {
         }
 
         if stream_fds.is_empty() {
-            return Ok((0, 0, 0));
+            return Ok(PassfdStreams::default());
         }
 
-        let (stdin_port, stdout_port, stderr_port) = with_passfd_connect_timeout(
+        let ports = with_passfd_connect_timeout(
             Self::passfd_connect_many(sandbox_id, Self::PASSFD_LISTENER_PORT, &stream_fds),
             PASSFD_CONNECT_TIMEOUT,
         )
         .await?;
-        drop(dummy_writer);
-        drop(files);
-
-        Ok((stdin_port, stdout_port, stderr_port))
+        Ok(PassfdStreams {
+            ports,
+            stdin_writer,
+        })
     }
 
     pub async fn notify_snapshot_ret(sandbox_id: &String, snapshot: bool) -> CResult<()> {
@@ -733,6 +738,53 @@ impl AsyncUtils {
             .await
             .map_err(|e| format!("send data failed:{}", e))?;
         Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct PassfdStreams {
+    pub ports: (u32, u32, u32),
+    pub stdin_writer: Option<tokio::fs::File>,
+}
+
+#[derive(Clone, Default)]
+pub struct PassfdStdin(Arc<Mutex<PassfdStdinState>>);
+
+#[derive(Default)]
+struct PassfdStdinState {
+    writer: Option<tokio::fs::File>,
+    attached: bool,
+    closed: bool,
+}
+
+impl PassfdStdin {
+    /// The return value indicates a CloseIO that arrived before Start.
+    pub fn attach(&self, writer: tokio::fs::File) -> bool {
+        let mut state = self.0.lock().unwrap();
+        state.attached = true;
+        if !state.closed {
+            state.writer = Some(writer);
+        }
+        state.closed
+    }
+
+    /// Publish FIFO EOF before asking the guest to drain. When the exec has
+    /// yet to start, its Start handler will make the guest call.
+    pub fn close(&self) -> bool {
+        let mut state = self.0.lock().unwrap();
+        state.closed = true;
+        state.writer.take();
+        state.attached
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.0.lock().unwrap().closed
+    }
+
+    pub fn detach(&self) {
+        let mut state = self.0.lock().unwrap();
+        state.attached = false;
+        state.writer.take();
     }
 }
 
@@ -769,6 +821,48 @@ impl CPath {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stdin_test_pipe() -> (File, File) {
+        use std::os::fd::FromRawFd;
+
+        let mut fds = [-1; 2];
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) }
+    }
+
+    #[tokio::test]
+    async fn passfd_stdin_waits_for_close_then_delivers_eof() {
+        let (mut reader, mut writer) = stdin_test_pipe();
+        let stdin = PassfdStdin::default();
+        assert!(!stdin.attach(tokio::fs::File::from_std(writer.try_clone().unwrap())));
+
+        let mut buffer = [0; 16];
+        assert_eq!(
+            reader.read(&mut buffer).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        writer.write_all(b"late input").unwrap();
+        drop(writer);
+        let size = reader.read(&mut buffer).unwrap();
+        assert_eq!(&buffer[..size], b"late input");
+        assert_eq!(
+            reader.read(&mut buffer).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        assert!(stdin.clone().close());
+        assert_eq!(reader.read(&mut buffer).unwrap(), 0);
+        assert!(stdin.close());
+    }
+
+    #[tokio::test]
+    async fn passfd_stdin_releases_writer_on_deferred_close() {
+        let (mut reader, writer) = stdin_test_pipe();
+        let stdin = PassfdStdin::default();
+        assert!(!stdin.close());
+        assert!(stdin.attach(tokio::fs::File::from_std(writer)));
+        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+    }
 
     #[test]
     fn passfd_send_requires_one_complete_sendmsg() {

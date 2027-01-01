@@ -437,7 +437,15 @@ where
     /// Notify the connection about an event (or set of events) that it was interested in.
     ///
     fn notify(&mut self, evset: epoll::Events) {
-        if evset.contains(epoll::Events::EPOLLIN) {
+        // A drained FIFO reports only HUP when its last writer closes. Read it
+        // through the normal data/credit path so queued bytes precede SHUTDOWN.
+        // Closed connections must not be rearmed by repeated level-triggered HUP.
+        let readable_hup = evset.contains(epoll::Events::EPOLLHUP)
+            && matches!(
+                self.state,
+                ConnState::Established | ConnState::PeerClosed(false, _)
+            );
+        if evset.contains(epoll::Events::EPOLLIN) || readable_hup {
             // Data can be read from the host stream. Setting a Rw pending indication, so that
             // the muxer will know to call `recv_pkt()` later.
             self.pending_rx.insert(PendingRx::Rw);
@@ -909,6 +917,89 @@ mod tests {
             self.pkt.buf_mut().unwrap()[..data.len()].copy_from_slice(data);
             &self.pkt
         }
+    }
+
+    #[test]
+    fn test_passfd_fifo_hup_drains_before_shutdown() {
+        use std::fs::File;
+        use std::os::unix::io::FromRawFd;
+
+        for payload in [b"".as_slice(), b"queued stdin".as_slice()] {
+            let mut ctx = CsmTestContext::new_established();
+            let mut fds = [-1; 2];
+            assert_eq!(
+                unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK) },
+                0
+            );
+            let reader = unsafe { File::from_raw_fd(fds[0]) };
+            let mut writer = unsafe { File::from_raw_fd(fds[1]) };
+            let epoll_fd = unsafe { File::from_raw_fd(epoll::create(true).unwrap()) };
+            epoll::ctl(
+                epoll_fd.as_raw_fd(),
+                epoll::ControlOptions::EPOLL_CTL_ADD,
+                reader.as_raw_fd(),
+                epoll::Event::new(epoll::Events::EPOLLIN, 0),
+            )
+            .unwrap();
+            let mut conn = VsockConnection::new_peer_init(
+                reader,
+                LOCAL_CID,
+                PEER_CID,
+                LOCAL_PORT,
+                PEER_PORT,
+                PEER_BUF_ALLOC,
+            );
+            conn.recv_pkt(&mut ctx.pkt).unwrap();
+            writer.write_all(payload).unwrap();
+            drop(writer);
+            let mut received = Vec::new();
+            for _ in 0..3 {
+                let mut events = [epoll::Event::new(epoll::Events::empty(), 0)];
+                assert_eq!(
+                    epoll::wait(epoll_fd.as_raw_fd(), 1000, &mut events).unwrap(),
+                    1
+                );
+                let flags = epoll::Events::from_bits_truncate(events[0].events);
+                assert!(flags.contains(epoll::Events::EPOLLHUP));
+                conn.notify(flags);
+                assert!(
+                    conn.has_pending_rx(),
+                    "FIFO hangup must schedule an EOF read"
+                );
+                assert!(conn.get_polled_evset().is_empty());
+                conn.recv_pkt(&mut ctx.pkt).unwrap();
+                if ctx.pkt.op() == uapi::VSOCK_OP_SHUTDOWN {
+                    assert_eq!(received, payload);
+                    assert_eq!(conn.state, ConnState::LocalClosed);
+                    assert!(conn.get_polled_evset().is_empty());
+                    conn.notify(epoll::Events::EPOLLHUP);
+                    assert!(!conn.has_pending_rx());
+                    break;
+                }
+                assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_RW);
+                assert!(conn.get_polled_evset().contains(epoll::Events::EPOLLIN));
+                received.extend_from_slice(&ctx.pkt.buf().unwrap()[..ctx.pkt.len() as usize]);
+            }
+            assert_eq!(conn.state, ConnState::LocalClosed);
+        }
+    }
+
+    #[test]
+    fn test_passfd_hup_waits_for_peer_credit() {
+        let mut ctx = CsmTestContext::new_established();
+        ctx.conn.stream.read_state = StreamState::Closed;
+        ctx.set_peer_credit(0);
+        ctx.conn.notify(epoll::Events::EPOLLHUP);
+        ctx.recv();
+        assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_CREDIT_REQUEST);
+        assert!(ctx.conn.get_polled_evset().is_empty());
+        ctx.init_pkt(uapi::VSOCK_OP_CREDIT_UPDATE, 0)
+            .set_fwd_cnt(PEER_BUF_ALLOC);
+        ctx.send();
+        assert!(ctx.conn.get_polled_evset().contains(epoll::Events::EPOLLIN));
+        ctx.conn.notify(epoll::Events::EPOLLHUP);
+        ctx.recv();
+        assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_SHUTDOWN);
     }
 
     #[test]

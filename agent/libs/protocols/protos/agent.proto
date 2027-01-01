@@ -295,6 +295,8 @@ message ReadStreamResponse {
 message CloseStdinRequest {
 	string container_id = 1;
 	string exec_id = 2;
+	// The host will send EOF after draining its passfd stdin FIFO.
+	bool drain_passfd_stdin = 3;
 }
 
 message TtyWinResizeRequest {

@@ -3,6 +3,7 @@
 //
 
 use super::ContainerState;
+use crate::common::utils::PassfdStdin;
 use crate::log::Log;
 use crate::{debugf, errf, infof, warnf};
 use oci_spec::runtime::{Box as ConsoleBox, Process};
@@ -21,6 +22,7 @@ pub struct Exec {
     pub tty: Tty,
     pub proc: Process,
     pub state: Option<ContainerState>,
+    pub(super) passfd_stdin: PassfdStdin,
 }
 
 #[derive(Clone, Default)]
