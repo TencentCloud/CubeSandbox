@@ -308,6 +308,7 @@ func redactRunReqForDebug(req *cubebox.RunCubeSandboxRequest) *cubebox.RunCubeSa
 		return nil
 	}
 	cubebox.RedactPluginVolumeAnnotations(tmpReq.Annotations)
+	cubebox.RedactCubeNetworkConfig(tmpReq.CubeNetworkConfig)
 	return tmpReq
 }
 
@@ -343,6 +344,7 @@ func safePrint(req *cubebox.RunCubeSandboxRequest) string {
 		tmpReq.Annotations[constants.MasterAnnotationsUserData] = "*"
 		cubebox.RedactPluginVolumeAnnotations(tmpReq.Annotations)
 	}
+	cubebox.RedactCubeNetworkConfig(tmpReq.CubeNetworkConfig)
 
 	return utils.InterfaceToString(tmpReq)
 }
