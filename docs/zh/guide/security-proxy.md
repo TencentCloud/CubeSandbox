@@ -46,7 +46,12 @@ OpenCloudOS `5.4.241`，会在 `skb_scrub_packet` 里清掉 mark，TPROXY
 
 ## 拦截链路
 
-CubeEgress 是一个 host-network 容器，在面向沙箱的 IP 上 bind 两个
+CubeEgress 在一键部署与 Kubernetes `cubeNode.hostNetwork=true` 模式下以
+host-network 容器运行；在 Kubernetes 默认 Pod 网络模式
+（`cubeNode.hostNetwork=false`）下则作为容器运行在 `cube-node` Pod 内
+（与 Cubelet、`cube-dev` 共享同一网络命名空间），并在 `status.podIP` 的
+`:19091` 端口暴露专用 `/metrics` 监听，而 `:9091` 管理接口始终仅绑定
+loopback。两种部署模式下，它都在 `cube-dev` 面向沙箱的网关 IP 上 bind 两个
 TPROXY listener —— 8080 上的 HTTP listener 和 8443 上的 HTTPS
 listener。哪些流量进哪个 listener，由每条规则声明的 port/scheme
 映射决定（见[自定义 L7 端口](#自定义-l7-端口)），而不再绑定固定的
@@ -403,8 +408,7 @@ SDK 命令使用 envd 单独初始化的环境，具体生命周期见下文。
 
 完整运行时内存快照保留已初始化环境的摘要，并继承源沙箱显式设置的环境变量；
 文件系统快照不保存摘要。恢复匹配的内存状态时跳过 `/init`，旧快照缺少摘要或
-沙箱 `envs` 有变化时仍初始化。sealed-S3 目录在 Cubelet 重启后从对象名重建时
-无法恢复摘要，因此回退到有超时预算的创建时初始化。
+沙箱 `envs` 有变化时仍初始化。
 
 **先升级 Cubelet**，因为 6 秒初始化预算和回滚修复都在 Cubelet 中。
 旧 Cubelet 仍使用 `150ms x 3`（约 500ms）预算，仅升级 CubeMaster 仍可能出现
@@ -418,7 +422,7 @@ SDK 命令使用 envd 单独初始化的环境，具体生命周期见下文。
 调用方传入的内部 CA annotation 会在合并可信模板默认值之前清除；需要覆盖变量时，
 应使用公开的沙箱 `envs` 字段。
 
-已有模板和正在运行的沙箱不会被修改。CubeTemplateCenter 与 CubeMaster 应一起升级：
+该变更适用于新构建的模板。已有模板和正在运行的沙箱不会被修改。CubeTemplateCenter 与 CubeMaster 应一起升级：
 构建器记录验证过的 bundle 路径，主控生成模板配置时使用该路径。只要烘焙 CA
 （包括 `with_cube_ca_env=false`），新构建都使用独立的制品指纹，避免复用缺少
 该路径的旧 rootfs 缓存；后续复用和 redo 保留已记录的路径。
@@ -460,13 +464,18 @@ SDK 命令使用 envd 单独初始化的环境，具体生命周期见下文。
 
 | 文件 | Phase | 作用 |
 | --- | --- | --- |
-| `cert_signer.lua` | `ssl_certificate_by_lua` | 按 SNI 现场签发 leaf 证书 |
+| `cert_signer.lua` | `init_by_lua` / `ssl_certificate_by_lua` | 加载根 CA 并按 SNI 现场签发 leaf 证书 |
+| `init_worker_phase.lua` | `init_worker_by_lua` | worker 启动入口：初始化随机种子并调用 `bootstrap.run()` |
 | `bootstrap.lua` | `init_worker_by_lua`（仅 worker 0）| 启动时从 Cubelet 内置 network runtime 拉初始策略 |
-| `access_phase.lua` | `access_by_lua` | 每个请求做 match → action → inject 决策 |
+| `bpf_session.lua` | `init_by_lua` / `init_worker_by_lua` / `access_by_lua`（模块）| 只读打开 `ingress_sessions` pin、安装 BPF seccomp 过滤、监听 pin 变更，并为 L3 回落读取 `l3_fallback` |
+| `access_phase.lua` | `access_by_lua` | 每个请求做 match → action → inject（及 L3 回落）决策 |
 | `policy.lua` | （模块）| 内存中的策略表，由 `admin.lua` 和 `bootstrap.lua` 写入 |
-| `admin.lua` | `:9091` 上的 `content_by_lua`（默认；`CUBE_EGRESS_ADMIN_PORT`） | 策略 CRUD admin API |
-| `audit.lua` | `log_by_lua` | 落 JSONL 审计日志 |
+| `port_scheme.lua` | （helper）| 校验并展开 L7 目的 `(port, scheme)` 组合（默认 `{80/http, 443/https}`） |
+| `admin.lua` | `:9091` 上的 `content_by_lua`（默认；`CUBE_EGRESS_ADMIN_PORT`） | 策略 CRUD 与健康检查 admin API |
+| `audit.lua` | `init_by_lua` / `init_worker_by_lua` / `log_by_lua` | 落 JSONL 审计日志（`http_request`、`security_event`、`tls_handshake`） |
+| `metrics.lua` | `log_by_lua` / `ssl_certificate_by_lua` / `content_by_lua`（`/metrics`）| 在 `egress_metrics` 共享字典中统计并渲染 Prometheus 指标（`:9091` 及 Pod 网络模式下的 `:19091`） |
 | `redactor.lua` | （helper）| 把敏感数据从用户可见路径里抹掉 |
+| `debug_dump.lua` | `access_by_lua` / `header_filter_by_lua`（可选调试）| 仅在 `CUBE_EGRESS_DEBUG_DUMP=1` 时向 stderr 输出请求/响应头（默认关闭） |
 
 `nginx.conf` 在每个 phase block 里通过 `require("…")` 调它们；
 比如 HTTP 和 HTTPS server 块的 `access_by_lua_block` 都调
@@ -575,8 +584,9 @@ lua 文件是烘进 cube-egress 容器镜像的。节点已经升到本版本后
 子目录 `/sys/fs/bpf/cube-egress` 只读挂到容器内的 `/sys/fs/bpf`，
 并授予 `CAP_SYS_ADMIN`，这样保持 root 的 worker 才能查找
 `ingress_sessions`。启动路径会丢掉其余 capability，只保留
-`NET_ADMIN`、`NET_RAW`、`NET_BIND_SERVICE` 和 `CHOWN`。worker 保持
-root，因此不需要 `SETUID` 和 `SETGID`。CA 私钥是 `root:8049`、权限
+`NET_ADMIN`、`NET_RAW`、`NET_BIND_SERVICE`、`CHOWN` 和 `SETGID`
+（即使 worker 保持 root，nginx 仍会调用 `initgroups`，因此需要 `SETGID`）。
+worker 保持 root，因此不需要 `SETUID`。CA 私钥是 `root:8049`、权限
 `0640`，uid 0 作为属主即可读取，因此不需要 `DAC_READ_SEARCH`。
 CubeEgress 仍以 root 运行并持有 `CAP_SYS_ADMIN`：一旦该进程被攻破，
 攻击者可以读取 CA 私钥、查找 `ingress_sessions`，并拦截沙箱 TLS。
