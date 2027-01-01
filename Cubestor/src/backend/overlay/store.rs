@@ -50,7 +50,8 @@ use crate::io_util::{
     fadvise_random, fallocate_keep_size, fdatasync_fd, fstat_fd, ftruncate_fd, lock_file_ex,
     lock_unpoison, openat_fd, pread_block, pread_blocks, pread_full, probe_range_extents,
     punch_hole_best_effort, pwrite_full, pwrite_full_counted, pwrite_full_direct_counted,
-    pwrite_zero_blocks_direct_counted, read_header, read_unpoison, try_punch_hole, write_unpoison,
+    pwrite_zero_blocks_direct_counted, read_header, read_unpoison, start_file_writeback,
+    try_punch_hole, write_unpoison,
 };
 
 const PAGE_LOCKS: usize = 1024;
@@ -1801,6 +1802,27 @@ impl Image {
         }
         self.data_io.writebehind.clear_if_unchanged(generation);
         Ok(())
+    }
+
+    // Only for the last close. This image is about to be discarded, so there
+    // is no need to snapshot and clear its dirty bitmaps to start writeback.
+    fn flush_on_close(&mut self, sync: bool) {
+        if !sync && !self.pending_device_write_stamp() && !self.data_io.write_error.active() {
+            if !self.has_dirty_buffers() {
+                return;
+            }
+            let Err(err) = start_file_writeback(self.local_fd.as_raw_fd()) else {
+                return;
+            };
+            // A successful retry must not hide an actual writeback error.
+            writebehind::record_writeback_error(
+                &self.data_io.write_error,
+                &self.name,
+                &self.local_fd,
+                &err,
+            );
+        }
+        let _ = self.flush_locked();
     }
 
     fn read_alloc_pages(
@@ -3846,6 +3868,7 @@ struct Opening {
 struct ImageCache {
     images: Vec<CachedImage>,
     openings: Vec<Arc<Mutex<Opening>>>,
+    shutting_down: bool,
 }
 
 struct AllocTrack {
@@ -3937,6 +3960,7 @@ impl CubestorState {
             cache: Mutex::new(ImageCache {
                 images: Vec::new(),
                 openings: Vec::new(),
+                shutting_down: false,
             }),
             open_cond: Condvar::new(),
             shared_meta_cache: Arc::new(SharedMetaCache::new(DEFAULT_SHARED_META_CACHE_BYTES)),
@@ -4093,6 +4117,7 @@ impl CubestorState {
             cache: Mutex::new(ImageCache {
                 images: Vec::new(),
                 openings: Vec::new(),
+                shutting_down: false,
             }),
             open_cond: Condvar::new(),
             shared_meta_cache: Arc::new(SharedMetaCache::new(0)),
@@ -4794,30 +4819,33 @@ impl CubestorState {
         Ok(())
     }
 
+    // Frontends drop sessions before flush_all_and_drain sees the cache.
+    pub(crate) fn begin_shutdown(&self) {
+        lock_unpoison(&self.cache).shutting_down = true;
+    }
+
     pub fn image_release(&self, entry: &Arc<ImageEntry>) {
-        let mut removed = false;
-        {
+        let shutting_down = {
             let mut cache = lock_unpoison(&self.cache);
-            if let Some(idx) = cache
+            let Some(idx) = cache
                 .images
                 .iter()
                 .position(|c| Arc::ptr_eq(&c.entry, entry))
-            {
-                debug_assert!(cache.images[idx].refcount > 0);
-                cache.images[idx].refcount -= 1;
-                if cache.images[idx].refcount == 0 {
-                    cache.images.remove(idx);
-                    removed = true;
-                }
+            else {
+                return; // Already drained by shutdown.
+            };
+            debug_assert!(cache.images[idx].refcount > 0);
+            cache.images[idx].refcount -= 1;
+            if cache.images[idx].refcount != 0 {
+                return;
             }
-        }
-        if !removed {
-            return;
-        }
+            cache.images.remove(idx);
+            cache.shutting_down
+        };
         let mut img = write_unpoison(&entry.inner);
         if img.writable {
             img.reclaim_unused_prealloc();
-            let _ = img.flush_locked();
+            img.flush_on_close(shutting_down || self.emergency.active.load(Ordering::Relaxed));
         }
     }
 
@@ -11183,6 +11211,85 @@ mod tests {
         );
         state.set_local_cache_policy(LocalCachePolicy::WriteBehind);
         Arc::new(state.open_session("vol", false).unwrap())
+    }
+
+    #[test]
+    fn last_close_uses_current_emergency_state_and_drains_on_shutdown() {
+        for (emergency, shutdown) in [(false, false), (true, false), (false, true)] {
+            let dir = TempDir::new("last-close");
+            let s = flush_test_session(&dir);
+            let state = Arc::clone(&s.state);
+            let last = state.open_session("vol", true).unwrap();
+            let entry = Arc::clone(&s.img);
+            s.pwrite(&[0x5a; 4096], 0).unwrap();
+            state.emergency.active.store(true, Ordering::Relaxed);
+            drop(s);
+            assert!(read_unpoison(&entry.inner).dirty());
+            state.emergency.active.store(emergency, Ordering::Relaxed);
+            if shutdown {
+                state.begin_shutdown();
+            }
+            drop(last);
+            // Only a completed synchronous flush may clear the dirty state.
+            assert_eq!(read_unpoison(&entry.inner).dirty(), !emergency && !shutdown);
+            drop(entry);
+            if !shutdown {
+                let reopened = state.open_session("vol", false).unwrap();
+                let mut actual = [0; 4096];
+                reopened.pread(&mut actual, 0).unwrap();
+                assert_eq!(actual, [0x5a; 4096]);
+                reopened.flush().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn last_close_falls_back_without_marking_unsupported_writeback_as_data_loss() {
+        use crate::io_util::FAIL_FILE_WRITEBACK;
+
+        for errno in [libc::EOPNOTSUPP, libc::ENOSPC, libc::EDQUOT, libc::EIO] {
+            let dir = TempDir::new("last-close-writeback");
+            let s = flush_test_session(&dir);
+            let entry = Arc::clone(&s.img);
+            s.pwrite(&[0x5a; 4096], 0).unwrap();
+            FAIL_FILE_WRITEBACK.set(Some(errno));
+            drop(s);
+            assert_eq!(FAIL_FILE_WRITEBACK.take(), None);
+            assert!(!read_unpoison(&entry.inner).dirty());
+            let flags = file_header(&dir.path().join("vol")).local_flags;
+            assert_eq!(
+                flags & CUBESTOR_L_F_WRITE_ERROR_SEEN != 0,
+                errno != libc::EOPNOTSUPP
+            );
+        }
+    }
+
+    #[test]
+    fn last_close_emergency_records_failed_sync() {
+        let dir = TempDir::new("last-close-error");
+        let s = flush_test_session(&dir);
+        s.pwrite(&[0x5a; 4096], 0).unwrap();
+        s.state.emergency.active.store(true, Ordering::Relaxed);
+        let entry = Arc::clone(&s.img);
+        let full = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let original = std::mem::replace(
+            &mut write_unpoison(&entry.inner).local_fd,
+            Arc::new(full.into()),
+        );
+        drop(s);
+        assert!(entry.data_io.write_error.active());
+        let mut img = write_unpoison(&entry.inner);
+        img.local_fd = original;
+        assert!(img.dirty());
+        img.flush_locked().unwrap();
+        assert_ne!(
+            file_header(&dir.path().join("vol")).local_flags & CUBESTOR_L_F_WRITE_ERROR_SEEN,
+            0
+        );
     }
 
     #[test]

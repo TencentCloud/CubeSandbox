@@ -553,7 +553,12 @@ impl Drop for Worker {
     }
 }
 
-fn record_writeback_error(state: &WriteError, name: &str, fd: &OwnedFd, err: &io::Error) {
+pub(super) fn record_writeback_error(
+    state: &WriteError,
+    name: &str,
+    fd: &OwnedFd,
+    err: &io::Error,
+) {
     // Unsupported or rejected writeback hints are not failed device writes.
     if matches!(
         err.raw_os_error(),

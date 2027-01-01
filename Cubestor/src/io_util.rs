@@ -485,19 +485,36 @@ pub fn pwrite_zero_blocks_direct(
 /// Start asynchronous writeback of dirty pages in `[offset, offset + len)`
 /// without waiting for completion and without evicting the pages from cache.
 pub fn sync_file_range_write(fd: RawFd, offset: u64, len: u64) -> io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
     sync_file_range_flags(fd, offset, len, libc::SYNC_FILE_RANGE_WRITE)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_FILE_WRITEBACK: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Linux interprets length zero as "through EOF", unlike our range helpers.
+pub(crate) fn start_file_writeback(fd: RawFd) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(errno) = FAIL_FILE_WRITEBACK.take() {
+        return Err(io::Error::from_raw_os_error(errno));
+    }
+    sync_file_range_flags(fd, 0, 0, libc::SYNC_FILE_RANGE_WRITE)
 }
 
 /// Wait for any in-flight writeback on `[offset, offset + len)` to finish
 /// without initiating new writeback or waiting on later writes.
 pub fn sync_file_range_wait_before(fd: RawFd, offset: u64, len: u64) -> io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
     sync_file_range_flags(fd, offset, len, libc::SYNC_FILE_RANGE_WAIT_BEFORE)
 }
 
 fn sync_file_range_flags(fd: RawFd, offset: u64, len: u64, flags: u32) -> io::Result<()> {
-    if len == 0 {
-        return Ok(());
-    }
     loop {
         // SAFETY: Kernel validates `fd`, `offset`, `len`, and flags.
         let rc = unsafe {
@@ -1608,6 +1625,13 @@ mod tests {
             let err = super::pwrite_full_direct(-1, &buf[..len], offset).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         }
+    }
+
+    #[test]
+    fn whole_file_writeback_does_not_skip_the_kernel_like_an_empty_range() {
+        super::sync_file_range_write(-1, 0, 0).unwrap();
+        super::sync_file_range_wait_before(-1, 0, 0).unwrap();
+        assert!(super::start_file_writeback(-1).is_err());
     }
 
     #[test]

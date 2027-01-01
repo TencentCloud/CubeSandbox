@@ -28,7 +28,9 @@ This document collects the operating assumptions, boundaries, and explicitly uns
 
 ### Protection limits and recovery
 
-A successful buffered device write may mean only that the kernel accepted the data into its page cache. Even after device writeback, data can remain in the local image's page cache. Quiesce writers and check the light flush result before taking a snapshot. Outside Emergency a successful light flush does not guarantee local durability: later writeback or `sync` may still fail. Even a successful local sync in Emergency does not publish data to shared storage. Ordinary `FLUSH`, `FUA` and `detach --light` retain their semantics.
+A successful buffered device write may mean only that the kernel accepted the data into its page cache. Even after device writeback, data can remain in the local image's page cache. Quiesce writers and check the light flush result before taking a snapshot. Outside Emergency a successful light flush does not guarantee local durability: later writeback or `sync` may still fail. Even a successful local sync in Emergency does not publish data to shared storage.
+
+Do not rely on `detach` for durability. Outside Emergency, [last close](data-plane.md#close) normally starts local writeback without waiting. A failure after close may go undetected by a later `sync` on a new descriptor and leave `WRITE_ERROR_SEEN` unset. Use an explicit flush before detach when durability matters. Device `FLUSH` and `FUA` still wait for completion.
 
 The threshold reserves no space and may not trigger before the disk fills. Bursts can outpace sampling and a directory quota can run out first. The backend neither rejects writes nor waits for space solely because of the threshold. New writes and overwrites requiring copy-on-write or metadata updates can still fail with `ENOSPC` or `EDQUOT`. Monitor both free space and quotas, and free space or add capacity promptly.
 

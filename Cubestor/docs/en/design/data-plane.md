@@ -131,7 +131,7 @@ The policy affects local data writes (`>= data_begin`); `MAP_SHARED` metadata an
 
   Each shard budgets `local-cache-writebehind-max-dirty / local-cache-writebehind-threads-max` (with `local-cache-writebehind-max-dirty` defaulting to `256M`) for queued and in-flight hints, rounded down to whole 4 KiB units with a minimum of 8 MiB (64 MiB by default). The budget counts units touched, not kernel dirty pages or disk I/O. When the queue fills, the worker expedites pending hints. Foreground writes do not wait for space; excess hints may be dropped. Kernel writeback still applies.
 
-  Linux rounds the byte range to host pages. `EINVAL` drops just that hint. `ENOSYS` or `EOPNOTSUPP` disables hints for that image until it is reopened. Flush/FUA and close still use `fdatasync`; a successful sync clears queued hints only if no new write was recorded in the meantime.
+  Linux rounds the byte range to host pages. `EINVAL` drops just that hint. `ENOSYS` or `EOPNOTSUPP` disables background hints for that image until it is reopened. Flush/FUA still use `fdatasync`; a successful sync clears queued hints only if no new write was recorded in the meantime. [Last close](#close) handles writeback separately.
 
 - **`writearound`**: Writable opens attach a second `O_WRONLY | O_DIRECT` descriptor (`local_write_fd`, verified against the flocked `local_fd`'s `(st_dev, st_ino)` and requiring 4 KiB-aligned `block_size >= 4096`) for all local data-region writes, including copy-up and in-place zero-fills. To prevent stale page-cache reads, `local_fd` must disable readahead with `POSIX_FADV_RANDOM`. If `fadvise_random` fails, the writable open fails.
 
@@ -149,4 +149,6 @@ The local write path updates metadata (allocation and delta bitmaps, optional CR
 
 ## Close
 
-When the last user closes, Cubestor flushes without holding the volume cache lock, then releases the file and exclusive lock. Daemon shutdown does the same for writable volumes that remain open.
+On the last close of a dirty writable volume, both `local` and `overlay` normally request whole-file writeback (`SYNC_FILE_RANGE_WRITE`) without waiting for completion. Submission itself can stall. Close is not a durability barrier: a later writeback failure may go unreported, even on reopen, and may not set `WRITE_ERROR_SEEN`. Use explicit FLUSH or FUA when durability is required.
+
+In Emergency at close time, or during orderly shutdown with the volume still open, Cubestor uses `fdatasync` before releasing the file lock. It also falls back to this path for pending device stamps, recorded write errors or writeback submission failures. These paths can delay other work on the same worker. A close-time sync failure is not returned by NVMe detach.
