@@ -443,16 +443,12 @@ fn accept_loop(
         pfds[0].revents = 0;
         pfds[1].revents = 0;
         // SAFETY: `pfds` contains 2 valid `pollfd` structs.
-        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, observe::stats_poll_timeout_ms()) };
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
         if rc < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             break;
-        }
-        if rc == 0 {
-            observe::refresh_stats();
-            continue;
         }
         if pfds[1].revents != 0 || stop.load(Ordering::Acquire) {
             break;

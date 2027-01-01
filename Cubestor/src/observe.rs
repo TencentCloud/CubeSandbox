@@ -1237,11 +1237,25 @@ pub fn log_snapshot() {
     refresh_stats();
 }
 
+fn stats_tmp_path(path: &Path) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(format!(".tmp.{}.{seq}", std::process::id()));
+    PathBuf::from(tmp)
+}
+
 fn write_stats(path: &Path) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
+    let tmp = stats_tmp_path(path);
     let text = render();
-    fs::write(&tmp, text)?;
-    fs::rename(&tmp, path)?;
+    if let Err(err) = fs::write(&tmp, text) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -1607,5 +1621,70 @@ mod tests {
             )),
             "{active_after}"
         );
+    }
+
+    #[test]
+    fn write_stats_uses_unique_temp_name_without_clobbering_extensions() {
+        let dir = std::env::temp_dir().join(format!(
+            "cubestor-write-stats-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let no_ext = dir.join("stats");
+        let multi_dot = dir.join("cubestor.stats.txt");
+        let dotfile = dir.join(".hidden.stats");
+        let sentinel_no_ext = dir.join("stats.tmp");
+        let sentinel_multi_dot = dir.join("cubestor.stats.tmp");
+        fs::write(&sentinel_no_ext, "sentinel-no-ext").unwrap();
+        fs::write(&sentinel_multi_dot, "sentinel-multi-dot").unwrap();
+
+        let tmp1 = stats_tmp_path(&multi_dot);
+        let tmp2 = stats_tmp_path(&multi_dot);
+        assert_ne!(tmp1, tmp2);
+        let prefix = format!("{}.tmp.{}.", multi_dot.display(), std::process::id());
+        assert!(tmp1.to_string_lossy().starts_with(&prefix), "{tmp1:?}");
+        assert!(tmp2.to_string_lossy().starts_with(&prefix), "{tmp2:?}");
+
+        for target in [&no_ext, &multi_dot, &dotfile] {
+            write_stats(target).unwrap();
+            let content = fs::read_to_string(target).unwrap();
+            assert!(
+                content.contains("cubestor_backend_ops_total"),
+                "unexpected stats content for {}: {content}",
+                target.display()
+            );
+        }
+
+        // Sibling `*.tmp` files must remain untouched.
+        assert_eq!(
+            fs::read_to_string(&sentinel_no_ext).unwrap(),
+            "sentinel-no-ext"
+        );
+        assert_eq!(
+            fs::read_to_string(&sentinel_multi_dot).unwrap(),
+            "sentinel-multi-dot"
+        );
+
+        // Rename failure (target is a directory) must clean up its temp file.
+        let target_dir = dir.join("stats-as-dir");
+        fs::create_dir_all(&target_dir).unwrap();
+        assert!(write_stats(&target_dir).is_err());
+
+        // No leftover `*.tmp.<pid>.*` files should remain.
+        let pid_marker = format!(".tmp.{}.", std::process::id());
+        for entry in fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(&pid_marker),
+                "leftover temp stats file found: {name}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -75,16 +75,73 @@ fn install_signal_handlers() -> Result<OwnedFd, String> {
     Ok(read_fd)
 }
 
+struct StatsTimer(Option<(Duration, Instant)>);
+
+impl StatsTimer {
+    fn from_timeout_ms(timeout_ms: i32) -> Self {
+        if timeout_ms > 0 {
+            let interval = Duration::from_millis(timeout_ms as u64);
+            Self(Some((interval, Instant::now() + interval)))
+        } else {
+            Self(None)
+        }
+    }
+
+    fn refresh_if_due(&mut self, on_refresh: &mut impl FnMut()) {
+        let Some((interval, next_refresh)) = self.0.as_mut() else {
+            return;
+        };
+        if Instant::now() >= *next_refresh {
+            on_refresh();
+            *next_refresh = Instant::now() + *interval;
+        }
+    }
+
+    fn poll_timeout_ms(&self, base_timeout_ms: i32) -> i32 {
+        let Some((_, next_refresh)) = self.0 else {
+            return base_timeout_ms;
+        };
+        let rem_ms = match next_refresh.checked_duration_since(Instant::now()) {
+            Some(rem) if !rem.is_zero() => (rem.as_nanos().saturating_add(999_999) / 1_000_000)
+                .clamp(1, i32::MAX as u128) as i32,
+            _ => 0,
+        };
+        if base_timeout_ms < 0 {
+            rem_ms
+        } else {
+            base_timeout_ms.min(rem_ms)
+        }
+    }
+}
+
 fn wait_for_signal(sig_read: &OwnedFd) {
+    wait_for_signal_with_stats(
+        sig_read,
+        observe::stats_poll_timeout_ms(),
+        observe::refresh_stats,
+    );
+}
+
+fn wait_for_signal_with_stats(
+    sig_read: &OwnedFd,
+    stats_timeout_ms: i32,
+    mut on_refresh: impl FnMut(),
+) {
     let mut pfd = libc::pollfd {
         fd: sig_read.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };
+    let mut stats_timer = StatsTimer::from_timeout_ms(stats_timeout_ms);
     loop {
+        stats_timer.refresh_if_due(&mut on_refresh);
+        let timeout = stats_timer.poll_timeout_ms(-1);
         pfd.revents = 0;
         // SAFETY: `&mut pfd` points to 1 valid `pollfd` struct.
-        let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout) };
+        if rc == 0 {
+            continue;
+        }
         if rc < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
@@ -736,6 +793,22 @@ fn run_command(
     env_vars: &[(&'static str, String)],
     sig_read: &OwnedFd,
 ) -> Result<i32, String> {
+    run_command_with_stats(
+        cmd,
+        env_vars,
+        sig_read,
+        observe::stats_poll_timeout_ms(),
+        observe::refresh_stats,
+    )
+}
+
+fn run_command_with_stats(
+    cmd: &str,
+    env_vars: &[(&'static str, String)],
+    sig_read: &OwnedFd,
+    stats_timeout_ms: i32,
+    mut on_refresh: impl FnMut(),
+) -> Result<i32, String> {
     let mut command = Command::new("/bin/sh");
     command.arg("-c").arg(cmd);
     // Own process group so a stop signal can reach the command and its children
@@ -759,8 +832,11 @@ fn run_command(
         .map_err(|e| format!("failed to run '{cmd}': {e}"))?;
     let pidfd = open_pidfd(child.id());
     // Without pidfd support, periodically check whether the child has exited.
-    let (nfds, timeout) = if pidfd.is_some() { (2, -1) } else { (1, 200) };
+    let (nfds, base_timeout) = if pidfd.is_some() { (2, -1) } else { (1, 200) };
+    let mut stats_timer = StatsTimer::from_timeout_ms(stats_timeout_ms);
     loop {
+        stats_timer.refresh_if_due(&mut on_refresh);
+        let timeout = stats_timer.poll_timeout_ms(base_timeout);
         let mut pfds = [
             libc::pollfd {
                 fd: sig_read.as_raw_fd(),
@@ -883,4 +959,101 @@ fn help_describes_local_space_emergency_threshold() {
     assert!(USAGE.contains("--local-space-emergency-threshold MiB] (integer, 0 = disabled)"));
     assert!(USAGE.contains("5% of filesystem capacity"));
     assert!(USAGE.contains("reclaim=2, min(5% of capacity, resolved reclaim-low / 4)"));
+}
+
+#[cfg(test)]
+mod stats_refresh_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn make_signal_pipe() -> (OwnedFd, OwnedFd) {
+        let mut fds = [-1 as RawFd; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe2`.
+        assert_eq!(
+            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
+            0
+        );
+        // SAFETY: `pipe2` succeeded; both fds are exclusively owned here.
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+    }
+
+    fn send_signal_byte(write_fd: &OwnedFd, sig: libc::c_int) {
+        let b = sig as u8;
+        assert!(write_all_fd(write_fd.as_raw_fd(), &[b]));
+    }
+
+    #[test]
+    fn stats_timer_disabled_preserves_base_timeout() {
+        let mut timer = StatsTimer::from_timeout_ms(-1);
+        assert_eq!(timer.poll_timeout_ms(-1), -1);
+        assert_eq!(timer.poll_timeout_ms(200), 200);
+        let mut refreshes = 0usize;
+        timer.refresh_if_due(&mut || refreshes += 1);
+        assert_eq!(refreshes, 0);
+    }
+
+    #[test]
+    fn wait_for_signal_refreshes_stats_periodically_and_stops_on_signal() {
+        let (sig_read, sig_write) = make_signal_pipe();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            wait_for_signal_with_stats(&sig_read, 40, || {
+                let _ = tx.send(());
+            });
+        });
+
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("first periodic refresh in wait_for_signal");
+        // SIGUSR1 should not stop the loop or starve subsequent periodic refreshes.
+        send_signal_byte(&sig_write, libc::SIGUSR1);
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("second periodic refresh after SIGUSR1");
+
+        send_signal_byte(&sig_write, libc::SIGTERM);
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            handle.join().unwrap();
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("wait_for_signal should exit promptly on SIGTERM");
+    }
+
+    #[test]
+    fn run_command_refreshes_stats_periodically_while_child_runs() {
+        let (sig_read, sig_write) = make_signal_pipe();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            run_command_with_stats("sleep 5", &[], &sig_read, 40, || {
+                let _ = tx.send(());
+            })
+        });
+
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("first periodic refresh in run_command");
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("second periodic refresh in run_command");
+
+        send_signal_byte(&sig_write, libc::SIGTERM);
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = handle.join().unwrap();
+            let _ = done_tx.send(res);
+        });
+        let res = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("run_command should exit promptly on SIGTERM");
+        assert_eq!(res, Ok(0));
+
+        // Disabled stats timer still returns child exit status without refreshing.
+        let (sig_read2, _sig_write2) = make_signal_pipe();
+        let mut refreshes = 0usize;
+        let code = run_command_with_stats("exit 7", &[], &sig_read2, -1, || {
+            refreshes += 1;
+        })
+        .unwrap();
+        assert_eq!(code, 7);
+        assert_eq!(refreshes, 0);
+    }
 }
