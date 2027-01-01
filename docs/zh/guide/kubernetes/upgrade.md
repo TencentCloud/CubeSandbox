@@ -19,7 +19,7 @@ CubeSandbox 的控制面为无状态 Deployment，可直接通过 `helm upgrade`
 - 若本次跨版本升级涉及数据库表结构变更（尤其是从 `v0.8.0` 及更早版本升级且使用 PostgreSQL），请先阅读文末[数据库与版本迁移注意事项](#数据库与版本迁移注意事项)。
 - 建议每次升级只修改 `runtime-values.yaml` 中需要变更的镜像 `tag`，各镜像对应哪条工作负载见[工作负载分工与重建边界](#工作负载分工与重建边界)。
 - 本版本默认开启 Cubestor。原本关闭的集群若要保持关闭，升级时设置 `cubeCubestor.enabled: false`。
-- 本版本默认将控制面业务日志输出到容器标准输出（`stdout`/`stderr`）。若需保持原有文件日志行为，升级时设置 `controlPlane.logs.console.enabled=false`，详见文末[数据库与版本迁移注意事项](#数据库与版本迁移注意事项)。
+- 本版本默认将控制面业务日志输出到容器标准输出（`stdout`/`stderr`）。若需保持容器内文件日志行为（仅 `cubeProxy.logs.hostPath` 保留在宿主机），升级时设置 `controlPlane.logs.console.enabled=false`，详见文末[数据库与版本迁移注意事项](#数据库与版本迁移注意事项)。
 - 本版本新建沙箱默认启用 `restartPolicy: OnFailure`，并默认关闭隐式 `envd` 存活探针。如需保持原有行为，可在 `runtime-values.yaml` 中设置 `controlPlane.master.defaultRestartPolicy: Never`，或在 `Cubelet/dynamicconf/conf.yaml` 设置 `common.default_liveness_probe.enabled: true`。
 - 本版本全新安装默认关闭宿主机目录挂载。存量集群执行 `helm upgrade` 时会自动保留原有开关状态；使用离线/GitOps 渲染（`helm template`、Argo CD、Flux）时，需显式设置 `hostMount.enabled`（保持开启请设为 `true`）。
 :::

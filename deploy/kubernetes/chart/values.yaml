@@ -249,7 +249,8 @@ controlPlane:
   namespaceScoped: true
   # Emit control-plane business logs to stdout/stderr for `kubectl logs` and
   # `/var/log/pods` CRI collection (recommended for both bundled and external
-  # collectors; compute-node components continue to write under hostPaths.dataLog).
+  # collectors; compute-node components log to hostPaths.dataLog files plus
+  # their container logs in /var/log/pods, e.g. cubestord stderr).
   # Setting enabled=false disables stdout output and writes container-local
   # rolling files (emptyDir for Master/TemplateCenter, container filesystem for
   # API/Ops — NOT host /data/log; only CubeProxy retains legacy cubeProxy.logs.hostPath).
