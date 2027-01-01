@@ -121,6 +121,14 @@ The same signals apply during `--run`; stop signals finish the child first.
 
 When `threads` is omitted, NBD, NVMe, and ublk default to online CPUs × 4, clamped to 16–256.
 
-`conn-batch` defaults to 8: the maximum events handled per epoll wake (NBD and NVMe). NBD uses `EPOLLONESHOT`: one worker owns a connection at a time, so requests on that connection do not run in parallel and write / flush order stays stable. A connection stalled on a rate limit is not re-armed into epoll until a timer wakes it; other connections keep running. NVMe uses the same thread count and batch limit; admin and I/O commands on one connection run on that connection's own queues. ublk uses a sharded inline `io_uring` worker pool: each worker owns one `io_uring`, one reusable user-copy buffer, and a local timer heap for deferred rate-limit retries, multiplexing hardware queues from many `/dev/ublkbN` devices without sleeping on a shared thread.
+`conn-batch` defaults to 8 and limits the requests handled on one connection per wake for NBD and NVMe. NBD uses `EPOLLONESHOT`: one worker owns a connection at a time, so requests on that connection do not run in parallel and write / flush order stays stable. A connection stalled on a rate limit is not re-armed into epoll until a timer wakes it; other connections keep running.
+
+NVMe/TCP uses two independent epoll instances. The former handshake workers (`threads` clamped to 4–16) handle handshakes, Admin queues and keep-alive checks. After Connect, only I/O queues move to the `threads` data workers. `EPOLLONESHOT` still serializes each connection. Admin commands need not queue behind flushes even when all data workers are waiting for storage.
+
+FLUSH and FUA completion semantics are unchanged. Kernel namespace probe reads during attach and outstanding I/O during detach can still wait for data workers.
+
+Opening a volume can still block a control worker. If slow opens occupy all control workers, Admin commands, handshake cleanup and Keep Alive timeout checks must wait. This can delay volume lock release even for unrelated controllers. See [NVMe/TCP](../protocol/nvme.md).
+
+ublk uses a sharded inline `io_uring` worker pool: each worker owns one `io_uring`, one reusable user-copy buffer, and a local timer heap for deferred rate-limit retries, multiplexing hardware queues from many `/dev/ublkbN` devices without sleeping on a shared thread.
 
 See [constraints.md](constraints.md) for design assumptions and explicit limits.

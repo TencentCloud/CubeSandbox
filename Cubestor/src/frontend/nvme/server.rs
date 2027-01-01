@@ -15,31 +15,26 @@
 
 //! NVMe/TCP target on a loopback (or any configured) TCP port.
 //!
-//! Header and data digests are refused. Each accepted socket is handed to
-//! the worker pool after the ICReq exchange and the Connect capsule.
+//! Control workers handle ICReq, Connect and Admin. Only established I/O
+//! queues move to the inline data workers.
 
 use std::io::{self, ErrorKind};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::net::{SocketAddr, TcpListener};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
 
 use super::controller::Target;
-use super::pool::{PoolShared, WorkerPool};
-use super::wire::{self, Pdu};
+use super::pool::{HandshakeError, PoolShared, WorkerPool};
+use super::wire;
 use crate::core::{Backend, Error, Frontend, Result};
 use crate::io_util::{
     classify_accept_error, listen_backlog_for_queue, raise_listen_backlog, should_log_rate_limited,
-    wait_accept_backoff, AcceptErrorAction, BoundedQueue, ACCEPT_QUEUE_CAPACITY,
-    ACCEPT_WORKERS_MAX, ACCEPT_WORKERS_MIN,
+    wait_accept_backoff, AcceptErrorAction, ACCEPT_QUEUE_CAPACITY, ACCEPT_WORKERS_MAX,
+    ACCEPT_WORKERS_MIN,
 };
 use crate::observe;
-
-const HANDSHAKE_TIMEOUT_SECS: i64 = 30;
-
-type HandshakeQueue = BoundedQueue<TcpStream>;
 
 #[derive(Clone, Debug)]
 pub struct NvmeConfig {
@@ -58,8 +53,6 @@ pub struct NvmeServer {
     bound: SocketAddr,
     wake_write: Option<OwnedFd>,
     listener_thread: Option<JoinHandle<()>>,
-    hs_queue: Arc<HandshakeQueue>,
-    hs_threads: Vec<JoinHandle<()>>,
 }
 
 impl NvmeServer {
@@ -128,45 +121,16 @@ impl NvmeServer {
         let wake_read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
         let wake_write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
         let stop = Arc::new(AtomicBool::new(false));
-        let hs_queue = Arc::new(HandshakeQueue::new(accept_queue));
-        let hs_workers = threads.clamp(ACCEPT_WORKERS_MIN, ACCEPT_WORKERS_MAX);
-        let mut hs_threads = Vec::with_capacity(hs_workers);
-        for i in 0..hs_workers {
-            let q = Arc::clone(&hs_queue);
-            let pool_hub = pool.hub();
-            let tgt = Arc::clone(&target);
-            let stop_w = Arc::clone(&stop);
-            match thread::Builder::new()
-                .name(format!("cubestord-nvme-hs-{i}"))
-                .spawn(move || handshake_worker(q, pool_hub, tgt, stop_w))
-            {
-                Ok(h) => hs_threads.push(h),
-                Err(e) => {
-                    stop.store(true, Ordering::Release);
-                    hs_queue.close();
-                    for h in hs_threads {
-                        let _ = h.join();
-                    }
-                    return Err(Error::from_io("spawn nvme handshake", e));
-                }
-            }
-        }
-        let hs_accept = Arc::clone(&hs_queue);
+        // Preserve the previous queued + actively handshaking socket budget.
+        let limit = accept_queue
+            .max(1)
+            .saturating_add(threads.clamp(ACCEPT_WORKERS_MIN, ACCEPT_WORKERS_MAX));
+        let hub = pool.hub();
         let stop_thread = Arc::clone(&stop);
-        let listener_thread = match thread::Builder::new()
+        let listener_thread = thread::Builder::new()
             .name("cubestord-nvme-accept".to_string())
-            .spawn(move || accept_loop(listener, wake_read, hs_accept, stop_thread))
-        {
-            Ok(h) => h,
-            Err(e) => {
-                stop.store(true, Ordering::Release);
-                hs_queue.close();
-                for h in hs_threads {
-                    let _ = h.join();
-                }
-                return Err(Error::from_io("spawn nvme accept", e));
-            }
-        };
+            .spawn(move || accept_loop(listener, wake_read, hub, target, limit, stop_thread))
+            .map_err(|e| Error::from_io("spawn nvme accept", e))?;
         Ok(Self {
             pool: Some(pool),
             backend,
@@ -174,8 +138,6 @@ impl NvmeServer {
             bound,
             wake_write: Some(wake_write),
             listener_thread: Some(listener_thread),
-            hs_queue,
-            hs_threads,
         })
     }
 
@@ -198,10 +160,6 @@ impl NvmeServer {
             }
         }
         if let Some(handle) = self.listener_thread.take() {
-            let _ = handle.join();
-        }
-        self.hs_queue.close();
-        for handle in self.hs_threads.drain(..) {
             let _ = handle.join();
         }
         if let Some(mut pool) = self.pool.take() {
@@ -236,23 +194,12 @@ impl Drop for NvmeServer {
     }
 }
 
-fn handshake_worker(
-    queue: Arc<HandshakeQueue>,
-    pool: Arc<PoolShared>,
-    target: Arc<Target>,
-    stop: Arc<AtomicBool>,
-) {
-    while let Some(stream) = queue.pop() {
-        if let Err(err) = handshake(stream, &pool, &target, &stop) {
-            observe::info(format_args!("nvme handshake failed: {err}"));
-        }
-    }
-}
-
 fn accept_loop(
     listener: TcpListener,
     wake_read: OwnedFd,
-    hs_queue: Arc<HandshakeQueue>,
+    pool: Arc<PoolShared>,
+    target: Arc<Target>,
+    limit: usize,
     stop: Arc<AtomicBool>,
 ) {
     let mut accept_errors = 0u64;
@@ -291,14 +238,17 @@ fn accept_loop(
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
-                    if hs_queue.push(stream).is_err() {
-                        let total = observe::nvme_handshake_rejected();
-                        if should_log_rate_limited(total) {
-                            observe::warn(format_args!(
-                                "nvme handshake queue full ({}), closing {peer} (rejected_total={total})",
-                                hs_queue.capacity()
-                            ));
+                    match pool.accept(stream, Arc::clone(&target), limit) {
+                        Ok(()) => {}
+                        Err(HandshakeError::QueueFull) => {
+                            let total = observe::nvme_handshake_rejected();
+                            if should_log_rate_limited(total) {
+                                observe::warn(format_args!(
+                                    "nvme handshake queue full, closing {peer} (limit={limit}, rejected_total={total})"
+                                ));
+                            }
                         }
+                        Err(HandshakeError::Setup(err)) => observe::handshake_failed("nvme", &err),
                     }
                 }
                 Err(err) => match classify_accept_error(&err) {
@@ -324,98 +274,13 @@ fn accept_loop(
     }
 }
 
-fn handshake(
-    stream: TcpStream,
-    pool: &Arc<PoolShared>,
-    target: &Arc<Target>,
-    stop: &AtomicBool,
-) -> io::Result<()> {
-    let _ = stream.set_nodelay(true);
-    stream.set_nonblocking(false)?;
-    let fd = stream.as_raw_fd();
-    set_timeout(fd, HANDSHAKE_TIMEOUT_SECS);
-    let deadline = Instant::now() + Duration::from_secs(HANDSHAKE_TIMEOUT_SECS as u64);
-    let max_transfer = target.max_transfer();
-    let Pdu::IcReq { pfv, hpda, digest } =
-        wire::read_pdu_with_max_until(fd, max_transfer, deadline, stop)?
-    else {
-        return Err(io::Error::new(ErrorKind::InvalidData, "expected ICReq"));
-    };
-    if pfv != 0 || hpda != 0 || digest != 0 {
-        return Err(io::Error::new(ErrorKind::InvalidData, "unsupported ICReq"));
-    }
-    wire::send_icresp(fd, max_transfer as u32)?;
-    let Pdu::Capsule { sqe, data } =
-        wire::read_pdu_with_max_until(fd, max_transfer, deadline, stop)?
-    else {
-        return Err(io::Error::new(ErrorKind::InvalidData, "expected Connect"));
-    };
-    let result = target.connect(&sqe, &data);
-    let mut sqhd = 0u16;
-    let depth = result.queue.as_ref().map(|q| q.depth).unwrap_or(2);
-    let disabled = result.queue.as_ref().is_some_and(|q| q.sqhd_disabled);
-    let qid = result.queue.as_ref().map(|q| q.qid).unwrap_or(0);
-    if let Err(err) = wire::send_completion_with_max(
-        fd,
-        qid,
-        &mut sqhd,
-        depth,
-        disabled,
-        result.cid,
-        result.dw0,
-        0,
-        result.status,
-        &[],
-        max_transfer,
-    ) {
-        if let Some(queue) = result.queue {
-            pool.release_unregistered(target, queue);
-        }
-        return Err(err);
-    }
-    let Some(mut queue) = result.queue else {
-        return Ok(());
-    };
-    if result.status != 0 {
-        pool.release_unregistered(target, queue);
-        return Ok(());
-    }
-    queue.sqhd = sqhd;
-    set_timeout(fd, 0);
-    // SAFETY: `stream.into_raw_fd()` transfers unique ownership of the open socket fd.
-    let owned = unsafe { OwnedFd::from_raw_fd(stream.into_raw_fd()) };
-    pool.register(owned, Arc::clone(target), queue)
-}
-
-fn set_timeout(fd: RawFd, secs: i64) {
-    let tv = libc::timeval {
-        tv_sec: secs as _,
-        tv_usec: 0,
-    };
-    // SAFETY: `&tv` points to a valid `libc::timeval` with matching `socklen_t`.
-    unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_RCVTIMEO,
-            (&tv as *const libc::timeval).cast(),
-            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
-        );
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_SNDTIMEO,
-            (&tv as *const libc::timeval).cast(),
-            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::Session;
     use std::io::Write;
+    use std::net::TcpStream;
+    use std::time::{Duration, Instant};
 
     struct DummyBackend;
 

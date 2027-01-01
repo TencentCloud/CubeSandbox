@@ -129,10 +129,8 @@ impl Drop for OwnedWriteBuf {
     }
 }
 
-pub(super) fn on_capsule(
-    target: &Target,
+pub(super) fn io_capsule(
     controller: &Arc<Controller>,
-    qid: u16,
     sqe: &[u8; 64],
     data: AlignedBuf,
     pendings: &mut [Option<Pending>],
@@ -142,20 +140,13 @@ pub(super) fn on_capsule(
     if sqe[0] == 0x7f {
         return Ok(fabrics(controller, cid, sqe));
     }
-    if qid == 0 {
-        if !controller.ready() {
-            return Ok(status(cid, CMD_SEQ));
-        }
-        admin(target, controller, cid, sqe, &data)
-    } else {
-        if !controller.alive.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(ExecError::Fatal("controller closed"));
-        }
-        if !controller.ready() {
-            return Ok(status(cid, CMD_SEQ));
-        }
-        io_cmd(controller, cid, sqe, data.take(), pendings)
+    if !controller.alive.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(ExecError::Fatal("controller closed"));
     }
+    if !controller.ready() {
+        return Ok(status(cid, CMD_SEQ));
+    }
+    io_cmd(controller, cid, sqe, data.take(), pendings)
 }
 
 pub(super) fn on_h2c(
@@ -256,22 +247,22 @@ fn property(controller: &Controller, cid: u16, sqe: &[u8; 64]) -> Step {
     }
 }
 
-fn admin(
-    target: &Target,
-    controller: &Controller,
-    cid: u16,
-    sqe: &[u8; 64],
-    data: &[u8],
-) -> Result<Step, ExecError> {
-    let _ = data;
+pub(super) fn admin_capsule(target: &Target, controller: &Controller, sqe: &[u8; 64]) -> Step {
+    let cid = u16_at(sqe, 2);
+    if sqe[0] == 0x7f {
+        return fabrics(controller, cid, sqe);
+    }
+    if !controller.ready() {
+        return status(cid, CMD_SEQ);
+    }
     match sqe[0] {
-        0x02 => Ok(get_log(target, controller, cid, sqe)),
-        0x06 => Ok(identify(controller, cid, sqe)),
-        0x09 => Ok(set_features(controller, cid, sqe)),
-        0x0a => Ok(get_features(controller, cid, sqe)),
-        0x0c => Ok(Step::Idle),
-        0x18 => Ok(status(cid, SUCCESS)),
-        _ => Ok(status(cid, INVALID_OPCODE)),
+        0x02 => get_log(target, controller, cid, sqe),
+        0x06 => identify(controller, cid, sqe),
+        0x09 => set_features(controller, cid, sqe),
+        0x0a => get_features(controller, cid, sqe),
+        0x0c => Step::Idle,
+        0x18 => status(cid, SUCCESS),
+        _ => status(cid, INVALID_OPCODE),
     }
 }
 
@@ -285,9 +276,9 @@ fn identify(controller: &Controller, cid: u16, sqe: &[u8; 64]) -> Step {
     let page = match cns {
         0x01 => id_controller(controller),
         0x00 if nsid == 1 && !controller.discovery => id_namespace(controller),
-        0x00 if nsid > 0 && nsid <= 1 => vec![0; 4096],
+        0x00 if nsid == 1 => take_response_buf(4096),
         0x02 if !controller.discovery => {
-            let mut list = vec![0; 4096];
+            let mut list = take_response_buf(4096);
             if nsid < 1 {
                 list[..4].copy_from_slice(&1u32.to_le_bytes());
             }
@@ -313,18 +304,20 @@ fn get_log(target: &Target, controller: &Controller, cid: u16, sqe: &[u8; 64]) -
     if want > controller.max_transfer.max(wire::MAX_TRANSFER) {
         return status(cid, INVALID_FIELD);
     }
-    let page = match lid {
-        0x70 if controller.discovery => discovery_log(target),
-        0x01..=0x04 => vec![0; 4096],
+    let data = match lid {
+        0x70 if controller.discovery => {
+            let page = discovery_log(target);
+            let start = usize::try_from(offset).unwrap_or(usize::MAX);
+            let slice = page.get(start..).unwrap_or_default();
+            let len = want.min(slice.len());
+            let mut data = take_response_buf(want);
+            data[..len].copy_from_slice(&slice[..len]);
+            data
+        }
+        0x01..=0x04 => take_response_buf(want),
         _ => return status(cid, INVALID_LOG),
     };
-    let start = usize::try_from(offset).unwrap_or(usize::MAX);
-    let slice = if start >= page.len() {
-        Vec::new()
-    } else {
-        page[start..].to_vec()
-    };
-    data_status(cid, SUCCESS, fit(slice, want))
+    data_status(cid, SUCCESS, data)
 }
 
 fn set_features(controller: &Controller, cid: u16, sqe: &[u8; 64]) -> Step {
@@ -464,7 +457,7 @@ fn take_response_buf(len: usize) -> Vec<u8> {
     buf
 }
 
-/// Return a response buffer to the worker thread after its bytes have been sent.
+/// Return a response buffer once its bytes have been sent or copied into a frame.
 pub(super) fn recycle_response_buf(buf: Vec<u8>) {
     if buf.capacity() == 0 || buf.capacity() > BUF_SHRINK_THRESHOLD {
         return;
@@ -723,7 +716,7 @@ fn xfer(controller: &Controller, sqe: &[u8; 64]) -> Result<(u64, u32), u16> {
 }
 
 fn id_controller(controller: &Controller) -> Vec<u8> {
-    let mut id = vec![0u8; 4096];
+    let mut id = take_response_buf(4096);
     ascii_pad(
         &mut id[4..24],
         if controller.discovery {
@@ -758,7 +751,7 @@ fn id_controller(controller: &Controller) -> Vec<u8> {
 }
 
 fn id_namespace(controller: &Controller) -> Vec<u8> {
-    let mut id = vec![0u8; 4096];
+    let mut id = take_response_buf(4096);
     id[0..8].copy_from_slice(&controller.blocks.to_le_bytes());
     id[8..16].copy_from_slice(&controller.blocks.to_le_bytes());
     id[16..24].copy_from_slice(&controller.blocks.to_le_bytes());
@@ -773,7 +766,7 @@ fn id_namespace(controller: &Controller) -> Vec<u8> {
 }
 
 fn ns_descriptor(export: &str) -> Vec<u8> {
-    let mut desc = vec![0; 4096];
+    let mut desc = take_response_buf(4096);
     desc[0] = 3;
     desc[1] = 16;
     desc[4..20].copy_from_slice(&export_uuid(export));
@@ -1088,7 +1081,7 @@ mod tests {
         inline_buf.fill(0xAA);
         let inline_ptr = inline_buf.as_ptr();
         assert!(matches!(
-            on_capsule(&target, &ctrl, 1, &sqe, inline_buf, &mut slots),
+            io_capsule(&ctrl, &sqe, inline_buf, &mut slots),
             Ok(Step::Response {
                 status: SUCCESS,
                 ..
@@ -1103,7 +1096,7 @@ mod tests {
         sqe[39] = SGL_TRANSPORT;
         sqe[40] = 8; // LBA 8 -> offset 4096
         assert!(matches!(
-            on_capsule(&target, &ctrl, 1, &sqe, AlignedBuf::empty(), &mut slots),
+            io_capsule(&ctrl, &sqe, AlignedBuf::empty(), &mut slots),
             Ok(Step::R2t { ttag: 0, .. })
         ));
         let mut h2c_buf = AlignedBuf::new(4096);
@@ -1123,7 +1116,7 @@ mod tests {
         sqe[2..4].copy_from_slice(&3u16.to_le_bytes());
         sqe[40] = 16; // LBA 16 -> offset 8192
         assert!(matches!(
-            on_capsule(&target, &ctrl, 1, &sqe, AlignedBuf::empty(), &mut slots),
+            io_capsule(&ctrl, &sqe, AlignedBuf::empty(), &mut slots),
             Ok(Step::R2t { ttag: 0, .. })
         ));
         let mut chunk1 = AlignedBuf::new(2048);

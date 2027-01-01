@@ -18,10 +18,8 @@
 
 use std::io::{self, IoSlice};
 use std::os::fd::RawFd;
-use std::sync::atomic::AtomicBool;
-use std::time::Instant;
 
-use crate::io_util::{poll_readable_until, AlignedBuf};
+use crate::io_util::AlignedBuf;
 
 pub const ICREQ: u8 = 0x0;
 pub const ICRESP: u8 = 0x1;
@@ -107,19 +105,6 @@ pub fn read_pdu_with_max(fd: RawFd, max_transfer: usize) -> io::Result<Pdu> {
     read_pdu_with(max_transfer, |buf| recv_exact(fd, buf))
 }
 
-/// Read one NVMe/TCP PDU while checking `stop` and `deadline` before every
-/// underlying `recv(2)` call so partial-PDU stalls cannot block shutdown.
-pub fn read_pdu_with_max_until(
-    fd: RawFd,
-    max_transfer: usize,
-    deadline: Instant,
-    stop: &AtomicBool,
-) -> io::Result<Pdu> {
-    read_pdu_with(max_transfer, |buf| {
-        recv_exact_until(fd, buf, deadline, stop)
-    })
-}
-
 /// Hot-path internal reader that parses the PDU header on the stack and reads
 /// any non-empty payload directly into a caller-supplied reusable `AlignedBuf`.
 ///
@@ -143,22 +128,24 @@ where
     F: FnMut(&mut [u8]) -> io::Result<()>,
 {
     read_exact(&mut header_buf[..8])?;
-    let pdu_type = header_buf[0];
-    let flags = header_buf[1];
-    let hlen = header_buf[2] as usize;
-    let plen =
-        u32::from_le_bytes([header_buf[4], header_buf[5], header_buf[6], header_buf[7]]) as usize;
-    if flags & 0x3 != 0 {
+    let (hlen, plen) = pdu_lengths(&header_buf[..8], max_transfer)?;
+    if hlen > 8 {
+        read_exact(&mut header_buf[8..hlen])?;
+    }
+    Ok((header_buf[0], header_buf[1], hlen, plen - hlen))
+}
+
+pub(super) fn pdu_lengths(header: &[u8], max_transfer: usize) -> io::Result<(usize, usize)> {
+    let hlen = header[2] as usize;
+    let plen = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+    if header[1] & 0x3 != 0 {
         return Err(proto("digest flag set"));
     }
     let max_plen = max_transfer.max(MAX_TRANSFER).saturating_add(128);
     if !(8..=128).contains(&hlen) || plen < hlen || plen > max_plen {
         return Err(proto("bad PDU lengths"));
     }
-    if hlen > 8 {
-        read_exact(&mut header_buf[8..hlen])?;
-    }
-    Ok((pdu_type, flags, hlen, plen - hlen))
+    Ok((hlen, plen))
 }
 
 fn read_pdu_with<F>(max_transfer: usize, mut read_exact: F) -> io::Result<Pdu>
@@ -273,7 +260,7 @@ fn parse_h2c_header(
     ))
 }
 
-fn parse_pdu(pdu_type: u8, flags: u8, header: &[u8], data: Vec<u8>) -> io::Result<Pdu> {
+pub(super) fn parse_pdu(pdu_type: u8, flags: u8, header: &[u8], data: Vec<u8>) -> io::Result<Pdu> {
     match pdu_type {
         ICREQ => {
             if header.len() != 128 || !data.is_empty() {
@@ -394,13 +381,13 @@ pub fn send_h2c(
     send_all(fd, data)
 }
 
-pub fn send_icresp(fd: RawFd, maxdata: u32) -> io::Result<()> {
+pub(super) fn build_icresp(maxdata: u32) -> [u8; 128] {
     let mut buf = [0u8; 128];
     buf[0] = ICRESP;
     buf[2] = 128;
     buf[4..8].copy_from_slice(&128u32.to_le_bytes());
     buf[12..16].copy_from_slice(&maxdata.to_le_bytes());
-    send_all(fd, &buf)
+    buf
 }
 
 fn build_capsule_resp(cqe: &[u8; 16]) -> [u8; 24] {
@@ -502,6 +489,40 @@ pub fn send_completion_with_max(
     data: &[u8],
     max_transfer: usize,
 ) -> io::Result<()> {
+    encode_completion(
+        qid,
+        sqhd,
+        depth,
+        disabled,
+        cid,
+        dw0,
+        dw1,
+        status,
+        data,
+        max_transfer,
+        |slices| match slices {
+            [response] => send_all(fd, response),
+            _ => send_vectored_all(fd, slices),
+        },
+    )
+}
+
+/// Share C2H splitting and completion encoding between inline I/O and
+/// nonblocking control sockets. Only the latter need to buffer partial replies.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn encode_completion(
+    qid: u16,
+    sqhd: &mut u16,
+    depth: u16,
+    disabled: bool,
+    cid: u16,
+    dw0: u32,
+    dw1: u32,
+    status: u16,
+    data: &[u8],
+    max_transfer: usize,
+    mut emit: impl FnMut(&mut [IoSlice<'_>]) -> io::Result<()>,
+) -> io::Result<()> {
     let chunk = max_transfer.max(4096);
     let mut offset = 0usize;
     while data.len().saturating_sub(offset) > chunk {
@@ -510,7 +531,7 @@ pub fn send_completion_with_max(
             IoSlice::new(&hdr),
             IoSlice::new(&data[offset..offset + chunk]),
         ];
-        send_vectored_all(fd, &mut slices)?;
+        emit(&mut slices)?;
         offset += chunk;
     }
     let head = if disabled {
@@ -522,12 +543,12 @@ pub fn send_completion_with_max(
     };
     let resp = build_capsule_resp(&cqe(dw0, dw1, head, qid, cid, status));
     if data.is_empty() {
-        return send_all(fd, &resp);
+        return emit(&mut [IoSlice::new(&resp)]);
     }
     let tail = &data[offset..];
     let hdr = build_c2h_hdr(cid, offset as u32, tail.len(), true);
     let mut slices = [IoSlice::new(&hdr), IoSlice::new(tail), IoSlice::new(&resp)];
-    send_vectored_all(fd, &mut slices)
+    emit(&mut slices)
 }
 
 fn proto(msg: &str) -> io::Error {
@@ -555,47 +576,6 @@ pub fn recv_exact(fd: RawFd, buf: &mut [u8]) -> io::Result<()> {
         if n < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-        off += n as usize;
-    }
-    Ok(())
-}
-
-fn recv_exact_until(
-    fd: RawFd,
-    buf: &mut [u8],
-    deadline: Instant,
-    stop: &AtomicBool,
-) -> io::Result<()> {
-    let mut off = 0;
-    while off < buf.len() {
-        if !poll_readable_until(fd, deadline, stop)? {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "nvme handshake timed out or server stopping",
-            ));
-        }
-        // SAFETY: `buf[off..]` is a valid mutable byte slice; kernel validates `fd`.
-        let n = unsafe {
-            libc::recv(
-                fd,
-                buf[off..].as_mut_ptr().cast(),
-                buf.len() - off,
-                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
-            )
-        };
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "connection closed",
-            ));
-        }
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted || err.kind() == io::ErrorKind::WouldBlock {
                 continue;
             }
             return Err(err);
@@ -684,38 +664,81 @@ where
     Ok(())
 }
 
-pub fn socket_has_bytes(fd: RawFd) -> io::Result<bool> {
-    let mut byte = [0u8; 1];
+/// Check only on suspected KATO expiry. A partial header or a stalled
+/// in-capsule payload must not count as a queued command.
+pub(super) fn queued_capsule(fd: RawFd, max_transfer: usize) -> bool {
+    let mut header = [0u8; 72];
+    if peek(fd, &mut header).ok() != Some(header.len()) || header[0] != CAPSULE_CMD {
+        return false;
+    }
+    let Ok((72, plen)) = pdu_lengths(&header, max_transfer) else {
+        return false;
+    };
+    if plen == header.len() {
+        return true;
+    }
+    let mut available: libc::c_int = 0;
     loop {
-        // SAFETY: `byte` is a valid 1-byte mutable buffer; kernel validates `fd`.
+        // SAFETY: FIONREAD writes one int into available.
+        if unsafe { libc::ioctl(fd, libc::FIONREAD, &mut available) } == 0 {
+            return available >= plen as i32;
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
+}
+
+pub fn socket_has_bytes(fd: RawFd) -> io::Result<bool> {
+    Ok(peek(fd, &mut [0u8; 1])? != 0)
+}
+
+fn peek(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        // SAFETY: buf is writable for its length and recv does not retain it.
         let n = unsafe {
             libc::recv(
                 fd,
-                byte.as_mut_ptr().cast(),
-                1,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
                 libc::MSG_PEEK | libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
             )
         };
-        if n > 0 {
-            return Ok(true);
-        }
-        if n == 0 {
-            return Ok(false);
+        if n >= 0 {
+            return Ok(n as usize);
         }
         let err = io::Error::last_os_error();
         if err.kind() == io::ErrorKind::Interrupted {
             continue;
         }
         if err.kind() == io::ErrorKind::WouldBlock {
-            return Ok(false);
+            return Ok(0);
         }
-        Err(err)?
+        return Err(err);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_capsule_requires_a_complete_frame_and_preserves_bytes() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        let (tx, rx) = UnixStream::pair().unwrap();
+        let fd = rx.as_raw_fd();
+        let mut frame = [0u8; 76];
+        frame[..8].copy_from_slice(&[CAPSULE_CMD, 0, 72, 72, 76, 0, 0, 0]);
+        send_all(tx.as_raw_fd(), &frame[..8]).unwrap();
+        assert!(!queued_capsule(fd, MAX_TRANSFER));
+        send_all(tx.as_raw_fd(), &frame[8..75]).unwrap();
+        assert!(!queued_capsule(fd, MAX_TRANSFER));
+        send_all(tx.as_raw_fd(), &frame[75..]).unwrap();
+        assert!(queued_capsule(fd, MAX_TRANSFER));
+        assert!(matches!(read_pdu(fd).unwrap(), Pdu::Capsule {data, ..} if data.len() == 4));
+        assert!(!queued_capsule(fd, MAX_TRANSFER));
+    }
 
     #[test]
     fn icresp_is_128_bytes_without_digests() {

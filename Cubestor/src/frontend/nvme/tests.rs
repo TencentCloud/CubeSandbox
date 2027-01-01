@@ -69,6 +69,8 @@ fn tcp_discovery_and_read_write() {
     let advertised = c_str(&log[1024 + 256..1024 + 512]);
     assert_eq!(advertised, nqn);
     assert_eq!(export_from_nqn(&advertised), Some("disk"));
+    assert_eq!(get_log(&discovery, 4, 0x70, 1024, 2048), log[1024..3072]);
+    assert_eq!(get_log(&discovery, 5, 0x70, 4096, 512), [0; 512]);
     drop(discovery);
 
     let admin = TcpStream::connect(addr).unwrap();
@@ -89,6 +91,7 @@ fn tcp_discovery_and_read_write() {
         size / 512
     );
     assert_eq!(id_ns[130], 9);
+    assert_eq!(get_log(&admin, 7, 0x02, 0, 4096), [0; 4096]);
 
     let expected_max = crate::frontend::max_io_queues_for(crate::frontend::online_cpus(), 2);
     let expected_zero_based = 1u32.min(u32::from(expected_max.saturating_sub(1)));
@@ -98,6 +101,23 @@ fn tcp_discovery_and_read_write() {
     let io = TcpStream::connect(addr).unwrap();
     arm(&io);
     connect_queue(&io, &nqn, 1, cntlid, 8);
+
+    // Unsupported Admin data-out must not tear down either queue. Pipeline
+    // Keep Alive so a partial drain would also desynchronize the next command.
+    let mut download = [0u8; 64];
+    download[0] = 0x11;
+    download[1] = 0x40;
+    download[2] = 9;
+    download[32..36].copy_from_slice(&8192u32.to_le_bytes());
+    download[39] = wire::SGL_IN_CAPSULE;
+    download[40..44].copy_from_slice(&2047u32.to_le_bytes());
+    let mut keep_alive = [0u8; 64];
+    keep_alive[0] = 0x18;
+    keep_alive[2] = 10;
+    wire::send_capsule_cmd(admin.as_raw_fd(), &download, &[0x55; 8192]).unwrap();
+    wire::send_capsule_cmd(admin.as_raw_fd(), &keep_alive, &[]).unwrap();
+    assert_eq!(recv(&admin).status, 0x4001);
+    assert_eq!(recv(&admin).status, 0);
 
     let mut inline_data = vec![0xA5u8; 4096];
     inline_data[0] = 0x11;
@@ -125,6 +145,220 @@ fn tcp_discovery_and_read_write() {
     session.pread(&mut check, 0, IoFlags::default()).unwrap();
     assert_eq!(check, inline_data);
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn control_progress_with_blocked_io_and_fragmented_control_frames() {
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let root =
+        std::env::temp_dir().join(format!("cubestor-nvme-split-{}-{id}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    local::create(&root, "disk", 1024 * 1024, 0, 4096).unwrap();
+    let server = NvmeServer::start(
+        NvmeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            threads: Some(1),
+            conn_batch: 1,
+            readonly: false,
+            io_queues: 1,
+            max_io_size: None,
+        },
+        std::sync::Arc::new(LocalBackend::open(&root, false).unwrap()),
+    )
+    .unwrap();
+    let open = || {
+        let s = TcpStream::connect(server.bound_addr()).unwrap();
+        arm(&s);
+        s
+    };
+    let admin = open();
+    let nqn = nqn_for_export("disk").unwrap();
+    let cntlid = connect_queue(&admin, &nqn, 0, 0xffff, 1);
+    enable(&admin, 2);
+    let io = open();
+    connect_queue(&io, &nqn, 1, cntlid, 4);
+    // Block the sole inline I/O worker inside read_exact.
+    wire::send_all(io.as_raw_fd(), &[wire::CAPSULE_CMD, 0, 72]).unwrap();
+
+    let mut slow = Vec::new();
+    let mut keepalive = [0u8; 72];
+    keepalive[..8].copy_from_slice(&[wire::CAPSULE_CMD, 0, 72, 0, 72, 0, 0, 0]);
+    keepalive[8] = 0x18;
+    for i in 0..8 {
+        let s = open();
+        connect_queue(&s, DISCOVERY_NQN, 0, 0xffff, 1);
+        enable(&s, 2);
+        let split = 3 + i * 8;
+        wire::send_all(s.as_raw_fd(), &keepalive[..split]).unwrap();
+        slow.push((s, split));
+    }
+    let mut partial = Vec::new();
+    for _ in 0..8 {
+        let s = open();
+        wire::send_all(s.as_raw_fd(), &[wire::ICREQ, 0, 128, 0]).unwrap();
+        partial.push(s);
+    }
+    let next = open();
+    connect_queue(&next, DISCOVERY_NQN, 0, 0xffff, 1);
+    enable(&next, 2);
+    assert_eq!(identify(&admin, 5, 1, 0).len(), 4096);
+    for (s, split) in slow {
+        wire::send_all(s.as_raw_fd(), &keepalive[split..]).unwrap();
+        assert_eq!(recv(&s).status, 0);
+    }
+    drop(admin);
+    let mut io = io;
+    assert_eq!(io.read(&mut [0]).unwrap(), 0);
+    server.shutdown();
+    local::delete(&root, "disk").unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn stalled_flush_and_fua_do_not_block_admin_or_complete_early() {
+    use crate::core::{Extent, Result, Session, SessionInfo};
+    use std::sync::{mpsc, Arc, Mutex};
+
+    struct GatedBackend {
+        local: LocalBackend,
+        entered: mpsc::Sender<()>,
+        resume: Arc<Mutex<mpsc::Receiver<()>>>,
+    }
+    struct GatedSession {
+        inner: Arc<dyn Session>,
+        entered: mpsc::Sender<()>,
+        resume: Arc<Mutex<mpsc::Receiver<()>>>,
+    }
+    impl Backend for GatedBackend {
+        fn name(&self) -> &'static str {
+            "gated"
+        }
+        fn list_exports(&self) -> Result<Vec<String>> {
+            self.local.list_exports()
+        }
+        fn open(&self, name: &str, ro: bool) -> Result<Arc<dyn Session>> {
+            Ok(Arc::new(GatedSession {
+                inner: self.local.open(name, ro)?,
+                entered: self.entered.clone(),
+                resume: self.resume.clone(),
+            }))
+        }
+        fn shutdown(&self) {
+            self.local.shutdown();
+        }
+    }
+    impl GatedSession {
+        fn wait(&self) {
+            self.entered.send(()).unwrap();
+            self.resume
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(8))
+                .unwrap();
+        }
+    }
+    impl Session for GatedSession {
+        fn info(&self) -> SessionInfo {
+            self.inner.info()
+        }
+        fn volume_stats(&self) -> &crate::stats::VolumeStats {
+            self.inner.volume_stats()
+        }
+        fn pread(&self, buf: &mut [u8], off: u64, flags: IoFlags) -> Result<()> {
+            self.inner.pread(buf, off, flags)
+        }
+        fn pwrite(&self, buf: &[u8], off: u64, flags: IoFlags) -> Result<()> {
+            assert!(flags.contains(IoFlags::FUA));
+            self.wait();
+            self.inner.pwrite(buf, off, flags)
+        }
+        fn flush(&self) -> Result<()> {
+            self.wait();
+            self.inner.flush()
+        }
+        fn flush_cache(&self) -> Result<()> {
+            self.inner.flush_cache()
+        }
+        fn write_zeroes(&self, off: u64, len: u32, flags: IoFlags) -> Result<()> {
+            self.inner.write_zeroes(off, len, flags)
+        }
+        fn extents(&self, off: u64, len: u32, flags: IoFlags, out: &mut Vec<Extent>) -> Result<()> {
+            self.inner.extents(off, len, flags, out)
+        }
+    }
+
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("cubestor-nvme-sync-{}-{id}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    for name in ["busy", "other"] {
+        local::create(&root, name, 1024 * 1024, 0, 4096).unwrap();
+    }
+    let (entered, blocked) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let server = NvmeServer::start(
+        NvmeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            threads: Some(1),
+            conn_batch: 1,
+            readonly: false,
+            io_queues: 1,
+            max_io_size: None,
+        },
+        Arc::new(GatedBackend {
+            local: LocalBackend::open(&root, false).unwrap(),
+            entered,
+            resume: Arc::new(Mutex::new(resume)),
+        }),
+    )
+    .unwrap();
+    let open = || {
+        let s = TcpStream::connect(server.bound_addr()).unwrap();
+        arm(&s);
+        s
+    };
+    let admin = open();
+    let nqn = nqn_for_export("busy").unwrap();
+    let id = connect_queue(&admin, &nqn, 0, 0xffff, 1);
+    enable(&admin, 2);
+    let io = open();
+    connect_queue(&io, &nqn, 1, id, 4);
+    let other = open();
+    for op in [0u8, 1] {
+        let mut sqe = [0u8; 64];
+        sqe[0] = op;
+        sqe[1] = 0x40;
+        sqe[2] = 5 + op;
+        sqe[4] = 1;
+        if op == 1 {
+            sqe[32..36].copy_from_slice(&4096u32.to_le_bytes());
+            sqe[39] = wire::SGL_IN_CAPSULE;
+            sqe[48..52].copy_from_slice(&(7u32 | (1 << 30)).to_le_bytes());
+        }
+        wire::send_capsule_cmd(
+            io.as_raw_fd(),
+            &sqe,
+            if op == 1 { &[42; 4096] } else { &[] },
+        )
+        .unwrap();
+        blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+        if op == 0 {
+            connect_queue(&other, &nqn_for_export("other").unwrap(), 0, 0xffff, 1);
+            enable(&other, 2);
+        }
+        identify(&other, 4, 0, 1);
+        command(&admin, 7, 0x18, 0, &[], 0, 0);
+        io.set_nonblocking(true).unwrap();
+        assert_eq!(
+            io.peek(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        io.set_nonblocking(false).unwrap();
+        release.send(()).unwrap();
+        assert_eq!(recv(&io).status, 0);
+    }
+    assert_eq!(rw(&io, 8, 0x02, 0, &[0; 4096], false).data, [42; 4096]);
+    server.shutdown();
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
