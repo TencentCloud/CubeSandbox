@@ -22,7 +22,6 @@ import (
 	"github.com/tencentcloud/CubeSandbox/pkgs/CubeLog"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/cubebox/v1"
 	"github.com/tencentcloud/CubeSandbox/pkgs/proto/services/errorcode/v1"
-	"google.golang.org/protobuf/proto"
 )
 
 // maxRetainedDestroyAttempts bounds host-side cleanup retries after a
@@ -41,33 +40,21 @@ const (
 	restartDestroyRetryable
 	restartDestroyUnrecoverable
 	restartCreateFailed
+	restartStoredRequestInvalid
 )
 
-// Restart rebuilds a sandbox in place: destroy keeps disk, network, volume
-// metadata and the cubebox row; create reuses the sandbox ID and cold-boots.
-// Callers must have already decided that the policy allows a restart.
-func (s *service) Restart(ctx context.Context, req *cubebox.RunCubeSandboxRequest) (*cubebox.RunCubeSandboxResponse, error) {
-	rsp, _, err := s.restartClassified(ctx, req)
-	return rsp, err
-}
-
-func (s *service) restartClassified(ctx context.Context, req *cubebox.RunCubeSandboxRequest) (*cubebox.RunCubeSandboxResponse, restartClass, error) {
+// restartClassified rebuilds a sandbox in place after the manager has
+// checked its restart policy. The workflow reuses the sandbox ID and disks.
+func (s *service) restartClassified(ctx context.Context, sandboxID string) (*cubebox.RunCubeSandboxResponse, restartClass, error) {
 	rsp := &cubebox.RunCubeSandboxResponse{
-		RequestID: req.GetRequestID(),
+		SandboxID: sandboxID,
 		Ret:       &errorcode.Ret{RetCode: errorcode.ErrorCode_Success},
 	}
-	if req == nil || req.GetAnnotations() == nil {
-		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
-		rsp.Ret.RetMsg = "restart requires the original create request"
-		return rsp, restartStop, nil
-	}
-	sandboxID := req.GetAnnotations()[constants.MasterAnnotationDesiredSandboxID]
 	if sandboxID == "" {
 		rsp.Ret.RetCode = errorcode.ErrorCode_InvalidParamFormat
-		rsp.Ret.RetMsg = "restart requires cube.master.desired.sandbox.id"
+		rsp.Ret.RetMsg = "restart requires a sandbox ID"
 		return rsp, restartStop, nil
 	}
-	rsp.SandboxID = sandboxID
 
 	unlock, lockErr := s.sandboxLifecycleLocks.LockContext(ctx, sandboxID)
 	if lockErr != nil {
@@ -97,6 +84,22 @@ func (s *service) restartClassified(ctx context.Context, req *cubebox.RunCubeSan
 		rsp.Ret.RetCode = errorcode.ErrorCode_TaskStateInvalid
 		rsp.Ret.RetMsg = "sandbox is being deleted"
 		return rsp, restartStop, nil
+	}
+	// Hotplug can finish during backoff or while waiting for the slot or
+	// lifecycle lock. Read the rebuild input only after acquiring the lock.
+	req, err := old.CopyOriginalRequest()
+	if err != nil || req == nil {
+		rsp.Ret.RetCode = errorcode.ErrorCode_UpdateLocalMetaDataFailed
+		rsp.Ret.RetMsg = "missing original create request"
+		if err != nil {
+			rsp.Ret.RetMsg = "cannot decode original create request: " + err.Error()
+		}
+		return rsp, restartStoredRequestInvalid, nil
+	}
+	rsp.RequestID = req.GetRequestID()
+	// Update(network) persists the current policy outside OriginalRequest.
+	if old.CubeNetworkConfig != nil {
+		req.CubeNetworkConfig = cloneCubeNetworkConfig(old.CubeNetworkConfig)
 	}
 	if err := checkParam(ctx, req); err != nil {
 		rerr, _ := ret.FromError(err)
@@ -181,10 +184,9 @@ func (s *service) restartClassified(ctx context.Context, req *cubebox.RunCubeSan
 	// Failover stays off. A failed cold start must not start engine.failover:
 	// that Destroy runs beside the restart loop, and the loop is the only
 	// owner of the next destroy and create. Normal Create still sets Failover.
-	restartReq := proto.Clone(req).(*cubebox.RunCubeSandboxRequest)
-	stripRestartVMSnapshotAnnotations(restartReq)
+	stripRestartVMSnapshotAnnotations(req)
 	createInfo := &workflow.CreateContext{
-		ReqInfo:               restartReq,
+		ReqInfo:               req,
 		Failover:              false,
 		IsRestart:             true,
 		SavedContainerIDs:     ids,

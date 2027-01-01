@@ -134,11 +134,6 @@ func (s *service) attachVolume(ctx context.Context, req *cubebox.UpdateCubeSandb
 	if err := s.cubeboxMgr.cubeboxManger.Save(ctx, sb); err != nil {
 		return fail(errorcode.ErrorCode_UpdateLocalMetaDataFailed, fmt.Sprintf("volume is mounted; saving the sandbox spec failed: %v", err))
 	}
-	if s.restarts != nil {
-		if updated, err := sb.CopyOriginalRequest(); err == nil {
-			s.restarts.noteHotplug(req.GetSandboxID(), updated)
-		}
-	}
 	if err := setHotplugVolumeRefEvents(rsp, sb.Namespace, req.GetSandboxID(), req.GetRequestID(), payload.VolumeID); err != nil {
 		return fail(errorcode.ErrorCode_UpdateLocalMetaDataFailed, err.Error())
 	}
@@ -187,11 +182,6 @@ func (s *service) attachVolumeStatus(ctx context.Context, req *cubebox.UpdateCub
 			rsp.Ret.RetCode = errorcode.ErrorCode_UpdateLocalMetaDataFailed
 			rsp.Ret.RetMsg = fmt.Sprintf("volume is mounted; saving the sandbox spec failed: %v", err)
 			return rsp, nil
-		}
-		if s.restarts != nil {
-			if updated, err := sb.CopyOriginalRequest(); err == nil {
-				s.restarts.noteHotplug(req.GetSandboxID(), updated)
-			}
 		}
 		if err := setHotplugVolumeRefEvents(rsp, sb.Namespace, req.GetSandboxID(), req.GetRequestID(), payload.VolumeID); err != nil {
 			rsp.Ret.RetCode = errorcode.ErrorCode_UpdateLocalMetaDataFailed
