@@ -80,16 +80,16 @@ Update the target image `tag` values in your local `runtime-values.yaml` (the sa
 ```yaml
 images:
   cubelet:
-    tag: v1.0.0-rc1
+    tag: v1.0.0-rc2
   cubeEgress:
-    tag: v1.0.0-rc1
+    tag: v1.0.0-rc2
   nodeInit:
-    tag: v1.0.0-rc1
+    tag: v1.0.0-rc2
   # Add control-plane or toolchain tags only if upgrading them together, e.g.:
   # master:
-  #   tag: v1.0.0-rc1
+  #   tag: v1.0.0-rc2
   # cubeShim:
-  #   tag: v1.0.0-rc1
+  #   tag: v1.0.0-rc2
 ```
 
 This release's shared-IP L3 fallback needs those three tags in the same compute-node upgrade. See the tip at the top of this page.
