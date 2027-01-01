@@ -60,6 +60,9 @@ func GetRedis() *RedisWrap {
 	}
 
 	v := GetRedisConnPoolWrap(redisPoolKey, config.GetConfig().RedisConf)
+	// Metric reporting belongs to the process singleton, not to every
+	// wrapper built by tests or callers managing their own pool lifetime.
+	go v.reportMetric()
 	safeMap.Store(redisPoolKey, v)
 	return v
 }
@@ -105,7 +108,6 @@ func GetRedisConnPoolWrap(caller string, redisConf *config.RedisConf) *RedisWrap
 		redisW.cluster = cluster
 	}
 	redisW.RedisConnPool.Dial = redisW.Dial
-	go redisW.reportMetric()
 	return redisW
 }
 

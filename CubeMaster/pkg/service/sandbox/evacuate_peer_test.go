@@ -85,6 +85,7 @@ func stubMoveEnv(t *testing.T, db *gorm.DB, p *gomonkey.Patches) *int {
 			return fn(context.Background())
 		})
 	p.ApplyFunc(cubelet.GetCubeletAddr, func(hostIP string) string { return hostIP })
+	p.ApplyFunc(cubeproxy.InvalidateBackendCache, func(context.Context, string, string) error { return nil })
 	return &calls
 }
 
