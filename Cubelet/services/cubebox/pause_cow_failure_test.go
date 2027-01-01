@@ -172,6 +172,7 @@ func TestPauseFailureBeforeFreezeIsRetryable(t *testing.T) {
 		stage                    string
 		msg                      string
 		objectsLeft, catalogLeft bool // a cleanup of the attempt fails
+		noPrev                   bool // the sandbox has no earlier pause snapshot
 	}{
 		{stage: "snapshot-id", msg: "snap- prefix"},
 		{stage: "backend", msg: "unsupported cow backend"},
@@ -186,6 +187,8 @@ func TestPauseFailureBeforeFreezeIsRetryable(t *testing.T) {
 		{stage: "memory-validation", msg: "empty dev path", objectsLeft: true},
 		{stage: "memory-validation", msg: "empty dev path", catalogLeft: true},
 		{stage: "layout-prepare", msg: "failed to create pause snapshot dir", objectsLeft: true},
+		{stage: "memory-prepare", msg: "failed to prepare pause memory artifact", noPrev: true},
+		{stage: "memory-prepare", msg: "failed to prepare pause memory artifact", noPrev: true, catalogLeft: true},
 	} {
 		name := tc.stage
 		if tc.objectsLeft {
@@ -193,6 +196,9 @@ func TestPauseFailureBeforeFreezeIsRetryable(t *testing.T) {
 		}
 		if tc.catalogLeft {
 			name += "-catalog-left"
+		}
+		if tc.noPrev {
+			name += "-no-prev"
 		}
 		t.Run(name, func(t *testing.T) {
 			installCleanupTemplateTestHooks(t)
@@ -213,7 +219,9 @@ func TestPauseFailureBeforeFreezeIsRetryable(t *testing.T) {
 				VolumeMounts: []*cubebox.VolumeMounts{{Name: "root", ContainerPath: "/"}},
 			}
 			sb.FirstContainer().Container = &pauseFailureContainer{fakeDestroyContainer{task: &pauseFailureTask{}}}
-			stampPauseSnapshotID(sb, prev)
+			if !tc.noPrev {
+				stampPauseSnapshotID(sb, prev)
+			}
 			api := &fakeCubeboxAPI{cb: sb}
 			s := &service{cubeboxMgr: &local{cubeboxManger: api}}
 
@@ -298,7 +306,11 @@ func TestPauseFailureBeforeFreezeIsRetryable(t *testing.T) {
 			// The sandbox is as it was, and Master is told that the pause can
 			// be tried again.
 			require.Equal(t, "true", string(rsp.ExtInfo[cubebox.ExtPauseRolledBack]))
-			require.Equal(t, prev, stampedPauseSnapshotID(sb))
+			wantStamp := prev
+			if tc.noPrev {
+				wantStamp = "" // rolled back to no stamp
+			}
+			require.Equal(t, wantStamp, stampedPauseSnapshotID(sb))
 			wantAborted, wantSyncs := "", []string{sb.ID, sb.ID} // the stamp, then its rollback
 			if tc.stage == "memory-exists" || tc.objectsLeft || tc.catalogLeft {
 				wantAborted = attempt // kept for Destroy GC

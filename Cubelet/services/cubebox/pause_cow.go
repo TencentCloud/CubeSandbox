@@ -148,8 +148,9 @@ func stampedPauseSnapshotID(sb *cubeboxstore.CubeBox) string {
 }
 
 // restorePauseSnapshotStamp rolls the pause.snapshot.id stamp back after a
-// pre-freeze busy reject so the CubeBox still names the live restore base
-// (prevLiveSnap). An empty prevLiveSnap clears the stamp entirely.
+// failed Pause that left the sandbox as it was, so the CubeBox still names the
+// live restore base (prevLiveSnap). An empty prevLiveSnap clears the stamp
+// entirely.
 func restorePauseSnapshotStamp(sb *cubeboxstore.CubeBox, prevLiveSnap string) {
 	if sb == nil {
 		return
@@ -166,7 +167,7 @@ func clearPauseSnapshotStamp(sb *cubeboxstore.CubeBox) {
 	clearCubeBoxMetaKey(sb, constants.MasterAnnotationPauseSnapshotID)
 }
 
-// stampAbortedPauseSnapshotID records a busy-reject pause attempt whose CoW
+// stampAbortedPauseSnapshotID records a rolled-back pause attempt whose CoW
 // cleanup failed, so Destroy can still GC tpl-<snapID>-memory after the live
 // pause.snapshot.id stamp is rolled back to the restore base.
 func stampAbortedPauseSnapshotID(sb *cubeboxstore.CubeBox, snapID string) {
@@ -605,10 +606,7 @@ func (s *service) updateWithPauseCow(
 			s.idle.RearmAfterRollback(sb)
 			applyPauseBusyRejectLocalState(sb, prevLiveSnap, snapID, cleanupOK)
 			_ = s.cubeboxMgr.cubeboxManger.SyncByID(workCtx, sb.ID)
-			if rsp.ExtInfo == nil {
-				rsp.ExtInfo = map[string][]byte{}
-			}
-			rsp.ExtInfo[cubebox.ExtPauseRolledBack] = []byte("true")
+			markPauseRolledBack(rsp)
 			rsp.Ret.RetCode = code
 			rsp.Ret.RetMsg = msg
 			return rsp, nil
@@ -694,10 +692,7 @@ func (s *service) updateWithPauseCow(
 			// carries the same retryable marker (busy rejects are already
 			// recognised by their message).
 			if rolledBack || notFrozen {
-				if rsp.ExtInfo == nil {
-					rsp.ExtInfo = map[string][]byte{}
-				}
-				rsp.ExtInfo[cubebox.ExtPauseRolledBack] = []byte("true")
+				markPauseRolledBack(rsp)
 			}
 		} else {
 			markLocalPauseFailed(sb, err)
