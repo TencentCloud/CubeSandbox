@@ -147,7 +147,7 @@ impl ConnEntry {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            observe::info(format_args!("connection closed export {}", self.name));
+            observe::debug(format_args!("connection closed export {}", self.name));
             observe::connection_closed();
             // SAFETY: `pool.epfd` and `self.fd` are valid open descriptors; `EPOLL_CTL_DEL` ignores event ptr.
             unsafe {
@@ -397,7 +397,7 @@ impl WorkerPool {
             ));
         }
         observe::connection_accepted();
-        observe::info(format_args!(
+        observe::debug(format_args!(
             "connection ready export {export_name} size {export_size}"
         ));
         Ok(())

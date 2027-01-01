@@ -8,6 +8,10 @@
 
 前端还会打一行监听地址，例如 `listening nbd tcp 127.0.0.1:10809`、`nvme listening 127.0.0.1:4420` 或 `ublk listening 127.0.0.1:10810 ...`。端口配成 0 时，这行里的端口才是内核实际分配的端口。
 
+NVMe 控制器、I/O 队列和 NBD 连接的常规日志使用 `debug` 级别。NVMe 保活超时使用 `warn` 级别。重复的握手失败按前端和错误消息限频。
+
+开启指标采集时，耗时达到 100 ms 的前端请求全部计入慢请求。对耗时不足 1 秒的成功慢请求，同一前端的同一种操作在所有卷间合计每秒最多记录一次告警。失败的慢请求和耗时达到 1 秒的请求不限频。慢请求和握手失败被合并的次数，会在一秒窗口结束后下一条同类日志中以 `suppressed N` 显示。使用 `--log-level debug` 可查看每次记录。
+
 ## 指标
 
 `metrics` 默认开启（`metrics = true`），并通过 `metrics-listen`（默认 `127.0.0.1:19092`；设为 `metrics-listen = off` 或 `CUBESTOR_METRICS_LISTEN=off` 可关闭）以 HTTP `/metrics` 端点暴露。关闭采集（`metrics = false`）时，I/O 与连接计数保持 0，`stats` 仍能连上，但排队拒绝计数（`cubestor_control_rejected_total`、`cubestor_ublk_control_rejected_total`、`cubestor_nbd_handshake_rejected_total`、`cubestor_nvme_handshake_rejected_total`）依然会持续递增以便观测队列溢出。`--debug` 也会打开采集。

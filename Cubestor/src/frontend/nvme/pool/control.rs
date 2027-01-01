@@ -19,10 +19,19 @@ use std::net::TcpStream;
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use super::{exec, lock, observe, watch, wire, Conn, PoolShared, Step, Target};
+use super::{exec, lock, observe, watch, wire, AttachedQueue, Conn, PoolShared, Step, Target};
 use wire::Pdu;
+
+// Keep room for Identify plus framing, not a connection's peak Get Log size.
+const RETAIN_FRAME_BYTES: usize = 8 * 1024;
+
+enum Incoming {
+    Handshake,
+    Admin { max_transfer: usize },
+}
 
 #[derive(Default)]
 pub(super) struct Frames {
@@ -42,47 +51,75 @@ impl Frames {
     }
 
     // Read exactly one frame, never consuming bytes destined for an I/O worker.
-    fn receive(&mut self, fd: RawFd) -> io::Result<Option<Pdu>> {
+    fn receive(&mut self, fd: RawFd, incoming: Incoming) -> io::Result<Option<Pdu>> {
         if self.buf.is_empty() {
             self.buf.resize(8, 0);
         }
-        loop {
-            if !self.transfer(fd)? {
-                return Ok(None);
-            }
-            // Connect is the only supported control request with inline
-            // data. Do not reserve a data-plane-sized buffer for a partial PDU.
-            let (hlen, plen) = wire::pdu_lengths(&self.buf, wire::MAX_TRANSFER)?;
-            if plen - hlen > 1024 {
-                return Err(ErrorKind::InvalidData.into());
-            }
-            if plen > self.buf.len() {
-                self.buf.resize(plen, 0);
-                continue;
-            }
-            let data = self.buf.split_off(hlen);
-            let pdu = wire::parse_pdu(self.buf[0], self.buf[1], &self.buf, data)?;
-            self.buf.clear();
-            self.offset = 0;
-            return Ok(Some(pdu));
+        if !self.transfer(fd, 8)? {
+            return Ok(None);
         }
+        let max = match incoming {
+            Incoming::Handshake => wire::MAX_TRANSFER,
+            Incoming::Admin { max_transfer } => max_transfer,
+        };
+        let (hlen, plen) = wire::pdu_lengths(&self.buf, max)?;
+        let buffered = match incoming {
+            Incoming::Handshake if plen - hlen <= 1024 => plen,
+            // Admin dispatch only consumes the SQE. Drain inline data before
+            // replying, even for unsupported commands such as Firmware Download.
+            Incoming::Admin { .. } if self.buf[0] == wire::CAPSULE_CMD => hlen,
+            _ => return Err(ErrorKind::InvalidData.into()),
+        };
+        self.buf.resize(buffered, 0);
+        if !self.transfer(fd, plen)? {
+            return Ok(None);
+        }
+        let data = self.buf.split_off(hlen);
+        let pdu = wire::parse_pdu(self.buf[0], self.buf[1], &self.buf, data)?;
+        self.buf.clear();
+        self.offset = 0;
+        Ok(Some(pdu))
+    }
+
+    fn append(&mut self, slices: &[io::IoSlice<'_>]) -> io::Result<()> {
+        self.buf.reserve(slices.iter().map(|s| s.len()).sum());
+        for slice in slices {
+            self.buf.extend_from_slice(slice);
+        }
+        self.sending = true;
+        Ok(())
     }
 
     fn flush(&mut self, fd: RawFd) -> io::Result<bool> {
         if self.sending {
-            if !self.transfer(fd)? {
+            if !self.transfer(fd, self.buf.len())? {
                 return Ok(false);
             }
-            self.buf.clear();
+            if self.buf.capacity() > RETAIN_FRAME_BYTES {
+                self.buf = Vec::new();
+            } else {
+                self.buf.clear();
+            }
             self.offset = 0;
             self.sending = false;
         }
         Ok(true)
     }
 
-    fn transfer(&mut self, fd: RawFd) -> io::Result<bool> {
-        while self.offset < self.buf.len() {
-            let part = &mut self.buf[self.offset..];
+    fn transfer(&mut self, fd: RawFd, end: usize) -> io::Result<bool> {
+        let mut scratch;
+        while self.offset < end {
+            // offset counts wire bytes including discarded Admin payload, so
+            // a short read resumes exactly where the previous worker stopped.
+            let part = if self.offset < self.buf.len() {
+                let limit = end.min(self.buf.len());
+                &mut self.buf[self.offset..limit]
+            } else {
+                debug_assert!(!self.sending);
+                scratch = [0u8; 4096];
+                let len = (end - self.offset).min(scratch.len());
+                &mut scratch[..len]
+            };
             // SAFETY: part is valid for the duration of the syscall. The
             // connection owns fd and EPOLLONESHOT serializes its operations.
             let n = unsafe {
@@ -118,8 +155,15 @@ struct Handshake {
     stream: TcpStream,
     target: Arc<Target>,
     deadline: Instant,
-    expect_connect: bool,
+    phase: Phase,
     frames: Frames,
+}
+
+enum Phase {
+    IcReq,
+    Connect,
+    // The queue belongs to the handshake until the entire CQE is sent.
+    Reply(Option<AttachedQueue>),
 }
 
 #[derive(Default)]
@@ -136,7 +180,7 @@ impl PoolShared {
         target: Arc<Target>,
         limit: usize,
     ) -> io::Result<()> {
-        stream.set_nodelay(true)?;
+        let _ = stream.set_nodelay(true);
         stream.set_nonblocking(true)?;
         let mut hs = lock(&self.handshakes);
         if hs.pending.len() >= limit {
@@ -164,7 +208,7 @@ impl PoolShared {
                 stream,
                 target,
                 deadline: Instant::now() + Duration::from_secs(30),
-                expect_connect: false,
+                phase: Phase::IcReq,
                 frames: Frames::default(),
             }),
         );
@@ -172,14 +216,26 @@ impl PoolShared {
     }
 
     pub(super) fn expire_handshakes(&self, now: Instant) {
-        lock(&self.handshakes)
+        let stopping = self.stop.load(Ordering::Acquire);
+        let expired: Vec<_> = lock(&self.handshakes)
             .pending
-            .retain(|_, entry| entry.as_ref().is_none_or(|h| h.deadline > now));
+            .extract_if(|_, entry| {
+                entry
+                    .as_ref()
+                    .is_some_and(|h| stopping || h.deadline <= now)
+            })
+            .filter_map(|(_, h)| h)
+            .collect();
+        // Releasing an attached queue can close peers. Never hold the
+        // admission lock across rollback or socket teardown.
+        for h in expired {
+            h.rollback(self);
+        }
     }
 
     pub(super) fn advance_handshake(self: &Arc<Self>, token: u64) {
         let id = token as u32;
-        let Some(h) = lock(&self.handshakes)
+        let Some(mut h) = lock(&self.handshakes)
             .pending
             .get_mut(&id)
             .and_then(Option::take)
@@ -187,101 +243,112 @@ impl PoolShared {
             return;
         };
         // Neither network progress nor backend.open may hold the registry lock.
-        let result = h.advance(self);
+        let progress = h.advance(self);
         let mut hs = lock(&self.handshakes);
-        hs.pending.remove(&id);
-        let result = result.and_then(|pending| {
-            let Some(h) = pending else { return Ok(()) };
-            watch(
+        let result = match progress {
+            Poll::Ready(result) => result,
+            Poll::Pending => match watch(
                 self.control.as_raw_fd(),
                 libc::EPOLL_CTL_MOD,
                 h.stream.as_raw_fd(),
                 token,
                 h.frames.interest(),
-            )?;
-            hs.pending.insert(id, Some(h));
-            Ok(())
-        });
+            ) {
+                Ok(()) => {
+                    hs.pending.insert(id, Some(h));
+                    return;
+                }
+                Err(err) => Err(err),
+            },
+        };
+        hs.pending.remove(&id);
         drop(hs);
+        let result = match result {
+            Err(err) => {
+                h.rollback(self);
+                Err(err)
+            }
+            Ok(Some(queue)) => self.register(h.stream.into(), h.target, queue),
+            Ok(None) => Ok(()),
+        };
         if let Err(err) = result {
-            observe::info(format_args!("nvme handshake failed: {err}"));
+            observe::handshake_failed("nvme", &err);
         }
     }
 }
 
 impl Handshake {
-    fn advance(mut self, pool: &Arc<PoolShared>) -> io::Result<Option<Self>> {
+    fn rollback(self, pool: &PoolShared) {
+        if let Phase::Reply(Some(queue)) = self.phase {
+            pool.release_unregistered(&self.target, queue);
+        }
+    }
+
+    // Return the queue only once the reply has drained and the socket is
+    // ready for registration. A rejected Connect sends its CQE but no queue.
+    fn advance(&mut self, pool: &PoolShared) -> Poll<io::Result<Option<AttachedQueue>>> {
         let fd = self.stream.as_raw_fd();
         let max = self.target.max_transfer();
         loop {
             if Instant::now() >= self.deadline || pool.stop.load(Ordering::Acquire) {
-                return Err(ErrorKind::TimedOut.into());
+                return Poll::Ready(Err(ErrorKind::TimedOut.into()));
             }
             if !self.frames.flush(fd)? {
-                return Ok(Some(self));
+                return Poll::Pending;
             }
-            let Some(pdu) = self.frames.receive(fd)? else {
-                return Ok(Some(self));
+            if let Phase::Reply(queue) = &mut self.phase {
+                watch(pool.control.as_raw_fd(), libc::EPOLL_CTL_DEL, fd, 0, 0)?;
+                if queue.as_ref().is_some_and(|q| q.qid != 0) {
+                    self.stream.set_nonblocking(false)?;
+                }
+                return Poll::Ready(Ok(queue.take()));
+            }
+            let Some(pdu) = self.frames.receive(fd, Incoming::Handshake)? else {
+                return Poll::Pending;
             };
             match pdu {
                 Pdu::IcReq {
                     pfv: 0,
                     hpda: 0,
                     digest: 0,
-                } if !self.expect_connect => {
+                } if matches!(self.phase, Phase::IcReq) => {
                     self.frames
                         .buf
                         .extend_from_slice(&wire::build_icresp(max as u32));
                     self.frames.sending = true;
-                    self.expect_connect = true;
+                    self.phase = Phase::Connect;
                 }
-                Pdu::Capsule { sqe, data } if self.expect_connect => {
-                    watch(pool.control.as_raw_fd(), libc::EPOLL_CTL_DEL, fd, 0, 0)?;
+                Pdu::Capsule { sqe, data } if matches!(self.phase, Phase::Connect) => {
                     let result = self.target.connect(&sqe, &data);
-                    // Opening the backend may have outlasted the deadline.
-                    if Instant::now() >= self.deadline || pool.stop.load(Ordering::Acquire) {
-                        if let Some(queue) = result.queue {
-                            pool.release_unregistered(&self.target, queue);
+                    self.phase = Phase::Reply(result.queue);
+                    let mut failed_sqhd = 0;
+                    let (qid, depth, disabled, sqhd) = match &mut self.phase {
+                        Phase::Reply(Some(q)) => {
+                            debug_assert_eq!(result.status, 0);
+                            (q.qid, q.depth, q.sqhd_disabled, &mut q.sqhd)
                         }
-                        return Err(ErrorKind::TimedOut.into());
-                    }
-                    let mut sqhd = 0;
-                    let q = result.queue.as_ref();
-                    // The only previous output is the 128-byte ICResp. Fail
-                    // closed on a failed Connect CQE and roll back ownership.
-                    let sent = wire::send_completion_with_max(
-                        fd,
-                        q.map_or(0, |q| q.qid),
-                        &mut sqhd,
-                        q.map_or(2, |q| q.depth),
-                        q.is_some_and(|q| q.sqhd_disabled),
+                        _ => (0, 2, false, &mut failed_sqhd),
+                    };
+                    wire::encode_completion(
+                        qid,
+                        sqhd,
+                        depth,
+                        disabled,
                         result.cid,
                         result.dw0,
                         0,
                         result.status,
                         &[],
                         max,
-                    );
-                    let Some(mut queue) = result.queue else {
-                        return sent.map(|_| None);
-                    };
-                    if sent.is_err() || result.status != 0 {
-                        pool.release_unregistered(&self.target, queue);
-                        return sent.map(|_| None);
-                    }
-                    queue.sqhd = sqhd;
-                    if let Err(err) = self.stream.set_nonblocking(queue.qid == 0) {
-                        pool.release_unregistered(&self.target, queue);
-                        return Err(err);
-                    }
-                    pool.register(self.stream.into(), self.target, queue)?;
-                    return Ok(None);
+                        |slices| self.frames.append(slices),
+                    )?;
+                    // Loop back through the deadline check after backend.open.
                 }
                 _ => {
-                    return Err(io::Error::new(
+                    return Poll::Ready(Err(io::Error::new(
                         ErrorKind::InvalidData,
                         "invalid NVMe handshake",
-                    ))
+                    )))
                 }
             }
         }
@@ -302,7 +369,7 @@ pub(super) fn dispatch_admin(pool: &PoolShared, conn: &Conn) -> io::Result<()> {
         if !admin.flush(fd)? {
             break;
         }
-        let Some(pdu) = admin.receive(fd)? else {
+        let Some(pdu) = admin.receive(fd, Incoming::Admin { max_transfer: max })? else {
             break;
         };
         let Pdu::Capsule { sqe, .. } = pdu else {
@@ -317,7 +384,7 @@ pub(super) fn dispatch_admin(pool: &PoolShared, conn: &Conn) -> io::Result<()> {
                 dw1,
                 status,
                 data,
-                ..
+                cache: None,
             } => {
                 wire::encode_completion(
                     0,
@@ -330,14 +397,9 @@ pub(super) fn dispatch_admin(pool: &PoolShared, conn: &Conn) -> io::Result<()> {
                     status,
                     &data,
                     max,
-                    |slices| {
-                        for slice in slices {
-                            admin.buf.extend_from_slice(slice);
-                        }
-                        Ok(())
-                    },
+                    |slices| admin.append(slices),
                 )?;
-                admin.sending = true;
+                exec::recycle_response_buf(data);
                 if !admin.flush(fd)? {
                     break;
                 }
@@ -362,6 +424,39 @@ mod tests {
     use super::*;
     use std::io::Read;
     use std::os::unix::net::UnixStream;
+
+    const ADMIN: Incoming = Incoming::Admin {
+        max_transfer: wire::MAX_TRANSFER,
+    };
+
+    #[test]
+    fn fragmented_admin_payload_is_drained_without_buffering_or_overread() {
+        let (server, client) = UnixStream::pair().unwrap();
+        let fd = server.as_raw_fd();
+        let mut frames = Frames::default();
+        let mut header = [0; 72];
+        header[..4].copy_from_slice(&[wire::CAPSULE_CMD, 0, 72, 72]);
+        header[4..8].copy_from_slice(&(72u32 + 8192).to_le_bytes());
+        header[8] = 0x11;
+        wire::send_all(client.as_raw_fd(), &header).unwrap();
+        wire::send_all(client.as_raw_fd(), &[1; 5000]).unwrap();
+        assert!(frames.receive(fd, ADMIN).unwrap().is_none());
+        assert_eq!(frames.offset, 72 + 5000);
+        assert!(frames.buf.capacity() <= 128);
+        wire::send_all(client.as_raw_fd(), &[2; 8192 - 5000]).unwrap();
+        wire::send_capsule_cmd(client.as_raw_fd(), &[0; 64], &[]).unwrap();
+        assert!(matches!(frames.receive(fd, ADMIN).unwrap(),
+            Some(Pdu::Capsule { sqe, data }) if sqe[0] == 0x11 && data.is_empty()));
+        assert!(matches!(frames.receive(fd, ADMIN).unwrap(),
+            Some(Pdu::Capsule { sqe, .. }) if sqe == [0; 64]));
+
+        // Connect still rejects the same oversized payload from the header alone.
+        wire::send_all(client.as_raw_fd(), &header).unwrap();
+        assert_eq!(
+            frames.receive(fd, Incoming::Handshake).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
 
     #[test]
     fn backpressured_reply_resumes_without_losing_the_next_capsule() {
@@ -405,7 +500,8 @@ mod tests {
         client.read_exact(&mut received[start..]).unwrap();
         assert_eq!(received, expected);
         assert_ne!(frames.interest() & libc::EPOLLIN, 0);
-        assert!(matches!(frames.receive(fd).unwrap(),
+        assert!(frames.buf.capacity() <= RETAIN_FRAME_BYTES);
+        assert!(matches!(frames.receive(fd, ADMIN).unwrap(),
             Some(Pdu::Capsule { sqe: got, .. }) if sqe == got));
     }
 }

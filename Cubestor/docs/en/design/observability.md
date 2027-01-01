@@ -6,6 +6,10 @@ The default log level is `info`; `--log-level` also accepts `error`, `warn`, and
 
 Frontend startup logs include the bound address, for example `listening nbd tcp 127.0.0.1:10809`, `nvme listening 127.0.0.1:4420`, or `ublk listening 127.0.0.1:10810 ...`.
 
+Routine NVMe controller and I/O queue events and NBD connection events are logged at `debug`. An NVMe keep-alive timeout is a `warn`. Repeated handshake failures are sampled by frontend and error message.
+
+With metrics enabled, all frontend requests taking at least 100 ms count as slow. For successful requests under 1 s, the daemon logs one slow warning per frontend and operation per second across all volumes. Slow failures and requests taking at least 1 s bypass this sampling. Both slow I/O and handshake sampling report skipped repeats as `suppressed N` on the next matching log after the one-second window. Use `--log-level debug` to see every occurrence.
+
 ## Metrics
 
 Metrics are enabled by default (`metrics = true`) and exposed over HTTP at `/metrics` on `metrics-listen` (default `127.0.0.1:19092`; set `metrics-listen = off` or `CUBESTOR_METRICS_LISTEN=off` to disable). `--debug` also enables collection. `--stats-file` is atomically replaced with Prometheus text roughly every ten seconds and after `SIGUSR1`.

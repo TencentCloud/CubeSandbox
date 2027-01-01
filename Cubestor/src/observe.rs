@@ -15,8 +15,8 @@
 
 //! Process-wide log and counters.
 //!
-//! Successful I/O only bumps atomics. Errors and requests slower than 100ms
-//! are logged. `SIGUSR1` and a configured stats file publish the same text
+//! Slow I/O is counted in full; repetitive warnings are sampled.
+//! `SIGUSR1` and a configured stats file publish the same text
 //! in Prometheus exposition format.
 
 use std::fmt::{self, Write as _};
@@ -435,11 +435,7 @@ pub fn record_nbd(
     if elapsed >= SLOW {
         METRICS.nbd.slow.fetch_add(1, Ordering::Relaxed);
         volume.frontend_slow.fetch_add(1, Ordering::Relaxed);
-        warn(format_args!(
-            "slow nbd {} export {export} offset {offset} len {len} {}us errno {errno}",
-            nbd_op(cmd),
-            elapsed.as_micros()
-        ));
+        log_slow_io("nbd", nbd_op(cmd), export, offset, len, elapsed, errno);
     } else {
         debug(format_args!(
             "nbd {} export {export} offset {offset} len {len} {}us errno {errno}",
@@ -483,10 +479,7 @@ pub fn record_frontend(
     let op_name = stats::FRONTEND_OPS[slot];
     if elapsed >= SLOW {
         volume.frontend_slow.fetch_add(1, Ordering::Relaxed);
-        warn(format_args!(
-            "slow {frontend} {op_name} export {export} offset {offset} len {len} {}us errno {errno}",
-            elapsed.as_micros()
-        ));
+        log_slow_io(frontend, op_name, export, offset, len, elapsed, errno);
     } else {
         debug(format_args!(
             "{frontend} {op_name} export {export} offset {offset} len {len} {}us errno {errno}",
@@ -549,20 +542,21 @@ pub fn record_backend(
     }
 }
 
-const FAILURE_LOG_CAP: usize = 256;
+const LOG_SLOT_CAP: usize = 256;
+const LOG_INTERVAL: Duration = Duration::from_secs(1);
 
-struct FailureLogSlot {
-    export: String,
+struct LogSlot {
+    key: String,
     op: &'static str,
     errno: i32,
     last: Instant,
     suppressed: u64,
 }
 
-fn check_failure_slot(
-    slots: &mut Vec<FailureLogSlot>,
+fn check_log_slot(
+    slots: &mut Vec<LogSlot>,
     cap: usize,
-    export: &str,
+    key: &str,
     op: &'static str,
     errno: i32,
     interval: Duration,
@@ -570,7 +564,7 @@ fn check_failure_slot(
 ) -> Option<u64> {
     if let Some(slot) = slots
         .iter_mut()
-        .find(|slot| slot.errno == errno && slot.op == op && slot.export == export)
+        .find(|slot| slot.errno == errno && slot.op == op && slot.key == key)
     {
         if now.saturating_duration_since(slot.last) < interval {
             slot.suppressed = slot.suppressed.saturating_add(1);
@@ -591,14 +585,85 @@ fn check_failure_slot(
             }
         }
     }
-    slots.push(FailureLogSlot {
-        export: export.to_string(),
+    slots.push(LogSlot {
+        key: key.to_string(),
         op,
         errno,
         last: now,
         suppressed: 0,
     });
     Some(0)
+}
+
+// Keep separate windows for slow I/O, handshakes and backend errors. Never
+// hold a limiter lock across log formatting or a write to the sink.
+fn log_sampled(
+    slots: &Mutex<Vec<LogSlot>>,
+    level: Level,
+    key: &str,
+    op: &'static str,
+    args: fmt::Arguments<'_>,
+) {
+    if enabled(Level::Debug) {
+        log(level, args);
+        return;
+    }
+    let suppressed = {
+        let mut slots = slots.lock().unwrap_or_else(|e| e.into_inner());
+        check_log_slot(
+            &mut slots,
+            LOG_SLOT_CAP,
+            key,
+            op,
+            0,
+            LOG_INTERVAL,
+            Instant::now(),
+        )
+    };
+    match suppressed {
+        Some(0) => log(level, args),
+        Some(n) => log(level, format_args!("{args} suppressed {n}")),
+        None => {}
+    }
+}
+
+pub(crate) fn handshake_failed(frontend: &'static str, err: &io::Error) {
+    static SLOTS: Mutex<Vec<LogSlot>> = Mutex::new(Vec::new());
+    if enabled(Level::Info) {
+        let reason = err.to_string();
+        log_sampled(
+            &SLOTS,
+            Level::Info,
+            &reason,
+            frontend,
+            format_args!("{frontend} handshake failed: {reason}"),
+        );
+    }
+}
+
+fn log_slow_io(
+    frontend: &'static str,
+    op: &'static str,
+    export: &str,
+    offset: u64,
+    len: u32,
+    elapsed: Duration,
+    errno: i32,
+) {
+    static SLOTS: Mutex<Vec<LogSlot>> = Mutex::new(Vec::new());
+    if !enabled(Level::Warn) {
+        return;
+    }
+    let us = elapsed.as_micros();
+    let args = format_args!(
+        "slow {frontend} {op} export {export} offset {offset} len {len} {us}us errno {errno}"
+    );
+    if errno != 0 || elapsed >= Duration::from_secs(1) {
+        warn(args);
+    } else {
+        // A burst across hundreds of volumes should only emit one sample per op.
+        log_sampled(&SLOTS, Level::Warn, frontend, op, args);
+    }
 }
 
 /// `Some(n)` means log this failure and `n` earlier copies were dropped.
@@ -609,11 +674,11 @@ fn backend_failure_suppressed(
     errno: i32,
     interval: Duration,
 ) -> Option<u64> {
-    static SLOTS: Mutex<Vec<FailureLogSlot>> = Mutex::new(Vec::new());
+    static SLOTS: Mutex<Vec<LogSlot>> = Mutex::new(Vec::new());
     let mut slots = SLOTS.lock().unwrap_or_else(|err| err.into_inner());
-    check_failure_slot(
+    check_log_slot(
         &mut slots,
-        FAILURE_LOG_CAP,
+        LOG_SLOT_CAP,
         export,
         op,
         errno,
@@ -1223,6 +1288,56 @@ mod tests {
     }
 
     #[test]
+    fn frontend_log_sampling_preserves_errors_outliers_and_metrics() {
+        // Isolate the process-wide levels, counters and log windows from other tests.
+        const CHILD: &str = "CUBESTOR_TEST_FRONTEND_LOG_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let log = String::from_utf8(output.stderr).unwrap();
+            assert!(output.status.success(), "{log}");
+            assert_eq!(log.matches("slow nvme flush").count(), 4, "{log}");
+            assert!(log.contains("errno 5"), "{log}");
+            assert!(log.contains("1000000us errno 0"), "{log}");
+            assert_eq!(log.matches("slow ublk flush").count(), 1, "{log}");
+            assert_eq!(log.matches("slow nbd flush").count(), 1, "{log}");
+            assert_eq!(
+                log.matches("nvme handshake failed: first").count(),
+                2,
+                "{log}"
+            );
+            assert!(log.contains("nvme handshake failed: second"), "{log}");
+            assert!(log.contains("nbd handshake failed: first"), "{log}");
+            return;
+        }
+
+        set_metrics_enabled(true);
+        let a = stats::volume_stats("a");
+        let b = stats::volume_stats("b");
+        for volume in [&a, &b] {
+            record_frontend("nvme", volume, 2, 0, 0, SLOW, 0);
+            record_frontend("ublk", volume, 2, 0, 0, SLOW, 0);
+            record_nbd(volume, 3, 0, 0, SLOW, 0);
+            handshake_failed("nvme", &io::Error::other("first"));
+            assert_eq!(volume.frontend_slow.load(Ordering::Relaxed), 3);
+        }
+        record_frontend("nvme", &a, 2, 0, 0, SLOW, libc::EIO);
+        record_frontend("nvme", &a, 2, 0, 0, Duration::from_secs(1), 0);
+        handshake_failed("nvme", &io::Error::other("second"));
+        handshake_failed("nbd", &io::Error::other("first"));
+        set_level(Level::Debug);
+        record_frontend("nvme", &b, 2, 0, 0, SLOW, 0);
+        handshake_failed("nvme", &io::Error::other("first"));
+    }
+
+    #[test]
     fn render_contains_backend_and_nbd_series() {
         set_metrics_enabled(true);
         record_nbd(
@@ -1292,9 +1407,9 @@ mod tests {
         let interval = Duration::from_secs(1);
         let t0 = Instant::now();
         let mut hit = |export, op, errno, ms| {
-            check_failure_slot(
+            check_log_slot(
                 &mut slots,
-                FAILURE_LOG_CAP,
+                LOG_SLOT_CAP,
                 export,
                 op,
                 errno,
@@ -1320,7 +1435,7 @@ mod tests {
         // Full of active slots: evict only the oldest (vol-a); keep vol-b..vol-d intact.
         let mut slots = Vec::new();
         let mut hit = |exp, ms| {
-            check_failure_slot(
+            check_log_slot(
                 &mut slots,
                 3,
                 exp,
@@ -1340,12 +1455,12 @@ mod tests {
         assert_eq!(hit("vol-d", 370), None);
         assert_eq!(hit("vol-b", 1100), Some(2));
         assert_eq!(slots.len(), 3);
-        assert!(!slots.iter().any(|slot| slot.export == "vol-a"));
+        assert!(!slots.iter().any(|slot| slot.key == "vol-a"));
 
         // Expired slots are purged before evicting any active slot.
         let mut slots = Vec::new();
         let mut hit = |exp, ms| {
-            check_failure_slot(
+            check_log_slot(
                 &mut slots,
                 3,
                 exp,
@@ -1363,8 +1478,8 @@ mod tests {
         assert_eq!(hit("active", 1200), None);
         assert_eq!(hit("active", 1700), Some(2));
         assert_eq!(slots.len(), 2);
-        assert!(slots.iter().any(|slot| slot.export == "active"));
-        assert!(slots.iter().any(|slot| slot.export == "fresh"));
+        assert!(slots.iter().any(|slot| slot.key == "active"));
+        assert!(slots.iter().any(|slot| slot.key == "fresh"));
     }
 
     #[test]

@@ -69,6 +69,8 @@ fn tcp_discovery_and_read_write() {
     let advertised = c_str(&log[1024 + 256..1024 + 512]);
     assert_eq!(advertised, nqn);
     assert_eq!(export_from_nqn(&advertised), Some("disk"));
+    assert_eq!(get_log(&discovery, 4, 0x70, 1024, 2048), log[1024..3072]);
+    assert_eq!(get_log(&discovery, 5, 0x70, 4096, 512), [0; 512]);
     drop(discovery);
 
     let admin = TcpStream::connect(addr).unwrap();
@@ -89,6 +91,7 @@ fn tcp_discovery_and_read_write() {
         size / 512
     );
     assert_eq!(id_ns[130], 9);
+    assert_eq!(get_log(&admin, 7, 0x02, 0, 4096), [0; 4096]);
 
     let expected_max = crate::frontend::max_io_queues_for(crate::frontend::online_cpus(), 2);
     let expected_zero_based = 1u32.min(u32::from(expected_max.saturating_sub(1)));
@@ -98,6 +101,23 @@ fn tcp_discovery_and_read_write() {
     let io = TcpStream::connect(addr).unwrap();
     arm(&io);
     connect_queue(&io, &nqn, 1, cntlid, 8);
+
+    // Unsupported Admin data-out must not tear down either queue. Pipeline
+    // Keep Alive so a partial drain would also desynchronize the next command.
+    let mut download = [0u8; 64];
+    download[0] = 0x11;
+    download[1] = 0x40;
+    download[2] = 9;
+    download[32..36].copy_from_slice(&8192u32.to_le_bytes());
+    download[39] = wire::SGL_IN_CAPSULE;
+    download[40..44].copy_from_slice(&2047u32.to_le_bytes());
+    let mut keep_alive = [0u8; 64];
+    keep_alive[0] = 0x18;
+    keep_alive[2] = 10;
+    wire::send_capsule_cmd(admin.as_raw_fd(), &download, &[0x55; 8192]).unwrap();
+    wire::send_capsule_cmd(admin.as_raw_fd(), &keep_alive, &[]).unwrap();
+    assert_eq!(recv(&admin).status, 0x4001);
+    assert_eq!(recv(&admin).status, 0);
 
     let mut inline_data = vec![0xA5u8; 4096];
     inline_data[0] = 0x11;

@@ -18,6 +18,7 @@
 
 mod control;
 
+use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -25,7 +26,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuar
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use super::controller::{AttachedQueue, Controller, Target};
+use super::controller::{mono_ms, AttachedQueue, Controller, Target};
 use super::exec::{self, IoJob, Pending, Step};
 use super::wire::{self, PooledPdu};
 use crate::frontend::defer::TimerWheel;
@@ -82,6 +83,8 @@ pub(super) struct PoolShared {
     kato_fd: OwnedFd,
     stop: AtomicBool,
     table: RwLock<SlotTable>,
+    #[cfg(test)]
+    io_queue_scans: AtomicUsize,
     conn_batch: usize,
     wheel: TimerWheel,
 }
@@ -120,7 +123,7 @@ fn watch(epfd: RawFd, op: i32, fd: RawFd, token: u64, events: i32) -> io::Result
 }
 
 impl WorkerPool {
-    pub fn start(threads: usize, conn_batch: usize) -> io::Result<Self> {
+    fn new(conn_batch: usize) -> io::Result<Self> {
         // SAFETY: each successful creation returns a new, uniquely owned fd.
         let (io, control, eventfd, kato_fd) = unsafe {
             let create = |fd| {
@@ -176,13 +179,19 @@ impl WorkerPool {
                 slots: Vec::with_capacity(64),
                 free_ids: Vec::new(),
             }),
+            #[cfg(test)]
+            io_queue_scans: AtomicUsize::new(0),
             conn_batch: conn_batch.max(1),
             wheel,
         });
-        let mut pool = Self {
+        Ok(Self {
             shared,
             threads: Vec::new(),
-        };
+        })
+    }
+
+    pub fn start(threads: usize, conn_batch: usize) -> io::Result<Self> {
+        let mut pool = Self::new(conn_batch)?;
         // Reuse the former handshake thread budget. --threads remains the
         // number of I/O workers, including for very small configurations.
         for (control, count) in [
@@ -224,7 +233,7 @@ impl WorkerPool {
         for handle in self.threads.drain(..) {
             let _ = handle.join();
         }
-        drop(std::mem::take(&mut *lock(&self.shared.handshakes)));
+        self.shared.expire_handshakes(std::time::Instant::now());
         let leftover: Vec<Arc<Conn>> = {
             let mut tbl = write_table(&self.shared.table);
             tbl.free_ids.clear();
@@ -349,6 +358,11 @@ impl PoolShared {
 fn release_queue(target: &Target, pool: Option<&PoolShared>, queue: &AttachedQueue) {
     if queue.qid == 0 {
         target.detach_admin(&queue.controller);
+        // After detach, register rejects new I/O queues. Every published
+        // queue holds its QID until drop, so an empty set rules out peers.
+        if !queue.controller.has_io_queues() {
+            return;
+        }
         if let Some(pool) = pool {
             for conn in pool.io_queues(&queue.controller) {
                 conn.initiate_close();
@@ -399,7 +413,7 @@ fn worker(worker_id: usize, shared: Arc<PoolShared>, control: bool) {
                 continue;
             }
             shared.expire_handshakes(std::time::Instant::now());
-            expire_keep_alive(&shared);
+            expire_keep_alive(&shared, mono_ms());
             continue;
         }
         if event.u64 == TIMER_ID {
@@ -464,7 +478,7 @@ fn dispatch(shared: &PoolShared, conn: &Arc<Conn>, from_timer: bool) {
             IoFlow::Continue => {}
         }
     }
-    let batch = shared.conn_batch.max(1);
+    let batch = shared.conn_batch;
     let mut dead = false;
     let mut parked = false;
     for index in 0..batch {
@@ -706,12 +720,14 @@ fn deliver(
 }
 
 fn rearm(epfd: RawFd, conn: &Conn) -> bool {
-    let mut ev = libc::epoll_event {
-        events: (libc::EPOLLIN | libc::EPOLLONESHOT) as u32,
-        u64: conn.token,
-    };
-    // SAFETY: `epfd` and `conn.fd` are valid open descriptors and `&mut ev` is valid.
-    unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_MOD, conn.fd.as_raw_fd(), &mut ev) == 0 }
+    watch(
+        epfd,
+        libc::EPOLL_CTL_MOD,
+        conn.fd.as_raw_fd(),
+        conn.token,
+        libc::EPOLLIN | libc::EPOLLONESHOT,
+    )
+    .is_ok()
 }
 
 impl Conn {
@@ -794,6 +810,8 @@ impl PoolShared {
     fn io_queues(&self, controller: &Arc<Controller>) -> Vec<Arc<Conn>> {
         // A controller ID may already have been reused after detach_admin.
         // Snapshot only queues owned by this particular controller instance.
+        #[cfg(test)]
+        self.io_queue_scans.fetch_add(1, Ordering::Relaxed);
         read_table(&self.table)
             .slots
             .iter()
@@ -804,44 +822,64 @@ impl PoolShared {
     }
 }
 
-fn expire_keep_alive(shared: &PoolShared) {
-    let expired: Vec<Arc<Conn>> = read_table(&shared.table)
-        .slots
-        .iter()
-        .filter_map(|s| s.entry.as_ref())
-        .filter(|conn| {
-            // Backstop: `register` prevents publishing I/O queues for dead controllers,
-            // but sweeping orphans here guarantees a leaked queue cannot pin a volume lock forever.
-            (conn.queue.qid == 0 && conn.queue.controller.kato_expired())
-                || (conn.queue.qid != 0 && !conn.queue.controller.alive.load(Ordering::Acquire))
-        })
-        .cloned()
-        .collect();
+fn expire_keep_alive(shared: &PoolShared, now_ms: u64) {
+    let mut expired = Vec::new();
+    let mut peers = HashMap::new();
+    {
+        let table = read_table(&shared.table);
+        let conns = || table.slots.iter().filter_map(|s| s.entry.as_ref());
+        for conn in conns() {
+            let ctrl = &conn.queue.controller;
+            if conn.queue.qid == 0 {
+                if !ctrl.kato_expired(now_ms) {
+                    continue;
+                }
+                if ctrl.within_queued_command_window(now_ms) {
+                    peers.insert(Arc::as_ptr(ctrl), Vec::new());
+                }
+            } else if ctrl.alive.load(Ordering::Acquire) {
+                continue;
+            }
+            // Also sweep orphan I/O queues so they cannot pin volume locks.
+            expired.push(Arc::clone(conn));
+        }
+        // Only pay for a second pass when grace is possible. The Admin
+        // snapshots keep controller identities alive even if cntlid is reused.
+        if !peers.is_empty() {
+            for conn in conns().filter(|c| c.queue.qid != 0) {
+                if let Some(group) = peers.get_mut(&Arc::as_ptr(&conn.queue.controller)) {
+                    group.push(Arc::clone(conn));
+                }
+            }
+        }
+    }
     for conn in expired {
         if conn.queue.qid == 0 {
             let ctrl = &conn.queue.controller;
             // During detach the host can stop keep-alives while waiting for
             // a namespace probe read. The control poller can now run ahead
             // of the I/O poller that would normally account for that request.
-            if ctrl.within_queued_command_window()
-                && shared.io_queues(ctrl).iter().any(|peer| {
-                    wire::queued_capsule(peer.fd.as_raw_fd(), peer.target.max_transfer())
-                })
+            if peers
+                .remove(&Arc::as_ptr(ctrl))
+                .into_iter()
+                .flatten()
+                .any(|peer| wire::queued_capsule(peer.fd.as_raw_fd(), peer.target.max_transfer()))
             {
-                observe::info(format_args!(
+                observe::debug(format_args!(
                     "nvme controller {} pending command at keep-alive check ({} ms)",
                     ctrl.cntlid,
                     ctrl.kato()
                 ));
                 continue;
             }
-            if !ctrl.kato_expired() {
+            if !ctrl.kato_expired(now_ms) {
                 continue;
             }
-            observe::info(format_args!(
-                "nvme controller {} keep-alive timeout ({} ms)",
+            observe::warn(format_args!(
+                "nvme controller {} keep-alive timeout ({} ms) export {}",
                 ctrl.cntlid,
-                ctrl.kato()
+                ctrl.kato(),
+                ctrl.export
             ));
         } else {
             observe::warn(format_args!(
@@ -993,13 +1031,36 @@ mod tests {
         assert!(first.refs.load(Ordering::Acquire) > 1);
         drop(peers);
         wire::send_capsule_cmd(queued.as_raw_fd(), &[0; 64], &[]).unwrap();
-        ctrl.set_kato(1000);
-        std::thread::sleep(Duration::from_millis(1200));
-        assert!(ctrl.kato_expired());
-        expire_keep_alive(&hub);
+
+        // A simultaneous expiry must not inherit another controller's
+        // queued command, even when the two targets allocated the same ID.
+        let second = Target::new(
+            Arc::new(LocalBackend::open(&dir, false).unwrap()),
+            false,
+            1,
+            wire::MAX_TRANSFER,
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        let (sqe, data) =
+            connect_sqe_and_data(crate::frontend::nvme::controller::DISCOVERY_NQN, 0, 0xffff);
+        let queue = second.connect(&sqe, &data).queue.unwrap();
+        let idle = Arc::clone(&queue.controller);
+        assert_eq!(idle.cntlid, ctrl.cntlid);
+        let (srv, _client) = socket_pair();
+        hub.register(srv, second, queue).unwrap();
+
+        // Drive both sweeps with synthetic timestamps. The real timer is
+        // nowhere near expiry and cannot race either assertion.
+        ctrl.set_kato(0);
+        assert!(!ctrl.within_queued_command_window(0));
+        ctrl.set_kato(60_000);
+        idle.set_kato(60_000);
+        let now = mono_ms();
+        assert!(ctrl.kato_expired(now + 90_000));
+        expire_keep_alive(&hub, now + 90_000);
         assert!(ctrl.alive.load(Ordering::Acquire));
-        std::thread::sleep(Duration::from_millis(1000));
-        expire_keep_alive(&hub);
+        assert!(!idle.alive.load(Ordering::Acquire));
+        expire_keep_alive(&hub, now + 120_001);
         assert!(!ctrl.alive.load(Ordering::Acquire));
         pool.shutdown();
         drop(ctrl);
@@ -1022,7 +1083,8 @@ mod tests {
             wire::MAX_TRANSFER,
             addr,
         );
-        let mut pool = WorkerPool::start(1, 1).unwrap();
+        // No poller can temporarily take the handshake during forced expiry.
+        let mut pool = WorkerPool::new(1).unwrap();
         let hub = pool.hub();
         let connect = || {
             let client = TcpStream::connect(addr).unwrap();
@@ -1045,6 +1107,88 @@ mod tests {
         hub.accept(server, target, 1).unwrap();
         pool.shutdown();
         assert_eq!(last.read(&mut [0]).unwrap(), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn backpressured_connect_owns_qid_until_rollback_or_handoff() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        use std::os::unix::net::UnixStream;
+        use std::time::Instant;
+
+        let dir = temp_dir("hs-reply");
+        local::create(&dir, "disk", 1024 * 1024, 0, 4096).unwrap();
+        let target = Target::new(
+            Arc::new(LocalBackend::open(&dir, false).unwrap()),
+            false,
+            1,
+            wire::MAX_TRANSFER,
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        let mut pool = WorkerPool::new(1).unwrap();
+        let hub = pool.hub();
+        let nqn = nqn_for_export("disk").unwrap();
+        let (sqe, data) = connect_sqe_and_data(&nqn, 0, 0xffff);
+        let admin = target.connect(&sqe, &data).queue.unwrap();
+        let ctrl = &admin.controller;
+        let (sqe, data) = connect_sqe_and_data(&nqn, 1, ctrl.cntlid);
+
+        let stall = |token| {
+            // A socketpair, unlike loopback TCP, cannot drain the sender
+            // until the test explicitly reads from the other endpoint.
+            let (server, client) = socket_pair();
+            let mut writer = UnixStream::from(server.try_clone().unwrap());
+            let client = UnixStream::from(client);
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            hub.accept(TcpStream::from(server), target.clone(), 1)
+                .unwrap();
+            wire::send_icreq(client.as_raw_fd(), 0).unwrap();
+            hub.advance_handshake(token);
+            assert!(matches!(
+                wire::read_pdu(client.as_raw_fd()).unwrap(),
+                wire::Pdu::IcResp { .. }
+            ));
+            let mut filled = 0;
+            loop {
+                match writer.write(&[0; 4096]) {
+                    Ok(n) if n > 0 => filled += n,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    other => panic!("filling socket: {other:?}"),
+                }
+            }
+            wire::send_capsule_cmd(client.as_raw_fd(), &sqe, &data).unwrap();
+            hub.advance_handshake(token);
+            assert!(hub.io_queues(ctrl).is_empty());
+            assert!(target.connect(&sqe, &data).queue.is_none(), "qid not held");
+            (client, filled)
+        };
+        let (first, _) = stall(0);
+        hub.expire_handshakes(Instant::now() + Duration::from_secs(31));
+        drop(first);
+
+        let (mut client, filled) = stall(1);
+        client.read_exact(&mut vec![0; filled]).unwrap();
+        hub.advance_handshake(1);
+        assert!(matches!(wire::read_pdu(client.as_raw_fd()).unwrap(),
+            wire::Pdu::CapsuleResp { cqe } if cqe == wire::cqe(ctrl.cntlid.into(), 0, 1, 1, 1, 0)));
+        let peers = hub.io_queues(ctrl);
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].queue.sqhd, 1);
+        peers[0].initiate_close();
+        drop(peers);
+
+        let (_last, _) = stall(2);
+        pool.shutdown();
+        let retry = target
+            .connect(&sqe, &data)
+            .queue
+            .expect("qid leaked at shutdown");
+        hub.release_unregistered(&target, retry);
+        hub.release_unregistered(&target, admin);
+        local::delete(&dir, "disk").unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1120,11 +1264,20 @@ mod tests {
         let admin2_res = second.connect(&admin2_sqe, &admin2_data);
         assert_eq!(admin2_res.status, 0);
         assert_eq!(admin2_res.dw0, u32::from(cntlid));
+        // A pending Connect forces the peer scan despite no published I/O
+        // queue on disk2. The scan must not close disk1's matching cntlid.
+        let (sqe, data) = connect_sqe_and_data(&nqn2, 1, cntlid);
+        let pending = second.connect(&sqe, &data).queue.unwrap();
         let null_fd2: OwnedFd = File::open("/dev/null").unwrap().into();
         let err2 = hub
-            .register(null_fd2, second, admin2_res.queue.unwrap())
+            .register(null_fd2, Arc::clone(&second), admin2_res.queue.unwrap())
             .unwrap_err();
         assert_eq!(err2.raw_os_error(), Some(libc::EPERM));
+        let (srv, _client) = socket_pair();
+        assert_eq!(
+            hub.register(srv, second, pending).unwrap_err().kind(),
+            ErrorKind::BrokenPipe
+        );
         local::delete(&dir, "disk2").expect("disk2 lock must be released on admin register error");
         assert_ne!(
             target.connect(&io_sqe, &io_data).status,
@@ -1178,7 +1331,7 @@ mod tests {
             1
         );
 
-        expire_keep_alive(&hub);
+        expire_keep_alive(&hub, mono_ms());
 
         assert_eq!(
             read_table(&hub.table)
@@ -1301,6 +1454,47 @@ mod tests {
             }
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn admin_detach_scans_only_when_io_queues_remain() {
+        let dir = temp_dir("detach-scan");
+        let target = Target::new(
+            Arc::new(LocalBackend::open(&dir, false).unwrap()),
+            false,
+            1,
+            wire::MAX_TRANSFER,
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        let mut pool = WorkerPool::new(1).unwrap();
+        let hub = pool.hub();
+        for io_first in [true, false] {
+            local::create(&dir, "disk", 1024 * 1024, 0, 4096).unwrap();
+            let nqn = nqn_for_export("disk").unwrap();
+            let (sqe, data) = connect_sqe_and_data(&nqn, 0, 0xffff);
+            let admin = target.connect(&sqe, &data).queue.unwrap();
+            let (sqe, data) = connect_sqe_and_data(&nqn, 1, admin.controller.cntlid);
+            let io = target.connect(&sqe, &data).queue.unwrap();
+            let (srv, _client) = socket_pair();
+            hub.register(srv, Arc::clone(&target), io).unwrap();
+            if io_first {
+                let conn = read_table(&hub.table).slots[0].entry.clone().unwrap();
+                conn.initiate_close();
+            }
+            // Drive the same release path as Admin EOF, without racing a worker.
+            hub.release_unregistered(&target, admin);
+            assert_eq!(
+                hub.io_queue_scans.swap(0, Ordering::Relaxed),
+                usize::from(!io_first)
+            );
+            assert!(read_table(&hub.table)
+                .slots
+                .iter()
+                .all(|s| s.entry.is_none()));
+            local::delete(&dir, "disk").expect("detach left the volume locked");
+        }
+        pool.shutdown();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

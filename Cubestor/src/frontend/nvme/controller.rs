@@ -252,7 +252,7 @@ impl Target {
         });
         controllers.insert(cntlid, Arc::clone(&controller));
         drop(controllers);
-        observe::info(format_args!(
+        observe::debug(format_args!(
             "nvme controller {cntlid} nqn {subsys} host {host} discovery {discovery}"
         ));
         ConnectResult {
@@ -301,7 +301,7 @@ impl Target {
             return Err(CTRL_BUSY);
         }
         drop(qids);
-        observe::info(format_args!(
+        observe::debug(format_args!(
             "nvme io queue cntlid {} qid {qid}",
             controller.cntlid
         ));
@@ -324,7 +324,7 @@ impl Target {
             return;
         }
         lock(&self.controllers).remove(&controller.cntlid);
-        observe::info(format_args!("nvme controller {} closed", controller.cntlid));
+        observe::debug(format_args!("nvme controller {} closed", controller.cntlid));
     }
 
     pub fn exports(&self) -> Vec<String> {
@@ -395,20 +395,20 @@ impl Controller {
     /// `kato == 0` disables the timer. A command received inside the window
     /// keeps the controller. The control poller rechecks queued I/O before
     /// closing a controller that crossed this threshold.
-    pub fn kato_expired(&self) -> bool {
+    pub fn kato_expired(&self, now_ms: u64) -> bool {
         keep_alive_expired(
             self.kato_ms.load(Ordering::Relaxed),
             self.last_active_ms.load(Ordering::Relaxed),
-            mono_ms(),
+            now_ms,
         )
     }
 
     /// A command waiting for an I/O worker may count for at most one more
     /// interval. Never refresh last_active_ms by repeatedly peeking at it.
-    pub fn within_queued_command_window(&self) -> bool {
+    pub fn within_queued_command_window(&self, now_ms: u64) -> bool {
         let kato = self.kato_ms.load(Ordering::Relaxed);
         let last = self.last_active_ms.load(Ordering::Relaxed);
-        mono_ms().saturating_sub(last) <= 2 * u64::from(kato)
+        kato != 0 && now_ms.saturating_sub(last) <= 2 * u64::from(kato)
     }
 
     pub fn set_kato(&self, kato: u32) {
@@ -420,6 +420,10 @@ impl Controller {
 
     pub fn kato(&self) -> u32 {
         self.kato_ms.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn has_io_queues(&self) -> bool {
+        !lock(&self.io_qids).is_empty()
     }
 
     pub fn release_io_qid(&self, qid: u16) {
@@ -443,7 +447,7 @@ fn keep_alive_expired(kato_ms: u32, last_ms: u64, now_ms: u64) -> bool {
     kato_ms != 0 && now_ms.saturating_sub(last_ms) > u64::from(kato_ms)
 }
 
-fn mono_ms() -> u64 {
+pub(super) fn mono_ms() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,

@@ -9760,11 +9760,17 @@ fn nvme_namespace_by_device(device: &str, listen: Option<&str>) -> Option<NvmeNa
     })
 }
 
+// Keep fast attach/detach responsive, then reduce concurrent sysfs traffic.
+fn nvme_poll_delay(polls: u32) -> Duration {
+    Duration::from_millis(if polls < 20 { 1 } else { 5 })
+}
+
 fn wait_nvme_namespace(nqn: &str, listen: &str, instance: Option<u32>) -> NvmeNamespace {
     let ctrl = instance.map(|n| format!("nvme{n}"));
     let started = mono_ns();
     let dev_node_grace = started + 500_000_000;
     let deadline = started + 5_000_000_000;
+    let mut polls = 0;
     loop {
         let now = mono_ns();
         let require_dev = now < dev_node_grace;
@@ -9786,7 +9792,8 @@ fn wait_nvme_namespace(nqn: &str, listen: &str, instance: Option<u32>) -> NvmeNa
                 format!("nvme namespace for {nqn} did not appear"),
             );
         }
-        thread::sleep(Duration::from_millis(1));
+        thread::sleep(nvme_poll_delay(polls));
+        polls += 1;
     }
 }
 
@@ -9821,9 +9828,8 @@ fn wait_nvme_gone(controller: &str, nqn: &str, device: &str) {
                 format!("{device} ({nqn}) did not disconnect"),
             );
         }
-        let step_ms = if polls < 20 { 1 } else { 5 };
-        polls = polls.saturating_add(1);
-        thread::sleep(Duration::from_millis(step_ms));
+        thread::sleep(nvme_poll_delay(polls));
+        polls += 1;
     }
 }
 fn set_block_readonly(path: &str) {
@@ -15570,6 +15576,14 @@ end
         assert!(!overview_text().contains("--frontend"));
         assert!(!overview_text().contains("following [backend]"));
         assert!(!overview_text().contains("following [frontend]"));
+    }
+
+    #[test]
+    fn nvme_sysfs_polling_backs_off_after_twenty_misses() {
+        assert_eq!(nvme_poll_delay(0), Duration::from_millis(1));
+        assert_eq!(nvme_poll_delay(19), Duration::from_millis(1));
+        assert_eq!(nvme_poll_delay(20), Duration::from_millis(5));
+        assert_eq!(nvme_poll_delay(1000), Duration::from_millis(5));
     }
 
     #[test]

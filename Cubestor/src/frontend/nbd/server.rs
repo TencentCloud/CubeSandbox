@@ -415,7 +415,7 @@ fn serve_stream(
             }
         }
         Ok(None) => {}
-        Err(err) => observe::info(format_args!("handshake failed: {err}")),
+        Err(err) => observe::handshake_failed("nbd", &err),
     }
 }
 

@@ -276,9 +276,9 @@ fn identify(controller: &Controller, cid: u16, sqe: &[u8; 64]) -> Step {
     let page = match cns {
         0x01 => id_controller(controller),
         0x00 if nsid == 1 && !controller.discovery => id_namespace(controller),
-        0x00 if nsid > 0 && nsid <= 1 => vec![0; 4096],
+        0x00 if nsid == 1 => take_response_buf(4096),
         0x02 if !controller.discovery => {
-            let mut list = vec![0; 4096];
+            let mut list = take_response_buf(4096);
             if nsid < 1 {
                 list[..4].copy_from_slice(&1u32.to_le_bytes());
             }
@@ -304,18 +304,20 @@ fn get_log(target: &Target, controller: &Controller, cid: u16, sqe: &[u8; 64]) -
     if want > controller.max_transfer.max(wire::MAX_TRANSFER) {
         return status(cid, INVALID_FIELD);
     }
-    let page = match lid {
-        0x70 if controller.discovery => discovery_log(target),
-        0x01..=0x04 => vec![0; 4096],
+    let data = match lid {
+        0x70 if controller.discovery => {
+            let page = discovery_log(target);
+            let start = usize::try_from(offset).unwrap_or(usize::MAX);
+            let slice = page.get(start..).unwrap_or_default();
+            let len = want.min(slice.len());
+            let mut data = take_response_buf(want);
+            data[..len].copy_from_slice(&slice[..len]);
+            data
+        }
+        0x01..=0x04 => take_response_buf(want),
         _ => return status(cid, INVALID_LOG),
     };
-    let start = usize::try_from(offset).unwrap_or(usize::MAX);
-    let slice = if start >= page.len() {
-        Vec::new()
-    } else {
-        page[start..].to_vec()
-    };
-    data_status(cid, SUCCESS, fit(slice, want))
+    data_status(cid, SUCCESS, data)
 }
 
 fn set_features(controller: &Controller, cid: u16, sqe: &[u8; 64]) -> Step {
@@ -455,7 +457,7 @@ fn take_response_buf(len: usize) -> Vec<u8> {
     buf
 }
 
-/// Return a response buffer to the worker thread after its bytes have been sent.
+/// Return a response buffer once its bytes have been sent or copied into a frame.
 pub(super) fn recycle_response_buf(buf: Vec<u8>) {
     if buf.capacity() == 0 || buf.capacity() > BUF_SHRINK_THRESHOLD {
         return;
@@ -714,7 +716,7 @@ fn xfer(controller: &Controller, sqe: &[u8; 64]) -> Result<(u64, u32), u16> {
 }
 
 fn id_controller(controller: &Controller) -> Vec<u8> {
-    let mut id = vec![0u8; 4096];
+    let mut id = take_response_buf(4096);
     ascii_pad(
         &mut id[4..24],
         if controller.discovery {
@@ -749,7 +751,7 @@ fn id_controller(controller: &Controller) -> Vec<u8> {
 }
 
 fn id_namespace(controller: &Controller) -> Vec<u8> {
-    let mut id = vec![0u8; 4096];
+    let mut id = take_response_buf(4096);
     id[0..8].copy_from_slice(&controller.blocks.to_le_bytes());
     id[8..16].copy_from_slice(&controller.blocks.to_le_bytes());
     id[16..24].copy_from_slice(&controller.blocks.to_le_bytes());
@@ -764,7 +766,7 @@ fn id_namespace(controller: &Controller) -> Vec<u8> {
 }
 
 fn ns_descriptor(export: &str) -> Vec<u8> {
-    let mut desc = vec![0; 4096];
+    let mut desc = take_response_buf(4096);
     desc[0] = 3;
     desc[1] = 16;
     desc[4..20].copy_from_slice(&export_uuid(export));

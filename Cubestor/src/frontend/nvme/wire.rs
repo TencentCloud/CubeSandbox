@@ -18,10 +18,8 @@
 
 use std::io::{self, IoSlice};
 use std::os::fd::RawFd;
-use std::sync::atomic::AtomicBool;
-use std::time::Instant;
 
-use crate::io_util::{poll_readable_until, AlignedBuf};
+use crate::io_util::AlignedBuf;
 
 pub const ICREQ: u8 = 0x0;
 pub const ICRESP: u8 = 0x1;
@@ -105,19 +103,6 @@ pub fn read_pdu(fd: RawFd) -> io::Result<Pdu> {
 
 pub fn read_pdu_with_max(fd: RawFd, max_transfer: usize) -> io::Result<Pdu> {
     read_pdu_with(max_transfer, |buf| recv_exact(fd, buf))
-}
-
-/// Read one NVMe/TCP PDU while checking `stop` and `deadline` before every
-/// underlying `recv(2)` call so partial-PDU stalls cannot block shutdown.
-pub fn read_pdu_with_max_until(
-    fd: RawFd,
-    max_transfer: usize,
-    deadline: Instant,
-    stop: &AtomicBool,
-) -> io::Result<Pdu> {
-    read_pdu_with(max_transfer, |buf| {
-        recv_exact_until(fd, buf, deadline, stop)
-    })
 }
 
 /// Hot-path internal reader that parses the PDU header on the stack and reads
@@ -396,10 +381,6 @@ pub fn send_h2c(
     send_all(fd, data)
 }
 
-pub fn send_icresp(fd: RawFd, maxdata: u32) -> io::Result<()> {
-    send_all(fd, &build_icresp(maxdata))
-}
-
 pub(super) fn build_icresp(maxdata: u32) -> [u8; 128] {
     let mut buf = [0u8; 128];
     buf[0] = ICRESP;
@@ -604,47 +585,6 @@ pub fn recv_exact(fd: RawFd, buf: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn recv_exact_until(
-    fd: RawFd,
-    buf: &mut [u8],
-    deadline: Instant,
-    stop: &AtomicBool,
-) -> io::Result<()> {
-    let mut off = 0;
-    while off < buf.len() {
-        if !poll_readable_until(fd, deadline, stop)? {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "nvme handshake timed out or server stopping",
-            ));
-        }
-        // SAFETY: `buf[off..]` is a valid mutable byte slice; kernel validates `fd`.
-        let n = unsafe {
-            libc::recv(
-                fd,
-                buf[off..].as_mut_ptr().cast(),
-                buf.len() - off,
-                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
-            )
-        };
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "connection closed",
-            ));
-        }
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted || err.kind() == io::ErrorKind::WouldBlock {
-                continue;
-            }
-            return Err(err);
-        }
-        off += n as usize;
-    }
-    Ok(())
-}
-
 pub fn send_all(fd: RawFd, mut buf: &[u8]) -> io::Result<()> {
     while !buf.is_empty() {
         // SAFETY: `buf` is a valid byte slice; kernel validates `fd`.
@@ -728,16 +668,7 @@ where
 /// in-capsule payload must not count as a queued command.
 pub(super) fn queued_capsule(fd: RawFd, max_transfer: usize) -> bool {
     let mut header = [0u8; 72];
-    // SAFETY: header is writable for 72 bytes and recv does not retain it.
-    let n = unsafe {
-        libc::recv(
-            fd,
-            header.as_mut_ptr().cast(),
-            header.len(),
-            libc::MSG_PEEK | libc::MSG_DONTWAIT,
-        )
-    };
-    if n != header.len() as isize || header[0] != CAPSULE_CMD {
+    if peek(fd, &mut header).ok() != Some(header.len()) || header[0] != CAPSULE_CMD {
         return false;
     }
     let Ok((72, plen)) = pdu_lengths(&header, max_transfer) else {
@@ -747,36 +678,43 @@ pub(super) fn queued_capsule(fd: RawFd, max_transfer: usize) -> bool {
         return true;
     }
     let mut available: libc::c_int = 0;
-    // SAFETY: FIONREAD writes one int into available.
-    unsafe { libc::ioctl(fd, libc::FIONREAD, &mut available) == 0 && available >= plen as i32 }
+    loop {
+        // SAFETY: FIONREAD writes one int into available.
+        if unsafe { libc::ioctl(fd, libc::FIONREAD, &mut available) } == 0 {
+            return available >= plen as i32;
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
 }
 
 pub fn socket_has_bytes(fd: RawFd) -> io::Result<bool> {
-    let mut byte = [0u8; 1];
+    Ok(peek(fd, &mut [0u8; 1])? != 0)
+}
+
+fn peek(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
     loop {
-        // SAFETY: `byte` is a valid 1-byte mutable buffer; kernel validates `fd`.
+        // SAFETY: buf is writable for its length and recv does not retain it.
         let n = unsafe {
             libc::recv(
                 fd,
-                byte.as_mut_ptr().cast(),
-                1,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
                 libc::MSG_PEEK | libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
             )
         };
-        if n > 0 {
-            return Ok(true);
-        }
-        if n == 0 {
-            return Ok(false);
+        if n >= 0 {
+            return Ok(n as usize);
         }
         let err = io::Error::last_os_error();
         if err.kind() == io::ErrorKind::Interrupted {
             continue;
         }
         if err.kind() == io::ErrorKind::WouldBlock {
-            return Ok(false);
+            return Ok(0);
         }
-        Err(err)?
+        return Err(err);
     }
 }
 
