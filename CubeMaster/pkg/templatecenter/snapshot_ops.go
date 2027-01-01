@@ -22,6 +22,7 @@ import (
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/localcache"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/nodemeta"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/remotestatus"
+	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/restoreplace"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxlock"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/sandboxspec"
 	"github.com/tencentcloud/CubeSandbox/CubeMaster/pkg/service/sandbox"
@@ -622,6 +623,45 @@ func completeSnapshotCreate(ctx context.Context, snapshotID, instanceType string
 	})
 }
 
+func rollbackNodeAllowed(rec *models.SnapshotRecord, nodeID string) bool {
+	originNodeID := strings.TrimSpace(rec.OriginNodeID)
+	nodeID = strings.TrimSpace(nodeID)
+	if originNodeID == "" || nodeID == "" || originNodeID == nodeID {
+		return true
+	}
+	return restoreplace.CanCrossNode(rec.Backend, rec.RemoteStatus)
+}
+
+func validateRollbackTargetNode(ctx context.Context, rec *models.SnapshotRecord, snapshotID, nodeID, nodeIP string) error {
+	originNodeID := strings.TrimSpace(rec.OriginNodeID)
+	nodeID = strings.TrimSpace(nodeID)
+	if originNodeID == "" || nodeID == "" || originNodeID == nodeID {
+		return nil
+	}
+	if !rollbackNodeAllowed(rec, nodeID) {
+		if constants.IsRemoteTrackedBackend(rec.Backend) {
+			return fmt.Errorf("%w: snapshot %s cannot rollback cross-node from %s to %s (backend=%s remote_status=%s)",
+				ErrTemplateAttemptInProgress, snapshotID, originNodeID, nodeID,
+				strings.TrimSpace(rec.Backend), strings.TrimSpace(rec.RemoteStatus))
+		}
+		return fmt.Errorf("%w: snapshot %s is pinned to node %s, sandbox is on %s",
+			ErrTemplateAttemptInProgress, snapshotID, originNodeID, nodeID)
+	}
+	if _, ok, reason := evaluateHostFactRestoreCompat(
+		ctx,
+		originNodeID, rec.OriginNodeIP, rec.OriginHostFactsJSON, rec.OriginMachineType,
+		nodeID, nodeIP,
+		true,
+	); !ok {
+		if reason == "" {
+			reason = "incompatible host facts"
+		}
+		return fmt.Errorf("%w: snapshot %s cannot rollback cross-node from %s to %s: %s",
+			ErrTemplateAttemptInProgress, snapshotID, originNodeID, nodeID, reason)
+	}
+	return nil
+}
+
 func RollbackSandboxToSnapshot(ctx context.Context, requestID, sandboxID, snapshotID, instanceType, backend string) (info *sandboxtypes.TemplateImageJobInfo, err error) {
 	if !isReady() {
 		return nil, ErrTemplateStoreNotInitialized
@@ -648,7 +688,6 @@ func rollbackSandboxToSnapshot(ctx context.Context, requestID, sandboxID, snapsh
 	var existingRequest snapshotRollbackJobRequest
 	var newGen uint32
 	var desiredSize uint64
-	var replica ReplicaStatus
 	var nodeID string
 	var nodeIP string
 	if err := holdSandboxLifecycleLock(ctx, sandboxID, "rollback", func(context.Context) error {
@@ -705,8 +744,8 @@ func rollbackSandboxToSnapshot(ctx context.Context, requestID, sandboxID, snapsh
 			}
 			nodeID = strings.TrimSpace(sandboxInfo.HostID)
 			nodeIP = strings.TrimSpace(sandboxInfo.HostIP)
-			if rec.OriginNodeID != "" && nodeID != "" && rec.OriginNodeID != nodeID {
-				return fmt.Errorf("%w: snapshot %s is pinned to node %s, sandbox is on %s", ErrTemplateAttemptInProgress, snapshotID, rec.OriginNodeID, nodeID)
+			if err := validateRollbackTargetNode(ctx, rec, snapshotID, nodeID, nodeIP); err != nil {
+				return err
 			}
 			if _, err := getActiveSnapshotJobBySandboxID(ctx, sandboxID); err == nil {
 				return fmt.Errorf("%w: sandbox %s already has an active snapshot operation", ErrTemplateAttemptInProgress, sandboxID)
@@ -721,8 +760,11 @@ func rollbackSandboxToSnapshot(ctx context.Context, requestID, sandboxID, snapsh
 			if err := ensureSnapshotNodeWritable(ctx, nodeID, nodeIP, false); err != nil {
 				return err
 			}
-			replica, err = getSnapshotReadyReplica(ctx, snapshotID, rec.OriginNodeID)
-			if err != nil {
+			// Verify the snapshot has a ready origin replica before admitting
+			// rollback. The replica itself is not passed to Cubelet, which
+			// resolves rollback targets from its local/shared catalog by
+			// snapshot_id (including for cross-node rollbacks).
+			if _, err := getSnapshotReadyReplica(ctx, snapshotID, rec.OriginNodeID); err != nil {
 				return err
 			}
 			newGen, err = allocateNextRollbackGen(ctx, sandboxID)
@@ -783,13 +825,9 @@ func rollbackSandboxToSnapshot(ctx context.Context, requestID, sandboxID, snapsh
 		return nil, err
 	}
 	if reusedExistingJob {
-		replica, err = getSnapshotReadyReplica(ctx, existingRequest.SnapshotID, existingRequest.NodeID)
-		if err != nil {
-			return nil, err
-		}
-		return resumeSnapshotRollbackJob(ctx, info, existingRequest, replica)
+		return resumeSnapshotRollbackJob(ctx, info, existingRequest)
 	}
-	return executeSnapshotRollbackJob(ctx, info, sandboxID, snapshotID, nodeID, nodeIP, replica, newGen, desiredSize, backend)
+	return executeSnapshotRollbackJob(ctx, info, sandboxID, snapshotID, nodeID, nodeIP, newGen, desiredSize, backend)
 }
 
 func createSnapshotRollbackJob(ctx context.Context, snapshotID string, record *models.TemplateImageJob) error {
@@ -815,7 +853,7 @@ func createSnapshotRollbackJob(ctx context.Context, snapshotID string, record *m
 	})
 }
 
-func runSnapshotRollbackJob(ctx context.Context, jobID, sandboxID, snapshotID, nodeID, nodeIP string, replica ReplicaStatus, newGen uint32, desiredSize uint64, backend string) (err error) {
+func runSnapshotRollbackJob(ctx context.Context, jobID, sandboxID, snapshotID, nodeID, nodeIP string, newGen uint32, desiredSize uint64, backend string) (err error) {
 	nodeIP = localcache.ResolveNodeIP(nodeID, nodeIP)
 	success := false
 	jobTrace := newSnapshotRollbackJobTrace()
@@ -1800,17 +1838,17 @@ func executeSnapshotCreateJob(ctx context.Context, info *sandboxtypes.TemplateIm
 	return finalizeSnapshotJobByID(ctx, info.JobID)
 }
 
-func resumeSnapshotRollbackJob(ctx context.Context, info *sandboxtypes.TemplateImageJobInfo, payload snapshotRollbackJobRequest, replica ReplicaStatus) (*sandboxtypes.TemplateImageJobInfo, error) {
+func resumeSnapshotRollbackJob(ctx context.Context, info *sandboxtypes.TemplateImageJobInfo, payload snapshotRollbackJobRequest) (*sandboxtypes.TemplateImageJobInfo, error) {
 	if info == nil {
 		return nil, errors.New("snapshot job info is nil")
 	}
 	if strings.ToUpper(strings.TrimSpace(info.Status)) != JobStatusPending {
 		return resolveExistingSnapshotJob(info)
 	}
-	return executeSnapshotRollbackJob(ctx, info, payload.SandboxID, payload.SnapshotID, payload.NodeID, payload.NodeIP, replica, payload.NewGen, payload.DesiredSize, payload.Backend)
+	return executeSnapshotRollbackJob(ctx, info, payload.SandboxID, payload.SnapshotID, payload.NodeID, payload.NodeIP, payload.NewGen, payload.DesiredSize, payload.Backend)
 }
 
-func executeSnapshotRollbackJob(ctx context.Context, info *sandboxtypes.TemplateImageJobInfo, sandboxID, snapshotID, nodeID, nodeIP string, replica ReplicaStatus, newGen uint32, desiredSize uint64, backend string) (*sandboxtypes.TemplateImageJobInfo, error) {
+func executeSnapshotRollbackJob(ctx context.Context, info *sandboxtypes.TemplateImageJobInfo, sandboxID, snapshotID, nodeID, nodeIP string, newGen uint32, desiredSize uint64, backend string) (*sandboxtypes.TemplateImageJobInfo, error) {
 	if info == nil {
 		return nil, errors.New("snapshot job info is nil")
 	}
@@ -1837,7 +1875,7 @@ func executeSnapshotRollbackJob(ctx context.Context, info *sandboxtypes.Template
 	jobCtx = withSnapshotRegisterStage(jobCtx, registerStage)
 	defer registerStage.finish(nil)
 	snapshotPrepareStageFrom(ctx).end(nil)
-	if err := runSnapshotRollbackJob(jobCtx, info.JobID, sandboxID, snapshotID, nodeID, nodeIP, replica, newGen, desiredSize, backend); err != nil {
+	if err := runSnapshotRollbackJob(jobCtx, info.JobID, sandboxID, snapshotID, nodeID, nodeIP, newGen, desiredSize, backend); err != nil {
 		registerStage.end(err)
 		return nil, err
 	}

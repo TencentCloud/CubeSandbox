@@ -52,7 +52,7 @@ func TestRunSnapshotRollbackJobEmitsRestoreThenRegisterSiblings(t *testing.T) {
 	rootCtx, root := telemetry.Start(context.Background(), "test.root")
 
 	if err := runSnapshotRollbackJob(rootCtx, "job-rb", "sb-1", "snap-1", "node-1", "10.0.0.1",
-		ReplicaStatus{}, 1, 0, "xfs"); err != nil {
+		1, 0, "xfs"); err != nil {
 		t.Fatalf("runSnapshotRollbackJob: %v", err)
 	}
 	root.End()
@@ -84,7 +84,7 @@ func TestRunSnapshotRollbackJobRPCFailureMarksRestoreAndSkipsRegister(t *testing
 	rootCtx, root := telemetry.Start(context.Background(), "test.root")
 
 	if err := runSnapshotRollbackJob(rootCtx, "job-rb", "sb-1", "snap-1", "node-1", "10.0.0.1",
-		ReplicaStatus{}, 1, 0, "xfs"); err == nil {
+		1, 0, "xfs"); err == nil {
 		t.Fatal("runSnapshotRollbackJob must surface the transport failure")
 	}
 	root.End()
@@ -106,7 +106,7 @@ func TestRunSnapshotRollbackJobBusinessFailureMarksRestoreError(t *testing.T) {
 	rootCtx, root := telemetry.Start(context.Background(), "test.root")
 
 	if err := runSnapshotRollbackJob(rootCtx, "job-rb", "sb-1", "snap-1", "node-1", "10.0.0.1",
-		ReplicaStatus{}, 1, 0, "xfs"); err == nil {
+		1, 0, "xfs"); err == nil {
 		t.Fatal("runSnapshotRollbackJob must surface the business failure")
 	}
 	root.End()
@@ -415,7 +415,7 @@ func TestRunSnapshotRollbackJobRPCPanicClosesRestoreSpanWithError(t *testing.T) 
 				t.Fatal("the RPC panic must be rethrown")
 			}
 		}()
-		_ = runSnapshotRollbackJob(rootCtx, "job-rb", "sb-1", "snap-1", "node-1", "10.0.0.1", ReplicaStatus{}, 1, 0, "xfs")
+		_ = runSnapshotRollbackJob(rootCtx, "job-rb", "sb-1", "snap-1", "node-1", "10.0.0.1", 1, 0, "xfs")
 	}()
 	root.End()
 	flush()
@@ -445,7 +445,7 @@ func TestRunSnapshotRollbackJobRegistrationPanicClosesRegisterSpanWithError(t *t
 				t.Fatal("the registration panic must be rethrown")
 			}
 		}()
-		_ = runSnapshotRollbackJob(rootCtx, "job-rb", "sb-1", "snap-1", "node-1", "10.0.0.1", ReplicaStatus{}, 1, 0, "xfs")
+		_ = runSnapshotRollbackJob(rootCtx, "job-rb", "sb-1", "snap-1", "node-1", "10.0.0.1", 1, 0, "xfs")
 	}()
 	root.End()
 	flush()
