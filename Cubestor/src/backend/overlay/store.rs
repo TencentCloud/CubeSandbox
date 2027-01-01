@@ -1556,11 +1556,6 @@ impl Image {
         }
     }
 
-    #[inline(always)]
-    fn charge_local_read(&self, bytes: u64) -> Result<()> {
-        self.storage.local.read.charge_request(1, bytes)
-    }
-
     #[inline]
     fn delta_byte_offset(&self, chunk: usize, local: u32) -> u64 {
         chunk_delta_bitmap_begin(
@@ -2807,87 +2802,43 @@ impl Image {
     }
 
     #[inline]
-    fn try_read_base(
+    fn snapshot_local_read(
         &self,
-        page: u64,
-        expected_blk: u32,
-        buf: &mut [u8],
+        first_page: u64,
+        count: u32,
         policy: VerifyPolicy,
-    ) -> Result<bool> {
-        if !self.base_alive.load(Ordering::Acquire) {
-            return Ok(false);
-        }
-        let n = self
-            .base_reads
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_add(1);
-        let check_nlink = (n & 4095) == 0;
-        let base = {
-            let guard = read_unpoison(&self.base);
-            guard.as_ref().map(Arc::clone)
-        };
-        let Some(base) = base else {
-            self.base_alive.store(false, Ordering::Release);
-            return Ok(false);
-        };
-        if check_nlink {
-            let alive = matches!(fstat_fd(base.fd.as_raw_fd()), Ok(st) if st.st_nlink > 0);
-            if !alive {
-                self.base_alive.store(false, Ordering::Release);
-                *write_unpoison(&self.base) = None;
-                return Ok(false);
-            }
-        }
-        if page >= base.virtual_entries {
-            return Ok(false);
-        }
-        let chunk = (page / u64::from(base.chunk_blocks)) as usize;
-        let local = (page % u64::from(base.chunk_blocks)) as u32;
-        let ent = match base.map_get(chunk, local) {
-            Ok(ent) => ent,
-            Err(_) => return Ok(false),
-        };
-        if cubestor_is_block(ent) && cubestor_block(ent) == expected_blk {
-            let base_blk = cubestor_block(ent);
-            if base_blk <= base.block_count {
-                let bytes = self.block_size as u64;
-                let begin = chunk_data_begin(
-                    base.chunk_meta_offset,
-                    base.chunk_meta_bytes,
-                    base.chunk_blocks,
-                    self.block_size,
-                    chunk as u32,
-                );
-                let expected_crc = if !self.data_verify && base.data_verify {
-                    base.crc_get(chunk, local).ok()
-                } else {
-                    None
-                };
-                self.charge_local_read(bytes)?;
-                if pread_block(base.fd.as_raw_fd(), begin, base_blk, self.block_size, buf).is_ok() {
-                    if let Some(expected) = expected_crc {
-                        self.verify_crc_value(page, buf, expected, policy, "parent")?;
-                    }
-                    return Ok(true);
+    ) -> Result<LocalReadSnapshot> {
+        let data_begin = self.data_begin_for_page(first_page)?;
+        let expected_crcs = if self.data_verify && policy != VerifyPolicy::Off {
+            let expected = if count == 1 {
+                ExpectedCrcs::Single(self.crc_expected(first_page)?)
+            } else {
+                let mut crcs = Vec::with_capacity(count as usize);
+                for i in 0..count {
+                    crcs.push(self.crc_expected(first_page + u64::from(i))?);
                 }
-                self.storage.local.read.refund(1, bytes);
-                return Ok(false);
-            }
-        }
-        Ok(false)
+                ExpectedCrcs::Many(crcs)
+            };
+            Some(expected)
+        } else {
+            None
+        };
+        Ok(LocalReadSnapshot {
+            local_fd: self.local_fd.as_raw_fd(),
+            data_begin,
+            block_size: self.block_size,
+            data_verify: self.data_verify,
+            expected_crcs,
+        })
     }
 
     #[inline]
-    fn try_read_base_run(
-        &self,
-        start_page: u64,
-        expected_start_blk: u32,
-        count: u32,
-        buf: &mut [u8],
-        policy: VerifyPolicy,
-    ) -> Result<bool> {
+    fn snapshot_base_read(&self, count: u32) -> BaseReadSnapshot {
         if !self.base_alive.load(Ordering::Acquire) {
-            return Ok(false);
+            return BaseReadSnapshot {
+                base: None,
+                check_nlink: false,
+            };
         }
         let prev = self.base_reads.fetch_add(count, Ordering::Relaxed);
         let next = prev.wrapping_add(count);
@@ -2898,82 +2849,15 @@ impl Image {
         };
         let Some(base) = base else {
             self.base_alive.store(false, Ordering::Release);
-            return Ok(false);
-        };
-        let start_local = start_page % u64::from(base.chunk_blocks);
-        if start_local + u64::from(count) > u64::from(base.chunk_blocks) {
-            return Ok(false);
-        }
-        if check_nlink {
-            let alive = matches!(fstat_fd(base.fd.as_raw_fd()), Ok(st) if st.st_nlink > 0);
-            if !alive {
-                self.base_alive.store(false, Ordering::Release);
-                *write_unpoison(&self.base) = None;
-                return Ok(false);
-            }
-        }
-        for i in 0..count {
-            let expected_blk = expected_start_blk + i;
-            let page = start_page + u64::from(i);
-            if page >= base.virtual_entries {
-                return Ok(false);
-            }
-            let chunk = (page / u64::from(base.chunk_blocks)) as usize;
-            let local = (page % u64::from(base.chunk_blocks)) as u32;
-            let ent = match base.map_get(chunk, local) {
-                Ok(ent) => ent,
-                Err(_) => return Ok(false),
+            return BaseReadSnapshot {
+                base: None,
+                check_nlink: false,
             };
-            if !cubestor_is_block(ent)
-                || cubestor_block(ent) != expected_blk
-                || expected_blk > base.block_count
-            {
-                return Ok(false);
-            }
+        };
+        BaseReadSnapshot {
+            base: Some(base),
+            check_nlink,
         }
-        let bytes = u64::from(count) * u64::from(self.block_size);
-        let chunk = (start_page / u64::from(base.chunk_blocks)) as u32;
-        let begin = chunk_data_begin(
-            base.chunk_meta_offset,
-            base.chunk_meta_bytes,
-            base.chunk_blocks,
-            self.block_size,
-            chunk,
-        );
-        let block_size = self.block_size;
-        self.charge_local_read(bytes)?;
-        if pread_blocks(
-            base.fd.as_raw_fd(),
-            begin,
-            expected_start_blk,
-            count,
-            block_size,
-            buf,
-        )
-        .is_ok()
-        {
-            if !self.data_verify && base.data_verify {
-                for i in 0..count {
-                    let page = start_page + u64::from(i);
-                    let c = (page / u64::from(base.chunk_blocks)) as usize;
-                    let local = (page % u64::from(base.chunk_blocks)) as u32;
-                    let Ok(expected) = base.crc_get(c, local) else {
-                        return Ok(false);
-                    };
-                    let start = i as usize * block_size as usize;
-                    self.verify_crc_value(
-                        page,
-                        &buf[start..start + block_size as usize],
-                        expected,
-                        policy,
-                        "parent",
-                    )?;
-                }
-            }
-            return Ok(true);
-        }
-        self.storage.local.read.refund(1, bytes);
-        Ok(false)
     }
 
     #[inline]
@@ -3123,7 +3007,239 @@ impl UnalignedEdges {
     }
 }
 
+enum ExpectedCrcs {
+    Single(u32),
+    Many(Vec<u32>),
+}
+
+impl ExpectedCrcs {
+    #[inline]
+    fn get(&self, idx: usize) -> u32 {
+        match self {
+            Self::Single(v) => *v,
+            Self::Many(v) => v[idx],
+        }
+    }
+}
+
+struct LocalReadSnapshot {
+    local_fd: RawFd,
+    data_begin: u64,
+    block_size: u32,
+    data_verify: bool,
+    expected_crcs: Option<ExpectedCrcs>,
+}
+
+struct BaseReadSnapshot {
+    base: Option<Arc<BaseImage>>,
+    check_nlink: bool,
+}
+
 impl ExportSession {
+    fn deactivate_base(&self, base: &Arc<BaseImage>) {
+        // Caller holds any active `page_guards` and does not hold `inner`,
+        // preserving the `page_locks -> inner -> base` lock order.
+        let img = read_unpoison(&self.img.inner);
+        let mut guard = write_unpoison(&img.base);
+        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, base)) {
+            img.base_alive.store(false, Ordering::Release);
+            *guard = None;
+        }
+    }
+
+    #[inline]
+    fn verify_local_snapshot(
+        &self,
+        snap: &LocalReadSnapshot,
+        first_page: u64,
+        count: u32,
+        dst: &[u8],
+        policy: VerifyPolicy,
+        source: &str,
+    ) -> Result<()> {
+        if let Some(expected_crcs) = &snap.expected_crcs {
+            let blk = snap.block_size as usize;
+            for i in 0..count {
+                let start = i as usize * blk;
+                verify_crc_value_with(
+                    &self.img.name,
+                    &self.img.fence_flags,
+                    first_page + u64::from(i),
+                    &dst[start..start + blk],
+                    expected_crcs.get(i as usize),
+                    policy,
+                    source,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn read_local_unlocked(
+        &self,
+        snap: &LocalReadSnapshot,
+        first_page: u64,
+        start_blk: u32,
+        count: u32,
+        dst: &mut [u8],
+        policy: VerifyPolicy,
+    ) -> Result<()> {
+        let bytes = u64::from(count) * u64::from(snap.block_size);
+        self.img.storage.local.read.charge_request(1, bytes)?;
+        let res = if count == 1 {
+            pread_block(
+                snap.local_fd,
+                snap.data_begin,
+                start_blk,
+                snap.block_size,
+                dst,
+            )
+        } else {
+            pread_blocks(
+                snap.local_fd,
+                snap.data_begin,
+                start_blk,
+                count,
+                snap.block_size,
+                dst,
+            )
+        };
+        res.map_err(|e| Error::from_io(&format!("pread {}", self.img.name), e))?;
+        self.verify_local_snapshot(snap, first_page, count, dst, policy, "local")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn try_read_base_unlocked(
+        &self,
+        base_snap: BaseReadSnapshot,
+        start_page: u64,
+        expected_start_blk: u32,
+        count: u32,
+        block_size: u32,
+        data_verify: bool,
+        dst: &mut [u8],
+        policy: VerifyPolicy,
+    ) -> Result<bool> {
+        let Some(base) = base_snap.base else {
+            return Ok(false);
+        };
+        let start_local = start_page % u64::from(base.chunk_blocks);
+        if start_local + u64::from(count) > u64::from(base.chunk_blocks) {
+            return Ok(false);
+        }
+        if base_snap.check_nlink {
+            let alive = matches!(fstat_fd(base.fd.as_raw_fd()), Ok(st) if st.st_nlink > 0);
+            if !alive {
+                self.deactivate_base(&base);
+                return Ok(false);
+            }
+        }
+        for i in 0..count {
+            let expected_blk = expected_start_blk + i;
+            let page = start_page + u64::from(i);
+            if page >= base.virtual_entries {
+                return Ok(false);
+            }
+            let chunk = (page / u64::from(base.chunk_blocks)) as usize;
+            let local = (page % u64::from(base.chunk_blocks)) as u32;
+            let ent = match base.map_get(chunk, local) {
+                Ok(ent) => ent,
+                Err(_) => return Ok(false),
+            };
+            if !cubestor_is_block(ent)
+                || cubestor_block(ent) != expected_blk
+                || expected_blk > base.block_count
+            {
+                return Ok(false);
+            }
+        }
+        let bytes = u64::from(count) * u64::from(block_size);
+        let chunk = (start_page / u64::from(base.chunk_blocks)) as u32;
+        let begin = chunk_data_begin(
+            base.chunk_meta_offset,
+            base.chunk_meta_bytes,
+            base.chunk_blocks,
+            block_size,
+            chunk,
+        );
+        self.img.storage.local.read.charge_request(1, bytes)?;
+        let res = if count == 1 {
+            pread_block(
+                base.fd.as_raw_fd(),
+                begin,
+                expected_start_blk,
+                block_size,
+                dst,
+            )
+        } else {
+            pread_blocks(
+                base.fd.as_raw_fd(),
+                begin,
+                expected_start_blk,
+                count,
+                block_size,
+                dst,
+            )
+        };
+        if res.is_ok() {
+            if !data_verify && base.data_verify && policy != VerifyPolicy::Off {
+                let blk = block_size as usize;
+                for i in 0..count {
+                    let page = start_page + u64::from(i);
+                    let c = (page / u64::from(base.chunk_blocks)) as usize;
+                    let local = (page % u64::from(base.chunk_blocks)) as u32;
+                    let Ok(expected) = base.crc_get(c, local) else {
+                        return Ok(false);
+                    };
+                    let start = i as usize * blk;
+                    verify_crc_value_with(
+                        &self.img.name,
+                        &self.img.fence_flags,
+                        page,
+                        &dst[start..start + blk],
+                        expected,
+                        policy,
+                        "parent",
+                    )?;
+                }
+            }
+            return Ok(true);
+        }
+        self.img.storage.local.read.refund(1, bytes);
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn read_base_or_local_unlocked(
+        &self,
+        snap: &LocalReadSnapshot,
+        base_snap: BaseReadSnapshot,
+        first_page: u64,
+        start_blk: u32,
+        count: u32,
+        dst: &mut [u8],
+        policy: VerifyPolicy,
+    ) -> Result<()> {
+        let from_parent = self.try_read_base_unlocked(
+            base_snap,
+            first_page,
+            start_blk,
+            count,
+            snap.block_size,
+            snap.data_verify,
+            dst,
+            policy,
+        )?;
+        if from_parent {
+            self.verify_local_snapshot(snap, first_page, count, dst, policy, "parent")
+        } else {
+            self.read_local_unlocked(snap, first_page, start_blk, count, dst, policy)
+        }
+    }
+
     /// Resolve `page` without ever holding `ImageEntry::inner` across shared I/O.
     fn resolve_read_source_unlocked<'a>(
         &'a self,
@@ -3170,8 +3286,9 @@ impl ExportSession {
     }
 
     /// Read one logical page without copying it into local cache, releasing
-    /// `ImageEntry::inner` (and any caller-supplied `page_guards`) before any
-    /// shared map, data, or CRC I/O.
+    /// `ImageEntry::inner` before any local, parent, or shared rate-limiting,
+    /// data I/O, or CRC verification (and releasing caller-supplied
+    /// `page_guards` before shared I/O).
     /// Returns `true` when the page came from a shared data block.
     fn read_single_page<'a>(
         &'a self,
@@ -3200,33 +3317,24 @@ impl ExportSession {
                 Ok(false)
             }
             PageReadSource::Local(b) => {
-                img.charge_local_read(blk as u64)?;
-                pread_block(
-                    img.local_fd.as_raw_fd(),
-                    img.data_begin_for_page(page)?,
-                    b,
-                    img.block_size,
-                    &mut buf[..blk],
-                )
-                .map_err(|e| Error::from_io(&format!("pread {}", img.name), e))?;
-                img.verify_logical_page(page, &buf[..blk], policy)?;
+                let snap = img.snapshot_local_read(page, 1, policy)?;
+                drop(img);
+                self.read_local_unlocked(&snap, page, b, 1, &mut buf[..blk], policy)?;
                 Ok(false)
             }
             PageReadSource::BaseOrLocal(b) => {
-                if img.try_read_base(page, b, &mut buf[..blk], policy)? {
-                    img.verify_logical_page_from(page, &buf[..blk], policy, "parent")?;
-                } else {
-                    img.charge_local_read(blk as u64)?;
-                    pread_block(
-                        img.local_fd.as_raw_fd(),
-                        img.data_begin_for_page(page)?,
-                        b,
-                        img.block_size,
-                        &mut buf[..blk],
-                    )
-                    .map_err(|e| Error::from_io(&format!("pread {}", img.name), e))?;
-                    img.verify_logical_page(page, &buf[..blk], policy)?;
-                }
+                let snap = img.snapshot_local_read(page, 1, policy)?;
+                let base_snap = img.snapshot_base_read(1);
+                drop(img);
+                self.read_base_or_local_unlocked(
+                    &snap,
+                    base_snap,
+                    page,
+                    b,
+                    1,
+                    &mut buf[..blk],
+                    policy,
+                )?;
                 Ok(false)
             }
             PageReadSource::SharedZero => {
@@ -3275,45 +3383,56 @@ impl ExportSession {
     #[allow(clippy::too_many_arguments)]
     fn read_aligned_pages<'a>(
         &'a self,
-        mut img: RwLockReadGuard<'a, Image>,
+        img: RwLockReadGuard<'a, Image>,
         page_guards: &mut PageGuards<RwLockReadGuard<'a, ()>>,
         lock_end: u64,
         start_page: u64,
         buf: &mut [u8],
         policy: VerifyPolicy,
         mut shared_pages: Option<&mut Vec<u64>>,
-    ) -> Result<RwLockReadGuard<'a, Image>> {
+    ) -> Result<()> {
         let follow_enabled = self.state.follow_enabled;
         let blk = img.block_size as usize;
         debug_assert_eq!(buf.len() % blk, 0);
         let total_pages = (buf.len() / blk) as u64;
         let mut idx = 0u64;
         let mut pending: Option<PageReadSource> = None;
+        let mut img = Some(img);
 
         while idx < total_pages {
+            let mut guard = match img.take() {
+                Some(g) => g,
+                None => {
+                    let g = read_unpoison(&self.img.inner);
+                    g.check_reads_allowed()?;
+                    // A concurrent local write may have changed the next run's mapping.
+                    pending = None;
+                    g
+                }
+            };
             let first_page = start_page + idx;
             let src = match pending.take() {
                 Some(s) => s,
                 None => {
                     let (reacquired, s) = self.resolve_read_source_unlocked(
-                        img,
+                        guard,
                         Some((page_guards, first_page * blk as u64, lock_end, policy)),
                         first_page,
                         follow_enabled,
                     )?;
-                    img = reacquired;
+                    guard = reacquired;
                     s
                 }
             };
             let mut run = 1u64;
             while idx + run < total_pages {
-                if (first_page + run) / u64::from(img.chunk_blocks)
-                    != first_page / u64::from(img.chunk_blocks)
+                if (first_page + run) / u64::from(guard.chunk_blocks)
+                    != first_page / u64::from(guard.chunk_blocks)
                 {
                     break;
                 }
                 let Some(next_src) =
-                    img.resolve_read_source_cached(first_page + run, follow_enabled)?
+                    guard.resolve_read_source_cached(first_page + run, follow_enabled)?
                 else {
                     // Cache miss on the next page's shared map: finish the current
                     // run first and resolve that page unlocked on the next iteration.
@@ -3338,27 +3457,30 @@ impl ExportSession {
             }
 
             let dst = &mut buf[(idx as usize) * blk..((idx + run) as usize) * blk];
-            let bytes = run * u64::from(img.block_size);
-            let mut from_parent = false;
             match src {
                 PageReadSource::Zero => {
                     dst.fill(0);
                     for i in 0..run {
                         let start = i as usize * blk;
-                        img.verify_logical_page(first_page + i, &dst[start..start + blk], policy)?;
+                        guard.verify_logical_page(
+                            first_page + i,
+                            &dst[start..start + blk],
+                            policy,
+                        )?;
                     }
+                    img = Some(guard);
                 }
                 PageReadSource::SharedZero => {
                     dst.fill(0);
-                    if img.data_verify && policy != VerifyPolicy::Off {
+                    if guard.data_verify && policy != VerifyPolicy::Off {
                         let mut all_cached = true;
                         for i in 0..run {
-                            let (c, l) = img.split_page(first_page + i)?;
+                            let (c, l) = guard.split_page(first_page + i)?;
                             if let Some(expected) =
-                                img.try_cached_shared_meta_u32(c, l, META_KIND_SHARED_CRC)
+                                guard.try_cached_shared_meta_u32(c, l, META_KIND_SHARED_CRC)
                             {
                                 let start = i as usize * blk;
-                                img.verify_crc_value(
+                                guard.verify_crc_value(
                                     first_page + i,
                                     &dst[start..start + blk],
                                     expected,
@@ -3370,11 +3492,13 @@ impl ExportSession {
                                 break;
                             }
                         }
-                        if !all_cached {
-                            let sr = img
+                        if all_cached {
+                            img = Some(guard);
+                        } else {
+                            let sr = guard
                                 .shared_reader()
                                 .expect("PageReadSource::SharedZero requires SharedReader");
-                            drop(img);
+                            drop(guard);
                             *page_guards = PageGuards::None;
                             for i in 0..run {
                                 let start = i as usize * blk;
@@ -3392,68 +3516,33 @@ impl ExportSession {
                                     policy,
                                 );
                             }
-                            img = read_unpoison(&self.img.inner);
-                            img.check_reads_allowed()?;
-                            pending = None;
                         }
+                    } else {
+                        img = Some(guard);
                     }
                 }
                 PageReadSource::Local(start_blk) => {
-                    img.charge_local_read(bytes)?;
-                    pread_blocks(
-                        img.local_fd.as_raw_fd(),
-                        img.data_begin_for_page(first_page)?,
-                        start_blk,
-                        run as u32,
-                        img.block_size,
-                        dst,
-                    )
-                    .map_err(|e| Error::from_io(&format!("pread {}", img.name), e))?;
-                    for i in 0..run {
-                        let start = i as usize * blk;
-                        img.verify_logical_page(first_page + i, &dst[start..start + blk], policy)?;
-                    }
+                    let snap = guard.snapshot_local_read(first_page, run as u32, policy)?;
+                    drop(guard);
+                    self.read_local_unlocked(
+                        &snap, first_page, start_blk, run as u32, dst, policy,
+                    )?;
                 }
                 PageReadSource::BaseOrLocal(start_blk) => {
-                    if img.try_read_base_run(first_page, start_blk, run as u32, dst, policy)? {
-                        from_parent = true;
-                    } else {
-                        img.charge_local_read(bytes)?;
-                        pread_blocks(
-                            img.local_fd.as_raw_fd(),
-                            img.data_begin_for_page(first_page)?,
-                            start_blk,
-                            run as u32,
-                            img.block_size,
-                            dst,
-                        )
-                        .map_err(|e| Error::from_io(&format!("pread {}", img.name), e))?;
-                    }
-                    for i in 0..run {
-                        let start = i as usize * blk;
-                        if from_parent {
-                            img.verify_logical_page_from(
-                                first_page + i,
-                                &dst[start..start + blk],
-                                policy,
-                                "parent",
-                            )?;
-                        } else {
-                            img.verify_logical_page(
-                                first_page + i,
-                                &dst[start..start + blk],
-                                policy,
-                            )?;
-                        }
-                    }
+                    let snap = guard.snapshot_local_read(first_page, run as u32, policy)?;
+                    let base_snap = guard.snapshot_base_read(run as u32);
+                    drop(guard);
+                    self.read_base_or_local_unlocked(
+                        &snap, base_snap, first_page, start_blk, run as u32, dst, policy,
+                    )?;
                 }
                 PageReadSource::Shared(start_blk) => {
-                    let sr = img
+                    let sr = guard
                         .shared_reader()
                         .expect("PageReadSource::Shared requires SharedReader");
                     // Release both locks across shared throttling, data read,
                     // and shared CRC fetch/verification.
-                    drop(img);
+                    drop(guard);
                     *page_guards = PageGuards::None;
                     sr.read_data(first_page, start_blk, dst)?;
                     for i in 0..run {
@@ -3465,10 +3554,6 @@ impl ExportSession {
                         *page_guards =
                             self.lock_read_pages(next_off, (lock_end - next_off) as usize, policy);
                     }
-                    img = read_unpoison(&self.img.inner);
-                    img.check_reads_allowed()?;
-                    // A concurrent local write may have changed the next run's mapping.
-                    pending = None;
                     if let Some(pages) = shared_pages.as_deref_mut() {
                         for i in 0..run {
                             pages.push(first_page + i);
@@ -3478,7 +3563,7 @@ impl ExportSession {
             }
             idx += run;
         }
-        Ok(img)
+        Ok(())
     }
 
     fn preload_shared_alloc_page(&self, chunk: usize, local_page: usize) -> Result<()> {
@@ -3755,6 +3840,7 @@ pub struct ImageEntry {
     pub inner: RwLock<Image>,
     data_io: Arc<LocalDataIo>,
     storage: Arc<StorageRateLimit>,
+    fence_flags: Arc<AtomicU8>,
     ratelimit: RwLimit,
     page_locks: Vec<RwLock<()>>,
     flush_gate: Mutex<FlushGate>,
@@ -3768,6 +3854,7 @@ pub struct ImageEntry {
 fn new_entry(name: String, writable: bool, img: Image, ratelimit: RwLimit) -> Arc<ImageEntry> {
     let data_io = Arc::clone(&img.data_io);
     let storage = Arc::clone(&img.storage);
+    let fence_flags = Arc::clone(&img.fence_flags);
     let prealloc_disabled = Arc::clone(&img.prealloc_disabled);
     let prealloc_epoch = Arc::clone(&img.prealloc_epoch);
     Arc::new(ImageEntry {
@@ -3776,6 +3863,7 @@ fn new_entry(name: String, writable: bool, img: Image, ratelimit: RwLimit) -> Ar
         inner: RwLock::new(img),
         data_io,
         storage,
+        fence_flags,
         ratelimit,
         page_locks: (0..PAGE_LOCKS).map(|_| RwLock::new(())).collect(),
         flush_gate: Mutex::new(FlushGate {
@@ -5254,7 +5342,7 @@ impl ExportSession {
                 aligned_at = Some((pos, start_page));
                 let img = read_unpoison(&self.img.inner);
                 img.check_reads_allowed()?;
-                let _img = self.read_aligned_pages(
+                self.read_aligned_pages(
                     img,
                     &mut page_read_guards,
                     read_offset + read_len as u64,
@@ -12499,5 +12587,370 @@ mod tests {
         sess.pread(&mut buf, 0)
             .expect("read after outage recovery must not be starved by leaked tokens");
         assert_eq!(buf, page_data.as_slice());
+    }
+
+    #[test]
+    fn local_read_throttle_does_not_block_concurrent_write_zeroes_and_flush() {
+        use crate::ratelimit::{RwLimit, StorageRateLimit};
+        use std::sync::{mpsc, Barrier};
+        use std::time::{Duration, Instant};
+
+        let dir = TempDir::new("local-read-throttle-no-block");
+        let (local, shared) = make_overlay_pair_for_test(dir.path(), "vol", 1024 * 1024, 4096);
+        let local_fd = crate::io_util::open_path(
+            &local,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let shared_store =
+            Arc::new(crate::backend::overlay::shared::DirectoryShared::open(&shared).unwrap());
+        let mut state_inner = CubestorState::new(
+            local.to_string_lossy().into_owned(),
+            shared.to_string_lossy().into_owned(),
+            false,
+            local_fd,
+            shared_store,
+            false,
+            false,
+            0,
+        )
+        .unwrap();
+        // 1 IOPS on local read so the second read sleeps ~1s inside charge_request;
+        // local writes remain unlimited.
+        state_inner.install_limits(
+            RwLimit::unlimited(),
+            StorageRateLimit {
+                local: RwLimit::new(1, 0, 0, 0),
+                shared: RwLimit::unlimited(),
+            },
+        );
+        let state = Arc::new(state_inner);
+        let reader_sess = Arc::new(state.open_session("vol", false).unwrap());
+        let writer_sess = Arc::new(state.open_session("vol", false).unwrap());
+
+        // Seed pages 0..4 locally and flush.
+        for p in 0..4u64 {
+            let data = vec![0x10 + p as u8; 4096];
+            writer_sess.pwrite(&data, p * 4096).unwrap();
+        }
+        writer_sess.flush().unwrap();
+
+        // Exercise both aligned (`read_aligned_pages`) and unaligned (`read_single_page`)
+        // local reads while throttled.
+        for (case_idx, (read_off, read_len)) in [(0u64, 4096usize), (128u64, 256usize)]
+            .into_iter()
+            .enumerate()
+        {
+            if case_idx == 0 {
+                // Consume the initial 1-IOPS burst token so the next read sleeps ~1s.
+                let mut warm = vec![0u8; 4096];
+                reader_sess.pread(&mut warm, 0).unwrap();
+            }
+
+            let barrier = Arc::new(Barrier::new(2));
+            let read_done = Arc::new(AtomicBool::new(false));
+            let (done_tx, done_rx) = mpsc::channel();
+
+            let r_sess = Arc::clone(&reader_sess);
+            let r_bar = Arc::clone(&barrier);
+            let r_done = Arc::clone(&read_done);
+            let reader = std::thread::spawn(move || {
+                let mut buf = vec![0u8; read_len];
+                r_bar.wait();
+                r_sess.pread(&mut buf, read_off).unwrap();
+                r_done.store(true, Ordering::Release);
+                let _ = done_tx.send(buf);
+            });
+
+            barrier.wait();
+            let started = Instant::now();
+            // Concurrent pwrite (fresh + overwrite), write_zeroes, and flush on other pages
+            // all require `inner.write()` and must finish well before the ~1s throttled read.
+            let write_page = 10 + case_idx as u64;
+            let zero_page = 2 + case_idx as u64;
+            let payload = vec![0xA0 + case_idx as u8; 4096];
+            writer_sess.pwrite(&payload, write_page * 4096).unwrap();
+            writer_sess
+                .write_zeroes(4096, zero_page * 4096, false, false)
+                .unwrap();
+            writer_sess.flush().unwrap();
+            let write_elapsed = started.elapsed();
+
+            assert!(
+                !read_done.load(Ordering::Acquire),
+                "case {case_idx}: writer waited for throttled read ({write_elapsed:?})"
+            );
+            assert!(
+                write_elapsed < Duration::from_millis(500),
+                "case {case_idx}: concurrent write/zero/flush took too long: {write_elapsed:?}"
+            );
+
+            let read_buf = done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("throttled local read timed out");
+            reader.join().unwrap();
+            assert!(read_buf.iter().all(|&b| b == 0x10));
+        }
+    }
+
+    #[test]
+    fn base_follow_read_and_unlink_fallback_do_not_block_concurrent_writer() {
+        use crate::ratelimit::{RwLimit, StorageRateLimit};
+        use std::sync::{mpsc, Barrier};
+        use std::time::{Duration, Instant};
+
+        let dir = TempDir::new("base-follow-read-no-block");
+        let block = 4096u32;
+        let size = 1024 * 1024u64;
+        crate::backend::local::create(dir.path(), "parent", size, 0, block).unwrap();
+        {
+            let backend = crate::backend::local::LocalBackend::open(dir.path(), true).unwrap();
+            let psess = backend.open("parent", false).unwrap();
+            psess.pwrite(&vec![0x11u8; 4096], 0, IoFlags(0)).unwrap();
+            psess.pwrite(&vec![0x12u8; 4096], 4096, IoFlags(0)).unwrap();
+            psess.flush().unwrap();
+        }
+        crate::backend::local::clone(dir.path(), "parent", "child", 0, true).unwrap();
+        // Diverge parent page 0 so we can confirm reads follow the parent while alive.
+        poke_mapped_block(&dir.path().join("parent"), 0, 0x22);
+
+        let local_fd = crate::io_util::open_path(
+            dir.path(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let mut state_inner =
+            CubestorState::open_local(dir.path().to_string_lossy().into_owned(), local_fd, true)
+                .unwrap();
+        state_inner.install_limits(
+            RwLimit::unlimited(),
+            StorageRateLimit {
+                local: RwLimit::new(1, 0, 0, 0),
+                shared: RwLimit::unlimited(),
+            },
+        );
+        let state = Arc::new(state_inner);
+        let reader_sess = Arc::new(state.open_session("child", false).unwrap());
+        let writer_sess = Arc::new(state.open_session("child", false).unwrap());
+        assert!(read_unpoison(&reader_sess.img.inner)
+            .base_alive
+            .load(Ordering::Acquire));
+
+        // 1) Warm read consumes the 1-IOPS burst and verifies parent follow works.
+        let mut warm = vec![0u8; 4096];
+        reader_sess.pread(&mut warm, 0).unwrap();
+        assert!(warm.iter().all(|&b| b == 0x22));
+
+        // 2) Throttled parent follow read must not block concurrent pwrite on another page.
+        let barrier = Arc::new(Barrier::new(2));
+        let read_done = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = mpsc::channel();
+        let r_sess = Arc::clone(&reader_sess);
+        let r_bar = Arc::clone(&barrier);
+        let r_done = Arc::clone(&read_done);
+        let reader = std::thread::spawn(move || {
+            let mut buf = vec![0u8; 4096];
+            r_bar.wait();
+            r_sess.pread(&mut buf, 0).unwrap();
+            r_done.store(true, Ordering::Release);
+            let _ = done_tx.send(buf);
+        });
+
+        barrier.wait();
+        let started = Instant::now();
+        writer_sess.pwrite(&vec![0x77u8; 4096], 8 * 4096).unwrap();
+        let write_elapsed = started.elapsed();
+        assert!(
+            !read_done.load(Ordering::Acquire),
+            "writer waited for throttled parent follow read ({write_elapsed:?})"
+        );
+        assert!(
+            write_elapsed < Duration::from_millis(500),
+            "concurrent write during parent follow took too long: {write_elapsed:?}"
+        );
+        let followed = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("throttled parent follow read timed out");
+        reader.join().unwrap();
+        assert!(followed.iter().all(|&b| b == 0x22));
+
+        // 3) Unlink parent and trigger the 4096-read nlink check: fstat_fd detects
+        //    st_nlink == 0, deactivates base without holding inner across fstat/pread,
+        //    and falls back to child's local block (0x11) without blocking concurrent writes.
+        fs::remove_file(dir.path().join("parent")).unwrap();
+        read_unpoison(&reader_sess.img.inner)
+            .base_reads
+            .store(4095, Ordering::Relaxed);
+
+        let barrier2 = Arc::new(Barrier::new(2));
+        let read_done2 = Arc::new(AtomicBool::new(false));
+        let (done_tx2, done_rx2) = mpsc::channel();
+        let r_sess2 = Arc::clone(&reader_sess);
+        let r_bar2 = Arc::clone(&barrier2);
+        let r_done2 = Arc::clone(&read_done2);
+        let reader2 = std::thread::spawn(move || {
+            let mut buf = vec![0u8; 256];
+            r_bar2.wait();
+            // Unaligned single-page read hits `read_single_page`'s BaseOrLocal path.
+            r_sess2.pread(&mut buf, 64).unwrap();
+            r_done2.store(true, Ordering::Release);
+            let _ = done_tx2.send(buf);
+        });
+
+        barrier2.wait();
+        let started2 = Instant::now();
+        writer_sess.pwrite(&vec![0x88u8; 4096], 9 * 4096).unwrap();
+        let write_elapsed2 = started2.elapsed();
+        assert!(
+            !read_done2.load(Ordering::Acquire),
+            "writer waited for parent unlink fallback read ({write_elapsed2:?})"
+        );
+        assert!(
+            write_elapsed2 < Duration::from_millis(500),
+            "concurrent write during parent unlink fallback took too long: {write_elapsed2:?}"
+        );
+        let fallback = done_rx2
+            .recv_timeout(Duration::from_secs(5))
+            .expect("parent unlink fallback read timed out");
+        reader2.join().unwrap();
+        assert!(
+            fallback.iter().all(|&b| b == 0x11),
+            "expected local fallback bytes after parent unlink"
+        );
+        let img = read_unpoison(&reader_sess.img.inner);
+        assert!(!img.base_alive.load(Ordering::Acquire));
+        assert!(read_unpoison(&img.base).is_none());
+    }
+
+    #[test]
+    fn writearound_and_data_verify_concurrent_read_write_no_false_crc_or_deadlock() {
+        use std::sync::{mpsc, Barrier};
+        use std::time::Duration;
+
+        let dir = TempDir::new("writearound-verify-concurrent");
+        let (local, shared) =
+            make_overlay_pair_with_verify(dir.path(), "vol", 1024 * 1024, 4096, true);
+        let path = local.join("vol");
+        let mut info = file_header(&path);
+        info.local_cache_policy = LocalCachePolicy::WriteAround as u32;
+        let mut lh = [0u8; CUBESTOR_HEADER_SIZE];
+        info.store_local(&mut lh);
+        let f = OpenOptions::new().write(true).open(&path).unwrap();
+        pwrite_full(f.as_raw_fd(), &lh, info.local_header_begin).unwrap();
+
+        let local_fd = crate::io_util::open_path(
+            &local,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let shared_store =
+            Arc::new(crate::backend::overlay::shared::DirectoryShared::open(&shared).unwrap());
+        let state_inner = CubestorState::new(
+            local.to_string_lossy().into_owned(),
+            shared.to_string_lossy().into_owned(),
+            false,
+            local_fd,
+            shared_store,
+            false,
+            false,
+            0,
+        )
+        .unwrap();
+        state_inner
+            .verify_policy
+            .store(VerifyPolicy::Error as u8, Ordering::Release);
+        let state = Arc::new(state_inner);
+        let session = Arc::new(state.open_session("vol", false).unwrap());
+        assert_eq!(session.img.data_io.policy, LocalCachePolicy::WriteAround);
+
+        // Seed 16 pages with uniform byte patterns.
+        for p in 0..16u64 {
+            session
+                .pwrite(&vec![0x20 + p as u8; 4096], p * 4096)
+                .unwrap();
+        }
+        session.flush().unwrap();
+
+        let threads = 4usize; // 2 readers + 2 writers
+        let barrier = Arc::new(Barrier::new(threads));
+        let (done_tx, done_rx) = mpsc::channel();
+        let mut handles = Vec::with_capacity(threads);
+
+        for r in 0..2usize {
+            let s = Arc::clone(&session);
+            let b = Arc::clone(&barrier);
+            let tx = done_tx.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut aligned = vec![0u8; 4 * 4096];
+                let mut unaligned = vec![0u8; 2048];
+                b.wait();
+                for iter in 0..150usize {
+                    let base_page = ((iter + r * 3) % 9) as u64;
+                    s.pread(&mut aligned, base_page * 4096)
+                        .expect("aligned verified writearound read must not fail CRC");
+                    // Pages 0..12 are only written as full uniform pages or zeroed.
+                    for p in 0..4usize {
+                        let slice = &aligned[p * 4096..(p + 1) * 4096];
+                        let first = slice[0];
+                        assert!(
+                            slice.iter().all(|&byte| byte == first),
+                            "torn page observed under WriteAround + data_verify"
+                        );
+                    }
+                    let edge_off = ((iter + r) % 15) as u64 * 4096 + 512;
+                    s.pread(&mut unaligned, edge_off)
+                        .expect("unaligned verified writearound read must not fail CRC");
+                }
+                let _ = tx.send(());
+            }));
+        }
+
+        for w in 0..2usize {
+            let s = Arc::clone(&session);
+            let b = Arc::clone(&barrier);
+            let tx = done_tx.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut buf = vec![0u8; 4096];
+                b.wait();
+                for iter in 0..120usize {
+                    let page = ((iter + w * 5) % 12) as u64;
+                    let fill = 0x40 + ((iter + w * 17) % 120) as u8;
+                    if iter % 7 == 0 {
+                        // Partial-page RMW on pages 12..16 exercises `write_partial_page` -> `read_single_page`.
+                        let rmw_page = 12 + ((iter + w) % 4) as u64;
+                        s.pwrite(&[fill; 512], rmw_page * 4096 + 256).unwrap();
+                    } else if iter % 11 == 0 {
+                        s.write_zeroes(4096, page * 4096, false, false).unwrap();
+                    } else {
+                        buf.fill(fill);
+                        s.pwrite(&buf, page * 4096).unwrap();
+                    }
+                    if iter % 30 == 0 {
+                        s.flush().unwrap();
+                    }
+                }
+                let _ = tx.send(());
+            }));
+        }
+        drop(done_tx);
+
+        for _ in 0..threads {
+            done_rx
+                .recv_timeout(Duration::from_secs(15))
+                .expect("concurrent WriteAround + data_verify test deadlocked or timed out");
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(
+            read_unpoison(&session.img.inner)
+                .fence_flags
+                .load(Ordering::Acquire),
+            0,
+            "volume must not be fenced"
+        );
     }
 }
