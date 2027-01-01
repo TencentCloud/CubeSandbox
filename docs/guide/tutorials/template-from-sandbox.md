@@ -47,11 +47,19 @@ cubemastercli tpl commit \
   --file template-request.json
 ```
 
-Here, `--file` does **not** copy a file into the template, nor does it modify only the fields present in the JSON document. The request in the file **completely replaces** the original create request restored by CubeMaster; the two requests are not merged. For example, if the file omits the original containers, startup command, environment variables, or exposed ports, those settings are not preserved automatically and the resulting template may not start as expected.
+Here, `--file` does **not** copy a file into the template, nor does it modify only the fields present in the JSON document. For ordinary settings, the request in the file **replaces** the source sandbox request. If the file omits the original containers, startup command, environment variables, or exposed ports, those settings are not preserved automatically and the resulting template may not start as expected.
 
-CubeMaster still reads the source sandbox's persisted create request when `--file` is used, so template-managed QoS settings can be carried over. If that record cannot be read, the commit fails instead of producing a template without its QoS ceilings.
+`--file` is not a safe round trip of `tpl info --include-request` or `tpl render`. Those public responses hide credentials. When `--file` is used, the file still replaces ordinary settings, but CubeMaster reads the source sandbox request and keeps these values aligned with that sandbox:
 
-Do not set the internal `cube.master.net` or `cube.master.blk.qos` annotations in the file. They are template-managed and caller-supplied values are rejected; configure QoS through the template `qos` field instead.
+- Template-managed QoS annotations are copied from the source sandbox. If that record cannot be read, the commit fails.
+- CPU and memory hotplug ceilings are copied from the source sandbox so they still match the captured VM.
+- If a container still names the same rootfs artifact ID, the omitted download URL and token are restored from the source sandbox. If the artifact ID is present but the download URL is still missing, the commit fails.
+- If a container still names the same image and its image token is empty, the source sandbox image token is restored.
+- If any L7 inject secret on an `allow` rule is empty, the commit fails. Put the secret back in the file, or omit `--file` to keep the source sandbox request unchanged.
+
+Do not use a public `create_request` as `--file` unless you have restored every inject secret yourself.
+
+Do not set the internal `cube.master.net`, `cube.master.blk.qos`, or `cube.master.rootfs.artifact.{url,token,direct_url}` annotations in the file. They are managed by CubeMaster and caller-supplied values are rejected; configure QoS through the template `qos` field instead.
 
 The following `template-request.json` is a simplified example that only illustrates the field structure:
 

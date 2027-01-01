@@ -175,6 +175,25 @@ var TemplateManagedQosAnnotationKeys = []string{
 	CubeAnnotationsBlkQos,
 }
 
+// TemplateManagedArtifactDownloadAnnotationKeys lists internal rootfs artifact
+// download annotations owned by CubeMaster. Commit overrides reject
+// caller-supplied values so callers cannot redirect artifact fetches or
+// pair a custom URL with the source sandbox's download token.
+var TemplateManagedArtifactDownloadAnnotationKeys = []string{
+	CubeAnnotationRootfsArtifactToken,
+	CubeAnnotationRootfsArtifactURL,
+	CubeAnnotationRootfsArtifactDirectURL,
+}
+
+// TemplateSecretAnnotationKeys lists credential-bearing annotations that must
+// be removed from public responses and masked in request logs.
+var TemplateSecretAnnotationKeys = []string{
+	CubeAnnotationRootfsArtifactToken,
+	CubeAnnotationRootfsArtifactURL,
+	CubeAnnotationRootfsArtifactDirectURL,
+	CubeAnnotationsImageToken,
+}
+
 const (
 	CubeAnnotationsUseNetFileCache = "cube.instance.use_netfile_cache"
 	CubeAnnotationCollectMemOnExit = "cube.instance.collect_memory"

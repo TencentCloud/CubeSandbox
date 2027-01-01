@@ -638,6 +638,16 @@ func createSnapshot(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 			},
 		}
 	}
+	snapshot, err := snapshotResourceFromInfo(snapshotInfo)
+	if err != nil {
+		rt.RetCode = int64(errorcode.ErrorCode_MasterInternalError)
+		return &snapshotResponse{
+			Res: &types.Res{
+				RequestID: requestID,
+				Ret:       &types.Ret{RetCode: int(errorcode.ErrorCode_MasterInternalError), RetMsg: "failed to sanitize response"},
+			},
+		}
+	}
 	rt.RequestID = requestID
 	rt.RetCode = int64(errorcode.ErrorCode_Success)
 	telemetry.SetAttrs(r.Context(),
@@ -649,7 +659,7 @@ func createSnapshot(r *http.Request, rt *CubeLog.RequestTrace) interface{} {
 			RequestID: requestID,
 			Ret:       &types.Ret{RetCode: int(errorcode.ErrorCode_Success), RetMsg: "success"},
 		},
-		Snapshot:  snapshotResourceFromInfo(snapshotInfo),
+		Snapshot:  snapshot,
 		Operation: operationResourceFromInfo(snapshotOperationInfoFromJob(info)),
 	}
 }
@@ -680,7 +690,14 @@ func getSnapshot(r *http.Request, rt *CubeLog.RequestTrace, snapshotID string) i
 		}
 		for i := range infos {
 			item := infos[i]
-			rsp.Data = append(rsp.Data, snapshotResourceFromInfo(&item))
+			resource, err := snapshotResourceFromInfo(&item)
+			if err != nil {
+				rt.RetCode = int64(errorcode.ErrorCode_MasterInternalError)
+				return &snapshotListResponse{
+					Res: &types.Res{RequestID: requestID, Ret: &types.Ret{RetCode: int(errorcode.ErrorCode_MasterInternalError), RetMsg: "failed to sanitize response"}},
+				}
+			}
+			rsp.Data = append(rsp.Data, resource)
 		}
 		rt.RequestID = requestID
 		rt.RetCode = int64(errorcode.ErrorCode_Success)
@@ -695,11 +712,18 @@ func getSnapshot(r *http.Request, rt *CubeLog.RequestTrace, snapshotID string) i
 			Res: &types.Res{RequestID: requestID, Ret: &types.Ret{RetCode: code, RetMsg: err.Error()}},
 		}
 	}
+	snapshot, err := snapshotResourceFromInfo(info)
+	if err != nil {
+		rt.RetCode = int64(errorcode.ErrorCode_MasterInternalError)
+		return &snapshotResponse{
+			Res: &types.Res{RequestID: requestID, Ret: &types.Ret{RetCode: int(errorcode.ErrorCode_MasterInternalError), RetMsg: "failed to sanitize response"}},
+		}
+	}
 	rt.RequestID = requestID
 	rt.RetCode = int64(errorcode.ErrorCode_Success)
 	return &snapshotResponse{
 		Res:      &types.Res{RequestID: requestID, Ret: &types.Ret{RetCode: int(errorcode.ErrorCode_Success), RetMsg: "success"}},
-		Snapshot: snapshotResourceFromInfo(info),
+		Snapshot: snapshot,
 	}
 }
 
@@ -878,9 +902,13 @@ func snapshotOperationInfoFromJob(info *types.TemplateImageJobInfo) *templatecen
 	}
 }
 
-func snapshotResourceFromInfo(info *templatecenter.SnapshotInfo) *snapshotResource {
+func snapshotResourceFromInfo(info *templatecenter.SnapshotInfo) (*snapshotResource, error) {
 	if info == nil {
-		return nil
+		return nil, nil
+	}
+	createReq, err := sanitizeTemplateCreateRequest(info.CreateRequest)
+	if err != nil {
+		return nil, err
 	}
 	return &snapshotResource{
 		SnapshotID:                info.SnapshotID,
@@ -903,8 +931,8 @@ func snapshotResourceFromInfo(info *templatecenter.SnapshotInfo) *snapshotResour
 		RuntimeRefCount:           info.RuntimeRefCount,
 		RuntimeRefSandboxes:       append([]string(nil), info.RuntimeRefSandboxes...),
 		Replicas:                  append([]templatecenter.ReplicaStatus(nil), info.Replicas...),
-		CreateRequest:             sanitizeTemplateCreateRequest(info.CreateRequest),
-	}
+		CreateRequest:             createReq,
+	}, nil
 }
 
 func operationResourceFromInfo(info *templatecenter.SnapshotOperationInfo) *operationResource {

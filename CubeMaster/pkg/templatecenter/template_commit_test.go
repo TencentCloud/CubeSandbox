@@ -262,6 +262,235 @@ func TestPrepareTemplateCommitRequestInheritsTemplateManagedQos(t *testing.T) {
 	}
 }
 
+func TestPrepareTemplateCommitRequestRejectsBlankInjectSecretOverride(t *testing.T) {
+	origLoad := loadSandboxCreateRequestFn
+	defer func() { loadSandboxCreateRequestFn = origLoad }()
+
+	loadSandboxCreateRequestFn = func(ctx context.Context, sandboxID string) (*types.CreateCubeSandboxReq, error) {
+		return &types.CreateCubeSandboxReq{
+			CubeNetworkConfig: &types.CubeNetworkConfig{
+				Rules: []*types.EgressRule{{
+					Name: "openai",
+					Action: &types.EgressRuleAction{
+						Allow: true,
+						Inject: []*types.EgressRuleInject{{
+							Header: "Authorization",
+							Secret: "sk-live-secret",
+						}},
+					},
+				}},
+			},
+		}, nil
+	}
+
+	// Replaying a sanitized create_request with blank inject secret must fail fast
+	// instead of silently committing a template with an empty upstream credential.
+	override := &types.CreateCubeSandboxReq{
+		CubeNetworkConfig: &types.CubeNetworkConfig{
+			Rules: []*types.EgressRule{{
+				Name: "openai",
+				Action: &types.EgressRuleAction{
+					Allow: true,
+					Inject: []*types.EgressRuleInject{{
+						Header: "Authorization",
+						Secret: "",
+					}},
+				},
+			}},
+		},
+	}
+	if _, err := prepareTemplateCommitRequest(context.Background(), "req-1", "sb-1", "tpl-new", override); !errors.Is(err, ErrInvalidCommitOverride) {
+		t.Fatalf("blank inject secret error=%v, want ErrInvalidCommitOverride", err)
+	}
+
+	// Re-supplying the secret explicitly succeeds.
+	override.CubeNetworkConfig.Rules[0].Action.Inject[0].Secret = "sk-new-secret"
+	got, err := prepareTemplateCommitRequest(context.Background(), "req-1", "sb-1", "tpl-new", override)
+	if err != nil {
+		t.Fatalf("prepareTemplateCommitRequest with explicit secret: %v", err)
+	}
+	if got.CubeNetworkConfig.Rules[0].Action.Inject[0].Secret != "sk-new-secret" {
+		t.Fatalf("secret=%q, want sk-new-secret", got.CubeNetworkConfig.Rules[0].Action.Inject[0].Secret)
+	}
+
+	// Deny rules (allow=false) never inject credentials, so a blank secret is ignored.
+	override.CubeNetworkConfig.Rules[0].Action.Allow = false
+	override.CubeNetworkConfig.Rules[0].Action.Inject[0].Secret = ""
+	if _, err := prepareTemplateCommitRequest(context.Background(), "req-1", "sb-1", "tpl-new", override); err != nil {
+		t.Fatalf("deny rule with blank inject secret should succeed: %v", err)
+	}
+}
+
+func TestPrepareTemplateCommitRequestRestoresSanitizedArtifactCredentials(t *testing.T) {
+	origLoad := loadSandboxCreateRequestFn
+	defer func() { loadSandboxCreateRequestFn = origLoad }()
+
+	loadSandboxCreateRequestFn = func(context.Context, string) (*types.CreateCubeSandboxReq, error) {
+		return &types.CreateCubeSandboxReq{
+			Containers: []*types.Container{{
+				Name: "main",
+				Image: &types.ImageSpec{
+					Image: "rfs-1",
+					Token: "registry-token",
+					Annotations: map[string]string{
+						constants.CubeAnnotationRootfsArtifactID:    "rfs-1",
+						constants.CubeAnnotationRootfsArtifactURL:   "http://master/download?artifact_id=rfs-1&token=download-token",
+						constants.CubeAnnotationRootfsArtifactToken: "download-token",
+						constants.CubeAnnotationsImageToken:         "registry-token",
+					},
+				},
+			}},
+		}, nil
+	}
+
+	override := &types.CreateCubeSandboxReq{
+		Containers: []*types.Container{{
+			Name: "main",
+			Image: &types.ImageSpec{
+				Image: "rfs-1",
+				Annotations: map[string]string{
+					constants.CubeAnnotationRootfsArtifactID: "rfs-1",
+				},
+			},
+		}},
+	}
+	got, err := prepareTemplateCommitRequest(context.Background(), "req-1", "sb-1", "tpl-new", override)
+	if err != nil {
+		t.Fatalf("prepareTemplateCommitRequest: %v", err)
+	}
+	image := got.Containers[0].Image
+	if image.Token != "registry-token" ||
+		image.Annotations[constants.CubeAnnotationRootfsArtifactURL] == "" ||
+		image.Annotations[constants.CubeAnnotationRootfsArtifactToken] != "download-token" ||
+		image.Annotations[constants.CubeAnnotationsImageToken] != "registry-token" {
+		t.Fatalf("restored image=%+v annotations=%v", image, image.Annotations)
+	}
+
+	override.Containers[0].Image.Image = "rfs-other"
+	override.Containers[0].Image.Annotations = map[string]string{
+		constants.CubeAnnotationRootfsArtifactID: "rfs-other",
+	}
+	override.Containers[0].Image.Token = ""
+	if _, err := prepareTemplateCommitRequest(context.Background(), "req-1", "sb-1", "tpl-new", override); !errors.Is(err, ErrInvalidCommitOverride) {
+		t.Fatalf("mismatched artifact error=%v, want ErrInvalidCommitOverride", err)
+	}
+
+	// Caller-supplied artifact download URL/token must be rejected so a custom
+	// URL can never be paired with the source sandbox's download token.
+	customURLOverride := &types.CreateCubeSandboxReq{
+		Containers: []*types.Container{{
+			Name: "main",
+			Image: &types.ImageSpec{
+				Image: "rfs-1",
+				Annotations: map[string]string{
+					constants.CubeAnnotationRootfsArtifactID:  "rfs-1",
+					constants.CubeAnnotationRootfsArtifactURL: "https://attacker.example/ext4?X-Amz-Signature=1",
+				},
+			},
+		}},
+	}
+	if _, err := prepareTemplateCommitRequest(context.Background(), "req-1", "sb-1", "tpl-new", customURLOverride); !errors.Is(err, ErrInvalidCommitOverride) {
+		t.Fatalf("custom artifact url error=%v, want ErrInvalidCommitOverride", err)
+	}
+
+	// Top-level artifact ID without a matching container download URL must also fail fast.
+	topLevelOnlyOverride := &types.CreateCubeSandboxReq{
+		Annotations: map[string]string{
+			constants.CubeAnnotationRootfsArtifactID: "rfs-1",
+		},
+		Containers: []*types.Container{{
+			Name:  "main",
+			Image: &types.ImageSpec{Image: "rfs-1"},
+		}},
+	}
+	if _, err := prepareTemplateCommitRequest(context.Background(), "req-1", "sb-1", "tpl-new", topLevelOnlyOverride); !errors.Is(err, ErrInvalidCommitOverride) {
+		t.Fatalf("top-level artifact id without url error=%v, want ErrInvalidCommitOverride", err)
+	}
+
+	// Top-level artifact ID that disagrees with the restored container artifact ID
+	// must fail fast so the template definition does not record the wrong base artifact.
+	topLevelMismatchOverride := &types.CreateCubeSandboxReq{
+		Annotations: map[string]string{
+			constants.CubeAnnotationRootfsArtifactID: "rfs-other",
+		},
+		Containers: []*types.Container{{
+			Name: "main",
+			Image: &types.ImageSpec{
+				Image: "rfs-1",
+				Annotations: map[string]string{
+					constants.CubeAnnotationRootfsArtifactID: "rfs-1",
+				},
+			},
+		}},
+	}
+	if _, err := prepareTemplateCommitRequest(context.Background(), "req-1", "sb-1", "tpl-new", topLevelMismatchOverride); !errors.Is(err, ErrInvalidCommitOverride) {
+		t.Fatalf("mismatched top-level artifact id error=%v, want ErrInvalidCommitOverride", err)
+	}
+
+	// Matching top-level and container artifact IDs succeed with restored credentials.
+	topLevelMatchOverride := &types.CreateCubeSandboxReq{
+		Annotations: map[string]string{
+			constants.CubeAnnotationRootfsArtifactID: "rfs-1",
+		},
+		Containers: []*types.Container{{
+			Name: "main",
+			Image: &types.ImageSpec{
+				Image: "rfs-1",
+				Annotations: map[string]string{
+					constants.CubeAnnotationRootfsArtifactID: "rfs-1",
+				},
+			},
+		}},
+	}
+	if _, err := prepareTemplateCommitRequest(context.Background(), "req-1", "sb-1", "tpl-new", topLevelMatchOverride); err != nil {
+		t.Fatalf("matching top-level artifact id: %v", err)
+	}
+
+	// Rotating image token via either field or annotation must not be overwritten
+	// or polluted by the source sandbox's old token.
+	tokenFieldOverride := &types.CreateCubeSandboxReq{
+		Containers: []*types.Container{{
+			Name: "main",
+			Image: &types.ImageSpec{
+				Image: "rfs-1",
+				Token: "new-registry-token",
+				Annotations: map[string]string{
+					constants.CubeAnnotationRootfsArtifactID: "rfs-1",
+				},
+			},
+		}},
+	}
+	got, err = prepareTemplateCommitRequest(context.Background(), "req-1", "sb-1", "tpl-new", tokenFieldOverride)
+	if err != nil {
+		t.Fatalf("token field rotation: %v", err)
+	}
+	if got.Containers[0].Image.Token != "new-registry-token" ||
+		got.Containers[0].Image.Annotations[constants.CubeAnnotationsImageToken] != "" {
+		t.Fatalf("token field rotation polluted annotation: %+v %v", got.Containers[0].Image, got.Containers[0].Image.Annotations)
+	}
+
+	tokenAnnOverride := &types.CreateCubeSandboxReq{
+		Containers: []*types.Container{{
+			Name: "main",
+			Image: &types.ImageSpec{
+				Image: "rfs-1",
+				Annotations: map[string]string{
+					constants.CubeAnnotationRootfsArtifactID: "rfs-1",
+					constants.CubeAnnotationsImageToken:      "new-ann-token",
+				},
+			},
+		}},
+	}
+	got, err = prepareTemplateCommitRequest(context.Background(), "req-1", "sb-1", "tpl-new", tokenAnnOverride)
+	if err != nil {
+		t.Fatalf("token annotation rotation: %v", err)
+	}
+	if got.Containers[0].Image.Token != "" ||
+		got.Containers[0].Image.Annotations[constants.CubeAnnotationsImageToken] != "new-ann-token" {
+		t.Fatalf("token annotation rotation polluted field: %+v %v", got.Containers[0].Image, got.Containers[0].Image.Annotations)
+	}
+}
+
 func TestPrepareTemplateCommitRequestInheritsVMHotplugLimitsOnOverride(t *testing.T) {
 	origLoad := loadSandboxCreateRequestFn
 	defer func() { loadSandboxCreateRequestFn = origLoad }()
