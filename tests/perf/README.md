@@ -18,9 +18,11 @@
 make -C examples/cube-bench
 ```
 
-4.x 测试需要 `python3-venv`，脚本会在临时虚拟环境中安装本仓库的 Python SDK。运行机还需要能访问 CubeAPI、CubeProxy 和 CubeMaster，并安装 `cubemastercli`。4.7 还需在控制节点运行，以通过本机 Docker MySQL 容器（默认 `CUBE_MYSQL_CONTAINER=cube-sandbox-mysql`）观察每个保存记录的 `remote_status`；未设置 `CUBE_BENCH_STATEFUL_NODE_IP` 时运行第 4 章会自动跳过 4.7，结果明细会写入与报告同目录的 `*-stateful-save.json`。若需采集 `Local capture` 真实本地捕获耗时，请在被测计算节点的 Cubelet 环境中显式设置 `CUBE_LOCAL_CAPTURE_TIMING_DIR`（例如 `/run/cube-local-capture-timings`），并按需通过 `CUBE_BENCH_LOCAL_CAPTURE_TIMING_DIR` 指定读取目录；未启用、远端节点不可本地访问或旧版 Cubelet 无记录时会自动留空，不会以 API 耗时替代。
+4.x 测试需要 `python3-venv`，脚本会在临时虚拟环境中安装本仓库的 Python SDK。运行机还需要能访问 CubeAPI、CubeProxy 和 CubeMaster，并安装 `cubemastercli`、`cubeopscli` 和 `jq`。
 
-测试会创建大量沙箱。应按 `cubebench.sh` 文件开头的说明提高各 Cubelet 节点的 `host.quota`，否则结果可能受调度配额限制。
+4.7–4.9 是高负载 Cubestor workload 专项，默认运行和 `run 4` 均不包含它们。部署 CubeSandbox 时必须启用 Cubestor；Observability 可以不启用，但脚本运行机仍需能直接访问后文指定的 Cubestor `/metrics` endpoint。必须同时传入 `--has-workload --use-cubestor` 才能选择这些章节：`--has-workload` 表示确认运行高负载 workload，`--use-cubestor` 使 `cubemastercli tpl create-from-image` 自动追加 `--backend cubestor`。两个参数缺少任意一个都会在创建 template 前退出；创建完成后脚本还会校验实际 backend 必须为 `cubestor`。
+
+测试会创建大量沙箱。测试节点可能需要按 `cubebench.sh` 文件开头的说明提高各 Cubelet 节点的 `host.quota`；配额不足会使调度限制先于真实性能或容量上限出现。调整时应根据节点实际 CPU、内存和预留空间设置，并持续监控资源，避免为追求并发档位而触发宿主机 OOM。
 
 > **警告：** `run` 会在每项测试前删除集群所有节点上的全部现有沙箱，但不会删除模板。脚本默认要求交互确认；仅应在确认可清空的测试集群使用 `-y` 或 `CUBE_BENCH_YES=1`。
 
@@ -31,14 +33,17 @@ make -C examples/cube-bench
 bash tests/perf/cubebench.sh help
 bash tests/perf/cubebench.sh sections
 
-# 执行全部测试（执行前交互确认）
+# 执行默认测试 3.2–4.6（执行前交互确认；不包含 4.7–4.9）
 bash tests/perf/cubebench.sh
 
 # 仅测试 4.3“从快照创建沙箱”
 bash tests/perf/cubebench.sh run 4.3
 
-# 执行整个第 4 章；-y 跳过删除沙箱的确认
+# 执行第 4 章默认项目 4.1–4.6；-y 跳过删除沙箱的确认
 bash tests/perf/cubebench.sh run -y 4
+
+# 显式启用 Cubestor 高负载项目 4.7–4.9（需先按后文配置对应环境变量及 4.8/4.9 helper 镜像）
+bash tests/perf/cubebench.sh run --has-workload --use-cubestor 4.7 4.8 4.9
 
 # 将报告写到指定文件
 OUTPUT_MD=/tmp/cubebench-4.3.md \
@@ -48,7 +53,7 @@ OUTPUT_MD=/tmp/cubebench-4.3.md \
 # 多节点环境下若需统计上传字节数，请同时指定被测计算节点的 Cubestor /metrics 地址
 CUBE_BENCH_STATEFUL_NODE_IP=<compute-node-ip> \
   CUBE_BENCH_CUBESTOR_METRICS_URL=http://<compute-node-ip>:19092/metrics \
-  bash tests/perf/cubebench.sh run 4.7
+  bash tests/perf/cubebench.sh run --has-workload --use-cubestor 4.7
 ```
 
 多节点集群示例：
@@ -62,20 +67,70 @@ CUBE_PROXY_NODE_IP=21.130.247.183 \
 
 3.3 会读取运行机的内存数据，因此只适用于运行机本身就是 Cubelet 的单节点部署；多节点环境会跳过该项。
 
-4.8 和 4.9 测量跨节点恢复后的首次数据访问。两项测试会通过 `cubeopscli` 临时隔离目标节点之外的调度节点，只能在允许改变调度状态的专用集群运行；缺少必需环境变量或未设置 `CUBE_BENCH_ALLOW_NODE_ISOLATION=1` 时，运行第 4 章会自动跳过这两项。运行前应启用目标节点 Cubestor 指标、配置到 `CUBE_BENCH_TARGET_SSH` 的免密 SSH，确保沙箱镜像内含 C 编译器（`cc`），并提供存储后端探测 URL：
+### 4.7 有状态并发保存
+
+4.7 将全部沙箱固定到 `CUBE_BENCH_STATEFUL_NODE_IP`，分别以并发度 1、2、4、8、16 测量 Snapshot 和 Pause，共十个批次。测试必须在控制节点运行，以通过本机 Docker MySQL 容器（默认 `CUBE_MYSQL_CONTAINER=cube-sandbox-mysql`）观察保存记录的 `remote_status`。结果明细写入报告同目录的 `*-stateful-save.json`。
+
+每个沙箱会在计时前写入并 `fsync` 128 MiB 根盘数据，并保持 128 MiB 脏匿名内存。数据准备完成后，脚本先等待 Cubestor 写入计数器静默，再开始保存测量；批次清理完成后也会等待下一次性能静默窗口。因此准备和隔离等待均不计入结果。
+
+若需统计 Uploaded bytes，多节点环境必须将 `CUBE_BENCH_CUBESTOR_METRICS_URL` 指向被测计算节点的 Cubestor `/metrics`。若需采集真实 `Local capture` 耗时，应在该节点 Cubelet 环境设置 `CUBE_LOCAL_CAPTURE_TIMING_DIR`（例如 `/run/cube-local-capture-timings`），并按需通过 `CUBE_BENCH_LOCAL_CAPTURE_TIMING_DIR` 指定读取目录；未启用、远端目录不可访问或旧版 Cubelet 无记录时留空，不会用 API 耗时代替。
+
+> **存储警告：** 4.7 会产生 snapshot、pause package、template 和 Cubestor 后端对象。沙箱清理不等同于所有存储对象均已回收；测试完成后应检查报告末尾提示的残留 template/snapshot 及后端占用。存储空间不足时，必须在下一轮测试前及时清理。
+>
+> 4.8/4.9 每个档位会自动 kill 本档创建或恢复的沙箱，因此其临时 pause/checkpoint 数据应进入异步回收流程；但本次 `cubebench.sh` 创建的测试 template 不会自动删除。确认没有其他沙箱使用报告中的 Template ID 后，可执行 `cubemastercli tpl delete <template-id>` 释放 template 元数据、节点副本及关联后端制品。若运行异常遗留 snapshot，可先执行 `cubemastercli snapshot list` 查询其 ID，再执行 `cubemastercli snapshot delete <snapshot-id> [snapshot-id ...]`。删除是异步的，应等待 Cubestor 后端占用下降后再判断空间是否已经释放；不要直接删除存储后端对象，以免绕过引用和元数据清理。
+
+### 4.7–4.9 性能口径与隔离
+
+4.7、4.8、4.9 的性能数字会受到 template 基础镜像大小、文件布局和预置内容影响。正式对比应固定相同镜像及版本，优先使用官方 CubeSandbox 镜像；不同镜像基线的结果不应直接横向比较。
+
+4.6、4.8、4.9 的每个独立测量档位之前以及 4.7 开始之前，都会清空沙箱并等待性能静默窗口（等待结束后会再次确认集群沙箱数为 0）；提供 Cubestor metrics URL 时，要求后端读写字节计数器连续保持不变，无法在超时内静默则拒绝继续测量。4.7 内部在每批数据准备后及批次清理完成后，还会等待 `cubestor_backend_written_bytes_total` 连续保持不变（未配置节点 metrics URL 时退化为固定等待）。默认静默窗口为 5 秒、总超时 60 秒、采样间隔 1 秒，可分别通过 `CUBE_BENCH_QUIET_SECONDS`、`CUBE_BENCH_QUIET_TIMEOUT`、`CUBE_BENCH_QUIET_POLL_INTERVAL` 调整。4.6 没有节点 metrics URL，采用固定静默等待；这些清理和等待均不计入性能结果。
+
+### 4.8 / 4.9 跨节点恢复 workload
+
+4.8 和 4.9 测量跨节点恢复后的首次数据访问。source 与 target 必须满足跨节点恢复兼容性要求，包括 CPU/虚拟化能力、运行时和快照格式等；本 benchmark 不替代调度前兼容性筛选，正式测试前应先验证同一 workload 能从 source 成功恢复到 target。两项测试会通过 `cubeopscli` 临时隔离目标节点之外的调度节点，只能在允许改变调度状态的专用集群运行；即使已通过 `--has-workload --use-cubestor` 启用，若缺少必需环境变量或未设置 `CUBE_BENCH_ALLOW_NODE_ISOLATION=1`，脚本也会跳过这两项。
+
+4.8/4.9 必须能够从脚本运行机读取 target 节点的 Cubestor `/metrics`，并通过 `CUBE_BENCH_TARGET_METRICS_URL` 指定；这项要求与是否部署 Observability 无关。脚本用它确认档位前后端读写静默，并统计目标节点 `cubestor_backend_read_bytes_total`，无法读取或缺少指标时会拒绝测量。另需为 `CUBE_BENCH_TARGET_SSH` 配置到 target 的非交互 SSH（例如密钥认证且 `BatchMode=yes` 可成功）；SSH 只用于测试前的存储 RTT 和可用带宽探测，不参与正式恢复、首次读取及校验的计时窗口。运行前还应使用 `tests/perf/Dockerfile.resume-bench-helper` 构建包含 `/usr/local/libexec/cube-resume-workload` 的测试镜像。该 Dockerfile 默认基于国内 `sandbox-code:latest`，海外环境可通过 `BASE_IMAGE` 切换到国际镜像。正式可比测试不要使用可变的 `latest`，应将 `BASE_IMAGE` 固定到官方版本 tag 或 digest，并给派生镜像使用能追溯该版本的 tag：
 
 ```bash
-CUBE_NODES='source=10.0.0.11,target=10.0.0.12' \
+# 国内镜像
+sudo docker build -f tests/perf/Dockerfile.resume-bench-helper \
+  -t sandbox-code:resume-bench .
+
+# 国际镜像
+sudo docker build -f tests/perf/Dockerfile.resume-bench-helper \
+  --build-arg BASE_IMAGE=cube-sandbox-int.tencentcloudcr.com/cube-sandbox/sandbox-code:latest \
+  -t sandbox-code:resume-bench .
+```
+
+测试只使用镜像中的预编译 helper，不支持在 guest 内动态编译。`BASE_IMAGE` 同时决定 workload template 的基础大小和文件布局；为了保证报告可比性，应使用同一个官方镜像 tag 构建所有对比组，并在报告中保留 `Test Image`、`Template Backend` 和 `Repo Commit`。通过 `CUBE_TEMPLATE_IMAGE` 选择上述镜像，并提供存储后端探测 URL：
+
+必须列出全部已注册计算节点，而不只是 source/target：
+
+```bash
+CUBE_TEMPLATE_IMAGE=sandbox-code:resume-bench \
+CUBE_NODES='source=10.0.0.11,target=10.0.0.12,worker3=10.0.0.13' \
 CUBE_BENCH_SOURCE_NODE=source \
 CUBE_BENCH_TARGET_NODE=target \
 CUBE_BENCH_ALLOW_NODE_ISOLATION=1 \
 CUBE_BENCH_TARGET_METRICS_URL=http://10.0.0.12:19092/metrics \
 CUBE_BENCH_STORAGE_URL=https://storage.example.test/probe-object \
 CUBE_BENCH_TARGET_SSH=root@10.0.0.12 \
-  bash tests/perf/cubebench.sh run 4.8 4.9
+  bash tests/perf/cubebench.sh run --has-workload --use-cubestor 4.8 4.9
 ```
 
-4.8 分别对磁盘和内存执行并发度 1、2、4、8、16 的批量恢复（单沙箱 512 MiB 数据集、顺序读取 128 MiB）。4.9 固定单并发，分别访问磁盘 512 MiB 数据集（256 KiB `O_DIRECT`）和内存 1 GiB 数据集（4 KiB 页）的 5%、10%、20%、40%、80% 确定性随机子集；每档创建新检查点，以避免复用目标节点缓存。两项均使用单调时钟从首个恢复请求计时到最后一个校验完成，并记录包围该窗口的两次指标抓取之间 `cubestor_backend_read_bytes_total` 的增量；每档明细 JSON 写入与报告同目录的 `*-cross-resume-multi-*.json` / `*-cross-resume-range-*.json`，并单独记录两次抓取的前后开销。存储带宽和 RTT 由非交互 SSH 在目标节点上探测，不计入恢复窗口；带签名查询参数或凭据的 URL 不会写入结果文件。若需在单节点上采集同流程本地基线对照，可显式设置 `CUBE_BENCH_ALLOW_SAME_NODE=1`（要求 `CUBE_BENCH_SOURCE_NODE` 与 `CUBE_BENCH_TARGET_NODE` 解析到同一节点，脚本会透传 `--allow-same-node` 并在报告中标注同节点基线，明细写入 `*-same-resume-multi-*.json` / `*-same-resume-range-*.json` 且带有 `placement: "same-node"`）。
+运行前可先验证必要连通性（示例端口按部署调整）：
+
+```bash
+# target metrics 必须可读，并同时包含 Cubestor 后端读/写字节指标
+curl -fsS http://10.0.0.12:19092/metrics \
+  | grep -E '^cubestor_backend_(read|written)_bytes_total' \
+  | cut -d'{' -f1 | sort -u
+
+# target SSH 必须完全非交互；该通道仅供未计时的探测使用
+ssh -o BatchMode=yes -o ConnectTimeout=15 root@10.0.0.12 true
+```
+
+4.8 对磁盘和内存均执行并发度 1、2、4、8 的批量恢复，共八档（单沙箱 512 MiB 数据集、顺序读取 128 MiB）；两种资源均不执行并发度 16。4.9 固定单并发，分别访问磁盘 512 MiB 数据集（256 KiB `O_DIRECT`）和内存 1 GiB 数据集（4 KiB 页）的 5%、10%、20%、40%、80% 确定性随机子集。每档使用不同 seed 创建数据和访问顺序，避免后续档位重复读取前一档的确定性块集合；同时创建新检查点，并在档位前清空沙箱、确认目标节点 Cubestor 读写计数器静默。两项会确认非目标节点的调度隔离已经实际收敛，之后才在目标节点恢复。两项均使用单调时钟从首个恢复请求计时到最后一个校验完成，并记录包围该窗口的两次指标抓取之间 `cubestor_backend_read_bytes_total` 的增量；每档明细 JSON 写入与报告同目录的 `*-cross-resume-multi-*.json` / `*-cross-resume-range-*.json`，并单独记录两次抓取的前后开销。存储带宽和 RTT 由非交互 SSH 在目标节点上探测，不计入恢复窗口；带签名查询参数或凭据的 URL 不会写入结果文件。若需在单节点上采集同流程本地基线对照，可显式设置 `CUBE_BENCH_ALLOW_SAME_NODE=1`（要求 `CUBE_BENCH_SOURCE_NODE` 与 `CUBE_BENCH_TARGET_NODE` 解析到同一节点，脚本会透传 `--allow-same-node` 并在报告中标注同节点基线，明细写入 `*-same-resume-multi-*.json` / `*-same-resume-range-*.json` 且带有 `placement: "same-node"`）。
 
 完整环境变量和故障排查说明可执行 `help` 或查看 `cubebench.sh` 文件头部。
 

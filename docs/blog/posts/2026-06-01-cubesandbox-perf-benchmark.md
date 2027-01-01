@@ -50,7 +50,7 @@ All tests use sandboxes with the following spec:
 |------|--------|
 | Spec | 2 vCPU / 2 GiB memory |
 | Test Image | `cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:latest` |
-| Storage | CoW reflink (XFS, `/data/cubelet/storage/`) |
+| Storage (results below, sections 3.2–4.6) | CoW reflink (XFS, `/data/cubelet/storage/`) |
 | Memory Tracking | soft-dirty (`/proc/PID/clear_refs`) |
 
 Build the template before running any tests (use `cn` registry in China, `int` elsewhere):
@@ -110,16 +110,22 @@ Run the script from the repository root:
 bash tests/perf/cubebench.sh sections
 bash tests/perf/cubebench.sh help
 
-# Run every section; the report is written to /tmp/cubebench_<timestamp>.md
+# Run the default sections 3.2-4.6; the report is written to /tmp/cubebench_<timestamp>.md
 bash tests/perf/cubebench.sh
 
-# Run one section or all 4.x sections
+# Run one section or the default 4.x set (4.1-4.6)
 bash tests/perf/cubebench.sh run 4.3
 bash tests/perf/cubebench.sh run 4
+
+# Opt in to Cubestor workload sections only after setting their required environment;
+# see tests/perf/README.md for separate 4.7 and 4.8/4.9 runnable examples.
+bash tests/perf/cubebench.sh run --has-workload --use-cubestor 4.7 4.8 4.9
 
 # Choose the report path
 OUTPUT_MD=/tmp/cubebench.md bash tests/perf/cubebench.sh run 3.2 4.1
 ```
+
+Sections 4.7–4.9 are disabled by default and require both `--has-workload --use-cubestor`; the latter adds `--backend cubestor` when creating the benchmark template. Install CubeSandbox with Cubestor enabled; Observability is optional, but the benchmark host must directly read the target Cubestor metrics required by 4.8/4.9. Sections 4.8/4.9 also require building the prebuilt helper image from `tests/perf/Dockerfile.resume-bench-helper` and passing it via `CUBE_TEMPLATE_IMAGE`. The tested Cubelet nodes may need higher `host.quota`. Source and target must be compatible for cross-node restore. Configure non-interactive SSH to the target only for the untimed storage RTT/bandwidth probes—it is not part of the measured restore path. Their results are sensitive to base-image size and layout, so comparisons should pin the same official image version. Section 4.7 can leave snapshots, pause packages, templates, and Cubestor backend objects; inspect and remove them before the next run when storage is constrained.
 
 The defaults target a single-host deployment at `127.0.0.1`. For a cluster, specify the reachable service addresses and omit section 3.3, whose local `free(1)` measurement is meaningful only on a single-node deployment:
 

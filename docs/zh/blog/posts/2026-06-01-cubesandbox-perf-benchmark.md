@@ -50,7 +50,7 @@ CubeSandbox 面向 AI Agent 代码执行场景设计，极速冷启动和高并�
 |------|------|
 | 规格 | 2 vCPU / 2 GiB 内存 |
 | 测试镜像 | `cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:latest` |
-| 存储 | CoW reflink（XFS，`/data/cubelet/storage/`） |
+| 存储（本文 3.2～4.6 结果） | CoW reflink（XFS，`/data/cubelet/storage/`） |
 | 内存追踪 | soft-dirty（`/proc/PID/clear_refs`） |
 
 测试前需先制作模板（国内使用 `cn` 镜像仓库，境外使用 `int`）：
@@ -110,16 +110,22 @@ host:
 bash tests/perf/cubebench.sh sections
 bash tests/perf/cubebench.sh help
 
-# 执行全部测试；报告默认写入 /tmp/cubebench_<timestamp>.md
+# 执行默认测试 3.2～4.6；报告默认写入 /tmp/cubebench_<timestamp>.md
 bash tests/perf/cubebench.sh
 
-# 仅执行一个小节，或执行全部 4.x 小节
+# 仅执行一个小节，或执行默认 4.x 项目（4.1～4.6）
 bash tests/perf/cubebench.sh run 4.3
 bash tests/perf/cubebench.sh run 4
+
+# 配置各项目必需环境变量后，显式启用 Cubestor workload 项目；
+# 4.7 与 4.8/4.9 的完整可运行示例见 tests/perf/README.md。
+bash tests/perf/cubebench.sh run --has-workload --use-cubestor 4.7 4.8 4.9
 
 # 指定报告路径
 OUTPUT_MD=/tmp/cubebench.md bash tests/perf/cubebench.sh run 3.2 4.1
 ```
+
+4.7～4.9 默认关闭，必须同时使用 `--has-workload --use-cubestor`；后者会在创建测试模板时追加 `--backend cubestor`。部署时必须启用 Cubestor，Observability 可以不启用，但 4.8/4.9 的运行机必须能直接读取 target 的 Cubestor metrics。4.8/4.9 还需基于 `tests/perf/Dockerfile.resume-bench-helper` 构建预编译 helper 镜像，并通过 `CUBE_TEMPLATE_IMAGE` 指定。测试节点可能需要提高 Cubelet `host.quota`；source/target 必须兼容跨节点恢复。target 还需配置非交互 SSH，但它仅用于不计时的存储 RTT/带宽探测，不参与正式恢复路径。这些项目对基础镜像大小和文件布局敏感，正式对比应固定同一官方镜像版本。4.7 可能留下 snapshot、pause package、template 和 Cubestor 后端对象，存储空间紧张时应在下一轮测试前检查并清理。
 
 默认配置连接 `127.0.0.1` 上的单机部署。集群部署需指定可访问的服务地址，并跳过 3.3 节；该节通过本机的 `free(1)` 测量内存，只适用于单节点部署：
 
