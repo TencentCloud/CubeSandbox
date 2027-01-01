@@ -34,6 +34,7 @@ fn nvme_attach_lists_and_detaches_the_namespace() {
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     local::create(&root, "disk", 8 * 1024 * 1024, 0, 4096).unwrap();
+    local::create(&root, "ro-disk", 8 * 1024 * 1024, 0, 4096).unwrap();
     let backend = LocalBackend::open(&root, false).unwrap();
     let server = NvmeServer::start(
         NvmeConfig {
@@ -137,6 +138,26 @@ fn nvme_attach_lists_and_detaches_the_namespace() {
         device.trim_start_matches("/dev/")
     ))
     .exists());
+    // A repeated selector must not trigger a second writeback or disconnect.
+    let _ro_disconnect = Disconnect(nqn_for_export("ro-disk").unwrap());
+    let rw = cubestorcli(&conf, &["attach", "--name", "disk"]);
+    let ro = cubestorcli(&conf, &["attach", "--name", "ro-disk", "--readonly"]);
+    assert!(rw.status.success(), "{rw:?}");
+    assert!(ro.status.success(), "{ro:?}");
+    let rw = parse_device(&String::from_utf8_lossy(&rw.stdout));
+    let ro = parse_device(&String::from_utf8_lossy(&ro.stdout));
+    let detached = cubestorcli(
+        &conf,
+        &["detach", "--device", &rw, "--device", &ro, "--device", &rw],
+    );
+    assert!(detached.status.success(), "{detached:?}");
+    let output = String::from_utf8_lossy(&detached.stdout);
+    for path in [&rw, &ro] {
+        assert_eq!(output.matches(&format!("detached {path}")).count(), 1);
+        assert!(!Path::new("/sys/class/block")
+            .join(path.trim_start_matches("/dev/"))
+            .exists());
+    }
     drop(server);
     let _ = fs::remove_dir_all(&root);
 }
@@ -1124,6 +1145,74 @@ fn nbd_readonly_does_not_leak_across_device_reuse() {
         let out = cubestorcli(&conf, &["detach", "--device", &dev]);
         assert!(out.status.success(), "{out:?}");
         guard.attached = false;
+    }
+}
+
+#[test]
+#[ignore = "requires root and kernel nbd, nvme-fabrics, and ublk_drv"]
+fn detach_writes_back_without_flushing_across_frontends() {
+    for frontend in ["nbd", "nvme", "ublk"] {
+        let vol = format!("detach-{frontend}-{}", std::process::id());
+        let root = std::env::temp_dir().join(format!("cubestor-{vol}"));
+        fs::create_dir(&root).unwrap();
+        local::create(&root, &vol, 1 << 20, 0, 4096).unwrap();
+        let conf = root.join("cubestord.conf");
+        let ctl = root.join("cubestord.ctl");
+        let metrics = reserve_loopback_port();
+        fs::write(
+            &conf,
+            format!(
+                "[common]\ncontrol-socket = {}\nmetrics = true\nmetrics-listen = {metrics}\nlog-level = warn\n\
+                 [frontend]\ntype = {frontend}\nlisten = {}\nio-queues = 1\n\
+                 [backend]\ntype = local\ndir = {}\n",
+                ctl.display(),
+                reserve_loopback_port(),
+                root.display()
+            ),
+        )
+        .unwrap();
+        let mut guard = TestAttachCleanup {
+            conf: conf.clone(),
+            vol: vol.clone(),
+            attached: false,
+            ro_dev: None,
+            daemon: spawn_cubestord(&conf, &ctl),
+            root,
+        };
+        let ok = |args: &[&str]| {
+            let out = cubestorcli(&conf, args);
+            assert!(out.status.success(), "{frontend} {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let flushes = || read_prom_gauge(&metrics, "cubestor_backend_ops_total{op=\"flush\"}");
+        let dev = parse_device(&ok(&["attach", "--name", &vol]));
+        guard.attached = true;
+        // Positive control: explicit flush must reach the backend on this kernel.
+        let before = flushes();
+        ok(&["flush", "--device", &dev]);
+        assert!(flushes() > before, "{frontend}: missing explicit flush");
+
+        let mut file = fs::OpenOptions::new().write(true).open(&dev).unwrap();
+        file.write_all(&[0xa5; 4096]).unwrap();
+        drop(file);
+        let before = flushes();
+        ok(&["detach", "--name", &vol]);
+        guard.attached = false;
+        assert_eq!(flushes(), before, "{frontend}: detach issued FLUSH");
+
+        let ro = parse_device(&ok(&["attach", "--name", &vol, "--readonly"]));
+        guard.attached = true;
+        let mut buf = [0; 4096];
+        fs::File::open(&ro).unwrap().read_exact(&mut buf).unwrap();
+        assert_eq!(buf, [0xa5; 4096], "{frontend}: lost buffered write");
+        let before = flushes();
+        ok(&["detach", "--device", &ro]);
+        guard.attached = false;
+        assert_eq!(
+            flushes(),
+            before,
+            "{frontend}: read-only detach issued FLUSH"
+        );
     }
 }
 

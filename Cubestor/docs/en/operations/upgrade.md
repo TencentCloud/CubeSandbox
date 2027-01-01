@@ -2,6 +2,8 @@
 
 Replace both binaries as a pair. During a short daemon outage, NVMe can reconnect and ublk recovers via `USER_RECOVERY`; NBD cannot.
 
+Check scripts before upgrading. [`detach`](cubestorcli.md#detach) now waits for device writeback without issuing a cache flush and no longer accepts `--light`. For local durability, stop writers and verify that `cubestorcli flush --device PATH` succeeds before detaching. `flush --light` is unchanged.
+
 ## Replace binaries
 
 1. Send `SIGTERM` (or `SIGINT` / `SIGHUP`) to `cubestord` and wait until open writable volumes flush and the process exits. Confirm the listen port is free.

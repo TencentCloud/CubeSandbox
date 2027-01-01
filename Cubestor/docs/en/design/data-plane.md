@@ -149,6 +149,10 @@ The local write path updates metadata (allocation and delta bitmaps, optional CR
 
 ## Close
 
-On the last close of a dirty writable volume, both `local` and `overlay` normally request whole-file writeback (`SYNC_FILE_RANGE_WRITE`) without waiting for completion. Submission itself can stall. Close is not a durability barrier: a later writeback failure may go unreported, even on reopen, and may not set `WRITE_ERROR_SEEN`. Use explicit FLUSH or FUA when durability is required.
+On the last close of a dirty writable volume, both `local` and `overlay` normally request whole-file writeback (`SYNC_FILE_RANGE_WRITE`) without waiting for completion. Submission itself can stall. A clean volume needs no writeback request.
 
-In Emergency at close time, or during orderly shutdown with the volume still open, Cubestor uses `fdatasync` before releasing the file lock. It also falls back to this path for pending device stamps, recorded write errors or writeback submission failures. These paths can delay other work on the same worker. A close-time sync failure is not returned by NVMe detach.
+**Close is not a durability barrier.** `SYNC_FILE_RANGE_WRITE` does not force a filesystem journal commit. Even if data pages reach disk, a host crash can lose the file size or extent mappings needed to read them. A delayed writeback failure may go unreported on reopen and leave `WRITE_ERROR_SEEN` unset. Use explicit `FLUSH` or `FUA` when durability is required.
+
+Cubestor uses the synchronous flush path in Emergency, for pending device write stamps or recorded write errors, and if writeback submission fails. For dirty volumes this path waits for `fdatasync` before releasing the file lock and can delay other work on the same worker. Close-time sync failures may not reach `detach`.
+
+Orderly shutdown synchronously flushes writable volumes still in the open-volume cache when `begin_shutdown()` sets the shutdown flag. If the last close already removed a volume from the cache, shutdown does not revisit it or wait for its asynchronous writeback, even if the close is still in progress.

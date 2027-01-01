@@ -382,7 +382,9 @@ ublk：
 
 三者只能选一个。`--device` 可以重复指定多个设备。设备路径自己决定处理方式：`/dev/nbdN` 走 NBD，`/dev/nvmeXnY` 走 NVMe，`/dev/ublkbN` 走 ublk，一次可以混着写，不依赖 `--frontend`。`--name` 和 `--all` 覆盖全部活动前端；加上 `--listen` 就只限定到那个 NBD 或 ublk 守护进程。`--local-dir` 仅作为查找守护进程绑定信息的提示。配置成 NVMe 且没有 NBD 地址时，`--name` 和 `--all` 不扫描本机全部 NBD 设备。
 
-NBD 和 ublk 在断开前对设备 `fsync`。`--light` 只用 `sync_file_range` 写回脏页，不发 cache flush。NVMe 的断开本身不 `fsync`，`--light` 可以写，但不改变行为。
+卸载前先停止写入。`detach` 在断开前用 `sync_file_range` 等待在线可写设备的脏页写回，跳过只读设备的回写。回写失败时仍会尝试断开设备并返回错误。
+
+`detach` 不对设备执行 `fsync`，不保证本地持久化。即使在 Emergency 下，CLI 也不会额外刷盘，但卸载仍可能等待后端[最后一次关卷](../design/data-plane.md#关闭)完成。需要持久化时，请先执行 [`cubestorcli flush --device PATH`](#flush)，确认成功后再卸载。
 
 如果 ublk 守护进程已停机，对 `/dev/ublkbN` 执行 `detach` 会进入离线逃生路径：校验 `/run/cubestor/ublk/` 下的绑定记录与 `sysfs_ino`，拒绝强拆仍由存活进程持有的 `LIVE` 设备，对 `QUIESCED` 设备则通过 `/dev/ublk-control` 强制停止并删除。
 
@@ -402,7 +404,7 @@ NBD 和 ublk 在断开前对设备 `fsync`。`--light` 只用 `sync_file_range` 
 
 升级时先更新守护进程，再更新 CLI。两者都支持新业务码时，才能通过 `VOLUME_WRITE_ERROR_SEEN` 区分卷标记和本次 I/O 失败。混用版本时，卷标记可能只返回 `IO_ERROR`；只识别旧成功回复的 CLI 在 Emergency 下还可能返回 `EPROTO`。
 
-正常状态下只检查一次，成功不代表数据已落盘，后端错误仍可能在返回后才暴露。如果首次检查时处于 Emergency，CLI 在原块设备文件描述符上执行一次 `fsync`，由数据面完成落盘。成功后，CLI 再次校验设备绑定，并向同一守护进程复查 `WRITE_ERROR_SEEN`。复查时仍处于 Emergency 不会重复落盘。非受管设备只执行设备脏页写回。`detach --light` 行为不变。
+正常状态下只检查一次，成功不代表数据已落盘，后端错误仍可能在返回后才暴露。如果首次检查时处于 Emergency，CLI 在原块设备文件描述符上执行一次 `fsync`，由数据面完成落盘。成功后，CLI 再次校验设备绑定，并向同一守护进程复查 `WRITE_ERROR_SEEN`。复查时仍处于 Emergency 不会重复落盘。非受管设备只执行设备脏页写回。与 `flush --light` 不同，[`detach`](#detach) 不发送 `CHECK_WRITE`。
 
 不带 `--device` 时，只能对 NBD 用 `--listen` 加 `--name`，直接发 `NBD_CMD_FLUSH`。
 

@@ -2,6 +2,8 @@
 
 成对替换二进制；停机期间 NVMe 可自动重连，ublk 可通过 `USER_RECOVERY` 自动接管，NBD 不能。
 
+升级前请检查卸载脚本。[`detach`](cubestorcli.md#detach) 现在只等待设备脏页写回，不再接受 `--light` 参数。需要本地持久化时，先停止写入，确认 `cubestorcli flush --device PATH` 成功后再卸载。`flush --light` 的行为不变。
+
 ## 替换二进制
 
 1. 对 `cubestord` 发 `SIGTERM`（或 `SIGINT` / `SIGHUP`），等它刷完已打开的可写卷并退出。确认监听端口已释放。

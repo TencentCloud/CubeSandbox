@@ -6445,7 +6445,7 @@ impl ExportSession {
             let data_fd = img.data_write_fd();
             let data_begin = img.data_begin_for_page(start_page)?;
             let block_size = img.block_size;
-            for i in 0..count {
+            for (i, &shared_entry) in shared_maps[..count].iter().enumerate() {
                 let page = start_page + i as u64;
                 let ent = img.local_map_get(page)?;
                 if cubestor_is_block(ent) {
@@ -6462,7 +6462,7 @@ impl ExportSession {
                 }
                 if ent == CUBESTOR_ABSENT {
                     if !img.block_remap && !img.full && img.has_shared() {
-                        if let Some(sent) = shared_maps[i] {
+                        if let Some(sent) = shared_entry {
                             if cubestor_is_block(sent) {
                                 let b = cubestor_block(sent);
                                 if b == 0 || b > img.block_count {
