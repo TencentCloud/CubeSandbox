@@ -130,10 +130,18 @@ func TestNormalizeTemplateImageRequestValidatesKernelCmdline(t *testing.T) {
 		require.Equal(t, raw, req.ContainerOverrides.Annotations[constants.CubeAnnotationVMKernelCmdlineAppend])
 	})
 
+	t.Run("guest PCP", func(t *testing.T) {
+		raw := `["sysctl.vm.percpu_pagelist_high_fraction=128"]`
+		req, err := normalizeTemplateImageRequest(base(raw))
+		require.NoError(t, err)
+		require.Equal(t, raw, req.ContainerOverrides.Annotations[constants.CubeAnnotationVMKernelCmdlineAppend])
+	})
+
 	for _, tc := range []struct {
 		name string
 		raw  string
 	}{
+		{"invalid PCP fraction", `["sysctl.vm.percpu_pagelist_high_fraction=7"]`},
 		{"non-allowlisted", `["init=/bin/sh"]`},
 		{"single-sided region", `["damon_reclaim.monitor_region_start=4096"]`},
 		{"lone zero", `["damon_reclaim.monitor_region_start=0"]`},

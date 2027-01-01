@@ -893,6 +893,25 @@ func TestParseContainerOverridesKernelCmdlineAppend(t *testing.T) {
 	}
 }
 
+func TestParseContainerOverridesGuestPCP(t *testing.T) {
+	args := []string{
+		"--kernel-cmdline-append", "sysctl.vm.percpu_pagelist_auto_tune=1",
+		"--kernel-cmdline-append", "sysctl.vm.percpu_pagelist_high_max=256",
+	}
+	overrides, err := parseContainerOverrides(newCreateFromImageContext(t, args))
+	if err != nil || overrides == nil {
+		t.Fatalf("expected valid overrides, got %v, %v", overrides, err)
+	}
+	want := `["sysctl.vm.percpu_pagelist_auto_tune=1","sysctl.vm.percpu_pagelist_high_max=256"]`
+	if got := overrides.Annotations[constants.CubeAnnotationVMKernelCmdlineAppend]; got != want {
+		t.Fatalf("annotation=%q, want %q", got, want)
+	}
+	args[1] = "sysctl.vm.percpu_pagelist_auto_tune=0"
+	if _, err := parseContainerOverrides(newCreateFromImageContext(t, args)); err == nil {
+		t.Fatal("expected a conflicting cap to be rejected")
+	}
+}
+
 func TestParseContainerOverridesRejectsInvalidKernelCmdline(t *testing.T) {
 	ctx := newCreateFromImageContext(t, []string{"--kernel-cmdline-append", "init=/bin/sh"})
 	overrides, err := parseContainerOverrides(ctx)

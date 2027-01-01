@@ -21,6 +21,9 @@ const MaxBytes = 1024
 const (
 	startPrefix = "damon_reclaim.monitor_region_start="
 	endPrefix   = "damon_reclaim.monitor_region_end="
+	pcpFraction = "sysctl.vm.percpu_pagelist_high_fraction"
+	pcpAuto     = "sysctl.vm.percpu_pagelist_auto_tune"
+	pcpMax      = "sysctl.vm.percpu_pagelist_high_max"
 )
 
 // AllowedPattern matches one complete allowlisted entry. Anchoring the whole
@@ -30,7 +33,7 @@ var AllowedPattern = regexp.MustCompile(
 
 // Validate checks user-supplied guest kernel cmdline entries against the
 // allowlist, size cap, and monitor_region pair rules, and returns normalized
-// JSON ("" when empty). Duplicate keys keep the last value; Union deduplicates.
+// JSON ("" when empty). PCP keys must be unique. Union deduplicates other keys.
 func Validate(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -45,17 +48,20 @@ func Validate(raw string) (string, error) {
 		return "", fmt.Errorf("kernel cmdline append must be a JSON array of strings: %w", err)
 	}
 	out := make([]string, 0, len(params))
+	pcp := make(map[string]string)
 	var (
 		startVal, endVal uint64
 		hasStart, hasEnd bool
 	)
-	for _, p := range params {
-		p = strings.TrimSpace(p)
+	for _, entry := range params {
+		p := strings.TrimSpace(entry)
 		if p == "" {
 			continue
 		}
 		if !AllowedPattern.MatchString(p) {
-			return "", fmt.Errorf("kernel cmdline param %q is not allowed", p)
+			if err := validatePCP(entry, pcp); err != nil {
+				return "", err
+			}
 		}
 		// Validate the monitor region pair up front so a bad bound is reported as
 		// a user-parameter error, not an internal failure during sandbox creation.
@@ -78,6 +84,10 @@ func Validate(raw string) (string, error) {
 		out = append(out, p)
 	}
 
+	// Disabling auto-tuning resets the cap. Writing a cap while disabled fails.
+	if pcp[pcpAuto] == "0" && pcp[pcpMax] != "" {
+		return "", fmt.Errorf("%s cannot be used with %s=0", pcpMax, pcpAuto)
+	}
 	if hasStart != hasEnd {
 		return "", fmt.Errorf(
 			"damon_reclaim.monitor_region_start and damon_reclaim.monitor_region_end "+
@@ -98,6 +108,32 @@ func Validate(raw string) (string, error) {
 		return "", err
 	}
 	return string(b), nil
+}
+
+// Only these guest sysctls are supported. Require canonical decimal values
+// that fit the kernel's signed int and preserve the caller's argument order.
+func validatePCP(entry string, seen map[string]string) error {
+	key, value, _ := strings.Cut(entry, "=")
+	switch key {
+	case pcpFraction, pcpAuto, pcpMax:
+	default:
+		return fmt.Errorf("kernel cmdline param %q is not allowed", entry)
+	}
+	if _, ok := seen[key]; ok {
+		return fmt.Errorf("duplicate kernel parameter %q", key)
+	}
+	n, err := strconv.ParseUint(value, 10, 31)
+	if err != nil || strconv.FormatUint(n, 10) != value {
+		return fmt.Errorf("%s requires a decimal integer from 0 to 2147483647 without signs or leading zeros", key)
+	}
+	if key == pcpFraction && n != 0 && n < 8 {
+		return fmt.Errorf("%s must be 0 or at least 8", key)
+	}
+	if key == pcpAuto && n > 1 {
+		return fmt.Errorf("%s must be 0 or 1", key)
+	}
+	seen[key] = value
+	return nil
 }
 
 // Parses a decimal or 0x bound; leading-zero/octal/binary/underscore forms are

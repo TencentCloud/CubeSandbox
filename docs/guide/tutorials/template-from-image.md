@@ -81,7 +81,7 @@ Allow the address itself: an IPv4 address, a CIDR, or a port-scoped IP such as `
 
 ::: details Advanced: Custom Guest Kernel Parameters (`--kernel-cmdline-append`)
 
-If you need to tune guest memory reclaim behavior for a template, pass `--kernel-cmdline-append` (repeatable, `module.param` or `module.param=value`). Currently only `page_reporting.*` and `damon_reclaim.*` parameters are accepted; parameters are baked into the template snapshot at build time and inherited by sandboxes created from it.
+To tune guest memory reclaim, pass `--kernel-cmdline-append` once per parameter. The allowlist covers `page_reporting.*`, `damon_reclaim.*` and three [guest PCP settings](../memory-reclaim.md#guest-pcp). Sandboxes restored from a memory snapshot inherit the settings used at build time.
 
 ```bash
 cubemastercli tpl create-from-image \

@@ -169,6 +169,42 @@ func TestValidate(t *testing.T) {
 	})
 }
 
+func TestValidateGuestPCP(t *testing.T) {
+	for _, raw := range []string{
+		`["sysctl.vm.percpu_pagelist_high_fraction=0"]`,
+		`["sysctl.vm.percpu_pagelist_high_fraction=8","sysctl.vm.percpu_pagelist_auto_tune=0"]`,
+		`["sysctl.vm.percpu_pagelist_high_fraction=2147483647"]`,
+		`["sysctl.vm.percpu_pagelist_high_max=0"]`,
+		`["sysctl.vm.percpu_pagelist_auto_tune=1","sysctl.vm.percpu_pagelist_high_max=2147483647"]`,
+		`["sysctl.vm.percpu_pagelist_high_fraction=128","sysctl.vm.percpu_pagelist_auto_tune=1","sysctl.vm.percpu_pagelist_high_max=256"]`,
+	} {
+		if got, err := Validate(raw); err != nil || got != raw {
+			t.Errorf("Validate(%s) = %q, %v", raw, got, err)
+		}
+	}
+
+	for _, params := range [][]string{
+		{pcpFraction}, {pcpFraction + "="}, {pcpFraction + "=1"}, {pcpFraction + "=7"},
+		{pcpFraction + "=2147483648"}, {pcpMax + "=2147483648"}, {pcpAuto + "=2"},
+		{pcpMax + "=-1"}, {pcpAuto + "=+1"}, {pcpAuto + "=01"}, {pcpMax + "=00"},
+		{pcpFraction + "=0x8"}, {pcpMax + "=1_0"}, {pcpMax + "=1.0"},
+		{" " + pcpAuto + "=1"}, {pcpAuto + "=1 "}, {pcpMax + "=1 init=/bin/sh"},
+		{"sysctl.vm/percpu_pagelist_high_max=1"}, {"sysctl/vm/percpu_pagelist_high_max=1"},
+		{"sysctl.vm.percpu_pagelist_high=1"}, {"sysctl.vm.swappiness=1"},
+		{pcpAuto + "=1", pcpAuto + "=1"}, {pcpMax + "=0", pcpMax + "=1"},
+		{pcpFraction + "=8", pcpFraction + "=0"},
+		{pcpAuto + "=0", pcpMax + "=0"}, {pcpMax + "=1", pcpAuto + "=0"},
+	} {
+		raw, err := json.Marshal(params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := Validate(string(raw)); err == nil || got != "" {
+			t.Errorf("Validate(%s) = %q, %v, want rejection", raw, got, err)
+		}
+	}
+}
+
 func TestUnion(t *testing.T) {
 	t.Run("empty existing keeps new", func(t *testing.T) {
 		got, err := Union("", `["damon_reclaim.enabled=Y"]`)

@@ -1026,7 +1026,7 @@ var TemplateCreateFromImageCommand = cli.Command{
 		cli.BoolTFlag{Name: "with-cube-ca-env", Usage: "configure application runtime CA defaults when baking the CA; false keeps CA baking without injecting environment variables (default: true)"},
 		cli.BoolFlag{Name: "enable-inject-envd", Usage: "enable cubesandbox-envd injection for this template build"},
 		cli.StringFlag{Name: "envd-path", Usage: "local envd binary path to upload when --enable-inject-envd is set; defaults to the CLI-embedded envd if available"},
-		cli.StringSliceFlag{Name: "kernel-cmdline-append", Usage: "append guest kernel cmdline params; repeat for multiple params; only page_reporting.* and damon_reclaim.* are allowed, e.g. --kernel-cmdline-append page_reporting.page_reporting_order=6 --kernel-cmdline-append damon_reclaim.enabled=Y"},
+		cli.StringSliceFlag{Name: "kernel-cmdline-append", Usage: "append a guest kernel parameter (repeatable). Supports page_reporting.*, damon_reclaim.* and sysctl.vm.percpu_pagelist_{high_fraction,auto_tune,high_max}. See the memory reclaim guide for limits"},
 		cli.BoolFlag{Name: "detach, no-wait", Usage: "submit and exit immediately instead of watching the job to completion"},
 		cli.DurationFlag{Name: "interval", Value: defaultWatchInterval, Usage: "poll interval while watching the job"},
 		cli.BoolFlag{Name: "json", Usage: "print raw json response"},
