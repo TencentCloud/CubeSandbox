@@ -37,6 +37,7 @@ const (
 )
 
 type presetPolicyIDKey struct{}
+type idleActionKey struct{}
 
 func withPresetPolicyID(ctx context.Context, policyID string) context.Context {
 	if policyID == "" {
@@ -134,7 +135,7 @@ func ProcessIdleCandidate(ctx context.Context, c IdleCandidate) (code int, curre
 			stages, ctx := startUpdateTrace(ctx, req)
 			var rsp *types.Res
 			defer stages.finish(&rsp)
-			rsp = pauseSandbox(ctx, req, c.NodeID, ip)
+			rsp = pauseSandbox(context.WithValue(ctx, idleActionKey{}, c), req, c.NodeID, ip)
 			if rsp.Ret.RetCode != int(errorcode.ErrorCode_Success) {
 				log.G(ctx).Infof("idle candidate pause deferred sandbox=%s node=%s code=%d msg=%s", c.SandboxID, c.NodeID, rsp.Ret.RetCode, rsp.Ret.RetMsg)
 				return nil
@@ -144,7 +145,9 @@ func ProcessIdleCandidate(ctx context.Context, c IdleCandidate) (code int, curre
 			defer finish()
 			req := &cubebox.DestroyCubeSandboxRequest{RequestID: requestID, SandboxID: c.SandboxID, Annotations: map[string]string{constants.CubeAnnotationsKillReason: "timeout", constants.CubeAnnotationsInsType: p.InstanceType}}
 			stampDestroyStorageBackend(ctx, c.SandboxID, req)
-			if err := destroyRunningLocked(ctx, cubelet.GetCubeletAddr(ip), req); err != nil {
+			req.Annotations[idleAnnoPolicyID] = c.PolicyID
+			req.Annotations[idleAnnoNodeID] = c.NodeID
+			if err := destroyIdleRunningLocked(ctx, cubelet.GetCubeletAddr(ip), req); err != nil {
 				return err
 			}
 			if err := finishDestroy(ctx, c.SandboxID, ip, true); err != nil {
