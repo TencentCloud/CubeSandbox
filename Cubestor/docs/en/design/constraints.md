@@ -32,7 +32,7 @@ A successful buffered device write may mean only that the kernel accepted the da
 
 Neither [`cubestorcli detach`](../operations/cubestorcli.md#detach) nor an implicit [last close](data-plane.md#close) guarantees local durability. If the data must survive a host crash, stop writers and verify that `cubestorcli flush --device PATH` succeeds before detaching or closing the volume. Device `FLUSH` and `FUA` still wait for completion.
 
-Starting writeback does not guarantee that the filesystem metadata needed to recover the data has reached disk. A later writeback failure may leave `WRITE_ERROR_SEEN` unset, and `sync` on a new file descriptor may miss it.
+Ordinary last close does not initiate writeback of the local image. The kernel decides when to write the remaining dirty pages. A host crash can lose data or the filesystem metadata needed to recover it. A later writeback failure may leave `WRITE_ERROR_SEEN` unset, and `sync` on a new file descriptor may miss it.
 
 The threshold reserves no space and may not trigger before the disk fills. Bursts can outpace sampling and a directory quota can run out first. The backend neither rejects writes nor waits for space solely because of the threshold. New writes and overwrites requiring copy-on-write or metadata updates can still fail with `ENOSPC` or `EDQUOT`. Monitor both free space and quotas, and free space or add capacity promptly.
 

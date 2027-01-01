@@ -50,8 +50,7 @@ use crate::io_util::{
     fadvise_random, fallocate_keep_size, fdatasync_fd, fstat_fd, ftruncate_fd, lock_file_ex,
     lock_unpoison, openat_fd, pread_block, pread_blocks, pread_full, probe_range_extents,
     punch_hole_best_effort, pwrite_full, pwrite_full_counted, pwrite_full_direct_counted,
-    pwrite_zero_blocks_direct_counted, read_header, read_unpoison, start_file_writeback,
-    try_punch_hole, write_unpoison,
+    pwrite_zero_blocks_direct_counted, read_header, read_unpoison, try_punch_hole, write_unpoison,
 };
 
 const PAGE_LOCKS: usize = 1024;
@@ -1802,27 +1801,6 @@ impl Image {
         }
         self.data_io.writebehind.clear_if_unchanged(generation);
         Ok(())
-    }
-
-    // Only for the last close. This image is about to be discarded, so there
-    // is no need to snapshot and clear its dirty bitmaps to start writeback.
-    fn flush_on_close(&mut self, sync: bool) {
-        if !sync && !self.pending_device_write_stamp() && !self.data_io.write_error.active() {
-            if !self.has_dirty_buffers() {
-                return;
-            }
-            let Err(err) = start_file_writeback(self.local_fd.as_raw_fd()) else {
-                return;
-            };
-            // A successful retry must not hide an actual writeback error.
-            writebehind::record_writeback_error(
-                &self.data_io.write_error,
-                &self.name,
-                &self.local_fd,
-                &err,
-            );
-        }
-        let _ = self.flush_locked();
     }
 
     fn read_alloc_pages(
@@ -4845,7 +4823,15 @@ impl CubestorState {
         let mut img = write_unpoison(&entry.inner);
         if img.writable {
             img.reclaim_unused_prealloc();
-            img.flush_on_close(shutting_down || self.emergency.active.load(Ordering::Relaxed));
+            // Buffered data and metadata are already in the page cache. Leave
+            // normal writeback to the kernel instead of stalling the closing worker.
+            if shutting_down
+                || self.emergency.active.load(Ordering::Relaxed)
+                || img.pending_device_write_stamp()
+                || img.data_io.write_error.active()
+            {
+                let _ = img.flush_locked();
+            }
         }
     }
 
@@ -11215,6 +11201,8 @@ mod tests {
 
     #[test]
     fn last_close_uses_current_emergency_state_and_drains_on_shutdown() {
+        use crate::io_util::{FDATASYNC_CALLS, RANGE_SYNC_CALLS};
+
         for (emergency, shutdown) in [(false, false), (true, false), (false, true)] {
             let dir = TempDir::new("last-close");
             let s = flush_test_session(&dir);
@@ -11229,7 +11217,14 @@ mod tests {
             if shutdown {
                 state.begin_shutdown();
             }
+            let range_syncs = RANGE_SYNC_CALLS.get();
+            let data_syncs = FDATASYNC_CALLS.get();
             drop(last);
+            assert_eq!(RANGE_SYNC_CALLS.get(), range_syncs);
+            assert_eq!(
+                FDATASYNC_CALLS.get() - data_syncs,
+                usize::from(emergency || shutdown)
+            );
             // Only a completed synchronous flush may clear the dirty state.
             assert_eq!(read_unpoison(&entry.inner).dirty(), !emergency && !shutdown);
             drop(entry);
@@ -11244,24 +11239,61 @@ mod tests {
     }
 
     #[test]
-    fn last_close_falls_back_without_marking_unsupported_writeback_as_data_loss() {
-        use crate::io_util::FAIL_FILE_WRITEBACK;
+    fn shutdown_drains_open_dirty_volume_before_session_drop() {
+        use crate::io_util::FDATASYNC_CALLS;
 
-        for errno in [libc::EOPNOTSUPP, libc::ENOSPC, libc::EDQUOT, libc::EIO] {
-            let dir = TempDir::new("last-close-writeback");
-            let s = flush_test_session(&dir);
-            let entry = Arc::clone(&s.img);
-            s.pwrite(&[0x5a; 4096], 0).unwrap();
-            FAIL_FILE_WRITEBACK.set(Some(errno));
-            drop(s);
-            assert_eq!(FAIL_FILE_WRITEBACK.take(), None);
-            assert!(!read_unpoison(&entry.inner).dirty());
-            let flags = file_header(&dir.path().join("vol")).local_flags;
-            assert_eq!(
-                flags & CUBESTOR_L_F_WRITE_ERROR_SEEN != 0,
-                errno != libc::EOPNOTSUPP
-            );
-        }
+        let dir = TempDir::new("shutdown-drain");
+        let session = flush_test_session(&dir);
+        let state = Arc::clone(&session.state);
+        session.pwrite(&[0x5a; 4096], 0).unwrap();
+        assert!(read_unpoison(&session.img.inner).dirty());
+
+        // With one cached image the drain runs on this thread.
+        let before = FDATASYNC_CALLS.get();
+        state.begin_shutdown();
+        state.flush_all_and_drain();
+        assert_eq!(FDATASYNC_CALLS.get() - before, 1);
+        assert!(!read_unpoison(&session.img.inner).dirty());
+        assert!(lock_unpoison(&state.cache).images.is_empty());
+        drop(session);
+        assert_eq!(FDATASYNC_CALLS.get() - before, 1);
+    }
+
+    #[test]
+    fn last_close_retries_pending_device_write_stamp() {
+        let dir = TempDir::new("last-close-stamp");
+        let s = flush_test_session(&dir);
+        let entry = Arc::clone(&s.img);
+        let header = read_unpoison(&entry.inner).local_header_begin;
+        inject_mirror_fault(header + CUBESTOR_LOCAL_OFF_DEV_WRITE_TIME as u64, 0);
+        s.pwrite(&[0x5a; 4096], 0).unwrap();
+        assert!(read_unpoison(&entry.inner).pending_device_write_stamp());
+        drop(s);
+        assert!(!read_unpoison(&entry.inner).dirty());
+        assert_ne!(file_header(&dir.path().join("vol")).last_dev_write_time, 0);
+    }
+
+    #[test]
+    fn last_close_retries_persisting_a_recorded_write_error() {
+        let dir = TempDir::new("last-close-marker");
+        let s = flush_test_session(&dir);
+        let entry = Arc::clone(&s.img);
+        s.pwrite(&[0x5a; 4096], 0).unwrap();
+        let readonly = fs::File::open(dir.path().join("vol")).unwrap();
+        entry
+            .data_io
+            .write_error
+            .record(&readonly.into(), "vol", &"injected error");
+        assert_eq!(
+            file_header(&dir.path().join("vol")).local_flags & CUBESTOR_L_F_WRITE_ERROR_SEEN,
+            0
+        );
+        drop(s);
+        assert!(!read_unpoison(&entry.inner).dirty());
+        assert_ne!(
+            file_header(&dir.path().join("vol")).local_flags & CUBESTOR_L_F_WRITE_ERROR_SEEN,
+            0
+        );
     }
 
     #[test]

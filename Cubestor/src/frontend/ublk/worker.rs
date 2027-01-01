@@ -181,8 +181,8 @@ impl QueueDrainSignal {
 
 /// Shared runtime state for one live ublk device across all of its queues.
 ///
-/// Dropping the last `Arc<UblkDeviceRuntime>` closes `/dev/ublkcN` and drops
-/// the backend `Session` (flushing metadata and releasing its `flock`).
+/// Dropping the last `Arc<UblkDeviceRuntime>` closes `/dev/ublkcN` and releases
+/// the device's reference to the backend `Session`. This is not a flush.
 pub struct UblkDeviceRuntime {
     pub dev_id: u32,
     pub char_fd: OwnedFd,

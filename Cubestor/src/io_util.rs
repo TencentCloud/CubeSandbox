@@ -493,16 +493,9 @@ pub fn sync_file_range_write(fd: RawFd, offset: u64, len: u64) -> io::Result<()>
 
 #[cfg(test)]
 thread_local! {
-    pub(crate) static FAIL_FILE_WRITEBACK: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
-}
-
-/// Linux interprets length zero as "through EOF", unlike our range helpers.
-pub(crate) fn start_file_writeback(fd: RawFd) -> io::Result<()> {
-    #[cfg(test)]
-    if let Some(errno) = FAIL_FILE_WRITEBACK.take() {
-        return Err(io::Error::from_raw_os_error(errno));
-    }
-    sync_file_range_flags(fd, 0, 0, libc::SYNC_FILE_RANGE_WRITE)
+    // Count only the calling thread, not the independent writebehind workers.
+    pub(crate) static RANGE_SYNC_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static FDATASYNC_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Wait for any in-flight writeback on `[offset, offset + len)` to finish
@@ -515,6 +508,8 @@ pub fn sync_file_range_wait_before(fd: RawFd, offset: u64, len: u64) -> io::Resu
 }
 
 fn sync_file_range_flags(fd: RawFd, offset: u64, len: u64, flags: u32) -> io::Result<()> {
+    #[cfg(test)]
+    RANGE_SYNC_CALLS.set(RANGE_SYNC_CALLS.get() + 1);
     loop {
         // SAFETY: Kernel validates `fd`, `offset`, `len`, and flags.
         let rc = unsafe {
@@ -542,6 +537,8 @@ pub fn fadvise_random(fd: RawFd) -> io::Result<()> {
 }
 
 pub fn fdatasync_fd(fd: RawFd) -> io::Result<()> {
+    #[cfg(test)]
+    FDATASYNC_CALLS.set(FDATASYNC_CALLS.get() + 1);
     loop {
         // SAFETY: Kernel validates `fd` and returns EBADF if invalid.
         if unsafe { libc::fdatasync(fd) } == 0 {
@@ -1628,10 +1625,9 @@ mod tests {
     }
 
     #[test]
-    fn whole_file_writeback_does_not_skip_the_kernel_like_an_empty_range() {
+    fn empty_writeback_ranges_skip_the_kernel() {
         super::sync_file_range_write(-1, 0, 0).unwrap();
         super::sync_file_range_wait_before(-1, 0, 0).unwrap();
-        assert!(super::start_file_writeback(-1).is_err());
     }
 
     #[test]

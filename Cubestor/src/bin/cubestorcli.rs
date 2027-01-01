@@ -9491,7 +9491,9 @@ fn scan_nvme_namespaces(
 }
 
 const NVME_FABRICS_DEV: &str = "/dev/nvme-fabrics";
-const DEFAULT_NVME_KEEP_ALIVE_TMO_SECS: u32 = 30;
+// Linux stops keep-alives before removing namespaces. Leave time for concurrent
+// detaches to finish device removal and send the final shutdown command.
+const DEFAULT_NVME_KEEP_ALIVE_TMO_SECS: u32 = 120;
 
 struct NvmeConnectOpts<'a> {
     traddr: &'a str,
@@ -9642,41 +9644,36 @@ fn try_nvme_fabrics_connect(opts: &NvmeConnectOpts<'_>) -> Result<Option<u32>, C
     Ok(parse_nvme_fabrics_instance(&text))
 }
 
-fn nvme_delete_controller(ns: &NvmeNamespace, before_delete: impl FnOnce(&Path)) {
-    let dir = Path::new("/sys/class/nvme").join(&ns.controller);
+fn nvme_delete_raced(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::ENOENT | libc::ENODEV | libc::ESHUTDOWN)
+    )
+}
+
+fn nvme_delete_controller(
+    dir: &Path,
+    nqn: &str,
+    before_delete: impl FnOnce(),
+) -> cubestor::Result<()> {
     let path = dir.join("delete_controller");
-    let fd = match open_path(&path, libc::O_WRONLY | libc::O_CLOEXEC, 0) {
-        Ok(fd) => fd,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return,
-        Err(err) => die_io(format!("open {}", path.display()), err),
+    let mut attr = match fs::OpenOptions::new().write(true).open(&path) {
+        Ok(attr) => attr,
+        Err(err) if nvme_delete_raced(&err) => return Ok(()),
+        Err(err) => return Err(io_error(format!("open {}", path.display()), err)),
     };
     // Pin the delete attribute before a potentially slow writeback. Never reopen
     // it by controller number after the kernel may have reused that number.
-    if !nvme_controller_present(&ns.controller, &ns.nqn) {
-        return;
+    if !nvme_controller_present(dir, nqn)? {
+        return Ok(());
     }
-    before_delete(&dir);
-    let one = b"1";
-    loop {
-        // SAFETY: `fd` is an open sysfs fd and `one` is a valid 1-byte slice.
-        let rc = unsafe {
-            libc::write(
-                fd.as_raw_fd(),
-                one.as_ptr().cast::<libc::c_void>(),
-                one.len(),
-            )
-        };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            if err.kind() == io::ErrorKind::NotFound {
-                return;
-            }
-            die_io(format!("write {}", path.display()), err);
-        }
-        break;
+    before_delete();
+    // Another detach can deactivate the pinned attribute during writeback.
+    // The detach caller still verifies disappearance before removing bindings.
+    match attr.write_all(b"1") {
+        Ok(()) => Ok(()),
+        Err(err) if nvme_delete_raced(&err) => Ok(()),
+        Err(err) => Err(io_error(format!("write {}", path.display()), err)),
     }
 }
 
@@ -9811,14 +9808,12 @@ fn wait_nvme_namespace(nqn: &str, listen: &str, instance: Option<u32>) -> NvmeNa
 /// recycled as soon as a controller is removed. Checking both controller name
 /// and `subsysnqn` prevents a concurrent attach reusing `nvme<N>` for another
 /// export from making a detach hang until timeout.
-fn nvme_controller_present(controller: &str, nqn: &str) -> bool {
-    let path = Path::new("/sys/class/nvme")
-        .join(controller)
-        .join("subsysnqn");
+fn nvme_controller_present(dir: &Path, nqn: &str) -> cubestor::Result<bool> {
+    let path = dir.join("subsysnqn");
     match fs::read_to_string(&path) {
-        Ok(raw) => raw.trim() == nqn,
-        Err(err) if matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ENODEV)) => false,
-        Err(err) => die_io(format!("read {}", path.display()), err),
+        Ok(raw) => Ok(raw.trim() == nqn),
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ENODEV)) => Ok(false),
+        Err(err) => Err(io_error(format!("read {}", path.display()), err)),
     }
 }
 
@@ -9827,15 +9822,21 @@ fn nvme_controller_present(controller: &str, nqn: &str) -> bool {
 /// Teardown order is namespace (gendisk) first, controller last, so the
 /// controller disappearing implies both are gone. Poll tightly at 1ms first so
 /// fast teardowns do not pay a 20ms tail sleep.
-fn wait_nvme_gone(controller: &str, nqn: &str, device: &str) {
+fn wait_nvme_gone(dir: &Path, nqn: &str, device: &str) -> cubestor::Result<()> {
     let deadline = mono_ns() + NVME_DISCONNECT_TIMEOUT_NS;
     let mut polls = 0u32;
-    while nvme_controller_present(controller, nqn) {
+    loop {
+        match nvme_controller_present(dir, nqn) {
+            Ok(false) => return Ok(()),
+            Ok(true) => {}
+            Err(err) if matches!(err.errno, libc::EINTR | libc::EAGAIN) => {}
+            Err(err) => return Err(err),
+        }
         if mono_ns() >= deadline {
-            die_errno(
+            return Err(Error::new(
                 libc::ETIMEDOUT,
                 format!("{device} ({nqn}) did not disconnect"),
-            );
+            ));
         }
         thread::sleep(nvme_poll_delay(polls));
         polls += 1;
@@ -9852,19 +9853,21 @@ fn set_block_readonly(path: &str) {
 }
 
 fn fence_volume(dir: Option<&str>, name: &str) {
+    try_fence_volume(dir, name).unwrap_or_else(|e| die_error(e));
+}
+
+fn try_fence_volume(dir: Option<&str>, name: &str) -> cubestor::Result<()> {
     let Some(dir) = (match dir {
         Some(dir) => Some(dir),
         None => default_data_dir(),
     }) else {
-        return;
+        return Ok(());
     };
     let path = path_join_str(dir, name);
     let Ok(fd) = open_path(Path::new(&path), libc::O_RDONLY | libc::O_CLOEXEC, 0) else {
-        return;
+        return Ok(());
     };
-    if let Err(err) = lock_file_ex(fd.as_raw_fd()) {
-        die_io(format!("detach {name}"), err);
-    }
+    lock_file_ex(fd.as_raw_fd()).map_err(|err| io_error(format!("detach {name}"), err))
 }
 
 fn nvme_listen_addr(given: Option<&str>) -> String {
@@ -10037,7 +10040,8 @@ fn cmd_nvme_attach(args: &[String]) {
     let ns = wait_nvme_namespace(&nqn, &listen, instance);
     if let Some(ref ctl) = reclaim_control {
         if let Err((code, errno, msg)) = try_set_attached_reclaimable(ctl, name) {
-            nvme_delete_controller(&ns, |_| {});
+            let dir = Path::new("/sys/class/nvme").join(&ns.controller);
+            nvme_delete_controller(&dir, &ns.nqn, || {}).unwrap_or_else(|e| die_error(e));
             match code {
                 Some(code) => die_coded(code, errno, msg),
                 None => die_errno(errno, msg),
@@ -10112,8 +10116,22 @@ fn disconnect_nvme_namespaces(
     selected: &[&NvmeNamespace],
     local_dir: Option<&str>,
 ) -> cubestor::Result<()> {
-    let bindings_dir = Path::new(cubestor::bindings::BINDINGS_DIR);
-    let mut writeback_error = None;
+    disconnect_nvme_namespaces_at(
+        selected,
+        local_dir,
+        Path::new("/sys/class/nvme"),
+        Path::new(cubestor::bindings::BINDINGS_DIR),
+    )
+}
+
+fn disconnect_nvme_namespaces_at(
+    selected: &[&NvmeNamespace],
+    local_dir: Option<&str>,
+    controllers: &Path,
+    bindings_dir: &Path,
+) -> cubestor::Result<()> {
+    let mut first_error = None;
+    let mut failed_exports = std::collections::HashSet::new();
     let mut seen = std::collections::HashSet::with_capacity(selected.len());
     let mut unique: Vec<(&NvmeNamespace, Option<UnifiedBindingSnap>)> =
         Vec::with_capacity(selected.len());
@@ -10133,18 +10151,28 @@ fn disconnect_nvme_namespaces(
                         gen,
                     }
                 });
-            nvme_delete_controller(ns, |dir| {
+            let dir = controllers.join(&ns.controller);
+            let result = nvme_delete_controller(&dir, &ns.nqn, || {
                 // Finish the entire batch and release bindings even on writeback failure.
-                if let Err(err) = writeback_nvme_before_detach(ns, dir) {
-                    writeback_error
+                if let Err(err) = writeback_nvme_before_detach(ns, &dir) {
+                    first_error
                         .get_or_insert_with(|| io_error(format!("detach {}", ns.device), err));
                 }
             });
+            if let Err(err) = result {
+                first_error.get_or_insert(err);
+                failed_exports.insert(ns.name.as_str());
+                continue;
+            }
             unique.push((ns, snap));
         }
     }
     for (ns, snap) in unique {
-        wait_nvme_gone(&ns.controller, &ns.nqn, &ns.device);
+        if let Err(err) = wait_nvme_gone(&controllers.join(&ns.controller), &ns.nqn, &ns.device) {
+            first_error.get_or_insert(err);
+            failed_exports.insert(ns.name.as_str());
+            continue;
+        }
         if let Some(s) = snap {
             if s.ino != 0 || s.gen.is_some() {
                 cubestor::bindings::remove_if_matches(bindings_dir, s.major, s.minor, s.ino, s.gen);
@@ -10167,10 +10195,16 @@ fn disconnect_nvme_namespaces(
                 }
             }
         }
-        fence_volume(local_dir, &ns.name);
+        // A failed sibling controller may still hold this export's flock.
+        if !failed_exports.contains(ns.name.as_str()) {
+            if let Err(err) = try_fence_volume(local_dir, &ns.name) {
+                first_error.get_or_insert(err);
+                continue;
+            }
+        }
         say!("detached {}", ns.device);
     }
-    writeback_error.map_or(Ok(()), Err)
+    first_error.map_or(Ok(()), Err)
 }
 
 fn ublk_listen_addr(given: Option<&str>) -> String {
@@ -12322,7 +12356,7 @@ NVMe:
   --reclaimable         Mark the attached overlay volume READONLY | RECLAIMABLE via the daemon control socket (requires --readonly).
   --reconnect-delay SEC
   --ctrl-loss-tmo SEC
-  --keep-alive-tmo SEC  NVMe keep-alive timeout in seconds (default 30).
+  --keep-alive-tmo SEC  NVMe keep-alive timeout in seconds (default 120).
   --io-queues N         Number of I/O queues (1..=128; default from config, else 4; capped at runtime to min(online CPUs, threads)). --nr-io-queues is the same flag.
 
 ublk:
@@ -15625,6 +15659,90 @@ end
     }
 
     #[test]
+    fn nvme_delete_keeps_the_original_attribute_across_writeback() {
+        let dir = env::temp_dir().join(format!("nvme-delete-{}-{}", process::id(), mono_ns()));
+        fs::create_dir(&dir).unwrap();
+        let attr = dir.join("delete_controller");
+        let old = dir.join("original");
+        fs::write(&attr, b"").unwrap();
+        fs::write(dir.join("subsysnqn"), "original\n").unwrap();
+        nvme_delete_controller(&dir, "original", || {
+            fs::rename(&attr, &old).unwrap();
+            fs::write(&attr, b"").unwrap();
+            fs::write(dir.join("subsysnqn"), "replacement\n").unwrap();
+        })
+        .unwrap();
+        assert_eq!(fs::read(old).unwrap(), b"1");
+        assert!(fs::read(&attr).unwrap().is_empty());
+        wait_nvme_gone(&dir, "original", "disk").unwrap();
+        nvme_delete_controller(&dir, "original", || panic!("wrong controller")).unwrap();
+        assert!(fs::read(&attr).unwrap().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+
+        for errno in [libc::ENOENT, libc::ENODEV, libc::ESHUTDOWN] {
+            assert!(nvme_delete_raced(&io::Error::from_raw_os_error(errno)));
+        }
+        assert!(!nvme_delete_raced(&io::Error::from_raw_os_error(libc::EIO)));
+    }
+
+    #[test]
+    fn nvme_detach_continues_after_delete_and_poll_errors() {
+        use cubestor::bindings::{read_binding, write_binding, DeviceBinding};
+
+        let root = env::temp_dir().join(format!("nvme-batch-{}-{}", process::id(), mono_ns()));
+        let bindings = root.join("bindings");
+        let mut namespaces = Vec::new();
+        for id in 0..3 {
+            let controller = format!("nvme{id}");
+            let dev = format!("{controller}n1");
+            let dir = root.join(&controller);
+            fs::create_dir_all(&dir).unwrap();
+            // First delete fails, second has vanished but cannot be verified,
+            // and the third is already gone and must still be cleaned up.
+            match id {
+                0 => fs::create_dir(dir.join("delete_controller")).unwrap(),
+                1 => fs::create_dir(dir.join("subsysnqn")).unwrap(),
+                _ => {}
+            }
+            let name = format!("disk{id}");
+            write_binding(
+                &bindings,
+                &DeviceBinding {
+                    major: 0,
+                    minor: id,
+                    frontend: "nvme".into(),
+                    dev: dev.clone(),
+                    sysfs_ino: 0,
+                    export: name.clone(),
+                    instance: "test".into(),
+                    control: String::new(),
+                    pid: 0,
+                    gen: 1,
+                },
+            )
+            .unwrap();
+            namespaces.push(NvmeNamespace {
+                controller,
+                device: root.join(dev).to_string_lossy().into_owned(),
+                nqn: cubestor::frontend::nvme::nqn_for_export(&name).unwrap(),
+                name,
+                size: 4096,
+                blocksize: 512,
+                readonly: false,
+            });
+        }
+        let selected: Vec<_> = namespaces.iter().collect();
+        let err =
+            disconnect_nvme_namespaces_at(&selected, root.to_str(), &root, &bindings).unwrap_err();
+        assert_eq!(err.errno, libc::EISDIR);
+        assert!(err.message.contains("nvme0/delete_controller"));
+        assert!(read_binding(&bindings, 0, 0).is_some());
+        assert!(read_binding(&bindings, 0, 1).is_some());
+        assert!(read_binding(&bindings, 0, 2).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn nvme_sysfs_polling_backs_off_after_twenty_misses() {
         assert_eq!(nvme_poll_delay(0), Duration::from_millis(1));
         assert_eq!(nvme_poll_delay(19), Duration::from_millis(1));
@@ -15676,7 +15794,7 @@ end
         };
         assert_eq!(
             format_nvme_fabrics_connect(&minimal),
-            "transport=tcp,traddr=127.0.0.1,trsvcid=4420,nqn=nqn.2026-11.io.cubestor:disk,keep_alive_tmo=30"
+            "transport=tcp,traddr=127.0.0.1,trsvcid=4420,nqn=nqn.2026-11.io.cubestor:disk,keep_alive_tmo=120"
         );
         assert!(format_nvme_fabrics_connect(&NvmeConnectOpts {
             keep_alive_tmo: Some(0),
