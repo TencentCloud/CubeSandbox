@@ -20,7 +20,7 @@ make -C examples/cube-bench
 
 4.x 测试需要 `python3-venv`，脚本会在临时虚拟环境中安装本仓库的 Python SDK。运行机还需要能访问 CubeAPI、CubeProxy 和 CubeMaster，并安装 `cubemastercli`、`cubeopscli` 和 `jq`。
 
-4.7–4.9 是高负载 Cubestor workload 专项，默认运行和 `run 4` 均不包含它们。部署 CubeSandbox 时必须启用 Cubestor；Observability 可以不启用，但脚本运行机仍需能直接访问后文指定的 Cubestor `/metrics` endpoint。必须同时传入 `--has-workload --use-cubestor` 才能选择这些章节：`--has-workload` 表示确认运行高负载 workload，`--use-cubestor` 使 `cubemastercli tpl create-from-image` 自动追加 `--backend cubestor`。两个参数缺少任意一个都会在创建 template 前退出；创建完成后脚本还会校验实际 backend 必须为 `cubestor`。
+4.7–4.9 是高负载 Cubestor workload 专项，默认运行和 `run 4` 均不包含它们。部署 CubeSandbox 时必须启用 Cubestor；Observability 可以不启用，但脚本运行机仍需能直接访问后文指定的 Cubestor `/metrics` endpoint。必须同时传入 `--has-workload --use-cubestor` 才能选择这些章节：`--has-workload` 表示确认运行高负载 workload（未设置 `CUBE_TEMPLATE_IMAGE` 时默认使用 `sandbox-workload:latest`），`--use-cubestor` 使 `cubemastercli tpl create-from-image` 自动追加 `--backend cubestor`。两个参数缺少任意一个都会在创建 template 前退出；创建完成后脚本还会校验实际 backend 必须为 `cubestor`。
 
 测试会创建大量沙箱。测试节点可能需要按 `cubebench.sh` 文件开头的说明提高各 Cubelet 节点的 `host.quota`；配额不足会使调度限制先于真实性能或容量上限出现。调整时应根据节点实际 CPU、内存和预留空间设置，并持续监控资源，避免为追求并发档位而触发宿主机 OOM。
 
@@ -42,7 +42,7 @@ bash tests/perf/cubebench.sh run 4.3
 # 执行第 4 章默认项目 4.1–4.6；-y 跳过删除沙箱的确认
 bash tests/perf/cubebench.sh run -y 4
 
-# 显式启用 Cubestor 高负载项目 4.7–4.9（需先按后文配置对应环境变量及 4.8/4.9 helper 镜像）
+# 显式启用 Cubestor 高负载项目 4.7–4.9（需先按后文配置对应环境变量；默认使用含预编译 helper 的 sandbox-workload:latest）
 bash tests/perf/cubebench.sh run --has-workload --use-cubestor 4.7 4.8 4.9
 
 # 将报告写到指定文件
@@ -81,7 +81,7 @@ CUBE_PROXY_NODE_IP=21.130.247.183 \
 
 ### 4.7–4.9 性能口径与隔离
 
-4.7、4.8、4.9 的性能数字会受到 template 基础镜像大小、文件布局和预置内容影响。正式对比应固定相同镜像及版本，优先使用官方 CubeSandbox 镜像；不同镜像基线的结果不应直接横向比较。
+4.7、4.8、4.9 的性能数字会受到 template 基础镜像大小、文件布局和预置内容影响。追加 `--has-workload` 时，template 默认使用国内 `cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-workload:latest`；海外环境可通过 `CUBE_TEMPLATE_IMAGE` 改为 `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/sandbox-workload:latest`。正式对比应固定相同镜像及版本，优先使用官方 CubeSandbox 镜像；不同镜像基线的结果不应直接横向比较。
 
 4.6、4.8、4.9 的每个独立测量档位之前以及 4.7 开始之前，都会清空沙箱并等待性能静默窗口（等待结束后会再次确认集群沙箱数为 0）；提供 Cubestor metrics URL 时，要求后端读写字节计数器连续保持不变，无法在超时内静默则拒绝继续测量。4.7 内部在每批数据准备后及批次清理完成后，还会等待 `cubestor_backend_written_bytes_total` 连续保持不变（未配置节点 metrics URL 时退化为固定等待）。默认静默窗口为 5 秒、总超时 60 秒、采样间隔 1 秒，可分别通过 `CUBE_BENCH_QUIET_SECONDS`、`CUBE_BENCH_QUIET_TIMEOUT`、`CUBE_BENCH_QUIET_POLL_INTERVAL` 调整。4.6 没有节点 metrics URL，采用固定静默等待；这些清理和等待均不计入性能结果。
 
@@ -89,7 +89,7 @@ CUBE_PROXY_NODE_IP=21.130.247.183 \
 
 4.8 和 4.9 测量跨节点恢复后的首次数据访问。source 与 target 必须满足跨节点恢复兼容性要求，包括 CPU/虚拟化能力、运行时和快照格式等；本 benchmark 不替代调度前兼容性筛选，正式测试前应先验证同一 workload 能从 source 成功恢复到 target。两项测试会通过 `cubeopscli` 临时隔离目标节点之外的调度节点，只能在允许改变调度状态的专用集群运行；即使已通过 `--has-workload --use-cubestor` 启用，若缺少必需环境变量或未设置 `CUBE_BENCH_ALLOW_NODE_ISOLATION=1`，脚本也会跳过这两项。
 
-4.8/4.9 必须能够从脚本运行机读取 target 节点的 Cubestor `/metrics`，并通过 `CUBE_BENCH_TARGET_METRICS_URL` 指定；这项要求与是否部署 Observability 无关。脚本用它确认档位前后端读写静默，并统计目标节点 `cubestor_backend_read_bytes_total`，无法读取或缺少指标时会拒绝测量。另需为 `CUBE_BENCH_TARGET_SSH` 配置到 target 的非交互 SSH（例如密钥认证且 `BatchMode=yes` 可成功）；SSH 只用于测试前的存储 RTT 和可用带宽探测，不参与正式恢复、首次读取及校验的计时窗口。运行前还应使用 `tests/perf/Dockerfile.resume-bench-helper` 构建包含 `/usr/local/libexec/cube-resume-workload` 的测试镜像。该 Dockerfile 默认基于国内 `sandbox-code:latest`，海外环境可通过 `BASE_IMAGE` 切换到国际镜像。正式可比测试不要使用可变的 `latest`，应将 `BASE_IMAGE` 固定到官方版本 tag 或 digest，并给派生镜像使用能追溯该版本的 tag：
+4.8/4.9 必须能够从脚本运行机读取 target 节点的 Cubestor `/metrics`，并通过 `CUBE_BENCH_TARGET_METRICS_URL` 指定；这项要求与是否部署 Observability 无关。脚本用它确认档位前后端读写静默，并统计目标节点 `cubestor_backend_read_bytes_total`，无法读取或缺少指标时会拒绝测量。另需为 `CUBE_BENCH_TARGET_SSH` 配置到 target 的非交互 SSH（例如密钥认证且 `BatchMode=yes` 可成功）；SSH 只用于测试前的存储 RTT 和可用带宽探测，不参与正式恢复、首次读取及校验的计时窗口。默认 `sandbox-workload` 镜像已包含 `/usr/local/libexec/cube-resume-workload`。如需自定义基础镜像，可使用 `tests/perf/Dockerfile.resume-bench-helper` 构建；该 Dockerfile 默认基于国内 `sandbox-code:latest`，海外环境可通过 `BASE_IMAGE` 切换到国际镜像。正式可比测试不要使用可变的 `latest`，应将 `BASE_IMAGE` 固定到官方版本 tag 或 digest，并给派生镜像使用能追溯该版本的 tag：
 
 ```bash
 # 国内镜像
@@ -102,12 +102,13 @@ sudo docker build -f tests/perf/Dockerfile.resume-bench-helper \
   -t sandbox-code:resume-bench .
 ```
 
-测试只使用镜像中的预编译 helper，不支持在 guest 内动态编译。`BASE_IMAGE` 同时决定 workload template 的基础大小和文件布局；为了保证报告可比性，应使用同一个官方镜像 tag 构建所有对比组，并在报告中保留 `Test Image`、`Template Backend` 和 `Repo Commit`。通过 `CUBE_TEMPLATE_IMAGE` 选择上述镜像，并提供存储后端探测 URL：
+测试只使用镜像中的预编译 helper，不支持在 guest 内动态编译。基础镜像决定 workload template 的大小和文件布局；为了保证报告可比性，应使用同一个官方镜像 tag 或 digest 作为基线（构建自定义镜像时固定 `BASE_IMAGE`），并在报告中保留 `Test Image`、`Template Backend` 和 `Repo Commit`。直接运行 4.8/4.9 时可省略 `CUBE_TEMPLATE_IMAGE` 以使用默认国内 `sandbox-workload:latest`（海外环境、固定版本 tag/digest 或使用上方自定义镜像时再通过 `CUBE_TEMPLATE_IMAGE` 指定），并提供存储后端探测 URL：
 
 必须列出全部已注册计算节点，而不只是 source/target：
 
 ```bash
-CUBE_TEMPLATE_IMAGE=sandbox-code:resume-bench \
+# 可选：海外环境、固定版本或使用自定义镜像时显式指定
+# CUBE_TEMPLATE_IMAGE=cube-sandbox-int.tencentcloudcr.com/cube-sandbox/sandbox-workload:latest \
 CUBE_NODES='source=10.0.0.11,target=10.0.0.12,worker3=10.0.0.13' \
 CUBE_BENCH_SOURCE_NODE=source \
 CUBE_BENCH_TARGET_NODE=target \

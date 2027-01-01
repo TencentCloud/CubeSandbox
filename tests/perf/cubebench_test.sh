@@ -106,6 +106,127 @@ printf 'PASS: template backend reporting\n'
 )
 printf 'PASS: opt-in Cubestor template backend\n'
 
+# Workload opt-in selects the workload-ready image by default, while callers can
+# still override CUBE_TEMPLATE_IMAGE at run time. Empty/unset falls back to the
+# mode default, whitespace-only fails fast, and cmd_run wires flags to create_tpl
+# and the report without honoring leaked CUBE_BENCH_WORKLOAD_ENABLED env vars.
+# shellcheck disable=SC2030,SC2031,SC2034,SC2317 # Subshell stubs sourced globals/helpers.
+(
+	set +e +u +o pipefail
+	unset CUBE_BENCH_WORKLOAD_ENABLED CUBE_TEMPLATE_IMAGE
+	[ "$(default_template_image)" = "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:latest" ] || exit 1
+	[ "$(resolve_template_image)" = "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:latest" ] || exit 1
+
+	CUBE_BENCH_WORKLOAD_ENABLED=0
+	[ "$(default_template_image)" = "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:latest" ] || exit 1
+	CUBE_TEMPLATE_IMAGE=""
+	[ "$(resolve_template_image)" = "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:latest" ] || exit 1
+	CUBE_TEMPLATE_IMAGE="custom.example.test/code:v1"
+	[ "$(resolve_template_image)" = "custom.example.test/code:v1" ] || exit 1
+
+	CUBE_BENCH_WORKLOAD_ENABLED=1
+	unset CUBE_TEMPLATE_IMAGE
+	[ "$(default_template_image)" = "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-workload:latest" ] || exit 1
+	[ "$(resolve_template_image)" = "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-workload:latest" ] || exit 1
+	CUBE_TEMPLATE_IMAGE=""
+	[ "$(resolve_template_image)" = "cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-workload:latest" ] || exit 1
+	CUBE_TEMPLATE_IMAGE="cube-sandbox-int.tencentcloudcr.com/cube-sandbox/sandbox-workload:latest"
+	[ "$(resolve_template_image)" = "cube-sandbox-int.tencentcloudcr.com/cube-sandbox/sandbox-workload:latest" ] || exit 1
+
+	CUBE_TEMPLATE_IMAGE="   "
+	if resolve_template_image >/dev/null 2>&1; then
+		printf 'FAIL: whitespace-only CUBE_TEMPLATE_IMAGE should be rejected\n' >&2
+		exit 1
+	fi
+)
+# shellcheck disable=SC2030,SC2031,SC2034,SC2317 # Subshell stubs sourced globals/helpers.
+(
+	set +e +u +o pipefail
+	run_cmd_case() {
+		local name="$1" img_state="$2" img_val="$3" leaked_workload="$4" expected_img="$5" expect_cubestor="$6"
+		shift 6
+		local case_dir="${tmp_root}/cmd-run-${name}"
+		mkdir -p "$case_dir"
+		local args_file="${case_dir}/cubemaster_args.txt"
+		local report_file="${case_dir}/report.md"
+		(
+			OUTPUT_MD="$report_file"
+			CUBE_BENCH_WORKLOAD_ENABLED="$leaked_workload"
+			case "$img_state" in
+			unset) unset CUBE_TEMPLATE_IMAGE ;;
+			set) CUBE_TEMPLATE_IMAGE="$img_val" ;;
+			esac
+			require_cmds() { return 0; }
+			get_node_count() { printf '1\n'; }
+			get_total_node_count() { printf '1\n'; }
+			check_host_quota() { return 0; }
+			env_reset() { return 0; }
+			cubemaster() {
+				printf '%s\n' "$@" >"$args_file"
+				printf '{"job":{"template_id":"tpl-cmd-run"}}\n'
+			}
+			wait_status_to_ready() { return 0; }
+			template_backend() {
+				if [ "${CUBE_BENCH_USE_CUBESTOR:-0}" = "1" ]; then
+					printf 'cubestor\n'
+				else
+					printf 'xfs\n'
+				fi
+			}
+			prepare_snapshot_bench() { return 0; }
+			print_test_env() { return 0; }
+			run_section() { return 0; }
+			cmd_run -y "$@" >/dev/null 2>&1
+		) || return 1
+		grep -Fxq -- "$expected_img" "$args_file" || {
+			printf 'FAIL: %s expected image %s in create_tpl args\n' "$name" "$expected_img" >&2
+			cat "$args_file" >&2
+			return 1
+		}
+		if [ "$expect_cubestor" = "1" ]; then
+			grep -Fxq -- '--backend' "$args_file" || return 1
+			grep -Fxq -- 'cubestor' "$args_file" || return 1
+		else
+			if grep -Fxq -- '--backend' "$args_file"; then
+				printf 'FAIL: %s should not pass --backend\n' "$name" >&2
+				return 1
+			fi
+		fi
+		assert_report_line "| Test Image | ${expected_img} |" "$report_file" || return 1
+	}
+
+	run_cmd_case normal-default unset "" 1 \
+		"cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:latest" 0 4.1 || exit 1
+	run_cmd_case normal-override set "custom.example.test/code:v1" 0 \
+		"custom.example.test/code:v1" 0 4.1 || exit 1
+	run_cmd_case workload-default unset "" 0 \
+		"cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-workload:latest" 1 \
+		--has-workload --use-cubestor 4.7 || exit 1
+	run_cmd_case workload-empty set "" 0 \
+		"cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-workload:latest" 1 \
+		--has-workload --use-cubestor 4.7 || exit 1
+	run_cmd_case workload-override set "cube-sandbox-int.tencentcloudcr.com/cube-sandbox/sandbox-workload:latest" 0 \
+		"cube-sandbox-int.tencentcloudcr.com/cube-sandbox/sandbox-workload:latest" 1 \
+		--has-workload --use-cubestor 4.7 || exit 1
+
+	# Whitespace-only CUBE_TEMPLATE_IMAGE must fail fast before any cluster reset.
+	reset_marker="${tmp_root}/cmd-run-ws-reset"
+	if (
+		CUBE_TEMPLATE_IMAGE="   "
+		require_cmds() { return 0; }
+		get_node_count() { printf '1\n'; }
+		env_reset() { : >"$reset_marker"; return 0; }
+		cmd_run -y 4.1 >/dev/null 2>&1
+	); then
+		printf 'FAIL: cmd_run should reject whitespace-only CUBE_TEMPLATE_IMAGE\n' >&2
+		exit 1
+	fi
+	if [ -e "$reset_marker" ]; then
+		printf 'FAIL: cmd_run ran env_reset before rejecting whitespace-only CUBE_TEMPLATE_IMAGE\n' >&2
+		exit 1
+	fi
+)
+printf 'PASS: workload template image default and override precedence\n'
 
 # Args: dir online present then one "cpu:package:core_cpus_list" per on-line CPU.
 make_cpu_sysfs() {

@@ -125,7 +125,7 @@ bash tests/perf/cubebench.sh run --has-workload --use-cubestor 4.7 4.8 4.9
 OUTPUT_MD=/tmp/cubebench.md bash tests/perf/cubebench.sh run 3.2 4.1
 ```
 
-4.7～4.9 默认关闭，必须同时使用 `--has-workload --use-cubestor`；后者会在创建测试模板时追加 `--backend cubestor`。部署时必须启用 Cubestor，Observability 可以不启用，但 4.8/4.9 的运行机必须能直接读取 target 的 Cubestor metrics。4.8/4.9 还需基于 `tests/perf/Dockerfile.resume-bench-helper` 构建预编译 helper 镜像，并通过 `CUBE_TEMPLATE_IMAGE` 指定。测试节点可能需要提高 Cubelet `host.quota`；source/target 必须兼容跨节点恢复。target 还需配置非交互 SSH，但它仅用于不计时的存储 RTT/带宽探测，不参与正式恢复路径。这些项目对基础镜像大小和文件布局敏感，正式对比应固定同一官方镜像版本。4.7 可能留下 snapshot、pause package、template 和 Cubestor 后端对象，存储空间紧张时应在下一轮测试前检查并清理。
+4.7～4.9 默认关闭，必须同时使用 `--has-workload --use-cubestor`；后者会在创建测试模板时追加 `--backend cubestor`。使用 `--has-workload` 时，template 镜像默认采用国内 `cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-workload:latest`；国际仓库可设置 `CUBE_TEMPLATE_IMAGE=cube-sandbox-int.tencentcloudcr.com/cube-sandbox/sandbox-workload:latest`。部署时必须启用 Cubestor，Observability 可以不启用，但 4.8/4.9 的运行机必须能直接读取 target 的 Cubestor metrics。默认 workload 镜像已包含 4.8/4.9 所需的预编译 helper；如需自定义基础镜像，可基于 `tests/perf/Dockerfile.resume-bench-helper` 构建，并通过 `CUBE_TEMPLATE_IMAGE` 指定。测试节点可能需要提高 Cubelet `host.quota`；source/target 必须兼容跨节点恢复。target 还需配置非交互 SSH，但它仅用于不计时的存储 RTT/带宽探测，不参与正式恢复路径。这些项目对基础镜像大小和文件布局敏感，正式对比应固定同一官方镜像版本。4.7 可能留下 snapshot、pause package、template 和 Cubestor 后端对象，存储空间紧张时应在下一轮测试前检查并清理。
 
 默认配置连接 `127.0.0.1` 上的单机部署。集群部署需指定可访问的服务地址，并跳过 3.3 节；该节通过本机的 `free(1)` 测量内存，只适用于单节点部署：
 
@@ -136,7 +136,7 @@ CUBE_PROXY_NODE_IP=10.0.0.6 \
 bash tests/perf/cubebench.sh run 3.2 4
 ```
 
-如果服务未使用默认端口，还需设置 `CUBE_MASTER_PORT`、`CUBE_OPS_IP`、`CUBE_OPS_PORT` 或 `CUBE_PROXY_PORT_HTTP`。如需使用国际镜像仓库，请设置 `CUBE_TEMPLATE_IMAGE=cube-sandbox-int.tencentcloudcr.com/cube-sandbox/sandbox-code:latest`。测试模板和 Python 虚拟环境由脚本自动创建。
+如果服务未使用默认端口，还需设置 `CUBE_MASTER_PORT`、`CUBE_OPS_IP`、`CUBE_OPS_PORT` 或 `CUBE_PROXY_PORT_HTTP`。常规测试如需使用国际镜像仓库，请设置 `CUBE_TEMPLATE_IMAGE=cube-sandbox-int.tencentcloudcr.com/cube-sandbox/sandbox-code:latest`（传入 `--has-workload` 时请改为 `cube-sandbox-int.tencentcloudcr.com/cube-sandbox/sandbox-workload:latest`）。测试模板和 Python 虚拟环境由脚本自动创建。
 
 ---
 

@@ -83,7 +83,8 @@
 #
 #   -y, --yes       skip the "destroys ALL sandboxes" confirmation prompt (same as
 #                   CUBE_BENCH_YES=1); may appear anywhere among the section ids
-#   --has-workload  opt in to workload-heavy sections 4.7-4.9
+#   --has-workload  opt in to workload-heavy sections 4.7-4.9 and default the test image
+#                   to sandbox-workload:latest unless CUBE_TEMPLATE_IMAGE is set
 #   --use-cubestor  create the test template with --backend cubestor; required together
 #                   with --has-workload for sections 4.7-4.9
 #
@@ -107,8 +108,13 @@
 # host.quota on the tested nodes without exhausting their real CPU or memory.
 #
 # Environment variables (run subcommand), all optional unless noted:
-#   CUBE_TEMPLATE_IMAGE   test image, default cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:latest
-#                         (outside mainland China: cube-sandbox-int.tencentcloudcr.com/cube-sandbox/sandbox-code:latest);
+#   CUBE_TEMPLATE_IMAGE   test image; normal runs default to
+#                         cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:latest,
+#                         while --has-workload defaults to
+#                         cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-workload:latest
+#                         (outside mainland China, set
+#                         cube-sandbox-int.tencentcloudcr.com/cube-sandbox/sandbox-code:latest or
+#                         cube-sandbox-int.tencentcloudcr.com/cube-sandbox/sandbox-workload:latest);
 #                         4.7-4.9 results depend on base-image size/layout, so pin one official image baseline
 #   CUBE_API_URL          CubeAPI base URL, default http://127.0.0.1:3000
 #   CUBE_API_KEY          CubeAPI key, default e2b_000000 (any non-empty value for a local deployment)
@@ -251,6 +257,29 @@ abs_path() {
 	/*) printf '%s\n' "$1" ;;
 	*) printf '%s\n' "${2%/}/$1" ;;
 	esac
+}
+
+DEFAULT_TEMPLATE_IMAGE="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:latest"
+DEFAULT_WORKLOAD_TEMPLATE_IMAGE="cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-workload:latest"
+
+default_template_image() {
+	if [ "${CUBE_BENCH_WORKLOAD_ENABLED:-0}" = "1" ]; then
+		printf '%s\n' "$DEFAULT_WORKLOAD_TEMPLATE_IMAGE"
+	else
+		printf '%s\n' "$DEFAULT_TEMPLATE_IMAGE"
+	fi
+}
+
+resolve_template_image() {
+	if [ -n "${CUBE_TEMPLATE_IMAGE:-}" ]; then
+		if [ -z "${CUBE_TEMPLATE_IMAGE//[[:space:]]/}" ]; then
+			color_echo "ERROR: CUBE_TEMPLATE_IMAGE must not be whitespace-only" >&2
+			return 1
+		fi
+		printf '%s\n' "$CUBE_TEMPLATE_IMAGE"
+	else
+		default_template_image
+	fi
 }
 
 require_cmds() {
@@ -675,6 +704,7 @@ cmd_run() {
 	CUBE_BENCH_USE_CUBESTOR="$use_cubestor"
 
 	sections="$(parse_sections "$@")" || exit 1
+	CUBE_TEMPLATE_IMAGE="$(resolve_template_image)" || exit 1
 	case " $sections " in
 	*" 4."*) need_examples=1 ;;
 	esac
@@ -694,6 +724,7 @@ cmd_run() {
 	for section in $sections; do
 		color_echo "  - $(section_title "$section")"
 	done
+	color_echo "template image: ${CUBE_TEMPLATE_IMAGE}"
 
 	# Resolve the master endpoint defaults before the warning below so the
 	# destructive-run prompt names the cluster that is actually about to be wiped.
@@ -837,7 +868,6 @@ cmd_run() {
 		exit 1
 	fi
 
-	CUBE_TEMPLATE_IMAGE="${CUBE_TEMPLATE_IMAGE:-cube-sandbox-cn.tencentcloudcr.com/cube-sandbox/sandbox-code:latest}"
 	CUBE_TEMPLATE_ID="$(create_tpl "${CUBE_TEMPLATE_IMAGE}")"
 	export CUBE_TEMPLATE_ID
 	if [ -z "$CUBE_TEMPLATE_ID" ] || [ "$CUBE_TEMPLATE_ID" = "null" ]; then
