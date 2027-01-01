@@ -75,6 +75,12 @@ pub struct WorkerPool {
     threads: Vec<JoinHandle<()>>,
 }
 
+#[derive(Debug)]
+pub(super) enum HandshakeError {
+    QueueFull,
+    Setup(io::Error),
+}
+
 pub(super) struct PoolShared {
     io: OwnedFd,
     control: OwnedFd,
@@ -441,7 +447,14 @@ fn worker(worker_id: usize, shared: Arc<PoolShared>, control: bool) {
             continue;
         }
         if control {
-            if control::dispatch_admin(&shared, &conn).is_err() {
+            if let Err(err) = control::dispatch_admin(&shared, &conn) {
+                if err.kind() != io::ErrorKind::UnexpectedEof {
+                    let ctrl = &conn.queue.controller;
+                    observe::debug(format_args!(
+                        "nvme controller {} admin queue closed: {err} (nqn={})",
+                        ctrl.cntlid, ctrl.nqn
+                    ));
+                }
                 conn.initiate_close();
             }
         } else {
@@ -1093,14 +1106,29 @@ mod tests {
                 .unwrap();
             (client, listener.accept().unwrap().0)
         };
+        // A failed epoll registration is not a queue rejection and must not
+        // consume the single available admission slot.
+        let (_client, server) = connect();
+        watch(
+            hub.control.as_raw_fd(),
+            libc::EPOLL_CTL_ADD,
+            server.as_raw_fd(),
+            0,
+            libc::EPOLLIN,
+        )
+        .unwrap();
+        assert!(matches!(
+            hub.accept(server, target.clone(), 1),
+            Err(HandshakeError::Setup(err)) if err.raw_os_error() == Some(libc::EEXIST)
+        ));
         let (mut first, server) = connect();
         hub.accept(server, target.clone(), 1).unwrap();
         let (_client, server) = connect();
         hub.expire_handshakes(Instant::now());
-        assert_eq!(
-            hub.accept(server, target.clone(), 1).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
+        assert!(matches!(
+            hub.accept(server, target.clone(), 1),
+            Err(HandshakeError::QueueFull)
+        ));
         hub.expire_handshakes(Instant::now() + Duration::from_secs(31));
         assert_eq!(first.read(&mut [0]).unwrap(), 0);
         let (mut last, server) = connect();

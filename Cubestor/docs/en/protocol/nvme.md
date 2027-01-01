@@ -25,9 +25,11 @@ On `overlay`, `cubestorcli attach` prepares the local layer first and connects d
 
 Connect commands use Fabrics capsules. Property reads return implemented controller registers. Property writes accept only `CC` (offset `0x14`) to set `EN` and transition to ready; other property writes return Invalid Field.
 
-Control workers use nonblocking socket I/O for handshakes and Admin messages. At most `accept-queue` plus the number of control workers can be handshaking at once. Handshakes have a 30-second deadline checked once per second. An in-progress backend open cannot be interrupted; its result is discarded if it returns after the deadline.
+Control workers use nonblocking socket I/O for handshakes and Admin messages. At most `accept-queue` plus the number of control workers can be handshaking at once. The 30-second handshake deadline starts when the server accepts the connection and includes time waiting for a worker. A handshake can expire before a worker reads the first message. An in-progress backend open cannot be interrupted; its result is discarded if it returns after the deadline.
 
-`KATO` controls Keep Alive timeout (`0` disables it). Receiving commands updates controller activity. Control workers check once per second. If a complete command capsule is waiting on an I/O socket of an otherwise expired controller, the check allows up to one additional KATO interval. Peeking neither consumes the command nor refreshes activity; a partial capsule does not qualify. Expiry closes the controller and its I/O queues.
+`KATO` controls Keep Alive timeout (`0` disables it). Receiving commands updates controller activity. If a complete command capsule is waiting on an I/O socket of an otherwise expired controller, the check allows up to one additional KATO interval. Peeking neither consumes the command nor refreshes activity; a partial capsule does not qualify. Expiry closes the controller and its I/O queues.
+
+A one-second timer schedules both handshake and Keep Alive timeout checks. If all control workers are blocked opening volumes, both checks and the release of unrelated controllers' volume locks can be delayed.
 
 ## Supported Admin commands
 

@@ -125,7 +125,9 @@ When `threads` is omitted, NBD, NVMe, and ublk default to online CPUs × 4, clam
 
 NVMe/TCP uses two independent epoll instances. The former handshake workers (`threads` clamped to 4–16) handle handshakes, Admin queues and keep-alive checks. After Connect, only I/O queues move to the `threads` data workers. `EPOLLONESHOT` still serializes each connection. Admin commands need not queue behind flushes even when all data workers are waiting for storage.
 
-FLUSH and FUA completion semantics are unchanged. Opening a volume can still block a control worker. Kernel namespace probe reads during attach and outstanding I/O during detach can still wait for data workers. See [NVMe/TCP](../protocol/nvme.md).
+FLUSH and FUA completion semantics are unchanged. Kernel namespace probe reads during attach and outstanding I/O during detach can still wait for data workers.
+
+Opening a volume can still block a control worker. If slow opens occupy all control workers, Admin commands, handshake cleanup and Keep Alive timeout checks must wait. This can delay volume lock release even for unrelated controllers. See [NVMe/TCP](../protocol/nvme.md).
 
 ublk uses a sharded inline `io_uring` worker pool: each worker owns one `io_uring`, one reusable user-copy buffer, and a local timer heap for deferred rate-limit retries, multiplexing hardware queues from many `/dev/ublkbN` devices without sleeping on a shared thread.
 

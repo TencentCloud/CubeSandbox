@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use super::controller::Target;
-use super::pool::{PoolShared, WorkerPool};
+use super::pool::{HandshakeError, PoolShared, WorkerPool};
 use super::wire;
 use crate::core::{Backend, Error, Frontend, Result};
 use crate::io_util::{
@@ -238,13 +238,17 @@ fn accept_loop(
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
-                    if let Err(err) = pool.accept(stream, Arc::clone(&target), limit) {
-                        let total = observe::nvme_handshake_rejected();
-                        if should_log_rate_limited(total) {
-                            observe::warn(format_args!(
-                                "nvme handshake rejected {peer}: {err} (limit={limit}, rejected_total={total})"
-                            ));
+                    match pool.accept(stream, Arc::clone(&target), limit) {
+                        Ok(()) => {}
+                        Err(HandshakeError::QueueFull) => {
+                            let total = observe::nvme_handshake_rejected();
+                            if should_log_rate_limited(total) {
+                                observe::warn(format_args!(
+                                    "nvme handshake queue full, closing {peer} (limit={limit}, rejected_total={total})"
+                                ));
+                            }
                         }
+                        Err(HandshakeError::Setup(err)) => observe::handshake_failed("nvme", &err),
                     }
                 }
                 Err(err) => match classify_accept_error(&err) {

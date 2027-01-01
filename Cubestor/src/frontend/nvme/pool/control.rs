@@ -22,7 +22,9 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use super::{exec, lock, observe, watch, wire, AttachedQueue, Conn, PoolShared, Step, Target};
+use super::{
+    exec, lock, observe, watch, wire, AttachedQueue, Conn, HandshakeError, PoolShared, Step, Target,
+};
 use wire::Pdu;
 
 // Keep room for Identify plus framing, not a connection's peak Get Log size.
@@ -68,7 +70,13 @@ impl Frames {
             // Admin dispatch only consumes the SQE. Drain inline data before
             // replying, even for unsupported commands such as Firmware Download.
             Incoming::Admin { .. } if self.buf[0] == wire::CAPSULE_CMD => hlen,
-            _ => return Err(ErrorKind::InvalidData.into()),
+            Incoming::Admin { .. } => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("unexpected Admin PDU type {:#x}", self.buf[0]),
+                ))
+            }
+            Incoming::Handshake => return Err(ErrorKind::InvalidData.into()),
         };
         self.buf.resize(buffered, 0);
         if !self.transfer(fd, plen)? {
@@ -179,15 +187,14 @@ impl PoolShared {
         stream: TcpStream,
         target: Arc<Target>,
         limit: usize,
-    ) -> io::Result<()> {
+    ) -> Result<(), HandshakeError> {
         let _ = stream.set_nodelay(true);
-        stream.set_nonblocking(true)?;
+        stream
+            .set_nonblocking(true)
+            .map_err(HandshakeError::Setup)?;
         let mut hs = lock(&self.handshakes);
         if hs.pending.len() >= limit {
-            return Err(io::Error::new(
-                ErrorKind::WouldBlock,
-                "handshake queue full",
-            ));
+            return Err(HandshakeError::QueueFull);
         }
         // Generation zero is reserved for handshakes, not registered queues.
         while hs.pending.contains_key(&hs.next) {
@@ -201,7 +208,8 @@ impl PoolShared {
             stream.as_raw_fd(),
             id.into(),
             libc::EPOLLIN | libc::EPOLLONESHOT,
-        )?;
+        )
+        .map_err(HandshakeError::Setup)?;
         hs.pending.insert(
             id,
             Some(Handshake {
@@ -428,6 +436,23 @@ mod tests {
     const ADMIN: Incoming = Incoming::Admin {
         max_transfer: wire::MAX_TRANSFER,
     };
+
+    #[test]
+    fn unexpected_admin_pdu_reports_type_but_clean_close_is_eof() {
+        let (server, client) = UnixStream::pair().unwrap();
+        let fd = server.as_raw_fd();
+        wire::send_h2c(client.as_raw_fd(), 1, 0, 0, &[], true).unwrap();
+        let err = Frames::default().receive(fd, ADMIN).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(err.to_string().contains("0x6"));
+
+        let (server, client) = UnixStream::pair().unwrap();
+        drop(client);
+        let err = Frames::default()
+            .receive(server.as_raw_fd(), ADMIN)
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+    }
 
     #[test]
     fn fragmented_admin_payload_is_drained_without_buffering_or_overread() {
