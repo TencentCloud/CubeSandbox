@@ -53,6 +53,11 @@ type RedisNodeInfo struct {
 	RealTimeCreateNum int64 `json:"RealTimeCreateNum,omitempty" redis:"realtime_create_num"`
 
 	NICQueues int64 `json:"nic_queues,omitempty" redis:"nic_queues"`
+
+	// LoadUpdate is the sampling instant of the physical-load group
+	// (cpu_util / mem_load_mb_usage), independent of update_at so freshness
+	// can be judged per metric group (issue #1939).
+	LoadUpdate string `json:"LoadUpdateAt,omitempty" redis:"load_update_at"`
 }
 
 // NodeMetric is the in-API-process view of a cubelet's resource report.
@@ -84,6 +89,15 @@ type NodeMetric struct {
 	DataDiskUsagePer    float64
 	StorageDiskUsagePer float64
 	SysDiskUsagePer     float64
+
+	// HasLoad marks a fresh physical-load reading (issue #1939): CpuUtil is
+	// 0~100 over the heartbeat window and MemUsageMB is MemTotal -
+	// MemAvailable. LoadMetricTime is the sampling instant, kept separate
+	// from MetricTime so the filters can judge freshness per group.
+	HasLoad        bool
+	CpuUtil        float64
+	MemUsageMB     int64
+	LoadMetricTime time.Time
 }
 
 const (
@@ -118,7 +132,7 @@ func WriteNodeMetric(ctx context.Context, m *NodeMetric) error {
 	if m == nil || m.NodeID == "" {
 		return errors.New("WriteNodeMetric: node id required")
 	}
-	if !m.HasAllocated && !m.HasDisk {
+	if !m.HasAllocated && !m.HasDisk && !m.HasLoad {
 		// Nothing to do: cubelet reported neither group, and writing
 		// just an update_at would falsely refresh MetricUpdate while
 		// the underlying values are stale.
@@ -149,6 +163,17 @@ func WriteNodeMetric(ctx context.Context, m *NodeMetric) error {
 			"data_disk_usage_per", m.DataDiskUsagePer,
 			"storage_disk_usage_per", m.StorageDiskUsagePer,
 			"sys_disk_usage_per", m.SysDiskUsagePer,
+		)
+	}
+	if m.HasLoad {
+		loadAt, err := m.LoadMetricTime.MarshalText()
+		if err != nil {
+			return fmt.Errorf("marshal load metric time: %w", err)
+		}
+		fields = append(fields,
+			"cpu_util", m.CpuUtil,
+			"mem_load_mb_usage", m.MemUsageMB,
+			"load_update_at", loadAt,
 		)
 	}
 	conn := wrapredis.GetRedis()
@@ -221,7 +246,7 @@ func UpdateNodeMetricInProcess(m *NodeMetric) error {
 	if m.NodeID == "" {
 		return errors.New("UpdateNodeMetricInProcess: node id required")
 	}
-	if !m.HasAllocated && !m.HasDisk {
+	if !m.HasAllocated && !m.HasDisk && !m.HasLoad {
 		return nil
 	}
 	v, exist := l.cache.Get(m.NodeID)
@@ -246,6 +271,22 @@ func UpdateNodeMetricInProcess(m *NodeMetric) error {
 		old.DataDiskUsagePer = m.DataDiskUsagePer
 		old.StorageDiskUsagePer = m.StorageDiskUsagePer
 		old.SysDiskUsagePer = m.SysDiskUsagePer
+	}
+	if m.HasLoad {
+		old.CpuUtil = m.CpuUtil
+		old.MemUsage = m.MemUsageMB
+		old.LoadMetricUpdate = m.LoadMetricTime
+		// The heartbeat arrived directly on this replica: the reading is
+		// fresh by construction, so mark presence and stamp the local
+		// arrival clock (issue #2870 review: the presence flag must match
+		// the values here, same as the Redis read path).
+		old.HasLoadMetrics = true
+		old.LoadMetricLocalUpdateAt = time.Now().Local()
+		// Track the raw stamp so a later Redis tick that replays the same
+		// reading does not refresh the arrival time (which would keep a
+		// stopped sampler looking fresh forever).
+		raw, _ := m.LoadMetricTime.MarshalText()
+		old.LoadUpdateRaw = string(raw)
 	}
 	return nil
 }
@@ -334,6 +375,19 @@ func (l *local) getNodeMetricFromRedis(ctx context.Context, key string) (*node.N
 	n.MetricUpdate.UnmarshalText([]byte(redisNode.MetricUpdate))
 	n.RealTimeCreateNum = redisNode.RealTimeCreateNum
 	n.NicQueues = redisNode.NICQueues
+	// Physical-load group (issue #1939). Presence is decided by the
+	// load_update_at field: an old cubelet that never writes it keeps the
+	// zero values, and the filters treat the node as "no load metrics".
+	// The raw stamp is carried through to the merge step, which refreshes
+	// the local arrival clock only when the stamp actually changed —
+	// replaying the same reading must not keep a stopped sampler looking
+	// fresh (issue #2870 review).
+	if redisNode.LoadUpdate != "" {
+		if err := n.LoadMetricUpdate.UnmarshalText([]byte(redisNode.LoadUpdate)); err == nil && !n.LoadMetricUpdate.IsZero() {
+			n.HasLoadMetrics = true
+			n.LoadUpdateRaw = redisNode.LoadUpdate
+		}
+	}
 	if log.IsDebug() {
 		CubeLog.WithContext(ctx).Debugf("getNodeMetricFromRedis:%+v", utils.InterfaceToString(redisNode))
 	}

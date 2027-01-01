@@ -516,6 +516,17 @@ func (l *local) updateNodeMetric(n *node.Node) error {
 		old.CpuLoadUsage = n.CpuLoadUsage
 		old.CpuUtil = n.CpuUtil
 		old.MemUsage = n.MemUsage
+		old.HasLoadMetrics = n.HasLoadMetrics
+		old.LoadMetricUpdate = n.LoadMetricUpdate
+		// Refresh the local arrival clock only when the load reading is
+		// actually new (a changed load_update_at stamp). Replaying the same
+		// Redis hash on every tick must not keep the reading looking fresh
+		// after the cubelet's sampler stopped delivering (issue #2870
+		// review: the documented local clock was never used before).
+		if n.LoadUpdateRaw != "" && n.LoadUpdateRaw != old.LoadUpdateRaw {
+			old.LoadMetricLocalUpdateAt = time.Now().Local()
+		}
+		old.LoadUpdateRaw = n.LoadUpdateRaw
 		old.DataDiskUsagePer = n.DataDiskUsagePer
 		old.StorageDiskUsagePer = n.StorageDiskUsagePer
 		old.SysDiskUsagePer = n.SysDiskUsagePer

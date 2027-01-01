@@ -247,7 +247,7 @@ func (svc *NodeService) UpdateNodeStatus(ctx context.Context, nodeID string, req
 	}
 	slowPathDBWrite := false
 
-	if req.Allocated != nil || req.DiskUsage != nil {
+	if req.Allocated != nil || req.DiskUsage != nil || req.Load != nil {
 		snap.MetricUpdate = metricTime
 		snap.MetricLocalUpdateAt = time.Now()
 		if a := req.Allocated; a != nil {
@@ -260,6 +260,14 @@ func (svc *NodeService) UpdateNodeStatus(ctx context.Context, nodeID string, req
 			snap.DataDiskUsagePer = d.DataDiskUsagePer
 			snap.StorageDiskUsagePer = d.StorageDiskUsagePer
 			snap.SysDiskUsagePer = d.SysDiskUsagePer
+		}
+		// The load group must reach the snapshot here, not only through the
+		// Redis rebuild path: the snapshot TTL is re-armed on every
+		// heartbeat, so a DB rebuild never happens on a live node and the
+		// view API would keep exporting zeros (issue #2870 review).
+		if l := req.Load; l != nil {
+			snap.CpuUtil = l.CpuUtilPercent
+			snap.MemUsage = l.MemUsageMB
 		}
 	}
 
@@ -353,7 +361,7 @@ func (svc *NodeService) applyHeartbeatQuota(ctx context.Context, nodeID string, 
 }
 
 func fanOutResourceMetric(ctx context.Context, nodeID string, req *model.UpdateNodeStatusRequest, metricTime time.Time) {
-	if req == nil || (req.Allocated == nil && req.DiskUsage == nil) {
+	if req == nil || (req.Allocated == nil && req.DiskUsage == nil && req.Load == nil) {
 		return
 	}
 	if metricTime.IsZero() {
@@ -372,6 +380,12 @@ func fanOutResourceMetric(ctx context.Context, nodeID string, req *model.UpdateN
 		m.DataDiskUsagePer = d.DataDiskUsagePer
 		m.StorageDiskUsagePer = d.StorageDiskUsagePer
 		m.SysDiskUsagePer = d.SysDiskUsagePer
+	}
+	if l := req.Load; l != nil {
+		m.HasLoad = true
+		m.CpuUtil = l.CpuUtilPercent
+		m.MemUsageMB = l.MemUsageMB
+		m.LoadMetricTime = req.LoadMetricTime
 	}
 	if err := nodemetric.WriteNodeMetric(m); err != nil {
 		logging.G(ctx).Warnf("nodemgmt: write node metric to redis failed: node=%s: %v", nodeID, err)
