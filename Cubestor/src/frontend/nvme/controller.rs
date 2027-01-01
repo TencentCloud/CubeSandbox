@@ -387,19 +387,28 @@ impl Controller {
         let now = mono_ms();
         let prev = self.last_active_ms.load(Ordering::Relaxed);
         if now.saturating_sub(prev) >= 100 {
-            self.last_active_ms.store(now, Ordering::Relaxed);
+            // A delayed I/O worker must not undo a newer Admin keep-alive.
+            self.last_active_ms.fetch_max(now, Ordering::Relaxed);
         }
     }
 
     /// `kato == 0` disables the timer. A command received inside the window
-    /// keeps the controller. The scan runs once a second, so expiry can be
-    /// up to one second late.
+    /// keeps the controller. The control poller rechecks queued I/O before
+    /// closing a controller that crossed this threshold.
     pub fn kato_expired(&self) -> bool {
         keep_alive_expired(
             self.kato_ms.load(Ordering::Relaxed),
             self.last_active_ms.load(Ordering::Relaxed),
             mono_ms(),
         )
+    }
+
+    /// A command waiting for an I/O worker may count for at most one more
+    /// interval. Never refresh last_active_ms by repeatedly peeking at it.
+    pub fn within_queued_command_window(&self) -> bool {
+        let kato = self.kato_ms.load(Ordering::Relaxed);
+        let last = self.last_active_ms.load(Ordering::Relaxed);
+        mono_ms().saturating_sub(last) <= 2 * u64::from(kato)
     }
 
     pub fn set_kato(&self, kato: u32) {

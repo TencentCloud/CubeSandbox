@@ -13,20 +13,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Shared epoll worker pool. One worker owns a connection until it has
-//! handled a batch of PDUs, then arms `EPOLLONESHOT` again.
+//! Separate control and I/O epolls, with one connection table for teardown.
+//! One worker owns a connection until it rearms `EPOLLONESHOT`.
+
+mod control;
 
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use super::controller::{AttachedQueue, Target};
+use super::controller::{AttachedQueue, Controller, Target};
 use super::exec::{self, IoJob, Pending, Step};
 use super::wire::{self, PooledPdu};
 use crate::frontend::defer::TimerWheel;
+use crate::io_util::{ACCEPT_WORKERS_MAX, ACCEPT_WORKERS_MIN};
 use crate::observe;
 use crate::ratelimit::DeferGuard;
 
@@ -72,9 +75,11 @@ pub struct WorkerPool {
 }
 
 pub(super) struct PoolShared {
-    epfd: RawFd,
-    eventfd: RawFd,
-    kato_fd: RawFd,
+    io: OwnedFd,
+    control: OwnedFd,
+    handshakes: Mutex<control::Handshakes>,
+    eventfd: OwnedFd,
+    kato_fd: OwnedFd,
     stop: AtomicBool,
     table: RwLock<SlotTable>,
     conn_batch: usize,
@@ -97,101 +102,73 @@ struct Conn {
 
 struct Runtime {
     sqhd: u16,
+    admin: control::Frames,
     pendings: Vec<Option<Pending>>,
     pending_perf: Vec<Option<crate::perf::DeferredPerf>>,
 }
 
+fn watch(epfd: RawFd, op: i32, fd: RawFd, token: u64, events: i32) -> io::Result<()> {
+    let mut ev = libc::epoll_event {
+        events: events as u32,
+        u64: token,
+    };
+    // SAFETY: the kernel borrows ev only for this call and validates both fds.
+    if unsafe { libc::epoll_ctl(epfd, op, fd, &mut ev) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 impl WorkerPool {
     pub fn start(threads: usize, conn_batch: usize) -> io::Result<Self> {
-        // SAFETY: `epoll_create1` takes only integer flags.
-        let epfd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
-        if epfd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `eventfd` takes only integer init value and flags.
-        let eventfd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-        if eventfd < 0 {
-            let err = io::Error::last_os_error();
-            // SAFETY: Closing `epfd` on init failure.
-            unsafe { libc::close(epfd) };
-            return Err(err);
-        }
-        let mut ev = libc::epoll_event {
-            events: libc::EPOLLIN as u32,
-            u64: WAKE_ID,
-        };
-        // SAFETY: `epfd` and `eventfd` are valid open fds and `&mut ev` is valid.
-        if unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, eventfd, &mut ev) } < 0 {
-            let err = io::Error::last_os_error();
-            // SAFETY: Closing `eventfd` and `epfd` on init failure.
-            unsafe {
-                libc::close(eventfd);
-                libc::close(epfd);
-            }
-            return Err(err);
-        }
-        let wheel = match TimerWheel::new() {
-            Ok(wheel) => wheel,
-            Err(err) => {
-                // SAFETY: Closing `eventfd` and `epfd` on init failure.
-                unsafe {
-                    libc::close(eventfd);
-                    libc::close(epfd);
+        // SAFETY: each successful creation returns a new, uniquely owned fd.
+        let (io, control, eventfd, kato_fd) = unsafe {
+            let create = |fd| {
+                if fd < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(OwnedFd::from_raw_fd(fd))
                 }
-                return Err(err);
-            }
-        };
-        let mut timer_ev = libc::epoll_event {
-            events: libc::EPOLLIN as u32,
-            u64: TIMER_ID,
-        };
-        // SAFETY: `epfd` and `wheel.fd()` are valid open fds and `&mut timer_ev` is valid.
-        if unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, wheel.fd(), &mut timer_ev) } < 0 {
-            let err = io::Error::last_os_error();
-            drop(wheel);
-            // SAFETY: Closing `eventfd` and `epfd` on init failure.
-            unsafe {
-                libc::close(eventfd);
-                libc::close(epfd);
-            }
-            return Err(err);
-        }
-        // SAFETY: `timerfd_create` takes only integer clock and flag arguments.
-        let kato_fd = unsafe {
-            libc::timerfd_create(
-                libc::CLOCK_MONOTONIC,
-                libc::TFD_CLOEXEC | libc::TFD_NONBLOCK,
+            };
+            (
+                create(libc::epoll_create1(libc::EPOLL_CLOEXEC))?,
+                create(libc::epoll_create1(libc::EPOLL_CLOEXEC))?,
+                create(libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK))?,
+                create(libc::timerfd_create(
+                    libc::CLOCK_MONOTONIC,
+                    libc::TFD_CLOEXEC | libc::TFD_NONBLOCK,
+                ))?,
             )
         };
-        if kato_fd < 0 {
-            let err = io::Error::last_os_error();
-            drop(wheel);
-            // SAFETY: Closing `eventfd` and `epfd` on init failure.
-            unsafe {
-                libc::close(eventfd);
-                libc::close(epfd);
-            }
-            return Err(err);
+        for poller in [&io, &control] {
+            watch(
+                poller.as_raw_fd(),
+                libc::EPOLL_CTL_ADD,
+                eventfd.as_raw_fd(),
+                WAKE_ID,
+                libc::EPOLLIN,
+            )?;
         }
-        arm_keep_alive(kato_fd);
-        let mut kato_ev = libc::epoll_event {
-            events: libc::EPOLLIN as u32,
-            u64: KATO_ID,
-        };
-        // SAFETY: `epfd` and `kato_fd` are valid open fds and `&mut kato_ev` is valid.
-        if unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, kato_fd, &mut kato_ev) } < 0 {
-            let err = io::Error::last_os_error();
-            drop(wheel);
-            // SAFETY: Closing `kato_fd`, `eventfd`, and `epfd` on init failure.
-            unsafe {
-                libc::close(kato_fd);
-                libc::close(eventfd);
-                libc::close(epfd);
-            }
-            return Err(err);
-        }
+        let wheel = TimerWheel::new()?;
+        watch(
+            io.as_raw_fd(),
+            libc::EPOLL_CTL_ADD,
+            wheel.fd(),
+            TIMER_ID,
+            libc::EPOLLIN,
+        )?;
+        arm_keep_alive(kato_fd.as_raw_fd())?;
+        watch(
+            control.as_raw_fd(),
+            libc::EPOLL_CTL_ADD,
+            kato_fd.as_raw_fd(),
+            KATO_ID,
+            libc::EPOLLIN,
+        )?;
         let shared = Arc::new(PoolShared {
-            epfd,
+            io,
+            control,
+            handshakes: Mutex::default(),
             eventfd,
             kato_fd,
             stop: AtomicBool::new(false),
@@ -202,20 +179,31 @@ impl WorkerPool {
             conn_batch: conn_batch.max(1),
             wheel,
         });
-        let n = threads.max(1);
-        let mut handles = Vec::with_capacity(n);
-        for i in 0..n {
-            let shared = Arc::clone(&shared);
-            handles.push(
-                thread::Builder::new()
-                    .name(format!("cubestord-nvme-{i}"))
-                    .spawn(move || worker(i, shared))?,
-            );
-        }
-        Ok(Self {
+        let mut pool = Self {
             shared,
-            threads: handles,
-        })
+            threads: Vec::new(),
+        };
+        // Reuse the former handshake thread budget. --threads remains the
+        // number of I/O workers, including for very small configurations.
+        for (control, count) in [
+            (false, threads.max(1)),
+            (true, threads.clamp(ACCEPT_WORKERS_MIN, ACCEPT_WORKERS_MAX)),
+        ] {
+            for i in 0..count {
+                let shared = Arc::clone(&pool.shared);
+                let name = if control {
+                    format!("nvme-ctrl-{i}")
+                } else {
+                    format!("cubestord-nvme-{i}")
+                };
+                pool.threads.push(
+                    thread::Builder::new()
+                        .name(name)
+                        .spawn(move || worker(i, shared, control))?,
+                );
+            }
+        }
+        Ok(pool)
     }
 
     pub fn hub(&self) -> Arc<PoolShared> {
@@ -232,10 +220,11 @@ impl WorkerPool {
         for conn in conns {
             conn.initiate_close();
         }
-        wake(self.shared.eventfd);
+        wake(self.shared.eventfd.as_raw_fd());
         for handle in self.threads.drain(..) {
             let _ = handle.join();
         }
+        drop(std::mem::take(&mut *lock(&self.shared.handshakes)));
         let leftover: Vec<Arc<Conn>> = {
             let mut tbl = write_table(&self.shared.table);
             tbl.free_ids.clear();
@@ -254,6 +243,14 @@ impl Drop for WorkerPool {
 }
 
 impl PoolShared {
+    fn poller(&self, qid: u16) -> RawFd {
+        if qid == 0 {
+            self.control.as_raw_fd()
+        } else {
+            self.io.as_raw_fd()
+        }
+    }
+
     fn registration_closed_error(&self, queue: &AttachedQueue) -> Option<io::Error> {
         if self.stop.load(Ordering::Acquire) {
             Some(io::Error::new(io::ErrorKind::BrokenPipe, "shutting down"))
@@ -278,6 +275,19 @@ impl PoolShared {
             return Err(err);
         }
         let raw = fd.as_raw_fd();
+        // Admin commands never own R2T transfers or deferred data requests.
+        // Allocate the I/O slots outside the shared registration lock.
+        let depth = if queue.qid == 0 {
+            0
+        } else {
+            usize::from(queue.depth)
+        };
+        let runtime = Runtime {
+            sqhd: queue.sqhd,
+            admin: control::Frames::default(),
+            pendings: (0..depth).map(|_| None).collect(),
+            pending_perf: (0..depth).map(|_| None).collect(),
+        };
         let mut tbl = write_table(&self.table);
         if let Some(err) = self.registration_closed_error(&queue) {
             drop(tbl);
@@ -290,13 +300,13 @@ impl PoolShared {
             (tbl.slots.len(), 1, false)
         };
         let token = event_token(slot_id, generation);
-        let mut ev = libc::epoll_event {
-            events: (libc::EPOLLIN | libc::EPOLLONESHOT) as u32,
-            u64: token,
-        };
-        // SAFETY: `self.epfd` and `raw` are valid open descriptors and `&mut ev` is valid.
-        if unsafe { libc::epoll_ctl(self.epfd, libc::EPOLL_CTL_ADD, raw, &mut ev) } < 0 {
-            let err = io::Error::last_os_error();
+        if let Err(err) = watch(
+            self.poller(queue.qid),
+            libc::EPOLL_CTL_ADD,
+            raw,
+            token,
+            libc::EPOLLIN | libc::EPOLLONESHOT,
+        ) {
             if from_free {
                 tbl.free_ids.push(slot_id);
             }
@@ -319,11 +329,7 @@ impl PoolShared {
             fd,
             pool: Arc::downgrade(self),
             target,
-            runtime: Mutex::new(Runtime {
-                sqhd: queue.sqhd,
-                pendings: (0..queue.depth as usize).map(|_| None).collect(),
-                pending_perf: (0..queue.depth as usize).map(|_| None).collect(),
-            }),
+            runtime: Mutex::new(runtime),
             queue,
             closing: AtomicBool::new(false),
             refs: AtomicUsize::new(1),
@@ -336,44 +342,35 @@ impl PoolShared {
     }
 
     pub(super) fn release_unregistered(&self, target: &Target, queue: AttachedQueue) {
-        release_queue(target, Some(self), 0, &queue);
+        release_queue(target, Some(self), &queue);
     }
 }
 
-fn release_queue(target: &Target, pool: Option<&PoolShared>, except: u64, queue: &AttachedQueue) {
+fn release_queue(target: &Target, pool: Option<&PoolShared>, queue: &AttachedQueue) {
     if queue.qid == 0 {
         target.detach_admin(&queue.controller);
         if let Some(pool) = pool {
-            pool.close_peers(queue.controller.cntlid, except);
+            for conn in pool.io_queues(&queue.controller) {
+                conn.initiate_close();
+            }
         }
     } else {
         queue.controller.release_io_qid(queue.qid);
     }
 }
 
-impl Drop for PoolShared {
-    fn drop(&mut self) {
-        if self.kato_fd >= 0 {
-            // SAFETY: `self.kato_fd` is exclusively owned by `PoolShared` and closed once on drop.
-            unsafe { libc::close(self.kato_fd) };
-        }
-        if self.eventfd >= 0 {
-            // SAFETY: `self.eventfd` is exclusively owned by `PoolShared` and closed once on drop.
-            unsafe { libc::close(self.eventfd) };
-        }
-        if self.epfd >= 0 {
-            // SAFETY: `self.epfd` is exclusively owned by `PoolShared` and closed once on drop.
-            unsafe { libc::close(self.epfd) };
-        }
-    }
-}
-
-fn worker(worker_id: usize, shared: Arc<PoolShared>) {
-    let _perf_worker = crate::perf::register_worker(format!("nvme-w{worker_id}"));
+fn worker(worker_id: usize, shared: Arc<PoolShared>, control: bool) {
+    let epfd = if control {
+        shared.control.as_raw_fd()
+    } else {
+        shared.io.as_raw_fd()
+    };
+    let _perf_worker =
+        (!control).then(|| crate::perf::register_worker(format!("nvme-w{worker_id}")));
     let mut event = libc::epoll_event { events: 0, u64: 0 };
     loop {
-        // SAFETY: `shared.epfd` is open for the pool lifetime and `&mut event` is valid for 1 event.
-        let n = unsafe { libc::epoll_wait(shared.epfd, &mut event, 1, -1) };
+        // SAFETY: shared owns epfd and event is valid for one result.
+        let n = unsafe { libc::epoll_wait(epfd, &mut event, 1, -1) };
         if n < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
@@ -383,28 +380,25 @@ fn worker(worker_id: usize, shared: Arc<PoolShared>) {
         if n == 0 {
             continue;
         }
-        if event.u64 == WAKE_ID {
-            let mut value = 0u64;
-            // SAFETY: `shared.eventfd` is open and `&mut value` is an 8-byte `u64` buffer.
-            unsafe {
-                libc::read(
-                    shared.eventfd,
-                    (&mut value as *mut u64).cast(),
-                    std::mem::size_of::<u64>(),
-                );
-            }
-            if shared.stop.load(Ordering::Acquire) {
-                wake(shared.eventfd);
-                break;
-            }
-            continue;
+        // Shutdown is the only writer. Leave the level-triggered fd readable
+        // so both epolls wake all their waiters, including late starters.
+        if event.u64 == WAKE_ID || shared.stop.load(Ordering::Acquire) {
+            break;
         }
         if event.u64 == KATO_ID {
             let mut value = [0u8; 8];
             // SAFETY: `shared.kato_fd` is open and `value` is an 8-byte buffer.
-            unsafe {
-                libc::read(shared.kato_fd, value.as_mut_ptr().cast(), value.len());
+            let n = unsafe {
+                libc::read(
+                    shared.kato_fd.as_raw_fd(),
+                    value.as_mut_ptr().cast(),
+                    value.len(),
+                )
+            };
+            if n != value.len() as isize {
+                continue;
             }
+            shared.expire_handshakes(std::time::Instant::now());
             expire_keep_alive(&shared);
             continue;
         }
@@ -422,13 +416,23 @@ fn worker(worker_id: usize, shared: Arc<PoolShared>) {
             continue;
         }
         let token = event.u64;
+        if token >> 32 == 0 {
+            shared.advance_handshake(token);
+            continue;
+        }
         let Some(conn) = lookup_conn(&shared.table, token) else {
             continue;
         };
         if !conn.try_acquire() {
             continue;
         }
-        dispatch(&shared, &conn, false);
+        if control {
+            if control::dispatch_admin(&shared, &conn).is_err() {
+                conn.initiate_close();
+            }
+        } else {
+            dispatch(&shared, &conn, false);
+        }
         conn.release();
     }
 }
@@ -492,7 +496,7 @@ fn dispatch(shared: &PoolShared, conn: &Arc<Conn>, from_timer: bool) {
     }
     if dead
         || shared.stop.load(Ordering::Acquire)
-        || (!conn.closing.load(Ordering::Acquire) && !rearm(shared.epfd, conn))
+        || (!conn.closing.load(Ordering::Acquire) && !rearm(shared.io.as_raw_fd(), conn))
     {
         conn.initiate_close();
     }
@@ -524,17 +528,12 @@ fn resume(conn: &Conn) -> IoFlow {
 }
 
 fn process_one(shared: &PoolShared, conn: &Conn) -> IoFlow {
-    if shared.stop.load(Ordering::Acquire)
-        || (conn.queue.qid != 0 && !conn.queue.controller.alive.load(Ordering::Acquire))
-    {
+    debug_assert_ne!(conn.queue.qid, 0);
+    if shared.stop.load(Ordering::Acquire) || !conn.queue.controller.alive.load(Ordering::Acquire) {
         return IoFlow::Dead;
     }
     let fd = conn.fd.as_raw_fd();
-    let mut perf_req = if conn.queue.qid != 0 {
-        crate::perf::begin_request(crate::perf::OpKind::Other)
-    } else {
-        crate::perf::RequestGuard::inactive()
-    };
+    let mut perf_req = crate::perf::begin_request(crate::perf::OpKind::Other);
     let pdu = {
         let _proto = crate::perf::enter_stage(crate::perf::Stage::Proto);
         let mut recv_buf = exec::take_cached_write_buf();
@@ -550,7 +549,7 @@ fn process_one(shared: &PoolShared, conn: &Conn) -> IoFlow {
     };
     if shared.stop.load(Ordering::Acquire)
         || conn.closing.load(Ordering::Acquire)
-        || (conn.queue.qid != 0 && !conn.queue.controller.alive.load(Ordering::Acquire))
+        || !conn.queue.controller.alive.load(Ordering::Acquire)
     {
         match pdu {
             PooledPdu::Capsule { data, .. } | PooledPdu::H2c { data, .. } => {
@@ -566,19 +565,12 @@ fn process_one(shared: &PoolShared, conn: &Conn) -> IoFlow {
     let step = match pdu {
         PooledPdu::Capsule { sqe, data } => {
             conn.queue.controller.note_activity();
-            if sqe[0] == 0x7f || conn.queue.qid == 0 {
+            if sqe[0] == 0x7f {
                 perf_req.cancel();
             } else {
                 perf_req.set_op(crate::perf::op_from_nvme(sqe[0]));
             }
-            exec::on_capsule(
-                &conn.target,
-                &conn.queue.controller,
-                conn.queue.qid,
-                &sqe,
-                data,
-                &mut runtime.pendings,
-            )
+            exec::io_capsule(&conn.queue.controller, &sqe, data, &mut runtime.pendings)
         }
         PooledPdu::H2c {
             ttag,
@@ -751,9 +743,14 @@ impl Conn {
         // SAFETY: `self.fd` is an open socket fd owned by `Conn`.
         unsafe { libc::shutdown(fd, libc::SHUT_RDWR) };
         if let Some(pool) = self.pool.upgrade() {
-            // SAFETY: `pool.epfd` and `fd` are valid open descriptors.
+            // SAFETY: pool and self keep both descriptors open.
             unsafe {
-                libc::epoll_ctl(pool.epfd, libc::EPOLL_CTL_DEL, fd, std::ptr::null_mut());
+                libc::epoll_ctl(
+                    pool.poller(self.queue.qid),
+                    libc::EPOLL_CTL_DEL,
+                    fd,
+                    std::ptr::null_mut(),
+                );
             }
         }
         self.release();
@@ -789,22 +786,21 @@ impl Conn {
 impl Drop for Conn {
     fn drop(&mut self) {
         let pool = self.pool.upgrade();
-        release_queue(&self.target, pool.as_deref(), self.token, &self.queue);
+        release_queue(&self.target, pool.as_deref(), &self.queue);
     }
 }
 
 impl PoolShared {
-    fn close_peers(&self, cntlid: u16, except: u64) {
-        let peers: Vec<Arc<Conn>> = read_table(&self.table)
+    fn io_queues(&self, controller: &Arc<Controller>) -> Vec<Arc<Conn>> {
+        // A controller ID may already have been reused after detach_admin.
+        // Snapshot only queues owned by this particular controller instance.
+        read_table(&self.table)
             .slots
             .iter()
             .filter_map(|s| s.entry.as_ref())
-            .filter(|conn| conn.token != except && conn.queue.controller.cntlid == cntlid)
+            .filter(|conn| conn.queue.qid != 0 && Arc::ptr_eq(&conn.queue.controller, controller))
             .cloned()
-            .collect();
-        for conn in peers {
-            conn.initiate_close();
-        }
+            .collect()
     }
 }
 
@@ -823,9 +819,29 @@ fn expire_keep_alive(shared: &PoolShared) {
         .collect();
     for conn in expired {
         if conn.queue.qid == 0 {
+            let ctrl = &conn.queue.controller;
+            // During detach the host can stop keep-alives while waiting for
+            // a namespace probe read. The control poller can now run ahead
+            // of the I/O poller that would normally account for that request.
+            if ctrl.within_queued_command_window()
+                && shared.io_queues(ctrl).iter().any(|peer| {
+                    wire::queued_capsule(peer.fd.as_raw_fd(), peer.target.max_transfer())
+                })
+            {
+                observe::info(format_args!(
+                    "nvme controller {} pending command at keep-alive check ({} ms)",
+                    ctrl.cntlid,
+                    ctrl.kato()
+                ));
+                continue;
+            }
+            if !ctrl.kato_expired() {
+                continue;
+            }
             observe::info(format_args!(
-                "nvme controller {} keep-alive timeout",
-                conn.queue.controller.cntlid
+                "nvme controller {} keep-alive timeout ({} ms)",
+                ctrl.cntlid,
+                ctrl.kato()
             ));
         } else {
             observe::warn(format_args!(
@@ -837,7 +853,7 @@ fn expire_keep_alive(shared: &PoolShared) {
     }
 }
 
-fn arm_keep_alive(fd: RawFd) {
+fn arm_keep_alive(fd: RawFd) -> io::Result<()> {
     let second = libc::timespec {
         tv_sec: 1,
         tv_nsec: 0,
@@ -847,9 +863,10 @@ fn arm_keep_alive(fd: RawFd) {
         it_value: second,
     };
     // SAFETY: `fd` is a valid timerfd and `&spec` points to a valid `itimerspec`.
-    unsafe {
-        libc::timerfd_settime(fd, 0, &spec, std::ptr::null_mut());
+    if unsafe { libc::timerfd_settime(fd, 0, &spec, std::ptr::null_mut()) } < 0 {
+        return Err(io::Error::last_os_error());
     }
+    Ok(())
 }
 
 fn wake(fd: RawFd) {
@@ -939,6 +956,99 @@ mod tests {
     }
 
     #[test]
+    fn queued_capsule_defers_expiry_once_but_cannot_pin_controller() {
+        let dir = temp_dir("queued-kato");
+        local::create(&dir, "disk", 1024 * 1024, 0, 4096).unwrap();
+        let target = Target::new(
+            Arc::new(LocalBackend::open(&dir, false).unwrap()),
+            false,
+            2,
+            wire::MAX_TRANSFER,
+            "127.0.0.1:0".parse().unwrap(),
+        );
+        let mut pool = WorkerPool::start(1, 1).unwrap();
+        let hub = pool.hub();
+        let nqn = nqn_for_export("disk").unwrap();
+        let register = |qid, id| {
+            let (sqe, data) = connect_sqe_and_data(&nqn, qid, id);
+            let queue = target.connect(&sqe, &data).queue.unwrap();
+            let ctrl = Arc::clone(&queue.controller);
+            let (srv, client) = socket_pair();
+            hub.register(srv, Arc::clone(&target), queue).unwrap();
+            (client, ctrl)
+        };
+        let (_admin, ctrl) = register(0, 0xffff);
+        let (slow, _) = register(1, ctrl.cntlid);
+        let (queued, _) = register(2, ctrl.cntlid);
+        // One partial PDU prevents the sole I/O worker from reading queue 2.
+        wire::send_all(slow.as_raw_fd(), &[wire::CAPSULE_CMD]).unwrap();
+        let peers = hub.io_queues(&ctrl);
+        let first = peers.iter().find(|c| c.queue.qid == 1).unwrap();
+        for _ in 0..100 {
+            if first.refs.load(Ordering::Acquire) > 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(first.refs.load(Ordering::Acquire) > 1);
+        drop(peers);
+        wire::send_capsule_cmd(queued.as_raw_fd(), &[0; 64], &[]).unwrap();
+        ctrl.set_kato(1000);
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(ctrl.kato_expired());
+        expire_keep_alive(&hub);
+        assert!(ctrl.alive.load(Ordering::Acquire));
+        std::thread::sleep(Duration::from_millis(1000));
+        expire_keep_alive(&hub);
+        assert!(!ctrl.alive.load(Ordering::Acquire));
+        pool.shutdown();
+        drop(ctrl);
+        local::delete(&dir, "disk").unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn handshake_timeout_returns_capacity_and_closes_socket() {
+        use std::io::Read;
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Instant;
+        let dir = temp_dir("hs-timeout");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let target = Target::new(
+            Arc::new(LocalBackend::open(&dir, false).unwrap()),
+            false,
+            1,
+            wire::MAX_TRANSFER,
+            addr,
+        );
+        let mut pool = WorkerPool::start(1, 1).unwrap();
+        let hub = pool.hub();
+        let connect = || {
+            let client = TcpStream::connect(addr).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            (client, listener.accept().unwrap().0)
+        };
+        let (mut first, server) = connect();
+        hub.accept(server, target.clone(), 1).unwrap();
+        let (_client, server) = connect();
+        hub.expire_handshakes(Instant::now());
+        assert_eq!(
+            hub.accept(server, target.clone(), 1).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        hub.expire_handshakes(Instant::now() + Duration::from_secs(31));
+        assert_eq!(first.read(&mut [0]).unwrap(), 0);
+        let (mut last, server) = connect();
+        hub.accept(server, target, 1).unwrap();
+        pool.shutdown();
+        assert_eq!(last.read(&mut [0]).unwrap(), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn epoll_add_failure_releases_qid_once_and_allows_reuse() {
         let dir = temp_dir("epoll-fail");
         local::create(&dir, "disk1", 1024 * 1024, 0, 4096).unwrap();
@@ -998,15 +1108,29 @@ mod tests {
         );
 
         // Admin epoll_ctl(ADD) failure must detach controller and release disk2's lock.
+        // A fresh allocator models cntlid reuse without cycling through 65k IDs.
+        let second = Target::new(
+            Arc::new(LocalBackend::open(&dir, false).unwrap()),
+            false,
+            4,
+            wire::MAX_TRANSFER,
+            "127.0.0.1:0".parse().unwrap(),
+        );
         let (admin2_sqe, admin2_data) = connect_sqe_and_data(&nqn2, 0, 0xffff);
-        let admin2_res = target.connect(&admin2_sqe, &admin2_data);
+        let admin2_res = second.connect(&admin2_sqe, &admin2_data);
         assert_eq!(admin2_res.status, 0);
+        assert_eq!(admin2_res.dw0, u32::from(cntlid));
         let null_fd2: OwnedFd = File::open("/dev/null").unwrap().into();
         let err2 = hub
-            .register(null_fd2, Arc::clone(&target), admin2_res.queue.unwrap())
+            .register(null_fd2, second, admin2_res.queue.unwrap())
             .unwrap_err();
         assert_eq!(err2.raw_os_error(), Some(libc::EPERM));
         local::delete(&dir, "disk2").expect("disk2 lock must be released on admin register error");
+        assert_ne!(
+            target.connect(&io_sqe, &io_data).status,
+            0,
+            "disk1 must still own qid=1"
+        );
 
         pool.shutdown();
         local::delete(&dir, "disk1").expect("disk1 lock must be released after shutdown");

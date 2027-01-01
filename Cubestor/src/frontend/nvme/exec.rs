@@ -129,10 +129,8 @@ impl Drop for OwnedWriteBuf {
     }
 }
 
-pub(super) fn on_capsule(
-    target: &Target,
+pub(super) fn io_capsule(
     controller: &Arc<Controller>,
-    qid: u16,
     sqe: &[u8; 64],
     data: AlignedBuf,
     pendings: &mut [Option<Pending>],
@@ -142,20 +140,13 @@ pub(super) fn on_capsule(
     if sqe[0] == 0x7f {
         return Ok(fabrics(controller, cid, sqe));
     }
-    if qid == 0 {
-        if !controller.ready() {
-            return Ok(status(cid, CMD_SEQ));
-        }
-        admin(target, controller, cid, sqe, &data)
-    } else {
-        if !controller.alive.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(ExecError::Fatal("controller closed"));
-        }
-        if !controller.ready() {
-            return Ok(status(cid, CMD_SEQ));
-        }
-        io_cmd(controller, cid, sqe, data.take(), pendings)
+    if !controller.alive.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(ExecError::Fatal("controller closed"));
     }
+    if !controller.ready() {
+        return Ok(status(cid, CMD_SEQ));
+    }
+    io_cmd(controller, cid, sqe, data.take(), pendings)
 }
 
 pub(super) fn on_h2c(
@@ -256,22 +247,22 @@ fn property(controller: &Controller, cid: u16, sqe: &[u8; 64]) -> Step {
     }
 }
 
-fn admin(
-    target: &Target,
-    controller: &Controller,
-    cid: u16,
-    sqe: &[u8; 64],
-    data: &[u8],
-) -> Result<Step, ExecError> {
-    let _ = data;
+pub(super) fn admin_capsule(target: &Target, controller: &Controller, sqe: &[u8; 64]) -> Step {
+    let cid = u16_at(sqe, 2);
+    if sqe[0] == 0x7f {
+        return fabrics(controller, cid, sqe);
+    }
+    if !controller.ready() {
+        return status(cid, CMD_SEQ);
+    }
     match sqe[0] {
-        0x02 => Ok(get_log(target, controller, cid, sqe)),
-        0x06 => Ok(identify(controller, cid, sqe)),
-        0x09 => Ok(set_features(controller, cid, sqe)),
-        0x0a => Ok(get_features(controller, cid, sqe)),
-        0x0c => Ok(Step::Idle),
-        0x18 => Ok(status(cid, SUCCESS)),
-        _ => Ok(status(cid, INVALID_OPCODE)),
+        0x02 => get_log(target, controller, cid, sqe),
+        0x06 => identify(controller, cid, sqe),
+        0x09 => set_features(controller, cid, sqe),
+        0x0a => get_features(controller, cid, sqe),
+        0x0c => Step::Idle,
+        0x18 => status(cid, SUCCESS),
+        _ => status(cid, INVALID_OPCODE),
     }
 }
 
@@ -1088,7 +1079,7 @@ mod tests {
         inline_buf.fill(0xAA);
         let inline_ptr = inline_buf.as_ptr();
         assert!(matches!(
-            on_capsule(&target, &ctrl, 1, &sqe, inline_buf, &mut slots),
+            io_capsule(&ctrl, &sqe, inline_buf, &mut slots),
             Ok(Step::Response {
                 status: SUCCESS,
                 ..
@@ -1103,7 +1094,7 @@ mod tests {
         sqe[39] = SGL_TRANSPORT;
         sqe[40] = 8; // LBA 8 -> offset 4096
         assert!(matches!(
-            on_capsule(&target, &ctrl, 1, &sqe, AlignedBuf::empty(), &mut slots),
+            io_capsule(&ctrl, &sqe, AlignedBuf::empty(), &mut slots),
             Ok(Step::R2t { ttag: 0, .. })
         ));
         let mut h2c_buf = AlignedBuf::new(4096);
@@ -1123,7 +1114,7 @@ mod tests {
         sqe[2..4].copy_from_slice(&3u16.to_le_bytes());
         sqe[40] = 16; // LBA 16 -> offset 8192
         assert!(matches!(
-            on_capsule(&target, &ctrl, 1, &sqe, AlignedBuf::empty(), &mut slots),
+            io_capsule(&ctrl, &sqe, AlignedBuf::empty(), &mut slots),
             Ok(Step::R2t { ttag: 0, .. })
         ));
         let mut chunk1 = AlignedBuf::new(2048);

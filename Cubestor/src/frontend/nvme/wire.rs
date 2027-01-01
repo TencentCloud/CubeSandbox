@@ -143,22 +143,24 @@ where
     F: FnMut(&mut [u8]) -> io::Result<()>,
 {
     read_exact(&mut header_buf[..8])?;
-    let pdu_type = header_buf[0];
-    let flags = header_buf[1];
-    let hlen = header_buf[2] as usize;
-    let plen =
-        u32::from_le_bytes([header_buf[4], header_buf[5], header_buf[6], header_buf[7]]) as usize;
-    if flags & 0x3 != 0 {
+    let (hlen, plen) = pdu_lengths(&header_buf[..8], max_transfer)?;
+    if hlen > 8 {
+        read_exact(&mut header_buf[8..hlen])?;
+    }
+    Ok((header_buf[0], header_buf[1], hlen, plen - hlen))
+}
+
+pub(super) fn pdu_lengths(header: &[u8], max_transfer: usize) -> io::Result<(usize, usize)> {
+    let hlen = header[2] as usize;
+    let plen = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+    if header[1] & 0x3 != 0 {
         return Err(proto("digest flag set"));
     }
     let max_plen = max_transfer.max(MAX_TRANSFER).saturating_add(128);
     if !(8..=128).contains(&hlen) || plen < hlen || plen > max_plen {
         return Err(proto("bad PDU lengths"));
     }
-    if hlen > 8 {
-        read_exact(&mut header_buf[8..hlen])?;
-    }
-    Ok((pdu_type, flags, hlen, plen - hlen))
+    Ok((hlen, plen))
 }
 
 fn read_pdu_with<F>(max_transfer: usize, mut read_exact: F) -> io::Result<Pdu>
@@ -273,7 +275,7 @@ fn parse_h2c_header(
     ))
 }
 
-fn parse_pdu(pdu_type: u8, flags: u8, header: &[u8], data: Vec<u8>) -> io::Result<Pdu> {
+pub(super) fn parse_pdu(pdu_type: u8, flags: u8, header: &[u8], data: Vec<u8>) -> io::Result<Pdu> {
     match pdu_type {
         ICREQ => {
             if header.len() != 128 || !data.is_empty() {
@@ -395,12 +397,16 @@ pub fn send_h2c(
 }
 
 pub fn send_icresp(fd: RawFd, maxdata: u32) -> io::Result<()> {
+    send_all(fd, &build_icresp(maxdata))
+}
+
+pub(super) fn build_icresp(maxdata: u32) -> [u8; 128] {
     let mut buf = [0u8; 128];
     buf[0] = ICRESP;
     buf[2] = 128;
     buf[4..8].copy_from_slice(&128u32.to_le_bytes());
     buf[12..16].copy_from_slice(&maxdata.to_le_bytes());
-    send_all(fd, &buf)
+    buf
 }
 
 fn build_capsule_resp(cqe: &[u8; 16]) -> [u8; 24] {
@@ -502,6 +508,40 @@ pub fn send_completion_with_max(
     data: &[u8],
     max_transfer: usize,
 ) -> io::Result<()> {
+    encode_completion(
+        qid,
+        sqhd,
+        depth,
+        disabled,
+        cid,
+        dw0,
+        dw1,
+        status,
+        data,
+        max_transfer,
+        |slices| match slices {
+            [response] => send_all(fd, response),
+            _ => send_vectored_all(fd, slices),
+        },
+    )
+}
+
+/// Share C2H splitting and completion encoding between inline I/O and
+/// nonblocking control sockets. Only the latter need to buffer partial replies.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn encode_completion(
+    qid: u16,
+    sqhd: &mut u16,
+    depth: u16,
+    disabled: bool,
+    cid: u16,
+    dw0: u32,
+    dw1: u32,
+    status: u16,
+    data: &[u8],
+    max_transfer: usize,
+    mut emit: impl FnMut(&mut [IoSlice<'_>]) -> io::Result<()>,
+) -> io::Result<()> {
     let chunk = max_transfer.max(4096);
     let mut offset = 0usize;
     while data.len().saturating_sub(offset) > chunk {
@@ -510,7 +550,7 @@ pub fn send_completion_with_max(
             IoSlice::new(&hdr),
             IoSlice::new(&data[offset..offset + chunk]),
         ];
-        send_vectored_all(fd, &mut slices)?;
+        emit(&mut slices)?;
         offset += chunk;
     }
     let head = if disabled {
@@ -522,12 +562,12 @@ pub fn send_completion_with_max(
     };
     let resp = build_capsule_resp(&cqe(dw0, dw1, head, qid, cid, status));
     if data.is_empty() {
-        return send_all(fd, &resp);
+        return emit(&mut [IoSlice::new(&resp)]);
     }
     let tail = &data[offset..];
     let hdr = build_c2h_hdr(cid, offset as u32, tail.len(), true);
     let mut slices = [IoSlice::new(&hdr), IoSlice::new(tail), IoSlice::new(&resp)];
-    send_vectored_all(fd, &mut slices)
+    emit(&mut slices)
 }
 
 fn proto(msg: &str) -> io::Error {
@@ -684,6 +724,33 @@ where
     Ok(())
 }
 
+/// Check only on suspected KATO expiry. A partial header or a stalled
+/// in-capsule payload must not count as a queued command.
+pub(super) fn queued_capsule(fd: RawFd, max_transfer: usize) -> bool {
+    let mut header = [0u8; 72];
+    // SAFETY: header is writable for 72 bytes and recv does not retain it.
+    let n = unsafe {
+        libc::recv(
+            fd,
+            header.as_mut_ptr().cast(),
+            header.len(),
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    if n != header.len() as isize || header[0] != CAPSULE_CMD {
+        return false;
+    }
+    let Ok((72, plen)) = pdu_lengths(&header, max_transfer) else {
+        return false;
+    };
+    if plen == header.len() {
+        return true;
+    }
+    let mut available: libc::c_int = 0;
+    // SAFETY: FIONREAD writes one int into available.
+    unsafe { libc::ioctl(fd, libc::FIONREAD, &mut available) == 0 && available >= plen as i32 }
+}
+
 pub fn socket_has_bytes(fd: RawFd) -> io::Result<bool> {
     let mut byte = [0u8; 1];
     loop {
@@ -716,6 +783,24 @@ pub fn socket_has_bytes(fd: RawFd) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_capsule_requires_a_complete_frame_and_preserves_bytes() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        let (tx, rx) = UnixStream::pair().unwrap();
+        let fd = rx.as_raw_fd();
+        let mut frame = [0u8; 76];
+        frame[..8].copy_from_slice(&[CAPSULE_CMD, 0, 72, 72, 76, 0, 0, 0]);
+        send_all(tx.as_raw_fd(), &frame[..8]).unwrap();
+        assert!(!queued_capsule(fd, MAX_TRANSFER));
+        send_all(tx.as_raw_fd(), &frame[8..75]).unwrap();
+        assert!(!queued_capsule(fd, MAX_TRANSFER));
+        send_all(tx.as_raw_fd(), &frame[75..]).unwrap();
+        assert!(queued_capsule(fd, MAX_TRANSFER));
+        assert!(matches!(read_pdu(fd).unwrap(), Pdu::Capsule {data, ..} if data.len() == 4));
+        assert!(!queued_capsule(fd, MAX_TRANSFER));
+    }
 
     #[test]
     fn icresp_is_128_bytes_without_digests() {
