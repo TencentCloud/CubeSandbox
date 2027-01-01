@@ -111,8 +111,13 @@
 #   CUBELET_CONF          Cubelet dynamic config whose host.quota is checked on startup and
 #                         shown in the report,
 #                         default /usr/local/services/cubetoolbox/Cubelet/dynamicconf/conf.yaml
-#   CPU_SYSFS_DIR         Linux CPU sysfs root used for on-line topology, default
-#                         /sys/devices/system/cpu; primarily useful for testing
+#   CUBE_BENCH_MAX_CONCURRENCY  concurrency ceiling; use this for remote or multi-node targets,
+#                         whose capacity cannot be inferred from the benchmark runner. By default,
+#                         the ceiling is the runner's online CPU count. Tiers are 1, 8, 16, 24, ...
+#                         in increments of 8, plus the ceiling when needed, never exceeding it;
+#                         detection failure falls back to 1
+#   CPU_SYSFS_DIR         Linux CPU sysfs root used for runner topology and default concurrency,
+#                         default /sys/devices/system/cpu; primarily useful for testing
 #   CUBE_BENCH_YES        set to 1 to skip the "destroys ALL sandboxes" confirmation prompt
 #                         (same as -y/--yes); REQUIRED for non-interactive runs — without a
 #                         terminal and without this opt-in the run aborts rather than assuming consent
@@ -124,9 +129,13 @@
 #                         scales the reset wait with tier size so large tiers do not warn spuriously
 #   CUBE_BENCH_RESET_POLL_INTERVAL  seconds between drain polls, default auto (2 + count/200, capped
 #                         at 15); each poll is a full cluster list, so this scales with the drain size
-#   CUBE_BENCH_MVM_MAX    hard cap on total sandboxes the memory-density sweep (3.3) will create,
-#                         default 2000; stops the sweep before the host OOMs even if creation only
-#                         trickles instead of cleanly stalling
+#   CUBE_BENCH_MVM_TARGET target live sandbox count for the memory-density sweep (3.3),
+#                         default 2000. The sweep grows by 100 sandboxes per batch (with a smaller
+#                         final batch when needed) until this many are live or growth stalls. Set
+#                         it according to available host memory and required headroom; reaching the
+#                         target does not guarantee OOM avoidance
+#   CUBE_BENCH_MVM_MAX    deprecated alias retained as a hard upper bound for compatibility;
+#                         use CUBE_BENCH_MVM_TARGET for new runs
 #
 # Example:
 #   # full report on a single-host deployment, from the repository root
@@ -818,7 +827,11 @@ cmd_run() {
 		fi
 	done
 
-	env_reset
+	local cleanup_failed=0
+	if ! env_reset; then
+		cleanup_failed=1
+		color_echo "ERROR: final cluster reset failed: ${SECTION_FAIL_REASON:-unknown}; manual cleanup is required" >&2
+	fi
 
 	color_echo "report: $OUTPUT_MD"
 	cat "$OUTPUT_MD"
@@ -827,6 +840,70 @@ cmd_run() {
 	# and snapshots behind that this script does not track, so tell the operator
 	# to sweep them manually rather than silently accumulating them across runs
 	color_echo "HINT: leftover templates/snapshots (tpl/snap) created by the 4.x runs may remain; review and clean them up manually"
+	[ "$cleanup_failed" -eq 0 ]
+}
+
+# ---------------------------------------------------------------------------
+# Concurrency tier helpers (1, then increments of 8 up to on-line CPU count)
+# ---------------------------------------------------------------------------
+build_concurrency_tiers() {
+	# Emit concurrency tiers one per line. Every concurrency-scaling section uses
+	# the same progression: 1, 8, 16, 24, ...; if the on-line CPU count is not a
+	# multiple of 8, include it as the final tier. Never exceed the CPU count.
+	local max_conc="$1"
+	if [[ ! "$max_conc" =~ ^[1-9][0-9]*$ ]]; then
+		# Keep a minimal useful tier when CPU detection is unavailable.
+		printf '1\n'
+		return 0
+	fi
+
+	printf '1\n'
+	[ "$max_conc" -le 1 ] && return 0
+
+	local tier=8 last=1
+	while [ "$tier" -le "$max_conc" ]; do
+		printf '%s\n' "$tier"
+		last="$tier"
+		tier=$((tier + 8))
+	done
+	if [ "$last" -lt "$max_conc" ]; then
+		printf '%s\n' "$max_conc"
+	fi
+}
+
+concurrency_tiers() {
+	local ceiling="${CUBE_BENCH_MAX_CONCURRENCY:-}"
+	if [ -n "$ceiling" ]; then
+		if [[ ! "$ceiling" =~ ^[1-9][0-9]*$ ]]; then
+			color_echo "WARN: invalid CUBE_BENCH_MAX_CONCURRENCY='${ceiling}', using the safe concurrency-1 fallback" >&2
+			ceiling=""
+		fi
+	else
+		ceiling="$(get_online_cpu_count "$CPU_SYSFS_DIR" 2>/dev/null || true)"
+	fi
+	build_concurrency_tiers "$ceiling"
+}
+
+section_4_5_clones() {
+	local c="$1"
+	if [ "$c" -eq 1 ]; then
+		echo 1
+	elif [ "$c" -gt 100 ]; then
+		echo "$c"
+	else
+		echo 100
+	fi
+}
+
+section_4_rounds() {
+	local c="$1" low_tier_rounds="$2"
+	if [ "$c" -le 16 ]; then
+		echo "$low_tier_rounds"
+	elif [ "$c" -le 64 ]; then
+		echo 3
+	else
+		echo 1
+	fi
 }
 
 # ---------------------------------------------------------------------------
@@ -849,22 +926,20 @@ section_3_2() {
 	# hasErrors), so a tier that created 19 of 20 sandboxes still counts as
 	# "failed" here. The JSON report is written regardless and carries valid rows,
 	# so a per-tier non-zero exit only flags the tier as incomplete, not empty.
-	local failed=0 total=4
-	env_reset || return 1
-	run_cube_bench -c 1 -n 20 -m create-only -o report_c1.json || failed=$((failed + 1))
-	print_sandbox_count
-
-	env_reset || return 1
-	run_cube_bench -c 10 -n 200 -m create-only -o report_c10.json || failed=$((failed + 1))
-	print_sandbox_count
-
-	env_reset || return 1
-	run_cube_bench -c 20 -n 300 -m create-only -o report_c20.json || failed=$((failed + 1))
-	print_sandbox_count
-
-	env_reset || return 1
-	run_cube_bench -c 50 -n 500 -m create-only -o report_c50.json || failed=$((failed + 1))
-	print_sandbox_count
+	local -a tiers=()
+	mapfile -t tiers < <(concurrency_tiers)
+	# Send two requests per slot for a useful sample without making every low
+	# tier run the ceiling's full request count. The ceiling bounds concurrency,
+	# not total requests, so retain a 20-request latency sample on small hosts.
+	local requests
+	local failed=0 total="${#tiers[@]}" c
+	for c in "${tiers[@]}"; do
+		requests=$((2 * c))
+		[ "$requests" -lt 20 ] && requests=20
+		env_reset || return 1
+		run_cube_bench -c "$c" -n "$requests" -m create-only -o "report_c${c}.json" || failed=$((failed + 1))
+		print_sandbox_count
+	done
 
 	shopt -s nullglob
 	local reports=(./*.json)
@@ -952,12 +1027,14 @@ section_3_3() {
 
 section_4_1() {
 	prepare_snapshot_bench || return 1
-	env_reset || return 1
-	local failed=0 total=3
+	local -a tiers=()
+	mapfile -t tiers < <(concurrency_tiers)
+	local failed=0 total="${#tiers[@]}" c
 	: >"$DATA_TXT"
-	run_bench_tier python bench_snapshot_concurrency.py -c 1 -n 5 --no-header || failed=$((failed + 1))
-	run_bench_tier python bench_snapshot_concurrency.py -c 5 -n 5 --no-header || failed=$((failed + 1))
-	run_bench_tier python bench_snapshot_concurrency.py -c 10 -n 5 --no-header || failed=$((failed + 1))
+	for c in "${tiers[@]}"; do
+		env_reset || return 1
+		run_bench_tier python bench_snapshot_concurrency.py -c "$c" -n "$(section_4_rounds "$c" 5)" --no-header || failed=$((failed + 1))
+	done
 
 	emit_section_table "$failed" "$total" "$DATA_TXT" \
 		"| Concurrency | Rounds | wall avg | wall min | wall p95 | wall max | per-snapshot avg |" \
@@ -1007,13 +1084,14 @@ section_4_2() {
 
 section_4_3() {
 	prepare_snapshot_bench || return 1
-	env_reset || return 1
-	local failed=0 total=4
+	local -a tiers=()
+	mapfile -t tiers < <(concurrency_tiers)
+	local failed=0 total="${#tiers[@]}" c
 	: >"$DATA_TXT"
-	run_bench_tier python bench_create_concurrency.py -c 1 -n 3 --no-header || failed=$((failed + 1))
-	run_bench_tier python bench_create_concurrency.py -c 10 -n 3 --no-header || failed=$((failed + 1))
-	run_bench_tier python bench_create_concurrency.py -c 20 -n 3 --no-header || failed=$((failed + 1))
-	run_bench_tier python bench_create_concurrency.py -c 50 -n 3 --no-header || failed=$((failed + 1))
+	for c in "${tiers[@]}"; do
+		env_reset || return 1
+		run_bench_tier python bench_create_concurrency.py -c "$c" -n "$(section_4_rounds "$c" 3)" --no-header || failed=$((failed + 1))
+	done
 
 	emit_section_table "$failed" "$total" "$DATA_TXT" \
 		"| Concurrency | n/round | Rounds | wall avg | wall min | wall p95 | wall max | per-sandbox avg |" \
@@ -1022,12 +1100,14 @@ section_4_3() {
 
 section_4_4() {
 	prepare_snapshot_bench || return 1
-	env_reset || return 1
-	local failed=0 total=3
+	local -a tiers=()
+	mapfile -t tiers < <(concurrency_tiers)
+	local failed=0 total="${#tiers[@]}" c
 	: >"$DATA_TXT"
-	run_bench_tier python bench_rollback_concurrency.py -c 1 -n 5 --no-header || failed=$((failed + 1))
-	run_bench_tier python bench_rollback_concurrency.py -c 5 -n 5 --no-header || failed=$((failed + 1))
-	run_bench_tier python bench_rollback_concurrency.py -c 10 -n 5 --no-header || failed=$((failed + 1))
+	for c in "${tiers[@]}"; do
+		env_reset || return 1
+		run_bench_tier python bench_rollback_concurrency.py -c "$c" -n "$(section_4_rounds "$c" 5)" --no-header || failed=$((failed + 1))
+	done
 
 	emit_section_table "$failed" "$total" "$DATA_TXT" \
 		"| Concurrency | Rounds | wall avg | wall min | wall p95 | wall max | per-rollback avg |" \
@@ -1036,13 +1116,22 @@ section_4_4() {
 
 section_4_5() {
 	prepare_snapshot_bench || return 1
-	env_reset || return 1
-	local failed=0 total=4
+	local -a tiers=()
+	mapfile -t tiers < <(concurrency_tiers)
+	local failed=0 total="${#tiers[@]}" c n rounds
 	: >"$DATA_TXT"
-	run_bench_tier python bench_clone_concurrency.py -n 1 -c 1 --rounds 5 --no-header || failed=$((failed + 1))
-	run_bench_tier python bench_clone_concurrency.py -n 100 -c 10 --rounds 2 --no-header || failed=$((failed + 1))
-	run_bench_tier python bench_clone_concurrency.py -n 100 -c 20 --rounds 2 --no-header || failed=$((failed + 1))
-	run_bench_tier python bench_clone_concurrency.py -n 100 -c 50 --rounds 2 --no-header || failed=$((failed + 1))
+	for c in "${tiers[@]}"; do
+		env_reset || return 1
+		n="$(section_4_5_clones "$c")"
+		if [ "$c" -eq 1 ]; then
+			rounds=5
+		elif [ "$c" -le 64 ]; then
+			rounds=2
+		else
+			rounds=1
+		fi
+		run_bench_tier python bench_clone_concurrency.py -n "$n" -c "$c" --rounds "$rounds" --no-header || failed=$((failed + 1))
+	done
 
 	emit_section_table "$failed" "$total" "$DATA_TXT" \
 		"| n | Concurrency | Rounds | wall avg | wall min | wall p95 | wall max | per-clone avg |" \
@@ -1051,12 +1140,14 @@ section_4_5() {
 
 section_4_6() {
 	prepare_snapshot_bench || return 1
-	env_reset || return 1
-	local failed=0 total=3
+	local -a tiers=()
+	mapfile -t tiers < <(concurrency_tiers)
+	local failed=0 total="${#tiers[@]}" c
 	: >"$DATA_TXT"
-	run_bench_tier python bench_pause_resume_concurrency.py -c 1 -n 5 --no-header || failed=$((failed + 1))
-	run_bench_tier python bench_pause_resume_concurrency.py -c 5 -n 5 --no-header || failed=$((failed + 1))
-	run_bench_tier python bench_pause_resume_concurrency.py -c 10 -n 5 --no-header || failed=$((failed + 1))
+	for c in "${tiers[@]}"; do
+		env_reset || return 1
+		run_bench_tier python bench_pause_resume_concurrency.py -c "$c" -n "$(section_4_rounds "$c" 5)" --no-header || failed=$((failed + 1))
+	done
 
 	emit_section_table "$failed" "$total" "$DATA_TXT" \
 		"| Concurrency | Rounds | wall avg (Pause) | wall min | wall p95 | wall max | per-pause avg | wall avg (Resume) | wall min | wall p95 | wall max | per-resume avg |" \
@@ -1608,6 +1699,50 @@ count_cpu_list() {
 	wc -l <<<"$ids" | tr -d ' '
 }
 
+get_online_cpu_count() {
+	# Determine the number of on-line logical CPUs, preferring Linux CPU sysfs
+	# (consistent with sysfs_cpu_config) and falling back to lscpu, getconf, and
+	# nproc when sysfs is missing or malformed.
+	local dir="${1:-$CPU_SYSFS_DIR}" list count lscpu_out
+	if read -r list 2>/dev/null <"${dir}/online"; then
+		count="$(count_cpu_list "$list" 2>/dev/null || true)"
+		if [[ "$count" =~ ^[1-9][0-9]*$ ]]; then
+			printf '%s\n' "$count"
+			return 0
+		fi
+	fi
+
+	lscpu_out="$(LC_ALL=C lscpu 2>/dev/null || true)"
+	if [ -n "$lscpu_out" ]; then
+		list="$(printf '%s\n' "$lscpu_out" | parse_lscpu_field "On-line CPU(s) list" || true)"
+		if [ -n "$list" ]; then
+			count="$(count_cpu_list "$list" 2>/dev/null || true)"
+		else
+			count=""
+		fi
+		if [[ ! "$count" =~ ^[1-9][0-9]*$ ]]; then
+			count="$(printf '%s\n' "$lscpu_out" | parse_lscpu_field "CPU(s)" || true)"
+		fi
+		if [[ "$count" =~ ^[1-9][0-9]*$ ]]; then
+			printf '%s\n' "$count"
+			return 0
+		fi
+	fi
+
+	count="$(getconf _NPROCESSORS_ONLN 2>/dev/null || true)"
+	if [[ "$count" =~ ^[1-9][0-9]*$ ]]; then
+		printf '%s\n' "$count"
+		return 0
+	fi
+
+	count="$(nproc 2>/dev/null || true)"
+	if [[ "$count" =~ ^[1-9][0-9]*$ ]]; then
+		printf '%s\n' "$count"
+		return 0
+	fi
+	return 1
+}
+
 # Args: total online sockets cores_per_socket threads_per_core online_list topology_source.
 # cores_per_socket and threads_per_core may be a "min-max" range on
 # non-uniform topologies (e.g. hybrid P/E-core parts or partially offlined
@@ -1708,7 +1843,7 @@ sysfs_cpu_config() {
 }
 
 print_test_env() {
-	local os kernel arch cpu_model cpu_cfg numa mem disk
+	local os kernel arch cpu_model cpu_cfg numa mem disk concurrency_ceiling concurrency_source
 	local nodes local_cubelet=0
 	local -a quota=()
 	if [ -r "$CUBELET_CONF" ]; then
@@ -1743,6 +1878,18 @@ print_test_env() {
 	fi
 	[ -n "$cpu_cfg" ] || cpu_cfg="unknown"
 
+	if [[ "${CUBE_BENCH_MAX_CONCURRENCY:-}" =~ ^[1-9][0-9]*$ ]]; then
+		concurrency_ceiling="${CUBE_BENCH_MAX_CONCURRENCY}"
+		concurrency_source="CUBE_BENCH_MAX_CONCURRENCY"
+	elif [ -n "${CUBE_BENCH_MAX_CONCURRENCY:-}" ]; then
+		concurrency_ceiling=1
+		concurrency_source="invalid CUBE_BENCH_MAX_CONCURRENCY fallback"
+	else
+		concurrency_ceiling="$(get_online_cpu_count "$CPU_SYSFS_DIR" 2>/dev/null || true)"
+		[ -n "$concurrency_ceiling" ] || concurrency_ceiling=1
+		concurrency_source="benchmark runner online CPUs"
+	fi
+
 	numa="$(LC_ALL=C lscpu 2>/dev/null | parse_lscpu_field "NUMA node(s)")"
 	[ -z "$numa" ] && numa="unknown"
 
@@ -1767,6 +1914,7 @@ print_test_env() {
 		echo "| Arch | ${arch} |"
 		echo "| CPU Model | ${cpu_model} |"
 		echo "| CPU Config | ${cpu_cfg} |"
+		echo "| Concurrency Ceiling | ${concurrency_ceiling} (${concurrency_source}) |"
 		echo "| NUMA Nodes | ${numa} |"
 		echo "| Total Memory | ${mem} |"
 		echo "| Data Disk | ${disk} |"
@@ -1779,7 +1927,7 @@ print_test_env() {
 		fi
 		echo ""
 		if [ "$local_cubelet" != "1" ]; then
-			echo "> Note: the hardware above is the machine running the benchmark, which is not a Cubelet node; host quota is configured per Cubelet node and is not shown."
+			echo "> Note: the hardware above is the machine running the benchmark, which is not a Cubelet node; host quota is configured per Cubelet node and is not shown. Set CUBE_BENCH_MAX_CONCURRENCY to the intended target ceiling rather than relying on runner CPUs."
 			echo ""
 		fi
 	} | tee -a "$OUTPUT_MD"
@@ -1865,26 +2013,56 @@ get_total_node_count() {
 }
 
 run_mvm_bench() {
-	local BATCH=100       # sandboxes launched per batch
-	local expected=0      # expected total number of sandboxes
-	local max_batches=200 # guards against an endless loop
-	# Absolute ceiling on how many sandboxes the sweep will create. Under real RAM
-	# pressure (as opposed to a hard mvm quota) creation degrades into a trickle of
-	# 1-2 per batch rather than a clean zero, which resets the stall counter and
-	# lets the loop run toward max_batches * BATCH create requests — driving the
-	# host toward the whole-machine OOM this section warns about. Cap the total.
-	local max_total="${CUBE_BENCH_MVM_MAX:-2000}"
-	# Below this per-batch gain a batch counts as a stall even though it added a
-	# few sandboxes, so the plateau of a RAM-pressure trickle is treated like the
-	# clean zero-growth of a hard quota and stops the sweep instead of grinding on.
-	local min_growth=$((BATCH / 10))
-	[ "$min_growth" -lt 1 ] && min_growth=1
+	local BATCH=100  # sandboxes launched per batch
+	local expected=0 # expected total number of sandboxes
+	# Target live sandbox count for section 3.3; the sweep grows by BATCH until
+	# this many sandboxes are live, unless growth stalls first.
+	local target_total target_source
+	# These values bound a test that can exhaust host memory. Invalid explicit
+	# input must fail closed rather than silently expanding to a fallback target.
+	if [ -n "${CUBE_BENCH_MVM_TARGET:-}" ] && [[ ! "$CUBE_BENCH_MVM_TARGET" =~ ^[1-9][0-9]*$ ]]; then
+		color_echo "ERROR: invalid CUBE_BENCH_MVM_TARGET='${CUBE_BENCH_MVM_TARGET}'; refusing to run the density test" >&2
+		SECTION_FAIL_REASON="invalid CUBE_BENCH_MVM_TARGET safety bound"
+		return 1
+	fi
+	if [ -n "${CUBE_BENCH_MVM_MAX:-}" ] && [[ ! "$CUBE_BENCH_MVM_MAX" =~ ^[1-9][0-9]*$ ]]; then
+		color_echo "ERROR: invalid deprecated CUBE_BENCH_MVM_MAX='${CUBE_BENCH_MVM_MAX}'; refusing to run the density test" >&2
+		SECTION_FAIL_REASON="invalid CUBE_BENCH_MVM_MAX safety bound"
+		return 1
+	fi
+	if [ -n "${CUBE_BENCH_MVM_TARGET:-}" ]; then
+		target_total="$CUBE_BENCH_MVM_TARGET"
+		target_source="CUBE_BENCH_MVM_TARGET"
+	elif [ -n "${CUBE_BENCH_MVM_MAX:-}" ]; then
+		target_total="$CUBE_BENCH_MVM_MAX"
+		target_source="CUBE_BENCH_MVM_MAX"
+	else
+		target_total="$QUOTA_MIN_MVM"
+		target_source="default target"
+	fi
+	# Preserve the former safety variable as a deprecated hard cap so existing
+	# automation cannot silently create more sandboxes after upgrading.
+	if [ -n "${CUBE_BENCH_MVM_MAX:-}" ]; then
+		if [ "$CUBE_BENCH_MVM_MAX" -lt "$target_total" ]; then
+			color_echo "WARN: CUBE_BENCH_MVM_MAX is deprecated; capping CUBE_BENCH_MVM_TARGET at ${CUBE_BENCH_MVM_MAX}" >&2
+			target_total="$CUBE_BENCH_MVM_MAX"
+			target_source="CUBE_BENCH_MVM_MAX"
+		else
+			color_echo "WARN: CUBE_BENCH_MVM_MAX is deprecated; use CUBE_BENCH_MVM_TARGET instead" >&2
+		fi
+	fi
+	local stall_limit=2   # declare the density limit only after this many stalls
+	# Leave broad retry headroom for partial batches whose requested size shrinks
+	# near the target, plus enough attempts for the stall detector. The remaining
+	# count still clamps each batch, so retries cannot exceed the live target.
+	local target_batches=$(((target_total + BATCH - 1) / BATCH))
+	local max_batches=$((3 * target_batches + stall_limit))
 	local mem_baseline
 	local iter=0
 	local actual mem_now gained
+	local remaining batch_size batch_conc min_growth
 	local prev_actual=0   # live count after the previous batch, to measure growth
 	local stall=0         # consecutive batches that grew by less than min_growth
-	local stall_limit=2   # declare the density limit only after this many stalls
 	local created_any=0   # set once any batch has actually produced a sandbox
 	local incomplete_note="" # non-empty when the loop stopped before the real limit
 	local -a EXPECTED_ARR MEM_ARR
@@ -1901,15 +2079,35 @@ run_mvm_bench() {
 	color_echo "[baseline] expected=0  used_mem=${mem_baseline} MiB"
 
 	while [ "$iter" -lt "$max_batches" ]; do
+		remaining=$((target_total - prev_actual))
+		if [ "$remaining" -le 0 ]; then
+			break
+		fi
+		batch_size="$BATCH"
+		if [ "$remaining" -lt "$batch_size" ]; then
+			batch_size="$remaining"
+		fi
+		batch_conc=50
+		if [ "$batch_size" -lt "$batch_conc" ]; then
+			batch_conc="$batch_size"
+		fi
+		# Below this per-batch gain a batch counts as a stall even though it added a
+		# few sandboxes, so the plateau of a RAM-pressure trickle is treated like the
+		# clean zero-growth of a hard quota and stops the sweep instead of grinding on.
+		min_growth=$((batch_size / 10))
+		if [ "$min_growth" -lt 1 ]; then
+			min_growth=1
+		fi
+
 		# 1. Launch one batch of sandboxes. A failed batch is usually a transient
 		# 408 / "no more resource" rather than a hard wall, so do not stop on it;
 		# the growth check below decides whether the node is actually full.
 		color_echo "------------------------------------------"
-		color_echo "[batch $((iter + 1))] launching ${BATCH} sandboxes ..."
-		run_cube_bench -c 50 -n "${BATCH}" -m create-only || true
+		color_echo "[batch $((iter + 1))] launching ${batch_size} sandboxes ..."
+		run_cube_bench -c "${batch_conc}" -n "${batch_size}" -m create-only || true
 
 		# Update the expected total
-		expected=$((expected + BATCH))
+		expected=$((expected + batch_size))
 
 		# Give the sandboxes a moment to become fully ready (tune as needed)
 		sleep 2
@@ -1988,13 +2186,13 @@ run_mvm_bench() {
 			stall=0
 		fi
 
-		# Absolute safety cap: even if creation keeps trickling just above
-		# min_growth, never push the host past max_total sandboxes. Unlike the
-		# growth plateau (a real density reading), hitting this cap means the true
-		# limit was not observed, so flag the last row as a floor in the report.
-		if [ "$actual" -ge "$max_total" ]; then
-			color_echo "WARN: reached the ${max_total}-sandbox cap (CUBE_BENCH_MVM_MAX); stopping before the host is pushed further" >&2
-			incomplete_note="stopped early: hit the ${max_total}-sandbox cap (CUBE_BENCH_MVM_MAX) before growth stalled, so the last row is a floor, not the true density limit"
+		if [ "$actual" -ge "$target_total" ]; then
+			color_echo "reached the ${target_total}-sandbox target (${target_source}) at ${actual} live sandboxes"
+			if [ "$target_source" = "default target" ]; then
+				incomplete_note="stopped at the default target (${target_total}); the last row is a floor, not the observed capacity"
+			else
+				incomplete_note="stopped at the configured target (${target_source}); the last row is a floor, not the observed capacity"
+			fi
 			break
 		fi
 
