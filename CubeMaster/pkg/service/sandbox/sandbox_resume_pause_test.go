@@ -1442,6 +1442,124 @@ func TestPauseReconcilesPendingCreatingBinding(t *testing.T) {
 	})
 }
 
+func TestPauseRPCUnknownOutcomeKeepsCreating(t *testing.T) {
+	cases := []struct {
+		name    string
+		cubeRsp *cubebox.UpdateCubeSandboxResponse
+		rpcErr  error
+	}{
+		{"timeout", nil, context.DeadlineExceeded},
+		{"transport error", nil, errors.New("connection reset by peer")},
+		{"nil response", nil, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			newPauseSnapTestDB(t)
+			patches := gomonkey.NewPatches()
+			defer patches.Reset()
+			patches.ApplyFuncReturn(sandboxspec.Get, &types.CreateCubeSandboxReq{Backend: "xfs"}, nil)
+			patches.ApplyFunc(cubelet.GetCubeletAddr, func(ip string) string { return ip })
+			patches.ApplyFunc(cubelet.UpdateWithTimeout, func(context.Context, string, *cubebox.UpdateCubeSandboxRequest, time.Duration) (*cubebox.UpdateCubeSandboxResponse, error) {
+				return tc.cubeRsp, tc.rpcErr
+			})
+
+			rsp := pauseSandbox(t.Context(), &types.UpdateRequest{
+				RequestID: "req-unk", SandboxID: "sb-unk", Action: "pause", InstanceType: "cubebox",
+			}, "node-1", "10.0.0.1")
+			require.Equal(t, int(errorcode.ErrorCode_ReqCubeAPIFailed), rsp.Ret.RetCode)
+
+			rec, err := pausesnap.GetBySandbox(t.Context(), "sb-unk")
+			require.NoError(t, err)
+			require.Equal(t, pausesnap.StatusCreating, rec.Status)
+		})
+	}
+}
+
+func TestPauseExpectedSnapshotIDIsReconcileOnly(t *testing.T) {
+	t.Run("missing binding returns Conflict without starting new pause", func(t *testing.T) {
+		newPauseSnapTestDB(t)
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patches.ApplyFunc(pausesnap.Begin, func(context.Context, string, string, string, string, string) (string, error) {
+			t.Fatal("Begin must not run when expected_pause_snapshot_id is missing")
+			return "", nil
+		})
+		patches.ApplyFunc(cubelet.UpdateWithTimeout, func(context.Context, string, *cubebox.UpdateCubeSandboxRequest, time.Duration) (*cubebox.UpdateCubeSandboxResponse, error) {
+			t.Fatal("UpdateWithTimeout must not run when expected_pause_snapshot_id is missing")
+			return nil, nil
+		})
+
+		rsp := pauseSandbox(t.Context(), &types.UpdateRequest{
+			RequestID: "req-exp-miss", SandboxID: "sb-exp-miss", Action: "pause", InstanceType: "cubebox",
+			ExpectedPauseSnapshotID: "snap-old",
+		}, "node-1", "10.0.0.1")
+		require.Equal(t, int(errorcode.ErrorCode_Conflict), rsp.Ret.RetCode)
+	})
+
+	t.Run("mismatched snapshot ID returns Conflict without starting new pause", func(t *testing.T) {
+		db := newPauseSnapTestDB(t)
+		require.NoError(t, db.Create(&dbmodels.PauseSnapshotRecord{
+			SandboxID: "sb-exp-diff", SnapshotID: "snap-new", Status: pausesnap.StatusCreating,
+			NodeID: "node-1", NodeIP: "10.0.0.1", InstanceType: "cubebox", Backend: "xfs",
+		}).Error)
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patches.ApplyFunc(pausesnap.Begin, func(context.Context, string, string, string, string, string) (string, error) {
+			t.Fatal("Begin must not run on snapshot mismatch")
+			return "", nil
+		})
+
+		rsp := pauseSandbox(t.Context(), &types.UpdateRequest{
+			RequestID: "req-exp-diff", SandboxID: "sb-exp-diff", Action: "pause", InstanceType: "cubebox",
+			ExpectedPauseSnapshotID: "snap-old",
+		}, "node-1", "10.0.0.1")
+		require.Equal(t, int(errorcode.ErrorCode_Conflict), rsp.Ret.RetCode)
+	})
+
+	t.Run("already READY returns Success without touching binding", func(t *testing.T) {
+		db := newPauseSnapTestDB(t)
+		require.NoError(t, db.Create(&dbmodels.PauseSnapshotRecord{
+			SandboxID: "sb-exp-ready", SnapshotID: "snap-r", Status: pausesnap.StatusReady,
+			NodeID: "node-1", NodeIP: "10.0.0.1", InstanceType: "cubebox", Backend: "xfs",
+		}).Error)
+		rsp := pauseSandbox(t.Context(), &types.UpdateRequest{
+			RequestID: "req-exp-ready", SandboxID: "sb-exp-ready", Action: "pause", InstanceType: "cubebox",
+			ExpectedPauseSnapshotID: "snap-r",
+		}, "node-1", "10.0.0.1")
+		require.Equal(t, int(errorcode.ErrorCode_Success), rsp.Ret.RetCode)
+	})
+
+	t.Run("RUNNING sandbox returns Conflict without re-freezing", func(t *testing.T) {
+		db := newPauseSnapTestDB(t)
+		require.NoError(t, db.Create(&dbmodels.PauseSnapshotRecord{
+			SandboxID: "sb-exp-run", SnapshotID: "snap-run", Status: pausesnap.StatusCreating,
+			NodeID: "node-1", NodeIP: "10.0.0.1", InstanceType: "cubebox", Backend: "xfs",
+		}).Error)
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+		patches.ApplyFunc(localcache.GetNode, func(id string) (*node.Node, bool) {
+			return &node.Node{InsID: id, IP: "10.0.0.1", Healthy: true}, true
+		})
+		patches.ApplyFunc(cubelet.GetCubeletAddr, func(ip string) string { return ip })
+		patches.ApplyFunc(cubelet.List, func(context.Context, string, *cubebox.ListCubeSandboxRequest) (*cubebox.ListCubeSandboxResponse, error) {
+			return &cubebox.ListCubeSandboxResponse{Items: []*cubebox.CubeSandbox{{
+				Id:         "sb-exp-run",
+				Containers: []*cubebox.Container{{Id: "sb-exp-run", State: cubebox.ContainerState_CONTAINER_RUNNING}},
+			}}}, nil
+		})
+		patches.ApplyFunc(cubelet.UpdateWithTimeout, func(context.Context, string, *cubebox.UpdateCubeSandboxRequest, time.Duration) (*cubebox.UpdateCubeSandboxResponse, error) {
+			t.Fatal("UpdateWithTimeout must not re-freeze a running sandbox during reconcile")
+			return nil, nil
+		})
+
+		rsp := pauseSandbox(t.Context(), &types.UpdateRequest{
+			RequestID: "req-exp-run", SandboxID: "sb-exp-run", Action: "pause", InstanceType: "cubebox",
+			ExpectedPauseSnapshotID: "snap-run",
+		}, "node-1", "10.0.0.1")
+		require.Equal(t, int(errorcode.ErrorCode_Conflict), rsp.Ret.RetCode)
+	})
+}
+
 func TestResumeReconcilesCreatingBinding(t *testing.T) {
 	alreadyRunning := int(errorcode.MasterCode(cubeleterrorcode.ErrorCode_TaskStateInvalid))
 

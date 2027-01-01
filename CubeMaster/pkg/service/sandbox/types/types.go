@@ -1004,6 +1004,10 @@ type UpdateRequest struct {
 	// DistributionScope optionally constrains which compute node IDs or host IPs
 	// may host the sandbox when resuming from a pause snapshot.
 	DistributionScope []string `json:"distribution_scope,omitempty"`
+	// ExpectedPauseSnapshotID, when non-empty on action="pause", makes the call
+	// reconcile-only: CubeMaster only completes a matching pending binding and
+	// returns Conflict instead of starting a new pause if it is gone or changed.
+	ExpectedPauseSnapshotID string `json:"expected_pause_snapshot_id,omitempty"`
 }
 
 // UpdateNetworkRequest is the wire shape for POST /cube/sandbox/network. The
